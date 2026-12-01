@@ -58,8 +58,8 @@ Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./boo
 - **First-Class C-Like Multithreading** ([docs/concurrency.md](docs/concurrency.md)):
   - **Compiler Atomics**: Architecture-independent atomic IR (`AtomicLoad`, `AtomicStore`, `AtomicXchg`, `AtomicCas`, `AtomicFetchAdd/Sub/And/Or/Xor`, `AtomicFence`) across naturally aligned 8/16/32/64-bit ints, `bool`, and typed `*T` pointers, defaulting to `seq_cst` with explicit `relaxed`/`acquire`/`release`/`acq_rel`/`seq_cst` ordering validation and minimal 2008+ baseline x86-64 TSO lowering (future ARM64/RISC-V ready).
   - **Standard Library (`std/sync.fs`)**: Native OS threads (`Thread`, zero-alloc typed `thread_spawn[T]`, `thread_spawn_raw`, `thread_join`, `thread_detach`, `cpu_count`, `thread_id`, `thread_yield`), zero-init sync primitives (`Atomic*`, `AtomicPtr[T]`, `SpinLock`, `Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once` via Linux direct kernel `futex` and Windows `SRWLOCK`/`CONDITION_VARIABLE`), bounded generic `Channel[T]`, explicit `ThreadPool`, and lock-free chunk-claiming `parallel_for` — zero mandatory scheduler, GC, borrow checker, or hidden background threads.
-  - **Thread-Safe Sharded Allocator & Growable Verifier**: 32 cache-line-aligned thread-stack-sharded heap arenas in `std/mem.fs` and 16 slab-sharded dynamically growable `--memory=fast` tables (plus thread-safe growable `strict`/`provenance`), with explicit `mem_enable_mt()` for external/FFI threads and `--single-threaded` to compile out all locking instructions.
-- **Cross-Platform Zero-Libc `std/`**: `std/os`, `std/mem` (32-shard 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap, `Arena`, generational `Pool[T]` + `Handle[T]`), `std/collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`), `std/fmt` (`StrBuf`, `fmt_parse_i64`), `std/io`, `std/math`, `std/sync`, `std/net` (TCP sockets), `std/testing`.
+  - **Thread-Safe Sharded Allocator & Growable Verifier**: 64 128-byte-aligned thread-stack-sharded heap arenas in `std/mem.fs` and 64 128-byte-aligned slab-sharded dynamically growable `--memory=fast` tables (plus thread-safe growable `strict`/`provenance`), with explicit `mem_enable_mt()` for external/FFI threads and `--single-threaded` to compile out all locking instructions.
+- **Cross-Platform Zero-Libc `std/`**: `std/os`, `std/mem` (64-shard 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap, `Arena`, generational `Pool[T]` + `Handle[T]`), `std/collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`), `std/fmt` (`StrBuf`, `fmt_parse_i64`), `std/io`, `std/math`, `std/sync`, `std/net` (TCP sockets), `std/testing`.
 
 ## Measured Benchmarks vs GCC 16, Clang 23, and V 0.5.2
 
@@ -108,17 +108,17 @@ All benchmarks (`./benchmarks/run_benchmarks.sh`) run identical algorithms with 
 | **Self-compile 16,343 LOC (`-O2 --memory=off`)** | **214.9 ms** (**76.1K LOC/s**) | — | — | — |
 | **Static memory audit compile overhead** | **< 4 ms (< 2% of `-O2` compile time)** | — | — | — |
 
-### Multithreading Scaling & Single-Threaded Allocator Overhead (`benchmarks/bench_mt.fs`, Ryzen 7 7700X 8C/16T)
+### Multithreading Scaling & Single-Threaded Allocator Overhead (`./benchmarks/run_mt_benchmarks.sh`, Ryzen 7 7700X 8C/16T, pinned physical cores `0–7`, median of 5 trials)
 
-| Threads | `parallel_for` Compute (`--memory=fast`) | Concurrent Allocator (`--memory=off`, 500K ops/thread) | Concurrent Allocator + Verifier (`--memory=fast`, 500K ops/thread) |
+| Threads | `parallel_for` Compute (`--memory=fast`) | Steady-State Concurrent Allocator (`--memory=off`, 2M ops/T) | Steady-State Allocator + Verifier (`--memory=fast`, 2M ops/T) |
 |---:|---:|---:|---:|
-| **1** | 57.07 ms (`1.00×`) | 3.62 ms (**137.9 Mops/s**) | 11.24 ms (**44.5 Mops/s**) |
-| **2** | 29.91 ms (**`1.90×`**) | 4.42 ms (**226.1 Mops/s**) | 11.98 ms (**83.4 Mops/s**) |
-| **4** | 15.48 ms (**`3.68×`**) | 4.33 ms (**461.7 Mops/s**) | 12.62 ms (**158.4 Mops/s**) |
-| **8** | 7.20 ms (**`7.93×`**) | 5.60 ms (**714.8 Mops/s**) | 22.93 ms (**174.4 Mops/s**) |
-| **16** *(SMT)* | 4.00 ms (**`14.24×`**) | — | — |
+| **1** | 114.86 ms (`1.00×`, 100% eff) | 14.69 ms (**136.1 Mops/s**, `1.00×`) | 33.74 ms (**59.2 Mops/s**, `1.00×`) |
+| **2** | 60.47 ms (**`1.89×`**, 94% eff) | 17.32 ms (**231.0 Mops/s**, `1.69×`) | 35.38 ms (**113.0 Mops/s**, **`1.90×`**, 95% eff) |
+| **4** | 28.71 ms (**`4.00×`**, 100% eff) | 17.64 ms (**453.4 Mops/s**, `3.33×`) | 35.31 ms (**226.5 Mops/s**, **`3.82×`**, 95% eff) |
+| **8** | 14.50 ms (**`7.92×`**, **99% eff**) | 17.98 ms (**889.8 Mops/s**, `6.53×`) | 42.30 ms (**378.2 Mops/s**, **`6.38×`**) |
+| **16** *(unpinned SMT)* | 7.88 ms (**`14.11×`**) | — | — |
 
-- **Measured single-threaded pre-MT overhead** (500K alloc+free, best of 5): `--single-threaded --memory=fast` runs in `7.63 ms` (`65.4 Mops/s`) vs MT-ready default `--memory=fast` in `8.57 ms` (`58.3 Mops/s`, ~12% microbenchmark overhead for the MT-readiness check, cleanly compiled out by `--single-threaded`).
-- **Platform verification scope**: All multithreading litmus (`tests/test_mt_litmus.fs`) and 8-thread stress (`tests/test_mt_stress.fs`) suites pass natively on Linux x86-64 across all four `--memory=*` modes (`off`, `fast`, `strict`, `provenance`) and cross-compiled to Win64 PE32+ verified under Wine (native bare-metal Windows execution has not been tested locally).
+- **Measured single-threaded pre-MT overhead** (pinned CPU 0, 2M alloc+free, median of 5): `--single-threaded --memory=off` `10.66 ms` vs MT-ready default `10.68 ms` (`+0.2%`); `--single-threaded --memory=fast` `21.89 ms` (`91.3 Mops/s`) vs MT-ready default `30.56 ms` (`65.4 Mops/s`, ~40% on 100%-alloc churn for the MT-readiness check, compiled out by `--single-threaded`).
+- **Platform verification scope**: All multithreading litmus (`tests/test_mt_litmus.fs`), 8-thread stress (`tests/test_mt_stress.fs`), and pre-release hardening (`tests/test_mt_hardening.fs`: randomized 0B–98KB allocator, 3-stage cross-thread alloc/realloc/free, and sustained mixed soak) pass natively on Linux x86-64 across all four `--memory=*` modes (`off`, `fast`, `strict`, `provenance`) and cross-compiled to Win64 PE32+ verified under Wine. Native bare-metal Windows verification remains a pre-release requirement (see [docs/benchmark_methodology.md](docs/benchmark_methodology.md)).
 
-See [docs/spec.md](docs/spec.md) and [docs/concurrency.md](docs/concurrency.md) for the complete FicshScript 1.0.0 language and concurrency specifications.
+See [docs/spec.md](docs/spec.md), [docs/concurrency.md](docs/concurrency.md), and [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the complete language, concurrency, and benchmark specifications.

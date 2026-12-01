@@ -155,7 +155,13 @@ if objdump -d build/test_mt_stress_fast | grep -E "[[:space:]]($FORBIDDEN)[[:spa
     exit 1
 fi
 
-# 9e. Win64 PE32+ Multithreading Verification under Wine (not bare-metal Windows)
+# 9e. Pre-Release Hardening: Randomized Allocator (0B..98KB), 3-Stage Cross-Thread Frees & 1.5s Soak (all 4 memory modes)
+for mode in fast strict provenance off; do
+    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_hardening.fs -o build/test_mt_hardening_$mode
+    ./build/test_mt_hardening_$mode
+done
+
+# 9f. Win64 PE32+ Multithreading & Hardening Verification under Wine (not bare-metal Windows)
 if command -v wine >/dev/null 2>&1; then
     ./build/ficshc -O2 --target=x86_64-windows tests/test_mt_litmus.fs -o build/test_mt_litmus.exe
     WINEDEBUG=-all wine build/test_mt_litmus.exe
@@ -163,7 +169,11 @@ if command -v wine >/dev/null 2>&1; then
     WINEDEBUG=-all wine build/test_mt_stress_fast.exe
     ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_stress.fs -o build/test_mt_stress_strict.exe
     WINEDEBUG=-all wine build/test_mt_stress_strict.exe
-    echo "  OK: Win64 PE32+ MT litmus & stress suites verified under Wine!"
+    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_hardening.fs -o build/test_mt_hardening_fast.exe
+    WINEDEBUG=-all wine build/test_mt_hardening_fast.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_hardening.fs -o build/test_mt_hardening_strict.exe
+    WINEDEBUG=-all wine build/test_mt_hardening_strict.exe
+    echo "  OK: Win64 PE32+ MT litmus, stress & hardening suites verified under Wine!"
 fi
 
 echo ""

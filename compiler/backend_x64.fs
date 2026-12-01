@@ -1430,6 +1430,16 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
     }
 }
 
+fn normalize_narrow_gpr(reg: i64, tid: i64) {
+    let dk = g_types[tid].kind
+    if dk == TypeKind.U8       { enc_zext8(reg, reg) }
+    else if dk == TypeKind.I8  { enc_sext8(reg, reg) }
+    else if dk == TypeKind.U16 { enc_zext16(reg, reg) }
+    else if dk == TypeKind.I16 { enc_sext16(reg, reg) }
+    else if dk == TypeKind.U32 { enc_mov32_rr(reg, reg) }
+    else if dk == TypeKind.I32 { enc_sext32(reg, reg) }
+}
+
 // --- Compile One Function fi to x86-64 Machine Code ---
 fn codegen_fn(fi: i64) {
     ra_allocate_fn(fi)
@@ -1831,6 +1841,7 @@ fn codegen_fn(fi: i64) {
         if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
             let dr = g_ra_reg[inst.dst]
             let ar = g_ra_reg[inst.a]
+            let need_norm = (op == IROp.Add || op == IROp.Sub)
             var opc: i64 = 0x01
             var ext: i64 = 0
             if op == IROp.Sub      { opc = 0x29; ext = 5 }
@@ -1842,14 +1853,18 @@ fn codegen_fn(fi: i64) {
                 let imm = g_ra_cval[inst.b]
                 if op == IROp.Add && dr >= 0 && ar >= 0 && dr != ar {
                     enc_lea_disp(dr, ar, imm)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if op == IROp.Sub && dr >= 0 && ar >= 0 && dr != ar && imm > -2147483648 {
                     enc_lea_disp(dr, ar, -imm)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 {
                     if ar != dr { load_gpr_into(inst.a, dr) }
                     enc_alu_ri(ext, dr, imm)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     enc_alu_ri(ext, REG_RAX, imm)
+                    if need_norm { normalize_narrow_gpr(REG_RAX, inst.tid) }
                     store_gpr_from(inst.dst, REG_RAX)
                 }
             } else {
@@ -1857,17 +1872,21 @@ fn codegen_fn(fi: i64) {
                 if dr >= 0 && dr == ar {
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_alu_rr(opc, dr, br)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr == br_raw && op != IROp.Sub {
                     let ar2 = load_gpr(inst.a, REG_RCX)
                     enc_alu_rr(opc, dr, ar2)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr != br_raw {
                     load_gpr_into(inst.a, dr)
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_alu_rr(opc, dr, br)
+                    if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_alu_rr(opc, REG_RAX, br)
+                    if need_norm { normalize_narrow_gpr(REG_RAX, inst.tid) }
                     store_gpr_from(inst.dst, REG_RAX)
                 }
             }
@@ -1881,6 +1900,7 @@ fn codegen_fn(fi: i64) {
                 var out_r = REG_RAX
                 if dr >= 0 { out_r = dr }
                 enc_imul_rri(out_r, ar2, g_ra_cval[inst.b])
+                normalize_narrow_gpr(out_r, inst.tid)
                 if dr < 0 { store_gpr_from(inst.dst, out_r) }
             } else {
                 let ar = g_ra_reg[inst.a]
@@ -1888,17 +1908,21 @@ fn codegen_fn(fi: i64) {
                 if dr >= 0 && dr == ar {
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_imul_rr(dr, br)
+                    normalize_narrow_gpr(dr, inst.tid)
                 } else if dr >= 0 && dr == br_raw {
                     let ar2 = load_gpr(inst.a, REG_RCX)
                     enc_imul_rr(dr, ar2)
+                    normalize_narrow_gpr(dr, inst.tid)
                 } else if dr >= 0 && dr != br_raw {
                     load_gpr_into(inst.a, dr)
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_imul_rr(dr, br)
+                    normalize_narrow_gpr(dr, inst.tid)
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     let br = load_gpr(inst.b, REG_RCX)
                     enc_imul_rr(REG_RAX, br)
+                    normalize_narrow_gpr(REG_RAX, inst.tid)
                     store_gpr_from(inst.dst, REG_RAX)
                 }
             }
@@ -1916,8 +1940,10 @@ fn codegen_fn(fi: i64) {
                 enc_udiv(REG_RCX)
             }
             if op == IROp.SRem || op == IROp.URem {
+                normalize_narrow_gpr(REG_RDX, inst.tid)
                 store_gpr_from(inst.dst, REG_RDX)
             } else {
+                normalize_narrow_gpr(REG_RAX, inst.tid)
                 store_gpr_from(inst.dst, REG_RAX)
             }
             i += 1
@@ -1943,11 +1969,13 @@ fn codegen_fn(fi: i64) {
                 if dr >= 0 { out_r = dr }
                 if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
                 enc_shift_imm(sext, out_r, g_ra_cval[inst.b])
+                if op == IROp.Shl { normalize_narrow_gpr(out_r, inst.tid) }
                 if dr < 0 { store_gpr_from(inst.dst, out_r) }
             } else {
                 load_gpr_into(inst.a, REG_RAX)
                 load_gpr_into(inst.b, REG_RCX)
                 enc_shift_cl(sext, REG_RAX)
+                if op == IROp.Shl { normalize_narrow_gpr(REG_RAX, inst.tid) }
                 store_gpr_from(inst.dst, REG_RAX)
             }
             i += 1
@@ -1959,6 +1987,7 @@ fn codegen_fn(fi: i64) {
             if dr >= 0 { out_r = dr }
             if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
             enc_neg(out_r)
+            normalize_narrow_gpr(out_r, inst.tid)
             if dr < 0 { store_gpr_from(inst.dst, out_r) }
             i += 1
             continue
@@ -1969,6 +1998,7 @@ fn codegen_fn(fi: i64) {
             if dr >= 0 { out_r = dr }
             if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
             enc_not(out_r)
+            normalize_narrow_gpr(out_r, inst.tid)
             if dr < 0 { store_gpr_from(inst.dst, out_r) }
             i += 1
             continue

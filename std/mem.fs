@@ -13,9 +13,10 @@ import std.os
 //   0..14  : 32, 48, 64, 80, ..., 256 (16-byte steps -> O(1) cls = (total >> 4) - 2!)
 //   15..21 : 512, 1024, 2048, 4096, 8192, 16384, 32768 (3-step binary split!)
 const HEAP_NUM_CLASSES = 22
-const HEAP_NUM_SHARDS  = 32
+const HEAP_NUM_SHARDS  = 64
 
-// Cache-line-aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines -> zero false sharing!)
+// 128-byte aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines = 2 L2 spatial pairs -> zero false sharing!)
+@align(128)
 struct HeapShard {
     lock: u32,
     _pad0: u32,
@@ -25,8 +26,11 @@ struct HeapShard {
     _pad1: [7]u64,
 }
 
-var g_heap_shards: [32]HeapShard
+var g_heap_shards: [64]HeapShard
+// Read-mostly MT flag isolated on its own 64-byte cache line (zero false sharing with shards!)
+var g_mem_mt_pad0: [8]u64
 var g_mem_mt_enabled: i32 = 0
+var g_mem_mt_pad1: [8]u64
 
 // Publish multithreaded mode for both the heap allocator and runtime memory verifier.
 // Called automatically before thread creation; must be called once during single-threaded
@@ -62,7 +66,9 @@ fn heap_shard_unlock(sh: i64) {
 
 @inline(never)
 fn heap_slab_grow(sh: i64, block_sz: i64) -> *u8 {
-    let chunk: i64 = 512 * 1024
+    // 1MB virtual reservation per shard (demand-paged by OS): ensures consecutive thread slabs
+    // occupy disjoint 512KB ((p >> 19) & 63) verifier shard pairs even with arbitrary 4KB mmap offsets!
+    let chunk: i64 = 1024 * 1024
     let mem = os_mmap(chunk)
     if mem == null { return null as *u8 }
     g_heap_shards[sh].slab_ptr = mem + block_sz
@@ -110,13 +116,13 @@ fn heap_alloc(size: i64) -> *u8 {
             var sh: i64 = 0
             if mt {
                 // Fast 2-cycle thread-stack shard index (zero syscalls; consecutive OS thread stacks
-                // are >=8MB apart on Linux pthreads and >=1MB apart on Win64 -> 0 collisions up to 32 threads!)
+                // are >=8MB apart on Linux pthreads and >=1MB apart on Win64 -> 0 collisions up to 64 threads!)
                 var sp_probe: i64 = 0
                 let sp = (&sp_probe) as u64
                 comptime if os == "windows" {
-                    sh = ((sp >> 20) as i64) & 31
+                    sh = ((sp >> 20) as i64) & 63
                 } else {
-                    sh = ((sp >> 23) as i64) & 31
+                    sh = ((sp >> 23) as i64) & 63
                 }
                 heap_shard_lock(sh)
             }
@@ -197,7 +203,7 @@ fn heap_free(ptr: *u8) {
         let cls = tag & 255
         if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
             comptime if threading == "multi" {
-                let sh = (tag >> 8) & 31
+                let sh = (tag >> 8) & 63
                 let mt = (atomic_load_ord(&g_mem_mt_enabled, 1) != 0)
                 if mt { heap_shard_lock(sh) }
                 let link = raw as **u8

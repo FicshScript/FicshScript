@@ -126,7 +126,7 @@ All x86-64 lowering strictly obeys the **2008+ baseline ISA** (`--cpu=baseline`:
 
 ## 5. Thread-Safe Allocator, Runtime Verifier & External-Thread Contract
 
-- **Default builds**: Both [std/mem.fs](file:///home/gavin/Desktop/FicshScript/std/mem.fs) (32 cache-line-aligned thread-stack-sharded `HeapShard` arenas with 22 O(1) size classes each) and all runtime verification tiers in [mem_rt.fs](file:///home/gavin/Desktop/FicshScript/compiler/mem_rt.fs) (`fast` via 16 slab-sharded cache-line-aligned hash tables, `strict`, `provenance`) are thread-safe.
+- **Default builds**: Both [std/mem.fs](file:///home/gavin/Desktop/FicshScript/std/mem.fs) (64 128-byte-aligned thread-stack-sharded `HeapShard` arenas with 22 O(1) size classes each) and all runtime verification tiers in [mem_rt.fs](file:///home/gavin/Desktop/FicshScript/compiler/mem_rt.fs) (`fast` via 64 128-byte-aligned slab-sharded hash tables, `strict`, `provenance`) are thread-safe.
 - **Publication contract**:
   - `thread_spawn` / `thread_spawn_raw` publishes multithreaded mode (`mem_enable_mt()`, `seq_cst`) **before** invoking `pthread_create`/`CreateThread`.
   - **Externally created threads & FFI callbacks** (e.g., C libraries, audio/driver threads calling back into FicshScript): Programs receiving callbacks on non-FicshScript threads **must** call `mem_enable_mt()` once during single-threaded initialization before any external thread can invoke FicshScript code.

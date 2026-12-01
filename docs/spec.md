@@ -107,7 +107,7 @@ Functions may declare lifecycle roles via attributes (and standard `malloc`/`cal
 Zero-libc cross-platform modules targeting both Linux x86-64 and Windows x86-64:
 
 - `std/os.fs` — `os_read/write/open/close/mmap/munmap/exit/clock_ns/sleep_ms/rdtsc` (Linux syscalls / `kernel32.dll`).
-- `std/mem.fs` — Thread-safe 32-shard cache-line-aligned 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap (`heap_alloc`, `heap_free`, `heap_realloc`, `mem_enable_mt`, `mem_is_mt`), `Arena`, generic generational `Handle[T]` + `Pool[T]`, byte/string/FNV-1a helpers. All locking compiles out under `--single-threaded`.
+- `std/mem.fs` — Thread-safe 64-shard 128-byte-aligned 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap (`heap_alloc`, `heap_free`, `heap_realloc`, `mem_enable_mt`, `mem_is_mt`), `Arena`, generic generational `Handle[T]` + `Pool[T]`, byte/string/FNV-1a helpers. All locking compiles out under `--single-threaded`.
 - `std/collections.fs` — Generic `Vec[T]`, `RingBuf[T]`, and `MapI64[V]`.
 - `std/fmt.fs` — `StrBuf` string builder and `fmt_parse_i64`.
 - `std/io.fs` — Zero-libc stdout/stderr printing (`io_print`, `io_println`, `io_print_i64`, `io_print_f64`, `io_print_hex`).

@@ -229,8 +229,8 @@ fn emit_elf64_static(out_path: *u8) {
     let rw_file_off = align_up(rx_end, 4096)
     let rw_vaddr    = ELF_VADDR_BASE + rw_file_off
     let data_len    = g_data_buf.len
-    let bss_off_in_rw = align_up(data_len, 16)
-    var bss_sz      = align_up(g_bss_size, 16)
+    let bss_off_in_rw = align_up(data_len, 128)
+    var bss_sz      = align_up(g_bss_size, 128)
     if bss_sz < 4096 { bss_sz = 4096 }
     let rw_memsz    = bss_off_in_rw + bss_sz
 
@@ -340,12 +340,12 @@ fn emit_elf64_dynamic(out_path: *u8) {
     let got_off_rw  = align_up(dyn_off_rw + dyn_sz, 8)
     let got_sz      = g_ext_fn_cnt * 8
 
-    let data_off_rw = align_up(got_off_rw + got_sz, 16)
+    let data_off_rw = align_up(got_off_rw + got_sz, 128)
     let data_len    = g_data_buf.len
     let rw_filesz   = data_off_rw + data_len
 
-    let bss_off_rw  = align_up(rw_filesz, 16)
-    var bss_sz      = align_up(g_bss_size, 16)
+    let bss_off_rw  = align_up(rw_filesz, 128)
+    var bss_sz      = align_up(g_bss_size, 128)
     if bss_sz < 4096 { bss_sz = 4096 }
     let rw_memsz    = bss_off_rw + bss_sz
 

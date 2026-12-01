@@ -194,6 +194,17 @@ fn count_defs_and_uses(fi: i64) {
 }
 
 // --- Pass 2: Constant Folding, Algebraic Simplification & Strength Reduction ---
+fn trunc_const_for_tid(val: i64, tid: i64) -> i64 {
+    let dk = g_types[tid].kind
+    if dk == TypeKind.U8  { return val & 0xFF }
+    if dk == TypeKind.I8  { return (val << 56) >> 56 }
+    if dk == TypeKind.U16 { return val & 0xFFFF }
+    if dk == TypeKind.I16 { return (val << 48) >> 48 }
+    if dk == TypeKind.U32 { return val & 0xFFFFFFFF }
+    if dk == TypeKind.I32 { return (val << 32) >> 32 }
+    return val
+}
+
 fn opt_const_fold_fn(fi: i64) -> i64 {
     count_defs_and_uses(fi)
     var changed: i64 = 0
@@ -303,8 +314,8 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         // Unary constant folding
         if a_const && (op == IROp.Neg || op == IROp.BitNot || op == IROp.LNot) {
             var res: i64 = 0
-            if op == IROp.Neg    { res = -av }
-            else if op == IROp.BitNot { res = ~av }
+            if op == IROp.Neg    { res = trunc_const_for_tid(-av, inst.tid) }
+            else if op == IROp.BitNot { res = trunc_const_for_tid(~av, inst.tid) }
             else { if av == 0 { res = 1 } else { res = 0 } }
             inst.op = IROp.ConstI
             inst.a = -1
@@ -319,15 +330,15 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         if a_const && b_const && op >= IROp.Add && op <= IROp.UGe {
             var ok: bool = true
             var res: i64 = 0
-            if op == IROp.Add       { res = av + bv }
-            else if op == IROp.Sub  { res = av - bv }
-            else if op == IROp.Mul  { res = av * bv }
-            else if op == IROp.SDiv && bv != 0 { res = av / bv }
-            else if op == IROp.SRem && bv != 0 { res = av % bv }
+            if op == IROp.Add       { res = trunc_const_for_tid(av + bv, inst.tid) }
+            else if op == IROp.Sub  { res = trunc_const_for_tid(av - bv, inst.tid) }
+            else if op == IROp.Mul  { res = trunc_const_for_tid(av * bv, inst.tid) }
+            else if op == IROp.SDiv && bv != 0 { res = trunc_const_for_tid(av / bv, inst.tid) }
+            else if op == IROp.SRem && bv != 0 { res = trunc_const_for_tid(av % bv, inst.tid) }
             else if op == IROp.And  { res = av & bv }
             else if op == IROp.Or   { res = av | bv }
             else if op == IROp.Xor  { res = av ^ bv }
-            else if op == IROp.Shl  { res = av << bv }
+            else if op == IROp.Shl  { res = trunc_const_for_tid(av << bv, inst.tid) }
             else if op == IROp.Sar  { res = av >> bv }
             else if op == IROp.Eq   { res = (av == bv) as i64 }
             else if op == IROp.Ne   { res = (av != bv) as i64 }
@@ -834,7 +845,7 @@ fn opt_addr_fold_fn(fi: i64) -> i64 {
 // --- Pass 4: Multi-Block Small Function Inlining ---
 fn can_inline_callee(callee: i64) -> bool {
     if g_funcs[callee].defined == 0 { return false }
-    if g_funcs[callee].is_runtime_fn != 0 { return false }
+    if g_funcs[callee].is_runtime_fn != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
     if g_funcs[callee].inline_hint == InlineHint.Never { return false }
     if type_is_aggregate(g_funcs[callee].ret_tid) { return false }
     let cnt = g_funcs[callee].ir_count

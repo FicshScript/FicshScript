@@ -1028,13 +1028,20 @@ fn tpool_destroy(tp: *ThreadPool) {
 }
 
 // --- Lock-Free Chunk-Claiming parallel_for (Caller Participates; Zero Allocs) ---
+// Cache-line-isolated layout prevents false sharing between hot atomic cursor,
+// read-only task metadata, and completion synchronization fields.
 struct ParForState {
-    cursor: AtomicI64,
-    remaining: AtomicI64,
+    // Cache line 0: read-only fields during chunk execution
     count: i64,
     chunk: i64,
     work: fn(i64, i64, *void),
     ctx: *void,
+    _pad0: [4]u64,
+    // Cache line 1: hot atomic work-stealing cursor
+    cursor: AtomicI64,
+    _pad1: [7]u64,
+    // Cache line 2: completion notification fields
+    remaining: AtomicI64,
     done: bool,
     mtx: Mutex,
     done_cv: CondVar,
