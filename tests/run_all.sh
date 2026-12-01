@@ -45,9 +45,13 @@ echo "[Step 4/10] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E
 ./build/ficshc -O2 tests/test_phase1.fs -o build/test_phase1
 ./build/test_phase1
 ./build/ficshc -O2 --cpu=x86-64-v3 tests/test_phase2_avx2.fs -o build/test_phase2_avx2_v3
-./build/test_phase2_avx2_v3
-./build/ficshc -O2 --cpu=native tests/test_phase2_avx2.fs -o build/test_phase2_avx2_native
-./build/test_phase2_avx2_native
+if grep -q "avx2" /proc/cpuinfo 2>/dev/null && grep -q "fma" /proc/cpuinfo 2>/dev/null; then
+    ./build/test_phase2_avx2_v3
+    ./build/ficshc -O2 --cpu=native tests/test_phase2_avx2.fs -o build/test_phase2_avx2_native
+    ./build/test_phase2_avx2_native
+else
+    echo "  (host CPU lacks AVX2/FMA; compiled v3 binary and skipping runtime execution)"
+fi
 if ./build/ficshc -O2 --cpu=baseline tests/test_phase2_avx2.fs -o build/tmp_reject >/dev/null 2>&1; then
     echo "FAIL: baseline accepted AVX2!"
     exit 1
@@ -64,7 +68,11 @@ done
 echo "  OK: Phase B/C magic-div, unroll & 0-trip suite passed across -O0/-O1/-O2/-O3/-Os/-Oz!"
 for cpu in baseline x86-64-v2 x86-64-v3 native; do
     ./build/ficshc -O2 --cpu=$cpu tests/test_phase_d_autovec.fs -o build/test_d_$cpu
-    ./build/test_d_$cpu >/dev/null
+    if [ "$cpu" = "baseline" ] || [ "$cpu" = "native" ] || \
+       ([ "$cpu" = "x86-64-v2" ] && grep -q "sse4_2" /proc/cpuinfo 2>/dev/null) || \
+       ([ "$cpu" = "x86-64-v3" ] && grep -q "avx2" /proc/cpuinfo 2>/dev/null); then
+        ./build/test_d_$cpu >/dev/null
+    fi
 done
 ./build/ficshc -O3 --cpu=native --fast-math tests/test_phase_d_autovec.fs -o build/test_d_fm
 ./build/test_d_fm >/dev/null

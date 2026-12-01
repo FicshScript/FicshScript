@@ -1,4 +1,6 @@
-# FicshScript 1.0.0
+# FicshScript
+
+> **Status: Pre-1.0.0 Development Milestone** — Self-hosted, hex-zero verified on Linux x86-64 with cross-compiled Windows x86-64 PE32+ suites verified under Wine and wired for native Windows GitHub Actions CI (`.github/workflows/ci.yml`). Formal `v1.0.0` tagging is reserved until native Windows CI and independent verification complete.
 
 A standalone, general-purpose, low-level native systems programming language forged from **absolute hex-zero purity** — **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
 
@@ -10,18 +12,34 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 # 1. Clean-room hex-zero bootstrap (252-byte hex0 -> bit-for-bit stage2 == stage3 self-hosted ficshc)
 ./bootstrap.sh
 
-# 2. Run the full 10-step 1.0.0 regression suite (Linux + Win64 under Wine + MT litmus/stress + ISA purity + fuzzing)
+# 2. Run the full 10-step clean-room regression suite (Linux + Win64 under Wine + MT litmus/stress/hardening + ISA purity + fuzzing)
 ./tests/run_all.sh
 
 # 3. Compile a native Linux x86-64 binary (default: -O2 --cpu=baseline --memory=fast)
 ./build/ficshc my_app.fs -o my_app
 
-# 4. Bare-metal opt-out + host AVX2/FMA
+# 4. Bare-metal opt-out + host AVX2/FMA (or --single-threaded to compile out allocator/verifier locks)
 ./build/ficshc -O2 --cpu=native --memory=off my_app.fs -o my_app
 
 # 5. Cross-compile a native Windows x86-64 PE32+ .exe straight from Linux
 ./build/ficshc --target=x86_64-windows -O2 my_app.fs -o my_app.exe
+
+# 6. Build the 24-binary native Windows PE32+ verification bundle
+./tests/build_win64_suite.sh build/win64_ci
 ```
+
+## Repository Layout
+
+| Directory | Contents |
+|---|---|
+| `stage0/` | Hex-zero bootstrap chain (`hex0.hex0`, `hex1.hex0`, `m0.hex1`, `x86_64.m0`) |
+| `stage1/` | Seed FicshScript Core compiler written in `m0` assembly (`fs1_*.m0`) |
+| `compiler/` | Self-hosted optimizing FicshScript compiler (`ficshc`, 14 `.fs` modules) |
+| `std/` | Cross-platform standard library (`os`, `mem`, `collections`, `fmt`, `io`, `math`, `sync`, `net`, `testing`) |
+| `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
+| `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
+| `docs/` | Language specification ([spec.md](docs/spec.md)), concurrency specification ([concurrency.md](docs/concurrency.md)), and benchmark methodology ([benchmark_methodology.md](docs/benchmark_methodology.md)) |
+| `.github/workflows/` | Automated clean-room Linux bootstrap CI + native Windows x86-64 execution CI ([ci.yml](.github/workflows/ci.yml)) |
 
 ## The Hex-Zero Purity Tower
 
@@ -33,9 +51,9 @@ Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./boo
 | 1 | `build/hex1` | 776 B | `hex0` | Symbolic labels, `%rel32`/`@abs64`/`&u32`/`$u64` |
 | 2 | `build/m0` | 2,800 B | `hex1` | Macro assembler + alignment + diagnostics |
 | 3 | `build/fs1` | 19,583 B | `m0` | Seed FicshScript Core compiler (`stage1/fs1_*.m0`) |
-| 4a | `build/ficshc_s1` | 645 KB | `fs1` | Stage-1 self-hosted compiler (`compiler/*.fs`) |
-| 4b | `build/ficshc_s2` | 507 KB | `ficshc_s1 -O2` | Self-hosted optimizing compiler |
-| 4c | `build/ficshc` (`s3`) | 507 KB | `ficshc_s2 -O2` | **Triple-stage fixpoint: `sha256(s2) == sha256(s3)`** (verified in both `--memory=fast` and `--memory=off`) |
+| 4a | `build/ficshc_s1` | 706 KB | `fs1` | Stage-1 self-hosted compiler (`compiler/*.fs`) |
+| 4b | `build/ficshc_s2` | 562 KB | `ficshc_s1 -O2` | Self-hosted optimizing compiler |
+| 4c | `build/ficshc` (`s3`) | 562 KB | `ficshc_s2 -O2` | **Triple-stage fixpoint: `sha256(s2) == sha256(s3)`** (verified in both `--memory=fast` and `--memory=off`) |
 
 ## Core Features (1.0.0)
 

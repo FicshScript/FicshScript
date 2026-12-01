@@ -6,7 +6,7 @@ This document defines the exact, reproducible methodology for benchmarking Ficsh
 
 ## 1. Testbed & Environment Recording
 
-Every benchmark run executed via [benchmarks/run_mt_benchmarks.sh](file:///home/gavin/Desktop/FicshScript/benchmarks/run_mt_benchmarks.sh) (or [benchmarks/run_benchmarks.sh](file:///home/gavin/Desktop/FicshScript/benchmarks/run_benchmarks.sh)) records:
+Every benchmark run executed via [benchmarks/run_mt_benchmarks.sh](../benchmarks/run_mt_benchmarks.sh) (or [benchmarks/run_benchmarks.sh](../benchmarks/run_benchmarks.sh)) records:
 - UTC timestamp, git commit SHA, and `ficshc --version` output.
 - Host OS/kernel (`uname -srm`), CPU model, physical core vs logical CPU counts (`lscpu -p=CPU,CORE`), and active frequency governor (`/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`).
 - Exact compiler flags (`-O2 --cpu=baseline` default unless testing a specific `-O*` or `--cpu=*` profile).
