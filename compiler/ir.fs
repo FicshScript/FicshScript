@@ -234,6 +234,18 @@ enum IROp {
     NullTrap   = 103, // a = ptr, imm = line_num -> trap if ptr == 0
     MemCheck   = 104, // a = ptr, imm = size, aux = line_num -> strict/provenance access check
     ProvCheck  = 105, // a = base_ptr, b = derived_ptr, imm = size, aux = line_num -> provenance check
+
+    // Architecture-Independent Atomic Operations (8/16/32/64-bit int/bool/ptr + explicit memory ordering)
+    AtomicLoad     = 110, // dst = atomic_load(a), imm = ord, tid = elem_tid
+    AtomicStore    = 111, // atomic_store(a, b), imm = ord, tid = elem_tid
+    AtomicXchg     = 112, // dst = atomic_xchg(a, b), imm = ord, tid = elem_tid
+    AtomicCas      = 113, // dst = old_val; cas(a, expected=b, desired=aux), imm = succ|(fail<<4), tid = elem_tid
+    AtomicFetchAdd = 114, // dst = fetch_add(a, b), imm = ord, tid = elem_tid
+    AtomicFetchSub = 115, // dst = fetch_sub(a, b), imm = ord, tid = elem_tid
+    AtomicFetchAnd = 116, // dst = fetch_and(a, b), imm = ord, tid = elem_tid
+    AtomicFetchOr  = 117, // dst = fetch_or(a, b), imm = ord, tid = elem_tid
+    AtomicFetchXor = 118, // dst = fetch_xor(a, b), imm = ord, tid = elem_tid
+    AtomicFence    = 119, // atomic_fence(imm = ord)
 }
 
 struct IRInst {
@@ -655,8 +667,18 @@ fn ir_op_name(op: i64) -> *u8 {
     if op == IROp.Ret        { return "ret" }
     if op == IROp.BoundsTrap { return "bounds_trap" }
     if op == IROp.NullTrap   { return "null_trap" }
-    if op == IROp.MemCheck   { return "mem_check" }
-    if op == IROp.ProvCheck  { return "prov_check" }
+    if op == IROp.MemCheck       { return "mem_check" }
+    if op == IROp.ProvCheck      { return "prov_check" }
+    if op == IROp.AtomicLoad     { return "atomic_load" }
+    if op == IROp.AtomicStore    { return "atomic_store" }
+    if op == IROp.AtomicXchg     { return "atomic_xchg" }
+    if op == IROp.AtomicCas      { return "atomic_cas" }
+    if op == IROp.AtomicFetchAdd { return "atomic_fadd" }
+    if op == IROp.AtomicFetchSub { return "atomic_fsub" }
+    if op == IROp.AtomicFetchAnd { return "atomic_fand" }
+    if op == IROp.AtomicFetchOr  { return "atomic_for" }
+    if op == IROp.AtomicFetchXor { return "atomic_fxor" }
+    if op == IROp.AtomicFence    { return "atomic_fence" }
     return "op?"
 }
 

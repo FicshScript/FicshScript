@@ -701,3 +701,77 @@ fn enc_vextractf128(dst_xmm: i64, src_ymm: i64, imm8: i64) {
 fn enc_vzeroupper() {
     buf_u8(&g_code, 0xC5); buf_u8(&g_code, 0xF8); buf_u8(&g_code, 0x77)
 }
+
+// --- 2008+ Baseline x86-64 Atomic Encoders (8 / 16 / 32 / 64-bit) ---
+// xchg [base], reg (implicit hardware LOCK on memory operands!)
+fn enc_xchg_mr(sz: i64, base: i64, reg: i64) {
+    if sz == 1 {
+        if reg >= 4 || base >= 8 { enc_rex_always(0, reg >> 3, 0, base >> 3) }
+        buf_u8(&g_code, 0x86)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 2 {
+        buf_u8(&g_code, 0x66)
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x87)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 4 {
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x87)
+        enc_mem_disp(reg, base, 0)
+    } else {
+        enc_rex_always(1, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x87)
+        enc_mem_disp(reg, base, 0)
+    }
+}
+
+// lock xadd [base], reg (atomically adds reg to [base] and places old [base] into reg)
+fn enc_lock_xadd_mr(sz: i64, base: i64, reg: i64) {
+    buf_u8(&g_code, 0xF0) // LOCK
+    if sz == 1 {
+        if reg >= 4 || base >= 8 { enc_rex_always(0, reg >> 3, 0, base >> 3) }
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xC0)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 2 {
+        buf_u8(&g_code, 0x66)
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xC1)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 4 {
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xC1)
+        enc_mem_disp(reg, base, 0)
+    } else {
+        enc_rex_always(1, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xC1)
+        enc_mem_disp(reg, base, 0)
+    }
+}
+
+// lock cmpxchg [base], reg (compares [base] with AL/AX/EAX/RAX; if eq stores reg, else loads [base] -> RAX)
+fn enc_lock_cmpxchg_mr(sz: i64, base: i64, reg: i64) {
+    buf_u8(&g_code, 0xF0) // LOCK
+    if sz == 1 {
+        if reg >= 4 || base >= 8 { enc_rex_always(0, reg >> 3, 0, base >> 3) }
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xB0)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 2 {
+        buf_u8(&g_code, 0x66)
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xB1)
+        enc_mem_disp(reg, base, 0)
+    } else if sz == 4 {
+        enc_rex(0, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xB1)
+        enc_mem_disp(reg, base, 0)
+    } else {
+        enc_rex_always(1, reg >> 3, 0, base >> 3)
+        buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xB1)
+        enc_mem_disp(reg, base, 0)
+    }
+}
+
+// mfence (0F AE F0, baseline SSE2)
+fn enc_mfence() {
+    buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xAE); buf_u8(&g_code, 0xF0)
+}

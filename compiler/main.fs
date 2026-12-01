@@ -19,6 +19,7 @@ fn print_usage() {
     eprint_cstr("  -O0 / -O1 / -O2 / -O3       Optimization level (default: -O2)\n")
     eprint_cstr("  -Os / -Oz                   Optimize for executable size\n")
     eprint_cstr("  --fast-math                 Allow relaxed floating-point transformations\n")
+    eprint_cstr("  --single-threaded           Compile out allocator & verifier thread locks\n")
     eprint_cstr("  --memory=fast|strict|provenance|off   Runtime verification mode (default: fast)\n")
     eprint_cstr("  --no-mem-audit              Disable compile-time static alloc/free auditor\n")
     eprint_cstr("  --mem-warnings-as-errors    Promote static memory warnings to errors\n")
@@ -111,6 +112,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     g_opt_level = 2
     g_opt_size = 0
     g_fast_math = 0
+    g_single_threaded = 0
     g_mem_mode = 1
     g_mem_audit = 1
     g_mem_werror = 0
@@ -205,6 +207,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if cstr_eq(arg, "-Os") { g_opt_level = 2; g_opt_size = 1; g_emit_debug = 1; i += 1; continue }
         if cstr_eq(arg, "-Oz") { g_opt_level = 2; g_opt_size = 2; g_emit_debug = 0; i += 1; continue }
         if cstr_eq(arg, "--fast-math") { g_fast_math = 1; i += 1; continue }
+        if cstr_eq(arg, "--single-threaded") { g_single_threaded = 1; i += 1; continue }
         if cstr_eq(arg, "--dump-ir") || cstr_eq(arg, "--dump-ir=post") { g_dump_ir = 1; i += 1; continue }
         if cstr_eq(arg, "--dump-ir=pre") { g_dump_ir = 2; i += 1; continue }
         if cstr_eq(arg, "--dump-ir=all") { g_dump_ir = 3; i += 1; continue }

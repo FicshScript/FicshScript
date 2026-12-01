@@ -11,12 +11,12 @@ echo "  FicshScript 1.0.0 Clean-Room Verification & Regression Suite"
 echo "=============================================================================="
 
 echo ""
-echo "[Step 1/9] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
+echo "[Step 1/10] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
 rm -rf build
 ./bootstrap.sh
 
 echo ""
-echo "[Step 2/9] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
+echo "[Step 2/10] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
 COMP_SRCS="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
@@ -27,7 +27,7 @@ cmp build/ficshc_off_s2 build/ficshc_off_s3
 echo "  OK: Both --memory=fast and --memory=off fixpoints are bit-for-bit identical!"
 
 echo ""
-echo "[Step 3/9] Auditing baseline x86-64 (2008+) ISA purity (ZERO post-SSE3 insns)..."
+echo "[Step 3/10] Auditing baseline x86-64 (2008+) ISA purity (ZERO post-SSE3 insns)..."
 FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
 if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: Non-baseline instruction detected in build/ficshc!"
@@ -41,7 +41,7 @@ fi
 echo "  OK: ZERO SSE4.1/4.2/POPCNT/BMI/AVX/FMA instructions in baseline binaries!"
 
 echo ""
-echo "[Step 4/9] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E opt suites..."
+echo "[Step 4/10] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E opt suites..."
 ./build/ficshc -O2 tests/test_phase1.fs -o build/test_phase1
 ./build/test_phase1
 ./build/ficshc -O2 --cpu=x86-64-v3 tests/test_phase2_avx2.fs -o build/test_phase2_avx2_v3
@@ -75,20 +75,20 @@ fi
 echo "  OK: Phase D auto-vectorization + runtime alias guard passed across all CPU profiles!"
 
 echo ""
-echo "[Step 5/9] Verifying native ELF64 debug symbol table (objdump -t)..."
+echo "[Step 5/10] Verifying native ELF64 debug symbol table (objdump -t)..."
 objdump -t build/test_phase1 | grep -q " main$"
 echo "  OK: Native ELF64 .symtab resolves FicshScript symbols!"
 
 echo ""
-echo "[Step 6/9] Static CFG Memory Auditor regression suite..."
+echo "[Step 6/10] Static CFG Memory Auditor regression suite..."
 ./tests/test_mem_audit.sh
 
 echo ""
-echo "[Step 7/9] Tiered Runtime Memory Verification regression suite (all 4 modes)..."
+echo "[Step 7/10] Tiered Runtime Memory Verification regression suite (all 4 modes)..."
 ./tests/test_mem_rt.sh
 
 echo ""
-echo "[Step 8/9] Full Cross-Platform Stdlib suite (Linux all 4 modes + Win64 PE32+ under Wine)..."
+echo "[Step 8/10] Full Cross-Platform Stdlib suite (Linux all 4 modes + Win64 PE32+ under Wine)..."
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
     ./build/test_std_full_$mode
@@ -110,7 +110,64 @@ else
 fi
 
 echo ""
-echo "[Step 9/9] Malformed-input & CLI fuzz diagnostic suite (zero crashes)..."
+echo "[Step 9/10] First-Class Multithreading: atomics, litmus, stress (all 4 memory modes + Wine)..."
+# 9a. Verify compile-time rejection of invalid atomic memory orderings
+for bad_code in \
+    'fn main() -> i64 { var x: i64 = 0; return atomic_load_ord(&x, 2) }' \
+    'fn main() -> i64 { var x: i64 = 0; atomic_store_ord(&x, 1, 1); return 0 }' \
+    'fn main() -> i64 { var x: i64 = 0; var e: i64 = 0; atomic_cas_ord(&x, &e, 1, 2, 1); return 0 }' \
+    'fn main() -> i64 { atomic_fence_ord(0); return 0 }'
+do
+    printf '%s\n' "$bad_code" > build/tmp_bad_ord.fs
+    if ./build/ficshc build/tmp_bad_ord.fs -o build/tmp_bad_ord >/dev/null 2>&1; then
+        echo "FAIL: invalid atomic ordering accepted: $bad_code"
+        exit 1
+    fi
+done
+rm -f build/tmp_bad_ord.fs build/tmp_bad_ord
+echo "  OK: Invalid atomic memory orderings cleanly rejected at compile time!"
+
+# 9b. Verify --single-threaded compiles out locks in allocator & verifier
+./build/ficshc -O2 --single-threaded --memory=fast tests/test_std_full.fs -o build/test_st_audit
+for fn_name in heap_alloc heap_free __ficsh_rt_on_alloc; do
+    if objdump -d build/test_st_audit | awk "/<$fn_name>:/,/^$/" | grep -qE "lock |xchg |pause"; then
+        echo "FAIL: Lock/atomic instruction leaked into --single-threaded $fn_name!"
+        exit 1
+    fi
+done
+echo "  OK: --single-threaded compiles out all allocator & verifier locking instructions!"
+
+# 9c. Atomic & Memory-Ordering Litmus Suite (Linux + baseline ISA audit + Wine)
+./build/ficshc -O2 --cpu=baseline tests/test_mt_litmus.fs -o build/test_mt_litmus
+if objdump -d build/test_mt_litmus | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
+    echo "FAIL: Non-baseline instruction leaked into test_mt_litmus!"
+    exit 1
+fi
+./build/test_mt_litmus
+
+# 9d. High-Contention Multithreading & Concurrent Allocator Stress Suite (Linux all 4 memory modes)
+for mode in fast strict provenance off; do
+    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_stress.fs -o build/test_mt_stress_$mode
+    ./build/test_mt_stress_$mode
+done
+if objdump -d build/test_mt_stress_fast | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
+    echo "FAIL: Non-baseline instruction leaked into test_mt_stress_fast!"
+    exit 1
+fi
+
+# 9e. Win64 PE32+ Multithreading Verification under Wine (not bare-metal Windows)
+if command -v wine >/dev/null 2>&1; then
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_mt_litmus.fs -o build/test_mt_litmus.exe
+    WINEDEBUG=-all wine build/test_mt_litmus.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_stress.fs -o build/test_mt_stress_fast.exe
+    WINEDEBUG=-all wine build/test_mt_stress_fast.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_stress.fs -o build/test_mt_stress_strict.exe
+    WINEDEBUG=-all wine build/test_mt_stress_strict.exe
+    echo "  OK: Win64 PE32+ MT litmus & stress suites verified under Wine!"
+fi
+
+echo ""
+echo "[Step 10/10] Malformed-input & CLI fuzz diagnostic suite (zero crashes)..."
 ./tests/test_fuzz_errors.sh
 
 echo ""

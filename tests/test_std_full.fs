@@ -188,10 +188,11 @@ fn main() -> i64 {
     sync_pause()
     var w1 = WorkerArg { start: 1, end: 500, result: 0 }
     var w2 = WorkerArg { start: 501, end: 1000, result: 0 }
-    let t1 = thread_spawn(worker_sum, (&w1) as *void)
-    let t2 = thread_spawn(worker_sum, (&w2) as *void)
-    thread_join(t1)
-    thread_join(t2)
+    var t1 = thread_spawn_raw(worker_sum, (&w1) as *void)
+    var t2 = thread_spawn_raw(worker_sum, (&w2) as *void)
+    test_expect(thread_valid(t1) && thread_valid(t2), "OS threads spawned cleanly")
+    test_expect(thread_join(&t1), "thread_join t1")
+    test_expect(thread_join(&t2), "thread_join t2")
     test_eq_i64(w1.result + w2.result, 500500, "2 OS threads sum 1..1000 == 500500")
 
     // 8. TCP Loopback Server + Client (std/net)
@@ -202,7 +203,7 @@ fn main() -> i64 {
     test_expect(lfd >= 0, "net_tcp_listen on 127.0.0.1:19473 succeeds")
     if lfd >= 0 {
         var sarg = NetServerArg { listen_fd: lfd, ok: 0 }
-        let st = thread_spawn(tcp_server_worker, (&sarg) as *void)
+        var st = thread_spawn_raw(tcp_server_worker, (&sarg) as *void)
         os_sleep_ms(10)
         let cfd = net_tcp_connect(loopback, port)
         test_expect(cfd >= 0, "net_tcp_connect succeeds")
@@ -214,7 +215,7 @@ fn main() -> i64 {
             test_expect(rn == 7 && str_equal(&rbuf[0], "PONG-FS"), "TCP client received PONG-FS")
             net_close(cfd)
         }
-        thread_join(st)
+        thread_join(&st)
         net_close(lfd)
         test_eq_i64(sarg.ok, 1, "TCP server validated PING-FS")
     }

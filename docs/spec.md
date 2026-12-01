@@ -107,12 +107,12 @@ Functions may declare lifecycle roles via attributes (and standard `malloc`/`cal
 Zero-libc cross-platform modules targeting both Linux x86-64 and Windows x86-64:
 
 - `std/os.fs` — `os_read/write/open/close/mmap/munmap/exit/clock_ns/sleep_ms/rdtsc` (Linux syscalls / `kernel32.dll`).
-- `std/mem.fs` — Size-class slab/mmap `@alloc`/`@free`/`@realloc` heap (`heap_alloc`, `heap_free`, `heap_realloc`), `Arena`, generic generational `Handle[T]` + `Pool[T]`, byte/string/FNV-1a helpers.
+- `std/mem.fs` — Thread-safe 32-shard cache-line-aligned 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap (`heap_alloc`, `heap_free`, `heap_realloc`, `mem_enable_mt`, `mem_is_mt`), `Arena`, generic generational `Handle[T]` + `Pool[T]`, byte/string/FNV-1a helpers. All locking compiles out under `--single-threaded`.
 - `std/collections.fs` — Generic `Vec[T]`, `RingBuf[T]`, and `MapI64[V]`.
 - `std/fmt.fs` — `StrBuf` string builder and `fmt_parse_i64`.
 - `std/io.fs` — Zero-libc stdout/stderr printing (`io_print`, `io_println`, `io_print_i64`, `io_print_f64`, `io_print_hex`).
 - `std/math.fs` — Pure-FicshScript trig (`sin_f64`, `cos_f64`), SIMD `dot_f32x4`, `Rng64`.
-- `std/sync.fs` — Hardware fences (`mfence`/`lfence`/`sfence`/`pause`) and OS threads (`thread_spawn`/`thread_join` via `pthread` / Win32 `CreateThread`).
+- `std/sync.fs` — First-class C-like concurrency (see [docs/concurrency.md](file:///home/gavin/Desktop/FicshScript/docs/concurrency.md)): memory ordering constants (`ORDER_RELAXED..ORDER_SEQ_CST`), zero-cost atomic wrappers (`AtomicBool`, `AtomicI32`, `AtomicU32`, `AtomicI64`, `AtomicU64`, `AtomicPtr[T]`), native OS threads (`Thread`, `thread_spawn[T]`, `thread_spawn_raw`, `thread_join`, `thread_detach`, `cpu_count`, `thread_id`, `thread_yield`), zero-init sync primitives (`SpinLock`, `Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`), bounded generic `Channel[T]`, explicit `ThreadPool`, and lock-free chunk-claiming `parallel_for`.
 - `std/net.fs` — Cross-platform TCP sockets (`net_init`, `net_tcp_listen`, `net_tcp_accept`, `net_tcp_connect`, `net_send`, `net_recv`, `net_close` via Linux syscalls / `ws2_32.dll`).
 - `std/testing.fs` — Minimal assertion framework (`test_expect`, `test_eq_i64`, `test_near_f64`, `test_finish`).
 
@@ -146,6 +146,7 @@ ficshc [options] file1.fs [file2.fs ...]
   -O0 / -O1 / -O2 / -O3                 Optimization level (default: -O2)
   -Os / -Oz                             Optimize for executable size
   --fast-math                           Allow relaxed floating-point transformations (e.g. FMA fusion)
+  --single-threaded                     Compile out allocator & runtime verifier locks (@cfg(threading == "single"))
   --memory=fast|strict|provenance|off   Runtime verification tier (default: fast)
   --no-mem-audit                        Disable static alloc/free auditor
   --mem-warnings-as-errors              Promote static audit warnings to errors

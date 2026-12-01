@@ -45,6 +45,13 @@ const MODE_FILE = 0x1A4   // 0644
 const PROT_RW = 3
 const MAP_PRIV_ANON = 0x22
 
+// Memory ordering constants (match docs/concurrency.md & std/sync.fs)
+const ATOMIC_RELAXED = 0
+const ATOMIC_ACQUIRE = 1
+const ATOMIC_RELEASE = 2
+const ATOMIC_ACQ_REL = 3
+const ATOMIC_SEQ_CST = 4
+
 // --- Global Compiler Options ---
 var g_target: i64 = 0         // TARGET_LINUX or TARGET_WINDOWS
 var g_cpu_profile: i64 = 0    // CPU_BASELINE (default), CPU_V2, CPU_V3, CPU_NATIVE
@@ -52,6 +59,7 @@ var g_cpu_feats: u64 = 0      // Active target ISA capability bitmask
 var g_opt_level: i64 = 2      // 0=-O0, 1=-O1, 2=-O2 (default), 3=-O3
 var g_opt_size: i64 = 0       // 0=normal, 1=-Os, 2=-Oz
 var g_fast_math: i64 = 0      // 0=strict IEEE-754 (default), 1=--fast-math
+var g_single_threaded: i64 = 0 // 0=MT-safe runtime (default), 1=--single-threaded (locks compiled out)
 var g_mem_mode: i64 = 1       // 0=off, 1=fast (default), 2=strict, 3=provenance
 var g_mem_audit: i64 = 1      // 1=static alloc/free audit enabled, 0=--no-mem-audit
 var g_mem_werror: i64 = 0     // 1=--mem-warnings-as-errors

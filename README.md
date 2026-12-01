@@ -10,7 +10,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 # 1. Clean-room hex-zero bootstrap (252-byte hex0 -> bit-for-bit stage2 == stage3 self-hosted ficshc)
 ./bootstrap.sh
 
-# 2. Run the full 9-step 1.0.0 regression suite (Linux + Win64 under Wine + ISA purity + fuzzing)
+# 2. Run the full 10-step 1.0.0 regression suite (Linux + Win64 under Wine + MT litmus/stress + ISA purity + fuzzing)
 ./tests/run_all.sh
 
 # 3. Compile a native Linux x86-64 binary (default: -O2 --cpu=baseline --memory=fast)
@@ -55,7 +55,11 @@ Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./boo
 - **Non-Rust Memory Verification (default ON even at `-O2` / `-O3`, orthogonal to `-O*` and `--cpu=*`)**:
   - **Static CFG Allocation-Flow Auditor**: Tracks `@alloc`, `@free(i)`, `@consume(i)`, `@realloc(i)` with intra-function aliasing and null-guard path refinement. Rejects *definite* leaks, double-frees, UAFs, and stack-address escapes; warns on branch-ambiguous paths (bypass: `--no-mem-audit`).
   - **Tiered Runtime Verification**: `--memory=fast` *(default: slice bounds, null deref, 1-cache-line AoS O(1) double/invalid-free, exit leak report — with CFG must-dominance non-null elimination, 0-trip-guarded loop hoisting, and cold trap stubs delivering **0%–2% overhead** on compute workloads)*, `--memory=strict` *(compiler-emitted `MemCheck` with contiguous check combining + MRU live-block cache + `[min,max)` FFI bypass + `0xDD` poison/quarantine UAF & overflow)*, `--memory=provenance` *(spatial+temporal pointer-arithmetic provenance)*, and `--memory=off` *(explicit zero-overhead bare-metal opt-out)*.
-- **Cross-Platform Zero-Libc `std/`**: `std/os`, `std/mem` (22-class O(1) `@alloc`/`@free`/`@realloc` slab heap, `Arena`, generational `Pool[T]` + `Handle[T]`), `std/collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`), `std/fmt` (`StrBuf`, `fmt_parse_i64`), `std/io`, `std/math`, `std/sync` (`Thread`, fences), `std/net` (TCP sockets), `std/testing`.
+- **First-Class C-Like Multithreading** ([docs/concurrency.md](docs/concurrency.md)):
+  - **Compiler Atomics**: Architecture-independent atomic IR (`AtomicLoad`, `AtomicStore`, `AtomicXchg`, `AtomicCas`, `AtomicFetchAdd/Sub/And/Or/Xor`, `AtomicFence`) across naturally aligned 8/16/32/64-bit ints, `bool`, and typed `*T` pointers, defaulting to `seq_cst` with explicit `relaxed`/`acquire`/`release`/`acq_rel`/`seq_cst` ordering validation and minimal 2008+ baseline x86-64 TSO lowering (future ARM64/RISC-V ready).
+  - **Standard Library (`std/sync.fs`)**: Native OS threads (`Thread`, zero-alloc typed `thread_spawn[T]`, `thread_spawn_raw`, `thread_join`, `thread_detach`, `cpu_count`, `thread_id`, `thread_yield`), zero-init sync primitives (`Atomic*`, `AtomicPtr[T]`, `SpinLock`, `Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once` via Linux direct kernel `futex` and Windows `SRWLOCK`/`CONDITION_VARIABLE`), bounded generic `Channel[T]`, explicit `ThreadPool`, and lock-free chunk-claiming `parallel_for` — zero mandatory scheduler, GC, borrow checker, or hidden background threads.
+  - **Thread-Safe Sharded Allocator & Growable Verifier**: 32 cache-line-aligned thread-stack-sharded heap arenas in `std/mem.fs` and 16 slab-sharded dynamically growable `--memory=fast` tables (plus thread-safe growable `strict`/`provenance`), with explicit `mem_enable_mt()` for external/FFI threads and `--single-threaded` to compile out all locking instructions.
+- **Cross-Platform Zero-Libc `std/`**: `std/os`, `std/mem` (32-shard 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap, `Arena`, generational `Pool[T]` + `Handle[T]`), `std/collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`), `std/fmt` (`StrBuf`, `fmt_parse_i64`), `std/io`, `std/math`, `std/sync`, `std/net` (TCP sockets), `std/testing`.
 
 ## Measured Benchmarks vs GCC 16, Clang 23, and V 0.5.2
 
@@ -104,4 +108,17 @@ All benchmarks (`./benchmarks/run_benchmarks.sh`) run identical algorithms with 
 | **Self-compile 16,343 LOC (`-O2 --memory=off`)** | **214.9 ms** (**76.1K LOC/s**) | — | — | — |
 | **Static memory audit compile overhead** | **< 4 ms (< 2% of `-O2` compile time)** | — | — | — |
 
-See [docs/spec.md](docs/spec.md) for the complete FicshScript 1.0.0 specification.
+### Multithreading Scaling & Single-Threaded Allocator Overhead (`benchmarks/bench_mt.fs`, Ryzen 7 7700X 8C/16T)
+
+| Threads | `parallel_for` Compute (`--memory=fast`) | Concurrent Allocator (`--memory=off`, 500K ops/thread) | Concurrent Allocator + Verifier (`--memory=fast`, 500K ops/thread) |
+|---:|---:|---:|---:|
+| **1** | 57.07 ms (`1.00×`) | 3.62 ms (**137.9 Mops/s**) | 11.24 ms (**44.5 Mops/s**) |
+| **2** | 29.91 ms (**`1.90×`**) | 4.42 ms (**226.1 Mops/s**) | 11.98 ms (**83.4 Mops/s**) |
+| **4** | 15.48 ms (**`3.68×`**) | 4.33 ms (**461.7 Mops/s**) | 12.62 ms (**158.4 Mops/s**) |
+| **8** | 7.20 ms (**`7.93×`**) | 5.60 ms (**714.8 Mops/s**) | 22.93 ms (**174.4 Mops/s**) |
+| **16** *(SMT)* | 4.00 ms (**`14.24×`**) | — | — |
+
+- **Measured single-threaded pre-MT overhead** (500K alloc+free, best of 5): `--single-threaded --memory=fast` runs in `7.63 ms` (`65.4 Mops/s`) vs MT-ready default `--memory=fast` in `8.57 ms` (`58.3 Mops/s`, ~12% microbenchmark overhead for the MT-readiness check, cleanly compiled out by `--single-threaded`).
+- **Platform verification scope**: All multithreading litmus (`tests/test_mt_litmus.fs`) and 8-thread stress (`tests/test_mt_stress.fs`) suites pass natively on Linux x86-64 across all four `--memory=*` modes (`off`, `fast`, `strict`, `provenance`) and cross-compiled to Win64 PE32+ verified under Wine (native bare-metal Windows execution has not been tested locally).
+
+See [docs/spec.md](docs/spec.md) and [docs/concurrency.md](docs/concurrency.md) for the complete FicshScript 1.0.0 language and concurrency specifications.

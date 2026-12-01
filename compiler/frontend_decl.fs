@@ -383,6 +383,9 @@ fn eval_cfg_cond() -> bool {
         if str_eq_cstr(vp, vl, "fma")    && cpu_has(CPU_FEAT_FMA)    { matched = true }
         if str_eq_cstr(vp, vl, "bmi1")   && cpu_has(CPU_FEAT_BMI1)   { matched = true }
         if str_eq_cstr(vp, vl, "lzcnt")  && cpu_has(CPU_FEAT_LZCNT)  { matched = true }
+    } else if str_eq_cstr(kp, kl, "threading") {
+        if g_single_threaded != 0 && str_eq_cstr(vp, vl, "single") { matched = true }
+        if g_single_threaded == 0 && str_eq_cstr(vp, vl, "multi")  { matched = true }
     }
     if is_eq { return matched }
     return !matched
@@ -614,10 +617,45 @@ fn tbind_find(h: u64) -> i64 {
     return -1
 }
 
+// Ensure any struct/union or fixed-array-of-struct type is laid out before querying size/align/fields
+fn ensure_type_laid_out(tid: i64) {
+    if tid < 0 { return }
+    let k = g_types[tid].kind
+    if k == TypeKind.Array {
+        let inner = g_types[tid].inner
+        ensure_type_laid_out(inner)
+        g_types[tid].size = type_sizeof(inner) * g_types[tid].count
+        g_types[tid].align = type_alignof(inner)
+        return
+    }
+    if k == TypeKind.Struct || k == TypeKind.Union {
+        let sid = g_types[tid].count
+        if g_structs[sid].laid_out == 1 { return }
+        if g_structs[sid].laid_out == 2 {
+            tok_die("cyclic by-value struct/union definition")
+        }
+        if g_structs[sid].body_tok_pos >= 0 {
+            let saved_pos = g_tok_pos
+            g_tok_pos = g_structs[sid].body_tok_pos
+            parse_struct_body(sid, g_structs[sid].is_union)
+            g_tok_pos = saved_pos
+        }
+    }
+}
+
 // Layout fields of struct/union `sid` starting with current token at '{'
 fn parse_struct_body(sid: i64, is_u: i64) {
+    if g_structs[sid].laid_out == 1 {
+        skip_balanced_braces()
+        return
+    }
+    g_structs[sid].laid_out = 2
     tok_expect(TokKind.LBrace, "expected '{' in struct/union")
-    let fstart = g_field_cnt
+    var f_hash: [256]u64
+    var f_ptr: [256]*u8
+    var f_len: [256]i64
+    var f_tid: [256]i64
+    var f_off: [256]i64
     var fcnt: i64 = 0
     var cur_off: i64 = 0
     var max_align: i64 = 1
@@ -628,11 +666,13 @@ fn parse_struct_body(sid: i64, is_u: i64) {
         skip_semis()
         if tok_kind() == TokKind.Comma { tok_adv(); continue }
         if tok_kind() == TokKind.RBrace { break }
+        if fcnt >= 256 { tok_die("too many fields in struct/union (max 256)") }
         let ft = cur_tok()
         let fh = fnv1a(ft.ptr, ft.len)
         tok_adv()
         tok_expect(TokKind.Colon, "expected ':' after field name")
         let ftid = parse_type()
+        ensure_type_laid_out(ftid)
         let fsz = type_sizeof(ftid)
         var fal = type_alignof(ftid)
         if is_packed != 0 { fal = 1 }
@@ -647,16 +687,28 @@ fn parse_struct_body(sid: i64, is_u: i64) {
             foff = cur_off
             cur_off += fsz
         }
-        let fi = g_field_cnt
-        g_field_cnt += 1
-        g_fields[fi].name_hash = fh
-        g_fields[fi].name_ptr = ft.ptr
-        g_fields[fi].name_len = ft.len
-        g_fields[fi].type_id = ftid
-        g_fields[fi].offset = foff
+        f_hash[fcnt] = fh
+        f_ptr[fcnt] = ft.ptr
+        f_len[fcnt] = ft.len
+        f_tid[fcnt] = ftid
+        f_off[fcnt] = foff
         fcnt += 1
     }
     tok_expect(TokKind.RBrace, "expected '}' closing struct/union")
+
+    // Copy fields contiguously into g_fields after any nested recursive layouts finished
+    let fstart = g_field_cnt
+    var ci: i64 = 0
+    while ci < fcnt {
+        let fi = g_field_cnt
+        g_field_cnt += 1
+        g_fields[fi].name_hash = f_hash[ci]
+        g_fields[fi].name_ptr = f_ptr[ci]
+        g_fields[fi].name_len = f_len[ci]
+        g_fields[fi].type_id = f_tid[ci]
+        g_fields[fi].offset = f_off[ci]
+        ci += 1
+    }
 
     if g_structs[sid].explicit_align > max_align {
         max_align = g_structs[sid].explicit_align
@@ -708,6 +760,7 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     g_structs[sid].is_packed = tmpl.is_packed
     g_structs[sid].explicit_align = tmpl.align_val
     g_structs[sid].laid_out = 0
+    g_structs[sid].body_tok_pos = -1
     struct_ht_put(key, sid)
 
     let gi = g_gen_inst_cnt
@@ -849,7 +902,9 @@ fn parse_type() -> i64 {
             tok_die("array size must be a positive integer")
         }
         tok_expect(TokKind.RBrack, "expected ']' in array type")
-        return type_make_array(parse_type(), n)
+        let etid = parse_type()
+        ensure_type_laid_out(etid)
+        return type_make_array(etid, n)
     }
 
     if tok_kind() == TokKind.KwFn {
@@ -1064,6 +1119,7 @@ fn eval_const_prim() -> i64 {
         tok_expect(TokKind.LParen, "expected '(' after sizeof")
         let tid = parse_type()
         tok_expect(TokKind.RParen, "expected ')' after sizeof(T)")
+        ensure_type_laid_out(tid)
         return type_sizeof(tid)
     }
     if k == TokKind.KwAlignof {
@@ -1071,12 +1127,14 @@ fn eval_const_prim() -> i64 {
         tok_expect(TokKind.LParen, "expected '(' after alignof")
         let tid = parse_type()
         tok_expect(TokKind.RParen, "expected ')' after alignof(T)")
+        ensure_type_laid_out(tid)
         return type_alignof(tid)
     }
     if k == TokKind.KwOffsetof {
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after offsetof")
         let stid = parse_type()
+        ensure_type_laid_out(stid)
         tok_expect(TokKind.Comma, "expected ',' in offsetof(Struct, field)")
         let ft = cur_tok()
         let fhash = fnv1a(ft.ptr, ft.len)
@@ -1219,7 +1277,8 @@ fn prescan_program() {
                 skip_balanced_braces()
                 continue
             }
-            struct_register(nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
+            let rsid = struct_register(nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
+            g_structs[rsid].body_tok_pos = g_tok_pos
             skip_balanced_braces()
             continue
         }
@@ -1313,6 +1372,7 @@ fn prescan_program() {
             g_consts[ci].mod_hash = mh
             const_ht_put(nh, ci)
             if ctid >= 0 && type_is_aggregate(ctid) {
+                ensure_type_laid_out(ctid)
                 g_consts[ci].type_id = ctid
                 buf_align(&g_rodata, type_alignof(ctid))
                 let ro_off = g_rodata.len
@@ -1384,6 +1444,7 @@ fn prescan_program() {
             tok_adv()
             tok_expect(TokKind.Colon, "expected ':' in global var")
             let gtid = parse_type()
+            ensure_type_laid_out(gtid)
             let gsz = type_sizeof(gtid)
             var gal = type_alignof(gtid)
             if gal < 8 { gal = 8 }

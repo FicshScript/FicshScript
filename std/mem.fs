@@ -13,17 +13,60 @@ import std.os
 //   0..14  : 32, 48, 64, 80, ..., 256 (16-byte steps -> O(1) cls = (total >> 4) - 2!)
 //   15..21 : 512, 1024, 2048, 4096, 8192, 16384, 32768 (3-step binary split!)
 const HEAP_NUM_CLASSES = 22
-var g_heap_free_lists: [22]*u8
-var g_heap_slab_ptr: *u8 = 0
-var g_heap_slab_end: *u8 = 0
+const HEAP_NUM_SHARDS  = 32
+
+// Cache-line-aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines -> zero false sharing!)
+struct HeapShard {
+    lock: u32,
+    _pad0: u32,
+    slab_ptr: *u8,
+    slab_end: *u8,
+    free_lists: [22]*u8,
+    _pad1: [7]u64,
+}
+
+var g_heap_shards: [32]HeapShard
+var g_mem_mt_enabled: i32 = 0
+
+// Publish multithreaded mode for both the heap allocator and runtime memory verifier.
+// Called automatically before thread creation; must be called once during single-threaded
+// init if externally created threads or C/FFI callbacks will execute FicshScript code.
+fn mem_enable_mt() {
+    comptime if threading == "multi" {
+        atomic_store_ord(&g_mem_mt_enabled, 1 as i32, 4)
+        rt_enable_mt()
+    }
+}
+
+fn mem_is_mt() -> bool {
+    comptime if threading == "multi" {
+        return atomic_load_ord(&g_mem_mt_enabled, 1) != 0
+    } else {
+        return false
+    }
+}
+
+@inline(always)
+fn heap_shard_lock(sh: i64) {
+    while atomic_cas_val_ord(&g_heap_shards[sh].lock, 0 as u32, 1 as u32, 1, 0) != 0 {
+        while atomic_load_ord(&g_heap_shards[sh].lock, 0) != 0 {
+            asm { "pause" }
+        }
+    }
+}
+
+@inline(always)
+fn heap_shard_unlock(sh: i64) {
+    atomic_store_ord(&g_heap_shards[sh].lock, 0 as u32, 2)
+}
 
 @inline(never)
-fn heap_slab_grow(block_sz: i64) -> *u8 {
-    let chunk: i64 = 2 * 1024 * 1024
+fn heap_slab_grow(sh: i64, block_sz: i64) -> *u8 {
+    let chunk: i64 = 512 * 1024
     let mem = os_mmap(chunk)
     if mem == null { return null as *u8 }
-    g_heap_slab_ptr = mem + block_sz
-    g_heap_slab_end = mem + chunk
+    g_heap_shards[sh].slab_ptr = mem + block_sz
+    g_heap_shards[sh].slab_end = mem + chunk
     return mem
 }
 
@@ -62,33 +105,80 @@ fn heap_alloc(size: i64) -> *u8 {
         }
     }
     if cls >= 0 {
-        let head = g_heap_free_lists[cls]
-        if head != null {
-            g_heap_free_lists[cls] = (head as **u8)[0]
-            let hdr = head as *i64
+        comptime if threading == "multi" {
+            let mt = (atomic_load_ord(&g_mem_mt_enabled, 1) != 0)
+            var sh: i64 = 0
+            if mt {
+                // Fast 2-cycle thread-stack shard index (zero syscalls; consecutive OS thread stacks
+                // are >=8MB apart on Linux pthreads and >=1MB apart on Win64 -> 0 collisions up to 32 threads!)
+                var sp_probe: i64 = 0
+                let sp = (&sp_probe) as u64
+                comptime if os == "windows" {
+                    sh = ((sp >> 20) as i64) & 31
+                } else {
+                    sh = ((sp >> 23) as i64) & 31
+                }
+                heap_shard_lock(sh)
+            }
+            let head = g_heap_shards[sh].free_lists[cls]
+            if head != null {
+                g_heap_shards[sh].free_lists[cls] = (head as **u8)[0]
+                if mt { heap_shard_unlock(sh) }
+                let hdr = head as *i64
+                hdr[0] = req
+                hdr[1] = (sh << 8) | cls
+                return head + 16
+            }
+            var block_sz: i64 = 0
+            if cls < 15 {
+                block_sz = (cls + 2) << 4
+            } else {
+                block_sz = 512 << (cls - 15)
+            }
+            var raw = g_heap_shards[sh].slab_ptr
+            if raw == null || (raw + block_sz) > g_heap_shards[sh].slab_end {
+                raw = heap_slab_grow(sh, block_sz)
+                if raw == null {
+                    if mt { heap_shard_unlock(sh) }
+                    return null as *u8
+                }
+            } else {
+                g_heap_shards[sh].slab_ptr = raw + block_sz
+            }
+            if mt { heap_shard_unlock(sh) }
+            let hdr = raw as *i64
+            hdr[0] = req
+            hdr[1] = (sh << 8) | cls
+            return raw + 16
+        } else {
+            let head = g_heap_shards[0].free_lists[cls]
+            if head != null {
+                g_heap_shards[0].free_lists[cls] = (head as **u8)[0]
+                let hdr = head as *i64
+                hdr[0] = req
+                hdr[1] = cls
+                return head + 16
+            }
+            var block_sz: i64 = 0
+            if cls < 15 {
+                block_sz = (cls + 2) << 4
+            } else {
+                block_sz = 512 << (cls - 15)
+            }
+            var raw = g_heap_shards[0].slab_ptr
+            if raw == null || (raw + block_sz) > g_heap_shards[0].slab_end {
+                raw = heap_slab_grow(0, block_sz)
+                if raw == null { return null as *u8 }
+            } else {
+                g_heap_shards[0].slab_ptr = raw + block_sz
+            }
+            let hdr = raw as *i64
             hdr[0] = req
             hdr[1] = cls
-            return head + 16
+            return raw + 16
         }
-        var block_sz: i64 = 0
-        if cls < 15 {
-            block_sz = (cls + 2) << 4
-        } else {
-            block_sz = 512 << (cls - 15)
-        }
-        var raw = g_heap_slab_ptr
-        if raw == null || (raw + block_sz) > g_heap_slab_end {
-            raw = heap_slab_grow(block_sz)
-            if raw == null { return null as *u8 }
-        } else {
-            g_heap_slab_ptr = raw + block_sz
-        }
-        let hdr = raw as *i64
-        hdr[0] = req
-        hdr[1] = cls
-        return raw + 16
     }
-    // Large allocation (> 32 KB): direct page-aligned os_mmap
+    // Large allocation (> 32 KB): direct page-aligned os_mmap (OS kernel-synchronized)
     let map_sz = (total + 4095) & (-4096)
     let raw = heap_mmap_raw(map_sz)
     if raw == null { return null as *u8 }
@@ -102,15 +192,28 @@ fn heap_alloc(size: i64) -> *u8 {
 fn heap_free(ptr: *u8) {
     if ptr == null { return }
     let raw = ptr - 16
-    let cls = (raw as *i64)[1]
-    if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
-        let link = raw as **u8
-        link[0] = g_heap_free_lists[cls]
-        g_heap_free_lists[cls] = raw
-        return
+    let tag = (raw as *i64)[1]
+    if tag >= 0 {
+        let cls = tag & 255
+        if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
+            comptime if threading == "multi" {
+                let sh = (tag >> 8) & 31
+                let mt = (atomic_load_ord(&g_mem_mt_enabled, 1) != 0)
+                if mt { heap_shard_lock(sh) }
+                let link = raw as **u8
+                link[0] = g_heap_shards[sh].free_lists[cls]
+                g_heap_shards[sh].free_lists[cls] = raw
+                if mt { heap_shard_unlock(sh) }
+            } else {
+                let link = raw as **u8
+                link[0] = g_heap_shards[0].free_lists[cls]
+                g_heap_shards[0].free_lists[cls] = raw
+            }
+            return
+        }
     }
-    if cls < 0 {
-        heap_free_large(raw, -cls)
+    if tag < 0 {
+        heap_free_large(raw, -tag)
     }
 }
 

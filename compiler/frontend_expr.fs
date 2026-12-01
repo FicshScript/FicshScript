@@ -1073,6 +1073,249 @@ fn lower_direct_call(fi: i64, ei: i64, out: *ExprVal) {
     out.slot_idx = -1
 }
 
+// --- First-Class Polymorphic Atomic Intrinsics (8/16/32/64-bit int/bool & *T pointers!) ---
+fn atomic_validate_ptr_tid(ptr_tid: i64, allow_ptr_elem: bool) -> i64 {
+    if !type_is_ptr(ptr_tid) {
+        tok_die("atomic intrinsic requires a pointer argument (*T)")
+    }
+    let elem = g_types[ptr_tid].inner
+    let k = g_types[elem].kind
+    if k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.Bool ||
+       k == TypeKind.I16 || k == TypeKind.U16 ||
+       k == TypeKind.I32 || k == TypeKind.U32 ||
+       k == TypeKind.I64 || k == TypeKind.U64 {
+        return elem
+    }
+    if allow_ptr_elem && k == TypeKind.Ptr {
+        return elem
+    }
+    if allow_ptr_elem {
+        tok_die("atomic operation requires naturally aligned 8/16/32/64-bit integer, bool, or pointer element")
+    }
+    tok_die("atomic arithmetic/bitwise fetch operation requires 8/16/32/64-bit integer element")
+    return TID_I64
+}
+
+fn atomic_check_ord_load(ord: i64) {
+    if ord != ATOMIC_RELAXED && ord != ATOMIC_ACQUIRE && ord != ATOMIC_SEQ_CST {
+        tok_die("invalid memory ordering for atomic_load (valid: RELAXED, ACQUIRE, SEQ_CST)")
+    }
+}
+
+fn atomic_check_ord_store(ord: i64) {
+    if ord != ATOMIC_RELAXED && ord != ATOMIC_RELEASE && ord != ATOMIC_SEQ_CST {
+        tok_die("invalid memory ordering for atomic_store (valid: RELAXED, RELEASE, SEQ_CST)")
+    }
+}
+
+fn atomic_check_ord_rmw(ord: i64) {
+    if ord < ATOMIC_RELAXED || ord > ATOMIC_SEQ_CST {
+        tok_die("invalid memory ordering for atomic RMW (valid: RELAXED..SEQ_CST)")
+    }
+}
+
+fn atomic_check_ord_cas(succ: i64, fail: i64) {
+    if succ < ATOMIC_RELAXED || succ > ATOMIC_SEQ_CST {
+        tok_die("invalid success memory ordering for atomic_cas")
+    }
+    if fail != ATOMIC_RELAXED && fail != ATOMIC_ACQUIRE && fail != ATOMIC_SEQ_CST {
+        tok_die("invalid failure memory ordering for atomic_cas (valid: RELAXED, ACQUIRE, SEQ_CST)")
+    }
+    if fail > succ || (succ == ATOMIC_RELEASE && fail != ATOMIC_RELAXED) ||
+       (succ == ATOMIC_ACQ_REL && fail == ATOMIC_SEQ_CST) {
+        tok_die("atomic_cas failure ordering cannot be stronger than success ordering")
+    }
+}
+
+fn atomic_check_ord_fence(ord: i64) {
+    if ord != ATOMIC_ACQUIRE && ord != ATOMIC_RELEASE && ord != ATOMIC_ACQ_REL && ord != ATOMIC_SEQ_CST {
+        tok_die("invalid memory ordering for atomic_fence (valid: ACQUIRE, RELEASE, ACQ_REL, SEQ_CST)")
+    }
+}
+
+fn try_lower_atomic_builtin(p: *u8, l: i64, out: *ExprVal) -> bool {
+    if tok_kind() != TokKind.LParen { return false }
+
+    // Compiler hook: rt_enable_mt() -> invokes __ficsh_rt_enable_mt() when verifier is active & MT-enabled
+    if str_eq_cstr(p, l, "rt_enable_mt") {
+        tok_adv()
+        tok_expect(TokKind.RParen, "expected ')' after rt_enable_mt")
+        if g_mem_mode >= 1 && g_single_threaded == 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_enable_mt"))
+            if rfi >= 0 {
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 0
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // atomic_fence() / atomic_fence_ord(ord)
+    if str_eq_cstr(p, l, "atomic_fence") || str_eq_cstr(p, l, "atomic_fence_ord") {
+        let has_ord = str_eq_cstr(p, l, "atomic_fence_ord")
+        tok_adv()
+        var ord: i64 = ATOMIC_SEQ_CST
+        if has_ord {
+            ord = eval_const_expr()
+            atomic_check_ord_fence(ord)
+        }
+        tok_expect(TokKind.RParen, "expected ')' after atomic_fence")
+        ir_emit(IROp.AtomicFence, -1, -1, -1, ord, TID_VOID)
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // atomic_load(ptr) / atomic_load_ord(ptr, ord)
+    if str_eq_cstr(p, l, "atomic_load") || str_eq_cstr(p, l, "atomic_load_ord") {
+        let has_ord = str_eq_cstr(p, l, "atomic_load_ord")
+        tok_adv()
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true)
+        var ord: i64 = ATOMIC_SEQ_CST
+        if has_ord {
+            tok_expect(TokKind.Comma, "expected ',' before memory ordering")
+            ord = eval_const_expr()
+            atomic_check_ord_load(ord)
+        }
+        tok_expect(TokKind.RParen, "expected ')' after atomic_load")
+        let dst = ir_new_vreg(elem)
+        ir_emit(IROp.AtomicLoad, dst, ep.vreg, -1, ord, elem)
+        out.vreg = dst; out.tid = elem
+        return true
+    }
+
+    // atomic_store(ptr, val) / atomic_store_ord(ptr, val, ord)
+    if str_eq_cstr(p, l, "atomic_store") || str_eq_cstr(p, l, "atomic_store_ord") {
+        let has_ord = str_eq_cstr(p, l, "atomic_store_ord")
+        tok_adv()
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true)
+        tok_expect(TokKind.Comma, "expected ',' in atomic_store(ptr, val)")
+        var ev: ExprVal; lower_rval(&ev)
+        if !type_assign_compat(elem, ev.tid) { tok_die("type mismatch in atomic_store value") }
+        let vv = emit_cast_if_needed(ev.vreg, ev.tid, elem)
+        var ord: i64 = ATOMIC_SEQ_CST
+        if has_ord {
+            tok_expect(TokKind.Comma, "expected ',' before memory ordering")
+            ord = eval_const_expr()
+            atomic_check_ord_store(ord)
+        }
+        tok_expect(TokKind.RParen, "expected ')' after atomic_store")
+        ir_emit(IROp.AtomicStore, -1, ep.vreg, vv, ord, elem)
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // atomic_cas(ptr, expected_ptr, desired) / atomic_cas_ord(ptr, expected_ptr, desired, succ, fail) -> bool
+    if str_eq_cstr(p, l, "atomic_cas") || str_eq_cstr(p, l, "atomic_cas_ord") {
+        let has_ord = str_eq_cstr(p, l, "atomic_cas_ord")
+        tok_adv()
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true)
+        tok_expect(TokKind.Comma, "expected ',' in atomic_cas(ptr, expected_ptr, desired)")
+        var eexp: ExprVal; lower_rval(&eexp)
+        if !type_is_ptr(eexp.tid) || !type_assign_compat(elem, g_types[eexp.tid].inner) {
+            tok_die("atomic_cas expected_ptr must be *T matching target *T")
+        }
+        tok_expect(TokKind.Comma, "expected ',' before desired in atomic_cas")
+        var edes: ExprVal; lower_rval(&edes)
+        if !type_assign_compat(elem, edes.tid) { tok_die("type mismatch in atomic_cas desired value") }
+        let dv = emit_cast_if_needed(edes.vreg, edes.tid, elem)
+        var succ: i64 = ATOMIC_SEQ_CST
+        var fail: i64 = ATOMIC_SEQ_CST
+        if has_ord {
+            tok_expect(TokKind.Comma, "expected ',' before success ordering")
+            succ = eval_const_expr()
+            tok_expect(TokKind.Comma, "expected ',' before failure ordering")
+            fail = eval_const_expr()
+            atomic_check_ord_cas(succ, fail)
+        }
+        tok_expect(TokKind.RParen, "expected ')' after atomic_cas")
+        let exp_v = ir_new_vreg(elem)
+        ir_emit(IROp.Load, exp_v, eexp.vreg, -1, 0, elem)
+        let old_v = ir_new_vreg(elem)
+        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+        g_ir[ci].aux = dv
+        let ok_v = ir_new_vreg(TID_BOOL)
+        ir_emit(IROp.Eq, ok_v, old_v, exp_v, 0, TID_BOOL)
+        let l_done = ir_new_label()
+        ir_emit(IROp.BrNZ, -1, ok_v, -1, l_done, TID_BOOL)
+        ir_emit(IROp.Store, -1, eexp.vreg, old_v, 0, elem)
+        ir_emit(IROp.Label, l_done, -1, -1, 0, TID_VOID)
+        out.vreg = ok_v; out.tid = TID_BOOL
+        return true
+    }
+
+    // atomic_cas_val(ptr, expected, desired) / atomic_cas_val_ord(..., succ, fail) -> T (old observed value)
+    if str_eq_cstr(p, l, "atomic_cas_val") || str_eq_cstr(p, l, "atomic_cas_val_ord") {
+        let has_ord = str_eq_cstr(p, l, "atomic_cas_val_ord")
+        tok_adv()
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true)
+        tok_expect(TokKind.Comma, "expected ',' in atomic_cas_val(ptr, expected, desired)")
+        var eexp: ExprVal; lower_rval(&eexp)
+        if !type_assign_compat(elem, eexp.tid) { tok_die("type mismatch in atomic_cas_val expected value") }
+        let exp_v = emit_cast_if_needed(eexp.vreg, eexp.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before desired in atomic_cas_val")
+        var edes: ExprVal; lower_rval(&edes)
+        if !type_assign_compat(elem, edes.tid) { tok_die("type mismatch in atomic_cas_val desired value") }
+        let dv = emit_cast_if_needed(edes.vreg, edes.tid, elem)
+        var succ: i64 = ATOMIC_SEQ_CST
+        var fail: i64 = ATOMIC_SEQ_CST
+        if has_ord {
+            tok_expect(TokKind.Comma, "expected ',' before success ordering")
+            succ = eval_const_expr()
+            tok_expect(TokKind.Comma, "expected ',' before failure ordering")
+            fail = eval_const_expr()
+            atomic_check_ord_cas(succ, fail)
+        }
+        tok_expect(TokKind.RParen, "expected ')' after atomic_cas_val")
+        let old_v = ir_new_vreg(elem)
+        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+        g_ir[ci].aux = dv
+        out.vreg = old_v; out.tid = elem
+        return true
+    }
+
+    // Binary atomic RMW: atomic_xchg, atomic_fetch_add/sub/and/or/xor (+ _ord variants)
+    var rop: i64 = -1
+    var has_ord: bool = false
+    var allow_ptr: bool = false
+    if str_eq_cstr(p, l, "atomic_xchg")           { rop = IROp.AtomicXchg; allow_ptr = true }
+    else if str_eq_cstr(p, l, "atomic_xchg_ord")  { rop = IROp.AtomicXchg; allow_ptr = true; has_ord = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_add") { rop = IROp.AtomicFetchAdd }
+    else if str_eq_cstr(p, l, "atomic_fetch_add_ord") { rop = IROp.AtomicFetchAdd; has_ord = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_sub") { rop = IROp.AtomicFetchSub }
+    else if str_eq_cstr(p, l, "atomic_fetch_sub_ord") { rop = IROp.AtomicFetchSub; has_ord = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_and") { rop = IROp.AtomicFetchAnd }
+    else if str_eq_cstr(p, l, "atomic_fetch_and_ord") { rop = IROp.AtomicFetchAnd; has_ord = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_or")  { rop = IROp.AtomicFetchOr }
+    else if str_eq_cstr(p, l, "atomic_fetch_or_ord")  { rop = IROp.AtomicFetchOr; has_ord = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_xor") { rop = IROp.AtomicFetchXor }
+    else if str_eq_cstr(p, l, "atomic_fetch_xor_ord") { rop = IROp.AtomicFetchXor; has_ord = true }
+    if rop < 0 { return false }
+
+    tok_adv()
+    var ep: ExprVal; lower_rval(&ep)
+    let elem = atomic_validate_ptr_tid(ep.tid, allow_ptr)
+    tok_expect(TokKind.Comma, "expected ',' in atomic RMW")
+    var ev: ExprVal; lower_rval(&ev)
+    if !type_assign_compat(elem, ev.tid) { tok_die("type mismatch in atomic RMW operand") }
+    let vv = emit_cast_if_needed(ev.vreg, ev.tid, elem)
+    var ord: i64 = ATOMIC_SEQ_CST
+    if has_ord {
+        tok_expect(TokKind.Comma, "expected ',' before memory ordering")
+        ord = eval_const_expr()
+        atomic_check_ord_rmw(ord)
+    }
+    tok_expect(TokKind.RParen, "expected ')' after atomic RMW")
+    let dst = ir_new_vreg(elem)
+    ir_emit(rop, dst, ep.vreg, vv, ord, elem)
+    out.vreg = dst; out.tid = elem
+    return true
+}
+
 fn lower_primary(out: *ExprVal) {
     out.vreg = -1
     out.tid = TID_I64
@@ -1293,6 +1536,9 @@ fn lower_primary(out: *ExprVal) {
             out.vreg = dst; out.tid = ft
             return
         }
+
+        // First-class polymorphic atomic & concurrency intrinsics
+        if try_lower_atomic_builtin(p, l, out) { return }
 
         // Generic struct literal `Vec[i64] { ... }` OR generic fn call `swap[i64](...)`
         if tok_kind() == TokKind.LBrack {

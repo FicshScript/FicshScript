@@ -48,7 +48,8 @@ fn inst_has_vreg_dst(op: i64) -> bool {
            op != IROp.Memcpy && op != IROp.Memzero &&
            op != IROp.Jmp && op != IROp.BrZ && op != IROp.BrNZ &&
            op != IROp.Arg && op != IROp.Ret &&
-           op != IROp.BoundsTrap && op != IROp.NullTrap && op != IROp.MemCheck && op != IROp.ProvCheck
+           op != IROp.BoundsTrap && op != IROp.NullTrap && op != IROp.MemCheck && op != IROp.ProvCheck &&
+           op != IROp.AtomicStore && op != IROp.AtomicFence
 }
 
 fn inst_dst_is_xmm(inst: *IRInst) -> bool {
@@ -64,7 +65,8 @@ fn inst_dst_is_xmm(inst: *IRInst) -> bool {
 }
 
 fn inst_uses_aux_vreg(inst: *IRInst) -> bool {
-    return inst.op == IROp.VFma || inst.op == IROp.Select || (inst.op == IROp.Asm && inst.imm == AsmOp.CpuidEx)
+    return inst.op == IROp.VFma || inst.op == IROp.Select || inst.op == IROp.AtomicCas ||
+           (inst.op == IROp.Asm && inst.imm == AsmOp.CpuidEx)
 }
 
 fn inst_is_pure(op: i64) -> bool {
@@ -1322,7 +1324,8 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
             i += 1
             continue
         }
-        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
             mc_cnt = 0
         }
 
@@ -1757,11 +1760,13 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
             if inst_has_vreg_dst(op) && inst.dst >= 0 { g_lp_def[inst.dst] = 1 }
             if k > h && k < be {
                 if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero ||
-                   op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm {
+                   op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm ||
+                   (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
                     is_pure_read = 0
                 }
                 if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
-                   op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm {
+                   op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm ||
+                   (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
                     is_single_bb = 0
                 }
             }
@@ -1822,6 +1827,13 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
             if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
                op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm {
                 break
+            }
+            if op >= IROp.AtomicLoad && op <= IROp.AtomicFence {
+                saw_side_effect = 1
+                // Non-relaxed atomics, RMWs, and fences act as optimization boundaries for hoisting
+                if op >= IROp.AtomicXchg || inst.imm != ATOMIC_RELAXED { break }
+                k += 1
+                continue
             }
             if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero {
                 saw_side_effect = 1
@@ -2989,7 +3001,8 @@ fn opt_unroll_once(fi: i64) -> i64 {
             if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
                op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
                op == IROp.Asm || op == IROp.Memcpy || op == IROp.Memzero ||
-               op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.MemCheck || op == IROp.ProvCheck {
+               op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.MemCheck || op == IROp.ProvCheck ||
+               (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
                 ok_body = false
                 break
             }
@@ -3570,7 +3583,8 @@ fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
                     if jop == IROp.Label || jop == IROp.Jmp || jop == IROp.BrZ || jop == IROp.BrNZ ||
                        jop == IROp.Ret || jop == IROp.Call || jop == IROp.CallExtern || jop == IROp.CallInd ||
                        jop == IROp.Syscall || jop == IROp.NullTrap || jop == IROp.BoundsTrap ||
-                       jop == IROp.MemCheck || jop == IROp.ProvCheck {
+                       jop == IROp.MemCheck || jop == IROp.ProvCheck ||
+                       (jop >= IROp.AtomicLoad && jop <= IROp.AtomicFence) {
                         break
                     }
                     var u_here: i64 = 0

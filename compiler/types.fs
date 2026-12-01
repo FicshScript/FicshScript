@@ -70,6 +70,7 @@ struct StructInfo {
     size: i64,
     align: i64,
     laid_out: i64,
+    body_tok_pos: i64,
 }
 
 struct EnumVariant {
@@ -418,6 +419,7 @@ fn struct_register(name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, 
     g_structs[sid].size = 0
     g_structs[sid].align = 1
     g_structs[sid].laid_out = 0
+    g_structs[sid].body_tok_pos = -1
     struct_ht_put(h, sid)
     return sid
 }

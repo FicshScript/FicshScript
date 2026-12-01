@@ -2771,6 +2771,79 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
+        // --- Architecture-Independent Atomic Operations (2008+ Baseline x86-64 TSO Lowering!) ---
+        if op == IROp.AtomicFence {
+            // On x86-64 TSO: acquire/release/acq_rel are compiler barriers (0 bytes); seq_cst -> mfence
+            if inst.imm == ATOMIC_SEQ_CST {
+                enc_mfence()
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.AtomicLoad {
+            // On x86-64 TSO: aligned 8/16/32/64-bit loads satisfy relaxed, acquire, and seq_cst!
+            let pr = load_gpr(inst.a, REG_R11)
+            emit_typed_load(inst.dst, pr, 0, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.AtomicStore {
+            let pr = load_gpr(inst.a, REG_R11)
+            let sz = type_sizeof(inst.tid)
+            if inst.imm == ATOMIC_SEQ_CST {
+                // seq_cst store -> xchg [ptr], rax (implicit LOCK; faster & smaller than mov + mfence!)
+                load_gpr_into(inst.b, REG_RAX)
+                enc_xchg_mr(sz, pr, REG_RAX)
+            } else {
+                // relaxed / release store -> plain aligned mov on x86-64 TSO!
+                emit_typed_store(pr, 0, inst.b, inst.tid)
+            }
+            i += 1
+            continue
+        }
+        if op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor {
+            let pr = load_gpr(inst.a, REG_R11)
+            let sz = type_sizeof(inst.tid)
+            let dk = g_types[inst.tid].kind
+            if op == IROp.AtomicXchg {
+                load_gpr_into(inst.b, REG_RAX)
+                enc_xchg_mr(sz, pr, REG_RAX)
+            } else if op == IROp.AtomicCas {
+                load_gpr_into(inst.b, REG_RAX)
+                load_gpr_into(inst.aux, REG_RCX)
+                enc_lock_cmpxchg_mr(sz, pr, REG_RCX)
+            } else if op == IROp.AtomicFetchAdd || op == IROp.AtomicFetchSub {
+                load_gpr_into(inst.b, REG_RAX)
+                if op == IROp.AtomicFetchSub { enc_neg(REG_RAX) }
+                enc_lock_xadd_mr(sz, pr, REG_RAX)
+            } else {
+                // AtomicFetchAnd / AtomicFetchOr / AtomicFetchXor via lock cmpxchg CAS loop!
+                load_gpr_into(inst.b, REG_RDX)
+                if sz == 1      { enc_load8_u(REG_RAX, pr, 0) }
+                else if sz == 2 { enc_load16_u(REG_RAX, pr, 0) }
+                else if sz == 4 { enc_load32_u(REG_RAX, pr, 0) }
+                else            { enc_load64(REG_RAX, pr, 0) }
+                let loop_top = g_code.len
+                enc_mov_rr(REG_RCX, REG_RAX)
+                if op == IROp.AtomicFetchAnd     { enc_alu_rr(0x21, REG_RCX, REG_RDX) } // and
+                else if op == IROp.AtomicFetchOr { enc_alu_rr(0x09, REG_RCX, REG_RDX) } // or
+                else                             { enc_alu_rr(0x31, REG_RCX, REG_RDX) } // xor
+                enc_lock_cmpxchg_mr(sz, pr, REG_RCX)
+                let j_retry = enc_jcc_rel32(5) // jne loop_top
+                buf_patch32(&g_code, j_retry, loop_top - (j_retry + 4))
+            }
+            // Normalize narrow 8/16/32-bit return value in RAX to exact signed/unsigned width
+            if dk == TypeKind.I8                         { enc_sext8(REG_RAX, REG_RAX) }
+            else if dk == TypeKind.U8 || dk == TypeKind.Bool { enc_zext8(REG_RAX, REG_RAX) }
+            else if dk == TypeKind.I16                   { enc_sext16(REG_RAX, REG_RAX) }
+            else if dk == TypeKind.U16                   { enc_zext16(REG_RAX, REG_RAX) }
+            else if dk == TypeKind.I32                   { enc_sext32(REG_RAX, REG_RAX) }
+            else if dk == TypeKind.U32                   { enc_mov32_rr(REG_RAX, REG_RAX) }
+            if inst.dst >= 0 { store_gpr_from(inst.dst, REG_RAX) }
+            i += 1
+            continue
+        }
+
         i += 1
     }
 
