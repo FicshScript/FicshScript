@@ -39,8 +39,8 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 | `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
 | `docs/` | Language specification ([spec.md](docs/spec.md)), concurrency specification ([concurrency.md](docs/concurrency.md)), and benchmark methodology ([benchmark_methodology.md](docs/benchmark_methodology.md)) |
-| `.github/workflows/` | Automated clean-room Linux bootstrap CI + native Windows x86-64 execution CI ([ci.yml](.github/workflows/ci.yml)) |
-| `LICENSE.md` | FicshScript Public License, Version 1.0 ([FSPL-1.0](LICENSE.md)) |
+| `.github/` | Automated clean-room Linux bootstrap + native Windows CI ([ci.yml](.github/workflows/ci.yml)) and pull request CLA checklist ([PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)) |
+| `LICENSE.md` / `CLA.md` / `CONTRIBUTING.md` | FicshScript Public License v1.0 ([LICENSE.md](LICENSE.md)), Contributor License Agreement ([CLA.md](CLA.md)), and contributor guide ([CONTRIBUTING.md](CONTRIBUTING.md)) |
 
 ## The Hex-Zero Purity Tower
 
@@ -151,3 +151,7 @@ The FicshScript compiler, bootstrap chain, standard library, and toolchain are l
 - **Compiler & toolchain**: Distributed copies and modifications of the covered compiler and toolchain must remain available in source code form under FSPL-1.0 (Section 4).
 - **Compiled applications & Runtime Components**: Programs compiled with FicshScript — including incorporated Runtime Components (`std/` and `compiler/mem_rt.fs`) — may be distributed under **any license**, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
 - **Independent implementations**: Independent implementations of the FicshScript language specification are free of copyleft conditions and may use any license (Section 6).
+
+## Contributing
+
+Contributions to the official FicshScript project are welcome. Upstream pull requests and patches require signing off commits (`git commit -s`) and accepting the **[FicshScript Contributor License Agreement (CLA.md)](CLA.md)**, which affirms FSPL-1.0 Section 3.6 (you retain copyright in your contribution while granting both the public FSPL-1.0 license and the License Steward relicensing right). See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines and required verification checks.
