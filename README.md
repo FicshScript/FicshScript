@@ -40,6 +40,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
 | `docs/` | Language specification ([spec.md](docs/spec.md)), concurrency specification ([concurrency.md](docs/concurrency.md)), and benchmark methodology ([benchmark_methodology.md](docs/benchmark_methodology.md)) |
 | `.github/workflows/` | Automated clean-room Linux bootstrap CI + native Windows x86-64 execution CI ([ci.yml](.github/workflows/ci.yml)) |
+| `LICENSE.md` | FicshScript Public License, Version 1.0 ([FSPL-1.0](LICENSE.md)) |
 
 ## The Hex-Zero Purity Tower
 
@@ -140,3 +141,13 @@ All benchmarks (`./benchmarks/run_benchmarks.sh`) run identical algorithms with 
 - **Platform verification scope**: All multithreading litmus (`tests/test_mt_litmus.fs`), 8-thread stress (`tests/test_mt_stress.fs`), and pre-release hardening (`tests/test_mt_hardening.fs`: randomized 0B–98KB allocator, 3-stage cross-thread alloc/realloc/free, and sustained mixed soak) pass natively on Linux x86-64 across all four `--memory=*` modes (`off`, `fast`, `strict`, `provenance`) and cross-compiled to Win64 PE32+ verified under Wine. Native bare-metal Windows verification remains a pre-release requirement (see [docs/benchmark_methodology.md](docs/benchmark_methodology.md)).
 
 See [docs/spec.md](docs/spec.md), [docs/concurrency.md](docs/concurrency.md), and [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the complete language, concurrency, and benchmark specifications.
+
+## License
+
+Copyright (c) 2026 Gavin
+
+The FicshScript compiler, bootstrap chain, standard library, and toolchain are licensed under the **FicshScript Public License, Version 1.0 (FSPL-1.0)**. See [LICENSE.md](LICENSE.md) for the full text.
+
+- **Compiler & toolchain**: Distributed copies and modifications of the covered compiler and toolchain must remain available in source code form under FSPL-1.0 (Section 4).
+- **Compiled applications & Runtime Components**: Programs compiled with FicshScript — including incorporated Runtime Components (`std/` and `compiler/mem_rt.fs`) — may be distributed under **any license**, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
+- **Independent implementations**: Independent implementations of the FicshScript language specification are free of copyleft conditions and may use any license (Section 6).

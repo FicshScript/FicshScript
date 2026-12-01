@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // benchmarks/fsprof.fs — Zero-Dependency Hardware Performance Counter & RSS Profiler
 // Uses direct Linux x86-64 syscalls: perf_event_open(298), fork(57), execve(59),

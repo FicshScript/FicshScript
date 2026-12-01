@@ -1,4 +1,11 @@
 #!/bin/sh
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
 # =============================================================================
 # tests/test_mem_rt.sh — Tiered Runtime Memory Verification Regression Suite
 # Exercises all 4 modes: fast (default), strict, provenance, and off

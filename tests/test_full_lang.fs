@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // FicshScript Full-Language Verification Suite (compiled by self-hosted ficshc)
 // Tests: f32/f64, SIMD (f32x4/f64x2/i32x4), inline asm, slices, defer, for..in,

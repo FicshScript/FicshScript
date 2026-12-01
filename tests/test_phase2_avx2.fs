@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // FicshScript Phase 2 AVX2 Opt-In Verification (requires --cpu=x86-64-v3/native)
 // Tests: 256-bit f32x8 & i32x8 load/store/splat/add/sub/mul/div/sqrt/fma/hadd/extract

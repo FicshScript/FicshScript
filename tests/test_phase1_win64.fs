@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // FicshScript Phase 1 Verification Suite (Windows x86-64 PE32+ Cross-Compile)
 // Tests Win64 ABI by-value aggregates (1B, 3B, 8B, 12B, 16B, 24B, 64B),

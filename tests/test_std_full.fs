@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // tests/test_std_full.fs — Full Cross-Platform Stdlib Verification (Linux)
 // Exercises: heap_alloc/realloc/free, Pool[T]+Handle[T], Vec[T], RingBuf[T],

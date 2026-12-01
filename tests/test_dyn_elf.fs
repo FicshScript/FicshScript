@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // FicshScript Dynamic Linux ELF64 FFI Test (ZERO external linker / ld!)
 // Directly imports libc.so.6 and libm.so.6 via R_X86_64_GLOB_DAT + DT_BIND_NOW

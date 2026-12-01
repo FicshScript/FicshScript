@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // FicshScript Windows x86-64 PE32+ Cross-Compilation Test (from Linux, zero MinGW!)
 // Uses native Microsoft x64 ABI, kernel32.dll IAT, __chkstk (>4KB frame), & SIMD

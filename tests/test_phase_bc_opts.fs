@@ -1,3 +1,10 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
 // =============================================================================
 // tests/test_phase_bc_opts.fs — Verification of Phase B & C Optimizations
 // Tests: 64-bit signed & unsigned magic constant division/modulo across all
