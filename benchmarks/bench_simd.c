@@ -1,0 +1,44 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <emmintrin.h>
+
+static int64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+__attribute__((noinline))
+static double run_simd_f32x4(float *buf_x, const float *buf_v, int64_t n, int64_t reps) {
+    __m128 dt4 = _mm_set1_ps(0.016f);
+    for (int64_t rep = 0; rep < reps; rep++) {
+        for (int64_t j = 0; j < n; j += 4) {
+            __m128 px = _mm_loadu_ps(&buf_x[j]);
+            __m128 vx = _mm_loadu_ps(&buf_v[j]);
+            _mm_storeu_ps(&buf_x[j], _mm_add_ps(px, _mm_mul_ps(vx, dt4)));
+        }
+    }
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; i++) sum += (double)buf_x[i];
+    return sum;
+}
+
+int main(void) {
+    const int64_t n = 4096;
+    const int64_t reps = 50000;
+    float *bx = aligned_alloc(32, (size_t)(n * 4));
+    float *bv = aligned_alloc(32, (size_t)(n * 4));
+    for (int64_t i = 0; i < n; i++) {
+        bx[i] = (float)(i & 255) * 0.25f;
+        bv[i] = 1.25f;
+    }
+    int64_t t0 = now_ns();
+    double chk = run_simd_f32x4(bx, bv, n, reps);
+    int64_t dt_ns = now_ns() - t0;
+    printf("time_ms=%.3f checksum=%.2f\n", (double)dt_ns / 1e6, chk);
+    free(bx);
+    free(bv);
+    return 0;
+}

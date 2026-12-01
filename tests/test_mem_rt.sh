@@ -1,0 +1,210 @@
+#!/bin/sh
+# =============================================================================
+# tests/test_mem_rt.sh — Tiered Runtime Memory Verification Regression Suite
+# Exercises all 4 modes: fast (default), strict, provenance, and off
+# =============================================================================
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FICSHC="$ROOT/build/ficshc"
+TMP="$ROOT/build/rt_tmp"
+mkdir -p "$TMP"
+PASS=0
+FAIL=0
+
+expect_trap() {
+    name="$1"; flags="$2"; pat="$3"; code="$4"
+    printf "%s\n" "$code" > "$TMP/rt.fs"
+    if ! "$FICSHC" -O2 $flags "$TMP/rt.fs" -o "$TMP/rt.bin" >/dev/null 2>&1; then
+        echo "FAIL [$name]: failed to compile"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    out=$("$TMP/rt.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 134 ] && echo "$out" | grep -qi "$pat"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [$name]: expected trap rc=134 matching '$pat', got rc=$rc: $out"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+expect_pass() {
+    name="$1"; flags="$2"; code="$3"
+    printf "%s\n" "$code" > "$TMP/rt.fs"
+    if ! "$FICSHC" -O2 $flags "$TMP/rt.fs" -o "$TMP/rt.bin" >/dev/null 2>&1; then
+        echo "FAIL [$name]: failed to compile"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    out=$("$TMP/rt.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [$name]: expected rc=0, got rc=$rc: $out"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+# --memory=fast (default!)
+expect_trap "fast_slice_oob" "--memory=fast" "out of bounds" '
+fn main() -> i64 {
+    var a: [4]i64
+    a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
+    let sl: []i64 = a[0..4]
+    var idx: i64 = 4
+    return sl[idx]
+}'
+
+expect_trap "fast_subslice_oob" "--memory=fast" "out of bounds" '
+fn main() -> i64 {
+    var a: [4]i64
+    a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
+    let sl: []i64 = a[0..4]
+    var hi: i64 = 6
+    let sub = sl[1..hi]
+    return sub.len
+}'
+
+expect_trap "fast_null_deref" "--memory=fast" "null pointer" '
+fn touch(p: *i64) -> i64 { return p[0] }
+fn main() -> i64 { return touch(null as *i64) }
+'
+
+expect_trap "fast_double_free" "--memory=fast --no-mem-audit" "double-free" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(32)
+    heap_free(p)
+    heap_free(p)
+    return 0
+}'
+
+expect_trap "fast_invalid_free" "--memory=fast --no-mem-audit" "invalid free" '
+import std.mem
+fn main() -> i64 {
+    var x: i64 = 5
+    heap_free((&x) as *u8)
+    return 0
+}'
+
+expect_trap "fast_exit_leak_report" "--memory=fast --no-mem-audit" "leak report" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(48)
+    p[0] = 1 as u8
+    return 0
+}'
+
+# --memory=strict
+expect_trap "strict_uaf" "--memory=strict --no-mem-audit" "use-after-free" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(32)
+    p[0] = 42 as u8
+    heap_free(p)
+    return p[0] as i64
+}'
+
+expect_trap "strict_heap_overflow" "--memory=strict --no-mem-audit" "overflow" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(16)
+    p[20] = 7 as u8
+    heap_free(p)
+    return 0
+}'
+
+expect_pass "strict_ffi_bypass_clean" "--memory=strict" '
+import std.mem
+extern "libc.so.6" fn getenv(name: *const u8) -> *const u8
+fn main() -> i64 {
+    let p = heap_alloc(32)
+    p[0] = 9 as u8
+    let env = getenv("PATH")
+    var c: u8 = 0 as u8
+    if env != null { c = env[0] }
+    heap_free(p)
+    if c == 0 { return 1 }
+    return 0
+}'
+
+# --memory=provenance
+expect_trap "provenance_cross_object_escape" "--memory=provenance --no-mem-audit" "provenance" '
+import std.mem
+fn main() -> i64 {
+    let a = heap_alloc(16)
+    let b = heap_alloc(16)
+    b[0] = 55 as u8
+    let diff = (b as i64) - (a as i64)
+    let escaped = a + diff
+    let v = escaped[0]
+    heap_free(a)
+    heap_free(b)
+    return v as i64
+}'
+
+expect_pass "provenance_ffi_and_valid_arith" "--memory=provenance" '
+import std.mem
+extern "libc.so.6" fn getenv(name: *const u8) -> *const u8
+fn main() -> i64 {
+    let a = heap_alloc(32)
+    let p = a + 16
+    p[0] = 12 as u8
+    let env = getenv("PATH")
+    var ok: i64 = 0
+    if env != null && env[0] != 0 && a[16] == (12 as u8) { ok = 1 }
+    heap_free(a)
+    if ok == 1 { return 0 }
+    return 1
+}'
+
+# --memory=off
+expect_pass "off_zero_overhead_clean" "--memory=off" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(32)
+    p[0] = 5 as u8
+    let v = p[0]
+    heap_free(p)
+    if v == (5 as u8) { return 0 }
+    return 1
+}'
+
+# 0-trip loop null safety (hoisted NullTrap MUST NOT false-trap on 0 trips, MUST trap on 1 trip!)
+expect_pass "fast_0trip_loop_null_safe" "--memory=fast" '
+@inline(never)
+fn sum_p(p: *i64, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n { s += p[i]; i += 1 }
+    return s
+}
+fn main() -> i64 { return sum_p(null as *i64, 0) }
+'
+
+expect_trap "fast_1trip_loop_null_traps" "--memory=fast" "null pointer" '
+@inline(never)
+fn sum_p(p: *i64, n: i64) -> i64 {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < n { s += p[i]; i += 1 }
+    return s
+}
+fn main() -> i64 { return sum_p(null as *i64, 1) }
+'
+
+# Optimization level independence: -Oz --memory=fast MUST still catch slice OOB!
+expect_trap "oz_keeps_fast_bounds_trap" "-Oz --memory=fast" "out of bounds" '
+fn main() -> i64 {
+    var a: [4]i64
+    a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
+    let sl: []i64 = a[0..4]
+    var idx: i64 = 4
+    return sl[idx]
+}'
+
+rm -rf "$TMP"
+echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

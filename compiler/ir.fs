@@ -1,0 +1,725 @@
+// =============================================================================
+// FicshScript Compiler (ficshc) — Symbol Tables & Three-Address IR
+// =============================================================================
+
+enum AbiKind {
+    Default = 0,   // Target's native C ABI (SysV on Linux, Win64 on Windows)
+    SysV    = 1,
+    Win64   = 2,
+}
+
+enum InlineHint {
+    Normal = 0,
+    Always = 1,
+    Never  = 2,
+}
+
+// Memory allocator annotation roles for Static Alloc/Free Auditor & Runtime Hooks
+enum AllocRole {
+    None    = 0,
+    Alloc   = 1,   // @alloc   -> returns newly allocated pointer
+    Free    = 2,   // @free(i) -> frees parameter i
+    Consume = 3,   // @consume(i) -> takes ownership of parameter i
+    Realloc = 4,   // @realloc(i) -> frees parameter i and returns new pointer
+}
+
+struct ConstSym {
+    name_hash: u64,
+    mod_hash: u64,
+    val: i64,
+    type_id: i64,
+    is_float: i64,
+    is_rodata: i64,  // 1 if global const array/struct stored in g_rodata at val=ro_off
+}
+
+struct GlobalSym {
+    name_hash: u64,
+    mod_hash: u64,
+    name_ptr: *u8,
+    name_len: i64,
+    type_id: i64,
+    bss_off: i64,       // offset in .bss (zero-initialized RW)
+    init_val: i64,      // non-zero compile-time init if has_init != 0
+    has_init: i64,
+    data_off: i64,      // offset in .data if has_init != 0
+}
+
+struct ExternLib {
+    name: *u8,          // C-string e.g. "libc.so.6" or "kernel32.dll"
+    name_hash: u64,
+    dynstr_off: i64,    // used by ELF64 / PE64 emitter
+}
+
+struct ExternFn {
+    name_hash: u64,
+    mod_hash: u64,
+    sym_name: *u8,      // C-string exported symbol name (or @link_name)
+    lib_idx: i64,       // index into g_ext_libs
+    ret_tid: i64,
+    abi: i64,           // AbiKind
+    param_start: i64,
+    param_cnt: i64,
+    is_variadic: i64,   // 1 if ends with `...`
+    alloc_role: i64,    // AllocRole
+    alloc_arg: i64,     // arg index for @free/@consume/@realloc
+    got_slot_idx: i64,  // slot index in .got / IAT
+}
+
+struct LocalSlot {
+    name_hash: u64,
+    type_id: i64,
+    stack_off: i64,     // negative rbp offset (assigned by backend if spilled/addr_taken)
+    addr_taken: i64,    // 1 if &local or aggregate
+    home_vreg: i64,     // persistent vreg for register promotion (>= 0 if promotable)
+    is_param: i64,
+    param_idx: i64,
+}
+
+struct FuncInfo {
+    name_hash: u64,
+    mod_hash: u64,
+    name_ptr: *u8,
+    name_len: i64,
+    ret_tid: i64,
+    param_start: i64,   // index into g_fn_params
+    param_cnt: i64,
+    abi: i64,           // AbiKind
+    inline_hint: i64,   // InlineHint
+    is_hot: i64,
+    is_cold: i64,
+    alloc_role: i64,    // AllocRole
+    alloc_arg: i64,     // arg index for @free/@consume/@realloc
+    // IR range in g_ir_insts
+    ir_start: i64,
+    ir_count: i64,
+    vreg_count: i64,
+    label_count: i64,
+    slot_start: i64,    // index into g_all_slots
+    slot_count: i64,
+    // Backend codegen results
+    code_off: i64,      // byte offset in g_code
+    code_size: i64,     // byte length in g_code (for .symtab / .pdata!)
+    defined: i64,
+    is_runtime_fn: i64, // 1 if internal compiler-emitted helper
+}
+
+struct ParamInfo {
+    name_hash: u64,
+    type_id: i64,
+}
+
+// --- Inline ASM Builtin Hardware Ops ---
+enum AsmOp {
+    Nop     = 0,
+    Rdtsc   = 1,   // -> u64 (edx:eax)
+    Pause   = 2,
+    Mfence  = 3,
+    Lfence  = 4,
+    Sfence  = 5,
+    Int3    = 6,
+    Cpuid   = 7,   // a=leaf -> eax
+    Bswap64 = 8,   // a -> bswap r64
+    Bswap32 = 9,   // a -> bswap r32
+    Popcnt  = 10,  // v2+: popcnt r64, r64
+    Lzcnt   = 11,  // v3+: lzcnt r64, r64
+    Tzcnt   = 12,  // v3+: tzcnt r64, r64
+    RawByte = 13,  // aux = literal opcode byte
+    Bsr     = 14,  // baseline: bsr r64, r64
+    Bsf     = 15,  // baseline: bsf r64, r64
+    CpuidEx = 16,  // baseline: __cpuid(leaf, subleaf, out_ptr)
+    Xgetbv  = 17,  // OSXSAVE-guarded: __xgetbv(xcr) -> u64
+}
+
+// --- Three-Address IR Opcodes ---
+enum IROp {
+    Nop        = 0,
+    Label      = 1,   // dst = label_id
+    ConstI     = 2,   // dst = vreg, imm = i64, tid
+    ConstF     = 3,   // dst = vreg, imm = f64/f32 bits, tid
+    Mov        = 4,   // dst = vreg, a = src, tid
+    SlotLoad   = 5,   // dst = vreg, imm = local_slot_idx, tid
+    SlotStore  = 6,   // a = val_vreg, imm = local_slot_idx, tid
+    LeaLocal   = 7,   // dst = vreg, imm = local_slot_idx
+    LeaGlobal  = 8,   // dst = vreg, imm = global_idx
+    LeaRodata  = 9,   // dst = vreg, imm = ro_off
+    LeaFn      = 10,  // dst = vreg, imm = fn_idx
+    Load       = 11,  // dst = vreg, a = addr_vreg, imm = disp32, tid = val_tid
+    Store      = 12,  // a = addr_vreg, b = val_vreg, imm = disp32, tid = val_tid
+    Memcpy     = 13,  // a = dst_addr, b = src_addr, imm = byte_size
+    Memzero    = 14,  // a = dst_addr, imm = byte_size
+    LoadIdx    = 15,  // dst = *(tid*)(a + b * aux + imm)  [SIB indexed load]
+    StoreIdx   = 16,  // *(tid*)(a + b * aux + imm) = sret [SIB indexed store]
+
+    // Integer binary (dst = a op b)
+    Add  = 20,
+    Sub  = 21,
+    Mul  = 22,
+    SDiv = 23,
+    UDiv = 24,
+    SRem = 25,
+    URem = 26,
+    And  = 27,
+    Or   = 28,
+    Xor  = 29,
+    Shl  = 30,
+    Sar  = 31,
+    Shr  = 32,
+    UMulHi = 33, // dst = high 64 bits of (u128)a * (u128)b
+    SMulHi = 34, // dst = high 64 bits of (i128)a * (i128)b
+
+    // Integer unary (dst = op a)
+    Neg    = 35,
+    BitNot = 36,
+    LNot   = 37,
+
+    // Integer compare (dst = (a cmp b) ? 1 : 0)
+    Eq  = 40,
+    Ne  = 41,
+    SLt = 42,
+    SLe = 43,
+    SGt = 44,
+    SGe = 45,
+    ULt = 46,
+    ULe = 47,
+    UGt = 48,
+    UGe = 49,
+
+    // Scalar float (f32 or f64 per tid)
+    FAdd  = 50,
+    FSub  = 51,
+    FMul  = 52,
+    FDiv  = 53,
+    FNeg  = 54,
+    FSqrt = 55,
+    FEq   = 56,
+    FNe   = 57,
+    FLt   = 58,
+    FLe   = 59,
+    FGt   = 60,
+    FGe   = 61,
+
+    // First-class 128-bit SIMD (f32x4, f64x2, i32x4, u32x4, u8x16 per tid)
+    VSplat   = 70,  // dst = splat(a)
+    VAdd     = 71,
+    VSub     = 72,
+    VMul     = 73,
+    VDiv     = 74,
+    VSqrt    = 75,
+    VAnd     = 76,
+    VOr      = 77,
+    VXor     = 78,
+    VExtract = 79,  // dst = lane imm of a
+    VInsert  = 80,  // dst = insert scalar b into lane imm of a
+    VHAdd    = 81,  // dst = horizontal sum of lanes of a -> scalar
+    VFma     = 82,  // v3+ FMA: dst = a * b + aux (vfmadd213ss/sd/ps/pd)
+
+    // Conversions & Conditional Select
+    Cast   = 85,    // dst = cast(a) from imm (src_tid) -> tid (dst_tid)
+    Select = 86,    // dst = (a != 0) ? b : aux  (branchless cmovcc / csel!)
+
+    // Control flow
+    Jmp  = 90,      // imm = label_id
+    BrZ  = 91,      // a = cond, imm = label_id
+    BrNZ = 92,      // a = cond, imm = label_id
+
+    // Calls & low-level hardware
+    Arg        = 95,  // a = val_vreg, imm = arg_idx, tid = arg_tid
+    Call       = 96,  // dst = ret_vreg, imm = fn_idx, aux = arg_cnt, sret = agg_dst_vreg, tid = ret_tid
+    CallExtern = 97,  // dst = ret_vreg, imm = ext_idx, aux = arg_cnt, sret = agg_dst_vreg, tid = ret_tid
+    CallInd    = 98,  // dst = ret_vreg, a = fnptr_vreg, aux = arg_cnt, sret = agg_dst_vreg, tid = ret_tid
+    Syscall    = 99,  // dst = ret_vreg, aux = arg_cnt
+    Asm        = 100, // dst = out_vreg, a = in1, b = in2, imm = AsmOp, aux = extra
+    Ret        = 101, // a = val_vreg (-1 if void), tid = ret_tid
+    BoundsTrap = 102, // a = idx, b = len, imm = line_num -> trap if (u64)idx >= (u64)len
+    NullTrap   = 103, // a = ptr, imm = line_num -> trap if ptr == 0
+    MemCheck   = 104, // a = ptr, imm = size, aux = line_num -> strict/provenance access check
+    ProvCheck  = 105, // a = base_ptr, b = derived_ptr, imm = size, aux = line_num -> provenance check
+}
+
+struct IRInst {
+    op: i64,
+    dst: i64,
+    a: i64,
+    b: i64,
+    imm: i64,
+    aux: i64,
+    sret: i64,      // aggregate return destination address vreg (-1 if scalar/void)
+    tid: i64,
+    line: i64,      // source line for diagnostics & memory traps
+}
+
+// --- Program-Wide Tables ---
+const MAX_CONSTS    = 16384
+const MAX_GLOBALS   = 8192
+const MAX_EXT_LIBS  = 256
+const MAX_EXT_FNS   = 4096
+const MAX_FUNCS     = 8192
+const MAX_FN_PARAMS = 32768
+const MAX_ALL_SLOTS = 65536
+const MAX_IR_INSTS  = 2097152
+const MAX_VREGS     = 65536
+
+var g_consts: *ConstSym = 0
+var g_const_cnt: i64 = 0
+
+var g_globals: *GlobalSym = 0
+var g_global_cnt: i64 = 0
+var g_bss_size: i64 = 0
+var g_data_buf: Buf
+
+var g_ext_libs: *ExternLib = 0
+var g_ext_lib_cnt: i64 = 0
+
+var g_ext_fns: *ExternFn = 0
+var g_ext_fn_cnt: i64 = 0
+
+var g_funcs: *FuncInfo = 0
+var g_func_cnt: i64 = 0
+var g_main_fn_idx: i64 = -1
+
+var g_fn_params: *ParamInfo = 0
+var g_fn_param_cnt: i64 = 0
+
+var g_all_slots: *LocalSlot = 0
+var g_all_slot_cnt: i64 = 0
+
+var g_ir: *IRInst = 0
+var g_ir_cnt: i64 = 0
+
+// Per-vreg type table (reset per function during lowering & codegen)
+var g_vreg_tid: *i64 = 0
+var g_cur_vreg_cnt: i64 = 0
+var g_cur_label_cnt: i64 = 0
+
+// Read-only data buffer (string literals + float/SIMD constants)
+var g_rodata: Buf
+
+// Code buffer & Relocations produced by backend_x64.fs
+enum RelocKind {
+    FnCall   = 0,  // rel32 in code -> g_funcs[target].code_off
+    Rodata   = 1,  // rel32 in code -> rodata_vaddr + target
+    GlobalBss = 2, // abs64 or rel32 -> bss_vaddr + target
+    GlobalData = 3,// rel32 -> data_vaddr + target
+    ImportSlot = 4,// rel32 in `call [rip+disp32]` -> got_or_iat_vaddr + target*8
+    FnAddr   = 5,  // rel32 in `lea reg, [rip+disp32]` -> g_funcs[target].code_off
+}
+
+struct Reloc {
+    kind: i64,
+    code_off: i64, // offset inside g_code of the 4-byte rel32 field
+    target: i64,
+}
+
+const MAX_RELOCS = 262144
+var g_code: Buf
+var g_relocs: *Reloc = 0
+var g_reloc_cnt: i64 = 0
+
+// O(1) open-addressing symbol hash tables (-1 = empty)
+const HT_CONST_MASK  = 32767
+const HT_GLOBAL_MASK = 16383
+const HT_FUNC_MASK   = 16383
+const HT_EXTFN_MASK  = 8191
+var g_ht_const: *i64 = 0
+var g_ht_global: *i64 = 0
+var g_ht_func: *i64 = 0
+var g_ht_extfn: *i64 = 0
+
+fn ir_init() {
+    g_consts    = arena_alloc(MAX_CONSTS * sizeof(ConstSym)) as *ConstSym
+    g_globals   = arena_alloc(MAX_GLOBALS * sizeof(GlobalSym)) as *GlobalSym
+    g_ext_libs  = arena_alloc(MAX_EXT_LIBS * sizeof(ExternLib)) as *ExternLib
+    g_ext_fns   = arena_alloc(MAX_EXT_FNS * sizeof(ExternFn)) as *ExternFn
+    g_funcs     = arena_alloc(MAX_FUNCS * sizeof(FuncInfo)) as *FuncInfo
+    g_fn_params = arena_alloc(MAX_FN_PARAMS * sizeof(ParamInfo)) as *ParamInfo
+    g_all_slots = arena_alloc(MAX_ALL_SLOTS * sizeof(LocalSlot)) as *LocalSlot
+    g_ir        = arena_alloc(MAX_IR_INSTS * sizeof(IRInst)) as *IRInst
+    g_vreg_tid  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
+    g_relocs    = arena_alloc(MAX_RELOCS * sizeof(Reloc)) as *Reloc
+
+    g_ht_const  = arena_alloc((HT_CONST_MASK + 1) * sizeof(i64)) as *i64
+    g_ht_global = arena_alloc((HT_GLOBAL_MASK + 1) * sizeof(i64)) as *i64
+    g_ht_func   = arena_alloc((HT_FUNC_MASK + 1) * sizeof(i64)) as *i64
+    g_ht_extfn  = arena_alloc((HT_EXTFN_MASK + 1) * sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi <= HT_CONST_MASK  { g_ht_const[hi]  = -1; hi += 1 }
+    hi = 0
+    while hi <= HT_GLOBAL_MASK { g_ht_global[hi] = -1; hi += 1 }
+    hi = 0
+    while hi <= HT_FUNC_MASK   { g_ht_func[hi]   = -1; hi += 1 }
+    hi = 0
+    while hi <= HT_EXTFN_MASK  { g_ht_extfn[hi]  = -1; hi += 1 }
+
+    buf_init(&g_rodata, 4 * 1024 * 1024)
+    buf_init(&g_data_buf, 1 * 1024 * 1024)
+    buf_init(&g_code, 8 * 1024 * 1024)
+
+    g_const_cnt = 0
+    g_global_cnt = 0
+    g_bss_size = 0
+    g_ext_lib_cnt = 0
+    g_ext_fn_cnt = 0
+    g_func_cnt = 0
+    g_main_fn_idx = -1
+    g_fn_param_cnt = 0
+    g_all_slot_cnt = 0
+    g_ir_cnt = 0
+    g_reloc_cnt = 0
+}
+
+fn add_reloc(kind: i64, code_off: i64, target: i64) {
+    if g_reloc_cnt >= MAX_RELOCS {
+        die_msg("relocation table overflow")
+    }
+    let idx = g_reloc_cnt
+    g_reloc_cnt += 1
+    g_relocs[idx].kind = kind
+    g_relocs[idx].code_off = code_off
+    g_relocs[idx].target = target
+}
+
+fn ir_new_vreg(tid: i64) -> i64 {
+    let v = g_cur_vreg_cnt
+    g_cur_vreg_cnt += 1
+    if v < MAX_VREGS {
+        g_vreg_tid[v] = tid
+    }
+    return v
+}
+
+fn ir_new_label() -> i64 {
+    let l = g_cur_label_cnt
+    g_cur_label_cnt += 1
+    return l
+}
+
+fn ir_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64) -> i64 {
+    if g_ir_cnt >= MAX_IR_INSTS {
+        die_msg("IR buffer overflow")
+    }
+    let idx = g_ir_cnt
+    g_ir_cnt += 1
+    g_ir[idx].op = op
+    g_ir[idx].dst = dst
+    g_ir[idx].a = a
+    g_ir[idx].b = b
+    g_ir[idx].imm = imm
+    g_ir[idx].aux = 0
+    g_ir[idx].sret = -1
+    g_ir[idx].tid = tid
+    if g_tok_pos < g_tok_cnt {
+        g_ir[idx].line = g_toks[g_tok_pos].line
+    } else {
+        g_ir[idx].line = 0
+    }
+    return idx
+}
+
+fn ir_emit_aux(op: i64, dst: i64, a: i64, b: i64, imm: i64, aux: i64) -> i64 {
+    let idx = ir_emit(op, dst, a, b, imm, TID_I64)
+    g_ir[idx].aux = aux
+    return idx
+}
+
+fn rodata_add_str(raw: *u8, len: i64) -> i64 {
+    let start = g_rodata.len
+    var i: i64 = 0
+    while i < len {
+        var ch = raw[i]
+        i += 1
+        if ch == '\\' && i < len {
+            let e = raw[i]
+            i += 1
+            if e == 'n'      { ch = 10 as u8 }
+            else if e == 't' { ch = 9 as u8 }
+            else if e == 'r' { ch = 13 as u8 }
+            else if e == '0' { ch = 0 as u8 }
+            else             { ch = e }
+        }
+        buf_u8(&g_rodata, ch as i64)
+    }
+    buf_u8(&g_rodata, 0)
+    return start
+}
+
+fn rodata_add_f64(bits: i64) -> i64 {
+    buf_align(&g_rodata, 8)
+    let off = g_rodata.len
+    buf_u64(&g_rodata, bits)
+    return off
+}
+
+fn rodata_add_f32(bits32: i64) -> i64 {
+    buf_align(&g_rodata, 4)
+    let off = g_rodata.len
+    buf_u32(&g_rodata, bits32)
+    return off
+}
+
+fn rodata_add_u128(lo: i64, hi: i64) -> i64 {
+    buf_align(&g_rodata, 16)
+    let off = g_rodata.len
+    buf_u64(&g_rodata, lo)
+    buf_u64(&g_rodata, hi)
+    return off
+}
+
+// --- O(1) Hash-Table Symbol Helpers ---
+fn const_ht_put(h: u64, idx: i64) {
+    var slot = (h as i64) & HT_CONST_MASK
+    while g_ht_const[slot] >= 0 { slot = (slot + 1) & HT_CONST_MASK }
+    g_ht_const[slot] = idx
+}
+
+fn const_find(h: u64) -> i64 {
+    var slot = (h as i64) & HT_CONST_MASK
+    while true {
+        let idx = g_ht_const[slot]
+        if idx < 0 { return -1 }
+        if g_consts[idx].name_hash == h { return idx }
+        slot = (slot + 1) & HT_CONST_MASK
+    }
+    return -1
+}
+
+fn global_ht_put(h: u64, idx: i64) {
+    var slot = (h as i64) & HT_GLOBAL_MASK
+    while g_ht_global[slot] >= 0 { slot = (slot + 1) & HT_GLOBAL_MASK }
+    g_ht_global[slot] = idx
+}
+
+fn global_find(h: u64) -> i64 {
+    var slot = (h as i64) & HT_GLOBAL_MASK
+    while true {
+        let idx = g_ht_global[slot]
+        if idx < 0 { return -1 }
+        if g_globals[idx].name_hash == h { return idx }
+        slot = (slot + 1) & HT_GLOBAL_MASK
+    }
+    return -1
+}
+
+fn func_ht_put(h: u64, idx: i64) {
+    var slot = (h as i64) & HT_FUNC_MASK
+    while g_ht_func[slot] >= 0 { slot = (slot + 1) & HT_FUNC_MASK }
+    g_ht_func[slot] = idx
+}
+
+fn func_find(h: u64) -> i64 {
+    var slot = (h as i64) & HT_FUNC_MASK
+    while true {
+        let idx = g_ht_func[slot]
+        if idx < 0 { return -1 }
+        if g_funcs[idx].name_hash == h { return idx }
+        slot = (slot + 1) & HT_FUNC_MASK
+    }
+    return -1
+}
+
+fn extern_lib_intern(name: *u8) -> i64 {
+    let h = fnv1a_cstr(name)
+    var i: i64 = 0
+    while i < g_ext_lib_cnt {
+        if g_ext_libs[i].name_hash == h {
+            return i
+        }
+        i += 1
+    }
+    let idx = g_ext_lib_cnt
+    g_ext_lib_cnt += 1
+    g_ext_libs[idx].name = name
+    g_ext_libs[idx].name_hash = h
+    g_ext_libs[idx].dynstr_off = 0
+    return idx
+}
+
+fn extern_fn_ht_put(h: u64, idx: i64) {
+    var slot = (h as i64) & HT_EXTFN_MASK
+    while g_ht_extfn[slot] >= 0 { slot = (slot + 1) & HT_EXTFN_MASK }
+    g_ht_extfn[slot] = idx
+}
+
+fn extern_fn_find(h: u64) -> i64 {
+    var slot = (h as i64) & HT_EXTFN_MASK
+    while true {
+        let idx = g_ht_extfn[slot]
+        if idx < 0 { return -1 }
+        if g_ext_fns[idx].name_hash == h { return idx }
+        slot = (slot + 1) & HT_EXTFN_MASK
+    }
+    return -1
+}
+
+fn extern_fn_add(name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi: i64) -> i64 {
+    let existing = extern_fn_find(name_hash)
+    if existing >= 0 {
+        return existing
+    }
+    let lib_idx = extern_lib_intern(lib_name)
+    let idx = g_ext_fn_cnt
+    g_ext_fn_cnt += 1
+    g_ext_fns[idx].name_hash = name_hash
+    g_ext_fns[idx].sym_name = sym_name
+    g_ext_fns[idx].lib_idx = lib_idx
+    g_ext_fns[idx].ret_tid = ret_tid
+    g_ext_fns[idx].abi = abi
+    g_ext_fns[idx].param_start = 0
+    g_ext_fns[idx].param_cnt = 0
+    g_ext_fns[idx].got_slot_idx = idx
+    extern_fn_ht_put(name_hash, idx)
+    return idx
+}
+
+fn ir_op_name(op: i64) -> *u8 {
+    if op == IROp.Nop        { return "nop" }
+    if op == IROp.Label      { return "label" }
+    if op == IROp.ConstI     { return "const_i" }
+    if op == IROp.ConstF     { return "const_f" }
+    if op == IROp.Mov        { return "mov" }
+    if op == IROp.SlotLoad   { return "slot_load" }
+    if op == IROp.SlotStore  { return "slot_store" }
+    if op == IROp.LeaLocal   { return "lea_local" }
+    if op == IROp.LeaGlobal  { return "lea_global" }
+    if op == IROp.LeaRodata  { return "lea_rodata" }
+    if op == IROp.LeaFn      { return "lea_fn" }
+    if op == IROp.Load       { return "load" }
+    if op == IROp.Store      { return "store" }
+    if op == IROp.Memcpy     { return "memcpy" }
+    if op == IROp.Memzero    { return "memzero" }
+    if op == IROp.LoadIdx    { return "load_idx" }
+    if op == IROp.StoreIdx   { return "store_idx" }
+    if op == IROp.Add        { return "add" }
+    if op == IROp.Sub        { return "sub" }
+    if op == IROp.Mul        { return "mul" }
+    if op == IROp.SDiv       { return "sdiv" }
+    if op == IROp.UDiv       { return "udiv" }
+    if op == IROp.SRem       { return "srem" }
+    if op == IROp.URem       { return "urem" }
+    if op == IROp.And        { return "and" }
+    if op == IROp.Or         { return "or" }
+    if op == IROp.Xor        { return "xor" }
+    if op == IROp.Shl        { return "shl" }
+    if op == IROp.Sar        { return "sar" }
+    if op == IROp.Shr        { return "shr" }
+    if op == IROp.UMulHi     { return "umulhi" }
+    if op == IROp.SMulHi     { return "smulhi" }
+    if op == IROp.Neg        { return "neg" }
+    if op == IROp.BitNot     { return "bitnot" }
+    if op == IROp.LNot       { return "lnot" }
+    if op == IROp.Eq         { return "eq" }
+    if op == IROp.Ne         { return "ne" }
+    if op == IROp.SLt        { return "slt" }
+    if op == IROp.SLe        { return "sle" }
+    if op == IROp.SGt        { return "sgt" }
+    if op == IROp.SGe        { return "sge" }
+    if op == IROp.ULt        { return "ult" }
+    if op == IROp.ULe        { return "ule" }
+    if op == IROp.UGt        { return "ugt" }
+    if op == IROp.UGe        { return "uge" }
+    if op == IROp.FAdd       { return "fadd" }
+    if op == IROp.FSub       { return "fsub" }
+    if op == IROp.FMul       { return "fmul" }
+    if op == IROp.FDiv       { return "fdiv" }
+    if op == IROp.FNeg       { return "fneg" }
+    if op == IROp.FSqrt      { return "fsqrt" }
+    if op == IROp.FEq        { return "feq" }
+    if op == IROp.FNe        { return "fne" }
+    if op == IROp.FLt        { return "flt" }
+    if op == IROp.FLe        { return "fle" }
+    if op == IROp.FGt        { return "fgt" }
+    if op == IROp.FGe        { return "fge" }
+    if op == IROp.VSplat     { return "vsplat" }
+    if op == IROp.VAdd       { return "vadd" }
+    if op == IROp.VSub       { return "vsub" }
+    if op == IROp.VMul       { return "vmul" }
+    if op == IROp.VDiv       { return "vdiv" }
+    if op == IROp.VSqrt      { return "vsqrt" }
+    if op == IROp.VAnd       { return "vand" }
+    if op == IROp.VOr        { return "vor" }
+    if op == IROp.VXor       { return "vxor" }
+    if op == IROp.VExtract   { return "vextract" }
+    if op == IROp.VInsert    { return "vinsert" }
+    if op == IROp.VHAdd      { return "vhadd" }
+    if op == IROp.VFma       { return "vfma" }
+    if op == IROp.Cast       { return "cast" }
+    if op == IROp.Select     { return "select" }
+    if op == IROp.Jmp        { return "jmp" }
+    if op == IROp.BrZ        { return "brz" }
+    if op == IROp.BrNZ       { return "brnz" }
+    if op == IROp.Arg        { return "arg" }
+    if op == IROp.Call       { return "call" }
+    if op == IROp.CallExtern { return "call_ext" }
+    if op == IROp.CallInd    { return "call_ind" }
+    if op == IROp.Syscall    { return "syscall" }
+    if op == IROp.Asm        { return "asm" }
+    if op == IROp.Ret        { return "ret" }
+    if op == IROp.BoundsTrap { return "bounds_trap" }
+    if op == IROp.NullTrap   { return "null_trap" }
+    if op == IROp.MemCheck   { return "mem_check" }
+    if op == IROp.ProvCheck  { return "prov_check" }
+    return "op?"
+}
+
+fn ir_count_live_insts() -> i64 {
+    var total: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            let s = g_funcs[fi].ir_start
+            let n = g_funcs[fi].ir_count
+            var i: i64 = 0
+            while i < n {
+                if g_ir[s + i].op != IROp.Nop { total += 1 }
+                i += 1
+            }
+        }
+        fi += 1
+    }
+    return total
+}
+
+fn ir_dump_program(tag: *u8) {
+    eprint_cstr("=== IR DUMP (")
+    eprint_cstr(tag)
+    eprint_cstr(") ===\n")
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            eprint_cstr("fn ")
+            if g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+                eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+            } else {
+                eprint_cstr("<anon>")
+            }
+            eprint_cstr(" [vregs="); eprint_i64(g_funcs[fi].vreg_count)
+            eprint_cstr(" slots="); eprint_i64(g_funcs[fi].slot_count)
+            eprint_cstr(" labels="); eprint_i64(g_funcs[fi].label_count)
+            eprint_cstr("]:\n")
+            let s = g_funcs[fi].ir_start
+            let n = g_funcs[fi].ir_count
+            var i: i64 = 0
+            while i < n {
+                let inst = &g_ir[s + i]
+                if inst.op == IROp.Nop { i += 1; continue }
+                if inst.op == IROp.Label {
+                    eprint_cstr("  L"); eprint_i64(inst.dst); eprint_cstr(":\n")
+                    i += 1
+                    continue
+                }
+                eprint_cstr("    "); eprint_i64(i); eprint_cstr(": ")
+                if inst.dst >= 0 { eprint_cstr("v"); eprint_i64(inst.dst); eprint_cstr(" = ") }
+                eprint_cstr(ir_op_name(inst.op))
+                if inst.a >= 0 { eprint_cstr(" v"); eprint_i64(inst.a) }
+                if inst.b >= 0 { eprint_cstr(", v"); eprint_i64(inst.b) }
+                if inst.sret >= 0 { eprint_cstr(" sret=v"); eprint_i64(inst.sret) }
+                if inst.imm != 0 || inst.op == IROp.ConstI || inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ || inst.op == IROp.SlotLoad || inst.op == IROp.SlotStore || inst.op == IROp.LeaLocal {
+                    eprint_cstr(" imm="); eprint_i64(inst.imm)
+                }
+                if inst.aux != 0 { eprint_cstr(" aux="); eprint_i64(inst.aux) }
+                eprint_cstr(" (tid="); eprint_i64(inst.tid); eprint_cstr(")\n")
+                i += 1
+            }
+        }
+        fi += 1
+    }
+}

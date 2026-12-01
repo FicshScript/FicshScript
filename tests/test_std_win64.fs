@@ -1,0 +1,84 @@
+// =============================================================================
+// tests/test_std_win64.fs — Cross-Platform Stdlib Verification on Win64 PE32+
+// Runs the exact same std/os, std/io, std/mem, std/collections, std/fmt,
+// std/math, std/testing modules natively on Windows (verified under Wine)!
+// =============================================================================
+
+import std.os
+import std.mem
+import std.collections
+import std.fmt
+import std.math
+import std.io
+import std.testing
+
+struct Item {
+    key: i64,
+    val: i64,
+}
+
+fn main() -> i64 {
+    io_println("=== FicshScript 1.0 Cross-Platform Stdlib Test (Win64 PE32+) ===")
+
+    // 1. VirtualAlloc-backed heap_alloc / heap_realloc / heap_free
+    var p = heap_alloc(32)
+    test_expect(p != null, "Win64 heap_alloc non-null")
+    for i in 0..32 { p[i] = (i * 2 + 1) as u8 }
+    p = heap_realloc(p, 256)
+    test_expect(p != null && p[0] == (1 as u8) && p[31] == (63 as u8), "Win64 heap_realloc preserved bytes")
+    heap_free(p)
+
+    // 2. Arena
+    var arena: Arena
+    arena_init(&arena, 65536)
+    defer arena_destroy(&arena)
+    let ap = arena_push(&arena, 128, 32)
+    test_expect(ap != null && (((ap as u64) & (31 as u64)) == 0), "Win64 Arena aligned push")
+
+    // 3. Generational Pool[Item]
+    var pool: Pool[Item]
+    pool_init[Item](&pool, 8)
+    defer pool_destroy[Item](&pool)
+    let h1 = pool_insert[Item](&pool, Item { key: 7, val: 700 })
+    let got = pool_get[Item](&pool, h1)
+    test_expect(got != null && got.val == 700, "Win64 Pool[Item] get")
+    test_expect(pool_remove[Item](&pool, h1), "Win64 Pool remove")
+    test_expect(pool_get[Item](&pool, h1) == null, "Win64 stale handle rejected")
+
+    // 4. Vec[i64], RingBuf[i64], MapI64[i64]
+    var v: Vec[i64]
+    vec_init[i64](&v, 4)
+    defer vec_free[i64](&v)
+    for k in 0..25 { vec_push[i64](&v, k * 5) }
+    test_eq_i64(v.len, 25, "Win64 Vec[i64] len == 25")
+    test_eq_i64(v.data[24], 120, "Win64 Vec[i64][24] == 120")
+
+    var rb: RingBuf[i64]
+    ring_init[i64](&rb, 4)
+    defer ring_free[i64](&rb)
+    ring_push[i64](&rb, 11)
+    ring_push[i64](&rb, 22)
+    var rv: i64 = 0
+    test_expect(ring_pop[i64](&rb, &rv) && rv == 11, "Win64 RingBuf pop 11")
+    test_expect(ring_pop[i64](&rb, &rv) && rv == 22, "Win64 RingBuf pop 22")
+
+    var mp: MapI64[i64]
+    map_init[i64](&mp, 32)
+    defer map_free[i64](&mp)
+    map_put[i64](&mp, 42, 1337)
+    var mv: i64 = 0
+    test_expect(map_get[i64](&mp, 42, &mv) && mv == 1337, "Win64 MapI64 get == 1337")
+
+    // 5. StrBuf + fmt_parse_i64 + Math
+    var sb: StrBuf
+    strbuf_init(&sb, 16)
+    defer strbuf_free(&sb)
+    strbuf_push_cstr(&sb, "Win64=")
+    strbuf_push_i64(&sb, -2026)
+    test_expect(str_equal(strbuf_cstr(&sb), "Win64=-2026"), "Win64 StrBuf exact")
+    var pv: i64 = 0
+    test_expect(fmt_parse_i64("-2026", &pv) && pv == -2026, "Win64 fmt_parse_i64")
+    test_near_f64(sin_f64(MATH_HALF_PI), 1.0, 0.0001, "Win64 sin(pi/2) == 1")
+
+    return test_finish()
+}

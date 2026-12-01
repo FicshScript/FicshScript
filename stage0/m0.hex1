@@ -1,0 +1,997 @@
+# ==============================================================================
+# FicshScript Rung 2: m0 (Macro Assembler + Linker, written in hex1)
+# ==============================================================================
+# Assembled by build/hex1:
+#   ./build/hex1 < stage0/m0.hex1 > build/m0 && chmod +x build/m0
+#
+# Features (stdin -> stdout, errors -> stderr + exit 1):
+#   - Comments: '#' or ';' to end of line
+#   - Macros:   DEFINE <name> <tokens until newline/comment>  (recursive up to 32)
+#   - Labels:   :name
+#   - Fixups:   %name (rel32), &name (u32 off), @name (abs64 vaddr), $name (u64 off)
+#   - Ints:     !num (i8/u8), ~num (i32/u32 LE), ^num (i64/u64 LE) [dec, -dec, 0xhex]
+#   - Strings:  "raw\n" (escapes \n \t \r \0 \" \' \\), 'cstr' (+ NUL byte)
+#   - Align:    =num (pad output offset with 0x00 up to multiple of num)
+#   - Hex:      Even-length hex byte pairs (unknown tokens fail loudly!)
+#
+# State struct at r15 (4 KB zero-initialized mmap):
+#   [r15+0x00] = in_buf      (16 MB)
+#   [r15+0x08] = in_end
+#   [r15+0x10] = exp_buf     (32 MB)
+#   [r15+0x18] = exp_end
+#   [r15+0x20] = out_buf     (16 MB)
+#   [r15+0x28] = out_len
+#   [r15+0x30] = macro_tab   (8 MB; 32B entries: +0 hash, +8 ptr, +16 len)
+#   [r15+0x38] = macro_count
+#   [r15+0x40] = sym_tab     (4 MB; 16B entries: +0 hash, +8 offset)
+#   [r15+0x48] = sym_count
+#   [r15+0x50] = pass        (0 or 1)
+# ==============================================================================
+
+# --- ELF64 Header (64 bytes) ---
+7F 45 4C 46 02 01 01 00 00 00 00 00 00 00 00 00
+02 00 3E 00 01 00 00 00
+@_start
+40 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00
+00 00 00 00
+40 00 38 00 01 00 00 00 00 00 00 00
+
+# --- Program Header PT_LOAD (56 bytes) ---
+01 00 00 00
+05 00 00 00
+00 00 00 00 00 00 00 00
+00 00 40 00 00 00 00 00
+00 00 40 00 00 00 00 00
+$file_end
+$file_end
+00 10 00 00 00 00 00 00
+
+# ==============================================================================
+# _start
+# ==============================================================================
+:_start
+BF 00 10 00 00              # mov edi, 0x1000 (4 KB state)
+E8 %alloc_mmap              # call alloc_mmap
+49 89 C7                    # mov r15, rax
+
+BF 00 00 00 01              # mov edi, 0x01000000 (16 MB in_buf)
+E8 %alloc_mmap
+49 89 47 00                 # mov [r15+0x00], rax
+
+BF 00 00 00 02              # mov edi, 0x02000000 (32 MB exp_buf)
+E8 %alloc_mmap
+49 89 47 10                 # mov [r15+0x10], rax
+49 89 47 18                 # mov [r15+0x18], rax (exp_end = exp_buf)
+
+BF 00 00 00 01              # mov edi, 0x01000000 (16 MB out_buf)
+E8 %alloc_mmap
+49 89 47 20                 # mov [r15+0x20], rax
+
+BF 00 00 80 00              # mov edi, 0x00800000 (8 MB macro_tab)
+E8 %alloc_mmap
+49 89 47 30                 # mov [r15+0x30], rax
+
+BF 00 00 40 00              # mov edi, 0x00400000 (4 MB sym_tab)
+E8 %alloc_mmap
+49 89 47 40                 # mov [r15+0x40], rax
+
+# Read all of stdin into in_buf
+49 8B 5F 00                 # mov rbx, [r15+0x00] (cursor = in_buf)
+:read_in_loop
+31 C0                       # xor eax, eax (SYS_read)
+31 FF                       # xor edi, edi (fd=0)
+48 89 DE                    # mov rsi, rbx
+BA 00 00 01 00              # mov edx, 0x10000
+0F 05                       # syscall
+48 85 C0                    # test rax, rax
+0F 8E %read_in_done         # jle read_in_done
+48 01 C3                    # add rbx, rax
+E9 %read_in_loop
+:read_in_done
+49 89 5F 08                 # mov [r15+0x08], rbx (in_end)
+
+# Phase A: Expand macros from in_buf..in_end into exp_buf..exp_end
+49 8B 7F 00                 # mov rdi, [r15+0x00]
+49 8B 77 08                 # mov rsi, [r15+0x08]
+31 D2                       # xor edx, edx (depth = 0)
+E8 %expand_range
+
+# Phase B Pass 0: Collect labels
+49 C7 47 50 00 00 00 00     # mov qword [r15+0x50], 0
+E8 %asm_pass
+
+# Phase B Pass 1: Emit output bytes
+49 C7 47 50 01 00 00 00     # mov qword [r15+0x50], 1
+E8 %asm_pass
+
+# Write out_buf[0..out_len] to stdout
+49 8B 77 20                 # mov rsi, [r15+0x20]
+49 8B 57 28                 # mov rdx, [r15+0x28]
+:write_out_loop
+48 85 D2                    # test rdx, rdx
+0F 8E %exit_ok
+B8 01 00 00 00              # mov eax, 1 (SYS_write)
+BF 01 00 00 00              # mov edi, 1 (stdout)
+0F 05                       # syscall
+48 85 C0                    # test rax, rax
+0F 8E %exit_ok
+48 01 C6                    # add rsi, rax
+48 29 C2                    # sub rdx, rax
+E9 %write_out_loop
+
+:exit_ok
+B8 3C 00 00 00              # mov eax, 60 (SYS_exit)
+31 FF                       # xor edi, edi
+0F 05
+
+# ==============================================================================
+# alloc_mmap(rdi=size) -> rax=ptr
+# ==============================================================================
+:alloc_mmap
+48 89 FE                    # mov rsi, rdi
+31 FF                       # xor edi, edi
+BA 03 00 00 00              # mov edx, 3 (PROT_READ|PROT_WRITE)
+41 BA 22 00 00 00           # mov r10d, 0x22 (MAP_PRIVATE|MAP_ANONYMOUS)
+49 C7 C0 FF FF FF FF        # mov r8, -1
+45 31 C9                    # xor r9d, r9d
+B8 09 00 00 00              # mov eax, 9 (SYS_mmap)
+0F 05
+C3
+
+# ==============================================================================
+# write_stderr(rdi=ptr, rsi=len)
+# ==============================================================================
+:write_stderr
+48 89 F2                    # mov rdx, rsi
+48 89 FE                    # mov rsi, rdi
+B8 01 00 00 00              # mov eax, 1 (SYS_write)
+BF 02 00 00 00              # mov edi, 2 (stderr)
+0F 05
+C3
+
+# ==============================================================================
+# die_tok(rdi=msg_ptr, rsi=msg_len, rdx=tok_ptr, rcx=tok_len)
+# ==============================================================================
+:die_tok
+41 54                       # push r12
+41 55                       # push r13
+49 89 D4                    # mov r12, rdx (tok_ptr)
+49 89 CD                    # mov r13, rcx (tok_len)
+E8 %write_stderr            # write msg
+4C 89 E7                    # mov rdi, r12
+4C 89 EE                    # mov rsi, r13
+E8 %write_stderr            # write tok
+48 8D 3D %str_nl            # lea rdi, [rip+str_nl]
+BE 01 00 00 00              # mov esi, 1
+E8 %write_stderr            # write "\n"
+B8 3C 00 00 00              # mov eax, 60 (SYS_exit)
+BF 01 00 00 00              # mov edi, 1
+0F 05
+
+# ==============================================================================
+# hash_range(rdi=ptr, rsi=len) -> rax=fnv1a_64
+# ==============================================================================
+:hash_range
+48 B8 25 23 22 84 E4 9C F2 CB # mov rax, 0xcbf29ce484222325
+49 BA B3 01 00 00 01 00 00 00 # mov r10, 0x00000100000001b3
+:hr_loop
+48 85 F6                    # test rsi, rsi
+0F 84 %hr_done
+0F B6 0F                    # movzx ecx, byte [rdi]
+48 31 C8                    # xor rax, rcx
+49 0F AF C2                 # imul rax, r10
+48 FF C7                    # inc rdi
+48 FF CE                    # dec rsi
+E9 %hr_loop
+:hr_done
+C3
+
+# ==============================================================================
+# find_macro(rdi=hash) -> rax=entry_ptr (or 0 if not found)
+# Searches backwards so latest DEFINE wins.
+# ==============================================================================
+:find_macro
+49 8B 4F 38                 # mov rcx, [r15+0x38] (macro_count)
+48 85 C9                    # test rcx, rcx
+0F 84 %fm_none
+49 8B 57 30                 # mov rdx, [r15+0x30] (macro_tab)
+48 89 C8                    # mov rax, rcx
+48 FF C8                    # dec rax
+48 C1 E0 05                 # shl rax, 5 (* 32)
+48 01 D0                    # add rax, rdx (entry ptr)
+:fm_loop
+48 39 38                    # cmp [rax], rdi
+0F 84 %fm_ret
+48 83 E8 20                 # sub rax, 32
+48 FF C9                    # dec rcx
+0F 85 %fm_loop
+:fm_none
+31 C0                       # xor eax, eax
+:fm_ret
+C3
+
+# ==============================================================================
+# emit_exp_byte(dil=byte)
+# ==============================================================================
+:emit_exp_byte
+49 8B 47 18                 # mov rax, [r15+0x18] (exp_end)
+40 88 38                    # mov [rax], dil
+48 FF C0                    # inc rax
+49 89 47 18                 # mov [r15+0x18], rax
+C3
+
+# ==============================================================================
+# emit_exp_range(rdi=ptr, rsi=len)
+# ==============================================================================
+:emit_exp_range
+49 8B 47 18                 # mov rax, [r15+0x18] (dst = exp_end)
+:eer_loop
+48 85 F6                    # test rsi, rsi
+0F 84 %eer_done
+0F B6 0F                    # movzx ecx, byte [rdi]
+88 08                       # mov [rax], cl
+48 FF C7                    # inc rdi
+48 FF C0                    # inc rax
+48 FF CE                    # dec rsi
+E9 %eer_loop
+:eer_done
+49 89 47 18                 # mov [r15+0x18], rax
+C3
+
+# ==============================================================================
+# expand_range(rdi=cur, rsi=end, rdx=depth)
+# ==============================================================================
+:expand_range
+53                          # push rbx
+55                          # push rbp
+41 54                       # push r12
+41 55                       # push r13
+41 56                       # push r14
+49 89 FC                    # mov r12, rdi (cur)
+49 89 F5                    # mov r13, rsi (end)
+49 89 D6                    # mov r14, rdx (depth)
+
+49 83 FE 20                 # cmp r14, 32
+0F 86 %er_loop
+48 8D 3D %msg_depth         # lea rdi, [rip+msg_depth]
+BE 1A 00 00 00              # mov esi, 26
+48 8D 15 %str_empty         # lea rdx, [rip+str_empty]
+31 C9                       # xor ecx, ecx
+E8 %die_tok
+
+:er_loop
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_done
+41 0F B6 04 24              # movzx eax, byte [r12]
+
+# Whitespace (<= 0x20): copy verbatim
+3C 20                       # cmp al, 0x20
+0F 87 %er_not_ws
+89 C7                       # mov edi, eax
+E8 %emit_exp_byte
+49 FF C4                    # inc r12
+E9 %er_loop
+
+:er_not_ws
+# Comments '#' or ';' -> skip until '\n'
+3C 23                       # cmp al, '#'
+0F 84 %er_comment
+3C 3B                       # cmp al, ';'
+0F 84 %er_comment
+
+# String literals '"' or '\'' -> copy verbatim (respecting backslash escapes)
+3C 22                       # cmp al, '"'
+0F 84 %er_str
+3C 27                       # cmp al, '\''
+0F 84 %er_str
+
+# Normal token: scan until whitespace (<= 0x20), '#', ';', or end
+4C 89 E3                    # mov rbx, r12 (tok_start)
+:er_tok_scan
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_tok_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 20                       # cmp al, 0x20
+0F 86 %er_tok_end
+3C 23                       # cmp al, '#'
+0F 84 %er_tok_end
+3C 3B                       # cmp al, ';'
+0F 84 %er_tok_end
+49 FF C4                    # inc r12
+E9 %er_tok_scan
+
+:er_tok_end
+4C 89 E5                    # mov rbp, r12
+48 29 DD                    # sub rbp, rbx (tok_len)
+
+# Check if token == "DEFINE" (len==6, "DEFI", "NE")
+48 83 FD 06                 # cmp rbp, 6
+0F 85 %er_not_def
+81 3B 44 45 46 49           # cmp dword [rbx], "DEFI"
+0F 85 %er_not_def
+66 81 7B 04 4E 45           # cmp word [rbx+4], "NE"
+0F 84 %er_do_def
+
+:er_not_def
+# Look up token in macro_tab
+48 89 DF                    # mov rdi, rbx
+48 89 EE                    # mov rsi, rbp
+E8 %hash_range
+48 89 C7                    # mov rdi, rax
+E8 %find_macro
+48 85 C0                    # test rax, rax
+0F 84 %er_emit_raw
+
+# Expand macro body recursively!
+48 8B 78 08                 # mov rdi, [rax+8]  (body_ptr)
+48 8B 70 10                 # mov rsi, [rax+16] (body_len)
+48 01 FE                    # add rsi, rdi      (body_end)
+49 8D 56 01                 # lea rdx, [r14+1]  (depth+1)
+E8 %expand_range
+BF 20 00 00 00              # mov edi, ' ' (separate expanded tokens)
+E8 %emit_exp_byte
+E9 %er_loop
+
+:er_emit_raw
+48 89 DF                    # mov rdi, rbx
+48 89 EE                    # mov rsi, rbp
+E8 %emit_exp_range
+E9 %er_loop
+
+# --- DEFINE <name> <body...> ---
+:er_do_def
+# Skip spaces/tabs
+:ed_skip1
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_done
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 20                       # cmp al, ' '
+0F 84 %ed_skip1_inc
+3C 09                       # cmp al, '\t'
+0F 85 %ed_name
+:ed_skip1_inc
+49 FF C4                    # inc r12
+E9 %ed_skip1
+
+:ed_name
+4C 89 E3                    # mov rbx, r12 (name_start)
+:ed_name_scan
+4D 39 EC                    # cmp r12, r13
+0F 83 %ed_name_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 20                       # cmp al, 0x20
+0F 86 %ed_name_end
+49 FF C4                    # inc r12
+E9 %ed_name_scan
+:ed_name_end
+4C 89 E5                    # mov rbp, r12
+48 29 DD                    # sub rbp, rbx (name_len)
+
+# Skip spaces/tabs before body
+:ed_skip2
+4D 39 EC                    # cmp r12, r13
+0F 83 %ed_body
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 20                       # cmp al, ' '
+0F 84 %ed_skip2_inc
+3C 09                       # cmp al, '\t'
+0F 85 %ed_body
+:ed_skip2_inc
+49 FF C4                    # inc r12
+E9 %ed_skip2
+
+# Body runs until '\n', '\r', '#', ';', or end (ignoring '#' or ';' inside quotes!)
+:ed_body
+53                          # push rbx (save name_start)
+55                          # push rbp (save name_len)
+4C 89 E3                    # mov rbx, r12 (body_start)
+31 ED                       # xor ebp, ebp (in_quote = 0)
+:ed_body_scan
+4D 39 EC                    # cmp r12, r13
+0F 83 %ed_body_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+85 ED                       # test ebp, ebp
+0F 85 %ed_in_q
+3C 0A                       # cmp al, '\n'
+0F 84 %ed_body_end
+3C 0D                       # cmp al, '\r'
+0F 84 %ed_body_end
+3C 23                       # cmp al, '#'
+0F 84 %ed_body_comment
+3C 3B                       # cmp al, ';'
+0F 84 %ed_body_comment
+3C 22                       # cmp al, '"'
+0F 84 %ed_enter_q
+3C 27                       # cmp al, '\''
+0F 84 %ed_enter_q
+49 FF C4                    # inc r12
+E9 %ed_body_scan
+
+:ed_enter_q
+89 C5                       # mov ebp, eax
+49 FF C4                    # inc r12
+E9 %ed_body_scan
+
+:ed_in_q
+3C 5C                       # cmp al, '\\'
+0F 85 %ed_in_q_chk
+49 83 C4 02                 # add r12, 2
+E9 %ed_body_scan
+:ed_in_q_chk
+39 E8                       # cmp eax, ebp
+0F 85 %ed_in_q_inc
+31 ED                       # xor ebp, ebp
+:ed_in_q_inc
+49 FF C4                    # inc r12
+E9 %ed_body_scan
+
+:ed_body_comment
+4C 89 E1                    # mov rcx, r12 (body_end before comment)
+# Skip rest of comment line
+:ed_bc_skip
+4D 39 EC                    # cmp r12, r13
+0F 83 %ed_body_have_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 0A                       # cmp al, '\n'
+0F 84 %ed_body_have_end
+49 FF C4                    # inc r12
+E9 %ed_bc_skip
+
+:ed_body_end
+4C 89 E1                    # mov rcx, r12 (body_end)
+:ed_body_have_end
+48 29 D9                    # sub rcx, rbx (body_len)
+5E                          # pop rsi (name_len)
+5F                          # pop rdi (name_start)
+53                          # push rbx (body_start)
+51                          # push rcx (body_len)
+E8 %hash_range              # rax = hash(name)
+59                          # pop rcx (body_len)
+5B                          # pop rbx (body_start)
+
+# Store in macro_tab[macro_count++]
+49 8B 57 38                 # mov rdx, [r15+0x38] (count)
+48 89 D6                    # mov rsi, rdx
+48 C1 E6 05                 # shl rsi, 5 (* 32)
+49 03 77 30                 # add rsi, [r15+0x30]
+48 89 06                    # mov [rsi+0], rax  (hash)
+48 89 5E 08                 # mov [rsi+8], rbx  (body_ptr)
+48 89 4E 10                 # mov [rsi+16], rcx (body_len)
+48 FF C2                    # inc rdx
+49 89 57 38                 # mov [r15+0x38], rdx
+E9 %er_loop
+
+# --- Comment skip ---
+:er_comment
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_done
+41 0F B6 04 24              # movzx eax, byte [r12]
+49 FF C4                    # inc r12
+3C 0A                       # cmp al, '\n'
+0F 85 %er_comment
+BF 0A 00 00 00              # mov edi, '\n'
+E8 %emit_exp_byte
+E9 %er_loop
+
+# --- String literal copy ---
+:er_str
+89 C3                       # mov ebx, eax (save quote char)
+89 C7                       # mov edi, eax
+E8 %emit_exp_byte
+49 FF C4                    # inc r12
+:er_str_loop
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_done
+41 0F B6 04 24              # movzx eax, byte [r12]
+49 FF C4                    # inc r12
+89 C7                       # mov edi, eax
+50                          # push rax
+E8 %emit_exp_byte
+58                          # pop rax
+3C 5C                       # cmp al, '\\'
+0F 85 %er_str_chk
+# Copy escaped next byte unconditionally
+4D 39 EC                    # cmp r12, r13
+0F 83 %er_done
+41 0F B6 3C 24              # movzx edi, byte [r12]
+49 FF C4                    # inc r12
+E8 %emit_exp_byte
+E9 %er_str_loop
+:er_str_chk
+39 D8                       # cmp eax, ebx
+0F 85 %er_str_loop
+E9 %er_loop
+
+:er_done
+41 5E                       # pop r14
+41 5D                       # pop r13
+41 5C                       # pop r12
+5D                          # pop rbp
+5B                          # pop rbx
+C3
+
+# ==============================================================================
+# lookup_sym(rdi=name_ptr, rsi=name_len) -> rax=offset (dies if missing)
+# ==============================================================================
+:lookup_sym
+57                          # push rdi
+56                          # push rsi
+E8 %hash_range              # rax = hash
+5E                          # pop rsi
+5F                          # pop rdi
+49 8B 4F 48                 # mov rcx, [r15+0x48] (sym_count)
+49 8B 57 40                 # mov rdx, [r15+0x40] (sym_tab)
+:ls_loop
+48 85 C9                    # test rcx, rcx
+0F 84 %ls_missing
+48 39 02                    # cmp [rdx], rax
+0F 84 %ls_found
+48 83 C2 10                 # add rdx, 16
+48 FF C9                    # dec rcx
+E9 %ls_loop
+:ls_found
+48 8B 42 08                 # mov rax, [rdx+8]
+C3
+:ls_missing
+48 89 FA                    # mov rdx, rdi (tok_ptr)
+48 89 F1                    # mov rcx, rsi (tok_len)
+48 8D 3D %msg_undef         # lea rdi, [rip+msg_undef]
+BE 11 00 00 00              # mov esi, 17
+E8 %die_tok
+
+# ==============================================================================
+# parse_int(rdi=ptr, rsi=len) -> rax=val (supports -, 0x..., decimal)
+# ==============================================================================
+:parse_int
+53                          # push rbx
+55                          # push rbp
+48 89 FB                    # mov rbx, rdi (orig_ptr)
+48 89 F5                    # mov rbp, rsi (orig_len)
+45 31 C0                    # xor r8d, r8d (neg = 0)
+31 C0                       # xor eax, eax (val = 0)
+48 85 F6                    # test rsi, rsi
+0F 84 %pi_bad
+
+# Optional leading '-'
+0F B6 0F                    # movzx ecx, byte [rdi]
+80 F9 2D                    # cmp cl, '-'
+0F 85 %pi_chk_hex
+41 B8 01 00 00 00           # mov r8d, 1
+48 FF C7                    # inc rdi
+48 FF CE                    # dec rsi
+48 85 F6                    # test rsi, rsi
+0F 84 %pi_bad
+
+:pi_chk_hex
+48 83 FE 02                 # cmp rsi, 2
+0F 86 %pi_dec
+80 3F 30                    # cmp byte [rdi], '0'
+0F 85 %pi_dec
+0F B6 4F 01                 # movzx ecx, byte [rdi+1]
+80 F9 78                    # cmp cl, 'x'
+0F 84 %pi_hex_start
+80 F9 58                    # cmp cl, 'X'
+0F 85 %pi_dec
+
+:pi_hex_start
+48 83 C7 02                 # add rdi, 2
+48 83 EE 02                 # sub rsi, 2
+:pi_hex_loop
+48 85 F6                    # test rsi, rsi
+0F 84 %pi_finish
+0F B6 0F                    # movzx ecx, byte [rdi]
+80 F9 30                    # cmp cl, '0'
+0F 82 %pi_bad
+80 F9 39                    # cmp cl, '9'
+0F 87 %pi_hu
+80 E9 30                    # sub cl, '0'
+E9 %pi_hadd
+:pi_hu
+80 F9 41                    # cmp cl, 'A'
+0F 82 %pi_bad
+80 F9 46                    # cmp cl, 'F'
+0F 87 %pi_hl
+80 E9 37                    # sub cl, 0x37
+E9 %pi_hadd
+:pi_hl
+80 F9 61                    # cmp cl, 'a'
+0F 82 %pi_bad
+80 F9 66                    # cmp cl, 'f'
+0F 87 %pi_bad
+80 E9 57                    # sub cl, 0x57
+:pi_hadd
+48 C1 E0 04                 # shl rax, 4
+48 09 C8                    # or rax, rcx
+48 FF C7                    # inc rdi
+48 FF CE                    # dec rsi
+E9 %pi_hex_loop
+
+:pi_dec
+:pi_dec_loop
+48 85 F6                    # test rsi, rsi
+0F 84 %pi_finish
+0F B6 0F                    # movzx ecx, byte [rdi]
+80 F9 30                    # cmp cl, '0'
+0F 82 %pi_bad
+80 F9 39                    # cmp cl, '9'
+0F 87 %pi_bad
+80 E9 30                    # sub cl, '0'
+48 6B C0 0A                 # imul rax, rax, 10
+48 01 C8                    # add rax, rcx
+48 FF C7                    # inc rdi
+48 FF CE                    # dec rsi
+E9 %pi_dec_loop
+
+:pi_finish
+45 85 C0                    # test r8d, r8d
+0F 84 %pi_ret
+48 F7 D8                    # neg rax
+:pi_ret
+5D                          # pop rbp
+5B                          # pop rbx
+C3
+
+:pi_bad
+48 89 DA                    # mov rdx, rbx
+48 89 E9                    # mov rcx, rbp
+48 8D 3D %msg_badint        # lea rdi, [rip+msg_badint]
+BE 0D 00 00 00              # mov esi, 13
+E8 %die_tok
+
+# ==============================================================================
+# emit_u8(dil=b), emit_u32(edi=v), emit_u64(rdi=v)
+# Uses rbx=out_pos, [r15+0x50]=pass, [r15+0x20]=out_buf
+# ==============================================================================
+:emit_u8
+49 83 7F 50 00              # cmp qword [r15+0x50], 0
+0F 84 %eu8_inc
+49 8B 47 20                 # mov rax, [r15+0x20]
+40 88 3C 18                 # mov [rax+rbx], dil
+:eu8_inc
+48 FF C3                    # inc rbx
+C3
+
+:emit_u32
+49 83 7F 50 00              # cmp qword [r15+0x50], 0
+0F 84 %eu32_inc
+49 8B 47 20                 # mov rax, [r15+0x20]
+89 3C 18                    # mov [rax+rbx], edi
+:eu32_inc
+48 83 C3 04                 # add rbx, 4
+C3
+
+:emit_u64
+49 83 7F 50 00              # cmp qword [r15+0x50], 0
+0F 84 %eu64_inc
+49 8B 47 20                 # mov rax, [r15+0x20]
+48 89 3C 18                 # mov [rax+rbx], rdi
+:eu64_inc
+48 83 C3 08                 # add rbx, 8
+C3
+
+# ==============================================================================
+# hex_digit(dil=ch) -> eax=0..15 or -1
+# ==============================================================================
+:hex_digit
+40 80 FF 30                 # cmp dil, '0'
+0F 82 %hd_no
+40 80 FF 39                 # cmp dil, '9'
+0F 87 %hd_u
+40 0F B6 C7                 # movzx eax, dil
+83 E8 30                    # sub eax, '0'
+C3
+:hd_u
+40 80 FF 41                 # cmp dil, 'A'
+0F 82 %hd_no
+40 80 FF 46                 # cmp dil, 'F'
+0F 87 %hd_l
+40 0F B6 C7                 # movzx eax, dil
+83 E8 37                    # sub eax, 0x37
+C3
+:hd_l
+40 80 FF 61                 # cmp dil, 'a'
+0F 82 %hd_no
+40 80 FF 66                 # cmp dil, 'f'
+0F 87 %hd_no
+40 0F B6 C7                 # movzx eax, dil
+83 E8 57                    # sub eax, 0x57
+C3
+:hd_no
+B8 FF FF FF FF              # mov eax, -1
+C3
+
+# ==============================================================================
+# asm_pass() -> sets [r15+0x28] = out_len
+# Uses: r12=cur, r13=end, rbx=out_pos, r14=tok_start, rbp=tok_len
+# ==============================================================================
+:asm_pass
+53                          # push rbx
+55                          # push rbp
+41 54                       # push r12
+41 55                       # push r13
+41 56                       # push r14
+
+4D 8B 67 10                 # mov r12, [r15+0x10] (exp_buf)
+4D 8B 6F 18                 # mov r13, [r15+0x18] (exp_end)
+31 DB                       # xor ebx, ebx (out_pos = 0)
+
+:ap_loop
+4D 39 EC                    # cmp r12, r13
+0F 83 %ap_done
+41 0F B6 04 24              # movzx eax, byte [r12]
+
+# Skip whitespace <= 0x20
+3C 20                       # cmp al, 0x20
+0F 87 %ap_not_ws
+49 FF C4                    # inc r12
+E9 %ap_loop
+
+:ap_not_ws
+# String literals '"' (raw) or '\'' (NUL-terminated)
+3C 22                       # cmp al, '"'
+0F 84 %ap_str
+3C 27                       # cmp al, '\''
+0F 84 %ap_str
+
+# Scan token [r14 .. r12], len in rbp
+4D 89 E6                    # mov r14, r12
+:ap_tok_scan
+4D 39 EC                    # cmp r12, r13
+0F 83 %ap_tok_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+3C 20                       # cmp al, 0x20
+0F 86 %ap_tok_end
+49 FF C4                    # inc r12
+E9 %ap_tok_scan
+:ap_tok_end
+4C 89 E5                    # mov rbp, r12
+4C 29 F5                    # sub rbp, r14 (tok_len)
+
+# Dispatch on first char
+41 0F B6 06                 # movzx eax, byte [r14]
+3C 3A                       # cmp al, ':'
+0F 84 %ap_label
+3C 25                       # cmp al, '%'
+0F 84 %ap_rel32
+3C 26                       # cmp al, '&'
+0F 84 %ap_u32
+3C 40                       # cmp al, '@'
+0F 84 %ap_abs64
+3C 24                       # cmp al, '$'
+0F 84 %ap_u64
+3C 21                       # cmp al, '!'
+0F 84 %ap_i8
+3C 7E                       # cmp al, '~'
+0F 84 %ap_i32
+3C 5E                       # cmp al, '^'
+0F 84 %ap_i64
+3C 3D                       # cmp al, '='
+0F 84 %ap_align
+
+# Otherwise MUST be even-length hex byte pairs
+48 F7 C5 01 00 00 00        # test rbp, 1
+0F 85 %ap_bad_tok
+48 85 ED                    # test rbp, rbp
+0F 84 %ap_bad_tok
+
+:ap_hex_loop
+48 85 ED                    # test rbp, rbp
+0F 84 %ap_loop
+41 0F B6 3E                 # movzx edi, byte [r14]
+E8 %hex_digit
+85 C0                       # test eax, eax
+0F 88 %ap_bad_tok
+C1 E0 04                    # shl eax, 4
+50                          # push rax
+41 0F B6 7E 01              # movzx edi, byte [r14+1]
+E8 %hex_digit
+85 C0                       # test eax, eax
+0F 88 %ap_bad_tok_pop
+59                          # pop rcx
+09 C8                       # or eax, ecx
+89 C7                       # mov edi, eax
+E8 %emit_u8
+49 83 C6 02                 # add r14, 2
+48 83 ED 02                 # sub rbp, 2
+E9 %ap_hex_loop
+
+:ap_bad_tok_pop
+59                          # pop rcx
+:ap_bad_tok
+4C 89 F2                    # mov rdx, r14
+48 89 E9                    # mov rcx, rbp
+48 8D 3D %msg_badtok        # lea rdi, [rip+msg_badtok]
+BE 13 00 00 00              # mov esi, 19
+E8 %die_tok
+
+# --- :label ---
+:ap_label
+49 83 7F 50 00              # cmp qword [r15+0x50], 0
+0F 85 %ap_loop              # only record in pass 0
+49 8D 7E 01                 # lea rdi, [r14+1]
+48 8D 75 FF                 # lea rsi, [rbp-1]
+E8 %hash_range              # rax = hash
+49 8B 4F 48                 # mov rcx, [r15+0x48] (sym_count)
+48 89 CA                    # mov rdx, rcx
+48 C1 E2 04                 # shl rdx, 4 (* 16)
+49 03 57 40                 # add rdx, [r15+0x40]
+48 89 02                    # mov [rdx+0], rax
+48 89 5A 08                 # mov [rdx+8], rbx
+48 FF C1                    # inc rcx
+49 89 4F 48                 # mov [r15+0x48], rcx
+E9 %ap_loop
+
+# --- %rel32 ---
+:ap_rel32
+49 83 7F 50 00              # cmp qword [r15+0x50], 0
+0F 84 %ap_rel32_p0
+49 8D 7E 01                 # lea rdi, [r14+1]
+48 8D 75 FF                 # lea rsi, [rbp-1]
+E8 %lookup_sym              # rax = target
+48 29 D8                    # sub rax, rbx
+48 83 E8 04                 # sub rax, 4
+48 89 C7                    # mov rdi, rax
+E8 %emit_u32
+E9 %ap_loop
+:ap_rel32_p0
+48 83 C3 04                 # add rbx, 4
+E9 %ap_loop
+
+# --- &u32 ---
+:ap_u32
+49 83 7F 50 00
+0F 84 %ap_rel32_p0
+49 8D 7E 01
+48 8D 75 FF
+E8 %lookup_sym
+48 89 C7
+E8 %emit_u32
+E9 %ap_loop
+
+# --- @abs64 ---
+:ap_abs64
+49 83 7F 50 00
+0F 84 %ap_abs64_p0
+49 8D 7E 01
+48 8D 75 FF
+E8 %lookup_sym
+48 05 00 00 40 00           # add rax, 0x400000
+48 89 C7
+E8 %emit_u64
+E9 %ap_loop
+:ap_abs64_p0
+48 83 C3 08                 # add rbx, 8
+E9 %ap_loop
+
+# --- $u64 ---
+:ap_u64
+49 83 7F 50 00
+0F 84 %ap_abs64_p0
+49 8D 7E 01
+48 8D 75 FF
+E8 %lookup_sym
+48 89 C7
+E8 %emit_u64
+E9 %ap_loop
+
+# --- !i8 ---
+:ap_i8
+49 8D 7E 01
+48 8D 75 FF
+E8 %parse_int
+48 89 C7
+E8 %emit_u8
+E9 %ap_loop
+
+# --- ~i32 ---
+:ap_i32
+49 8D 7E 01
+48 8D 75 FF
+E8 %parse_int
+48 89 C7
+E8 %emit_u32
+E9 %ap_loop
+
+# --- ^i64 ---
+:ap_i64
+49 8D 7E 01
+48 8D 75 FF
+E8 %parse_int
+48 89 C7
+E8 %emit_u64
+E9 %ap_loop
+
+# --- =align ---
+:ap_align
+49 8D 7E 01
+48 8D 75 FF
+E8 %parse_int               # rax = alignment
+48 89 C1                    # mov rcx, rax
+48 85 C9                    # test rcx, rcx
+0F 8E %ap_loop
+:ap_align_loop
+48 89 D8                    # mov rax, rbx (out_pos)
+31 D2                       # xor edx, edx
+48 F7 F1                    # div rcx -> rdx = out_pos % align
+48 85 D2                    # test rdx, rdx
+0F 84 %ap_loop
+31 FF                       # xor edi, edi
+51                          # push rcx
+E8 %emit_u8
+59                          # pop rcx
+E9 %ap_align_loop
+
+# --- "..." or '...' ---
+:ap_str
+89 C5                       # mov ebp, eax (save quote char)
+49 FF C4                    # inc r12
+:ap_str_loop
+4D 39 EC                    # cmp r12, r13
+0F 83 %ap_str_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+49 FF C4                    # inc r12
+39 E8                       # cmp eax, ebp
+0F 84 %ap_str_end
+3C 5C                       # cmp al, '\\'
+0F 85 %ap_str_emit
+4D 39 EC                    # cmp r12, r13
+0F 83 %ap_str_end
+41 0F B6 04 24              # movzx eax, byte [r12]
+49 FF C4                    # inc r12
+3C 6E                       # cmp al, 'n'
+0F 85 %ap_esc_t
+B0 0A                       # mov al, 0x0A
+E9 %ap_str_emit
+:ap_esc_t
+3C 74                       # cmp al, 't'
+0F 85 %ap_esc_r
+B0 09                       # mov al, 0x09
+E9 %ap_str_emit
+:ap_esc_r
+3C 72                       # cmp al, 'r'
+0F 85 %ap_esc_0
+B0 0D                       # mov al, 0x0D
+E9 %ap_str_emit
+:ap_esc_0
+3C 30                       # cmp al, '0'
+0F 85 %ap_str_emit
+30 C0                       # xor al, al
+:ap_str_emit
+89 C7                       # mov edi, eax
+E8 %emit_u8
+E9 %ap_str_loop
+
+:ap_str_end
+83 FD 27                    # cmp ebp, '\''
+0F 85 %ap_loop
+31 FF                       # xor edi, edi (trailing NUL for 'cstr')
+E8 %emit_u8
+E9 %ap_loop
+
+:ap_done
+49 89 5F 28                 # mov [r15+0x28], rbx (out_len)
+41 5E                       # pop r14
+41 5D                       # pop r13
+41 5C                       # pop r12
+5D                          # pop rbp
+5B                          # pop rbx
+C3
+
+# ==============================================================================
+# Read-only error messages
+# ==============================================================================
+:msg_depth
+"m0: macro recursion limit" 0A
+:msg_undef
+"m0: undef label: "
+:msg_badint
+"m0: bad int: "
+:msg_badtok
+"m0: unknown token: "
+:str_nl
+0A
+:str_empty
+00
+
+:file_end

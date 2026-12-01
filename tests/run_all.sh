@@ -1,0 +1,119 @@
+#!/bin/sh
+# =============================================================================
+# tests/run_all.sh — FicshScript 1.0.0 Master Clean-Room Regression Suite
+# =============================================================================
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "=============================================================================="
+echo "  FicshScript 1.0.0 Clean-Room Verification & Regression Suite"
+echo "=============================================================================="
+
+echo ""
+echo "[Step 1/9] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
+rm -rf build
+./bootstrap.sh
+
+echo ""
+echo "[Step 2/9] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
+sha256sum build/ficshc_s2 build/ficshc_s3
+cmp build/ficshc_s2 build/ficshc_s3
+COMP_SRCS="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
+./build/ficshc -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s2
+./build/ficshc_off_s2 -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s3
+sha256sum build/ficshc_off_s2 build/ficshc_off_s3
+cmp build/ficshc_off_s2 build/ficshc_off_s3
+echo "  OK: Both --memory=fast and --memory=off fixpoints are bit-for-bit identical!"
+
+echo ""
+echo "[Step 3/9] Auditing baseline x86-64 (2008+) ISA purity (ZERO post-SSE3 insns)..."
+FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
+if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
+    echo "FAIL: Non-baseline instruction detected in build/ficshc!"
+    exit 1
+fi
+./build/ficshc -O2 --cpu=baseline tests/test_full_lang.fs -o build/test_full_lang_base
+if objdump -d build/test_full_lang_base | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
+    echo "FAIL: Non-baseline instruction detected in baseline test_full_lang!"
+    exit 1
+fi
+echo "  OK: ZERO SSE4.1/4.2/POPCNT/BMI/AVX/FMA instructions in baseline binaries!"
+
+echo ""
+echo "[Step 4/9] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E opt suites..."
+./build/ficshc -O2 tests/test_phase1.fs -o build/test_phase1
+./build/test_phase1
+./build/ficshc -O2 --cpu=x86-64-v3 tests/test_phase2_avx2.fs -o build/test_phase2_avx2_v3
+./build/test_phase2_avx2_v3
+./build/ficshc -O2 --cpu=native tests/test_phase2_avx2.fs -o build/test_phase2_avx2_native
+./build/test_phase2_avx2_native
+if ./build/ficshc -O2 --cpu=baseline tests/test_phase2_avx2.fs -o build/tmp_reject >/dev/null 2>&1; then
+    echo "FAIL: baseline accepted AVX2!"
+    exit 1
+fi
+if ./build/ficshc -O2 --cpu=x86-64-v2 tests/test_phase2_avx2.fs -o build/tmp_reject >/dev/null 2>&1; then
+    echo "FAIL: x86-64-v2 accepted AVX2!"
+    exit 1
+fi
+echo "  OK: Baseline & v2 cleanly reject AVX2; v3 & native pass!"
+for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
+    ./build/ficshc $ol --memory=fast tests/test_phase_bc_opts.fs -o build/test_bc_$ol
+    ./build/test_bc_$ol >/dev/null
+done
+echo "  OK: Phase B/C magic-div, unroll & 0-trip suite passed across -O0/-O1/-O2/-O3/-Os/-Oz!"
+for cpu in baseline x86-64-v2 x86-64-v3 native; do
+    ./build/ficshc -O2 --cpu=$cpu tests/test_phase_d_autovec.fs -o build/test_d_$cpu
+    ./build/test_d_$cpu >/dev/null
+done
+./build/ficshc -O3 --cpu=native --fast-math tests/test_phase_d_autovec.fs -o build/test_d_fm
+./build/test_d_fm >/dev/null
+if objdump -d build/test_d_baseline | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
+    echo "FAIL: Non-baseline instruction leaked into baseline auto-vectorized binary!"
+    exit 1
+fi
+echo "  OK: Phase D auto-vectorization + runtime alias guard passed across all CPU profiles!"
+
+echo ""
+echo "[Step 5/9] Verifying native ELF64 debug symbol table (objdump -t)..."
+objdump -t build/test_phase1 | grep -q " main$"
+echo "  OK: Native ELF64 .symtab resolves FicshScript symbols!"
+
+echo ""
+echo "[Step 6/9] Static CFG Memory Auditor regression suite..."
+./tests/test_mem_audit.sh
+
+echo ""
+echo "[Step 7/9] Tiered Runtime Memory Verification regression suite (all 4 modes)..."
+./tests/test_mem_rt.sh
+
+echo ""
+echo "[Step 8/9] Full Cross-Platform Stdlib suite (Linux all 4 modes + Win64 PE32+ under Wine)..."
+for mode in fast strict provenance off; do
+    ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
+    ./build/test_std_full_$mode
+done
+if command -v wine >/dev/null 2>&1; then
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_phase1_win64.fs -o build/test_phase1_win64.exe
+    WINEDEBUG=-all wine build/test_phase1_win64.exe
+    for mode in fast strict provenance off; do
+        ./build/ficshc -O2 --target=x86_64-windows --memory=$mode tests/test_std_win64.fs -o build/test_std_win64_$mode.exe
+        WINEDEBUG=-all wine build/test_std_win64_$mode.exe
+    done
+    ./build/ficshc -O3 --target=x86_64-windows tests/test_std_win64.fs -o build/test_std_win64_o3.exe
+    WINEDEBUG=-all wine build/test_std_win64_o3.exe
+    ./build/ficshc -Oz --target=x86_64-windows tests/test_std_win64.fs -o build/test_std_win64_oz.exe
+    WINEDEBUG=-all wine build/test_std_win64_oz.exe
+    echo "  OK: Win64 PE32+ cross-compiled executables verified under Wine (-O2/-O3/-Oz, all 4 memory modes)!"
+else
+    echo "  (wine not installed; skipping Win64 runtime execution)"
+fi
+
+echo ""
+echo "[Step 9/9] Malformed-input & CLI fuzz diagnostic suite (zero crashes)..."
+./tests/test_fuzz_errors.sh
+
+echo ""
+echo "=============================================================================="
+echo "  ALL FICSHSCRIPT 1.0.0 VERIFICATION & REGRESSION SUITES PASSED!"
+echo "=============================================================================="

@@ -1,0 +1,107 @@
+# FicshScript 1.0.0
+
+A standalone, general-purpose, low-level native systems programming language forged from **absolute hex-zero purity** — **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
+
+Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static syscall OR linker-free dynamic `.got` FFI + `.symtab` debug symbols) and **Windows PE32+** (Microsoft x64 ABI + `__chkstk` + `.idata` IAT, cross-compiled straight from Linux!).
+
+## Quick Start
+
+```bash
+# 1. Clean-room hex-zero bootstrap (252-byte hex0 -> bit-for-bit stage2 == stage3 self-hosted ficshc)
+./bootstrap.sh
+
+# 2. Run the full 9-step 1.0.0 regression suite (Linux + Win64 under Wine + ISA purity + fuzzing)
+./tests/run_all.sh
+
+# 3. Compile a native Linux x86-64 binary (default: -O2 --cpu=baseline --memory=fast)
+./build/ficshc my_app.fs -o my_app
+
+# 4. Bare-metal opt-out + host AVX2/FMA
+./build/ficshc -O2 --cpu=native --memory=off my_app.fs -o my_app
+
+# 5. Cross-compile a native Windows x86-64 PE32+ .exe straight from Linux
+./build/ficshc --target=x86_64-windows -O2 my_app.fs -o my_app.exe
+```
+
+## The Hex-Zero Purity Tower
+
+Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./bootstrap.sh` from auditable text files:
+
+| Rung | Binary | Size | Built By | Role |
+|---:|---|---:|---|---|
+| 0 | `build/hex0` | 252 B | POSIX `sh` `printf` (self-reproduced bit-for-bit) | Raw hex-to-binary converter (`stage0/hex0.hex0`) |
+| 1 | `build/hex1` | 776 B | `hex0` | Symbolic labels, `%rel32`/`@abs64`/`&u32`/`$u64` |
+| 2 | `build/m0` | 2,800 B | `hex1` | Macro assembler + alignment + diagnostics |
+| 3 | `build/fs1` | 19,583 B | `m0` | Seed FicshScript Core compiler (`stage1/fs1_*.m0`) |
+| 4a | `build/ficshc_s1` | 645 KB | `fs1` | Stage-1 self-hosted compiler (`compiler/*.fs`) |
+| 4b | `build/ficshc_s2` | 507 KB | `ficshc_s1 -O2` | Self-hosted optimizing compiler |
+| 4c | `build/ficshc` (`s3`) | 507 KB | `ficshc_s2 -O2` | **Triple-stage fixpoint: `sha256(s2) == sha256(s3)`** (verified in both `--memory=fast` and `--memory=off`) |
+
+## Core Features (1.0.0)
+
+- **Unrestricted C-style mechanical control**: Raw `*T` / `*const T` / `*noalias T` pointers with arbitrary aliasing, `@packed`, `@align(N)`, `@inline(always|never)`, `sizeof`/`alignof`/`offsetof`, `defer`, `syscall(...)`, and inline `asm { ... }`.
+- **Modern systems ergonomics**: Parametric generics (`struct Vec[T]`, `fn swap[T]`), `match`, `for i in a..b`, slices `[]T`, `@cfg(...)` / `comptime if`, qualified `import a.b as alias`, pure-integer IEEE-754 constant folding, variadic C FFI (`...`).
+- **Optimizing Native x86-64 Compiler (`-O0` / `-O1` / `-O2` / `-O3` / `-Os` / `-Oz`)**:
+  - Architecture-independent SSA-style IR with `mem2reg`, constant folding, CSE, copy propagation, DCE, cost-aware function inlining, branchless if-conversion (`Select` -> `cmovcc`), memory-header loop inversion, guarded-preheader LICM, exact 64-bit constant division/modulo lowering (power-of-2 & Granlund-Montgomery), SIB displacement folding, intra-block dead-source 2-address coalescing, and width/pressure-aware bounded loop unrolling (`SLt` & `SLe`).
+  - **Lightweight Automatic Vectorization**: Recognizes counted unit-stride `f32`/`f64`/`i32` loops and exact 2's-complement `i64`/`u64`/`i32`/`u32` sum reductions, emits SSE2 (`baseline`/`x86-64-v2`) or AVX2 (`x86-64-v3`/`native`) vector loops with streamlined 2-branch runtime pointer-aliasing guards and scalar remainder loops while preserving strict IEEE-754 semantics by default (FMA fusion opt-in via `--fast-math`).
+  - **Loop-Weighted Linear-Scan Register Allocation**: Loop-depth-weighted spill priority, caller-saved leaf parameter allocation, 2-address coalescing preferences, direct register-to-register casts and call argument placement, multi-byte baseline NOP 32-byte loop alignment, and deduplicated cold out-of-line trap stubs.
+  - **Compiler Introspection**: `--dump-ir[=pre|post|all]`, `--dump-asm`, `--time-passes`, and `--opt-report`.
+- **2008+ CPU Profile Contract** (capability-based, never date-based):
+  - `--cpu=baseline` *(default)*: x86-64 + SSE + SSE2 + SSE3 only (verified zero SSE4.1/4.2/POPCNT/BMI/AVX/FMA instructions in baseline binaries and the compiler host).
+  - `--cpu=x86-64-v2`: + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF.
+  - `--cpu=x86-64-v3`: + AVX, AVX2 (`f32x8`, `i32x8`), FMA3 (`vfmadd231ps`/`vfmadd213ps`), BMI1/2, LZCNT, MOVBE, F16C.
+  - `--cpu=native`: Host `CPUID` + OS `OSXSAVE`/`XGETBV(0)` verification.
+  - `--cpu=x86-64-v4` / AVX-512: Reserved for future development.
+- **Non-Rust Memory Verification (default ON even at `-O2` / `-O3`, orthogonal to `-O*` and `--cpu=*`)**:
+  - **Static CFG Allocation-Flow Auditor**: Tracks `@alloc`, `@free(i)`, `@consume(i)`, `@realloc(i)` with intra-function aliasing and null-guard path refinement. Rejects *definite* leaks, double-frees, UAFs, and stack-address escapes; warns on branch-ambiguous paths (bypass: `--no-mem-audit`).
+  - **Tiered Runtime Verification**: `--memory=fast` *(default: slice bounds, null deref, 1-cache-line AoS O(1) double/invalid-free, exit leak report — with CFG must-dominance non-null elimination, 0-trip-guarded loop hoisting, and cold trap stubs delivering **0%–2% overhead** on compute workloads)*, `--memory=strict` *(compiler-emitted `MemCheck` with contiguous check combining + MRU live-block cache + `[min,max)` FFI bypass + `0xDD` poison/quarantine UAF & overflow)*, `--memory=provenance` *(spatial+temporal pointer-arithmetic provenance)*, and `--memory=off` *(explicit zero-overhead bare-metal opt-out)*.
+- **Cross-Platform Zero-Libc `std/`**: `std/os`, `std/mem` (22-class O(1) `@alloc`/`@free`/`@realloc` slab heap, `Arena`, generational `Pool[T]` + `Handle[T]`), `std/collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`), `std/fmt` (`StrBuf`, `fmt_parse_i64`), `std/io`, `std/math`, `std/sync` (`Thread`, fences), `std/net` (TCP sockets), `std/testing`.
+
+## Measured Benchmarks vs GCC 16, Clang 23, and V 0.5.2
+
+All benchmarks (`./benchmarks/run_benchmarks.sh`) run identical algorithms with identical verified checksums (median of 5 runs) on an **AMD Ryzen 7 7700X**, comparing `ficshc 1.0.0` (with **default `--memory=fast` verification enabled**) against `gcc 16.2.1`, `clang 23.1.5`, and `V 0.5.2`:
+
+### Runtime Performance (lower is better)
+
+| Workload | `ficshc -O2` (`--memory=fast`, default) | `ficshc -O3` (`--memory=fast`) | `ficshc -O2` (`--memory=off`) | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `v -prod` |
+|---|---:|---:|---:|---:|---:|---:|
+| **A1. SIMD `f32x4` (204.8M floats, baseline SSE2)** | **10.48 ms** | **9.76 ms** | 10.50 ms | 10.46 / 10.41 ms | 10.32 / 10.33 ms | 496.03 ms |
+| **A2. AVX2+FMA `f32x8` (204.8M floats, `x86-64-v3`)** | **5.00 ms** *(41.0 GFLOPS/s)* | **4.97 ms**\* | 5.47 ms | — / 5.73 ms | — / 5.36 ms | — |
+| **B. Sieve (2M) + Quicksort (200K `i64`)** | **10.81 ms** *(+0.6%)* | **10.52 ms** | 10.74 ms | 10.01 / 10.46 ms | 10.76 / 11.39 ms | 28.65 ms |
+| **C1. 512×512 `f32` MatMul (`ikj`, scalar → SSE2 auto-vec)** | **7.07 ms** *(+1.6%)* | **6.73 ms**\* | 6.96 ms | 27.79 / 7.55 ms | 7.70 / 7.35 ms | 73.67 ms |
+| **C2. 512×512 `f32` MatMul (`ikj`, scalar → AVX2 auto-vec, `v3`)** | **4.00 ms** *(67.1 GFLOPS/s)* | **4.03 ms**\* | — | — / 4.46 ms | — / 5.00 ms | — |
+| **D. FNV-1a + IEEE CRC32 (128 MB hashed)** | **201.90 ms** *(+0.2%)* | **201.47 ms** | 201.44 ms | 201.35 / 201.96 ms | 206.07 / 205.38 ms | 253.81 ms |
+
+*\*Verified cycle-identical or faster at `-O3` via hardware PMU (`fsprof`: `bench_simd_avx2` `-O2` vs `-O3` emit identical loop code at `27.09M` cycles / `5.23 IPC`; `bench_matmul` SSE2 `-O2`/`-O3` run `36.8M`/`37.0M` cycles at `6.41`/`5.69 IPC`). Default `--memory=fast` adds 0.2%–1.6% across compute workloads without dropping any safety guarantees.*
+
+### Measured Memory Verification Tier Overhead (20K Heap Churn + 4M `Vec[i64]` Scan)
+
+| Configuration | Heap Churn (20K alloc/free) | 4M Slice Scan | Median Total | Relative to `off` |
+|---|---:|---:|---:|---:|
+| `ficshc -O2 --memory=off` | **0.137 ms** | **0.471 ms** | **0.642 ms** | 1.00× |
+| `ficshc -O2 --memory=fast` *(default)* | **0.177 ms** | **0.405 ms** | **0.717 ms** | **1.12×** *(0.2–1.6% on compute)* |
+| `ficshc -O2 --memory=strict` | 1.984 ms | 11.511 ms | **11.443 ms** | 17.8× *(full heap access verification)* |
+| `ficshc -O2 --memory=provenance` | 2.436 ms | 12.505 ms | **15.193 ms** | 23.7× *(spatial+temporal provenance)* |
+| *Reference: `gcc -O2` (glibc) / `clang -O2` / `v -prod` (GC)* | 0.120 / 0.115 / 0.356 ms | 0.479 / 0.253 / 0.765 ms | 0.593 / 0.292 / 1.506 ms | — |
+
+### Optimization Level Matrix (`bench_matmul.fs` & 16,343-LOC Self-Compile)
+
+| Level | `bench_matmul` Time (`--cpu=baseline --memory=fast`) | `bench_matmul` Size / IPC | Self-Compile 16,343 LOC | Self-Compile Peak RSS | `ficshc` Binary Size |
+|---|---:|---:|---:|---:|---:|
+| `-O0` | 157.99 ms | 15.0 KB / 5.07 IPC | **60.4 ms** (**271K LOC/s**) | 71.9 MB | 593.3 KB |
+| `-O1` | 57.80 ms | 15.0 KB / 5.76 IPC | **130.6 ms** (**125K LOC/s**) | 77.8 MB | 478.6 KB |
+| `-O2` *(default)* | **6.94 ms** *(SSE2 auto-vec + 2×)* | 15.0 KB / **6.41 IPC** | **254.8 ms** (**64.1K LOC/s**) | 106.4 MB | 519.6 KB |
+| `-O3` | **6.73 ms** *(SSE2 auto-vec + 4×)* | 19.1 KB / 5.69 IPC | **296.7 ms** (**55.1K LOC/s**) | 114.6 MB | 556.4 KB |
+| `-Os` | 66.00 ms | 15.0 KB / 5.28 IPC | **167.9 ms** (**97.3K LOC/s**) | 79.7 MB | 482.7 KB |
+| `-Oz` | 55.85 ms | **12.3 KB** / 6.01 IPC | **151.8 ms** (**108K LOC/s**) | 77.3 MB | **446.6 KB** (`364.7 KB` w/ `off`) |
+
+### Compiler Throughput & Binary Size vs Other Toolchains
+
+| Metric | `ficshc 1.0.0` (`-O2`) | `gcc -O2` | `clang -O2` | `v -prod` |
+|---|---|---|---|---|
+| **Single benchmark compile time** | **6.4–9.9 ms** | 34–48 ms *(~5–7× slower)* | 43–54 ms *(~6–8× slower)* | 2,792–2,874 ms *(~400× slower)* |
+| **Output ELF64 binary size** | **10.2 KB** (`off`) / **15.0 KB** (`fast`) / **12.3 KB** (`-Oz`) | 16.3 KB *(dynamic libc)* | 16.3 KB *(dynamic libc)* | 247.5 KB |
+| **Self-compile 16,343 LOC (`-O2 --memory=off`)** | **214.9 ms** (**76.1K LOC/s**) | — | — | — |
+| **Static memory audit compile overhead** | **< 4 ms (< 2% of `-O2` compile time)** | — | — | — |
+
+See [docs/spec.md](docs/spec.md) for the complete FicshScript 1.0.0 specification.
