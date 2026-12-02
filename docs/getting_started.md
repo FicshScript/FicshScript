@@ -11,8 +11,8 @@ This guide walks you from building the compiler to writing real Linux and Window
 FicshScript bootstraps itself from 252 bytes of raw x86-64 hex using only POSIX `/bin/sh` — no GCC, Clang, LLVM, Python, or external linker required:
 
 ```bash
-git clone https://github.com/FicshScript/<repo-name>.git
-cd <repo-name>
+git clone https://github.com/FicshScript/FicshScript.git
+cd FicshScript
 ./bootstrap.sh
 ```
 

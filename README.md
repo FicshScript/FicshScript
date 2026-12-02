@@ -4,6 +4,15 @@
 
 <h1 align="center">FicshScript</h1>
 
+<p align="center">
+  <a href="https://github.com/FicshScript/FicshScript/actions/workflows/ci.yml">
+    <img src="https://github.com/FicshScript/FicshScript/actions/workflows/ci.yml/badge.svg" alt="FicshScript Clean-Room CI (Linux + Native Windows)" />
+  </a>
+  <a href="LICENSE.md">
+    <img src="https://img.shields.io/badge/license-FSPL--1.0-0284C7" alt="License: FSPL-1.0" />
+  </a>
+</p>
+
 > **Status: Pre-1.0.0 Development Milestone** — Self-hosted, hex-zero verified on Linux x86-64 with cross-compiled Windows x86-64 PE32+ suites verified under Wine and wired for native Windows GitHub Actions CI (`.github/workflows/ci.yml`). Formal `v1.0.0` tagging is reserved until native Windows CI and independent verification complete.
 
 A standalone, general-purpose, low-level native systems programming language forged from **absolute hex-zero purity** — **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
