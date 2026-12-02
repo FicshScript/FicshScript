@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_int.fs — Sieve of Eratosthenes (2M) + Quicksort (200K i64)
-// =============================================================================
+// benchmarks/bench_int.fs - Sieve of Eratosthenes (2M) + Quicksort (200K i64)
 
 import std.os
 import std.mem

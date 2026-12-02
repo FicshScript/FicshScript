@@ -5,11 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
 // FicshScript Full-Language Verification Suite (compiled by self-hosted ficshc)
 // Tests: f32/f64, SIMD (f32x4/f64x2/i32x4), inline asm, slices, defer, for..in,
 //        unions, @packed/@align(64), offsetof/alignof, struct literals, fn ptrs
-// =============================================================================
 
 type Millis = i64
 
@@ -102,7 +100,7 @@ fn main() -> i64 {
     check(alignof(CacheAligned) == 64, 5, "@align(64) alignof == 64")
     check(sizeof(CacheAligned) == 64, 6, "@align(64) sizeof == 64")
 
-    // 2. Union type-punning (f32 <-> u32 exact IEEE-754 bits!)
+    // 2. Union type-punning (f32 <-> u32 exact IEEE-754 bits)
     var fb: FloatBits
     fb.f = 1.5f32
     check(fb.u == 0x3FC00000 as u32, 7, "union IEEE-754 1.5f32 == 0x3FC00000")
@@ -119,7 +117,7 @@ fn main() -> i64 {
     let neg_f: f64 = -hyp
     check((neg_f as i64) == -5, 10, "f64 unary neg")
 
-    // 4. First-class 128-bit SIMD: f32x4, f64x2, i32x4!
+    // 4. First-class 128-bit SIMD: f32x4, f64x2, i32x4
     var arr_a: [4]f32
     var arr_b: [4]f32
     var arr_c: [4]f32
@@ -203,6 +201,6 @@ fn main() -> i64 {
     asm { "bsf" : "=r"(tz) : "r"(mask) }
     check(tz == 4, 27, "inline asm baseline bsf == 4")
 
-    println("ALL 27 FULL FICSHSCRIPT TESTS PASSED (FLOATS, SIMD, ASM, SLICES, DEFER, FNPTRS)!")
+    println("ok: 27 full-language tests passed")
     return 0
 }

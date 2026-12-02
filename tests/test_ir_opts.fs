@@ -5,11 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_phase_bc_opts.fs — Verification of Phase B & C Optimizations
-// Tests: 64-bit signed & unsigned magic constant division/modulo across all
-// boundary values, unrolled loop trip counts 0..33, and 0-trip loop null safety.
-// =============================================================================
+// IR optimization tests: 64-bit signed/unsigned constant division/modulo,
+// loop unrolling across trip counts 0..33, if-conversion, and 0-trip null safety.
 
 import std.io
 import std.testing
@@ -93,7 +90,7 @@ fn sum_inclusive(p: *i64, lim: i64) -> i64 {
 }
 
 fn main() -> i64 {
-    // 1. Exhaustive signed boundary values (incl. INT64_MAX and INT64_MIN!)
+    // 1. Exhaustive signed boundary values (incl. INT64_MAX and INT64_MIN)
     check_sval(0)
     check_sval(1)
     check_sval(-1)
@@ -108,7 +105,7 @@ fn main() -> i64 {
     check_sval(9223372036854775807)         // INT64_MAX
     check_sval((-9223372036854775807) - 1)  // INT64_MIN
 
-    // 1b. Signed power-of-2 division & remainder (incl. negative odd, exact multiples, INT64_MIN!)
+    // 1b. Signed power-of-2 division & remainder (incl. negative odd, exact multiples, INT64_MIN)
     var p2_vals: [7]i64
     p2_vals[0] = 0
     p2_vals[1] = 1
@@ -123,7 +120,7 @@ fn main() -> i64 {
         test_eq_i64(sdiv_pow2_check(v), ref_v, "signed pow2 div/rem exact")
     }
 
-    // 2. Exhaustive unsigned boundary values (incl. UINT64_MAX!)
+    // 2. Exhaustive unsigned boundary values (incl. UINT64_MAX)
     check_uval(0 as u64)
     check_uval(1 as u64)
     check_uval(6 as u64)
@@ -133,11 +130,11 @@ fn main() -> i64 {
     check_uval(9223372036854775808 as u64)  // 2^63
     check_uval(18446744073709551615 as u64) // UINT64_MAX
 
-    // 3. 0-trip loop with NULL pointer MUST NOT false-trap under --memory=fast!
+    // 3. 0-trip loop with NULL pointer MUST NOT false-trap under --memory=fast
     test_eq_i64(sum_array(null as *i64, 0), 0, "0-trip null loop does not false-trap")
     test_eq_i64(sum_inclusive(null as *i64, -1), 0, "0-trip SLe null loop does not false-trap")
 
-    // 4. Unrolled loop trip counts 0..33 (tests both SLt and SLe across every remainder mod 2 & mod 4!)
+    // 4. Unrolled loop trip counts 0..33 (tests both SLt and SLe across every remainder mod 2 & mod 4)
     var arr: [40]i64
     for k in 0..40 { arr[k] = k + 1 }
     for n in 0..34 {

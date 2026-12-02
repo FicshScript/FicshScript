@@ -5,10 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Windows x86-64 PE32+ Cross-Compilation Test (from Linux, zero MinGW!)
+// FicshScript Windows x86-64 PE32+ Cross-Compilation Test (from Linux, zero MinGW)
 // Uses native Microsoft x64 ABI, kernel32.dll IAT, __chkstk (>4KB frame), & SIMD
-// =============================================================================
 
 const STD_OUTPUT_HANDLE = -11
 

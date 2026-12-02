@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Core Verification Test Suite (compiled by Rung 3: fs1)
-// =============================================================================
+// Core language and compiler smoke test suite.
 
 import std.testing
 
@@ -119,7 +117,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     }
     assert_eq(acc, 36, 9, "while/break/continue (1+3+5+7+9+11)")
 
-    // Short-circuit safety: RHS must not run!
+    // Short-circuit safety: RHS must not run
     var p_null: *i64 = null as *i64
     if p_null != null && *p_null == 123 {
         fail(10, "short-circuit && failed")
@@ -172,6 +170,6 @@ fn main(argc: i64, argv: **u8) -> i64 {
     assert_eq(argc >= 1, 1, 27, "argc >= 1")
     assert_eq(cstr_len(argv[0]) > 0, 1, 28, "argv[0] non-empty")
 
-    println("ALL FS1 CORE COMPILER TESTS PASSED!")
+    println("ok: core compiler tests passed")
     return 0
 }

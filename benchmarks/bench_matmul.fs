@@ -5,10 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_matmul.fs — 512x512 f32 Matrix Multiply (ikj order)
+// benchmarks/bench_matmul.fs - 512x512 f32 Matrix Multiply (ikj order)
 // 512^3 = 134.2M multiply-adds (268.4M FLOPs)
-// =============================================================================
 
 import std.os
 import std.mem

@@ -5,8 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_mt.fs — Reproducible Multithreading Scaling Benchmark
+// benchmarks/bench_mt.fs - Reproducible Multithreading Scaling Benchmark
 // Methodology:
 //   - Warmup run before timed trials; reports MEDIAN (plus min..max) of 5 trials
 //   - Barrier-synchronized steady-state timing for concurrent allocator loops
@@ -16,7 +15,6 @@
 //       [1] parallel_for CPU-bound compute scaling (1, 2, 4, 8, 16 threads)
 //       [2] Steady-state concurrent heap_alloc/heap_free scaling (1, 2, 4, 8 T)
 //       [3] Cross-thread producer-alloc -> consumer-free throughput (2, 4, 8 T)
-// =============================================================================
 
 import std.os
 import std.mem

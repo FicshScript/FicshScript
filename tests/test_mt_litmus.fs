@@ -5,14 +5,12 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_mt_litmus.fs — Atomic Widths, Pointers & Memory-Ordering Litmus Tests
+// tests/test_mt_litmus.fs - Atomic Widths, Pointers & Memory-Ordering Litmus Tests
 // Verifies:
 //   1. All naturally aligned 8/16/32/64-bit integer, bool & *T pointer atomics
 //   2. Message Passing (MP) Release-Acquire litmus test (200,000 iterations)
 //   3. Fence Message Passing (Fence Release-Acquire) litmus test (100,000 iters)
 //   4. Store Buffering / Dekker (seq_cst) litmus test (50,000 rounds -> 0 forbidden)
-// =============================================================================
 
 import std.sync
 import std.io
@@ -66,7 +64,7 @@ fn mp_consumer(s: *MpState) {
 // --- Litmus 3: Store Buffering (Dekker seq_cst) ---
 // If seq_cst store were lowered as plain mov (without xchg/mfence), x86-64 store
 // buffers allow BOTH threads to observe (r1 == 0 && r2 == 0). With seq_cst,
-// (0, 0) is strictly forbidden!
+// (0, 0) is strictly forbidden
 struct SbState {
     pad0: [8]i64,
     x: i64,

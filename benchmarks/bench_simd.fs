@@ -5,10 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_simd.fs — SIMD f32x4 (Baseline SSE2) Vector Transform
+// benchmarks/bench_simd.fs - SIMD f32x4 (Baseline SSE2) Vector Transform
 // 4096 floats * 50,000 iterations = 204.8M float ops (51.2M f32x4 ops)
-// =============================================================================
 
 import std.os
 import std.mem

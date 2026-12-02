@@ -5,14 +5,12 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_mt_stress.fs — High-Contention Multithreading & Allocator Stress Suite
+// tests/test_mt_stress.fs - High-Contention Multithreading & Allocator Stress Suite
 // Covers: SpinLock, Mutex, RWLock, CondVar (lost wakeups), Semaphore, Barrier,
 //         Once, Channel[T], ThreadPool shutdown, parallel_for edge cases,
 //         thread_detach, and 8-thread concurrent heap_alloc/realloc/free
 //         (>=12,000 live allocations forcing dynamic mem_rt metadata growth).
-// Runs cleanly across --memory=off/fast/strict/provenance on Linux & Win64/Wine!
-// =============================================================================
+// Runs cleanly across --memory=off/fast/strict/provenance on Linux & Win64/Wine
 
 import std.mem
 import std.sync

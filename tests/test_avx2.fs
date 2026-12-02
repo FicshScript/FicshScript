@@ -5,10 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Phase 2 AVX2 Opt-In Verification (requires --cpu=x86-64-v3/native)
-// Tests: 256-bit f32x8 & i32x8 load/store/splat/add/sub/mul/div/sqrt/fma/hadd/extract
-// =============================================================================
+// Opt-in AVX2 / FMA tests (256-bit f32x8 and i32x8; requires --cpu=x86-64-v3 or native).
 
 import std.io as io
 import std.os as os
@@ -46,7 +43,7 @@ fn main() -> i64 {
     if i32x8.hadd(ic) != 368 { return 5 }
     if ic[0] != 11 || ic[4] != 51 || ic[7] != 81 { return 6 }
 
-    // Memory load/store + throughput smoke check (1M f32x8 ops = 8M floats!)
+    // Memory load/store + throughput smoke check (1M f32x8 ops = 8M floats)
     var buf: [8]f32
     f32x8.store(&buf[0], c)
     let loaded = f32x8.load(&buf[0])
@@ -60,6 +57,6 @@ fn main() -> i64 {
     io.io_print("1M f32x8 AVX2 ops (8M floats) completed in ")
     io.io_print_i64((t1 - t0) / 1000)
     io.io_println(" us")
-    io.io_println("ALL 8 PHASE 2 AVX2 (f32x8 + i32x8 + 256-bit FMA) TESTS PASSED!")
+    io.io_println("ok: 8 AVX2 (f32x8, i32x8, 256-bit FMA) tests passed")
     return 0
 }

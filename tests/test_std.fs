@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_std.fs — Standard Library & Multi-Module Import Verification
-// =============================================================================
+// tests/test_std.fs - Standard Library & Multi-Module Import Verification
 
 import std.os
 import std.mem

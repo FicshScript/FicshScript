@@ -39,9 +39,7 @@ run_median() {
     printf "%8s ms | %s\n" "$med" "$last"
 }
 
-echo "=============================================================================="
-echo "  FicshScript 1.0.0 Head-to-Head Benchmark Suite (Post Phase A-E Optimizations)"
-echo "=============================================================================="
+echo "FicshScript Benchmark Suite"
 echo "CPU: $(lscpu | grep 'Model name' | sed 's/.*: *//')"
 echo "Compilers:"
 echo "  ficshc: $($FICSHC --version 2>&1)"
@@ -120,7 +118,7 @@ printf "  %-34s: " "clang  -O3 -march=x86-64";      run_median build/bench/bench
 printf "  %-34s: " "v      -prod";                  run_median build/bench/bench_int_v
 
 echo ""
-echo ">> Benchmark C: 512x512 f32 Matrix Multiply (ikj order, 268.4M FLOPs — Auto-Vectorized!)"
+echo ">> Benchmark C: 512x512 f32 Matrix Multiply (ikj order, 268.4M FLOPs, auto-vectorized)"
 printf "  %-34s: " "ficshc -O2 base --mem=fast (def)"; run_median build/bench/bench_matmul_fs_fast
 printf "  %-34s: " "ficshc -O2 base --mem=off";        run_median build/bench/bench_matmul_fs_off
 printf "  %-34s: " "ficshc -O3 base --mem=fast";       run_median build/bench/bench_matmul_fs_o3_fast
@@ -166,10 +164,11 @@ for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
 done
 
 echo ""
-echo "  [B] Self-Hosting Compiler (14 files, compile speed, Peak RSS & binary size):"
-COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
+echo "  [B] Self-Hosting Compiler (compile speed, Peak RSS & binary size):"
+COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
 LOC=$(cat $COMP_SRCS | wc -l)
-echo "  Codebase: $LOC lines across 14 files"
+N_FILES=$(echo $COMP_SRCS | wc -w)
+echo "  Codebase: $LOC lines across $N_FILES files"
 for cfg in "-O0 --memory=fast" "-O1 --memory=fast" "-O2 --memory=fast --no-mem-audit" "-O2 --memory=fast" "-O2 --memory=off" "-O3 --memory=fast" "-Os --memory=fast" "-Oz --memory=fast" "-Oz --memory=off"; do
     prof=$("$FSPROF" "$FICSHC" $cfg $COMP_SRCS -o build/bench/self_tmp 2>/dev/null | tr '\n' ' ')
     ms=$(echo "$prof" | sed -n 's/.*wall_ms=\([0-9.]*\).*/\1/p')

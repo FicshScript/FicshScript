@@ -5,12 +5,10 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_mem_modes.fs — Memory Verification Tier Overhead Benchmark
+// benchmarks/bench_mem_modes.fs - Memory Verification Tier Overhead Benchmark
 // Measures exact overhead of --memory=off vs fast vs strict vs provenance on:
 //   (A) 20,000 heap_alloc/heap_free cycles + Vec[i64] growth churn
 //   (B) 10,000,000 heap-buffer element accesses
-// =============================================================================
 
 import std.os
 import std.mem

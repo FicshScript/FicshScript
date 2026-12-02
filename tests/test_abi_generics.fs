@@ -5,12 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Phase 1 Verification Suite (Linux x86-64)
-// Tests: Dual-ABI By-Value Structs/Slices (1B..64B), Generics (Struct + Fn),
-//        match, @cfg / comptime if, Const Float Folding, Global Array/Struct
-//        Initializers, Qualified Imports, Variadic C FFI, Value Isolation.
-// =============================================================================
+// Linux x86-64 ABI, generics, match, @cfg/comptime if, const float folding,
+// global array/struct initializers, qualified imports, and variadic FFI tests.
 
 import std.io as myio
 
@@ -71,7 +67,7 @@ fn mix_rgb(c: RGB) -> RGB {
 }
 
 fn add_vec2(a: Vec2, b: Vec2) -> Vec2 {
-    // Mutate local by-value parameter to prove caller value isolation!
+    // Mutate local by-value parameter to prove caller value isolation
     a.x = a.x + b.x
     a.y = a.y + b.y
     return a
@@ -90,7 +86,7 @@ fn subslice_head(s: []i64, n: i64) -> []i64 {
 }
 
 fn sum_big24(a: Big24, b: Big24) -> Big24 {
-    a.a += 999 // must NOT mutate caller's a!
+    a.a += 999 // must NOT mutate caller's a
     return Big24 { a: (a.a - 999) + b.a, b: a.b + b.b, c: a.c + b.c }
 }
 
@@ -102,7 +98,7 @@ fn transform_block64(blk: Block64, delta: i64) -> Block64 {
     return out
 }
 
-// --- Parametric Generics (Structs & Functions, including returning Generic Struct by value!) ---
+// --- Parametric Generics (Structs & Functions, including returning Generic Struct by value) ---
 struct Pair[A, B] {
     first: A,
     second: B,
@@ -147,7 +143,7 @@ fn check(cond: bool, id: i64, msg: *u8) {
     }
 }
 
-// >16-argument calls: 22-arg mixed int/float helper (like r_push_quad), @inline(always) 20-arg, and 64-arg boundary!
+// >16-argument calls: 22-arg mixed int/float helper (like r_push_quad), @inline(always) 20-arg, and 64-arg boundary
 fn push_quad_22(
     a0: i64, a1: i32, a2: f32, a3: f32, a4: f32, a5: f32,
     a6: i64, a7: i32, a8: f32, a9: f32, a10: f64, a11: i64,
@@ -333,6 +329,6 @@ fn main() -> i64 {
     let fd_err = open("/nonexistent_ficsh_path_9f8e7d", 0 as i32)
     check(fd_err < 0 && fd_err == -1 && (fd_err as i64) == -1, 36, "extern open() -1 i32 sign-extension")
 
-    myio.io_println("ALL 36 PHASE 1 TESTS PASSED (ABI, >16 ARGS, EXTERN I32 SEXT, GENERICS, MATCH, CFG, VARIADIC)!")
+    myio.io_println("ok: 36 ABI, generics, match, cfg, and variadic tests passed")
     return 0
 }

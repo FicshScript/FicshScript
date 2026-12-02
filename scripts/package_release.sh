@@ -6,21 +6,18 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# ==============================================================================
-# scripts/package_release.sh — Package Multi-Platform FicshScript Release Bundles
-# ==============================================================================
+# Package FicshScript release archives for all 5 host platforms plus SHA256SUMS.txt.
+#
 # Usage:
 #   ./scripts/package_release.sh <version> [out_dir] [compiler_bin]
 #
-# Produces ready-to-run release archives (compiler binary + std/ + LICENSE.md +
-# README.md) for all 5 native host platforms plus SHA256SUMS.txt:
+# Outputs:
 #   - ficshscript-<ver>-linux-x86_64.tar.gz
 #   - ficshscript-<ver>-linux-aarch64.tar.gz
 #   - ficshscript-<ver>-windows-x86_64.zip
 #   - ficshscript-<ver>-macos-aarch64.tar.gz
 #   - ficshscript-<ver>-macos-x86_64.tar.gz
 #   - SHA256SUMS.txt
-# ==============================================================================
 set -eu
 
 if [ $# -lt 1 ]; then

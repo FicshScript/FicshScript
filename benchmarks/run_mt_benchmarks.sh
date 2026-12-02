@@ -6,11 +6,9 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# =============================================================================
-# benchmarks/run_mt_benchmarks.sh — Reproducible Multithreading Benchmark Runner
+# Multithreading benchmark runner.
 # Records host environment, single-threaded MT-check overhead, physical-core
 # 1:1 scaling (pinned to physical cores 0..N-1), and unpinned SMT scaling.
-# =============================================================================
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -22,9 +20,7 @@ fi
 
 mkdir -p build/bench
 
-echo "=============================================================================="
-echo "  FicshScript Reproducible Multithreading Benchmark Report"
-echo "=============================================================================="
+echo "FicshScript Multithreading Benchmark Report"
 echo "Date (UTC) : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 echo "Git Commit : $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 echo "Compiler   : $(./build/ficshc --version 2>&1 | head -n 1)"

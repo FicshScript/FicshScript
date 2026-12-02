@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_hash.fs — FNV-1a + Table-Driven IEEE CRC32 (128 MB hashed)
-// =============================================================================
+// benchmarks/bench_hash.fs - FNV-1a + Table-Driven IEEE CRC32 (128 MB hashed)
 
 import std.os
 import std.mem

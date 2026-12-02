@@ -5,11 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_std_win64.fs — Cross-Platform Stdlib Verification on Win64 PE32+
+// tests/test_std_win64.fs - Cross-Platform Stdlib Verification on Win64 PE32+
 // Runs the exact same std/os, std/io, std/mem, std/collections, std/fmt,
-// std/math, std/testing modules natively on Windows (verified under Wine)!
-// =============================================================================
+// std/math, std/testing modules natively on Windows (verified under Wine)
 
 import std.os
 import std.mem

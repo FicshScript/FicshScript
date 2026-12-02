@@ -5,11 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_std_full.fs — Full Cross-Platform Stdlib Verification (Linux)
+// tests/test_std_full.fs - Full Cross-Platform Stdlib Verification (Linux)
 // Exercises: heap_alloc/realloc/free, Pool[T]+Handle[T], Vec[T], RingBuf[T],
 //            MapI64[V], StrBuf+fmt_parse_i64, Thread (sync), TCP Loopback (net)
-// =============================================================================
 
 import std.os
 import std.mem

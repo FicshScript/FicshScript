@@ -5,11 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/fsprof.fs — Zero-Dependency Hardware Performance Counter & RSS Profiler
+// benchmarks/fsprof.fs - Zero-Dependency Hardware Performance Counter & RSS Profiler
 // Uses direct Linux x86-64 syscalls: perf_event_open(298), fork(57), execve(59),
 // wait4(61) for rusage.ru_maxrss (Peak RSS), and clock_gettime(228).
-// =============================================================================
 
 import std.os
 import std.mem
@@ -47,7 +45,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         return 1
     }
 
-    // Create sync pipe so parent attaches perf_event_open BEFORE child execve!
+    // Create sync pipe so parent attaches perf_event_open BEFORE child execve
     var pipefd: [2]i32
     if syscall(22, &pipefd[0]) < 0 {
         io_eprintln("fsprof: pipe failed")
@@ -69,7 +67,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         os_exit(127)
     }
 
-    // Parent: attach hardware PMU counters to child before exec!
+    // Parent: attach hardware PMU counters to child before exec
     os_close(pipefd[0] as i64)
     let fd_cyc   = open_hw_counter(pid, 0 as u64) // PERF_COUNT_HW_CPU_CYCLES
     let fd_ins   = open_hw_counter(pid, 1 as u64) // PERF_COUNT_HW_INSTRUCTIONS

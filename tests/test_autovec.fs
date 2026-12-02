@@ -5,12 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_phase_d_autovec.fs — Lightweight Auto-Vectorization Verification
-// Tests: f32, f64, i32 counted loops, odd/non-multiple trip counts (0..19),
-// in-place transforms, AND overlapping/aliased pointers (proving runtime alias
-// guard falls back cleanly to scalar execution without corrupting dependencies!).
-// =============================================================================
+// Auto-vectorization tests: f32/f64/i32 counted loops, non-multiple trip counts,
+// integer sum reductions, and overlapping-pointer runtime alias guard fallback.
 
 import std.io
 import std.testing
@@ -43,7 +39,7 @@ fn mul_add_i32(out: *i32, a: *i32, k: i32, n: i64) {
 }
 
 // Prefix-sum-like overlapping write: dst = &buf[1], src = &buf[0]
-// MUST fall back to scalar via runtime alias guard so buf[i+1] sees updated buf[i]!
+// MUST fall back to scalar via runtime alias guard so buf[i+1] sees updated buf[i]
 @inline(never)
 fn copy_plus_one_f32(dst: *f32, src: *f32, n: i64) {
     var i: i64 = 0
@@ -76,7 +72,7 @@ fn sum_reduce_i32(p: *const i32, n: i64) -> i32 {
 }
 
 fn main() -> i64 {
-    // 1. f32 SAXPY across all lengths 0..19 (exercises 0, remainder-only, 1 vec + rem, unrolled vec + rem!)
+    // 1. f32 SAXPY across all lengths 0..19 (exercises 0, remainder-only, 1 vec + rem, unrolled vec + rem)
     var fx: [24]f32
     var fy: [24]f32
     for n in 0..20 {
@@ -110,7 +106,7 @@ fn main() -> i64 {
     }
     test_expect(ok_d, "autovec add_f64 exact for length 17")
 
-    // 3. i32 mul_add_i32 (tests SSE2 fallback i32x4 mul on baseline AND AVX2 i32x8 on v3/native!)
+    // 3. i32 mul_add_i32 (tests SSE2 fallback i32x4 mul on baseline AND AVX2 i32x8 on v3/native)
     var ia: [19]i32
     var io: [19]i32
     for i in 0..19 {
@@ -126,7 +122,7 @@ fn main() -> i64 {
     test_expect(ok_i, "autovec mul_add_i32 exact for length 19")
 
     // 4. CRITICAL ALIASING TEST: overlapping dst = &alias_buf[1], src = &alias_buf[0]
-    // Scalar semantics produce [1, 2, 3, 4, ..., 17]. Broken unguarded SIMD would produce [1, 2, 1, 1, ...]!!
+    // Scalar semantics produce [1, 2, 3, 4, ..., 17]. Broken unguarded SIMD would produce [1, 2, 1, 1, ...]
     var abuf: [18]f32
     for i in 0..18 { abuf[i] = 0.0f32 }
     abuf[0] = 1.0f32
@@ -137,7 +133,7 @@ fn main() -> i64 {
     }
     test_expect(ok_alias, "runtime alias guard preserves loop-carried dependency!")
 
-    // 5. Exact 2's-complement integer sum-reduction auto-vectorization (i64 & i32 across odd lengths!)
+    // 5. Exact 2's-complement integer sum-reduction auto-vectorization (i64 & i32 across odd lengths)
     var r64: [35]i64
     var r32: [35]i32
     for i in 0..35 {

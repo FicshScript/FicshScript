@@ -6,10 +6,8 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# =============================================================================
-# tests/test_fuzz_errors.sh — Malformed-Input & Edge-Case Stress Suite
-# Verifies ficshc rejects every malformed input cleanly (exit 1, ZERO crashes!)
-# =============================================================================
+# Malformed-input and CLI diagnostic suite.
+# Verifies ficshc rejects malformed inputs with exit 1 and no crashes.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="$ROOT/build/ficshc"
@@ -106,9 +104,9 @@ check_reject "audit_stack_escape" "fn bad() -> *i64 { var x: i64 = 7; return &x 
 
 # 5. CLI flag validation
 check_cli_reject "unknown_flag" "--definitely-not-a-flag"
-check_cli_reject "reserved_avx512" "--cpu=x86-64-v4" "tests/test_fs1.fs"
-check_cli_reject "unknown_cpu" "--cpu=pentium3" "tests/test_fs1.fs"
-check_cli_reject "unknown_target" "--target=arm64-darwin" "tests/test_fs1.fs"
+check_cli_reject "reserved_avx512" "--cpu=x86-64-v4" "tests/test_core.fs"
+check_cli_reject "unknown_cpu" "--cpu=pentium3" "tests/test_core.fs"
+check_cli_reject "unknown_target" "--target=arm64-darwin" "tests/test_core.fs"
 check_cli_reject "missing_o_arg" "-o"
 check_cli_reject "no_input_files" "-O2"
 

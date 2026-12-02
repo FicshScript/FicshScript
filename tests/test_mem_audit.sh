@@ -6,9 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# =============================================================================
-# tests/test_mem_audit.sh — Static CFG Allocation-Flow Auditor Regression Suite
-# =============================================================================
+# Static CFG allocation-flow auditor regression suite.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="$ROOT/build/ficshc"
@@ -61,7 +59,7 @@ expect_warn_ok() {
     fi
 }
 
-# Positive cases (unrestricted C-style raw pointers + arbitrary aliasing!)
+# Positive cases (raw pointers and aliasing)
 expect_ok "clean_alloc_free" "" 'fn main() -> i64 { let p = malloc(32); p[0] = 1 as u8; free(p); return 0 }'
 expect_ok "raw_pointer_alias_free" "" 'fn main() -> i64 { let p = malloc(32); let q = p; let r = q; r[0] = 7 as u8; free(q); return 0 }'
 expect_ok "null_guard_early_return" "" 'fn main() -> i64 { let p = malloc(32); if p == null { return 1 }; free(p); return 0 }'

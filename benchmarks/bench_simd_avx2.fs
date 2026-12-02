@@ -5,10 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// benchmarks/bench_simd_avx2.fs — Opt-In AVX2+FMA f32x8 (--cpu=x86-64-v3/native)
+// benchmarks/bench_simd_avx2.fs - Opt-In AVX2+FMA f32x8 (--cpu=x86-64-v3/native)
 // 4096 floats * 50,000 iterations = 204.8M float ops (25.6M f32x8 FMA ops)
-// =============================================================================
 
 import std.os
 import std.mem

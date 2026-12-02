@@ -5,8 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// tests/test_mt_hardening.fs — Pre-Release Concurrency & Allocator Hardening
+// tests/test_mt_hardening.fs - Pre-Release Concurrency & Allocator Hardening
 // Verifies:
 //   1. Randomized allocator workloads across 8 threads (0B..96KB random sizes,
 //      random lifetimes, random heap_realloc grow/shrink/null, full byte checks)
@@ -15,7 +14,6 @@
 //   3. Sustained multi-second concurrent soak test combining allocator churn,
 //      cross-thread frees, RWLock invariants, Barrier phases, and ThreadPool
 //      parallel_for waves across all 4 --memory=* tiers (Linux & Win64/Wine)
-// =============================================================================
 
 import std.os
 import std.mem
@@ -219,7 +217,7 @@ fn xfer_middle(c: *XMidCtx) {
             ai64_fetch_add(c.bad, 1)
         }
         if (seq & 3) == 0 {
-            // Cross-thread heap_realloc on a block allocated by a producer thread, then forward to Stage 3!
+            // Cross-thread heap_realloc on a block allocated by a producer thread, then forward to Stage 3
             let nsz = item.sz + 48
             let np = heap_realloc(item.ptr, nsz)
             if np == null {
@@ -237,7 +235,7 @@ fn xfer_middle(c: *XMidCtx) {
                 }
             }
         } else {
-            // Direct cross-thread free (returns block to producer's owning HeapShard!)
+            // Direct cross-thread free (returns block to producer's owning HeapShard)
             heap_free(item.ptr)
             ai64_fetch_add(c.freed_here, 1)
         }
@@ -381,7 +379,7 @@ fn main() -> i64 {
     test_eq_i64(ai64_load(&rbad), 0, "Randomized 8T allocator (0B..98KB + realloc): 0 errors")
     test_expect(ai64_load(&rallocs) > 10000 && ai64_load(&rreallocs) > 5000, "Randomized workload exercised alloc & realloc paths")
 
-    // 2. 3-Stage Cross-Thread Alloc -> Realloc -> Free Pipeline (4 prod -> 4 mid -> 2 sink = 10 threads!)
+    // 2. 3-Stage Cross-Thread Alloc -> Realloc -> Free Pipeline (4 prod -> 4 mid -> 2 sink = 10 threads)
     var ch1: Channel[XferItem]; test_expect(chan_init[XferItem](&ch1, 64), "ch1 init")
     var ch2: Channel[XferItem]; test_expect(chan_init[XferItem](&ch2, 64), "ch2 init")
     var xbad: AtomicI64; xbad.val = 0

@@ -5,11 +5,8 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Phase 1 Verification Suite (Windows x86-64 PE32+ Cross-Compile)
-// Tests Win64 ABI by-value aggregates (1B, 3B, 8B, 12B, 16B, 24B, 64B),
-// hidden sret in RCX, generics, match, @cfg(os == "windows"), global inits!
-// =============================================================================
+// Windows x86-64 PE32+ ABI, generics, match, @cfg(os == "windows"),
+// hidden sret in RCX, >16-arg calls, and extern i32 sign-extension tests.
 
 extern "kernel32.dll" fn GetStdHandle(nStdHandle: i32) -> *void
 extern "kernel32.dll" fn WriteFile(hFile: *void, buf: *u8, nBytes: u32, written: *u32, overlapped: *void) -> i32
@@ -186,8 +183,8 @@ fn main() -> i64 {
     if !(rf_ind < 0 && rf_ind == -1 && (rf_ind as i64) == -1) { return 19 }
 
     let stdout = GetStdHandle(-11 as i32)
-    let msg = "ALL 17 WIN64 PHASE 1 ABI, >16-ARG & EXTERN I32 SEXT TESTS PASSED!\n"
+    let msg = "ok: 17 Win64 ABI, >16-arg, and extern i32 sext tests passed\n"
     var written: u32 = 0 as u32
-    WriteFile(stdout, msg, 66 as u32, &written, null)
+    WriteFile(stdout, msg, 60 as u32, &written, null)
     return 0
 }
