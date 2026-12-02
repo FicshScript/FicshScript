@@ -35,22 +35,28 @@ fn vec_free[T](v: *Vec[T]) {
     v.cap = 0
 }
 
-fn vec_push[T](v: *Vec[T], item: T) {
-    if v.len >= v.cap {
-        var ncap = v.cap * 2
-        if ncap < 4 { ncap = 4 }
-        let ndata = heap_alloc(ncap * sizeof(T)) as *T
-        if v.data != null {
-            if v.len > 0 {
-                mem_copy_bytes(ndata as *u8, v.data as *const u8, v.len * sizeof(T))
-            }
-            heap_free(v.data as *u8)
+@inline(never)
+fn vec_grow[T](v: *Vec[T]) {
+    var ncap = v.cap * 2
+    if ncap < 4 { ncap = 4 }
+    let ndata = heap_alloc(ncap * sizeof(T)) as *T
+    if v.data != null {
+        if v.len > 0 {
+            mem_copy_bytes(ndata as *u8, v.data as *const u8, v.len * sizeof(T))
         }
-        v.data = ndata
-        v.cap  = ncap
+        heap_free(v.data as *u8)
     }
-    v.data[v.len] = item
-    v.len += 1
+    v.data = ndata
+    v.cap  = ncap
+}
+
+fn vec_push[T](v: *Vec[T], item: T) {
+    let l = v.len
+    if l >= v.cap {
+        vec_grow[T](v)
+    }
+    v.data[l] = item
+    v.len = l + 1
 }
 
 fn vec_pop[T](v: *Vec[T]) -> T {
@@ -90,18 +96,27 @@ fn ring_free[T](r: *RingBuf[T]) {
 }
 
 fn ring_push[T](r: *RingBuf[T], item: T) -> bool {
-    if r.len >= r.cap { return false }
-    r.data[r.tail] = item
-    r.tail = (r.tail + 1) % r.cap
-    r.len += 1
+    let l = r.len
+    let c = r.cap
+    if l >= c { return false }
+    let t = r.tail
+    r.data[t] = item
+    var nt = t + 1
+    if nt >= c { nt = 0 }
+    r.tail = nt
+    r.len = l + 1
     return true
 }
 
 fn ring_pop[T](r: *RingBuf[T], out: *T) -> bool {
-    if r.len <= 0 { return false }
-    out[0] = r.data[r.head]
-    r.head = (r.head + 1) % r.cap
-    r.len -= 1
+    let l = r.len
+    if l <= 0 { return false }
+    let h = r.head
+    out[0] = r.data[h]
+    var nh = h + 1
+    if nh >= r.cap { nh = 0 }
+    r.head = nh
+    r.len = l - 1
     return true
 }
 
