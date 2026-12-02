@@ -39,24 +39,40 @@ fn io_eprintln(s: *const u8) {
     io_write_all(OS_STDERR, "\n", 1)
 }
 
+@no_bounds_check
 fn io_print_i64(v: i64) {
-    var buf: [32]u8
     if v == 0 {
-        io_print("0")
+        io_write_all(OS_STDOUT, "0", 1)
         return
     }
+    let pairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+    var buf: [32]u8
     var u: u64 = v as u64
-    if v < 0 {
-        io_print("-")
-        u = (0 as u64) - (v as u64)
+    let neg = v < 0
+    if neg { u = (0 as u64) - u }
+    var idx: i64 = 32
+    while u >= (100 as u64) {
+        let q = u / (100 as u64)
+        let r = ((u - q * (100 as u64)) as i64) * 2
+        u = q
+        idx -= 2
+        buf[idx]     = pairs[r]
+        buf[idx + 1] = pairs[r + 1]
     }
-    var idx: i64 = 31
-    while u > (0 as u64) {
-        buf[idx] = (((u % (10 as u64)) as i64) + 48) as u8
-        u = u / (10 as u64)
+    if u >= (10 as u64) {
+        let r = (u as i64) * 2
+        idx -= 2
+        buf[idx]     = pairs[r]
+        buf[idx + 1] = pairs[r + 1]
+    } else {
         idx -= 1
+        buf[idx] = ((u as i64) + 48) as u8
     }
-    io_write_all(OS_STDOUT, &buf[idx + 1], 31 - idx)
+    if neg {
+        idx -= 1
+        buf[idx] = '-' as u8
+    }
+    io_write_all(OS_STDOUT, &buf[idx], 32 - idx)
 }
 
 fn io_print_hex(v: u64) {
@@ -74,27 +90,36 @@ fn io_print_hex(v: u64) {
     io_write_all(OS_STDOUT, &buf[0], 18)
 }
 
+@no_bounds_check
 fn io_print_f64(v_in: f64, decimals: i64) {
     var v = v_in
     if v < 0.0 {
-        io_print("-")
+        io_write_all(OS_STDOUT, "-", 1)
         v = -v
     }
     let whole = v as i64
     io_print_i64(whole)
     if decimals <= 0 { return }
-    io_print(".")
     var frac = v - (whole as f64)
+    var fbuf: [64]u8
+    fbuf[0] = '.' as u8
+    var pos: i64 = 1
     var i: i64 = 0
     while i < decimals {
         frac = frac * 10.0
         var d = frac as i64
         if d < 0 { d = 0 }
         if d > 9 { d = 9 }
-        var ch: [1]u8
-        ch[0] = (d + 48) as u8
-        io_write_all(OS_STDOUT, &ch[0], 1)
+        fbuf[pos] = (d + 48) as u8
+        pos += 1
+        if pos == 64 {
+            io_write_all(OS_STDOUT, &fbuf[0], 64)
+            pos = 0
+        }
         frac = frac - (d as f64)
         i += 1
+    }
+    if pos > 0 {
+        io_write_all(OS_STDOUT, &fbuf[0], pos)
     }
 }

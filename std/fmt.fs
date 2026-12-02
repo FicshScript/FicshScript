@@ -35,10 +35,11 @@ fn strbuf_free(sb: *StrBuf) {
     sb.cap = 0
 }
 
-fn strbuf_reserve(sb: *StrBuf, extra: i64) {
-    if sb.len + extra + 1 <= sb.cap { return }
+@inline(never)
+fn strbuf_grow(sb: *StrBuf, need: i64) {
     var ncap = sb.cap * 2
-    while ncap < sb.len + extra + 1 { ncap = ncap * 2 }
+    if ncap < 32 { ncap = 32 }
+    while ncap < need { ncap = ncap * 2 }
     let nd = heap_alloc(ncap)
     if sb.data != null {
         if sb.len > 0 {
@@ -51,11 +52,22 @@ fn strbuf_reserve(sb: *StrBuf, extra: i64) {
     sb.data[sb.len] = 0 as u8
 }
 
+fn strbuf_reserve(sb: *StrBuf, extra: i64) {
+    let need = sb.len + extra + 1
+    if need > sb.cap {
+        strbuf_grow(sb, need)
+    }
+}
+
 fn strbuf_push_byte(sb: *StrBuf, b: u8) {
-    strbuf_reserve(sb, 1)
-    sb.data[sb.len] = b
-    sb.len += 1
-    sb.data[sb.len] = 0 as u8
+    let l = sb.len
+    if l + 2 > sb.cap {
+        strbuf_grow(sb, l + 2)
+    }
+    let d = sb.data
+    d[l] = b
+    d[l + 1] = 0 as u8
+    sb.len = l + 1
 }
 
 fn strbuf_push_cstr(sb: *StrBuf, s: *const u8) {
@@ -66,25 +78,49 @@ fn strbuf_push_cstr(sb: *StrBuf, s: *const u8) {
     sb.data[sb.len] = 0 as u8
 }
 
+@no_bounds_check
 fn strbuf_push_i64(sb: *StrBuf, v: i64) {
-    var tmp: [32]u8
     if v == 0 { strbuf_push_byte(sb, '0' as u8); return }
+    let pairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+    var tmp: [32]u8
     var u: u64 = v as u64
-    if v < 0 {
-        strbuf_push_byte(sb, '-' as u8)
-        u = (0 as u64) - (v as u64)
+    let neg = v < 0
+    if neg { u = (0 as u64) - u }
+    var idx: i64 = 32
+    while u >= (100 as u64) {
+        let q = u / (100 as u64)
+        let r = ((u - q * (100 as u64)) as i64) * 2
+        u = q
+        idx -= 2
+        tmp[idx]     = pairs[r]
+        tmp[idx + 1] = pairs[r + 1]
     }
-    var idx: i64 = 31
-    while u > (0 as u64) {
-        tmp[idx] = (((u % (10 as u64)) as i64) + 48) as u8
-        u = u / (10 as u64)
+    if u >= (10 as u64) {
+        let r = (u as i64) * 2
+        idx -= 2
+        tmp[idx]     = pairs[r]
+        tmp[idx + 1] = pairs[r + 1]
+    } else {
         idx -= 1
+        tmp[idx] = ((u as i64) + 48) as u8
     }
-    let cnt = 31 - idx
-    strbuf_reserve(sb, cnt)
-    mem_copy_bytes(sb.data + sb.len, &tmp[idx + 1], cnt)
-    sb.len += cnt
-    sb.data[sb.len] = 0 as u8
+    if neg {
+        idx -= 1
+        tmp[idx] = '-' as u8
+    }
+    let cnt = 32 - idx
+    let l = sb.len
+    if l + cnt + 1 > sb.cap {
+        strbuf_grow(sb, l + cnt + 1)
+    }
+    let dst = sb.data + l
+    var k: i64 = 0
+    while k < cnt {
+        dst[k] = tmp[idx + k]
+        k += 1
+    }
+    dst[cnt] = 0 as u8
+    sb.len = l + cnt
 }
 
 fn strbuf_cstr(sb: *StrBuf) -> *u8 {

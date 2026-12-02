@@ -9,9 +9,13 @@
 
 // std/math.fs - Zero-Dependency General-Purpose Math, Trig, SIMD & PRNG
 
-const MATH_PI: f64     = 3.141592653589793
-const MATH_TAU: f64    = 6.283185307179586
+const MATH_PI: f64      = 3.141592653589793
+const MATH_TAU: f64     = 6.283185307179586
 const MATH_HALF_PI: f64 = 1.5707963267948966
+const MATH_INV_TAU: f64 = 0.15915494309189535
+
+union _F64Bits { f: f64, u: u64 }
+union _F32Bits { f: f32, u: u32 }
 
 @inline(always)
 fn min_i64(a: i64, b: i64) -> i64 {
@@ -33,14 +37,18 @@ fn abs_i64(x: i64) -> i64 {
 
 @inline(always)
 fn abs_f64(x: f64) -> f64 {
-    if x < 0.0 { return -x }
-    return x
+    var b: _F64Bits
+    b.f = x
+    b.u = b.u & (0x7FFFFFFFFFFFFFFF as u64)
+    return b.f
 }
 
 @inline(always)
 fn abs_f32(x: f32) -> f32 {
-    if x < 0.0f32 { return -x }
-    return x
+    var b: _F32Bits
+    b.f = x
+    b.u = b.u & (0x7FFFFFFF as u32)
+    return b.f
 }
 
 @inline(always)
@@ -57,6 +65,7 @@ fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     return x
 }
 
+@inline(always)
 fn floor_f64(x: f64) -> f64 {
     let i = x as i64
     let fi = i as f64
@@ -64,10 +73,10 @@ fn floor_f64(x: f64) -> f64 {
     return fi
 }
 
-// Accurate range-reduced sin(x) using 11th-order Taylor polynomial on [-pi/2, pi/2]
+// Accurate range-reduced sin(x) using zero-division 11th-order Horner polynomial on [-pi/2, pi/2]
 fn sin_f64(x_in: f64) -> f64 {
-    // Reduce modulo 2*pi into [-pi, pi]
-    let k = floor_f64((x_in + MATH_PI) / MATH_TAU)
+    // Reduce modulo 2*pi into [-pi, pi] using precomputed 1/(2*pi)
+    let k = floor_f64((x_in + MATH_PI) * MATH_INV_TAU)
     var x = x_in - k * MATH_TAU
     // Fold into [-pi/2, pi/2]
     if x > MATH_HALF_PI {
@@ -76,12 +85,13 @@ fn sin_f64(x_in: f64) -> f64 {
         x = -MATH_PI - x
     }
     let x2 = x * x
-    let x3 = x2 * x
-    let x5 = x3 * x2
-    let x7 = x5 * x2
-    let x9 = x7 * x2
-    let x11 = x9 * x2
-    return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0 - x11 / 39916800.0
+    let c11: f64 = -0.00000002505210838544172
+    let c9:  f64 =  0.0000027557319223985893
+    let c7:  f64 = -0.0001984126984126984
+    let c5:  f64 =  0.008333333333333333
+    let c3:  f64 = -0.16666666666666666
+    let poly = c3 + x2 * (c5 + x2 * (c7 + x2 * (c9 + x2 * c11)))
+    return x + x * (x2 * poly)
 }
 
 fn cos_f64(x: f64) -> f64 {
