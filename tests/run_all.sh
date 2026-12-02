@@ -121,6 +121,7 @@ if objdump -d build/test_autovec_baseline | grep -E "[[:space:]]($FORBIDDEN)[[:s
     exit 1
 fi
 echo "  ok: auto-vectorization and runtime alias guard passed across all CPU profiles"
+./tests/test_limits_and_fixes.sh
 
 echo ""
 echo "[5/11] Checking ELF64 debug symbol table (objdump -t)..."
