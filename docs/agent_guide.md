@@ -1,6 +1,6 @@
-# FicshScript Guide for AI Coding Agents (`ficshc` 26.1.0.1)
+# FicshScript Guide for AI Coding Agents (`ficshc` 26.1.0.2)
 
-This is a self-contained reference for AI coding agents writing FicshScript (`.fs`) programs. Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.1.0.1 compiler and `std/` sources.
+This is a self-contained reference for AI coding agents writing FicshScript (`.fs`) programs. Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.1.0.2 compiler and `std/` sources.
 
 ## 1. Hard Rules: Do Not Hallucinate
 
