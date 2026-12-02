@@ -25,6 +25,9 @@ extern "libSystem.B.dylib" fn host_mac_close(fd: i32) -> i32
 @link_name("mmap")
 extern "libSystem.B.dylib" fn host_mac_mmap(addr: *void, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *u8
 
+@link_name("munmap")
+extern "libSystem.B.dylib" fn host_mac_munmap(addr: *void, len: u64) -> i32
+
 @link_name("_exit")
 extern "libSystem.B.dylib" fn host_mac_exit(code: i32)
 
@@ -72,6 +75,12 @@ fn sys_mmap(len: i64) -> *u8 {
         sys_exit(1)
     }
     return p
+}
+
+fn sys_munmap(ptr: *u8, len: i64) {
+    if ptr != null && len > 0 {
+        host_mac_munmap(ptr as *void, len as u64)
+    }
 }
 
 fn sys_exit(code: i64) {

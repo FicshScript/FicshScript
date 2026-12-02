@@ -36,18 +36,22 @@ var g_rt_v_nonnull: *i64 = 0
 var g_rt_v_static: *i64 = 0
 var g_rt_v_pbase: *i64 = 0
 var g_rt_v_slot: *i64 = 0
+var g_rt_v_cap: i64 = 0
 var g_rt_s_static: *i64 = 0
 var g_rt_s_nonnull: *i64 = 0
 var g_rt_s_pbase: *i64 = 0
+var g_rt_s_cap: i64 = 0
 
 fn mem_rt_init() {
-    g_rt_v_nonnull  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_rt_v_static   = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_rt_v_pbase    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_rt_v_slot     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_rt_s_static   = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_rt_s_nonnull  = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_rt_s_pbase    = arena_alloc(4096 * sizeof(i64)) as *i64
+    g_rt_v_cap = 8192
+    g_rt_s_cap = 1024
+    g_rt_v_nonnull  = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
+    g_rt_v_static   = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
+    g_rt_v_pbase    = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
+    g_rt_v_slot     = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
+    g_rt_s_static   = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_nonnull  = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_pbase    = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_fn_trap = -1
     g_rt_fn_on_alloc = -1
     g_rt_fn_on_free = -1
@@ -60,6 +64,25 @@ fn mem_rt_init() {
     g_rt_gl_min_addr = -1
     g_rt_gl_max_addr = -1
     g_rt_program_has_allocs = 0
+}
+
+fn mem_rt_ensure_vreg_cap(need: i64) {
+    if need <= g_rt_v_cap { return }
+    let old = g_rt_v_cap
+    var nc = old
+    g_rt_v_nonnull = mmap_grow_buf(g_rt_v_nonnull as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_v_static  = mmap_grow_buf(g_rt_v_static as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_v_pbase   = mmap_grow_buf(g_rt_v_pbase as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_v_slot    = mmap_grow_buf(g_rt_v_slot as *u8, old, sizeof(i64), need, &g_rt_v_cap) as *i64
+}
+
+fn mem_rt_ensure_slot_cap(need: i64) {
+    if need <= g_rt_s_cap { return }
+    let old = g_rt_s_cap
+    var nc = old
+    g_rt_s_static  = mmap_grow_buf(g_rt_s_static as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_nonnull = mmap_grow_buf(g_rt_s_nonnull as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_pbase   = mmap_grow_buf(g_rt_s_pbase as *u8, old, sizeof(i64), need, &g_rt_s_cap) as *i64
 }
 
 fn rt_emit_line(b: *Buf, s: *u8) {
@@ -1053,6 +1076,9 @@ fn mem_rt_instrument_fn(fi: i64) {
     var vc = g_funcs[fi].vreg_count
     let scnt = g_funcs[fi].slot_count
 
+    mem_rt_ensure_vreg_cap(vc + 64)
+    mem_rt_ensure_slot_cap(scnt)
+
     var v: i64 = 0
     while v < vc {
         g_rt_v_nonnull[v] = 0
@@ -1062,7 +1088,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         v += 1
     }
     var si: i64 = 0
-    while si < scnt && si < 4096 {
+    while si < scnt {
         g_rt_s_static[si] = 0
         g_rt_s_nonnull[si] = 0
         g_rt_s_pbase[si] = -1
@@ -1080,6 +1106,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
             // Reset per-BB non-null & intra-block provenance base on control-flow boundaries
             if op == IROp.Label {
+                mem_rt_ensure_vreg_cap(vc)
                 v = 0
                 while v < vc {
                     if g_rt_v_static[v] == 0 { g_rt_v_nonnull[v] = 0 }
@@ -1087,7 +1114,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     v += 1
                 }
                 si = 0
-                while si < scnt && si < 4096 {
+                while si < scnt {
                     g_rt_s_nonnull[si] = g_rt_s_static[si]
                     g_rt_s_pbase[si] = -1
                     si += 1
@@ -1115,7 +1142,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         }
 
         if op == IROp.SlotStore {
-            if inst.imm >= 0 && inst.imm < 4096 && inst.a >= 0 {
+            if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
                 g_rt_s_static[inst.imm] = g_rt_v_static[inst.a]
                 g_rt_s_nonnull[inst.imm] = g_rt_v_nonnull[inst.a]
                 g_rt_s_pbase[inst.imm] = g_rt_v_pbase[inst.a]
@@ -1126,7 +1153,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             continue
         }
         if op == IROp.SlotLoad {
-            if inst.dst >= 0 && inst.imm >= 0 && inst.imm < 4096 {
+            if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
                 g_rt_v_static[inst.dst] = g_rt_s_static[inst.imm]
                 g_rt_v_nonnull[inst.dst] = g_rt_s_nonnull[inst.imm]
                 g_rt_v_pbase[inst.dst] = g_rt_s_pbase[inst.imm]
@@ -1168,7 +1195,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     let nt = ir_emit(IROp.NullTrap, -1, null_chk_v, -1, inst.line, TID_VOID)
                     g_ir[nt].line = inst.line
                     g_rt_v_nonnull[null_chk_v] = 1
-                    if nslot >= 0 && nslot < 4096 { g_rt_s_nonnull[nslot] = 1 }
+                    if nslot >= 0 && nslot < scnt { g_rt_s_nonnull[nslot] = 1 }
                     g_stat_null_emitted += 1
                 } else {
                     g_stat_null_elim += 1
@@ -1351,6 +1378,7 @@ fn mem_rt_instrument_program() {
     while fi < g_func_cnt {
         if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
             mem_rt_instrument_fn(fi)
+            ir_reclaim_old()
         }
         fi += 1
     }

@@ -98,7 +98,8 @@ var g_dump_asm: i64 = 0       // 1=--dump-asm
 var g_time_passes: i64 = 0    // 1=--time-passes
 var g_opt_report: i64 = 0     // 1=--opt-report
 var g_out_path: *u8 = 0
-var g_inc_dirs: [24]*u8 = 0
+var g_inc_dirs: **u8 = 0
+var g_inc_dir_cap: i64 = 0
 var g_inc_dir_cnt: i64 = 0
 
 // --- Compiler Optimization & Diagnostic Statistics ---
@@ -193,10 +194,11 @@ fn cpu_init_profile() {
 var g_argc: i64 = 0
 var g_argv: **u8 = 0
 
-// --- Bump Arena (256 MB virtual reservation via sys_mmap) ---
+// --- Chunked Growable Bump Arena (via sys_mmap; scales without fixed cap) ---
 var g_arena_base: *u8 = 0
 var g_arena_pos: i64 = 0
 var g_arena_cap: i64 = 0
+var g_arena_chunk_sz: i64 = 0
 
 fn eprint_ms(ns: i64) {
     var v = ns
@@ -212,21 +214,56 @@ fn eprint_ms(ns: i64) {
 }
 
 fn arena_init() {
-    g_arena_cap = 256 * 1024 * 1024
+    g_arena_chunk_sz = 32 * 1024 * 1024
+    g_arena_cap = g_arena_chunk_sz
     g_arena_base = sys_mmap(g_arena_cap)
     g_arena_pos = 0
 }
 
 fn arena_alloc(size: i64) -> *u8 {
+    var sz = size
+    if sz <= 0 { sz = 16 }
     // 16-byte aligned bump allocation
     var pos = (g_arena_pos + 15) & (~15)
-    if pos + size > g_arena_cap {
-        eprint_cstr("ficshc fatal: compiler arena exhausted\n")
-        sys_exit(1)
+    if pos + sz > g_arena_cap {
+        // Large single allocation gets a dedicated mapping so current chunk isn't wasted
+        if sz > g_arena_chunk_sz / 2 {
+            return sys_mmap(align_up(sz, 65536))
+        }
+        if g_arena_chunk_sz < 256 * 1024 * 1024 {
+            g_arena_chunk_sz = g_arena_chunk_sz * 2
+        }
+        var ncap = g_arena_chunk_sz
+        if sz > ncap { ncap = align_up(sz, 65536) }
+        g_arena_base = sys_mmap(ncap)
+        g_arena_cap = ncap
+        g_arena_pos = 0
+        pos = 0
     }
     let ptr = g_arena_base + pos
-    g_arena_pos = pos + size
+    g_arena_pos = pos + sz
     return ptr
+}
+
+// Allocate an mmap-backed typed buffer of `cap` elements of `elem_sz` bytes (page-rounded, zero-filled).
+fn mmap_alloc_buf(cap: i64, elem_sz: i64) -> *u8 {
+    return sys_mmap(align_up(cap * elem_sz, 4096))
+}
+
+// Grow an mmap-backed typed buffer to at least min_cap elements, unmapping the old backing buffer.
+fn mmap_grow_buf(old_ptr: *u8, old_cap: i64, elem_sz: i64, min_cap: i64, out_cap: *i64) -> *u8 {
+    var ncap = old_cap
+    if ncap < 16 { ncap = 16 }
+    while ncap < min_cap { ncap = ncap * 2 }
+    let old_bytes = align_up(old_cap * elem_sz, 4096)
+    let new_bytes = align_up(ncap * elem_sz, 4096)
+    let np = sys_mmap(new_bytes)
+    if old_ptr != null && old_cap > 0 {
+        mem_copy(np, old_ptr, old_cap * elem_sz)
+        sys_munmap(old_ptr, old_bytes)
+    }
+    out_cap[0] = ncap
+    return np
 }
 
 fn mem_zero(dst: *u8, len: i64) {
@@ -404,12 +441,15 @@ fn buf_reserve(b: *Buf, extra: i64) {
     if b.len + extra <= b.cap {
         return
     }
-    var ncap = b.cap * 2
+    let old_data = b.data
+    let old_cap = b.cap
+    var ncap = old_cap * 2
     if ncap < b.len + extra {
         ncap = b.len + extra + 4096
     }
     let ndata = sys_mmap(ncap)
-    mem_copy(ndata, b.data, b.len)
+    mem_copy(ndata, old_data, b.len)
+    sys_munmap(old_data, old_cap)
     b.data = ndata
     b.cap = ncap
 }
@@ -501,6 +541,7 @@ fn read_file_into(path: *u8, out_len: *i64) -> *u8 {
             let ncap = cap * 2
             let nbuf = sys_mmap(ncap)
             mem_copy(nbuf, buf, total)
+            sys_munmap(buf, cap)
             buf = nbuf
             cap = ncap
         }

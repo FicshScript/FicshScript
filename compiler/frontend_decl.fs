@@ -47,27 +47,37 @@ struct GenInst {
     lowered: i64,          // for fn: 0 = pending lowering, 1 = lowered
 }
 
-const MAX_LOADED_FILES = 256
-const MAX_MOD_ALIASES  = 1024
-const MAX_GEN_TMPLS    = 1024
-const MAX_GEN_INSTS    = 4096
-
+// Growable frontend tables (no fixed caps)
 var g_loaded_files: *LoadedFile = 0
+var g_loaded_file_cap: i64 = 0
 var g_loaded_file_cnt: i64 = 0
 
 var g_mod_aliases: *ModAlias = 0
+var g_mod_alias_cap: i64 = 0
 var g_mod_alias_cnt: i64 = 0
 
 var g_gen_tmpls: *GenTemplate = 0
+var g_gen_tmpl_cap: i64 = 0
 var g_gen_tmpl_cnt: i64 = 0
 
 var g_gen_insts: *GenInst = 0
+var g_gen_inst_cap: i64 = 0
 var g_gen_inst_cnt: i64 = 0
 
-// Active generic type-parameter binding stack during instantiation/lowering
-var g_tbind_hash: [32]u64 = 0
-var g_tbind_tid:  [32]i64 = 0
+// Growable active generic type-parameter binding stack during instantiation/lowering
+var g_tbind_hash: *u64 = 0
+var g_tbind_tid:  *i64 = 0
+var g_tbind_cap:  i64 = 0
 var g_tbind_cnt:  i64 = 0
+
+// Growable recursive struct-field staging stack (no fields-per-struct limit)
+var g_pfield_hash: *u64 = 0
+var g_pfield_ptr:  **u8 = 0
+var g_pfield_len:  *i64 = 0
+var g_pfield_tid:  *i64 = 0
+var g_pfield_off:  *i64 = 0
+var g_pfield_cap:  i64 = 0
+var g_pfield_top:  i64 = 0
 
 // Parsed attributes attached to the next top-level declaration
 struct AttrState {
@@ -88,15 +98,72 @@ struct AttrState {
 var g_attr: AttrState
 
 fn frontend_init() {
-    g_loaded_files = arena_alloc(MAX_LOADED_FILES * sizeof(LoadedFile)) as *LoadedFile
-    g_mod_aliases  = arena_alloc(MAX_MOD_ALIASES * sizeof(ModAlias)) as *ModAlias
-    g_gen_tmpls    = arena_alloc(MAX_GEN_TMPLS * sizeof(GenTemplate)) as *GenTemplate
-    g_gen_insts    = arena_alloc(MAX_GEN_INSTS * sizeof(GenInst)) as *GenInst
+    g_loaded_file_cap = 256
+    g_mod_alias_cap   = 1024
+    g_gen_tmpl_cap    = 1024
+    g_gen_inst_cap    = 4096
+    g_tbind_cap       = 64
+    g_pfield_cap      = 512
+
+    g_loaded_files = mmap_alloc_buf(g_loaded_file_cap, sizeof(LoadedFile)) as *LoadedFile
+    g_mod_aliases  = mmap_alloc_buf(g_mod_alias_cap, sizeof(ModAlias)) as *ModAlias
+    g_gen_tmpls    = mmap_alloc_buf(g_gen_tmpl_cap, sizeof(GenTemplate)) as *GenTemplate
+    g_gen_insts    = mmap_alloc_buf(g_gen_inst_cap, sizeof(GenInst)) as *GenInst
+    g_tbind_hash   = mmap_alloc_buf(g_tbind_cap, sizeof(u64)) as *u64
+    g_tbind_tid    = mmap_alloc_buf(g_tbind_cap, sizeof(i64)) as *i64
+    g_pfield_hash  = mmap_alloc_buf(g_pfield_cap, sizeof(u64)) as *u64
+    g_pfield_ptr   = mmap_alloc_buf(g_pfield_cap, sizeof(*u8)) as **u8
+    g_pfield_len   = mmap_alloc_buf(g_pfield_cap, sizeof(i64)) as *i64
+    g_pfield_tid   = mmap_alloc_buf(g_pfield_cap, sizeof(i64)) as *i64
+    g_pfield_off   = mmap_alloc_buf(g_pfield_cap, sizeof(i64)) as *i64
+
     g_loaded_file_cnt = 0
     g_mod_alias_cnt = 0
     g_gen_tmpl_cnt = 0
     g_gen_inst_cnt = 0
     g_tbind_cnt = 0
+    g_pfield_top = 0
+    frontend_expr_init()
+}
+
+fn tbind_push(h: u64, tid: i64) {
+    if g_tbind_cnt >= g_tbind_cap {
+        let old_cap = g_tbind_cap
+        var ncap = old_cap
+        g_tbind_hash = mmap_grow_buf(g_tbind_hash as *u8, old_cap, sizeof(u64), g_tbind_cnt + 1, &ncap) as *u64
+        g_tbind_tid  = mmap_grow_buf(g_tbind_tid as *u8, old_cap, sizeof(i64), g_tbind_cnt + 1, &g_tbind_cap) as *i64
+    }
+    g_tbind_hash[g_tbind_cnt] = h
+    g_tbind_tid[g_tbind_cnt] = tid
+    g_tbind_cnt += 1
+}
+
+fn pfield_push(fh: u64, fp: *u8, fl: i64, ftid: i64, foff: i64) {
+    if g_pfield_top >= g_pfield_cap {
+        let old_cap = g_pfield_cap
+        var ncap = old_cap
+        g_pfield_hash = mmap_grow_buf(g_pfield_hash as *u8, old_cap, sizeof(u64), g_pfield_top + 1, &ncap) as *u64
+        g_pfield_ptr  = mmap_grow_buf(g_pfield_ptr as *u8, old_cap, sizeof(*u8), g_pfield_top + 1, &ncap) as **u8
+        g_pfield_len  = mmap_grow_buf(g_pfield_len as *u8, old_cap, sizeof(i64), g_pfield_top + 1, &ncap) as *i64
+        g_pfield_tid  = mmap_grow_buf(g_pfield_tid as *u8, old_cap, sizeof(i64), g_pfield_top + 1, &ncap) as *i64
+        g_pfield_off  = mmap_grow_buf(g_pfield_off as *u8, old_cap, sizeof(i64), g_pfield_top + 1, &g_pfield_cap) as *i64
+    }
+    g_pfield_hash[g_pfield_top] = fh
+    g_pfield_ptr[g_pfield_top] = fp
+    g_pfield_len[g_pfield_top] = fl
+    g_pfield_tid[g_pfield_top] = ftid
+    g_pfield_off[g_pfield_top] = foff
+    g_pfield_top += 1
+}
+
+fn gen_tmpls_ensure_cap(need: i64) {
+    if need <= g_gen_tmpl_cap { return }
+    g_gen_tmpls = mmap_grow_buf(g_gen_tmpls as *u8, g_gen_tmpl_cap, sizeof(GenTemplate), need, &g_gen_tmpl_cap) as *GenTemplate
+}
+
+fn gen_insts_ensure_cap(need: i64) {
+    if need <= g_gen_inst_cap { return }
+    g_gen_insts = mmap_grow_buf(g_gen_insts as *u8, g_gen_inst_cap, sizeof(GenInst), need, &g_gen_inst_cap) as *GenInst
 }
 
 fn attr_reset() {
@@ -154,12 +221,13 @@ fn mod_alias_add(owner_mh: u64, alias_h: u64, mod_h: u64) {
         }
         i += 1
     }
-    if g_mod_alias_cnt < MAX_MOD_ALIASES {
-        g_mod_aliases[g_mod_alias_cnt].owner_mod_hash = owner_mh
-        g_mod_aliases[g_mod_alias_cnt].alias_hash = alias_h
-        g_mod_aliases[g_mod_alias_cnt].mod_hash = mod_h
-        g_mod_alias_cnt += 1
+    if g_mod_alias_cnt >= g_mod_alias_cap {
+        g_mod_aliases = mmap_grow_buf(g_mod_aliases as *u8, g_mod_alias_cap, sizeof(ModAlias), g_mod_alias_cnt + 1, &g_mod_alias_cap) as *ModAlias
     }
+    g_mod_aliases[g_mod_alias_cnt].owner_mod_hash = owner_mh
+    g_mod_aliases[g_mod_alias_cnt].alias_hash = alias_h
+    g_mod_aliases[g_mod_alias_cnt].mod_hash = mod_h
+    g_mod_alias_cnt += 1
 }
 
 fn mod_alias_find(alias_h: u64) -> u64 {
@@ -176,12 +244,12 @@ fn mod_alias_find(alias_h: u64) -> u64 {
 
 // O(1) Qualified symbol lookups (probe same open-addressing hash tables)
 fn func_find_mod(mh: u64, nh: u64) -> i64 {
-    var slot = (nh as i64) & HT_FUNC_MASK
+    var slot = (nh as i64) & g_ht_func_mask
     while true {
         let idx = g_ht_func[slot]
         if idx < 0 { return -1 }
         if g_funcs[idx].mod_hash == mh && g_funcs[idx].name_hash == nh { return idx }
-        slot = (slot + 1) & HT_FUNC_MASK
+        slot = (slot + 1) & g_ht_func_mask
     }
     return -1
 }
@@ -193,12 +261,12 @@ fn func_find_cur(mh: u64, nh: u64) -> i64 {
 }
 
 fn extern_fn_find_mod(mh: u64, nh: u64) -> i64 {
-    var slot = (nh as i64) & HT_EXTFN_MASK
+    var slot = (nh as i64) & g_ht_extfn_mask
     while true {
         let idx = g_ht_extfn[slot]
         if idx < 0 { return -1 }
         if g_ext_fns[idx].mod_hash == mh && g_ext_fns[idx].name_hash == nh { return idx }
-        slot = (slot + 1) & HT_EXTFN_MASK
+        slot = (slot + 1) & g_ht_extfn_mask
     }
     return -1
 }
@@ -210,12 +278,12 @@ fn extern_fn_find_cur(mh: u64, nh: u64) -> i64 {
 }
 
 fn const_find_mod(mh: u64, nh: u64) -> i64 {
-    var slot = (nh as i64) & HT_CONST_MASK
+    var slot = (nh as i64) & g_ht_const_mask
     while true {
         let idx = g_ht_const[slot]
         if idx < 0 { return -1 }
         if g_consts[idx].mod_hash == mh && g_consts[idx].name_hash == nh { return idx }
-        slot = (slot + 1) & HT_CONST_MASK
+        slot = (slot + 1) & g_ht_const_mask
     }
     return -1
 }
@@ -227,12 +295,12 @@ fn const_find_cur(mh: u64, nh: u64) -> i64 {
 }
 
 fn global_find_mod(mh: u64, nh: u64) -> i64 {
-    var slot = (nh as i64) & HT_GLOBAL_MASK
+    var slot = (nh as i64) & g_ht_global_mask
     while true {
         let idx = g_ht_global[slot]
         if idx < 0 { return -1 }
         if g_globals[idx].mod_hash == mh && g_globals[idx].name_hash == nh { return idx }
-        slot = (slot + 1) & HT_GLOBAL_MASK
+        slot = (slot + 1) & g_ht_global_mask
     }
     return -1
 }
@@ -257,7 +325,9 @@ fn file_already_loaded(path: *u8) -> bool {
 
 fn mark_file_loaded(path: *u8) {
     if file_already_loaded(path) { return }
-    if g_loaded_file_cnt >= MAX_LOADED_FILES { return }
+    if g_loaded_file_cnt >= g_loaded_file_cap {
+        g_loaded_files = mmap_grow_buf(g_loaded_files as *u8, g_loaded_file_cap, sizeof(LoadedFile), g_loaded_file_cnt + 1, &g_loaded_file_cap) as *LoadedFile
+    }
     let idx = g_loaded_file_cnt
     g_loaded_file_cnt += 1
     g_loaded_files[idx].path_hash = fnv1a_cstr(path)
@@ -741,11 +811,7 @@ fn parse_struct_body(sid: i64, is_u: i64) {
     }
     g_structs[sid].laid_out = 2
     tok_expect(TokKind.LBrace, "expected '{' in struct/union")
-    var f_hash: [256]u64
-    var f_ptr: [256]*u8
-    var f_len: [256]i64
-    var f_tid: [256]i64
-    var f_off: [256]i64
+    let fbase = g_pfield_top
     var fcnt: i64 = 0
     var cur_off: i64 = 0
     var max_align: i64 = 1
@@ -756,11 +822,12 @@ fn parse_struct_body(sid: i64, is_u: i64) {
         skip_semis()
         if tok_kind() == TokKind.Comma { tok_adv(); continue }
         if tok_kind() == TokKind.RBrace { break }
-        if fcnt >= 256 { tok_die("too many fields in struct/union (max 256)") }
         let ft = cur_tok()
         let fh = fnv1a(ft.ptr, ft.len)
         tok_adv()
         tok_expect(TokKind.Colon, "expected ':' after field name")
+        // Note: parse_type/ensure_type_laid_out may recursively parse nested structs using g_pfield_top above ours!
+        // Because nested structs push & pop back to the same top before returning, our slice [fbase .. fbase+fcnt) stays contiguous!
         let ftid = parse_type()
         ensure_type_laid_out(ftid)
         let fsz = type_sizeof(ftid)
@@ -777,28 +844,26 @@ fn parse_struct_body(sid: i64, is_u: i64) {
             foff = cur_off
             cur_off += fsz
         }
-        f_hash[fcnt] = fh
-        f_ptr[fcnt] = ft.ptr
-        f_len[fcnt] = ft.len
-        f_tid[fcnt] = ftid
-        f_off[fcnt] = foff
+        pfield_push(fh, ft.ptr, ft.len, ftid, foff)
         fcnt += 1
     }
     tok_expect(TokKind.RBrace, "expected '}' closing struct/union")
 
     // Copy fields contiguously into g_fields after any nested recursive layouts finished
+    fields_ensure_cap(g_field_cnt + fcnt)
     let fstart = g_field_cnt
     var ci: i64 = 0
     while ci < fcnt {
         let fi = g_field_cnt
         g_field_cnt += 1
-        g_fields[fi].name_hash = f_hash[ci]
-        g_fields[fi].name_ptr = f_ptr[ci]
-        g_fields[fi].name_len = f_len[ci]
-        g_fields[fi].type_id = f_tid[ci]
-        g_fields[fi].offset = f_off[ci]
+        g_fields[fi].name_hash = g_pfield_hash[fbase + ci]
+        g_fields[fi].name_ptr  = g_pfield_ptr[fbase + ci]
+        g_fields[fi].name_len  = g_pfield_len[fbase + ci]
+        g_fields[fi].type_id   = g_pfield_tid[fbase + ci]
+        g_fields[fi].offset    = g_pfield_off[fbase + ci]
         ci += 1
     }
+    g_pfield_top = fbase
 
     if g_structs[sid].explicit_align > max_align {
         max_align = g_structs[sid].explicit_align
@@ -828,12 +893,14 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
         }
         i += 1
     }
-    let tmpl = &g_gen_tmpls[tmpl_idx]
-    if arg_cnt != tmpl.tparam_cnt {
+    if arg_cnt != g_gen_tmpls[tmpl_idx].tparam_cnt {
         tok_die("wrong number of generic type arguments for struct")
     }
 
     // Allocate fresh concrete StructInfo & TypeId immediately (allows self-referential *Vec[T]!)
+    structs_ensure_cap(g_struct_cnt + 1)
+    types_ensure_cap(g_type_cnt + 1)
+    gen_insts_ensure_cap(g_gen_inst_cnt + 1)
     let sid = g_struct_cnt
     g_struct_cnt += 1
     let tid = g_type_cnt
@@ -843,13 +910,13 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     g_types[tid].size = 0
     g_types[tid].align = 1
     g_structs[sid].name_hash = key
-    g_structs[sid].mod_hash = tmpl.mod_hash
+    g_structs[sid].mod_hash = g_gen_tmpls[tmpl_idx].mod_hash
     g_structs[sid].name_ptr = "<generic_struct>"
     g_structs[sid].name_len = 16
     g_structs[sid].type_id = tid
     g_structs[sid].is_union = 0
-    g_structs[sid].is_packed = tmpl.is_packed
-    g_structs[sid].explicit_align = tmpl.align_val
+    g_structs[sid].is_packed = g_gen_tmpls[tmpl_idx].is_packed
+    g_structs[sid].explicit_align = g_gen_tmpls[tmpl_idx].align_val
     g_structs[sid].laid_out = 0
     g_structs[sid].body_tok_pos = -1
     struct_ht_put(key, sid)
@@ -870,13 +937,11 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     let saved_tbind = g_tbind_cnt
     i = 0
     while i < arg_cnt {
-        g_tbind_hash[g_tbind_cnt] = tmpl.tparam_hash[i]
-        g_tbind_tid[g_tbind_cnt] = arg_tids[i]
-        g_tbind_cnt += 1
+        tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[i], arg_tids[i])
         i += 1
     }
 
-    g_tok_pos = tmpl.tok_pos
+    g_tok_pos = g_gen_tmpls[tmpl_idx].tok_pos
     skip_balanced_brackets() // skip `[T1, T2]`
     parse_struct_body(sid, 0)
 
@@ -895,11 +960,12 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
         }
         i += 1
     }
-    let tmpl = &g_gen_tmpls[tmpl_idx]
-    if arg_cnt != tmpl.tparam_cnt {
+    if arg_cnt != g_gen_tmpls[tmpl_idx].tparam_cnt {
         tok_die("wrong number of generic type arguments for function")
     }
 
+    funcs_ensure_cap(g_func_cnt + 1)
+    gen_insts_ensure_cap(g_gen_inst_cnt + 1)
     let fi = g_func_cnt
     g_func_cnt += 1
     let gi = g_gen_inst_cnt
@@ -918,30 +984,25 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     let saved_tbind = g_tbind_cnt
     i = 0
     while i < arg_cnt {
-        g_tbind_hash[g_tbind_cnt] = tmpl.tparam_hash[i]
-        g_tbind_tid[g_tbind_cnt] = arg_tids[i]
-        g_tbind_cnt += 1
+        tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[i], arg_tids[i])
         i += 1
     }
 
-    g_tok_pos = tmpl.tok_pos
-    let fn_name_tok = &g_toks[tmpl.tok_pos - 1]
+    g_tok_pos = g_gen_tmpls[tmpl_idx].tok_pos
+    let fn_name_ptr = g_toks[g_tok_pos - 1].ptr
+    let fn_name_len = g_toks[g_tok_pos - 1].len
     skip_balanced_brackets() // skip `[T1, ...]`
     tok_expect(TokKind.LParen, "expected '(' in generic fn")
     let pstart = g_fn_param_cnt
     var pcnt: i64 = 0
     while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
         if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in generic fn params") }
-        if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
         let pt = cur_tok()
         let ph = fnv1a(pt.ptr, pt.len)
         tok_adv()
         tok_expect(TokKind.Colon, "expected ':' after param name")
         let ptid = parse_type()
-        let pi = g_fn_param_cnt
-        g_fn_param_cnt += 1
-        g_fn_params[pi].name_hash = ph
-        g_fn_params[pi].type_id = ptid
+        fn_param_push(ph, ptid)
         pcnt += 1
     }
     tok_expect(TokKind.RParen, "expected ')' in generic fn")
@@ -952,16 +1013,16 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     }
 
     g_funcs[fi].name_hash = key
-    g_funcs[fi].mod_hash = tmpl.mod_hash
-    g_funcs[fi].name_ptr = fn_name_tok.ptr
-    g_funcs[fi].name_len = fn_name_tok.len
+    g_funcs[fi].mod_hash = g_gen_tmpls[tmpl_idx].mod_hash
+    g_funcs[fi].name_ptr = fn_name_ptr
+    g_funcs[fi].name_len = fn_name_len
     g_funcs[fi].ret_tid = rtid
     g_funcs[fi].param_start = pstart
     g_funcs[fi].param_cnt = pcnt
-    g_funcs[fi].abi = tmpl.abi
-    g_funcs[fi].inline_hint = tmpl.inline_hint
-    g_funcs[fi].alloc_role = tmpl.alloc_role
-    g_funcs[fi].alloc_arg = tmpl.alloc_arg
+    g_funcs[fi].abi = g_gen_tmpls[tmpl_idx].abi
+    g_funcs[fi].inline_hint = g_gen_tmpls[tmpl_idx].inline_hint
+    g_funcs[fi].alloc_role = g_gen_tmpls[tmpl_idx].alloc_role
+    g_funcs[fi].alloc_arg = g_gen_tmpls[tmpl_idx].alloc_arg
     g_funcs[fi].defined = 1
     func_ht_put(key, fi)
 
@@ -970,7 +1031,7 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     return fi
 }
 
-// --- Full Type Parser (supports generic instantiations `Vec[i64]` & bound `T`!) ---
+// --- Full Type Parser (supports parenthesized types, generic instantiations `Vec[i64]` & bound `T`!) ---
 fn parse_type() -> i64 {
     if tok_kind() == TokKind.Star {
         tok_adv()
@@ -1006,9 +1067,7 @@ fn parse_type() -> i64 {
         var pcnt: i64 = 0
         while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
             if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in fn pointer params") }
-            if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
-            g_fnptr_params[g_fnptr_param_cnt] = parse_type()
-            g_fnptr_param_cnt += 1
+            fnptr_param_push(parse_type())
             pcnt += 1
         }
         tok_expect(TokKind.RParen, "expected ')' in fn pointer type")
@@ -1394,6 +1453,7 @@ fn prescan_program() {
             tok_adv()
             if tok_kind() == TokKind.LBrack {
                 // Generic struct template: struct Vec[T] { ... }
+                gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
                 let ti = g_gen_tmpl_cnt
                 g_gen_tmpl_cnt += 1
                 g_gen_tmpls[ti].kind = 0
@@ -1427,6 +1487,7 @@ fn prescan_program() {
             let nt = cur_tok()
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv() // name
+            gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
             let ti = g_gen_tmpl_cnt
             g_gen_tmpl_cnt += 1
             g_gen_tmpls[ti].kind = 1
@@ -1504,6 +1565,7 @@ fn prescan_program() {
                 ctid = parse_type()
             }
             tok_expect(TokKind.Assign, "expected '=' in const declaration")
+            consts_ensure_cap(g_const_cnt + 1)
             let ci = g_const_cnt
             g_const_cnt += 1
             g_consts[ci].name_hash = nh
@@ -1586,6 +1648,7 @@ fn prescan_program() {
             let gsz = type_sizeof(gtid)
             var gal = type_alignof(gtid)
             if gal < 8 { gal = 8 }
+            globals_ensure_cap(g_global_cnt + 1)
             let gi = g_global_cnt
             g_global_cnt += 1
             g_globals[gi].name_hash = nh
@@ -1657,7 +1720,6 @@ fn prescan_program() {
                     tok_adv()
                     break
                 }
-                if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
                 var ptid: i64 = TID_I64
                 if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Colon {
                     tok_adv(); tok_adv()
@@ -1665,10 +1727,7 @@ fn prescan_program() {
                 } else {
                     ptid = parse_type()
                 }
-                let pi = g_fn_param_cnt
-                g_fn_param_cnt += 1
-                g_fn_params[pi].name_hash = 0 as u64
-                g_fn_params[pi].type_id = ptid
+                fn_param_push(0 as u64, ptid)
                 pcnt += 1
             }
             tok_expect(TokKind.RParen, "expected ')' in extern fn")
@@ -1708,16 +1767,12 @@ fn prescan_program() {
             var pcnt: i64 = 0
             while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
                 if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in fn params") }
-                if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
                 let pt = cur_tok()
                 let ph = fnv1a(pt.ptr, pt.len)
                 tok_adv()
                 tok_expect(TokKind.Colon, "expected ':' after param name")
                 let ptid = parse_type()
-                let pi = g_fn_param_cnt
-                g_fn_param_cnt += 1
-                g_fn_params[pi].name_hash = ph
-                g_fn_params[pi].type_id = ptid
+                fn_param_push(ph, ptid)
                 pcnt += 1
             }
             tok_expect(TokKind.RParen, "expected ')' after fn params")
@@ -1726,6 +1781,7 @@ fn prescan_program() {
                 tok_adv()
                 rtid = parse_type()
             }
+            funcs_ensure_cap(g_func_cnt + 1)
             let fi = g_func_cnt
             g_func_cnt += 1
             g_funcs[fi].name_hash = nh

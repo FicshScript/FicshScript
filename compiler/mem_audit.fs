@@ -19,46 +19,142 @@ const MA_ALIVE = 1
 const MA_FREED = 2
 const MA_OTHER = 4
 
-const MAX_AUDIT_AIDS  = 64
-const MAX_AUDIT_BLKS  = 1024
-const MAX_AUDIT_SLOTS = 256
-
 var g_audit_errors: i64 = 0
 var g_audit_warnings: i64 = 0
 
-// Scratch buffers (allocated once in audit_init())
+// Growable per-function scratch buffers (no fixed per-fn alloc/block/slot/vreg caps)
 var g_ma_blk_start: *i64 = 0
 var g_ma_blk_end: *i64 = 0
 var g_ma_succ0: *i64 = 0
 var g_ma_succ1: *i64 = 0
-var g_ma_lbl_blk: *i64 = 0
 var g_ma_reached: *i64 = 0
-var g_ma_in_st: *i64 = 0      // [MAX_AUDIT_BLKS * MAX_AUDIT_AIDS]
-var g_ma_in_said: *i64 = 0    // [MAX_AUDIT_BLKS * MAX_AUDIT_SLOTS]
-var g_ma_in_sloc: *i64 = 0    // [MAX_AUDIT_BLKS * MAX_AUDIT_SLOTS]
+var g_ma_blk_cap: i64 = 0
+
+var g_ma_lbl_blk: *i64 = 0
+var g_ma_lbl_cap: i64 = 0
+
+var g_ma_in_st: *i64 = 0      // [blk_cnt * aid_cnt]
+var g_ma_in_st_cap: i64 = 0
+var g_ma_in_said: *i64 = 0    // [blk_cnt * scnt]
+var g_ma_in_sloc: *i64 = 0    // [blk_cnt * scnt]
+var g_ma_in_sl_cap: i64 = 0
+
 var g_ma_inst_aid: *i64 = 0   // per IR inst in current fn -> aid or -1
+var g_ma_inst_cap: i64 = 0
+
 var g_ma_vreg_aid: *i64 = 0
 var g_ma_vreg_loc: *i64 = 0
 var g_ma_cmp_v: *i64 = 0      // vreg compared against null (0), or -1
 var g_ma_cmp_eq: *i64 = 0     // 1 if Eq(v, 0), 0 if Ne(v, 0)
 var g_ma_is_zero: *i64 = 0    // 1 if vreg is ConstI(0)
+var g_ma_vreg_cap: i64 = 0
+
+var g_ma_aid_alloc_line: *i64 = 0
+var g_ma_aid_free_line: *i64 = 0
+var g_ma_cur_st: *i64 = 0
+var g_ma_alt_st: *i64 = 0
+var g_ma_aid_cap: i64 = 0
+
+var g_ma_cur_said: *i64 = 0
+var g_ma_cur_sloc: *i64 = 0
+var g_ma_slot_cap: i64 = 0
 
 fn audit_init() {
-    g_ma_blk_start = arena_alloc(MAX_AUDIT_BLKS * sizeof(i64)) as *i64
-    g_ma_blk_end   = arena_alloc(MAX_AUDIT_BLKS * sizeof(i64)) as *i64
-    g_ma_succ0     = arena_alloc(MAX_AUDIT_BLKS * sizeof(i64)) as *i64
-    g_ma_succ1     = arena_alloc(MAX_AUDIT_BLKS * sizeof(i64)) as *i64
-    g_ma_lbl_blk   = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_ma_reached   = arena_alloc(MAX_AUDIT_BLKS * sizeof(i64)) as *i64
-    g_ma_in_st     = arena_alloc(MAX_AUDIT_BLKS * MAX_AUDIT_AIDS * sizeof(i64)) as *i64
-    g_ma_in_said   = arena_alloc(MAX_AUDIT_BLKS * MAX_AUDIT_SLOTS * sizeof(i64)) as *i64
-    g_ma_in_sloc   = arena_alloc(MAX_AUDIT_BLKS * MAX_AUDIT_SLOTS * sizeof(i64)) as *i64
-    g_ma_inst_aid  = arena_alloc(65536 * sizeof(i64)) as *i64
-    g_ma_vreg_aid  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ma_vreg_loc  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ma_cmp_v     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ma_cmp_eq    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ma_is_zero   = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
+    g_ma_blk_cap   = 256
+    g_ma_lbl_cap   = 1024
+    g_ma_in_st_cap = 16384
+    g_ma_in_sl_cap = 65536
+    g_ma_inst_cap  = 4096
+    g_ma_vreg_cap  = 8192
+    g_ma_aid_cap   = 64
+    g_ma_slot_cap  = 256
+
+    g_ma_blk_start = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_blk_end   = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_succ0     = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_succ1     = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_reached   = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_lbl_blk   = mmap_alloc_buf(g_ma_lbl_cap, sizeof(i64)) as *i64
+    g_ma_in_st     = mmap_alloc_buf(g_ma_in_st_cap, sizeof(i64)) as *i64
+    g_ma_in_said   = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_sloc   = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_inst_aid  = mmap_alloc_buf(g_ma_inst_cap, sizeof(i64)) as *i64
+    g_ma_vreg_aid  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_loc  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_v     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_eq    = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_is_zero   = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+
+    g_ma_aid_alloc_line   = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_free_line    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_cur_st           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_alt_st           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+
+    g_ma_cur_said = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_sloc = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+}
+
+fn ma_ensure_blk_cap(need: i64) {
+    if need <= g_ma_blk_cap { return }
+    let old = g_ma_blk_cap
+    var nc = old
+    g_ma_blk_start = mmap_grow_buf(g_ma_blk_start as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_blk_end   = mmap_grow_buf(g_ma_blk_end as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_succ0     = mmap_grow_buf(g_ma_succ0 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_succ1     = mmap_grow_buf(g_ma_succ1 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_reached   = mmap_grow_buf(g_ma_reached as *u8, old, sizeof(i64), need, &g_ma_blk_cap) as *i64
+}
+
+fn ma_ensure_lbl_cap(need: i64) {
+    if need <= g_ma_lbl_cap { return }
+    g_ma_lbl_blk = mmap_grow_buf(g_ma_lbl_blk as *u8, g_ma_lbl_cap, sizeof(i64), need, &g_ma_lbl_cap) as *i64
+}
+
+fn ma_ensure_inst_cap(need: i64) {
+    if need <= g_ma_inst_cap { return }
+    g_ma_inst_aid = mmap_grow_buf(g_ma_inst_aid as *u8, g_ma_inst_cap, sizeof(i64), need, &g_ma_inst_cap) as *i64
+}
+
+fn ma_ensure_vreg_cap(need: i64) {
+    if need <= g_ma_vreg_cap { return }
+    let old = g_ma_vreg_cap
+    var nc = old
+    g_ma_vreg_aid = mmap_grow_buf(g_ma_vreg_aid as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_loc = mmap_grow_buf(g_ma_vreg_loc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_v    = mmap_grow_buf(g_ma_cmp_v as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_eq   = mmap_grow_buf(g_ma_cmp_eq as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_is_zero  = mmap_grow_buf(g_ma_is_zero as *u8, old, sizeof(i64), need, &g_ma_vreg_cap) as *i64
+}
+
+fn ma_ensure_aid_cap(need: i64) {
+    if need <= g_ma_aid_cap { return }
+    let old = g_ma_aid_cap
+    var nc = old
+    g_ma_aid_alloc_line   = mmap_grow_buf(g_ma_aid_alloc_line as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_free_line    = mmap_grow_buf(g_ma_aid_free_line as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_st           = mmap_grow_buf(g_ma_cur_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_st           = mmap_grow_buf(g_ma_alt_st as *u8, old, sizeof(i64), need, &g_ma_aid_cap) as *i64
+}
+
+fn ma_ensure_slot_cap(need: i64) {
+    if need <= g_ma_slot_cap { return }
+    let old = g_ma_slot_cap
+    var nc = old
+    g_ma_cur_said = mmap_grow_buf(g_ma_cur_said as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_sloc = mmap_grow_buf(g_ma_cur_sloc as *u8, old, sizeof(i64), need, &g_ma_slot_cap) as *i64
+}
+
+fn ma_ensure_in_st_cap(need: i64) {
+    if need <= g_ma_in_st_cap { return }
+    g_ma_in_st = mmap_grow_buf(g_ma_in_st as *u8, g_ma_in_st_cap, sizeof(i64), need, &g_ma_in_st_cap) as *i64
+}
+
+fn ma_ensure_in_sl_cap(need: i64) {
+    if need <= g_ma_in_sl_cap { return }
+    let old = g_ma_in_sl_cap
+    var nc = old
+    g_ma_in_said = mmap_grow_buf(g_ma_in_said as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_sloc = mmap_grow_buf(g_ma_in_sloc as *u8, old, sizeof(i64), need, &g_ma_in_sl_cap) as *i64
 }
 
 fn audit_diag(fi: i64, is_err: bool, line: i64, msg: *u8, ref_line: i64) {
@@ -121,7 +217,7 @@ fn audit_merge_edge(dst_blk: i64, aid_cnt: i64, scnt: i64, cur_st: *i64, cur_sai
         g_ma_reached[dst_blk] = 1
         changed = 1
     }
-    let st_base = dst_blk * MAX_AUDIT_AIDS
+    let st_base = dst_blk * aid_cnt
     var a: i64 = 0
     while a < aid_cnt {
         let old_s = g_ma_in_st[st_base + a]
@@ -133,7 +229,7 @@ fn audit_merge_edge(dst_blk: i64, aid_cnt: i64, scnt: i64, cur_st: *i64, cur_sai
         }
         a += 1
     }
-    let sl_base = dst_blk * MAX_AUDIT_SLOTS
+    let sl_base = dst_blk * scnt
     var s: i64 = 0
     while s < scnt {
         let old_a = g_ma_in_said[sl_base + s]
@@ -162,18 +258,17 @@ fn audit_merge_edge(dst_blk: i64, aid_cnt: i64, scnt: i64, cur_st: *i64, cur_sai
 fn audit_fn(fi: i64) {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
-    if cnt <= 0 || cnt >= 65536 { return }
+    if cnt <= 0 { return }
     let vc    = g_funcs[fi].vreg_count
     let lcnt  = g_funcs[fi].label_count
     let sstart = g_funcs[fi].slot_start
-    var scnt  = g_funcs[fi].slot_count
-    if scnt > MAX_AUDIT_SLOTS { scnt = MAX_AUDIT_SLOTS }
+    let scnt  = g_funcs[fi].slot_count
     let ret_is_ptr = type_is_ptr(g_funcs[fi].ret_tid)
+
+    ma_ensure_inst_cap(cnt)
 
     // Quick pre-scan: assign deterministic alloc_ids & skip functions with nothing to audit
     var aid_cnt: i64 = 0
-    var aid_alloc_line: [64]i64
-    var aid_free_line: [64]i64
     var has_any_role: bool = false
 
     var i: i64 = 0
@@ -185,10 +280,11 @@ fn audit_fn(fi: i64) {
             let role = audit_call_role(inst, &arg_i)
             if role != AllocRole.None {
                 has_any_role = true
-                if (role == AllocRole.Alloc || role == AllocRole.Realloc) && aid_cnt < MAX_AUDIT_AIDS {
+                if role == AllocRole.Alloc || role == AllocRole.Realloc {
+                    ma_ensure_aid_cap(aid_cnt + 1)
                     g_ma_inst_aid[i] = aid_cnt
-                    aid_alloc_line[aid_cnt] = inst.line
-                    aid_free_line[aid_cnt] = 0
+                    g_ma_aid_alloc_line[aid_cnt] = inst.line
+                    g_ma_aid_free_line[aid_cnt] = 0
                     aid_cnt += 1
                 }
             }
@@ -198,6 +294,10 @@ fn audit_fn(fi: i64) {
     if !has_any_role && !ret_is_ptr {
         return
     }
+
+    ma_ensure_lbl_cap(lcnt)
+    ma_ensure_vreg_cap(vc)
+    ma_ensure_slot_cap(scnt)
 
     // Build basic blocks
     var l: i64 = 0
@@ -212,7 +312,7 @@ fn audit_fn(fi: i64) {
                 g_ma_blk_end[blk_cnt - 1] = i
                 in_blk = false
             }
-            if blk_cnt >= MAX_AUDIT_BLKS { return }
+            ma_ensure_blk_cap(blk_cnt + 1)
             g_ma_blk_start[blk_cnt] = i
             g_ma_lbl_blk[g_ir[start + i].dst] = blk_cnt
             blk_cnt += 1
@@ -221,7 +321,7 @@ fn audit_fn(fi: i64) {
             continue
         }
         if !in_blk {
-            if blk_cnt >= MAX_AUDIT_BLKS { return }
+            ma_ensure_blk_cap(blk_cnt + 1)
             g_ma_blk_start[blk_cnt] = i
             blk_cnt += 1
             in_blk = true
@@ -256,15 +356,17 @@ fn audit_fn(fi: i64) {
     }
 
     // Initialize block entry states
+    if aid_cnt > 0 { ma_ensure_in_st_cap(blk_cnt * aid_cnt) }
+    if scnt > 0 { ma_ensure_in_sl_cap(blk_cnt * scnt) }
     b = 0
     while b < blk_cnt {
         g_ma_reached[b] = 0
         var a: i64 = 0
-        while a < aid_cnt { g_ma_in_st[b * MAX_AUDIT_AIDS + a] = MA_NONE; a += 1 }
+        while a < aid_cnt { g_ma_in_st[b * aid_cnt + a] = MA_NONE; a += 1 }
         var s: i64 = 0
         while s < scnt {
-            g_ma_in_said[b * MAX_AUDIT_SLOTS + s] = -1
-            g_ma_in_sloc[b * MAX_AUDIT_SLOTS + s] = 0
+            g_ma_in_said[b * scnt + s] = -1
+            g_ma_in_sloc[b * scnt + s] = 0
             s += 1
         }
         b += 1
@@ -274,11 +376,6 @@ fn audit_fn(fi: i64) {
     while a0 < aid_cnt { g_ma_in_st[a0] = MA_OTHER; a0 += 1 }
 
     // Fixed-point CFG dataflow + final diagnostic pass (phase 0 = solve, phase 1 = emit diagnostics)
-    var cur_st: [64]i64
-    var cur_said: [256]i64
-    var cur_sloc: [256]i64
-    var alt_st: [64]i64
-
     var phase: i64 = 0
     while phase < 2 {
         var max_it: i64 = 8
@@ -301,11 +398,11 @@ fn audit_fn(fi: i64) {
             while b < blk_cnt {
                 if g_ma_reached[b] == 0 { b += 1; continue }
                 var a: i64 = 0
-                while a < aid_cnt { cur_st[a] = g_ma_in_st[b * MAX_AUDIT_AIDS + a]; a += 1 }
+                while a < aid_cnt { g_ma_cur_st[a] = g_ma_in_st[b * aid_cnt + a]; a += 1 }
                 var s: i64 = 0
                 while s < scnt {
-                    cur_said[s] = g_ma_in_said[b * MAX_AUDIT_SLOTS + s]
-                    cur_sloc[s] = g_ma_in_sloc[b * MAX_AUDIT_SLOTS + s]
+                    g_ma_cur_said[s] = g_ma_in_said[b * scnt + s]
+                    g_ma_cur_sloc[s] = g_ma_in_sloc[b * scnt + s]
                     s += 1
                 }
 
@@ -331,20 +428,20 @@ fn audit_fn(fi: i64) {
                         if inst.imm >= 0 && inst.imm < scnt {
                             let stid = g_all_slots[sstart + inst.imm].type_id
                             if type_is_ptr(stid) {
-                                let oa = cur_said[inst.imm]
-                                if oa >= 0 && oa < aid_cnt { cur_st[oa] = MA_OTHER }
-                                cur_said[inst.imm] = -1
+                                let oa = g_ma_cur_said[inst.imm]
+                                if oa >= 0 && oa < aid_cnt { g_ma_cur_st[oa] = MA_OTHER }
+                                g_ma_cur_said[inst.imm] = -1
                             }
                         }
                     } else if op == IROp.SlotLoad {
                         if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
-                            g_ma_vreg_aid[inst.dst] = cur_said[inst.imm]
-                            g_ma_vreg_loc[inst.dst] = cur_sloc[inst.imm]
+                            g_ma_vreg_aid[inst.dst] = g_ma_cur_said[inst.imm]
+                            g_ma_vreg_loc[inst.dst] = g_ma_cur_sloc[inst.imm]
                         }
                     } else if op == IROp.SlotStore {
                         if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
-                            cur_said[inst.imm] = g_ma_vreg_aid[inst.a]
-                            cur_sloc[inst.imm] = g_ma_vreg_loc[inst.a]
+                            g_ma_cur_said[inst.imm] = g_ma_vreg_aid[inst.a]
+                            g_ma_cur_sloc[inst.imm] = g_ma_vreg_loc[inst.a]
                         }
                     } else if op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub {
                         if inst.dst >= 0 && inst.a >= 0 {
@@ -366,11 +463,11 @@ fn audit_fn(fi: i64) {
                         if phase == 1 && inst.a >= 0 {
                             let aid = g_ma_vreg_aid[inst.a]
                             if aid >= 0 && aid < aid_cnt {
-                                let st = cur_st[aid]
+                                let st = g_ma_cur_st[aid]
                                 if st == MA_FREED {
-                                    audit_diag(fi, true, inst.line, "definite use-after-free on pointer read", aid_free_line[aid])
+                                    audit_diag(fi, true, inst.line, "definite use-after-free on pointer read", g_ma_aid_free_line[aid])
                                 } else if (st & MA_FREED) != 0 {
-                                    audit_diag(fi, false, inst.line, "potential use-after-free on pointer read", aid_free_line[aid])
+                                    audit_diag(fi, false, inst.line, "potential use-after-free on pointer read", g_ma_aid_free_line[aid])
                                 }
                             }
                         }
@@ -379,11 +476,11 @@ fn audit_fn(fi: i64) {
                         if phase == 1 && inst.a >= 0 {
                             let aid = g_ma_vreg_aid[inst.a]
                             if aid >= 0 && aid < aid_cnt {
-                                let st = cur_st[aid]
+                                let st = g_ma_cur_st[aid]
                                 if st == MA_FREED {
-                                    audit_diag(fi, true, inst.line, "definite use-after-free on pointer write", aid_free_line[aid])
+                                    audit_diag(fi, true, inst.line, "definite use-after-free on pointer write", g_ma_aid_free_line[aid])
                                 } else if (st & MA_FREED) != 0 {
-                                    audit_diag(fi, false, inst.line, "potential use-after-free on pointer write", aid_free_line[aid])
+                                    audit_diag(fi, false, inst.line, "potential use-after-free on pointer write", g_ma_aid_free_line[aid])
                                 }
                             }
                         }
@@ -393,29 +490,29 @@ fn audit_fn(fi: i64) {
                         if val_v >= 0 {
                             let vaid = g_ma_vreg_aid[val_v]
                             if vaid >= 0 && vaid < aid_cnt {
-                                cur_st[vaid] = MA_OTHER
+                                g_ma_cur_st[vaid] = MA_OTHER
                             }
                         }
                     } else if op == IROp.Memcpy || op == IROp.Memzero {
                         if phase == 1 && inst.a >= 0 {
                             let aid = g_ma_vreg_aid[inst.a]
                             if aid >= 0 && aid < aid_cnt {
-                                let st = cur_st[aid]
+                                let st = g_ma_cur_st[aid]
                                 if st == MA_FREED {
-                                    audit_diag(fi, true, inst.line, "definite use-after-free in memory copy/zero", aid_free_line[aid])
+                                    audit_diag(fi, true, inst.line, "definite use-after-free in memory copy/zero", g_ma_aid_free_line[aid])
                                 } else if (st & MA_FREED) != 0 {
-                                    audit_diag(fi, false, inst.line, "potential use-after-free in memory copy/zero", aid_free_line[aid])
+                                    audit_diag(fi, false, inst.line, "potential use-after-free in memory copy/zero", g_ma_aid_free_line[aid])
                                 }
                             }
                         }
                         if phase == 1 && op == IROp.Memcpy && inst.b >= 0 {
                             let aid = g_ma_vreg_aid[inst.b]
                             if aid >= 0 && aid < aid_cnt {
-                                let st = cur_st[aid]
+                                let st = g_ma_cur_st[aid]
                                 if st == MA_FREED {
-                                    audit_diag(fi, true, inst.line, "definite use-after-free in memory copy source", aid_free_line[aid])
+                                    audit_diag(fi, true, inst.line, "definite use-after-free in memory copy source", g_ma_aid_free_line[aid])
                                 } else if (st & MA_FREED) != 0 {
-                                    audit_diag(fi, false, inst.line, "potential use-after-free in memory copy source", aid_free_line[aid])
+                                    audit_diag(fi, false, inst.line, "potential use-after-free in memory copy source", g_ma_aid_free_line[aid])
                                 }
                             }
                         }
@@ -433,33 +530,33 @@ fn audit_fn(fi: i64) {
                             if av >= 0 {
                                 let aid = g_ma_vreg_aid[av]
                                 if aid >= 0 && aid < aid_cnt {
-                                    let st = cur_st[aid]
+                                    let st = g_ma_cur_st[aid]
                                     if (role == AllocRole.Free || role == AllocRole.Realloc) && ai == role_arg {
                                         if phase == 1 {
                                             if st == MA_FREED {
-                                                audit_diag(fi, true, inst.line, "definite double-free of allocation", aid_free_line[aid])
+                                                audit_diag(fi, true, inst.line, "definite double-free of allocation", g_ma_aid_free_line[aid])
                                             } else if (st & MA_FREED) != 0 {
-                                                audit_diag(fi, false, inst.line, "potential double-free on some control-flow path", aid_free_line[aid])
+                                                audit_diag(fi, false, inst.line, "potential double-free on some control-flow path", g_ma_aid_free_line[aid])
                                             }
                                         }
-                                        cur_st[aid] = MA_FREED
-                                        if aid_free_line[aid] == 0 { aid_free_line[aid] = inst.line }
+                                        g_ma_cur_st[aid] = MA_FREED
+                                        if g_ma_aid_free_line[aid] == 0 { g_ma_aid_free_line[aid] = inst.line }
                                     } else if role == AllocRole.Consume && ai == role_arg {
                                         if phase == 1 {
                                             if st == MA_FREED {
-                                                audit_diag(fi, true, inst.line, "definite use-after-free passing freed pointer to @consume", aid_free_line[aid])
+                                                audit_diag(fi, true, inst.line, "definite use-after-free passing freed pointer to @consume", g_ma_aid_free_line[aid])
                                             } else if (st & MA_FREED) != 0 {
-                                                audit_diag(fi, false, inst.line, "potential use-after-free passing pointer to @consume", aid_free_line[aid])
+                                                audit_diag(fi, false, inst.line, "potential use-after-free passing pointer to @consume", g_ma_aid_free_line[aid])
                                             }
                                         }
-                                        cur_st[aid] = MA_OTHER // explicit @consume transfers ownership
+                                        g_ma_cur_st[aid] = MA_OTHER // explicit @consume transfers ownership
                                     } else {
                                         // Unannotated call: non-consuming read/use (DO NOT transfer ownership)
                                         if phase == 1 {
                                             if st == MA_FREED {
-                                                audit_diag(fi, true, inst.line, "definite use-after-free passing freed pointer to function", aid_free_line[aid])
+                                                audit_diag(fi, true, inst.line, "definite use-after-free passing freed pointer to function", g_ma_aid_free_line[aid])
                                             } else if (st & MA_FREED) != 0 {
-                                                audit_diag(fi, false, inst.line, "potential use-after-free passing pointer to function", aid_free_line[aid])
+                                                audit_diag(fi, false, inst.line, "potential use-after-free passing pointer to function", g_ma_aid_free_line[aid])
                                             }
                                         }
                                     }
@@ -471,7 +568,7 @@ fn audit_fn(fi: i64) {
                         // If @alloc or @realloc, bind returned vreg to this site's aid as MA_ALIVE
                         let new_aid = g_ma_inst_aid[k]
                         if new_aid >= 0 && inst.dst >= 0 {
-                            cur_st[new_aid] = MA_ALIVE
+                            g_ma_cur_st[new_aid] = MA_ALIVE
                             g_ma_vreg_aid[inst.dst] = new_aid
                             g_ma_vreg_loc[inst.dst] = 0
                         }
@@ -485,24 +582,24 @@ fn audit_fn(fi: i64) {
                             let raid = g_ma_vreg_aid[inst.a]
                             if raid >= 0 && raid < aid_cnt {
                                 if phase == 1 {
-                                    if cur_st[raid] == MA_FREED {
-                                        audit_diag(fi, true, inst.line, "returning already-freed pointer", aid_free_line[raid])
-                                    } else if (cur_st[raid] & MA_FREED) != 0 {
-                                        audit_diag(fi, false, inst.line, "potentially returning freed pointer", aid_free_line[raid])
+                                    if g_ma_cur_st[raid] == MA_FREED {
+                                        audit_diag(fi, true, inst.line, "returning already-freed pointer", g_ma_aid_free_line[raid])
+                                    } else if (g_ma_cur_st[raid] & MA_FREED) != 0 {
+                                        audit_diag(fi, false, inst.line, "potentially returning freed pointer", g_ma_aid_free_line[raid])
                                     }
                                 }
-                                cur_st[raid] = MA_OTHER
+                                g_ma_cur_st[raid] = MA_OTHER
                             }
                         }
                         // 3. Check for definite or potential memory leaks across all tracked allocations
                         if phase == 1 {
                             var la: i64 = 0
                             while la < aid_cnt {
-                                let lst = cur_st[la]
+                                let lst = g_ma_cur_st[la]
                                 if lst == MA_ALIVE {
-                                    audit_diag(fi, true, inst.line, "definite memory leak before return", aid_alloc_line[la])
+                                    audit_diag(fi, true, inst.line, "definite memory leak before return", g_ma_aid_alloc_line[la])
                                 } else if (lst & MA_ALIVE) != 0 {
-                                    audit_diag(fi, false, inst.line, "potential memory leak on some control-flow path", aid_alloc_line[la])
+                                    audit_diag(fi, false, inst.line, "potential memory leak on some control-flow path", g_ma_aid_alloc_line[la])
                                 }
                                 la += 1
                             }
@@ -531,22 +628,22 @@ fn audit_fn(fi: i64) {
 
                         if null_aid >= 0 && null_aid < aid_cnt {
                             var a2: i64 = 0
-                            while a2 < aid_cnt { alt_st[a2] = cur_st[a2]; a2 += 1 }
-                            alt_st[null_aid] = MA_OTHER
+                            while a2 < aid_cnt { g_ma_alt_st[a2] = g_ma_cur_st[a2]; a2 += 1 }
+                            g_ma_alt_st[null_aid] = MA_OTHER
                             if null_on_taken {
-                                any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, &alt_st[0], &cur_said[0], &cur_sloc[0])
-                                any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
+                                any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, g_ma_alt_st, g_ma_cur_said, g_ma_cur_sloc)
+                                any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
                             } else {
-                                any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
-                                any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, &alt_st[0], &cur_said[0], &cur_sloc[0])
+                                any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
+                                any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, g_ma_alt_st, g_ma_cur_said, g_ma_cur_sloc)
                             }
                         } else {
-                            any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
-                            any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
+                            any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
+                            any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
                         }
                     } else {
-                        any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
-                        any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, &cur_st[0], &cur_said[0], &cur_sloc[0])
+                        any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
+                        any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
                     }
                 }
                 b += 1

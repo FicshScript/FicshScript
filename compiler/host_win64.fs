@@ -59,6 +59,14 @@ extern "kernel32.dll" fn __ficsh_host_valloc(
 ) -> *u8
 
 @abi("win64")
+@link_name("VirtualFree")
+extern "kernel32.dll" fn __ficsh_host_vfree(
+    lpAddress: *void,
+    dwSize: u64,
+    dwFreeType: u32
+) -> i32
+
+@abi("win64")
 @link_name("ExitProcess")
 extern "kernel32.dll" fn __ficsh_host_exit(uExitCode: u32)
 
@@ -88,8 +96,8 @@ fn host_default_os() -> i64 {
 
 fn host_init_args(argc_in: i64, argv_in: **u8) {
     let cmd = __ficsh_host_cmdline()
-    let max_args: i64 = 512
-    let arr = arena_alloc(max_args * sizeof(*u8)) as **u8
+    var cap: i64 = 512
+    var arr = arena_alloc(cap * sizeof(*u8)) as **u8
     var cnt: i64 = 0
     if cmd == null {
         g_argc = 0
@@ -98,11 +106,18 @@ fn host_init_args(argc_in: i64, argv_in: **u8) {
     }
     let clen = cstr_len(cmd)
     var pos: i64 = 0
-    while pos < clen && cnt < max_args {
+    while pos < clen {
         while pos < clen && (cmd[pos] == (' ' as u8) || cmd[pos] == ('\t' as u8)) {
             pos += 1
         }
         if pos >= clen { break }
+        if cnt >= cap {
+            let ncap = cap * 2
+            let narr = arena_alloc(ncap * sizeof(*u8)) as **u8
+            mem_copy(narr as *u8, arr as *u8, cnt * sizeof(*u8))
+            arr = narr
+            cap = ncap
+        }
         let arg_buf = arena_alloc((clen - pos) + 1)
         var out_len: i64 = 0
         var in_quote: i64 = 0
@@ -191,6 +206,13 @@ fn sys_mmap(len: i64) -> *u8 {
         sys_exit(1)
     }
     return p
+}
+
+fn sys_munmap(ptr: *u8, len: i64) {
+    if ptr != null && len > 0 {
+        // MEM_RELEASE = 0x8000 (dwSize must be 0)
+        __ficsh_host_vfree(ptr as *void, 0 as u64, 0x8000 as u32)
+    }
 }
 
 fn sys_exit(code: i64) {

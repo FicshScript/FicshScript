@@ -20,26 +20,72 @@ var g_cur_fn_idx: i64 = 0
 var g_cur_slot_base: i64 = 0
 var g_cur_slot_cnt: i64 = 0
 
-// Lexical scope tracking (for locals + defer statements)
-const MAX_SCOPE_DEPTH = 64
-const MAX_DEFERS = 256
-var g_scope_slot_mark: [64]i64 = 0
-var g_scope_defer_mark: [64]i64 = 0
+// Growable lexical scope, defer, loop, and reachability scratch buffers
+var g_scope_slot_mark: *i64 = 0
+var g_scope_defer_mark: *i64 = 0
+var g_scope_cap: i64 = 0
 var g_scope_depth: i64 = 0
 
-var g_defer_tok_pos: [256]i64 = 0
+var g_defer_tok_pos: *i64 = 0
+var g_defer_cap: i64 = 0
 var g_defer_cnt: i64 = 0
 
 // Loop break/continue target stacks
-var g_loop_cont_lbl: [64]i64 = 0
-var g_loop_brk_lbl: [64]i64 = 0
-var g_loop_defer_mark: [64]i64 = 0
+var g_loop_cont_lbl: *i64 = 0
+var g_loop_brk_lbl: *i64 = 0
+var g_loop_defer_mark: *i64 = 0
+var g_loop_cap: i64 = 0
 var g_loop_depth: i64 = 0
+
+var g_fe_lbl_reach: *u8 = 0
+var g_fe_lbl_cap: i64 = 0
+
+fn frontend_expr_init() {
+    g_scope_cap = 128
+    g_scope_slot_mark  = mmap_alloc_buf(g_scope_cap, sizeof(i64)) as *i64
+    g_scope_defer_mark = mmap_alloc_buf(g_scope_cap, sizeof(i64)) as *i64
+    g_scope_depth = 0
+
+    g_defer_cap = 256
+    g_defer_tok_pos = mmap_alloc_buf(g_defer_cap, sizeof(i64)) as *i64
+    g_defer_cnt = 0
+
+    g_loop_cap = 128
+    g_loop_cont_lbl   = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_brk_lbl    = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_defer_mark = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_depth = 0
+
+    g_fe_lbl_cap = 1024
+    g_fe_lbl_reach = mmap_alloc_buf(g_fe_lbl_cap, sizeof(u8))
+}
+
+fn defer_push(pos: i64) {
+    if g_defer_cnt >= g_defer_cap {
+        g_defer_tok_pos = mmap_grow_buf(g_defer_tok_pos as *u8, g_defer_cap, sizeof(i64), g_defer_cnt + 1, &g_defer_cap) as *i64
+    }
+    g_defer_tok_pos[g_defer_cnt] = pos
+    g_defer_cnt += 1
+}
+
+fn loop_push(cont_lbl: i64, brk_lbl: i64, dmark: i64) {
+    if g_loop_depth >= g_loop_cap {
+        let old_cap = g_loop_cap
+        var ncap = old_cap
+        g_loop_cont_lbl   = mmap_grow_buf(g_loop_cont_lbl as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &ncap) as *i64
+        g_loop_brk_lbl    = mmap_grow_buf(g_loop_brk_lbl as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &ncap) as *i64
+        g_loop_defer_mark = mmap_grow_buf(g_loop_defer_mark as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &g_loop_cap) as *i64
+    }
+    g_loop_cont_lbl[g_loop_depth] = cont_lbl
+    g_loop_brk_lbl[g_loop_depth] = brk_lbl
+    g_loop_defer_mark[g_loop_depth] = dmark
+    g_loop_depth += 1
+}
 
 fn fn_add_slot(nhash: u64, tid: i64, is_param: i64, param_idx: i64) -> i64 {
     let idx = g_cur_slot_cnt
     let gidx = g_cur_slot_base + idx
-    if gidx >= MAX_ALL_SLOTS { tok_die("local variable slot table overflow") }
+    all_slots_ensure_cap(gidx + 1)
     g_cur_slot_cnt += 1
     g_all_slot_cnt = g_cur_slot_base + g_cur_slot_cnt
     g_all_slots[gidx].name_hash = nhash
@@ -66,6 +112,12 @@ fn fn_find_slot(nhash: u64) -> i64 {
 }
 
 fn scope_push() {
+    if g_scope_depth >= g_scope_cap {
+        let old_cap = g_scope_cap
+        var ncap = old_cap
+        g_scope_slot_mark  = mmap_grow_buf(g_scope_slot_mark as *u8, old_cap, sizeof(i64), g_scope_depth + 1, &ncap) as *i64
+        g_scope_defer_mark = mmap_grow_buf(g_scope_defer_mark as *u8, old_cap, sizeof(i64), g_scope_depth + 1, &g_scope_cap) as *i64
+    }
     g_scope_slot_mark[g_scope_depth] = g_cur_slot_cnt
     g_scope_defer_mark[g_scope_depth] = g_defer_cnt
     g_scope_depth += 1
@@ -1737,9 +1789,7 @@ fn lower_primary(out: *ExprVal) {
                         let ps2 = g_fnptr_param_cnt
                         var pi2: i64 = 0
                         while pi2 < g_funcs[fni2].param_cnt {
-                            if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
-                            g_fnptr_params[g_fnptr_param_cnt] = g_fn_params[g_funcs[fni2].param_start + pi2].type_id
-                            g_fnptr_param_cnt += 1
+                            fnptr_param_push(g_fn_params[g_funcs[fni2].param_start + pi2].type_id)
                             pi2 += 1
                         }
                         let ftid2 = type_make_fnptr(g_funcs[fni2].ret_tid, ps2, g_funcs[fni2].param_cnt)
@@ -1819,9 +1869,7 @@ fn lower_primary(out: *ExprVal) {
             let ps = g_fnptr_param_cnt
             var pi: i64 = 0
             while pi < g_funcs[fni].param_cnt {
-                if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
-                g_fnptr_params[g_fnptr_param_cnt] = g_fn_params[g_funcs[fni].param_start + pi].type_id
-                g_fnptr_param_cnt += 1
+                fnptr_param_push(g_fn_params[g_funcs[fni].param_start + pi].type_id)
                 pi += 1
             }
             let ftid = type_make_fnptr(g_funcs[fni].ret_tid, ps, g_funcs[fni].param_cnt)
@@ -2031,9 +2079,7 @@ fn lower_stmt() {
 
     if k == TokKind.KwDefer {
         tok_adv()
-        if g_defer_cnt >= MAX_DEFERS { tok_die("too many deferred statements") }
-        g_defer_tok_pos[g_defer_cnt] = g_tok_pos
-        g_defer_cnt += 1
+        defer_push(g_tok_pos)
         // Skip the deferred statement for now (will be lowered in LIFO at scope/return exit)
         if tok_kind() == TokKind.LBrace {
             skip_balanced_braces()
@@ -2193,10 +2239,7 @@ fn lower_stmt() {
         tok_adv()
         let lbl_head = ir_new_label()
         let lbl_end = ir_new_label()
-        g_loop_cont_lbl[g_loop_depth] = lbl_head
-        g_loop_brk_lbl[g_loop_depth] = lbl_end
-        g_loop_defer_mark[g_loop_depth] = g_defer_cnt
-        g_loop_depth += 1
+        loop_push(lbl_head, lbl_end, g_defer_cnt)
 
         ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
         var cond: ExprVal
@@ -2232,10 +2275,7 @@ fn lower_stmt() {
         let lbl_head = ir_new_label()
         let lbl_step = ir_new_label()
         let lbl_end  = ir_new_label()
-        g_loop_cont_lbl[g_loop_depth] = lbl_step
-        g_loop_brk_lbl[g_loop_depth] = lbl_end
-        g_loop_defer_mark[g_loop_depth] = g_defer_cnt
-        g_loop_depth += 1
+        loop_push(lbl_step, lbl_end, g_defer_cnt)
 
         ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
         let iv = ir_new_vreg(TID_I64)
@@ -2426,10 +2466,12 @@ fn lower_fn_body(fi: i64) {
             if g_ir_cnt == ir_start {
                 tok_die("non-void function is missing a return statement")
             }
-            var lbl_r: [1024]u8
+            if g_cur_label_cnt > g_fe_lbl_cap {
+                g_fe_lbl_reach = mmap_grow_buf(g_fe_lbl_reach, g_fe_lbl_cap, sizeof(u8), g_cur_label_cnt, &g_fe_lbl_cap)
+            }
             var li: i64 = 0
-            while li < g_cur_label_cnt && li < 1024 {
-                lbl_r[li] = 0 as u8
+            while li < g_cur_label_cnt {
+                g_fe_lbl_reach[li] = 0 as u8
                 li += 1
             }
             var changed: i64 = 1
@@ -2442,21 +2484,21 @@ fn lower_fn_body(fi: i64) {
                     let op = g_ir[k].op
                     if op == IROp.Label {
                         let lid = g_ir[k].dst
-                        if lid >= 0 && lid < 1024 && lbl_r[lid] != 0 { reach = 1 }
+                        if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] != 0 { reach = 1 }
                     } else if reach != 0 {
                         if op == IROp.Ret {
                             reach = 0
                         } else if op == IROp.Jmp {
                             let lid = g_ir[k].imm
-                            if lid >= 0 && lid < 1024 && lbl_r[lid] == 0 {
-                                lbl_r[lid] = 1 as u8
+                            if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] == 0 {
+                                g_fe_lbl_reach[lid] = 1 as u8
                                 changed = 1
                             }
                             reach = 0
                         } else if op == IROp.BrZ || op == IROp.BrNZ {
                             let lid = g_ir[k].imm
-                            if lid >= 0 && lid < 1024 && lbl_r[lid] == 0 {
-                                lbl_r[lid] = 1 as u8
+                            if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] == 0 {
+                                g_fe_lbl_reach[lid] = 1 as u8
                                 changed = 1
                             }
                         }
@@ -2539,6 +2581,7 @@ fn lower_program() {
             parse_type()
         }
         lower_fn_body(fi)
+        ir_reclaim_old()
     }
 
     // Drain generic function instantiation queue (supports generics calling generics)
@@ -2551,18 +2594,16 @@ fn lower_program() {
                 g_gen_insts[gi].lowered = 1
                 progress = true
                 let fi = g_gen_insts[gi].result_id
-                let tmpl = &g_gen_tmpls[g_gen_insts[gi].tmpl_idx]
+                let tmpl_idx = g_gen_insts[gi].tmpl_idx
 
                 let saved_tbind = g_tbind_cnt
                 var ai: i64 = 0
                 while ai < g_gen_insts[gi].arg_cnt {
-                    g_tbind_hash[g_tbind_cnt] = tmpl.tparam_hash[ai]
-                    g_tbind_tid[g_tbind_cnt] = g_gen_insts[gi].arg_tids[ai]
-                    g_tbind_cnt += 1
+                    tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[ai], g_gen_insts[gi].arg_tids[ai])
                     ai += 1
                 }
 
-                g_tok_pos = tmpl.tok_pos
+                g_tok_pos = g_gen_tmpls[tmpl_idx].tok_pos
                 skip_balanced_brackets()
                 skip_balanced_parens()
                 if tok_kind() == TokKind.Arrow {
@@ -2570,6 +2611,7 @@ fn lower_program() {
                     parse_type()
                 }
                 lower_fn_body(fi)
+                ir_reclaim_old()
                 g_tbind_cnt = saved_tbind
             }
             gi += 1

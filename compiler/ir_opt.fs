@@ -25,25 +25,60 @@ var g_mc_cur_nn: *i64 = 0
 var g_mc_base: *i64 = 0
 var g_mc_off: *i64 = 0
 var g_lp_def: *i64 = 0
+var g_opt_vreg_cap: i64 = 0
 var g_lp_hoist: *i64 = 0
+var g_lp_hoist_cap: i64 = 0
 var g_lp_done: *i64 = 0
+var g_opt_lbl_cap: i64 = 0
 
 fn ir_opt_init() {
-    g_opt_def_cnt  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_opt_use_cnt  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_opt_def_idx  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_opt_is_const = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_opt_cval     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_opt_copy_of  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_cse_ver      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_mc_static    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_mc_entry_nn  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_mc_cur_nn    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_mc_base      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_mc_off       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_lp_def       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_lp_hoist     = arena_alloc(65536 * sizeof(i64)) as *i64
-    g_lp_done      = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
+    g_opt_vreg_cap = 8192
+    g_lp_hoist_cap = 4096
+    g_opt_lbl_cap  = 4096
+    g_opt_def_cnt  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_opt_use_cnt  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_opt_def_idx  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_opt_is_const = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_opt_cval     = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_opt_copy_of  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_cse_ver      = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_mc_static    = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_mc_entry_nn  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_mc_cur_nn    = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_mc_base      = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_mc_off       = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_lp_def       = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
+    g_lp_hoist     = mmap_alloc_buf(g_lp_hoist_cap, sizeof(i64)) as *i64
+    g_lp_done      = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
+}
+
+fn opt_ensure_vreg_cap(need: i64) {
+    if need <= g_opt_vreg_cap { return }
+    let old = g_opt_vreg_cap
+    var nc = old
+    g_opt_def_cnt  = mmap_grow_buf(g_opt_def_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_opt_use_cnt  = mmap_grow_buf(g_opt_use_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_opt_def_idx  = mmap_grow_buf(g_opt_def_idx as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_opt_is_const = mmap_grow_buf(g_opt_is_const as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_opt_cval     = mmap_grow_buf(g_opt_cval as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_opt_copy_of  = mmap_grow_buf(g_opt_copy_of as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_cse_ver      = mmap_grow_buf(g_cse_ver as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_mc_static    = mmap_grow_buf(g_mc_static as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_mc_entry_nn  = mmap_grow_buf(g_mc_entry_nn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_mc_cur_nn    = mmap_grow_buf(g_mc_cur_nn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_mc_base      = mmap_grow_buf(g_mc_base as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_mc_off       = mmap_grow_buf(g_mc_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lp_def       = mmap_grow_buf(g_lp_def as *u8, old, sizeof(i64), need, &g_opt_vreg_cap) as *i64
+}
+
+fn opt_ensure_hoist_cap(need: i64) {
+    if need <= g_lp_hoist_cap { return }
+    g_lp_hoist = mmap_grow_buf(g_lp_hoist as *u8, g_lp_hoist_cap, sizeof(i64), need, &g_lp_hoist_cap) as *i64
+}
+
+fn opt_ensure_lbl_cap(need: i64) {
+    if need <= g_opt_lbl_cap { return }
+    g_lp_done = mmap_grow_buf(g_lp_done as *u8, g_opt_lbl_cap, sizeof(i64), need, &g_opt_lbl_cap) as *i64
 }
 
 fn inst_has_vreg_dst(op: i64) -> bool {
@@ -112,7 +147,7 @@ fn opt_mem2reg_fn(fi: i64) {
     while si < scnt {
         let gidx = sstart + si
         let stid = g_all_slots[gidx].type_id
-        if g_all_slots[gidx].addr_taken == 0 && !type_is_aggregate(stid) && vc < MAX_VREGS - 64 {
+        if g_all_slots[gidx].addr_taken == 0 && !type_is_aggregate(stid) {
             g_all_slots[gidx].home_vreg = vc
             vc += 1
             g_stat_mem2reg += 1
@@ -122,6 +157,7 @@ fn opt_mem2reg_fn(fi: i64) {
         si += 1
     }
     g_funcs[fi].vreg_count = vc
+    opt_ensure_vreg_cap(vc)
 
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
@@ -151,6 +187,7 @@ fn opt_mem2reg_fn(fi: i64) {
 
 fn count_defs_and_uses(fi: i64) {
     let vc = g_funcs[fi].vreg_count
+    opt_ensure_vreg_cap(vc)
     var v: i64 = 0
     while v < vc {
         g_opt_def_cnt[v] = 0
@@ -936,7 +973,9 @@ fn opt_inline_fn(fi: i64) {
             let callee = inst.imm
             let cvc = g_funcs[callee].vreg_count
             let clc = g_funcs[callee].label_count
-            if vc + cvc + 8 < MAX_VREGS && lc + clc + 4 < MAX_FN_LABELS {
+            opt_ensure_vreg_cap(vc + cvc + 8)
+            opt_ensure_lbl_cap(lc + clc + 4)
+            if true {
                 g_stat_inline += 1
                 let vbase = vc
                 vc += cvc
@@ -1483,7 +1522,9 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
-    if cnt <= 4 || cnt > 2500 || vc + 32 >= MAX_VREGS || lc + 4 >= MAX_FN_LABELS { return 0 }
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    opt_ensure_vreg_cap(vc + 32)
+    opt_ensure_lbl_cap(lc + 4)
 
     var best_h: i64 = -1
     var best_br: i64 = -1
@@ -1715,7 +1756,9 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
-    if cnt <= 4 || cnt > 2500 || vc + 16 >= MAX_VREGS { return 0 }
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    opt_ensure_vreg_cap(vc + 16)
+    opt_ensure_hoist_cap(cnt)
 
     count_defs_and_uses(fi)
 
@@ -2066,7 +2109,8 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
-    if cnt <= 0 || vc + 32 >= MAX_VREGS { return 0 }
+    if cnt <= 0 { return 0 }
+    opt_ensure_vreg_cap(vc + 32)
 
     count_defs_and_uses(fi)
 
@@ -2100,8 +2144,8 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
         let op = inst.op
         if (op == IROp.SDiv || op == IROp.SRem || op == IROp.UDiv || op == IROp.URem) &&
            inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 &&
-           g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 &&
-           vc + 16 < MAX_VREGS {
+           g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+            opt_ensure_vreg_cap(vc + 32)
             let d = g_opt_cval[inst.b]
             if (op == IROp.SDiv || op == IROp.SRem) && d >= 2 && (d & (d - 1)) == 0 {
                 // Exact branchless signed power-of-2 division / remainder:
@@ -2250,7 +2294,9 @@ fn opt_autovec_once(fi: i64) -> i64 {
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
-    if cnt <= 4 || cnt > 2500 || vc + 128 >= MAX_VREGS || lc + 8 >= MAX_FN_LABELS { return 0 }
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    opt_ensure_vreg_cap(vc + 128)
+    opt_ensure_lbl_cap(lc + 24)
 
     count_defs_and_uses(fi)
 
@@ -2258,7 +2304,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= MAX_FN_LABELS || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
 
         // Must fall through into L_body from 0-trip entry guard
         var prev_i = h - 1
@@ -2432,7 +2478,8 @@ fn opt_autovec_once(fi: i64) -> i64 {
             if inst.op != IROp.Nop && (inst.a == iv_v || inst.b == iv_v || inst.sret == iv_v) { ok = false; break }
             k += 1
         }
-        if !ok || out_defs == 0 || lc + 16 >= MAX_FN_LABELS { h += 1; continue }
+        if !ok || out_defs == 0 { h += 1; continue }
+        opt_ensure_lbl_cap(lc + 16)
 
         // Select target SIMD vector type & lane width per active CPU profile
         var vec_tid: i64 = TID_F32X4
@@ -2747,7 +2794,9 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
-    if cnt <= 4 || cnt > 2500 || vc + 32 >= MAX_VREGS || lc + 8 >= MAX_FN_LABELS { return 0 }
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    opt_ensure_vreg_cap(vc + 32)
+    opt_ensure_lbl_cap(lc + 8)
 
     count_defs_and_uses(fi)
 
@@ -2755,7 +2804,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= MAX_FN_LABELS || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
 
         var prev_i = h - 1
         while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
@@ -2961,7 +3010,9 @@ fn opt_unroll_once(fi: i64) -> i64 {
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
-    if cnt <= 4 || cnt > 2500 || vc + 256 >= MAX_VREGS || lc + 8 >= MAX_FN_LABELS { return 0 }
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    opt_ensure_vreg_cap(vc + 256)
+    opt_ensure_lbl_cap(lc + 8)
 
     count_defs_and_uses(fi)
 
@@ -2969,7 +3020,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= MAX_FN_LABELS || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
 
         // Must fall through into L_body from 0-trip entry guard
         var prev_i = h - 1
@@ -3142,7 +3193,8 @@ fn opt_unroll_once(fi: i64) -> i64 {
         let l_rem_chk = lc; lc += 1
         let l_after   = lc; lc += 1
         g_lp_done[l_body] = 1
-        if l_unroll < MAX_FN_LABELS { g_lp_done[l_unroll] = 1 }
+        opt_ensure_lbl_cap(l_unroll + 1)
+        g_lp_done[l_unroll] = 1
 
         let new_start = g_ir_cnt
 
@@ -3309,7 +3361,8 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
-    if cnt <= 3 || vc + 32 >= MAX_VREGS { return 0 }
+    if cnt <= 3 { return 0 }
+    opt_ensure_vreg_cap(vc + 32)
 
     count_defs_and_uses(fi)
 
@@ -3318,7 +3371,8 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
     let scnt   = g_funcs[fi].slot_count
     var changed: i64 = 0
     var i: i64 = 0
-    while i < cnt && vc + 8 < MAX_VREGS {
+    while i < cnt {
+        opt_ensure_vreg_cap(vc + 8)
         let br = &g_ir[start + i]
         if br.op != IROp.BrZ && br.op != IROp.BrNZ { i += 1; continue }
         let cond_v = br.a
@@ -3695,6 +3749,7 @@ fn optimize_program() {
         while fi < g_func_cnt {
             if g_funcs[fi].defined != 0 {
                 opt_inline_fn(fi)
+                ir_reclaim_old()
                 var iter: i64 = 0
                 while iter < 3 {
                     let c1 = opt_const_fold_fn(fi)
@@ -3729,17 +3784,20 @@ fn optimize_program() {
                     var li: i64 = 0
                     while li < 8 {
                         if opt_loop_invert_once(fi) == 0 { break }
+                        ir_reclaim_old()
                         li += 1
                     }
                     var hi: i64 = 0
                     while hi < 8 {
                         if opt_licm_and_checks_once(fi) == 0 { break }
+                        ir_reclaim_old()
                         hi += 1
                     }
                     if g_mem_mode >= 1 && g_funcs[fi].is_runtime_fn == 0 {
                         opt_mem_checks_fn(fi)
                     }
                     if opt_div_lower_fn(fi) > 0 {
+                        ir_reclaim_old()
                         opt_const_fold_fn(fi)
                         opt_copy_dce_fn(fi)
                     }
@@ -3768,9 +3826,10 @@ fn optimize_program() {
                     aiter += 1
                 }
                 if g_opt_level >= 2 && g_opt_size == 0 && g_funcs[fi].is_runtime_fn == 0 {
-                    var ld: i64 = 0
                     let lmax = g_funcs[fi].label_count
-                    while ld < lmax && ld < MAX_FN_LABELS { g_lp_done[ld] = 0; ld += 1 }
+                    opt_ensure_lbl_cap(lmax)
+                    var ld: i64 = 0
+                    while ld < lmax { g_lp_done[ld] = 0; ld += 1 }
                     var max_loops: i64 = 2
                     if g_opt_level >= 3 { max_loops = 4 }
                     var viter: i64 = 0
@@ -3779,12 +3838,14 @@ fn optimize_program() {
                         var av2: i64 = 0
                         if av1 == 0 { av2 = opt_autovec_reduce_once(fi) }
                         if av1 + av2 == 0 { break }
+                        ir_reclaim_old()
                         viter += 1
                     }
                     var uiter: i64 = 0
                     var did_unroll: i64 = 0
                     while uiter < max_loops {
                         if opt_unroll_once(fi) == 0 { break }
+                        ir_reclaim_old()
                         did_unroll += 1
                         uiter += 1
                     }

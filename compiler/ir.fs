@@ -36,7 +36,7 @@ struct ConstSym {
     val: i64,
     type_id: i64,
     is_float: i64,
-    is_rodata: i64,  // 1 if global const array/struct stored in g_rodata at val=ro_off
+    is_rodata: i64,    // 1 if global const array/struct stored in g_rodata at val=ro_off
 }
 
 struct GlobalSym {
@@ -270,53 +270,55 @@ struct IRInst {
     line: i64,      // source line for diagnostics & memory traps
 }
 
-// --- Program-Wide Tables ---
-const MAX_CONSTS    = 16384
-const MAX_GLOBALS   = 8192
-const MAX_EXT_LIBS  = 256
-const MAX_EXT_FNS   = 4096
-const MAX_FUNCS     = 8192
-const MAX_FN_PARAMS = 32768
-const MAX_ALL_SLOTS = 65536
-const MAX_IR_INSTS  = 2097152
-const MAX_VREGS     = 65536
-
+// --- Growable Program-Wide Tables (mmap-backed, no fixed caps) ---
 var g_consts: *ConstSym = 0
+var g_const_cap: i64 = 0
 var g_const_cnt: i64 = 0
 
 var g_globals: *GlobalSym = 0
+var g_global_cap: i64 = 0
 var g_global_cnt: i64 = 0
 var g_bss_size: i64 = 0
 var g_data_buf: Buf
 
 var g_ext_libs: *ExternLib = 0
+var g_ext_lib_cap: i64 = 0
 var g_ext_lib_cnt: i64 = 0
 
 var g_ext_fns: *ExternFn = 0
+var g_ext_fn_cap: i64 = 0
 var g_ext_fn_cnt: i64 = 0
 
 var g_funcs: *FuncInfo = 0
+var g_func_cap: i64 = 0
 var g_func_cnt: i64 = 0
 var g_main_fn_idx: i64 = -1
 
 var g_fn_params: *ParamInfo = 0
+var g_fn_param_cap: i64 = 0
 var g_fn_param_cnt: i64 = 0
 
 var g_all_slots: *LocalSlot = 0
+var g_all_slot_cap: i64 = 0
 var g_all_slot_cnt: i64 = 0
 
 var g_ir: *IRInst = 0
+var g_ir_cap: i64 = 0
 var g_ir_cnt: i64 = 0
+var g_ir_old_ptrs: [64]*u8 = 0
+var g_ir_old_bytes: [64]i64 = 0
+var g_ir_old_cnt: i64 = 0
 
 // Per-vreg type table (reset per function during lowering & codegen)
 var g_vreg_tid: *i64 = 0
+var g_vreg_cap: i64 = 0
 var g_cur_vreg_cnt: i64 = 0
 var g_cur_label_cnt: i64 = 0
 
 // Read-only data buffer (string literals + float/SIMD constants)
 var g_rodata: Buf
 
-// Code buffer & Relocations produced by backend_x64.fs
+// Code buffer & Relocations produced by backend_x64.fs / backend_arm64.fs
 enum RelocKind {
     FnCall   = 0,  // rel32 in code -> g_funcs[target].code_off
     Rodata   = 1,  // rel32 in code -> rodata_vaddr + target
@@ -340,20 +342,20 @@ struct Reloc {
     target: i64,
 }
 
-const MAX_RELOCS = 262144
 var g_code: Buf
 var g_relocs: *Reloc = 0
+var g_reloc_cap: i64 = 0
 var g_reloc_cnt: i64 = 0
 
-// O(1) open-addressing symbol hash tables (-1 = empty)
-const HT_CONST_MASK  = 32767
-const HT_GLOBAL_MASK = 16383
-const HT_FUNC_MASK   = 16383
-const HT_EXTFN_MASK  = 8191
+// Auto-rehashing O(1) open-addressing symbol hash tables (-1 = empty)
 var g_ht_const: *i64 = 0
+var g_ht_const_mask: i64 = 0
 var g_ht_global: *i64 = 0
+var g_ht_global_mask: i64 = 0
 var g_ht_func: *i64 = 0
+var g_ht_func_mask: i64 = 0
 var g_ht_extfn: *i64 = 0
+var g_ht_extfn_mask: i64 = 0
 
 // Growable call-argument buffers (no arbitrary per-call argument cap)
 var g_call_arg_v: *i64 = 0     // Frontend recursive call-arg stack (vregs)
@@ -366,29 +368,45 @@ var g_pass_arg_b: *i64 = 0     // Shared per-pass non-recursive Arg scratch (tid
 var g_pass_arg_cap: i64 = 0
 
 fn ir_init() {
-    g_consts    = arena_alloc(MAX_CONSTS * sizeof(ConstSym)) as *ConstSym
-    g_globals   = arena_alloc(MAX_GLOBALS * sizeof(GlobalSym)) as *GlobalSym
-    g_ext_libs  = arena_alloc(MAX_EXT_LIBS * sizeof(ExternLib)) as *ExternLib
-    g_ext_fns   = arena_alloc(MAX_EXT_FNS * sizeof(ExternFn)) as *ExternFn
-    g_funcs     = arena_alloc(MAX_FUNCS * sizeof(FuncInfo)) as *FuncInfo
-    g_fn_params = arena_alloc(MAX_FN_PARAMS * sizeof(ParamInfo)) as *ParamInfo
-    g_all_slots = arena_alloc(MAX_ALL_SLOTS * sizeof(LocalSlot)) as *LocalSlot
-    g_ir        = arena_alloc(MAX_IR_INSTS * sizeof(IRInst)) as *IRInst
-    g_vreg_tid  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_relocs    = arena_alloc(MAX_RELOCS * sizeof(Reloc)) as *Reloc
+    g_const_cap    = 8192
+    g_global_cap   = 4096
+    g_ext_lib_cap  = 256
+    g_ext_fn_cap   = 2048
+    g_func_cap     = 4096
+    g_fn_param_cap = 16384
+    g_all_slot_cap = 32768
+    g_ir_cap       = 262144
+    g_vreg_cap     = 16384
+    g_reloc_cap    = 65536
 
-    g_ht_const  = arena_alloc((HT_CONST_MASK + 1) * sizeof(i64)) as *i64
-    g_ht_global = arena_alloc((HT_GLOBAL_MASK + 1) * sizeof(i64)) as *i64
-    g_ht_func   = arena_alloc((HT_FUNC_MASK + 1) * sizeof(i64)) as *i64
-    g_ht_extfn  = arena_alloc((HT_EXTFN_MASK + 1) * sizeof(i64)) as *i64
+    g_ht_const_mask  = 16383
+    g_ht_global_mask = 8191
+    g_ht_func_mask   = 8191
+    g_ht_extfn_mask  = 4095
+
+    g_consts    = mmap_alloc_buf(g_const_cap, sizeof(ConstSym)) as *ConstSym
+    g_globals   = mmap_alloc_buf(g_global_cap, sizeof(GlobalSym)) as *GlobalSym
+    g_ext_libs  = mmap_alloc_buf(g_ext_lib_cap, sizeof(ExternLib)) as *ExternLib
+    g_ext_fns   = mmap_alloc_buf(g_ext_fn_cap, sizeof(ExternFn)) as *ExternFn
+    g_funcs     = mmap_alloc_buf(g_func_cap, sizeof(FuncInfo)) as *FuncInfo
+    g_fn_params = mmap_alloc_buf(g_fn_param_cap, sizeof(ParamInfo)) as *ParamInfo
+    g_all_slots = mmap_alloc_buf(g_all_slot_cap, sizeof(LocalSlot)) as *LocalSlot
+    g_ir        = mmap_alloc_buf(g_ir_cap, sizeof(IRInst)) as *IRInst
+    g_vreg_tid  = mmap_alloc_buf(g_vreg_cap, sizeof(i64)) as *i64
+    g_relocs    = mmap_alloc_buf(g_reloc_cap, sizeof(Reloc)) as *Reloc
+
+    g_ht_const  = mmap_alloc_buf(g_ht_const_mask + 1, sizeof(i64)) as *i64
+    g_ht_global = mmap_alloc_buf(g_ht_global_mask + 1, sizeof(i64)) as *i64
+    g_ht_func   = mmap_alloc_buf(g_ht_func_mask + 1, sizeof(i64)) as *i64
+    g_ht_extfn  = mmap_alloc_buf(g_ht_extfn_mask + 1, sizeof(i64)) as *i64
     var hi: i64 = 0
-    while hi <= HT_CONST_MASK  { g_ht_const[hi]  = -1; hi += 1 }
+    while hi <= g_ht_const_mask  { g_ht_const[hi]  = -1; hi += 1 }
     hi = 0
-    while hi <= HT_GLOBAL_MASK { g_ht_global[hi] = -1; hi += 1 }
+    while hi <= g_ht_global_mask { g_ht_global[hi] = -1; hi += 1 }
     hi = 0
-    while hi <= HT_FUNC_MASK   { g_ht_func[hi]   = -1; hi += 1 }
+    while hi <= g_ht_func_mask   { g_ht_func[hi]   = -1; hi += 1 }
     hi = 0
-    while hi <= HT_EXTFN_MASK  { g_ht_extfn[hi]  = -1; hi += 1 }
+    while hi <= g_ht_extfn_mask  { g_ht_extfn[hi]  = -1; hi += 1 }
 
     buf_init(&g_rodata, 4 * 1024 * 1024)
     buf_init(&g_data_buf, 1 * 1024 * 1024)
@@ -404,6 +422,7 @@ fn ir_init() {
     g_fn_param_cnt = 0
     g_all_slot_cnt = 0
     g_ir_cnt = 0
+    g_ir_old_cnt = 0
     g_reloc_cnt = 0
 
     g_call_arg_cap = 256
@@ -414,6 +433,62 @@ fn ir_init() {
     g_pass_arg_cap = 256
     g_pass_arg_a = arena_alloc(g_pass_arg_cap * sizeof(i64)) as *i64
     g_pass_arg_b = arena_alloc(g_pass_arg_cap * sizeof(i64)) as *i64
+}
+
+fn consts_ensure_cap(need: i64) {
+    if need <= g_const_cap { return }
+    g_consts = mmap_grow_buf(g_consts as *u8, g_const_cap, sizeof(ConstSym), need, &g_const_cap) as *ConstSym
+}
+
+fn globals_ensure_cap(need: i64) {
+    if need <= g_global_cap { return }
+    g_globals = mmap_grow_buf(g_globals as *u8, g_global_cap, sizeof(GlobalSym), need, &g_global_cap) as *GlobalSym
+}
+
+fn funcs_ensure_cap(need: i64) {
+    if need <= g_func_cap { return }
+    g_funcs = mmap_grow_buf(g_funcs as *u8, g_func_cap, sizeof(FuncInfo), need, &g_func_cap) as *FuncInfo
+}
+
+fn fn_param_push(nh: u64, tid: i64) {
+    if g_fn_param_cnt >= g_fn_param_cap {
+        g_fn_params = mmap_grow_buf(g_fn_params as *u8, g_fn_param_cap, sizeof(ParamInfo), g_fn_param_cnt + 1, &g_fn_param_cap) as *ParamInfo
+    }
+    let pi = g_fn_param_cnt
+    g_fn_param_cnt += 1
+    g_fn_params[pi].name_hash = nh
+    g_fn_params[pi].type_id = tid
+}
+
+fn all_slots_ensure_cap(need: i64) {
+    if need <= g_all_slot_cap { return }
+    g_all_slots = mmap_grow_buf(g_all_slots as *u8, g_all_slot_cap, sizeof(LocalSlot), need, &g_all_slot_cap) as *LocalSlot
+}
+
+fn ir_reclaim_old() {
+    var i: i64 = 0
+    while i < g_ir_old_cnt {
+        sys_munmap(g_ir_old_ptrs[i], g_ir_old_bytes[i])
+        i += 1
+    }
+    g_ir_old_cnt = 0
+}
+
+fn ir_grow() {
+    let old_ptr = g_ir as *u8
+    let old_cap = g_ir_cap
+    let old_bytes = align_up(old_cap * sizeof(IRInst), 4096)
+    let ncap = old_cap * 2
+    let new_bytes = align_up(ncap * sizeof(IRInst), 4096)
+    let np = sys_mmap(new_bytes)
+    mem_copy(np, old_ptr, old_cap * sizeof(IRInst))
+    g_ir = np as *IRInst
+    g_ir_cap = ncap
+    if g_ir_old_cnt < 64 {
+        g_ir_old_ptrs[g_ir_old_cnt] = old_ptr
+        g_ir_old_bytes[g_ir_old_cnt] = old_bytes
+        g_ir_old_cnt += 1
+    }
 }
 
 fn call_arg_push(v: i64, tid: i64) {
@@ -446,8 +521,8 @@ fn pass_arg_reserve(need: i64) {
 }
 
 fn add_reloc_fmt(kind: i64, fmt: i64, code_off: i64, target: i64) {
-    if g_reloc_cnt >= MAX_RELOCS {
-        die_msg("relocation table overflow")
+    if g_reloc_cnt >= g_reloc_cap {
+        g_relocs = mmap_grow_buf(g_relocs as *u8, g_reloc_cap, sizeof(Reloc), g_reloc_cnt + 1, &g_reloc_cap) as *Reloc
     }
     let idx = g_reloc_cnt
     g_reloc_cnt += 1
@@ -464,9 +539,10 @@ fn add_reloc(kind: i64, code_off: i64, target: i64) {
 fn ir_new_vreg(tid: i64) -> i64 {
     let v = g_cur_vreg_cnt
     g_cur_vreg_cnt += 1
-    if v < MAX_VREGS {
-        g_vreg_tid[v] = tid
+    if v >= g_vreg_cap {
+        g_vreg_tid = mmap_grow_buf(g_vreg_tid as *u8, g_vreg_cap, sizeof(i64), v + 1, &g_vreg_cap) as *i64
     }
+    g_vreg_tid[v] = tid
     return v
 }
 
@@ -477,8 +553,8 @@ fn ir_new_label() -> i64 {
 }
 
 fn ir_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64) -> i64 {
-    if g_ir_cnt >= MAX_IR_INSTS {
-        die_msg("IR buffer overflow")
+    if g_ir_cnt >= g_ir_cap {
+        ir_grow()
     }
     let idx = g_ir_cnt
     g_ir_cnt += 1
@@ -547,54 +623,117 @@ fn rodata_add_u128(lo: i64, hi: i64) -> i64 {
     return off
 }
 
-// --- O(1) Hash-Table Symbol Helpers ---
+// --- Auto-Rehashing O(1) Hash-Table Symbol Helpers ---
+fn const_ht_rehash() {
+    let old_len = g_ht_const_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_const
+    g_ht_const = nht
+    g_ht_const_mask = new_mask
+    var i: i64 = 0
+    while i < g_const_cnt {
+        var slot = (g_consts[i].name_hash as i64) & g_ht_const_mask
+        while g_ht_const[slot] >= 0 { slot = (slot + 1) & g_ht_const_mask }
+        g_ht_const[slot] = i
+        i += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
+}
+
 fn const_ht_put(h: u64, idx: i64) {
-    var slot = (h as i64) & HT_CONST_MASK
-    while g_ht_const[slot] >= 0 { slot = (slot + 1) & HT_CONST_MASK }
+    var slot = (h as i64) & g_ht_const_mask
+    while g_ht_const[slot] >= 0 { slot = (slot + 1) & g_ht_const_mask }
     g_ht_const[slot] = idx
+    if g_const_cnt * 2 >= g_ht_const_mask + 1 { const_ht_rehash() }
 }
 
 fn const_find(h: u64) -> i64 {
-    var slot = (h as i64) & HT_CONST_MASK
+    var slot = (h as i64) & g_ht_const_mask
     while true {
         let idx = g_ht_const[slot]
         if idx < 0 { return -1 }
         if g_consts[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_CONST_MASK
+        slot = (slot + 1) & g_ht_const_mask
     }
     return -1
 }
 
+fn global_ht_rehash() {
+    let old_len = g_ht_global_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_global
+    g_ht_global = nht
+    g_ht_global_mask = new_mask
+    var i: i64 = 0
+    while i < g_global_cnt {
+        var slot = (g_globals[i].name_hash as i64) & g_ht_global_mask
+        while g_ht_global[slot] >= 0 { slot = (slot + 1) & g_ht_global_mask }
+        g_ht_global[slot] = i
+        i += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
+}
+
 fn global_ht_put(h: u64, idx: i64) {
-    var slot = (h as i64) & HT_GLOBAL_MASK
-    while g_ht_global[slot] >= 0 { slot = (slot + 1) & HT_GLOBAL_MASK }
+    var slot = (h as i64) & g_ht_global_mask
+    while g_ht_global[slot] >= 0 { slot = (slot + 1) & g_ht_global_mask }
     g_ht_global[slot] = idx
+    if g_global_cnt * 2 >= g_ht_global_mask + 1 { global_ht_rehash() }
 }
 
 fn global_find(h: u64) -> i64 {
-    var slot = (h as i64) & HT_GLOBAL_MASK
+    var slot = (h as i64) & g_ht_global_mask
     while true {
         let idx = g_ht_global[slot]
         if idx < 0 { return -1 }
         if g_globals[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_GLOBAL_MASK
+        slot = (slot + 1) & g_ht_global_mask
     }
     return -1
 }
 
+fn func_ht_rehash() {
+    let old_len = g_ht_func_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_func
+    g_ht_func = nht
+    g_ht_func_mask = new_mask
+    var i: i64 = 0
+    while i < g_func_cnt {
+        var slot = (g_funcs[i].name_hash as i64) & g_ht_func_mask
+        while g_ht_func[slot] >= 0 { slot = (slot + 1) & g_ht_func_mask }
+        g_ht_func[slot] = i
+        i += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
+}
+
 fn func_ht_put(h: u64, idx: i64) {
-    var slot = (h as i64) & HT_FUNC_MASK
-    while g_ht_func[slot] >= 0 { slot = (slot + 1) & HT_FUNC_MASK }
+    var slot = (h as i64) & g_ht_func_mask
+    while g_ht_func[slot] >= 0 { slot = (slot + 1) & g_ht_func_mask }
     g_ht_func[slot] = idx
+    if g_func_cnt * 2 >= g_ht_func_mask + 1 { func_ht_rehash() }
 }
 
 fn func_find(h: u64) -> i64 {
-    var slot = (h as i64) & HT_FUNC_MASK
+    var slot = (h as i64) & g_ht_func_mask
     while true {
         let idx = g_ht_func[slot]
         if idx < 0 { return -1 }
         if g_funcs[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_FUNC_MASK
+        slot = (slot + 1) & g_ht_func_mask
     }
     return -1
 }
@@ -608,6 +747,9 @@ fn extern_lib_intern(name: *u8) -> i64 {
         }
         i += 1
     }
+    if g_ext_lib_cnt >= g_ext_lib_cap {
+        g_ext_libs = mmap_grow_buf(g_ext_libs as *u8, g_ext_lib_cap, sizeof(ExternLib), g_ext_lib_cnt + 1, &g_ext_lib_cap) as *ExternLib
+    }
     let idx = g_ext_lib_cnt
     g_ext_lib_cnt += 1
     g_ext_libs[idx].name = name
@@ -616,34 +758,58 @@ fn extern_lib_intern(name: *u8) -> i64 {
     return idx
 }
 
+fn extern_fn_ht_rehash() {
+    let old_len = g_ht_extfn_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_extfn
+    g_ht_extfn = nht
+    g_ht_extfn_mask = new_mask
+    var i: i64 = 0
+    while i < g_ext_fn_cnt {
+        var slot = (g_ext_fns[i].name_hash as i64) & g_ht_extfn_mask
+        while g_ht_extfn[slot] >= 0 { slot = (slot + 1) & g_ht_extfn_mask }
+        g_ht_extfn[slot] = i
+        i += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
+}
+
 fn extern_fn_ht_put(h: u64, idx: i64) {
-    var slot = (h as i64) & HT_EXTFN_MASK
-    while g_ht_extfn[slot] >= 0 { slot = (slot + 1) & HT_EXTFN_MASK }
+    var slot = (h as i64) & g_ht_extfn_mask
+    while g_ht_extfn[slot] >= 0 { slot = (slot + 1) & g_ht_extfn_mask }
     g_ht_extfn[slot] = idx
+    if g_ext_fn_cnt * 2 >= g_ht_extfn_mask + 1 { extern_fn_ht_rehash() }
 }
 
 fn extern_fn_find(h: u64) -> i64 {
-    var slot = (h as i64) & HT_EXTFN_MASK
+    var slot = (h as i64) & g_ht_extfn_mask
     while true {
         let idx = g_ht_extfn[slot]
         if idx < 0 { return -1 }
         if g_ext_fns[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_EXTFN_MASK
+        slot = (slot + 1) & g_ht_extfn_mask
     }
     return -1
 }
 
 fn extern_fn_add_mod(mh: u64, name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi: i64) -> i64 {
-    var slot = (name_hash as i64) & HT_EXTFN_MASK
+    var slot = (name_hash as i64) & g_ht_extfn_mask
     while true {
         let cur = g_ht_extfn[slot]
         if cur < 0 { break }
         if g_ext_fns[cur].mod_hash == mh && g_ext_fns[cur].name_hash == name_hash {
             return cur
         }
-        slot = (slot + 1) & HT_EXTFN_MASK
+        slot = (slot + 1) & g_ht_extfn_mask
     }
     let lib_idx = extern_lib_intern(lib_name)
+    if g_ext_fn_cnt >= g_ext_fn_cap {
+        g_ext_fns = mmap_grow_buf(g_ext_fns as *u8, g_ext_fn_cap, sizeof(ExternFn), g_ext_fn_cnt + 1, &g_ext_fn_cap) as *ExternFn
+    }
     let idx = g_ext_fn_cnt
     g_ext_fn_cnt += 1
     g_ext_fns[idx].name_hash = name_hash

@@ -110,20 +110,21 @@ struct Tok {
     sub: i64,       // for Float: 1 if explicit f32 suffix, 0 if f64
 }
 
-const MAX_TOKS = 524288
 var g_toks: *Tok = 0
+var g_tok_cap: i64 = 0
 var g_tok_cnt: i64 = 0
 var g_tok_pos: i64 = 0
 
 fn lexer_init() {
-    g_toks = arena_alloc(MAX_TOKS * sizeof(Tok)) as *Tok
+    g_tok_cap = 131072
+    g_toks = mmap_alloc_buf(g_tok_cap, sizeof(Tok)) as *Tok
     g_tok_cnt = 0
     g_tok_pos = 0
 }
 
 fn push_tok(kind: i64, val: i64, ptr: *u8, len: i64, file: *u8, line: i64) {
-    if g_tok_cnt >= MAX_TOKS {
-        die_msg("token buffer overflow")
+    if g_tok_cnt >= g_tok_cap {
+        g_toks = mmap_grow_buf(g_toks as *u8, g_tok_cap, sizeof(Tok), g_tok_cnt + 1, &g_tok_cap) as *Tok
     }
     let idx = g_tok_cnt
     g_tok_cnt += 1

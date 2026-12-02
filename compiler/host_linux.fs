@@ -41,6 +41,12 @@ fn sys_mmap(len: i64) -> *u8 {
     return p as *u8
 }
 
+fn sys_munmap(ptr: *u8, len: i64) {
+    if ptr != null && len > 0 {
+        syscall(11, ptr, len)
+    }
+}
+
 fn sys_exit(code: i64) {
     syscall(60, code)
 }

@@ -105,11 +105,14 @@ fn print_opt_report() {
 }
 
 fn add_inc_dir(dir: *u8) {
-    if dir == null || g_inc_dir_cnt >= 24 { return }
+    if dir == null { return }
     var k: i64 = 0
     while k < g_inc_dir_cnt {
         if cstr_eq(g_inc_dirs[k], dir) { return }
         k += 1
+    }
+    if g_inc_dir_cnt >= g_inc_dir_cap {
+        g_inc_dirs = mmap_grow_buf(g_inc_dirs as *u8, g_inc_dir_cap, sizeof(*u8), g_inc_dir_cnt + 1, &g_inc_dir_cap) as **u8
     }
     g_inc_dirs[g_inc_dir_cnt] = dir
     g_inc_dir_cnt += 1
@@ -189,10 +192,13 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     g_time_passes = 0
     g_opt_report = 0
     g_out_path = null as *u8
+    g_inc_dir_cap = 32
+    g_inc_dirs = mmap_alloc_buf(g_inc_dir_cap, sizeof(*u8)) as **u8
     g_inc_dir_cnt = 0
     stats_reset()
 
-    var in_files: [128]*u8
+    var in_files_cap: i64 = 256
+    var in_files = mmap_alloc_buf(in_files_cap, sizeof(*u8)) as **u8
     var in_cnt: i64 = 0
 
     var i: i64 = 1
@@ -226,10 +232,7 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
         if cstr_eq(arg, "-I") {
             i += 1
             if i >= argc { die_msg("missing directory after -I") }
-            if g_inc_dir_cnt < 16 {
-                g_inc_dirs[g_inc_dir_cnt] = argv[i]
-                g_inc_dir_cnt += 1
-            }
+            add_inc_dir(argv[i])
             i += 1
             continue
         }
@@ -301,10 +304,11 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
             sys_exit(1)
         }
 
-        if in_cnt < 128 {
-            in_files[in_cnt] = arg
-            in_cnt += 1
+        if in_cnt >= in_files_cap {
+            in_files = mmap_grow_buf(in_files as *u8, in_files_cap, sizeof(*u8), in_cnt + 1, &in_files_cap) as **u8
         }
+        in_files[in_cnt] = arg
+        in_cnt += 1
         i += 1
     }
 

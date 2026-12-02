@@ -33,7 +33,7 @@ struct TargetRADesc {
     frame_positive_offs: i64,  // 0 = x86-64 negative rbp offsets, 1 = AArch64 positive x29 offsets
 }
 
-// Per-function Register Allocator tables
+// Per-function Register Allocator tables (growable; no fixed vreg/label/patch caps)
 var g_ra_start: *i64 = 0
 var g_ra_end: *i64 = 0
 var g_ra_cross: *i64 = 0
@@ -52,23 +52,35 @@ var g_ra_fused_cmp: *i64 = 0   // 1 if Cmp is fused with following BrZ/BrNZ/Sele
 var g_ra_order: *i64 = 0       // live vregs sorted by g_ra_start ascending (true linear scan)
 var g_ra_weight: *i64 = 0      // loop-depth-weighted spill priority per vreg
 var g_ra_pref_v: *i64 = 0      // preferred coalescing source vreg (or -1)
+var g_ra_vreg_cap: i64 = 0
 
-const MAX_FN_LABELS  = 16384
-const MAX_FN_PATCHES = 32768
 var g_lbl_ir_pos: *i64 = 0
 var g_lbl_code_off: *i64 = 0
 var g_lbl_is_loop: *i64 = 0
+var g_ra_lbl_cap: i64 = 0
+
 var g_jmp_patch_off: *i64 = 0
 var g_jmp_patch_lbl: *i64 = 0
+var g_jmp_patch_cap: i64 = 0
 var g_jmp_patch_cnt: i64 = 0
+
 var g_ra_be_tgt: *i64 = 0
 var g_ra_be_end: *i64 = 0
+var g_ra_be_cap: i64 = 0
+
 var g_ra_call_pos: *i64 = 0
+var g_ra_call_cap: i64 = 0
+
 var g_cold_patch: *i64 = 0
 var g_cold_kind: *i64 = 0
 var g_cold_line: *i64 = 0
 var g_cold_off: *i64 = 0
+var g_cold_cap: i64 = 0
 var g_cold_cnt: i64 = 0
+
+var g_ret_patch_off: *i64 = 0
+var g_ret_patch_cap: i64 = 0
+var g_ret_patch_cnt: i64 = 0
 
 var g_used_callee_gpr: i64 = 0   // bitmask of used callee-saved GPRs
 var g_used_callee_xmm: i64 = 0   // bitmask of used callee-saved FP/SIMD regs
@@ -87,37 +99,114 @@ var g_arm_frame_sz: i64 = 0      // total 16B-aligned frame size (sub sp, sp, #g
 var g_win_exit_ext_idx: i64 = -1
 
 fn backend_init() {
-    g_ra_start       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_end         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_cross       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_xmm      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_tid         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_reg         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_spill       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_param_hv = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_def_cnt     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_use_cnt     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_nonimm_cnt  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_imm32    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_cval        = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_fold_imm    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_fused_cmp   = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_order       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_weight      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_pref_v      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
+    g_ra_vreg_cap   = 8192
+    g_ra_lbl_cap    = 4096
+    g_jmp_patch_cap = 4096
+    g_ra_be_cap     = 4096
+    g_ra_call_cap   = 4096
+    g_cold_cap      = 1024
+    g_ret_patch_cap = 256
 
-    g_lbl_ir_pos     = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_lbl_code_off   = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_lbl_is_loop    = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_jmp_patch_off  = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_jmp_patch_lbl  = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_be_tgt      = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_be_end      = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_call_pos    = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_cold_patch     = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_kind      = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_line      = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_off       = arena_alloc(4096 * sizeof(i64)) as *i64
+    g_ra_start       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_end         = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_cross       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_is_xmm      = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_tid         = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_reg         = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_spill       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_is_param_hv = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_def_cnt     = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_use_cnt     = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_nonimm_cnt  = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_is_imm32    = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_cval        = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_fold_imm    = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_fused_cmp   = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_order       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_weight      = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_pref_v      = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+
+    g_lbl_ir_pos     = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
+    g_lbl_code_off   = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
+    g_lbl_is_loop    = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
+    g_jmp_patch_off  = mmap_alloc_buf(g_jmp_patch_cap, sizeof(i64)) as *i64
+    g_jmp_patch_lbl  = mmap_alloc_buf(g_jmp_patch_cap, sizeof(i64)) as *i64
+    g_ra_be_tgt      = mmap_alloc_buf(g_ra_be_cap, sizeof(i64)) as *i64
+    g_ra_be_end      = mmap_alloc_buf(g_ra_be_cap, sizeof(i64)) as *i64
+    g_ra_call_pos    = mmap_alloc_buf(g_ra_call_cap, sizeof(i64)) as *i64
+    g_cold_patch     = mmap_alloc_buf(g_cold_cap, sizeof(i64)) as *i64
+    g_cold_kind      = mmap_alloc_buf(g_cold_cap, sizeof(i64)) as *i64
+    g_cold_line      = mmap_alloc_buf(g_cold_cap, sizeof(i64)) as *i64
+    g_cold_off       = mmap_alloc_buf(g_cold_cap, sizeof(i64)) as *i64
+    g_ret_patch_off  = mmap_alloc_buf(g_ret_patch_cap, sizeof(i64)) as *i64
+}
+
+fn ra_ensure_vreg_cap(need: i64) {
+    if need <= g_ra_vreg_cap { return }
+    let old = g_ra_vreg_cap
+    var nc = old
+    g_ra_start       = mmap_grow_buf(g_ra_start as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_end         = mmap_grow_buf(g_ra_end as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_cross       = mmap_grow_buf(g_ra_cross as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_is_xmm      = mmap_grow_buf(g_ra_is_xmm as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_tid         = mmap_grow_buf(g_ra_tid as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_reg         = mmap_grow_buf(g_ra_reg as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_spill       = mmap_grow_buf(g_ra_spill as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_is_param_hv = mmap_grow_buf(g_ra_is_param_hv as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_def_cnt     = mmap_grow_buf(g_ra_def_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_use_cnt     = mmap_grow_buf(g_ra_use_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_nonimm_cnt  = mmap_grow_buf(g_ra_nonimm_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_is_imm32    = mmap_grow_buf(g_ra_is_imm32 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_cval        = mmap_grow_buf(g_ra_cval as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_fold_imm    = mmap_grow_buf(g_ra_fold_imm as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_fused_cmp   = mmap_grow_buf(g_ra_fused_cmp as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_order       = mmap_grow_buf(g_ra_order as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_weight      = mmap_grow_buf(g_ra_weight as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_pref_v      = mmap_grow_buf(g_ra_pref_v as *u8, old, sizeof(i64), need, &g_ra_vreg_cap) as *i64
+}
+
+fn ra_ensure_lbl_cap(need: i64) {
+    if need <= g_ra_lbl_cap { return }
+    let old = g_ra_lbl_cap
+    var nc = old
+    g_lbl_ir_pos   = mmap_grow_buf(g_lbl_ir_pos as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lbl_code_off = mmap_grow_buf(g_lbl_code_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lbl_is_loop  = mmap_grow_buf(g_lbl_is_loop as *u8, old, sizeof(i64), need, &g_ra_lbl_cap) as *i64
+}
+
+fn ra_push_jmp_patch(off: i64, lbl: i64) {
+    if g_jmp_patch_cnt >= g_jmp_patch_cap {
+        let old = g_jmp_patch_cap
+        var nc = old
+        g_jmp_patch_off = mmap_grow_buf(g_jmp_patch_off as *u8, old, sizeof(i64), g_jmp_patch_cnt + 1, &nc) as *i64
+        g_jmp_patch_lbl = mmap_grow_buf(g_jmp_patch_lbl as *u8, old, sizeof(i64), g_jmp_patch_cnt + 1, &g_jmp_patch_cap) as *i64
+    }
+    g_jmp_patch_off[g_jmp_patch_cnt] = off
+    g_jmp_patch_lbl[g_jmp_patch_cnt] = lbl
+    g_jmp_patch_cnt += 1
+}
+
+fn ra_push_cold_trap(patch: i64, kind: i64, line: i64) {
+    if g_cold_cnt >= g_cold_cap {
+        let old = g_cold_cap
+        var nc = old
+        g_cold_patch = mmap_grow_buf(g_cold_patch as *u8, old, sizeof(i64), g_cold_cnt + 1, &nc) as *i64
+        g_cold_kind  = mmap_grow_buf(g_cold_kind as *u8, old, sizeof(i64), g_cold_cnt + 1, &nc) as *i64
+        g_cold_line  = mmap_grow_buf(g_cold_line as *u8, old, sizeof(i64), g_cold_cnt + 1, &nc) as *i64
+        g_cold_off   = mmap_grow_buf(g_cold_off as *u8, old, sizeof(i64), g_cold_cnt + 1, &g_cold_cap) as *i64
+    }
+    g_cold_patch[g_cold_cnt] = patch
+    g_cold_kind[g_cold_cnt]  = kind
+    g_cold_line[g_cold_cnt]  = line
+    g_cold_cnt += 1
+}
+
+fn ra_push_ret_patch(off: i64) {
+    if g_ret_patch_cnt >= g_ret_patch_cap {
+        g_ret_patch_off = mmap_grow_buf(g_ret_patch_off as *u8, g_ret_patch_cap, sizeof(i64), g_ret_patch_cnt + 1, &g_ret_patch_cap) as *i64
+    }
+    g_ret_patch_off[g_ret_patch_cnt] = off
+    g_ret_patch_cnt += 1
 }
 
 fn note_vreg_use(v: i64, pos: i64) {
@@ -152,6 +241,9 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     let scnt   = g_funcs[fi].slot_count
     let is_win = desc.is_win != 0
     let pos_fr = desc.frame_positive_offs != 0
+
+    ra_ensure_vreg_cap(vc)
+    ra_ensure_lbl_cap(lcnt)
 
     var v: i64 = 0
     while v < vc {
@@ -321,10 +413,11 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
            op == IROp.MemCheck || op == IROp.ProvCheck {
             g_has_calls = 1
-            if call_cnt < MAX_FN_PATCHES {
-                g_ra_call_pos[call_cnt] = i
-                call_cnt += 1
+            if call_cnt >= g_ra_call_cap {
+                g_ra_call_pos = mmap_grow_buf(g_ra_call_pos as *u8, g_ra_call_cap, sizeof(i64), call_cnt + 1, &g_ra_call_cap) as *i64
             }
+            g_ra_call_pos[call_cnt] = i
+            call_cnt += 1
             if cur_out_bytes > max_out_bytes { max_out_bytes = cur_out_bytes }
             if pend_arg_cnt > max_arg_cnt { max_arg_cnt = pend_arg_cnt }
             cur_out_bytes = 0
@@ -371,7 +464,13 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         let inst = &g_ir[start + i]
         if inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ {
             let target = g_lbl_ir_pos[inst.imm]
-            if target >= 0 && target < i && be_cnt < MAX_FN_PATCHES {
+            if target >= 0 && target < i {
+                if be_cnt >= g_ra_be_cap {
+                    let old = g_ra_be_cap
+                    var nc = old
+                    g_ra_be_tgt = mmap_grow_buf(g_ra_be_tgt as *u8, old, sizeof(i64), be_cnt + 1, &nc) as *i64
+                    g_ra_be_end = mmap_grow_buf(g_ra_be_end as *u8, old, sizeof(i64), be_cnt + 1, &g_ra_be_cap) as *i64
+                }
                 g_ra_be_tgt[be_cnt] = target
                 g_ra_be_end[be_cnt] = i
                 g_lbl_is_loop[inst.imm] = 1

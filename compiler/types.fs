@@ -91,37 +91,37 @@ struct TypeAlias {
     type_id: i64,
 }
 
-// Type tables (allocated in arena)
-const MAX_TYPES = 65536
-const MAX_STRUCTS = 4096
-const MAX_FIELDS = 32768
-const MAX_ENUM_VARS = 16384
-const MAX_FNPTR_PARAMS = 16384
-const MAX_ALIASES = 4096
-
+// Growable type tables (mmap-backed, auto-growing without fixed caps)
 var g_types: *TypeInfo = 0
+var g_type_cap: i64 = 0
 var g_type_cnt: i64 = 0
 
 var g_structs: *StructInfo = 0
+var g_struct_cap: i64 = 0
 var g_struct_cnt: i64 = 0
 
 var g_fields: *FieldInfo = 0
+var g_field_cap: i64 = 0
 var g_field_cnt: i64 = 0
 
 var g_enum_vars: *EnumVariant = 0
+var g_enum_var_cap: i64 = 0
 var g_enum_var_cnt: i64 = 0
 
 var g_fnptr_params: *i64 = 0
+var g_fnptr_param_cap: i64 = 0
 var g_fnptr_param_cnt: i64 = 0
 
 var g_aliases: *TypeAlias = 0
+var g_alias_cap: i64 = 0
 var g_alias_cnt: i64 = 0
 
-// O(1) open-addressing hash tables (power-of-2, -1 = empty)
-const HT_STRUCT_MASK = 8191
-const HT_TYPE_MASK   = 131071
+// Auto-rehashing O(1) open-addressing hash tables (power-of-2, -1 = empty)
 var g_ht_struct: *i64 = 0
+var g_ht_struct_mask: i64 = 0
 var g_ht_type: *i64 = 0
+var g_ht_type_mask: i64 = 0
+var g_ht_type_used: i64 = 0
 
 // Well-known primitive TypeIds (match TypeKind 0..16 directly)
 const TID_VOID  = 0
@@ -148,7 +148,31 @@ const TID_I32X8 = 19
 var TID_PTR_U8: i64 = 0
 var TID_PTR_VOID: i64 = 0
 
+fn types_ensure_cap(need: i64) {
+    if need <= g_type_cap { return }
+    g_types = mmap_grow_buf(g_types as *u8, g_type_cap, sizeof(TypeInfo), need, &g_type_cap) as *TypeInfo
+}
+
+fn structs_ensure_cap(need: i64) {
+    if need <= g_struct_cap { return }
+    g_structs = mmap_grow_buf(g_structs as *u8, g_struct_cap, sizeof(StructInfo), need, &g_struct_cap) as *StructInfo
+}
+
+fn fields_ensure_cap(need: i64) {
+    if need <= g_field_cap { return }
+    g_fields = mmap_grow_buf(g_fields as *u8, g_field_cap, sizeof(FieldInfo), need, &g_field_cap) as *FieldInfo
+}
+
+fn fnptr_param_push(tid: i64) {
+    if g_fnptr_param_cnt >= g_fnptr_param_cap {
+        g_fnptr_params = mmap_grow_buf(g_fnptr_params as *u8, g_fnptr_param_cap, sizeof(i64), g_fnptr_param_cnt + 1, &g_fnptr_param_cap) as *i64
+    }
+    g_fnptr_params[g_fnptr_param_cnt] = tid
+    g_fnptr_param_cnt += 1
+}
+
 fn add_prim_type(kind: i64, sz: i64, al: i64) -> i64 {
+    types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
     g_types[id].kind = kind
@@ -162,19 +186,29 @@ fn add_prim_type(kind: i64, sz: i64, al: i64) -> i64 {
 }
 
 fn types_init() {
-    g_types        = arena_alloc(MAX_TYPES * sizeof(TypeInfo)) as *TypeInfo
-    g_structs      = arena_alloc(MAX_STRUCTS * sizeof(StructInfo)) as *StructInfo
-    g_fields       = arena_alloc(MAX_FIELDS * sizeof(FieldInfo)) as *FieldInfo
-    g_enum_vars    = arena_alloc(MAX_ENUM_VARS * sizeof(EnumVariant)) as *EnumVariant
-    g_fnptr_params = arena_alloc(MAX_FNPTR_PARAMS * sizeof(i64)) as *i64
-    g_aliases      = arena_alloc(MAX_ALIASES * sizeof(TypeAlias)) as *TypeAlias
-    g_ht_struct    = arena_alloc((HT_STRUCT_MASK + 1) * sizeof(i64)) as *i64
-    g_ht_type      = arena_alloc((HT_TYPE_MASK + 1) * sizeof(i64)) as *i64
+    g_type_cap        = 16384
+    g_struct_cap      = 4096
+    g_field_cap       = 16384
+    g_enum_var_cap    = 8192
+    g_fnptr_param_cap = 4096
+    g_alias_cap       = 2048
+    g_ht_struct_mask  = 8191
+    g_ht_type_mask    = 32767
+    g_ht_type_used    = 0
+
+    g_types        = mmap_alloc_buf(g_type_cap, sizeof(TypeInfo)) as *TypeInfo
+    g_structs      = mmap_alloc_buf(g_struct_cap, sizeof(StructInfo)) as *StructInfo
+    g_fields       = mmap_alloc_buf(g_field_cap, sizeof(FieldInfo)) as *FieldInfo
+    g_enum_vars    = mmap_alloc_buf(g_enum_var_cap, sizeof(EnumVariant)) as *EnumVariant
+    g_fnptr_params = mmap_alloc_buf(g_fnptr_param_cap, sizeof(i64)) as *i64
+    g_aliases      = mmap_alloc_buf(g_alias_cap, sizeof(TypeAlias)) as *TypeAlias
+    g_ht_struct    = mmap_alloc_buf(g_ht_struct_mask + 1, sizeof(i64)) as *i64
+    g_ht_type      = mmap_alloc_buf(g_ht_type_mask + 1, sizeof(i64)) as *i64
 
     var hi: i64 = 0
-    while hi <= HT_STRUCT_MASK { g_ht_struct[hi] = -1; hi += 1 }
+    while hi <= g_ht_struct_mask { g_ht_struct[hi] = -1; hi += 1 }
     hi = 0
-    while hi <= HT_TYPE_MASK { g_ht_type[hi] = -1; hi += 1 }
+    while hi <= g_ht_type_mask { g_ht_type[hi] = -1; hi += 1 }
 
     g_type_cnt = 0
     g_struct_cnt = 0
@@ -213,7 +247,33 @@ fn type_ht_hash(kind: i64, inner: i64, extra: i64) -> i64 {
                  ((inner as u64) * (0xBF58476D1CE4E5B9 as u64)) ^
                  ((extra as u64) * (0x94D049BB133111EB as u64))
     h = h ^ (h >> 30)
-    return (h as i64) & HT_TYPE_MASK
+    return (h as i64) & g_ht_type_mask
+}
+
+fn type_ht_rehash() {
+    let old_len = g_ht_type_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_type
+    g_ht_type = nht
+    g_ht_type_mask = new_mask
+    var id: i64 = 0
+    while id < g_type_cnt {
+        let k = g_types[id].kind
+        if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.Array {
+            var extra: i64 = 0
+            if k == TypeKind.Ptr { extra = g_types[id].flags }
+            else if k == TypeKind.Array { extra = g_types[id].count }
+            var slot = type_ht_hash(k, g_types[id].inner, extra)
+            while g_ht_type[slot] >= 0 { slot = (slot + 1) & g_ht_type_mask }
+            g_ht_type[slot] = id
+        }
+        id += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
 }
 
 fn type_make_ptr(inner: i64, flags: i64) -> i64 {
@@ -224,8 +284,9 @@ fn type_make_ptr(inner: i64, flags: i64) -> i64 {
         if g_types[cur].kind == TypeKind.Ptr && g_types[cur].inner == inner && g_types[cur].flags == flags {
             return cur
         }
-        slot = (slot + 1) & HT_TYPE_MASK
+        slot = (slot + 1) & g_ht_type_mask
     }
+    types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
     g_types[id].kind = TypeKind.Ptr
@@ -235,6 +296,8 @@ fn type_make_ptr(inner: i64, flags: i64) -> i64 {
     g_types[id].count = 0
     g_types[id].flags = flags
     g_ht_type[slot] = id
+    g_ht_type_used += 1
+    if g_ht_type_used * 2 >= g_ht_type_mask + 1 { type_ht_rehash() }
     return id
 }
 
@@ -246,8 +309,9 @@ fn type_make_slice(inner: i64) -> i64 {
         if g_types[cur].kind == TypeKind.Slice && g_types[cur].inner == inner {
             return cur
         }
-        slot = (slot + 1) & HT_TYPE_MASK
+        slot = (slot + 1) & g_ht_type_mask
     }
+    types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
     g_types[id].kind = TypeKind.Slice
@@ -256,6 +320,8 @@ fn type_make_slice(inner: i64) -> i64 {
     g_types[id].inner = inner
     g_types[id].count = 0
     g_ht_type[slot] = id
+    g_ht_type_used += 1
+    if g_ht_type_used * 2 >= g_ht_type_mask + 1 { type_ht_rehash() }
     return id
 }
 
@@ -267,10 +333,11 @@ fn type_make_array(inner: i64, count: i64) -> i64 {
         if g_types[cur].kind == TypeKind.Array && g_types[cur].inner == inner && g_types[cur].count == count {
             return cur
         }
-        slot = (slot + 1) & HT_TYPE_MASK
+        slot = (slot + 1) & g_ht_type_mask
     }
     let esz = type_sizeof(inner)
     let eal = type_alignof(inner)
+    types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
     g_types[id].kind = TypeKind.Array
@@ -279,10 +346,13 @@ fn type_make_array(inner: i64, count: i64) -> i64 {
     g_types[id].inner = inner
     g_types[id].count = count
     g_ht_type[slot] = id
+    g_ht_type_used += 1
+    if g_ht_type_used * 2 >= g_ht_type_mask + 1 { type_ht_rehash() }
     return id
 }
 
 fn type_make_fnptr(ret_tid: i64, pstart: i64, pcnt: i64) -> i64 {
+    types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
     g_types[id].kind = TypeKind.FnPtr
@@ -376,32 +446,53 @@ fn type_is_aggregate(tid: i64) -> bool {
     return k == TypeKind.Struct || k == TypeKind.Union || k == TypeKind.Array || k == TypeKind.Slice
 }
 
+fn struct_ht_rehash() {
+    let old_len = g_ht_struct_mask + 1
+    let new_len = old_len * 2
+    let new_mask = new_len - 1
+    let nht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    var hi: i64 = 0
+    while hi < new_len { nht[hi] = -1; hi += 1 }
+    let old_ht = g_ht_struct
+    g_ht_struct = nht
+    g_ht_struct_mask = new_mask
+    var i: i64 = 0
+    while i < g_struct_cnt {
+        var slot = (g_structs[i].name_hash as i64) & g_ht_struct_mask
+        while g_ht_struct[slot] >= 0 { slot = (slot + 1) & g_ht_struct_mask }
+        g_ht_struct[slot] = i
+        i += 1
+    }
+    sys_munmap(old_ht as *u8, align_up(old_len * sizeof(i64), 4096))
+}
+
 fn struct_ht_put(h: u64, sid: i64) {
-    var slot = (h as i64) & HT_STRUCT_MASK
+    var slot = (h as i64) & g_ht_struct_mask
     while g_ht_struct[slot] >= 0 {
-        slot = (slot + 1) & HT_STRUCT_MASK
+        slot = (slot + 1) & g_ht_struct_mask
     }
     g_ht_struct[slot] = sid
+    if g_struct_cnt * 2 >= g_ht_struct_mask + 1 { struct_ht_rehash() }
 }
 
 fn struct_find(h: u64) -> i64 {
-    var slot = (h as i64) & HT_STRUCT_MASK
+    var slot = (h as i64) & g_ht_struct_mask
     while true {
         let idx = g_ht_struct[slot]
         if idx < 0 { return -1 }
         if g_structs[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_STRUCT_MASK
+        slot = (slot + 1) & g_ht_struct_mask
     }
     return -1
 }
 
 fn struct_find_mod(mh: u64, h: u64) -> i64 {
-    var slot = (h as i64) & HT_STRUCT_MASK
+    var slot = (h as i64) & g_ht_struct_mask
     while true {
         let idx = g_ht_struct[slot]
         if idx < 0 { return -1 }
         if g_structs[idx].mod_hash == mh && g_structs[idx].name_hash == h { return idx }
-        slot = (slot + 1) & HT_STRUCT_MASK
+        slot = (slot + 1) & g_ht_struct_mask
     }
     return -1
 }
@@ -418,6 +509,8 @@ fn struct_register_mod(mh: u64, name_ptr: *u8, name_len: i64, is_union: i64, is_
     if existing >= 0 {
         return existing
     }
+    structs_ensure_cap(g_struct_cnt + 1)
+    types_ensure_cap(g_type_cnt + 1)
     let sid = g_struct_cnt
     g_struct_cnt += 1
     let tid = g_type_cnt
@@ -467,6 +560,9 @@ fn field_find(sid: i64, fhash: u64) -> i64 {
 }
 
 fn enum_var_add_mod(mh: u64, ehash: u64, vhash: u64, val: i64) {
+    if g_enum_var_cnt >= g_enum_var_cap {
+        g_enum_vars = mmap_grow_buf(g_enum_vars as *u8, g_enum_var_cap, sizeof(EnumVariant), g_enum_var_cnt + 1, &g_enum_var_cap) as *EnumVariant
+    }
     let idx = g_enum_var_cnt
     g_enum_var_cnt += 1
     g_enum_vars[idx].mod_hash = mh
@@ -536,6 +632,9 @@ fn enum_type_exists_cur(mh: u64, ehash: u64) -> bool {
 }
 
 fn alias_add_mod(mh: u64, h: u64, tid: i64) {
+    if g_alias_cnt >= g_alias_cap {
+        g_aliases = mmap_grow_buf(g_aliases as *u8, g_alias_cap, sizeof(TypeAlias), g_alias_cnt + 1, &g_alias_cap) as *TypeAlias
+    }
     let idx = g_alias_cnt
     g_alias_cnt += 1
     g_aliases[idx].mod_hash = mh

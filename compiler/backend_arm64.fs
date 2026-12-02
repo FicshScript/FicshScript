@@ -917,8 +917,7 @@ fn a64_codegen_fn(fi: i64) {
     // --- Lower Every IR Instruction ---
     g_jmp_patch_cnt = 0
     g_cold_cnt = 0
-    var ret_patches: [256]i64
-    var ret_patch_cnt: i64 = 0
+    g_ret_patch_cnt = 0
     var acnt: i64 = 0
 
     let start = g_funcs[fi].ir_start
@@ -1249,9 +1248,7 @@ fn a64_codegen_fn(fi: i64) {
                     var bcc = cc
                     if nxt.op == IROp.BrZ { bcc = cc ^ 1 }
                     let p = a64_b_cond_patch(bcc)
-                    g_jmp_patch_off[g_jmp_patch_cnt] = p
-                    g_jmp_patch_lbl[g_jmp_patch_cnt] = nxt.imm
-                    g_jmp_patch_cnt += 1
+                    ra_push_jmp_patch(p, nxt.imm)
                     i = j + 1
                     continue
                 } else if nxt.op == IROp.Select {
@@ -1312,9 +1309,7 @@ fn a64_codegen_fn(fi: i64) {
                     var bcc = cc
                     if nxt.op == IROp.BrZ { bcc = cc ^ 1 }
                     let p = a64_b_cond_patch(bcc)
-                    g_jmp_patch_off[g_jmp_patch_cnt] = p
-                    g_jmp_patch_lbl[g_jmp_patch_cnt] = nxt.imm
-                    g_jmp_patch_cnt += 1
+                    ra_push_jmp_patch(p, nxt.imm)
                     i = j + 1
                     continue
                 }
@@ -1570,9 +1565,7 @@ fn a64_codegen_fn(fi: i64) {
         // --- Control Flow ---
         if op == IROp.Jmp {
             let p = a64_b_patch()
-            g_jmp_patch_off[g_jmp_patch_cnt] = p
-            g_jmp_patch_lbl[g_jmp_patch_cnt] = inst.imm
-            g_jmp_patch_cnt += 1
+            ra_push_jmp_patch(p, inst.imm)
             i += 1
             continue
         }
@@ -1581,9 +1574,7 @@ fn a64_codegen_fn(fi: i64) {
             var p: i64 = 0
             if op == IROp.BrZ { p = a64_cbz_patch(cr) }
             else              { p = a64_cbnz_patch(cr) }
-            g_jmp_patch_off[g_jmp_patch_cnt] = p
-            g_jmp_patch_lbl[g_jmp_patch_cnt] = inst.imm
-            g_jmp_patch_cnt += 1
+            ra_push_jmp_patch(p, inst.imm)
             i += 1
             continue
         }
@@ -1673,24 +1664,14 @@ fn a64_codegen_fn(fi: i64) {
             let lr_r = a64_load_gpr(inst.b, A64_X1)
             a64_cmp_rr(ir_r, lr_r)
             let j_trap = a64_b_cond_patch(A64_CC_CS) // b.hs (unsigned >=)
-            if g_cold_cnt < 4096 {
-                g_cold_patch[g_cold_cnt] = j_trap
-                g_cold_kind[g_cold_cnt]  = 1
-                g_cold_line[g_cold_cnt]  = inst.imm
-                g_cold_cnt += 1
-            }
+            ra_push_cold_trap(j_trap, 1, inst.imm)
             i += 1
             continue
         }
         if op == IROp.NullTrap {
             let pr = a64_load_gpr(inst.a, A64_X0)
             let j_trap = a64_cbz_patch(pr)
-            if g_cold_cnt < 4096 {
-                g_cold_patch[g_cold_cnt] = j_trap
-                g_cold_kind[g_cold_cnt]  = 2
-                g_cold_line[g_cold_cnt]  = inst.imm
-                g_cold_cnt += 1
-            }
+            ra_push_cold_trap(j_trap, 2, inst.imm)
             i += 1
             continue
         }
@@ -1780,8 +1761,7 @@ fn a64_codegen_fn(fi: i64) {
             }
             if i != cnt - 1 {
                 let p = a64_b_patch()
-                ret_patches[ret_patch_cnt] = p
-                ret_patch_cnt += 1
+                ra_push_ret_patch(p)
             }
             i += 1
             continue
@@ -1929,8 +1909,8 @@ fn a64_codegen_fn(fi: i64) {
     // --- Epilogue ---
     let epilogue_off = g_code.len
     var rp: i64 = 0
-    while rp < ret_patch_cnt {
-        a64_patch_branch(ret_patches[rp], epilogue_off)
+    while rp < g_ret_patch_cnt {
+        a64_patch_branch(g_ret_patch_off[rp], epilogue_off)
         rp += 1
     }
 
