@@ -261,6 +261,17 @@ fn a64_mvn(rd: i64, rm: i64) {
     a64_emit(0xAA2003E0 | ((rm & 31) << 16) | (rd & 31))
 }
 
+// 32-bit W-register ALU (automatically zero-extends result to 64 bits -> eliminates UXTW on u32)
+fn a64_add32_imm(rd: i64, rn: i64, imm12: i64) { a64_emit(0x11000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_sub32_imm(rd: i64, rn: i64, imm12: i64) { a64_emit(0x51000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_add32_rr(rd: i64, rn: i64, rm: i64)     { a64_emit(0x0B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_sub32_rr(rd: i64, rn: i64, rm: i64)     { a64_emit(0x4B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_neg32(rd: i64, rm: i64)                 { a64_sub32_rr(rd, A64_XZR, rm) }
+fn a64_and32_rr(rd: i64, rn: i64, rm: i64)     { a64_emit(0x0A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_orr32_rr(rd: i64, rn: i64, rm: i64)     { a64_emit(0x2A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_eor32_rr(rd: i64, rn: i64, rm: i64)     { a64_emit(0x4A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+fn a64_mvn32(rd: i64, rm: i64)                 { a64_emit(0x2A2003E0 | ((rm & 31) << 16) | (rd & 31)) }
+
 fn a64_cmp_rr(rn: i64, rm: i64) {
     a64_emit(0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5))
 }
@@ -463,6 +474,28 @@ fn a64_ldr_f64(vt: i64, rn: i64, disp: i64)  { a64_ldr_uoff(0xFD400000, 3, vt, r
 fn a64_str_f64(vt: i64, rn: i64, disp: i64)  { a64_ldr_uoff(0xFD000000, 3, vt, rn, disp) }
 fn a64_ldr_v128(vt: i64, rn: i64, disp: i64) { a64_ldr_uoff(0x3DC00000, 4, vt, rn, disp) }
 fn a64_str_v128(vt: i64, rn: i64, disp: i64) { a64_ldr_uoff(0x3D800000, 4, vt, rn, disp) }
+
+// Scaled Register-Offset Loads & Stores: LDR/STR Rt, [Rn, Rm, LSL #(scaled ? log2(sz) : 0)] (ARMv8.0-A)
+fn a64_ldr_reg(opc_base: i64, scaled: i64, rt: i64, rn: i64, rm: i64) {
+    a64_emit(opc_base | ((rm & 31) << 16) | ((scaled & 1) << 12) | ((rn & 31) << 5) | (rt & 31))
+}
+fn a64_ldr64_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0xF8606800, sc, rt, rn, rm) }
+fn a64_str64_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0xF8206800, sc, rt, rn, rm) }
+fn a64_ldr32_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0xB8606800, sc, rt, rn, rm) }
+fn a64_ldrsw_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0xB8A06800, sc, rt, rn, rm) }
+fn a64_str32_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0xB8206800, sc, rt, rn, rm) }
+fn a64_ldrh_reg(rt: i64, rn: i64, rm: i64, sc: i64)     { a64_ldr_reg(0x78606800, sc, rt, rn, rm) }
+fn a64_ldrsh_reg(rt: i64, rn: i64, rm: i64, sc: i64)    { a64_ldr_reg(0x78A06800, sc, rt, rn, rm) }
+fn a64_strh_reg(rt: i64, rn: i64, rm: i64, sc: i64)     { a64_ldr_reg(0x78206800, sc, rt, rn, rm) }
+fn a64_ldrb_reg(rt: i64, rn: i64, rm: i64)              { a64_ldr_reg(0x38606800, 0, rt, rn, rm) }
+fn a64_ldrsb_reg(rt: i64, rn: i64, rm: i64)             { a64_ldr_reg(0x38A06800, 0, rt, rn, rm) }
+fn a64_strb_reg(rt: i64, rn: i64, rm: i64)              { a64_ldr_reg(0x38206800, 0, rt, rn, rm) }
+fn a64_ldr_f32_reg(vt: i64, rn: i64, rm: i64, sc: i64)  { a64_ldr_reg(0xBC606800, sc, vt, rn, rm) }
+fn a64_str_f32_reg(vt: i64, rn: i64, rm: i64, sc: i64)  { a64_ldr_reg(0xBC206800, sc, vt, rn, rm) }
+fn a64_ldr_f64_reg(vt: i64, rn: i64, rm: i64, sc: i64)  { a64_ldr_reg(0xFC606800, sc, vt, rn, rm) }
+fn a64_str_f64_reg(vt: i64, rn: i64, rm: i64, sc: i64)  { a64_ldr_reg(0xFC206800, sc, vt, rn, rm) }
+fn a64_ldr_v128_reg(vt: i64, rn: i64, rm: i64, sc: i64) { a64_ldr_reg(0x3CE06800, sc, vt, rn, rm) }
+fn a64_str_v128_reg(vt: i64, rn: i64, rm: i64, sc: i64) { a64_ldr_reg(0x3CA06800, sc, vt, rn, rm) }
 
 // --- Atomics: ARMv8.0-A LL/SC & ARMv8.1-A LSE ---
 // sz_code: 0=1B, 1=2B, 2=4B, 3=8B

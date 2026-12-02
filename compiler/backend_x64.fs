@@ -440,68 +440,151 @@ fn emit_store_le_bytes(base: i64, off: i64, src_gpr: i64, rem: i64) {
     }
 }
 
+fn emit_jmp_to_lbl(lbl: i64) {
+    let tgt = g_lbl_code_off[lbl]
+    if tgt >= 0 {
+        let rel = tgt - (g_code.len + 2)
+        if rel >= -128 && rel <= 127 {
+            enc_jmp_rel8(rel)
+            return
+        }
+    }
+    let p = enc_jmp_rel32()
+    ra_push_jmp_patch(p, lbl)
+}
+
+fn emit_jcc_to_lbl(cc: i64, lbl: i64) {
+    let tgt = g_lbl_code_off[lbl]
+    if tgt >= 0 {
+        let rel = tgt - (g_code.len + 2)
+        if rel >= -128 && rel <= 127 {
+            enc_jcc_rel8(cc, rel)
+            return
+        }
+    }
+    let p = enc_jcc_rel32(cc)
+    ra_push_jmp_patch(p, lbl)
+}
+
 // Emit a complete function call (SysV or Win64, incl. by-value aggregates) or Linux syscall
 fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64) {
     let op = call_inst.op
 
-    // Fast direct-register call path: skips [rsp + g_call_stage_off] round-trips for plain scalar calls
+    // Fast direct-register call path: skips [rsp + g_call_stage_off] round-trips for scalar GPR + XMM calls
     if (op == IROp.Call || op == IROp.CallExtern) && !type_is_aggregate(call_inst.tid) && call_inst.sret < 0 {
         var abi_h: i64 = AbiKind.Default
         var is_var: i64 = 0
         if op == IROp.Call       { abi_h = g_funcs[call_inst.imm].abi }
         else if op == IROp.CallExtern { abi_h = g_ext_fns[call_inst.imm].abi; is_var = g_ext_fns[call_inst.imm].is_variadic }
         let fast_win = (effective_abi(abi_h) == AbiKind.Win64)
-        var max_r: i64 = 6
-        if fast_win { max_r = 4 }
-        if acnt <= max_r {
-            var dregs: [6]i64
+        var dregs: [6]i64
+        if fast_win {
+            dregs[0] = REG_RCX; dregs[1] = REG_RDX; dregs[2] = REG_R8; dregs[3] = REG_R9
+        } else {
+            dregs[0] = REG_RDI; dregs[1] = REG_RSI; dregs[2] = REG_RDX
+            dregs[3] = REG_RCX; dregs[4] = REG_R8;  dregs[5] = REG_R9
+        }
+        var can_direct: bool = true
+        var g_dst: [6]i64
+        var g_cnt: i64 = 0
+        var f_dst: [8]i64
+        var f_cnt: i64 = 0
+        var fi: i64 = 0
+        while fi < acnt {
+            let at = arg_t[fi]
+            if type_is_aggregate(at) || type_is_avx2(at) { can_direct = false; break }
             if fast_win {
-                dregs[0] = REG_RCX; dregs[1] = REG_RDX; dregs[2] = REG_R8; dregs[3] = REG_R9
-            } else {
-                dregs[0] = REG_RDI; dregs[1] = REG_RSI; dregs[2] = REG_RDX
-                dregs[3] = REG_RCX; dregs[4] = REG_R8;  dregs[5] = REG_R9
-            }
-            var can_direct: bool = true
-            var fi: i64 = 0
-            while fi < acnt {
-                if type_is_aggregate(arg_t[fi]) || type_is_xmm(arg_t[fi]) { can_direct = false; break }
-                let sr = g_ra_reg[arg_v[fi]]
-                // Check if source reg collides with an earlier target ABI reg we already overwrote
-                var fj: i64 = 0
-                while fj < fi {
-                    if sr >= 0 && sr == dregs[fj] { can_direct = false; break }
-                    fj += 1
+                if fi >= 4 { can_direct = false; break }
+                if type_is_xmm(at) {
+                    if is_var != 0 { can_direct = false; break }
+                    let sr = g_ra_reg[arg_v[fi]]
+                    var fj: i64 = 0
+                    while fj < f_cnt {
+                        if sr >= 0 && sr == f_dst[fj] { can_direct = false; break }
+                        fj += 1
+                    }
+                    if !can_direct { break }
+                    f_dst[f_cnt] = fi
+                    f_cnt += 1
+                } else {
+                    let sr = g_ra_reg[arg_v[fi]]
+                    var gj: i64 = 0
+                    while gj < g_cnt {
+                        if sr >= 0 && sr == g_dst[gj] { can_direct = false; break }
+                        gj += 1
+                    }
+                    if !can_direct { break }
+                    g_dst[g_cnt] = dregs[fi]
+                    g_cnt += 1
                 }
-                if !can_direct { break }
+            } else {
+                if type_is_xmm(at) {
+                    if f_cnt >= 8 { can_direct = false; break }
+                    let sr = g_ra_reg[arg_v[fi]]
+                    var fj: i64 = 0
+                    while fj < f_cnt {
+                        if sr >= 0 && sr == f_dst[fj] { can_direct = false; break }
+                        fj += 1
+                    }
+                    if !can_direct { break }
+                    f_dst[f_cnt] = f_cnt
+                    f_cnt += 1
+                } else {
+                    if g_cnt >= 6 { can_direct = false; break }
+                    let sr = g_ra_reg[arg_v[fi]]
+                    var gj: i64 = 0
+                    while gj < g_cnt {
+                        if sr >= 0 && sr == g_dst[gj] { can_direct = false; break }
+                        gj += 1
+                    }
+                    if !can_direct { break }
+                    g_dst[g_cnt] = dregs[g_cnt]
+                    g_cnt += 1
+                }
+            }
+            fi += 1
+        }
+        if can_direct {
+            var gi: i64 = 0
+            var xi: i64 = 0
+            fi = 0
+            while fi < acnt {
+                if type_is_xmm(arg_t[fi]) {
+                    var dx = xi
+                    if fast_win { dx = fi }
+                    load_xmm_into(arg_v[fi], dx)
+                    xi += 1
+                } else {
+                    var dg = dregs[gi]
+                    if fast_win { dg = dregs[fi] }
+                    load_gpr_into(arg_v[fi], dg)
+                    gi += 1
+                }
                 fi += 1
             }
-            if can_direct {
-                fi = 0
-                while fi < acnt {
-                    load_gpr_into(arg_v[fi], dregs[fi])
-                    fi += 1
-                }
-                if !fast_win && is_var != 0 {
-                    enc_mov_ri64(REG_RAX, 0)
-                }
-                if op == IROp.Call {
-                    let p = enc_call_rel32()
-                    add_reloc(RelocKind.FnCall, p, call_inst.imm)
-                } else {
-                    let p = enc_call_rip_ind()
-                    add_reloc(RelocKind.ImportSlot, p, g_ext_fns[call_inst.imm].got_slot_idx)
-                }
-                if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
-                    if type_is_xmm(call_inst.tid) {
-                        store_xmm_from(call_inst.dst, 0)
-                    } else if op == IROp.CallExtern {
-                        store_gpr_from_normalized(call_inst.dst, REG_RAX, call_inst.tid)
-                    } else {
-                        store_gpr_from(call_inst.dst, REG_RAX)
-                    }
-                }
-                return
+            if !fast_win && is_var != 0 {
+                enc_mov_ri64(REG_RAX, xi)
             }
+            if g_fn_uses_avx2 != 0 && !type_is_avx2(call_inst.tid) {
+                enc_vzeroupper()
+            }
+            if op == IROp.Call {
+                let p = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p, call_inst.imm)
+            } else {
+                let p = enc_call_rip_ind()
+                add_reloc(RelocKind.ImportSlot, p, g_ext_fns[call_inst.imm].got_slot_idx)
+            }
+            if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
+                if type_is_xmm(call_inst.tid) {
+                    store_xmm_from(call_inst.dst, 0)
+                } else if op == IROp.CallExtern {
+                    store_gpr_from_normalized(call_inst.dst, REG_RAX, call_inst.tid)
+                } else {
+                    store_gpr_from(call_inst.dst, REG_RAX)
+                }
+            }
+            return
         }
     }
 
@@ -812,6 +895,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
 fn codegen_fn(fi: i64) {
     ra_allocate_fn(fi)
     g_cold_cnt = 0
+    g_mc_cold_cnt = 0
 
     // 16-byte align function entry (omit padding at -Oz for minimal binary size)
     if g_opt_size < 2 {
@@ -821,60 +905,98 @@ fn codegen_fn(fi: i64) {
 
     let abi = effective_abi(g_funcs[fi].abi)
     let is_win = (abi == AbiKind.Win64)
-
-    // --- Prologue ---
-    enc_push(REG_RBP)
-    enc_mov_rr(REG_RBP, REG_RSP)
-
-    // Push used callee-saved GPRs
-    var r: i64 = 0
-    while r < 16 {
-        if (g_used_callee_gpr & (1 << r)) != 0 {
-            enc_push(r)
-        }
-        r += 1
-    }
-
-    // Allocate stack frame (with Win64 __chkstk probe when > 4096 bytes)
-    if g_frame_stack_bytes > 0 {
-        if is_win && g_frame_stack_bytes > 4096 {
-            // Inline Win64 stack page probing loop (touches every 4096B guard page)
-            enc_mov_ri64(REG_R11, g_frame_stack_bytes)
-            let loop_top = g_code.len
-            enc_alu_ri(5, REG_RSP, 4096)         // sub rsp, 4096
-            enc_mov_ri64(REG_RAX, 0)
-            enc_store64(REG_RSP, 0, REG_RAX)     // probe page
-            enc_alu_ri(5, REG_R11, 4096)         // sub r11, 4096
-            enc_alu_ri(7, REG_R11, 4096)         // cmp r11, 4096
-            let j_probe = enc_jcc_rel32(7)       // ja loop_top
-            buf_patch32(&g_code, j_probe, loop_top - (j_probe + 4))
-            enc_alu_rr(0x29, REG_RSP, REG_R11)   // sub rsp, r11
-        } else {
-            enc_alu_ri(5, REG_RSP, g_frame_stack_bytes)
-        }
-    }
-
-    // Save used Win64 callee-saved XMM6..XMM15 right below saved GPRs
-    var saved_gpr_cnt: i64 = 0
-    r = 0
-    while r < 16 {
-        if (g_used_callee_gpr & (1 << r)) != 0 { saved_gpr_cnt += 1 }
-        r += 1
-    }
-    var xmm_save_off = -align_up(saved_gpr_cnt * 8 + 16, 16)
-    r = 6
-    while r <= 15 {
-        if (g_used_callee_xmm & (1 << r)) != 0 {
-            enc_store_v128(REG_RBP, xmm_save_off, r)
-            xmm_save_off -= 16
-        }
-        r += 1
-    }
-
-    // --- Copy Incoming Parameters (incl. hidden sret & by-value aggregates) ---
     let sstart = g_funcs[fi].slot_start
     let pcnt   = g_funcs[fi].param_cnt
     let fn_use_sret = agg_uses_sret(g_funcs[fi].ret_tid, is_win)
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+
+    // Check if SysV leaf function can be completely frameless (0 prologue / 1-byte `ret` epilogue)
+    var is_frameless_leaf: bool = false
+    if !is_win && g_has_calls == 0 && g_used_callee_gpr == 0 && g_used_callee_xmm == 0 &&
+       g_frame_stack_bytes == 0 && !fn_use_sret {
+        var fl_ok: bool = true
+        var pic: i64 = 0
+        var pfc: i64 = 0
+        var psi: i64 = 0
+        while psi < g_funcs[fi].slot_count {
+            let sl = &g_all_slots[sstart + psi]
+            if sl.home_vreg < 0 { fl_ok = false; break }
+            if psi < pcnt {
+                if type_is_aggregate(sl.type_id) { fl_ok = false; break }
+                if type_is_xmm(sl.type_id) { pfc += 1 } else { pic += 1 }
+            }
+            psi += 1
+        }
+        if pic > 6 || pfc > 8 { fl_ok = false }
+        if fl_ok {
+            var si2: i64 = 0
+            while si2 < cnt {
+                let sop = g_ir[start + si2].op
+                if sop == IROp.BoundsTrap || sop == IROp.NullTrap || sop == IROp.MemCheck || sop == IROp.ProvCheck ||
+                   sop == IROp.SlotLoad || sop == IROp.SlotStore || sop == IROp.LeaLocal {
+                    fl_ok = false; break
+                }
+                si2 += 1
+            }
+        }
+        is_frameless_leaf = fl_ok
+    }
+
+    // --- Prologue ---
+    var r: i64 = 0
+    var saved_gpr_cnt: i64 = 0
+    var xmm_save_off: i64 = 0
+    if !is_frameless_leaf {
+        enc_push(REG_RBP)
+        enc_mov_rr(REG_RBP, REG_RSP)
+
+        // Push used callee-saved GPRs
+        r = 0
+        while r < 16 {
+            if (g_used_callee_gpr & (1 << r)) != 0 {
+                enc_push(r)
+            }
+            r += 1
+        }
+
+        // Allocate stack frame (with Win64 __chkstk probe when > 4096 bytes)
+        if g_frame_stack_bytes > 0 {
+            if is_win && g_frame_stack_bytes > 4096 {
+                // Inline Win64 stack page probing loop (touches every 4096B guard page)
+                enc_mov_ri64(REG_R11, g_frame_stack_bytes)
+                let loop_top = g_code.len
+                enc_alu_ri(5, REG_RSP, 4096)         // sub rsp, 4096
+                enc_mov_ri64(REG_RAX, 0)
+                enc_store64(REG_RSP, 0, REG_RAX)     // probe page
+                enc_alu_ri(5, REG_R11, 4096)         // sub r11, 4096
+                enc_alu_ri(7, REG_R11, 4096)         // cmp r11, 4096
+                let j_probe = enc_jcc_rel32(7)       // ja loop_top
+                buf_patch32(&g_code, j_probe, loop_top - (j_probe + 4))
+                enc_alu_rr(0x29, REG_RSP, REG_R11)   // sub rsp, r11
+            } else {
+                enc_alu_ri(5, REG_RSP, g_frame_stack_bytes)
+            }
+        }
+
+        // Save used Win64 callee-saved XMM6..XMM15 right below saved GPRs
+        r = 0
+        while r < 16 {
+            if (g_used_callee_gpr & (1 << r)) != 0 { saved_gpr_cnt += 1 }
+            r += 1
+        }
+        xmm_save_off = -align_up(saved_gpr_cnt * 8 + 16, 16)
+        r = 6
+        while r <= 15 {
+            if (g_used_callee_xmm & (1 << r)) != 0 {
+                enc_store_v128(REG_RBP, xmm_save_off, r)
+                xmm_save_off -= 16
+            }
+            r += 1
+        }
+    }
+
+    // --- Copy Incoming Parameters (incl. hidden sret & by-value aggregates) ---
     if is_win {
         var wregs: [4]i64
         wregs[0] = REG_RCX
@@ -1043,8 +1165,6 @@ fn codegen_fn(fi: i64) {
     g_ret_patch_cnt = 0
     var acnt: i64 = 0
 
-    let start = g_funcs[fi].ir_start
-    let cnt   = g_funcs[fi].ir_count
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -1083,7 +1203,9 @@ fn codegen_fn(fi: i64) {
         if op == IROp.ConstF {
             var dx: i64 = 0
             if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { dx = g_ra_reg[inst.dst] }
-            if inst.tid == TID_F32 {
+            if inst.imm == 0 {
+                enc_sse_rr(0, 0x57, dx, dx) // xorps dx, dx (3B, zero-latency idiom)
+            } else if inst.tid == TID_F32 {
                 enc_mov_ri64(REG_RAX, inst.imm & 0xFFFFFFFF)
                 enc_movd_xmm_gpr(dx, REG_RAX)
             } else {
@@ -1127,6 +1249,26 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.LeaGlobal {
+            // Fuse single-use `t = LeaGlobal(g); dst = Load(t, 0, tid64_gpr)` -> direct `mov dr, [rip + disp32]`
+            if inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                if j < cnt {
+                    let nxt = &g_ir[start + j]
+                    if nxt.op == IROp.Load && nxt.a == inst.dst && nxt.imm == 0 &&
+                       !type_is_xmm(nxt.tid) && !type_is_aggregate(nxt.tid) && type_sizeof(nxt.tid) == 8 {
+                        let gl = &g_globals[inst.imm]
+                        var dr = REG_RAX
+                        if nxt.dst >= 0 && g_ra_reg[nxt.dst] >= 0 { dr = g_ra_reg[nxt.dst] }
+                        let p = enc_mov_r64_rip(dr)
+                        if gl.has_init != 0 { add_reloc(RelocKind.GlobalData, p, gl.data_off) }
+                        else                { add_reloc(RelocKind.GlobalBss, p, gl.bss_off) }
+                        if nxt.dst >= 0 && g_ra_reg[nxt.dst] < 0 { store_gpr_from(nxt.dst, dr) }
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
             let gl = &g_globals[inst.imm]
             var dr = REG_RAX
             if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
@@ -1185,14 +1327,36 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Memcpy {
-            // Save RDI/RSI (callee-saved on Win64) around rep movsb
+            let sz = inst.imm
+            if sz <= 0 { i += 1; continue }
+            if sz <= 64 {
+                let dst_r = load_gpr(inst.a, REG_RAX)
+                let src_r = load_gpr(inst.b, REG_RDX)
+                var off: i64 = 0
+                while off + 16 <= sz {
+                    enc_load_v128(0, src_r, off)
+                    enc_store_v128(dst_r, off, 0)
+                    off += 16
+                }
+                while off + 8 <= sz {
+                    enc_load64(REG_RCX, src_r, off)
+                    enc_store64(dst_r, off, REG_RCX)
+                    off += 8
+                }
+                if off + 4 <= sz { enc_load32_u(REG_RCX, src_r, off); enc_store32(dst_r, off, REG_RCX); off += 4 }
+                if off + 2 <= sz { enc_load16_u(REG_RCX, src_r, off); enc_store16(dst_r, off, REG_RCX); off += 2 }
+                if off < sz      { enc_load8_u(REG_RCX, src_r, off);  enc_store8(dst_r, off, REG_RCX) }
+                i += 1
+                continue
+            }
+            // Save RDI/RSI (callee-saved on Win64) around rep movsb for large copies
             enc_push(REG_RDI)
             enc_push(REG_RSI)
             load_gpr_into(inst.a, REG_RAX)
             load_gpr_into(inst.b, REG_RDX)
             enc_mov_rr(REG_RDI, REG_RAX)
             enc_mov_rr(REG_RSI, REG_RDX)
-            enc_mov_ri64(REG_RCX, inst.imm)
+            enc_mov_ri64(REG_RCX, sz)
             buf_u8(&g_code, 0xF3); buf_u8(&g_code, 0xA4) // rep movsb
             enc_pop(REG_RSI)
             enc_pop(REG_RDI)
@@ -1200,21 +1364,40 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Memzero {
+            let sz = inst.imm
+            if sz <= 0 { i += 1; continue }
+            if sz <= 64 {
+                let dst_r = load_gpr(inst.a, REG_RAX)
+                if sz >= 16 { enc_sse_rr(0, 0x57, 0, 0) } // xorps xmm0, xmm0
+                var off: i64 = 0
+                while off + 16 <= sz {
+                    enc_store_v128(dst_r, off, 0)
+                    off += 16
+                }
+                if off < sz { enc_mov_ri64(REG_RCX, 0) }
+                while off + 8 <= sz { enc_store64(dst_r, off, REG_RCX); off += 8 }
+                if off + 4 <= sz    { enc_store32(dst_r, off, REG_RCX); off += 4 }
+                if off + 2 <= sz    { enc_store16(dst_r, off, REG_RCX); off += 2 }
+                if off < sz         { enc_store8(dst_r, off, REG_RCX) }
+                i += 1
+                continue
+            }
             enc_push(REG_RDI)
             load_gpr_into(inst.a, REG_RDI)
             enc_mov_ri64(REG_RAX, 0)
-            enc_mov_ri64(REG_RCX, inst.imm)
+            enc_mov_ri64(REG_RCX, sz)
             buf_u8(&g_code, 0xF3); buf_u8(&g_code, 0xAA) // rep stosb
             enc_pop(REG_RDI)
             i += 1
             continue
         }
 
-        // --- Integer Binary (Immediate-Folded + In-Place 2-Address Coalesced) ---
+        // --- Integer Binary (Immediate-Folded + 3-Op LEA + True 32-bit u32 + 2-Address Coalesced) ---
         if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
             let dr = g_ra_reg[inst.dst]
             let ar = g_ra_reg[inst.a]
-            let need_norm = (op == IROp.Add || op == IROp.Sub)
+            let is_u32 = (inst.tid == TID_U32)
+            let need_norm = (op == IROp.Add || op == IROp.Sub) && !is_u32
             var opc: i64 = 0x01
             var ext: i64 = 0
             if op == IROp.Sub      { opc = 0x29; ext = 5 }
@@ -1224,41 +1407,50 @@ fn codegen_fn(fi: i64) {
 
             if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
                 let imm = g_ra_cval[inst.b]
-                if op == IROp.Add && dr >= 0 && ar >= 0 && dr != ar {
+                if op == IROp.And && (imm == 0xFF || imm == 0xFFFF) {
+                    let ar2 = load_gpr(inst.a, REG_RAX)
+                    var out_r = REG_RAX
+                    if dr >= 0 { out_r = dr }
+                    if imm == 0xFF { enc_zext8(out_r, ar2) } else { enc_zext16(out_r, ar2) }
+                    if dr < 0 { store_gpr_from(inst.dst, out_r) }
+                } else if op == IROp.Add && dr >= 0 && ar >= 0 && dr != ar && !is_u32 {
                     enc_lea_disp(dr, ar, imm)
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
-                } else if op == IROp.Sub && dr >= 0 && ar >= 0 && dr != ar && imm > -2147483648 {
+                } else if op == IROp.Sub && dr >= 0 && ar >= 0 && dr != ar && imm > -2147483648 && !is_u32 {
                     enc_lea_disp(dr, ar, -imm)
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 {
                     if ar != dr { load_gpr_into(inst.a, dr) }
-                    enc_alu_ri(ext, dr, imm)
+                    if is_u32 { enc_alu32_ri(ext, dr, imm) } else { enc_alu_ri(ext, dr, imm) }
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
-                    enc_alu_ri(ext, REG_RAX, imm)
+                    if is_u32 { enc_alu32_ri(ext, REG_RAX, imm) } else { enc_alu_ri(ext, REG_RAX, imm) }
                     if need_norm { normalize_narrow_gpr(REG_RAX, inst.tid) }
                     store_gpr_from(inst.dst, REG_RAX)
                 }
             } else {
                 let br_raw = g_ra_reg[inst.b]
-                if dr >= 0 && dr == ar {
+                if op == IROp.Add && dr >= 0 && ar >= 0 && br_raw >= 0 && dr != ar && dr != br_raw {
+                    if is_u32 { enc_lea32_sib(dr, ar, br_raw, 1, 0) }
+                    else      { enc_lea_sib(dr, ar, br_raw, 1, 0); if need_norm { normalize_narrow_gpr(dr, inst.tid) } }
+                } else if dr >= 0 && dr == ar {
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_alu_rr(opc, dr, br)
+                    if is_u32 { enc_alu32_rr(opc, dr, br) } else { enc_alu_rr(opc, dr, br) }
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr == br_raw && op != IROp.Sub {
                     let ar2 = load_gpr(inst.a, REG_RCX)
-                    enc_alu_rr(opc, dr, ar2)
+                    if is_u32 { enc_alu32_rr(opc, dr, ar2) } else { enc_alu_rr(opc, dr, ar2) }
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr != br_raw {
                     load_gpr_into(inst.a, dr)
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_alu_rr(opc, dr, br)
+                    if is_u32 { enc_alu32_rr(opc, dr, br) } else { enc_alu_rr(opc, dr, br) }
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_alu_rr(opc, REG_RAX, br)
+                    if is_u32 { enc_alu32_rr(opc, REG_RAX, br) } else { enc_alu_rr(opc, REG_RAX, br) }
                     if need_norm { normalize_narrow_gpr(REG_RAX, inst.tid) }
                     store_gpr_from(inst.dst, REG_RAX)
                 }
@@ -1268,34 +1460,39 @@ fn codegen_fn(fi: i64) {
         }
         if op == IROp.Mul {
             let dr = g_ra_reg[inst.dst]
+            let is_u32 = (inst.tid == TID_U32)
             if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
+                let imm = g_ra_cval[inst.b]
                 let ar2 = load_gpr(inst.a, REG_RAX)
                 var out_r = REG_RAX
                 if dr >= 0 { out_r = dr }
-                enc_imul_rri(out_r, ar2, g_ra_cval[inst.b])
-                normalize_narrow_gpr(out_r, inst.tid)
+                if imm == 3 || imm == 5 || imm == 9 {
+                    if is_u32 { enc_lea32_sib(out_r, ar2, ar2, imm - 1, 0) }
+                    else      { enc_lea_sib(out_r, ar2, ar2, imm - 1, 0); normalize_narrow_gpr(out_r, inst.tid) }
+                } else if is_u32 {
+                    enc_imul32_rri(out_r, ar2, imm)
+                } else {
+                    enc_imul_rri(out_r, ar2, imm)
+                    normalize_narrow_gpr(out_r, inst.tid)
+                }
                 if dr < 0 { store_gpr_from(inst.dst, out_r) }
             } else {
                 let ar = g_ra_reg[inst.a]
                 let br_raw = g_ra_reg[inst.b]
                 if dr >= 0 && dr == ar {
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_imul_rr(dr, br)
-                    normalize_narrow_gpr(dr, inst.tid)
+                    if is_u32 { enc_imul32_rr(dr, br) } else { enc_imul_rr(dr, br); normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr == br_raw {
                     let ar2 = load_gpr(inst.a, REG_RCX)
-                    enc_imul_rr(dr, ar2)
-                    normalize_narrow_gpr(dr, inst.tid)
+                    if is_u32 { enc_imul32_rr(dr, ar2) } else { enc_imul_rr(dr, ar2); normalize_narrow_gpr(dr, inst.tid) }
                 } else if dr >= 0 && dr != br_raw {
                     load_gpr_into(inst.a, dr)
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_imul_rr(dr, br)
-                    normalize_narrow_gpr(dr, inst.tid)
+                    if is_u32 { enc_imul32_rr(dr, br) } else { enc_imul_rr(dr, br); normalize_narrow_gpr(dr, inst.tid) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     let br = load_gpr(inst.b, REG_RCX)
-                    enc_imul_rr(REG_RAX, br)
-                    normalize_narrow_gpr(REG_RAX, inst.tid)
+                    if is_u32 { enc_imul32_rr(REG_RAX, br) } else { enc_imul_rr(REG_RAX, br); normalize_narrow_gpr(REG_RAX, inst.tid) }
                     store_gpr_from(inst.dst, REG_RAX)
                 }
             }
@@ -1305,18 +1502,21 @@ fn codegen_fn(fi: i64) {
         if op == IROp.SDiv || op == IROp.SRem || op == IROp.UDiv || op == IROp.URem {
             load_gpr_into(inst.a, REG_RAX)
             load_gpr_into(inst.b, REG_RCX)
+            let is32 = (type_sizeof(inst.tid) <= 4)
+            let is_u32 = (inst.tid == TID_U32)
             if op == IROp.SDiv || op == IROp.SRem {
-                enc_cqo()
-                enc_idiv(REG_RCX)
+                if is32 { enc_cdq(); enc_idiv32(REG_RCX) }
+                else    { enc_cqo(); enc_idiv(REG_RCX) }
             } else {
                 enc_mov_ri64(REG_RDX, 0)
-                enc_udiv(REG_RCX)
+                if is32 { enc_udiv32(REG_RCX) }
+                else    { enc_udiv(REG_RCX) }
             }
             if op == IROp.SRem || op == IROp.URem {
-                normalize_narrow_gpr(REG_RDX, inst.tid)
+                if !is_u32 { normalize_narrow_gpr(REG_RDX, inst.tid) }
                 store_gpr_from(inst.dst, REG_RDX)
             } else {
-                normalize_narrow_gpr(REG_RAX, inst.tid)
+                if !is_u32 { normalize_narrow_gpr(REG_RAX, inst.tid) }
                 store_gpr_from(inst.dst, REG_RAX)
             }
             i += 1
@@ -1336,19 +1536,35 @@ fn codegen_fn(fi: i64) {
             if op == IROp.Shl      { sext = 4 }
             else if op == IROp.Shr { sext = 5 }
             let dr = g_ra_reg[inst.dst]
+            let ar = g_ra_reg[inst.a]
+            let is_u32 = (inst.tid == TID_U32)
             if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 &&
                g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
-                var out_r = REG_RAX
-                if dr >= 0 { out_r = dr }
-                if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
-                enc_shift_imm(sext, out_r, g_ra_cval[inst.b])
-                if op == IROp.Shl { normalize_narrow_gpr(out_r, inst.tid) }
-                if dr < 0 { store_gpr_from(inst.dst, out_r) }
+                let amt = g_ra_cval[inst.b]
+                if op == IROp.Shl && amt == 1 && dr >= 0 && ar >= 0 && dr != ar {
+                    if is_u32 { enc_lea32_sib(dr, ar, ar, 1, 0) }
+                    else      { enc_lea_sib(dr, ar, ar, 1, 0); normalize_narrow_gpr(dr, inst.tid) }
+                } else {
+                    var out_r = REG_RAX
+                    if dr >= 0 { out_r = dr }
+                    if ar != out_r { load_gpr_into(inst.a, out_r) }
+                    if is_u32 && (op == IROp.Shl || op == IROp.Shr) {
+                        enc_shift32_imm(sext, out_r, amt)
+                    } else {
+                        enc_shift_imm(sext, out_r, amt)
+                        if op == IROp.Shl { normalize_narrow_gpr(out_r, inst.tid) }
+                    }
+                    if dr < 0 { store_gpr_from(inst.dst, out_r) }
+                }
             } else {
                 load_gpr_into(inst.a, REG_RAX)
                 load_gpr_into(inst.b, REG_RCX)
-                enc_shift_cl(sext, REG_RAX)
-                if op == IROp.Shl { normalize_narrow_gpr(REG_RAX, inst.tid) }
+                if is_u32 && (op == IROp.Shl || op == IROp.Shr) {
+                    enc_shift32_cl(sext, REG_RAX)
+                } else {
+                    enc_shift_cl(sext, REG_RAX)
+                    if op == IROp.Shl { normalize_narrow_gpr(REG_RAX, inst.tid) }
+                }
                 store_gpr_from(inst.dst, REG_RAX)
             }
             i += 1
@@ -1356,22 +1572,24 @@ fn codegen_fn(fi: i64) {
         }
         if op == IROp.Neg {
             let dr = g_ra_reg[inst.dst]
+            let is_u32 = (inst.tid == TID_U32)
             var out_r = REG_RAX
             if dr >= 0 { out_r = dr }
             if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
-            enc_neg(out_r)
-            normalize_narrow_gpr(out_r, inst.tid)
+            if is_u32 { enc_neg32(out_r) }
+            else      { enc_neg(out_r); normalize_narrow_gpr(out_r, inst.tid) }
             if dr < 0 { store_gpr_from(inst.dst, out_r) }
             i += 1
             continue
         }
         if op == IROp.BitNot {
             let dr = g_ra_reg[inst.dst]
+            let is_u32 = (inst.tid == TID_U32)
             var out_r = REG_RAX
             if dr >= 0 { out_r = dr }
             if g_ra_reg[inst.a] != out_r { load_gpr_into(inst.a, out_r) }
-            enc_not(out_r)
-            normalize_narrow_gpr(out_r, inst.tid)
+            if is_u32 { enc_not32(out_r) }
+            else      { enc_not(out_r); normalize_narrow_gpr(out_r, inst.tid) }
             if dr < 0 { store_gpr_from(inst.dst, out_r) }
             i += 1
             continue
@@ -1440,8 +1658,7 @@ fn codegen_fn(fi: i64) {
                 }
                 var jcc_cc = cc
                 if nxt.op == IROp.BrZ { jcc_cc = cc ^ 1 }
-                let p = enc_jcc_rel32(jcc_cc)
-                ra_push_jmp_patch(p, nxt.imm)
+                emit_jcc_to_lbl(jcc_cc, nxt.imm)
                 i = j + 1
                 continue
             }
@@ -1507,25 +1724,66 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op >= IROp.FEq && op <= IROp.FGe {
+            // NaN-safe IEEE-754 float comparisons:
+            // Swap operands for FLt/FLe so JA/JAE (CF=0) naturally return FALSE on NaN with zero extra insns!
             let xa = load_xmm(inst.a, 0)
             let xb = load_xmm(inst.b, 1)
-            if inst.tid == TID_F32 { enc_sse_rr(0, 0x2E, xa, xb) }    // ucomiss
-            else                   { enc_sse_rr(0x66, 0x2E, xa, xb) } // ucomisd
-            var cc: i64 = 4
-            if op == IROp.FEq      { cc = 4 } // e
-            else if op == IROp.FNe { cc = 5 } // ne
-            else if op == IROp.FLt { cc = 2 } // b
-            else if op == IROp.FLe { cc = 6 } // be
-            else if op == IROp.FGt { cc = 7 } // a
-            else                   { cc = 3 } // ae
+            let swap_ord = (op == IROp.FLt || op == IROp.FLe)
+            var lhs_x = xa
+            var rhs_x = xb
+            if swap_ord { lhs_x = xb; rhs_x = xa }
+            if inst.tid == TID_F32 { enc_sse_rr(0, 0x2E, lhs_x, rhs_x) }    // ucomiss
+            else                   { enc_sse_rr(0x66, 0x2E, lhs_x, rhs_x) } // ucomisd
+
+            if op == IROp.FEq || op == IROp.FNe {
+                if inst.dst >= 0 && g_ra_fused_cmp[inst.dst] != 0 {
+                    var j = i + 1
+                    while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                    let nxt = &g_ir[start + j]
+                    // true iff (FEq: ZF=1 && PF=0) or (FNe: ZF=0 || PF=1)
+                    let want_eq = (op == IROp.FEq && nxt.op == IROp.BrNZ) || (op == IROp.FNe && nxt.op == IROp.BrZ)
+                    if want_eq {
+                        // jump to nxt.imm iff (ZF=1 && PF=0) -> jp +rel8_skip; je nxt.imm
+                        let j_skip_off = g_code.len
+                        enc_jcc_rel8(10, 0) // jp (PF=1) skip
+                        emit_jcc_to_lbl(4, nxt.imm) // je nxt.imm
+                        let skip_rel = g_code.len - (j_skip_off + 2)
+                        g_code.data[j_skip_off + 1] = (skip_rel & 0xFF) as u8
+                    } else {
+                        // jump to nxt.imm iff (ZF=0 || PF=1) -> jp nxt.imm; jne nxt.imm
+                        emit_jcc_to_lbl(10, nxt.imm) // jp nxt.imm
+                        emit_jcc_to_lbl(5, nxt.imm)  // jne nxt.imm
+                    }
+                    i = j + 1
+                    continue
+                }
+                var out_r = REG_RAX
+                if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { out_r = g_ra_reg[inst.dst] }
+                if op == IROp.FEq {
+                    enc_setcc_zext(4, out_r)     // sete + movzx
+                    enc_setcc_r8(11, REG_RCX)    // setnp cl
+                    enc_zext8(REG_RCX, REG_RCX)
+                    enc_alu32_rr(0x21, out_r, REG_RCX)
+                } else {
+                    enc_setcc_zext(5, out_r)     // setne + movzx
+                    enc_setcc_r8(10, REG_RCX)    // setp cl
+                    enc_zext8(REG_RCX, REG_RCX)
+                    enc_alu32_rr(0x09, out_r, REG_RCX)
+                }
+                if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { store_gpr_from(inst.dst, out_r) }
+                i += 1
+                continue
+            }
+
+            var cc: i64 = 7 // ja (CF=0 && ZF=0 -> strictly ordered >)
+            if op == IROp.FLe || op == IROp.FGe { cc = 3 } // jae (CF=0 -> ordered >=)
 
             if inst.dst >= 0 && g_ra_fused_cmp[inst.dst] != 0 {
                 var j = i + 1
                 while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
                 var jcc_cc = cc
                 if g_ir[start + j].op == IROp.BrZ { jcc_cc = cc ^ 1 }
-                let p = enc_jcc_rel32(jcc_cc)
-                ra_push_jmp_patch(p, g_ir[start + j].imm)
+                emit_jcc_to_lbl(jcc_cc, g_ir[start + j].imm)
                 i = j + 1
                 continue
             }
@@ -1903,18 +2161,15 @@ fn codegen_fn(fi: i64) {
 
         // --- Control Flow ---
         if op == IROp.Jmp {
-            let p = enc_jmp_rel32()
-            ra_push_jmp_patch(p, inst.imm)
+            emit_jmp_to_lbl(inst.imm)
             i += 1
             continue
         }
         if op == IROp.BrZ || op == IROp.BrNZ {
             let cr = load_gpr(inst.a, REG_RAX)
             enc_alu_rr(0x85, cr, cr) // test cr, cr
-            var p: i64 = 0
-            if op == IROp.BrZ { p = enc_jcc_rel32(4) } // jz
-            else              { p = enc_jcc_rel32(5) } // jnz
-            ra_push_jmp_patch(p, inst.imm)
+            if op == IROp.BrZ { emit_jcc_to_lbl(4, inst.imm) } // jz
+            else              { emit_jcc_to_lbl(5, inst.imm) } // jnz
             i += 1
             continue
         }
@@ -2027,9 +2282,13 @@ fn codegen_fn(fi: i64) {
         if op == IROp.BoundsTrap {
             // Hot path: 2 instructions (cmp + jae cold_stub), 0 cold bytes in hot loop
             let ir_r = load_gpr(inst.a, REG_RAX)
-            let lr_r = load_gpr(inst.b, REG_RCX)
-            enc_alu_rr(0x39, ir_r, lr_r)      // cmp ir_r, lr_r
-            let j_trap = enc_jcc_rel32(3)     // jae .cold_trap (unsigned >=)
+            if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
+                enc_alu_ri(7, ir_r, g_ra_cval[inst.b]) // cmp ir_r, imm32
+            } else {
+                let lr_r = load_gpr(inst.b, REG_RCX)
+                enc_alu_rr(0x39, ir_r, lr_r)           // cmp ir_r, lr_r
+            }
+            let j_trap = enc_jcc_rel32(3)              // jae .cold_trap (unsigned >=)
             ra_push_cold_trap(j_trap, 1, inst.imm)
             i += 1
             continue
@@ -2044,62 +2303,54 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.MemCheck {
-            // Strict heap access check with fast inline [min_addr, max_addr) FFI/stack bypass
-            if g_rt_fn_check_access >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
-                load_gpr_into(inst.a, REG_R11)
-                let p_min = enc_lea_rip(REG_RAX)
-                add_reloc(RelocKind.GlobalBss, p_min, g_globals[g_rt_gl_min_addr].bss_off)
-                enc_load64(REG_RAX, REG_RAX, 0)
-                enc_alu_rr(0x39, REG_R11, REG_RAX) // cmp r11, min_addr
-                let j_lo = enc_jcc_rel32(2)        // jb .skip
-                let p_max = enc_lea_rip(REG_RAX)
-                add_reloc(RelocKind.GlobalBss, p_max, g_globals[g_rt_gl_max_addr].bss_off)
-                enc_load64(REG_RAX, REG_RAX, 0)
-                enc_alu_rr(0x39, REG_R11, REG_RAX) // cmp r11, max_addr
-                let j_hi = enc_jcc_rel32(3)        // jae .skip
-                if is_win {
-                    enc_mov_rr(REG_RCX, REG_R11)
-                    enc_mov_ri64(REG_RDX, inst.imm)
-                    enc_mov_ri64(REG_R8, inst.aux)
+            // Inline MRU fast path (0 calls on hit) + out-of-line preserve-all cold stub (0 RA clobbers!)
+            if g_rt_fn_check_access >= 0 && g_rt_gl_mru_base >= 0 && g_rt_gl_mru_size >= 0 {
+                var asz = inst.imm
+                if asz <= 0 { asz = 1 }
+                load_gpr_into(inst.a, REG_RAX)
+                let p_mb = enc_sub_r64_rip(REG_RAX)
+                add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
+                let p_ms = enc_mov_r64_rip(REG_RCX)
+                add_reloc(RelocKind.GlobalBss, p_ms, g_globals[g_rt_gl_mru_size].bss_off)
+                if asz <= 2147483647 {
+                    enc_alu_ri(5, REG_RCX, asz)        // sub rcx, asz (CF=1 if mru_size < asz)
                 } else {
-                    enc_mov_rr(REG_RDI, REG_R11)
-                    enc_mov_ri64(REG_RSI, inst.imm)
-                    enc_mov_ri64(REG_RDX, inst.aux)
-                    enc_mov_ri64(REG_RAX, 0)
+                    enc_mov_ri64(REG_RDX, asz)
+                    enc_alu_rr(0x29, REG_RCX, REG_RDX)
                 }
-                let pc = enc_call_rel32()
-                add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
-                buf_patch32(&g_code, j_lo, g_code.len - (j_lo + 4))
-                buf_patch32(&g_code, j_hi, g_code.len - (j_hi + 4))
+                let j_lo = enc_jcc_rel32(2)            // jb .cold_mc
+                enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp rax, rcx
+                let j_hi = enc_jcc_rel32(7)            // ja .cold_mc
+                ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 0, inst.a, -1, asz, inst.aux)
             }
             i += 1
             continue
         }
         if op == IROp.ProvCheck {
-            // Spatial+temporal provenance check with fast max_addr == 0 bypass
-            if g_rt_fn_check_prov >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
-                load_gpr_into(inst.a, REG_R10)
-                load_gpr_into(inst.b, REG_R11)
-                let p_max = enc_lea_rip(REG_RAX)
-                add_reloc(RelocKind.GlobalBss, p_max, g_globals[g_rt_gl_max_addr].bss_off)
-                enc_load64(REG_RAX, REG_RAX, 0)
-                enc_alu_rr(0x85, REG_RAX, REG_RAX) // test max_addr, max_addr
-                let j_no = enc_jcc_rel32(4)        // jz .skip (no heap allocs yet)
-                if is_win {
-                    enc_mov_rr(REG_RCX, REG_R10)
-                    enc_mov_rr(REG_RDX, REG_R11)
-                    enc_mov_ri64(REG_R8, inst.imm)
-                    enc_mov_ri64(REG_R9, inst.aux)
+            // Inline MRU provenance fast path (0 calls on hit) + out-of-line preserve-all cold stub
+            if g_rt_fn_check_prov >= 0 && g_rt_gl_mru_base >= 0 && g_rt_gl_mru_size >= 0 {
+                var asz = inst.imm
+                if asz <= 0 { asz = 1 }
+                let p_mb = enc_mov_r64_rip(REG_RAX)
+                add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
+                let p_ms = enc_mov_r64_rip(REG_RCX)
+                add_reloc(RelocKind.GlobalBss, p_ms, g_globals[g_rt_gl_mru_size].bss_off)
+                load_gpr_into(inst.a, REG_RDX)         // bp
+                enc_alu_rr(0x29, REG_RDX, REG_RAX)     // bp - mru_base
+                enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (bp - base), size
+                let j_bp = enc_jcc_rel32(3)            // jae .cold_mc (also catches size == 0)
+                load_gpr_into(inst.b, REG_RDX)         // dp
+                enc_alu_rr(0x29, REG_RDX, REG_RAX)     // dp - mru_base
+                if asz <= 2147483647 {
+                    enc_alu_ri(5, REG_RCX, asz)
                 } else {
-                    enc_mov_rr(REG_RDI, REG_R10)
-                    enc_mov_rr(REG_RSI, REG_R11)
-                    enc_mov_ri64(REG_RDX, inst.imm)
-                    enc_mov_ri64(REG_RCX, inst.aux)
-                    enc_mov_ri64(REG_RAX, 0)
+                    enc_mov_ri64(REG_R11, asz)
+                    enc_alu_rr(0x29, REG_RCX, REG_R11)
                 }
-                let pc = enc_call_rel32()
-                add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
-                buf_patch32(&g_code, j_no, g_code.len - (j_no + 4))
+                let j_sz = enc_jcc_rel32(2)            // jb .cold_mc
+                enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (dp - base), size - asz
+                let j_dp = enc_jcc_rel32(7)            // ja .cold_mc
+                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, asz, inst.aux)
             }
             i += 1
             continue
@@ -2161,8 +2412,12 @@ fn codegen_fn(fi: i64) {
                 }
             }
             if i != cnt - 1 {
-                let p = enc_jmp_rel32()
-                ra_push_ret_patch(p)
+                if is_frameless_leaf && g_fn_uses_avx2 == 0 {
+                    enc_ret()
+                } else {
+                    let p = enc_jmp_rel32()
+                    ra_push_ret_patch(p)
+                }
             }
             i += 1
             continue
@@ -2263,14 +2518,16 @@ fn codegen_fn(fi: i64) {
     }
 
     // Restore Win64 callee-saved XMM6..XMM15
-    xmm_save_off = -align_up(saved_gpr_cnt * 8 + 16, 16)
-    r = 6
-    while r <= 15 {
-        if (g_used_callee_xmm & (1 << r)) != 0 {
-            enc_load_v128(r, REG_RBP, xmm_save_off)
-            xmm_save_off -= 16
+    if !is_frameless_leaf {
+        xmm_save_off = -align_up(saved_gpr_cnt * 8 + 16, 16)
+        r = 6
+        while r <= 15 {
+            if (g_used_callee_xmm & (1 << r)) != 0 {
+                enc_load_v128(r, REG_RBP, xmm_save_off)
+                xmm_save_off -= 16
+            }
+            r += 1
         }
-        r += 1
     }
 
     // Clean upper YMM halves on exit if function used AVX2 (unless returning a YMM vector)
@@ -2278,17 +2535,23 @@ fn codegen_fn(fi: i64) {
         enc_vzeroupper()
     }
 
-    // Restore rsp to right below pushed callee GPRs, pop in reverse, pop rbp, ret
-    enc_lea_disp(REG_RSP, REG_RBP, -(saved_gpr_cnt * 8))
-    r = 15
-    while r >= 0 {
-        if (g_used_callee_gpr & (1 << r)) != 0 {
-            enc_pop(r)
+    if is_frameless_leaf {
+        enc_ret()
+    } else {
+        // Restore rsp to right below pushed callee GPRs (skip when frame_stack_bytes == 0!)
+        if g_frame_stack_bytes > 0 {
+            enc_lea_disp(REG_RSP, REG_RBP, -(saved_gpr_cnt * 8))
         }
-        r -= 1
+        r = 15
+        while r >= 0 {
+            if (g_used_callee_gpr & (1 << r)) != 0 {
+                enc_pop(r)
+            }
+            r -= 1
+        }
+        enc_pop(REG_RBP)
+        enc_ret()
     }
-    enc_pop(REG_RBP)
-    enc_ret()
 
     // --- Cold Out-of-Line Trap Stubs (deduplicated per (kind, line)!) ---
     var ci: i64 = 0
@@ -2312,9 +2575,9 @@ fn codegen_fn(fi: i64) {
         }
         if stub_off < 0 {
             stub_off = g_code.len
-            enc_alu_ri(4, REG_RSP, -16)
-            enc_alu_ri(5, REG_RSP, 32)
             if is_win {
+                enc_alu_ri(4, REG_RSP, -16)
+                enc_alu_ri(5, REG_RSP, 32)
                 enc_mov_ri64(REG_RCX, kind)
                 enc_mov_ri64(REG_RDX, line)
             } else {
@@ -2333,6 +2596,65 @@ fn codegen_fn(fi: i64) {
         let po = g_cold_patch[ci]
         buf_patch32(&g_code, po, stub_off - (po + 4))
         ci += 1
+    }
+
+    // --- Cold Preserve-All MemCheck / ProvCheck Slow Stubs (never touched on MRU hit!) ---
+    var mi: i64 = 0
+    while mi < g_mc_cold_cnt {
+        let mstub = g_code.len
+        buf_patch32(&g_code, g_mc_cold_p0[mi], mstub - (g_mc_cold_p0[mi] + 4))
+        if g_mc_cold_p1[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p1[mi], mstub - (g_mc_cold_p1[mi] + 4)) }
+        if g_mc_cold_p2[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p2[mi], mstub - (g_mc_cold_p2[mi] + 4)) }
+
+        // Save all 9 caller-saved GPRs (72B) + align RSP to 16B (+32B Win64 shadow space)
+        enc_push(REG_RAX); enc_push(REG_RCX); enc_push(REG_RDX)
+        enc_push(REG_RSI); enc_push(REG_RDI); enc_push(REG_R8)
+        enc_push(REG_R9);  enc_push(REG_R10); enc_push(REG_R11)
+        if is_win { enc_alu_ri(5, REG_RSP, 40) }
+        else      { enc_alu_ri(5, REG_RSP, 8) }
+
+        if g_mc_cold_prov[mi] != 0 {
+            // Load va -> R11 and vb -> RAX BEFORE touching arg regs (neither R11 nor RAX is RA-allocated!)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            if is_win {
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_mov_ri64(REG_R8, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_R9, g_mc_cold_line[mi])
+            } else {
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_rr(REG_RSI, REG_RAX)
+                enc_mov_ri64(REG_RDX, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_RCX, g_mc_cold_line[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        } else {
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if is_win {
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_ri64(REG_RDX, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_R8, g_mc_cold_line[mi])
+            } else {
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_ri64(REG_RSI, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
+        }
+
+        if is_win { enc_alu_ri(0, REG_RSP, 40) }
+        else      { enc_alu_ri(0, REG_RSP, 8) }
+        enc_pop(REG_R11); enc_pop(REG_R10); enc_pop(REG_R9)
+        enc_pop(REG_R8);  enc_pop(REG_RDI); enc_pop(REG_RSI)
+        enc_pop(REG_RDX); enc_pop(REG_RCX); enc_pop(REG_RAX)
+        let jb = enc_jmp_rel32()
+        buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
+        mi += 1
     }
     g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
 }

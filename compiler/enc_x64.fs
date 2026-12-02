@@ -116,6 +116,17 @@ fn enc_nop_pad(n_in: i64) {
 fn enc_syscall() { buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0x05) }
 fn enc_int3()    { buf_u8(&g_code, 0xCC) }
 
+// Short 2-byte relative jumps (rel8 in -128..127)
+fn enc_jmp_rel8(rel: i64) {
+    buf_u8(&g_code, 0xEB)
+    buf_u8(&g_code, rel & 0xFF)
+}
+
+fn enc_jcc_rel8(cc: i64, rel: i64) {
+    buf_u8(&g_code, 0x70 + (cc & 0xF))
+    buf_u8(&g_code, rel & 0xFF)
+}
+
 // Returns code_off of the 4-byte rel32 patch site
 fn enc_jmp_rel32() -> i64 {
     buf_u8(&g_code, 0xE9)
@@ -159,6 +170,36 @@ fn enc_lea_rip(dst: i64) -> i64 {
     enc_rex_always(1, dst >> 3, 0, 0)
     buf_u8(&g_code, 0x8D)
     enc_modrm(0, dst, 5)
+    let off = g_code.len
+    buf_u32(&g_code, 0)
+    return off
+}
+
+// mov dst, [rip + disp32] -> returns patch site of disp32
+fn enc_mov_r64_rip(dst: i64) -> i64 {
+    enc_rex_always(1, dst >> 3, 0, 0)
+    buf_u8(&g_code, 0x8B)
+    enc_modrm(0, dst, 5)
+    let off = g_code.len
+    buf_u32(&g_code, 0)
+    return off
+}
+
+// sub dst, [rip + disp32] -> returns patch site of disp32
+fn enc_sub_r64_rip(dst: i64) -> i64 {
+    enc_rex_always(1, dst >> 3, 0, 0)
+    buf_u8(&g_code, 0x2B)
+    enc_modrm(0, dst, 5)
+    let off = g_code.len
+    buf_u32(&g_code, 0)
+    return off
+}
+
+// cmp reg, [rip + disp32] -> returns patch site of disp32
+fn enc_cmp_r64_rip(reg: i64) -> i64 {
+    enc_rex_always(1, reg >> 3, 0, 0)
+    buf_u8(&g_code, 0x3B)
+    enc_modrm(0, reg, 5)
     let off = g_code.len
     buf_u32(&g_code, 0)
     return off
@@ -211,6 +252,19 @@ fn enc_lea_disp(dst: i64, base: i64, disp: i64) {
     enc_rex_always(1, dst >> 3, 0, base >> 3)
     buf_u8(&g_code, 0x8D)
     enc_mem_disp(dst, base, disp)
+}
+
+// 3-operand LEA: dst = base + idx*scale + disp (scale = 1, 2, 4, or 8; 100% baseline x86-64)
+fn enc_lea_sib(dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    enc_rex_always(1, dst >> 3, idx >> 3, base >> 3)
+    buf_u8(&g_code, 0x8D)
+    enc_mem_sib(dst, base, idx, scale, disp)
+}
+
+fn enc_lea32_sib(dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    enc_rex(0, dst >> 3, idx >> 3, base >> 3)
+    buf_u8(&g_code, 0x8D)
+    enc_mem_sib(dst, base, idx, scale, disp)
 }
 
 // --- GPR Loads & Stores: [base + disp] ---
@@ -349,6 +403,86 @@ fn enc_store8_sib(base: i64, idx: i64, scale: i64, disp: i64, src: i64) {
 }
 
 // --- GPR ALU Operations ---
+// Generic 32-bit reg-reg ALU (zero-extends to 64-bit, omits REX.W)
+fn enc_alu32_rr(opcode: i64, dst: i64, src: i64) {
+    enc_rex(0, src >> 3, 0, dst >> 3)
+    buf_u8(&g_code, opcode)
+    enc_modrm(3, src, dst)
+}
+
+// Generic 32-bit reg-imm ALU (zero-extends to 64-bit, omits REX.W)
+fn enc_alu32_ri(ext: i64, dst: i64, imm: i64) {
+    enc_rex(0, 0, 0, dst >> 3)
+    if imm >= -128 && imm <= 127 {
+        buf_u8(&g_code, 0x83)
+        enc_modrm(3, ext, dst)
+        buf_u8(&g_code, imm & 0xFF)
+    } else {
+        buf_u8(&g_code, 0x81)
+        enc_modrm(3, ext, dst)
+        buf_u32(&g_code, imm)
+    }
+}
+
+fn enc_imul32_rr(dst: i64, src: i64) {
+    enc_rex(0, dst >> 3, 0, src >> 3)
+    buf_u8(&g_code, 0x0F)
+    buf_u8(&g_code, 0xAF)
+    enc_modrm(3, dst, src)
+}
+
+fn enc_imul32_rri(dst: i64, src: i64, imm: i64) {
+    enc_rex(0, dst >> 3, 0, src >> 3)
+    if imm >= -128 && imm <= 127 {
+        buf_u8(&g_code, 0x6B)
+        enc_modrm(3, dst, src)
+        buf_u8(&g_code, imm & 0xFF)
+    } else {
+        buf_u8(&g_code, 0x69)
+        enc_modrm(3, dst, src)
+        buf_u32(&g_code, imm)
+    }
+}
+
+fn enc_cdq() { buf_u8(&g_code, 0x99) }
+
+fn enc_idiv32(src: i64) {
+    enc_rex(0, 0, 0, src >> 3)
+    buf_u8(&g_code, 0xF7)
+    enc_modrm(3, 7, src)
+}
+
+fn enc_udiv32(src: i64) {
+    enc_rex(0, 0, 0, src >> 3)
+    buf_u8(&g_code, 0xF7)
+    enc_modrm(3, 6, src)
+}
+
+fn enc_neg32(r: i64) {
+    enc_rex(0, 0, 0, r >> 3)
+    buf_u8(&g_code, 0xF7)
+    enc_modrm(3, 3, r)
+}
+
+fn enc_not32(r: i64) {
+    enc_rex(0, 0, 0, r >> 3)
+    buf_u8(&g_code, 0xF7)
+    enc_modrm(3, 2, r)
+}
+
+fn enc_shift32_cl(ext: i64, dst: i64) {
+    enc_rex(0, 0, 0, dst >> 3)
+    buf_u8(&g_code, 0xD3)
+    enc_modrm(3, ext, dst)
+}
+
+fn enc_shift32_imm(ext: i64, dst: i64, amt: i64) {
+    enc_rex(0, 0, 0, dst >> 3)
+    buf_u8(&g_code, 0xC1)
+    enc_modrm(3, ext, dst)
+    buf_u8(&g_code, amt & 31)
+}
+
 // Generic 64-bit reg-reg ALU: op = 0x01(add), 0x29(sub), 0x21(and), 0x09(or), 0x31(xor), 0x39(cmp), 0x85(test)
 fn enc_alu_rr(opcode: i64, dst: i64, src: i64) {
     enc_rex_always(1, src >> 3, 0, dst >> 3)
@@ -448,6 +582,14 @@ fn enc_cmovcc(cc: i64, dst: i64, src: i64) {
     buf_u8(&g_code, 0x0F)
     buf_u8(&g_code, 0x40 + (cc & 0xF))
     enc_modrm(3, dst, src)
+}
+
+// setcc r8 (byte only, no zero-ext)
+fn enc_setcc_r8(cc: i64, dst: i64) {
+    if dst >= 4 { enc_rex_always(0, 0, 0, dst >> 3) }
+    buf_u8(&g_code, 0x0F)
+    buf_u8(&g_code, 0x90 + (cc & 0xF))
+    enc_modrm(3, 0, dst)
 }
 
 // setcc r8 + movzx r32, r8
