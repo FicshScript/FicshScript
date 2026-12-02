@@ -43,19 +43,19 @@ fn io_eprintln(s: *const u8) {
 
 fn io_print_i64(v: i64) {
     var buf: [32]u8
-    var n = v
-    if n == 0 {
+    if v == 0 {
         io_print("0")
         return
     }
-    if n < 0 {
+    var u: u64 = v as u64
+    if v < 0 {
         io_print("-")
-        n = -n
+        u = (0 as u64) - (v as u64)
     }
     var idx: i64 = 31
-    while n > 0 {
-        buf[idx] = ((n % 10) + 48) as u8
-        n = n / 10
+    while u > (0 as u64) {
+        buf[idx] = (((u % (10 as u64)) as i64) + 48) as u8
+        u = u / (10 as u64)
         idx -= 1
     }
     io_write_all(OS_STDOUT, &buf[idx + 1], 31 - idx)

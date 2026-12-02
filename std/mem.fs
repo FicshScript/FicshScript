@@ -37,7 +37,12 @@ struct HeapShard {
 
 var g_heap_shards: [64]HeapShard
 // Read-mostly MT flag isolated on its own 64-byte cache line (zero false sharing with shards!)
+// In --shared libraries (.so / .dylib) with multithreading enabled, initialize to 1 directly in .data
+// so externally spawned host/JNI/pthread threads are immediately MT-safe with zero DT_INIT constructors!
 var g_mem_mt_pad0: [8]u64
+@cfg(output == "shared" && threading == "multi")
+var g_mem_mt_enabled: i32 = 1
+@cfg(output != "shared" || threading == "single")
 var g_mem_mt_enabled: i32 = 0
 var g_mem_mt_pad1: [8]u64
 
@@ -124,15 +129,12 @@ fn heap_alloc(size: i64) -> *u8 {
             let mt = (atomic_load_ord(&g_mem_mt_enabled, 1) != 0)
             var sh: i64 = 0
             if mt {
-                // Fast 2-cycle thread-stack shard index (zero syscalls; consecutive OS thread stacks
-                // are >=8MB apart on Linux pthreads and >=1MB apart on Win64 -> 0 collisions up to 64 threads!)
+                // OS-independent thread-stack shard hash (zero syscalls; works cleanly with arbitrary
+                // Linux/Windows/macOS/Android JNI stack sizes and avoids hardcoded per-OS shifts!)
                 var sp_probe: i64 = 0
                 let sp = (&sp_probe) as u64
-                comptime if os == "windows" {
-                    sh = ((sp >> 20) as i64) & 63
-                } else {
-                    sh = ((sp >> 23) as i64) & 63
-                }
+                let h = ((sp >> (14 as u64)) ^ (sp >> (20 as u64))) * (2654435761 as u64)
+                sh = ((h >> (26 as u64)) as i64) & 63
                 heap_shard_lock(sh)
             }
             let head = g_heap_shards[sh].free_lists[cls]
@@ -193,8 +195,9 @@ fn heap_alloc(size: i64) -> *u8 {
             return raw + 16
         }
     }
-    // Large allocation (> 32 KB): direct page-aligned os_mmap (OS kernel-synchronized)
-    let map_sz = (total + 4095) & (-4096)
+    // Large allocation (> 32 KB): direct runtime-page-aligned os_mmap (4KB / 16KB / 64KB safe!)
+    let ps = os_page_size()
+    let map_sz = (total + ps - 1) & (-ps)
     let raw = heap_mmap_raw(map_sz)
     if raw == null { return null as *u8 }
     let hdr = raw as *i64

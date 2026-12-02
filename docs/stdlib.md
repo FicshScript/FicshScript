@@ -34,7 +34,7 @@ Cross-platform OS primitives (Linux syscalls / Windows `kernel32.dll`).
 ### Constants
 
 - `OS_STDIN = 0`, `OS_STDOUT = 1`, `OS_STDERR = 2`
-- `OS_O_RDONLY = 0`, `OS_O_WRONLY_CREAT_TRUNC = 0x241`
+- `OS_O_RDONLY = 0`, `OS_O_WRONLY = 1`, `OS_O_RDWR = 2`, `OS_O_CREAT = 0x40`, `OS_O_TRUNC = 0x200`, `OS_O_APPEND = 0x400`, `OS_O_WRONLY_CREAT_TRUNC = 0x241`
 - `OS_PROT_RW = 3`, `OS_MAP_PRIV_ANON = 0x22`, `OS_CLOCK_MONOTONIC = 1`
 
 ### Functions
@@ -43,8 +43,8 @@ Cross-platform OS primitives (Linux syscalls / Windows `kernel32.dll`).
 |---|---|
 | `os_read(fd: i64, buf: *u8, len: i64) -> i64` | Reads up to `len` bytes into `buf`; returns bytes read or `< 0` on error. |
 | `os_write(fd: i64, buf: *const u8, len: i64) -> i64` | Writes up to `len` bytes from `buf`; returns bytes written or `< 0`. |
-| `os_open(path: *const u8, flags: i64, mode: i64) -> i64` | Opens a file (Linux syscall `open`; pass `OS_O_RDONLY` or `OS_O_WRONLY_CREAT_TRUNC`). |
-| `os_close(fd: i64) -> i64` | Closes a file descriptor / handle. |
+| `os_open(path: *const u8, flags: i64, mode: i64) -> i64` | Opens a file (Linux syscall `open` / Windows `CreateFileA`; returns `< 0` on error). |
+| `os_close(fd: i64) -> i64` | Closes a file descriptor / handle (`0` on success, `< 0` on error). |
 | `os_mmap(len: i64) -> *u8` | Maps `len` bytes of anonymous read-write virtual memory (`mmap` / `VirtualAlloc`). Returns `null` on failure. |
 | `os_munmap(ptr: *u8, len: i64) -> i64` | Releases memory mapped by `os_mmap` (`munmap` / `VirtualFree`). |
 | `os_exit(code: i64)` | Immediately terminates the process with exit code `code`. |

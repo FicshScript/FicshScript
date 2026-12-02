@@ -141,6 +141,49 @@ extern "libc.so.6" fn pthread_join(tid: u64, retval: **void) -> i32
 @cfg(os == "linux")
 extern "libc.so.6" fn pthread_detach(tid: u64) -> i32
 
+@cfg(os == "android")
+extern "libc.so" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
+
+@cfg(os == "android")
+extern "libc.so" fn pthread_join(tid: u64, retval: **void) -> i32
+
+@cfg(os == "android")
+extern "libc.so" fn pthread_detach(tid: u64) -> i32
+
+// macOS 14.4+ public libSystem.B.dylib pthreads & os_sync_wait_on_address (100% App Store safe!)
+@cfg(os == "macos")
+extern "libSystem.B.dylib" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
+
+@cfg(os == "macos")
+extern "libSystem.B.dylib" fn pthread_join(tid: u64, retval: **void) -> i32
+
+@cfg(os == "macos")
+extern "libSystem.B.dylib" fn pthread_detach(tid: u64) -> i32
+
+@cfg(os == "macos")
+@link_name("sched_yield")
+extern "libSystem.B.dylib" fn mac_sched_yield() -> i32
+
+@cfg(os == "macos")
+@link_name("pthread_threadid_np")
+extern "libSystem.B.dylib" fn mac_pthread_threadid_np(th: *void, tid: *u64) -> i32
+
+@cfg(os == "macos")
+@link_name("sysconf")
+extern "libSystem.B.dylib" fn mac_sysconf(name: i32) -> i64
+
+@cfg(os == "macos")
+@link_name("os_sync_wait_on_address")
+extern "libSystem.B.dylib" fn mac_os_sync_wait_on_address(addr: *void, value: u64, size: u64, flags: u32) -> i32
+
+@cfg(os == "macos")
+@link_name("os_sync_wake_by_address_any")
+extern "libSystem.B.dylib" fn mac_os_sync_wake_by_address_any(addr: *void, size: u64, flags: u32) -> i32
+
+@cfg(os == "macos")
+@link_name("os_sync_wake_by_address_all")
+extern "libSystem.B.dylib" fn mac_os_sync_wake_by_address_all(addr: *void, size: u64, flags: u32) -> i32
+
 @cfg(os == "windows")
 @link_name("CreateThread")
 extern "kernel32.dll" fn win_CreateThread(sa: *void, stack: u64, start: fn(*void) -> *void, arg: *void, flags: u32, tid: *u32) -> *void
@@ -201,17 +244,32 @@ extern "kernel32.dll" fn win_WakeConditionVariable(cv: *u64)
 @link_name("WakeAllConditionVariable")
 extern "kernel32.dll" fn win_WakeAllConditionVariable(cv: *u64)
 
-// Linux direct kernel futex wrappers (SYS_futex = 202, PRIVATE flags)
-@cfg(os == "linux")
+// Cross-platform futex / os_sync_wait_on_address wrappers (Linux/Android futex, macOS 14.4+ public API)
+@cfg(os != "windows")
 @inline(always)
 fn sync_futex_wait(addr: *u32, expected: u32) -> i64 {
-    return syscall(202, addr, 128, expected as i64, 0, 0, 0)
+    comptime if os == "macos" {
+        return mac_os_sync_wait_on_address(addr as *void, expected as u64, 4 as u64, 0 as u32) as i64
+    } else if arch == "aarch64" {
+        return syscall(98, addr, 128, expected as i64, 0, 0, 0)
+    } else {
+        return syscall(202, addr, 128, expected as i64, 0, 0, 0)
+    }
 }
 
-@cfg(os == "linux")
+@cfg(os != "windows")
 @inline(always)
 fn sync_futex_wake(addr: *u32, count: i64) -> i64 {
-    return syscall(202, addr, 129, count, 0, 0, 0)
+    comptime if os == "macos" {
+        if count <= 1 {
+            return mac_os_sync_wake_by_address_any(addr as *void, 4 as u64, 0 as u32) as i64
+        }
+        return mac_os_sync_wake_by_address_all(addr as *void, 4 as u64, 0 as u32) as i64
+    } else if arch == "aarch64" {
+        return syscall(98, addr, 129, count, 0, 0, 0)
+    } else {
+        return syscall(202, addr, 129, count, 0, 0, 0)
+    }
 }
 
 // =============================================================================
@@ -284,6 +342,10 @@ fn thread_detach(t: *Thread) -> bool {
 fn thread_yield() {
     comptime if os == "windows" {
         win_SwitchToThread()
+    } else if os == "macos" {
+        mac_sched_yield()
+    } else if arch == "aarch64" {
+        syscall(124) // SYS_sched_yield
     } else {
         syscall(24) // SYS_sched_yield
     }
@@ -292,6 +354,12 @@ fn thread_yield() {
 fn thread_id() -> u64 {
     comptime if os == "windows" {
         return win_GetCurrentThreadId() as u64
+    } else if os == "macos" {
+        var tid: u64 = 0 as u64
+        mac_pthread_threadid_np(null, &tid)
+        return tid
+    } else if arch == "aarch64" {
+        return syscall(178) as u64 // SYS_gettid
     } else {
         return syscall(186) as u64 // SYS_gettid
     }
@@ -306,12 +374,22 @@ fn cpu_count() -> i64 {
         let n = ((&info[32]) as *u32)[0] as i64
         if n < 1 { return 1 }
         return n
+    } else if os == "macos" {
+        // _SC_NPROCESSORS_ONLN = 58 on Darwin
+        let n = mac_sysconf(58 as i32)
+        if n < 1 { return 1 }
+        return n
     } else {
-        // SYS_sched_getaffinity = 204; portable Kernighan bit-count (2008 baseline ISA)
+        // SYS_sched_getaffinity (204 on x86-64, 123 on AArch64); portable Kernighan bit-count
         var mask: [16]u64
         var i: i64 = 0
         while i < 16 { mask[i] = 0 as u64; i += 1 }
-        let rc = syscall(204, 0, 128, &mask[0])
+        var rc: i64 = 0
+        comptime if arch == "aarch64" {
+            rc = syscall(123, 0, 128, &mask[0])
+        } else {
+            rc = syscall(204, 0, 128, &mask[0])
+        }
         if rc <= 0 { return 1 }
         var words = rc / 8
         if words > 16 { words = 16 }
@@ -698,7 +776,7 @@ fn once_run(o: *Once, f: fn()) {
     if atomic_cas_val_ord(p, 0 as u32, 1 as u32, ORDER_ACQUIRE, ORDER_RELAXED) == 0 {
         f()
         let prev = atomic_xchg_ord(p, 2 as u32, ORDER_RELEASE)
-        comptime if os == "linux" {
+        comptime if os != "windows" {
             if prev == 3 {
                 sync_futex_wake(p, 0x7FFFFFFF)
             }
@@ -708,7 +786,7 @@ fn once_run(o: *Once, f: fn()) {
     while true {
         let s = atomic_load_ord(p, ORDER_ACQUIRE)
         if s == 2 { return }
-        comptime if os == "linux" {
+        comptime if os != "windows" {
             if s == 1 {
                 if atomic_cas_val_ord(p, 1 as u32, 3 as u32, ORDER_RELAXED, ORDER_RELAXED) == 2 {
                     if atomic_load_ord(p, ORDER_ACQUIRE) == 2 { return }

@@ -70,16 +70,16 @@ fn strbuf_push_cstr(sb: *StrBuf, s: *const u8) {
 
 fn strbuf_push_i64(sb: *StrBuf, v: i64) {
     var tmp: [32]u8
-    var n = v
-    if n == 0 { strbuf_push_byte(sb, '0' as u8); return }
-    if n < 0 {
+    if v == 0 { strbuf_push_byte(sb, '0' as u8); return }
+    var u: u64 = v as u64
+    if v < 0 {
         strbuf_push_byte(sb, '-' as u8)
-        n = -n
+        u = (0 as u64) - (v as u64)
     }
     var idx: i64 = 31
-    while n > 0 {
-        tmp[idx] = ((n % 10) + 48) as u8
-        n = n / 10
+    while u > (0 as u64) {
+        tmp[idx] = (((u % (10 as u64)) as i64) + 48) as u8
+        u = u / (10 as u64)
         idx -= 1
     }
     let cnt = 31 - idx
