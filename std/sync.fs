@@ -554,7 +554,7 @@ fn rwlock_rdunlock(rw: *RWLock) {
         if (prev & rmask) == runit {
             if (prev & wwait) != 0 {
                 atomic_fetch_add_ord(wn, 1 as u32, ORDER_SEQ_CST)
-                sync_futex_wake(wn, 0x7FFFFFFF)
+                sync_futex_wake(wn, 1)
             } else if (prev & rwait) != 0 {
                 atomic_fetch_and_ord(st, 0xFFFFFFFE as u32, ORDER_RELAXED)
                 sync_futex_wake(st, 0x7FFFFFFF)
@@ -630,7 +630,10 @@ fn rwlock_wrunlock(rw: *RWLock) {
     }
 }
 
-// --- CondVar (zero-init; seq-counted futex on Linux, CONDITION_VARIABLE on Windows) ---
+// --- CondVar (zero-init; seq + waiter-count futex on Linux/macOS, CONDITION_VARIABLE on Windows) ---
+// Layout of `state` on little-endian POSIX/macOS:
+//   [0..3] (u32): notification sequence word (futex target)
+//   [4..7] (u32): active waiter count (skips SYS_futex(FUTEX_WAKE) completely when 0)
 struct CondVar {
     state: u64,
 }
@@ -640,9 +643,12 @@ fn cond_wait(cv: *CondVar, m: *Mutex) {
         win_SleepConditionVariableSRW(&cv.state, &m.state, 0xFFFFFFFF as u32, 0 as u32)
     } else {
         let seq = (&cv.state) as *u32
-        let s = atomic_load_ord(seq, ORDER_ACQUIRE)
+        let waiters = seq + 1
+        atomic_fetch_add_ord(waiters, 1 as u32, ORDER_SEQ_CST)
+        let s = atomic_load_ord(seq, ORDER_SEQ_CST)
         mutex_unlock(m)
         sync_futex_wait(seq, s)
+        atomic_fetch_sub_ord(waiters, 1 as u32, ORDER_RELAXED)
         mutex_lock(m)
     }
 }
@@ -652,8 +658,11 @@ fn cond_notify_one(cv: *CondVar) {
         win_WakeConditionVariable(&cv.state)
     } else {
         let seq = (&cv.state) as *u32
+        let waiters = seq + 1
         atomic_fetch_add_ord(seq, 1 as u32, ORDER_SEQ_CST)
-        sync_futex_wake(seq, 1)
+        if atomic_load_ord(waiters, ORDER_SEQ_CST) != 0 {
+            sync_futex_wake(seq, 1)
+        }
     }
 }
 
@@ -662,8 +671,11 @@ fn cond_notify_all(cv: *CondVar) {
         win_WakeAllConditionVariable(&cv.state)
     } else {
         let seq = (&cv.state) as *u32
+        let waiters = seq + 1
         atomic_fetch_add_ord(seq, 1 as u32, ORDER_SEQ_CST)
-        sync_futex_wake(seq, 0x7FFFFFFF)
+        if atomic_load_ord(waiters, ORDER_SEQ_CST) != 0 {
+            sync_futex_wake(seq, 0x7FFFFFFF)
+        }
     }
 }
 
@@ -943,8 +955,8 @@ struct ThreadPool {
 }
 
 fn tpool_worker_main(tp: *ThreadPool) {
+    mutex_lock(&tp.mtx)
     while true {
-        mutex_lock(&tp.mtx)
         while tp.qlen == 0 && !tp.stopping {
             cond_wait(&tp.has_work, &tp.mtx)
         }
@@ -968,7 +980,6 @@ fn tpool_worker_main(tp: *ThreadPool) {
         if tp.qlen == 0 && tp.active == 0 {
             cond_notify_all(&tp.idle_cv)
         }
-        mutex_unlock(&tp.mtx)
     }
 }
 
@@ -1106,6 +1117,7 @@ fn tpool_destroy(tp: *ThreadPool) {
 // --- Lock-Free Chunk-Claiming parallel_for (Caller Participates; Zero Allocs) ---
 // Cache-line-isolated layout prevents false sharing between hot atomic cursor,
 // read-only task metadata, and completion synchronization fields.
+@align(64)
 struct ParForState {
     // Cache line 0: read-only fields during chunk execution
     count: i64,
@@ -1176,14 +1188,29 @@ fn parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *voi
     st.mtx.state = 0 as u64
     st.done_cv.state = 0 as u64
 
-    var i: i64 = 0
-    while i < want {
-        atomic_fetch_add_ord(&st.remaining.val, 1, ORDER_RELAXED)
-        if !tpool_try_submit(tp, par_for_worker, (&st) as *void) {
-            atomic_fetch_sub_ord(&st.remaining.val, 1, ORDER_RELAXED)
-            break
+    // Submit all worker tasks under a single mutex acquisition with one batch notify
+    if want > 0 {
+        mutex_lock(&tp.mtx)
+        var submitted: i64 = 0
+        if !tp.stopping {
+            while submitted < want && tp.qlen < tp.qcap {
+                tp.queue[tp.qtail].func = par_for_worker
+                tp.queue[tp.qtail].arg = (&st) as *void
+                tp.qtail += 1
+                if tp.qtail >= tp.qcap { tp.qtail = 0 }
+                tp.qlen += 1
+                submitted += 1
+            }
         }
-        i += 1
+        if submitted > 0 {
+            atomic_fetch_add_ord(&st.remaining.val, submitted, ORDER_RELAXED)
+            if submitted == 1 {
+                cond_notify_one(&tp.has_work)
+            } else {
+                cond_notify_all(&tp.has_work)
+            }
+        }
+        mutex_unlock(&tp.mtx)
     }
 
     // Caller thread participates directly in chunk execution
