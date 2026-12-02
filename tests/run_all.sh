@@ -7,26 +7,30 @@
 # repository.
 
 # =============================================================================
-# tests/run_all.sh — FicshScript 1.0.0 Master Clean-Room Regression Suite
+# tests/run_all.sh — FicshScript 26.1.0.0 Master Clean-Room Regression Suite
 # =============================================================================
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 echo "=============================================================================="
-echo "  FicshScript 1.0.0 Clean-Room Verification & Regression Suite"
+echo "  FicshScript 26.1.0.0 Clean-Room Verification & Regression Suite"
 echo "=============================================================================="
 
 echo ""
-echo "[Step 1/11] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
+echo "[Step 1/11] Clean-room hex-zero bootstrap (final bootstrapped release: 26.1.0.0)..."
 rm -rf build
 ./bootstrap.sh
+./build/ficshc --version 2>&1 | grep -q "ficshc 26\.1\.0\.0 "
+./build.sh ./build/ficshc
+cmp build/ficshc build/ficshc_s3
+echo "  OK: build.sh (previous-release self-host) matches 26.1.0.0 bootstrap bit-for-bit!"
 
 echo ""
 echo "[Step 2/11] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
-COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
 ./build/ficshc -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s2
 ./build/ficshc_off_s2 -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s3
 sha256sum build/ficshc_off_s2 build/ficshc_off_s3
@@ -210,5 +214,5 @@ echo "[Step 11/11] Multi-platform cross-target, .so dlopen/dlsym & Mach-O/ARM64 
 
 echo ""
 echo "=============================================================================="
-echo "  ALL FICSHSCRIPT 1.0.0 VERIFICATION & REGRESSION SUITES PASSED!"
+echo "  ALL FICSHSCRIPT 26.1.0.0 VERIFICATION & REGRESSION SUITES PASSED!"
 echo "=============================================================================="

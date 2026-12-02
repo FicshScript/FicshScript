@@ -7,10 +7,14 @@
 # repository.
 
 # ==============================================================================
-# FicshScript Full-Source Hex-Zero Bootstrap & Verification Script
+# FicshScript 26.1.0.0 — Final From-Scratch Hex-Zero Bootstrap Script
 # ==============================================================================
-# Builds the entire FicshScript toolchain from raw x86-64 machine-code hex bytes
-# with ZERO external compilers, ZERO assemblers, ZERO linkers, ZERO Python/LLVM!
+# Builds FicshScript 26.1.0.0 from raw x86-64 machine-code hex bytes with ZERO
+# external compilers, ZERO assemblers, ZERO linkers, ZERO Python/LLVM!
+#
+# NOTE: Release 26.1.0.0 is the FINAL release built via this from-scratch
+# hex-zero bootstrap chain. All future versions (> 26.1.0.0) are compiled from
+# the previous versioned ficshc release using ./build.sh!
 #
 # Chain:
 #   stage0/hex0.hex0  -> build/hex0      (252 B, bit-for-bit self-reproducing)
@@ -80,11 +84,32 @@ COMPILER_CORE="
   compiler/backend_x64.fs
   compiler/emit_elf64.fs
   compiler/emit_pe64.fs
-  compiler/main.fs
 "
 
-COMPILER_S1_SRCS="$COMPILER_CORE compiler/stub_backends.fs"
-COMPILER_SRCS="$COMPILER_CORE compiler/sha256.fs compiler/emit_macho64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs"
+COMPILER_S1_SRCS="$COMPILER_CORE compiler/stub_backends.fs compiler/main.fs"
+COMPILER_SRCS="
+  compiler/common.fs
+  compiler/host_linux.fs
+  compiler/host_cpu_x64.fs
+  compiler/types.fs
+  compiler/lexer.fs
+  compiler/ir.fs
+  compiler/frontend_decl.fs
+  compiler/frontend_expr.fs
+  compiler/mem_audit.fs
+  compiler/mem_rt.fs
+  compiler/ir_opt.fs
+  compiler/ra_core.fs
+  compiler/enc_x64.fs
+  compiler/backend_x64.fs
+  compiler/enc_arm64.fs
+  compiler/backend_arm64.fs
+  compiler/emit_elf64.fs
+  compiler/emit_pe64.fs
+  compiler/sha256.fs
+  compiler/emit_macho64.fs
+  compiler/main.fs
+"
 
 echo "[5/7] Compiling Rung 4 Stage 1 (ficshc_s1) with fs1..."
 ./build/fs1 -o build/ficshc_s1 $COMPILER_S1_SRCS

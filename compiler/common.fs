@@ -8,8 +8,19 @@
 // =============================================================================
 // FicshScript Compiler (ficshc) — Core Runtime, Buffers, Arena & Diagnostics
 // =============================================================================
-// Written 100% in FicshScript. Compiles with fs1 (stage0) AND with itself!
+// Compiler Versioning Schema: YY.MAJOR.MINOR.PATCH
+//   YY    : 2-digit year (e.g. 26 = 2026)
+//   MAJOR : Major version indicator
+//   MINOR : Minor version
+//   PATCH : Fixes / small changes
+// Release 26.1.0.0 is the final release built via the from-scratch hex-zero
+// bootstrap chain; subsequent releases compile from the previous release.
 // =============================================================================
+
+const FICSHC_VER_YEAR  = 26
+const FICSHC_VER_MAJOR = 1
+const FICSHC_VER_MINOR = 0
+const FICSHC_VER_PATCH = 0
 
 // Orthogonal target architecture & operating system identifiers
 const ARCH_X86_64  = 0

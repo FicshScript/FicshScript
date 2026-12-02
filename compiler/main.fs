@@ -13,8 +13,17 @@
 //          [-o output] file1.fs [file2.fs ...]
 // =============================================================================
 
+fn eprint_version_num() {
+    eprint_i64(FICSHC_VER_YEAR); eprint_cstr(".")
+    eprint_i64(FICSHC_VER_MAJOR); eprint_cstr(".")
+    eprint_i64(FICSHC_VER_MINOR); eprint_cstr(".")
+    eprint_i64(FICSHC_VER_PATCH)
+}
+
 fn print_usage() {
-    eprint_cstr("FicshScript Compiler (ficshc) 1.0.0 — Hex-Zero Native Toolchain\n")
+    eprint_cstr("FicshScript Compiler (ficshc) ")
+    eprint_version_num()
+    eprint_cstr(" — Self-Hosted Native Multi-Target Toolchain\n")
     eprint_cstr("Usage: ficshc [options] file1.fs [file2.fs ...]\n")
     eprint_cstr("  -o <path>                   Output binary path\n")
     eprint_cstr("  --target <triple>           x86_64-linux | x86_64-windows | x86_64-macos |\n")
@@ -200,7 +209,17 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
             return 0
         }
         if cstr_eq(arg, "-V") || cstr_eq(arg, "--version") {
-            eprint_cstr("ficshc 1.0.0 (hex-zero native x86-64; default --cpu=baseline --memory=fast)\n")
+            eprint_cstr("ficshc ")
+            eprint_version_num()
+            eprint_cstr(" (native ")
+            if host_arch() == ARCH_AARCH64 { eprint_cstr("aarch64") } else { eprint_cstr("x86_64") }
+            eprint_cstr("-")
+            let hos = host_default_os()
+            if hos == OS_WINDOWS      { eprint_cstr("windows") }
+            else if hos == OS_MACOS   { eprint_cstr("macos") }
+            else if hos == OS_ANDROID { eprint_cstr("android") }
+            else                      { eprint_cstr("linux") }
+            eprint_cstr("; default --cpu=baseline --memory=fast)\n")
             return 0
         }
         if cstr_eq(arg, "-o") {
