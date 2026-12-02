@@ -13,423 +13,43 @@
 //   - Microsoft x64 ABI  (Windows x86-64, with 32B shadow space + __chkstk)
 // =============================================================================
 
-// Per-function Register Allocator tables
-var g_ra_start: *i64 = 0
-var g_ra_end: *i64 = 0
-var g_ra_cross: *i64 = 0
-var g_ra_is_xmm: *i64 = 0
-var g_ra_tid: *i64 = 0
-var g_ra_reg: *i64 = 0         // hardware reg (0..15), or -1 if spilled
-var g_ra_spill: *i64 = 0       // negative rbp offset if spilled
-var g_ra_is_param_hv: *i64 = 0 // 1 if vreg is a parameter home_vreg
-var g_ra_def_cnt: *i64 = 0
-var g_ra_use_cnt: *i64 = 0
-var g_ra_nonimm_cnt: *i64 = 0
-var g_ra_is_imm32: *i64 = 0
-var g_ra_cval: *i64 = 0
-var g_ra_fold_imm: *i64 = 0    // 1 if ConstI is 100% immediate-folded (elide mov!)
-var g_ra_fused_cmp: *i64 = 0   // 1 if Cmp is fused with following BrZ/BrNZ (elide setcc!)
-var g_ra_order: *i64 = 0       // live vregs sorted by g_ra_start ascending (true linear scan!)
-var g_ra_weight: *i64 = 0      // loop-depth-weighted spill priority per vreg
-var g_ra_pref_v: *i64 = 0      // preferred coalescing source vreg (or -1)
-
-const MAX_FN_LABELS = 16384
-const MAX_FN_PATCHES = 32768
-var g_lbl_ir_pos: *i64 = 0
-var g_lbl_code_off: *i64 = 0
-var g_lbl_is_loop: *i64 = 0
-var g_jmp_patch_off: *i64 = 0
-var g_jmp_patch_lbl: *i64 = 0
-var g_jmp_patch_cnt: i64 = 0
-var g_ra_be_tgt: *i64 = 0
-var g_ra_be_end: *i64 = 0
-var g_ra_call_pos: *i64 = 0
-var g_cold_patch: *i64 = 0
-var g_cold_kind: *i64 = 0
-var g_cold_line: *i64 = 0
-var g_cold_off: *i64 = 0
-var g_cold_cnt: i64 = 0
-
-var g_used_callee_gpr: i64 = 0   // bitmask of used callee-saved GPRs
-var g_used_callee_xmm: i64 = 0   // bitmask of used callee-saved XMMs (Win64)
-var g_frame_stack_bytes: i64 = 0 // total local + spill bytes below saved regs
-var g_call_stage_off: i64 = 0    // positive rsp offset for call arg staging
-var g_sret_slot_off: i64 = 0     // negative rbp offset holding hidden sret pointer (0 if none)
-var g_has_calls: i64 = 0
-var g_fn_uses_avx2: i64 = 0      // 1 if current function uses 256-bit YMM AVX2 vectors
-
-// Windows kernel32!ExitProcess extern index (auto-added when TARGET_WINDOWS)
-var g_win_exit_ext_idx: i64 = -1
-
-fn backend_init() {
-    g_ra_start       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_end         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_cross       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_xmm      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_tid         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_reg         = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_spill       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_param_hv = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_def_cnt     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_use_cnt     = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_nonimm_cnt  = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_is_imm32    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_cval        = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_fold_imm    = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_fused_cmp   = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_order       = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_weight      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-    g_ra_pref_v      = arena_alloc(MAX_VREGS * sizeof(i64)) as *i64
-
-    g_lbl_ir_pos     = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_lbl_code_off   = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_lbl_is_loop    = arena_alloc(MAX_FN_LABELS * sizeof(i64)) as *i64
-    g_jmp_patch_off  = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_jmp_patch_lbl  = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_be_tgt      = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_be_end      = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_ra_call_pos    = arena_alloc(MAX_FN_PATCHES * sizeof(i64)) as *i64
-    g_cold_patch     = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_kind      = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_line      = arena_alloc(4096 * sizeof(i64)) as *i64
-    g_cold_off       = arena_alloc(4096 * sizeof(i64)) as *i64
-}
-
 fn effective_abi(abi: i64) -> i64 {
     if abi == AbiKind.SysV  { return AbiKind.SysV }
     if abi == AbiKind.Win64 { return AbiKind.Win64 }
-    if g_target == TARGET_WINDOWS { return AbiKind.Win64 }
+    if g_target_os == OS_WINDOWS { return AbiKind.Win64 }
     return AbiKind.SysV
 }
 
-fn note_vreg_use(v: i64, pos: i64) {
-    if v < 0 { return }
-    if pos < g_ra_start[v] { g_ra_start[v] = pos }
-    if pos > g_ra_end[v]   { g_ra_end[v] = pos }
-}
-
-fn note_vreg_def(v: i64, pos: i64, tid: i64) {
-    if v < 0 { return }
-    if pos < g_ra_start[v] { g_ra_start[v] = pos }
-    if pos > g_ra_end[v]   { g_ra_end[v] = pos }
-    g_ra_tid[v] = tid
-    if type_is_xmm(tid) { g_ra_is_xmm[v] = 1 }
-}
-
-// --- Linear-Scan Register Allocation for Function fi ---
+// --- Linear-Scan Register Allocation for Function fi (via shared ra_core.fs TargetRADesc) ---
 fn ra_allocate_fn(fi: i64) {
-    let vc     = g_funcs[fi].vreg_count
-    let lcnt   = g_funcs[fi].label_count
-    let start  = g_funcs[fi].ir_start
-    let cnt    = g_funcs[fi].ir_count
     let sstart = g_funcs[fi].slot_start
-    let scnt   = g_funcs[fi].slot_count
     let is_win = (effective_abi(g_funcs[fi].abi) == AbiKind.Win64)
 
-    var v: i64 = 0
-    while v < vc {
-        g_ra_start[v] = 1000000000
-        g_ra_end[v] = -1
-        g_ra_cross[v] = 0
-        g_ra_is_xmm[v] = 0
-        g_ra_tid[v] = TID_I64
-        g_ra_reg[v] = -1
-        g_ra_spill[v] = 0
-        g_ra_is_param_hv[v] = 0
-        g_ra_def_cnt[v] = 0
-        g_ra_use_cnt[v] = 0
-        g_ra_nonimm_cnt[v] = 0
-        g_ra_is_imm32[v] = 0
-        g_ra_cval[v] = 0
-        g_ra_fold_imm[v] = 0
-        g_ra_fused_cmp[v] = 0
-        g_ra_weight[v] = 0
-        g_ra_pref_v[v] = -1
-        v += 1
-    }
-    var l: i64 = 0
-    while l < lcnt {
-        g_lbl_ir_pos[l] = -1
-        g_lbl_code_off[l] = -1
-        g_lbl_is_loop[l] = 0
-        l += 1
-    }
+    var desc: TargetRADesc
+    mem_zero((&desc) as *u8, sizeof(TargetRADesc))
+    desc.is_arm64 = 0
+    if is_win { desc.is_win = 1 }
+    if agg_uses_sret(g_funcs[fi].ret_tid, is_win) { desc.uses_sret = 1 }
+    desc.imm_fold_mode = 0
+    desc.frame_positive_offs = 0
 
-    // Parameter home_vregs start live at entry (-1)
-    var si: i64 = 0
-    while si < scnt {
-        let sl = &g_all_slots[sstart + si]
-        if sl.home_vreg >= 0 {
-            g_ra_tid[sl.home_vreg] = sl.type_id
-            if type_is_xmm(sl.type_id) { g_ra_is_xmm[sl.home_vreg] = 1 }
-            if sl.is_param != 0 {
-                g_ra_start[sl.home_vreg] = -1
-                g_ra_end[sl.home_vreg] = 0
-                g_ra_is_param_hv[sl.home_vreg] = 1
-                g_ra_def_cnt[sl.home_vreg] += 1
-            }
-        }
-        si += 1
-    }
-
-    // Pass 0: Identify single-def imm32 constants & fused Cmp+Branch pairs!
-    var i: i64 = 0
-    while i < cnt {
-        let inst = &g_ir[start + i]
-        let op = inst.op
-        if op == IROp.Nop { i += 1; continue }
-        if inst_has_vreg_dst(op) && inst.dst >= 0 {
-            g_ra_def_cnt[inst.dst] += 1
-            if op == IROp.ConstI && inst.imm >= -2147483648 && inst.imm <= 2147483647 {
-                g_ra_is_imm32[inst.dst] = 1
-                g_ra_cval[inst.dst] = inst.imm
-            }
-        }
-        if inst.a >= 0 { g_ra_use_cnt[inst.a] += 1 }
-        if inst.b >= 0 { g_ra_use_cnt[inst.b] += 1 }
-        if inst.sret >= 0 { g_ra_use_cnt[inst.sret] += 1 }
-        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_use_cnt[inst.aux] += 1 }
-        i += 1
-    }
-    v = 0
-    while v < vc {
-        if g_ra_def_cnt[v] != 1 { g_ra_is_imm32[v] = 0 }
-        v += 1
-    }
-    i = 0
-    while i < cnt {
-        let inst = &g_ir[start + i]
-        let op = inst.op
-        if op == IROp.Nop { i += 1; continue }
-        // Check Cmp + BrZ/BrNZ OR Cmp + Select fusion!
-        if ((op >= IROp.Eq && op <= IROp.UGe) || (op >= IROp.FEq && op <= IROp.FGe)) &&
-           inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
-            var j = i + 1
-            while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
-            if j < cnt {
-                let nop_j = g_ir[start + j].op
-                if (nop_j == IROp.BrZ || nop_j == IROp.BrNZ) && g_ir[start + j].a == inst.dst {
-                    g_ra_fused_cmp[inst.dst] = 1
-                } else if (op >= IROp.Eq && op <= IROp.UGe) && nop_j == IROp.Select &&
-                          g_ir[start + j].a == inst.dst && g_ir[start + j].b != inst.dst &&
-                          g_ir[start + j].aux != inst.dst {
-                    g_ra_fused_cmp[inst.dst] = 1
-                }
-            }
-        }
-        // Count non-immediate uses of every vreg
-        if inst.a >= 0 { g_ra_nonimm_cnt[inst.a] += 1 }
-        if inst.sret >= 0 { g_ra_nonimm_cnt[inst.sret] += 1 }
-        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_nonimm_cnt[inst.aux] += 1 }
-        if inst.b >= 0 {
-            var b_foldable: bool = false
-            if g_ra_is_imm32[inst.b] != 0 {
-                if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or ||
-                   op == IROp.Xor || op == IROp.Mul || (op >= IROp.Eq && op <= IROp.UGe) {
-                    b_foldable = true
-                } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) &&
-                          g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
-                    b_foldable = true
-                }
-            }
-            if !b_foldable { g_ra_nonimm_cnt[inst.b] += 1 }
-        }
-        i += 1
-    }
-    v = 0
-    while v < vc {
-        if g_ra_is_imm32[v] != 0 && g_ra_nonimm_cnt[v] == 0 {
-            g_ra_fold_imm[v] = 1
-        }
-        v += 1
-    }
-
-    // Pass 1: Record label positions, outgoing stack arg size, calls & basic live intervals
-    g_has_calls = 0
-    g_fn_uses_avx2 = 0
-    var call_cnt: i64 = 0
-    var cur_out_bytes: i64 = 0
-    var max_out_bytes: i64 = 0
-    var pend_arg_v: [16]i64
-    var pend_arg_cnt: i64 = 0
-    i = 0
-    while i < cnt {
-        let inst = &g_ir[start + i]
-        let op = inst.op
-        if op == IROp.Nop { i += 1; continue }
-        if op == IROp.Label {
-            g_lbl_ir_pos[inst.dst] = i
-            i += 1
-            continue
-        }
-        if op == IROp.ConstI && inst.dst >= 0 && g_ra_fold_imm[inst.dst] != 0 {
-            i += 1
-            continue
-        }
-        if op == IROp.Arg {
-            var asz = align_up(type_sizeof(inst.tid), 8)
-            if asz < 8 { asz = 8 }
-            cur_out_bytes += asz
-            if pend_arg_cnt < 16 {
-                pend_arg_v[pend_arg_cnt] = inst.a
-                pend_arg_cnt += 1
-            }
-        }
-        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
-           op == IROp.MemCheck || op == IROp.ProvCheck {
-            g_has_calls = 1
-            if call_cnt < MAX_FN_PATCHES {
-                g_ra_call_pos[call_cnt] = i
-                call_cnt += 1
-            }
-            if cur_out_bytes > max_out_bytes { max_out_bytes = cur_out_bytes }
-            cur_out_bytes = 0
-            // Extend all pending Arg vregs to the Call site where they are actually staged!
-            var pa: i64 = 0
-            while pa < pend_arg_cnt {
-                note_vreg_use(pend_arg_v[pa], i)
-                pa += 1
-            }
-            pend_arg_cnt = 0
-        }
-        if !( (op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Select) && inst.a >= 0 && g_ra_fused_cmp[inst.a] != 0 ) {
-            note_vreg_use(inst.a, i)
-        }
-        if !(inst.b >= 0 && g_ra_fold_imm[inst.b] != 0) {
-            note_vreg_use(inst.b, i)
-        }
-        note_vreg_use(inst.sret, i)
-        if inst_uses_aux_vreg(inst) {
-            note_vreg_use(inst.aux, i)
-        }
-        if inst_has_vreg_dst(op) && inst.dst >= 0 && g_ra_fused_cmp[inst.dst] == 0 {
-            var dt = inst.tid
-            if type_is_avx2(inst.tid) { g_fn_uses_avx2 = 1 }
-            if op == IROp.FEq || op == IROp.FNe || op == IROp.FLt ||
-               op == IROp.FLe || op == IROp.FGt || op == IROp.FGe {
-                dt = TID_BOOL
-            } else if op == IROp.VExtract || op == IROp.VHAdd {
-                if inst.tid == TID_F64X2 { dt = TID_F64 }
-                else if inst.tid == TID_I64X2 { dt = TID_I64 }
-                else if inst.tid == TID_I32X4 || inst.tid == TID_I32X8 { dt = TID_I32 }
-                else if inst.tid == TID_U32X4 { dt = TID_U32 }
-                else if inst.tid == TID_U8X16 { dt = TID_U8 }
-                else { dt = TID_F32 }
-            }
-            note_vreg_def(inst.dst, i, dt)
-        }
-        i += 1
-    }
-
-    // Pass 2: Pre-collect backward jumps and extend live intervals across loops (fast!)
-    var be_cnt: i64 = 0
-    i = 0
-    while i < cnt {
-        let inst = &g_ir[start + i]
-        if inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ {
-            let target = g_lbl_ir_pos[inst.imm]
-            if target >= 0 && target < i && be_cnt < MAX_FN_PATCHES {
-                g_ra_be_tgt[be_cnt] = target
-                g_ra_be_end[be_cnt] = i
-                g_lbl_is_loop[inst.imm] = 1
-                be_cnt += 1
-            }
-        }
-        i += 1
-    }
-    var lp: i64 = 0
-    while lp < 2 && be_cnt > 0 {
-        var bi: i64 = 0
-        while bi < be_cnt {
-            let target = g_ra_be_tgt[bi]
-            let bend   = g_ra_be_end[bi]
-            v = 0
-            while v < vc {
-                if g_ra_start[v] <= target && g_ra_end[v] >= target && g_ra_end[v] < bend {
-                    g_ra_end[v] = bend
-                }
-                v += 1
-            }
-            bi += 1
-        }
-        lp += 1
-    }
-
-    // Pass 2b: Compute loop-nesting-depth spill weights & 2-address coalescing preference hints!
-    i = 0
-    while i < cnt {
-        let inst = &g_ir[start + i]
-        let op = inst.op
-        if op == IROp.Nop { i += 1; continue }
-        var depth: i64 = 0
-        var bi: i64 = 0
-        while bi < be_cnt {
-            if i >= g_ra_be_tgt[bi] && i <= g_ra_be_end[bi] { depth += 1 }
-            bi += 1
-        }
-        if depth > 4 { depth = 4 }
-        let w: i64 = 1 << (depth * 3) // 1, 8, 64, 512, 4096
-        if inst_has_vreg_dst(op) && inst.dst >= 0 {
-            g_ra_weight[inst.dst] += w
-            if g_ra_def_cnt[inst.dst] == 1 {
-                if op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub ||
-                   op == IROp.Mul || op == IROp.And || op == IROp.Or || op == IROp.Xor ||
-                   op == IROp.Shl || op == IROp.Shr || op == IROp.Sar ||
-                   op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul ||
-                   op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul {
-                    if inst.a >= 0 { g_ra_pref_v[inst.dst] = inst.a }
-                } else if (op == IROp.VFma || op == IROp.Select) && inst.aux >= 0 {
-                    g_ra_pref_v[inst.dst] = inst.aux
-                }
-            }
-        }
-        if inst.a >= 0 { g_ra_weight[inst.a] += w }
-        if inst.b >= 0 { g_ra_weight[inst.b] += w }
-        if inst.sret >= 0 { g_ra_weight[inst.sret] += w }
-        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_weight[inst.aux] += w }
-        i += 1
-    }
-
-    // Pass 3: Mark intervals that span across any call/syscall (fast pre-collected call list!)
-    if call_cnt > 0 {
-        v = 0
-        while v < vc {
-            let s = g_ra_start[v]
-            let e = g_ra_end[v]
-            if e > s {
-                var ci: i64 = 0
-                while ci < call_cnt {
-                    let cp = g_ra_call_pos[ci]
-                    if s < cp && cp < e {
-                        g_ra_cross[v] = 1
-                        break
-                    }
-                    ci += 1
-                }
-            }
-            v += 1
-        }
-    }
-
-    // Pass 4: Assign hardware registers (Linear Scan with Expanded Caller-Saved Pool!)
-    // GPR callee-saved pool: RBX(3), R12(12), R13(13), R14(14), R15(15) [+ RSI(6), RDI(7) on Win64]
-    var gpr_cs: [8]i64
-    gpr_cs[0] = REG_RBX
-    gpr_cs[1] = REG_R12
-    gpr_cs[2] = REG_R13
-    gpr_cs[3] = REG_R14
-    gpr_cs[4] = REG_R15
-    var gpr_cs_cnt: i64 = 5
+    // GPR callee-saved pool: RBX(3), R12..R15 [+ RSI, RDI on Win64]
+    desc.gpr_cs[0] = REG_RBX
+    desc.gpr_cs[1] = REG_R12
+    desc.gpr_cs[2] = REG_R13
+    desc.gpr_cs[3] = REG_R14
+    desc.gpr_cs[4] = REG_R15
+    desc.gpr_cs_cnt = 5
     if is_win {
-        gpr_cs[5] = REG_RSI
-        gpr_cs[6] = REG_RDI
-        gpr_cs_cnt = 7
+        desc.gpr_cs[5] = REG_RSI
+        desc.gpr_cs[6] = REG_RDI
+        desc.gpr_cs_cnt = 7
     }
-    // Compute safe caller-saved pool for non-call-crossing parameter home_vregs!
-    // (Avoids gratuitous callee-saved push/pop in leaf & cold-tail functions like heap_free / rt_on_free!)
+
+    // Safe caller-saved pool for non-call-crossing parameter home_vregs
     var has_agg_param: bool = false
     var init_ic: i64 = 0
-    if agg_uses_sret(g_funcs[fi].ret_tid, is_win) { init_ic = 1 }
+    if desc.uses_sret != 0 { init_ic = 1 }
     var pscan: i64 = 0
     while pscan < g_funcs[fi].param_cnt {
         let ptid = g_all_slots[sstart + pscan].type_id
@@ -438,356 +58,61 @@ fn ra_allocate_fn(fi: i64) {
         else if !type_is_xmm(ptid) { init_ic += 1 }
         pscan += 1
     }
-    var param_tmp: [4]i64
-    var param_tmp_cnt: i64 = 0
     if !has_agg_param {
         if (!is_win && init_ic <= 4) || (is_win && init_ic <= 2) {
-            param_tmp[param_tmp_cnt] = REG_R8; param_tmp_cnt += 1
+            desc.param_tmp[desc.param_tmp_cnt] = REG_R8; desc.param_tmp_cnt += 1
         }
         if (!is_win && init_ic <= 5) || (is_win && init_ic <= 3) {
-            param_tmp[param_tmp_cnt] = REG_R9; param_tmp_cnt += 1
+            desc.param_tmp[desc.param_tmp_cnt] = REG_R9; desc.param_tmp_cnt += 1
         }
-        param_tmp[param_tmp_cnt] = REG_R10; param_tmp_cnt += 1
+        desc.param_tmp[desc.param_tmp_cnt] = REG_R10; desc.param_tmp_cnt += 1
     }
 
-    // GPR caller-saved pool (non-cross-call, non-param-hv): R8, R9, R10 [+ RSI, RDI on SysV!]
-    var gpr_tmp: [6]i64
-    gpr_tmp[0] = REG_R8
-    gpr_tmp[1] = REG_R9
-    gpr_tmp[2] = REG_R10
-    var gpr_tmp_cnt: i64 = 3
+    // GPR caller-saved pool: R8, R9, R10 [+ RSI, RDI on SysV]
+    desc.gpr_tmp[0] = REG_R8
+    desc.gpr_tmp[1] = REG_R9
+    desc.gpr_tmp[2] = REG_R10
+    desc.gpr_tmp_cnt = 3
     if !is_win {
-        gpr_tmp[3] = REG_RSI
-        gpr_tmp[4] = REG_RDI
-        gpr_tmp_cnt = 5
+        desc.gpr_tmp[3] = REG_RSI
+        desc.gpr_tmp[4] = REG_RDI
+        desc.gpr_tmp_cnt = 5
     }
 
-    var gpr_busy_until: [16]i64
-    var gpr_owner: [16]i64
-    var xmm_busy_until: [16]i64
-    var r: i64 = 0
-    while r < 16 {
-        gpr_busy_until[r] = -10
-        gpr_owner[r] = -1
-        xmm_busy_until[r] = -10
-        r += 1
-    }
-
-    g_used_callee_gpr = 0
-    g_used_callee_xmm = 0
-
-    // Reserve negative stack offsets starting below saved registers
-    // We compute exact rbp-relative spill offsets AFTER knowing callee-saved count!
-    // First allocate relative offsets starting at 0 (local_bytes), then shift by saved_bytes.
-    var local_bytes: i64 = 0
-
-    // Reserve hidden sret pointer slot if function returns an aggregate via sret
-    g_sret_slot_off = 0
-    if agg_uses_sret(g_funcs[fi].ret_tid, is_win) {
-        local_bytes = align_up(local_bytes + 8, 8)
-        g_sret_slot_off = -local_bytes
-    }
-
-    // Assign local stack slots first (for non-promoted locals / aggregates)
-    si = 0
-    while si < scnt {
-        let sl = &g_all_slots[sstart + si]
-        if sl.home_vreg < 0 {
-            var sz = type_sizeof(sl.type_id)
-            var al = type_alignof(sl.type_id)
-            if sz < 8 { sz = 8 }
-            if al < 8 { al = 8 }
-            local_bytes = align_up(local_bytes + sz, al)
-            sl.stack_off = -local_bytes
+    // XMM/YMM pools
+    if is_win {
+        desc.callee_fp_saves_v128 = 1 // Win64 saves low 128b of XMM6..15 (never 256b YMM!)
+        desc.callee_fp_saves_v256 = 0
+        var xr: i64 = 6
+        while xr <= 15 {
+            desc.fp_cs[desc.fp_cs_cnt] = xr
+            desc.fp_cs_cnt += 1
+            xr += 1
         }
-        si += 1
-    }
-
-    // Collect live vregs and Shell-sort by g_ra_start ascending for true Linear Scan!
-    // (Prevents high-numbered mem2reg loop home_vregs from being spilled behind inner temps.)
-    var live_cnt: i64 = 0
-    v = 0
-    while v < vc {
-        if g_ra_end[v] >= g_ra_start[v] {
-            g_ra_order[live_cnt] = v
-            live_cnt += 1
+        xr = 3
+        while xr <= 5 {
+            desc.fp_tmp[desc.fp_tmp_cnt] = xr
+            desc.fp_tmp_cnt += 1
+            xr += 1
         }
-        v += 1
-    }
-    var gap: i64 = live_cnt >> 1
-    while gap > 0 {
-        var gi: i64 = gap
-        while gi < live_cnt {
-            let cur_v = g_ra_order[gi]
-            let cur_s = g_ra_start[cur_v]
-            var gj = gi
-            while gj >= gap {
-                let prev_v = g_ra_order[gj - gap]
-                if g_ra_start[prev_v] > cur_s {
-                    g_ra_order[gj] = prev_v
-                    gj -= gap
-                } else {
-                    break
-                }
-            }
-            g_ra_order[gj] = cur_v
-            gi += 1
-        }
-        gap = gap >> 1
-    }
-
-    // Assign registers or spill slots to all live vregs in start-sorted order
-    var oi: i64 = 0
-    while oi < live_cnt {
-        v = g_ra_order[oi]
-        let s = g_ra_start[v]
-        let e = g_ra_end[v]
-        let cross = g_ra_cross[v]
-
-        if g_ra_is_xmm[v] != 0 {
-            if type_is_avx2(g_ra_tid[v]) { g_fn_uses_avx2 = 1 }
-            var chosen: i64 = -1
-            // Register move coalescing hint for XMM/YMM (zero-move 2-addr / FMA3!)
-            let pv = g_ra_pref_v[v]
-            if pv >= 0 && g_ra_is_xmm[pv] != 0 && g_ra_reg[pv] >= 3 && xmm_busy_until[g_ra_reg[pv]] <= s {
-                let pr = g_ra_reg[pv]
-                if !is_win {
-                    if cross == 0 && (g_ra_is_param_hv[v] == 0 || pr >= 8) {
-                        chosen = pr
-                        g_stat_coalesced += 1
-                    }
-                } else {
-                    if (pr >= 6 && !type_is_avx2(g_ra_tid[v])) || (pr <= 5 && cross == 0 && g_ra_is_param_hv[v] == 0) {
-                        chosen = pr
-                        if pr >= 6 { g_used_callee_xmm = g_used_callee_xmm | (1 << pr) }
-                        g_stat_coalesced += 1
-                    }
-                }
-            }
-            if chosen < 0 && is_win {
-                // Prefer callee-saved XMM6..XMM15 (note: Win64 only saves low 128b of XMM6..15, so AVX2 YMM uses caller-saved!)
-                if !type_is_avx2(g_ra_tid[v]) {
-                    var xr: i64 = 6
-                    while xr <= 15 {
-                        if xmm_busy_until[xr] <= s {
-                            chosen = xr
-                            g_used_callee_xmm = g_used_callee_xmm | (1 << xr)
-                            break
-                        }
-                        xr += 1
-                    }
-                }
-                if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] == 0 {
-                    var xr: i64 = 3
-                    while xr <= 5 {
-                        if xmm_busy_until[xr] <= s { chosen = xr; break }
-                        xr += 1
-                    }
-                }
-            } else if chosen < 0 {
-                // SysV: XMM3..XMM15 for non-cross-call temps; XMM8..XMM15 even for param home_vregs!
-                if cross == 0 {
-                    var start_xr: i64 = 3
-                    if g_ra_is_param_hv[v] != 0 { start_xr = 8 }
-                    var xr: i64 = start_xr
-                    while xr <= 15 {
-                        if xmm_busy_until[xr] <= s { chosen = xr; break }
-                        xr += 1
-                    }
-                }
-            }
-            if chosen >= 0 {
-                g_ra_reg[v] = chosen
-                xmm_busy_until[chosen] = e
-            } else {
-                // Spill XMM (16B aligned) or YMM AVX2 (32B aligned!)
-                if type_is_avx2(g_ra_tid[v]) {
-                    local_bytes = align_up(local_bytes + 32, 32)
-                } else {
-                    local_bytes = align_up(local_bytes + 16, 16)
-                }
-                g_ra_reg[v] = -1
-                g_ra_spill[v] = -local_bytes
-            }
-        } else {
-            // GPR allocation
-            var chosen: i64 = -1
-            // Register move coalescing hint for GPR (avoids mov reg, reg in 2-addr ALU!)
-            let pv = g_ra_pref_v[v]
-            if pv >= 0 && g_ra_is_xmm[pv] == 0 && g_ra_reg[pv] >= 0 && gpr_busy_until[g_ra_reg[pv]] <= s {
-                let pr = g_ra_reg[pv]
-                var ok_pref: bool = false
-                if cross == 0 && g_ra_is_param_hv[v] == 0 {
-                    var k: i64 = 0
-                    while k < gpr_tmp_cnt { if gpr_tmp[k] == pr { ok_pref = true; break }; k += 1 }
-                }
-                if !ok_pref {
-                    var k: i64 = 0
-                    while k < gpr_cs_cnt {
-                        if gpr_cs[k] == pr {
-                            ok_pref = true
-                            g_used_callee_gpr = g_used_callee_gpr | (1 << pr)
-                            break
-                        }
-                        k += 1
-                    }
-                }
-                if ok_pref {
-                    chosen = pr
-                    g_stat_coalesced += 1
-                }
-            }
-            // Try safe caller-saved R8..R10 for non-cross-call parameter home_vregs (zero push/pop!)
-            if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] != 0 && param_tmp_cnt > 0 {
-                var k: i64 = 0
-                while k < param_tmp_cnt {
-                    let hr = param_tmp[k]
-                    if gpr_busy_until[hr] <= s { chosen = hr; break }
-                    k += 1
-                }
-            }
-            // Try caller-saved R8..R10 [+ RSI, RDI on SysV] first for short non-cross-call temps
-            if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] == 0 {
-                var k: i64 = 0
-                while k < gpr_tmp_cnt {
-                    let hr = gpr_tmp[k]
-                    if gpr_busy_until[hr] <= s { chosen = hr; break }
-                    k += 1
-                }
-            }
-            // Otherwise try callee-saved GPR pool
-            if chosen < 0 {
-                var k: i64 = 0
-                while k < gpr_cs_cnt {
-                    let hr = gpr_cs[k]
-                    if gpr_busy_until[hr] <= s {
-                        chosen = hr
-                        g_used_callee_gpr = g_used_callee_gpr | (1 << hr)
-                        break
-                    }
-                    k += 1
-                }
-            }
-            // Loop-depth-weighted + Poletto-Sarkar eviction: hot inner-loop vregs beat cold outer-loop vregs!
-            if chosen < 0 && g_ra_is_param_hv[v] == 0 {
-                var best_hr: i64 = -1
-                var best_w: i64 = g_ra_weight[v]
-                var best_end: i64 = e
-                var my_span: i64 = (e - s) + 1
-                var k: i64 = 0
-                while k < gpr_tmp_cnt {
-                    let hr = gpr_tmp[k]
-                    let ov = gpr_owner[hr]
-                    if ov >= 0 && g_ra_is_param_hv[ov] == 0 && cross == 0 {
-                        let ow = g_ra_weight[ov]
-                        if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                            best_w = ow
-                            best_end = g_ra_end[ov]
-                            best_hr = hr
-                        }
-                    }
-                    k += 1
-                }
-                k = 0
-                while k < gpr_cs_cnt {
-                    let hr = gpr_cs[k]
-                    let ov = gpr_owner[hr]
-                    if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
-                        let ow = g_ra_weight[ov]
-                        if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                            best_w = ow
-                            best_end = g_ra_end[ov]
-                            best_hr = hr
-                        }
-                    }
-                    k += 1
-                }
-                if best_hr >= 0 {
-                    let ov = gpr_owner[best_hr]
-                    local_bytes = align_up(local_bytes + 8, 8)
-                    g_ra_reg[ov] = -1
-                    g_ra_spill[ov] = -local_bytes
-                    chosen = best_hr
-                }
-            }
-            if chosen >= 0 {
-                g_ra_reg[v] = chosen
-                gpr_busy_until[chosen] = e
-                gpr_owner[chosen] = v
-            } else {
-                local_bytes = align_up(local_bytes + 8, 8)
-                g_ra_reg[v] = -1
-                g_ra_spill[v] = -local_bytes
-            }
-        }
-        oi += 1
-    }
-
-    // Record exact RA stats (post-eviction) for non-runtime user functions
-    if g_funcs[fi].is_runtime_fn == 0 {
-        oi = 0
-        while oi < live_cnt {
-            let lv = g_ra_order[oi]
-            if g_ra_is_xmm[lv] != 0 {
-                if g_ra_reg[lv] >= 0 { g_stat_xmm_assigned += 1 } else { g_stat_xmm_spills += 1 }
-            } else {
-                if g_ra_reg[lv] >= 0 { g_stat_gpr_assigned += 1 } else { g_stat_gpr_spills += 1 }
-            }
-            oi += 1
-        }
-    }
-
-    // Shift all negative stack offsets downward past saved callee GPRs & Win64 XMMs!
-    var saved_gpr_cnt: i64 = 0
-    r = 0
-    while r < 16 {
-        if (g_used_callee_gpr & (1 << r)) != 0 { saved_gpr_cnt += 1 }
-        r += 1
-    }
-    var saved_xmm_cnt: i64 = 0
-    r = 6
-    while r <= 15 {
-        if (g_used_callee_xmm & (1 << r)) != 0 { saved_xmm_cnt += 1 }
-        r += 1
-    }
-    let saved_area = align_up(saved_gpr_cnt * 8 + saved_xmm_cnt * 16, 16)
-
-    if g_sret_slot_off < 0 {
-        g_sret_slot_off -= saved_area
-    }
-    si = 0
-    while si < scnt {
-        if g_all_slots[sstart + si].home_vreg < 0 {
-            g_all_slots[sstart + si].stack_off -= saved_area
-        }
-        si += 1
-    }
-    v = 0
-    while v < vc {
-        if g_ra_reg[v] < 0 && g_ra_spill[v] < 0 {
-            g_ra_spill[v] -= saved_area
-        }
-        v += 1
-    }
-
-    // Total sub rsp = (saved_area - saved_gpr_cnt*8) + local_bytes + call staging area
-    var sub_bytes = align_up((saved_area - saved_gpr_cnt * 8) + local_bytes, 16)
-    if g_has_calls != 0 || is_win {
-        // Reserve bottom of stack frame for:
-        //   [rsp + 0 .. out_area - 1] = Win64 shadow space + outgoing stack args (incl. large structs)
-        //   [rsp + out_area .. +303]  = conflict-free call staging buffer (16 args + sret + fnptr)
-        var out_area = align_up(32 + max_out_bytes + 64, 16)
-        if out_area < 160 { out_area = 160 }
-        sub_bytes += out_area + 304
-        g_call_stage_off = out_area
     } else {
-        g_call_stage_off = 0
+        desc.callee_fp_saves_v128 = 0
+        desc.callee_fp_saves_v256 = 0
+        var xr: i64 = 3
+        while xr <= 15 {
+            desc.fp_tmp[desc.fp_tmp_cnt] = xr
+            desc.fp_tmp_cnt += 1
+            xr += 1
+        }
+        xr = 8
+        while xr <= 15 {
+            desc.fp_param_tmp[desc.fp_param_tmp_cnt] = xr
+            desc.fp_param_tmp_cnt += 1
+            xr += 1
+        }
     }
-    // Guarantee (saved_gpr_cnt * 8 + sub_bytes) % 16 == 0!
-    if ((saved_gpr_cnt * 8 + sub_bytes) & 15) != 0 {
-        sub_bytes += 8
-    }
-    g_frame_stack_bytes = sub_bytes
+
+    ra_allocate_fn_desc(fi, &desc)
 }
 
 // --- Load / Store Virtual Registers to Scratch Hardware Registers ---
@@ -817,6 +142,48 @@ fn store_gpr_from(v: i64, src_reg: i64) {
     } else {
         enc_store64(REG_RBP, g_ra_spill[v], src_reg)
     }
+}
+
+fn enc_normalize_narrow_rr(dst: i64, src: i64, tid: i64) -> bool {
+    let dk = g_types[tid].kind
+    if dk == TypeKind.U8 || dk == TypeKind.Bool { enc_zext8(dst, src); return true }
+    if dk == TypeKind.I8  { enc_sext8(dst, src); return true }
+    if dk == TypeKind.U16 { enc_zext16(dst, src); return true }
+    if dk == TypeKind.I16 { enc_sext16(dst, src); return true }
+    if dk == TypeKind.U32 { enc_mov32_rr(dst, src); return true }
+    if dk == TypeKind.I32 { enc_sext32(dst, src); return true }
+    return false
+}
+
+fn normalize_narrow_gpr(reg: i64, tid: i64) {
+    enc_normalize_narrow_rr(reg, reg, tid)
+}
+
+fn store_gpr_from_normalized(v: i64, src_reg: i64, tid: i64) {
+    if v < 0 { return }
+    let hr = g_ra_reg[v]
+    if hr >= 0 {
+        if !enc_normalize_narrow_rr(hr, src_reg, tid) {
+            enc_mov_rr(hr, src_reg)
+        }
+    } else {
+        if enc_normalize_narrow_rr(REG_RAX, src_reg, tid) {
+            enc_store64(REG_RBP, g_ra_spill[v], REG_RAX)
+        } else {
+            enc_store64(REG_RBP, g_ra_spill[v], src_reg)
+        }
+    }
+}
+
+fn load_param_stack_gpr(dst_reg: i64, base: i64, off: i64, ptid: i64) {
+    let dk = g_types[ptid].kind
+    if dk == TypeKind.I8                         { enc_load8_s(dst_reg, base, off) }
+    else if dk == TypeKind.U8 || dk == TypeKind.Bool { enc_load8_u(dst_reg, base, off) }
+    else if dk == TypeKind.I16                   { enc_load16_s(dst_reg, base, off) }
+    else if dk == TypeKind.U16                   { enc_load16_u(dst_reg, base, off) }
+    else if dk == TypeKind.I32                   { enc_load32_s(dst_reg, base, off) }
+    else if dk == TypeKind.U32                   { enc_load32_u(dst_reg, base, off) }
+    else                                         { enc_load64(dst_reg, base, off) }
 }
 
 fn load_xmm(v: i64, scratch: i64) -> i64 {
@@ -1128,8 +495,13 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                     add_reloc(RelocKind.ImportSlot, p, g_ext_fns[call_inst.imm].got_slot_idx)
                 }
                 if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
-                    if type_is_xmm(call_inst.tid) { store_xmm_from(call_inst.dst, 0) }
-                    else                          { store_gpr_from(call_inst.dst, REG_RAX) }
+                    if type_is_xmm(call_inst.tid) {
+                        store_xmm_from(call_inst.dst, 0)
+                    } else if op == IROp.CallExtern {
+                        store_gpr_from_normalized(call_inst.dst, REG_RAX, call_inst.tid)
+                    } else {
+                        store_gpr_from(call_inst.dst, REG_RAX)
+                    }
                 }
                 return
             }
@@ -1431,20 +803,12 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
     } else if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
         if type_is_xmm(call_inst.tid) {
             store_xmm_from(call_inst.dst, 0)
+        } else if op == IROp.CallExtern || op == IROp.CallInd {
+            store_gpr_from_normalized(call_inst.dst, REG_RAX, call_inst.tid)
         } else {
             store_gpr_from(call_inst.dst, REG_RAX)
         }
     }
-}
-
-fn normalize_narrow_gpr(reg: i64, tid: i64) {
-    let dk = g_types[tid].kind
-    if dk == TypeKind.U8       { enc_zext8(reg, reg) }
-    else if dk == TypeKind.I8  { enc_sext8(reg, reg) }
-    else if dk == TypeKind.U16 { enc_zext16(reg, reg) }
-    else if dk == TypeKind.I16 { enc_sext16(reg, reg) }
-    else if dk == TypeKind.U32 { enc_mov32_rr(reg, reg) }
-    else if dk == TypeKind.I32 { enc_sext32(reg, reg) }
 }
 
 // --- Compile One Function fi to x86-64 Machine Code ---
@@ -1556,7 +920,7 @@ fn codegen_fn(fi: i64) {
                     else if type_is_avx2(ptid) { enc_store_v256(REG_RBP, sl.stack_off, slot) }
                     else { enc_store_v128(REG_RBP, sl.stack_off, slot) }
                 } else {
-                    if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, wregs[slot]) }
+                    if sl.home_vreg >= 0 { store_gpr_from_normalized(sl.home_vreg, wregs[slot], ptid) }
                     else { enc_store64(REG_RBP, sl.stack_off, wregs[slot]) }
                 }
             } else {
@@ -1567,9 +931,13 @@ fn codegen_fn(fi: i64) {
                     if sl.home_vreg >= 0 { store_xmm_from(sl.home_vreg, 0) }
                     else { enc_store_f64(REG_RBP, sl.stack_off, 0) }
                 } else {
-                    enc_load64(REG_RAX, REG_RBP, caller_off)
-                    if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, REG_RAX) }
-                    else { enc_store64(REG_RBP, sl.stack_off, REG_RAX) }
+                    if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 {
+                        load_param_stack_gpr(g_ra_reg[sl.home_vreg], REG_RBP, caller_off, ptid)
+                    } else {
+                        load_param_stack_gpr(REG_RAX, REG_RBP, caller_off, ptid)
+                        if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, REG_RAX) }
+                        else { enc_store64(REG_RBP, sl.stack_off, REG_RAX) }
+                    }
                 }
             }
             pi += 1
@@ -1655,13 +1023,17 @@ fn codegen_fn(fi: i64) {
                 }
             } else {
                 if ic < 6 {
-                    if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, sregs[ic]) }
+                    if sl.home_vreg >= 0 { store_gpr_from_normalized(sl.home_vreg, sregs[ic], ptid) }
                     else { enc_store64(REG_RBP, sl.stack_off, sregs[ic]) }
                     ic += 1
                 } else {
-                    enc_load64(REG_RAX, REG_RBP, 16 + sc * 8)
-                    if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, REG_RAX) }
-                    else { enc_store64(REG_RBP, sl.stack_off, REG_RAX) }
+                    if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 {
+                        load_param_stack_gpr(g_ra_reg[sl.home_vreg], REG_RBP, 16 + sc * 8, ptid)
+                    } else {
+                        load_param_stack_gpr(REG_RAX, REG_RBP, 16 + sc * 8, ptid)
+                        if sl.home_vreg >= 0 { store_gpr_from(sl.home_vreg, REG_RAX) }
+                        else { enc_store64(REG_RBP, sl.stack_off, REG_RAX) }
+                    }
                     sc += 1
                 }
             }
@@ -1673,8 +1045,6 @@ fn codegen_fn(fi: i64) {
     g_jmp_patch_cnt = 0
     var ret_patches: [256]i64
     var ret_patch_cnt: i64 = 0
-    var arg_v: [16]i64
-    var arg_t: [16]i64
     var acnt: i64 = 0
 
     let start = g_funcs[fi].ir_start
@@ -2563,14 +1933,15 @@ fn codegen_fn(fi: i64) {
 
         // --- Calls & Syscall ---
         if op == IROp.Arg {
-            arg_v[acnt] = inst.a
-            arg_t[acnt] = inst.tid
+            pass_arg_reserve(acnt + 1)
+            g_pass_arg_a[acnt] = inst.a
+            g_pass_arg_b[acnt] = inst.tid
             acnt += 1
             i += 1
             continue
         }
         if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
-            emit_call_or_syscall(inst, &arg_v[0], &arg_t[0], acnt)
+            emit_call_or_syscall(inst, g_pass_arg_a, g_pass_arg_b, acnt)
             acnt = 0
             i += 1
             continue
@@ -2796,7 +2167,19 @@ fn codegen_fn(fi: i64) {
                 } else if type_is_xmm(inst.tid) {
                     load_xmm_into(inst.a, 0)
                 } else {
-                    load_gpr_into(inst.a, REG_RAX)
+                    let hr = g_ra_reg[inst.a]
+                    if hr >= 0 {
+                        if inst.tid != TID_BOOL && enc_normalize_narrow_rr(REG_RAX, hr, inst.tid) {
+                            // normalized directly into RAX
+                        } else {
+                            enc_mov_rr(REG_RAX, hr)
+                        }
+                    } else {
+                        load_gpr_into(inst.a, REG_RAX)
+                        if inst.tid != TID_BOOL {
+                            normalize_narrow_gpr(REG_RAX, inst.tid)
+                        }
+                    }
                 }
             }
             if i != cnt - 1 {
@@ -2978,14 +2361,14 @@ fn codegen_fn(fi: i64) {
 }
 
 // --- Emit Entry Point (_start) & Codegen All Functions ---
-fn codegen_program() {
-    if g_main_fn_idx < 0 {
+fn codegen_program_x64() {
+    if g_emit_shared == 0 && g_main_fn_idx < 0 {
         die_msg("no main() function defined")
     }
 
     // On Windows PE32+, automatically import kernel32.dll!ExitProcess for clean exit
     g_win_exit_ext_idx = -1
-    if g_target == TARGET_WINDOWS {
+    if g_emit_shared == 0 && g_target_os == OS_WINDOWS {
         g_win_exit_ext_idx = extern_fn_add(
             fnv1a_cstr("__ficsh_win_ExitProcess"),
             "ExitProcess",
@@ -2995,39 +2378,70 @@ fn codegen_program() {
         )
     }
 
-    // Emit _start at g_code offset 0
-    if g_target == TARGET_WINDOWS {
-        // Windows x64 entry: sub rsp, 40; xor ecx,ecx; xor edx,edx; call main; [call on_exit]; mov ecx, eax; call ExitProcess
-        enc_alu_ri(5, REG_RSP, 40)
-        enc_mov_ri64(REG_RCX, 0)
-        enc_mov_ri64(REG_RDX, 0)
-        let p_main = enc_call_rel32()
-        add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
-        if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
-            enc_mov_rr(REG_RCX, REG_RAX)
-            let p_rt_ex = enc_call_rel32()
-            add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
-        }
-        enc_mov32_rr(REG_RCX, REG_RAX)
-        let p_exit = enc_call_rip_ind()
-        add_reloc(RelocKind.ImportSlot, p_exit, g_ext_fns[g_win_exit_ext_idx].got_slot_idx)
-        enc_int3()
-    } else {
-        // Linux x86-64 entry: mov rdi,[rsp]; lea rsi,[rsp+8]; and rsp,-16; call main; [call on_exit]; mov rdi,rax; mov eax,231; syscall
-        enc_load64(REG_RDI, REG_RSP, 0)
-        enc_lea_disp(REG_RSI, REG_RSP, 8)
-        enc_alu_ri(4, REG_RSP, -16) // and rsp, -16
-        let p_main = enc_call_rel32()
-        add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
-        if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+    // Resolve optional Win64 CRT argc/argv helper (works in both --memory=off and --memory>=fast)
+    if g_emit_shared == 0 && g_target_os == OS_WINDOWS {
+        g_rt_fn_win_init_args = func_find(fnv1a_cstr("__ficsh_crt_win_init_args"))
+    }
+
+    // Emit _start at g_code offset 0 (omitted for --shared libraries!)
+    if g_emit_shared == 0 {
+        if g_target_os == OS_WINDOWS {
+            // Windows x64 entry: parse GetCommandLineA when main takes (argc, argv), else pass (0, null)
+            if g_funcs[g_main_fn_idx].param_cnt > 0 && g_rt_fn_win_init_args >= 0 {
+                enc_alu_ri(5, REG_RSP, 56)           // 32B shadow + 8B argv_out + 16B aligned
+                enc_lea_disp(REG_RCX, REG_RSP, 32)   // &argv_out
+                let p_args = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_args, g_rt_fn_win_init_args)
+                enc_mov_rr(REG_RCX, REG_RAX)         // argc
+                enc_load64(REG_RDX, REG_RSP, 32)     // argv
+            } else {
+                enc_alu_ri(5, REG_RSP, 40)
+                enc_mov_ri64(REG_RCX, 0)
+                enc_mov_ri64(REG_RDX, 0)
+            }
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RCX, REG_RAX)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
+            enc_mov32_rr(REG_RCX, REG_RAX)
+            let p_exit = enc_call_rip_ind()
+            add_reloc(RelocKind.ImportSlot, p_exit, g_ext_fns[g_win_exit_ext_idx].got_slot_idx)
+            enc_int3()
+        } else if g_target_os == OS_MACOS {
+            // macOS x86-64 LC_MAIN entry: dyld calls _start(argc in rdi, argv in rsi) as a C fn!
+            // RSP is 8 mod 16 on entry -> push rbp aligns stack to 16 bytes for calls.
+            enc_push(REG_RBP)
+            enc_mov_rr(REG_RBP, REG_RSP)
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RDI, REG_RAX)
+                enc_mov_ri64(REG_RAX, 0)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
+            enc_pop(REG_RBP)
+            enc_ret()
+        } else {
+            // Linux x86-64 entry: mov rdi,[rsp]; lea rsi,[rsp+8]; and rsp,-16; call main; [call on_exit]; mov rdi,rax; mov eax,231; syscall
+            enc_load64(REG_RDI, REG_RSP, 0)
+            enc_lea_disp(REG_RSI, REG_RSP, 8)
+            enc_alu_ri(4, REG_RSP, -16) // and rsp, -16
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RDI, REG_RAX)
+                enc_mov_ri64(REG_RAX, 0)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
             enc_mov_rr(REG_RDI, REG_RAX)
-            enc_mov_ri64(REG_RAX, 0)
-            let p_rt_ex = enc_call_rel32()
-            add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded!)
+            enc_syscall()
         }
-        enc_mov_rr(REG_RDI, REG_RAX)
-        enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded!)
-        enc_syscall()
     }
 
     var fi: i64 = 0
