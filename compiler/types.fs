@@ -78,6 +78,14 @@ struct StructInfo {
     body_tok_pos: i64,
 }
 
+struct EnumInfo {
+    mod_hash: u64,
+    name_hash: u64,
+    body_tok_pos: i64,
+    end_tok_pos: i64,
+    state: i64,         // 0 = unparsed, 1 = parsed, 2 = parsing
+}
+
 struct EnumVariant {
     mod_hash: u64,
     enum_hash: u64,
@@ -89,6 +97,9 @@ struct TypeAlias {
     mod_hash: u64,
     name_hash: u64,
     type_id: i64,
+    rhs_tok_pos: i64,
+    end_tok_pos: i64,
+    state: i64,         // 0 = unresolved, 1 = resolved, 2 = resolving
 }
 
 // Growable type tables (mmap-backed, auto-growing without fixed caps)
@@ -103,6 +114,10 @@ var g_struct_cnt: i64 = 0
 var g_fields: *FieldInfo = 0
 var g_field_cap: i64 = 0
 var g_field_cnt: i64 = 0
+
+var g_enums: *EnumInfo = 0
+var g_enum_cap: i64 = 0
+var g_enum_cnt: i64 = 0
 
 var g_enum_vars: *EnumVariant = 0
 var g_enum_var_cap: i64 = 0
@@ -189,6 +204,7 @@ fn types_init() {
     g_type_cap        = 16384
     g_struct_cap      = 4096
     g_field_cap       = 16384
+    g_enum_cap        = 1024
     g_enum_var_cap    = 8192
     g_fnptr_param_cap = 4096
     g_alias_cap       = 2048
@@ -199,6 +215,7 @@ fn types_init() {
     g_types        = mmap_alloc_buf(g_type_cap, sizeof(TypeInfo)) as *TypeInfo
     g_structs      = mmap_alloc_buf(g_struct_cap, sizeof(StructInfo)) as *StructInfo
     g_fields       = mmap_alloc_buf(g_field_cap, sizeof(FieldInfo)) as *FieldInfo
+    g_enums        = mmap_alloc_buf(g_enum_cap, sizeof(EnumInfo)) as *EnumInfo
     g_enum_vars    = mmap_alloc_buf(g_enum_var_cap, sizeof(EnumVariant)) as *EnumVariant
     g_fnptr_params = mmap_alloc_buf(g_fnptr_param_cap, sizeof(i64)) as *i64
     g_aliases      = mmap_alloc_buf(g_alias_cap, sizeof(TypeAlias)) as *TypeAlias
@@ -213,6 +230,7 @@ fn types_init() {
     g_type_cnt = 0
     g_struct_cnt = 0
     g_field_cnt = 0
+    g_enum_cnt = 0
     g_enum_var_cnt = 0
     g_fnptr_param_cnt = 0
     g_alias_cnt = 0
@@ -559,6 +577,31 @@ fn field_find(sid: i64, fhash: u64) -> i64 {
     return -1
 }
 
+fn enum_register_mod(mh: u64, eh: u64, body_pos: i64, end_pos: i64) -> i64 {
+    if g_enum_cnt >= g_enum_cap {
+        g_enums = mmap_grow_buf(g_enums as *u8, g_enum_cap, sizeof(EnumInfo), g_enum_cnt + 1, &g_enum_cap) as *EnumInfo
+    }
+    let idx = g_enum_cnt
+    g_enum_cnt += 1
+    g_enums[idx].mod_hash = mh
+    g_enums[idx].name_hash = eh
+    g_enums[idx].body_tok_pos = body_pos
+    g_enums[idx].end_tok_pos = end_pos
+    g_enums[idx].state = 0
+    return idx
+}
+
+fn enum_find_info_mod(mh: u64, eh: u64) -> i64 {
+    var i: i64 = 0
+    while i < g_enum_cnt {
+        if g_enums[i].mod_hash == mh && g_enums[i].name_hash == eh {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
 fn enum_var_add_mod(mh: u64, ehash: u64, vhash: u64, val: i64) {
     if g_enum_var_cnt >= g_enum_var_cap {
         g_enum_vars = mmap_grow_buf(g_enum_vars as *u8, g_enum_var_cap, sizeof(EnumVariant), g_enum_var_cnt + 1, &g_enum_var_cap) as *EnumVariant
@@ -576,6 +619,13 @@ fn enum_var_add(ehash: u64, vhash: u64, val: i64) {
 }
 
 fn enum_var_find_mod(mh: u64, ehash: u64, vhash: u64, out_val: *i64) -> bool {
+    var ei: i64 = 0
+    while ei < g_enum_cnt {
+        if g_enums[ei].mod_hash == mh && g_enums[ei].name_hash == ehash && g_enums[ei].state == 0 {
+            ensure_enum_resolved(ei)
+        }
+        ei += 1
+    }
     var i: i64 = 0
     while i < g_enum_var_cnt {
         if g_enum_vars[i].mod_hash == mh && g_enum_vars[i].enum_hash == ehash && g_enum_vars[i].var_hash == vhash {
@@ -588,6 +638,13 @@ fn enum_var_find_mod(mh: u64, ehash: u64, vhash: u64, out_val: *i64) -> bool {
 }
 
 fn enum_var_find(ehash: u64, vhash: u64, out_val: *i64) -> bool {
+    var ei: i64 = 0
+    while ei < g_enum_cnt {
+        if g_enums[ei].name_hash == ehash && g_enums[ei].state == 0 {
+            ensure_enum_resolved(ei)
+        }
+        ei += 1
+    }
     var i: i64 = 0
     while i < g_enum_var_cnt {
         if g_enum_vars[i].enum_hash == ehash && g_enum_vars[i].var_hash == vhash {
@@ -605,6 +662,13 @@ fn enum_var_find_cur(mh: u64, ehash: u64, vhash: u64, out_val: *i64) -> bool {
 }
 
 fn enum_type_exists_mod(mh: u64, ehash: u64) -> bool {
+    var ei: i64 = 0
+    while ei < g_enum_cnt {
+        if g_enums[ei].mod_hash == mh && g_enums[ei].name_hash == ehash {
+            return true
+        }
+        ei += 1
+    }
     var i: i64 = 0
     while i < g_enum_var_cnt {
         if g_enum_vars[i].mod_hash == mh && g_enum_vars[i].enum_hash == ehash {
@@ -616,6 +680,13 @@ fn enum_type_exists_mod(mh: u64, ehash: u64) -> bool {
 }
 
 fn enum_type_exists(ehash: u64) -> bool {
+    var ei: i64 = 0
+    while ei < g_enum_cnt {
+        if g_enums[ei].name_hash == ehash {
+            return true
+        }
+        ei += 1
+    }
     var i: i64 = 0
     while i < g_enum_var_cnt {
         if g_enum_vars[i].enum_hash == ehash {
@@ -631,6 +702,21 @@ fn enum_type_exists_cur(mh: u64, ehash: u64) -> bool {
     return enum_type_exists(ehash)
 }
 
+fn alias_register_mod(mh: u64, h: u64, rhs_pos: i64) -> i64 {
+    if g_alias_cnt >= g_alias_cap {
+        g_aliases = mmap_grow_buf(g_aliases as *u8, g_alias_cap, sizeof(TypeAlias), g_alias_cnt + 1, &g_alias_cap) as *TypeAlias
+    }
+    let idx = g_alias_cnt
+    g_alias_cnt += 1
+    g_aliases[idx].mod_hash = mh
+    g_aliases[idx].name_hash = h
+    g_aliases[idx].type_id = -1
+    g_aliases[idx].rhs_tok_pos = rhs_pos
+    g_aliases[idx].end_tok_pos = -1
+    g_aliases[idx].state = 0
+    return idx
+}
+
 fn alias_add_mod(mh: u64, h: u64, tid: i64) {
     if g_alias_cnt >= g_alias_cap {
         g_aliases = mmap_grow_buf(g_aliases as *u8, g_alias_cap, sizeof(TypeAlias), g_alias_cnt + 1, &g_alias_cap) as *TypeAlias
@@ -640,16 +726,31 @@ fn alias_add_mod(mh: u64, h: u64, tid: i64) {
     g_aliases[idx].mod_hash = mh
     g_aliases[idx].name_hash = h
     g_aliases[idx].type_id = tid
+    g_aliases[idx].rhs_tok_pos = -1
+    g_aliases[idx].end_tok_pos = -1
+    g_aliases[idx].state = 1
 }
 
 fn alias_add(h: u64, tid: i64) {
     alias_add_mod(0 as u64, h, tid)
 }
 
+fn alias_find_idx_mod(mh: u64, h: u64) -> i64 {
+    var i: i64 = 0
+    while i < g_alias_cnt {
+        if g_aliases[i].mod_hash == mh && g_aliases[i].name_hash == h {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
 fn alias_find_mod(mh: u64, h: u64) -> i64 {
     var i: i64 = 0
     while i < g_alias_cnt {
         if g_aliases[i].mod_hash == mh && g_aliases[i].name_hash == h {
+            if g_aliases[i].state != 1 { ensure_alias_resolved(i) }
             return g_aliases[i].type_id
         }
         i += 1
@@ -661,6 +762,7 @@ fn alias_find(h: u64) -> i64 {
     var i: i64 = 0
     while i < g_alias_cnt {
         if g_aliases[i].name_hash == h {
+            if g_aliases[i].state != 1 { ensure_alias_resolved(i) }
             return g_aliases[i].type_id
         }
         i += 1

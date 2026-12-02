@@ -37,6 +37,10 @@ struct ConstSym {
     type_id: i64,
     is_float: i64,
     is_rodata: i64,    // 1 if global const array/struct stored in g_rodata at val=ro_off
+    type_tok_pos: i64, // token pos after ':' if typed, else -1
+    expr_tok_pos: i64, // token pos after '='
+    end_tok_pos: i64,  // token pos right after initializer once resolved
+    state: i64,        // 0 = unresolved, 1 = resolved, 2 = resolving
 }
 
 struct GlobalSym {

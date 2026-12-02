@@ -531,7 +531,7 @@ fn eval_cfg_cond() -> bool {
 }
 
 // --- Attribute Parser ---
-fn parse_attrs() {
+fn parse_attrs_mode(in_2a: bool) {
     attr_reset()
     while true {
         skip_semis()
@@ -565,25 +565,37 @@ fn parse_attrs() {
             g_attr.alloc_role = AllocRole.Free
             g_attr.alloc_arg = 0
             if tok_kind() == TokKind.LParen {
-                tok_adv()
-                g_attr.alloc_arg = eval_const_expr()
-                tok_expect(TokKind.RParen, "expected ')' after @free(idx)")
+                if in_2a && !(peek_kind(1) == TokKind.Int && peek_kind(2) == TokKind.RParen) {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    g_attr.alloc_arg = eval_const_expr()
+                    tok_expect(TokKind.RParen, "expected ')' after @free(idx)")
+                }
             }
         } else if str_eq_cstr(ap, al, "consume") {
             g_attr.alloc_role = AllocRole.Consume
             g_attr.alloc_arg = 0
             if tok_kind() == TokKind.LParen {
-                tok_adv()
-                g_attr.alloc_arg = eval_const_expr()
-                tok_expect(TokKind.RParen, "expected ')' after @consume(idx)")
+                if in_2a && !(peek_kind(1) == TokKind.Int && peek_kind(2) == TokKind.RParen) {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    g_attr.alloc_arg = eval_const_expr()
+                    tok_expect(TokKind.RParen, "expected ')' after @consume(idx)")
+                }
             }
         } else if str_eq_cstr(ap, al, "realloc") {
             g_attr.alloc_role = AllocRole.Realloc
             g_attr.alloc_arg = 0
             if tok_kind() == TokKind.LParen {
-                tok_adv()
-                g_attr.alloc_arg = eval_const_expr()
-                tok_expect(TokKind.RParen, "expected ')' after @realloc(idx)")
+                if in_2a && !(peek_kind(1) == TokKind.Int && peek_kind(2) == TokKind.RParen) {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    g_attr.alloc_arg = eval_const_expr()
+                    tok_expect(TokKind.RParen, "expected ')' after @realloc(idx)")
+                }
             }
         } else if str_eq_cstr(ap, al, "cfg") {
             tok_expect(TokKind.LParen, "expected '(' after @cfg")
@@ -592,9 +604,13 @@ fn parse_attrs() {
             }
             tok_expect(TokKind.RParen, "expected ')' after @cfg(...)")
         } else if str_eq_cstr(ap, al, "align") {
-            tok_expect(TokKind.LParen, "expected '(' after @align")
-            g_attr.align_val = eval_const_expr()
-            tok_expect(TokKind.RParen, "expected ')' after @align(N)")
+            if in_2a && tok_kind() == TokKind.LParen && !(peek_kind(1) == TokKind.Int && peek_kind(2) == TokKind.RParen) {
+                skip_balanced_parens()
+            } else {
+                tok_expect(TokKind.LParen, "expected '(' after @align")
+                g_attr.align_val = eval_const_expr()
+                tok_expect(TokKind.RParen, "expected ')' after @align(N)")
+            }
         } else if str_eq_cstr(ap, al, "inline") {
             g_attr.inline_hint = InlineHint.Always
             if tok_kind() == TokKind.LParen {
@@ -646,6 +662,10 @@ fn parse_attrs() {
     }
 }
 
+fn parse_attrs() {
+    parse_attrs_mode(false)
+}
+
 fn skip_balanced_braces() {
     tok_expect(TokKind.LBrace, "expected '{'")
     var depth: i64 = 1
@@ -676,53 +696,136 @@ fn skip_balanced_brackets() {
     }
 }
 
+// Purely syntactic type skipper (for Pass 2a & @cfg(false) decl skipping without symbol lookups)
+fn skip_type_syntax() {
+    if tok_kind() == TokKind.Star {
+        tok_adv()
+        while tok_kind() == TokKind.KwConst || tok_kind() == TokKind.KwNoalias {
+            tok_adv()
+        }
+        skip_type_syntax()
+        return
+    }
+    if tok_kind() == TokKind.LBrack {
+        skip_balanced_brackets()
+        skip_type_syntax()
+        return
+    }
+    if tok_kind() == TokKind.KwFn {
+        tok_adv()
+        if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+        if tok_kind() == TokKind.Arrow {
+            tok_adv()
+            skip_type_syntax()
+        }
+        return
+    }
+    if tok_kind() == TokKind.Ident {
+        tok_adv()
+        if tok_kind() == TokKind.Dot {
+            tok_adv()
+            if tok_kind() == TokKind.Ident { tok_adv() }
+        }
+        if tok_kind() == TokKind.LBrack {
+            skip_balanced_brackets()
+        }
+        return
+    }
+    if tok_kind() != TokKind.Eof { tok_adv() }
+}
+
+// Skip a top-level const / global var initializer expression (respecting balanced delimiters & `as <Type>`)
+fn skip_top_init_expr() {
+    while tok_kind() != TokKind.Eof {
+        let k = tok_kind()
+        if k == TokKind.Semi {
+            tok_adv()
+            break
+        }
+        if k == TokKind.LParen {
+            skip_balanced_parens()
+            continue
+        }
+        if k == TokKind.LBrack {
+            skip_balanced_brackets()
+            continue
+        }
+        if k == TokKind.LBrace {
+            skip_balanced_braces()
+            continue
+        }
+        if k == TokKind.KwAs {
+            tok_adv()
+            skip_type_syntax()
+            continue
+        }
+        if k == TokKind.KwFn || k == TokKind.KwStruct || k == TokKind.KwUnion ||
+           k == TokKind.KwEnum || k == TokKind.KwConst || k == TokKind.KwVar ||
+           k == TokKind.KwStatic || k == TokKind.KwExtern || k == TokKind.KwImport ||
+           k == TokKind.KwType || k == TokKind.KwPub || k == TokKind.At {
+            break
+        }
+        tok_adv()
+    }
+}
+
 // Skip an entire top-level declaration (used when @cfg(...) evaluates to false)
 fn skip_top_decl() {
     let k = tok_kind()
     if k == TokKind.KwFn {
         tok_adv()
-        tok_adv()
+        if tok_kind() == TokKind.Ident { tok_adv() }
         if tok_kind() == TokKind.LBrack { skip_balanced_brackets() }
-        skip_balanced_parens()
-        if tok_kind() == TokKind.Arrow { tok_adv(); parse_type() }
-        skip_balanced_braces()
+        if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+        if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
+        if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
         return
     }
     if k == TokKind.KwStruct || k == TokKind.KwUnion || k == TokKind.KwEnum {
         tok_adv()
-        tok_adv()
+        if tok_kind() == TokKind.Ident { tok_adv() }
         if tok_kind() == TokKind.LBrack { skip_balanced_brackets() }
-        skip_balanced_braces()
+        if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
         return
     }
     if k == TokKind.KwExtern {
-        tok_adv(); tok_adv(); tok_adv(); tok_adv()
-        skip_balanced_parens()
-        if tok_kind() == TokKind.Arrow { tok_adv(); parse_type() }
+        tok_adv()
+        if tok_kind() == TokKind.Str { tok_adv() }
+        if tok_kind() == TokKind.KwFn { tok_adv() }
+        if tok_kind() == TokKind.Ident { tok_adv() }
+        if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+        if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
         return
     }
-    // const / var / static var / type / import: skip until next top-level starter or line end
-    let start_line = cur_tok().line
-    while tok_kind() != TokKind.Eof {
-        if tok_kind() == TokKind.LBrace {
-            skip_balanced_braces()
-            break
-        }
-        if tok_kind() == TokKind.Semi {
-            tok_adv()
-            break
-        }
-        if cur_tok().line != start_line {
-            let nk = tok_kind()
-            if nk == TokKind.KwFn || nk == TokKind.KwStruct || nk == TokKind.KwUnion ||
-               nk == TokKind.KwEnum || nk == TokKind.KwConst || nk == TokKind.KwVar ||
-               nk == TokKind.KwStatic || nk == TokKind.KwExtern || nk == TokKind.KwImport ||
-               nk == TokKind.KwType || nk == TokKind.KwPub || nk == TokKind.At {
-                break
-            }
-        }
+    if k == TokKind.KwType {
         tok_adv()
+        if tok_kind() == TokKind.Ident { tok_adv() }
+        if tok_kind() == TokKind.Assign { tok_adv(); skip_type_syntax() }
+        return
     }
+    if k == TokKind.KwConst {
+        tok_adv()
+        if tok_kind() == TokKind.Ident { tok_adv() }
+        if tok_kind() == TokKind.Colon { tok_adv(); skip_type_syntax() }
+        if tok_kind() == TokKind.Assign { tok_adv(); skip_top_init_expr() }
+        return
+    }
+    if k == TokKind.KwStatic || k == TokKind.KwVar {
+        if k == TokKind.KwStatic { tok_adv() }
+        if tok_kind() == TokKind.KwVar { tok_adv() }
+        if tok_kind() == TokKind.Ident { tok_adv() }
+        if tok_kind() == TokKind.Colon { tok_adv(); skip_type_syntax() }
+        if tok_kind() == TokKind.Assign { tok_adv(); skip_top_init_expr() }
+        return
+    }
+    if k == TokKind.KwImport {
+        tok_adv()
+        if tok_kind() == TokKind.Ident { tok_adv() }
+        while tok_kind() == TokKind.Dot { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+        if tok_kind() == TokKind.KwAs { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+        return
+    }
+    if tok_kind() != TokKind.Eof { tok_adv() }
 }
 
 // Parametric Generics Template Registry & Monomorphizer
@@ -1031,7 +1134,7 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     return fi
 }
 
-// --- Full Type Parser (supports parenthesized types, generic instantiations `Vec[i64]` & bound `T`!) ---
+// --- Full Type Parser (supports generic instantiations `Vec[i64]` & bound `T`!) ---
 fn parse_type() -> i64 {
     if tok_kind() == TokKind.Star {
         tok_adv()
@@ -1357,6 +1460,7 @@ fn eval_const_prim() -> i64 {
                 }
                 let ci2 = const_find_mod(mh, vh)
                 if ci2 >= 0 {
+                    ensure_const_resolved(ci2)
                     if g_consts[ci2].is_float != 0 { g_const_is_float = 1 }
                     return g_consts[ci2].val
                 }
@@ -1365,6 +1469,7 @@ fn eval_const_prim() -> i64 {
         }
         let ci = const_find_cur(cmh, h)
         if ci >= 0 {
+            ensure_const_resolved(ci)
             if g_consts[ci].is_float != 0 { g_const_is_float = 1 }
             return g_consts[ci].val
         }
@@ -1432,22 +1537,206 @@ fn emit_const_init_into(dst: *Buf, tid: i64) {
     else            { buf_u64(dst, v) }
 }
 
-// --- Top-Level Pre-Scanner (Pass 2a: struct/union/generic templates, Pass 2b: full decls) ---
+// --- On-Demand Order-Independent Resolvers for Consts, Enums, and Type Aliases ---
+fn ensure_alias_resolved(ai: i64) {
+    if ai < 0 || ai >= g_alias_cnt { return }
+    if g_aliases[ai].state == 1 { return }
+    if g_aliases[ai].state == 2 {
+        tok_die("cyclic type alias definition")
+    }
+    g_aliases[ai].state = 2
+    let saved_pos = g_tok_pos
+    let saved_cf  = g_const_is_float
+
+    g_tok_pos = g_aliases[ai].rhs_tok_pos
+    g_aliases[ai].type_id = parse_type()
+    g_aliases[ai].end_tok_pos = g_tok_pos
+    g_aliases[ai].state = 1
+
+    g_tok_pos = saved_pos
+    g_const_is_float = saved_cf
+}
+
+fn ensure_enum_resolved(ei: i64) {
+    if ei < 0 || ei >= g_enum_cnt { return }
+    if g_enums[ei].state == 1 { return }
+    if g_enums[ei].state == 2 {
+        tok_die("cyclic enum definition")
+    }
+    g_enums[ei].state = 2
+    let saved_pos = g_tok_pos
+    let saved_cf  = g_const_is_float
+
+    let mh = g_enums[ei].mod_hash
+    let eh = g_enums[ei].name_hash
+    g_tok_pos = g_enums[ei].body_tok_pos
+    tok_expect(TokKind.LBrace, "expected '{' in enum")
+    var next_val: i64 = 0
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+        let vt = cur_tok()
+        let vh = fnv1a(vt.ptr, vt.len)
+        tok_adv()
+        if tok_kind() == TokKind.Assign {
+            tok_adv()
+            next_val = eval_const_expr()
+        }
+        enum_var_add_mod(mh, eh, vh, next_val)
+        next_val += 1
+    }
+    tok_expect(TokKind.RBrace, "expected '}' closing enum")
+    g_enums[ei].end_tok_pos = g_tok_pos
+    g_enums[ei].state = 1
+
+    g_tok_pos = saved_pos
+    g_const_is_float = saved_cf
+}
+
+fn ensure_const_resolved(ci: i64) {
+    if ci < 0 || ci >= g_const_cnt { return }
+    if g_consts[ci].state == 1 { return }
+    if g_consts[ci].state == 2 {
+        tok_die("cyclic constant definition")
+    }
+    g_consts[ci].state = 2
+    let saved_pos = g_tok_pos
+    let saved_cf  = g_const_is_float
+
+    var ctid: i64 = -1
+    if g_consts[ci].type_tok_pos >= 0 {
+        g_tok_pos = g_consts[ci].type_tok_pos
+        ctid = parse_type()
+    }
+    g_tok_pos = g_consts[ci].expr_tok_pos
+    if ctid >= 0 && type_is_aggregate(ctid) {
+        ensure_type_laid_out(ctid)
+        g_consts[ci].type_id = ctid
+        buf_align(&g_rodata, type_alignof(ctid))
+        let ro_off = g_rodata.len
+        emit_const_init_into(&g_rodata, ctid)
+        g_consts[ci].val = ro_off
+        g_consts[ci].is_float = 0
+        g_consts[ci].is_rodata = 1
+    } else {
+        var val = eval_const_expr()
+        var is_f = g_const_is_float
+        if ctid < 0 {
+            if is_f != 0 { ctid = TID_F64 } else { ctid = TID_I64 }
+        } else if type_is_float(ctid) {
+            if is_f == 0 { val = f64_bits_from_i64(val) as i64 }
+            is_f = 1
+        }
+        g_consts[ci].type_id = ctid
+        g_consts[ci].val = val
+        g_consts[ci].is_float = is_f
+        g_consts[ci].is_rodata = 0
+    }
+    g_consts[ci].end_tok_pos = g_tok_pos
+    g_consts[ci].state = 1
+
+    g_tok_pos = saved_pos
+    g_const_is_float = saved_cf
+}
+
+// --- Top-Level Pre-Scanner (Pass 2a: decl shells & templates, Pass 2b: full resolution) ---
 fn prescan_program() {
-    // Pass 2a: Pre-register all struct/union names & generic struct/fn templates
+    // Pass 2a: Pre-register all structs/unions, generic templates, enums, type aliases, and const shells
+    // so cross-file and forward references resolve cleanly regardless of import order.
     g_tok_pos = 0
     while tok_kind() != TokKind.Eof {
-        parse_attrs()
+        parse_attrs_mode(true)
         let k = tok_kind()
         if k == TokKind.Eof { break }
         if g_attr.cfg_ok == 0 {
             skip_top_decl()
             continue
         }
+        let mh = cur_mod_hash()
+
+        if k == TokKind.KwImport {
+            tok_adv()
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            while tok_kind() == TokKind.Dot { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+            if tok_kind() == TokKind.KwAs { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+            continue
+        }
+
+        if k == TokKind.KwType {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                tok_adv()
+                if tok_kind() == TokKind.Assign {
+                    tok_adv()
+                    let rhs_pos = g_tok_pos
+                    if alias_find_idx_mod(mh, nh) < 0 {
+                        alias_register_mod(mh, nh, rhs_pos)
+                    }
+                    skip_type_syntax()
+                }
+            }
+            continue
+        }
+
+        if k == TokKind.KwConst {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                tok_adv()
+                var type_pos: i64 = -1
+                if tok_kind() == TokKind.Colon {
+                    tok_adv()
+                    type_pos = g_tok_pos
+                    skip_type_syntax()
+                }
+                if tok_kind() == TokKind.Assign {
+                    tok_adv()
+                    let expr_pos = g_tok_pos
+                    if const_find_mod(mh, nh) < 0 {
+                        consts_ensure_cap(g_const_cnt + 1)
+                        let ci = g_const_cnt
+                        g_const_cnt += 1
+                        g_consts[ci].name_hash = nh
+                        g_consts[ci].mod_hash = mh
+                        g_consts[ci].val = 0
+                        g_consts[ci].type_id = TID_I64
+                        g_consts[ci].is_float = 0
+                        g_consts[ci].is_rodata = 0
+                        g_consts[ci].type_tok_pos = type_pos
+                        g_consts[ci].expr_tok_pos = expr_pos
+                        g_consts[ci].end_tok_pos = -1
+                        g_consts[ci].state = 0
+                        const_ht_put(nh, ci)
+                    }
+                    skip_top_init_expr()
+                }
+            }
+            continue
+        }
+
+        if k == TokKind.KwEnum {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let eh = fnv1a(nt.ptr, nt.len)
+                tok_adv()
+                if tok_kind() == TokKind.LBrace {
+                    let body_pos = g_tok_pos
+                    skip_balanced_braces()
+                    if enum_find_info_mod(mh, eh) < 0 {
+                        enum_register_mod(mh, eh, body_pos, g_tok_pos)
+                    }
+                }
+            }
+            continue
+        }
+
         if k == TokKind.KwStruct || k == TokKind.KwUnion {
             let is_u: i64 = (k == TokKind.KwUnion) as i64
-            let mh = cur_mod_hash()
             tok_adv()
+            if tok_kind() != TokKind.Ident { continue }
             let nt = cur_tok()
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
@@ -1477,46 +1766,73 @@ fn prescan_program() {
             }
             let rsid = struct_register_mod(mh, nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
             g_structs[rsid].body_tok_pos = g_tok_pos
-            skip_balanced_braces()
+            if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
             continue
         }
-        if k == TokKind.KwFn && peek_kind(2) == TokKind.LBrack {
-            // Generic function template: fn swap[T](...) { ... }
-            let mh = cur_mod_hash()
+
+        if k == TokKind.KwStatic || k == TokKind.KwVar {
+            if k == TokKind.KwStatic { tok_adv() }
+            if tok_kind() == TokKind.KwVar { tok_adv() }
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.Colon { tok_adv(); skip_type_syntax() }
+            if tok_kind() == TokKind.Assign { tok_adv(); skip_top_init_expr() }
+            continue
+        }
+
+        if k == TokKind.KwExtern {
+            tok_adv()
+            if tok_kind() == TokKind.Str { tok_adv() }
+            if tok_kind() == TokKind.KwFn { tok_adv() }
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+            if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
+            continue
+        }
+
+        if k == TokKind.KwFn {
+            if peek_kind(2) == TokKind.LBrack {
+                // Generic function template: fn swap[T](...) { ... }
+                tok_adv() // 'fn'
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                tok_adv() // name
+                gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
+                let ti = g_gen_tmpl_cnt
+                g_gen_tmpl_cnt += 1
+                g_gen_tmpls[ti].kind = 1
+                g_gen_tmpls[ti].name_hash = nh
+                g_gen_tmpls[ti].mod_hash = mh
+                g_gen_tmpls[ti].tok_pos = g_tok_pos
+                g_gen_tmpls[ti].inline_hint = g_attr.inline_hint
+                g_gen_tmpls[ti].abi = g_attr.abi
+                g_gen_tmpls[ti].alloc_role = g_attr.alloc_role
+                g_gen_tmpls[ti].alloc_arg = g_attr.alloc_arg
+                tok_adv() // '['
+                var tp: i64 = 0
+                while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                    if tp > 0 { tok_expect(TokKind.Comma, "expected ',' in generic fn params") }
+                    g_gen_tmpls[ti].tparam_hash[tp] = fnv1a(cur_tok().ptr, cur_tok().len)
+                    tp += 1
+                    tok_adv()
+                }
+                g_gen_tmpls[ti].tparam_cnt = tp
+                tok_expect(TokKind.RBrack, "expected ']'")
+                skip_balanced_parens()
+                if tok_kind() == TokKind.Arrow {
+                    tok_adv()
+                    while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
+                }
+                skip_balanced_braces()
+                continue
+            }
             tok_adv() // 'fn'
-            let nt = cur_tok()
-            let nh = fnv1a(nt.ptr, nt.len)
-            tok_adv() // name
-            gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
-            let ti = g_gen_tmpl_cnt
-            g_gen_tmpl_cnt += 1
-            g_gen_tmpls[ti].kind = 1
-            g_gen_tmpls[ti].name_hash = nh
-            g_gen_tmpls[ti].mod_hash = mh
-            g_gen_tmpls[ti].tok_pos = g_tok_pos
-            g_gen_tmpls[ti].inline_hint = g_attr.inline_hint
-            g_gen_tmpls[ti].abi = g_attr.abi
-            g_gen_tmpls[ti].alloc_role = g_attr.alloc_role
-            g_gen_tmpls[ti].alloc_arg = g_attr.alloc_arg
-            tok_adv() // '['
-            var tp: i64 = 0
-            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
-                if tp > 0 { tok_expect(TokKind.Comma, "expected ',' in generic fn params") }
-                g_gen_tmpls[ti].tparam_hash[tp] = fnv1a(cur_tok().ptr, cur_tok().len)
-                tp += 1
-                tok_adv()
-            }
-            g_gen_tmpls[ti].tparam_cnt = tp
-            tok_expect(TokKind.RBrack, "expected ']'")
-            skip_balanced_parens()
-            if tok_kind() == TokKind.Arrow {
-                tok_adv()
-                // Skip return type tokens up to '{'
-                while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
-            }
-            skip_balanced_braces()
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+            if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
+            if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
             continue
         }
+
         if k == TokKind.LBrace {
             skip_balanced_braces()
             continue
@@ -1524,7 +1840,7 @@ fn prescan_program() {
         tok_adv()
     }
 
-    // Pass 2b: Register consts, enums, type aliases, struct layouts, globals, externs, fns
+    // Pass 2b: Resolve consts, enums, type aliases, struct layouts, globals, externs, fns
     g_tok_pos = 0
     while tok_kind() != TokKind.Eof {
         parse_attrs()
@@ -1550,7 +1866,13 @@ fn prescan_program() {
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
             tok_expect(TokKind.Assign, "expected '=' in type alias")
-            alias_add_mod(mh, nh, parse_type())
+            let ai = alias_find_idx_mod(mh, nh)
+            if ai >= 0 {
+                ensure_alias_resolved(ai)
+                g_tok_pos = g_aliases[ai].end_tok_pos
+            } else {
+                alias_add_mod(mh, nh, parse_type())
+            }
             continue
         }
 
@@ -1565,34 +1887,46 @@ fn prescan_program() {
                 ctid = parse_type()
             }
             tok_expect(TokKind.Assign, "expected '=' in const declaration")
-            consts_ensure_cap(g_const_cnt + 1)
-            let ci = g_const_cnt
-            g_const_cnt += 1
-            g_consts[ci].name_hash = nh
-            g_consts[ci].mod_hash = mh
-            const_ht_put(nh, ci)
-            if ctid >= 0 && type_is_aggregate(ctid) {
-                ensure_type_laid_out(ctid)
-                g_consts[ci].type_id = ctid
-                buf_align(&g_rodata, type_alignof(ctid))
-                let ro_off = g_rodata.len
-                emit_const_init_into(&g_rodata, ctid)
-                g_consts[ci].val = ro_off
-                g_consts[ci].is_float = 0
-                g_consts[ci].is_rodata = 1
+            let ci = const_find_mod(mh, nh)
+            if ci >= 0 {
+                ensure_const_resolved(ci)
+                g_tok_pos = g_consts[ci].end_tok_pos
             } else {
-                var val = eval_const_expr()
-                var is_f = g_const_is_float
-                if ctid < 0 {
-                    if is_f != 0 { ctid = TID_F64 } else { ctid = TID_I64 }
-                } else if type_is_float(ctid) {
-                    if is_f == 0 { val = f64_bits_from_i64(val) as i64 }
-                    is_f = 1
+                consts_ensure_cap(g_const_cnt + 1)
+                let nci = g_const_cnt
+                g_const_cnt += 1
+                g_consts[nci].name_hash = nh
+                g_consts[nci].mod_hash = mh
+                g_consts[nci].type_tok_pos = -1
+                g_consts[nci].expr_tok_pos = g_tok_pos
+                g_consts[nci].state = 0
+                const_ht_put(nh, nci)
+                if ctid >= 0 && type_is_aggregate(ctid) {
+                    ensure_type_laid_out(ctid)
+                    g_consts[nci].type_id = ctid
+                    buf_align(&g_rodata, type_alignof(ctid))
+                    let ro_off = g_rodata.len
+                    emit_const_init_into(&g_rodata, ctid)
+                    g_consts[nci].val = ro_off
+                    g_consts[nci].is_float = 0
+                    g_consts[nci].is_rodata = 1
+                } else {
+                    var val = eval_const_expr()
+                    var is_f = g_const_is_float
+                    if ctid < 0 {
+                        if is_f != 0 { ctid = TID_F64 }
+                        else { ctid = TID_I64 }
+                    } else if type_is_float(ctid) {
+                        if is_f == 0 { val = f64_bits_from_i64(val) as i64 }
+                        is_f = 1
+                    }
+                    g_consts[nci].type_id = ctid
+                    g_consts[nci].val = val
+                    g_consts[nci].is_float = is_f
+                    g_consts[nci].is_rodata = 0
                 }
-                g_consts[ci].type_id = ctid
-                g_consts[ci].val = val
-                g_consts[ci].is_float = is_f
-                g_consts[ci].is_rodata = 0
+                g_consts[nci].end_tok_pos = g_tok_pos
+                g_consts[nci].state = 1
             }
             continue
         }
@@ -1602,21 +1936,27 @@ fn prescan_program() {
             let nt = cur_tok()
             let eh = fnv1a(nt.ptr, nt.len)
             tok_adv()
-            tok_expect(TokKind.LBrace, "expected '{' in enum")
-            var next_val: i64 = 0
-            while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
-                if tok_kind() == TokKind.Comma { tok_adv(); continue }
-                let vt = cur_tok()
-                let vh = fnv1a(vt.ptr, vt.len)
-                tok_adv()
-                if tok_kind() == TokKind.Assign {
+            let ei = enum_find_info_mod(mh, eh)
+            if ei >= 0 {
+                ensure_enum_resolved(ei)
+                g_tok_pos = g_enums[ei].end_tok_pos
+            } else {
+                tok_expect(TokKind.LBrace, "expected '{' in enum")
+                var next_val: i64 = 0
+                while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+                    if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                    let vt = cur_tok()
+                    let vh = fnv1a(vt.ptr, vt.len)
                     tok_adv()
-                    next_val = eval_const_expr()
+                    if tok_kind() == TokKind.Assign {
+                        tok_adv()
+                        next_val = eval_const_expr()
+                    }
+                    enum_var_add_mod(mh, eh, vh, next_val)
+                    next_val += 1
                 }
-                enum_var_add_mod(mh, eh, vh, next_val)
-                next_val += 1
+                tok_expect(TokKind.RBrace, "expected '}' closing enum")
             }
-            tok_expect(TokKind.RBrace, "expected '}' closing enum")
             continue
         }
 
@@ -1627,11 +1967,18 @@ fn prescan_program() {
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
             if tok_kind() == TokKind.LBrack {
+                let gti = gen_tmpl_find_mod(0, mh, nh)
+                if gti >= 0 && g_attr.align_val > g_gen_tmpls[gti].align_val {
+                    g_gen_tmpls[gti].align_val = g_attr.align_val
+                }
                 skip_balanced_brackets()
                 skip_balanced_braces()
                 continue
             }
             let sid = struct_find_mod(mh, nh)
+            if sid >= 0 && g_structs[sid].laid_out == 0 && g_attr.align_val > g_structs[sid].explicit_align {
+                g_structs[sid].explicit_align = g_attr.align_val
+            }
             parse_struct_body(sid, is_u)
             continue
         }
@@ -1752,7 +2099,12 @@ fn prescan_program() {
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
             if tok_kind() == TokKind.LBrack {
-                // Generic fn template already recorded in Pass 2a
+                // Generic fn template already recorded in Pass 2a; update const-evaluated alloc_arg if needed
+                let gti = gen_tmpl_find_mod(1, mh, nh)
+                if gti >= 0 {
+                    g_gen_tmpls[gti].alloc_role = g_attr.alloc_role
+                    g_gen_tmpls[gti].alloc_arg = g_attr.alloc_arg
+                }
                 skip_balanced_brackets()
                 skip_balanced_parens()
                 if tok_kind() == TokKind.Arrow {
