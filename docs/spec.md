@@ -1,6 +1,8 @@
-# FicshScript 1.0.0 Language & Toolchain Specification
+# FicshScript 26.1.0.0 Language & Toolchain Specification
 
-FicshScript is a standalone, general-purpose, low-level native systems programming language compiled directly to x86-64 machine code (Linux ELF64 & Windows PE32+) by a self-hosted compiler forged from **252 bytes of raw x86-64 hex** with zero external compilers, assemblers, linkers, or runtimes.
+FicshScript uses the `YY.MAJOR.MINOR.PATCH` release schema (starting at `26.1.0.0`, the final release forged via the from-scratch hex-zero bootstrap chain; subsequent releases self-host from the previous versioned `ficshc` release via `./build.sh`).
+
+FicshScript is a standalone, general-purpose, low-level native systems programming language compiled directly to native x86-64 and AArch64 machine code (Linux ELF64, Windows PE32+, macOS Mach-O 64-bit, and Android ARMv8-A ELF64) with zero external compilers, assemblers, linkers, or runtimes.
 
 **Philosophy:** Unrestricted C-style mechanical control and raw pointer aliasing paired with intelligent static diagnostics and default-enabled tiered runtime verification — without Rust-style borrow checking, lifetime annotations, or `unsafe {}` cages.
 

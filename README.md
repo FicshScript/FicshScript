@@ -13,36 +13,49 @@
   </a>
 </p>
 
-> **Release: FicshScript 1.0.0** — Hex-zero self-hosted on **Linux x86-64** (`stage2 == stage3` SHA-256) and natively self-hosted on **Windows x86-64** (`ficshc.exe` 3-way cross-OS SHA-256 fixpoint verified on Windows Server 2025 CI). Prebuilt Linux and Windows compiler bundles are available on the [Releases](https://github.com/FicshScript/FicshScript/releases/tag/v1.0.0) page.
+> **Release: FicshScript 26.1.0.0** — First release under the `YY.MAJOR.MINOR.PATCH` versioning schema (`26` = 2026, `1` = major, `0` = minor, `0` = patch), and the **final release built via the from-scratch hex-zero bootstrap chain** (`stage0 -> stage1 -> stage2 == stage3`). Future releases (`> 26.1.0.0`) are compiled directly from the previous versioned `ficshc` release via `./build.sh`.
 
-A standalone, general-purpose, low-level native systems programming language forged from **absolute hex-zero purity** — **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
+A standalone, general-purpose, low-level native systems programming language with **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
 
-Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static syscall OR linker-free dynamic `.got` FFI + `.symtab` debug symbols) and **Windows PE32+** (Microsoft x64 ABI + `__chkstk` + `.idata` IAT) — with native compiler binaries for both Linux (`ficshc`) and Windows (`ficshc.exe`) plus bidirectional cross-compilation!
+Compiles directly to **native x86-64 and AArch64 machine code** across **Linux ELF64** (`x86_64-linux` & `aarch64-linux`, static/PIE & `--shared` `.so`), **Windows PE32+** (`x86_64-windows` + `ficshc.exe`), **macOS Mach-O 64-bit** (`aarch64-macos` Apple Silicon & `x86_64-macos` with built-in SHA-256 ad-hoc code signing and `--shared` `.dylib`), and **Android ARMv8-A** (`aarch64-android`, 16 KB page aligned PIE & JNI `.so`)!
+
+## Versioning & Bootstrap Policy
+
+FicshScript uses a 4-part calendar-anchored version schema **`YY.MAJOR.MINOR.PATCH`**:
+- **`YY`** — 2-digit release year (`26` = 2026)
+- **`MAJOR`** — major version indicator
+- **`MINOR`** — minor version / feature release
+- **`PATCH`** — fixes and small changes (e.g., `26.1.1.1`)
+
+**`26.1.0.0` is the final hex-zero bootstrapped release.** Every release after `26.1.0.0` compiles the new compiler from the previous versioned `ficshc` release via `./build.sh <prev_ficshc>`, retaining bit-for-bit `stage2 == stage3` self-hosting fixpoint verification without carrying forward `stage1/fs1` seed constraints.
 
 ## Quick Start
 
-**Prebuilt binaries (Linux & Windows):** Download `ficshscript-1.0.0-linux-x86_64.tar.gz` or `ficshscript-1.0.0-windows-x86_64.zip` from [Releases](https://github.com/FicshScript/FicshScript/releases/tag/v1.0.0), extract, and run `./ficshc my_app.fs -o my_app` (Linux) or `.\ficshc.exe my_app.fs -o my_app.exe` (Windows) — `std/` is resolved automatically next to the compiler binary.
+**Prebuilt binaries:** Download the archive for your platform from [Releases](https://github.com/FicshScript/FicshScript/releases), extract, and run `./ficshc my_app.fs -o my_app` (Linux/macOS) or `.\ficshc.exe my_app.fs -o my_app.exe` (Windows) — `std/` is resolved automatically next to the compiler binary.
 
-**From source (Linux hex-zero bootstrap):**
+**Building from source:**
 
 ```bash
-# 1. Clean-room hex-zero bootstrap (252-byte hex0 -> bit-for-bit stage2 == stage3 self-hosted ficshc)
+# 1a. Build from the previous versioned ficshc release (standard workflow for > 26.1.0.0)
+./build.sh /path/to/ficshc-26.1.0.0
+
+# 1b. Final from-scratch hex-zero bootstrap (release 26.1.0.0 baseline: hex0 -> stage2 == stage3)
 ./bootstrap.sh
 
-# 2. Run the full 10-step clean-room regression suite (Linux + Win64 under Wine + MT litmus/stress/hardening + ISA purity + fuzzing)
+# 2. Run the full 11-step clean-room regression & cross-target audit suite
 ./tests/run_all.sh
 
-# 3. Compile a native Linux x86-64 binary (default: -O2 --cpu=baseline --memory=fast)
+# 3. Compile a native binary (default: -O2 --cpu=baseline --memory=fast)
 ./build/ficshc my_app.fs -o my_app
 
-# 4. Bare-metal opt-out + host AVX2/FMA (or --single-threaded to compile out allocator/verifier locks)
-./build/ficshc -O2 --cpu=native --memory=off my_app.fs -o my_app
-
-# 5. Cross-compile a native Windows x86-64 PE32+ .exe straight from Linux
+# 4. Cross-compile for Windows, macOS (Apple Silicon / Intel), Linux ARM64, or Android ARMv8-A
 ./build/ficshc --target=x86_64-windows -O2 my_app.fs -o my_app.exe
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 my_app.fs -o my_app_mac
+./build/ficshc --target=aarch64-android --shared -O2 lib.fs -o libmy_jni.so
 
-# 6. Build native ficshc.exe + the 25-binary Windows PE32+ verification bundle
+# 5. Build native Windows & macOS CI verification bundles
 ./tests/build_win64_suite.sh build/win64_ci
+./tests/build_macos_suite.sh build/macos_ci
 ```
 
 ## Documentation
@@ -85,7 +98,7 @@ Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./boo
 | 4b | `build/ficshc_s2` | 562 KB | `ficshc_s1 -O2` | Self-hosted optimizing compiler |
 | 4c | `build/ficshc` (`s3`) | 562 KB | `ficshc_s2 -O2` | **Triple-stage fixpoint: `sha256(s2) == sha256(s3)`** (verified in both `--memory=fast` and `--memory=off`) |
 
-## Core Features (1.0.0)
+## Core Features (26.1.0.0)
 
 - **Unrestricted C-style mechanical control**: Raw `*T` / `*const T` / `*noalias T` pointers with arbitrary aliasing, `@packed`, `@align(N)`, `@inline(always|never)`, `sizeof`/`alignof`/`offsetof`, `defer`, `syscall(...)`, and inline `asm { ... }`.
 - **Modern systems ergonomics**: Parametric generics (`struct Vec[T]`, `fn swap[T]`), `match`, `for i in a..b`, slices `[]T`, `@cfg(...)` / `comptime if`, qualified `import a.b as alias`, pure-integer IEEE-754 constant folding, variadic C FFI (`...`).

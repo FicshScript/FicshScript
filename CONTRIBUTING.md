@@ -34,28 +34,35 @@ You must also confirm the CLA checkboxes in the pull request template (`.github/
 
 Every pull request targeting `main` must preserve FicshScript's core engineering invariants:
 
-1. **Hex-Zero Bootstrap Purity**: Zero external C/C++/Rust/LLVM/Python compilers, assemblers, or linkers anywhere in `./bootstrap.sh`. `build/hex0` must self-reproduce bit-for-bit, and `compiler/*.fs` must still compile cleanly under the Rung 3 seed compiler (`build/fs1`).
+1. **Zero External Toolchain Dependencies & Previous-Release Self-Hosting**: Zero external C/C++/Rust/LLVM/Python compilers, assemblers, or linkers anywhere in the compiler build. Release **`26.1.0.0`** is the final release forged via the from-scratch hex-zero bootstrap chain (`./bootstrap.sh`); all future versions (`> 26.1.0.0`) build from the previous versioned `ficshc` release via `./build.sh`.
 2. **Bit-for-Bit Self-Hosting Fixpoint**: `stage2` and `stage3` (`ficshc_s2` and `ficshc_s3`) must be SHA-256 identical in both `--memory=fast` and `--memory=off`.
-3. **2008+ Baseline x86-64 ISA Purity**: `--cpu=baseline` (the default) and the compiler host binary must emit zero post-SSE3 instructions (no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA). Higher ISA tiers must be gated cleanly behind `--cpu=x86-64-v2`, `--cpu=x86-64-v3`, or `--cpu=native`.
+3. **Baseline ISA Purity**: `--cpu=baseline` (the default) and the compiler host binary must emit zero post-SSE3 instructions on x86-64 (no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA) and strict ARMv8.0-A (zero LSE, zero `x18`, Cortex-A53 errata 843419/835769 safe) on AArch64. Higher ISA tiers must be gated cleanly behind `--cpu=x86-64-v2`, `--cpu=x86-64-v3`, `--cpu=lse`/`apple-m1`, or `--cpu=native`.
 4. **Memory Verification Defaults**: Static CFG memory auditing and `--memory=fast` remain default-on even at `-O2`/`-O3`, orthogonal to `-O*` and `--cpu=*`, with `--memory=strict`, `--memory=provenance`, and `--memory=off` all passing.
 5. **Explicit C-Like Systems & Concurrency Model**: Preserve unrestricted raw pointers, manual memory management, and explicit OS-thread concurrency — no mandatory garbage collector, borrow checker, async runtime, or hidden background threads.
-6. **Cross-Platform Linux ELF64 & Win64 PE32+ Support**: Changes to the compiler, allocator, runtime, or standard library must preserve both Linux x86-64 ELF64 and Windows x86-64 PE32+ targets.
+6. **Multi-Platform Native Support**: Changes to the compiler, allocator, runtime, or standard library must preserve Linux (x86-64 & AArch64), Windows (Win64 PE32+), macOS (Apple Silicon & Intel Mach-O), and Android (ARMv8-A 16 KB ELF64).
 
 ## 3. Running Verification Locally
 
-Before submitting a pull request, run the full 10-step clean-room suite:
+Before submitting a pull request, run the full 11-step clean-room suite:
 
 ```bash
 ./tests/run_all.sh
 ```
 
-If you changed compiler codegen, the allocator, `std/`, or multithreading, also build the Win64 PE32+ bundle (and verify under Wine if installed):
+Or rebuild directly from a previous versioned compiler release:
+
+```bash
+./build.sh /path/to/ficshc-26.1.0.0
+```
+
+If you changed compiler codegen, the allocator, `std/`, or multithreading, also build the Windows and macOS bundles:
 
 ```bash
 ./tests/build_win64_suite.sh build/win64_ci
+./tests/build_macos_suite.sh build/macos_ci
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) automatically runs the full Linux clean-room suite, builds the 24-binary Win64 bundle, and executes it natively on `windows-latest`.
+GitHub Actions (`.github/workflows/ci.yml`) automatically runs the Linux clean-room + cross-target audit suite, builds the Win64 and macOS bundles, and executes them natively on `windows-latest` and `macos-latest` (Apple Silicon).
 
 ## 4. License Headers on New Source Files
 

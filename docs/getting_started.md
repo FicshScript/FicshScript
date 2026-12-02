@@ -8,21 +8,22 @@ This guide walks you from building the compiler to writing real Linux and Window
 
 ## 1. Installing or Building the Compiler
 
-### Option A: Prebuilt Release Binaries (Linux & Windows)
+### Option A: Prebuilt Release Binaries
 
-Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-1.0.0-linux-x86_64.tar.gz` or `ficshscript-1.0.0-windows-x86_64.zip`) and extract it. Both bundles include `std/` right next to the compiler binary:
+Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-26.1.0.0-<os>-<arch>.*`) and extract it. Bundles include `std/` right next to the compiler binary:
 
-- **Linux:** `./ficshc hello.fs -o hello`
-- **Windows (PowerShell / cmd):** `.\ficshc.exe hello.fs -o hello.exe` *(defaults to `--target=x86_64-windows`; pass `--target=x86_64-linux` to cross-compile Linux ELF64 binaries from Windows)*
+- **Linux / macOS:** `./ficshc hello.fs -o hello`
+- **Windows (PowerShell / cmd):** `.\ficshc.exe hello.fs -o hello.exe` *(defaults to `--target=x86_64-windows`; pass `--target=...` to cross-compile for Linux, macOS, or Android)*
 
-### Option B: Build from Source (Linux Hex-Zero Bootstrap)
+### Option B: Build from Source
 
-FicshScript bootstraps itself from 252 bytes of raw x86-64 hex using only POSIX `/bin/sh` — no GCC, Clang, LLVM, Python, or external linker required:
+Release **`26.1.0.0`** is the final release built via the from-scratch hex-zero bootstrap (`./bootstrap.sh`); all future versions (`> 26.1.0.0`) build from the previous versioned `ficshc` release via `./build.sh`:
 
 ```bash
 git clone https://github.com/FicshScript/FicshScript.git
 cd FicshScript
-./bootstrap.sh
+./build.sh /path/to/ficshc-26.1.0.0   # Standard previous-release self-host build
+# (Or ./bootstrap.sh to forge the final 26.1.0.0 hex-zero baseline from scratch)
 ```
 
 This builds the self-hosted optimizing compiler at `./build/ficshc` (and proves `stage2 == stage3` bit-for-bit). To cross-compile the native Windows compiler (`build/win64_ci/ficshc.exe`) plus the full 25-binary Win64 suite from Linux, run `./tests/build_win64_suite.sh build/win64_ci`.
