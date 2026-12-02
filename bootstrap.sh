@@ -65,6 +65,7 @@ echo "      OK: build/fs1 ($(wc -c < build/fs1) bytes)"
 
 COMPILER_SRCS="
   compiler/common.fs
+  compiler/host_linux.fs
   compiler/types.fs
   compiler/lexer.fs
   compiler/ir.fs

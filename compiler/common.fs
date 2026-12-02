@@ -194,51 +194,14 @@ fn cpu_init_profile() {
     }
 }
 
-// --- Bump Arena (128 MB virtual reservation via anonymous mmap) ---
+// --- Host CLI Arguments (populated by host_linux.fs / host_win64.fs) ---
+var g_argc: i64 = 0
+var g_argv: **u8 = 0
+
+// --- Bump Arena (256 MB virtual reservation via sys_mmap) ---
 var g_arena_base: *u8 = 0
 var g_arena_pos: i64 = 0
 var g_arena_cap: i64 = 0
-
-fn sys_read(fd: i64, buf: *u8, len: i64) -> i64 {
-    return syscall(0, fd, buf, len)
-}
-
-fn sys_write(fd: i64, buf: *u8, len: i64) -> i64 {
-    return syscall(1, fd, buf, len)
-}
-
-fn sys_open(path: *u8, flags: i64, mode: i64) -> i64 {
-    return syscall(2, path, flags, mode)
-}
-
-fn sys_close(fd: i64) -> i64 {
-    return syscall(3, fd)
-}
-
-fn sys_mmap(len: i64) -> *u8 {
-    let p = syscall(9, 0, len, PROT_RW, MAP_PRIV_ANON, -1, 0)
-    if p < 0 {
-        eprint_cstr("ficshc fatal: mmap failed\n")
-        sys_exit(1)
-    }
-    return p as *u8
-}
-
-fn sys_exit(code: i64) {
-    syscall(60, code)
-}
-
-fn sys_readlink(path: *u8, buf: *u8, bufsz: i64) -> i64 {
-    return syscall(89, path, buf, bufsz)
-}
-
-fn sys_clock_ns() -> i64 {
-    var ts: [2]i64
-    ts[0] = 0
-    ts[1] = 0
-    syscall(228, 1, &ts[0])
-    return ts[0] * 1000000000 + ts[1]
-}
 
 fn eprint_ms(ns: i64) {
     var v = ns

@@ -26,7 +26,7 @@ echo ""
 echo "[Step 2/10] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
-COMP_SRCS="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
 ./build/ficshc -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s2
 ./build/ficshc_off_s2 -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s3
 sha256sum build/ficshc_off_s2 build/ficshc_off_s3

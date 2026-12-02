@@ -167,7 +167,7 @@ done
 
 echo ""
 echo "  [B] Self-Hosting Compiler (14 files, compile speed, Peak RSS & binary size):"
-COMP_SRCS="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
 LOC=$(cat $COMP_SRCS | wc -l)
 echo "  Codebase: $LOC lines across 14 files"
 for cfg in "-O0 --memory=fast" "-O1 --memory=fast" "-O2 --memory=fast --no-mem-audit" "-O2 --memory=fast" "-O2 --memory=off" "-O3 --memory=fast" "-Os --memory=fast" "-Oz --memory=fast" "-Oz --memory=off"; do

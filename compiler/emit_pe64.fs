@@ -58,8 +58,8 @@ fn emit_pe64(out_path: *u8) {
 
     let data_rva = align_up(rdata_rva + rdata_vsz, PE_SECT_ALIGN)
     let data_init_len = g_data_buf.len
-    let bss_off_in_data = align_up(data_init_len, 16)
-    var bss_sz = align_up(g_bss_size, 16)
+    let bss_off_in_data = align_up(data_init_len, 128)
+    var bss_sz = align_up(g_bss_size, 128)
     if bss_sz < 4096 { bss_sz = 4096 }
     let data_vsz = bss_off_in_data + bss_sz
     let data_raw_off = rdata_raw_off + rdata_raw_sz
@@ -235,7 +235,7 @@ fn emit_pe64(out_path: *u8) {
     buf_u32(&out, 0)              // CheckSum
     buf_u16(&out, 3)              // Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI
     buf_u16(&out, 0x0100)         // DllCharacteristics = NX_COMPAT
-    buf_u64(&out, 0x200000)       // SizeOfStackReserve (2 MB)
+    buf_u64(&out, 0x800000)       // SizeOfStackReserve (8 MB, matches Linux default)
     buf_u64(&out, 0x10000)        // SizeOfStackCommit (64 KB)
     buf_u64(&out, 0x100000)       // SizeOfHeapReserve (1 MB)
     buf_u64(&out, 0x1000)         // SizeOfHeapCommit (4 KB)

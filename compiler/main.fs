@@ -67,27 +67,31 @@ fn add_inc_dir(dir: *u8) {
     g_inc_dir_cnt += 1
 }
 
+fn is_path_sep(ch: u8) -> bool {
+    return ch == ('/' as u8) || ch == ('\\' as u8)
+}
+
 fn add_default_inc_dirs(first_in: *u8) {
     // 1. Directory of the first input file (supports `ficshc path/to/proj/main.fs` from anywhere)
     if first_in != null {
         let ilen = cstr_len(first_in)
         var sl = ilen - 1
-        while sl >= 0 && first_in[sl] != ('/' as u8) { sl -= 1 }
+        while sl >= 0 && !is_path_sep(first_in[sl]) { sl -= 1 }
         if sl > 0 {
             add_inc_dir(str_dup_cstr(first_in, sl))
         }
     }
-    // 2. Binary-relative toolchain directories via /proc/self/exe (finds `std/` from any CWD or symlink!)
+    // 2. Binary-relative toolchain directories (/proc/self/exe on Linux, GetModuleFileNameA on Windows)
     let exe_buf = arena_alloc(1024)
-    let n = sys_readlink("/proc/self/exe", exe_buf, 1023)
+    let n = host_self_exe_path(exe_buf, 1023)
     if n > 0 {
         exe_buf[n] = 0 as u8
         var sl1 = n - 1
-        while sl1 >= 0 && exe_buf[sl1] != ('/' as u8) { sl1 -= 1 }
+        while sl1 >= 0 && !is_path_sep(exe_buf[sl1]) { sl1 -= 1 }
         if sl1 > 0 {
             add_inc_dir(str_dup_cstr(exe_buf, sl1))
             var sl2 = sl1 - 1
-            while sl2 >= 0 && exe_buf[sl2] != ('/' as u8) { sl2 -= 1 }
+            while sl2 >= 0 && !is_path_sep(exe_buf[sl2]) { sl2 -= 1 }
             if sl2 > 0 {
                 add_inc_dir(str_dup_cstr(exe_buf, sl2))
                 // Also support system-installed layout: <prefix>/bin/ficshc -> <prefix>/share/ficshscript
@@ -103,8 +107,11 @@ fn add_default_inc_dirs(first_in: *u8) {
     }
 }
 
-fn main(argc: i64, argv: **u8) -> i64 {
+fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     arena_init()
+    host_init_args(argc_raw, argv_raw)
+    let argc = g_argc
+    let argv = g_argv
     types_init()
     lexer_init()
     ir_init()
@@ -114,7 +121,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     frontend_init()
     backend_init()
 
-    g_target = TARGET_LINUX
+    g_target = host_default_target()
     g_cpu_profile = CPU_BASELINE
     g_opt_level = 2
     g_opt_size = 0
