@@ -183,7 +183,9 @@ echo "Building ficshc for $TARGET (--cpu=$CPU_PROFILE --memory=$MEM_MODE) using:
 "$PREV_COMPILER" --version 2>&1 || true
 
 if [ "$TARGET" = "$HOST_TRIPLE" ]; then
-    "$PREV_COMPILER" -O2 --target="$TARGET" --cpu="$CPU_PROFILE" --memory="$MEM_MODE" $CORE_SRCS -o "build/ficshc_s2${OUT_EXT}"
+    "$PREV_COMPILER" -O2 --target="$TARGET" --cpu="$CPU_PROFILE" --memory="$MEM_MODE" $CORE_SRCS -o "build/ficshc_s1${OUT_EXT}"
+    chmod +x "build/ficshc_s1${OUT_EXT}"
+    "./build/ficshc_s1${OUT_EXT}" -O2 --target="$TARGET" --cpu="$CPU_PROFILE" --memory="$MEM_MODE" $CORE_SRCS -o "build/ficshc_s2${OUT_EXT}"
     chmod +x "build/ficshc_s2${OUT_EXT}"
     "./build/ficshc_s2${OUT_EXT}" -O2 --target="$TARGET" --cpu="$CPU_PROFILE" --memory="$MEM_MODE" $CORE_SRCS -o "build/ficshc_s3${OUT_EXT}"
     cmp "build/ficshc_s2${OUT_EXT}" "build/ficshc_s3${OUT_EXT}"
