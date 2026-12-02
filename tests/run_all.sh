@@ -7,24 +7,47 @@
 # repository.
 
 # =============================================================================
-# tests/run_all.sh — FicshScript 26.1.0.0 Master Clean-Room Regression Suite
+# tests/run_all.sh — FicshScript Master Clean-Room Regression Suite
 # =============================================================================
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+PREV_VER="$(tr -d ' \t\r\n' < PREV_RELEASE)"
+EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]"."v["FICSHC_VER_MAJOR"]"."v["FICSHC_VER_MINOR"]"."v["FICSHC_VER_PATCH"]}' compiler/common.fs)"
+
 echo "=============================================================================="
-echo "  FicshScript 26.1.0.0 Clean-Room Verification & Regression Suite"
+echo "  FicshScript ${EXPECT_VER} Clean-Room Verification & Regression Suite"
 echo "=============================================================================="
 
 echo ""
-echo "[Step 1/11] Clean-room hex-zero bootstrap (final bootstrapped release: 26.1.0.0)..."
-rm -rf build
-./bootstrap.sh
-./build/ficshc --version 2>&1 | grep -q "ficshc 26\.1\.0\.0 "
-./build.sh ./build/ficshc
-cmp build/ficshc build/ficshc_s3
-echo "  OK: build.sh (previous-release self-host) matches 26.1.0.0 bootstrap bit-for-bit!"
+echo "[Step 1/11] Self-hosting compiler from previous release v${PREV_VER} (stage2 == stage3)..."
+if [ -n "${PREV_FICSHC:-}" ]; then
+    rm -rf build
+    ./build.sh "$PREV_FICSHC"
+else
+    # Preserve cached build/prev across clean runs if present, otherwise fetch verified release
+    if [ -d build/prev ]; then
+        mv build/prev /tmp/ficsh_prev_cache_$$
+        rm -rf build
+        mkdir -p build
+        mv /tmp/ficsh_prev_cache_$$ build/prev
+    else
+        rm -rf build
+    fi
+    ./build.sh --fetch
+fi
+./build/ficshc --version 2>&1 | grep -q "ficshc ${EXPECT_VER} "
+./build/ficshc -O2 -o build/test_fs1 tests/test_fs1.fs
+./build/test_fs1
+./build/ficshc -O2 -o build/test_full_lang tests/test_full_lang.fs
+./build/test_full_lang
+./build/ficshc -O2 -I . -o build/test_std tests/test_std.fs
+./build/test_std
+./build/ficshc -O2 -o build/test_dyn_elf tests/test_dyn_elf.fs
+./build/test_dyn_elf
+rm -f build/test_fs1 build/test_full_lang build/test_std build/test_dyn_elf
+echo "  OK: ficshc ${EXPECT_VER} compiled from v${PREV_VER} and passed core smoke suite!"
 
 echo ""
 echo "[Step 2/11] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
@@ -214,5 +237,5 @@ echo "[Step 11/11] Multi-platform cross-target, .so dlopen/dlsym & Mach-O/ARM64 
 
 echo ""
 echo "=============================================================================="
-echo "  ALL FICSHSCRIPT 26.1.0.0 VERIFICATION & REGRESSION SUITES PASSED!"
+echo "  ALL FICSHSCRIPT ${EXPECT_VER} VERIFICATION & REGRESSION SUITES PASSED!"
 echo "=============================================================================="

@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 if [ ! -x build/ficshc ]; then
-    echo "error: build/ficshc not found; run ./bootstrap.sh first" >&2
+    echo "error: build/ficshc not found; run ./build.sh --fetch first" >&2
     exit 1
 fi
 
