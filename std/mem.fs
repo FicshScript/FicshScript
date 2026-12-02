@@ -7,24 +7,22 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/mem.fs — Explicit Heap Allocator (@alloc/@free), Arena, Pool[T] & Bytes
-// =============================================================================
+// std/mem.fs - Explicit Heap Allocator (@alloc/@free), Arena, Pool[T] & Bytes
 
 import std.os
 
-// --- Cross-Platform Zero-Libc Heap Allocator (Static + Runtime Tracked!) ---
+// --- Cross-Platform Zero-Libc Heap Allocator (Static + Runtime Tracked) ---
 // Fine-grained size-class slab / free-list allocator backed by os_mmap/VirtualAlloc.
 // Block header (16 bytes immediately before returned user pointer):
 //   [0..7]  : req_size (exact user-requested byte size)
 //   [8..15] : class_idx (0..21 for pooled small blocks up to 32KB, or -map_sz for large mmap)
 // Size classes:
-//   0..14  : 32, 48, 64, 80, ..., 256 (16-byte steps -> O(1) cls = (total >> 4) - 2!)
-//   15..21 : 512, 1024, 2048, 4096, 8192, 16384, 32768 (3-step binary split!)
+//   0..14  : 32, 48, 64, 80, ..., 256 (16-byte steps -> O(1) cls = (total >> 4) - 2)
+//   15..21 : 512, 1024, 2048, 4096, 8192, 16384, 32768 (3-step binary split)
 const HEAP_NUM_CLASSES = 22
 const HEAP_NUM_SHARDS  = 64
 
-// 128-byte aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines = 2 L2 spatial pairs -> zero false sharing!)
+// 128-byte aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines = 2 L2 spatial pairs -> zero false sharing)
 @align(128)
 struct HeapShard {
     lock: u32,
@@ -36,9 +34,9 @@ struct HeapShard {
 }
 
 var g_heap_shards: [64]HeapShard
-// Read-mostly MT flag isolated on its own 64-byte cache line (zero false sharing with shards!)
+// Read-mostly MT flag isolated on its own 64-byte cache line (zero false sharing with shards)
 // In --shared libraries (.so / .dylib) with multithreading enabled, initialize to 1 directly in .data
-// so externally spawned host/JNI/pthread threads are immediately MT-safe with zero DT_INIT constructors!
+// so externally spawned host/JNI/pthread threads are immediately MT-safe with zero DT_INIT constructors
 var g_mem_mt_pad0: [8]u64
 @cfg(output == "shared" && threading == "multi")
 var g_mem_mt_enabled: i32 = 1
@@ -81,7 +79,7 @@ fn heap_shard_unlock(sh: i64) {
 @inline(never)
 fn heap_slab_grow(sh: i64, block_sz: i64) -> *u8 {
     // 1MB virtual reservation per shard (demand-paged by OS): ensures consecutive thread slabs
-    // occupy disjoint 512KB ((p >> 19) & 63) verifier shard pairs even with arbitrary 4KB mmap offsets!
+    // occupy disjoint 512KB ((p >> 19) & 63) verifier shard pairs even with arbitrary 4KB mmap offsets
     let chunk: i64 = 1024 * 1024
     let mem = os_mmap(chunk)
     if mem == null { return null as *u8 }
@@ -130,7 +128,7 @@ fn heap_alloc(size: i64) -> *u8 {
             var sh: i64 = 0
             if mt {
                 // OS-independent thread-stack shard hash (zero syscalls; works cleanly with arbitrary
-                // Linux/Windows/macOS/Android JNI stack sizes and avoids hardcoded per-OS shifts!)
+                // Linux/Windows/macOS/Android JNI stack sizes and avoids hardcoded per-OS shifts)
                 var sp_probe: i64 = 0
                 let sp = (&sp_probe) as u64
                 let h = ((sp >> (14 as u64)) ^ (sp >> (20 as u64))) * (2654435761 as u64)
@@ -195,7 +193,7 @@ fn heap_alloc(size: i64) -> *u8 {
             return raw + 16
         }
     }
-    // Large allocation (> 32 KB): direct runtime-page-aligned os_mmap (4KB / 16KB / 64KB safe!)
+    // Large allocation (> 32 KB): direct runtime-page-aligned os_mmap (4KB / 16KB / 64KB safe)
     let ps = os_page_size()
     let map_sz = (total + ps - 1) & (-ps)
     let raw = heap_mmap_raw(map_sz)
@@ -293,7 +291,7 @@ fn arena_push(a: *Arena, size: i64, align: i64) -> *u8 {
     return a.base + p
 }
 
-// --- Generational Handle[T] & Pool[T] (Zero-Cost Generational Slot Storage!) ---
+// --- Generational Handle[T] & Pool[T] (Zero-Cost Generational Slot Storage) ---
 struct Handle[T] {
     idx: u32,
     gen: u32,

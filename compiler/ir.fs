@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Symbol Tables & Three-Address IR
-// =============================================================================
+// FicshScript Compiler (ficshc) - Symbol Tables & Three-Address IR
 
 enum AbiKind {
     Default     = 0, // Target's native C ABI (SysV/Win64/AAPCS64/DarwinARM64)
@@ -108,7 +106,7 @@ struct FuncInfo {
     slot_count: i64,
     // Backend codegen results
     code_off: i64,      // byte offset in g_code
-    code_size: i64,     // byte length in g_code (for .symtab / .pdata!)
+    code_size: i64,     // byte length in g_code (for .symtab / .pdata)
     defined: i64,
     is_runtime_fn: i64, // 1 if internal compiler-emitted helper
     is_exported: i64,   // 1 if marked @export (exported in .so / .dylib)
@@ -227,7 +225,7 @@ enum IROp {
 
     // Conversions & Conditional Select
     Cast   = 85,    // dst = cast(a) from imm (src_tid) -> tid (dst_tid)
-    Select = 86,    // dst = (a != 0) ? b : aux  (branchless cmovcc / csel!)
+    Select = 86,    // dst = (a != 0) ? b : aux  (branchless cmovcc / csel)
 
     // Control flow
     Jmp  = 90,      // imm = label_id
@@ -357,7 +355,7 @@ var g_ht_global: *i64 = 0
 var g_ht_func: *i64 = 0
 var g_ht_extfn: *i64 = 0
 
-// Growable call-argument buffers (no arbitrary per-call argument cap!)
+// Growable call-argument buffers (no arbitrary per-call argument cap)
 var g_call_arg_v: *i64 = 0     // Frontend recursive call-arg stack (vregs)
 var g_call_arg_t: *i64 = 0     // Frontend recursive call-arg stack (tids)
 var g_call_arg_cap: i64 = 0

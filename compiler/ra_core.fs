@@ -5,14 +5,11 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Target-Parameterized Linear-Scan RegAlloc
-// =============================================================================
+// FicshScript Compiler (ficshc) - Target-Parameterized Linear-Scan RegAlloc
 // Shared by x86-64 (SysV + Win64) and AArch64 (AAPCS64 + DarwinARM64) via
 // TargetRADesc: separate register pools, callee-saved FP/SIMD width rules
 // (e.g. AArch64 v8..v15 scalar-only, Win64 XMM6..15 128-bit-only), immediate
-// folding rules, and negative-rbp vs bottom-anchored positive-x29 frames!
-// =============================================================================
+// folding rules, and negative-rbp vs bottom-anchored positive-x29 frames
 
 struct TargetRADesc {
     is_arm64: i64,             // 0 = x86-64, 1 = AArch64
@@ -30,7 +27,7 @@ struct TargetRADesc {
     fp_tmp_cnt: i64,
     fp_param_tmp: [32]i64,     // safe caller-saved FP/SIMD pool for param home_vregs
     fp_param_tmp_cnt: i64,
-    callee_fp_saves_v128: i64, // 1 on Win64 (128b saved), 0 on AArch64 (only low 64b d8..d15 saved!)
+    callee_fp_saves_v128: i64, // 1 on Win64 (128b saved), 0 on AArch64 (only low 64b d8..d15 saved)
     callee_fp_saves_v256: i64, // 0 everywhere (YMM upper 128b never callee-saved)
     imm_fold_mode: i64,        // 0 = x86-64 imm32, 1 = AArch64 imm12 (0..4095)
     frame_positive_offs: i64,  // 0 = x86-64 negative rbp offsets, 1 = AArch64 positive x29 offsets
@@ -50,9 +47,9 @@ var g_ra_use_cnt: *i64 = 0
 var g_ra_nonimm_cnt: *i64 = 0
 var g_ra_is_imm32: *i64 = 0
 var g_ra_cval: *i64 = 0
-var g_ra_fold_imm: *i64 = 0    // 1 if ConstI is 100% immediate-folded (elide mov!)
-var g_ra_fused_cmp: *i64 = 0   // 1 if Cmp is fused with following BrZ/BrNZ/Select (elide setcc!)
-var g_ra_order: *i64 = 0       // live vregs sorted by g_ra_start ascending (true linear scan!)
+var g_ra_fold_imm: *i64 = 0    // 1 if ConstI is 100% immediate-folded (elide mov)
+var g_ra_fused_cmp: *i64 = 0   // 1 if Cmp is fused with following BrZ/BrNZ/Select (elide setcc)
+var g_ra_order: *i64 = 0       // live vregs sorted by g_ra_start ascending (true linear scan)
 var g_ra_weight: *i64 = 0      // loop-depth-weighted spill priority per vreg
 var g_ra_pref_v: *i64 = 0      // preferred coalescing source vreg (or -1)
 
@@ -551,7 +548,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             let is_v256 = type_is_avx2(vtid)
             let is_v128 = type_is_simd(vtid) && !is_v256
             if is_v256 { g_fn_uses_avx2 = 1 }
-            // Callee-saved FP legality: checks BOTH v256 and v128 save-width rules!
+            // Callee-saved FP legality: checks BOTH v256 and v128 save-width rules
             let can_fp_cs = (desc.fp_cs_cnt > 0) &&
                             (!is_v256 || desc.callee_fp_saves_v256 != 0) &&
                             (!is_v128 || desc.callee_fp_saves_v128 != 0)
@@ -602,8 +599,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     }
                 }
             } else if chosen < 0 {
-                // SysV / AArch64: prefer caller-saved pool for non-call-crossing (zero save/restore!),
-                // then callee-saved pool (AArch64 d8..d15 for scalar floats only!).
+                // SysV / AArch64: prefer caller-saved pool for non-call-crossing (zero save/restore),
+                // then callee-saved pool (AArch64 d8..d15 for scalar floats only).
                 if cross == 0 {
                     if g_ra_is_param_hv[v] != 0 {
                         var k: i64 = 0
@@ -786,7 +783,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         //   [sp + 0 .. out_args_sz)                       : outgoing stack args + call staging
         //   [sp + out_args_sz .. +16)  <-- x29 points here: saved (x29, x30)
         //   [x29 + 16 .. +saved_area)                     : saved x19..x28 & d8..d15
-        //   [x29 + 16 + saved_area .. +local_bytes)       : locals + sret + spills (positive scaled ldr/str!)
+        //   [x29 + 16 + saved_area .. +local_bytes)       : locals + sret + spills (positive scaled ldr/str)
         var saved_gpr_cnt: i64 = 0
         var k: i64 = 0
         while k < desc.gpr_cs_cnt {

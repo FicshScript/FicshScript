@@ -5,13 +5,10 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Direct x86-64 Machine Code Encoder
-// =============================================================================
+// FicshScript Compiler (ficshc) - Direct x86-64 Machine Code Encoder
 // Emits raw x86-64 instructions directly into g_code: Buf.
 // Covers: GPR 64/32/16/8-bit, SSE2 scalar f32/f64, 128-bit SSE2 SIMD,
 //         RIP-relative addressing, and hardware inline asm instructions.
-// =============================================================================
 
 // Hardware GPR register indices
 const REG_RAX = 0
@@ -148,7 +145,7 @@ fn enc_call_reg(r: i64) {
     enc_modrm(3, 2, r)
 }
 
-// call [rip + disp32] (FF 15 <rel32>) — used for BOTH Linux .got AND Windows IAT!
+// call [rip + disp32] (FF 15 <rel32>) - used for BOTH Linux .got AND Windows IAT
 fn enc_call_rip_ind() -> i64 {
     buf_u8(&g_code, 0xFF)
     buf_u8(&g_code, 0x15)
@@ -183,14 +180,14 @@ fn enc_mov32_rr(dst: i64, src: i64) {
 
 fn enc_mov_ri64(dst: i64, imm: i64) {
     if imm == 0 {
-        // xor dst32, dst32 (zero-extends to 64-bit!)
+        // xor dst32, dst32 (zero-extends to 64-bit)
         enc_rex(0, dst >> 3, 0, dst >> 3)
         buf_u8(&g_code, 0x31)
         enc_modrm(3, dst, dst)
         return
     }
     if imm > 0 && imm <= 4294967295 {
-        // mov dst32, imm32 (5-6 bytes, zero-extends to 64-bit!)
+        // mov dst32, imm32 (5-6 bytes, zero-extends to 64-bit)
         if dst >= 8 { buf_u8(&g_code, 0x41) }
         buf_u8(&g_code, 0xB8 + (dst & 7))
         buf_u32(&g_code, imm)
@@ -511,7 +508,7 @@ fn enc_movaps_rr(dst: i64, src: i64) {
     enc_sse_rr(0, 0x28, dst, src)
 }
 
-// Load/Store f32 (movss), f64 (movsd), 128-bit SIMD (movups — safe unaligned & fast on modern x64!)
+// Load/Store f32 (movss), f64 (movsd), 128-bit SIMD (movups - safe unaligned & fast on modern x64)
 fn enc_load_f32(xmm: i64, base: i64, disp: i64)  { enc_sse_mem(0xF3, 0x10, xmm, base, disp) }
 fn enc_store_f32(base: i64, disp: i64, xmm: i64) { enc_sse_mem(0xF3, 0x11, xmm, base, disp) }
 fn enc_load_f64(xmm: i64, base: i64, disp: i64)  { enc_sse_mem(0xF2, 0x10, xmm, base, disp) }
@@ -628,13 +625,13 @@ fn enc_vex_fma213(op: i64, w: i64, dst: i64, src1: i64, src2: i64) {
     enc_modrm(3, dst, src2)
 }
 
-// movhlps dst, src (0F 12 /r) — moves high 64 bits of src to low 64 bits of dst
+// movhlps dst, src (0F 12 /r) - moves high 64 bits of src to low 64 bits of dst
 fn enc_movhlps(dst: i64, src: i64) { enc_sse_rr(0, 0x12, dst, src) }
 
-// unpcklpd dst, src (66 0F 14 /r) — splats low f64 of src into both lanes of dst
+// unpcklpd dst, src (66 0F 14 /r) - splats low f64 of src into both lanes of dst
 fn enc_unpcklpd(dst: i64, src: i64) { enc_sse_rr(0x66, 0x14, dst, src) }
 
-// --- Opt-In 256-bit AVX2 / FMA3 YMM Encoders (x86-64-v3 / native AVX2 ONLY!) ---
+// --- Opt-In 256-bit AVX2 / FMA3 YMM Encoders (x86-64-v3 / native AVX2 ONLY) ---
 // 3-byte VEX 256-bit reg-reg-reg: m_pp = (mmmmm << 4) | pp; dst = reg, src1 = vvvv, src2 = rm
 fn enc_vex256_rrr(m_pp: i64, op: i64, dst: i64, src1: i64, src2: i64) {
     let m = (m_pp >> 4) & 0x1F
@@ -704,13 +701,13 @@ fn enc_vextractf128(dst_xmm: i64, src_ymm: i64, imm8: i64) {
     buf_u8(&g_code, imm8 & 1)
 }
 
-// vzeroupper (C5 F8 77) — clean YMM upper half before SSE transitions/calls/ret
+// vzeroupper (C5 F8 77) - clean YMM upper half before SSE transitions/calls/ret
 fn enc_vzeroupper() {
     buf_u8(&g_code, 0xC5); buf_u8(&g_code, 0xF8); buf_u8(&g_code, 0x77)
 }
 
 // --- 2008+ Baseline x86-64 Atomic Encoders (8 / 16 / 32 / 64-bit) ---
-// xchg [base], reg (implicit hardware LOCK on memory operands!)
+// xchg [base], reg (implicit hardware LOCK on memory operands)
 fn enc_xchg_mr(sz: i64, base: i64, reg: i64) {
     if sz == 1 {
         if reg >= 4 || base >= 8 { enc_rex_always(0, reg >> 3, 0, base >> 3) }

@@ -5,19 +5,16 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native AArch64 (ARMv8-A) Machine Code Encoder
-// =============================================================================
+// FicshScript Compiler (ficshc) - Native AArch64 (ARMv8-A) Machine Code Encoder
 // Fixed-width 32-bit little-endian A64 instruction encoder covering:
-//   - Integer ALU, shifts, extensions, multiply/divide (erratum 835769 safe!)
-//   - PC-relative ADRP+ADD / ADRP+LDR (Cortex-A53 erratum 843419 safe!)
+//   - Integer ALU, shifts, extensions, multiply/divide (erratum 835769 safe)
+//   - PC-relative ADRP+ADD / ADRP+LDR (Cortex-A53 erratum 843419 safe)
 //   - Loads/Stores (scaled unsigned, unscaled 9-bit, paired STP/LDP, FP/NEON)
 //   - Branches, calls, syscalls, barriers & system timer (CNTVCT_EL0)
 //   - ARMv8.0-A LL/SC atomics (LDAR/STLR/LDAXR/STLXR) & ARMv8.1-A LSE atomics
 //   - Scalar IEEE-754 FP (f32/f64) & 128-bit NEON SIMD
-// =============================================================================
 
-// AArch64 Register Constants (x18 is NEVER allocated or touched!)
+// AArch64 Register Constants (x18 is NEVER allocated or touched)
 const A64_X0  = 0
 const A64_X1  = 1
 const A64_X2  = 2
@@ -39,13 +36,13 @@ const A64_CC_EQ = 0   // ==
 const A64_CC_NE = 1   // !=
 const A64_CC_CS = 2   // u>= (HS)
 const A64_CC_CC = 3   // u<  (LO)
-const A64_CC_MI = 4   // FP <  (NaN-safe!)
+const A64_CC_MI = 4   // FP <  (NaN-safe)
 const A64_CC_PL = 5   // !(FP <)
 const A64_CC_HI = 8   // u>
-const A64_CC_LS = 9   // u<= / FP <= (NaN-safe!)
-const A64_CC_GE = 10  // s>= / FP >= (NaN-safe!)
+const A64_CC_LS = 9   // u<= / FP <= (NaN-safe)
+const A64_CC_GE = 10  // s>= / FP >= (NaN-safe)
 const A64_CC_LT = 11  // s<
-const A64_CC_GT = 12  // s>  / FP >  (NaN-safe!)
+const A64_CC_GT = 12  // s>  / FP >  (NaN-safe)
 const A64_CC_LE = 13  // s<=
 
 @inline(always)
@@ -143,7 +140,7 @@ fn a64_mov_ri64(rd: i64, val: i64) {
     }
 }
 
-// --- PC-Relative Addressing (Cortex-A53 Erratum 843419 Safe!) ---
+// --- PC-Relative Addressing (Cortex-A53 Erratum 843419 Safe) ---
 // Returns code_off of the ADRP instruction for RelocFmt.Arm64AdrpAdd / Arm64AdrpLdr64.
 fn a64_adrp_add(rd: i64) -> i64 {
     if (g_cpu_feats & ARM_FEAT_LSE) == 0 && g_target_os != OS_MACOS {
@@ -186,7 +183,7 @@ fn a64_sub_imm_sh12(rd: i64, rn: i64, imm12: i64) {
     a64_emit(0xD1400000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
 }
 
-// Add arbitrary signed offset to base (SP-safe!) into rd (may clobber A64_S1 if large)
+// Add arbitrary signed offset to base (SP-safe) into rd (may clobber A64_S1 if large)
 fn a64_add_any(rd: i64, rn: i64, off: i64) {
     if off == 0 {
         a64_mov_sp(rd, rn)
@@ -331,7 +328,7 @@ fn a64_sxtw(rd: i64, rn: i64) { a64_emit(0x93407C00 | ((rn & 31) << 5) | (rd & 3
 fn a64_uxtb(rd: i64, rn: i64) { a64_emit(0x53001C00 | ((rn & 31) << 5) | (rd & 31)) }
 fn a64_uxth(rd: i64, rn: i64) { a64_emit(0x53003C00 | ((rn & 31) << 5) | (rd & 31)) }
 
-// Multiply & Divide (Cortex-A53 Erratum 835769 safe: Ra is ALWAYS XZR = 31!)
+// Multiply & Divide (Cortex-A53 Erratum 835769 safe: Ra is ALWAYS XZR = 31)
 fn a64_mul(rd: i64, rn: i64, rm: i64)    { a64_emit(0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
 fn a64_mul32(rd: i64, rn: i64, rm: i64)  { a64_emit(0x1B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
 fn a64_smulh(rd: i64, rn: i64, rm: i64)  { a64_emit(0x9B407C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
@@ -431,7 +428,7 @@ fn a64_ldp_f64(rt1: i64, rt2: i64, rn: i64, off: i64) {
 }
 
 // --- Generic Arbitrary-Offset GPR & FP/NEON Loads & Stores ---
-// Note: May clobber A64_S1 (x17) ONLY when disp is outside scaled unsigned / 9-bit signed range!
+// Note: May clobber A64_S1 (x17) ONLY when disp is outside scaled unsigned / 9-bit signed range
 fn a64_ldr_uoff(opc_base: i64, scale: i64, rt: i64, rn: i64, disp: i64) {
     let align_mask = (1 << scale) - 1
     if disp >= 0 && (disp & align_mask) == 0 && (disp >> scale) < 4096 {

@@ -5,16 +5,13 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Full General-Purpose Type System
-// =============================================================================
+// FicshScript Compiler (ficshc) - Full General-Purpose Type System
 // Supports:
 //   - Fixed-width integers: i8..i64, u8..u64, isize, usize, bool, void
 //   - IEEE-754 floats:      f32, f64
 //   - First-class SIMD:     f32x4, f64x2, i32x4, u32x4, u8x16 (16B aligned)
 //   - Pointers (*T, *const T, *noalias T), Slices ([]T), Fixed Arrays ([N]T)
 //   - Structs (@packed, @align(N)), Unions, Enums, Function Pointers, Type Aliases
-// =============================================================================
 
 enum TypeKind {
     Void = 0,
@@ -126,7 +123,7 @@ const HT_TYPE_MASK   = 131071
 var g_ht_struct: *i64 = 0
 var g_ht_type: *i64 = 0
 
-// Well-known primitive TypeIds (match TypeKind 0..16 directly!)
+// Well-known primitive TypeIds (match TypeKind 0..16 directly)
 const TID_VOID  = 0
 const TID_BOOL  = 1
 const TID_I8    = 2
@@ -653,7 +650,7 @@ fn type_assign_compat(dst: i64, src: i64) -> bool {
     if src == TID_PTR_VOID && (type_is_ptr(dst) || g_types[dst].kind == TypeKind.FnPtr) {
         return true
     }
-    // Allow *void <-> *T pointer conversions for C FFI ergonomics (without dropping const!)
+    // Allow *void <-> *T pointer conversions for C FFI ergonomics (without dropping const)
     if type_is_ptr(dst) && type_is_ptr(src) {
         let src_const = g_types[src].flags & 1
         let dst_const = g_types[dst].flags & 1
@@ -687,7 +684,7 @@ fn type_assign_compat(dst: i64, src: i64) -> bool {
     if g_types[dst].kind == TypeKind.Array && g_types[src].kind == TypeKind.Array {
         return g_types[dst].count == g_types[src].count && g_types[dst].inner == g_types[src].inner
     }
-    // Allow integer literals / integer widths (explicit cast needed for float<->int or ptr<->int!)
+    // Allow integer literals / integer widths (explicit cast needed for float<->int or ptr<->int)
     if type_is_int(dst) && type_is_int(src) {
         return true
     }

@@ -6,27 +6,11 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# ==============================================================================
-# FicshScript Self-Hosted Compiler Build Script (Previous-Release Chain)
-# ==============================================================================
-# Builds the FicshScript compiler directly from the previous versioned `ficshc`
-# release (recorded in PREV_RELEASE) with a bit-for-bit stage2 == stage3
-# self-hosting fixpoint proof.
+# Build ficshc from the previous versioned release (pinned in PREV_RELEASE)
+# and verify a bit-for-bit stage2 == stage3 self-hosting fixpoint.
 #
-# To rebuild from raw 252-byte hex bytes completely from scratch, check out the
-# final bootstrapped baseline tag `v26.1.0.0`, run `./bootstrap.sh`, and pass
-# that resulting `ficshc` binary forward through subsequent releases via this
-# script.
-#
-# Usage:
-#   ./build.sh [PREV_FICSHC | --fetch] [--target <triple>] [--memory=fast|off] [--cpu=<p>]
-#
-# Examples:
-#   ./build.sh --fetch
-#   ./build.sh /path/to/ficshc-26.1.0.0
-#   PREV_FICSHC=./build/ficshc ./build.sh
-#   ./build.sh ./build/ficshc --target=aarch64-macos --cpu=apple-m1
-# ==============================================================================
+# To rebuild from raw hex bytes starting at the initial bootstrap, check out
+# tag v26.1.0.0, run ./bootstrap.sh, and pass that binary to this script.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -48,7 +32,16 @@ while [ $# -gt 0 ]; do
         --memory=*) MEM_MODE="${1#--memory=}"; shift ;;
         --cpu=*)    CPU_PROFILE="${1#--cpu=}"; shift ;;
         -h|--help)
-            sed -n '10,29p' "$0"
+            cat <<'EOF'
+Usage:
+  ./build.sh [PREV_FICSHC | --fetch] [--target <triple>] [--memory=fast|off] [--cpu=<p>]
+
+Examples:
+  ./build.sh --fetch
+  ./build.sh /path/to/ficshc-26.1.0.0
+  PREV_FICSHC=./build/ficshc ./build.sh
+  ./build.sh ./build/ficshc --target=aarch64-macos --cpu=apple-m1
+EOF
             exit 0
             ;;
         *)
@@ -196,11 +189,11 @@ if [ "$TARGET" = "$HOST_TRIPLE" ]; then
     cmp "build/ficshc_s2${OUT_EXT}" "build/ficshc_s3${OUT_EXT}"
     cp "build/ficshc_s3${OUT_EXT}" "build/ficshc${OUT_EXT}"
     chmod +x "build/ficshc${OUT_EXT}"
-    echo "OK: build/ficshc${OUT_EXT} ($(wc -c < "build/ficshc${OUT_EXT}") bytes, stage2 == stage3 BIT-FOR-BIT IDENTICAL!)"
+    echo "ok: build/ficshc${OUT_EXT} ($(wc -c < "build/ficshc${OUT_EXT}") bytes, stage2 == stage3 identical)"
     "./build/ficshc${OUT_EXT}" --version
 else
     OUT_BIN="build/ficshc-${TARGET}${OUT_EXT}"
     "$PREV_COMPILER" -O2 --target="$TARGET" --cpu="$CPU_PROFILE" --memory="$MEM_MODE" $CORE_SRCS -o "$OUT_BIN"
     chmod +x "$OUT_BIN"
-    echo "OK: Cross-compiled $OUT_BIN ($(wc -c < "$OUT_BIN") bytes)"
+    echo "ok: cross-compiled $OUT_BIN ($(wc -c < "$OUT_BIN") bytes)"
 fi

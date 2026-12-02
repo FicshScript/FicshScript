@@ -5,13 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — CLI Driver
-// =============================================================================
-// Usage:
-//   ficshc [--target x86_64-linux|x86_64-windows] [-O0|-O1|-O2] [-I dir]
-//          [-o output] file1.fs [file2.fs ...]
-// =============================================================================
+// CLI driver for ficshc.
 
 fn eprint_version_num() {
     eprint_i64(FICSHC_VER_YEAR); eprint_cstr(".")
@@ -23,7 +17,7 @@ fn eprint_version_num() {
 fn print_usage() {
     eprint_cstr("FicshScript Compiler (ficshc) ")
     eprint_version_num()
-    eprint_cstr(" — Self-Hosted Native Multi-Target Toolchain\n")
+    eprint_cstr(" (native multi-target compiler)\n")
     eprint_cstr("Usage: ficshc [options] file1.fs [file2.fs ...]\n")
     eprint_cstr("  -o <path>                   Output binary path\n")
     eprint_cstr("  --target <triple>           x86_64-linux | x86_64-windows | x86_64-macos |\n")
@@ -389,7 +383,7 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
 
     if g_dump_asm != 0 { asm_dump_program() }
 
-    // 6. Emit final native executable or shared library directly (ZERO external linker!)
+    // 6. Emit final native executable or shared library
     if g_target_os == OS_WINDOWS {
         emit_pe64(g_out_path)
     } else if g_target_os == OS_MACOS {
@@ -406,7 +400,7 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
         eprint_cstr("  mem audit    : "); eprint_ms(t4 - t3); eprint_cstr("\n")
         eprint_cstr("  mem rt inst  : "); eprint_ms(t5 - t4); eprint_cstr("\n")
         eprint_cstr("  IR optimize  : "); eprint_ms(t6 - t5); eprint_cstr("\n")
-        eprint_cstr("  x64 codegen  : "); eprint_ms(t7 - t6); eprint_cstr("\n")
+        eprint_cstr("  codegen      : "); eprint_ms(t7 - t6); eprint_cstr("\n")
         eprint_cstr("  emit binary  : "); eprint_ms(t8 - t7); eprint_cstr("\n")
         eprint_cstr("  TOTAL        : "); eprint_ms(t8 - t0); eprint_cstr("\n")
     }

@@ -5,12 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native Windows x86-64 Host OS Shim
-// =============================================================================
+// FicshScript Compiler (ficshc) - Native Windows x86-64 Host OS Shim
 // Direct Win32 kernel32.dll host interface allowing ficshc.exe to run and
 // self-host natively on Windows x86-64 (zero MinGW, zero MSVC, zero libc).
-// =============================================================================
 
 @abi("win64")
 @link_name("GetStdHandle")

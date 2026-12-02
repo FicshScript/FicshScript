@@ -7,10 +7,8 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/os.fs — Cross-Platform Low-Level OS Primitives
+// std/os.fs - Cross-Platform Low-Level OS Primitives
 // Supports: Linux (x86-64/AArch64), Android (AArch64), Win64, macOS (x86-64/ARM64)
-// =============================================================================
 
 const OS_STDIN  = 0
 const OS_STDOUT = 1
@@ -126,7 +124,7 @@ extern "libSystem.B.dylib" fn mac_read(fd: i32, buf: *u8, n: u64) -> i64
 @link_name("write")
 extern "libSystem.B.dylib" fn mac_write(fd: i32, buf: *const u8, n: u64) -> i64
 
-// Variadic declaration ensures `mode` is passed on the stack on Apple Silicon (DarwinARM64)!
+// Variadic declaration ensures `mode` is passed on the stack on Apple Silicon (DarwinARM64)
 @cfg(os == "macos")
 @link_name("open")
 extern "libSystem.B.dylib" fn mac_open(path: *const u8, flags: i32, ...) -> i32

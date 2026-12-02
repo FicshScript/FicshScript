@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Lexer & Pure-Integer IEEE-754 Float Parser
-// =============================================================================
+// FicshScript Compiler (ficshc) - Lexer & Pure-Integer IEEE-754 Float Parser
 
 enum TokKind {
     Eof = 0,
@@ -174,7 +172,7 @@ fn decimal_to_f64_bits(mant_in: u64, exp10_in: i64) -> u64 {
 
     // Apply negative powers of 10
     while exp10 < 0 {
-        // mant is in [2^62, 2^63), dividing by 10 keeps 59+ bits of precision!
+        // mant is in [2^62, 2^63), dividing by 10 keeps 59+ bits of precision
         mant = (mant + (5 as u64)) / (10 as u64)
         while mant < top_bit {
             mant = mant << 1
@@ -228,7 +226,7 @@ fn f64_bits_to_f32_bits(b64: u64) -> u64 {
     return (sign << 31) | ((exp32 as u64) << 23) | (frac32 & 0x7FFFFF as u64)
 }
 
-// Pure-integer IEEE-754 f64 constant-folding arithmetic (fs1-compatible, zero float ops!)
+// Pure-integer IEEE-754 f64 constant-folding arithmetic (no host float ops)
 fn f64_bits_from_i64(n: i64) -> u64 {
     if n == 0 { return 0 as u64 }
     var sign: u64 = 0 as u64
@@ -491,7 +489,7 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 push_tok(TokKind.Int, val as i64, src + start, i - start, file, line)
                 continue
             }
-            // Decimal int or float (track full 64-bit int_val separately from 18-digit float mantissa!)
+            // Decimal int or float (track full 64-bit int_val separately from 18-digit float mantissa)
             var int_val: u64 = 0 as u64
             var mant: u64 = 0 as u64
             var digits: i64 = 0
@@ -510,7 +508,7 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 }
                 i += 1
             }
-            // Fractional part (avoid '..' range operator!)
+            // Fractional part (avoid '..' range operator)
             if i + 1 < len && src[i] == '.' && is_digit(src[i + 1]) {
                 is_float = true
                 i += 1

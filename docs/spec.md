@@ -1,161 +1,180 @@
-# FicshScript 26.1.0.1 Language & Toolchain Specification
+# FicshScript Language & Toolchain Specification (26.1.0.1)
 
-FicshScript uses the `YY.MAJOR.MINOR.PATCH` release schema (`26.1.0.0` was the final release forged via the from-scratch hex-zero bootstrap chain; `26.1.0.1` and subsequent releases self-host directly from the previous versioned `ficshc` release via `./build.sh`).
+FicshScript is a low-level native systems programming language compiled by `ficshc` directly to x86-64 and AArch64 machine code (Linux ELF64, Android ARMv8-A ELF64, Windows PE32+, and macOS Mach-O 64) with no external compiler, assembler, or linker.
 
-FicshScript is a standalone, general-purpose, low-level native systems programming language compiled directly to native x86-64 and AArch64 machine code (Linux ELF64, Windows PE32+, macOS Mach-O 64-bit, and Android ARMv8-A ELF64) with zero external compilers, assemblers, linkers, or runtimes.
+The design pairs unrestricted raw pointers and manual memory management with static allocation-flow checking and default-on tiered runtime verification, avoiding both garbage collection and borrow-checker annotations.
 
-**Philosophy:** Unrestricted C-style mechanical control and raw pointer aliasing paired with intelligent static diagnostics and default-enabled tiered runtime verification — without Rust-style borrow checking, lifetime annotations, or `unsafe {}` cages.
+## 1. Lexical Structure
 
----
+- Comments: `//` line comments and non-nesting `/* ... */` block comments.
+- Keywords (35): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `syscall`, `import`, `extern`, `asm`, `static`, `noalias`, `pub`, `comptime`, `match`, `__cpuid`, `__xgetbv`.
+- Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`). Integer literals have type `i64` and take no type suffixes; use `as` for explicit target widths.
+- Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Default float type is `f64`; suffix `f32` produces `f32`.
+- Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\\'`. Type is `i64` (byte value `0..255`).
+- String literals: `"..."`, NUL-terminated `*u8` stored in `.rodata`. Escapes supported: `\n`, `\t`, `\r`, `\0`, `\\`, `\"` (any other `\X` yields literal `X`).
+- Semicolons `;` are optional separators. Binary `*` at the start of a new line terminates the preceding expression so `*ptr = val` on the next line parses as a dereference assignment. Single-line `defer stmt` ends at the newline; use `defer { ... }` for multi-line defers.
 
-## 1. Type System
+## 2. Type System
 
-| Category | Types |
-|---|---|
-| Signed integers | `i8`, `i16`, `i32`, `i64`, `isize` (64-bit) |
-| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `usize` (64-bit) |
-| Floating-point | `f32` (IEEE-754 single, suffix `f32`), `f64` (IEEE-754 double, default float literal) |
-| Boolean & Void | `bool` (`true`, `false`), `void` |
-| 128-bit SIMD (Baseline SSE2+) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` (16-byte aligned) |
-| 256-bit SIMD (`x86-64-v3` / `native` AVX2) | `f32x8`, `i32x8` (32-byte aligned, opt-in) |
-| Pointers | `*T`, `*const T`, `*noalias T` (`null`) — unrestricted raw pointers & aliasing |
-| Slices & Arrays | `[]T` (`{ ptr: *T, len: i64 }`), `[N]T` (positive constant `N`) |
-| Aggregates | `struct`, `union`, `enum`, `type Alias = T` |
-| Parametric Generics | `struct Name[T, U] { ... }`, `fn func[T](x: T) -> T` (monomorphized) |
-| Function Pointers | `fn(T1, T2) -> Ret` (structural type checking) |
-
----
-
-## 2. Declarations, Modules & Conditional Compilation
-
-- **Imports:** `import std.os`, `import std.mem as mem` (supports qualified `alias.symbol` access).
-- **Compile-time Constants:** `const PAGE_SIZE = 4096`, `const TAU: f64 = 2.0 * 3.141592653589793` (pure-integer IEEE-754 constant folding).
-- **Globals:** `var g_buf: [64]u8`, `var g_tbl: [4]i64 = [1, 2, 3, 4]`, `var g_pt: Point = Point { x: 1, y: 2 }`.
-- **Conditional Compilation:**
-  - Top-level attribute: `@cfg(os == "linux")`, `@cfg(os == "windows")`, `@cfg(arch == "x86_64")`, `@cfg(cpu == "baseline" | "x86-64-v2" | "x86-64-v3" | "native")`, `@cfg(feature == "sse4_1" | "popcnt" | "avx2" | "fma" | ...)`.
-  - Statement-level: `comptime if os == "windows" { ... } else { ... }`.
-- **Control Flow:** `let`, `var`, `if / else if / else`, `while`, `for i in lo..hi`, `match expr { pat => { ... }, _ => { ... } }`, `break`, `continue`, `return`, LIFO `defer`.
-- **Strict Compiler Correctness:**
-  - Full argument count & structural type checks on direct, extern, variadic (`...` with C `f32 -> f64` promotion), and indirect `fn(...)` calls.
-  - Sound CFG reachability check ensuring every control path in non-void functions returns a value.
-  - Strict validation of hex/binary literals, positive array sizes, and CLI options.
-
----
-
-## 3. Dual-ABI Calling Conventions
-
-FicshScript natively lowers by-value aggregate parameters and returns for both platforms with zero external linkers:
-
-- **System V AMD64 (`--target x86_64-linux`):**
-  - 1–16 byte structs classified per eightbyte (`INTEGER` in `rdi/rsi/rdx/rcx/r8/r9` or `rax/rdx`, `SSE` in `xmm0..xmm7` / `xmm0..xmm1`, including mixed GPR+SSE structs and `[]T` slices).
-  - Aggregates > 16 bytes passed on the stack / returned via hidden `sret` pointer in `rdi`.
-  - Emits static syscall ELF64 (zero `libc`) or linker-free dynamic ELF64 (`PT_INTERP`, `PT_DYNAMIC`, `DT_BIND_NOW`, `.got` `R_X86_64_GLOB_DAT`) plus full ELF64 `.symtab` / `.strtab` debug symbols (`objdump -t`, `gdb`).
-- **Microsoft x64 (`--target x86_64-windows`):**
-  - 1, 2, 4, 8 byte structs passed/returned by value in `rcx/rdx/r8/r9` / `rax`; all other aggregate sizes (3, 5–7, > 8 bytes) passed by hidden pointer copy / returned via hidden `sret` pointer in `rcx`.
-  - Mandatory 32-byte shadow space, callee-saved `xmm6..xmm15`, and `__chkstk` page probing for frames > 4 KB.
-  - Emits linker-free PE32+ `.exe` with `.idata` Import Directory Table + IAT and COFF symbol table.
-
----
-
-## 4. 2008+ CPU Target Profile Contract
-
-Hardware compatibility is determined strictly by **instruction-set capabilities**, never CPU manufacturing dates. The official cutoff is 2008+ 64-bit Intel and AMD CPUs (no 32-bit x86, MMX, or 3DNow! support).
-
-| Flag | Guaranteed ISA | Host Requirements |
+| Category | Types | Size / Align |
 |---|---|---|
-| `--cpu=baseline` *(default)* | x86-64, SSE, SSE2, SSE3 **only** | 2008+ x86-64 (compiler host always stays baseline!) |
-| `--cpu=x86-64-v2` | + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF | Target CPU with v2 capabilities |
-| `--cpu=x86-64-v3` | + AVX, AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE, F16C | Target CPU + OS XSAVE/AVX state |
-| `--cpu=native` | Runtime `CPUID` + OS `OSXSAVE` & `XGETBV(0)` `(xcr0 & 0x6) == 0x6` | Matches host capabilities |
-| `--cpu=x86-64-v4` / AVX-512 | *Reserved for future development* (rejected cleanly) | — |
+| Void / Boolean | `void`, `bool` (`true`, `false`) | `0/1`, `1/1` |
+| Signed integers | `i8`, `i16`, `i32`, `i64`, `isize` (alias for `i64`) | `1`, `2`, `4`, `8` |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `usize` (alias for `u64`) | `1`, `2`, `4`, `8` |
+| Floating-point | `f32` (IEEE-754 single), `f64` (IEEE-754 double) | `4/4`, `8/8` |
+| 128-bit SIMD (baseline) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` | `16/16` |
+| 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` (opt-in, x86-64 AVX2 only) | `32/32` |
+| Pointers | `*T`, `*const T`, `*noalias T`, `*const noalias T` (`null`) | `8/8` |
+| Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
+| Slices | `[]T` (`{ ptr: *T, len: i64 }`) | `16/8` |
+| Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
+| Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 4 type params) | instantiated per concrete type tuple |
+| Function pointers | `fn(T1, T2) -> Ret` (structural type checking) | `8/8` |
 
-- Baseline binaries **never** emit `pmulld`, `popcnt`, `lzcnt`, `tzcnt`, BMI1/2, AVX, AVX2, or FMA instructions.
-- Baseline `i32x4 * i32x4` uses an exact SSE2 fallback (`pmuludq`/`pshufd`/`shufps`).
-- Explicitly requesting an unsupported intrinsic (`popcnt`, `lzcnt`, `tzcnt`, `f32x8`, `i32x8`, `*.fma`) under an insufficient `--cpu` profile is rejected at compile time with a clear diagnostic.
+Pointer and conversion rules:
+- `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T` without silently dropping `const` into a typed mutable pointer.
+- Converting between distinct non-void pointer types, between integers and floats in assignments/calls/returns, between pointers and integers, or dropping `const` requires an explicit `as` cast.
+- `as` binds tighter than `* / % + -` and looser than unary `- ! ~ & *`.
+- Binary arithmetic takes the left operand's type (no C integer promotion). Comparisons between signed and unsigned operands are unsigned.
+- `let` bindings and dereferences through `*const T` are immutable; `&arr` on `[N]T` yields `*T` (or `*const T`).
 
----
+## 3. Declarations, Attributes, and Modules
 
-## 5. Non-Rust Memory Verification Architecture
+### Declarations and Control Flow
 
-Raw pointers `*T` and arbitrary pointer aliasing remain completely unrestricted. Memory safety is delivered by **two orthogonal layers**, both **enabled by default** (including at `-O2`):
+- Top-level declarations: `import`, `const`, `var` (or `static var`, explicit `: Type` required), `type`, `enum`, `struct`, `union`, `extern "<lib>" fn ...`, and `fn`.
+- Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`).
+- Statements: `let`, `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `for i in lo..hi`, `match expr { pat => { ... }, _ => { ... } }`, `break`, `continue`, `return`, LIFO `defer`, `comptime if`, and `asm { ... }`.
+- Non-void functions are checked for return reachability along all control-flow paths.
+- Generic functions and structs require explicit type arguments at every use (`swap[i64](&a, &b)`, `Vec[i64]`).
 
-### Layer 1: Static CFG Allocation-Flow Auditor
-Functions may declare lifecycle roles via attributes (and standard `malloc`/`calloc`/`free`/`realloc` externs are recognized automatically):
+### Attributes
 
-- `@alloc` — returns a newly allocated pointer.
-- `@free(arg_idx)` — releases the allocation passed in parameter `arg_idx`.
-- `@consume(arg_idx)` — transfers ownership of parameter `arg_idx` to the callee.
-- `@realloc(arg_idx)` — releases parameter `arg_idx` and returns a new allocation.
-
-**Rules:**
-- Tracks 3-bit powerset states (`ALIVE | FREED | OTHER`) per allocation across the function's CFG with intra-function pointer aliasing and `if p == null` path refinement.
-- **Unannotated calls `foo(p)` are non-consuming reads** (never treated as ownership transfers).
-- **Hard compile error** on *definite* bugs only: unconditional leak, definite double-free, definite use-after-free, and returning the address of a local stack variable (`return &local`).
-- **Compiler warning** on branch-ambiguous paths (promoted to errors with `--mem-warnings-as-errors`; bypassed with `--no-mem-audit`).
-
-### Layer 2: Tiered Runtime Memory Verification (`--memory=*`)
-
-| Mode | Default? | Guarantees |
+| Attribute | Target | Effect |
 |---|---|---|
-| `--memory=fast` | **Yes (even at `-O2`)** | Slice & subslice bounds traps, null-pointer dereference traps, O(1) alloc/free double-free & invalid-free traps, and exit leak report (non-zero exit `134` with source lines). |
-| `--memory=strict` | Opt-in | Adds compiler-emitted `MemCheck` on heap accesses with fast `[min, max)` external FFI bypass, `0xDD` freed-memory poisoning, quarantine use-after-free traps, and heap buffer overflow traps. |
-| `--memory=provenance` | Opt-in | Adds spatial + temporal pointer-arithmetic provenance verification (`ProvCheck`), catching cross-object pointer escapes (e.g. `a + (b - a)`). |
-| `--memory=off` | Opt-out | Zero checks, zero hooks, zero runtime overhead (bare-metal speed). |
+| `@packed` | `struct`, `union` | Field alignment = 1, no trailing struct padding |
+| `@align(N)` | `struct`, `union` | Minimum alignment `N` (power-of-two constant) |
+| `@inline`, `@inline(always)`, `@inline(never)` | `fn` | Overrides inliner heuristic |
+| `@hot`, `@cold` | `fn` | Raises inliner budget (`@hot`) or inhibits inlining (`@cold`) |
+| `@abi("sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Explicit calling convention |
+| `@link_name("sym")` | `extern fn` | Foreign symbol name in dynamic import table |
+| `@export` | `fn` | Exports symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O) |
+| `@cfg(expr)` | Any top-level decl | Conditional compilation predicate |
+| `@alloc`, `@free(i)`, `@consume(i)`, `@realloc(i)` | `fn`, `extern fn` | Memory auditor / runtime verifier lifecycle annotations (0-based param index `i`, default `0`) |
 
----
+### Conditional Compilation (`@cfg` and `comptime if`)
 
-## 6. Standard Library (`std/`)
+Predicates combine `key == "val"`, `key != "val"`, `!`, `&&`, `||`, and parentheses:
 
-Zero-libc cross-platform modules targeting both Linux x86-64 and Windows x86-64:
+- `os`: `"linux"`, `"windows"`, `"macos"`, `"android"`
+- `arch`: `"x86_64"`, `"aarch64"`
+- `cpu`: `"baseline"`, `"x86-64-v2"`, `"x86-64-v3"`, `"lse"`, `"armv8.1-a"`, `"apple-m1"`, `"native"`
+- `feature`: `"sse4_1"`, `"popcnt"`, `"avx2"`, `"fma"`, `"bmi1"`, `"lzcnt"`, `"neon"`, `"lse"`
+- `threading`: `"multi"` (default), `"single"` (`--single-threaded`)
+- `output`: `"exe"` (default), `"shared"` (`--shared`)
 
-- `std/os.fs` — `os_read/write/open/close/mmap/munmap/exit/clock_ns/sleep_ms/rdtsc` (Linux syscalls / `kernel32.dll`).
-- `std/mem.fs` — Thread-safe 64-shard 128-byte-aligned 22-class O(1) `@alloc`/`@free`/`@realloc` slab heap (`heap_alloc`, `heap_free`, `heap_realloc`, `mem_enable_mt`, `mem_is_mt`), `Arena`, generic generational `Handle[T]` + `Pool[T]`, byte/string/FNV-1a helpers. All locking compiles out under `--single-threaded`.
-- `std/collections.fs` — Generic `Vec[T]`, `RingBuf[T]`, and `MapI64[V]`.
-- `std/fmt.fs` — `StrBuf` string builder and `fmt_parse_i64`.
-- `std/io.fs` — Zero-libc stdout/stderr printing (`io_print`, `io_println`, `io_print_i64`, `io_print_f64`, `io_print_hex`).
-- `std/math.fs` — Pure-FicshScript trig (`sin_f64`, `cos_f64`), SIMD `dot_f32x4`, `Rng64`.
-- `std/sync.fs` — First-class C-like concurrency (see [docs/concurrency.md](concurrency.md)): memory ordering constants (`ORDER_RELAXED..ORDER_SEQ_CST`), zero-cost atomic wrappers (`AtomicBool`, `AtomicI32`, `AtomicU32`, `AtomicI64`, `AtomicU64`, `AtomicPtr[T]`), native OS threads (`Thread`, `thread_spawn[T]`, `thread_spawn_raw`, `thread_join`, `thread_detach`, `cpu_count`, `thread_id`, `thread_yield`), zero-init sync primitives (`SpinLock`, `Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`), bounded generic `Channel[T]`, explicit `ThreadPool`, and lock-free chunk-claiming `parallel_for`.
-- `std/net.fs` — Cross-platform TCP sockets (`net_init`, `net_tcp_listen`, `net_tcp_accept`, `net_tcp_connect`, `net_send`, `net_recv`, `net_close` via Linux syscalls / `ws2_32.dll`).
-- `std/testing.fs` — Minimal assertion framework (`test_expect`, `test_eq_i64`, `test_near_f64`, `test_finish`).
+Untaken `comptime if` branches are lexically skipped and not type-checked.
 
----
+### Modules and Imports
 
-## 7. Optimization Levels & Floating-Point Semantics
+`import a.b` loads `a/b.fs` and binds alias `b`; `import a.b as alias` binds `alias`. Search order:
 
-Optimization levels are strictly orthogonal to `--memory=*` and `--cpu=*`. Memory verification guarantees are preserved across all optimization levels (redundant checks are eliminated or hoisted out of loops only when provably safe, including 0-trip guards).
+1. Current working directory
+2. `-I <dir>` directories in CLI order
+3. Directory of the first input `.fs` file
+4. Directory containing the `ficshc` binary
+5. Parent directory of the `ficshc` binary, plus `<parent>/share/ficshscript`
+
+Each file has a canonical path hash, allowing same-basename modules (`a/util.fs` and `b/util.fs`) to coexist cleanly when accessed via qualified aliases (`au.Node`, `bu.Node`). Note that `import` discovery runs before `@cfg` filtering, so place `@cfg` on declarations inside the imported module rather than on `import` statements.
+
+## 4. Targets, ABIs, and Binary Formats
+
+`ficshc` emits standalone executables and shared libraries without an external linker:
+
+| Target (`--target`) | Format | ABI | Notes |
+|---|---|---|---|
+| `x86_64-linux` (`linux`) | ELF64 | SysV AMD64 | Static syscall binary when no `extern`s; dynamic `PT_DYNAMIC`/`DT_BIND_NOW`/`.got` when importing shared libs; `--shared` emits `ET_DYN` `.so` with `DT_SONAME` and SysV `.hash`. Full `.symtab`/`.strtab` unless `-Oz`. |
+| `aarch64-linux` (`arm64-linux`) | ELF64 (`ET_DYN` PIE) | AAPCS64 | 64 KB segment alignment (loads on 4K/16K/64K kernels); supports `--shared` `.so`. |
+| `aarch64-android` (`arm64-android`, `android`) | ELF64 (`ET_DYN` PIE) | AAPCS64 | 16 KB segment alignment (Android 15+), `/system/bin/linker64`, `libc.so`, section headers kept even at `-Oz` for Bionic. Supports `--shared` JNI `.so`. |
+| `x86_64-windows` (`windows`, `win64`) | PE32+ (`.exe`) | Microsoft x64 | `.idata` Import Directory + IAT, COFF symbols (unless `-Oz`), inline `__chkstk` page probing for frames > 4 KB, automatic `GetCommandLineA` parsing when `main` takes `(argc, argv)`. |
+| `aarch64-macos` (`arm64-macos`, `macos-arm64`) | Mach-O 64 | DarwinARM64 | 16 KB aligned PIE (`MH_EXECUTE`) or `--shared` (`MH_DYLIB`), links `/usr/lib/libSystem.B.dylib`, `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, deterministic `LC_UUID`, and built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE`. |
+| `x86_64-macos` (`macos-x64`) | Mach-O 64 | SysV AMD64 | 4 KB aligned PIE or `--shared` `.dylib` with chained fixups and built-in SHA-256 ad-hoc code signature. |
+
+Calling convention details:
+- SysV AMD64: integers in `rdi/rsi/rdx/rcx/r8/r9`, floats/SIMD in `xmm0..xmm7`. Aggregates <= 16 bytes are classified per eightbyte (GPR or SSE, including slices `[]T`); larger aggregates pass on the stack and return via hidden `sret` in `rdi`.
+- Microsoft x64: first 4 positional slots in `rcx/rdx/r8/r9` or `xmm0..xmm3`, mandatory 32-byte shadow space, callee-saved `xmm6..xmm15` (low 128 bits). Aggregates of 1, 2, 4, or 8 bytes pass/return in GPR; all other sizes pass by hidden pointer copy and return via hidden `sret` in `rcx`.
+- AAPCS64 and DarwinARM64: integers in `x0..x7`, FP/NEON in `v0..v7`, hidden `sret` in `x8`, `x18` strictly reserved (never allocated or touched). Homogeneous float/vector aggregates (1..4 elements) pass/return in `v0..v7`; non-HFA <= 16 bytes pass in GPRs; larger pass by pointer. On DarwinARM64, variadic arguments are passed on the stack (8-byte aligned, `f32` promoted to `f64`) and spilled fixed stack arguments are naturally packed.
+
+## 5. CPU Profiles (`--cpu=*`)
+
+Target compatibility is defined strictly by ISA capabilities, not manufacturing dates.
+
+| Flag | Architecture | Guaranteed ISA |
+|---|---|---|
+| `--cpu=baseline` (default) | x86-64 | x86-64, SSE, SSE2, SSE3 only (2008+ Intel/AMD 64-bit; no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA). `i32x4 *` uses an SSE2 fallback. |
+| `--cpu=baseline` (default) | AArch64 | Strict ARMv8.0-A + NEON (LL/SC atomics, no LSE, no `x18`, Cortex-A53 errata 843419 and 835769 mitigations active on Linux/Android). |
+| `--cpu=x86-64-v2` | x86-64 | Adds SSSE3, SSE4.1 (`pmulld`), SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF. |
+| `--cpu=x86-64-v3` | x86-64 | Adds AVX, AVX2 (`f32x8`, `i32x8`), FMA3, BMI1/2, LZCNT, MOVBE, F16C. |
+| `--cpu=lse` / `armv8.1-a` | AArch64 | Adds ARMv8.1-A LSE atomic instructions (`cas*`, `swp*`, `ldadd*`, `ldclr*`, `ldset*`, `ldeor*`). |
+| `--cpu=apple-m1` | AArch64 | ARMv8.1-A LSE plus `isb` spin-wait hint for `asm { "pause" }`. |
+| `--cpu=native` | Host | Queries host CPU (`CPUID` + `XGETBV(0)` on x86-64; `AT_HWCAP` / `sysctlbyname` on AArch64). |
+| `--cpu=x86-64-v4` / `avx512` | x86-64 | Reserved; rejected cleanly at compile time. |
+
+Using an intrinsic or vector type unavailable in the selected profile is a compile-time error.
+
+## 6. Memory Verification
+
+Memory verification has two layers, both enabled by default across all `-O*` levels:
+
+1. Static CFG Allocation-Flow Auditor (`compiler/mem_audit.fs`): tracks `@alloc`, `@free(i)`, `@consume(i)`, and `@realloc(i)` (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, disable with `--no-mem-audit`).
+2. Tiered Runtime Verification (`--memory=*`, `compiler/mem_rt.fs`):
+   - `--memory=fast` (default): slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double-free and invalid-free traps, and exit leak reporting (aborts with exit code `134` on trap or leak).
+   - `--memory=strict`: adds `MemCheck` on heap loads/stores/atomics (with `[min, max)` bypass for external/stack pointers and an MRU live-block cache), `0xDD` poisoning, and quarantine UAF / heap buffer overflow traps.
+   - `--memory=provenance`: adds `ProvCheck` spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`).
+   - `--memory=off`: disables all runtime checks and hooks.
+
+## 7. Optimization Levels
+
+Optimization levels are independent of `--memory=*` and `--cpu=*`. Runtime checks are only removed or hoisted when provably redundant (with 0-trip guards on hoisted loop checks).
 
 | Flag | Intended Use | Passes Enabled |
 |---|---|---|
-| `-O0` | Fastest compile, direct debugging | No IR optimization passes, no register allocation, minimal lowering. |
-| `-O1` | Inexpensive baseline optimization | `mem2reg`, constant folding, copy propagation, DCE, CSE, local redundant memory-check elimination, linear-scan register allocation. |
-| `-O2` *(default)* | Balanced native performance | All `-O1` passes + cost-aware function inlining, SIB folding, loop inversion, guarded-preheader LICM + invariant check hoisting, exact 64-bit constant div/mod lowering, lightweight auto-vectorization (SSE2 on `baseline`/`v2`, AVX2 on `v3`/`native` with runtime alias guards & scalar remainder), bounded `2×` loop unrolling, loop-weighted RA with coalescing, 32-byte loop alignment, cold out-of-line trap stubs. |
-| `-O3` | Aggressive throughput optimization | All `-O2` passes + expanded inlining budget and bounded `4×` loop unrolling (including unrolled vectorized loops). |
-| `-Os` | Balanced size optimization | All `-O1` passes + guarded LICM/hoisting + small-callee inlining + SIB folding; disables code-expanding unrolling, auto-vectorization, and 32-byte loop padding. |
-| `-Oz` | Minimum executable size | Minimal size-preserving passes (`mem2reg`, const-fold, copy/DCE, CSE, local check elimination, `@inline(always)` only); 1-byte function packing and stripped `.symtab`/COFF debug symbols. |
+| `-O0` | Fast compile, direct debugging | No IR optimization passes, no register allocation. |
+| `-O1` | Lightweight optimization | `mem2reg`, constant folding, copy propagation, DCE, CSE, local check elimination, linear-scan RA. |
+| `-O2` (default) | General performance | `-O1` plus cost-aware inlining, SIB folding, branchless if-conversion (`Select`), loop inversion, guarded-preheader LICM and invariant check hoisting, exact 64-bit constant div/mod lowering, lightweight auto-vectorization (SSE2, AVX2, or NEON with runtime alias guards and scalar remainder), bounded 2x loop unrolling, loop-weighted RA with coalescing, loop alignment, and out-of-line cold trap stubs. |
+| `-O3` | Higher throughput | `-O2` plus larger inlining budget and bounded 4x loop unrolling. |
+| `-Os` | Balanced binary size | `-O1` plus guarded LICM/hoisting, small-callee inlining, and SIB folding; skips loop unrolling, auto-vectorization, and loop padding. |
+| `-Oz` | Minimum binary size | Minimal size-preserving passes (`@inline(always)` only), 1-byte function packing, and stripped `.symtab`/COFF symbols (Android keeps section headers as required by Bionic). |
 
-- **Strict IEEE-754 Default:** Auto-vectorization preserves strict floating-point rounding and never fuses `mul + add` into FMA or reassociates reductions unless `--fast-math` is explicitly specified (and the target `--cpu` supports FMA).
-- **Architecture-Independent IR:** All IR optimizations (including check hoisting, LICM, constant division lowering via `UMulHi`/`SMulHi`, unrolling, and auto-vectorization) operate on architecture-independent IR opcodes to keep future ARM64 and RISC-V backends cleanly separated from x86-64 codegen.
-
----
+Floating-point optimizations preserve strict IEEE-754 rounding by default. FMA contraction and relaxed FP rewrites require `--fast-math` (and hardware FMA support on the target profile).
 
 ## 8. Compiler CLI (`ficshc`)
 
 ```text
 ficshc [options] file1.fs [file2.fs ...]
-  -o <path>                             Output executable path
-  --target x86_64-linux|x86_64-windows  Target OS/format (or --target=...)
-  --cpu=baseline|x86-64-v2|x86-64-v3|native  Target CPU profile (default: baseline)
-  -O0 / -O1 / -O2 / -O3                 Optimization level (default: -O2)
-  -Os / -Oz                             Optimize for executable size
-  --fast-math                           Allow relaxed floating-point transformations (e.g. FMA fusion)
-  --single-threaded                     Compile out allocator & runtime verifier locks (@cfg(threading == "single"))
-  --memory=fast|strict|provenance|off   Runtime verification tier (default: fast)
-  --no-mem-audit                        Disable static alloc/free auditor
-  --mem-warnings-as-errors              Promote static audit warnings to errors
-  --dump-ir[=pre|post|all]              Dump architecture-independent IR to stderr
-  --dump-asm                            Dump per-function machine code bytes & sizes
-  --time-passes                         Print per-pass compilation timings
-  --opt-report                          Print optimization & register-allocation report
-  -I <dir>                              Add module import search directory
-  --version / -h                        Print version / usage
+  -o <path>                     Output binary path
+  --target <triple>             x86_64-linux | x86_64-windows | x86_64-macos |
+                                aarch64-linux | aarch64-android | aarch64-macos
+  --shared                      Emit shared library (.so / .dylib) exporting @export fns
+  --soname <name>               Set ELF DT_SONAME (default: output basename)
+  --install-name <path>         Set Mach-O LC_ID_DYLIB (default: @loader_path/<name>)
+  --sign-id <id>                Set Mach-O LC_CODE_SIGNATURE identifier
+  --cpu=baseline                x86-64: SSE/SSE2/SSE3 (2008+); aarch64: ARMv8.0-A
+  --cpu=x86-64-v2               x86-64 + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B
+  --cpu=x86-64-v3               x86-64 + AVX, AVX2, FMA, BMI1/BMI2, LZCNT, F16C
+  --cpu=lse                     aarch64 + ARMv8.1-A LSE atomics (aliases: armv8.1-a, apple-m1)
+  --cpu=native                  Detect host CPU capabilities
+  -O0 / -O1 / -O2 / -O3         Optimization level (default: -O2)
+  -Os / -Oz                     Optimize for executable size
+  --fast-math                   Allow relaxed floating-point transformations
+  --single-threaded             Compile out allocator and verifier locks (@cfg(threading == "single"))
+  --memory=fast|strict|provenance|off   Runtime verification mode (default: fast)
+  --no-mem-audit                Disable static alloc/free auditor
+  --mem-warnings-as-errors      Promote static audit warnings to errors
+  --dump-ir[=pre|post|all]      Dump architecture-independent IR to stderr
+  --dump-asm                    Dump per-function machine code bytes and sizes
+  --time-passes                 Print per-pass compilation timings
+  --opt-report                  Print optimization and register-allocation counts
+  -I <dir>                      Add module import search directory
+  --version / -V / -h / --help  Print version or usage
 ```

@@ -7,9 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/testing.fs — Minimal Unit Test Runner
-// =============================================================================
+// std/testing.fs - Minimal Unit Test Runner
 
 import std.io
 import std.math

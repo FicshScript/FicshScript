@@ -5,17 +5,14 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Static CFG Allocation-Flow Auditor
-// =============================================================================
-// Non-Rust philosophy: unrestricted C-style raw pointers & arbitrary aliasing!
+// FicshScript Compiler (ficshc) - Static CFG Allocation-Flow Auditor
+// Non-Rust philosophy: unrestricted C-style raw pointers & arbitrary aliasing
 //   - Tracks @alloc, @free(i), @consume(i), @realloc(i) across CFG basic blocks
 //   - Hard ERROR on definite bugs: unconditional leak, definite double-free,
 //     definite use-after-free, and returning address of local stack variable
 //   - WARNING on branch-ambiguous paths (MaybeAlive / MaybeFreed)
 //   - Unannotated calls `foo(p)` are non-consuming reads (NOT ownership transfers)
 //   - Disabled via --no-mem-audit; warnings promoted via --mem-warnings-as-errors
-// =============================================================================
 
 const MA_NONE  = 0
 const MA_ALIVE = 1
@@ -276,7 +273,7 @@ fn audit_fn(fi: i64) {
     var a0: i64 = 0
     while a0 < aid_cnt { g_ma_in_st[a0] = MA_OTHER; a0 += 1 }
 
-    // Fixed-point CFG dataflow + final diagnostic pass (phase 0 = solve, phase 1 = emit diagnostics!)
+    // Fixed-point CFG dataflow + final diagnostic pass (phase 0 = solve, phase 1 = emit diagnostics)
     var cur_st: [64]i64
     var cur_said: [256]i64
     var cur_sloc: [256]i64
@@ -390,7 +387,7 @@ fn audit_fn(fi: i64) {
                                 }
                             }
                         }
-                        // Storing a tracked pointer into memory (struct field / array / global / out-param) transfers ownership!
+                        // Storing a tracked pointer into memory (struct field / array / global / out-param) transfers ownership
                         var val_v = inst.b
                         if op == IROp.StoreIdx { val_v = inst.sret }
                         if val_v >= 0 {
@@ -429,7 +426,7 @@ fn audit_fn(fi: i64) {
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         var role_arg: i64 = 0
                         let role = audit_call_role(inst, &role_arg)
-                        // Check all passed args for UAF (or double-free if Free/Realloc!)
+                        // Check all passed args for UAF (or double-free if Free/Realloc)
                         var ai: i64 = 0
                         while ai < acnt {
                             let av = g_pass_arg_a[ai]
@@ -457,7 +454,7 @@ fn audit_fn(fi: i64) {
                                         }
                                         cur_st[aid] = MA_OTHER // explicit @consume transfers ownership
                                     } else {
-                                        // Unannotated call: non-consuming read/use (DO NOT transfer ownership!)
+                                        // Unannotated call: non-consuming read/use (DO NOT transfer ownership)
                                         if phase == 1 {
                                             if st == MA_FREED {
                                                 audit_diag(fi, true, inst.line, "definite use-after-free passing freed pointer to function", aid_free_line[aid])
@@ -471,7 +468,7 @@ fn audit_fn(fi: i64) {
                             ai += 1
                         }
                         acnt = 0
-                        // If @alloc or @realloc, bind returned vreg to this site's aid as MA_ALIVE!
+                        // If @alloc or @realloc, bind returned vreg to this site's aid as MA_ALIVE
                         let new_aid = g_ma_inst_aid[k]
                         if new_aid >= 0 && inst.dst >= 0 {
                             cur_st[new_aid] = MA_ALIVE
@@ -479,11 +476,11 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_loc[inst.dst] = 0
                         }
                     } else if op == IROp.Ret {
-                        // 1. Check stack-address escape (`return &local`)!
+                        // 1. Check stack-address escape (`return &local`)
                         if phase == 1 && ret_is_ptr && inst.a >= 0 && g_ma_vreg_loc[inst.a] != 0 {
                             audit_diag(fi, true, inst.line, "returning address of local stack variable (dangling pointer)", 0)
                         }
-                        // 2. Returning a tracked allocation transfers ownership to caller!
+                        // 2. Returning a tracked allocation transfers ownership to caller
                         if inst.a >= 0 {
                             let raid = g_ma_vreg_aid[inst.a]
                             if raid >= 0 && raid < aid_cnt {
@@ -497,7 +494,7 @@ fn audit_fn(fi: i64) {
                                 cur_st[raid] = MA_OTHER
                             }
                         }
-                        // 3. Check for definite or potential memory leaks across all tracked allocations!
+                        // 3. Check for definite or potential memory leaks across all tracked allocations
                         if phase == 1 {
                             var la: i64 = 0
                             while la < aid_cnt {
@@ -514,11 +511,11 @@ fn audit_fn(fi: i64) {
                     k += 1
                 }
 
-                // Propagate block exit state into successor blocks (with null-check path refinement!)
+                // Propagate block exit state into successor blocks (with null-check path refinement)
                 if phase == 0 {
                     let last_inst = &g_ir[start + kend - 1]
                     if (last_inst.op == IROp.BrZ || last_inst.op == IROp.BrNZ) && last_inst.a >= 0 {
-                        // Check if branching on `p == null` / `p != null` / `p` directly!
+                        // Check if branching on `p == null` / `p != null` / `p` directly
                         var null_aid: i64 = -1
                         var null_on_taken: bool = false
                         let cv = g_ma_cmp_v[last_inst.a]

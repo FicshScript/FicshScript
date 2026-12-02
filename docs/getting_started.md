@@ -1,45 +1,39 @@
 # Getting Started with FicshScript
 
-FicshScript is a standalone, C-like native x86-64 systems programming language with unrestricted raw pointers, explicit manual memory management, first-class SIMD and multithreading, and built-in static + tiered runtime memory verification (enabled by default, without a borrow checker or garbage collector).
+FicshScript is a low-level native systems language that compiles directly to x86-64 and AArch64 binaries for Linux, Windows, macOS, and Android. It gives you raw pointers, explicit allocation, SIMD, inline assembly, and OS threads, while checking memory flows at compile time and catching common memory errors at runtime by default.
 
-This guide walks you from building the compiler to writing real Linux and Windows programs.
+This guide covers installing or building `ficshc` and walks through the language features you will use day to day.
 
----
+## 1. Getting the Compiler
 
-## 1. Installing or Building the Compiler
+### Prebuilt binaries
 
-### Option A: Prebuilt Release Binaries
+Download the archive for your platform from [Releases](https://github.com/FicshScript/FicshScript/releases) and extract it. `std/` sits next to the compiler binary and is picked up automatically.
 
-Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-26.1.0.1-<os>-<arch>.*`) and extract it. Bundles include `std/` right next to the compiler binary:
+- Linux / macOS: `./ficshc hello.fs -o hello`
+- Windows: `.\ficshc.exe hello.fs -o hello.exe` (defaults to `--target=x86_64-windows`)
 
-- **Linux / macOS:** `./ficshc hello.fs -o hello`
-- **Windows (PowerShell / cmd):** `.\ficshc.exe hello.fs -o hello.exe` *(defaults to `--target=x86_64-windows`; pass `--target=...` to cross-compile for Linux, macOS, or Android)*
+### Building from source
 
-### Option B: Build from Source
-
-Starting with **`26.1.0.1`**, FicshScript compiles directly from the previous versioned `ficshc` release (pinned in `PREV_RELEASE`, verified by SHA-256) via `./build.sh`:
+`./build.sh` compiles `ficshc` from the previous versioned release pinned in `PREV_RELEASE` and verifies that `stage2` and `stage3` are byte-for-byte identical:
 
 ```bash
 git clone https://github.com/FicshScript/FicshScript.git
 cd FicshScript
-./build.sh --fetch                     # Downloads verified previous release & proves stage2 == stage3
-# Or pass an explicit local compiler: ./build.sh /path/to/ficshc-26.1.0.0
-# (To rebuild completely from raw 252-byte hex bytes, start at tag v26.1.0.0 via ./bootstrap.sh)
+./build.sh --fetch
 ```
 
-This builds the self-hosted optimizing compiler at `./build/ficshc` (and proves `stage2 == stage3` bit-for-bit). To cross-compile the native Windows compiler (`build/win64_ci/ficshc.exe`) plus the full 25-binary Win64 suite from Linux, run `./tests/build_win64_suite.sh build/win64_ci`.
+If you already have a local previous `ficshc` binary, pass it directly (`./build.sh /path/to/ficshc-26.1.0.0`). The compiled binary lands at `./build/ficshc`.
 
-To verify everything on your machine (optional, takes ~20–30s):
+To run the full regression suite locally (takes ~20-30 seconds):
 
 ```bash
 ./tests/run_all.sh
 ```
 
-> **Note on imports:** `ficshc` automatically searches the directory of your input `.fs` file, the current working directory, and the `std/` tree next to the compiler binary. Add extra search roots with `-I <dir>`.
+Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fs` file, the directory containing the `ficshc` executable, and its parent directory (so `import std.io` works without extra flags in both release bundles and repository checkouts).
 
----
-
-## 2. Hello, World! & CLI Arguments
+## 2. Hello World and CLI Arguments
 
 Create `hello.fs`:
 
@@ -47,7 +41,7 @@ Create `hello.fs`:
 import std.io
 
 fn main() -> i64 {
-    io_println("Hello from FicshScript!")
+    io_println("Hello from FicshScript")
     return 0
 }
 ```
@@ -59,17 +53,15 @@ Compile and run:
 ./hello
 ```
 
-`ficshc` emits a standalone native Linux x86-64 ELF64 binary with **zero `libc` dependency** by default (`-O2 --cpu=baseline --memory=fast`).
+On Linux x86-64 and AArch64, programs that only use `std.os` / `std.io` emit standalone ELF64 binaries with no `libc` dependency (defaults are `-O2 --cpu=baseline --memory=fast`).
 
-### Reading Command-Line Arguments
-
-`main` may optionally accept `(argc: i64, argv: **u8) -> i64`:
+`main` can optionally take `(argc: i64, argv: **u8) -> i64`:
 
 ```ficsh
 import std.io
 
 fn main(argc: i64, argv: **u8) -> i64 {
-    io_print("Argument count: ")
+    io_print("argc = ")
     io_print_i64(argc)
     io_println("")
     for i in 0..argc {
@@ -82,14 +74,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
 }
 ```
 
----
+## 3. Variables, Constants, Types, and Casts
 
-## 3. Variables, Constants, Types & Casts
-
-- `let` declares an immutable local binding (type can be inferred from the initializer).
-- `var` declares a mutable local or global variable.
-- `const` declares a compile-time constant (supports pure-integer IEEE-754 float folding).
-- Numeric conversions are **explicit** using `as`.
+- `let` declares an immutable local binding.
+- `var` declares a mutable local or global variable. Local `var x: T` without an initializer is zero-initialized. Global `var` requires an explicit `: Type`.
+- `const` declares a top-level compile-time constant (with pure-integer IEEE-754 float folding).
+- Conversions between floats and integers, pointers and integers, or different pointer types use explicit `as`.
 
 ```ficsh
 import std.io
@@ -108,7 +98,7 @@ fn main() -> i64 {
 
     let ok: bool = (whole == 3) && (byte_val == 42)
     if ok {
-        io_print("TAU ≈ ")
+        io_print("TAU = ")
         io_print_f64(TAU, 4)
         io_println("")
     }
@@ -116,24 +106,24 @@ fn main() -> i64 {
 }
 ```
 
-### Primitive Types
+Integer literals have no type suffixes (`10 as u8`, not `10u8`). Float literals default to `f64`; append `f32` for single precision (`3.5f32`). String literals are NUL-terminated `*u8` pointers in `.rodata`.
+
+### Core Types
 
 | Category | Types |
 |---|---|
 | Signed integers | `i8`, `i16`, `i32`, `i64`, `isize` |
 | Unsigned integers | `u8`, `u16`, `u32`, `u64`, `usize` |
-| Floating-point | `f32` (`1.5f32`), `f64` (`1.5`, default float literal) |
-| Boolean & Void | `bool` (`true`, `false`), `void` |
-| Raw pointers | `*T`, `*const T`, `*noalias T` (`null`) |
-| Arrays & Slices | `[N]T`, `[]T` (`{ ptr: *T, len: i64 }`) |
+| Floating-point | `f32` (`1.5f32`), `f64` (`1.5`) |
+| Boolean and void | `bool` (`true`, `false`), `void` |
+| Pointers | `*T`, `*const T`, `*noalias T` (`null`) |
+| Arrays and slices | `[N]T`, `[]T` (`{ ptr: *T, len: i64 }`) |
 | 128-bit SIMD (baseline) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` |
 | 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` |
 
----
+## 4. Control Flow, `match`, and `defer`
 
-## 4. Control Flow, `match` & `defer`
-
-FicshScript supports `if / else if / else`, `while`, half-open `for i in lo..hi` ranges, `match`, `break`, `continue`, `return`, and block-scoped LIFO `defer`:
+FicshScript has `if / else if / else`, `while`, half-open `for i in lo..hi` loops, statement-level `match`, `break`, `continue`, `return`, and block-scoped LIFO `defer`.
 
 ```ficsh
 import std.io
@@ -167,11 +157,11 @@ fn main() -> i64 {
 }
 ```
 
----
+Single-line `defer stmt` runs up to the end of the line; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants.
 
-## 5. Structs, Unions, Layout Control, Slices & Function Pointers
+## 5. Structs, Unions, Slices, and Function Pointers
 
-You have full mechanical control over memory layout with `@packed`, `@align(N)`, `union`, `sizeof(T)`, `alignof(T)`, and `offsetof(T, field)`:
+Memory layout can be controlled explicitly with `@packed`, `@align(N)`, `union`, `sizeof(T)`, `alignof(T)`, and `offsetof(T, field)`.
 
 ```ficsh
 import std.io
@@ -208,34 +198,28 @@ fn apply(a: i64, b: i64, op: fn(i64, i64) -> i64) -> i64 {
 fn add(a: i64, b: i64) -> i64 { return a + b }
 
 fn main() -> i64 {
-    // Layout introspection
     io_print("sizeof(PacketHeader) = "); io_print_i64(sizeof(PacketHeader)); io_println("")
     io_print("offsetof(id) = "); io_print_i64(offsetof(PacketHeader, id)); io_println("")
     io_print("alignof(CacheLineCounter) = "); io_print_i64(alignof(CacheLineCounter)); io_println("")
 
-    // Union type-punning (exact IEEE-754 bits)
     var fb: FloatBits
     fb.f = 1.5f32
     io_print("1.5f32 bits = "); io_print_hex(fb.u as u64); io_println("")
 
-    // Arrays & bounds-checked slices
     var nums: [6]i64
     for i in 0..6 { nums[i] = (i + 1) * 10 }
-    let mid: []i64 = nums[1..4] // [20, 30, 40]
+    let mid: []i64 = nums[1..4]
     io_print("slice sum = "); io_print_i64(sum_slice(mid)); io_println("")
 
-    // Function pointers
     let f: fn(i64, i64) -> i64 = add
     io_print("apply(19, 23) = "); io_print_i64(apply(19, 23, f)); io_println("")
     return 0
 }
 ```
 
----
+## 6. Generics and Qualified Imports
 
-## 6. Generics & Qualified Imports
-
-Structs and functions support monomorphized parametric generics (`[T]`, `[A, B]`):
+Structs and functions support monomorphized type parameters with `[T]`. Type arguments are passed explicitly at instantiation sites.
 
 ```ficsh
 import std.io as io
@@ -267,11 +251,9 @@ fn main() -> i64 {
 }
 ```
 
----
+## 7. Memory Management and Verification
 
-## 7. Memory Management & Built-In Safety
-
-FicshScript gives you manual C-style memory management via `std.mem` (`heap_alloc`/`heap_free`/`heap_realloc`, bump `Arena`, and generational `Pool[T]`) plus `std.collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`) — **while automatically checking for leaks, double-frees, null dereferences, and slice out-of-bounds bugs by default**.
+Manual allocation lives in `std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`, `Arena`, `Pool[T]`) and `std.collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`). Pair allocations with `defer` to keep cleanup next to acquisition:
 
 ```ficsh
 import std.io
@@ -279,7 +261,6 @@ import std.mem
 import std.collections
 
 fn main() -> i64 {
-    // 1. Dynamic Vec[i64] with defer cleanup
     var v: Vec[i64]
     vec_init[i64](&v, 8)
     defer vec_free[i64](&v)
@@ -291,7 +272,6 @@ fn main() -> i64 {
     io_print("Vec len="); io_print_i64(sl.len)
     io_print(" last="); io_print_i64(sl[sl.len - 1]); io_println("")
 
-    // 2. Manual heap allocation (tracked by static auditor & runtime verifier)
     let buf = heap_alloc(64)
     if buf == null { return 1 }
     defer heap_free(buf)
@@ -300,7 +280,6 @@ fn main() -> i64 {
     buf[2] = 0 as u8
     io_println(buf)
 
-    // 3. Fast Arena bump allocator (O(1) reset, zero per-object frees)
     var arena: Arena
     arena_init(&arena, 4096)
     defer arena_destroy(&arena)
@@ -311,91 +290,109 @@ fn main() -> i64 {
 }
 ```
 
-If you forget `heap_free(buf)`, double-free a pointer, or index past `sl.len`:
-- **At compile time**: the static CFG auditor rejects definite leaks, double-frees, use-after-frees, and stack-address escapes.
-- **At runtime (`--memory=fast`, default)**: slice bounds, null dereferences, double/invalid frees, and exit leaks trap immediately with exit code `134` and source locations.
-- **Deep debugging**: compile with `--memory=strict` (heap UAF + buffer overflow) or `--memory=provenance` (cross-object pointer escape detection).
-- **Bare-metal opt-out**: compile with `--memory=off` when you explicitly want zero runtime checks.
+What happens when something goes wrong:
 
-See [docs/cli_and_memory.md](cli_and_memory.md) for the complete memory verification workflow.
+- At compile time, the static CFG auditor rejects definite leaks, double-frees, use-after-frees, and returning the address of a local variable (`return &local`).
+- At runtime (`--memory=fast`, default), slice/array out-of-bounds accesses, null dereferences, double/invalid frees, and leaked heap allocations on exit print a diagnostic to stderr and abort with exit code `134`.
+- For deeper checks during testing, build with `--memory=strict` (heap UAF and buffer overflow) or `--memory=provenance` (pointer-arithmetic object escape). Use `--memory=off` if you explicitly want no runtime checks.
 
----
+See [docs/cli_and_memory.md](cli_and_memory.md) for custom allocator annotations (`@alloc`, `@free`, `@consume`, `@realloc`) and debugging recipes.
 
-## 8. Conditional Compilation & Cross-Compiling to Windows
+## 8. Conditional Compilation, Cross-Compilation, and Shared Libraries
 
-Use `@cfg(...)` on declarations and `comptime if` inside functions to branch on OS, CPU profile, ISA feature, or threading mode:
+Use `@cfg(...)` on top-level declarations and `comptime if` inside functions to branch on `os`, `arch`, `cpu`, `feature`, `threading`, or `output`.
 
 ```ficsh
 import std.io
 
 @cfg(os == "linux")
-fn os_name() -> *const u8 { return "Linux x86-64" }
+fn os_name() -> *const u8 { return "Linux" }
 
 @cfg(os == "windows")
-fn os_name() -> *const u8 { return "Windows x86-64" }
+fn os_name() -> *const u8 { return "Windows" }
+
+@cfg(os == "macos")
+fn os_name() -> *const u8 { return "macOS" }
+
+@cfg(os == "android")
+fn os_name() -> *const u8 { return "Android" }
 
 fn main() -> i64 {
-    io_print("Running on: ")
+    io_print("OS: ")
     io_println(os_name())
 
-    comptime if threading == "single" {
-        io_println("Build mode: single-threaded (allocator locks compiled out)")
+    comptime if arch == "aarch64" {
+        io_println("Arch: AArch64")
     } else {
-        io_println("Build mode: multithreading-ready")
+        io_println("Arch: x86-64")
     }
     return 0
 }
 ```
 
-Compile the exact same source file for **both Linux and Windows straight from Linux** (no MinGW or Wine needed to build):
+Compile the same file for any supported target without external SDKs or linkers:
 
 ```bash
-# Native Linux ELF64
 ./build/ficshc platform.fs -o platform
-
-# Native Windows PE32+ .exe (cross-compiled directly from Linux!)
 ./build/ficshc --target=x86_64-windows platform.fs -o platform.exe
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 platform.fs -o platform_mac
+./build/ficshc --target=aarch64-linux platform.fs -o platform_arm64
+./build/ficshc --target=aarch64-android platform.fs -o platform_android
 ```
 
----
-
-## 9. C FFI (Zero External Linker)
-
-FicshScript emits dynamic ELF64 `.got` / `PT_DYNAMIC` tables on Linux and PE32+ `.idata` Import Address Tables on Windows directly — no `ld`, `gcc`, or import `.lib` files needed.
-
-### Linux Dynamic Shared Libraries
+To build a C-callable shared library (`.so` on Linux/Android, `.dylib` on macOS), mark exported functions with `@export` and pass `--shared`:
 
 ```ficsh
-@abi("c")
+@export
+fn fs_add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+```
+
+```bash
+./build/ficshc --shared --soname libmath_fs.so.1 math_lib.fs -o libmath_fs.so
+./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libmath_fs.dylib math_lib.fs -o libmath_fs.dylib
+```
+
+## 9. C FFI
+
+`ficshc` emits ELF64 dynamic tables (`.got` / `PT_DYNAMIC`), PE32+ `.idata` import tables, and Mach-O chained fixups directly.
+
+```ficsh
+@cfg(os == "linux")
 extern "libc.so.6" fn puts(s: *const u8) -> i32
 
-@abi("c")
+@cfg(os == "linux")
 extern "libm.so.6" fn sin(x: f64) -> f64
 
 fn main() -> i64 {
-    puts("Hello directly from libc.so.6!")
-    let s = sin(1.5707963267948966)
-    if s < 0.999 || s > 1.001 { return 1 }
+    comptime if os == "linux" {
+        puts("Called directly from libc.so.6")
+        let s = sin(1.5707963267948966)
+        if s < 0.999 || s > 1.001 { return 1 }
+    }
     return 0
 }
 ```
 
-### Windows DLL Imports
+On Windows or macOS, use `@link_name` when you want a different FicshScript identifier than the foreign symbol name:
 
 ```ficsh
 @cfg(os == "windows")
 @abi("win64")
 @link_name("GetTickCount64")
 extern "kernel32.dll" fn win_tick_count() -> u64
+
+@cfg(os == "macos")
+@link_name("puts")
+extern "libSystem.B.dylib" fn mac_puts(s: *const u8) -> i32
 ```
 
-Variadic C functions are declared with `...` (e.g. `extern "libc.so.6" fn snprintf(buf: *u8, sz: u64, fmt: *u8, ...) -> i32`); `f32` variadic arguments are automatically promoted to `f64` per the C ABI.
+Variadic C functions use `...` in the parameter list (for example `extern "libc.so.6" fn snprintf(buf: *u8, sz: u64, fmt: *u8, ...) -> i32`). `f32` variadic arguments are promoted to `f64` automatically.
 
----
+## 10. SIMD and Inline Assembly
 
-## 10. SIMD & Inline Assembly
-
-### 128-bit Baseline SIMD (`--cpu=baseline`, works on all 2008+ x86-64 CPUs)
+128-bit SIMD (`f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16`) works under `--cpu=baseline` on both x86-64 (SSE2) and AArch64 (NEON):
 
 ```ficsh
 import std.io
@@ -403,16 +400,16 @@ import std.io
 fn main() -> i64 {
     let a = f32x4(1.0f32, 2.0f32, 3.0f32, 4.0f32)
     let b = f32x4.splat(10.0f32)
-    let c = a * b + f32x4.splat(1.0f32) // [11, 21, 31, 41]
-    let total = f32x4.hadd(c)           // 104.0
+    let c = a * b + f32x4.splat(1.0f32)
+    let total = f32x4.hadd(c)
     io_print("SIMD sum = "); io_print_f64(total as f64, 1); io_println("")
     return 0
 }
 ```
 
-256-bit `f32x8` / `i32x8` and `f32x8.fma(a, b, c)` are available when compiling with `--cpu=x86-64-v3` or `--cpu=native`.
+On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline.
 
-### Inline Hardware Assembly
+Inline assembly uses `asm { ... }` statements:
 
 ```ficsh
 import std.io
@@ -434,13 +431,11 @@ fn main() -> i64 {
 }
 ```
 
-Supported baseline mnemonics: `nop`, `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `cpuid`, `int3`, `bswap32`, `bswap64`, `bsr`, `bsf`, and raw byte emission `asm { "db" 0x90, 0x90 }`. Profile-gated mnemonics: `popcnt` (`x86-64-v2+`), `lzcnt` / `tzcnt` (`x86-64-v3+`).
+Portable mnemonics across x86-64 and AArch64: `nop`, `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `int3`, `bswap32`, `bswap64`, `popcnt` (`x86-64-v2+` or baseline AArch64), `lzcnt` and `tzcnt` (`x86-64-v3+` or baseline AArch64). x86-64-only: `cpuid`, `bsr`, `bsf`, `db`. AArch64-only: `dw`.
 
----
+## 11. Multithreading
 
-## 11. Multithreading Quickstart
-
-`std.sync` provides explicit native OS threads, zero-init synchronization primitives (`Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`), typed `Channel[T]`, `ThreadPool`, and `parallel_for`:
+`std.sync` provides OS threads, atomics, zero-init locks and condition variables, bounded `Channel[T]`, `ThreadPool`, and `parallel_for`:
 
 ```ficsh
 import std.io
@@ -468,7 +463,6 @@ fn main() -> i64 {
     ai64_store(&total, 0)
     var ctx = SumCtx { out: &total }
 
-    // Sum 0..10000 in 1000-element chunks across 4 worker threads
     parallel_for(&tp, 10000, 1000, sum_chunk, &ctx as *void)
 
     io_print("Parallel sum(0..10000) = ")
@@ -478,13 +472,10 @@ fn main() -> i64 {
 }
 ```
 
-See [docs/concurrency.md](concurrency.md) for the formal atomic memory model, ordering constants, and external-thread FFI rules (`mem_enable_mt()`).
+## 12. Next Steps
 
----
-
-## 12. Where to Go Next
-
-- **[Standard Library Reference](stdlib.md)** — Every struct, constant, and function across all 9 `std/` modules.
-- **[Compiler CLI, Memory Verification & Optimization Guide](cli_and_memory.md)** — Flags, `@alloc`/`@free`/`@consume`/`@realloc`, `--memory=*` debugging, `--cpu=*`, and `--opt-report`.
-- **[Language Specification](spec.md)** — Concise formal spec of types, ABIs, CPU profiles, and compiler architecture.
-- **[Concurrency Specification](concurrency.md)** — Atomic IR semantics, memory orderings, and thread-safe allocator design.
+- [Language Specification](spec.md) for types, attributes, ABIs, CPU profiles, and compiler flags.
+- [Standard Library Reference](stdlib.md) for every module and function in `std/`.
+- [Compiler CLI, Memory Verification & Optimization](cli_and_memory.md) for build recipes and debugging workflows.
+- [Concurrency Specification](concurrency.md) for the atomic memory model and FFI thread rules.
+- [AI Agent Coding Guide](agent_guide.md) if you are using an AI coding agent to write FicshScript.

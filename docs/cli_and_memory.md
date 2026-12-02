@@ -1,53 +1,54 @@
-# Compiler CLI, Memory Verification & Optimization Guide
+# Compiler CLI, Memory Verification, and Optimization
 
-This guide explains how to configure `ficshc` for day-to-day development, deep memory debugging, maximum native performance, minimum binary size, and cross-compilation.
-
----
+This guide covers common `ficshc` build invocations, annotating custom allocators for the static memory auditor, debugging with `--memory=strict` and `--memory=provenance`, choosing optimization and CPU flags, and inspecting generated IR and machine code.
 
 ## 1. Common Build Recipes
 
 | Goal | Command |
 |---|---|
-| **Default (safe + fast, portable 2008+ x86-64)** | `./build/ficshc app.fs -o app` *(implies `-O2 --cpu=baseline --memory=fast`)* |
-| **Fastest compile + unoptimized debugging** | `./build/ficshc -O0 app.fs -o app` |
-| **Deep memory bug hunt (UAF + heap OOB)** | `./build/ficshc -O2 --memory=strict app.fs -o app` |
-| **Pointer-arithmetic provenance hunt** | `./build/ficshc -O2 --memory=provenance app.fs -o app` |
-| **Maximum host-native throughput** | `./build/ficshc -O3 --cpu=native --memory=fast app.fs -o app` |
-| **Bare-metal zero-check throughput** | `./build/ficshc -O3 --cpu=native --memory=off app.fs -o app` |
-| **Single-threaded (compile out heap/verifier locks)** | `./build/ficshc -O2 --single-threaded app.fs -o app` |
-| **Smallest executable size (stripped)** | `./build/ficshc -Oz app.fs -o app` |
-| **Cross-compile native Windows `.exe` from Linux** | `./build/ficshc --target=x86_64-windows -O2 app.fs -o app.exe` |
-| **Inspect optimizer & check-elimination stats** | `./build/ficshc -O2 --opt-report --time-passes app.fs -o app` |
+| Default build (`-O2 --cpu=baseline --memory=fast`) | `./build/ficshc app.fs -o app` |
+| Unoptimized debug build | `./build/ficshc -O0 app.fs -o app` |
+| Catch heap UAF and buffer overflows | `./build/ficshc -O2 --memory=strict app.fs -o app` |
+| Catch pointer-arithmetic object escapes | `./build/ficshc -O2 --memory=provenance app.fs -o app` |
+| Host-native performance with default safety | `./build/ficshc -O3 --cpu=native --memory=fast app.fs -o app` |
+| Bare-metal build with runtime checks disabled | `./build/ficshc -O3 --cpu=native --memory=off app.fs -o app` |
+| Single-threaded binary (no allocator/verifier locks) | `./build/ficshc -O2 --single-threaded app.fs -o app` |
+| Smallest stripped binary | `./build/ficshc -Oz app.fs -o app` |
+| Cross-compile Windows `.exe` | `./build/ficshc --target=x86_64-windows -O2 app.fs -o app.exe` |
+| Cross-compile Apple Silicon macOS executable | `./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fs -o app_mac` |
+| Cross-compile Linux ARM64 executable | `./build/ficshc --target=aarch64-linux -O2 app.fs -o app_arm64` |
+| Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fs -o libapp.so` |
+| Cross-compile macOS `.dylib` shared library | `./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libapp.dylib -O2 lib.fs -o libapp.dylib` |
+| Inspect optimizer counts and pass timings | `./build/ficshc -O2 --opt-report --time-passes app.fs -o app` |
 
----
+## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
-## 2. Static CFG Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
+Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/mem_audit.fs`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
 
-Every compile runs a fast intra-procedural control-flow graph (CFG) allocation-flow auditor (< 2% of `-O2` compile time). It tracks allocations across branches, local pointer aliases, and `if p == null` null-guard paths without requiring lifetime annotations or borrow rules.
+### Errors vs Warnings
 
-### Hard Compile Errors vs. Warnings
+Compile errors (definite bugs on all paths):
+- Unconditional leak: allocated pointer is neither freed, consumed, stored to memory, nor returned.
+- Definite double-free: freeing an already-freed pointer.
+- Definite use-after-free: dereferencing or indexing a freed pointer.
+- Stack address escape: returning `&local` from a function.
 
-- **Hard compile error** (definite bug on *all* paths):
-  - Unconditional memory leak (`heap_alloc` never freed or returned).
-  - Definite double-free (`heap_free(p)` called twice).
-  - Definite use-after-free (dereferencing or indexing `p` after `heap_free(p)`).
-  - Returning the address of a local stack variable (`return &local`).
-- **Compiler warning** (ambiguous path — e.g. freed only on one branch of an `if`):
-  - Printed to stderr; promote warnings to errors in CI with `--mem-warnings-as-errors`.
-  - Bypass the static auditor completely with `--no-mem-audit`.
+Warnings (branch-ambiguous paths, such as freeing only inside one arm of an `if`):
+- Printed to stderr without failing compilation.
+- Promote warnings to errors in CI with `--mem-warnings-as-errors`.
+- Bypass the static auditor with `--no-mem-audit`.
 
-### Annotating Custom Allocators & Ownership Wrappers
+### Annotating Custom Allocators and Wrappers
 
-`std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`) and standard C externs (`malloc`, `calloc`, `free`, `realloc`) are recognized automatically. For your own APIs, pick the annotation matching the function's role:
+`std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`) and `extern` C `malloc`, `calloc`, `free`, and `realloc` are recognized automatically. For custom functions, pick the annotation that matches the function's role:
 
-- **`@alloc`**, **`@free(i)`**, **`@realloc(i)`**: Use on **allocator primitives** (e.g., custom allocators built on `os_mmap`/`os_munmap` or third-party C FFI `extern` allocators). Both the static auditor *and* the runtime verifier hook calls to these functions.
-- **`@consume(i)`**: Use on **ownership-taking wrappers** that receive an already-allocated pointer (e.g., from `heap_alloc`) and either store it or call `heap_free` internally. This satisfies the static auditor at the call site without double-hooking the runtime free tracker.
+- `@alloc`, `@free(i)`, `@realloc(i)`: put these on low-level allocator primitives (for example, wrappers around `os_mmap`/`os_munmap` or third-party C FFI allocators). Both the static auditor and the runtime verifier hook calls to these functions.
+- `@consume(i)`: put this on higher-level wrappers that take ownership of an already-tracked pointer (for example, storing it in a container or calling `heap_free` inside). This satisfies the static auditor at the call site without adding a second runtime free hook.
 
 ```ficsh
 import std.os
 import std.mem
 
-// Custom OS-backed allocator primitive: tracked by both static auditor & runtime verifier
 @alloc
 fn page_alloc(bytes: i64) -> *u8 {
     return os_mmap(bytes)
@@ -58,95 +59,105 @@ fn page_free(p: *u8, bytes: i64) {
     os_munmap(p, bytes)
 }
 
-// Ownership-taking wrapper around heap_free: use @consume(0)
 @consume(0)
 fn release_buffer(p: *u8) {
     heap_free(p)
 }
+
+fn main() -> i64 {
+    let pg = page_alloc(4096)
+    if pg != null {
+        page_free(pg, 4096)
+    }
+    let buf = heap_alloc(64)
+    if buf != null {
+        release_buffer(buf)
+    }
+    return 0
+}
 ```
 
-- Argument indices in `@free(i)`, `@consume(i)`, and `@realloc(i)` are **0-based**.
-- Unannotated calls like `inspect(p)` are treated as **non-consuming reads** — you can pass raw pointers freely without fighting the compiler.
+Parameter indices in `@free(i)`, `@consume(i)`, and `@realloc(i)` are 0-based (omitting `(i)` defaults to `0`). Unannotated calls like `inspect(p)` are treated as non-consuming reads.
 
----
+Note: the runtime verifier captures `arg[0]` as the allocation size for `@alloc` and `arg[1]` for `@realloc` when that argument is an integer.
 
-## 3. Tiered Runtime Memory Verification (`--memory=*`)
+## 3. Runtime Memory Verification (`--memory=*`)
 
-Runtime memory verification is orthogonal to optimization level (`-O0` through `-O3`/`-Os`/`-Oz`) and CPU profile. All runtime traps print a diagnostic message to stderr and abort with exit code **`134`**.
+Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`, `-Oz`). When a trap fires, the runtime writes a diagnostic to stderr and exits with code `134`. Under `--memory=fast`, leaked heap allocations reported at process exit also change a `0` exit code to `134`.
 
-| Mode | Checks Performed | Typical Overhead | Recommended Use |
+| Mode | Checks Performed | Typical Overhead | When to Use |
 |---|---|---|---|
-| `--memory=fast` *(default)* | Slice & subslice bounds traps, null-pointer dereference traps, O(1) double-free & invalid-free traps, and exit leak summary. Redundant null/bounds checks are hoisted or eliminated when provably safe. | **~0.2%–1.6%** on compute | Everyday development & production releases |
-| `--memory=strict` | Everything in `fast`, plus compiler-emitted `MemCheck` on heap loads/stores, fast `[min, max)` bypass for external FFI/stack pointers, `0xDD` freed-memory poisoning, quarantine UAF traps, and heap buffer overflow traps. | ~15–20× on pointer-heavy churn | Test suites, fuzzing, hunting UAF / heap OOB |
-| `--memory=provenance` | Everything in `strict`, plus spatial + temporal pointer-arithmetic provenance verification (`ProvCheck`), catching cross-object pointer escapes like `a + (b - a)`. | ~20–25× on pointer-heavy churn | Auditing raw pointer arithmetic & unsafe FFI boundaries |
-| `--memory=off` | Zero checks, zero hooks, zero runtime verifier tables emitted. | **0%** | Explicit bare-metal opt-out after verification |
+| `--memory=fast` (default) | Slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double/invalid-free traps, and exit leak summary. Redundant checks are eliminated or loop-hoisted (with 0-trip guards) when provably safe. | ~0.2%-1.6% on compute | Default for development and releases |
+| `--memory=strict` | Everything in `fast`, plus `MemCheck` on heap loads/stores/atomics (with `[min, max)` bypass for external/stack pointers and an MRU cache), `0xDD` poisoning of freed blocks, quarantine UAF traps, and heap buffer overflow traps. | ~15-20x on pointer-heavy churn | Test suites, fuzzing, hunting UAF and heap OOB |
+| `--memory=provenance` | Everything in `strict`, plus `ProvCheck` spatial and temporal provenance checks on pointer arithmetic, catching cross-object escapes like `a + (b - a)`. | ~20-25x on pointer-heavy churn | Auditing raw pointer arithmetic and FFI boundaries |
+| `--memory=off` | No runtime checks, hooks, or verifier tables emitted. | 0% | Explicit opt-out after verification |
 
-### Example Debugging Workflow
-
-Suppose a complex pointer-heavy program misbehaves under `--memory=fast`:
+Debugging workflow when a pointer-heavy program misbehaves:
 
 ```bash
-# Step 1: Catch heap UAF and heap buffer overflows immediately
+# Catch heap UAF and heap buffer overflows
 ./build/ficshc -O2 --memory=strict my_app.fs -o my_app_strict
 ./my_app_strict
 
-# Step 2: Catch cross-object pointer-arithmetic escapes
+# Catch cross-object pointer-arithmetic escapes
 ./build/ficshc -O2 --memory=provenance my_app.fs -o my_app_prov
 ./my_app_prov
 ```
 
-When a trap fires, stderr reports the exact bug class (for example: `slice index out of bounds`, `double-free detected`, `strict use-after-free detected`, or `provenance out-of-bounds pointer escape`) and exits with code `134`.
+Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, or `provenance out-of-bounds pointer escape`).
 
----
+## 4. Optimization Levels, CPU Profiles, and Flags
 
-## 4. Optimization Levels, CPU Profiles & `--fast-math`
+### Optimization Levels
 
-### Optimization Levels (`-O*`)
+- `-O0`: No IR optimization passes, no register allocation. Fastest compiles and direct stack-slot layout for `gdb`.
+- `-O1`: `mem2reg`, constant folding, copy propagation, DCE, CSE, local check elimination, linear-scan register allocation.
+- `-O2` (default): Adds cost-aware inlining, SIB folding, branchless if-conversion (`Select`), loop inversion, guarded LICM and invariant check hoisting, exact 64-bit constant division lowering, auto-vectorization (SSE2, AVX2, or NEON with runtime alias guards), bounded 2x loop unrolling, loop-weighted RA with coalescing, loop alignment, and cold out-of-line trap stubs.
+- `-O3`: Wider inlining budget and bounded 4x loop unrolling.
+- `-Os`: Keeps `-O1` plus LICM, small-callee inlining, and SIB folding; skips unrolling, auto-vectorization, and loop padding.
+- `-Oz`: Minimal size-preserving passes (`@inline(always)` only), 1-byte function packing, and stripped symbol tables (Android retains section headers for Bionic).
 
-| Flag | When to Use |
-|---|---|
-| `-O0` | Fastest compile time (~270K LOC/s), direct unoptimized codegen for step-by-step `gdb` debugging. |
-| `-O1` | Fast baseline optimization (`mem2reg`, constant folding, CSE, DCE, copy-prop, linear-scan RA). |
-| `-O2` *(default)* | Production balance: adds cost-aware inlining, SIB folding, loop inversion, guarded LICM & check hoisting, exact 64-bit constant division lowering, lightweight auto-vectorization (SSE2 or AVX2 with runtime alias guards), bounded `2×` unrolling, 32-byte loop alignment, and cold trap stubs. |
-| `-O3` | Maximum throughput: widens inlining budget and bounded `4×` loop unrolling (including unrolled vectorized loops). |
-| `-Os` | Size-conscious optimization (keeps LICM/inlining/SIB, disables code-expanding unrolling/autovec/loop padding). |
-| `-Oz` | Minimum executable size: minimal size-preserving passes, 1-byte function packing, and stripped `.symtab`/COFF symbols. |
+### CPU Profiles (`--cpu=*`)
 
-### CPU Target Profiles (`--cpu=*`)
+- `--cpu=baseline` (default): x86-64 SSE/SSE2/SSE3 (2008+ CPUs) or strict ARMv8.0-A + NEON (LL/SC atomics, Cortex-A53 errata safe, `x18` reserved).
+- `--cpu=x86-64-v2`: adds SSSE3, SSE4.1 (`pmulld`), SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF.
+- `--cpu=x86-64-v3`: adds AVX, AVX2 (`f32x8`, `i32x8`), FMA3, BMI1/2, LZCNT, MOVBE, F16C.
+- `--cpu=lse` (alias `armv8.1-a`): adds ARMv8.1-A LSE atomic instructions on AArch64.
+- `--cpu=apple-m1`: enables ARMv8.1-A LSE and uses `isb` for `asm { "pause" }`.
+- `--cpu=native`: detects host CPU features at compile time.
 
-| Flag | ISA Guarantee | Notes |
-|---|---|---|
-| `--cpu=baseline` *(default)* | x86-64 + SSE + SSE2 + SSE3 only | Guaranteed to run on 2008+ Intel/AMD 64-bit CPUs. Auto-vectorizes using SSE2. |
-| `--cpu=x86-64-v2` | + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B | Enables `popcnt` inline asm and `pmulld`. |
-| `--cpu=x86-64-v3` | + AVX, AVX2, FMA3, BMI1/2, LZCNT, MOVBE, F16C | Enables 256-bit `f32x8`/`i32x8`, `f32x8.fma`, AVX2 auto-vectorization, `lzcnt`/`tzcnt`. |
-| `--cpu=native` | Queries host `CPUID` + OS `XGETBV(0)` | Uses the highest profile supported by the build machine. |
+Other codegen flags:
+- `--fast-math`: opts in to relaxed floating-point rewrites such as FMA contraction (strict IEEE-754 is the default).
+- `--single-threaded`: sets `@cfg(threading == "single")` and compiles out allocator and runtime-verifier locks. Do not spawn threads or call `mem_enable_mt()` in binaries built with this flag.
+- `--shared`, `--soname <name>`, `--install-name <path>`, `--sign-id <id>`: emit `.so` / `.dylib` libraries exporting `@export` functions and customize ELF SONAME, Mach-O install name, or Mach-O ad-hoc signature identifier.
 
-- **Strict IEEE-754 by default:** `ficshc` never fuses `a * b + c` into FMA or reassociates floating-point math unless you pass `--fast-math` (and target a profile with FMA).
-- **Single-threaded executables:** Pass `--single-threaded` to compile out all allocator and runtime-verifier locks (`@cfg(threading == "single")`). Do not spawn threads or call `mem_enable_mt()` in binaries built with `--single-threaded`.
+## 5. Compiler Introspection and Binary Inspection
 
----
-
-## 5. Compiler Introspection & Debugging
-
-### Optimization & Timing Reports
+### Optimization Reports and Pass Timings
 
 ```bash
 ./build/ficshc -O2 --opt-report --time-passes my_app.fs -o my_app
 ```
 
-`--opt-report` prints exact counts of pre/post-optimization IR instructions, `mem2reg` promotions, inlined calls, LICM hoists, auto-vectorized loops, eliminated/hoisted `NullTrap` and `BoundsTrap` checks, register assignments vs. spills, and emitted `.text` bytes.
+`--opt-report` prints pre/post-optimization IR instruction counts, `mem2reg` promotions, inlined calls, LICM hoists, auto-vectorized and unrolled loops, eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, register assignments/spills, and `.text` size.
 
-### IR & Machine Code Dumps
+### IR and Machine-Code Dumps
 
-- `--dump-ir` (or `--dump-ir=pre`, `--dump-ir=post`, `--dump-ir=all`) dumps FicshScript's architecture-independent SSA-style IR to stderr.
-- `--dump-asm` prints per-function emitted machine-code sizes and bytes.
+- `--dump-ir` (same as `--dump-ir=post`), `--dump-ir=pre`, `--dump-ir=all`: prints SSA-style IR to stderr.
+- `--dump-asm`: prints per-function emitted machine-code sizes and hex bytes to stderr.
 
-### Native Debug Symbols (`objdump` / `gdb`)
+### Standard System Tools
 
-Linux ELF64 executables emitted by `ficshc` (except `-Oz`) include a full native `.symtab` / `.strtab` symbol table, so standard system tools work out of the box:
+Linux ELF64 outputs (except `-Oz`) include `.symtab` and `.strtab`; PE32+ outputs include COFF symbols; Mach-O outputs include ad-hoc SHA-256 signatures and export tries:
 
 ```bash
+# Linux ELF64
 objdump -t my_app | grep main
 objdump -d my_app | awk '/<main>:/,/^$/'
+readelf -dW libmy.so
 gdb ./my_app
+
+# AArch64 / macOS cross-checks
+llvm-objdump -d app_arm64
+codesign --verify --strict --verbose=2 app_mac
 ```

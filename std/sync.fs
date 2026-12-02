@@ -7,11 +7,10 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/sync.fs — Atomics, Native OS Threads & Synchronization Primitives
-// Cross-platform Linux x86-64 (pthread + direct kernel futex) & Win64
-// (kernel32 CreateThread + zero-init SRWLOCK / CONDITION_VARIABLE)
-// =============================================================================
+// Atomics, OS threads, and synchronization primitives.
+// Supports Linux/Android (pthreads + futex), macOS 14.4+ (libSystem
+// pthreads + os_sync_wait_on_address), and Windows (CreateThread + SRWLOCK /
+// CONDITION_VARIABLE).
 
 import std.mem
 
@@ -35,9 +34,7 @@ fn sync_sfence() { asm { "sfence" } }
 @inline(always)
 fn sync_pause()  { asm { "pause" } }
 
-// =============================================================================
 // 1. Zero-Cost Typed Atomic Wrappers (default seq_cst + explicit orderings)
-// =============================================================================
 struct AtomicBool { val: bool }
 struct AtomicI32  { val: i32 }
 struct AtomicU32  { val: u32 }
@@ -129,9 +126,7 @@ struct AtomicPtr[T] { val: *T }
 @inline(always) fn aptr_xchg[T](a: *AtomicPtr[T], v: *T) -> *T { return atomic_xchg(&a.val, v) }
 @inline(always) fn aptr_cas[T](a: *AtomicPtr[T], exp: **T, des: *T) -> bool { return atomic_cas(&a.val, exp, des) }
 
-// =============================================================================
 // 2. Platform Externs & Kernel Futex Helpers
-// =============================================================================
 @cfg(os == "linux")
 extern "libc.so.6" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
 
@@ -150,7 +145,7 @@ extern "libc.so" fn pthread_join(tid: u64, retval: **void) -> i32
 @cfg(os == "android")
 extern "libc.so" fn pthread_detach(tid: u64) -> i32
 
-// macOS 14.4+ public libSystem.B.dylib pthreads & os_sync_wait_on_address (100% App Store safe!)
+// macOS 14.4+ public libSystem.B.dylib pthreads & os_sync_wait_on_address (100% App Store safe)
 @cfg(os == "macos")
 extern "libSystem.B.dylib" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
 
@@ -272,9 +267,7 @@ fn sync_futex_wake(addr: *u32, count: i64) -> i64 {
     }
 }
 
-// =============================================================================
 // 3. Native OS Threads & Hardware Queries
-// =============================================================================
 struct Thread {
     handle: u64,
     valid: bool,
@@ -408,9 +401,7 @@ fn cpu_count() -> i64 {
     }
 }
 
-// =============================================================================
 // 4. Foundational Zero-Init Synchronization Primitives
-// =============================================================================
 
 // --- SpinLock (TTAS with PAUSE hint; zero-initialized) ---
 struct SpinLock {
@@ -805,10 +796,8 @@ fn once_run(o: *Once, f: fn()) {
     }
 }
 
-// =============================================================================
 // 5. Higher-Level Concurrency: Bounded Channel[T], ThreadPool & parallel_for
 // Zero per-message / per-task heap allocations; zero hidden worker threads.
-// =============================================================================
 
 // --- Bounded Generic MPMC Channel[T] ---
 struct Channel[T] {

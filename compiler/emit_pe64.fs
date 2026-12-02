@@ -5,18 +5,13 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native Windows x86-64 PE32+ (.exe) Emitter
-// =============================================================================
-// Cross-compiles standalone Windows x86-64 executables directly from Linux
-// with ZERO MinGW, ZERO MSVC, ZERO Wine, and ZERO external linkers!
+// Native Windows x86-64 PE32+ (.exe) emitter.
 //
 // Sections emitted:
 //   .text  (RX) : Machine code (Win64 ABI + __chkstk)
 //   .rdata (R)  : String literals & read-only constants
 //   .data  (RW) : Initialized globals + zero-initialized BSS (VirtualSize)
 //   .idata (RW) : Import Directory Table, ILTs, Hint/Name table, and IAT
-// =============================================================================
 
 const PE_IMAGE_BASE = 0x0000000140000000
 const PE_SECT_ALIGN = 0x1000
@@ -41,7 +36,7 @@ fn pe_write_sec_hdr(out: *Buf, name8: *u8, vsz: i64, rva: i64, rawsz: i64, rawpt
 }
 
 fn emit_pe64(out_path: *u8) {
-    let hdr_raw_sz: i64 = PE_FILE_ALIGN // 0x200 (fits DOS+PE+COFF+Opt240+4*40 = 488 bytes!)
+    let hdr_raw_sz: i64 = PE_FILE_ALIGN // 0x200 (fits DOS+PE+COFF+Opt240+4*40 = 488 bytes)
 
     // --- Section RVAs and Raw Sizes ---
     let text_rva = PE_SECT_ALIGN // 0x1000
@@ -142,7 +137,7 @@ fn emit_pe64(out_path: *u8) {
         ei += 1
     }
 
-    // Fill Import Directory Table, IAT, and ILT entries!
+    // Fill Import Directory Table, IAT, and ILT entries
     li = 0
     while li < num_libs {
         let dir_off = li * 20

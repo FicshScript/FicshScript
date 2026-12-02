@@ -5,12 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Pure FIPS 180-4 SHA-256 Implementation
-// =============================================================================
+// FicshScript Compiler (ficshc) - Pure FIPS 180-4 SHA-256 Implementation
 // Zero external dependencies! Powers deterministic Mach-O LC_UUID and
 // ad-hoc LC_CODE_SIGNATURE 4KB page hashing for macOS (x86-64 & Apple Silicon).
-// =============================================================================
 
 const SHA256_K: [64]u32 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

@@ -5,12 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Linux x86-64 Host OS Shim
-// =============================================================================
-// Pure fs1-compatible direct Linux syscall layer for hex-zero bootstrapping
-// and native Linux self-hosting.
-// =============================================================================
+// Linux x86-64 host OS shim (direct syscalls).
 
 fn host_default_os() -> i64 {
     return OS_LINUX

@@ -5,11 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Frontend Part 1:
+// FicshScript Compiler (ficshc) - Frontend Part 1:
 //   Imports & Module Namespaces, @cfg, Attributes (@alloc/@free/@consume),
 //   Parametric Generics Monomorphizer, Types, Global Aggregate Initializers
-// =============================================================================
 
 struct LoadedFile {
     path_hash: u64,
@@ -81,7 +79,7 @@ struct AttrState {
     abi: i64,
     link_name: *u8,
     no_bounds: i64,
-    cfg_ok: i64,           // 1 if @cfg matched (or no @cfg), 0 if skipped!
+    cfg_ok: i64,           // 1 if @cfg matched (or no @cfg), 0 if skipped
     alloc_role: i64,       // AllocRole
     alloc_arg: i64,
     is_exported: i64,      // 1 if @export
@@ -117,7 +115,7 @@ fn attr_reset() {
 }
 
 // Compute canonical full-path module hash (normalizes '\' -> '/', strips leading "./" and trailing ".fs")
-// Ensures "a/util.fs" and "b/util.fs" have distinct module identities!
+// Ensures "a/util.fs" and "b/util.fs" have distinct module identities
 fn mod_hash_from_file(path: *u8) -> u64 {
     if path == null { return 0 as u64 }
     let len = cstr_len(path)
@@ -176,7 +174,7 @@ fn mod_alias_find(alias_h: u64) -> u64 {
     return 0 as u64
 }
 
-// O(1) Qualified symbol lookups (probe same open-addressing hash tables!)
+// O(1) Qualified symbol lookups (probe same open-addressing hash tables)
 fn func_find_mod(mh: u64, nh: u64) -> i64 {
     var slot = (nh as i64) & HT_FUNC_MASK
     while true {
@@ -317,7 +315,7 @@ fn load_and_lex_file(path: *u8) {
     let start_tok = g_tok_cnt
     lex_source(src, flen, path)
 
-    // Scan newly lexed tokens (and any transitively imported tokens appended to g_toks!)
+    // Scan newly lexed tokens (and any transitively imported tokens appended to g_toks)
     var i = start_tok
     while i < g_tok_cnt {
         if g_toks[i].kind == TokKind.KwImport {
@@ -657,9 +655,7 @@ fn skip_top_decl() {
     }
 }
 
-// =============================================================================
 // Parametric Generics Template Registry & Monomorphizer
-// =============================================================================
 fn gen_tmpl_find(kind: i64, nh: u64) -> i64 {
     var i: i64 = 0
     while i < g_gen_tmpl_cnt {

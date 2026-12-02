@@ -7,9 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/collections.fs — Generic Vec[T], RingBuf[T], and MapI64[V]
-// =============================================================================
+// std/collections.fs - Generic Vec[T], RingBuf[T], and MapI64[V]
 
 import std.mem
 

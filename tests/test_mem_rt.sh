@@ -6,10 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# =============================================================================
-# tests/test_mem_rt.sh — Tiered Runtime Memory Verification Regression Suite
-# Exercises all 4 modes: fast (default), strict, provenance, and off
-# =============================================================================
+# Tiered runtime memory verification regression suite (fast, strict, provenance, off).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="$ROOT/build/ficshc"
@@ -54,7 +51,7 @@ expect_pass() {
     fi
 }
 
-# --memory=fast (default!)
+# --memory=fast (default)
 expect_trap "fast_slice_oob" "--memory=fast" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
@@ -179,7 +176,7 @@ fn main() -> i64 {
     return 1
 }'
 
-# 0-trip loop null safety (hoisted NullTrap MUST NOT false-trap on 0 trips, MUST trap on 1 trip!)
+# 0-trip loop null safety (hoisted NullTrap must not false-trap on 0 trips, must trap on 1 trip)
 expect_pass "fast_0trip_loop_null_safe" "--memory=fast" '
 @inline(never)
 fn sum_p(p: *i64, n: i64) -> i64 {
@@ -202,7 +199,7 @@ fn sum_p(p: *i64, n: i64) -> i64 {
 fn main() -> i64 { return sum_p(null as *i64, 1) }
 '
 
-# Optimization level independence: -Oz --memory=fast MUST still catch slice OOB!
+# Optimization level independence: -Oz --memory=fast must still catch slice OOB
 expect_trap "oz_keeps_fast_bounds_trap" "-Oz --memory=fast" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
@@ -228,6 +225,7 @@ fn main() -> i64 {
     let sl = a[0..hi]
     return sl.len
 }'
+
 
 rm -rf "$TMP"
 echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"

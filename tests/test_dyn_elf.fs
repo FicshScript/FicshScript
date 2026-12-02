@@ -5,10 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Dynamic Linux ELF64 FFI Test (ZERO external linker / ld!)
-// Directly imports libc.so.6 and libm.so.6 via R_X86_64_GLOB_DAT + DT_BIND_NOW
-// =============================================================================
+// Dynamic Linux ELF64 FFI test (libc.so.6 and libm.so.6 via R_X86_64_GLOB_DAT).
 
 @abi("c")
 extern "libc.so.6" fn puts(s: *const u8) -> i32
@@ -41,7 +38,7 @@ fn main() -> i64 {
     puts(buf)
     free(buf)
 
-    // Test libm sin(x)^2 + cos(x)^2 == 1.0 (verifying System V XMM0 float ABI!)
+    // Test libm sin(x)^2 + cos(x)^2 == 1.0 (verifying System V XMM0 float ABI)
     let x: f64 = 1.2345
     let s = sin(x)
     let c = cos(x)
@@ -51,6 +48,6 @@ fn main() -> i64 {
         return 2
     }
 
-    puts("ALL DYNAMIC ELF64 FFI TESTS (libc.so.6 + libm.so.6) PASSED!")
+    puts("ok: dynamic ELF64 FFI tests (libc.so.6 + libm.so.6) passed")
     return 0
 }

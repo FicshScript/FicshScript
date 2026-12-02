@@ -7,9 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/math.fs — Zero-Dependency General-Purpose Math, Trig, SIMD & PRNG
-// =============================================================================
+// std/math.fs - Zero-Dependency General-Purpose Math, Trig, SIMD & PRNG
 
 const MATH_PI: f64     = 3.141592653589793
 const MATH_TAU: f64    = 6.283185307179586

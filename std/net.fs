@@ -7,10 +7,8 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/net.fs — Cross-Platform TCP/UDP Sockets
+// std/net.fs - Cross-Platform TCP/UDP Sockets
 // Linux (syscalls), Android (libc.so for netd/VPN hooks), macOS (libSystem), Win64
-// =============================================================================
 
 import std.os
 

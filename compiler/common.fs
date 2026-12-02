@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Core Runtime, Buffers, Arena & Diagnostics
-// =============================================================================
+// FicshScript Compiler (ficshc) - Core Runtime, Buffers, Arena & Diagnostics
 // Compiler Versioning Schema: YY.MAJOR.MINOR.PATCH
 //   YY    : 2-digit year (e.g. 26 = 2026)
 //   MAJOR : Major version indicator
@@ -15,7 +13,6 @@
 //   PATCH : Fixes / small changes
 // Release 26.1.0.0 is the final release built via the from-scratch hex-zero
 // bootstrap chain; subsequent releases compile from the previous release.
-// =============================================================================
 
 const FICSHC_VER_YEAR  = 26
 const FICSHC_VER_MAJOR = 1

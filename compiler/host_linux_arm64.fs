@@ -5,12 +5,9 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Linux AArch64 Host OS Shim
-// =============================================================================
+// FicshScript Compiler (ficshc) - Linux AArch64 Host OS Shim
 // Zero-libc direct generic Linux AArch64 syscall layer for native ARM64 Linux
 // self-hosting (4K / 16K / 64K kernels).
-// =============================================================================
 
 fn host_default_os() -> i64 {
     return OS_LINUX

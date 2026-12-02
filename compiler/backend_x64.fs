@@ -5,13 +5,10 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Dual-ABI x86-64 Backend & Linear-Scan RegAlloc
-// =============================================================================
+// FicshScript Compiler (ficshc) - Dual-ABI x86-64 Backend & Linear-Scan RegAlloc
 // Supports BOTH:
 //   - System V AMD64 ABI (Linux x86-64)
 //   - Microsoft x64 ABI  (Windows x86-64, with 32B shadow space + __chkstk)
-// =============================================================================
 
 fn effective_abi(abi: i64) -> i64 {
     if abi == AbiKind.SysV  { return AbiKind.SysV }
@@ -81,7 +78,7 @@ fn ra_allocate_fn(fi: i64) {
 
     // XMM/YMM pools
     if is_win {
-        desc.callee_fp_saves_v128 = 1 // Win64 saves low 128b of XMM6..15 (never 256b YMM!)
+        desc.callee_fp_saves_v128 = 1 // Win64 saves low 128b of XMM6..15 (never 256b YMM)
         desc.callee_fp_saves_v256 = 0
         var xr: i64 = 6
         while xr <= 15 {
@@ -222,7 +219,7 @@ fn store_xmm_from(v: i64, src_xmm: i64) {
     }
 }
 
-// Emit typed load from [addr_reg + disp] directly into dst vreg's register!
+// Emit typed load from [addr_reg + disp] directly into dst vreg's register
 fn emit_typed_load(dst_v: i64, addr_reg: i64, disp: i64, tid: i64) {
     let k = g_types[tid].kind
     if k == TypeKind.F32 || k == TypeKind.F64 || type_is_simd(tid) {
@@ -284,7 +281,7 @@ fn emit_typed_store(addr_reg: i64, disp: i64, val_v: i64, tid: i64) {
     }
 }
 
-// Emit SIB indexed typed load from [base + idx*scale + disp] directly into dst_v!
+// Emit SIB indexed typed load from [base + idx*scale + disp] directly into dst_v
 fn emit_typed_load_sib(dst_v: i64, base_r: i64, idx_r: i64, scale: i64, disp: i64, tid: i64) {
     let k = g_types[tid].kind
     if k == TypeKind.F32 || k == TypeKind.F64 || type_is_simd(tid) {
@@ -345,7 +342,7 @@ fn emit_typed_store_sib(base_r: i64, idx_r: i64, scale: i64, disp: i64, val_v: i
 }
 
 // --- Low-Level ABI Aggregate Copy & Partial-Qword Helpers ---
-// Copy `sz` bytes from [R11] to [R10]. Clobbers ONLY RAX (plus R10/R11 if sz > 64); preserves all ABI param regs!
+// Copy `sz` bytes from [R11] to [R10]. Clobbers ONLY RAX (plus R10/R11 if sz > 64); preserves all ABI param regs
 fn emit_memcpy_r10_r11(sz: i64) {
     if sz <= 0 { return }
     if sz <= 64 {
@@ -443,11 +440,11 @@ fn emit_store_le_bytes(base: i64, off: i64, src_gpr: i64, rem: i64) {
     }
 }
 
-// Emit a complete function call (SysV or Win64, incl. by-value aggregates!) or Linux syscall
+// Emit a complete function call (SysV or Win64, incl. by-value aggregates) or Linux syscall
 fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64) {
     let op = call_inst.op
 
-    // Fast direct-register call path: skips [rsp + g_call_stage_off] round-trips for plain scalar calls!
+    // Fast direct-register call path: skips [rsp + g_call_stage_off] round-trips for plain scalar calls
     if (op == IROp.Call || op == IROp.CallExtern) && !type_is_aggregate(call_inst.tid) && call_inst.sret < 0 {
         var abi_h: i64 = AbiKind.Default
         var is_var: i64 = 0
@@ -469,7 +466,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
             while fi < acnt {
                 if type_is_aggregate(arg_t[fi]) || type_is_xmm(arg_t[fi]) { can_direct = false; break }
                 let sr = g_ra_reg[arg_v[fi]]
-                // Check if source reg collides with an earlier target ABI reg we already overwrote!
+                // Check if source reg collides with an earlier target ABI reg we already overwrote
                 var fj: i64 = 0
                 while fj < fi {
                     if sr >= 0 && sr == dregs[fj] { can_direct = false; break }
@@ -599,7 +596,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                     }
                 } else if type_is_xmm(at) {
                     enc_load_v128(slot, REG_RSP, soff)
-                    // Also mirror into GPR for variadic C functions (Win64 ABI rule!)
+                    // Also mirror into GPR for variadic C functions (Win64 ABI rule)
                     enc_load64(wregs[slot], REG_RSP, soff)
                 } else {
                     enc_load64(wregs[slot], REG_RSP, soff)
@@ -620,7 +617,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
         sregs[4] = REG_R8
         sregs[5] = REG_R9
 
-        // Pass A: copy stack-passed arguments FIRST (before loading register args!)
+        // Pass A: copy stack-passed arguments FIRST (before loading register args)
         var ic: i64 = 0
         if use_sret { ic = 1 }
         var fc: i64 = 0
@@ -746,7 +743,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
         if use_sret {
             enc_load64(REG_RDI, REG_RSP, sret_stage_off)
         }
-        // System V ABI: AL = number of XMM args (for variadic C functions like printf!)
+        // System V ABI: AL = number of XMM args (for variadic C functions like printf)
         enc_mov_ri64(REG_RAX, fc)
     }
 
@@ -760,7 +757,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
         let p = enc_call_rel32()
         add_reloc(RelocKind.FnCall, p, call_inst.imm)
     } else if op == IROp.CallExtern {
-        // Unified call [rip + disp32] for BOTH Linux ELF64 .got AND Windows PE32+ IAT!
+        // Unified call [rip + disp32] for BOTH Linux ELF64 .got AND Windows PE32+ IAT
         let p = enc_call_rip_ind()
         add_reloc(RelocKind.ImportSlot, p, g_ext_fns[call_inst.imm].got_slot_idx)
     } else {
@@ -816,7 +813,7 @@ fn codegen_fn(fi: i64) {
     ra_allocate_fn(fi)
     g_cold_cnt = 0
 
-    // 16-byte align function entry (omit padding at -Oz for minimal binary size!)
+    // 16-byte align function entry (omit padding at -Oz for minimal binary size)
     if g_opt_size < 2 {
         buf_align(&g_code, 16)
     }
@@ -838,7 +835,7 @@ fn codegen_fn(fi: i64) {
         r += 1
     }
 
-    // Allocate stack frame (with Win64 __chkstk probe when > 4096 bytes!)
+    // Allocate stack frame (with Win64 __chkstk probe when > 4096 bytes)
     if g_frame_stack_bytes > 0 {
         if is_win && g_frame_stack_bytes > 4096 {
             // Inline Win64 stack page probing loop (touches every 4096B guard page)
@@ -874,7 +871,7 @@ fn codegen_fn(fi: i64) {
         r += 1
     }
 
-    // --- Copy Incoming Parameters (incl. hidden sret & by-value aggregates!) ---
+    // --- Copy Incoming Parameters (incl. hidden sret & by-value aggregates) ---
     let sstart = g_funcs[fi].slot_start
     let pcnt   = g_funcs[fi].param_cnt
     let fn_use_sret = agg_uses_sret(g_funcs[fi].ret_tid, is_win)
@@ -1061,7 +1058,7 @@ fn codegen_fn(fi: i64) {
         if op == IROp.Label {
             if g_opt_level >= 2 && g_opt_size == 0 && inst.dst >= 0 && inst.dst < g_funcs[fi].label_count {
                 if g_lbl_is_loop[inst.dst] != 0 {
-                    // Align loop headers to 32 bytes with multi-byte baseline NOPs (Zen4/Intel µop-cache fetch!)
+                    // Align loop headers to 32 bytes with multi-byte baseline NOPs (Zen4/Intel µop-cache fetch)
                     let rem = g_code.len & 31
                     if rem != 0 {
                         enc_nop_pad(32 - rem)
@@ -1189,7 +1186,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Memcpy {
-            // Save RDI/RSI (callee-saved on Win64!) around rep movsb
+            // Save RDI/RSI (callee-saved on Win64) around rep movsb
             enc_push(REG_RDI)
             enc_push(REG_RSI)
             load_gpr_into(inst.a, REG_RAX)
@@ -1214,7 +1211,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Integer Binary (Immediate-Folded + In-Place 2-Address Coalesced!) ---
+        // --- Integer Binary (Immediate-Folded + In-Place 2-Address Coalesced) ---
         if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
             let dr = g_ra_reg[inst.dst]
             let ar = g_ra_reg[inst.a]
@@ -1391,12 +1388,12 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Integer Compare (Immediate-Folded + Compare-and-Branch / Select-cmovcc Fused!) ---
+        // --- Integer Compare (Immediate-Folded + Compare-and-Branch / Select-cmovcc Fused) ---
         if op >= IROp.Eq && op <= IROp.UGe {
             let ar = load_gpr(inst.a, REG_RAX)
             if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
                 if g_ra_cval[inst.b] == 0 {
-                    enc_alu_rr(0x85, ar, ar) // test ar, ar (3B, identical flags to cmp $0, ar!)
+                    enc_alu_rr(0x85, ar, ar) // test ar, ar (3B, identical flags to cmp $0, ar)
                 } else {
                     enc_alu_ri(7, ar, g_ra_cval[inst.b]) // cmp ar, imm32
                 }
@@ -1421,7 +1418,7 @@ fn codegen_fn(fi: i64) {
                 while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
                 let nxt = &g_ir[start + j]
                 if nxt.op == IROp.Select {
-                    // Fused Cmp + Select -> branchless cmovcc! (mov/load preserve EFLAGS!)
+                    // Fused Cmp + Select -> branchless cmovcc! (mov/load preserve EFLAGS)
                     let tb = load_gpr(nxt.b, REG_RAX)
                     let fb = load_gpr(nxt.aux, REG_RCX)
                     let dr = g_ra_reg[nxt.dst]
@@ -1459,7 +1456,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Scalar Float (f32 / f64 via SSE2, In-Place 2-Address Coalesced!) ---
+        // --- Scalar Float (f32 / f64 via SSE2, In-Place 2-Address Coalesced) ---
         if op >= IROp.FAdd && op <= IROp.FSqrt {
             var fp: i64 = 0xF2 // sd
             if inst.tid == TID_F32 { fp = 0xF3 } // ss
@@ -1564,11 +1561,11 @@ fn codegen_fn(fi: i64) {
                 enc_unpcklpd(out_x, out_x)
             } else if inst.tid == TID_I64X2 {
                 if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
-                    enc_sse_rr(0x66, 0xEF, out_x, out_x) // pxor out_x, out_x (baseline SSE2!)
+                    enc_sse_rr(0x66, 0xEF, out_x, out_x) // pxor out_x, out_x (baseline SSE2)
                 } else {
                     let ar = load_gpr(inst.a, REG_RAX)
                     enc_movq_xmm_gpr(out_x, ar)
-                    enc_sse_rr(0x66, 0x6C, out_x, out_x) // punpcklqdq out_x, out_x (baseline SSE2!)
+                    enc_sse_rr(0x66, 0x6C, out_x, out_x) // punpcklqdq out_x, out_x (baseline SSE2)
                 }
             } else if inst.tid == TID_I32X4 || inst.tid == TID_U32X4 {
                 let ar = load_gpr(inst.a, REG_RAX)
@@ -1587,7 +1584,7 @@ fn codegen_fn(fi: i64) {
         }
         if op >= IROp.VAdd && op <= IROp.VXor {
             let dx = g_ra_reg[inst.dst]
-            // Opt-In 256-bit AVX2 3-address VEX path (f32x8 / i32x8, x86-64-v3 / native AVX2 ONLY!)
+            // Opt-In 256-bit AVX2 3-address VEX path (f32x8 / i32x8, x86-64-v3 / native AVX2 ONLY)
             if type_is_avx2(inst.tid) {
                 var out_y: i64 = 0
                 if dx >= 0 { out_y = dx }
@@ -1624,7 +1621,7 @@ fn codegen_fn(fi: i64) {
                 i += 1
                 continue
             }
-            // Baseline SSE2 fallback for i32x4/u32x4 multiply (no SSE4.1!)
+            // Baseline SSE2 fallback for i32x4/u32x4 multiply (no SSE4.1)
             if op == IROp.VMul && (inst.tid == TID_I32X4 || inst.tid == TID_U32X4) && !cpu_has(CPU_FEAT_SSE4_1) {
                 load_xmm_into(inst.a, 0)
                 load_xmm_into(inst.b, 1)
@@ -1639,7 +1636,7 @@ fn codegen_fn(fi: i64) {
                 i += 1
                 continue
             }
-            // Determine SSE2/SSE4.1 prefix & opcode, then emit in-place 2-address!
+            // Determine SSE2/SSE4.1 prefix & opcode, then emit in-place 2-address
             let ax = g_ra_reg[inst.a]
             let bx = g_ra_reg[inst.b]
             let is_comm = (op == IROp.VAdd || op == IROp.VMul || op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor)
@@ -1674,8 +1671,8 @@ fn codegen_fn(fi: i64) {
                 else if op == IROp.VMul { enc_sse_rr(0x66, 0x59, out_x, rhs_x) }
                 else                    { enc_sse_rr(0x66, 0x5E, out_x, rhs_x) }
             } else if inst.tid == TID_I64X2 {
-                if op == IROp.VAdd      { enc_sse_rr(0x66, 0xD4, out_x, rhs_x) } // paddq (baseline SSE2!)
-                else                    { enc_sse_rr(0x66, 0xFB, out_x, rhs_x) } // psubq (baseline SSE2!)
+                if op == IROp.VAdd      { enc_sse_rr(0x66, 0xD4, out_x, rhs_x) } // paddq (baseline SSE2)
+                else                    { enc_sse_rr(0x66, 0xFB, out_x, rhs_x) } // psubq (baseline SSE2)
             } else if inst.tid == TID_I32X4 || inst.tid == TID_U32X4 {
                 if op == IROp.VAdd      { enc_sse_rr(0x66, 0xFE, out_x, rhs_x) }
                 else if op == IROp.VSub { enc_sse_rr(0x66, 0xFA, out_x, rhs_x) }
@@ -1760,7 +1757,7 @@ fn codegen_fn(fi: i64) {
                 enc_sse_rr(0xF3, 0x58, 0, 1) // addss xmm0, xmm1
                 store_xmm_from(inst.dst, 0)
             } else if inst.tid == TID_I64X2 {
-                enc_pshufd(1, 0, 0x4E)         // xmm1 = [hi64, lo64] (baseline SSE2!)
+                enc_pshufd(1, 0, 0x4E)         // xmm1 = [hi64, lo64] (baseline SSE2)
                 enc_sse_rr(0x66, 0xD4, 0, 1)   // paddq xmm0, xmm1
                 enc_movq_gpr_xmm(REG_RAX, 0)
                 store_gpr_from(inst.dst, REG_RAX)
@@ -1782,7 +1779,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.VFma {
-            // FMA3 (x86-64-v3+): dst = a * b + aux -> direct in-place vfmadd231 / vfmadd213!
+            // FMA3 (x86-64-v3+): dst = a * b + aux -> direct in-place vfmadd231 / vfmadd213
             let dr = g_ra_reg[inst.dst]
             let ar = g_ra_reg[inst.a]
             let br = g_ra_reg[inst.b]
@@ -1793,13 +1790,13 @@ fn codegen_fn(fi: i64) {
             var fm: i64 = 2
             if dr >= 0 && ar >= 0 && br >= 0 && cr >= 0 {
                 if dr == cr && dr != ar && dr != br {
-                    fma_op = 0xB8 // vfmadd231: dr = ar * br + dr (ZERO moves!)
+                    fma_op = 0xB8 // vfmadd231: dr = ar * br + dr (zero moves)
                     fd = dr; fv = ar; fm = br
                 } else if dr == ar && dr != br && dr != cr {
-                    fma_op = 0xA8 // vfmadd213: dr = dr * br + cr (ZERO moves!)
+                    fma_op = 0xA8 // vfmadd213: dr = dr * br + cr (zero moves)
                     fd = dr; fv = br; fm = cr
                 } else if dr == br && dr != ar && dr != cr {
-                    fma_op = 0xA8 // vfmadd213: dr = dr * ar + cr (ZERO moves!)
+                    fma_op = 0xA8 // vfmadd213: dr = dr * ar + cr (zero moves)
                     fd = dr; fv = ar; fm = cr
                 } else if dr != ar && dr != br && dr != cr {
                     if inst.tid == TID_F32X8 { enc_vmovaps256_rr(dr, ar) }
@@ -1829,7 +1826,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Type Conversions (CAST — direct in-register emission, zero %rax bounce!) ---
+        // --- Type Conversions (CAST - direct in-register emission, zero %rax bounce) ---
         if op == IROp.Cast {
             let src_tid = inst.imm
             let dst_tid = inst.tid
@@ -2011,7 +2008,7 @@ fn codegen_fn(fi: i64) {
                 buf_u8(&g_code, 0x48); buf_u8(&g_code, 0x0F); buf_u8(&g_code, 0xBC); buf_u8(&g_code, 0xC1)
                 store_gpr_from(inst.dst, REG_RAX)
             } else if aop == AsmOp.CpuidEx {
-                // __cpuid(a=leaf, b=subleaf, aux=out_u32_4_ptr) — baseline x86-64
+                // __cpuid(a=leaf, b=subleaf, aux=out_u32_4_ptr) - baseline x86-64
                 load_gpr_into(inst.aux, REG_R11)
                 load_gpr_into(inst.a, REG_RAX)
                 load_gpr_into(inst.b, REG_RCX)
@@ -2037,7 +2034,7 @@ fn codegen_fn(fi: i64) {
 
         // --- Runtime Memory Verification Traps & Checks (fast / strict / provenance) ---
         if op == IROp.BoundsTrap {
-            // Hot path: 2 instructions (cmp + jae cold_stub), 0 cold bytes in hot loop!
+            // Hot path: 2 instructions (cmp + jae cold_stub), 0 cold bytes in hot loop
             let ir_r = load_gpr(inst.a, REG_RAX)
             let lr_r = load_gpr(inst.b, REG_RCX)
             enc_alu_rr(0x39, ir_r, lr_r)      // cmp ir_r, lr_r
@@ -2052,7 +2049,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.NullTrap {
-            // Hot path: 2 instructions (test + jz cold_stub), 0 cold bytes in hot loop!
+            // Hot path: 2 instructions (test + jz cold_stub), 0 cold bytes in hot loop
             let pr = load_gpr(inst.a, REG_RAX)
             enc_alu_rr(0x85, pr, pr)          // test pr, pr
             let j_trap = enc_jcc_rel32(4)     // jz .cold_trap
@@ -2066,7 +2063,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.MemCheck {
-            // Strict heap access check with fast inline [min_addr, max_addr) FFI/stack bypass!
+            // Strict heap access check with fast inline [min_addr, max_addr) FFI/stack bypass
             if g_rt_fn_check_access >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
                 load_gpr_into(inst.a, REG_R11)
                 let p_min = enc_lea_rip(REG_RAX)
@@ -2098,7 +2095,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.ProvCheck {
-            // Spatial+temporal provenance check with fast max_addr == 0 bypass!
+            // Spatial+temporal provenance check with fast max_addr == 0 bypass
             if g_rt_fn_check_prov >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
                 load_gpr_into(inst.a, REG_R10)
                 load_gpr_into(inst.b, REG_R11)
@@ -2191,7 +2188,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Architecture-Independent Atomic Operations (2008+ Baseline x86-64 TSO Lowering!) ---
+        // --- Architecture-Independent Atomic Operations (2008+ Baseline x86-64 TSO Lowering) ---
         if op == IROp.AtomicFence {
             // On x86-64 TSO: acquire/release/acq_rel are compiler barriers (0 bytes); seq_cst -> mfence
             if inst.imm == ATOMIC_SEQ_CST {
@@ -2201,7 +2198,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.AtomicLoad {
-            // On x86-64 TSO: aligned 8/16/32/64-bit loads satisfy relaxed, acquire, and seq_cst!
+            // On x86-64 TSO: aligned 8/16/32/64-bit loads satisfy relaxed, acquire, and seq_cst
             let pr = load_gpr(inst.a, REG_R11)
             emit_typed_load(inst.dst, pr, 0, inst.tid)
             i += 1
@@ -2211,11 +2208,11 @@ fn codegen_fn(fi: i64) {
             let pr = load_gpr(inst.a, REG_R11)
             let sz = type_sizeof(inst.tid)
             if inst.imm == ATOMIC_SEQ_CST {
-                // seq_cst store -> xchg [ptr], rax (implicit LOCK; faster & smaller than mov + mfence!)
+                // seq_cst store -> xchg [ptr], rax (implicit LOCK; faster & smaller than mov + mfence)
                 load_gpr_into(inst.b, REG_RAX)
                 enc_xchg_mr(sz, pr, REG_RAX)
             } else {
-                // relaxed / release store -> plain aligned mov on x86-64 TSO!
+                // relaxed / release store -> plain aligned mov on x86-64 TSO
                 emit_typed_store(pr, 0, inst.b, inst.tid)
             }
             i += 1
@@ -2237,7 +2234,7 @@ fn codegen_fn(fi: i64) {
                 if op == IROp.AtomicFetchSub { enc_neg(REG_RAX) }
                 enc_lock_xadd_mr(sz, pr, REG_RAX)
             } else {
-                // AtomicFetchAnd / AtomicFetchOr / AtomicFetchXor via lock cmpxchg CAS loop!
+                // AtomicFetchAnd / AtomicFetchOr / AtomicFetchXor via lock cmpxchg CAS loop
                 load_gpr_into(inst.b, REG_RDX)
                 if sz == 1      { enc_load8_u(REG_RAX, pr, 0) }
                 else if sz == 2 { enc_load16_u(REG_RAX, pr, 0) }
@@ -2296,12 +2293,12 @@ fn codegen_fn(fi: i64) {
         r += 1
     }
 
-    // Clean upper YMM halves on exit if function used AVX2 (unless returning a YMM vector!)
+    // Clean upper YMM halves on exit if function used AVX2 (unless returning a YMM vector)
     if g_fn_uses_avx2 != 0 && !type_is_avx2(g_funcs[fi].ret_tid) {
         enc_vzeroupper()
     }
 
-    // Restore rsp to right below pushed callee GPRs, pop in reverse, pop rbp, ret!
+    // Restore rsp to right below pushed callee GPRs, pop in reverse, pop rbp, ret
     enc_lea_disp(REG_RSP, REG_RBP, -(saved_gpr_cnt * 8))
     r = 15
     while r >= 0 {
@@ -2323,7 +2320,7 @@ fn codegen_fn(fi: i64) {
     while ci < g_cold_cnt {
         let kind = g_cold_kind[ci]
         let line = g_cold_line[ci]
-        // Reuse an identical (kind, line) cold stub already emitted in this function!
+        // Reuse an identical (kind, line) cold stub already emitted in this function
         var stub_off: i64 = -1
         var cj: i64 = 0
         while cj < ci {
@@ -2383,7 +2380,7 @@ fn codegen_program_x64() {
         g_rt_fn_win_init_args = func_find(fnv1a_cstr("__ficsh_crt_win_init_args"))
     }
 
-    // Emit _start at g_code offset 0 (omitted for --shared libraries!)
+    // Emit _start at g_code offset 0 (omitted for --shared libraries)
     if g_emit_shared == 0 {
         if g_target_os == OS_WINDOWS {
             // Windows x64 entry: parse GetCommandLineA when main takes (argc, argv), else pass (0, null)
@@ -2411,7 +2408,7 @@ fn codegen_program_x64() {
             add_reloc(RelocKind.ImportSlot, p_exit, g_ext_fns[g_win_exit_ext_idx].got_slot_idx)
             enc_int3()
         } else if g_target_os == OS_MACOS {
-            // macOS x86-64 LC_MAIN entry: dyld calls _start(argc in rdi, argv in rsi) as a C fn!
+            // macOS x86-64 LC_MAIN entry: dyld calls _start(argc in rdi, argv in rsi) as a C fn
             // RSP is 8 mod 16 on entry -> push rbp aligns stack to 16 bytes for calls.
             enc_push(REG_RBP)
             enc_mov_rr(REG_RBP, REG_RSP)
@@ -2439,7 +2436,7 @@ fn codegen_program_x64() {
                 add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
             }
             enc_mov_rr(REG_RDI, REG_RAX)
-            enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded!)
+            enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded)
             enc_syscall()
         }
     }

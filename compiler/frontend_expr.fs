@@ -5,15 +5,13 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Frontend Part 2: Expressions, Stmts & Lowering
-// =============================================================================
+// FicshScript Compiler (ficshc) - Frontend Part 2: Expressions, Stmts & Lowering
 
 struct ExprVal {
     vreg: i64,      // value vreg, or addr vreg if is_lval != 0 and slot_idx < 0
     tid: i64,       // TypeId
     is_lval: i64,   // 1 if lvalue
-    slot_idx: i64,  // >= 0 if direct scalar local slot (not yet addr-taken!)
+    slot_idx: i64,  // >= 0 if direct scalar local slot (not yet addr-taken)
     is_const: i64,  // 1 if immutable (`let`, rodata `const`, or deref through `*const T`)
 }
 
@@ -93,7 +91,7 @@ fn scope_pop() {
     let dmark = g_scope_defer_mark[g_scope_depth]
     run_defers_down_to(dmark)
     g_defer_cnt = dmark
-    // Hide popped names while keeping every slot index alive for IR & regalloc!
+    // Hide popped names while keeping every slot index alive for IR & regalloc
     var i = g_scope_slot_mark[g_scope_depth]
     while i < g_cur_slot_cnt {
         g_all_slots[g_cur_slot_base + i].name_hash = 0 as u64
@@ -163,9 +161,7 @@ fn emit_const_i(val: i64, tid: i64) -> i64 {
     return v
 }
 
-// =============================================================================
 // Expression Lowering (Full Precedence)
-// =============================================================================
 fn lower_rval(out: *ExprVal) {
     lower_expr(out)
     expr_to_rval(out)
@@ -579,14 +575,14 @@ fn lower_postfix(out: *ExprVal) {
     lower_primary(out)
     while true {
         let k = tok_kind()
-        // .field (struct, *struct auto-deref, or slice .ptr / .len!)
+        // .field (struct, *struct auto-deref, or slice .ptr / .len)
         if k == TokKind.Dot {
             tok_adv()
             let ft = cur_tok()
             let fhash = fnv1a(ft.ptr, ft.len)
             tok_adv()
 
-            // Slice .ptr and .len!
+            // Slice .ptr and .len
             if type_is_slice(out.tid) {
                 let base = expr_materialize_addr(out)
                 if str_eq_cstr(ft.ptr, ft.len, "ptr") {
@@ -643,7 +639,7 @@ fn lower_postfix(out: *ExprVal) {
             continue
         }
 
-        // [idx] or [start..end] slice!
+        // [idx] or [start..end] slice
         if k == TokKind.LBrack {
             tok_adv()
             // SIMD lane extract: vec[const_lane]
@@ -665,7 +661,7 @@ fn lower_postfix(out: *ExprVal) {
                 continue
             }
 
-            // Compute base pointer, optional slice/array len (for bounds checks!) & element type
+            // Compute base pointer, optional slice/array len (for bounds checks) & element type
             var base_ptr: i64 = 0
             var elem_tid: i64 = TID_U8
             var sl_len_v: i64 = -1
@@ -752,7 +748,7 @@ fn lower_postfix(out: *ExprVal) {
             }
 
             tok_expect(TokKind.RBrack, "expected ']'")
-            // Slice element bounds check when g_mem_mode >= 1!
+            // Slice element bounds check when g_mem_mode >= 1
             if sl_len_v >= 0 && g_mem_mode >= 1 {
                 ir_emit(IROp.BoundsTrap, -1, idx_e.vreg, sl_len_v, idx_line, TID_VOID)
                 g_stat_bounds_emitted += 1
@@ -1105,7 +1101,7 @@ fn lower_direct_call(fi: i64, ei: i64, out: *ExprVal) {
     out.slot_idx = -1
 }
 
-// --- First-Class Polymorphic Atomic Intrinsics (8/16/32/64-bit int/bool & *T pointers!) ---
+// --- First-Class Polymorphic Atomic Intrinsics (8/16/32/64-bit int/bool & *T pointers) ---
 fn atomic_validate_ptr_tid(ptr_tid: i64, allow_ptr_elem: bool) -> i64 {
     if !type_is_ptr(ptr_tid) {
         tok_die("atomic intrinsic requires a pointer argument (*T)")
@@ -1627,7 +1623,7 @@ fn lower_primary(out: *ExprVal) {
                 lower_direct_call(fi, ei, out)
                 return
             }
-            // Fall through: might be a local/global function pointer variable!
+            // Fall through: might be a local/global function pointer variable
         }
 
         // Qualified module access (`mod.fn(...)`, `mod.Struct { ... }`, `mod.Gen[T]`, `mod.Enum.Var`, `mod.CONST`, `mod.global`) OR Enum.Variant
@@ -1645,7 +1641,7 @@ fn lower_primary(out: *ExprVal) {
                 out.tid = TID_I64
                 return
             }
-            // Only treat as module prefix if NOT shadowed by a local or global variable!
+            // Only treat as module prefix if NOT shadowed by a local or global variable
             if fn_find_slot(h) < 0 && global_find_cur(cmh, h) < 0 {
                 let mh = mod_alias_find(h)
                 if mh != 0 {
@@ -1817,7 +1813,7 @@ fn lower_primary(out: *ExprVal) {
             return
         }
 
-        // 4. Function address (function pointer value!)
+        // 4. Function address (function pointer value)
         let fni = func_find_cur(cmh, h)
         if fni >= 0 {
             let ps = g_fnptr_param_cnt
@@ -1842,7 +1838,6 @@ fn lower_primary(out: *ExprVal) {
     tok_die("expected expression")
 }
 
-// =============================================================================
 // Inline ASM Block Lowering
 // Supports:
 //   asm { "rdtsc" : "=a"(out_var) }
@@ -1851,7 +1846,6 @@ fn lower_primary(out: *ExprVal) {
 //   asm { "popcnt" : "=r"(out) : "r"(in_expr) }
 //   asm { "cpuid" : "=a"(out) : "a"(leaf) }
 //   asm { "db" 0x90, 0x90 }
-// =============================================================================
 fn lower_asm_stmt() {
     tok_adv() // 'asm'
     tok_expect(TokKind.LBrace, "expected '{' after asm")
@@ -1976,9 +1970,7 @@ fn lower_asm_stmt() {
     }
 }
 
-// =============================================================================
 // Statement Lowering
-// =============================================================================
 fn lower_block() {
     tok_expect(TokKind.LBrace, "expected '{'")
     scope_push()
@@ -2426,7 +2418,7 @@ fn lower_fn_body(fi: i64) {
 
     lower_block()
 
-    // Ensure trailing Ret (strict CFG reachability check on non-void functions!)
+    // Ensure trailing Ret (strict CFG reachability check on non-void functions)
     if g_ir_cnt == ir_start || g_ir[g_ir_cnt - 1].op != IROp.Ret {
         if g_funcs[fi].ret_tid == TID_VOID {
             ir_emit(IROp.Ret, -1, -1, -1, 0, TID_VOID)
@@ -2526,7 +2518,7 @@ fn lower_program() {
         let nh = fnv1a(nt.ptr, nt.len)
         tok_adv()
 
-        // Skip generic fn templates (lowered when monomorphized below!)
+        // Skip generic fn templates (lowered when monomorphized below)
         if tok_kind() == TokKind.LBrack {
             skip_balanced_brackets()
             skip_balanced_parens()
@@ -2549,7 +2541,7 @@ fn lower_program() {
         lower_fn_body(fi)
     }
 
-    // Drain generic function instantiation queue (supports generics calling generics!)
+    // Drain generic function instantiation queue (supports generics calling generics)
     var progress: bool = true
     while progress {
         progress = false

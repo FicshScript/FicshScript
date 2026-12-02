@@ -5,18 +5,15 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native AArch64 Backend (ARMv8-A)
-// =============================================================================
+// FicshScript Compiler (ficshc) - Native AArch64 Backend (ARMv8-A)
 // Supports:
 //   - AAPCS64     (aarch64-linux, aarch64-android)
 //   - DarwinARM64 (aarch64-macos: variadic-on-stack, packed fixed stack args)
-//   - Hard x18 reservation (NEVER in RA pools, scratch, or emitted code!)
+//   - Hard x18 reservation (NEVER in RA pools, scratch, or emitted code)
 //   - Bottom-anchored positive-offset frames (32KB single-insn scaled access)
 //   - Cortex-A53 errata 843419 & 835769 safe under --cpu=baseline
 //   - ARMv8.0-A LL/SC & --cpu=lse ARMv8.1-A atomics (with narrow CAS sign-ext)
 //   - Full 128-bit NEON SIMD (exact x86-64 f32x4 VHAdd order, v8..v15 scalar only)
-// =============================================================================
 
 fn a64_effective_abi(abi: i64) -> i64 {
     if abi == AbiKind.AAPCS64     { return AbiKind.AAPCS64 }
@@ -96,9 +93,9 @@ fn a64_ra_allocate_fn(fi: i64) {
     desc.is_win = 0
     if a64_uses_sret(g_funcs[fi].ret_tid) { desc.uses_sret = 1 }
     desc.imm_fold_mode = 1        // 12-bit unsigned immediates (0..4095) + shift immediates
-    desc.frame_positive_offs = 1  // Bottom-anchored positive x29-relative offsets (32KB reach!)
+    desc.frame_positive_offs = 1  // Bottom-anchored positive x29-relative offsets (32KB reach)
 
-    // Callee-saved GPRs: x19..x28 (10 registers; x18 strictly EXCLUDED!)
+    // Callee-saved GPRs: x19..x28 (10 registers; x18 strictly EXCLUDED)
     var r: i64 = 19
     while r <= 28 {
         desc.gpr_cs[desc.gpr_cs_cnt] = r
@@ -106,7 +103,7 @@ fn a64_ra_allocate_fn(fi: i64) {
         r += 1
     }
 
-    // Caller-saved GPRs: x9..x15 (7 registers; completely disjoint from x0..x8 params & x16/x17 scratch & x18!)
+    // Caller-saved GPRs: x9..x15 (7 registers; completely disjoint from x0..x8 params & x16/x17 scratch & x18)
     r = 9
     while r <= 15 {
         desc.gpr_tmp[desc.gpr_tmp_cnt] = r
@@ -116,7 +113,7 @@ fn a64_ra_allocate_fn(fi: i64) {
         r += 1
     }
 
-    // Callee-saved FP: v8..v15 (d8..d15 ONLY -> callee_fp_saves_v128 = 0!)
+    // Callee-saved FP: v8..v15 (d8..d15 ONLY -> callee_fp_saves_v128 = 0)
     desc.callee_fp_saves_v128 = 0
     desc.callee_fp_saves_v256 = 0
     r = 8
@@ -126,7 +123,7 @@ fn a64_ra_allocate_fn(fi: i64) {
         r += 1
     }
 
-    // Caller-saved FP/NEON: v16..v31 (16 registers; disjoint from v0..v7 params & v0..v3 scratch!)
+    // Caller-saved FP/NEON: v16..v31 (16 registers; disjoint from v0..v7 params & v0..v3 scratch)
     r = 16
     while r <= 31 {
         desc.fp_tmp[desc.fp_tmp_cnt] = r
@@ -139,7 +136,7 @@ fn a64_ra_allocate_fn(fi: i64) {
     ra_allocate_fn_desc(fi, &desc)
 }
 
-// --- Vreg Load / Store Helpers (Positive x29 Offsets!) ---
+// --- Vreg Load / Store Helpers (Positive x29 Offsets) ---
 fn a64_load_gpr(v: i64, scratch: i64) -> i64 {
     let hr = g_ra_reg[v]
     if hr >= 0 { return hr }
@@ -338,7 +335,7 @@ fn a64_load_le_bytes(dst_reg: i64, base: i64, disp: i64, nbytes: i64) {
     if nbytes == 4 { a64_ldr32(dst_reg, base, disp); return }
     if nbytes == 2 { a64_ldrh(dst_reg, base, disp); return }
     if nbytes == 1 { a64_ldrb(dst_reg, base, disp); return }
-    // General 3/5/6/7-byte little-endian pack (never over-reads past struct end!)
+    // General 3/5/6/7-byte little-endian pack (never over-reads past struct end)
     a64_movz(dst_reg, 0, 0)
     var k = nbytes - 1
     while k >= 0 {
@@ -380,13 +377,13 @@ fn a64_cmp_cc_int(op: i64) -> i64 {
 fn a64_cmp_cc_fp(op: i64) -> i64 {
     if op == IROp.FEq { return A64_CC_EQ }
     if op == IROp.FNe { return A64_CC_NE }
-    if op == IROp.FLt { return A64_CC_MI } // NaN-safe!
-    if op == IROp.FLe { return A64_CC_LS } // NaN-safe!
-    if op == IROp.FGt { return A64_CC_GT } // NaN-safe!
-    return A64_CC_GE                       // FGe, NaN-safe!
+    if op == IROp.FLt { return A64_CC_MI } // NaN-safe
+    if op == IROp.FLe { return A64_CC_LS } // NaN-safe
+    if op == IROp.FGt { return A64_CC_GT } // NaN-safe
+    return A64_CC_GE                       // FGe, NaN-safe
 }
 
-// --- Outgoing Call & Syscall Lowering (AAPCS64 + DarwinARM64!) ---
+// --- Outgoing Call & Syscall Lowering (AAPCS64 + DarwinARM64) ---
 fn a64_emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64) {
     let op = call_inst.op
 
@@ -444,7 +441,7 @@ fn a64_emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: 
     let is_darwin = (a64_effective_abi(abi_hint) == AbiKind.DarwinARM64)
     let use_sret  = a64_uses_sret(call_inst.tid)
 
-    // Pass A: Place stack-passed arguments FIRST (before loading x0..x7 / v0..v7!)
+    // Pass A: Place stack-passed arguments FIRST (before loading x0..x7 / v0..v7)
     var ngrn: i64 = 0
     var nsrn: i64 = 0
     var nsaa: i64 = 0
@@ -615,7 +612,7 @@ fn a64_emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: 
         i += 1
     }
 
-    // Hidden sret pointer goes in x8 (AAPCS64 & DarwinARM64!)
+    // Hidden sret pointer goes in x8 (AAPCS64 & DarwinARM64)
     if use_sret {
         a64_ldr64(A64_X8, A64_SP, sret_stage_off)
     }
@@ -804,9 +801,9 @@ fn a64_codegen_fn(fi: i64) {
                     if is_darwin { nsaa += sz } else { nsaa += align_up(sz, 8) }
                 }
             } else {
-                // >16B non-HFA composite received by pointer; copy into callee's local slot!
+                // >16B non-HFA composite received by pointer; copy into callee's local slot
                 // Save x0..x7 above ngrn? Note: memcpy only clobbers x0..x3, so handle carefully:
-                // Actually copy via x16/x17 loop so x0..x7 remaining params are NEVER clobbered!
+                // Actually copy via x16/x17 loop so x0..x7 remaining params are NEVER clobbered
                 var src_ptr_reg: i64 = A64_S0
                 if ngrn < 8 {
                     a64_mov_rr(A64_S0, ngrn)
@@ -817,7 +814,7 @@ fn a64_codegen_fn(fi: i64) {
                     a64_ldr64(A64_S0, A64_FP, caller_sp_off + nsaa)
                     nsaa += 8
                 }
-                // Copy sz bytes from [x16] to [x29 + sl.stack_off] using x16, x17, x8, x0 (x0 is already free since ngrn >= 1!)
+                // Copy sz bytes from [x16] to [x29 + sl.stack_off] using x16, x17, x8, x0 (x0 is already free since ngrn >= 1)
                 a64_add_any(A64_X8, A64_FP, sl.stack_off)
                 if sz <= 64 {
                     var coff: i64 = 0
@@ -1092,7 +1089,7 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Integer Binary (True 3-Address + Imm12 Folding!) ---
+        // --- Integer Binary (True 3-Address + Imm12 Folding) ---
         if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
             let ar = a64_load_gpr(inst.a, A64_X0)
             var dr: i64 = A64_X0
@@ -1117,7 +1114,7 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Multiply, High Multiply, Divide & Remainder (Erratum 835769 Safe: no MSUB!) ---
+        // --- Multiply, High Multiply, Divide & Remainder (Erratum 835769 Safe: no MSUB) ---
         if op == IROp.Mul || op == IROp.UMulHi || op == IROp.SMulHi {
             let ar = a64_load_gpr(inst.a, A64_X0)
             let br = a64_load_gpr(inst.b, A64_X1)
@@ -1150,7 +1147,7 @@ fn a64_codegen_fn(fi: i64) {
                 if sz <= 4 { a64_udiv32(dr, ar, br); a64_normalize_narrow(dr, dr, inst.tid) }
                 else       { a64_udiv(dr, ar, br) }
             } else if op == IROp.SRem {
-                // Separate DIV + MUL + SUB (strictly avoids Cortex-A53 Erratum 835769 MSUB!)
+                // Separate DIV + MUL + SUB (strictly avoids Cortex-A53 Erratum 835769 MSUB)
                 if sz <= 4 {
                     a64_sdiv32(A64_S0, ar, br)
                     a64_mul32(A64_S0, A64_S0, br)
@@ -1234,7 +1231,7 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Integer Comparisons (with Fused Cmp+Branch & Cmp+Select!) ---
+        // --- Integer Comparisons (with Fused Cmp+Branch & Cmp+Select) ---
         if op >= IROp.Eq && op <= IROp.UGe {
             let ar = a64_load_gpr(inst.a, A64_X0)
             if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
@@ -1299,7 +1296,7 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Scalar Float Comparisons (NaN-Safe + Fused FCMP+Branch!) ---
+        // --- Scalar Float Comparisons (NaN-Safe + Fused FCMP+Branch) ---
         if op >= IROp.FEq && op <= IROp.FGe {
             var ft: i64 = 0
             if inst.tid == TID_F64 { ft = 1 }
@@ -1417,7 +1414,7 @@ fn a64_codegen_fn(fi: i64) {
                 var dr: i64 = A64_X0
                 if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
                 if inst.tid == TID_I32X4      { a64_smov_s(dr, av, lane) }
-                else if inst.tid == TID_U32X4 { a64_umov_s(dr, av, lane) } // 32-bit W form zero-extends to Xd!
+                else if inst.tid == TID_U32X4 { a64_umov_s(dr, av, lane) } // 32-bit W form zero-extends to Xd
                 else if inst.tid == TID_I64X2 { a64_umov_d(dr, av, lane) }
                 else                          { a64_umov_b(dr, av, lane) } // u8x16
                 if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
@@ -1451,7 +1448,7 @@ fn a64_codegen_fn(fi: i64) {
         if op == IROp.VHAdd {
             let av = a64_load_fp(inst.a, 0)
             if inst.tid == TID_F32X4 {
-                // Exact x86-64 rounding order: ((x0 + x2) + (x1 + x3))!
+                // Exact x86-64 rounding order: ((x0 + x2) + (x1 + x3))
                 a64_vext16b(1, av, av, 8)   // v1 = [x2, x3, x0, x1]
                 a64_vfadd_2s(0, av, 1)      // v0.2s = [x0+x2, x1+x3]
                 a64_vfaddp_s(0, 0)          // s0 = (x0+x2) + (x1+x3)
@@ -1478,7 +1475,7 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.VFma {
-            // Baseline ARMv8-A FMA: dst = a * b + aux!
+            // Baseline ARMv8-A FMA: dst = a * b + aux
             let av = a64_load_fp(inst.a, 0)
             let bv = a64_load_fp(inst.b, 1)
             let cv = a64_load_fp(inst.aux, 2)
@@ -1643,7 +1640,7 @@ fn a64_codegen_fn(fi: i64) {
                 a64_rev32(dr, sr)
                 if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
             } else if aop == AsmOp.Popcnt {
-                // 4-instruction baseline NEON popcnt (always available on ARMv8.0-A!)
+                // 4-instruction baseline NEON popcnt (always available on ARMv8.0-A)
                 let sr = a64_load_gpr(inst.a, A64_X0)
                 var dr: i64 = A64_X0
                 if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
@@ -1790,12 +1787,12 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
 
-        // --- Architecture-Independent Atomics (ARMv8.0-A LL/SC & --cpu=lse ARMv8.1-A!) ---
+        // --- Architecture-Independent Atomics (ARMv8.0-A LL/SC & --cpu=lse ARMv8.1-A) ---
         if op == IROp.AtomicFence {
             if inst.imm == ATOMIC_ACQUIRE {
                 a64_dmb_ishld()
             } else if inst.imm >= ATOMIC_RELEASE {
-                // C11 release/acq_rel/seq_cst fence must order prior loads AND stores -> dmb ish!
+                // C11 release/acq_rel/seq_cst fence must order prior loads AND stores -> dmb ish
                 a64_dmb_ish()
             }
             i += 1
@@ -1847,12 +1844,12 @@ fn a64_codegen_fn(fi: i64) {
             else if sz == 4 { szc = 2 }
             let use_lse = (g_cpu_feats & ARM_FEAT_LSE) != 0
 
-            // Load ptr into x3, rhs/expected into x1 (and desired into x2 for CAS) BEFORE entering LL/SC loop!
+            // Load ptr into x3, rhs/expected into x1 (and desired into x2 for CAS) BEFORE entering LL/SC loop
             a64_load_gpr_into(inst.a, A64_X3)
             a64_load_gpr_into(inst.b, A64_X1)
             if op == IROp.AtomicCas {
                 a64_load_gpr_into(inst.aux, A64_X2)
-                // Zero-extend expected in x1 to exact narrow width (matches ldxr / LSE cas zero-extension!)
+                // Zero-extend expected in x1 to exact narrow width (matches ldxr / LSE cas zero-extension)
                 if sz == 1      { a64_uxtb(A64_X1, A64_X1) }
                 else if sz == 2 { a64_uxth(A64_X1, A64_X1) }
                 else if sz == 4 { a64_mov32_rr(A64_X1, A64_X1) }
@@ -1869,7 +1866,7 @@ fn a64_codegen_fn(fi: i64) {
                     a64_mov_rr(A64_X0, A64_X1)
                     a64_lse_cas(szc, acq, rel, A64_X0, A64_X2, A64_X3)
                 } else {
-                    // Baseline ARMv8.0-A LL/SC CAS loop (zero spills inside exclusive monitor!)
+                    // Baseline ARMv8.0-A LL/SC CAS loop (zero spills inside exclusive monitor)
                     let loop_top = g_code.len
                     a64_ldxr(szc, acq, A64_X0, A64_X3)
                     a64_cmp_rr(A64_X0, A64_X1)
@@ -1919,7 +1916,7 @@ fn a64_codegen_fn(fi: i64) {
                     a64_patch_branch(j_retry, loop_top)
                 }
             }
-            // Sign/zero-extend returned old_val in x0 to exact tid on BOTH LL/SC AND LSE!
+            // Sign/zero-extend returned old_val in x0 to exact tid on BOTH LL/SC AND LSE
             a64_normalize_narrow(A64_X0, A64_X0, inst.tid)
             if inst.dst >= 0 { a64_store_gpr_from(inst.dst, A64_X0) }
             i += 1
@@ -2031,7 +2028,7 @@ fn codegen_program_arm64() {
         g_rt_gl_max_addr     = global_find(fnv1a_cstr("__ficsh_rt_max_addr"))
     }
 
-    // Emit _start at g_code offset 0 (omitted for --shared .so / .dylib!)
+    // Emit _start at g_code offset 0 (omitted for --shared .so / .dylib)
     if g_emit_shared == 0 {
         if g_target_os == OS_MACOS {
             // macOS ARM64 LC_MAIN entry: dyld invokes _start(argc in x0, argv in x1) as C fn
@@ -2057,7 +2054,7 @@ fn codegen_program_arm64() {
                 let p_rt_ex = a64_bl_patch()
                 add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, p_rt_ex, g_rt_fn_on_exit)
             }
-            a64_movz(A64_X8, 94, 0) // SYS_exit_group on AArch64!
+            a64_movz(A64_X8, 94, 0) // SYS_exit_group on AArch64
             a64_svc0()
             a64_brk0()
         }

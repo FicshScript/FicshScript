@@ -5,15 +5,12 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — IR Optimization Pipeline
-// =============================================================================
+// FicshScript Compiler (ficshc) - IR Optimization Pipeline
 // Passes (controlled by g_opt_level):
 //   1. opt_mem2reg_fn   : Promote non-addr-taken scalar locals to virtual regs
 //   2. opt_const_fold_fn: Constant folding, algebraic identities, strength red
 //   3. opt_copy_dce_fn  : Sound copy propagation + Dead Code Elimination
 //   4. opt_inline_fn    : Inline @inline(always) & small straight-line leaf fns
-// =============================================================================
 
 var g_opt_def_cnt: *i64 = 0
 var g_opt_use_cnt: *i64 = 0
@@ -164,7 +161,7 @@ fn count_defs_and_uses(fi: i64) {
         g_opt_copy_of[v] = -1
         v += 1
     }
-    // Parameter home_vregs are defined at function entry!
+    // Parameter home_vregs are defined at function entry
     let sstart = g_funcs[fi].slot_start
     let scnt   = g_funcs[fi].slot_count
     var si: i64 = 0
@@ -247,7 +244,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             continue
         }
 
-        // Cast constant folding & zero-cost integer widening elimination (Phase C1)
+        // Cast constant folding and zero-cost integer widening elimination
         if op == IROp.Cast && inst.a >= 0 {
             let src_tid = inst.imm
             let dst_tid = inst.tid
@@ -366,7 +363,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             }
         }
 
-        // Canonicalize commutative ops with LHS constant -> RHS constant (enables immediate folding!)
+        // Canonicalize commutative ops with LHS constant -> RHS constant (enables immediate folding)
         if a_const && !b_const && (op == IROp.Add || op == IROp.Mul || op == IROp.And ||
                                    op == IROp.Or || op == IROp.Xor || op == IROp.Eq || op == IROp.Ne) {
             let tmp_v = inst.a
@@ -397,7 +394,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             } else if op == IROp.Mul {
                 let sh = exact_pow2_shift(bv)
                 if sh > 0 {
-                    // Replace Mul by 2^k with Shl by k!
+                    // Replace Mul by 2^k with Shl by k
                     // Reuse b vreg only if single-use, otherwise emit in-place via ConstI if safe
                     if g_opt_use_cnt[inst.b] == 1 {
                         // Rewrite b's defining ConstI? Simpler: check previous inst
@@ -438,7 +435,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
 
-    // 1. Copy propagation (only when BOTH dst and src are single-def SSA vregs!)
+    // 1. Copy propagation (only when BOTH dst and src are single-def SSA vregs)
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -481,7 +478,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
         i += 1
     }
 
-    // 1b. Adjacent-use Mov folding for multi-def (loop!) variables:
+    // 1b. Adjacent-use Mov folding for multi-def (loop) variables:
     //     `t = Mov(x); op(..., t)` (no intervening inst, t single-def single-use, op != Arg) -> `op(..., x)`!
     count_defs_and_uses(fi)
     i = 0
@@ -514,7 +511,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
     }
 
     // 1c. Intra-block multi-def copy propagation: `t = Mov(x)` propagates `t -> x`
-    //     within the same basic block until `x` or `t` is redefined or a Label is hit!
+    //     within the same basic block until `x` or `t` is redefined or a Label is hit
     var bb_dst: [64]i64
     var bb_src: [64]i64
     var bb_cnt: i64 = 0
@@ -528,7 +525,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
             i += 1
             continue
         }
-        // Rewrite uses before invalidating defs!
+        // Rewrite uses before invalidating defs
         if bb_cnt > 0 {
             var k: i64 = 0
             while k < bb_cnt {
@@ -563,7 +560,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
         i += 1
     }
 
-    // 2. Copy-Sink (separate pass with fresh def/use counts so copy_of is NEVER stale!):
+    // 2. Copy-Sink (separate pass with fresh def/use counts so copy_of is NEVER stale):
     //    `t = op(...); x = Mov(t)` (when t is single-def, single-use) -> `x = op(...)`!
     count_defs_and_uses(fi)
     i = 0
@@ -652,7 +649,7 @@ fn opt_cse_fn(fi: i64) -> i64 {
         let op = inst.op
         if op == IROp.Nop { i += 1; continue }
 
-        // Reset CSE table at basic-block boundaries and calls (never extend ranges across calls!)
+        // Reset CSE table at basic-block boundaries and calls (never extend ranges across calls)
         if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ ||
            op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
            op == IROp.MemCheck || op == IROp.ProvCheck {
@@ -691,7 +688,7 @@ fn opt_cse_fn(fi: i64) -> i64 {
                 if inst.a >= 0 { sva = g_cse_ver[inst.a] }
                 if inst.b >= 0 { svb = g_cse_ver[inst.b] }
                 g_cse_ver[inst.dst] += 1
-                // Only cache if dst != a && dst != b (otherwise operands were just overwritten!)
+                // Only cache if dst != a && dst != b (otherwise operands were just overwritten)
                 if inst.dst != inst.a && inst.dst != inst.b {
                     c_op[h]  = op
                     c_a[h]   = inst.a
@@ -877,7 +874,7 @@ fn can_inline_callee(callee: i64) -> bool {
     }
     if g_funcs[callee].is_cold != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
     if cnt <= 0 || cnt > max_cnt { return false }
-    // Must have no addr-taken slots (so all locals are already in vregs!)
+    // Must have no addr-taken slots (so all locals are already in vregs)
     let sstart = g_funcs[callee].slot_start
     let scnt   = g_funcs[callee].slot_count
     var si: i64 = 0
@@ -947,7 +944,7 @@ fn opt_inline_fn(fi: i64) {
                 let exit_lbl = lbase + clc
                 lc = exit_lbl + 1
 
-                // Bind incoming Arg values into callee's parameter home_vregs!
+                // Bind incoming Arg values into callee's parameter home_vregs
                 let csstart = g_funcs[callee].slot_start
                 let cpcnt   = g_funcs[callee].param_cnt
                 var ai: i64 = 0
@@ -964,7 +961,7 @@ fn opt_inline_fn(fi: i64) {
                 }
                 pending_cnt = 0
 
-                // Emit remapped callee body (including remapped labels & early returns!)
+                // Emit remapped callee body (including remapped labels & early returns)
                 let cstart = g_funcs[callee].ir_start
                 let ccnt   = g_funcs[callee].ir_count
                 var need_exit_lbl: bool = false
@@ -1044,10 +1041,10 @@ fn opt_inline_fn(fi: i64) {
     g_funcs[fi].label_count = lc
 }
 
-// --- Phase B: Memory Verification Optimization Passes ---
+// --- Memory Verification Optimization Passes ---
 // 1) Eliminates dominated/redundant NullTraps & BoundsTraps and combines contiguous MemChecks.
 // 2) Hoists provably-invariant NullTraps, read-only local loads, and counted BoundsTraps
-//    into 0-trip-guarded loop preheaders (preserving 100% exact trap semantics!).
+//    into 0-trip-guarded loop preheaders (preserving 100% exact trap semantics).
 fn opt_mem_checks_fn(fi: i64) -> i64 {
     if g_mem_mode == 0 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
     let start = g_funcs[fi].ir_start
@@ -1100,7 +1097,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         ppass += 1
     }
 
-    // Pass 2: Entry-block dominating NullTraps (for single-def / unmodified param vregs!)
+    // Pass 2: Entry-block dominating NullTraps (for single-def / unmodified param vregs)
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -1114,7 +1111,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         i += 1
     }
 
-    // Pass 2b: Sound CFG Must-Dominance Non-Null Bitmask Dataflow (eliminates dominated NullTraps across loops & branches!)
+    // Pass 2b: Sound CFG Must-Dominance Non-Null Bitmask Dataflow (eliminates dominated NullTraps across loops & branches)
     var nt_vreg: [64]i64
     var nt_cnt: i64 = 0
     var use_cfg_nn: bool = false
@@ -1409,12 +1406,12 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     let eo = mc_off[k]
                     let es = mc_sz[k]
                     if off_v >= eo && (off_v + sz_v) <= (eo + es) {
-                        // Already covered by earlier dominating MemCheck in same block!
+                        // Already covered by earlier dominating MemCheck in same block
                         combined = true
                         break
                     }
                     if off_v >= eo && off_v <= (eo + es) {
-                        // Contiguous / overlapping extension: merge into earlier MemCheck!
+                        // Contiguous / overlapping extension: merge into earlier MemCheck
                         let nsz = (off_v + sz_v) - eo
                         mc_sz[k] = nsz
                         g_ir[mc_idx[k]].imm = nsz
@@ -1478,7 +1475,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
     return changed
 }
 
-// --- Phase C2a: Loop Inversion (Bottom-Tested 1-Branch Loop Rotation) ---
+// --- Loop Inversion (Bottom-Tested 1-Branch Loop Rotation) ---
 // Converts top-tested loops `L_head: cond; BrZ/BrNZ L_exit; body; Jmp L_head; L_exit:`
 // into bottom-tested loops with a 0-trip-guarded preheader before `L_body`!
 fn opt_loop_invert_once(fi: i64) -> i64 {
@@ -1531,7 +1528,7 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
             h += 1; continue
         }
 
-        // Verify no vreg defined inside header [h+1..br-1] is read inside body [br+1..be-1] or after ex!
+        // Verify no vreg defined inside header [h+1..br-1] is read inside body [br+1..be-1] or after ex
         var hdr_clean: bool = true
         var hi_k = h + 1
         while hi_k < br && hdr_clean {
@@ -1640,7 +1637,7 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
         k += 1
     }
 
-    // 3) Bottom Condition Check + Inverted Backedge Branch (1 branch/iteration!)
+    // 3) Bottom Condition Check + Inverted Backedge Branch (1 branch/iteration)
     if has_cont { ir_emit(IROp.Label, l_cont, -1, -1, 0, TID_VOID) }
     var cmap_old: [16]i64
     var cmap_new: [16]i64
@@ -1710,9 +1707,9 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
     return 1
 }
 
-// --- Phase B + C2b: Unified Guarded-Preheader LICM & Memory-Check Hoisting ---
+// --- Unified Guarded-Preheader LICM and Memory-Check Hoisting ---
 // Operates on bottom-tested loops `Label L_body ... BrNZ/BrZ -> L_body` where L_body
-// is exclusively entered via fallthrough from its 0-trip entry guard + its single backedge!
+// is exclusively entered via fallthrough from its 0-trip entry guard + its single backedge
 fn opt_licm_and_checks_once(fi: i64) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     let start = g_funcs[fi].ir_start
@@ -1728,14 +1725,14 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
 
-        // Must fall through into L_body from a preceding 0-trip guard (not after Jmp/Ret!)
+        // Must fall through into L_body from a preceding 0-trip guard (not after Jmp/Ret)
         var prev_i = h - 1
         while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
         if prev_i < 0 { h += 1; continue }
         let pop = g_ir[start + prev_i].op
         if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
 
-        // Find unique backedge jumping to l_body (must be AFTER h, and NO other jump targets l_body!)
+        // Find unique backedge jumping to l_body (must be AFTER h, and NO other jump targets l_body)
         var be: i64 = -1
         var tgt_cnt: i64 = 0
         var k: i64 = 0
@@ -1862,8 +1859,8 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                 saw_side_effect = 1
             }
 
-            // Kind 1: Pure loop-invariant LICM (or read-only invariant Load!)
-            // Exclude comparisons (Eq..UGe, FEq..FGe) so branch fusion stays intact!
+            // Kind 1: Pure loop-invariant LICM (or read-only invariant Load)
+            // Exclude comparisons (Eq..UGe, FEq..FGe) so branch fusion stays intact
             var is_cmp: bool = (op >= IROp.Eq && op <= IROp.UGe) || (op >= IROp.FEq && op <= IROp.FGe)
             if inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 && !is_cmp {
                 var can_licm: bool = false
@@ -1879,8 +1876,8 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                 if can_licm {
                     g_lp_hoist[k] = 1
                     g_lp_def[inst.dst] = 0
-                    // Count as meaningful unless it is an imm32 ConstI only used as folded immediate!
-                    // (ConstI used as a Store/StoreIdx value IS meaningful to hoist out of hot fill loops!)
+                    // Count as meaningful unless it is an imm32 ConstI only used as folded immediate
+                    // (ConstI used as a Store/StoreIdx value IS meaningful to hoist out of hot fill loops)
                     if !(op == IROp.ConstI && inst.imm >= -2147483648 && inst.imm <= 2147483647) {
                         meaningful_hoist += 1
                     } else {
@@ -1900,7 +1897,7 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                 }
             }
 
-            // Kind 2 & 3/4: Memory checks (ONLY before first side effect so traps remain exact!)
+            // Kind 2 & 3/4: Memory checks (ONLY before first side effect so traps remain exact)
             if saw_side_effect == 0 && g_mem_mode >= 1 {
                 if op == IROp.NullTrap && inst.a >= 0 && g_lp_def[inst.a] == 0 {
                     g_lp_hoist[k] = 2
@@ -1924,7 +1921,7 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
         }
 
         if meaningful_hoist == 0 {
-            // Pure BoundsTrap elimination in-place!
+            // Pure BoundsTrap elimination in-place
             k = h + 1
             while k < be {
                 if g_lp_hoist[k] == 4 {
@@ -1951,7 +1948,7 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
             }
             k += 1
         }
-        // Emit hoisted instructions into the 0-trip-guarded preheader right before L_body!
+        // Emit hoisted instructions into the 0-trip-guarded preheader right before L_body
         k = h + 1
         while k < be {
             let hk = g_lp_hoist[k]
@@ -1977,7 +1974,7 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
             }
             k += 1
         }
-        // Emit L_body + loop body (skipping hoisted/eliminated insts) + tail!
+        // Emit L_body + loop body (skipping hoisted/eliminated insts) + tail
         k = h
         while k < cnt {
             if g_lp_hoist[k] == 0 {
@@ -2000,7 +1997,7 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
     return 0
 }
 
-// --- Phase C3: Architecture-Independent Constant Division & Modulo Lowering ---
+// --- Architecture-Independent Constant Division and Modulo Lowering ---
 // Exact 64-bit Granlund-Montgomery / Hacker's Delight magic multiplier computation
 fn compute_magicu64(d: u64, out_shift: *i64, out_add: *i64) -> u64 {
     let two63: u64 = (1 as u64) << 63
@@ -2073,7 +2070,7 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
 
     count_defs_and_uses(fi)
 
-    // Quick check if any constant div/rem exists in fi (non-pow2 >= 3 OR signed pow2 >= 2!)
+    // Quick check if any constant div/rem exists in fi (non-pow2 >= 3 OR signed pow2 >= 2)
     var has_div: bool = false
     var i: i64 = 0
     while i < cnt {
@@ -2240,11 +2237,11 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
     return lowered
 }
 
-// --- Phase D: Lightweight Automatic Vectorization (Architecture-Independent IR!) ---
+// --- Lightweight Automatic Vectorization (Architecture-Independent IR) ---
 // Recognizes simple unit-stride counted innermost loops on f32 / f64 / i32 with
 // contiguous LoadIdx/StoreIdx, independent iterations, conservative dependency check,
 // runtime pointer-aliasing overlap guards, SSE2 (baseline/v2) or AVX2 (v3/native)
-// vector width, strict IEEE-754 semantics (FMA only on --fast-math), and scalar remainder!
+// vector width, strict IEEE-754 semantics (FMA only on --fast-math), and scalar remainder
 fn opt_autovec_once(fi: i64) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     if g_opt_level < 2 || g_opt_size != 0 { return 0 }
@@ -2336,7 +2333,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
                         ok = false; break
                     }
                 }
-                // All non-IV loop defs must be single-def (independent iterations, no loop-carried deps!)
+                // All non-IV loop defs must be single-def (independent iterations, no loop-carried deps)
                 if g_opt_def_cnt[inst.dst] != 1 { ok = false; break }
             }
 
@@ -2375,7 +2372,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
                 }
                 k += 1; continue
             }
-            // Supported element-wise vectorizable ops (strict IEEE-754 identical!)
+            // Supported element-wise vectorizable ops (strict IEEE-754 identical)
             if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv || op == IROp.FSqrt {
                 if inst.tid != TID_F32 && inst.tid != TID_F64 { ok = false; break }
                 if elem_tid < 0 { elem_tid = inst.tid; elem_sz = type_sizeof(inst.tid) }
@@ -2399,7 +2396,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
         if !ok || store_cnt == 0 || in_iv_defs != 1 || iv_upd_pos < 0 || elem_tid < 0 {
             h += 1; continue
         }
-        // Verify dst_base and all rd_bases are loop-invariant!
+        // Verify dst_base and all rd_bases are loop-invariant
         if g_lp_def[dst_base] != 0 { h += 1; continue }
         var ri: i64 = 0
         while ri < rd_cnt {
@@ -2420,7 +2417,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
                     if inst.op != IROp.ConstI || inst.imm < 0 { ok = false; break }
                     if inst.imm != 0 { iv_is_zero = false }
                 }
-                // Single-def loop body vregs must not escape outside the loop!
+                // Single-def loop body vregs must not escape outside the loop
                 if inst.op != IROp.Nop {
                     if inst.a >= 0 && g_lp_def[inst.a] != 0 && g_opt_def_cnt[inst.a] == 1 { ok = false; break }
                     if inst.b >= 0 && g_lp_def[inst.b] != 0 && g_opt_def_cnt[inst.b] == 1 { ok = false; break }
@@ -2437,7 +2434,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
         }
         if !ok || out_defs == 0 || lc + 16 >= MAX_FN_LABELS { h += 1; continue }
 
-        // Select target SIMD vector type & lane width per active CPU profile!
+        // Select target SIMD vector type & lane width per active CPU profile
         var vec_tid: i64 = TID_F32X4
         var lanes: i64 = 4
         if elem_tid == TID_F32 {
@@ -2450,7 +2447,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             else                   { vec_tid = TID_I32X4; lanes = 4 }
         }
 
-        // Collect all loop-invariant scalar operands needing VSplat in the vector preheader!
+        // Collect all loop-invariant scalar operands needing VSplat in the vector preheader
         var splat_src: [16]i64
         var splat_vec: [16]i64
         var splat_cnt: i64 = 0
@@ -2490,12 +2487,12 @@ fn opt_autovec_once(fi: i64) -> i64 {
         }
         if !ok { h += 1; continue }
 
-        // --- Emit Auto-Vectorized Loop (with Runtime Alias Guards) + Scalar Remainder! ---
+        // --- Emit Auto-Vectorized Loop (with Runtime Alias Guards) + Scalar Remainder ---
         let l_vec     = lc; lc += 1
         let l_rem_chk = lc; lc += 1
         let l_after   = lc; lc += 1
-        // Mark scalar remainder loop done (do NOT vectorize or unroll remainder!),
-        // while leaving l_vec eligible for bounded 2x/4x unrolling!
+        // Mark scalar remainder loop done (do NOT vectorize or unroll remainder),
+        // while leaving l_vec eligible for bounded 2x/4x unrolling
         g_lp_done[l_body] = 1
 
         let new_start = g_ir_cnt
@@ -2522,7 +2519,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
         ir_emit(IROp.SLt, c_vg0, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_vg0, -1, l_rem_chk, TID_BOOL)
 
-        // 3) Streamlined 2-Branch Runtime Pointer-Aliasing Disjointness Guards (zero boolean materialization & spills!)
+        // 3) Streamlined 2-Branch Runtime Pointer-Aliasing Disjointness Guards (zero boolean materialization & spills)
         var has_ext_rd: bool = false
         ri = 0
         while ri < rd_cnt {
@@ -2571,7 +2568,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
         }
 
-        // 4) Preheader: VSplat all loop-invariant scalar operands ONCE before L_vec!
+        // 4) Preheader: VSplat all loop-invariant scalar operands ONCE before L_vec
         var si: i64 = 0
         while si < splat_cnt {
             ir_emit(IROp.VSplat, splat_vec[si], splat_src[si], -1, 0, vec_tid)
@@ -2593,7 +2590,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
             si += 1
         }
-        // Check for optional FMA fusion (ONLY if --fast-math AND hardware FMA!)
+        // Check for optional FMA fusion (ONLY if --fast-math AND hardware FMA)
         var fma_skip_mul: i64 = -1
         var fma_add_pos: i64 = -1
         var fma_a: i64 = -1
@@ -2738,10 +2735,10 @@ fn opt_autovec_once(fi: i64) -> i64 {
     return 0
 }
 
-// --- Phase D2: Exact 2's-Complement Integer Sum-Reduction Auto-Vectorization ---
+// --- Exact 2's-Complement Integer Sum-Reduction Auto-Vectorization ---
 // Vectorizes read-only counted unit-stride loops `sum += base[iv]` on i64/u64/i32/u32
 // using baseline SSE2 (i64x2 paddq / i32x4 paddd) or AVX2 (i32x8 vpaddd).
-// 100% bit-exact under 2's-complement wrapping arithmetic (zero --fast-math needed!).
+// 100% bit-exact under 2's-complement wrapping arithmetic (zero --fast-math needed).
 fn opt_autovec_reduce_once(fi: i64) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     if g_opt_level < 2 || g_opt_size != 0 { return 0 }
@@ -2896,7 +2893,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         ir_emit(IROp.ConstI, c_z, -1, -1, 0, TID_I64)
         ir_emit(IROp.VSplat, v_acc, c_z, -1, 0, vec_tid)
 
-        // 3) Vector reduction loop (eligible for bounded 2x/4x unrolling!)
+        // 3) Vector reduction loop (eligible for bounded 2x/4x unrolling)
         ir_emit(IROp.Label, l_vec, -1, -1, 0, TID_VOID)
         let v_ld = vc; vc += 1
         let ldi = ir_emit(IROp.LoadIdx, v_ld, base_v, iv_v, 0, vec_tid)
@@ -2909,7 +2906,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         ir_emit(IROp.SLt, c_vc, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrNZ, -1, c_vc, -1, l_vec, TID_BOOL)
 
-        // 4) Horizontal reduce v_acc into scalar acc_v!
+        // 4) Horizontal reduce v_acc into scalar acc_v
         let h_sum = vc; vc += 1
         ir_emit(IROp.VHAdd, h_sum, v_acc, -1, 0, vec_tid)
         ir_emit(IROp.Add, acc_v, acc_v, h_sum, 0, elem_tid)
@@ -2955,7 +2952,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
     return 0
 }
 
-// --- Phase C5: Bounded, Cost-Aware Loop Unrolling (SLt & SLe; width/pressure-aware at -O2/-O3!) ---
+// --- Bounded, Cost-Aware Loop Unrolling (SLt and SLe) ---
 fn opt_unroll_once(fi: i64) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     if g_opt_level < 2 || g_opt_size != 0 { return 0 }
@@ -3005,7 +3002,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
         let bound_v = g_ir[start + cdi].b
         if iv_v < 0 || bound_v < 0 { h += 1; continue }
 
-        // Verify single-block tight body with NO branches/calls/traps & collect cost model stats!
+        // Verify single-block tight body with NO branches/calls/traps & collect cost model stats
         var body_cnt: i64 = 0
         var has_avx2: bool = false
         var has_sse: bool = false
@@ -3047,7 +3044,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
             if k < cdi { body_cnt += 1 }
             k += 1
         }
-        // Principled cost-aware unroll factor: never over-unroll wide AVX2 or large bodies!
+        // Principled cost-aware unroll factor: never over-unroll wide AVX2 or large bodies
         var ufactor: i64 = 0
         if g_opt_level >= 3 {
             if has_avx2 {
@@ -3097,13 +3094,13 @@ fn opt_unroll_once(fi: i64) -> i64 {
                 else { saw_other_def = true }
                 break
             }
-            // Allow crossing only the single entry-guard label right above h (never an unrelated merge!)
+            // Allow crossing only the single entry-guard label right above h (never an unrelated merge)
             if di.op == IROp.Jmp || di.op == IROp.Ret { break }
             dk -= 1
         }
         if !has_dom_init || saw_other_def { h += 1; continue }
 
-        // Check if any instruction between iv_upd_pos+1 and cdi-1 uses iv_v (if not, we can parallel-offset!)
+        // Check if any instruction between iv_upd_pos+1 and cdi-1 uses iv_v (if not, we can parallel-offset)
         var parallel_iv: bool = true
         k = iv_upd_pos + 1
         while k < cdi {
@@ -3140,7 +3137,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
         }
         if !ok_body { h += 1; continue }
 
-        // --- Emit Unrolled Main Loop + Scalar Remainder Loop! ---
+        // --- Emit Unrolled Main Loop + Scalar Remainder Loop ---
         let l_unroll  = lc; lc += 1
         let l_rem_chk = lc; lc += 1
         let l_after   = lc; lc += 1
@@ -3171,7 +3168,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
         ir_emit(cmp_op, c_g0, iv_v, t_lim, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_g0, -1, l_rem_chk, TID_BOOL)
 
-        // 3) Unrolled loop body (U copies!)
+        // 3) Unrolled loop body (U copies)
         ir_emit(IROp.Label, l_unroll, -1, -1, 0, TID_VOID)
         var u: i64 = 0
         while u < ufactor {
@@ -3282,7 +3279,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
     return 0
 }
 
-// --- Phase C6: Branchless If-Conversion (If-Then / If-Then-Else -> IROp.Select / cmovcc!) ---
+// --- Branchless If-Conversion (If-Then / If-Then-Else -> IROp.Select) ---
 fn ir_copy_inst(dst: *IRInst, src: *IRInst) {
     dst.op = src.op
     dst.dst = src.dst
@@ -3405,7 +3402,7 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
                     let br_was_z = (br.op == IROp.BrZ)
                     let saved_line = br.line
                     last_inst.dst = cand_v
-                    // Shift [i+1 .. last_k] up by 1 into [i .. last_k-1] so last_k holds Select!
+                    // Shift [i+1 .. last_k] up by 1 into [i .. last_k-1] so last_k holds Select
                     var s_idx: i64 = i
                     while s_idx < last_k {
                         ir_copy_inst(&g_ir[start + s_idx], &g_ir[start + s_idx + 1])
@@ -3423,7 +3420,7 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
                     sel.line = saved_line
 
                     // If prev non-Nop before i is an integer Cmp defining cond_v (1 def, 1 use)
-                    // and none of [i .. last_k-1] touch cond_v or write Cmp.a/Cmp.b, move Cmp to last_k-1 for fused cmovcc!
+                    // and none of [i .. last_k-1] touch cond_v or write Cmp.a/Cmp.b, move Cmp to last_k-1 for fused cmovcc
                     var prev_k = i - 1
                     while prev_k >= 0 && g_ir[start + prev_k].op == IROp.Nop { prev_k -= 1 }
                     if prev_k >= 0 {
@@ -3501,7 +3498,7 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
                             var saved_e: IRInst
                             ir_copy_inst(&saved_t, &g_ir[start + then_k])
                             ir_copy_inst(&saved_e, &g_ir[start + else_k])
-                            // Clear [i .. else_k] and lay out: cand_t, cand_f, Select!
+                            // Clear [i .. else_k] and lay out: cand_t, cand_f, Select
                             var ck = i
                             while ck <= else_k {
                                 g_ir[start + ck].op = IROp.Nop
@@ -3527,7 +3524,7 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
                             sel.tid = target_tid
                             sel.line = saved_line
 
-                            // Sink adjacent integer Cmp directly before Select for fused cmovcc!
+                            // Sink adjacent integer Cmp directly before Select for fused cmovcc
                             var prev_k = i - 1
                             while prev_k >= 0 && g_ir[start + prev_k].op == IROp.Nop { prev_k -= 1 }
                             if prev_k >= 0 {
@@ -3573,9 +3570,9 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
     return changed
 }
 
-// --- Phase C7: Intra-Block Dead-Source 2-Address Coalescing ---
+// --- Intra-Block Dead-Source 2-Address Coalescing ---
 // Collapses `t = Op1(x, y); ...; x = Op2(t, z)` (where old `x` is dead in [i+1..j])
-// into `x = Op1(x, y); ...; x = Op2(x, z)`, eliminating redundant register moves & spills!
+// into `x = Op1(x, y); ...; x = Op2(x, z)`, eliminating redundant register moves & spills
 fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
     if g_opt_level < 2 { return 0 }
     let start = g_funcs[fi].ir_start
@@ -3633,7 +3630,7 @@ fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
                     if x >= 0 && x != t && (inst.a == x || (is_comm && inst.b == x)) &&
                        inst_dst_is_xmm(inst) == inst_dst_is_xmm(ji) &&
                        type_sizeof(inst.tid) == type_sizeof(ji.tid) {
-                        // Verify x is NOT read or written in [i+1 .. found_j-1] AND NOT read by ji itself!
+                        // Verify x is NOT read or written in [i+1 .. found_j-1] AND NOT read by ji itself
                         var dead_x: bool = true
                         if ji.a == x || ji.b == x || ji.sret == x || (inst_uses_aux_vreg(ji) && ji.aux == x) {
                             dead_x = false
@@ -3713,7 +3710,7 @@ fn optimize_program() {
             fi += 1
         }
     }
-    // Phase B + C2 + C3: Check elim, Loop Inversion, Unified LICM & Check Hoisting, Div Lowering
+    // Check elimination, loop inversion, guarded LICM/check hoisting, constant div lowering
     if g_opt_level >= 1 {
         fi = 0
         while fi < g_func_cnt {
@@ -3721,7 +3718,7 @@ fn optimize_program() {
                 if g_mem_mode >= 1 && g_funcs[fi].is_runtime_fn == 0 {
                     opt_mem_checks_fn(fi)
                 }
-                // Branchless if-conversion (If-Then / If-Then-Else -> Select / cmovcc!)
+                // Branchless if-conversion (If-Then / If-Then-Else -> Select / cmovcc)
                 if g_opt_level >= 2 && g_opt_size < 2 {
                     if opt_if_convert_fn(fi) > 0 {
                         opt_copy_dce_fn(fi)
@@ -3751,7 +3748,7 @@ fn optimize_program() {
             fi += 1
         }
     }
-    // Phase D + C5: Pre-vec SIB fold -> Auto-Vectorization -> Bounded Loop Unrolling -> Post SIB + DCE
+    // Pre-vec SIB fold -> auto-vectorization -> bounded loop unrolling -> post SIB + DCE
     if g_opt_level >= 1 {
         fi = 0
         while fi < g_func_cnt {
@@ -3803,7 +3800,7 @@ fn optimize_program() {
                         }
                     }
                 }
-                // Final intra-block dead-source 2-address coalescing (eliminates mov bounces in hot loops!)
+                // Final intra-block dead-source 2-address coalescing (eliminates mov bounces in hot loops)
                 if g_opt_level >= 2 {
                     var citer: i64 = 0
                     while citer < 2 {

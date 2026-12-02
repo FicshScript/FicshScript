@@ -6,15 +6,12 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# =============================================================================
-# tests/test_cross_targets.sh — Multi-Platform Cross-Target & Shared Lib Audit
-# Verifies:
+# Cross-target and shared-library audit:
 #   1. Linux x86-64 --shared .so (-O2, -Oz, 0-import) + C dlopen/pthread test
 #   2. x86_64-macos Mach-O exe & .dylib (reproducibility, SHA-256 codesig, GOT)
-#   3. aarch64-linux PIE & full ficshc (64KB align, zero x18, baseline/A53 ISA)
+#   3. aarch64-linux PIE & ficshc (64KB align, no x18, baseline/A53 ISA)
 #   4. aarch64-android PIE & JNI .so (-Oz section headers, 16KB align, Bionic)
-#   5. aarch64-macos Apple Silicon exe, .dylib & full ficshc (16KB, SHA-256 sig)
-# =============================================================================
+#   5. aarch64-macos Apple Silicon exe, .dylib & ficshc (16KB, SHA-256 sig)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -128,7 +125,7 @@ EOF
     gcc -O2 "$OUT/dltest.c" -ldl -lpthread -o "$OUT/dltest"
     "$OUT/dltest"
 fi
-echo "  OK: Linux x86-64 --shared .so (-O2, -Oz, 0-import, MT dlopen/dlsym) verified!"
+echo "  ok: Linux x86-64 --shared .so (-O2, -Oz, 0-import, MT dlopen/dlsym) verified"
 
 # --- 2. Cross-target sources ---
 cat > "$OUT/cross_app.fs" << 'EOF'
@@ -176,7 +173,7 @@ EOF
 
 CORE_NO_HOST="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
 
-# --- 3. x86_64-macos & aarch64-macos Mach-O builds (including full Apple Silicon ficshc!) ---
+# --- 3. x86_64-macos & aarch64-macos Mach-O builds (including Apple Silicon ficshc) ---
 ./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fs" -o "$OUT/mac_x64_a"
 ./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fs" -o "$OUT/mac_x64_b"
 cmp "$OUT/mac_x64_a" "$OUT/mac_x64_b"
@@ -214,7 +211,7 @@ if [ -n "$READELF" ]; then
     $READELF --dyn-syms -W "$OUT/libficsh_jni.so" | grep -q 'Java_com_ficsh_Bridge_add'
 fi
 
-# --- 6. AArch64 disassembly audit (ZERO invalid insns, ZERO x18/w18, ZERO LSE/madd/msub/843419 in baseline!) ---
+# --- 6. AArch64 disassembly audit (no invalid insns, no x18/w18, no LSE/madd/msub/843419 in baseline) ---
 if command -v llvm-objdump >/dev/null 2>&1; then
     llvm-objdump -d "$OUT/linux_arm64_app" "$OUT/ficshc_arm64_linux" "$OUT/android_app_oz" "$OUT/libficsh_jni.so" > "$OUT/dis_arm64_elf.txt"
     llvm-objdump --macho --disassemble "$OUT/mac_arm64_a" "$OUT/libmac_arm64.dylib" "$OUT/ficshc_arm64_macos_a" > "$OUT/dis_arm64_macho.txt"
@@ -287,5 +284,5 @@ check_macho("build/cross_audit/ficshc_arm64_macos_a", True, False)
 PY
 fi
 
-echo "  OK: Cross-targets (x86_64-macos, aarch64-macos, aarch64-linux 64KB, aarch64-android 16KB/-Oz) & full ARM64 ficshc audited!"
+echo "  ok: cross-targets (x86_64-macos, aarch64-macos, aarch64-linux 64KB, aarch64-android 16KB/-Oz) and ARM64 ficshc audited"
 rm -rf "$OUT"

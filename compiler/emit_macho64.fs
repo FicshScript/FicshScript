@@ -5,19 +5,16 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native Mach-O 64-bit Emitter (macOS)
-// =============================================================================
+// FicshScript Compiler (ficshc) - Native Mach-O 64-bit Emitter (macOS)
 // Zero external linker, zero external codesign! Emits:
 //   - x86_64-macos  (CPU_TYPE_X86_64, PAGE_SZ = 4KB)  MH_EXECUTE & MH_DYLIB
 //   - aarch64-macos (CPU_TYPE_ARM64,  PAGE_SZ = 16KB) MH_EXECUTE & MH_DYLIB
-//   - Modern LC_DYLD_CHAINED_FIXUPS (DYLD_CHAINED_PTR_64_OFFSET, zero __stubs!)
+//   - Modern LC_DYLD_CHAINED_FIXUPS (DYLD_CHAINED_PTR_64_OFFSET, zero __stubs)
 //   - Compact prefix-compressed LC_DYLD_EXPORTS_TRIE
 //   - Leading-'_' Darwin symbol table (LC_SYMTAB + LC_DYSYMTAB)
-//   - LC_BUILD_VERSION (macOS 14.4 -> public os_sync_wait_on_address!)
+//   - LC_BUILD_VERSION (macOS 14.4 -> public os_sync_wait_on_address)
 //   - Deterministic LC_UUID + ad-hoc SHA-256 LC_CODE_SIGNATURE (4KB pages,
-//     constant sign-id -> bit-for-bit reproducible stage2 == stage3!)
-// =============================================================================
+//     constant sign-id -> bit-for-bit reproducible stage2 == stage3)
 
 const MH_MAGIC_64               = 0xFEEDFACF
 const CPU_TYPE_X86_64           = 0x01000007
@@ -144,9 +141,7 @@ fn macho_write_dylib_cmd(out: *Buf, cmd: i64, path: *u8, ts: i64) {
     buf_zeros(out, cmdsz - (24 + plen))
 }
 
-// =============================================================================
 // Compact Prefix-Compressed Exports Trie (LC_DYLD_EXPORTS_TRIE)
-// =============================================================================
 struct MachoTrieNode {
     label_ptr: *u8,
     label_len: i64,
@@ -682,7 +677,7 @@ fn emit_macho64(out_path: *u8) {
     let strtab_fileoff  = symtab_fileoff + symtab.len
     let cs_off          = align_up(strtab_fileoff + strtab.len, 16)
 
-    // Constant ad-hoc signature identifier (never output filename -> guarantees s2 == s3!)
+    // Constant ad-hoc signature identifier (never output filename -> guarantees s2 == s3)
     var ident: *u8 = "ficsh.bin"
     if is_shared { ident = "ficsh.dylib" }
     if g_sign_id != null { ident = g_sign_id }
@@ -778,7 +773,7 @@ fn emit_macho64(out_path: *u8) {
         macho_write_dylib_cmd(&out, LC_ID_DYLIB, id_name, 0)
     }
 
-    // LC_UUID (zero placeholder — deterministically computed & patched BEFORE page hashing!)
+    // LC_UUID (zero placeholder - deterministically computed & patched BEFORE page hashing)
     let lc_uuid_pos = out.len
     buf_u32(&out, LC_UUID)
     buf_u32(&out, 24)
@@ -805,7 +800,7 @@ fn emit_macho64(out_path: *u8) {
         di += 1
     }
 
-    // LC_CODE_SIGNATURE (always final load command!)
+    // LC_CODE_SIGNATURE (always final load command)
     buf_u32(&out, LC_CODE_SIGNATURE)
     buf_u32(&out, 16)
     buf_u32(&out, cs_off)
@@ -847,14 +842,14 @@ fn emit_macho64(out_path: *u8) {
     buf_bytes(&out, strtab.data, strtab.len)
     buf_zeros(&out, cs_off - out.len)
 
-    // 7. Step A of deterministic signing: compute & patch LC_UUID BEFORE hashing pages!
+    // 7. Step A of deterministic signing: compute & patch LC_UUID BEFORE hashing pages
     var uuid_hash: [32]u8
     sha256_digest(out.data, cs_off, &uuid_hash[0])
     uuid_hash[6] = ((uuid_hash[6] as i64 & 0x0F) | 0x40) as u8 // RFC 4122 version 4
     uuid_hash[8] = ((uuid_hash[8] as i64 & 0x3F) | 0x80) as u8 // RFC 4122 variant 1
     mem_copy(out.data + lc_uuid_pos + 8, &uuid_hash[0], 16)
 
-    // 8. Step B of deterministic signing: append big-endian CS_SuperBlob + CS_CodeDirectory + 4KB SHA-256 page hashes!
+    // 8. Step B of deterministic signing: append big-endian CS_SuperBlob + CS_CodeDirectory + 4KB SHA-256 page hashes
     macho_be32(&out, CSMAGIC_EMBEDDED_SIG)
     macho_be32(&out, sig_sz)
     macho_be32(&out, 1)  // count = 1
@@ -874,7 +869,7 @@ fn emit_macho64(out_path: *u8) {
     buf_u8(&out, 32)                     // hashSize = SHA-256
     buf_u8(&out, 2)                      // hashType = CS_HASHTYPE_SHA256
     buf_u8(&out, 0)                      // platform = 0
-    buf_u8(&out, 12)                     // pageSize = log2(4096) = 12 (always 4KB!)
+    buf_u8(&out, 12)                     // pageSize = log2(4096) = 12 (always 4KB)
     macho_be32(&out, 0)                  // spare2
     macho_be32(&out, 0)                  // scatterOffset
     macho_be32(&out, 0)                  // teamOffset

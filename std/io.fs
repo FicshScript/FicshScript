@@ -7,9 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/io.fs — General-Purpose I/O & Formatting (Zero libc dependency!)
-// =============================================================================
+// std/io.fs - General-Purpose I/O & Formatting (Zero libc dependency)
 
 import std.os
 import std.mem

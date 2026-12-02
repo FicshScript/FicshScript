@@ -5,13 +5,10 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — AArch64 Host CPU Feature Detection
-// =============================================================================
+// FicshScript Compiler (ficshc) - AArch64 Host CPU Feature Detection
 // Detects ARMv8.1-A LSE atomics for `--cpu=native` on AArch64 hosts:
 //   - macOS Apple Silicon: sysctlbyname("hw.optional.arm.FEAT_LSE")
 //   - Linux AArch64:       /proc/self/auxv AT_HWCAP (16) bit 8 (HWCAP_ATOMICS)
-// =============================================================================
 
 @cfg(os == "macos")
 @link_name("sysctlbyname")

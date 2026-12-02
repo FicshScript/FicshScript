@@ -5,9 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Host x86-64 Native CPU Capability Detection
-// =============================================================================
+// FicshScript Compiler (ficshc) - Host x86-64 Native CPU Capability Detection
 
 fn host_arch() -> i64 {
     return ARCH_X86_64
@@ -37,7 +35,7 @@ fn host_detect_cpu_native() -> u64 {
         if (ecx & (1 << 22)) != 0 { feats = feats | (CPU_FEAT_MOVBE as u64) }
         if (ecx & (1 << 23)) != 0 { feats = feats | (CPU_FEAT_POPCNT as u64) }
 
-        // Only enable AVX/FMA/F16C/AVX2 if BOTH OSXSAVE (ECX bit 27) AND XCR0[2:1] == 0b11!
+        // Only enable AVX/FMA/F16C/AVX2 if BOTH OSXSAVE (ECX bit 27) AND XCR0[2:1] == 0b11
         if (ecx & (1 << 27)) != 0 {
             let xcr0 = __xgetbv(0)
             if (xcr0 & (6 as u64)) == (6 as u64) {

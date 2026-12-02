@@ -7,20 +7,17 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Tiered Runtime Memory Verification
-// =============================================================================
+// FicshScript Compiler (ficshc) - Tiered Runtime Memory Verification
 // Implements all 4 runtime memory tiers:
 //   --memory=off        (0): Zero checks, zero hooks, bare-metal speed
-//   --memory=fast       (1): DEFAULT (even in -O2!). Slice bounds checks,
+//   --memory=fast       (1): DEFAULT (even in -O2). Slice bounds checks,
 //                            null-deref traps, O(1) alloc/free double-free &
 //                            invalid-free traps, and exit leak summary
 //   --memory=strict     (2): Adds compiler-emitted MemCheck on heap accesses,
 //                            fast [min,max) external FFI bypass, 0xDD poison +
 //                            quarantine UAF & heap buffer overflow detection
 //   --memory=provenance (3): Adds spatial+temporal pointer-arithmetic provenance
-//                            verification (catches cross-object overflow!)
-// =============================================================================
+//                            verification (catches cross-object overflow)
 
 var g_rt_fn_trap: i64 = -1
 var g_rt_fn_on_alloc: i64 = -1
@@ -87,7 +84,7 @@ fn win_tokens_main_has_params() -> bool {
     return false
 }
 
-// Inject Win64 CRT command-line parser so `main(argc, argv)` works natively on Windows (all memory modes!)
+// Inject Win64 CRT command-line parser so `main(argc, argv)` works natively on Windows (all memory modes)
 fn win_crt_inject_args_helper() {
     var src: Buf
     buf_init(&src, 4096)
@@ -267,7 +264,7 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "    __ficsh_rt_abort()")
     rt_emit_line(&src, "}")
 
-    // Cache-friendly 32-byte AoS allocation registry (1 cache line per slot!)
+    // Cache-friendly 32-byte AoS allocation registry (1 cache line per slot)
     rt_emit_line(&src, "struct __FicshRtEnt {")
     rt_emit_line(&src, "    ptr: u64,")
     rt_emit_line(&src, "    sz: i64,")
@@ -290,7 +287,7 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "@inline(never)")
     rt_emit_line(&src, "fn __ficsh_rt_enable_mt() { atomic_store_ord(&__ficsh_rt_mt_on, 1 as i32, 4) }")
 
-    // Synchronization helpers: compiled out completely when --single-threaded!
+    // Synchronization helpers: compiled out completely when --single-threaded
     if g_single_threaded == 0 {
         rt_emit_line(&src, "@inline(always)")
         rt_emit_line(&src, "fn __ficsh_rt_lock_acq() -> bool {")
@@ -322,10 +319,10 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "}")
 
     if g_mem_mode == 1 {
-        // --memory=fast: 64-shard cache-line-aligned, dynamically growable 32-byte AoS hash table!
+        // --memory=fast: 64-shard cache-line-aligned, dynamically growable 32-byte AoS hash table
         // Each shard starts with 128 slots in .bss (64 * 128 = 8192 = 256KB total, zero startup mmap)
         // and grows/compacts independently via raw mmap. Direct 512KB slab striping ((p >> 19) & 63)
-        // maps 64 consecutive allocator slabs to 64 strictly distinct shards (0% collisions!).
+        // maps 64 consecutive allocator slabs to 64 strictly distinct shards (0% collisions).
         rt_emit_line(&src, "@align(128)")
         rt_emit_line(&src, "struct __FicshRtShard {")
         rt_emit_line(&src, "    lock: u32,")
@@ -603,8 +600,8 @@ fn mem_rt_inject_source() {
         rt_emit_line(&src, "    return code")
         rt_emit_line(&src, "}")
     } else {
-        // --memory=strict & --memory=provenance: thread-safe, dynamically growable AoS records + hash index!
-        // Single-threaded fast path keeps MRU cache; MT mode uses locked hash/interval lookup (zero torn reads!).
+        // --memory=strict & --memory=provenance: thread-safe, dynamically growable AoS records + hash index
+        // Single-threaded fast path keeps MRU cache; MT mode uses locked hash/interval lookup (zero torn reads).
         rt_emit_line(&src, "var __ficsh_rt_mru_base: u64 = 0")
         rt_emit_line(&src, "var __ficsh_rt_mru_end: u64 = 0")
         rt_emit_line(&src, "var __ficsh_rt_lc: [64]i32")
@@ -965,7 +962,7 @@ fn mem_rt_inject_source() {
         rt_emit_line(&src, "    let rec = __ficsh_rt_rec")
         rt_emit_line(&src, "    let mask = __ficsh_rt_ht_mask")
         rt_emit_line(&src, "    let cap = __ficsh_rt_ht_cap")
-        // Fast O(1) base-pointer hash lookup first!
+        // Fast O(1) base-pointer hash lookup first
         rt_emit_line(&src, "    let x = (bp >> 4) ^ (bp >> 17)")
         rt_emit_line(&src, "    var slot = ((x * (2654435761 as u64)) as i64) & mask")
         rt_emit_line(&src, "    var saw_freed: bool = false")
@@ -1077,7 +1074,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         let op = inst.op
 
         if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
-            // Reset per-BB non-null & intra-block provenance base on control-flow boundaries!
+            // Reset per-BB non-null & intra-block provenance base on control-flow boundaries
             if op == IROp.Label {
                 v = 0
                 while v < vc {
@@ -1203,7 +1200,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             continue
         }
 
-        // Buffer Arg instructions so we can inspect/hook @alloc, @free, @realloc!
+        // Buffer Arg instructions so we can inspect/hook @alloc, @free, @realloc
         if op == IROp.Arg {
             pass_arg_reserve(pend_cnt + 1)
             g_pass_arg_a[pend_cnt] = start + i
@@ -1233,7 +1230,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if type_is_int(a1.tid) { alloc_sz_v = a1.a }
             }
 
-            // Pre-call hook for @free (checks + poisons) or @realloc (validates alive without poisoning!)
+            // Pre-call hook for @free (checks + poisons) or @realloc (validates alive without poisoning)
             if role == AllocRole.Free && free_ptr_v >= 0 && g_rt_fn_on_free >= 0 {
                 let line_v = vc; vc += 1
                 ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
@@ -1266,7 +1263,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             g_ir[orig].sret = inst.sret
             g_ir[orig].line = inst.line
 
-            // Post-call hook for @alloc or @realloc (registers pointer, size & source line!)
+            // Post-call hook for @alloc or @realloc (registers pointer, size & source line)
             if role == AllocRole.Alloc && inst.dst >= 0 && g_rt_fn_on_alloc >= 0 {
                 var sz_v = alloc_sz_v
                 if sz_v < 0 {
@@ -1292,7 +1289,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if op == IROp.Call && g_rt_fn_on_alloc >= 0 {
                     // Internal FicshScript @realloc (e.g. heap_realloc) already freed old_ptr via hooked
                     // @free BEFORE returning it to the free list; only refresh new_ptr's line metadata
-                    // so we never race with another thread reusing old_ptr!
+                    // so we never race with another thread reusing old_ptr
                     ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_PTR_U8)
                     ir_emit(IROp.Arg, -1, sz_v, -1, 1, TID_I64)
                     ir_emit(IROp.Arg, -1, line_v, -1, 2, TID_I64)

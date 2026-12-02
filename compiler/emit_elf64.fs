@@ -5,18 +5,15 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — Native ELF64 Emitter (x86-64 & AArch64)
-// =============================================================================
+// FicshScript Compiler (ficshc) - Native ELF64 Emitter (x86-64 & AArch64)
 // Zero external linker! Emits:
 //   - Linux x86-64:    ET_EXEC (4KB align) or --shared ET_DYN .so (4KB align)
-//   - Linux AArch64:   ET_DYN PIE / --shared .so (64KB align -> 4K/16K/64K kernels!)
+//   - Linux AArch64:   ET_DYN PIE / --shared .so (64KB align -> 4K/16K/64K kernels)
 //   - Android AArch64: ET_DYN PIE / --shared JNI .so (16KB align -> Android 15+,
-//                      /system/bin/linker64, mandatory section headers even at -Oz!)
+//                      /system/bin/linker64, mandatory section headers even at -Oz)
 //   - Always emits PT_GNU_STACK (RW, non-executable stack), PT_PHDR on PIE,
 //     populated SysV DT_HASH + .dynsym for @export symbols, DT_SONAME, and
 //     R_X86_64_GLOB_DAT / R_AARCH64_GLOB_DAT eager GOT relocations.
-// =============================================================================
 
 const ELF_VADDR_BASE = 0x00400000
 
@@ -189,7 +186,7 @@ fn elf_write_shdr_b(out: *Buf, sz: i64, link: i64, info: i64, align: i64, entsz:
 
 // Append ELF64 section headers (and optional .symtab/.strtab when g_emit_debug != 0).
 // Always emitted on --shared and OS_ANDROID even under -Oz so Bionic API 26+ loader
-// section-header validation passes!
+// section-header validation passes
 fn elf_append_sections(out: *Buf, lay: *ElfSecLayout) {
     let need_sections = g_emit_debug != 0 || g_emit_shared != 0 || g_target_os == OS_ANDROID
     if !need_sections {
@@ -384,7 +381,7 @@ fn emit_elf64_static(out_path: *u8) {
     var phnum: i64 = 3           // PT_LOAD RX, PT_LOAD RW, PT_GNU_STACK
     if is_arm64 {
         e_machine = 0xB7         // EM_AARCH64
-        page_align = 0x10000     // 64KB: loads on 4K, 16K & 64K ARM64 kernels!
+        page_align = 0x10000     // 64KB: loads on 4K, 16K & 64K ARM64 kernels
     }
     if is_pie {
         e_type = 3               // ET_DYN (static PIE)
@@ -433,7 +430,7 @@ fn emit_elf64_static(out_path: *u8) {
     // PT_LOAD 1: RW (.data + .bss)
     elf_write_phdr(&out, 1 | (6 << 32), rw_file_off, rw_vaddr, data_len, rw_memsz)
     elf_phdr_align(&out, page_align)
-    // PT_GNU_STACK (0x6474E551): PF_R | PF_W (non-executable stack!)
+    // PT_GNU_STACK (0x6474E551): PF_R | PF_W (non-executable stack)
     elf_write_phdr(&out, 0x6474E551 | (6 << 32), 0, 0, 0, 0)
     elf_phdr_align(&out, 16)
 
@@ -446,7 +443,7 @@ fn emit_elf64_static(out_path: *u8) {
         buf_zeros(&out, rw_file_off - out.len)
         buf_bytes(&out, g_data_buf.data, data_len)
     } else {
-        // Ensure file covers rw_file_off so p_offset <= file_size (Linux kernel requirement!)
+        // Ensure file covers rw_file_off so p_offset <= file_size (Linux kernel requirement)
         buf_zeros(&out, rw_file_off - out.len)
     }
 
@@ -655,7 +652,7 @@ fn emit_elf64_dynamic(out_path: *u8) {
     elf_write_ehdr(&out, e_type, e_machine, entry_vaddr, phnum)
 
     if !is_shared {
-        // 1. PT_PHDR (6) — required by Bionic & glibc on PIE executables to compute load bias
+        // 1. PT_PHDR (6) - required by Bionic & glibc on PIE executables to compute load bias
         elf_write_phdr(&out, 6 | (4 << 32), 0x40, vaddr_base + 0x40, phnum * 56, phnum * 56)
         elf_phdr_align(&out, 8)
         // 2. PT_INTERP (3)

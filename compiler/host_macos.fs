@@ -5,13 +5,10 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// =============================================================================
-// FicshScript Compiler (ficshc) — macOS Host OS Shim (libSystem.B.dylib)
-// =============================================================================
+// FicshScript Compiler (ficshc) - macOS Host OS Shim (libSystem.B.dylib)
 // Shared across Apple Silicon (aarch64-macos) and Intel (x86_64-macos).
 // Translates compiler POSIX flags (O_WRONLY_CREAT_TRUNC=0x241 -> Darwin 0x601)
-// and uses variadic open() so `mode` goes on the stack on DarwinARM64!
-// =============================================================================
+// and uses variadic open() so `mode` goes on the stack on DarwinARM64
 
 @link_name("read")
 extern "libSystem.B.dylib" fn host_mac_read(fd: i32, buf: *u8, n: u64) -> i64

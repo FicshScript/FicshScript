@@ -7,9 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// =============================================================================
-// std/fmt.fs — Zero-Dependency String Builder & Number Parsing/Formatting
-// =============================================================================
+// std/fmt.fs - Zero-Dependency String Builder & Number Parsing/Formatting
 
 import std.mem
 

@@ -1,94 +1,90 @@
-# FicshScript Standard Library Reference (`std/`)
+# FicshScript Standard Library (`std/`)
 
-All modules in `std/` are written in pure FicshScript with **zero `libc` dependency** and target both **Linux x86-64** (direct syscalls) and **Windows x86-64** (`kernel32.dll` / `ws2_32.dll`).
+The standard library is written in FicshScript and supports all six targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency (only `std/sync` imports `libc.so.6` for `pthread_create`/`pthread_join`/`pthread_detach`). On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`).
 
-Under [FSPL-1.0 Section 5.2](../LICENSE.md), all `std/` modules are **Runtime Components**: code compiled into your executables may be distributed under any license you choose.
+Under [FSPL-1.0 Section 5.2](../LICENSE.md), all `std/` files are Runtime Components: binaries compiled from your code may be distributed under any license.
 
-Import modules directly or with a namespace alias:
+Import modules directly or with a local alias:
 
 ```ficsh
 import std.io
 import std.mem as mem
 ```
 
-### Module Index
+## Module Index
 
 | Module | Summary |
 |---|---|
-| [`std.os`](#stdos) | Low-level OS I/O, virtual memory (`os_mmap`), monotonic clock, sleep, `rdtsc`, exit |
-| [`std.io`](#stdio) | Zero-libc stdout/stderr printing for strings, integers, hex, and floating-point |
-| [`std.fmt`](#stdfmt) | Dynamic `StrBuf` string builder and integer parsing |
-| [`std.mem`](#stdmem) | Thread-safe 64-shard heap allocator, `Arena`, generational `Pool[T]`, bytes/strings/FNV-1a |
+| [`std.os`](#stdos) | File I/O, virtual memory (`os_mmap`), monotonic clock, sleep, `os_rdtsc`, `os_page_size`, exit |
+| [`std.io`](#stdio) | Stdout/stderr printing for strings, integers, hex, and floats |
+| [`std.fmt`](#stdfmt) | Growable `StrBuf` string builder and decimal `i64` parsing |
+| [`std.mem`](#stdmem) | Thread-safe 64-shard heap allocator, `Arena`, generational `Pool[T]`, byte/string/FNV-1a helpers |
 | [`std.collections`](#stdcollections) | Generic `Vec[T]`, `RingBuf[T]`, and open-addressed `MapI64[V]` |
 | [`std.math`](#stdmath) | Math constants, min/max/abs/clamp/floor, `sin_f64`/`cos_f64`, `dot_f32x4`, `Rng64` |
-| [`std.sync`](#stdsync) | Atomics, native OS `Thread`, `SpinLock`/`Mutex`/`RWLock`/`CondVar`/`Semaphore`/`Barrier`/`Once`, `Channel[T]`, `ThreadPool`, `parallel_for` |
-| [`std.net`](#stdnet) | Cross-platform IPv4 TCP client & server sockets |
-| [`std.testing`](#stdtesting) | Minimal unit test assertions and exit-code reporting |
-
----
+| [`std.sync`](#stdsync) | Atomics, OS `Thread`, `SpinLock`/`Mutex`/`RWLock`/`CondVar`/`Semaphore`/`Barrier`/`Once`, `Channel[T]`, `ThreadPool`, `parallel_for` |
+| [`std.net`](#stdnet) | Cross-platform IPv4 TCP sockets |
+| [`std.testing`](#stdtesting) | Minimal test assertions and pass/fail exit status |
 
 ## `std.os`
 
-Cross-platform OS primitives (Linux syscalls / Windows `kernel32.dll`).
+Low-level OS primitives backed by direct syscalls on Linux/Android, `libSystem.B.dylib` on macOS, and `kernel32.dll` on Windows.
 
 ### Constants
 
-- `OS_STDIN = 0`, `OS_STDOUT = 1`, `OS_STDERR = 2`
-- `OS_O_RDONLY = 0`, `OS_O_WRONLY = 1`, `OS_O_RDWR = 2`, `OS_O_CREAT = 0x40`, `OS_O_TRUNC = 0x200`, `OS_O_APPEND = 0x400`, `OS_O_WRONLY_CREAT_TRUNC = 0x241`
-- `OS_PROT_RW = 3`, `OS_MAP_PRIV_ANON = 0x22`, `OS_CLOCK_MONOTONIC = 1`
+- File descriptors: `OS_STDIN = 0`, `OS_STDOUT = 1`, `OS_STDERR = 2`
+- Open access modes: `OS_O_RDONLY = 0`, `OS_O_WRONLY = 1`, `OS_O_RDWR = 2`
+- Open flags (OS-adjusted via `@cfg`): `OS_O_CREAT` (`0x200` on macOS, `0x40` elsewhere), `OS_O_TRUNC` (`0x400` on macOS, `0x200` elsewhere), `OS_O_APPEND` (`0x8` on macOS, `0x400` elsewhere), `OS_O_WRONLY_CREAT_TRUNC` (`0x601` on macOS, `0x241` elsewhere)
+- Memory/clock constants: `OS_PROT_RW = 3`, `OS_MAP_PRIV_ANON` (`0x1002` on macOS, `0x22` elsewhere), `OS_CLOCK_MONOTONIC` (`6` on macOS, `1` elsewhere)
 
 ### Functions
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `os_read(fd: i64, buf: *u8, len: i64) -> i64` | Reads up to `len` bytes into `buf`; returns bytes read or `< 0` on error. |
-| `os_write(fd: i64, buf: *const u8, len: i64) -> i64` | Writes up to `len` bytes from `buf`; returns bytes written or `< 0`. |
-| `os_open(path: *const u8, flags: i64, mode: i64) -> i64` | Opens a file (Linux syscall `open` / Windows `CreateFileA`; returns `< 0` on error). |
-| `os_close(fd: i64) -> i64` | Closes a file descriptor / handle (`0` on success, `< 0` on error). |
-| `os_mmap(len: i64) -> *u8` | Maps `len` bytes of anonymous read-write virtual memory (`mmap` / `VirtualAlloc`). Returns `null` on failure. |
-| `os_munmap(ptr: *u8, len: i64) -> i64` | Releases memory mapped by `os_mmap` (`munmap` / `VirtualFree`). |
-| `os_exit(code: i64)` | Immediately terminates the process with exit code `code`. |
+| `os_read(fd: i64, buf: *u8, len: i64) -> i64` | Reads up to `len` bytes into `buf`; returns byte count or `< 0` on error. |
+| `os_write(fd: i64, buf: *const u8, len: i64) -> i64` | Writes up to `len` bytes from `buf`; returns byte count or `< 0`. |
+| `os_open(path: *const u8, flags: i64, mode: i64) -> i64` | Opens a file (Linux `open`/`openat`, macOS `open`, Windows `CreateFileA`). Returns fd/handle or `< 0` on error. |
+| `os_close(fd: i64) -> i64` | Closes a descriptor/handle (`0` on success, `< 0` on error). |
+| `os_mmap(len: i64) -> *u8` | Allocates `len` bytes of anonymous read-write virtual memory (`mmap` / `VirtualAlloc`). Returns `null` on failure. |
+| `os_munmap(ptr: *u8, len: i64) -> i64` | Releases memory allocated by `os_mmap` (`munmap` / `VirtualFree`). |
+| `os_exit(code: i64)` | Terminates the process immediately with `code`. |
 | `os_clock_ns() -> i64` | Monotonic timestamp in nanoseconds (`clock_gettime` / `QueryPerformanceCounter`). |
 | `os_sleep_ms(ms: i64)` | Sleeps the calling thread for `ms` milliseconds. |
-| `os_rdtsc() -> u64` | Reads the x86-64 hardware timestamp counter (`rdtsc`). |
-
----
+| `os_rdtsc() -> u64` | Reads the hardware counter (`rdtsc` on x86-64, `CNTVCT_EL0` on AArch64). |
+| `os_page_size() -> i64` | Returns the runtime OS page size (4 KB, 16 KB, or 64 KB), cached after the first call. |
 
 ## `std.io`
 
-Zero-libc printing to stdout (`OS_STDOUT`) and stderr (`OS_STDERR`). Strings are null-terminated `*const u8`.
+Unbuffered writing to `OS_STDOUT` and `OS_STDERR`. Strings are NUL-terminated `*const u8`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `io_write_all(fd: i64, ptr: *const u8, len: i64)` | Loops `os_write` until all `len` bytes are written. |
-| `io_print(s: *const u8)` | Prints `s` to stdout without a trailing newline. |
-| `io_println(s: *const u8)` | Prints `s` followed by `\n` to stdout. |
-| `io_eprint(s: *const u8)` | Prints `s` to stderr without a trailing newline. |
-| `io_eprintln(s: *const u8)` | Prints `s` followed by `\n` to stderr. |
-| `io_print_i64(v: i64)` | Prints a signed 64-bit decimal integer to stdout. |
-| `io_print_hex(v: u64)` | Prints `0x`-prefixed hexadecimal `u64` to stdout. |
-| `io_print_f64(v_in: f64, decimals: i64)` | Prints a `f64` to stdout with `decimals` fractional digits. |
-
----
+| `io_write_all(fd: i64, ptr: *const u8, len: i64)` | Loops `os_write` until all `len` bytes are written or an error occurs. |
+| `io_print(s: *const u8)` | Writes `s` to stdout. |
+| `io_println(s: *const u8)` | Writes `s` followed by `\n` to stdout. |
+| `io_eprint(s: *const u8)` | Writes `s` to stderr. |
+| `io_eprintln(s: *const u8)` | Writes `s` followed by `\n` to stderr. |
+| `io_print_i64(v: i64)` | Writes signed decimal `v` to stdout (handles `i64` min safely). |
+| `io_print_hex(v: u64)` | Writes 16-digit `0x`-prefixed lowercase hex to stdout. |
+| `io_print_f64(v_in: f64, decimals: i64)` | Writes `v_in` to stdout with `decimals` fractional digits. |
 
 ## `std.fmt`
 
-Dynamic string formatting buffer and integer parser.
+Dynamic NUL-terminated string buffer and signed integer parser.
 
 ### `struct StrBuf`
 
 Fields: `data: *u8`, `len: i64`, `cap: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `strbuf_init(sb: *StrBuf, initial_cap: i64)` | Allocates backing buffer with at least `initial_cap` bytes. |
-| `strbuf_free(sb: *StrBuf)` | Frees backing buffer and resets fields. |
-| `strbuf_reserve(sb: *StrBuf, extra: i64)` | Ensures space for at least `extra` additional bytes. |
-| `strbuf_push_byte(sb: *StrBuf, b: u8)` | Appends one byte and keeps the buffer null-terminated. |
-| `strbuf_push_cstr(sb: *StrBuf, s: *const u8)` | Appends a null-terminated string. |
-| `strbuf_push_i64(sb: *StrBuf, v: i64)` | Formats and appends a signed 64-bit decimal integer. |
-| `strbuf_cstr(sb: *StrBuf) -> *u8` | Returns a null-terminated `*u8` view of the buffer. |
-| `fmt_parse_i64(s: *const u8, out: *i64) -> bool` | Parses a signed decimal `i64` into `*out`; returns `false` on invalid input. |
+| `strbuf_init(sb: *StrBuf, initial_cap: i64)` | Allocates backing storage (minimum 32 bytes) and NUL-terminates it. |
+| `strbuf_free(sb: *StrBuf)` | Frees backing storage and resets fields. |
+| `strbuf_reserve(sb: *StrBuf, extra: i64)` | Grows capacity geometrically to fit at least `extra` additional bytes plus NUL. |
+| `strbuf_push_byte(sb: *StrBuf, b: u8)` | Appends one byte and preserves NUL termination. |
+| `strbuf_push_cstr(sb: *StrBuf, s: *const u8)` | Appends a NUL-terminated string. |
+| `strbuf_push_i64(sb: *StrBuf, v: i64)` | Formats and appends signed decimal `v`. |
+| `strbuf_cstr(sb: *StrBuf) -> *u8` | Returns `sb.data` as a NUL-terminated `*u8`. |
+| `fmt_parse_i64(s: *const u8, out: *i64) -> bool` | Parses optional sign and decimal digits into `out[0]`; returns `false` on invalid input. |
 
 ### Example
 
@@ -113,156 +109,145 @@ fn main() -> i64 {
 }
 ```
 
----
-
 ## `std.mem`
 
-Thread-safe 64-shard 22-class O(1) slab heap allocator (annotated with `@alloc`/`@free`/`@realloc` for static & runtime verification), bump `Arena`, generational `Pool[T]`, and byte/string utilities.
+64-shard slab heap allocator (22 size classes up to 32 KB, direct page-aligned `os_mmap` above 32 KB), bump `Arena`, generational `Pool[T]`, and byte/string utilities.
 
 ### Heap Allocator
 
-| Function | Attributes | Description |
+| Signature | Attributes | Behavior |
 |---|---|---|
-| `heap_alloc(size: i64) -> *u8` | `@alloc` | Allocates `size` bytes (returns `null` on failure or `size <= 0`). Small blocks (≤ 32 KB) use 64 thread-stack-sharded slab arenas; larger blocks use `os_mmap`. |
-| `heap_free(ptr: *u8)` | `@free(0)` | Frees a pointer returned by `heap_alloc` or `heap_realloc` (`null` is a safe no-op). Cross-thread frees are supported. |
-| `heap_realloc(ptr: *u8, new_size: i64) -> *u8` | `@realloc(0)` | Resizes an existing allocation (behaves like `heap_alloc` if `ptr == null`, frees if `new_size <= 0`). |
-| `mem_enable_mt()` | — | Explicitly activates multithreaded locking mode before externally created threads (e.g. C FFI / `pthread`) touch the heap. `std.sync` thread creation calls this automatically. |
-| `mem_is_mt() -> bool` | — | Returns `true` if multithreaded allocator mode is active (always `false` under `--single-threaded`). |
+| `heap_alloc(size: i64) -> *u8` | `@alloc` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class). |
+| `heap_free(ptr: *u8)` | `@free(0)` | Frees a block from `heap_alloc`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
+| `heap_realloc(ptr: *u8, new_size: i64) -> *u8` | `@realloc(0)` | Allocates `new_size`, copies `min(old_req, new_size)` bytes, and frees `ptr`. If `ptr == null`, acts as `heap_alloc`. |
+| `mem_enable_mt()` | - | Enables allocator and runtime-verifier locks. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
+| `mem_is_mt() -> bool` | - | Reports whether multithreaded locking is active (always `false` under `--single-threaded`). |
 
 ### Bump Allocator (`struct Arena`)
 
-Fields: `base: *u8`, `pos: i64`, `cap: i64`. Ideal for temporary per-frame or per-request allocations with O(1) bulk reset.
+Fields: `base: *u8`, `pos: i64`, `cap: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `arena_init(a: *Arena, cap: i64)` | Reserves a backing slab of `cap` bytes. |
-| `arena_destroy(a: *Arena)` | Frees the arena backing memory. |
-| `arena_reset(a: *Arena)` | Resets `pos = 0` in O(1) without freeing the backing slab. |
-| `arena_push(a: *Arena, size: i64, align: i64) -> *u8` | Allocates `size` bytes aligned to power-of-two `align` (returns `null` if full). |
+| `arena_init(a: *Arena, cap: i64)` | Maps a backing buffer of `cap` bytes via `os_mmap`. |
+| `arena_destroy(a: *Arena)` | Unmaps the backing buffer and clears fields. |
+| `arena_reset(a: *Arena)` | Resets `pos = 0` in O(1) without releasing the buffer. |
+| `arena_push(a: *Arena, size: i64, align: i64) -> *u8` | Bumps `pos` to `align` and returns `size` bytes, or `null` if out of space. |
 
-### Generational Object Pool (`struct Pool[T]`, `struct Handle[T]`)
+### Generational Pool (`struct Pool[T]`, `struct Handle[T]`)
 
-Prevents ABA/dangling-handle bugs using `(idx: u32, gen: u32)` handles.
+`Handle[T]` fields: `idx: u32`, `gen: u32` (`gen == 0` indicates an invalid/full handle).
+`Pool[T]` fields: `data: *T`, `gens: *u32`, `alive: *u8`, `cap: i64`, `count: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
 | `pool_init[T](p: *Pool[T], cap: i64)` | Allocates a fixed-capacity pool of `cap` slots. |
-| `pool_destroy[T](p: *Pool[T])` | Frees pool storage. |
-| `pool_insert[T](p: *Pool[T], val: T) -> Handle[T]` | Inserts `val` and returns a generational `Handle[T]` (`gen == 0` if full). |
-| `pool_get[T](p: *Pool[T], h: Handle[T]) -> *T` | Returns `*T` if `h` is still live and matches generation, else `null`. |
-| `pool_remove[T](p: *Pool[T], h: Handle[T]) -> bool` | Removes the entry and increments its generation; returns `false` if already stale. |
+| `pool_destroy[T](p: *Pool[T])` | Frees backing arrays and resets `cap`/`count`. |
+| `pool_insert[T](p: *Pool[T], val: T) -> Handle[T]` | Inserts `val` into the first free slot; returns `{ idx: 0, gen: 0 }` if full. |
+| `pool_get[T](p: *Pool[T], h: Handle[T]) -> *T` | Returns `*T` if `h` is live and matches the slot generation, else `null`. |
+| `pool_remove[T](p: *Pool[T], h: Handle[T]) -> bool` | Marks the slot free and bumps its generation; returns `false` if stale. |
 
-### Byte, String & Hash Helpers
+### Byte, String, and Hash Helpers
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` | Copies `len` bytes from `src` to `dst`. |
+| `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` | Copies `len` bytes (word-at-a-time fast path plus byte tail). |
 | `mem_set_bytes(dst: *u8, val: u8, len: i64)` | Fills `len` bytes at `dst` with `val`. |
-| `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64` | Lexicographically compares `len` bytes (`< 0`, `0`, `> 0`). |
-| `str_len(s: *const u8) -> i64` | Returns length of a null-terminated byte string. |
-| `str_equal(a: *const u8, b: *const u8) -> bool` | Compares two null-terminated strings for equality. |
-| `hash_fnv1a(p: *const u8, len: i64) -> u64` | Computes 64-bit FNV-1a hash of `[p .. p+len)`. |
-
----
+| `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64` | Unsigned lexicographical comparison (`< 0`, `0`, `> 0`). |
+| `str_len(s: *const u8) -> i64` | Length of a NUL-terminated byte string. |
+| `str_equal(a: *const u8, b: *const u8) -> bool` | Equality check for two NUL-terminated byte strings. |
+| `hash_fnv1a(p: *const u8, len: i64) -> u64` | 64-bit FNV-1a hash over `[p .. p + len)`. |
 
 ## `std.collections`
 
-Generic value-typed containers backed by `std.mem`.
+Generic value containers backed by `std.mem`. Remember to pass explicit type arguments (e.g. `vec_push[i64](&v, 42)`).
 
 ### `struct Vec[T]`
 
 Fields: `data: *T`, `len: i64`, `cap: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `vec_init[T](v: *Vec[T], initial_cap: i64)` | Initializes a growable vector with `initial_cap` elements. |
-| `vec_free[T](v: *Vec[T])` | Frees backing storage and zeroes fields. |
-| `vec_push[T](v: *Vec[T], item: T)` | Appends `item`, growing capacity geometrically as needed. |
-| `vec_pop[T](v: *Vec[T]) -> T` | Removes and returns the last element (caller must ensure `v.len > 0`). |
-| `vec_slice[T](v: *Vec[T]) -> []T` | Returns a bounds-checked `[]T` slice over `[0..v.len)`. |
+| `vec_init[T](v: *Vec[T], initial_cap: i64)` | Allocates storage (minimum capacity 4). |
+| `vec_free[T](v: *Vec[T])` | Frees `v.data` and resets fields. |
+| `vec_push[T](v: *Vec[T], item: T)` | Appends `item`, doubling capacity when full. |
+| `vec_pop[T](v: *Vec[T]) -> T` | Removes and returns the last element (requires `v.len > 0`). |
+| `vec_slice[T](v: *Vec[T]) -> []T` | Returns a slice over `v.data[0..v.len]`. |
 
 ### `struct RingBuf[T]`
 
 Fixed-capacity FIFO ring buffer. Fields: `data: *T`, `cap: i64`, `head: i64`, `tail: i64`, `len: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `ring_init[T](r: *RingBuf[T], cap: i64)` | Allocates a ring buffer of capacity `cap`. |
+| `ring_init[T](r: *RingBuf[T], cap: i64)` | Allocates a ring buffer (minimum capacity 4). |
 | `ring_free[T](r: *RingBuf[T])` | Frees backing storage. |
 | `ring_push[T](r: *RingBuf[T], item: T) -> bool` | Enqueues `item`; returns `false` if full. |
-| `ring_pop[T](r: *RingBuf[T], out: *T) -> bool` | Dequeues oldest element into `*out`; returns `false` if empty. |
+| `ring_pop[T](r: *RingBuf[T], out: *T) -> bool` | Dequeues oldest element into `out[0]`; returns `false` if empty. |
 
 ### `struct MapI64[V]`
 
-Open-addressed hash map with `i64` keys and generic `V` values. Fields: `keys: *i64`, `vals: *V`, `used: *u8`, `cap: i64`, `len: i64`.
+Fixed-capacity open-addressed hash table mapping `i64` keys to `V`. Fields: `keys: *i64`, `vals: *V`, `used: *u8`, `cap: i64`, `len: i64`.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `map_init[V](m: *MapI64[V], cap_pow2: i64)` | Initializes the table (`cap_pow2` should be a power of 2, e.g. `64`, `256`). |
-| `map_free[V](m: *MapI64[V])` | Frees internal arrays. |
-| `map_put[V](m: *MapI64[V], key: i64, val: V) -> bool` | Inserts or updates `key -> val`; returns `false` if table is full. |
-| `map_get[V](m: *MapI64[V], key: i64, out: *V) -> bool` | Looks up `key` and writes value to `*out`; returns `false` if absent. |
-
----
+| `map_init[V](m: *MapI64[V], cap_pow2: i64)` | Rounds capacity up to a power of two (minimum 16) and allocates arrays. |
+| `map_free[V](m: *MapI64[V])` | Frees internal arrays and resets fields. |
+| `map_put[V](m: *MapI64[V], key: i64, val: V) -> bool` | Inserts or updates `key`; returns `false` if the table is full. |
+| `map_get[V](m: *MapI64[V], key: i64, out: *V) -> bool` | Looks up `key` and writes to `out[0]`; returns `false` if missing. |
 
 ## `std.math`
 
-Pure-FicshScript math helpers, SIMD dot product, and fast PRNG (zero `libm` dependency).
+Pure FicshScript math helpers, SIMD dot product, and 64-bit PRNG (no `libm` dependency).
 
-### Constants
+Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`.
 
-- `MATH_PI: f64 = 3.141592653589793`
-- `MATH_TAU: f64 = 6.283185307179586`
-- `MATH_HALF_PI: f64 = 1.5707963267948966`
-
-### Functions & `struct Rng64`
-
-| Function | Description |
+| Signature | Behavior |
 |---|---|
 | `min_i64(a: i64, b: i64) -> i64` / `max_i64(a: i64, b: i64) -> i64` | Integer min/max. |
 | `abs_i64(x: i64) -> i64`, `abs_f64(x: f64) -> f64`, `abs_f32(x: f32) -> f32` | Absolute value. |
 | `clamp_f64(x: f64, lo: f64, hi: f64) -> f64`, `clamp_f32(x: f32, lo: f32, hi: f32) -> f32` | Clamps `x` to `[lo, hi]`. |
-| `floor_f64(x: f64) -> f64` | Largest integral `f64` ≤ `x`. |
-| `sin_f64(x_in: f64) -> f64`, `cos_f64(x: f64) -> f64` | Range-reduced polynomial sine and cosine. |
-| `dot_f32x4(a: f32x4, b: f32x4) -> f32` | 4-lane SSE2 SIMD dot product. |
-| `rng_init(r: *Rng64, seed: u64)` | Seeds a 64-bit xorshift64\* generator. |
-| `rng_next(r: *Rng64) -> u64` | Generates next pseudo-random `u64`. |
-
----
+| `floor_f64(x: f64) -> f64` | Largest integral `f64` <= `x`. |
+| `sin_f64(x_in: f64) -> f64`, `cos_f64(x: f64) -> f64` | Range-reduced 11th-order Taylor sine and cosine. |
+| `dot_f32x4(a: f32x4, b: f32x4) -> f32` | 4-lane SIMD dot product (`f32x4.hadd(a * b)`). |
+| `struct Rng64 { state: u64 }` | PRNG state struct. |
+| `rng_init(r: *Rng64, seed: u64)` | Seeds xorshift64* (replaces seed `0` with a non-zero default). |
+| `rng_next(r: *Rng64) -> u64` | Returns the next pseudo-random `u64`. |
 
 ## `std.sync`
 
-First-class explicit C-like multithreading across Linux (`clone`/futex) and Windows (`CreateThread`/`SRWLOCK`/`CONDITION_VARIABLE`). See [docs/concurrency.md](concurrency.md) for the formal memory model.
+Atomics, OS threads, locks, channels, thread pool, and `parallel_for` across Linux (`libc.so.6` pthreads + kernel futex), Android (`libc.so` pthreads + kernel futex), macOS 14.4+ (`libSystem.B.dylib` pthreads + `os_sync_wait_on_address`), and Windows (`kernel32.dll` `CreateThread` + `SRWLOCK` / `CONDITION_VARIABLE`). See [docs/concurrency.md](concurrency.md) for memory-model details.
 
-### Memory Ordering Constants & Hardware Fences
+### Ordering Constants and Fences
 
 - `ORDER_RELAXED = 0`, `ORDER_ACQUIRE = 1`, `ORDER_RELEASE = 2`, `ORDER_ACQ_REL = 3`, `ORDER_SEQ_CST = 4`
 - `sync_mfence()`, `sync_lfence()`, `sync_sfence()`, `sync_pause()`
-- Compiler builtins: `atomic_load`, `atomic_load_ord`, `atomic_store`, `atomic_store_ord`, `atomic_xchg`, `atomic_xchg_ord`, `atomic_cas`, `atomic_cas_ord`, `atomic_fetch_add/sub/and/or/xor` (`*_ord`), `atomic_fence`, `atomic_fence_ord`.
 
-### Zero-Cost Atomic Wrappers
+### Atomic Wrapper Types
 
 `AtomicBool` (`abool_*`), `AtomicI32` (`ai32_*`), `AtomicU32` (`au32_*`), `AtomicI64` (`ai64_*`), `AtomicU64` (`au64_*`), and `AtomicPtr[T]` (`aptr_*`). Each provides:
 
 - `<pfx>_load`, `<pfx>_load_relaxed`, `<pfx>_load_acquire`
 - `<pfx>_store`, `<pfx>_store_relaxed`, `<pfx>_store_release`
-- `<pfx>_xchg`, `<pfx>_cas` (takes expected value by pointer, updates `*exp` on failure)
-- Integer atomics (`ai32`, `au32`, `ai64`, `au64`) also provide `<pfx>_fetch_add`, `<pfx>_fetch_add_relaxed`, `<pfx>_fetch_sub`, `<pfx>_fetch_and`, `<pfx>_fetch_or`, `<pfx>_fetch_xor`.
+- `<pfx>_xchg`, `<pfx>_cas` (takes `exp: *T`, updates `exp[0]` on failure)
+- Integer types (`ai32`, `au32`, `ai64`, `au64`) also provide `<pfx>_fetch_add`, `<pfx>_fetch_add_relaxed`, `<pfx>_fetch_sub`, `<pfx>_fetch_and`, `<pfx>_fetch_or`, `<pfx>_fetch_xor`.
 
-### Native OS Threads (`struct Thread`)
+### OS Threads (`struct Thread { handle: u64, valid: bool }`)
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `thread_spawn[T](work: fn(*T), ctx: *T) -> Thread` | Spawns a native OS thread running `work(ctx)` (zero heap allocation for launch). |
+| `thread_spawn[T](work: fn(*T), ctx: *T) -> Thread` | Calls `mem_enable_mt()` and starts a native OS thread running `work(ctx)`. |
 | `thread_spawn_raw(entry: fn(*void) -> *void, arg: *void) -> Thread` | Low-level untyped thread spawn. |
-| `thread_valid(t: Thread) -> bool` | Returns `true` if thread creation succeeded. |
-| `thread_join(t: *Thread) -> bool` | Blocks until thread exits and releases OS handle. |
-| `thread_detach(t: *Thread) -> bool` | Detaches thread so resources clean up automatically on exit. |
-| `thread_yield()` | Hints the OS scheduler to yield the current time slice. |
-| `thread_id() -> u64` | Returns the OS thread ID of the caller. |
-| `cpu_count() -> i64` | Returns the number of online logical CPUs. |
+| `thread_valid(t: Thread) -> bool` | True if thread creation succeeded. |
+| `thread_join(t: *Thread) -> bool` | Waits for thread exit and releases the handle. |
+| `thread_detach(t: *Thread) -> bool` | Detaches the thread. |
+| `thread_yield()` | Hints the OS scheduler to yield. |
+| `thread_id() -> u64` | Caller's OS thread ID. |
+| `cpu_count() -> i64` | Number of online logical CPUs. |
 
-### Synchronization Primitives (Zero-Initialized Ready Unless Noted)
+### Synchronization Primitives
+
+`SpinLock`, `Mutex`, `RWLock`, `CondVar`, and `Once` are ready to use when zero-initialized (including local `var m: Mutex` or zeroed globals). `Semaphore` and `Barrier` require `sem_init` / `barrier_init`.
 
 | Type | Functions |
 |---|---|
@@ -271,63 +256,61 @@ First-class explicit C-like multithreading across Linux (`clone`/futex) and Wind
 | `RWLock` | `rwlock_rdlock(rw)`, `rwlock_try_rdlock(rw) -> bool`, `rwlock_rdunlock(rw)`, `rwlock_wrlock(rw)`, `rwlock_try_wrlock(rw) -> bool`, `rwlock_wrunlock(rw)` |
 | `CondVar` | `cond_wait(cv, m)`, `cond_notify_one(cv)`, `cond_notify_all(cv)` |
 | `Semaphore` | `sem_init(s, initial)`, `sem_wait(s)`, `sem_try_wait(s) -> bool`, `sem_post(s)`, `sem_post_n(s, n)` |
-| `Barrier` | `barrier_init(b, count)`, `barrier_wait(b) -> bool` (`true` for exactly one leader thread per generation) |
-| `Once` | `once_run(o, f: fn())` (executes `f` exactly once across all threads) |
+| `Barrier` | `barrier_init(b, count)`, `barrier_wait(b) -> bool` (`true` for one thread per generation) |
+| `Once` | `once_run(o, f: fn())` |
 
 ### Bounded Generic `Channel[T]`
 
-Preallocated ring-buffer MPMC channel (zero per-message heap allocation).
+Fixed-capacity MPMC channel with no per-message allocations.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `chan_init[T](ch: *Channel[T], cap: i64) -> bool` | Allocates a bounded channel of capacity `cap`. |
-| `chan_free[T](ch: *Channel[T])` | Frees channel buffer after all senders/receivers finish. |
-| `chan_close[T](ch: *Channel[T])` | Closes channel and wakes all blocked senders and receivers. |
+| `chan_init[T](ch: *Channel[T], cap: i64) -> bool` | Allocates ring buffer of `cap` elements. |
+| `chan_free[T](ch: *Channel[T])` | Frees buffer after all threads are done with the channel. |
+| `chan_close[T](ch: *Channel[T])` | Marks closed and wakes all waiting senders and receivers. |
 | `chan_send[T](ch: *Channel[T], val: T) -> bool` | Blocking send; returns `false` if closed. |
 | `chan_try_send[T](ch: *Channel[T], val: T) -> bool` | Non-blocking send; returns `false` if full or closed. |
-| `chan_recv[T](ch: *Channel[T], out: *T) -> bool` | Blocking receive; drains buffered items, then returns `false` once closed & empty. |
+| `chan_recv[T](ch: *Channel[T], out: *T) -> bool` | Blocking receive; drains buffered items, then returns `false` when closed and empty. |
 | `chan_try_recv[T](ch: *Channel[T], out: *T) -> bool` | Non-blocking receive. |
 
-### `ThreadPool` & `parallel_for`
+### `ThreadPool` and `parallel_for`
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `tpool_init(tp: *ThreadPool, num_workers: i64, queue_cap: i64) -> bool` | Starts `num_workers` OS worker threads with a preallocated `queue_cap`-slot task ring. Rolls back cleanly on partial spawn failure. |
-| `tpool_submit(tp: *ThreadPool, func: fn(*void), arg: *void) -> bool` | Blocking task submission (zero per-task heap allocation). |
+| `tpool_init(tp: *ThreadPool, num_workers: i64, queue_cap: i64) -> bool` | Starts `num_workers` threads (defaults to `cpu_count()` if `<= 0`) with a ring queue of at least 16 slots. Rolls back on partial spawn failure. |
+| `tpool_submit(tp: *ThreadPool, func: fn(*void), arg: *void) -> bool` | Blocking task submission. |
 | `tpool_try_submit(tp: *ThreadPool, func: fn(*void), arg: *void) -> bool` | Non-blocking task submission. |
-| `tpool_wait_idle(tp: *ThreadPool)` | Blocks until all queued and running tasks complete. |
-| `tpool_destroy(tp: *ThreadPool)` | Gracefully shuts down, joins all workers, and frees the queue. |
-| `parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *void), ctx: *void)` | Executes `work(lo, hi, ctx)` over `[0..count)` in `chunk`-sized slices using lock-free atomic chunk claiming (calling thread also participates). |
-
----
+| `tpool_wait_idle(tp: *ThreadPool)` | Waits until queue is empty and all active tasks finish. |
+| `tpool_destroy(tp: *ThreadPool)` | Signals shutdown, joins workers, and frees storage. |
+| `parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *void), ctx: *void)` | Splits `[0..count)` into chunks (`chunk <= 0` picks a default) claimed atomically by workers and the calling thread. |
 
 ## `std.net`
 
-Cross-platform IPv4 TCP sockets (Linux syscalls / Windows `ws2_32.dll`).
+IPv4 TCP sockets backed by direct syscalls on Linux, `libc.so` on Android (so Bionic/netd VPN hooks run), `libSystem.B.dylib` on macOS, and `ws2_32.dll` on Windows. `SockAddrIn` uses Darwin's `(sin_len: u8, sin_family: u8, ...)` layout on macOS and standard `(sin_family: u16, ...)` elsewhere.
 
-| Function | Description |
+Constants: `AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, `SOL_SOCKET` (`0xFFFF` on macOS, `1` elsewhere), `SO_REUSEADDR` (`4` on macOS, `2` elsewhere).
+
+| Signature | Behavior |
 |---|---|
-| `net_init()` | Initializes networking subsystem (`WSAStartup` on Windows, no-op on Linux). Call once before socket operations. |
-| `net_htons(v: u16) -> u16` | Host-to-network 16-bit byte order swap. |
-| `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32` | Packs 4 octets into network-order IPv4 `u32` (e.g. `net_ipv4(127, 0, 0, 1)`). |
-| `net_make_addr(ip: u32, port: u16) -> SockAddrIn` | Builds an `AF_INET` `SockAddrIn`. |
-| `net_tcp_socket() -> i64` | Creates a TCP socket descriptor (`< 0` on error). |
-| `net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64` | Creates, sets `SO_REUSEADDR`, binds, and listens on `ip:port`. |
-| `net_tcp_accept(listen_fd: i64) -> i64` | Accepts an incoming TCP connection. |
-| `net_tcp_connect(ip: u32, port: u16) -> i64` | Opens a TCP connection to `ip:port`. |
-| `net_send(fd: i64, buf: *const u8, len: i64) -> i64` | Sends bytes on a connected socket. |
-| `net_recv(fd: i64, buf: *u8, len: i64) -> i64` | Receives bytes from a connected socket. |
-| `net_close(fd: i64)` | Closes a socket descriptor. |
-
----
+| `net_init()` | Calls `WSAStartup(0x0202)` on Windows; no-op on POSIX targets. |
+| `net_htons(v: u16) -> u16` | Host-to-network 16-bit byte swap. |
+| `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32` | Packs 4 octets into network byte order (e.g. `net_ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)`). |
+| `net_make_addr(ip: u32, port: u16) -> SockAddrIn` | Constructs an IPv4 `SockAddrIn`. |
+| `net_tcp_socket() -> i64` | Creates an `AF_INET`/`SOCK_STREAM` socket (`< 0` on error). |
+| `net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64` | Creates, enables `SO_REUSEADDR` (POSIX), binds, and listens. |
+| `net_tcp_accept(listen_fd: i64) -> i64` | Accepts an incoming connection. |
+| `net_tcp_connect(ip: u32, port: u16) -> i64` | Connects to `ip:port`. |
+| `net_send(fd: i64, buf: *const u8, len: i64) -> i64` | Sends up to `len` bytes. |
+| `net_recv(fd: i64, buf: *u8, len: i64) -> i64` | Receives up to `len` bytes. |
+| `net_close(fd: i64)` | Closes a socket. |
 
 ## `std.testing`
 
-Lightweight assertion helpers used across FicshScript's own test suites.
+Minimal assertion helpers used across FicshScript's test suites.
 
-| Function | Description |
+| Signature | Behavior |
 |---|---|
-| `test_expect(cond: bool, name: *const u8)` | Increments pass count if `cond` is true, else prints `FAIL: <name>` and increments fail count. |
+| `test_expect(cond: bool, name: *const u8)` | Records pass or prints `  [FAIL] <name>` to stderr and increments fail count. |
 | `test_eq_i64(got: i64, want: i64, name: *const u8)` | Asserts `got == want`. |
-| `test_near_f64(got: f64, want: f64, eps: f64, name: *const u8)` | Asserts `|got - want| <= eps`. |
-| `test_finish() -> i64` | Prints pass/fail summary and returns `0` if all tests passed, else `1`. |
+| `test_near_f64(got: f64, want: f64, eps: f64, name: *const u8)` | Asserts `abs_f64(got - want) <= eps`. |
+| `test_finish() -> i64` | Prints pass/fail totals to stdout and returns `0` if 0 failures, else `1`. |
