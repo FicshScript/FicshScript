@@ -698,6 +698,10 @@ fn skip_balanced_brackets() {
 
 // Purely syntactic type skipper (for Pass 2a & @cfg(false) decl skipping without symbol lookups)
 fn skip_type_syntax() {
+    if tok_kind() == TokKind.LParen {
+        skip_balanced_parens()
+        return
+    }
     if tok_kind() == TokKind.Star {
         tok_adv()
         while tok_kind() == TokKind.KwConst || tok_kind() == TokKind.KwNoalias {
@@ -1134,8 +1138,15 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     return fi
 }
 
-// --- Full Type Parser (supports generic instantiations `Vec[i64]` & bound `T`!) ---
+// --- Full Type Parser (supports parenthesized types, generic instantiations `Vec[i64]` & bound `T`!) ---
 fn parse_type() -> i64 {
+    if tok_kind() == TokKind.LParen {
+        tok_adv()
+        let inner = parse_type()
+        tok_expect(TokKind.RParen, "expected ')' closing parenthesized type")
+        return inner
+    }
+
     if tok_kind() == TokKind.Star {
         tok_adv()
         var flags: i64 = 0
@@ -1291,54 +1302,79 @@ fn parse_type() -> i64 {
     return TID_I64
 }
 
-// --- Compile-Time Constant Expression Evaluator (Integer + IEEE-754 f64 Folding) ---
+// --- Compile-Time Constant Expression Evaluator (Integer + IEEE-754 f64 + `as` Cast Folding) ---
 var g_const_is_float: i64 = 0
+var g_const_expr_tid: i64 = -1
 
 fn eval_const_expr() -> i64 {
     g_const_is_float = 0
+    g_const_expr_tid = -1
     return eval_const_bitor()
 }
 
 fn eval_const_bitor() -> i64 {
     var v = eval_const_bitxor()
-    while tok_kind() == TokKind.Pipe { tok_adv(); v = v | eval_const_bitxor() }
+    let ltid = g_const_expr_tid
+    while tok_kind() == TokKind.Pipe {
+        tok_adv()
+        g_const_expr_tid = -1
+        v = v | eval_const_bitxor()
+    }
+    g_const_expr_tid = ltid
     return v
 }
 
 fn eval_const_bitxor() -> i64 {
     var v = eval_const_bitand()
-    while tok_kind() == TokKind.Caret { tok_adv(); v = v ^ eval_const_bitand() }
+    let ltid = g_const_expr_tid
+    while tok_kind() == TokKind.Caret {
+        tok_adv()
+        g_const_expr_tid = -1
+        v = v ^ eval_const_bitand()
+    }
+    g_const_expr_tid = ltid
     return v
 }
 
 fn eval_const_bitand() -> i64 {
     var v = eval_const_shift()
-    while tok_kind() == TokKind.Amp { tok_adv(); v = v & eval_const_shift() }
+    let ltid = g_const_expr_tid
+    while tok_kind() == TokKind.Amp {
+        tok_adv()
+        g_const_expr_tid = -1
+        v = v & eval_const_shift()
+    }
+    g_const_expr_tid = ltid
     return v
 }
 
 fn eval_const_shift() -> i64 {
     var v = eval_const_add()
+    let ltid = g_const_expr_tid
     while tok_kind() == TokKind.Shl || tok_kind() == TokKind.Shr {
         let k = tok_kind(); tok_adv()
+        g_const_expr_tid = -1
         let r = eval_const_add()
         if k == TokKind.Shl { v = v << r } else { v = v >> r }
     }
+    g_const_expr_tid = ltid
     return v
 }
 
 fn eval_const_add() -> i64 {
     var v = eval_const_mul()
     var lf = g_const_is_float
+    var ltid = g_const_expr_tid
     while tok_kind() == TokKind.Plus || tok_kind() == TokKind.Minus {
         let k = tok_kind(); tok_adv()
         g_const_is_float = 0
+        g_const_expr_tid = -1
         let r = eval_const_mul()
         let rf = g_const_is_float
         if lf != 0 || rf != 0 {
             var fa: u64 = v as u64
             var fb: u64 = r as u64
-            if lf == 0 { fa = f64_bits_from_i64(v) }
+            if lf == 0 { fa = f64_bits_from_i64(v); ltid = -1 }
             if rf == 0 { fb = f64_bits_from_i64(r) }
             if k == TokKind.Plus { v = f64_bits_add(fa, fb) as i64 }
             else                 { v = f64_bits_sub(fa, fb) as i64 }
@@ -1348,21 +1384,24 @@ fn eval_const_add() -> i64 {
         }
     }
     g_const_is_float = lf
+    g_const_expr_tid = ltid
     return v
 }
 
 fn eval_const_mul() -> i64 {
-    var v = eval_const_unary()
+    var v = eval_const_cast()
     var lf = g_const_is_float
+    var ltid = g_const_expr_tid
     while tok_kind() == TokKind.Star || tok_kind() == TokKind.Slash || tok_kind() == TokKind.Percent {
         let k = tok_kind(); tok_adv()
         g_const_is_float = 0
-        let r = eval_const_unary()
+        g_const_expr_tid = -1
+        let r = eval_const_cast()
         let rf = g_const_is_float
         if lf != 0 || rf != 0 {
             var fa: u64 = v as u64
             var fb: u64 = r as u64
-            if lf == 0 { fa = f64_bits_from_i64(v) }
+            if lf == 0 { fa = f64_bits_from_i64(v); ltid = -1 }
             if rf == 0 { fb = f64_bits_from_i64(r) }
             if k == TokKind.Star       { v = f64_bits_mul(fa, fb) as i64 }
             else if k == TokKind.Slash { v = f64_bits_div(fa, fb) as i64 }
@@ -1375,6 +1414,47 @@ fn eval_const_mul() -> i64 {
         }
     }
     g_const_is_float = lf
+    g_const_expr_tid = ltid
+    return v
+}
+
+fn eval_const_cast() -> i64 {
+    var v = eval_const_unary()
+    while tok_kind() == TokKind.KwAs {
+        tok_adv()
+        let saved_cf = g_const_is_float
+        let dst_tid = parse_type()
+        g_const_is_float = saved_cf
+        let dk = g_types[dst_tid].kind
+        if dk == TypeKind.F32 || dk == TypeKind.F64 {
+            if g_const_is_float == 0 {
+                v = f64_bits_from_i64(v) as i64
+            }
+            g_const_is_float = 1
+            g_const_expr_tid = dst_tid
+        } else {
+            if g_const_is_float != 0 {
+                v = f64_bits_to_i64(v as u64)
+                g_const_is_float = 0
+            }
+            if dk == TypeKind.Bool {
+                if v != 0 { v = 1 } else { v = 0 }
+            } else if dk == TypeKind.I8 {
+                v = ((v & 0xFF) << 56) >> 56
+            } else if dk == TypeKind.U8 {
+                v = v & 0xFF
+            } else if dk == TypeKind.I16 {
+                v = ((v & 0xFFFF) << 48) >> 48
+            } else if dk == TypeKind.U16 {
+                v = v & 0xFFFF
+            } else if dk == TypeKind.I32 {
+                v = ((v & 0xFFFFFFFF) << 32) >> 32
+            } else if dk == TypeKind.U32 {
+                v = v & 0xFFFFFFFF
+            }
+            g_const_expr_tid = dst_tid
+        }
+    }
     return v
 }
 
@@ -1382,6 +1462,7 @@ fn eval_const_unary() -> i64 {
     if tok_kind() == TokKind.Minus {
         tok_adv()
         g_const_is_float = 0
+        g_const_expr_tid = -1
         let v = eval_const_unary()
         if g_const_is_float != 0 {
             return (v as u64 ^ ((1 as u64) << 63)) as i64
@@ -1389,6 +1470,11 @@ fn eval_const_unary() -> i64 {
         return -v
     }
     if tok_kind() == TokKind.Tilde { tok_adv(); return ~eval_const_unary() }
+    if tok_kind() == TokKind.Bang {
+        tok_adv()
+        if eval_const_unary() == 0 { return 1 }
+        return 0
+    }
     return eval_const_prim()
 }
 
@@ -1408,22 +1494,32 @@ fn eval_const_prim() -> i64 {
     if k == TokKind.KwSizeof {
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after sizeof")
+        let saved_cf = g_const_is_float
+        let saved_ct = g_const_expr_tid
         let tid = parse_type()
         tok_expect(TokKind.RParen, "expected ')' after sizeof(T)")
         ensure_type_laid_out(tid)
+        g_const_is_float = saved_cf
+        g_const_expr_tid = saved_ct
         return type_sizeof(tid)
     }
     if k == TokKind.KwAlignof {
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after alignof")
+        let saved_cf = g_const_is_float
+        let saved_ct = g_const_expr_tid
         let tid = parse_type()
         tok_expect(TokKind.RParen, "expected ')' after alignof(T)")
         ensure_type_laid_out(tid)
+        g_const_is_float = saved_cf
+        g_const_expr_tid = saved_ct
         return type_alignof(tid)
     }
     if k == TokKind.KwOffsetof {
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after offsetof")
+        let saved_cf = g_const_is_float
+        let saved_ct = g_const_expr_tid
         let stid = parse_type()
         ensure_type_laid_out(stid)
         tok_expect(TokKind.Comma, "expected ',' in offsetof(Struct, field)")
@@ -1434,6 +1530,8 @@ fn eval_const_prim() -> i64 {
         let sid = g_types[stid].count
         let fi = field_find(sid, fhash)
         if fi < 0 { tok_die("unknown field in offsetof") }
+        g_const_is_float = saved_cf
+        g_const_expr_tid = saved_ct
         return g_fields[fi].offset
     }
     if k == TokKind.Ident {
@@ -1547,6 +1645,7 @@ fn ensure_alias_resolved(ai: i64) {
     g_aliases[ai].state = 2
     let saved_pos = g_tok_pos
     let saved_cf  = g_const_is_float
+    let saved_ct  = g_const_expr_tid
 
     g_tok_pos = g_aliases[ai].rhs_tok_pos
     g_aliases[ai].type_id = parse_type()
@@ -1555,6 +1654,7 @@ fn ensure_alias_resolved(ai: i64) {
 
     g_tok_pos = saved_pos
     g_const_is_float = saved_cf
+    g_const_expr_tid = saved_ct
 }
 
 fn ensure_enum_resolved(ei: i64) {
@@ -1566,6 +1666,7 @@ fn ensure_enum_resolved(ei: i64) {
     g_enums[ei].state = 2
     let saved_pos = g_tok_pos
     let saved_cf  = g_const_is_float
+    let saved_ct  = g_const_expr_tid
 
     let mh = g_enums[ei].mod_hash
     let eh = g_enums[ei].name_hash
@@ -1590,6 +1691,7 @@ fn ensure_enum_resolved(ei: i64) {
 
     g_tok_pos = saved_pos
     g_const_is_float = saved_cf
+    g_const_expr_tid = saved_ct
 }
 
 fn ensure_const_resolved(ci: i64) {
@@ -1601,6 +1703,7 @@ fn ensure_const_resolved(ci: i64) {
     g_consts[ci].state = 2
     let saved_pos = g_tok_pos
     let saved_cf  = g_const_is_float
+    let saved_ct  = g_const_expr_tid
 
     var ctid: i64 = -1
     if g_consts[ci].type_tok_pos >= 0 {
@@ -1620,8 +1723,15 @@ fn ensure_const_resolved(ci: i64) {
     } else {
         var val = eval_const_expr()
         var is_f = g_const_is_float
+        let expr_tid = g_const_expr_tid
         if ctid < 0 {
-            if is_f != 0 { ctid = TID_F64 } else { ctid = TID_I64 }
+            if expr_tid >= 0 {
+                ctid = expr_tid
+            } else if is_f != 0 {
+                ctid = TID_F64
+            } else {
+                ctid = TID_I64
+            }
         } else if type_is_float(ctid) {
             if is_f == 0 { val = f64_bits_from_i64(val) as i64 }
             is_f = 1
@@ -1636,6 +1746,7 @@ fn ensure_const_resolved(ci: i64) {
 
     g_tok_pos = saved_pos
     g_const_is_float = saved_cf
+    g_const_expr_tid = saved_ct
 }
 
 // --- Top-Level Pre-Scanner (Pass 2a: decl shells & templates, Pass 2b: full resolution) ---
@@ -1913,8 +2024,10 @@ fn prescan_program() {
                 } else {
                     var val = eval_const_expr()
                     var is_f = g_const_is_float
+                    let expr_tid = g_const_expr_tid
                     if ctid < 0 {
-                        if is_f != 0 { ctid = TID_F64 }
+                        if expr_tid >= 0 { ctid = expr_tid }
+                        else if is_f != 0 { ctid = TID_F64 }
                         else { ctid = TID_I64 }
                     } else if type_is_float(ctid) {
                         if is_f == 0 { val = f64_bits_from_i64(val) as i64 }

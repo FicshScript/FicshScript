@@ -244,6 +244,22 @@ fn f64_bits_from_i64(n: i64) -> u64 {
     return sign | (((exp + 1023) as u64) << 52) | (mag & (0x000FFFFFFFFFFFFF as u64))
 }
 
+fn f64_bits_to_i64(b: u64) -> i64 {
+    let sign = (b >> 63) & (1 as u64)
+    let exp = (((b >> 52) & (0x7FF as u64)) as i64) - 1023
+    if exp < 0 { return 0 }
+    if exp >= 63 {
+        if sign != 0 { return (-9223372036854775807) - 1 }
+        return 9223372036854775807
+    }
+    let mant = (b & (0x000FFFFFFFFFFFFF as u64)) | ((1 as u64) << 52)
+    var mag: u64 = 0 as u64
+    if exp >= 52 { mag = mant << (exp - 52) }
+    else         { mag = mant >> (52 - exp) }
+    if sign != 0 { return 0 - (mag as i64) }
+    return mag as i64
+}
+
 fn f64_bits_add(a: u64, b: u64) -> u64 {
     let abs_mask: u64 = 0x7FFFFFFFFFFFFFFF as u64
     if (a & abs_mask) == 0 { return b }
