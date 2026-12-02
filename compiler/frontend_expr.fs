@@ -2205,21 +2205,41 @@ fn lower_stmt() {
             }
 
             // Collect 1..N comma-separated constant patterns for this arm
-            let lbl_arm  = ir_new_label()
-            let lbl_next = ir_new_label()
+            var pats: [64]i64
             var pcnt: i64 = 0
             while tok_kind() != TokKind.FatArrow && tok_kind() != TokKind.Eof {
                 if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' or '=>' in match arm") }
                 let pv = eval_const_expr()
-                let cv = emit_const_i(pv, scrut.tid)
-                let eq = ir_new_vreg(TID_BOOL)
-                ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
-                ir_emit(IROp.BrNZ, -1, eq, -1, lbl_arm, TID_BOOL)
-                pcnt += 1
+                if pcnt < 64 {
+                    pats[pcnt] = pv
+                    pcnt += 1
+                } else {
+                    tok_die("too many patterns in single match arm")
+                }
             }
             tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
-            ir_emit(IROp.Jmp, -1, -1, -1, lbl_next, TID_VOID)
-            ir_emit(IROp.Label, lbl_arm, -1, -1, 0, TID_VOID)
+            let lbl_next = ir_new_label()
+            if pcnt == 1 {
+                let cv = emit_const_i(pats[0], scrut.tid)
+                let eq = ir_new_vreg(TID_BOOL)
+                ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
+                ir_emit(IROp.BrZ, -1, eq, -1, lbl_next, TID_BOOL)
+            } else {
+                let lbl_arm = ir_new_label()
+                var pi: i64 = 0
+                while pi < pcnt {
+                    let cv = emit_const_i(pats[pi], scrut.tid)
+                    let eq = ir_new_vreg(TID_BOOL)
+                    ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
+                    if pi + 1 < pcnt {
+                        ir_emit(IROp.BrNZ, -1, eq, -1, lbl_arm, TID_BOOL)
+                    } else {
+                        ir_emit(IROp.BrZ, -1, eq, -1, lbl_next, TID_BOOL)
+                    }
+                    pi += 1
+                }
+                ir_emit(IROp.Label, lbl_arm, -1, -1, 0, TID_VOID)
+            }
             if tok_kind() == TokKind.LBrace { lower_block() } else { lower_stmt() }
             ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
             ir_emit(IROp.Label, lbl_next, -1, -1, 0, TID_VOID)

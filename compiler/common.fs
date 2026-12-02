@@ -281,7 +281,15 @@ fn mmap_grow_buf(old_ptr: *u8, old_cap: i64, elem_sz: i64, min_cap: i64, out_cap
 }
 
 fn mem_zero(dst: *u8, len: i64) {
-    var i: i64 = 0
+    let wlen = len & (-8)
+    let wd = dst as *u64
+    var wi: i64 = 0
+    let wcnt = wlen >> 3
+    while wi < wcnt {
+        wd[wi] = 0 as u64
+        wi += 1
+    }
+    var i = wlen
     while i < len {
         dst[i] = 0 as u8
         i += 1
@@ -289,7 +297,16 @@ fn mem_zero(dst: *u8, len: i64) {
 }
 
 fn mem_copy(dst: *u8, src: *u8, len: i64) {
-    var i: i64 = 0
+    let wlen = len & (-8)
+    let wd = dst as *u64
+    let ws = src as *u64
+    var wi: i64 = 0
+    let wcnt = wlen >> 3
+    while wi < wcnt {
+        wd[wi] = ws[wi]
+        wi += 1
+    }
+    var i = wlen
     while i < len {
         dst[i] = src[i]
         i += 1
@@ -537,6 +554,9 @@ fn buf_patch64(b: *Buf, off: i64, v: i64) {
 fn align_up(v: i64, a: i64) -> i64 {
     if a <= 1 {
         return v
+    }
+    if (a & (a - 1)) == 0 {
+        return (v + a - 1) & (-a)
     }
     return ((v + a - 1) / a) * a
 }

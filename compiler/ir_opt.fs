@@ -342,6 +342,12 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
                         }
                     }
                 }
+                if !is_noop && dk == TypeKind.Bool && g_opt_def_cnt[inst.a] == 1 {
+                    let dop = g_ir[start + g_opt_def_idx[inst.a]].op
+                    if (dop >= IROp.Eq && dop <= IROp.UGe) || (dop >= IROp.FEq && dop <= IROp.FGe) || dop == IROp.LNot {
+                        is_noop = true
+                    }
+                }
                 if is_noop {
                     inst.op = IROp.Mov
                     inst.imm = 0
@@ -411,6 +417,35 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             changed += 1
         }
 
+        // Self-operand identities: x - x -> 0, x ^ x -> 0, x & x -> x, x | x -> x
+        if inst.a >= 0 && inst.a == inst.b {
+            if op == IROp.Sub || op == IROp.Xor {
+                inst.op = IROp.ConstI
+                inst.a = -1
+                inst.b = -1
+                inst.imm = 0
+                changed += 1
+                i += 1
+                continue
+            }
+            if op == IROp.And || op == IROp.Or {
+                inst.op = IROp.Mov
+                inst.b = -1
+                changed += 1
+                i += 1
+                continue
+            }
+        }
+        // `0 - x -> Neg(x)`
+        if a_const && !b_const && op == IROp.Sub && av == 0 {
+            inst.op = IROp.Neg
+            inst.a = inst.b
+            inst.b = -1
+            changed += 1
+            i += 1
+            continue
+        }
+
         // Algebraic simplifications & strength reduction (RHS constant)
         if b_const {
             if (op == IROp.Add || op == IROp.Sub || op == IROp.Or || op == IROp.Xor ||
@@ -418,11 +453,20 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
                 inst.op = IROp.Mov
                 inst.b = -1
                 changed += 1
-            } else if op == IROp.Mul && bv == 1 {
+            } else if (op == IROp.Mul || op == IROp.SDiv || op == IROp.UDiv) && bv == 1 {
                 inst.op = IROp.Mov
                 inst.b = -1
                 changed += 1
-            } else if (op == IROp.Mul || op == IROp.And) && bv == 0 {
+            } else if op == IROp.And && bv == -1 {
+                inst.op = IROp.Mov
+                inst.b = -1
+                changed += 1
+            } else if op == IROp.Mul && bv == -1 {
+                inst.op = IROp.Neg
+                inst.b = -1
+                changed += 1
+            } else if ((op == IROp.Mul || op == IROp.And) && bv == 0) ||
+                      ((op == IROp.SRem || op == IROp.URem) && bv == 1) {
                 inst.op = IROp.ConstI
                 inst.a = -1
                 inst.b = -1
@@ -430,33 +474,33 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
                 changed += 1
             } else if op == IROp.Mul {
                 let sh = exact_pow2_shift(bv)
-                if sh > 0 {
-                    // Replace Mul by 2^k with Shl by k
-                    // Reuse b vreg only if single-use, otherwise emit in-place via ConstI if safe
-                    if g_opt_use_cnt[inst.b] == 1 {
-                        // Rewrite b's defining ConstI? Simpler: check previous inst
-                        if i > 0 && g_ir[start + i - 1].op == IROp.ConstI && g_ir[start + i - 1].dst == inst.b {
-                            g_ir[start + i - 1].imm = sh
-                            inst.op = IROp.Shl
-                            changed += 1
-                        }
+                if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
+                    let bi = g_opt_def_idx[inst.b]
+                    if bi >= 0 && g_ir[start + bi].op == IROp.ConstI {
+                        g_ir[start + bi].imm = sh
+                        inst.op = IROp.Shl
+                        changed += 1
                     }
                 }
             } else if op == IROp.UDiv {
                 let sh = exact_pow2_shift(bv)
-                if sh > 0 && g_opt_use_cnt[inst.b] == 1 && i > 0 &&
-                   g_ir[start + i - 1].op == IROp.ConstI && g_ir[start + i - 1].dst == inst.b {
-                    g_ir[start + i - 1].imm = sh
-                    inst.op = IROp.Shr
-                    changed += 1
+                if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
+                    let bi = g_opt_def_idx[inst.b]
+                    if bi >= 0 && g_ir[start + bi].op == IROp.ConstI {
+                        g_ir[start + bi].imm = sh
+                        inst.op = IROp.Shr
+                        changed += 1
+                    }
                 }
             } else if op == IROp.URem {
                 let sh = exact_pow2_shift(bv)
-                if sh > 0 && g_opt_use_cnt[inst.b] == 1 && i > 0 &&
-                   g_ir[start + i - 1].op == IROp.ConstI && g_ir[start + i - 1].dst == inst.b {
-                    g_ir[start + i - 1].imm = bv - 1
-                    inst.op = IROp.And
-                    changed += 1
+                if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
+                    let bi = g_opt_def_idx[inst.b]
+                    if bi >= 0 && g_ir[start + bi].op == IROp.ConstI {
+                        g_ir[start + bi].imm = bv - 1
+                        inst.op = IROp.And
+                        changed += 1
+                    }
                 }
             }
         }
@@ -650,7 +694,8 @@ fn cse_is_candidate(op: i64) -> bool {
         return true
     }
     if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.And ||
-       op == IROp.Or || op == IROp.Xor || op == IROp.Shl || op == IROp.Sar || op == IROp.Shr {
+       op == IROp.Or || op == IROp.Xor || op == IROp.Shl || op == IROp.Sar || op == IROp.Shr ||
+       op == IROp.UMulHi || op == IROp.SMulHi {
         return true
     }
     if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv ||
@@ -737,6 +782,180 @@ fn opt_cse_fn(fi: i64) -> i64 {
                     c_vb[h]  = svb
                     c_vd[h]  = g_cse_ver[inst.dst]
                 }
+            }
+            i += 1
+            continue
+        }
+
+        if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            g_cse_ver[inst.dst] += 1
+        }
+        i += 1
+    }
+    return changed
+}
+
+// --- Pass 3b2: Intra-BB Redundant Load Elimination & Store-to-Load Forwarding ---
+// Eliminates redundant reloads of identical addresses and forwards recently stored values
+// within the same basic block, with exact disjoint-slot awareness for local LeaLocal addresses.
+fn opt_load_fwd_fn(fi: i64) -> i64 {
+    if g_opt_level < 2 { return 0 }
+    let vc    = g_funcs[fi].vreg_count
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 1 || vc <= 0 { return 0 }
+    opt_ensure_vreg_cap(vc + 8)
+    count_defs_and_uses(fi)
+
+    var v: i64 = 0
+    while v < vc { g_cse_ver[v] = 0; v += 1 }
+
+    // Map single-def LeaLocal vregs -> slot_idx (stored in g_mc_base, -1 if not LeaLocal)
+    v = 0
+    while v < vc { g_mc_base[v] = -1; v += 1 }
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if inst.op == IROp.LeaLocal && inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 {
+            g_mc_base[inst.dst] = inst.imm
+        }
+        i += 1
+    }
+
+    var e_kind: [32]i64  // 0 = Load/Store(base, disp), 1 = LoadIdx/StoreIdx(base, idx, scale, disp)
+    var e_base: [32]i64
+    var e_idx:  [32]i64
+    var e_scl:  [32]i64
+    var e_disp: [32]i64
+    var e_tid:  [32]i64
+    var e_val:  [32]i64
+    var e_vb:   [32]i64
+    var e_vi:   [32]i64
+    var e_vv:   [32]i64
+    var e_slot: [32]i64  // >= 0 if base is direct LeaLocal(slot)
+    var e_sz:   [32]i64
+    var ecnt: i64 = 0
+
+    var changed: i64 = 0
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+
+        // Basic-block / side-effect barriers clear the memory table
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
+           op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           op == IROp.Asm || op == IROp.Memcpy || op == IROp.Memzero ||
+           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
+            ecnt = 0
+            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_cse_ver[inst.dst] += 1 }
+            i += 1
+            continue
+        }
+
+        if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && inst.a >= 0 {
+            let kind: i64 = (op == IROp.LoadIdx) as i64
+            let b = inst.a
+            var ix: i64 = -1
+            var sc: i64 = 0
+            if kind != 0 { ix = inst.b; sc = inst.aux }
+            let dp = inst.imm
+            let td = inst.tid
+            let sz = type_sizeof(td)
+            var hit_v: i64 = -1
+            var k: i64 = 0
+            while k < ecnt {
+                if e_kind[k] == kind && e_base[k] == b && e_idx[k] == ix && e_scl[k] == sc &&
+                   e_disp[k] == dp && e_tid[k] == td {
+                    if g_cse_ver[b] == e_vb[k] && (ix < 0 || g_cse_ver[ix] == e_vi[k]) &&
+                       g_cse_ver[e_val[k]] == e_vv[k] && e_val[k] != inst.dst {
+                        hit_v = e_val[k]
+                        break
+                    }
+                }
+                k += 1
+            }
+            if hit_v >= 0 {
+                inst.op = IROp.Mov
+                inst.a = hit_v
+                inst.b = -1
+                inst.imm = 0
+                inst.aux = 0
+                g_cse_ver[inst.dst] += 1
+                changed += 1
+            } else {
+                g_cse_ver[inst.dst] += 1
+                if inst.dst != b && inst.dst != ix {
+                    var pos = ecnt
+                    if pos >= 32 { pos = 31 } else { ecnt += 1 }
+                    e_kind[pos] = kind
+                    e_base[pos] = b
+                    e_idx[pos]  = ix
+                    e_scl[pos]  = sc
+                    e_disp[pos] = dp
+                    e_tid[pos]  = td
+                    e_val[pos]  = inst.dst
+                    e_vb[pos]   = g_cse_ver[b]
+                    if ix >= 0 { e_vi[pos] = g_cse_ver[ix] } else { e_vi[pos] = 0 }
+                    e_vv[pos]   = g_cse_ver[inst.dst]
+                    if kind == 0 { e_slot[pos] = g_mc_base[b] } else { e_slot[pos] = -1 }
+                    e_sz[pos]   = sz
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if (op == IROp.Store || op == IROp.StoreIdx) && inst.a >= 0 {
+            let kind: i64 = (op == IROp.StoreIdx) as i64
+            let b = inst.a
+            var ix: i64 = -1
+            var sc: i64 = 0
+            var val_v = inst.b
+            if kind != 0 { ix = inst.b; sc = inst.aux; val_v = inst.sret }
+            let dp = inst.imm
+            let td = inst.tid
+            let sz = type_sizeof(td)
+            var st_slot: i64 = -1
+            if kind == 0 { st_slot = g_mc_base[b] }
+            // Invalidate all potentially aliasing entries
+            var k: i64 = 0
+            while k < ecnt {
+                var keep: bool = false
+                if st_slot >= 0 && e_slot[k] >= 0 {
+                    if st_slot != e_slot[k] {
+                        keep = true
+                    } else if dp + sz <= e_disp[k] || e_disp[k] + e_sz[k] <= dp {
+                        keep = true
+                    }
+                }
+                if !keep {
+                    ecnt -= 1
+                    e_kind[k] = e_kind[ecnt]; e_base[k] = e_base[ecnt]; e_idx[k] = e_idx[ecnt]
+                    e_scl[k] = e_scl[ecnt]; e_disp[k] = e_disp[ecnt]; e_tid[k] = e_tid[ecnt]
+                    e_val[k] = e_val[ecnt]; e_vb[k] = e_vb[ecnt]; e_vi[k] = e_vi[ecnt]
+                    e_vv[k] = e_vv[ecnt]; e_slot[k] = e_slot[ecnt]; e_sz[k] = e_sz[ecnt]
+                } else {
+                    k += 1
+                }
+            }
+            // Record the stored value for immediate store-to-load forwarding
+            if val_v >= 0 && !type_is_aggregate(td) {
+                var pos = ecnt
+                if pos >= 32 { pos = 31 } else { ecnt += 1 }
+                e_kind[pos] = kind
+                e_base[pos] = b
+                e_idx[pos]  = ix
+                e_scl[pos]  = sc
+                e_disp[pos] = dp
+                e_tid[pos]  = td
+                e_val[pos]  = val_v
+                e_vb[pos]   = g_cse_ver[b]
+                if ix >= 0 { e_vi[pos] = g_cse_ver[ix] } else { e_vi[pos] = 0 }
+                e_vv[pos]   = g_cse_ver[val_v]
+                e_slot[pos] = st_slot
+                e_sz[pos]   = sz
             }
             i += 1
             continue
@@ -910,7 +1129,7 @@ fn can_inline_callee(callee: i64) -> bool {
         if g_funcs[callee].inline_hint == InlineHint.Always { max_cnt = 64 }
     }
     if g_funcs[callee].is_cold != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
-    if cnt <= 0 || cnt > max_cnt { return false }
+    if cnt <= 0 { return false }
     // Must have no addr-taken slots (so all locals are already in vregs)
     let sstart = g_funcs[callee].slot_start
     let scnt   = g_funcs[callee].slot_count
@@ -921,17 +1140,33 @@ fn can_inline_callee(callee: i64) -> bool {
         }
         si += 1
     }
-    // Allow internal branches/labels, disallow nested calls & local stack slot refs
+    // Count live (non-Nop) instructions; allow at most 1 cold @inline(never) non-sret slow-path Call
     let start = g_funcs[callee].ir_start
+    var live_cnt: i64 = 0
+    var cold_calls: i64 = 0
     var i: i64 = 0
     while i < cnt {
-        let op = g_ir[start + i].op
-        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd ||
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        live_cnt += 1
+        if op == IROp.CallExtern || op == IROp.CallInd ||
            op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
             return false
         }
+        if op == IROp.Call {
+            let sub = inst.imm
+            if sub == callee || sub < 0 || sub >= g_func_cnt || inst.sret >= 0 ||
+               g_funcs[sub].inline_hint != InlineHint.Never {
+                return false
+            }
+            cold_calls += 1
+            if cold_calls > 1 { return false }
+        }
         i += 1
     }
+    if live_cnt <= 0 || live_cnt > max_cnt { return false }
+    if cold_calls > 0 && live_cnt > 28 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
     return true
 }
 
@@ -1082,6 +1317,208 @@ fn opt_inline_fn(fi: i64) {
 
 // --- Memory Verification Optimization Passes ---
 // 1) Eliminates dominated/redundant NullTraps & BoundsTraps and combines contiguous MemChecks.
+// --- Lightweight CFG Cleanup: Jump-to-Next, Dead Labels, Unreachable Code,
+//     LNot-Branch Inversion & Short-Circuit &&/|| Boolean Jump-Threading ---
+fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let lcnt  = g_funcs[fi].label_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 { return 0 }
+    opt_ensure_lbl_cap(lcnt + 1)
+    opt_ensure_vreg_cap(vc + 8)
+
+    var changed: i64 = 0
+    var pass: i64 = 0
+    while pass < 4 {
+        var pchg: i64 = 0
+        count_defs_and_uses(fi)
+
+        // 0. Branch on LNot inversion: `v = LNot(x); BrZ/BrNZ v, L` -> `BrNZ/BrZ x, L`
+        var i: i64 = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if (inst.op == IROp.BrZ || inst.op == IROp.BrNZ) && inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 {
+                let di = g_opt_def_idx[inst.a]
+                if di >= 0 && di < i && g_ir[start + di].op == IROp.LNot && g_ir[start + di].a >= 0 {
+                    let src_x = g_ir[start + di].a
+                    if same_bb_no_clobber(start, di, i, src_x, -1) {
+                        inst.a = src_x
+                        if inst.op == IROp.BrZ { inst.op = IROp.BrNZ }
+                        else                   { inst.op = IROp.BrZ }
+                        pchg += 1
+                    }
+                }
+            }
+            i += 1
+        }
+
+        // 1. Kill jump-to-next-label & unreachable tail after Jmp/Ret
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Jmp {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                if j < cnt && g_ir[start + j].op == IROp.Label && g_ir[start + j].dst == inst.imm {
+                    inst.op = IROp.Nop
+                    pchg += 1
+                    i += 1
+                    continue
+                }
+            }
+            if op == IROp.Jmp || op == IROp.Ret {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op != IROp.Label {
+                    if g_ir[start + j].op != IROp.Nop {
+                        g_ir[start + j].op = IROp.Nop
+                        g_ir[start + j].dst = -1
+                        g_ir[start + j].a = -1
+                        g_ir[start + j].b = -1
+                        pchg += 1
+                    }
+                    j += 1
+                }
+                i = j
+                continue
+            }
+            i += 1
+        }
+
+        // 2. Count label references
+        var l: i64 = 0
+        while l < lcnt { g_lp_done[l] = 0; l += 1 }
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ {
+                if inst.imm >= 0 && inst.imm < lcnt { g_lp_done[inst.imm] += 1 }
+            }
+            i += 1
+        }
+
+        // 2b. Boolean short-circuit jump-threading (collapses `&&` / `||` without boolean materialization):
+        //     `Jmp L_end; Label L_short; [res = ConstI(0|1)]; Label L_end; BrZ/BrNZ res, L_tgt`
+        i = 0
+        while i < cnt {
+            if g_ir[start + i].op == IROp.Jmp {
+                let l_end = g_ir[start + i].imm
+                if l_end >= 0 && l_end < lcnt && g_lp_done[l_end] == 1 {
+                    var ls = i + 1
+                    while ls < cnt && g_ir[start + ls].op == IROp.Nop { ls += 1 }
+                    if ls < cnt && g_ir[start + ls].op == IROp.Label {
+                        let l_short = g_ir[start + ls].dst
+                        var sc = ls + 1
+                        while sc < cnt && g_ir[start + sc].op == IROp.Nop { sc += 1 }
+                        var sc2: i64 = -1
+                        var res_v: i64 = -1
+                        var kval: i64 = -1
+                        if sc < cnt && g_ir[start + sc].op == IROp.ConstI &&
+                           (g_ir[start + sc].imm == 0 || g_ir[start + sc].imm == 1) {
+                            res_v = g_ir[start + sc].dst
+                            kval = g_ir[start + sc].imm
+                            // Also accept 2-inst `c = ConstI(k); res = Mov(c)`
+                            var nx = sc + 1
+                            while nx < cnt && g_ir[start + nx].op == IROp.Nop { nx += 1 }
+                            if nx < cnt && g_ir[start + nx].op == IROp.Mov && g_ir[start + nx].a == res_v &&
+                               g_opt_def_cnt[res_v] == 1 && g_opt_use_cnt[res_v] == 1 {
+                                sc2 = nx
+                                res_v = g_ir[start + nx].dst
+                            }
+                        }
+                        if res_v >= 0 && g_opt_use_cnt[res_v] == 1 && l_short >= 0 && l_short < lcnt && l_short != l_end {
+                            var le = sc + 1
+                            if sc2 >= 0 { le = sc2 + 1 }
+                            while le < cnt && g_ir[start + le].op == IROp.Nop { le += 1 }
+                            if le < cnt && g_ir[start + le].op == IROp.Label && g_ir[start + le].dst == l_end {
+                                var br = le + 1
+                                while br < cnt && g_ir[start + br].op == IROp.Nop { br += 1 }
+                                if br < cnt && (g_ir[start + br].op == IROp.BrZ || g_ir[start + br].op == IROp.BrNZ) &&
+                                   g_ir[start + br].a == res_v {
+                                    let br_op  = g_ir[start + br].op
+                                    let l_tgt  = g_ir[start + br].imm
+                                    let br_tid = g_ir[start + br].tid
+                                    let br_ln  = g_ir[start + br].line
+                                    if l_tgt != l_short && l_tgt != l_end {
+                                        let takes_tgt = (br_op == IROp.BrZ && kval == 0) || (br_op == IROp.BrNZ && kval == 1)
+                                        // Clear [i], [ls], [sc], [sc2]
+                                        g_ir[start + i].op = IROp.Nop
+                                        g_ir[start + ls].op = IROp.Nop; g_ir[start + ls].dst = -1
+                                        g_ir[start + sc].op = IROp.Nop; g_ir[start + sc].dst = -1
+                                        if sc2 >= 0 {
+                                            g_ir[start + sc2].op = IROp.Nop
+                                            g_ir[start + sc2].dst = -1; g_ir[start + sc2].a = -1
+                                        }
+                                        if takes_tgt {
+                                            // Redirect every branch targeting L_short directly to L_tgt; keep [br]
+                                            var k: i64 = 0
+                                            while k < cnt {
+                                                let kop = g_ir[start + k].op
+                                                if (kop == IROp.Jmp || kop == IROp.BrZ || kop == IROp.BrNZ) &&
+                                                   g_ir[start + k].imm == l_short {
+                                                    g_ir[start + k].imm = l_tgt
+                                                }
+                                                k += 1
+                                            }
+                                            g_ir[start + le].op = IROp.Nop; g_ir[start + le].dst = -1
+                                        } else {
+                                            // Move [br] up into [le] and place `Label L_short` at [br] (fallthrough target!)
+                                            g_ir[start + le].op = br_op
+                                            g_ir[start + le].dst = -1
+                                            g_ir[start + le].a = res_v
+                                            g_ir[start + le].b = -1
+                                            g_ir[start + le].imm = l_tgt
+                                            g_ir[start + le].tid = br_tid
+                                            g_ir[start + le].line = br_ln
+                                            g_ir[start + br].op = IROp.Label
+                                            g_ir[start + br].dst = l_short
+                                            g_ir[start + br].a = -1
+                                            g_ir[start + br].b = -1
+                                            g_ir[start + br].imm = 0
+                                            g_ir[start + br].tid = TID_VOID
+                                        }
+                                        pchg += 1
+                                        i = br + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+
+        // 3. Re-count label references and eliminate unreferenced `Label` instructions
+        l = 0
+        while l < lcnt { g_lp_done[l] = 0; l += 1 }
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ {
+                if inst.imm >= 0 && inst.imm < lcnt { g_lp_done[inst.imm] += 1 }
+            }
+            i += 1
+        }
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Label && inst.dst >= 0 && inst.dst < lcnt && g_lp_done[inst.dst] == 0 {
+                inst.op = IROp.Nop
+                inst.dst = -1
+                pchg += 1
+            }
+            i += 1
+        }
+        changed += pchg
+        if pchg == 0 { break }
+        pass += 1
+    }
+    return changed
+}
+
 // 2) Hoists provably-invariant NullTraps, read-only local loads, and counted BoundsTraps
 //    into 0-trip-guarded loop preheaders (preserving 100% exact trap semantics).
 fn opt_mem_checks_fn(fi: i64) -> i64 {
@@ -1103,7 +1540,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         v += 1
     }
 
-    // Pass 1: Identify static non-null addresses (Lea*) & base+const offsets (for MemCheck combining)
+    // Pass 1: Identify static non-null addresses (Lea*) & multi-level base+const offsets (for MemCheck combining)
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -1114,25 +1551,46 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
             }
         }
         if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 && g_opt_def_cnt[inst.dst] == 1 {
-            if g_opt_is_const[inst.b] != 0 && g_opt_cval[inst.b] >= 0 && g_opt_cval[inst.b] <= 4096 {
+            if g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 && g_opt_cval[inst.b] >= 0 && g_opt_cval[inst.b] <= 4096 {
                 g_mc_base[inst.dst] = inst.a
                 g_mc_off[inst.dst] = g_opt_cval[inst.b]
             }
         }
         i += 1
     }
+    // Propagate static non-null & chained constant offsets to fixpoint
     var ppass: i64 = 0
-    while ppass < 2 {
+    while ppass < 6 {
+        var pchg: i64 = 0
         i = 0
         while i < cnt {
             let inst = &g_ir[start + i]
             let op = inst.op
             if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
                inst.dst >= 0 && inst.a >= 0 && g_opt_def_cnt[inst.dst] == 1 {
-                if g_mc_static[inst.a] != 0 { g_mc_static[inst.dst] = 1 }
+                if g_mc_static[inst.a] != 0 && g_mc_static[inst.dst] == 0 {
+                    g_mc_static[inst.dst] = 1
+                    pchg = 1
+                }
+                if (op == IROp.Mov || op == IROp.Cast) && g_mc_base[inst.a] >= 0 && g_mc_base[inst.dst] < 0 {
+                    g_mc_base[inst.dst] = g_mc_base[inst.a]
+                    g_mc_off[inst.dst] = g_mc_off[inst.a]
+                    pchg = 1
+                } else if op == IROp.Add && g_mc_base[inst.dst] >= 0 {
+                    let b0 = g_mc_base[inst.dst]
+                    if g_mc_base[b0] >= 0 {
+                        let noff = g_mc_off[b0] + g_mc_off[inst.dst]
+                        if noff >= 0 && noff <= 4096 {
+                            g_mc_base[inst.dst] = g_mc_base[b0]
+                            g_mc_off[inst.dst] = noff
+                            pchg = 1
+                        }
+                    }
+                }
             }
             i += 1
         }
+        if pchg == 0 { break }
         ppass += 1
     }
 
@@ -1150,7 +1608,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         i += 1
     }
 
-    // Pass 2b: Sound CFG Must-Dominance Non-Null Bitmask Dataflow (eliminates dominated NullTraps across loops & branches)
+    // Pass 2b: Sound CFG Must-Dominance Non-Null Bitmask Dataflow (with branch-edge `p == null` / `p != null` refinement!)
     var nt_vreg: [64]i64
     var nt_cnt: i64 = 0
     var use_cfg_nn: bool = false
@@ -1160,6 +1618,8 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
     var bb_out:   [256]i64
     var bb_gen:   [256]i64
     var bb_kill:  [256]i64
+    var bb_e0_gen: [256]i64
+    var bb_e1_gen: [256]i64
     var bb_s0:    [256]i64
     var bb_s1:    [256]i64
     var bb_reach: [256]i64
@@ -1219,6 +1679,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     var kill: i64 = 0
                     var last_op: i64 = IROp.Nop
                     var last_imm: i64 = -1
+                    var last_a: i64 = -1
                     var k = bb_start[b]
                     while k <= bb_end[b] {
                         let inst = &g_ir[start + k]
@@ -1226,6 +1687,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                         if op != IROp.Nop {
                             last_op = op
                             last_imm = inst.imm
+                            last_a = inst.a
                             if op == IROp.NullTrap && inst.a >= 0 {
                                 var t: i64 = 0
                                 while t < nt_cnt {
@@ -1254,6 +1716,8 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     }
                     bb_gen[b] = gen
                     bb_kill[b] = kill
+                    bb_e0_gen[b] = 0
+                    bb_e1_gen[b] = 0
                     bb_s0[b] = -1
                     bb_s1[b] = -1
                     if last_op == IROp.Ret {
@@ -1263,6 +1727,43 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     } else if last_op == IROp.BrZ || last_op == IROp.BrNZ {
                         if b + 1 < bb_cnt { bb_s0[b] = b + 1 }
                         if last_imm >= 0 && last_imm < 256 { bb_s1[b] = lbl_bb[last_imm] }
+                        // Branch-edge null check refinement: `if p == null` / `if p != null` / `if p`
+                        if last_a >= 0 {
+                            var nn_ptr: i64 = -1
+                            var nn_on_taken: bool = false
+                            if g_opt_def_cnt[last_a] == 1 {
+                                let ci = &g_ir[start + g_opt_def_idx[last_a]]
+                                if (ci.op == IROp.Eq || ci.op == IROp.Ne) && ci.a >= 0 && ci.b >= 0 {
+                                    if g_opt_def_cnt[ci.b] == 1 && g_opt_is_const[ci.b] != 0 && g_opt_cval[ci.b] == 0 {
+                                        nn_ptr = ci.a
+                                        let is_eq = (ci.op == IROp.Eq)
+                                        if last_op == IROp.BrNZ { nn_on_taken = !is_eq }
+                                        else                    { nn_on_taken = is_eq }
+                                    } else if g_opt_def_cnt[ci.a] == 1 && g_opt_is_const[ci.a] != 0 && g_opt_cval[ci.a] == 0 {
+                                        nn_ptr = ci.b
+                                        let is_eq = (ci.op == IROp.Eq)
+                                        if last_op == IROp.BrNZ { nn_on_taken = !is_eq }
+                                        else                    { nn_on_taken = is_eq }
+                                    }
+                                }
+                            }
+                            if nn_ptr < 0 {
+                                nn_ptr = last_a
+                                nn_on_taken = (last_op == IROp.BrNZ)
+                            }
+                            if nn_ptr >= 0 {
+                                var t: i64 = 0
+                                while t < nt_cnt {
+                                    if nt_vreg[t] == nn_ptr {
+                                        let bit: i64 = 1 << t
+                                        if nn_on_taken { bb_e1_gen[b] = bb_e1_gen[b] | bit }
+                                        else           { bb_e0_gen[b] = bb_e0_gen[b] | bit }
+                                        break
+                                    }
+                                    t += 1
+                                }
+                            }
+                        }
                     } else {
                         if b + 1 < bb_cnt { bb_s0[b] = b + 1 }
                     }
@@ -1288,9 +1789,15 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                         var any_p: i64 = 0
                         var p: i64 = 0
                         while p < bb_cnt {
-                            if bb_reach[p] != 0 && (bb_s0[p] == b || bb_s1[p] == b) {
-                                acc = acc & bb_out[p]
-                                any_p = 1
+                            if bb_reach[p] != 0 {
+                                if bb_s0[p] == b {
+                                    acc = acc & (bb_out[p] | bb_e0_gen[p])
+                                    any_p = 1
+                                }
+                                if bb_s1[p] == b {
+                                    acc = acc & (bb_out[p] | bb_e1_gen[p])
+                                    any_p = 1
+                                }
                             }
                             p += 1
                         }
@@ -1318,15 +1825,17 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         }
     }
 
-    // Pass 3: Intra-block & CFG-dominated elimination + contiguous MemCheck combining
+    // Pass 3: Intra-block & CFG-dominated elimination + same-object MemCheck/ProvCheck combining
     var changed: i64 = 0
     var in_entry: i64 = 1
     var cur_bb_idx: i64 = 0
     var bt_a: [16]i64
     var bt_b: [16]i64
+    var bt_bc: [16]i64     // >= 0 if bound is known constant value
     var bt_cnt: i64 = 0
     var mc_idx: [16]i64
     var mc_base: [16]i64
+    var mc_pbase: [16]i64  // -1 for MemCheck, prov base vreg for ProvCheck
     var mc_off: [16]i64
     var mc_sz: [16]i64
     var mc_cnt: i64 = 0
@@ -1403,15 +1912,38 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
 
         if op == IROp.BoundsTrap && inst.a >= 0 && inst.b >= 0 {
             var elim: bool = false
-            if g_opt_is_const[inst.a] != 0 && g_opt_is_const[inst.b] != 0 {
-                if g_opt_cval[inst.a] >= 0 && g_opt_cval[inst.a] < g_opt_cval[inst.b] {
-                    elim = true
+            var b_const: i64 = -1
+            if g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 && g_opt_cval[inst.b] >= 0 {
+                b_const = g_opt_cval[inst.b]
+            }
+            if b_const > 0 {
+                // 1. Constant index in [0, b_const)
+                if g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {
+                    if g_opt_cval[inst.a] >= 0 && g_opt_cval[inst.a] < b_const { elim = true }
+                }
+                // 2. Bitwise-mask / URem / u8/u16 cast index provably < b_const
+                if !elim && g_opt_def_cnt[inst.a] == 1 {
+                    let ai = &g_ir[start + g_opt_def_idx[inst.a]]
+                    if ai.op == IROp.And && ai.b >= 0 && g_opt_def_cnt[ai.b] == 1 && g_opt_is_const[ai.b] != 0 {
+                        let mv = g_opt_cval[ai.b]
+                        if mv >= 0 && mv < b_const { elim = true }
+                    } else if ai.op == IROp.URem && ai.b >= 0 && g_opt_def_cnt[ai.b] == 1 && g_opt_is_const[ai.b] != 0 {
+                        let dv = g_opt_cval[ai.b]
+                        if dv > 0 && dv <= b_const { elim = true }
+                    } else if ai.op == IROp.Cast && ai.a >= 0 && g_opt_def_cnt[ai.a] == 1 {
+                        let srct = g_ir[start + g_opt_def_idx[ai.a]].tid
+                        if (srct == TID_U8 && b_const >= 256) || (srct == TID_U16 && b_const >= 65536) {
+                            elim = true
+                        }
+                    }
                 }
             }
             if !elim {
                 var k: i64 = 0
                 while k < bt_cnt {
-                    if bt_a[k] == inst.a && bt_b[k] == inst.b { elim = true; break }
+                    if bt_a[k] == inst.a && (bt_b[k] == inst.b || (b_const >= 0 && bt_bc[k] >= 0 && bt_bc[k] <= b_const)) {
+                        elim = true; break
+                    }
                     k += 1
                 }
             }
@@ -1424,53 +1956,74 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
             } else if bt_cnt < 16 {
                 bt_a[bt_cnt] = inst.a
                 bt_b[bt_cnt] = inst.b
+                bt_bc[bt_cnt] = b_const
                 bt_cnt += 1
             }
             i += 1
             continue
         }
 
-        if op == IROp.MemCheck && g_mem_mode == 2 && inst.a >= 0 {
-            var base_v = inst.a
-            var off_v: i64 = 0
-            if g_mc_base[inst.a] >= 0 {
-                base_v = g_mc_base[inst.a]
-                off_v = g_mc_off[inst.a]
+        if (op == IROp.MemCheck || op == IROp.ProvCheck) && g_mem_mode >= 2 {
+            let ptr_v = inst.a
+            var chk_v = inst.a
+            var prov_b: i64 = -1
+            if op == IROp.ProvCheck {
+                chk_v = inst.b
+                prov_b = inst.a
             }
-            let sz_v = inst.imm
-            var combined: bool = false
-            var k: i64 = 0
-            while k < mc_cnt {
-                if mc_base[k] == base_v {
-                    let eo = mc_off[k]
-                    let es = mc_sz[k]
-                    if off_v >= eo && (off_v + sz_v) <= (eo + es) {
-                        // Already covered by earlier dominating MemCheck in same block
-                        combined = true
-                        break
-                    }
-                    if off_v >= eo && off_v <= (eo + es) {
-                        // Contiguous / overlapping extension: merge into earlier MemCheck
-                        let nsz = (off_v + sz_v) - eo
-                        mc_sz[k] = nsz
-                        g_ir[mc_idx[k]].imm = nsz
-                        combined = true
-                        break
-                    }
-                }
-                k += 1
-            }
-            if combined {
+            // Strip completely if program has zero heap allocations OR pointer is provably stack/global static!
+            if g_rt_program_has_allocs == 0 || (chk_v >= 0 && g_mc_static[chk_v] != 0) || (ptr_v >= 0 && g_mc_static[ptr_v] != 0) {
                 inst.op = IROp.Nop
                 inst.a = -1
+                inst.b = -1
                 changed += 1
                 g_stat_memchk_comb += 1
-            } else if mc_cnt < 16 {
-                mc_idx[mc_cnt] = start + i
-                mc_base[mc_cnt] = base_v
-                mc_off[mc_cnt] = off_v
-                mc_sz[mc_cnt] = sz_v
-                mc_cnt += 1
+                i += 1
+                continue
+            }
+            if chk_v >= 0 {
+                var base_v = chk_v
+                var off_v: i64 = 0
+                if g_mc_base[chk_v] >= 0 {
+                    base_v = g_mc_base[chk_v]
+                    off_v = g_mc_off[chk_v]
+                }
+                let sz_v = inst.imm
+                var combined: bool = false
+                var k: i64 = 0
+                while k < mc_cnt {
+                    if mc_base[k] == base_v && mc_pbase[k] == prov_b {
+                        let eo = mc_off[k]
+                        let es = mc_sz[k]
+                        if off_v >= eo && (off_v + sz_v) <= (eo + es) {
+                            combined = true
+                            break
+                        }
+                        if off_v >= eo && (off_v + sz_v) <= (eo + 4096) {
+                            // Convex same-object span merge in same basic block (no calls/frees between)
+                            let nsz = (off_v + sz_v) - eo
+                            mc_sz[k] = nsz
+                            g_ir[mc_idx[k]].imm = nsz
+                            combined = true
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if combined {
+                    inst.op = IROp.Nop
+                    inst.a = -1
+                    inst.b = -1
+                    changed += 1
+                    g_stat_memchk_comb += 1
+                } else if mc_cnt < 16 {
+                    mc_idx[mc_cnt] = start + i
+                    mc_base[mc_cnt] = base_v
+                    mc_pbase[mc_cnt] = prov_b
+                    mc_off[mc_cnt] = off_v
+                    mc_sz[mc_cnt] = sz_v
+                    mc_cnt += 1
+                }
             }
             i += 1
             continue
@@ -1479,7 +2032,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
         // Update tracked states on vreg defs
         if inst_has_vreg_dst(op) && inst.dst >= 0 {
             let dv = inst.dst
-            if op == IROp.LeaLocal || op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn {
+            if op == IROp.LeaLocal || op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn || g_mc_static[dv] != 0 {
                 g_mc_cur_nn[dv] = 1
             } else if (op == IROp.Mov || op == IROp.Cast) && inst.a >= 0 {
                 g_mc_cur_nn[dv] = g_mc_cur_nn[inst.a]
@@ -1492,16 +2045,18 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     bt_cnt -= 1
                     bt_a[k] = bt_a[bt_cnt]
                     bt_b[k] = bt_b[bt_cnt]
+                    bt_bc[k] = bt_bc[bt_cnt]
                 } else {
                     k += 1
                 }
             }
             k = 0
             while k < mc_cnt {
-                if mc_base[k] == dv {
+                if mc_base[k] == dv || mc_pbase[k] == dv {
                     mc_cnt -= 1
                     mc_idx[k] = mc_idx[mc_cnt]
                     mc_base[k] = mc_base[mc_cnt]
+                    mc_pbase[k] = mc_pbase[mc_cnt]
                     mc_off[k] = mc_off[mc_cnt]
                     mc_sz[k] = mc_sz[mc_cnt]
                 } else {
@@ -1748,6 +2303,56 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
     return 1
 }
 
+fn opt_local_slot_unmodified_in_loop(fi: i64, slot: i64, h: i64, be: i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    // Verify slot's address never escapes into any call/store-value/arithmetic/copy AND is never written in [h..be]
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        if op == IROp.LeaLocal && inst.imm == slot {
+            let lv = inst.dst
+            if lv < 0 || g_opt_def_cnt[lv] != 1 { return false }
+            // Check every use of lv in [0..cnt-1]
+            var u: i64 = 0
+            while u < cnt {
+                let ui = &g_ir[start + u]
+                let uop = ui.op
+                if uop == IROp.Nop { u += 1; continue }
+                let used_a = (ui.a == lv)
+                let used_b = (ui.b == lv)
+                let used_s = (ui.sret == lv)
+                let used_x = (inst_uses_aux_vreg(ui) && ui.aux == lv)
+                if used_a || used_b || used_s || used_x {
+                    if used_b || used_s || used_x { return false }
+                    // Only safe as `a` operand of Load/NullTrap/MemCheck/ProvCheck (or Store/Memcpy/Memzero outside loop)
+                    if uop == IROp.Load || uop == IROp.NullTrap || uop == IROp.MemCheck || uop == IROp.ProvCheck {
+                        // ok
+                    } else if uop == IROp.Store || uop == IROp.Memcpy || uop == IROp.Memzero {
+                        if u >= h && u <= be { return false }
+                    } else {
+                        return false
+                    }
+                }
+                u += 1
+            }
+        }
+        k += 1
+    }
+    return true
+}
+
+fn opt_nonneg_const_init(inst: *IRInst) -> i64 {
+    if inst.op == IROp.ConstI && inst.imm >= 0 { return inst.imm }
+    if inst.op == IROp.Mov && inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 &&
+       g_opt_is_const[inst.a] != 0 && g_opt_cval[inst.a] >= 0 {
+        return g_opt_cval[inst.a]
+    }
+    return -1
+}
+
 // --- Unified Guarded-Preheader LICM and Memory-Check Hoisting ---
 // Operates on bottom-tested loops `Label L_body ... BrNZ/BrZ -> L_body` where L_body
 // is exclusively entered via fallthrough from its 0-trip entry guard + its single backedge
@@ -1836,21 +2441,26 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
             k += 1
         }
 
-        // Detect counted +1 IV from bottom BrNZ(SLt(iv, bound), l_body)
+        // Detect counted IV (`iv += 1` or pow2 `iv += step` for SLt / SLe) from bottom BrNZ(cmp(iv, bound), l_body)
         var iv_v: i64 = -1
         var bound_v: i64 = -1
+        var iv_start_c: i64 = -1
+        var iv_step: i64 = 0
+        var iv_is_sle: bool = false
         if g_ir[start + be].op == IROp.BrNZ {
             let cond_v = g_ir[start + be].a
             if cond_v >= 0 && g_opt_def_cnt[cond_v] == 1 {
                 let cdi = g_opt_def_idx[cond_v]
-                if cdi > h && cdi < be && g_ir[start + cdi].op == IROp.SLt {
+                if cdi > h && cdi < be && (g_ir[start + cdi].op == IROp.SLt || g_ir[start + cdi].op == IROp.SLe) {
+                    let cand_sle = (g_ir[start + cdi].op == IROp.SLe)
                     let cand_iv = g_ir[start + cdi].a
                     let cand_bd = g_ir[start + cdi].b
                     if cand_iv >= 0 && cand_bd >= 0 && g_lp_def[cand_bd] == 0 {
                         var in_defs: i64 = 0
-                        var in_ok: i64 = 0
+                        var c_step: i64 = 0
                         var out_defs: i64 = 0
                         var out_ok: i64 = 1
+                        var first_init: i64 = -1
                         var m: i64 = 0
                         while m < cnt {
                             let mi = &g_ir[start + m]
@@ -1858,17 +2468,41 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                                 if m >= h && m <= be {
                                     in_defs += 1
                                     if mi.op == IROp.Add && mi.a == cand_iv && mi.b >= 0 &&
-                                       g_opt_is_const[mi.b] != 0 && g_opt_cval[mi.b] == 1 { in_ok = 1 }
-                                } else {
+                                       g_opt_def_cnt[mi.b] == 1 && g_opt_is_const[mi.b] != 0 {
+                                        let st = g_opt_cval[mi.b]
+                                        if st == 1 || (st > 1 && st <= 64 && (st & (st - 1)) == 0) {
+                                            c_step = st
+                                        }
+                                    }
+                                } else if m < h {
                                     out_defs += 1
-                                    if mi.op != IROp.ConstI || mi.imm < 0 { out_ok = 0 }
+                                    let ci = opt_nonneg_const_init(mi)
+                                    if ci < 0 { out_ok = 0 }
+                                    else { first_init = ci }
                                 }
                             }
                             m += 1
                         }
-                        if in_defs == 1 && in_ok != 0 && out_defs >= 1 && out_ok != 0 {
-                            iv_v = cand_iv
-                            bound_v = cand_bd
+                        if in_defs == 1 && c_step > 0 && out_defs >= 1 && out_ok != 0 {
+                            // Verify dominating constant init immediately before h (and == 0 if c_step > 1)
+                            var dom_ci: i64 = -1
+                            var dk = h - 1
+                            while dk >= 0 {
+                                let di = &g_ir[start + dk]
+                                if inst_has_vreg_dst(di.op) && di.dst == cand_iv {
+                                    dom_ci = opt_nonneg_const_init(di)
+                                    break
+                                }
+                                if di.op == IROp.Jmp || di.op == IROp.Ret { break }
+                                dk -= 1
+                            }
+                            if dom_ci >= 0 && (c_step == 1 || dom_ci == 0) {
+                                iv_v = cand_iv
+                                bound_v = cand_bd
+                                iv_step = c_step
+                                iv_is_sle = cand_sle
+                                iv_start_c = dom_ci
+                            }
                         }
                     }
                 }
@@ -1913,8 +2547,15 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                     if inst.b >= 0 && g_lp_def[inst.b] != 0 { ops_inv = false }
                     if inst_uses_aux_vreg(inst) && inst.aux >= 0 && g_lp_def[inst.aux] != 0 { ops_inv = false }
                     if ops_inv { can_licm = true }
-                } else if is_pure_read != 0 && op == IROp.Load && inst.a >= 0 && g_lp_def[inst.a] == 0 {
-                    can_licm = true
+                } else if op == IROp.Load && inst.a >= 0 && g_lp_def[inst.a] == 0 {
+                    if is_pure_read != 0 {
+                        can_licm = true
+                    } else if is_single_bb != 0 && g_opt_def_cnt[inst.a] == 1 {
+                        let adi = &g_ir[start + g_opt_def_idx[inst.a]]
+                        if adi.op == IROp.LeaLocal && opt_local_slot_unmodified_in_loop(fi, adi.imm, h, be) {
+                            can_licm = true
+                        }
+                    }
                 }
                 if can_licm {
                     g_lp_hoist[k] = 1
@@ -1940,18 +2581,62 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                 }
             }
 
-            // Kind 2 & 3/4: Memory checks (ONLY before first side effect so traps remain exact)
-            if saw_side_effect == 0 && g_mem_mode >= 1 {
-                if op == IROp.NullTrap && inst.a >= 0 && g_lp_def[inst.a] == 0 {
+            // Kind 4: Provably non-trapping BoundsTrap elimination (safe even after stores; requires SLt)
+            if g_mem_mode >= 1 && op == IROp.BoundsTrap && iv_v >= 0 && !iv_is_sle && is_single_bb != 0 &&
+               inst.a == iv_v && inst.b >= 0 && inst.b == bound_v && g_lp_def[inst.b] == 0 {
+                g_lp_hoist[k] = 4
+                pure_elims += 1
+                k += 1
+                continue
+            }
+
+            // Kind 2, 3, 5, 6: Memory checks hoisted into 0-trip preheader
+            if g_mem_mode >= 1 {
+                if saw_side_effect == 0 && op == IROp.NullTrap && inst.a >= 0 && g_lp_def[inst.a] == 0 {
                     g_lp_hoist[k] = 2
                     meaningful_hoist += 1
-                } else if op == IROp.BoundsTrap && iv_v >= 0 && is_single_bb != 0 && inst.a == iv_v && inst.b >= 0 && g_lp_def[inst.b] == 0 {
-                    if inst.b == bound_v {
-                        g_lp_hoist[k] = 4
-                        pure_elims += 1
-                    } else {
-                        g_lp_hoist[k] = 3
-                        meaningful_hoist += 1
+                } else if saw_side_effect == 0 && op == IROp.BoundsTrap && iv_v >= 0 && iv_step == 1 && is_single_bb != 0 &&
+                          inst.a == iv_v && inst.b >= 0 && g_lp_def[inst.b] == 0 {
+                    g_lp_hoist[k] = 3
+                    meaningful_hoist += 1
+                } else if g_mem_mode >= 2 && is_single_bb != 0 && (op == IROp.MemCheck || op == IROp.ProvCheck) {
+                    // Single-BB loop contains no calls/atomics -> no heap frees/reallocs possible inside loop!
+                    var chk_v = inst.a
+                    var pb_ok: bool = true
+                    if op == IROp.ProvCheck {
+                        chk_v = inst.b
+                        if inst.a < 0 || g_lp_def[inst.a] != 0 { pb_ok = false }
+                    }
+                    if pb_ok && chk_v >= 0 {
+                        if g_lp_def[chk_v] == 0 {
+                            // Kind 5: Loop-invariant MemCheck / ProvCheck
+                            g_lp_hoist[k] = 5
+                            meaningful_hoist += 1
+                        } else if iv_v >= 0 && iv_start_c >= 0 && g_opt_def_cnt[chk_v] == 1 {
+                            // Kind 6: Linear counted IV address `base_p + iv * stride` -> hoist whole-range check to preheader!
+                            let ad = &g_ir[start + g_opt_def_idx[chk_v]]
+                            if ad.op == IROp.Add && ad.a >= 0 && ad.b >= 0 && g_lp_def[ad.a] == 0 {
+                                var stride: i64 = 0
+                                if ad.b == iv_v {
+                                    stride = 1
+                                } else if g_opt_def_cnt[ad.b] == 1 {
+                                    let od = &g_ir[start + g_opt_def_idx[ad.b]]
+                                    if od.op == IROp.Mul && od.a == iv_v && od.b >= 0 &&
+                                       g_opt_def_cnt[od.b] == 1 && g_opt_is_const[od.b] != 0 &&
+                                       g_opt_cval[od.b] > 0 && g_opt_cval[od.b] <= 64 {
+                                        stride = g_opt_cval[od.b]
+                                    } else if od.op == IROp.Shl && od.a == iv_v && od.b >= 0 &&
+                                              g_opt_def_cnt[od.b] == 1 && g_opt_is_const[od.b] != 0 &&
+                                              g_opt_cval[od.b] >= 0 && g_opt_cval[od.b] <= 6 {
+                                        stride = 1 << g_opt_cval[od.b]
+                                    }
+                                }
+                                if stride > 0 {
+                                    g_lp_hoist[k] = 100 + stride
+                                    meaningful_hoist += 1
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1995,20 +2680,75 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
         k = h + 1
         while k < be {
             let hk = g_lp_hoist[k]
-            if hk == 1 || hk == 2 {
+            if hk == 1 || hk == 2 || hk == 5 {
                 let inst = &g_ir[start + k]
                 let ni = ir_emit(inst.op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
                 g_ir[ni].aux = inst.aux
                 g_ir[ni].sret = inst.sret
                 g_ir[ni].line = inst.line
-                if hk == 1 { g_stat_licm += 1 }
-                else       { g_stat_null_hoist += 1 }
+                if hk == 1      { g_stat_licm += 1 }
+                else if hk == 2 { g_stat_null_hoist += 1 }
+                else            { g_stat_memchk_comb += 1 }
+            } else if hk > 100 {
+                // Hoist contiguous counted loop MemCheck/ProvCheck into 0-trip preheader as [first_addr .. last_addr+elem_sz)
+                let stride = hk - 100
+                let inst = &g_ir[start + k]
+                var chk_v = inst.a
+                if inst.op == IROp.ProvCheck { chk_v = inst.b }
+                let base_p = g_ir[start + g_opt_def_idx[chk_v]].a
+                let elem_sz = inst.imm
+                var first_addr = base_p
+                if iv_start_c > 0 {
+                    let coff = vc; vc += 1
+                    first_addr = vc; vc += 1
+                    ir_emit(IROp.ConstI, coff, -1, -1, iv_start_c * stride, TID_I64)
+                    ir_emit(IROp.Add, first_addr, base_p, coff, 0, TID_PTR_U8)
+                }
+                var last_idx = bound_v
+                if !iv_is_sle {
+                    let c1_v = vc; vc += 1
+                    last_idx = vc; vc += 1
+                    ir_emit(IROp.ConstI, c1_v, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.Sub, last_idx, bound_v, c1_v, 0, TID_I64)
+                }
+                if iv_step > 1 {
+                    let cm_v = vc; vc += 1
+                    let al_idx = vc; vc += 1
+                    ir_emit(IROp.ConstI, cm_v, -1, -1, -iv_step, TID_I64)
+                    ir_emit(IROp.And, al_idx, last_idx, cm_v, 0, TID_I64)
+                    last_idx = al_idx
+                }
+                var last_off = last_idx
+                if stride > 1 {
+                    let cs_v = vc; vc += 1
+                    last_off = vc; vc += 1
+                    ir_emit(IROp.ConstI, cs_v, -1, -1, stride, TID_I64)
+                    ir_emit(IROp.Mul, last_off, last_idx, cs_v, 0, TID_I64)
+                }
+                let last_addr = vc; vc += 1
+                ir_emit(IROp.Add, last_addr, base_p, last_off, 0, TID_PTR_U8)
+                if inst.op == IROp.ProvCheck {
+                    let p1 = ir_emit(IROp.ProvCheck, -1, inst.a, first_addr, elem_sz, TID_VOID)
+                    g_ir[p1].aux = inst.aux; g_ir[p1].line = inst.line
+                    let p2 = ir_emit(IROp.ProvCheck, -1, inst.a, last_addr, elem_sz, TID_VOID)
+                    g_ir[p2].aux = inst.aux; g_ir[p2].line = inst.line
+                } else {
+                    // Check first_addr alive AND [last_addr, last_addr+elem_sz) inside the SAME allocation as first_addr
+                    let m1 = ir_emit(IROp.MemCheck, -1, first_addr, -1, elem_sz, TID_VOID)
+                    g_ir[m1].aux = inst.aux; g_ir[m1].line = inst.line
+                    let p2 = ir_emit(IROp.ProvCheck, -1, first_addr, last_addr, elem_sz, TID_VOID)
+                    g_ir[p2].aux = inst.aux; g_ir[p2].line = inst.line
+                }
+                g_stat_memchk_comb += 1
             } else if hk == 3 {
                 let inst = &g_ir[start + k]
-                let c1_v = vc; vc += 1
-                let last_v = vc; vc += 1
-                ir_emit(IROp.ConstI, c1_v, -1, -1, 1, TID_I64)
-                ir_emit(IROp.Sub, last_v, bound_v, c1_v, 0, TID_I64)
+                var last_v = bound_v
+                if !iv_is_sle {
+                    let c1_v = vc; vc += 1
+                    last_v = vc; vc += 1
+                    ir_emit(IROp.ConstI, c1_v, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.Sub, last_v, bound_v, c1_v, 0, TID_I64)
+                }
                 let bt = ir_emit(IROp.BoundsTrap, -1, last_v, inst.b, inst.imm, TID_VOID)
                 g_ir[bt].line = inst.line
                 g_stat_bounds_hoist += 1
@@ -2114,7 +2854,7 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
 
     count_defs_and_uses(fi)
 
-    // Quick check if any constant div/rem exists in fi (non-pow2 >= 3 OR signed pow2 >= 2)
+    // Quick check if any constant div/rem exists in fi (non-pow2 >= 3 OR pow2 >= 2)
     var has_div: bool = false
     var i: i64 = 0
     while i < cnt {
@@ -2123,11 +2863,7 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
         if (op == IROp.SDiv || op == IROp.SRem || op == IROp.UDiv || op == IROp.URem) &&
            inst.a >= 0 && inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
             let d = g_opt_cval[inst.b]
-            if d >= 3 && (d & (d - 1)) != 0 {
-                has_div = true
-                break
-            }
-            if (op == IROp.SDiv || op == IROp.SRem) && d >= 2 && (d & (d - 1)) == 0 {
+            if d >= 2 {
                 has_div = true
                 break
             }
@@ -2147,6 +2883,24 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
            g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
             opt_ensure_vreg_cap(vc + 32)
             let d = g_opt_cval[inst.b]
+            if (op == IROp.UDiv || op == IROp.URem) && d >= 2 && (d & (d - 1)) == 0 {
+                if op == IROp.UDiv {
+                    var k: i64 = 0
+                    var tmp = d
+                    while tmp > 1 { tmp = tmp >> 1; k += 1 }
+                    let ck_v = vc; vc += 1
+                    ir_emit(IROp.ConstI, ck_v, -1, -1, k, TID_I64)
+                    ir_emit(IROp.Shr, inst.dst, inst.a, ck_v, 0, inst.tid)
+                } else {
+                    let cm_v = vc; vc += 1
+                    ir_emit(IROp.ConstI, cm_v, -1, -1, d - 1, inst.tid)
+                    ir_emit(IROp.And, inst.dst, inst.a, cm_v, 0, inst.tid)
+                }
+                lowered += 1
+                g_stat_div_lower += 1
+                i += 1
+                continue
+            }
             if (op == IROp.SDiv || op == IROp.SRem) && d >= 2 && (d & (d - 1)) == 0 {
                 // Exact branchless signed power-of-2 division / remainder:
                 //   k = log2(d); bias = (n >> 63) >>> (64 - k); q = (n + bias) >> k
@@ -2281,6 +3035,29 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
     return lowered
 }
 
+fn opt_vreg_is_noalias(fi: i64, v: i64) -> bool {
+    if v < 0 { return false }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var si: i64 = 0
+    while si < scnt {
+        if g_all_slots[sstart + si].home_vreg == v {
+            let tid = g_all_slots[sstart + si].type_id
+            if tid >= 0 && g_types[tid].kind == TypeKind.Ptr && (g_types[tid].flags & 2) != 0 {
+                return true
+            }
+        }
+        si += 1
+    }
+    if g_opt_def_cnt[v] == 1 {
+        let tid = g_ir[g_funcs[fi].ir_start + g_opt_def_idx[v]].tid
+        if tid >= 0 && g_types[tid].kind == TypeKind.Ptr && (g_types[tid].flags & 2) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
 // --- Lightweight Automatic Vectorization (Architecture-Independent IR) ---
 // Recognizes simple unit-stride counted innermost loops on f32 / f64 / i32 with
 // contiguous LoadIdx/StoreIdx, independent iterations, conservative dependency check,
@@ -2330,7 +3107,9 @@ fn opt_autovec_once(fi: i64) -> i64 {
         let cond_v = g_ir[start + be].a
         if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
         let cdi = g_opt_def_idx[cond_v]
-        if cdi <= h || cdi >= be || g_ir[start + cdi].op != IROp.SLt { h += 1; continue }
+        if cdi <= h || cdi >= be { h += 1; continue }
+        let cmp_op = g_ir[start + cdi].op
+        if cmp_op != IROp.SLt && cmp_op != IROp.SLe { h += 1; continue }
         let iv_v    = g_ir[start + cdi].a
         let bound_v = g_ir[start + cdi].b
         if iv_v < 0 || bound_v < 0 { h += 1; continue }
@@ -2388,7 +3167,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
             if op == IROp.StoreIdx {
                 let st_tid = inst.tid
-                if st_tid != TID_F32 && st_tid != TID_F64 && st_tid != TID_I32 { ok = false; break }
+                if st_tid != TID_F32 && st_tid != TID_F64 && st_tid != TID_I32 && st_tid != TID_U8 { ok = false; break }
                 if elem_tid < 0 { elem_tid = st_tid; elem_sz = type_sizeof(st_tid) }
                 else if elem_tid != st_tid { ok = false; break }
                 if inst.a < 0 || inst.b != iv_v || inst.aux != elem_sz || inst.imm != 0 || inst.sret < 0 {
@@ -2401,7 +3180,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
             if op == IROp.LoadIdx {
                 let ld_tid = inst.tid
-                if ld_tid != TID_F32 && ld_tid != TID_F64 && ld_tid != TID_I32 { ok = false; break }
+                if ld_tid != TID_F32 && ld_tid != TID_F64 && ld_tid != TID_I32 && ld_tid != TID_U8 { ok = false; break }
                 if elem_tid < 0 { elem_tid = ld_tid; elem_sz = type_sizeof(ld_tid) }
                 else if elem_tid != ld_tid { ok = false; break }
                 if inst.a < 0 || inst.b != iv_v || inst.aux != elem_sz || inst.imm != 0 {
@@ -2451,17 +3230,18 @@ fn opt_autovec_once(fi: i64) -> i64 {
         }
         if !ok { h += 1; continue }
 
-        // Verify iv outside defs are all non-negative ConstI & iv_upd_pos is after all other uses of iv
+        // Verify iv outside defs prior to h are non-negative ConstI/Mov-const & single-def body vregs don't escape
         var out_defs: i64 = 0
         var iv_is_zero: bool = true
         k = 0
         while k < cnt {
             if k < h || k > be {
                 let inst = &g_ir[start + k]
-                if inst_has_vreg_dst(inst.op) && inst.dst == iv_v {
+                if k < h && inst_has_vreg_dst(inst.op) && inst.dst == iv_v {
                     out_defs += 1
-                    if inst.op != IROp.ConstI || inst.imm < 0 { ok = false; break }
-                    if inst.imm != 0 { iv_is_zero = false }
+                    let ci = opt_nonneg_const_init(inst)
+                    if ci < 0 { ok = false; break }
+                    if ci != 0 { iv_is_zero = false }
                 }
                 // Single-def loop body vregs must not escape outside the loop
                 if inst.op != IROp.Nop {
@@ -2472,6 +3252,23 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
             k += 1
         }
+        // Confirm iv_v has a dominating non-negative init strictly preceding h
+        var has_dom_init: bool = false
+        var dk = h - 1
+        while dk >= 0 {
+            let di = &g_ir[start + dk]
+            if inst_has_vreg_dst(di.op) && di.dst == iv_v {
+                let ci = opt_nonneg_const_init(di)
+                if ci >= 0 {
+                    has_dom_init = true
+                    if ci != 0 { iv_is_zero = false }
+                }
+                break
+            }
+            if di.op == IROp.Jmp || di.op == IROp.Ret { break }
+            dk -= 1
+        }
+        if !has_dom_init { ok = false }
         k = iv_upd_pos + 1
         while k < cdi {
             let inst = &g_ir[start + k]
@@ -2489,6 +3286,8 @@ fn opt_autovec_once(fi: i64) -> i64 {
             else                   { vec_tid = TID_F32X4; lanes = 4 }
         } else if elem_tid == TID_F64 {
             vec_tid = TID_F64X2; lanes = 2
+        } else if elem_tid == TID_U8 {
+            vec_tid = TID_U8X16; lanes = 16
         } else {
             if target_has_vec256() { vec_tid = TID_I32X8; lanes = 8 }
             else                   { vec_tid = TID_I32X4; lanes = 4 }
@@ -2540,7 +3339,11 @@ fn opt_autovec_once(fi: i64) -> i64 {
         let l_after   = lc; lc += 1
         // Mark scalar remainder loop done (do NOT vectorize or unroll remainder),
         // while leaving l_vec eligible for bounded 2x/4x unrolling
+        opt_ensure_lbl_cap(lc + 4)
         g_lp_done[l_body] = 1
+        g_lp_done[l_vec] = 0
+        g_lp_done[l_rem_chk] = 0
+        g_lp_done[l_after] = 0
 
         let new_start = g_ir_cnt
 
@@ -2557,36 +3360,52 @@ fn opt_autovec_once(fi: i64) -> i64 {
             k += 1
         }
 
-        // 2) Vector trip-count guard: t_vlim = bound - (lanes - 1); if !(iv < t_vlim) goto l_rem_chk
+        // 2) Vector trip-count guard: t_vlim = bound - (lanes - 1); if !(iv < / <= t_vlim) goto l_rem_chk
         let c_del  = vc; vc += 1
         let t_vlim = vc; vc += 1
         let c_vg0  = vc; vc += 1
         ir_emit(IROp.ConstI, c_del, -1, -1, lanes - 1, TID_I64)
         ir_emit(IROp.Sub, t_vlim, bound_v, c_del, 0, TID_I64)
-        ir_emit(IROp.SLt, c_vg0, iv_v, t_vlim, 0, TID_BOOL)
+        ir_emit(cmp_op, c_vg0, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_vg0, -1, l_rem_chk, TID_BOOL)
 
-        // 3) Streamlined 2-Branch Runtime Pointer-Aliasing Disjointness Guards (zero boolean materialization & spills)
+        // 3) Streamlined 2-Branch Runtime Pointer-Aliasing Disjointness Guards (skipped when *noalias!)
+        let dst_noalias = opt_vreg_is_noalias(fi, dst_base)
         var has_ext_rd: bool = false
         ri = 0
         while ri < rd_cnt {
-            if rd_bases[ri] != dst_base { has_ext_rd = true; break }
+            if rd_bases[ri] != dst_base && !dst_noalias && !opt_vreg_is_noalias(fi, rd_bases[ri]) {
+                has_ext_rd = true; break
+            }
             ri += 1
         }
         if has_ext_rd {
             var sh_amt: i64 = 2
             if elem_sz == 8 { sh_amt = 3 }
-            let c_sh    = vc; vc += 1
-            let end_off = vc; vc += 1
+            else if elem_sz == 1 { sh_amt = 0 }
+            var end_n = bound_v
+            if cmp_op == IROp.SLe {
+                let c1_e = vc; vc += 1
+                end_n = vc; vc += 1
+                ir_emit(IROp.ConstI, c1_e, -1, -1, 1, TID_I64)
+                ir_emit(IROp.Add, end_n, bound_v, c1_e, 0, TID_I64)
+            }
+            var end_off = end_n
+            var iv_off: i64 = iv_v
+            if sh_amt > 0 {
+                let c_sh = vc; vc += 1
+                end_off = vc; vc += 1
+                ir_emit(IROp.ConstI, c_sh, -1, -1, sh_amt, TID_I64)
+                ir_emit(IROp.Shl, end_off, end_n, c_sh, 0, TID_I64)
+                if !iv_is_zero {
+                    iv_off = vc; vc += 1
+                    ir_emit(IROp.Shl, iv_off, iv_v, c_sh, 0, TID_I64)
+                }
+            }
             let dst_end = vc; vc += 1
-            var iv_off: i64 = -1
             var dst_cur = dst_base
-            ir_emit(IROp.ConstI, c_sh, -1, -1, sh_amt, TID_I64)
-            ir_emit(IROp.Shl, end_off, bound_v, c_sh, 0, TID_I64)
             if !iv_is_zero {
-                iv_off = vc; vc += 1
                 dst_cur = vc; vc += 1
-                ir_emit(IROp.Shl, iv_off, iv_v, c_sh, 0, TID_I64)
                 ir_emit(IROp.Add, dst_cur, dst_base, iv_off, 0, TID_U64)
             }
             ir_emit(IROp.Add, dst_end, dst_base, end_off, 0, TID_U64)
@@ -2594,7 +3413,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
             ri = 0
             while ri < rd_cnt {
                 let sb = rd_bases[ri]
-                if sb != dst_base {
+                if sb != dst_base && !dst_noalias && !opt_vreg_is_noalias(fi, sb) {
                     let l_disj = lc; lc += 1
                     var src_cur = sb
                     if !iv_is_zero {
@@ -2737,13 +3556,13 @@ fn opt_autovec_once(fi: i64) -> i64 {
         ir_emit(IROp.ConstI, c_step, -1, -1, lanes, TID_I64)
         ir_emit(IROp.Add, iv_v, iv_v, c_step, 0, TID_I64)
         let c_vc = vc; vc += 1
-        ir_emit(IROp.SLt, c_vc, iv_v, t_vlim, 0, TID_BOOL)
+        ir_emit(cmp_op, c_vc, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrNZ, -1, c_vc, -1, l_vec, TID_BOOL)
 
         // 6) Scalar Remainder / Aliased Fallback Loop [h .. be] + l_after
         ir_emit(IROp.Label, l_rem_chk, -1, -1, 0, TID_VOID)
         let c_r0 = vc; vc += 1
-        ir_emit(IROp.SLt, c_r0, iv_v, bound_v, 0, TID_BOOL)
+        ir_emit(cmp_op, c_r0, iv_v, bound_v, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_r0, -1, l_after, TID_BOOL)
 
         k = h
@@ -2828,7 +3647,9 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         let cond_v = g_ir[start + be].a
         if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
         let cdi = g_opt_def_idx[cond_v]
-        if cdi <= h || cdi >= be || g_ir[start + cdi].op != IROp.SLt { h += 1; continue }
+        if cdi <= h || cdi >= be { h += 1; continue }
+        let cmp_op = g_ir[start + cdi].op
+        if cmp_op != IROp.SLt && cmp_op != IROp.SLe { h += 1; continue }
         let iv_v    = g_ir[start + cdi].a
         let bound_v = g_ir[start + cdi].b
         if iv_v < 0 || bound_v < 0 { h += 1; continue }
@@ -2888,14 +3709,14 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         }
         if g_opt_def_cnt[ld_v] != 1 || g_opt_use_cnt[ld_v] != 1 { h += 1; continue }
 
-        // Verify iv is initialized to non-negative ConstI prior to h
+        // Verify iv is initialized to non-negative ConstI/Mov-const prior to h
         var out_defs: i64 = 0
         k = 0
         while k < h {
             let inst = &g_ir[start + k]
             if inst_has_vreg_dst(inst.op) && inst.dst == iv_v {
                 out_defs += 1
-                if inst.op != IROp.ConstI || inst.imm < 0 { ok = false; break }
+                if opt_nonneg_const_init(inst) < 0 { ok = false; break }
             }
             k += 1
         }
@@ -2912,7 +3733,11 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         let l_vec     = lc; lc += 1
         let l_rem_chk = lc; lc += 1
         let l_after   = lc; lc += 1
+        opt_ensure_lbl_cap(lc + 4)
         g_lp_done[l_body] = 1
+        g_lp_done[l_vec] = 0
+        g_lp_done[l_rem_chk] = 0
+        g_lp_done[l_after] = 0
 
         let new_start = g_ir_cnt
 
@@ -2937,7 +3762,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         let v_acc  = vc; vc += 1
         ir_emit(IROp.ConstI, c_del, -1, -1, lanes - 1, TID_I64)
         ir_emit(IROp.Sub, t_vlim, bound_v, c_del, 0, TID_I64)
-        ir_emit(IROp.SLt, c_vg0, iv_v, t_vlim, 0, TID_BOOL)
+        ir_emit(cmp_op, c_vg0, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_vg0, -1, l_rem_chk, TID_BOOL)
         ir_emit(IROp.ConstI, c_z, -1, -1, 0, TID_I64)
         ir_emit(IROp.VSplat, v_acc, c_z, -1, 0, vec_tid)
@@ -2952,7 +3777,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         ir_emit(IROp.ConstI, c_step, -1, -1, lanes, TID_I64)
         ir_emit(IROp.Add, iv_v, iv_v, c_step, 0, TID_I64)
         let c_vc = vc; vc += 1
-        ir_emit(IROp.SLt, c_vc, iv_v, t_vlim, 0, TID_BOOL)
+        ir_emit(cmp_op, c_vc, iv_v, t_vlim, 0, TID_BOOL)
         ir_emit(IROp.BrNZ, -1, c_vc, -1, l_vec, TID_BOOL)
 
         // 4) Horizontal reduce v_acc into scalar acc_v
@@ -2963,7 +3788,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         // 5) Scalar remainder [h .. be] + l_after
         ir_emit(IROp.Label, l_rem_chk, -1, -1, 0, TID_VOID)
         let c_r0 = vc; vc += 1
-        ir_emit(IROp.SLt, c_r0, iv_v, bound_v, 0, TID_BOOL)
+        ir_emit(cmp_op, c_r0, iv_v, bound_v, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_r0, -1, l_after, TID_BOOL)
         k = h
         while k <= be {
@@ -3095,6 +3920,44 @@ fn opt_unroll_once(fi: i64) -> i64 {
             if k < cdi { body_cnt += 1 }
             k += 1
         }
+        // Detect a single associative sum accumulator (int Add or int-SIMD VAdd) for multi-accumulator splitting
+        var acc_pos: i64 = -1
+        var acc_v: i64 = -1
+        var acc_op: i64 = 0
+        var acc_tid: i64 = 0
+        k = h + 1
+        while k < cdi {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if (op == IROp.VAdd && (inst.tid == TID_I64X2 || inst.tid == TID_I32X4 || inst.tid == TID_U32X4 || inst.tid == TID_I32X8)) ||
+               (op == IROp.Add && type_is_int(inst.tid)) {
+                let d = inst.dst
+                if d >= 0 && d != iv_v && d != bound_v &&
+                   ((inst.a == d && inst.b != d) || (inst.b == d && inst.a != d)) {
+                    // Verify d is not referenced by any other instruction in [h+1 .. be]
+                    var other_ref: bool = false
+                    var rk = h + 1
+                    while rk <= be {
+                        if rk != k {
+                            let ri = &g_ir[start + rk]
+                            if ri.op != IROp.Nop {
+                                if ri.dst == d || ri.a == d || ri.b == d || ri.sret == d ||
+                                   (inst_uses_aux_vreg(ri) && ri.aux == d) {
+                                    other_ref = true; break
+                                }
+                            }
+                        }
+                        rk += 1
+                    }
+                    if !other_ref {
+                        acc_pos = k; acc_v = d; acc_op = op; acc_tid = inst.tid
+                        break
+                    }
+                }
+            }
+            k += 1
+        }
+
         // Principled cost-aware unroll factor: never over-unroll wide AVX2 or large bodies
         var ufactor: i64 = 0
         if g_opt_level >= 3 {
@@ -3109,9 +3972,11 @@ fn opt_unroll_once(fi: i64) -> i64 {
             }
         } else {
             if has_avx2 {
-                if body_cnt <= 8 { ufactor = 2 }
+                if acc_pos >= 0 && body_cnt <= 5 { ufactor = 4 }
+                else if body_cnt <= 8 { ufactor = 2 }
             } else if has_sse {
-                if body_cnt <= 12 { ufactor = 2 }
+                if acc_pos >= 0 && body_cnt <= 5 { ufactor = 4 }
+                else if body_cnt <= 12 { ufactor = 2 }
             } else {
                 if body_cnt <= 14 { ufactor = 2 }
             }
@@ -3119,7 +3984,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
         if !ok_body || in_iv_defs != 1 || iv_upd_pos < 0 || body_cnt <= 1 || ufactor < 2 {
             h += 1; continue
         }
-        // Check step * (ufactor - 1) <= 256 and iv is initialized to non-negative ConstI prior to h
+        // Check step * (ufactor - 1) <= 256 and iv is initialized to non-negative ConstI/Mov-const prior to h
         if step_val * (ufactor - 1) > 256 { h += 1; continue }
         var out_defs: i64 = 0
         var out_ok: bool = true
@@ -3128,20 +3993,20 @@ fn opt_unroll_once(fi: i64) -> i64 {
             let inst = &g_ir[start + k]
             if inst_has_vreg_dst(inst.op) && inst.dst == iv_v {
                 out_defs += 1
-                if inst.op != IROp.ConstI || inst.imm < 0 { out_ok = false; break }
+                if opt_nonneg_const_init(inst) < 0 { out_ok = false; break }
             }
             k += 1
         }
         // Also ensure no backedge jumps from > be to before the iv_v init without re-initializing iv_v
         if out_defs == 0 || !out_ok { h += 1; continue }
-        // Confirm iv_v has a ConstI >= 0 def strictly preceding h inside the current block/header region
+        // Confirm iv_v has a ConstI/Mov-const >= 0 def strictly preceding h inside the current block/header region
         var has_dom_init: bool = false
         var dk = h - 1
         var saw_other_def: bool = false
         while dk >= 0 {
             let di = &g_ir[start + dk]
             if inst_has_vreg_dst(di.op) && di.dst == iv_v {
-                if di.op == IROp.ConstI && di.imm >= 0 { has_dom_init = true }
+                if opt_nonneg_const_init(di) >= 0 { has_dom_init = true }
                 else { saw_other_def = true }
                 break
             }
@@ -3192,9 +4057,11 @@ fn opt_unroll_once(fi: i64) -> i64 {
         let l_unroll  = lc; lc += 1
         let l_rem_chk = lc; lc += 1
         let l_after   = lc; lc += 1
+        opt_ensure_lbl_cap(lc + 4)
         g_lp_done[l_body] = 1
-        opt_ensure_lbl_cap(l_unroll + 1)
         g_lp_done[l_unroll] = 1
+        g_lp_done[l_rem_chk] = 0
+        g_lp_done[l_after] = 0
 
         let new_start = g_ir_cnt
 
@@ -3219,6 +4086,28 @@ fn opt_unroll_once(fi: i64) -> i64 {
         ir_emit(IROp.Sub, t_lim, bound_v, c_del, 0, TID_I64)
         ir_emit(cmp_op, c_g0, iv_v, t_lim, 0, TID_BOOL)
         ir_emit(IROp.BrZ, -1, c_g0, -1, l_rem_chk, TID_BOOL)
+
+        // Initialize split accumulators acc_vs[1 .. ufactor-1] = 0 when splitting associative reduction
+        var acc_vs: [4]i64
+        acc_vs[0] = acc_v
+        if acc_pos >= 0 {
+            var az_c: i64 = -1
+            if type_is_simd(acc_tid) {
+                az_c = vc; vc += 1
+                ir_emit(IROp.ConstI, az_c, -1, -1, 0, TID_I64)
+            }
+            var au: i64 = 1
+            while au < ufactor {
+                let av = vc; vc += 1
+                acc_vs[au] = av
+                if type_is_simd(acc_tid) {
+                    ir_emit(IROp.VSplat, av, az_c, -1, 0, acc_tid)
+                } else {
+                    ir_emit(IROp.ConstI, av, -1, -1, 0, acc_tid)
+                }
+                au += 1
+            }
+        }
 
         // 3) Unrolled loop body (U copies)
         ir_emit(IROp.Label, l_unroll, -1, -1, 0, TID_VOID)
@@ -3263,7 +4152,12 @@ fn opt_unroll_once(fi: i64) -> i64 {
                     if inst_uses_aux_vreg(inst) && naux == umap_old[m] { naux = umap_new[m] }
                     m += 1
                 }
-                if inst_has_vreg_dst(inst.op) && nd >= 0 && g_opt_def_cnt[nd] == 1 {
+                if acc_pos >= 0 && k == acc_pos && u > 0 {
+                    let av = acc_vs[u]
+                    if na == acc_v { na = av }
+                    if nb == acc_v { nb = av }
+                    nd = av
+                } else if inst_has_vreg_dst(inst.op) && nd >= 0 && g_opt_def_cnt[nd] == 1 {
                     let fresh = vc; vc += 1
                     if umap_cnt < 64 {
                         umap_old[umap_cnt] = nd
@@ -3288,6 +4182,21 @@ fn opt_unroll_once(fi: i64) -> i64 {
         let c_u = vc; vc += 1
         ir_emit(cmp_op, c_u, iv_v, t_lim, 0, TID_BOOL)
         ir_emit(IROp.BrNZ, -1, c_u, -1, l_unroll, TID_BOOL)
+
+        // Tree-reduce split accumulators back into acc_v
+        if acc_pos >= 0 {
+            if ufactor == 4 {
+                ir_emit(acc_op, acc_v, acc_v, acc_vs[1], 0, acc_tid)
+                ir_emit(acc_op, acc_vs[2], acc_vs[2], acc_vs[3], 0, acc_tid)
+                ir_emit(acc_op, acc_v, acc_v, acc_vs[2], 0, acc_tid)
+            } else {
+                var au: i64 = 1
+                while au < ufactor {
+                    ir_emit(acc_op, acc_v, acc_v, acc_vs[au], 0, acc_tid)
+                    au += 1
+                }
+            }
+        }
 
         // 4) Scalar remainder guard + original loop body [h .. be] + l_after
         ir_emit(IROp.Label, l_rem_chk, -1, -1, 0, TID_VOID)
@@ -3349,7 +4258,8 @@ fn ifconv_can_speculate(op: i64) -> bool {
         return true
     }
     if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.And ||
-       op == IROp.Or || op == IROp.Xor || op == IROp.Shl || op == IROp.Sar || op == IROp.Shr {
+       op == IROp.Or || op == IROp.Xor || op == IROp.Shl || op == IROp.Sar || op == IROp.Shr ||
+       op == IROp.UMulHi || op == IROp.SMulHi {
         return true
     }
     return false
@@ -3731,7 +4641,9 @@ fn optimize_program() {
                 while iter < max_it {
                     let c1 = opt_const_fold_fn(fi)
                     var c2: i64 = 0
-                    if g_opt_level >= 2 { c2 = opt_cse_fn(fi) }
+                    if g_opt_level >= 2 {
+                        c2 = opt_cse_fn(fi) + opt_load_fwd_fn(fi)
+                    }
                     let c3 = opt_copy_dce_fn(fi)
                     g_stat_const_fold += c1
                     g_stat_cse += c2
@@ -3753,7 +4665,7 @@ fn optimize_program() {
                 var iter: i64 = 0
                 while iter < 3 {
                     let c1 = opt_const_fold_fn(fi)
-                    let c2 = opt_cse_fn(fi)
+                    let c2 = opt_cse_fn(fi) + opt_load_fwd_fn(fi)
                     let c3 = opt_copy_dce_fn(fi)
                     g_stat_const_fold += c1
                     g_stat_cse += c2
@@ -3765,11 +4677,12 @@ fn optimize_program() {
             fi += 1
         }
     }
-    // Check elimination, loop inversion, guarded LICM/check hoisting, constant div lowering
+    // Check elimination, loop inversion, constant div lowering, guarded LICM/check hoisting
     if g_opt_level >= 1 {
         fi = 0
         while fi < g_func_cnt {
             if g_funcs[fi].defined != 0 {
+                opt_cfg_cleanup_fn(fi)
                 if g_mem_mode >= 1 && g_funcs[fi].is_runtime_fn == 0 {
                     opt_mem_checks_fn(fi)
                 }
@@ -3777,29 +4690,35 @@ fn optimize_program() {
                 if g_opt_level >= 2 && g_opt_size < 2 {
                     if opt_if_convert_fn(fi) > 0 {
                         opt_copy_dce_fn(fi)
+                        opt_cfg_cleanup_fn(fi)
                     }
                 }
                 // Skip code-expanding loop inversion & div lowering when optimizing for size (-Os / -Oz)
                 if g_opt_level >= 2 && g_opt_size == 0 {
+                    if opt_div_lower_fn(fi) > 0 {
+                        ir_reclaim_old()
+                        opt_const_fold_fn(fi)
+                        opt_cse_fn(fi)
+                        opt_copy_dce_fn(fi)
+                    }
                     var li: i64 = 0
                     while li < 8 {
                         if opt_loop_invert_once(fi) == 0 { break }
                         ir_reclaim_old()
                         li += 1
                     }
+                    opt_cfg_cleanup_fn(fi)
                     var hi: i64 = 0
                     while hi < 8 {
                         if opt_licm_and_checks_once(fi) == 0 { break }
                         ir_reclaim_old()
+                        if opt_load_fwd_fn(fi) > 0 {
+                            opt_copy_dce_fn(fi)
+                        }
                         hi += 1
                     }
                     if g_mem_mode >= 1 && g_funcs[fi].is_runtime_fn == 0 {
                         opt_mem_checks_fn(fi)
-                    }
-                    if opt_div_lower_fn(fi) > 0 {
-                        ir_reclaim_old()
-                        opt_const_fold_fn(fi)
-                        opt_copy_dce_fn(fi)
                     }
                 }
             }
@@ -3827,9 +4746,9 @@ fn optimize_program() {
                 }
                 if g_opt_level >= 2 && g_opt_size == 0 && g_funcs[fi].is_runtime_fn == 0 {
                     let lmax = g_funcs[fi].label_count
-                    opt_ensure_lbl_cap(lmax)
+                    opt_ensure_lbl_cap(lmax + 16)
                     var ld: i64 = 0
-                    while ld < lmax { g_lp_done[ld] = 0; ld += 1 }
+                    while ld < g_opt_lbl_cap { g_lp_done[ld] = 0; ld += 1 }
                     var max_loops: i64 = 2
                     if g_opt_level >= 3 { max_loops = 4 }
                     var viter: i64 = 0
