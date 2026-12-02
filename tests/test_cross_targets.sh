@@ -69,9 +69,9 @@ elif command -v readelf >/dev/null 2>&1; then READELF="readelf"
 fi
 
 if [ -n "$READELF" ]; then
-    $READELF -l "$OUT/libdemo_oz.so" | grep -q 'GNU_STACK.*RW'
-    $READELF -S "$OUT/libdemo_oz.so" | grep -q '\.dynsym'
-    $READELF -d "$OUT/libdemo_oz.so" | grep -q 'libficsh_demo.so.1'
+    $READELF -lW "$OUT/libdemo_oz.so" | grep -q 'GNU_STACK.*RW'
+    $READELF -SW "$OUT/libdemo_oz.so" | grep -q '\.dynsym'
+    $READELF -dW "$OUT/libdemo_oz.so" | grep -q 'libficsh_demo.so.1'
 fi
 
 if command -v gcc >/dev/null 2>&1; then
@@ -174,7 +174,7 @@ fn Java_com_ficsh_Bridge_allocCheck(env: *void, thiz: *void, n: i64) -> i64 {
 }
 EOF
 
-CORE_NO_HOST="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+CORE_NO_HOST="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
 
 # --- 3. x86_64-macos & aarch64-macos Mach-O builds (including full Apple Silicon ficshc!) ---
 ./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fs" -o "$OUT/mac_x64_a"
@@ -199,19 +199,19 @@ cmp "$OUT/ficshc_arm64_macos_a" "$OUT/ficshc_arm64_macos_b"
 
 # --- 5. ELF64 alignment / section-header / Bionic loader invariants ---
 if [ -n "$READELF" ]; then
-    $READELF -l "$OUT/linux_arm64_app"   | grep 'LOAD' | grep -q '0x10000'
-    $READELF -l "$OUT/linux_arm64_app"   | grep -q 'PHDR'
-    $READELF -l "$OUT/linux_arm64_app"   | grep -q 'GNU_STACK.*RW'
-    $READELF -l "$OUT/android_app_oz"    | grep -q '/system/bin/linker64'
-    $READELF -l "$OUT/android_app_oz"    | grep -q 'PHDR'
-    $READELF -l "$OUT/android_app_oz"    | grep -q 'GNU_STACK.*RW'
-    $READELF -l "$OUT/android_app_oz"    | grep 'LOAD' | grep -q '0x4000'
-    $READELF -d "$OUT/android_app_oz"    | grep -q 'libc.so'
-    $READELF -S "$OUT/android_app_oz"    | grep -q '\.dynsym'
-    $READELF -l "$OUT/libficsh_jni.so"   | grep 'LOAD' | grep -q '0x4000'
-    $READELF -S "$OUT/libficsh_jni.so"   | grep -q '\.dynsym'
-    $READELF -d "$OUT/libficsh_jni.so"   | grep -q 'libficsh_jni.so'
-    $READELF --dyn-syms "$OUT/libficsh_jni.so" | grep -q 'Java_com_ficsh_Bridge_add'
+    $READELF -lW "$OUT/linux_arm64_app"   | grep 'LOAD' | grep -q '0x10000'
+    $READELF -lW "$OUT/linux_arm64_app"   | grep -q 'PHDR'
+    $READELF -lW "$OUT/linux_arm64_app"   | grep -q 'GNU_STACK.*RW'
+    $READELF -lW "$OUT/android_app_oz"    | grep -q '/system/bin/linker64'
+    $READELF -lW "$OUT/android_app_oz"    | grep -q 'PHDR'
+    $READELF -lW "$OUT/android_app_oz"    | grep -q 'GNU_STACK.*RW'
+    $READELF -lW "$OUT/android_app_oz"    | grep 'LOAD' | grep -q '0x4000'
+    $READELF -dW "$OUT/android_app_oz"    | grep -q 'libc.so'
+    $READELF -SW "$OUT/android_app_oz"    | grep -q '\.dynsym'
+    $READELF -lW "$OUT/libficsh_jni.so"   | grep 'LOAD' | grep -q '0x4000'
+    $READELF -SW "$OUT/libficsh_jni.so"   | grep -q '\.dynsym'
+    $READELF -dW "$OUT/libficsh_jni.so"   | grep -q 'libficsh_jni.so'
+    $READELF --dyn-syms -W "$OUT/libficsh_jni.so" | grep -q 'Java_com_ficsh_Bridge_add'
 fi
 
 # --- 6. AArch64 disassembly audit (ZERO invalid insns, ZERO x18/w18, ZERO LSE/madd/msub/843419 in baseline!) ---
