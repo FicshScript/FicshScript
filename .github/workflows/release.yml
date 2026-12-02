@@ -1,0 +1,243 @@
+name: FicshScript Release Pipeline
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v26.1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    name: Build, Verify & Package All Platforms (Linux x86-64 Host)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Determine release tag and version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Run full clean-room verification & regression suite
+        run: ./tests/run_all.sh
+
+      - name: Package all 5 native platform release bundles + SHA256SUMS.txt
+        run: ./scripts/package_release.sh "${{ steps.meta.outputs.version }}" build/release ./build/ficshc
+
+      - name: Upload release bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundles
+          path: build/release/*
+          retention-days: 7
+
+  verify-windows:
+    name: Verify Packaged Windows x86-64 Release Bundle (Native + 3-Way SHA-256)
+    needs: build-and-package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-package.outputs.tag }}
+
+      - name: Download packaged release bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundles
+          path: release_in
+
+      - name: Extract Windows release bundle, test bundled std/ & prove 3-way SHA-256 self-host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ver = "${{ needs.build-and-package.outputs.version }}"
+          $zip = "release_in\ficshscript-$ver-windows-x86_64.zip"
+          Expand-Archive -Path $zip -DestinationPath "extracted" -Force
+          $ficshc = (Resolve-Path "extracted\ficshscript-$ver-windows-x86_64\ficshc.exe").Path
+
+          $verOut = & $ficshc --version 2>&1 | Out-String
+          Write-Host $verOut.Trim()
+          if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "ficshc $([regex]::Escape($ver)) ") {
+            throw "FAIL: unexpected --version output: $verOut"
+          }
+
+          # Compile & run stdlib test outside repo root to prove bundled std/ auto-resolution
+          New-Item -ItemType Directory -Force -Path "C:\ficsh_rel_test" | Out-Null
+          Copy-Item tests/test_std_win64.fs "C:\ficsh_rel_test\test_std_win64.fs"
+          & $ficshc -O2 "C:\ficsh_rel_test\test_std_win64.fs" -o "C:\ficsh_rel_test\test_std_win64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: compile with bundled std/ failed" }
+          & "C:\ficsh_rel_test\test_std_win64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: test_std_win64.exe exited $LASTEXITCODE" }
+
+          # 3-way SHA-256 self-hosting fixpoint against the packaged ficshc.exe
+          $winCompSrcs = @(
+            "compiler/common.fs",
+            "compiler/host_win64.fs",
+            "compiler/host_cpu_x64.fs",
+            "compiler/types.fs",
+            "compiler/lexer.fs",
+            "compiler/ir.fs",
+            "compiler/frontend_decl.fs",
+            "compiler/frontend_expr.fs",
+            "compiler/mem_audit.fs",
+            "compiler/mem_rt.fs",
+            "compiler/ir_opt.fs",
+            "compiler/ra_core.fs",
+            "compiler/enc_x64.fs",
+            "compiler/backend_x64.fs",
+            "compiler/enc_arm64.fs",
+            "compiler/backend_arm64.fs",
+            "compiler/emit_elf64.fs",
+            "compiler/emit_pe64.fs",
+            "compiler/sha256.fs",
+            "compiler/emit_macho64.fs",
+            "compiler/main.fs"
+          )
+          & $ficshc -O2 --memory=fast @winCompSrcs -o ficshc_win_s2.exe
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: Win64 Stage 2 self-host failed" }
+          & ".\ficshc_win_s2.exe" -O2 --memory=fast @winCompSrcs -o ficshc_win_s3.exe
+          if ($LASTEXITCODE -ne 0) { throw "FAIL: Win64 Stage 3 self-host failed" }
+
+          $h1 = (Get-FileHash $ficshc -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash ".\ficshc_win_s2.exe" -Algorithm SHA256).Hash
+          $h3 = (Get-FileHash ".\ficshc_win_s3.exe" -Algorithm SHA256).Hash
+          Write-Host "Packaged ficshc.exe : $h1"
+          Write-Host "Native Stage 2      : $h2"
+          Write-Host "Native Stage 3      : $h3"
+          if ($h1 -ne $h2 -or $h2 -ne $h3) {
+            throw "FAIL: 3-way SHA-256 mismatch on packaged ficshc.exe!"
+          }
+          Write-Host "OK: Packaged Windows x86-64 release bundle verified!"
+
+  verify-macos-arm64:
+    name: Verify Packaged macOS Release Bundles (codesign + Bundled std/ + 3-Way SHA-256)
+    needs: build-and-package
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-package.outputs.tag }}
+
+      - name: Download packaged release bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundles
+          path: release_in
+
+      - name: Verify codesign, bundled std/ & 3-way SHA-256 self-host on Apple Silicon
+        run: |
+          VER="${{ needs.build-and-package.outputs.version }}"
+          mkdir -p extracted
+          tar -xzf "release_in/ficshscript-${VER}-macos-aarch64.tar.gz" -C extracted
+          tar -xzf "release_in/ficshscript-${VER}-macos-x86_64.tar.gz" -C extracted
+
+          ARM_BIN="extracted/ficshscript-${VER}-macos-aarch64/ficshc"
+          X64_BIN="extracted/ficshscript-${VER}-macos-x86_64/ficshc"
+          chmod +x "$ARM_BIN" "$X64_BIN"
+
+          codesign --verify --strict --verbose=2 "$ARM_BIN"
+          codesign --verify --strict --verbose=2 "$X64_BIN"
+
+          "$ARM_BIN" --version 2>&1 | tee /dev/stderr | grep -q "ficshc ${VER} "
+
+          # Compile & run stdlib test outside repo root to prove bundled std/ auto-resolution
+          mkdir -p /tmp/ficsh_rel_test
+          cp tests/test_std_full.fs /tmp/ficsh_rel_test/test_std_full.fs
+          "$ARM_BIN" -O2 --cpu=apple-m1 /tmp/ficsh_rel_test/test_std_full.fs -o /tmp/ficsh_rel_test/test_std_full
+          codesign --verify --strict /tmp/ficsh_rel_test/test_std_full
+          /tmp/ficsh_rel_test/test_std_full
+
+          # 3-way SHA-256 self-hosting fixpoint against packaged Apple Silicon ficshc
+          MAC_SRCS="compiler/common.fs compiler/host_macos.fs compiler/host_cpu_arm64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+          "$ARM_BIN" -O2 --cpu=apple-m1 --memory=fast $MAC_SRCS -o ficshc_mac_s2
+          ./ficshc_mac_s2 -O2 --cpu=apple-m1 --memory=fast $MAC_SRCS -o ficshc_mac_s3
+          codesign --verify --strict --verbose=2 ficshc_mac_s2
+          codesign --verify --strict --verbose=2 ficshc_mac_s3
+          shasum -a 256 "$ARM_BIN" ficshc_mac_s2 ficshc_mac_s3
+          cmp "$ARM_BIN" ficshc_mac_s2
+          cmp ficshc_mac_s2 ficshc_mac_s3
+          echo "OK: Packaged macOS release bundles verified!"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-and-package, verify-windows, verify-macos-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundles
+          path: release_out
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build-and-package.outputs.tag }}"
+          VER="${{ needs.build-and-package.outputs.version }}"
+
+          if [ "$VER" = "26.1.0.0" ]; then
+            CHAIN_NOTE="First release under the \`YY.MAJOR.MINOR.PATCH\` versioning schema and the **final release built via the from-scratch hex-zero bootstrap chain** (\`stage0/hex0.hex0\` -> \`hex1\` -> \`m0\` -> \`fs1\` -> \`ficshc_s1\` -> bit-for-bit identical \`ficshc_s2 == ficshc_s3\`). Anyone who wishes to audit or rebuild FicshScript completely from raw hex bytes can check out \`v26.1.0.0\`, run \`./bootstrap.sh\`, and compile every subsequent version forward via \`./build.sh\`."
+          else
+            CHAIN_NOTE="Self-compiled directly from the previous versioned \`ficshc\` release via \`./build.sh\` with a bit-for-bit \`stage2 == stage3\` SHA-256 fixpoint proof across Linux x86-64, native Windows x86-64, and native macOS Apple Silicon."
+          fi
+
+          cat > release_notes.md << EOF
+          # FicshScript ${VER}
+
+          ${CHAIN_NOTE}
+
+          ## Prebuilt Downloads
+
+          Extract any bundle and compile immediately — \`std/\` is packaged right next to the compiler binary and resolved automatically:
+
+          | Platform | Archive | Contents |
+          | --- | --- | --- |
+          | Linux x86-64 (2008+ baseline) | \`ficshscript-${VER}-linux-x86_64.tar.gz\` | \`ficshc\`, \`std/\`, \`LICENSE.md\` |
+          | Linux AArch64 (ARMv8.0-A baseline) | \`ficshscript-${VER}-linux-aarch64.tar.gz\` | \`ficshc\`, \`std/\`, \`LICENSE.md\` |
+          | Windows x86-64 (2008+ baseline) | \`ficshscript-${VER}-windows-x86_64.zip\` | \`ficshc.exe\`, \`std/\`, \`LICENSE.md\` |
+          | macOS Apple Silicon (ARM64, ad-hoc signed) | \`ficshscript-${VER}-macos-aarch64.tar.gz\` | \`ficshc\`, \`std/\`, \`LICENSE.md\` |
+          | macOS Intel (x86-64, ad-hoc signed) | \`ficshscript-${VER}-macos-x86_64.tar.gz\` | \`ficshc\`, \`std/\`, \`LICENSE.md\` |
+          | Checksums | \`SHA256SUMS.txt\` | Archive and raw compiler SHA-256 hashes |
+
+          Every compiler binary supports cross-compilation to all 6 targets (\`x86_64-linux\`, \`aarch64-linux\`, \`aarch64-android\`, \`x86_64-windows\`, \`aarch64-macos\`, \`x86_64-macos\`) and \`--shared\` (\`.so\` / \`.dylib\`) with zero external linkers or SDKs.
+
+          ## SHA-256 Checksums
+
+          \`\`\`
+          $(cat release_out/SHA256SUMS.txt)
+          \`\`\`
+
+          Verified green on Linux (\`ubuntu-latest\`), native Windows Server (\`windows-latest\`), and native macOS Apple Silicon (\`macos-latest\`) in workflow run [#${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_out/* --clobber
+            gh release edit "$TAG" --title "FicshScript ${VER}" --notes-file release_notes.md
+          else
+            gh release create "$TAG" release_out/* \
+              --title "FicshScript ${VER}" \
+              --notes-file release_notes.md
+          fi
