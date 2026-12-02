@@ -923,14 +923,14 @@ fn opt_inline_fn(fi: i64) {
     let new_start = g_ir_cnt
     var vc = g_funcs[fi].vreg_count
     var lc = g_funcs[fi].label_count
-    var pending_args: [16]i64
     var pending_cnt: i64 = 0
 
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
         if inst.op == IROp.Arg {
-            pending_args[pending_cnt] = start + i
+            pass_arg_reserve(pending_cnt + 1)
+            g_pass_arg_a[pending_cnt] = start + i
             pending_cnt += 1
             i += 1
             continue
@@ -952,9 +952,14 @@ fn opt_inline_fn(fi: i64) {
                 let cpcnt   = g_funcs[callee].param_cnt
                 var ai: i64 = 0
                 while ai < pending_cnt && ai < cpcnt {
-                    let arg_inst = &g_ir[pending_args[ai]]
+                    let arg_inst = &g_ir[g_pass_arg_a[ai]]
                     let phv = g_all_slots[csstart + ai].home_vreg
-                    ir_emit(IROp.Mov, vbase + phv, arg_inst.a, -1, 0, arg_inst.tid)
+                    let ptid = g_all_slots[csstart + ai].type_id
+                    if ptid != arg_inst.tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
+                        ir_emit(IROp.Cast, vbase + phv, arg_inst.a, -1, arg_inst.tid, ptid)
+                    } else {
+                        ir_emit(IROp.Mov, vbase + phv, arg_inst.a, -1, 0, arg_inst.tid)
+                    }
                     ai += 1
                 }
                 pending_cnt = 0
@@ -1016,7 +1021,7 @@ fn opt_inline_fn(fi: i64) {
         // Flush any buffered Args for non-inlined calls/syscalls
         var pa: i64 = 0
         while pa < pending_cnt {
-            let ainst = &g_ir[pending_args[pa]]
+            let ainst = &g_ir[g_pass_arg_a[pa]]
             let ni = ir_emit(ainst.op, ainst.dst, ainst.a, ainst.b, ainst.imm, ainst.tid)
             g_ir[ni].aux = ainst.aux
             g_ir[ni].line = ainst.line
@@ -2436,13 +2441,13 @@ fn opt_autovec_once(fi: i64) -> i64 {
         var vec_tid: i64 = TID_F32X4
         var lanes: i64 = 4
         if elem_tid == TID_F32 {
-            if cpu_has(CPU_FEAT_AVX2) { vec_tid = TID_F32X8; lanes = 8 }
-            else                      { vec_tid = TID_F32X4; lanes = 4 }
+            if target_has_vec256() { vec_tid = TID_F32X8; lanes = 8 }
+            else                   { vec_tid = TID_F32X4; lanes = 4 }
         } else if elem_tid == TID_F64 {
             vec_tid = TID_F64X2; lanes = 2
         } else {
-            if cpu_has(CPU_FEAT_AVX2) { vec_tid = TID_I32X8; lanes = 8 }
-            else                      { vec_tid = TID_I32X4; lanes = 4 }
+            if target_has_vec256() { vec_tid = TID_I32X8; lanes = 8 }
+            else                   { vec_tid = TID_I32X4; lanes = 4 }
         }
 
         // Collect all loop-invariant scalar operands needing VSplat in the vector preheader!
@@ -2594,7 +2599,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
         var fma_a: i64 = -1
         var fma_b: i64 = -1
         var fma_c: i64 = -1
-        if g_fast_math != 0 && cpu_has(CPU_FEAT_FMA) && (elem_tid == TID_F32 || elem_tid == TID_F64) {
+        if g_fast_math != 0 && target_has_fma() && (elem_tid == TID_F32 || elem_tid == TID_F64) {
             k = h + 1
             while k < cdi {
                 let inst = &g_ir[start + k]
@@ -2853,7 +2858,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         var vec_tid: i64 = TID_I64X2
         var lanes: i64 = 2
         if elem_sz == 4 {
-            if cpu_has(CPU_FEAT_AVX2) && elem_tid == TID_I32 { vec_tid = TID_I32X8; lanes = 8 }
+            if target_has_vec256() && elem_tid == TID_I32 { vec_tid = TID_I32X8; lanes = 8 }
             else if elem_tid == TID_U32                      { vec_tid = TID_U32X4; lanes = 4 }
             else                                             { vec_tid = TID_I32X4; lanes = 4 }
         }

@@ -491,15 +491,18 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 push_tok(TokKind.Int, val as i64, src + start, i - start, file, line)
                 continue
             }
-            // Decimal int or float
+            // Decimal int or float (track full 64-bit int_val separately from 18-digit float mantissa!)
+            var int_val: u64 = 0 as u64
             var mant: u64 = 0 as u64
             var digits: i64 = 0
             var exp10: i64 = 0
             var is_float: bool = false
             while i < len && (is_digit(src[i]) || src[i] == '_') {
                 if src[i] != '_' {
+                    let d = (src[i] - '0') as u64
+                    int_val = int_val * (10 as u64) + d
                     if digits < 18 {
-                        mant = mant * (10 as u64) + ((src[i] - '0') as u64)
+                        mant = mant * (10 as u64) + d
                         digits += 1
                     } else {
                         exp10 += 1
@@ -551,7 +554,7 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 push_tok(TokKind.Float, bits as i64, src + start, i - start, file, line)
                 g_toks[g_tok_cnt - 1].sub = is_f32
             } else {
-                push_tok(TokKind.Int, mant as i64, src + start, i - start, file, line)
+                push_tok(TokKind.Int, int_val as i64, src + start, i - start, file, line)
             }
             continue
         }

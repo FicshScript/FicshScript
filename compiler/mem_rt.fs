@@ -30,6 +30,7 @@ var g_rt_fn_on_realloc: i64 = -1
 var g_rt_fn_on_exit: i64 = -1
 var g_rt_fn_check_access: i64 = -1
 var g_rt_fn_check_prov: i64 = -1
+var g_rt_fn_win_init_args: i64 = -1
 var g_rt_gl_min_addr: i64 = -1
 var g_rt_gl_max_addr: i64 = -1
 var g_rt_program_has_allocs: i64 = 0
@@ -58,6 +59,7 @@ fn mem_rt_init() {
     g_rt_fn_on_exit = -1
     g_rt_fn_check_access = -1
     g_rt_fn_check_prov = -1
+    g_rt_fn_win_init_args = -1
     g_rt_gl_min_addr = -1
     g_rt_gl_max_addr = -1
     g_rt_program_has_allocs = 0
@@ -69,15 +71,82 @@ fn rt_emit_line(b: *Buf, s: *u8) {
     buf_u8(b, 10)
 }
 
+// Detect whether the user's program declares `fn main(...)` with parameters
+fn win_tokens_main_has_params() -> bool {
+    var i: i64 = 0
+    while i + 3 < g_tok_cnt {
+        if g_toks[i].kind == TokKind.KwFn &&
+           g_toks[i + 1].kind == TokKind.Ident &&
+           str_eq_cstr(g_toks[i + 1].ptr, g_toks[i + 1].len, "main") &&
+           g_toks[i + 2].kind == TokKind.LParen &&
+           g_toks[i + 3].kind != TokKind.RParen {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Inject Win64 CRT command-line parser so `main(argc, argv)` works natively on Windows (all memory modes!)
+fn win_crt_inject_args_helper() {
+    var src: Buf
+    buf_init(&src, 4096)
+    rt_emit_line(&src, "@abi(\"win64\")")
+    rt_emit_line(&src, "@link_name(\"GetCommandLineA\")")
+    rt_emit_line(&src, "extern \"kernel32.dll\" fn __ficsh_crt_win_cmdline() -> *u8")
+    rt_emit_line(&src, "@abi(\"win64\")")
+    rt_emit_line(&src, "@link_name(\"VirtualAlloc\")")
+    rt_emit_line(&src, "extern \"kernel32.dll\" fn __ficsh_crt_win_valloc(addr: *void, sz: u64, atype: u32, prot: u32) -> *u8")
+    rt_emit_line(&src, "fn __ficsh_crt_win_init_args(out_argv: ***u8) -> i64 {")
+    rt_emit_line(&src, "    let cmd = __ficsh_crt_win_cmdline()")
+    rt_emit_line(&src, "    if cmd == null { out_argv[0] = null as **u8; return 0 }")
+    rt_emit_line(&src, "    var clen: i64 = 0")
+    rt_emit_line(&src, "    while cmd[clen] != (0 as u8) { clen += 1 }")
+    rt_emit_line(&src, "    let max_args: i64 = (clen / 2) + 4")
+    rt_emit_line(&src, "    let ptrs_bytes: i64 = (max_args + 1) * 8")
+    rt_emit_line(&src, "    let total_bytes: i64 = ptrs_bytes + clen + max_args + 8")
+    rt_emit_line(&src, "    let mem = __ficsh_crt_win_valloc(null, total_bytes as u64, 0x3000 as u32, 0x04 as u32)")
+    rt_emit_line(&src, "    if mem == null { out_argv[0] = null as **u8; return 0 }")
+    rt_emit_line(&src, "    let arr = mem as **u8")
+    rt_emit_line(&src, "    var dst = mem + ptrs_bytes")
+    rt_emit_line(&src, "    var argc: i64 = 0")
+    rt_emit_line(&src, "    var pos: i64 = 0")
+    rt_emit_line(&src, "    while pos < clen && argc < max_args {")
+    rt_emit_line(&src, "        while pos < clen && (cmd[pos] == (32 as u8) || cmd[pos] == (9 as u8)) { pos += 1 }")
+    rt_emit_line(&src, "        if pos >= clen { break }")
+    rt_emit_line(&src, "        arr[argc] = dst")
+    rt_emit_line(&src, "        var in_q: i64 = 0")
+    rt_emit_line(&src, "        while pos < clen {")
+    rt_emit_line(&src, "            let ch = cmd[pos]")
+    rt_emit_line(&src, "            if in_q == 0 && (ch == (32 as u8) || ch == (9 as u8)) { break }")
+    rt_emit_line(&src, "            if ch == (34 as u8) { in_q = 1 - in_q; pos += 1; continue }")
+    rt_emit_line(&src, "            if ch == (92 as u8) && pos + 1 < clen && cmd[pos + 1] == (34 as u8) {")
+    rt_emit_line(&src, "                dst[0] = 34 as u8; dst += 1; pos += 2; continue")
+    rt_emit_line(&src, "            }")
+    rt_emit_line(&src, "            dst[0] = ch; dst += 1; pos += 1")
+    rt_emit_line(&src, "        }")
+    rt_emit_line(&src, "        dst[0] = 0 as u8; dst += 1")
+    rt_emit_line(&src, "        argc += 1")
+    rt_emit_line(&src, "    }")
+    rt_emit_line(&src, "    arr[argc] = null as *u8")
+    rt_emit_line(&src, "    out_argv[0] = arr")
+    rt_emit_line(&src, "    return argc")
+    rt_emit_line(&src, "}")
+    lex_source(src.data, src.len, "<ficsh_rt>")
+}
+
 // Inject self-contained cross-platform (Linux + Windows) FicshScript runtime when g_mem_mode >= 1
 fn mem_rt_inject_source() {
+    if g_target_os == OS_WINDOWS && g_emit_shared == 0 && win_tokens_main_has_params() {
+        win_crt_inject_args_helper()
+    }
     if g_mem_mode == 0 {
         return
     }
     var src: Buf
     buf_init(&src, 65536)
 
-    // Platform stderr write, abort & raw OS page allocator helpers (Linux syscalls / Windows kernel32)
+    // Platform stderr write, abort & raw OS page allocator helpers (Linux/Android syscalls / Windows kernel32 / macOS libSystem)
     rt_emit_line(&src, "@cfg(os == \"windows\")")
     rt_emit_line(&src, "@link_name(\"GetStdHandle\")")
     rt_emit_line(&src, "extern \"kernel32.dll\" fn __ficsh_rt_win_stdh(n: i32) -> *void")
@@ -94,11 +163,28 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "@link_name(\"VirtualFree\")")
     rt_emit_line(&src, "extern \"kernel32.dll\" fn __ficsh_rt_win_vfree(addr: *void, sz: u64, ftype: u32) -> i32")
 
+    rt_emit_line(&src, "@cfg(os == \"macos\")")
+    rt_emit_line(&src, "@link_name(\"write\")")
+    rt_emit_line(&src, "extern \"libSystem.B.dylib\" fn __ficsh_rt_mac_write(fd: i32, p: *u8, n: u64) -> i64")
+    rt_emit_line(&src, "@cfg(os == \"macos\")")
+    rt_emit_line(&src, "@link_name(\"_exit\")")
+    rt_emit_line(&src, "extern \"libSystem.B.dylib\" fn __ficsh_rt_mac_exit(code: i32)")
+    rt_emit_line(&src, "@cfg(os == \"macos\")")
+    rt_emit_line(&src, "@link_name(\"mmap\")")
+    rt_emit_line(&src, "extern \"libSystem.B.dylib\" fn __ficsh_rt_mac_mmap(addr: *void, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> *u8")
+    rt_emit_line(&src, "@cfg(os == \"macos\")")
+    rt_emit_line(&src, "@link_name(\"munmap\")")
+    rt_emit_line(&src, "extern \"libSystem.B.dylib\" fn __ficsh_rt_mac_munmap(addr: *void, len: u64) -> i32")
+
     rt_emit_line(&src, "fn __ficsh_rt_ewrite(p: *u8, n: i64) {")
     rt_emit_line(&src, "    comptime if os == \"windows\" {")
     rt_emit_line(&src, "        let h = __ficsh_rt_win_stdh(-12 as i32)")
     rt_emit_line(&src, "        var wr: u32 = 0 as u32")
     rt_emit_line(&src, "        __ficsh_rt_win_write(h, p, n as u32, &wr, null)")
+    rt_emit_line(&src, "    } else if os == \"macos\" {")
+    rt_emit_line(&src, "        __ficsh_rt_mac_write(2 as i32, p, n as u64)")
+    rt_emit_line(&src, "    } else if arch == \"aarch64\" {")
+    rt_emit_line(&src, "        syscall(64, 2, p, n)")
     rt_emit_line(&src, "    } else {")
     rt_emit_line(&src, "        syscall(1, 2, p, n)")
     rt_emit_line(&src, "    }")
@@ -107,6 +193,10 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "fn __ficsh_rt_abort() {")
     rt_emit_line(&src, "    comptime if os == \"windows\" {")
     rt_emit_line(&src, "        __ficsh_rt_win_exit(134 as u32)")
+    rt_emit_line(&src, "    } else if os == \"macos\" {")
+    rt_emit_line(&src, "        __ficsh_rt_mac_exit(134 as i32)")
+    rt_emit_line(&src, "    } else if arch == \"aarch64\" {")
+    rt_emit_line(&src, "        syscall(94, 134)")
     rt_emit_line(&src, "    } else {")
     rt_emit_line(&src, "        syscall(231, 134)")
     rt_emit_line(&src, "    }")
@@ -116,6 +206,14 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "fn __ficsh_rt_mmap(len: i64) -> *u8 {")
     rt_emit_line(&src, "    comptime if os == \"windows\" {")
     rt_emit_line(&src, "        return __ficsh_rt_win_valloc(null, len as u64, 0x3000 as u32, 0x04 as u32)")
+    rt_emit_line(&src, "    } else if os == \"macos\" {")
+    rt_emit_line(&src, "        let p = __ficsh_rt_mac_mmap(null, len as u64, 3 as i32, 0x1002 as i32, -1 as i32, 0)")
+    rt_emit_line(&src, "        if (p as i64) == -1 { return null as *u8 }")
+    rt_emit_line(&src, "        return p")
+    rt_emit_line(&src, "    } else if arch == \"aarch64\" {")
+    rt_emit_line(&src, "        let p = syscall(222, 0, len, 3, 0x22, -1, 0)")
+    rt_emit_line(&src, "        if p < 0 { return null as *u8 }")
+    rt_emit_line(&src, "        return p as *u8")
     rt_emit_line(&src, "    } else {")
     rt_emit_line(&src, "        let p = syscall(9, 0, len, 3, 0x22, -1, 0)")
     rt_emit_line(&src, "        if p < 0 { return null as *u8 }")
@@ -128,6 +226,10 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "    if ptr == null { return }")
     rt_emit_line(&src, "    comptime if os == \"windows\" {")
     rt_emit_line(&src, "        __ficsh_rt_win_vfree(ptr as *void, 0 as u64, 0x8000 as u32)")
+    rt_emit_line(&src, "    } else if os == \"macos\" {")
+    rt_emit_line(&src, "        __ficsh_rt_mac_munmap(ptr as *void, len as u64)")
+    rt_emit_line(&src, "    } else if arch == \"aarch64\" {")
+    rt_emit_line(&src, "        syscall(215, ptr, len)")
     rt_emit_line(&src, "    } else {")
     rt_emit_line(&src, "        syscall(11, ptr, len)")
     rt_emit_line(&src, "    }")
@@ -179,7 +281,11 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "var __ficsh_rt_live_cnt: i64 = 0")
     rt_emit_line(&src, "var __ficsh_rt_lock: u32 = 0")
     rt_emit_line(&src, "var __ficsh_rt_mt_pad0: [8]u64")
-    rt_emit_line(&src, "var __ficsh_rt_mt_on: i32 = 0")
+    if g_emit_shared != 0 && g_single_threaded == 0 {
+        rt_emit_line(&src, "var __ficsh_rt_mt_on: i32 = 1")
+    } else {
+        rt_emit_line(&src, "var __ficsh_rt_mt_on: i32 = 0")
+    }
     rt_emit_line(&src, "var __ficsh_rt_mt_pad1: [8]u64")
     rt_emit_line(&src, "@inline(never)")
     rt_emit_line(&src, "fn __ficsh_rt_enable_mt() { atomic_store_ord(&__ficsh_rt_mt_on, 1 as i32, 4) }")
@@ -949,7 +1055,6 @@ fn mem_rt_instrument_fn(fi: i64) {
     }
 
     let new_start = g_ir_cnt
-    var pend_args: [16]i64
     var pend_cnt: i64 = 0
 
     var i: i64 = 0
@@ -1086,10 +1191,9 @@ fn mem_rt_instrument_fn(fi: i64) {
 
         // Buffer Arg instructions so we can inspect/hook @alloc, @free, @realloc!
         if op == IROp.Arg {
-            if pend_cnt < 16 {
-                pend_args[pend_cnt] = start + i
-                pend_cnt += 1
-            }
+            pass_arg_reserve(pend_cnt + 1)
+            g_pass_arg_a[pend_cnt] = start + i
+            pend_cnt += 1
             i += 1
             continue
         }
@@ -1104,14 +1208,14 @@ fn mem_rt_instrument_fn(fi: i64) {
             // Capture size arg & free ptr arg BEFORE flushing args
             var free_ptr_v: i64 = -1
             if (role == AllocRole.Free || role == AllocRole.Realloc) && role_arg >= 0 && role_arg < pend_cnt {
-                free_ptr_v = g_ir[pend_args[role_arg]].a
+                free_ptr_v = g_ir[g_pass_arg_a[role_arg]].a
             }
             var alloc_sz_v: i64 = -1
             if role == AllocRole.Alloc && pend_cnt >= 1 {
-                let a0 = &g_ir[pend_args[0]]
+                let a0 = &g_ir[g_pass_arg_a[0]]
                 if type_is_int(a0.tid) { alloc_sz_v = a0.a }
             } else if role == AllocRole.Realloc && pend_cnt >= 2 {
-                let a1 = &g_ir[pend_args[1]]
+                let a1 = &g_ir[g_pass_arg_a[1]]
                 if type_is_int(a1.tid) { alloc_sz_v = a1.a }
             }
 
@@ -1135,7 +1239,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             // Emit original call args + call
             var pa: i64 = 0
             while pa < pend_cnt {
-                let ai = &g_ir[pend_args[pa]]
+                let ai = &g_ir[g_pass_arg_a[pa]]
                 let ni = ir_emit(ai.op, ai.dst, ai.a, ai.b, ai.imm, ai.tid)
                 g_ir[ni].aux = ai.aux
                 g_ir[ni].line = ai.line
@@ -1202,7 +1306,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         // Flush any dangling buffered Args (defensive)
         var pa: i64 = 0
         while pa < pend_cnt {
-            let ai = &g_ir[pend_args[pa]]
+            let ai = &g_ir[g_pass_arg_a[pa]]
             let ni = ir_emit(ai.op, ai.dst, ai.a, ai.b, ai.imm, ai.tid)
             g_ir[ni].aux = ai.aux
             g_ir[ni].line = ai.line

@@ -66,6 +66,7 @@ struct FieldInfo {
 
 struct StructInfo {
     name_hash: u64,
+    mod_hash: u64,
     name_ptr: *u8,
     name_len: i64,
     type_id: i64,
@@ -81,12 +82,14 @@ struct StructInfo {
 }
 
 struct EnumVariant {
+    mod_hash: u64,
     enum_hash: u64,
     var_hash: u64,
     val: i64,
 }
 
 struct TypeAlias {
+    mod_hash: u64,
     name_hash: u64,
     type_id: i64,
 }
@@ -395,9 +398,26 @@ fn struct_find(h: u64) -> i64 {
     return -1
 }
 
-fn struct_register(name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, exp_align: i64) -> i64 {
+fn struct_find_mod(mh: u64, h: u64) -> i64 {
+    var slot = (h as i64) & HT_STRUCT_MASK
+    while true {
+        let idx = g_ht_struct[slot]
+        if idx < 0 { return -1 }
+        if g_structs[idx].mod_hash == mh && g_structs[idx].name_hash == h { return idx }
+        slot = (slot + 1) & HT_STRUCT_MASK
+    }
+    return -1
+}
+
+fn struct_find_cur(mh: u64, h: u64) -> i64 {
+    let local = struct_find_mod(mh, h)
+    if local >= 0 { return local }
+    return struct_find(h)
+}
+
+fn struct_register_mod(mh: u64, name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, exp_align: i64) -> i64 {
     let h = fnv1a(name_ptr, name_len)
-    let existing = struct_find(h)
+    let existing = struct_find_mod(mh, h)
     if existing >= 0 {
         return existing
     }
@@ -415,6 +435,7 @@ fn struct_register(name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, 
     g_types[tid].align = 1
 
     g_structs[sid].name_hash = h
+    g_structs[sid].mod_hash = mh
     g_structs[sid].name_ptr = name_ptr
     g_structs[sid].name_len = name_len
     g_structs[sid].type_id = tid
@@ -431,6 +452,10 @@ fn struct_register(name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, 
     return sid
 }
 
+fn struct_register(name_ptr: *u8, name_len: i64, is_union: i64, is_packed: i64, exp_align: i64) -> i64 {
+    return struct_register_mod(0 as u64, name_ptr, name_len, is_union, is_packed, exp_align)
+}
+
 fn field_find(sid: i64, fhash: u64) -> i64 {
     let start = g_structs[sid].field_start
     let cnt = g_structs[sid].field_count
@@ -444,12 +469,29 @@ fn field_find(sid: i64, fhash: u64) -> i64 {
     return -1
 }
 
-fn enum_var_add(ehash: u64, vhash: u64, val: i64) {
+fn enum_var_add_mod(mh: u64, ehash: u64, vhash: u64, val: i64) {
     let idx = g_enum_var_cnt
     g_enum_var_cnt += 1
+    g_enum_vars[idx].mod_hash = mh
     g_enum_vars[idx].enum_hash = ehash
     g_enum_vars[idx].var_hash = vhash
     g_enum_vars[idx].val = val
+}
+
+fn enum_var_add(ehash: u64, vhash: u64, val: i64) {
+    enum_var_add_mod(0 as u64, ehash, vhash, val)
+}
+
+fn enum_var_find_mod(mh: u64, ehash: u64, vhash: u64, out_val: *i64) -> bool {
+    var i: i64 = 0
+    while i < g_enum_var_cnt {
+        if g_enum_vars[i].mod_hash == mh && g_enum_vars[i].enum_hash == ehash && g_enum_vars[i].var_hash == vhash {
+            out_val[0] = g_enum_vars[i].val
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 fn enum_var_find(ehash: u64, vhash: u64, out_val: *i64) -> bool {
@@ -457,6 +499,22 @@ fn enum_var_find(ehash: u64, vhash: u64, out_val: *i64) -> bool {
     while i < g_enum_var_cnt {
         if g_enum_vars[i].enum_hash == ehash && g_enum_vars[i].var_hash == vhash {
             out_val[0] = g_enum_vars[i].val
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn enum_var_find_cur(mh: u64, ehash: u64, vhash: u64, out_val: *i64) -> bool {
+    if enum_var_find_mod(mh, ehash, vhash, out_val) { return true }
+    return enum_var_find(ehash, vhash, out_val)
+}
+
+fn enum_type_exists_mod(mh: u64, ehash: u64) -> bool {
+    var i: i64 = 0
+    while i < g_enum_var_cnt {
+        if g_enum_vars[i].mod_hash == mh && g_enum_vars[i].enum_hash == ehash {
             return true
         }
         i += 1
@@ -475,11 +533,32 @@ fn enum_type_exists(ehash: u64) -> bool {
     return false
 }
 
-fn alias_add(h: u64, tid: i64) {
+fn enum_type_exists_cur(mh: u64, ehash: u64) -> bool {
+    if enum_type_exists_mod(mh, ehash) { return true }
+    return enum_type_exists(ehash)
+}
+
+fn alias_add_mod(mh: u64, h: u64, tid: i64) {
     let idx = g_alias_cnt
     g_alias_cnt += 1
+    g_aliases[idx].mod_hash = mh
     g_aliases[idx].name_hash = h
     g_aliases[idx].type_id = tid
+}
+
+fn alias_add(h: u64, tid: i64) {
+    alias_add_mod(0 as u64, h, tid)
+}
+
+fn alias_find_mod(mh: u64, h: u64) -> i64 {
+    var i: i64 = 0
+    while i < g_alias_cnt {
+        if g_aliases[i].mod_hash == mh && g_aliases[i].name_hash == h {
+            return g_aliases[i].type_id
+        }
+        i += 1
+    }
+    return -1
 }
 
 fn alias_find(h: u64) -> i64 {
@@ -491,6 +570,12 @@ fn alias_find(h: u64) -> i64 {
         i += 1
     }
     return -1
+}
+
+fn alias_find_cur(mh: u64, h: u64) -> i64 {
+    let local = alias_find_mod(mh, h)
+    if local >= 0 { return local }
+    return alias_find(h)
 }
 
 // --- Dual-ABI Aggregate Classification Helpers ---
@@ -568,12 +653,17 @@ fn type_assign_compat(dst: i64, src: i64) -> bool {
     if src == TID_PTR_VOID && (type_is_ptr(dst) || g_types[dst].kind == TypeKind.FnPtr) {
         return true
     }
-    // Allow *void <-> *T pointer conversions for C FFI ergonomics
+    // Allow *void <-> *T pointer conversions for C FFI ergonomics (without dropping const!)
     if type_is_ptr(dst) && type_is_ptr(src) {
+        let src_const = g_types[src].flags & 1
+        let dst_const = g_types[dst].flags & 1
+        if src_const != 0 && dst_const == 0 && g_types[dst].inner != TID_VOID {
+            return false
+        }
         if g_types[dst].inner == TID_VOID || g_types[src].inner == TID_VOID {
             return true
         }
-        // Allow *T -> *const T (same inner type, ignoring const/noalias qualifier)
+        // Allow *T -> *const T (same inner type; dropping const requires explicit `as *T`)
         if g_types[dst].inner == g_types[src].inner {
             return true
         }

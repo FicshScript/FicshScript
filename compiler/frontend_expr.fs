@@ -14,6 +14,7 @@ struct ExprVal {
     tid: i64,       // TypeId
     is_lval: i64,   // 1 if lvalue
     slot_idx: i64,  // >= 0 if direct scalar local slot (not yet addr-taken!)
+    is_const: i64,  // 1 if immutable (`let`, rodata `const`, or deref through `*const T`)
 }
 
 // Per-function lowering state
@@ -40,6 +41,7 @@ var g_loop_depth: i64 = 0
 fn fn_add_slot(nhash: u64, tid: i64, is_param: i64, param_idx: i64) -> i64 {
     let idx = g_cur_slot_cnt
     let gidx = g_cur_slot_base + idx
+    if gidx >= MAX_ALL_SLOTS { tok_die("local variable slot table overflow") }
     g_cur_slot_cnt += 1
     g_all_slot_cnt = g_cur_slot_base + g_cur_slot_cnt
     g_all_slots[gidx].name_hash = nhash
@@ -49,6 +51,7 @@ fn fn_add_slot(nhash: u64, tid: i64, is_param: i64, param_idx: i64) -> i64 {
     g_all_slots[gidx].home_vreg = -1
     g_all_slots[gidx].is_param = is_param
     g_all_slots[gidx].param_idx = param_idx
+    g_all_slots[gidx].is_const = 0
     return idx
 }
 
@@ -117,9 +120,11 @@ fn expr_materialize_addr(e: *ExprVal) -> i64 {
 // Ensure ExprVal holds an rvalue (for scalars: loads from slot or pointer; aggregates keep addr)
 fn expr_to_rval(e: *ExprVal) -> i64 {
     if e.is_lval == 0 {
+        e.is_const = 0
         return e.vreg
     }
     e.is_lval = 0
+    e.is_const = 0
     if type_is_aggregate(e.tid) {
         if e.slot_idx >= 0 {
             let av = ir_new_vreg(type_make_ptr(e.tid, 0))
@@ -424,12 +429,19 @@ fn lower_add(out: *ExprVal) {
                 off_v = ir_new_vreg(TID_I64)
                 ir_emit(IROp.Mul, off_v, rhs.vreg, csz, 0, TID_I64)
             }
-            let res_tid = type_make_ptr(elem_tid, 0)
+            var pflags: i64 = 0
+            if type_is_ptr(out.tid) {
+                pflags = g_types[out.tid].flags & 1
+            } else if out.is_const != 0 {
+                pflags = 1
+            }
+            let res_tid = type_make_ptr(elem_tid, pflags)
             let dst = ir_new_vreg(res_tid)
             if k == TokKind.Plus { ir_emit(IROp.Add, dst, out.vreg, off_v, 0, res_tid) }
             else                 { ir_emit(IROp.Sub, dst, out.vreg, off_v, 0, res_tid) }
             out.vreg = dst
             out.tid = res_tid
+            out.is_const = 0
             continue
         }
         let dst = ir_new_vreg(out.tid)
@@ -534,14 +546,16 @@ fn lower_unary(out: *ExprVal) {
         tok_adv()
         lower_unary(out)
         let av = expr_materialize_addr(out)
+        let pflags = out.is_const
         out.vreg = av
         if type_is_array(out.tid) {
-            out.tid = type_make_ptr(g_types[out.tid].inner, 0)
+            out.tid = type_make_ptr(g_types[out.tid].inner, pflags)
         } else {
-            out.tid = type_make_ptr(out.tid, 0)
+            out.tid = type_make_ptr(out.tid, pflags)
         }
         out.is_lval = 0
         out.slot_idx = -1
+        out.is_const = 0
         return
     }
     if k == TokKind.Star {
@@ -551,9 +565,11 @@ fn lower_unary(out: *ExprVal) {
         if !type_is_ptr(out.tid) {
             tok_die("cannot dereference non-pointer type")
         }
+        let was_const = g_types[out.tid].flags & 1
         out.tid = g_types[out.tid].inner
         out.is_lval = 1
         out.slot_idx = -1
+        out.is_const = was_const
         return
     }
     lower_postfix(out)
@@ -595,7 +611,9 @@ fn lower_postfix(out: *ExprVal) {
 
             // Auto-deref *Struct
             var base_addr: i64 = 0
+            var field_const: i64 = out.is_const
             if type_is_ptr(out.tid) {
+                field_const = g_types[out.tid].flags & 1
                 base_addr = expr_to_rval(out)
                 out.tid = g_types[out.tid].inner
             } else {
@@ -614,13 +632,14 @@ fn lower_postfix(out: *ExprVal) {
             var faddr = base_addr
             if foff != 0 {
                 let coff = emit_const_i(foff, TID_I64)
-                faddr = ir_new_vreg(type_make_ptr(ftid, 0))
-                ir_emit(IROp.Add, faddr, base_addr, coff, 0, type_make_ptr(ftid, 0))
+                faddr = ir_new_vreg(type_make_ptr(ftid, field_const))
+                ir_emit(IROp.Add, faddr, base_addr, coff, 0, type_make_ptr(ftid, field_const))
             }
             out.vreg = faddr
             out.tid = ftid
             out.is_lval = 1
             out.slot_idx = -1
+            out.is_const = field_const
             continue
         }
 
@@ -646,10 +665,11 @@ fn lower_postfix(out: *ExprVal) {
                 continue
             }
 
-            // Compute base pointer, optional slice len (for bounds checks!) & element type
+            // Compute base pointer, optional slice/array len (for bounds checks!) & element type
             var base_ptr: i64 = 0
             var elem_tid: i64 = TID_U8
             var sl_len_v: i64 = -1
+            var elem_const: i64 = 0
             let idx_line = cur_tok().line
             if type_is_slice(out.tid) {
                 let saddr = expr_materialize_addr(out)
@@ -664,9 +684,14 @@ fn lower_postfix(out: *ExprVal) {
                     ir_emit(IROp.Load, sl_len_v, la, -1, 0, TID_I64)
                 }
             } else if type_is_array(out.tid) {
+                elem_const = out.is_const
                 base_ptr = expr_materialize_addr(out)
                 elem_tid = g_types[out.tid].inner
+                if g_mem_mode >= 1 {
+                    sl_len_v = emit_const_i(g_types[out.tid].count, TID_I64)
+                }
             } else if type_is_ptr(out.tid) {
+                elem_const = g_types[out.tid].flags & 1
                 base_ptr = expr_to_rval(out)
                 elem_tid = g_types[out.tid].inner
             } else {
@@ -739,12 +764,13 @@ fn lower_postfix(out: *ExprVal) {
                 off = ir_new_vreg(TID_I64)
                 ir_emit(IROp.Mul, off, idx_e.vreg, csz, 0, TID_I64)
             }
-            let eptr = ir_new_vreg(type_make_ptr(elem_tid, 0))
-            ir_emit(IROp.Add, eptr, base_ptr, off, 0, type_make_ptr(elem_tid, 0))
+            let eptr = ir_new_vreg(type_make_ptr(elem_tid, elem_const))
+            ir_emit(IROp.Add, eptr, base_ptr, off, 0, type_make_ptr(elem_tid, elem_const))
             out.vreg = eptr
             out.tid = elem_tid
             out.is_lval = 1
             out.slot_idx = -1
+            out.is_const = elem_const
             continue
         }
 
@@ -761,8 +787,7 @@ fn lower_postfix(out: *ExprVal) {
             let pstart = g_types[out.tid].param_start
             let pcnt = g_types[out.tid].count
             tok_adv() // '('
-            var args_v: [16]i64
-            var args_t: [16]i64
+            let arg_base = g_call_arg_top
             var acnt: i64 = 0
             while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
                 if acnt > 0 { tok_expect(TokKind.Comma, "expected ',' in call") }
@@ -788,12 +813,12 @@ fn lower_postfix(out: *ExprVal) {
                         at = want
                     }
                 }
-                args_v[acnt] = av
-                args_t[acnt] = at
+                call_arg_push(av, at)
                 acnt += 1
             }
             tok_expect(TokKind.RParen, "expected ')' in indirect call")
             if acnt != pcnt {
+                g_call_arg_top = arg_base
                 tok_die("wrong number of arguments in indirect call")
             }
             var sret_v: i64 = -1
@@ -808,9 +833,10 @@ fn lower_postfix(out: *ExprVal) {
             }
             var ai: i64 = 0
             while ai < acnt {
-                ir_emit(IROp.Arg, -1, args_v[ai], -1, ai, args_t[ai])
+                ir_emit(IROp.Arg, -1, g_call_arg_v[arg_base + ai], -1, ai, g_call_arg_t[arg_base + ai])
                 ai += 1
             }
+            g_call_arg_top = arg_base
             let ci = ir_emit(IROp.CallInd, dst, fn_v, -1, 0, ret_tid)
             g_ir[ci].aux = acnt
             g_ir[ci].sret = sret_v
@@ -893,7 +919,7 @@ fn lower_simd_expr(simd_tid: i64, out: *ExprVal) {
             return
         }
         if str_eq_cstr(mp, ml, "fma") {
-            if !cpu_has(CPU_FEAT_FMA) {
+            if !target_has_fma() {
                 tok_die("SIMD .fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
             }
             if simd_tid != TID_F32X4 && simd_tid != TID_F64X2 && simd_tid != TID_F32X8 {
@@ -1003,8 +1029,7 @@ fn lower_direct_call(fi: i64, ei: i64, out: *ExprVal) {
         ret_tid = g_ext_fns[ei].ret_tid
         is_var = g_ext_fns[ei].is_variadic
     }
-    var avs: [16]i64
-    var ats: [16]i64
+    let arg_base = g_call_arg_top
     var acnt: i64 = 0
     while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
         if acnt > 0 { tok_expect(TokKind.Comma, "expected ',' in call args") }
@@ -1037,15 +1062,14 @@ fn lower_direct_call(fi: i64, ei: i64, out: *ExprVal) {
                 at = TID_F64
             }
         }
-        avs[acnt] = av
-        ats[acnt] = at
+        call_arg_push(av, at)
         acnt += 1
     }
     tok_expect(TokKind.RParen, "expected ')' after call args")
     if is_var != 0 {
-        if acnt < pcnt { tok_die("too few arguments to variadic function") }
+        if acnt < pcnt { g_call_arg_top = arg_base; tok_die("too few arguments to variadic function") }
     } else {
-        if acnt != pcnt { tok_die("wrong number of arguments in function call") }
+        if acnt != pcnt { g_call_arg_top = arg_base; tok_die("wrong number of arguments in function call") }
     }
 
     var sret_v: i64 = -1
@@ -1061,9 +1085,10 @@ fn lower_direct_call(fi: i64, ei: i64, out: *ExprVal) {
 
     var ai: i64 = 0
     while ai < acnt {
-        ir_emit(IROp.Arg, -1, avs[ai], -1, ai, ats[ai])
+        ir_emit(IROp.Arg, -1, g_call_arg_v[arg_base + ai], -1, ai, g_call_arg_t[arg_base + ai])
         ai += 1
     }
+    g_call_arg_top = arg_base
 
     if fi >= 0 {
         let ci = ir_emit(IROp.Call, dst, -1, -1, fi, ret_tid)
@@ -1328,6 +1353,7 @@ fn lower_primary(out: *ExprVal) {
     out.tid = TID_I64
     out.is_lval = 0
     out.slot_idx = -1
+    out.is_const = 0
 
     let k = tok_kind()
     if k == TokKind.Int {
@@ -1430,6 +1456,7 @@ fn lower_primary(out: *ExprVal) {
         var acnt: i64 = 0
         while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
             if acnt > 0 { tok_expect(TokKind.Comma, "expected ',' in syscall") }
+            if acnt >= 7 { tok_die("too many arguments in syscall (maximum 7)") }
             var ae: ExprVal
             lower_rval(&ae)
             avs[acnt] = ae.vreg
@@ -1449,6 +1476,9 @@ fn lower_primary(out: *ExprVal) {
         return
     }
     if k == TokKind.KwCpuid {
+        if g_target_arch != ARCH_X86_64 {
+            tok_die("__cpuid() is only available on x86_64 targets")
+        }
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after __cpuid")
         var e_leaf: ExprVal; lower_rval(&e_leaf)
@@ -1465,6 +1495,9 @@ fn lower_primary(out: *ExprVal) {
         return
     }
     if k == TokKind.KwXgetbv {
+        if g_target_arch != ARCH_X86_64 {
+            tok_die("__xgetbv() is only available on x86_64 targets")
+        }
         tok_adv()
         tok_expect(TokKind.LParen, "expected '(' after __xgetbv")
         var e_xcr: ExprVal; lower_rval(&e_xcr)
@@ -1490,15 +1523,15 @@ fn lower_primary(out: *ExprVal) {
         if str_eq_cstr(p, l, "u32x4") { lower_simd_expr(TID_U32X4, out); return }
         if str_eq_cstr(p, l, "u8x16") { lower_simd_expr(TID_U8X16, out); return }
         if str_eq_cstr(p, l, "f32x8") {
-            if !cpu_has(CPU_FEAT_AVX2) {
-                tok_die("256-bit SIMD 'f32x8' requires AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
+            if !target_has_vec256() {
+                tok_die("256-bit SIMD 'f32x8' requires x86-64 AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
             }
             lower_simd_expr(TID_F32X8, out)
             return
         }
         if str_eq_cstr(p, l, "i32x8") {
-            if !cpu_has(CPU_FEAT_AVX2) {
-                tok_die("256-bit SIMD 'i32x8' requires AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
+            if !target_has_vec256() {
+                tok_die("256-bit SIMD 'i32x8' requires x86-64 AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
             }
             lower_simd_expr(TID_I32X8, out)
             return
@@ -1520,9 +1553,9 @@ fn lower_primary(out: *ExprVal) {
             out.vreg = dst; out.tid = ft
             return
         }
-        // Hardware FMA builtin for f32 / f64 (gated on --cpu=x86-64-v3 / FMA!)
+        // Hardware FMA builtin for f32 / f64 (gated on target_has_fma()!)
         if str_eq_cstr(p, l, "fma") && tok_kind() == TokKind.LParen {
-            if !cpu_has(CPU_FEAT_FMA) {
+            if !target_has_fma() {
                 tok_die("fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
             }
             tok_adv()
@@ -1547,10 +1580,12 @@ fn lower_primary(out: *ExprVal) {
         // First-class polymorphic atomic & concurrency intrinsics
         if try_lower_atomic_builtin(p, l, out) { return }
 
+        let cmh = cur_mod_hash()
+
         // Generic struct literal `Vec[i64] { ... }` OR generic fn call `swap[i64](...)`
         if tok_kind() == TokKind.LBrack {
-            let gsi = gen_tmpl_find(0, h)
-            let gfi = gen_tmpl_find(1, h)
+            let gsi = gen_tmpl_find_cur(0, cmh, h)
+            let gfi = gen_tmpl_find_cur(1, cmh, h)
             if gsi >= 0 || gfi >= 0 {
                 tok_adv() // '['
                 var atids: [4]i64
@@ -1577,7 +1612,7 @@ fn lower_primary(out: *ExprVal) {
 
         // Struct literal: StructName { f1: v1, f2: v2 }
         if tok_kind() == TokKind.LBrace {
-            let sid = struct_find(h)
+            let sid = struct_find_cur(cmh, h)
             if sid >= 0 {
                 lower_struct_lit(sid, out)
                 return
@@ -1586,8 +1621,8 @@ fn lower_primary(out: *ExprVal) {
 
         // Direct function call or extern call
         if tok_kind() == TokKind.LParen {
-            let fi = func_find(h)
-            let ei = extern_fn_find(h)
+            let fi = func_find_cur(cmh, h)
+            let ei = extern_fn_find_cur(cmh, h)
             if fi >= 0 || ei >= 0 {
                 lower_direct_call(fi, ei, out)
                 return
@@ -1595,15 +1630,15 @@ fn lower_primary(out: *ExprVal) {
             // Fall through: might be a local/global function pointer variable!
         }
 
-        // Qualified module access (`mod.fn(...)`, `mod.CONST`, `mod.global`) OR Enum.Variant
+        // Qualified module access (`mod.fn(...)`, `mod.Struct { ... }`, `mod.Gen[T]`, `mod.Enum.Var`, `mod.CONST`, `mod.global`) OR Enum.Variant
         if tok_kind() == TokKind.Dot {
-            if enum_type_exists(h) {
+            if enum_type_exists_cur(cmh, h) {
                 tok_adv()
                 let vt = cur_tok()
                 let vh = fnv1a(vt.ptr, vt.len)
                 tok_adv()
                 var ev: i64 = 0
-                if !enum_var_find(h, vh, &ev) {
+                if !enum_var_find_cur(cmh, h, vh, &ev) {
                     tok_die("unknown enum variant")
                 }
                 out.vreg = emit_const_i(ev, TID_I64)
@@ -1611,13 +1646,59 @@ fn lower_primary(out: *ExprVal) {
                 return
             }
             // Only treat as module prefix if NOT shadowed by a local or global variable!
-            if fn_find_slot(h) < 0 && global_find(h) < 0 {
+            if fn_find_slot(h) < 0 && global_find_cur(cmh, h) < 0 {
                 let mh = mod_alias_find(h)
                 if mh != 0 {
                     tok_adv() // '.'
                     let mt = cur_tok()
                     let mnh = fnv1a(mt.ptr, mt.len)
                     tok_adv()
+                    if tok_kind() == TokKind.Dot && enum_type_exists_mod(mh, mnh) {
+                        tok_adv() // '.'
+                        let evt = cur_tok()
+                        let evh = fnv1a(evt.ptr, evt.len)
+                        tok_adv()
+                        var ev2: i64 = 0
+                        if !enum_var_find_mod(mh, mnh, evh, &ev2) {
+                            tok_die("unknown enum variant in imported module")
+                        }
+                        out.vreg = emit_const_i(ev2, TID_I64)
+                        out.tid = TID_I64
+                        return
+                    }
+                    if tok_kind() == TokKind.LBrack {
+                        let gsi2 = gen_tmpl_find_mod(0, mh, mnh)
+                        let gfi2 = gen_tmpl_find_mod(1, mh, mnh)
+                        if gsi2 >= 0 || gfi2 >= 0 {
+                            tok_adv() // '['
+                            var atids2: [4]i64
+                            var acnt2: i64 = 0
+                            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                                if acnt2 > 0 { tok_expect(TokKind.Comma, "expected ',' in generic args") }
+                                atids2[acnt2] = parse_type()
+                                acnt2 += 1
+                            }
+                            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+                            if gsi2 >= 0 && tok_kind() == TokKind.LBrace {
+                                let stid2 = instantiate_gen_struct(gsi2, &atids2[0], acnt2)
+                                lower_struct_lit(g_types[stid2].count, out)
+                                return
+                            }
+                            if gfi2 >= 0 && tok_kind() == TokKind.LParen {
+                                let cfi2 = instantiate_gen_fn(gfi2, &atids2[0], acnt2)
+                                lower_direct_call(cfi2, -1, out)
+                                return
+                            }
+                            tok_die("expected '{' or '(' after qualified generic type arguments")
+                        }
+                    }
+                    if tok_kind() == TokKind.LBrace {
+                        let sid2 = struct_find_mod(mh, mnh)
+                        if sid2 >= 0 {
+                            lower_struct_lit(sid2, out)
+                            return
+                        }
+                    }
                     if tok_kind() == TokKind.LParen {
                         let fi = func_find_mod(mh, mnh)
                         let ei = extern_fn_find_mod(mh, mnh)
@@ -1639,9 +1720,9 @@ fn lower_primary(out: *ExprVal) {
                     if ci2 >= 0 {
                         if g_consts[ci2].is_rodata != 0 {
                             let ctid = g_consts[ci2].type_id
-                            let dst = ir_new_vreg(type_make_ptr(ctid, 0))
-                            ir_emit(IROp.LeaRodata, dst, -1, -1, g_consts[ci2].val, type_make_ptr(ctid, 0))
-                            out.vreg = dst; out.tid = ctid; out.is_lval = 1; out.slot_idx = -1
+                            let dst = ir_new_vreg(type_make_ptr(ctid, 1))
+                            ir_emit(IROp.LeaRodata, dst, -1, -1, g_consts[ci2].val, type_make_ptr(ctid, 1))
+                            out.vreg = dst; out.tid = ctid; out.is_lval = 1; out.slot_idx = -1; out.is_const = 1
                         } else if g_consts[ci2].is_float != 0 {
                             let ft = g_consts[ci2].type_id
                             let dst = ir_new_vreg(ft)
@@ -1660,6 +1741,7 @@ fn lower_primary(out: *ExprVal) {
                         let ps2 = g_fnptr_param_cnt
                         var pi2: i64 = 0
                         while pi2 < g_funcs[fni2].param_cnt {
+                            if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
                             g_fnptr_params[g_fnptr_param_cnt] = g_fn_params[g_funcs[fni2].param_start + pi2].type_id
                             g_fnptr_param_cnt += 1
                             pi2 += 1
@@ -1679,25 +1761,28 @@ fn lower_primary(out: *ExprVal) {
         let si = fn_find_slot(h)
         if si >= 0 {
             let stid = g_all_slots[g_cur_slot_base + si].type_id
+            let sconst = g_all_slots[g_cur_slot_base + si].is_const
             if type_is_aggregate(stid) {
                 g_all_slots[g_cur_slot_base + si].addr_taken = 1
-                let av = ir_new_vreg(type_make_ptr(stid, 0))
-                ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(stid, 0))
+                let av = ir_new_vreg(type_make_ptr(stid, sconst))
+                ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(stid, sconst))
                 out.vreg = av
                 out.tid = stid
                 out.is_lval = 1
                 out.slot_idx = -1
+                out.is_const = sconst
             } else {
                 out.vreg = -1
                 out.tid = stid
                 out.is_lval = 1
                 out.slot_idx = si
+                out.is_const = sconst
             }
             return
         }
 
         // 2. Global variable
-        let gi = global_find(h)
+        let gi = global_find_cur(cmh, h)
         if gi >= 0 {
             let gtid = g_globals[gi].type_id
             let av = ir_new_vreg(type_make_ptr(gtid, 0))
@@ -1710,13 +1795,13 @@ fn lower_primary(out: *ExprVal) {
         }
 
         // 3. Compile-time const (scalar or global rodata array/struct)
-        let ci = const_find(h)
+        let ci = const_find_cur(cmh, h)
         if ci >= 0 {
             if g_consts[ci].is_rodata != 0 {
                 let ctid = g_consts[ci].type_id
-                let dst = ir_new_vreg(type_make_ptr(ctid, 0))
-                ir_emit(IROp.LeaRodata, dst, -1, -1, g_consts[ci].val, type_make_ptr(ctid, 0))
-                out.vreg = dst; out.tid = ctid; out.is_lval = 1; out.slot_idx = -1
+                let dst = ir_new_vreg(type_make_ptr(ctid, 1))
+                ir_emit(IROp.LeaRodata, dst, -1, -1, g_consts[ci].val, type_make_ptr(ctid, 1))
+                out.vreg = dst; out.tid = ctid; out.is_lval = 1; out.slot_idx = -1; out.is_const = 1
             } else if g_consts[ci].is_float != 0 {
                 let ft = g_consts[ci].type_id
                 let dst = ir_new_vreg(ft)
@@ -1733,11 +1818,12 @@ fn lower_primary(out: *ExprVal) {
         }
 
         // 4. Function address (function pointer value!)
-        let fni = func_find(h)
+        let fni = func_find_cur(cmh, h)
         if fni >= 0 {
             let ps = g_fnptr_param_cnt
             var pi: i64 = 0
             while pi < g_funcs[fni].param_cnt {
+                if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
                 g_fnptr_params[g_fnptr_param_cnt] = g_fn_params[g_funcs[fni].param_start + pi].type_id
                 g_fnptr_param_cnt += 1
                 pi += 1
@@ -1777,12 +1863,28 @@ fn lower_asm_stmt() {
     let op_l = op_t.len
     tok_adv()
 
-    // Raw machine byte emission: asm { "db" 0x90, 0x90 }
+    // Raw machine byte emission (x86-64 only): asm { "db" 0x90, 0x90 }
     if str_eq_cstr(op_p, op_l, "db") {
+        if g_target_arch != ARCH_X86_64 {
+            tok_die("inline asm 'db' is only valid on x86_64 (use 'dw' for 32-bit AArch64 words)")
+        }
         while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
             if tok_kind() == TokKind.Comma { tok_adv(); continue }
             let b = eval_const_expr()
             ir_emit_aux(IROp.Asm, -1, -1, -1, AsmOp.RawByte, b & 0xFF)
+        }
+        tok_expect(TokKind.RBrace, "expected '}' closing asm block")
+        return
+    }
+    // Raw 32-bit machine word emission (AArch64): asm { "dw" 0xD503201F }
+    if str_eq_cstr(op_p, op_l, "dw") {
+        if g_target_arch != ARCH_AARCH64 {
+            tok_die("inline asm 'dw' is only valid on aarch64 targets")
+        }
+        while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+            if tok_kind() == TokKind.Comma { tok_adv(); continue }
+            let w = eval_const_expr()
+            ir_emit_aux(IROp.Asm, -1, -1, -1, AsmOp.RawWord32, w & 0xFFFFFFFF)
         }
         tok_expect(TokKind.RBrace, "expected '}' closing asm block")
         return
@@ -1796,25 +1898,34 @@ fn lower_asm_stmt() {
     else if str_eq_cstr(op_p, op_l, "lfence") { aop = AsmOp.Lfence }
     else if str_eq_cstr(op_p, op_l, "sfence") { aop = AsmOp.Sfence }
     else if str_eq_cstr(op_p, op_l, "int3")   { aop = AsmOp.Int3 }
-    else if str_eq_cstr(op_p, op_l, "cpuid")  { aop = AsmOp.Cpuid }
+    else if str_eq_cstr(op_p, op_l, "cpuid")  {
+        if g_target_arch != ARCH_X86_64 { tok_die("inline asm 'cpuid' is only available on x86_64") }
+        aop = AsmOp.Cpuid
+    }
     else if str_eq_cstr(op_p, op_l, "bswap64"){ aop = AsmOp.Bswap64 }
     else if str_eq_cstr(op_p, op_l, "bswap32"){ aop = AsmOp.Bswap32 }
-    else if str_eq_cstr(op_p, op_l, "bsr")    { aop = AsmOp.Bsr }
-    else if str_eq_cstr(op_p, op_l, "bsf")    { aop = AsmOp.Bsf }
+    else if str_eq_cstr(op_p, op_l, "bsr")    {
+        if g_target_arch != ARCH_X86_64 { tok_die("inline asm 'bsr' is x86_64-only (use 'lzcnt' on aarch64)") }
+        aop = AsmOp.Bsr
+    }
+    else if str_eq_cstr(op_p, op_l, "bsf")    {
+        if g_target_arch != ARCH_X86_64 { tok_die("inline asm 'bsf' is x86_64-only (use 'tzcnt' on aarch64)") }
+        aop = AsmOp.Bsf
+    }
     else if str_eq_cstr(op_p, op_l, "popcnt") {
-        if !cpu_has(CPU_FEAT_POPCNT) {
+        if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_POPCNT) {
             tok_die("inline asm 'popcnt' requires POPCNT (--cpu=x86-64-v2 or higher; not in --cpu=baseline)")
         }
         aop = AsmOp.Popcnt
     }
     else if str_eq_cstr(op_p, op_l, "lzcnt")  {
-        if !cpu_has(CPU_FEAT_LZCNT) {
+        if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_LZCNT) {
             tok_die("inline asm 'lzcnt' requires LZCNT (--cpu=x86-64-v3 or higher; use 'bsr' on --cpu=baseline)")
         }
         aop = AsmOp.Lzcnt
     }
     else if str_eq_cstr(op_p, op_l, "tzcnt")  {
-        if !cpu_has(CPU_FEAT_BMI1) {
+        if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_BMI1) {
             tok_die("inline asm 'tzcnt' requires BMI1 (--cpu=x86-64-v3 or higher; use 'bsf' on --cpu=baseline)")
         }
         aop = AsmOp.Tzcnt
@@ -1880,6 +1991,43 @@ fn lower_block() {
     tok_expect(TokKind.RBrace, "expected '}'")
 }
 
+// Skip any remaining `else [comptime] if ... { ... } ... [else { ... }]` branches
+fn skip_comptime_else_chain() {
+    while tok_kind() == TokKind.KwElse {
+        tok_adv() // 'else'
+        if tok_kind() == TokKind.KwComptime || tok_kind() == TokKind.KwIf {
+            if tok_kind() == TokKind.KwComptime { tok_adv() }
+            tok_expect(TokKind.KwIf, "expected 'if' after 'else comptime'")
+            eval_cfg_cond()
+            skip_balanced_braces()
+        } else {
+            skip_balanced_braces()
+            break
+        }
+    }
+}
+
+// Lower arbitrarily long `comptime if cond1 { ... } else [comptime] if cond2 { ... } else { ... }` chains
+fn lower_comptime_if() {
+    let cond_ok = eval_cfg_cond()
+    if cond_ok {
+        lower_block()
+        skip_comptime_else_chain()
+    } else {
+        skip_balanced_braces()
+        if tok_kind() == TokKind.KwElse {
+            tok_adv() // 'else'
+            if tok_kind() == TokKind.KwComptime || tok_kind() == TokKind.KwIf {
+                if tok_kind() == TokKind.KwComptime { tok_adv() }
+                tok_expect(TokKind.KwIf, "expected 'if' after 'else comptime'")
+                lower_comptime_if()
+            } else {
+                lower_block()
+            }
+        }
+    }
+}
+
 fn lower_stmt() {
     skip_semis()
     let k = tok_kind()
@@ -1913,36 +2061,11 @@ fn lower_stmt() {
         return
     }
 
-    // comptime if os == "windows" { ... } [else { ... }]
+    // comptime if cond1 { ... } [else [comptime] if cond2 { ... }]* [else { ... }]
     if k == TokKind.KwComptime {
         tok_adv()
         tok_expect(TokKind.KwIf, "expected 'if' after 'comptime'")
-        let cond_ok = eval_cfg_cond()
-        if cond_ok {
-            lower_block()
-            if tok_kind() == TokKind.KwElse {
-                tok_adv()
-                if tok_kind() == TokKind.KwIf {
-                    // skip else-if chain
-                    while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
-                    skip_balanced_braces()
-                } else {
-                    skip_balanced_braces()
-                }
-            }
-        } else {
-            skip_balanced_braces()
-            if tok_kind() == TokKind.KwElse {
-                tok_adv()
-                if tok_kind() == TokKind.KwComptime || tok_kind() == TokKind.KwIf {
-                    if tok_kind() == TokKind.KwComptime { tok_adv() }
-                    tok_adv() // 'if'
-                    if eval_cfg_cond() { lower_block() } else { skip_balanced_braces() }
-                } else {
-                    lower_block()
-                }
-            }
-        }
+        lower_comptime_if()
         return
     }
 
@@ -1993,6 +2116,7 @@ fn lower_stmt() {
     }
 
     if k == TokKind.KwLet || k == TokKind.KwVar {
+        let is_let: i64 = (k == TokKind.KwLet) as i64
         tok_adv()
         let nt = cur_tok()
         let nh = fnv1a(nt.ptr, nt.len)
@@ -2012,6 +2136,7 @@ fn lower_stmt() {
                 tok_die("type mismatch in variable initializer")
             }
             let si = fn_add_slot(nh, tid, 0, 0)
+            g_all_slots[g_cur_slot_base + si].is_const = is_let
             if type_is_aggregate(tid) {
                 let av = ir_new_vreg(type_make_ptr(tid, 0))
                 ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(tid, 0))
@@ -2026,6 +2151,7 @@ fn lower_stmt() {
         } else {
             if tid < 0 { tok_die("var declaration requires type or initializer") }
             let si = fn_add_slot(nh, tid, 0, 0)
+            g_all_slots[g_cur_slot_base + si].is_const = is_let
             if type_is_aggregate(tid) {
                 let av = ir_new_vreg(type_make_ptr(tid, 0))
                 ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(tid, 0))
@@ -2174,7 +2300,7 @@ fn lower_stmt() {
                 tok_die("return expression type does not match function return type")
             }
             var v = rv.vreg
-            if type_is_float(ret_tid) && rv.tid != ret_tid {
+            if (type_is_float(ret_tid) || (type_is_int(ret_tid) && ret_tid != TID_BOOL && type_sizeof(ret_tid) < 8)) && rv.tid != ret_tid {
                 v = emit_cast_if_needed(v, rv.tid, ret_tid)
             }
             run_defers_down_to(0)
@@ -2189,6 +2315,7 @@ fn lower_stmt() {
     let ak = tok_kind()
     if ak == TokKind.Assign || (ak >= TokKind.PlusEq && ak <= TokKind.ShrEq) {
         if lhs.is_lval == 0 { tok_die("assignment target is not assignable") }
+        if lhs.is_const != 0 { tok_die("cannot assign to immutable 'let' binding or '*const' target") }
         tok_adv()
         var rhs: ExprVal
         lower_rval(&rhs)

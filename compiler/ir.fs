@@ -10,9 +10,11 @@
 // =============================================================================
 
 enum AbiKind {
-    Default = 0,   // Target's native C ABI (SysV on Linux, Win64 on Windows)
-    SysV    = 1,
-    Win64   = 2,
+    Default     = 0, // Target's native C ABI (SysV/Win64/AAPCS64/DarwinARM64)
+    SysV        = 1,
+    Win64       = 2,
+    AAPCS64     = 3,
+    DarwinARM64 = 4,
 }
 
 enum InlineHint {
@@ -80,6 +82,7 @@ struct LocalSlot {
     home_vreg: i64,     // persistent vreg for register promotion (>= 0 if promotable)
     is_param: i64,
     param_idx: i64,
+    is_const: i64,      // 1 if declared with immutable `let`
 }
 
 struct FuncInfo {
@@ -108,6 +111,7 @@ struct FuncInfo {
     code_size: i64,     // byte length in g_code (for .symtab / .pdata!)
     defined: i64,
     is_runtime_fn: i64, // 1 if internal compiler-emitted helper
+    is_exported: i64,   // 1 if marked @export (exported in .so / .dylib)
 }
 
 struct ParamInfo {
@@ -133,8 +137,9 @@ enum AsmOp {
     RawByte = 13,  // aux = literal opcode byte
     Bsr     = 14,  // baseline: bsr r64, r64
     Bsf     = 15,  // baseline: bsf r64, r64
-    CpuidEx = 16,  // baseline: __cpuid(leaf, subleaf, out_ptr)
-    Xgetbv  = 17,  // OSXSAVE-guarded: __xgetbv(xcr) -> u64
+    CpuidEx   = 16,  // baseline x64: __cpuid(leaf, subleaf, out_ptr)
+    Xgetbv    = 17,  // OSXSAVE-guarded x64: __xgetbv(xcr) -> u64
+    RawWord32 = 18,  // AArch64: aux = literal 32-bit instruction word ("dw")
 }
 
 // --- Three-Address IR Opcodes ---
@@ -323,9 +328,17 @@ enum RelocKind {
     FnAddr   = 5,  // rel32 in `lea reg, [rip+disp32]` -> g_funcs[target].code_off
 }
 
+enum RelocFmt {
+    X64Rel32       = 0, // 4-byte RIP-relative disp32 at code_off
+    Arm64Bl26      = 1, // 26-bit signed word branch disp in BL at code_off
+    Arm64AdrpAdd   = 2, // ADRP (code_off) + ADD imm12 (code_off+4)
+    Arm64AdrpLdr64 = 3, // ADRP (code_off) + 8-byte-scaled LDR imm12 (code_off+4)
+}
+
 struct Reloc {
     kind: i64,
-    code_off: i64, // offset inside g_code of the 4-byte rel32 field
+    fmt: i64,
+    code_off: i64, // offset inside g_code of the patch site
     target: i64,
 }
 
@@ -343,6 +356,16 @@ var g_ht_const: *i64 = 0
 var g_ht_global: *i64 = 0
 var g_ht_func: *i64 = 0
 var g_ht_extfn: *i64 = 0
+
+// Growable call-argument buffers (no arbitrary per-call argument cap!)
+var g_call_arg_v: *i64 = 0     // Frontend recursive call-arg stack (vregs)
+var g_call_arg_t: *i64 = 0     // Frontend recursive call-arg stack (tids)
+var g_call_arg_cap: i64 = 0
+var g_call_arg_top: i64 = 0
+
+var g_pass_arg_a: *i64 = 0     // Shared per-pass non-recursive Arg scratch (vreg or IR idx)
+var g_pass_arg_b: *i64 = 0     // Shared per-pass non-recursive Arg scratch (tid)
+var g_pass_arg_cap: i64 = 0
 
 fn ir_init() {
     g_consts    = arena_alloc(MAX_CONSTS * sizeof(ConstSym)) as *ConstSym
@@ -384,17 +407,60 @@ fn ir_init() {
     g_all_slot_cnt = 0
     g_ir_cnt = 0
     g_reloc_cnt = 0
+
+    g_call_arg_cap = 256
+    g_call_arg_v = arena_alloc(g_call_arg_cap * sizeof(i64)) as *i64
+    g_call_arg_t = arena_alloc(g_call_arg_cap * sizeof(i64)) as *i64
+    g_call_arg_top = 0
+
+    g_pass_arg_cap = 256
+    g_pass_arg_a = arena_alloc(g_pass_arg_cap * sizeof(i64)) as *i64
+    g_pass_arg_b = arena_alloc(g_pass_arg_cap * sizeof(i64)) as *i64
 }
 
-fn add_reloc(kind: i64, code_off: i64, target: i64) {
+fn call_arg_push(v: i64, tid: i64) {
+    if g_call_arg_top >= g_call_arg_cap {
+        let ncap = g_call_arg_cap * 2
+        let nv = arena_alloc(ncap * sizeof(i64)) as *i64
+        let nt = arena_alloc(ncap * sizeof(i64)) as *i64
+        mem_copy(nv as *u8, g_call_arg_v as *u8, g_call_arg_top * sizeof(i64))
+        mem_copy(nt as *u8, g_call_arg_t as *u8, g_call_arg_top * sizeof(i64))
+        g_call_arg_v = nv
+        g_call_arg_t = nt
+        g_call_arg_cap = ncap
+    }
+    g_call_arg_v[g_call_arg_top] = v
+    g_call_arg_t[g_call_arg_top] = tid
+    g_call_arg_top += 1
+}
+
+fn pass_arg_reserve(need: i64) {
+    if need <= g_pass_arg_cap { return }
+    var ncap = g_pass_arg_cap * 2
+    while ncap < need { ncap = ncap * 2 }
+    let na = arena_alloc(ncap * sizeof(i64)) as *i64
+    let nb = arena_alloc(ncap * sizeof(i64)) as *i64
+    mem_copy(na as *u8, g_pass_arg_a as *u8, g_pass_arg_cap * sizeof(i64))
+    mem_copy(nb as *u8, g_pass_arg_b as *u8, g_pass_arg_cap * sizeof(i64))
+    g_pass_arg_a = na
+    g_pass_arg_b = nb
+    g_pass_arg_cap = ncap
+}
+
+fn add_reloc_fmt(kind: i64, fmt: i64, code_off: i64, target: i64) {
     if g_reloc_cnt >= MAX_RELOCS {
         die_msg("relocation table overflow")
     }
     let idx = g_reloc_cnt
     g_reloc_cnt += 1
     g_relocs[idx].kind = kind
+    g_relocs[idx].fmt = fmt
     g_relocs[idx].code_off = code_off
     g_relocs[idx].target = target
+}
+
+fn add_reloc(kind: i64, code_off: i64, target: i64) {
+    add_reloc_fmt(kind, RelocFmt.X64Rel32, code_off, target)
 }
 
 fn ir_new_vreg(tid: i64) -> i64 {
@@ -569,15 +635,21 @@ fn extern_fn_find(h: u64) -> i64 {
     return -1
 }
 
-fn extern_fn_add(name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi: i64) -> i64 {
-    let existing = extern_fn_find(name_hash)
-    if existing >= 0 {
-        return existing
+fn extern_fn_add_mod(mh: u64, name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi: i64) -> i64 {
+    var slot = (name_hash as i64) & HT_EXTFN_MASK
+    while true {
+        let cur = g_ht_extfn[slot]
+        if cur < 0 { break }
+        if g_ext_fns[cur].mod_hash == mh && g_ext_fns[cur].name_hash == name_hash {
+            return cur
+        }
+        slot = (slot + 1) & HT_EXTFN_MASK
     }
     let lib_idx = extern_lib_intern(lib_name)
     let idx = g_ext_fn_cnt
     g_ext_fn_cnt += 1
     g_ext_fns[idx].name_hash = name_hash
+    g_ext_fns[idx].mod_hash = mh
     g_ext_fns[idx].sym_name = sym_name
     g_ext_fns[idx].lib_idx = lib_idx
     g_ext_fns[idx].ret_tid = ret_tid
@@ -587,6 +659,14 @@ fn extern_fn_add(name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi
     g_ext_fns[idx].got_slot_idx = idx
     extern_fn_ht_put(name_hash, idx)
     return idx
+}
+
+fn extern_fn_add(name_hash: u64, sym_name: *u8, lib_name: *u8, ret_tid: i64, abi: i64) -> i64 {
+    let existing = extern_fn_find(name_hash)
+    if existing >= 0 {
+        return existing
+    }
+    return extern_fn_add_mod(0 as u64, name_hash, sym_name, lib_name, ret_tid, abi)
 }
 
 fn ir_op_name(op: i64) -> *u8 {

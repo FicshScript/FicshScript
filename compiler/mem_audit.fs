@@ -281,7 +281,6 @@ fn audit_fn(fi: i64) {
     var cur_said: [256]i64
     var cur_sloc: [256]i64
     var alt_st: [64]i64
-    var arg_v: [16]i64
 
     var phase: i64 = 0
     while phase < 2 {
@@ -424,17 +423,16 @@ fn audit_fn(fi: i64) {
                             }
                         }
                     } else if op == IROp.Arg {
-                        if acnt < 16 {
-                            arg_v[acnt] = inst.a
-                            acnt += 1
-                        }
+                        pass_arg_reserve(acnt + 1)
+                        g_pass_arg_a[acnt] = inst.a
+                        acnt += 1
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         var role_arg: i64 = 0
                         let role = audit_call_role(inst, &role_arg)
                         // Check all passed args for UAF (or double-free if Free/Realloc!)
                         var ai: i64 = 0
                         while ai < acnt {
-                            let av = arg_v[ai]
+                            let av = g_pass_arg_a[ai]
                             if av >= 0 {
                                 let aid = g_ma_vreg_aid[av]
                                 if aid >= 0 && aid < aid_cnt {

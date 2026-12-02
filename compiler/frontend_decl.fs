@@ -17,6 +17,7 @@ struct LoadedFile {
 }
 
 struct ModAlias {
+    owner_mod_hash: u64,
     alias_hash: u64,
     mod_hash: u64,
 }
@@ -49,7 +50,7 @@ struct GenInst {
 }
 
 const MAX_LOADED_FILES = 256
-const MAX_MOD_ALIASES  = 256
+const MAX_MOD_ALIASES  = 1024
 const MAX_GEN_TMPLS    = 1024
 const MAX_GEN_INSTS    = 4096
 
@@ -83,6 +84,7 @@ struct AttrState {
     cfg_ok: i64,           // 1 if @cfg matched (or no @cfg), 0 if skipped!
     alloc_role: i64,       // AllocRole
     alloc_arg: i64,
+    is_exported: i64,      // 1 if @export
 }
 
 var g_attr: AttrState
@@ -111,40 +113,51 @@ fn attr_reset() {
     g_attr.cfg_ok = 1
     g_attr.alloc_role = AllocRole.None
     g_attr.alloc_arg = 0
+    g_attr.is_exported = 0
 }
 
-// Compute module hash from filename basename without ".fs" (e.g. "std/io.fs" -> hash("io"))
+// Compute canonical full-path module hash (normalizes '\' -> '/', strips leading "./" and trailing ".fs")
+// Ensures "a/util.fs" and "b/util.fs" have distinct module identities!
 fn mod_hash_from_file(path: *u8) -> u64 {
     if path == null { return 0 as u64 }
     let len = cstr_len(path)
     var start: i64 = 0
-    var i: i64 = 0
-    while i < len {
-        if path[i] == '/' || path[i] == '\\' { start = i + 1 }
-        i += 1
+    while start + 2 <= len && path[start] == '.' && (path[start + 1] == '/' || path[start + 1] == '\\') {
+        start += 2
     }
     var end = len
     if end >= start + 3 && path[end - 3] == '.' && path[end - 2] == 'f' && path[end - 1] == 's' {
         end -= 3
     }
     if end <= start { return 0 as u64 }
-    return fnv1a(path + start, end - start)
+    var h: u64 = 0xcbf29ce484222325 as u64
+    let prime: u64 = 0x00000100000001b3 as u64
+    var i = start
+    while i < end {
+        var ch = path[i]
+        if ch == '\\' { ch = '/' as u8 }
+        h = h ^ (ch as u64)
+        h = h * prime
+        i += 1
+    }
+    return h
 }
 
 fn cur_mod_hash() -> u64 {
     return mod_hash_from_file(cur_tok().file)
 }
 
-fn mod_alias_add(alias_h: u64, mod_h: u64) {
+fn mod_alias_add(owner_mh: u64, alias_h: u64, mod_h: u64) {
     var i: i64 = 0
     while i < g_mod_alias_cnt {
-        if g_mod_aliases[i].alias_hash == alias_h {
+        if g_mod_aliases[i].owner_mod_hash == owner_mh && g_mod_aliases[i].alias_hash == alias_h {
             g_mod_aliases[i].mod_hash = mod_h
             return
         }
         i += 1
     }
     if g_mod_alias_cnt < MAX_MOD_ALIASES {
+        g_mod_aliases[g_mod_alias_cnt].owner_mod_hash = owner_mh
         g_mod_aliases[g_mod_alias_cnt].alias_hash = alias_h
         g_mod_aliases[g_mod_alias_cnt].mod_hash = mod_h
         g_mod_alias_cnt += 1
@@ -152,9 +165,10 @@ fn mod_alias_add(alias_h: u64, mod_h: u64) {
 }
 
 fn mod_alias_find(alias_h: u64) -> u64 {
+    let cur_mh = cur_mod_hash()
     var i: i64 = 0
     while i < g_mod_alias_cnt {
-        if g_mod_aliases[i].alias_hash == alias_h {
+        if g_mod_aliases[i].owner_mod_hash == cur_mh && g_mod_aliases[i].alias_hash == alias_h {
             return g_mod_aliases[i].mod_hash
         }
         i += 1
@@ -174,6 +188,12 @@ fn func_find_mod(mh: u64, nh: u64) -> i64 {
     return -1
 }
 
+fn func_find_cur(mh: u64, nh: u64) -> i64 {
+    let local = func_find_mod(mh, nh)
+    if local >= 0 { return local }
+    return func_find(nh)
+}
+
 fn extern_fn_find_mod(mh: u64, nh: u64) -> i64 {
     var slot = (nh as i64) & HT_EXTFN_MASK
     while true {
@@ -183,6 +203,12 @@ fn extern_fn_find_mod(mh: u64, nh: u64) -> i64 {
         slot = (slot + 1) & HT_EXTFN_MASK
     }
     return -1
+}
+
+fn extern_fn_find_cur(mh: u64, nh: u64) -> i64 {
+    let local = extern_fn_find_mod(mh, nh)
+    if local >= 0 { return local }
+    return extern_fn_find(nh)
 }
 
 fn const_find_mod(mh: u64, nh: u64) -> i64 {
@@ -196,6 +222,12 @@ fn const_find_mod(mh: u64, nh: u64) -> i64 {
     return -1
 }
 
+fn const_find_cur(mh: u64, nh: u64) -> i64 {
+    let local = const_find_mod(mh, nh)
+    if local >= 0 { return local }
+    return const_find(nh)
+}
+
 fn global_find_mod(mh: u64, nh: u64) -> i64 {
     var slot = (nh as i64) & HT_GLOBAL_MASK
     while true {
@@ -205,6 +237,12 @@ fn global_find_mod(mh: u64, nh: u64) -> i64 {
         slot = (slot + 1) & HT_GLOBAL_MASK
     }
     return -1
+}
+
+fn global_find_cur(mh: u64, nh: u64) -> i64 {
+    let local = global_find_mod(mh, nh)
+    if local >= 0 { return local }
+    return global_find(nh)
 }
 
 fn file_already_loaded(path: *u8) -> bool {
@@ -220,6 +258,7 @@ fn file_already_loaded(path: *u8) -> bool {
 }
 
 fn mark_file_loaded(path: *u8) {
+    if file_already_loaded(path) { return }
     if g_loaded_file_cnt >= MAX_LOADED_FILES { return }
     let idx = g_loaded_file_cnt
     g_loaded_file_cnt += 1
@@ -228,12 +267,12 @@ fn mark_file_loaded(path: *u8) {
 }
 
 fn resolve_import_path(rel_path: *u8, out_len: *i64) -> *u8 {
+    if file_already_loaded(rel_path) {
+        out_len[0] = -1
+        return null as *u8
+    }
     var src = read_file_into(rel_path, out_len)
     if src != null {
-        if file_already_loaded(rel_path) {
-            out_len[0] = -1
-            return null as *u8
-        }
         mark_file_loaded(str_dup_cstr(rel_path, cstr_len(rel_path)))
         return src
     }
@@ -247,17 +286,20 @@ fn resolve_import_path(rel_path: *u8, out_len: *i64) -> *u8 {
         full[dlen] = '/' as u8
         mem_copy(full + dlen + 1, rel_path, rlen)
         full[dlen + 1 + rlen] = 0 as u8
+        if file_already_loaded(full) {
+            mark_file_loaded(str_dup_cstr(rel_path, rlen))
+            out_len[0] = -1
+            return null as *u8
+        }
         src = read_file_into(full, out_len)
         if src != null {
-            if file_already_loaded(full) {
-                out_len[0] = -1
-                return null as *u8
-            }
             mark_file_loaded(full)
+            mark_file_loaded(str_dup_cstr(rel_path, rlen))
             return src
         }
         d += 1
     }
+    out_len[0] = 0
     return null as *u8
 }
 
@@ -274,18 +316,20 @@ fn load_and_lex_file(path: *u8) {
     mark_file_loaded(path)
     let start_tok = g_tok_cnt
     lex_source(src, flen, path)
-    let end_tok = g_tok_cnt
 
-    // Scan newly lexed tokens for `import a.b.c [as alias]` (recursive transitively!)
+    // Scan newly lexed tokens (and any transitively imported tokens appended to g_toks!)
     var i = start_tok
-    while i < end_tok {
+    while i < g_tok_cnt {
         if g_toks[i].kind == TokKind.KwImport {
+            let imp_file = g_toks[i].file
+            let imp_line = g_toks[i].line
+            let owner_mh = mod_hash_from_file(imp_file)
             i += 1
             var pbuf: [512]u8
             var plen: i64 = 0
             var last_p: *u8 = null as *u8
             var last_l: i64 = 0
-            while i < end_tok && g_toks[i].kind == TokKind.Ident {
+            while i < g_tok_cnt && g_toks[i].kind == TokKind.Ident {
                 if plen > 0 {
                     pbuf[plen] = '/' as u8
                     plen += 1
@@ -295,20 +339,22 @@ fn load_and_lex_file(path: *u8) {
                 mem_copy(&pbuf[plen], last_p, last_l)
                 plen += last_l
                 i += 1
-                if i < end_tok && g_toks[i].kind == TokKind.Dot {
+                if i < g_tok_cnt && g_toks[i].kind == TokKind.Dot {
                     i += 1
                 } else {
                     break
                 }
             }
-            var alias_h: u64 = 0 as u64
-            let mod_h = fnv1a(last_p, last_l)
-            alias_h = mod_h
-            if i + 1 < end_tok && g_toks[i].kind == TokKind.KwAs && g_toks[i + 1].kind == TokKind.Ident {
+            if plen == 0 || last_p == null {
+                die_at(imp_file, imp_line, "expected module path after 'import'")
+            }
+            let mod_h = fnv1a(&pbuf[0], plen)
+            var alias_h = fnv1a(last_p, last_l)
+            if i + 1 < g_tok_cnt && g_toks[i].kind == TokKind.KwAs && g_toks[i + 1].kind == TokKind.Ident {
                 alias_h = fnv1a(g_toks[i + 1].ptr, g_toks[i + 1].len)
                 i += 2
             }
-            mod_alias_add(alias_h, mod_h)
+            mod_alias_add(owner_mh, alias_h, mod_h)
 
             pbuf[plen]     = '.' as u8
             pbuf[plen + 1] = 'f' as u8
@@ -317,38 +363,12 @@ fn load_and_lex_file(path: *u8) {
 
             var ilen: i64 = 0
             let isrc = resolve_import_path(&pbuf[0], &ilen)
+            if isrc == null && ilen != -1 {
+                die_at_tok_text(imp_file, imp_line, "cannot find imported module", &pbuf[0], plen + 3)
+            }
             if isrc != null {
                 let dup_p = str_dup_cstr(&pbuf[0], plen + 3)
-                let sub_start = g_tok_cnt
                 lex_source(isrc, ilen, dup_p)
-                // Also process transitive imports inside the loaded file!
-                var j = sub_start
-                while j < g_tok_cnt {
-                    if g_toks[j].kind == TokKind.KwImport {
-                        j += 1
-                        var sp: [512]u8
-                        var sl: i64 = 0
-                        var lp2: *u8 = null as *u8
-                        var ll2: i64 = 0
-                        while j < g_tok_cnt && g_toks[j].kind == TokKind.Ident {
-                            if sl > 0 { sp[sl] = '/' as u8; sl += 1 }
-                            lp2 = g_toks[j].ptr; ll2 = g_toks[j].len
-                            mem_copy(&sp[sl], lp2, ll2); sl += ll2
-                            j += 1
-                            if j < g_tok_cnt && g_toks[j].kind == TokKind.Dot { j += 1 } else { break }
-                        }
-                        let mh2 = fnv1a(lp2, ll2)
-                        mod_alias_add(mh2, mh2)
-                        sp[sl] = '.' as u8; sp[sl+1] = 'f' as u8; sp[sl+2] = 's' as u8; sp[sl+3] = 0 as u8
-                        var slen2: i64 = 0
-                        let ssrc2 = resolve_import_path(&sp[0], &slen2)
-                        if ssrc2 != null {
-                            lex_source(ssrc2, slen2, str_dup_cstr(&sp[0], sl + 3))
-                        }
-                        continue
-                    }
-                    j += 1
-                }
             }
             continue
         }
@@ -356,8 +376,18 @@ fn load_and_lex_file(path: *u8) {
     }
 }
 
-// --- Compile-time @cfg(...) condition evaluator ---
-fn eval_cfg_cond() -> bool {
+// --- Compile-time @cfg(...) & `comptime if` condition evaluator (supports &&, ||, !, parens) ---
+fn eval_cfg_atom() -> bool {
+    if tok_kind() == TokKind.Bang {
+        tok_adv()
+        return !eval_cfg_atom()
+    }
+    if tok_kind() == TokKind.LParen {
+        tok_adv()
+        let v = eval_cfg_or()
+        tok_expect(TokKind.RParen, "expected ')' in @cfg(...) / comptime if")
+        return v
+    }
     let kt = cur_tok()
     let kp = kt.ptr
     let kl = kt.len
@@ -374,28 +404,62 @@ fn eval_cfg_cond() -> bool {
 
     var matched: bool = false
     if str_eq_cstr(kp, kl, "os") {
-        if g_target == TARGET_LINUX && str_eq_cstr(vp, vl, "linux")     { matched = true }
-        if g_target == TARGET_WINDOWS && str_eq_cstr(vp, vl, "windows") { matched = true }
+        if g_target_os == OS_LINUX   && str_eq_cstr(vp, vl, "linux")   { matched = true }
+        if g_target_os == OS_WINDOWS && str_eq_cstr(vp, vl, "windows") { matched = true }
+        if g_target_os == OS_MACOS   && str_eq_cstr(vp, vl, "macos")   { matched = true }
+        if g_target_os == OS_ANDROID && str_eq_cstr(vp, vl, "android") { matched = true }
     } else if str_eq_cstr(kp, kl, "arch") {
-        if str_eq_cstr(vp, vl, "x86_64") { matched = true }
+        if g_target_arch == ARCH_X86_64  && str_eq_cstr(vp, vl, "x86_64")  { matched = true }
+        if g_target_arch == ARCH_AARCH64 && str_eq_cstr(vp, vl, "aarch64") { matched = true }
     } else if str_eq_cstr(kp, kl, "cpu") {
         if g_cpu_profile == CPU_BASELINE && str_eq_cstr(vp, vl, "baseline")  { matched = true }
         if g_cpu_profile == CPU_V2       && str_eq_cstr(vp, vl, "x86-64-v2") { matched = true }
         if g_cpu_profile == CPU_V3       && str_eq_cstr(vp, vl, "x86-64-v3") { matched = true }
+        if g_cpu_profile == CPU_ARM_LSE  && (str_eq_cstr(vp, vl, "lse") || str_eq_cstr(vp, vl, "armv8.1-a")) { matched = true }
+        if g_cpu_apple_m1 != 0           && str_eq_cstr(vp, vl, "apple-m1")  { matched = true }
         if g_cpu_profile == CPU_NATIVE   && str_eq_cstr(vp, vl, "native")    { matched = true }
     } else if str_eq_cstr(kp, kl, "feature") {
         if str_eq_cstr(vp, vl, "sse4_1") && cpu_has(CPU_FEAT_SSE4_1) { matched = true }
-        if str_eq_cstr(vp, vl, "popcnt") && cpu_has(CPU_FEAT_POPCNT) { matched = true }
-        if str_eq_cstr(vp, vl, "avx2")   && cpu_has(CPU_FEAT_AVX2)   { matched = true }
-        if str_eq_cstr(vp, vl, "fma")    && cpu_has(CPU_FEAT_FMA)    { matched = true }
+        if str_eq_cstr(vp, vl, "popcnt") && (g_target_arch == ARCH_AARCH64 || cpu_has(CPU_FEAT_POPCNT)) { matched = true }
+        if str_eq_cstr(vp, vl, "avx2")   && target_has_vec256()      { matched = true }
+        if str_eq_cstr(vp, vl, "fma")    && target_has_fma()         { matched = true }
         if str_eq_cstr(vp, vl, "bmi1")   && cpu_has(CPU_FEAT_BMI1)   { matched = true }
-        if str_eq_cstr(vp, vl, "lzcnt")  && cpu_has(CPU_FEAT_LZCNT)  { matched = true }
+        if str_eq_cstr(vp, vl, "lzcnt")  && (g_target_arch == ARCH_AARCH64 || cpu_has(CPU_FEAT_LZCNT)) { matched = true }
+        if str_eq_cstr(vp, vl, "neon")   && g_target_arch == ARCH_AARCH64 { matched = true }
+        if str_eq_cstr(vp, vl, "lse")    && cpu_has(ARM_FEAT_LSE)    { matched = true }
     } else if str_eq_cstr(kp, kl, "threading") {
         if g_single_threaded != 0 && str_eq_cstr(vp, vl, "single") { matched = true }
         if g_single_threaded == 0 && str_eq_cstr(vp, vl, "multi")  { matched = true }
+    } else if str_eq_cstr(kp, kl, "output") {
+        if g_emit_shared != 0 && str_eq_cstr(vp, vl, "shared") { matched = true }
+        if g_emit_shared == 0 && str_eq_cstr(vp, vl, "exe")    { matched = true }
     }
     if is_eq { return matched }
     return !matched
+}
+
+fn eval_cfg_and() -> bool {
+    var lhs = eval_cfg_atom()
+    while tok_kind() == TokKind.And {
+        tok_adv()
+        let rhs = eval_cfg_atom()
+        if !rhs { lhs = false }
+    }
+    return lhs
+}
+
+fn eval_cfg_or() -> bool {
+    var lhs = eval_cfg_and()
+    while tok_kind() == TokKind.Or {
+        tok_adv()
+        let rhs = eval_cfg_and()
+        if rhs { lhs = true }
+    }
+    return lhs
+}
+
+fn eval_cfg_cond() -> bool {
+    return eval_cfg_or()
 }
 
 // --- Attribute Parser ---
@@ -476,6 +540,8 @@ fn parse_attrs() {
                 tok_adv()
                 tok_expect(TokKind.RParen, "expected ')' after @inline(...)")
             }
+        } else if str_eq_cstr(ap, al, "export") {
+            g_attr.is_exported = 1
         } else if str_eq_cstr(ap, al, "abi") {
             tok_expect(TokKind.LParen, "expected '(' after @abi")
             let st = cur_tok()
@@ -483,6 +549,10 @@ fn parse_attrs() {
                 g_attr.abi = AbiKind.SysV
             } else if str_eq_cstr(st.ptr, st.len, "win64") {
                 g_attr.abi = AbiKind.Win64
+            } else if str_eq_cstr(st.ptr, st.len, "aapcs64") {
+                g_attr.abi = AbiKind.AAPCS64
+            } else if str_eq_cstr(st.ptr, st.len, "darwin_arm64") {
+                g_attr.abi = AbiKind.DarwinARM64
             } else {
                 g_attr.abi = AbiKind.Default
             }
@@ -599,6 +669,23 @@ fn gen_tmpl_find(kind: i64, nh: u64) -> i64 {
         i += 1
     }
     return -1
+}
+
+fn gen_tmpl_find_mod(kind: i64, mh: u64, nh: u64) -> i64 {
+    var i: i64 = 0
+    while i < g_gen_tmpl_cnt {
+        if g_gen_tmpls[i].kind == kind && g_gen_tmpls[i].mod_hash == mh && g_gen_tmpls[i].name_hash == nh {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn gen_tmpl_find_cur(kind: i64, mh: u64, nh: u64) -> i64 {
+    let local = gen_tmpl_find_mod(kind, mh, nh)
+    if local >= 0 { return local }
+    return gen_tmpl_find(kind, nh)
 }
 
 fn gen_inst_key(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> u64 {
@@ -760,6 +847,7 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     g_types[tid].size = 0
     g_types[tid].align = 1
     g_structs[sid].name_hash = key
+    g_structs[sid].mod_hash = tmpl.mod_hash
     g_structs[sid].name_ptr = "<generic_struct>"
     g_structs[sid].name_len = 16
     g_structs[sid].type_id = tid
@@ -848,6 +936,7 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     var pcnt: i64 = 0
     while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
         if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in generic fn params") }
+        if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
         let pt = cur_tok()
         let ph = fnv1a(pt.ptr, pt.len)
         tok_adv()
@@ -921,6 +1010,7 @@ fn parse_type() -> i64 {
         var pcnt: i64 = 0
         while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
             if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in fn pointer params") }
+            if g_fnptr_param_cnt >= MAX_FNPTR_PARAMS { tok_die("function pointer parameter table overflow") }
             g_fnptr_params[g_fnptr_param_cnt] = parse_type()
             g_fnptr_param_cnt += 1
             pcnt += 1
@@ -962,14 +1052,14 @@ fn parse_type() -> i64 {
     if str_eq_cstr(p, l, "u32x4") { return TID_U32X4 }
     if str_eq_cstr(p, l, "u8x16") { return TID_U8X16 }
     if str_eq_cstr(p, l, "f32x8") {
-        if !cpu_has(CPU_FEAT_AVX2) {
-            tok_die("256-bit SIMD type 'f32x8' requires AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
+        if !target_has_vec256() {
+            tok_die("256-bit SIMD type 'f32x8' requires x86-64 AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
         }
         return TID_F32X8
     }
     if str_eq_cstr(p, l, "i32x8") {
-        if !cpu_has(CPU_FEAT_AVX2) {
-            tok_die("256-bit SIMD type 'i32x8' requires AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
+        if !target_has_vec256() {
+            tok_die("256-bit SIMD type 'i32x8' requires x86-64 AVX2 (--cpu=x86-64-v3 or --cpu=native on an AVX2 host)")
         }
         return TID_I32X8
     }
@@ -979,9 +1069,45 @@ fn parse_type() -> i64 {
     let bt = tbind_find(h)
     if bt >= 0 { return bt }
 
+    // 1b. Qualified module type: `alias.TypeName` or `alias.Vec[T]`
+    if tok_kind() == TokKind.Dot {
+        let mh = mod_alias_find(h)
+        if mh != 0 {
+            tok_adv() // '.'
+            if tok_kind() != TokKind.Ident {
+                tok_die("expected type name after module prefix")
+            }
+            let mt = cur_tok()
+            let mnh = fnv1a(mt.ptr, mt.len)
+            tok_adv()
+            if tok_kind() == TokKind.LBrack {
+                let gti = gen_tmpl_find_mod(0, mh, mnh)
+                if gti >= 0 {
+                    tok_adv() // '['
+                    var atids: [4]i64
+                    var acnt: i64 = 0
+                    while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                        if acnt > 0 { tok_expect(TokKind.Comma, "expected ',' in generic type args") }
+                        atids[acnt] = parse_type()
+                        acnt += 1
+                    }
+                    tok_expect(TokKind.RBrack, "expected ']' closing generic type args")
+                    return instantiate_gen_struct(gti, &atids[0], acnt)
+                }
+            }
+            let sid_m = struct_find_mod(mh, mnh)
+            if sid_m >= 0 { return g_structs[sid_m].type_id }
+            let aid_m = alias_find_mod(mh, mnh)
+            if aid_m >= 0 { return aid_m }
+            if enum_type_exists_mod(mh, mnh) { return TID_I64 }
+            tok_die("unknown type in imported module")
+        }
+    }
+
+    let cmh = cur_mod_hash()
     // 2. Check generic struct instantiation `Vec[i64]`
     if tok_kind() == TokKind.LBrack {
-        let gti = gen_tmpl_find(0, h)
+        let gti = gen_tmpl_find_cur(0, cmh, h)
         if gti >= 0 {
             tok_adv() // '['
             var atids: [4]i64
@@ -996,12 +1122,12 @@ fn parse_type() -> i64 {
         }
     }
 
-    // 3. Check concrete struct / union / alias / enum
-    let sid = struct_find(h)
+    // 3. Check concrete struct / union / alias / enum (current module first, then global)
+    let sid = struct_find_cur(cmh, h)
     if sid >= 0 { return g_structs[sid].type_id }
-    let aid = alias_find(h)
+    let aid = alias_find_cur(cmh, h)
     if aid >= 0 { return aid }
-    if enum_type_exists(h) { return TID_I64 }
+    if enum_type_exists_cur(cmh, h) { return TID_I64 }
 
     tok_die("unknown type name")
     return TID_I64
@@ -1155,6 +1281,7 @@ fn eval_const_prim() -> i64 {
     if k == TokKind.Ident {
         let t = cur_tok()
         let h = fnv1a(t.ptr, t.len)
+        let cmh = cur_mod_hash()
         tok_adv()
         if tok_kind() == TokKind.Dot {
             tok_adv()
@@ -1162,9 +1289,17 @@ fn eval_const_prim() -> i64 {
             let vh = fnv1a(vt.ptr, vt.len)
             tok_adv()
             var ev: i64 = 0
-            if enum_var_find(h, vh, &ev) { return ev }
+            if enum_var_find_cur(cmh, h, vh, &ev) { return ev }
             let mh = mod_alias_find(h)
             if mh != 0 {
+                if tok_kind() == TokKind.Dot && enum_type_exists_mod(mh, vh) {
+                    tok_adv()
+                    let ev_t = cur_tok()
+                    let ev_h = fnv1a(ev_t.ptr, ev_t.len)
+                    tok_adv()
+                    if enum_var_find_mod(mh, vh, ev_h, &ev) { return ev }
+                    tok_die("unknown enum variant in imported module")
+                }
                 let ci2 = const_find_mod(mh, vh)
                 if ci2 >= 0 {
                     if g_consts[ci2].is_float != 0 { g_const_is_float = 1 }
@@ -1173,7 +1308,7 @@ fn eval_const_prim() -> i64 {
             }
             tok_die("unknown enum variant or module const in const expr")
         }
-        let ci = const_find(h)
+        let ci = const_find_cur(cmh, h)
         if ci >= 0 {
             if g_consts[ci].is_float != 0 { g_const_is_float = 1 }
             return g_consts[ci].val
@@ -1284,7 +1419,7 @@ fn prescan_program() {
                 skip_balanced_braces()
                 continue
             }
-            let rsid = struct_register(nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
+            let rsid = struct_register_mod(mh, nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
             g_structs[rsid].body_tok_pos = g_tok_pos
             skip_balanced_braces()
             continue
@@ -1358,7 +1493,7 @@ fn prescan_program() {
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
             tok_expect(TokKind.Assign, "expected '=' in type alias")
-            alias_add(nh, parse_type())
+            alias_add_mod(mh, nh, parse_type())
             continue
         }
 
@@ -1420,7 +1555,7 @@ fn prescan_program() {
                     tok_adv()
                     next_val = eval_const_expr()
                 }
-                enum_var_add(eh, vh, next_val)
+                enum_var_add_mod(mh, eh, vh, next_val)
                 next_val += 1
             }
             tok_expect(TokKind.RBrace, "expected '}' closing enum")
@@ -1438,7 +1573,7 @@ fn prescan_program() {
                 skip_balanced_braces()
                 continue
             }
-            let sid = struct_find(nh)
+            let sid = struct_find_mod(mh, nh)
             parse_struct_body(sid, is_u)
             continue
         }
@@ -1526,6 +1661,7 @@ fn prescan_program() {
                     tok_adv()
                     break
                 }
+                if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
                 var ptid: i64 = TID_I64
                 if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Colon {
                     tok_adv(); tok_adv()
@@ -1545,7 +1681,7 @@ fn prescan_program() {
                 tok_adv()
                 rtid = parse_type()
             }
-            let ei = extern_fn_add(nh, sym_name, lib_name, rtid, g_attr.abi)
+            let ei = extern_fn_add_mod(mh, nh, sym_name, lib_name, rtid, g_attr.abi)
             g_ext_fns[ei].mod_hash = mh
             g_ext_fns[ei].param_start = pstart
             g_ext_fns[ei].param_cnt = pcnt
@@ -1576,6 +1712,7 @@ fn prescan_program() {
             var pcnt: i64 = 0
             while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
                 if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' in fn params") }
+                if g_fn_param_cnt >= MAX_FN_PARAMS { tok_die("function parameter table overflow") }
                 let pt = cur_tok()
                 let ph = fnv1a(pt.ptr, pt.len)
                 tok_adv()
@@ -1609,6 +1746,7 @@ fn prescan_program() {
             g_funcs[fi].is_cold = g_attr.is_cold
             g_funcs[fi].alloc_role = g_attr.alloc_role
             g_funcs[fi].alloc_arg = g_attr.alloc_arg
+            g_funcs[fi].is_exported = g_attr.is_exported
             g_funcs[fi].defined = 1
             if nt.file != null && cstr_eq(nt.file, "<ficsh_rt>") {
                 g_funcs[fi].is_runtime_fn = 1
