@@ -16,11 +16,18 @@ extern "libc.so.6" fn malloc(sz: usize) -> *u8
 @abi("c")
 extern "libc.so.6" fn free(p: *u8)
 
+@alloc
+@abi("c")
+extern "libc.so.6" fn realpath(path: *const u8, resolved: *u8) -> *u8
+
 @abi("c")
 extern "libm.so.6" fn sin(x: f64) -> f64
 
 @abi("c")
 extern "libm.so.6" fn cos(x: f64) -> f64
+
+@abi("c")
+extern "libm.so.6" fn pow(x: f64, y: f64) -> f64
 
 fn main() -> i64 {
     puts("Dynamic ELF64 FFI: hello directly from libc.so.6::puts (zero ld)!")
@@ -46,6 +53,26 @@ fn main() -> i64 {
     if sum < 0.999999 || sum > 1.000001 {
         puts("FAIL: sin^2 + cos^2 != 1.0")
         return 2
+    }
+
+    let p = pow(2.0, 10.0)
+    if p < 1023.999 || p > 1024.001 {
+        puts("FAIL: pow(2, 10) != 1024")
+        return 3
+    }
+
+    // Verify dual-versioned libc realpath@@GLIBC_2.3 (allows NULL resolved_path;
+    // legacy realpath@GLIBC_2.2.5 returns NULL/EINVAL when resolved_path == NULL).
+    let rp = realpath("/", null as *u8)
+    if rp == null {
+        puts("FAIL: realpath(\"/\", NULL) failed (missing .gnu.version_r?)")
+        return 4
+    }
+    let rp_ok = rp[0] == ('/' as u8) && rp[1] == (0 as u8)
+    free(rp)
+    if !rp_ok {
+        puts("FAIL: realpath(\"/\", NULL) returned unexpected path")
+        return 4
     }
 
     puts("ok: dynamic ELF64 FFI tests (libc.so.6 + libm.so.6) passed")

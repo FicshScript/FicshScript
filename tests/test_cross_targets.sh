@@ -69,6 +69,56 @@ if [ -n "$READELF" ]; then
     $READELF -lW "$OUT/libdemo_oz.so" | grep -q 'GNU_STACK.*RW'
     $READELF -SW "$OUT/libdemo_oz.so" | grep -q '\.dynsym'
     $READELF -dW "$OUT/libdemo_oz.so" | grep -q 'libficsh_demo.so.1'
+    # Verify GNU symbol versioning on glibc hosts (auto @@ default + explicit @VER override)
+    if $READELF -SW "$OUT/libdemo_o2.so" | grep -q '\.gnu\.version_r'; then
+        $READELF -SW "$OUT/libdemo_o2.so" | grep -q '\.gnu\.version '
+        $READELF -dW "$OUT/libdemo_o2.so" | grep -q 'VERNEED'
+        $READELF -dW "$OUT/libdemo_o2.so" | grep -q 'VERSYM'
+        $READELF -V "$OUT/libdemo_o2.so" | grep -q 'GLIBC_'
+    fi
+fi
+
+# Verify explicit @link_name("sym@@VER") and automatic @@ default resolution for versioned .so symbols
+cat > "$OUT/ver_explicit.fs" << 'EOF'
+@abi("c")
+@link_name("puts@@GLIBC_2.2.5")
+extern "libc.so.6" fn c_puts(s: *const u8) -> i32
+fn main() -> i64 {
+    c_puts("ok: explicit @link_name symbol version")
+    return 0
+}
+EOF
+./build/ficshc "$OUT/ver_explicit.fs" -O2 -o "$OUT/ver_explicit"
+if [ -n "$READELF" ]; then
+    $READELF -SW "$OUT/ver_explicit" | grep -q '\.gnu\.version_r'
+    $READELF -V "$OUT/ver_explicit" | grep -q 'GLIBC_2\.2\.5'
+fi
+if [ -f /lib64/ld-linux-x86-64.so.2 ] || [ -f /lib/x86_64-linux-gnu/libc.so.6 ] || [ -f /usr/lib/libc.so.6 ]; then
+    "$OUT/ver_explicit" >/dev/null
+fi
+if [ -f /usr/lib/libasound.so.2 ] || [ -f /usr/lib/x86_64-linux-gnu/libasound.so.2 ] || [ -f /usr/lib64/libasound.so.2 ]; then
+    cat > "$OUT/ver_alsa.fs" << 'EOF'
+@abi("c")
+extern "libasound.so.2" fn snd_pcm_hw_params_set_rate_near(pcm: *void, params: *void, val: *u32, dir: *i32) -> i32
+@abi("c")
+extern "libasound.so.2" fn snd_asoundlib_version() -> *const u8
+fn main() -> i64 {
+    let v = snd_asoundlib_version()
+    if v == null || v[0] == (0 as u8) { return 1 }
+    if false {
+        var r: u32 = 48000 as u32
+        var d: i32 = 0 as i32
+        snd_pcm_hw_params_set_rate_near(null, null, &r, &d)
+    }
+    return 0
+}
+EOF
+    ./build/ficshc "$OUT/ver_alsa.fs" -O2 -o "$OUT/ver_alsa"
+    if [ -n "$READELF" ]; then
+        $READELF -V "$OUT/ver_alsa" | grep -q 'ALSA_0\.9\.0rc4'
+        $READELF --dyn-syms -W "$OUT/ver_alsa" | grep -q 'snd_pcm_hw_params_set_rate_near@ALSA_0\.9\.0rc4'
+    fi
+    "$OUT/ver_alsa"
 fi
 
 if command -v gcc >/dev/null 2>&1; then

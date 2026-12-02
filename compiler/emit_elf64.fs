@@ -157,6 +157,13 @@ struct ElfSecLayout {
     hash_off: i64,
     hash_vaddr: i64,
     hash_sz: i64,
+    versym_off: i64,
+    versym_vaddr: i64,
+    versym_sz: i64,
+    verneed_off: i64,
+    verneed_vaddr: i64,
+    verneed_sz: i64,
+    verneed_cnt: i64,
     rela_off: i64,
     rela_vaddr: i64,
     rela_sz: i64,
@@ -166,6 +173,314 @@ struct ElfSecLayout {
     got_off: i64,
     got_vaddr: i64,
     got_sz: i64,
+}
+
+struct ElfVernauxRec {
+    lib_idx: i64,
+    ver_name: *u8,
+    dynstr_off: i64,
+    hash: i64,
+    ver_ndx: i64,
+}
+
+fn elf_read_u16(p: *u8, off: i64) -> i64 {
+    return (p[off] as i64) | ((p[off + 1] as i64) << 8)
+}
+
+fn elf_read_u32(p: *u8, off: i64) -> i64 {
+    return (p[off] as i64) |
+           ((p[off + 1] as i64) << 8) |
+           ((p[off + 2] as i64) << 16) |
+           ((p[off + 3] as i64) << 24)
+}
+
+fn elf_read_u64(p: *u8, off: i64) -> i64 {
+    let lo = elf_read_u32(p, off)
+    let hi = elf_read_u32(p, off + 4)
+    return lo | (hi << 32)
+}
+
+fn elf_cstr_has_slash(s: *u8) -> bool {
+    var i: i64 = 0
+    while s[i] != 0 {
+        if s[i] == ('/' as u8) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn elf_join_path(dir: *u8, name: *u8) -> *u8 {
+    let dlen = cstr_len(dir)
+    let nlen = cstr_len(name)
+    let out = arena_alloc(dlen + nlen + 1)
+    mem_copy(out, dir, dlen)
+    mem_copy(out + dlen, name, nlen)
+    out[dlen + nlen] = 0 as u8
+    return out
+}
+
+// Open and read a candidate ELF64 shared object matching expected_machine.
+// Validates the 64-byte header before allocating so 32-bit libs and ld scripts are skipped cheaply.
+fn elf_read_so_file(path: *u8, expected_machine: i64, out_len: *i64) -> *u8 {
+    let fd = sys_open(path, O_RDONLY, 0)
+    if fd < 0 { return null as *u8 }
+
+    var ehdr: [64]u8
+    var got: i64 = 0
+    while got < 64 {
+        let n = sys_read(fd, &ehdr[got], 64 - got)
+        if n <= 0 { break }
+        got += n
+    }
+    if got < 64 {
+        sys_close(fd)
+        return null as *u8
+    }
+    if ehdr[0] != (0x7F as u8) || ehdr[1] != ('E' as u8) ||
+       ehdr[2] != ('L' as u8) || ehdr[3] != ('F' as u8) ||
+       ehdr[4] != (2 as u8) || ehdr[5] != (1 as u8) {
+        sys_close(fd)
+        return null as *u8
+    }
+    if elf_read_u16(&ehdr[0], 18) != expected_machine {
+        sys_close(fd)
+        return null as *u8
+    }
+    let shoff = elf_read_u64(&ehdr[0], 40)
+    let shent = elf_read_u16(&ehdr[0], 58)
+    let shnum = elf_read_u16(&ehdr[0], 60)
+    if shoff <= 0 || shent < 64 || shnum <= 0 || shnum >= 65280 {
+        sys_close(fd)
+        return null as *u8
+    }
+    let sh_end = shoff + shnum * shent
+    if sh_end < 64 || sh_end > 134217728 {
+        sys_close(fd)
+        return null as *u8
+    }
+
+    let buf = sys_mmap(sh_end + 4096)
+    mem_copy(buf, &ehdr[0], 64)
+    var total: i64 = 64
+    while total < sh_end {
+        var want = sh_end - total
+        if want > 65536 { want = 65536 }
+        let n = sys_read(fd, buf + total, want)
+        if n <= 0 { break }
+        total += n
+    }
+    sys_close(fd)
+    if total < sh_end {
+        return null as *u8
+    }
+    out_len[0] = total
+    return buf
+}
+
+// Search glibc /etc/ld.so.cache (new format "glibc-ld.so.cache1.1") for lib_name.
+fn elf_find_so_in_ldcache(cache: *u8, cache_len: i64, lib_name: *u8, expected_machine: i64, out_len: *i64) -> *u8 {
+    if cache == null || cache_len < 48 { return null as *u8 }
+    var base: i64 = -1
+    if str_eq(cache, 20, "glibc-ld.so.cache1.1", 20) {
+        base = 0
+    } else if str_eq(cache, 11, "ld.so-1.7.0", 11) {
+        let old_nlibs = elf_read_u32(cache, 12)
+        let cand = align_up(16 + old_nlibs * 12, 8)
+        if cand + 48 <= cache_len && str_eq(cache + cand, 20, "glibc-ld.so.cache1.1", 20) {
+            base = cand
+        }
+    }
+    if base < 0 { return null as *u8 }
+
+    let nlibs = elf_read_u32(cache, base + 20)
+    let ent_off = base + 48
+    if nlibs <= 0 || ent_off + nlibs * 24 > cache_len { return null as *u8 }
+
+    let c0 = lib_name[0]
+    var i: i64 = 0
+    while i < nlibs {
+        let eo = ent_off + i * 24
+        let key_off = elf_read_u32(cache, eo + 4)
+        let val_off = elf_read_u32(cache, eo + 8)
+        if base + key_off < cache_len && base + val_off < cache_len {
+            let ks = cache + base + key_off
+            if ks[0] == c0 && cstr_eq(ks, lib_name) {
+                let so = elf_read_so_file(cache + base + val_off, expected_machine, out_len)
+                if so != null { return so }
+            }
+        }
+        i += 1
+    }
+    return null as *u8
+}
+
+// Locate a host Linux shared library for symbol version inspection.
+fn elf_open_host_so(lib_name: *u8, expected_machine: i64, cache: *u8, cache_len: i64, out_len: *i64) -> *u8 {
+    if elf_cstr_has_slash(lib_name) {
+        return elf_read_so_file(lib_name, expected_machine, out_len)
+    }
+    let from_cache = elf_find_so_in_ldcache(cache, cache_len, lib_name, expected_machine, out_len)
+    if from_cache != null { return from_cache }
+
+    var dirs: [8]*u8
+    var dcnt: i64 = 0
+    if expected_machine == 0xB7 {
+        dirs[0] = "/lib/aarch64-linux-gnu/"
+        dirs[1] = "/usr/lib/aarch64-linux-gnu/"
+        dirs[2] = "/usr/lib64/"
+        dirs[3] = "/lib64/"
+        dirs[4] = "/usr/lib/"
+        dirs[5] = "/lib/"
+        dirs[6] = "/usr/local/lib/"
+        dcnt = 7
+    } else {
+        dirs[0] = "/lib/x86_64-linux-gnu/"
+        dirs[1] = "/usr/lib/x86_64-linux-gnu/"
+        dirs[2] = "/usr/lib64/"
+        dirs[3] = "/lib64/"
+        dirs[4] = "/usr/lib/"
+        dirs[5] = "/lib/"
+        dirs[6] = "/usr/local/lib/"
+        dirs[7] = "/usr/local/lib64/"
+        dcnt = 8
+    }
+    var d: i64 = 0
+    while d < dcnt {
+        let p = elf_join_path(dirs[d], lib_name)
+        let so = elf_read_so_file(p, expected_machine, out_len)
+        if so != null { return so }
+        d += 1
+    }
+    return null as *u8
+}
+
+// Resolve default (@@) symbol versions for unresolved imports belonging to lib_idx.
+fn elf_resolve_so_versions(so: *u8, so_len: i64, lib_idx: i64, base_syms: **u8, sym_vers: **u8) {
+    let shoff = elf_read_u64(so, 40)
+    let shent = elf_read_u16(so, 58)
+    let shnum = elf_read_u16(so, 60)
+
+    var dynsym_off: i64 = 0
+    var dynsym_sz: i64 = 0
+    var dynsym_ent: i64 = 0
+    var dynsym_link: i64 = -1
+    var versym_off: i64 = 0
+    var versym_sz: i64 = 0
+    var verdef_off: i64 = 0
+    var verdef_sz: i64 = 0
+
+    var si: i64 = 0
+    while si < shnum {
+        let sho = shoff + si * shent
+        let stype = elf_read_u32(so, sho + 4)
+        if stype == 11 { // SHT_DYNSYM
+            dynsym_off  = elf_read_u64(so, sho + 24)
+            dynsym_sz   = elf_read_u64(so, sho + 32)
+            dynsym_link = elf_read_u32(so, sho + 40)
+            dynsym_ent  = elf_read_u64(so, sho + 56)
+        } else if stype == 0x6FFFFFFF { // SHT_GNU_versym
+            versym_off = elf_read_u64(so, sho + 24)
+            versym_sz  = elf_read_u64(so, sho + 32)
+        } else if stype == 0x6FFFFFFD { // SHT_GNU_verdef
+            verdef_off = elf_read_u64(so, sho + 24)
+            verdef_sz  = elf_read_u64(so, sho + 32)
+        }
+        si += 1
+    }
+
+    if dynsym_sz <= 0 || dynsym_ent != 24 || versym_sz <= 0 || verdef_sz <= 0 { return }
+    if dynsym_link <= 0 || dynsym_link >= shnum { return }
+
+    let str_sho = shoff + dynsym_link * shent
+    if elf_read_u32(so, str_sho + 4) != 3 { return } // SHT_STRTAB
+    let dynstr_off = elf_read_u64(so, str_sho + 24)
+    let dynstr_sz  = elf_read_u64(so, str_sho + 32)
+    if dynstr_sz <= 0 { return }
+
+    if dynsym_off < 0 || dynsym_off + dynsym_sz > so_len { return }
+    if dynstr_off < 0 || dynstr_off + dynstr_sz > so_len { return }
+    if versym_off < 0 || versym_off + versym_sz > so_len { return }
+    if verdef_off < 0 || verdef_off + verdef_sz > so_len { return }
+    if so[dynstr_off + dynstr_sz - 1] != (0 as u8) { return }
+
+    let sym_cnt = dynsym_sz / 24
+    if versym_sz < sym_cnt * 2 { return }
+
+    // Map verdef index -> version name C-string in so's .dynstr
+    let max_vd: i64 = 4096
+    var vd_names = arena_alloc(max_vd * sizeof(*u8)) as **u8
+    mem_zero(vd_names as *u8, max_vd * sizeof(*u8))
+    var vdo = verdef_off
+    let vd_end = verdef_off + verdef_sz
+    var vsteps: i64 = 0
+    while vdo + 20 <= vd_end && vsteps < 4096 {
+        let vd_ver  = elf_read_u16(so, vdo)
+        let vd_flg  = elf_read_u16(so, vdo + 2)
+        let vd_ndx  = elf_read_u16(so, vdo + 4)
+        let vd_cnt  = elf_read_u16(so, vdo + 6)
+        let vd_aux  = elf_read_u32(so, vdo + 12)
+        let vd_next = elf_read_u32(so, vdo + 16)
+        if vd_ver == 1 && (vd_flg & 1) == 0 && vd_ndx >= 2 && vd_ndx < max_vd && vd_cnt >= 1 {
+            let aux_off = vdo + vd_aux
+            if aux_off + 8 <= vd_end {
+                let vda_name = elf_read_u32(so, aux_off)
+                if vda_name > 0 && vda_name < dynstr_sz {
+                    vd_names[vd_ndx] = so + dynstr_off + vda_name
+                }
+            }
+        }
+        if vd_next == 0 { break }
+        vdo += vd_next
+        vsteps += 1
+    }
+
+    var need_ei = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    var need_cnt: i64 = 0
+    var ei: i64 = 0
+    while ei < g_ext_fn_cnt {
+        if g_ext_fns[ei].lib_idx == lib_idx && sym_vers[ei] == null {
+            need_ei[need_cnt] = ei
+            need_cnt += 1
+        }
+        ei += 1
+    }
+    if need_cnt == 0 { return }
+
+    var remain = need_cnt
+    si = 1
+    while si < sym_cnt && remain > 0 {
+        let eo = dynsym_off + si * 24
+        let st_shndx = elf_read_u16(so, eo + 6)
+        if st_shndx != 0 {
+            let st_info = so[eo + 4] as i64
+            let bind = st_info >> 4
+            let stype = st_info & 15
+            if (bind == 1 || bind == 2 || bind == 10) && stype != 3 && stype != 4 {
+                let vs = elf_read_u16(so, versym_off + si * 2)
+                if (vs & 0x8000) == 0 {
+                    let vndx = vs & 0x7FFF
+                    if vndx >= 2 && vndx < max_vd && vd_names[vndx] != null {
+                        let st_name = elf_read_u32(so, eo)
+                        if st_name > 0 && st_name < dynstr_sz {
+                            let sname = so + dynstr_off + st_name
+                            let c0 = sname[0]
+                            var k: i64 = 0
+                            while k < need_cnt {
+                                let idx = need_ei[k]
+                                if sym_vers[idx] == null && base_syms[idx][0] == c0 && cstr_eq(base_syms[idx], sname) {
+                                    let vn = vd_names[vndx]
+                                    sym_vers[idx] = str_dup_cstr(vn, cstr_len(vn))
+                                    remain -= 1
+                                }
+                                k += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        si += 1
+    }
 }
 
 fn elf_write_shdr_a(out: *Buf, name: i64, stype: i64, flags: i64, addr: i64, off: i64) {
@@ -267,6 +582,8 @@ fn elf_append_sections(out: *Buf, lay: *ElfSecLayout) {
     var sh_dynstr: i64 = 0
     var sh_dynsym: i64 = 0
     var sh_hash: i64 = 0
+    var sh_versym: i64 = 0
+    var sh_verneed: i64 = 0
     var sh_dynamic: i64 = 0
     var sh_rela: i64 = 0
     var sh_got: i64 = 0
@@ -275,6 +592,8 @@ fn elf_append_sections(out: *Buf, lay: *ElfSecLayout) {
         sh_dynstr  = shstr.len; buf_cstr(&shstr, ".dynstr")
         sh_dynsym  = shstr.len; buf_cstr(&shstr, ".dynsym")
         sh_hash    = shstr.len; buf_cstr(&shstr, ".hash")
+        if lay.versym_sz > 0  { sh_versym  = shstr.len; buf_cstr(&shstr, ".gnu.version") }
+        if lay.verneed_sz > 0 { sh_verneed = shstr.len; buf_cstr(&shstr, ".gnu.version_r") }
         sh_dynamic = shstr.len; buf_cstr(&shstr, ".dynamic")
         if lay.rela_sz > 0   { sh_rela   = shstr.len; buf_cstr(&shstr, ".rela.dyn") }
         if lay.got_sz > 0    { sh_got    = shstr.len; buf_cstr(&shstr, ".got") }
@@ -333,7 +652,17 @@ fn elf_append_sections(out: *Buf, lay: *ElfSecLayout) {
         // 7: .hash (SHT_HASH = 5, SHF_ALLOC = 2, sh_link = .dynsym)
         elf_write_shdr_a(out, sh_hash,    5, 2, lay.hash_vaddr, lay.hash_off)
         elf_write_shdr_b(out, lay.hash_sz, dynsym_idx, 0, 4, 4); shnum += 1
-        // 8: .dynamic (SHT_DYNAMIC = 6, SHF_WRITE | SHF_ALLOC = 3, sh_link = .dynstr)
+        if lay.versym_sz > 0 {
+            // .gnu.version (SHT_GNU_versym = 0x6FFFFFFF, SHF_ALLOC = 2, sh_link = .dynsym)
+            elf_write_shdr_a(out, sh_versym, 0x6FFFFFFF, 2, lay.versym_vaddr, lay.versym_off)
+            elf_write_shdr_b(out, lay.versym_sz, dynsym_idx, 0, 2, 2); shnum += 1
+        }
+        if lay.verneed_sz > 0 {
+            // .gnu.version_r (SHT_GNU_verneed = 0x6FFFFFFE, SHF_ALLOC = 2, sh_link = .dynstr, sh_info = verneed_cnt)
+            elf_write_shdr_a(out, sh_verneed, 0x6FFFFFFE, 2, lay.verneed_vaddr, lay.verneed_off)
+            elf_write_shdr_b(out, lay.verneed_sz, dynstr_idx, lay.verneed_cnt, 8, 0); shnum += 1
+        }
+        // .dynamic (SHT_DYNAMIC = 6, SHF_WRITE | SHF_ALLOC = 3, sh_link = .dynstr)
         elf_write_shdr_a(out, sh_dynamic, 6, 3, lay.dyn_vaddr, lay.dyn_off)
         elf_write_shdr_b(out, lay.dyn_sz, dynstr_idx, 0, 8, 16); shnum += 1
 
@@ -508,6 +837,63 @@ fn emit_elf64_dynamic(out_path: *u8) {
         fi += 1
     }
 
+    // Split explicit sym@VER / sym@@VER overrides and resolve @@ defaults from host Linux .so files
+    var base_syms = arena_alloc((g_ext_fn_cnt + 1) * sizeof(*u8)) as **u8
+    var sym_vers  = arena_alloc((g_ext_fn_cnt + 1) * sizeof(*u8)) as **u8
+    var ei: i64 = 0
+    while ei < g_ext_fn_cnt {
+        let raw = g_ext_fns[ei].sym_name
+        var at_pos: i64 = -1
+        var k: i64 = 0
+        while raw[k] != 0 {
+            if raw[k] == ('@' as u8) {
+                at_pos = k
+                break
+            }
+            k += 1
+        }
+        if at_pos > 0 {
+            base_syms[ei] = str_dup_cstr(raw, at_pos)
+            var vp = at_pos + 1
+            if raw[vp] == ('@' as u8) { vp += 1 }
+            let vlen = cstr_len(raw + vp)
+            if vlen > 0 {
+                sym_vers[ei] = str_dup_cstr(raw + vp, vlen)
+            } else {
+                sym_vers[ei] = null as *u8
+            }
+        } else {
+            base_syms[ei] = raw
+            sym_vers[ei] = null as *u8
+        }
+        ei += 1
+    }
+
+    if g_target_os == OS_LINUX && g_ext_fn_cnt > 0 && host_default_os() == OS_LINUX && g_target_arch == host_arch() {
+        var ld_cache_len: i64 = 0
+        let ld_cache = read_file_into("/etc/ld.so.cache", &ld_cache_len)
+        var li_v: i64 = 0
+        while li_v < g_ext_lib_cnt {
+            var has_unres = false
+            var check_ei: i64 = 0
+            while check_ei < g_ext_fn_cnt {
+                if g_ext_fns[check_ei].lib_idx == li_v && sym_vers[check_ei] == null {
+                    has_unres = true
+                    break
+                }
+                check_ei += 1
+            }
+            if has_unres {
+                var so_len: i64 = 0
+                let so = elf_open_host_so(g_ext_libs[li_v].name, e_machine, ld_cache, ld_cache_len, &so_len)
+                if so != null {
+                    elf_resolve_so_versions(so, so_len, li_v, base_syms, sym_vers)
+                }
+            }
+            li_v += 1
+        }
+    }
+
     // Build .dynstr
     var dynstr: Buf
     buf_init(&dynstr, 65536)
@@ -531,10 +917,10 @@ fn emit_elf64_dynamic(out_path: *u8) {
     }
 
     var fn_name_offs: *i64 = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
-    var ei: i64 = 0
+    ei = 0
     while ei < g_ext_fn_cnt {
         fn_name_offs[ei] = dynstr.len
-        buf_cstr(&dynstr, g_ext_fns[ei].sym_name)
+        buf_cstr(&dynstr, base_syms[ei])
         ei += 1
     }
 
@@ -547,6 +933,60 @@ fn emit_elf64_dynamic(out_path: *u8) {
         buf_u8(&dynstr, 0)
         xi += 1
     }
+
+    // Group needed symbol versions by library and append version strings to .dynstr
+    var sym_ver_ndx = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        sym_ver_ndx[ei] = 1 // VER_NDX_GLOBAL (unversioned)
+        ei += 1
+    }
+    var vaux = arena_alloc((g_ext_fn_cnt + 1) * sizeof(ElfVernauxRec)) as *ElfVernauxRec
+    var lib_vstart = arena_alloc((g_ext_lib_cnt + 1) * sizeof(i64)) as *i64
+    var lib_vcnt   = arena_alloc((g_ext_lib_cnt + 1) * sizeof(i64)) as *i64
+    var vaux_cnt: i64 = 0
+    var next_ver_ndx: i64 = 2
+    var verneed_cnt: i64 = 0
+    li = 0
+    while li < g_ext_lib_cnt {
+        lib_vstart[li] = vaux_cnt
+        var cnt: i64 = 0
+        ei = 0
+        while ei < g_ext_fn_cnt {
+            if g_ext_fns[ei].lib_idx == li && sym_vers[ei] != null {
+                let vn = sym_vers[ei]
+                var found_ndx: i64 = 0
+                var vi = lib_vstart[li]
+                while vi < vaux_cnt {
+                    if cstr_eq(vaux[vi].ver_name, vn) {
+                        found_ndx = vaux[vi].ver_ndx
+                        break
+                    }
+                    vi += 1
+                }
+                if found_ndx != 0 {
+                    sym_ver_ndx[ei] = found_ndx
+                } else {
+                    let vn_off = dynstr.len
+                    buf_cstr(&dynstr, vn)
+                    vaux[vaux_cnt].lib_idx = li
+                    vaux[vaux_cnt].ver_name = vn
+                    vaux[vaux_cnt].dynstr_off = vn_off
+                    vaux[vaux_cnt].hash = elf_sysv_hash(vn, cstr_len(vn))
+                    vaux[vaux_cnt].ver_ndx = next_ver_ndx
+                    sym_ver_ndx[ei] = next_ver_ndx
+                    next_ver_ndx += 1
+                    vaux_cnt += 1
+                    cnt += 1
+                }
+            }
+            ei += 1
+        }
+        lib_vcnt[li] = cnt
+        if cnt > 0 { verneed_cnt += 1 }
+        li += 1
+    }
+    let has_versym = verneed_cnt > 0
 
     var phnum: i64 = 6 // PT_PHDR, PT_INTERP, PT_LOAD RX, PT_LOAD RW, PT_DYNAMIC, PT_GNU_STACK
     if is_shared {
@@ -581,8 +1021,22 @@ fn emit_elf64_dynamic(out_path: *u8) {
     let hash_off = align_up(dynsym_off + dynsym_sz, 4)
     let hash_sz  = (2 + nbucket + dynsym_cnt) * 4
 
+    // Optional .gnu.version + .gnu.version_r for versioned symbol imports
+    var versym_off: i64 = 0
+    var versym_sz: i64 = 0
+    var verneed_off: i64 = 0
+    var verneed_sz: i64 = 0
+    var after_ver = hash_off + hash_sz
+    if has_versym {
+        versym_off  = align_up(hash_off + hash_sz, 2)
+        versym_sz   = dynsym_cnt * 2
+        verneed_off = align_up(versym_off + versym_sz, 8)
+        verneed_sz  = (verneed_cnt + vaux_cnt) * 16
+        after_ver   = verneed_off + verneed_sz
+    }
+
     // .rela.dyn: g_ext_fn_cnt entries * 24 bytes (GLOB_DAT)
-    let rela_off = align_up(hash_off + hash_sz, 8)
+    let rela_off = align_up(after_ver, 8)
     let rela_sz  = g_ext_fn_cnt * 24
 
     var text_align: i64 = 16
@@ -599,10 +1053,11 @@ fn emit_elf64_dynamic(out_path: *u8) {
     }
 
     // Exact .dynamic entry count:
-    //   g_ext_lib_cnt DT_NEEDED + [1 DT_SONAME] + 5 core tags + [3 RELA tags] + 3 flags + 1 DT_NULL
+    //   g_ext_lib_cnt DT_NEEDED + [1 DT_SONAME] + 5 core tags + [3 RELA tags] + [3 VER tags] + 3 flags + 1 DT_NULL
     var dyn_cnt: i64 = g_ext_lib_cnt + 5 + 3 + 1
     if is_shared        { dyn_cnt += 1 }
     if g_ext_fn_cnt > 0 { dyn_cnt += 3 }
+    if has_versym       { dyn_cnt += 3 }
     let dyn_sz     = dyn_cnt * 16
     let dyn_off_rw: i64 = 0
 
@@ -721,6 +1176,57 @@ fn emit_elf64_dynamic(out_path: *u8) {
         ci += 1
     }
 
+    if has_versym {
+        // .gnu.version (SHT_GNU_versym): 1 u16 entry per .dynsym symbol
+        buf_zeros(&out, versym_off - out.len)
+        buf_u16(&out, 0) // index 0: STN_UNDEF -> VER_NDX_LOCAL
+        ei = 0
+        while ei < g_ext_fn_cnt {
+            buf_u16(&out, sym_ver_ndx[ei])
+            ei += 1
+        }
+        xi = 0
+        while xi < exp_cnt {
+            buf_u16(&out, 1) // @export symbols -> VER_NDX_GLOBAL
+            xi += 1
+        }
+
+        // .gnu.version_r (SHT_GNU_verneed): Elf64_Verneed + Elf64_Vernaux per library
+        buf_zeros(&out, verneed_off - out.len)
+        var vn_emitted: i64 = 0
+        li = 0
+        while li < g_ext_lib_cnt {
+            let vc = lib_vcnt[li]
+            if vc > 0 {
+                vn_emitted += 1
+                var vn_next: i64 = 0
+                if vn_emitted < verneed_cnt {
+                    vn_next = (1 + vc) * 16
+                }
+                buf_u16(&out, 1)                         // vn_version = VER_NEED_CURRENT
+                buf_u16(&out, vc)                        // vn_cnt
+                buf_u32(&out, g_ext_libs[li].dynstr_off) // vn_file
+                buf_u32(&out, 16)                        // vn_aux
+                buf_u32(&out, vn_next)                   // vn_next
+
+                let vstart = lib_vstart[li]
+                var vi: i64 = 0
+                while vi < vc {
+                    let va = &vaux[vstart + vi]
+                    var vna_next: i64 = 0
+                    if vi + 1 < vc { vna_next = 16 }
+                    buf_u32(&out, va.hash)       // vna_hash
+                    buf_u16(&out, 0)             // vna_flags
+                    buf_u16(&out, va.ver_ndx)    // vna_other
+                    buf_u32(&out, va.dynstr_off) // vna_name
+                    buf_u32(&out, vna_next)      // vna_next
+                    vi += 1
+                }
+            }
+            li += 1
+        }
+    }
+
     // .rela.dyn (R_X86_64_GLOB_DAT / R_AARCH64_GLOB_DAT)
     buf_zeros(&out, rela_off - out.len)
     ei = 0
@@ -760,6 +1266,11 @@ fn emit_elf64_dynamic(out_path: *u8) {
         buf_u64(&out, 7); buf_u64(&out, vaddr_base + rela_off) // DT_RELA
         buf_u64(&out, 8); buf_u64(&out, rela_sz)               // DT_RELASZ
         buf_u64(&out, 9); buf_u64(&out, 24)                    // DT_RELAENT
+    }
+    if has_versym {
+        buf_u64(&out, 0x6FFFFFF0); buf_u64(&out, vaddr_base + versym_off)  // DT_VERSYM
+        buf_u64(&out, 0x6FFFFFFE); buf_u64(&out, vaddr_base + verneed_off) // DT_VERNEED
+        buf_u64(&out, 0x6FFFFFFF); buf_u64(&out, verneed_cnt)              // DT_VERNEEDNUM
     }
     var flags1: i64 = 1 // DF_1_NOW
     if is_pie && !is_shared {
@@ -805,6 +1316,15 @@ fn emit_elf64_dynamic(out_path: *u8) {
     lay.hash_off     = hash_off
     lay.hash_vaddr   = vaddr_base + hash_off
     lay.hash_sz      = hash_sz
+    if has_versym {
+        lay.versym_off    = versym_off
+        lay.versym_vaddr  = vaddr_base + versym_off
+        lay.versym_sz     = versym_sz
+        lay.verneed_off   = verneed_off
+        lay.verneed_vaddr = vaddr_base + verneed_off
+        lay.verneed_sz    = verneed_sz
+        lay.verneed_cnt   = verneed_cnt
+    }
     lay.rela_off     = rela_off
     lay.rela_vaddr   = vaddr_base + rela_off
     lay.rela_sz      = rela_sz
