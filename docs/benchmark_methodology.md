@@ -14,7 +14,7 @@ Every benchmark run executed via [benchmarks/run_mt_benchmarks.sh](../benchmarks
 **Reference Testbed Used Below:**
 - **CPU**: AMD Ryzen 7 7700X (8 physical cores / 16 logical CPUs, `performance` governor, boost up to 5.57 GHz single-core / ~5.2 GHz all-core)
 - **OS / Kernel**: Linux 7.3.6-3-cachyos x86_64
-- **Toolchain**: Self-hosted `ficshc 26.1.0.0` (final hex-zero bootstrapped release; `stage2 == stage3` SHA-256 verified)
+- **Toolchain**: Self-hosted `ficshc 26.1.0.1` (compiled from `v26.1.0.0`; `stage2 == stage3` SHA-256 verified)
 
 ---
 

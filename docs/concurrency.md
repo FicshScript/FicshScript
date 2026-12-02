@@ -1,4 +1,4 @@
-# FicshScript 26.1.0.0 Concurrency & Multithreading Specification
+# FicshScript 26.1.0.1 Concurrency & Multithreading Specification
 
 FicshScript provides **explicit, native, C-like multithreading** with zero mandatory scheduler, zero garbage collector, zero borrow checker, and zero hidden background worker threads. Programmers retain full control over thread lifetimes, raw pointers, synchronization, and memory layout; the compiler provides architecture-independent atomic IR, strict memory-ordering rules, and thread-safe runtime tooling.
 

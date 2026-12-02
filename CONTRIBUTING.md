@@ -34,7 +34,7 @@ You must also confirm the CLA checkboxes in the pull request template (`.github/
 
 Every pull request targeting `main` must preserve FicshScript's core engineering invariants:
 
-1. **Zero External Toolchain Dependencies & Previous-Release Self-Hosting**: Zero external C/C++/Rust/LLVM/Python compilers, assemblers, or linkers anywhere in the compiler build. Release **`26.1.0.0`** is the final release forged via the from-scratch hex-zero bootstrap chain (`./bootstrap.sh`); all future versions (`> 26.1.0.0`) build from the previous versioned `ficshc` release via `./build.sh`.
+1. **Zero External Toolchain Dependencies & Previous-Release Self-Hosting**: Zero external C/C++/Rust/LLVM/Python compilers, assemblers, or linkers anywhere in the compiler build. Release **`26.1.0.0`** (tag `v26.1.0.0`) is the final from-scratch hex-zero bootstrapped baseline; all subsequent releases (`26.1.0.1+`) build directly from the previous versioned `ficshc` release (`PREV_RELEASE`) via `./build.sh`.
 2. **Bit-for-Bit Self-Hosting Fixpoint**: `stage2` and `stage3` (`ficshc_s2` and `ficshc_s3`) must be SHA-256 identical in both `--memory=fast` and `--memory=off`.
 3. **Baseline ISA Purity**: `--cpu=baseline` (the default) and the compiler host binary must emit zero post-SSE3 instructions on x86-64 (no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA) and strict ARMv8.0-A (zero LSE, zero `x18`, Cortex-A53 errata 843419/835769 safe) on AArch64. Higher ISA tiers must be gated cleanly behind `--cpu=x86-64-v2`, `--cpu=x86-64-v3`, `--cpu=lse`/`apple-m1`, or `--cpu=native`.
 4. **Memory Verification Defaults**: Static CFG memory auditing and `--memory=fast` remain default-on even at `-O2`/`-O3`, orthogonal to `-O*` and `--cpu=*`, with `--memory=strict`, `--memory=provenance`, and `--memory=off` all passing.
@@ -49,9 +49,11 @@ Before submitting a pull request, run the full 11-step clean-room suite:
 ./tests/run_all.sh
 ```
 
-Or rebuild directly from a previous versioned compiler release:
+Or rebuild directly from the pinned previous versioned compiler release:
 
 ```bash
+./build.sh --fetch
+# Or with an explicit local binary:
 ./build.sh /path/to/ficshc-26.1.0.0
 ```
 

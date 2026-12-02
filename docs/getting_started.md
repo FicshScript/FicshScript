@@ -10,20 +10,21 @@ This guide walks you from building the compiler to writing real Linux and Window
 
 ### Option A: Prebuilt Release Binaries
 
-Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-26.1.0.0-<os>-<arch>.*`) and extract it. Bundles include `std/` right next to the compiler binary:
+Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-26.1.0.1-<os>-<arch>.*`) and extract it. Bundles include `std/` right next to the compiler binary:
 
 - **Linux / macOS:** `./ficshc hello.fs -o hello`
 - **Windows (PowerShell / cmd):** `.\ficshc.exe hello.fs -o hello.exe` *(defaults to `--target=x86_64-windows`; pass `--target=...` to cross-compile for Linux, macOS, or Android)*
 
 ### Option B: Build from Source
 
-Release **`26.1.0.0`** is the final release built via the from-scratch hex-zero bootstrap (`./bootstrap.sh`); all future versions (`> 26.1.0.0`) build from the previous versioned `ficshc` release via `./build.sh`:
+Starting with **`26.1.0.1`**, FicshScript compiles directly from the previous versioned `ficshc` release (pinned in `PREV_RELEASE`, verified by SHA-256) via `./build.sh`:
 
 ```bash
 git clone https://github.com/FicshScript/FicshScript.git
 cd FicshScript
-./build.sh /path/to/ficshc-26.1.0.0   # Standard previous-release self-host build
-# (Or ./bootstrap.sh to forge the final 26.1.0.0 hex-zero baseline from scratch)
+./build.sh --fetch                     # Downloads verified previous release & proves stage2 == stage3
+# Or pass an explicit local compiler: ./build.sh /path/to/ficshc-26.1.0.0
+# (To rebuild completely from raw 252-byte hex bytes, start at tag v26.1.0.0 via ./bootstrap.sh)
 ```
 
 This builds the self-hosted optimizing compiler at `./build/ficshc` (and proves `stage2 == stage3` bit-for-bit). To cross-compile the native Windows compiler (`build/win64_ci/ficshc.exe`) plus the full 25-binary Win64 suite from Linux, run `./tests/build_win64_suite.sh build/win64_ci`.

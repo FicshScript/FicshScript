@@ -13,7 +13,7 @@
   </a>
 </p>
 
-> **Release: FicshScript 26.1.0.0** — First release under the `YY.MAJOR.MINOR.PATCH` versioning schema (`26` = 2026, `1` = major, `0` = minor, `0` = patch), and the **final release built via the from-scratch hex-zero bootstrap chain** (`stage0 -> stage1 -> stage2 == stage3`). Future releases (`> 26.1.0.0`) are compiled directly from the previous versioned `ficshc` release via `./build.sh`.
+> **Release: FicshScript 26.1.0.1** — Official first self-compiled release under the `YY.MAJOR.MINOR.PATCH` versioning schema, compiled directly from the final hex-zero bootstrapped release [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) via `./build.sh` with a bit-for-bit `stage2 == stage3` SHA-256 fixpoint across Linux, Windows, and macOS Apple Silicon.
 
 A standalone, general-purpose, low-level native systems programming language with **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
 
@@ -27,7 +27,7 @@ FicshScript uses a 4-part calendar-anchored version schema **`YY.MAJOR.MINOR.PAT
 - **`MINOR`** — minor version / feature release
 - **`PATCH`** — fixes and small changes (e.g., `26.1.1.1`)
 
-**`26.1.0.0` is the final hex-zero bootstrapped release.** Every release after `26.1.0.0` compiles the new compiler from the previous versioned `ficshc` release via `./build.sh <prev_ficshc>`, retaining bit-for-bit `stage2 == stage3` self-hosting fixpoint verification without carrying forward `stage1/fs1` seed constraints.
+**`26.1.0.0` is the final from-scratch hex-zero bootstrapped release.** Every release starting with `26.1.0.1` compiles directly from the previous versioned `ficshc` release (pinned in `PREV_RELEASE`) via `./build.sh`, proving bit-for-bit `stage2 == stage3` self-hosting fixpoint without carrying forward `stage1/fs1` seed constraints. Anyone who wants to rebuild the entire chain from raw 252-byte hex bytes can check out tag `v26.1.0.0`, run `./bootstrap.sh`, and compile forward release-by-release using `./build.sh`.
 
 ## Quick Start
 
@@ -36,11 +36,11 @@ FicshScript uses a 4-part calendar-anchored version schema **`YY.MAJOR.MINOR.PAT
 **Building from source:**
 
 ```bash
-# 1a. Build from the previous versioned ficshc release (standard workflow for > 26.1.0.0)
-./build.sh /path/to/ficshc-26.1.0.0
+# 1a. Fetch the SHA-256-verified previous release (v26.1.0.0) and self-host stage2 == stage3
+./build.sh --fetch
 
-# 1b. Final from-scratch hex-zero bootstrap (release 26.1.0.0 baseline: hex0 -> stage2 == stage3)
-./bootstrap.sh
+# 1b. Or build using a local previous ficshc binary (including one bootstrapped from tag v26.1.0.0)
+./build.sh /path/to/ficshc-26.1.0.0
 
 # 2. Run the full 11-step clean-room regression & cross-target audit suite
 ./tests/run_all.sh
@@ -71,34 +71,30 @@ FicshScript uses a 4-part calendar-anchored version schema **`YY.MAJOR.MINOR.PAT
 
 ## Repository Layout
 
-| Directory | Contents |
+| Path | Contents |
 |---|---|
-| `stage0/` | Hex-zero bootstrap chain (`hex0.hex0`, `hex1.hex0`, `m0.hex1`, `x86_64.m0`) |
-| `stage1/` | Seed FicshScript Core compiler written in `m0` assembly (`fs1_*.m0`) |
-| `compiler/` | Self-hosted optimizing FicshScript compiler (`ficshc`, 16 `.fs` modules including Linux & native Win64 host shims) |
+| `compiler/` | Self-hosted optimizing FicshScript compiler (`ficshc`, x86-64 + AArch64 backends, ELF64/PE32+/Mach-O 64-bit emitters, and Linux/Windows/macOS host shims) |
 | `std/` | Cross-platform standard library (`os`, `mem`, `collections`, `fmt`, `io`, `math`, `sync`, `net`, `testing`) |
-| `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
+| `tests/` | 11-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, cross-target audit (`test_cross_targets.sh`), Win64/macOS bundle builders, and fuzzer |
+| `scripts/` | Multi-platform release packager ([package_release.sh](scripts/package_release.sh)) |
+| `build.sh` / `PREV_RELEASE` | Previous-release self-hosting compiler builder (SHA-256 verified `--fetch` + `stage2 == stage3` fixpoint) |
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
 | `docs/` | Developer guides ([getting_started.md](docs/getting_started.md), [stdlib.md](docs/stdlib.md), [cli_and_memory.md](docs/cli_and_memory.md)) and formal specs ([spec.md](docs/spec.md), [concurrency.md](docs/concurrency.md), [benchmark_methodology.md](docs/benchmark_methodology.md)) |
 | `assets/` | FicshScript logo vector ([logo.svg](assets/logo.svg)), transparent PNGs (`16`–`1024 px`), and `favicon.ico` |
-| `.github/` | Automated clean-room Linux bootstrap + native Windows CI ([ci.yml](.github/workflows/ci.yml)) and pull request CLA checklist ([PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)) |
+| `.github/` | Automated clean-room Linux + native Windows + native macOS Apple Silicon CI ([ci.yml](.github/workflows/ci.yml)), multi-platform release pipeline ([release.yml](.github/workflows/release.yml)), and PR CLA template |
 | `LICENSE.md` / `CLA.md` / `CONTRIBUTING.md` | FicshScript Public License v1.0 ([LICENSE.md](LICENSE.md)), Contributor License Agreement ([CLA.md](CLA.md)), and contributor guide ([CONTRIBUTING.md](CONTRIBUTING.md)) |
 
-## The Hex-Zero Purity Tower
+## Rebuilding Completely From Scratch (Hex-Zero Provenance)
 
-Every compiler binary in `build/` is built exclusively by POSIX `/bin/sh` `./bootstrap.sh` from auditable text files:
+FicshScript [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) preserves the complete auditable hex-zero purity tower (`stage0/hex0.hex0` 252 B -> `hex1` -> `m0` -> `stage1/fs1` -> `ficshc_s1` -> bit-for-bit identical `ficshc_s2 == ficshc_s3`) with zero external compilers, assemblers, or linkers:
 
-| Rung | Binary | Size | Built By | Role |
-|---:|---|---:|---|---|
-| 0 | `build/hex0` | 252 B | POSIX `sh` `printf` (self-reproduced bit-for-bit) | Raw hex-to-binary converter (`stage0/hex0.hex0`) |
-| 1 | `build/hex1` | 776 B | `hex0` | Symbolic labels, `%rel32`/`@abs64`/`&u32`/`$u64` |
-| 2 | `build/m0` | 2,800 B | `hex1` | Macro assembler + alignment + diagnostics |
-| 3 | `build/fs1` | 19,583 B | `m0` | Seed FicshScript Core compiler (`stage1/fs1_*.m0`) |
-| 4a | `build/ficshc_s1` | 706 KB | `fs1` | Stage-1 self-hosted compiler (`compiler/*.fs`) |
-| 4b | `build/ficshc_s2` | 562 KB | `ficshc_s1 -O2` | Self-hosted optimizing compiler |
-| 4c | `build/ficshc` (`s3`) | 562 KB | `ficshc_s2 -O2` | **Triple-stage fixpoint: `sha256(s2) == sha256(s3)`** (verified in both `--memory=fast` and `--memory=off`) |
+```bash
+# Optional full audit from raw 252-byte hex0 machine code up to the latest release:
+git checkout v26.1.0.0 && ./bootstrap.sh && cp build/ficshc /tmp/ficshc-26.1.0.0
+git checkout main && ./build.sh /tmp/ficshc-26.1.0.0
+```
 
-## Core Features (26.1.0.0)
+## Core Features (26.1.0.1)
 
 - **Unrestricted C-style mechanical control**: Raw `*T` / `*const T` / `*noalias T` pointers with arbitrary aliasing, `@packed`, `@align(N)`, `@inline(always|never)`, `sizeof`/`alignof`/`offsetof`, `defer`, `syscall(...)`, and inline `asm { ... }`.
 - **Modern systems ergonomics**: Parametric generics (`struct Vec[T]`, `fn swap[T]`), `match`, `for i in a..b`, slices `[]T`, `@cfg(...)` / `comptime if`, qualified `import a.b as alias`, pure-integer IEEE-754 constant folding, variadic C FFI (`...`).
