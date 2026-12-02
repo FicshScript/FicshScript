@@ -66,9 +66,15 @@ expect_ok "null_guard_early_return" "" 'fn main() -> i64 { let p = malloc(32); i
 expect_ok "return_ownership_transfer" "" 'fn make_buf() -> *u8 { return malloc(64) } fn main() -> i64 { let p = make_buf(); free(p); return 0 }'
 expect_ok "struct_store_transfer" "" 'struct Holder { buf: *u8 } fn init(h: *Holder) { h.buf = malloc(32) } fn main() -> i64 { var h: Holder; init(&h); free(h.buf); return 0 }'
 expect_ok "realloc_transfer" "" 'fn main() -> i64 { var p = malloc(16); p = realloc(p, 64); free(p); return 0 }'
+expect_ok "realloc_null_free_old" "--mem-warnings-as-errors" 'fn f() -> *u8 { let p = malloc(16); if p == null { return null }; let nt = realloc(p, 64); if nt == null { free(p); return null }; return nt } fn main() -> i64 { let r = f(); if r != null { free(r) }; return 0 }'
+expect_ok "realloc_nonnull_else_free_old" "--mem-warnings-as-errors" 'fn main() -> i64 { var p = malloc(16); if p == null { return 1 }; let nt = realloc(p, 64); if nt != null { p = nt } else { free(p); return 1 }; free(p); return 0 }'
+expect_ok "realloc_null_return_old" "--mem-warnings-as-errors" 'fn grow(sz: i64) -> *u8 { let p = malloc(16); if p == null { return null }; let nt = realloc(p, sz); if nt == null { return p }; return nt } fn main() -> i64 { let r = grow(64); if r != null { free(r) }; return 0 }'
+expect_ok "realloc_null_cast_free_old" "--mem-warnings-as-errors" 'fn f() -> *i64 { let p = malloc(16) as *i64; if p == null { return null }; let nt = realloc(p as *u8, 64) as *i64; if nt == null { free(p as *u8); return null }; return nt } fn main() -> i64 { let r = f(); if r != null { free(r as *u8) }; return 0 }'
 
 # Negative definite-bug cases (hard errors)
 expect_err "definite_leak" "" "leak" 'fn main() -> i64 { let p = malloc(32); p[0] = 1 as u8; return 0 }'
+expect_err "realloc_null_leak_old" "" "leak" 'fn f() -> *u8 { let p = malloc(16); if p == null { return null }; let nt = realloc(p, 64); if nt == null { return null }; return nt } fn main() -> i64 { return 0 }'
+expect_err "realloc_nonnull_double_free_old" "" "double-free" 'fn main() -> i64 { let p = malloc(16); if p == null { return 1 }; let nt = realloc(p, 64); if nt == null { free(p); return 1 }; free(p); free(nt); return 0 }'
 expect_err "unannotated_call_not_transfer" "" "leak" 'fn inspect(p: *u8) -> i64 { return p[0] as i64 } fn main() -> i64 { let p = malloc(32); let v = inspect(p); return v }'
 expect_err "definite_double_free" "" "double-free" 'fn main() -> i64 { let p = malloc(32); free(p); free(p); return 0 }'
 expect_err "definite_uaf_write" "" "use-after-free" 'fn main() -> i64 { let p = malloc(32); free(p); p[0] = 9 as u8; return 0 }'

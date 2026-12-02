@@ -51,6 +51,8 @@ var g_ma_vreg_cap: i64 = 0
 
 var g_ma_aid_alloc_line: *i64 = 0
 var g_ma_aid_free_line: *i64 = 0
+var g_ma_aid_realloc_src: *i64 = 0
+var g_ma_aid_realloc_prev: *i64 = 0
 var g_ma_cur_st: *i64 = 0
 var g_ma_alt_st: *i64 = 0
 var g_ma_aid_cap: i64 = 0
@@ -87,6 +89,8 @@ fn audit_init() {
 
     g_ma_aid_alloc_line   = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_free_line    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_realloc_src  = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_realloc_prev = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_cur_st           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_alt_st           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
 
@@ -132,6 +136,8 @@ fn ma_ensure_aid_cap(need: i64) {
     var nc = old
     g_ma_aid_alloc_line   = mmap_grow_buf(g_ma_aid_alloc_line as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_free_line    = mmap_grow_buf(g_ma_aid_free_line as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_realloc_src  = mmap_grow_buf(g_ma_aid_realloc_src as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_realloc_prev = mmap_grow_buf(g_ma_aid_realloc_prev as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cur_st           = mmap_grow_buf(g_ma_cur_st as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_alt_st           = mmap_grow_buf(g_ma_alt_st as *u8, old, sizeof(i64), need, &g_ma_aid_cap) as *i64
 }
@@ -285,6 +291,8 @@ fn audit_fn(fi: i64) {
                     g_ma_inst_aid[i] = aid_cnt
                     g_ma_aid_alloc_line[aid_cnt] = inst.line
                     g_ma_aid_free_line[aid_cnt] = 0
+                    g_ma_aid_realloc_src[aid_cnt] = -1
+                    g_ma_aid_realloc_prev[aid_cnt] = MA_NONE
                     aid_cnt += 1
                 }
             }
@@ -448,6 +456,11 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_aid[inst.dst] = g_ma_vreg_aid[inst.a]
                             g_ma_vreg_loc[inst.dst] = g_ma_vreg_loc[inst.a]
                         }
+                    } else if op == IROp.LNot {
+                        if inst.dst >= 0 && inst.a >= 0 && g_ma_cmp_v[inst.a] >= 0 {
+                            g_ma_cmp_v[inst.dst] = g_ma_cmp_v[inst.a]
+                            g_ma_cmp_eq[inst.dst] = 1 - g_ma_cmp_eq[inst.a]
+                        }
                     } else if op == IROp.Eq || op == IROp.Ne {
                         if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
                             if g_ma_is_zero[inst.b] != 0 && g_ma_vreg_aid[inst.a] >= 0 {
@@ -523,6 +536,8 @@ fn audit_fn(fi: i64) {
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         var role_arg: i64 = 0
                         let role = audit_call_role(inst, &role_arg)
+                        var realloc_old_aid: i64 = -1
+                        var realloc_old_st: i64 = MA_NONE
                         // Check all passed args for UAF (or double-free if Free/Realloc)
                         var ai: i64 = 0
                         while ai < acnt {
@@ -538,6 +553,10 @@ fn audit_fn(fi: i64) {
                                             } else if (st & MA_FREED) != 0 {
                                                 audit_diag(fi, false, inst.line, "potential double-free on some control-flow path", g_ma_aid_free_line[aid])
                                             }
+                                        }
+                                        if role == AllocRole.Realloc {
+                                            realloc_old_aid = aid
+                                            realloc_old_st = st
                                         }
                                         g_ma_cur_st[aid] = MA_FREED
                                         if g_ma_aid_free_line[aid] == 0 { g_ma_aid_free_line[aid] = inst.line }
@@ -571,6 +590,10 @@ fn audit_fn(fi: i64) {
                             g_ma_cur_st[new_aid] = MA_ALIVE
                             g_ma_vreg_aid[inst.dst] = new_aid
                             g_ma_vreg_loc[inst.dst] = 0
+                            if role == AllocRole.Realloc && realloc_old_aid >= 0 {
+                                g_ma_aid_realloc_src[new_aid] = realloc_old_aid
+                                g_ma_aid_realloc_prev[new_aid] = realloc_old_st
+                            }
                         }
                     } else if op == IROp.Ret {
                         // 1. Check stack-address escape (`return &local`)
@@ -608,7 +631,7 @@ fn audit_fn(fi: i64) {
                     k += 1
                 }
 
-                // Propagate block exit state into successor blocks (with null-check path refinement)
+                // Propagate block exit state into successor blocks (with null-check & realloc-failure path refinement)
                 if phase == 0 {
                     let last_inst = &g_ir[start + kend - 1]
                     if (last_inst.op == IROp.BrZ || last_inst.op == IROp.BrNZ) && last_inst.a >= 0 {
@@ -630,6 +653,12 @@ fn audit_fn(fi: i64) {
                             var a2: i64 = 0
                             while a2 < aid_cnt { g_ma_alt_st[a2] = g_ma_cur_st[a2]; a2 += 1 }
                             g_ma_alt_st[null_aid] = MA_OTHER
+                            // On @realloc returning null, the original input allocation was NOT freed
+                            let rsrc = g_ma_aid_realloc_src[null_aid]
+                            if rsrc >= 0 && rsrc < aid_cnt && rsrc != null_aid &&
+                               g_ma_aid_realloc_prev[null_aid] != MA_NONE && (g_ma_cur_st[rsrc] & MA_FREED) != 0 {
+                                g_ma_alt_st[rsrc] = g_ma_aid_realloc_prev[null_aid]
+                            }
                             if null_on_taken {
                                 any_changed += audit_merge_edge(g_ma_succ0[b], aid_cnt, scnt, g_ma_alt_st, g_ma_cur_said, g_ma_cur_sloc)
                                 any_changed += audit_merge_edge(g_ma_succ1[b], aid_cnt, scnt, g_ma_cur_st, g_ma_cur_said, g_ma_cur_sloc)
