@@ -13,13 +13,17 @@
   </a>
 </p>
 
-> **Status: Pre-1.0.0 Development Milestone** — Self-hosted, hex-zero verified on Linux x86-64 with cross-compiled Windows x86-64 PE32+ suites verified under Wine and wired for native Windows GitHub Actions CI (`.github/workflows/ci.yml`). Formal `v1.0.0` tagging is reserved until native Windows CI and independent verification complete.
+> **Release: FicshScript 1.0.0** — Hex-zero self-hosted on **Linux x86-64** (`stage2 == stage3` SHA-256) and natively self-hosted on **Windows x86-64** (`ficshc.exe` 3-way cross-OS SHA-256 fixpoint verified on Windows Server 2025 CI). Prebuilt Linux and Windows compiler bundles are available on the [Releases](https://github.com/FicshScript/FicshScript/releases/tag/v1.0.0) page.
 
 A standalone, general-purpose, low-level native systems programming language forged from **absolute hex-zero purity** — **zero** GCC, Clang, LLVM, V, NASM, `as`, `ld`, Python, or external compilers/linkers anywhere in the toolchain build.
 
-Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static syscall OR linker-free dynamic `.got` FFI + `.symtab` debug symbols) and **Windows PE32+** (Microsoft x64 ABI + `__chkstk` + `.idata` IAT, cross-compiled straight from Linux!).
+Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static syscall OR linker-free dynamic `.got` FFI + `.symtab` debug symbols) and **Windows PE32+** (Microsoft x64 ABI + `__chkstk` + `.idata` IAT) — with native compiler binaries for both Linux (`ficshc`) and Windows (`ficshc.exe`) plus bidirectional cross-compilation!
 
 ## Quick Start
+
+**Prebuilt binaries (Linux & Windows):** Download `ficshscript-1.0.0-linux-x86_64.tar.gz` or `ficshscript-1.0.0-windows-x86_64.zip` from [Releases](https://github.com/FicshScript/FicshScript/releases/tag/v1.0.0), extract, and run `./ficshc my_app.fs -o my_app` (Linux) or `.\ficshc.exe my_app.fs -o my_app.exe` (Windows) — `std/` is resolved automatically next to the compiler binary.
+
+**From source (Linux hex-zero bootstrap):**
 
 ```bash
 # 1. Clean-room hex-zero bootstrap (252-byte hex0 -> bit-for-bit stage2 == stage3 self-hosted ficshc)
@@ -37,7 +41,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 # 5. Cross-compile a native Windows x86-64 PE32+ .exe straight from Linux
 ./build/ficshc --target=x86_64-windows -O2 my_app.fs -o my_app.exe
 
-# 6. Build the 24-binary native Windows PE32+ verification bundle
+# 6. Build native ficshc.exe + the 25-binary Windows PE32+ verification bundle
 ./tests/build_win64_suite.sh build/win64_ci
 ```
 
@@ -58,7 +62,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 |---|---|
 | `stage0/` | Hex-zero bootstrap chain (`hex0.hex0`, `hex1.hex0`, `m0.hex1`, `x86_64.m0`) |
 | `stage1/` | Seed FicshScript Core compiler written in `m0` assembly (`fs1_*.m0`) |
-| `compiler/` | Self-hosted optimizing FicshScript compiler (`ficshc`, 14 `.fs` modules) |
+| `compiler/` | Self-hosted optimizing FicshScript compiler (`ficshc`, 16 `.fs` modules including Linux & native Win64 host shims) |
 | `std/` | Cross-platform standard library (`os`, `mem`, `collections`, `fmt`, `io`, `math`, `sync`, `net`, `testing`) |
 | `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
@@ -163,7 +167,7 @@ All benchmarks (`./benchmarks/run_benchmarks.sh`) run identical algorithms with 
 | **16** *(unpinned SMT)* | 7.88 ms (**`14.11×`**) | — | — |
 
 - **Measured single-threaded pre-MT overhead** (pinned CPU 0, 2M alloc+free, median of 5): `--single-threaded --memory=off` `10.66 ms` vs MT-ready default `10.68 ms` (`+0.2%`); `--single-threaded --memory=fast` `21.89 ms` (`91.3 Mops/s`) vs MT-ready default `30.56 ms` (`65.4 Mops/s`, ~40% on 100%-alloc churn for the MT-readiness check, compiled out by `--single-threaded`).
-- **Platform verification scope**: All multithreading litmus (`tests/test_mt_litmus.fs`), 8-thread stress (`tests/test_mt_stress.fs`), and pre-release hardening (`tests/test_mt_hardening.fs`: randomized 0B–98KB allocator, 3-stage cross-thread alloc/realloc/free, and sustained mixed soak) pass natively on Linux x86-64 across all four `--memory=*` modes (`off`, `fast`, `strict`, `provenance`) and cross-compiled to Win64 PE32+ verified under Wine. Native bare-metal Windows verification remains a pre-release requirement (see [docs/benchmark_methodology.md](docs/benchmark_methodology.md)).
+- **Platform verification scope**: All core, Phase 1 ABI, stdlib, multithreading litmus (`tests/test_mt_litmus.fs`), 8-thread stress (`tests/test_mt_stress.fs`), hardening (`tests/test_mt_hardening.fs`: randomized 0B–98KB allocator, 3-stage cross-thread alloc/realloc/free, and sustained mixed soak), and runtime memory trap suites pass natively on both **Linux x86-64** and **Windows Server 2025 x86-64** (GitHub Actions `windows-latest`, including native `ficshc.exe` 3-way bit-for-bit SHA-256 self-hosting; see [docs/benchmark_methodology.md](docs/benchmark_methodology.md)).
 
 See [docs/spec.md](docs/spec.md), [docs/concurrency.md](docs/concurrency.md), and [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the complete language, concurrency, and benchmark specifications.
 

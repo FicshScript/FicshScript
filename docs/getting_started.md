@@ -6,7 +6,16 @@ This guide walks you from building the compiler to writing real Linux and Window
 
 ---
 
-## 1. Building the Compiler
+## 1. Installing or Building the Compiler
+
+### Option A: Prebuilt Release Binaries (Linux & Windows)
+
+Download the archive for your OS from the [FicshScript Releases](https://github.com/FicshScript/FicshScript/releases) page (`ficshscript-1.0.0-linux-x86_64.tar.gz` or `ficshscript-1.0.0-windows-x86_64.zip`) and extract it. Both bundles include `std/` right next to the compiler binary:
+
+- **Linux:** `./ficshc hello.fs -o hello`
+- **Windows (PowerShell / cmd):** `.\ficshc.exe hello.fs -o hello.exe` *(defaults to `--target=x86_64-windows`; pass `--target=x86_64-linux` to cross-compile Linux ELF64 binaries from Windows)*
+
+### Option B: Build from Source (Linux Hex-Zero Bootstrap)
 
 FicshScript bootstraps itself from 252 bytes of raw x86-64 hex using only POSIX `/bin/sh` — no GCC, Clang, LLVM, Python, or external linker required:
 
@@ -16,7 +25,7 @@ cd FicshScript
 ./bootstrap.sh
 ```
 
-This builds the self-hosted optimizing compiler at `./build/ficshc` (and proves `stage2 == stage3` bit-for-bit).
+This builds the self-hosted optimizing compiler at `./build/ficshc` (and proves `stage2 == stage3` bit-for-bit). To cross-compile the native Windows compiler (`build/win64_ci/ficshc.exe`) plus the full 25-binary Win64 suite from Linux, run `./tests/build_win64_suite.sh build/win64_ci`.
 
 To verify everything on your machine (optional, takes ~20–30s):
 
