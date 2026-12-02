@@ -34,6 +34,8 @@ struct GenTemplate {
     abi: i64,
     alloc_role: i64,
     alloc_arg: i64,
+    no_bounds: i64,
+    mem_suppress: i64,
 }
 
 // Instantiation cache entry (deduplicates monomorphized structs & functions)
@@ -93,6 +95,7 @@ struct AttrState {
     alloc_role: i64,       // AllocRole
     alloc_arg: i64,
     is_exported: i64,      // 1 if @export
+    mem_suppress: i64,     // MA_CAT_* | MA_SUPPRESS_WARN bitmask
 }
 
 var g_attr: AttrState
@@ -179,6 +182,7 @@ fn attr_reset() {
     g_attr.alloc_role = AllocRole.None
     g_attr.alloc_arg = 0
     g_attr.is_exported = 0
+    g_attr.mem_suppress = 0
 }
 
 // Compute canonical full-path module hash (normalizes '\' -> '/', strips leading "./" and trailing ".fs")
@@ -501,6 +505,11 @@ fn eval_cfg_atom() -> bool {
     } else if str_eq_cstr(kp, kl, "output") {
         if g_emit_shared != 0 && str_eq_cstr(vp, vl, "shared") { matched = true }
         if g_emit_shared == 0 && str_eq_cstr(vp, vl, "exe")    { matched = true }
+    } else if str_eq_cstr(kp, kl, "memory") {
+        if g_mem_mode == 0 && str_eq_cstr(vp, vl, "off")        { matched = true }
+        if g_mem_mode == 1 && str_eq_cstr(vp, vl, "fast")       { matched = true }
+        if g_mem_mode == 2 && str_eq_cstr(vp, vl, "strict")     { matched = true }
+        if g_mem_mode == 3 && str_eq_cstr(vp, vl, "provenance") { matched = true }
     }
     if is_eq { return matched }
     return !matched
@@ -559,6 +568,27 @@ fn parse_attrs_mode(in_2a: bool) {
             g_attr.is_cold = 1
         } else if str_eq_cstr(ap, al, "no_bounds_check") {
             g_attr.no_bounds = 1
+        } else if str_eq_cstr(ap, al, "no_mem_audit") {
+            g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_ALL | MA_SUPPRESS_WARN
+        } else if str_eq_cstr(ap, al, "allow") {
+            if tok_kind() == TokKind.LParen {
+                tok_adv()
+                while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                    if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                    let wt = cur_tok()
+                    if str_eq_cstr(wt.ptr, wt.len, "mem_leak")            { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_LEAK }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_uaf")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_UAF }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_double_free") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_DFREE }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_escape")     { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_ESCAPE }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_null")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_NULL }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_oob")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_OOB }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_unchecked_alloc") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_UNCHECKED }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_warn")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_SUPPRESS_WARN }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_all")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_ALL | MA_SUPPRESS_WARN }
+                    tok_adv()
+                }
+                if tok_kind() == TokKind.RParen { tok_adv() }
+            }
         } else if str_eq_cstr(ap, al, "alloc") {
             g_attr.alloc_role = AllocRole.Alloc
         } else if str_eq_cstr(ap, al, "free") {
@@ -1130,6 +1160,8 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     g_funcs[fi].inline_hint = g_gen_tmpls[tmpl_idx].inline_hint
     g_funcs[fi].alloc_role = g_gen_tmpls[tmpl_idx].alloc_role
     g_funcs[fi].alloc_arg = g_gen_tmpls[tmpl_idx].alloc_arg
+    g_funcs[fi].no_bounds = g_gen_tmpls[tmpl_idx].no_bounds
+    g_funcs[fi].mem_suppress = g_gen_tmpls[tmpl_idx].mem_suppress
     g_funcs[fi].defined = 1
     func_ht_put(key, fi)
 
@@ -1918,6 +1950,8 @@ fn prescan_program() {
                 g_gen_tmpls[ti].abi = g_attr.abi
                 g_gen_tmpls[ti].alloc_role = g_attr.alloc_role
                 g_gen_tmpls[ti].alloc_arg = g_attr.alloc_arg
+                g_gen_tmpls[ti].no_bounds = g_attr.no_bounds
+                g_gen_tmpls[ti].mem_suppress = g_attr.mem_suppress
                 tok_adv() // '['
                 var tp: i64 = 0
                 while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
@@ -2264,6 +2298,8 @@ fn prescan_program() {
             g_funcs[fi].alloc_role = g_attr.alloc_role
             g_funcs[fi].alloc_arg = g_attr.alloc_arg
             g_funcs[fi].is_exported = g_attr.is_exported
+            g_funcs[fi].no_bounds = g_attr.no_bounds
+            g_funcs[fi].mem_suppress = g_attr.mem_suppress
             g_funcs[fi].defined = 1
             if nt.file != null && cstr_eq(nt.file, "<ficsh_rt>") {
                 g_funcs[fi].is_runtime_fn = 1

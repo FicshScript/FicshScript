@@ -771,13 +771,14 @@ fn lower_postfix(out: *ExprVal) {
             var elem_const: i64 = 0
             var idx_res_lval: i64 = 1
             let idx_line = cur_tok().line
+            let emit_bounds = (g_mem_mode >= 1 && g_funcs[g_cur_fn_idx].no_bounds == 0 && g_funcs[g_cur_fn_idx].is_runtime_fn == 0)
             if type_is_slice(out.tid) {
                 var saddr: i64 = 0
                 if out.is_lval != 0 { saddr = expr_materialize_addr(out) } else { saddr = out.vreg }
                 elem_tid = g_types[out.tid].inner
                 base_ptr = ir_new_vreg(type_make_ptr(elem_tid, 0))
                 ir_emit(IROp.Load, base_ptr, saddr, -1, 0, type_make_ptr(elem_tid, 0))
-                if g_mem_mode >= 1 {
+                if emit_bounds {
                     let c8 = emit_const_i(8, TID_I64)
                     let la = ir_new_vreg(type_make_ptr(TID_I64, 0))
                     ir_emit(IROp.Add, la, saddr, c8, 0, type_make_ptr(TID_I64, 0))
@@ -794,7 +795,7 @@ fn lower_postfix(out: *ExprVal) {
                     elem_const = 0
                 }
                 elem_tid = g_types[out.tid].inner
-                if g_mem_mode >= 1 {
+                if emit_bounds {
                     sl_len_v = emit_const_i(g_types[out.tid].count, TID_I64)
                 }
             } else if type_is_ptr(out.tid) {

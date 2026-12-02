@@ -38,6 +38,9 @@ fn print_usage() {
     eprint_cstr("  --memory=fast|strict|provenance|off   Runtime verification mode (default: fast)\n")
     eprint_cstr("  --no-mem-audit              Disable compile-time static alloc/free auditor\n")
     eprint_cstr("  --mem-warnings-as-errors    Promote static memory warnings to errors\n")
+    eprint_cstr("  --no-mem-warnings           Suppress non-fatal static memory warnings\n")
+    eprint_cstr("  -Wno-mem-<cat>              Suppress category: leak|uaf|double-free|escape|null|oob|all\n")
+    eprint_cstr("  -Wmem-unchecked-alloc       Warn when dereferencing @alloc/@realloc without null check\n")
     eprint_cstr("  --dump-ir[=pre|post|all]    Dump architecture-independent IR to stderr\n")
     eprint_cstr("  --dump-asm                  Dump per-function machine code bytes & sizes\n")
     eprint_cstr("  --time-passes               Print per-pass compilation timings\n")
@@ -186,6 +189,9 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     g_mem_mode = 1
     g_mem_audit = 1
     g_mem_werror = 0
+    g_mem_no_warnings = 0
+    g_mem_suppress_mask = 0
+    g_mem_warn_unchecked = 0
     g_emit_debug = 1
     g_dump_ir = 0
     g_dump_asm = 0
@@ -283,6 +289,16 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
         if cstr_eq(arg, "--memory=provenance") { g_mem_mode = 3; i += 1; continue }
         if cstr_eq(arg, "--no-mem-audit")      { g_mem_audit = 0; i += 1; continue }
         if cstr_eq(arg, "--mem-warnings-as-errors") { g_mem_werror = 1; i += 1; continue }
+        if cstr_eq(arg, "--no-mem-warnings")   { g_mem_no_warnings = 1; i += 1; continue }
+        if cstr_eq(arg, "-Wmem-unchecked-alloc") { g_mem_warn_unchecked = 1; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-leak")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_LEAK; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-uaf")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_UAF; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-double-free") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_DFREE; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-escape")     { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_ESCAPE; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-null")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_NULL; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-oob")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_OOB; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-unchecked-alloc") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_UNCHECKED; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-all")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_ALL | MA_SUPPRESS_WARN; i += 1; continue }
         if cstr_eq(arg, "-O0") { g_opt_level = 0; g_opt_size = 0; g_emit_debug = 1; i += 1; continue }
         if cstr_eq(arg, "-O1") { g_opt_level = 1; g_opt_size = 0; g_emit_debug = 1; i += 1; continue }
         if cstr_eq(arg, "-O2") { g_opt_level = 2; g_opt_size = 0; g_emit_debug = 1; i += 1; continue }

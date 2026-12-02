@@ -86,6 +86,36 @@ expect_warn_ok "branch_ambiguous_warning" "warning" "$BRANCH_LEAK"
 expect_err "werror_promotes_warning" "--mem-warnings-as-errors" "error" "$BRANCH_LEAK"
 expect_ok "no_mem_audit_bypass" "--no-mem-audit" 'fn main() -> i64 { let p = malloc(32); return 0 }'
 
+# Expanded accuracy: merge precision, realloc-in-loop, interprocedural summaries, escape, null, OOB, opt-outs
+expect_ok "branch_merge_two_allocs_clean" "--mem-warnings-as-errors" 'fn f(flag: i64) -> i64 { var p: *u8 = null; if flag != 0 { p = malloc(16) } else { p = malloc(32) }; if p == null { return 1 }; free(p); return 0 } fn main() -> i64 { return f(1) }'
+expect_ok "realloc_loop_clean" "--mem-warnings-as-errors" 'fn f(n: i64) -> i64 { var p = malloc(16); if p == null { return 1 }; for i in 0..n { let np = realloc(p, 32 + i); if np == null { break }; p = np }; free(p); return 0 } fn main() -> i64 { return f(4) }'
+expect_err "slice_local_escape" "" "dangling" 'fn bad() -> []i64 { var a: [4]i64; return a[0..4] } fn main() -> i64 { return 0 }'
+expect_err "struct_local_escape" "" "dangling" 'struct Ref { p: *i64 } fn bad() -> Ref { var x: i64 = 7; return Ref { p: &x } } fn main() -> i64 { return 0 }'
+expect_err "global_local_escape" "" "global" 'var g_p: *i64 = 0 fn bad() { var x: i64 = 1; g_p = &x } fn main() -> i64 { bad(); return 0 }'
+expect_warn_ok "param_local_escape_warn" "warning" 'fn bad(out: **i64) { var x: i64 = 1; out[0] = &x } fn main() -> i64 { return 0 }'
+expect_err "free_stack_ptr" "" "non-heap" 'fn main() -> i64 { var x: i64 = 1; free((&x) as *u8); return 0 }'
+expect_err "free_rodata_ptr" "" "non-heap" 'fn main() -> i64 { free("hello"); return 0 }'
+expect_err "definite_null_deref" "" "null" 'fn main() -> i64 { let p: *i64 = null as *i64; return p[0] }'
+expect_err "null_branch_deref" "" "null" 'fn f(p: *i64) -> i64 { if p == null { return p[0] }; return 1 } fn main() -> i64 { return f(null as *i64) }'
+expect_err "const_array_oob" "" "out of bounds" 'fn main() -> i64 { var a: [4]i64; return a[4] }'
+expect_err "const_array_neg_oob" "" "out of bounds" 'fn main() -> i64 { var a: [4]i64; return a[-1] }'
+expect_err "const_neg_alloc_size" "" "negative" 'fn main() -> i64 { let p = malloc(-16); if p != null { free(p) }; return 0 }'
+expect_warn_ok "loop_overwrite_leak_warn" "loop" 'fn f(n: i64) -> i64 { var p: *u8 = null; for i in 0..n { p = malloc(16) }; if p != null { free(p) }; return 0 } fn main() -> i64 { return f(3) }'
+expect_err "loop_overwrite_leak_werror" "--mem-warnings-as-errors" "loop" 'fn f(n: i64) -> i64 { var p: *u8 = null; for i in 0..n { p = malloc(16) }; if p != null { free(p) }; return 0 } fn main() -> i64 { return f(3) }'
+expect_err "atomic_uaf" "" "atomic" 'fn main() -> i64 { let p = malloc(16) as *i64; free(p as *u8); return atomic_load(p) }'
+expect_err "store_freed_ptr_uaf" "" "already-freed" 'struct H { p: *u8 } fn main() -> i64 { var h: H; let p = malloc(16); free(p); h.p = p; return 0 }'
+expect_err "interproc_ret_alloc_leak" "" "leak" 'fn make() -> *u8 { return malloc(32) } fn main() -> i64 { let p = make(); return 0 }'
+expect_err "interproc_free_uaf" "" "use-after-free" 'fn drop_it(p: *u8) { free(p) } fn main() -> i64 { let p = malloc(32); drop_it(p); p[0] = 1 as u8; return 0 }'
+expect_err "interproc_free_dfree" "" "double-free" 'fn drop_it(p: *u8) { free(p) } fn main() -> i64 { let p = malloc(32); drop_it(p); free(p); return 0 }'
+expect_warn_ok "interproc_may_free_warn" "warning" 'fn maybe_drop(p: *u8, c: i64) { if c != 0 { free(p) } } fn main() -> i64 { let p = malloc(32); maybe_drop(p, 1); p[0] = 1 as u8; return 0 }'
+expect_ok "attr_no_mem_audit" "" '@no_mem_audit fn main() -> i64 { let p = malloc(32); return 0 }'
+expect_ok "attr_allow_mem_leak" "" '@allow(mem_leak) fn main() -> i64 { let p = malloc(32); return 0 }'
+expect_ok "attr_allow_mem_warn" "--mem-warnings-as-errors" '@allow(mem_warn) fn f(flag: i64) -> i64 { let p = malloc(32); if flag != 0 { free(p) }; return 0 } fn main() -> i64 { return f(1) }'
+expect_ok "cli_wno_mem_leak" "-Wno-mem-leak" 'fn main() -> i64 { let p = malloc(32); return 0 }'
+expect_ok "cli_no_mem_warnings" "--no-mem-warnings --mem-warnings-as-errors" "$BRANCH_LEAK"
+expect_err "cli_warn_unchecked_alloc" "-Wmem-unchecked-alloc --mem-warnings-as-errors" "without null check" 'fn main() -> i64 { let p = malloc(32); p[0] = 1 as u8; free(p); return 0 }'
+expect_ok "cli_warn_unchecked_alloc_checked" "-Wmem-unchecked-alloc --mem-warnings-as-errors" 'fn main() -> i64 { let p = malloc(32); if p == null { return 1 }; p[0] = 1 as u8; free(p); return 0 }'
+
 rm -rf "$TMP"
 echo "Static Memory Auditor Suite: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

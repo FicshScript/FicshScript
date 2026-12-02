@@ -114,6 +114,8 @@ struct FuncInfo {
     defined: i64,
     is_runtime_fn: i64, // 1 if internal compiler-emitted helper
     is_exported: i64,   // 1 if marked @export (exported in .so / .dylib)
+    no_bounds: i64,     // 1 if marked @no_bounds_check
+    mem_suppress: i64,  // MA_CAT_* | MA_SUPPRESS_WARN bitmask from @allow(...) / @no_mem_audit
 }
 
 struct ParamInfo {

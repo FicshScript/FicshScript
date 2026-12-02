@@ -76,6 +76,17 @@ const ATOMIC_RELEASE = 2
 const ATOMIC_ACQ_REL = 3
 const ATOMIC_SEQ_CST = 4
 
+// Static memory auditor diagnostic category bitmask (for @allow(...) & -Wno-mem-*)
+const MA_CAT_LEAK       = 1 << 0
+const MA_CAT_UAF        = 1 << 1
+const MA_CAT_DFREE      = 1 << 2
+const MA_CAT_ESCAPE     = 1 << 3
+const MA_CAT_NULL       = 1 << 4
+const MA_CAT_OOB        = 1 << 5
+const MA_CAT_UNCHECKED  = 1 << 6
+const MA_CAT_ALL        = 0x7F
+const MA_SUPPRESS_WARN  = 1 << 16
+
 // --- Global Compiler Options ---
 var g_target_arch: i64 = 0    // ARCH_X86_64 or ARCH_AARCH64
 var g_target_os: i64 = 0      // OS_LINUX, OS_WINDOWS, OS_MACOS, OS_ANDROID
@@ -92,6 +103,9 @@ var g_single_threaded: i64 = 0 // 0=MT-safe runtime (default), 1=--single-thread
 var g_mem_mode: i64 = 1       // 0=off, 1=fast (default), 2=strict, 3=provenance
 var g_mem_audit: i64 = 1      // 1=static alloc/free audit enabled, 0=--no-mem-audit
 var g_mem_werror: i64 = 0     // 1=--mem-warnings-as-errors
+var g_mem_no_warnings: i64 = 0 // 1=--no-mem-warnings
+var g_mem_suppress_mask: i64 = 0 // bitmask of MA_CAT_* suppressed via CLI
+var g_mem_warn_unchecked: i64 = 0 // 1=-Wmem-unchecked-alloc
 var g_emit_debug: i64 = 1     // 1=emit .symtab/.strtab (ELF) & COFF symbols (PE)
 var g_dump_ir: i64 = 0        // 0=off, 1=post-opt, 2=pre-opt, 3=both
 var g_dump_asm: i64 = 0       // 1=--dump-asm
