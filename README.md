@@ -32,6 +32,17 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 ./tests/build_win64_suite.sh build/win64_ci
 ```
 
+## Documentation
+
+| Guide | What It Covers |
+|---|---|
+| **[Getting Started & Language Guide](docs/getting_started.md)** | Zero-to-running tutorial: Hello World, types, structs/slices/generics, `defer`, memory management, C FFI, SIMD, inline `asm`, multithreading, and Windows cross-compilation |
+| **[Standard Library Reference](docs/stdlib.md)** | Complete API reference for all 9 zero-libc `std/` modules (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`) |
+| **[Compiler CLI, Memory Safety & Optimization](docs/cli_and_memory.md)** | Build recipes, `@alloc`/`@free`/`@consume`/`@realloc` annotations, `--memory=fast\|strict\|provenance\|off`, `--cpu=*`, `--opt-report`, and `gdb`/`objdump` debugging |
+| **[Language Specification](docs/spec.md)** | Concise formal spec of the type system, Linux/Win64 dual ABI, 2008+ CPU profile contract, and compiler architecture |
+| **[Concurrency Specification](docs/concurrency.md)** | Formal atomic IR memory model, ordering rules, lock-free/OS sync primitives, and external-thread FFI rules |
+| **[Benchmark Methodology](docs/benchmark_methodology.md)** | Reproducible hardware/OS benchmark setup, pinning methodology, and verification scope |
+
 ## Repository Layout
 
 | Directory | Contents |
@@ -42,7 +53,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 | `std/` | Cross-platform standard library (`os`, `mem`, `collections`, `fmt`, `io`, `math`, `sync`, `net`, `testing`) |
 | `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
-| `docs/` | Language specification ([spec.md](docs/spec.md)), concurrency specification ([concurrency.md](docs/concurrency.md)), and benchmark methodology ([benchmark_methodology.md](docs/benchmark_methodology.md)) |
+| `docs/` | Developer guides ([getting_started.md](docs/getting_started.md), [stdlib.md](docs/stdlib.md), [cli_and_memory.md](docs/cli_and_memory.md)) and formal specs ([spec.md](docs/spec.md), [concurrency.md](docs/concurrency.md), [benchmark_methodology.md](docs/benchmark_methodology.md)) |
 | `assets/` | FicshScript logo vector ([logo.svg](assets/logo.svg)), transparent PNGs (`16`–`1024 px`), and `favicon.ico` |
 | `.github/` | Automated clean-room Linux bootstrap + native Windows CI ([ci.yml](.github/workflows/ci.yml)) and pull request CLA checklist ([PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)) |
 | `LICENSE.md` / `CLA.md` / `CONTRIBUTING.md` | FicshScript Public License v1.0 ([LICENSE.md](LICENSE.md)), Contributor License Agreement ([CLA.md](CLA.md)), and contributor guide ([CONTRIBUTING.md](CONTRIBUTING.md)) |
