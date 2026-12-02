@@ -636,34 +636,69 @@ fn lower_postfix(out: *ExprVal) {
 
             // Slice .ptr and .len
             if type_is_slice(out.tid) {
-                let base = expr_materialize_addr(out)
+                let was_lval = out.is_lval
+                var base: i64 = 0
+                if was_lval != 0 {
+                    base = expr_materialize_addr(out)
+                } else {
+                    base = out.vreg
+                }
                 if str_eq_cstr(ft.ptr, ft.len, "ptr") {
-                    out.vreg = base
-                    out.tid = type_make_ptr(g_types[out.tid].inner, 0)
-                    out.is_lval = 1
-                    out.slot_idx = -1
+                    let pt = type_make_ptr(g_types[out.tid].inner, 0)
+                    if was_lval != 0 {
+                        out.vreg = base
+                        out.tid = pt
+                        out.is_lval = 1
+                        out.slot_idx = -1
+                    } else {
+                        let pv = ir_new_vreg(pt)
+                        ir_emit(IROp.Load, pv, base, -1, 0, pt)
+                        out.vreg = pv
+                        out.tid = pt
+                        out.is_lval = 0
+                        out.slot_idx = -1
+                        out.is_const = 0
+                    }
                     continue
                 }
                 if str_eq_cstr(ft.ptr, ft.len, "len") {
                     let c8 = emit_const_i(8, TID_I64)
                     let lp = ir_new_vreg(type_make_ptr(TID_I64, 0))
                     ir_emit(IROp.Add, lp, base, c8, 0, type_make_ptr(TID_I64, 0))
-                    out.vreg = lp
-                    out.tid = TID_I64
-                    out.is_lval = 1
-                    out.slot_idx = -1
+                    if was_lval != 0 {
+                        out.vreg = lp
+                        out.tid = TID_I64
+                        out.is_lval = 1
+                        out.slot_idx = -1
+                    } else {
+                        let lv = ir_new_vreg(TID_I64)
+                        ir_emit(IROp.Load, lv, lp, -1, 0, TID_I64)
+                        out.vreg = lv
+                        out.tid = TID_I64
+                        out.is_lval = 0
+                        out.slot_idx = -1
+                        out.is_const = 0
+                    }
                     continue
                 }
                 tok_die("slice only has .ptr and .len fields")
             }
 
-            // Auto-deref *Struct
+            // Auto-deref *Struct or field access on addressable/rvalue Struct/Union
             var base_addr: i64 = 0
             var field_const: i64 = out.is_const
+            var res_lval: i64 = 1
             if type_is_ptr(out.tid) {
                 field_const = g_types[out.tid].flags & 1
                 base_addr = expr_to_rval(out)
                 out.tid = g_types[out.tid].inner
+            } else if out.is_lval != 0 {
+                base_addr = expr_materialize_addr(out)
+            } else if type_is_struct_like(out.tid) {
+                // Struct/union rvalue (e.g. call return or struct literal): out.vreg holds temp stack addr
+                base_addr = out.vreg
+                res_lval = 0
+                field_const = 0
             } else {
                 base_addr = expr_materialize_addr(out)
             }
@@ -683,11 +718,27 @@ fn lower_postfix(out: *ExprVal) {
                 faddr = ir_new_vreg(type_make_ptr(ftid, field_const))
                 ir_emit(IROp.Add, faddr, base_addr, coff, 0, type_make_ptr(ftid, field_const))
             }
-            out.vreg = faddr
-            out.tid = ftid
-            out.is_lval = 1
-            out.slot_idx = -1
-            out.is_const = field_const
+            if res_lval != 0 {
+                out.vreg = faddr
+                out.tid = ftid
+                out.is_lval = 1
+                out.slot_idx = -1
+                out.is_const = field_const
+            } else if type_is_aggregate(ftid) {
+                out.vreg = faddr
+                out.tid = ftid
+                out.is_lval = 0
+                out.slot_idx = -1
+                out.is_const = 0
+            } else {
+                let fv = ir_new_vreg(ftid)
+                ir_emit(IROp.Load, fv, faddr, -1, 0, ftid)
+                out.vreg = fv
+                out.tid = ftid
+                out.is_lval = 0
+                out.slot_idx = -1
+                out.is_const = 0
+            }
             continue
         }
 
@@ -718,9 +769,11 @@ fn lower_postfix(out: *ExprVal) {
             var elem_tid: i64 = TID_U8
             var sl_len_v: i64 = -1
             var elem_const: i64 = 0
+            var idx_res_lval: i64 = 1
             let idx_line = cur_tok().line
             if type_is_slice(out.tid) {
-                let saddr = expr_materialize_addr(out)
+                var saddr: i64 = 0
+                if out.is_lval != 0 { saddr = expr_materialize_addr(out) } else { saddr = out.vreg }
                 elem_tid = g_types[out.tid].inner
                 base_ptr = ir_new_vreg(type_make_ptr(elem_tid, 0))
                 ir_emit(IROp.Load, base_ptr, saddr, -1, 0, type_make_ptr(elem_tid, 0))
@@ -733,7 +786,13 @@ fn lower_postfix(out: *ExprVal) {
                 }
             } else if type_is_array(out.tid) {
                 elem_const = out.is_const
-                base_ptr = expr_materialize_addr(out)
+                if out.is_lval != 0 {
+                    base_ptr = expr_materialize_addr(out)
+                } else {
+                    base_ptr = out.vreg
+                    idx_res_lval = 0
+                    elem_const = 0
+                }
                 elem_tid = g_types[out.tid].inner
                 if g_mem_mode >= 1 {
                     sl_len_v = emit_const_i(g_types[out.tid].count, TID_I64)
@@ -814,11 +873,27 @@ fn lower_postfix(out: *ExprVal) {
             }
             let eptr = ir_new_vreg(type_make_ptr(elem_tid, elem_const))
             ir_emit(IROp.Add, eptr, base_ptr, off, 0, type_make_ptr(elem_tid, elem_const))
-            out.vreg = eptr
-            out.tid = elem_tid
-            out.is_lval = 1
-            out.slot_idx = -1
-            out.is_const = elem_const
+            if idx_res_lval != 0 {
+                out.vreg = eptr
+                out.tid = elem_tid
+                out.is_lval = 1
+                out.slot_idx = -1
+                out.is_const = elem_const
+            } else if type_is_aggregate(elem_tid) {
+                out.vreg = eptr
+                out.tid = elem_tid
+                out.is_lval = 0
+                out.slot_idx = -1
+                out.is_const = 0
+            } else {
+                let ev = ir_new_vreg(elem_tid)
+                ir_emit(IROp.Load, ev, eptr, -1, 0, elem_tid)
+                out.vreg = ev
+                out.tid = elem_tid
+                out.is_lval = 0
+                out.slot_idx = -1
+                out.is_const = 0
+            }
             continue
         }
 
