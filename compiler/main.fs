@@ -14,15 +14,20 @@
 // =============================================================================
 
 fn print_usage() {
-    eprint_cstr("FicshScript Compiler (ficshc) 1.0.0 — Hex-Zero Native x86-64 Toolchain\n")
+    eprint_cstr("FicshScript Compiler (ficshc) 1.0.0 — Hex-Zero Native Toolchain\n")
     eprint_cstr("Usage: ficshc [options] file1.fs [file2.fs ...]\n")
-    eprint_cstr("  -o <path>                   Output executable path\n")
-    eprint_cstr("  --target x86_64-linux       Emit native Linux ELF64 executable (default)\n")
-    eprint_cstr("  --target x86_64-windows     Emit native Windows PE32+ .exe (cross-compile!)\n")
-    eprint_cstr("  --cpu=baseline              x86-64 + SSE/SSE2/SSE3 (default, 2008+ CPUs)\n")
-    eprint_cstr("  --cpu=x86-64-v2             Add SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B\n")
-    eprint_cstr("  --cpu=x86-64-v3             Add AVX, AVX2, FMA, BMI1/BMI2, LZCNT, F16C\n")
-    eprint_cstr("  --cpu=native                Detect host capabilities via CPUID + OS XGETBV\n")
+    eprint_cstr("  -o <path>                   Output binary path\n")
+    eprint_cstr("  --target <triple>           x86_64-linux | x86_64-windows | x86_64-macos |\n")
+    eprint_cstr("                              aarch64-linux | aarch64-android | aarch64-macos\n")
+    eprint_cstr("  --shared                    Emit shared library (.so / .dylib) exporting @export fns\n")
+    eprint_cstr("  --soname <name>             Set ELF DT_SONAME (default: output basename)\n")
+    eprint_cstr("  --install-name <path>       Set Mach-O LC_ID_DYLIB (default: @loader_path/<name>)\n")
+    eprint_cstr("  --sign-id <id>              Set Mach-O LC_CODE_SIGNATURE identifier\n")
+    eprint_cstr("  --cpu=baseline              x86-64: SSE/SSE2/SSE3 (2008+); aarch64: ARMv8.0-A\n")
+    eprint_cstr("  --cpu=x86-64-v2             x86-64 + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B\n")
+    eprint_cstr("  --cpu=x86-64-v3             x86-64 + AVX, AVX2, FMA, BMI1/BMI2, LZCNT, F16C\n")
+    eprint_cstr("  --cpu=lse                   aarch64 + ARMv8.1-A LSE atomics (aliases: armv8.1-a, apple-m1)\n")
+    eprint_cstr("  --cpu=native                Detect host CPU capabilities\n")
     eprint_cstr("  -O0 / -O1 / -O2 / -O3       Optimization level (default: -O2)\n")
     eprint_cstr("  -Os / -Oz                   Optimize for executable size\n")
     eprint_cstr("  --fast-math                 Allow relaxed floating-point transformations\n")
@@ -36,6 +41,46 @@ fn print_usage() {
     eprint_cstr("  --opt-report                Print optimization & register-allocation report\n")
     eprint_cstr("  -I <dir>                    Add module import search directory\n")
     eprint_cstr("  --version                   Print compiler version\n")
+}
+
+fn parse_target_triple(s: *u8) -> bool {
+    if cstr_eq(s, "x86_64-linux") || cstr_eq(s, "linux") {
+        g_target_arch = ARCH_X86_64; g_target_os = OS_LINUX; return true
+    }
+    if cstr_eq(s, "x86_64-windows") || cstr_eq(s, "windows") || cstr_eq(s, "win64") {
+        g_target_arch = ARCH_X86_64; g_target_os = OS_WINDOWS; return true
+    }
+    if cstr_eq(s, "x86_64-macos") || cstr_eq(s, "macos-x64") {
+        g_target_arch = ARCH_X86_64; g_target_os = OS_MACOS; return true
+    }
+    if cstr_eq(s, "aarch64-linux") || cstr_eq(s, "arm64-linux") {
+        g_target_arch = ARCH_AARCH64; g_target_os = OS_LINUX; return true
+    }
+    if cstr_eq(s, "aarch64-android") || cstr_eq(s, "arm64-android") || cstr_eq(s, "android") {
+        g_target_arch = ARCH_AARCH64; g_target_os = OS_ANDROID; return true
+    }
+    if cstr_eq(s, "aarch64-macos") || cstr_eq(s, "arm64-macos") || cstr_eq(s, "macos-arm64") {
+        g_target_arch = ARCH_AARCH64; g_target_os = OS_MACOS; return true
+    }
+    return false
+}
+
+fn parse_cpu_profile(s: *u8) -> bool {
+    g_cpu_apple_m1 = 0
+    if cstr_eq(s, "baseline")   { g_cpu_profile = CPU_BASELINE; return true }
+    if cstr_eq(s, "x86-64-v2")  { g_cpu_profile = CPU_V2;       return true }
+    if cstr_eq(s, "x86-64-v3")  { g_cpu_profile = CPU_V3;       return true }
+    if cstr_eq(s, "native")     { g_cpu_profile = CPU_NATIVE;   return true }
+    if cstr_eq(s, "lse") || cstr_eq(s, "armv8.1-a") {
+        g_cpu_profile = CPU_ARM_LSE; return true
+    }
+    if cstr_eq(s, "apple-m1") {
+        g_cpu_profile = CPU_ARM_LSE; g_cpu_apple_m1 = 1; return true
+    }
+    if cstr_eq(s, "x86-64-v4") || cstr_eq(s, "avx512") {
+        die_msg("x86-64-v4 / AVX-512 is reserved for future development")
+    }
+    return false
 }
 
 fn print_opt_report() {
@@ -121,8 +166,13 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     frontend_init()
     backend_init()
 
-    g_target = host_default_target()
+    g_target_arch = host_arch()
+    g_target_os = host_default_os()
+    g_emit_shared = 0
+    g_soname = null as *u8
+    g_sign_id = null as *u8
     g_cpu_profile = CPU_BASELINE
+    g_cpu_apple_m1 = 0
     g_opt_level = 2
     g_opt_size = 0
     g_fast_math = 0
@@ -170,43 +220,46 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
             i += 1
             continue
         }
-        if cstr_eq(arg, "--target=x86_64-linux") || cstr_eq(arg, "--target=linux") {
-            g_target = TARGET_LINUX; i += 1; continue
+        if cstr_eq(arg, "--shared") {
+            g_emit_shared = 1; i += 1; continue
         }
-        if cstr_eq(arg, "--target=x86_64-windows") || cstr_eq(arg, "--target=windows") || cstr_eq(arg, "--target=win64") {
-            g_target = TARGET_WINDOWS; i += 1; continue
+        if cstr_eq(arg, "--soname") || cstr_eq(arg, "--install-name") {
+            i += 1
+            if i >= argc { die_msg("missing name after --soname / --install-name") }
+            g_soname = argv[i]; i += 1; continue
+        }
+        if cstr_eq(arg, "--sign-id") {
+            i += 1
+            if i >= argc { die_msg("missing identifier after --sign-id") }
+            g_sign_id = argv[i]; i += 1; continue
+        }
+        if cstr_len(arg) > 9 && str_eq(arg, 9, "--target=", 9) {
+            if !parse_target_triple(arg + 9) {
+                die_msg("unknown target triple (expected x86_64-linux|x86_64-windows|x86_64-macos|aarch64-linux|aarch64-android|aarch64-macos)")
+            }
+            i += 1; continue
         }
         if cstr_eq(arg, "--target") {
             i += 1
             if i >= argc { die_msg("missing target after --target") }
-            if cstr_eq(argv[i], "x86_64-linux") || cstr_eq(argv[i], "linux") {
-                g_target = TARGET_LINUX
-            } else if cstr_eq(argv[i], "x86_64-windows") || cstr_eq(argv[i], "windows") || cstr_eq(argv[i], "win64") {
-                g_target = TARGET_WINDOWS
-            } else {
-                die_msg("unknown target (expected x86_64-linux or x86_64-windows)")
+            if !parse_target_triple(argv[i]) {
+                die_msg("unknown target triple (expected x86_64-linux|x86_64-windows|x86_64-macos|aarch64-linux|aarch64-android|aarch64-macos)")
             }
-            i += 1
-            continue
+            i += 1; continue
         }
-        if cstr_eq(arg, "--cpu=baseline")   { g_cpu_profile = CPU_BASELINE; i += 1; continue }
-        if cstr_eq(arg, "--cpu=x86-64-v2")  { g_cpu_profile = CPU_V2;       i += 1; continue }
-        if cstr_eq(arg, "--cpu=x86-64-v3")  { g_cpu_profile = CPU_V3;       i += 1; continue }
-        if cstr_eq(arg, "--cpu=native")     { g_cpu_profile = CPU_NATIVE;   i += 1; continue }
-        if cstr_eq(arg, "--cpu=x86-64-v4") || cstr_eq(arg, "--cpu=avx512") {
-            die_msg("x86-64-v4 / AVX-512 is reserved for future development")
+        if cstr_len(arg) > 6 && str_eq(arg, 6, "--cpu=", 6) {
+            if !parse_cpu_profile(arg + 6) {
+                die_msg("unknown --cpu profile (expected baseline, x86-64-v2, x86-64-v3, lse, armv8.1-a, apple-m1, or native)")
+            }
+            i += 1; continue
         }
         if cstr_eq(arg, "--cpu") {
             i += 1
             if i >= argc { die_msg("missing profile after --cpu") }
-            if cstr_eq(argv[i], "baseline")      { g_cpu_profile = CPU_BASELINE }
-            else if cstr_eq(argv[i], "x86-64-v2"){ g_cpu_profile = CPU_V2 }
-            else if cstr_eq(argv[i], "x86-64-v3"){ g_cpu_profile = CPU_V3 }
-            else if cstr_eq(argv[i], "native")   { g_cpu_profile = CPU_NATIVE }
-            else if cstr_eq(argv[i], "x86-64-v4"){ die_msg("x86-64-v4 / AVX-512 is reserved for future development") }
-            else { die_msg("unknown --cpu profile (expected baseline, x86-64-v2, x86-64-v3, or native)") }
-            i += 1
-            continue
+            if !parse_cpu_profile(argv[i]) {
+                die_msg("unknown --cpu profile (expected baseline, x86-64-v2, x86-64-v3, lse, armv8.1-a, apple-m1, or native)")
+            }
+            i += 1; continue
         }
         if cstr_eq(arg, "--memory=off")        { g_mem_mode = 0; i += 1; continue }
         if cstr_eq(arg, "--memory=fast")       { g_mem_mode = 1; i += 1; continue }
@@ -249,8 +302,12 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     add_default_inc_dirs(in_files[0])
     cpu_init_profile()
     if g_out_path == null {
-        if g_target == TARGET_WINDOWS {
+        if g_target_os == OS_WINDOWS {
             g_out_path = "a.exe"
+        } else if g_emit_shared != 0 && g_target_os == OS_MACOS {
+            g_out_path = "libout.dylib"
+        } else if g_emit_shared != 0 {
+            g_out_path = "libout.so"
         } else {
             g_out_path = "a.out"
         }
@@ -303,15 +360,21 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     if g_opt_report != 0 { g_stat_ir_post = ir_count_live_insts() }
     if g_dump_ir == 1 || g_dump_ir == 3 { ir_dump_program("post-opt") }
 
-    // 5. Dual-ABI x86-64 Linear-Scan RegAlloc & Machine Code Generation
-    codegen_program()
+    // 5. Target-Specific Register Allocation & Native Machine Code Generation
+    if g_target_arch == ARCH_AARCH64 {
+        codegen_program_arm64()
+    } else {
+        codegen_program_x64()
+    }
     if g_time_passes != 0 { t7 = sys_clock_ns() }
 
     if g_dump_asm != 0 { asm_dump_program() }
 
-    // 6. Emit final native executable directly (ZERO external linker!)
-    if g_target == TARGET_WINDOWS {
+    // 6. Emit final native executable or shared library directly (ZERO external linker!)
+    if g_target_os == OS_WINDOWS {
         emit_pe64(g_out_path)
+    } else if g_target_os == OS_MACOS {
+        emit_macho64(g_out_path)
     } else {
         emit_elf64(g_out_path)
     }

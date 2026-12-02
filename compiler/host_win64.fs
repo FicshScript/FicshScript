@@ -85,8 +85,8 @@ extern "kernel32.dll" fn __ficsh_host_qpc(lpPerformanceCount: *i64) -> i32
 @link_name("QueryPerformanceFrequency")
 extern "kernel32.dll" fn __ficsh_host_qpf(lpFrequency: *i64) -> i32
 
-fn host_default_target() -> i64 {
-    return TARGET_WINDOWS
+fn host_default_os() -> i64 {
+    return OS_WINDOWS
 }
 
 fn host_init_args(argc_in: i64, argv_in: **u8) {

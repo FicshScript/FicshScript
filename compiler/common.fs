@@ -11,16 +11,23 @@
 // Written 100% in FicshScript. Compiles with fs1 (stage0) AND with itself!
 // =============================================================================
 
-const TARGET_LINUX   = 0
-const TARGET_WINDOWS = 1
+// Orthogonal target architecture & operating system identifiers
+const ARCH_X86_64  = 0
+const ARCH_AARCH64 = 1
 
-// Standardized x86-64 CPU Profiles (2008+ baseline cutoff)
-const CPU_BASELINE = 0   // x86-64 + SSE + SSE2 + SSE3 (default)
+const OS_LINUX   = 0
+const OS_WINDOWS = 1
+const OS_MACOS   = 2
+const OS_ANDROID = 3
+
+// Standardized CPU Profiles (capability-based, never manufacturing-date-based)
+const CPU_BASELINE = 0   // x86-64: SSE/SSE2/SSE3 (2008+); AArch64: strict ARMv8.0-A (LL/SC + Cortex-A53 errata)
 const CPU_V2       = 1   // x86-64-v2 (+ SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B, LAHF_SAHF)
 const CPU_V3       = 2   // x86-64-v3 (+ AVX, AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE, F16C)
-const CPU_NATIVE   = 3   // Host CPUID + OS XGETBV state detection
+const CPU_NATIVE   = 3   // Host native hardware detection
+const CPU_ARM_LSE  = 4   // AArch64 + LSE atomics (--cpu=lse / armv8.1-a / apple-m1)
 
-// CPU Feature Bitmask (capability-based, never manufacturing-date-based)
+// Disjoint 64-bit CPU Feature Bitmask: bits 0..31 = x86-64, bits 32..63 = AArch64
 const CPU_FEAT_SSE        = 1 << 0
 const CPU_FEAT_SSE2       = 1 << 1
 const CPU_FEAT_SSE3       = 1 << 2
@@ -38,6 +45,8 @@ const CPU_FEAT_BMI2       = 1 << 13
 const CPU_FEAT_LZCNT      = 1 << 14
 const CPU_FEAT_MOVBE      = 1 << 15
 const CPU_FEAT_F16C       = 1 << 16
+
+const ARM_FEAT_LSE        = 0x100000000 // bit 32: ARMv8.1-A LSE atomics (cas*/swp*/ldadd*)
 
 const CPU_MASK_BASELINE = CPU_FEAT_SSE | CPU_FEAT_SSE2 | CPU_FEAT_SSE3
 const CPU_MASK_V2 = CPU_MASK_BASELINE | CPU_FEAT_SSSE3 | CPU_FEAT_SSE4_1 | CPU_FEAT_SSE4_2 | CPU_FEAT_POPCNT | CPU_FEAT_CMPXCHG16B | CPU_FEAT_LAHF_SAHF
@@ -60,8 +69,13 @@ const ATOMIC_ACQ_REL = 3
 const ATOMIC_SEQ_CST = 4
 
 // --- Global Compiler Options ---
-var g_target: i64 = 0         // TARGET_LINUX or TARGET_WINDOWS
-var g_cpu_profile: i64 = 0    // CPU_BASELINE (default), CPU_V2, CPU_V3, CPU_NATIVE
+var g_target_arch: i64 = 0    // ARCH_X86_64 or ARCH_AARCH64
+var g_target_os: i64 = 0      // OS_LINUX, OS_WINDOWS, OS_MACOS, OS_ANDROID
+var g_emit_shared: i64 = 0    // 0=executable, 1=--shared (.so / .dylib)
+var g_soname: *u8 = 0         // optional --soname / --install-name override
+var g_sign_id: *u8 = 0        // optional --sign-id override (default constant for reproducibility)
+var g_cpu_profile: i64 = 0    // CPU_BASELINE, CPU_V2, CPU_V3, CPU_NATIVE, CPU_ARM_LSE
+var g_cpu_apple_m1: i64 = 0   // 1 if --cpu=apple-m1 (uses isb spin-wait hint)
 var g_cpu_feats: u64 = 0      // Active target ISA capability bitmask
 var g_opt_level: i64 = 2      // 0=-O0, 1=-O1, 2=-O2 (default), 3=-O3
 var g_opt_size: i64 = 0       // 0=normal, 1=-Os, 2=-Oz
@@ -123,72 +137,45 @@ fn cpu_has(feat: i64) -> bool {
     return (g_cpu_feats & (feat as u64)) != 0
 }
 
-// Detect actual host CPU + OS-enabled XSAVE capabilities via CPUID + XGETBV
-fn cpu_detect_native() -> u64 {
-    var regs: [4]u32
-    var feats: u64 = 0 as u64
+fn target_has_fma() -> bool {
+    if g_target_arch == ARCH_AARCH64 { return true }
+    return cpu_has(CPU_FEAT_FMA)
+}
 
-    __cpuid(0, 0, &regs[0])
-    let max_std = regs[0] as u64
-
-    var os_ymm_ok: bool = false
-    if max_std >= 1 {
-        __cpuid(1, 0, &regs[0])
-        let ecx = regs[2] as u64
-        let edx = regs[3] as u64
-
-        if (edx & (1 << 25)) != 0 { feats = feats | (CPU_FEAT_SSE as u64) }
-        if (edx & (1 << 26)) != 0 { feats = feats | (CPU_FEAT_SSE2 as u64) }
-        if (ecx & (1 << 0))  != 0 { feats = feats | (CPU_FEAT_SSE3 as u64) }
-        if (ecx & (1 << 9))  != 0 { feats = feats | (CPU_FEAT_SSSE3 as u64) }
-        if (ecx & (1 << 13)) != 0 { feats = feats | (CPU_FEAT_CMPXCHG16B as u64) }
-        if (ecx & (1 << 19)) != 0 { feats = feats | (CPU_FEAT_SSE4_1 as u64) }
-        if (ecx & (1 << 20)) != 0 { feats = feats | (CPU_FEAT_SSE4_2 as u64) }
-        if (ecx & (1 << 22)) != 0 { feats = feats | (CPU_FEAT_MOVBE as u64) }
-        if (ecx & (1 << 23)) != 0 { feats = feats | (CPU_FEAT_POPCNT as u64) }
-
-        // Only enable AVX/FMA/F16C/AVX2 if BOTH OSXSAVE (ECX bit 27) AND XCR0[2:1] == 0b11!
-        if (ecx & (1 << 27)) != 0 {
-            let xcr0 = __xgetbv(0)
-            if (xcr0 & (6 as u64)) == (6 as u64) {
-                os_ymm_ok = true
-            }
-        }
-        if os_ymm_ok {
-            if (ecx & (1 << 28)) != 0 { feats = feats | (CPU_FEAT_AVX as u64) }
-            if (ecx & (1 << 12)) != 0 { feats = feats | (CPU_FEAT_FMA as u64) }
-            if (ecx & (1 << 29)) != 0 { feats = feats | (CPU_FEAT_F16C as u64) }
-        }
-    }
-
-    if max_std >= 7 {
-        __cpuid(7, 0, &regs[0])
-        let ebx = regs[1] as u64
-        if (ebx & (1 << 3)) != 0 { feats = feats | (CPU_FEAT_BMI1 as u64) }
-        if (ebx & (1 << 8)) != 0 { feats = feats | (CPU_FEAT_BMI2 as u64) }
-        if os_ymm_ok && (ebx & (1 << 5)) != 0 {
-            feats = feats | (CPU_FEAT_AVX2 as u64)
-        }
-    }
-
-    __cpuid(0x80000000, 0, &regs[0])
-    let max_ext = regs[0] as u64
-    if max_ext >= (0x80000001 as u64) {
-        __cpuid(0x80000001, 0, &regs[0])
-        let eecx = regs[2] as u64
-        if (eecx & (1 << 0)) != 0 { feats = feats | (CPU_FEAT_LAHF_SAHF as u64) }
-        if (eecx & (1 << 5)) != 0 { feats = feats | (CPU_FEAT_LZCNT as u64) }
-    }
-    return feats
+fn target_has_vec256() -> bool {
+    return g_target_arch == ARCH_X86_64 && cpu_has(CPU_FEAT_AVX2)
 }
 
 fn cpu_init_profile() {
+    if g_target_arch == ARCH_AARCH64 {
+        if g_cpu_profile == CPU_V2 || g_cpu_profile == CPU_V3 {
+            die_msg("x86-64 CPU profile (--cpu=x86-64-v2/v3) cannot be used with an aarch64 target")
+        }
+        if g_cpu_profile == CPU_NATIVE {
+            if host_arch() != ARCH_AARCH64 {
+                die_msg("--cpu=native cannot be used when cross-compiling from x86_64 to aarch64")
+            }
+            g_cpu_feats = host_detect_cpu_native()
+        } else if g_cpu_profile == CPU_ARM_LSE {
+            g_cpu_feats = ARM_FEAT_LSE as u64
+        } else {
+            g_cpu_feats = 0 as u64 // strict ARMv8.0-A baseline (FP + NEON + LL/SC + Cortex-A53 errata)
+        }
+        return
+    }
+    // ARCH_X86_64
+    if g_cpu_profile == CPU_ARM_LSE {
+        die_msg("AArch64 CPU profile (--cpu=lse/armv8.1-a/apple-m1) cannot be used with an x86_64 target")
+    }
     if g_cpu_profile == CPU_V2 {
         g_cpu_feats = CPU_MASK_V2 as u64
     } else if g_cpu_profile == CPU_V3 {
         g_cpu_feats = CPU_MASK_V3 as u64
     } else if g_cpu_profile == CPU_NATIVE {
-        g_cpu_feats = cpu_detect_native()
+        if host_arch() != ARCH_X86_64 {
+            die_msg("--cpu=native cannot be used when cross-compiling from aarch64 to x86_64")
+        }
+        g_cpu_feats = host_detect_cpu_native()
     } else {
         g_cpu_feats = CPU_MASK_BASELINE as u64
     }
@@ -332,19 +319,19 @@ fn eprint_cstr(s: *u8) {
 
 fn eprint_i64(v: i64) {
     var tmp: [32]u8
-    var n = v
-    if n == 0 {
+    if v == 0 {
         eprint_cstr("0")
         return
     }
-    if n < 0 {
+    var u: u64 = v as u64
+    if v < 0 {
         eprint_cstr("-")
-        n = -n
+        u = (0 as u64) - (v as u64)
     }
     var idx: i64 = 31
-    while n > 0 {
-        tmp[idx] = ((n % 10) + 48) as u8
-        n = n / 10
+    while u > (0 as u64) {
+        tmp[idx] = (((u % (10 as u64)) as i64) + 48) as u8
+        u = u / (10 as u64)
         idx -= 1
     }
     eprint_str(&tmp[idx + 1], 31 - idx)

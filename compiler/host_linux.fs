@@ -12,8 +12,8 @@
 // and native Linux self-hosting.
 // =============================================================================
 
-fn host_default_target() -> i64 {
-    return TARGET_LINUX
+fn host_default_os() -> i64 {
+    return OS_LINUX
 }
 
 fn host_init_args(argc_in: i64, argv_in: **u8) {
