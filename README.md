@@ -1,4 +1,8 @@
-# FicshScript
+<p align="center">
+  <img src="assets/logo.svg" alt="FicshScript Logo" width="128" height="128" />
+</p>
+
+<h1 align="center">FicshScript</h1>
 
 > **Status: Pre-1.0.0 Development Milestone** — Self-hosted, hex-zero verified on Linux x86-64 with cross-compiled Windows x86-64 PE32+ suites verified under Wine and wired for native Windows GitHub Actions CI (`.github/workflows/ci.yml`). Formal `v1.0.0` tagging is reserved until native Windows CI and independent verification complete.
 
@@ -39,6 +43,7 @@ Compiles directly to **native x86-64 machine code** for **Linux ELF64** (static 
 | `tests/` | 10-step clean-room regression suite (`run_all.sh`), static/runtime memory tests, MT litmus/stress/hardening, Win64 bundle builder (`build_win64_suite.sh`), and fuzzer |
 | `benchmarks/` | Cross-toolchain benchmarks vs GCC/Clang/V (`run_benchmarks.sh`), PMU profiler (`fsprof.fs`), and reproducible MT scaling suite (`run_mt_benchmarks.sh`) |
 | `docs/` | Language specification ([spec.md](docs/spec.md)), concurrency specification ([concurrency.md](docs/concurrency.md)), and benchmark methodology ([benchmark_methodology.md](docs/benchmark_methodology.md)) |
+| `assets/` | FicshScript logo vector ([logo.svg](assets/logo.svg)), transparent PNGs (`16`–`1024 px`), and `favicon.ico` |
 | `.github/` | Automated clean-room Linux bootstrap + native Windows CI ([ci.yml](.github/workflows/ci.yml)) and pull request CLA checklist ([PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)) |
 | `LICENSE.md` / `CLA.md` / `CONTRIBUTING.md` | FicshScript Public License v1.0 ([LICENSE.md](LICENSE.md)), Contributor License Agreement ([CLA.md](CLA.md)), and contributor guide ([CONTRIBUTING.md](CONTRIBUTING.md)) |
 
