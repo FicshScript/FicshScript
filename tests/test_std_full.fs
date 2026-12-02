@@ -68,7 +68,7 @@ fn tcp_server_worker(raw: *void) -> *void {
 }
 
 fn main() -> i64 {
-    io_println("=== FicshScript 26.1.0.2 Full Stdlib Test Suite ===")
+    io_println("=== FicshScript 26.1.1.0 Full Stdlib Test Suite ===")
 
     // 1. Heap allocator: small slab, realloc grow/shrink, large mmap (>32KB)
     var p = heap_alloc(20)
