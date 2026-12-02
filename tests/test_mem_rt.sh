@@ -226,6 +226,109 @@ fn main() -> i64 {
     return sl.len
 }'
 
+# @alloc wrapper returning an inner heap_alloc pointer must preserve r.sz when arg 0 is non-int
+expect_pass "strict_alloc_wrapper_preserves_size" "--memory=strict" '
+import std.mem
+@alloc
+@inline(never)
+fn read_wrapper(tag: *const u8, out_len: *i64) -> *u8 {
+    let sz: i64 = 4096
+    let buf = heap_alloc(sz)
+    buf[0] = tag[0]
+    buf[4000] = 99 as u8
+    out_len[0] = sz
+    return buf
+}
+fn main() -> i64 {
+    let prev = heap_alloc(4096)
+    prev[0] = 1 as u8
+    heap_free(prev)
+    var n: i64 = 0
+    let p = read_wrapper("abc", &n)
+    let a = p[0]
+    let c = p[4000]
+    heap_free(p)
+    if n != 4096 || a != ('\''a'\'' as u8) || c != (99 as u8) { return 1 }
+    return 0
+}'
+
+expect_trap "strict_alloc_wrapper_catches_oob" "--memory=strict --no-mem-audit" "overflow" '
+import std.mem
+@alloc
+@inline(never)
+fn read_wrapper(tag: *const u8) -> *u8 {
+    let buf = heap_alloc(128)
+    buf[0] = tag[0]
+    return buf
+}
+fn main() -> i64 {
+    let p = read_wrapper("x")
+    p[200] = 1 as u8
+    heap_free(p)
+    return 0
+}'
+
+expect_trap "fast_alloc_wrapper_leak_preserves_size" "--memory=fast --no-mem-audit" "leaked 4096 bytes" '
+import std.mem
+@alloc
+@inline(never)
+fn read_wrapper(tag: *const u8) -> *u8 {
+    let buf = heap_alloc(4096)
+    buf[0] = tag[0]
+    return buf
+}
+fn main() -> i64 {
+    let p = read_wrapper("x")
+    let v = p[0]
+    if v == (0 as u8) { return 1 }
+    return 0
+}'
+
+# 32753..32768 byte heap_alloc goes through os_mmap/os_munmap (16-byte header pushes total > 32768);
+# freeing must set st=3 so subsequent VA reuse does not false-UAF, while <= 32752 remains slab-quarantined.
+expect_pass "strict_mmap_boundary_32753_32768" "--memory=strict" '
+import std.mem
+import std.os
+@alloc
+@inline(never)
+fn wrap_32k(tag: *const u8) -> *u8 {
+    let buf = heap_alloc(32768)
+    buf[0] = tag[0]
+    buf[32767] = 5 as u8
+    return buf
+}
+fn main() -> i64 {
+    var i: i64 = 0
+    while i < 32 {
+        let p1 = wrap_32k("k")
+        let x1 = p1[32767]
+        heap_free(p1)
+
+        let p2 = heap_alloc(32753)
+        p2[0] = 3 as u8
+        p2[32752] = 4 as u8
+        heap_free(p2)
+
+        let raw = os_mmap(40960)
+        raw[0] = 7 as u8
+        raw[16] = 8 as u8
+        raw[20000] = 9 as u8
+        let v = raw[16] + raw[20000]
+        os_munmap(raw, 40960)
+        if x1 != (5 as u8) || v != (17 as u8) { return 1 }
+        i += 1
+    }
+    return 0
+}'
+
+expect_trap "strict_slab_boundary_32752_uaf" "--memory=strict --no-mem-audit" "use-after-free" '
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(32752)
+    p[0] = 42 as u8
+    heap_free(p)
+    return p[0] as i64
+}'
 
 rm -rf "$TMP"
 echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"
