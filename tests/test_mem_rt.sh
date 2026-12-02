@@ -212,6 +212,23 @@ fn main() -> i64 {
     return sl[idx]
 }'
 
+# Fixed-size array [N]T bounds checking under --memory=fast
+expect_trap "fast_fixed_array_oob_trap" "--memory=fast" "out of bounds" '
+fn main() -> i64 {
+    var a: [4]i64
+    a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
+    var idx: i64 = 4
+    return a[idx]
+}'
+
+expect_trap "fast_fixed_array_subslice_oob_trap" "--memory=fast" "out of bounds" '
+fn main() -> i64 {
+    var a: [4]i64
+    var hi: i64 = 5
+    let sl = a[0..hi]
+    return sl.len
+}'
+
 rm -rf "$TMP"
 echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

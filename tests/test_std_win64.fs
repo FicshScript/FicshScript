@@ -24,8 +24,28 @@ struct Item {
     val: i64,
 }
 
-fn main() -> i64 {
+fn main(argc: i64, argv: **u8) -> i64 {
     io_println("=== FicshScript 1.0 Cross-Platform Stdlib Test (Win64 PE32+) ===")
+
+    // 0. Native Win64 CRT argc/argv & os_open/os_write/os_read/os_close
+    test_expect(argc >= 1 && argv != null && argv[0] != null && argv[0][0] != (0 as u8), "Win64 CRT argc/argv populated")
+    test_expect(os_open("definitely_no_such_file_ficsh.tmp", OS_O_RDONLY, 0) < 0, "Win64 os_open missing file returns < 0")
+    let fpath = "ficsh_win64_open_test.tmp"
+    let wfd = os_open(fpath, OS_O_WRONLY_CREAT_TRUNC, 0x1A4)
+    test_expect(wfd >= 0, "Win64 os_open create/write")
+    if wfd >= 0 {
+        test_eq_i64(os_write(wfd, "WinOpenOK", 9), 9, "Win64 os_write 9 bytes")
+        test_eq_i64(os_close(wfd), 0, "Win64 os_close write fd")
+        let rfd = os_open(fpath, OS_O_RDONLY, 0)
+        test_expect(rfd >= 0, "Win64 os_open read")
+        if rfd >= 0 {
+            var rbuf: [16]u8
+            let nr = os_read(rfd, &rbuf[0], 15)
+            if nr >= 0 { rbuf[nr] = 0 as u8 }
+            test_eq_i64(os_close(rfd), 0, "Win64 os_close read fd")
+            test_expect(nr == 9 && str_equal(&rbuf[0], "WinOpenOK"), "Win64 os_read round-trip exact")
+        }
+    }
 
     // 1. VirtualAlloc-backed heap_alloc / heap_realloc / heap_free
     var p = heap_alloc(32)
@@ -76,13 +96,18 @@ fn main() -> i64 {
     var mv: i64 = 0
     test_expect(map_get[i64](&mp, 42, &mv) && mv == 1337, "Win64 MapI64 get == 1337")
 
-    // 5. StrBuf + fmt_parse_i64 + Math
+    // 5. StrBuf + i64::MIN + fmt_parse_i64 + Math
     var sb: StrBuf
     strbuf_init(&sb, 16)
     defer strbuf_free(&sb)
     strbuf_push_cstr(&sb, "Win64=")
     strbuf_push_i64(&sb, -2026)
     test_expect(str_equal(strbuf_cstr(&sb), "Win64=-2026"), "Win64 StrBuf exact")
+    var sb_min: StrBuf
+    strbuf_init(&sb_min, 32)
+    defer strbuf_free(&sb_min)
+    strbuf_push_i64(&sb_min, (-9223372036854775807) - 1)
+    test_expect(str_equal(strbuf_cstr(&sb_min), "-9223372036854775808"), "Win64 StrBuf i64::MIN exact")
     var pv: i64 = 0
     test_expect(fmt_parse_i64("-2026", &pv) && pv == -2026, "Win64 fmt_parse_i64")
     test_near_f64(sin_f64(MATH_HALF_PI), 1.0, 0.0001, "Win64 sin(pi/2) == 1")

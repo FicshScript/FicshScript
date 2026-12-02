@@ -83,6 +83,21 @@ check_reject "call_non_fn" "fn main() -> i64 { let x: i64 = 5; return x(1) }"
 check_reject "baseline_rejects_avx2" "fn main() -> i64 { let v = f32x8.splat(1.0f32); return 0 }"
 check_reject "baseline_rejects_popcnt" "fn main() -> i64 { return popcnt(42 as u64) as i64 }"
 
+# 3b. Syscall hardware argument cap enforcement (>7 syscall args)
+check_reject "too_many_syscall_args" "fn main() -> i64 { return syscall(1, 2, 3, 4, 5, 6, 7, 8) }"
+
+# 3c. Existing-contract enforcement: let immutability, *const T safety, missing import
+check_reject "let_mutate_scalar" "fn main() -> i64 { let x: i64 = 1; x = 2; return x }"
+check_reject "let_mutate_compound" "fn main() -> i64 { let x: i64 = 1; x += 2; return x }"
+check_reject "let_mutate_struct_field" "struct P { x: i64 } fn main() -> i64 { let p = P { x: 1 }; p.x = 2; return p.x }"
+check_reject "const_ptr_write_idx" "fn f(p: *const i64) { p[0] = 1 } fn main() -> i64 { return 0 }"
+check_reject "const_ptr_write_deref" "fn f(p: *const i64) { *p = 1 } fn main() -> i64 { return 0 }"
+check_reject "const_ptr_write_arith" "fn f(p: *const i64) { (p + 1)[0] = 1 } fn main() -> i64 { return 0 }"
+check_reject "const_ptr_drop_const" "fn f(p: *const i64) -> *i64 { return p } fn main() -> i64 { return 0 }"
+check_reject "let_addr_drop_const" "fn f(p: *i64) { p[0] = 9 } fn main() -> i64 { let x: i64 = 1; f(&x); return x }"
+check_reject "rodata_const_write" "const ARR: [2]i64 = [1, 2]\nfn main() -> i64 { ARR[0] = 9; return 0 }"
+check_reject "missing_import_module" "import no.such.module\nfn main() -> i64 { return 0 }"
+
 # 4. Static memory auditor definite errors
 check_reject "audit_definite_leak" "@alloc extern \"libc.so.6\" fn malloc(n: i64) -> *u8\nfn main() -> i64 { let p = malloc(32); return 0 }"
 check_reject "audit_double_free" "@alloc extern \"libc.so.6\" fn malloc(n: i64) -> *u8\n@free(0) extern \"libc.so.6\" fn free(p: *u8)\nfn main() -> i64 { let p = malloc(32); free(p); free(p); return 0 }"

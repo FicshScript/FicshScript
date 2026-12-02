@@ -63,9 +63,10 @@ cat stage0/x86_64.m0 \
 chmod +x build/fs1
 echo "      OK: build/fs1 ($(wc -c < build/fs1) bytes)"
 
-COMPILER_SRCS="
+COMPILER_CORE="
   compiler/common.fs
   compiler/host_linux.fs
+  compiler/host_cpu_x64.fs
   compiler/types.fs
   compiler/lexer.fs
   compiler/ir.fs
@@ -74,6 +75,7 @@ COMPILER_SRCS="
   compiler/mem_audit.fs
   compiler/mem_rt.fs
   compiler/ir_opt.fs
+  compiler/ra_core.fs
   compiler/enc_x64.fs
   compiler/backend_x64.fs
   compiler/emit_elf64.fs
@@ -81,8 +83,11 @@ COMPILER_SRCS="
   compiler/main.fs
 "
 
+COMPILER_S1_SRCS="$COMPILER_CORE compiler/stub_backends.fs"
+COMPILER_SRCS="$COMPILER_CORE compiler/sha256.fs compiler/emit_macho64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs"
+
 echo "[5/7] Compiling Rung 4 Stage 1 (ficshc_s1) with fs1..."
-./build/fs1 -o build/ficshc_s1 $COMPILER_SRCS
+./build/fs1 -o build/ficshc_s1 $COMPILER_S1_SRCS
 echo "      OK: build/ficshc_s1 ($(wc -c < build/ficshc_s1) bytes)"
 
 echo "[6/7] Self-hosting Stage 2 & Stage 3 at -O2 (triple-stage fixpoint proof)..."

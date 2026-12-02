@@ -18,15 +18,15 @@ echo "  FicshScript 1.0.0 Clean-Room Verification & Regression Suite"
 echo "=============================================================================="
 
 echo ""
-echo "[Step 1/10] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
+echo "[Step 1/11] Clean-room hex-zero bootstrap (zero external CCs/AS/LD)..."
 rm -rf build
 ./bootstrap.sh
 
 echo ""
-echo "[Step 2/10] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
+echo "[Step 2/11] Verifying SHA-256 self-hosting fixpoint (--memory=fast & --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
-COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/ir_opt.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
 ./build/ficshc -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s2
 ./build/ficshc_off_s2 -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s3
 sha256sum build/ficshc_off_s2 build/ficshc_off_s3
@@ -34,7 +34,7 @@ cmp build/ficshc_off_s2 build/ficshc_off_s3
 echo "  OK: Both --memory=fast and --memory=off fixpoints are bit-for-bit identical!"
 
 echo ""
-echo "[Step 3/10] Auditing baseline x86-64 (2008+) ISA purity (ZERO post-SSE3 insns)..."
+echo "[Step 3/11] Auditing baseline x86-64 (2008+) ISA purity (ZERO post-SSE3 insns)..."
 FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
 if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: Non-baseline instruction detected in build/ficshc!"
@@ -48,9 +48,17 @@ fi
 echo "  OK: ZERO SSE4.1/4.2/POPCNT/BMI/AVX/FMA instructions in baseline binaries!"
 
 echo ""
-echo "[Step 4/10] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E opt suites..."
+echo "[Step 4/11] Phase 1 language, Dual-ABI, generics, CPU profiles & Phase B-E opt suites..."
 ./build/ficshc -O2 tests/test_phase1.fs -o build/test_phase1
 ./build/test_phase1
+rm -rf build/mod_iso_test && mkdir -p build/mod_iso_test/a build/mod_iso_test/b
+printf 'const VAL = 10\nenum Tag { Kind = 100 }\nstruct Node { x: i64 }\nfn make() -> Node { return Node { x: VAL + Tag.Kind } }\n' > build/mod_iso_test/a/util.fs
+printf 'const VAL = 20\nenum Tag { Kind = 200 }\nstruct Node { x: i64, y: i64 }\nfn make() -> Node { return Node { x: VAL, y: Tag.Kind } }\n' > build/mod_iso_test/b/util.fs
+printf 'import a.util as au\nimport b.util as bu\nfn main() -> i64 {\n    let na: au.Node = au.make()\n    let nb: bu.Node = bu.make()\n    let la = au.Node { x: au.VAL + au.Tag.Kind }\n    let lb = bu.Node { x: bu.VAL, y: bu.Tag.Kind }\n    if sizeof(au.Node) != 8 || sizeof(bu.Node) != 16 { return 1 }\n    if na.x != 110 || la.x != 110 || nb.x != 20 || nb.y != 200 || lb.x != 20 || lb.y != 200 { return 2 }\n    return 0\n}\n' > build/mod_iso_test/main.fs
+./build/ficshc -O2 -I build/mod_iso_test build/mod_iso_test/main.fs -o build/mod_iso_test/app
+./build/mod_iso_test/app
+rm -rf build/mod_iso_test
+echo "  OK: Same-basename multi-module isolation (a/util.fs vs b/util.fs) passed!"
 ./build/ficshc -O2 --cpu=x86-64-v3 tests/test_phase2_avx2.fs -o build/test_phase2_avx2_v3
 if grep -q "avx2" /proc/cpuinfo 2>/dev/null && grep -q "fma" /proc/cpuinfo 2>/dev/null; then
     ./build/test_phase2_avx2_v3
@@ -90,20 +98,20 @@ fi
 echo "  OK: Phase D auto-vectorization + runtime alias guard passed across all CPU profiles!"
 
 echo ""
-echo "[Step 5/10] Verifying native ELF64 debug symbol table (objdump -t)..."
+echo "[Step 5/11] Verifying native ELF64 debug symbol table (objdump -t)..."
 objdump -t build/test_phase1 | grep -q " main$"
 echo "  OK: Native ELF64 .symtab resolves FicshScript symbols!"
 
 echo ""
-echo "[Step 6/10] Static CFG Memory Auditor regression suite..."
+echo "[Step 6/11] Static CFG Memory Auditor regression suite..."
 ./tests/test_mem_audit.sh
 
 echo ""
-echo "[Step 7/10] Tiered Runtime Memory Verification regression suite (all 4 modes)..."
+echo "[Step 7/11] Tiered Runtime Memory Verification regression suite (all 4 modes)..."
 ./tests/test_mem_rt.sh
 
 echo ""
-echo "[Step 8/10] Full Cross-Platform Stdlib suite (Linux all 4 modes + Win64 PE32+ under Wine)..."
+echo "[Step 8/11] Full Cross-Platform Stdlib suite (Linux all 4 modes + Win64 PE32+ under Wine)..."
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
     ./build/test_std_full_$mode
@@ -119,13 +127,14 @@ if command -v wine >/dev/null 2>&1; then
     WINEDEBUG=-all wine build/test_std_win64_o3.exe
     ./build/ficshc -Oz --target=x86_64-windows tests/test_std_win64.fs -o build/test_std_win64_oz.exe
     WINEDEBUG=-all wine build/test_std_win64_oz.exe
+    rm -f ficsh_win64_open_test.tmp
     echo "  OK: Win64 PE32+ cross-compiled executables verified under Wine (-O2/-O3/-Oz, all 4 memory modes)!"
 else
     echo "  (wine not installed; skipping Win64 runtime execution)"
 fi
 
 echo ""
-echo "[Step 9/10] First-Class Multithreading: atomics, litmus, stress (all 4 memory modes + Wine)..."
+echo "[Step 9/11] First-Class Multithreading: atomics, litmus, stress (all 4 memory modes + Wine)..."
 # 9a. Verify compile-time rejection of invalid atomic memory orderings
 for bad_code in \
     'fn main() -> i64 { var x: i64 = 0; return atomic_load_ord(&x, 2) }' \
@@ -192,8 +201,12 @@ if command -v wine >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "[Step 10/10] Malformed-input & CLI fuzz diagnostic suite (zero crashes)..."
+echo "[Step 10/11] Malformed-input & CLI fuzz diagnostic suite (zero crashes)..."
 ./tests/test_fuzz_errors.sh
+
+echo ""
+echo "[Step 11/11] Multi-platform cross-target, .so dlopen/dlsym & Mach-O/ARM64 audit..."
+./tests/test_cross_targets.sh
 
 echo ""
 echo "=============================================================================="

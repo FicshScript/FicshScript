@@ -9,7 +9,7 @@
 // FicshScript Core Verification Test Suite (compiled by Rung 3: fs1)
 // =============================================================================
 
-import std.test_noop
+import std.testing
 
 const MAGIC = (10 + 11) * 2
 const ARR_N = 8

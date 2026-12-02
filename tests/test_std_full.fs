@@ -227,5 +227,12 @@ fn main() -> i64 {
         test_eq_i64(sarg.ok, 1, "TCP server validated PING-FS")
     }
 
+    // i64::MIN formatting regression test
+    var sb_min: StrBuf
+    strbuf_init(&sb_min, 32)
+    defer strbuf_free(&sb_min)
+    strbuf_push_i64(&sb_min, (-9223372036854775807) - 1)
+    test_expect(str_equal(strbuf_cstr(&sb_min), "-9223372036854775808"), "StrBuf i64::MIN exact")
+
     return test_finish()
 }
