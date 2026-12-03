@@ -22,6 +22,39 @@ struct Item {
     val: i64,
 }
 
+// floor_f64 / sin_f64 / cos_f64 on |x| >= 2^52, +/-inf and NaN (fixed in 26.1.2.1).
+// Inputs are built from exact power-of-two arithmetic; references are libm values.
+fn check_std_math_edges() {
+    let zero = 0.0
+    let inf = 1.0 / zero
+    let nan = zero / zero
+    let p52 = 4503599627370496.0
+    let p64 = p52 * 4096.0
+    var p960 = p64
+    var k: i64 = 0
+    while k < 14 {
+        p960 = p960 * p64
+        k += 1
+    }
+    test_expect(floor_f64(2.5) == 2.0 && floor_f64(-2.5) == -3.0 && floor_f64(-0.5) == -1.0, "floor_f64 small values")
+    test_expect(floor_f64(p52 - 0.5) == p52 - 1.0 && floor_f64(0.5 - p52) == -p52, "floor_f64 just below 2^52")
+    test_expect(floor_f64(p64) == p64 && floor_f64(-p64) == -p64, "floor_f64(+/-2^64) unchanged")
+    test_expect(floor_f64(p960) == p960, "floor_f64(2^960) unchanged")
+    test_expect(floor_f64(inf) == inf && floor_f64(-inf) == -inf, "floor_f64(+/-inf) unchanged")
+    let fl_nan = floor_f64(nan)
+    test_expect(fl_nan != fl_nan, "floor_f64(nan) is nan")
+    let s_inf = sin_f64(inf)
+    let c_ninf = cos_f64(-inf)
+    let s_nan = sin_f64(nan)
+    test_expect(s_inf != s_inf && c_ninf != c_ninf && s_nan != s_nan, "sin/cos of inf and nan are nan")
+    test_near_f64(sin_f64(1048576.0), 0.3304931400217347, 0.000001, "sin(2^20)")
+    test_near_f64(sin_f64(p64), 0.023598509904439558, 0.000001, "sin(2^64)")
+    test_near_f64(sin_f64(-p64), -0.023598509904439558, 0.000001, "sin(-2^64)")
+    test_near_f64(cos_f64(p64), -0.9997215163885841, 0.000001, "cos(2^64)")
+    test_near_f64(sin_f64(p960), 0.7525600564617423, 0.000001, "sin(2^960)")
+    test_near_f64(cos_f64(p960), -0.6585236225210901, 0.000001, "cos(2^960)")
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     io_println("=== FicshScript 26.1.2.0 Cross-Platform Stdlib Test (Win64 PE32+) ===")
 
@@ -111,6 +144,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var pv: i64 = 0
     test_expect(fmt_parse_i64("-2026", &pv) && pv == -2026, "Win64 fmt_parse_i64")
     test_near_f64(sin_f64(MATH_HALF_PI), 1.0, 0.0001, "Win64 sin(pi/2) == 1")
+    check_std_math_edges()
 
     return test_finish()
 }

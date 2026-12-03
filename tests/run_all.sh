@@ -141,8 +141,13 @@ echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 unde
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
     ./build/test_std_full_$mode
+    ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_std_f64_print.fs -o build/test_std_f64_print_$mode
+    ./build/test_std_f64_print_$mode | cmp - tests/test_std_f64_print.expected
 done
+echo "  ok: io_print_f64 golden output (nan/inf/>= 2^63) matches in all 4 memory modes"
 if command -v wine >/dev/null 2>&1; then
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_std_f64_print.fs -o build/test_std_f64_print.exe
+    WINEDEBUG=-all wine build/test_std_f64_print.exe | cmp - tests/test_std_f64_print.expected
     ./build/ficshc -O2 --target=x86_64-windows tests/test_abi_win64.fs -o build/test_abi_win64.exe
     WINEDEBUG=-all wine build/test_abi_win64.exe
     for mode in fast strict provenance off; do

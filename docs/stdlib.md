@@ -65,7 +65,7 @@ Unbuffered writing to `OS_STDOUT` and `OS_STDERR`. Strings are NUL-terminated `*
 | `io_eprintln(s: *const u8)` | Writes `s` followed by `\n` to stderr. |
 | `io_print_i64(v: i64)` | Writes signed decimal `v` to stdout (handles `i64` min safely). |
 | `io_print_hex(v: u64)` | Writes 16-digit `0x`-prefixed lowercase hex to stdout. |
-| `io_print_f64(v_in: f64, decimals: i64)` | Writes `v_in` to stdout with `decimals` fractional digits. |
+| `io_print_f64(v_in: f64, decimals: i64)` | Writes `v_in` to stdout with `decimals` truncated fractional digits. Prints `nan`, `inf`/`-inf`, and the exact integer digits of magnitudes >= 2^63. |
 
 ## `std.fmt`
 
@@ -207,8 +207,8 @@ Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`.
 | `min_i64(a: i64, b: i64) -> i64` / `max_i64(a: i64, b: i64) -> i64` | Integer min/max. |
 | `abs_i64(x: i64) -> i64`, `abs_f64(x: f64) -> f64`, `abs_f32(x: f32) -> f32` | Absolute value. |
 | `clamp_f64(x: f64, lo: f64, hi: f64) -> f64`, `clamp_f32(x: f32, lo: f32, hi: f32) -> f32` | Clamps `x` to `[lo, hi]`. |
-| `floor_f64(x: f64) -> f64` | Largest integral `f64` <= `x`. |
-| `sin_f64(x_in: f64) -> f64`, `cos_f64(x: f64) -> f64` | Range-reduced 11th-order Taylor sine and cosine. |
+| `floor_f64(x: f64) -> f64` | Largest integral `f64` <= `x`. Returns `x` unchanged when `abs(x) >= 2^52`, `+/-inf` or NaN. |
+| `sin_f64(x_in: f64) -> f64`, `cos_f64(x: f64) -> f64` | 11th-order Taylor sine and cosine (absolute error < 6e-8) with exact Payne-Hanek range reduction for `abs(x) >= 2^20`; NaN for `+/-inf` and NaN. |
 | `dot_f32x4(a: f32x4, b: f32x4) -> f32` | 4-lane SIMD dot product (`f32x4.hadd(a * b)`). |
 | `struct Rng64 { state: u64 }` | PRNG state struct. |
 | `rng_init(r: *Rng64, seed: u64)` | Seeds xorshift64* (replaces seed `0` with a non-zero default). |

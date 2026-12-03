@@ -90,17 +90,85 @@ fn io_print_hex(v: u64) {
     io_write_all(OS_STDOUT, &buf[0], 18)
 }
 
+union _IoF64Bits { f: f64, u: u64 }
+
+// Exact decimal digits of a finite f64 >= 2^63, given its bit pattern. Such values are
+// m * 2^e with m < 2^53 and 11 <= e <= 971, so at most 309 digits (35 base-1e9 limbs).
+fn _io_print_f64_big(bits: u64) {
+    var limbs: [36]i64
+    var n: i64 = 0
+    var m = ((bits & (0x000FFFFFFFFFFFFF as u64)) | (0x0010000000000000 as u64)) as i64
+    while m != 0 && n < 36 {
+        limbs[n] = m % 1000000000
+        m = m / 1000000000
+        n += 1
+    }
+    var e = (((bits >> 52) & (0x7FF as u64)) as i64) - 1075
+    while e > 0 {
+        var sh = e
+        if sh > 29 { sh = 29 }
+        var carry: i64 = 0
+        var i: i64 = 0
+        while i < n && i < 36 {
+            let t = (limbs[i] << sh) + carry
+            limbs[i] = t % 1000000000
+            carry = t / 1000000000
+            i += 1
+        }
+        while carry != 0 && n < 36 {
+            limbs[n] = carry % 1000000000
+            carry = carry / 1000000000
+            n += 1
+        }
+        e -= sh
+    }
+    var j = n - 1  // n >= 1 because m >= 2^52
+    if j < 0 { j = 0 }
+    io_print_i64(limbs[j])
+    var buf: [9]u8
+    j -= 1
+    while j >= 0 {
+        var x = limbs[j]
+        var k: i64 = 8
+        while k >= 0 {
+            buf[k] = ((x % 10) + 48) as u8
+            x = x / 10
+            k -= 1
+        }
+        io_write_all(OS_STDOUT, &buf[0], 9)
+        j -= 1
+    }
+}
+
+// Fixed-point output with `decimals` truncated fractional digits. NaN prints "nan" and
+// infinities "inf"/"-inf"; magnitudes >= 2^63 print their exact integer digits.
 @no_bounds_check
 fn io_print_f64(v_in: f64, decimals: i64) {
+    var bits: _IoF64Bits
+    bits.f = v_in
+    let mag = bits.u & (0x7FFFFFFFFFFFFFFF as u64)
+    if mag > (0x7FF0000000000000 as u64) {
+        io_write_all(OS_STDOUT, "nan", 3)
+        return
+    }
     var v = v_in
     if v < 0.0 {
         io_write_all(OS_STDOUT, "-", 1)
         v = -v
     }
-    let whole = v as i64
-    io_print_i64(whole)
+    if mag == (0x7FF0000000000000 as u64) {
+        io_write_all(OS_STDOUT, "inf", 3)
+        return
+    }
+    var frac: f64 = 0.0
+    if v < 9223372036854775808.0 {
+        let whole = v as i64
+        io_print_i64(whole)
+        frac = v - (whole as f64)
+    } else {
+        _io_print_f64_big(mag)  // >= 2^63 is integral, so frac stays 0
+    }
     if decimals <= 0 { return }
-    var frac = v - (whole as f64)
     var fbuf: [64]u8
     fbuf[0] = '.' as u8
     var pos: i64 = 1
