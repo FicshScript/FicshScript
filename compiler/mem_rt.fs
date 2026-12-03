@@ -3152,6 +3152,8 @@ fn mem_rt_instrument_fn(fi: i64) {
                         str_eq_cstr(fn_p, fn_l, "mem_cmp_bytes") ||
                         str_eq_cstr(fn_p, fn_l, "os_mmap") ||
                         str_eq_cstr(fn_p, fn_l, "os_munmap") ||
+                        str_eq_cstr(fn_p, fn_l, "sys_mmap") ||
+                        str_eq_cstr(fn_p, fn_l, "sys_munmap") ||
                         (g_funcs[fi].alloc_flags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) != 0
     let skip_internal_alloc_hooks = str_eq_cstr(fn_p, fn_l, "heap_alloc") ||
                                     ((g_funcs[fi].alloc_role == AllocRole.Alloc || g_funcs[fi].alloc_role == AllocRole.Free) && g_funcs[fi].alloc_domain != (0 as u64)) ||
@@ -3170,6 +3172,8 @@ fn mem_rt_instrument_fn(fi: i64) {
                                     str_eq_cstr(fn_p, fn_l, "heap_free_large") ||
                                     str_eq_cstr(fn_p, fn_l, "os_mmap") ||
                                     str_eq_cstr(fn_p, fn_l, "os_munmap") ||
+                                    str_eq_cstr(fn_p, fn_l, "sys_mmap") ||
+                                    str_eq_cstr(fn_p, fn_l, "sys_munmap") ||
                                     str_eq_cstr(fn_p, fn_l, "arena_init") ||
                                     str_eq_cstr(fn_p, fn_l, "arena_destroy") ||
                                     str_eq_cstr(fn_p, fn_l, "arena_reset") ||
