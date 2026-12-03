@@ -898,7 +898,13 @@ fn codegen_fn(fi: i64) {
     g_mc_cold_cnt = 0
 
     // 16-byte align function entry (omit padding at -Oz for minimal binary size)
-    if g_opt_size < 2 {
+    if g_mem_mode >= 2 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
+        // Emit 4-byte CFI signature magic word immediately before 16-byte aligned entry ([fn - 4])
+        buf_align(&g_code, 16)
+        var pn: i64 = 0
+        while pn < 12 { buf_u8(&g_code, 0x90); pn += 1 }
+        buf_u32(&g_code, cfi_sig_hash_fn(fi))
+    } else if g_opt_size < 2 {
         buf_align(&g_code, 16)
     }
     g_funcs[fi].code_off = g_code.len
@@ -934,6 +940,8 @@ fn codegen_fn(fi: i64) {
             while si2 < cnt {
                 let sop = g_ir[start + si2].op
                 if sop == IROp.BoundsTrap || sop == IROp.NullTrap || sop == IROp.MemCheck || sop == IROp.ProvCheck ||
+                   (sop >= IROp.AddOvfTrap && sop <= IROp.ShlOvfTrap) ||
+                   (sop >= IROp.MemCheckRange && sop <= IROp.RaceCheck) ||
                    sop == IROp.SlotLoad || sop == IROp.SlotStore || sop == IROp.LeaLocal {
                     fl_ok = false; break
                 }
@@ -2303,15 +2311,20 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.MemCheck {
-            // Inline MRU fast path (0 calls on hit) + out-of-line preserve-all cold stub (0 RA clobbers!)
-            if g_rt_fn_check_access >= 0 && g_rt_gl_mru_base >= 0 && g_rt_gl_mru_size >= 0 {
+            // Inline 16-entry L1 MRU fast path (0 calls on hit) + out-of-line preserve-all cold stub (0 RA clobbers!)
+            if g_rt_fn_check_access >= 0 && g_rt_gl_mru_base >= 0 {
                 var asz = inst.imm
                 if asz <= 0 { asz = 1 }
                 load_gpr_into(inst.a, REG_RAX)
-                let p_mb = enc_sub_r64_rip(REG_RAX)
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_shift_imm(5, REG_RDX, 12)
+                enc_imul_rri(REG_RDX, REG_RDX, 69905)  // 0x11111 mixes 4KB/64KB/1MB/16MB/256MB strides
+                enc_shift_imm(5, REG_RDX, 15)
+                enc_alu_ri(4, REG_RDX, 30)             // slot * 2 (0, 2, .., 30)
+                let p_mb = enc_lea_rip(REG_RCX)
                 add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
-                let p_ms = enc_mov_r64_rip(REG_RCX)
-                add_reloc(RelocKind.GlobalBss, p_ms, g_globals[g_rt_gl_mru_size].bss_off)
+                enc_sub_r64_sib(REG_RAX, REG_RCX, REG_RDX, 8, 0) // p - mru_base[slot]
+                enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 8)
                 if asz <= 2147483647 {
                     enc_alu_ri(5, REG_RCX, asz)        // sub rcx, asz (CF=1 if mru_size < asz)
                 } else {
@@ -2321,36 +2334,159 @@ fn codegen_fn(fi: i64) {
                 let j_lo = enc_jcc_rel32(2)            // jb .cold_mc
                 enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp rax, rcx
                 let j_hi = enc_jcc_rel32(7)            // ja .cold_mc
-                ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 0, inst.a, -1, asz, inst.aux)
+                var cold_asz = asz
+                if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
+                ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 0, inst.a, -1, cold_asz, inst.aux & 536870911)
             }
             i += 1
             continue
         }
         if op == IROp.ProvCheck {
-            // Inline MRU provenance fast path (0 calls on hit) + out-of-line preserve-all cold stub
-            if g_rt_fn_check_prov >= 0 && g_rt_gl_mru_base >= 0 && g_rt_gl_mru_size >= 0 {
+            // Inline 16-entry L1 MRU provenance fast path (0 calls on hit) + out-of-line preserve-all cold stub
+            if g_rt_fn_check_prov >= 0 && g_rt_gl_mru_base >= 0 {
                 var asz = inst.imm
-                if asz <= 0 { asz = 1 }
-                let p_mb = enc_mov_r64_rip(REG_RAX)
+                if asz < 0 { asz = 1 }
+                load_gpr_into(inst.a, REG_RAX)         // bp
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_shift_imm(5, REG_RDX, 12)
+                enc_imul_rri(REG_RDX, REG_RDX, 69905)
+                enc_shift_imm(5, REG_RDX, 15)
+                enc_alu_ri(4, REG_RDX, 30)             // slot(bp) * 2
+                let p_mb = enc_lea_rip(REG_RCX)
                 add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
-                let p_ms = enc_mov_r64_rip(REG_RCX)
-                add_reloc(RelocKind.GlobalBss, p_ms, g_globals[g_rt_gl_mru_size].bss_off)
-                load_gpr_into(inst.a, REG_RDX)         // bp
-                enc_alu_rr(0x29, REG_RDX, REG_RAX)     // bp - mru_base
-                enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (bp - base), size
+                enc_load64_sib(REG_R11, REG_RCX, REG_RDX, 8, 0)
+                enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 8)
+                enc_alu_rr(0x29, REG_RAX, REG_R11)     // bp - mru_base[slot]
+                enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp (bp - base), size
                 let j_bp = enc_jcc_rel32(3)            // jae .cold_mc (also catches size == 0)
                 load_gpr_into(inst.b, REG_RDX)         // dp
-                enc_alu_rr(0x29, REG_RDX, REG_RAX)     // dp - mru_base
+                enc_alu_rr(0x29, REG_RDX, REG_R11)     // dp - mru_base[slot]
                 if asz <= 2147483647 {
                     enc_alu_ri(5, REG_RCX, asz)
                 } else {
-                    enc_mov_ri64(REG_R11, asz)
-                    enc_alu_rr(0x29, REG_RCX, REG_R11)
+                    enc_mov_ri64(REG_RAX, asz)
+                    enc_alu_rr(0x29, REG_RCX, REG_RAX)
                 }
                 let j_sz = enc_jcc_rel32(2)            // jb .cold_mc
                 enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (dp - base), size - asz
                 let j_dp = enc_jcc_rel32(7)            // ja .cold_mc
-                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, asz, inst.aux)
+                var cold_asz = asz
+                if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
+                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, inst.aux & 536870911)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.AddOvfTrap || op == IROp.SubOvfTrap || op == IROp.MulOvfTrap || op == IROp.ShlOvfTrap {
+            load_gpr_into(inst.a, REG_RAX)
+            load_gpr_into(inst.b, REG_RCX)
+            if op == IROp.AddOvfTrap {
+                enc_alu_rr(0x01, REG_RAX, REG_RCX)
+                var cc: i64 = 0
+                if inst.aux != 0 { cc = 2 }
+                let j_ovf = enc_jcc_rel32(cc)
+                ra_push_cold_trap(j_ovf, 8, inst.imm)
+            } else if op == IROp.SubOvfTrap {
+                enc_alu_rr(0x29, REG_RAX, REG_RCX)
+                var cc: i64 = 0
+                if inst.aux != 0 { cc = 2 }
+                let j_ovf = enc_jcc_rel32(cc)
+                ra_push_cold_trap(j_ovf, 8, inst.imm)
+            } else if op == IROp.MulOvfTrap {
+                if inst.aux != 0 {
+                    enc_mul_r(REG_RCX)
+                    let j_ovf = enc_jcc_rel32(2)
+                    ra_push_cold_trap(j_ovf, 8, inst.imm)
+                } else {
+                    enc_imul_rr(REG_RAX, REG_RCX)
+                    let j_ovf = enc_jcc_rel32(0)
+                    ra_push_cold_trap(j_ovf, 8, inst.imm)
+                }
+            } else {
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_alu_ri(7, REG_RCX, 63)
+                let j_sh = enc_jcc_rel32(7)
+                ra_push_cold_trap(j_sh, 8, inst.imm)
+                enc_shift_cl(4, REG_RAX)
+                enc_mov_rr(REG_R11, REG_RAX)
+                if inst.aux != 0 { enc_shift_cl(5, REG_R11) }
+                else             { enc_shift_cl(7, REG_R11) }
+                enc_alu_rr(0x39, REG_R11, REG_RDX)
+                let j_ovf = enc_jcc_rel32(5)
+                ra_push_cold_trap(j_ovf, 8, inst.imm)
+            }
+            store_gpr_from(inst.dst, REG_RAX)
+            i += 1
+            continue
+        }
+        if op == IROp.CfiCheck {
+            if g_emit_shared == 0 && g_cfi_first_fn >= 0 && g_cfi_last_fn >= 0 {
+                load_gpr_into(inst.a, REG_RAX)
+                enc_alu_rr(0x85, REG_RAX, REG_RAX)
+                let j_null = enc_jcc_rel32(4)
+                ra_push_cold_trap(j_null, 2, inst.aux)
+                let p_lo = enc_lea_rip(REG_RDX)
+                add_reloc(RelocKind.FnAddr, p_lo, g_cfi_first_fn)
+                enc_alu_rr(0x39, REG_RAX, REG_RDX)
+                let j_lo = enc_jcc_rel32(2)
+                ra_push_cold_trap(j_lo, 15, inst.aux)
+                let p_hi = enc_lea_rip(REG_RDX)
+                add_reloc(RelocKind.FnAddr, p_hi, g_cfi_last_fn)
+                enc_alu_rr(0x39, REG_RAX, REG_RDX)
+                let j_hi = enc_jcc_rel32(7)
+                ra_push_cold_trap(j_hi, 15, inst.aux)
+                enc_load32_u(REG_RCX, REG_RAX, -4)
+                enc_alu32_ri(7, REG_RCX, inst.imm)
+                let j_sig = enc_jcc_rel32(5)
+                ra_push_cold_trap(j_sig, 15, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.MemCheckRange {
+            if g_rt_fn_check_range >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 2, inst.a, inst.b, inst.imm, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.ProvExpose {
+            if g_rt_fn_prov_expose >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 3, inst.a, -1, 0, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.ProvFromInt {
+            if g_rt_fn_prov_from_int >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 4, inst.a, -1, 0, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.StackObjPush {
+            if g_rt_fn_stack_push >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 5, inst.a, -1, inst.imm, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.StackObjPop {
+            if g_rt_fn_stack_pop >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 6, -1, -1, inst.imm, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.RaceCheck {
+            if g_rt_fn_race_check >= 0 {
+                let jp = enc_jmp_rel32()
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 7, inst.a, -1, inst.imm, inst.aux)
             }
             i += 1
             continue
@@ -2613,7 +2749,8 @@ fn codegen_fn(fi: i64) {
         if is_win { enc_alu_ri(5, REG_RSP, 40) }
         else      { enc_alu_ri(5, REG_RSP, 8) }
 
-        if g_mc_cold_prov[mi] != 0 {
+        let mck = g_mc_cold_prov[mi]
+        if mck == 1 {
             // Load va -> R11 and vb -> RAX BEFORE touching arg regs (neither R11 nor RAX is RA-allocated!)
             load_gpr_into(g_mc_cold_va[mi], REG_R11)
             load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
@@ -2631,6 +2768,69 @@ fn codegen_fn(fi: i64) {
             }
             let pc = enc_call_rel32()
             add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        } else if mck == 2 {
+            // MemCheckRange(ptr, len, flags, line)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if g_mc_cold_vb[mi] >= 0 {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            } else {
+                enc_mov_ri64(REG_RAX, g_mc_cold_sz[mi] >> 4)
+            }
+            let rflags = g_mc_cold_sz[mi] & 15
+            if is_win {
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_mov_ri64(REG_R8, rflags)
+                enc_mov_ri64(REG_R9, g_mc_cold_line[mi])
+            } else {
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_rr(REG_RSI, REG_RAX)
+                enc_mov_ri64(REG_RDX, rflags)
+                enc_mov_ri64(REG_RCX, g_mc_cold_line[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_range)
+        } else if mck == 3 || mck == 4 {
+            // ProvExpose / ProvFromInt(ptr, line)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if is_win {
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+            } else {
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_ri64(REG_RSI, g_mc_cold_line[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            if mck == 3 { add_reloc(RelocKind.FnCall, pc, g_rt_fn_prov_expose) }
+            else        { add_reloc(RelocKind.FnCall, pc, g_rt_fn_prov_from_int) }
+        } else if mck == 5 || mck == 7 {
+            // StackObjPush(addr, sz, line) / RaceCheck(ptr, flags_sz, line)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if is_win {
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_ri64(REG_RDX, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_R8, g_mc_cold_line[mi])
+            } else {
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_ri64(REG_RSI, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            if mck == 5 { add_reloc(RelocKind.FnCall, pc, g_rt_fn_stack_push) }
+            else        { add_reloc(RelocKind.FnCall, pc, g_rt_fn_race_check) }
+        } else if mck == 6 {
+            // StackObjPop(cnt)
+            if is_win {
+                enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
+            } else {
+                enc_mov_ri64(REG_RDI, g_mc_cold_sz[mi])
+                enc_mov_ri64(REG_RAX, 0)
+            }
+            let pc = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, pc, g_rt_fn_stack_pop)
         } else {
             load_gpr_into(g_mc_cold_va[mi], REG_R11)
             if is_win {
@@ -2743,6 +2943,16 @@ fn codegen_program_x64() {
         }
     }
 
+    g_cfi_first_fn = -1
+    g_cfi_last_fn = -1
+    var cfi_s: i64 = 0
+    while cfi_s < g_func_cnt {
+        if g_funcs[cfi_s].defined != 0 {
+            if g_cfi_first_fn < 0 { g_cfi_first_fn = cfi_s }
+            g_cfi_last_fn = cfi_s
+        }
+        cfi_s += 1
+    }
     var fi: i64 = 0
     while fi < g_func_cnt {
         if g_funcs[fi].defined != 0 {

@@ -176,6 +176,7 @@ fn sys_write(fd: i64, buf: *u8, len: i64) -> i64 {
     return nwritten as i64
 }
 
+@no_mem_audit
 fn sys_open(path: *u8, flags: i64, mode: i64) -> i64 {
     var access: u32 = 0x80000000 as u32 // GENERIC_READ
     var share: u32  = 1 as u32          // FILE_SHARE_READ
@@ -191,6 +192,7 @@ fn sys_open(path: *u8, flags: i64, mode: i64) -> i64 {
     return hv
 }
 
+@no_mem_audit
 fn sys_close(fd: i64) -> i64 {
     if fd <= 2 { return 0 }
     let ok = __ficsh_host_close_handle(fd as *void)
@@ -198,6 +200,7 @@ fn sys_close(fd: i64) -> i64 {
     return 0
 }
 
+@no_mem_audit
 fn sys_mmap(len: i64) -> *u8 {
     // MEM_COMMIT (0x1000) | MEM_RESERVE (0x2000) = 0x3000, PAGE_READWRITE = 0x04
     let p = __ficsh_host_valloc(null as *void, len as u64, 0x3000 as u32, 0x04 as u32)
@@ -208,6 +211,7 @@ fn sys_mmap(len: i64) -> *u8 {
     return p
 }
 
+@no_mem_audit
 fn sys_munmap(ptr: *u8, len: i64) {
     if ptr != null && len > 0 {
         // MEM_RELEASE = 0x8000 (dwSize must be 0)

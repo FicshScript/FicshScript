@@ -35,11 +35,15 @@ fn print_usage() {
     eprint_cstr("  -Os / -Oz                   Optimize for executable size\n")
     eprint_cstr("  --fast-math                 Allow relaxed floating-point transformations\n")
     eprint_cstr("  --single-threaded           Compile out allocator & verifier thread locks\n")
-    eprint_cstr("  --memory=fast|strict|provenance|off   Runtime verification mode (default: fast)\n")
+    eprint_cstr("  --memory=fast|strict|provenance|tsan|full|off   Runtime verification mode (default: fast)\n")
     eprint_cstr("  --no-mem-audit              Disable compile-time static alloc/free auditor\n")
     eprint_cstr("  --mem-warnings-as-errors    Promote static memory warnings to errors\n")
+    eprint_cstr("  --mem-strict-static         Reject statically unprovable memory/race hazards\n")
+    eprint_cstr("  --no-proof-elision          Force runtime checks even when statically proven safe\n")
     eprint_cstr("  --no-mem-warnings           Suppress non-fatal static memory warnings\n")
-    eprint_cstr("  -Wno-mem-<cat>              Suppress category: leak|uaf|double-free|escape|null|oob|all\n")
+    eprint_cstr("  -Wno-mem-<cat>              Suppress category: leak|uaf|double-free|escape|null|oob|\n")
+    eprint_cstr("                              concurrent|race|uninit|alloc-overflow|interior-free|\n")
+    eprint_cstr("                              ptr-int-cast|indirect-call|alloc-mismatch|ffi|resource|lock|all\n")
     eprint_cstr("  -Wmem-unchecked-alloc       Warn when dereferencing @alloc/@realloc without null check\n")
     eprint_cstr("  --dump-ir[=pre|post|all]    Dump architecture-independent IR to stderr\n")
     eprint_cstr("  --dump-asm                  Dump per-function machine code bytes & sizes\n")
@@ -101,6 +105,8 @@ fn print_opt_report() {
     eprint_cstr("  NullTrap emit/elim/hst : "); eprint_i64(g_stat_null_emitted); eprint_cstr(" / "); eprint_i64(g_stat_null_elim); eprint_cstr(" / "); eprint_i64(g_stat_null_hoist); eprint_cstr("\n")
     eprint_cstr("  BoundsTr emit/elim/hst : "); eprint_i64(g_stat_bounds_emitted); eprint_cstr(" / "); eprint_i64(g_stat_bounds_elim); eprint_cstr(" / "); eprint_i64(g_stat_bounds_hoist); eprint_cstr("\n")
     eprint_cstr("  MemCheck emit/combined : "); eprint_i64(g_stat_memchk_emitted); eprint_cstr(" / "); eprint_i64(g_stat_memchk_comb); eprint_cstr("\n")
+    eprint_cstr("  OvfTrap emit / prf-el  : "); eprint_i64(g_stat_ovf_emitted); eprint_cstr(" / "); eprint_i64(g_stat_prf_ovf); eprint_cstr("\n")
+    eprint_cstr("  Proof-elide n/b/m/a/u/r: "); eprint_i64(g_stat_prf_null); eprint_cstr("/"); eprint_i64(g_stat_prf_bounds); eprint_cstr("/"); eprint_i64(g_stat_prf_memchk); eprint_cstr("/"); eprint_i64(g_stat_prf_alloc); eprint_cstr("/"); eprint_i64(g_stat_prf_uninit); eprint_cstr("/"); eprint_i64(g_stat_prf_race); eprint_cstr("\n")
     eprint_cstr("  RA GPR reg / spills    : "); eprint_i64(g_stat_gpr_assigned); eprint_cstr(" / "); eprint_i64(g_stat_gpr_spills); eprint_cstr("\n")
     eprint_cstr("  RA XMM reg / spills    : "); eprint_i64(g_stat_xmm_assigned); eprint_cstr(" / "); eprint_i64(g_stat_xmm_spills); eprint_cstr("\n")
     eprint_cstr("  RA coalesced moves     : "); eprint_i64(g_stat_coalesced); eprint_cstr("\n")
@@ -189,6 +195,8 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
     g_mem_mode = 1
     g_mem_audit = 1
     g_mem_werror = 0
+    g_mem_strict_static = 0
+    g_mem_no_proof_elision = 0
     g_mem_no_warnings = 0
     g_mem_suppress_mask = 0
     g_mem_warn_unchecked = 0
@@ -287,8 +295,12 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
         if cstr_eq(arg, "--memory=fast")       { g_mem_mode = 1; i += 1; continue }
         if cstr_eq(arg, "--memory=strict")     { g_mem_mode = 2; i += 1; continue }
         if cstr_eq(arg, "--memory=provenance") { g_mem_mode = 3; i += 1; continue }
+        if cstr_eq(arg, "--memory=tsan")       { g_mem_mode = 4; i += 1; continue }
+        if cstr_eq(arg, "--memory=full")       { g_mem_mode = 5; i += 1; continue }
         if cstr_eq(arg, "--no-mem-audit")      { g_mem_audit = 0; i += 1; continue }
         if cstr_eq(arg, "--mem-warnings-as-errors") { g_mem_werror = 1; i += 1; continue }
+        if cstr_eq(arg, "--mem-strict-static") { g_mem_strict_static = 1; i += 1; continue }
+        if cstr_eq(arg, "--no-proof-elision")  { g_mem_no_proof_elision = 1; i += 1; continue }
         if cstr_eq(arg, "--no-mem-warnings")   { g_mem_no_warnings = 1; i += 1; continue }
         if cstr_eq(arg, "-Wmem-unchecked-alloc") { g_mem_warn_unchecked = 1; i += 1; continue }
         if cstr_eq(arg, "-Wno-mem-leak")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_LEAK; i += 1; continue }
@@ -298,6 +310,17 @@ fn main(argc_raw: i64, argv_raw: **u8) -> i64 {
         if cstr_eq(arg, "-Wno-mem-null")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_NULL; i += 1; continue }
         if cstr_eq(arg, "-Wno-mem-oob")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_OOB; i += 1; continue }
         if cstr_eq(arg, "-Wno-mem-unchecked-alloc") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_UNCHECKED; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-concurrent") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_CONCURRENT; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-race")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_RACE; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-uninit")     { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_UNINIT; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-alloc-overflow") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_ALLOC_OVF; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-interior-free") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_INTERIOR; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-ptr-int-cast") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_PTR_INT; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-indirect-call") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_INDIRECT; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-alloc-mismatch") { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_MISMATCH; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-ffi")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_FFI; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-resource")   { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_RESOURCE; i += 1; continue }
+        if cstr_eq(arg, "-Wno-mem-lock")       { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_LOCK; i += 1; continue }
         if cstr_eq(arg, "-Wno-mem-all")        { g_mem_suppress_mask = g_mem_suppress_mask | MA_CAT_ALL | MA_SUPPRESS_WARN; i += 1; continue }
         if cstr_eq(arg, "-O0") { g_opt_level = 0; g_opt_size = 0; g_emit_debug = 1; i += 1; continue }
         if cstr_eq(arg, "-O1") { g_opt_level = 1; g_opt_size = 0; g_emit_debug = 1; i += 1; continue }

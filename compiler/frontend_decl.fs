@@ -34,6 +34,14 @@ struct GenTemplate {
     abi: i64,
     alloc_role: i64,
     alloc_arg: i64,
+    alloc_domain: u64,
+    alloc_size_arg_p1: i64,
+    alloc_flags: i64,
+    res_kind: u64,
+    res_fail: i64,
+    res_arg: i64,
+    contract_start: i64,
+    contract_cnt: i64,
     no_bounds: i64,
     mem_suppress: i64,
 }
@@ -94,6 +102,14 @@ struct AttrState {
     cfg_ok: i64,           // 1 if @cfg matched (or no @cfg), 0 if skipped
     alloc_role: i64,       // AllocRole
     alloc_arg: i64,
+    alloc_domain: u64,     // FNV-1a domain hash (0 = default)
+    alloc_size_arg_p1: i64,// 0 = default, else 1-based size param index
+    alloc_flags: i64,      // MF_* bitmask
+    res_kind: u64,         // resource/lock kind hash
+    res_fail: i64,         // 0=null/0, 1=<0, 2=false
+    res_arg: i64,          // region/resource/lock param index
+    contract_start: i64,
+    contract_cnt: i64,
     is_exported: i64,      // 1 if @export
     mem_suppress: i64,     // MA_CAT_* | MA_SUPPRESS_WARN bitmask
 }
@@ -181,6 +197,14 @@ fn attr_reset() {
     g_attr.cfg_ok = 1
     g_attr.alloc_role = AllocRole.None
     g_attr.alloc_arg = 0
+    g_attr.alloc_domain = 0 as u64
+    g_attr.alloc_size_arg_p1 = 0
+    g_attr.alloc_flags = 0
+    g_attr.res_kind = 0 as u64
+    g_attr.res_fail = 0
+    g_attr.res_arg = 0
+    g_attr.contract_start = 0
+    g_attr.contract_cnt = 0
     g_attr.is_exported = 0
     g_attr.mem_suppress = 0
 }
@@ -510,6 +534,8 @@ fn eval_cfg_atom() -> bool {
         if g_mem_mode == 1 && str_eq_cstr(vp, vl, "fast")       { matched = true }
         if g_mem_mode == 2 && str_eq_cstr(vp, vl, "strict")     { matched = true }
         if g_mem_mode == 3 && str_eq_cstr(vp, vl, "provenance") { matched = true }
+        if g_mem_mode == 4 && str_eq_cstr(vp, vl, "tsan")       { matched = true }
+        if g_mem_mode == 5 && str_eq_cstr(vp, vl, "full")       { matched = true }
     }
     if is_eq { return matched }
     return !matched
@@ -537,6 +563,15 @@ fn eval_cfg_or() -> bool {
 
 fn eval_cfg_cond() -> bool {
     return eval_cfg_or()
+}
+
+// Helper to append a MemContract to the active attribute list
+fn attr_add_contract(kind: i64, ptr_arg: i64, len_arg: i64) {
+    if g_attr.contract_cnt == 0 {
+        g_attr.contract_start = g_mem_contract_cnt
+    }
+    mem_contract_push(kind, ptr_arg, len_arg)
+    g_attr.contract_cnt += 1
 }
 
 // --- Attribute Parser ---
@@ -583,6 +618,17 @@ fn parse_attrs_mode(in_2a: bool) {
                     else if str_eq_cstr(wt.ptr, wt.len, "mem_null")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_NULL }
                     else if str_eq_cstr(wt.ptr, wt.len, "mem_oob")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_OOB }
                     else if str_eq_cstr(wt.ptr, wt.len, "mem_unchecked_alloc") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_UNCHECKED }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_concurrent") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_CONCURRENT }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_race")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_RACE }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_uninit")     { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_UNINIT }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_alloc_overflow") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_ALLOC_OVF }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_interior_free") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_INTERIOR }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_ptr_int_cast") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_PTR_INT }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_indirect_call") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_INDIRECT }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_alloc_mismatch") { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_MISMATCH }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_ffi")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_FFI }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_resource")   { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_RESOURCE }
+                    else if str_eq_cstr(wt.ptr, wt.len, "mem_lock")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_LOCK }
                     else if str_eq_cstr(wt.ptr, wt.len, "mem_warn")       { g_attr.mem_suppress = g_attr.mem_suppress | MA_SUPPRESS_WARN }
                     else if str_eq_cstr(wt.ptr, wt.len, "mem_all")        { g_attr.mem_suppress = g_attr.mem_suppress | MA_CAT_ALL | MA_SUPPRESS_WARN }
                     tok_adv()
@@ -591,6 +637,43 @@ fn parse_attrs_mode(in_2a: bool) {
             }
         } else if str_eq_cstr(ap, al, "alloc") {
             g_attr.alloc_role = AllocRole.Alloc
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv() // key '='
+                            if str_eq_cstr(kt.ptr, kt.len, "domain") {
+                                let sv = cur_tok()
+                                g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "size") {
+                                g_attr.alloc_size_arg_p1 = eval_const_expr() + 1
+                            } else if str_eq_cstr(kt.ptr, kt.len, "zeroed") {
+                                if tok_kind() == TokKind.KwTrue { g_attr.alloc_flags = g_attr.alloc_flags | MF_ZEROED; tok_adv() }
+                                else if tok_kind() == TokKind.KwFalse { g_attr.alloc_flags = g_attr.alloc_flags & (~MF_ZEROED); tok_adv() }
+                                else { if eval_const_expr() != 0 { g_attr.alloc_flags = g_attr.alloc_flags | MF_ZEROED } }
+                            } else {
+                                tok_adv()
+                            }
+                        } else if tok_kind() == TokKind.Str {
+                            let sv = cur_tok()
+                            g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                            tok_adv()
+                        } else {
+                            let v = eval_const_expr()
+                            if pos_i == 0 { g_attr.alloc_size_arg_p1 = v + 1 }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @alloc(...)")
+                }
+            }
         } else if str_eq_cstr(ap, al, "free") {
             g_attr.alloc_role = AllocRole.Free
             g_attr.alloc_arg = 0
@@ -599,8 +682,32 @@ fn parse_attrs_mode(in_2a: bool) {
                     skip_balanced_parens()
                 } else {
                     tok_adv()
-                    g_attr.alloc_arg = eval_const_expr()
-                    tok_expect(TokKind.RParen, "expected ')' after @free(idx)")
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "domain") {
+                                let sv = cur_tok()
+                                g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "ptr") || str_eq_cstr(kt.ptr, kt.len, "arg") {
+                                g_attr.alloc_arg = eval_const_expr()
+                            } else {
+                                tok_adv()
+                            }
+                        } else if tok_kind() == TokKind.Str {
+                            let sv = cur_tok()
+                            g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                            tok_adv()
+                        } else {
+                            let v = eval_const_expr()
+                            if pos_i == 0 { g_attr.alloc_arg = v }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @free(...)")
                 }
             }
         } else if str_eq_cstr(ap, al, "consume") {
@@ -611,6 +718,9 @@ fn parse_attrs_mode(in_2a: bool) {
                     skip_balanced_parens()
                 } else {
                     tok_adv()
+                    if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                        tok_adv(); tok_adv()
+                    }
                     g_attr.alloc_arg = eval_const_expr()
                     tok_expect(TokKind.RParen, "expected ')' after @consume(idx)")
                 }
@@ -623,8 +733,222 @@ fn parse_attrs_mode(in_2a: bool) {
                     skip_balanced_parens()
                 } else {
                     tok_adv()
-                    g_attr.alloc_arg = eval_const_expr()
-                    tok_expect(TokKind.RParen, "expected ')' after @realloc(idx)")
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "domain") {
+                                let sv = cur_tok()
+                                g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "ptr") || str_eq_cstr(kt.ptr, kt.len, "arg") {
+                                g_attr.alloc_arg = eval_const_expr()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "size") {
+                                g_attr.alloc_size_arg_p1 = eval_const_expr() + 1
+                            } else {
+                                tok_adv()
+                            }
+                        } else if tok_kind() == TokKind.Str {
+                            let sv = cur_tok()
+                            g_attr.alloc_domain = fnv1a(sv.ptr, sv.len)
+                            tok_adv()
+                        } else {
+                            let v = eval_const_expr()
+                            if pos_i == 0      { g_attr.alloc_arg = v }
+                            else if pos_i == 1 { g_attr.alloc_size_arg_p1 = v + 1 }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @realloc(...)")
+                }
+            }
+        } else if str_eq_cstr(ap, al, "region_init") || str_eq_cstr(ap, al, "region_alloc") ||
+                  str_eq_cstr(ap, al, "region_reset") || str_eq_cstr(ap, al, "region_destroy") {
+            if str_eq_cstr(ap, al, "region_init")         { g_attr.alloc_flags = g_attr.alloc_flags | MF_REGION_INIT }
+            else if str_eq_cstr(ap, al, "region_alloc")   { g_attr.alloc_flags = g_attr.alloc_flags | MF_REGION_ALLOC }
+            else if str_eq_cstr(ap, al, "region_reset")   { g_attr.alloc_flags = g_attr.alloc_flags | MF_REGION_RESET }
+            else                                          { g_attr.alloc_flags = g_attr.alloc_flags | MF_REGION_DESTROY }
+            g_attr.res_arg = 0
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "region") || str_eq_cstr(kt.ptr, kt.len, "arg") {
+                                g_attr.res_arg = eval_const_expr()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "size") {
+                                g_attr.alloc_size_arg_p1 = eval_const_expr() + 1
+                            } else {
+                                tok_adv()
+                            }
+                        } else {
+                            let v = eval_const_expr()
+                            if pos_i == 0      { g_attr.res_arg = v }
+                            else if pos_i == 1 { g_attr.alloc_size_arg_p1 = v + 1 }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @region_*(...)")
+                }
+            }
+        } else if str_eq_cstr(ap, al, "reads") || str_eq_cstr(ap, al, "writes") || str_eq_cstr(ap, al, "inout") ||
+                  str_eq_cstr(ap, al, "reads_cstr") || str_eq_cstr(ap, al, "writes_cstr") ||
+                  str_eq_cstr(ap, al, "nonnull") || str_eq_cstr(ap, al, "escapes") {
+            var ck: i64 = MC_READS
+            if str_eq_cstr(ap, al, "writes")           { ck = MC_WRITES }
+            else if str_eq_cstr(ap, al, "inout")       { ck = MC_INOUT }
+            else if str_eq_cstr(ap, al, "reads_cstr")  { ck = MC_READS_CSTR }
+            else if str_eq_cstr(ap, al, "writes_cstr") { ck = MC_WRITES_CSTR }
+            else if str_eq_cstr(ap, al, "nonnull")     { ck = MC_NONNULL }
+            else if str_eq_cstr(ap, al, "escapes")     { ck = MC_ESCAPES }
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    var c_ptr: i64 = 0
+                    var c_len: i64 = -1
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "ptr") || str_eq_cstr(kt.ptr, kt.len, "arg") {
+                                c_ptr = eval_const_expr()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "len") || str_eq_cstr(kt.ptr, kt.len, "size") {
+                                c_len = eval_const_expr()
+                            } else {
+                                tok_adv()
+                            }
+                        } else {
+                            let v = eval_const_expr()
+                            if pos_i == 0      { c_ptr = v }
+                            else if pos_i == 1 { c_len = v }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after memory contract attribute")
+                    attr_add_contract(ck, c_ptr, c_len)
+                }
+            }
+        } else if str_eq_cstr(ap, al, "resource_acquire") || str_eq_cstr(ap, al, "resource_release") || str_eq_cstr(ap, al, "resource_use") {
+            if str_eq_cstr(ap, al, "resource_acquire")      { g_attr.alloc_flags = g_attr.alloc_flags | MF_RES_ACQUIRE }
+            else if str_eq_cstr(ap, al, "resource_release") { g_attr.alloc_flags = g_attr.alloc_flags | MF_RES_RELEASE }
+            else                                            { g_attr.alloc_flags = g_attr.alloc_flags | MF_RES_USE }
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "kind") {
+                                let sv = cur_tok()
+                                g_attr.res_kind = fnv1a(sv.ptr, sv.len)
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "fail") {
+                                let sv = cur_tok()
+                                if str_eq_cstr(sv.ptr, sv.len, "<0")        { g_attr.res_fail = 1 }
+                                else if str_eq_cstr(sv.ptr, sv.len, "false") { g_attr.res_fail = 2 }
+                                else                                         { g_attr.res_fail = 0 }
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "arg") || str_eq_cstr(kt.ptr, kt.len, "handle") {
+                                g_attr.res_arg = eval_const_expr()
+                            } else {
+                                tok_adv()
+                            }
+                        } else if tok_kind() == TokKind.Str {
+                            let sv = cur_tok()
+                            g_attr.res_kind = fnv1a(sv.ptr, sv.len)
+                            tok_adv()
+                        } else {
+                            g_attr.res_arg = eval_const_expr()
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @resource_*(...)")
+                }
+            }
+        } else if str_eq_cstr(ap, al, "lock_acquire") || str_eq_cstr(ap, al, "lock_try_acquire") || str_eq_cstr(ap, al, "lock_release") {
+            if str_eq_cstr(ap, al, "lock_acquire")          { g_attr.alloc_flags = g_attr.alloc_flags | MF_LOCK_ACQ }
+            else if str_eq_cstr(ap, al, "lock_try_acquire") { g_attr.alloc_flags = g_attr.alloc_flags | MF_LOCK_TRY; g_attr.res_fail = 2 }
+            else                                            { g_attr.alloc_flags = g_attr.alloc_flags | MF_LOCK_REL }
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "kind") {
+                                let sv = cur_tok()
+                                g_attr.res_kind = fnv1a(sv.ptr, sv.len)
+                                if str_eq_cstr(sv.ptr, sv.len, "rwlock_rd") { g_attr.alloc_flags = g_attr.alloc_flags | MF_RWLOCK_RD }
+                                else if str_eq_cstr(sv.ptr, sv.len, "rwlock_wr") { g_attr.alloc_flags = g_attr.alloc_flags | MF_RWLOCK_WR }
+                                tok_adv()
+                            } else if str_eq_cstr(kt.ptr, kt.len, "arg") || str_eq_cstr(kt.ptr, kt.len, "lock") {
+                                g_attr.res_arg = eval_const_expr()
+                            } else {
+                                tok_adv()
+                            }
+                        } else if tok_kind() == TokKind.Str {
+                            let sv = cur_tok()
+                            g_attr.res_kind = fnv1a(sv.ptr, sv.len)
+                            if str_eq_cstr(sv.ptr, sv.len, "rwlock_rd") { g_attr.alloc_flags = g_attr.alloc_flags | MF_RWLOCK_RD }
+                            else if str_eq_cstr(sv.ptr, sv.len, "rwlock_wr") { g_attr.alloc_flags = g_attr.alloc_flags | MF_RWLOCK_WR }
+                            tok_adv()
+                        } else {
+                            g_attr.res_arg = eval_const_expr()
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @lock_*(...)")
+                }
+            }
+        } else if str_eq_cstr(ap, al, "thread_spawn") || str_eq_cstr(ap, al, "thread_join") || str_eq_cstr(ap, al, "thread_detach") {
+            if str_eq_cstr(ap, al, "thread_spawn")     { g_attr.alloc_flags = g_attr.alloc_flags | MF_THREAD_SPAWN; g_attr.res_kind = fnv1a_cstr("thread") }
+            else if str_eq_cstr(ap, al, "thread_join") { g_attr.alloc_flags = g_attr.alloc_flags | MF_THREAD_JOIN;  g_attr.res_kind = fnv1a_cstr("thread") }
+            else                                       { g_attr.alloc_flags = g_attr.alloc_flags | MF_THREAD_DETACH; g_attr.res_kind = fnv1a_cstr("thread") }
+            if tok_kind() == TokKind.LParen {
+                if in_2a {
+                    skip_balanced_parens()
+                } else {
+                    tok_adv()
+                    var pos_i: i64 = 0
+                    while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                        if tok_kind() == TokKind.Comma { tok_adv(); continue }
+                        if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign {
+                            let kt = cur_tok()
+                            tok_adv(); tok_adv()
+                            if str_eq_cstr(kt.ptr, kt.len, "entry") { g_attr.alloc_arg = eval_const_expr() }
+                            else if str_eq_cstr(kt.ptr, kt.len, "ctx") || str_eq_cstr(kt.ptr, kt.len, "handle") || str_eq_cstr(kt.ptr, kt.len, "arg") {
+                                g_attr.res_arg = eval_const_expr()
+                            } else { tok_adv() }
+                        } else {
+                            let v = eval_const_expr()
+                            if str_eq_cstr(ap, al, "thread_spawn") {
+                                if pos_i == 0 { g_attr.alloc_arg = v }
+                                else if pos_i == 1 { g_attr.res_arg = v }
+                            } else {
+                                if pos_i == 0 { g_attr.res_arg = v }
+                            }
+                            pos_i += 1
+                        }
+                    }
+                    tok_expect(TokKind.RParen, "expected ')' after @thread_*(...)")
                 }
             }
         } else if str_eq_cstr(ap, al, "cfg") {
@@ -744,6 +1068,14 @@ fn skip_type_syntax() {
         skip_balanced_brackets()
         skip_type_syntax()
         return
+    }
+    if tok_kind() == TokKind.At {
+        // Effect-qualified fn pointer type: @alloc / @free(0) / @consume(0) / @realloc(0) fn(...)
+        while tok_kind() == TokKind.At {
+            tok_adv()
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+        }
     }
     if tok_kind() == TokKind.KwFn {
         tok_adv()
@@ -1160,6 +1492,14 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64) -> i64 {
     g_funcs[fi].inline_hint = g_gen_tmpls[tmpl_idx].inline_hint
     g_funcs[fi].alloc_role = g_gen_tmpls[tmpl_idx].alloc_role
     g_funcs[fi].alloc_arg = g_gen_tmpls[tmpl_idx].alloc_arg
+    g_funcs[fi].alloc_domain = g_gen_tmpls[tmpl_idx].alloc_domain
+    g_funcs[fi].alloc_size_arg_p1 = g_gen_tmpls[tmpl_idx].alloc_size_arg_p1
+    g_funcs[fi].alloc_flags = g_gen_tmpls[tmpl_idx].alloc_flags
+    g_funcs[fi].res_kind = g_gen_tmpls[tmpl_idx].res_kind
+    g_funcs[fi].res_fail = g_gen_tmpls[tmpl_idx].res_fail
+    g_funcs[fi].res_arg = g_gen_tmpls[tmpl_idx].res_arg
+    g_funcs[fi].contract_start = g_gen_tmpls[tmpl_idx].contract_start
+    g_funcs[fi].contract_cnt = g_gen_tmpls[tmpl_idx].contract_cnt
     g_funcs[fi].no_bounds = g_gen_tmpls[tmpl_idx].no_bounds
     g_funcs[fi].mem_suppress = g_gen_tmpls[tmpl_idx].mem_suppress
     g_funcs[fi].defined = 1
@@ -1206,8 +1546,33 @@ fn parse_type() -> i64 {
         return type_make_array(etid, n)
     }
 
-    if tok_kind() == TokKind.KwFn {
-        tok_adv()
+    if tok_kind() == TokKind.At || tok_kind() == TokKind.KwFn {
+        var eff_flags: i64 = 0
+        while tok_kind() == TokKind.At {
+            tok_adv()
+            if tok_kind() != TokKind.Ident { tok_die("expected effect attribute before fn pointer type") }
+            let et = cur_tok()
+            var erole: i64 = AllocRole.None
+            var earg: i64 = 0
+            if str_eq_cstr(et.ptr, et.len, "alloc")        { erole = AllocRole.Alloc }
+            else if str_eq_cstr(et.ptr, et.len, "free")    { erole = AllocRole.Free }
+            else if str_eq_cstr(et.ptr, et.len, "consume") { erole = AllocRole.Consume }
+            else if str_eq_cstr(et.ptr, et.len, "realloc") { erole = AllocRole.Realloc }
+            tok_adv()
+            if tok_kind() == TokKind.LParen {
+                tok_adv()
+                if tok_kind() != TokKind.RParen {
+                    if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Assign { tok_adv(); tok_adv() }
+                    earg = eval_const_expr()
+                }
+                while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof { tok_adv() }
+                if tok_kind() == TokKind.RParen { tok_adv() }
+            }
+            if erole != AllocRole.None {
+                eff_flags = (erole & 7) | ((earg & 15) << 4)
+            }
+        }
+        tok_expect(TokKind.KwFn, "expected 'fn' after effect attribute in type")
         tok_expect(TokKind.LParen, "expected '(' in fn pointer type")
         let pstart = g_fnptr_param_cnt
         var pcnt: i64 = 0
@@ -1222,7 +1587,7 @@ fn parse_type() -> i64 {
             tok_adv()
             ret_tid = parse_type()
         }
-        return type_make_fnptr(ret_tid, pstart, pcnt)
+        return type_make_fnptr_eff(ret_tid, pstart, pcnt, eff_flags)
     }
 
     if tok_kind() != TokKind.Ident {
@@ -1950,6 +2315,14 @@ fn prescan_program() {
                 g_gen_tmpls[ti].abi = g_attr.abi
                 g_gen_tmpls[ti].alloc_role = g_attr.alloc_role
                 g_gen_tmpls[ti].alloc_arg = g_attr.alloc_arg
+                g_gen_tmpls[ti].alloc_domain = g_attr.alloc_domain
+                g_gen_tmpls[ti].alloc_size_arg_p1 = g_attr.alloc_size_arg_p1
+                g_gen_tmpls[ti].alloc_flags = g_attr.alloc_flags
+                g_gen_tmpls[ti].res_kind = g_attr.res_kind
+                g_gen_tmpls[ti].res_fail = g_attr.res_fail
+                g_gen_tmpls[ti].res_arg = g_attr.res_arg
+                g_gen_tmpls[ti].contract_start = g_attr.contract_start
+                g_gen_tmpls[ti].contract_cnt = g_attr.contract_cnt
                 g_gen_tmpls[ti].no_bounds = g_attr.no_bounds
                 g_gen_tmpls[ti].mem_suppress = g_attr.mem_suppress
                 tok_adv() // '['
@@ -2237,6 +2610,14 @@ fn prescan_program() {
             g_ext_fns[ei].is_variadic = is_var
             g_ext_fns[ei].alloc_role = g_attr.alloc_role
             g_ext_fns[ei].alloc_arg = g_attr.alloc_arg
+            g_ext_fns[ei].alloc_domain = g_attr.alloc_domain
+            g_ext_fns[ei].alloc_size_arg_p1 = g_attr.alloc_size_arg_p1
+            g_ext_fns[ei].alloc_flags = g_attr.alloc_flags
+            g_ext_fns[ei].res_kind = g_attr.res_kind
+            g_ext_fns[ei].res_fail = g_attr.res_fail
+            g_ext_fns[ei].res_arg = g_attr.res_arg
+            g_ext_fns[ei].contract_start = g_attr.contract_start
+            g_ext_fns[ei].contract_cnt = g_attr.contract_cnt
             continue
         }
 
@@ -2246,11 +2627,19 @@ fn prescan_program() {
             let nh = fnv1a(nt.ptr, nt.len)
             tok_adv()
             if tok_kind() == TokKind.LBrack {
-                // Generic fn template already recorded in Pass 2a; update const-evaluated alloc_arg if needed
+                // Generic fn template already recorded in Pass 2a; update const-evaluated attrs & contracts
                 let gti = gen_tmpl_find_mod(1, mh, nh)
                 if gti >= 0 {
                     g_gen_tmpls[gti].alloc_role = g_attr.alloc_role
                     g_gen_tmpls[gti].alloc_arg = g_attr.alloc_arg
+                    g_gen_tmpls[gti].alloc_domain = g_attr.alloc_domain
+                    g_gen_tmpls[gti].alloc_size_arg_p1 = g_attr.alloc_size_arg_p1
+                    g_gen_tmpls[gti].alloc_flags = g_attr.alloc_flags
+                    g_gen_tmpls[gti].res_kind = g_attr.res_kind
+                    g_gen_tmpls[gti].res_fail = g_attr.res_fail
+                    g_gen_tmpls[gti].res_arg = g_attr.res_arg
+                    g_gen_tmpls[gti].contract_start = g_attr.contract_start
+                    g_gen_tmpls[gti].contract_cnt = g_attr.contract_cnt
                 }
                 skip_balanced_brackets()
                 skip_balanced_parens()
@@ -2297,6 +2686,14 @@ fn prescan_program() {
             g_funcs[fi].is_cold = g_attr.is_cold
             g_funcs[fi].alloc_role = g_attr.alloc_role
             g_funcs[fi].alloc_arg = g_attr.alloc_arg
+            g_funcs[fi].alloc_domain = g_attr.alloc_domain
+            g_funcs[fi].alloc_size_arg_p1 = g_attr.alloc_size_arg_p1
+            g_funcs[fi].alloc_flags = g_attr.alloc_flags
+            g_funcs[fi].res_kind = g_attr.res_kind
+            g_funcs[fi].res_fail = g_attr.res_fail
+            g_funcs[fi].res_arg = g_attr.res_arg
+            g_funcs[fi].contract_start = g_attr.contract_start
+            g_funcs[fi].contract_cnt = g_attr.contract_cnt
             g_funcs[fi].is_exported = g_attr.is_exported
             g_funcs[fi].no_bounds = g_attr.no_bounds
             g_funcs[fi].mem_suppress = g_attr.mem_suppress

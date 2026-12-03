@@ -61,6 +61,21 @@ struct ExternLib {
     dynstr_off: i64,    // used by ELF64 / PE64 emitter
 }
 
+// Per-function / extern memory contract record (@reads, @writes, @inout, @nonnull, @escapes)
+const MC_READS      = 1
+const MC_WRITES     = 2
+const MC_INOUT      = 3
+const MC_READS_CSTR = 4
+const MC_WRITES_CSTR = 5
+const MC_NONNULL    = 6
+const MC_ESCAPES    = 7
+
+struct MemContract {
+    kind: i64,          // MC_*
+    ptr_arg: i64,       // 0-based parameter index
+    len_arg: i64,       // 0-based length param index, or -1 if cstr/nonnull/escapes
+}
+
 struct ExternFn {
     name_hash: u64,
     mod_hash: u64,
@@ -73,6 +88,14 @@ struct ExternFn {
     is_variadic: i64,   // 1 if ends with `...`
     alloc_role: i64,    // AllocRole
     alloc_arg: i64,     // arg index for @free/@consume/@realloc
+    alloc_domain: u64,  // FNV-1a domain hash (0 = default)
+    alloc_size_arg_p1: i64, // 0 = default, else 1-based size param index
+    alloc_flags: i64,   // MF_* bitmask
+    res_kind: u64,      // resource/lock kind hash
+    res_fail: i64,      // 0=null/0, 1=<0, 2=false
+    res_arg: i64,       // region/resource/lock param index
+    contract_start: i64,
+    contract_cnt: i64,
     got_slot_idx: i64,  // slot index in .got / IAT
 }
 
@@ -101,6 +124,16 @@ struct FuncInfo {
     is_cold: i64,
     alloc_role: i64,    // AllocRole
     alloc_arg: i64,     // arg index for @free/@consume/@realloc
+    alloc_domain: u64,  // FNV-1a domain hash (0 = default)
+    alloc_size_arg_p1: i64, // 0 = default, else 1-based size param index
+    alloc_flags: i64,   // MF_* bitmask
+    res_kind: u64,      // resource/lock kind hash
+    res_fail: i64,      // 0=null/0, 1=<0, 2=false
+    res_arg: i64,       // region/resource/lock param index
+    contract_start: i64,
+    contract_cnt: i64,
+    addr_taken: i64,    // 1 if LeaFn ever takes this function's address (emits CFI magic word)
+    thunk_fn_p1: i64,   // 0 = none, else (thunk_fi + 1) for LeaFn allocator hook wrapper
     // IR range in g_ir_insts
     ir_start: i64,
     ir_count: i64,
@@ -250,6 +283,10 @@ enum IROp {
     NullTrap   = 103, // a = ptr, imm = line_num -> trap if ptr == 0
     MemCheck   = 104, // a = ptr, imm = size, aux = line_num -> strict/provenance access check
     ProvCheck  = 105, // a = base_ptr, b = derived_ptr, imm = size, aux = line_num -> provenance check
+    AddOvfTrap = 106, // dst = a + b, imm = line, aux = 0(signed)|1(unsigned) -> trap kind 8 on overflow
+    SubOvfTrap = 107, // dst = a - b, imm = line, aux = 0(signed)|1(unsigned) -> trap kind 8 on overflow
+    MulOvfTrap = 108, // dst = a * b, imm = line, aux = 0(signed)|1(unsigned) -> trap kind 8 on overflow
+    ShlOvfTrap = 109, // dst = a << b, imm = line, aux = 0(signed)|1(unsigned) -> trap kind 8 on overflow
 
     // Architecture-Independent Atomic Operations (8/16/32/64-bit int/bool/ptr + explicit memory ordering)
     AtomicLoad     = 110, // dst = atomic_load(a), imm = ord, tid = elem_tid
@@ -262,6 +299,15 @@ enum IROp {
     AtomicFetchOr  = 117, // dst = fetch_or(a, b), imm = ord, tid = elem_tid
     AtomicFetchXor = 118, // dst = fetch_xor(a, b), imm = ord, tid = elem_tid
     AtomicFence    = 119, // atomic_fence(imm = ord)
+
+    // Proof-Guided Residual Runtime Verification Opcodes
+    MemCheckRange = 120, // a = ptr, b = len_vreg (or -1 if const in imm>>2), imm = flags(bit0=write,bit1=cstr), aux = line
+    CfiCheck      = 121, // a = fnptr_vreg, imm = expected_sig_hash_u32, aux = line -> 2-inst inline magic check
+    ProvExpose    = 122, // a = ptr, aux = line -> PNVI-ae-udi mark allocation exposed
+    ProvFromInt   = 123, // a = ptr, aux = line -> PNVI-ae-udi verify int->ptr lands in exposed alloc
+    StackObjPush  = 124, // a = addr, imm = size, aux = line -> register address-taken stack object
+    StackObjPop   = 125, // imm = count -> pop address-taken stack objects before return
+    RaceCheck     = 126, // a = ptr, imm = width|(is_write<<16), aux = line -> proof-elided FastTrack TSan check
 }
 
 struct IRInst {
@@ -274,6 +320,7 @@ struct IRInst {
     sret: i64,      // aggregate return destination address vreg (-1 if scalar/void)
     tid: i64,
     line: i64,      // source line for diagnostics & memory traps
+    proof: i64,     // PRF_* proof certificate stamped by static mem_audit.fs
 }
 
 // --- Growable Program-Wide Tables (mmap-backed, no fixed caps) ---
@@ -307,6 +354,10 @@ var g_fn_param_cnt: i64 = 0
 var g_all_slots: *LocalSlot = 0
 var g_all_slot_cap: i64 = 0
 var g_all_slot_cnt: i64 = 0
+
+var g_mem_contracts: *MemContract = 0
+var g_mem_contract_cap: i64 = 0
+var g_mem_contract_cnt: i64 = 0
 
 var g_ir: *IRInst = 0
 var g_ir_cap: i64 = 0
@@ -381,6 +432,7 @@ fn ir_init() {
     g_func_cap     = 4096
     g_fn_param_cap = 16384
     g_all_slot_cap = 32768
+    g_mem_contract_cap = 512
     g_ir_cap       = 262144
     g_vreg_cap     = 16384
     g_reloc_cap    = 65536
@@ -397,6 +449,7 @@ fn ir_init() {
     g_funcs     = mmap_alloc_buf(g_func_cap, sizeof(FuncInfo)) as *FuncInfo
     g_fn_params = mmap_alloc_buf(g_fn_param_cap, sizeof(ParamInfo)) as *ParamInfo
     g_all_slots = mmap_alloc_buf(g_all_slot_cap, sizeof(LocalSlot)) as *LocalSlot
+    g_mem_contracts = mmap_alloc_buf(g_mem_contract_cap, sizeof(MemContract)) as *MemContract
     g_ir        = mmap_alloc_buf(g_ir_cap, sizeof(IRInst)) as *IRInst
     g_vreg_tid  = mmap_alloc_buf(g_vreg_cap, sizeof(i64)) as *i64
     g_relocs    = mmap_alloc_buf(g_reloc_cap, sizeof(Reloc)) as *Reloc
@@ -427,6 +480,7 @@ fn ir_init() {
     g_main_fn_idx = -1
     g_fn_param_cnt = 0
     g_all_slot_cnt = 0
+    g_mem_contract_cnt = 0
     g_ir_cnt = 0
     g_ir_old_cnt = 0
     g_reloc_cnt = 0
@@ -558,6 +612,58 @@ fn ir_new_label() -> i64 {
     return l
 }
 
+fn cfi_type_class(tid: i64) -> u64 {
+    if tid <= 0 || tid == TID_VOID { return 0 as u64 }
+    let k = g_types[tid].kind
+    if k == TypeKind.F32 || k == TypeKind.F64 { return 2 as u64 }
+    if type_is_simd(tid) { return 3 as u64 }
+    if type_is_aggregate(tid) { return (4 + (type_sizeof(tid) & 0xFFFF)) as u64 }
+    return 1 as u64 // scalar int / bool / ptr / fnptr (1 GPR)
+}
+
+fn cfi_sig_hash_fn(fi: i64) -> i64 {
+    var h: u64 = 0x9E3779B9 as u64
+    let pcnt = g_funcs[fi].param_cnt
+    let pstart = g_funcs[fi].param_start
+    h = (h ^ (pcnt as u64)) * (0x01000193 as u64)
+    h = (h ^ cfi_type_class(g_funcs[fi].ret_tid)) * (0x01000193 as u64)
+    var k: i64 = 0
+    while k < pcnt {
+        h = (h ^ cfi_type_class(g_fn_params[pstart + k].type_id)) * (0x01000193 as u64)
+        k += 1
+    }
+    let m: u64 = ((h ^ (h >> 16)) & (0xFFFFFFFF as u64)) | (0x80000001 as u64)
+    return (m & (0xFFFFFFFF as u64)) as i64
+}
+
+fn cfi_sig_hash_fnptr(tid: i64) -> i64 {
+    if tid < 0 || g_types[tid].kind != TypeKind.FnPtr { return 0 }
+    var h: u64 = 0x9E3779B9 as u64
+    let pcnt = g_types[tid].count
+    let pstart = g_types[tid].param_start
+    h = (h ^ (pcnt as u64)) * (0x01000193 as u64)
+    h = (h ^ cfi_type_class(g_types[tid].inner)) * (0x01000193 as u64)
+    var k: i64 = 0
+    while k < pcnt {
+        h = (h ^ cfi_type_class(g_fnptr_params[pstart + k])) * (0x01000193 as u64)
+        k += 1
+    }
+    let m: u64 = ((h ^ (h >> 16)) & (0xFFFFFFFF as u64)) | (0x80000001 as u64)
+    return (m & (0xFFFFFFFF as u64)) as i64
+}
+
+fn mem_contract_push(kind: i64, ptr_arg: i64, len_arg: i64) -> i64 {
+    if g_mem_contract_cnt >= g_mem_contract_cap {
+        g_mem_contracts = mmap_grow_buf(g_mem_contracts as *u8, g_mem_contract_cap, sizeof(MemContract), g_mem_contract_cnt + 1, &g_mem_contract_cap) as *MemContract
+    }
+    let idx = g_mem_contract_cnt
+    g_mem_contract_cnt += 1
+    g_mem_contracts[idx].kind = kind
+    g_mem_contracts[idx].ptr_arg = ptr_arg
+    g_mem_contracts[idx].len_arg = len_arg
+    return idx
+}
+
 fn ir_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64) -> i64 {
     if g_ir_cnt >= g_ir_cap {
         ir_grow()
@@ -577,6 +683,7 @@ fn ir_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64) -> i64 {
     } else {
         g_ir[idx].line = 0
     }
+    g_ir[idx].proof = 0
     return idx
 }
 
@@ -926,6 +1033,10 @@ fn ir_op_name(op: i64) -> *u8 {
     if op == IROp.NullTrap   { return "null_trap" }
     if op == IROp.MemCheck       { return "mem_check" }
     if op == IROp.ProvCheck      { return "prov_check" }
+    if op == IROp.AddOvfTrap     { return "add_ovf" }
+    if op == IROp.SubOvfTrap     { return "sub_ovf" }
+    if op == IROp.MulOvfTrap     { return "mul_ovf" }
+    if op == IROp.ShlOvfTrap     { return "shl_ovf" }
     if op == IROp.AtomicLoad     { return "atomic_load" }
     if op == IROp.AtomicStore    { return "atomic_store" }
     if op == IROp.AtomicXchg     { return "atomic_xchg" }
@@ -936,6 +1047,13 @@ fn ir_op_name(op: i64) -> *u8 {
     if op == IROp.AtomicFetchOr  { return "atomic_for" }
     if op == IROp.AtomicFetchXor { return "atomic_fxor" }
     if op == IROp.AtomicFence    { return "atomic_fence" }
+    if op == IROp.MemCheckRange  { return "mem_check_range" }
+    if op == IROp.CfiCheck       { return "cfi_check" }
+    if op == IROp.ProvExpose     { return "prov_expose" }
+    if op == IROp.ProvFromInt    { return "prov_from_int" }
+    if op == IROp.StackObjPush   { return "stack_obj_push" }
+    if op == IROp.StackObjPop    { return "stack_obj_pop" }
+    if op == IROp.RaceCheck      { return "race_check" }
     return "op?"
 }
 

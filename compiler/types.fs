@@ -369,7 +369,7 @@ fn type_make_array(inner: i64, count: i64) -> i64 {
     return id
 }
 
-fn type_make_fnptr(ret_tid: i64, pstart: i64, pcnt: i64) -> i64 {
+fn type_make_fnptr_eff(ret_tid: i64, pstart: i64, pcnt: i64, eff_flags: i64) -> i64 {
     types_ensure_cap(g_type_cnt + 1)
     let id = g_type_cnt
     g_type_cnt += 1
@@ -378,8 +378,13 @@ fn type_make_fnptr(ret_tid: i64, pstart: i64, pcnt: i64) -> i64 {
     g_types[id].align = 8
     g_types[id].inner = ret_tid
     g_types[id].count = pcnt
+    g_types[id].flags = eff_flags
     g_types[id].param_start = pstart
     return id
+}
+
+fn type_make_fnptr(ret_tid: i64, pstart: i64, pcnt: i64) -> i64 {
+    return type_make_fnptr_eff(ret_tid, pstart, pcnt, 0)
 }
 
 fn type_sizeof(tid: i64) -> i64 {

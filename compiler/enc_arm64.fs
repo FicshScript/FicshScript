@@ -38,6 +38,8 @@ const A64_CC_CS = 2   // u>= (HS)
 const A64_CC_CC = 3   // u<  (LO)
 const A64_CC_MI = 4   // FP <  (NaN-safe)
 const A64_CC_PL = 5   // !(FP <)
+const A64_CC_VS = 6   // signed overflow
+const A64_CC_VC = 7   // no signed overflow
 const A64_CC_HI = 8   // u>
 const A64_CC_LS = 9   // u<= / FP <= (NaN-safe)
 const A64_CC_GE = 10  // s>= / FP >= (NaN-safe)
@@ -239,6 +241,14 @@ fn a64_sub_ext(rd: i64, rn: i64, rm: i64) {
 
 fn a64_sub_rr(rd: i64, rn: i64, rm: i64) {
     a64_emit(0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_adds_rr(rd: i64, rn: i64, rm: i64) {
+    a64_emit(0xAB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+fn a64_subs_rr(rd: i64, rn: i64, rm: i64) {
+    a64_emit(0xEB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
 
 fn a64_neg(rd: i64, rm: i64) {

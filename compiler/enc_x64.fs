@@ -348,6 +348,11 @@ fn enc_load64_sib(dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
     buf_u8(&g_code, 0x8B)
     enc_mem_sib(dst, base, idx, scale, disp)
 }
+fn enc_sub_r64_sib(dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    enc_rex_always(1, dst >> 3, idx >> 3, base >> 3)
+    buf_u8(&g_code, 0x2B)
+    enc_mem_sib(dst, base, idx, scale, disp)
+}
 fn enc_load32_u_sib(dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
     enc_rex(0, dst >> 3, idx >> 3, base >> 3)
     buf_u8(&g_code, 0x8B)
@@ -509,6 +514,13 @@ fn enc_imul_rr(dst: i64, src: i64) {
     buf_u8(&g_code, 0x0F)
     buf_u8(&g_code, 0xAF)
     enc_modrm(3, dst, src)
+}
+
+// Unsigned 64x64 -> 128-bit mul (rdx:rax = rax * src; sets CF=OF=1 iff rdx != 0)
+fn enc_mul_r(src: i64) {
+    enc_rex_always(1, 0, 0, src >> 3)
+    buf_u8(&g_code, 0xF7)
+    enc_modrm(3, 4, src)
 }
 
 fn enc_imul_rri(dst: i64, src: i64, imm: i64) {

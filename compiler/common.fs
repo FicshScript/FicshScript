@@ -84,8 +84,53 @@ const MA_CAT_ESCAPE     = 1 << 3
 const MA_CAT_NULL       = 1 << 4
 const MA_CAT_OOB        = 1 << 5
 const MA_CAT_UNCHECKED  = 1 << 6
-const MA_CAT_ALL        = 0x7F
+const MA_CAT_CONCURRENT = 1 << 7
+const MA_CAT_RACE       = 1 << 8
+const MA_CAT_UNINIT     = 1 << 9
+const MA_CAT_ALLOC_OVF  = 1 << 10
+const MA_CAT_INTERIOR   = 1 << 11
+const MA_CAT_PTR_INT    = 1 << 12
+const MA_CAT_INDIRECT   = 1 << 13
+const MA_CAT_MISMATCH   = 1 << 14
+const MA_CAT_FFI        = 1 << 15
 const MA_SUPPRESS_WARN  = 1 << 16
+const MA_CAT_RESOURCE   = 1 << 17
+const MA_CAT_LOCK       = 1 << 18
+const MA_CAT_ALL        = 0x6FFFF
+
+// Proof-Carrying IR Certificate bitflags (stamped by mem_audit.fs, consumed by mem_rt.fs & ir_opt.fs)
+const PRF_NONE            = 0
+const PRF_NONNULL         = 1 << 0
+const PRF_LIVE            = 1 << 1
+const PRF_INBOUNDS        = 1 << 2
+const PRF_SAME_OBJ        = 1 << 3
+const PRF_INIT            = 1 << 4
+const PRF_THREAD_LOCAL    = 1 << 5
+const PRF_NO_OVERFLOW     = 1 << 6
+const PRF_EXACT_BASE      = 1 << 7
+const PRF_DOMAIN_MATCH    = 1 << 8
+const PRF_LOCAL_LIFECYCLE = 1 << 9
+const PRF_RES_BALANCED    = 1 << 10
+const PRF_CFI_KNOWN       = 1 << 11
+const PRF_ALLOC_FULL_INIT = 1 << 12
+
+// Function / Extern memory-contract bitflags (alloc_flags)
+const MF_ZEROED          = 1 << 0
+const MF_REGION_INIT     = 1 << 1
+const MF_REGION_ALLOC    = 1 << 2
+const MF_REGION_RESET    = 1 << 3
+const MF_REGION_DESTROY  = 1 << 4
+const MF_RES_ACQUIRE     = 1 << 5
+const MF_RES_RELEASE     = 1 << 6
+const MF_RES_USE         = 1 << 7
+const MF_LOCK_ACQ        = 1 << 8
+const MF_LOCK_TRY        = 1 << 9
+const MF_LOCK_REL        = 1 << 10
+const MF_THREAD_SPAWN    = 1 << 11
+const MF_THREAD_JOIN     = 1 << 12
+const MF_THREAD_DETACH   = 1 << 13
+const MF_RWLOCK_RD       = 1 << 14
+const MF_RWLOCK_WR       = 1 << 15
 
 // --- Global Compiler Options ---
 var g_target_arch: i64 = 0    // ARCH_X86_64 or ARCH_AARCH64
@@ -100,9 +145,11 @@ var g_opt_level: i64 = 2      // 0=-O0, 1=-O1, 2=-O2 (default), 3=-O3
 var g_opt_size: i64 = 0       // 0=normal, 1=-Os, 2=-Oz
 var g_fast_math: i64 = 0      // 0=strict IEEE-754 (default), 1=--fast-math
 var g_single_threaded: i64 = 0 // 0=MT-safe runtime (default), 1=--single-threaded (locks compiled out)
-var g_mem_mode: i64 = 1       // 0=off, 1=fast (default), 2=strict, 3=provenance
+var g_mem_mode: i64 = 1       // 0=off, 1=fast (default), 2=strict, 3=provenance, 4=tsan, 5=full
 var g_mem_audit: i64 = 1      // 1=static alloc/free audit enabled, 0=--no-mem-audit
 var g_mem_werror: i64 = 0     // 1=--mem-warnings-as-errors
+var g_mem_strict_static: i64 = 0 // 1=--mem-strict-static (promote unprovable hazards to errors)
+var g_mem_no_proof_elision: i64 = 0 // 1=--no-proof-elision (force runtime checks even when statically proven)
 var g_mem_no_warnings: i64 = 0 // 1=--no-mem-warnings
 var g_mem_suppress_mask: i64 = 0 // bitmask of MA_CAT_* suppressed via CLI
 var g_mem_warn_unchecked: i64 = 0 // 1=-Wmem-unchecked-alloc
@@ -134,6 +181,15 @@ var g_stat_bounds_elim: i64 = 0
 var g_stat_bounds_hoist: i64 = 0
 var g_stat_memchk_emitted: i64 = 0
 var g_stat_memchk_comb: i64 = 0
+var g_stat_prf_null: i64 = 0
+var g_stat_prf_bounds: i64 = 0
+var g_stat_prf_memchk: i64 = 0
+var g_stat_prf_alloc: i64 = 0
+var g_stat_prf_ovf: i64 = 0
+var g_stat_prf_uninit: i64 = 0
+var g_stat_prf_race: i64 = 0
+var g_stat_prf_cfi: i64 = 0
+var g_stat_ovf_emitted: i64 = 0
 var g_stat_licm: i64 = 0
 var g_stat_div_lower: i64 = 0
 var g_stat_unroll: i64 = 0
@@ -151,6 +207,9 @@ fn stats_reset() {
     g_stat_null_emitted = 0; g_stat_null_elim = 0; g_stat_null_hoist = 0
     g_stat_bounds_emitted = 0; g_stat_bounds_elim = 0; g_stat_bounds_hoist = 0
     g_stat_memchk_emitted = 0; g_stat_memchk_comb = 0
+    g_stat_prf_null = 0; g_stat_prf_bounds = 0; g_stat_prf_memchk = 0
+    g_stat_prf_alloc = 0; g_stat_prf_ovf = 0; g_stat_prf_uninit = 0
+    g_stat_prf_race = 0; g_stat_prf_cfi = 0; g_stat_ovf_emitted = 0
     g_stat_licm = 0; g_stat_div_lower = 0; g_stat_unroll = 0; g_stat_autovec = 0
     g_stat_gpr_assigned = 0; g_stat_gpr_spills = 0
     g_stat_xmm_assigned = 0; g_stat_xmm_spills = 0; g_stat_coalesced = 0

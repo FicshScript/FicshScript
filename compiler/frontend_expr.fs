@@ -961,9 +961,12 @@ fn lower_postfix(out: *ExprVal) {
                 ai += 1
             }
             g_call_arg_top = arg_base
-            let ci = ir_emit(IROp.CallInd, dst, fn_v, -1, 0, ret_tid)
+            let ci = ir_emit(IROp.CallInd, dst, fn_v, -1, cfi_sig_hash_fnptr(out.tid), ret_tid)
             g_ir[ci].aux = acnt
             g_ir[ci].sret = sret_v
+            if out.tid >= 0 && out.tid < g_type_cnt && g_types[out.tid].flags != 0 {
+                g_ir[ci].proof = (g_types[out.tid].flags & 255) << 24
+            }
             if type_is_aggregate(ret_tid) { out.vreg = sret_v } else { out.vreg = dst }
             out.tid = ret_tid
             out.is_lval = 0
@@ -1304,6 +1307,128 @@ fn try_lower_atomic_builtin(p: *u8, l: i64, out: *ExprVal) -> bool {
             }
         }
         out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // Compiler hook: rt_reg_slab(base, end) -> registers heap slab [base, end) in strict+ verifier
+    if str_eq_cstr(p, l, "rt_reg_slab") {
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in rt_reg_slab")
+        var e1: ExprVal
+        lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after rt_reg_slab")
+        if g_mem_mode >= 2 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_reg_slab"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_PTR_U8)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // Compiler hook: rt_trap(kind) -> triggers runtime trap diagnostic & exit 134 when verifier is active
+    if str_eq_cstr(p, l, "rt_trap") {
+        let tline = cur_tok().line
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.RParen, "expected ')' after rt_trap")
+        if g_mem_mode >= 1 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_trap"))
+            if rfi >= 0 {
+                let lv = ir_new_vreg(TID_I64)
+                ir_emit(IROp.ConstI, lv, -1, -1, tline, TID_I64)
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, lv, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // Compiler hook: rt_mark_init(ptr, len) -> marks [ptr, ptr+len) initialized in strict+ runtime shadow
+    if str_eq_cstr(p, l, "rt_mark_init") {
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in rt_mark_init")
+        var e1: ExprVal
+        lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after rt_mark_init")
+        if g_mem_mode >= 2 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_mark_init"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // Compiler hook: rt_copy_init(dst, src, len) -> copies init shadow bits on heap_realloc in strict+
+    if str_eq_cstr(p, l, "rt_copy_init") {
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in rt_copy_init")
+        var e1: ExprVal
+        lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in rt_copy_init")
+        var e2: ExprVal
+        lower_rval(&e2)
+        tok_expect(TokKind.RParen, "expected ')' after rt_copy_init")
+        if g_mem_mode >= 2 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_copy_init"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e2.vreg, -1, 2, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 3
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
+    // Compiler hook: rt_tsan_thread(op, a, b) -> i64 (thread lifecycle HB hooks in --memory=tsan/full)
+    if str_eq_cstr(p, l, "rt_tsan_thread") {
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in rt_tsan_thread")
+        var e1: ExprVal
+        lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in rt_tsan_thread")
+        var e2: ExprVal
+        lower_rval(&e2)
+        tok_expect(TokKind.RParen, "expected ')' after rt_tsan_thread")
+        let rv = ir_new_vreg(TID_I64)
+        if g_mem_mode >= 4 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_tsan_thread"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_U64)
+                ir_emit(IROp.Arg, -1, e2.vreg, -1, 2, TID_U64)
+                let ci = ir_emit(IROp.Call, rv, -1, -1, rfi, TID_I64)
+                g_ir[ci].aux = 3
+                out.vreg = rv; out.tid = TID_I64
+                return true
+            }
+        }
+        ir_emit(IROp.ConstI, rv, -1, -1, 0, TID_I64)
+        out.vreg = rv; out.tid = TID_I64
         return true
     }
 
