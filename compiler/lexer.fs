@@ -137,68 +137,221 @@ fn push_tok(kind: i64, val: i64, ptr: *u8, len: i64, file: *u8, line: i64) {
     g_toks[idx].sub = 0
 }
 
-// Pure-integer decimal (mantissa * 10^exp10) -> IEEE-754 f64 bit pattern (u64)
-fn decimal_to_f64_bits(mant_in: u64, exp10_in: i64) -> u64 {
-    if mant_in == 0 {
-        return 0 as u64
-    }
-    var mant: u64 = mant_in
-    var exp2: i64 = 0
-    var exp10: i64 = exp10_in
-    let top_bit: u64 = (1 as u64) << 62
+// Pure-integer, correctly rounded decimal -> IEEE-754 f64 conversion (exact big-integer
+// arithmetic, round half to even, subnormals and overflow to inf).
 
-    // Normalize mant into [2^62, 2^63)
-    while mant < top_bit {
-        mant = mant << 1
-        exp2 -= 1
-    }
+// A double's halfway point has at most 767 significant digits, so 800 kept digits plus a
+// sticky flag for anything nonzero beyond them always round correctly.
+const DEC_MAX_DIGITS: i64 = 800
+// Base-2^32 limbs per big natural: 4096 bits covers 10^1125 shifted left by 120 bits.
+const DEC_BIG_LIMBS: i64 = 128
 
-    // Apply positive powers of 10
-    while exp10 > 0 {
-        // Shift right 4 to avoid u64 overflow when multiplying by 10 (5 * 2)
-        let rem = (mant >> 3) & 1
-        mant = (mant >> 4) + rem
-        exp2 += 4
-        mant = mant * (10 as u64)
-        while mant >= ((1 as u64) << 63) {
-            mant = mant >> 1
-            exp2 += 1
+// Significant digits of the float literal being scanned (see decimal_to_f64_bits).
+var g_dec_digits: [DEC_MAX_DIGITS]u8
+
+
+fn dec_u64_bitlen(v: u64) -> i64 {
+    var n: i64 = 0
+    var x = v
+    while x != (0 as u64) {
+        x = x >> 1
+        n += 1
+    }
+    return n
+}
+
+// a = a * m + add over the low w limbs (m, add < 2^32).
+fn dec_big_mul_add(a: *u64, w: i64, m: u64, add: u64) {
+    var carry = add
+    var i: i64 = 0
+    while i < w {
+        let t = a[i] * m + carry
+        a[i] = t & (0xFFFFFFFF as u64)
+        carry = t >> 32
+        i += 1
+    }
+}
+
+fn dec_big_mul_pow10(a: *u64, w: i64, k_in: i64) {
+    var k = k_in
+    while k >= 9 {
+        dec_big_mul_add(a, w, 1000000000 as u64, 0 as u64)
+        k -= 9
+    }
+    while k > 0 {
+        dec_big_mul_add(a, w, 10 as u64, 0 as u64)
+        k -= 1
+    }
+}
+
+fn dec_big_shl(a: *u64, w: i64, sh: i64) {
+    let ls = sh >> 5
+    let bs = sh & 31
+    var i = w - 1
+    while i >= 0 {
+        var v: u64 = 0 as u64
+        let src = i - ls
+        if src >= 0 {
+            v = (a[src] << bs) & (0xFFFFFFFF as u64)
+            if bs != 0 && src >= 1 { v = v | (a[src - 1] >> (32 - bs)) }
         }
-        while mant < top_bit {
-            mant = mant << 1
-            exp2 -= 1
+        a[i] = v
+        i -= 1
+    }
+}
+
+fn dec_big_shr1(a: *u64, w: i64) {
+    var i: i64 = 0
+    while i < w {
+        var v = a[i] >> 1
+        if i + 1 < w { v = v | ((a[i + 1] & (1 as u64)) << 31) }
+        a[i] = v
+        i += 1
+    }
+}
+
+fn dec_big_ge(a: *u64, b: *u64, w: i64) -> bool {
+    var i = w - 1
+    while i >= 0 {
+        if a[i] != b[i] { return a[i] > b[i] }
+        i -= 1
+    }
+    return true
+}
+
+fn dec_big_sub(a: *u64, b: *u64, w: i64) {
+    var borrow: u64 = 0 as u64
+    var i: i64 = 0
+    while i < w {
+        let sub = b[i] + borrow
+        if a[i] >= sub {
+            a[i] = a[i] - sub
+            borrow = 0 as u64
+        } else {
+            a[i] = (a[i] + ((1 as u64) << 32)) - sub
+            borrow = 1 as u64
         }
-        exp10 -= 1
+        i += 1
     }
+}
 
-    // Apply negative powers of 10
-    while exp10 < 0 {
-        // mant is in [2^62, 2^63), dividing by 10 keeps 59+ bits of precision
-        mant = (mant + (5 as u64)) / (10 as u64)
-        while mant < top_bit {
-            mant = mant << 1
-            exp2 -= 1
+fn dec_big_bitlen(a: *u64, w: i64) -> i64 {
+    var i = w - 1
+    while i >= 0 {
+        if a[i] != (0 as u64) { return i * 32 + dec_u64_bitlen(a[i]) }
+        i -= 1
+    }
+    return 0
+}
+
+fn dec_big_bit(a: *u64, k: i64) -> u64 {
+    return (a[k >> 5] >> (k & 31)) & (1 as u64)
+}
+
+// a = the decimal digits dig[0..nd) (values 0..9), over the low w limbs.
+fn dec_big_from_digits(a: *u64, w: i64, dig: *u8, nd: i64) {
+    var i: i64 = 0
+    while i < nd {
+        var chunk: u64 = 0 as u64
+        var mul: u64 = 1 as u64
+        var j: i64 = 0
+        while j < 9 && i < nd {
+            chunk = chunk * (10 as u64) + (dig[i] as u64)
+            mul = mul * (10 as u64)
+            i += 1
+            j += 1
         }
-        exp10 += 1
+        dec_big_mul_add(a, w, mul, chunk)
     }
+}
 
-    // Round 63-bit normalized mantissa (MSB at bit 62) down to 53 bits (MSB at bit 52)
-    let round_bit = (mant >> 9) & (1 as u64)
-    var sig = (mant >> 10) + round_bit
-    if sig >= ((1 as u64) << 53) {
-        sig = sig >> 1
-        exp2 += 1
+// Round q * 2^e (plus a nonzero fraction below 2^e when `sticky`) to the nearest f64, ties
+// to even. When `sticky` is set, q must carry at least 55 significant bits.
+fn dec_round_to_f64_bits(q: u64, e: i64, sticky: bool) -> u64 {
+    let top = dec_u64_bitlen(q) - 1 + e
+    if top > 1023 { return 0x7FF0000000000000 as u64 }
+    var lsb = top - 52
+    if lsb < -1074 { lsb = -1074 }
+    let sh = lsb - e
+    var m: u64 = 0 as u64
+    if sh <= 0 {
+        m = q << (0 - sh)
+    } else if sh < 64 {
+        m = q >> sh
+        let rb = ((q >> (sh - 1)) & (1 as u64)) != (0 as u64)
+        var st = sticky
+        if sh > 1 && (q << (65 - sh)) != (0 as u64) { st = true }
+        if rb && (st || (m & (1 as u64)) != (0 as u64)) { m += 1 as u64 }
+    } else if sh == 64 {
+        // Only the round bit of q survives: round up unless it is an exact tie with even 0.
+        if (q >> 63) != (0 as u64) && (sticky || (q << 1) != (0 as u64)) { m = 1 as u64 }
     }
+    if m == (0 as u64) { return 0 as u64 }
+    if m >= ((1 as u64) << 53) {
+        m = m >> 1
+        lsb += 1
+    }
+    if m < ((1 as u64) << 52) { return m }  // subnormal (lsb == -1074)
+    let biased = lsb + 52 + 1023
+    if biased >= 2047 { return 0x7FF0000000000000 as u64 }
+    return ((biased as u64) << 52) | (m & (0x000FFFFFFFFFFFFF as u64))
+}
 
-    let biased = exp2 + 62 + 1023
-    if biased <= 0 {
-        return 0 as u64
+// Correctly rounded IEEE-754 f64 bits of the decimal dig[0..nd) * 10^exp10. dig holds the
+// significant digits (no leading zeros); `sticky` marks nonzero digits dropped after them.
+fn decimal_to_f64_bits(dig: *u8, nd: i64, exp10: i64, sticky: bool) -> u64 {
+    if nd == 0 { return 0 as u64 }
+    if nd + exp10 > 310 { return 0x7FF0000000000000 as u64 }   // >= 10^309
+    if nd + exp10 < -324 { return 0 as u64 }                    // < 10^-324, under half of 2^-1074
+    var n: [DEC_BIG_LIMBS]u64
+    if exp10 >= 0 {
+        let w = ((nd + exp10) * 3322) / 32000 + 4
+        dec_big_from_digits(&n[0], w, dig, nd)
+        dec_big_mul_pow10(&n[0], w, exp10)
+        let len = dec_big_bitlen(&n[0], w)
+        if len <= 64 {
+            let q = n[0] | (n[1] << 32)
+            return dec_round_to_f64_bits(q, 0, sticky)
+        }
+        let sh = len - 64
+        var q: u64 = 0 as u64
+        var k: i64 = 0
+        while k < 64 {
+            q = q | (dec_big_bit(&n[0], sh + k) << k)
+            k += 1
+        }
+        var st = sticky
+        var j: i64 = 0
+        while j < sh && !st {
+            if dec_big_bit(&n[0], j) != (0 as u64) { st = true }
+            j += 1
+        }
+        return dec_round_to_f64_bits(q, sh, st)
     }
-    if biased >= 2047 {
-        return 0x7FF0000000000000 as u64
+    // q = floor(N * 2^s / 10^k) lands in [2^55, 2^57); the remainder feeds sticky.
+    let k = 0 - exp10
+    let bn_est = (nd * 3322) / 1000 + 1
+    var bd_est = (k * 3322) / 1000 + 1
+    if bn_est > bd_est { bd_est = bn_est }
+    let w = (bd_est + 56 + 64) / 32 + 2
+    var d: [DEC_BIG_LIMBS]u64
+    d[0] = 1 as u64
+    dec_big_mul_pow10(&d[0], w, k)
+    dec_big_from_digits(&n[0], w, dig, nd)
+    let s = dec_big_bitlen(&d[0], w) - dec_big_bitlen(&n[0], w) + 56
+    if s > 0 { dec_big_shl(&n[0], w, s) } else { dec_big_shl(&d[0], w, 0 - s) }
+    dec_big_shl(&d[0], w, 56)
+    var q: u64 = 0 as u64
+    var i: i64 = 56
+    while i >= 0 {
+        if dec_big_ge(&n[0], &d[0], w) {
+            dec_big_sub(&n[0], &d[0], w)
+            q = q | ((1 as u64) << i)
+        }
+        dec_big_shr1(&d[0], w)
+        i -= 1
     }
-    let frac = sig & 0x000FFFFFFFFFFFFF as u64
-    return ((biased as u64) << 52) | frac
+    return dec_round_to_f64_bits(q, 0 - s, sticky || dec_big_bitlen(&n[0], w) != 0)
 }
 
 fn f64_bits_to_f32_bits(b64: u64) -> u64 {
@@ -506,21 +659,25 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 push_tok(TokKind.Int, val as i64, src + start, i - start, file, line)
                 continue
             }
-            // Decimal int or float (track full 64-bit int_val separately from 18-digit float mantissa)
+            // Decimal int or float: full 64-bit int_val, plus the float's significant digits
+            // (leading zeros skipped) in g_dec_digits for exact conversion.
             var int_val: u64 = 0 as u64
-            var mant: u64 = 0 as u64
-            var digits: i64 = 0
+            var nd: i64 = 0
             var exp10: i64 = 0
+            var dropped_nonzero: bool = false
             var is_float: bool = false
             while i < len && (is_digit(src[i]) || src[i] == '_') {
                 if src[i] != '_' {
                     let d = (src[i] - '0') as u64
                     int_val = int_val * (10 as u64) + d
-                    if digits < 18 {
-                        mant = mant * (10 as u64) + d
-                        digits += 1
+                    if nd == 0 && d == (0 as u64) {
+                        // leading zero
+                    } else if nd < DEC_MAX_DIGITS {
+                        g_dec_digits[nd] = d as u8
+                        nd += 1
                     } else {
                         exp10 += 1
+                        if d != (0 as u64) { dropped_nonzero = true }
                     }
                 }
                 i += 1
@@ -531,16 +688,21 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 i += 1
                 while i < len && (is_digit(src[i]) || src[i] == '_') {
                     if src[i] != '_' {
-                        if digits < 18 {
-                            mant = mant * (10 as u64) + ((src[i] - '0') as u64)
-                            digits += 1
+                        let d = (src[i] - '0') as u64
+                        if nd == 0 && d == (0 as u64) {
                             exp10 -= 1
+                        } else if nd < DEC_MAX_DIGITS {
+                            g_dec_digits[nd] = d as u8
+                            nd += 1
+                            exp10 -= 1
+                        } else if d != (0 as u64) {
+                            dropped_nonzero = true
                         }
                     }
                     i += 1
                 }
             }
-            // Exponent part e/E
+            // Exponent part e/E (magnitude saturates; anything past 10^100000 is inf or 0 anyway)
             if i < len && (src[i] == 'e' || src[i] == 'E') {
                 is_float = true
                 i += 1
@@ -549,7 +711,7 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 else if i < len && src[i] == '+' { i += 1 }
                 var ev: i64 = 0
                 while i < len && is_digit(src[i]) {
-                    ev = ev * 10 + ((src[i] - '0') as i64)
+                    if ev < 100000 { ev = ev * 10 + ((src[i] - '0') as i64) }
                     i += 1
                 }
                 exp10 += esign * ev
@@ -565,7 +727,7 @@ fn lex_source(src: *u8, len: i64, file: *u8) {
                 i += 3
             }
             if is_float {
-                let bits = decimal_to_f64_bits(mant, exp10)
+                let bits = decimal_to_f64_bits(&g_dec_digits[0], nd, exp10, dropped_nonzero)
                 push_tok(TokKind.Float, bits as i64, src + start, i - start, file, line)
                 g_toks[g_tok_cnt - 1].sub = is_f32
             } else {

@@ -9,7 +9,7 @@ The design pairs unrestricted raw pointers and manual memory management with sta
 - Comments: `//` line comments and non-nesting `/* ... */` block comments.
 - Keywords (35): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `syscall`, `import`, `extern`, `asm`, `static`, `noalias`, `pub`, `comptime`, `match`, `__cpuid`, `__xgetbv`.
 - Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`). Integer literals have type `i64` and take no type suffixes; use `as` for explicit target widths.
-- Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Default float type is `f64`; suffix `f32` produces `f32`.
+- Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Default float type is `f64`; suffix `f32` produces `f32`. Literals are converted exactly with round-half-to-even (subnormals included; values past `f64` range become `inf`).
 - Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\\'`. Type is `i64` (byte value `0..255`).
 - String literals: `"..."`, NUL-terminated `*u8` stored in `.rodata`. Escapes supported: `\n`, `\t`, `\r`, `\0`, `\\`, `\"` (any other `\X` yields literal `X`).
 - Semicolons `;` are optional separators. Binary `*` at the start of a new line terminates the preceding expression so `*ptr = val` on the next line parses as a dereference assignment. Single-line `defer stmt` ends at the newline; use `defer { ... }` for multi-line defers.

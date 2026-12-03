@@ -411,5 +411,46 @@ if "$FICSHC" -O2 "$TMP/big_fn_leak.fs" -o "$TMP/big_fn_leak" >/dev/null 2>&1; th
 fi
 echo "  ok: single fn with 80 allocs, 300 slots, 300 returns, >1200 blocks (x64+arm64 + leak #75 caught)"
 
+# ---------------------------------------------------------------------------
+# 6. Float literals convert exactly (round half to even, subnormals, overflow,
+#    leading zeros not counted against precision, ties beyond 19 digits)
+# ---------------------------------------------------------------------------
+cat > "$TMP/float_lits.fs" << 'EOF'
+union B64 { f: f64, u: u64 }
+union B32 { f: f32, u: u32 }
+
+const C_SMALL: f64 = 0.000000003609387207560234
+
+fn bits(v: f64) -> u64 { var b: B64; b.f = v; return b.u }
+fn bits32(v: f32) -> u32 { var b: B32; b.f = v; return b.u }
+
+fn main() -> i64 {
+    if bits(0.1) != (0x3FB999999999999A as u64) { return 1 }
+    if bits(1e23) != (0x44B52D02C7E14AF6 as u64) { return 2 }
+    if bits(1.7976931348623157e308) != (0x7FEFFFFFFFFFFFFF as u64) { return 3 }
+    if bits(1.7976931348623158e308) != (0x7FEFFFFFFFFFFFFF as u64) { return 4 }
+    if bits(1.7976931348623159e308) != (0x7FF0000000000000 as u64) { return 5 }
+    if bits(5e-324) != (0x0000000000000001 as u64) { return 6 }
+    if bits(2.4703282292062327e-324) != (0x0000000000000000 as u64) { return 7 }
+    if bits(2.4703282292062328e-324) != (0x0000000000000001 as u64) { return 8 }
+    if bits(2.2250738585072011e-308) != (0x000FFFFFFFFFFFFF as u64) { return 9 }
+    if bits(C_SMALL) != (0x3E2F01205C4191D3 as u64) { return 10 }
+    if bits(0.000000003609387207560234) != (0x3E2F01205C4191D3 as u64) { return 11 }
+    if bits(0.00000000000000000005421010862427522) != (0x3BF0000000000000 as u64) { return 12 }
+    if bits(9007199254740993.0) != (0x4340000000000000 as u64) { return 13 }
+    if bits(9007199254740995.0) != (0x4340000000000002 as u64) { return 14 }
+    if bits(100000000000000024576.0) != (0x4415AF1D78B58C42 as u64) { return 15 }
+    if bits(1e400) != (0x7FF0000000000000 as u64) { return 16 }
+    if bits(1e-400) != (0x0000000000000000 as u64) { return 17 }
+    if bits(0.15915494309189535) != (0x3FC45F306DC9C883 as u64) { return 18 }
+    if bits32(0.1f32) != (0x3DCCCCCD as u32) { return 19 }
+    if bits(1_000.5) != (0x408F440000000000 as u64) { return 20 }
+    return 0
+}
+EOF
+"$FICSHC" -O2 --mem-warnings-as-errors "$TMP/float_lits.fs" -o "$TMP/float_lits"
+"$TMP/float_lits"
+echo "  ok: float literals convert exactly (ties, subnormals, overflow, 36-digit fractions)"
+
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
