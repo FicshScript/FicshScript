@@ -157,6 +157,10 @@ done
 rm -f build/test_strict_stack_registry_*
 echo "  ok: strict stack-object registry (bucket straddles, capacity, shared buckets) in strict/provenance/full"
 
+# 7c. Strict check cost: checks on untracked memory inside the heap span stay cheap, provable in-loop checks
+#     are elided, and the off-by-one neighbours of every elided check still trap.
+./tests/test_strict_check_cost.sh
+
 echo ""
 echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do
