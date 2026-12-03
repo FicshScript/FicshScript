@@ -52,7 +52,7 @@ expect_pass() {
 }
 
 # --memory=fast (default)
-expect_trap "fast_slice_oob" "--memory=fast" "out of bounds" '
+expect_trap "fast_slice_oob" "--memory=fast --no-mem-audit" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
     a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
@@ -61,7 +61,7 @@ fn main() -> i64 {
     return sl[idx]
 }'
 
-expect_trap "fast_subslice_oob" "--memory=fast" "out of bounds" '
+expect_trap "fast_subslice_oob" "--memory=fast --no-mem-audit" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
     a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
@@ -200,7 +200,7 @@ fn main() -> i64 { return sum_p(null as *i64, 1) }
 '
 
 # Optimization level independence: -Oz --memory=fast must still catch slice OOB
-expect_trap "oz_keeps_fast_bounds_trap" "-Oz --memory=fast" "out of bounds" '
+expect_trap "oz_keeps_fast_bounds_trap" "-Oz --memory=fast --no-mem-audit" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
     a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
@@ -210,7 +210,7 @@ fn main() -> i64 {
 }'
 
 # Fixed-size array [N]T bounds checking under --memory=fast
-expect_trap "fast_fixed_array_oob_trap" "--memory=fast" "out of bounds" '
+expect_trap "fast_fixed_array_oob_trap" "--memory=fast --no-mem-audit" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
     a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4
@@ -218,7 +218,7 @@ fn main() -> i64 {
     return a[idx]
 }'
 
-expect_trap "fast_fixed_array_subslice_oob_trap" "--memory=fast" "out of bounds" '
+expect_trap "fast_fixed_array_subslice_oob_trap" "--memory=fast --no-mem-audit" "out of bounds" '
 fn main() -> i64 {
     var a: [4]i64
     var hi: i64 = 5

@@ -109,7 +109,7 @@ fn main() -> i64 {
     return v
 }
 EOF
-./build/ficshc -O2 --target=x86_64-windows --memory=provenance "$OUT/tmp_src/trap_prov.fs" -o "$OUT/trap_prov.exe"
+./build/ficshc -O2 --target=x86_64-windows --memory=provenance --no-mem-audit "$OUT/tmp_src/trap_prov.fs" -o "$OUT/trap_prov.exe"
 
 # 7. Multithreading benchmark
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast benchmarks/bench_mt.fs -o "$OUT/bench_mt_fast.exe"

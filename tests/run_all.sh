@@ -19,7 +19,7 @@ EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]
 echo "FicshScript ${EXPECT_VER} regression suite"
 
 echo ""
-echo "[1/11] Building ficshc from previous release v${PREV_VER} (stage2 == stage3)..."
+echo "[1/13] Building ficshc from previous release v${PREV_VER} (stage2 == stage3)..."
 if [ -n "${PREV_FICSHC:-}" ]; then
     rm -rf build
     ./build.sh "$PREV_FICSHC"
@@ -48,7 +48,7 @@ rm -f build/test_core build/test_full_lang build/test_std build/test_dyn_elf
 echo "  ok: ficshc ${EXPECT_VER} compiled from v${PREV_VER} and passed smoke tests"
 
 echo ""
-echo "[2/11] Checking SHA-256 self-hosting fixpoint (--memory=fast and --memory=off)..."
+echo "[2/13] Checking SHA-256 self-hosting fixpoint (--memory=fast and --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
 COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
@@ -59,7 +59,7 @@ cmp build/ficshc_off_s2 build/ficshc_off_s3
 echo "  ok: --memory=fast and --memory=off fixpoints match"
 
 echo ""
-echo "[3/11] Auditing baseline x86-64 ISA purity (SSE/SSE2/SSE3 only)..."
+echo "[3/13] Auditing baseline x86-64 ISA purity (SSE/SSE2/SSE3 only)..."
 FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
 if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction detected in build/ficshc"
@@ -73,7 +73,7 @@ fi
 echo "  ok: no post-SSE3 instructions in baseline binaries"
 
 echo ""
-echo "[4/11] Running ABI, generics, CPU profile, IR optimizer, and auto-vectorization tests..."
+echo "[4/13] Running ABI, generics, CPU profile, IR optimizer, and auto-vectorization tests..."
 ./build/ficshc -O2 tests/test_abi_generics.fs -o build/test_abi_generics
 ./build/test_abi_generics
 rm -rf build/mod_iso_test && mkdir -p build/mod_iso_test/a build/mod_iso_test/b
@@ -124,20 +124,20 @@ echo "  ok: auto-vectorization and runtime alias guard passed across all CPU pro
 ./tests/test_limits_and_fixes.sh
 
 echo ""
-echo "[5/11] Checking ELF64 debug symbol table (objdump -t)..."
+echo "[5/13] Checking ELF64 debug symbol table (objdump -t)..."
 objdump -t build/test_abi_generics | grep -q " main$"
 echo "  ok: ELF64 .symtab contains expected symbols"
 
 echo ""
-echo "[6/11] Running static CFG memory auditor tests..."
+echo "[6/13] Running static CFG memory auditor tests..."
 ./tests/test_mem_audit.sh
 
 echo ""
-echo "[7/11] Running runtime memory verification tests (all 4 modes)..."
+echo "[7/13] Running runtime memory verification tests (all 4 modes)..."
 ./tests/test_mem_rt.sh
 
 echo ""
-echo "[8/11] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
+echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
     ./build/test_std_full_$mode
@@ -160,7 +160,7 @@ else
 fi
 
 echo ""
-echo "[9/11] Running multithreading tests (atomics, litmus, stress, hardening)..."
+echo "[9/13] Running multithreading tests (atomics, litmus, stress, hardening, TSan)..."
 # 9a. Verify compile-time rejection of invalid atomic memory orderings
 for bad_code in \
     'fn main() -> i64 { var x: i64 = 0; return atomic_load_ord(&x, 2) }' \
@@ -195,8 +195,8 @@ if objdump -d build/test_mt_litmus | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]
 fi
 ./build/test_mt_litmus
 
-# 9d. High-contention multithreading and concurrent allocator stress suite
-for mode in fast strict provenance off; do
+# 9d. High-contention multithreading and concurrent allocator stress suite (all 6 memory modes)
+for mode in fast strict provenance tsan full off; do
     ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_stress.fs -o build/test_mt_stress_$mode
     ./build/test_mt_stress_$mode
 done
@@ -227,12 +227,20 @@ if command -v wine >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "[10/11] Running malformed-input and CLI diagnostic fuzz suite..."
+echo "[10/13] Running malformed-input and CLI diagnostic fuzz suite..."
 ./tests/test_fuzz_errors.sh
 
 echo ""
-echo "[11/11] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
+echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
+
+echo ""
+echo "[12/13] Running 14-blindspot adversarial memory-safety suite (221 cases, 4 oracles)..."
+./tests/mem_adversary/run_adversary.sh
+
+echo ""
+echo "[13/13] Running S1-S6 compiler/runtime stress, differential fuzzer, and overhead gates..."
+./tests/mem_stress/run_stress.sh
 
 echo ""
 echo "All FicshScript ${EXPECT_VER} regression checks passed."

@@ -27,7 +27,9 @@ fn main(argc: i64, argv: **u8) -> i64 {
 
     // 0. Native Win64 CRT argc/argv & os_open/os_write/os_read/os_close
     test_expect(argc >= 1 && argv != null && argv[0] != null && argv[0][0] != (0 as u8), "Win64 CRT argc/argv populated")
-    test_expect(os_open("definitely_no_such_file_ficsh.tmp", OS_O_RDONLY, 0) < 0, "Win64 os_open missing file returns < 0")
+    let bad_fd = os_open("definitely_no_such_file_ficsh.tmp", OS_O_RDONLY, 0)
+    test_expect(bad_fd < 0, "Win64 os_open missing file returns < 0")
+    if bad_fd >= 0 { os_close(bad_fd) }
     let fpath = "ficsh_win64_open_test.tmp"
     let wfd = os_open(fpath, OS_O_WRONLY_CREAT_TRUNC, 0x1A4)
     test_expect(wfd >= 0, "Win64 os_open create/write")

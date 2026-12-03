@@ -14,6 +14,7 @@ extern "libc.so.6" fn snprintf(buf: *u8, sz: u64, fmt: *u8, ...) -> i32
 extern "libc.so.6" fn strcmp(a: *const u8, b: *const u8) -> i32
 extern "libc.so.6" fn atoi(s: *const u8) -> i32
 extern "libc.so.6" fn open(path: *const u8, flags: i32) -> i32
+extern "libc.so.6" fn close(fd: i32) -> i32
 
 // --- Compile-Time Float Folding & Global Array/Struct Initializers ---
 const P1_PI  = 3.141592653589793
@@ -328,6 +329,7 @@ fn main() -> i64 {
     check(a_neg < 0 && a_neg == -42 && (a_neg as i64) == -42, 35, "extern atoi(-42) i32 sign-extension")
     let fd_err = open("/nonexistent_ficsh_path_9f8e7d", 0 as i32)
     check(fd_err < 0 && fd_err == -1 && (fd_err as i64) == -1, 36, "extern open() -1 i32 sign-extension")
+    if fd_err >= 0 { close(fd_err) }
 
     myio.io_println("ok: 36 ABI, generics, match, cfg, and variadic tests passed")
     return 0
