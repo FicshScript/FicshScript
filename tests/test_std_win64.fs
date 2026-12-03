@@ -23,7 +23,7 @@ struct Item {
 }
 
 fn main(argc: i64, argv: **u8) -> i64 {
-    io_println("=== FicshScript 26.1.1.0 Cross-Platform Stdlib Test (Win64 PE32+) ===")
+    io_println("=== FicshScript 26.1.2.0 Cross-Platform Stdlib Test (Win64 PE32+) ===")
 
     // 0. Native Win64 CRT argc/argv & os_open/os_write/os_read/os_close
     test_expect(argc >= 1 && argv != null && argv[0] != null && argv[0][0] != (0 as u8), "Win64 CRT argc/argv populated")
