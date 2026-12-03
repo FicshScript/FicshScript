@@ -43,6 +43,7 @@ Pointer and conversion rules:
 ### Declarations and Control Flow
 
 - Top-level declarations: `import`, `const`, `var` (or `static var`, explicit `: Type` required), `type`, `enum`, `struct`, `union`, `extern "<lib>" fn ...`, and `fn`.
+- A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations disabled by `@cfg` do not count, so per-platform variants may share a name.
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`).
 - Statements: `let`, `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `for i in lo..hi`, `match expr { pat => { ... }, _ => { ... } }`, `break`, `continue`, `return`, LIFO `defer`, `comptime if`, and `asm { ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths.
@@ -85,7 +86,7 @@ Untaken `comptime if` branches are lexically skipped and not type-checked.
 4. Directory containing the `ficshc` binary
 5. Parent directory of the `ficshc` binary, plus `<parent>/share/ficshscript`
 
-Each file has a canonical path hash, allowing same-basename modules (`a/util.fs` and `b/util.fs`) to coexist cleanly when accessed via qualified aliases (`au.Node`, `bu.Node`). Note that `import` discovery runs before `@cfg` filtering, so place `@cfg` on declarations inside the imported module rather than on `import` statements.
+Each file has a canonical path hash (a leading `./` and `\` vs `/` are ignored, so one file is loaded once however it is reached), allowing same-basename modules (`a/util.fs` and `b/util.fs`) to coexist cleanly when accessed via qualified aliases (`au.Node`, `bu.Node`). Note that `import` discovery runs before `@cfg` filtering, so place `@cfg` on declarations inside the imported module rather than on `import` statements.
 
 ## 4. Targets, ABIs, and Binary Formats
 

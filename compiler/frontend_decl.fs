@@ -339,8 +339,10 @@ fn global_find_cur(mh: u64, nh: u64) -> i64 {
     return global_find(nh)
 }
 
+// Files are identified like modules (mod_hash_from_file: leading "./" and '\\' vs '/' ignored), so a file
+// reached through two spellings, e.g. `./a.fs` on the command line and `import a`, is lexed only once.
 fn file_already_loaded(path: *u8) -> bool {
-    let h = fnv1a_cstr(path)
+    let h = mod_hash_from_file(path)
     var i: i64 = 0
     while i < g_loaded_file_cnt {
         if g_loaded_files[i].path_hash == h {
@@ -358,7 +360,7 @@ fn mark_file_loaded(path: *u8) {
     }
     let idx = g_loaded_file_cnt
     g_loaded_file_cnt += 1
-    g_loaded_files[idx].path_hash = fnv1a_cstr(path)
+    g_loaded_files[idx].path_hash = mod_hash_from_file(path)
     g_loaded_files[idx].path = path
 }
 
@@ -2147,6 +2149,127 @@ fn ensure_const_resolved(ci: i64) {
 }
 
 // --- Top-Level Pre-Scanner (Pass 2a: decl shells & templates, Pass 2b: full resolution) ---
+// --- Duplicate top-level declaration detection ---
+// Pass 2a records every cfg-enabled top-level declaration by module, namespace and name, and rejects a
+// second one. Without this, a repeated const/enum/type alias sent Pass 2b into an endless loop (it jumps
+// back to the first declaration's end), and a repeated fn/struct/var was accepted with one copy silently
+// shadowing the other.
+const DECL_NS_TYPE: i64 = 1    // struct, union, enum, type alias, generic struct
+const DECL_NS_VALUE: i64 = 2   // const, global var, fn, extern fn, generic fn
+
+const DECL_KIND_CONST: i64 = 1
+const DECL_KIND_VAR: i64 = 2
+const DECL_KIND_FN: i64 = 3
+const DECL_KIND_EXTERN_FN: i64 = 4
+const DECL_KIND_GENERIC_FN: i64 = 5
+const DECL_KIND_STRUCT: i64 = 6
+const DECL_KIND_UNION: i64 = 7
+const DECL_KIND_GENERIC_STRUCT: i64 = 8
+const DECL_KIND_ENUM: i64 = 9
+const DECL_KIND_TYPE_ALIAS: i64 = 10
+
+struct DeclSeen {
+    mod_hash: u64,
+    name_hash: u64,
+    ns: i64,        // 0 = empty slot
+    kind: i64,
+    tok_pos: i64,   // token index of the declared name
+}
+
+var g_decl_seen: *DeclSeen = 0
+var g_decl_seen_mask: i64 = 0
+var g_decl_seen_cnt: i64 = 0
+
+fn decl_kind_name(kind: i64) -> *u8 {
+    if kind == DECL_KIND_CONST { return "const" }
+    if kind == DECL_KIND_VAR { return "global var" }
+    if kind == DECL_KIND_FN { return "fn" }
+    if kind == DECL_KIND_EXTERN_FN { return "extern fn" }
+    if kind == DECL_KIND_GENERIC_FN { return "generic fn" }
+    if kind == DECL_KIND_STRUCT { return "struct" }
+    if kind == DECL_KIND_UNION { return "union" }
+    if kind == DECL_KIND_GENERIC_STRUCT { return "generic struct" }
+    if kind == DECL_KIND_ENUM { return "enum" }
+    if kind == DECL_KIND_TYPE_ALIAS { return "type alias" }
+    return "declaration"
+}
+
+// Slot holding (mh, nh, ns), or the empty slot where it belongs.
+fn decl_seen_slot(mh: u64, nh: u64, ns: i64) -> i64 {
+    let h = nh ^ (mh * (0x9E3779B97F4A7C15 as u64)) ^ (ns as u64)
+    var slot = (h as i64) & g_decl_seen_mask
+    while g_decl_seen[slot].ns != 0 {
+        let e = &g_decl_seen[slot]
+        if e.ns == ns && e.name_hash == nh && e.mod_hash == mh { return slot }
+        slot = (slot + 1) & g_decl_seen_mask
+    }
+    return slot
+}
+
+fn decl_seen_grow() {
+    let old = g_decl_seen
+    let old_len = g_decl_seen_mask + 1
+    var new_len: i64 = 1024
+    if old != null { new_len = old_len * 2 }
+    g_decl_seen = mmap_alloc_buf(new_len, sizeof(DeclSeen)) as *DeclSeen
+    g_decl_seen_mask = new_len - 1
+    if old == null { return }
+    var i: i64 = 0
+    while i < old_len {
+        if old[i].ns != 0 {
+            let s = decl_seen_slot(old[i].mod_hash, old[i].name_hash, old[i].ns)
+            g_decl_seen[s].mod_hash = old[i].mod_hash
+            g_decl_seen[s].name_hash = old[i].name_hash
+            g_decl_seen[s].ns = old[i].ns
+            g_decl_seen[s].kind = old[i].kind
+            g_decl_seen[s].tok_pos = old[i].tok_pos
+        }
+        i += 1
+    }
+    sys_munmap(old as *u8, align_up(old_len * sizeof(DeclSeen), 4096))
+}
+
+fn decl_die_duplicate(kind: i64, pos: i64, prev_kind: i64, prev_pos: i64) {
+    let t = &g_toks[pos]
+    let p = &g_toks[prev_pos]
+    eprint_cstr("ficshc error [")
+    if t.file != null { eprint_cstr(t.file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(t.line)
+    eprint_cstr("]: duplicate declaration of ")
+    eprint_cstr(decl_kind_name(kind))
+    eprint_cstr(" '")
+    eprint_str(t.ptr, t.len)
+    eprint_cstr("' (previous ")
+    eprint_cstr(decl_kind_name(prev_kind))
+    eprint_cstr(" declaration at ")
+    if p.file != null { eprint_cstr(p.file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(p.line)
+    eprint_cstr(")\n")
+    sys_exit(1)
+}
+
+// Record the top-level declaration whose name token is at name_pos; die if its module already declares
+// that name in the same namespace.
+fn decl_note(mh: u64, ns: i64, kind: i64, name_pos: i64) {
+    if name_pos < 0 || name_pos >= g_tok_cnt { return }
+    let nt = &g_toks[name_pos]
+    if nt.kind != TokKind.Ident { return }
+    let nh = fnv1a(nt.ptr, nt.len)
+    if g_decl_seen == null || (g_decl_seen_cnt + 1) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
+    let slot = decl_seen_slot(mh, nh, ns)
+    if g_decl_seen[slot].ns != 0 {
+        decl_die_duplicate(kind, name_pos, g_decl_seen[slot].kind, g_decl_seen[slot].tok_pos)
+    }
+    g_decl_seen[slot].mod_hash = mh
+    g_decl_seen[slot].name_hash = nh
+    g_decl_seen[slot].ns = ns
+    g_decl_seen[slot].kind = kind
+    g_decl_seen[slot].tok_pos = name_pos
+    g_decl_seen_cnt += 1
+}
+
 fn prescan_program() {
     // Pass 2a: Pre-register all structs/unions, generic templates, enums, type aliases, and const shells
     // so cross-file and forward references resolve cleanly regardless of import order.
@@ -2174,8 +2297,10 @@ fn prescan_program() {
             if tok_kind() == TokKind.Ident {
                 let nt = cur_tok()
                 let nh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
                 tok_adv()
                 if tok_kind() == TokKind.Assign {
+                    decl_note(mh, DECL_NS_TYPE, DECL_KIND_TYPE_ALIAS, name_pos)
                     tok_adv()
                     let rhs_pos = g_tok_pos
                     if alias_find_idx_mod(mh, nh) < 0 {
@@ -2192,6 +2317,7 @@ fn prescan_program() {
             if tok_kind() == TokKind.Ident {
                 let nt = cur_tok()
                 let nh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
                 tok_adv()
                 var type_pos: i64 = -1
                 if tok_kind() == TokKind.Colon {
@@ -2200,6 +2326,7 @@ fn prescan_program() {
                     skip_type_syntax()
                 }
                 if tok_kind() == TokKind.Assign {
+                    decl_note(mh, DECL_NS_VALUE, DECL_KIND_CONST, name_pos)
                     tok_adv()
                     let expr_pos = g_tok_pos
                     if const_find_mod(mh, nh) < 0 {
@@ -2229,8 +2356,10 @@ fn prescan_program() {
             if tok_kind() == TokKind.Ident {
                 let nt = cur_tok()
                 let eh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
                 tok_adv()
                 if tok_kind() == TokKind.LBrace {
+                    decl_note(mh, DECL_NS_TYPE, DECL_KIND_ENUM, name_pos)
                     let body_pos = g_tok_pos
                     skip_balanced_braces()
                     if enum_find_info_mod(mh, eh) < 0 {
@@ -2247,9 +2376,11 @@ fn prescan_program() {
             if tok_kind() != TokKind.Ident { continue }
             let nt = cur_tok()
             let nh = fnv1a(nt.ptr, nt.len)
+            let name_pos = g_tok_pos
             tok_adv()
             if tok_kind() == TokKind.LBrack {
                 // Generic struct template: struct Vec[T] { ... }
+                decl_note(mh, DECL_NS_TYPE, DECL_KIND_GENERIC_STRUCT, name_pos)
                 gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
                 let ti = g_gen_tmpl_cnt
                 g_gen_tmpl_cnt += 1
@@ -2272,6 +2403,12 @@ fn prescan_program() {
                 skip_balanced_braces()
                 continue
             }
+            if tok_kind() == TokKind.LBrace {
+                // Only bodies conflict; a bodiless forward declaration may precede its definition.
+                var skind = DECL_KIND_STRUCT
+                if is_u != 0 { skind = DECL_KIND_UNION }
+                decl_note(mh, DECL_NS_TYPE, skind, name_pos)
+            }
             let rsid = struct_register_mod(mh, nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
             g_structs[rsid].body_tok_pos = g_tok_pos
             if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
@@ -2281,7 +2418,10 @@ fn prescan_program() {
         if k == TokKind.KwStatic || k == TokKind.KwVar {
             if k == TokKind.KwStatic { tok_adv() }
             if tok_kind() == TokKind.KwVar { tok_adv() }
-            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_VAR, g_tok_pos)
+                tok_adv()
+            }
             if tok_kind() == TokKind.Colon { tok_adv(); skip_type_syntax() }
             if tok_kind() == TokKind.Assign { tok_adv(); skip_top_init_expr() }
             continue
@@ -2291,7 +2431,10 @@ fn prescan_program() {
             tok_adv()
             if tok_kind() == TokKind.Str { tok_adv() }
             if tok_kind() == TokKind.KwFn { tok_adv() }
-            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_EXTERN_FN, g_tok_pos)
+                tok_adv()
+            }
             if tok_kind() == TokKind.LParen { skip_balanced_parens() }
             if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
             continue
@@ -2301,6 +2444,7 @@ fn prescan_program() {
             if peek_kind(2) == TokKind.LBrack {
                 // Generic function template: fn swap[T](...) { ... }
                 tok_adv() // 'fn'
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_GENERIC_FN, g_tok_pos)
                 let nt = cur_tok()
                 let nh = fnv1a(nt.ptr, nt.len)
                 tok_adv() // name
@@ -2344,7 +2488,10 @@ fn prescan_program() {
                 continue
             }
             tok_adv() // 'fn'
-            if tok_kind() == TokKind.Ident { tok_adv() }
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_FN, g_tok_pos)
+                tok_adv()
+            }
             if tok_kind() == TokKind.LParen { skip_balanced_parens() }
             if tok_kind() == TokKind.Arrow { tok_adv(); skip_type_syntax() }
             if tok_kind() == TokKind.LBrace { skip_balanced_braces() }

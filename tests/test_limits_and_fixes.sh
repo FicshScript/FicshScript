@@ -13,6 +13,8 @@
 #   4. `as` cast inside `const` expressions & match patterns
 #   5. Parenthesized pointer types (*const (*const u8), etc.)
 #   6. Large per-function mem_audit (>64 allocs, >1024 blocks, >256 slots) & >256 returns
+#   7. Duplicate top-level declarations are rejected per module & namespace (no hang),
+#      and one file reached through two path spellings is loaded once
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -451,6 +453,77 @@ EOF
 "$FICSHC" -O2 --mem-warnings-as-errors "$TMP/float_lits.fs" -o "$TMP/float_lits"
 "$TMP/float_lits"
 echo "  ok: float literals convert exactly (ties, subnormals, overflow, 36-digit fractions)"
+
+# ---------------------------------------------------------------------------
+# 7. Duplicate top-level declarations: a clean error naming both lines for every
+#    kind (const/enum/type alias used to hang the compiler; fn/struct/var were
+#    silently accepted), while @cfg variants, separate modules and separate
+#    type/value namespaces stay legal
+# ---------------------------------------------------------------------------
+TIMEOUT=""
+if command -v timeout >/dev/null 2>&1; then TIMEOUT="timeout 60"; fi
+expect_dup() {
+    local name="$1" src="$2" out
+    printf '%b' "$src" > "$TMP/$name.fs"
+    if out=$($TIMEOUT "$FICSHC" "$TMP/$name.fs" -o "$TMP/$name" 2>&1); then
+        echo "FAIL: duplicate declaration accepted ($name)"
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q "$name.fs:2\]: duplicate declaration of .*previous .* declaration at .*$name.fs:1)"; then
+        echo "FAIL: wrong diagnostic for $name: $out"
+        exit 1
+    fi
+}
+expect_dup dup_const   'const A = 1\nconst A = 1\nfn main() -> i64 { return A }\n'
+expect_dup dup_enum    'enum E { X }\nenum E { Y }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_alias   'type T = i64\ntype T = i64\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_struct  'struct S { a: i64 }\nstruct S { b: i64 }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_union   'union U { a: i64 }\nunion U { b: f64 }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_fn      'fn f() -> i64 { return 1 }\nfn f() -> i64 { return 2 }\nfn main() -> i64 { return f() }\n'
+expect_dup dup_var     'var g: i64 = 1\nstatic var g: i64 = 2\nfn main() -> i64 { return g }\n'
+expect_dup dup_extern  'extern "libc.so.6" fn getpid() -> i32\nextern "libc.so.6" fn getpid() -> i32\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_gfn     'fn id[T](x: T) -> T { return x }\nfn id[T](x: T) -> T { return x }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_gstruct 'struct B[T] { v: T }\nstruct B[T] { w: T }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_val_ns  'const f = 1\nfn f() -> i64 { return 2 }\nfn main() -> i64 { return 0 }\n'
+expect_dup dup_type_ns 'struct S { a: i64 }\nenum S { X }\nfn main() -> i64 { return 0 }\n'
+
+mkdir -p "$TMP/dupmod"
+printf 'const SHARED = 3\nfn dm_a() -> i64 { return SHARED }\n' > "$TMP/dupmod/a.fs"
+printf 'const SHARED = 4\nfn dm_b() -> i64 { return SHARED }\n' > "$TMP/dupmod/b.fs"
+cat > "$TMP/dup_ok.fs" << 'EOF'
+import build.limits_fixes_tmp.dupmod.a
+import build.limits_fixes_tmp.dupmod.b
+@cfg(os == "linux")
+const PLAT = 1
+@cfg(os != "linux")
+const PLAT = 1
+@cfg(os == "linux")
+@packed
+struct PlatHdr { tag: u8 }
+@cfg(os != "linux")
+@packed
+struct PlatHdr { tag: u8 }
+struct Pair { a: i64, b: i64 }
+fn Pair() -> i64 { return 0 }
+fn main() -> i64 {
+    var h: PlatHdr
+    h.tag = 2 as u8
+    if dm_a() + dm_b() != 7 { return 1 }
+    return PLAT + (h.tag as i64) + Pair() - 3
+}
+EOF
+$TIMEOUT "$FICSHC" "$TMP/dup_ok.fs" -o "$TMP/dup_ok"
+"$TMP/dup_ok"
+
+# The entry file also imports itself under its module path: lexed once, not twice
+cat > "$TMP/self_import.fs" << 'EOF'
+import build.limits_fixes_tmp.self_import
+const SELF_K = 5
+fn main() -> i64 { return SELF_K - 5 }
+EOF
+$TIMEOUT "$FICSHC" "./build/limits_fixes_tmp/self_import.fs" -o "$TMP/self_import"
+"$TMP/self_import"
+echo "  ok: duplicate declarations rejected with both locations; @cfg variants, modules, namespaces, path spellings fine"
 
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
