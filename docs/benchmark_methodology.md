@@ -1,104 +1,154 @@
 # Benchmark Methodology and Verification Matrix
 
-This document records how FicshScript benchmarks are run, the reference measurements from the x86-64 testbed, and the cross-platform verification scope.
+This document describes how FicshScript benchmarks are executed, the recorded measurements on the x86-64 reference machine (including cross-version comparisons against `v26.1.0.1` and `v26.1.1.0` and native C comparisons against GCC and Clang), known caveats, and the cross-platform CI verification matrix.
 
-## 1. Environment Recording
+![FicshScript 26.1.2.0 Cross-Version and Native C Benchmarks](../assets/benchmark_26_1_2_0.png)
 
-`benchmarks/run_mt_benchmarks.sh` and `benchmarks/run_benchmarks.sh` record:
-- UTC timestamp, git commit SHA, and `ficshc --version`.
-- Host OS/kernel (`uname -srm`), CPU model, physical vs logical core count (`lscpu -p=CPU,CORE`), and active frequency governor (`/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`).
-- Compiler flags (`-O2 --cpu=baseline` by default unless testing a specific `-O*` or `--cpu=*` tier).
+Raw per-sample measurements (all 189 configurations, including individual trial timings, standard deviations, compile times, binary sizes, and output checksums) are checked into the repository:
+- [benchmarks/results/26.1.2.0_ryzen7700x.json](../benchmarks/results/26.1.2.0_ryzen7700x.json)
+- [benchmarks/results/26.1.2.0_ryzen7700x.csv](../benchmarks/results/26.1.2.0_ryzen7700x.csv)
 
-Reference testbed for the recorded tables below:
-- CPU: AMD Ryzen 7 7700X (8 physical cores / 16 logical CPUs, `performance` governor, ~5.57 GHz single-core / ~5.2 GHz all-core boost)
-- OS: Linux 7.3.6-3-cachyos x86_64
-- Comparison toolchains: `gcc 16.2.1`, `clang 23.1.5`, `V 0.5.2`
+## 1. Environment and Reproducibility
+
+Reference testbed used for the recorded tables below:
+- CPU: AMD Ryzen 7 7700X (8 physical cores / 16 logical CPUs, `performance` governor)
+- OS: Linux `7.3.6-3-cachyos` (`x86_64`, `glibc 2.44`)
+- Compilers:
+  - `ficshc 26.1.0.1` (GitHub Release `v26.1.0.1`, SHA-256 verified, bundled `std/`)
+  - `ficshc 26.1.1.0` (GitHub Release `v26.1.1.0`, SHA-256 verified, bundled `std/`)
+  - `ficshc 26.1.2.0` (current tree built via `./build.sh --fetch`)
+  - `gcc (GCC) 16.2.1 20261122`
+  - `clang version 23.1.5`
+
+To reproduce the cross-version suite and regenerate the figure from scratch:
+
+```bash
+./build.sh --fetch
+python3 benchmarks/run_cross_version_bench.py \
+    --prev-versions 26.1.0.1 26.1.1.0 \
+    --current ./build/ficshc \
+    --current-ver 26.1.2.0 \
+    --out-prefix build/bench_cross/results
+python3 benchmarks/plot_benchmarks.py \
+    --input build/bench_cross/results.json \
+    --output build/bench_cross/benchmark.png
+```
+
+Single-threaded quick suite and multithreading scaling suite:
+
+```bash
+./benchmarks/run_benchmarks.sh
+./benchmarks/run_mt_benchmarks.sh
+```
 
 ## 2. Measurement Protocol
 
-1. Core pinning: single-threaded baselines pin to core 0 (`taskset -c 0`); 1-8 core scaling pins 1:1 to physical cores (`taskset -c 0,1,2,3,4,5,6,7`) so SMT siblings do not skew physical-core scaling; 16-thread SMT scaling runs unpinned.
-2. Warmup and statistics: each benchmark runs a full warmup pass before timing, then executes 5 trials and reports the median (plus `min..max` spread for single-threaded baselines).
-3. Steady-state concurrent timing: multithreaded allocator runs synchronize all workers on a `Barrier` before and after the timed loop (`2,000,000` alloc+free ops per thread) and route 1T..8T through the same worker entry path so thread creation cost is excluded.
-4. Checksum verification: every workload computes and prints a deterministic checksum (`chk=...`) checked identical across compilers, optimization levels, and thread counts.
+1. **Identical benchmark sources across versions**: The six `.fs` benchmark kernels (`bench_simd`, `bench_simd_avx2`, `bench_int`, `bench_matmul`, `bench_hash`, `bench_mem_modes`) have had no functional code changes since `v26.1.0.1` (only header comment formatting). Each historical release runs from its own extracted release directory so `import std.*` resolves against that release's own bundled `std/`.
+2. **Warmup and interleaved rounds**: Every compiled binary executes one untimed warmup pass before measurement. Timed rounds interleave all configurations of a workload in round-robin order, alternating forward and reverse order on successive rounds to cancel thermal or boost-clock drift. Compute workloads run `n = 7` timed trials; sub-millisecond `bench_mem_modes` runs `n = 15` timed trials (except legacy >10 ms strict/provenance configs, `n = 7`). Medians are reported below; min, max, mean, stddev, and raw per-trial samples are recorded in the JSON/CSV files.
+3. **Compile time and binary size**: Primary `-O2` configurations measure median wall-clock compile time over 5 invocations and record exact output ELF64 file size in bytes.
+4. **Checksum verification**: Every workload prints a deterministic output checksum verified across all compilers, versions, optimization levels, and memory modes.
+5. **Core pinning for multithreading (`benchmarks/run_mt_benchmarks.sh`)**: Single-threaded baselines pin to core 0 (`taskset -c 0`); 1-8 core scaling pins 1:1 to physical cores (`taskset -c 0-7`); 16-thread SMT scaling runs unpinned. Workers synchronize on a `Barrier` before and after the timed loop (`2,000,000` alloc+free ops/thread) so thread startup cost is excluded.
 
-## 3. Single-Threaded and Compiler Benchmarks (`benchmarks/run_benchmarks.sh`)
+## 3. Cross-Version and Native C Comparison (`26.1.2.0`)
 
-### Runtime Comparison (median of 5 runs, lower is better)
+### Runtime Comparison (`-O2` and `-O3`, Median ms — Lower Is Faster)
 
-| Workload | `ficshc -O2` (`fast`) | `ficshc -O3` (`fast`) | `ficshc -O2` (`off`) | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `v -prod` |
-|---|---:|---:|---:|---:|---:|---:|
-| A1. SIMD `f32x4` (204.8M floats, baseline SSE2) | 10.48 ms | 9.76 ms | 10.50 ms | 10.46 / 10.41 ms | 10.32 / 10.33 ms | 496.03 ms |
-| A2. AVX2+FMA `f32x8` (204.8M floats, `x86-64-v3`) | 5.00 ms | 4.97 ms | 5.47 ms | - / 5.73 ms | - / 5.36 ms | - |
-| B. Sieve (2M) + Quicksort (200K `i64`) | 10.81 ms | 10.52 ms | 10.74 ms | 10.01 / 10.46 ms | 10.76 / 11.39 ms | 28.65 ms |
-| C1. 512x512 `f32` MatMul (`ikj`, SSE2 auto-vec) | 7.07 ms | 6.73 ms | 6.96 ms | 27.79 / 7.55 ms | 7.70 / 7.35 ms | 73.67 ms |
-| C2. 512x512 `f32` MatMul (`ikj`, AVX2 auto-vec, `v3`) | 4.00 ms | 4.03 ms | - | - / 4.46 ms | - / 5.00 ms | - |
-| D. FNV-1a + IEEE CRC32 (128 MB) | 201.90 ms | 201.47 ms | 201.44 ms | 201.35 / 201.96 ms | 206.07 / 205.38 ms | 253.81 ms |
+| Workload | `26.1.0.1` `-O2 strict` | `26.1.1.0` `-O2 strict` | `26.1.2.0` `-O2 strict` | `26.1.2.0` `-O2 prov` | `26.1.2.0` `-O2 fast` | `26.1.2.0` `-O2 off` | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `gcc -O2 ASan` | `clang -O2 ASan` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SIMD `f32x4` (SSE2, 204.8M ops) | 68.29 | 67.88 | **10.33** | 10.32 | 10.54 | 10.16 | 10.24 / 10.52 | 10.38 / 10.51 | 27.03 | 46.64 |
+| SIMD `f32x8` (AVX2+FMA, `v3`) | 39.74 | 38.95 | **5.38** | 5.36 | 5.62 | 5.57 | 5.79 / 6.01 | 5.54 / 5.56 | 54.81 | 26.29 |
+| Sieve (2M) + Quicksort (200K `i64`) | 19.44 | 18.76 | **16.26** | 17.82 | 10.92 | 10.97 | 10.47 / 10.10 | 10.91 / 11.26 | 13.12 | 12.26 |
+| 512x512 `f32` MatMul (Baseline) | 220.31 | 218.73 | **7.28** | 8.61 | 7.17 | 6.85 | 27.51 / 7.84 | 7.68 / 7.76 | 101.94 | 38.00 |
+| 512x512 `f32` MatMul (AVX2 `v3`) | 219.18 | 218.47 | **3.88** | 5.56 | 4.27 | 4.37 | 27.32 / 4.58 | 4.63 / 4.51 | 93.93 | 19.76 |
+| FNV-1a + IEEE CRC32 (128 MB) | 219.17 | 220.11 | **195.69** | 193.37 | 195.37 | 194.91 | 192.34 / 193.04 | 197.51 / 198.21 | 194.03 | 192.85 |
+| Alloc Churn (20K) + 4M Vec Scan | 11.67 | 12.59 | **0.407** | 0.418 | 0.385 | 0.381 | 0.595 / 0.594 | 0.366 / 0.368 | 4.829 | 4.044 |
 
-Hardware PMU checks (`benchmarks/fsprof.fs`): `bench_simd_avx2` emits identical loop code at `-O2` and `-O3` (27.09M cycles, 5.23 IPC); `bench_matmul` SSE2 runs ~36.8M cycles at 6.41 IPC (`-O2`). Default `--memory=fast` adds 0.2%-1.6% across these compute workloads.
+7-workload geometric means for `ficshc 26.1.2.0 -O2 --memory=strict`:
+- `8.51x` faster than `26.1.1.0 -O2 --memory=strict` (range `1.12x` on `bench_hash` to `56.29x` on `bench_matmul_v3`)
+- `8.50x` faster than `26.1.0.1 -O2 --memory=strict`
+- `5.07x` faster than `gcc 16.2.1 -O2 -fsanitize=address` (range `0.81x` on `bench_int` to `24.20x` on `bench_matmul_v3`)
+- `3.31x` faster than `clang 23.1.5 -O2 -fsanitize=address` (range `0.75x` on `bench_int` to `9.94x` on `bench_mem_modes`)
+- `1.06x` relative to `26.1.2.0 -O2 --memory=off` (`<= 1.07x` on 6 of 7 workloads; `1.48x` on `bench_int`)
+- `0.96x` relative to unchecked `gcc -O3` and `1.03x` relative to unchecked `clang -O3` (`26.1.2.0 --memory=off` is `0.91x` of `gcc -O3` and `0.97x` of `clang -O3`)
 
-### Memory Verification Tier Overhead (`bench_mem_modes.fs`: 20K Heap Churn + 4M `Vec[i64]` Scan)
+### Memory Verification Tier Breakdown (`bench_mem_modes`: 20K Heap Churn + 4M `Vec[i64]` Scan)
 
-| Configuration | Heap Churn | 4M Slice Scan | Median Total | Relative to `off` |
+| Configuration | Heap Churn | 4M Slice Scan | Median Total | Relative to `26.1.2.0 off` |
 |---|---:|---:|---:|---:|
-| `ficshc -O2 --memory=off` | 0.137 ms | 0.471 ms | 0.642 ms | 1.00x |
-| `ficshc -O2 --memory=fast` (default) | 0.177 ms | 0.405 ms | 0.717 ms | 1.12x |
-| `ficshc -O2 --memory=strict` | 1.984 ms | 11.511 ms | 11.443 ms | 17.8x |
-| `ficshc -O2 --memory=provenance` | 2.436 ms | 12.505 ms | 15.193 ms | 23.7x |
-| Reference: `gcc -O2` / `clang -O2` / `v -prod` | 0.120 / 0.115 / 0.356 ms | 0.479 / 0.253 / 0.765 ms | 0.593 / 0.292 / 1.506 ms | - |
+| `ficshc 26.1.1.0 -O2 --memory=off` | 0.123 ms | 0.532 ms | 0.659 ms | 1.73x |
+| `ficshc 26.1.1.0 -O2 --memory=strict` | 2.648 ms | 9.870 ms | 12.587 ms | 33.04x |
+| `ficshc 26.1.2.0 -O2 --memory=off` | 0.090 ms | 0.287 ms | 0.381 ms | 1.00x |
+| `ficshc 26.1.2.0 -O2 --memory=fast` (default) | 0.086 ms | 0.299 ms | 0.385 ms | 1.01x |
+| `ficshc 26.1.2.0 -O2 --memory=strict` | 0.094 ms | 0.314 ms | 0.407 ms | 1.07x |
+| `ficshc 26.1.2.0 -O2 --memory=provenance` | 0.096 ms | 0.319 ms | 0.418 ms | 1.10x |
+| `gcc 16.2.1 -O2` / `clang 23.1.5 -O2` | 0.115 / 0.115 ms | 0.480 / 0.251 ms | 0.595 / 0.366 ms | 1.56x / 0.96x |
+| `gcc -O2 ASan` / `clang -O2 ASan` | 2.990 / 3.162 ms | 1.844 / 0.839 ms | 4.829 / 4.044 ms | 12.67x / 10.61x |
 
-### Optimization Level Matrix (`bench_matmul.fs` and x86-64 Self-Compile Baseline)
+### Compile Speed and Binary Size (Mean Across 6 Distinct Benchmark Sources, `-O2`)
 
-Measured on the 16,343-LOC x86-64 compiler snapshot before the AArch64 and Mach-O backends were added:
+| Configuration | Mean Compile Time | Geomean Compile Time | Mean ELF64 Size |
+|---|---:|---:|---:|
+| `ficshc 26.1.0.1 -O2 --memory=off` / `strict` | 5.8 ms / 9.5 ms | 5.8 ms / 9.5 ms | 14.3 KB / 29.6 KB |
+| `ficshc 26.1.1.0 -O2 --memory=off` / `strict` | 5.0 ms / 8.8 ms | 5.0 ms / 8.8 ms | 14.3 KB / 29.6 KB |
+| `ficshc 26.1.2.0 -O2 --memory=off` | 8.2 ms | 8.2 ms | 14.6 KB |
+| `ficshc 26.1.2.0 -O2 --memory=fast` | 13.4 ms | 13.4 ms | 32.4 KB |
+| `ficshc 26.1.2.0 -O2 --memory=strict` | 27.0 ms | 27.0 ms | 63.5 KB |
+| `gcc 16.2.1 -O2` | 61.3 ms | 47.2 ms | 15.9 KB |
+| `clang 23.1.5 -O2` | 52.6 ms | 48.8 ms | 15.9 KB |
+| `gcc 16.2.1 -O2 -fsanitize=address` | 78.4 ms | 66.0 ms | 16.9 KB (dynamic `libasan`) |
+| `clang 23.1.5 -O2 -fsanitize=address` | 115.7 ms | 113.2 ms | 3,270.7 KB (static `libclang_rt`) |
 
-| Level | `bench_matmul` (`baseline`, `fast`) | `bench_matmul` Size / IPC | Self-Compile | Peak RSS | `ficshc` Binary Size |
-|---|---:|---:|---:|---:|---:|
-| `-O0` | 157.99 ms | 15.0 KB / 5.07 IPC | 60.4 ms (271K LOC/s) | 71.9 MB | 593.3 KB |
-| `-O1` | 57.80 ms | 15.0 KB / 5.76 IPC | 130.6 ms (125K LOC/s) | 77.8 MB | 478.6 KB |
-| `-O2` (default) | 6.94 ms | 15.0 KB / 6.41 IPC | 254.8 ms (64.1K LOC/s) | 106.4 MB | 519.6 KB |
-| `-O3` | 6.73 ms | 19.1 KB / 5.69 IPC | 296.7 ms (55.1K LOC/s) | 114.6 MB | 556.4 KB |
-| `-Os` | 66.00 ms | 15.0 KB / 5.28 IPC | 167.9 ms (97.3K LOC/s) | 79.7 MB | 482.7 KB |
-| `-Oz` | 55.85 ms | 12.3 KB / 6.01 IPC | 151.8 ms (108K LOC/s) | 77.3 MB | 446.6 KB (364.7 KB `off`) |
+Self-hosting compile time on the full 21-file `ficshc 26.1.2.0` compiler (`-O2 --memory=fast`): `~725 ms` (best of 3 via `--time-passes`).
 
-Single-file compile time across the benchmark kernels: `ficshc -O2` takes 6.4-9.9 ms vs 34-48 ms for `gcc -O2`, 43-54 ms for `clang -O2`, and ~2.8 s for `v -prod`. Output ELF64 sizes are 10.2 KB (`off`), 15.0 KB (`fast`), or 12.3 KB (`-Oz`) vs 16.3 KB (dynamic `gcc`/`clang`) and 247.5 KB (`v -prod`). The static memory auditor accounts for under 4 ms (< 2% of `-O2` self-compile time).
+## 4. Limitations, Threat-Model Differences, and Measurement Caveats
 
-## 4. Multithreading Scaling (`benchmarks/run_mt_benchmarks.sh`)
+To keep these comparisons transparent, note the following differences between compilers and configurations:
 
-### Single-Threaded Pre-MT Allocator Overhead (Pinned CPU 0, 2M ops, median of 5)
+1. **Random-access / branch-heavy workloads still pay runtime checks in `strict`**: On `bench_int` (Sieve of Eratosthenes + recursive Quicksort), `26.1.2.0 --memory=strict` takes `16.26 ms` vs `10.97 ms` (`off`, `+48%`), slower than `gcc -O2 ASan` (`13.12 ms`) and `clang -O2 ASan` (`12.26 ms`). Quicksort's data-dependent pivot swaps and Sieve's variable-stride inner loop (`j += p`) cannot be hoisted statically, so per-access runtime checks remain inside the hot loop.
+2. **`--memory=strict` vs `-fsanitize=address` are different verification mechanisms**:
+   - AddressSanitizer checks heap, stack, and global spatial/temporal memory errors via 1/8th shadow-memory poisoning and quarantine; it does **not** detect uninitialized reads (MemorySanitizer does) or cross-object pointer provenance escapes.
+   - FicshScript `--memory=strict` combines compile-time static allocation/bounds proof elision, loop range-check hoisting (with 0-trip guards and speculative fallback versioning), and runtime checks for heap spatial/temporal bounds, uninitialized heap reads, double/invalid/interior frees, and leaks. `--memory=provenance` adds pointer-arithmetic provenance checks; `--memory=tsan` / `--memory=full` add dynamic data-race checking.
+   - Where static proofs or hoisted range checks cover a loop (e.g., `bench_matmul`, `bench_simd`, `bench_hash`, `bench_mem_modes`), FicshScript avoids per-element checks; ASan instruments each load/store individually (unless LLVM/GCC elides specific checks).
+3. **Why `gcc -O2` is slower on `bench_matmul`**: GCC enables aggressive tree auto-vectorization for the `ikj` matrix loop at `-O3` (`7.84 ms` baseline / `4.58 ms` `v3`), whereas at `-O2` it keeps scalar loops (`27.51 ms` / `27.32 ms`). `ficshc` and `clang` auto-vectorize this loop at `-O2`. Compare against `gcc -O3` for an apples-to-apples vectorized C baseline.
+4. **Compile-time and binary-size asymmetries**:
+   - `ficshc` includes direct ELF64 emission with no external assembler/linker and embeds its verifier statically (`~64 KB` in `strict`). On Linux, `gcc -fsanitize=address` dynamically links `libasan.so` (`~17 KB` executable), while `clang -fsanitize=address` links `libclang_rt.asan` statically (`~3.35 MB`).
+   - On `bench_simd_avx2`, GCC (`189 ms`) and Clang (`107 ms`) parse `<immintrin.h>` (tens of thousands of lines of headers), whereas FicshScript provides `f32x8` as a built-in type. Excluding `bench_simd_avx2`, GCC `-O2` averages `35.8 ms` and Clang `-O2` averages `41.7 ms` vs `ficshc 26.1.2.0` `8.3 ms` (`off`), `13.4 ms` (`fast`), and `27.2 ms` (`strict`).
+5. **Floating-point checksum formatting in `bench_simd`**: FicshScript prints `4228133.52` (`io_print_f64(..., 2)` truncates) while C prints `4228133.53` (`printf("%.2f")` rounds half-to-even) for identical IEEE-754 sums.
+6. **Single-sample outlier in `v26.1.1.0` raw data**: One of the 7 trials of `fs_26.1.1.0_O2_strict` on `bench_simd_avx2` experienced an OS scheduling stall (`max=335.26 ms`, inflating `stddev` to `111.996 ms`); the reported median (`38.954 ms`) is unaffected and consistent with `-O3` (`39.511 ms`) and `v26.1.0.1` (`39.741 ms`).
 
-| Build Flags | Median | Throughput | Min .. Max | Relative to `--single-threaded` |
-|---|---:|---:|---:|---:|
-| `-O2 --single-threaded --memory=off` | 10.66 ms | 187.6 Mops/s | 10.46 .. 10.79 ms | 1.00x |
-| `-O2 --memory=off` (MT-ready default) | 10.68 ms | 187.2 Mops/s | 10.67 .. 11.06 ms | 1.00x (+0.2%) |
-| `-O2 --single-threaded --memory=fast` | 21.89 ms | 91.3 Mops/s | 21.23 .. 22.33 ms | 1.00x |
-| `-O2 --memory=fast` (MT-ready default) | 30.56 ms | 65.4 Mops/s | 30.17 .. 30.71 ms | 1.40x (+39.6% on 100%-alloc churn; omitted by `--single-threaded`) |
+## 5. Multithreading Scaling (`benchmarks/run_mt_benchmarks.sh`, `26.1.2.0`)
 
-### Physical-Core 1:1 Scaling (`taskset -c 0-7`, `-O2 --cpu=baseline`, median of 5)
+Measured on the same Ryzen 7 7700X (`-O2 --cpu=baseline`, `performance` governor, median of 5 trials after warmup):
+
+### Physical-Core 1:1 Scaling (`taskset -c 0-7`)
 
 | Threads | `parallel_for` Compute (`--memory=fast`) | Concurrent Allocator (`--memory=off`, 2M ops/T) | Concurrent Allocator + Verifier (`--memory=fast`, 2M ops/T) |
 |---:|---:|---:|---:|
-| 1 | 114.86 ms (1.00x, 100%) | 14.69 ms (136.1 Mops/s, 1.00x) | 33.74 ms (59.2 Mops/s, 1.00x) |
-| 2 | 60.47 ms (1.89x, 94%) | 17.32 ms (231.0 Mops/s, 1.69x, 84%) | 35.38 ms (113.0 Mops/s, 1.90x, 95%) |
-| 4 | 28.71 ms (4.00x, 100%) | 17.64 ms (453.4 Mops/s, 3.33x, 83%) | 35.31 ms (226.5 Mops/s, 3.82x, 95%) |
-| 8 | 14.50 ms (7.92x, 99%) | 17.98 ms (889.8 Mops/s, 6.53x, 81%*) | 42.30 ms (378.2 Mops/s, 6.38x, 79%**) |
-| 16 (SMT) | 7.88 ms (14.11x, 88%) | - | - |
+| 1 | 128.72 ms (1.00x) | 12.44 ms (160.7 Mops/s, 1.00x) | 34.51 ms (57.9 Mops/s, 1.00x) |
+| 2 | 62.73 ms (2.05x) | 12.68 ms (315.3 Mops/s, 1.96x) | 34.86 ms (114.7 Mops/s, 1.98x) |
+| 4 | 29.57 ms (4.35x) | 14.24 ms (561.9 Mops/s, 3.49x) | 35.60 ms (224.6 Mops/s, 3.87x) |
+| 8 | 14.15 ms (9.09x) | 17.94 ms (891.9 Mops/s, 5.55x) | 52.16 ms (306.7 Mops/s, 5.29x) |
+| 16 (SMT, unpinned) | 8.61 ms (15.14x) | - | - |
 
-\*On `--memory=off`, per-thread wall time stays nearly flat across 2, 4, and 8 cores (17.32 -> 17.64 -> 17.98 ms); the jump from 1T to 2T reflects Zen 4 single-core vs all-core boost clocks (~5.57 GHz vs ~5.2 GHz).
-\*\*On `--memory=fast`, 8-core runs range from 378 to 467 Mops/s (6.38x-7.41x) depending on OS `mmap` placement across the 64 verifier shards.
+Cross-thread producer-alloc -> `Channel[*u8]` -> consumer-free (`100K` transfers/pair):
+- 1 pair (2T): `5.0 Mops/s` (`off`) / `6.1 Mops/s` (`fast`)
+- 2 pairs (4T): `4.2 Mops/s` (`off`) / `4.2 Mops/s` (`fast`)
+- 4 pairs (8T): `4.2 Mops/s` (`off`) / `3.8 Mops/s` (`fast`)
 
-Cross-thread producer-alloc -> `Channel[*u8]` -> consumer-free (100K transfers/pair): 1.3-1.5 Mops/s across 1, 2, and 4 pairs in both `--memory=off` and `--memory=fast`, bounded by the single shared channel mutex.
+## 6. Cross-Platform Verification Matrix
 
-## 5. Cross-Platform Verification Matrix
-
-Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) runs native verification on `ubuntu-latest` (Linux x86-64), `windows-latest` (Windows Server 2025 x86-64), and `macos-latest` (Apple Silicon AArch64):
+Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) runs native verification on `ubuntu-latest` (Linux x86-64), `windows-latest` (Windows Server x86-64), and `macos-latest` (Apple Silicon AArch64):
 
 | Verification Area | Suite / Tool | Linux x86-64 | Windows x86-64 (`windows-latest`) | macOS ARM64 (`macos-latest`) |
 |---|---|---:|---:|---:|
 | Self-hosting fixpoint (`stage2 == stage3` SHA-256) | `./build.sh` / CI | Verified (`fast` & `off`) | Verified (3-way identical) | Verified (3-way identical) |
 | Baseline ISA audit (no post-SSE3; no ARM64 LSE/`x18`/A53 errata) | `run_all.sh`, `test_cross_targets.sh` | Verified | Verified (`ficshc.exe`) | Verified (`llvm-objdump`) |
 | Core, ABI, generics, optimizer, auto-vec, stdlib | `test_core`, `test_abi_*`, `test_ir_opts`, `test_autovec`, `test_std_*` | Verified (all 4 mem modes) | Verified (9 `.exe` suites) | Verified (`test_autovec`, `test_std`) |
-| Runtime memory traps (`oob`, `double-free`, `strict UAF`, `provenance`) | `test_mem_rt.sh`, `trap_*.exe` (exit 134) | Verified (15/15) | Verified (4/4) | - |
+| Static auditor & runtime memory traps | `test_mem_audit.sh` (48), `test_mem_rt.sh` (22), `trap_*.exe` | Verified (70/70) | Verified (4/4) | - |
+| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (221/221) | Shared compiler/IR | Shared compiler/IR |
+| S1-S6 torture, 16T fault injection, differential fuzzer, opt adversary, strict dogfood, overhead gates | `tests/mem_stress/run_stress.sh` | Verified (S1-S6) | Shared compiler/IR | Shared compiler/IR |
 | Atomic widths, MP and `seq_cst` Store-Buffering litmus | `test_mt_litmus.fs` | Verified (32/32) | Verified (`fast` & `off`) | Verified |
-| 8-thread sync and allocator stress | `test_mt_stress.fs` | Verified (all 4 modes) | Verified (all 4 modes) | Verified |
+| 8-thread sync and allocator stress | `test_mt_stress.fs` | Verified (all 6 modes) | Verified (all 4 modes) | Verified |
 | Randomized allocator, 3-stage cross-thread frees, 1.5s soak | `test_mt_hardening.fs` | Verified (all 4 modes) | Verified (all 4 modes) | Verified |
 | Shared libraries (`--shared`) and `dlopen`/`dlsym` | `test_cross_targets.sh`, CI | Verified (`.so`, MT pthread) | N/A (PE `.exe` only) | Verified (`.dylib` + `codesign`) |
 | Mach-O ad-hoc SHA-256 code signatures | `codesign --verify --strict` | Verified (Python checker) | N/A | Verified (ARM64 & x86-64) |

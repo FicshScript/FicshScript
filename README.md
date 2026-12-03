@@ -121,30 +121,35 @@ AGENTS.md     Repository instructions for AI coding agents
 
 ## Benchmarks
 
-Recorded on an AMD Ryzen 7 7700X (Linux x86-64, median of 5 runs with identical verified checksums; see [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for setup and pinning details). Single-thread comparisons below were captured on the x86-64 benchmark suite (`./benchmarks/run_benchmarks.sh`) comparing `ficshc` with default `--memory=fast` against `gcc 16.2.1`, `clang 23.1.5`, and `V 0.5.2`:
+Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.6` x86-64, interleaved medians over 7-15 trials with verified checksums). Full methodology, threat-model caveats, reproduction script (`benchmarks/run_cross_version_bench.py`), and all 189 raw configurations (`benchmarks/results/26.1.2.0_ryzen7700x.{csv,json}`) are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
 
-| Workload | `ficshc -O2` (`fast`) | `ficshc -O3` (`fast`) | `ficshc -O2` (`off`) | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `v -prod` |
-|---|---:|---:|---:|---:|---:|---:|
-| SIMD `f32x4` (204.8M floats, SSE2) | 10.48 ms | 9.76 ms | 10.50 ms | 10.46 / 10.41 ms | 10.32 / 10.33 ms | 496.03 ms |
-| AVX2+FMA `f32x8` (204.8M floats, `v3`) | 5.00 ms | 4.97 ms | 5.47 ms | - / 5.73 ms | - / 5.36 ms | - |
-| Sieve (2M) + Quicksort (200K `i64`) | 10.81 ms | 10.52 ms | 10.74 ms | 10.01 / 10.46 ms | 10.76 / 11.39 ms | 28.65 ms |
-| 512x512 `f32` MatMul (SSE2 auto-vec) | 7.07 ms | 6.73 ms | 6.96 ms | 27.79 / 7.55 ms | 7.70 / 7.35 ms | 73.67 ms |
-| 512x512 `f32` MatMul (AVX2 auto-vec, `v3`) | 4.00 ms | 4.03 ms | - | - / 4.46 ms | - / 5.00 ms | - |
-| FNV-1a + IEEE CRC32 (128 MB) | 201.90 ms | 201.47 ms | 201.44 ms | 201.35 / 201.96 ms | 206.07 / 205.38 ms | 253.81 ms |
+![FicshScript 26.1.2.0 Cross-Version and Native C Benchmarks](assets/benchmark_26_1_2_0.png)
 
-On the 20K heap churn + 4M slice scan benchmark (`bench_mem_modes.fs`), default `--memory=fast` runs in 0.717 ms vs 0.642 ms for `--memory=off` (1.12x), while `--memory=strict` runs in 11.443 ms and `--memory=provenance` in 15.193 ms. On single-file benchmarks, `ficshc -O2` compiles in 6.4 to 9.9 ms (vs 34 to 48 ms for `gcc -O2` and 43 to 54 ms for `clang -O2`).
+Single-threaded runtime comparison (`-O2` / `-O3`, median ms, lower is faster):
+
+| Workload | `26.1.1.0` `strict` | `26.1.2.0` `strict` | `26.1.2.0` `fast` | `26.1.2.0` `off` | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `gcc` / `clang` ASan (`-O2`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SIMD `f32x4` (SSE2, 204.8M ops) | 67.88 ms | 10.33 ms | 10.54 ms | 10.16 ms | 10.24 / 10.52 ms | 10.38 / 10.51 ms | 27.03 / 46.64 ms |
+| SIMD `f32x8` (AVX2+FMA, `v3`) | 38.95 ms | 5.38 ms | 5.62 ms | 5.57 ms | 5.79 / 6.01 ms | 5.54 / 5.56 ms | 54.81 / 26.29 ms |
+| Sieve (2M) + Quicksort (200K `i64`) | 18.76 ms | 16.26 ms | 10.92 ms | 10.97 ms | 10.47 / 10.10 ms | 10.91 / 11.26 ms | 13.12 / 12.26 ms |
+| 512x512 `f32` MatMul (Baseline) | 218.73 ms | 7.28 ms | 7.17 ms | 6.85 ms | 27.51 / 7.84 ms | 7.68 / 7.76 ms | 101.94 / 38.00 ms |
+| 512x512 `f32` MatMul (AVX2, `v3`) | 218.47 ms | 3.88 ms | 4.27 ms | 4.37 ms | 27.32 / 4.58 ms | 4.63 / 4.51 ms | 93.93 / 19.76 ms |
+| FNV-1a + IEEE CRC32 (128 MB) | 220.11 ms | 195.69 ms | 195.37 ms | 194.91 ms | 192.34 / 193.04 ms | 197.51 / 198.21 ms | 194.03 / 192.85 ms |
+| Alloc Churn (20K) + 4M Vec Scan | 12.59 ms | 0.407 ms | 0.385 ms | 0.381 ms | 0.595 / 0.594 ms | 0.366 / 0.368 ms | 4.829 / 4.044 ms |
+
+Across these 7 workloads, `ficshc 26.1.2.0 -O2 --memory=strict` has a geometric-mean runtime of `1.06x` relative to `--memory=off` (`<= 1.07x` on 6 of 7 workloads; `1.48x` on random-access `bench_int`), `8.51x` faster than `26.1.1.0 --memory=strict`, `5.07x` faster than `gcc 16.2.1 -O2 -fsanitize=address`, and `3.31x` faster than `clang 23.1.5 -O2 -fsanitize=address` (note that ASan and `--memory=strict` cover overlapping but distinct bug classes; see Section 4 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md)). Mean single-file compile time across the 6 sources at `-O2` is `8.2 ms` (`off`), `13.4 ms` (`fast`), and `27.0 ms` (`strict`), vs `61.3 ms` (`gcc -O2`) and `52.6 ms` (`clang -O2`).
 
 Multithreading scaling on the same Ryzen 7 7700X (`./benchmarks/run_mt_benchmarks.sh`, pinned physical cores 0..7, median of 5 trials):
 
 | Threads | `parallel_for` (`--memory=fast`) | Allocator (`--memory=off`, 2M ops/T) | Allocator (`--memory=fast`, 2M ops/T) |
 |---:|---:|---:|---:|
-| 1 | 114.86 ms (1.00x) | 14.69 ms (136.1 Mops/s) | 33.74 ms (59.2 Mops/s) |
-| 2 | 60.47 ms (1.89x) | 17.32 ms (231.0 Mops/s) | 35.38 ms (113.0 Mops/s) |
-| 4 | 28.71 ms (4.00x) | 17.64 ms (453.4 Mops/s) | 35.31 ms (226.5 Mops/s) |
-| 8 | 14.50 ms (7.92x) | 17.98 ms (889.8 Mops/s) | 42.30 ms (378.2 Mops/s) |
-| 16 (SMT) | 7.88 ms (14.11x) | - | - |
+| 1 | 128.72 ms (1.00x) | 12.44 ms (160.7 Mops/s) | 34.51 ms (57.9 Mops/s) |
+| 2 | 62.73 ms (2.05x) | 12.68 ms (315.3 Mops/s) | 34.86 ms (114.7 Mops/s) |
+| 4 | 29.57 ms (4.35x) | 14.24 ms (561.9 Mops/s) | 35.60 ms (224.6 Mops/s) |
+| 8 | 14.15 ms (9.09x) | 17.94 ms (891.9 Mops/s) | 52.16 ms (306.7 Mops/s) |
+| 16 (SMT) | 8.61 ms (15.14x) | - | - |
 
-Full tables (including `-O0`..`-Oz` sizes/compile speeds and the Linux, native Windows, and Apple Silicon CI matrix) are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
+Full tables, caveats, raw JSON/CSV data, and the Linux, native Windows, and Apple Silicon CI verification matrix are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
 
 ## License
 
