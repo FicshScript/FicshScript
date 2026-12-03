@@ -2478,7 +2478,7 @@ fn codegen_fn(fi: i64) {
         if op == IROp.StackObjPop {
             if g_rt_fn_stack_pop >= 0 {
                 let jp = enc_jmp_rel32()
-                ra_push_mc_cold(jp, -1, -1, g_code.len, 6, -1, -1, inst.imm, inst.aux)
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 6, inst.a, inst.b, 0, inst.aux)
             }
             i += 1
             continue
@@ -2822,11 +2822,17 @@ fn codegen_fn(fi: i64) {
             if mck == 5 { add_reloc(RelocKind.FnCall, pc, g_rt_fn_stack_push) }
             else        { add_reloc(RelocKind.FnCall, pc, g_rt_fn_race_check) }
         } else if mck == 6 {
-            // StackObjPop(cnt)
+            // StackObjPop(lo, hi, line): load va -> R11 and vb -> RAX before touching arg regs
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
             if is_win {
-                enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
+                enc_mov_rr(REG_RCX, REG_R11)
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_mov_ri64(REG_R8, g_mc_cold_line[mi])
             } else {
-                enc_mov_ri64(REG_RDI, g_mc_cold_sz[mi])
+                enc_mov_rr(REG_RDI, REG_R11)
+                enc_mov_rr(REG_RSI, REG_RAX)
+                enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
                 enc_mov_ri64(REG_RAX, 0)
             }
             let pc = enc_call_rel32()

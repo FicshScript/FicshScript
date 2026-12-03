@@ -112,7 +112,7 @@ Debugging workflow when a pointer-heavy program misbehaves:
 ./my_app_prov
 ```
 
-Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, `stack buffer overflow`, or `provenance out-of-bounds pointer escape`) and the source line of the faulting statement.
+Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, `stack buffer overflow`, or `provenance out-of-bounds pointer escape`) and the source line of the faulting statement. `stack buffer overflow` comes from strict mode's registry of local arrays whose address reaches a call or pointer arithmetic: each such array is registered on function entry and removed by address on return.
 
 ## 4. Optimization Levels, CPU Profiles, and Flags
 

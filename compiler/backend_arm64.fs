@@ -2097,7 +2097,7 @@ fn a64_codegen_fn(fi: i64) {
         if op == IROp.StackObjPop {
             if g_rt_fn_stack_pop >= 0 {
                 let jp = a64_b_patch()
-                ra_push_mc_cold(jp, -1, -1, g_code.len, 6, -1, -1, inst.imm, inst.aux)
+                ra_push_mc_cold(jp, -1, -1, g_code.len, 6, inst.a, inst.b, 0, inst.aux)
             }
             i += 1
             continue
@@ -2440,7 +2440,10 @@ fn a64_codegen_fn(fi: i64) {
             if mck == 5 { add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_stack_push) }
             else        { add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_race_check) }
         } else if mck == 6 {
-            a64_mov_ri64(A64_X0, g_mc_cold_sz[mi])
+            // StackObjPop(lo, hi, line)
+            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            a64_load_gpr_into(g_mc_cold_vb[mi], A64_X1)
+            a64_mov_ri64(A64_X2, g_mc_cold_line[mi])
             let pc = a64_bl_patch()
             add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_stack_pop)
         } else {

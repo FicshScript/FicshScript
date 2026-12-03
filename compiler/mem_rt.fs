@@ -2250,36 +2250,121 @@ fn mem_rt_emit_strict_checks(src: *Buf) {
     rt_emit_line(src, "    if trap_k != 0 { __ficsh_rt_trap(trap_k, line) }")
     rt_emit_line(src, "}")
 
+    // Stack-object registry: 32 buckets of 32 [lo, hi) entries, bucket = (addr >> 20) & 31.
+    // An object is recorded in every bucket its bytes touch, so a lookup keyed by any interior pointer finds it.
+    // Each function epilogue removes its own objects by address range (never by count or by the epilogue's sp),
+    // so a frame straddling a 1 MiB boundary, a push dropped for capacity, or another thread sharing a bucket
+    // can never leave a stale entry behind or remove an entry that belongs to a different live frame.
+    // The common case (one bucket, one thread) stays loop-free; the *_multi helpers handle the rest.
+    rt_emit_line(src, "@inline(never)")
+    rt_emit_line(src, "fn __ficsh_rt_stack_push_multi(lo: u64, hi: u64) {")
+    rt_emit_line(src, "    let b0 = (lo >> (20 as u64)) as i64")
+    rt_emit_line(src, "    var nb = (((hi - (1 as u64)) >> (20 as u64)) as i64) - b0 + 1")
+    rt_emit_line(src, "    if nb > 32 { nb = 32 }")
+    rt_emit_line(src, "    var added: i64 = 0")
+    rt_emit_line(src, "    var k: i64 = 0")
+    rt_emit_line(src, "    while k < nb {")
+    rt_emit_line(src, "        let sh = (b0 + k) & 31")
+    rt_emit_line(src, "        let top = __ficsh_rt_stk_top[sh] as i64")
+    rt_emit_line(src, "        if top < 32 {")
+    rt_emit_line(src, "            __ficsh_rt_stk_lo[sh * 32 + top] = lo")
+    rt_emit_line(src, "            __ficsh_rt_stk_hi[sh * 32 + top] = hi")
+    rt_emit_line(src, "            __ficsh_rt_stk_top[sh] = (top + 1) as i32")
+    rt_emit_line(src, "            added += 1")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "        k += 1")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    if added > 0 { atomic_store_ord(&__ficsh_rt_stk_active, __ficsh_rt_stk_active + added, 2) }")
+    rt_emit_line(src, "}")
+
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_stack_push(addr: *u8, sz: i64, line: i64) {")
     rt_emit_line(src, "    let lo = addr as u64")
     rt_emit_line(src, "    if lo == (0 as u64) || sz <= 0 { return }")
-    rt_emit_line(src, "    let sh = ((lo >> (20 as u64)) as i64) & 31")
+    rt_emit_line(src, "    let hi = lo + (sz as u64)")
+    rt_emit_line(src, "    if hi < lo { return }")
     rt_emit_line(src, "    let held = __ficsh_rt_lock_acq()")
-    rt_emit_line(src, "    let top = __ficsh_rt_stk_top[sh] as i64")
-    rt_emit_line(src, "    if top < 32 {")
-    rt_emit_line(src, "        __ficsh_rt_stk_lo[sh * 32 + top] = lo")
-    rt_emit_line(src, "        __ficsh_rt_stk_hi[sh * 32 + top] = lo + (sz as u64)")
-    rt_emit_line(src, "        __ficsh_rt_stk_top[sh] = (top + 1) as i32")
-    rt_emit_line(src, "        atomic_store_ord(&__ficsh_rt_stk_active, __ficsh_rt_stk_active + 1, 2)")
+    rt_emit_line(src, "    if ((lo ^ (hi - (1 as u64))) >> (20 as u64)) == (0 as u64) {")
+    rt_emit_line(src, "        let sh = ((lo >> (20 as u64)) as i64) & 31")
+    rt_emit_line(src, "        let top = __ficsh_rt_stk_top[sh] as i64")
+    rt_emit_line(src, "        if top < 32 {")
+    rt_emit_line(src, "            __ficsh_rt_stk_lo[sh * 32 + top] = lo")
+    rt_emit_line(src, "            __ficsh_rt_stk_hi[sh * 32 + top] = hi")
+    rt_emit_line(src, "            __ficsh_rt_stk_top[sh] = (top + 1) as i32")
+    rt_emit_line(src, "            atomic_store_ord(&__ficsh_rt_stk_active, __ficsh_rt_stk_active + 1, 2)")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "    } else {")
+    rt_emit_line(src, "        __ficsh_rt_stack_push_multi(lo, hi)")
     rt_emit_line(src, "    }")
     rt_emit_line(src, "    __ficsh_rt_lock_rel(held)")
     rt_emit_line(src, "}")
 
+    // __ficsh_rt_stack_pop is called once per return with [lo, hi) = the box from the returning frame's lowest
+    // registered object to its highest object end. The box lies inside that frame, so the entries starting in
+    // it are exactly the ones this frame pushed: no other live frame of any thread can own one, and a push
+    // dropped for capacity simply has no entry. With one thread they are the newest entries of each bucket;
+    // once threads exist, other threads' entries may sit above or between them, so the bucket is compacted.
     rt_emit_line(src, "@inline(never)")
-    rt_emit_line(src, "fn __ficsh_rt_stack_pop(cnt: i64) {")
-    rt_emit_line(src, "    if cnt <= 0 { return }")
-    rt_emit_line(src, "    var sp_probe: i64 = 0")
-    rt_emit_line(src, "    let sh = ((((&sp_probe) as u64) >> (20 as u64)) as i64) & 31")
+    rt_emit_line(src, "fn __ficsh_rt_stack_pop_multi(lo: u64, hi: u64, held: bool) {")
+    rt_emit_line(src, "    let b0 = (lo >> (20 as u64)) as i64")
+    rt_emit_line(src, "    var nb = (((hi - (1 as u64)) >> (20 as u64)) as i64) - b0 + 1")
+    rt_emit_line(src, "    if nb > 32 { nb = 32 }")
+    rt_emit_line(src, "    var removed: i64 = 0")
+    rt_emit_line(src, "    var k: i64 = 0")
+    rt_emit_line(src, "    while k < nb {")
+    rt_emit_line(src, "        let sh = (b0 + k) & 31")
+    rt_emit_line(src, "        let base_s = sh * 32")
+    rt_emit_line(src, "        var top = __ficsh_rt_stk_top[sh] as i64")
+    rt_emit_line(src, "        while top > 0 && __ficsh_rt_stk_lo[base_s + top - 1] >= lo && __ficsh_rt_stk_lo[base_s + top - 1] < hi {")
+    rt_emit_line(src, "            top -= 1")
+    rt_emit_line(src, "            removed += 1")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "        if held {")
+    rt_emit_line(src, "            var w: i64 = 0")
+    rt_emit_line(src, "            var r: i64 = 0")
+    rt_emit_line(src, "            while r < top {")
+    rt_emit_line(src, "                let elo = __ficsh_rt_stk_lo[base_s + r]")
+    rt_emit_line(src, "                if elo >= lo && elo < hi {")
+    rt_emit_line(src, "                    removed += 1")
+    rt_emit_line(src, "                } else {")
+    rt_emit_line(src, "                    if w != r {")
+    rt_emit_line(src, "                        __ficsh_rt_stk_lo[base_s + w] = elo")
+    rt_emit_line(src, "                        __ficsh_rt_stk_hi[base_s + w] = __ficsh_rt_stk_hi[base_s + r]")
+    rt_emit_line(src, "                    }")
+    rt_emit_line(src, "                    w += 1")
+    rt_emit_line(src, "                }")
+    rt_emit_line(src, "                r += 1")
+    rt_emit_line(src, "            }")
+    rt_emit_line(src, "            top = w")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "        __ficsh_rt_stk_top[sh] = top as i32")
+    rt_emit_line(src, "        k += 1")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    if removed > 0 {")
+    rt_emit_line(src, "        var na = __ficsh_rt_stk_active - removed")
+    rt_emit_line(src, "        if na < 0 { na = 0 }")
+    rt_emit_line(src, "        atomic_store_ord(&__ficsh_rt_stk_active, na, 2)")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "}")
+
+    rt_emit_line(src, "@inline(never)")
+    rt_emit_line(src, "fn __ficsh_rt_stack_pop(lo_p: *u8, hi_p: *u8, line: i64) {")
+    rt_emit_line(src, "    let lo = lo_p as u64")
+    rt_emit_line(src, "    let hi = hi_p as u64")
+    rt_emit_line(src, "    if lo == (0 as u64) || hi <= lo { return }")
     rt_emit_line(src, "    let held = __ficsh_rt_lock_acq()")
-    rt_emit_line(src, "    var top = __ficsh_rt_stk_top[sh] as i64")
-    rt_emit_line(src, "    var rem = cnt")
-    rt_emit_line(src, "    if rem > top { rem = top }")
-    rt_emit_line(src, "    top -= rem")
-    rt_emit_line(src, "    __ficsh_rt_stk_top[sh] = top as i32")
-    rt_emit_line(src, "    var na = __ficsh_rt_stk_active - rem")
-    rt_emit_line(src, "    if na < 0 { na = 0 }")
-    rt_emit_line(src, "    atomic_store_ord(&__ficsh_rt_stk_active, na, 2)")
+    rt_emit_line(src, "    if !held && ((lo ^ (hi - (1 as u64))) >> (20 as u64)) == (0 as u64) {")
+    rt_emit_line(src, "        let base_s = (((lo >> (20 as u64)) as i64) & 31) * 32")
+    rt_emit_line(src, "        let top0 = __ficsh_rt_stk_top[base_s >> 5] as i64")
+    rt_emit_line(src, "        var top = top0")
+    rt_emit_line(src, "        while top > 0 && __ficsh_rt_stk_lo[base_s + top - 1] >= lo && __ficsh_rt_stk_lo[base_s + top - 1] < hi { top -= 1 }")
+    rt_emit_line(src, "        if top != top0 {")
+    rt_emit_line(src, "            __ficsh_rt_stk_top[base_s >> 5] = top as i32")
+    rt_emit_line(src, "            atomic_store_ord(&__ficsh_rt_stk_active, __ficsh_rt_stk_active - (top0 - top), 2)")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "    } else {")
+    rt_emit_line(src, "        __ficsh_rt_stack_pop_multi(lo, hi, held)")
+    rt_emit_line(src, "    }")
     rt_emit_line(src, "    __ficsh_rt_lock_rel(held)")
     rt_emit_line(src, "}")
 
@@ -4442,7 +4527,43 @@ fn mem_rt_instrument_fn(fi: i64) {
             }
         }
         if op == IROp.Ret && stk_push_cnt > 0 && g_rt_fn_stack_pop >= 0 {
-            let sp = ir_emit(IROp.StackObjPop, -1, -1, -1, stk_push_cnt, TID_VOID)
+            // One pop per return covering [lowest registered object, highest object end) of this frame,
+            // computed branchlessly from the slots' addresses (see __ficsh_rt_stack_pop).
+            var box_lo: i64 = -1
+            var box_hi: i64 = -1
+            var psi: i64 = 0
+            while psi < orig_scnt {
+                if g_rt_s_stk_need[psi] != 0 {
+                    let pssz = type_sizeof(g_all_slots[sstart + psi].type_id)
+                    mem_rt_ensure_vreg_cap(vc + 72)
+                    let pav = vc; vc += 1
+                    ir_emit(IROp.LeaLocal, pav, -1, -1, psi, TID_PTR_U8)
+                    let pcv = vc; vc += 1
+                    ir_emit(IROp.ConstI, pcv, -1, -1, pssz, TID_I64)
+                    let pev = vc; vc += 1
+                    ir_emit(IROp.Add, pev, pav, pcv, 0, TID_PTR_U8)
+                    if box_lo < 0 {
+                        box_lo = pav
+                        box_hi = pev
+                    } else {
+                        let c_lo = vc; vc += 1
+                        ir_emit(IROp.ULt, c_lo, pav, box_lo, 0, TID_BOOL)
+                        let m_lo = vc; vc += 1
+                        let s_lo = ir_emit(IROp.Select, m_lo, c_lo, pav, 0, TID_PTR_U8)
+                        g_ir[s_lo].aux = box_lo
+                        box_lo = m_lo
+                        let c_hi = vc; vc += 1
+                        ir_emit(IROp.UGt, c_hi, pev, box_hi, 0, TID_BOOL)
+                        let m_hi = vc; vc += 1
+                        let s_hi = ir_emit(IROp.Select, m_hi, c_hi, pev, 0, TID_PTR_U8)
+                        g_ir[s_hi].aux = box_hi
+                        box_hi = m_hi
+                    }
+                }
+                psi += 1
+            }
+            let sp = ir_emit(IROp.StackObjPop, -1, box_lo, box_hi, 0, TID_VOID)
+            g_ir[sp].aux = 0
             g_ir[sp].line = inst.line
         }
 

@@ -120,6 +120,55 @@ fn main() -> i64 {
     return 0
 }'
 
+# Registered local arrays (strict stack-object registry); see also tests/test_strict_stack_registry.fs
+expect_trap "strict_stack_array_overflow" "--memory=strict --no-mem-audit" "stack buffer overflow" '
+import std.mem
+@inline(never)
+fn over(p: *u8, n: i64) -> i64 {
+    mem_set_bytes(p, 0 as u8, n)
+    return 0
+}
+fn main() -> i64 {
+    var buf: [16]u8
+    return over(&buf[0], 32)
+}'
+
+# More than 32 registered arrays in one 1 MiB window: dropped registrations must not pop the outer `buf`
+expect_trap "strict_stack_overflow_after_registry_capacity" "--memory=strict --no-mem-audit" "stack buffer overflow" '
+import std.mem
+@inline(never)
+fn sink(p: *u8) -> i64 { return p[0] as i64 }
+@inline(never)
+fn nest(d: i64) -> i64 {
+    var cell: [64]u8
+    cell[0] = d as u8
+    if d <= 0 { return sink(&cell[0]) }
+    return nest(d - 1) + sink(&cell[0])
+}
+@inline(never)
+fn over(p: *u8, n: i64) -> i64 {
+    mem_set_bytes(p, 0 as u8, n)
+    return 0
+}
+fn main() -> i64 {
+    var buf: [16]u8
+    let t = sink(&buf[0]) + nest(40)
+    return over(&buf[0], 32) + (t & 0)
+}'
+
+# An array larger than 1 MiB spans two registry buckets: a pointer past the first boundary must still find it
+expect_trap "strict_stack_overflow_past_bucket_boundary" "--memory=strict --no-mem-audit" "stack buffer overflow" '
+import std.mem
+@inline(never)
+fn over(p: *u8, n: i64) -> i64 {
+    mem_set_bytes(p, 0 as u8, n)
+    return 0
+}
+fn main() -> i64 {
+    var big: [1114112]u8
+    return over(&big[1114096], 32)
+}'
+
 expect_pass "strict_ffi_bypass_clean" "--memory=strict" '
 import std.mem
 extern "libc.so.6" fn getenv(name: *const u8) -> *const u8

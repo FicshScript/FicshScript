@@ -306,7 +306,7 @@ enum IROp {
     ProvExpose    = 122, // a = ptr, aux = line -> PNVI-ae-udi mark allocation exposed
     ProvFromInt   = 123, // a = ptr, aux = line -> PNVI-ae-udi verify int->ptr lands in exposed alloc
     StackObjPush  = 124, // a = addr, imm = size, aux = line -> register address-taken stack object
-    StackObjPop   = 125, // imm = count -> pop address-taken stack objects before return
+    StackObjPop   = 125, // a = lo, b = hi, aux = line -> unregister this frame's stack objects in [lo, hi) before return
     RaceCheck     = 126, // a = ptr, imm = width|(is_write<<16), aux = line -> proof-elided FastTrack TSan check
 }
 

@@ -135,6 +135,27 @@ echo "[6/13] Running static CFG memory auditor tests..."
 echo ""
 echo "[7/13] Running runtime memory verification tests (all 4 modes)..."
 ./tests/test_mem_rt.sh
+# 7b. Strict stack-object registry: no stale entries after 1 MiB bucket straddles, >32 arrays per bucket, or
+#     two threads sharing a bucket; a live array's overflow is still caught after another thread's pops.
+for mode in strict provenance full; do
+    for opt in -O0 -O2; do
+        # One binary per configuration: right after a many-threaded run exits, the kernel can still hold its
+        # executable write-locked for a moment, so recompiling to the same path can fail with ETXTBSY.
+        SSR_BIN=build/test_strict_stack_registry_${mode}${opt}
+        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_stack_registry.fs -o $SSR_BIN
+        ./$SSR_BIN
+        set +e
+        SSR_OUT=$(./$SSR_BIN cross-thread-overflow 2>&1)
+        SSR_RC=$?
+        set -e
+        if [ "$SSR_RC" -ne 134 ] || ! echo "$SSR_OUT" | grep -q "stack buffer overflow"; then
+            echo "FAIL: --memory=$mode $opt cross-thread stack overflow not trapped (rc=$SSR_RC): $SSR_OUT"
+            exit 1
+        fi
+    done
+done
+rm -f build/test_strict_stack_registry_*
+echo "  ok: strict stack-object registry (bucket straddles, capacity, shared buckets) in strict/provenance/full"
 
 echo ""
 echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
