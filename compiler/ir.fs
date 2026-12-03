@@ -678,7 +678,12 @@ fn ir_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64) -> i64 {
     g_ir[idx].aux = 0
     g_ir[idx].sret = -1
     g_ir[idx].tid = tid
-    if g_tok_pos < g_tok_cnt {
+    // IR for a construct is emitted once its last token has been consumed, so the line is that token's.
+    // The lookahead token can already be on the next line (a call statement ending its line), which made
+    // traps and audit diagnostics name the following line.
+    if g_tok_pos > 0 && g_tok_pos <= g_tok_cnt {
+        g_ir[idx].line = g_toks[g_tok_pos - 1].line
+    } else if g_tok_pos < g_tok_cnt {
         g_ir[idx].line = g_toks[g_tok_pos].line
     } else {
         g_ir[idx].line = 0

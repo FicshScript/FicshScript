@@ -426,7 +426,7 @@ fn mem_rt_inject_source() {
 
     // Trap dispatcher: kind 1=OOB, 2=NULL, 3=DOUBLE_FREE, 4=INVALID_FREE, 5=UAF, 6=OVERFLOW, 7=PROV,
     // 8=ALLOC_OVERFLOW, 9=INTERIOR_FREE, 10=DOMAIN_MISMATCH, 11=UNINIT, 12=FORGED_PTR, 13=FFI_OOB,
-    // 14=DATA_RACE, 15=INVALID_INDIRECT_CALL, 16=RESOURCE_MISUSE
+    // 14=DATA_RACE, 15=INVALID_INDIRECT_CALL, 16=RESOURCE_MISUSE, 17=STACK_OVERFLOW (registered local array)
     rt_emit_line(&src, "@inline(never)")
     rt_emit_line(&src, "fn __ficsh_rt_trap(kind: i64, line: i64) {")
     rt_emit_line(&src, "    __ficsh_rt_ecstr(\"ficsh runtime trap [line \")")
@@ -447,6 +447,7 @@ fn mem_rt_inject_source() {
     rt_emit_line(&src, "    else if kind == 13 { __ficsh_rt_ecstr(\"external library buffer overflow detected\\n\") }")
     rt_emit_line(&src, "    else if kind == 14 { __ficsh_rt_ecstr(\"concurrent data race or use-after-free detected\\n\") }")
     rt_emit_line(&src, "    else if kind == 15 { __ficsh_rt_ecstr(\"invalid indirect function call target (CFI) detected\\n\") }")
+    rt_emit_line(&src, "    else if kind == 17 { __ficsh_rt_ecstr(\"strict stack buffer overflow detected\\n\") }")
     rt_emit_line(&src, "    else { __ficsh_rt_ecstr(\"resource or lock protocol misuse detected\\n\") }")
     rt_emit_line(&src, "    __ficsh_rt_abort()")
     rt_emit_line(&src, "}")
@@ -1829,7 +1830,7 @@ fn mem_rt_emit_strict_checks(src: *Buf) {
     rt_emit_line(src, "            let shi = __ficsh_rt_stk_hi[base_s + si]")
     rt_emit_line(src, "            if bp >= slo && bp < shi {")
     rt_emit_line(src, "                let dpe = dp + (asz as u64)")
-    rt_emit_line(src, "                if dp < slo || dpe < dp || dpe > shi { return 6 }")
+    rt_emit_line(src, "                if dp < slo || dpe < dp || dpe > shi { return 17 }")
     rt_emit_line(src, "                return 0")
     rt_emit_line(src, "            }")
     rt_emit_line(src, "            si -= 1")
@@ -1966,7 +1967,7 @@ fn mem_rt_emit_strict_checks(src: *Buf) {
     rt_emit_line(src, "            let shi = __ficsh_rt_stk_hi[base_s + si]")
     rt_emit_line(src, "            if bp >= slo && bp < shi {")
     rt_emit_line(src, "                let dpe = dp + (acc_n as u64)")
-    rt_emit_line(src, "                if dp < slo || dpe < dp || dpe > shi { trap_s = 6 }")
+    rt_emit_line(src, "                if dp < slo || dpe < dp || dpe > shi { trap_s = 17 }")
     rt_emit_line(src, "                break")
     rt_emit_line(src, "            }")
     rt_emit_line(src, "            si -= 1")
@@ -2002,7 +2003,7 @@ fn mem_rt_emit_strict_checks(src: *Buf) {
     rt_emit_line(src, "            si -= 1")
     rt_emit_line(src, "        }")
     rt_emit_line(src, "        __ficsh_rt_lock_rel(held_s)")
-    rt_emit_line(src, "        if stk_oob { __ficsh_rt_trap(6, line); return }")
+    rt_emit_line(src, "        if stk_oob { __ficsh_rt_trap(17, line); return }")
     rt_emit_line(src, "        if stk_hit { return }")
     rt_emit_line(src, "    }")
     rt_emit_line(src, "    let mx = atomic_load_ord(&__ficsh_rt_max_addr, 1)")

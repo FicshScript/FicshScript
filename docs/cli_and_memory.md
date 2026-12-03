@@ -112,7 +112,7 @@ Debugging workflow when a pointer-heavy program misbehaves:
 ./my_app_prov
 ```
 
-Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, or `provenance out-of-bounds pointer escape`).
+Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, `stack buffer overflow`, or `provenance out-of-bounds pointer escape`) and the source line of the faulting statement.
 
 ## 4. Optimization Levels, CPU Profiles, and Flags
 
