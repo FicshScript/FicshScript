@@ -17,7 +17,7 @@
 const FICSHC_VER_YEAR  = 26
 const FICSHC_VER_MAJOR = 1
 const FICSHC_VER_MINOR = 2
-const FICSHC_VER_PATCH = 0
+const FICSHC_VER_PATCH = 1
 
 // Orthogonal target architecture & operating system identifiers
 const ARCH_X86_64  = 0
