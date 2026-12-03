@@ -277,59 +277,136 @@ fn thread_valid(t: Thread) -> bool {
     return t.valid && t.handle != 0
 }
 
+@cfg(memory == "tsan" || memory == "full")
+struct SyncTsanWrap {
+    entry: fn(*void) -> *void,
+    arg: *void,
+    slot: i64,
+    used: i32,
+}
+
+@cfg(memory == "tsan" || memory == "full")
+var g_sync_tsan_wraps: [64]SyncTsanWrap
+@cfg(memory == "tsan" || memory == "full")
+var g_sync_tsan_wlock: u32 = 0 as u32
+
+@cfg(memory == "tsan" || memory == "full")
+@allow(mem_all)
+fn sync_tsan_trampoline(raw: *void) -> *void {
+    let w = raw as *SyncTsanWrap
+    let e = w.entry
+    let a = w.arg
+    let sl = w.slot
+    atomic_store_ord(&w.used, 0 as i32, ORDER_RELEASE)
+    rt_tsan_thread(2, sl as u64, 0 as u64)
+    let ret = e(a)
+    rt_tsan_thread(3, sl as u64, 0 as u64)
+    return ret
+}
+
+@thread_spawn(entry=0, ctx=1)
 fn thread_spawn_raw(entry: fn(*void) -> *void, arg: *void) -> Thread {
     // Publish multithreaded mode BEFORE spawning any worker thread
     mem_enable_mt()
     var t: Thread
     t.handle = 0 as u64
     t.valid = false
+    var spawn_entry = entry
+    var spawn_arg = arg
+    var tsan_slot: i64 = -1
+    var tsan_wi: i64 = -1
+    comptime if memory == "tsan" || memory == "full" {
+        tsan_slot = rt_tsan_thread(0, 0 as u64, 0 as u64)
+        while atomic_cas_val_ord(&g_sync_tsan_wlock, 0 as u32, 1 as u32, ORDER_ACQUIRE, ORDER_RELAXED) != 0 {
+            while atomic_load_ord(&g_sync_tsan_wlock, ORDER_RELAXED) != 0 { asm { "pause" } }
+        }
+        var wi: i64 = 0
+        while wi < 64 {
+            if atomic_load_ord(&g_sync_tsan_wraps[wi].used, ORDER_ACQUIRE) == 0 {
+                g_sync_tsan_wraps[wi].entry = entry
+                g_sync_tsan_wraps[wi].arg = arg
+                g_sync_tsan_wraps[wi].slot = tsan_slot
+                atomic_store_ord(&g_sync_tsan_wraps[wi].used, 1 as i32, ORDER_RELEASE)
+                tsan_wi = wi
+                break
+            }
+            wi += 1
+        }
+        atomic_store_ord(&g_sync_tsan_wlock, 0 as u32, ORDER_RELEASE)
+        if tsan_wi >= 0 {
+            spawn_entry = sync_tsan_trampoline
+            spawn_arg = (&g_sync_tsan_wraps[tsan_wi]) as *void
+        }
+    }
     comptime if os == "windows" {
         var tid: u32 = 0 as u32
-        let h = win_CreateThread(null, 0 as u64, entry, arg, 0 as u32, &tid)
+        let h = win_CreateThread(null, 0 as u64, spawn_entry, spawn_arg, 0 as u32, &tid)
         if h != null {
             t.handle = h as u64
             t.valid = true
         }
     } else {
         var tid: u64 = 0 as u64
-        let rc = pthread_create(&tid, null, entry, arg)
+        let rc = pthread_create(&tid, null, spawn_entry, spawn_arg)
         if rc == 0 {
             t.handle = tid
             t.valid = true
         }
     }
+    comptime if memory == "tsan" || memory == "full" {
+        if t.valid && tsan_slot > 0 {
+            rt_tsan_thread(1, tsan_slot as u64, t.handle)
+        } else {
+            if tsan_wi >= 0 { atomic_store_ord(&g_sync_tsan_wraps[tsan_wi].used, 0 as i32, ORDER_RELEASE) }
+            if tsan_slot > 0 { rt_tsan_thread(3, tsan_slot as u64, 0 as u64) }
+        }
+    }
     return t
 }
 
+@thread_spawn(entry=0, ctx=1)
+@allow(mem_resource)
 fn thread_spawn[T](work: fn(*T), ctx: *T) -> Thread {
     let raw_entry = (work as *void) as fn(*void) -> *void
     return thread_spawn_raw(raw_entry, ctx as *void)
 }
 
+@thread_join(handle=0)
 fn thread_join(t: *Thread) -> bool {
     if t == null || !t.valid || t.handle == 0 { return false }
     let h = t.handle
     t.handle = 0 as u64
     t.valid = false
+    var ok: bool = false
     comptime if os == "windows" {
         let rc = win_WaitForSingleObject(h as *void, 0xFFFFFFFF as u32)
         win_SyncCloseHandle(h as *void)
-        return rc == 0
+        ok = (rc == 0)
     } else {
-        return pthread_join(h, null as **void) == 0
+        ok = (pthread_join(h, null as **void) == 0)
     }
+    comptime if memory == "tsan" || memory == "full" {
+        if ok { rt_tsan_thread(4, h, 0 as u64) }
+    }
+    return ok
 }
 
+@thread_detach(handle=0)
 fn thread_detach(t: *Thread) -> bool {
     if t == null || !t.valid || t.handle == 0 { return false }
     let h = t.handle
     t.handle = 0 as u64
     t.valid = false
+    var ok: bool = false
     comptime if os == "windows" {
-        return win_SyncCloseHandle(h as *void) != 0
+        ok = (win_SyncCloseHandle(h as *void) != 0)
     } else {
-        return pthread_detach(h) == 0
+        ok = (pthread_detach(h) == 0)
     }
+    comptime if memory == "tsan" || memory == "full" {
+        rt_tsan_thread(5, h, 0 as u64)
+    }
+    return ok
 }
 
 fn thread_yield() {
@@ -409,6 +486,7 @@ struct SpinLock {
 }
 
 @inline(always)
+@lock_acquire(kind="spinlock", arg=0)
 fn spin_lock(s: *SpinLock) {
     while atomic_cas_val_ord(&s.state, 0 as u32, 1 as u32, ORDER_ACQUIRE, ORDER_RELAXED) != 0 {
         while atomic_load_ord(&s.state, ORDER_RELAXED) != 0 {
@@ -418,11 +496,13 @@ fn spin_lock(s: *SpinLock) {
 }
 
 @inline(always)
+@lock_try_acquire(kind="spinlock", arg=0)
 fn spin_try_lock(s: *SpinLock) -> bool {
     return atomic_cas_val_ord(&s.state, 0 as u32, 1 as u32, ORDER_ACQUIRE, ORDER_RELAXED) == 0
 }
 
 @inline(always)
+@lock_release(kind="spinlock", arg=0)
 fn spin_unlock(s: *SpinLock) {
     atomic_store_ord(&s.state, 0 as u32, ORDER_RELEASE)
 }
@@ -432,6 +512,7 @@ struct Mutex {
     state: u64,
 }
 
+@lock_acquire(kind="mutex", arg=0)
 fn mutex_lock(m: *Mutex) {
     comptime if os == "windows" {
         win_AcquireSRWLockExclusive(&m.state)
@@ -459,6 +540,7 @@ fn mutex_lock(m: *Mutex) {
     }
 }
 
+@lock_try_acquire(kind="mutex", arg=0)
 fn mutex_try_lock(m: *Mutex) -> bool {
     comptime if os == "windows" {
         return win_TryAcquireSRWLockExclusive(&m.state) != 0
@@ -468,6 +550,7 @@ fn mutex_try_lock(m: *Mutex) -> bool {
     }
 }
 
+@lock_release(kind="mutex", arg=0)
 fn mutex_unlock(m: *Mutex) {
     comptime if os == "windows" {
         win_ReleaseSRWLockExclusive(&m.state)
@@ -494,6 +577,7 @@ const RW_READER_UNIT  = 4
 const RW_READER_MASK  = 0xFFFFFFFC
 const RW_WRITER_MASK  = 0xFFFFFFFC
 
+@lock_acquire(kind="rwlock_rd", arg=0)
 fn rwlock_rdlock(rw: *RWLock) {
     comptime if os == "windows" {
         win_AcquireSRWLockShared(&rw.state)
@@ -522,6 +606,7 @@ fn rwlock_rdlock(rw: *RWLock) {
     }
 }
 
+@lock_try_acquire(kind="rwlock_rd", arg=0)
 fn rwlock_try_rdlock(rw: *RWLock) -> bool {
     comptime if os == "windows" {
         return win_TryAcquireSRWLockShared(&rw.state) != 0
@@ -540,6 +625,7 @@ fn rwlock_try_rdlock(rw: *RWLock) -> bool {
     }
 }
 
+@lock_release(kind="rwlock_rd", arg=0)
 fn rwlock_rdunlock(rw: *RWLock) {
     comptime if os == "windows" {
         win_ReleaseSRWLockShared(&rw.state)
@@ -563,6 +649,7 @@ fn rwlock_rdunlock(rw: *RWLock) {
     }
 }
 
+@lock_acquire(kind="rwlock_wr", arg=0)
 fn rwlock_wrlock(rw: *RWLock) {
     comptime if os == "windows" {
         win_AcquireSRWLockExclusive(&rw.state)
@@ -594,6 +681,7 @@ fn rwlock_wrlock(rw: *RWLock) {
     }
 }
 
+@lock_try_acquire(kind="rwlock_wr", arg=0)
 fn rwlock_try_wrlock(rw: *RWLock) -> bool {
     comptime if os == "windows" {
         return win_TryAcquireSRWLockExclusive(&rw.state) != 0
@@ -611,6 +699,7 @@ fn rwlock_try_wrlock(rw: *RWLock) -> bool {
     }
 }
 
+@lock_release(kind="rwlock_wr", arg=0)
 fn rwlock_wrunlock(rw: *RWLock) {
     comptime if os == "windows" {
         win_ReleaseSRWLockExclusive(&rw.state)
@@ -638,6 +727,7 @@ struct CondVar {
     state: u64,
 }
 
+@allow(mem_lock)
 fn cond_wait(cv: *CondVar, m: *Mutex) {
     comptime if os == "windows" {
         win_SleepConditionVariableSRW(&cv.state, &m.state, 0xFFFFFFFF as u32, 0 as u32)

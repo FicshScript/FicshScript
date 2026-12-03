@@ -21,7 +21,12 @@ struct Vec[T] {
 fn vec_init[T](v: *Vec[T], initial_cap: i64) {
     var c = initial_cap
     if c < 4 { c = 4 }
-    v.data = heap_alloc(c * sizeof(T)) as *T
+    let bytes = checked_mul_i64(c, sizeof(T))
+    comptime if memory != "off" && memory != "fast" {
+        v.data = heap_alloc_zeroed(bytes) as *T
+    } else {
+        v.data = heap_alloc(bytes) as *T
+    }
     v.len  = 0
     v.cap  = c
 }
@@ -37,9 +42,15 @@ fn vec_free[T](v: *Vec[T]) {
 
 @inline(never)
 fn vec_grow[T](v: *Vec[T]) {
-    var ncap = v.cap * 2
+    var ncap = checked_mul_i64(v.cap, 2)
     if ncap < 4 { ncap = 4 }
-    let ndata = heap_alloc(ncap * sizeof(T)) as *T
+    let bytes = checked_mul_i64(ncap, sizeof(T))
+    var ndata = null as *T
+    comptime if memory != "off" && memory != "fast" {
+        ndata = heap_alloc_zeroed(bytes) as *T
+    } else {
+        ndata = heap_alloc(bytes) as *T
+    }
     if v.data != null {
         if v.len > 0 {
             mem_copy_bytes(ndata as *u8, v.data as *const u8, v.len * sizeof(T))
@@ -80,7 +91,8 @@ struct RingBuf[T] {
 fn ring_init[T](r: *RingBuf[T], cap: i64) {
     var c = cap
     if c < 4 { c = 4 }
-    r.data = heap_alloc(c * sizeof(T)) as *T
+    let bytes = checked_mul_i64(c, sizeof(T))
+    r.data = heap_alloc(bytes) as *T
     r.cap  = c
     r.head = 0
     r.tail = 0
@@ -130,10 +142,18 @@ struct MapI64[V] {
 }
 
 fn map_init[V](m: *MapI64[V], cap_pow2: i64) {
+    if cap_pow2 > (1 << 40) {
+        comptime if memory != "off" { rt_trap(8) }
+        m.keys = null as *i64; m.vals = null as *V; m.used = null as *u8
+        m.cap = 0; m.len = 0
+        return
+    }
     var c: i64 = 16
     while c < cap_pow2 { c = c << 1 }
-    m.keys = heap_alloc(c * sizeof(i64)) as *i64
-    m.vals = heap_alloc(c * sizeof(V)) as *V
+    let kb = checked_mul_i64(c, sizeof(i64))
+    let vb = checked_mul_i64(c, sizeof(V))
+    m.keys = heap_alloc(kb) as *i64
+    m.vals = heap_alloc(vb) as *V
     m.used = heap_alloc(c)
     mem_set_bytes(m.used, 0 as u8, c)
     m.cap = c

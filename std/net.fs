@@ -158,6 +158,7 @@ fn net_init() {
     }
 }
 
+@resource_acquire(kind="socket", fail="<0")
 fn net_tcp_socket() -> i64 {
     comptime if os == "windows" {
         return socket(AF_INET as i32, SOCK_STREAM as i32, 0 as i32)
@@ -170,6 +171,8 @@ fn net_tcp_socket() -> i64 {
     }
 }
 
+@resource_acquire(kind="socket", fail="<0")
+@allow(mem_resource)
 fn net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64 {
     let fd = net_tcp_socket()
     if fd < 0 { return -1 }
@@ -199,6 +202,8 @@ fn net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64 {
     }
 }
 
+@resource_acquire(kind="socket", fail="<0")
+@allow(mem_resource)
 fn net_tcp_connect(ip: u32, port: u16) -> i64 {
     let fd = net_tcp_socket()
     if fd < 0 { return -1 }
@@ -218,6 +223,7 @@ fn net_tcp_connect(ip: u32, port: u16) -> i64 {
     }
 }
 
+@resource_acquire(kind="socket", fail="<0")
 fn net_tcp_accept(listen_fd: i64) -> i64 {
     comptime if os == "windows" {
         return accept(listen_fd, null as *SockAddrIn, null as *i32)
@@ -230,6 +236,8 @@ fn net_tcp_accept(listen_fd: i64) -> i64 {
     }
 }
 
+@resource_use(kind="socket", arg=0)
+@reads(ptr=1, len=2)
 fn net_send(fd: i64, buf: *const u8, len: i64) -> i64 {
     comptime if os == "windows" {
         return send(fd, buf, len as i32, 0 as i32) as i64
@@ -242,18 +250,26 @@ fn net_send(fd: i64, buf: *const u8, len: i64) -> i64 {
     }
 }
 
+@resource_use(kind="socket", arg=0)
+@writes(ptr=1, len=2)
 fn net_recv(fd: i64, buf: *u8, len: i64) -> i64 {
+    var n: i64 = 0
     comptime if os == "windows" {
-        return recv(fd, buf, len as i32, 0 as i32) as i64
+        n = recv(fd, buf, len as i32, 0 as i32) as i64
     } else if os == "macos" || os == "android" {
-        return posix_recv(fd as i32, buf, len as u64, 0 as i32)
+        n = posix_recv(fd as i32, buf, len as u64, 0 as i32)
     } else if arch == "aarch64" {
-        return syscall(207, fd, buf, len, 0, null, null)
+        n = syscall(207, fd, buf, len, 0, null, null)
     } else {
-        return syscall(45, fd, buf, len, 0, null, null)
+        n = syscall(45, fd, buf, len, 0, null, null)
     }
+    comptime if memory != "off" && memory != "fast" {
+        if n > 0 { rt_mark_init(buf, n) }
+    }
+    return n
 }
 
+@resource_release(kind="socket", arg=0)
 fn net_close(fd: i64) {
     comptime if os == "windows" {
         closesocket(fd)

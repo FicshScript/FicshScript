@@ -37,9 +37,13 @@ fn strbuf_free(sb: *StrBuf) {
 
 @inline(never)
 fn strbuf_grow(sb: *StrBuf, need: i64) {
-    var ncap = sb.cap * 2
+    if need < 0 || need > HEAP_MAX_ALLOC {
+        comptime if memory != "off" { rt_trap(8) }
+        return
+    }
+    var ncap = checked_mul_i64(sb.cap, 2)
     if ncap < 32 { ncap = 32 }
-    while ncap < need { ncap = ncap * 2 }
+    while ncap < need { ncap = checked_mul_i64(ncap, 2) }
     let nd = heap_alloc(ncap)
     if sb.data != null {
         if sb.len > 0 {
@@ -53,7 +57,7 @@ fn strbuf_grow(sb: *StrBuf, need: i64) {
 }
 
 fn strbuf_reserve(sb: *StrBuf, extra: i64) {
-    let need = sb.len + extra + 1
+    let need = checked_add_i64(checked_add_i64(sb.len, extra), 1)
     if need > sb.cap {
         strbuf_grow(sb, need)
     }

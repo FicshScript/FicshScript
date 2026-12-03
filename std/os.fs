@@ -88,6 +88,10 @@ extern "kernel32.dll" fn win_VirtualAlloc(addr: *void, sz: u64, alloc_type: u32,
 extern "kernel32.dll" fn win_VirtualFree(addr: *void, sz: u64, free_type: u32) -> i32
 
 @cfg(os == "windows")
+@link_name("VirtualProtect")
+extern "kernel32.dll" fn win_VirtualProtect(addr: *void, sz: u64, new_prot: u32, old_prot: *u32) -> i32
+
+@cfg(os == "windows")
 @link_name("ExitProcess")
 extern "kernel32.dll" fn win_ExitProcess(code: u32)
 
@@ -142,6 +146,10 @@ extern "libSystem.B.dylib" fn mac_mmap(addr: *void, len: u64, prot: i32, flags: 
 extern "libSystem.B.dylib" fn mac_munmap(addr: *void, len: u64) -> i32
 
 @cfg(os == "macos")
+@link_name("mprotect")
+extern "libSystem.B.dylib" fn mac_mprotect(addr: *void, len: u64, prot: i32) -> i32
+
+@cfg(os == "macos")
 @link_name("_exit")
 extern "libSystem.B.dylib" fn mac_exit(code: i32)
 
@@ -153,22 +161,31 @@ extern "libSystem.B.dylib" fn mac_clock_gettime(clk_id: i32, ts: *Timespec) -> i
 @link_name("nanosleep")
 extern "libSystem.B.dylib" fn mac_nanosleep(req: *Timespec, rem: *Timespec) -> i32
 
+@resource_use(kind="fd", arg=0)
+@writes(ptr=1, len=2)
 fn os_read(fd: i64, buf: *u8, len: i64) -> i64 {
+    var n: i64 = 0
     comptime if os == "windows" {
         var h: *void = fd as *void
         if fd == OS_STDIN { h = win_GetStdHandle(-10 as i32) }
         var rd: u32 = 0 as u32
         if win_ReadFile(h, buf, len as u32, &rd, null) == 0 { return -1 }
-        return rd as i64
+        n = rd as i64
     } else if os == "macos" {
-        return mac_read(fd as i32, buf, len as u64)
+        n = mac_read(fd as i32, buf, len as u64)
     } else if arch == "aarch64" {
-        return syscall(63, fd, buf, len)
+        n = syscall(63, fd, buf, len)
     } else {
-        return syscall(0, fd, buf, len)
+        n = syscall(0, fd, buf, len)
     }
+    comptime if memory != "off" && memory != "fast" {
+        if n > 0 { rt_mark_init(buf, n) }
+    }
+    return n
 }
 
+@resource_use(kind="fd", arg=0)
+@reads(ptr=1, len=2)
 fn os_write(fd: i64, buf: *const u8, len: i64) -> i64 {
     comptime if os == "windows" {
         var h: *void = fd as *void
@@ -186,6 +203,8 @@ fn os_write(fd: i64, buf: *const u8, len: i64) -> i64 {
     }
 }
 
+@resource_acquire(kind="fd", fail="<0")
+@allow(mem_resource)
 fn os_open(path: *const u8, flags: i64, mode: i64) -> i64 {
     comptime if os == "windows" {
         let acc_mode = flags & 3
@@ -224,6 +243,7 @@ fn os_open(path: *const u8, flags: i64, mode: i64) -> i64 {
     }
 }
 
+@resource_release(kind="fd", arg=0)
 fn os_close(fd: i64) -> i64 {
     comptime if os == "windows" {
         if win_CloseHandle(fd as *void) == 0 { return -1 }
@@ -237,6 +257,7 @@ fn os_close(fd: i64) -> i64 {
     }
 }
 
+@alloc(domain="mmap", size=0, zeroed=true)
 fn os_mmap(len: i64) -> *u8 {
     comptime if os == "windows" {
         // MEM_COMMIT | MEM_RESERVE = 0x3000, PAGE_READWRITE = 0x04
@@ -256,6 +277,7 @@ fn os_mmap(len: i64) -> *u8 {
     }
 }
 
+@free(ptr=0, domain="mmap")
 fn os_munmap(ptr: *u8, len: i64) -> i64 {
     comptime if os == "windows" {
         // MEM_RELEASE = 0x8000
@@ -266,6 +288,20 @@ fn os_munmap(ptr: *u8, len: i64) -> i64 {
         return syscall(215, ptr, len)
     } else {
         return syscall(11, ptr, len)
+    }
+}
+
+fn os_mprotect_none(ptr: *u8, len: i64) -> i64 {
+    comptime if os == "windows" {
+        // PAGE_NOACCESS = 0x01
+        var old: u32 = 0 as u32
+        return win_VirtualProtect(ptr as *void, len as u64, 1 as u32, &old) as i64
+    } else if os == "macos" {
+        return mac_mprotect(ptr as *void, len as u64, 0 as i32) as i64
+    } else if arch == "aarch64" {
+        return syscall(226, ptr, len, 0)
+    } else {
+        return syscall(10, ptr, len, 0)
     }
 }
 
