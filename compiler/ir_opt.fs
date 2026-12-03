@@ -2411,7 +2411,8 @@ fn opt_nonneg_const_init(inst: *IRInst) -> i64 {
 // Helper: extract (inner_v, const_scale) from v = inner_v * sc or inner_v << sh (else sc = 1)
 fn opt_extract_scale(start: i64, v: i64, out_inner: *i64) -> i64 {
     *out_inner = v
-    if v < 0 || g_opt_def_cnt[v] != 1 { return 1 }
+    // A parameter counts as one def but has no defining instruction (def_idx == -1)
+    if v < 0 || g_opt_def_cnt[v] != 1 || g_opt_def_idx[v] < 0 { return 1 }
     let d = &g_ir[start + g_opt_def_idx[v]]
     if d.op == IROp.Shl && d.a >= 0 && d.b >= 0 && g_opt_def_cnt[d.b] == 1 &&
        g_opt_is_const[d.b] != 0 && g_opt_cval[d.b] >= 0 && g_opt_cval[d.b] <= 6 {
@@ -2424,6 +2425,78 @@ fn opt_extract_scale(start: i64, v: i64, out_inner: *i64) -> i64 {
         return g_opt_cval[d.b]
     }
     return 1
+}
+
+// Helper: is address v affine in the loop's iv, v = E(0) + m * iv? Accepts any tree of single-def 64-bit
+// Add / Sub / Shl-const / Mul-const (and Mov) nodes computed in the loop before the iv increment, over
+// loop-invariant leaves and the iv itself, e.g. `p + ((off + iv - lag) << 2)`. Those are ring operations
+// modulo 2^64, so the decomposition is exact whatever the values are. *out_m receives m.
+// Expects g_lp_def for the loop (0 = invariant or already hoisted).
+fn opt_aff_coef(start: i64, v: i64, iv_v: i64, iv_def_k: i64, depth: i64, out_m: *i64) -> bool {
+    if v < 0 || depth > 8 { return false }
+    if v == iv_v {
+        *out_m = 1
+        return true
+    }
+    if g_lp_def[v] == 0 {
+        *out_m = 0
+        return true
+    }
+    if g_opt_def_cnt[v] != 1 { return false }
+    let dk = g_opt_def_idx[v]
+    if dk < 0 || dk >= iv_def_k { return false }
+    let d = &g_ir[start + dk]
+    if d.op == IROp.Mov { return opt_aff_coef(start, d.a, iv_v, iv_def_k, depth + 1, out_m) }
+    let is_ptr = type_is_ptr(d.tid)
+    if !is_ptr && d.tid != TID_I64 && d.tid != TID_U64 { return false }
+    var m1: i64 = 0
+    var m2: i64 = 0
+    if d.op == IROp.Add || d.op == IROp.Sub {
+        if !opt_aff_coef(start, d.a, iv_v, iv_def_k, depth + 1, &m1) { return false }
+        if !opt_aff_coef(start, d.b, iv_v, iv_def_k, depth + 1, &m2) { return false }
+        if d.op == IROp.Sub { m2 = -m2 }
+        m1 += m2
+    } else if (d.op == IROp.Shl || d.op == IROp.Mul) && !is_ptr {
+        if d.b < 0 || g_opt_def_cnt[d.b] != 1 || g_opt_is_const[d.b] == 0 { return false }
+        var sc = g_opt_cval[d.b]
+        if d.op == IROp.Shl {
+            if sc < 0 || sc > 6 { return false }
+            sc = 1 << sc
+        } else if sc <= 0 || sc > 64 {
+            return false
+        }
+        if !opt_aff_coef(start, d.a, iv_v, iv_def_k, depth + 1, &m1) { return false }
+        m1 *= sc
+    } else {
+        return false
+    }
+    if m1 < -1048576 || m1 > 1048576 { return false }
+    *out_m = m1
+    return true
+}
+
+// Helper: emit E(0) for an address accepted by opt_aff_coef (its tree re-emitted with the iv replaced by
+// zero_v, invariant leaves used as they are) and return the vreg holding it. *vcp is the next free vreg.
+fn opt_aff_clone0(start: i64, v: i64, iv_v: i64, zero_v: i64, vcp: *i64) -> i64 {
+    if v == iv_v { return zero_v }
+    if g_lp_def[v] == 0 { return v }
+    let dk = g_opt_def_idx[v]
+    let op = g_ir[start + dk].op
+    let a = g_ir[start + dk].a
+    let b = g_ir[start + dk].b
+    let imm = g_ir[start + dk].imm
+    let tid = g_ir[start + dk].tid
+    let aux = g_ir[start + dk].aux
+    let line = g_ir[start + dk].line
+    if op == IROp.Mov { return opt_aff_clone0(start, a, iv_v, zero_v, vcp) }
+    let na = opt_aff_clone0(start, a, iv_v, zero_v, vcp)
+    let nb = opt_aff_clone0(start, b, iv_v, zero_v, vcp)
+    let nv = *vcp
+    *vcp = nv + 1
+    let ni = ir_emit(op, nv, na, nb, imm, tid)
+    g_ir[ni].aux = aux
+    g_ir[ni].line = line
+    return nv
 }
 
 // Helper: match ptr_v == base_p + iv_v * len_v (with loop-invariant base_p and len_v); returns base_p or -1
@@ -2703,11 +2776,20 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                             if g_lp_def[ci.a] == 0 {
                                 a_ok = true
                             } else {
+                                // The inner iv is set right before its guard, by `ConstI c` or (once the constant
+                                // has been hoisted or shared) by `Mov` of a constant vreg
                                 var ik = ck - 1
                                 while ik > h && g_ir[start + ik].op == IROp.Nop { ik -= 1 }
-                                if ik > h && g_ir[start + ik].op == IROp.ConstI && g_ir[start + ik].dst == ci.a {
-                                    a_ok = true
-                                    a_c = g_ir[start + ik].imm
+                                if ik > h && g_ir[start + ik].dst == ci.a {
+                                    let ii = &g_ir[start + ik]
+                                    if ii.op == IROp.ConstI {
+                                        a_ok = true
+                                        a_c = ii.imm
+                                    } else if ii.op == IROp.Mov && ii.a >= 0 && g_opt_def_cnt[ii.a] == 1 &&
+                                              g_opt_is_const[ii.a] != 0 {
+                                        a_ok = true
+                                        a_c = g_opt_cval[ii.a]
+                                    }
                                 }
                             }
                             if a_ok {
@@ -2907,6 +2989,20 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                                     meaningful_hoist += 1
                                 }
                             }
+                            if g_lp_hoist[k] == 0 && g_mem_mode >= 2 {
+                                // Kind 6, general form: any address affine in the iv, `E(0) + iv * stride`
+                                // (`p[off + i]`, `p[base + i - lag]`, ...). Bit 17 tells the emitter to
+                                // rebuild E(0) in the preheader instead of reading base_p off the Add.
+                                var am: i64 = 0
+                                if opt_aff_coef(start, chk_v, iv_v, iv_def_k, 0, &am) && am > 0 && am <= 64 {
+                                    let acontig = (am * iv_step == inst.imm)
+                                    if is_stk || (!is_wr && is_init) || (is_wr && acontig) || (!is_wr && saw_side_effect == 0 && acontig) {
+                                        g_lp_hoist[k] = (100 + am) | gflag | 131072
+                                        if gflag != 0 { has_guarded_hoist = 1 }
+                                        meaningful_hoist += 1
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if g_mem_mode >= 2 && no_mut_call != 0 && saw_side_effect == 0 && op == IROp.MemCheckRange &&
@@ -3050,7 +3146,12 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
                     let inst = &g_ir[start + k]
                     var chk_v = inst.a
                     if inst.op == IROp.ProvCheck { chk_v = inst.b }
-                    let base_p = g_ir[start + g_opt_def_idx[chk_v]].a
+                    var base_p = g_ir[start + g_opt_def_idx[chk_v]].a
+                    if (raw_hk & 131072) != 0 {
+                        let z_v = vc; vc += 1
+                        ir_emit(IROp.ConstI, z_v, -1, -1, 0, TID_I64)
+                        base_p = opt_aff_clone0(start, chk_v, iv_v, z_v, &vc)
+                    }
                     let elem_sz = inst.imm
                     let is_stk = ((inst.aux >> 29) & 1) != 0
                     let is_wr = ((inst.aux >> 30) & 1) != 0
@@ -3186,6 +3287,435 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
         return 1
     }
     return 0
+}
+
+// --- Range-Covered MemCheck Elimination (--memory=strict and stricter) ---
+// The hoister above turns the first access of a counted loop into one MemCheckRange(base, len) in the loop
+// preheader, but leaves every access it cannot move: a read that follows a store, a second access to the same
+// element, or anything under an `if` in the body. Each of those stays a per-iteration MemCheck although the
+// preheader has already established the facts it tests.
+//
+// A MemCheckRange with flags 1 (write) or 2 (strict read) that passed proves that [base, base + len) lies
+// inside one live object, and leaves every byte of it initialized (flag 1 marks them, flag 2 verified them).
+// Only a free, realloc or region reset can undo that, and all of those are calls. So in a loop with no call,
+// atomic or stack-registry operation, a MemCheck(base + off, sz) with 0 <= off and off + sz <= len cannot
+// trap and has no effect, whether it is a read or a write, and is removed here.
+//
+// `off` is evaluated structurally as m * iv + k over 64-bit Add / Sub-const / Shl-const / Mul-const, with the
+// counted loop's iv in [start, last]. A conditional branch on `iv < C` (or <=, >, >=) narrows that interval
+// for the instructions it falls through to, up to the next label: this is what covers the `a[i + 1]` under
+// `if i < 15` of a carry chain. `len` is either a constant, or `bound * S` for the loop's own bound when the
+// 0-trip guard `start < bound` is in place (then m <= S and k + sz <= S suffice).
+fn opt_rc_kills(inst: *IRInst) -> bool {
+    let op = inst.op
+    return op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm ||
+           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+           (op > IROp.MemCheckRange && op <= IROp.RaceCheck)
+}
+
+// Constant value of v (ConstI, or Shl / Mul / Add of constants), else false
+fn opt_rc_const(start: i64, v: i64, depth: i64, out: *i64) -> bool {
+    if v < 0 || depth > 4 || g_opt_def_cnt[v] != 1 { return false }
+    if g_opt_is_const[v] != 0 {
+        *out = g_opt_cval[v]
+        return g_opt_cval[v] >= 0 && g_opt_cval[v] <= 1099511627776
+    }
+    let dk = g_opt_def_idx[v]
+    if dk < 0 { return false }
+    let d = &g_ir[start + dk]
+    if d.op != IROp.Shl && d.op != IROp.Mul && d.op != IROp.Add { return false }
+    var x: i64 = 0
+    var y: i64 = 0
+    if !opt_rc_const(start, d.a, depth + 1, &x) || !opt_rc_const(start, d.b, depth + 1, &y) { return false }
+    var r: i64 = x + y
+    if d.op == IROp.Shl {
+        if y > 20 { return false }
+        r = x << y
+    } else if d.op == IROp.Mul {
+        if x > 1048576 || y > 1048576 { return false }
+        r = x * y
+    }
+    *out = r
+    return r >= 0 && r <= 1099511627776
+}
+
+// Integer v as m * iv + k (m >= 0). user_k is the index of the instruction that reads v: the iv itself
+// only counts when it is read inside the loop before its increment (h < user_k < iv_def_k).
+fn opt_rc_int_lin(start: i64, v: i64, user_k: i64, iv_v: i64, h: i64, iv_def_k: i64, depth: i64, out_m: *i64, out_k: *i64) -> bool {
+    if v < 0 || depth > 6 { return false }
+    if v == iv_v {
+        if user_k <= h || user_k >= iv_def_k { return false }
+        *out_m = 1
+        *out_k = 0
+        return true
+    }
+    if g_opt_def_cnt[v] != 1 { return false }
+    if g_opt_is_const[v] != 0 {
+        let c = g_opt_cval[v]
+        if c < -1073741824 || c > 1073741824 { return false }
+        *out_m = 0
+        *out_k = c
+        return true
+    }
+    let dk = g_opt_def_idx[v]
+    if dk < 0 { return false }
+    let d = &g_ir[start + dk]
+    if d.op == IROp.Mov { return opt_rc_int_lin(start, d.a, dk, iv_v, h, iv_def_k, depth + 1, out_m, out_k) }
+    // Narrow arithmetic can wrap inside the interval: only 64-bit integer math is linear here
+    if d.tid != TID_I64 && d.tid != TID_U64 { return false }
+    var m1: i64 = 0
+    var k1: i64 = 0
+    if d.op == IROp.Add || d.op == IROp.Sub {
+        var m2: i64 = 0
+        var k2: i64 = 0
+        if !opt_rc_int_lin(start, d.a, dk, iv_v, h, iv_def_k, depth + 1, &m1, &k1) { return false }
+        if !opt_rc_int_lin(start, d.b, dk, iv_v, h, iv_def_k, depth + 1, &m2, &k2) { return false }
+        if d.op == IROp.Sub {
+            if m2 != 0 { return false }
+            k2 = -k2
+        }
+        m1 += m2
+        k1 += k2
+    } else if d.op == IROp.Shl || d.op == IROp.Mul {
+        if d.b < 0 || g_opt_def_cnt[d.b] != 1 || g_opt_is_const[d.b] == 0 { return false }
+        var sc = g_opt_cval[d.b]
+        if d.op == IROp.Shl {
+            if sc < 0 || sc > 16 { return false }
+            sc = 1 << sc
+        } else if sc < 0 || sc > 65536 {
+            return false
+        }
+        if !opt_rc_int_lin(start, d.a, dk, iv_v, h, iv_def_k, depth + 1, &m1, &k1) { return false }
+        m1 *= sc
+        k1 *= sc
+    } else {
+        return false
+    }
+    if m1 < 0 || m1 > 1073741824 || k1 < -1073741824 || k1 > 1073741824 { return false }
+    *out_m = m1
+    *out_k = k1
+    return true
+}
+
+// Pointer v as base + m * iv + k
+fn opt_rc_ptr_lin(start: i64, v: i64, base: i64, iv_v: i64, h: i64, iv_def_k: i64, depth: i64, out_m: *i64, out_k: *i64) -> bool {
+    if v < 0 || depth > 6 { return false }
+    if v == base {
+        *out_m = 0
+        *out_k = 0
+        return true
+    }
+    if g_opt_def_cnt[v] != 1 { return false }
+    let dk = g_opt_def_idx[v]
+    if dk < 0 { return false }
+    let d = &g_ir[start + dk]
+    if d.op == IROp.Mov { return opt_rc_ptr_lin(start, d.a, base, iv_v, h, iv_def_k, depth + 1, out_m, out_k) }
+    if d.op != IROp.Add || d.a < 0 || d.b < 0 || !type_is_ptr(d.tid) { return false }
+    var m1: i64 = 0
+    var k1: i64 = 0
+    var m2: i64 = 0
+    var k2: i64 = 0
+    if opt_rc_ptr_lin(start, d.a, base, iv_v, h, iv_def_k, depth + 1, &m1, &k1) {
+        if !opt_rc_int_lin(start, d.b, dk, iv_v, h, iv_def_k, depth + 1, &m2, &k2) { return false }
+    } else if opt_rc_ptr_lin(start, d.b, base, iv_v, h, iv_def_k, depth + 1, &m1, &k1) {
+        if !opt_rc_int_lin(start, d.a, dk, iv_v, h, iv_def_k, depth + 1, &m2, &k2) { return false }
+    } else {
+        return false
+    }
+    m1 += m2
+    k1 += k2
+    if m1 < 0 || m1 > 1073741824 || k1 < -1073741824 || k1 > 1073741824 { return false }
+    *out_m = m1
+    *out_k = k1
+    return true
+}
+
+@inline(never)
+fn opt_range_cover_fn(fi: i64) -> i64 {
+    if g_mem_mode < 2 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 4 || cnt > 2500 { return 0 }
+    var has_mr: bool = false
+    var has_mc: bool = false
+    var k: i64 = 0
+    while k < cnt {
+        let op = g_ir[start + k].op
+        if op == IROp.MemCheckRange { has_mr = true }
+        else if op == IROp.MemCheck { has_mc = true }
+        k += 1
+    }
+    if !has_mr || !has_mc { return 0 }
+    opt_ensure_vreg_cap(vc + 16)
+    count_defs_and_uses(fi)
+
+    var changed: i64 = 0
+    var h: i64 = 0
+    while h < cnt {
+        if g_ir[start + h].op != IROp.Label { h += 1; continue }
+        let l_body = g_ir[start + h].dst
+
+        // Same loop shape as opt_licm_and_checks_once: entered by fall-through, one backedge, single entry
+        var prev_i = h - 1
+        while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
+        if prev_i < 0 { h += 1; continue }
+        let pop = g_ir[start + prev_i].op
+        if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
+        var be: i64 = -1
+        var tgt_cnt: i64 = 0
+        k = 0
+        while k < cnt {
+            let op = g_ir[start + k].op
+            if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && g_ir[start + k].imm == l_body {
+                tgt_cnt += 1
+                if k > h { be = k }
+            }
+            k += 1
+        }
+        if tgt_cnt != 1 || be <= h + 1 { h += 1; continue }
+        var clean: bool = true
+        k = 0
+        while k < cnt {
+            if k < h || k > be {
+                let op = g_ir[start + k].op
+                if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+                    let tgt = g_ir[start + k].imm
+                    var m = h + 1
+                    while m <= be {
+                        if g_ir[start + m].op == IROp.Label && g_ir[start + m].dst == tgt { clean = false; break }
+                        m += 1
+                    }
+                }
+            }
+            if !clean { break }
+            k += 1
+        }
+        if !clean { h += 1; continue }
+
+        // The body must hold a MemCheck and nothing that can free, reallocate or retire memory
+        var v: i64 = 0
+        while v < vc { g_lp_def[v] = 0; v += 1 }
+        var body_ok: bool = true
+        var n_mc: i64 = 0
+        var last_lbl_k: i64 = h
+        k = h
+        while k <= be {
+            let inst = &g_ir[start + k]
+            if inst_has_vreg_dst(inst.op) && inst.dst >= 0 { g_lp_def[inst.dst] = 1 }
+            if k > h && k < be {
+                if inst.op == IROp.Label { last_lbl_k = k }
+                if inst.op == IROp.MemCheck { n_mc += 1 }
+                if opt_rc_kills(inst) { body_ok = false; break }
+            }
+            k += 1
+        }
+        if !body_ok || n_mc == 0 { h += 1; continue }
+
+        // Covering range checks: the straight-line run that ends at the loop label dominates the whole body
+        var r_base: [8]i64
+        var r_len: [8]i64      // constant length, or -1
+        var r_sym: [8]i64      // vreg n when the length is n * r_scale
+        var r_scale: [8]i64
+        var rn: i64 = 0
+        var guard_k: i64 = -1
+        k = h - 1
+        while k >= 0 {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k -= 1; continue }
+            if op == IROp.MemCheckRange {
+                let fl = inst.imm & 15
+                if rn < 8 && inst.a >= 0 && g_lp_def[inst.a] == 0 && g_opt_def_cnt[inst.a] <= 1 && (fl == 1 || fl == 2) {
+                    var lc: i64 = -1
+                    var sym: i64 = -1
+                    var scale: i64 = 0
+                    if inst.b < 0 {
+                        lc = inst.imm >> 4     // constant-length form: imm = (len << 4) | flags
+                    } else if inst.imm == fl {
+                        if !opt_rc_const(start, inst.b, 0, &lc) {
+                            // n * S: opt_extract_scale returns S and writes n through its out pointer
+                            lc = -1
+                            scale = opt_extract_scale(start, inst.b, &sym)
+                        }
+                    }
+                    if lc > 0 || (sym >= 0 && scale > 0) {
+                        r_base[rn] = inst.a
+                        r_len[rn] = lc
+                        r_sym[rn] = sym
+                        r_scale[rn] = scale
+                        rn += 1
+                    }
+                }
+                k -= 1
+                continue
+            }
+            if op == IROp.BrZ { guard_k = k; break }
+            if op == IROp.Label || op == IROp.Jmp || op == IROp.BrNZ || op == IROp.Ret || opt_rc_kills(inst) { break }
+            k -= 1
+        }
+        if rn == 0 { h += 1; continue }
+
+        // Counted iv: `iv += step` once per iteration, then BrNZ(iv < bound) or (iv <= bound) back to the label
+        var iv_v: i64 = -1
+        var bound_v: i64 = -1
+        var iv_start_c: i64 = -1
+        var iv_is_sle: bool = false
+        var iv_def_k: i64 = -1
+        var iv_init_k: i64 = -1
+        if g_ir[start + be].op == IROp.BrNZ {
+            let cond_v = g_ir[start + be].a
+            if cond_v >= 0 && g_opt_def_cnt[cond_v] == 1 {
+                let cdi = g_opt_def_idx[cond_v]
+                if cdi > h && cdi < be && (g_ir[start + cdi].op == IROp.SLt || g_ir[start + cdi].op == IROp.SLe) {
+                    let cand_iv = g_ir[start + cdi].a
+                    let cand_bd = g_ir[start + cdi].b
+                    if cand_iv >= 0 && cand_bd >= 0 && g_lp_def[cand_bd] == 0 {
+                        var in_defs: i64 = 0
+                        var c_step: i64 = 0
+                        var cand_def_k: i64 = -1
+                        var out_ok: bool = true
+                        var m: i64 = 0
+                        while m < cnt {
+                            let mi = &g_ir[start + m]
+                            if inst_has_vreg_dst(mi.op) && mi.dst == cand_iv {
+                                if m >= h && m <= be {
+                                    in_defs += 1
+                                    cand_def_k = m
+                                    if mi.op == IROp.Add && mi.a == cand_iv && mi.b >= 0 &&
+                                       g_opt_def_cnt[mi.b] == 1 && g_opt_is_const[mi.b] != 0 &&
+                                       g_opt_cval[mi.b] >= 1 && g_opt_cval[mi.b] <= 64 {
+                                        c_step = g_opt_cval[mi.b]
+                                    }
+                                } else if m > be || opt_nonneg_const_init(mi) < 0 {
+                                    out_ok = false
+                                }
+                            }
+                            m += 1
+                        }
+                        // The compare must see the incremented value, and the increment must run every iteration.
+                        // The constant init must reach the loop label in a straight line (no label in between),
+                        // so that every entry into the loop starts from exactly that value.
+                        if in_defs == 1 && c_step > 0 && out_ok && cand_def_k < cdi && cand_def_k > last_lbl_k {
+                            var dk = h - 1
+                            while dk >= 0 {
+                                let di = &g_ir[start + dk]
+                                if inst_has_vreg_dst(di.op) && di.dst == cand_iv {
+                                    iv_start_c = opt_nonneg_const_init(di)
+                                    iv_init_k = dk
+                                    break
+                                }
+                                if di.op == IROp.Label || di.op == IROp.Jmp || di.op == IROp.Ret { break }
+                                dk -= 1
+                            }
+                            if iv_start_c >= 0 && iv_start_c <= 1073741824 {
+                                iv_v = cand_iv
+                                bound_v = cand_bd
+                                iv_is_sle = (g_ir[start + cdi].op == IROp.SLe)
+                                iv_def_k = cand_def_k
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // iv interval over the body: the first iteration runs with iv == start whatever the bound is, and
+        // every later one passed the backedge test
+        var iv_lo0: i64 = 0
+        var iv_hi0: i64 = 0
+        var hi_fin0: bool = false
+        var sym_ok: bool = false
+        if iv_v >= 0 {
+            iv_lo0 = iv_start_c
+            if g_opt_def_cnt[bound_v] == 1 && g_opt_is_const[bound_v] != 0 {
+                var last = g_opt_cval[bound_v]
+                if !iv_is_sle { last -= 1 }
+                if last >= -1073741824 && last <= 1073741824 {
+                    iv_hi0 = last
+                    if iv_hi0 < iv_start_c { iv_hi0 = iv_start_c }
+                    hi_fin0 = true
+                }
+            } else if !iv_is_sle && guard_k >= 0 && g_opt_def_cnt[bound_v] == 1 {
+                // Symbolic bound n: needs the 0-trip guard `start < n` so that n >= 1 and iv <= n - 1 throughout.
+                // The guard compares a constant equal to the start value, or the iv itself once it holds it.
+                let gv = g_ir[start + guard_k].a
+                if gv >= 0 && g_opt_def_cnt[gv] == 1 && g_opt_def_idx[gv] >= 0 {
+                    let gdk = g_opt_def_idx[gv]
+                    let gc = &g_ir[start + gdk]
+                    if gc.op == IROp.SLt && gc.b == bound_v && gc.a >= 0 {
+                        if gc.a == iv_v {
+                            sym_ok = (gdk > iv_init_k && gdk < guard_k)
+                        } else if g_opt_def_cnt[gc.a] == 1 && g_opt_is_const[gc.a] != 0 && g_opt_cval[gc.a] == iv_start_c {
+                            sym_ok = true
+                        }
+                    }
+                }
+            }
+        }
+
+        var cur_lo = iv_lo0
+        var cur_hi = iv_hi0
+        var cur_fin = hi_fin0
+        k = h + 1
+        while k < be {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Label {
+                cur_lo = iv_lo0
+                cur_hi = iv_hi0
+                cur_fin = hi_fin0
+            } else if (op == IROp.BrZ || op == IROp.BrNZ) && iv_v >= 0 && k < iv_def_k &&
+                      inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_def_idx[inst.a] > h && g_opt_def_idx[inst.a] < k {
+                // Falling through BrZ means the condition held; falling through BrNZ means it did not
+                let c = &g_ir[start + g_opt_def_idx[inst.a]]
+                if c.op >= IROp.SLt && c.op <= IROp.SGe && c.a == iv_v && c.b >= 0 && g_opt_def_cnt[c.b] == 1 &&
+                   g_opt_is_const[c.b] != 0 && g_opt_cval[c.b] >= -1073741824 && g_opt_cval[c.b] <= 1073741824 {
+                    let cv = g_opt_cval[c.b]
+                    let holds = (op == IROp.BrZ)
+                    var new_hi: i64 = 4611686018427387904
+                    var new_lo: i64 = -4611686018427387904
+                    if c.op == IROp.SLt      { if holds { new_hi = cv - 1 } else { new_lo = cv } }
+                    else if c.op == IROp.SLe { if holds { new_hi = cv } else { new_lo = cv + 1 } }
+                    else if c.op == IROp.SGt { if holds { new_lo = cv + 1 } else { new_hi = cv } }
+                    else                     { if holds { new_lo = cv } else { new_hi = cv - 1 } }
+                    if new_lo > cur_lo { cur_lo = new_lo }
+                    if new_hi < 4611686018427387904 && (!cur_fin || new_hi < cur_hi) { cur_hi = new_hi; cur_fin = true }
+                }
+            } else if op == IROp.MemCheck && inst.a >= 0 && inst.imm > 0 && ((inst.aux >> 29) & 1) == 0 {
+                let sz = inst.imm
+                var ri: i64 = 0
+                while ri < rn {
+                    var m: i64 = 0
+                    var kk: i64 = 0
+                    if opt_rc_ptr_lin(start, inst.a, r_base[ri], iv_v, h, iv_def_k, 0, &m, &kk) {
+                        var covered: bool = false
+                        if r_len[ri] > 0 {
+                            if m == 0 {
+                                covered = (kk >= 0 && kk + sz <= r_len[ri])
+                            } else if cur_fin && cur_lo <= cur_hi {
+                                covered = (m * cur_lo + kk >= 0 && m * cur_hi + kk + sz <= r_len[ri])
+                            }
+                        } else if sym_ok && r_sym[ri] == bound_v {
+                            covered = (m <= r_scale[ri] && kk + sz <= r_scale[ri] && m * cur_lo + kk >= 0)
+                        }
+                        if covered {
+                            inst.op = IROp.Nop
+                            inst.a = -1
+                            inst.b = -1
+                            changed += 1
+                            g_stat_memchk_comb += 1
+                            break
+                        }
+                    }
+                    ri += 1
+                }
+            }
+            k += 1
+        }
+        h += 1
+    }
+    return changed
 }
 
 // --- Non-Trapping Speculative Loop Versioning for Masked/Bounded Table Reads ---
@@ -5422,6 +5952,12 @@ fn optimize_program() {
                                 ir_reclaim_old()
                                 hi2 += 1
                             }
+                        }
+                    }
+                    // Drop in-loop MemChecks already proven by a range check hoisted into the preheader
+                    if g_mem_mode >= 2 && g_funcs[fi].is_runtime_fn == 0 {
+                        if opt_range_cover_fn(fi) > 0 {
+                            opt_copy_dce_fn(fi)
                         }
                     }
                 }
