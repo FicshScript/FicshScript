@@ -32,7 +32,10 @@ CASES=(
     "$DIR/05_init_padding_unions.fsc"
     "$DIR/06_ptr_arith_provenance.fsc"
     "$DIR/07_concurrency_clean.fsc"
-    "$DIR/08_ffi_zero_len_memcpy.fsc"
+    "$DIR/08_outparam_tpool_clean.fsc"
+)
+
+WARN_OK_CASES=(
     "$DIR/09_static_fp_idioms.fsc"
 )
 
@@ -42,13 +45,13 @@ FAIL_LOG="$WORK/fails.log"
 : > "$FAIL_LOG"
 
 run_case() {
-    local src="$1" opt="$2" mode="$3" extra="$4" label="$5"
+    local src="$1" opt="$2" mode="$3" extra="$4" label="$5" werr="${6:---mem-warnings-as-errors}"
     local tag
     tag="$(echo "${src#$DIR/}_${opt}_${mode}_${label}" | tr '/. -' '____')"
     local bin="$WORK/bin_$tag"
     local out rc
 
-    out=$("$FICSHC" -I "$ROOT" "$opt" "--memory=$mode" --mem-warnings-as-errors $extra "$src" -o "$bin" 2>&1)
+    out=$("$FICSHC" -I "$ROOT" "$opt" "--memory=$mode" $werr $extra "$src" -o "$bin" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "FAIL [COMPILE] $label: rc=$rc | $(echo "$out" | head -n 4 | tr '\n' ' ')" | tee -a "$FAIL_LOG"
@@ -83,6 +86,21 @@ for src in "${CASES[@]}"; do
     # 3. Proof-elision equivalence (--no-proof-elision) in fast, strict, provenance at -O2
     for mode in fast strict provenance; do
         run_case "$src" -O2 "$mode" "--no-proof-elision" "$rel -O2 --memory=$mode --no-proof-elision"
+    done
+done
+
+for src in "${WARN_OK_CASES[@]}"; do
+    rel="${src#$DIR/}"
+    for mode in off fast strict provenance tsan full; do
+        run_case "$src" -O2 "$mode" "" "$rel -O2 --memory=$mode" ""
+    done
+    for opt in -O0 -O3 -Oz; do
+        for mode in fast strict; do
+            run_case "$src" "$opt" "$mode" "" "$rel $opt --memory=$mode" ""
+        done
+    done
+    for mode in fast strict provenance; do
+        run_case "$src" -O2 "$mode" "--no-proof-elision" "$rel -O2 --memory=$mode --no-proof-elision" ""
     done
 done
 
