@@ -29,12 +29,19 @@ var g_opt_vreg_cap: i64 = 0
 var g_lp_hoist: *i64 = 0
 var g_lp_hoist_cap: i64 = 0
 var g_lp_done: *i64 = 0
+var g_lp_pos:  *i64 = 0
+var g_lp_refs: *i64 = 0
+var g_lp_minj: *i64 = 0
+var g_lp_maxj: *i64 = 0
 var g_opt_lbl_cap: i64 = 0
+var g_opt_inl_cache: *i64 = 0
+var g_opt_inl_cap: i64 = 0
 
 fn ir_opt_init() {
     g_opt_vreg_cap = 8192
     g_lp_hoist_cap = 4096
     g_opt_lbl_cap  = 4096
+    g_opt_inl_cap  = 2048
     g_opt_def_cnt  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
     g_opt_use_cnt  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
     g_opt_def_idx  = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
@@ -49,7 +56,12 @@ fn ir_opt_init() {
     g_mc_off       = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
     g_lp_def       = mmap_alloc_buf(g_opt_vreg_cap, sizeof(i64)) as *i64
     g_lp_hoist     = mmap_alloc_buf(g_lp_hoist_cap, sizeof(i64)) as *i64
+    g_lp_pos       = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
+    g_lp_refs      = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
+    g_lp_minj      = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
+    g_lp_maxj      = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
     g_lp_done      = mmap_alloc_buf(g_opt_lbl_cap, sizeof(i64)) as *i64
+    g_opt_inl_cache = mmap_alloc_buf(g_opt_inl_cap, sizeof(i64)) as *i64
 }
 
 fn opt_ensure_vreg_cap(need: i64) {
@@ -78,7 +90,59 @@ fn opt_ensure_hoist_cap(need: i64) {
 
 fn opt_ensure_lbl_cap(need: i64) {
     if need <= g_opt_lbl_cap { return }
-    g_lp_done = mmap_grow_buf(g_lp_done as *u8, g_opt_lbl_cap, sizeof(i64), need, &g_opt_lbl_cap) as *i64
+    let old = g_opt_lbl_cap
+    var nc = old
+    g_lp_pos  = mmap_grow_buf(g_lp_pos as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lp_refs = mmap_grow_buf(g_lp_refs as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lp_minj = mmap_grow_buf(g_lp_minj as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lp_maxj = mmap_grow_buf(g_lp_maxj as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_lp_done = mmap_grow_buf(g_lp_done as *u8, old, sizeof(i64), need, &g_opt_lbl_cap) as *i64
+}
+
+fn opt_ensure_inl_cap(need: i64) {
+    if need <= g_opt_inl_cap { return }
+    g_opt_inl_cache = mmap_grow_buf(g_opt_inl_cache as *u8, g_opt_inl_cap, sizeof(i64), need, &g_opt_inl_cap) as *i64
+}
+
+// Single linear scan over `fi`'s IR recording label positions, ref counts, and min/max jump sites.
+// Returns 1 iff any backward branch exists in `fi`, else 0.
+@inline(never)
+fn opt_build_lbl_info(fi: i64) -> i64 {
+    let lc = g_funcs[fi].label_count
+    if lc <= 0 { return 0 }
+    opt_ensure_lbl_cap(lc + 16)
+    var l: i64 = 0
+    while l < lc {
+        g_lp_pos[l] = -1
+        g_lp_refs[l] = 0
+        g_lp_minj[l] = 999999999
+        g_lp_maxj[l] = -1
+        l += 1
+    }
+    let start = g_funcs[fi].ir_start
+    let cnt = g_funcs[fi].ir_count
+    var k: i64 = 0
+    while k < cnt {
+        let op = g_ir[start + k].op
+        if op == IROp.Label {
+            let lid = g_ir[start + k].dst
+            if lid >= 0 && lid < lc { g_lp_pos[lid] = k }
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            let tgt = g_ir[start + k].imm
+            if tgt >= 0 && tgt < lc {
+                g_lp_refs[tgt] += 1
+                if k < g_lp_minj[tgt] { g_lp_minj[tgt] = k }
+                if k > g_lp_maxj[tgt] { g_lp_maxj[tgt] = k }
+            }
+        }
+        k += 1
+    }
+    l = 0
+    while l < lc {
+        if g_lp_pos[l] >= 0 && g_lp_maxj[l] > g_lp_pos[l] { return 1 }
+        l += 1
+    }
+    return 0
 }
 
 fn inst_has_vreg_dst(op: i64) -> bool {
@@ -562,7 +626,8 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
 
     // 1b. Adjacent-use Mov folding for multi-def (loop) variables:
     //     `t = Mov(x); op(..., t)` (no intervening inst, t single-def single-use, op != Arg) -> `op(..., x)`!
-    count_defs_and_uses(fi)
+    if changed != 0 { count_defs_and_uses(fi) }
+    let c1 = changed
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -644,7 +709,8 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
 
     // 2. Copy-Sink (separate pass with fresh def/use counts so copy_of is NEVER stale):
     //    `t = op(...); x = Mov(t)` (when t is single-def, single-use) -> `x = op(...)`!
-    count_defs_and_uses(fi)
+    if changed != c1 { count_defs_and_uses(fi) }
+    let c2 = changed
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -670,7 +736,7 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
     }
 
     // 3. Dead Code Elimination
-    count_defs_and_uses(fi)
+    if changed != c2 { count_defs_and_uses(fi) }
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -1181,6 +1247,20 @@ fn can_inline_callee(callee: i64) -> bool {
     return true
 }
 
+fn can_inline_callee_cached(callee: i64) -> bool {
+    if callee >= 0 && callee < g_opt_inl_cap {
+        let c = g_opt_inl_cache[callee]
+        if c == 1 { return false }
+        if c == 2 { return true }
+    }
+    let res = can_inline_callee(callee)
+    if callee >= 0 && callee < g_opt_inl_cap {
+        if res { g_opt_inl_cache[callee] = 2 }
+        else   { g_opt_inl_cache[callee] = 1 }
+    }
+    return res
+}
+
 fn opt_inline_fn(fi: i64) -> bool {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
@@ -1189,7 +1269,7 @@ fn opt_inline_fn(fi: i64) -> bool {
     while i < cnt {
         if g_ir[start + i].op == IROp.Call {
             let callee = g_ir[start + i].imm
-            if callee != fi && can_inline_callee(callee) {
+            if callee != fi && can_inline_callee_cached(callee) {
                 has_any = true
                 break
             }
@@ -1215,7 +1295,7 @@ fn opt_inline_fn(fi: i64) -> bool {
             i += 1
             continue
         }
-        if inst.op == IROp.Call && inst.imm != fi && can_inline_callee(inst.imm) {
+        if inst.op == IROp.Call && inst.imm != fi && can_inline_callee_cached(inst.imm) {
             let callee = inst.imm
             let cvc = g_funcs[callee].vreg_count
             let clc = g_funcs[callee].label_count
@@ -1540,6 +1620,19 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
     let vc    = g_funcs[fi].vreg_count
     if cnt <= 0 || vc <= 0 { return 0 }
 
+    var has_chk: bool = false
+    var ci: i64 = 0
+    while ci < cnt {
+        let cop = g_ir[start + ci].op
+        if cop == IROp.NullTrap || cop == IROp.BoundsTrap ||
+           ((cop == IROp.MemCheck || cop == IROp.ProvCheck || cop == IROp.MemCheckRange) && g_mem_mode >= 2) {
+            has_chk = true
+            break
+        }
+        ci += 1
+    }
+    if !has_chk { return 0 }
+
     count_defs_and_uses(fi)
 
     var v: i64 = 0
@@ -1553,6 +1646,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
     }
 
     // Pass 1: Identify static non-null addresses (Lea*) & multi-level base+const offsets (for MemCheck combining)
+    let track_mc_base = (g_mem_mode >= 2)
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -1562,7 +1656,7 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                 g_mc_static[inst.dst] = 1
             }
         }
-        if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 && g_opt_def_cnt[inst.dst] == 1 {
+        if track_mc_base && op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 && g_opt_def_cnt[inst.dst] == 1 {
             if g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 && g_opt_cval[inst.b] >= 0 && g_opt_cval[inst.b] <= 4096 {
                 g_mc_base[inst.dst] = inst.a
                 g_mc_off[inst.dst] = g_opt_cval[inst.b]
@@ -1584,18 +1678,20 @@ fn opt_mem_checks_fn(fi: i64) -> i64 {
                     g_mc_static[inst.dst] = 1
                     pchg = 1
                 }
-                if (op == IROp.Mov || op == IROp.Cast) && g_mc_base[inst.a] >= 0 && g_mc_base[inst.dst] < 0 {
-                    g_mc_base[inst.dst] = g_mc_base[inst.a]
-                    g_mc_off[inst.dst] = g_mc_off[inst.a]
-                    pchg = 1
-                } else if op == IROp.Add && g_mc_base[inst.dst] >= 0 {
-                    let b0 = g_mc_base[inst.dst]
-                    if g_mc_base[b0] >= 0 {
-                        let noff = g_mc_off[b0] + g_mc_off[inst.dst]
-                        if noff >= 0 && noff <= 4096 {
-                            g_mc_base[inst.dst] = g_mc_base[b0]
-                            g_mc_off[inst.dst] = noff
-                            pchg = 1
+                if track_mc_base {
+                    if (op == IROp.Mov || op == IROp.Cast) && g_mc_base[inst.a] >= 0 && g_mc_base[inst.dst] < 0 {
+                        g_mc_base[inst.dst] = g_mc_base[inst.a]
+                        g_mc_off[inst.dst] = g_mc_off[inst.a]
+                        pchg = 1
+                    } else if op == IROp.Add && g_mc_base[inst.dst] >= 0 {
+                        let b0 = g_mc_base[inst.dst]
+                        if g_mc_base[b0] >= 0 {
+                            let noff = g_mc_off[b0] + g_mc_off[inst.dst]
+                            if noff >= 0 && noff <= 4096 {
+                                g_mc_base[inst.dst] = g_mc_base[b0]
+                                g_mc_off[inst.dst] = noff
+                                pchg = 1
+                            }
                         }
                     }
                 }
@@ -2133,6 +2229,7 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
     if cnt <= 4 || cnt > 2500 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
     opt_ensure_vreg_cap(vc + 32)
     opt_ensure_lbl_cap(lc + 4)
 
@@ -2163,12 +2260,11 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
         if br < 0 { h += 1; continue }
         let l_exit = g_ir[start + br].imm
 
-        // Find matching Label l_exit after br
+        // Lookup Label l_exit in O(1)
         var ex: i64 = -1
-        k = br + 1
-        while k < cnt {
-            if g_ir[start + k].op == IROp.Label && g_ir[start + k].dst == l_exit { ex = k; break }
-            k += 1
+        if l_exit >= 0 && l_exit < lc {
+            let cand_ex = g_lp_pos[l_exit]
+            if cand_ex > br + 1 { ex = cand_ex }
         }
         if ex <= br + 1 { h += 1; continue }
 
@@ -2203,28 +2299,19 @@ fn opt_loop_invert_once(fi: i64) -> i64 {
         }
         if !hdr_clean { h += 1; continue }
 
-        // Single-entry check: no external jump targets any label inside (h..be]
+        // Single-entry check in O(span): no external jump targets any label inside (h..be]
         var clean: bool = true
-        k = 0
-        while k < cnt {
-            if k < h || k > be {
-                let op = g_ir[start + k].op
-                if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
-                    let tgt = g_ir[start + k].imm
-                    if tgt != l_head {
-                        var m = h + 1
-                        while m <= be {
-                            if g_ir[start + m].op == IROp.Label && g_ir[start + m].dst == tgt {
-                                clean = false
-                                break
-                            }
-                            m += 1
-                        }
-                    }
+        var m = h + 1
+        while m <= be {
+            if g_ir[start + m].op == IROp.Label {
+                let lid = g_ir[start + m].dst
+                if lid >= 0 && lid < lc && lid != l_head && g_lp_refs[lid] > 0 &&
+                   (g_lp_minj[lid] < h || g_lp_maxj[lid] > be) {
+                    clean = false
+                    break
                 }
             }
-            if !clean { break }
-            k += 1
+            m += 1
         }
         if clean && (be - h) < best_span {
             best_h = h
@@ -2533,7 +2620,9 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     var vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
     if cnt <= 4 || cnt > 2500 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
     opt_ensure_vreg_cap(vc + 16)
     opt_ensure_hoist_cap(cnt)
 
@@ -2544,6 +2633,9 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
+        if l_body < 0 || l_body >= lc || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 1 { h += 1; continue }
 
         // Must fall through into L_body from a preceding 0-trip guard (not after Jmp/Ret)
         var prev_i = h - 1
@@ -2552,41 +2644,21 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
         let pop = g_ir[start + prev_i].op
         if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
 
-        // Find unique backedge jumping to l_body (must be AFTER h, and NO other jump targets l_body)
-        var be: i64 = -1
-        var tgt_cnt: i64 = 0
-        var k: i64 = 0
-        while k < cnt {
-            let op = g_ir[start + k].op
-            if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && g_ir[start + k].imm == l_body {
-                tgt_cnt += 1
-                if k > h { be = k }
-            }
-            k += 1
-        }
-        if tgt_cnt != 1 || be <= h + 1 { h += 1; continue }
-
-        // Single-entry verification: no external jump targets any label inside (h..be]
+        // Single-entry verification in O(span): no external jump targets any label inside (h..be]
         var clean: bool = true
-        k = 0
-        while k < cnt {
-            if k < h || k > be {
-                let op = g_ir[start + k].op
-                if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
-                    let tgt = g_ir[start + k].imm
-                    var m = h + 1
-                    while m <= be {
-                        if g_ir[start + m].op == IROp.Label && g_ir[start + m].dst == tgt {
-                            clean = false; break
-                        }
-                        m += 1
-                    }
+        var m = h + 1
+        while m <= be {
+            if g_ir[start + m].op == IROp.Label {
+                let lid = g_ir[start + m].dst
+                if lid >= 0 && lid < lc && lid != l_body && g_lp_refs[lid] > 0 &&
+                   (g_lp_minj[lid] < h || g_lp_maxj[lid] > be) {
+                    clean = false; break
                 }
             }
-            if !clean { break }
-            k += 1
+            m += 1
         }
         if !clean { h += 1; continue }
+        var k: i64 = 0
 
         // Analyze loop definitions & side effects
         var v: i64 = 0
@@ -4274,6 +4346,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
     if cnt <= 4 || cnt > 2500 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
     opt_ensure_vreg_cap(vc + 128)
     opt_ensure_lbl_cap(lc + 24)
 
@@ -4283,7 +4356,9 @@ fn opt_autovec_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= lc || g_lp_done[l_body] != 0 || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         // Must fall through into L_body from 0-trip entry guard
         var prev_i = h - 1
@@ -4291,20 +4366,7 @@ fn opt_autovec_once(fi: i64) -> i64 {
         if prev_i < 0 { h += 1; continue }
         let pop = g_ir[start + prev_i].op
         if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
-
-        // Unique backedge BrNZ(SLt(iv, bound), l_body)
-        var be: i64 = -1
-        var tgt_cnt: i64 = 0
         var k: i64 = 0
-        while k < cnt {
-            let op = g_ir[start + k].op
-            if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && g_ir[start + k].imm == l_body {
-                tgt_cnt += 1
-                if k > h { be = k }
-            }
-            k += 1
-        }
-        if tgt_cnt != 1 || be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         let cond_v = g_ir[start + be].a
         if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
@@ -4816,6 +4878,7 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
     if cnt <= 4 || cnt > 2500 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
     opt_ensure_vreg_cap(vc + 32)
     opt_ensure_lbl_cap(lc + 8)
 
@@ -4825,26 +4888,16 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= lc || g_lp_done[l_body] != 0 || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         var prev_i = h - 1
         while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
         if prev_i < 0 { h += 1; continue }
         let pop = g_ir[start + prev_i].op
         if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
-
-        var be: i64 = -1
-        var tgt_cnt: i64 = 0
         var k: i64 = 0
-        while k < cnt {
-            let op = g_ir[start + k].op
-            if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && g_ir[start + k].imm == l_body {
-                tgt_cnt += 1
-                if k > h { be = k }
-            }
-            k += 1
-        }
-        if tgt_cnt != 1 || be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         let cond_v = g_ir[start + be].a
         if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
@@ -5038,6 +5091,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
     var vc    = g_funcs[fi].vreg_count
     var lc    = g_funcs[fi].label_count
     if cnt <= 4 || cnt > 2500 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
     opt_ensure_vreg_cap(vc + 256)
     opt_ensure_lbl_cap(lc + 8)
 
@@ -5047,7 +5101,9 @@ fn opt_unroll_once(fi: i64) -> i64 {
     while h < cnt {
         if g_ir[start + h].op != IROp.Label { h += 1; continue }
         let l_body = g_ir[start + h].dst
-        if l_body < 0 || l_body >= g_opt_lbl_cap || g_lp_done[l_body] != 0 { h += 1; continue }
+        if l_body < 0 || l_body >= lc || g_lp_done[l_body] != 0 || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         // Must fall through into L_body from 0-trip entry guard
         var prev_i = h - 1
@@ -5055,20 +5111,7 @@ fn opt_unroll_once(fi: i64) -> i64 {
         if prev_i < 0 { h += 1; continue }
         let pop = g_ir[start + prev_i].op
         if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
-
-        // Unique backedge BrNZ(SLt/SLe(iv, bound), l_body)
-        var be: i64 = -1
-        var tgt_cnt: i64 = 0
         var k: i64 = 0
-        while k < cnt {
-            let op = g_ir[start + k].op
-            if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && g_ir[start + k].imm == l_body {
-                tgt_cnt += 1
-                if k > h { be = k }
-            }
-            k += 1
-        }
-        if tgt_cnt != 1 || be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { h += 1; continue }
 
         let cond_v = g_ir[start + be].a
         if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
@@ -5863,6 +5906,9 @@ fn optimize_program() {
     }
     // Second phase: cost-aware multi-block inlining + post-inline cleanup (-O2/-O3/-Os/-Oz)
     if g_opt_level >= 2 {
+        opt_ensure_inl_cap(g_func_cnt + 8)
+        var ic: i64 = 0
+        while ic < g_func_cnt { g_opt_inl_cache[ic] = 0; ic += 1 }
         fi = 0
         while fi < g_func_cnt {
             if g_funcs[fi].defined != 0 {
@@ -5879,6 +5925,7 @@ fn optimize_program() {
                         if c1 + c2 + c3 == 0 { break }
                         iter += 1
                     }
+                    g_opt_inl_cache[fi] = 0
                 }
             }
             fi += 1
