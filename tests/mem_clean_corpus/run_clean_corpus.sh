@@ -45,7 +45,7 @@ FAIL_LOG="$WORK/fails.log"
 : > "$FAIL_LOG"
 
 run_case() {
-    local src="$1" opt="$2" mode="$3" extra="$4" label="$5" werr="${6:---mem-warnings-as-errors}"
+    local src="$1" opt="$2" mode="$3" extra="$4" label="$5" werr="${6---mem-warnings-as-errors}"
     local tag
     tag="$(echo "${src#$DIR/}_${opt}_${mode}_${label}" | tr '/. -' '____')"
     local bin="$WORK/bin_$tag"
