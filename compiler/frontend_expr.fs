@@ -1332,6 +1332,29 @@ fn try_lower_atomic_builtin(p: *u8, l: i64, out: *ExprVal) -> bool {
         return true
     }
 
+    // Compiler hook: rt_forget_range(adr, len) -> strict+ verifier drops every record in [adr, adr+len) (adr: i64)
+    // before that memory goes back to the OS, so an untracked mapping reusing the range is not reported as freed
+    if str_eq_cstr(p, l, "rt_forget_range") {
+        tok_adv()
+        var e0: ExprVal
+        lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in rt_forget_range")
+        var e1: ExprVal
+        lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after rt_forget_range")
+        if g_mem_mode >= 2 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_forget_range"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return true
+    }
+
     // Compiler hook: rt_trap(kind) -> triggers runtime trap diagnostic & exit 134 when verifier is active
     if str_eq_cstr(p, l, "rt_trap") {
         let tline = cur_tok().line

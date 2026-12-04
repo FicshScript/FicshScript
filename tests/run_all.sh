@@ -161,6 +161,32 @@ echo "  ok: strict stack-object registry (bucket straddles, capacity, shared buc
 #     are elided, and the off-by-one neighbours of every elided check still trap.
 ./tests/test_strict_check_cost.sh
 
+# 7d. Destroyed arenas: an untracked mapping that reuses a destroyed arena's range (after it leaves the PROT_NONE
+#     quarantine ring) is not reported as use-after-free, while an access during quarantine still traps.
+for mode in strict provenance full; do
+    for opt in -O0 -O2; do
+        SAD_BIN=build/test_strict_arena_destroy_${mode}${opt}
+        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_arena_destroy.fs -o $SAD_BIN
+        set +e
+        SAD_OUT=$(./$SAD_BIN 2>&1)
+        SAD_RC=$?
+        if [ "$SAD_RC" -ne 0 ]; then
+            echo "FAIL: --memory=$mode $opt destroyed-arena range reuse (rc=$SAD_RC): $SAD_OUT"
+            exit 1
+        fi
+        if echo "$SAD_OUT" | grep -q "inconclusive"; then echo "  note: --memory=$mode $opt: $SAD_OUT"; fi
+        SAD_OUT=$(./$SAD_BIN uaf-in-ring 2>&1)
+        SAD_RC=$?
+        set -e
+        if [ "$SAD_RC" -ne 134 ] || ! echo "$SAD_OUT" | grep -q "use-after-free"; then
+            echo "FAIL: --memory=$mode $opt access to a quarantined destroyed arena not trapped (rc=$SAD_RC): $SAD_OUT"
+            exit 1
+        fi
+    done
+done
+rm -f build/test_strict_arena_destroy_*
+echo "  ok: destroyed arena ranges reusable by untracked mappings, still trapped while quarantined"
+
 echo ""
 echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do

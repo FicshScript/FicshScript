@@ -1239,6 +1239,7 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     if str_eq_cstr(fn_p, fn_l, "heap_alloc_slow") || str_eq_cstr(fn_p, fn_l, "heap_slab_grow") ||
        str_eq_cstr(fn_p, fn_l, "heap_quarantine_flush") || str_eq_cstr(fn_p, fn_l, "heap_large_q_push") ||
        str_eq_cstr(fn_p, fn_l, "heap_mmap_raw") || str_eq_cstr(fn_p, fn_l, "heap_free_large") ||
+       str_eq_cstr(fn_p, fn_l, "arena_q_push") || str_eq_cstr(fn_p, fn_l, "arena_unmap") ||
        str_eq_cstr(fn_p, fn_l, "sys_mmap") || str_eq_cstr(fn_p, fn_l, "sys_munmap") {
         return 0
     }
@@ -6193,7 +6194,8 @@ fn ma_is_sync_stdlib(fi: i64) -> bool {
        str_eq_cstr(p, l, "heap_realloc") || str_eq_cstr(p, l, "heap_slab_grow") ||
        str_eq_cstr(p, l, "heap_bibop_grow") || str_eq_cstr(p, l, "heap_bibop_set_meta") ||
        str_eq_cstr(p, l, "heap_quarantine_flush") || str_eq_cstr(p, l, "heap_large_q_push") ||
-       str_eq_cstr(p, l, "heap_free_large") || str_eq_cstr(p, l, "mem_enable_mt") {
+       str_eq_cstr(p, l, "heap_free_large") || str_eq_cstr(p, l, "mem_enable_mt") ||
+       str_eq_cstr(p, l, "arena_q_push") || str_eq_cstr(p, l, "arena_unmap") {
         return true
     }
     // Generic monomorphizations: thread_spawn$..., chan_init$..., chan_send$..., chan_recv$..., chan_try_send$..., chan_try_recv$..., chan_close$..., chan_free$...

@@ -1478,6 +1478,49 @@ fn mem_rt_emit_strict_core(src: *Buf) {
     rt_emit_line(src, "    __ficsh_rt_lock_rel(held)")
     rt_emit_line(src, "}")
 
+    // rt_forget_range(adr, len): the address range [adr, adr + len) (adr an i64, so no pointer to freed memory is
+    // ever formed) is about to go back to the OS: std arena_destroy calls it when a mapping leaves the PROT_NONE
+    // quarantine ring. Every live or freed record starting in it becomes st 3 (ignored) and exposures inside it
+    // are dropped, so a mapping the runtime is never told about (a thread stack, a raw mmap, foreign malloc) can
+    // reuse the range without matching a stale freed record.
+    rt_emit_line(src, "@inline(never)")
+    rt_emit_line(src, "fn __ficsh_rt_forget_range(adr: i64, len: i64) {")
+    rt_emit_line(src, "    let lo = adr as u64")
+    rt_emit_line(src, "    if lo == (0 as u64) || len <= 0 { return }")
+    rt_emit_line(src, "    var hi = lo + (len as u64)")
+    rt_emit_line(src, "    if hi < lo { hi = ~(0 as u64) }")
+    rt_emit_line(src, "    let held = __ficsh_rt_lock_acq()")
+    rt_emit_line(src, "    if !held { __ficsh_rt_mru_clear_st() }")
+    rt_emit_line(src, "    let rec = __ficsh_rt_rec")
+    rt_emit_line(src, "    if rec != null {")
+    rt_emit_line(src, "        var n = __ficsh_rt_rec_cnt")
+    rt_emit_line(src, "        if n > __ficsh_rt_rec_cap { n = __ficsh_rt_rec_cap }")
+    rt_emit_line(src, "        var i: i64 = 0")
+    rt_emit_line(src, "        while i < n {")
+    rt_emit_line(src, "            let r = &rec[i]")
+    rt_emit_line(src, "            let st = r.st")
+    rt_emit_line(src, "            if (st == (1 as i32) || st == (2 as i32)) && r.ptr >= lo && r.ptr < hi {")
+    rt_emit_line(src, "                __ficsh_rt_pf_rec(r, false)")
+    rt_emit_line(src, "                if st == (1 as i32) { __ficsh_rt_live_cnt -= 1 }")
+    rt_emit_line(src, "                r.st = 3 as i32")
+    rt_emit_line(src, "            }")
+    rt_emit_line(src, "            i += 1")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    var ei: i64 = 0")
+    rt_emit_line(src, "    var eo: i64 = 0")
+    rt_emit_line(src, "    while ei < __ficsh_rt_exp_cnt {")
+    rt_emit_line(src, "        let elo = __ficsh_rt_exp_lo[ei]")
+    rt_emit_line(src, "        if elo < lo || elo >= hi { __ficsh_rt_exp_lo[eo] = elo; __ficsh_rt_exp_hi[eo] = __ficsh_rt_exp_hi[ei]; eo += 1 }")
+    rt_emit_line(src, "        ei += 1")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    __ficsh_rt_exp_cnt = eo")
+    rt_emit_line(src, "    __ficsh_rt_lock_rel(held)")
+    if g_mem_mode >= 4 {
+        rt_emit_line(src, "    __ficsh_rt_tsan_clear_range(lo as *u8, len)")
+    }
+    rt_emit_line(src, "}")
+
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_strict_init() {")
     rt_emit_line(src, "    if __ficsh_rt_ht_ptr == null {")
@@ -3358,6 +3401,8 @@ fn mem_rt_instrument_fn(fi: i64) {
                         str_eq_cstr(fn_p, fn_l, "heap_large_q_push") ||
                         str_eq_cstr(fn_p, fn_l, "heap_mmap_raw") ||
                         str_eq_cstr(fn_p, fn_l, "heap_free_large") ||
+                        str_eq_cstr(fn_p, fn_l, "arena_q_push") ||
+                        str_eq_cstr(fn_p, fn_l, "arena_unmap") ||
                         str_eq_cstr(fn_p, fn_l, "mem_copy_bytes") ||
                         str_eq_cstr(fn_p, fn_l, "mem_set_bytes") ||
                         str_eq_cstr(fn_p, fn_l, "mem_cmp_bytes") ||
@@ -3381,6 +3426,8 @@ fn mem_rt_instrument_fn(fi: i64) {
                                     str_eq_cstr(fn_p, fn_l, "heap_large_q_push") ||
                                     str_eq_cstr(fn_p, fn_l, "heap_mmap_raw") ||
                                     str_eq_cstr(fn_p, fn_l, "heap_free_large") ||
+                                    str_eq_cstr(fn_p, fn_l, "arena_q_push") ||
+                                    str_eq_cstr(fn_p, fn_l, "arena_unmap") ||
                                     str_eq_cstr(fn_p, fn_l, "os_mmap") ||
                                     str_eq_cstr(fn_p, fn_l, "os_munmap") ||
                                     str_eq_cstr(fn_p, fn_l, "sys_mmap") ||

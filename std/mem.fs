@@ -90,6 +90,14 @@ var g_large_q_sz: [16]i64
 var g_large_q_head: i32 = 0
 @cfg(memory != "off" && memory != "fast")
 var g_large_q_lock: u32 = 0 as u32
+@cfg(memory != "off" && memory != "fast")
+var g_arena_q_adr: [16]i64
+@cfg(memory != "off" && memory != "fast")
+var g_arena_q_sz: [16]i64
+@cfg(memory != "off" && memory != "fast")
+var g_arena_q_head: i32 = 0
+@cfg(memory != "off" && memory != "fast")
+var g_arena_q_lock: u32 = 0 as u32
 // Read-mostly MT flag isolated on its own 64-byte cache line (zero false sharing with shards)
 // In --shared libraries (.so / .dylib) with multithreading enabled, initialize to 1 directly in .data
 // so externally spawned host/JNI/pthread threads are immediately MT-safe with zero DT_INIT constructors
@@ -292,6 +300,60 @@ fn heap_large_q_push(raw: *u8, map_sz: i64) {
     }
     if old_p != null && old_s > 0 {
         os_munmap(old_p, old_s)
+    }
+}
+
+// A destroyed arena's runtime records stay "freed" so that a later access traps as use-after-free. That is only
+// true while nothing else can be mapped over the range, so the mapping waits PROT_NONE in a 16-entry ring (as
+// large heap blocks do); when it leaves the ring the runtime drops its records, then the range is unmapped.
+// Mappings over 8MB skip the ring: records dropped and range unmapped at once (a later access faults instead).
+// The ring keeps addresses as integers: in provenance mode storing a pointer to freed memory is itself a trap,
+// and an integer turns back into a pointer only after rt_forget_range has dropped the records.
+// Known limit: a user @region_destroy allocator that unmaps its own memory gets none of this, so its freed
+// records can still match an untracked mapping that later reuses the range.
+@cfg(memory != "off" && memory != "fast")
+@inline(never)
+@no_bounds_check
+@allow(mem_all)
+fn arena_q_push(base: *u8, cap: i64) {
+    let adr = base as i64
+    if cap > 8388608 {
+        rt_forget_range(adr, cap)
+        os_munmap(base, cap)
+        return
+    }
+    os_mprotect_none(base, cap)
+    var held: bool = false
+    comptime if threading == "multi" {
+        if atomic_load_ord(&g_mem_mt_enabled, 1) != 0 {
+            while atomic_cas_val_ord(&g_arena_q_lock, 0 as u32, 1 as u32, 1, 0) != 0 {
+                while atomic_load_ord(&g_arena_q_lock, 0) != 0 { asm { "pause" } }
+            }
+            held = true
+        }
+    }
+    let idx = g_arena_q_head as i64
+    let old_a = g_arena_q_adr[idx]
+    let old_s = g_arena_q_sz[idx]
+    g_arena_q_adr[idx] = adr
+    g_arena_q_sz[idx] = cap
+    g_arena_q_head = ((idx + 1) & 15) as i32
+    comptime if threading == "multi" {
+        if held { atomic_store_ord(&g_arena_q_lock, 0 as u32, 2) }
+    }
+    if old_a != 0 && old_s > 0 {
+        rt_forget_range(old_a, old_s)
+        os_munmap(old_a as *u8, old_s)
+    }
+}
+
+@inline(never)
+@allow(mem_all)
+fn arena_unmap(base: *u8, cap: i64) {
+    comptime if memory != "off" && memory != "fast" {
+        arena_q_push(base, cap)
+    } else {
+        os_munmap(base, cap)
     }
 }
 
@@ -866,7 +928,7 @@ fn arena_init(a: *Arena, cap: i64) {
 @region_destroy(region=0)
 fn arena_destroy(a: *Arena) {
     if a.base != null && a.cap > 0 {
-        os_munmap(a.base, a.cap)
+        arena_unmap(a.base, a.cap)
         a.base = null as *u8
         a.pos = 0
         a.cap = 0
