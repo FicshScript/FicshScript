@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+# Runtime Metadata & Static Auditor Internal-Cap Boundary Suite (Suite 2)
+# Continues on all failures and prints a full summary.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FICSHC="${FICSHC:-$ROOT/build/ficshc}"
+SRC="$ROOT/tests/test_mem_rt_boundaries.fsc"
+WORK="$(mktemp -d /tmp/ficsh_bounds.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+if [ ! -x "$FICSHC" ]; then
+    echo "error: compiler not found at $FICSHC" >&2
+    exit 1
+fi
+
+PASS=0
+FAIL=0
+
+record_pass() { PASS=$((PASS + 1)); }
+record_fail() {
+    echo "FAIL [$1]: $2"
+    FAIL=$((FAIL + 1))
+}
+
+# =========================================================================
+# Part A: Runtime metadata boundary tests across modes and opt levels
+# =========================================================================
+for mode in fast strict provenance tsan full; do
+    for opt in -O0 -O2; do
+        BIN="$WORK/rt_${mode}${opt}"
+        out=$("$FICSHC" -I "$ROOT" "$opt" "--memory=$mode" --no-mem-audit "$SRC" -o "$BIN" 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            record_fail "RT-COMPILE $mode $opt" "rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+            continue
+        fi
+        out=$(timeout 30 "$BIN" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            record_pass
+        else
+            record_fail "RT-CLEAN $mode $opt" "expected rc=0, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        fi
+
+        if [ "$mode" = "strict" ] || [ "$mode" = "provenance" ] || [ "$mode" = "full" ]; then
+            for sub in oob-64 oob-65 oob-32752 oob-32753 oob-262145 uaf-32753; do
+                out=$(timeout 15 "$BIN" "$sub" 2>&1)
+                rc=$?
+                if [ "$rc" -eq 134 ]; then
+                    record_pass
+                else
+                    record_fail "RT-TRAP $mode $opt $sub" "expected rc=134, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+                fi
+            done
+        fi
+
+        if [ "$mode" = "tsan" ] || [ "$mode" = "full" ]; then
+            out=$(timeout 15 "$BIN" tsan-race-large 2>&1)
+            rc=$?
+            if [ "$rc" -eq 134 ]; then
+                record_pass
+            else
+                record_fail "RT-TRAP $mode $opt tsan-race-large" "expected rc=134, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+            fi
+        fi
+    done
+done
+
+# =========================================================================
+# Part B: Static Auditor internal-cap boundaries (N-1, N, N+1) via Python gen
+# =========================================================================
+python3 - "$WORK" << 'PY'
+import os, sys
+d = sys.argv[1]
+
+def write(name, txt):
+    with open(os.path.join(d, name), "w") as f:
+        f.write(txt)
+
+# 1. AidSet 256-bit cap: 254, 255, 256, 260 live allocations (clean & planted leak at last)
+for n in (254, 255, 256, 260):
+    for leak in (False, True):
+        lines = ["import std.mem", "fn main() -> i64 {"]
+        for i in range(n):
+            lines.append(f"    let p{i} = heap_alloc_zeroed(16)")
+            lines.append(f"    if p{i} == null {{ return 1 }}")
+            if leak and i == n - 1:
+                lines.append(f"    // intentional leak on p{i}")
+            else:
+                lines.append(f"    defer heap_free(p{i})")
+            lines.append(f"    p{i}[0] = {(i & 127)} as u8")
+        lines.append("    return 0")
+        lines.append("}")
+        tag = f"aid_{n}_{'leak' if leak else 'clean'}.fsc"
+        write(tag, "\n".join(lines) + "\n")
+
+# 2. MA_HF_STRIDE = 64 tracked heap fields (63, 64, 65)
+for n in (63, 64, 65):
+    for uaf in (False, True):
+        lines = ["import std.mem", "struct BigHF {"]
+        for i in range(n):
+            lines.append(f"    f{i}: *u8,")
+        lines.extend(["}", "fn main() -> i64 {"])
+        lines.append("    let bg = heap_alloc_zeroed(sizeof(BigHF)) as *BigHF")
+        lines.append("    if bg == null { return 1 }")
+        for i in range(n):
+            lines.append(f"    bg.f{i} = heap_alloc_zeroed(16)")
+            lines.append(f"    if bg.f{i} != null {{ bg.f{i}[0] = {(i & 127)} as u8 }}")
+        if uaf:
+            lines.append(f"    heap_free(bg.f{n-1})")
+            lines.append(f"    bg.f{n-1}[0] = 9 as u8")
+        for i in range(n):
+            if not (uaf and i == n - 1):
+                lines.append(f"    if bg.f{i} != null {{ heap_free(bg.f{i}) }}")
+        lines.extend(["    heap_free(bg as *u8)", "    return 0", "}"])
+        write(f"hf_{n}_{'uaf' if uaf else 'clean'}.fsc", "\n".join(lines) + "\n")
+
+# 3. 48 integer slots boundary (47, 48, 49)
+for n in (47, 48, 49):
+    lines = ["import std.mem", "fn main() -> i64 {"]
+    for i in range(n):
+        lines.append(f"    var iv{i}: i64 = {i + 1}")
+    lines.append("    let p = heap_alloc_zeroed(64)")
+    lines.append("    if p == null { return 1 }")
+    lines.append("    var s: i64 = 0")
+    for i in range(n):
+        lines.append(f"    if iv{i} < 64 {{ s += p[iv{i}] as i64 }}")
+    lines.extend(["    heap_free(p)", "    if s < 0 { return 2 }", "    return 0", "}"])
+    write(f"islot_{n}_clean.fsc", "\n".join(lines) + "\n")
+
+# 4. MA_MAX_RES = 32 resources (31, 32, 33)
+for n in (31, 32, 33):
+    for leak in (False, True):
+        lines = ["import std.os", "fn main() -> i64 {"]
+        for i in range(n):
+            lines.append(f"    let fd{i} = os_open(\"/dev/zero\", OS_O_RDONLY, 0)")
+        for i in range(n):
+            if leak and i == n - 1:
+                lines.append(f"    // intentional fd{i} leak")
+            else:
+                lines.append(f"    if fd{i} >= 0 {{ let _ = os_close(fd{i}) }}")
+        lines.extend(["    return 0", "}"])
+        write(f"res_{n}_{'leak' if leak else 'clean'}.fsc", "\n".join(lines) + "\n")
+
+# 5. MA_MAX_LOCKS = 16 locks (15, 16, 17)
+for n in (15, 16, 17):
+    for leak in (False, True):
+        lines = ["import std.sync", "fn main() -> i64 {"]
+        for i in range(n):
+            lines.append(f"    var m{i}: Mutex")
+            lines.append(f"    mutex_lock(&m{i})")
+        i_rev = list(range(n - 1, -1, -1))
+        for i in i_rev:
+            if leak and i == n - 1:
+                lines.append(f"    // intentional lock{i} leak")
+            else:
+                lines.append(f"    mutex_unlock(&m{i})")
+        lines.extend(["    return 0", "}"])
+        write(f"lock_{n}_{'leak' if leak else 'clean'}.fsc", "\n".join(lines) + "\n")
+
+# 6. >256 deferred PRF_LOCAL_LIFECYCLE candidates (255, 256, 260)
+for n in (255, 256, 260):
+    lines = ["import std.mem", "@inline(never) fn peek(p: *u8) -> i64 { return p[0] as i64 }", "fn main() -> i64 {", "    var s: i64 = 0"]
+    for i in range(n):
+        lines.append(f"    let p{i} = heap_alloc_zeroed(16)")
+        lines.append(f"    if p{i} != null {{ p{i}[0] = 1 as u8; s += peek(p{i}); heap_free(p{i}) }}")
+    lines.extend(["    if s < 0 { return 1 }", "    return 0", "}"])
+    write(f"dlc_{n}_clean.fsc", "\n".join(lines) + "\n")
+
+# 7. Loop-spawn concurrency test (preceded by an `if` so loop label != 0, testing mem_audit.fsc:6350)
+write("loop_spawn_race.fsc", """import std.sync
+var g_shared: i64 = 0
+fn worker(p: *i64) {
+    g_shared = g_shared + p[0]
+}
+fn main() -> i64 {
+    var flag: i64 = 1
+    if flag > 0 { flag = 2 }
+    var th: [2]Thread
+    var ctx: [2]i64
+    ctx[0] = 1; ctx[1] = 2
+    for i in 0..2 {
+        th[i] = thread_spawn[i64](worker, &ctx[i])
+    }
+    let _ = thread_join(&th[0])
+    let _ = thread_join(&th[1])
+    return 0
+}
+""")
+PY
+
+check_static_clean() {
+    local name="$1" f="$2"
+    local out rc
+    out=$("$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$f" -o "$WORK/st_bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        record_pass
+    else
+        record_fail "AUDIT-CLEAN $name" "expected rc=0, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+    fi
+}
+
+check_static_bug() {
+    local name="$1" f="$2" pat="$3"
+    local out rc
+    out=$("$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$f" -o "$WORK/st_bin" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && echo "$out" | grep -q "$pat"; then
+        record_pass
+    else
+        record_fail "AUDIT-BUG $name" "expected rc!=0 matching '$pat', got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+    fi
+}
+
+for n in 254 255 256 260; do
+    check_static_clean "aid_${n}_clean" "$WORK/aid_${n}_clean.fsc"
+    check_static_bug   "aid_${n}_leak"  "$WORK/aid_${n}_leak.fsc" "mem_leak"
+done
+for n in 63 64 65; do
+    check_static_clean "hf_${n}_clean" "$WORK/hf_${n}_clean.fsc"
+    check_static_bug   "hf_${n}_uaf"   "$WORK/hf_${n}_uaf.fsc" "mem_uaf"
+done
+for n in 47 48 49; do
+    check_static_clean "islot_${n}_clean" "$WORK/islot_${n}_clean.fsc"
+done
+for n in 31 32 33; do
+    check_static_clean "res_${n}_clean" "$WORK/res_${n}_clean.fsc"
+    check_static_bug   "res_${n}_leak"  "$WORK/res_${n}_leak.fsc" "mem_resource"
+done
+for n in 15 16 17; do
+    check_static_clean "lock_${n}_clean" "$WORK/lock_${n}_clean.fsc"
+    check_static_bug   "lock_${n}_leak"  "$WORK/lock_${n}_leak.fsc" "mem_lock"
+done
+for n in 255 256 260; do
+    check_static_clean "dlc_${n}_clean" "$WORK/dlc_${n}_clean.fsc"
+done
+check_static_bug "loop_spawn_race" "$WORK/loop_spawn_race.fsc" "mem_race"
+
+echo "=== Boundary Suite Summary: $PASS passed, $FAIL failed ==="
+if [ "$FAIL" -gt 0 ]; then
+    exit 1
+fi

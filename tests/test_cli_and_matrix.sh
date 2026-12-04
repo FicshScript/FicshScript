@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+# Language/CLI/Matrix/Cross-Target/Self-Host Suite (Suite 4)
+# Continues on all failures and prints a comprehensive summary.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FICSHC="${FICSHC:-$ROOT/build/ficshc}"
+WORK="$(mktemp -d /tmp/ficsh_matrix.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+if [ ! -x "$FICSHC" ]; then
+    echo "error: compiler not found at $FICSHC" >&2
+    exit 1
+fi
+
+PASS=0
+FAIL=0
+
+record_pass() { PASS=$((PASS + 1)); }
+record_fail() {
+    echo "FAIL [$1]: $2"
+    FAIL=$((FAIL + 1))
+}
+
+check_reject() {
+    local name="$1" code="$2"
+    printf "%b" "$code" > "$WORK/rej.fsc"
+    local out rc
+    out=$(timeout 10 "$FICSHC" -I "$ROOT" "$WORK/rej.fsc" -o "$WORK/rej.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+        record_pass
+    else
+        record_fail "REJECT $name" "expected exit 1, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+    fi
+}
+
+check_compile_run() {
+    local name="$1" flags="$2" src="$3"
+    local bin="$WORK/run_$(echo "$name" | tr ' /=:.' '_____')"
+    local out rc
+    out=$(timeout 30 "$FICSHC" -I "$ROOT" $flags "$src" -o "$bin" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        record_fail "COMPILE $name" "rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    out=$(timeout 30 "$bin" 2>&1)
+    rc=$?
+    rm -f "$bin"
+    if [ "$rc" -ne 0 ]; then
+        record_fail "RUN $name" "rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    record_pass
+    return 0
+}
+
+# =========================================================================
+# 1. Negative language & typechecker rejection checks
+# =========================================================================
+check_reject "float_modulo" 'fn main() -> i64 { let x: f64 = 5.5 % 2.0; return x as i64 }\n'
+check_reject "float_modulo_assign" 'fn main() -> i64 { var x: f64 = 5.5; x %= 2.0; return x as i64 }\n'
+check_reject "simd_modulo" 'fn main() -> i64 { let a = f32x4.splat(5.0f32) % f32x4.splat(2.0f32); return a[0] as i64 }\n'
+check_reject "const_ptr_strip_via_void" 'fn main() -> i64 { let x: i64 = 7; let cp: *const i64 = &x; let vp: *void = cp; let mp: *i64 = vp as *i64; mp[0] = 9; return x }\n'
+check_reject "break_outside_loop" 'fn main() -> i64 { break; return 0 }\n'
+check_reject "continue_outside_loop" 'fn main() -> i64 { continue; return 0 }\n'
+check_reject "invalid_offsetof" 'struct S { a: i64 }\nfn main() -> i64 { return offsetof(S, nope) }\n'
+check_reject "let_local_array_mutate" 'fn main() -> i64 { let a: [2]i64; a[0] = 1; return a[0] }\n'
+check_reject "bad_inline_asm" 'fn main() -> i64 { asm { "not_an_insn" }; return 0 }\n'
+check_reject "fnptr_effect_mismatch" '@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { let fp: fn(i64) -> *u8 = malloc; return 0 }\n'
+
+# =========================================================================
+# 2. All 18 -Wno-mem-* flags + -Wno-mem-all + @allow(...)
+# =========================================================================
+LEAK_HDR='@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
+@free(0) extern "libc.so.6" fn free(p: *u8)
+'
+check_wno() {
+    local cat="$1" code="$2"
+    printf "%s\n%b\n" "$LEAK_HDR" "$code" > "$WORK/wno.fsc"
+    local out rc
+    out=$("$FICSHC" -I "$ROOT" "-Wno-mem-${cat}" --mem-warnings-as-errors "$WORK/wno.fsc" -o "$WORK/wno.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        record_pass
+    else
+        record_fail "WNO-MEM-$cat" "rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+    fi
+}
+
+check_wno "leak" 'fn main() -> i64 { let p = malloc(16); return 0 }'
+check_wno "uaf" 'fn main() -> i64 { let p = malloc(16); free(p); return p[0] as i64 }'
+check_wno "double-free" 'fn main() -> i64 { let p = malloc(16); free(p); free(p); return 0 }'
+check_wno "escape" 'fn bad() -> *i64 { var x: i64 = 1; return &x } fn main() -> i64 { return 0 }'
+check_wno "null" 'fn main() -> i64 { let p: *i64 = null as *i64; return p[0] }'
+check_wno "oob" 'fn main() -> i64 { var a: [4]i64; return a[4] }'
+check_wno "unchecked-alloc" 'fn main() -> i64 { let p = malloc(16); p[0] = 1 as u8; free(p); return 0 }'
+check_wno "uninit" 'fn main() -> i64 { let p = malloc(16); let v = p[0] as i64; free(p); return v }'
+check_wno "alloc-overflow" 'fn main() -> i64 { let p = malloc(-16); if p != null { free(p) }; return 0 }'
+check_wno "interior-free" '@allow(mem_leak)\nfn main() -> i64 { let p = malloc(32); free(p + 8); return 0 }'
+check_wno "ptr-int-cast" 'fn main() -> i64 { let p = (12345 as u64) as *u8; return p[0] as i64 }'
+check_wno "alloc-mismatch" 'import std.mem\nfn main() -> i64 { let p = malloc(16); heap_free(p); return 0 }'
+check_wno "ffi" 'extern "libc.so.6" fn strcpy(d: *u8, s: *const u8) -> *u8\nfn main() -> i64 { var b: [4]u8; let _ = strcpy(&b[0], "toolong"); return 0 }'
+check_wno "resource" 'import std.os\nfn main() -> i64 { let fd = os_open("/dev/null", OS_O_RDONLY, 0); return 0 }'
+check_wno "lock" 'import std.sync\nfn main() -> i64 { var m: Mutex; mutex_lock(&m); return 0 }'
+check_wno "concurrent" 'import std.sync\nfn w(p: *i64) {}\n@allow(mem_resource)\nfn main() -> i64 { var x: i64 = 0; let t = thread_spawn[i64](w, &x); return 0 }'
+check_wno "race" 'import std.sync\nvar g: i64 = 0\nfn w(p: *i64) { g += 1 }\nfn main() -> i64 { var x: i64 = 0; var t1 = thread_spawn[i64](w, &x); var t2 = thread_spawn[i64](w, &x); let _ = thread_join(&t1); let _ = thread_join(&t2); return 0 }'
+check_wno "indirect-call" 'fn f(p: *u8) {}\n@allow(mem_leak)\nfn main() -> i64 { let fp: fn(*u8) = f; let p = malloc(16); fp(p); return 0 }'
+check_wno "all" 'fn main() -> i64 { let p = malloc(16); free(p); free(p); return p[0] as i64 }'
+
+# =========================================================================
+# 3. --single-threaded runtime execution, --fast-math, --shared strict+, CLI dumps
+# =========================================================================
+for mode in off fast strict provenance; do
+    check_compile_run "st_${mode}_std_full" "--single-threaded -O2 --memory=$mode" "$ROOT/tests/test_std_full.fsc"
+    check_compile_run "st_${mode}_ra" "--single-threaded -O2 --memory=$mode" "$ROOT/tests/test_ra_pressure.fsc"
+done
+
+check_compile_run "fast_math_std_full" "-O3 --fast-math" "$ROOT/tests/test_std_full.fsc"
+check_compile_run "fast_math_std_ext" "-O3 --fast-math" "$ROOT/tests/test_std_extended.fsc"
+
+# CPU feature positive test (v2 / v3)
+if grep -q "sse4_2" /proc/cpuinfo 2>/dev/null && grep -q "popcnt" /proc/cpuinfo 2>/dev/null; then
+    check_compile_run "cpu_v2_features" "-O2 --cpu=x86-64-v2" "$ROOT/tests/test_cpu_features.fsc"
+fi
+if grep -q "avx2" /proc/cpuinfo 2>/dev/null && grep -q "fma" /proc/cpuinfo 2>/dev/null; then
+    check_compile_run "cpu_v3_features" "-O2 --cpu=x86-64-v3" "$ROOT/tests/test_cpu_features.fsc"
+fi
+
+# Language/codegen edges + RA pressure across opt levels
+for opt in -O0 -O1 -O2 -O3 -Os -Oz; do
+    check_compile_run "ra_pressure_${opt}" "$opt --memory=fast" "$ROOT/tests/test_ra_pressure.fsc"
+    check_compile_run "lang_edges_${opt}" "$opt --memory=fast" "$ROOT/tests/test_lang_codegen_edges.fsc"
+done
+
+# std.sync try-lock & init error-return false-positive / runtime-trap check
+check_compile_run "sync_try_edges_fast_audit" "-O2 --memory=fast" "$ROOT/tests/test_std_sync_try_edges.fsc"
+check_compile_run "sync_try_edges_fast_noaudit" "-O2 --memory=fast --no-mem-audit" "$ROOT/tests/test_std_sync_try_edges.fsc"
+check_compile_run "sync_try_edges_off" "-O2 --memory=off --no-mem-audit" "$ROOT/tests/test_std_sync_try_edges.fsc"
+
+# --shared .so under strict, provenance, tsan, full + C dlopen/dlsym
+cat > "$WORK/sh_lib.fsc" << 'EOF'
+import std.mem
+@export
+fn sh_compute(n: i64) -> i64 {
+    let p = heap_alloc_zeroed(n * 8) as *i64
+    if p == null { return -1 }
+    for i in 0..n { p[i] = i + 1 }
+    var s: i64 = 0
+    for i in 0..n { s += p[i] }
+    heap_free(p as *u8)
+    return s
+}
+EOF
+if command -v gcc >/dev/null 2>&1; then
+    cat > "$WORK/sh_host.c" << 'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    int64_t (*fn)(int64_t) = (int64_t (*)(int64_t))dlsym(h, "sh_compute");
+    if (!fn || fn(50) != 1275) return 2;
+    dlclose(h);
+    return 0;
+}
+EOF
+    gcc -O2 "$WORK/sh_host.c" -ldl -o "$WORK/sh_host"
+    for mode in strict provenance tsan full; do
+        if "$FICSHC" -I "$ROOT" -O2 --shared "--memory=$mode" "$WORK/sh_lib.fsc" -o "$WORK/libsh_${mode}.so" >"$WORK/sh.log" 2>&1; then
+            if timeout 15 "$WORK/sh_host" "$WORK/libsh_${mode}.so" >>"$WORK/sh.log" 2>&1; then
+                record_pass
+            else
+                record_fail "SHARED-RUN $mode" "rc=$?: $(head -n 2 "$WORK/sh.log" | tr '\n' ' ')"
+            fi
+        else
+            record_fail "SHARED-COMPILE $mode" "$(head -n 2 "$WORK/sh.log" | tr '\n' ' ')"
+        fi
+    done
+fi
+
+# Mach-O --install-name & --sign-id verification
+if "$FICSHC" -I "$ROOT" --target=aarch64-macos --cpu=apple-m1 --shared --install-name @rpath/libcustom.dylib --sign-id com.ficsh.custom -O2 "$WORK/sh_lib.fsc" -o "$WORK/libcustom.dylib" >"$WORK/mac_flags.log" 2>&1; then
+    if python3 - "$WORK/libcustom.dylib" << 'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert b"@rpath/libcustom.dylib" in data, "missing install-name"
+assert b"com.ficsh.custom" in data, "missing sign-id"
+PY
+    then
+        record_pass
+    else
+        record_fail "MACHO-INSTALL-SIGN-ID" "strings missing from dylib"
+    fi
+else
+    record_fail "MACHO-INSTALL-SIGN-ID" "compile failed: $(head -n 2 "$WORK/mac_flags.log")"
+fi
+
+# Introspection flags & --opt-report proof-elision assertion
+for flag in "--dump-ir=pre" "--dump-ir=all" "--dump-asm" "-h" "--help" "-V" "--version"; do
+    if [ "$flag" = "-h" ] || [ "$flag" = "--help" ] || [ "$flag" = "-V" ] || [ "$flag" = "--version" ]; then
+        if "$FICSHC" "$flag" >"$WORK/cli.log" 2>&1; then record_pass; else record_fail "CLI $flag" "rc=$?"; fi
+    else
+        if "$FICSHC" -I "$ROOT" -O2 "$flag" "$ROOT/tests/test_core.fsc" -o "$WORK/cli.bin" >"$WORK/cli.log" 2>&1; then
+            record_pass
+        else
+            record_fail "CLI $flag" "rc=$?"
+        fi
+    fi
+done
+
+OPT_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$ROOT/benchmarks/bench_matmul.fsc" -o "$WORK/mm_rpt" 2>&1)
+if echo "$OPT_RPT" | grep -qE "Proof-elide.* [1-9]"; then
+    record_pass
+else
+    record_fail "OPT-REPORT-PROOF-ELIDE" "expected non-zero proof elisions in: $(echo "$OPT_RPT" | grep -i proof | tr '\n' ' ')"
+fi
+
+# --mem-strict-static audit on clean code
+for clean_src in "$ROOT/tests/test_std_full.fsc" "$ROOT/tests/mem_clean_corpus/01_staged_rollback_defer.fsc"; do
+    bname=$(basename "$clean_src")
+    out=$("$FICSHC" -I "$ROOT" -O2 --mem-strict-static "$clean_src" -o "$WORK/strict_st.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        record_pass
+    else
+        record_fail "MEM-STRICT-STATIC $bname" "rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+    fi
+done
+
+# =========================================================================
+# 4. Extended S4 (stress_opt_adversary across fast/provenance/tsan/full + dead uninit read)
+# =========================================================================
+for mode in fast provenance tsan full; do
+    if "$FICSHC" -I "$ROOT" -O2 "--memory=$mode" --no-mem-audit "$ROOT/tests/mem_stress/stress_opt_adversary.fsc" -o "$WORK/s4_${mode}" >"$WORK/s4.log" 2>&1; then
+        # Clean control
+        c_out=$("$WORK/s4_${mode}" 0 2>&1)
+        if [ "$c_out" = "14304" ]; then record_pass; else record_fail "S4-CLEAN $mode" "got '$c_out'"; fi
+        # Cases applicable to mode (case 1 UAF, case 3/4/5/8 heap OOB/UAF, case 7 ovf, case 9 CFI in strict+)
+        for cid in 1 3 4 5 7 8 9; do
+            if [ "$mode" = "fast" ] && [ "$cid" != "7" ]; then continue; fi
+            if [ "$mode" = "tsan" ] && [ "$cid" != "7" ]; then continue; fi
+            timeout 10 "$WORK/s4_${mode}" "$cid" >/dev/null 2>&1
+            rc=$?
+            if [ "$rc" -eq 134 ]; then record_pass; else record_fail "S4-TRAP $mode cid=$cid" "expected 134, got $rc"; fi
+        done
+    else
+        record_fail "S4-COMPILE $mode" "$(head -n 2 "$WORK/s4.log")"
+    fi
+done
+
+# Truly dead uninit read (no sink_i64) must still trap in strict at -O2/-O3
+cat > "$WORK/dead_uninit.fsc" << 'EOF'
+import std.mem
+fn main() -> i64 {
+    let p = heap_alloc(64)
+    let _ = p[19] as i64
+    heap_free(p)
+    return 0
+}
+EOF
+for opt in -O0 -O2 -O3; do
+    if "$FICSHC" -I "$ROOT" "$opt" --memory=strict --no-mem-audit "$WORK/dead_uninit.fsc" -o "$WORK/du_${opt}" 2>/dev/null; then
+        timeout 10 "$WORK/du_${opt}" >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -eq 134 ]; then record_pass; else record_fail "DEAD-UNINIT-DCE $opt" "expected 134, got $rc"; fi
+    else
+        record_fail "DEAD-UNINIT-COMPILE $opt" "compile error"
+    fi
+done
+
+# =========================================================================
+# 5. Extended S5 (ficshc_strict & ficshc_provenance self-hosting + cross-targets)
+#    & Self-host fixpoint across -O0, -O3, -Os, -Oz
+# =========================================================================
+COMP_SRCS="$ROOT/compiler/common.fsc $ROOT/compiler/host_linux.fsc $ROOT/compiler/host_cpu_x64.fsc $ROOT/compiler/types.fsc $ROOT/compiler/lexer.fsc $ROOT/compiler/ir.fsc $ROOT/compiler/frontend_decl.fsc $ROOT/compiler/frontend_expr.fsc $ROOT/compiler/mem_audit.fsc $ROOT/compiler/mem_rt.fsc $ROOT/compiler/ir_opt.fsc $ROOT/compiler/ra_core.fsc $ROOT/compiler/enc_x64.fsc $ROOT/compiler/backend_x64.fsc $ROOT/compiler/enc_arm64.fsc $ROOT/compiler/backend_arm64.fsc $ROOT/compiler/emit_elf64.fsc $ROOT/compiler/emit_pe64.fsc $ROOT/compiler/sha256.fsc $ROOT/compiler/emit_macho64.fsc $ROOT/compiler/main.fsc"
+
+for mode in strict provenance; do
+    out=$("$FICSHC" -O2 "--memory=$mode" --mem-warnings-as-errors $COMP_SRCS -o "$WORK/ficshc_${mode}" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        record_fail "S5-BUILD-$mode" "rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+        continue
+    fi
+    record_pass
+    # Self-host the 21-file compiler using ficshc_strict / ficshc_provenance!
+    out=$(timeout 60 "$WORK/ficshc_${mode}" -O2 --memory=fast $COMP_SRCS -o "$WORK/ficshc_from_${mode}" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then record_pass; else record_fail "S5-SELFHOST-$mode" "rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"; fi
+    # Also exercise cross-target, autovec, and AVX2 codegen under strict compiler
+    if [ "$mode" = "strict" ]; then
+        for xtgt in "--target=aarch64-linux" "--target=x86_64-windows" "--target=aarch64-macos --cpu=apple-m1" "--cpu=x86-64-v3"; do
+            t_src="$ROOT/tests/test_autovec.fsc"
+            if [ "$xtgt" = "--cpu=x86-64-v3" ]; then t_src="$ROOT/tests/test_avx2.fsc"; fi
+            out=$(timeout 30 "$WORK/ficshc_strict" -I "$ROOT" -O2 $xtgt "$t_src" -o "$WORK/s5_xtgt.out" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ]; then record_pass; else record_fail "S5-STRICT-XTARGET ($xtgt)" "rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"; fi
+        done
+    fi
+done
+
+# Self-host stage2 == stage3 fixpoint across -O0, -O3, -Os, -Oz
+for opt in -O0 -O3 -Os -Oz; do
+    if "$FICSHC" "$opt" --memory=fast $COMP_SRCS -o "$WORK/sh_s2_${opt}" 2>"$WORK/sh_fp.log" && \
+       "$WORK/sh_s2_${opt}" "$opt" --memory=fast $COMP_SRCS -o "$WORK/sh_s3_${opt}" 2>>"$WORK/sh_fp.log" && \
+       cmp -s "$WORK/sh_s2_${opt}" "$WORK/sh_s3_${opt}"; then
+        record_pass
+    else
+        record_fail "SELFHOST-FIXPOINT $opt" "failed or stage2 != stage3: $(head -n 2 "$WORK/sh_fp.log" | tr '\n' ' ')"
+    fi
+    rm -f "$WORK/sh_s2_${opt}" "$WORK/sh_s3_${opt}"
+done
+
+# =========================================================================
+# 6. Pairwise (opt, mode) matrix on core tests
+# =========================================================================
+PAIRS="-O0:strict -O0:tsan -O1:provenance -O2:full -O3:strict -O3:provenance -Os:fast -Os:strict -Oz:strict -Oz:off"
+CORE_TESTS="test_core.fsc test_full_lang.fsc test_abi_generics.fsc test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_mt_litmus.fsc"
+for tc in $CORE_TESTS; do
+    for pair in $PAIRS; do
+        opt="${pair%%:*}"
+        mode="${pair#*:}"
+        check_compile_run "MATRIX_${tc}_${opt}_${mode}" "$opt --memory=$mode" "$ROOT/tests/$tc" >/dev/null || true
+    done
+done
+
+# =========================================================================
+# 7. Cross-target compile + AArch64 disassembly/errata audit + Win64 Wine execution
+# =========================================================================
+ARM_TESTS="test_ir_opts.fsc test_autovec.fsc test_lang_codegen_edges.fsc test_ra_pressure.fsc test_std_extended.fsc"
+for tc in $ARM_TESTS; do
+    for cpu in baseline lse; do
+        for mode in fast strict provenance; do
+            outp="$WORK/a64_${tc}_${cpu}_${mode}"
+            if "$FICSHC" -I "$ROOT" -O2 --target=aarch64-linux "--cpu=$cpu" "--memory=$mode" "$ROOT/tests/$tc" -o "$outp" 2>"$WORK/a64.log"; then
+                record_pass
+                if [ "$cpu" = "baseline" ] && command -v llvm-objdump >/dev/null 2>&1; then
+                    llvm-objdump -d "$outp" > "$WORK/a64.dis" 2>/dev/null
+                    bad_a64=0
+                    if [ "$mode" = "fast" ] && grep -iE '<unknown>|\.word|\.inst|udf' "$WORK/a64.dis" >/dev/null; then bad_a64=1; fi
+                    if grep -wE 'x18|w18' "$WORK/a64.dis" >/dev/null || \
+                       grep -E '[[:space:]](cas|casa|casl|casal|swp|swpal|ldadd|ldaddal|madd|msub)[[:space:]]' "$WORK/a64.dis" >/dev/null || \
+                       grep -E 'ff[8c]:.*[[:space:]]adrp[[:space:]]' "$WORK/a64.dis" >/dev/null; then
+                        bad_a64=1
+                    fi
+                    if [ "$bad_a64" -ne 0 ]; then
+                        record_fail "A64-ISA-ERRATA $tc $mode" "forbidden insn / x18 / 835769 / 843419 violation"
+                    else
+                        record_pass
+                    fi
+                fi
+            else
+                record_fail "A64-COMPILE $tc $cpu $mode" "$(head -n 2 "$WORK/a64.log" | tr '\n' ' ')"
+            fi
+            rm -f "$outp"
+        done
+    done
+done
+
+# Wine Win64 execution of expanded suites + deep-stack TID test
+if command -v wine >/dev/null 2>&1; then
+    for tc in test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_net_win64.fsc test_lang_codegen_edges.fsc; do
+        exe="$WORK/${tc%.fsc}.exe"
+        if "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --memory=fast "$ROOT/tests/$tc" -o "$exe" 2>"$WORK/w64.log"; then
+            WINEDEBUG=-all timeout 25 wine "$exe" >/dev/null 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then record_pass; else record_fail "WINE-RUN $tc" "rc=$rc"; fi
+        else
+            record_fail "WINE-COMPILE $tc" "$(head -n 2 "$WORK/w64.log" | tr '\n' ' ')"
+        fi
+        rm -f "$exe"
+    done
+
+    # Win64 --memory=strict deep-stack (>512KB) Mutex unlock test (checks __ficsh_rt_tid stack-bucket bug)
+    cat > "$WORK/win_deep_tid.fsc" << 'EOF'
+import std.sync
+@inline(never)
+fn deep_unlock(m: *Mutex, depth: i64) -> i64 {
+    var pad: [65536]u8
+    pad[0] = depth as u8
+    if depth <= 0 {
+        mutex_unlock(m)
+        return pad[0] as i64
+    }
+    return deep_unlock(m, depth - 1) + (pad[0] as i64)
+}
+fn main() -> i64 {
+    var m: Mutex
+    mutex_lock(&m)
+    let r = deep_unlock(&m, 10) // >640KB stack growth crosses 512KB bucket!
+    if r < 0 { return 1 }
+    return 0
+}
+EOF
+    if "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --memory=strict --no-mem-audit "$WORK/win_deep_tid.fsc" -o "$WORK/win_deep_tid.exe" 2>"$WORK/w64.log"; then
+        out=$(WINEDEBUG=-all timeout 20 wine "$WORK/win_deep_tid.exe" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ]; then record_pass; else record_fail "WIN64-DEEP-STACK-TID" "rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"; fi
+    else
+        record_fail "WIN64-DEEP-STACK-TID-COMPILE" "$(head -n 2 "$WORK/w64.log")"
+    fi
+fi
+
+echo "=== CLI, Language, Stdlib, Matrix & Cross-Target Summary: $PASS passed, $FAIL failed ==="
+if [ "$FAIL" -gt 0 ]; then
+    exit 1
+fi

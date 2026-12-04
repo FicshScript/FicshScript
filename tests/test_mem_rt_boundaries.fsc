@@ -1,0 +1,277 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Runtime Memory Verifier Metadata & Boundary Torture Suite
+// Exercises internal thresholds (N-1, N, N+1) in compiler/mem_rt.fsc and std/mem.fsc:
+//   - Size-class & init-shadow transitions: 0..64 (inline u64), 65..262144 (init_ext),
+//     >262144 (large init bypass), 32752 vs 32753 (slab vs mmap), 8MiB vs 8MiB+1 (arena ring)
+//   - 16-entry L1 MRU + 64-entry lc[] cache thrashing
+//   - 256-entry circular PNVI-ae-udi provenance exposure table wraparound (>300 exposures)
+//   - Interleaved VA-reuse across heap_alloc, large mmap, Arena, Pool, os_mmap, libc malloc, threads
+//   - 80 sequential/wave threads (>64 TSan VC cap) + >4096B mem_set_bytes/mem_copy_bytes TSan checks
+
+import std.io
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn malloc(n: i64) -> *u8
+extern "libc.so.6" fn free(p: *u8)
+
+@inline(never)
+fn dyn_i(x: i64) -> i64 { return x }
+
+@inline(never)
+fn test_size_transitions() -> i64 {
+    var sizes: [17]i64
+    sizes[0] = 0; sizes[1] = 1; sizes[2] = 7; sizes[3] = 8
+    sizes[4] = 15; sizes[5] = 16; sizes[6] = 32; sizes[7] = 64
+    sizes[8] = 65; sizes[9] = 4096; sizes[10] = 32752; sizes[11] = 32753
+    sizes[12] = 32768; sizes[13] = 262144; sizes[14] = 262145
+    sizes[15] = 8388608; sizes[16] = 8388609
+
+    for i in 0..17 {
+        let sz = sizes[i]
+        let p = heap_alloc(sz)
+        if p == null { return 100 + i }
+        if sz == 1 {
+            p[0] = ((i + 1) & 127) as u8
+            if (p[0] as i64) != ((i + 1) & 127) {
+                heap_free(p)
+                return 200 + i
+            }
+        } else if sz > 1 {
+            p[0] = ((i + 1) & 127) as u8
+            p[sz - 1] = ((i + 7) & 127) as u8
+            if (p[0] as i64) != ((i + 1) & 127) || (p[sz - 1] as i64) != ((i + 7) & 127) {
+                heap_free(p)
+                return 200 + i
+            }
+        }
+        heap_free(p)
+    }
+    return 0
+}
+
+@inline(never)
+fn test_cache_thrash() -> i64 {
+    var ptrs: [128]*u8
+    for i in 0..128 {
+        let sz = 16 + ((i * 13) % 512)
+        ptrs[i] = heap_alloc_zeroed(sz)
+        if ptrs[i] == null {
+            for j in 0..i { heap_free(ptrs[j]) }
+            return 1
+        }
+        ptrs[i][0] = (i & 127) as u8
+        ptrs[i][sz - 1] = ((i + 3) & 127) as u8
+    }
+    // Access in reverse & strided order to force L1 MRU (16) and lc[] (64) evictions
+    var sum: i64 = 0
+    var k: i64 = 127
+    while k >= 0 {
+        let sz = 16 + ((k * 13) % 512)
+        sum += (ptrs[k][0] as i64) + (ptrs[k][sz - 1] as i64)
+        k -= 1
+    }
+    for i in 0..64 {
+        let np = heap_realloc(ptrs[i], 768)
+        if np != null {
+            ptrs[i] = np
+            ptrs[i][700] = (i & 63) as u8
+            sum += ptrs[i][700] as i64
+        }
+    }
+    for i in 0..128 {
+        heap_free(ptrs[i])
+    }
+    if sum <= 0 { return 2 }
+    return 0
+}
+
+@inline(never)
+fn test_provenance_exposure_wrap() -> i64 {
+    // Keep 10 early exposed allocations live while exposing 300 more (>256 exposure ring)
+    var keep: [10]*u8
+    var keep_ints: [10]u64
+    for i in 0..10 {
+        keep[i] = heap_alloc_zeroed(32)
+        if keep[i] == null {
+            for j in 0..i { heap_free(keep[j]) }
+            return 1
+        }
+        keep[i][0] = (i + 11) as u8
+        keep_ints[i] = keep[i] as u64
+    }
+    for i in 0..300 {
+        let tmp = heap_alloc_zeroed(32)
+        if tmp == null {
+            for j in 0..10 { heap_free(keep[j]) }
+            return 2
+        }
+        let iv = tmp as u64
+        let back = iv as *u8
+        back[0] = (i & 127) as u8
+        heap_free(tmp)
+    }
+    var ok: bool = true
+    for i in 0..10 {
+        let p = keep_ints[i] as *u8
+        if (p[0] as i64) != (i + 11) { ok = false }
+    }
+    for i in 0..10 { heap_free(keep[i]) }
+    if !ok { return 3 }
+    return 0
+}
+
+@inline(never)
+fn test_multi_alloc_va_churn() -> i64 {
+    for r in 0..20 {
+        let h1 = heap_alloc_zeroed(48)
+        let h2 = heap_alloc_zeroed(40960)
+        var ar: Arena
+        arena_init(&ar, 8192)
+        let ap = arena_push(&ar, 128, 16)
+        if ap != null { ap[0] = (r + 1) as u8 }
+        arena_reset(&ar)
+        let ap2 = arena_push(&ar, 256, 8)
+        if ap2 != null { ap2[0] = (r + 2) as u8 }
+        arena_destroy(&ar)
+
+        let raw = os_mmap(16384)
+        if raw != null {
+            raw[0] = 5 as u8
+            raw[16383] = 6 as u8
+            let _ = os_munmap(raw, 16384)
+        }
+        let cp = malloc(64)
+        if cp != null {
+            cp[0] = 7 as u8
+            free(cp)
+        }
+        if h1 != null { h1[0] = 1 as u8; heap_free(h1) }
+        if h2 != null { h2[0] = 2 as u8; heap_free(h2) }
+    }
+    return 0
+}
+
+struct WaveCtx {
+    buf: *u8,
+    len: i64,
+    out: i64,
+}
+
+fn wave_worker(c: *WaveCtx) {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < c.len {
+        s += c.buf[i] as i64
+        i += 256
+    }
+    c.out = s
+}
+
+@inline(never)
+fn test_tsan_80_threads_and_large_range() -> i64 {
+    // 1. Clean synchronized >4096B mem_set_bytes / mem_copy_bytes (16384 bytes)
+    let src = heap_alloc_zeroed(16384)
+    let dst = heap_alloc_zeroed(16384)
+    if src == null || dst == null {
+        if src != null { heap_free(src) }
+        if dst != null { heap_free(dst) }
+        return 1
+    }
+    mem_set_bytes(src, 3 as u8, 16384)
+    mem_copy_bytes(dst, src as *const u8, 16384)
+
+    // 2. Spawn 80 threads in waves (>64 TSan VC slots) reading dst concurrently
+    var ctx: [8]WaveCtx
+    var th: [8]Thread
+    var total: i64 = 0
+    for wave in 0..10 {
+        for i in 0..8 {
+            ctx[i].buf = dst
+            ctx[i].len = 16384
+            ctx[i].out = 0
+            th[i] = thread_spawn[WaveCtx](wave_worker, &ctx[i])
+        }
+        for i in 0..8 {
+            let _ = thread_join(&th[i])
+            total += ctx[i].out
+        }
+    }
+    heap_free(src)
+    heap_free(dst)
+    if total != 80 * 64 * 3 { return 2 }
+    return 0
+}
+
+struct RaceLargeCtx {
+    buf: *u8,
+    go: AtomicI64,
+}
+
+fn race_large_writer(c: *RaceLargeCtx) {
+    while ai64_load_relaxed(&c.go) == 0 { sync_pause() }
+    mem_set_bytes(c.buf, 9 as u8, 16384)
+}
+
+fn race_large_reader(c: *RaceLargeCtx) {
+    while ai64_load_relaxed(&c.go) == 0 { sync_pause() }
+    let v = c.buf[8192] as i64
+    if v == -999 { io_print("") }
+}
+
+fn trap_oob_size(sz: i64, idx: i64) -> i64 {
+    let p = heap_alloc_zeroed(sz)
+    if p == null { return 1 }
+    p[dyn_i(idx)] = 1 as u8
+    heap_free(p)
+    return 0
+}
+
+fn trap_uaf_32753() -> i64 {
+    let p = heap_alloc_zeroed(32753)
+    if p == null { return 1 }
+    p[0] = 42 as u8
+    heap_free(p)
+    return p[0] as i64
+}
+
+fn trap_tsan_race_large() -> i64 {
+    let p = heap_alloc_zeroed(16384)
+    if p == null { return 1 }
+    var ctx: RaceLargeCtx
+    ctx.buf = p
+    var t1 = thread_spawn[RaceLargeCtx](race_large_writer, &ctx)
+    var t2 = thread_spawn[RaceLargeCtx](race_large_reader, &ctx)
+    ai64_store_relaxed(&ctx.go, 1)
+    let _ = thread_join(&t1)
+    let _ = thread_join(&t2)
+    heap_free(p)
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 {
+        let cmd = argv[1]
+        if str_equal(cmd, "oob-64")      { return trap_oob_size(64, 64) }
+        if str_equal(cmd, "oob-65")      { return trap_oob_size(65, 65) }
+        if str_equal(cmd, "oob-32752")   { return trap_oob_size(32752, 32752) }
+        if str_equal(cmd, "oob-32753")   { return trap_oob_size(32753, 32753) }
+        if str_equal(cmd, "oob-262145")  { return trap_oob_size(262145, 262145) }
+        if str_equal(cmd, "uaf-32753")   { return trap_uaf_32753() }
+        if str_equal(cmd, "tsan-race-large") { return trap_tsan_race_large() }
+    }
+
+    if test_size_transitions() != 0 { return 1 }
+    if test_cache_thrash() != 0 { return 2 }
+    if test_provenance_exposure_wrap() != 0 { return 3 }
+    if test_multi_alloc_va_churn() != 0 { return 4 }
+    if test_tsan_80_threads_and_large_range() != 0 { return 5 }
+    return 0
+}
