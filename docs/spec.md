@@ -33,7 +33,7 @@ The design pairs unrestricted raw pointers and manual memory management with sta
 | Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked) | `8/8` |
 
 Pointer and conversion rules:
-- `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T` without silently dropping `const` into a typed mutable pointer.
+- `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T`, and `*const void` with `*const T`. Neither drops `const`: passing a `*const T` as `*void` requires an explicit `as *void`.
 - Converting between distinct non-void pointer types, between integers and floats in assignments/calls/returns, between pointers and integers, or dropping `const` requires an explicit `as` cast.
 - `as` binds tighter than `* / % + -` and looser than unary `- ! ~ & *`.
 - Binary arithmetic takes the left operand's type (no C integer promotion). Comparisons between signed and unsigned operands are unsigned.

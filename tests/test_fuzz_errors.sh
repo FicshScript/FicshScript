@@ -93,6 +93,8 @@ check_reject "const_ptr_write_deref" "fn f(p: *const i64) { *p = 1 } fn main() -
 check_reject "const_ptr_write_arith" "fn f(p: *const i64) { (p + 1)[0] = 1 } fn main() -> i64 { return 0 }"
 check_reject "const_ptr_drop_const" "fn f(p: *const i64) -> *i64 { return p } fn main() -> i64 { return 0 }"
 check_reject "let_addr_drop_const" "fn f(p: *i64) { p[0] = 9 } fn main() -> i64 { let x: i64 = 1; f(&x); return x }"
+check_reject "const_ptr_drop_const_via_void" "fn f(p: *const i64) -> *void { return p } fn main() -> i64 { return 0 }"
+check_reject "let_addr_drop_const_via_void" "fn f(p: *void) { let m: *i64 = p; m[0] = 9 } fn main() -> i64 { let x: i64 = 1; f(&x); return x }"
 check_reject "rodata_const_write" "const ARR: [2]i64 = [1, 2]\nfn main() -> i64 { ARR[0] = 9; return 0 }"
 check_reject "missing_import_module" "import no.such.module\nfn main() -> i64 { return 0 }"
 
