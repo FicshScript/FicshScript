@@ -95,6 +95,7 @@ fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
 - Global struct literal initializer quirk: fields inside global `var g: S = S { ... }` only accept scalar `eval_const_expr()` values (not nested arrays/structs), whereas global `[...]` array initializers recurse cleanly.
 - Pointer auto-deref: `p.field` works on `*Struct` (single level only, not `**Struct`). Indexing `p[0]` works on any `*T` (and is often cleaner than `*p`).
 - Function pointer type: `fn(T1, T2) -> Ret` (omit `-> Ret` for `void`; no parameter names in the type). Assign any concrete defined `fn` by name (`let cb: fn(i64, i64) -> i64 = add`). Cannot take a function pointer to an `extern` or generic function directly (wrap it in a small concrete `fn`).
+- Foreign function pointer type: `extern fn(T1, T2) -> Ret`, for functions looked up at run time (`dlsym`, `GetProcAddress`, `glXGetProcAddress`). A plain `fn(...)` pointer to such a function traps in `--memory=strict`. A `fn` converts to `extern fn` implicitly; the reverse needs an explicit `as`.
 
 ## 3. Attributes and Conditional Compilation
 
@@ -115,6 +116,7 @@ Attach directly above a top-level declaration:
 | `@free(i)` | `fn`, `extern fn` | Marks 0-based param `i` (default `0`) freed (static + runtime) |
 | `@consume(i)` | `fn`, `extern fn` | Marks param `i` ownership-consumed (static auditor only; no runtime hook) |
 | `@realloc(i)` | `fn`, `extern fn` | Marks param `i` reallocated + return newly allocated (captures `arg[1]` size) |
+| `@lock_acquire(kind="mutex", arg=0)`, `@lock_release(kind="mutex", arg=0)` | `fn`, `extern fn` | Function locks / unlocks for its caller; required on lock wrappers |
 
 (`@no_bounds_check` is parsed as a no-op; unknown `@foo` attributes are silently skipped.)
 
@@ -247,9 +249,10 @@ Both the static auditor and `--memory=fast` are ON by default:
    The static auditor understands `if p == null { return ... }` and `defer`, so early returns won't leak or warn.
 2. **Ownership-taking helpers need `@consume(idx)`:** Unannotated calls `helper(p)` are treated as non-consuming borrows. If `helper` frees `p` or takes ownership, annotate it with `@consume(0)` (do NOT use `@free(0)` on wrappers that call `heap_free` internally, or `--memory=fast` will double-hook the free).
 3. **Custom low-level allocators need `@alloc` / `@free(0)` / `@realloc(0)`.**
-4. **Never leave heap allocations unfreed at exit.** Under `--memory=fast`, even a clean `return 0` becomes exit code `134` with a leak report if any `heap_alloc` block is still live at process exit.
-5. **Pointer casts on `heap_alloc`:** `let arr = heap_alloc(n * sizeof(i64)) as *i64` -> free with `heap_free(arr as *u8)`.
-6. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
+4. **Lock wrappers need `@lock_acquire(kind="mutex", arg=0)` / `@lock_release(kind="mutex", arg=0)`.** Helpers that allocate into an out-parameter and return success or failure need no annotation.
+5. **Never leave heap allocations unfreed at exit.** Under `--memory=fast`, even a clean `return 0` becomes exit code `134` with a leak report if any `heap_alloc` block is still live at process exit.
+6. **Pointer casts on `heap_alloc`:** `let arr = heap_alloc(n * sizeof(i64)) as *i64` -> free with `heap_free(arr as *u8)`.
+7. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
 
 ## 7. Build, Debug, and Verify Workflow
 

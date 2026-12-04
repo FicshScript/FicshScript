@@ -30,6 +30,7 @@ The design pairs unrestricted raw pointers and manual memory management with sta
 | Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
 | Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 4 type params) | instantiated per concrete type tuple |
 | Function pointers | `fn(T1, T2) -> Ret` (structural type checking) | `8/8` |
+| Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked) | `8/8` |
 
 Pointer and conversion rules:
 - `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T` without silently dropping `const` into a typed mutable pointer.
@@ -62,6 +63,7 @@ Pointer and conversion rules:
 | `@export` | `fn` | Exports symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O) |
 | `@cfg(expr)` | Any top-level decl | Conditional compilation predicate |
 | `@alloc`, `@free(i)`, `@consume(i)`, `@realloc(i)` | `fn`, `extern fn` | Memory auditor / runtime verifier lifecycle annotations (0-based param index `i`, default `0`) |
+| `@lock_acquire(kind="mutex", arg=0)`, `@lock_release(kind="mutex", arg=0)` | `fn`, `extern fn` | The function locks or unlocks for its caller (0-based param index `arg`) |
 
 ### Conditional Compilation (`@cfg` and `comptime if`)
 

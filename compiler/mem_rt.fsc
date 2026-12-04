@@ -43,6 +43,7 @@ var g_rt_fn_enable_mt: i64 = -1
 var g_rt_fn_reg_slab: i64 = -1
 var g_rt_fn_check_redzone: i64 = -1
 var g_rt_fn_mark_init: i64 = -1
+var g_rt_fn_mark_sys: i64 = -1
 var g_rt_fn_copy_init: i64 = -1
 var g_rt_fn_region_alloc: i64 = -1
 var g_rt_fn_region_reset: i64 = -1
@@ -116,6 +117,7 @@ fn mem_rt_init() {
     g_rt_fn_reg_slab = -1
     g_rt_fn_check_redzone = -1
     g_rt_fn_mark_init = -1
+    g_rt_fn_mark_sys = -1
     g_rt_fn_copy_init = -1
     g_rt_fn_region_alloc = -1
     g_rt_fn_region_reset = -1
@@ -2288,6 +2290,11 @@ fn mem_rt_emit_strict_checks(src: *Buf) {
     rt_emit_line(src, "}")
 
     rt_emit_line(src, "@inline(never)")
+    rt_emit_line(src, "fn __ficsh_rt_mark_sys(ptr: *u8, n: i64) {")
+    rt_emit_line(src, "    if n > 0 { __ficsh_rt_mark_init(ptr, n) }")
+    rt_emit_line(src, "}")
+
+    rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_copy_init(dst: *u8, src_p: *u8, len: i64) {")
     rt_emit_line(src, "    if dst == null || src_p == null || len <= 0 { return }")
     rt_emit_line(src, "    let dp = dst as u64; let sp = src_p as u64")
@@ -3141,6 +3148,7 @@ fn mem_rt_resolve_symbols() {
     g_rt_fn_reg_slab      = func_find(fnv1a_cstr("__ficsh_rt_reg_slab"))
     g_rt_fn_check_redzone = func_find(fnv1a_cstr("__ficsh_rt_check_redzone"))
     g_rt_fn_mark_init     = func_find(fnv1a_cstr("__ficsh_rt_mark_init"))
+    g_rt_fn_mark_sys      = func_find(fnv1a_cstr("__ficsh_rt_mark_sys"))
     g_rt_fn_copy_init     = func_find(fnv1a_cstr("__ficsh_rt_copy_init"))
     g_rt_fn_region_alloc  = func_find(fnv1a_cstr("__ficsh_rt_region_alloc"))
     g_rt_fn_region_reset  = func_find(fnv1a_cstr("__ficsh_rt_region_reset"))
@@ -3378,6 +3386,36 @@ fn mem_rt_upgrade_size_ovf(new_start: i64, sz_v: i64, line: i64) {
         pos -= 1
         steps += 1
     }
+}
+
+// Which argument of the raw Linux syscall at `start + i` is a buffer the kernel fills with as many bytes
+// as it returns? -1 when the syscall number is not a known constant or the call writes no such buffer.
+@inline(never)
+fn mem_rt_syscall_out_arg(start: i64, i: i64, argc: i64) -> i64 {
+    if argc < 2 || (g_target_os != OS_LINUX && g_target_os != OS_ANDROID) { return -1 }
+    var nv = g_ir[g_pass_arg_a[0]].a
+    var nr: i64 = -1
+    var k = i - 1
+    while k >= 0 {
+        let d = &g_ir[start + k]
+        if d.dst == nv && d.dst >= 0 {
+            if d.op == IROp.ConstI { nr = d.imm; break }
+            if d.op != IROp.Mov && d.op != IROp.Cast { break }
+            nv = d.a
+        }
+        k -= 1
+    }
+    if nr < 0 { return -1 }
+    if g_target_arch == ARCH_AARCH64 {
+        if nr == 63 || nr == 67 || nr == 207 || nr == 61 { return 2 }   // read, pread64, recvfrom, getdents64
+        if nr == 278 || nr == 17 { return 1 }                           // getrandom, getcwd
+        if nr == 78 { return 3 }                                        // readlinkat
+        return -1
+    }
+    if nr == 0 || nr == 17 || nr == 45 || nr == 217 || nr == 89 { return 2 } // read, pread64, recvfrom, getdents64, readlink
+    if nr == 318 || nr == 79 { return 1 }                                    // getrandom, getcwd
+    if nr == 267 { return 3 }                                                // readlinkat
+    return -1
 }
 
 fn mem_rt_instrument_fn(fi: i64) {
@@ -4399,6 +4437,13 @@ fn mem_rt_instrument_fn(fi: i64) {
                 }
             }
 
+            // A raw `syscall(SYS_read, fd, buf, len)` fills `buf` with as many bytes as it returns
+            var sys_buf_v: i64 = -1
+            if want_memchk && op == IROp.Syscall && g_rt_fn_mark_sys >= 0 {
+                let sys_arg = mem_rt_syscall_out_arg(start, i, pend_cnt)
+                if sys_arg >= 0 && sys_arg < pend_cnt { sys_buf_v = g_ir[g_pass_arg_a[sys_arg]].a }
+            }
+
             // Emit original call args + call (in --memory=fast, deterministically zero unproven raw heap_alloc)
             var pa: i64 = 0
             while pa < pend_cnt {
@@ -4424,7 +4469,9 @@ fn mem_rt_instrument_fn(fi: i64) {
                 }
             }
 
-            let orig = ir_emit(op, inst.dst, inst.a, inst.b, call_imm, inst.tid)
+            var orig_dst = inst.dst
+            if sys_buf_v >= 0 && orig_dst < 0 { orig_dst = vc; vc += 1; mem_rt_ensure_vreg_cap(vc + 64) }
+            let orig = ir_emit(op, orig_dst, inst.a, inst.b, call_imm, inst.tid)
             g_ir[orig].aux = inst.aux
             g_ir[orig].sret = inst.sret
             g_ir[orig].line = inst.line
@@ -4647,6 +4694,13 @@ fn mem_rt_instrument_fn(fi: i64) {
                 ir_emit(IROp.Arg, -1, c1, -1, 1, TID_I64)
                 let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_acq, TID_VOID)
                 g_ir[ha].aux = 2
+            }
+
+            if sys_buf_v >= 0 {
+                ir_emit(IROp.Arg, -1, sys_buf_v, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, orig_dst, -1, 1, TID_I64)
+                let sm = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_mark_sys, TID_VOID)
+                g_ir[sm].aux = 2
             }
 
             // Post-call opaque/cstr FFI buffer init marking + 0xFE trailing redzone verification in strict/provenance/full

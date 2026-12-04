@@ -292,7 +292,7 @@ echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
 
 echo ""
-echo "[12/13] Running 14-blindspot adversarial memory-safety suite (221 cases, 4 oracles)..."
+echo "[12/13] Running 14-blindspot adversarial memory-safety suite (235 cases, 4 oracles)..."
 ./tests/mem_adversary/run_adversary.sh
 
 echo ""

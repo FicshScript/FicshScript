@@ -145,7 +145,7 @@ Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) ru
 | Baseline ISA audit (no post-SSE3; no ARM64 LSE/`x18`/A53 errata) | `run_all.sh`, `test_cross_targets.sh` | Verified | Verified (`ficshc.exe`) | Verified (`llvm-objdump`) |
 | Core, ABI, generics, optimizer, auto-vec, stdlib | `test_core`, `test_abi_*`, `test_ir_opts`, `test_autovec`, `test_std_*` | Verified (all 4 mem modes) | Verified (9 `.exe` suites) | Verified (`test_autovec`, `test_std`) |
 | Static auditor & runtime memory traps | `test_mem_audit.sh` (48), `test_mem_rt.sh` (22), `trap_*.exe` | Verified (70/70) | Verified (4/4) | - |
-| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (221/221) | Shared compiler/IR | Shared compiler/IR |
+| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (235/235) | Shared compiler/IR | Shared compiler/IR |
 | S1-S6 torture, 16T fault injection, differential fuzzer, opt adversary, strict dogfood, overhead gates | `tests/mem_stress/run_stress.sh` | Verified (S1-S6) | Shared compiler/IR | Shared compiler/IR |
 | Atomic widths, MP and `seq_cst` Store-Buffering litmus | `test_mt_litmus.fsc` | Verified (32/32) | Verified (`fast` & `off`) | Verified |
 | 8-thread sync and allocator stress | `test_mt_stress.fsc` | Verified (all 6 modes) | Verified (all 4 modes) | Verified |

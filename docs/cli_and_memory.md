@@ -81,6 +81,40 @@ Parameter indices in `@free(i)`, `@consume(i)`, and `@realloc(i)` are 0-based (o
 
 Note: the runtime verifier captures `arg[0]` as the allocation size for `@alloc` and `arg[1]` for `@realloc` when that argument is an integer.
 
+### Helpers That Can Fail
+
+A function that allocates into a caller's struct field or `out: **T` parameter and reports success through its return value needs no annotation. The auditor works out which results mean success (`true`, non-null, or an error code of `0`), so the caller only has to free on that path:
+
+```ficsh
+var img: Img
+if !img_load(path, &img) { return 1 }   // nothing to free here
+defer img_free(&img)
+```
+
+The same applies to threads: after `if !thread_valid(t)`, the thread never started, so freeing its context there is fine.
+
+### Lock and Unlock Wrappers
+
+A function that locks or unlocks on behalf of its caller must say so, because the auditor otherwise reports it as a forgotten unlock (or an unlock of something not held):
+
+```ficsh
+@lock_acquire(kind="mutex", arg=0)
+fn audio_lock(a: *Audio) { mutex_lock(&a.mtx) }
+
+@lock_release(kind="mutex", arg=0)
+fn audio_unlock(a: *Audio) { mutex_unlock(&a.mtx) }
+```
+
+`kind` is `"mutex"`, `"spinlock"`, `"rwlock_rd"`, or `"rwlock_wr"`, and `arg` is the 0-based parameter that holds the lock. Callers are then checked for a missing unlock as usual.
+
+### Functions Looked Up at Run Time
+
+`--memory=strict` checks that an indirect call reaches a FicshScript function with the right signature. Functions from `dlsym`, `GetProcAddress`, or `glXGetProcAddress` are not FicshScript functions, so give them the type `extern fn(...)`. Calls through it are still null-checked:
+
+```ficsh
+let gl_clear = glXGetProcAddress("glClear") as extern fn(u32)
+```
+
 ## 3. Runtime Memory Verification (`--memory=*`)
 
 Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`, `-Oz`). When a trap fires, the runtime writes a diagnostic to stderr and exits with code `134`. Under `--memory=fast`, leaked heap allocations reported at process exit also change a `0` exit code to `134`.
