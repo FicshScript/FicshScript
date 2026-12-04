@@ -14,7 +14,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 PREV_VER="$(tr -d ' \t\r\n' < PREV_RELEASE)"
-EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]"."v["FICSHC_VER_MAJOR"]"."v["FICSHC_VER_MINOR"]"."v["FICSHC_VER_PATCH"]}' compiler/common.fs)"
+EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]"."v["FICSHC_VER_MAJOR"]"."v["FICSHC_VER_MINOR"]"."v["FICSHC_VER_PATCH"]}' compiler/common.fsc)"
 
 echo "FicshScript ${EXPECT_VER} regression suite"
 
@@ -36,13 +36,13 @@ else
     ./build.sh --fetch
 fi
 ./build/ficshc --version 2>&1 | grep -q "ficshc ${EXPECT_VER} "
-./build/ficshc -O2 -o build/test_core tests/test_core.fs
+./build/ficshc -O2 -o build/test_core tests/test_core.fsc
 ./build/test_core
-./build/ficshc -O2 -o build/test_full_lang tests/test_full_lang.fs
+./build/ficshc -O2 -o build/test_full_lang tests/test_full_lang.fsc
 ./build/test_full_lang
-./build/ficshc -O2 -I . -o build/test_std tests/test_std.fs
+./build/ficshc -O2 -I . -o build/test_std tests/test_std.fsc
 ./build/test_std
-./build/ficshc -O2 -o build/test_dyn_elf tests/test_dyn_elf.fs
+./build/ficshc -O2 -o build/test_dyn_elf tests/test_dyn_elf.fsc
 ./build/test_dyn_elf
 rm -f build/test_core build/test_full_lang build/test_std build/test_dyn_elf
 echo "  ok: ficshc ${EXPECT_VER} compiled from v${PREV_VER} and passed smoke tests"
@@ -51,7 +51,7 @@ echo ""
 echo "[2/13] Checking SHA-256 self-hosting fixpoint (--memory=fast and --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
-COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fsc compiler/host_linux.fsc compiler/host_cpu_x64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
 ./build/ficshc -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s2
 ./build/ficshc_off_s2 -O2 --memory=off $COMP_SRCS -o build/ficshc_off_s3
 sha256sum build/ficshc_off_s2 build/ficshc_off_s3
@@ -65,7 +65,7 @@ if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction detected in build/ficshc"
     exit 1
 fi
-./build/ficshc -O2 --cpu=baseline tests/test_full_lang.fs -o build/test_full_lang_base
+./build/ficshc -O2 --cpu=baseline tests/test_full_lang.fsc -o build/test_full_lang_base
 if objdump -d build/test_full_lang_base | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction detected in baseline test_full_lang"
     exit 1
@@ -74,47 +74,47 @@ echo "  ok: no post-SSE3 instructions in baseline binaries"
 
 echo ""
 echo "[4/13] Running ABI, generics, CPU profile, IR optimizer, and auto-vectorization tests..."
-./build/ficshc -O2 tests/test_abi_generics.fs -o build/test_abi_generics
+./build/ficshc -O2 tests/test_abi_generics.fsc -o build/test_abi_generics
 ./build/test_abi_generics
 rm -rf build/mod_iso_test && mkdir -p build/mod_iso_test/a build/mod_iso_test/b
-printf 'const VAL = 10\nenum Tag { Kind = 100 }\nstruct Node { x: i64 }\nfn make() -> Node { return Node { x: VAL + Tag.Kind } }\n' > build/mod_iso_test/a/util.fs
-printf 'const VAL = 20\nenum Tag { Kind = 200 }\nstruct Node { x: i64, y: i64 }\nfn make() -> Node { return Node { x: VAL, y: Tag.Kind } }\n' > build/mod_iso_test/b/util.fs
-printf 'import a.util as au\nimport b.util as bu\nfn main() -> i64 {\n    let na: au.Node = au.make()\n    let nb: bu.Node = bu.make()\n    let la = au.Node { x: au.VAL + au.Tag.Kind }\n    let lb = bu.Node { x: bu.VAL, y: bu.Tag.Kind }\n    if sizeof(au.Node) != 8 || sizeof(bu.Node) != 16 { return 1 }\n    if na.x != 110 || la.x != 110 || nb.x != 20 || nb.y != 200 || lb.x != 20 || lb.y != 200 { return 2 }\n    return 0\n}\n' > build/mod_iso_test/main.fs
-./build/ficshc -O2 -I build/mod_iso_test build/mod_iso_test/main.fs -o build/mod_iso_test/app
+printf 'const VAL = 10\nenum Tag { Kind = 100 }\nstruct Node { x: i64 }\nfn make() -> Node { return Node { x: VAL + Tag.Kind } }\n' > build/mod_iso_test/a/util.fsc
+printf 'const VAL = 20\nenum Tag { Kind = 200 }\nstruct Node { x: i64, y: i64 }\nfn make() -> Node { return Node { x: VAL, y: Tag.Kind } }\n' > build/mod_iso_test/b/util.fsc
+printf 'import a.util as au\nimport b.util as bu\nfn main() -> i64 {\n    let na: au.Node = au.make()\n    let nb: bu.Node = bu.make()\n    let la = au.Node { x: au.VAL + au.Tag.Kind }\n    let lb = bu.Node { x: bu.VAL, y: bu.Tag.Kind }\n    if sizeof(au.Node) != 8 || sizeof(bu.Node) != 16 { return 1 }\n    if na.x != 110 || la.x != 110 || nb.x != 20 || nb.y != 200 || lb.x != 20 || lb.y != 200 { return 2 }\n    return 0\n}\n' > build/mod_iso_test/main.fsc
+./build/ficshc -O2 -I build/mod_iso_test build/mod_iso_test/main.fsc -o build/mod_iso_test/app
 ./build/mod_iso_test/app
 rm -rf build/mod_iso_test
-echo "  ok: same-basename multi-module isolation (a/util.fs vs b/util.fs)"
-./build/ficshc -O2 --cpu=x86-64-v3 tests/test_avx2.fs -o build/test_avx2_v3
+echo "  ok: same-basename multi-module isolation (a/util.fsc vs b/util.fsc)"
+./build/ficshc -O2 --cpu=x86-64-v3 tests/test_avx2.fsc -o build/test_avx2_v3
 if grep -q "avx2" /proc/cpuinfo 2>/dev/null && grep -q "fma" /proc/cpuinfo 2>/dev/null; then
     ./build/test_avx2_v3
-    ./build/ficshc -O2 --cpu=native tests/test_avx2.fs -o build/test_avx2_native
+    ./build/ficshc -O2 --cpu=native tests/test_avx2.fsc -o build/test_avx2_native
     ./build/test_avx2_native
 else
     echo "  (host CPU lacks AVX2/FMA; compiled v3 binary and skipping runtime execution)"
 fi
-if ./build/ficshc -O2 --cpu=baseline tests/test_avx2.fs -o build/tmp_reject >/dev/null 2>&1; then
+if ./build/ficshc -O2 --cpu=baseline tests/test_avx2.fsc -o build/tmp_reject >/dev/null 2>&1; then
     echo "FAIL: baseline accepted AVX2"
     exit 1
 fi
-if ./build/ficshc -O2 --cpu=x86-64-v2 tests/test_avx2.fs -o build/tmp_reject >/dev/null 2>&1; then
+if ./build/ficshc -O2 --cpu=x86-64-v2 tests/test_avx2.fsc -o build/tmp_reject >/dev/null 2>&1; then
     echo "FAIL: x86-64-v2 accepted AVX2"
     exit 1
 fi
 echo "  ok: baseline and v2 reject AVX2; v3 and native pass"
 for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
-    ./build/ficshc $ol --memory=fast tests/test_ir_opts.fs -o build/test_ir_opts_$ol
+    ./build/ficshc $ol --memory=fast tests/test_ir_opts.fsc -o build/test_ir_opts_$ol
     ./build/test_ir_opts_$ol >/dev/null
 done
 echo "  ok: constant division, unrolling, and 0-trip tests passed across -O0..-Oz"
 for cpu in baseline x86-64-v2 x86-64-v3 native; do
-    ./build/ficshc -O2 --cpu=$cpu tests/test_autovec.fs -o build/test_autovec_$cpu
+    ./build/ficshc -O2 --cpu=$cpu tests/test_autovec.fsc -o build/test_autovec_$cpu
     if [ "$cpu" = "baseline" ] || [ "$cpu" = "native" ] || \
        ([ "$cpu" = "x86-64-v2" ] && grep -q "sse4_2" /proc/cpuinfo 2>/dev/null) || \
        ([ "$cpu" = "x86-64-v3" ] && grep -q "avx2" /proc/cpuinfo 2>/dev/null); then
         ./build/test_autovec_$cpu >/dev/null
     fi
 done
-./build/ficshc -O3 --cpu=native --fast-math tests/test_autovec.fs -o build/test_autovec_fm
+./build/ficshc -O3 --cpu=native --fast-math tests/test_autovec.fsc -o build/test_autovec_fm
 ./build/test_autovec_fm >/dev/null
 if objdump -d build/test_autovec_baseline | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction leaked into baseline auto-vectorized binary"
@@ -122,6 +122,7 @@ if objdump -d build/test_autovec_baseline | grep -E "[[:space:]]($FORBIDDEN)[[:s
 fi
 echo "  ok: auto-vectorization and runtime alias guard passed across all CPU profiles"
 ./tests/test_limits_and_fixes.sh
+./tests/test_source_ext.sh
 
 echo ""
 echo "[5/13] Checking ELF64 debug symbol table (objdump -t)..."
@@ -142,7 +143,7 @@ for mode in strict provenance full; do
         # One binary per configuration: right after a many-threaded run exits, the kernel can still hold its
         # executable write-locked for a moment, so recompiling to the same path can fail with ETXTBSY.
         SSR_BIN=build/test_strict_stack_registry_${mode}${opt}
-        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_stack_registry.fs -o $SSR_BIN
+        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_stack_registry.fsc -o $SSR_BIN
         ./$SSR_BIN
         set +e
         SSR_OUT=$(./$SSR_BIN cross-thread-overflow 2>&1)
@@ -166,7 +167,7 @@ echo "  ok: strict stack-object registry (bucket straddles, capacity, shared buc
 for mode in strict provenance full; do
     for opt in -O0 -O2; do
         SAD_BIN=build/test_strict_arena_destroy_${mode}${opt}
-        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_arena_destroy.fs -o $SAD_BIN
+        ./build/ficshc $opt --memory=$mode --mem-warnings-as-errors tests/test_strict_arena_destroy.fsc -o $SAD_BIN
         set +e
         SAD_OUT=$(./$SAD_BIN 2>&1)
         SAD_RC=$?
@@ -190,24 +191,24 @@ echo "  ok: destroyed arena ranges reusable by untracked mappings, still trapped
 echo ""
 echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do
-    ./build/ficshc -O2 --memory=$mode tests/test_std_full.fs -o build/test_std_full_$mode
+    ./build/ficshc -O2 --memory=$mode tests/test_std_full.fsc -o build/test_std_full_$mode
     ./build/test_std_full_$mode
-    ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_std_f64_print.fs -o build/test_std_f64_print_$mode
+    ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_std_f64_print.fsc -o build/test_std_f64_print_$mode
     ./build/test_std_f64_print_$mode | cmp - tests/test_std_f64_print.expected
 done
 echo "  ok: io_print_f64 golden output (nan/inf/>= 2^63) matches in all 4 memory modes"
 if command -v wine >/dev/null 2>&1; then
-    ./build/ficshc -O2 --target=x86_64-windows tests/test_std_f64_print.fs -o build/test_std_f64_print.exe
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_std_f64_print.fsc -o build/test_std_f64_print.exe
     WINEDEBUG=-all wine build/test_std_f64_print.exe | cmp - tests/test_std_f64_print.expected
-    ./build/ficshc -O2 --target=x86_64-windows tests/test_abi_win64.fs -o build/test_abi_win64.exe
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_abi_win64.fsc -o build/test_abi_win64.exe
     WINEDEBUG=-all wine build/test_abi_win64.exe
     for mode in fast strict provenance off; do
-        ./build/ficshc -O2 --target=x86_64-windows --memory=$mode tests/test_std_win64.fs -o build/test_std_win64_$mode.exe
+        ./build/ficshc -O2 --target=x86_64-windows --memory=$mode tests/test_std_win64.fsc -o build/test_std_win64_$mode.exe
         WINEDEBUG=-all wine build/test_std_win64_$mode.exe
     done
-    ./build/ficshc -O3 --target=x86_64-windows tests/test_std_win64.fs -o build/test_std_win64_o3.exe
+    ./build/ficshc -O3 --target=x86_64-windows tests/test_std_win64.fsc -o build/test_std_win64_o3.exe
     WINEDEBUG=-all wine build/test_std_win64_o3.exe
-    ./build/ficshc -Oz --target=x86_64-windows tests/test_std_win64.fs -o build/test_std_win64_oz.exe
+    ./build/ficshc -Oz --target=x86_64-windows tests/test_std_win64.fsc -o build/test_std_win64_oz.exe
     WINEDEBUG=-all wine build/test_std_win64_oz.exe
     rm -f ficsh_win64_open_test.tmp
     echo "  ok: Win64 PE32+ executables verified under Wine (-O2/-O3/-Oz, all 4 memory modes)"
@@ -224,17 +225,17 @@ for bad_code in \
     'fn main() -> i64 { var x: i64 = 0; var e: i64 = 0; atomic_cas_ord(&x, &e, 1, 2, 1); return 0 }' \
     'fn main() -> i64 { atomic_fence_ord(0); return 0 }'
 do
-    printf '%s\n' "$bad_code" > build/tmp_bad_ord.fs
-    if ./build/ficshc build/tmp_bad_ord.fs -o build/tmp_bad_ord >/dev/null 2>&1; then
+    printf '%s\n' "$bad_code" > build/tmp_bad_ord.fsc
+    if ./build/ficshc build/tmp_bad_ord.fsc -o build/tmp_bad_ord >/dev/null 2>&1; then
         echo "FAIL: invalid atomic ordering accepted: $bad_code"
         exit 1
     fi
 done
-rm -f build/tmp_bad_ord.fs build/tmp_bad_ord
+rm -f build/tmp_bad_ord.fsc build/tmp_bad_ord
 echo "  ok: invalid atomic memory orderings rejected at compile time"
 
 # 9b. Verify --single-threaded compiles out locks in allocator and verifier
-./build/ficshc -O2 --single-threaded --memory=fast tests/test_std_full.fs -o build/test_st_audit
+./build/ficshc -O2 --single-threaded --memory=fast tests/test_std_full.fsc -o build/test_st_audit
 for fn_name in heap_alloc heap_free __ficsh_rt_on_alloc; do
     if objdump -d build/test_st_audit | awk "/<$fn_name>:/,/^$/" | grep -qE "lock |xchg |pause"; then
         echo "FAIL: lock/atomic instruction leaked into --single-threaded $fn_name"
@@ -244,7 +245,7 @@ done
 echo "  ok: --single-threaded omits allocator and verifier locks"
 
 # 9c. Atomic & memory-ordering litmus suite
-./build/ficshc -O2 --cpu=baseline tests/test_mt_litmus.fs -o build/test_mt_litmus
+./build/ficshc -O2 --cpu=baseline tests/test_mt_litmus.fsc -o build/test_mt_litmus
 if objdump -d build/test_mt_litmus | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction leaked into test_mt_litmus"
     exit 1
@@ -253,7 +254,7 @@ fi
 
 # 9d. High-contention multithreading and concurrent allocator stress suite (all 6 memory modes)
 for mode in fast strict provenance tsan full off; do
-    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_stress.fs -o build/test_mt_stress_$mode
+    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_stress.fsc -o build/test_mt_stress_$mode
     ./build/test_mt_stress_$mode
 done
 if objdump -d build/test_mt_stress_fast | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
@@ -263,21 +264,21 @@ fi
 
 # 9e. Randomized allocator, cross-thread frees, and 1.5s soak across all 4 memory modes
 for mode in fast strict provenance off; do
-    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_hardening.fs -o build/test_mt_hardening_$mode
+    ./build/ficshc -O2 --cpu=baseline --memory=$mode tests/test_mt_hardening.fsc -o build/test_mt_hardening_$mode
     ./build/test_mt_hardening_$mode
 done
 
 # 9f. Win64 multithreading verification under Wine
 if command -v wine >/dev/null 2>&1; then
-    ./build/ficshc -O2 --target=x86_64-windows tests/test_mt_litmus.fs -o build/test_mt_litmus.exe
+    ./build/ficshc -O2 --target=x86_64-windows tests/test_mt_litmus.fsc -o build/test_mt_litmus.exe
     WINEDEBUG=-all wine build/test_mt_litmus.exe
-    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_stress.fs -o build/test_mt_stress_fast.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_stress.fsc -o build/test_mt_stress_fast.exe
     WINEDEBUG=-all wine build/test_mt_stress_fast.exe
-    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_stress.fs -o build/test_mt_stress_strict.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_stress.fsc -o build/test_mt_stress_strict.exe
     WINEDEBUG=-all wine build/test_mt_stress_strict.exe
-    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_hardening.fs -o build/test_mt_hardening_fast.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_hardening.fsc -o build/test_mt_hardening_fast.exe
     WINEDEBUG=-all wine build/test_mt_hardening_fast.exe
-    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_hardening.fs -o build/test_mt_hardening_strict.exe
+    ./build/ficshc -O2 --target=x86_64-windows --memory=strict tests/test_mt_hardening.fsc -o build/test_mt_hardening_strict.exe
     WINEDEBUG=-all wine build/test_mt_hardening_strict.exe
     echo "  ok: Win64 MT litmus, stress, and hardening suites passed under Wine"
 fi

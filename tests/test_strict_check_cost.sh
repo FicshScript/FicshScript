@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# --memory=strict runtime check cost and check-elision regression suite (see tests/test_strict_check_cost.fs).
+# --memory=strict runtime check cost and check-elision regression suite (see tests/test_strict_check_cost.fsc).
 #   1. strict / provenance / full at -O0 and -O2: the exact-fit workload must not trap, and each of the
 #      off-by-one, use-after-free and allocation-churn cases must still trap.
 #   2. Timing guard: the full workload in strict -O2 must finish inside a generous timeout. It takes well
@@ -16,7 +16,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="$ROOT/build/ficshc"
-SRC="$ROOT/tests/test_strict_check_cost.fs"
+SRC="$ROOT/tests/test_strict_check_cost.fsc"
 TMP="$ROOT/build/cc_tmp"
 mkdir -p "$TMP"
 PASS=0

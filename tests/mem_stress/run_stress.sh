@@ -39,14 +39,14 @@ echo "================================================================"
 # ------------------------------------------------------------------
 # S1: Synthetic Compiler Complexity Monsters (< 2.5s compile, < 512MB RSS)
 # ------------------------------------------------------------------
-echo "[S1] Building & running gen_compiler_torture.fs..."
-"$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$SDIR/gen_compiler_torture.fs" -o "$WORK/gen_s1"
+echo "[S1] Building & running gen_compiler_torture.fsc..."
+"$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$SDIR/gen_compiler_torture.fsc" -o "$WORK/gen_s1"
 mkdir -p "$WORK/s1"
 "$WORK/gen_s1" "$WORK/s1"
 
 run_s1_check() {
     local src="$1" expect="$2" cat="$3"
-    local base="$(basename "$src" .fs)"
+    local base="$(basename "$src" .fsc)"
     local t0 t1 dt_ms out rc=0
     t0=$(date +%s%3N)
     set +e
@@ -81,18 +81,18 @@ run_s1_check() {
     printf "  [S1] %-28s %4dms  OK (%s)\n" "$base" "$dt_ms" "$expect"
 }
 
-run_s1_check "$WORK/s1/t1_clean.fs"               clean ""
-run_s1_check "$WORK/s1/t1_bug_leak147.fs"         bug   mem_leak
-run_s1_check "$WORK/s1/t2_clean.fs"               clean ""
-run_s1_check "$WORK/s1/t2_bug_uaf.fs"             bug   mem_uaf
-run_s1_check "$WORK/s1/t3_clean.fs"               clean ""
-run_s1_check "$WORK/s1/t3_bug_leak999.fs"         bug   mem_leak
-run_s1_check "$WORK/s1/t3_bug_scc_dfree.fs"       bug   mem_double_free
-run_s1_check "$WORK/s1/t4_clean.fs"               clean ""
-run_s1_check "$WORK/s1/t4_bug_arm437_leak.fs"     bug   mem_leak
-run_s1_check "$WORK/s1/t4_bug_arm499_interior.fs" bug   mem_interior_free
-run_s1_check "$WORK/s1/t5_clean.fs"               clean ""
-run_s1_check "$WORK/s1/t5_bug_f31_uaf.fs"         bug   mem_uaf
+run_s1_check "$WORK/s1/t1_clean.fsc"               clean ""
+run_s1_check "$WORK/s1/t1_bug_leak147.fsc"         bug   mem_leak
+run_s1_check "$WORK/s1/t2_clean.fsc"               clean ""
+run_s1_check "$WORK/s1/t2_bug_uaf.fsc"             bug   mem_uaf
+run_s1_check "$WORK/s1/t3_clean.fsc"               clean ""
+run_s1_check "$WORK/s1/t3_bug_leak999.fsc"         bug   mem_leak
+run_s1_check "$WORK/s1/t3_bug_scc_dfree.fsc"       bug   mem_double_free
+run_s1_check "$WORK/s1/t4_clean.fsc"               clean ""
+run_s1_check "$WORK/s1/t4_bug_arm437_leak.fsc"     bug   mem_leak
+run_s1_check "$WORK/s1/t4_bug_arm499_interior.fsc" bug   mem_interior_free
+run_s1_check "$WORK/s1/t5_clean.fsc"               clean ""
+run_s1_check "$WORK/s1/t5_bug_f31_uaf.fsc"         bug   mem_uaf
 
 # ------------------------------------------------------------------
 # S2: 16-Thread Concurrent Soak + Needle-in-a-Haystack Fault Injection (0..14)
@@ -101,7 +101,7 @@ S2_ITERS=2000
 if [ "$DEEP" -eq 1 ]; then S2_ITERS=50000; fi
 echo "[S2] 16-thread soak & fault injection (iters/thread=$S2_ITERS, inject=0..14)..."
 for m in fast strict provenance tsan full; do
-    "$FICSHC" -I "$ROOT" -O2 "--memory=$m" --no-mem-audit "$SDIR/stress_mt_fault_inject.fs" -o "$WORK/s2_$m"
+    "$FICSHC" -I "$ROOT" -O2 "--memory=$m" --no-mem-audit "$SDIR/stress_mt_fault_inject.fsc" -o "$WORK/s2_$m"
 done
 
 # Clean soak (--inject=0) across all 5 checking modes
@@ -138,12 +138,12 @@ echo "  [S2] PASS: all 14/14 needle-in-a-haystack concurrent fault injections tr
 S3_SEEDS=6
 if [ "$DEEP" -eq 1 ]; then S3_SEEDS=25; fi
 echo "[S3] Building & running self-hosted differential + 14-mutator fuzzer (seeds=1..$S3_SEEDS)..."
-"$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$SDIR/fuzz_mem_differential.fs" -o "$WORK/fuzz_s3"
+"$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$SDIR/fuzz_mem_differential.fsc" -o "$WORK/fuzz_s3"
 mkdir -p "$WORK/s3"
 
 # Differential oracle: clean seeds must compile with --mem-warnings-as-errors & match stdout across all 6 modes
 for seed in $(seq 1 "$S3_SEEDS"); do
-    src="$WORK/s3/clean_${seed}.fs"
+    src="$WORK/s3/clean_${seed}.fsc"
     "$WORK/fuzz_s3" "$seed" 0 "$src"
     ref_out=""
     for m in off fast strict provenance tsan full; do
@@ -165,7 +165,7 @@ if [ "$DEEP" -eq 1 ]; then MUT_SEEDS=8; fi
 MUT_TOTAL=0
 for seed in $(seq 1 "$MUT_SEEDS"); do
     for mut in $(seq 1 14); do
-        src="$WORK/s3/mut_${seed}_${mut}.fs"
+        src="$WORK/s3/mut_${seed}_${mut}.fsc"
         "$WORK/fuzz_s3" "$seed" "$mut" "$src"
         MUT_TOTAL=$((MUT_TOTAL + 1))
         # Check static oracle first; also verify runtime oracle under --no-mem-audit
@@ -204,7 +204,7 @@ echo "  [S3] Mutation oracle: $MUT_TOTAL/$MUT_TOTAL active bug mutations caught 
 echo "[S4] Optimizer-adversary trap preservation across -O0 -O1 -O2 -O3 -Os -Oz..."
 OPT_LEVELS="-O0 -O1 -O2 -O3 -Os -Oz"
 for opt in $OPT_LEVELS; do
-    "$FICSHC" -I "$ROOT" "$opt" --memory=strict --no-mem-audit "$SDIR/stress_opt_adversary.fs" -o "$WORK/s4_${opt}"
+    "$FICSHC" -I "$ROOT" "$opt" --memory=strict --no-mem-audit "$SDIR/stress_opt_adversary.fsc" -o "$WORK/s4_${opt}"
     # Clean control must print 14304 and exit 0
     c_out=$("$WORK/s4_${opt}" 0)
     if [ "$c_out" != "14304" ]; then
@@ -224,7 +224,7 @@ for opt in $OPT_LEVELS; do
     done
 done
 # Also test --cpu=native -O3 (AVX2 autovec / BMI path if host supports it)
-"$FICSHC" -I "$ROOT" -O3 --cpu=native --memory=strict --no-mem-audit "$SDIR/stress_opt_adversary.fs" -o "$WORK/s4_native"
+"$FICSHC" -I "$ROOT" -O3 --cpu=native --memory=strict --no-mem-audit "$SDIR/stress_opt_adversary.fsc" -o "$WORK/s4_native"
 for cid in 1 2 3 4 5 6 7 8 9; do
     set +e
     timeout 10 "$WORK/s4_native" "$cid" >/dev/null 2>&1

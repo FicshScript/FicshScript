@@ -1,6 +1,6 @@
 # FicshScript Guide for AI Coding Agents (`ficshc` 26.1.2.2)
 
-This is a self-contained reference for AI coding agents writing FicshScript (`.fs`) programs. Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.1.2.2 compiler and `std/` sources.
+This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.1.2.2 compiler and `std/` sources.
 
 ## 1. Hard Rules: Do Not Hallucinate
 
@@ -19,7 +19,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms.
 - **No `for x in collection`.** `for` ONLY supports `for i in lo..hi { ... }` (`i` is `i64`, half-open signed `<`, step `+1`, `hi` evaluated once).
 - **No mutating `let` bindings or dropping `const`.** `let` is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
-- **No `@cfg` on `import`.** Import scanning runs before `@cfg` evaluation, so `@cfg(os == "windows") import win_mod` still tries to open `win_mod.fs` on Linux. Put `@cfg` on declarations inside the imported file instead.
+- **No `@cfg` on `import`.** Import scanning runs before `@cfg` evaluation, so `@cfg(os == "windows") import win_mod` still tries to open `win_mod.fsc` on Linux. Put `@cfg` on declarations inside the imported file instead.
 - **No local `const`.** `const` is top-level only; use `let` inside functions.
 
 ## 2. Syntax, Precedence, and Quirks
@@ -255,27 +255,27 @@ Both the static auditor and `--memory=fast` are ON by default:
 
 ```bash
 # Fast iterate (no optimizer passes, keeps static audit + --memory=fast)
-ficshc -O0 app.fs -o app && ./app
+ficshc -O0 app.fsc -o app && ./app
 
 # Standard build (-O2 --cpu=baseline --memory=fast)
-ficshc app.fs -o app && ./app
+ficshc app.fsc -o app && ./app
 
 # Hunt heap UAF, buffer overflows, or pointer-arithmetic escapes
-ficshc -O2 --memory=strict app.fs -o app && ./app
-ficshc -O2 --memory=provenance app.fs -o app && ./app
+ficshc -O2 --memory=strict app.fsc -o app && ./app
+ficshc -O2 --memory=provenance app.fsc -o app && ./app
 
 # Strict CI mode (promote branch-ambiguous memory warnings to errors)
-ficshc -O2 --mem-warnings-as-errors app.fs -o app
+ficshc -O2 --mem-warnings-as-errors app.fsc -o app
 
 # Cross-compile targets
-ficshc --target=x86_64-windows -O2 app.fs -o app.exe
-ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fs -o app_mac
-ficshc --target=aarch64-linux -O2 app.fs -o app_arm64
-ficshc --target=aarch64-android --shared --soname libjni.so -O2 lib.fs -o libjni.so
+ficshc --target=x86_64-windows -O2 app.fsc -o app.exe
+ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac
+ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64
+ficshc --target=aarch64-android --shared --soname libjni.so -O2 lib.fsc -o libjni.so
 
 # Inspect optimizer decisions or IR when tuning
-ficshc -O2 --opt-report --time-passes app.fs -o app
-ficshc -O2 --dump-ir=post app.fs -o app 2>ir.txt
+ficshc -O2 --opt-report --time-passes app.fsc -o app
+ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 
 Exit codes:

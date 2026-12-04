@@ -38,13 +38,15 @@ Download an archive for your platform from [Releases](https://github.com/FicshSc
 
 ```bash
 # Linux / macOS
-./ficshc hello.fs -o hello
+./ficshc hello.fsc -o hello
 ./hello
 
 # Windows (PowerShell / cmd)
-.\ficshc.exe hello.fs -o hello.exe
+.\ficshc.exe hello.fsc -o hello.exe
 .\hello.exe
 ```
+
+FicshScript source files use the `.fsc` extension. The older `.fs` extension, which clashes with F#, is still accepted on the command line and in imports, but `ficshc` warns once per build when a source file uses it.
 
 ### Building from source
 
@@ -65,13 +67,13 @@ Compile native binaries or cross-compile from any host:
 
 ```bash
 # Default build (-O2 --cpu=baseline --memory=fast)
-./build/ficshc app.fs -o app
+./build/ficshc app.fsc -o app
 
 # Cross-compile for Windows, Apple Silicon macOS, Linux ARM64, or Android JNI
-./build/ficshc --target=x86_64-windows -O2 app.fs -o app.exe
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fs -o app_mac
-./build/ficshc --target=aarch64-linux -O2 app.fs -o app_arm64
-./build/ficshc --target=aarch64-android --shared -O2 lib.fs -o libmy_jni.so
+./build/ficshc --target=x86_64-windows -O2 app.fsc -o app.exe
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac
+./build/ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64
+./build/ficshc --target=aarch64-android --shared -O2 lib.fsc -o libmy_jni.so
 ```
 
 To rebuild the compiler all the way from the original 252-byte hex0 seed without any prebuilt binary, start from tag [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) (the final from-scratch hex-bootstrapped release) and build forward:
@@ -111,7 +113,7 @@ Language and toolchain highlights:
 compiler/     Self-hosted ficshc sources (frontend, IR/optimizer, x86-64 & AArch64 backends, ELF/PE/Mach-O emitters)
 std/          Standard library modules (os, io, fmt, mem, collections, math, sync, net, testing)
 tests/        Regression suite (run_all.sh), memory/fuzz/cross-target tests, Win64 and macOS CI bundle builders
-benchmarks/   Benchmarks against GCC/Clang/V (run_benchmarks.sh), PMU profiler (fsprof.fs), MT scaling (run_mt_benchmarks.sh)
+benchmarks/   Benchmarks against GCC/Clang/V (run_benchmarks.sh), PMU profiler (fsprof.fsc), MT scaling (run_mt_benchmarks.sh)
 scripts/      Multi-platform release packager (package_release.sh)
 docs/         Guides, formal specs, and AI agent coding reference
 assets/       Project logo (SVG, PNGs, favicon)
@@ -158,7 +160,7 @@ Copyright (c) 2026 Gavin
 The FicshScript compiler, standard library, and toolchain are licensed under the **FicshScript Public License, Version 1.0 (FSPL-1.0)**. See [LICENSE.md](LICENSE.md) for the full text.
 
 - Compiler and toolchain: distributed copies and modifications must keep source code available under FSPL-1.0 (Section 4).
-- Compiled applications and Runtime Components: programs compiled with FicshScript, including incorporated Runtime Components (`std/` and `compiler/mem_rt.fs`), may be distributed under any license, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
+- Compiled applications and Runtime Components: programs compiled with FicshScript, including incorporated Runtime Components (`std/` and `compiler/mem_rt.fsc`), may be distributed under any license, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
 - Independent implementations: separate implementations of the FicshScript language specification are not subject to FSPL-1.0 copyleft conditions (Section 6).
 
 ## Contributing

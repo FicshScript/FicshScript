@@ -21,7 +21,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 
 # --- 1. Linux x86-64 --shared .so (-O2, -Oz, 0-import -Oz) ---
-cat > "$OUT/lib_demo.fs" << 'EOF'
+cat > "$OUT/lib_demo.fsc" << 'EOF'
 import std.mem
 
 extern "libc.so.6" fn strlen(s: *u8) -> i64
@@ -51,14 +51,14 @@ fn fs_alloc_sum(n: i64) -> i64 {
 fn fs_c_strlen(s: *u8) -> i64 { return strlen(s) }
 EOF
 
-cat > "$OUT/lib_pure.fs" << 'EOF'
+cat > "$OUT/lib_pure.fsc" << 'EOF'
 @export
 fn pure_mul(a: i64, b: i64) -> i64 { return a * b }
 EOF
 
-./build/ficshc "$OUT/lib_demo.fs" --shared --soname libficsh_demo.so.1 -O2 -o "$OUT/libdemo_o2.so"
-./build/ficshc "$OUT/lib_demo.fs" --shared --soname libficsh_demo.so.1 -Oz -o "$OUT/libdemo_oz.so"
-./build/ficshc "$OUT/lib_pure.fs" --shared -Oz -o "$OUT/libpure_oz.so"
+./build/ficshc "$OUT/lib_demo.fsc" --shared --soname libficsh_demo.so.1 -O2 -o "$OUT/libdemo_o2.so"
+./build/ficshc "$OUT/lib_demo.fsc" --shared --soname libficsh_demo.so.1 -Oz -o "$OUT/libdemo_oz.so"
+./build/ficshc "$OUT/lib_pure.fsc" --shared -Oz -o "$OUT/libpure_oz.so"
 
 READELF=""
 if command -v llvm-readelf >/dev/null 2>&1; then READELF="llvm-readelf"
@@ -79,7 +79,7 @@ if [ -n "$READELF" ]; then
 fi
 
 # Verify explicit @link_name("sym@@VER") and automatic @@ default resolution for versioned .so symbols
-cat > "$OUT/ver_explicit.fs" << 'EOF'
+cat > "$OUT/ver_explicit.fsc" << 'EOF'
 @abi("c")
 @link_name("puts@@GLIBC_2.2.5")
 extern "libc.so.6" fn c_puts(s: *const u8) -> i32
@@ -88,7 +88,7 @@ fn main() -> i64 {
     return 0
 }
 EOF
-./build/ficshc "$OUT/ver_explicit.fs" -O2 -o "$OUT/ver_explicit"
+./build/ficshc "$OUT/ver_explicit.fsc" -O2 -o "$OUT/ver_explicit"
 if [ -n "$READELF" ]; then
     $READELF -SW "$OUT/ver_explicit" | grep -q '\.gnu\.version_r'
     $READELF -V "$OUT/ver_explicit" | grep -q 'GLIBC_2\.2\.5'
@@ -97,7 +97,7 @@ if [ -f /lib64/ld-linux-x86-64.so.2 ] || [ -f /lib/x86_64-linux-gnu/libc.so.6 ] 
     "$OUT/ver_explicit" >/dev/null
 fi
 if [ -f /usr/lib/libasound.so.2 ] || [ -f /usr/lib/x86_64-linux-gnu/libasound.so.2 ] || [ -f /usr/lib64/libasound.so.2 ]; then
-    cat > "$OUT/ver_alsa.fs" << 'EOF'
+    cat > "$OUT/ver_alsa.fsc" << 'EOF'
 @abi("c")
 extern "libasound.so.2" fn snd_pcm_hw_params_set_rate_near(pcm: *void, params: *void, val: *u32, dir: *i32) -> i32
 @abi("c")
@@ -113,7 +113,7 @@ fn main() -> i64 {
     return 0
 }
 EOF
-    ./build/ficshc "$OUT/ver_alsa.fs" -O2 -o "$OUT/ver_alsa"
+    ./build/ficshc "$OUT/ver_alsa.fsc" -O2 -o "$OUT/ver_alsa"
     if [ -n "$READELF" ]; then
         $READELF -V "$OUT/ver_alsa" | grep -q 'ALSA_0\.9\.0rc4'
         $READELF --dyn-syms -W "$OUT/ver_alsa" | grep -q 'snd_pcm_hw_params_set_rate_near@ALSA_0\.9\.0rc4'
@@ -178,7 +178,7 @@ fi
 echo "  ok: Linux x86-64 --shared .so (-O2, -Oz, 0-import, MT dlopen/dlsym) verified"
 
 # --- 2. Cross-target sources ---
-cat > "$OUT/cross_app.fs" << 'EOF'
+cat > "$OUT/cross_app.fsc" << 'EOF'
 import std.io
 import std.mem
 import std.sync
@@ -205,7 +205,7 @@ fn main() -> i64 {
 }
 EOF
 
-cat > "$OUT/cross_lib.fs" << 'EOF'
+cat > "$OUT/cross_lib.fsc" << 'EOF'
 import std.mem
 import std.net
 
@@ -221,28 +221,28 @@ fn Java_com_ficsh_Bridge_allocCheck(env: *void, thiz: *void, n: i64) -> i64 {
 }
 EOF
 
-CORE_NO_HOST="compiler/common.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+CORE_NO_HOST="compiler/common.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
 
 # --- 3. x86_64-macos & aarch64-macos Mach-O builds (including Apple Silicon ficshc) ---
-./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fs" -o "$OUT/mac_x64_a"
-./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fs" -o "$OUT/mac_x64_b"
+./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fsc" -o "$OUT/mac_x64_a"
+./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fsc" -o "$OUT/mac_x64_b"
 cmp "$OUT/mac_x64_a" "$OUT/mac_x64_b"
-./build/ficshc --target=x86_64-macos --shared --soname @rpath/libficsh.dylib -O2 "$OUT/cross_lib.fs" -o "$OUT/libmac_x64.dylib"
+./build/ficshc --target=x86_64-macos --shared --soname @rpath/libficsh.dylib -O2 "$OUT/cross_lib.fsc" -o "$OUT/libmac_x64.dylib"
 
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$OUT/cross_app.fs" -o "$OUT/mac_arm64_a"
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$OUT/cross_app.fs" -o "$OUT/mac_arm64_b"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$OUT/cross_app.fsc" -o "$OUT/mac_arm64_a"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$OUT/cross_app.fsc" -o "$OUT/mac_arm64_b"
 cmp "$OUT/mac_arm64_a" "$OUT/mac_arm64_b"
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 --shared --soname @rpath/libficsh.dylib -O2 "$OUT/cross_lib.fs" -o "$OUT/libmac_arm64.dylib"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 --shared --soname @rpath/libficsh.dylib -O2 "$OUT/cross_lib.fsc" -o "$OUT/libmac_arm64.dylib"
 
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fs compiler/host_cpu_arm64.fs -o "$OUT/ficshc_arm64_macos_a"
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fs compiler/host_cpu_arm64.fs -o "$OUT/ficshc_arm64_macos_b"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_macos_a"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_macos_b"
 cmp "$OUT/ficshc_arm64_macos_a" "$OUT/ficshc_arm64_macos_b"
 
 # --- 4. aarch64-linux & aarch64-android ELF64 PIE / JNI .so builds ---
-./build/ficshc --target=aarch64-linux --cpu=baseline -O2 "$OUT/cross_app.fs" -o "$OUT/linux_arm64_app"
-./build/ficshc --target=aarch64-linux --cpu=baseline -O2 $CORE_NO_HOST compiler/host_linux_arm64.fs compiler/host_cpu_arm64.fs -o "$OUT/ficshc_arm64_linux"
-./build/ficshc --target=aarch64-android --cpu=baseline -Oz "$OUT/cross_app.fs" -o "$OUT/android_app_oz"
-./build/ficshc --target=aarch64-android --cpu=baseline --shared --soname libficsh_jni.so -Oz "$OUT/cross_lib.fs" -o "$OUT/libficsh_jni.so"
+./build/ficshc --target=aarch64-linux --cpu=baseline -O2 "$OUT/cross_app.fsc" -o "$OUT/linux_arm64_app"
+./build/ficshc --target=aarch64-linux --cpu=baseline -O2 $CORE_NO_HOST compiler/host_linux_arm64.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_linux"
+./build/ficshc --target=aarch64-android --cpu=baseline -Oz "$OUT/cross_app.fsc" -o "$OUT/android_app_oz"
+./build/ficshc --target=aarch64-android --cpu=baseline --shared --soname libficsh_jni.so -Oz "$OUT/cross_lib.fsc" -o "$OUT/libficsh_jni.so"
 
 # --- 5. ELF64 alignment / section-header / Bionic loader invariants ---
 if [ -n "$READELF" ]; then

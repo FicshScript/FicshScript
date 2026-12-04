@@ -9,8 +9,8 @@
 # S6 — Hard Execution-Speed, Proof-Elision & Compile-Speed Regression Gates
 # Enforces (local defaults; relaxed noisy-VM ceilings under CI=true):
 #   - --memory=fast and --memory=strict vs --memory=off compute overhead <= 8.0% (matmul, hash, simd)
-#   - --memory=fast vs --memory=off churn+scan overhead <= 5.0% (bench_mem_modes.fs)
-#   - --memory=strict vs --memory=off churn+scan overhead <= 15.0% (bench_mem_modes.fs, ~35us cold-start)
+#   - --memory=fast vs --memory=off churn+scan overhead <= 5.0% (bench_mem_modes.fsc)
+#   - --memory=strict vs --memory=off churn+scan overhead <= 15.0% (bench_mem_modes.fsc, ~35us cold-start)
 #   - Self-host 21-file compile time (--time-passes) <= 800 ms (best of 3)
 
 set -euo pipefail
@@ -21,27 +21,27 @@ WORK="$(mktemp -d /tmp/ficsh_s6.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 COMPILER_SRCS=(
-    "$ROOT/compiler/common.fs"
-    "$ROOT/compiler/host_linux.fs"
-    "$ROOT/compiler/host_cpu_x64.fs"
-    "$ROOT/compiler/types.fs"
-    "$ROOT/compiler/lexer.fs"
-    "$ROOT/compiler/ir.fs"
-    "$ROOT/compiler/frontend_decl.fs"
-    "$ROOT/compiler/frontend_expr.fs"
-    "$ROOT/compiler/mem_audit.fs"
-    "$ROOT/compiler/mem_rt.fs"
-    "$ROOT/compiler/ir_opt.fs"
-    "$ROOT/compiler/ra_core.fs"
-    "$ROOT/compiler/enc_x64.fs"
-    "$ROOT/compiler/backend_x64.fs"
-    "$ROOT/compiler/enc_arm64.fs"
-    "$ROOT/compiler/backend_arm64.fs"
-    "$ROOT/compiler/emit_elf64.fs"
-    "$ROOT/compiler/emit_pe64.fs"
-    "$ROOT/compiler/sha256.fs"
-    "$ROOT/compiler/emit_macho64.fs"
-    "$ROOT/compiler/main.fs"
+    "$ROOT/compiler/common.fsc"
+    "$ROOT/compiler/host_linux.fsc"
+    "$ROOT/compiler/host_cpu_x64.fsc"
+    "$ROOT/compiler/types.fsc"
+    "$ROOT/compiler/lexer.fsc"
+    "$ROOT/compiler/ir.fsc"
+    "$ROOT/compiler/frontend_decl.fsc"
+    "$ROOT/compiler/frontend_expr.fsc"
+    "$ROOT/compiler/mem_audit.fsc"
+    "$ROOT/compiler/mem_rt.fsc"
+    "$ROOT/compiler/ir_opt.fsc"
+    "$ROOT/compiler/ra_core.fsc"
+    "$ROOT/compiler/enc_x64.fsc"
+    "$ROOT/compiler/backend_x64.fsc"
+    "$ROOT/compiler/enc_arm64.fsc"
+    "$ROOT/compiler/backend_arm64.fsc"
+    "$ROOT/compiler/emit_elf64.fsc"
+    "$ROOT/compiler/emit_pe64.fsc"
+    "$ROOT/compiler/sha256.fsc"
+    "$ROOT/compiler/emit_macho64.fsc"
+    "$ROOT/compiler/main.fsc"
 )
 
 # Default strict local gates (Ryzen 7700X reference); relax noisy-VM ceilings under CI=true
@@ -70,15 +70,15 @@ echo "  self-host compile best: ${BEST_COMPILE_MS} ms (gate: <= ${S6_COMPILE_GAT
 awk -v v="$BEST_COMPILE_MS" -v g="$S6_COMPILE_GATE_MS" 'BEGIN { if (v > g) { print "FAIL [S6]: self-host compile time " v " ms > " g " ms" > "/dev/stderr"; exit 1 } }'
 
 echo "[S6] 2/3 Measuring compute benchmarks (bench_matmul + bench_hash + bench_simd: fast & strict vs off <= ${S6_COMPUTE_GATE_PCT}%) & --opt-report..."
-OPT_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$ROOT/benchmarks/bench_matmul.fs" -o "$WORK/matmul_fast" 2>&1)
-"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_matmul.fs" -o "$WORK/matmul_off"
-"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_matmul.fs" -o "$WORK/matmul_strict"
-"$FICSHC" -I "$ROOT" -O2 --memory=fast "$ROOT/benchmarks/bench_hash.fs" -o "$WORK/hash_fast"
-"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_hash.fs" -o "$WORK/hash_off"
-"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_hash.fs" -o "$WORK/hash_strict"
-"$FICSHC" -I "$ROOT" -O2 --memory=fast "$ROOT/benchmarks/bench_simd.fs" -o "$WORK/simd_fast"
-"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_simd.fs" -o "$WORK/simd_off"
-"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_simd.fs" -o "$WORK/simd_strict"
+OPT_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$ROOT/benchmarks/bench_matmul.fsc" -o "$WORK/matmul_fast" 2>&1)
+"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_matmul.fsc" -o "$WORK/matmul_off"
+"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_matmul.fsc" -o "$WORK/matmul_strict"
+"$FICSHC" -I "$ROOT" -O2 --memory=fast "$ROOT/benchmarks/bench_hash.fsc" -o "$WORK/hash_fast"
+"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_hash.fsc" -o "$WORK/hash_off"
+"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_hash.fsc" -o "$WORK/hash_strict"
+"$FICSHC" -I "$ROOT" -O2 --memory=fast "$ROOT/benchmarks/bench_simd.fsc" -o "$WORK/simd_fast"
+"$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_simd.fsc" -o "$WORK/simd_off"
+"$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_simd.fsc" -o "$WORK/simd_strict"
 
 # Warm up CPU P-state before timing so short sub-millisecond runs share identical clock frequency
 "$WORK/matmul_off" >/dev/null
@@ -133,9 +133,9 @@ awk -v p="$HS_SPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAI
 awk -v p="$SD_FPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: bench_simd fast overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 awk -v p="$SD_SPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: bench_simd strict overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 
-echo "[S6] 3/3 Measuring bench_mem_modes.fs across off / fast / strict / provenance (interleaved median of 15)..."
+echo "[S6] 3/3 Measuring bench_mem_modes.fsc across off / fast / strict / provenance (interleaved median of 15)..."
 for m in off fast strict provenance; do
-    "$FICSHC" -I "$ROOT" -O2 "--memory=$m" "$ROOT/benchmarks/bench_mem_modes.fs" -o "$WORK/bm_$m"
+    "$FICSHC" -I "$ROOT" -O2 "--memory=$m" "$ROOT/benchmarks/bench_mem_modes.fsc" -o "$WORK/bm_$m"
 done
 
 OFF_LIST=""; FAST_LIST=""; STRICT_LIST=""; PROV_LIST=""

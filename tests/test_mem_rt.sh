@@ -17,8 +17,8 @@ FAIL=0
 
 expect_trap() {
     name="$1"; flags="$2"; pat="$3"; code="$4"
-    printf "%s\n" "$code" > "$TMP/rt.fs"
-    if ! "$FICSHC" -O2 $flags "$TMP/rt.fs" -o "$TMP/rt.bin" >/dev/null 2>&1; then
+    printf "%s\n" "$code" > "$TMP/rt.fsc"
+    if ! "$FICSHC" -O2 $flags "$TMP/rt.fsc" -o "$TMP/rt.bin" >/dev/null 2>&1; then
         echo "FAIL [$name]: failed to compile"
         FAIL=$((FAIL + 1))
         return
@@ -35,8 +35,8 @@ expect_trap() {
 
 expect_pass() {
     name="$1"; flags="$2"; code="$3"
-    printf "%s\n" "$code" > "$TMP/rt.fs"
-    if ! "$FICSHC" -O2 $flags "$TMP/rt.fs" -o "$TMP/rt.bin" >/dev/null 2>&1; then
+    printf "%s\n" "$code" > "$TMP/rt.fsc"
+    if ! "$FICSHC" -O2 $flags "$TMP/rt.fsc" -o "$TMP/rt.bin" >/dev/null 2>&1; then
         echo "FAIL [$name]: failed to compile"
         FAIL=$((FAIL + 1))
         return
@@ -120,7 +120,7 @@ fn main() -> i64 {
     return 0
 }'
 
-# Registered local arrays (strict stack-object registry); see also tests/test_strict_stack_registry.fs
+# Registered local arrays (strict stack-object registry); see also tests/test_strict_stack_registry.fsc
 expect_trap "strict_stack_array_overflow" "--memory=strict --no-mem-audit" "stack buffer overflow" '
 import std.mem
 @inline(never)

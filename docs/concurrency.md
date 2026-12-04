@@ -33,7 +33,7 @@ Operation A happens-before B if A is sequenced before B on the same thread, if A
 
 ### Ordering Constants
 
-Defined in `std/sync.fs` and accepted as compile-time integer constants (`0..4`) by atomic intrinsics:
+Defined in `std/sync.fsc` and accepted as compile-time integer constants (`0..4`) by atomic intrinsics:
 
 ```ficsh
 const ORDER_RELAXED = 0  // Atomicity only
@@ -71,7 +71,7 @@ Both CAS intrinsics are strong (no spurious failures):
 
 ## 3. Atomic IR and Backend Lowering
 
-### IR Opcodes (`compiler/ir.fs`)
+### IR Opcodes (`compiler/ir.fsc`)
 
 All atomics lower into architecture-independent IR instructions carrying element `tid` and ordering metadata:
 - `AtomicLoad` (`dst = load(a)`, `imm = ord`)
@@ -81,7 +81,7 @@ All atomics lower into architecture-independent IR instructions carrying element
 - `AtomicFetchAdd`, `AtomicFetchSub`, `AtomicFetchAnd`, `AtomicFetchOr`, `AtomicFetchXor` (`dst = old_val`, `a = ptr`, `b = operand`, `imm = ord`)
 - `AtomicFence` (`imm = ord`)
 
-### Optimizer Rules (`compiler/ir_opt.fs`)
+### Optimizer Rules (`compiler/ir_opt.fsc`)
 
 - Atomic operations are observable memory effects: never dropped by DCE, never deduplicated by CSE, never hoisted by LICM, and loops containing atomics are skipped by auto-vectorization and speculative unrolling.
 - CSE and memory-check combining reset across acquiring, releasing, `seq_cst`, RMW, and fence instructions.
@@ -106,7 +106,7 @@ All atomics lower into architecture-independent IR instructions carrying element
 
 AArch64 LL/SC loops under `--cpu=baseline` execute entirely in registers with no stack spills inside the exclusive monitor window.
 
-## 4. Platform Backends in `std/sync.fs`
+## 4. Platform Backends in `std/sync.fsc`
 
 - Linux (`x86_64`, `aarch64`): `libc.so.6` `pthread_create`/`pthread_join`/`pthread_detach` (keeps TLS and C-FFI libraries like Vulkan/SDL/glibc working cleanly), plus direct kernel `futex`, `sched_getaffinity`, `gettid`, and `sched_yield` syscalls.
 - Android (`aarch64`): Bionic `libc.so` pthreads plus direct AArch64 `futex`, `sched_getaffinity`, `gettid`, and `sched_yield` syscalls.
@@ -117,12 +117,12 @@ See [docs/stdlib.md](stdlib.md#stdsync) for the full `std.sync` API reference.
 
 ## 5. Thread-Safe Allocator, Verifier, and External Threads
 
-- Default builds: `std/mem.fs` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt.fs` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
+- Default builds: `std/mem.fsc` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt.fsc` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
 - Startup mode and publication:
   - In normal executables, locking stays inactive until multithreaded mode is published, avoiding lock overhead in single-threaded code. `thread_spawn` and `thread_spawn_raw` call `mem_enable_mt()` (`seq_cst` store + `rt_enable_mt()`) before starting the OS thread.
   - In `--shared` libraries (`.so` / `.dylib`) built without `--single-threaded`, both `g_mem_mt_enabled` and `__ficsh_rt_mt_on` start initialized to `1` in `.data`, so host threads calling exported functions are immediately thread-safe without needing an init constructor.
   - External threads in executables (for example, C FFI callbacks running on an audio or driver thread): call `mem_enable_mt()` once during single-threaded startup before any foreign thread can enter FicshScript code.
-- Single-threaded builds (`--single-threaded`): sets `@cfg(threading == "single")` and omits locking instructions from both `std/mem.fs` and `<ficsh_rt>`.
+- Single-threaded builds (`--single-threaded`): sets `@cfg(threading == "single")` and omits locking instructions from both `std/mem.fsc` and `<ficsh_rt>`.
 - Growable verifier tables: `<ficsh_rt>` starts in `.bss` (8,192 slots, zero startup `mmap`) and grows/compacts dynamically via direct OS memory allocation under internal locks whenever load exceeds 70%, avoiding re-entrancy with `heap_alloc`.
 
 ## 6. Planned Thread-Local Storage (`@thread_local`)

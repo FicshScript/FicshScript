@@ -24,20 +24,20 @@ mkdir -p "$OUT/tmp_src"
 
 echo "Cross-compiling macOS ARM64 + x86-64 Mach-O bundle into $OUT..."
 
-MAC_ARM64_COMP_SRCS="compiler/common.fs compiler/host_macos.fs compiler/host_cpu_arm64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+MAC_ARM64_COMP_SRCS="compiler/common.fsc compiler/host_macos.fsc compiler/host_cpu_arm64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
 
 # 1. Native Apple Silicon compiler binary (ficshc_arm64)
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast $MAC_ARM64_COMP_SRCS -o "$OUT/ficshc_arm64"
 
 # 2. Apple Silicon auto-vectorization, stdlib, and multithreading suites
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_autovec.fs -o "$OUT/test_autovec_arm64"
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_std_full.fs -o "$OUT/test_std_arm64"
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_litmus.fs -o "$OUT/test_mt_litmus_arm64"
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_stress.fs -o "$OUT/test_mt_stress_arm64"
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_hardening.fs -o "$OUT/test_mt_hardening_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_autovec.fsc -o "$OUT/test_autovec_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_std_full.fsc -o "$OUT/test_std_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_litmus.fsc -o "$OUT/test_mt_litmus_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_stress.fsc -o "$OUT/test_mt_stress_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 tests/test_mt_hardening.fsc -o "$OUT/test_mt_hardening_arm64"
 
 # 3. Apple Silicon shared library (.dylib)
-cat > "$OUT/tmp_src/lib_mac.fs" << 'EOF'
+cat > "$OUT/tmp_src/lib_mac.fsc" << 'EOF'
 import std.mem
 
 @export
@@ -56,11 +56,11 @@ fn fs_alloc_sum(n: i64) -> i64 {
     return s
 }
 EOF
-./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --shared "$OUT/tmp_src/lib_mac.fs" -o "$OUT/libficsh_arm64.dylib"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --shared "$OUT/tmp_src/lib_mac.fsc" -o "$OUT/libficsh_arm64.dylib"
 
 # 4. x86_64-macos binaries (codesign --verify and Rosetta 2)
-./build/ficshc -O2 --target=x86_64-macos tests/test_std_full.fs -o "$OUT/test_std_x64"
-./build/ficshc -O2 --target=x86_64-macos --shared "$OUT/tmp_src/lib_mac.fs" -o "$OUT/libficsh_x64.dylib"
+./build/ficshc -O2 --target=x86_64-macos tests/test_std_full.fsc -o "$OUT/test_std_x64"
+./build/ficshc -O2 --target=x86_64-macos --shared "$OUT/tmp_src/lib_mac.fsc" -o "$OUT/libficsh_x64.dylib"
 
 rm -rf "$OUT/tmp_src"
 chmod +x "$OUT/ficshc_arm64" "$OUT"/test_*

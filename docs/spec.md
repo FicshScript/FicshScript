@@ -78,15 +78,15 @@ Untaken `comptime if` branches are lexically skipped and not type-checked.
 
 ### Modules and Imports
 
-`import a.b` loads `a/b.fs` and binds alias `b`; `import a.b as alias` binds `alias`. Search order:
+`import a.b` loads `a/b.fsc` and binds alias `b`; `import a.b as alias` binds `alias`. Source files use the `.fsc` extension; the legacy `.fs` extension is still accepted (`import a.b` falls back to `a/b.fs` at each search location, after `a/b.fsc`), and `ficshc` prints one warning per build that loads any `.fs` file. Search order:
 
 1. Current working directory
 2. `-I <dir>` directories in CLI order
-3. Directory of the first input `.fs` file
+3. Directory of the first input file
 4. Directory containing the `ficshc` binary
 5. Parent directory of the `ficshc` binary, plus `<parent>/share/ficshscript`
 
-Each file has a canonical path hash (a leading `./` and `\` vs `/` are ignored, so one file is loaded once however it is reached), allowing same-basename modules (`a/util.fs` and `b/util.fs`) to coexist cleanly when accessed via qualified aliases (`au.Node`, `bu.Node`). Note that `import` discovery runs before `@cfg` filtering, so place `@cfg` on declarations inside the imported module rather than on `import` statements.
+Each file has a canonical path hash (a leading `./`, the `.fsc` or `.fs` extension and `\` vs `/` are ignored, so one file is loaded once however it is reached), allowing same-basename modules (`a/util.fsc` and `b/util.fsc`) to coexist cleanly when accessed via qualified aliases (`au.Node`, `bu.Node`). Note that `import` discovery runs before `@cfg` filtering, so place `@cfg` on declarations inside the imported module rather than on `import` statements.
 
 ## 4. Targets, ABIs, and Binary Formats
 
@@ -127,8 +127,8 @@ Using an intrinsic or vector type unavailable in the selected profile is a compi
 
 Memory verification has two layers, both enabled by default across all `-O*` levels:
 
-1. Static CFG Allocation-Flow Auditor (`compiler/mem_audit.fs`): tracks `@alloc`, `@free(i)`, `@consume(i)`, and `@realloc(i)` (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, disable with `--no-mem-audit`).
-2. Tiered Runtime Verification (`--memory=*`, `compiler/mem_rt.fs`):
+1. Static CFG Allocation-Flow Auditor (`compiler/mem_audit.fsc`): tracks `@alloc`, `@free(i)`, `@consume(i)`, and `@realloc(i)` (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, disable with `--no-mem-audit`).
+2. Tiered Runtime Verification (`--memory=*`, `compiler/mem_rt.fsc`):
    - `--memory=fast` (default): slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double-free and invalid-free traps, and exit leak reporting (aborts with exit code `134` on trap or leak).
    - `--memory=strict`: adds `MemCheck` on heap loads/stores/atomics (with `[min, max)` bypass for external/stack pointers and an MRU live-block cache), `0xDD` poisoning, and quarantine UAF / heap buffer overflow traps.
    - `--memory=provenance`: adds `ProvCheck` spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`).
@@ -152,7 +152,7 @@ Floating-point optimizations preserve strict IEEE-754 rounding by default. FMA c
 ## 8. Compiler CLI (`ficshc`)
 
 ```text
-ficshc [options] file1.fs [file2.fs ...]
+ficshc [options] file1.fsc [file2.fsc ...]
   -o <path>                     Output binary path
   --target <triple>             x86_64-linux | x86_64-windows | x86_64-macos |
                                 aarch64-linux | aarch64-android | aarch64-macos

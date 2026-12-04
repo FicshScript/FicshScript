@@ -20,7 +20,7 @@ FAIL=0
 check_reject() {
     name="$1"
     code="$2"
-    src="$TMPDIR/case.fs"
+    src="$TMPDIR/case.fsc"
     out="$TMPDIR/case.out"
     printf "%s" "$code" > "$src"
     timeout 5 "$FICSHC" "$src" -o "$out" >/dev/null 2>&1
@@ -104,9 +104,9 @@ check_reject "audit_stack_escape" "fn bad() -> *i64 { var x: i64 = 7; return &x 
 
 # 5. CLI flag validation
 check_cli_reject "unknown_flag" "--definitely-not-a-flag"
-check_cli_reject "reserved_avx512" "--cpu=x86-64-v4" "tests/test_core.fs"
-check_cli_reject "unknown_cpu" "--cpu=pentium3" "tests/test_core.fs"
-check_cli_reject "unknown_target" "--target=arm64-darwin" "tests/test_core.fs"
+check_cli_reject "reserved_avx512" "--cpu=x86-64-v4" "tests/test_core.fsc"
+check_cli_reject "unknown_cpu" "--cpu=pentium3" "tests/test_core.fsc"
+check_cli_reject "unknown_target" "--target=arm64-darwin" "tests/test_core.fsc"
 check_cli_reject "missing_o_arg" "-o"
 check_cli_reject "no_input_files" "-O2"
 

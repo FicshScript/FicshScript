@@ -40,7 +40,7 @@ WORK="$(mktemp -d /tmp/ficsh_adv.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 # Build the FicshScript --shared FFI overflow helper library (zero external C compiler!)
-SO_SRC="$ADV_DIR/12_external_ffi/liboverflow.fs"
+SO_SRC="$ADV_DIR/12_external_ffi/liboverflow.fsc"
 SO_BIN="$WORK/libficsh_adv_ovf.so"
 if [ -f "$SO_SRC" ]; then
     "$FICSHC" --shared --memory=off -I "$ROOT" -o "$SO_BIN" "$SO_SRC"
@@ -253,7 +253,7 @@ run_one_case() {
 }
 export -f run_one_case
 
-mapfile -t FILES < <(find "$ADV_DIR" -mindepth 2 -maxdepth 2 -name '*.fs' ! -name 'liboverflow.fs' | sort)
+mapfile -t FILES < <(find "$ADV_DIR" -mindepth 2 -maxdepth 2 -name '*.fsc' ! -name 'liboverflow.fsc' | sort)
 if [ -n "$FILTER" ]; then
     FILTERED=()
     for f in "${FILES[@]}"; do

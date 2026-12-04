@@ -1,15 +1,15 @@
 # Agent Guide for the FicshScript Repository
 
-For writing FicshScript (`.fs`) programs in general (syntax, types, generics, `std/` signatures, memory verification rules, and pitfalls), read [docs/agent_guide.md](docs/agent_guide.md) first.
+For writing FicshScript (`.fsc`; legacy `.fs` still accepted with a warning) programs in general (syntax, types, generics, `std/` signatures, memory verification rules, and pitfalls), read [docs/agent_guide.md](docs/agent_guide.md) first.
 
 This file covers repository-specific conventions when working on `ficshc`, `std/`, or the test suite.
 
 ## Repository Layout
 
-- `compiler/`: Self-hosted `ficshc` compiler (21 `.fs` files per host build: 19 shared files + 1 OS shim + 1 CPU shim).
+- `compiler/`: Self-hosted `ficshc` compiler (21 `.fsc` files per host build: 19 shared files + 1 OS shim + 1 CPU shim).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
-- `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fs`).
+- `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
 - `scripts/package_release.sh`: Release archive packager for all 5 native host platforms.
 - `PREV_RELEASE`: Previous versioned `ficshc` release used by `./build.sh --fetch`.
 
@@ -30,30 +30,30 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 ./tests/build_macos_suite.sh build/macos_ci
 ```
 
-Compiler source order when invoking `ficshc` directly on `compiler/` (replace the two `host_*.fs` files for non-Linux-x64 hosts):
+Compiler source order when invoking `ficshc` directly on `compiler/` (replace the two `host_*.fsc` files for non-Linux-x64 hosts):
 
 ```text
-compiler/common.fs
-compiler/host_linux.fs          # or host_linux_arm64.fs / host_win64.fs / host_macos.fs
-compiler/host_cpu_x64.fs        # or host_cpu_arm64.fs
-compiler/types.fs
-compiler/lexer.fs
-compiler/ir.fs
-compiler/frontend_decl.fs
-compiler/frontend_expr.fs
-compiler/mem_audit.fs
-compiler/mem_rt.fs
-compiler/ir_opt.fs
-compiler/ra_core.fs
-compiler/enc_x64.fs
-compiler/backend_x64.fs
-compiler/enc_arm64.fs
-compiler/backend_arm64.fs
-compiler/emit_elf64.fs
-compiler/emit_pe64.fs
-compiler/sha256.fs
-compiler/emit_macho64.fs
-compiler/main.fs
+compiler/common.fsc
+compiler/host_linux.fsc          # or host_linux_arm64.fsc / host_win64.fsc / host_macos.fsc
+compiler/host_cpu_x64.fsc        # or host_cpu_arm64.fsc
+compiler/types.fsc
+compiler/lexer.fsc
+compiler/ir.fsc
+compiler/frontend_decl.fsc
+compiler/frontend_expr.fsc
+compiler/mem_audit.fsc
+compiler/mem_rt.fsc
+compiler/ir_opt.fsc
+compiler/ra_core.fsc
+compiler/enc_x64.fsc
+compiler/backend_x64.fsc
+compiler/enc_arm64.fsc
+compiler/backend_arm64.fsc
+compiler/emit_elf64.fsc
+compiler/emit_pe64.fsc
+compiler/sha256.fsc
+compiler/emit_macho64.fsc
+compiler/main.fsc
 ```
 
 ## Invariants to Preserve

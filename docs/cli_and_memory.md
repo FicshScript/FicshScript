@@ -6,24 +6,24 @@ This guide covers common `ficshc` build invocations, annotating custom allocator
 
 | Goal | Command |
 |---|---|
-| Default build (`-O2 --cpu=baseline --memory=fast`) | `./build/ficshc app.fs -o app` |
-| Unoptimized debug build | `./build/ficshc -O0 app.fs -o app` |
-| Catch heap UAF and buffer overflows | `./build/ficshc -O2 --memory=strict app.fs -o app` |
-| Catch pointer-arithmetic object escapes | `./build/ficshc -O2 --memory=provenance app.fs -o app` |
-| Host-native performance with default safety | `./build/ficshc -O3 --cpu=native --memory=fast app.fs -o app` |
-| Bare-metal build with runtime checks disabled | `./build/ficshc -O3 --cpu=native --memory=off app.fs -o app` |
-| Single-threaded binary (no allocator/verifier locks) | `./build/ficshc -O2 --single-threaded app.fs -o app` |
-| Smallest stripped binary | `./build/ficshc -Oz app.fs -o app` |
-| Cross-compile Windows `.exe` | `./build/ficshc --target=x86_64-windows -O2 app.fs -o app.exe` |
-| Cross-compile Apple Silicon macOS executable | `./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fs -o app_mac` |
-| Cross-compile Linux ARM64 executable | `./build/ficshc --target=aarch64-linux -O2 app.fs -o app_arm64` |
-| Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fs -o libapp.so` |
-| Cross-compile macOS `.dylib` shared library | `./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libapp.dylib -O2 lib.fs -o libapp.dylib` |
-| Inspect optimizer counts and pass timings | `./build/ficshc -O2 --opt-report --time-passes app.fs -o app` |
+| Default build (`-O2 --cpu=baseline --memory=fast`) | `./build/ficshc app.fsc -o app` |
+| Unoptimized debug build | `./build/ficshc -O0 app.fsc -o app` |
+| Catch heap UAF and buffer overflows | `./build/ficshc -O2 --memory=strict app.fsc -o app` |
+| Catch pointer-arithmetic object escapes | `./build/ficshc -O2 --memory=provenance app.fsc -o app` |
+| Host-native performance with default safety | `./build/ficshc -O3 --cpu=native --memory=fast app.fsc -o app` |
+| Bare-metal build with runtime checks disabled | `./build/ficshc -O3 --cpu=native --memory=off app.fsc -o app` |
+| Single-threaded binary (no allocator/verifier locks) | `./build/ficshc -O2 --single-threaded app.fsc -o app` |
+| Smallest stripped binary | `./build/ficshc -Oz app.fsc -o app` |
+| Cross-compile Windows `.exe` | `./build/ficshc --target=x86_64-windows -O2 app.fsc -o app.exe` |
+| Cross-compile Apple Silicon macOS executable | `./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac` |
+| Cross-compile Linux ARM64 executable | `./build/ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64` |
+| Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fsc -o libapp.so` |
+| Cross-compile macOS `.dylib` shared library | `./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libapp.dylib -O2 lib.fsc -o libapp.dylib` |
+| Inspect optimizer counts and pass timings | `./build/ficshc -O2 --opt-report --time-passes app.fsc -o app` |
 
 ## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
-Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/mem_audit.fs`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
+Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/mem_audit.fsc`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
 
 ### Errors vs Warnings
 
@@ -104,11 +104,11 @@ Debugging workflow when a pointer-heavy program misbehaves:
 
 ```bash
 # Catch heap UAF and heap buffer overflows
-./build/ficshc -O2 --memory=strict my_app.fs -o my_app_strict
+./build/ficshc -O2 --memory=strict my_app.fsc -o my_app_strict
 ./my_app_strict
 
 # Catch cross-object pointer-arithmetic escapes
-./build/ficshc -O2 --memory=provenance my_app.fs -o my_app_prov
+./build/ficshc -O2 --memory=provenance my_app.fsc -o my_app_prov
 ./my_app_prov
 ```
 
@@ -144,7 +144,7 @@ Other codegen flags:
 ### Optimization Reports and Pass Timings
 
 ```bash
-./build/ficshc -O2 --opt-report --time-passes my_app.fs -o my_app
+./build/ficshc -O2 --opt-report --time-passes my_app.fsc -o my_app
 ```
 
 `--opt-report` prints pre/post-optimization IR instruction counts, `mem2reg` promotions, inlined calls, LICM hoists, auto-vectorized and unrolled loops, eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, register assignments/spills, and `.text` size.

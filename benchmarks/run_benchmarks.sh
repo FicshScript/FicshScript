@@ -12,7 +12,7 @@ cd "$ROOT"
 mkdir -p build/bench
 
 FICSHC="$ROOT/build/ficshc"
-"$FICSHC" -O2 --memory=off benchmarks/fsprof.fs -o build/bench/fsprof
+"$FICSHC" -O2 --memory=off benchmarks/fsprof.fsc -o build/bench/fsprof
 FSPROF="$ROOT/build/bench/fsprof"
 
 measure_cmd_ms() {
@@ -50,10 +50,10 @@ echo ""
 
 echo "--- [1] Compile Speed & Binary Size (Baseline x86-64) ---"
 for b in bench_simd bench_int bench_matmul bench_hash bench_mem_modes; do
-    t_fs_fast=$(measure_cmd_ms "$FICSHC" -O2 --cpu=baseline --memory=fast "benchmarks/${b}.fs" -o "build/bench/${b}_fs_fast")
-    t_fs_off=$(measure_cmd_ms "$FICSHC" -O2 --cpu=baseline --memory=off "benchmarks/${b}.fs" -o "build/bench/${b}_fs_off")
-    "$FICSHC" -O3 --cpu=baseline --memory=fast "benchmarks/${b}.fs" -o "build/bench/${b}_fs_o3_fast"
-    "$FICSHC" -O3 --cpu=baseline --memory=off  "benchmarks/${b}.fs" -o "build/bench/${b}_fs_o3_off"
+    t_fs_fast=$(measure_cmd_ms "$FICSHC" -O2 --cpu=baseline --memory=fast "benchmarks/${b}.fsc" -o "build/bench/${b}_fs_fast")
+    t_fs_off=$(measure_cmd_ms "$FICSHC" -O2 --cpu=baseline --memory=off "benchmarks/${b}.fsc" -o "build/bench/${b}_fs_off")
+    "$FICSHC" -O3 --cpu=baseline --memory=fast "benchmarks/${b}.fsc" -o "build/bench/${b}_fs_o3_fast"
+    "$FICSHC" -O3 --cpu=baseline --memory=off  "benchmarks/${b}.fsc" -o "build/bench/${b}_fs_o3_off"
     t_gcc=$(measure_cmd_ms gcc -O2 -march=x86-64 "benchmarks/${b}.c" -o "build/bench/${b}_gcc_o2")
     gcc -O3 -march=x86-64 "benchmarks/${b}.c" -o "build/bench/${b}_gcc_o3"
     t_cl2=$(measure_cmd_ms clang -O2 -march=x86-64 "benchmarks/${b}.c" -o "build/bench/${b}_clang_o2")
@@ -68,21 +68,21 @@ for b in bench_simd bench_int bench_matmul bench_hash bench_mem_modes; do
 done
 
 # AVX2/FMA SIMD builds (--cpu=x86-64-v3 vs -march=x86-64-v3)
-"$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast benchmarks/bench_simd_avx2.fs -o build/bench/bench_simd_avx2_fs_fast
-"$FICSHC" -O3 --cpu=x86-64-v3 --memory=fast benchmarks/bench_simd_avx2.fs -o build/bench/bench_simd_avx2_fs_o3_fast
-"$FICSHC" -O3 --cpu=x86-64-v3 --memory=off  benchmarks/bench_simd_avx2.fs -o build/bench/bench_simd_avx2_fs_off
+"$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast benchmarks/bench_simd_avx2.fsc -o build/bench/bench_simd_avx2_fs_fast
+"$FICSHC" -O3 --cpu=x86-64-v3 --memory=fast benchmarks/bench_simd_avx2.fsc -o build/bench/bench_simd_avx2_fs_o3_fast
+"$FICSHC" -O3 --cpu=x86-64-v3 --memory=off  benchmarks/bench_simd_avx2.fsc -o build/bench/bench_simd_avx2_fs_off
 gcc   -O3 -march=x86-64-v3 benchmarks/bench_simd_avx2.c -o build/bench/bench_simd_avx2_gcc_v3
 clang -O3 -march=x86-64-v3 benchmarks/bench_simd_avx2.c -o build/bench/bench_simd_avx2_clang_v3
 
 # Auto-vectorized AVX2 matmul builds
-"$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast benchmarks/bench_matmul.fs -o build/bench/bench_matmul_fs_v3_fast
-"$FICSHC" -O3 --cpu=x86-64-v3 --fast-math --memory=fast benchmarks/bench_matmul.fs -o build/bench/bench_matmul_fs_v3_fm
+"$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast benchmarks/bench_matmul.fsc -o build/bench/bench_matmul_fs_v3_fast
+"$FICSHC" -O3 --cpu=x86-64-v3 --fast-math --memory=fast benchmarks/bench_matmul.fsc -o build/bench/bench_matmul_fs_v3_fm
 gcc   -O3 -march=x86-64-v3 benchmarks/bench_matmul.c -o build/bench/bench_matmul_gcc_v3
 clang -O3 -march=x86-64-v3 benchmarks/bench_matmul.c -o build/bench/bench_matmul_clang_v3
 
 # Strict & provenance memory modes
-"$FICSHC" -O2 --cpu=baseline --memory=strict     benchmarks/bench_mem_modes.fs -o build/bench/bench_mem_modes_fs_strict
-"$FICSHC" -O2 --cpu=baseline --memory=provenance benchmarks/bench_mem_modes.fs -o build/bench/bench_mem_modes_fs_prov
+"$FICSHC" -O2 --cpu=baseline --memory=strict     benchmarks/bench_mem_modes.fsc -o build/bench/bench_mem_modes_fs_strict
+"$FICSHC" -O2 --cpu=baseline --memory=provenance benchmarks/bench_mem_modes.fsc -o build/bench/bench_mem_modes_fs_prov
 
 echo ""
 echo "--- [2] Runtime Performance (Median of 5 runs, identical checksums) ---"
@@ -155,9 +155,9 @@ printf "  %-34s: " "v      -prod (Boehm GC)";        run_median build/bench/benc
 
 echo ""
 echo "--- [3] Optimization Level Matrix (-O0 / -O1 / -O2 / -O3 / -Os / -Oz) ---"
-echo "  [A] bench_matmul.fs (--cpu=baseline --memory=fast):"
+echo "  [A] bench_matmul.fsc (--cpu=baseline --memory=fast):"
 for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
-    cms=$(measure_cmd_ms "$FICSHC" $ol --cpu=baseline --memory=fast benchmarks/bench_matmul.fs -o "build/bench/mm_${ol}")
+    cms=$(measure_cmd_ms "$FICSHC" $ol --cpu=baseline --memory=fast benchmarks/bench_matmul.fsc -o "build/bench/mm_${ol}")
     sz=$(stat -c%s "build/bench/mm_${ol}")
     prof=$("$FSPROF" "build/bench/mm_${ol}" | tr '\n' ' ')
     printf "    %-4s | compile=%6s ms | size=%6d B | %s\n" "$ol" "$cms" "$sz" "$prof"
@@ -165,7 +165,7 @@ done
 
 echo ""
 echo "  [B] Self-Hosting Compiler (compile speed, Peak RSS & binary size):"
-COMP_SRCS="compiler/common.fs compiler/host_linux.fs compiler/host_cpu_x64.fs compiler/types.fs compiler/lexer.fs compiler/ir.fs compiler/frontend_decl.fs compiler/frontend_expr.fs compiler/mem_audit.fs compiler/mem_rt.fs compiler/ir_opt.fs compiler/ra_core.fs compiler/enc_x64.fs compiler/backend_x64.fs compiler/enc_arm64.fs compiler/backend_arm64.fs compiler/emit_elf64.fs compiler/emit_pe64.fs compiler/sha256.fs compiler/emit_macho64.fs compiler/main.fs"
+COMP_SRCS="compiler/common.fsc compiler/host_linux.fsc compiler/host_cpu_x64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
 LOC=$(cat $COMP_SRCS | wc -l)
 N_FILES=$(echo $COMP_SRCS | wc -w)
 echo "  Codebase: $LOC lines across $N_FILES files"

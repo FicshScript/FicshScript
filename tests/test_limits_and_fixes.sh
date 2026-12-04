@@ -30,7 +30,7 @@ echo "=== Compiler Language Fixes & Scaling Limits Suite ==="
 # 1. Cross-file & forward const / enum / type resolution
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/xfile"
-cat > "$TMP/xfile/native_window.fs" << 'EOF'
+cat > "$TMP/xfile/native_window.fsc" << 'EOF'
 type NativeFlags = u32
 enum NativeKind {
     None = 0,
@@ -44,12 +44,12 @@ const NEV_LEN  = 4
 const NEV_MASK: NativeFlags = (0x10 as u32) | (0x20 as u32)
 EOF
 
-cat > "$TMP/xfile/window.fs" << 'EOF'
+cat > "$TMP/xfile/window.fsc" << 'EOF'
 import native_window
 import native_window as nw
 
 // Forward & cross-file references to consts, enums, and type aliases defined in
-// native_window.fs (which is lexed AFTER window.fs) and later in window.fs!
+// native_window.fsc (which is lexed AFTER window.fsc) and later in window.fsc!
 const EV_NONE = NEV_NONE
 const EV_QUIT = NEV_QUIT
 const EV_QUAL = nw.NEV_BASE + nw.NativeKind.Max
@@ -81,35 +81,35 @@ fn main() -> i64 {
     return 0
 }
 EOF
-"$FICSHC" -O2 -I "$TMP/xfile" "$TMP/xfile/window.fs" -o "$TMP/xfile/app"
+"$FICSHC" -O2 -I "$TMP/xfile" "$TMP/xfile/window.fsc" -o "$TMP/xfile/app"
 "$TMP/xfile/app"
 
 # Negative: cyclic const & cyclic type alias must fail cleanly
-cat > "$TMP/cyc_const.fs" << 'EOF'
+cat > "$TMP/cyc_const.fsc" << 'EOF'
 const A = B + 1
 const B = A + 1
 fn main() -> i64 { return A }
 EOF
-if "$FICSHC" "$TMP/cyc_const.fs" -o "$TMP/cyc_const" >/dev/null 2>&1; then
+if "$FICSHC" "$TMP/cyc_const.fsc" -o "$TMP/cyc_const" >/dev/null 2>&1; then
     echo "FAIL: cyclic const was accepted"
     exit 1
 fi
 
-cat > "$TMP/cyc_type.fs" << 'EOF'
+cat > "$TMP/cyc_type.fsc" << 'EOF'
 type A = B
 type B = A
 fn main() -> i64 { var x: A; return 0 }
 EOF
-if "$FICSHC" "$TMP/cyc_type.fs" -o "$TMP/cyc_type" >/dev/null 2>&1; then
+if "$FICSHC" "$TMP/cyc_type.fsc" -o "$TMP/cyc_type" >/dev/null 2>&1; then
     echo "FAIL: cyclic type alias was accepted"
     exit 1
 fi
 
-cat > "$TMP/bad_const_trail.fs" << 'EOF'
+cat > "$TMP/bad_const_trail.fsc" << 'EOF'
 const X = 123 bogus_trailing
 fn main() -> i64 { return X }
 EOF
-if "$FICSHC" "$TMP/bad_const_trail.fs" -o "$TMP/bad_const_trail" >/dev/null 2>&1; then
+if "$FICSHC" "$TMP/bad_const_trail.fsc" -o "$TMP/bad_const_trail" >/dev/null 2>&1; then
     echo "FAIL: malformed trailing token in const was accepted"
     exit 1
 fi
@@ -119,7 +119,7 @@ echo "  ok: cross-file & forward const/enum/type resolution (+ cycle/error check
 # 2. `as` casts in const expressions, parenthesized pointer types,
 #    and direct .field / slice / array access on struct-returning calls
 # ---------------------------------------------------------------------------
-cat > "$TMP/lang_fixes.fs" << 'EOF'
+cat > "$TMP/lang_fixes.fsc" << 'EOF'
 import std.mem
 
 const C_U32: u32 = 0x10 as u32
@@ -262,27 +262,27 @@ fn main() -> i64 {
 }
 EOF
 for mode in fast strict provenance off; do
-    "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors "$TMP/lang_fixes.fs" -o "$TMP/lang_fixes_$mode"
+    "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors "$TMP/lang_fixes.fsc" -o "$TMP/lang_fixes_$mode"
     "$TMP/lang_fixes_$mode"
 done
 
 # Negative: assigning to or taking address of rvalue call-return field must still be rejected
-cat > "$TMP/bad_rval_assign.fs" << 'EOF'
+cat > "$TMP/bad_rval_assign.fsc" << 'EOF'
 struct P { x: i64 }
 fn mk() -> P { return P { x: 1 } }
 fn main() -> i64 { mk().x = 2; return 0 }
 EOF
-if "$FICSHC" "$TMP/bad_rval_assign.fs" -o "$TMP/bad_rval_assign" >/dev/null 2>&1; then
+if "$FICSHC" "$TMP/bad_rval_assign.fsc" -o "$TMP/bad_rval_assign" >/dev/null 2>&1; then
     echo "FAIL: assigning to call-return struct field was accepted"
     exit 1
 fi
 
-cat > "$TMP/bad_rval_addr.fs" << 'EOF'
+cat > "$TMP/bad_rval_addr.fsc" << 'EOF'
 struct P { x: i64 }
 fn mk() -> P { return P { x: 1 } }
 fn main() -> i64 { let p = &mk().x; return p[0] }
 EOF
-if "$FICSHC" "$TMP/bad_rval_addr.fs" -o "$TMP/bad_rval_addr" >/dev/null 2>&1; then
+if "$FICSHC" "$TMP/bad_rval_addr.fsc" -o "$TMP/bad_rval_addr" >/dev/null 2>&1; then
     echo "FAIL: taking address of call-return struct field was accepted"
     exit 1
 fi
@@ -297,18 +297,18 @@ import sys, os
 d = sys.argv[1]
 # 150 CLI files + 150 transitively imported files = 300 total loaded files
 for i in range(150):
-    with open(os.path.join(d, f"imp_{i}.fs"), "w") as f:
+    with open(os.path.join(d, f"imp_{i}.fsc"), "w") as f:
         f.write(f"const IMP_C_{i} = {i + 1}\nfn imp_fn_{i}() -> i64 {{ return IMP_C_{i} }}\n")
 for i in range(150):
-    with open(os.path.join(d, f"cli_{i}.fs"), "w") as f:
+    with open(os.path.join(d, f"cli_{i}.fsc"), "w") as f:
         f.write(f"import imp_{i}\nfn cli_fn_{i}() -> i64 {{ return imp_fn_{i}() + 1000 }}\n")
-with open(os.path.join(d, "entry.fs"), "w") as f:
+with open(os.path.join(d, "entry.fsc"), "w") as f:
     f.write("fn main() -> i64 {\n")
     f.write("    let s = cli_fn_0() + cli_fn_127() + cli_fn_128() + cli_fn_149()\n")
     f.write("    if s != (1001 + 1128 + 1129 + 1150) { return 1 }\n")
     f.write("    return 0\n}\n")
 PY
-"$FICSHC" -O2 -I "$TMP/many_files" "$TMP/many_files"/cli_*.fs "$TMP/many_files/entry.fs" -o "$TMP/many_files/app"
+"$FICSHC" -O2 -I "$TMP/many_files" "$TMP/many_files"/cli_*.fsc "$TMP/many_files/entry.fsc" -o "$TMP/many_files/app"
 "$TMP/many_files/app"
 echo "  ok: 300 loaded files (151 CLI args + 150 transitive imports; exceeded old 128 & 256 caps)"
 
@@ -317,7 +317,7 @@ echo "  ok: 300 loaded files (151 CLI args + 150 transitive imports; exceeded ol
 #    >256 fields/struct (300 fields), >16K consts (HT rehash), >8K globals (HT rehash),
 #    and >300K IR insts (growing g_ir + deferred reclamation)
 # ---------------------------------------------------------------------------
-python3 - "$TMP/big_tables.fs" << 'PY'
+python3 - "$TMP/big_tables.fsc" << 'PY'
 import sys
 out = sys.argv[1]
 with open(out, "w") as f:
@@ -359,7 +359,7 @@ fn main() -> i64 {
 }
 """)
 PY
-"$FICSHC" -O2 --memory=fast "$TMP/big_tables.fs" -o "$TMP/big_tables"
+"$FICSHC" -O2 --memory=fast "$TMP/big_tables.fsc" -o "$TMP/big_tables"
 "$TMP/big_tables"
 echo "  ok: >800K tokens, 17K consts, 8.5K globals, 4.2K structs, 300-field struct, 9K fns, >72K slots, >350K IR insts"
 
@@ -367,7 +367,7 @@ echo "  ok: >800K tokens, 17K consts, 8.5K globals, 4.2K structs, 300-field stru
 # 5. Scaling test C: Single huge function exceeding per-fn audit & backend caps
 #    (>64 allocs, >1024 basic blocks, >256 slots, >256 returns, >1024 labels)
 # ---------------------------------------------------------------------------
-python3 - "$TMP/big_fn_ok.fs" "$TMP/big_fn_leak.fs" << 'PY'
+python3 - "$TMP/big_fn_ok.fsc" "$TMP/big_fn_leak.fsc" << 'PY'
 import sys
 ok_path, leak_path = sys.argv[1], sys.argv[2]
 
@@ -402,12 +402,12 @@ def emit(path, inject_leak):
 emit(ok_path, False)
 emit(leak_path, True)
 PY
-"$FICSHC" -O2 --memory=fast --mem-warnings-as-errors "$TMP/big_fn_ok.fs" -o "$TMP/big_fn_ok"
+"$FICSHC" -O2 --memory=fast --mem-warnings-as-errors "$TMP/big_fn_ok.fsc" -o "$TMP/big_fn_ok"
 "$TMP/big_fn_ok"
 # Also verify AArch64 backend handles >256 returns and >1024 labels cleanly
-"$FICSHC" -O2 --target=aarch64-linux "$TMP/big_fn_ok.fs" -o "$TMP/big_fn_ok_arm64"
+"$FICSHC" -O2 --target=aarch64-linux "$TMP/big_fn_ok.fsc" -o "$TMP/big_fn_ok_arm64"
 # Verify mem_audit actually audits past block #1024 / alloc #64 and catches leak at alloc #75!
-if "$FICSHC" -O2 "$TMP/big_fn_leak.fs" -o "$TMP/big_fn_leak" >/dev/null 2>&1; then
+if "$FICSHC" -O2 "$TMP/big_fn_leak.fsc" -o "$TMP/big_fn_leak" >/dev/null 2>&1; then
     echo "FAIL: mem_audit missed definite leak at alloc #75 in >1024-block function"
     exit 1
 fi
@@ -417,7 +417,7 @@ echo "  ok: single fn with 80 allocs, 300 slots, 300 returns, >1200 blocks (x64+
 # 6. Float literals convert exactly (round half to even, subnormals, overflow,
 #    leading zeros not counted against precision, ties beyond 19 digits)
 # ---------------------------------------------------------------------------
-cat > "$TMP/float_lits.fs" << 'EOF'
+cat > "$TMP/float_lits.fsc" << 'EOF'
 union B64 { f: f64, u: u64 }
 union B32 { f: f32, u: u32 }
 
@@ -450,7 +450,7 @@ fn main() -> i64 {
     return 0
 }
 EOF
-"$FICSHC" -O2 --mem-warnings-as-errors "$TMP/float_lits.fs" -o "$TMP/float_lits"
+"$FICSHC" -O2 --mem-warnings-as-errors "$TMP/float_lits.fsc" -o "$TMP/float_lits"
 "$TMP/float_lits"
 echo "  ok: float literals convert exactly (ties, subnormals, overflow, 36-digit fractions)"
 
@@ -464,12 +464,12 @@ TIMEOUT=""
 if command -v timeout >/dev/null 2>&1; then TIMEOUT="timeout 60"; fi
 expect_dup() {
     local name="$1" src="$2" out
-    printf '%b' "$src" > "$TMP/$name.fs"
-    if out=$($TIMEOUT "$FICSHC" "$TMP/$name.fs" -o "$TMP/$name" 2>&1); then
+    printf '%b' "$src" > "$TMP/$name.fsc"
+    if out=$($TIMEOUT "$FICSHC" "$TMP/$name.fsc" -o "$TMP/$name" 2>&1); then
         echo "FAIL: duplicate declaration accepted ($name)"
         exit 1
     fi
-    if ! printf '%s\n' "$out" | grep -q "$name.fs:2\]: duplicate declaration of .*previous .* declaration at .*$name.fs:1)"; then
+    if ! printf '%s\n' "$out" | grep -q "$name.fsc:2\]: duplicate declaration of .*previous .* declaration at .*$name.fsc:1)"; then
         echo "FAIL: wrong diagnostic for $name: $out"
         exit 1
     fi
@@ -488,9 +488,9 @@ expect_dup dup_val_ns  'const f = 1\nfn f() -> i64 { return 2 }\nfn main() -> i6
 expect_dup dup_type_ns 'struct S { a: i64 }\nenum S { X }\nfn main() -> i64 { return 0 }\n'
 
 mkdir -p "$TMP/dupmod"
-printf 'const SHARED = 3\nfn dm_a() -> i64 { return SHARED }\n' > "$TMP/dupmod/a.fs"
-printf 'const SHARED = 4\nfn dm_b() -> i64 { return SHARED }\n' > "$TMP/dupmod/b.fs"
-cat > "$TMP/dup_ok.fs" << 'EOF'
+printf 'const SHARED = 3\nfn dm_a() -> i64 { return SHARED }\n' > "$TMP/dupmod/a.fsc"
+printf 'const SHARED = 4\nfn dm_b() -> i64 { return SHARED }\n' > "$TMP/dupmod/b.fsc"
+cat > "$TMP/dup_ok.fsc" << 'EOF'
 import build.limits_fixes_tmp.dupmod.a
 import build.limits_fixes_tmp.dupmod.b
 @cfg(os == "linux")
@@ -512,16 +512,16 @@ fn main() -> i64 {
     return PLAT + (h.tag as i64) + Pair() - 3
 }
 EOF
-$TIMEOUT "$FICSHC" "$TMP/dup_ok.fs" -o "$TMP/dup_ok"
+$TIMEOUT "$FICSHC" "$TMP/dup_ok.fsc" -o "$TMP/dup_ok"
 "$TMP/dup_ok"
 
 # The entry file also imports itself under its module path: lexed once, not twice
-cat > "$TMP/self_import.fs" << 'EOF'
+cat > "$TMP/self_import.fsc" << 'EOF'
 import build.limits_fixes_tmp.self_import
 const SELF_K = 5
 fn main() -> i64 { return SELF_K - 5 }
 EOF
-$TIMEOUT "$FICSHC" "./build/limits_fixes_tmp/self_import.fs" -o "$TMP/self_import"
+$TIMEOUT "$FICSHC" "./build/limits_fixes_tmp/self_import.fsc" -o "$TMP/self_import"
 "$TMP/self_import"
 echo "  ok: duplicate declarations rejected with both locations; @cfg variants, modules, namespaces, path spellings fine"
 

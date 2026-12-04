@@ -10,8 +10,8 @@ This guide covers installing or building `ficshc` and walks through the language
 
 Download the archive for your platform from [Releases](https://github.com/FicshScript/FicshScript/releases) and extract it. `std/` sits next to the compiler binary and is picked up automatically.
 
-- Linux / macOS: `./ficshc hello.fs -o hello`
-- Windows: `.\ficshc.exe hello.fs -o hello.exe` (defaults to `--target=x86_64-windows`)
+- Linux / macOS: `./ficshc hello.fsc -o hello`
+- Windows: `.\ficshc.exe hello.fsc -o hello.exe` (defaults to `--target=x86_64-windows`)
 
 ### Building from source
 
@@ -31,11 +31,13 @@ To run the full regression suite locally (takes ~20-30 seconds):
 ./tests/run_all.sh
 ```
 
-Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fs` file, the directory containing the `ficshc` executable, and its parent directory (so `import std.io` works without extra flags in both release bundles and repository checkouts).
+Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fsc` file, the directory containing the `ficshc` executable, and its parent directory (so `import std.io` works without extra flags in both release bundles and repository checkouts).
+
+Note on file extensions: FicshScript source files use `.fsc`. The legacy `.fs` extension (which clashes with F#) is still accepted for existing code, both for files on the command line and for imported modules, but each build that loads one prints a single warning such as `ficshc warning: 12 source files use the legacy .fs extension (first: src/main.fs); rename to .fsc, the recommended extension`. When `m.fsc` and `m.fs` sit in the same directory, `import m` loads `m.fsc`.
 
 ## 2. Hello World and CLI Arguments
 
-Create `hello.fs`:
+Create `hello.fsc`:
 
 ```ficsh
 import std.io
@@ -49,7 +51,7 @@ fn main() -> i64 {
 Compile and run:
 
 ```bash
-./build/ficshc hello.fs -o hello
+./build/ficshc hello.fsc -o hello
 ./hello
 ```
 
@@ -333,11 +335,11 @@ fn main() -> i64 {
 Compile the same file for any supported target without external SDKs or linkers:
 
 ```bash
-./build/ficshc platform.fs -o platform
-./build/ficshc --target=x86_64-windows platform.fs -o platform.exe
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 platform.fs -o platform_mac
-./build/ficshc --target=aarch64-linux platform.fs -o platform_arm64
-./build/ficshc --target=aarch64-android platform.fs -o platform_android
+./build/ficshc platform.fsc -o platform
+./build/ficshc --target=x86_64-windows platform.fsc -o platform.exe
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 platform.fsc -o platform_mac
+./build/ficshc --target=aarch64-linux platform.fsc -o platform_arm64
+./build/ficshc --target=aarch64-android platform.fsc -o platform_android
 ```
 
 To build a C-callable shared library (`.so` on Linux/Android, `.dylib` on macOS), mark exported functions with `@export` and pass `--shared`:
@@ -350,8 +352,8 @@ fn fs_add(a: i64, b: i64) -> i64 {
 ```
 
 ```bash
-./build/ficshc --shared --soname libmath_fs.so.1 math_lib.fs -o libmath_fs.so
-./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libmath_fs.dylib math_lib.fs -o libmath_fs.dylib
+./build/ficshc --shared --soname libmath_fs.so.1 math_lib.fsc -o libmath_fs.so
+./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libmath_fs.dylib math_lib.fsc -o libmath_fs.dylib
 ```
 
 ## 9. C FFI

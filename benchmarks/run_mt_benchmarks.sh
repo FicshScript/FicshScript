@@ -46,7 +46,7 @@ for mode_flags in \
     "--single-threaded --memory=fast" \
     "--memory=fast"
 do
-    ./build/ficshc -O2 --cpu=baseline $mode_flags benchmarks/bench_mt.fs -o build/bench/bench_st 2>/dev/null
+    ./build/ficshc -O2 --cpu=baseline $mode_flags benchmarks/bench_mt.fsc -o build/bench/bench_st 2>/dev/null
     printf "  %-34s : " "$mode_flags"
     if command -v taskset >/dev/null 2>&1 && [ -n "$FIRST_CPU" ]; then
         taskset -c "$FIRST_CPU" ./build/bench/bench_st | grep "Single-thread pre-MT" | sed 's/.*alloc+free: //'
@@ -57,7 +57,7 @@ done
 
 echo ""
 echo "--- [B] Physical-Core Pinned Scaling (taskset -c $PIN_LIST, --memory=off) ---"
-./build/ficshc -O2 --cpu=baseline --memory=off benchmarks/bench_mt.fs -o build/bench/bench_mt_off 2>/dev/null
+./build/ficshc -O2 --cpu=baseline --memory=off benchmarks/bench_mt.fsc -o build/bench/bench_mt_off 2>/dev/null
 if command -v taskset >/dev/null 2>&1 && [ -n "$PIN_LIST" ]; then
     taskset -c "$PIN_LIST" ./build/bench/bench_mt_off
 else
@@ -66,7 +66,7 @@ fi
 
 echo ""
 echo "--- [C] Physical-Core Pinned Scaling (taskset -c $PIN_LIST, --memory=fast DEFAULT) ---"
-./build/ficshc -O2 --cpu=baseline --memory=fast benchmarks/bench_mt.fs -o build/bench/bench_mt_fast 2>/dev/null
+./build/ficshc -O2 --cpu=baseline --memory=fast benchmarks/bench_mt.fsc -o build/bench/bench_mt_fast 2>/dev/null
 if command -v taskset >/dev/null 2>&1 && [ -n "$PIN_LIST" ]; then
     taskset -c "$PIN_LIST" ./build/bench/bench_mt_fast
 else

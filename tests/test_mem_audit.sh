@@ -22,8 +22,8 @@ HDR='@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
 
 expect_ok() {
     name="$1"; flags="$2"; body="$3"
-    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fs"
-    out=$("$FICSHC" $flags "$TMP/t.fs" -o "$TMP/t.bin" 2>&1)
+    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fsc"
+    out=$("$FICSHC" $flags "$TMP/t.fsc" -o "$TMP/t.bin" 2>&1)
     rc=$?
     if [ "$rc" -eq 0 ]; then
         PASS=$((PASS + 1))
@@ -35,8 +35,8 @@ expect_ok() {
 
 expect_err() {
     name="$1"; flags="$2"; pat="$3"; body="$4"
-    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fs"
-    out=$("$FICSHC" $flags "$TMP/t.fs" -o "$TMP/t.bin" 2>&1)
+    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fsc"
+    out=$("$FICSHC" $flags "$TMP/t.fsc" -o "$TMP/t.bin" 2>&1)
     rc=$?
     if [ "$rc" -ne 0 ] && echo "$out" | grep -qi "$pat"; then
         PASS=$((PASS + 1))
@@ -48,8 +48,8 @@ expect_err() {
 
 expect_warn_ok() {
     name="$1"; pat="$2"; body="$3"
-    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fs"
-    out=$("$FICSHC" "$TMP/t.fs" -o "$TMP/t.bin" 2>&1)
+    printf "%s\n%s\n" "$HDR" "$body" > "$TMP/t.fsc"
+    out=$("$FICSHC" "$TMP/t.fsc" -o "$TMP/t.bin" 2>&1)
     rc=$?
     if [ "$rc" -eq 0 ] && echo "$out" | grep -qi "$pat"; then
         PASS=$((PASS + 1))

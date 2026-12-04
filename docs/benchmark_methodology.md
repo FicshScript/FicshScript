@@ -43,7 +43,7 @@ Single-threaded quick suite and multithreading scaling suite:
 
 ## 2. Measurement Protocol
 
-1. **Identical benchmark sources across versions**: The six `.fs` benchmark kernels (`bench_simd`, `bench_simd_avx2`, `bench_int`, `bench_matmul`, `bench_hash`, `bench_mem_modes`) have had no functional code changes since `v26.1.0.1` (only header comment formatting). Each historical release runs from its own extracted release directory so `import std.*` resolves against that release's own bundled `std/`.
+1. **Identical benchmark sources across versions**: The six `.fsc` benchmark kernels (`bench_simd`, `bench_simd_avx2`, `bench_int`, `bench_matmul`, `bench_hash`, `bench_mem_modes`) have had no functional code changes since `v26.1.0.1` (only header comment formatting). Each historical release runs from its own extracted release directory so `import std.*` resolves against that release's own bundled `std/`.
 2. **Warmup and interleaved rounds**: Every compiled binary executes one untimed warmup pass before measurement. Timed rounds interleave all configurations of a workload in round-robin order, alternating forward and reverse order on successive rounds to cancel thermal or boost-clock drift. Compute workloads run `n = 7` timed trials; sub-millisecond `bench_mem_modes` runs `n = 15` timed trials (except legacy >10 ms strict/provenance configs, `n = 7`). Medians are reported below; min, max, mean, stddev, and raw per-trial samples are recorded in the JSON/CSV files.
 3. **Compile time and binary size**: Primary `-O2` configurations measure median wall-clock compile time over 5 invocations and record exact output ELF64 file size in bytes.
 4. **Checksum verification**: Every workload prints a deterministic output checksum verified across all compilers, versions, optimization levels, and memory modes.
@@ -147,9 +147,9 @@ Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) ru
 | Static auditor & runtime memory traps | `test_mem_audit.sh` (48), `test_mem_rt.sh` (22), `trap_*.exe` | Verified (70/70) | Verified (4/4) | - |
 | 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (221/221) | Shared compiler/IR | Shared compiler/IR |
 | S1-S6 torture, 16T fault injection, differential fuzzer, opt adversary, strict dogfood, overhead gates | `tests/mem_stress/run_stress.sh` | Verified (S1-S6) | Shared compiler/IR | Shared compiler/IR |
-| Atomic widths, MP and `seq_cst` Store-Buffering litmus | `test_mt_litmus.fs` | Verified (32/32) | Verified (`fast` & `off`) | Verified |
-| 8-thread sync and allocator stress | `test_mt_stress.fs` | Verified (all 6 modes) | Verified (all 4 modes) | Verified |
-| Randomized allocator, 3-stage cross-thread frees, 1.5s soak | `test_mt_hardening.fs` | Verified (all 4 modes) | Verified (all 4 modes) | Verified |
+| Atomic widths, MP and `seq_cst` Store-Buffering litmus | `test_mt_litmus.fsc` | Verified (32/32) | Verified (`fast` & `off`) | Verified |
+| 8-thread sync and allocator stress | `test_mt_stress.fsc` | Verified (all 6 modes) | Verified (all 4 modes) | Verified |
+| Randomized allocator, 3-stage cross-thread frees, 1.5s soak | `test_mt_hardening.fsc` | Verified (all 4 modes) | Verified (all 4 modes) | Verified |
 | Shared libraries (`--shared`) and `dlopen`/`dlsym` | `test_cross_targets.sh`, CI | Verified (`.so`, MT pthread) | N/A (PE `.exe` only) | Verified (`.dylib` + `codesign`) |
 | Mach-O ad-hoc SHA-256 code signatures | `codesign --verify --strict` | Verified (Python checker) | N/A | Verified (ARM64 & x86-64) |
 | `aarch64-linux` (64 KB) & `aarch64-android` (16 KB Bionic JNI `.so`) | `test_cross_targets.sh` | Verified (`readelf` + `llvm-objdump`) | N/A | N/A |
