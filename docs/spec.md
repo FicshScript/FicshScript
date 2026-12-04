@@ -1,4 +1,4 @@
-# FicshScript Language & Toolchain Specification (26.1.2.2)
+# FicshScript Language & Toolchain Specification (26.1.3.0)
 
 FicshScript is a low-level native systems programming language compiled by `ficshc` directly to x86-64 and AArch64 machine code (Linux ELF64, Android ARMv8-A ELF64, Windows PE32+, and macOS Mach-O 64) with no external compiler, assembler, or linker.
 
