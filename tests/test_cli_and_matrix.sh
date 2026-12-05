@@ -99,6 +99,18 @@ check_reject "misplaced_packed_on_fn" '@packed fn main() -> i64 { return 0 }\n'
 check_reject "misplaced_inline_on_struct" '@inline(always) struct P { x: i64 }\nfn main() -> i64 { return 0 }\n'
 check_reject "bad_fnptr_effect_attr" 'fn main() -> i64 { var f: @bogus(0) fn(*u8); return 0 }\n'
 check_reject "bad_fnptr_effect_extra_tok" 'fn main() -> i64 { var f: @free(0 1) fn(*u8); return 0 }\n'
+check_reject "global_ptr_eq_zero" 'var g: *u8 = 0\nfn main() -> i64 { return 0 }\n'
+check_reject "global_ptr_eq_int" 'var g: *u8 = 42\nfn main() -> i64 { return 0 }\n'
+check_reject "global_arr_eq_zero" 'var g: [4]u8 = 0\nfn main() -> i64 { return 0 }\n'
+check_reject "global_f64_eq_int" 'var g: f64 = 1\nfn main() -> i64 { return 0 }\n'
+
+# Positive global init checks: recursive nested struct + array + f32 + null ptr
+printf 'struct Inner { a: i32, b: [2]i16 }\nstruct Outer { tag: u8, inner: Inner, w: f32, p: *u8 }\nvar g_out: Outer = Outer { tag: 7 as u8, inner: Inner { a: 100 as i32, b: [3 as i16, 4 as i16] }, w: 2.5f32, p: null }\nvar g_f: f64 = 1.5\nfn main() -> i64 {\n    if g_out.tag != (7 as u8) { return 1 }\n    if g_out.inner.a != (100 as i32) { return 2 }\n    if g_out.inner.b[0] != (3 as i16) || g_out.inner.b[1] != (4 as i16) { return 3 }\n    if g_out.w != 2.5f32 { return 4 }\n    if g_out.p != null { return 5 }\n    if g_f != 1.5 { return 6 }\n    return 0\n}\n' > "$WORK/glob_rec_init.fsc"
+if "$FICSHC" -I "$ROOT" "$WORK/glob_rec_init.fsc" -o "$WORK/glob_rec_init.bin" >/dev/null 2>&1 && "$WORK/glob_rec_init.bin"; then
+    record_pass
+else
+    record_fail "global_recursive_struct_init" "compile or runtime failed"
+fi
 
 # Positive syntax checks: trailing commas + balanced multi-line defer
 printf 'fn add_pair[T,](a: T, b: T,) -> T { return a + b }\nfn bump(p: *i64, d: i64,) { p[0] = p[0] + d }\nfn main() -> i64 {\n    var acc: i64 = 0\n    {\n        defer bump(\n            &acc,\n            add_pair[i64,](10, 32,),\n        )\n    }\n    if acc != 42 { return 1 }\n    return 0\n}\n' > "$WORK/punct_defer.fsc"
