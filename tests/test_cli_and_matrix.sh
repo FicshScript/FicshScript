@@ -397,6 +397,13 @@ check_reject "old_asm_rdtsc_removed" 'fn main() -> i64 { var t: u64 = 0; asm { "
 check_reject "empty_asm_rejected" 'fn main() -> i64 { asm { }; return 0 }\n'
 check_reject "asm_dw_on_x64_rejected" 'fn main() -> i64 { asm { dw 0xD503201F }; return 0 }\n'
 check_reject "unclosed_top_when_rejected" 'when os == "linux" { fn main() -> i64 { return 0 }\n'
+check_reject "legacy_cfg_removed" '@cfg(os == "linux")\nfn main() -> i64 { return 0 }\n'
+check_reject "legacy_comptime_removed" 'fn main() -> i64 { comptime if os == "linux" { return 0 }; return 1 }\n'
+check_reject "legacy_syscall_removed" 'fn main() -> i64 { return syscall(39) }\n'
+check_reject "legacy_cpuid_removed" 'fn main() -> i64 { var r: [4]u32; return __cpuid(0, 0, &r[0]) }\n'
+check_reject "legacy_xgetbv_removed" 'fn main() -> i64 { return __xgetbv(0) as i64 }\n'
+check_reject "when_unknown_key_rejected" 'when bogus_key == "x" { fn main() -> i64 { return 0 } }\nfn main() -> i64 { return 0 }\n'
+check_reject "when_non_string_val_rejected" 'when os == 123 { fn main() -> i64 { return 0 } }\nfn main() -> i64 { return 0 }\n'
 
 cat > "$WORK/intrinsics_when_pos.fsc" << 'EOF'
 when os == "windows" {
@@ -412,9 +419,10 @@ when os == "windows" {
     const PLAT_TAG = 99
 }
 
-// Unprefixed sqrt and fma are now ordinary user identifiers
+// Unprefixed sqrt, fma, syscall, and comptime are now ordinary user identifiers
 fn sqrt(x: i64) -> i64 { return x + 100 }
 fn fma(a: i64, b: i64, c: i64) -> i64 { return a * b + c }
+fn syscall(x: i64) -> i64 { let comptime = x * 2; return comptime }
 
 fn read_const_atomic(p: *const i64) -> i64 {
     return @atomic_load(p, acquire)
@@ -422,7 +430,7 @@ fn read_const_atomic(p: *const i64) -> i64 {
 
 fn main() -> i64 {
     if PLAT_TAG != 42 { return 1 }
-    if sqrt(5) != 105 || fma(3, 4, 5) != 17 { return 2 }
+    if sqrt(5) != 105 || fma(3, 4, 5) != 17 || syscall(21) != 42 { return 2 }
 
     var st_tag: i64 = 0
     when os == "windows" {
