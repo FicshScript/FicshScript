@@ -50,14 +50,14 @@ FicshScript source files use the `.fsc` extension. The older `.fs` extension, wh
 
 ### Building from source
 
-FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.1.3.2`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
+FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.2.0.0`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
 
 ```bash
 # Fetch the SHA-256-verified previous release and self-host stage2 == stage3
 ./build.sh --fetch
 
 # Or pass a local ficshc binary explicitly
-./build.sh /path/to/ficshc-26.1.0.0
+./build.sh /path/to/ficshc
 
 # Run the regression suite
 ./tests/run_all.sh
@@ -76,11 +76,12 @@ Compile native binaries or cross-compile from any host:
 ./build/ficshc --target=aarch64-android --shared -O2 lib.fsc -o libmy_jni.so
 ```
 
-To rebuild the compiler all the way from the original 252-byte hex0 seed without any prebuilt binary, start from tag [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) (the final from-scratch hex-bootstrapped release) and build forward:
+To rebuild the compiler all the way from the original 252-byte hex0 seed without any prebuilt binary, start from tag [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) (the final from-scratch hex-bootstrapped release) and step forward along the `PREV_RELEASE` chain (including the `v26.1.3.2` syntax-transfer release):
 
 ```bash
-git checkout v26.1.0.0 && ./bootstrap.sh && cp build/ficshc /tmp/ficshc-26.1.0.0
-git checkout main && ./build.sh /tmp/ficshc-26.1.0.0
+git checkout v26.1.0.0 && ./bootstrap.sh && cp build/ficshc /tmp/ficshc-prev
+# Step forward through each release tag referenced by PREV_RELEASE up to v26.1.3.2, then:
+git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 ```
 
 ## Documentation

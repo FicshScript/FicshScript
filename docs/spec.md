@@ -1,4 +1,4 @@
-# FicshScript Language & Toolchain Specification (26.1.3.2)
+# FicshScript Language & Toolchain Specification (26.2.0.0)
 
 FicshScript is a low-level native systems programming language compiled by `ficshc` directly to x86-64 and AArch64 machine code (Linux ELF64, Android ARMv8-A ELF64, Windows PE32+, and macOS Mach-O 64) with no external compiler, assembler, or linker.
 
@@ -7,7 +7,7 @@ The design pairs unrestricted raw pointers and manual memory management with sta
 ## 1. Lexical Structure
 
 - Comments: `//` line comments and non-nesting `/* ... */` block comments.
-- Keywords (31): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when` (legacy `syscall`, `comptime`, `__cpuid`, `__xgetbv` remain accepted during `26.1.3.2` and are superseded by `@syscall`, `when`, `@cpuid`, `@xgetbv`).
+- Keywords (31): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 - Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), with optional explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `255u8`, `-128i8`). Unsuffixed integer literals adapt to the expected integer type in declarations, assignments, calls, returns, and binary operations (with compile-time range checking), defaulting to `i64` when unconstrained.
 - Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Unsuffixed float literals adapt to `f32` or `f64` from context and default to `f64`; suffixes `f32` and `f64` force an exact type. Literals are converted exactly with round-half-to-even (subnormals included; values past `f64` range become `inf`).
 - Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\\'`. Unsuffixed byte value `0..255` adapting to integer contexts (default `i64`).

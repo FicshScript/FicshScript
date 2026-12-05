@@ -277,9 +277,9 @@ fn main() -> i64 {
     let buf = heap_alloc(64)
     if buf == null { return 1 }
     defer heap_free(buf)
-    buf[0] = 'O' as u8
-    buf[1] = 'K' as u8
-    buf[2] = 0 as u8
+    buf[0] = 'O'
+    buf[1] = 'K'
+    buf[2] = 0
     io_println(buf)
 
     var arena: Arena

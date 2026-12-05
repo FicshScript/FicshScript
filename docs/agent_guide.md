@@ -1,6 +1,6 @@
-# FicshScript Guide for AI Coding Agents (`ficshc` 26.1.3.2)
+# FicshScript Guide for AI Coding Agents (`ficshc` 26.2.0.0)
 
-This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.1.3.2 compiler and `std/` sources.
+This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.2.0.0 compiler and `std/` sources.
 
 ## 1. Hard Rules: Do Not Hallucinate
 
@@ -24,8 +24,6 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 
 ### Keywords (31)
 `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
-
-(Legacy `syscall`, `comptime`, `__cpuid`, `__xgetbv` remain accepted during `26.1.3.2`, superseded by `@syscall`, `when`, `@cpuid`, `@xgetbv`.)
 
 ### Comments and Separators
 - `// line comment` and non-nesting `/* block comment */`.

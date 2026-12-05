@@ -293,7 +293,7 @@ Constants: `AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, `SOL_SOCKET` (`0x
 |---|---|
 | `net_init()` | Calls `WSAStartup(0x0202)` on Windows; no-op on POSIX targets. |
 | `net_htons(v: u16) -> u16` | Host-to-network 16-bit byte swap. |
-| `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32` | Packs 4 octets into network byte order (e.g. `net_ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)`). |
+| `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32` | Packs 4 octets into network byte order (e.g. `net_ipv4(127, 0, 0, 1)`). |
 | `net_make_addr(ip: u32, port: u16) -> SockAddrIn` | Constructs an IPv4 `SockAddrIn`. |
 | `net_tcp_socket() -> i64` | Creates an `AF_INET`/`SOCK_STREAM` socket (`< 0` on error). |
 | `net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64` | Creates, enables `SO_REUSEADDR` (POSIX), binds, and listens. |
