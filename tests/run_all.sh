@@ -221,10 +221,10 @@ echo ""
 echo "[9/13] Running multithreading tests (atomics, litmus, stress, hardening, TSan)..."
 # 9a. Verify compile-time rejection of invalid atomic memory orderings
 for bad_code in \
-    'fn main() -> i64 { var x: i64 = 0; return atomic_load_ord(&x, 2) }' \
-    'fn main() -> i64 { var x: i64 = 0; atomic_store_ord(&x, 1, 1); return 0 }' \
-    'fn main() -> i64 { var x: i64 = 0; var e: i64 = 0; atomic_cas_ord(&x, &e, 1, 2, 1); return 0 }' \
-    'fn main() -> i64 { atomic_fence_ord(0); return 0 }'
+    'fn main() -> i64 { var x: i64 = 0; return @atomic_load(&x, release) }' \
+    'fn main() -> i64 { var x: i64 = 0; @atomic_store(&x, 1, acquire); return 0 }' \
+    'fn main() -> i64 { var x: i64 = 0; var e: i64 = 0; @atomic_cas(&x, &e, 1, release, acquire); return 0 }' \
+    'fn main() -> i64 { @atomic_fence(relaxed); return 0 }'
 do
     printf '%s\n' "$bad_code" > build/tmp_bad_ord.fsc
     if ./build/ficshc build/tmp_bad_ord.fsc -o build/tmp_bad_ord >/dev/null 2>&1; then

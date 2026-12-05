@@ -102,7 +102,7 @@ expect_err "const_array_neg_oob" "" "out of bounds" 'fn main() -> i64 { var a: [
 expect_err "const_neg_alloc_size" "" "negative" 'fn main() -> i64 { let p = malloc(-16); if p != null { free(p) }; return 0 }'
 expect_warn_ok "loop_overwrite_leak_warn" "loop" 'fn f(n: i64) -> i64 { var p: *u8 = null; for i in 0..n { p = malloc(16) }; if p != null { free(p) }; return 0 } fn main() -> i64 { return f(3) }'
 expect_err "loop_overwrite_leak_werror" "--mem-warnings-as-errors" "loop" 'fn f(n: i64) -> i64 { var p: *u8 = null; for i in 0..n { p = malloc(16) }; if p != null { free(p) }; return 0 } fn main() -> i64 { return f(3) }'
-expect_err "atomic_uaf" "" "atomic" 'fn main() -> i64 { let p = malloc(16) as *i64; free(p as *u8); return atomic_load(p) }'
+expect_err "atomic_uaf" "" "atomic" 'fn main() -> i64 { let p = malloc(16) as *i64; free(p as *u8); return @atomic_load(p, seq_cst) }'
 expect_err "store_freed_ptr_uaf" "" "already-freed" 'struct H { p: *u8 } fn main() -> i64 { var h: H; let p = malloc(16); free(p); h.p = p; return 0 }'
 expect_err "interproc_ret_alloc_leak" "" "leak" 'fn make() -> *u8 { return malloc(32) } fn main() -> i64 { let p = make(); return 0 }'
 expect_err "interproc_free_uaf" "" "use-after-free" 'fn drop_it(p: *u8) { free(p) } fn main() -> i64 { let p = malloc(32); drop_it(p); p[0] = 1 as u8; return 0 }'

@@ -382,6 +382,111 @@ else
     record_fail "loop_and_for_positive" "compile or runtime failed"
 fi
 
+# @intrinsics, 11 @atomic_*, raw asm { db / dw }, and unified when ... else when
+check_reject "unknown_at_intrinsic" 'fn main() -> i64 { return @not_an_intrinsic() }\n'
+check_reject "old_atomic_load_removed" 'fn main() -> i64 { var x: i64 = 0; return atomic_load(&x) }\n'
+check_reject "old_atomic_ord_removed" 'fn main() -> i64 { var x: i64 = 0; return atomic_load_ord(&x, 0) }\n'
+check_reject "atomic_unknown_ordering" 'fn main() -> i64 { var x: i64 = 0; return @atomic_load(&x, bogus) }\n'
+check_reject "atomic_load_release_bad" 'fn main() -> i64 { var x: i64 = 0; return @atomic_load(&x, release) }\n'
+check_reject "atomic_store_acquire_bad" 'fn main() -> i64 { var x: i64 = 0; @atomic_store(&x, 1, acquire); return 0 }\n'
+check_reject "atomic_cas_fail_stronger" 'fn main() -> i64 { var x: i64 = 0; var e: i64 = 0; let _ = @atomic_cas(&x, &e, 1, release, acquire); return 0 }\n'
+check_reject "atomic_fence_relaxed_bad" 'fn main() -> i64 { @atomic_fence(relaxed); return 0 }\n'
+check_reject "atomic_store_const_ptr_bad" 'fn f(p: *const i64) { @atomic_store(p, 1, release) }\nfn main() -> i64 { return 0 }\n'
+check_reject "old_asm_pause_removed" 'fn main() -> i64 { asm { "pause" }; return 0 }\n'
+check_reject "old_asm_rdtsc_removed" 'fn main() -> i64 { var t: u64 = 0; asm { "rdtsc" : "=a"(t) }; return t as i64 }\n'
+check_reject "empty_asm_rejected" 'fn main() -> i64 { asm { }; return 0 }\n'
+check_reject "asm_dw_on_x64_rejected" 'fn main() -> i64 { asm { dw 0xD503201F }; return 0 }\n'
+check_reject "unclosed_top_when_rejected" 'when os == "linux" { fn main() -> i64 { return 0 }\n'
+
+cat > "$WORK/intrinsics_when_pos.fsc" << 'EOF'
+when os == "windows" {
+    import totally.nonexistent.win32.module
+    const PLAT_TAG = 1
+} else when os == "linux" {
+    when arch == "x86_64" {
+        const PLAT_TAG = 42
+    } else {
+        const PLAT_TAG = 43
+    }
+} else {
+    const PLAT_TAG = 99
+}
+
+// Unprefixed sqrt and fma are now ordinary user identifiers
+fn sqrt(x: i64) -> i64 { return x + 100 }
+fn fma(a: i64, b: i64, c: i64) -> i64 { return a * b + c }
+
+fn read_const_atomic(p: *const i64) -> i64 {
+    return @atomic_load(p, acquire)
+}
+
+fn main() -> i64 {
+    if PLAT_TAG != 42 { return 1 }
+    if sqrt(5) != 105 || fma(3, 4, 5) != 17 { return 2 }
+
+    var st_tag: i64 = 0
+    when os == "windows" {
+        st_tag = 1
+    } else when os == "linux" && arch == "x86_64" {
+        st_tag = 77
+    } else {
+        st_tag = 2
+    }
+    if st_tag != 77 { return 3 }
+
+    // Hardware intrinsics + raw asm { db }
+    let t0 = @rdtsc()
+    @pause()
+    @nop()
+    @mfence()
+    @lfence()
+    @sfence()
+    asm { db 0x90, 0x90 }
+    let t1 = @rdtsc()
+    if t1 < t0 { return 4 }
+    if @bswap64(0x0102030405060708u64) != 0x0807060504030201u64 { return 5 }
+    if @bswap32(0x12345678u32) != 0x78563412u32 { return 6 }
+    if @bsr(0x80u64) != 7u64 || @bsf(0x80u64) != 7u64 { return 7 }
+    let sq = @sqrt(9.0)
+    if sq < 2.999 || sq > 3.001 { return 8 }
+    let sq32 = @sqrt(9.0f32)
+    if sq32 < 2.999f32 || sq32 > 3.001f32 { return 9 }
+
+    // All 11 @atomic_* intrinsics
+    var cell: i64 = 10
+    @atomic_store(&cell, 20, release)
+    if read_const_atomic(&cell) != 20 { return 10 }
+    if @atomic_xchg(&cell, 30, acq_rel) != 20 { return 11 }
+    var exp: i64 = 30
+    if !@atomic_cas(&cell, &exp, 40, seq_cst, acquire) { return 12 }
+    if @atomic_cas_val(&cell, 40, 50, acq_rel, relaxed) != 40 { return 13 }
+    if @atomic_fetch_add(&cell, 5, relaxed) != 50 { return 14 }
+    if @atomic_fetch_sub(&cell, 3, relaxed) != 55 { return 15 }
+    if @atomic_fetch_and(&cell, 0xF, relaxed) != 52 { return 16 } // 52 & 15 = 4
+    if @atomic_fetch_or(&cell, 0x10, relaxed) != 4 { return 17 } // 4 | 16 = 20
+    if @atomic_fetch_xor(&cell, 0x14, seq_cst) != 20 { return 18 } // 20 ^ 20 = 0
+    @atomic_fence(seq_cst)
+    if @atomic_load(&cell, relaxed) != 0 { return 19 }
+    return 0
+}
+
+when os == "linux" {
+    const TRAILING_EOF_WHEN = 1
+}
+EOF
+if "$FICSHC" -O0 "$WORK/intrinsics_when_pos.fsc" -o "$WORK/iw_o0" >/dev/null 2>&1 && "$WORK/iw_o0" && \
+   "$FICSHC" -O2 "$WORK/intrinsics_when_pos.fsc" -o "$WORK/iw_o2" >/dev/null 2>&1 && "$WORK/iw_o2"; then
+    record_pass
+else
+    record_fail "intrinsics_atomics_and_when_positive" "compile or runtime failed"
+fi
+printf 'fn main() -> i64 { asm { dw 0xD503201F, 0xD503201F }; return 0 }\n' > "$WORK/asm_dw_a64.fsc"
+if "$FICSHC" -O2 --target=aarch64-linux "$WORK/asm_dw_a64.fsc" -o "$WORK/asm_dw_a64.bin" >/dev/null 2>&1; then
+    record_pass
+else
+    record_fail "asm_dw_aarch64_positive" "failed to cross-compile raw asm { dw }"
+fi
+
 # =========================================================================
 # 2. All 18 -Wno-mem-* flags + -Wno-mem-all + @allow(...)
 # =========================================================================
