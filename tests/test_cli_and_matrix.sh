@@ -113,13 +113,25 @@ else
 fi
 
 # Positive narrow-int SlotStore truncation parity (-O0 vs -O2 mem2reg)
-printf '@inline(never) fn hide(x: i64) -> i64 { return x }\nfn main() -> i64 {\n    let x: i64 = hide(300)\n    var b: u8 = x\n    if (b as i64) != 44 { return 1 }\n    b = hide(513)\n    if (b as i64) != 1 { return 2 }\n    var s: i8 = hide(255)\n    if (s as i64) != -1 { return 3 }\n    return 0\n}\n' > "$WORK/narrow_slot.fsc"
+printf '@inline(never) fn hide(x: i64) -> i64 { return x }\nfn main() -> i64 {\n    let x: i64 = hide(300)\n    var b: u8 = x as u8\n    if (b as i64) != 44 { return 1 }\n    b = hide(513) as u8\n    if (b as i64) != 1 { return 2 }\n    var s: i8 = hide(255) as i8\n    if (s as i64) != -1 { return 3 }\n    return 0\n}\n' > "$WORK/narrow_slot.fsc"
 if "$FICSHC" -O0 "$WORK/narrow_slot.fsc" -o "$WORK/narrow_slot_o0" >/dev/null 2>&1 && "$WORK/narrow_slot_o0" && \
    "$FICSHC" -O2 "$WORK/narrow_slot.fsc" -o "$WORK/narrow_slot_o2" >/dev/null 2>&1 && "$WORK/narrow_slot_o2"; then
     record_pass
 else
     record_fail "narrow_int_slotstore_mem2reg_parity" "-O0 vs -O2 mismatch"
 fi
+
+# Strict binary-op and variable-narrowing type checks
+check_reject "strict_narrow_var_init" 'fn main() -> i64 { let x: i64 = 300; var b: u8 = x; return b as i64 }\n'
+check_reject "strict_sign_mix_var" 'fn main() -> i64 { let x: i64 = 1; var u: u64 = x; return u as i64 }\n'
+check_reject "strict_float_narrow_var" 'fn main() -> i64 { let x: f64 = 1.5; var f: f32 = x; return f as i64 }\n'
+check_reject "strict_binop_add_mixed_int" 'fn main() -> i64 { let a: i64 = 1; let b: u64 = 2; return (a + b) as i64 }\n'
+check_reject "strict_binop_cmp_mixed_int" 'fn main() -> i64 { let a: i32 = 1; let b: i64 = 2; if a < b { return 1 }; return 0 }\n'
+check_reject "strict_binop_eq_mixed_float" 'fn main() -> i64 { let a: f32 = 1.0; let b: f64 = 1.0; if a == b { return 1 }; return 0 }\n'
+check_reject "strict_binop_add_mixed_float" 'fn main() -> i64 { let a: f32 = 1.0; let b: f64 = 1.0; return (a + b) as i64 }\n'
+check_reject "strict_binop_bitand_mixed" 'fn main() -> i64 { let a: u32 = 3; let b: u64 = 1; return (a & b) as i64 }\n'
+check_reject "strict_compound_mixed" 'fn main() -> i64 { var a: u32 = 1; let b: i64 = 2; a += b; return a as i64 }\n'
+check_reject "strict_bool_to_int" 'fn main() -> i64 { let ok: bool = true; var x: i64 = ok; return x }\n'
 
 # String literals are *const u8: writes and implicit drops of const must be rejected
 check_reject "str_lit_index_write" 'fn main() -> i64 { "hi"[0] = 65 as u8; return 0 }\n'
