@@ -274,6 +274,72 @@ fn heap_bibop_grow(sh: i64, cls: i64, block_sz: i64) -> *u8 {
     return base
 }
 
+@cfg(memory != "off")
+const HEAP_TAG_LEGACY: i64 = 65536
+@cfg(memory != "off")
+var g_legacy_free: [22]*u8
+
+@cfg(memory == "off" || memory == "fast")
+const HEAP_LARGE_NUM_BINS = 14
+@cfg(memory == "off" || memory == "fast")
+const HEAP_LARGE_CACHE_MAX_BYTES: i64 = 8388608
+
+@cfg(memory == "off" || memory == "fast")
+@align(64)
+struct HeapLargeCache {
+    lock: u32,
+    _pad0: u32,
+    bytes: i64,
+    bins: [14]*u8,
+}
+
+@cfg(memory == "off" || memory == "fast")
+var g_large_cache: HeapLargeCache
+
+@cfg(memory == "off" || memory == "fast")
+@inline(always)
+fn heap_large_bin_size(b: i64) -> i64 {
+    // 14 half-power-of-two bins covering (32 KB, 4 MB]:
+    //   48K, 64K, 96K, 128K, 192K, 256K, 384K, 512K, 768K, 1M, 1.5M, 2M, 3M, 4M
+    let sh = b >> 1
+    if (b & 1) == 0 {
+        return 49152 << sh
+    }
+    return 65536 << sh
+}
+
+@cfg(memory == "off" || memory == "fast")
+@inline(always)
+fn heap_large_size_to_bin(sz: i64) -> i64 {
+    if sz <= 0 || sz > 4194304 { return -1 }
+    if sz <= 524288 {
+        if sz <= 131072 {
+            if sz <= 65536 {
+                if sz <= 49152 { return 0 }
+                return 1
+            }
+            if sz <= 98304 { return 2 }
+            return 3
+        }
+        if sz <= 262144 {
+            if sz <= 196608 { return 4 }
+            return 5
+        }
+        if sz <= 393216 { return 6 }
+        return 7
+    }
+    if sz <= 1572864 {
+        if sz <= 1048576 {
+            if sz <= 786432 { return 8 }
+            return 9
+        }
+        return 10
+    }
+    if sz <= 2097152 { return 11 }
+    if sz <= 3145728 { return 12 }
+    return 13
+}
+
 @cfg(memory != "off" && memory != "fast")
 @inline(always)
 @no_bounds_check
@@ -282,11 +348,17 @@ fn heap_quarantine_flush(sh: i64, s: *HeapShard, raw: *u8, cls: i64) {
     let idx = q.head as i64
     if q.cnt >= 64 {
         let old_raw = q.ring[idx]
-        let old_cls = q.cls[idx] as i64
+        let old_tag = q.cls[idx] as i64
+        let old_cls = old_tag & 127
         if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
             let link = old_raw as **u8
-            link[0] = s.free_lists[old_cls]
-            s.free_lists[old_cls] = old_raw
+            if (old_tag & 128) != 0 {
+                link[0] = g_legacy_free[old_cls]
+                g_legacy_free[old_cls] = old_raw
+            } else {
+                link[0] = s.free_lists[old_cls]
+                s.free_lists[old_cls] = old_raw
+            }
         }
     } else {
         q.cnt = q.cnt + (1 as i32)
@@ -388,17 +460,99 @@ fn arena_unmap(base: *u8, cap: i64) {
 }
 
 @inline(never)
+@no_bounds_check
 @allow(mem_all)
-fn heap_mmap_raw(map_sz: i64) -> *u8 {
+fn heap_mmap_raw(map_sz: i64, out_cached: *bool) -> *u8 {
+    comptime if memory == "off" || memory == "fast" {
+        let b = heap_large_size_to_bin(map_sz)
+        if b >= 0 && heap_large_bin_size(b) == map_sz {
+            var held: bool = false
+            comptime if threading == "multi" {
+                if atomic_load_ord(&g_mem_mt_enabled, 0) != 0 {
+                    while atomic_cas_val_ord(&g_large_cache.lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
+                        while atomic_load_ord(&g_large_cache.lock, 0) != (0 as u32) { asm { "pause" } }
+                    }
+                    held = true
+                }
+            }
+            let raw = g_large_cache.bins[b]
+            if raw != null {
+                g_large_cache.bins[b] = (raw as **u8)[0]
+                g_large_cache.bytes -= map_sz
+                comptime if threading == "multi" {
+                    if held { atomic_store_ord(&g_large_cache.lock, 0 as u32, 2) }
+                }
+                (raw as *u64)[0] = 0 as u64
+                out_cached[0] = true
+                return raw
+            }
+            comptime if threading == "multi" {
+                if held { atomic_store_ord(&g_large_cache.lock, 0 as u32, 2) }
+            }
+        }
+    }
+    out_cached[0] = false
     return os_mmap(map_sz)
 }
 
 @inline(never)
+@no_bounds_check
 @allow(mem_all)
 fn heap_free_large(raw: *u8, map_sz: i64) {
     comptime if memory != "off" && memory != "fast" {
         heap_large_q_push(raw, map_sz)
     } else {
+        let b = heap_large_size_to_bin(map_sz)
+        if b >= 0 && heap_large_bin_size(b) == map_sz {
+            var ev_ptr: [8]*u8
+            var ev_sz: [8]i64
+            var ev_cnt: i64 = 0
+            var cached: bool = false
+            var held: bool = false
+            comptime if threading == "multi" {
+                if atomic_load_ord(&g_mem_mt_enabled, 0) != 0 {
+                    while atomic_cas_val_ord(&g_large_cache.lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
+                        while atomic_load_ord(&g_large_cache.lock, 0) != (0 as u32) { asm { "pause" } }
+                    }
+                    held = true
+                }
+            }
+            if g_large_cache.bytes + map_sz > HEAP_LARGE_CACHE_MAX_BYTES {
+                var eb: i64 = HEAP_LARGE_NUM_BINS - 1
+                while eb >= 0 && g_large_cache.bytes + map_sz > HEAP_LARGE_CACHE_MAX_BYTES && ev_cnt < 8 {
+                    if eb != b {
+                        while g_large_cache.bins[eb] != null && g_large_cache.bytes + map_sz > HEAP_LARGE_CACHE_MAX_BYTES && ev_cnt < 8 {
+                            let ep = g_large_cache.bins[eb]
+                            g_large_cache.bins[eb] = (ep as **u8)[0]
+                            let esz = heap_large_bin_size(eb)
+                            g_large_cache.bytes -= esz
+                            ev_ptr[ev_cnt] = ep
+                            ev_sz[ev_cnt] = esz
+                            ev_cnt += 1
+                        }
+                    }
+                    eb -= 1
+                }
+            }
+            if g_large_cache.bytes + map_sz <= HEAP_LARGE_CACHE_MAX_BYTES {
+                (raw as **u8)[0] = g_large_cache.bins[b]
+                g_large_cache.bins[b] = raw
+                g_large_cache.bytes += map_sz
+                cached = true
+            }
+            comptime if threading == "multi" {
+                if held { atomic_store_ord(&g_large_cache.lock, 0 as u32, 2) }
+            }
+            var ei: i64 = 0
+            while ei < ev_cnt {
+                os_munmap(ev_ptr[ei], ev_sz[ei])
+                ei += 1
+            }
+            if !cached {
+                os_munmap(raw, map_sz)
+            }
+            return
+        }
         os_munmap(raw, map_sz)
     }
 }
@@ -452,16 +606,17 @@ var g_fast_bibop_warmup: i64 = 0
 
 @inline(never)
 @no_bounds_check
-fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool) -> *u8 {
+fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> *u8 {
     if cls >= 0 {
         let block_sz = heap_cls_to_size(cls)
         let s = &g_heap_shards[sh]
         var raw = null as *u8
+        var is_legacy_wu: bool = false
         comptime if memory == "fast" {
             var use_bp: bool = (cls <= 19)
-            if !held && req > 0 {
+            if !held && req > 0 && use_bp {
                 let wu = g_fast_bibop_warmup
-                if wu <= 64 { g_fast_bibop_warmup = wu + 1; use_bp = false }
+                if wu <= 64 { g_fast_bibop_warmup = wu + 1; use_bp = false; is_legacy_wu = true }
             }
             if use_bp {
                 let bs = &g_heap_bibop[sh]
@@ -478,27 +633,32 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool) -> *u8 {
                     bs.slab_ptr[cls] = raw + block_sz
                 }
             } else {
-                raw = s.slab_ptr
-                if raw != null && block_sz >= 64 && (((raw as u64) & (31 as u64)) == (0 as u64)) {
-                    raw = raw + 16
-                }
-                if raw == null || (raw + block_sz) > s.slab_end {
-                    raw = heap_slab_grow(sh, block_sz)
-                    if raw == null {
-                        comptime if threading == "multi" {
-                            if held { heap_shard_ptr_unlock(s) }
-                        }
-                        return null as *u8
-                    }
+                if is_legacy_wu && g_legacy_free[cls] != null {
+                    raw = g_legacy_free[cls]
+                    g_legacy_free[cls] = (raw as **u8)[0]
                 } else {
-                    s.slab_ptr = raw + block_sz
+                    raw = s.slab_ptr
+                    if raw != null && block_sz >= 64 && (((raw as u64) & (31 as u64)) == (0 as u64)) {
+                        raw = raw + 16
+                    }
+                    if raw == null || (raw + block_sz) > s.slab_end {
+                        raw = heap_slab_grow(sh, block_sz)
+                        if raw == null {
+                            comptime if threading == "multi" {
+                                if held { heap_shard_ptr_unlock(s) }
+                            }
+                            return null as *u8
+                        }
+                    } else {
+                        s.slab_ptr = raw + block_sz
+                    }
                 }
             }
         } else comptime if memory != "off" {
             var use_bp: bool = (cls <= 20)
             if !held && req > 0 {
                 let wu = g_fast_bibop_warmup
-                if wu <= 32 { g_fast_bibop_warmup = wu + 1; use_bp = false }
+                if wu <= 32 { g_fast_bibop_warmup = wu + 1; use_bp = false; is_legacy_wu = true }
             }
             if use_bp {
                 let bs = &g_heap_bibop[sh]
@@ -515,20 +675,25 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool) -> *u8 {
                     bs.slab_ptr[cls] = raw + block_sz
                 }
             } else {
-                raw = s.slab_ptr
-                if raw != null && block_sz >= 64 && (((raw as u64) & (31 as u64)) == (0 as u64)) {
-                    raw = raw + 16
-                }
-                if raw == null || (raw + block_sz) > s.slab_end {
-                    raw = heap_slab_grow(sh, block_sz)
-                    if raw == null {
-                        comptime if threading == "multi" {
-                            if held { heap_shard_ptr_unlock(s) }
-                        }
-                        return null as *u8
-                    }
+                if is_legacy_wu && g_legacy_free[cls] != null {
+                    raw = g_legacy_free[cls]
+                    g_legacy_free[cls] = (raw as **u8)[0]
                 } else {
-                    s.slab_ptr = raw + block_sz
+                    raw = s.slab_ptr
+                    if raw != null && block_sz >= 64 && (((raw as u64) & (31 as u64)) == (0 as u64)) {
+                        raw = raw + 16
+                    }
+                    if raw == null || (raw + block_sz) > s.slab_end {
+                        raw = heap_slab_grow(sh, block_sz)
+                        if raw == null {
+                            comptime if threading == "multi" {
+                                if held { heap_shard_ptr_unlock(s) }
+                            }
+                            return null as *u8
+                        }
+                    } else {
+                        s.slab_ptr = raw + block_sz
+                    }
                 }
             }
         } else {
@@ -553,7 +718,15 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool) -> *u8 {
         }
         let hdr = raw as *i64
         hdr[0] = req
-        hdr[1] = (sh << 8) | cls
+        comptime if memory != "off" {
+            if is_legacy_wu {
+                hdr[1] = (sh << 8) | cls | HEAP_TAG_LEGACY
+            } else {
+                hdr[1] = (sh << 8) | cls
+            }
+        } else {
+            hdr[1] = (sh << 8) | cls
+        }
         let uptr = raw + 16
         comptime if memory != "off" && memory != "fast" {
             if __ficsh_rt_use_redzone != 0 {
@@ -572,20 +745,57 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool) -> *u8 {
         }
         return uptr
     }
-    // Large allocation (> 32 KB, or > 16 KB in strict+): direct runtime-page-aligned os_mmap
+    // Large allocation (> 32 KB, or > 16 KB in strict+): page-aligned os_mmap (with extent cache in off/fast)
     // Offset user pointer by +32B (header at raw + 16) so large allocations are 32B AVX2-aligned.
     var total = (req + 47) & (-16)
     comptime if memory != "off" && memory != "fast" {
         if __ficsh_rt_use_redzone != 0 { total = (req + 79) & (-16) }
     }
     let ps = os_page_size()
-    let map_sz = (total + ps - 1) & (-ps)
-    let raw = heap_mmap_raw(map_sz)
+    var map_sz = (total + ps - 1) & (-ps)
+    comptime if memory == "off" || memory == "fast" {
+        let b = heap_large_size_to_bin(map_sz)
+        if b >= 0 {
+            let bsz = heap_large_bin_size(b)
+            if (bsz & (ps - 1)) == 0 {
+                map_sz = bsz
+            }
+        }
+    }
+    var was_cached: bool = false
+    let raw = heap_mmap_raw(map_sz, &was_cached)
     if raw == null { return null as *u8 }
     let hdr = (raw + 16) as *i64
     hdr[0] = req
     hdr[1] = -map_sz
     let uptr = raw + 32
+    comptime if memory == "off" || memory == "fast" {
+        if need_zero && was_cached && req > 0 {
+            var zi: i64 = 0
+            if req >= 16 {
+                let zv = u8x16.splat(0 as u8)
+                while zi + 64 <= req {
+                    u8x16.store(uptr + zi, zv)
+                    u8x16.store(uptr + zi + 16, zv)
+                    u8x16.store(uptr + zi + 32, zv)
+                    u8x16.store(uptr + zi + 48, zv)
+                    zi += 64
+                }
+                while zi + 16 <= req {
+                    u8x16.store(uptr + zi, zv)
+                    zi += 16
+                }
+            }
+            while zi + 8 <= req {
+                ((uptr + zi) as *u64)[0] = 0 as u64
+                zi += 8
+            }
+            while zi < req {
+                uptr[zi] = 0 as u8
+                zi += 1
+            }
+        }
+    }
     comptime if memory != "off" && memory != "fast" {
         if __ficsh_rt_use_redzone != 0 {
             let rzp = (uptr + req) as *u64
@@ -619,7 +829,7 @@ fn heap_alloc(size: i64) -> *u8 {
         if cls >= 21 { cls = -1 }
     }
     if cls < 0 {
-        return heap_alloc_slow(req, -1, 0, false)
+        return heap_alloc_slow(req, -1, 0, false, false)
     }
     comptime if threading == "multi" {
         if atomic_load_ord(&g_mem_mt_enabled, 0) == 0 {
@@ -640,7 +850,7 @@ fn heap_alloc(size: i64) -> *u8 {
                 }
                 return uptr
             }
-            return heap_alloc_slow(req, cls, 0, false)
+            return heap_alloc_slow(req, cls, 0, false, false)
         }
         var sp_probe: i64 = 0
         let sp = (&sp_probe) as u64
@@ -665,7 +875,7 @@ fn heap_alloc(size: i64) -> *u8 {
             }
             return uptr
         }
-        return heap_alloc_slow(req, cls, sh, true)
+        return heap_alloc_slow(req, cls, sh, true, false)
     } else {
         let s = &g_heap_shards[0]
         let head = s.free_lists[cls]
@@ -684,7 +894,7 @@ fn heap_alloc(size: i64) -> *u8 {
             }
             return uptr
         }
-        return heap_alloc_slow(req, cls, 0, false)
+        return heap_alloc_slow(req, cls, 0, false, false)
     }
 }
 
@@ -701,7 +911,18 @@ fn heap_free(ptr: *u8) {
                 if atomic_load_ord(&g_mem_mt_enabled, 0) == 0 {
                     let s = &g_heap_shards[0]
                     comptime if memory != "off" && memory != "fast" {
-                        heap_quarantine_flush(0, s, raw, cls)
+                        var qcls = cls
+                        if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
+                        heap_quarantine_flush(0, s, raw, qcls)
+                    } else comptime if memory == "fast" {
+                        let link = raw as **u8
+                        if (tag & HEAP_TAG_LEGACY) != 0 {
+                            link[0] = g_legacy_free[cls]
+                            g_legacy_free[cls] = raw
+                        } else {
+                            link[0] = s.free_lists[cls]
+                            s.free_lists[cls] = raw
+                        }
                     } else {
                         let link = raw as **u8
                         link[0] = s.free_lists[cls]
@@ -713,7 +934,18 @@ fn heap_free(ptr: *u8) {
                 let s = &g_heap_shards[sh]
                 heap_shard_ptr_lock(s)
                 comptime if memory != "off" && memory != "fast" {
-                    heap_quarantine_flush(sh, s, raw, cls)
+                    var qcls = cls
+                    if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
+                    heap_quarantine_flush(sh, s, raw, qcls)
+                } else comptime if memory == "fast" {
+                    let link = raw as **u8
+                    if (tag & HEAP_TAG_LEGACY) != 0 {
+                        link[0] = g_legacy_free[cls]
+                        g_legacy_free[cls] = raw
+                    } else {
+                        link[0] = s.free_lists[cls]
+                        s.free_lists[cls] = raw
+                    }
                 } else {
                     let link = raw as **u8
                     link[0] = s.free_lists[cls]
@@ -723,7 +955,18 @@ fn heap_free(ptr: *u8) {
             } else {
                 let s = &g_heap_shards[0]
                 comptime if memory != "off" && memory != "fast" {
-                    heap_quarantine_flush(0, s, raw, cls)
+                    var qcls = cls
+                    if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
+                    heap_quarantine_flush(0, s, raw, qcls)
+                } else comptime if memory == "fast" {
+                    let link = raw as **u8
+                    if (tag & HEAP_TAG_LEGACY) != 0 {
+                        link[0] = g_legacy_free[cls]
+                        g_legacy_free[cls] = raw
+                    } else {
+                        link[0] = s.free_lists[cls]
+                        s.free_lists[cls] = raw
+                    }
                 } else {
                     let link = raw as **u8
                     link[0] = s.free_lists[cls]
@@ -761,6 +1004,12 @@ fn heap_realloc(ptr: *u8, new_size: i64) -> *u8 {
                     return ptr
                 }
             }
+        } else {
+            let map_sz = -tag
+            if req <= map_sz - 32 && (req >= (map_sz >> 2) || map_sz <= 65536) {
+                hdr[0] = req
+                return ptr
+            }
         }
     }
     let np = heap_alloc(req)
@@ -768,8 +1017,27 @@ fn heap_realloc(ptr: *u8, new_size: i64) -> *u8 {
     var copy_n = old_req
     if req < copy_n { copy_n = req }
     if copy_n > 0 {
-        // Inline byte copy avoids triggering uninit checks on partially-initialized tail bytes during realloc
+        // Inline 64B u8x16 SIMD copy avoids triggering uninit checks on partially-initialized tail bytes during realloc
         var ci: i64 = 0
+        if copy_n >= 16 {
+            while ci + 64 <= copy_n {
+                let sp = ptr + ci
+                let dp = np + ci
+                let v0 = u8x16.load(sp)
+                let v1 = u8x16.load(sp + 16)
+                let v2 = u8x16.load(sp + 32)
+                let v3 = u8x16.load(sp + 48)
+                u8x16.store(dp, v0)
+                u8x16.store(dp + 16, v1)
+                u8x16.store(dp + 32, v2)
+                u8x16.store(dp + 48, v3)
+                ci += 64
+            }
+            while ci + 16 <= copy_n {
+                u8x16.store(np + ci, u8x16.load(ptr + ci))
+                ci += 16
+            }
+        }
         while ci + 8 <= copy_n {
             ((np + ci) as *u64)[0] = ((ptr + ci) as *const u64)[0]
             ci += 8
@@ -794,89 +1062,90 @@ fn heap_alloc_zeroed(size: i64) -> *u8 {
         comptime if memory != "off" { rt_trap(8) }
         return null as *u8
     }
+    var alloc_req = size
+    comptime if memory != "off" && memory != "fast" {
+        if __ficsh_rt_use_redzone != 0 { alloc_req = alloc_req + 32 }
+    }
+    if alloc_req < 16 { alloc_req = 16 }
+    var cls = heap_size_to_cls((alloc_req + 31) & (-16))
+    comptime if memory != "off" && memory != "fast" {
+        if cls >= 21 { cls = -1 }
+    }
+    if cls < 0 {
+        return heap_alloc_slow(size, -1, 0, false, true)
+    }
     var use_st_fast: bool = true
     comptime if memory != "off" && memory != "fast" {
         if __ficsh_rt_use_redzone != 0 { use_st_fast = false }
     }
     if use_st_fast {
-        var alloc_req = size
-        if alloc_req < 16 { alloc_req = 16 }
-        var cls = heap_size_to_cls((alloc_req + 31) & (-16))
-        comptime if memory != "off" && memory != "fast" {
-            if cls >= 21 { cls = -1 }
+        var is_st: bool = true
+        comptime if threading == "multi" {
+            is_st = (atomic_load_ord(&g_mem_mt_enabled, 0) == 0)
         }
-        if cls >= 0 {
-            var is_st: bool = true
-            comptime if threading == "multi" {
-                is_st = (atomic_load_ord(&g_mem_mt_enabled, 0) == 0)
-            }
-            if is_st {
-                let s = &g_heap_shards[0]
-                let head = s.free_lists[cls]
-                if head != null {
-                    s.free_lists[cls] = (head as **u8)[0]
-                    let hdr = head as *i64
-                    hdr[0] = size
-                    hdr[1] = cls
-                    let p = head + 16
-                    if size > 0 {
-                        var i: i64 = 0
-                        if size >= 16 {
-                            let zv = u8x16.splat(0 as u8)
-                            while i + 64 <= size {
-                                u8x16.store(p + i, zv)
-                                u8x16.store(p + i + 16, zv)
-                                u8x16.store(p + i + 32, zv)
-                                u8x16.store(p + i + 48, zv)
-                                i += 64
-                            }
-                            while i + 16 <= size {
-                                u8x16.store(p + i, zv)
-                                i += 16
-                            }
+        if is_st {
+            let s = &g_heap_shards[0]
+            let head = s.free_lists[cls]
+            if head != null {
+                s.free_lists[cls] = (head as **u8)[0]
+                let hdr = head as *i64
+                hdr[0] = size
+                hdr[1] = cls
+                let p = head + 16
+                if size > 0 {
+                    var i: i64 = 0
+                    if size >= 16 {
+                        let zv = u8x16.splat(0 as u8)
+                        while i + 64 <= size {
+                            u8x16.store(p + i, zv)
+                            u8x16.store(p + i + 16, zv)
+                            u8x16.store(p + i + 32, zv)
+                            u8x16.store(p + i + 48, zv)
+                            i += 64
                         }
-                        while i + 8 <= size {
-                            ((p + i) as *u64)[0] = 0 as u64
-                            i += 8
-                        }
-                        while i < size {
-                            p[i] = 0 as u8
-                            i += 1
+                        while i + 16 <= size {
+                            u8x16.store(p + i, zv)
+                            i += 16
                         }
                     }
-                    return p
+                    while i + 8 <= size {
+                        ((p + i) as *u64)[0] = 0 as u64
+                        i += 8
+                    }
+                    while i < size {
+                        p[i] = 0 as u8
+                        i += 1
+                    }
                 }
+                return p
             }
         }
     }
     let p = heap_alloc(size)
     if p == null || size <= 0 { return p }
-    // Large allocations (>32KB / >16KB in strict+) come directly from demand-zeroed OS mmap
-    let tag = ((p - 16) as *i64)[1]
-    if tag >= 0 {
-        var i: i64 = 0
-        if size >= 16 {
-            let zv = u8x16.splat(0 as u8)
-            while i + 64 <= size {
-                u8x16.store(p + i, zv)
-                u8x16.store(p + i + 16, zv)
-                u8x16.store(p + i + 32, zv)
-                u8x16.store(p + i + 48, zv)
-                i += 64
-            }
-            while i + 16 <= size {
-                u8x16.store(p + i, zv)
-                i += 16
-            }
+    // Small block (cls >= 0 guaranteed above): zero user bytes
+    var i: i64 = 0
+    if size >= 16 {
+        let zv = u8x16.splat(0 as u8)
+        while i + 64 <= size {
+            u8x16.store(p + i, zv)
+            u8x16.store(p + i + 16, zv)
+            u8x16.store(p + i + 32, zv)
+            u8x16.store(p + i + 48, zv)
+            i += 64
         }
-        while i + 8 <= size {
-            ((p + i) as *u64)[0] = 0 as u64
-            i += 8
+        while i + 16 <= size {
+            u8x16.store(p + i, zv)
+            i += 16
         }
-        while i < size {
-            p[i] = 0 as u8
-            i += 1
-        }
+    }
+    while i + 8 <= size {
+        ((p + i) as *u64)[0] = 0 as u64
+        i += 8
+    }
+    while i < size {
+        p[i] = 0 as u8
+        i += 1
     }
     return p
 }
@@ -933,7 +1202,7 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                 let slab = p & (~(65535 as u64))
                 let d32 = dom as u32
                 comptime if memory == "fast" {
-                    if is_fresh || __ficsh_rt_is_bibop_fast(slab) {
+                    if cls <= 19 {
                         let bh = slab as *u64
                         let doff = bh[2]
                         let recip = bh[5]
@@ -952,50 +1221,46 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                         rzp[0] = 0xFEFEFEFEFEFEFEFE as u64; rzp[1] = 0xFEFEFEFEFEFEFEFE as u64
                         rzp[2] = 0xFEFEFEFEFEFEFEFE as u64; rzp[3] = 0xFEFEFEFEFEFEFEFE as u64
                     }
-                    if is_fresh || __ficsh_rt_is_bibop(slab) {
-                        let bh = slab as *u64
-                        let doff = bh[2]
-                        let recip = bh[5]
-                        let idx = ((p - (slab + doff)) * recip) >> (32 as u64)
-                        let mp = (slab + (64 as u64) + idx * (16 as u64)) as *u64
-                        let pre_init = (raw_line & 1073741824) != 0
-                        let line = raw_line & 1073741823
-                        let su = (req as u64) & (65535 as u64)
-                        var gen: u64 = 0 as u64
-                        var was_live: bool = false
-                        if !is_fresh {
-                            let old_w0 = mp[0]
-                            was_live = (((old_w0 >> (16 as u64)) & (3 as u64)) == (1 as u64))
-                            gen = (old_w0 >> (20 as u64)) & (255 as u64)
-                            if ((old_w0 >> (30 as u64)) & (1 as u64)) != (0 as u64) {
-                                let bmi = bh[4]
-                                let bm_off = bmi & (4294967295 as u64)
-                                let bm_str = bmi >> (32 as u64)
-                                if bm_off != (0 as u64) && bm_str != (0 as u64) {
-                                    let bm = (slab + bm_off + idx * bm_str) as *u64
-                                    let nw = (bm_str >> (3 as u64)) as i64
-                                    var zi: i64 = 0
-                                    while zi < nw { bm[zi] = 0 as u64; zi += 1 }
-                                }
+                    let bh = slab as *u64
+                    let doff = bh[2]
+                    let recip = bh[5]
+                    let idx = ((p - (slab + doff)) * recip) >> (32 as u64)
+                    let mp = (slab + (64 as u64) + idx * (16 as u64)) as *u64
+                    let pre_init = (raw_line & 1073741824) != 0
+                    let line = raw_line & 1073741823
+                    let su = (req as u64) & (65535 as u64)
+                    var gen: u64 = 0 as u64
+                    var was_live: bool = false
+                    if !is_fresh {
+                        let old_w0 = mp[0]
+                        was_live = (((old_w0 >> (16 as u64)) & (3 as u64)) == (1 as u64))
+                        gen = (old_w0 >> (20 as u64)) & (255 as u64)
+                        if ((old_w0 >> (30 as u64)) & (1 as u64)) != (0 as u64) {
+                            let bmi = bh[4]
+                            let bm_off = bmi & (4294967295 as u64)
+                            let bm_str = bmi >> (32 as u64)
+                            if bm_off != (0 as u64) && bm_str != (0 as u64) {
+                                let bm = (slab + bm_off + idx * bm_str) as *u64
+                                let nw = (bm_str >> (3 as u64)) as i64
+                                var zi: i64 = 0
+                                while zi < nw { bm[zi] = 0 as u64; zi += 1 }
                             }
                         }
-                        var nw0 = su | ((1 as u64) << (16 as u64)) | (gen << (20 as u64))
-                        if d32 != (0 as u32) { nw0 = nw0 | ((1 as u64) << (28 as u64)) }
-                        if pre_init || su == (0 as u64) {
-                            nw0 = nw0 | ((1 as u64) << (18 as u64)) | ((1 as u64) << (29 as u64))
-                            if su > (0 as u64) && su <= (32 as u64) {
-                                var fm: u64 = 4294967295 as u64
-                                if su < (32 as u64) { fm = ((1 as u64) << su) - (1 as u64) }
-                                nw0 = nw0 | (fm << (32 as u64))
-                            }
-                        }
-                        mp[1] = ((line as u64) & (4294967295 as u64)) | ((d32 as u64) << (32 as u64))
-                        mp[0] = nw0
-                        if su > (0 as u64) && pre_init { __ficsh_rt_mru_put(p, p, su) }
-                        if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
-                    } else {
-                        __ficsh_rt_on_alloc(uptr, req, raw_line, dom)
                     }
+                    var nw0 = su | ((1 as u64) << (16 as u64)) | (gen << (20 as u64))
+                    if d32 != (0 as u32) { nw0 = nw0 | ((1 as u64) << (28 as u64)) }
+                    if pre_init || su == (0 as u64) {
+                        nw0 = nw0 | ((1 as u64) << (18 as u64)) | ((1 as u64) << (29 as u64))
+                        if su > (0 as u64) && su <= (32 as u64) {
+                            var fm: u64 = 4294967295 as u64
+                            if su < (32 as u64) { fm = ((1 as u64) << su) - (1 as u64) }
+                            nw0 = nw0 | (fm << (32 as u64))
+                        }
+                    }
+                    mp[1] = ((line as u64) & (4294967295 as u64)) | ((d32 as u64) << (32 as u64))
+                    mp[0] = nw0
+                    if su > (0 as u64) && pre_init { __ficsh_rt_mru_put(p, p, su) }
+                    if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                 }
                 return uptr
             }
@@ -1084,7 +1349,7 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                 let slab = p & (~(65535 as u64))
                 let d32 = dom as u32
                 comptime if memory == "fast" {
-                    if is_fresh || __ficsh_rt_is_bibop_fast(slab) {
+                    if cls <= 19 {
                         let bh = slab as *u64
                         let doff = bh[2]
                         let recip = bh[5]
@@ -1098,46 +1363,42 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                         __ficsh_rt_on_alloc_ht(p, req, raw_line, d32)
                     }
                 } else {
-                    if is_fresh || __ficsh_rt_is_bibop(slab) {
-                        let bh = slab as *u64
-                        let doff = bh[2]
-                        let recip = bh[5]
-                        let idx = ((p - (slab + doff)) * recip) >> (32 as u64)
-                        let mp = (slab + (64 as u64) + idx * (16 as u64)) as *u64
-                        let line = raw_line & 1073741823
-                        let su = (req as u64) & (65535 as u64)
-                        var gen: u64 = 0 as u64
-                        var was_live: bool = false
-                        if !is_fresh {
-                            let old_w0 = mp[0]
-                            was_live = (((old_w0 >> (16 as u64)) & (3 as u64)) == (1 as u64))
-                            gen = (old_w0 >> (20 as u64)) & (255 as u64)
-                            if ((old_w0 >> (30 as u64)) & (1 as u64)) != (0 as u64) {
-                                let bmi = bh[4]
-                                let bm_off = bmi & (4294967295 as u64)
-                                let bm_str = bmi >> (32 as u64)
-                                if bm_off != (0 as u64) && bm_str != (0 as u64) {
-                                    let bm = (slab + bm_off + idx * bm_str) as *u64
-                                    let nw = (bm_str >> (3 as u64)) as i64
-                                    var zi: i64 = 0
-                                    while zi < nw { bm[zi] = 0 as u64; zi += 1 }
-                                }
+                    let bh = slab as *u64
+                    let doff = bh[2]
+                    let recip = bh[5]
+                    let idx = ((p - (slab + doff)) * recip) >> (32 as u64)
+                    let mp = (slab + (64 as u64) + idx * (16 as u64)) as *u64
+                    let line = raw_line & 1073741823
+                    let su = (req as u64) & (65535 as u64)
+                    var gen: u64 = 0 as u64
+                    var was_live: bool = false
+                    if !is_fresh {
+                        let old_w0 = mp[0]
+                        was_live = (((old_w0 >> (16 as u64)) & (3 as u64)) == (1 as u64))
+                        gen = (old_w0 >> (20 as u64)) & (255 as u64)
+                        if ((old_w0 >> (30 as u64)) & (1 as u64)) != (0 as u64) {
+                            let bmi = bh[4]
+                            let bm_off = bmi & (4294967295 as u64)
+                            let bm_str = bmi >> (32 as u64)
+                            if bm_off != (0 as u64) && bm_str != (0 as u64) {
+                                let bm = (slab + bm_off + idx * bm_str) as *u64
+                                let nw = (bm_str >> (3 as u64)) as i64
+                                var zi: i64 = 0
+                                while zi < nw { bm[zi] = 0 as u64; zi += 1 }
                             }
                         }
-                        var nw0 = su | ((1 as u64) << (16 as u64)) | (gen << (20 as u64)) | ((1 as u64) << (18 as u64)) | ((1 as u64) << (29 as u64))
-                        if d32 != (0 as u32) { nw0 = nw0 | ((1 as u64) << (28 as u64)) }
-                        if su > (0 as u64) && su <= (32 as u64) {
-                            var fm: u64 = 4294967295 as u64
-                            if su < (32 as u64) { fm = ((1 as u64) << su) - (1 as u64) }
-                            nw0 = nw0 | (fm << (32 as u64))
-                        }
-                        mp[1] = ((line as u64) & (4294967295 as u64)) | ((d32 as u64) << (32 as u64))
-                        mp[0] = nw0
-                        if su > (0 as u64) { __ficsh_rt_mru_put(p, p, su) }
-                        if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
-                    } else {
-                        __ficsh_rt_on_alloc(uptr, req, raw_line, dom)
                     }
+                    var nw0 = su | ((1 as u64) << (16 as u64)) | (gen << (20 as u64)) | ((1 as u64) << (18 as u64)) | ((1 as u64) << (29 as u64))
+                    if d32 != (0 as u32) { nw0 = nw0 | ((1 as u64) << (28 as u64)) }
+                    if su > (0 as u64) && su <= (32 as u64) {
+                        var fm: u64 = 4294967295 as u64
+                        if su < (32 as u64) { fm = ((1 as u64) << su) - (1 as u64) }
+                        nw0 = nw0 | (fm << (32 as u64))
+                    }
+                    mp[1] = ((line as u64) & (4294967295 as u64)) | ((d32 as u64) << (32 as u64))
+                    mp[0] = nw0
+                    if su > (0 as u64) { __ficsh_rt_mru_put(p, p, su) }
+                    if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                 }
                 return uptr
             }
@@ -1281,7 +1542,7 @@ fn heap_alloc_slow_ug(req: i64, cls: i64, held: bool) -> *u8 {
     let total = (req + 47) & (-16)
     let ps = os_page_size()
     let map_sz = (total + ps - 1) & (-ps)
-    let raw = heap_mmap_raw(map_sz)
+    let raw = os_mmap(map_sz)
     if raw == null { return null as *u8 }
     let hdr = (raw + 16) as *i64
     hdr[0] = req
@@ -1303,25 +1564,42 @@ fn heap_alloc_unguarded(size: i64) -> *u8 {
     let total = (alloc_req + 31) & (-16)
     let cls = heap_size_to_cls(total)
     if cls < 0 { return heap_alloc_slow_ug(req, -1, false) }
-    var held: bool = false
     comptime if threading == "multi" {
-        if atomic_load_ord(&g_mem_mt_enabled, 0) != 0 {
-            while atomic_cas_val_ord(&g_ug_lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
-                while atomic_load_ord(&g_ug_lock, 0) != (0 as u32) { asm { "pause" } }
+        if atomic_load_ord(&g_mem_mt_enabled, 0) == 0 {
+            let head = g_ug_free[cls]
+            if head != null {
+                g_ug_free[cls] = (head as **u8)[0]
+                let hdr = head as *i64
+                hdr[0] = req
+                hdr[1] = cls | 1048576
+                return head + 16
             }
-            held = true
+            return heap_alloc_slow_ug(req, cls, false)
         }
+        while atomic_cas_val_ord(&g_ug_lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
+            while atomic_load_ord(&g_ug_lock, 0) != (0 as u32) { asm { "pause" } }
+        }
+        let head = g_ug_free[cls]
+        if head != null {
+            g_ug_free[cls] = (head as **u8)[0]
+            atomic_store_ord(&g_ug_lock, 0 as u32, 2)
+            let hdr = head as *i64
+            hdr[0] = req
+            hdr[1] = cls | 1048576
+            return head + 16
+        }
+        return heap_alloc_slow_ug(req, cls, true)
+    } else {
+        let head = g_ug_free[cls]
+        if head != null {
+            g_ug_free[cls] = (head as **u8)[0]
+            let hdr = head as *i64
+            hdr[0] = req
+            hdr[1] = cls | 1048576
+            return head + 16
+        }
+        return heap_alloc_slow_ug(req, cls, false)
     }
-    let head = g_ug_free[cls]
-    if head != null {
-        g_ug_free[cls] = (head as **u8)[0]
-        comptime if threading == "multi" { if held { atomic_store_ord(&g_ug_lock, 0 as u32, 2) } }
-        let hdr = head as *i64
-        hdr[0] = req
-        hdr[1] = cls | 1048576
-        return head + 16
-    }
-    return heap_alloc_slow_ug(req, cls, held)
 }
 
 @cfg(memory != "off")
@@ -1334,20 +1612,24 @@ fn heap_free_unguarded(ptr: *u8) {
     if tag >= 0 {
         let cls = tag & 255
         if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
-            var held: bool = false
             comptime if threading == "multi" {
-                if atomic_load_ord(&g_mem_mt_enabled, 0) != 0 {
-                    while atomic_cas_val_ord(&g_ug_lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
-                        while atomic_load_ord(&g_ug_lock, 0) != (0 as u32) { asm { "pause" } }
-                    }
-                    held = true
+                if atomic_load_ord(&g_mem_mt_enabled, 0) == 0 {
+                    (raw as **u8)[0] = g_ug_free[cls]
+                    g_ug_free[cls] = raw
+                    return
                 }
+                while atomic_cas_val_ord(&g_ug_lock, 0 as u32, 1 as u32, 1, 0) != (0 as u32) {
+                    while atomic_load_ord(&g_ug_lock, 0) != (0 as u32) { asm { "pause" } }
+                }
+                (raw as **u8)[0] = g_ug_free[cls]
+                g_ug_free[cls] = raw
+                atomic_store_ord(&g_ug_lock, 0 as u32, 2)
+                return
+            } else {
+                (raw as **u8)[0] = g_ug_free[cls]
+                g_ug_free[cls] = raw
+                return
             }
-            let link = raw as **u8
-            link[0] = g_ug_free[cls]
-            g_ug_free[cls] = raw
-            comptime if threading == "multi" { if held { atomic_store_ord(&g_ug_lock, 0 as u32, 2) } }
-            return
         }
     }
     if tag < 0 {
@@ -1518,6 +1800,52 @@ fn pool_remove[T](p: *Pool[T], h: Handle[T]) -> bool {
 }
 
 // --- Byte, String & Hash Utilities ---
+@inline(always)
+fn ctz64_nonzero(m: u64) -> i64 {
+    comptime if arch == "x86_64" {
+        var r: u64 = 0 as u64
+        asm { "bsf" : "=r"(r) : "r"(m) }
+        return r as i64
+    } else comptime if arch == "aarch64" {
+        var r: u64 = 0 as u64
+        asm { "tzcnt" : "=r"(r) : "r"(m) }
+        return r as i64
+    } else {
+        var off: i64 = 0
+        var mm = m
+        if (mm & (0xFFFFFFFF as u64)) == (0 as u64) { off += 32; mm = mm >> (32 as u64) }
+        if (mm & (0xFFFF as u64)) == (0 as u64) { off += 16; mm = mm >> (16 as u64) }
+        if (mm & (0xFF as u64)) == (0 as u64) { off += 8; mm = mm >> (8 as u64) }
+        if (mm & (0x0F as u64)) == (0 as u64) { off += 4; mm = mm >> (4 as u64) }
+        if (mm & (0x03 as u64)) == (0 as u64) { off += 2; mm = mm >> (2 as u64) }
+        if (mm & (0x01 as u64)) == (0 as u64) { off += 1 }
+        return off
+    }
+}
+
+@inline(always)
+fn ctz16_nonzero(m: u32) -> i64 {
+    comptime if arch == "x86_64" {
+        var r: u64 = 0 as u64
+        let v: u64 = m as u64
+        asm { "bsf" : "=r"(r) : "r"(v) }
+        return r as i64
+    } else comptime if arch == "aarch64" {
+        var r: u64 = 0 as u64
+        let v: u64 = m as u64
+        asm { "tzcnt" : "=r"(r) : "r"(v) }
+        return r as i64
+    } else {
+        var off: i64 = 0
+        var mm = m
+        if (mm & (0xFF as u32)) == (0 as u32) { off += 8; mm = mm >> (8 as u32) }
+        if (mm & (0x0F as u32)) == (0 as u32) { off += 4; mm = mm >> (4 as u32) }
+        if (mm & (0x03 as u32)) == (0 as u32) { off += 2; mm = mm >> (2 as u32) }
+        if (mm & (0x01 as u32)) == (0 as u32) { off += 1 }
+        return off
+    }
+}
+
 @no_bounds_check
 @writes(ptr=0, len=2)
 @reads(ptr=1, len=2)
@@ -1575,28 +1903,43 @@ fn mem_copy_bytes(dst: *u8, src: *const u8, len: i64) {
         u8x16.store(dst + len - 16, v3)
         return
     }
-    var i: i64 = 0
-    let lim64 = len - 64
+    // Store first 16B unaligned, then align destination to 16B for pointer-walking SIMD loops
+    u8x16.store(dst, u8x16.load(src))
+    let adv = ((16 as u64) - ((dst as u64) & (15 as u64))) as i64
+    var dp = dst + adv
+    var sp = src + adv
+    let d_end = dst + len
     comptime if feature == "avx2" {
-        while i <= lim64 {
-            let sp = src + i
-            let dp = dst + i
+        let dp_end128 = d_end - 128
+        while dp <= dp_end128 {
+            let v0 = i32x8.load(sp as *const i32)
+            let v1 = i32x8.load((sp + 32) as *const i32)
+            let v2 = i32x8.load((sp + 64) as *const i32)
+            let v3 = i32x8.load((sp + 96) as *const i32)
+            i32x8.store(dp as *i32, v0)
+            i32x8.store((dp + 32) as *i32, v1)
+            i32x8.store((dp + 64) as *i32, v2)
+            i32x8.store((dp + 96) as *i32, v3)
+            sp = sp + 128
+            dp = dp + 128
+        }
+        if dp <= d_end - 64 {
             let v0 = i32x8.load(sp as *const i32)
             let v1 = i32x8.load((sp + 32) as *const i32)
             i32x8.store(dp as *i32, v0)
             i32x8.store((dp + 32) as *i32, v1)
-            i += 64
+            sp = sp + 64
+            dp = dp + 64
         }
-        if i < len {
+        if dp < d_end {
             let e0 = i32x8.load((src + len - 64) as *const i32)
             let e1 = i32x8.load((src + len - 32) as *const i32)
-            i32x8.store((dst + len - 64) as *i32, e0)
-            i32x8.store((dst + len - 32) as *i32, e1)
+            i32x8.store((d_end - 64) as *i32, e0)
+            i32x8.store((d_end - 32) as *i32, e1)
         }
     } else {
-        while i <= lim64 {
-            let sp = src + i
-            let dp = dst + i
+        let dp_end128 = d_end - 128
+        while dp <= dp_end128 {
             let v0 = u8x16.load(sp)
             let v1 = u8x16.load(sp + 16)
             let v2 = u8x16.load(sp + 32)
@@ -1605,17 +1948,38 @@ fn mem_copy_bytes(dst: *u8, src: *const u8, len: i64) {
             u8x16.store(dp + 16, v1)
             u8x16.store(dp + 32, v2)
             u8x16.store(dp + 48, v3)
-            i += 64
+            let v4 = u8x16.load(sp + 64)
+            let v5 = u8x16.load(sp + 80)
+            let v6 = u8x16.load(sp + 96)
+            let v7 = u8x16.load(sp + 112)
+            u8x16.store(dp + 64, v4)
+            u8x16.store(dp + 80, v5)
+            u8x16.store(dp + 96, v6)
+            u8x16.store(dp + 112, v7)
+            sp = sp + 128
+            dp = dp + 128
         }
-        if i < len {
+        if dp <= d_end - 64 {
+            let v0 = u8x16.load(sp)
+            let v1 = u8x16.load(sp + 16)
+            let v2 = u8x16.load(sp + 32)
+            let v3 = u8x16.load(sp + 48)
+            u8x16.store(dp, v0)
+            u8x16.store(dp + 16, v1)
+            u8x16.store(dp + 32, v2)
+            u8x16.store(dp + 48, v3)
+            sp = sp + 64
+            dp = dp + 64
+        }
+        if dp < d_end {
             let e0 = u8x16.load(src + len - 64)
             let e1 = u8x16.load(src + len - 48)
             let e2 = u8x16.load(src + len - 32)
             let e3 = u8x16.load(src + len - 16)
-            u8x16.store(dst + len - 64, e0)
-            u8x16.store(dst + len - 48, e1)
-            u8x16.store(dst + len - 32, e2)
-            u8x16.store(dst + len - 16, e3)
+            u8x16.store(d_end - 64, e0)
+            u8x16.store(d_end - 48, e1)
+            u8x16.store(d_end - 32, e2)
+            u8x16.store(d_end - 16, e3)
         }
     }
 }
@@ -1664,35 +2028,56 @@ fn mem_set_bytes(dst: *u8, val: u8, len: i64) {
         u8x16.store(dst + len - 16, vv)
         return
     }
-    var i: i64 = 0
-    let lim64 = len - 64
+    // Store first 16B unaligned, then align destination to 16B for pointer-walking SIMD loops
+    u8x16.store(dst, vv)
+    let adv = ((16 as u64) - ((dst as u64) & (15 as u64))) as i64
+    var dp = dst + adv
+    let d_end = dst + len
     comptime if feature == "avx2" {
         let iv = ((val as i32) & 0xFF) * 0x01010101
         let vv8 = i32x8.splat(iv)
-        while i <= lim64 {
-            let dp = dst + i
+        let dp_end128 = d_end - 128
+        while dp <= dp_end128 {
             i32x8.store(dp as *i32, vv8)
             i32x8.store((dp + 32) as *i32, vv8)
-            i += 64
+            i32x8.store((dp + 64) as *i32, vv8)
+            i32x8.store((dp + 96) as *i32, vv8)
+            dp = dp + 128
         }
-        if i < len {
-            i32x8.store((dst + len - 64) as *i32, vv8)
-            i32x8.store((dst + len - 32) as *i32, vv8)
+        if dp <= d_end - 64 {
+            i32x8.store(dp as *i32, vv8)
+            i32x8.store((dp + 32) as *i32, vv8)
+            dp = dp + 64
+        }
+        if dp < d_end {
+            i32x8.store((d_end - 64) as *i32, vv8)
+            i32x8.store((d_end - 32) as *i32, vv8)
         }
     } else {
-        while i <= lim64 {
-            let dp = dst + i
+        let dp_end128 = d_end - 128
+        while dp <= dp_end128 {
             u8x16.store(dp, vv)
             u8x16.store(dp + 16, vv)
             u8x16.store(dp + 32, vv)
             u8x16.store(dp + 48, vv)
-            i += 64
+            u8x16.store(dp + 64, vv)
+            u8x16.store(dp + 80, vv)
+            u8x16.store(dp + 96, vv)
+            u8x16.store(dp + 112, vv)
+            dp = dp + 128
         }
-        if i < len {
-            u8x16.store(dst + len - 64, vv)
-            u8x16.store(dst + len - 48, vv)
-            u8x16.store(dst + len - 32, vv)
-            u8x16.store(dst + len - 16, vv)
+        if dp <= d_end - 64 {
+            u8x16.store(dp, vv)
+            u8x16.store(dp + 16, vv)
+            u8x16.store(dp + 32, vv)
+            u8x16.store(dp + 48, vv)
+            dp = dp + 64
+        }
+        if dp < d_end {
+            u8x16.store(d_end - 64, vv)
+            u8x16.store(d_end - 48, vv)
+            u8x16.store(d_end - 32, vv)
+            u8x16.store(d_end - 16, vv)
         }
     }
 }
@@ -1702,49 +2087,138 @@ fn mem_set_bytes(dst: *u8, val: u8, len: i64) {
 @reads(ptr=1, len=2)
 fn mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64 {
     if len <= 0 { return 0 }
-    var i: i64 = 0
-    if len >= 32 {
-        let lim32 = len - 32
-        while i <= lim32 {
-            let m0 = u8x16.eq_mask(u8x16.load(a + i), u8x16.load(b + i))
-            let m1 = u8x16.eq_mask(u8x16.load(a + i + 16), u8x16.load(b + i + 16))
-            if (m0 & m1) != (0xFFFF as u32) {
-                break
+    if len < 16 {
+        if len >= 8 {
+            let d0 = (a as *const u64)[0] ^ (b as *const u64)[0]
+            if d0 != (0 as u64) {
+                let k = ctz64_nonzero(d0) >> 3
+                return (a[k] as i64) - (b[k] as i64)
             }
-            i += 32
+            let off = len - 8
+            let d1 = ((a + off) as *const u64)[0] ^ ((b + off) as *const u64)[0]
+            if d1 != (0 as u64) {
+                let k = off + (ctz64_nonzero(d1) >> 3)
+                return (a[k] as i64) - (b[k] as i64)
+            }
+            return 0
+        }
+        if len >= 4 {
+            let d0 = ((a as *const u32)[0] ^ (b as *const u32)[0]) as u64
+            if d0 != (0 as u64) {
+                let k = ctz64_nonzero(d0) >> 3
+                return (a[k] as i64) - (b[k] as i64)
+            }
+            let off = len - 4
+            let d1 = (((a + off) as *const u32)[0] ^ ((b + off) as *const u32)[0]) as u64
+            if d1 != (0 as u64) {
+                let k = off + (ctz64_nonzero(d1) >> 3)
+                return (a[k] as i64) - (b[k] as i64)
+            }
+            return 0
+        }
+        var i: i64 = 0
+        while i < len {
+            let ca = a[i]
+            let cb = b[i]
+            if ca != cb { return (ca as i64) - (cb as i64) }
+            i += 1
+        }
+        return 0
+    }
+    // O(1) 16B head check (fast bail on short or early-differing buffers)
+    let m_head = u8x16.eq_mask(u8x16.load(a), u8x16.load(b))
+    if m_head != (0xFFFF as u32) {
+        let k = ctz16_nonzero(m_head ^ (0xFFFF as u32))
+        return (a[k] as i64) - (b[k] as i64)
+    }
+    if len <= 16 { return 0 }
+    if len <= 32 {
+        let off = len - 16
+        let mt = u8x16.eq_mask(u8x16.load(a + off), u8x16.load(b + off))
+        if mt != (0xFFFF as u32) {
+            let k = off + ctz16_nonzero(mt ^ (0xFFFF as u32))
+            return (a[k] as i64) - (b[k] as i64)
+        }
+        return 0
+    }
+    let zv = u8x16.splat(0 as u8)
+    if len <= 64 {
+        let x1 = u8x16.load(a + 16) ^ u8x16.load(b + 16)
+        let x2 = u8x16.load(a + len - 32) ^ u8x16.load(b + len - 32)
+        let x3 = u8x16.load(a + len - 16) ^ u8x16.load(b + len - 16)
+        if u8x16.eq_mask((x1 | x2) | x3, zv) != (0xFFFF as u32) {
+            let m1 = u8x16.eq_mask(x1, zv)
+            if m1 != (0xFFFF as u32) {
+                let k = 16 + ctz16_nonzero(m1 ^ (0xFFFF as u32))
+                return (a[k] as i64) - (b[k] as i64)
+            }
+            let o2 = len - 32
+            let m2 = u8x16.eq_mask(x2, zv)
+            if m2 != (0xFFFF as u32) {
+                let k = o2 + ctz16_nonzero(m2 ^ (0xFFFF as u32))
+                return (a[k] as i64) - (b[k] as i64)
+            }
+            let o3 = len - 16
+            let m3 = u8x16.eq_mask(x3, zv)
+            let k = o3 + ctz16_nonzero(m3 ^ (0xFFFF as u32))
+            return (a[k] as i64) - (b[k] as i64)
+        }
+        return 0
+    }
+    // 128-byte XOR-OR u8x16 main loop (1 movemask per 128B, mismatch handler kept out-of-loop)
+    var pa = a + 16
+    var pb = b + 16
+    let a_end = a + len
+    let pa_end128 = a_end - 128
+    var diff_a = null as *const u8
+    var diff_b = null as *const u8
+    var diff_n: i64 = 0
+    while pa <= pa_end128 {
+        let a0 = (u8x16.load(pa) ^ u8x16.load(pb)) | (u8x16.load(pa + 16) ^ u8x16.load(pb + 16))
+        let a1 = (u8x16.load(pa + 32) ^ u8x16.load(pb + 32)) | (u8x16.load(pa + 48) ^ u8x16.load(pb + 48))
+        let a2 = (u8x16.load(pa + 64) ^ u8x16.load(pb + 64)) | (u8x16.load(pa + 80) ^ u8x16.load(pb + 80))
+        let a3 = (u8x16.load(pa + 96) ^ u8x16.load(pb + 96)) | (u8x16.load(pa + 112) ^ u8x16.load(pb + 112))
+        if u8x16.eq_mask((a0 | a1) | (a2 | a3), zv) != (0xFFFF as u32) {
+            diff_a = pa; diff_b = pb; diff_n = 128
+            break
+        }
+        pa = pa + 128
+        pb = pb + 128
+    }
+    if diff_n == 0 {
+        let pa_end64 = a_end - 64
+        if pa <= pa_end64 {
+            let a0 = (u8x16.load(pa) ^ u8x16.load(pb)) | (u8x16.load(pa + 16) ^ u8x16.load(pb + 16))
+            let a1 = (u8x16.load(pa + 32) ^ u8x16.load(pb + 32)) | (u8x16.load(pa + 48) ^ u8x16.load(pb + 48))
+            if u8x16.eq_mask(a0 | a1, zv) != (0xFFFF as u32) {
+                diff_a = pa; diff_b = pb; diff_n = 64
+            } else {
+                pa = pa + 64
+                pb = pb + 64
+            }
         }
     }
-    if i + 16 <= len {
-        let m = u8x16.eq_mask(u8x16.load(a + i), u8x16.load(b + i))
-        if m == (0xFFFF as u32) {
-            i += 16
+    if diff_n == 0 && pa < a_end {
+        let ta = a_end - 64
+        let tb = b + len - 64
+        let a0 = (u8x16.load(ta) ^ u8x16.load(tb)) | (u8x16.load(ta + 16) ^ u8x16.load(tb + 16))
+        let a1 = (u8x16.load(ta + 32) ^ u8x16.load(tb + 32)) | (u8x16.load(ta + 48) ^ u8x16.load(tb + 48))
+        if u8x16.eq_mask(a0 | a1, zv) != (0xFFFF as u32) {
+            diff_a = ta; diff_b = tb; diff_n = 64
         }
     }
-    if i + 8 <= len {
-        if ((a + i) as *const u64)[0] == ((b + i) as *const u64)[0] {
-            i += 8
+    if diff_n > 0 {
+        var off: i64 = 0
+        while off < diff_n {
+            let m = u8x16.eq_mask(u8x16.load(diff_a + off), u8x16.load(diff_b + off))
+            if m != (0xFFFF as u32) {
+                let k = off + ctz16_nonzero(m ^ (0xFFFF as u32))
+                return (diff_a[k] as i64) - (diff_b[k] as i64)
+            }
+            off += 16
         }
-    }
-    while i < len {
-        let ca = a[i]
-        let cb = b[i]
-        if ca != cb {
-            return (ca as i64) - (cb as i64)
-        }
-        i += 1
     }
     return 0
-}
-
-@inline(always)
-fn ctz16_nonzero(m: u32) -> i64 {
-    var off: i64 = 0
-    var mm = m
-    if (mm & (0xFF as u32)) == (0 as u32) { off += 8; mm = mm >> (8 as u32) }
-    if (mm & (0x0F as u32)) == (0 as u32) { off += 4; mm = mm >> (4 as u32) }
-    if (mm & (0x03 as u32)) == (0 as u32) { off += 2; mm = mm >> (2 as u32) }
-    if (mm & (0x01 as u32)) == (0 as u32) { off += 1 }
-    return off
 }
 
 @no_bounds_check
@@ -1753,36 +2227,88 @@ fn str_len(s: *const u8) -> i64 {
         comptime if memory == "fast" {
             if s == null { rt_trap(2); return 0 }
         }
-        var p = s
-        // Align up to 16-byte boundary (page-safe: never crosses a 4KB page)
-        while ((p as u64) & (15 as u64)) != (0 as u64) {
-            if p[0] == 0 { return (p as i64) - (s as i64) }
-            p = p + 1
-        }
         let zv = u8x16.splat(0 as u8)
-        if ((p as u64) & (31 as u64)) != (0 as u64) {
-            let m0 = u8x16.eq_mask(u8x16.load(p), zv)
-            if m0 != (0 as u32) {
-                return (p as i64) - (s as i64) + ctz16_nonzero(m0)
-            }
-            p = p + 16
-        }
-        // Now p is 32-byte aligned (32B-aligned reads never cross a 4KB page)
-        while true {
-            let m0 = u8x16.eq_mask(u8x16.load(p), zv)
-            let m1 = u8x16.eq_mask(u8x16.load(p + 16), zv)
-            if (m0 | m1) != (0 as u32) {
-                if m0 != (0 as u32) {
-                    return (p as i64) - (s as i64) + ctz16_nonzero(m0)
+        let lo = (s as u64) & (4095 as u64)
+        var p = s
+        // Page-safe unaligned 16B..64B fast head check (never crosses a 4KB page boundary)
+        if lo <= (4032 as u64) {
+            let m0 = u8x16.eq_mask(u8x16.load(s), zv)
+            if m0 != (0 as u32) { return ctz16_nonzero(m0) }
+            let m1 = u8x16.eq_mask(u8x16.load(s + 16), zv)
+            if m1 != (0 as u32) { return 16 + ctz16_nonzero(m1) }
+            let m2 = u8x16.eq_mask(u8x16.load(s + 32), zv)
+            if m2 != (0 as u32) { return 32 + ctz16_nonzero(m2) }
+            let m3 = u8x16.eq_mask(u8x16.load(s + 48), zv)
+            if m3 != (0 as u32) { return 48 + ctz16_nonzero(m3) }
+            p = (((s as u64) + (64 as u64)) & (~(63 as u64))) as *const u8
+        } else {
+            if lo <= (4080 as u64) {
+                let mh = u8x16.eq_mask(u8x16.load(s), zv)
+                if mh != (0 as u32) { return ctz16_nonzero(mh) }
+                p = (((s as u64) + (16 as u64)) & (~(15 as u64))) as *const u8
+            } else {
+                while ((p as u64) & (15 as u64)) != (0 as u64) {
+                    if p[0] == (0 as u8) { return (p as i64) - (s as i64) }
+                    p = p + 1
                 }
-                return (p as i64) - (s as i64) + 16 + ctz16_nonzero(m1)
             }
-            p = p + 32
+            while ((p as u64) & (63 as u64)) != (0 as u64) {
+                let ma = u8x16.eq_mask(u8x16.load(p), zv)
+                if ma != (0 as u32) { return (p as i64) - (s as i64) + ctz16_nonzero(ma) }
+                p = p + 16
+            }
+        }
+        // Align up to 128B boundary (64B-aligned reads never cross a 4KB page)
+        if ((p as u64) & (127 as u64)) != (0 as u64) {
+            let k0 = u8x16.eq_mask(u8x16.load(p), zv)
+            if k0 != (0 as u32) { return (p as i64) - (s as i64) + ctz16_nonzero(k0) }
+            let k1 = u8x16.eq_mask(u8x16.load(p + 16), zv)
+            if k1 != (0 as u32) { return (p as i64) - (s as i64) + 16 + ctz16_nonzero(k1) }
+            let k2 = u8x16.eq_mask(u8x16.load(p + 32), zv)
+            if k2 != (0 as u32) { return (p as i64) - (s as i64) + 32 + ctz16_nonzero(k2) }
+            let k3 = u8x16.eq_mask(u8x16.load(p + 48), zv)
+            if k3 != (0 as u32) { return (p as i64) - (s as i64) + 48 + ctz16_nonzero(k3) }
+            p = p + 64
+        }
+        // 128B-aligned fast ASCII zero-byte scan: ((v - 1) & 0x80) has zero false negatives
+        // across all 256 byte values; if triggered by high bytes (>= 0x81), transitions to exact SWAR.
+        let v1 = u8x16.splat(1 as u8)
+        let v80 = u8x16.splat(0x80 as u8)
+        while true {
+            let z0 = (u8x16.load(p) - v1) | (u8x16.load(p + 16) - v1)
+            let z1 = (u8x16.load(p + 32) - v1) | (u8x16.load(p + 48) - v1)
+            let z2 = (u8x16.load(p + 64) - v1) | (u8x16.load(p + 80) - v1)
+            let z3 = (u8x16.load(p + 96) - v1) | (u8x16.load(p + 112) - v1)
+            if u8x16.eq_mask(((z0 | z1) | (z2 | z3)) & v80, zv) != (0xFFFF as u32) { break }
+            p = p + 128
+        }
+        // Verify the 128B block that triggered; if no NUL (UTF-8 high bytes), finish in exact SWAR loop
+        var vi: i64 = 0
+        while vi < 128 {
+            let em = u8x16.eq_mask(u8x16.load(p + vi), zv)
+            if em != (0 as u32) { return (p as i64) - (s as i64) + vi + ctz16_nonzero(em) }
+            vi += 16
+        }
+        p = p + 128
+        let vff = u8x16.splat(0xFF as u8)
+        while true {
+            let a0 = u8x16.load(p); let q0 = (a0 - v1) & (a0 ^ vff)
+            let a1 = u8x16.load(p + 16); let q1 = (a1 - v1) & (a1 ^ vff)
+            let a2 = u8x16.load(p + 32); let q2 = (a2 - v1) & (a2 ^ vff)
+            let a3 = u8x16.load(p + 48); let q3 = (a3 - v1) & (a3 ^ vff)
+            if u8x16.eq_mask(((q0 | q1) | (q2 | q3)) & v80, zv) != (0xFFFF as u32) { break }
+            p = p + 64
+        }
+        var si: i64 = 0
+        while si < 64 {
+            let em = u8x16.eq_mask(u8x16.load(p + si), zv)
+            if em != (0 as u32) { return (p as i64) - (s as i64) + si + ctz16_nonzero(em) }
+            si += 16
         }
         return 0
     } else {
         if s == null { rt_trap(2); return 0 }
-        // Verify byte 0 before any SIMD read (traps NULL, UAF, OOB, or uninit byte 0 immediately)
+        // Verify byte 0 STRICTLY BEFORE any SIMD read (traps NULL, UAF, OOB, or uninit byte 0 immediately)
         rt_check_range(s as *u8, 1, 2)
         if s[0] == (0 as u8) {
             comptime if memory == "tsan" || memory == "full" {
@@ -1791,8 +2317,51 @@ fn str_len(s: *const u8) -> i64 {
             return 0
         }
         let zv = u8x16.splat(0 as u8)
+        let lo = (s as u64) & (4095 as u64)
         var chunk_start = s
         var p = s + 1
+        // Page-safe unaligned head check (only within current 4KB page)
+        if lo <= (4080 as u64) {
+            let mh = u8x16.eq_mask(u8x16.load(s), zv)
+            if mh != (0 as u32) {
+                let off = ctz16_nonzero(mh)
+                rt_check_range(s as *u8, off + 1, 2)
+                comptime if memory == "tsan" || memory == "full" {
+                    rt_tsan_range(s as *u8, off + 1, 0)
+                }
+                return off
+            }
+            if lo <= (4032 as u64) {
+                let m1 = u8x16.eq_mask(u8x16.load(s + 16), zv)
+                if m1 != (0 as u32) {
+                    let off = 16 + ctz16_nonzero(m1)
+                    rt_check_range(s as *u8, off + 1, 2)
+                    comptime if memory == "tsan" || memory == "full" { rt_tsan_range(s as *u8, off + 1, 0) }
+                    return off
+                }
+                let m2 = u8x16.eq_mask(u8x16.load(s + 32), zv)
+                if m2 != (0 as u32) {
+                    let off = 32 + ctz16_nonzero(m2)
+                    rt_check_range(s as *u8, off + 1, 2)
+                    comptime if memory == "tsan" || memory == "full" { rt_tsan_range(s as *u8, off + 1, 0) }
+                    return off
+                }
+                let m3 = u8x16.eq_mask(u8x16.load(s + 48), zv)
+                if m3 != (0 as u32) {
+                    let off = 48 + ctz16_nonzero(m3)
+                    rt_check_range(s as *u8, off + 1, 2)
+                    comptime if memory == "tsan" || memory == "full" { rt_tsan_range(s as *u8, off + 1, 0) }
+                    return off
+                }
+                p = (((s as u64) + (64 as u64)) & (~(63 as u64))) as *const u8
+            } else {
+                p = (((s as u64) + (16 as u64)) & (~(15 as u64))) as *const u8
+            }
+        }
+        let v1 = u8x16.splat(1 as u8)
+        let v80 = u8x16.splat(0x80 as u8)
+        let vff = u8x16.splat(0xFF as u8)
+        var use_exact: bool = false
         while true {
             let page_end = ((((chunk_start as u64) | (4095 as u64)) + (1 as u64)) as *const u8)
             // Align up to 16B boundary without crossing page_end
@@ -1807,10 +2376,11 @@ fn str_len(s: *const u8) -> i64 {
                 }
                 p = p + 1
             }
-            if p < page_end && (((p as u64) & (31 as u64)) != (0 as u64)) {
-                let m0 = u8x16.eq_mask(u8x16.load(p), zv)
-                if m0 != (0 as u32) {
-                    let pos = p + ctz16_nonzero(m0)
+            // Align up to 128B boundary within current 4KB page
+            while p < page_end && (((p as u64) & (127 as u64)) != (0 as u64)) {
+                let ma = u8x16.eq_mask(u8x16.load(p), zv)
+                if ma != (0 as u32) {
+                    let pos = p + ctz16_nonzero(ma)
                     let n = (pos as i64) - (s as i64)
                     rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
                     comptime if memory == "tsan" || memory == "full" {
@@ -1820,24 +2390,58 @@ fn str_len(s: *const u8) -> i64 {
                 }
                 p = p + 16
             }
-            while p < page_end {
-                let m0 = u8x16.eq_mask(u8x16.load(p), zv)
-                let m1 = u8x16.eq_mask(u8x16.load(p + 16), zv)
-                if (m0 | m1) != (0 as u32) {
-                    var pos = p
-                    if m0 != (0 as u32) {
-                        pos = p + ctz16_nonzero(m0)
-                    } else {
-                        pos = p + 16 + ctz16_nonzero(m1)
+            // 128B-aligned fast ASCII scan within current 4KB page
+            if !use_exact {
+                while p < page_end {
+                    let z0 = (u8x16.load(p) - v1) | (u8x16.load(p + 16) - v1)
+                    let z1 = (u8x16.load(p + 32) - v1) | (u8x16.load(p + 48) - v1)
+                    let z2 = (u8x16.load(p + 64) - v1) | (u8x16.load(p + 80) - v1)
+                    let z3 = (u8x16.load(p + 96) - v1) | (u8x16.load(p + 112) - v1)
+                    if u8x16.eq_mask(((z0 | z1) | (z2 | z3)) & v80, zv) != (0xFFFF as u32) {
+                        var vi: i64 = 0
+                        while vi < 128 {
+                            let em = u8x16.eq_mask(u8x16.load(p + vi), zv)
+                            if em != (0 as u32) {
+                                let pos = p + vi + ctz16_nonzero(em)
+                                let n = (pos as i64) - (s as i64)
+                                rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
+                                comptime if memory == "tsan" || memory == "full" {
+                                    rt_tsan_range(s as *u8, n + 1, 0)
+                                }
+                                return n
+                            }
+                            vi += 16
+                        }
+                        use_exact = true
+                        p = p + 128
+                        break
                     }
-                    let n = (pos as i64) - (s as i64)
-                    rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
-                    comptime if memory == "tsan" || memory == "full" {
-                        rt_tsan_range(s as *u8, n + 1, 0)
-                    }
-                    return n
+                    p = p + 128
                 }
-                p = p + 32
+            }
+            // Exact SWAR fallback within current 4KB page (for UTF-8 / high bytes >= 0x81)
+            while p < page_end {
+                let a0 = u8x16.load(p); let q0 = (a0 - v1) & (a0 ^ vff)
+                let a1 = u8x16.load(p + 16); let q1 = (a1 - v1) & (a1 ^ vff)
+                let a2 = u8x16.load(p + 32); let q2 = (a2 - v1) & (a2 ^ vff)
+                let a3 = u8x16.load(p + 48); let q3 = (a3 - v1) & (a3 ^ vff)
+                if u8x16.eq_mask(((q0 | q1) | (q2 | q3)) & v80, zv) != (0xFFFF as u32) {
+                    var si: i64 = 0
+                    while si < 64 {
+                        let em = u8x16.eq_mask(u8x16.load(p + si), zv)
+                        if em != (0 as u32) {
+                            let pos = p + si + ctz16_nonzero(em)
+                            let n = (pos as i64) - (s as i64)
+                            rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
+                            comptime if memory == "tsan" || memory == "full" {
+                                rt_tsan_range(s as *u8, n + 1, 0)
+                            }
+                            return n
+                        }
+                        si += 16
+                    }
+                }
+                p = p + 64
             }
             // Verify [chunk_start, page_end) and byte 0 of next page BEFORE crossing into next page
             rt_check_range(chunk_start as *u8, (page_end as i64) - (chunk_start as i64), 2)

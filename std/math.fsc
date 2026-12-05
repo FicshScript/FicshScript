@@ -35,20 +35,20 @@ fn abs_i64(x: i64) -> i64 {
     return x
 }
 
+const _MATH_ABS_F64_MASK: [2]u64  = [0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF]
+const _MATH_SIGN_F64_MASK: [2]u64 = [0x8000000000000000, 0x8000000000000000]
+const _MATH_ABS_F32_MASK: [4]u32  = [0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF]
+
 @inline(always)
 fn abs_f64(x: f64) -> f64 {
-    var b: _F64Bits
-    b.f = x
-    b.u = b.u & (0x7FFFFFFFFFFFFFFF as u64)
-    return b.f
+    let v = f64x2.splat(x) & f64x2.load((&_MATH_ABS_F64_MASK[0]) as *const f64)
+    return v[0]
 }
 
 @inline(always)
 fn abs_f32(x: f32) -> f32 {
-    var b: _F32Bits
-    b.f = x
-    b.u = b.u & (0x7FFFFFFF as u32)
-    return b.f
+    let v = f32x4.splat(x) & f32x4.load((&_MATH_ABS_F32_MASK[0]) as *const f32)
+    return v[0]
 }
 
 @inline(always)
@@ -113,7 +113,7 @@ fn _math_inv_tau_window(p: i64) -> u64 {
     return (hi << sh) | (_MATH_INV_TAU_BITS[w + 1] >> (64 - sh))
 }
 
-// Payne-Hanek reduction for finite |x| >= 2^20: r in [-pi, pi] with r == x (mod 2*pi).
+// Payne-Hanek reduction for finite |x| >= 2^19: r in [-pi, pi] with r == x (mod 2*pi).
 // Writing |x| = m * 2^e, only the 1/(2*pi) bits below weight 2^-e affect the fractional
 // part of |x| / (2*pi); a 192-bit slice of them gives that fraction to 128 bits.
 fn _math_rem_tau_large(x: f64) -> f64 {
@@ -139,6 +139,7 @@ fn _math_rem_tau_large(x: f64) -> f64 {
 }
 
 // Out-of-line part of _math_reduce_tau: NaN for +/-inf and NaN, Payne-Hanek otherwise.
+@inline(never)
 fn _math_reduce_tau_slow(x: f64) -> f64 {
     var b: _F64Bits
     b.f = x
@@ -149,46 +150,66 @@ fn _math_reduce_tau_slow(x: f64) -> f64 {
     return _math_rem_tau_large(x)
 }
 
-// x reduced into [-pi, pi] (up to rounding) with the same value mod 2*pi; NaN for +/-inf and NaN.
+// Estrin minimax sin/cos kernel on r in [-pi/4, pi/4] with quadrant selection (quad in 0..3).
+// Uses positive constants with subtraction to avoid runtime scalar FNeg sequences.
 @inline(always)
-fn _math_reduce_tau(x: f64) -> f64 {
-    if x < 1048576.0 && x > -1048576.0 {
-        // |q| < 2^18: floor via i64 is exact, and one-constant reduction error stays ~1e-10.
-        let q = (x + MATH_PI) * MATH_INV_TAU
-        var k = (q as i64) as f64
-        if q < k { k = k - 1.0 }
-        return x - k * MATH_TAU
+fn _math_trig_kernel(r: f64, quad: i64) -> f64 {
+    let r2 = r * r
+    let r4 = r2 * r2
+    let r8 = r4 * r4
+    var res: f64 = 0.0
+    if (quad & 1) == 0 {
+        let p01 = 1.66666666666666324348e-01 - r2 * 8.33333333332248946124e-03
+        let p23 = 1.98412698298579493134e-04 - r2 * 2.75573137070700676789e-06
+        let p45 = 2.50507602534068634195e-08 - r2 * 1.58969099521155010221e-10
+        let poly = (p01 + r4 * p23) + r8 * p45
+        res = r - (r * r2) * poly
+    } else {
+        let p01 = 4.16666666666666019037e-02 - r2 * 1.38888888888741095749e-03
+        let p23 = 2.48015872894767294178e-05 - r2 * 2.75573143513906633035e-07
+        let p45 = 2.08757232129817482790e-09 - r2 * 1.13596475577881948265e-11
+        let poly = (p01 + r4 * p23) + r8 * p45
+        res = (1.0 - 0.5 * r2) + r4 * poly
     }
-    return _math_reduce_tau_slow(x)
+    if (quad & 2) != 0 {
+        let nv = f64x2.splat(res) ^ f64x2.load((&_MATH_SIGN_F64_MASK[0]) as *const f64)
+        return nv[0]
+    }
+    return res
 }
 
-// 11th-order Horner polynomial after folding |x| <= 3*pi/2 into [-pi/2, pi/2].
-@inline(always)
-fn _math_sin_kernel(x_in: f64) -> f64 {
-    var x = x_in
-    if x > MATH_HALF_PI {
-        x = MATH_PI - x
-    } else if x < -MATH_HALF_PI {
-        x = -MATH_PI - x
-    }
-    let x2 = x * x
-    let c11: f64 = -0.00000002505210838544172
-    let c9:  f64 =  0.0000027557319223985893
-    let c7:  f64 = -0.0001984126984126984
-    let c5:  f64 =  0.008333333333333333
-    let c3:  f64 = -0.16666666666666666
-    let poly = c3 + x2 * (c5 + x2 * (c7 + x2 * (c9 + x2 * c11)))
-    return x + x * (x2 * poly)
-}
-
-// Range-reduced sin(x) for every f64: Payne-Hanek for |x| >= 2^20, NaN for +/-inf and NaN.
+// Range-reduced sin(x) for every f64: 3-part Cody-Waite + Estrin for |x| < 2^19,
+// Payne-Hanek for |x| >= 2^19, NaN for +/-inf and NaN.
 fn sin_f64(x_in: f64) -> f64 {
-    return _math_sin_kernel(_math_reduce_tau(x_in))
+    var x = x_in
+    if !(abs_f64(x) < 524288.0) {
+        x = _math_reduce_tau_slow(x)
+        if x != x { return x }
+    } else if x == 0.0 {
+        return x
+    }
+    // Branchless round-to-nearest-even k = round(x * 2/pi) via magic constant 3 * 2^51
+    let q = x * 0.63661977236758138243
+    let kf = (q + 6755399441055744.0) - 6755399441055744.0
+    let k = kf as i64
+    // 3-part Cody-Waite reduction (33 + 33 + 53 = 119 exact bits of pi/2)
+    let r = ((x - kf * 1.5707963267341256) - kf * 6.077100506303966e-11) - kf * 2.0222662487959495e-21
+    return _math_trig_kernel(r, k & 3)
 }
 
-// cos(x) = sin(x + pi/2), with the shift applied after reduction so it survives huge |x|.
-fn cos_f64(x: f64) -> f64 {
-    return _math_sin_kernel(_math_reduce_tau(x) + MATH_HALF_PI)
+// Range-reduced cos(x) for every f64: 3-part Cody-Waite + Estrin for |x| < 2^19,
+// Payne-Hanek for |x| >= 2^19, NaN for +/-inf and NaN.
+fn cos_f64(x_in: f64) -> f64 {
+    var x = x_in
+    if !(abs_f64(x) < 524288.0) {
+        x = _math_reduce_tau_slow(x)
+        if x != x { return x }
+    }
+    let q = x * 0.63661977236758138243
+    let kf = (q + 6755399441055744.0) - 6755399441055744.0
+    let k = kf as i64
+    let r = ((x - kf * 1.5707963267341256) - kf * 6.077100506303966e-11) - kf * 2.0222662487959495e-21
+    return _math_trig_kernel(r, (k + 1) & 3)
 }
 
 @inline(always)
