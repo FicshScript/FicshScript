@@ -85,13 +85,15 @@ def main():
     C_GO      = "#06b6d4"
     C_V       = "#64748b"
 
-    fig = plt.figure(figsize=(23, 16.5), dpi=160, facecolor=BG)
+    n_wls = len(wls)
+    fig_h = 18.5 if n_wls > 18 else 16.5
+    fig = plt.figure(figsize=(23, fig_h), dpi=160, facecolor=BG)
     gs = fig.add_gridspec(2, 2, left=0.115, right=0.975, top=0.835, bottom=0.072,
-                          wspace=0.19, hspace=0.25, height_ratios=[1.25, 1.0])
+                          wspace=0.19, hspace=0.25, height_ratios=[1.38 if n_wls > 18 else 1.25, 1.0])
 
     fs_ver = data["compilers"]["ficshc"]["version"].split()[1] if "ficshc" in data["compilers"] else "26.1.3.1"
     fig.text(0.030, 0.960,
-             f"FicshScript {fs_ver} Comprehensive Benchmarks — 18 Workloads Across 6 Toolchains (x86-64){args.title_suffix}",
+             f"FicshScript {fs_ver} Comprehensive Benchmarks — {n_wls} Workloads Across 6 Toolchains (x86-64){args.title_suffix}",
              color=FG, fontsize=19, fontweight="bold")
     fig.text(0.030, 0.935,
              f"Host: {sys_info['cpu']} ({sys_info['physical_cores']}P/{sys_info['logical_cpus']}L, {sys_info['governor']} gov)  |  GCC 16.2, Clang 23.1, Rust 1.100 (safe), Go 1.27, V 0.5.2  |  Pinned interleaved medians (n={data['trials']})",
@@ -122,11 +124,13 @@ def main():
         ("go",       "Go\n1.27"),
         ("v_prod",   "V\n-prod"),
     ]
+    cat_order = {c["id"]: i for i, c in enumerate(cats)}
+    ordered_wls = sorted(wls, key=lambda w: cat_order.get(w["category"], 999))
     mat_vals = []
     row_labels = []
     cat_breaks = []
     prev_cat = None
-    for idx, w in enumerate(wls):
+    for idx, w in enumerate(ordered_wls):
         if prev_cat is not None and w["category"] != prev_cat:
             cat_breaks.append(idx)
         prev_cat = w["category"]
@@ -139,7 +143,7 @@ def main():
         row_labels.append(w["short"])
 
     # Append Grand Geomean row
-    cat_breaks.append(len(wls))
+    cat_breaks.append(len(ordered_wls))
     mat_vals.append([grand_gms.get(cid, np.nan) for cid, _ in hm_cols])
     row_labels.append("GRAND GEOMEAN")
 
@@ -180,7 +184,7 @@ def main():
                      fontweight="bold" if (is_gm or c in (0, 1, 5)) else "normal")
 
     for br in cat_breaks:
-        ax1.axhline(br - 0.5, color="#334155", linewidth=1.6 if br == len(wls) else 0.9, alpha=0.85)
+        ax1.axhline(br - 0.5, color="#334155", linewidth=1.6 if br == len(ordered_wls) else 0.9, alpha=0.85)
     for c in range(1, n_cols):
         ax1.axvline(c - 0.5, color="#ffffff", linewidth=0.8, alpha=0.7)
 
@@ -188,8 +192,8 @@ def main():
     ax1.set_xticklabels([lbl for _, lbl in hm_cols], color=FG, fontsize=8.6, fontweight="bold")
     ax1.xaxis.tick_top()
     ax1.set_yticks(np.arange(n_rows))
-    ax1.set_yticklabels(row_labels, color=FG, fontsize=8.5, fontweight="bold")
-    ax1.set_title("A. Full 18-Workload Matrix (Relative Time vs Clang -O3 = 1.00x, Lower Is Faster)",
+    ax1.set_yticklabels(row_labels, color=FG, fontsize=8.0 if n_wls > 18 else 8.5, fontweight="bold")
+    ax1.set_title(f"A. Full {n_wls}-Workload Matrix (Relative Time vs Clang -O3 = 1.00x, Lower Is Faster)",
                   color=FG, fontsize=11.8, fontweight="bold", loc="left", pad=32)
 
     # =========================================================================
@@ -202,7 +206,7 @@ def main():
         "data_struct": "Data\nStructs",
         "strings_mem": "Strings &\nBulk Mem",
         "alloc_safety": "Alloc &\nDispatch",
-        "mt": "Multi-\nthreading",
+        "mt": "MT, Sync\n& Net I/O",
     }
     series_b = [
         ("fs_fast",   "FS -O2 fast",     C_FS_FAST),
@@ -279,7 +283,7 @@ def main():
     ax3.set_yticks(yc)
     ax3.set_yticklabels([t[1] for t in safety_rows], color=FG, fontsize=8.4, fontweight="bold")
     ax3.set_xlabel("Grand Geomean Runtime vs Clang -O3 (lower = faster)", color=MUTED, fontsize=9.2)
-    ax3.set_title("C. Memory-Safety Showdown: Runtime vs Peak RSS (18 Workloads)", color=FG, fontsize=11.8, fontweight="bold", loc="left", pad=10)
+    ax3.set_title(f"C. Memory-Safety Showdown: Runtime vs Peak RSS ({n_wls} Workloads)", color=FG, fontsize=11.8, fontweight="bold", loc="left", pad=10)
     ax3.grid(axis="x", color=GRID, linestyle="-", linewidth=0.8, zorder=0)
     ax3.tick_params(axis="x", colors=MUTED, labelsize=9)
     for spine in ["top", "right"]:
@@ -324,8 +328,8 @@ def main():
     ax4.set_ylim(3.0, max(comp_means) * 3.8)
     ax4.set_xticks(xd)
     ax4.set_xticklabels([lbl for _, lbl, _ in dx_cfgs], color=FG, fontsize=8.2, fontweight="bold")
-    ax4.set_ylabel("Mean Compile Time Across 18 Sources (ms, log scale)", color=MUTED, fontsize=9.2)
-    ax4.set_title("D. Toolchain DX: Compile Time & Mean Executable Size (18 Sources)", color=FG, fontsize=11.8, fontweight="bold", loc="left", pad=10)
+    ax4.set_ylabel(f"Mean Compile Time Across {n_wls} Sources (ms, log scale)", color=MUTED, fontsize=9.2)
+    ax4.set_title(f"D. Toolchain DX: Compile Time & Mean Executable Size ({n_wls} Sources)", color=FG, fontsize=11.8, fontweight="bold", loc="left", pad=10)
     ax4.grid(axis="y", color=GRID, linestyle="-", linewidth=0.8, zorder=0)
     ax4.tick_params(axis="y", colors=MUTED, labelsize=9)
     for spine in ["top", "right"]:
@@ -338,7 +342,7 @@ def main():
 
     fig.text(
         0.030, 0.022,
-        "Methodology: All 18 workloads use stdlib only (no external crates/libs) and pass exact checksum validation across all 14 configs. Safe Rust uses zero unsafe except SSE2/AVX2 intrinsics in 01/02; Go & V use scalar loops in 01/02.",
+        f"Methodology: All {n_wls} workloads use stdlib only (no external crates/libs) and pass exact checksum validation across all 14 configs. Safe Rust uses zero unsafe except SSE2/AVX2 intrinsics in 01/02; Go & V use scalar loops in 01/02.",
         color=MUTED, fontsize=8.4,
     )
     in_name = Path(args.input).name

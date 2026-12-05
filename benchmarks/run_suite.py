@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-"""Unified 18-workload, 6-toolchain benchmark harness for FicshScript."""
+"""Unified multi-workload, 6-toolchain benchmark harness for FicshScript."""
 
 import argparse
 import csv
@@ -188,6 +188,9 @@ def run_binary(bin_path: Path, pin_cpus: str, fsprof_path: str = None, timeout_s
 
     rss_kb = int(kv["rss_kb"]) if "rss_kb" in kv else int(rusage.ru_maxrss)
     ipc = float(kv["ipc"]) if "ipc" in kv else None
+    p50_us = float(kv["p50_us"]) if "p50_us" in kv else None
+    p99_us = float(kv["p99_us"]) if "p99_us" in kv else None
+    p999_us = float(kv["p999_us"]) if "p999_us" in kv else None
 
     return {
         "time_ms": float(kv["time_ms"]),
@@ -195,17 +198,20 @@ def run_binary(bin_path: Path, pin_cpus: str, fsprof_path: str = None, timeout_s
         "checksum": int(kv["checksum"]),
         "rss_kb": rss_kb,
         "ipc": ipc,
+        "p50_us": p50_us,
+        "p99_us": p99_us,
+        "p999_us": p999_us,
         "stdout": stdout.strip(),
     }, None
 
 
-def summarize_samples(samples_ms, samples_rss, samples_ipc):
+def summarize_samples(samples_ms, samples_rss, samples_ipc, samples_p50=None, samples_p99=None, samples_p999=None):
     s = sorted(samples_ms)
     n = len(s)
     q1 = s[n // 4] if n >= 4 else s[0]
     q3 = s[(3 * n) // 4] if n >= 4 else s[-1]
     ipcs = [x for x in samples_ipc if x is not None]
-    return {
+    out = {
         "median_ms": statistics.median(s),
         "mean_ms": statistics.mean(s),
         "min_ms": min(s),
@@ -217,6 +223,16 @@ def summarize_samples(samples_ms, samples_rss, samples_ipc):
         "max_rss_kb": max(samples_rss),
         "median_ipc": round(statistics.median(ipcs), 2) if ipcs else None,
     }
+    p50s = [x for x in (samples_p50 or []) if x is not None]
+    p99s = [x for x in (samples_p99 or []) if x is not None]
+    p999s = [x for x in (samples_p999 or []) if x is not None]
+    if p50s:
+        out["median_p50_us"] = round(statistics.median(p50s), 2)
+    if p99s:
+        out["median_p99_us"] = round(statistics.median(p99s), 2)
+    if p999s:
+        out["median_p999_us"] = round(statistics.median(p999s), 2)
+    return out
 
 
 def gmean(vals):
@@ -323,6 +339,9 @@ def main():
         time_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
         rss_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
         ipc_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
+        p50_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
+        p99_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
+        p999_samples = {cfg["id"]: [] for cfg, _, _, _, _ in valid_runs}
 
         for r in range(trials):
             order = valid_runs if (r % 2 == 0) else list(reversed(valid_runs))
@@ -336,10 +355,16 @@ def main():
                 time_samples[cid].append(tres["time_ms"])
                 rss_samples[cid].append(tres["rss_kb"])
                 ipc_samples[cid].append(tres["ipc"])
+                p50_samples[cid].append(tres["p50_us"])
+                p99_samples[cid].append(tres["p99_us"])
+                p999_samples[cid].append(tres["p999_us"])
 
         for cfg, bin_path, comp_stats, bin_bytes, chk in valid_runs:
             cid = cfg["id"]
-            rt = summarize_samples(time_samples[cid], rss_samples[cid], ipc_samples[cid])
+            rt = summarize_samples(
+                time_samples[cid], rss_samples[cid], ipc_samples[cid],
+                p50_samples[cid], p99_samples[cid], p999_samples[cid],
+            )
             cfg_records[cid] = {
                 "id": cid,
                 "label": cfg["label"],

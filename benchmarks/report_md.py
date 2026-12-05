@@ -98,8 +98,9 @@ def main():
     lines.append("| " + " | ".join(grand_row) + " |")
     lines.append("")
 
-    # 2. Full 18-Workload Runtime Table (ms)
-    lines.append("## 2. Full 18-Workload Runtime Matrix (Median ms — Lower Is Faster)")
+    # 2. Full N-Workload Runtime Table (ms)
+    n_wls = len(wls)
+    lines.append(f"## 2. Full {n_wls}-Workload Runtime Matrix (Median ms — Lower Is Faster)")
     lines.append("")
     rt_cfgs = [
         ("fs_fast", "FS fast"),
@@ -143,7 +144,7 @@ def main():
     lines.append("")
 
     # 4. DX: Compile Speed, Binary Size, Peak RSS
-    lines.append("## 4. Developer Experience & Footprint (Mean Across All 18 Workloads)")
+    lines.append(f"## 4. Developer Experience & Footprint (Mean Across All {n_wls} Workloads)")
     lines.append("")
     lines.append("| Configuration | Mean Compile (ms) | Median Compile (ms) | Mean Binary (KB) | Median Peak RSS (MB) | Max Peak RSS (MB) |")
     lines.append("|---|---:|---:|---:|---:|---:|")
@@ -182,7 +183,29 @@ def main():
     lines.append("> **Note on Peak RSS (`<0.25 MB`)**: Measured via `fsprof` (`wait4` `ru_maxrss`). On Linux with `SPLIT_RSS_COUNTING`, static zero-libc binaries that fault fewer than 64 pages (`256 KB`) before exiting report `ru_maxrss = 0`.")
     lines.append("")
 
-    lines.append("## 5. Methodology Notes & Caveats")
+    # Optional Tail Latency Table (for workloads reporting p50/p99/p999_us)
+    lat_wls = [w for w in wls if any("median_p50_us" in r.get("runtime", {}) for r in w["results"])]
+    sec_idx = 5
+    if lat_wls:
+        lines.append(f"## {sec_idx}. Tail Latency Percentiles (µs, Lower Is Better)")
+        lines.append("")
+        for lw in lat_wls:
+            lines.append(f"### `{lw['id']}` — {lw['title']}")
+            lines.append("")
+            lines.append("| Configuration | Median Total (ms) | p50 (µs) | p99 (µs) | p99.9 (µs) |")
+            lines.append("|---|---:|---:|---:|---:|")
+            for cid, lbl in all_cfgs:
+                rec = get_rec(lw, cid)
+                if rec and "median_p50_us" in rec["runtime"]:
+                    rt = rec["runtime"]
+                    lines.append(
+                        f"| {lbl} | {fmt_ms(rt['median_ms'])} | {rt['median_p50_us']:.2f} | "
+                        f"{rt.get('median_p99_us', 0.0):.2f} | {rt.get('median_p999_us', 0.0):.2f} |"
+                    )
+            lines.append("")
+        sec_idx += 1
+
+    lines.append(f"## {sec_idx}. Methodology Notes & Caveats")
     lines.append("")
     for w in wls:
         lines.append(f"- **`{w['id']}`**: {w['notes']}")
