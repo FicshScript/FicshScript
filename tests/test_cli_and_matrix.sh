@@ -84,6 +84,29 @@ check_reject "bad_inline_arg" '@inline(maybe) fn f() -> i64 { return 1 }\nfn mai
 check_reject "else_comptime_if_removed" 'fn main() -> i64 { comptime if os == "windows" { return 1 } else comptime if os == "linux" { return 0 }; return 0 }\n'
 check_reject "extern_unnamed_param" 'extern "libc.so.6" fn puts(*const u8) -> i32\nfn main() -> i64 { return 0 }\n'
 check_reject "asm_cpuid_removed" 'fn main() -> i64 { var out: u64 = 0 as u64; asm { "cpuid" : "=a"(out) }; return out as i64 }\n'
+check_reject "struct_missing_comma" 'struct P { x: i64 y: i64 }\nfn main() -> i64 { return 0 }\n'
+check_reject "struct_semi_sep" 'struct P { x: i64; y: i64 }\nfn main() -> i64 { return 0 }\n'
+check_reject "enum_missing_comma" 'enum E { A B }\nfn main() -> i64 { return 0 }\n'
+check_reject "struct_lit_missing_comma" 'struct P { x: i64, y: i64 }\nfn main() -> i64 { let p = P { x: 1 y: 2 }; return p.x }\n'
+check_reject "struct_lit_double_comma" 'struct P { x: i64, y: i64 }\nfn main() -> i64 { let p = P { x: 1,, y: 2 }; return p.x }\n'
+check_reject "match_braceless_arm" 'fn main() -> i64 { var y: i64 = 0; match 1 { 1 => y = 2 _ => { y = 3 } }; return y }\n'
+check_reject "unknown_attr" '@paked struct P { x: i64 }\nfn main() -> i64 { return 0 }\n'
+check_reject "unknown_allow_cat" '@allow(mem_leek) fn main() -> i64 { return 0 }\n'
+check_reject "unknown_abi" '@abi("cdecl") fn main() -> i64 { return 0 }\n'
+check_reject "unknown_res_fail" '@resource_acquire(kind="fd", fail="bad") extern "libc.so.6" fn open_x(p: *const u8) -> i32\nfn main() -> i64 { return 0 }\n'
+check_reject "unknown_alloc_key" '@alloc(bad=1+2) extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { return 0 }\n'
+check_reject "misplaced_packed_on_fn" '@packed fn main() -> i64 { return 0 }\n'
+check_reject "misplaced_inline_on_struct" '@inline(always) struct P { x: i64 }\nfn main() -> i64 { return 0 }\n'
+check_reject "bad_fnptr_effect_attr" 'fn main() -> i64 { var f: @bogus(0) fn(*u8); return 0 }\n'
+check_reject "bad_fnptr_effect_extra_tok" 'fn main() -> i64 { var f: @free(0 1) fn(*u8); return 0 }\n'
+
+# Positive syntax checks: trailing commas + balanced multi-line defer
+printf 'fn add_pair[T,](a: T, b: T,) -> T { return a + b }\nfn bump(p: *i64, d: i64,) { p[0] = p[0] + d }\nfn main() -> i64 {\n    var acc: i64 = 0\n    {\n        defer bump(\n            &acc,\n            add_pair[i64,](10, 32,),\n        )\n    }\n    if acc != 42 { return 1 }\n    return 0\n}\n' > "$WORK/punct_defer.fsc"
+if "$FICSHC" -I "$ROOT" "$WORK/punct_defer.fsc" -o "$WORK/punct_defer.bin" >/dev/null 2>&1 && "$WORK/punct_defer.bin"; then
+    record_pass
+else
+    record_fail "punct_trailing_comma_and_multiline_defer" "compile or runtime failed"
+fi
 check_reject "bad_inline_asm" 'fn main() -> i64 { asm { "not_an_insn" }; return 0 }\n'
 check_reject "fnptr_effect_mismatch" '@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { let fp: fn(i64) -> *u8 = malloc; return 0 }\n'
 

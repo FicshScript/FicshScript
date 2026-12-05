@@ -217,8 +217,8 @@ fn main() -> i64 {
     if C_PTR_SZ != 8 { return 20 }
     var matched: i64 = 0
     match C_U32 {
-        0x10 as u32 => matched = 1
-        _ => matched = 0
+        0x10 as u32 => { matched = 1 }
+        _ => { matched = 0 }
     }
     if matched != 1 { return 21 }
 
