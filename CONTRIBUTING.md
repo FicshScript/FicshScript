@@ -37,7 +37,7 @@ Pull requests targeting `main` must preserve these properties:
 1. No external toolchain dependencies. The compiler build cannot depend on GCC, Clang, Rust, LLVM, Python, or an external assembler or linker. `26.1.0.0` (tag `v26.1.0.0`) is the final from-scratch hex-bootstrapped release; subsequent releases build from `PREV_RELEASE` via `./build.sh`.
 2. Bit-for-bit self-hosting fixpoint. `stage2` and `stage3` (`ficshc_s2` and `ficshc_s3`) must match SHA-256 byte for byte in both `--memory=fast` and `--memory=off`.
 3. Baseline ISA discipline. `--cpu=baseline` and the compiler host binary must emit only SSE/SSE2/SSE3 on x86-64 (no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA) and strict ARMv8.0-A on AArch64 (no LSE, no `x18`, Cortex-A53 errata 843419 and 835769 safe). Newer ISA features belong behind explicit `--cpu=*` profiles.
-4. Memory verification stays default-on. The static CFG auditor and `--memory=fast` remain enabled by default across all `-O*` levels, and `--memory=strict`, `--memory=provenance`, and `--memory=off` must all continue to pass.
+4. Memory verification stays default-on. The static CFG auditor and `--memory=fast` remain enabled by default across all `-O*` levels, and `--memory=strict`, `--memory=provenance`, `--memory=tsan`, `--memory=full`, and `--memory=off` must all continue to pass.
 5. Explicit systems and concurrency model. Keep raw pointers, manual allocation, and OS-thread concurrency explicit, without introducing a mandatory GC, borrow checker, async runtime, or hidden background threads.
 6. Multi-platform compatibility. Changes to the compiler, runtime, allocator, or `std/` must keep Linux (`x86_64`, `aarch64`), Windows (`x86_64`), macOS (`aarch64`, `x86_64`), and Android (`aarch64`) working.
 
@@ -54,7 +54,7 @@ To rebuild from the pinned previous release:
 ```bash
 ./build.sh --fetch
 # Or with an existing local compiler binary:
-./build.sh /path/to/ficshc-26.1.0.0
+./build.sh /path/to/ficshc
 ```
 
 If you changed codegen, emitters, the allocator, `std/`, or multithreading, also build the Windows and macOS CI bundles:

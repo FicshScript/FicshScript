@@ -22,7 +22,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 # Fast iterative rebuild using the current ./build/ficshc
 ./build.sh ./build/ficshc
 
-# Run the full 11-step regression and cross-target audit suite
+# Run the full 13-step regression and cross-target audit suite
 ./tests/run_all.sh
 
 # Cross-compile Windows and macOS CI verification bundles
@@ -61,7 +61,7 @@ compiler/main.fsc
 - Zero external compiler, assembler, or linker dependencies in the toolchain build.
 - `stage2 == stage3` SHA-256 bit-for-bit fixpoint in both `--memory=fast` and `--memory=off`.
 - Baseline ISA purity: no post-SSE3 instructions in x86-64 `--cpu=baseline` or host `ficshc`; strict ARMv8.0-A (no LSE, no `x18`, Cortex-A53 errata 843419 and 835769 mitigations) in AArch64 `--cpu=baseline`.
-- Static memory auditor and `--memory=fast` remain default-on across all `-O*` levels; `--memory=strict`, `--memory=provenance`, and `--memory=off` must all pass.
+- Static memory auditor and `--memory=fast` remain default-on across all `-O*` levels; `--memory=strict`, `--memory=provenance`, `--memory=tsan`, `--memory=full`, and `--memory=off` must all pass.
 - Preserve all 6 targets (`x86_64-linux`, `aarch64-linux`, `aarch64-android`, `x86_64-windows`, `aarch64-macos`, `x86_64-macos`) and `--shared` (`.so`/`.dylib`).
 - Keep FSPL-1.0 license headers intact on source files (and the Section 5.2 Runtime Component notice on `std/` and runtime files). Do not edit `LICENSE.md` or `CLA.md`.
 - Commits targeting upstream require `git commit -s` (see [CONTRIBUTING.md](CONTRIBUTING.md)).

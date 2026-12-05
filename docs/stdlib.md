@@ -118,7 +118,8 @@ fn main() -> i64 {
 | Signature | Behavior |
 |---|---|
 | `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class). |
-| `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
+| `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8` | Allocates `size` zero-initialized bytes (marked initialized for `--memory=strict` uninit checks). |
+| `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_alloc_zeroed`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
 | `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Allocates `new_size`, copies `min(old_req, new_size)` bytes, and frees `ptr`. If `ptr == null`, acts as `heap_alloc`. |
 | `mem_enable_mt()` | Enables allocator and runtime-verifier locks. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
 | `mem_is_mt() -> bool` | Reports whether multithreaded locking is active (always `false` under `--single-threaded`). |
@@ -129,10 +130,10 @@ Fields: `base: *u8`, `pos: i64`, `cap: i64`.
 
 | Signature | Behavior |
 |---|---|
-| `arena_init(a: *Arena, cap: i64)` | Maps a backing buffer of `cap` bytes via `os_mmap`. |
-| `arena_destroy(a: *Arena)` | Unmaps the backing buffer and clears fields. |
-| `arena_reset(a: *Arena)` | Resets `pos = 0` in O(1) without releasing the buffer. |
-| `arena_push(a: *Arena, size: i64, align: i64) -> *u8` | Bumps `pos` to `align` and returns `size` bytes, or `null` if out of space. |
+| `arena_init(@region_init a: *Arena, cap: i64)` | Maps a backing buffer of `cap` bytes via `os_mmap`. |
+| `arena_destroy(@region_destroy a: *Arena)` | Unmaps the backing buffer and clears fields. |
+| `arena_reset(@region_reset a: *Arena)` | Resets `pos = 0` in O(1) without releasing the buffer. |
+| `arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8` | Bumps `pos` to `align` and returns `size` bytes, or `null` if out of space. |
 
 ### Generational Pool (`struct Pool[T]`, `struct Handle[T]`)
 
@@ -187,7 +188,7 @@ Fixed-capacity FIFO ring buffer. Fields: `data: *T`, `cap: i64`, `head: i64`, `t
 
 ### `struct MapI64[V]`
 
-Fixed-capacity open-addressed hash table mapping `i64` keys to `V`. Fields: `keys: *i64`, `vals: *V`, `used: *u8`, `cap: i64`, `len: i64`.
+Fixed-capacity open-addressed hash table mapping `i64` keys to `V`. `MapKV[V]` fields: `key: i64`, `val: V`. `MapI64[V]` fields: `kv: *MapKV[V]`, `used: *u8`, `cap: i64`, `len: i64`.
 
 | Signature | Behavior |
 |---|---|
@@ -200,7 +201,7 @@ Fixed-capacity open-addressed hash table mapping `i64` keys to `V`. Fields: `key
 
 Pure FicshScript math helpers, SIMD dot product, and 64-bit PRNG (no `libm` dependency).
 
-Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`.
+Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`, `MATH_INV_TAU: f64`.
 
 | Signature | Behavior |
 |---|---|

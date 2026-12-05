@@ -159,7 +159,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 - Opt-in 256-bit (`--cpu=x86-64-v3` / AVX2 native only; compile error on baseline/v2/AArch64): `f32x8`, `i32x8`.
 - Construction: `T(e0, e1, ...)`, `T.splat(x)`, `T.load(ptr)` (unaligned-safe).
 - Store: `T.store(ptr, vec)`.
-- Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64).
+- Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64), `u8x16.eq_mask(a, b) -> u32` (16-bit lane-equality bitmask, baseline SSE2/NEON).
 - Lane read: `v[const_idx]` (constant index only, read-only rvalue).
 
 ### Raw Machine Code (`asm { ... }`, statement only)
@@ -208,18 +208,18 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - `fmt_parse_i64(s: *const u8, out: *i64) -> bool`
 
 ### `std.mem`
-- Heap: `heap_alloc(size: i64) -> @alloc("heap", size) *u8`, `heap_free(@free("heap") ptr: *u8)`, `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8`, `mem_enable_mt()`, `mem_is_mt() -> bool`
-- Arena: `struct Arena { base: *u8, pos: i64, cap: i64 }`; `arena_init(a: *Arena, cap: i64)`, `arena_destroy(a: *Arena)`, `arena_reset(a: *Arena)`, `arena_push(a: *Arena, size: i64, align: i64) -> *u8`
+- Heap: `heap_alloc(size: i64) -> @alloc("heap", size) *u8`, `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8`, `heap_free(@free("heap") ptr: *u8)`, `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8`, `mem_enable_mt()`, `mem_is_mt() -> bool`
+- Arena: `struct Arena { base: *u8, pos: i64, cap: i64 }`; `arena_init(@region_init a: *Arena, cap: i64)`, `arena_destroy(@region_destroy a: *Arena)`, `arena_reset(@region_reset a: *Arena)`, `arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8`
 - Generational Pool: `struct Handle[T] { idx: u32, gen: u32 }`, `struct Pool[T] { data: *T, gens: *u32, alive: *u8, cap: i64, count: i64 }`; `pool_init[T](p, cap)`, `pool_destroy[T](p)`, `pool_insert[T](p, val) -> Handle[T]`, `pool_get[T](p, h) -> *T`, `pool_remove[T](p, h) -> bool`
 - Bytes/Strings: `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)`, `mem_set_bytes(dst: *u8, val: u8, len: i64)`, `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64`, `str_len(s: *const u8) -> i64`, `str_equal(a: *const u8, b: *const u8) -> bool`, `hash_fnv1a(p: *const u8, len: i64) -> u64`
 
 ### `std.collections`
 - `struct Vec[T] { data: *T, len: i64, cap: i64 }`: `vec_init[T](v, cap)`, `vec_free[T](v)`, `vec_push[T](v, item)`, `vec_pop[T](v) -> T`, `vec_slice[T](v) -> []T`
 - `struct RingBuf[T] { data: *T, cap: i64, head: i64, tail: i64, len: i64 }`: `ring_init[T](r, cap)`, `ring_free[T](r)`, `ring_push[T](r, item) -> bool`, `ring_pop[T](r, out: *T) -> bool`
-- `struct MapI64[V] { keys: *i64, vals: *V, used: *u8, cap: i64, len: i64 }`: `map_init[V](m, cap_pow2)`, `map_free[V](m)`, `map_put[V](m, key: i64, val: V) -> bool`, `map_get[V](m, key: i64, out: *V) -> bool`
+- `struct MapKV[V] { key: i64, val: V }`, `struct MapI64[V] { kv: *MapKV[V], used: *u8, cap: i64, len: i64 }`: `map_init[V](m, cap_pow2)`, `map_free[V](m)`, `map_put[V](m, key: i64, val: V) -> bool`, `map_get[V](m, key: i64, out: *V) -> bool`
 
 ### `std.math`
-- Constants: `MATH_PI`, `MATH_TAU`, `MATH_HALF_PI`
+- Constants: `MATH_PI`, `MATH_TAU`, `MATH_HALF_PI`, `MATH_INV_TAU`
 - Functions: `min_i64`, `max_i64`, `abs_i64`, `abs_f64`, `abs_f32`, `clamp_f64`, `clamp_f32`, `floor_f64`, `sin_f64`, `cos_f64`, `dot_f32x4(a: f32x4, b: f32x4) -> f32`
 - PRNG: `struct Rng64 { state: u64 }`; `rng_init(r: *Rng64, seed: u64)`, `rng_next(r: *Rng64) -> u64`
 
@@ -273,9 +273,11 @@ ficshc -O0 app.fsc -o app && ./app
 # Standard build (-O2 --cpu=baseline --memory=fast)
 ficshc app.fsc -o app && ./app
 
-# Hunt heap UAF, buffer overflows, or pointer-arithmetic escapes
+# Hunt heap UAF, buffer overflows, provenance escapes, or data races
 ficshc -O2 --memory=strict app.fsc -o app && ./app
 ficshc -O2 --memory=provenance app.fsc -o app && ./app
+ficshc -O2 --memory=tsan app.fsc -o app && ./app
+ficshc -O2 --memory=full app.fsc -o app && ./app
 
 # Strict CI mode (promote branch-ambiguous memory warnings to errors)
 ficshc -O2 --mem-warnings-as-errors app.fsc -o app

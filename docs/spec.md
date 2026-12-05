@@ -143,11 +143,13 @@ Using an intrinsic or vector type unavailable in the selected profile is a compi
 
 Memory verification has two layers, both enabled by default across all `-O*` levels:
 
-1. Static CFG Allocation-Flow Auditor (`compiler/mem_audit.fsc`): tracks inline `@alloc`, `@free`, `@consume`, and `@realloc` contracts (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, disable with `--no-mem-audit`).
+1. Static CFG Allocation-Flow Auditor (`compiler/mem_audit.fsc`): tracks inline `@alloc`, `@free`, `@consume`, `@realloc`, region, resource, lock, and thread contracts (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, reject unprovable hazards with `--mem-strict-static`, filter with `-Wno-mem-<cat>` / `--no-mem-warnings`, disable with `--no-mem-audit`).
 2. Tiered Runtime Verification (`--memory=*`, `compiler/mem_rt.fsc`):
    - `--memory=fast` (default): slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double-free and invalid-free traps, and exit leak reporting (aborts with exit code `134` on trap or leak).
-   - `--memory=strict`: adds `MemCheck` on heap loads/stores/atomics (with `[min, max)` bypass for external/stack pointers and an MRU live-block cache), `0xDD` poisoning, and quarantine UAF / heap buffer overflow traps.
+   - `--memory=strict`: adds `MemCheck` on heap/stack loads/stores/atomics (with `[min, max)` bypass, BiBOP/seqlock metadata, and an L1 live-block cache), uninitialized heap-read detection, `0xDD` poisoning, indirect-call CFI, and quarantine UAF / heap & stack buffer overflow traps.
    - `--memory=provenance`: adds `ProvCheck` spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`).
+   - `--memory=tsan`: combines `fast` with dynamic vector-clock data-race detection across OS threads and lock-protocol verification.
+   - `--memory=full`: combines `provenance` and `tsan` (full spatial, temporal, provenance, uninit, and race verification).
    - `--memory=off`: disables all runtime checks and hooks.
 
 ## 7. Optimization Levels
@@ -185,9 +187,16 @@ ficshc [options] file1.fsc [file2.fsc ...]
   -Os / -Oz                     Optimize for executable size
   --fast-math                   Allow relaxed floating-point transformations
   --single-threaded             Compile out allocator and verifier locks (`when threading == "single"`)
-  --memory=fast|strict|provenance|off   Runtime verification mode (default: fast)
+  --memory=fast|strict|provenance|tsan|full|off   Runtime verification mode (default: fast)
   --no-mem-audit                Disable static alloc/free auditor
   --mem-warnings-as-errors      Promote static audit warnings to errors
+  --mem-strict-static           Reject statically unprovable memory/race hazards
+  --no-proof-elision            Force runtime checks even when statically proven safe
+  --no-mem-warnings             Suppress non-fatal static memory warnings
+  -Wno-mem-<cat>                Suppress category: leak|uaf|double-free|escape|null|oob|
+                                concurrent|race|uninit|alloc-overflow|interior-free|
+                                ptr-int-cast|indirect-call|alloc-mismatch|ffi|resource|lock|all
+  -Wmem-unchecked-alloc         Warn when dereferencing @alloc/@realloc without null check
   --dump-ir[=pre|post|all]      Dump architecture-independent IR to stderr
   --dump-asm                    Dump per-function machine code bytes and sizes
   --check                       Check syntax, types, and memory audit without codegen

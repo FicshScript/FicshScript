@@ -23,7 +23,7 @@ cd FicshScript
 ./build.sh --fetch
 ```
 
-If you already have a local previous `ficshc` binary, pass it directly (`./build.sh /path/to/ficshc-26.1.0.0`). The compiled binary lands at `./build/ficshc`.
+If you already have a local previous `ficshc` binary, pass it directly (`./build.sh /path/to/ficshc`). The compiled binary lands at `./build/ficshc`.
 
 To run the full regression suite locally (takes ~20-30 seconds):
 
@@ -81,7 +81,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
 - `let` declares an immutable local binding.
 - `var` declares a mutable local or global variable. Local `var x: T` without an initializer is zero-initialized. Global `var` requires an explicit `: Type`.
 - `const` declares a top-level compile-time constant (with pure-integer IEEE-754 float folding).
-- Conversions between floats and integers, pointers and integers, or different pointer types use explicit `as`.
+- Conversions between distinct integer widths or signedness, floats and integers, pointers and integers, or different pointer types use explicit `as`. Unsuffixed numeric literals adapt automatically to the expected numeric type in context (with compile-time range checking), while optional suffixes (`0u64`, `255u8`, `-128i8`, `3.5f32`) force an exact type.
 
 ```ficsh
 import std.io
@@ -97,8 +97,9 @@ fn main() -> i64 {
     let ratio: f32 = 3.5f32
     let whole: i64 = ratio as i64
     let byte_val: u8 = (counter & 0xFF) as u8
+    let flags: u64 = 1u64 << 4
 
-    let ok: bool = (whole == 3) && (byte_val == 42)
+    let ok: bool = (whole == 3) && (byte_val == 42) && (flags == 16)
     if ok {
         io_print("TAU = ")
         io_print_f64(TAU, 4)
@@ -108,7 +109,7 @@ fn main() -> i64 {
 }
 ```
 
-Integer literals accept optional type suffixes (`0u64`, `10u8`, `-128i8`), and unsuffixed integer/float literals adapt automatically to the expected numeric type in context (defaulting to `i64` and `f64`). Float literals accept `f32`/`f64` suffixes (`3.5f32`). String literals are NUL-terminated `*const u8` pointers in `.rodata`.
+Unconstrained unsuffixed literals default to `i64` and `f64`. String literals are NUL-terminated `*const u8` pointers in `.rodata`.
 
 ### Core Types
 
@@ -155,11 +156,23 @@ fn main() -> i64 {
     }
     io_print("2. status 404 -> ")
     io_println(describe(404))
+
+    var evens: i64 = 0
+    for i in 0..10 by 2 rev {
+        evens += i
+    }
+    var n: i64 = 0
+    loop {
+        n += 1
+        if n == 3 { break }
+    }
+    io_print("evens="); io_print_i64(evens)
+    io_print(" loop="); io_print_i64(n); io_println("")
     return 0
 }
 ```
 
-Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants.
+Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
 
 ## 5. Structs, Unions, Slices, and Function Pointers
 
@@ -187,8 +200,8 @@ union FloatBits {
 
 fn sum_slice(xs: []i64) -> i64 {
     var total: i64 = 0
-    for i in 0..xs.len {
-        total += xs[i]
+    for x in xs {
+        total += x
     }
     return total
 }
@@ -209,7 +222,7 @@ fn main() -> i64 {
     io_print("1.5f32 bits = "); io_print_hex(fb.u as u64); io_println("")
 
     var nums: [6]i64
-    for i in 0..6 { nums[i] = (i + 1) * 10 }
+    for i, &slot in nums { slot[0] = (i + 1) * 10 }
     let mid: []i64 = nums[1..4]
     io_print("slice sum = "); io_print_i64(sum_slice(mid)); io_println("")
 
@@ -255,7 +268,7 @@ fn main() -> i64 {
 
 ## 7. Memory Management and Verification
 
-Manual allocation lives in `std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`, `Arena`, `Pool[T]`) and `std.collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`). Pair allocations with `defer` to keep cleanup next to acquisition:
+Manual allocation lives in `std.mem` (`heap_alloc`, `heap_alloc_zeroed`, `heap_free`, `heap_realloc`, `Arena`, `Pool[T]`) and `std.collections` (`Vec[T]`, `RingBuf[T]`, `MapI64[V]`). Pair allocations with `defer` to keep cleanup next to acquisition:
 
 ```ficsh
 import std.io
@@ -406,7 +419,7 @@ fn main() -> i64 {
 }
 ```
 
-On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `@fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline.
+On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `@fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline. `u8x16.eq_mask(a, b) -> u32` returns a 16-bit lane-equality bitmask at baseline on both architectures.
 
 Hardware operations use `@intrinsics`, while `asm { db ... }` / `asm { dw ... }` emits raw machine bytes/words:
 
@@ -416,7 +429,11 @@ import std.io
 fn main() -> i64 {
     let t0 = @rdtsc()
     @pause()
-    asm { db 0x90, 0x90 }
+    when arch == "x86_64" {
+        asm { db 0x90, 0x90 }
+    } else {
+        asm { dw 0xD503201F }
+    }
     let t1 = @rdtsc()
 
     let v: u64 = 0x0102030405060708u64
@@ -432,7 +449,7 @@ Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`
 
 ## 11. Multithreading
 
-`std.sync` provides OS threads, atomics, zero-init locks and condition variables, bounded `Channel[T]`, `ThreadPool`, and `parallel_for`:
+`std.sync` provides OS threads, atomics, zero-init locks and condition variables, bounded `Channel[T]`, `ThreadPool`, and `parallel_for`. Low-level lock-free code can also call polymorphic `@atomic_*` intrinsics directly with contextual memory orderings (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`, e.g. `@atomic_fetch_add(&count, 1, relaxed)`):
 
 ```ficsh
 import std.io
