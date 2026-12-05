@@ -112,6 +112,15 @@ else
     record_fail "global_recursive_struct_init" "compile or runtime failed"
 fi
 
+# Positive narrow-int SlotStore truncation parity (-O0 vs -O2 mem2reg)
+printf '@inline(never) fn hide(x: i64) -> i64 { return x }\nfn main() -> i64 {\n    let x: i64 = hide(300)\n    var b: u8 = x\n    if (b as i64) != 44 { return 1 }\n    b = hide(513)\n    if (b as i64) != 1 { return 2 }\n    var s: i8 = hide(255)\n    if (s as i64) != -1 { return 3 }\n    return 0\n}\n' > "$WORK/narrow_slot.fsc"
+if "$FICSHC" -O0 "$WORK/narrow_slot.fsc" -o "$WORK/narrow_slot_o0" >/dev/null 2>&1 && "$WORK/narrow_slot_o0" && \
+   "$FICSHC" -O2 "$WORK/narrow_slot.fsc" -o "$WORK/narrow_slot_o2" >/dev/null 2>&1 && "$WORK/narrow_slot_o2"; then
+    record_pass
+else
+    record_fail "narrow_int_slotstore_mem2reg_parity" "-O0 vs -O2 mismatch"
+fi
+
 # Positive syntax checks: trailing commas + balanced multi-line defer
 printf 'fn add_pair[T,](a: T, b: T,) -> T { return a + b }\nfn bump(p: *i64, d: i64,) { p[0] = p[0] + d }\nfn main() -> i64 {\n    var acc: i64 = 0\n    {\n        defer bump(\n            &acc,\n            add_pair[i64,](10, 32,),\n        )\n    }\n    if acc != 42 { return 1 }\n    return 0\n}\n' > "$WORK/punct_defer.fsc"
 if "$FICSHC" -I "$ROOT" "$WORK/punct_defer.fsc" -o "$WORK/punct_defer.bin" >/dev/null 2>&1 && "$WORK/punct_defer.bin"; then
