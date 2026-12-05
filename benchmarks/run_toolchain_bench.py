@@ -817,7 +817,7 @@ def main():
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--compile-reps", type=int, default=3)
     ap.add_argument("--spawns", type=int, default=200)
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.1.3.1_ryzen7700x_toolchain"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_toolchain"))
     args = ap.parse_args()
 
     sys_info = detect_sysinfo()
