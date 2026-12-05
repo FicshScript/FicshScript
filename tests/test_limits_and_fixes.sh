@@ -457,7 +457,7 @@ echo "  ok: float literals convert exactly (ties, subnormals, overflow, 36-digit
 # ---------------------------------------------------------------------------
 # 7. Duplicate top-level declarations: a clean error naming both lines for every
 #    kind (const/enum/type alias used to hang the compiler; fn/struct/var were
-#    silently accepted), while @cfg variants, separate modules and separate
+#    silently accepted), while when variants, separate modules and separate
 #    type/value namespaces stay legal
 # ---------------------------------------------------------------------------
 TIMEOUT=""
@@ -480,7 +480,7 @@ expect_dup dup_alias   'type T = i64\ntype T = i64\nfn main() -> i64 { return 0 
 expect_dup dup_struct  'struct S { a: i64 }\nstruct S { b: i64 }\nfn main() -> i64 { return 0 }\n'
 expect_dup dup_union   'union U { a: i64 }\nunion U { b: f64 }\nfn main() -> i64 { return 0 }\n'
 expect_dup dup_fn      'fn f() -> i64 { return 1 }\nfn f() -> i64 { return 2 }\nfn main() -> i64 { return f() }\n'
-expect_dup dup_var     'var g: i64 = 1\nstatic var g: i64 = 2\nfn main() -> i64 { return g }\n'
+expect_dup dup_var     'var g: i64 = 1\nvar g: i64 = 2\nfn main() -> i64 { return g }\n'
 expect_dup dup_extern  'extern "libc.so.6" fn getpid() -> i32\nextern "libc.so.6" fn getpid() -> i32\nfn main() -> i64 { return 0 }\n'
 expect_dup dup_gfn     'fn id[T](x: T) -> T { return x }\nfn id[T](x: T) -> T { return x }\nfn main() -> i64 { return 0 }\n'
 expect_dup dup_gstruct 'struct B[T] { v: T }\nstruct B[T] { w: T }\nfn main() -> i64 { return 0 }\n'
@@ -506,7 +506,7 @@ struct Pair { a: i64, b: i64 }
 fn Pair() -> i64 { return 0 }
 fn main() -> i64 {
     var h: PlatHdr
-    h.tag = 2 as u8
+    h.tag = 2
     if dm_a() + dm_b() != 7 { return 1 }
     return PLAT + (h.tag as i64) + Pair() - 3
 }
@@ -522,7 +522,7 @@ fn main() -> i64 { return SELF_K - 5 }
 EOF
 $TIMEOUT "$FICSHC" "./build/limits_fixes_tmp/self_import.fsc" -o "$TMP/self_import"
 "$TMP/self_import"
-echo "  ok: duplicate declarations rejected with both locations; @cfg variants, modules, namespaces, path spellings fine"
+echo "  ok: duplicate declarations rejected with both locations; when variants, modules, namespaces, path spellings fine"
 
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
