@@ -176,6 +176,8 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --mem-warnings-as-errors      Promote static audit warnings to errors
   --dump-ir[=pre|post|all]      Dump architecture-independent IR to stderr
   --dump-asm                    Dump per-function machine code bytes and sizes
+  --check                       Check syntax, types, and memory audit without codegen
+  --diagnostics=json            Emit diagnostics as JSON lines to stdout
   --time-passes                 Print per-pass compilation timings
   --opt-report                  Print optimization and register-allocation counts
   -I <dir>                      Add module import search directory

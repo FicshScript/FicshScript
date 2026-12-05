@@ -123,6 +123,7 @@ fi
 echo "  ok: auto-vectorization and runtime alias guard passed across all CPU profiles"
 ./tests/test_limits_and_fixes.sh
 ./tests/test_source_ext.sh
+./tests/test_diagnostics.sh
 
 echo ""
 echo "[5/13] Checking ELF64 debug symbol table (objdump -t)..."

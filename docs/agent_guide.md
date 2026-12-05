@@ -276,6 +276,10 @@ ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac
 ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64
 ficshc --target=aarch64-android --shared --soname libjni.so -O2 lib.fsc -o libjni.so
 
+# Check syntax, types, and memory audit without emitting a binary or needing main()
+ficshc --check app.fsc
+ficshc --check --diagnostics=json app.fsc
+
 # Inspect optimizer decisions or IR when tuning
 ficshc -O2 --opt-report --time-passes app.fsc -o app
 ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt

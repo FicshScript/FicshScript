@@ -20,6 +20,8 @@ This guide covers common `ficshc` build invocations, annotating custom allocator
 | Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fsc -o libapp.so` |
 | Cross-compile macOS `.dylib` shared library | `./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libapp.dylib -O2 lib.fsc -o libapp.dylib` |
 | Inspect optimizer counts and pass timings | `./build/ficshc -O2 --opt-report --time-passes app.fsc -o app` |
+| Check syntax, types, and memory audit (no codegen) | `./build/ficshc --check app.fsc` |
+| Machine-readable JSON diagnostics (for editors/CI) | `./build/ficshc --check --diagnostics=json app.fsc` |
 
 ## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
@@ -187,6 +189,11 @@ Other codegen flags:
 
 - `--dump-ir` (same as `--dump-ir=post`), `--dump-ir=pre`, `--dump-ir=all`: prints SSA-style IR to stderr.
 - `--dump-asm`: prints per-function emitted machine-code sizes and hex bytes to stderr.
+
+### Check-Only Mode and JSON Diagnostics
+
+- `--check`: runs lexing, declarations, IR lowering, and the static memory auditor, then exits before code generation without writing an output binary or requiring `main()`.
+- `--diagnostics=json`: emits one JSON diagnostic object per line to stdout (`severity`, `code`, `file`, `line`, `col`, `endLine`, `endCol`, plus optional `near`, `relatedLine`, and `relatedFile`), keeping exit code `0` for success or warnings only and `1` for errors.
 
 ### Standard System Tools
 
