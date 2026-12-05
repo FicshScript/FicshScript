@@ -775,6 +775,25 @@ fn a64_codegen_fn(fi: i64) {
     let start  = g_funcs[fi].ir_start
     let cnt    = g_funcs[fi].ir_count
 
+    // Check whether caller frame could ever be referenced by callee (LeaLocal / stack-obj / aggregate slot)
+    var fn_has_local_addr: bool = false
+    var lsi: i64 = 0
+    while lsi < g_funcs[fi].slot_count {
+        let lsl = &g_all_slots[sstart + lsi]
+        if lsl.addr_taken != 0 || type_is_aggregate(lsl.type_id) { fn_has_local_addr = true; break }
+        lsi += 1
+    }
+    if !fn_has_local_addr {
+        var lk: i64 = 0
+        while lk < cnt {
+            let lop = g_ir[start + lk].op
+            if lop == IROp.LeaLocal || lop == IROp.StackObjPush || lop == IROp.StackObjPop {
+                fn_has_local_addr = true; break
+            }
+            lk += 1
+        }
+    }
+
     // Check if AArch64 leaf function can be completely frameless (0 prologue, bare `ret`)
     var is_frameless_leaf: bool = false
     if g_has_calls == 0 && g_used_callee_gpr == 0 && g_used_callee_xmm == 0 &&
@@ -1051,6 +1070,7 @@ fn a64_codegen_fn(fi: i64) {
     g_ret_patch_cnt = 0
     g_sw_patch_cnt = 0
     var acnt: i64 = 0
+    var cur_call_idx: i64 = 0
 
     var i: i64 = 0
     while i < cnt {
@@ -1574,15 +1594,27 @@ fn a64_codegen_fn(fi: i64) {
                 let sv = a64_load_fp(inst.a, 1)
                 a64_vdup_vec_el0(8, dv, sv) // dup vd.2d, vn.d[0]
             } else if inst.tid == TID_I32X4 || inst.tid == TID_U32X4 {
-                let sr = a64_load_gpr(inst.a, A64_X0)
-                a64_vdup_gpr(4, dv, sr)     // dup vd.4s, wn
+                if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
+                    a64_veor16b(dv, dv, dv)
+                } else {
+                    let sr = a64_load_gpr(inst.a, A64_X0)
+                    a64_vdup_gpr(4, dv, sr)     // dup vd.4s, wn
+                }
             } else if inst.tid == TID_U8X16 {
-                let sr = a64_load_gpr(inst.a, A64_X0)
-                a64_vdup_gpr(1, dv, sr)     // dup vd.16b, wn
+                if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
+                    a64_veor16b(dv, dv, dv)
+                } else {
+                    let sr = a64_load_gpr(inst.a, A64_X0)
+                    a64_vdup_gpr(1, dv, sr)     // dup vd.16b, wn
+                }
             } else {
                 // i64x2
-                let sr = a64_load_gpr(inst.a, A64_X0)
-                a64_vdup_gpr(8, dv, sr)     // dup vd.2d, xn
+                if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
+                    a64_veor16b(dv, dv, dv)
+                } else {
+                    let sr = a64_load_gpr(inst.a, A64_X0)
+                    a64_vdup_gpr(8, dv, sr)     // dup vd.2d, xn
+                }
             }
             if g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv) }
             i += 1
@@ -1659,8 +1691,28 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.VInsert {
-            a64_load_fp_into(inst.a, 0)
             let lane = inst.imm
+            if inst.tid == TID_F64X2 {
+                let dx = g_ra_reg[inst.dst]
+                let ax = g_ra_reg[inst.a]
+                let bx = g_ra_reg[inst.b]
+                if dx >= 0 && dx == ax {
+                    let sv = a64_load_fp(inst.b, 1)
+                    a64_ins_el_d(dx, lane, sv)
+                } else if dx >= 0 && dx != bx {
+                    a64_load_fp_into(inst.a, dx)
+                    let sv = a64_load_fp(inst.b, 1)
+                    a64_ins_el_d(dx, lane, sv)
+                } else {
+                    a64_load_fp_into(inst.a, 0)
+                    let sv = a64_load_fp(inst.b, 1)
+                    a64_ins_el_d(0, lane, sv)
+                    a64_store_fp_from(inst.dst, 0)
+                }
+                i += 1
+                continue
+            }
+            a64_load_fp_into(inst.a, 0)
             if inst.tid == TID_F32X4 {
                 let sv = a64_load_fp(inst.b, 1)
                 a64_ins_el_s(0, lane, sv)
@@ -1880,7 +1932,151 @@ fn a64_codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            // W3.3: Sibling / Self Tail-Call Optimization on AArch64 (all restored regs x19..30/d8..15 disjoint from x0..7/v0..7)
+            if op == IROp.Call && g_opt_level >= 1 && !fn_has_local_addr && !fn_use_sret {
+                let callee = inst.imm
+                if callee >= 0 && callee < g_func_cnt && g_funcs[callee].defined != 0 &&
+                   a64_effective_abi(g_funcs[callee].abi) == a64_effective_abi(g_funcs[fi].abi) &&
+                   !type_is_aggregate(inst.tid) {
+                    var j_ret = i + 1
+                    var mv_dst: i64 = -1
+                    while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Mov &&
+                       inst.dst >= 0 && g_ir[start + j_ret].a == inst.dst &&
+                       g_ir[start + j_ret].tid == inst.tid {
+                        mv_dst = g_ir[start + j_ret].dst
+                        j_ret += 1
+                        while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Ret {
+                        let ri = &g_ir[start + j_ret]
+                        var ret_match: bool = false
+                        if ri.tid == TID_VOID && ri.a < 0 {
+                            ret_match = true
+                        } else if ri.tid == inst.tid && !type_is_aggregate(ri.tid) &&
+                                  ((inst.dst >= 0 && ri.a == inst.dst) || (mv_dst >= 0 && ri.a == mv_dst)) {
+                            ret_match = true
+                        }
+                        if ret_match {
+                            var args_ok: bool = true
+                            var nic: i64 = 0; var nfc: i64 = 0
+                            var ai: i64 = 0
+                            while ai < acnt {
+                                let at = g_pass_arg_b[ai]
+                                if type_is_aggregate(at) { args_ok = false; break }
+                                if type_is_xmm(at) { nfc += 1 } else { nic += 1 }
+                                ai += 1
+                            }
+                            if nic > 8 || nfc > 8 { args_ok = false }
+                            if args_ok {
+                                if acnt == 1 {
+                                    if type_is_xmm(g_pass_arg_b[0]) { a64_load_fp_into(g_pass_arg_a[0], 0) }
+                                    else { a64_load_gpr_into(g_pass_arg_a[0], 0) }
+                                } else {
+                                    ai = 0
+                                    while ai < acnt {
+                                        let soff = g_call_stage_off + ai * 16
+                                        if type_is_xmm(g_pass_arg_b[ai]) {
+                                            let xr = a64_load_fp(g_pass_arg_a[ai], 0)
+                                            a64_str_v128(xr, A64_SP, soff)
+                                        } else {
+                                            let gr = a64_load_gpr(g_pass_arg_a[ai], A64_X0)
+                                            a64_str64(gr, A64_SP, soff)
+                                        }
+                                        ai += 1
+                                    }
+                                    var gi: i64 = 0; var xi: i64 = 0
+                                    ai = 0
+                                    while ai < acnt {
+                                        let soff = g_call_stage_off + ai * 16
+                                        if type_is_xmm(g_pass_arg_b[ai]) {
+                                            a64_ldr_v128(xi, A64_SP, soff); xi += 1
+                                        } else {
+                                            a64_ldr64(gi, A64_SP, soff); gi += 1
+                                        }
+                                        ai += 1
+                                    }
+                                }
+                                if !is_frameless_leaf {
+                                    var roff = fp_save_start
+                                    var tk: i64 = 0
+                                    while tk + 1 < cs_fp_cnt {
+                                        a64_ldp_f64(cs_fps[tk], cs_fps[tk + 1], A64_FP, roff)
+                                        roff += 16; tk += 2
+                                    }
+                                    if tk < cs_fp_cnt { a64_ldr_f64(cs_fps[tk], A64_FP, roff) }
+                                    roff = 16
+                                    tk = 0
+                                    while tk + 1 < cs_gpr_cnt {
+                                        a64_ldp64(cs_gprs[tk], cs_gprs[tk + 1], A64_FP, roff)
+                                        roff += 16; tk += 2
+                                    }
+                                    if tk < cs_gpr_cnt { a64_ldr64(cs_gprs[tk], A64_FP, roff) }
+                                    if g_arm_fp_off <= 504 {
+                                        a64_ldp64(A64_FP, A64_LR, A64_SP, g_arm_fp_off)
+                                    } else {
+                                        a64_mov_rr(A64_S0, A64_FP)
+                                        a64_ldp64(A64_FP, A64_LR, A64_S0, 0)
+                                    }
+                                    a64_add_any(A64_SP, A64_SP, g_arm_frame_sz)
+                                }
+                                let ptco = a64_b_patch()
+                                add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, ptco, callee)
+                                acnt = 0
+                                i = j_ret + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // W3.5: Save live caller-saved vregs to dedicated fixed frame slots BEFORE call arg setup,
+            // and restore AFTER call.dst is stored (call.dst reg strictly excluded from sg/sf!)
+            var sg: u64 = 0 as u64
+            var sf: u64 = 0 as u64
+            while cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] < i { cur_call_idx += 1 }
+            if cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] == i {
+                sg = g_ra_call_save_gpr[cur_call_idx]
+                sf = g_ra_call_save_fp[cur_call_idx]
+                cur_call_idx += 1
+            }
+            if sg != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sg & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        a64_str64(sr, A64_FP, g_ra_csave_gpr_off[sr])
+                    }
+                    sr += 1
+                }
+            }
+            if sf != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sf & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        a64_str_v128(sr, A64_FP, g_ra_csave_fp_off[sr])
+                    }
+                    sr += 1
+                }
+            }
             a64_emit_call_or_syscall(inst, g_pass_arg_a, g_pass_arg_b, acnt)
+            if sg != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sg & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        a64_ldr64(sr, A64_FP, g_ra_csave_gpr_off[sr])
+                    }
+                    sr += 1
+                }
+            }
+            if sf != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sf & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        a64_ldr_v128(sr, A64_FP, g_ra_csave_fp_off[sr])
+                    }
+                    sr += 1
+                }
+            }
             acnt = 0
             i += 1
             continue
@@ -1959,7 +2155,9 @@ fn a64_codegen_fn(fi: i64) {
                 a64_cmp_rr(ir_r, lr_r)
             }
             let j_trap = a64_b_cond_patch(A64_CC_CS) // b.hs (unsigned >=)
-            ra_push_cold_trap(j_trap, 1, inst.imm)
+            var tkind: i64 = 1
+            if inst.aux > 0 { tkind = inst.aux }
+            ra_push_cold_trap(j_trap, tkind, inst.imm)
             i += 1
             continue
         }
@@ -2017,6 +2215,10 @@ fn a64_codegen_fn(fi: i64) {
             if g_rt_fn_check_prov >= 0 && g_rt_gl_mru_base >= 0 {
                 var asz = inst.imm
                 if asz < 0 { asz = 1 }
+                var cold_asz = asz
+                if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
+                let pc_line = inst.aux & 536870911
+                let is_stk = ((inst.aux >> 29) & 1) != 0
                 a64_load_gpr_into(inst.a, A64_X0)      // bp
                 a64_lsr_imm(A64_X1, A64_X0, 12)
                 a64_mov_ri64(A64_X2, 69905)
@@ -2031,28 +2233,49 @@ fn a64_codegen_fn(fi: i64) {
                 a64_ldr64(A64_X1, A64_X2, 0)           // mru_base[slot]
                 a64_ldr64(A64_X2, A64_X2, 8)           // mru_size[slot]
                 a64_sub_rr(A64_X0, A64_X0, A64_X1)
-                a64_cmp_rr(A64_X0, A64_X2)
-                let j_bp = a64_b_cond_patch(A64_CC_CS) // b.hs .cold_mc
-                a64_load_gpr_into(inst.b, A64_X0)      // dp
-                a64_sub_rr(A64_X0, A64_X0, A64_X1)
-                var cold_asz = asz
-                if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
-                let pc_line = inst.aux & 536870911
-                if asz <= 4095 {
-                    a64_cmp_imm(A64_X2, asz)
-                    let j_sz = a64_b_cond_patch(A64_CC_CC)
-                    a64_sub_imm(A64_X2, A64_X2, asz)
-                    a64_cmp_rr(A64_X0, A64_X2)
-                    let j_dp = a64_b_cond_patch(A64_CC_HI)
-                    ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                if inst.a == inst.b && asz > 0 && !is_stk {
+                    // Single-pointer MRU fast path, branching to ProvCheck cold stub (preserves trap kind 7!)
+                    if asz <= 4095 {
+                        a64_cmp_imm(A64_X2, asz)
+                        let j_lo = a64_b_cond_patch(A64_CC_CC)
+                        a64_sub_imm(A64_X2, A64_X2, asz)
+                        a64_cmp_rr(A64_X0, A64_X2)
+                        let j_hi = a64_b_cond_patch(A64_CC_HI)
+                        ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    } else {
+                        a64_mov_ri64(A64_X3, asz)
+                        a64_cmp_rr(A64_X2, A64_X3)
+                        let j_lo = a64_b_cond_patch(A64_CC_CC)
+                        a64_sub_rr(A64_X2, A64_X2, A64_X3)
+                        a64_cmp_rr(A64_X0, A64_X2)
+                        let j_hi = a64_b_cond_patch(A64_CC_HI)
+                        ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    }
                 } else {
-                    a64_mov_ri64(A64_X3, asz)
-                    a64_cmp_rr(A64_X2, A64_X3)
-                    let j_sz = a64_b_cond_patch(A64_CC_CC)
-                    a64_sub_rr(A64_X2, A64_X2, A64_X3)
                     a64_cmp_rr(A64_X0, A64_X2)
-                    let j_dp = a64_b_cond_patch(A64_CC_HI)
-                    ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    let j_bp = a64_b_cond_patch(A64_CC_CS) // b.hs .cold_mc
+                    a64_load_gpr_into(inst.b, A64_X0)      // dp
+                    a64_sub_rr(A64_X0, A64_X0, A64_X1)
+                    if asz == 0 {
+                        a64_cmp_rr(A64_X0, A64_X2)
+                        let j_dp = a64_b_cond_patch(A64_CC_HI)
+                        ra_push_mc_cold(j_bp, -1, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    } else if asz <= 4095 {
+                        a64_cmp_imm(A64_X2, asz)
+                        let j_sz = a64_b_cond_patch(A64_CC_CC)
+                        a64_sub_imm(A64_X2, A64_X2, asz)
+                        a64_cmp_rr(A64_X0, A64_X2)
+                        let j_dp = a64_b_cond_patch(A64_CC_HI)
+                        ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    } else {
+                        a64_mov_ri64(A64_X3, asz)
+                        a64_cmp_rr(A64_X2, A64_X3)
+                        let j_sz = a64_b_cond_patch(A64_CC_CC)
+                        a64_sub_rr(A64_X2, A64_X2, A64_X3)
+                        a64_cmp_rr(A64_X0, A64_X2)
+                        let j_dp = a64_b_cond_patch(A64_CC_HI)
+                        ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                    }
                 }
             }
             i += 1
@@ -2499,6 +2722,14 @@ fn a64_codegen_fn(fi: i64) {
     }
 
     // --- Cold Preserve-All MemCheck / ProvCheck Slow Stubs ---
+    var fn_uses_fp: bool = false
+    if g_mc_cold_cnt > 0 {
+        var fvi: i64 = 0
+        while fvi < g_funcs[fi].vreg_count {
+            if type_is_xmm(g_ra_tid[fvi]) { fn_uses_fp = true; break }
+            fvi += 1
+        }
+    }
     var mi: i64 = 0
     while mi < g_mc_cold_cnt {
         let mstub = g_code.len
@@ -2507,6 +2738,34 @@ fn a64_codegen_fn(fi: i64) {
         if g_mc_cold_p2[mi] >= 0 { a64_patch_branch(g_mc_cold_p2[mi], mstub) }
 
         let mck = g_mc_cold_prov[mi]
+        if mck == 0 && g_a64_bibop_mc_off >= 0 {
+            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            a64_mov_ri64(A64_X1, g_mc_cold_sz[mi])
+            a64_mov_ri64(A64_X2, g_mc_cold_line[mi])
+            let pc = a64_bl_patch()
+            a64_patch_branch(pc, g_a64_bibop_mc_off)
+            let jb = a64_b_patch()
+            a64_patch_branch(jb, g_mc_cold_res[mi])
+            mi += 1
+            continue
+        }
+        if mck == 1 && g_a64_bibop_pc_off >= 0 {
+            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            if g_mc_cold_vb[mi] == g_mc_cold_va[mi] {
+                a64_mov_rr(A64_X1, A64_X0)
+            } else {
+                a64_load_gpr_into(g_mc_cold_vb[mi], A64_X1)
+            }
+            a64_mov_ri64(A64_X2, g_mc_cold_sz[mi])
+            a64_mov_ri64(A64_X3, g_mc_cold_line[mi])
+            let pc = a64_bl_patch()
+            a64_patch_branch(pc, g_a64_bibop_pc_off)
+            let jb = a64_b_patch()
+            a64_patch_branch(jb, g_mc_cold_res[mi])
+            mi += 1
+            continue
+        }
+
         if mck == 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
             // Fast range bailout for stack/global/untracked pointers (0 reg saves, 0 calls, acquire ldar)
             a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
@@ -2524,14 +2783,17 @@ fn a64_codegen_fn(fi: i64) {
             a64_patch_branch(j_lo, g_mc_cold_res[mi])
         }
 
-        // Save all allocatable caller-saved GPRs (x5..x15 + x30 = 12 regs = 96B)
-        a64_sub_imm(A64_SP, A64_SP, 96)
+        // Save all allocatable caller-saved GPRs (x5..x15 + x8 + x30 = 96B) [+ NEON v0..v31 = 512B]
+        var sp_cold: i64 = 96
+        if fn_uses_fp { sp_cold = 608 }
+        a64_sub_imm(A64_SP, A64_SP, sp_cold)
         a64_stp64(A64_X5, A64_X6, A64_SP, 0)
         a64_stp64(A64_X7, 9, A64_SP, 16)
         a64_stp64(10, 11, A64_SP, 32)
         a64_stp64(12, 13, A64_SP, 48)
         a64_stp64(14, 15, A64_SP, 64)
         a64_stp64(A64_X8, A64_LR, A64_SP, 80)
+        if fn_uses_fp { a64_emit_save_all_neon(96) }
 
         if mck == 1 {
             a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
@@ -2579,13 +2841,14 @@ fn a64_codegen_fn(fi: i64) {
             add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_check_access)
         }
 
+        if fn_uses_fp { a64_emit_restore_all_neon(96) }
         a64_ldp64(A64_X8, A64_LR, A64_SP, 80)
         a64_ldp64(14, 15, A64_SP, 64)
         a64_ldp64(12, 13, A64_SP, 48)
         a64_ldp64(10, 11, A64_SP, 32)
         a64_ldp64(A64_X7, 9, A64_SP, 16)
         a64_ldp64(A64_X5, A64_X6, A64_SP, 0)
-        a64_add_imm(A64_SP, A64_SP, 96)
+        a64_add_imm(A64_SP, A64_SP, sp_cold)
         let jb = a64_b_patch()
         a64_patch_branch(jb, g_mc_cold_res[mi])
         mi += 1
@@ -2594,8 +2857,547 @@ fn a64_codegen_fn(fi: i64) {
     g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
 }
 
+var g_a64_bibop_mc_off: i64 = -1
+var g_a64_bibop_pc_off: i64 = -1
+
+fn a64_add_global_reloc(patch_off: i64, gi: i64) {
+    if g_globals[gi].has_init != 0 {
+        add_reloc_fmt(RelocKind.GlobalData, RelocFmt.Arm64AdrpAdd, patch_off, g_globals[gi].data_off)
+    } else {
+        add_reloc_fmt(RelocKind.GlobalBss, RelocFmt.Arm64AdrpAdd, patch_off, g_globals[gi].bss_off)
+    }
+}
+
+fn a64_emit_save_all_neon(base_off: i64) {
+    var v: i64 = 0
+    while v < 32 {
+        a64_str_v128(v, A64_SP, base_off + v * 16)
+        v += 1
+    }
+}
+
+fn a64_emit_restore_all_neon(base_off: i64) {
+    var v: i64 = 0
+    while v < 32 {
+        a64_ldr_v128(v, A64_SP, base_off + v * 16)
+        v += 1
+    }
+}
+
+// Emit shared module-global custom-ABI BiBOP MemCheck trampoline (strict ARMv8.0-A, zero LSE, zero x18):
+//   Entry: x0 = p, x1 = cold_asz (<0 write, >0 read), x2 = line, x30 = caller_ret.
+//   Clobbers ONLY scratch x0..x4, x8, x16, x17; preserves x5..x7, x9..x15, x18..x29, v0..v31!
+fn a64_emit_bibop_check_trampoline() {
+    g_a64_bibop_mc_off = g_code.len
+
+    // Step 0: [min_addr, max_addr) fast bailout (0 stack ops, acquire ldar)
+    let p_mx = a64_adrp_add(A64_X3)
+    a64_add_global_reloc(p_mx, g_rt_gl_max_addr)
+    a64_ldar(3, A64_X3, A64_X3)
+    a64_cmp_rr(A64_X0, A64_X3)
+    let j_ret0 = a64_b_cond_patch(A64_CC_CS)       // b.hs .fast_ret
+    a64_neg(A64_X4, A64_X1)
+    a64_cmp_imm(A64_X1, 0)
+    a64_csel(A64_X4, A64_X4, A64_X1, A64_CC_LT)    // x4 = acc_n = abs(cold_asz)
+    a64_adds_rr(A64_X3, A64_X0, A64_X4)            // x3 = p + acc_n
+    let j_wrap = a64_b_cond_patch(A64_CC_CS)       // b.cs .check_bibop (do NOT bypass min_addr on wrap)
+    let p_mn = a64_adrp_add(A64_X8)
+    a64_add_global_reloc(p_mn, g_rt_gl_min_addr)
+    a64_ldar(3, A64_X8, A64_X8)
+    a64_cmp_rr(A64_X3, A64_X8)
+    let j_ret1 = a64_b_cond_patch(A64_CC_LS)       // b.ls .fast_ret (p + acc_n <= min_addr)
+
+    // Step 1: Tier-1 static BSS BiBOP bitmap check
+    a64_patch_branch(j_wrap, g_code.len)
+    a64_mov_ri64(A64_X3, -65536)
+    a64_and_rr(A64_X3, A64_X0, A64_X3)             // x3 = slab = p & ~65535
+    let p_bb = a64_adrp_add(A64_X8)
+    a64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    a64_ldar(3, A64_X8, A64_X8)                    // x8 = bbase
+    a64_mov_ri64(A64_S0, 1)
+    a64_and_rr(A64_S0, A64_X8, A64_S0)
+    let s0 = a64_cbnz_patch(A64_S0)                // odd sentinel -> .slow
+    a64_subs_rr(A64_S0, A64_X3, A64_X8)
+    let s1 = a64_b_cond_patch(A64_CC_CC)           // slab < bbase -> .slow
+    a64_lsr_imm(A64_S0, A64_S0, 16)                // s0 = rel
+    a64_mov_ri64(A64_S1, 524288)
+    a64_cmp_rr(A64_S0, A64_S1)
+    let s2 = a64_b_cond_patch(A64_CC_CS)           // rel >= 524288 -> .slow
+    a64_lsr_imm(A64_X8, A64_S0, 6)                 // x8 = wi
+    let p_bm = a64_adrp_add(A64_S1)
+    a64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    a64_add_lsl(A64_S1, A64_S1, A64_X8, 3)         // s1 = &bibop_bm[wi]
+    a64_ldar(3, A64_X8, A64_S1)                    // x8 = bibop_bm[wi] (acquire)
+    a64_lsrv(A64_X8, A64_X8, A64_S0)
+    a64_mov_ri64(A64_S1, 1)
+    a64_and_rr(A64_X8, A64_X8, A64_S1)
+    let s3 = a64_cbz_patch(A64_X8)                 // bit == 0 -> .slow
+
+    // Step 2: BiBOP slot lookup (x3 = slab -> mp, x4 = acc_n, x8 = off, s0 = meta, s1 = req_sz)
+    a64_sub_rr(A64_X8, A64_X0, A64_X3)             // p - slab
+    a64_ldr64(A64_S0, A64_X3, 16)                  // bh[2] = data_off
+    a64_subs_rr(A64_X8, A64_X8, A64_S0)            // rel = p - slab - data_off
+    let s4 = a64_b_cond_patch(A64_CC_CC)
+    a64_ldr64(A64_S0, A64_X3, 40)                  // bh[5] = recip
+    a64_mul(A64_S0, A64_X8, A64_S0)
+    a64_lsr_imm(A64_S0, A64_S0, 32)                // s0 = idx
+    a64_ldr64(A64_S1, A64_X3, 24)                  // bh[3] = slot_cnt
+    a64_cmp_rr(A64_S0, A64_S1)
+    let s5 = a64_b_cond_patch(A64_CC_CS)
+    a64_ldr64(A64_S1, A64_X3, 8)                   // bh[1] = block_sz
+    a64_mul(A64_S1, A64_S0, A64_S1)
+    a64_add_imm(A64_S1, A64_S1, 16)                // idx * block_sz + 16
+    a64_subs_rr(A64_X8, A64_X8, A64_S1)            // x8 = off = p - ubase
+    let s6 = a64_b_cond_patch(A64_CC_CC)
+    a64_add_lsl(A64_X3, A64_X3, A64_S0, 4)
+    a64_add_imm(A64_X3, A64_X3, 64)                // x3 = mp = slab + 64 + idx * 16
+    a64_ldar(3, A64_S0, A64_X3)                    // s0 = mp[0] = meta (bits 0..15=req_sz, 16..17=st, 18=init_all, 32..63=inline_bm32)
+    a64_lsr_imm(A64_S1, A64_S0, 16)
+    a64_lsl_imm(A64_S1, A64_S1, 62)
+    a64_lsr_imm(A64_S1, A64_S1, 62)
+    a64_cmp_imm(A64_S1, 1)
+    let s7 = a64_b_cond_patch(A64_CC_NE)           // st != 1 -> .slow
+    a64_uxth(A64_S1, A64_S0)                       // s1 = req_sz = meta & 65535
+
+    // Bounds check: off + acc_n <= req_sz
+    a64_adds_rr(A64_X4, A64_X8, A64_X4)            // x4 = off + acc_n
+    let s8 = a64_b_cond_patch(A64_CC_CS)
+    a64_cmp_rr(A64_X4, A64_S1)
+    let s9 = a64_b_cond_patch(A64_CC_HI)
+    a64_sub_rr(A64_X4, A64_X4, A64_X8)             // x4 = acc_n restored
+
+    // Step 3: Check init_all (bit 18) vs inline req_sz <= 32 vs ST slab_bm req_sz > 32
+    a64_lsr_imm(A64_S0, A64_S0, 18)
+    a64_lsl_imm(A64_S0, A64_S0, 63)
+    let j_ia = a64_cbnz_patch(A64_S0)              // init_all == 1 -> .hit_init_all
+    a64_cmp_imm(A64_S1, 32)
+    let j_gt32 = a64_b_cond_patch(A64_CC_HI)       // > 32B partial init -> .gt32
+
+    // Inline <= 32B mask m = ((1u64 << acc_n) - 1) << off in x4
+    a64_mov_ri64(A64_S0, 1)
+    a64_lslv(A64_S0, A64_S0, A64_X4)
+    a64_sub_imm(A64_S0, A64_S0, 1)
+    a64_lslv(A64_X4, A64_S0, A64_X8)               // x4 = mask m
+    a64_cmp_imm(A64_X1, 0)
+    let j_wr = a64_b_cond_patch(A64_CC_LT)         // cold_asz < 0 -> .inline_wr
+    // Read path (acquire 64-bit ldar x on mp[0], upper 32 bits = inline_bm32)
+    a64_ldar(3, A64_S0, A64_X3)
+    a64_lsr_imm(A64_S0, A64_S0, 32)
+    a64_and_rr(A64_S0, A64_S0, A64_X4)
+    a64_cmp_rr(A64_S0, A64_X4)
+    let s11 = a64_b_cond_patch(A64_CC_NE)
+    let j_fr0 = a64_b_patch()
+
+    // Inline write path (ST only; single 64-bit RMW on mp[0]!)
+    a64_patch_branch(j_wr, g_code.len)
+    let p_mt0 = a64_adrp_add(A64_S0)
+    a64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    a64_ldr64(A64_S0, A64_S0, 0)
+    let s12 = a64_cbnz_patch(A64_S0)
+    a64_ldr64(A64_S0, A64_X3, 0)
+    a64_lsl_imm(A64_X4, A64_X4, 32)
+    a64_orr_rr(A64_S0, A64_S0, A64_X4)
+    a64_mov_ri64(A64_X4, 536870912)                // init_any (bit 29)
+    a64_orr_rr(A64_S0, A64_S0, A64_X4)
+    a64_mov_ri64(A64_X4, 1)
+    a64_lslv(A64_X4, A64_X4, A64_S1)
+    a64_sub_imm(A64_X4, A64_X4, 1)                 // full = (1u64 << req_sz) - 1
+    a64_lsr_imm(A64_X1, A64_S0, 32)                // x1 free after MT check; bm32 = meta >> 32
+    a64_and_rr(A64_X1, A64_X1, A64_X4)
+    a64_cmp_rr(A64_X1, A64_X4)
+    let j_part = a64_b_cond_patch(A64_CC_NE)
+    a64_mov_ri64(A64_X4, 262144)                   // init_all (bit 18)
+    a64_orr_rr(A64_S0, A64_S0, A64_X4)
+    a64_str64(A64_S0, A64_X3, 0)
+    let j_prom = a64_b_patch()
+    a64_patch_branch(j_part, g_code.len)
+    a64_str64(A64_S0, A64_X3, 0)
+    let j_fr1 = a64_b_patch()
+
+    // .gt32: ST in-slab bitmap fast path (x3=mp, x4=acc_n, x8=off, s1=req_sz; x0..x2 preserved!)
+    a64_patch_branch(j_gt32, g_code.len)
+    let p_mt_gt = a64_adrp_add(A64_S0)
+    a64_add_global_reloc(p_mt_gt, g_rt_gl_mt_on)
+    a64_ldr64(A64_S0, A64_S0, 0)
+    let s10 = a64_cbnz_patch(A64_S0)               // MT -> .slow
+    a64_cmp_imm(A64_X4, 8)
+    let sg1 = a64_b_cond_patch(A64_CC_HI)          // acc_n > 8 -> .slow
+    a64_mov_ri64(A64_S0, 63)
+    a64_and_rr(A64_S0, A64_X8, A64_S0)             // off & 63
+    a64_add_rr(A64_S0, A64_S0, A64_X4)             // (off & 63) + acc_n
+    a64_cmp_imm(A64_S0, 64)
+    let sg2 = a64_b_cond_patch(A64_CC_HI)
+    // If write && (off + acc_n == req_sz): defer dense sequential init to .slow when byte 1 set
+    // Compute mask m in x4 = ((1u64 << acc_n) - 1) << (off & 63); save off+acc_n check in s1
+    a64_add_rr(A64_S0, A64_X8, A64_X4)             // s0 = off + acc_n
+    a64_sub_rr(A64_S1, A64_S1, A64_S0)             // s1 == 0 iff writing final byte!
+    a64_mov_ri64(A64_S0, 1)
+    a64_lslv(A64_S0, A64_S0, A64_X4)
+    a64_sub_imm(A64_S0, A64_S0, 1)
+    a64_lslv(A64_X4, A64_S0, A64_X8)               // x4 = mask m (lslv uses x8 & 63)
+    // Compute slab, idx, bm -> s0 (preserve x3=mp!)
+    a64_mov_ri64(A64_S0, -65536)
+    a64_and_rr(A64_S0, A64_X3, A64_S0)             // s0 = slab
+    a64_sub_rr(A64_X8, A64_X8, A64_XZR)            // keep x8 = off
+    // Wait: we need idx = (mp - slab - 64) >> 4, bm_off, bm_str. Push/pop nothing: use s1 after checking last?
+    // Even simpler: compute bm into s0 using x3=mp, s0=slab, and check write/read:
+    a64_cmp_imm(A64_X1, 0)
+    let j_gt_wr = a64_b_cond_patch(A64_CC_LT)
+    // .gt32_rd: x3=mp (dead after idx), x4=mask, x8=off, s0=slab, s1 free!
+    a64_sub_rr(A64_X3, A64_X3, A64_S0)
+    a64_sub_imm(A64_X3, A64_X3, 64)
+    a64_lsr_imm(A64_X3, A64_X3, 4)                 // x3 = idx
+    a64_ldr32(A64_S1, A64_S0, 36)                  // bm_stride
+    let sg3 = a64_cbz_patch(A64_S1)
+    a64_mul(A64_X3, A64_X3, A64_S1)                // idx * bm_stride
+    a64_ldr32(A64_S1, A64_S0, 32)                  // bm_off
+    let sg4 = a64_cbz_patch(A64_S1)
+    a64_add_rr(A64_S0, A64_S0, A64_S1)
+    a64_add_rr(A64_S0, A64_S0, A64_X3)             // s0 = bm
+    a64_lsr_imm(A64_X8, A64_X8, 6)                 // wi = off >> 6
+    a64_add_lsl(A64_S0, A64_S0, A64_X8, 3)         // &bm[wi]
+    a64_ldr64(A64_S0, A64_S0, 0)
+    a64_and_rr(A64_S0, A64_S0, A64_X4)
+    a64_cmp_rr(A64_S0, A64_X4)
+    let sg5 = a64_b_cond_patch(A64_CC_NE)
+    let j_fr3 = a64_b_patch()
+    // .gt32_wr: x3=mp, x4=mask, x8=off, s0=slab, s1==0 iff is_last
+    a64_patch_branch(j_gt_wr, g_code.len)
+    // Check if writing final byte -> just bail to .slow if is_last == 0? Check byte 1 first!
+    // Save s1==0 flag in bit 63 of x8 (wi = off >> 6 uses bits 0..7)
+    a64_lsr_imm(A64_X8, A64_X8, 6)                 // x8 = wi
+    let j_nlst = a64_cbnz_patch(A64_S1)
+    a64_mov_ri64(A64_S1, 1)
+    a64_lsl_imm(A64_S1, A64_S1, 63)
+    a64_orr_rr(A64_X8, A64_X8, A64_S1)             // bit 63 = is_last
+    a64_patch_branch(j_nlst, g_code.len)
+    // Compute idx -> s1, bm_str -> (use x3 temporarily? No, keep x3=mp -> compute idx in s1!)
+    // Wait: we need bm = slab + bm_off + idx * bm_str while preserving x0..x3, x4, x8!
+    // Push (x3, x4) on stack? No — on AArch64 we can't clobber x0..x2 before .slow, so push 16B (x3, xzr) = 1 stp!
+    a64_sub_imm(A64_SP, A64_SP, 16)
+    a64_stp64(A64_X3, A64_XZR, A64_SP, 0)          // save mp
+    a64_sub_rr(A64_X3, A64_X3, A64_S0)
+    a64_sub_imm(A64_X3, A64_X3, 64)
+    a64_lsr_imm(A64_X3, A64_X3, 4)                 // x3 = idx
+    a64_ldr32(A64_S1, A64_S0, 36)
+    let sg6 = a64_cbz_patch(A64_S1)
+    a64_mul(A64_X3, A64_X3, A64_S1)
+    a64_ldr32(A64_S1, A64_S0, 32)
+    let sg7 = a64_cbz_patch(A64_S1)
+    a64_add_rr(A64_S0, A64_S0, A64_S1)
+    a64_add_rr(A64_S0, A64_S0, A64_X3)             // s0 = bm
+    a64_cmp_imm(A64_X8, 0)
+    let j_npro = a64_b_cond_patch(A64_CC_GE)       // bit 63 == 0 -> .do_wr
+    a64_ldr64(A64_S1, A64_S0, 0)                   // bm[0]
+    a64_mov_ri64(A64_X3, 2)
+    a64_and_rr(A64_S1, A64_S1, A64_X3)
+    let sg8 = a64_cbnz_patch(A64_S1)               // dense init -> .gt_pop_slow
+    a64_mov_ri64(A64_X3, 255)
+    a64_and_rr(A64_X8, A64_X8, A64_X3)
+    a64_patch_branch(j_npro, g_code.len)
+    a64_add_lsl(A64_S0, A64_S0, A64_X8, 3)         // &bm[wi]
+    a64_ldr64(A64_S1, A64_S0, 0)
+    a64_orr_rr(A64_S1, A64_S1, A64_X4)
+    a64_str64(A64_S1, A64_S0, 0)
+    a64_ldp64(A64_X3, A64_XZR, A64_SP, 0)          // restore mp
+    a64_add_imm(A64_SP, A64_SP, 16)
+    a64_ldr64(A64_S0, A64_X3, 0)
+    a64_mov_ri64(A64_S1, 1610612736)               // init_any | bm_dirty
+    a64_orr_rr(A64_S0, A64_S0, A64_S1)
+    a64_str64(A64_S0, A64_X3, 0)
+    let j_fr4 = a64_b_patch()
+    let gt_pop_slow = g_code.len
+    a64_patch_branch(sg6, gt_pop_slow)
+    a64_patch_branch(sg7, gt_pop_slow)
+    a64_patch_branch(sg8, gt_pop_slow)
+    a64_add_imm(A64_SP, A64_SP, 16)
+    let sg9 = a64_b_patch()
+
+    // .hit_init_all: populate L1 MRU (ST only) using exact `p >> 12` hash
+    let hit_ia_off = g_code.len
+    a64_patch_branch(j_ia, hit_ia_off)
+    a64_patch_branch(j_prom, hit_ia_off)
+    let p_mt1 = a64_adrp_add(A64_S0)
+    a64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    a64_ldr64(A64_S0, A64_S0, 0)
+    let j_fr2 = a64_cbnz_patch(A64_S0)
+    a64_sub_rr(A64_X3, A64_X0, A64_X8)             // x3 = ubase = p - off
+    a64_lsr_imm(A64_X4, A64_X0, 12)
+    a64_mov_ri64(A64_X8, 69905)
+    a64_mul(A64_X4, A64_X4, A64_X8)
+    a64_lsr_imm(A64_X4, A64_X4, 16)
+    a64_mov_ri64(A64_X8, 255)
+    a64_and_rr(A64_X4, A64_X4, A64_X8)
+    a64_lsl_imm(A64_X4, A64_X4, 4)
+    let p_mru = a64_adrp_add(A64_X8)
+    a64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    a64_add_rr(A64_X8, A64_X8, A64_X4)
+    a64_str64(A64_X3, A64_X8, 0)
+    a64_str64(A64_S1, A64_X8, 8)
+
+    // .fast_ret
+    let fast_ret_off = g_code.len
+    a64_patch_branch(j_ret0, fast_ret_off)
+    a64_patch_branch(j_ret1, fast_ret_off)
+    a64_patch_branch(j_fr0, fast_ret_off)
+    a64_patch_branch(j_fr1, fast_ret_off)
+    a64_patch_branch(j_fr2, fast_ret_off)
+    a64_patch_branch(j_fr3, fast_ret_off)
+    a64_patch_branch(j_fr4, fast_ret_off)
+    a64_ret()
+
+    // .slow: x0=p, x1=cold_asz, x2=line already in AAPCS64 arg regs! Save GPRs + ALL NEON v0..v31.
+    let slow_off = g_code.len
+    a64_patch_branch(s0, slow_off)
+    a64_patch_branch(s1, slow_off)
+    a64_patch_branch(s2, slow_off)
+    a64_patch_branch(s3, slow_off)
+    a64_patch_branch(s4, slow_off)
+    a64_patch_branch(s5, slow_off)
+    a64_patch_branch(s6, slow_off)
+    a64_patch_branch(s7, slow_off)
+    a64_patch_branch(s8, slow_off)
+    a64_patch_branch(s9, slow_off)
+    a64_patch_branch(s10, slow_off)
+    a64_patch_branch(s11, slow_off)
+    a64_patch_branch(s12, slow_off)
+    a64_patch_branch(sg1, slow_off)
+    a64_patch_branch(sg2, slow_off)
+    a64_patch_branch(sg3, slow_off)
+    a64_patch_branch(sg4, slow_off)
+    a64_patch_branch(sg5, slow_off)
+    a64_patch_branch(sg9, slow_off)
+    a64_sub_imm(A64_SP, A64_SP, 608)               // 96B GPRs + 512B NEON v0..v31 (16B aligned)
+    a64_stp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_stp64(A64_X7, 9, A64_SP, 16)
+    a64_stp64(10, 11, A64_SP, 32)
+    a64_stp64(12, 13, A64_SP, 48)
+    a64_stp64(14, 15, A64_SP, 64)
+    a64_stp64(A64_X8, A64_LR, A64_SP, 80)
+    a64_emit_save_all_neon(96)
+    let pc = a64_bl_patch()
+    add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_check_access)
+    a64_emit_restore_all_neon(96)
+    a64_ldp64(A64_X8, A64_LR, A64_SP, 80)
+    a64_ldp64(14, 15, A64_SP, 64)
+    a64_ldp64(12, 13, A64_SP, 48)
+    a64_ldp64(10, 11, A64_SP, 32)
+    a64_ldp64(A64_X7, 9, A64_SP, 16)
+    a64_ldp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_add_imm(A64_SP, A64_SP, 608)
+    a64_ret()
+}
+
+// Emit shared module-global custom-ABI BiBOP ProvCheck trampoline (strict ARMv8.0-A, zero LSE, zero x18):
+//   Entry: x0 = bp, x1 = dp, x2 = cold_asz (0=arith, <0 write, >0 read), x3 = line, x30 = caller_ret.
+fn a64_emit_bibop_prov_trampoline() {
+    g_a64_bibop_pc_off = g_code.len
+
+    // Tier-1 BiBOP bitmap check on bp (x0), keeping x0..x3 intact!
+    a64_mov_ri64(A64_X4, -65536)
+    a64_and_rr(A64_X4, A64_X0, A64_X4)             // x4 = slab = bp & ~65535
+    let p_bb = a64_adrp_add(A64_X8)
+    a64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    a64_ldar(3, A64_X8, A64_X8)
+    a64_mov_ri64(A64_S0, 1)
+    a64_and_rr(A64_S0, A64_X8, A64_S0)
+    let s0 = a64_cbnz_patch(A64_S0)
+    a64_subs_rr(A64_S0, A64_X4, A64_X8)
+    let s1 = a64_b_cond_patch(A64_CC_CC)
+    a64_lsr_imm(A64_S0, A64_S0, 16)
+    a64_mov_ri64(A64_S1, 524288)
+    a64_cmp_rr(A64_S0, A64_S1)
+    let s2 = a64_b_cond_patch(A64_CC_CS)
+    a64_lsr_imm(A64_X8, A64_S0, 6)
+    let p_bm = a64_adrp_add(A64_S1)
+    a64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    a64_add_lsl(A64_S1, A64_S1, A64_X8, 3)
+    a64_ldar(3, A64_X8, A64_S1)
+    a64_lsrv(A64_X8, A64_X8, A64_S0)
+    a64_mov_ri64(A64_S1, 1)
+    a64_and_rr(A64_X8, A64_X8, A64_S1)
+    let s3 = a64_cbz_patch(A64_X8)
+
+    // BiBOP slot lookup on bp (x0)
+    a64_sub_rr(A64_X8, A64_X0, A64_X4)             // bp - slab
+    a64_ldr64(A64_S0, A64_X4, 16)                  // bh[2] = data_off
+    a64_subs_rr(A64_X8, A64_X8, A64_S0)
+    let s4 = a64_b_cond_patch(A64_CC_CC)
+    a64_ldr64(A64_S0, A64_X4, 40)                  // bh[5] = recip
+    a64_mul(A64_S0, A64_X8, A64_S0)
+    a64_lsr_imm(A64_S0, A64_S0, 32)                // s0 = idx
+    a64_ldr64(A64_S1, A64_X4, 24)                  // bh[3] = slot_cnt
+    a64_cmp_rr(A64_S0, A64_S1)
+    let s5 = a64_b_cond_patch(A64_CC_CS)
+    a64_ldr64(A64_S1, A64_X4, 8)                   // bh[1] = block_sz
+    a64_mul(A64_S1, A64_S0, A64_S1)
+    a64_add_imm(A64_S1, A64_S1, 16)
+    a64_subs_rr(A64_X8, A64_X8, A64_S1)            // x8 = off_bp = bp - ubase
+    let s6 = a64_b_cond_patch(A64_CC_CC)
+    a64_add_lsl(A64_X4, A64_X4, A64_S0, 4)
+    a64_add_imm(A64_X4, A64_X4, 64)                // x4 = mp
+    a64_ldar(3, A64_S0, A64_X4)                    // s0 = meta (acquire)
+    a64_lsr_imm(A64_S1, A64_S0, 16)
+    a64_lsl_imm(A64_S1, A64_S1, 62)
+    a64_lsr_imm(A64_S1, A64_S1, 62)
+    a64_cmp_imm(A64_S1, 1)
+    let s7 = a64_b_cond_patch(A64_CC_NE)           // st != 1
+    a64_uxth(A64_S1, A64_S0)                       // s1 = req_sz = meta & 65535
+    a64_cmp_rr(A64_X8, A64_S1)
+    let s8 = a64_b_cond_patch(A64_CC_CS)           // off_bp >= req_sz -> .slow
+
+    // ubase = bp - off_bp (in s0), off_dp = dp - ubase (in x8)
+    a64_sub_rr(A64_S0, A64_X0, A64_X8)             // s0 = ubase
+    a64_subs_rr(A64_X8, A64_X1, A64_S0)            // x8 = off_dp = dp - ubase
+    let s9 = a64_b_cond_patch(A64_CC_CC)           // dp < ubase -> .slow
+
+    // Check cold_asz == 0 (one-past-end arithmetic)
+    let j_acc = a64_cbnz_patch(A64_X2)
+    a64_cmp_rr(A64_X8, A64_S1)                     // off_dp <= req_sz?
+    let s10 = a64_b_cond_patch(A64_CC_HI)
+    let j_fr0 = a64_b_patch()
+
+    // .has_acc: off_dp + acc_n <= req_sz (compute acc_n = abs(x2) in s0)
+    a64_patch_branch(j_acc, g_code.len)
+    a64_neg(A64_S0, A64_X2)
+    a64_cmp_imm(A64_X2, 0)
+    a64_csel(A64_S0, A64_S0, A64_X2, A64_CC_LT)    // s0 = acc_n
+    a64_adds_rr(A64_S0, A64_X8, A64_S0)            // s0 = off_dp + acc_n
+    let s11 = a64_b_cond_patch(A64_CC_CS)
+    a64_cmp_rr(A64_S0, A64_S1)
+    let s12 = a64_b_cond_patch(A64_CC_HI)
+
+    // Reload meta from [x4] (L1D hit) to check init_all (bit 18) vs inline req_sz <= 32
+    a64_ldr64(A64_S0, A64_X4, 0)
+    a64_lsr_imm(A64_S0, A64_S0, 18)
+    a64_lsl_imm(A64_S0, A64_S0, 63)
+    let j_ia = a64_cbnz_patch(A64_S0)
+    a64_cmp_imm(A64_S1, 32)
+    let s13 = a64_b_cond_patch(A64_CC_HI)
+
+    // Inline <= 32B: acc_n = abs(x2) -> mask m in s0 (x4 = mp, x8 = off_dp, s1 = req_sz)
+    a64_neg(A64_S0, A64_X2)
+    a64_cmp_imm(A64_X2, 0)
+    a64_csel(A64_S0, A64_S0, A64_X2, A64_CC_LT)    // s0 = acc_n
+    // Compute mask m without clobbering x4/x8/s1: save mp temporarily? Wait: we only need 1 reg for `1`!
+    // Use `1 << acc_n` via x4? No, don't clobber x4 (mp)! Check: we have x4=mp, x8=off_dp, s0=acc_n, s1=req_sz.
+    // Recompute mask using (1 << req_sz) later; here shift a 1 in? Wait: we need 2 regs for `lslv(rd, 1, acc_n)`.
+    // Save x3 (line) is NOT allowed (needed on .slow!). Wait: push x4 on stack? No, just recompute req_sz = (mp[0] >> 2) & 65535 AFTER mask!
+    // Even cleaner: s1 is req_sz (only needed on write path for `full` and hit_init_all!), so we can use s1 as temp `1` and reload req_sz from mp[0] in 2 insns!
+    a64_mov_ri64(A64_S1, 1)
+    a64_lslv(A64_S0, A64_S1, A64_S0)               // 1u64 << acc_n
+    a64_sub_imm(A64_S0, A64_S0, 1)                 // (1u64 << acc_n) - 1
+    a64_lslv(A64_S0, A64_S0, A64_X8)               // s0 = mask m
+    a64_cmp_imm(A64_X2, 0)
+    let j_wr = a64_b_cond_patch(A64_CC_LT)
+    // Read path (acquire 64-bit ldar x on mp[0], upper 32 bits = inline_bm32)
+    a64_ldar(3, A64_S1, A64_X4)
+    a64_lsr_imm(A64_S1, A64_S1, 32)
+    a64_and_rr(A64_S1, A64_S1, A64_S0)
+    a64_cmp_rr(A64_S1, A64_S0)
+    let s14 = a64_b_cond_patch(A64_CC_NE)
+    let j_fr1 = a64_b_patch()
+
+    // Inline write path (ST only; single 64-bit RMW on mp[0]!)
+    a64_patch_branch(j_wr, g_code.len)
+    let p_mt0 = a64_adrp_add(A64_S1)
+    a64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    a64_ldr64(A64_S1, A64_S1, 0)
+    let s15 = a64_cbnz_patch(A64_S1)
+    // Never jumps to .slow after this, so x2/x3 are free!
+    a64_ldr64(A64_S1, A64_X4, 0)                   // s1 = meta
+    a64_lsl_imm(A64_S0, A64_S0, 32)
+    a64_orr_rr(A64_S0, A64_S1, A64_S0)             // s0 = meta | (mask << 32)
+    a64_mov_ri64(A64_X2, 536870912)                // init_any
+    a64_orr_rr(A64_S0, A64_S0, A64_X2)
+    a64_uxth(A64_S1, A64_S0)                       // s1 = req_sz (needed for full AND .hit_init_all!)
+    a64_mov_ri64(A64_X2, 1)
+    a64_lslv(A64_X2, A64_X2, A64_S1)
+    a64_sub_imm(A64_X2, A64_X2, 1)                 // x2 = full
+    a64_lsr_imm(A64_X3, A64_S0, 32)                // x3 = bm32
+    a64_and_rr(A64_X3, A64_X3, A64_X2)
+    a64_cmp_rr(A64_X3, A64_X2)
+    let j_part = a64_b_cond_patch(A64_CC_NE)
+    a64_mov_ri64(A64_X2, 262144)                   // init_all
+    a64_orr_rr(A64_S0, A64_S0, A64_X2)
+    a64_str64(A64_S0, A64_X4, 0)
+    let j_prom = a64_b_patch()
+    a64_patch_branch(j_part, g_code.len)
+    a64_str64(A64_S0, A64_X4, 0)
+    let j_fr2 = a64_b_patch()
+
+    // .hit_init_all: populate L1 MRU keyed by bp (x0) with (ubase = dp - off_dp, req_sz = s1)
+    let hit_ia_off = g_code.len
+    a64_patch_branch(j_ia, hit_ia_off)
+    a64_patch_branch(j_prom, hit_ia_off)
+    let p_mt1 = a64_adrp_add(A64_S0)
+    a64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    a64_ldr64(A64_S0, A64_S0, 0)
+    let j_fr3 = a64_cbnz_patch(A64_S0)
+    a64_sub_rr(A64_X4, A64_X1, A64_X8)             // x4 = ubase = dp - off_dp
+    a64_lsr_imm(A64_X8, A64_X0, 12)                // hash bp (x0)!
+    a64_mov_ri64(A64_S0, 69905)
+    a64_mul(A64_X8, A64_X8, A64_S0)
+    a64_lsr_imm(A64_X8, A64_X8, 16)
+    a64_mov_ri64(A64_S0, 255)
+    a64_and_rr(A64_X8, A64_X8, A64_S0)
+    a64_lsl_imm(A64_X8, A64_X8, 4)
+    let p_mru = a64_adrp_add(A64_S0)
+    a64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    a64_add_rr(A64_S0, A64_S0, A64_X8)
+    a64_str64(A64_X4, A64_S0, 0)
+    a64_str64(A64_S1, A64_S0, 8)
+
+    let fast_ret_off = g_code.len
+    a64_patch_branch(j_fr0, fast_ret_off)
+    a64_patch_branch(j_fr1, fast_ret_off)
+    a64_patch_branch(j_fr2, fast_ret_off)
+    a64_patch_branch(j_fr3, fast_ret_off)
+    a64_ret()
+
+    // .slow: x0=bp, x1=dp, x2=cold_asz, x3=line already in AAPCS64 arg regs!
+    let slow_off = g_code.len
+    a64_patch_branch(s0, slow_off)
+    a64_patch_branch(s1, slow_off)
+    a64_patch_branch(s2, slow_off)
+    a64_patch_branch(s3, slow_off)
+    a64_patch_branch(s4, slow_off)
+    a64_patch_branch(s5, slow_off)
+    a64_patch_branch(s6, slow_off)
+    a64_patch_branch(s7, slow_off)
+    a64_patch_branch(s8, slow_off)
+    a64_patch_branch(s9, slow_off)
+    a64_patch_branch(s10, slow_off)
+    a64_patch_branch(s11, slow_off)
+    a64_patch_branch(s12, slow_off)
+    a64_patch_branch(s13, slow_off)
+    a64_patch_branch(s14, slow_off)
+    a64_patch_branch(s15, slow_off)
+    a64_sub_imm(A64_SP, A64_SP, 608)
+    a64_stp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_stp64(A64_X7, 9, A64_SP, 16)
+    a64_stp64(10, 11, A64_SP, 32)
+    a64_stp64(12, 13, A64_SP, 48)
+    a64_stp64(14, 15, A64_SP, 64)
+    a64_stp64(A64_X8, A64_LR, A64_SP, 80)
+    a64_emit_save_all_neon(96)
+    let pc = a64_bl_patch()
+    add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_check_prov)
+    a64_emit_restore_all_neon(96)
+    a64_ldp64(A64_X8, A64_LR, A64_SP, 80)
+    a64_ldp64(14, 15, A64_SP, 64)
+    a64_ldp64(12, 13, A64_SP, 48)
+    a64_ldp64(10, 11, A64_SP, 32)
+    a64_ldp64(A64_X7, 9, A64_SP, 16)
+    a64_ldp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_add_imm(A64_SP, A64_SP, 608)
+    a64_ret()
+}
+
 // --- AArch64 Program Codegen Entry Point ---
 fn codegen_program_arm64() {
+    g_a64_bibop_mc_off = -1
+    g_a64_bibop_pc_off = -1
     if g_emit_shared == 0 && (g_main_fn_idx < 0 || g_funcs[g_main_fn_idx].defined == 0) {
         die_msg("missing 'fn main()' entry point")
     }
@@ -2632,6 +3434,17 @@ fn codegen_program_arm64() {
             a64_movz(A64_X8, 94, 0) // SYS_exit_group on AArch64
             a64_svc0()
             a64_brk0()
+        }
+    }
+
+    // Emit module-global shared custom-ABI BiBOP MemCheck/ProvCheck trampolines (outside CFI fn range!)
+    if g_mem_mode >= 2 && g_rt_gl_mru_base >= 0 && g_rt_gl_bibop_bm >= 0 &&
+       g_rt_gl_bibop_bm_base >= 0 && g_rt_gl_mt_on >= 0 {
+        if g_rt_fn_check_access >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
+            a64_emit_bibop_check_trampoline()
+        }
+        if g_rt_fn_check_prov >= 0 {
+            a64_emit_bibop_prov_trampoline()
         }
     }
 

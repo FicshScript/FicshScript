@@ -76,18 +76,27 @@ fn ra_allocate_fn(fi: i64) {
         desc.gpr_tmp_cnt = 5
     }
     var uses_r11_scratch: bool = false
+    var uses_sse2_imul_v4: bool = false
+    var uses_vfma: bool = false
+    let no_sse41 = !cpu_has(CPU_FEAT_SSE4_1)
     var r11_i: i64 = 0
     let r11_start = g_funcs[fi].ir_start
     let r11_cnt   = g_funcs[fi].ir_count
     while r11_i < r11_cnt {
-        let rop = g_ir[r11_start + r11_i].op
+        let rinst = &g_ir[r11_start + r11_i]
+        let rop = rinst.op
         if rop == IROp.Asm || rop == IROp.ShlOvfTrap ||
            rop == IROp.MemCheck || rop == IROp.ProvCheck ||
            (rop >= IROp.AtomicLoad && rop <= IROp.AtomicFence) ||
            (rop >= IROp.MemCheckRange && rop <= IROp.RaceCheck && rop != IROp.CfiCheck) {
             uses_r11_scratch = true
-            break
         }
+        if rop == IROp.VFma {
+            uses_vfma = true
+        } else if no_sse41 && rop == IROp.VMul && (rinst.tid == TID_I32X4 || rinst.tid == TID_U32X4) {
+            uses_sse2_imul_v4 = true
+        }
+        if uses_r11_scratch && uses_vfma && uses_sse2_imul_v4 { break }
         r11_i += 1
     }
     if !uses_r11_scratch {
@@ -95,7 +104,9 @@ fn ra_allocate_fn(fi: i64) {
         desc.gpr_tmp_cnt += 1
     }
 
-    // XMM/YMM pools
+    // XMM/YMM pools (W5.1: reclaim XMM2 when function has no VFma and no baseline SSE2 i32x4/u32x4 VMul)
+    var first_fp_tmp: i64 = 3
+    if !uses_sse2_imul_v4 && !uses_vfma { first_fp_tmp = 2 }
     if is_win {
         desc.callee_fp_saves_v128 = 1 // Win64 saves low 128b of XMM6..15 (never 256b YMM)
         desc.callee_fp_saves_v256 = 0
@@ -105,7 +116,7 @@ fn ra_allocate_fn(fi: i64) {
             desc.fp_cs_cnt += 1
             xr += 1
         }
-        xr = 3
+        xr = first_fp_tmp
         while xr <= 5 {
             desc.fp_tmp[desc.fp_tmp_cnt] = xr
             desc.fp_tmp_cnt += 1
@@ -114,7 +125,7 @@ fn ra_allocate_fn(fi: i64) {
     } else {
         desc.callee_fp_saves_v128 = 0
         desc.callee_fp_saves_v256 = 0
-        var xr: i64 = 3
+        var xr: i64 = first_fp_tmp
         while xr <= 15 {
             desc.fp_tmp[desc.fp_tmp_cnt] = xr
             desc.fp_tmp_cnt += 1
@@ -214,39 +225,93 @@ fn load_param_stack_gpr(dst_reg: i64, base: i64, off: i64, ptid: i64) {
     else                                         { enc_load64(dst_reg, base, off) }
 }
 
+fn emit_load_constf_xmm(dst_xmm: i64, bits: i64, tid: i64) {
+    if bits == 0 {
+        enc_sse_rr(0, 0x57, dst_xmm, dst_xmm) // xorps dx, dx (3B, zero-latency)
+    } else if tid == TID_F32 {
+        let off = rodata_intern_f32(bits)
+        let p = enc_sse_rip(0xF3, 0x10, dst_xmm)
+        add_reloc(RelocKind.Rodata, p, off)
+    } else {
+        let off = rodata_intern_f64(bits)
+        let p = enc_sse_rip(0xF2, 0x10, dst_xmm)
+        add_reloc(RelocKind.Rodata, p, off)
+    }
+}
+
+fn emit_sse_scalar_rhs(fp: i64, fopc: i64, out_x: i64, rhs_v: i64) {
+    let rx = g_ra_reg[rhs_v]
+    if rx >= 0 {
+        enc_sse_rr(fp, fopc, out_x, rx)
+    } else if g_ra_remat_kind[rhs_v] == 3 {
+        let bits = g_ra_remat_val[rhs_v]
+        if bits == 0 {
+            enc_sse_rr(0, 0x57, 1, 1)
+            enc_sse_rr(fp, fopc, out_x, 1)
+        } else if fp == 0xF3 {
+            let off = rodata_intern_f32(bits)
+            let p = enc_sse_rip(0xF3, fopc, out_x)
+            add_reloc(RelocKind.Rodata, p, off)
+        } else {
+            let off = rodata_intern_f64(bits)
+            let p = enc_sse_rip(0xF2, fopc, out_x)
+            add_reloc(RelocKind.Rodata, p, off)
+        }
+    } else {
+        enc_sse_mem(fp, fopc, out_x, REG_RBP, g_ra_spill[rhs_v])
+    }
+}
+
 fn load_xmm(v: i64, scratch: i64) -> i64 {
     let hr = g_ra_reg[v]
     if hr >= 0 {
         return hr
     }
-    if type_is_avx2(g_ra_tid[v]) {
+    let tid = g_ra_tid[v]
+    if g_ra_remat_kind[v] == 3 {
+        emit_load_constf_xmm(scratch, g_ra_remat_val[v], tid)
+        return scratch
+    }
+    if type_is_avx2(tid) {
         enc_load_v256(scratch, REG_RBP, g_ra_spill[v])
-    } else {
+    } else if type_is_simd(tid) {
         enc_load_v128(scratch, REG_RBP, g_ra_spill[v])
+    } else if tid == TID_F32 {
+        enc_load_f32(scratch, REG_RBP, g_ra_spill[v])
+    } else {
+        enc_load_f64(scratch, REG_RBP, g_ra_spill[v])
     }
     return scratch
 }
 
 fn load_xmm_into(v: i64, dst_xmm: i64) {
     let hr = g_ra_reg[v]
+    let tid = g_ra_tid[v]
     if hr >= 0 {
-        if type_is_avx2(g_ra_tid[v]) { enc_vmovaps256_rr(dst_xmm, hr) }
-        else                         { enc_movaps_rr(dst_xmm, hr) }
+        if type_is_avx2(tid) { enc_vmovaps256_rr(dst_xmm, hr) }
+        else                 { enc_movaps_rr(dst_xmm, hr) }
+    } else if g_ra_remat_kind[v] == 3 {
+        emit_load_constf_xmm(dst_xmm, g_ra_remat_val[v], tid)
     } else {
-        if type_is_avx2(g_ra_tid[v]) { enc_load_v256(dst_xmm, REG_RBP, g_ra_spill[v]) }
-        else                         { enc_load_v128(dst_xmm, REG_RBP, g_ra_spill[v]) }
+        if type_is_avx2(tid)      { enc_load_v256(dst_xmm, REG_RBP, g_ra_spill[v]) }
+        else if type_is_simd(tid) { enc_load_v128(dst_xmm, REG_RBP, g_ra_spill[v]) }
+        else if tid == TID_F32    { enc_load_f32(dst_xmm, REG_RBP, g_ra_spill[v]) }
+        else                      { enc_load_f64(dst_xmm, REG_RBP, g_ra_spill[v]) }
     }
 }
 
 fn store_xmm_from(v: i64, src_xmm: i64) {
     if v < 0 { return }
     let hr = g_ra_reg[v]
+    let tid = g_ra_tid[v]
     if hr >= 0 {
-        if type_is_avx2(g_ra_tid[v]) { enc_vmovaps256_rr(hr, src_xmm) }
-        else                         { enc_movaps_rr(hr, src_xmm) }
+        if type_is_avx2(tid) { enc_vmovaps256_rr(hr, src_xmm) }
+        else                 { enc_movaps_rr(hr, src_xmm) }
     } else {
-        if type_is_avx2(g_ra_tid[v]) { enc_store_v256(REG_RBP, g_ra_spill[v], src_xmm) }
-        else                         { enc_store_v128(REG_RBP, g_ra_spill[v], src_xmm) }
+        if type_is_avx2(tid)      { enc_store_v256(REG_RBP, g_ra_spill[v], src_xmm) }
+        else if type_is_simd(tid) { enc_store_v128(REG_RBP, g_ra_spill[v], src_xmm) }
+        else if tid == TID_F32    { enc_store_f32(REG_RBP, g_ra_spill[v], src_xmm) }
+        else                      { enc_store_f64(REG_RBP, g_ra_spill[v], src_xmm) }
     }
 }
 
@@ -413,6 +478,73 @@ fn emit_memcpy_r10_r11(sz: i64) {
     buf_patch32(&g_code, jnz, ltop - (jnz + 4))
     enc_pop(REG_RCX)
     var off: i64 = 0
+    if off + 4 <= rem {
+        enc_load32_u(REG_RAX, REG_R11, off)
+        enc_store32(REG_R10, off, REG_RAX)
+        off += 4
+    }
+    if off + 2 <= rem {
+        enc_load16_u(REG_RAX, REG_R11, off)
+        enc_store16(REG_R10, off, REG_RAX)
+        off += 2
+    }
+    if off < rem {
+        enc_load8_u(REG_RAX, REG_R11, off)
+        enc_store8(REG_R10, off, REG_RAX)
+    }
+}
+
+// Copy `sz` bytes from [R11] to [R10] using baseline SSE2 16B movups chunks.
+// Clobbers RAX and XMM0 (plus R10/R11 if sz > 64); call only when incoming XMM0 is already saved or dead!
+fn emit_memcpy_r10_r11_sse(sz: i64) {
+    if sz <= 0 { return }
+    if sz <= 64 {
+        var off: i64 = 0
+        while off + 16 <= sz {
+            enc_load_v128(0, REG_R11, off)
+            enc_store_v128(REG_R10, off, 0)
+            off += 16
+        }
+        while off + 8 <= sz {
+            enc_load64(REG_RAX, REG_R11, off)
+            enc_store64(REG_R10, off, REG_RAX)
+            off += 8
+        }
+        if off + 4 <= sz {
+            enc_load32_u(REG_RAX, REG_R11, off)
+            enc_store32(REG_R10, off, REG_RAX)
+            off += 4
+        }
+        if off + 2 <= sz {
+            enc_load16_u(REG_RAX, REG_R11, off)
+            enc_store16(REG_R10, off, REG_RAX)
+            off += 2
+        }
+        if off < sz {
+            enc_load8_u(REG_RAX, REG_R11, off)
+            enc_store8(REG_R10, off, REG_RAX)
+        }
+        return
+    }
+    let nv = sz / 16
+    let rem = sz % 16
+    enc_push(REG_RCX)
+    enc_mov_ri64(REG_RCX, nv)
+    let ltop = g_code.len
+    enc_load_v128(0, REG_R11, 0)
+    enc_store_v128(REG_R10, 0, 0)
+    enc_alu_ri(0, REG_R11, 16)
+    enc_alu_ri(0, REG_R10, 16)
+    enc_alu_ri(5, REG_RCX, 1)
+    let jnz = enc_jcc_rel32(5)
+    buf_patch32(&g_code, jnz, ltop - (jnz + 4))
+    enc_pop(REG_RCX)
+    var off: i64 = 0
+    if off + 8 <= rem {
+        enc_load64(REG_RAX, REG_R11, off)
+        enc_store64(REG_R10, off, REG_RAX)
+        off += 8
+    }
     if off + 4 <= rem {
         enc_load32_u(REG_RAX, REG_R11, off)
         enc_store32(REG_R10, off, REG_RAX)
@@ -796,7 +928,7 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                 } else {
                     enc_load64(REG_R11, REG_RSP, soff)
                     enc_lea_disp(REG_R10, REG_RSP, sc * 8)
-                    emit_memcpy_r10_r11(sz)
+                    emit_memcpy_r10_r11_sse(sz)
                     sc += align_up(sz, 8) / 8
                 }
             } else if type_is_xmm(at) {
@@ -988,6 +1120,25 @@ fn codegen_fn(fi: i64) {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
 
+    // Check whether caller frame could ever be referenced by callee (LeaLocal / stack-obj / aggregate slot)
+    var fn_has_local_addr: bool = false
+    var lsi: i64 = 0
+    while lsi < g_funcs[fi].slot_count {
+        let lsl = &g_all_slots[sstart + lsi]
+        if lsl.addr_taken != 0 || type_is_aggregate(lsl.type_id) { fn_has_local_addr = true; break }
+        lsi += 1
+    }
+    if !fn_has_local_addr {
+        var lk: i64 = 0
+        while lk < cnt {
+            let lop = g_ir[start + lk].op
+            if lop == IROp.LeaLocal || lop == IROp.StackObjPush || lop == IROp.StackObjPop {
+                fn_has_local_addr = true; break
+            }
+            lk += 1
+        }
+    }
+
     // Check if SysV leaf function can be completely frameless (0 prologue / 1-byte `ret` epilogue)
     var is_frameless_leaf: bool = false
     if !is_win && g_has_calls == 0 && g_used_callee_gpr == 0 && g_used_callee_xmm == 0 &&
@@ -1076,6 +1227,8 @@ fn codegen_fn(fi: i64) {
     }
 
     // --- Copy Incoming Parameters (incl. hidden sret & by-value aggregates) ---
+    // Two-pass prologue: Pass 1 saves all incoming GPR/XMM/small-agg/scalar-stack params FIRST
+    // so Pass 2 can copy large aggregates via 16B SSE2 movups (XMM0) without clobbering XMM params!
     if is_win {
         var wregs: [4]i64
         wregs[0] = REG_RCX
@@ -1087,6 +1240,7 @@ fn codegen_fn(fi: i64) {
             enc_store64(REG_RBP, g_sret_slot_off, REG_RCX)
             sret_shift = 1
         }
+        var has_byptr_agg: bool = false
         var pi: i64 = 0
         while pi < pcnt {
             let sl = &g_all_slots[sstart + pi]
@@ -1095,13 +1249,7 @@ fn codegen_fn(fi: i64) {
             if type_is_aggregate(ptid) {
                 let sz = type_sizeof(ptid)
                 if win64_agg_by_ptr(ptid) {
-                    if slot < 4 {
-                        enc_mov_rr(REG_R11, wregs[slot])
-                    } else {
-                        enc_load64(REG_R11, REG_RBP, 48 + (slot - 4) * 8)
-                    }
-                    enc_lea_disp(REG_R10, REG_RBP, sl.stack_off)
-                    emit_memcpy_r10_r11(sz)
+                    has_byptr_agg = true
                 } else {
                     if slot < 4 {
                         emit_store_le_bytes(REG_RBP, sl.stack_off, wregs[slot], sz)
@@ -1140,6 +1288,25 @@ fn codegen_fn(fi: i64) {
             }
             pi += 1
         }
+        if has_byptr_agg {
+            pi = 0
+            while pi < pcnt {
+                let sl = &g_all_slots[sstart + pi]
+                let ptid = sl.type_id
+                let slot = pi + sret_shift
+                if type_is_aggregate(ptid) && win64_agg_by_ptr(ptid) {
+                    let sz = type_sizeof(ptid)
+                    if slot < 4 {
+                        enc_mov_rr(REG_R11, wregs[slot])
+                    } else {
+                        enc_load64(REG_R11, REG_RBP, 48 + (slot - 4) * 8)
+                    }
+                    enc_lea_disp(REG_R10, REG_RBP, sl.stack_off)
+                    emit_memcpy_r10_r11_sse(sz)
+                }
+                pi += 1
+            }
+        }
     } else {
         var sregs: [6]i64
         sregs[0] = REG_RDI
@@ -1155,6 +1322,7 @@ fn codegen_fn(fi: i64) {
             enc_store64(REG_RBP, g_sret_slot_off, REG_RDI)
             ic = 1
         }
+        var has_stack_agg: bool = false
         var pi: i64 = 0
         while pi < pcnt {
             let sl = &g_all_slots[sstart + pi]
@@ -1200,9 +1368,7 @@ fn codegen_fn(fi: i64) {
                         }
                     }
                 } else {
-                    enc_lea_disp(REG_R11, REG_RBP, 16 + sc * 8)
-                    enc_lea_disp(REG_R10, REG_RBP, sl.stack_off)
-                    emit_memcpy_r10_r11(sz)
+                    has_stack_agg = true
                     sc += align_up(sz, 8) / 8
                 }
             } else if type_is_xmm(ptid) {
@@ -1237,6 +1403,46 @@ fn codegen_fn(fi: i64) {
             }
             pi += 1
         }
+        if has_stack_agg {
+            ic = 0
+            if fn_use_sret { ic = 1 }
+            fc = 0
+            sc = 0
+            pi = 0
+            while pi < pcnt {
+                let sl = &g_all_slots[sstart + pi]
+                let ptid = sl.type_id
+                if type_is_aggregate(ptid) {
+                    let sz = type_sizeof(ptid)
+                    var in_regs: bool = false
+                    var need_i: i64 = 0
+                    var need_f: i64 = 0
+                    if sz <= 16 {
+                        if sysv_eightbyte_is_sse(ptid, 0) { need_f += 1 } else { need_i += 1 }
+                        if sz > 8 {
+                            if sysv_eightbyte_is_sse(ptid, 1) { need_f += 1 } else { need_i += 1 }
+                        }
+                        if ic + need_i <= 6 && fc + need_f <= 8 {
+                            in_regs = true
+                        }
+                    }
+                    if in_regs {
+                        ic += need_i
+                        fc += need_f
+                    } else {
+                        enc_lea_disp(REG_R11, REG_RBP, 16 + sc * 8)
+                        enc_lea_disp(REG_R10, REG_RBP, sl.stack_off)
+                        emit_memcpy_r10_r11_sse(sz)
+                        sc += align_up(sz, 8) / 8
+                    }
+                } else if type_is_xmm(ptid) {
+                    if fc < 8 { fc += 1 } else { sc += 1 }
+                } else {
+                    if ic < 6 { ic += 1 } else { sc += 1 }
+                }
+                pi += 1
+            }
+        }
     }
 
     // --- Lower Every IR Instruction ---
@@ -1244,6 +1450,7 @@ fn codegen_fn(fi: i64) {
     g_ret_patch_cnt = 0
     g_sw_patch_cnt = 0
     var acnt: i64 = 0
+    var cur_call_idx: i64 = 0
 
     var i: i64 = 0
     while i < cnt {
@@ -1257,10 +1464,10 @@ fn codegen_fn(fi: i64) {
         if op == IROp.Label {
             if g_opt_level >= 2 && g_opt_size == 0 && inst.dst >= 0 && inst.dst < g_funcs[fi].label_count {
                 if g_lbl_is_loop[inst.dst] != 0 {
-                    // Align loop headers to 32 bytes with multi-byte baseline NOPs (Zen4/Intel µop-cache fetch)
-                    let rem = g_code.len & 31
+                    // Align hot loop headers to 64 bytes with multi-byte baseline NOPs (Zen4/Intel 64B Op Cache fetch)
+                    let rem = g_code.len & 63
                     if rem != 0 {
-                        enc_nop_pad(32 - rem)
+                        enc_nop_pad(64 - rem)
                     }
                 }
             }
@@ -1281,17 +1488,13 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.ConstF {
+            if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 3 {
+                i += 1
+                continue
+            }
             var dx: i64 = 0
             if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { dx = g_ra_reg[inst.dst] }
-            if inst.imm == 0 {
-                enc_sse_rr(0, 0x57, dx, dx) // xorps dx, dx (3B, zero-latency idiom)
-            } else if inst.tid == TID_F32 {
-                enc_mov_ri64(REG_RAX, inst.imm & 0xFFFFFFFF)
-                enc_movd_xmm_gpr(dx, REG_RAX)
-            } else {
-                enc_mov_ri64(REG_RAX, inst.imm)
-                enc_movq_xmm_gpr(dx, REG_RAX)
-            }
+            emit_load_constf_xmm(dx, inst.imm, inst.tid)
             if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { store_xmm_from(inst.dst, dx) }
             i += 1
             continue
@@ -1385,6 +1588,58 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Load {
+            // W3.4: Memory RMW fusion: Load(ar, disp) -> Add/Sub(_, imm32) -> Store(ar, disp) => add/sub [ar+disp], imm
+            if inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 &&
+               (inst.tid == TID_I64 || inst.tid == TID_U64 || inst.tid == TID_I32 || inst.tid == TID_U32) {
+                var j1 = i + 1
+                while j1 < cnt {
+                    let s1 = &g_ir[start + j1]
+                    if s1.op == IROp.Nop || (s1.op == IROp.ConstI && s1.dst >= 0 && (g_ra_fold_imm[s1.dst] != 0 || (g_ra_reg[s1.dst] < 0 && g_ra_remat_kind[s1.dst] == 1))) {
+                        j1 += 1; continue
+                    }
+                    break
+                }
+                if j1 < cnt && g_ra_end[inst.dst] == j1 {
+                    let a1 = &g_ir[start + j1]
+                    if (a1.op == IROp.Add || a1.op == IROp.Sub) && a1.tid == inst.tid &&
+                       a1.dst >= 0 && a1.dst != inst.a && inst.dst != inst.a &&
+                       g_ra_def_cnt[a1.dst] == 1 && g_ra_use_cnt[a1.dst] == 1 {
+                        var rmw_ok: bool = false
+                        var rmw_imm: i64 = 0
+                        var rmw_ext: i64 = 0
+                        if a1.a == inst.dst && a1.b >= 0 && g_ra_is_imm32[a1.b] != 0 {
+                            rmw_ok = true; rmw_imm = g_ra_cval[a1.b]
+                            if a1.op == IROp.Sub { rmw_ext = 5 }
+                        } else if a1.op == IROp.Add && a1.b == inst.dst && a1.a >= 0 && g_ra_is_imm32[a1.a] != 0 {
+                            rmw_ok = true; rmw_imm = g_ra_cval[a1.a]
+                        }
+                        if rmw_ok {
+                            var j2 = j1 + 1
+                            while j2 < cnt {
+                                let s2 = &g_ir[start + j2]
+                                if s2.op == IROp.Nop || (s2.op == IROp.ConstI && s2.dst >= 0 && (g_ra_fold_imm[s2.dst] != 0 || (g_ra_reg[s2.dst] < 0 && g_ra_remat_kind[s2.dst] == 1))) {
+                                    j2 += 1; continue
+                                }
+                                break
+                            }
+                            if j2 < cnt && g_ra_end[a1.dst] == j2 {
+                                let st = &g_ir[start + j2]
+                                if st.op == IROp.Store && st.a == inst.a && st.imm == inst.imm &&
+                                   st.tid == inst.tid && st.b == a1.dst {
+                                    let ar = load_gpr(inst.a, REG_RAX)
+                                    if type_sizeof(inst.tid) == 8 {
+                                        enc_alu_mi(rmw_ext, ar, inst.imm, rmw_imm)
+                                    } else {
+                                        enc_alu32_mi(rmw_ext, ar, inst.imm, rmw_imm)
+                                    }
+                                    i = j2 + 1
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let ar = load_gpr(inst.a, REG_RAX)
             emit_typed_load(inst.dst, ar, inst.imm, inst.tid)
             i += 1
@@ -1507,6 +1762,11 @@ fn codegen_fn(fi: i64) {
                     if ar != dr { load_gpr_into(inst.a, dr) }
                     if is_u32 { enc_alu32_ri(ext, dr, imm) } else { enc_alu_ri(ext, dr, imm) }
                     if need_norm { normalize_narrow_gpr(dr, inst.tid) }
+                } else if dr < 0 && ar < 0 && inst.a == inst.dst && g_ra_remat_kind[inst.a] == 0 &&
+                          (inst.tid == TID_I64 || inst.tid == TID_U64 || is_u32) {
+                    // W3.4: Direct memory RMW on spilled vreg (e.g. `updates += 1`, `tick += 1`)
+                    if is_u32 { enc_alu32_mi(ext, REG_RBP, g_ra_spill[inst.dst], imm) }
+                    else      { enc_alu_mi(ext, REG_RBP, g_ra_spill[inst.dst], imm) }
                 } else {
                     load_gpr_into(inst.a, REG_RAX)
                     if is_u32 { enc_alu32_ri(ext, REG_RAX, imm) } else { enc_alu_ri(ext, REG_RAX, imm) }
@@ -1550,9 +1810,64 @@ fn codegen_fn(fi: i64) {
                 let ar2 = load_gpr(inst.a, REG_RAX)
                 var out_r = REG_RAX
                 if dr >= 0 { out_r = dr }
+                var base_m: i64 = imm
+                var sh: i64 = 0
+                if base_m > 0 {
+                    while (base_m & 1) == 0 && sh < 6 {
+                        base_m = base_m >> 1
+                        sh += 1
+                    }
+                }
                 if imm == 3 || imm == 5 || imm == 9 {
                     if is_u32 { enc_lea32_sib(out_r, ar2, ar2, imm - 1, 0) }
                     else      { enc_lea_sib(out_r, ar2, ar2, imm - 1, 0); normalize_narrow_gpr(out_r, inst.tid) }
+                } else if sh >= 1 && (base_m == 3 || base_m == 5 || base_m == 9) {
+                    // W3.4: Fuse `x * (6|10|18) + y` into 2 baseline LEAs (2-cycle critical path!)
+                    var fused_add: bool = false
+                    if sh == 1 && (inst.tid == TID_I64 || inst.tid == TID_U64) &&
+                       inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
+                        var j1 = i + 1
+                        while j1 < cnt {
+                            let s1 = &g_ir[start + j1]
+                            if s1.op == IROp.Nop || (s1.op == IROp.ConstI && s1.dst >= 0 && (g_ra_fold_imm[s1.dst] != 0 || (g_ra_reg[s1.dst] < 0 && g_ra_remat_kind[s1.dst] == 1))) {
+                                j1 += 1; continue
+                            }
+                            break
+                        }
+                        if j1 < cnt && g_ra_end[inst.dst] == j1 {
+                            let nxt = &g_ir[start + j1]
+                            if nxt.op == IROp.Add && nxt.tid == inst.tid && nxt.dst >= 0 &&
+                               (nxt.a == inst.dst || nxt.b == inst.dst) {
+                                var other = nxt.b
+                                if nxt.b == inst.dst { other = nxt.a }
+                                if other >= 0 && other != inst.dst {
+                                    enc_lea_sib(REG_RAX, ar2, ar2, base_m - 1, 0)
+                                    var ndr = REG_RAX
+                                    if g_ra_reg[nxt.dst] >= 0 { ndr = g_ra_reg[nxt.dst] }
+                                    if g_ra_is_imm32[other] != 0 {
+                                        enc_lea_sib(ndr, REG_RAX, REG_RAX, 1, g_ra_cval[other])
+                                    } else {
+                                        let or = load_gpr(other, REG_RCX)
+                                        enc_lea_sib(ndr, or, REG_RAX, 2, 0)
+                                    }
+                                    if g_ra_reg[nxt.dst] < 0 { store_gpr_from(nxt.dst, ndr) }
+                                    i = j1 + 1
+                                    fused_add = true
+                                }
+                            }
+                        }
+                    }
+                    if fused_add { continue }
+                    if is_u32 {
+                        enc_lea32_sib(out_r, ar2, ar2, base_m - 1, 0)
+                        if sh == 1 { enc_alu32_rr(0x01, out_r, out_r) }
+                        else       { enc_shift32_imm(4, out_r, sh) }
+                    } else {
+                        enc_lea_sib(out_r, ar2, ar2, base_m - 1, 0)
+                        if sh == 1 { enc_alu_rr(0x01, out_r, out_r) }
+                        else       { enc_shift_imm(4, out_r, sh) }
+                        normalize_narrow_gpr(out_r, inst.tid)
+                    }
                 } else if is_u32 {
                     enc_imul32_rri(out_r, ar2, imm)
                 } else {
@@ -1775,10 +2090,9 @@ fn codegen_fn(fi: i64) {
                 }
                 if dx < 0 { store_xmm_from(inst.dst, out_x) }
             } else if op == IROp.FSqrt {
-                let xa = load_xmm(inst.a, 0)
                 var out_x: i64 = 0
                 if dx >= 0 { out_x = dx }
-                enc_sse_rr(fp, 0x51, out_x, xa)
+                emit_sse_scalar_rhs(fp, 0x51, out_x, inst.a)
                 if dx < 0 { store_xmm_from(inst.dst, out_x) }
             } else {
                 var fopc: i64 = 0x5E // div
@@ -1788,19 +2102,15 @@ fn codegen_fn(fi: i64) {
                 let ax = g_ra_reg[inst.a]
                 let bx = g_ra_reg[inst.b]
                 if dx >= 0 && dx == ax {
-                    let xb = load_xmm(inst.b, 1)
-                    enc_sse_rr(fp, fopc, dx, xb)
+                    emit_sse_scalar_rhs(fp, fopc, dx, inst.b)
                 } else if dx >= 0 && dx == bx && (op == IROp.FAdd || op == IROp.FMul) {
-                    let xa = load_xmm(inst.a, 1)
-                    enc_sse_rr(fp, fopc, dx, xa)
+                    emit_sse_scalar_rhs(fp, fopc, dx, inst.a)
                 } else if dx >= 0 && dx != bx {
                     load_xmm_into(inst.a, dx)
-                    let xb = load_xmm(inst.b, 1)
-                    enc_sse_rr(fp, fopc, dx, xb)
+                    emit_sse_scalar_rhs(fp, fopc, dx, inst.b)
                 } else {
                     load_xmm_into(inst.a, 0)
-                    let xb = load_xmm(inst.b, 1)
-                    enc_sse_rr(fp, fopc, 0, xb)
+                    emit_sse_scalar_rhs(fp, fopc, 0, inst.b)
                     store_xmm_from(inst.dst, 0)
                 }
             }
@@ -1905,15 +2215,23 @@ fn codegen_fn(fi: i64) {
                     enc_sse_rr(0x66, 0x6C, out_x, out_x) // punpcklqdq out_x, out_x (baseline SSE2)
                 }
             } else if inst.tid == TID_I32X4 || inst.tid == TID_U32X4 {
-                let ar = load_gpr(inst.a, REG_RAX)
-                enc_movd_xmm_gpr(out_x, ar)
-                enc_pshufd(out_x, out_x, 0x00)
+                if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
+                    enc_sse_rr(0x66, 0xEF, out_x, out_x) // pxor out_x, out_x (baseline SSE2)
+                } else {
+                    let ar = load_gpr(inst.a, REG_RAX)
+                    enc_movd_xmm_gpr(out_x, ar)
+                    enc_pshufd(out_x, out_x, 0x00)
+                }
             } else {
-                load_gpr_into(inst.a, REG_RAX)
-                enc_zext8(REG_RAX, REG_RAX)
-                enc_imul_rri(REG_RAX, REG_RAX, 0x01010101)
-                enc_movd_xmm_gpr(out_x, REG_RAX)
-                enc_pshufd(out_x, out_x, 0x00)
+                if inst.a >= 0 && g_ra_is_imm32[inst.a] != 0 && g_ra_cval[inst.a] == 0 {
+                    enc_sse_rr(0x66, 0xEF, out_x, out_x) // pxor out_x, out_x (baseline SSE2)
+                } else {
+                    load_gpr_into(inst.a, REG_RAX)
+                    enc_zext8(REG_RAX, REG_RAX)
+                    enc_imul_rri(REG_RAX, REG_RAX, 0x01010101)
+                    enc_movd_xmm_gpr(out_x, REG_RAX)
+                    enc_pshufd(out_x, out_x, 0x00)
+                }
             }
             if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { store_xmm_from(inst.dst, out_x) }
             i += 1
@@ -1981,18 +2299,18 @@ fn codegen_fn(fi: i64) {
             var rhs_x: i64 = 1
             if dx >= 0 && dx == ax {
                 out_x = dx
-                rhs_x = load_xmm(inst.b, 1)
+                if inst.a == inst.b { rhs_x = out_x } else { rhs_x = load_xmm(inst.b, 1) }
             } else if dx >= 0 && dx == bx && is_comm {
                 out_x = dx
                 rhs_x = load_xmm(inst.a, 1)
             } else if dx >= 0 && dx != bx {
                 out_x = dx
                 load_xmm_into(inst.a, out_x)
-                rhs_x = load_xmm(inst.b, 1)
+                if inst.a == inst.b { rhs_x = out_x } else { rhs_x = load_xmm(inst.b, 1) }
             } else {
                 out_x = 0
                 load_xmm_into(inst.a, 0)
-                rhs_x = load_xmm(inst.b, 1)
+                if inst.a == inst.b { rhs_x = 0 } else { rhs_x = load_xmm(inst.b, 1) }
             }
             if op == IROp.VAnd      { enc_sse_rr(0, 0x54, out_x, rhs_x) }
             else if op == IROp.VOr  { enc_sse_rr(0, 0x56, out_x, rhs_x) }
@@ -2022,9 +2340,62 @@ fn codegen_fn(fi: i64) {
             i += 1
             continue
         }
-        if op == IROp.VExtract {
-            load_xmm_into(inst.a, 0)
+        if op == IROp.VInsert {
+            // W5.2: Strictly TID_F64X2 on x86-64 (100% baseline SSE2: movsd rr / unpcklpd rr / movhpd rm, dx == bx guarded)
             let lane = inst.imm
+            let dx = g_ra_reg[inst.dst]
+            let ax = g_ra_reg[inst.a]
+            let bx = g_ra_reg[inst.b]
+            var out_x: i64 = 0
+            if dx >= 0 && dx == ax {
+                out_x = dx
+            } else if dx >= 0 && dx != bx {
+                out_x = dx
+                load_xmm_into(inst.a, out_x)
+            } else {
+                out_x = 0
+                load_xmm_into(inst.a, 0)
+            }
+            if lane == 1 && bx < 0 && g_ra_remat_kind[inst.b] != 3 {
+                enc_sse_mem(0x66, 0x16, out_x, REG_RBP, g_ra_spill[inst.b]) // movhpd out_x, [rbp+spill] (baseline SSE2)
+            } else {
+                let xb = load_xmm(inst.b, 1)
+                if lane == 0 {
+                    enc_sse_rr(0xF2, 0x10, out_x, xb) // movsd out_x, xb (preserves high 64 bits)
+                } else {
+                    enc_unpcklpd(out_x, xb)           // unpcklpd out_x, xb ([out_x.lo, xb.lo])
+                }
+            }
+            if dx < 0 || out_x != dx { store_xmm_from(inst.dst, out_x) }
+            i += 1
+            continue
+        }
+        if op == IROp.VExtract {
+            let lane = inst.imm
+            if inst.tid == TID_F64X2 {
+                let dx = g_ra_reg[inst.dst]
+                let ax = g_ra_reg[inst.a]
+                if ax >= 0 && dx < 0 {
+                    if lane == 0 { enc_store_f64(REG_RBP, g_ra_spill[inst.dst], ax) }
+                    else         { enc_sse_mem(0x66, 0x17, ax, REG_RBP, g_ra_spill[inst.dst]) } // movhpd [rbp+spill], ax
+                    i += 1
+                    continue
+                }
+                var out_x: i64 = 0
+                if dx >= 0 { out_x = dx }
+                if ax < 0 {
+                    enc_load_f64(out_x, REG_RBP, g_ra_spill[inst.a] + lane * 8)
+                } else if lane == 0 {
+                    if out_x != ax { enc_movaps_rr(out_x, ax) }
+                } else {
+                    if out_x == ax { enc_sse_rr(0x66, 0x15, out_x, ax) } // unpckhpd (baseline SSE2)
+                    else           { enc_pshufd(out_x, ax, 0xEE) }       // pshufd dst, src, 0xEE (baseline SSE2)
+                }
+                if dx < 0 { store_xmm_from(inst.dst, out_x) }
+                i += 1
+                continue
+            }
+            load_xmm_into(inst.a, 0)
             if inst.tid == TID_F32X8 {
                 if lane >= 4 { enc_vextractf128(0, 0, 1) }
                 if (lane & 3) > 0 { enc_pshufd(0, 0, lane & 3) }
@@ -2310,7 +2681,189 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            // W3.3: Sibling / Self Tail-Call Optimization (zero stack growth, eliminates call+epilogue+ret)
+            if op == IROp.Call && g_opt_level >= 1 && !fn_has_local_addr && !fn_use_sret && g_fn_uses_avx2 == 0 {
+                let callee = inst.imm
+                if callee >= 0 && callee < g_func_cnt && g_funcs[callee].defined != 0 &&
+                   effective_abi(g_funcs[callee].abi) == abi &&
+                   !type_is_aggregate(inst.tid) && !type_is_avx2(inst.tid) {
+                    var j_ret = i + 1
+                    var mv_dst: i64 = -1
+                    while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Mov &&
+                       inst.dst >= 0 && g_ir[start + j_ret].a == inst.dst &&
+                       g_ir[start + j_ret].tid == inst.tid {
+                        mv_dst = g_ir[start + j_ret].dst
+                        j_ret += 1
+                        while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Ret {
+                        let ri = &g_ir[start + j_ret]
+                        var ret_match: bool = false
+                        if ri.tid == TID_VOID && ri.a < 0 {
+                            ret_match = true
+                        } else if ri.tid == inst.tid && !type_is_aggregate(ri.tid) &&
+                                  ((inst.dst >= 0 && ri.a == inst.dst) || (mv_dst >= 0 && ri.a == mv_dst)) {
+                            ret_match = true
+                        }
+                        if ret_match {
+                            var args_ok: bool = true
+                            var nic: i64 = 0
+                            var nfc: i64 = 0
+                            var ai: i64 = 0
+                            while ai < acnt {
+                                let at = g_pass_arg_b[ai]
+                                if type_is_aggregate(at) || type_is_avx2(at) { args_ok = false; break }
+                                if type_is_xmm(at) { nfc += 1 } else { nic += 1 }
+                                ai += 1
+                            }
+                            if is_win {
+                                if acnt > 4 { args_ok = false }
+                            } else {
+                                if nic > 6 || nfc > 8 { args_ok = false }
+                            }
+                            if args_ok {
+                                // Stage all args into conflict-free [rsp + g_call_stage_off + ai*16], then load into ABI regs
+                                if is_win {
+                                    var wregs: [4]i64
+                                    wregs[0] = REG_RCX; wregs[1] = REG_RDX; wregs[2] = REG_R8; wregs[3] = REG_R9
+                                    if acnt == 1 {
+                                        if type_is_xmm(g_pass_arg_b[0]) { load_xmm_into(g_pass_arg_a[0], 0) }
+                                        else { load_gpr_into(g_pass_arg_a[0], wregs[0]) }
+                                    } else {
+                                        ai = 0
+                                        while ai < acnt {
+                                            let soff = g_call_stage_off + ai * 16
+                                            if type_is_xmm(g_pass_arg_b[ai]) {
+                                                let xr = load_xmm(g_pass_arg_a[ai], 0)
+                                                enc_store_v128(REG_RSP, soff, xr)
+                                            } else {
+                                                let gr = load_gpr(g_pass_arg_a[ai], REG_RAX)
+                                                enc_store64(REG_RSP, soff, gr)
+                                            }
+                                            ai += 1
+                                        }
+                                        ai = 0
+                                        while ai < acnt {
+                                            let soff = g_call_stage_off + ai * 16
+                                            if type_is_xmm(g_pass_arg_b[ai]) { enc_load_v128(ai, REG_RSP, soff) }
+                                            else { enc_load64(wregs[ai], REG_RSP, soff) }
+                                            ai += 1
+                                        }
+                                    }
+                                } else {
+                                    var sregs: [6]i64
+                                    sregs[0] = REG_RDI; sregs[1] = REG_RSI; sregs[2] = REG_RDX
+                                    sregs[3] = REG_RCX; sregs[4] = REG_R8;  sregs[5] = REG_R9
+                                    if acnt == 1 {
+                                        if type_is_xmm(g_pass_arg_b[0]) { load_xmm_into(g_pass_arg_a[0], 0) }
+                                        else { load_gpr_into(g_pass_arg_a[0], sregs[0]) }
+                                    } else {
+                                        ai = 0
+                                        while ai < acnt {
+                                            let soff = g_call_stage_off + ai * 16
+                                            if type_is_xmm(g_pass_arg_b[ai]) {
+                                                let xr = load_xmm(g_pass_arg_a[ai], 0)
+                                                enc_store_v128(REG_RSP, soff, xr)
+                                            } else {
+                                                let gr = load_gpr(g_pass_arg_a[ai], REG_RAX)
+                                                enc_store64(REG_RSP, soff, gr)
+                                            }
+                                            ai += 1
+                                        }
+                                        var gi: i64 = 0; var xi: i64 = 0
+                                        ai = 0
+                                        while ai < acnt {
+                                            let soff = g_call_stage_off + ai * 16
+                                            if type_is_xmm(g_pass_arg_b[ai]) {
+                                                enc_load_v128(xi, REG_RSP, soff); xi += 1
+                                            } else {
+                                                enc_load64(sregs[gi], REG_RSP, soff); gi += 1
+                                            }
+                                            ai += 1
+                                        }
+                                    }
+                                }
+                                // Inline epilogue (all restored regs are 100% disjoint from ABI arg regs!)
+                                if !is_frameless_leaf {
+                                    var t_xoff = -align_up(saved_gpr_cnt * 8 + 16, 16)
+                                    var tr: i64 = 6
+                                    while tr <= 15 {
+                                        if (g_used_callee_xmm & (1 << tr)) != 0 {
+                                            enc_load_v128(tr, REG_RBP, t_xoff)
+                                            t_xoff -= 16
+                                        }
+                                        tr += 1
+                                    }
+                                    if g_frame_stack_bytes > 0 {
+                                        enc_lea_disp(REG_RSP, REG_RBP, -(saved_gpr_cnt * 8))
+                                    }
+                                    tr = 15
+                                    while tr >= 0 {
+                                        if (g_used_callee_gpr & (1 << tr)) != 0 { enc_pop(tr) }
+                                        tr -= 1
+                                    }
+                                    enc_pop(REG_RBP)
+                                }
+                                let ptco = enc_jmp_rel32()
+                                add_reloc(RelocKind.FnCall, ptco, callee)
+                                acnt = 0
+                                i = j_ret + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // W3.5: Save live caller-saved vregs to dedicated fixed frame slots BEFORE call arg setup,
+            // and restore AFTER call.dst is stored (call.dst reg strictly excluded from sg/sf!)
+            var sg: u64 = 0 as u64
+            var sf: u64 = 0 as u64
+            while cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] < i { cur_call_idx += 1 }
+            if cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] == i {
+                sg = g_ra_call_save_gpr[cur_call_idx]
+                sf = g_ra_call_save_fp[cur_call_idx]
+                cur_call_idx += 1
+            }
+            if sg != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 16 {
+                    if (sg & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        enc_store64(REG_RBP, g_ra_csave_gpr_off[sr], sr)
+                    }
+                    sr += 1
+                }
+            }
+            if sf != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 16 {
+                    if (sf & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        if g_fn_uses_avx2 != 0 { enc_store_v256(REG_RBP, g_ra_csave_fp_off[sr], sr) }
+                        else                   { enc_store_v128(REG_RBP, g_ra_csave_fp_off[sr], sr) }
+                    }
+                    sr += 1
+                }
+            }
             emit_call_or_syscall(inst, g_pass_arg_a, g_pass_arg_b, acnt)
+            if sg != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 16 {
+                    if (sg & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        enc_load64(sr, REG_RBP, g_ra_csave_gpr_off[sr])
+                    }
+                    sr += 1
+                }
+            }
+            if sf != (0 as u64) {
+                var sr: i64 = 0
+                while sr < 16 {
+                    if (sf & ((1 as u64) << (sr as u64))) != (0 as u64) {
+                        if g_fn_uses_avx2 != 0 { enc_load_v256(sr, REG_RBP, g_ra_csave_fp_off[sr]) }
+                        else                   { enc_load_v128(sr, REG_RBP, g_ra_csave_fp_off[sr]) }
+                    }
+                    sr += 1
+                }
+            }
             acnt = 0
             i += 1
             continue
@@ -2415,7 +2968,9 @@ fn codegen_fn(fi: i64) {
                 enc_alu_rr(0x39, ir_r, lr_r)           // cmp ir_r, lr_r
             }
             let j_trap = enc_jcc_rel32(3)              // jae .cold_trap (unsigned >=)
-            ra_push_cold_trap(j_trap, 1, inst.imm)
+            var tkind: i64 = 1
+            if inst.aux > 0 { tkind = inst.aux }
+            ra_push_cold_trap(j_trap, tkind, inst.imm)
             i += 1
             continue
         }
@@ -2464,33 +3019,62 @@ fn codegen_fn(fi: i64) {
             if g_rt_fn_check_prov >= 0 && g_rt_gl_mru_base >= 0 {
                 var asz = inst.imm
                 if asz < 0 { asz = 1 }
-                load_gpr_into(inst.a, REG_RAX)         // bp
-                enc_mov_rr(REG_RDX, REG_RAX)
-                enc_shift_imm(5, REG_RDX, 12)
-                enc_imul_rri(REG_RDX, REG_RDX, 69905)
-                enc_shift_imm(5, REG_RDX, 15)
-                enc_alu_ri(4, REG_RDX, 510)            // slot(bp) * 2
-                let p_mb = enc_lea_rip(REG_RCX)
-                add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
-                enc_load64_sib(REG_R11, REG_RCX, REG_RDX, 8, 0)
-                enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 8)
-                enc_alu_rr(0x29, REG_RAX, REG_R11)     // bp - mru_base[slot]
-                enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp (bp - base), size
-                let j_bp = enc_jcc_rel32(3)            // jae .cold_mc (also catches size == 0)
-                load_gpr_into(inst.b, REG_RDX)         // dp
-                enc_alu_rr(0x29, REG_RDX, REG_R11)     // dp - mru_base[slot]
-                if asz <= 2147483647 {
-                    enc_alu_ri(5, REG_RCX, asz)
-                } else {
-                    enc_mov_ri64(REG_RAX, asz)
-                    enc_alu_rr(0x29, REG_RCX, REG_RAX)
-                }
-                let j_sz = enc_jcc_rel32(2)            // jb .cold_mc
-                enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (dp - base), size - asz
-                let j_dp = enc_jcc_rel32(7)            // ja .cold_mc
                 var cold_asz = asz
                 if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
-                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, inst.aux & 536870911)
+                let pc_line = inst.aux & 536870911
+                let is_stk = ((inst.aux >> 29) & 1) != 0
+                if inst.a == inst.b && asz > 0 && !is_stk {
+                    // Single-pointer MRU fast path (11 insns), branching to ProvCheck cold stub (preserves trap kind 7!)
+                    load_gpr_into(inst.a, REG_RAX)
+                    enc_mov_rr(REG_RDX, REG_RAX)
+                    enc_shift_imm(5, REG_RDX, 12)
+                    enc_imul_rri(REG_RDX, REG_RDX, 69905)
+                    enc_shift_imm(5, REG_RDX, 15)
+                    enc_alu_ri(4, REG_RDX, 510)
+                    let p_mb = enc_lea_rip(REG_RCX)
+                    add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
+                    enc_sub_r64_sib(REG_RAX, REG_RCX, REG_RDX, 8, 0)
+                    enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 8)
+                    if asz <= 2147483647 {
+                        enc_alu_ri(5, REG_RCX, asz)
+                    } else {
+                        enc_mov_ri64(REG_RDX, asz)
+                        enc_alu_rr(0x29, REG_RCX, REG_RDX)
+                    }
+                    let j_lo = enc_jcc_rel32(2)
+                    enc_alu_rr(0x39, REG_RAX, REG_RCX)
+                    let j_hi = enc_jcc_rel32(7)
+                    ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                } else {
+                    load_gpr_into(inst.a, REG_RAX)         // bp
+                    enc_mov_rr(REG_RDX, REG_RAX)
+                    enc_shift_imm(5, REG_RDX, 12)
+                    enc_imul_rri(REG_RDX, REG_RDX, 69905)
+                    enc_shift_imm(5, REG_RDX, 15)
+                    enc_alu_ri(4, REG_RDX, 510)            // slot(bp) * 2
+                    let p_mb = enc_lea_rip(REG_RCX)
+                    add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
+                    enc_load64_sib(REG_R11, REG_RCX, REG_RDX, 8, 0)
+                    enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 8)
+                    enc_alu_rr(0x29, REG_RAX, REG_R11)     // bp - mru_base[slot]
+                    enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp (bp - base), size
+                    let j_bp = enc_jcc_rel32(3)            // jae .cold_mc (also catches size == 0)
+                    load_gpr_into(inst.b, REG_RDX)         // dp
+                    enc_alu_rr(0x29, REG_RDX, REG_R11)     // dp - mru_base[slot]
+                    var j_sz: i64 = -1
+                    if asz > 0 {
+                        if asz <= 2147483647 {
+                            enc_alu_ri(5, REG_RCX, asz)
+                        } else {
+                            enc_mov_ri64(REG_RAX, asz)
+                            enc_alu_rr(0x29, REG_RCX, REG_RAX)
+                        }
+                        j_sz = enc_jcc_rel32(2)            // jb .cold_mc
+                    }
+                    enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (dp - base), size - asz
+                    let j_dp = enc_jcc_rel32(7)            // ja .cold_mc
+                    ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, 1, inst.a, inst.b, cold_asz, pc_line)
+                }
             }
             i += 1
             continue
@@ -2645,7 +3229,7 @@ fn codegen_fn(fi: i64) {
                     load_gpr_into(inst.a, REG_R11)
                     if fn_use_sret {
                         enc_load64(REG_R10, REG_RBP, g_sret_slot_off)
-                        emit_memcpy_r10_r11(sz)
+                        emit_memcpy_r10_r11_sse(sz)
                         enc_load64(REG_RAX, REG_RBP, g_sret_slot_off)
                     } else if is_win {
                         emit_load_le_bytes(REG_RAX, REG_R11, 0, sz)
@@ -2895,6 +3479,15 @@ fn codegen_fn(fi: i64) {
     }
 
     // --- Cold Preserve-All MemCheck / ProvCheck Slow Stubs (never touched on MRU hit!) ---
+    var fn_uses_fp: bool = false
+    if g_mc_cold_cnt > 0 {
+        var fvi: i64 = 0
+        while fvi < g_funcs[fi].vreg_count {
+            if type_is_xmm(g_ra_tid[fvi]) { fn_uses_fp = true; break }
+            fvi += 1
+        }
+    }
+    let abi_matches_target = (is_win == (g_target_os == OS_WINDOWS))
     var mi: i64 = 0
     while mi < g_mc_cold_cnt {
         let mstub = g_code.len
@@ -2903,6 +3496,36 @@ fn codegen_fn(fi: i64) {
         if g_mc_cold_p2[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p2[mi], mstub - (g_mc_cold_p2[mi] + 4)) }
 
         let mck = g_mc_cold_prov[mi]
+        if mck == 0 && abi_matches_target && g_x64_bibop_mc_off >= 0 {
+            // Tiny custom-ABI stub -> shared BiBOP MemCheck trampoline (clobbers only RAX/RCX/RDX/R11!)
+            load_gpr_into(g_mc_cold_va[mi], REG_RAX)
+            enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
+            enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+            let pc = enc_call_rel32()
+            buf_patch32(&g_code, pc, g_x64_bibop_mc_off - (pc + 4))
+            let jb = enc_jmp_rel32()
+            buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
+            mi += 1
+            continue
+        }
+        if mck == 1 && abi_matches_target && g_x64_bibop_pc_off >= 0 {
+            // Tiny custom-ABI stub -> shared BiBOP ProvCheck trampoline (clobbers only RAX/RCX/RDX/R11!)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if g_mc_cold_vb[mi] == g_mc_cold_va[mi] {
+                enc_mov_rr(REG_RAX, REG_R11)
+            } else {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            }
+            enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
+            enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+            let pc = enc_call_rel32()
+            buf_patch32(&g_code, pc, g_x64_bibop_pc_off - (pc + 4))
+            let jb = enc_jmp_rel32()
+            buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
+            mi += 1
+            continue
+        }
+
         if mck == 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
             // Fast range bailout for stack/global/untracked pointers (0 reg saves, 0 calls)
             load_gpr_into(g_mc_cold_va[mi], REG_RAX)
@@ -2920,12 +3543,20 @@ fn codegen_fn(fi: i64) {
             buf_patch32(&g_code, j_lo, g_mc_cold_res[mi] - (j_lo + 4))
         }
 
-        // Save all 9 caller-saved GPRs (72B) + align RSP to 16B (+32B Win64 shadow space)
+        // Save all 9 caller-saved GPRs (72B) + align RSP to 16B (+32B Win64 shadow space) + live caller XMM/YMM
         enc_push(REG_RAX); enc_push(REG_RCX); enc_push(REG_RDX)
         enc_push(REG_RSI); enc_push(REG_RDI); enc_push(REG_R8)
         enc_push(REG_R9);  enc_push(REG_R10); enc_push(REG_R11)
-        if is_win { enc_alu_ri(5, REG_RSP, 40) }
-        else      { enc_alu_ri(5, REG_RSP, 8) }
+        var sp_cold: i64 = 8
+        var vec_off: i64 = 0
+        if is_win { sp_cold = 40; vec_off = 32 }
+        if fn_uses_fp {
+            if cpu_has(CPU_FEAT_AVX) { sp_cold += 512 }
+            else if is_win           { sp_cold += 96 }
+            else                     { sp_cold += 256 }
+        }
+        enc_alu_ri(5, REG_RSP, sp_cold)
+        if fn_uses_fp { x64_emit_save_caller_vecs(is_win, vec_off) }
 
         if mck == 1 {
             // Load va -> R11 and vb -> RAX BEFORE touching arg regs (neither R11 nor RAX is RA-allocated!)
@@ -3030,8 +3661,8 @@ fn codegen_fn(fi: i64) {
             add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
         }
 
-        if is_win { enc_alu_ri(0, REG_RSP, 40) }
-        else      { enc_alu_ri(0, REG_RSP, 8) }
+        if fn_uses_fp { x64_emit_restore_caller_vecs(is_win, vec_off) }
+        enc_alu_ri(0, REG_RSP, sp_cold)
         enc_pop(REG_R11); enc_pop(REG_R10); enc_pop(REG_R9)
         enc_pop(REG_R8);  enc_pop(REG_RDI); enc_pop(REG_RSI)
         enc_pop(REG_RDX); enc_pop(REG_RCX); enc_pop(REG_RAX)
@@ -3042,8 +3673,734 @@ fn codegen_fn(fi: i64) {
     g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
 }
 
+var g_x64_bibop_mc_off: i64 = -1
+var g_x64_bibop_pc_off: i64 = -1
+
+fn x64_add_global_reloc(patch_off: i64, gi: i64) {
+    if g_globals[gi].has_init != 0 {
+        add_reloc(RelocKind.GlobalData, patch_off, g_globals[gi].data_off)
+    } else {
+        add_reloc(RelocKind.GlobalBss, patch_off, g_globals[gi].bss_off)
+    }
+}
+
+fn x64_emit_save_caller_vecs(is_win: bool, base_off: i64) {
+    if cpu_has(CPU_FEAT_AVX) {
+        var r: i64 = 0
+        while r < 16 {
+            enc_store_v256(REG_RSP, base_off + r * 32, r)
+            r += 1
+        }
+        enc_vzeroupper()
+    } else {
+        var lim: i64 = 16
+        if is_win { lim = 6 }
+        var r: i64 = 0
+        while r < lim {
+            enc_store_v128(REG_RSP, base_off + r * 16, r)
+            r += 1
+        }
+    }
+}
+
+fn x64_emit_restore_caller_vecs(is_win: bool, base_off: i64) {
+    if cpu_has(CPU_FEAT_AVX) {
+        var r: i64 = 0
+        while r < 16 {
+            enc_load_v256(r, REG_RSP, base_off + r * 32)
+            r += 1
+        }
+    } else {
+        var lim: i64 = 16
+        if is_win { lim = 6 }
+        var r: i64 = 0
+        while r < lim {
+            enc_load_v128(r, REG_RSP, base_off + r * 16)
+            r += 1
+        }
+    }
+}
+
+// Emit shared module-global custom-ABI BiBOP MemCheck trampoline:
+//   Entry: RAX = p, RCX = cold_asz (<0 write, >0 read), RDX = line; R11 scratch; RSP % 16 == 8.
+//   Preserves ALL RA-allocatable GPRs and ALL XMM/YMM registers across both fast and slow paths!
+fn x64_emit_bibop_check_trampoline(is_win: bool) {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    g_x64_bibop_mc_off = g_code.len
+
+    // Step 0: [min_addr, max_addr) fast bailout (0 pushes for globals / untracked stack!)
+    let p_mx = enc_cmp_r64_rip(REG_RAX)
+    x64_add_global_reloc(p_mx, g_rt_gl_max_addr)
+    let j_ret0 = enc_jcc_rel32(3)              // jae .ret_direct (also catches max_addr == 0)
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_alu_rr(0x85, REG_R11, REG_R11)
+    let j_pos0 = enc_jcc_rel32(9)              // jns
+    enc_neg(REG_R11)
+    buf_patch32(&g_code, j_pos0, g_code.len - (j_pos0 + 4))
+    enc_alu_rr(0x01, REG_R11, REG_RAX)         // r11 = p + acc_n
+    let j_wrap = enc_jcc_rel32(2)              // jc .check_bibop (do NOT bypass min_addr on wrap!)
+    let p_mn = enc_cmp_r64_rip(REG_R11)
+    x64_add_global_reloc(p_mn, g_rt_gl_min_addr)
+    let j_ret1 = enc_jcc_rel32(6)              // jbe .ret_direct (p + acc_n <= min_addr)
+    let j_go = enc_jmp_rel32()
+    let ret_direct_off = g_code.len
+    buf_patch32(&g_code, j_ret0, ret_direct_off - (j_ret0 + 4))
+    buf_patch32(&g_code, j_ret1, ret_direct_off - (j_ret1 + 4))
+    enc_ret()
+
+    // Step 1: Save 4 working regs (32B -> RSP % 16 == 8) while keeping RAX=p, RCX=cold_asz, RDX=line intact
+    let check_bibop_off = g_code.len
+    buf_patch32(&g_code, j_wrap, check_bibop_off - (j_wrap + 4))
+    buf_patch32(&g_code, j_go, check_bibop_off - (j_go + 4))
+    enc_push(REG_R8)
+    enc_push(REG_R9)
+    enc_push(REG_R10)
+    enc_push(REG_RBX)
+
+    // Tier-1 static BSS BiBOP bitmap check
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_ri(4, REG_R8, -65536)              // r8 = slab = p & ~65535
+    let p_bb = enc_mov_r64_rip(REG_R9)
+    x64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    enc_test_ri(REG_R9, 1)                     // odd sentinel == uninitialized?
+    let s0 = enc_jcc_rel32(5)                  // jnz .slow
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_rr(0x29, REG_R11, REG_R9)          // slab - bbase
+    let s1 = enc_jcc_rel32(2)                  // jb .slow
+    enc_shift_imm(5, REG_R11, 16)              // rel = (slab - bbase) >> 16
+    enc_alu_ri(7, REG_R11, 524288)             // rel < 524288?
+    let s2 = enc_jcc_rel32(3)                  // jae .slow
+    enc_mov_rr(REG_R10, REG_R11)
+    enc_shift_imm(5, REG_R10, 6)               // wi = rel >> 6
+    let p_bm = enc_lea_rip(REG_R9)
+    x64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    enc_load64_sib(REG_R9, REG_R9, REG_R10, 8, 0)
+    enc_bt_rr(REG_R9, REG_R11)                 // CF = bit(bibop_bm[wi], rel & 63)
+    let s3 = enc_jcc_rel32(3)                  // jnc .slow
+
+    // Step 2: BiBOP slot lookup (R8 = slab -> mp, R9 = off = p - ubase, R10 = meta, R11 = req_sz)
+    enc_mov_rr(REG_R9, REG_RAX)
+    enc_alu_rr(0x29, REG_R9, REG_R8)           // p - slab
+    enc_load64(REG_R11, REG_R8, 16)            // bh[2] = data_off
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // rel = p - slab - data_off
+    let s4 = enc_jcc_rel32(2)                  // jb .slow
+    enc_load64(REG_R10, REG_R8, 40)            // bh[5] = recip
+    enc_imul_rr(REG_R10, REG_R9)
+    enc_shift_imm(5, REG_R10, 32)              // r10 = idx
+    enc_load64(REG_R11, REG_R8, 24)            // bh[3] = slot_cnt
+    enc_alu_rr(0x39, REG_R10, REG_R11)
+    let s5 = enc_jcc_rel32(3)                  // jae .slow
+    enc_load64(REG_R11, REG_R8, 8)             // bh[1] = block_sz
+    enc_imul_rr(REG_R11, REG_R10)
+    enc_alu_ri(0, REG_R11, 16)                 // idx * block_sz + 16
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // r9 = off = p - ubase
+    let s6 = enc_jcc_rel32(2)                  // jb .slow
+    enc_shift_imm(4, REG_R10, 4)               // idx * 16
+    enc_lea_sib(REG_R8, REG_R8, REG_R10, 1, 64) // r8 = mp = slab + 64 + idx * 16
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = mp[0] = meta (bits 0..15=req_sz, 16..17=st, 18=init_all, 32..63=inline_bm32)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_shift_imm(5, REG_R11, 16)
+    enc_alu_ri(4, REG_R11, 3)                  // st = (meta >> 16) & 3
+    enc_alu_ri(7, REG_R11, 1)                  // st == 1?
+    let s7 = enc_jcc_rel32(5)                  // jne .slow
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_alu_ri(4, REG_R11, 65535)              // r11 = req_sz = meta & 65535
+
+    // Bounds check: off + acc_n <= req_sz
+    enc_mov_rr(REG_RBX, REG_RCX)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let j_pos1 = enc_jcc_rel32(9)
+    enc_neg(REG_RBX)
+    buf_patch32(&g_code, j_pos1, g_code.len - (j_pos1 + 4))
+    enc_alu_rr(0x01, REG_RBX, REG_R9)          // rbx = off + acc_n
+    let s8 = enc_jcc_rel32(2)                  // jc .slow
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let s9 = enc_jcc_rel32(7)                  // ja .slow
+
+    // Step 3: init_all == 1 (bit 18 = 262144) vs inline req_sz <= 32 vs ST slab_bm req_sz > 32
+    enc_test_ri(REG_R10, 262144)
+    let j_ia = enc_jcc_rel32(5)                // jnz .hit_init_all
+    enc_alu_ri(7, REG_R11, 32)
+    let j_gt32 = enc_jcc_rel32(7)              // ja .gt32 (>32B partial init)
+
+    // Inline <= 32B init_bm check/update (save cold_asz in R10 while using CL)
+    enc_mov_rr(REG_R10, REG_RCX)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)          // rbx = acc_n (1..32)
+    enc_mov_rr(REG_RCX, REG_RBX)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)                  // (1u64 << acc_n) - 1
+    enc_mov_rr(REG_RCX, REG_R9)                // cl = off
+    enc_shift_cl(4, REG_RBX)                   // rbx = mask m
+    enc_mov_rr(REG_RCX, REG_R10)               // restore cold_asz in RCX
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_wr = enc_jcc_rel32(8)                // js .inline_wr
+    // Read path (ST & MT safe on x86-64 TSO; inline_bm32 is upper 32 bits of mp[0] at [mp + 4])
+    enc_load32_u(REG_R10, REG_R8, 4)
+    enc_alu_rr(0x21, REG_R10, REG_RBX)
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    let s11 = enc_jcc_rel32(5)                 // jne .slow (uninit read!)
+    let j_fr0 = enc_jmp_rel32()
+
+    // Inline write path (ST only; single 64-bit RMW on mp[0] avoids store-forwarding stall!)
+    buf_patch32(&g_code, j_wr, g_code.len - (j_wr + 4))
+    let p_mt0 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let s12 = enc_jcc_rel32(5)                 // jnz .slow
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = meta (including upper 32b inline_bm32)
+    enc_shift_imm(4, REG_RBX, 32)              // rbx = mask << 32
+    enc_alu_rr(0x09, REG_R10, REG_RBX)         // r10 |= (mask << 32)
+    enc_alu_ri(1, REG_R10, 536870912)          // r10 |= init_any (bit 29)
+    enc_mov_rr(REG_RCX, REG_R11)               // cl = req_sz (1..32); never jumps to .slow after this
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)                  // full = (1u64 << req_sz) - 1
+    enc_shift_imm(4, REG_RBX, 32)              // full << 32
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x21, REG_RCX, REG_RBX)
+    enc_alu_rr(0x39, REG_RCX, REG_RBX)
+    let j_part = enc_jcc_rel32(5)              // jne .inline_wr_partial
+    enc_alu_ri(1, REG_R10, 262144)             // init_all (bit 18)
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_prom = enc_jmp_rel32()
+    buf_patch32(&g_code, j_part, g_code.len - (j_part + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_fr1 = enc_jmp_rel32()
+
+    // .gt32: ST in-slab bitmap fast path for req_sz > 32 && acc_n <= 8 within single 64-bit word!
+    buf_patch32(&g_code, j_gt32, g_code.len - (j_gt32 + 4))
+    let p_mt_gt = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt_gt, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let s10 = enc_jcc_rel32(5)                 // MT -> .slow (uses bh[7] spinlock)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_alu_rr(0x29, REG_R10, REG_R9)          // r10 = acc_n
+    enc_alu_ri(7, REG_R10, 8)
+    let sg1 = enc_jcc_rel32(7)                 // acc_n > 8 -> .slow
+    enc_mov_rr(REG_R11, REG_R9)
+    enc_alu_ri(4, REG_R11, 63)                 // off & 63
+    enc_alu_rr(0x01, REG_R11, REG_R10)         // (off & 63) + acc_n
+    enc_alu_ri(7, REG_R11, 64)
+    let sg2 = enc_jcc_rel32(7)                 // straddles 64b word -> .slow
+    // Compute 64-bit bitmask m in R10 while preserving RCX in R11
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_mov_ri64(REG_R10, 1)
+    enc_shift_cl(4, REG_R10)
+    enc_alu_ri(5, REG_R10, 1)
+    enc_mov_rr(REG_RCX, REG_R9)
+    enc_shift_cl(4, REG_R10)                   // r10 = ((1u64 << acc_n) - 1) << (off & 63)
+    enc_mov_rr(REG_RCX, REG_R11)               // restore cold_asz in RCX
+    // Compute bm_base in R11 using R8 (saved on stack if write)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_gt_wr = enc_jcc_rel32(8)             // js .gt32_wr
+    // .gt32_rd: R8 = mp (dead after slab/idx), RBX free, R9 = off, R10 = mask
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)             // r11 = slab
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 64)
+    enc_shift_imm(5, REG_R8, 4)                // r8 = idx
+    enc_load32_u(REG_RBX, REG_R11, 36)         // bm_stride
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg3 = enc_jcc_rel32(4)                 // jz .slow
+    enc_imul_rr(REG_R8, REG_RBX)               // idx * bm_stride
+    enc_load32_u(REG_RBX, REG_R11, 32)         // bm_off
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg4 = enc_jcc_rel32(4)                 // jz .slow
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)          // r11 = bm
+    enc_shift_imm(5, REG_R9, 6)                // r9 = wi = off >> 6
+    enc_load64_sib(REG_R11, REG_R11, REG_R9, 8, 0) // bm[wi]
+    enc_alu_rr(0x21, REG_R11, REG_R10)
+    enc_alu_rr(0x39, REG_R11, REG_R10)
+    let sg5 = enc_jcc_rel32(5)                 // jne .slow (uninit read!)
+    let j_fr3 = enc_jmp_rel32()
+    // .gt32_wr: R8 = mp, R9 = off, R10 = mask, RBX = off + acc_n
+    buf_patch32(&g_code, j_gt_wr, g_code.len - (j_gt_wr + 4))
+    enc_push(REG_R8)                           // save mp at [rsp]
+    enc_load64(REG_R11, REG_R8, 0)
+    enc_alu_ri(4, REG_R11, 65535)              // req_sz
+    enc_shift_imm(5, REG_R9, 6)                // r9 = wi (0..255)
+    enc_alu_rr(0x39, REG_RBX, REG_R11)         // off + acc_n == req_sz?
+    let j_nlst = enc_jcc_rel32(5)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 63)
+    enc_alu_rr(0x09, REG_R9, REG_RBX)          // mark bit 63 = is_last
+    buf_patch32(&g_code, j_nlst, g_code.len - (j_nlst + 4))
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)             // r11 = slab
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 64)
+    enc_shift_imm(5, REG_R8, 4)                // r8 = idx
+    enc_load32_u(REG_RBX, REG_R11, 36)         // bm_stride
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg6 = enc_jcc_rel32(4)                 // jz .gt_pop_slow
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)         // bm_off
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg7 = enc_jcc_rel32(4)                 // jz .gt_pop_slow
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)          // r11 = bm
+    // If writing final byte AND byte 1 is already initialized (dense init), let slow path promote init_all + MRU
+    enc_alu_rr(0x85, REG_R9, REG_R9)
+    let j_npro = enc_jcc_rel32(9)              // jns .do_gt_wr (bit 63 == 0)
+    enc_load64(REG_RBX, REG_R11, 0)            // bm[0]
+    enc_test_ri(REG_RBX, 2)                    // bit 1 set (dense sequential init)?
+    let sg8 = enc_jcc_rel32(5)                 // jnz .gt_pop_slow
+    enc_alu_ri(4, REG_R9, 255)                 // clear bit 63 -> r9 = wi
+    buf_patch32(&g_code, j_npro, g_code.len - (j_npro + 4))
+    enc_load64_sib(REG_RBX, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x09, REG_RBX, REG_R10)
+    enc_store64_sib(REG_R11, REG_R9, 8, 0, REG_RBX)
+    enc_pop(REG_R8)                            // restore mp
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_alu_ri(1, REG_R10, 1610612736)         // init_any (bit 29) | bm_dirty (bit 30)
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_fr4 = enc_jmp_rel32()
+    let gt_pop_slow_off = g_code.len
+    buf_patch32(&g_code, sg6, gt_pop_slow_off - (sg6 + 4))
+    buf_patch32(&g_code, sg7, gt_pop_slow_off - (sg7 + 4))
+    buf_patch32(&g_code, sg8, gt_pop_slow_off - (sg8 + 4))
+    enc_pop(REG_R8)
+    let sg9 = enc_jmp_rel32()
+
+    // .hit_init_all: populate L1 MRU (ST only) using exact `p >> 12` hash
+    let hit_ia_off = g_code.len
+    buf_patch32(&g_code, j_ia, hit_ia_off - (j_ia + 4))
+    buf_patch32(&g_code, j_prom, hit_ia_off - (j_prom + 4))
+    let p_mt1 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let j_fr2 = enc_jcc_rel32(5)               // jnz .fast_ret
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_rr(0x29, REG_R8, REG_R9)           // r8 = ubase = p - off
+    enc_mov_rr(REG_R9, REG_RAX)
+    enc_shift_imm(5, REG_R9, 12)
+    enc_imul_rri(REG_R9, REG_R9, 69905)
+    enc_shift_imm(5, REG_R9, 15)
+    enc_alu_ri(4, REG_R9, 510)
+    let p_mru = enc_lea_rip(REG_R10)
+    x64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    enc_store64_sib(REG_R10, REG_R9, 8, 0, REG_R8)
+    enc_store64_sib(REG_R10, REG_R9, 8, 8, REG_R11)
+
+    // .fast_ret
+    let fast_ret_off = g_code.len
+    buf_patch32(&g_code, j_fr0, fast_ret_off - (j_fr0 + 4))
+    buf_patch32(&g_code, j_fr1, fast_ret_off - (j_fr1 + 4))
+    buf_patch32(&g_code, j_fr2, fast_ret_off - (j_fr2 + 4))
+    buf_patch32(&g_code, j_fr3, fast_ret_off - (j_fr3 + 4))
+    buf_patch32(&g_code, j_fr4, fast_ret_off - (j_fr4 + 4))
+    enc_pop(REG_RBX)
+    enc_pop(REG_R10)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    enc_ret()
+
+    // .slow: full caller-saved GPR + XMM/YMM preservation around __ficsh_rt_check_access
+    let slow_off = g_code.len
+    buf_patch32(&g_code, s0, slow_off - (s0 + 4))
+    buf_patch32(&g_code, s1, slow_off - (s1 + 4))
+    buf_patch32(&g_code, s2, slow_off - (s2 + 4))
+    buf_patch32(&g_code, s3, slow_off - (s3 + 4))
+    buf_patch32(&g_code, s4, slow_off - (s4 + 4))
+    buf_patch32(&g_code, s5, slow_off - (s5 + 4))
+    buf_patch32(&g_code, s6, slow_off - (s6 + 4))
+    buf_patch32(&g_code, s7, slow_off - (s7 + 4))
+    buf_patch32(&g_code, s8, slow_off - (s8 + 4))
+    buf_patch32(&g_code, s9, slow_off - (s9 + 4))
+    buf_patch32(&g_code, s10, slow_off - (s10 + 4))
+    buf_patch32(&g_code, s11, slow_off - (s11 + 4))
+    buf_patch32(&g_code, s12, slow_off - (s12 + 4))
+    buf_patch32(&g_code, sg1, slow_off - (sg1 + 4))
+    buf_patch32(&g_code, sg2, slow_off - (sg2 + 4))
+    buf_patch32(&g_code, sg3, slow_off - (sg3 + 4))
+    buf_patch32(&g_code, sg4, slow_off - (sg4 + 4))
+    buf_patch32(&g_code, sg5, slow_off - (sg5 + 4))
+    buf_patch32(&g_code, sg9, slow_off - (sg9 + 4))
+
+    if is_win {
+        var sp_adj: i64 = 136                  // 32 shadow + 96 xmm0..5 + 8 align (RSP % 16 == 0)
+        if cpu_has(CPU_FEAT_AVX) { sp_adj = 552 } // 32 shadow + 512 ymm0..15 + 8 align
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        x64_emit_save_caller_vecs(true, 32)
+        enc_mov_rr(REG_R8, REG_RDX)            // line
+        enc_mov_rr(REG_RDX, REG_RCX)           // cold_asz
+        enc_mov_rr(REG_RCX, REG_RAX)           // p
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
+        x64_emit_restore_caller_vecs(true, 32)
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_RSI)
+        enc_push(REG_RDI)                      // RSP % 16 == 8
+        var sp_adj: i64 = 264                  // 256 xmm0..15 + 8 align (RSP % 16 == 0)
+        if cpu_has(CPU_FEAT_AVX) { sp_adj = 520 } // 512 ymm0..15 + 8 align
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        x64_emit_save_caller_vecs(false, 0)
+        enc_mov_rr(REG_RDI, REG_RAX)           // p
+        enc_mov_rr(REG_RSI, REG_RCX)           // cold_asz (RDX is already line)
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
+        x64_emit_restore_caller_vecs(false, 0)
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RDI)
+        enc_pop(REG_RSI)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    }
+}
+
+// Emit shared module-global custom-ABI BiBOP ProvCheck trampoline:
+//   Entry: R11 = bp, RAX = dp, RCX = cold_asz (0=arith, <0 write, >0 read), RDX = line; RSP % 16 == 8.
+fn x64_emit_bibop_prov_trampoline(is_win: bool) {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    g_x64_bibop_pc_off = g_code.len
+
+    // Push 5 regs (40B -> RSP % 16 == 0); [rsp] == bp
+    enc_push(REG_R8)
+    enc_push(REG_R9)
+    enc_push(REG_R10)
+    enc_push(REG_RBX)
+    enc_push(REG_R11)
+
+    // Tier-1 BiBOP bitmap check on bp (R11)
+    enc_mov_rr(REG_R8, REG_R11)
+    enc_alu_ri(4, REG_R8, -65536)              // r8 = slab = bp & ~65535
+    let p_bb = enc_mov_r64_rip(REG_R9)
+    x64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    enc_test_ri(REG_R9, 1)
+    let s0 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_RBX, REG_R8)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)
+    let s1 = enc_jcc_rel32(2)
+    enc_shift_imm(5, REG_RBX, 16)
+    enc_alu_ri(7, REG_RBX, 524288)
+    let s2 = enc_jcc_rel32(3)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_shift_imm(5, REG_R10, 6)
+    let p_bm = enc_lea_rip(REG_R9)
+    x64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    enc_load64_sib(REG_R9, REG_R9, REG_R10, 8, 0)
+    enc_bt_rr(REG_R9, REG_RBX)
+    let s3 = enc_jcc_rel32(3)
+
+    // BiBOP slot lookup on bp (R11)
+    enc_mov_rr(REG_R9, REG_R11)
+    enc_alu_rr(0x29, REG_R9, REG_R8)           // bp - slab
+    enc_load64(REG_RBX, REG_R8, 16)            // bh[2] = data_off
+    enc_alu_rr(0x29, REG_R9, REG_RBX)          // rel_bp = bp - slab - data_off
+    let s4 = enc_jcc_rel32(2)
+    enc_load64(REG_R10, REG_R8, 40)            // bh[5] = recip
+    enc_imul_rr(REG_R10, REG_R9)
+    enc_shift_imm(5, REG_R10, 32)              // r10 = idx
+    enc_load64(REG_RBX, REG_R8, 24)            // bh[3] = slot_cnt
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    let s5 = enc_jcc_rel32(3)
+    enc_load64(REG_RBX, REG_R8, 8)             // bh[1] = block_sz
+    enc_imul_rr(REG_RBX, REG_R10)
+    enc_alu_ri(0, REG_RBX, 16)                 // idx * block_sz + 16
+    enc_alu_rr(0x29, REG_R9, REG_RBX)          // r9 = off_bp = bp - ubase
+    let s6 = enc_jcc_rel32(2)
+    enc_shift_imm(4, REG_R10, 4)
+    enc_lea_sib(REG_R8, REG_R8, REG_R10, 1, 64) // r8 = mp
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = meta
+    enc_mov_rr(REG_RBX, REG_R10)
+    enc_shift_imm(5, REG_RBX, 16)
+    enc_alu_ri(4, REG_RBX, 3)
+    enc_alu_ri(7, REG_RBX, 1)
+    let s7 = enc_jcc_rel32(5)                  // st != 1
+    enc_mov_rr(REG_RBX, REG_R10)
+    enc_alu_ri(4, REG_RBX, 65535)              // rbx = req_sz = meta & 65535
+    enc_alu_rr(0x39, REG_R9, REG_RBX)          // verify bp - ubase < req_sz
+    let s8 = enc_jcc_rel32(3)                  // jae .slow
+
+    // Compute ubase = bp - off_bp, then off_dp = dp - ubase (in R9), req_sz -> R11
+    enc_alu_rr(0x29, REG_R11, REG_R9)          // r11 = ubase
+    enc_mov_rr(REG_R9, REG_RAX)                // dp
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // r9 = off_dp = dp - ubase
+    let s9 = enc_jcc_rel32(2)                  // jb .slow (dp < ubase)
+    enc_mov_rr(REG_R11, REG_RBX)               // r11 = req_sz
+
+    // Check cold_asz == 0 (one-past-end pointer arithmetic)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_acc = enc_jcc_rel32(5)               // jnz .has_acc
+    enc_alu_rr(0x39, REG_R9, REG_R11)          // off_dp <= req_sz?
+    let s10 = enc_jcc_rel32(7)                 // ja .slow
+    let j_fr0 = enc_jmp_rel32()
+
+    // .has_acc: off_dp + acc_n <= req_sz
+    buf_patch32(&g_code, j_acc, g_code.len - (j_acc + 4))
+    enc_mov_rr(REG_RBX, REG_RCX)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let j_pos1 = enc_jcc_rel32(9)
+    enc_neg(REG_RBX)
+    buf_patch32(&g_code, j_pos1, g_code.len - (j_pos1 + 4))
+    enc_alu_rr(0x01, REG_RBX, REG_R9)          // rbx = off_dp + acc_n
+    let s11 = enc_jcc_rel32(2)                 // jc .slow
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let s12 = enc_jcc_rel32(7)                 // ja .slow
+
+    // Check init_all vs inline req_sz <= 32 vs ST slab_bm req_sz > 32
+    enc_test_ri(REG_R10, 262144)
+    let j_ia = enc_jcc_rel32(5)
+    enc_alu_ri(7, REG_R11, 32)
+    let j_gt32 = enc_jcc_rel32(7)
+
+    enc_mov_rr(REG_R10, REG_RCX)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)          // acc_n
+    enc_mov_rr(REG_RCX, REG_RBX)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)
+    enc_mov_rr(REG_RCX, REG_R9)                // off_dp
+    enc_shift_cl(4, REG_RBX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_wr = enc_jcc_rel32(8)
+    enc_load32_u(REG_R10, REG_R8, 4)
+    enc_alu_rr(0x21, REG_R10, REG_RBX)
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    let s14 = enc_jcc_rel32(5)
+    let j_fr1 = enc_jmp_rel32()
+
+    buf_patch32(&g_code, j_wr, g_code.len - (j_wr + 4))
+    let p_mt0 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let s15 = enc_jcc_rel32(5)
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_shift_imm(4, REG_RBX, 32)
+    enc_alu_rr(0x09, REG_R10, REG_RBX)
+    enc_alu_ri(1, REG_R10, 536870912)
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 32)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x21, REG_RCX, REG_RBX)
+    enc_alu_rr(0x39, REG_RCX, REG_RBX)
+    let j_part = enc_jcc_rel32(5)
+    enc_alu_ri(1, REG_R10, 262144)
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_prom = enc_jmp_rel32()
+    buf_patch32(&g_code, j_part, g_code.len - (j_part + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_fr2 = enc_jmp_rel32()
+
+    // .gt32: ST in-slab bitmap fast path for req_sz > 32 && acc_n <= 8 within single 64-bit word!
+    buf_patch32(&g_code, j_gt32, g_code.len - (j_gt32 + 4))
+    let p_mt_gt = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt_gt, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let s13 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_alu_rr(0x29, REG_R10, REG_R9)
+    enc_alu_ri(7, REG_R10, 8)
+    let sg1 = enc_jcc_rel32(7)
+    enc_mov_rr(REG_R11, REG_R9)
+    enc_alu_ri(4, REG_R11, 63)
+    enc_alu_rr(0x01, REG_R11, REG_R10)
+    enc_alu_ri(7, REG_R11, 64)
+    let sg2 = enc_jcc_rel32(7)
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_mov_ri64(REG_R10, 1)
+    enc_shift_cl(4, REG_R10)
+    enc_alu_ri(5, REG_R10, 1)
+    enc_mov_rr(REG_RCX, REG_R9)
+    enc_shift_cl(4, REG_R10)
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_gt_wr = enc_jcc_rel32(8)
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 64)
+    enc_shift_imm(5, REG_R8, 4)
+    enc_load32_u(REG_RBX, REG_R11, 36)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg3 = enc_jcc_rel32(4)
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg4 = enc_jcc_rel32(4)
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)
+    enc_shift_imm(5, REG_R9, 6)
+    enc_load64_sib(REG_R11, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x21, REG_R11, REG_R10)
+    enc_alu_rr(0x39, REG_R11, REG_R10)
+    let sg5 = enc_jcc_rel32(5)
+    let j_fr4 = enc_jmp_rel32()
+    buf_patch32(&g_code, j_gt_wr, g_code.len - (j_gt_wr + 4))
+    enc_push(REG_R8)
+    enc_load64(REG_R11, REG_R8, 0)
+    enc_alu_ri(4, REG_R11, 65535)
+    enc_shift_imm(5, REG_R9, 6)
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let j_nlst = enc_jcc_rel32(5)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 63)
+    enc_alu_rr(0x09, REG_R9, REG_RBX)
+    buf_patch32(&g_code, j_nlst, g_code.len - (j_nlst + 4))
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 64)
+    enc_shift_imm(5, REG_R8, 4)
+    enc_load32_u(REG_RBX, REG_R11, 36)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg6 = enc_jcc_rel32(4)
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg7 = enc_jcc_rel32(4)
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)
+    enc_alu_rr(0x85, REG_R9, REG_R9)
+    let j_npro = enc_jcc_rel32(9)
+    enc_load64(REG_RBX, REG_R11, 0)
+    enc_test_ri(REG_RBX, 2)
+    let sg8 = enc_jcc_rel32(5)
+    enc_alu_ri(4, REG_R9, 255)
+    buf_patch32(&g_code, j_npro, g_code.len - (j_npro + 4))
+    enc_load64_sib(REG_RBX, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x09, REG_RBX, REG_R10)
+    enc_store64_sib(REG_R11, REG_R9, 8, 0, REG_RBX)
+    enc_pop(REG_R8)
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_alu_ri(1, REG_R10, 1610612736)
+    enc_store64(REG_R8, 0, REG_R10)
+    let j_fr5 = enc_jmp_rel32()
+    let gt_pop_slow_off = g_code.len
+    buf_patch32(&g_code, sg6, gt_pop_slow_off - (sg6 + 4))
+    buf_patch32(&g_code, sg7, gt_pop_slow_off - (sg7 + 4))
+    buf_patch32(&g_code, sg8, gt_pop_slow_off - (sg8 + 4))
+    enc_pop(REG_R8)
+    let sg9 = enc_jmp_rel32()
+
+    // .hit_init_all: populate L1 MRU keyed by bp ([rsp]) with (ubase = dp - off_dp, req_sz = R11)
+    let hit_ia_off = g_code.len
+    buf_patch32(&g_code, j_ia, hit_ia_off - (j_ia + 4))
+    buf_patch32(&g_code, j_prom, hit_ia_off - (j_prom + 4))
+    let p_mt1 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let j_fr3 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_rr(0x29, REG_R8, REG_R9)           // ubase = dp - off_dp
+    enc_load64(REG_R9, REG_RSP, 0)             // bp
+    enc_shift_imm(5, REG_R9, 12)
+    enc_imul_rri(REG_R9, REG_R9, 69905)
+    enc_shift_imm(5, REG_R9, 15)
+    enc_alu_ri(4, REG_R9, 510)
+    let p_mru = enc_lea_rip(REG_R10)
+    x64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    enc_store64_sib(REG_R10, REG_R9, 8, 0, REG_R8)
+    enc_store64_sib(REG_R10, REG_R9, 8, 8, REG_R11)
+
+    let fast_ret_off = g_code.len
+    buf_patch32(&g_code, j_fr0, fast_ret_off - (j_fr0 + 4))
+    buf_patch32(&g_code, j_fr1, fast_ret_off - (j_fr1 + 4))
+    buf_patch32(&g_code, j_fr2, fast_ret_off - (j_fr2 + 4))
+    buf_patch32(&g_code, j_fr3, fast_ret_off - (j_fr3 + 4))
+    buf_patch32(&g_code, j_fr4, fast_ret_off - (j_fr4 + 4))
+    buf_patch32(&g_code, j_fr5, fast_ret_off - (j_fr5 + 4))
+    enc_pop(REG_R11)
+    enc_pop(REG_RBX)
+    enc_pop(REG_R10)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    enc_ret()
+
+    // .slow: RSP % 16 == 0, [rsp] == bp, RAX == dp, RCX == cold_asz, RDX == line
+    let slow_off = g_code.len
+    buf_patch32(&g_code, s0, slow_off - (s0 + 4))
+    buf_patch32(&g_code, s1, slow_off - (s1 + 4))
+    buf_patch32(&g_code, s2, slow_off - (s2 + 4))
+    buf_patch32(&g_code, s3, slow_off - (s3 + 4))
+    buf_patch32(&g_code, s4, slow_off - (s4 + 4))
+    buf_patch32(&g_code, s5, slow_off - (s5 + 4))
+    buf_patch32(&g_code, s6, slow_off - (s6 + 4))
+    buf_patch32(&g_code, s7, slow_off - (s7 + 4))
+    buf_patch32(&g_code, s8, slow_off - (s8 + 4))
+    buf_patch32(&g_code, s9, slow_off - (s9 + 4))
+    buf_patch32(&g_code, s10, slow_off - (s10 + 4))
+    buf_patch32(&g_code, s11, slow_off - (s11 + 4))
+    buf_patch32(&g_code, s12, slow_off - (s12 + 4))
+    buf_patch32(&g_code, s13, slow_off - (s13 + 4))
+    buf_patch32(&g_code, s14, slow_off - (s14 + 4))
+    buf_patch32(&g_code, s15, slow_off - (s15 + 4))
+    buf_patch32(&g_code, sg1, slow_off - (sg1 + 4))
+    buf_patch32(&g_code, sg2, slow_off - (sg2 + 4))
+    buf_patch32(&g_code, sg3, slow_off - (sg3 + 4))
+    buf_patch32(&g_code, sg4, slow_off - (sg4 + 4))
+    buf_patch32(&g_code, sg5, slow_off - (sg5 + 4))
+    buf_patch32(&g_code, sg9, slow_off - (sg9 + 4))
+
+    if is_win {
+        var sp_adj: i64 = 128                  // 32 shadow + 96 xmm0..5 (RSP % 16 == 0)
+        if cpu_has(CPU_FEAT_AVX) { sp_adj = 544 } // 32 shadow + 512 ymm0..15
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        x64_emit_save_caller_vecs(true, 32)
+        enc_mov_rr(REG_R8, REG_RCX)            // cold_asz
+        enc_mov_rr(REG_R9, REG_RDX)            // line
+        enc_mov_rr(REG_RDX, REG_RAX)           // dp
+        enc_load64(REG_RCX, REG_RSP, sp_adj)   // bp
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        x64_emit_restore_caller_vecs(true, 32)
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_R11)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_RSI)
+        enc_push(REG_RDI)                      // RSP % 16 == 0, bp at [rsp + 16]
+        var sp_adj: i64 = 256                  // 256 xmm0..15 (RSP % 16 == 0)
+        if cpu_has(CPU_FEAT_AVX) { sp_adj = 512 } // 512 ymm0..15
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        x64_emit_save_caller_vecs(false, 0)
+        enc_mov_rr(REG_R11, REG_RCX)           // cold_asz
+        enc_mov_rr(REG_RCX, REG_RDX)           // line
+        enc_mov_rr(REG_RDX, REG_R11)           // cold_asz
+        enc_mov_rr(REG_RSI, REG_RAX)           // dp
+        enc_load64(REG_RDI, REG_RSP, sp_adj + 16) // bp
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        x64_emit_restore_caller_vecs(false, 0)
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RDI)
+        enc_pop(REG_RSI)
+        enc_pop(REG_R11)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    }
+}
+
 // --- Emit Entry Point (_start) & Codegen All Functions ---
 fn codegen_program_x64() {
+    g_x64_bibop_mc_off = -1
+    g_x64_bibop_pc_off = -1
     if g_emit_shared == 0 && g_main_fn_idx < 0 {
         die_msg("no main() function defined")
     }
@@ -3123,6 +4480,18 @@ fn codegen_program_x64() {
             enc_mov_rr(REG_RDI, REG_RAX)
             enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded)
             enc_syscall()
+        }
+    }
+
+    // Emit module-global shared custom-ABI BiBOP MemCheck/ProvCheck trampolines (outside CFI fn range!)
+    if g_mem_mode >= 2 && g_rt_gl_mru_base >= 0 && g_rt_gl_bibop_bm >= 0 &&
+       g_rt_gl_bibop_bm_base >= 0 && g_rt_gl_mt_on >= 0 {
+        let tgt_win = (g_target_os == OS_WINDOWS)
+        if g_rt_fn_check_access >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
+            x64_emit_bibop_check_trampoline(tgt_win)
+        }
+        if g_rt_fn_check_prov >= 0 {
+            x64_emit_bibop_prov_trampoline(tgt_win)
         }
     }
 

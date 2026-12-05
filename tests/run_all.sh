@@ -238,7 +238,14 @@ echo "  ok: invalid atomic memory orderings rejected at compile time"
 # 9b. Verify --single-threaded compiles out locks in allocator and verifier
 ./build/ficshc -O2 --single-threaded --memory=fast tests/test_std_full.fsc -o build/test_st_audit
 for fn_name in heap_alloc heap_free __ficsh_rt_on_alloc; do
-    if objdump -d build/test_st_audit | awk "/<$fn_name>:/,/^$/" | grep -qE "lock |xchg |pause"; then
+    if objdump -d build/test_st_audit | awk "/<$fn_name>:/,/^$/" | grep -v "xchg   %ax,%ax" | grep -v "xchg %ax,%ax" | grep -qE "lock |xchg |pause"; then
+        echo "FAIL: lock/atomic instruction leaked into --single-threaded $fn_name"
+        exit 1
+    fi
+done
+./build/ficshc -O2 --single-threaded --memory=strict tests/test_std_full.fsc -o build/test_st_audit_strict
+for fn_name in __ficsh_rt_stack_push __ficsh_rt_stack_pop; do
+    if objdump -d build/test_st_audit_strict | awk "/<$fn_name>:/,/^$/" | grep -v "xchg   %ax,%ax" | grep -v "xchg %ax,%ax" | grep -qE "lock |xchg |pause"; then
         echo "FAIL: lock/atomic instruction leaked into --single-threaded $fn_name"
         exit 1
     fi
