@@ -234,6 +234,154 @@ else
     record_fail "fnptr_inline_effect_positive" "compile or runtime failed"
 fi
 
+# loop + upgraded for (by, postfix rev, slice/array + *const T propagation)
+check_reject "for_by_zero_rejected" 'fn main() -> i64 { for i in 0..10 by 0 { }; return 0 }\n'
+check_reject "for_by_neg_rejected" 'fn main() -> i64 { for i in 0..10 by -2 { }; return 0 }\n'
+check_reject "for_by_zero_i64_rejected" 'fn main() -> i64 { for i in 0..10 by 0i64 { }; return 0 }\n'
+check_reject "for_range_ref_rejected" 'fn main() -> i64 { for &i in 0..10 { }; return 0 }\n'
+check_reject "for_range_pair_rejected" 'fn main() -> i64 { for a, b in 0..10 { }; return 0 }\n'
+check_reject "for_ref_const_rodata_write" 'const A: [3]i64 = [1, 2, 3]\nfn main() -> i64 { for &x in A { *x = 9 }; return 0 }\n'
+check_reject "for_ref_let_arr_write" 'const C: [3]i64 = [1, 2, 3]\nfn main() -> i64 { let a: [3]i64 = C; for i, &x in a { *x = i }; return 0 }\n'
+check_reject "for_non_iterable_rejected" 'fn main() -> i64 { let n: i64 = 5; for x in n { }; return 0 }\n'
+check_reject "for_coll_by_rejected" 'fn main() -> i64 { var a: [3]i64; for x in a by 2 { }; return 0 }\n'
+check_reject "loop_break_missing_return" 'fn f() -> i64 { loop { break } }\nfn main() -> i64 { return f() }\n'
+check_reject "for_ref_stack_escape" 'fn bad() -> *i64 { var a: [3]i64; for &x in a { return x }; return null as *i64 }\nfn main() -> i64 { return (bad() != null) as i64 }\n'
+
+cat > "$WORK/loop_for_pos.fsc" << 'EOF'
+struct Pair { a: i64, b: i64 }
+const CONST_ARR: [4]i64 = [10, 20, 30, 40]
+
+fn find_loop(target: i64) -> i64 {
+    var i: i64 = 0
+    loop {
+        if i == target { return i * 10 }
+        i += 1
+    }
+}
+
+fn dyn_step_check(s: i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..10 by s { acc = acc * 100 + (i + 1) }
+    for i in 0..10 by s rev { acc = acc * 100 + (i + 1) }
+    return acc
+}
+
+fn main() -> i64 {
+    // 1. loop with return (no trailing return) and break/continue
+    if find_loop(7) != 70 { return 1 }
+    var lsum: i64 = 0
+    var lk: i64 = 0
+    loop {
+        lk += 1
+        if lk == 3 { continue }
+        lsum += lk
+        if lk == 5 { break }
+    }
+    if lsum != 12 { return 2 }
+
+    // 2. Range by + postfix rev
+    var seq1: i64 = 0
+    for i in 0..10 by 2 { seq1 = seq1 * 10 + i }
+    if seq1 != 2468 { return 3 }
+
+    var seq2: i64 = 0
+    for i in 0..10 by 8 rev { seq2 = seq2 * 100 + (i + 1) }
+    // Expected: 8, 0 -> (9)*100 + 1 = 901
+    if seq2 != 901 { return 4 }
+
+    var seq3: i64 = 0
+    for i in 0..5 rev { seq3 = seq3 * 10 + i }
+    if seq3 != 43210 { return 5 }
+
+    var seq4: i64 = 0
+    for i in -5..5 by 3 rev { seq4 = seq4 * 100 + (i + 10) }
+    // Expected: 4, 1, -2, -5 -> 14, 11, 8, 5
+    if seq4 != 14110805 { return 6 }
+
+    var cnt_one: i64 = 0
+    for i in 0..1 by 8 rev { cnt_one += i + 10 }
+    if cnt_one != 10 { return 7 }
+
+    var cnt_empty: i64 = 0
+    for i in 5..5 rev { cnt_empty += 1 }
+    for i in 10..2 by 3 rev { cnt_empty += 1 }
+    if cnt_empty != 0 { return 8 }
+
+    // 3. Dynamic step (>0 and <=0)
+    if dyn_step_check(0) != 0 { return 9 }
+    if dyn_step_check(-4) != 0 { return 10 }
+    // s=3: fwd 0,3,6,9 (1,4,7,10); rev 9,6,3,0 (10,7,4,1)
+    if dyn_step_check(3) != 104071010070401 { return 11 }
+
+    // 4. Contextual 'rev' and 'by' as ordinary variable names
+    let rev: i64 = 3
+    var rsum: i64 = 0
+    for i in rev - 1..6 { rsum += i } // 2+3+4+5 = 14
+    if rsum != 14 { return 12 }
+    let by: i64 = 5
+    var bseq: i64 = 0
+    for i in 0..by by 2 rev { bseq = bseq * 10 + i } // 4, 2, 0
+    if bseq != 420 { return 13 }
+
+    // 5. Fixed array iteration (value, &ref, i, &ref, rev, const_arr, structs)
+    var arr: [4]i64
+    arr[0] = 1; arr[1] = 2; arr[2] = 3; arr[3] = 4
+    var asum: i64 = 0
+    for x in arr { asum = asum * 10 + x }
+    if asum != 1234 { return 14 }
+    var arev: i64 = 0
+    for x in arr rev { arev = arev * 10 + x }
+    if arev != 4321 { return 15 }
+
+    for &x in arr { *x = *x * 2 }
+    for i, &x in arr rev { *x = *x + i }
+    // arr should be [2+0, 4+1, 6+2, 8+3] = [2, 5, 8, 11]
+    if arr[0] != 2 || arr[1] != 5 || arr[2] != 8 || arr[3] != 11 { return 16 }
+
+    var csum: i64 = 0
+    for i, &x in CONST_ARR rev { csum += i * (*x) }
+    // 3*40 + 2*30 + 1*20 + 0*10 = 200
+    if csum != 200 { return 17 }
+
+    let let_arr: [4]i64 = CONST_ARR
+    var larr_sum: i64 = 0
+    for &x in let_arr { larr_sum += *x }
+    if larr_sum != 100 { return 18 }
+
+    var pairs: [2]Pair
+    pairs[0] = Pair { a: 3, b: 4 }
+    pairs[1] = Pair { a: 5, b: 6 }
+    var psum: i64 = 0
+    for p in pairs rev { psum = psum * 100 + p.a * 10 + p.b }
+    if psum != 5634 { return 19 }
+
+    // 6. Slice iteration (subslice, rev, &ref, empty null slice)
+    let sl = arr[1..4] // [5, 8, 11]
+    var ssum: i64 = 0
+    for i, x in sl rev { ssum = ssum * 100 + i * 10 + x }
+    // i=2,x=11 -> 31; i=1,x=8 -> 18; i=0,x=5 -> 5 => 311805
+    if ssum != 311805 { return 20 }
+
+    for &x in sl { *x = *x + 1 }
+    if arr[1] != 6 || arr[2] != 9 || arr[3] != 12 { return 21 }
+
+    var empty_sl: []i64
+    var ecnt: i64 = 0
+    for x in empty_sl { ecnt += x + 1 }
+    for x in empty_sl rev { ecnt += x + 1 }
+    if ecnt != 0 { return 22 }
+
+    return 0
+}
+EOF
+if "$FICSHC" -O0 --memory=fast "$WORK/loop_for_pos.fsc" -o "$WORK/loop_for_o0" >/dev/null 2>&1 && "$WORK/loop_for_o0" && \
+   "$FICSHC" -O2 --memory=fast "$WORK/loop_for_pos.fsc" -o "$WORK/loop_for_o2" >/dev/null 2>&1 && "$WORK/loop_for_o2" && \
+   "$FICSHC" -O2 --memory=strict "$WORK/loop_for_pos.fsc" -o "$WORK/loop_for_st" >/dev/null 2>&1 && "$WORK/loop_for_st"; then
+    record_pass
+else
+    record_fail "loop_and_for_positive" "compile or runtime failed"
+fi
+
 # =========================================================================
 # 2. All 18 -Wno-mem-* flags + -Wno-mem-all + @allow(...)
 # =========================================================================
