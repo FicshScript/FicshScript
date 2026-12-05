@@ -66,7 +66,7 @@ check_reject "bad_enum_syntax" "enum E { 123 }"
 check_reject "bad_match_empty" "fn main() -> i64 { match 1 { => } return 0 }"
 check_reject "bad_generic_unclosed" "struct Box[T { x: T } fn main() -> i64 { return 0 }"
 check_reject "bad_array_neg_size" "fn main() -> i64 { var a: [-5]i64; return 0 }"
-check_reject "bad_cfg_expr" "@cfg(bad_key == 123) fn main() -> i64 { return 0 }"
+check_reject "bad_when_expr" "when bad_key == 123 { fn main() -> i64 { return 0 } }"
 check_reject "missing_import_file" "import nonexistent.module.xyz\nfn main() -> i64 { return 0 }"
 
 # 3. Typechecker & semantic errors
@@ -79,10 +79,10 @@ check_reject "bad_generic_arity" "struct Pair[A, B] { a: A, b: B } fn main() -> 
 check_reject "deref_non_ptr" "fn main() -> i64 { let x: i64 = 5; return *x }"
 check_reject "call_non_fn" "fn main() -> i64 { let x: i64 = 5; return x(1) }"
 check_reject "baseline_rejects_avx2" "fn main() -> i64 { let v = f32x8.splat(1.0f32); return 0 }"
-check_reject "baseline_rejects_popcnt" "fn main() -> i64 { return popcnt(42 as u64) as i64 }"
+check_reject "baseline_rejects_popcnt" "fn main() -> i64 { return @popcnt(42u64) as i64 }"
 
 # 3b. Syscall hardware argument cap enforcement (>7 syscall args)
-check_reject "too_many_syscall_args" "fn main() -> i64 { return syscall(1, 2, 3, 4, 5, 6, 7, 8) }"
+check_reject "too_many_syscall_args" "fn main() -> i64 { return @syscall(1, 2, 3, 4, 5, 6, 7, 8) }"
 
 # 3c. Existing-contract enforcement: let immutability, *const T safety, missing import
 check_reject "let_mutate_scalar" "fn main() -> i64 { let x: i64 = 1; x = 2; return x }"

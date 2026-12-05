@@ -493,16 +493,15 @@ printf 'const SHARED = 4\nfn dm_b() -> i64 { return SHARED }\n' > "$TMP/dupmod/b
 cat > "$TMP/dup_ok.fsc" << 'EOF'
 import build.limits_fixes_tmp.dupmod.a
 import build.limits_fixes_tmp.dupmod.b
-@cfg(os == "linux")
-const PLAT = 1
-@cfg(os != "linux")
-const PLAT = 1
-@cfg(os == "linux")
-@packed
-struct PlatHdr { tag: u8 }
-@cfg(os != "linux")
-@packed
-struct PlatHdr { tag: u8 }
+when os == "linux" {
+    const PLAT = 1
+    @packed
+    struct PlatHdr { tag: u8 }
+} else {
+    const PLAT = 1
+    @packed
+    struct PlatHdr { tag: u8 }
+}
 struct Pair { a: i64, b: i64 }
 fn Pair() -> i64 { return 0 }
 fn main() -> i64 {
