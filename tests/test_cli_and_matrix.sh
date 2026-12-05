@@ -133,6 +133,75 @@ else
     record_fail "str_lit_const_ptr_positive" "compile or runtime failed"
 fi
 
+# Integer literal suffixes and single-pass is_lit adaptation (positive + negative)
+check_reject "lit_u8_overflow" 'fn main() -> i64 { var b: u8 = 300; return b as i64 }\n'
+check_reject "lit_u8_negative" 'fn main() -> i64 { var b: u8 = -1; return b as i64 }\n'
+check_reject "lit_i8_overflow" 'fn main() -> i64 { var s: i8 = 128; return s as i64 }\n'
+check_reject "lit_i8_underflow" 'fn main() -> i64 { var s: i8 = -129; return s as i64 }\n'
+check_reject "lit_i64_hi64" 'fn main() -> i64 { var x: i64 = 0xcbf29ce484222325; return x }\n'
+check_reject "lit_let_hi64" 'fn main() -> i64 { let x = 0xcbf29ce484222325; return x as i64 }\n'
+check_reject "lit_suf_i8_128" 'fn main() -> i64 { let x = 128i8; return x as i64 }\n'
+check_reject "lit_suf_u8_256" 'fn main() -> i64 { let x = 256u8; return x as i64 }\n'
+check_reject "lit_neg_unsigned_suf" 'fn main() -> i64 { let x = -1u8; return x as i64 }\n'
+check_reject "lit_bad_int_suffix" 'fn main() -> i64 { let x = 42u128; return x as i64 }\n'
+check_reject "lit_bad_flt_suffix" 'fn main() -> i64 { let x = 1.5u32; return x as i64 }\n'
+check_reject "lit_tilde_unsigned" 'fn main() -> i64 { var x: u64 = ~15; return x as i64 }\n'
+check_reject "lit_global_u8_ovf" 'var g: u8 = 300\nfn main() -> i64 { return g as i64 }\n'
+check_reject "lit_global_i64_hi64" 'var g: i64 = 0xcbf29ce484222325\nfn main() -> i64 { return g }\n'
+cat > "$WORK/lit_adapt.fsc" << 'EOF'
+const C_U64 = 1u64
+const C_I8 = -128i8
+const C_UNTYPED = 200
+struct S { a: u8, b: i8, c: f32, d: u64 }
+fn take_narrow(x: u8, y: i8, z: f32, w: u64) -> i64 {
+    if x != 255 { return 1 }
+    if y != -128 { return 2 }
+    if z != -1.5 { return 3 }
+    if w != 0xcbf29ce484222325 { return 4 }
+    return 0
+}
+fn ret_u8() -> u8 { return 250 }
+fn ret_f32() -> f32 { return 2.25 }
+fn main() -> i64 {
+    let a = 0xFFu8
+    let b = 0b1010_0101u8
+    let c = -128i8
+    let d = -32768i16
+    let e = -2147483648i32
+    let f = -9223372036854775808i64
+    let g = 0xcbf29ce484222325u64
+    let h = ~65535u64
+    if a != 255 || b != 165 || c != -128 || d != -32768 || e != -2147483648 { return 10 }
+    if f != -9223372036854775808 || g != 0xcbf29ce484222325 || (h & 65535) != 0 { return 11 }
+    if C_U64 != 1 || C_I8 != -128 { return 12 }
+    var u8v: u8 = C_UNTYPED
+    if u8v != 200 { return 13 }
+    var fv: f32 = 1.5
+    var nfv: f32 = -1.5
+    let fv2 = fv + 0.5
+    if fv2 != 2.0 || nfv != -1.5 || ret_f32() != 2.25 { return 14 }
+    var sh_u8: u8 = 10
+    let sh_res = 1 << sh_u8
+    if sh_res != 1024 { return 15 }
+    let sh_u64 = 1u64 << 63
+    let k_i64: i64 = 63
+    if (sh_u64 >> k_i64) != 1 { return 16 }
+    let s = S { a: 255, b: -128, c: -1.5, d: 0xcbf29ce484222325 }
+    if take_narrow(s.a, s.b, s.c, s.d) != 0 { return 17 }
+    if take_narrow(255, -128, -1.5, 0xcbf29ce484222325) != 0 { return 18 }
+    if ret_u8() != 250 { return 19 }
+    var ch: u8 = 'A'
+    if ch != 'A' { return 20 }
+    return 0
+}
+EOF
+if "$FICSHC" -O0 "$WORK/lit_adapt.fsc" -o "$WORK/lit_adapt_o0" >/dev/null 2>&1 && "$WORK/lit_adapt_o0" && \
+   "$FICSHC" -O2 "$WORK/lit_adapt.fsc" -o "$WORK/lit_adapt_o2" >/dev/null 2>&1 && "$WORK/lit_adapt_o2"; then
+    record_pass
+else
+    record_fail "lit_suffix_and_adapt_positive" "compile or runtime failed"
+fi
+
 # Positive syntax checks: trailing commas + balanced multi-line defer
 printf 'fn add_pair[T,](a: T, b: T,) -> T { return a + b }\nfn bump(p: *i64, d: i64,) { p[0] = p[0] + d }\nfn main() -> i64 {\n    var acc: i64 = 0\n    {\n        defer bump(\n            &acc,\n            add_pair[i64,](10, 32,),\n        )\n    }\n    if acc != 42 { return 1 }\n    return 0\n}\n' > "$WORK/punct_defer.fsc"
 if "$FICSHC" -I "$ROOT" "$WORK/punct_defer.fsc" -o "$WORK/punct_defer.bin" >/dev/null 2>&1 && "$WORK/punct_defer.bin"; then
