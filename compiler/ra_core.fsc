@@ -60,6 +60,8 @@ var g_ra_remat_val: *i64 = 0   // ConstI immediate (kind==1), or slot_idx -> fin
 var g_ra_force_spill: *i64 = 0 // 1 if evicted in prior RA refinement pass
 var g_ra_csave: *i64 = 0       // 1 if call-crossing vreg assigned to caller-saved reg (W3.5)
 var g_ra_cross_cost: *i64 = 0  // weighted cost of all calls crossed by vreg (W3.5)
+var g_ra_load_def_pos: *i64 = 0 // IR index of Load/LoadIdx defining vreg (-1 if none, x64 W3)
+var g_ra_fold_load: *i64 = 0    // 1 if single-use Load/LoadIdx is folded into unique same-BB consumer (x64 W3)
 var g_ra_vreg_cap: i64 = 0
 
 var g_lbl_ir_pos: *i64 = 0
@@ -166,6 +168,8 @@ fn backend_init() {
     g_ra_force_spill = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
     g_ra_csave       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
     g_ra_cross_cost  = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_load_def_pos = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_fold_load    = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
 
     g_lbl_ir_pos     = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
     g_lbl_code_off   = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
@@ -224,6 +228,8 @@ fn ra_ensure_vreg_cap(need: i64) {
     g_ra_remat_val   = mmap_grow_buf(g_ra_remat_val as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ra_csave       = mmap_grow_buf(g_ra_csave as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ra_cross_cost  = mmap_grow_buf(g_ra_cross_cost as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_load_def_pos = mmap_grow_buf(g_ra_load_def_pos as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_fold_load    = mmap_grow_buf(g_ra_fold_load as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ra_force_spill = mmap_grow_buf(g_ra_force_spill as *u8, old, sizeof(i64), need, &g_ra_vreg_cap) as *i64
 }
 
@@ -349,6 +355,75 @@ fn ra_pick_free_reg(pool: *i64, cnt: i64, busy_until: *i64, s: i64, avoid_r: i64
     return fb
 }
 
+// Strict whitelist of pure, non-trapping, non-writing, non-branching IR ops permitted strictly
+// between a folded single-use Load/LoadIdx and its unique same-BB consumer (x86-64 W3).
+fn ra_is_pure_between_load(op: i64) -> bool {
+    if op == IROp.Nop { return true }
+    if op >= IROp.ConstI && op <= IROp.LeaFn && op != IROp.SlotStore { return true }
+    if op == IROp.Load || op == IROp.LoadIdx { return true }
+    if op >= IROp.Add && op <= IROp.Ror && (op < IROp.SDiv || op > IROp.URem) { return true }
+    if op >= IROp.Eq && op <= IROp.FMax { return true }
+    if op >= IROp.VSplat && op <= IROp.Select { return true }
+    return false
+}
+
+// Attempt to fold single-use Load/LoadIdx defining `cand` into consumer at IR offset `u`.
+// need_kind: 1 = 64-bit int/ptr, 2 = u32, 3 = f64, 4 = f32, 5 = int cmp (64-bit or matching u32).
+fn ra_try_fold_load(start: i64, u: i64, cand: i64, need_kind: i64, other_v: i64) -> bool {
+    if cand < 0 { return false }
+    let p = g_ra_load_def_pos[cand]
+    if p < 0 || p >= u || (u - p) > 24 { return false }
+    if g_ra_def_cnt[cand] != 1 || g_ra_use_cnt[cand] != 1 || g_ra_is_param_hv[cand] != 0 { return false }
+    if g_ra_fold_load[cand] != 0 { return false }
+    let ld = &g_ir[start + p]
+    if ld.a < 0 { return false }
+    if ld.imm < -2147483648 || ld.imm > 2147483647 { return false }
+    var idx_v: i64 = -1
+    if ld.op == IROp.LoadIdx {
+        if ld.b < 0 { return false }
+        if ld.aux != 1 && ld.aux != 2 && ld.aux != 4 && ld.aux != 8 { return false }
+        idx_v = ld.b
+    } else if ld.op != IROp.Load {
+        return false
+    }
+    let ltid = ld.tid
+    if type_is_simd(ltid) || type_is_avx2(ltid) || type_is_aggregate(ltid) { return false }
+    if need_kind == 1 {
+        if type_is_xmm(ltid) || type_sizeof(ltid) != 8 { return false }
+    } else if need_kind == 2 {
+        if ltid != TID_U32 { return false }
+    } else if need_kind == 3 {
+        if ltid != TID_F64 { return false }
+    } else if need_kind == 4 {
+        if ltid != TID_F32 { return false }
+    } else if need_kind == 5 {
+        if !type_is_xmm(ltid) && type_sizeof(ltid) == 8 {
+            // 64-bit scalar int/ptr cmp
+        } else if ltid == TID_U32 && other_v >= 0 && g_ra_tid[other_v] == TID_U32 {
+            if g_ra_is_imm32[other_v] != 0 && (g_ra_cval[other_v] < 0 || g_ra_cval[other_v] > 2147483647) {
+                return false
+            }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    // Verify ZERO side effects, traps, control-flow, labels, memory writes, or base/idx redefs in (p, u)
+    var k = p + 1
+    while k < u {
+        let ik = &g_ir[start + k]
+        let kop = ik.op
+        if !ra_is_pure_between_load(kop) { return false }
+        if inst_has_vreg_dst(kop) && ik.dst >= 0 {
+            if ik.dst == ld.a || (idx_v >= 0 && ik.dst == idx_v) { return false }
+        }
+        k += 1
+    }
+    g_ra_fold_load[cand] = 1
+    return true
+}
+
 fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     let vc     = g_funcs[fi].vreg_count
     let lcnt   = g_funcs[fi].label_count
@@ -388,6 +463,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         g_ra_force_spill[v] = 0
         g_ra_csave[v] = 0
         g_ra_cross_cost[v] = 0
+        g_ra_load_def_pos[v] = -1
+        g_ra_fold_load[v] = 0
         v += 1
     }
     var l: i64 = 0
@@ -416,6 +493,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     }
 
     // Pass 0: Identify single-def foldable constants & fused Cmp+Branch/Select pairs
+    var has_cand_load: bool = false
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -423,6 +501,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         if op == IROp.Nop { i += 1; continue }
         if inst_has_vreg_dst(op) && inst.dst >= 0 {
             g_ra_def_cnt[inst.dst] += 1
+            if g_ra_def_cnt[inst.dst] == 1 { g_ra_tid[inst.dst] = inst.tid }
+            else if g_ra_tid[inst.dst] != inst.tid { g_ra_tid[inst.dst] = TID_I64 }
             if op == IROp.ConstI {
                 g_ra_remat_kind[inst.dst] = 1
                 g_ra_remat_val[inst.dst] = inst.imm
@@ -445,6 +525,9 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     g_ra_remat_kind[inst.dst] = 2
                     g_ra_remat_val[inst.dst] = inst.imm
                 }
+            } else if (op == IROp.Load || op == IROp.LoadIdx) && desc.is_arm64 == 0 {
+                g_ra_load_def_pos[inst.dst] = i
+                has_cand_load = true
             }
         }
         if inst.a >= 0 { g_ra_use_cnt[inst.a] += 1 }
@@ -504,7 +587,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 if desc.imm_fold_mode == 1 {
                     if op == IROp.Add || op == IROp.Sub || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
                         b_foldable = true
-                    } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) &&
+                    } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
                               g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
                         b_foldable = true
                     }
@@ -512,7 +595,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or ||
                        op == IROp.Xor || op == IROp.Mul || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
                         b_foldable = true
-                    } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) &&
+                    } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
                               g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
                         b_foldable = true
                     }
@@ -528,6 +611,73 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             g_ra_fold_imm[v] = 1
         }
         v += 1
+    }
+
+    // Pass 0b (x86-64 W3): Safe single-use Load/LoadIdx -> scalar ALU/Cmp/FP memory-operand folding
+    if desc.is_arm64 == 0 && g_opt_level >= 1 && has_cand_load {
+        var u: i64 = 0
+        while u < cnt {
+            let inst = &g_ir[start + u]
+            let op = inst.op
+            if op < IROp.Add || op > IROp.FMax || inst.a == inst.b {
+                u += 1
+                continue
+            }
+            if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
+                var nk: i64 = 0
+                if inst.tid == TID_U32 {
+                    nk = 2
+                } else if !type_is_xmm(inst.tid) && !type_is_aggregate(inst.tid) && type_sizeof(inst.tid) == 8 {
+                    nk = 1
+                }
+                if nk != 0 && !(inst.b >= 0 && g_ra_is_imm32[inst.b] != 0) {
+                    var folded: bool = false
+                    if !(op == IROp.Add && inst.a >= 0 && g_ra_is_imm32[inst.a] != 0) {
+                        folded = ra_try_fold_load(start, u, inst.b, nk, inst.a)
+                    }
+                    if !folded && op != IROp.Sub {
+                        ra_try_fold_load(start, u, inst.a, nk, inst.b)
+                    }
+                }
+            } else if op >= IROp.Eq && op <= IROp.UGe {
+                if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
+                    ra_try_fold_load(start, u, inst.a, 5, inst.b)
+                } else {
+                    if !ra_try_fold_load(start, u, inst.b, 5, inst.a) {
+                        ra_try_fold_load(start, u, inst.a, 5, inst.b)
+                    }
+                }
+            } else if (op >= IROp.FAdd && op <= IROp.FDiv) || op == IROp.FMin || op == IROp.FMax {
+                var nk: i64 = 0
+                if inst.tid == TID_F64 { nk = 3 }
+                else if inst.tid == TID_F32 { nk = 4 }
+                if nk != 0 {
+                    let folded = ra_try_fold_load(start, u, inst.b, nk, inst.a)
+                    // Strictly commutative FP ops ONLY (NEVER swap FSub/FDiv/FMin/FMax!)
+                    if !folded && (op == IROp.FAdd || op == IROp.FMul) {
+                        ra_try_fold_load(start, u, inst.a, nk, inst.b)
+                    }
+                }
+            } else if op >= IROp.FEq && op <= IROp.FGe {
+                var nk: i64 = 0
+                if inst.tid == TID_F64 { nk = 3 }
+                else if inst.tid == TID_F32 { nk = 4 }
+                if nk != 0 {
+                    if op == IROp.FLt || op == IROp.FLe {
+                        // ucomisd/ss swaps operands for FLt/FLe (lhs=b, rhs=a) -> only a can be memory operand
+                        ra_try_fold_load(start, u, inst.a, nk, inst.b)
+                    } else if op == IROp.FGt || op == IROp.FGe {
+                        ra_try_fold_load(start, u, inst.b, nk, inst.a)
+                    } else {
+                        // FEq / FNe are symmetric in (a, b) including NaN and +-0.0
+                        if !ra_try_fold_load(start, u, inst.b, nk, inst.a) {
+                            ra_try_fold_load(start, u, inst.a, nk, inst.b)
+                        }
+                    }
+                }
+            }
+            u += 1
+        }
     }
 
     // Pass 1: Record label positions, outgoing stack arg size, calls & basic live intervals
@@ -551,6 +701,10 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             continue
         }
         if op == IROp.ConstI && inst.dst >= 0 && g_ra_fold_imm[inst.dst] != 0 {
+            i += 1
+            continue
+        }
+        if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && g_ra_fold_load[inst.dst] != 0 {
             i += 1
             continue
         }
@@ -592,14 +746,20 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             pend_arg_cnt = 0
         }
         if !((op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Select) && inst.a >= 0 && g_ra_fused_cmp[inst.a] != 0) {
-            note_vreg_use(inst.a, i)
+            if inst.a >= 0 && g_ra_fold_load[inst.a] != 0 {
+                let lda = &g_ir[start + g_ra_load_def_pos[inst.a]]
+                note_vreg_use(lda.a, i)
+                if lda.op == IROp.LoadIdx { note_vreg_use(lda.b, i) }
+            } else {
+                note_vreg_use(inst.a, i)
+            }
         }
         var b_folded_here: bool = false
         if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
             if desc.imm_fold_mode == 1 {
                 if op == IROp.Add || op == IROp.Sub || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
                     b_folded_here = true
-                } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) &&
+                } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
                           g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
                     b_folded_here = true
                 }
@@ -607,16 +767,28 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or ||
                    op == IROp.Xor || op == IROp.Mul || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
                     b_folded_here = true
-                } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) &&
+                } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
                           g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
                     b_folded_here = true
                 }
             }
         }
         if !b_folded_here {
-            note_vreg_use(inst.b, i)
+            if inst.b >= 0 && g_ra_fold_load[inst.b] != 0 {
+                let ldb = &g_ir[start + g_ra_load_def_pos[inst.b]]
+                note_vreg_use(ldb.a, i)
+                if ldb.op == IROp.LoadIdx { note_vreg_use(ldb.b, i) }
+            } else {
+                note_vreg_use(inst.b, i)
+            }
         }
-        note_vreg_use(inst.sret, i)
+        if (op == IROp.Call || op == IROp.CallExtern) && inst.sret >= 0 && desc.is_arm64 == 0 &&
+           type_is_aggregate(inst.tid) && type_sizeof(inst.tid) <= 16 {
+            // W3 direct-reg <= 16B return: extend sret live range past call so RA marks it call-crossing
+            note_vreg_use(inst.sret, i + 1)
+        } else {
+            note_vreg_use(inst.sret, i)
+        }
         if inst_uses_aux_vreg(inst) {
             note_vreg_use(inst.aux, i)
         }
@@ -655,7 +827,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 }
                 g_ra_be_tgt[be_cnt] = target
                 g_ra_be_end[be_cnt] = i
-                g_lbl_is_loop[inst.imm] = 1
+                g_lbl_is_loop[inst.imm] = g_lbl_is_loop[inst.imm] | 1
                 be_cnt += 1
             }
         } else if inst.op == IROp.Switch {
@@ -664,6 +836,9 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             while sk < sw.span {
                 var slbl = sw.def_lbl
                 if sk >= 0 { slbl = g_sw_lbls[sw.entry_start + sk] }
+                if slbl >= 0 && slbl < lcnt {
+                    g_lbl_is_loop[slbl] = g_lbl_is_loop[slbl] | 2
+                }
                 let target = g_lbl_ir_pos[slbl]
                 if target >= 0 && target < i {
                     if be_cnt >= g_ra_be_cap {
@@ -674,7 +849,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     }
                     g_ra_be_tgt[be_cnt] = target
                     g_ra_be_end[be_cnt] = i
-                    g_lbl_is_loop[slbl] = 1
+                    g_lbl_is_loop[slbl] = g_lbl_is_loop[slbl] | 1
                     be_cnt += 1
                 }
                 sk += 1
@@ -706,6 +881,10 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         let inst = &g_ir[start + i]
         let op = inst.op
         if op == IROp.Nop { i += 1; continue }
+        if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && g_ra_fold_load[inst.dst] != 0 {
+            i += 1
+            continue
+        }
         var depth: i64 = 0
         var bi: i64 = 0
         while bi < be_cnt {
@@ -714,19 +893,36 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         }
         if depth > 4 { depth = 4 }
         let w: i64 = 1 << (depth * 3)
+        let fa = (inst.a >= 0 && g_ra_fold_load[inst.a] != 0)
+        let fb = (inst.b >= 0 && g_ra_fold_load[inst.b] != 0)
         if inst_has_vreg_dst(op) && inst.dst >= 0 {
             g_ra_weight[inst.dst] += w
             if g_ra_def_cnt[inst.dst] == 1 {
                 if op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub ||
                    op == IROp.Mul || op == IROp.And || op == IROp.Or || op == IROp.Xor ||
-                   op == IROp.Shl || op == IROp.Shr || op == IROp.Sar ||
+                   op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror ||
                    op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv ||
+                   op == IROp.FMin || op == IROp.FMax ||
                    op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul || op == IROp.VDiv || op == IROp.VInsert {
-                    if inst.a >= 0 { g_ra_pref_v[inst.dst] = inst.a }
-                    if (op == IROp.Sub || op == IROp.FSub || op == IROp.FDiv ||
-                        op == IROp.VSub || op == IROp.VDiv || op == IROp.VInsert) &&
-                       inst.b >= 0 && inst.b != inst.a {
-                        g_ra_avoid_v[inst.dst] = inst.b
+                    if fa {
+                        if inst.b >= 0 { g_ra_pref_v[inst.dst] = inst.b }
+                        if op >= IROp.Add && op <= IROp.Xor {
+                            let lda = &g_ir[start + g_ra_load_def_pos[inst.a]]
+                            if lda.a >= 0 && lda.a != inst.b { g_ra_avoid_v[inst.dst] = lda.a }
+                        }
+                    } else {
+                        if inst.a >= 0 { g_ra_pref_v[inst.dst] = inst.a }
+                        if fb {
+                            if op >= IROp.Add && op <= IROp.Xor {
+                                let ldb = &g_ir[start + g_ra_load_def_pos[inst.b]]
+                                if ldb.a >= 0 && ldb.a != inst.a { g_ra_avoid_v[inst.dst] = ldb.a }
+                            }
+                        } else if (op == IROp.Sub || op == IROp.FSub || op == IROp.FDiv ||
+                                   op == IROp.FMin || op == IROp.FMax ||
+                                   op == IROp.VSub || op == IROp.VDiv || op == IROp.VInsert) &&
+                                  inst.b >= 0 && inst.b != inst.a {
+                            g_ra_avoid_v[inst.dst] = inst.b
+                        }
                     }
                 } else if (op == IROp.VFma || op == IROp.Select) && inst.aux >= 0 {
                     g_ra_pref_v[inst.dst] = inst.aux
@@ -735,8 +931,20 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 }
             }
         }
-        if inst.a >= 0 { g_ra_weight[inst.a] += w }
-        if inst.b >= 0 { g_ra_weight[inst.b] += w }
+        if fa {
+            let lda = &g_ir[start + g_ra_load_def_pos[inst.a]]
+            g_ra_weight[lda.a] += w
+            if lda.op == IROp.LoadIdx { g_ra_weight[lda.b] += w }
+        } else if inst.a >= 0 {
+            g_ra_weight[inst.a] += w
+        }
+        if fb {
+            let ldb = &g_ir[start + g_ra_load_def_pos[inst.b]]
+            g_ra_weight[ldb.a] += w
+            if ldb.op == IROp.LoadIdx { g_ra_weight[ldb.b] += w }
+        } else if inst.b >= 0 {
+            g_ra_weight[inst.b] += w
+        }
         if inst.sret >= 0 { g_ra_weight[inst.sret] += w }
         if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_weight[inst.aux] += w }
         i += 1
@@ -847,9 +1055,9 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     var gpr_owner: [32]i64
     var xmm_busy_until: [32]i64
     var xmm_owner: [32]i64
-    var sp_off: [64]i64
-    var sp_sz:  [64]i64
-    var sp_end: [64]i64
+    var sp_off: [256]i64
+    var sp_sz:  [256]i64
+    var sp_end: [256]i64
     var sp_cnt: i64 = 0
     var r: i64 = 0
     while r < 32 {
@@ -934,7 +1142,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     let base_stat_coalesced = g_stat_coalesced
     var oi: i64 = 0
     var ra_pass: i64 = 0
-    while ra_pass < 3 {
+    while ra_pass < 4 {
         if ra_pass > 0 {
             local_bytes = base_local_bytes
             g_stat_coalesced = base_stat_coalesced
@@ -1110,7 +1318,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                                     local_bytes = align_up(local_bytes + ossz, osal)
                                     g_ra_spill[ov] = -local_bytes
                                 }
-                                if sp_cnt < 64 {
+                                if sp_cnt < 256 {
                                     sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = ossz; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
                                 }
                             }
@@ -1150,7 +1358,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                             local_bytes = align_up(local_bytes + ssz, sal)
                             g_ra_spill[v] = -local_bytes
                         }
-                        if sp_cnt < 64 {
+                        if sp_cnt < 256 {
                             sp_off[sp_cnt] = g_ra_spill[v]; sp_sz[sp_cnt] = ssz; sp_end[sp_cnt] = e; sp_cnt += 1
                         }
                     }
@@ -1199,28 +1407,29 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     chosen = ra_pick_free_reg(&desc.gpr_tmp[0], desc.gpr_tmp_cnt, &gpr_busy_until[0], s, avoid_gr)
                     if chosen >= 0 { g_ra_csave[v] = 1 }
                 }
-                // Loop-depth-weighted + Poletto-Sarkar eviction
+                // Density-weighted GPR eviction (weight / (span + 256): keeps loop-hot state in GPRs while preventing 1-use temps from evicting loop IVs)
                 if chosen < 0 && g_ra_is_param_hv[v] == 0 {
                     var best_hr: i64 = -1
                     var best_w: i64 = g_ra_weight[v]
+                    var best_sp: i64 = (e - s) + 256
                     var best_end: i64 = e
-                    var my_span: i64 = (e - s) + 1
+                    let my_w: i64 = g_ra_weight[v]
+                    let my_sp: i64 = (e - s) + 256
                     var k: i64 = 0
                     while k < desc.gpr_tmp_cnt {
                         let hr = desc.gpr_tmp[k]
                         let ov = gpr_owner[hr]
-                        if ov >= 0 && cross == 0 {
+                        if ov >= 0 && cross == 0 && hr != avoid_gr {
                             let ow = g_ra_weight[ov]
+                            let osp = (g_ra_end[ov] - g_ra_start[ov]) + 256
+                            let lhs = ow * best_sp
+                            let rhs = best_w * osp
                             if g_ra_is_param_hv[ov] == 0 {
-                                if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                                    best_w = ow
-                                    best_end = g_ra_end[ov]
-                                    best_hr = hr
+                                if lhs < rhs || (lhs == rhs && g_ra_end[ov] > best_end) {
+                                    best_w = ow; best_sp = osp; best_end = g_ra_end[ov]; best_hr = hr
                                 }
-                            } else if g_ra_weight[v] > ow * 2 && ow < best_w {
-                                best_w = ow
-                                best_end = g_ra_end[ov]
-                                best_hr = hr
+                            } else if ow * 2 * my_sp < my_w * osp && lhs < rhs {
+                                best_w = ow; best_sp = osp; best_end = g_ra_end[ov]; best_hr = hr
                             }
                         }
                         k += 1
@@ -1229,18 +1438,17 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     while k < desc.gpr_cs_cnt {
                         let hr = desc.gpr_cs[k]
                         let ov = gpr_owner[hr]
-                        if ov >= 0 {
+                        if ov >= 0 && hr != avoid_gr {
                             let ow = g_ra_weight[ov]
+                            let osp = (g_ra_end[ov] - g_ra_start[ov]) + 256
+                            let lhs = ow * best_sp
+                            let rhs = best_w * osp
                             if g_ra_is_param_hv[ov] == 0 {
-                                if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                                    best_w = ow
-                                    best_end = g_ra_end[ov]
-                                    best_hr = hr
+                                if lhs < rhs || (lhs == rhs && g_ra_end[ov] > best_end) {
+                                    best_w = ow; best_sp = osp; best_end = g_ra_end[ov]; best_hr = hr
                                 }
-                            } else if g_ra_weight[v] > ow * 2 && ow < best_w {
-                                best_w = ow
-                                best_end = g_ra_end[ov]
-                                best_hr = hr
+                            } else if ow * 2 * my_sp < my_w * osp && lhs < rhs {
+                                best_w = ow; best_sp = osp; best_end = g_ra_end[ov]; best_hr = hr
                             }
                         }
                         k += 1
@@ -1272,7 +1480,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                                     local_bytes = align_up(local_bytes + 8, 8)
                                     g_ra_spill[ov] = -local_bytes
                                 }
-                                if sp_cnt < 64 {
+                                if sp_cnt < 256 {
                                     sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
                                 }
                             }
@@ -1308,7 +1516,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                             local_bytes = align_up(local_bytes + 8, 8)
                             g_ra_spill[v] = -local_bytes
                         }
-                        if sp_cnt < 64 {
+                        if sp_cnt < 256 {
                             sp_off[sp_cnt] = g_ra_spill[v]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = e; sp_cnt += 1
                         }
                     }

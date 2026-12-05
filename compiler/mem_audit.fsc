@@ -107,6 +107,7 @@ var g_ma_prog_mt: i64 = 0           // 1 if module spawns threads or emits --sha
 
 // Growable interprocedural summary buffers (indexed by func idx)
 var g_ma_sum_ret_alloc: *i64 = 0    // 1 = inferred must-return alloc
+var g_ma_sum_ret_region: *i64 = 0   // 1 = inferred MUST-region return (ALL non-null return paths are region-owned)
 var g_ma_sum_ret_dom: *u64 = 0      // inferred return allocator domain hash
 var g_ma_sum_ret_zero: *i64 = 0     // 1 = inferred return allocation is zeroed/initialized
 var g_ma_sum_param_role: *i64 = 0   // AllocRole.Free / Consume / None (first param compat)
@@ -340,6 +341,7 @@ fn audit_init() {
     g_ma_slot_cap   = 256
 
     g_ma_sum_ret_alloc  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_region = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_ret_dom    = mmap_alloc_buf(g_ma_sum_cap, sizeof(u64)) as *u64
     g_ma_sum_ret_zero   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_param_role = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
@@ -529,6 +531,7 @@ fn ma_ensure_sum_cap(need: i64) {
     var nc8 = old * MA_MAX_PEFF_ARGS
     var nc4 = old * MA_MAX_FEFF
     g_ma_sum_ret_alloc  = mmap_grow_buf(g_ma_sum_ret_alloc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_region = mmap_grow_buf(g_ma_sum_ret_region as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_ret_dom    = mmap_grow_buf(g_ma_sum_ret_dom as *u8, old, sizeof(u64), need, &nc) as *u64
     g_ma_sum_ret_zero   = mmap_grow_buf(g_ma_sum_ret_zero as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_param_role = mmap_grow_buf(g_ma_sum_param_role as *u8, old, sizeof(i64), need, &nc) as *i64
@@ -1066,7 +1069,7 @@ fn ma_call_domain(inst: *IRInst, param_idx: i64) -> u64 {
     if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
         let f = &g_funcs[inst.imm]
         if f.alloc_domain != (0 as u64) { return f.alloc_domain }
-        if (f.alloc_flags & MF_REGION_ALLOC) != 0 { return fnv1a_cstr("region") }
+        if (f.alloc_flags & MF_REGION_ALLOC) != 0 || (param_idx < 0 && g_ma_sum_ret_region[inst.imm] != 0) { return fnv1a_cstr("region") }
         if str_eq_cstr(f.name_ptr, f.name_len, "heap_alloc") ||
            str_eq_cstr(f.name_ptr, f.name_len, "heap_alloc_zeroed") ||
            str_eq_cstr(f.name_ptr, f.name_len, "heap_free") ||
@@ -1260,7 +1263,7 @@ fn audit_eff_call_role(inst: *IRInst, out_arg: *i64, out_may: *i64) -> i64 {
         if (g_funcs[cfi].alloc_flags & MF_REGION_ALLOC) != 0 {
             return AllocRole.Alloc
         }
-        if g_ma_sum_ret_alloc[cfi] != 0 {
+        if g_ma_sum_ret_alloc[cfi] != 0 || g_ma_sum_ret_region[cfi] != 0 {
             return AllocRole.Alloc
         }
         if g_ma_sum_param_role[cfi] != AllocRole.None {
@@ -2163,6 +2166,147 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     return changed
 }
 
+// Strict MUST-region return analyzer for one function `fi`.
+// Returns 1 ONLY when ALL non-null return paths are proven MUST-region (never MAY-region).
+// When req_witness == 0: accepts callees with MF_REGION_ALLOC or g_ma_sum_ret_region[cfi] >= 1 (Step B greatest fixpoint).
+// When req_witness != 0: also requires at least one return path backed by a witnessed source (MF_REGION_ALLOC or g_ma_sum_ret_region[cfi] == 1).
+fn audit_check_ret_region_one(fi: i64, req_witness: i64) -> i64 {
+    if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_funcs[fi].alloc_role != AllocRole.None ||
+       (g_funcs[fi].alloc_flags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) != 0 {
+        return 0
+    }
+    if !type_is_ptr(g_funcs[fi].ret_tid) { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 0 { return 0 }
+    let vc     = g_funcs[fi].vreg_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    ma_ensure_vreg_cap(vc)
+    ma_ensure_slot_cap(scnt)
+
+    // Monotonic slot lattice in g_ma_cur_sst: 0=untouched, 2=null-only, 1=MUST-region(+null), -1=POISONED (sticky)
+    // Witness bit per slot in g_ma_cur_soff_st: 1 iff slot received a witnessed (non-tentative) region value
+    var s: i64 = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        if sl.is_param != 0 || sl.addr_taken != 0 {
+            g_ma_cur_sst[s] = -1
+        } else {
+            g_ma_cur_sst[s] = 0
+        }
+        g_ma_cur_soff_st[s] = 0
+        s += 1
+    }
+
+    var ret_reg_cnt: i64 = 0
+    var ret_wit_cnt: i64 = 0
+    var ret_non_reg_cnt: i64 = 0
+    var pass: i64 = 0
+    while pass < 4 {
+        var v: i64 = 0
+        while v < vc {
+            g_ma_vreg_st[v] = 0
+            g_ma_vreg_off_st[v] = 0
+            v += 1
+        }
+        var sst_chg: i64 = 0
+        ret_reg_cnt = 0
+        ret_wit_cnt = 0
+        ret_non_reg_cnt = 0
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.ConstI {
+                if inst.dst >= 0 {
+                    if inst.imm == 0 { g_ma_vreg_st[inst.dst] = 2 } else { g_ma_vreg_st[inst.dst] = 0 }
+                    g_ma_vreg_off_st[inst.dst] = 0
+                }
+            } else if op == IROp.Mov || op == IROp.Cast {
+                if inst.dst >= 0 && inst.a >= 0 {
+                    g_ma_vreg_st[inst.dst] = g_ma_vreg_st[inst.a]
+                    g_ma_vreg_off_st[inst.dst] = g_ma_vreg_off_st[inst.a]
+                }
+            } else if op == IROp.SlotLoad {
+                if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                    let st = g_ma_cur_sst[inst.imm]
+                    if st == 1 {
+                        g_ma_vreg_st[inst.dst] = 1
+                        g_ma_vreg_off_st[inst.dst] = g_ma_cur_soff_st[inst.imm]
+                    } else if st == 2 {
+                        g_ma_vreg_st[inst.dst] = 2
+                        g_ma_vreg_off_st[inst.dst] = 0
+                    } else {
+                        g_ma_vreg_st[inst.dst] = 0
+                        g_ma_vreg_off_st[inst.dst] = 0
+                    }
+                }
+            } else if op == IROp.SlotStore {
+                if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                    let cur = g_ma_cur_sst[inst.imm]
+                    let vs = g_ma_vreg_st[inst.a]
+                    let vw = g_ma_vreg_off_st[inst.a]
+                    var nxt = cur
+                    if cur == -1 {
+                        nxt = -1
+                    } else if vs == 0 {
+                        nxt = -1
+                    } else if vs == 1 {
+                        nxt = 1
+                    } else if vs == 2 {
+                        if cur == 0 { nxt = 2 }
+                    }
+                    if nxt != cur { g_ma_cur_sst[inst.imm] = nxt; sst_chg = 1 }
+                    if nxt == 1 && vw != 0 && g_ma_cur_soff_st[inst.imm] == 0 {
+                        g_ma_cur_soff_st[inst.imm] = 1
+                        sst_chg = 1
+                    }
+                }
+            } else if op == IROp.Call {
+                if inst.dst >= 0 && inst.imm >= 0 && inst.imm < g_func_cnt {
+                    let cfi = inst.imm
+                    if (g_funcs[cfi].alloc_flags & MF_REGION_ALLOC) != 0 {
+                        g_ma_vreg_st[inst.dst] = 1
+                        g_ma_vreg_off_st[inst.dst] = 1
+                    } else if g_ma_sum_ret_region[cfi] == 1 {
+                        g_ma_vreg_st[inst.dst] = 1
+                        g_ma_vreg_off_st[inst.dst] = 1
+                    } else if g_ma_sum_ret_region[cfi] == 2 {
+                        g_ma_vreg_st[inst.dst] = 1
+                        g_ma_vreg_off_st[inst.dst] = 0
+                    } else {
+                        g_ma_vreg_st[inst.dst] = 0
+                        g_ma_vreg_off_st[inst.dst] = 0
+                    }
+                }
+            } else if op == IROp.Ret {
+                if inst.a < 0 {
+                    ret_non_reg_cnt += 1
+                } else {
+                    let rs = g_ma_vreg_st[inst.a]
+                    if rs == 1 {
+                        ret_reg_cnt += 1
+                        if g_ma_vreg_off_st[inst.a] != 0 { ret_wit_cnt += 1 }
+                    } else if rs != 2 {
+                        ret_non_reg_cnt += 1
+                    }
+                }
+            } else if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                g_ma_vreg_st[inst.dst] = 0
+                g_ma_vreg_off_st[inst.dst] = 0
+            }
+            k += 1
+        }
+        if sst_chg == 0 { break }
+        pass += 1
+    }
+    if ret_non_reg_cnt != 0 || ret_reg_cnt <= 0 { return 0 }
+    if req_witness != 0 && ret_wit_cnt <= 0 { return 0 }
+    return 1
+}
+
 // Interprocedural Tarjan SCC bottom-up multi-effect & container-field summary solver (O(V + E))
 fn audit_infer_summaries() {
     let n = g_func_cnt
@@ -2171,6 +2315,7 @@ fn audit_infer_summaries() {
     var fi: i64 = 0
     while fi < n {
         g_ma_sum_ret_alloc[fi] = 0
+        g_ma_sum_ret_region[fi] = 0
         g_ma_sum_ret_dom[fi]   = 0 as u64
         g_ma_sum_ret_zero[fi]  = 0
         g_ma_sum_param_role[fi] = AllocRole.None
@@ -2204,6 +2349,19 @@ fn audit_infer_summaries() {
     }
     g_ma_topo_cnt = 0
     g_ma_prog_has_spawn = 0
+    var prog_has_region_alloc: i64 = 0
+    fi = 0
+    while fi < n {
+        if (g_funcs[fi].alloc_flags & MF_REGION_ALLOC) != 0 { prog_has_region_alloc = 1; break }
+        fi += 1
+    }
+    if prog_has_region_alloc == 0 {
+        var efi: i64 = 0
+        while efi < g_ext_fn_cnt {
+            if (g_ext_fns[efi].alloc_flags & MF_REGION_ALLOC) != 0 { prog_has_region_alloc = 1; break }
+            efi += 1
+        }
+    }
 
     // 1. Build direct call-graph CSR adjacency list + pre-scan LeaFn (addr_taken) & thread spawns
     let cg_head = mmap_alloc_buf(n + 1, sizeof(i64)) as *i64
@@ -2338,6 +2496,72 @@ fn audit_infer_summaries() {
                         }
                         if chg == 0 { break }
                         it += 1
+                    }
+                    // Strict MUST-region return SCC greatest fixpoint + base-case witness reachability
+                    // Skip completely when the program has zero MF_REGION_ALLOC functions/externs
+                    var r_any: i64 = 0
+                    var rsi: i64 = 0
+                    if prog_has_region_alloc != 0 {
+                        while rsi < sc_cnt {
+                            let wn = scc_nodes[rsi]
+                            if g_funcs[wn].defined != 0 && g_funcs[wn].is_runtime_fn == 0 &&
+                               g_funcs[wn].alloc_role == AllocRole.None &&
+                               (g_funcs[wn].alloc_flags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) == 0 &&
+                               type_is_ptr(g_funcs[wn].ret_tid) {
+                                g_ma_sum_ret_region[wn] = 2
+                                r_any = 1
+                            }
+                            rsi += 1
+                        }
+                    }
+                    if r_any != 0 {
+                        // Step B: monotonic downward elimination (greatest fixpoint)
+                        var r_it: i64 = 0
+                        while r_it <= sc_cnt {
+                            var r_chg: i64 = 0
+                            rsi = 0
+                            while rsi < sc_cnt {
+                                let wn = scc_nodes[rsi]
+                                if g_ma_sum_ret_region[wn] == 2 {
+                                    if audit_check_ret_region_one(wn, 0) == 0 {
+                                        g_ma_sum_ret_region[wn] = 0
+                                        r_chg = 1
+                                    }
+                                }
+                                rsi += 1
+                            }
+                            if r_chg == 0 { break }
+                            r_it += 1
+                        }
+                        // Step C: upward witness reachability (least fixpoint from non-tentative region sources)
+                        r_it = 0
+                        while r_it <= sc_cnt {
+                            var r_chg: i64 = 0
+                            rsi = 0
+                            while rsi < sc_cnt {
+                                let wn = scc_nodes[rsi]
+                                if g_ma_sum_ret_region[wn] == 2 {
+                                    if audit_check_ret_region_one(wn, 1) != 0 {
+                                        g_ma_sum_ret_region[wn] = 1
+                                        r_chg = 1
+                                    }
+                                }
+                                rsi += 1
+                            }
+                            if r_chg == 0 { break }
+                            r_it += 1
+                        }
+                        // Step D: drop any unwitnessed (infinite-cycle) tentative nodes and enforce region domain
+                        rsi = 0
+                        while rsi < sc_cnt {
+                            let wn = scc_nodes[rsi]
+                            if g_ma_sum_ret_region[wn] == 2 {
+                                g_ma_sum_ret_region[wn] = 0
+                            } else if g_ma_sum_ret_region[wn] == 1 {
+                                g_ma_sum_ret_dom[wn] = fnv1a_cstr("region")
+                            }
+                            rsi += 1
+                        }
                     }
                     cur_scc += 1
                 }
@@ -4330,12 +4554,16 @@ fn audit_fn(fi: i64) {
                     g_ma_inst_aid[i] = aid_cnt
                     g_ma_aid_alloc_line[aid_cnt] = inst.line
                     g_ma_aid_free_line[aid_cnt] = 0
+                    let is_sum_reg = (op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_ma_sum_ret_region[inst.imm] != 0)
                     if (cfl & MF_REGION_INIT) != 0 {
                         g_ma_aid_domain[aid_cnt] = fnv1a_cstr("region_handle")
                         g_ma_aid_region[aid_cnt] = -2
                     } else if has_feff_alloc && role == AllocRole.None {
                         g_ma_aid_domain[aid_cnt] = feff_dom
                         g_ma_aid_region[aid_cnt] = -1
+                    } else if is_sum_reg && (cfl & MF_REGION_ALLOC) == 0 {
+                        g_ma_aid_domain[aid_cnt] = fnv1a_cstr("region")
+                        g_ma_aid_region[aid_cnt] = 999999
                     } else {
                         g_ma_aid_domain[aid_cnt] = ma_call_domain(inst, -1)
                         g_ma_aid_region[aid_cnt] = -1
@@ -4356,7 +4584,7 @@ fn audit_fn(fi: i64) {
                     }
                     g_ma_aid_uninit_rd[aid_cnt] = 0
                     g_ma_aid_full_init[aid_cnt] = 0
-                    if role == AllocRole.Alloc && (cfl & MF_REGION_ALLOC) == 0 && !has_feff_alloc {
+                    if role == AllocRole.Alloc && (cfl & MF_REGION_ALLOC) == 0 && !is_sum_reg && !has_feff_alloc {
                         g_ma_aid_alloc_ir[aid_cnt] = i
                     } else {
                         g_ma_aid_alloc_ir[aid_cnt] = -1
@@ -5843,7 +6071,7 @@ fn audit_fn(fi: i64) {
                                     role = g_funcs[cfi].alloc_role
                                     role_arg = g_funcs[cfi].alloc_arg
                                     role_may = 0
-                                } else if g_ma_sum_ret_alloc[cfi] != 0 {
+                                } else if g_ma_sum_ret_alloc[cfi] != 0 || g_ma_sum_ret_region[cfi] != 0 {
                                     role = AllocRole.Alloc
                                 } else if g_ma_sum_param_role[cfi] != AllocRole.None {
                                     role = g_ma_sum_param_role[cfi]
@@ -5956,11 +6184,11 @@ fn audit_fn(fi: i64) {
                             } else {
                                 g_ma_cur_st[rh_aid] = MA_OTHER
                             }
-                        } else if (cfl & (MF_REGION_RESET | MF_REGION_DESTROY)) != 0 && reg_key >= 0 {
-                            // Invalidate all allocations owned by this region
+                        } else if (cfl & (MF_REGION_RESET | MF_REGION_DESTROY)) != 0 {
+                            // Invalidate all allocations owned by this region (and drop liveness on unknown-owner region aids)
                             var ra2: i64 = 0
                             while ra2 < aid_cnt {
-                                if g_ma_aid_region[ra2] == reg_key {
+                                if reg_key >= 0 && g_ma_aid_region[ra2] == reg_key {
                                     g_ma_cur_st[ra2] = MA_FREED
                                     if g_ma_aid_free_line[ra2] == 0 { g_ma_aid_free_line[ra2] = inst.line }
                                     var ss2: i64 = 0
@@ -5971,6 +6199,18 @@ fn audit_fn(fi: i64) {
                                     var hi2: i64 = 0
                                     while hi2 < hf_cnt {
                                         if g_ma_cur_hf_aid[hi2] == ra2 { g_ma_cur_hf_st[hi2] = MA_FREED }
+                                        hi2 += 1
+                                    }
+                                } else if g_ma_aid_region[ra2] == 999999 {
+                                    g_ma_cur_st[ra2] = MA_OTHER
+                                    var ss2: i64 = 0
+                                    while ss2 < scnt {
+                                        if g_ma_cur_said[ss2] == ra2 { g_ma_cur_sst[ss2] = MA_OTHER }
+                                        ss2 += 1
+                                    }
+                                    var hi2: i64 = 0
+                                    while hi2 < hf_cnt {
+                                        if g_ma_cur_hf_aid[hi2] == ra2 { g_ma_cur_hf_st[hi2] = MA_OTHER }
                                         hi2 += 1
                                     }
                                 }
@@ -6400,11 +6640,18 @@ fn audit_fn(fi: i64) {
                             if (cfl & MF_REGION_ALLOC) != 0 && reg_key >= 0 {
                                 g_ma_aid_region[new_aid] = reg_key
                                 g_ma_aid_domain[new_aid] = fnv1a_cstr("region")
+                            } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_ma_sum_ret_region[inst.imm] != 0 {
+                                g_ma_aid_region[new_aid] = 999999
+                                g_ma_aid_domain[new_aid] = fnv1a_cstr("region")
                             }
                             if op == IROp.CallInd && ind_cfi >= 0 {
                                 let idom = g_funcs[ind_cfi].alloc_domain
                                 if idom != (0 as u64) { g_ma_aid_domain[new_aid] = idom }
                                 else if g_ma_sum_ret_dom[ind_cfi] != (0 as u64) { g_ma_aid_domain[new_aid] = g_ma_sum_ret_dom[ind_cfi] }
+                                if g_ma_sum_ret_region[ind_cfi] != 0 {
+                                    g_ma_aid_region[new_aid] = 999999
+                                    g_ma_aid_domain[new_aid] = fnv1a_cstr("region")
+                                }
                             }
                             if alloc_sz_kn != 0 {
                                 g_ma_aid_size_kn[new_aid] = 1
@@ -6420,7 +6667,7 @@ fn audit_fn(fi: i64) {
                                 }
                             }
                             // Catch loop overwrite leak when same @alloc site is still live from a previous iteration
-                            if phase == 1 && role == AllocRole.Alloc && (cfl & MF_REGION_ALLOC) == 0 && g_ma_aid_escaped[new_aid] != 2 {
+                            if phase == 1 && role == AllocRole.Alloc && (cfl & MF_REGION_ALLOC) == 0 && g_ma_aid_region[new_aid] < 0 && g_ma_aid_escaped[new_aid] != 2 {
                                 let prev_st = g_ma_cur_st[new_aid]
                                 if prev_st == MA_ALIVE {
                                     audit_diag(fi, MA_CAT_LEAK, true, inst.line, "definite memory leak overwriting live allocation in loop", g_ma_aid_alloc_line[new_aid])
