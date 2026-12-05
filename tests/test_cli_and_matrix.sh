@@ -121,6 +121,18 @@ else
     record_fail "narrow_int_slotstore_mem2reg_parity" "-O0 vs -O2 mismatch"
 fi
 
+# String literals are *const u8: writes and implicit drops of const must be rejected
+check_reject "str_lit_index_write" 'fn main() -> i64 { "hi"[0] = 65 as u8; return 0 }\n'
+check_reject "str_lit_deref_write" 'fn main() -> i64 { *"hi" = 65 as u8; return 0 }\n'
+check_reject "str_lit_to_mut_param" 'fn f(p: *u8) -> u8 { return p[0] }\nfn main() -> i64 { return f("hi") as i64 }\n'
+check_reject "str_lit_to_mut_var" 'fn main() -> i64 { var p: *u8 = "hi"; return p[0] as i64 }\n'
+printf 'fn first_byte(p: *const u8) -> u8 { return p[0] }\nfn main() -> i64 {\n    var buf: [4]u8\n    buf[0] = 66 as u8\n    if first_byte("A") != (65 as u8) { return 1 }\n    if first_byte(&buf[0]) != (66 as u8) { return 2 }\n    return 0\n}\n' > "$WORK/cstr_lit.fsc"
+if "$FICSHC" -I "$ROOT" "$WORK/cstr_lit.fsc" -o "$WORK/cstr_lit.bin" >/dev/null 2>&1 && "$WORK/cstr_lit.bin"; then
+    record_pass
+else
+    record_fail "str_lit_const_ptr_positive" "compile or runtime failed"
+fi
+
 # Positive syntax checks: trailing commas + balanced multi-line defer
 printf 'fn add_pair[T,](a: T, b: T,) -> T { return a + b }\nfn bump(p: *i64, d: i64,) { p[0] = p[0] + d }\nfn main() -> i64 {\n    var acc: i64 = 0\n    {\n        defer bump(\n            &acc,\n            add_pair[i64,](10, 32,),\n        )\n    }\n    if acc != 42 { return 1 }\n    return 0\n}\n' > "$WORK/punct_defer.fsc"
 if "$FICSHC" -I "$ROOT" "$WORK/punct_defer.fsc" -o "$WORK/punct_defer.bin" >/dev/null 2>&1 && "$WORK/punct_defer.bin"; then
