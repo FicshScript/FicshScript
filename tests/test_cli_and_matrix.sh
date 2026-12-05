@@ -93,12 +93,16 @@ check_reject "match_braceless_arm" 'fn main() -> i64 { var y: i64 = 0; match 1 {
 check_reject "unknown_attr" '@paked struct P { x: i64 }\nfn main() -> i64 { return 0 }\n'
 check_reject "unknown_allow_cat" '@allow(mem_leek) fn main() -> i64 { return 0 }\n'
 check_reject "unknown_abi" '@abi("cdecl") fn main() -> i64 { return 0 }\n'
-check_reject "unknown_res_fail" '@resource_acquire(kind="fd", fail="bad") extern "libc.so.6" fn open_x(p: *const u8) -> i32\nfn main() -> i64 { return 0 }\n'
-check_reject "unknown_alloc_key" '@alloc(bad=1+2) extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { return 0 }\n'
+check_reject "unknown_res_fail" 'extern "libc.so.6" fn open_x(p: *const u8) -> @acquire_res("fd", fail="bad") i32\nfn main() -> i64 { return 0 }\n'
+check_reject "unknown_alloc_param" 'extern "libc.so.6" fn malloc(n: i64) -> @alloc("heap", nope) *u8\nfn main() -> i64 { return 0 }\n'
+check_reject "unknown_writes_param" 'extern "libc.so.6" fn fill(@writes(missing) p: *u8, n: i64)\nfn main() -> i64 { return 0 }\n'
+check_reject "conflict_free_and_realloc" 'extern "libc.so.6" fn r(@free p: *u8, n: i64) -> @realloc(p, n) *u8\nfn main() -> i64 { return 0 }\n'
+check_reject "old_header_alloc_rejected" '@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { return 0 }\n'
 check_reject "misplaced_packed_on_fn" '@packed fn main() -> i64 { return 0 }\n'
 check_reject "misplaced_inline_on_struct" '@inline(always) struct P { x: i64 }\nfn main() -> i64 { return 0 }\n'
-check_reject "bad_fnptr_effect_attr" 'fn main() -> i64 { var f: @bogus(0) fn(*u8); return 0 }\n'
-check_reject "bad_fnptr_effect_extra_tok" 'fn main() -> i64 { var f: @free(0 1) fn(*u8); return 0 }\n'
+check_reject "bad_fnptr_effect_attr" 'fn main() -> i64 { var f: fn(@bogus *u8); return 0 }\n'
+check_reject "bad_fnptr_param_named_contract" 'fn main() -> i64 { var f: fn(@writes(len) *u8, i64); return 0 }\n'
+check_reject "bad_fnptr_prefix_effect" 'fn main() -> i64 { var f: @free(0) fn(*u8); return 0 }\n'
 check_reject "global_ptr_eq_zero" 'var g: *u8 = 0\nfn main() -> i64 { return 0 }\n'
 check_reject "global_ptr_eq_int" 'var g: *u8 = 42\nfn main() -> i64 { return 0 }\n'
 check_reject "global_arr_eq_zero" 'var g: [4]u8 = 0\nfn main() -> i64 { return 0 }\n'
@@ -222,13 +226,19 @@ else
     record_fail "punct_trailing_comma_and_multiline_defer" "compile or runtime failed"
 fi
 check_reject "bad_inline_asm" 'fn main() -> i64 { asm { "not_an_insn" }; return 0 }\n'
-check_reject "fnptr_effect_mismatch" '@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8\nfn main() -> i64 { let fp: fn(i64) -> *u8 = malloc; return 0 }\n'
+check_reject "fnptr_effect_mismatch" 'extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8\nfn main() -> i64 { let fp: fn(i64) -> *u8 = malloc; return 0 }\n'
+printf 'import std.mem\nfn main() -> i64 {\n    let a: fn(i64) -> @alloc *u8 = heap_alloc\n    let d: fn(@free *u8) = heap_free\n    let p = a(32)\n    p[0] = 7\n    d(p)\n    return 0\n}\n' > "$WORK/fnptr_inline_eff.fsc"
+if "$FICSHC" -I "$ROOT" --mem-warnings-as-errors "$WORK/fnptr_inline_eff.fsc" -o "$WORK/fnptr_inline_eff.bin" >/dev/null 2>&1 && "$WORK/fnptr_inline_eff.bin"; then
+    record_pass
+else
+    record_fail "fnptr_inline_effect_positive" "compile or runtime failed"
+fi
 
 # =========================================================================
 # 2. All 18 -Wno-mem-* flags + -Wno-mem-all + @allow(...)
 # =========================================================================
-LEAK_HDR='@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
-@free(0) extern "libc.so.6" fn free(p: *u8)
+LEAK_HDR='extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8
+extern "libc.so.6" fn free(@free p: *u8)
 '
 check_wno() {
     local cat="$1" code="$2"

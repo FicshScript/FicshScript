@@ -142,8 +142,8 @@ run_check_json 0 "$TMP/no_main.fsc" -o "$TMP/should_not_exist"
 
 # 6. Use after free -> mem_uaf with file and relatedLine.
 cat > "$TMP/uaf.fsc" << 'EOF'
-@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
-@free(0) extern "libc.so.6" fn free(p: *u8)
+extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8
+extern "libc.so.6" fn free(@free p: *u8)
 fn bad() -> i64 {
     let p = malloc(32)
     free(p)
@@ -165,8 +165,8 @@ assert d.get("relatedLine") == 5, d
 
 # 6b. Branch-ambiguous memory warning -> severity warning, exit 0.
 cat > "$TMP/mem_warn.fsc" << 'EOF'
-@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
-@free(0) extern "libc.so.6" fn free(p: *u8)
+extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8
+extern "libc.so.6" fn free(@free p: *u8)
 fn maybe_leak(cond: bool) -> i64 {
     let p = malloc(32)
     if cond { free(p) }
@@ -209,8 +209,8 @@ PY
 
 # 7b. Memory audit error inside a module found through -I -> file is openable from cwd.
 cat > "$TMP/inc/uaf_mod.fsc" << 'EOF'
-@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
-@free(0) extern "libc.so.6" fn free(p: *u8)
+extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8
+extern "libc.so.6" fn free(@free p: *u8)
 fn bad_mod() -> i64 {
     let p = malloc(16)
     free(p)

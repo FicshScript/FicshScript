@@ -15,9 +15,9 @@ mkdir -p "$TMP"
 PASS=0
 FAIL=0
 
-HDR='@alloc extern "libc.so.6" fn malloc(n: i64) -> *u8
-@free(0) extern "libc.so.6" fn free(p: *u8)
-@realloc(0) extern "libc.so.6" fn realloc(p: *u8, n: i64) -> *u8
+HDR='extern "libc.so.6" fn malloc(n: i64) -> @alloc *u8
+extern "libc.so.6" fn free(@free p: *u8)
+extern "libc.so.6" fn realloc(p: *u8, n: i64) -> @realloc(p, n) *u8
 '
 
 expect_ok() {

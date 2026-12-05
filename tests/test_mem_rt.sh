@@ -278,9 +278,8 @@ fn main() -> i64 {
 # @alloc wrapper returning an inner heap_alloc pointer must preserve r.sz when arg 0 is non-int
 expect_pass "strict_alloc_wrapper_preserves_size" "--memory=strict" '
 import std.mem
-@alloc
 @inline(never)
-fn read_wrapper(tag: *const u8, out_len: *i64) -> *u8 {
+fn read_wrapper(tag: *const u8, out_len: *i64) -> @alloc *u8 {
     let sz: i64 = 4096
     let buf = heap_alloc(sz)
     buf[0] = tag[0]
@@ -303,9 +302,8 @@ fn main() -> i64 {
 
 expect_trap "strict_alloc_wrapper_catches_oob" "--memory=strict --no-mem-audit" "overflow" '
 import std.mem
-@alloc
 @inline(never)
-fn read_wrapper(tag: *const u8) -> *u8 {
+fn read_wrapper(tag: *const u8) -> @alloc *u8 {
     let buf = heap_alloc(128)
     buf[0] = tag[0]
     return buf
@@ -319,9 +317,8 @@ fn main() -> i64 {
 
 expect_trap "fast_alloc_wrapper_leak_preserves_size" "--memory=fast --no-mem-audit" "leaked 4096 bytes" '
 import std.mem
-@alloc
 @inline(never)
-fn read_wrapper(tag: *const u8) -> *u8 {
+fn read_wrapper(tag: *const u8) -> @alloc *u8 {
     let buf = heap_alloc(4096)
     buf[0] = tag[0]
     return buf
@@ -338,9 +335,8 @@ fn main() -> i64 {
 expect_pass "strict_mmap_boundary_32753_32768" "--memory=strict" '
 import std.mem
 import std.os
-@alloc
 @inline(never)
-fn wrap_32k(tag: *const u8) -> *u8 {
+fn wrap_32k(tag: *const u8) -> @alloc *u8 {
     let buf = heap_alloc(32768)
     buf[0] = tag[0]
     buf[32767] = 5 as u8

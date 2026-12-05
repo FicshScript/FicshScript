@@ -99,9 +99,9 @@ check_reject "rodata_const_write" "const ARR: [2]i64 = [1, 2]\nfn main() -> i64 
 check_reject "missing_import_module" "import no.such.module\nfn main() -> i64 { return 0 }"
 
 # 4. Static memory auditor definite errors
-check_reject "audit_definite_leak" "@alloc extern \"libc.so.6\" fn malloc(n: i64) -> *u8\nfn main() -> i64 { let p = malloc(32); return 0 }"
-check_reject "audit_double_free" "@alloc extern \"libc.so.6\" fn malloc(n: i64) -> *u8\n@free(0) extern \"libc.so.6\" fn free(p: *u8)\nfn main() -> i64 { let p = malloc(32); free(p); free(p); return 0 }"
-check_reject "audit_uaf" "@alloc extern \"libc.so.6\" fn malloc(n: i64) -> *u8\n@free(0) extern \"libc.so.6\" fn free(p: *u8)\nfn main() -> i64 { let p = malloc(32); free(p); p[0] = 1 as u8; return 0 }"
+check_reject "audit_definite_leak" "extern \"libc.so.6\" fn malloc(n: i64) -> @alloc *u8\nfn main() -> i64 { let p = malloc(32); return 0 }"
+check_reject "audit_double_free" "extern \"libc.so.6\" fn malloc(n: i64) -> @alloc *u8\nextern \"libc.so.6\" fn free(@free p: *u8)\nfn main() -> i64 { let p = malloc(32); free(p); free(p); return 0 }"
+check_reject "audit_uaf" "extern \"libc.so.6\" fn malloc(n: i64) -> @alloc *u8\nextern \"libc.so.6\" fn free(@free p: *u8)\nfn main() -> i64 { let p = malloc(32); free(p); p[0] = 1 as u8; return 0 }"
 check_reject "audit_stack_escape" "fn bad() -> *i64 { var x: i64 = 7; return &x } fn main() -> i64 { return 0 }"
 
 # 5. CLI flag validation
