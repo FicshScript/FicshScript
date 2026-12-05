@@ -118,7 +118,9 @@ Attach directly above a top-level declaration:
 | `@realloc(i)` | `fn`, `extern fn` | Marks param `i` reallocated + return newly allocated (captures `arg[1]` size) |
 | `@lock_acquire(kind="mutex", arg=0)`, `@lock_release(kind="mutex", arg=0)` | `fn`, `extern fn` | Function locks / unlocks for its caller; required on lock wrappers |
 
-(`@no_bounds_check` is parsed as a no-op; unknown `@foo` attributes are silently skipped.)
+| `@no_bounds_check` | `fn`, generic `fn` | Disables runtime slice/array bounds-check codegen in the function body |
+
+(Keep `@no_bounds_check` separate from `@allow(...)`: `@no_bounds_check` changes runtime codegen, while `@allow(...)` only suppresses static memory-auditor diagnostics.)
 
 ### `@cfg(...)` and `comptime if`
 Boolean operators: `||`, `&&`, `!`, `(...)`, `key == "val"`, `key != "val"`. Untaken `comptime if` branches are not type-checked.
