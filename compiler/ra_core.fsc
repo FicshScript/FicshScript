@@ -54,6 +54,9 @@ var g_ra_fused_cmp: *i64 = 0   // 1 if Cmp is fused with following BrZ/BrNZ/Sele
 var g_ra_order: *i64 = 0       // live vregs sorted by g_ra_start ascending (true linear scan)
 var g_ra_weight: *i64 = 0      // loop-depth-weighted spill priority per vreg
 var g_ra_pref_v: *i64 = 0      // preferred coalescing source vreg (or -1)
+var g_ra_remat_kind: *i64 = 0  // 0 = none, 1 = single-def ConstI, 2 = single-def LeaLocal
+var g_ra_remat_val: *i64 = 0   // ConstI immediate (kind==1), or slot_idx -> finalized stack_off (kind==2)
+var g_ra_force_spill: *i64 = 0 // 1 if evicted in prior RA refinement pass
 var g_ra_vreg_cap: i64 = 0
 
 var g_lbl_ir_pos: *i64 = 0
@@ -148,6 +151,9 @@ fn backend_init() {
     g_ra_order       = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
     g_ra_weight      = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
     g_ra_pref_v      = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_remat_kind  = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_remat_val   = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
+    g_ra_force_spill = mmap_alloc_buf(g_ra_vreg_cap, sizeof(i64)) as *i64
 
     g_lbl_ir_pos     = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
     g_lbl_code_off   = mmap_alloc_buf(g_ra_lbl_cap, sizeof(i64)) as *i64
@@ -197,7 +203,10 @@ fn ra_ensure_vreg_cap(need: i64) {
     g_ra_fused_cmp   = mmap_grow_buf(g_ra_fused_cmp as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ra_order       = mmap_grow_buf(g_ra_order as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ra_weight      = mmap_grow_buf(g_ra_weight as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ra_pref_v      = mmap_grow_buf(g_ra_pref_v as *u8, old, sizeof(i64), need, &g_ra_vreg_cap) as *i64
+    g_ra_pref_v      = mmap_grow_buf(g_ra_pref_v as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_remat_kind  = mmap_grow_buf(g_ra_remat_kind as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_remat_val   = mmap_grow_buf(g_ra_remat_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ra_force_spill = mmap_grow_buf(g_ra_force_spill as *u8, old, sizeof(i64), need, &g_ra_vreg_cap) as *i64
 }
 
 fn ra_ensure_lbl_cap(need: i64) {
@@ -341,6 +350,9 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         g_ra_fused_cmp[v] = 0
         g_ra_weight[v] = 0
         g_ra_pref_v[v] = -1
+        g_ra_remat_kind[v] = 0
+        g_ra_remat_val[v] = 0
+        g_ra_force_spill[v] = 0
         v += 1
     }
     var l: i64 = 0
@@ -377,6 +389,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         if inst_has_vreg_dst(op) && inst.dst >= 0 {
             g_ra_def_cnt[inst.dst] += 1
             if op == IROp.ConstI {
+                g_ra_remat_kind[inst.dst] = 1
+                g_ra_remat_val[inst.dst] = inst.imm
                 if desc.imm_fold_mode == 1 {
                     if inst.imm >= 0 && inst.imm <= 4095 {
                         g_ra_is_imm32[inst.dst] = 1
@@ -388,6 +402,11 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                         g_ra_cval[inst.dst] = inst.imm
                     }
                 }
+            } else if op == IROp.LeaLocal {
+                if g_all_slots[sstart + inst.imm].home_vreg < 0 {
+                    g_ra_remat_kind[inst.dst] = 2
+                    g_ra_remat_val[inst.dst] = inst.imm
+                }
             }
         }
         if inst.a >= 0 { g_ra_use_cnt[inst.a] += 1 }
@@ -398,7 +417,24 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     }
     v = 0
     while v < vc {
-        if g_ra_def_cnt[v] != 1 { g_ra_is_imm32[v] = 0 }
+        if g_ra_def_cnt[v] != 1 {
+            g_ra_is_imm32[v] = 0
+            g_ra_remat_kind[v] = 0
+        } else if g_ra_remat_kind[v] != 0 {
+            if g_ra_is_param_hv[v] != 0 || g_ra_is_xmm[v] != 0 {
+                g_ra_remat_kind[v] = 0
+            } else if g_ra_remat_kind[v] == 1 {
+                if desc.is_arm64 != 0 {
+                    if g_ra_remat_val[v] < -65536 || g_ra_remat_val[v] > 65535 {
+                        g_ra_remat_kind[v] = 0
+                    }
+                } else {
+                    if (g_ra_remat_val[v] < -2147483648 || g_ra_remat_val[v] > 2147483647) && g_ra_use_cnt[v] > 2 {
+                        g_ra_remat_kind[v] = 0
+                    }
+                }
+            }
+        }
         v += 1
     }
     i = 0
@@ -655,6 +691,17 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_weight[inst.aux] += w }
         i += 1
     }
+    v = 0
+    while v < vc {
+        if g_ra_remat_kind[v] != 0 {
+            if g_ra_is_xmm[v] != 0 {
+                g_ra_remat_kind[v] = 0
+            } else {
+                g_ra_weight[v] = (g_ra_weight[v] + 3) >> 2
+            }
+        }
+        v += 1
+    }
 
     // Pass 3: Mark intervals crossing any call/syscall
     if call_cnt > 0 {
@@ -765,8 +812,36 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         gap = gap >> 1
     }
 
+    let base_local_bytes = local_bytes
+    let base_stat_coalesced = g_stat_coalesced
     var oi: i64 = 0
-    while oi < live_cnt {
+    var ra_pass: i64 = 0
+    while ra_pass < 3 {
+        if ra_pass > 0 {
+            local_bytes = base_local_bytes
+            g_stat_coalesced = base_stat_coalesced
+            sp_cnt = 0
+            g_used_callee_gpr = 0
+            g_used_callee_xmm = 0
+            r = 0
+            while r < 32 {
+                gpr_busy_until[r] = -10
+                gpr_owner[r] = -1
+                xmm_busy_until[r] = -10
+                xmm_owner[r] = -1
+                r += 1
+            }
+            v = 0
+            while v < vc {
+                g_ra_reg[v] = -1
+                g_ra_spill[v] = 0
+                if pos_fr { g_ra_spill[v] = -1 }
+                v += 1
+            }
+        }
+        var had_evict: i64 = 0
+        oi = 0
+        while oi < live_cnt {
         v = g_ra_order[oi]
         let s = g_ra_start[v]
         let e = g_ra_end[v]
@@ -783,63 +858,33 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                             (!is_v128 || desc.callee_fp_saves_v128 != 0)
             var chosen: i64 = -1
 
-            // Coalescing hint for FP/SIMD
-            let pv = g_ra_pref_v[v]
-            if pv >= 0 && g_ra_is_xmm[pv] != 0 && g_ra_reg[pv] >= 0 && xmm_busy_until[g_ra_reg[pv]] <= s {
-                let pr = g_ra_reg[pv]
-                var ok_fp: bool = false
-                if cross == 0 {
-                    if g_ra_is_param_hv[v] != 0 {
-                        if ra_pool_contains(&desc.fp_param_tmp[0], desc.fp_param_tmp_cnt, pr) { ok_fp = true }
-                    } else {
-                        if ra_pool_contains(&desc.fp_tmp[0], desc.fp_tmp_cnt, pr) { ok_fp = true }
+            if g_ra_force_spill[v] == 0 {
+                // Coalescing hint for FP/SIMD
+                let pv = g_ra_pref_v[v]
+                if pv >= 0 && g_ra_is_xmm[pv] != 0 && g_ra_reg[pv] >= 0 && xmm_busy_until[g_ra_reg[pv]] <= s {
+                    let pr = g_ra_reg[pv]
+                    var ok_fp: bool = false
+                    if cross == 0 {
+                        if g_ra_is_param_hv[v] != 0 {
+                            if ra_pool_contains(&desc.fp_param_tmp[0], desc.fp_param_tmp_cnt, pr) { ok_fp = true }
+                        } else {
+                            if ra_pool_contains(&desc.fp_tmp[0], desc.fp_tmp_cnt, pr) { ok_fp = true }
+                        }
+                    }
+                    if !ok_fp && can_fp_cs && ra_pool_contains(&desc.fp_cs[0], desc.fp_cs_cnt, pr) {
+                        ok_fp = true
+                        g_used_callee_xmm = g_used_callee_xmm | (1 << pr)
+                    }
+                    if ok_fp {
+                        chosen = pr
+                        g_stat_coalesced += 1
                     }
                 }
-                if !ok_fp && can_fp_cs && ra_pool_contains(&desc.fp_cs[0], desc.fp_cs_cnt, pr) {
-                    ok_fp = true
-                    g_used_callee_xmm = g_used_callee_xmm | (1 << pr)
-                }
-                if ok_fp {
-                    chosen = pr
-                    g_stat_coalesced += 1
-                }
-            }
 
-            if chosen < 0 && is_win {
-                // Win64: prefer caller-saved XMM3..5 for non-call-crossing temps (zero save/restore),
-                // then callee-saved XMM6..15 (when legal).
-                if cross == 0 && g_ra_is_param_hv[v] == 0 {
-                    var k: i64 = 0
-                    while k < desc.fp_tmp_cnt {
-                        let xr = desc.fp_tmp[k]
-                        if xmm_busy_until[xr] <= s { chosen = xr; break }
-                        k += 1
-                    }
-                }
-                if chosen < 0 && can_fp_cs {
-                    var k: i64 = 0
-                    while k < desc.fp_cs_cnt {
-                        let xr = desc.fp_cs[k]
-                        if xmm_busy_until[xr] <= s {
-                            chosen = xr
-                            g_used_callee_xmm = g_used_callee_xmm | (1 << xr)
-                            break
-                        }
-                        k += 1
-                    }
-                }
-            } else if chosen < 0 {
-                // SysV / AArch64: prefer caller-saved pool for non-call-crossing (zero save/restore),
-                // then callee-saved pool (AArch64 d8..d15 for scalar floats only).
-                if cross == 0 {
-                    if g_ra_is_param_hv[v] != 0 {
-                        var k: i64 = 0
-                        while k < desc.fp_param_tmp_cnt {
-                            let xr = desc.fp_param_tmp[k]
-                            if xmm_busy_until[xr] <= s { chosen = xr; break }
-                            k += 1
-                        }
-                    } else {
+                if chosen < 0 && is_win {
+                    // Win64: prefer caller-saved XMM3..5 for non-call-crossing temps (zero save/restore),
+                    // then callee-saved XMM6..15 (when legal).
+                    if cross == 0 && g_ra_is_param_hv[v] == 0 {
                         var k: i64 = 0
                         while k < desc.fp_tmp_cnt {
                             let xr = desc.fp_tmp[k]
@@ -847,86 +892,120 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                             k += 1
                         }
                     }
-                }
-                if chosen < 0 && can_fp_cs {
-                    var k: i64 = 0
-                    while k < desc.fp_cs_cnt {
-                        let xr = desc.fp_cs[k]
-                        if xmm_busy_until[xr] <= s {
-                            chosen = xr
-                            g_used_callee_xmm = g_used_callee_xmm | (1 << xr)
-                            break
-                        }
-                        k += 1
-                    }
-                }
-            }
-
-            // Loop-depth-weighted FP/SIMD register eviction
-            if chosen < 0 && g_ra_is_param_hv[v] == 0 {
-                var best_xr: i64 = -1
-                var best_w: i64 = g_ra_weight[v]
-                var best_end: i64 = e
-                var my_span: i64 = (e - s) + 1
-                if cross == 0 {
-                    var k: i64 = 0
-                    while k < desc.fp_tmp_cnt {
-                        let xr = desc.fp_tmp[k]
-                        let ov = xmm_owner[xr]
-                        if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
-                            let ow = g_ra_weight[ov]
-                            if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                                best_w = ow; best_end = g_ra_end[ov]; best_xr = xr
+                    if chosen < 0 && can_fp_cs {
+                        var k: i64 = 0
+                        while k < desc.fp_cs_cnt {
+                            let xr = desc.fp_cs[k]
+                            if xmm_busy_until[xr] <= s {
+                                chosen = xr
+                                g_used_callee_xmm = g_used_callee_xmm | (1 << xr)
+                                break
                             }
+                            k += 1
                         }
-                        k += 1
                     }
-                }
-                if can_fp_cs {
-                    var k: i64 = 0
-                    while k < desc.fp_cs_cnt {
-                        let xr = desc.fp_cs[k]
-                        let ov = xmm_owner[xr]
-                        if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
-                            let ow = g_ra_weight[ov]
-                            if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                                best_w = ow; best_end = g_ra_end[ov]; best_xr = xr
+                } else if chosen < 0 {
+                    // SysV / AArch64: prefer caller-saved pool for non-call-crossing (zero save/restore),
+                    // then callee-saved pool (AArch64 d8..d15 for scalar floats only).
+                    if cross == 0 {
+                        if g_ra_is_param_hv[v] != 0 {
+                            var k: i64 = 0
+                            while k < desc.fp_param_tmp_cnt {
+                                let xr = desc.fp_param_tmp[k]
+                                if xmm_busy_until[xr] <= s { chosen = xr; break }
+                                k += 1
                             }
-                        }
-                        k += 1
-                    }
-                }
-                if best_xr >= 0 {
-                    let ov = xmm_owner[best_xr]
-                    g_ra_reg[ov] = -1
-                    var ossz: i64 = 16
-                    var osal: i64 = 16
-                    if type_is_avx2(g_ra_tid[ov]) { ossz = 32; osal = 32 }
-                    var reused_o: bool = false
-                    var sk: i64 = 0
-                    while sk < sp_cnt {
-                        if sp_sz[sk] == ossz && sp_end[sk] <= g_ra_start[ov] {
-                            g_ra_spill[ov] = sp_off[sk]
-                            sp_end[sk] = g_ra_end[ov]
-                            reused_o = true
-                            break
-                        }
-                        sk += 1
-                    }
-                    if !reused_o {
-                        if pos_fr {
-                            let pos = align_up(local_bytes, osal)
-                            g_ra_spill[ov] = pos
-                            local_bytes = pos + ossz
                         } else {
-                            local_bytes = align_up(local_bytes + ossz, osal)
-                            g_ra_spill[ov] = -local_bytes
-                        }
-                        if sp_cnt < 64 {
-                            sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = ossz; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
+                            var k: i64 = 0
+                            while k < desc.fp_tmp_cnt {
+                                let xr = desc.fp_tmp[k]
+                                if xmm_busy_until[xr] <= s { chosen = xr; break }
+                                k += 1
+                            }
                         }
                     }
-                    chosen = best_xr
+                    if chosen < 0 && can_fp_cs {
+                        var k: i64 = 0
+                        while k < desc.fp_cs_cnt {
+                            let xr = desc.fp_cs[k]
+                            if xmm_busy_until[xr] <= s {
+                                chosen = xr
+                                g_used_callee_xmm = g_used_callee_xmm | (1 << xr)
+                                break
+                            }
+                            k += 1
+                        }
+                    }
+                }
+
+                // Loop-depth-weighted FP/SIMD register eviction
+                if chosen < 0 && g_ra_is_param_hv[v] == 0 {
+                    var best_xr: i64 = -1
+                    var best_w: i64 = g_ra_weight[v]
+                    var best_end: i64 = e
+                    var my_span: i64 = (e - s) + 1
+                    if cross == 0 {
+                        var k: i64 = 0
+                        while k < desc.fp_tmp_cnt {
+                            let xr = desc.fp_tmp[k]
+                            let ov = xmm_owner[xr]
+                            if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
+                                let ow = g_ra_weight[ov]
+                                if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
+                                    best_w = ow; best_end = g_ra_end[ov]; best_xr = xr
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                    if can_fp_cs {
+                        var k: i64 = 0
+                        while k < desc.fp_cs_cnt {
+                            let xr = desc.fp_cs[k]
+                            let ov = xmm_owner[xr]
+                            if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
+                                let ow = g_ra_weight[ov]
+                                if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
+                                    best_w = ow; best_end = g_ra_end[ov]; best_xr = xr
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                    if best_xr >= 0 {
+                        let ov = xmm_owner[best_xr]
+                        g_ra_reg[ov] = -1
+                        g_ra_force_spill[ov] = 1
+                        had_evict = 1
+                        var ossz: i64 = 16
+                        var osal: i64 = 16
+                        if type_is_avx2(g_ra_tid[ov]) { ossz = 32; osal = 32 }
+                        var reused_o: bool = false
+                        var sk: i64 = 0
+                        while sk < sp_cnt {
+                            if sp_sz[sk] == ossz && sp_end[sk] <= g_ra_start[ov] {
+                                g_ra_spill[ov] = sp_off[sk]
+                                sp_end[sk] = g_ra_end[ov]
+                                reused_o = true
+                                break
+                            }
+                            sk += 1
+                        }
+                        if !reused_o {
+                            if pos_fr {
+                                let pos = align_up(local_bytes, osal)
+                                g_ra_spill[ov] = pos
+                                local_bytes = pos + ossz
+                            } else {
+                                local_bytes = align_up(local_bytes + ossz, osal)
+                                g_ra_spill[ov] = -local_bytes
+                            }
+                            if sp_cnt < 64 {
+                                sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = ossz; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
+                            }
+                        }
+                        chosen = best_xr
+                    }
                 }
             }
 
@@ -967,112 +1046,118 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         } else {
             // GPR allocation
             var chosen: i64 = -1
-            let pv = g_ra_pref_v[v]
-            if pv >= 0 && g_ra_is_xmm[pv] == 0 && g_ra_reg[pv] >= 0 && gpr_busy_until[g_ra_reg[pv]] <= s {
-                let pr = g_ra_reg[pv]
-                var ok_pref: bool = false
-                if cross == 0 && g_ra_is_param_hv[v] == 0 {
-                    if ra_pool_contains(&desc.gpr_tmp[0], desc.gpr_tmp_cnt, pr) { ok_pref = true }
-                }
-                if !ok_pref && ra_pool_contains(&desc.gpr_cs[0], desc.gpr_cs_cnt, pr) {
-                    ok_pref = true
-                    g_used_callee_gpr = g_used_callee_gpr | (1 << pr)
-                }
-                if ok_pref {
-                    chosen = pr
-                    g_stat_coalesced += 1
-                }
-            }
-            if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] != 0 && desc.param_tmp_cnt > 0 {
-                var k: i64 = 0
-                while k < desc.param_tmp_cnt {
-                    let hr = desc.param_tmp[k]
-                    if gpr_busy_until[hr] <= s { chosen = hr; break }
-                    k += 1
-                }
-            }
-            if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] == 0 {
-                var k: i64 = 0
-                while k < desc.gpr_tmp_cnt {
-                    let hr = desc.gpr_tmp[k]
-                    if gpr_busy_until[hr] <= s { chosen = hr; break }
-                    k += 1
-                }
-            }
-            if chosen < 0 {
-                var k: i64 = 0
-                while k < desc.gpr_cs_cnt {
-                    let hr = desc.gpr_cs[k]
-                    if gpr_busy_until[hr] <= s {
-                        chosen = hr
-                        g_used_callee_gpr = g_used_callee_gpr | (1 << hr)
-                        break
+            if g_ra_force_spill[v] == 0 {
+                let pv = g_ra_pref_v[v]
+                if pv >= 0 && g_ra_is_xmm[pv] == 0 && g_ra_reg[pv] >= 0 && gpr_busy_until[g_ra_reg[pv]] <= s {
+                    let pr = g_ra_reg[pv]
+                    var ok_pref: bool = false
+                    if cross == 0 && g_ra_is_param_hv[v] == 0 {
+                        if ra_pool_contains(&desc.gpr_tmp[0], desc.gpr_tmp_cnt, pr) { ok_pref = true }
                     }
-                    k += 1
-                }
-            }
-            // Loop-depth-weighted + Poletto-Sarkar eviction
-            if chosen < 0 && g_ra_is_param_hv[v] == 0 {
-                var best_hr: i64 = -1
-                var best_w: i64 = g_ra_weight[v]
-                var best_end: i64 = e
-                var my_span: i64 = (e - s) + 1
-                var k: i64 = 0
-                while k < desc.gpr_tmp_cnt {
-                    let hr = desc.gpr_tmp[k]
-                    let ov = gpr_owner[hr]
-                    if ov >= 0 && g_ra_is_param_hv[ov] == 0 && cross == 0 {
-                        let ow = g_ra_weight[ov]
-                        if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                            best_w = ow
-                            best_end = g_ra_end[ov]
-                            best_hr = hr
-                        }
+                    if !ok_pref && ra_pool_contains(&desc.gpr_cs[0], desc.gpr_cs_cnt, pr) {
+                        ok_pref = true
+                        g_used_callee_gpr = g_used_callee_gpr | (1 << pr)
                     }
-                    k += 1
-                }
-                k = 0
-                while k < desc.gpr_cs_cnt {
-                    let hr = desc.gpr_cs[k]
-                    let ov = gpr_owner[hr]
-                    if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
-                        let ow = g_ra_weight[ov]
-                        if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
-                            best_w = ow
-                            best_end = g_ra_end[ov]
-                            best_hr = hr
-                        }
+                    if ok_pref {
+                        chosen = pr
+                        g_stat_coalesced += 1
                     }
-                    k += 1
                 }
-                if best_hr >= 0 {
-                    let ov = gpr_owner[best_hr]
-                    g_ra_reg[ov] = -1
-                    var reused_o: bool = false
-                    var sk: i64 = 0
-                    while sk < sp_cnt {
-                        if sp_sz[sk] == 8 && sp_end[sk] <= g_ra_start[ov] {
-                            g_ra_spill[ov] = sp_off[sk]
-                            sp_end[sk] = g_ra_end[ov]
-                            reused_o = true
+                if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] != 0 && desc.param_tmp_cnt > 0 {
+                    var k: i64 = 0
+                    while k < desc.param_tmp_cnt {
+                        let hr = desc.param_tmp[k]
+                        if gpr_busy_until[hr] <= s { chosen = hr; break }
+                        k += 1
+                    }
+                }
+                if chosen < 0 && cross == 0 && g_ra_is_param_hv[v] == 0 {
+                    var k: i64 = 0
+                    while k < desc.gpr_tmp_cnt {
+                        let hr = desc.gpr_tmp[k]
+                        if gpr_busy_until[hr] <= s { chosen = hr; break }
+                        k += 1
+                    }
+                }
+                if chosen < 0 {
+                    var k: i64 = 0
+                    while k < desc.gpr_cs_cnt {
+                        let hr = desc.gpr_cs[k]
+                        if gpr_busy_until[hr] <= s {
+                            chosen = hr
+                            g_used_callee_gpr = g_used_callee_gpr | (1 << hr)
                             break
                         }
-                        sk += 1
+                        k += 1
                     }
-                    if !reused_o {
-                        if pos_fr {
-                            let pos = align_up(local_bytes, 8)
-                            g_ra_spill[ov] = pos
-                            local_bytes = pos + 8
-                        } else {
-                            local_bytes = align_up(local_bytes + 8, 8)
-                            g_ra_spill[ov] = -local_bytes
+                }
+                // Loop-depth-weighted + Poletto-Sarkar eviction
+                if chosen < 0 && g_ra_is_param_hv[v] == 0 {
+                    var best_hr: i64 = -1
+                    var best_w: i64 = g_ra_weight[v]
+                    var best_end: i64 = e
+                    var my_span: i64 = (e - s) + 1
+                    var k: i64 = 0
+                    while k < desc.gpr_tmp_cnt {
+                        let hr = desc.gpr_tmp[k]
+                        let ov = gpr_owner[hr]
+                        if ov >= 0 && g_ra_is_param_hv[ov] == 0 && cross == 0 {
+                            let ow = g_ra_weight[ov]
+                            if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
+                                best_w = ow
+                                best_end = g_ra_end[ov]
+                                best_hr = hr
+                            }
                         }
-                        if sp_cnt < 64 {
-                            sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
-                        }
+                        k += 1
                     }
-                    chosen = best_hr
+                    k = 0
+                    while k < desc.gpr_cs_cnt {
+                        let hr = desc.gpr_cs[k]
+                        let ov = gpr_owner[hr]
+                        if ov >= 0 && g_ra_is_param_hv[ov] == 0 {
+                            let ow = g_ra_weight[ov]
+                            if ow < best_w || (ow == best_w && g_ra_end[ov] > best_end && (g_ra_use_cnt[ov] + g_ra_def_cnt[ov]) <= 3 && (g_ra_end[ov] - g_ra_start[ov]) > my_span * 4) {
+                                best_w = ow
+                                best_end = g_ra_end[ov]
+                                best_hr = hr
+                            }
+                        }
+                        k += 1
+                    }
+                    if best_hr >= 0 {
+                        let ov = gpr_owner[best_hr]
+                        g_ra_reg[ov] = -1
+                        g_ra_force_spill[ov] = 1
+                        had_evict = 1
+                        if g_ra_remat_kind[ov] == 0 {
+                            var reused_o: bool = false
+                            var sk: i64 = 0
+                            while sk < sp_cnt {
+                                if sp_sz[sk] == 8 && sp_end[sk] <= g_ra_start[ov] {
+                                    g_ra_spill[ov] = sp_off[sk]
+                                    sp_end[sk] = g_ra_end[ov]
+                                    reused_o = true
+                                    break
+                                }
+                                sk += 1
+                            }
+                            if !reused_o {
+                                if pos_fr {
+                                    let pos = align_up(local_bytes, 8)
+                                    g_ra_spill[ov] = pos
+                                    local_bytes = pos + 8
+                                } else {
+                                    local_bytes = align_up(local_bytes + 8, 8)
+                                    g_ra_spill[ov] = -local_bytes
+                                }
+                                if sp_cnt < 64 {
+                                    sp_off[sp_cnt] = g_ra_spill[ov]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = g_ra_end[ov]; sp_cnt += 1
+                                }
+                            }
+                        }
+                        chosen = best_hr
+                    }
                 }
             }
             if chosen >= 0 {
@@ -1081,33 +1166,38 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 gpr_owner[chosen] = v
             } else {
                 g_ra_reg[v] = -1
-                var reused: bool = false
-                var sk: i64 = 0
-                while sk < sp_cnt {
-                    if sp_sz[sk] == 8 && sp_end[sk] <= s {
-                        g_ra_spill[v] = sp_off[sk]
-                        sp_end[sk] = e
-                        reused = true
-                        break
+                if g_ra_remat_kind[v] == 0 {
+                    var reused: bool = false
+                    var sk: i64 = 0
+                    while sk < sp_cnt {
+                        if sp_sz[sk] == 8 && sp_end[sk] <= s {
+                            g_ra_spill[v] = sp_off[sk]
+                            sp_end[sk] = e
+                            reused = true
+                            break
+                        }
+                        sk += 1
                     }
-                    sk += 1
-                }
-                if !reused {
-                    if pos_fr {
-                        let pos = align_up(local_bytes, 8)
-                        g_ra_spill[v] = pos
-                        local_bytes = pos + 8
-                    } else {
-                        local_bytes = align_up(local_bytes + 8, 8)
-                        g_ra_spill[v] = -local_bytes
-                    }
-                    if sp_cnt < 64 {
-                        sp_off[sp_cnt] = g_ra_spill[v]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = e; sp_cnt += 1
+                    if !reused {
+                        if pos_fr {
+                            let pos = align_up(local_bytes, 8)
+                            g_ra_spill[v] = pos
+                            local_bytes = pos + 8
+                        } else {
+                            local_bytes = align_up(local_bytes + 8, 8)
+                            g_ra_spill[v] = -local_bytes
+                        }
+                        if sp_cnt < 64 {
+                            sp_off[sp_cnt] = g_ra_spill[v]; sp_sz[sp_cnt] = 8; sp_end[sp_cnt] = e; sp_cnt += 1
+                        }
                     }
                 }
             }
         }
         oi += 1
+        }
+        if had_evict == 0 { break }
+        ra_pass += 1
     }
 
     // Record exact RA stats (post-eviction) for non-runtime user functions
@@ -1240,5 +1330,14 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             sub_bytes += 8
         }
         g_frame_stack_bytes = sub_bytes
+    }
+
+    // Resolve rematerializable LeaLocal slot indices to finalized frame offsets
+    v = 0
+    while v < vc {
+        if g_ra_remat_kind[v] == 2 {
+            g_ra_remat_val[v] = g_all_slots[sstart + g_ra_remat_val[v]].stack_off
+        }
+        v += 1
     }
 }

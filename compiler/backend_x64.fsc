@@ -65,7 +65,7 @@ fn ra_allocate_fn(fi: i64) {
         desc.param_tmp[desc.param_tmp_cnt] = REG_R10; desc.param_tmp_cnt += 1
     }
 
-    // GPR caller-saved pool: R8, R9, R10 [+ RSI, RDI on SysV]
+    // GPR caller-saved pool: R8, R9, R10 [+ RSI, RDI on SysV] [+ R11 when scratch-free]
     desc.gpr_tmp[0] = REG_R8
     desc.gpr_tmp[1] = REG_R9
     desc.gpr_tmp[2] = REG_R10
@@ -74,6 +74,25 @@ fn ra_allocate_fn(fi: i64) {
         desc.gpr_tmp[3] = REG_RSI
         desc.gpr_tmp[4] = REG_RDI
         desc.gpr_tmp_cnt = 5
+    }
+    var uses_r11_scratch: bool = false
+    var r11_i: i64 = 0
+    let r11_start = g_funcs[fi].ir_start
+    let r11_cnt   = g_funcs[fi].ir_count
+    while r11_i < r11_cnt {
+        let rop = g_ir[r11_start + r11_i].op
+        if rop == IROp.Asm || rop == IROp.ShlOvfTrap ||
+           rop == IROp.MemCheck || rop == IROp.ProvCheck ||
+           (rop >= IROp.AtomicLoad && rop <= IROp.AtomicFence) ||
+           (rop >= IROp.MemCheckRange && rop <= IROp.RaceCheck && rop != IROp.CfiCheck) {
+            uses_r11_scratch = true
+            break
+        }
+        r11_i += 1
+    }
+    if !uses_r11_scratch {
+        desc.gpr_tmp[desc.gpr_tmp_cnt] = REG_R11
+        desc.gpr_tmp_cnt += 1
     }
 
     // XMM/YMM pools
@@ -118,6 +137,14 @@ fn load_gpr(v: i64, scratch: i64) -> i64 {
     if hr >= 0 {
         return hr
     }
+    if g_ra_remat_kind[v] == 1 {
+        enc_mov_ri64_noflags(scratch, g_ra_remat_val[v])
+        return scratch
+    }
+    if g_ra_remat_kind[v] == 2 {
+        enc_lea_disp(scratch, REG_RBP, g_ra_remat_val[v])
+        return scratch
+    }
     enc_load64(scratch, REG_RBP, g_ra_spill[v])
     return scratch
 }
@@ -126,6 +153,10 @@ fn load_gpr_into(v: i64, dst_reg: i64) {
     let hr = g_ra_reg[v]
     if hr >= 0 {
         enc_mov_rr(dst_reg, hr)
+    } else if g_ra_remat_kind[v] == 1 {
+        enc_mov_ri64_noflags(dst_reg, g_ra_remat_val[v])
+    } else if g_ra_remat_kind[v] == 2 {
+        enc_lea_disp(dst_reg, REG_RBP, g_ra_remat_val[v])
     } else {
         enc_load64(dst_reg, REG_RBP, g_ra_spill[v])
     }
@@ -584,6 +615,42 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                     store_gpr_from(call_inst.dst, REG_RAX)
                 }
             }
+            return
+        }
+    }
+
+    // Fast direct-register Linux x86-64 syscall path: rax=a0, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6
+    if op == IROp.Syscall && acnt <= 7 {
+        var sregs: [7]i64
+        sregs[0] = REG_RAX; sregs[1] = REG_RDI; sregs[2] = REG_RSI
+        sregs[3] = REG_RDX; sregs[4] = REG_R10; sregs[5] = REG_R8; sregs[6] = REG_R9
+        var can_sys_direct: bool = true
+        var si: i64 = 0
+        while si < acnt {
+            let at = arg_t[si]
+            if type_is_xmm(at) || type_is_aggregate(at) { can_sys_direct = false; break }
+            let sr = g_ra_reg[arg_v[si]]
+            if sr >= 0 {
+                var sj: i64 = 0
+                while sj < si {
+                    if sr == sregs[sj] { can_sys_direct = false; break }
+                    sj += 1
+                }
+                if !can_sys_direct { break }
+            }
+            si += 1
+        }
+        if can_sys_direct {
+            si = 0
+            while si < acnt {
+                load_gpr_into(arg_v[si], sregs[si])
+                si += 1
+            }
+            if g_fn_uses_avx2 != 0 {
+                enc_vzeroupper()
+            }
+            enc_syscall()
+            store_gpr_from(call_inst.dst, REG_RAX)
             return
         }
     }
@@ -1202,7 +1269,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.ConstI {
-            if inst.dst >= 0 && g_ra_fold_imm[inst.dst] != 0 {
+            if inst.dst >= 0 && (g_ra_fold_imm[inst.dst] != 0 || (g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 1)) {
                 i += 1
                 continue
             }
@@ -1253,6 +1320,10 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.LeaLocal {
+            if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 2 {
+                i += 1
+                continue
+            }
             let sl = &g_all_slots[sstart + inst.imm]
             var dr = REG_RAX
             if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
@@ -2160,7 +2231,7 @@ fn codegen_fn(fi: i64) {
 
         // --- Branchless Conditional Select (non-fused fallback: test + cmovne) ---
         if op == IROp.Select {
-            let cr = load_gpr(inst.a, REG_R11)
+            let cr = load_gpr(inst.a, REG_RDX)
             enc_alu_rr(0x85, cr, cr) // test cr, cr
             let tb = load_gpr(inst.b, REG_RAX)
             let fb = load_gpr(inst.aux, REG_RCX)
