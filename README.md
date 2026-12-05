@@ -93,7 +93,7 @@ git checkout main && ./build.sh /tmp/ficshc-26.1.0.0
 | [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) | Build recipes, `@alloc`/`@free`/`@consume`/`@realloc`, `--memory=*` debugging, `--cpu=*`, and inspection tools |
 | [Concurrency Specification](docs/concurrency.md) | Memory model, atomic intrinsics and orderings, x86-64/AArch64 lowering, `std.sync`, and thread-safe allocator rules |
 | [AI Agent Coding Guide](docs/agent_guide.md) | Compact language, stdlib, and compiler-rule reference designed for AI coding agents writing FicshScript |
-| [Benchmark Methodology](docs/benchmark_methodology.md) | Hardware testbed, pinning protocol, recorded numbers, and cross-platform CI verification matrix |
+| [Benchmark Methodology](docs/benchmark_methodology.md) | 18-workload / 6-toolchain protocol, dispersion stats, before/after breakdown, caveats, and CI verification matrix |
 
 ## Overview
 
@@ -113,33 +113,43 @@ Language and toolchain highlights:
 compiler/     Self-hosted ficshc sources (frontend, IR/optimizer, x86-64 & AArch64 backends, ELF/PE/Mach-O emitters)
 std/          Standard library modules (os, io, fmt, mem, collections, math, sync, net, testing)
 tests/        Regression suite (run_all.sh), memory/fuzz/cross-target tests, Win64 and macOS CI bundle builders
-benchmarks/   Benchmarks against GCC/Clang/V (run_benchmarks.sh), PMU profiler (fsprof.fsc), MT scaling (run_mt_benchmarks.sh)
+benchmarks/   18-workload / 6-toolchain suite (run_suite.py, suite/), profiler (fsprof.fsc), MT scaling (run_mt_benchmarks.sh)
 scripts/      Multi-platform release packager (package_release.sh)
-docs/         Guides, formal specs, and AI agent coding reference
-assets/       Project logo (SVG, PNGs, favicon)
+docs/         Guides, formal specs, benchmark methodology, and AI agent coding reference
+assets/       Project logo (SVG, PNGs, favicon) and benchmark charts
 build.sh      Self-hosting compiler build script (uses PREV_RELEASE)
 AGENTS.md     Repository instructions for AI coding agents
 ```
 
 ## Benchmarks
 
-Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.6` x86-64, interleaved medians over 7-15 trials with verified checksums). Full methodology, threat-model caveats, reproduction script (`benchmarks/run_cross_version_bench.py`), and all 189 raw configurations (`benchmarks/results/26.1.2.0_ryzen7700x.{csv,json}`) are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
+Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.7` x86-64, pinned single-threaded `taskset -c 0` and 8-core MT `taskset -c 0..7`, interleaved medians over 5 trials after warmup with verified checksums across 18 workloads and 6 toolchains: `ficshc 26.1.3.1`, `gcc 16.2`, `clang 23.1`, `rustc 1.100`, `go 1.27`, and `V 0.5.2`).
 
-![FicshScript 26.1.2.0 Cross-Version and Native C Benchmarks](assets/benchmark_26_1_2_0.png)
+Both charts below were captured on the same machine against identical benchmark sources (`benchmarks/suite/`) before and after the `26.1.3.1` optimizer, BiBOP verifier, and stdlib pass. Full methodology, trial dispersion (`0.98%` median `IQR/median`), threat-model caveats, reproduction commands, and raw JSON/CSV datasets are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md) and [benchmarks/results/26.1.3.1_ryzen7700x_report.md](benchmarks/results/26.1.3.1_ryzen7700x_report.md).
 
-Single-threaded runtime comparison (`-O2` / `-O3`, median ms, lower is faster):
+### After Optimizations (`26.1.3.1`)
 
-| Workload | `26.1.1.0` `strict` | `26.1.2.0` `strict` | `26.1.2.0` `fast` | `26.1.2.0` `off` | `gcc -O2` / `-O3` | `clang -O2` / `-O3` | `gcc` / `clang` ASan (`-O2`) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| SIMD `f32x4` (SSE2, 204.8M ops) | 67.88 ms | 10.33 ms | 10.54 ms | 10.16 ms | 10.24 / 10.52 ms | 10.38 / 10.51 ms | 27.03 / 46.64 ms |
-| SIMD `f32x8` (AVX2+FMA, `v3`) | 38.95 ms | 5.38 ms | 5.62 ms | 5.57 ms | 5.79 / 6.01 ms | 5.54 / 5.56 ms | 54.81 / 26.29 ms |
-| Sieve (2M) + Quicksort (200K `i64`) | 18.76 ms | 16.26 ms | 10.92 ms | 10.97 ms | 10.47 / 10.10 ms | 10.91 / 11.26 ms | 13.12 / 12.26 ms |
-| 512x512 `f32` MatMul (Baseline) | 218.73 ms | 7.28 ms | 7.17 ms | 6.85 ms | 27.51 / 7.84 ms | 7.68 / 7.76 ms | 101.94 / 38.00 ms |
-| 512x512 `f32` MatMul (AVX2, `v3`) | 218.47 ms | 3.88 ms | 4.27 ms | 4.37 ms | 27.32 / 4.58 ms | 4.63 / 4.51 ms | 93.93 / 19.76 ms |
-| FNV-1a + IEEE CRC32 (128 MB) | 220.11 ms | 195.69 ms | 195.37 ms | 194.91 ms | 192.34 / 193.04 ms | 197.51 / 198.21 ms | 194.03 / 192.85 ms |
-| Alloc Churn (20K) + 4M Vec Scan | 12.59 ms | 0.407 ms | 0.385 ms | 0.381 ms | 0.595 / 0.594 ms | 0.366 / 0.368 ms | 4.829 / 4.044 ms |
+![FicshScript 26.1.3.1 Benchmarks — After Optimizations](assets/benchmark_26_1_3_1_comprehensive.png)
 
-Across these 7 workloads, `ficshc 26.1.2.0 -O2 --memory=strict` has a geometric-mean runtime of `1.06x` relative to `--memory=off` (`<= 1.07x` on 6 of 7 workloads; `1.48x` on random-access `bench_int`), `8.51x` faster than `26.1.1.0 --memory=strict`, `5.07x` faster than `gcc 16.2.1 -O2 -fsanitize=address`, and `3.31x` faster than `clang 23.1.5 -O2 -fsanitize=address` (note that ASan and `--memory=strict` cover overlapping but distinct bug classes; see Section 4 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md)). Mean single-file compile time across the 6 sources at `-O2` is `8.2 ms` (`off`), `13.4 ms` (`fast`), and `27.0 ms` (`strict`), vs `61.3 ms` (`gcc -O2`) and `52.6 ms` (`clang -O2`).
+### Before Optimizations (`26.1.3.1` Baseline)
+
+![FicshScript 26.1.3.1 Benchmarks — Before Optimizations](assets/benchmark_26_1_3_1_before.png)
+
+Grand geometric mean across all 6 domains (`Clang -O3 = 1.00x`, equal category weight, lower is faster):
+
+| Configuration | Before | After | Mean Compile (18 srcs) | Median / Peak RSS |
+|---|---:|---:|---:|---:|
+| `ficshc -O2 --memory=off` | 1.58x | **1.05x** | 10.5 ms | 3.0 / 36.1 MB |
+| `ficshc -O2 --memory=fast` (default) | 1.77x | **1.14x** | 18.1 ms | 3.0 / 36.1 MB |
+| `ficshc -O2 --memory=strict` | 4.77x | **1.56x** | 34.8 ms | 3.0 / 38.2 MB |
+| `ficshc -O2 --memory=provenance` | 4.38x | **1.71x** | 35.1 ms | 3.2 / 38.2 MB |
+| `gcc 16.2 -O3` / `clang 23.1 -O3` | 1.00x / 1.00x | 1.02x / 1.00x | 61.0 / 55.0 ms | 5.2 / 38.0 MB |
+| `rustc 1.100 -O3` (safe) | 1.15x | 1.16x | 89.2 ms | 5.5 / 38.6 MB |
+| `go 1.27` | 1.51x | 1.52x | 21.5 ms | 7.6 / 60.1 MB |
+| `gcc` / `clang` `-O2` ASan+UBSan | 2.61x / 3.00x | 2.61x / 2.97x | 100.3 / 127.5 ms | 20.3 / 506.2 MB |
+| `V 0.5.2 -prod` | 2.77x | 2.79x | 2,561.3 ms | 6.4 / 86.8 MB |
+
+Across all 18 workloads, the optimization pass improved `ficshc -O2` by `1.59x` (`off`), `1.62x` (`fast`), `3.10x` (`strict`), and `2.77x` (`provenance`) geometric mean, and cut `strict`/`provenance` peak RSS from `58.5 MB` to `38.2 MB`. Note that `--memory=fast`, `--memory=strict`, safe Rust, Go/V GC, and ASan+UBSan enforce different safety properties, and Go/V run scalar loops on the two explicit SIMD benchmarks (`01`/`02`); see Section 5 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the full caveat list, per-workload table, and remaining gaps (such as `15_alloc_mixed_churn` at `3.45x strict` and `09_graph_dijkstra` at `2.58x strict`).
 
 Multithreading scaling on the same Ryzen 7 7700X (`./benchmarks/run_mt_benchmarks.sh`, pinned physical cores 0..7, median of 5 trials):
 
@@ -151,7 +161,7 @@ Multithreading scaling on the same Ryzen 7 7700X (`./benchmarks/run_mt_benchmark
 | 8 | 14.15 ms (9.09x) | 17.94 ms (891.9 Mops/s) | 52.16 ms (306.7 Mops/s) |
 | 16 (SMT) | 8.61 ms (15.14x) | - | - |
 
-Full tables, caveats, raw JSON/CSV data, and the Linux, native Windows, and Apple Silicon CI verification matrix are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
+Full tables, raw JSON/CSV data, and the Linux, native Windows, and Apple Silicon CI verification matrix are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
 
 ## License
 
