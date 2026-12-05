@@ -108,14 +108,14 @@ fn main() -> i64 {
 }
 ```
 
-Integer literals have no type suffixes (`10 as u8`, not `10u8`). Float literals default to `f64`; append `f32` for single precision (`3.5f32`). String literals are NUL-terminated `*u8` pointers in `.rodata`.
+Integer literals accept optional type suffixes (`0u64`, `10u8`, `-128i8`), and unsuffixed integer/float literals adapt automatically to the expected numeric type in context (defaulting to `i64` and `f64`). Float literals accept `f32`/`f64` suffixes (`3.5f32`). String literals are NUL-terminated `*const u8` pointers in `.rodata`.
 
 ### Core Types
 
 | Category | Types |
 |---|---|
-| Signed integers | `i8`, `i16`, `i32`, `i64`, `isize` |
-| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `usize` |
+| Signed integers | `i8`, `i16`, `i32`, `i64` |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64` |
 | Floating-point | `f32` (`1.5f32`), `f64` (`1.5`) |
 | Boolean and void | `bool` (`true`, `false`), `void` |
 | Pointers | `*T`, `*const T`, `*noalias T` (`null`) |
@@ -125,7 +125,7 @@ Integer literals have no type suffixes (`10 as u8`, not `10u8`). Float literals 
 
 ## 4. Control Flow, `match`, and `defer`
 
-FicshScript has `if / else if / else`, `while`, half-open `for i in lo..hi` loops, statement-level `match`, `break`, `continue`, `return`, and block-scoped LIFO `defer`.
+FicshScript has `if / else if / else`, `while`, `loop { ... }`, `for` loops (`for i in lo..hi [by step] [rev]` and `for [i,] [&]x in slice_or_array [rev]`), statement-level `match` (with `{ ... }` on every arm), `break`, `continue`, `return`, and block-scoped LIFO `defer`.
 
 ```ficsh
 import std.io
@@ -141,7 +141,7 @@ fn describe(code: i64) -> *const u8 {
     match code {
         HttpStatus.Ok => { msg = "ok" }
         400, 404 => { msg = "client error" }
-        HttpStatus.ServerError => msg = "server error"
+        HttpStatus.ServerError => { msg = "server error" }
         _ => { msg = "other" }
     }
     return msg
@@ -159,7 +159,7 @@ fn main() -> i64 {
 }
 ```
 
-Single-line `defer stmt` runs up to the end of the line; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants.
+Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants.
 
 ## 5. Structs, Unions, Slices, and Function Pointers
 
@@ -302,28 +302,26 @@ See [docs/cli_and_memory.md](cli_and_memory.md) for custom allocator annotations
 
 ## 8. Conditional Compilation, Cross-Compilation, and Shared Libraries
 
-Use `@cfg(...)` on top-level declarations and `comptime if` inside functions to branch on `os`, `arch`, `cpu`, `feature`, `threading`, or `output`.
+Use `when cond { ... } else when cond2 { ... } else { ... }` at top level (including conditional `import`s) and inside functions to branch on `os`, `arch`, `cpu`, `feature`, `threading`, `output`, or `memory`.
 
 ```ficsh
 import std.io
 
-@cfg(os == "linux")
-fn os_name() -> *const u8 { return "Linux" }
-
-@cfg(os == "windows")
-fn os_name() -> *const u8 { return "Windows" }
-
-@cfg(os == "macos")
-fn os_name() -> *const u8 { return "macOS" }
-
-@cfg(os == "android")
-fn os_name() -> *const u8 { return "Android" }
+when os == "linux" {
+    fn os_name() -> *const u8 { return "Linux" }
+} else when os == "windows" {
+    fn os_name() -> *const u8 { return "Windows" }
+} else when os == "macos" {
+    fn os_name() -> *const u8 { return "macOS" }
+} else when os == "android" {
+    fn os_name() -> *const u8 { return "Android" }
+}
 
 fn main() -> i64 {
     io_print("OS: ")
     io_println(os_name())
 
-    comptime if arch == "aarch64" {
+    when arch == "aarch64" {
         io_println("Arch: AArch64")
     } else {
         io_println("Arch: x86-64")
@@ -361,14 +359,13 @@ fn fs_add(a: i64, b: i64) -> i64 {
 `ficshc` emits ELF64 dynamic tables (`.got` / `PT_DYNAMIC`), PE32+ `.idata` import tables, and Mach-O chained fixups directly.
 
 ```ficsh
-@cfg(os == "linux")
-extern "libc.so.6" fn puts(s: *const u8) -> i32
-
-@cfg(os == "linux")
-extern "libm.so.6" fn sin(x: f64) -> f64
+when os == "linux" {
+    extern "libc.so.6" fn puts(s: *const u8) -> i32
+    extern "libm.so.6" fn sin(x: f64) -> f64
+}
 
 fn main() -> i64 {
-    comptime if os == "linux" {
+    when os == "linux" {
         puts("Called directly from libc.so.6")
         let s = sin(1.5707963267948966)
         if s < 0.999 || s > 1.001 { return 1 }
@@ -380,19 +377,19 @@ fn main() -> i64 {
 On Windows or macOS, use `@link_name` when you want a different FicshScript identifier than the foreign symbol name:
 
 ```ficsh
-@cfg(os == "windows")
-@abi("win64")
-@link_name("GetTickCount64")
-extern "kernel32.dll" fn win_tick_count() -> u64
-
-@cfg(os == "macos")
-@link_name("puts")
-extern "libSystem.B.dylib" fn mac_puts(s: *const u8) -> i32
+when os == "windows" {
+    @abi("win64")
+    @link_name("GetTickCount64")
+    extern "kernel32.dll" fn win_tick_count() -> u64
+} else when os == "macos" {
+    @link_name("puts")
+    extern "libSystem.B.dylib" fn mac_puts(s: *const u8) -> i32
+}
 ```
 
-Variadic C functions use `...` in the parameter list (for example `extern "libc.so.6" fn snprintf(buf: *u8, sz: u64, fmt: *u8, ...) -> i32`). `f32` variadic arguments are promoted to `f64` automatically.
+Variadic C functions use `...` in the parameter list (for example `extern "libc.so.6" fn snprintf(buf: *u8, sz: u64, fmt: *const u8, ...) -> i32`). `f32` variadic arguments are promoted to `f64` automatically.
 
-## 10. SIMD and Inline Assembly
+## 10. SIMD, Hardware Intrinsics, and Raw `asm`
 
 128-bit SIMD (`f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16`) works under `--cpu=baseline` on both x86-64 (SSE2) and AArch64 (NEON):
 
@@ -409,31 +406,29 @@ fn main() -> i64 {
 }
 ```
 
-On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline.
+On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `@fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline.
 
-Inline assembly uses `asm { ... }` statements:
+Hardware operations use `@intrinsics`, while `asm { db ... }` / `asm { dw ... }` emits raw machine bytes/words:
 
 ```ficsh
 import std.io
 
 fn main() -> i64 {
-    var t0: u64 = 0 as u64
-    var t1: u64 = 0 as u64
-    asm { "rdtsc" : "=a"(t0) }
-    asm { "pause" }
-    asm { "rdtsc" : "=a"(t1) }
+    let t0 = @rdtsc()
+    @pause()
+    asm { db 0x90, 0x90 }
+    let t1 = @rdtsc()
 
-    var rev: u64 = 0 as u64
-    let v: u64 = 0x0102030405060708 as u64
-    asm { "bswap64" : "=r"(rev) : "r"(v) }
+    let v: u64 = 0x0102030405060708u64
+    let swapped = @bswap64(v)
 
-    io_print("bswap64 = "); io_print_hex(rev); io_println("")
+    io_print("bswap64 = "); io_print_hex(swapped); io_println("")
     if t1 < t0 { return 1 }
     return 0
 }
 ```
 
-Portable mnemonics across x86-64 and AArch64: `nop`, `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `int3`, `bswap32`, `bswap64`, `popcnt` (`x86-64-v2+` or baseline AArch64), `lzcnt` and `tzcnt` (`x86-64-v3+` or baseline AArch64). x86-64-only: `cpuid`, `bsr`, `bsf`, `db`. AArch64-only: `dw`.
+Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@rdtsc()`, `@trap()`, `@bswap32(x)`, `@bswap64(x)`, `@popcnt(x)` (`x86-64-v2+` or baseline AArch64), `@lzcnt(x)` and `@tzcnt(x)` (`x86-64-v3+` or baseline AArch64), `@sqrt(x)`, `@fma(a, b, c)`. x86-64-only: `@cpuid`, `@xgetbv`, `@bsr`, `@bsf`, `asm { db ... }`. AArch64-only: `asm { dw ... }`.
 
 ## 11. Multithreading
 

@@ -42,27 +42,24 @@ Warnings (branch-ambiguous paths, such as freeing only inside one arm of an `if`
 
 ### Annotating Custom Allocators and Wrappers
 
-`std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`) and `extern` C `malloc`, `calloc`, `free`, and `realloc` are recognized automatically. For custom functions, pick the annotation that matches the function's role:
+`std.mem` (`heap_alloc`, `heap_free`, `heap_realloc`) and `extern` C `malloc`, `calloc`, `free`, and `realloc` are recognized automatically. For custom functions, place contracts directly inline on parameters and return types:
 
-- `@alloc`, `@free(i)`, `@realloc(i)`: put these on low-level allocator primitives (for example, wrappers around `os_mmap`/`os_munmap` or third-party C FFI allocators). Both the static auditor and the runtime verifier hook calls to these functions.
-- `@consume(i)`: put this on higher-level wrappers that take ownership of an already-tracked pointer (for example, storing it in a container or calling `heap_free` inside). This satisfies the static auditor at the call site without adding a second runtime free hook.
+- `-> @alloc *u8` (or `-> @alloc("dom", sz) *u8`), `@free p: *u8` (or `@free("dom") p: *u8`), `-> @realloc("dom", ptr, new_size) *u8`: put these on low-level allocator primitives (for example, wrappers around `os_mmap`/`os_munmap` or third-party C FFI allocators). Both the static auditor and the runtime verifier hook calls to these functions.
+- `@consume p: *u8`: put this on higher-level wrappers that take ownership of an already-tracked pointer (for example, storing it in a container or calling `heap_free` inside). This satisfies the static auditor at the call site without adding a second runtime free hook.
 
 ```ficsh
 import std.os
 import std.mem
 
-@alloc
-fn page_alloc(bytes: i64) -> *u8 {
+fn page_alloc(bytes: i64) -> @alloc("page", bytes) *u8 {
     return os_mmap(bytes)
 }
 
-@free(0)
-fn page_free(p: *u8, bytes: i64) {
+fn page_free(@free("page") p: *u8, bytes: i64) {
     os_munmap(p, bytes)
 }
 
-@consume(0)
-fn release_buffer(p: *u8) {
+fn release_buffer(@consume p: *u8) {
     heap_free(p)
 }
 
@@ -79,9 +76,7 @@ fn main() -> i64 {
 }
 ```
 
-Parameter indices in `@free(i)`, `@consume(i)`, and `@realloc(i)` are 0-based (omitting `(i)` defaults to `0`). Unannotated calls like `inspect(p)` are treated as non-consuming reads.
-
-Note: the runtime verifier captures `arg[0]` as the allocation size for `@alloc` and `arg[1]` for `@realloc` when that argument is an integer.
+Unannotated calls like `inspect(p)` are treated as non-consuming reads.
 
 ### Helpers That Can Fail
 
@@ -97,17 +92,15 @@ The same applies to threads: after `if !thread_valid(t)`, the thread never start
 
 ### Lock and Unlock Wrappers
 
-A function that locks or unlocks on behalf of its caller must say so, because the auditor otherwise reports it as a forgotten unlock (or an unlock of something not held):
+A function that locks or unlocks on behalf of its caller must say so inline on the lock parameter, because the auditor otherwise reports it as a forgotten unlock (or an unlock of something not held):
 
 ```ficsh
-@lock_acquire(kind="mutex", arg=0)
-fn audio_lock(a: *Audio) { mutex_lock(&a.mtx) }
+fn audio_lock(@acquire("mutex") a: *Audio) { mutex_lock(&a.mtx) }
 
-@lock_release(kind="mutex", arg=0)
-fn audio_unlock(a: *Audio) { mutex_unlock(&a.mtx) }
+fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 ```
 
-`kind` is `"mutex"`, `"spinlock"`, `"rwlock_rd"`, or `"rwlock_wr"`, and `arg` is the 0-based parameter that holds the lock. Callers are then checked for a missing unlock as usual.
+The lock kind is `"mutex"`, `"spinlock"`, `"rwlock_rd"`, or `"rwlock_wr"` (plus `@try_acquire("...")` for try-locks). Callers are then checked for a missing unlock as usual.
 
 ### Functions Looked Up at Run Time
 
@@ -167,12 +160,12 @@ Trap messages name the specific failure (`slice index out of bounds`, `null poin
 - `--cpu=x86-64-v2`: adds SSSE3, SSE4.1 (`pmulld`), SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF.
 - `--cpu=x86-64-v3`: adds AVX, AVX2 (`f32x8`, `i32x8`), FMA3, BMI1/2, LZCNT, MOVBE, F16C.
 - `--cpu=lse` (alias `armv8.1-a`): adds ARMv8.1-A LSE atomic instructions on AArch64.
-- `--cpu=apple-m1`: enables ARMv8.1-A LSE and uses `isb` for `asm { "pause" }`.
+- `--cpu=apple-m1`: enables ARMv8.1-A LSE and uses `isb` for `@pause()`.
 - `--cpu=native`: detects host CPU features at compile time.
 
 Other codegen flags:
 - `--fast-math`: opts in to relaxed floating-point rewrites such as FMA contraction (strict IEEE-754 is the default).
-- `--single-threaded`: sets `@cfg(threading == "single")` and compiles out allocator and runtime-verifier locks. Do not spawn threads or call `mem_enable_mt()` in binaries built with this flag.
+- `--single-threaded`: sets `when threading == "single"` and compiles out allocator and runtime-verifier locks. Do not spawn threads or call `mem_enable_mt()` in binaries built with this flag.
 - `--shared`, `--soname <name>`, `--install-name <path>`, `--sign-id <id>`: emit `.so` / `.dylib` libraries exporting `@export` functions and customize ELF SONAME, Mach-O install name, or Mach-O ad-hoc signature identifier.
 
 ## 5. Compiler Introspection and Binary Inspection

@@ -33,7 +33,7 @@ Low-level OS primitives backed by direct syscalls on Linux/Android, `libSystem.B
 
 - File descriptors: `OS_STDIN = 0`, `OS_STDOUT = 1`, `OS_STDERR = 2`
 - Open access modes: `OS_O_RDONLY = 0`, `OS_O_WRONLY = 1`, `OS_O_RDWR = 2`
-- Open flags (OS-adjusted via `@cfg`): `OS_O_CREAT` (`0x200` on macOS, `0x40` elsewhere), `OS_O_TRUNC` (`0x400` on macOS, `0x200` elsewhere), `OS_O_APPEND` (`0x8` on macOS, `0x400` elsewhere), `OS_O_WRONLY_CREAT_TRUNC` (`0x601` on macOS, `0x241` elsewhere)
+- Open flags (OS-adjusted via `when`): `OS_O_CREAT` (`0x200` on macOS, `0x40` elsewhere), `OS_O_TRUNC` (`0x400` on macOS, `0x200` elsewhere), `OS_O_APPEND` (`0x8` on macOS, `0x400` elsewhere), `OS_O_WRONLY_CREAT_TRUNC` (`0x601` on macOS, `0x241` elsewhere)
 - Memory/clock constants: `OS_PROT_RW = 3`, `OS_MAP_PRIV_ANON` (`0x1002` on macOS, `0x22` elsewhere), `OS_CLOCK_MONOTONIC` (`6` on macOS, `1` elsewhere)
 
 ### Functions
@@ -115,13 +115,13 @@ fn main() -> i64 {
 
 ### Heap Allocator
 
-| Signature | Attributes | Behavior |
-|---|---|---|
-| `heap_alloc(size: i64) -> *u8` | `@alloc` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class). |
-| `heap_free(ptr: *u8)` | `@free(0)` | Frees a block from `heap_alloc`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
-| `heap_realloc(ptr: *u8, new_size: i64) -> *u8` | `@realloc(0)` | Allocates `new_size`, copies `min(old_req, new_size)` bytes, and frees `ptr`. If `ptr == null`, acts as `heap_alloc`. |
-| `mem_enable_mt()` | - | Enables allocator and runtime-verifier locks. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
-| `mem_is_mt() -> bool` | - | Reports whether multithreaded locking is active (always `false` under `--single-threaded`). |
+| Signature | Behavior |
+|---|---|
+| `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class). |
+| `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
+| `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Allocates `new_size`, copies `min(old_req, new_size)` bytes, and frees `ptr`. If `ptr == null`, acts as `heap_alloc`. |
+| `mem_enable_mt()` | Enables allocator and runtime-verifier locks. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
+| `mem_is_mt() -> bool` | Reports whether multithreaded locking is active (always `false` under `--single-threaded`). |
 
 ### Bump Allocator (`struct Arena`)
 
@@ -218,10 +218,9 @@ Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`.
 
 Atomics, OS threads, locks, channels, thread pool, and `parallel_for` across Linux (`libc.so.6` pthreads + kernel futex), Android (`libc.so` pthreads + kernel futex), macOS 14.4+ (`libSystem.B.dylib` pthreads + `os_sync_wait_on_address`), and Windows (`kernel32.dll` `CreateThread` + `SRWLOCK` / `CONDITION_VARIABLE`). See [docs/concurrency.md](concurrency.md) for memory-model details.
 
-### Ordering Constants and Fences
+### Hardware Fences and Spin Hint
 
-- `ORDER_RELAXED = 0`, `ORDER_ACQUIRE = 1`, `ORDER_RELEASE = 2`, `ORDER_ACQ_REL = 3`, `ORDER_SEQ_CST = 4`
-- `sync_mfence()`, `sync_lfence()`, `sync_sfence()`, `sync_pause()`
+- `sync_mfence()`, `sync_lfence()`, `sync_sfence()`, `sync_pause()` (thin wrappers over `@mfence()`, `@lfence()`, `@sfence()`, `@pause()`)
 
 ### Atomic Wrapper Types
 

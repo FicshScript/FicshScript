@@ -31,43 +31,41 @@ Operation A happens-before B if A is sequenced before B on the same thread, if A
 
 ## 2. Atomic Intrinsics and Memory Orderings
 
-### Ordering Constants
+### Memory Ordering Tags
 
-Defined in `std/sync.fsc` and accepted as compile-time integer constants (`0..4`) by atomic intrinsics:
+All 11 `@atomic_*` intrinsics take explicit contextual ordering tags (not integer constants or keywords):
 
-```ficsh
-const ORDER_RELAXED = 0  // Atomicity only
-const ORDER_ACQUIRE = 1  // Prevents later memory ops moving before this op
-const ORDER_RELEASE = 2  // Prevents earlier memory ops moving after this op
-const ORDER_ACQ_REL = 3  // Acquire + release (RMW and fences)
-const ORDER_SEQ_CST = 4  // Sequential consistency (default for shorthand intrinsics)
-```
+- `relaxed` — Atomicity only
+- `acquire` — Prevents later memory ops moving before this op
+- `release` — Prevents earlier memory ops moving after this op
+- `acq_rel` — Acquire + release (RMW and fences)
+- `seq_cst` — Sequential consistency
 
 ### Supported Types and Alignment
 
-- Widths: naturally aligned 8-bit (`i8`, `u8`, `bool`), 16-bit (`i16`, `u16`), 32-bit (`i32`, `u32`), 64-bit (`i64`, `u64`, `isize`, `usize`), and 64-bit pointers (`*T`, `*const T`, `*void`).
+- Widths: naturally aligned 8-bit (`i8`, `u8`, `bool`), 16-bit (`i16`, `u16`), 32-bit (`i32`, `u32`), 64-bit (`i64`, `u64`), and 64-bit pointers (`*T`, `*const T`, `*void`).
 - Targets must be naturally aligned (`alignof(T)`). Unaligned atomics are undefined behavior.
-- `atomic_load`, `atomic_store`, `atomic_xchg`, `atomic_cas`, and `atomic_cas_val` accept `**T` directly and preserve `*T` types. `atomic_fetch_add/sub/and/or/xor` apply to integer and `bool` types (not pointers).
+- `@atomic_load` accepts `*T` or `*const T`; mutating atomics require a mutable `*T`. `@atomic_load`, `@atomic_store`, `@atomic_xchg`, `@atomic_cas`, and `@atomic_cas_val` accept `**T` directly and preserve `*T` types. `@atomic_fetch_add/sub/and/or/xor` apply to integer and `bool` types (not pointers).
 
 ### Valid Ordering Combinations
 
-Ordering arguments must be compile-time integer constants. Invalid orderings are compile errors:
+Invalid orderings are compile errors:
 
-| Intrinsic | Valid Orderings | Default (shorthand) |
-|---|---|---|
-| `atomic_load` / `atomic_load_ord` | `RELAXED`, `ACQUIRE`, `SEQ_CST` | `SEQ_CST` |
-| `atomic_store` / `atomic_store_ord` | `RELAXED`, `RELEASE`, `SEQ_CST` | `SEQ_CST` |
-| `atomic_xchg` / `atomic_xchg_ord` | `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST` | `SEQ_CST` |
-| `atomic_fetch_add/sub/and/or/xor` (`_ord`) | `RELAXED`, `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST` | `SEQ_CST` |
-| `atomic_cas` / `atomic_cas_val` (`_ord`) | `succ`: any of 0..4; `fail`: `RELAXED`, `ACQUIRE`, or `SEQ_CST`, with `fail <= succ` (`succ == RELEASE` requires `fail == RELAXED`; `succ == ACQ_REL` rejects `fail == SEQ_CST`) | `SEQ_CST`, `SEQ_CST` |
-| `atomic_fence` / `atomic_fence_ord` | `ACQUIRE`, `RELEASE`, `ACQ_REL`, `SEQ_CST` | `SEQ_CST` |
+| Intrinsic | Valid Orderings |
+|---|---|
+| `@atomic_load(ptr, ord)` | `relaxed`, `acquire`, `seq_cst` |
+| `@atomic_store(ptr, val, ord)` | `relaxed`, `release`, `seq_cst` |
+| `@atomic_xchg(ptr, val, ord)` | `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst` |
+| `@atomic_fetch_add/sub/and/or/xor(ptr, val, ord)` | `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst` |
+| `@atomic_cas(ptr, exp_ptr, des, succ, fail)` / `@atomic_cas_val(ptr, exp, des, succ, fail)` | `succ`: any of the 5 tags; `fail`: `relaxed`, `acquire`, or `seq_cst`, with `fail <= succ` (`succ == release` requires `fail == relaxed`; `succ == acq_rel` rejects `fail == seq_cst`) |
+| `@atomic_fence(ord)` | `acquire`, `release`, `acq_rel`, `seq_cst` |
 
 ### Compare-Exchange Semantics
 
 Both CAS intrinsics are strong (no spurious failures):
 
-- `atomic_cas(ptr: *T, expected: *T, desired: T) -> bool` (and `atomic_cas_ord(..., succ, fail)`): compares `*ptr == *expected`. On match, writes `desired` to `*ptr` (`succ`) and returns `true`. On mismatch, writes the observed value into `*expected` (`fail`) and returns `false`.
-- `atomic_cas_val(ptr: *T, expected: T, desired: T) -> T` (and `atomic_cas_val_ord(..., succ, fail)`): compares `*ptr == expected`, writes `desired` if equal, and always returns the previous value read from `*ptr`.
+- `@atomic_cas(ptr: *T, expected: *T, desired: T, succ, fail) -> bool`: compares `*ptr == *expected`. On match, writes `desired` to `*ptr` (`succ`) and returns `true`. On mismatch, writes the observed value into `*expected` (`fail`) and returns `false`.
+- `@atomic_cas_val(ptr: *T, expected: T, desired: T, succ, fail) -> T`: compares `*ptr == expected`, writes `desired` if equal, and always returns the previous value read from `*ptr`.
 
 ## 3. Atomic IR and Backend Lowering
 
@@ -119,10 +117,10 @@ See [docs/stdlib.md](stdlib.md#stdsync) for the full `std.sync` API reference.
 
 - Default builds: `std/mem.fsc` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt.fsc` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
 - Startup mode and publication:
-  - In normal executables, locking stays inactive until multithreaded mode is published, avoiding lock overhead in single-threaded code. `thread_spawn` and `thread_spawn_raw` call `mem_enable_mt()` (`seq_cst` store + `rt_enable_mt()`) before starting the OS thread.
+  - In normal executables, locking stays inactive until multithreaded mode is published, avoiding lock overhead in single-threaded code. `thread_spawn` and `thread_spawn_raw` call `mem_enable_mt()` (`seq_cst` store + `@rt_enable_mt()`) before starting the OS thread.
   - In `--shared` libraries (`.so` / `.dylib`) built without `--single-threaded`, both `g_mem_mt_enabled` and `__ficsh_rt_mt_on` start initialized to `1` in `.data`, so host threads calling exported functions are immediately thread-safe without needing an init constructor.
   - External threads in executables (for example, C FFI callbacks running on an audio or driver thread): call `mem_enable_mt()` once during single-threaded startup before any foreign thread can enter FicshScript code.
-- Single-threaded builds (`--single-threaded`): sets `@cfg(threading == "single")` and omits locking instructions from both `std/mem.fsc` and `<ficsh_rt>`.
+- Single-threaded builds (`--single-threaded`): sets `when threading == "single"` and omits locking instructions from both `std/mem.fsc` and `<ficsh_rt>`.
 - Growable verifier tables: `<ficsh_rt>` starts in `.bss` (8,192 slots, zero startup `mmap`) and grows/compacts dynamically via direct OS memory allocation under internal locks whenever load exceeds 70%, avoiding re-entrancy with `heap_alloc`.
 
 ## 6. Planned Thread-Local Storage (`@thread_local`)

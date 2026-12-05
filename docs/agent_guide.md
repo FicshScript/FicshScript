@@ -7,34 +7,33 @@ This is a self-contained reference for AI coding agents writing FicshScript (`.f
 FicshScript looks superficially like a mix of Rust, Zig, and C, so agents commonly hallucinate features from those languages. Do NOT generate any of the following:
 
 - **No methods, `impl` blocks, `self`, traits, interfaces, or operator overloading.** All operations on structs are free functions (`vec_push[i64](&v, 10)`, never `v.push(10)`). Only built-in SIMD types have static methods (`f32x4.splat(...)`).
-- **No generic type inference.** Always supply explicit `[T]` arguments at every call, struct literal, and type annotation (`swap[i64](&a, &b)`, `Vec[i64]`, `Pair[i64, f64] { ... }`). Max 4 type parameters per generic declaration.
-- **No integer literal suffixes.** Never write `0u64`, `10u8`, or `1i32` (they lex as two tokens and fail). Write `0 as u64`, `10 as u8`, `1 as i32`. Only float suffixes `f32` and `f64` exist (`1.5f32`, `2f64`).
+- **No generic type inference.** Always supply explicit `[T]` arguments at every call, struct literal, and type annotation (`swap[i64](&a, &b)`, `Vec[i64]`, `Pair[i64, f64] { ... }`). Max 8 type parameters per generic declaration.
 - **No local array literals or slice literals.** `[1, 2, 3]` ONLY works in global `const`/`var` initializers, NOT inside functions. Inside functions, declare `var a: [3]i64` (zero-initialized) and assign `a[0] = 1; a[1] = 2; a[2] = 3`. Build slices via `a[0..3]` or `ptr[0..n]`.
-- **No built-in `string` / `str` type.** String literals have type `*u8` (NUL-terminated in `.rodata`). Use `*const u8` / `*u8` for C-strings, `[]u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
+- **No built-in `string` / `str` type.** String literals have type `*const u8` (NUL-terminated in `.rodata`). Use `*const u8` for read-only C-strings, `*u8` for mutable buffers, `[]u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
 - **No `const` with string literals.** `const S = "hi"` is a compile error (`eval_const_expr` only folds scalars/enums/layout queries). Use a helper `fn` returning `"hi"` or a local `let`.
-- **No `\xHH`, `\u{...}`, or octal escapes.** Only `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` work. `\x41` produces literal `"x41"`. Construct arbitrary bytes with `u8` values (`0x1B as u8`).
+- **No `\xHH`, `\u{...}`, or octal escapes.** Only `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` work. `\x41` produces literal `"x41"`. Construct arbitrary bytes with `u8` values (`0x1Bu8`).
 - **No octal integer prefix (`0o755`).** Only decimal, hex (`0xFF`), and binary (`0b1010`).
-- **No `var p: *T = 0` inside functions.** Use `null` or `null as *T` (only globals accept `= 0` for pointers).
-- **No closures, lambdas, nested functions, tuples, destructuring, tagged unions, exceptions, `goto`, `do-while`, `loop`, `switch`, `++`, `--`, `::`, `..=`, or ternary `?:`.**
-- **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms.
-- **No `for x in collection`.** `for` ONLY supports `for i in lo..hi { ... }` (`i` is `i64`, half-open signed `<`, step `+1`, `hi` evaluated once).
-- **No mutating `let` bindings or dropping `const`.** `let` is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
-- **No `@cfg` on `import`.** Import scanning runs before `@cfg` evaluation, so `@cfg(os == "windows") import win_mod` still tries to open `win_mod.fsc` on Linux. Put `@cfg` on declarations inside the imported file instead.
+- **No `var p: *T = 0` anywhere (local or global).** Use `null`, `null as *T`, or omit the initializer on `var` (`var p: *T` zero-initializes to `null`).
+- **No `pub`, `static`, `isize`, or `usize`.** Use `i64`/`u64` directly; top-level symbols in loaded files are visible across modules.
+- **No closures, lambdas, nested functions, tuples, destructuring, tagged unions, exceptions, `goto`, `do-while`, `switch`, `++`, `--`, `::`, `..=`, or ternary `?:`.**
+- **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms. Every `match` arm requires `{ ... }`.
+- **No mutating `let` bindings or dropping `const`.** `let` always requires `= expr` and is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
 - **No local `const`.** `const` is top-level only; use `let` inside functions.
 
 ## 2. Syntax, Precedence, and Quirks
 
-### Keywords (35)
-`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `syscall`, `import`, `extern`, `asm`, `static`, `noalias`, `pub`, `comptime`, `match`, `__cpuid`, `__xgetbv`.
+### Keywords (31)
+`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 
-(`pub` and `static` are accepted no-ops; all top-level symbols in loaded files are visible across modules.)
+(Legacy `syscall`, `comptime`, `__cpuid`, `__xgetbv` remain accepted during `26.1.3.1`, superseded by `@syscall`, `when`, `@cpuid`, `@xgetbv`.)
 
 ### Comments and Separators
 - `// line comment` and non-nesting `/* block comment */`.
 - Semicolons `;` are optional statement separators (use `;` for multiple statements on one line).
+- Commas `,` are required between `struct`/`union`/`enum` fields/variants and struct literal fields. Optional trailing commas are accepted in `struct`/`union`/`enum` definitions, struct literals, parameter lists, call arguments, and generic type lists.
 - **Newline rules to respect:**
   1. Never start a wrapped expression line with binary `*` (`foo()\n*p = 1` splits into two statements). Put `*` at the end of the previous line.
-  2. Bare `defer stmt` ends at the newline; use `defer { ... }` for multi-line defers.
+  2. Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; use `defer { ... }` for multi-statement defers.
   3. Put `(` on the same line as a callee.
 
 ### Operator Precedence (Lowest to Highest)
@@ -53,11 +52,11 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 13. Prefix unary: `-`, `!`, `~`, `&`, `*`
 14. Postfix: `.field` (struct/union, single-level `*Struct` auto-deref, slice `.ptr`/`.len`), `[idx]` (index / SIMD const lane extract), `[lo..hi]` (subslice), `(args...)`
 
-**Critical cast and arithmetic traps:**
+**Literals, casts, and strict typing rules:**
+- Integer literals accept optional explicit suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `10u8`, `-128i8`). Unsuffixed integer and float literals adapt automatically to the expected target type in declarations, assignments, calls, returns, and binary operations (range-checked at compile time; unconstrained defaults are `i64` and `f64`).
 - `a + b as i64` parses as `a + (b as i64)`. Always parenthesize compound expressions before `as`: `(a + b) as u32`, `(&x) as *void`.
-- Binary arithmetic inherits the **left operand's type** (no C integer promotion). `var b: u8 = 200 as u8; b + 100` stays `u8`; cast first: `(b as i64) + 100`.
-- Comparisons (`<`, `<=`, `>`, `>=`) become **unsigned** if either operand is unsigned (`u8..u64`, `bool`, `*T`). Never compare a possibly negative `i64` against a `u64` without casting.
-- Float literals must begin with a digit (`0.5`, not `.5`). Integer-to-float and float-to-integer assignments/calls/returns require explicit `as`.
+- Assignments, calls, returns, and binary arithmetic/bitwise/comparison operators require matching operand types — there is no implicit int-to-int or float-to-float widening/narrowing between typed expressions (cast explicitly with `as`). Shift counts (`<<`, `>>`) accept any integer type without coercing the left operand.
+- Float literals must begin with a digit (`0.5`, not `.5`). Integer-to-float and float-to-integer conversions require explicit `as`.
 
 ### Declarations and Control Flow
 ```ficsh
@@ -74,6 +73,7 @@ enum Mode { Idle = 0, Run, Stop = 10 } // Mode and Mode.Run are both i64
 
 @packed struct Hdr { tag: u8, id: u32 }
 @align(64) struct Pad { val: i64 }
+@align(64) var g_counter: i64 = 0
 union Bits { f: f32, u: u32 }
 struct Pair[A, B] { first: A, second: B }
 
@@ -81,49 +81,58 @@ fn add(a: i64, b: i64) -> i64 { return a + b }
 fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
 ```
 
-- Local `var x: T` without initializer is **always zero-initialized**.
+- Local `var x: T` without initializer is **always zero-initialized**. `let` always requires `= expr`.
 - `if cond { ... } else if cond2 { ... } else { ... }` (braces required; parens around `cond` optional).
-- `while cond { ... }` and `for i in lo..hi { ... }` (braces required).
-- `match x { Enum.A => { ... } 2, 3 => { ... } 4 => y = 1 _ => { ... } }`: scalar `i64`/int equality only, constant patterns (`eval_const_expr`), evaluated top-to-bottom, no fallthrough, put `_` last.
+- `while cond { ... }` and `loop { ... }` (infinite loop; does not fall through without `break`).
+- `for` loops:
+  - Range: `for i in lo..hi [by step] [rev] { ... }` (`i: i64`, half-open `[lo, hi)`, positive `step`, `rev` visits the exact reverse sequence).
+  - Collection (`[]T` or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On immutable `let` or `.rodata` `const` arrays, `&x` binds `*const T`.
+- `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: scalar integer equality only, constant patterns (`eval_const_expr`), braces required on every arm, evaluated top-to-bottom, no fallthrough, put `_` last.
 - `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return` (after evaluating the return value).
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers
 - `&arr` on `[N]T` yields `*T` (or `*const T`), NOT `*[N]T`. Pass `&arr[0]` or `&arr` when a `*T` is expected.
 - Slice `[]T` is `{ ptr: *T, len: i64 }`. Create from array, pointer, or slice via `base[lo..hi]`. Both `.ptr` and `.len` are readable and assignable.
-- Struct literal: `Point { x: 1, y: 2 }` (omitted fields are zero-initialized).
-- Global struct literal initializer quirk: fields inside global `var g: S = S { ... }` only accept scalar `eval_const_expr()` values (not nested arrays/structs), whereas global `[...]` array initializers recurse cleanly.
+- Struct literal: `Point { x: 1, y: 2 }` (commas required between fields, optional trailing comma; omitted fields are zero-initialized). Global `const`/`var` initializers support recursive nested structs and arrays.
 - Pointer auto-deref: `p.field` works on `*Struct` (single level only, not `**Struct`). Indexing `p[0]` works on any `*T` (and is often cleaner than `*p`).
-- Function pointer type: `fn(T1, T2) -> Ret` (omit `-> Ret` for `void`; no parameter names in the type). Assign any concrete defined `fn` by name (`let cb: fn(i64, i64) -> i64 = add`). Cannot take a function pointer to an `extern` or generic function directly (wrap it in a small concrete `fn`).
+- Function pointer type: `fn(T1, T2) -> Ret` (omit `-> Ret` for `void`; no parameter names in the type; optional inline ownership effects `fn(i64) -> @alloc *u8`, `fn(@free *u8)`, `fn(@consume *u8)`, `fn(@realloc *u8, i64) -> *u8`). Assign any concrete defined `fn` by name (`let cb: fn(i64, i64) -> i64 = add`). Cannot take a function pointer to an `extern` or generic function directly (wrap it in a small concrete `fn`).
 - Foreign function pointer type: `extern fn(T1, T2) -> Ret`, for functions looked up at run time (`dlsym`, `GetProcAddress`, `glXGetProcAddress`). A plain `fn(...)` pointer to such a function traps in `--memory=strict`. A `fn` converts to `extern fn` implicitly; the reverse needs an explicit `as`.
 
-## 3. Attributes and Conditional Compilation
+## 3. Attributes, Inline Contracts, and Conditional Compilation
 
-### Attributes
+### Declaration Attributes
 Attach directly above a top-level declaration:
 
 | Attribute | Applies To | Effect |
 |---|---|---|
 | `@packed` | `struct`, `union` | 1-byte field alignment, no tail padding |
-| `@align(N)` | `struct`, `union` | Minimum alignment `N` |
-| `@inline`, `@inline(always)`, `@inline(never)` | `fn`, generic `fn` | Controls inlining |
+| `@align(N)` | `struct`, `union`, global `var` | Minimum alignment `N` |
+| `@inline(always)`, `@inline(never)` | `fn`, generic `fn` | Controls inlining |
 | `@hot`, `@cold` | `fn` (non-generic) | Hints inliner budget |
-| `@abi("sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Calling convention override |
-| `@link_name("c_sym")` | `extern fn` only | Foreign symbol name (ignored on defined `fn`s) |
+| `@abi("c" \| "sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Calling convention override |
+| `@link_name("c_sym")` | `extern fn` only | Foreign symbol name |
 | `@export` | `fn` (non-generic) | Exports symbol in `.so` / `.dylib` (`--shared`) |
-| `@cfg(cond)` | Any top-level decl | Skips decl when false (multiple `@cfg` AND together) |
-| `@alloc` | `fn`, `extern fn` | Tracks returned pointer (static + runtime; captures `arg[0]` size) |
-| `@free(i)` | `fn`, `extern fn` | Marks 0-based param `i` (default `0`) freed (static + runtime) |
-| `@consume(i)` | `fn`, `extern fn` | Marks param `i` ownership-consumed (static auditor only; no runtime hook) |
-| `@realloc(i)` | `fn`, `extern fn` | Marks param `i` reallocated + return newly allocated (captures `arg[1]` size) |
-| `@lock_acquire(kind="mutex", arg=0)`, `@lock_release(kind="mutex", arg=0)` | `fn`, `extern fn` | Function locks / unlocks for its caller; required on lock wrappers |
-
 | `@no_bounds_check` | `fn`, generic `fn` | Disables runtime slice/array bounds-check codegen in the function body |
+| `@allow(mem_...)` | `fn`, generic `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 
 (Keep `@no_bounds_check` separate from `@allow(...)`: `@no_bounds_check` changes runtime codegen, while `@allow(...)` only suppresses static memory-auditor diagnostics.)
 
-### `@cfg(...)` and `comptime if`
-Boolean operators: `||`, `&&`, `!`, `(...)`, `key == "val"`, `key != "val"`. Untaken `comptime if` branches are not type-checked.
+### Inline Parameter & Return Contracts
+Contracts sit directly on the parameter or return type in `fn` and `extern fn` signatures (and `extern fn` parameters must be named):
+- **Parameter contracts** (before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
+- **Return contracts** (after `->`, before return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`.
+
+```ficsh
+fn page_alloc(bytes: i64) -> @alloc("page", bytes) *u8 { return os_mmap(bytes) }
+fn page_free(@free("page") p: *u8, bytes: i64) { os_munmap(p, bytes) }
+fn release_buf(@consume p: *u8) { heap_free(p) }
+fn audio_lock(@acquire("mutex") a: *Audio) { mutex_lock(&a.mtx) }
+fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
+```
+
+### Conditional Compilation (`when`)
+`when cond { ... } [else when cond2 { ... }]* [else { ... }]` works at both top level (including conditional `import`s) and inside functions. Boolean operators: `||`, `&&`, `!`, `(...)`, `key == "val"`, `key != "val"`. Untaken branches are lexically skipped (imports are not loaded and code is not type-checked).
 
 | Key | Valid String Values |
 |---|---|
@@ -133,15 +142,19 @@ Boolean operators: `||`, `&&`, `!`, `(...)`, `key == "val"`, `key != "val"`. Unt
 | `feature` | `"sse4_1"`, `"popcnt"`, `"avx2"`, `"fma"`, `"bmi1"`, `"lzcnt"`, `"neon"`, `"lse"` |
 | `threading` | `"multi"` (default), `"single"` (`--single-threaded`) |
 | `output` | `"exe"` (default), `"shared"` (`--shared`) |
+| `memory` | `"off"`, `"fast"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"` |
 
-## 4. Builtins, SIMD, Inline Asm, and Atomics
+## 4. Intrinsics, SIMD, Raw `asm`, and Atomics
 
-### Builtins
+### Builtins & `@intrinsics`
 - Layout: `sizeof(T) -> i64`, `alignof(T) -> i64`, `offsetof(S, field) -> i64` (valid in `const` and runtime expressions).
-- Math: `sqrt(x) -> f32 | f64`, `fma(a, b, c) -> f32 | f64` (requires AArch64 or x86-64 `--cpu=x86-64-v3`/`native` FMA).
-- System: `syscall(num [, a1..a6]) -> i64` (max 7 args; Linux/Android kernel ABI).
-- x86-64 CPUID: `__cpuid(leaf, subleaf, out_u32_4) -> i64`, `__xgetbv(xcr) -> u64` (x86-64 only).
-- Runtime verifier MT hook: `rt_enable_mt()` (prefer `mem_enable_mt()` from `std.mem`, which enables both allocator and verifier).
+- Math: `@sqrt(x) -> f32 | f64`, `@fma(a, b, c) -> f32 | f64` (requires AArch64 or x86-64 `--cpu=x86-64-v3`/`native` FMA).
+- System: `@syscall(num [, a1..a6]) -> i64` (max 7 args; Linux/Android kernel ABI).
+- Hardware ops:
+  - Portable: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@trap()`, `@rdtsc() -> u64`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`.
+  - Feature-gated on x86-64 (baseline on AArch64): `@popcnt(x: u64) -> u64` (`x86-64-v2+`), `@lzcnt(x: u64) -> u64` (`x86-64-v3+`), `@tzcnt(x: u64) -> u64` (`x86-64-v3+`).
+  - x86-64 only: `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out_u32_4) -> i64`, `@xgetbv(xcr) -> u64`.
+- Runtime verifier MT hook: `@rt_enable_mt()` (prefer `mem_enable_mt()` from `std.mem`, which enables both allocator and verifier).
 
 ### SIMD
 - Baseline 128-bit (x86-64 SSE2 & AArch64 NEON): `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16`.
@@ -151,25 +164,23 @@ Boolean operators: `||`, `&&`, `!`, `(...)`, `key == "val"`, `key != "val"`. Unt
 - Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64).
 - Lane read: `v[const_idx]` (constant index only, read-only rvalue).
 
-### Inline Assembly (`asm { ... }`, statement only)
-Syntax: `asm { "mnemonic" [: "=r"(out_u64) [: "r"(in_val)]] }`, or raw encoding `asm { "db" 0x90, ... }` (x86-64) / `asm { "dw" 0xD503201F, ... }` (AArch64).
-- Portable: `"nop"`, `"pause"`, `"mfence"`, `"lfence"`, `"sfence"`, `"int3"`, `"rdtsc"` (out `u64`), `"bswap64"` (out, in), `"bswap32"` (out, in).
-- Feature-gated on x86-64 (baseline on AArch64): `"popcnt"` (`x86-64-v2+`), `"lzcnt"` (`x86-64-v3+`), `"tzcnt"` (`x86-64-v3+`).
-- x86-64 only: `"cpuid"` (out, opt in leaf), `"bsr"` (out, in), `"bsf"` (out, in), `"db"`.
-- AArch64 only: `"dw"`.
+### Raw Machine Code (`asm { ... }`, statement only)
+Use `@intrinsics` for named hardware operations; `asm { ... }` is strictly for raw instruction encoding:
+- x86-64: `asm { db 0x90, 0x90 }` (raw bytes).
+- AArch64: `asm { dw 0xD503201F }` (raw 32-bit instruction words).
 
-### Polymorphic Atomic Intrinsics
-Orderings (compile-time constant `0..4`, or `ORDER_*` from `std.sync`): `0=RELAXED`, `1=ACQUIRE`, `2=RELEASE`, `3=ACQ_REL`, `4=SEQ_CST`. Shorthands without `_ord` default to `SEQ_CST`.
-- Naturally aligned 8/16/32/64-bit ints, `bool`, and `*T` pointers:
-  - `atomic_load(p) -> T` / `atomic_load_ord(p, ord)` (`0, 1, 4`)
-  - `atomic_store(p, v)` / `atomic_store_ord(p, v, ord)` (`0, 2, 4`)
-  - `atomic_xchg(p, v) -> T` / `atomic_xchg_ord(p, v, ord)` (`0..4`)
-  - `atomic_cas(p, exp_ptr: *T, des: T) -> bool` / `atomic_cas_ord(p, exp_ptr, des, succ, fail)` (strong CAS; updates `exp_ptr[0]` on failure; `fail` in `{0,1,4}`, `fail <= succ`, `succ==2 => fail==0`, `succ==3 => fail!=4`)
-  - `atomic_cas_val(p, exp: T, des: T) -> T` / `atomic_cas_val_ord(p, exp, des, succ, fail)` (returns previous value)
+### Polymorphic `@atomic_*` Intrinsics
+All 11 atomic intrinsics take explicit contextual ordering tags: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`.
+- Naturally aligned 8/16/32/64-bit ints, `bool`, and `*T` pointers (`@atomic_load` also accepts `*const T`):
+  - `@atomic_load(p, ord) -> T` (`relaxed`, `acquire`, `seq_cst`)
+  - `@atomic_store(p, v, ord)` (`relaxed`, `release`, `seq_cst`)
+  - `@atomic_xchg(p, v, ord) -> T` (`relaxed`..`seq_cst`)
+  - `@atomic_cas(p, exp_ptr: *T, des: T, succ, fail) -> bool` (strong CAS; updates `exp_ptr[0]` on failure; `fail` in `{relaxed, acquire, seq_cst}`, `fail <= succ`, `succ==release => fail==relaxed`, `succ==acq_rel => fail!=seq_cst`)
+  - `@atomic_cas_val(p, exp: T, des: T, succ, fail) -> T` (returns previous value)
 - Naturally aligned ints and `bool` only (NOT pointers):
-  - `atomic_fetch_add/sub/and/or/xor(p, v) -> T` and `*_ord(p, v, ord)` (`0..4`)
+  - `@atomic_fetch_add/sub/and/or/xor(p, v, ord) -> T` (`relaxed`..`seq_cst`)
 - Fences:
-  - `atomic_fence()` / `atomic_fence_ord(ord)` (`1, 2, 3, 4` only; `0` is a compile error)
+  - `@atomic_fence(ord)` (`acquire`, `release`, `acq_rel`, `seq_cst`; `relaxed` is a compile error)
 
 ## 5. Standard Library Quick Reference (`std/`)
 
@@ -199,7 +210,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - `fmt_parse_i64(s: *const u8, out: *i64) -> bool`
 
 ### `std.mem`
-- Heap: `heap_alloc(size: i64) -> *u8` (`@alloc`), `heap_free(ptr: *u8)` (`@free(0)`), `heap_realloc(ptr: *u8, new_size: i64) -> *u8` (`@realloc(0)`), `mem_enable_mt()`, `mem_is_mt() -> bool`
+- Heap: `heap_alloc(size: i64) -> @alloc("heap", size) *u8`, `heap_free(@free("heap") ptr: *u8)`, `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8`, `mem_enable_mt()`, `mem_is_mt() -> bool`
 - Arena: `struct Arena { base: *u8, pos: i64, cap: i64 }`; `arena_init(a: *Arena, cap: i64)`, `arena_destroy(a: *Arena)`, `arena_reset(a: *Arena)`, `arena_push(a: *Arena, size: i64, align: i64) -> *u8`
 - Generational Pool: `struct Handle[T] { idx: u32, gen: u32 }`, `struct Pool[T] { data: *T, gens: *u32, alive: *u8, cap: i64, count: i64 }`; `pool_init[T](p, cap)`, `pool_destroy[T](p)`, `pool_insert[T](p, val) -> Handle[T]`, `pool_get[T](p, h) -> *T`, `pool_remove[T](p, h) -> bool`
 - Bytes/Strings: `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)`, `mem_set_bytes(dst: *u8, val: u8, len: i64)`, `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64`, `str_len(s: *const u8) -> i64`, `str_equal(a: *const u8, b: *const u8) -> bool`, `hash_fnv1a(p: *const u8, len: i64) -> u64`
@@ -215,7 +226,6 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - PRNG: `struct Rng64 { state: u64 }`; `rng_init(r: *Rng64, seed: u64)`, `rng_next(r: *Rng64) -> u64`
 
 ### `std.sync`
-- Constants: `ORDER_RELAXED = 0`, `ORDER_ACQUIRE = 1`, `ORDER_RELEASE = 2`, `ORDER_ACQ_REL = 3`, `ORDER_SEQ_CST = 4`
 - Fences: `sync_mfence()`, `sync_lfence()`, `sync_sfence()`, `sync_pause()`
 - Atomics: `AtomicBool` (`abool_*`), `AtomicI32` (`ai32_*`), `AtomicU32` (`au32_*`), `AtomicI64` (`ai64_*`), `AtomicU64` (`au64_*`), `AtomicPtr[T]` (`aptr_*[T]`) with `_load`, `_load_relaxed`, `_load_acquire`, `_store`, `_store_relaxed`, `_store_release`, `_xchg`, `_cas`, plus `_fetch_add`, `_fetch_add_relaxed`, `_fetch_sub`, `_fetch_and`, `_fetch_or`, `_fetch_xor` on integer atomics.
 - Threads: `struct Thread { handle: u64, valid: bool }`; `thread_spawn[T](work: fn(*T), ctx: *T) -> Thread`, `thread_spawn_raw(entry: fn(*void) -> *void, arg: *void) -> Thread`, `thread_valid(t) -> bool`, `thread_join(t: *Thread) -> bool`, `thread_detach(t: *Thread) -> bool`, `thread_yield()`, `thread_id() -> u64`, `cpu_count() -> i64`
@@ -249,9 +259,9 @@ Both the static auditor and `--memory=fast` are ON by default:
    defer heap_free(p)
    ```
    The static auditor understands `if p == null { return ... }` and `defer`, so early returns won't leak or warn.
-2. **Ownership-taking helpers need `@consume(idx)`:** Unannotated calls `helper(p)` are treated as non-consuming borrows. If `helper` frees `p` or takes ownership, annotate it with `@consume(0)` (do NOT use `@free(0)` on wrappers that call `heap_free` internally, or `--memory=fast` will double-hook the free).
-3. **Custom low-level allocators need `@alloc` / `@free(0)` / `@realloc(0)`.**
-4. **Lock wrappers need `@lock_acquire(kind="mutex", arg=0)` / `@lock_release(kind="mutex", arg=0)`.** Helpers that allocate into an out-parameter and return success or failure need no annotation.
+2. **Ownership-taking helpers need inline `@consume`:** Unannotated calls `helper(p)` are treated as non-consuming borrows. If `helper` frees `p` or takes ownership, annotate the parameter with `@consume` (`fn helper(@consume p: *u8)`) — do NOT use `@free` on wrappers that call `heap_free` internally, or `--memory=fast` will double-hook the free.
+3. **Custom low-level allocators need inline `@alloc` / `@free` / `@realloc`:** `fn my_alloc(n: i64) -> @alloc("dom", n) *u8`, `fn my_free(@free("dom") p: *u8)`, `fn my_realloc(p: *u8, n: i64) -> @realloc("dom", p, n) *u8`.
+4. **Lock wrappers need inline `@acquire("mutex")` / `@release("mutex")`:** `fn my_lock(@acquire("mutex") m: *MyMtx)`. Helpers that allocate into an out-parameter and return success or failure need no annotation.
 5. **Never leave heap allocations unfreed at exit.** Under `--memory=fast`, even a clean `return 0` becomes exit code `134` with a leak report if any `heap_alloc` block is still live at process exit.
 6. **Pointer casts on `heap_alloc`:** `let arr = heap_alloc(n * sizeof(i64)) as *i64` -> free with `heap_free(arr as *u8)`.
 7. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
