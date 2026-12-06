@@ -375,6 +375,151 @@ fn main() -> i64 {
     return p[0] as i64
 }'
 
+# Phase 0 bugfix regressions:
+# 1. @writes(len) (os_read) must NOT falsely mark entire buffer initialized on short read / EOF
+expect_trap "strict_writes_short_read_uninit" "--memory=strict --no-mem-audit" "uninitialized" '
+import std.os
+import std.mem
+fn main() -> i64 {
+    let buf = heap_alloc(32)
+    let fd = os_open("/dev/null", OS_O_RDONLY, 0)
+    if fd < 0 { heap_free(buf); return 1 }
+    let n = os_read(fd, buf, 32)
+    os_close(fd)
+    let v = buf[0] as i64
+    heap_free(buf)
+    return n + v
+}'
+
+# 2. @writes_all(len) (mem_set_bytes) initializes entire buffer cleanly in --memory=strict
+expect_pass "strict_writes_all_init_ok" "--memory=strict" '
+import std.mem
+fn main() -> i64 {
+    let buf = heap_alloc(32)
+    mem_set_bytes(buf, 7 as u8, 32)
+    let v = (buf[0] as i64) + (buf[31] as i64)
+    heap_free(buf)
+    if v != 14 { return 1 }
+    return 0
+}'
+
+# 3. AtomicCas(acquire, acquire) has imm=1|(1<<4)=17 >= ATOMIC_ACQ_REL; must decode succ=imm&15 (no bogus release HB!)
+expect_trap "tsan_cas_acq_acq_no_bogus_rel" "--memory=tsan --no-mem-audit" "data race" '
+import std.sync
+import std.os
+var g_data: i64 = 0
+var g_flag: i64 = 0
+fn worker(arg: *void) -> *void {
+    g_data = 123
+    var exp: i64 = 0
+    @atomic_cas(&g_flag, &exp, 1, acquire, acquire)
+    return null
+}
+fn main() -> i64 {
+    var t = thread_spawn_raw(worker, null)
+    while @atomic_load(&g_flag, acquire) == 0 {
+        os_sleep_ms(1)
+    }
+    let v = g_data
+    thread_join(&t)
+    return v - 123
+}'
+
+# 4. Closed-world CFI (zero addr_taken fns): forged non-null fnptr traps CFI (15), null traps null (2)
+expect_trap "strict_closed_world_cfi_forged_nonnull" "--memory=strict --no-mem-audit" "CFI" '
+@inline(never)
+fn call_fp(x: i64) -> i64 {
+    let f = x as fn() -> i64
+    return f()
+}
+fn main() -> i64 {
+    return call_fp(4096)
+}'
+
+expect_trap "strict_closed_world_cfi_null" "--memory=strict --no-mem-audit" "null" '
+@inline(never)
+fn call_fp(x: i64) -> i64 {
+    let f = x as fn() -> i64
+    return f()
+}
+fn main() -> i64 {
+    return call_fp(0)
+}'
+
+# 5. Phase 1 regressions: overlapping RLE copy (no false-positive uninit trap), forward uninit read trap,
+#    provenance inv_off escape trap, and PM_SLAB256 exact 49152B OOB trap.
+expect_pass "strict_rle_overlap_copy_ok" "--memory=strict" '
+import std.mem
+@inline(never)
+fn rle_copy(out: *u8, op: i64, base: i64, mlen: i64) {
+    var k: i64 = 0
+    while k < mlen {
+        out[op + k] = out[base + k]
+        k += 1
+    }
+}
+fn main() -> i64 {
+    let buf = heap_alloc(4096)
+    buf[0] = 65u8; buf[1] = 66u8
+    rle_copy(buf, 2, 0, 100)
+    let ok = (buf[100] == 65u8 && buf[101] == 66u8)
+    heap_free(buf)
+    if ok { return 0 }
+    return 1
+}'
+
+expect_trap "strict_uninit_fwd_loop_trap" "--memory=strict --no-mem-audit" "uninitialized" '
+import std.mem
+@inline(never)
+fn bad_fwd(out: *u8, op: i64, mlen: i64) {
+    var k: i64 = 0
+    while k < mlen {
+        out[op + k] = out[op + k + 1]
+        k += 1
+    }
+}
+fn main() -> i64 {
+    let buf = heap_alloc(4096)
+    buf[0] = 42u8
+    bad_fwd(buf, 1, 16)
+    let v = buf[1] as i64
+    heap_free(buf)
+    return v
+}'
+
+expect_trap "prov_inv_off_escape_trap" "--memory=provenance --no-mem-audit" "provenance" '
+import std.mem
+@inline(never)
+fn copy_off(a: *u8, off: i64, dst: *u8, n: i64) {
+    var k: i64 = 0
+    while k < n {
+        dst[k] = a[off + k]
+        k += 1
+    }
+}
+fn main() -> i64 {
+    let a = heap_alloc(32)
+    let b = heap_alloc(32)
+    let dst = heap_alloc(32)
+    for i in 0..32 { a[i] = 1u8; b[i] = 2u8 }
+    let off = (b as i64) - (a as i64)
+    copy_off(a, off, dst, 16)
+    let v = dst[0] as i64
+    heap_free(a); heap_free(b); heap_free(dst)
+    return v
+}'
+
+expect_trap "strict_slab256_49152_oob" "--memory=strict --no-mem-audit" "overflow" '
+import std.mem
+@inline(never)
+fn write_oob(p: *u8, idx: i64) { p[idx] = 1u8 }
+fn main() -> i64 {
+    let p = heap_alloc(49152)
+    write_oob(p, 49152)
+    heap_free(p)
+    return 0
+}'
+
 rm -rf "$TMP"
 echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

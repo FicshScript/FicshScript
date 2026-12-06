@@ -81,31 +81,45 @@ fi
 # A loop is the span between a label and a later branch back to it.
 if "$FICSHC" -O2 --memory=strict --no-mem-audit --dump-ir "$SRC" -o "$TMP/cc_ir.bin" >/dev/null 2>"$TMP/cc_ir.txt"; then
     awk '
-        function flush(   i, j, k, lbl, cnt, seen) {
+        function flush(   i, j, k, lbl, cnt, lcnt, min_lcnt, nloops, seen) {
             if (fn == "") return
-            cnt = 0
+            cnt = 0; min_lcnt = -1; nloops = 0
             for (j = 1; j <= n; j++) {
                 if (line[j] ~ /(brnz|brz|jmp) .*imm=[0-9]+/) {
                     lbl = line[j]; sub(/.*imm=/, "", lbl); sub(/[^0-9].*/, "", lbl)
                     for (i = 1; i < j; i++) {
                         if (line[i] ~ ("^ *L" lbl ":")) {
+                            nloops++; lcnt = 0
                             for (k = i + 1; k < j; k++) {
-                                if (!(k in seen) && line[k] ~ /(mem_check|mem_check_range|prov_check|spatial_check) /) { seen[k] = 1; cnt++ }
+                                if (line[k] ~ /(mem_check|mem_check_range|prov_check|spatial_check) /) {
+                                    lcnt++
+                                    if (!(k in seen)) { seen[k] = 1; cnt++ }
+                                }
                             }
+                            if (min_lcnt < 0 || lcnt < min_lcnt) min_lcnt = lcnt
                         }
                     }
                 }
             }
-            print fn, cnt
+            print fn, cnt, min_lcnt, nloops
         }
         /^fn / { flush(); fn = $2; n = 0; delete line; next }
         { line[++n] = $0 }
         END { flush() }
     ' "$TMP/cc_ir.txt" > "$TMP/cc_loops.txt"
-    for f in cc_gf_car cc_gf_mul cc_xor_off cc_lag_sum cc_chain_ok cc_sym_ok; do
+    for f in cc_gf_car cc_gf_mul cc_lag_sum cc_chain_ok cc_sym_ok; do
         cnt=$(awk -v f="$f" '$1 == f { print $2 }' "$TMP/cc_loops.txt")
         if [ "$cnt" = "0" ]; then PASS=$((PASS + 1)); else fail "ir $f" "expected no runtime check inside a loop, found '$cnt'"; fi
     done
+    # cc_xor_off writes dst[off+i] while reading src[off+i]: under SAN_UNINIT it must version into a
+    # 0-check fast loop guarded by non-trapping try_range + checked slow fallback for overlapping uninit alias.
+    xor_min=$(awk '$1 == "cc_xor_off" { print $3 }' "$TMP/cc_loops.txt")
+    xor_nl=$(awk '$1 == "cc_xor_off" { print $4 }' "$TMP/cc_loops.txt")
+    if [ "$xor_min" = "0" ] && [ -n "$xor_nl" ] && [ "$xor_nl" -ge 1 ]; then
+        PASS=$((PASS + 1))
+    else
+        fail "ir cc_xor_off" "expected a 0-check fast loop, found min=$xor_min loops=$xor_nl"
+    fi
     for f in cc_chain_plus2 cc_chain_else cc_chain_minus2 cc_sym_plus1; do
         cnt=$(awk -v f="$f" '$1 == f { print $2 }' "$TMP/cc_loops.txt")
         if [ -n "$cnt" ] && [ "$cnt" -ge 1 ]; then PASS=$((PASS + 1)); else fail "ir $f" "expected the out-of-range access to stay checked inside the loop, found '$cnt'"; fi
