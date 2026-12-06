@@ -100,9 +100,15 @@ const MA_INF_LO = -4611686018427387904
 const MA_INF_HI =  4611686018427387904
 const MA_FIN_HI =  2305843009213693952
 const MA_FIN_LO = -2305843009213693952
+const MA_DB_K        = 4
+const MA_DB_BIAS     = 1048576     // 2^20 bias for packed off in [-1000000, 1000000]
+const MA_DB_OFF_MASK = 16777215    // 0xFFFFFF
+const MA_SQ_MAX      = 3037000499  // floor(sqrt(INT64_MAX)): 3037000499^2 = 9223372030926249001 < INT64_MAX
 
 var g_audit_errors: i64 = 0
 var g_audit_warnings: i64 = 0
+var g_ma_suppress_diags: i64 = 0    // 1 during Phase 2 selective dirty-fn re-audit (Phase 1 already emitted diagnostics)
+var g_ma_in_reverify: i64 = 0       // 1 during Phase 2 re-audit (do not double-count g_ma_cal_cnt)
 var g_ma_prog_mt: i64 = 0           // 1 if module spawns threads or emits --shared (0 => 0.0ms concurrency bypass)
 var g_ma_tsan_elide_hb: i64 = 0     // 1 if whole-program concurrency audit proved 0 residual concurrent race checks
 
@@ -131,6 +137,7 @@ var g_ma_sig_mfa:  [512]i64     // 1 iff any addr_taken fn with this signature h
 var g_ma_sig_maa:  [512]i64     // 1 iff any addr_taken fn with this signature has may_alloc_any != 0
 var g_ma_sig_cnt:  i64 = 0
 var g_ma_sig_ovf:  i64 = 0
+var g_ma_cfi_closed: i64 = 0    // 1 iff whole-program closed-world CFI holds (no forged/cast/union/untyped FnPtrs)
 var g_ma_sum_valid_cnt: i64 = 0 // number of functions covered by audit_infer_summaries() (0 if --no-mem-audit)
 var g_ma_cal_cnt: *i64          // [sum_cap] -1=ineligible, 0=eligible no calls, >0=direct calls seen
 var g_ma_cal_expected: *i64     // [sum_cap] exact total direct Call sites targeting fi across whole program
@@ -146,9 +153,11 @@ var g_ma_cal_psz_sc: *i64       // [sum_cap * 8] symbolic scale
 var g_ma_cal_psz_ad: *i64       // [sum_cap * 8] symbolic additive constant
 var g_ma_topo_order: *i64       // [sum_cap] Tarjan reverse-topo order (callees first; walk backward for callers first)
 var g_ma_in_cycle: *i64         // [sum_cap] 1 if fn is recursive or in a multi-fn SCC cycle
+var g_ma_fn_in_worker: *i64     // [sum_cap] Phase A concurrency: 1 if reachable from thread_spawn / parallel_for (or --shared)
+var g_ma_fn_has_spawn: *i64     // [sum_cap] Phase A concurrency: 1 if fn directly/transitively spawns/chan-sends (or --shared)
 var g_ma_topo_cnt: i64 = 0
 var g_ma_sum_cap: i64 = 0
-var g_ma_prog_has_spawn: i64 = 0    // 1 if program spawns threads (disables cross-caller live proof)
+var g_ma_prog_has_spawn: i64 = 0    // 1 if program spawns threads or sends on channels
 
 // Deferred PRF_LOCAL_LIFECYCLE candidates (allocations only passed to BORROW_ONLY helpers)
 var g_ma_dlc_fi: [256]i64
@@ -193,11 +202,12 @@ var g_ma_in_soff_val: *i64   // [blk_cnt * ts_cnt]
 var g_ma_in_sfn: *i64        // [blk_cnt * ts_cnt]
 var g_ma_in_sl_cap: i64 = 0
 
-// Numeric interval & symbolic relational state per integer slot [blk_cnt * is_cnt]
+// Numeric interval & Sparse Pentagon DB_4 state per integer slot [blk_cnt * is_cnt]
 var g_ma_in_rlo: *i64
 var g_ma_in_rhi: *i64
 var g_ma_in_rlt_slot: *i64
 var g_ma_in_rlt_off: *i64
+var g_ma_in_db: *i64         // [in_rng_cap * MA_DB_K] compact -1-terminated packed (y << 24) | (off + MA_DB_BIAS)
 var g_ma_in_rng_cap: i64 = 0
 
 // Field-sensitive abstract heap & aggregate graph [blk_cnt * MA_HF_STRIDE]
@@ -219,6 +229,32 @@ var g_ma_cur_hf_null: [64]i64
 var g_ma_cur_hf_off_st: [64]i64
 var g_ma_cur_hf_off_val: [64]i64
 var g_ma_alt_hf_st: [64]i64
+// Static non-reentrant scratch arrays for audit_fn (avoids per-BB/per-branch/per-call stack Memzero)
+var g_ma_sc_ck_tmp:    [8]i64
+var g_ma_sc_cp_tmp:    [8]i64
+var g_ma_sc_cl_tmp:    [8]i64
+var g_ma_sc_bb_rlt:    [32]i64
+var g_ma_sc_bb_rng:    [64]i64
+var g_ma_sc_sav_sl:    [4]i64
+var g_ma_sc_sav_lo:    [4]i64
+var g_ma_sc_sav_hi:    [4]i64
+var g_ma_sc_sav_ls:    [4]i64
+var g_ma_sc_sav_lo2:   [4]i64
+var g_ma_sc_sav_db:    [16]i64
+var g_ma_sc_cand_sl:   [4]i64
+var g_ma_sc_or_sl:     [8]i64
+var g_ma_sc_sav_sl_t:  [4]i64
+var g_ma_sc_sav_lo_t:  [4]i64
+var g_ma_sc_sav_hi_t:  [4]i64
+var g_ma_sc_sav_ls_t:  [4]i64
+var g_ma_sc_sav_lo2_t: [4]i64
+var g_ma_sc_sav_db_t:  [16]i64
+var g_ma_sc_cand_t:    [4]i64
+var g_ma_sc_rmask:     [4]u64
+var g_ma_slot_is_rhs:  *i64
+var g_ma_has_db_any:   i64 = 0
+var g_ma_db_blk_is:    i64 = 0
+var g_ma_cur_has_leafn: i64 = 0
 
 var g_ma_inst_aid: *i64      // per IR inst in current fn -> aid or -1
 var g_ma_free_inst_aid: *i64 // per IR inst -> unique aid freed (-1=none, -2=multi)
@@ -262,6 +298,9 @@ var g_ma_cmp_a: *i64         // LHS vreg of relational compare
 var g_ma_cmp_b: *i64         // RHS vreg of relational compare
 var g_ma_is_zero: *i64       // 1 if vreg is ConstI(0)
 var g_ma_vreg_ro_len: *i64   // >=0 if vreg is LeaRodata C-string of known byte length
+var g_ma_vreg_bin_op: *i64   // defining binary IROp (Add/Sub/Mul/Shr/Sar/SDiv/UDiv) or 0
+var g_ma_vreg_bin_a: *i64    // LHS vreg of binary op
+var g_ma_vreg_bin_b: *i64    // RHS vreg of binary op
 var g_ma_vreg_cap: i64 = 0
 
 var g_ma_aid_alloc_line: *i64
@@ -337,6 +376,7 @@ var g_ma_cur_rlo: *i64
 var g_ma_cur_rhi: *i64
 var g_ma_cur_rlt_slot: *i64
 var g_ma_cur_rlt_off: *i64
+var g_ma_cur_db: *i64            // [slot_cap * MA_DB_K] compact -1-terminated packed (y << 24) | (off + MA_DB_BIAS)
 var g_ma_alt_rlo: *i64
 var g_ma_alt_rhi: *i64
 var g_ma_alt_rlt_slot: *i64
@@ -401,6 +441,8 @@ fn audit_init() {
     g_ma_cal_psz_ad     = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
     g_ma_topo_order     = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_in_cycle       = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_fn_in_worker   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_fn_has_spawn   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
 
     g_ma_blk_start  = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
     g_ma_blk_end    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
@@ -434,6 +476,7 @@ fn audit_init() {
     g_ma_in_rhi      = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
     g_ma_in_rlt_slot = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
     g_ma_in_rlt_off  = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
+    g_ma_in_db       = mmap_alloc_buf(g_ma_in_rng_cap * MA_DB_K, sizeof(i64)) as *i64
 
     g_ma_in_hf_aid     = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
     g_ma_in_hf_mask    = mmap_alloc_buf(g_ma_in_hf_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
@@ -483,6 +526,9 @@ fn audit_init() {
     g_ma_cmp_b           = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
     g_ma_is_zero         = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
     g_ma_vreg_ro_len     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_op     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_a      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_b      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
 
     g_ma_aid_alloc_line    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_free_line     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
@@ -534,6 +580,7 @@ fn audit_init() {
     g_ma_cur_rhi      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_cur_rlt_slot = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_cur_rlt_off  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_db       = mmap_alloc_buf(g_ma_slot_cap * MA_DB_K, sizeof(i64)) as *i64
     g_ma_alt_rlo      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_alt_rhi      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_alt_rlt_slot = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
@@ -554,6 +601,7 @@ fn audit_init() {
     g_ma_islots       = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_s_cross_bb   = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_s_def_blk    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_is_rhs  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_s_st_blk     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
 }
 
@@ -596,6 +644,8 @@ fn ma_ensure_sum_cap(need: i64) {
     g_ma_cal_psz_ad     = mmap_grow_buf(g_ma_cal_psz_ad as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
     g_ma_topo_order     = mmap_grow_buf(g_ma_topo_order as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_in_cycle       = mmap_grow_buf(g_ma_in_cycle as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fn_in_worker   = mmap_grow_buf(g_ma_fn_in_worker as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fn_has_spawn   = mmap_grow_buf(g_ma_fn_has_spawn as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_cap = nc
 }
 
@@ -671,7 +721,10 @@ fn ma_ensure_vreg_cap(need: i64) {
     g_ma_cmp_a           = mmap_grow_buf(g_ma_cmp_a as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cmp_b           = mmap_grow_buf(g_ma_cmp_b as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_is_zero         = mmap_grow_buf(g_ma_is_zero as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_vreg_ro_len     = mmap_grow_buf(g_ma_vreg_ro_len as *u8, old, sizeof(i64), need, &g_ma_vreg_cap) as *i64
+    g_ma_vreg_ro_len     = mmap_grow_buf(g_ma_vreg_ro_len as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_op     = mmap_grow_buf(g_ma_vreg_bin_op as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_a      = mmap_grow_buf(g_ma_vreg_bin_a as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_b      = mmap_grow_buf(g_ma_vreg_bin_b as *u8, old, sizeof(i64), need, &g_ma_vreg_cap) as *i64
 }
 
 fn ma_ensure_aid_cap(need: i64) {
@@ -735,6 +788,8 @@ fn ma_ensure_slot_cap(need: i64) {
     g_ma_cur_rhi       = mmap_grow_buf(g_ma_cur_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cur_rlt_slot  = mmap_grow_buf(g_ma_cur_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cur_rlt_off   = mmap_grow_buf(g_ma_cur_rlt_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    var nc_db = old * MA_DB_K
+    g_ma_cur_db        = mmap_grow_buf(g_ma_cur_db as *u8, old * MA_DB_K, sizeof(i64), need * MA_DB_K, &nc_db) as *i64
     g_ma_alt_rlo       = mmap_grow_buf(g_ma_alt_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_alt_rhi       = mmap_grow_buf(g_ma_alt_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_alt_rlt_slot  = mmap_grow_buf(g_ma_alt_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
@@ -755,6 +810,7 @@ fn ma_ensure_slot_cap(need: i64) {
     g_ma_islots        = mmap_grow_buf(g_ma_islots as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_s_cross_bb    = mmap_grow_buf(g_ma_s_cross_bb as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_s_def_blk     = mmap_grow_buf(g_ma_s_def_blk as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_is_rhs   = mmap_grow_buf(g_ma_slot_is_rhs as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_s_st_blk      = mmap_grow_buf(g_ma_s_st_blk as *u8, old, sizeof(i64), need, &g_ma_slot_cap) as *i64
 }
 
@@ -788,9 +844,11 @@ fn ma_ensure_in_rng_cap(need: i64) {
     if need <= g_ma_in_rng_cap { return }
     let old = g_ma_in_rng_cap
     var nc = old
+    var nc_db = old * MA_DB_K
     g_ma_in_rlo      = mmap_grow_buf(g_ma_in_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_in_rhi      = mmap_grow_buf(g_ma_in_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_in_rlt_slot = mmap_grow_buf(g_ma_in_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_db       = mmap_grow_buf(g_ma_in_db as *u8, old * MA_DB_K, sizeof(i64), need * MA_DB_K, &nc_db) as *i64
     g_ma_in_rlt_off  = mmap_grow_buf(g_ma_in_rlt_off as *u8, old, sizeof(i64), need, &g_ma_in_rng_cap) as *i64
 }
 
@@ -1035,6 +1093,7 @@ fn ma_cat_name(cat: i64) -> *const u8 {
 }
 
 fn audit_diag(fi: i64, cat: i64, is_err: bool, line: i64, msg: *const u8, ref_line: i64) {
+    if g_ma_suppress_diags != 0 { return }
     let sup = g_mem_suppress_mask | g_funcs[fi].mem_suppress
     if (sup & cat) != 0 { return }
     var hard = is_err
@@ -1246,15 +1305,15 @@ fn ma_get_call_contracts(inst: *IRInst, out_k: *i64, out_p: *i64, out_l: *i64) -
         let nm = ef.sym_name
         if nm != null {
             if cstr_eq(nm, "memcpy") || cstr_eq(nm, "memmove") {
-                out_k[0] = MC_WRITES; out_p[0] = 0; out_l[0] = 2
-                out_k[1] = MC_READS;  out_p[1] = 1; out_l[1] = 2
-                out_k[2] = MC_NONNULL; out_p[2] = 0; out_l[2] = -1
-                out_k[3] = MC_NONNULL; out_p[3] = 1; out_l[3] = -1
+                out_k[0] = MC_WRITES_ALL; out_p[0] = 0; out_l[0] = 2
+                out_k[1] = MC_READS;      out_p[1] = 1; out_l[1] = 2
+                out_k[2] = MC_NONNULL;    out_p[2] = 0; out_l[2] = -1
+                out_k[3] = MC_NONNULL;    out_p[3] = 1; out_l[3] = -1
                 return 4
             }
             if cstr_eq(nm, "memset") {
-                out_k[0] = MC_WRITES; out_p[0] = 0; out_l[0] = 2
-                out_k[1] = MC_NONNULL; out_p[1] = 0; out_l[1] = -1
+                out_k[0] = MC_WRITES_ALL; out_p[0] = 0; out_l[0] = 2
+                out_k[1] = MC_NONNULL;    out_p[1] = 0; out_l[1] = -1
                 return 2
             }
             if cstr_eq(nm, "memcmp") {
@@ -2471,7 +2530,9 @@ fn audit_infer_summaries() {
                     edge_cnt += 1
                     g_ma_cal_expected[inst.imm] += 1
                     var sp_e: i64 = 0; var sp_c: i64 = 0; var sp_k: i64 = 0
-                    if ma_is_spawn_call(inst, &sp_e, &sp_c, &sp_k) || (ma_call_flags(inst) & MF_THREAD_SPAWN) != 0 {
+                    var tr_s: i64 = 0
+                    if ma_is_spawn_call(inst, &sp_e, &sp_c, &sp_k) || (ma_call_flags(inst) & MF_THREAD_SPAWN) != 0 ||
+                       ma_is_chan_send_call(inst, &tr_s) {
                         g_ma_prog_has_spawn = 1
                     }
                 } else if inst.op == IROp.LeaFn && inst.imm >= 0 && inst.imm < n {
@@ -2562,7 +2623,7 @@ fn audit_infer_summaries() {
                     if sc_cnt > 1 {
                         is_cyc = 1
                         max_it = sc_cnt + 2
-                        if max_it > 8 { max_it = 8 }
+                        if max_it > 6 { max_it = 6 }
                     } else {
                         // Self-recursive function: run up to 3 fixpoint passes
                         var se = cg_head[u]
@@ -2613,10 +2674,16 @@ fn audit_infer_summaries() {
                         if chg == 0 { scc_conv = true; break }
                         it += 1
                     }
-                    if is_cyc != 0 && sc_cnt <= 4 && !scc_conv {
+                    if is_cyc != 0 && !scc_conv {
+                        // Fail-closed BOTTOM on any unconverged cyclic SCC
                         var pbi2: i64 = 0
                         while pbi2 < sc_cnt {
                             let wn = scc_nodes[pbi2]
+                            g_ma_sum_may_free_any[wn] = 1
+                            g_ma_sum_may_alloc_any[wn] = 1
+                            g_ma_sum_ret_alloc[wn] = 0
+                            g_ma_sum_ret_region[wn] = 0
+                            g_ma_sum_feff_cnt[wn] = 0
                             var pp0: i64 = 0
                             while pp0 < MA_MAX_PEFF_ARGS {
                                 g_ma_sum_pborrow[wn * MA_MAX_PEFF_ARGS + pp0] = 0
@@ -2759,6 +2826,114 @@ fn audit_infer_summaries() {
             sfi += 1
         }
     }
+}
+
+fn ma_type_has_fnptr(tid: i64, depth: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt || depth > 4 { return false }
+    let k = g_types[tid].kind
+    if k == TypeKind.FnPtr { return true }
+    if k == TypeKind.Array || k == TypeKind.Slice {
+        return ma_type_has_fnptr(g_types[tid].inner, depth + 1)
+    }
+    if k == TypeKind.Struct || k == TypeKind.Union {
+        let si = g_types[tid].count
+        if si >= 0 && si < g_struct_cnt {
+            let fs = g_structs[si].field_start
+            let fc = g_structs[si].field_count
+            var j: i64 = 0
+            while j < fc {
+                if ma_type_has_fnptr(g_fields[fs + j].type_id, depth + 1) { return true }
+                j += 1
+            }
+        }
+    }
+    return false
+}
+
+fn ma_file_ends_with(path: *const u8, suf: *const u8) -> bool {
+    if path == null || suf == null { return false }
+    let pl = cstr_len(path)
+    let sl = cstr_len(suf)
+    if pl < sl { return false }
+    if pl > sl {
+        let prev = path[pl - sl - 1]
+        if prev != 47u8 && prev != 92u8 { return false }
+    }
+    var i: i64 = 0
+    while i < sl {
+        var c1 = path[pl - sl + i]
+        let c2 = suf[i]
+        if c1 == 92u8 { c1 = 47u8 }
+        if c1 != c2 { return false }
+        i += 1
+    }
+    return true
+}
+
+// W3.3 Closed-World CFI verifier: proves every non-null FnPtr in a whole-program spatially-checked
+// build can only originate from a type-checked LeaFn of matching signature (preserving NullTrap!).
+fn audit_compute_cfi_closed() {
+    g_ma_cfi_closed = 0
+    if g_mem_mode < 2 || g_emit_shared != 0 || g_mem_audit == 0 { return }
+    // 1. No Union type may contain a FnPtr (prevents type-punning)
+    var ti: i64 = 0
+    while ti < g_type_cnt {
+        if g_types[ti].kind == TypeKind.Union && ma_type_has_fnptr(ti, 0) { return }
+        ti += 1
+    }
+    // 2. Scan every defined non-runtime function for unsafe FnPtr casts, inline asm, or FFI writes to FnPtr memory
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            let ffile = g_funcs[fi].file
+            let is_std_nb = ma_file_ends_with(ffile, "std/mem.fsc") || ma_file_ends_with(ffile, "std/io.fsc") ||
+                            ma_file_ends_with(ffile, "std/fmt.fsc") || ma_file_ends_with(ffile, "std/collections.fsc") ||
+                            ma_file_ends_with(ffile, "std/os.fsc")  || ma_file_ends_with(ffile, "std/sync.fsc")
+            if g_funcs[fi].no_bounds != 0 && !is_std_nb {
+                return
+            }
+            let fp = g_funcs[fi].name_ptr; let fl = g_funcs[fi].name_len
+            let is_sync_tls_spawn = ma_is_sync_stdlib(fi) ||
+                (fp != null && fl >= 12 && str_eq(fp, 12, "thread_spawn", 12))
+            if !is_sync_tls_spawn {
+                let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
+                var k: i64 = 0
+                var arg_has_fnptr_ptr: bool = false
+                while k < c {
+                    let inst = &g_ir[s + k]
+                    let op = inst.op
+                    if op == IROp.Asm && (inst.imm == AsmOp.RawByte || inst.imm == AsmOp.RawWord32) { return }
+                    if op == IROp.Cast && inst.tid != inst.imm {
+                        let dt = inst.tid; let st = inst.imm
+                        if dt >= 0 && dt < g_type_cnt && g_types[dt].kind == TypeKind.FnPtr {
+                            return
+                        }
+                        let const_ptr_only = (type_is_ptr(dt) && type_is_ptr(st) && g_types[dt].inner == g_types[st].inner)
+                        if !const_ptr_only {
+                            if type_is_ptr(dt) && ma_type_has_fnptr(g_types[dt].inner, 0) { return }
+                            if type_is_ptr(st) && ma_type_has_fnptr(g_types[st].inner, 0) { return }
+                        }
+                    } else if op == IROp.Arg {
+                        let at = inst.tid
+                        if at >= 0 && at < g_type_cnt {
+                            if g_types[at].kind == TypeKind.FnPtr ||
+                               (type_is_ptr(at) && ma_type_has_fnptr(g_types[at].inner, 0)) {
+                                arg_has_fnptr_ptr = true
+                            }
+                        }
+                    } else if op == IROp.CallExtern || op == IROp.Syscall {
+                        if arg_has_fnptr_ptr { return }
+                        arg_has_fnptr_ptr = false
+                    } else if op == IROp.Call || op == IROp.CallInd {
+                        arg_has_fnptr_ptr = false
+                    }
+                    k += 1
+                }
+            }
+        }
+        fi += 1
+    }
+    g_ma_cfi_closed = 1
 }
 
 // Conservative whole-program query: can this call instruction free/realloc/consume/reset/spawn?
@@ -3094,9 +3269,286 @@ fn ma_compute_rpo(blk_cnt: i64) -> i64 {
     return post_cnt
 }
 
-// Refine integer slot intervals & symbolic upper-bound (lt_slot) along a branch condition `av <op> bv`
+// --- W3.1 Lean Sparse Pentagon (I x DB_4, depth-2 closure) & Mul-Inversion Helpers ---
+
+fn ma_type_has_array(tid: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return false }
+    let k = g_types[tid].kind
+    if k == TypeKind.Array { return true }
+    if k == TypeKind.Struct {
+        let sidx = g_types[tid].count
+        if sidx >= 0 && sidx < g_struct_cnt {
+            let fs = g_structs[sidx].field_start
+            let fc = g_structs[sidx].field_count
+            var fi0: i64 = 0
+            while fi0 < fc {
+                let ft = g_fields[fs + fi0].type_id
+                if ft >= 0 && ft < g_type_cnt {
+                    if g_types[ft].kind == TypeKind.Array { return true }
+                    if g_types[ft].kind == TypeKind.Struct {
+                        let sidx2 = g_types[ft].count
+                        if sidx2 >= 0 && sidx2 < g_struct_cnt {
+                            let fs2 = g_structs[sidx2].field_start
+                            let fc2 = g_structs[sidx2].field_count
+                            var fi1: i64 = 0
+                            while fi1 < fc2 {
+                                let ft2 = g_fields[fs2 + fi1].type_id
+                                if ft2 >= 0 && ft2 < g_type_cnt && g_types[ft2].kind == TypeKind.Array { return true }
+                                fi1 += 1
+                            }
+                        }
+                    }
+                }
+                fi0 += 1
+            }
+        }
+    }
+    return false
+}
+
+fn ma_type_can_hold_ptr(tid: i64, depth: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return true }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.FnPtr || k == TypeKind.Union { return true }
+    if k == TypeKind.Array {
+        if depth >= 3 { return true }
+        return ma_type_can_hold_ptr(g_types[tid].inner, depth + 1)
+    }
+    if k == TypeKind.Struct {
+        if depth >= 3 { return true }
+        let sidx = g_types[tid].count
+        if sidx < 0 || sidx >= g_struct_cnt { return true }
+        let fs = g_structs[sidx].field_start
+        let fc = g_structs[sidx].field_count
+        var fi0: i64 = 0
+        while fi0 < fc {
+            if ma_type_can_hold_ptr(g_fields[fs + fi0].type_id, depth + 1) { return true }
+            fi0 += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn ma_db_clear_slot(db: *i64, s: i64) {
+    db[s * MA_DB_K] = -1
+}
+
+fn ma_db_inval_dep(sl: i64, is_cnt: i64) {
+    if sl >= 0 && g_ma_slot_is_rhs[sl] == 0 { return }
+    var ii2: i64 = 0
+    while ii2 < is_cnt {
+        let os = g_ma_islots[ii2]
+        if os != sl {
+            if g_ma_cur_rlt_slot[os] == sl {
+                g_ma_cur_rlt_slot[os] = -1
+                g_ma_cur_rlt_off[os]  = 0
+            }
+            if g_ma_has_db_any != 0 {
+                let odb = os * MA_DB_K
+                if g_ma_cur_db[odb] >= 0 {
+                    var out_j: i64 = 0
+                    var dj: i64 = 0
+                    while dj < MA_DB_K {
+                        let e = g_ma_cur_db[odb + dj]
+                        if e < 0 { break }
+                        if (e >> 24) != sl {
+                            if out_j != dj { g_ma_cur_db[odb + out_j] = e }
+                            out_j += 1
+                        }
+                        dj += 1
+                    }
+                    if out_j < MA_DB_K { g_ma_cur_db[odb + out_j] = -1 }
+                }
+            }
+        }
+        ii2 += 1
+    }
+}
+
+fn ma_db_add(db: *i64, rlt_s: *i64, rlt_o: *i64, s: i64, y: i64, off: i64) {
+    if s < 0 || y < 0 || s == y || off < -1000000 || off > 1000000 { return }
+    if g_ma_has_db_any == 0 {
+        g_ma_has_db_any = 1
+        var zi: i64 = 0
+        while zi < g_ma_db_blk_is { g_ma_in_db[zi * MA_DB_K] = -1; zi += 1 }
+    }
+    g_ma_slot_is_rhs[y] = 1
+    let base = s * MA_DB_K
+    let packed = (y << 24) | (off + MA_DB_BIAS)
+    var j: i64 = 0
+    while j < MA_DB_K {
+        let e = db[base + j]
+        if e < 0 {
+            db[base + j] = packed
+            if j + 1 < MA_DB_K { db[base + j + 1] = -1 }
+            if rlt_s != null && (rlt_s[s] < 0 || j == 0) {
+                rlt_s[s] = y
+                rlt_o[s] = off
+            }
+            return
+        }
+        if (e >> 24) == y {
+            let old_off = (e & MA_DB_OFF_MASK) - MA_DB_BIAS
+            if off < old_off { db[base + j] = packed }
+            if rlt_s != null && rlt_s[s] == y && off < rlt_o[s] { rlt_o[s] = off }
+            return
+        }
+        j += 1
+    }
+    db[base + MA_DB_K - 1] = packed
+}
+
+// Query s < target_y + out_off[0] using depth-1 and depth-2 transitive DB_4 closure
+fn ma_db_query_lt(db: *i64, s: i64, scnt: i64, target_y: i64, out_off: *i64) -> bool {
+    if s < 0 || s >= scnt || target_y < 0 || target_y >= scnt || s == target_y { return false }
+    let base = s * MA_DB_K
+    if db[base] < 0 { return false }
+    var found: bool = false
+    var best_o: i64 = 1000000000
+    var j: i64 = 0
+    while j < MA_DB_K {
+        let e1 = db[base + j]
+        if e1 < 0 { break }
+        let z = e1 >> 24
+        let o1 = (e1 & MA_DB_OFF_MASK) - MA_DB_BIAS
+        if z == target_y {
+            if !found || o1 < best_o { best_o = o1; found = true }
+        } else if z >= 0 && z < scnt && z != s {
+            let zbase = z * MA_DB_K
+            var k: i64 = 0
+            while k < MA_DB_K {
+                let e2 = db[zbase + k]
+                if e2 < 0 { break }
+                if (e2 >> 24) == target_y {
+                    let o2 = (e2 & MA_DB_OFF_MASK) - MA_DB_BIAS
+                    let ot = o1 + o2 - 1
+                    if !found || ot < best_o { best_o = ot; found = true }
+                    break
+                }
+                k += 1
+            }
+        }
+        j += 1
+    }
+    if found { out_off[0] = best_o }
+    return found
+}
+
+fn ma_isqrt(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    var lo: i64 = 0
+    var hi: i64 = MA_SQ_MAX
+    if n < hi { hi = n }
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1) >> 1)
+        if mid * mid <= n { lo = mid }
+        else              { hi = mid - 1 }
+    }
+    return lo
+}
+
+// 5-condition inductive square-guard proof for `sx * sx <= U` / `sx * sx < U` at loop header `hdr_b`.
+// Proves 0 <= sx <= MA_SQ_MAX across all loop iterations so `sx * sx` NEVER overflows signed i64.
+fn ma_check_inductive_sq_guard(start: i64, blk_cnt: i64, hdr_b: i64, sx: i64, eff_u_hi: i64,
+                               scnt: i64, sstart: i64) -> bool {
+    if sx < 0 || sx >= scnt || hdr_b < 0 || hdr_b >= blk_cnt { return false }
+    if eff_u_hi < 0 || eff_u_hi >= 9223372030926249001 { return false }
+    let sl = &g_all_slots[sstart + sx]
+    if sl.addr_taken != 0 || sl.is_param != 0 { return false }
+    let hdr_rpo = g_ma_rpo_pos[hdr_b]
+    if hdr_rpo < 0 { return false }
+
+    // Find loop back-edge span [hdr_rpo .. max_lrpo]
+    var max_lrpo: i64 = -1
+    var lb: i64 = 0
+    while lb < blk_cnt {
+        if g_ma_rpo_pos[lb] >= hdr_rpo && (g_ma_succ0[lb] == hdr_b || g_ma_succ1[lb] == hdr_b) {
+            if g_ma_rpo_pos[lb] > max_lrpo { max_lrpo = g_ma_rpo_pos[lb] }
+        }
+        lb += 1
+    }
+    if max_lrpo < hdr_rpo { return false }
+
+    // Verify (C1) all pre-loop stores write 0 <= x0 <= MA_SQ_MAX, and (C2/C3) unique guard-dominated sx' = sx + k
+    var init_cnt: i64 = 0
+    var inc_cnt: i64 = 0
+    var step_k: i64 = 0
+    var bb: i64 = 0
+    while bb < blk_cnt {
+        let brpo = g_ma_rpo_pos[bb]
+        if brpo < 0 { bb += 1; continue }
+        let bs = g_ma_blk_start[bb]
+        let be = g_ma_blk_end[bb]
+        var k = bs
+        while k < be {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.SlotStore && inst.imm == sx {
+                if brpo < hdr_rpo {
+                    // C1: pre-loop entry store must be ConstI in [0, MA_SQ_MAX]
+                    var ok_init: bool = false
+                    var p = k - 1
+                    while p >= bs {
+                        let pi = &g_ir[start + p]
+                        if inst_has_vreg_dst(pi.op) && pi.dst == inst.a {
+                            if pi.op == IROp.ConstI && pi.imm >= 0 && pi.imm <= MA_SQ_MAX { ok_init = true }
+                            break
+                        }
+                        p -= 1
+                    }
+                    if !ok_init { return false }
+                    init_cnt += 1
+                } else if brpo <= max_lrpo {
+                    // C2 & C3: unique guard-dominated (brpo > hdr_rpo) increment sx' = sx + k (1 <= k <= MA_SQ_MAX)
+                    if bb == hdr_b { return false }
+                    inc_cnt += 1
+                    if inc_cnt > 1 { return false }
+                    var ok_inc: bool = false
+                    var kv: i64 = 0
+                    var p = k - 1
+                    while p >= bs {
+                        let pi = &g_ir[start + p]
+                        if inst_has_vreg_dst(pi.op) && pi.dst == inst.a {
+                            if pi.op == IROp.Add && pi.a >= 0 && pi.b >= 0 {
+                                var got_sx: bool = false
+                                var got_k: bool = false
+                                var q = p - 1
+                                while q >= bs {
+                                    let qi = &g_ir[start + q]
+                                    if qi.op == IROp.SlotLoad && qi.imm == sx && (qi.dst == pi.a || qi.dst == pi.b) {
+                                        got_sx = true
+                                    } else if qi.op == IROp.ConstI && (qi.dst == pi.a || qi.dst == pi.b) &&
+                                              qi.imm >= 1 && qi.imm <= MA_SQ_MAX {
+                                        got_k = true
+                                        kv = qi.imm
+                                    }
+                                    q -= 1
+                                }
+                                if got_sx && got_k { ok_inc = true; step_k = kv }
+                            }
+                            break
+                        }
+                        p -= 1
+                    }
+                    if !ok_inc { return false }
+                }
+            }
+            k += 1
+        }
+        bb += 1
+    }
+    if init_cnt == 0 || inc_cnt != 1 { return false }
+    // C5: (MA_SQ_MAX - step_k)^2 > eff_u_hi guarantees (sx + step_k) <= MA_SQ_MAX whenever sx^2 <= eff_u_hi
+    let rem = MA_SQ_MAX - step_k
+    if rem <= 0 { return false }
+    return rem * rem > eff_u_hi
+}
+
+// Refine integer slot intervals, DB_4 edges & overflow-proven Mul inversion along `av <op> bv`
 fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
-                        rlo: *i64, rhi: *i64, rlt_s: *i64, rlt_o: *i64, scnt: i64) {
+                        rlo: *i64, rhi: *i64, rlt_s: *i64, rlt_o: *i64,
+                        db: *i64, scnt: i64,
+                        start: i64, blk_cnt: i64, cur_b: i64, sstart: i64, aid_cnt: i64) {
     if cmp_op == 0 || av < 0 || bv < 0 { return }
     var sa: i64 = -1
     var a_add: i64 = 0
@@ -3123,7 +3575,9 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
                 let nh = ma_clamp_rng(b_hi - 1 - a_add)
                 if nh < rhi[sa] { rhi[sa] = nh }
             }
-            if sb >= 0 && sb < scnt && sb != sa { rlt_s[sa] = sb; rlt_o[sa] = b_add - a_add }
+            if sb >= 0 && sb < scnt && sb != sa {
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add)
+            }
         }
         if sb >= 0 && sb < scnt {
             if a_lo > MA_INF_LO {
@@ -3137,7 +3591,9 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
                 let nh = ma_clamp_rng(b_hi - a_add)
                 if nh < rhi[sa] { rhi[sa] = nh }
             }
-            if sb >= 0 && sb < scnt && sb != sa { rlt_s[sa] = sb; rlt_o[sa] = b_add - a_add + 1 }
+            if sb >= 0 && sb < scnt && sb != sa {
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add + 1)
+            }
         }
         if sb >= 0 && sb < scnt {
             if a_lo > MA_INF_LO {
@@ -3157,7 +3613,9 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
                 let nh = ma_clamp_rng(a_hi - 1 - b_add)
                 if nh < rhi[sb] { rhi[sb] = nh }
             }
-            if sa >= 0 && sa < scnt && sa != sb { rlt_s[sb] = sa; rlt_o[sb] = a_add - b_add }
+            if sa >= 0 && sa < scnt && sa != sb {
+                ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add)
+            }
         }
     } else if cmp_op == IROp.SGe {
         if sa >= 0 && sa < scnt {
@@ -3171,7 +3629,9 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
                 let nh = ma_clamp_rng(a_hi - b_add)
                 if nh < rhi[sb] { rhi[sb] = nh }
             }
-            if sa >= 0 && sa < scnt && sa != sb { rlt_s[sb] = sa; rlt_o[sb] = a_add - b_add + 1 }
+            if sa >= 0 && sa < scnt && sa != sb {
+                ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add + 1)
+            }
         }
     } else if cmp_op == IROp.ULt {
         if sa >= 0 && sa < scnt && a_add == 0 {
@@ -3181,7 +3641,7 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
             }
             if sb >= 0 && sb < scnt && sb != sa && b_add == 0 && b_lo >= 0 {
                 if rlo[sa] < 0 { rlo[sa] = 0 }
-                rlt_s[sa] = sb; rlt_o[sa] = 0
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, 0)
             }
         }
     } else if cmp_op == IROp.ULe {
@@ -3192,7 +3652,7 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
             }
             if sb >= 0 && sb < scnt && sb != sa && b_add == 0 && b_lo >= 0 {
                 if rlo[sa] < 0 { rlo[sa] = 0 }
-                rlt_s[sa] = sb; rlt_o[sa] = 1
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, 1)
             }
         }
     } else if cmp_op == IROp.Eq {
@@ -3203,6 +3663,88 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
         if sb >= 0 && sb < scnt && g_ma_vreg_ckn[av] != 0 {
             let cv = ma_clamp_rng(g_ma_vreg_cval[av] - b_add)
             rlo[sb] = cv; rhi[sb] = cv
+        }
+        if sa >= 0 && sa < scnt && sb >= 0 && sb < scnt && sa != sb {
+            ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add + 1)
+            ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add + 1)
+        }
+    }
+
+    // General overflow-proven non-negative multiplication inversion (x * y <= U or x * y < U)
+    var mul_v: i64 = -1
+    var u_v: i64 = -1
+    var u_sl: i64 = -1
+    var u_add: i64 = 0
+    var strict_lt: bool = false
+    if (cmp_op == IROp.SLt || cmp_op == IROp.SLe || cmp_op == IROp.ULt || cmp_op == IROp.ULe) &&
+       g_ma_vreg_bin_op[av] == IROp.Mul {
+        mul_v = av; u_v = bv; u_sl = sb; u_add = b_add
+        strict_lt = (cmp_op == IROp.SLt || cmp_op == IROp.ULt)
+    } else if (cmp_op == IROp.SGt || cmp_op == IROp.SGe || cmp_op == IROp.UGt || cmp_op == IROp.UGe) &&
+              g_ma_vreg_bin_op[bv] == IROp.Mul {
+        mul_v = bv; u_v = av; u_sl = sa; u_add = a_add
+        strict_lt = (cmp_op == IROp.SGt || cmp_op == IROp.UGt)
+    }
+    if mul_v >= 0 && u_v >= 0 && u_add == 0 {
+        let mx = g_ma_vreg_bin_a[mul_v]
+        let my = g_ma_vreg_bin_b[mul_v]
+        if mx >= 0 && my >= 0 {
+            let xlo = g_ma_vreg_rlo[mx]; let xhi = g_ma_vreg_rhi[mx]
+            let ylo = g_ma_vreg_rlo[my]; let yhi = g_ma_vreg_rhi[my]
+            let ulo = g_ma_vreg_rlo[u_v]; let uhi = g_ma_vreg_rhi[u_v]
+            var sx: i64 = -1; var sy: i64 = -1
+            if g_ma_vreg_is_lea[mx] == 0 { sx = g_ma_vreg_sslot[mx] }
+            if g_ma_vreg_is_lea[my] == 0 { sy = g_ma_vreg_sslot[my] }
+            var eff_uhi = uhi
+            var u_bounded: bool = (uhi < MA_FIN_HI)
+            if !u_bounded && u_sl >= 0 && u_sl < scnt {
+                let utid = g_all_slots[sstart + u_sl].type_id
+                if utid >= 0 && g_types[utid].kind == TypeKind.Slice {
+                    eff_uhi = MA_MAX_ALLOC_BYTES; u_bounded = true
+                } else {
+                    var ai_u: i64 = 0
+                    while ai_u < aid_cnt {
+                        if g_ma_aid_sz_slot[ai_u] == u_sl { eff_uhi = MA_MAX_ALLOC_BYTES; u_bounded = true; break }
+                        ai_u += 1
+                    }
+                }
+            }
+            let direct_ok = (xlo >= 0 && ylo >= 0 && xhi <= MA_SQ_MAX && yhi <= MA_SQ_MAX)
+            var sq_ok: bool = false
+            if !direct_ok && sx >= 0 && sx == sy && xlo >= 0 && ulo >= 0 && u_bounded {
+                sq_ok = ma_check_inductive_sq_guard(start, blk_cnt, cur_b, sx, eff_uhi, scnt, sstart)
+            }
+            if direct_ok || sq_ok {
+                var u_lim = eff_uhi
+                if strict_lt && u_lim > 0 { u_lim -= 1 }
+                if sx >= 0 && sx < scnt && ylo >= 1 {
+                    if u_bounded && u_lim >= 0 {
+                        var nh = u_lim / ylo
+                        if sx == sy { nh = ma_isqrt(u_lim) }
+                        if nh < rhi[sx] { rhi[sx] = nh }
+                    }
+                    if u_sl >= 0 && u_sl < scnt && u_sl != sx && ulo >= 0 {
+                        if strict_lt || (ylo >= 2 && ulo >= 1) {
+                            ma_db_add(db, rlt_s, rlt_o, sx, u_sl, 0)
+                        } else {
+                            ma_db_add(db, rlt_s, rlt_o, sx, u_sl, 1)
+                        }
+                    }
+                }
+                if sy >= 0 && sy < scnt && sy != sx && xlo >= 1 {
+                    if u_bounded && u_lim >= 0 {
+                        let nh = u_lim / xlo
+                        if nh < rhi[sy] { rhi[sy] = nh }
+                    }
+                    if u_sl >= 0 && u_sl < scnt && u_sl != sy && ulo >= 0 {
+                        if strict_lt || (xlo >= 2 && ulo >= 1) {
+                            ma_db_add(db, rlt_s, rlt_o, sy, u_sl, 0)
+                        } else {
+                            ma_db_add(db, rlt_s, rlt_o, sy, u_sl, 1)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -3242,7 +3784,7 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
             g_ma_in_snull[idx]    = cur_snull[s]
             g_ma_in_soff_st[idx]  = g_ma_cur_soff_st[s]
             g_ma_in_soff_val[idx] = g_ma_cur_soff_val[s]
-            g_ma_in_sfn[idx]      = g_ma_cur_sfn[s]
+            if g_ma_cur_has_leafn != 0 { g_ma_in_sfn[idx] = g_ma_cur_sfn[s] }
             ti += 1
         }
         let r_base = dst_blk * is_cnt
@@ -3252,8 +3794,24 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
             let idx = r_base + ii
             g_ma_in_rlo[idx]      = cur_rlo[s]
             g_ma_in_rhi[idx]      = cur_rhi[s]
-            g_ma_in_rlt_slot[idx] = cur_rlt_s[s]
-            g_ma_in_rlt_off[idx]  = cur_rlt_o[s]
+            let rls0 = cur_rlt_s[s]
+            g_ma_in_rlt_slot[idx] = rls0
+            if rls0 >= 0 { g_ma_in_rlt_off[idx] = cur_rlt_o[s] } else { g_ma_in_rlt_off[idx] = 0 }
+            if g_ma_has_db_any != 0 {
+                let idb = idx * MA_DB_K
+                let cdb = s * MA_DB_K
+                let de0 = g_ma_cur_db[cdb]
+                g_ma_in_db[idb] = de0
+                if de0 >= 0 {
+                    let de1 = g_ma_cur_db[cdb + 1]
+                    g_ma_in_db[idb + 1] = de1
+                    if de1 >= 0 {
+                        let de2 = g_ma_cur_db[cdb + 2]
+                        g_ma_in_db[idb + 2] = de2
+                        if de2 >= 0 { g_ma_in_db[idb + 3] = g_ma_cur_db[cdb + 3] }
+                    }
+                }
+            }
             ii += 1
         }
         if hf_cnt > 0 {
@@ -3274,7 +3832,6 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
         return 1
     }
     var changed: i64 = 0
-    let first: bool = false
     let is_widen = (g_ma_rpo_pos[dst_blk] <= g_ma_rpo_pos[src_blk] || g_ma_blk_visits[dst_blk] >= 3)
 
     let st_base = dst_blk * aid_cnt
@@ -3282,31 +3839,26 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
     while a < aid_cnt {
         let idx = st_base + a
         let old_s = g_ma_in_st[idx]
-        var new_s = cur_st[a]
-        if !first { new_s = old_s | cur_st[a] }
+        let new_s = old_s | cur_st[a]
         if new_s != old_s {
             g_ma_in_st[idx] = new_s
             changed = 1
         }
         // Merge init lattice: must/all intersect (&), may/any union (|)
         let old_im = g_ma_in_init_must[idx]
-        var new_im = g_ma_cur_init_must[a]
-        if !first { new_im = old_im & g_ma_cur_init_must[a] }
+        let new_im = old_im & g_ma_cur_init_must[a]
         if new_im != old_im { g_ma_in_init_must[idx] = new_im; changed = 1 }
 
         let old_iy = g_ma_in_init_may[idx]
-        var new_iy = g_ma_cur_init_may[a]
-        if !first { new_iy = old_iy | g_ma_cur_init_may[a] }
+        let new_iy = old_iy | g_ma_cur_init_may[a]
         if new_iy != old_iy { g_ma_in_init_may[idx] = new_iy; changed = 1 }
 
         let old_ia = g_ma_in_init_all[idx]
-        var new_ia = g_ma_cur_init_all[a]
-        if !first { new_ia = old_ia & g_ma_cur_init_all[a] }
+        let new_ia = old_ia & g_ma_cur_init_all[a]
         if new_ia != old_ia { g_ma_in_init_all[idx] = new_ia; changed = 1 }
 
         let old_in = g_ma_in_init_any[idx]
-        var new_in = g_ma_cur_init_any[a]
-        if !first { new_in = old_in | g_ma_cur_init_any[a] }
+        let new_in = old_in | g_ma_cur_init_any[a]
         if new_in != old_in { g_ma_in_init_any[idx] = new_in; changed = 1 }
         a += 1
     }
@@ -3318,41 +3870,32 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
         let idx = sl_base + ti
         let old_a = g_ma_in_said[idx]
         var new_a = cur_said[s]
-        if !first {
-            if old_a == new_a { new_a = old_a }
-            else if old_a == -1 { new_a = cur_said[s] }
-            else if new_a == -1 { new_a = old_a }
-            else if old_a <= -2 || new_a <= -2 { new_a = -1 }
-            else { new_a = old_a }
-        }
+        if old_a == new_a { new_a = old_a }
+        else if old_a == -1 { new_a = cur_said[s] }
+        else if new_a == -1 { new_a = old_a }
+        else if old_a <= -2 || new_a <= -2 { new_a = -1 }
+        else { new_a = old_a }
         if new_a != old_a {
             g_ma_in_said[idx] = new_a
             changed = 1
         }
         if nw > 0 {
-            if first {
-                ma_mask_copy(g_ma_in_smask, idx, cur_smask, s, nw)
-            } else {
-                if ma_mask_or_into(g_ma_in_smask, idx, cur_smask, s, nw) != 0 { changed = 1 }
-            }
+            if ma_mask_or_into(g_ma_in_smask, idx, cur_smask, s, nw) != 0 { changed = 1 }
             let old_ss = g_ma_in_sst[idx]
-            var new_ss = cur_sst[s]
-            if !first { new_ss = old_ss | cur_sst[s] }
+            let new_ss = old_ss | cur_sst[s]
             if new_ss != old_ss {
                 g_ma_in_sst[idx] = new_ss
                 changed = 1
             }
         }
         let old_l = g_ma_in_sloc[idx]
-        var new_l = cur_sloc[s]
-        if !first { new_l = old_l | cur_sloc[s] }
+        let new_l = old_l | cur_sloc[s]
         if new_l != old_l {
             g_ma_in_sloc[idx] = new_l
             changed = 1
         }
         let old_n = g_ma_in_snull[idx]
-        var new_n = cur_snull[s]
-        if !first { new_n = old_n | cur_snull[s] }
+        let new_n = old_n | cur_snull[s]
         if new_n != old_n {
             g_ma_in_snull[idx] = new_n
             changed = 1
@@ -3362,39 +3905,37 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
         let old_ov = g_ma_in_soff_val[idx]
         var new_os = g_ma_cur_soff_st[s]
         var new_ov = g_ma_cur_soff_val[s]
-        if !first {
-            if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE {
-                new_os = MA_OFF_MAYBE
-                if is_widen { new_ov = 0 }
-                else if old_ov > new_ov { new_ov = old_ov }
-            } else if old_os != new_os {
-                new_os = MA_OFF_MAYBE
-                if !is_widen && old_ov >= 0 && new_ov >= 0 {
-                    if old_ov > new_ov { new_ov = old_ov }
-                } else {
-                    new_ov = 0
-                }
-            } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
-                new_os = MA_OFF_NONZERO; new_ov = 0
+        if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE {
+            new_os = MA_OFF_MAYBE
+            if is_widen { new_ov = 0 }
+            else if old_ov > new_ov { new_ov = old_ov }
+        } else if old_os != new_os {
+            new_os = MA_OFF_MAYBE
+            if !is_widen && old_ov >= 0 && new_ov >= 0 {
+                if old_ov > new_ov { new_ov = old_ov }
+            } else {
+                new_ov = 0
             }
+        } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
+            new_os = MA_OFF_NONZERO; new_ov = 0
         }
         if new_os != old_os || new_ov != old_ov {
             g_ma_in_soff_st[idx] = new_os
             g_ma_in_soff_val[idx] = new_ov
             changed = 1
         }
-        // Merge function-pointer target
-        let old_fn = g_ma_in_sfn[idx]
-        var new_fn = g_ma_cur_sfn[s]
-        if !first {
+        // Merge function-pointer target (only when function contains LeaFn)
+        if g_ma_cur_has_leafn != 0 {
+            let old_fn = g_ma_in_sfn[idx]
+            var new_fn = g_ma_cur_sfn[s]
             if old_fn == new_fn { new_fn = old_fn }
             else if old_fn == -1 { new_fn = new_fn }
             else if new_fn == -1 { new_fn = old_fn }
             else { new_fn = -2 }
-        }
-        if new_fn != old_fn {
-            g_ma_in_sfn[idx] = new_fn
-            changed = 1
+            if new_fn != old_fn {
+                g_ma_in_sfn[idx] = new_fn
+                changed = 1
+            }
         }
         ti += 1
     }
@@ -3403,45 +3944,94 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
     let r_base = dst_blk * is_cnt
     var ii: i64 = 0
     while ii < is_cnt {
-        let s = g_ma_islots[ii]
         let idx = r_base + ii
         let old_lo = g_ma_in_rlo[idx]
         let old_hi = g_ma_in_rhi[idx]
+        let old_ls = g_ma_in_rlt_slot[idx]
+        if old_lo == MA_INF_LO && old_hi == MA_INF_HI && old_ls < 0 {
+            if g_ma_has_db_any == 0 || g_ma_in_db[idx * MA_DB_K] < 0 {
+                ii += 1
+                continue
+            }
+        }
+        let s = g_ma_islots[ii]
         var new_lo = cur_rlo[s]
         var new_hi = cur_rhi[s]
-        if !first {
-            if new_lo < old_lo {
-                if is_widen { new_lo = MA_INF_LO }
-            } else {
-                new_lo = old_lo
-            }
-            if new_hi > old_hi {
-                if is_widen { new_hi = MA_INF_HI }
-            } else {
-                new_hi = old_hi
-            }
+        if new_lo < old_lo {
+            if is_widen { new_lo = MA_INF_LO }
+        } else {
+            new_lo = old_lo
+        }
+        if new_hi > old_hi {
+            if is_widen { new_hi = MA_INF_HI }
+        } else {
+            new_hi = old_hi
         }
         if new_lo != old_lo || new_hi != old_hi {
             g_ma_in_rlo[idx] = new_lo
             g_ma_in_rhi[idx] = new_hi
             changed = 1
         }
-        let old_ls = g_ma_in_rlt_slot[idx]
         let old_lo2 = g_ma_in_rlt_off[idx]
         var new_ls = cur_rlt_s[s]
         var new_lo2 = cur_rlt_o[s]
-        if !first {
-            if old_ls == new_ls && old_ls >= 0 {
-                if new_lo2 < old_lo2 { new_lo2 = old_lo2 }
-                if is_widen && new_lo2 > old_lo2 { new_ls = -1; new_lo2 = 0 }
-            } else {
-                new_ls = -1; new_lo2 = 0
-            }
+        if old_ls == new_ls && old_ls >= 0 {
+            if new_lo2 < old_lo2 { new_lo2 = old_lo2 }
+            if is_widen && new_lo2 > old_lo2 { new_ls = -1; new_lo2 = 0 }
+        } else {
+            new_ls = -1; new_lo2 = 0
         }
         if new_ls != old_ls || new_lo2 != old_lo2 {
             g_ma_in_rlt_slot[idx] = new_ls
             g_ma_in_rlt_off[idx] = new_lo2
             changed = 1
+        }
+        // Logozzo-Fahndrich Sparse Pentagon DB_4 join/widening: compact exact intersection DB1 \cap DB2
+        if g_ma_has_db_any != 0 {
+            let idb = idx * MA_DB_K
+            if g_ma_in_db[idb] >= 0 {
+                let cdb = s * MA_DB_K
+                if g_ma_cur_db[cdb] < 0 {
+                    g_ma_in_db[idb] = -1
+                    changed = 1
+                } else {
+                    var out_j: i64 = 0
+                    var dj: i64 = 0
+                    while dj < MA_DB_K {
+                        let oe = g_ma_in_db[idb + dj]
+                        if oe < 0 { break }
+                        let oy = oe >> 24
+                        let oo = (oe & MA_DB_OFF_MASK) - MA_DB_BIAS
+                        var found_c: bool = false
+                        var co: i64 = 0
+                        var ck: i64 = 0
+                        while ck < MA_DB_K {
+                            let ce = g_ma_cur_db[cdb + ck]
+                            if ce < 0 { break }
+                            if (ce >> 24) == oy {
+                                found_c = true; co = (ce & MA_DB_OFF_MASK) - MA_DB_BIAS; break
+                            }
+                            ck += 1
+                        }
+                        if !found_c {
+                            changed = 1
+                        } else if co > oo {
+                            if is_widen {
+                                changed = 1
+                            } else {
+                                g_ma_in_db[idb + out_j] = (oy << 24) | (co + MA_DB_BIAS)
+                                out_j += 1
+                                changed = 1
+                            }
+                        } else {
+                            if out_j != dj { g_ma_in_db[idb + out_j] = oe }
+                            out_j += 1
+                        }
+                        dj += 1
+                    }
+                    if out_j < MA_DB_K { g_ma_in_db[idb + out_j] = -1 }
+                }
+            }
         }
         ii += 1
     }
@@ -3454,37 +4044,27 @@ fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cn
             let idx = hf_base + hi
             let old_a = g_ma_in_hf_aid[idx]
             var new_a = g_ma_cur_hf_aid[hi]
-            if !first {
-                if old_a == new_a { new_a = old_a }
-                else if old_a < 0 { new_a = new_a }
-                else { new_a = old_a }
-            }
+            if old_a == new_a { new_a = old_a }
+            else if old_a < 0 { new_a = new_a }
+            else { new_a = old_a }
             if new_a != old_a { g_ma_in_hf_aid[idx] = new_a; changed = 1 }
-            if first {
-                ma_mask_copy(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw)
-            } else {
-                if ma_mask_or_into(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw) != 0 { changed = 1 }
-            }
+            if ma_mask_or_into(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw) != 0 { changed = 1 }
             let old_st = g_ma_in_hf_st[idx]
-            var new_st = cur_hf_st[hi]
-            if !first { new_st = old_st | cur_hf_st[hi] }
+            let new_st = old_st | cur_hf_st[hi]
             if new_st != old_st { g_ma_in_hf_st[idx] = new_st; changed = 1 }
 
             let old_n = g_ma_in_hf_null[idx]
-            var new_n = g_ma_cur_hf_null[hi]
-            if !first { new_n = old_n | g_ma_cur_hf_null[hi] }
+            let new_n = old_n | g_ma_cur_hf_null[hi]
             if new_n != old_n { g_ma_in_hf_null[idx] = new_n; changed = 1 }
 
             let old_os = g_ma_in_hf_off_st[idx]
             let old_ov = g_ma_in_hf_off_val[idx]
             var new_os = g_ma_cur_hf_off_st[hi]
             var new_ov = g_ma_cur_hf_off_val[hi]
-            if !first {
-                if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE || old_os != new_os {
-                    new_os = MA_OFF_MAYBE; new_ov = 0
-                } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
-                    new_os = MA_OFF_NONZERO; new_ov = 0
-                }
+            if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE || old_os != new_os {
+                new_os = MA_OFF_MAYBE; new_ov = 0
+            } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
+                new_os = MA_OFF_NONZERO; new_ov = 0
             }
             if new_os != old_os || new_ov != old_ov {
                 g_ma_in_hf_off_st[idx] = new_os
@@ -3633,6 +4213,19 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
                                 }
                                 g_ma_aid_bad_deref[aid] = 1
                             }
+                        } else if eff_lo >= 0 {
+                            // Sparse Pentagon DB_4 depth-2 transitive relational proof against sz_s
+                            var db_o: i64 = 0
+                            if g_ma_vreg_off_req_s[ptr_v] >= 0 && g_ma_vreg_off_req_sc[ptr_v] == sz_sc &&
+                               ma_db_query_lt(g_ma_cur_db, g_ma_vreg_off_req_s[ptr_v], scnt, sz_s, &db_o) {
+                                let max_extra = (db_o - 1) * sz_sc + g_ma_vreg_off_req_a[ptr_v] + disp + acc_width
+                                if max_extra <= sz_ad { proven_oob_ok = true }
+                            } else if g_ma_vreg_off_rlt_s[ptr_v] >= 0 && g_ma_vreg_off_rlt_sc[ptr_v] == sz_sc &&
+                                      ma_db_query_lt(g_ma_cur_db, g_ma_vreg_off_rlt_s[ptr_v], scnt, sz_s, &db_o) {
+                                let ro = g_ma_vreg_off_rlt_o[ptr_v] + db_o - 1
+                                let max_extra = (ro - 1) * sz_sc + disp + acc_width
+                                if max_extra <= sz_ad { proven_oob_ok = true }
+                            }
                         }
                     }
                 }
@@ -3698,8 +4291,8 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
     return prf
 }
 
-// Verify explicit & built-in FFI memory contracts (@reads/@writes/@inout/@reads_cstr/@writes_cstr/@nonnull/@escapes)
-fn ma_check_ffi_contracts(fi: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstart: i64, scnt: i64, phase: i64) {
+// Verify explicit & built-in FFI memory contracts (@reads/@writes/@writes_all/@inout/@reads_cstr/@writes_cstr/@nonnull/@escapes)
+fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstart: i64, scnt: i64, phase: i64) {
     var ck: [8]i64
     var cp: [8]i64
     var cl: [8]i64
@@ -3707,6 +4300,24 @@ fn ma_check_ffi_contracts(fi: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstar
     if ccnt <= 0 { return }
     var all_range_proven: bool = true
     var has_range_contract: bool = false
+    var all_reads_init: bool = true
+    var ri_chk: i64 = 0
+    while ri_chk < ccnt {
+        let rk = ck[ri_chk]
+        if rk == MC_READS || rk == MC_INOUT {
+            let rpa = cp[ri_chk]
+            if rpa >= 0 && rpa < acnt {
+                let rpv = g_pass_arg_a[rpa]
+                if rpv >= 0 {
+                    let raid = g_ma_vreg_aid[rpv]
+                    if raid >= 0 && raid < aid_cnt && g_ma_cur_init_all[raid] == 0 && g_ma_aid_raw_uninit[raid] != 0 {
+                        all_reads_init = false
+                    }
+                }
+            }
+        }
+        ri_chk += 1
+    }
     var ci: i64 = 0
     while ci < ccnt {
         let kind = ck[ci]
@@ -3764,7 +4375,7 @@ fn ma_check_ffi_contracts(fi: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstar
                         g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2
                         g_ma_cur_init_may[aid] = ~0u64
                     }
-                } else if kind == MC_READS || kind == MC_WRITES || kind == MC_INOUT {
+                } else if kind == MC_READS || kind == MC_WRITES || kind == MC_WRITES_ALL || kind == MC_INOUT {
                     has_range_contract = true
                     var proved: bool = false
                     var live_ok: bool = true
@@ -3828,20 +4439,28 @@ fn ma_check_ffi_contracts(fi: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstar
                             proved = false
                         }
                     }
-                    if (kind == MC_WRITES || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
+                    if (kind == MC_WRITES || kind == MC_WRITES_ALL || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
                         if g_ma_cur_init_all[aid] == 0 && g_ma_aid_raw_uninit[aid] != 0 {
                             proved = false
                         }
                         g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2
                         g_ma_cur_init_may[aid] = ~0u64
-                        let sym_full_w = (g_ma_aid_sz_slot[aid] >= 0 && g_ma_aid_sz_scale[aid] > 0 &&
-                                          g_ma_vreg_req_s[lv] == g_ma_aid_sz_slot[aid] &&
-                                          g_ma_vreg_req_sc[lv] == g_ma_aid_sz_scale[aid] &&
-                                          g_ma_vreg_req_a[lv] >= g_ma_aid_sz_add[aid])
-                        if off_ok && off_v == 0 && ((g_ma_aid_size_kn[aid] != 0 && len_lo >= g_ma_aid_size_val[aid]) || sym_full_w) {
-                            g_ma_cur_init_all[aid] = 1
-                            g_ma_cur_init_must[aid] = ~0u64
-                            g_ma_aid_full_init[aid] = 1
+                        // Only explicit @writes_all(len) (never spatial @writes(len) like os_read/net_recv)
+                        // with all @reads inputs initialized may promote to full initialization.
+                        if kind == MC_WRITES_ALL && all_reads_init {
+                            let sym_full_w = (g_ma_aid_sz_slot[aid] >= 0 && g_ma_aid_sz_scale[aid] > 0 &&
+                                              g_ma_vreg_req_s[lv] == g_ma_aid_sz_slot[aid] &&
+                                              g_ma_vreg_req_sc[lv] == g_ma_aid_sz_scale[aid] &&
+                                              g_ma_vreg_req_a[lv] >= g_ma_aid_sz_add[aid])
+                            if off_ok && off_v == 0 && ((g_ma_aid_size_kn[aid] != 0 && len_lo >= g_ma_aid_size_val[aid]) || sym_full_w) {
+                                g_ma_cur_init_all[aid] = 1
+                                g_ma_cur_init_must[aid] = ~0u64
+                                let air_w = g_ma_aid_alloc_ir[aid]
+                                if g_ma_aid_uninit_rd[aid] == 0 && g_ma_aid_uninit_esc[aid] == 0 &&
+                                   air_w >= g_ma_blk_start[cur_b] && air_w < g_ma_blk_end[cur_b] {
+                                    g_ma_aid_full_init[aid] = 1
+                                }
+                            }
                         }
                     }
                     if !proved { all_range_proven = false }
@@ -4101,6 +4720,7 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                     } else if op == IROp.Arg {
                         pass_arg_reserve(acnt + 1)
                         g_pass_arg_a[acnt] = inst.a
+                        g_pass_arg_b[acnt] = inst.tid
                         acnt += 1
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         let fl = ma_call_flags(inst)
@@ -4602,7 +5222,7 @@ fn ma_record_call_facts(cfi: i64, acnt: i64, aid_cnt: i64, sstart: i64, scnt: i6
                 c_lo = g_ma_vreg_rlo[cav]
                 c_hi = g_ma_vreg_rhi[cav]
             }
-            if g_ma_prog_has_spawn == 0 {
+            if g_emit_shared == 0 && (g_ma_prog_has_spawn == 0 || g_ma_fn_has_spawn[cfi] == 0) {
                 let cost = g_ma_vreg_off_st[cav]
                 let cov  = g_ma_vreg_off_val[cav]
                 let caid = g_ma_vreg_aid[cav]
@@ -5118,6 +5738,8 @@ fn audit_fn(fi: i64) {
     var has_zero: bool = false
     var has_deref: bool = false
     var has_ptr_int: bool = false
+    var has_ptr_ptr_cast: bool = false
+    var has_leafn: bool = false
     var has_bounds: bool = false
     var has_local_arr: bool = false
     var has_lea_local: bool = false
@@ -5134,11 +5756,14 @@ fn audit_fn(fi: i64) {
         let op = inst.op
         if op == IROp.LeaFn && inst.imm >= 0 && inst.imm < g_func_cnt {
             g_funcs[inst.imm].addr_taken = 1
+            has_leafn = true
             has_interesting = true
         } else if op == IROp.Cast {
             if (type_is_ptr(inst.imm) && type_is_int(inst.tid)) || (type_is_int(inst.imm) && type_is_ptr(inst.tid)) {
                 has_ptr_int = true
                 has_interesting = true
+            } else if type_is_ptr(inst.imm) && type_is_ptr(inst.tid) {
+                has_ptr_ptr_cast = true
             }
         } else if op == IROp.Call || op == IROp.CallExtern {
             var arg_i: i64 = 0
@@ -5166,8 +5791,7 @@ fn audit_fn(fi: i64) {
                     fj += 1
                 }
             }
-            var ck_tmp: [8]i64; var cp_tmp: [8]i64; var cl_tmp: [8]i64
-            if ma_get_call_contracts(inst, &ck_tmp[0], &cp_tmp[0], &cl_tmp[0]) > 0 {
+            if ma_get_call_contracts(inst, &g_ma_sc_ck_tmp[0], &g_ma_sc_cp_tmp[0], &g_ma_sc_cl_tmp[0]) > 0 {
                 has_interesting = true
             }
             if (cfl & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) != 0 {
@@ -5265,7 +5889,7 @@ fn audit_fn(fi: i64) {
             has_lea_local = true
             if inst.imm >= 0 && inst.imm < scnt {
                 let ltid = g_all_slots[sstart + inst.imm].type_id
-                if ltid >= 0 && g_types[ltid].kind == TypeKind.Array { has_local_arr = true }
+                if ma_type_has_array(ltid) { has_local_arr = true }
             }
         } else if op == IROp.Add || op == IROp.Sub {
             if type_is_ptr(inst.tid) { has_ptr_arith = true }
@@ -5316,10 +5940,12 @@ fn audit_fn(fi: i64) {
     }
 
     // Synthesize caller-owned parameter aids for non-exported internal functions with proven caller invariants
+    // (Under W3.2 Phase A/B split, allowed in MT non-shared programs for non-spawning callees receiving
+    // strictly thread-local / epoch-live pointers that never escaped to any thread.)
     var param_aid: [8]i64
     var pi_init: i64 = 0
     while pi_init < MA_MAX_PEFF_ARGS { param_aid[pi_init] = -1; pi_init += 1 }
-    if has_cal_proof && g_ma_prog_has_spawn == 0 {
+    if has_cal_proof && g_emit_shared == 0 && (g_ma_prog_has_spawn == 0 || g_ma_fn_has_spawn[fi] == 0) {
         ma_init_param_aids(fi, sstart, scnt, &aid_cnt, &param_aid[0])
     }
 
@@ -5383,15 +6009,19 @@ fn audit_fn(fi: i64) {
     while s0 < scnt {
         let sl0 = &g_all_slots[sstart + s0]
         let stid0 = sl0.type_id
+        g_ma_slot_is_rhs[s0] = 0
         if g_ma_s_cross_bb[s0] != 0 {
-            if type_is_ptr(stid0) || type_is_aggregate(stid0) ||
+            if type_is_ptr(stid0) ||
+               (type_is_aggregate(stid0) && (has_ptr_int || has_ptr_ptr_cast || ma_type_can_hold_ptr(stid0, 0))) ||
                (stid0 >= 0 && g_types[stid0].kind == TypeKind.FnPtr) ||
                (has_ptr_int && type_is_int(stid0) && type_sizeof(stid0) >= 8) {
                 g_ma_tslots[ts_cnt] = s0
                 ts_cnt += 1
             }
             if track_ranges && (type_is_int(stid0) || (stid0 >= 0 && g_types[stid0].kind == TypeKind.Slice)) {
-                if is_cnt < 48 {
+                var is_cap: i64 = 96
+                if blk_cnt > 64 { is_cap = 48 }
+                if is_cnt < is_cap {
                     g_ma_islots[is_cnt] = s0
                     is_cnt += 1
                     g_ma_s_cross_bb[s0] = 3
@@ -5414,6 +6044,7 @@ fn audit_fn(fi: i64) {
         g_ma_cur_rhi[s0] = MA_INF_HI
         g_ma_cur_rlt_slot[s0] = -1
         g_ma_cur_rlt_off[s0] = 0
+        g_ma_cur_db[s0 * MA_DB_K] = -1
         s0 += 1
     }
     // In huge functions (>256 blocks) with no allocs/bounds, skip integer-range CFG tracking
@@ -5428,6 +6059,9 @@ fn audit_fn(fi: i64) {
     if aid_cnt > 0 { ma_ensure_in_st_cap(blk_cnt * aid_cnt) }
     if ts_cnt > 0  { ma_ensure_in_sl_cap(blk_cnt * ts_cnt) }
     if is_cnt > 0  { ma_ensure_in_rng_cap(blk_cnt * is_cnt) }
+    g_ma_has_db_any = 0
+    g_ma_db_blk_is = blk_cnt * is_cnt
+    g_ma_cur_has_leafn = has_leafn as i64
     var hf_cnt: i64 = 0
 
     var b: i64 = 0
@@ -5455,6 +6089,7 @@ fn audit_fn(fi: i64) {
         g_ma_in_rhi[ii_z] = MA_INF_HI
         g_ma_in_rlt_slot[ii_z] = -1
         g_ma_in_rlt_off[ii_z] = 0
+        g_ma_in_db[ii_z * MA_DB_K] = -1
         ii_z += 1
     }
     g_ma_reached[0] = 1
@@ -5575,29 +6210,19 @@ fn audit_fn(fi: i64) {
                 ma_fill_i64(g_ma_vreg_ckn, vc, 0)
                 ma_fill_i64(g_ma_vreg_cval, vc, 0)
                 ma_fill_i64(g_ma_cmp_v, vc, -1)
-                ma_fill_i64(g_ma_cmp_eq, vc, 0)
                 ma_fill_i64(g_ma_cmp_op, vc, 0)
-                ma_fill_i64(g_ma_cmp_a, vc, -1)
-                ma_fill_i64(g_ma_cmp_b, vc, -1)
                 ma_fill_i64(g_ma_is_zero, vc, 0)
                 ma_fill_i64(g_ma_vreg_ro_len, vc, -1)
                 if track_ranges {
                     ma_fill_i64(g_ma_vreg_off_lo, vc, MA_INF_LO)
                     ma_fill_i64(g_ma_vreg_off_hi, vc, MA_INF_HI)
                     ma_fill_i64(g_ma_vreg_off_rlt_s, vc, -1)
-                    ma_fill_i64(g_ma_vreg_off_rlt_sc, vc, 0)
-                    ma_fill_i64(g_ma_vreg_off_rlt_o, vc, 0)
                     ma_fill_i64(g_ma_vreg_off_req_s, vc, -1)
-                    ma_fill_i64(g_ma_vreg_off_req_sc, vc, 0)
-                    ma_fill_i64(g_ma_vreg_off_req_a, vc, 0)
                     ma_fill_i64(g_ma_vreg_rlo, vc, MA_INF_LO)
                     ma_fill_i64(g_ma_vreg_rhi, vc, MA_INF_HI)
                     ma_fill_i64(g_ma_vreg_rlt_s, vc, -1)
-                    ma_fill_i64(g_ma_vreg_rlt_sc, vc, 1)
-                    ma_fill_i64(g_ma_vreg_rlt_o, vc, 0)
                     ma_fill_i64(g_ma_vreg_req_s, vc, -1)
-                    ma_fill_i64(g_ma_vreg_req_sc, vc, 1)
-                    ma_fill_i64(g_ma_vreg_req_a, vc, 0)
+                    ma_fill_i64(g_ma_vreg_bin_op, vc, 0)
                 }
             }
 
@@ -5611,8 +6236,11 @@ fn audit_fn(fi: i64) {
                     g_ma_blk_visits[b] += 1
                 }
                 var pend_aid: i64 = -1   // fallible allocation whose result went into a reassigned local
-                var bb_rlt_slots: [32]i64
+                let bb_rlt_slots = &g_ma_sc_bb_rlt[0]
                 var bb_rlt_cnt: i64 = 0
+                let bb_rng_dirty = &g_ma_sc_bb_rng[0]
+                var bb_rng_dirty_cnt: i64 = 0
+                var bb_rng_dirty_ovf: bool = false
                 var a: i64 = 0
                 while a < aid_cnt {
                     let idx = b * aid_cnt + a
@@ -5636,7 +6264,7 @@ fn audit_fn(fi: i64) {
                     g_ma_cur_snull[s]    = g_ma_in_snull[idx]
                     g_ma_cur_soff_st[s]  = g_ma_in_soff_st[idx]
                     g_ma_cur_soff_val[s] = g_ma_in_soff_val[idx]
-                    g_ma_cur_sfn[s]      = g_ma_in_sfn[idx]
+                    if g_ma_cur_has_leafn != 0 { g_ma_cur_sfn[s] = g_ma_in_sfn[idx] }
                     ti += 1
                 }
                 if lfi_cnt > 0 {
@@ -5669,16 +6297,6 @@ fn audit_fn(fi: i64) {
                         lf_i += 1
                     }
                 }
-                if track_ranges && has_islot_overflow {
-                    var us: i64 = 0
-                    while us < scnt {
-                        g_ma_cur_rlo[us] = MA_INF_LO
-                        g_ma_cur_rhi[us] = MA_INF_HI
-                        g_ma_cur_rlt_slot[us] = -1
-                        g_ma_cur_rlt_off[us] = 0
-                        us += 1
-                    }
-                }
                 var ii: i64 = 0
                 while ii < is_cnt {
                     let s = g_ma_islots[ii]
@@ -5687,6 +6305,21 @@ fn audit_fn(fi: i64) {
                     g_ma_cur_rhi[s]      = g_ma_in_rhi[idx]
                     g_ma_cur_rlt_slot[s] = g_ma_in_rlt_slot[idx]
                     g_ma_cur_rlt_off[s]  = g_ma_in_rlt_off[idx]
+                    if g_ma_has_db_any != 0 {
+                        let idb = idx * MA_DB_K
+                        let cdb = s * MA_DB_K
+                        let de0 = g_ma_in_db[idb]
+                        g_ma_cur_db[cdb] = de0
+                        if de0 >= 0 {
+                            let de1 = g_ma_in_db[idb + 1]
+                            g_ma_cur_db[cdb + 1] = de1
+                            if de1 >= 0 {
+                                let de2 = g_ma_in_db[idb + 2]
+                                g_ma_cur_db[cdb + 2] = de2
+                                if de2 >= 0 { g_ma_cur_db[cdb + 3] = g_ma_in_db[idb + 3] }
+                            }
+                        }
+                    }
                     ii += 1
                 }
                 if hf_cnt > 0 {
@@ -5714,36 +6347,39 @@ fn audit_fn(fi: i64) {
                     if op == IROp.ConstI {
                         if inst.dst >= 0 {
                             let d = inst.dst
-                            g_ma_vreg_aid[d] = -1
-                            if nw > 0 { ma_mask_zero_n(g_ma_vreg_mask, d, nw) }
-                            g_ma_vreg_st[d] = MA_NONE
-                            g_ma_vreg_loc[d] = 0
-                            g_ma_vreg_off_st[d] = MA_OFF_ZERO
-                            g_ma_vreg_off_val[d] = 0
-                            g_ma_vreg_off_lo[d] = 0
-                            g_ma_vreg_off_hi[d] = 0
-                            g_ma_vreg_off_rlt_s[d] = -1
-                            g_ma_vreg_off_req_s[d] = -1
-                            g_ma_vreg_ovf[d] = MA_OVF_NONE
-                            g_ma_vreg_fn[d] = -1
-                            g_ma_vreg_sslot[d] = -1
-                            g_ma_vreg_is_lea[d] = 0
+                            if g_ma_vreg_ckn[d] != 0 && g_ma_vreg_cval[d] == inst.imm &&
+                               g_ma_vreg_aid[d] == -1 && g_ma_vreg_is_lea[d] == 0 {
+                                k += 1; continue
+                            }
+                            if g_ma_vreg_aid[d] != -1 {
+                                g_ma_vreg_aid[d] = -1
+                                if nw > 0 { ma_mask_zero_n(g_ma_vreg_mask, d, nw) }
+                            }
+                            if g_ma_vreg_loc[d] != 0 {
+                                g_ma_vreg_loc[d] = 0
+                                g_ma_vreg_st[d] = MA_NONE
+                                g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                                g_ma_vreg_off_val[d] = 0
+                                g_ma_vreg_is_lea[d] = 0
+                                g_ma_vreg_sslot[d] = -1
+                            }
+                            if g_ma_vreg_ovf[d] != MA_OVF_NONE { g_ma_vreg_ovf[d] = MA_OVF_NONE }
+                            if g_ma_cur_has_leafn != 0 && g_ma_vreg_fn[d] != -1 { g_ma_vreg_fn[d] = -1 }
                             g_ma_vreg_ckn[d] = 1
                             g_ma_vreg_cval[d] = inst.imm
-                            let cv = ma_clamp_rng(inst.imm)
-                            g_ma_vreg_rlo[d] = cv
-                            g_ma_vreg_rhi[d] = cv
-                            g_ma_vreg_rlt_s[d] = -1
-                            g_ma_vreg_rlt_sc[d] = 1
-                            g_ma_vreg_rlt_o[d] = 0
-                            g_ma_vreg_req_s[d] = -1
-                            g_ma_vreg_req_sc[d] = 1
-                            g_ma_vreg_req_a[d] = 0
+                            if track_ranges {
+                                let cv = ma_clamp_rng(inst.imm)
+                                g_ma_vreg_rlo[d] = cv
+                                g_ma_vreg_rhi[d] = cv
+                                if g_ma_vreg_rlt_s[d] != -1 { g_ma_vreg_rlt_s[d] = -1 }
+                                if g_ma_vreg_req_s[d] != -1 { g_ma_vreg_req_s[d] = -1 }
+                                if g_ma_vreg_bin_op[d] != 0 { g_ma_vreg_bin_op[d] = 0 }
+                            }
                             if inst.imm == 0 {
                                 g_ma_is_zero[d] = 1
                                 g_ma_vreg_null[d] = MA_NULL_YES
                             } else {
-                                g_ma_is_zero[d] = 0
+                                if g_ma_is_zero[d] != 0 { g_ma_is_zero[d] = 0 }
                                 g_ma_vreg_null[d] = MA_NULL_NO
                             }
                         }
@@ -5796,6 +6432,7 @@ fn audit_fn(fi: i64) {
                                 g_ma_cur_rhi[inst.imm] = MA_INF_HI
                                 g_ma_cur_rlt_slot[inst.imm] = -1
                                 g_ma_cur_rlt_off[inst.imm] = 0
+                                if track_ranges { g_ma_cur_db[inst.imm * MA_DB_K] = -1 }
                             }
                         }
                     } else if op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn {
@@ -5856,18 +6493,24 @@ fn audit_fn(fi: i64) {
                             } else {
                                 g_ma_vreg_off_lo[d] = MA_INF_LO; g_ma_vreg_off_hi[d] = MA_INF_HI
                             }
-                            g_ma_vreg_off_rlt_s[d] = -1
-                            g_ma_vreg_off_req_s[d] = -1
-                            g_ma_vreg_ovf[d] = MA_OVF_NONE
-                            g_ma_vreg_fn[d] = g_ma_cur_sfn[sl]
-                            g_ma_vreg_rlo[d] = g_ma_cur_rlo[sl]
-                            g_ma_vreg_rhi[d] = g_ma_cur_rhi[sl]
-                            g_ma_vreg_rlt_s[d] = g_ma_cur_rlt_slot[sl]
-                            g_ma_vreg_rlt_sc[d] = 1
-                            g_ma_vreg_rlt_o[d] = g_ma_cur_rlt_off[sl]
-                            g_ma_vreg_req_s[d] = sl
-                            g_ma_vreg_req_sc[d] = 1
-                            g_ma_vreg_req_a[d] = 0
+                            if g_ma_vreg_off_rlt_s[d] != -1 { g_ma_vreg_off_rlt_s[d] = -1 }
+                            if g_ma_vreg_off_req_s[d] != -1 { g_ma_vreg_off_req_s[d] = -1 }
+                            if g_ma_vreg_ovf[d] != MA_OVF_NONE { g_ma_vreg_ovf[d] = MA_OVF_NONE }
+                            if g_ma_cur_has_leafn != 0 { g_ma_vreg_fn[d] = g_ma_cur_sfn[sl] }
+                            if track_ranges {
+                                g_ma_vreg_rlo[d] = g_ma_cur_rlo[sl]
+                                g_ma_vreg_rhi[d] = g_ma_cur_rhi[sl]
+                                let rls = g_ma_cur_rlt_slot[sl]
+                                g_ma_vreg_rlt_s[d] = rls
+                                if rls >= 0 {
+                                    g_ma_vreg_rlt_sc[d] = 1
+                                    g_ma_vreg_rlt_o[d] = g_ma_cur_rlt_off[sl]
+                                }
+                                g_ma_vreg_req_s[d] = sl
+                                g_ma_vreg_req_sc[d] = 1
+                                g_ma_vreg_req_a[d] = 0
+                                if g_ma_vreg_bin_op[d] != 0 { g_ma_vreg_bin_op[d] = 0 }
+                            }
                             // Only propagate exact known constant from immutable `let` slots or singleton range
                             if g_all_slots[sstart + sl].is_const != 0 && g_ma_cur_sckn[sl] != 0 {
                                 g_ma_vreg_ckn[d] = 1
@@ -5923,29 +6566,105 @@ fn audit_fn(fi: i64) {
                                 g_ma_cur_sckn[sl] = 0
                             }
                             if track_ranges && (g_ma_s_cross_bb[sl] != 1 || has_islot_overflow) {
+                                if has_islot_overflow && g_ma_s_cross_bb[sl] == 1 {
+                                    if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = sl; bb_rng_dirty_cnt += 1 }
+                                    else { bb_rng_dirty_ovf = true }
+                                }
+                                let old_sl_hi = g_ma_cur_rhi[sl]
+                                let old_rlt_s = g_ma_cur_rlt_slot[sl]
+                                let old_rlt_o = g_ma_cur_rlt_off[sl]
+                                let eq_s  = g_ma_vreg_req_s[av]
+                                let eq_sc = g_ma_vreg_req_sc[av]
+                                let eq_a  = g_ma_vreg_req_a[av]
                                 g_ma_cur_rlo[sl] = g_ma_vreg_rlo[av]
                                 g_ma_cur_rhi[sl] = g_ma_vreg_rhi[av]
-                                if g_ma_vreg_rlt_sc[av] == 1 {
-                                    g_ma_cur_rlt_slot[sl] = g_ma_vreg_rlt_s[av]
-                                    g_ma_cur_rlt_off[sl]  = g_ma_vreg_rlt_o[av]
-                                    if g_ma_vreg_rlt_s[av] >= 0 && g_ma_s_cross_bb[sl] == 0 && bb_rlt_cnt < 32 {
-                                        bb_rlt_slots[bb_rlt_cnt] = sl
-                                        bb_rlt_cnt += 1
+                                // Monotonic non-increasing update: either non-underflowing self-decrement sl' = sl + eq_a (eq_a < 0)
+                                // or proven av < sl + rlt_o with rlt_o <= 1 (e.g. hi = mid where mid < hi)
+                                var mono_dec: bool = false
+                                var mono_d: i64 = 0
+                                if eq_s == sl && eq_sc == 1 && eq_a < 0 && eq_a > -1000000 && g_ma_vreg_rlo[av] > MA_FIN_LO {
+                                    mono_dec = true; mono_d = eq_a
+                                } else if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] == sl &&
+                                          g_ma_vreg_rlt_o[av] <= 1 && g_ma_vreg_rlt_o[av] > -1000000 {
+                                    mono_dec = true; mono_d = g_ma_vreg_rlt_o[av] - 1
+                                }
+                                if mono_dec {
+                                    // Preserve & tighten sl's existing rlt_slot and DB_4 upper bounds by mono_d <= 0
+                                    if old_rlt_s >= 0 && old_rlt_s != sl && old_rlt_o + mono_d > -1000000 && old_rlt_o + mono_d < 1000000 {
+                                        g_ma_cur_rlt_slot[sl] = old_rlt_s
+                                        g_ma_cur_rlt_off[sl]  = old_rlt_o + mono_d
+                                    } else {
+                                        g_ma_cur_rlt_slot[sl] = -1
+                                        g_ma_cur_rlt_off[sl]  = 0
+                                    }
+                                    let sdb = sl * MA_DB_K
+                                    if g_ma_cur_db[sdb] >= 0 {
+                                        var out_j: i64 = 0
+                                        var dj: i64 = 0
+                                        while dj < MA_DB_K {
+                                            let e = g_ma_cur_db[sdb + dj]
+                                            if e < 0 { break }
+                                            let y = e >> 24
+                                            let no = (e & MA_DB_OFF_MASK) - MA_DB_BIAS + mono_d
+                                            if no > -1000000 && no < 1000000 {
+                                                g_ma_cur_db[sdb + out_j] = (y << 24) | (no + MA_DB_BIAS)
+                                                out_j += 1
+                                            }
+                                            dj += 1
+                                        }
+                                        if out_j < MA_DB_K { g_ma_cur_db[sdb + out_j] = -1 }
+                                    }
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_s[av] != sl {
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, g_ma_vreg_rlt_s[av], g_ma_vreg_rlt_o[av])
                                     }
                                 } else {
-                                    g_ma_cur_rlt_slot[sl] = -1
-                                    g_ma_cur_rlt_off[sl]  = 0
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] != sl {
+                                        g_ma_cur_rlt_slot[sl] = g_ma_vreg_rlt_s[av]
+                                        g_ma_cur_rlt_off[sl]  = g_ma_vreg_rlt_o[av]
+                                        if g_ma_vreg_rlt_s[av] >= 0 {
+                                            g_ma_slot_is_rhs[g_ma_vreg_rlt_s[av]] = 1
+                                            if g_ma_s_cross_bb[sl] == 0 && bb_rlt_cnt < 32 {
+                                                bb_rlt_slots[bb_rlt_cnt] = sl
+                                                bb_rlt_cnt += 1
+                                            }
+                                        }
+                                    } else {
+                                        g_ma_cur_rlt_slot[sl] = -1
+                                        g_ma_cur_rlt_off[sl]  = 0
+                                    }
+                                    g_ma_cur_db[sl * MA_DB_K] = -1
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_s[av] != sl {
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, g_ma_vreg_rlt_s[av], g_ma_vreg_rlt_o[av])
+                                    }
+                                    if eq_s >= 0 && eq_s < scnt && eq_s != sl && eq_sc == 1 &&
+                                       g_ma_s_cross_bb[sl] == 3 && g_ma_s_cross_bb[eq_s] == 3 &&
+                                       (eq_a == 0 || (eq_a > -1000000 && eq_a < 1000000 && g_ma_cur_rlo[eq_s] > MA_FIN_LO && g_ma_cur_rhi[eq_s] < MA_FIN_HI)) {
+                                        // Copy/offset sl = eq_s + eq_a: inherit eq_s DB_4 edges & record sl < eq_s + (eq_a + 1)
+                                        let edb = eq_s * MA_DB_K
+                                        var dj: i64 = 0
+                                        while dj < MA_DB_K {
+                                            let e = g_ma_cur_db[edb + dj]
+                                            if e < 0 { break }
+                                            let y = e >> 24
+                                            if y != sl {
+                                                let no = (e & MA_DB_OFF_MASK) - MA_DB_BIAS + eq_a
+                                                ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, y, no)
+                                            }
+                                            dj += 1
+                                        }
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, eq_s, eq_a + 1)
+                                    }
                                 }
-                            }
-                            // Invalidate any other integer slot whose symbolic upper bound depended on `sl`
-                            var ii2: i64 = 0
-                            while ii2 < is_cnt {
-                                let os = g_ma_islots[ii2]
-                                if os != sl && g_ma_cur_rlt_slot[os] == sl {
-                                    g_ma_cur_rlt_slot[os] = -1
-                                    g_ma_cur_rlt_off[os]  = 0
+                                // Preserve u < sl + o on non-overflowing self-increment sl' = sl + k (k > 0)
+                                let safe_self_inc = (eq_s == sl && eq_sc == 1 && eq_a > 0 && eq_a < 1000000 &&
+                                                     old_sl_hi < MA_FIN_HI - eq_a && g_ma_vreg_rhi[av] < MA_FIN_HI)
+                                // Invalidate any other integer slot whose symbolic upper bound depended on `sl`
+                                if !safe_self_inc && is_cnt > 0 {
+                                    ma_db_inval_dep(sl, is_cnt)
                                 }
-                                ii2 += 1
+                            } else if is_cnt > 0 {
+                                // Non-tracked slot overwrite: still invalidate dependent islots
+                                ma_db_inval_dep(sl, is_cnt)
                             }
                             var br2: i64 = 0
                             while br2 < bb_rlt_cnt {
@@ -5999,6 +6718,15 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_req_s[d] = g_ma_vreg_req_s[av]
                             g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[av]
                             g_ma_vreg_req_a[d] = g_ma_vreg_req_a[av]
+                            if track_ranges {
+                                if op == IROp.Mov {
+                                    g_ma_vreg_bin_op[d] = g_ma_vreg_bin_op[av]
+                                    g_ma_vreg_bin_a[d]  = g_ma_vreg_bin_a[av]
+                                    g_ma_vreg_bin_b[d]  = g_ma_vreg_bin_b[av]
+                                } else {
+                                    g_ma_vreg_bin_op[d] = 0
+                                }
+                            }
                             g_ma_is_zero[d] = g_ma_is_zero[av]
                             if has_fallible && g_ma_vreg_rtok[av] != 0 {
                                 g_ma_vreg_rtok[d] = g_ma_vreg_rtok[av]
@@ -6059,7 +6787,8 @@ fn audit_fn(fi: i64) {
                                 }
                             }
                         }
-                    } else if op == IROp.And || op == IROp.Or || op == IROp.Xor || op == IROp.URem || op == IROp.SRem || op == IROp.Shr {
+                    } else if op == IROp.And || op == IROp.Or || op == IROp.Xor || op == IROp.URem || op == IROp.SRem ||
+                              op == IROp.Shr || op == IROp.Sar || op == IROp.SDiv || op == IROp.UDiv {
                         if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
                             let d = inst.dst
                             let av = inst.a
@@ -6069,6 +6798,11 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_rlt_s[d] = -1
                             g_ma_vreg_req_s[d] = -1
                             g_ma_vreg_ckn[d] = 0
+                            if track_ranges {
+                                g_ma_vreg_bin_op[d] = op
+                                g_ma_vreg_bin_a[d]  = av
+                                g_ma_vreg_bin_b[d]  = bv
+                            }
                             // Pointer-tainted integer bit-tagging (Or low tag, And align-untag, Xor obfuscation)
                             let a_pi = (g_ma_vreg_loc[av] & MA_LOC_PTR_INT) != 0
                             let b_pi = (g_ma_vreg_loc[bv] & MA_LOC_PTR_INT) != 0
@@ -6095,7 +6829,7 @@ fn audit_fn(fi: i64) {
                                 g_ma_vreg_loc[d] = MA_LOC_PTR_INT | MA_LOC_PTR_INT_BAD
                                 g_ma_vreg_off_st[d] = MA_OFF_MAYBE
                             }
-                            // Numeric range tightening for bitmasks, modulo, and unsigned shifts
+                            // Numeric range & symbolic upper-bound tightening (constant + variable RHS)
                             if op == IROp.And {
                                 if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] >= 0 {
                                     g_ma_vreg_rlo[d] = 0
@@ -6103,26 +6837,119 @@ fn audit_fn(fi: i64) {
                                 } else if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_cval[av] >= 0 {
                                     g_ma_vreg_rlo[d] = 0
                                     g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[av])
+                                } else if g_ma_vreg_rlo[bv] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[bv] }
+                                    if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv] + 1
+                                    } else if g_ma_vreg_rlt_s[bv] >= 0 && g_ma_vreg_rlt_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[bv]
+                                    }
+                                } else if g_ma_vreg_rlo[av] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[av] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] }
+                                    if g_ma_vreg_req_s[av] >= 0 && g_ma_vreg_req_sc[av] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[av] + 1
+                                    } else if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av]
+                                    }
                                 }
                             } else if op == IROp.URem {
                                 if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 {
                                     g_ma_vreg_rlo[d] = 0
                                     g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv] - 1)
+                                } else if g_ma_vreg_rlo[bv] >= 1 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_rhi[bv] - 1) }
+                                    if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv]
+                                    }
                                 }
                             } else if op == IROp.SRem {
-                                if g_ma_vreg_rlo[av] >= 0 && g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 {
-                                    g_ma_vreg_rlo[d] = 0
-                                    g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv] - 1)
+                                if g_ma_vreg_rlo[av] >= 0 {
+                                    if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 {
+                                        g_ma_vreg_rlo[d] = 0
+                                        g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv] - 1)
+                                    } else if g_ma_vreg_rlo[bv] >= 1 {
+                                        g_ma_vreg_rlo[d] = 0
+                                        if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_rhi[bv] - 1) }
+                                        if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                            g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv]
+                                        }
+                                    }
                                 }
-                            } else if op == IROp.Shr {
-                                if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] >= 0 && g_ma_vreg_cval[bv] < 64 {
+                            } else if op == IROp.Shr || op == IROp.Sar || op == IROp.SDiv || op == IROp.UDiv {
+                                var is_half: bool = false
+                                if (op == IROp.Shr || op == IROp.Sar) && g_ma_vreg_ckn[bv] != 0 &&
+                                   g_ma_vreg_cval[bv] >= 0 && g_ma_vreg_cval[bv] < 64 {
                                     let sh = g_ma_vreg_cval[bv]
-                                    if g_ma_vreg_rlo[av] >= 0 && g_ma_vreg_rhi[av] < MA_INF_HI {
+                                    if sh == 1 { is_half = true }
+                                    if g_ma_vreg_rlo[av] >= 0 {
                                         g_ma_vreg_rlo[d] = g_ma_vreg_rlo[av] >> sh
-                                        g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] >> sh
-                                    } else if type_is_unsigned(inst.tid) && sh >= 1 {
+                                        if g_ma_vreg_rhi[av] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] >> sh }
+                                        if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_o[av] <= 0 {
+                                            g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            g_ma_vreg_rlt_o[d]  = 0
+                                        }
+                                    } else if op == IROp.Shr && type_is_unsigned(inst.tid) && sh >= 1 {
                                         g_ma_vreg_rlo[d] = 0
                                         g_ma_vreg_rhi[d] = ma_clamp_rng((~0u64 >> (sh as u64)) as i64)
+                                    }
+                                } else if (op == IROp.SDiv || op == IROp.UDiv) && g_ma_vreg_rlo[av] >= 0 && g_ma_vreg_rlo[bv] >= 1 {
+                                    if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] == 2 { is_half = true }
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI && g_ma_vreg_rhi[bv] > 0 {
+                                        g_ma_vreg_rlo[d] = g_ma_vreg_rlo[av] / g_ma_vreg_rhi[bv]
+                                    } else {
+                                        g_ma_vreg_rlo[d] = 0
+                                    }
+                                    if g_ma_vreg_rhi[av] < MA_INF_HI {
+                                        g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] / g_ma_vreg_rlo[bv]
+                                    }
+                                    if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_o[av] <= 0 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = 0
+                                    }
+                                }
+                                // Overflow-proven midpoint Case 1: (lo + hi) >> 1 (or / 2)
+                                if track_ranges && is_half && g_ma_vreg_bin_op[av] == IROp.Add {
+                                    let ma = g_ma_vreg_bin_a[av]
+                                    let mb = g_ma_vreg_bin_b[av]
+                                    if ma >= 0 && mb >= 0 && g_ma_vreg_rlo[ma] >= 0 && g_ma_vreg_rlo[mb] >= 0 &&
+                                       g_ma_vreg_rhi[ma] < MA_INF_HI && g_ma_vreg_rhi[mb] < MA_INF_HI {
+                                        // Both in [0, 2^62 - 1] -> ma + mb <= 2^63 - 2 (strictly overflow-free!)
+                                        var sa_m: i64 = -1; var sb_m: i64 = -1
+                                        if g_ma_vreg_is_lea[ma] == 0 { sa_m = g_ma_vreg_sslot[ma] }
+                                        if g_ma_vreg_is_lea[mb] == 0 { sb_m = g_ma_vreg_sslot[mb] }
+                                        var db_o: i64 = 0
+                                        if sa_m >= 0 && sb_m >= 0 && ma_db_query_lt(g_ma_cur_db, sa_m, scnt, sb_m, &db_o) && db_o <= 1 {
+                                            if g_ma_vreg_rlo[ma] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[ma] }
+                                            if g_ma_vreg_rhi[mb] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[mb] }
+                                            g_ma_vreg_rlt_s[d]  = sb_m
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                            else         { g_ma_vreg_rlt_o[d] = 1 }
+                                        } else if sa_m >= 0 && sb_m >= 0 && ma_db_query_lt(g_ma_cur_db, sb_m, scnt, sa_m, &db_o) && db_o <= 1 {
+                                            if g_ma_vreg_rlo[mb] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[mb] }
+                                            if g_ma_vreg_rhi[ma] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[ma] }
+                                            g_ma_vreg_rlt_s[d]  = sa_m
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                            else         { g_ma_vreg_rlt_o[d] = 1 }
+                                        }
                                     }
                                 }
                             }
@@ -6232,6 +7059,11 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_req_s[d] = -1
                             if inst.b >= 0 {
                                 let av = inst.a; let bv = inst.b
+                                if track_ranges {
+                                    g_ma_vreg_bin_op[d] = op
+                                    g_ma_vreg_bin_a[d]  = av
+                                    g_ma_vreg_bin_b[d]  = bv
+                                }
                                 if op == IROp.Add {
                                     g_ma_vreg_rlo[d] = ma_rng_add(g_ma_vreg_rlo[av], g_ma_vreg_rlo[bv])
                                     g_ma_vreg_rhi[d] = ma_rng_add(g_ma_vreg_rhi[av], g_ma_vreg_rhi[bv])
@@ -6248,6 +7080,42 @@ fn audit_fn(fi: i64) {
                                         g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
                                         g_ma_vreg_rlt_sc[d] = 1
                                         g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av] + g_ma_vreg_cval[bv]
+                                    }
+                                    // Overflow-proven midpoint Case 2: lo + ((hi - lo) >> 1) or lo + ((hi - lo) / 2)
+                                    if track_ranges && !a_has_p && !b_has_p {
+                                        var lo_v = av; var hv = bv
+                                        var hop = g_ma_vreg_bin_op[hv]
+                                        if hop != IROp.Shr && hop != IROp.Sar && hop != IROp.SDiv && hop != IROp.UDiv {
+                                            lo_v = bv; hv = av; hop = g_ma_vreg_bin_op[hv]
+                                        }
+                                        if (hop == IROp.Shr || hop == IROp.Sar || hop == IROp.SDiv || hop == IROp.UDiv) {
+                                            let hb_rhs = g_ma_vreg_bin_b[hv]
+                                            let is_h2 = (hb_rhs >= 0 && g_ma_vreg_ckn[hb_rhs] != 0 &&
+                                                         (((hop == IROp.Shr || hop == IROp.Sar) && g_ma_vreg_cval[hb_rhs] == 1) ||
+                                                          ((hop == IROp.SDiv || hop == IROp.UDiv) && g_ma_vreg_cval[hb_rhs] == 2)))
+                                            let diff_v = g_ma_vreg_bin_a[hv]
+                                            if is_h2 && diff_v >= 0 && g_ma_vreg_bin_op[diff_v] == IROp.Sub {
+                                                let hi_v = g_ma_vreg_bin_a[diff_v]
+                                                let lo2_v = g_ma_vreg_bin_b[diff_v]
+                                                var s_lo: i64 = -1; var s_lo2: i64 = -1; var s_hi: i64 = -1
+                                                if g_ma_vreg_is_lea[lo_v] == 0 { s_lo = g_ma_vreg_sslot[lo_v] }
+                                                if lo2_v >= 0 && g_ma_vreg_is_lea[lo2_v] == 0 { s_lo2 = g_ma_vreg_sslot[lo2_v] }
+                                                if hi_v >= 0 && g_ma_vreg_is_lea[hi_v] == 0 { s_hi = g_ma_vreg_sslot[hi_v] }
+                                                if (lo2_v == lo_v || (s_lo >= 0 && s_lo == s_lo2)) && hi_v >= 0 &&
+                                                   g_ma_vreg_rlo[lo_v] >= 0 {
+                                                    var db_o: i64 = 0
+                                                    if s_lo >= 0 && s_hi >= 0 &&
+                                                       ma_db_query_lt(g_ma_cur_db, s_lo, scnt, s_hi, &db_o) && db_o <= 1 {
+                                                        if g_ma_vreg_rlo[lo_v] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[lo_v] }
+                                                        if g_ma_vreg_rhi[hi_v] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[hi_v] }
+                                                        g_ma_vreg_rlt_s[d]  = s_hi
+                                                        g_ma_vreg_rlt_sc[d] = 1
+                                                        if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                                        else         { g_ma_vreg_rlt_o[d] = 1 }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 } else {
                                     g_ma_vreg_rlo[d] = ma_rng_sub(g_ma_vreg_rlo[av], g_ma_vreg_rhi[bv])
@@ -6298,6 +7166,11 @@ fn audit_fn(fi: i64) {
                             g_ma_vreg_rlt_s[d] = -1
                             g_ma_vreg_req_s[d] = -1
                             g_ma_vreg_ckn[d] = 0
+                            if track_ranges {
+                                g_ma_vreg_bin_op[d] = op
+                                g_ma_vreg_bin_a[d]  = av
+                                g_ma_vreg_bin_b[d]  = bv
+                            }
                             // Compute positive constant multiplier `sc` if available (Mul by const or Shl by const)
                             var sc: i64 = 0
                             var var_v: i64 = -1
@@ -6452,24 +7325,57 @@ fn audit_fn(fi: i64) {
                             var b_slot: i64 = -1
                             if g_ma_vreg_is_lea[inst.b] == 0 { b_slot = g_ma_vreg_sslot[inst.b] }
                             var is_oob_err: bool = false
+                            var proven_ib: bool = false
                             if lv_hi >= 0 && lv_hi < MA_FIN_HI && (iv_lo >= lv_hi || (iv_hi < MA_FIN_HI && iv_hi < 0)) {
                                 is_oob_err = true
                                 if phase == 1 { audit_diag(fi, MA_CAT_OOB, true, inst.line, "compile-time index out of bounds", 0) }
                             } else if iv_lo >= 0 && lv_lo >= 0 && iv_hi < MA_FIN_HI && iv_hi < lv_lo {
-                                if phase == 1 { inst.proof = inst.proof | PRF_INBOUNDS }
+                                proven_ib = true
                             } else if iv_lo >= 0 && b_slot >= 0 && g_ma_vreg_rlt_s[inst.a] == b_slot &&
                                       g_ma_vreg_rlt_sc[inst.a] == 1 && g_ma_vreg_rlt_o[inst.a] <= 0 {
-                                if phase == 1 { inst.proof = inst.proof | PRF_INBOUNDS }
+                                proven_ib = true
                             } else if b_slot >= 0 && g_ma_vreg_req_s[inst.a] == b_slot &&
                                       g_ma_vreg_req_sc[inst.a] == 1 && g_ma_vreg_req_a[inst.a] >= 0 {
                                 is_oob_err = true
                                 if phase == 1 { audit_diag(fi, MA_CAT_OOB, true, inst.line, "compile-time symbolic index out of bounds", 0) }
+                            } else if iv_lo >= 0 && b_slot >= 0 {
+                                // Sparse Pentagon DB_4 depth-2 transitive bounds proof
+                                var db_o: i64 = 0
+                                if g_ma_vreg_req_s[inst.a] >= 0 && g_ma_vreg_req_sc[inst.a] == 1 &&
+                                   ma_db_query_lt(g_ma_cur_db, g_ma_vreg_req_s[inst.a], scnt, b_slot, &db_o) &&
+                                   db_o + g_ma_vreg_req_a[inst.a] <= 0 {
+                                    proven_ib = true
+                                } else if g_ma_vreg_rlt_s[inst.a] >= 0 && g_ma_vreg_rlt_sc[inst.a] == 1 &&
+                                          ma_db_query_lt(g_ma_cur_db, g_ma_vreg_rlt_s[inst.a], scnt, b_slot, &db_o) &&
+                                          g_ma_vreg_rlt_o[inst.a] + db_o - 1 <= 0 {
+                                    proven_ib = true
+                                }
                             }
-                            // Passing BoundsTrap dominates the immediately following address arithmetic
+                            if proven_ib && phase == 1 { inst.proof = inst.proof | PRF_INBOUNDS }
+                            // Passing BoundsTrap dominates the immediately following address arithmetic & same-BB uses
                             if !is_oob_err {
                                 if g_ma_vreg_rlo[inst.a] < 0 { g_ma_vreg_rlo[inst.a] = 0 }
                                 if lv_hi > 0 && lv_hi < MA_FIN_HI && lv_hi - 1 < g_ma_vreg_rhi[inst.a] {
                                     g_ma_vreg_rhi[inst.a] = lv_hi - 1
+                                }
+                                if b_slot >= 0 {
+                                    g_ma_vreg_rlt_s[inst.a]  = b_slot
+                                    g_ma_vreg_rlt_sc[inst.a] = 1
+                                    g_ma_vreg_rlt_o[inst.a]  = 0
+                                    if g_ma_vreg_is_lea[inst.a] == 0 && g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt {
+                                        let sa_bt = g_ma_vreg_sslot[inst.a]
+                                        if has_islot_overflow && g_ma_s_cross_bb[sa_bt] == 1 {
+                                            if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = sa_bt; bb_rng_dirty_cnt += 1 }
+                                            else { bb_rng_dirty_ovf = true }
+                                        }
+                                        if g_ma_cur_rlo[sa_bt] < 0 { g_ma_cur_rlo[sa_bt] = 0 }
+                                        if lv_hi > 0 && lv_hi < MA_FIN_HI && lv_hi - 1 < g_ma_cur_rhi[sa_bt] {
+                                            g_ma_cur_rhi[sa_bt] = lv_hi - 1
+                                        }
+                                        if sa_bt != b_slot {
+                                            ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sa_bt, b_slot, 0)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6515,6 +7421,11 @@ fn audit_fn(fi: i64) {
                                     let rhi = g_ma_cur_rhi[ssl]
                                     g_ma_vreg_rlo[d] = rlo
                                     g_ma_vreg_rhi[d] = rhi
+                                    g_ma_vreg_sslot[d] = ssl
+                                    g_ma_vreg_is_lea[d] = 0
+                                    g_ma_vreg_req_s[d] = ssl
+                                    g_ma_vreg_req_sc[d] = 1
+                                    g_ma_vreg_req_a[d] = 0
                                     if rlo == rhi && rlo > MA_FIN_LO && rhi < MA_FIN_HI {
                                         g_ma_vreg_ckn[d] = 1
                                         g_ma_vreg_cval[d] = rlo
@@ -6596,13 +7507,41 @@ fn audit_fn(fi: i64) {
                         var val_v = inst.b
                         if op == IROp.StoreIdx { val_v = inst.sret }
                         if op == IROp.Store && inst.a >= 0 && val_v >= 0 && g_ma_vreg_is_lea[inst.a] != 0 &&
-                           g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt &&
-                           g_ma_vreg_off_st[inst.a] != MA_OFF_MAYBE && (g_ma_vreg_off_val[inst.a] + inst.imm) == 8 {
+                           g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt {
                             let dsl = g_ma_vreg_sslot[inst.a]
                             let dstid = g_all_slots[sstart + dsl].type_id
-                            if dstid >= 0 && g_types[dstid].kind == TypeKind.Slice && track_ranges && (g_ma_s_cross_bb[dsl] != 1 || has_islot_overflow) {
-                                g_ma_cur_rlo[dsl] = g_ma_vreg_rlo[val_v]
-                                g_ma_cur_rhi[dsl] = g_ma_vreg_rhi[val_v]
+                            if dstid >= 0 && g_types[dstid].kind == TypeKind.Slice {
+                                let is_len_w = (g_ma_vreg_off_st[inst.a] != MA_OFF_MAYBE && (g_ma_vreg_off_val[inst.a] + inst.imm) == 8)
+                                if is_len_w || g_ma_vreg_off_st[inst.a] == MA_OFF_MAYBE {
+                                    if track_ranges && (g_ma_s_cross_bb[dsl] != 1 || has_islot_overflow) {
+                                        if has_islot_overflow && g_ma_s_cross_bb[dsl] == 1 {
+                                            if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = dsl; bb_rng_dirty_cnt += 1 }
+                                            else { bb_rng_dirty_ovf = true }
+                                        }
+                                        if is_len_w {
+                                            g_ma_cur_rlo[dsl] = g_ma_vreg_rlo[val_v]
+                                            g_ma_cur_rhi[dsl] = g_ma_vreg_rhi[val_v]
+                                        } else {
+                                            g_ma_cur_rlo[dsl] = MA_INF_LO
+                                            g_ma_cur_rhi[dsl] = MA_INF_HI
+                                        }
+                                        g_ma_cur_rlt_slot[dsl] = -1
+                                        g_ma_cur_rlt_off[dsl]  = 0
+                                        g_ma_cur_db[dsl * MA_DB_K] = -1
+                                    }
+                                    if is_cnt > 0 { ma_db_inval_dep(dsl, is_cnt) }
+                                }
+                            }
+                        }
+                        if op == IROp.Store && val_v >= 0 && g_ma_vreg_is_lea[val_v] != 0 &&
+                           g_ma_vreg_sslot[val_v] >= 0 && g_ma_vreg_sslot[val_v] < scnt {
+                            let ssl_e = g_ma_vreg_sslot[val_v]
+                            let stid_e = g_all_slots[sstart + ssl_e].type_id
+                            if stid_e >= 0 && g_types[stid_e].kind == TypeKind.Slice && is_cnt > 0 {
+                                g_ma_cur_rlo[ssl_e] = MA_INF_LO; g_ma_cur_rhi[ssl_e] = MA_INF_HI
+                                g_ma_cur_rlt_slot[ssl_e] = -1; g_ma_cur_rlt_off[ssl_e] = 0
+                                g_ma_cur_db[ssl_e * MA_DB_K] = -1
+                                ma_db_inval_dep(ssl_e, is_cnt)
                             }
                         }
                         if val_v >= 0 {
@@ -6731,6 +7670,27 @@ fn audit_fn(fi: i64) {
                                 }
                             }
                         }
+                        if inst.a >= 0 && g_ma_vreg_is_lea[inst.a] != 0 &&
+                           g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt {
+                            let dsl = g_ma_vreg_sslot[inst.a]
+                            let dtid = g_all_slots[sstart + dsl].type_id
+                            if dtid >= 0 && g_types[dtid].kind == TypeKind.Slice {
+                                if track_ranges && (g_ma_s_cross_bb[dsl] != 1 || has_islot_overflow) {
+                                    if has_islot_overflow && g_ma_s_cross_bb[dsl] == 1 {
+                                        if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = dsl; bb_rng_dirty_cnt += 1 }
+                                        else { bb_rng_dirty_ovf = true }
+                                    }
+                                    if op == IROp.Memzero {
+                                        g_ma_cur_rlo[dsl] = 0; g_ma_cur_rhi[dsl] = 0
+                                    } else {
+                                        g_ma_cur_rlo[dsl] = MA_INF_LO; g_ma_cur_rhi[dsl] = MA_INF_HI
+                                    }
+                                    g_ma_cur_rlt_slot[dsl] = -1; g_ma_cur_rlt_off[dsl] = 0
+                                    g_ma_cur_db[dsl * MA_DB_K] = -1
+                                }
+                                if is_cnt > 0 { ma_db_inval_dep(dsl, is_cnt) }
+                            }
+                        }
                         if op == IROp.Memcpy && inst.b >= 0 {
                             // Propagate Slice length range across aggregate Memcpy
                             if inst.a >= 0 && g_ma_vreg_is_lea[inst.a] != 0 && g_ma_vreg_is_lea[inst.b] != 0 &&
@@ -6743,6 +7703,9 @@ fn audit_fn(fi: i64) {
                                    track_ranges && (g_ma_s_cross_bb[dsl] != 1 || has_islot_overflow) {
                                     g_ma_cur_rlo[dsl] = g_ma_cur_rlo[ssl]
                                     g_ma_cur_rhi[dsl] = g_ma_cur_rhi[ssl]
+                                    if dsl != ssl && g_ma_s_cross_bb[dsl] == 3 && g_ma_s_cross_bb[ssl] == 3 {
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, dsl, ssl, 1)
+                                    }
                                 }
                             }
                             // Propagate LOC_CONTAINS_STACK across aggregate Memcpy (e.g. slice assignment / struct return)
@@ -6793,6 +7756,7 @@ fn audit_fn(fi: i64) {
                     } else if op == IROp.Arg {
                         pass_arg_reserve(acnt + 1)
                         g_pass_arg_a[acnt] = inst.a
+                        g_pass_arg_b[acnt] = inst.tid
                         acnt += 1
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         var role_arg: i64 = 0
@@ -6805,7 +7769,7 @@ fn audit_fn(fi: i64) {
                             let cfi = g_ma_vreg_fn[inst.a]
                             if cfi >= 0 && cfi < g_func_cnt {
                                 ind_cfi = cfi
-                                if phase == 1 { inst.proof = inst.proof | PRF_CFI_KNOWN }
+                                if phase == 1 { inst.proof = inst.proof | PRF_CFI_KNOWN | PRF_NONNULL }
                                 if g_funcs[cfi].alloc_role != AllocRole.None {
                                     role = g_funcs[cfi].alloc_role
                                     role_arg = g_funcs[cfi].alloc_arg
@@ -6818,6 +7782,14 @@ fn audit_fn(fi: i64) {
                                     role_may = g_ma_sum_param_may[cfi]
                                 }
                             } else {
+                                if phase == 1 {
+                                    if g_ma_vreg_null[inst.a] == MA_NULL_NO {
+                                        inst.proof = inst.proof | PRF_NONNULL
+                                    }
+                                    if g_ma_cfi_closed != 0 && inst.imm != 0 {
+                                        inst.proof = inst.proof | PRF_CFI_KNOWN
+                                    }
+                                }
                                 let teff = (inst.proof >> 24) & 255
                                 if (teff & 7) != 0 {
                                     role = teff & 7
@@ -6838,7 +7810,7 @@ fn audit_fn(fi: i64) {
                             }
                         }
                         var realloc_old_aid: i64 = -1
-                        var realloc_old_mask: [4]u64
+                        let realloc_old_mask = &g_ma_sc_rmask[0]
                         realloc_old_mask[0] = 0u64; realloc_old_mask[1] = 0u64
                         realloc_old_mask[2] = 0u64; realloc_old_mask[3] = 0u64
                         var realloc_old_has_m: bool = false
@@ -7068,11 +8040,11 @@ fn audit_fn(fi: i64) {
                             }
                         }
 
-                        // Verify explicit & built-in FFI memory contracts (@reads/@writes/@inout/@nonnull/@escapes)
-                        ma_check_ffi_contracts(fi, inst, acnt, aid_cnt, sstart, scnt, phase)
+                        // Verify explicit & built-in FFI memory contracts (@reads/@writes/@writes_all/@inout/@nonnull/@escapes)
+                        ma_check_ffi_contracts(fi, b, inst, acnt, aid_cnt, sstart, scnt, phase)
 
                         // Collect whole-program caller-to-callee parameter invariants at phase == 1
-                        if phase == 1 && g_mem_mode >= 1 && op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                        if phase == 1 && g_ma_in_reverify == 0 && g_mem_mode >= 1 && op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
                             ma_record_call_facts(inst.imm, acnt, aid_cnt, sstart, scnt, nw)
                         }
 
@@ -7330,6 +8302,17 @@ fn audit_fn(fi: i64) {
                                         let lsl = g_ma_vreg_sslot[av]
                                         ma_escape_obj_fields(hf_cnt, MA_HF_LOCAL, lsl, aid_cnt, true, 0)
                                     }
+                                    if is_cnt > 0 && g_ma_vreg_is_lea[av] != 0 && g_ma_vreg_sslot[av] >= 0 && g_ma_vreg_sslot[av] < scnt &&
+                                       type_is_ptr(g_pass_arg_b[ai]) {
+                                        let lsl_s = g_ma_vreg_sslot[av]
+                                        let ltid_s = g_all_slots[sstart + lsl_s].type_id
+                                        if ltid_s >= 0 && g_types[ltid_s].kind == TypeKind.Slice {
+                                            g_ma_cur_rlo[lsl_s] = MA_INF_LO; g_ma_cur_rhi[lsl_s] = MA_INF_HI
+                                            g_ma_cur_rlt_slot[lsl_s] = -1; g_ma_cur_rlt_off[lsl_s] = 0
+                                            g_ma_cur_db[lsl_s * MA_DB_K] = -1
+                                            ma_db_inval_dep(lsl_s, is_cnt)
+                                        }
+                                    }
                                 }
                             }
                             ai += 1
@@ -7364,8 +8347,8 @@ fn audit_fn(fi: i64) {
                                     // that cannot possibly reach pa_i (g_ma_cal_plive already required caller
                                     // g_ma_aid_escaped == 0, and pa_i is neither escaped nor passed to this call).
                                     var keep_alive: bool = false
-                                    if g_ma_prog_has_spawn == 0 && ppi < MA_MAX_PEFF_ARGS &&
-                                       g_ma_cal_p_alias[fi * MA_MAX_PEFF_ARGS + ppi] == 0 {
+                                    if g_emit_shared == 0 && (g_ma_prog_has_spawn == 0 || g_ma_fn_has_spawn[fi] == 0) &&
+                                       ppi < MA_MAX_PEFF_ARGS && g_ma_cal_p_alias[fi * MA_MAX_PEFF_ARGS + ppi] == 0 {
                                         if g_ma_cal_plive[fi * MA_MAX_PEFF_ARGS + ppi] == 2 {
                                             // Stack LeaLocal from caller frame can never be heap-freed by any callee
                                             keep_alive = true
@@ -7476,11 +8459,20 @@ fn audit_fn(fi: i64) {
                                     g_ma_cur_init_may[new_aid]  = g_ma_cur_init_may[realloc_old_aid] & keep_m
                                     g_ma_cur_init_all[new_aid]  = 0
                                     g_ma_cur_init_any[new_aid]  = 1
-                                } else {
+                                } else if realloc_old_aid >= 0 && realloc_old_aid < aid_cnt &&
+                                          g_ma_cur_init_all[realloc_old_aid] != 0 &&
+                                          g_ma_aid_size_kn[realloc_old_aid] != 0 && alloc_sz_kn != 0 &&
+                                          alloc_sz_val <= g_ma_aid_size_val[realloc_old_aid] {
                                     g_ma_cur_init_must[new_aid] = ~0u64
                                     g_ma_cur_init_may[new_aid]  = ~0u64
                                     g_ma_cur_init_all[new_aid]  = 1
                                     g_ma_cur_init_any[new_aid]  = 1
+                                } else {
+                                    g_ma_aid_raw_uninit[new_aid] = 1
+                                    g_ma_cur_init_must[new_aid] = 0u64
+                                    g_ma_cur_init_may[new_aid]  = ~0u64
+                                    g_ma_cur_init_all[new_aid]  = 0
+                                    g_ma_cur_init_any[new_aid]  = 3
                                 }
                             }
                             let d = inst.dst
@@ -7600,27 +8592,55 @@ fn audit_fn(fi: i64) {
                 if phase == 0 {
                     let last_inst = &g_ir[start + kend - 1]
                     if (last_inst.op == IROp.BrZ || last_inst.op == IROp.BrNZ) && last_inst.a >= 0 {
-                        // A. O(1) numeric range refinement: save/restore ONLY the <=2 slots compared (avoids O(is_cnt) copy per branch!)
+                        // A. O(1) numeric range & DB_4 refinement: save/restore ONLY the <=4 touched slots
                         let cop = g_ma_cmp_op[last_inst.a]
                         var ca: i64 = -1; var cb: i64 = -1
-                        var rsa: i64 = -1; var rsb: i64 = -1
-                        var sav_a_lo: i64 = 0; var sav_a_hi: i64 = 0; var sav_a_ls: i64 = -1; var sav_a_lo2: i64 = 0
-                        var sav_b_lo: i64 = 0; var sav_b_hi: i64 = 0; var sav_b_ls: i64 = -1; var sav_b_lo2: i64 = 0
+                        let sav_sl  = &g_ma_sc_sav_sl[0]
+                        let sav_lo  = &g_ma_sc_sav_lo[0]; let sav_hi  = &g_ma_sc_sav_hi[0]
+                        let sav_ls  = &g_ma_sc_sav_ls[0]; let sav_lo2 = &g_ma_sc_sav_lo2[0]
+                        let sav_db  = &g_ma_sc_sav_db[0]
+                        var sav_cnt: i64 = 0
                         var op_s0: i64 = 0; var op_s1: i64 = 0
                         if is_cnt > 0 && cop != 0 {
                             ca = g_ma_cmp_a[last_inst.a]
                             cb = g_ma_cmp_b[last_inst.a]
-                            if ca >= 0 && g_ma_vreg_is_lea[ca] == 0 { rsa = g_ma_vreg_sslot[ca] }
-                            if rsa < 0 && ca >= 0 && g_ma_vreg_req_s[ca] >= 0 && g_ma_vreg_req_sc[ca] == 1 { rsa = g_ma_vreg_req_s[ca] }
-                            if cb >= 0 && g_ma_vreg_is_lea[cb] == 0 { rsb = g_ma_vreg_sslot[cb] }
-                            if rsb < 0 && cb >= 0 && g_ma_vreg_req_s[cb] >= 0 && g_ma_vreg_req_sc[cb] == 1 { rsb = g_ma_vreg_req_s[cb] }
-                            if rsa >= 0 && rsa < scnt {
-                                sav_a_lo = g_ma_cur_rlo[rsa]; sav_a_hi = g_ma_cur_rhi[rsa]
-                                sav_a_ls = g_ma_cur_rlt_slot[rsa]; sav_a_lo2 = g_ma_cur_rlt_off[rsa]
+                            let cand_sl = &g_ma_sc_cand_sl[0]
+                            cand_sl[0] = -1; cand_sl[1] = -1; cand_sl[2] = -1; cand_sl[3] = -1
+                            if ca >= 0 && g_ma_vreg_is_lea[ca] == 0 { cand_sl[0] = g_ma_vreg_sslot[ca] }
+                            if cand_sl[0] < 0 && ca >= 0 && g_ma_vreg_req_s[ca] >= 0 && g_ma_vreg_req_sc[ca] == 1 { cand_sl[0] = g_ma_vreg_req_s[ca] }
+                            if cb >= 0 && g_ma_vreg_is_lea[cb] == 0 { cand_sl[1] = g_ma_vreg_sslot[cb] }
+                            if cand_sl[1] < 0 && cb >= 0 && g_ma_vreg_req_s[cb] >= 0 && g_ma_vreg_req_sc[cb] == 1 { cand_sl[1] = g_ma_vreg_req_s[cb] }
+                            var msrc: i64 = -1
+                            if ca >= 0 && g_ma_vreg_bin_op[ca] == IROp.Mul { msrc = ca }
+                            else if cb >= 0 && g_ma_vreg_bin_op[cb] == IROp.Mul { msrc = cb }
+                            if msrc >= 0 {
+                                let mva = g_ma_vreg_bin_a[msrc]; let mvb = g_ma_vreg_bin_b[msrc]
+                                if mva >= 0 && g_ma_vreg_is_lea[mva] == 0 { cand_sl[2] = g_ma_vreg_sslot[mva] }
+                                if mvb >= 0 && g_ma_vreg_is_lea[mvb] == 0 { cand_sl[3] = g_ma_vreg_sslot[mvb] }
                             }
-                            if rsb >= 0 && rsb < scnt && rsb != rsa {
-                                sav_b_lo = g_ma_cur_rlo[rsb]; sav_b_hi = g_ma_cur_rhi[rsb]
-                                sav_b_ls = g_ma_cur_rlt_slot[rsb]; sav_b_lo2 = g_ma_cur_rlt_off[rsb]
+                            var ci_s: i64 = 0
+                            while ci_s < 4 {
+                                let cs = cand_sl[ci_s]
+                                if cs >= 0 && cs < scnt {
+                                    var dup: bool = false
+                                    var ck_s: i64 = 0
+                                    while ck_s < sav_cnt { if sav_sl[ck_s] == cs { dup = true; break }; ck_s += 1 }
+                                    if !dup {
+                                        sav_sl[sav_cnt]  = cs
+                                        sav_lo[sav_cnt]  = g_ma_cur_rlo[cs]
+                                        sav_hi[sav_cnt]  = g_ma_cur_rhi[cs]
+                                        sav_ls[sav_cnt]  = g_ma_cur_rlt_slot[cs]
+                                        sav_lo2[sav_cnt] = g_ma_cur_rlt_off[cs]
+                                        let sb4 = sav_cnt * MA_DB_K
+                                        let cb4 = cs * MA_DB_K
+                                        sav_db[sb4]     = g_ma_cur_db[cb4]
+                                        sav_db[sb4 + 1] = g_ma_cur_db[cb4 + 1]
+                                        sav_db[sb4 + 2] = g_ma_cur_db[cb4 + 2]
+                                        sav_db[sb4 + 3] = g_ma_cur_db[cb4 + 3]
+                                        sav_cnt += 1
+                                    }
+                                }
+                                ci_s += 1
                             }
                             let inv_op = ma_invert_cmp_op(cop)
                             if last_inst.op == IROp.BrNZ { op_s0 = cop; op_s1 = inv_op }
@@ -7724,7 +8744,7 @@ fn audit_fn(fi: i64) {
                                 p_st1 = g_ma_alt_st; p_sst1 = g_ma_alt_sst; p_sn1 = g_ma_alt_snull; p_hf1 = &g_ma_alt_hf_st[0]
                             }
                         } else if b >= 2 && last_inst.a >= 0 {
-                            var or_sl: [8]i64
+                            let or_sl = &g_ma_sc_or_sl[0]
                             var or_b0: i64 = -1
                             let on_cnt = ma_or_null_collect(start, blk_cnt, b, last_inst.a, scnt, &or_sl[0], &or_b0)
                             if on_cnt > 0 && or_b0 >= 0 && or_b0 < blk_cnt {
@@ -7786,33 +8806,196 @@ fn audit_fn(fi: i64) {
                         }
 
                         // Merge taken edge succ0 with in-place refinement
-                        if op_s0 != 0 { ma_refine_cmp_branch(op_s0, ca, cb, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, scnt) }
+                        if op_s0 != 0 {
+                            ma_refine_cmp_branch(op_s0, ca, cb, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off,
+                                g_ma_cur_db, scnt, start, blk_cnt, b, sstart, aid_cnt)
+                        }
                         any_changed += audit_merge_edge(b, g_ma_succ0[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
                             p_st0, g_ma_cur_said, g_ma_cur_smask, p_sst0, g_ma_cur_sloc, p_sn0,
                             g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, p_hf0)
                         if op_s0 != 0 {
-                            if rsa >= 0 && rsa < scnt {
-                                g_ma_cur_rlo[rsa] = sav_a_lo; g_ma_cur_rhi[rsa] = sav_a_hi
-                                g_ma_cur_rlt_slot[rsa] = sav_a_ls; g_ma_cur_rlt_off[rsa] = sav_a_lo2
-                            }
-                            if rsb >= 0 && rsb < scnt && rsb != rsa {
-                                g_ma_cur_rlo[rsb] = sav_b_lo; g_ma_cur_rhi[rsb] = sav_b_hi
-                                g_ma_cur_rlt_slot[rsb] = sav_b_ls; g_ma_cur_rlt_off[rsb] = sav_b_lo2
+                            var rj: i64 = 0
+                            while rj < sav_cnt {
+                                let cs = sav_sl[rj]
+                                g_ma_cur_rlo[cs]      = sav_lo[rj]
+                                g_ma_cur_rhi[cs]      = sav_hi[rj]
+                                g_ma_cur_rlt_slot[cs] = sav_ls[rj]
+                                g_ma_cur_rlt_off[cs]  = sav_lo2[rj]
+                                let sb4 = rj * MA_DB_K
+                                let cb4 = cs * MA_DB_K
+                                g_ma_cur_db[cb4]     = sav_db[sb4]
+                                g_ma_cur_db[cb4 + 1] = sav_db[sb4 + 1]
+                                g_ma_cur_db[cb4 + 2] = sav_db[sb4 + 2]
+                                g_ma_cur_db[cb4 + 3] = sav_db[sb4 + 3]
+                                rj += 1
                             }
                         }
                         // Merge fallthrough edge succ1 with in-place refinement
-                        if op_s1 != 0 { ma_refine_cmp_branch(op_s1, ca, cb, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, scnt) }
+                        if op_s1 != 0 {
+                            ma_refine_cmp_branch(op_s1, ca, cb, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off,
+                                g_ma_cur_db, scnt, start, blk_cnt, b, sstart, aid_cnt)
+                        }
                         any_changed += audit_merge_edge(b, g_ma_succ1[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
                             p_st1, g_ma_cur_said, g_ma_cur_smask, p_sst1, g_ma_cur_sloc, p_sn1,
                             g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, p_hf1)
+                        if has_islot_overflow && op_s1 != 0 {
+                            var rj2: i64 = 0
+                            while rj2 < sav_cnt {
+                                let cs = sav_sl[rj2]
+                                if g_ma_s_cross_bb[cs] == 1 {
+                                    g_ma_cur_rlo[cs]      = MA_INF_LO
+                                    g_ma_cur_rhi[cs]      = MA_INF_HI
+                                    g_ma_cur_rlt_slot[cs] = -1
+                                    g_ma_cur_rlt_off[cs]  = 0
+                                    g_ma_cur_db[cs * MA_DB_K] = -1
+                                }
+                                rj2 += 1
+                            }
+                        }
                     } else {
                         if pend_aid >= 0 { ma_forget_fallible(pend_aid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt) }
-                        any_changed += audit_merge_edge(b, g_ma_succ0[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
-                            g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
-                            g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
-                        any_changed += audit_merge_edge(b, g_ma_succ1[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
-                            g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
-                            g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                        // Short-circuit || / && dispatch jump-threading for numeric comparisons & constant edges
+                        var threaded: bool = false
+                        let s0_t = g_ma_succ0[b]
+                        if is_cnt > 0 && !has_fallible && s0_t >= 0 && g_ma_succ1[b] < 0 && s0_t != b &&
+                           g_ma_rpo_pos[s0_t] > g_ma_rpo_pos[b] && g_ma_succ0[s0_t] >= 0 && g_ma_succ1[s0_t] >= 0 {
+                            let s0_s = g_ma_blk_start[s0_t]
+                            let s0_e = g_ma_blk_end[s0_t]
+                            let s0_n = s0_e - s0_s
+                            if (s0_n == 1 || (s0_n == 2 && g_ir[start + s0_s].op == IROp.Label)) {
+                                let br_i = &g_ir[start + s0_e - 1]
+                                if (br_i.op == IROp.BrZ || br_i.op == IROp.BrNZ) && br_i.a >= 0 && g_ma_cmp_v[br_i.a] < 0 {
+                                    let cv_t = br_i.a
+                                    // Verify cv_t was definitely defined at the tail of block b
+                                    var def_in_b: bool = false
+                                    var scan_k = kend - 1
+                                    var scan_lim = kend - 4
+                                    if scan_lim < g_ma_blk_start[b] { scan_lim = g_ma_blk_start[b] }
+                                    while scan_k >= scan_lim {
+                                        let si_t = &g_ir[start + scan_k]
+                                        if inst_has_vreg_dst(si_t.op) && si_t.dst == cv_t { def_in_b = true; break }
+                                        scan_k -= 1
+                                    }
+                                    if def_in_b {
+                                        if g_ma_vreg_ckn[cv_t] != 0 {
+                                            let taken_t = (br_i.op == IROp.BrZ && g_ma_vreg_cval[cv_t] == 0) ||
+                                                          (br_i.op == IROp.BrNZ && g_ma_vreg_cval[cv_t] != 0)
+                                            var dst_t = g_ma_succ1[s0_t]
+                                            if taken_t { dst_t = g_ma_succ0[s0_t] }
+                                            any_changed += audit_merge_edge(b, dst_t, aid_cnt, ts_cnt, is_cnt, hf_cnt,
+                                                g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
+                                                g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                                            threaded = true
+                                        } else if g_ma_cmp_op[cv_t] != 0 {
+                                            let cop_t = g_ma_cmp_op[cv_t]
+                                            let ca_t = g_ma_cmp_a[cv_t]
+                                            let cb_t = g_ma_cmp_b[cv_t]
+                                            let sav_sl_t  = &g_ma_sc_sav_sl_t[0]
+                                            let sav_lo_t  = &g_ma_sc_sav_lo_t[0]; let sav_hi_t  = &g_ma_sc_sav_hi_t[0]
+                                            let sav_ls_t  = &g_ma_sc_sav_ls_t[0]; let sav_lo2_t = &g_ma_sc_sav_lo2_t[0]
+                                            let sav_db_t  = &g_ma_sc_sav_db_t[0]
+                                            var sav_cnt_t: i64 = 0
+                                            let cand_t = &g_ma_sc_cand_t[0]
+                                            cand_t[0] = -1; cand_t[1] = -1; cand_t[2] = -1; cand_t[3] = -1
+                                            if ca_t >= 0 && g_ma_vreg_is_lea[ca_t] == 0 { cand_t[0] = g_ma_vreg_sslot[ca_t] }
+                                            if cand_t[0] < 0 && ca_t >= 0 && g_ma_vreg_req_s[ca_t] >= 0 && g_ma_vreg_req_sc[ca_t] == 1 { cand_t[0] = g_ma_vreg_req_s[ca_t] }
+                                            if cb_t >= 0 && g_ma_vreg_is_lea[cb_t] == 0 { cand_t[1] = g_ma_vreg_sslot[cb_t] }
+                                            if cand_t[1] < 0 && cb_t >= 0 && g_ma_vreg_req_s[cb_t] >= 0 && g_ma_vreg_req_sc[cb_t] == 1 { cand_t[1] = g_ma_vreg_req_s[cb_t] }
+                                            var ci_t: i64 = 0
+                                            while ci_t < 2 {
+                                                let cs_t = cand_t[ci_t]
+                                                if cs_t >= 0 && cs_t < scnt && (sav_cnt_t == 0 || sav_sl_t[0] != cs_t) {
+                                                    sav_sl_t[sav_cnt_t]  = cs_t
+                                                    sav_lo_t[sav_cnt_t]  = g_ma_cur_rlo[cs_t]
+                                                    sav_hi_t[sav_cnt_t]  = g_ma_cur_rhi[cs_t]
+                                                    sav_ls_t[sav_cnt_t]  = g_ma_cur_rlt_slot[cs_t]
+                                                    sav_lo2_t[sav_cnt_t] = g_ma_cur_rlt_off[cs_t]
+                                                    let sb4 = sav_cnt_t * MA_DB_K; let cb4 = cs_t * MA_DB_K
+                                                    sav_db_t[sb4]     = g_ma_cur_db[cb4]
+                                                    sav_db_t[sb4 + 1] = g_ma_cur_db[cb4 + 1]
+                                                    sav_db_t[sb4 + 2] = g_ma_cur_db[cb4 + 2]
+                                                    sav_db_t[sb4 + 3] = g_ma_cur_db[cb4 + 3]
+                                                    sav_cnt_t += 1
+                                                }
+                                                ci_t += 1
+                                            }
+                                            let inv_t = ma_invert_cmp_op(cop_t)
+                                            var op0_t = inv_t; var op1_t = cop_t
+                                            if br_i.op == IROp.BrNZ { op0_t = cop_t; op1_t = inv_t }
+                                            ma_refine_cmp_branch(op0_t, ca_t, cb_t, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off,
+                                                g_ma_cur_db, scnt, start, blk_cnt, b, sstart, aid_cnt)
+                                            any_changed += audit_merge_edge(b, g_ma_succ0[s0_t], aid_cnt, ts_cnt, is_cnt, hf_cnt,
+                                                g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
+                                                g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                                            var rj_t: i64 = 0
+                                            while rj_t < sav_cnt_t {
+                                                let cs_t = sav_sl_t[rj_t]
+                                                g_ma_cur_rlo[cs_t]      = sav_lo_t[rj_t]
+                                                g_ma_cur_rhi[cs_t]      = sav_hi_t[rj_t]
+                                                g_ma_cur_rlt_slot[cs_t] = sav_ls_t[rj_t]
+                                                g_ma_cur_rlt_off[cs_t]  = sav_lo2_t[rj_t]
+                                                let sb4 = rj_t * MA_DB_K; let cb4 = cs_t * MA_DB_K
+                                                g_ma_cur_db[cb4]     = sav_db_t[sb4]
+                                                g_ma_cur_db[cb4 + 1] = sav_db_t[sb4 + 1]
+                                                g_ma_cur_db[cb4 + 2] = sav_db_t[sb4 + 2]
+                                                g_ma_cur_db[cb4 + 3] = sav_db_t[sb4 + 3]
+                                                rj_t += 1
+                                            }
+                                            ma_refine_cmp_branch(op1_t, ca_t, cb_t, g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off,
+                                                g_ma_cur_db, scnt, start, blk_cnt, b, sstart, aid_cnt)
+                                            any_changed += audit_merge_edge(b, g_ma_succ1[s0_t], aid_cnt, ts_cnt, is_cnt, hf_cnt,
+                                                g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
+                                                g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                                            if has_islot_overflow {
+                                                var rj_t2: i64 = 0
+                                                while rj_t2 < sav_cnt_t {
+                                                    let cs_t = sav_sl_t[rj_t2]
+                                                    if g_ma_s_cross_bb[cs_t] == 1 {
+                                                        g_ma_cur_rlo[cs_t] = MA_INF_LO; g_ma_cur_rhi[cs_t] = MA_INF_HI
+                                                        g_ma_cur_rlt_slot[cs_t] = -1; g_ma_cur_rlt_off[cs_t] = 0
+                                                        g_ma_cur_db[cs_t * MA_DB_K] = -1
+                                                    }
+                                                    rj_t2 += 1
+                                                }
+                                            }
+                                            threaded = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !threaded {
+                            any_changed += audit_merge_edge(b, g_ma_succ0[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
+                                g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
+                                g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                            any_changed += audit_merge_edge(b, g_ma_succ1[b], aid_cnt, ts_cnt, is_cnt, hf_cnt,
+                                g_ma_cur_st, g_ma_cur_said, g_ma_cur_smask, g_ma_cur_sst, g_ma_cur_sloc, g_ma_cur_snull,
+                                g_ma_cur_rlo, g_ma_cur_rhi, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, &g_ma_cur_hf_st[0])
+                        }
+                    }
+                }
+                if bb_rng_dirty_ovf {
+                    var us: i64 = 0
+                    while us < scnt {
+                        if g_ma_s_cross_bb[us] == 1 {
+                            g_ma_cur_rlo[us] = MA_INF_LO
+                            g_ma_cur_rhi[us] = MA_INF_HI
+                            g_ma_cur_rlt_slot[us] = -1
+                            g_ma_cur_rlt_off[us] = 0
+                            g_ma_cur_db[us * MA_DB_K] = -1
+                        }
+                        us += 1
+                    }
+                } else if bb_rng_dirty_cnt > 0 {
+                    var di: i64 = 0
+                    while di < bb_rng_dirty_cnt {
+                        let us = bb_rng_dirty[di]
+                        g_ma_cur_rlo[us] = MA_INF_LO
+                        g_ma_cur_rhi[us] = MA_INF_HI
+                        g_ma_cur_rlt_slot[us] = -1
+                        g_ma_cur_rlt_off[us] = 0
+                        g_ma_cur_db[us * MA_DB_K] = -1
+                        di += 1
                     }
                 }
                 ri += 1
@@ -7850,9 +9033,9 @@ fn audit_fn(fi: i64) {
            g_ma_aid_alive_ret[la] == 0 {
             let bcnt = g_ma_aid_bcal_cnt[la]
             if bcnt == 0 {
-                g_ir[start + air].proof = g_ir[start + air].proof | PRF_LOCAL_LIFECYCLE
-                g_ir[start + fir].proof = g_ir[start + fir].proof | PRF_LOCAL_LIFECYCLE
-            } else if g_ma_dlc_cnt < 256 && g_ma_prog_has_spawn == 0 {
+                g_ir[start + air].proof = g_ir[start + air].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
+                g_ir[start + fir].proof = g_ir[start + fir].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
+            } else if g_ma_dlc_cnt < 256 && g_emit_shared == 0 {
                 let di = g_ma_dlc_cnt
                 g_ma_dlc_fi[di] = fi
                 g_ma_dlc_air[di] = air
@@ -7881,7 +9064,8 @@ fn audit_fn(fi: i64) {
 
     // Proof-guided uniqueness & paired local-array pass: stamp PRF_UNALIASED_REALLOC, PRF_UNIQUE_FREE,
     // and closed paired (ptr_arr, len_arr) PRF_LOCAL_LIFECYCLE when zero live aliases exist
-    if g_mem_mode >= 1 && g_ma_prog_has_spawn == 0 && g_emit_shared == 0 && aid_cnt > 0 && g_funcs[fi].is_runtime_fn == 0 {
+    if g_mem_mode >= 1 && g_emit_shared == 0 && (g_ma_prog_has_spawn == 0 || g_ma_fn_has_spawn[fi] == 0) &&
+       aid_cnt > 0 && g_funcs[fi].is_runtime_fn == 0 {
         ma_prove_unique_ops_fn(fi, start, cnt, vc, sstart, scnt, blk_cnt, aid_cnt)
     }
 }
@@ -9199,6 +10383,15 @@ fn ma_is_sync_stdlib(fi: i64) -> bool {
     if str_eq_cstr(p, l, "thread_spawn") || str_eq_cstr(p, l, "thread_spawn_raw") ||
        str_eq_cstr(p, l, "thread_join") || str_eq_cstr(p, l, "thread_detach") ||
        str_eq_cstr(p, l, "sync_tsan_trampoline") ||
+       str_eq_cstr(p, l, "sync_tls_get") || str_eq_cstr(p, l, "sync_tls_set") ||
+       str_eq_cstr(p, l, "sync_tls_dtor") || str_eq_cstr(p, l, "sync_tls_init_once") ||
+       str_eq_cstr(p, l, "heap_alloc_mt") || str_eq_cstr(p, l, "heap_alloc_zeroed_mt") ||
+       str_eq_cstr(p, l, "heap_tls_get_raw") || str_eq_cstr(p, l, "heap_tls_set_raw") ||
+       str_eq_cstr(p, l, "heap_tls_tid_raw") || str_eq_cstr(p, l, "heap_tls_attach") ||
+       str_eq_cstr(p, l, "heap_bibop_grow_th") || str_eq_cstr(p, l, "heap_th_quarantine_flush") ||
+       str_eq_cstr(p, l, "mem_register_tls") || str_eq_cstr(p, l, "mem_current_tid") ||
+       str_eq_cstr(p, l, "mem_tls_teardown") || str_eq_cstr(p, l, "mem_tls_attach_current") ||
+       str_eq_cstr(p, l, "mem_tls_detach_current") ||
        str_eq_cstr(p, l, "tpool_init") || str_eq_cstr(p, l, "tpool_worker_main") ||
        str_eq_cstr(p, l, "tpool_submit") || str_eq_cstr(p, l, "tpool_try_submit") ||
        str_eq_cstr(p, l, "tpool_wait_idle") || str_eq_cstr(p, l, "tpool_destroy") ||
@@ -9214,7 +10407,8 @@ fn ma_is_sync_stdlib(fi: i64) -> bool {
        str_eq_cstr(p, l, "barrier_init") || str_eq_cstr(p, l, "barrier_wait") ||
        str_eq_cstr(p, l, "once_run") ||
        str_eq_cstr(p, l, "heap_alloc") || str_eq_cstr(p, l, "heap_alloc_zeroed") ||
-       str_eq_cstr(p, l, "heap_alloc_unguarded") || str_eq_cstr(p, l, "heap_alloc_slow_ug") ||
+       str_eq_cstr(p, l, "heap_alloc_unguarded") || str_eq_cstr(p, l, "heap_alloc_ug_fallback") || str_eq_cstr(p, l, "heap_alloc_slow_ug") ||
+       str_eq_cstr(p, l, "heap_free_ug_mt") || str_eq_cstr(p, l, "heap_free_ug_large_or_page") ||
        str_eq_cstr(p, l, "heap_alloc_slow") || str_eq_cstr(p, l, "heap_free") ||
        str_eq_cstr(p, l, "heap_free_unguarded") || str_eq_cstr(p, l, "heap_free_unique_tracked") ||
        str_eq_cstr(p, l, "heap_realloc") || str_eq_cstr(p, l, "heap_realloc_unique_tracked") ||
@@ -9333,6 +10527,157 @@ fn ma_thread_failed_range(start: i64, cnt: i64, k: i64, out_from: *i64, out_to: 
         var end = lbl + 1
         while end < cnt && !(g_ir[start + end].op == IROp.Label && g_ir[start + end].dst == prev.imm) { end += 1 }
         if end < cnt { out_from[0] = lbl; out_to[0] = end }
+    }
+}
+
+// W3.2 Phase A Concurrency Pre-Pass: runs BEFORE audit_fn() so MT non-shared programs
+// know per-function worker reachability & spawn/channel effects without global kill-switches.
+// Zero cost (0.0 ms) on single-threaded programs.
+fn audit_concurrency_phase_a() {
+    let n = g_func_cnt
+    if n <= 0 { return }
+    ma_ensure_sum_cap(n)
+    var fi: i64 = 0
+    while fi < n {
+        if g_emit_shared != 0 {
+            g_ma_fn_in_worker[fi] = 1
+            g_ma_fn_has_spawn[fi] = 1
+        } else {
+            g_ma_fn_in_worker[fi] = 0
+            g_ma_fn_has_spawn[fi] = 0
+        }
+        fi += 1
+    }
+    if g_emit_shared != 0 || g_ma_prog_has_spawn == 0 { return }
+
+    var unresolved_spawn: bool = false
+    var any_addr_has_spawn: bool = false
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 && !ma_is_sync_stdlib(fi) {
+            let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
+            let vc = g_funcs[fi].vreg_count; let scnt = g_funcs[fi].slot_count
+            ma_ensure_vreg_cap(vc + 1)
+            ma_ensure_slot_cap(scnt + 1)
+            var v: i64 = 0
+            while v < vc { g_ma_vreg_fn[v] = -1; v += 1 }
+            var sl: i64 = 0
+            while sl < scnt { g_ma_cur_sfn[sl] = -1; sl += 1 }
+            var acnt: i64 = 0
+            var k: i64 = 0
+            while k < c {
+                let inst = &g_ir[s + k]
+                let op = inst.op
+                if op == IROp.LeaFn && inst.dst >= 0 {
+                    g_ma_vreg_fn[inst.dst] = inst.imm
+                } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
+                    g_ma_vreg_fn[inst.dst] = g_ma_vreg_fn[inst.a]
+                } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                    g_ma_cur_sfn[inst.imm] = g_ma_vreg_fn[inst.a]
+                } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                    g_ma_vreg_fn[inst.dst] = g_ma_cur_sfn[inst.imm]
+                } else if op == IROp.Arg {
+                    pass_arg_reserve(acnt + 1)
+                    g_pass_arg_a[acnt] = inst.a
+                    acnt += 1
+                } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    var ea: i64 = 0; var ca: i64 = 0; var sk: i64 = 0; var tr0: i64 = 0
+                    if ma_is_spawn_call(inst, &ea, &ca, &sk) || (ma_call_flags(inst) & MF_THREAD_SPAWN) != 0 {
+                        g_ma_fn_has_spawn[fi] = 1
+                        var wfi: i64 = -1
+                        if ma_is_spawn_call(inst, &ea, &ca, &sk) && ea >= 0 && ea < acnt && g_pass_arg_a[ea] >= 0 {
+                            wfi = g_ma_vreg_fn[g_pass_arg_a[ea]]
+                        }
+                        if wfi >= 0 && wfi < n { g_ma_fn_in_worker[wfi] = 1 }
+                        else                   { unresolved_spawn = true }
+                    } else if ma_is_chan_send_call(inst, &tr0) {
+                        g_ma_fn_has_spawn[fi] = 1
+                    }
+                    acnt = 0
+                }
+                k += 1
+            }
+        }
+        fi += 1
+    }
+    if unresolved_spawn {
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].addr_taken != 0 { g_ma_fn_in_worker[fi] = 1 }
+            fi += 1
+        }
+    }
+    // Forward BFS: propagate g_ma_fn_in_worker across direct calls (and fail-closed CallInd -> addr_taken)
+    let bfs_q = mmap_alloc_buf(n + 1, sizeof(i64)) as *i64
+    var qh: i64 = 0; var qt: i64 = 0
+    fi = 0
+    while fi < n {
+        if g_ma_fn_in_worker[fi] != 0 { bfs_q[qt] = fi; qt += 1 }
+        fi += 1
+    }
+    var added_all_at: bool = unresolved_spawn
+    while qh < qt {
+        let u = bfs_q[qh]; qh += 1
+        if g_funcs[u].defined == 0 || g_funcs[u].is_runtime_fn != 0 || ma_is_sync_stdlib(u) { continue }
+        let s = g_funcs[u].ir_start; let c = g_funcs[u].ir_count
+        var k: i64 = 0
+        while k < c {
+            let inst = &g_ir[s + k]
+            if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < n && !ma_is_sync_stdlib(inst.imm) {
+                let w = inst.imm
+                if g_ma_fn_in_worker[w] == 0 {
+                    g_ma_fn_in_worker[w] = 1
+                    bfs_q[qt] = w; qt += 1
+                }
+            } else if inst.op == IROp.CallInd && !added_all_at {
+                added_all_at = true
+                var af: i64 = 0
+                while af < n {
+                    if g_funcs[af].addr_taken != 0 && g_ma_fn_in_worker[af] == 0 {
+                        g_ma_fn_in_worker[af] = 1
+                        bfs_q[qt] = af; qt += 1
+                    }
+                    af += 1
+                }
+            }
+            k += 1
+        }
+    }
+    sys_munmap(bfs_q as *u8, (n + 1) * sizeof(i64))
+
+    // Bottom-up fixpoint: propagate g_ma_fn_has_spawn from callees to callers
+    var it_s: i64 = 0
+    while it_s < 8 {
+        var chg: i64 = 0
+        any_addr_has_spawn = false
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].addr_taken != 0 && g_ma_fn_has_spawn[fi] != 0 { any_addr_has_spawn = true; break }
+            fi += 1
+        }
+        var ti_s: i64 = 0
+        while ti_s < g_ma_topo_cnt {
+            let u = g_ma_topo_order[ti_s]
+            if u >= 0 && u < n && g_ma_fn_has_spawn[u] == 0 &&
+               g_funcs[u].defined != 0 && g_funcs[u].is_runtime_fn == 0 && !ma_is_sync_stdlib(u) {
+                let s = g_funcs[u].ir_start; let c = g_funcs[u].ir_count
+                var k: i64 = 0
+                while k < c {
+                    let inst = &g_ir[s + k]
+                    if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < n {
+                        if g_ma_fn_has_spawn[inst.imm] != 0 {
+                            g_ma_fn_has_spawn[u] = 1; chg = 1; break
+                        }
+                    } else if inst.op == IROp.CallInd && any_addr_has_spawn {
+                        g_ma_fn_has_spawn[u] = 1; chg = 1; break
+                    }
+                    k += 1
+                }
+            }
+            ti_s += 1
+        }
+        if chg == 0 { break }
+        it_s += 1
     }
 }
 
@@ -13429,7 +14774,8 @@ fn audit_closed_ownership() {
                     }
                 }
                 if touches {
-                    if f.defined == 0 || f.is_runtime_fn != 0 || f.is_exported != 0 || f.addr_taken != 0 || f.mem_suppress != 0 {
+                    if f.defined == 0 || f.is_runtime_fn != 0 || f.is_exported != 0 || f.addr_taken != 0 || f.mem_suppress != 0 ||
+                       (g_ma_prog_has_spawn != 0 && (g_ma_fn_in_worker[fi] != 0 || g_ma_fn_has_spawn[fi] != 0)) {
                         ok_s = false; break
                     }
                     let ret_is_ps = co_is_ptr_to(f.ret_tid, stid) && (g_types[f.ret_tid].flags & 1) == 0
@@ -13524,6 +14870,8 @@ fn audit_program() {
     g_audit_warnings = 0
     g_ma_dlc_cnt = 0
     audit_infer_summaries()
+    audit_concurrency_phase_a()
+    audit_compute_cfi_closed()
     // Mark non-exported, non-address-taken, non-recursive functions eligible for caller-to-callee proofs
     let h_main = fnv1a_cstr("main")
     var fi: i64 = 0
@@ -13550,7 +14898,8 @@ fn audit_program() {
         ti -= 1
     }
     // Finalize deferred PRF_LOCAL_LIFECYCLE for allocations passed only to statically-proven BORROW_ONLY helpers
-    if g_ma_prog_has_spawn == 0 {
+    // (In MT non-shared programs, also requires zero spawn/chan-send in all BORROW_ONLY callees -> strictly thread-local!)
+    if g_emit_shared == 0 {
         var di: i64 = 0
         while di < g_ma_dlc_cnt {
             var all_p: bool = true
@@ -13559,21 +14908,22 @@ fn audit_program() {
                 let cfi = g_ma_dlc_cfi[di * 4 + bj]
                 let cp  = g_ma_dlc_cp[di * 4 + bj]
                 if cfi < 0 || cfi >= g_func_cnt || cp < 0 || cp >= MA_MAX_PEFF_ARGS ||
-                   g_ma_sum_pproven[cfi * MA_MAX_PEFF_ARGS + cp] == 0 {
+                   g_ma_sum_pproven[cfi * MA_MAX_PEFF_ARGS + cp] == 0 ||
+                   (g_ma_prog_has_spawn != 0 && g_ma_fn_has_spawn[cfi] != 0) {
                     all_p = false; break
                 }
                 bj += 1
             }
             if all_p {
                 let st_d = g_funcs[g_ma_dlc_fi[di]].ir_start
-                g_ir[st_d + g_ma_dlc_air[di]].proof = g_ir[st_d + g_ma_dlc_air[di]].proof | PRF_LOCAL_LIFECYCLE
-                g_ir[st_d + g_ma_dlc_fir[di]].proof = g_ir[st_d + g_ma_dlc_fir[di]].proof | PRF_LOCAL_LIFECYCLE
+                g_ir[st_d + g_ma_dlc_air[di]].proof = g_ir[st_d + g_ma_dlc_air[di]].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
+                g_ir[st_d + g_ma_dlc_fir[di]].proof = g_ir[st_d + g_ma_dlc_fir[di]].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
             }
             di += 1
         }
     }
-    // Whole-program closed-ownership recursive struct verification (trees / lists / ASTs)
-    if g_mem_mode >= 1 && g_emit_shared == 0 && g_ma_prog_has_spawn == 0 && g_audit_errors == 0 && g_audit_warnings == 0 {
+    // Whole-program closed-ownership recursive struct verification (trees / lists / ASTs; per-struct MT-guarded)
+    if g_mem_mode >= 1 && g_emit_shared == 0 && g_audit_errors == 0 && g_audit_warnings == 0 {
         audit_closed_ownership()
     }
     audit_concurrency()
@@ -13584,4 +14934,61 @@ fn audit_program() {
         eprint_cstr(" error(s) (pass --no-mem-audit or @allow(...) to bypass)\n")
         sys_exit(1)
     }
+}
+
+// W1.2 Phase 2: Selective Dirty-Fn Re-Audit after Phase 1.5 Pre-Instrument Flat Slot-IR Inlining.
+// Re-runs audit_fn() ONLY on callers mutated by Phase 1.5 (with diagnostics suppressed; Phase 1 already
+// emitted all user diagnostics) so newly inlined bodies receive caller-context static memory proofs.
+fn audit_reverify_dirty(dirty: *i64, dirty_cap: i64) {
+    if g_mem_audit == 0 || dirty == null || dirty_cap <= 0 { return }
+    g_ma_suppress_diags = 1
+    g_ma_in_reverify = 1
+    g_ma_dlc_cnt = 0
+    var ti: i64 = g_ma_topo_cnt - 1
+    while ti >= 0 {
+        let u = g_ma_topo_order[ti]
+        if u >= 0 && u < g_func_cnt && u < dirty_cap && dirty[u] != 0 &&
+           g_funcs[u].defined != 0 && g_funcs[u].is_runtime_fn == 0 {
+            let st_u = g_funcs[u].ir_start
+            let ct_u = g_funcs[u].ir_count
+            var k: i64 = 0
+            while k < ct_u {
+                g_ir[st_u + k].proof = g_ir[st_u + k].proof & PRF_TEFF_MASK
+                k += 1
+            }
+            audit_fn(u)
+        }
+        ti -= 1
+    }
+    if g_emit_shared == 0 && g_ma_dlc_cnt > 0 {
+        var di: i64 = 0
+        while di < g_ma_dlc_cnt {
+            var all_p: bool = true
+            var bj: i64 = 0
+            while bj < g_ma_dlc_ccnt[di] {
+                let cfi = g_ma_dlc_cfi[di * 4 + bj]
+                let cp  = g_ma_dlc_cp[di * 4 + bj]
+                if cfi < 0 || cfi >= g_func_cnt || cp < 0 || cp >= MA_MAX_PEFF_ARGS ||
+                   g_ma_sum_pproven[cfi * MA_MAX_PEFF_ARGS + cp] == 0 ||
+                   (g_ma_prog_has_spawn != 0 && g_ma_fn_has_spawn[cfi] != 0) {
+                    all_p = false; break
+                }
+                bj += 1
+            }
+            if all_p {
+                let st_d = g_funcs[g_ma_dlc_fi[di]].ir_start
+                g_ir[st_d + g_ma_dlc_air[di]].proof = g_ir[st_d + g_ma_dlc_air[di]].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
+                g_ir[st_d + g_ma_dlc_fir[di]].proof = g_ir[st_d + g_ma_dlc_fir[di]].proof | PRF_LOCAL_LIFECYCLE | PRF_THREAD_LOCAL
+            }
+            di += 1
+        }
+    }
+    if g_mem_mode >= 1 && g_emit_shared == 0 && g_audit_errors == 0 && g_audit_warnings == 0 {
+        audit_closed_ownership()
+    }
+    if g_ma_prog_mt != 0 {
+        audit_concurrency()
+    }
+    g_ma_in_reverify = 0
+    g_ma_suppress_diags = 0
 }
