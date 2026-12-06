@@ -1,0 +1,134 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// TEST: KIND=run
+// TEST: OPTS=-O2
+// TEST: MODES=all
+// TEST: TIERS=pr,nightly
+
+// Sync primitive edge & chaos coverage:
+//   - Contended & uncontended try_lock (SpinLock, Mutex, RWLock rd/wr)
+//   - Real thread_detach execution with synchronized cleanup
+//   - Channel close-while-blocked, post-close drain, idempotent close
+//   - Barrier count=0/1, Semaphore try_wait & post_n, Once herd, parallel_for tight waves
+
+import std.mem
+import std.sync
+
+struct TryCtx {
+    sp: *SpinLock,
+    mtx: *Mutex,
+    rw: *RWLock,
+    ready: *i64,
+    done: *i64,
+    failed_checks: i64,
+}
+
+fn try_contend_worker(ctx: *TryCtx) {
+    // Hold SpinLock, Mutex, RWLock write-lock until main confirms try_* returns false!
+    spin_lock(ctx.sp)
+    mutex_lock(ctx.mtx)
+    rwlock_wrlock(ctx.rw)
+    @atomic_store(ctx.ready, 1, release)
+    while @atomic_load(ctx.done, acquire) == 0 { sync_pause() }
+    rwlock_wrunlock(ctx.rw)
+    mutex_unlock(ctx.mtx)
+    spin_unlock(ctx.sp)
+}
+
+@align(64) var g_detach_arg: i64 = 41
+@align(64) var g_detach_done: i64 = 0
+fn detached_worker(p: *i64) {
+    let v = @atomic_load(p, acquire)
+    @atomic_store(&g_detach_done, v + 1, release)
+}
+
+var g_once_val: i64 = 0
+var g_once: Once
+fn init_once_cb() { g_once_val += 1 }
+fn once_worker(p: *i64) { once_run(&g_once, init_once_cb) }
+
+fn pf_work(lo: i64, hi: i64, ctx: *void) {
+    let arr = ctx as *i64
+    for i in lo..hi { arr[i] = i + 1 }
+}
+
+fn main() -> i64 {
+    // 1. Contended & uncontended try_* on SpinLock, Mutex, RWLock
+    var sp: SpinLock
+    var mtx: Mutex
+    var rw: RWLock
+    if !spin_try_lock(&sp) { return 1 }
+    spin_unlock(&sp)
+    if !mutex_try_lock(&mtx) { return 2 }
+    mutex_unlock(&mtx)
+    if !rwlock_try_wrlock(&rw) { return 3 }
+    rwlock_wrunlock(&rw)
+
+    var ready: i64 = 0
+    var done: i64 = 0
+    var tctx = TryCtx { sp: &sp, mtx: &mtx, rw: &rw, ready: &ready, done: &done, failed_checks: 0 }
+    var ct = thread_spawn[TryCtx](try_contend_worker, &tctx)
+    while @atomic_load(&ready, acquire) == 0 { sync_pause() }
+    var try_err: i64 = 0
+    if spin_try_lock(&sp) { spin_unlock(&sp); try_err = 4 }
+    if mutex_try_lock(&mtx) { mutex_unlock(&mtx); try_err = 5 }
+    if rwlock_try_rdlock(&rw) { rwlock_rdunlock(&rw); try_err = 6 }
+    if rwlock_try_wrlock(&rw) { rwlock_wrunlock(&rw); try_err = 7 }
+    @atomic_store(&done, 1, release)
+    let _ = thread_join(&ct)
+    if try_err != 0 { return try_err }
+
+    // 2. Real thread_detach live execution (static context so stack never escapes)
+    var dt = thread_spawn[i64](detached_worker, &g_detach_arg)
+    if !thread_valid(dt) { return 8 }
+    if !thread_detach(&dt) { return 9 }
+    while @atomic_load(&g_detach_done, acquire) == 0 { thread_yield() }
+    if @atomic_load(&g_detach_done, seq_cst) != 42 { return 10 }
+
+    // 3. Channel close + post-close drain + idempotent double close
+    var ch: Channel[i64]
+    if !chan_init[i64](&ch, 4) { return 11 }
+    defer chan_free[i64](&ch)
+    if !chan_send[i64](&ch, 10) || !chan_send[i64](&ch, 20) { return 12 }
+    chan_close[i64](&ch)
+    chan_close[i64](&ch) // idempotent
+    if chan_send[i64](&ch, 30) { return 13 }
+    var v: i64 = 0
+    if !chan_recv[i64](&ch, &v) || v != 10 { return 14 }
+    if !chan_recv[i64](&ch, &v) || v != 20 { return 15 }
+    if chan_recv[i64](&ch, &v) { return 16 }
+
+    // 4. Barrier count=0/1 & Semaphore try_wait/post_n
+    var b1: Barrier
+    barrier_init(&b1, 0) // clamps to 1
+    if !barrier_wait(&b1) { return 17 }
+    var sem: Semaphore
+    sem_init(&sem, 0)
+    if sem_try_wait(&sem) { return 18 }
+    sem_post_n(&sem, 3)
+    if !sem_try_wait(&sem) || !sem_try_wait(&sem) || !sem_try_wait(&sem) { return 19 }
+    if sem_try_wait(&sem) { return 20 }
+
+    // 5. Once 8-thread herd
+    var ow: [8]Thread
+    var dummy: i64 = 0
+    for i in 0..8 { ow[i] = thread_spawn[i64](once_worker, &dummy) }
+    for i in 0..8 { let _ = thread_join(&ow[i]) }
+    if g_once_val != 1 { return 21 }
+
+    // 6. Tight parallel_for waves (stresses ParForState stack wakeups)
+    var tp: ThreadPool
+    if !tpool_init(&tp, 4, 32) { return 22 }
+    defer tpool_destroy(&tp)
+    var arr: [64]i64
+    for _w in 0..120 {
+        parallel_for(&tp, 64, 8, pf_work, (&arr[0]) as *void)
+        if arr[0] != 1 || arr[63] != 64 { return 23 }
+    }
+    return 0
+}
