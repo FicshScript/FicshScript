@@ -47,23 +47,50 @@ mkdir -p "$WORK/s1"
 run_s1_check() {
     local src="$1" expect="$2" cat="$3"
     local base="$(basename "$src" .fsc)"
-    local t0 t1 dt_ms out rc=0
+    local t0 t1 dt_ms rss_kb=0 out rc=0
+    local rss_file="$WORK/s1/${base}.rss"
     t0=$(date +%s%3N)
     set +e
     if [ "$expect" = "clean" ]; then
-        out=$("$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$src" -o "$WORK/s1/$base" 2>&1)
+        out=$(python3 -c '
+import os, subprocess, sys
+rss_f, cmd = sys.argv[1], sys.argv[2:]
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+out_b, _ = p.communicate()
+import resource
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+open(rss_f, "w").write(str(int(ru.ru_maxrss)))
+sys.stdout.buffer.write(out_b)
+sys.exit(p.returncode)
+' "$rss_file" "$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$src" -o "$WORK/s1/$base")
         rc=$?
     else
-        out=$("$FICSHC" -I "$ROOT" -O2 "$src" -o "$WORK/s1/$base" 2>&1)
+        out=$(python3 -c '
+import os, subprocess, sys
+rss_f, cmd = sys.argv[1], sys.argv[2:]
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+out_b, _ = p.communicate()
+import resource
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+open(rss_f, "w").write(str(int(ru.ru_maxrss)))
+sys.stdout.buffer.write(out_b)
+sys.exit(p.returncode)
+' "$rss_file" "$FICSHC" -I "$ROOT" -O2 "$src" -o "$WORK/s1/$base")
         rc=$?
     fi
     set -e
     t1=$(date +%s%3N)
     dt_ms=$((t1 - t0))
+    if [ -f "$rss_file" ]; then rss_kb=$(cat "$rss_file"); fi
     S1_GATE_MS=2500
+    S1_RSS_GATE_KB=524288
     if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then S1_GATE_MS=6000; fi
     if [ "$dt_ms" -gt "$S1_GATE_MS" ]; then
         echo "FAIL [S1] $base compile took ${dt_ms}ms (> ${S1_GATE_MS}ms gate)" >&2
+        exit 1
+    fi
+    if [ "$rss_kb" -gt "$S1_RSS_GATE_KB" ]; then
+        echo "FAIL [S1] $base peak RSS ${rss_kb}KB (> ${S1_RSS_GATE_KB}KB = 512MB gate)" >&2
         exit 1
     fi
     if [ "$expect" = "clean" ]; then
@@ -78,7 +105,7 @@ run_s1_check() {
             exit 1
         fi
     fi
-    printf "  [S1] %-28s %4dms  OK (%s)\n" "$base" "$dt_ms" "$expect"
+    printf "  [S1] %-28s %4dms  %4dMB  OK (%s)\n" "$base" "$dt_ms" "$((rss_kb / 1024))" "$expect"
 }
 
 run_s1_check "$WORK/s1/t1_clean.fsc"               clean ""

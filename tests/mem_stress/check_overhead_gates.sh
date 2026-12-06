@@ -50,11 +50,13 @@ if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
     S6_COMPUTE_GATE_PCT="${S6_COMPUTE_GATE_PCT:-35.0}"
     S6_FAST_MEM_GATE_PCT="${S6_FAST_MEM_GATE_PCT:-35.0}"
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-55.0}"
+    S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-65.0}"
 else
     S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-800.0}"
     S6_COMPUTE_GATE_PCT="${S6_COMPUTE_GATE_PCT:-8.0}"
     S6_FAST_MEM_GATE_PCT="${S6_FAST_MEM_GATE_PCT:-5.0}"
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-15.0}"
+    S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-25.0}"
 fi
 
 echo "[S6] 1/3 Measuring self-host 21-file compile time (gate <= ${S6_COMPILE_GATE_MS} ms, best of 3)..."
@@ -160,5 +162,6 @@ echo "  bench_mem_modes: off=${OFF_TOT}ms | fast=${FAST_TOT}ms (${FAST_PCT}%) | 
 
 awk -v p="$FAST_PCT" -v g="$S6_FAST_MEM_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: --memory=fast churn+scan overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 awk -v p="$STRICT_PCT" -v g="$S6_STRICT_MEM_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: --memory=strict overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
+awk -v p="$PROV_PCT" -v g="$S6_PROV_MEM_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: --memory=provenance overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 
 echo "[S6] PASS: all runtime & compile-time overhead gates met!"
