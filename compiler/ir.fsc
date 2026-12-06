@@ -71,6 +71,7 @@ const MC_READS_CSTR = 4
 const MC_WRITES_CSTR = 5
 const MC_NONNULL    = 6
 const MC_ESCAPES    = 7
+const MC_WRITES_ALL = 8
 
 struct MemContract {
     kind: i64,          // MC_*
@@ -149,6 +150,7 @@ struct FuncInfo {
     code_off: i64,      // byte offset in g_code
     code_size: i64,     // byte length in g_code (for .symtab / .pdata)
     defined: i64,
+    is_live: i64,       // 1 if reachable from roots (Point-A / Point-B CG-DCE)
     is_runtime_fn: i64, // 1 if internal compiler-emitted helper
     is_exported: i64,   // 1 if marked @export (exported in .so / .dylib)
     no_bounds: i64,     // 1 if marked @no_bounds_check
@@ -180,6 +182,7 @@ enum AsmOp {
     CpuidEx   = 16,  // baseline x64: __cpuid(leaf, subleaf, out_ptr)
     Xgetbv    = 17,  // OSXSAVE-guarded x64: __xgetbv(xcr) -> u64
     RawWord32 = 18,  // AArch64: aux = literal 32-bit instruction word ("dw")
+    StackPtr  = 19,  // Read-only current SP (mov rax, rsp / mov x0, sp) without addr_taken
 }
 
 // --- Three-Address IR Opcodes ---
@@ -317,7 +320,15 @@ enum IROp {
     StackObjPush  = 124, // a = addr, imm = size, aux = line -> register address-taken stack object
     StackObjPop   = 125, // a = lo, b = hi, aux = line -> unregister this frame's stack objects in [lo, hi) before return
     RaceCheck     = 126, // a = ptr, imm = width|(is_write<<16), aux = line -> proof-elided FastTrack TSan check
-    SpatialCheck  = 127, // a = ptr, b = base_v, sret = lim_v, aux = prov_base_v(-1=MemCheck), imm = cold_asz, line = src_line
+    SpatialCheck    = 127, // a = ptr, b = base_v, sret = lim_v, aux = prov_base_v(-1=MemCheck), imm = cold_asz, line = src_line
+    FetchBounds     = 128, // dst = lim_v (u64), a = ptr, imm = max_acc | (allow_untracked << 24) (Tier-2 preserve-all!)
+    FetchBoundsBase = 129, // dst = base_v (u64), a = lim_v (immediately paired after FetchBounds; reads Tier-0 R11/x17)
+
+    // W2.4 Baseline-Pure 128-bit Integer/Shuffle SIMD Ops (SSE2 / ARMv8.0-A NEON)
+    VShlI           = 130, // dst = a << imm (i32x4, u32x4, i64x2)
+    VShrI           = 131, // dst = a >>> imm (i32x4, u32x4, i64x2)
+    VSarI           = 132, // dst = a >> imm (strictly i32x4; i64x2/u8x16 forbidden on baseline)
+    VShuf           = 133, // dst = permute_lanes(a, imm8) (i32x4/u32x4/f32x4 4-lane, or i64x2/f64x2 0x4E swap)
 }
 
 struct IRInst {
@@ -357,6 +368,22 @@ var g_func_cap: i64 = 0
 var g_func_cnt: i64 = 0
 var g_main_fn_idx: i64 = -1
 
+// W1.1 demand-synthesized runtime module mask & 6-bit trampoline demand mask
+const TRAMP_MC_FP: i64   = 1
+const TRAMP_MC_GPR: i64  = 2
+const TRAMP_PC_FP: i64   = 4
+const TRAMP_PC_GPR: i64  = 8
+const TRAMP_MCR_FP: i64  = 16
+const TRAMP_MCR_GPR: i64 = 32
+const TRAMP_MC_AVX: i64  = 64
+const TRAMP_PC_AVX: i64  = 128
+const TRAMP_MCR_AVX: i64 = 256
+const TRAMP_FB_FP: i64   = 512
+const TRAMP_FB_GPR: i64  = 1024
+const TRAMP_FB_AVX: i64  = 2048
+var g_tramp_need: i64 = 0
+var g_rt_mod_mask: i64 = 0
+
 var g_fn_params: *ParamInfo
 var g_fn_param_cap: i64 = 0
 var g_fn_param_cnt: i64 = 0
@@ -375,6 +402,8 @@ var g_ir_cnt: i64 = 0
 var g_ir_old_ptrs: [64]*u8
 var g_ir_old_bytes: [64]i64
 var g_ir_old_cnt: i64 = 0
+var g_ir_cmp_ord: *i64
+var g_ir_cmp_cap: i64 = 0
 
 // Per-vreg type table (reset per function during lowering & codegen)
 var g_vreg_tid: *i64
@@ -453,6 +482,10 @@ var g_sw_tbl_cnt: i64 = 0
 var g_sw_lbls: *i64
 var g_sw_lbl_cap: i64 = 0
 var g_sw_lbl_cnt: i64 = 0
+var g_sw_reloc_ro: *i64
+var g_sw_reloc_span: *i64
+var g_sw_reloc_cap: i64 = 0
+var g_sw_reloc_cnt: i64 = 0
 
 fn ir_init() {
     g_const_cap    = 8192
@@ -463,7 +496,7 @@ fn ir_init() {
     g_fn_param_cap = 16384
     g_all_slot_cap = 32768
     g_mem_contract_cap = 512
-    g_ir_cap       = 262144
+    g_ir_cap       = 1048576
     g_vreg_cap     = 16384
     g_reloc_cap    = 65536
 
@@ -509,6 +542,10 @@ fn ir_init() {
     g_sw_lbl_cap = 4096
     g_sw_lbls = mmap_alloc_buf(g_sw_lbl_cap, sizeof(i64)) as *i64
     g_sw_lbl_cnt = 0
+    g_sw_reloc_cap = 256
+    g_sw_reloc_ro = mmap_alloc_buf(g_sw_reloc_cap, sizeof(i64)) as *i64
+    g_sw_reloc_span = mmap_alloc_buf(g_sw_reloc_cap, sizeof(i64)) as *i64
+    g_sw_reloc_cnt = 0
 
     g_const_cnt = 0
     g_global_cnt = 0
@@ -517,11 +554,15 @@ fn ir_init() {
     g_ext_fn_cnt = 0
     g_func_cnt = 0
     g_main_fn_idx = -1
+    g_tramp_need = 0
+    g_rt_mod_mask = 0
     g_fn_param_cnt = 0
     g_all_slot_cnt = 0
     g_mem_contract_cnt = 0
     g_ir_cnt = 0
     g_ir_old_cnt = 0
+    g_ir_cmp_ord = null
+    g_ir_cmp_cap = 0
     g_reloc_cnt = 0
 
     g_call_arg_cap = 256
@@ -571,6 +612,108 @@ fn ir_reclaim_old() {
         i += 1
     }
     g_ir_old_cnt = 0
+}
+
+// In-place O(F log F + N_live) IR arena compactor.
+// Must only be called at phase/function boundaries when no local ir_start is held across calls.
+fn ir_compact_arena(live_only: bool) {
+    if g_func_cnt <= 0 || g_ir_cnt <= 0 { return }
+    var live_insts: i64 = 0
+    var n_fns: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.ir_count > 0 && (!live_only || f.is_live != 0) {
+            live_insts += f.ir_count
+            n_fns += 1
+        }
+        fi += 1
+    }
+    if n_fns <= 0 { return }
+    // Skip compaction if wasted dead-tombstone space is < 20%
+    if g_ir_cnt <= live_insts + (live_insts >> 2) { return }
+
+    if n_fns > g_ir_cmp_cap {
+        var ncap: i64 = g_ir_cmp_cap
+        if ncap < 1024 { ncap = 1024 }
+        while ncap < n_fns { ncap = ncap * 2 }
+        if g_ir_cmp_ord != null {
+            g_ir_cmp_ord = mmap_grow_buf(g_ir_cmp_ord as *u8, g_ir_cmp_cap, sizeof(i64), ncap, &g_ir_cmp_cap) as *i64
+        } else {
+            g_ir_cmp_ord = mmap_alloc_buf(ncap, sizeof(i64)) as *i64
+            g_ir_cmp_cap = ncap
+        }
+    }
+    var k: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.ir_count > 0 && (!live_only || f.is_live != 0) {
+            g_ir_cmp_ord[k] = fi
+            k += 1
+        }
+        fi += 1
+    }
+    // Iterative Shellsort by ir_start ascending (zero recursion stack, deterministic)
+    var gap: i64 = 1
+    while gap < n_fns / 3 { gap = gap * 3 + 1 }
+    while gap >= 1 {
+        var i: i64 = gap
+        while i < n_fns {
+            let key_fi = g_ir_cmp_ord[i]
+            let key_st = g_funcs[key_fi].ir_start
+            var j = i
+            while j >= gap && g_funcs[g_ir_cmp_ord[j - gap]].ir_start > key_st {
+                g_ir_cmp_ord[j] = g_ir_cmp_ord[j - gap]
+                j -= gap
+            }
+            g_ir_cmp_ord[j] = key_fi
+            i += 1
+        }
+        gap = gap / 3
+    }
+    // Verify strictly disjoint ascending intervals before in-place forward copy
+    k = 1
+    while k < n_fns {
+        let prev = g_ir_cmp_ord[k - 1]
+        let cur  = g_ir_cmp_ord[k]
+        if g_funcs[prev].ir_start + g_funcs[prev].ir_count > g_funcs[cur].ir_start {
+            return
+        }
+        k += 1
+    }
+    var dst: i64 = 0
+    k = 0
+    while k < n_fns {
+        let fidx = g_ir_cmp_ord[k]
+        let src  = g_funcs[fidx].ir_start
+        let cnt  = g_funcs[fidx].ir_count
+        if dst != src {
+            // dst < src strictly holds; mem_copy is a forward qword loop and sizeof(IRInst) is 8-byte aligned
+            mem_copy((&g_ir[dst]) as *u8, (&g_ir[src]) as *u8, cnt * sizeof(IRInst))
+            g_funcs[fidx].ir_start = dst
+        }
+        dst += cnt
+        k += 1
+    }
+    if live_only {
+        fi = 0
+        while fi < g_func_cnt {
+            if g_funcs[fi].defined != 0 && g_funcs[fi].is_live == 0 {
+                g_funcs[fi].ir_start = 0
+                g_funcs[fi].ir_count = 0
+            }
+            fi += 1
+        }
+    }
+    g_ir_cnt = dst
+}
+
+fn ir_maybe_compact(live_only: bool) {
+    let thresh = g_ir_cap - (g_ir_cap >> 3)
+    if g_ir_cnt > thresh || (g_ir_cap > 65536 && g_ir_cnt > g_ir_cap - 65536) {
+        ir_compact_arena(live_only)
+    }
 }
 
 fn ir_grow() {
@@ -834,6 +977,39 @@ fn sw_tbl_add(min_val: i64, span: i64, def_lbl: i64, lbls_ptr: *const i64) -> i6
     g_sw_tbls[idx].def_lbl = def_lbl
     g_sw_tbls[idx].entry_start = estart
     return idx
+}
+
+fn add_sw_reloc(ro_off: i64, span: i64) {
+    if g_sw_reloc_cnt >= g_sw_reloc_cap {
+        var nc: i64 = g_sw_reloc_cap
+        g_sw_reloc_ro   = mmap_grow_buf(g_sw_reloc_ro as *u8, g_sw_reloc_cap, sizeof(i64), g_sw_reloc_cnt + 1, &nc) as *i64
+        g_sw_reloc_span = mmap_grow_buf(g_sw_reloc_span as *u8, g_sw_reloc_cap, sizeof(i64), g_sw_reloc_cnt + 1, &g_sw_reloc_cap) as *i64
+    }
+    let idx = g_sw_reloc_cnt
+    g_sw_reloc_cnt += 1
+    g_sw_reloc_ro[idx]   = ro_off
+    g_sw_reloc_span[idx] = span
+}
+
+// Patch table-relative i32 jump table entries in g_rodata after final .text/.rodata vaddr layout
+// (called BEFORE Mach-O LC_UUID & LC_CODE_SIGNATURE 4KB page hashing).
+fn patch_switch_rodata(text_vaddr: i64, ro_vaddr: i64) {
+    if g_sw_reloc_cnt <= 0 { return }
+    let delta = text_vaddr - ro_vaddr
+    var i: i64 = 0
+    while i < g_sw_reloc_cnt {
+        let ro   = g_sw_reloc_ro[i]
+        let span = g_sw_reloc_span[i]
+        var sk: i64 = 0
+        while sk < span {
+            let off = ro + sk * 4
+            let p = (g_rodata.data + off) as *i32
+            let cur = p[0] as i64
+            buf_patch32(&g_rodata, off, cur + delta)
+            sk += 1
+        }
+        i += 1
+    }
 }
 
 // --- Auto-Rehashing O(1) Hash-Table Symbol Helpers ---
@@ -1161,6 +1337,12 @@ fn ir_op_name(op: i64) -> *const u8 {
     if op == IROp.StackObjPop    { return "stack_obj_pop" }
     if op == IROp.RaceCheck      { return "race_check" }
     if op == IROp.SpatialCheck   { return "spatial_check" }
+    if op == IROp.FetchBounds    { return "fetch_bounds" }
+    if op == IROp.FetchBoundsBase { return "fetch_bounds_base" }
+    if op == IROp.VShlI          { return "vshli" }
+    if op == IROp.VShrI          { return "vshri" }
+    if op == IROp.VSarI          { return "vsari" }
+    if op == IROp.VShuf          { return "vshuf" }
     return "op?"
 }
 
@@ -1168,7 +1350,7 @@ fn ir_count_live_insts() -> i64 {
     var total: i64 = 0
     var fi: i64 = 0
     while fi < g_func_cnt {
-        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_runtime_fn == 0 {
             let s = g_funcs[fi].ir_start
             let n = g_funcs[fi].ir_count
             var i: i64 = 0
@@ -1188,7 +1370,7 @@ fn ir_dump_program(tag: *const u8) {
     eprint_cstr(") ===\n")
     var fi: i64 = 0
     while fi < g_func_cnt {
-        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_runtime_fn == 0 {
             eprint_cstr("fn ")
             if g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
                 eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
