@@ -124,15 +124,24 @@ when os == "linux" {
     extern "libc.so.6" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
     extern "libc.so.6" fn pthread_join(tid: u64, retval: **void) -> i32
     extern "libc.so.6" fn pthread_detach(tid: u64) -> i32
+    extern "libc.so.6" fn pthread_key_create(key: *u32, dtor: fn(*void)) -> i32
+    extern "libc.so.6" fn pthread_getspecific(key: u32) -> *void
+    extern "libc.so.6" fn pthread_setspecific(key: u32, val: *void) -> i32
 } else when os == "android" {
     extern "libc.so" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
     extern "libc.so" fn pthread_join(tid: u64, retval: **void) -> i32
     extern "libc.so" fn pthread_detach(tid: u64) -> i32
+    extern "libc.so" fn pthread_key_create(key: *u32, dtor: fn(*void)) -> i32
+    extern "libc.so" fn pthread_getspecific(key: u32) -> *void
+    extern "libc.so" fn pthread_setspecific(key: u32, val: *void) -> i32
 } else when os == "macos" {
     // macOS 14.4+ public libSystem.B.dylib pthreads & os_sync_wait_on_address (100% App Store safe)
     extern "libSystem.B.dylib" fn pthread_create(tid: *u64, attr: *void, start: fn(*void) -> *void, arg: *void) -> i32
     extern "libSystem.B.dylib" fn pthread_join(tid: u64, retval: **void) -> i32
     extern "libSystem.B.dylib" fn pthread_detach(tid: u64) -> i32
+    extern "libSystem.B.dylib" fn pthread_key_create(key: *u64, dtor: fn(*void)) -> i32
+    extern "libSystem.B.dylib" fn pthread_getspecific(key: u64) -> *void
+    extern "libSystem.B.dylib" fn pthread_setspecific(key: u64, val: *void) -> i32
 
     @link_name("sched_yield")
     extern "libSystem.B.dylib" fn mac_sched_yield() -> i32
@@ -196,6 +205,15 @@ when os == "linux" {
 
     @link_name("WakeAllConditionVariable")
     extern "kernel32.dll" fn win_WakeAllConditionVariable(cv: *u64)
+
+    @link_name("FlsAlloc")
+    extern "kernel32.dll" fn win_FlsAlloc(cb: fn(*void)) -> u32
+
+    @link_name("FlsGetValue")
+    extern "kernel32.dll" fn win_FlsGetValue(idx: u32) -> *void
+
+    @link_name("FlsSetValue")
+    extern "kernel32.dll" fn win_FlsSetValue(idx: u32, val: *void) -> i32
 }
 
 // Cross-platform futex / os_sync_wait_on_address wrappers (Linux/Android futex, macOS 14.4+ public API)
@@ -236,7 +254,81 @@ fn thread_valid(t: Thread) -> bool {
     return t.valid && t.handle != 0
 }
 
-when sanitize == "tsan" {
+when threading == "multi" {
+    var g_sync_tls_once: u32 = 0
+    when os == "macos" {
+        var g_sync_tls_key: u64 = 0
+    } else {
+        var g_sync_tls_key: u32 = 0
+    }
+
+    @allow(mem_all)
+    fn sync_tls_get() -> *u8 {
+        when os == "windows" {
+            return win_FlsGetValue(g_sync_tls_key) as *u8
+        } else {
+            return pthread_getspecific(g_sync_tls_key) as *u8
+        }
+    }
+
+    @allow(mem_all)
+    fn sync_tls_set(p: *u8) {
+        when os == "windows" {
+            win_FlsSetValue(g_sync_tls_key, p as *void)
+        } else {
+            pthread_setspecific(g_sync_tls_key, p as *void)
+        }
+    }
+
+    when output != "shared" {
+        @allow(mem_all)
+        fn sync_tls_dtor(raw: *void) {
+            mem_tls_teardown(raw as *u8)
+        }
+    }
+
+    @inline(never)
+    @allow(mem_all)
+    fn sync_tls_init_once() {
+        if @atomic_load(&g_sync_tls_once, acquire) == 2u32 { return }
+        if @atomic_cas_val(&g_sync_tls_once, 0u32, 1u32, acquire, relaxed) == 0u32 {
+            var ok: bool = false
+            when os == "windows" {
+                when output == "shared" {
+                    let idx = win_FlsAlloc((null as *void) as fn(*void))
+                    if idx != 0xFFFFFFFFu32 { g_sync_tls_key = idx; ok = true }
+                } else {
+                    let idx = win_FlsAlloc(sync_tls_dtor)
+                    if idx != 0xFFFFFFFFu32 { g_sync_tls_key = idx; ok = true }
+                }
+            } else when os == "macos" {
+                var k: u64 = 0
+                when output == "shared" {
+                    if pthread_key_create(&k, (null as *void) as fn(*void)) == 0 { g_sync_tls_key = k; ok = true }
+                } else {
+                    if pthread_key_create(&k, sync_tls_dtor) == 0 { g_sync_tls_key = k; ok = true }
+                }
+            } else {
+                var k: u32 = 0
+                when output == "shared" {
+                    if pthread_key_create(&k, (null as *void) as fn(*void)) == 0 { g_sync_tls_key = k; ok = true }
+                } else {
+                    if pthread_key_create(&k, sync_tls_dtor) == 0 { g_sync_tls_key = k; ok = true }
+                }
+            }
+            if ok {
+                mem_register_tls(sync_tls_get, sync_tls_set, thread_id)
+            }
+            @atomic_store(&g_sync_tls_once, 2u32, release)
+            return
+        }
+        while @atomic_load(&g_sync_tls_once, acquire) != 2u32 {
+            @pause()
+        }
+    }
+}
+
+when sanitize == "tsan" || (output == "shared" && threading == "multi") {
     struct SyncTsanWrap {
         entry: fn(*void) -> *void,
         arg: *void,
@@ -254,14 +346,28 @@ when sanitize == "tsan" {
         let a = w.arg
         let sl = w.slot
         @atomic_store(&w.used, 0i32, release)
-        @rt_tsan_thread(2, sl as u64, 0u64)
+        when output == "shared" && threading == "multi" {
+            mem_tls_attach_current()
+        }
+        when sanitize == "tsan" {
+            @rt_tsan_thread(2, sl as u64, 0u64)
+        }
         let ret = e(a)
-        @rt_tsan_thread(3, sl as u64, 0u64)
+        when sanitize == "tsan" {
+            @rt_tsan_thread(3, sl as u64, 0u64)
+        }
+        when output == "shared" && threading == "multi" {
+            mem_tls_detach_current()
+        }
         return ret
     }
 }
 
 fn thread_spawn_raw(@thread_entry entry: fn(*void) -> *void, @thread_ctx arg: *void) -> Thread {
+    // Initialize OS-TLS key BEFORE enabling MT so all threads see g_mem_tls_ready
+    when threading == "multi" {
+        sync_tls_init_once()
+    }
     // Publish multithreaded mode BEFORE spawning any worker thread
     mem_enable_mt()
     var t: Thread
@@ -271,8 +377,10 @@ fn thread_spawn_raw(@thread_entry entry: fn(*void) -> *void, @thread_ctx arg: *v
     var spawn_arg = arg
     var tsan_slot: i64 = -1
     var tsan_wi: i64 = -1
-    when sanitize == "tsan" {
-        tsan_slot = @rt_tsan_thread(0, 0u64, 0u64)
+    when sanitize == "tsan" || (output == "shared" && threading == "multi") {
+        when sanitize == "tsan" {
+            tsan_slot = @rt_tsan_thread(0, 0u64, 0u64)
+        }
         while @atomic_cas_val(&g_sync_tsan_wlock, 0u32, 1u32, acquire, relaxed) != 0 {
             while @atomic_load(&g_sync_tsan_wlock, relaxed) != 0 { @pause() }
         }
@@ -309,11 +417,13 @@ fn thread_spawn_raw(@thread_entry entry: fn(*void) -> *void, @thread_ctx arg: *v
             t.valid = true
         }
     }
+    when sanitize == "tsan" || (output == "shared" && threading == "multi") {
+        if !t.valid && tsan_wi >= 0 { @atomic_store(&g_sync_tsan_wraps[tsan_wi].used, 0i32, release) }
+    }
     when sanitize == "tsan" {
         if t.valid && tsan_slot > 0 {
             @rt_tsan_thread(1, tsan_slot as u64, t.handle)
         } else {
-            if tsan_wi >= 0 { @atomic_store(&g_sync_tsan_wraps[tsan_wi].used, 0i32, release) }
             if tsan_slot > 0 { @rt_tsan_thread(3, tsan_slot as u64, 0u64) }
         }
     }
@@ -457,7 +567,10 @@ fn spin_unlock(@release("spinlock") s: *SpinLock) {
     @atomic_store(&s.state, 0u32, release)
 }
 
-// --- Mutex (zero-init; 3-state futex on Linux, SRWLOCK on Windows) ---
+// --- Mutex (8B zero-init; lock + waiter-count futex on POSIX/macOS, SRWLOCK on Windows) ---
+// POSIX/macOS layout of `state` (8 bytes, little-endian):
+//   [0..3] (u32): lock word (0 = unlocked, 1 = locked)
+//   [4..7] (u32): active sleeper count (eliminates sticky-2 futex wake storms when 0)
 struct Mutex {
     state: u64,
 }
@@ -467,24 +580,24 @@ fn mutex_lock(@acquire("mutex") m: *Mutex) {
         win_AcquireSRWLockExclusive(&m.state)
     } else {
         let p = (&m.state) as *u32
-        var c = @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed)
-        if c == 0 { return }
-        // Brief adaptive spin before parking in kernel futex
+        if @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed) == 0u32 { return }
+        // Brief adaptive spin before registering as a futex sleeper
         var spins: i64 = 0
         while spins < 40 {
-            if @atomic_load(p, relaxed) == 0 {
-                c = @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed)
-                if c == 0 { return }
+            if @atomic_load(p, relaxed) == 0u32 {
+                if @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed) == 0u32 { return }
             }
             @pause()
             spins += 1
         }
+        let waiters = p + 1
+        @atomic_fetch_add(waiters, 1u32, seq_cst)
         loop {
-            if c == 2 || @atomic_cas_val(p, 1u32, 2u32, relaxed, relaxed) != 0 {
-                sync_futex_wait(p, 2u32)
+            if @atomic_cas_val(p, 0u32, 1u32, seq_cst, seq_cst) == 0u32 {
+                @atomic_fetch_sub(waiters, 1u32, relaxed)
+                return
             }
-            c = @atomic_cas_val(p, 0u32, 2u32, acquire, relaxed)
-            if c == 0 { return }
+            let _ = sync_futex_wait(p, 1u32)
         }
     }
 }
@@ -494,7 +607,7 @@ fn mutex_try_lock(@try_acquire("mutex") m: *Mutex) -> bool {
         return win_TryAcquireSRWLockExclusive(&m.state) != 0
     } else {
         let p = (&m.state) as *u32
-        return @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed) == 0
+        return @atomic_cas_val(p, 0u32, 1u32, acquire, relaxed) == 0u32
     }
 }
 
@@ -503,14 +616,16 @@ fn mutex_unlock(@release("mutex") m: *Mutex) {
         win_ReleaseSRWLockExclusive(&m.state)
     } else {
         let p = (&m.state) as *u32
-        if @atomic_xchg(p, 0u32, release) == 2 {
-            sync_futex_wake(p, 1)
+        let waiters = p + 1
+        @atomic_store(p, 0u32, seq_cst)
+        if @atomic_load(waiters, seq_cst) != 0u32 {
+            let _ = sync_futex_wake(p, 1)
         }
     }
 }
 
-// --- RWLock (zero-init; writer-preferring futex on Linux, SRWLOCK on Windows) ---
-// Linux state layout in 8 bytes (two adjacent u32 futex words):
+// --- RWLock (8B zero-init; adaptive-spin writer-preferring futex on POSIX/macOS, SRWLOCK on Windows) ---
+// POSIX/macOS state layout in 8 bytes (two adjacent u32 futex words):
 //   st (offset 0): bit 0 = READERS_WAIT, bit 1 = WRITERS_WAIT,
 //                  bits 2..31 = reader count (unit 4), 0xFFFFFFFC = WRITER_LOCKED
 //   wn (offset 4): writer notification sequence counter
@@ -535,18 +650,18 @@ fn rwlock_rdlock(@acquire("rwlock_rd") rw: *RWLock) {
         let runit = RW_READER_UNIT as u32
         var s = @atomic_load(st, relaxed)
         loop {
-            if (s & wmask) != wmask && (s & wwait) == 0 {
+            if (s & wmask) != wmask && (s & wwait) == 0u32 {
                 let prev = @atomic_cas_val(st, s, s + runit, acquire, relaxed)
                 if prev == s { return }
                 s = prev
                 continue
             }
-            if (s & rwait) == 0 {
+            if (s & rwait) == 0u32 {
                 let prev = @atomic_cas_val(st, s, s | rwait, relaxed, relaxed)
                 if prev != s { s = prev; continue }
                 s = s | rwait
             }
-            sync_futex_wait(st, s)
+            let _ = sync_futex_wait(st, s)
             s = @atomic_load(st, relaxed)
         }
     }
@@ -561,7 +676,7 @@ fn rwlock_try_rdlock(@try_acquire("rwlock_rd") rw: *RWLock) -> bool {
         let wwait = RW_WRITERS_WAIT as u32
         let runit = RW_READER_UNIT as u32
         var s = @atomic_load(st, relaxed)
-        while (s & wmask) != wmask && (s & wwait) == 0 {
+        while (s & wmask) != wmask && (s & wwait) == 0u32 {
             let prev = @atomic_cas_val(st, s, s + runit, acquire, relaxed)
             if prev == s { return true }
             s = prev
@@ -582,12 +697,12 @@ fn rwlock_rdunlock(@release("rwlock_rd") rw: *RWLock) {
         let rwait = RW_READERS_WAIT as u32
         let prev = @atomic_fetch_sub(st, runit, seq_cst)
         if (prev & rmask) == runit {
-            if (prev & wwait) != 0 {
+            if (prev & wwait) != 0u32 {
                 @atomic_fetch_add(wn, 1u32, seq_cst)
-                sync_futex_wake(wn, 1)
-            } else if (prev & rwait) != 0 {
+                let _ = sync_futex_wake(wn, 1)
+            } else if (prev & rwait) != 0u32 {
                 @atomic_fetch_and(st, 0xFFFFFFFEu32, relaxed)
-                sync_futex_wake(st, 0x7FFFFFFF)
+                let _ = sync_futex_wake(st, 0x7FFFFFFF)
             }
         }
     }
@@ -602,9 +717,11 @@ fn rwlock_wrlock(@acquire("rwlock_wr") rw: *RWLock) {
         let rmask = RW_READER_MASK as u32
         let wmask = RW_WRITER_MASK as u32
         let wwait = RW_WRITERS_WAIT as u32
-        var s = @atomic_load(st, relaxed)
+        // Uncontended single-CAS fast path
+        var s = @atomic_cas_val(st, 0u32, wmask, acquire, relaxed)
+        if s == 0u32 { return }
         loop {
-            if (s & rmask) == 0 {
+            if (s & rmask) == 0u32 {
                 let prev = @atomic_cas_val(st, s, s | wmask, acquire, relaxed)
                 if prev == s { return }
                 s = prev
@@ -613,12 +730,12 @@ fn rwlock_wrlock(@acquire("rwlock_wr") rw: *RWLock) {
             // Capture writer_notify seq BEFORE confirming WRITERS_WAIT is published in st
             let w = @atomic_load(wn, seq_cst)
             s = @atomic_load(st, seq_cst)
-            if (s & rmask) == 0 { continue }
-            if (s & wwait) == 0 {
+            if (s & rmask) == 0u32 { continue }
+            if (s & wwait) == 0u32 {
                 let prev = @atomic_cas_val(st, s, s | wwait, seq_cst, relaxed)
                 if prev != s { s = prev; continue }
             }
-            sync_futex_wait(wn, w)
+            let _ = sync_futex_wait(wn, w)
             s = @atomic_load(st, relaxed)
         }
     }
@@ -631,8 +748,9 @@ fn rwlock_try_wrlock(@try_acquire("rwlock_wr") rw: *RWLock) -> bool {
         let st = (&rw.state) as *u32
         let rmask = RW_READER_MASK as u32
         let wmask = RW_WRITER_MASK as u32
-        var s = @atomic_load(st, relaxed)
-        while (s & rmask) == 0 {
+        var s = @atomic_cas_val(st, 0u32, wmask, acquire, relaxed)
+        if s == 0u32 { return true }
+        while (s & rmask) == 0u32 {
             let prev = @atomic_cas_val(st, s, s | wmask, acquire, relaxed)
             if prev == s { return true }
             s = prev
@@ -650,12 +768,12 @@ fn rwlock_wrunlock(@release("rwlock_wr") rw: *RWLock) {
         let wwait = RW_WRITERS_WAIT as u32
         let rwait = RW_READERS_WAIT as u32
         let prev = @atomic_xchg(st, 0u32, seq_cst)
-        if (prev & wwait) != 0 {
+        if (prev & wwait) != 0u32 {
             @atomic_fetch_add(wn, 1u32, seq_cst)
-            sync_futex_wake(wn, 0x7FFFFFFF)
+            let _ = sync_futex_wake(wn, 0x7FFFFFFF)
         }
-        if (prev & rwait) != 0 {
-            sync_futex_wake(st, 0x7FFFFFFF)
+        if (prev & rwait) != 0u32 {
+            let _ = sync_futex_wake(st, 0x7FFFFFFF)
         }
     }
 }
@@ -842,172 +960,658 @@ fn once_run(o: *Once, f: fn()) {
 // 5. Higher-Level Concurrency: Bounded Channel[T], ThreadPool & parallel_for
 // Zero per-message / per-task heap allocations; zero hidden worker threads.
 
-// --- Bounded Generic MPMC Channel[T] ---
+// --- Bounded Generic Lock-Free MPMC Channel[T] (Vyukov 2x-Sequence Ring Buffer) ---
+// Exact capacity `cap >= 1`: empty = 2*pos, full = 2*pos + 1, recycled = 2*(pos + cap).
+// Power-of-two capacities use bitmask + cache-line bit-rotation striding (zero false sharing).
+// Non-power-of-two capacities use precomputed Barrett/Lemire @umulhi (zero udiv, exact for pos < 2^63).
+// Comptime sizeof(T) >= 8 uses interleaved ChanSlot[T] { seq, val }; sizeof(T) < 8 uses separate seqs + buf.
+// Bit 63 of `tail` is CLOSED_BIT: in-flight senders complete and receivers drain all buffered items before false.
+const CHAN_CLOSED_BIT: u64 = 0x8000000000000000u64
+
+struct ChanSlot[T] {
+    seq: u64,
+    val: T,
+}
+
 @align(64)
 struct Channel[T] {
+    // Cache line 0: read-only geometry after chan_init
+    slots: *ChanSlot[T],
+    seqs: *u64,
     buf: *T,
     cap: i64,
-    head: i64,
-    tail: i64,
-    len: i64,
-    wait_empty: i64,
-    wake_empty: i64,
-    wait_full: i64,
-    wake_full: i64,
-    closed: bool,
-    _pad0: [6]u64,
-    mtx: Mutex,
+    mask: u64,
+    recip: u64,
+    is_pow2: u32,
+    rot_l: u32,
+    rot_r: u32,
+    _pad0: u32,
+    // Cache line 1: hot producer cursor + CLOSED_BIT (bit 63)
+    tail: u64,
     _pad1: [7]u64,
-    not_empty: CondVar,
+    // Cache line 2: hot consumer cursor
+    head: u64,
     _pad2: [7]u64,
-    not_full: CondVar,
+    // Cache line 3: blocked-sender wait queue
+    send_waiters: u32,
+    send_futex: u32,
     _pad3: [7]u64,
+    // Cache line 4: blocked-receiver wait queue
+    recv_waiters: u32,
+    recv_futex: u32,
+    _pad4: [7]u64,
+    // Cache line 5: Windows SRWLOCK + ConditionVariables for slow-path sleep/wake
+    wait_mtx: u64,
+    not_empty_cv: u64,
+    not_full_cv: u64,
+    _pad5: [5]u64,
+}
+
+@inline(always)
+fn chan_slot_idx[T](ch: *Channel[T], pos: u64) -> i64 {
+    if ch.is_pow2 != 0u32 {
+        let raw = pos & ch.mask
+        let rl = ch.rot_l as u64
+        if rl != 0u64 {
+            return (((raw << rl) | (raw >> (ch.rot_r as u64))) & ch.mask) as i64
+        }
+        return raw as i64
+    }
+    let c = ch.cap as u64
+    let q = @umulhi(pos, ch.recip)
+    var rem = pos - q * c
+    if rem >= c { rem -= c }
+    return rem as i64
+}
+
+@inline(always)
+fn chan_load_seq[T](ch: *Channel[T], idx: i64) -> u64 {
+    if sizeof(T) >= 8 {
+        return @atomic_load(&ch.slots[idx].seq, acquire)
+    }
+    return @atomic_load(&ch.seqs[idx], acquire)
+}
+
+@inline(always)
+fn chan_wake_recv[T](ch: *Channel[T]) {
+    var rw = @atomic_load(&ch.recv_waiters, seq_cst)
+    if rw == 0u32 { return }
+    when os == "windows" {
+        while rw > 0u32 {
+            let prev = @atomic_cas_val(&ch.recv_waiters, rw, rw - 1u32, acquire, relaxed)
+            if prev == rw {
+                win_AcquireSRWLockExclusive(&ch.wait_mtx)
+                win_WakeConditionVariable(&ch.not_empty_cv)
+                win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+                return
+            }
+            rw = prev
+        }
+    } else {
+        while rw > 0u32 {
+            let prev = @atomic_cas_val(&ch.recv_waiters, rw, rw - 1u32, acquire, relaxed)
+            if prev == rw {
+                @atomic_fetch_add(&ch.recv_futex, 1u32, seq_cst)
+                let _ = sync_futex_wake(&ch.recv_futex, 1)
+                return
+            }
+            rw = prev
+        }
+    }
+}
+
+@inline(always)
+fn chan_wake_send[T](ch: *Channel[T]) {
+    var sw = @atomic_load(&ch.send_waiters, seq_cst)
+    if sw == 0u32 { return }
+    when os == "windows" {
+        while sw > 0u32 {
+            let prev = @atomic_cas_val(&ch.send_waiters, sw, sw - 1u32, acquire, relaxed)
+            if prev == sw {
+                win_AcquireSRWLockExclusive(&ch.wait_mtx)
+                win_WakeConditionVariable(&ch.not_full_cv)
+                win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+                return
+            }
+            sw = prev
+        }
+    } else {
+        while sw > 0u32 {
+            let prev = @atomic_cas_val(&ch.send_waiters, sw, sw - 1u32, acquire, relaxed)
+            if prev == sw {
+                @atomic_fetch_add(&ch.send_futex, 1u32, seq_cst)
+                let _ = sync_futex_wake(&ch.send_futex, 1)
+                return
+            }
+            sw = prev
+        }
+    }
+}
+
+@inline(never)
+fn chan_wait_full[T](ch: *Channel[T], pos: u64) {
+    when os == "windows" {
+        win_AcquireSRWLockExclusive(&ch.wait_mtx)
+        @atomic_fetch_add(&ch.send_waiters, 1u32, seq_cst)
+        let cur_t = @atomic_load(&ch.tail, acquire)
+        if (cur_t & CHAN_CLOSED_BIT) == 0u64 && cur_t == pos {
+            let idx = chan_slot_idx[T](ch, cur_t)
+            let seq = chan_load_seq[T](ch, idx)
+            if (seq as i64) - ((cur_t << 1) as i64) < 0 {
+                let _ = win_SleepConditionVariableSRW(&ch.not_full_cv, &ch.wait_mtx, 0xFFFFFFFFu32, 0u32)
+                win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+                return
+            }
+        }
+        var sw = @atomic_load(&ch.send_waiters, relaxed)
+        while sw > 0u32 {
+            let prev = @atomic_cas_val(&ch.send_waiters, sw, sw - 1u32, relaxed, relaxed)
+            if prev == sw { break }
+            sw = prev
+        }
+        win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+    } else {
+        let fseq = @atomic_load(&ch.send_futex, seq_cst)
+        @atomic_fetch_add(&ch.send_waiters, 1u32, seq_cst)
+        let cur_t = @atomic_load(&ch.tail, acquire)
+        if (cur_t & CHAN_CLOSED_BIT) == 0u64 && cur_t == pos {
+            let idx = chan_slot_idx[T](ch, cur_t)
+            let seq = chan_load_seq[T](ch, idx)
+            if (seq as i64) - ((cur_t << 1) as i64) < 0 {
+                let _ = sync_futex_wait(&ch.send_futex, fseq)
+                return
+            }
+        }
+        var sw = @atomic_load(&ch.send_waiters, relaxed)
+        while sw > 0u32 {
+            let prev = @atomic_cas_val(&ch.send_waiters, sw, sw - 1u32, relaxed, relaxed)
+            if prev == sw { break }
+            sw = prev
+        }
+    }
+}
+
+@inline(never)
+fn chan_wait_empty[T](ch: *Channel[T], pos: u64) {
+    when os == "windows" {
+        win_AcquireSRWLockExclusive(&ch.wait_mtx)
+        @atomic_fetch_add(&ch.recv_waiters, 1u32, seq_cst)
+        let cur_h = @atomic_load(&ch.head, acquire)
+        let cur_t = @atomic_load(&ch.tail, acquire)
+        if cur_h == pos && (cur_t & CHAN_CLOSED_BIT) == 0u64 {
+            let idx = chan_slot_idx[T](ch, cur_h)
+            let seq = chan_load_seq[T](ch, idx)
+            if (seq as i64) - (((cur_h << 1) + 1u64) as i64) < 0 {
+                let _ = win_SleepConditionVariableSRW(&ch.not_empty_cv, &ch.wait_mtx, 0xFFFFFFFFu32, 0u32)
+                win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+                return
+            }
+        }
+        var rw = @atomic_load(&ch.recv_waiters, relaxed)
+        while rw > 0u32 {
+            let prev = @atomic_cas_val(&ch.recv_waiters, rw, rw - 1u32, relaxed, relaxed)
+            if prev == rw { break }
+            rw = prev
+        }
+        win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+    } else {
+        let fseq = @atomic_load(&ch.recv_futex, seq_cst)
+        @atomic_fetch_add(&ch.recv_waiters, 1u32, seq_cst)
+        let cur_h = @atomic_load(&ch.head, acquire)
+        let cur_t = @atomic_load(&ch.tail, acquire)
+        if cur_h == pos && (cur_t & CHAN_CLOSED_BIT) == 0u64 {
+            let idx = chan_slot_idx[T](ch, cur_h)
+            let seq = chan_load_seq[T](ch, idx)
+            if (seq as i64) - (((cur_h << 1) + 1u64) as i64) < 0 {
+                let _ = sync_futex_wait(&ch.recv_futex, fseq)
+                return
+            }
+        }
+        var rw = @atomic_load(&ch.recv_waiters, relaxed)
+        while rw > 0u32 {
+            let prev = @atomic_cas_val(&ch.recv_waiters, rw, rw - 1u32, relaxed, relaxed)
+            if prev == rw { break }
+            rw = prev
+        }
+    }
 }
 
 fn chan_init[T](ch: *Channel[T], cap: i64) -> bool {
     if ch == null || cap < 1 { return false }
-    mem_prefer_bibop()
-    var mem = null as *T
-    when memory != "off" && memory != "fast" {
-        mem = heap_alloc_zeroed(cap * sizeof(T)) as *T
+    if sizeof(T) >= 8 {
+        let _ovf = checked_mul_i64(cap, sizeof(ChanSlot[T]))
     } else {
-        mem = heap_alloc(cap * sizeof(T)) as *T
+        let _ovf1 = checked_mul_i64(cap, 8)
+        let _ovf2 = checked_mul_i64(cap, sizeof(T))
     }
-    if mem == null { return false }
-    ch.buf = mem
-    ch.cap = cap
-    ch.head = 0
-    ch.tail = 0
-    ch.len = 0
-    ch.wait_empty = 0
-    ch.wake_empty = 0
-    ch.wait_full = 0
-    ch.wake_full = 0
-    ch.closed = false
-    ch.mtx.state = 0u64
-    ch.not_empty.state = 0u64
-    ch.not_full.state = 0u64
+    if cap > 1073741824 { return false }
+    mem_prefer_bibop()
+    ch.slots = null as *ChanSlot[T]
+    ch.seqs  = null as *u64
+    ch.buf   = null as *T
+    ch.cap   = cap
+    if (cap & (cap - 1)) == 0 {
+        ch.is_pow2 = 1u32
+        ch.mask    = (cap - 1) as u64
+        ch.recip   = 0u64
+        var lg: u32 = 0u32
+        var tc = cap
+        while tc > 1 { tc = tc >> 1; lg += 1u32 }
+        if cap >= 16 && sizeof(T) < 56 {
+            if sizeof(T) < 8 && lg >= 4u32 {
+                ch.rot_l = 3u32
+                ch.rot_r = lg - 3u32
+            } else {
+                ch.rot_l = 2u32
+                ch.rot_r = lg - 2u32
+            }
+        } else {
+            ch.rot_l = 0u32
+            ch.rot_r = 0u32
+        }
+    } else {
+        ch.is_pow2 = 0u32
+        ch.mask    = 0u64
+        ch.recip   = (~0u64) / (cap as u64)
+        ch.rot_l   = 0u32
+        ch.rot_r   = 0u32
+    }
+    if sizeof(T) >= 8 {
+        let bytes = checked_mul_i64(cap, sizeof(ChanSlot[T]))
+        var mem = null as *ChanSlot[T]
+        when memory != "off" && memory != "fast" {
+            mem = heap_alloc_zeroed(bytes) as *ChanSlot[T]
+        } else {
+            mem = heap_alloc(bytes) as *ChanSlot[T]
+        }
+        if mem == null { ch.cap = 0; return false }
+        ch.slots = mem
+        var k: i64 = 0
+        while k < cap {
+            let idx = chan_slot_idx[T](ch, k as u64)
+            mem[idx].seq = (k as u64) << 1
+            k += 1
+        }
+    } else {
+        let sbytes = checked_mul_i64(cap, 8)
+        let bbytes = checked_mul_i64(cap, sizeof(T))
+        var smem = null as *u64
+        var bmem = null as *T
+        when memory != "off" && memory != "fast" {
+            smem = heap_alloc_zeroed(sbytes) as *u64
+            bmem = heap_alloc_zeroed(bbytes) as *T
+        } else {
+            smem = heap_alloc(sbytes) as *u64
+            bmem = heap_alloc(bbytes) as *T
+        }
+        if smem == null || bmem == null {
+            if smem != null { heap_free(smem as *u8) }
+            if bmem != null { heap_free(bmem as *u8) }
+            ch.cap = 0
+            return false
+        }
+        ch.seqs = smem
+        ch.buf  = bmem
+        var k: i64 = 0
+        while k < cap {
+            let idx = chan_slot_idx[T](ch, k as u64)
+            smem[idx] = (k as u64) << 1
+            k += 1
+        }
+    }
+    ch.tail         = 0u64
+    ch.head         = 0u64
+    ch.send_waiters = 0u32
+    ch.send_futex   = 0u32
+    ch.recv_waiters = 0u32
+    ch.recv_futex   = 0u32
+    ch.wait_mtx     = 0u64
+    ch.not_empty_cv = 0u64
+    ch.not_full_cv  = 0u64
     return true
 }
 
 fn chan_free[T](ch: *Channel[T]) {
     if ch == null { return }
-    if ch.buf != null {
-        heap_free(ch.buf as *u8)
-        ch.buf = null as *T
+    if sizeof(T) >= 8 {
+        if ch.slots != null {
+            heap_free(ch.slots as *u8)
+            ch.slots = null as *ChanSlot[T]
+        }
+    } else {
+        if ch.seqs != null {
+            heap_free(ch.seqs as *u8)
+            ch.seqs = null as *u64
+        }
+        if ch.buf != null {
+            heap_free(ch.buf as *u8)
+            ch.buf = null as *T
+        }
     }
-    ch.cap = 0
-    ch.head = 0
-    ch.tail = 0
-    ch.len = 0
-    ch.wait_empty = 0
-    ch.wake_empty = 0
-    ch.wait_full = 0
-    ch.wake_full = 0
-    ch.closed = true
+    ch.cap  = 0
+    ch.tail = CHAN_CLOSED_BIT
+    ch.head = 0u64
 }
 
 fn chan_close[T](ch: *Channel[T]) {
     if ch == null { return }
-    mutex_lock(&ch.mtx)
-    ch.closed = true
-    if ch.wait_empty > 0 {
-        ch.wake_empty = ch.wait_empty
-        cond_notify_all(&ch.not_empty)
+    @atomic_fetch_or(&ch.tail, CHAN_CLOSED_BIT, seq_cst)
+    when os == "windows" {
+        win_AcquireSRWLockExclusive(&ch.wait_mtx)
+        @atomic_store(&ch.recv_waiters, 0u32, release)
+        @atomic_store(&ch.send_waiters, 0u32, release)
+        win_WakeAllConditionVariable(&ch.not_empty_cv)
+        win_WakeAllConditionVariable(&ch.not_full_cv)
+        win_ReleaseSRWLockExclusive(&ch.wait_mtx)
+    } else {
+        if @atomic_xchg(&ch.recv_waiters, 0u32, seq_cst) != 0u32 {
+            @atomic_fetch_add(&ch.recv_futex, 1u32, seq_cst)
+            let _ = sync_futex_wake(&ch.recv_futex, 0x7FFFFFFF)
+        }
+        if @atomic_xchg(&ch.send_waiters, 0u32, seq_cst) != 0u32 {
+            @atomic_fetch_add(&ch.send_futex, 1u32, seq_cst)
+            let _ = sync_futex_wake(&ch.send_futex, 0x7FFFFFFF)
+        }
     }
-    if ch.wait_full > 0 {
-        ch.wake_full = ch.wait_full
-        cond_notify_all(&ch.not_full)
-    }
-    mutex_unlock(&ch.mtx)
 }
 
 fn chan_send[T](ch: *Channel[T], val: T) -> bool {
-    if ch == null || ch.buf == null { return false }
-    mutex_lock(&ch.mtx)
-    while ch.len >= ch.cap && !ch.closed {
-        ch.wait_full += 1
-        cond_wait(&ch.not_full, &ch.mtx)
-        ch.wait_full -= 1
-        if ch.wake_full > 0 { ch.wake_full -= 1 }
+    if ch == null || ch.cap <= 0 { return false }
+    let slots = ch.slots
+    let seqs = ch.seqs
+    let buf = ch.buf
+    var pos = @atomic_load(&ch.tail, relaxed)
+    var spins: i64 = 0
+    var cback: i64 = 1
+    loop {
+        if (pos & CHAN_CLOSED_BIT) != 0u64 { return false }
+        let idx = chan_slot_idx[T](ch, pos)
+        var seq: u64 = 0u64
+        if sizeof(T) >= 8 {
+            let sl = &slots[idx]
+            seq = @atomic_load(&sl.seq, acquire)
+            let exp = pos << 1
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.tail, &pos, pos + 1u64, relaxed, relaxed) {
+                    sl.val = val
+                    @atomic_store(&sl.seq, exp + 1u64, seq_cst)
+                    chan_wake_recv[T](ch)
+                    return true
+                }
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+            } else if dif < 0 {
+                if spins < 6 {
+                    var pi: i64 = 0
+                    let np = 1 << spins
+                    while pi < np { @pause(); pi += 1 }
+                    spins += 1
+                    pos = @atomic_load(&ch.tail, relaxed)
+                } else {
+                    chan_wait_full[T](ch, pos)
+                    spins = 0
+                    cback = 1
+                    pos = @atomic_load(&ch.tail, relaxed)
+                }
+            } else {
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+                pos = @atomic_load(&ch.tail, relaxed)
+            }
+        } else {
+            seq = @atomic_load(&seqs[idx], acquire)
+            let exp = pos << 1
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.tail, &pos, pos + 1u64, relaxed, relaxed) {
+                    buf[idx] = val
+                    @atomic_store(&seqs[idx], exp + 1u64, seq_cst)
+                    chan_wake_recv[T](ch)
+                    return true
+                }
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+            } else if dif < 0 {
+                if spins < 6 {
+                    var pi: i64 = 0
+                    let np = 1 << spins
+                    while pi < np { @pause(); pi += 1 }
+                    spins += 1
+                    pos = @atomic_load(&ch.tail, relaxed)
+                } else {
+                    chan_wait_full[T](ch, pos)
+                    spins = 0
+                    cback = 1
+                    pos = @atomic_load(&ch.tail, relaxed)
+                }
+            } else {
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+                pos = @atomic_load(&ch.tail, relaxed)
+            }
+        }
     }
-    if ch.closed {
-        mutex_unlock(&ch.mtx)
-        return false
-    }
-    ch.buf[ch.tail] = val
-    ch.tail += 1
-    if ch.tail >= ch.cap { ch.tail = 0 }
-    ch.len += 1
-    if ch.wait_empty > ch.wake_empty {
-        ch.wake_empty += 1
-        cond_notify_one(&ch.not_empty)
-    }
-    mutex_unlock(&ch.mtx)
-    return true
+    return false
 }
 
 fn chan_try_send[T](ch: *Channel[T], val: T) -> bool {
-    if ch == null || ch.buf == null { return false }
-    mutex_lock(&ch.mtx)
-    if ch.closed || ch.len >= ch.cap {
-        mutex_unlock(&ch.mtx)
-        return false
+    if ch == null || ch.cap <= 0 { return false }
+    let slots = ch.slots
+    let seqs = ch.seqs
+    let buf = ch.buf
+    var pos = @atomic_load(&ch.tail, relaxed)
+    loop {
+        if (pos & CHAN_CLOSED_BIT) != 0u64 { return false }
+        let idx = chan_slot_idx[T](ch, pos)
+        if sizeof(T) >= 8 {
+            let sl = &slots[idx]
+            let seq = @atomic_load(&sl.seq, acquire)
+            let exp = pos << 1
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.tail, &pos, pos + 1u64, relaxed, relaxed) {
+                    sl.val = val
+                    @atomic_store(&sl.seq, exp + 1u64, seq_cst)
+                    chan_wake_recv[T](ch)
+                    return true
+                }
+            } else if dif < 0 {
+                return false
+            } else {
+                pos = @atomic_load(&ch.tail, relaxed)
+            }
+        } else {
+            let seq = @atomic_load(&seqs[idx], acquire)
+            let exp = pos << 1
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.tail, &pos, pos + 1u64, relaxed, relaxed) {
+                    buf[idx] = val
+                    @atomic_store(&seqs[idx], exp + 1u64, seq_cst)
+                    chan_wake_recv[T](ch)
+                    return true
+                }
+            } else if dif < 0 {
+                return false
+            } else {
+                pos = @atomic_load(&ch.tail, relaxed)
+            }
+        }
     }
-    ch.buf[ch.tail] = val
-    ch.tail += 1
-    if ch.tail >= ch.cap { ch.tail = 0 }
-    ch.len += 1
-    if ch.wait_empty > ch.wake_empty {
-        ch.wake_empty += 1
-        cond_notify_one(&ch.not_empty)
-    }
-    mutex_unlock(&ch.mtx)
-    return true
+    return false
 }
 
 fn chan_recv[T](ch: *Channel[T], out: *T) -> bool {
-    if ch == null || ch.buf == null || out == null { return false }
-    mutex_lock(&ch.mtx)
-    while ch.len == 0 && !ch.closed {
-        ch.wait_empty += 1
-        cond_wait(&ch.not_empty, &ch.mtx)
-        ch.wait_empty -= 1
-        if ch.wake_empty > 0 { ch.wake_empty -= 1 }
+    if ch == null || ch.cap <= 0 || out == null { return false }
+    let cap_u = ch.cap as u64
+    let slots = ch.slots
+    let seqs = ch.seqs
+    let buf = ch.buf
+    var pos = @atomic_load(&ch.head, relaxed)
+    var spins: i64 = 0
+    var cback: i64 = 1
+    loop {
+        let idx = chan_slot_idx[T](ch, pos)
+        if sizeof(T) >= 8 {
+            let sl = &slots[idx]
+            let seq = @atomic_load(&sl.seq, acquire)
+            let exp = (pos << 1) + 1u64
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.head, &pos, pos + 1u64, relaxed, relaxed) {
+                    let next_seq = (pos + cap_u) << 1
+                    out[0] = sl.val
+                    @atomic_store(&sl.seq, next_seq, seq_cst)
+                    chan_wake_send[T](ch)
+                    return true
+                }
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+            } else if dif < 0 {
+                let t = @atomic_load(&ch.tail, acquire)
+                if (t & CHAN_CLOSED_BIT) != 0u64 {
+                    let final_tail = t & (~CHAN_CLOSED_BIT)
+                    if pos >= final_tail { return false }
+                    @pause()
+                    pos = @atomic_load(&ch.head, relaxed)
+                    continue
+                }
+                if spins < 6 {
+                    var pi: i64 = 0
+                    let np = 1 << spins
+                    while pi < np { @pause(); pi += 1 }
+                    spins += 1
+                    pos = @atomic_load(&ch.head, relaxed)
+                } else {
+                    chan_wait_empty[T](ch, pos)
+                    spins = 0
+                    cback = 1
+                    pos = @atomic_load(&ch.head, relaxed)
+                }
+            } else {
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+                pos = @atomic_load(&ch.head, relaxed)
+            }
+        } else {
+            let seq = @atomic_load(&seqs[idx], acquire)
+            let exp = (pos << 1) + 1u64
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.head, &pos, pos + 1u64, relaxed, relaxed) {
+                    let next_seq = (pos + cap_u) << 1
+                    out[0] = buf[idx]
+                    @atomic_store(&seqs[idx], next_seq, seq_cst)
+                    chan_wake_send[T](ch)
+                    return true
+                }
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+            } else if dif < 0 {
+                let t = @atomic_load(&ch.tail, acquire)
+                if (t & CHAN_CLOSED_BIT) != 0u64 {
+                    let final_tail = t & (~CHAN_CLOSED_BIT)
+                    if pos >= final_tail { return false }
+                    @pause()
+                    pos = @atomic_load(&ch.head, relaxed)
+                    continue
+                }
+                if spins < 6 {
+                    var pi: i64 = 0
+                    let np = 1 << spins
+                    while pi < np { @pause(); pi += 1 }
+                    spins += 1
+                    pos = @atomic_load(&ch.head, relaxed)
+                } else {
+                    chan_wait_empty[T](ch, pos)
+                    spins = 0
+                    cback = 1
+                    pos = @atomic_load(&ch.head, relaxed)
+                }
+            } else {
+                var bi: i64 = 0
+                while bi < cback { @pause(); bi += 1 }
+                if cback < 32 { cback = cback << 1 }
+                pos = @atomic_load(&ch.head, relaxed)
+            }
+        }
     }
-    if ch.len == 0 {
-        mutex_unlock(&ch.mtx)
-        return false
-    }
-    out[0] = ch.buf[ch.head]
-    ch.head += 1
-    if ch.head >= ch.cap { ch.head = 0 }
-    ch.len -= 1
-    if ch.wait_full > ch.wake_full {
-        ch.wake_full += 1
-        cond_notify_one(&ch.not_full)
-    }
-    mutex_unlock(&ch.mtx)
-    return true
+    return false
 }
 
 fn chan_try_recv[T](ch: *Channel[T], out: *T) -> bool {
-    if ch == null || ch.buf == null || out == null { return false }
-    mutex_lock(&ch.mtx)
-    if ch.len == 0 {
-        mutex_unlock(&ch.mtx)
-        return false
+    if ch == null || ch.cap <= 0 || out == null { return false }
+    let cap_u = ch.cap as u64
+    let slots = ch.slots
+    let seqs = ch.seqs
+    let buf = ch.buf
+    var pos = @atomic_load(&ch.head, relaxed)
+    loop {
+        let idx = chan_slot_idx[T](ch, pos)
+        if sizeof(T) >= 8 {
+            let sl = &slots[idx]
+            let seq = @atomic_load(&sl.seq, acquire)
+            let exp = (pos << 1) + 1u64
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.head, &pos, pos + 1u64, relaxed, relaxed) {
+                    let next_seq = (pos + cap_u) << 1
+                    out[0] = sl.val
+                    @atomic_store(&sl.seq, next_seq, seq_cst)
+                    chan_wake_send[T](ch)
+                    return true
+                }
+            } else if dif < 0 {
+                let t = @atomic_load(&ch.tail, acquire)
+                if (t & CHAN_CLOSED_BIT) != 0u64 {
+                    let final_tail = t & (~CHAN_CLOSED_BIT)
+                    if pos < final_tail {
+                        @pause()
+                        pos = @atomic_load(&ch.head, relaxed)
+                        continue
+                    }
+                }
+                return false
+            } else {
+                pos = @atomic_load(&ch.head, relaxed)
+            }
+        } else {
+            let seq = @atomic_load(&seqs[idx], acquire)
+            let exp = (pos << 1) + 1u64
+            let dif = (seq as i64) - (exp as i64)
+            if dif == 0 {
+                if @atomic_cas(&ch.head, &pos, pos + 1u64, relaxed, relaxed) {
+                    let next_seq = (pos + cap_u) << 1
+                    out[0] = buf[idx]
+                    @atomic_store(&seqs[idx], next_seq, seq_cst)
+                    chan_wake_send[T](ch)
+                    return true
+                }
+            } else if dif < 0 {
+                let t = @atomic_load(&ch.tail, acquire)
+                if (t & CHAN_CLOSED_BIT) != 0u64 {
+                    let final_tail = t & (~CHAN_CLOSED_BIT)
+                    if pos < final_tail {
+                        @pause()
+                        pos = @atomic_load(&ch.head, relaxed)
+                        continue
+                    }
+                }
+                return false
+            } else {
+                pos = @atomic_load(&ch.head, relaxed)
+            }
+        }
     }
-    out[0] = ch.buf[ch.head]
-    ch.head += 1
-    if ch.head >= ch.cap { ch.head = 0 }
-    ch.len -= 1
-    if ch.wait_full > ch.wake_full {
-        ch.wake_full += 1
-        cond_notify_one(&ch.not_full)
-    }
-    mutex_unlock(&ch.mtx)
-    return true
+    return false
 }
 
 // --- Explicit Fixed-Queue ThreadPool (Zero Per-Task Allocations) ---
