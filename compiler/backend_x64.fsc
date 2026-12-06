@@ -103,6 +103,7 @@ fn ra_allocate_fn(fi: i64) {
         desc.gpr_tmp[desc.gpr_tmp_cnt] = REG_R11
         desc.gpr_tmp_cnt += 1
     }
+    g_x64_r11_allocated = !uses_r11_scratch
 
     // XMM/YMM pools (W5.1: reclaim XMM2 when function has no VFma and no baseline SSE2 i32x4/u32x4 VMul)
     var first_fp_tmp: i64 = 3
@@ -1228,7 +1229,7 @@ fn codegen_fn(fi: i64) {
     // Align function entry with 0xCC (INT3) inter-fn padding (omit padding at -Oz for minimal binary size)
     var fn_align: i64 = 16
     if g_opt_level >= 2 && g_opt_size == 0 { fn_align = 32 }
-    if g_mem_mode >= 2 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
+    if (g_san_flags & SAN_CFI) != 0 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
         // Pad with 0xCC BEFORE the 4-byte CFI signature magic word so [fn_entry - 4] holds the magic
         // AND fn_entry itself is aligned to fn_align (16B at -Oz, 16B/32B otherwise)!
         if g_opt_size >= 2 { fn_align = 16 }
@@ -1296,6 +1297,7 @@ fn codegen_fn(fi: i64) {
                 if sop == IROp.BoundsTrap || sop == IROp.NullTrap || sop == IROp.MemCheck || sop == IROp.ProvCheck ||
                    (sop >= IROp.AddOvfTrap && sop <= IROp.ShlOvfTrap) ||
                    (sop >= IROp.MemCheckRange && sop <= IROp.RaceCheck) ||
+                   sop == IROp.SpatialCheck ||
                    sop == IROp.SlotLoad || sop == IROp.SlotStore || sop == IROp.LeaLocal {
                     fl_ok = false; break
                 }
@@ -3330,7 +3332,7 @@ fn codegen_fn(fi: i64) {
                 let pc_line = inst.aux & 536870911
                 let is_stk = ((inst.aux >> 29) & 1) != 0
                 var pc_mck: i64 = 1
-                if g_mem_mode == 2 && !is_stk && (((inst.aux >> 31) & 1) != 0 || (inst.proof & PRF_PB_HINT) != 0) { pc_mck = 8 }
+                if (g_san_flags & SAN_PROVENANCE) == 0 && !is_stk && (((inst.aux >> 31) & 1) != 0 || (inst.proof & PRF_PB_HINT) != 0) { pc_mck = 8 }
                 if inst.a == inst.b && asz > 0 && !is_stk {
                     // Single-pointer MRU fast path (11 insns), branching to ProvCheck cold stub (preserves trap kind 7!)
                     load_gpr_into(inst.a, REG_RAX)
@@ -3431,21 +3433,19 @@ fn codegen_fn(fi: i64) {
         }
         if op == IROp.CfiCheck {
             if g_emit_shared == 0 && g_cfi_first_fn >= 0 && g_cfi_last_fn >= 0 {
+                // 2-branch CFI check: unsigned range `(fnptr - first) <= (last - first)` + magic word
+                // (cold stub kind -15 restores `fnptr = rax + rdx` to report trap 2 on null vs trap 15 on CFI)
                 load_gpr_into(inst.a, REG_RAX)
-                enc_alu_rr(0x85, REG_RAX, REG_RAX)
-                let j_null = enc_jcc_rel32(4)
-                ra_push_cold_trap(j_null, 2, inst.aux)
                 let p_lo = enc_lea_rip(REG_RDX)
                 add_reloc(RelocKind.FnAddr, p_lo, g_cfi_first_fn)
-                enc_alu_rr(0x39, REG_RAX, REG_RDX)
-                let j_lo = enc_jcc_rel32(2)
-                ra_push_cold_trap(j_lo, 15, inst.aux)
-                let p_hi = enc_lea_rip(REG_RDX)
+                enc_alu_rr(0x29, REG_RAX, REG_RDX)         // rax = fnptr - first
+                let p_hi = enc_lea_rip(REG_RCX)
                 add_reloc(RelocKind.FnAddr, p_hi, g_cfi_last_fn)
-                enc_alu_rr(0x39, REG_RAX, REG_RDX)
-                let j_hi = enc_jcc_rel32(7)
-                ra_push_cold_trap(j_hi, 15, inst.aux)
-                enc_load32_u(REG_RCX, REG_RAX, -4)
+                enc_alu_rr(0x29, REG_RCX, REG_RDX)         // rcx = last - first
+                enc_alu_rr(0x39, REG_RAX, REG_RCX)         // cmp (fnptr - first), (last - first)
+                let j_rng = enc_jcc_rel32(7)               // ja .cold_cfi_range (also catches null!)
+                ra_push_cold_trap(j_rng, -15, inst.aux)
+                enc_load32_u_sib(REG_RCX, REG_RAX, REG_RDX, 1, -4)
                 enc_alu32_ri(7, REG_RCX, inst.imm)
                 let j_sig = enc_jcc_rel32(5)
                 ra_push_cold_trap(j_sig, 15, inst.aux)
@@ -3524,6 +3524,29 @@ fn codegen_fn(fi: i64) {
             if g_rt_fn_race_check >= 0 {
                 let jp = enc_jmp_rel32()
                 ra_push_mc_cold(jp, -1, -1, g_code.len, 7, inst.a, -1, inst.imm, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.SpatialCheck {
+            // 4-insn register-only fast path (0 memory loads, 0 R11 usage):
+            //   rax = ptr - v_base; cmp rax, v_limit; jae .cold_slow (limit==0 always misses!)
+            if (inst.aux < 0 && g_rt_fn_check_access >= 0) || (inst.aux >= 0 && g_rt_fn_check_prov >= 0) {
+                load_gpr_into(inst.a, REG_RAX)
+                let br = load_gpr(inst.b, REG_RCX)
+                enc_alu_rr(0x29, REG_RAX, br)          // sub rax, v_base
+                let lr = load_gpr(inst.sret, REG_RDX)
+                enc_alu_rr(0x39, REG_RAX, lr)          // cmp (ptr - v_base), v_limit
+                let j_miss = enc_jcc_rel32(3)          // jae .cold_slow
+                var smck: i64 = 0
+                var sva: i64 = inst.a
+                var svb: i64 = -1
+                if inst.aux >= 0 {
+                    smck = 1
+                    sva = inst.aux
+                    svb = inst.a
+                }
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line)
             }
             i += 1
             continue
@@ -3763,7 +3786,28 @@ fn codegen_fn(fi: i64) {
         }
         if stub_off < 0 {
             stub_off = g_code.len
-            if is_win {
+            if kind == -15 {
+                // 2-branch CfiCheck range miss: rax = fnptr - first, rdx = first -> report trap 2 if null else 15
+                enc_alu_rr(0x01, REG_RAX, REG_RDX)
+                if is_win {
+                    enc_alu_ri(4, REG_RSP, -16)
+                    enc_alu_ri(5, REG_RSP, 32)
+                    enc_mov_ri64(REG_RCX, 15)
+                    enc_alu_rr(0x85, REG_RAX, REG_RAX)
+                    let j_nz = enc_jcc_rel32(5)
+                    enc_mov_ri64(REG_RCX, 2)
+                    buf_patch32(&g_code, j_nz, g_code.len - (j_nz + 4))
+                    enc_mov_ri64(REG_RDX, line)
+                } else {
+                    enc_mov_ri64(REG_RDI, 15)
+                    enc_alu_rr(0x85, REG_RAX, REG_RAX)
+                    let j_nz = enc_jcc_rel32(5)
+                    enc_mov_ri64(REG_RDI, 2)
+                    buf_patch32(&g_code, j_nz, g_code.len - (j_nz + 4))
+                    enc_mov_ri64(REG_RSI, line)
+                    enc_mov_ri64(REG_RAX, 0)
+                }
+            } else if is_win {
                 enc_alu_ri(4, REG_RSP, -16)
                 enc_alu_ri(5, REG_RSP, 32)
                 enc_mov_ri64(REG_RCX, kind)
@@ -3806,6 +3850,7 @@ fn codegen_fn(fi: i64) {
         let mck = g_mc_cold_prov[mi]
         if mck == 0 && abi_matches_target && g_x64_bibop_mc_off >= 0 {
             // Tiny custom-ABI stub -> shared BiBOP MemCheck trampoline (clobbers only RAX/RCX/RDX/R11!)
+            if g_x64_r11_allocated { enc_push(REG_R11); enc_push(REG_R11) }
             load_gpr_into(g_mc_cold_va[mi], REG_RAX)
             enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
             enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
@@ -3813,6 +3858,7 @@ fn codegen_fn(fi: i64) {
             if !fn_uses_fp && g_x64_bibop_mc_gpr_off >= 0 { mc_tgt = g_x64_bibop_mc_gpr_off }
             let pc = enc_call_rel32()
             buf_patch32(&g_code, pc, mc_tgt - (pc + 4))
+            if g_x64_r11_allocated { enc_pop(REG_R11); enc_pop(REG_R11) }
             let jb = enc_jmp_rel32()
             buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
             mi += 1
@@ -3820,11 +3866,12 @@ fn codegen_fn(fi: i64) {
         }
         if (mck == 1 || mck == 8) && abi_matches_target && g_x64_bibop_pc_off >= 0 {
             // Tiny custom-ABI stub -> shared BiBOP ProvCheck trampoline (clobbers only RAX/RCX/RDX/R11!)
-            load_gpr_into(g_mc_cold_va[mi], REG_R11)
-            if g_mc_cold_vb[mi] == g_mc_cold_va[mi] {
-                enc_mov_rr(REG_RAX, REG_R11)
+            if g_x64_r11_allocated { enc_push(REG_R11); enc_push(REG_R11) }
+            load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            if g_mc_cold_va[mi] == g_mc_cold_vb[mi] {
+                enc_mov_rr(REG_R11, REG_RAX)
             } else {
-                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+                load_gpr_into(g_mc_cold_va[mi], REG_R11)
             }
             enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
             enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
@@ -3837,6 +3884,26 @@ fn codegen_fn(fi: i64) {
             }
             let pc = enc_call_rel32()
             buf_patch32(&g_code, pc, pc_tgt - (pc + 4))
+            if g_x64_r11_allocated { enc_pop(REG_R11); enc_pop(REG_R11) }
+            let jb = enc_jmp_rel32()
+            buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
+            mi += 1
+            continue
+        }
+        if mck == 2 && abi_matches_target && g_x64_mcr_off >= 0 {
+            // Shared MemCheckRange trampoline: R11=ptr, RAX=len, RCX=flags, RDX=line (~24B vs ~320B!)
+            if g_mc_cold_vb[mi] >= 0 {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            } else {
+                enc_mov_ri64(REG_RAX, g_mc_cold_sz[mi] >> 4)
+            }
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi] & 15)
+            enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
+            var mcr_tgt = g_x64_mcr_off
+            if !fn_uses_fp && g_x64_mcr_gpr_off >= 0 { mcr_tgt = g_x64_mcr_gpr_off }
+            let pc = enc_call_rel32()
+            buf_patch32(&g_code, pc, mcr_tgt - (pc + 4))
             let jb = enc_jmp_rel32()
             buf_patch32(&g_code, jb, g_mc_cold_res[mi] - (jb + 4))
             mi += 1
@@ -3876,9 +3943,9 @@ fn codegen_fn(fi: i64) {
         if fn_uses_fp { x64_emit_save_caller_vecs(is_win, vec_off) }
 
         if mck == 1 || mck == 8 {
-            // Load va -> R11 and vb -> RAX BEFORE touching arg regs (neither R11 nor RAX is RA-allocated!)
-            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            // Load vb -> RAX FIRST then va -> R11 (safe even when R11 is RA-allocated!)
             load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            load_gpr_into(g_mc_cold_va[mi], REG_R11)
             if is_win {
                 enc_mov_rr(REG_RCX, REG_R11)
                 enc_mov_rr(REG_RDX, REG_RAX)
@@ -3990,12 +4057,68 @@ fn codegen_fn(fi: i64) {
     g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
 }
 
+var g_x64_r11_allocated: bool = false
 var g_x64_bibop_mc_off: i64 = -1
 var g_x64_bibop_mc_gpr_off: i64 = -1
 var g_x64_bibop_pc_off: i64 = -1
 var g_x64_bibop_pc_gpr_off: i64 = -1
 var g_x64_bibop_pch_off: i64 = -1
 var g_x64_bibop_pch_gpr_off: i64 = -1
+var g_x64_mcr_off: i64 = -1
+var g_x64_mcr_gpr_off: i64 = -1
+
+// Shared custom-ABI MemCheckRange cold trampoline:
+//   Entry: R11=ptr, RAX=len, RCX=flags, RDX=line; RSP % 16 == 8.
+fn x64_emit_check_range_trampoline(is_win: bool, save_vecs: bool) -> i64 {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let entry_off = g_code.len
+    if is_win {
+        enc_push(REG_R8); enc_push(REG_R9); enc_push(REG_R10) // 24B -> RSP % 16 == 0
+        var sp_adj: i64 = 32
+        if save_vecs {
+            sp_adj = 128
+            if cpu_has(CPU_FEAT_AVX) { sp_adj = 544 }
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(true, 32) }
+        enc_mov_rr(REG_R8, REG_RCX)
+        enc_mov_rr(REG_R9, REG_RDX)
+        enc_mov_rr(REG_RDX, REG_RAX)
+        enc_mov_rr(REG_RCX, REG_R11)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_range)
+        if save_vecs { x64_emit_restore_caller_vecs(true, 32) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_R10); enc_pop(REG_R9); enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_R8); enc_push(REG_R9); enc_push(REG_R10)
+        enc_push(REG_RSI); enc_push(REG_RDI)                  // 40B -> RSP % 16 == 0
+        var sp_adj: i64 = 0
+        if save_vecs {
+            sp_adj = 256
+            if cpu_has(CPU_FEAT_AVX) { sp_adj = 512 }
+            enc_alu_ri(5, REG_RSP, sp_adj)
+            x64_emit_save_caller_vecs(false, 0)
+        }
+        enc_mov_rr(REG_RDI, REG_R11)
+        enc_mov_rr(REG_RSI, REG_RAX)
+        enc_mov_rr(REG_R10, REG_RDX)
+        enc_mov_rr(REG_RDX, REG_RCX)
+        enc_mov_rr(REG_RCX, REG_R10)
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_range)
+        if save_vecs {
+            x64_emit_restore_caller_vecs(false, 0)
+            enc_alu_ri(0, REG_RSP, sp_adj)
+        }
+        enc_pop(REG_RDI); enc_pop(REG_RSI)
+        enc_pop(REG_R10); enc_pop(REG_R9); enc_pop(REG_R8)
+        enc_ret()
+    }
+    return entry_off
+}
 
 fn x64_add_global_reloc(patch_off: i64, gi: i64) {
     if g_globals[gi].has_init != 0 {
@@ -4866,6 +4989,8 @@ fn codegen_program_x64() {
     g_x64_bibop_pc_gpr_off = -1
     g_x64_bibop_pch_off = -1
     g_x64_bibop_pch_gpr_off = -1
+    g_x64_mcr_off = -1
+    g_x64_mcr_gpr_off = -1
     if g_emit_shared == 0 && g_main_fn_idx < 0 {
         die_msg("no main() function defined")
     }
@@ -4959,6 +5084,10 @@ fn codegen_program_x64() {
         if g_rt_fn_check_prov >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 && g_rt_gl_stk_active >= 0 {
             g_x64_bibop_pc_off = x64_emit_bibop_prov_trampoline(tgt_win, true, &g_x64_bibop_pch_off)
             g_x64_bibop_pc_gpr_off = x64_emit_bibop_prov_trampoline(tgt_win, false, &g_x64_bibop_pch_gpr_off)
+        }
+        if g_rt_fn_check_range >= 0 {
+            g_x64_mcr_off = x64_emit_check_range_trampoline(tgt_win, true)
+            g_x64_mcr_gpr_off = x64_emit_check_range_trampoline(tgt_win, false)
         }
     }
 

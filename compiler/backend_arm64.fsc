@@ -775,7 +775,7 @@ fn a64_codegen_fn(fi: i64) {
     while (g_code.len & 15) != 0 {
         a64_nop()
     }
-    if g_mem_mode >= 2 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
+    if (g_san_flags & SAN_CFI) != 0 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
         a64_nop(); a64_nop(); a64_nop()
         a64_emit(cfi_sig_hash_fn(fi))
     }
@@ -832,6 +832,7 @@ fn a64_codegen_fn(fi: i64) {
                 if sop == IROp.BoundsTrap || sop == IROp.NullTrap || sop == IROp.MemCheck || sop == IROp.ProvCheck ||
                    (sop >= IROp.AddOvfTrap && sop <= IROp.ShlOvfTrap) ||
                    (sop >= IROp.MemCheckRange && sop <= IROp.RaceCheck) ||
+                   sop == IROp.SpatialCheck ||
                    sop == IROp.SlotLoad || sop == IROp.SlotStore || sop == IROp.LeaLocal {
                     fl_ok = false; break
                 }
@@ -2324,7 +2325,7 @@ fn a64_codegen_fn(fi: i64) {
                 let pc_line = inst.aux & 536870911
                 let is_stk = ((inst.aux >> 29) & 1) != 0
                 var pc_mck: i64 = 1
-                if g_mem_mode == 2 && !is_stk && (((inst.aux >> 31) & 1) != 0 || (inst.proof & PRF_PB_HINT) != 0) { pc_mck = 8 }
+                if (g_san_flags & SAN_PROVENANCE) == 0 && !is_stk && (((inst.aux >> 31) & 1) != 0 || (inst.proof & PRF_PB_HINT) != 0) { pc_mck = 8 }
                 a64_load_gpr_into(inst.a, A64_X0)      // bp
                 a64_lsr_imm(A64_X1, A64_X0, 12)
                 a64_mov_ri64(A64_X2, 69905)
@@ -2435,19 +2436,18 @@ fn a64_codegen_fn(fi: i64) {
         }
         if op == IROp.CfiCheck {
             if g_emit_shared == 0 && g_cfi_first_fn >= 0 && g_cfi_last_fn >= 0 {
+                // 2-branch CFI check: unsigned range `(fnptr - first) <= (last - first)` + magic word
+                // (cold stub kind -15 tests cbz x0 to report trap 2 on null vs trap 15 on CFI)
                 a64_load_gpr_into(inst.a, A64_X0)
-                let j_null = a64_cbz_patch(A64_X0)
-                ra_push_cold_trap(j_null, 2, inst.aux)
                 let p_lo = a64_adrp_add(A64_X1)
                 add_reloc_fmt(RelocKind.FnAddr, RelocFmt.Arm64AdrpAdd, p_lo, g_cfi_first_fn)
-                a64_cmp_rr(A64_X0, A64_X1)
-                let j_lo = a64_b_cond_patch(A64_CC_CC)
-                ra_push_cold_trap(j_lo, 15, inst.aux)
-                let p_hi = a64_adrp_add(A64_X1)
+                let p_hi = a64_adrp_add(A64_X2)
                 add_reloc_fmt(RelocKind.FnAddr, RelocFmt.Arm64AdrpAdd, p_hi, g_cfi_last_fn)
-                a64_cmp_rr(A64_X0, A64_X1)
-                let j_hi = a64_b_cond_patch(A64_CC_HI)
-                ra_push_cold_trap(j_hi, 15, inst.aux)
+                a64_sub_rr(A64_X3, A64_X0, A64_X1)     // x3 = fnptr - first (x0 preserved!)
+                a64_sub_rr(A64_X2, A64_X2, A64_X1)     // x2 = last - first
+                a64_cmp_rr(A64_X3, A64_X2)
+                let j_rng = a64_b_cond_patch(A64_CC_HI)
+                ra_push_cold_trap(j_rng, -15, inst.aux)
                 a64_sub_imm(A64_X1, A64_X0, 4)
                 a64_ldr32(A64_X1, A64_X1, 0)
                 a64_mov_ri64(A64_X2, inst.imm & 0xFFFFFFFF)
@@ -2528,6 +2528,28 @@ fn a64_codegen_fn(fi: i64) {
             if g_rt_fn_race_check >= 0 {
                 let jp = a64_b_patch()
                 ra_push_mc_cold(jp, -1, -1, g_code.len, 7, inst.a, -1, inst.imm, inst.aux)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.SpatialCheck {
+            // 3-insn register-only fast path on ARM64 (sub; cmp; b.hs .cold_slow)
+            if (inst.aux < 0 && g_rt_fn_check_access >= 0) || (inst.aux >= 0 && g_rt_fn_check_prov >= 0) {
+                let pr = a64_load_gpr(inst.a, A64_X0)
+                let br = a64_load_gpr(inst.b, A64_X1)
+                let lr = a64_load_gpr(inst.sret, A64_X2)
+                a64_sub_rr(A64_X0, pr, br)
+                a64_cmp_rr(A64_X0, lr)
+                let j_miss = a64_b_cond_patch(A64_CC_CS) // b.hs (unsigned >=; limit==0 always misses!)
+                var smck: i64 = 0
+                var sva: i64 = inst.a
+                var svb: i64 = -1
+                if inst.aux >= 0 {
+                    smck = 1
+                    sva = inst.aux
+                    svb = inst.a
+                }
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line)
             }
             i += 1
             continue
@@ -2814,8 +2836,18 @@ fn a64_codegen_fn(fi: i64) {
         }
         if stub_off < 0 {
             stub_off = g_code.len
-            a64_mov_ri64(A64_X0, kind)
-            a64_mov_ri64(A64_X1, line)
+            if kind == -15 {
+                // 2-branch CfiCheck range miss: x0 = original fnptr -> trap 2 if null else 15
+                a64_mov_ri64(A64_X2, 15)
+                let j_nz = a64_cbnz_patch(A64_X0)
+                a64_mov_ri64(A64_X2, 2)
+                a64_patch_branch(j_nz, g_code.len)
+                a64_mov_rr(A64_X0, A64_X2)
+                a64_mov_ri64(A64_X1, line)
+            } else {
+                a64_mov_ri64(A64_X0, kind)
+                a64_mov_ri64(A64_X1, line)
+            }
             if g_rt_fn_trap >= 0 {
                 let pt = a64_bl_patch()
                 add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pt, g_rt_fn_trap)
@@ -2875,6 +2907,24 @@ fn a64_codegen_fn(fi: i64) {
             }
             let pc = a64_bl_patch()
             a64_patch_branch(pc, pc_tgt)
+            let jb = a64_b_patch()
+            a64_patch_branch(jb, g_mc_cold_res[mi])
+            mi += 1
+            continue
+        }
+        if mck == 2 && g_a64_mcr_off >= 0 {
+            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            if g_mc_cold_vb[mi] >= 0 {
+                a64_load_gpr_into(g_mc_cold_vb[mi], A64_X1)
+            } else {
+                a64_mov_ri64(A64_X1, g_mc_cold_sz[mi] >> 4)
+            }
+            a64_mov_ri64(A64_X2, g_mc_cold_sz[mi] & 15)
+            a64_mov_ri64(A64_X3, g_mc_cold_line[mi])
+            var mcr_tgt = g_a64_mcr_off
+            if !fn_uses_fp && g_a64_mcr_gpr_off >= 0 { mcr_tgt = g_a64_mcr_gpr_off }
+            let pc = a64_bl_patch()
+            a64_patch_branch(pc, mcr_tgt)
             let jb = a64_b_patch()
             a64_patch_branch(jb, g_mc_cold_res[mi])
             mi += 1
@@ -2978,6 +3028,37 @@ var g_a64_bibop_pc_off: i64 = -1
 var g_a64_bibop_pc_gpr_off: i64 = -1
 var g_a64_bibop_pch_off: i64 = -1
 var g_a64_bibop_pch_gpr_off: i64 = -1
+var g_a64_mcr_off: i64 = -1
+var g_a64_mcr_gpr_off: i64 = -1
+
+// Shared custom-ABI MemCheckRange cold trampoline (strict ARMv8.0-A, zero LSE, zero x18):
+//   Entry: X0=ptr, X1=len, X2=flags, X3=line; preserves X5..X15, X8, LR (+ v0..v31 when save_vecs).
+fn a64_emit_check_range_trampoline(save_vecs: bool) -> i64 {
+    while (g_code.len & 15) != 0 { a64_nop() }
+    let entry_off = g_code.len
+    var sp_cold: i64 = 96
+    if save_vecs { sp_cold = 608 }
+    a64_sub_imm(A64_SP, A64_SP, sp_cold)
+    a64_stp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_stp64(A64_X7, 9, A64_SP, 16)
+    a64_stp64(10, 11, A64_SP, 32)
+    a64_stp64(12, 13, A64_SP, 48)
+    a64_stp64(14, 15, A64_SP, 64)
+    a64_stp64(A64_X8, A64_LR, A64_SP, 80)
+    if save_vecs { a64_emit_save_all_neon(96) }
+    let pc = a64_bl_patch()
+    add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_check_range)
+    if save_vecs { a64_emit_restore_all_neon(96) }
+    a64_ldp64(A64_X8, A64_LR, A64_SP, 80)
+    a64_ldp64(14, 15, A64_SP, 64)
+    a64_ldp64(12, 13, A64_SP, 48)
+    a64_ldp64(10, 11, A64_SP, 32)
+    a64_ldp64(A64_X7, 9, A64_SP, 16)
+    a64_ldp64(A64_X5, A64_X6, A64_SP, 0)
+    a64_add_imm(A64_SP, A64_SP, sp_cold)
+    a64_ret()
+    return entry_off
+}
 
 fn a64_add_global_reloc(patch_off: i64, gi: i64) {
     if g_globals[gi].has_init != 0 {
@@ -3729,6 +3810,8 @@ fn codegen_program_arm64() {
     g_a64_bibop_pc_gpr_off = -1
     g_a64_bibop_pch_off = -1
     g_a64_bibop_pch_gpr_off = -1
+    g_a64_mcr_off = -1
+    g_a64_mcr_gpr_off = -1
     if g_emit_shared == 0 && (g_main_fn_idx < 0 || g_funcs[g_main_fn_idx].defined == 0) {
         die_msg("missing 'fn main()' entry point")
     }
@@ -3778,6 +3861,10 @@ fn codegen_program_arm64() {
         if g_rt_fn_check_prov >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 && g_rt_gl_stk_active >= 0 {
             g_a64_bibop_pc_off = a64_emit_bibop_prov_trampoline(true, &g_a64_bibop_pch_off)
             g_a64_bibop_pc_gpr_off = a64_emit_bibop_prov_trampoline(false, &g_a64_bibop_pch_gpr_off)
+        }
+        if g_rt_fn_check_range >= 0 {
+            g_a64_mcr_off = a64_emit_check_range_trampoline(true)
+            g_a64_mcr_gpr_off = a64_emit_check_range_trampoline(false)
         }
     }
 
