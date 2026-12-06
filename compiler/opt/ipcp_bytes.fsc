@@ -1,0 +1,1177 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Whole-Program Interprocedural Constant Propagation (W3.4 IPCP) ---
+// Propagates compile-time integer/bool constant arguments into non-escaping internal callees
+// (e.g. `@inline(never) fn run_ecs_sim(65536, 40000, 400)` -> enables magic-mul div lowering).
+fn opt_ipcp_norm_const(tid: i64, c: i64) -> i64 {
+    if tid == TID_BOOL {
+        if c != 0 { return 1 }
+        return 0
+    }
+    if tid == TID_I8  { return (c << 56) >> 56 }
+    if tid == TID_U8  { return c & 0xFF }
+    if tid == TID_I16 { return (c << 48) >> 48 }
+    if tid == TID_U16 { return c & 0xFFFF }
+    if tid == TID_I32 { return (c << 32) >> 32 }
+    if tid == TID_U32 { return c & 0xFFFFFFFF }
+    return c
+}
+
+fn opt_ipcp_program() {
+    if g_emit_shared != 0 || g_opt_level < 2 || g_opt_size != 0 { return }
+    if g_func_cnt <= 0 { return }
+    opt_ensure_inl_cap(g_func_cnt + 8)
+
+    // 1. Identify non-escaping internal candidate callees via direct IR LeaFn scan + metadata flags
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        var esc: i64 = 0
+        if f.defined == 0 || f.is_live == 0 || f.is_runtime_fn != 0 || f.is_exported != 0 ||
+           f.addr_taken != 0 || fi == g_main_fn_idx ||
+           f.param_cnt <= 0 || f.param_cnt > 16 || f.ir_count <= 0 || f.ir_count > 4000 {
+            esc = 1
+        }
+        g_opt_fn_esc[fi] = esc
+        fi += 1
+    }
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 {
+            let st = g_funcs[fi].ir_start
+            let cn = g_funcs[fi].ir_count
+            var k: i64 = 0
+            while k < cn {
+                if g_ir[st + k].op == IROp.LeaFn {
+                    let tfi = g_ir[st + k].imm
+                    if tfi >= 0 && tfi < g_func_cnt { g_opt_fn_esc[tfi] = 1 }
+                }
+                k += 1
+            }
+        }
+        fi += 1
+    }
+
+    // 2. Up to 2 rounds of 3-state lattice IPCP (TOP=0, CONST=1, OVERDEFINED=2)
+    var round: i64 = 0
+    while round < 2 {
+        var total_st = g_func_cnt * 16
+        var z: i64 = 0
+        while z < total_st {
+            g_opt_ipcp_st[z] = 0
+            g_opt_ipcp_val[z] = 0
+            z += 1
+        }
+
+        // Scan all call sites across ALL defined functions
+        var cfi: i64 = 0
+        while cfi < g_func_cnt {
+            if g_funcs[cfi].defined == 0 || g_funcs[cfi].is_live == 0 { cfi += 1; continue }
+            let start  = g_funcs[cfi].ir_start
+            let cnt    = g_funcs[cfi].ir_count
+            let sstart = g_funcs[cfi].slot_start
+            let scnt   = g_funcs[cfi].slot_count
+            if cnt <= 0 { cfi += 1; continue }
+            var has_cand_call: bool = false
+            var ck: i64 = 0
+            while ck < cnt {
+                let ci = &g_ir[start + ck]
+                if ci.op == IROp.Call && ci.imm >= 0 && ci.imm < g_func_cnt && g_opt_fn_esc[ci.imm] == 0 {
+                    has_cand_call = true; break
+                }
+                ck += 1
+            }
+            if !has_cand_call { cfi += 1; continue }
+            count_defs_and_uses(cfi)
+
+            // Record caller's own immutable param home_vregs for self-recursive pass-through detection
+            var self_hv: [16]i64
+            var sp: i64 = 0
+            while sp < 16 { self_hv[sp] = -1; sp += 1 }
+            var si: i64 = 0
+            while si < scnt {
+                let sl = &g_all_slots[sstart + si]
+                if sl.is_param != 0 && sl.param_idx >= 0 && sl.param_idx < 16 && sl.home_vreg >= 0 {
+                    if g_opt_def_cnt[sl.home_vreg] == 1 && g_opt_def_idx[sl.home_vreg] == -1 {
+                        self_hv[sl.param_idx] = sl.home_vreg
+                    }
+                }
+                si += 1
+            }
+
+            var parg_v: [16]i64
+            var pi: i64 = 0
+            while pi < 16 { parg_v[pi] = -1; pi += 1 }
+            var parg_overflow: bool = false
+            var k: i64 = 0
+            while k < cnt {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Nop { k += 1; continue }
+                if op == IROp.Arg {
+                    if inst.imm >= 0 && inst.imm < 16 {
+                        parg_v[inst.imm] = inst.a
+                    } else {
+                        parg_overflow = true
+                    }
+                    k += 1; continue
+                }
+                if op == IROp.Call {
+                    let callee = inst.imm
+                    if callee >= 0 && callee < g_func_cnt && g_opt_fn_esc[callee] == 0 {
+                        let pcnt = g_funcs[callee].param_cnt
+                        let base = callee * 16
+                        if parg_overflow || inst.aux != pcnt {
+                            var p: i64 = 0
+                            while p < pcnt { g_opt_ipcp_st[base + p] = 2; p += 1 }
+                        } else {
+                            var p: i64 = 0
+                            while p < pcnt {
+                                if g_opt_ipcp_st[base + p] != 2 {
+                                    let av = parg_v[p]
+                                    if av < 0 {
+                                        g_opt_ipcp_st[base + p] = 2
+                                    } else if callee == cfi && av == self_hv[p] {
+                                        // Self-recursive identity pass-through `f(..., p_k, ...)`
+                                    } else if g_opt_def_cnt[av] == 1 && g_opt_is_const[av] != 0 {
+                                        let cv = g_opt_cval[av]
+                                        if g_opt_ipcp_st[base + p] == 0 {
+                                            g_opt_ipcp_st[base + p] = 1
+                                            g_opt_ipcp_val[base + p] = cv
+                                        } else if g_opt_ipcp_val[base + p] != cv {
+                                            g_opt_ipcp_st[base + p] = 2
+                                        }
+                                    } else {
+                                        g_opt_ipcp_st[base + p] = 2
+                                    }
+                                }
+                                p += 1
+                            }
+                        }
+                    }
+                    pi = 0
+                    while pi < 16 { parg_v[pi] = -1; pi += 1 }
+                    parg_overflow = false
+                } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                          op == IROp.Asm || op == IROp.Label || op == IROp.Jmp ||
+                          op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Switch {
+                    pi = 0
+                    while pi < 16 { parg_v[pi] = -1; pi += 1 }
+                    parg_overflow = false
+                }
+                k += 1
+            }
+            cfi += 1
+        }
+
+        // Apply propagated integer/bool constants to eligible immutable parameter home_vregs
+        var any_prop: bool = false
+        fi = 0
+        while fi < g_func_cnt {
+            if g_opt_fn_esc[fi] != 0 { fi += 1; continue }
+            let pcnt = g_funcs[fi].param_cnt
+            let base = fi * 16
+            var has_c: bool = false
+            var p: i64 = 0
+            while p < pcnt {
+                if g_opt_ipcp_st[base + p] == 1 { has_c = true; break }
+                p += 1
+            }
+            if !has_c { fi += 1; continue }
+
+            count_defs_and_uses(fi)
+            let start  = g_funcs[fi].ir_start
+            let cnt    = g_funcs[fi].ir_count
+            var vc     = g_funcs[fi].vreg_count
+            let sstart = g_funcs[fi].slot_start
+            let scnt   = g_funcs[fi].slot_count
+
+            var prop_hv:  [16]i64
+            var prop_cv:  [16]i64
+            var prop_val: [16]i64
+            var prop_tid: [16]i64
+            var nprop: i64 = 0
+
+            var si: i64 = 0
+            while si < scnt {
+                let sl = &g_all_slots[sstart + si]
+                if sl.is_param != 0 && sl.param_idx >= 0 && sl.param_idx < pcnt &&
+                   sl.addr_taken == 0 && sl.home_vreg >= 0 && sl.home_vreg < vc &&
+                   g_opt_ipcp_st[base + sl.param_idx] == 1 {
+                    let tid = sl.type_id
+                    if (type_is_int(tid) || tid == TID_BOOL) &&
+                       g_opt_def_cnt[sl.home_vreg] == 1 && g_opt_def_idx[sl.home_vreg] == -1 &&
+                       g_opt_use_cnt[sl.home_vreg] > 0 {
+                        let nv = vc; vc += 1
+                        prop_hv[nprop]  = sl.home_vreg
+                        prop_cv[nprop]  = nv
+                        prop_val[nprop] = opt_ipcp_norm_const(tid, g_opt_ipcp_val[base + sl.param_idx])
+                        prop_tid[nprop] = tid
+                        nprop += 1
+                    }
+                }
+                si += 1
+            }
+
+            if nprop > 0 {
+                opt_ensure_vreg_cap(vc + 8)
+                // Build O(1) vreg remap for propagated param home_vregs
+                var rv: i64 = 0
+                while rv < vc { g_opt_copy_of[rv] = -1; rv += 1 }
+                var pi2: i64 = 0
+                while pi2 < nprop {
+                    g_opt_copy_of[prop_hv[pi2]] = prop_cv[pi2]
+                    pi2 += 1
+                }
+                let new_start = g_ir_cnt
+                pi2 = 0
+                while pi2 < nprop {
+                    ir_emit(IROp.ConstI, prop_cv[pi2], -1, -1, prop_val[pi2], prop_tid[pi2])
+                    pi2 += 1
+                }
+                var k: i64 = 0
+                while k < cnt {
+                    var src_i = g_ir[start + k]
+                    if src_i.op == IROp.Nop { k += 1; continue }
+                    var na = src_i.a
+                    var nb = src_i.b
+                    var ns = src_i.sret
+                    var nx = src_i.aux
+                    if na >= 0 && g_opt_copy_of[na] >= 0 { na = g_opt_copy_of[na] }
+                    if nb >= 0 && g_opt_copy_of[nb] >= 0 { nb = g_opt_copy_of[nb] }
+                    if ns >= 0 && g_opt_copy_of[ns] >= 0 { ns = g_opt_copy_of[ns] }
+                    if inst_uses_aux_vreg(&src_i) && nx >= 0 && g_opt_copy_of[nx] >= 0 { nx = g_opt_copy_of[nx] }
+                    let ni = ir_emit(src_i.op, src_i.dst, na, nb, src_i.imm, src_i.tid)
+                    g_ir[ni].aux  = nx
+                    g_ir[ni].sret = ns
+                    g_ir[ni].line = src_i.line
+                    g_ir[ni].proof = src_i.proof
+                    k += 1
+                }
+                g_funcs[fi].ir_start = new_start
+                g_funcs[fi].ir_count = g_ir_cnt - new_start
+                g_funcs[fi].vreg_count = vc
+                if fi < g_opt_inl_cap { g_p15_dirty[fi] = 1 }
+                ir_reclaim_old()
+
+                var it: i64 = 0
+                while it < 3 {
+                    let c1 = opt_const_fold_fn(fi)
+                    let c2 = opt_cse_fn(fi) + opt_load_fwd_fn(fi)
+                    let c3 = opt_copy_dce_fn(fi)
+                    if c1 + c2 + c3 == 0 { break }
+                    it += 1
+                }
+                any_prop = true
+            }
+            fi += 1
+        }
+        if !any_prop { break }
+        round += 1
+    }
+}
+
+// --- Guarded Little-Endian 4-Byte Combine (Load / Store / Load-XOR-Store) ---
+// Combines 4 consecutive little-endian TID_U8 accesses at off..off+3 from the exact same
+// (base, idx, scale) into a single 32-bit TID_U32 access, preserving exact MemCheck/ProvCheck/
+// RaceCheck/NullTrap/BoundsTrap soundness and NEVER reordering across aliasing stores/calls/traps.
+
+@inline(never)
+fn opt_le_not_redef(start: i64, from_k: i64, to_k: i64, v: i64) -> bool {
+    if v < 0 { return true }
+    if g_opt_def_cnt[v] <= 1 { return true }
+    var j = from_k + 1
+    while j < to_k {
+        let inst = &g_ir[start + j]
+        if inst_has_vreg_dst(inst.op) && inst.dst == v { return false }
+        j += 1
+    }
+    return true
+}
+
+@inline(never)
+fn opt_le_find_bb_def(start: i64, bb_s: i64, at_k: i64, v: i64) -> i64 {
+    if v < 0 { return -1 }
+    if g_opt_def_cnt[v] == 1 {
+        let dj = g_opt_def_idx[v]
+        if dj >= 0 && dj < at_k { return dj }
+        return -1
+    }
+    var j = at_k - 1
+    while j >= bb_s {
+        let inst = &g_ir[start + j]
+        if inst_has_vreg_dst(inst.op) && inst.dst == v { return j }
+        j -= 1
+    }
+    return -1
+}
+
+// Decompose Load/Store/LoadIdx/StoreIdx/MemCheck/ProvCheck/RaceCheck at inst_k into
+// canonical (base, idx, scale, off) valid at inst_k within BB starting at bb_s.
+@inline(never)
+fn opt_le_decomp_addr(start: i64, bb_s: i64, inst_k: i64,
+                      out_base: *i64, out_idx: *i64, out_scale: *i64, out_off: *i64) -> bool {
+    let inst = &g_ir[start + inst_k]
+    let op = inst.op
+    var base: i64 = -1
+    var idx: i64 = -1
+    var scale: i64 = 1
+    var off: i64 = 0
+    if op == IROp.LoadIdx || op == IROp.StoreIdx {
+        base = inst.a
+        idx = inst.b
+        scale = inst.aux
+        off = inst.imm
+        if base < 0 || idx < 0 || scale < 1 { return false }
+        if scale == 1 {
+            // Unwrap constant offset on idx (e.g. `off2 = off + 60; LoadIdx(buf, off2, 1)`)
+            var ilim = inst_k
+            var ip: i64 = 0
+            while ip < 2 {
+                let dj = opt_le_find_bb_def(start, bb_s, ilim, idx)
+                if dj < 0 { break }
+                let d = &g_ir[start + dj]
+                if d.op == IROp.Add && d.a >= 0 && d.b >= 0 {
+                    if g_opt_def_cnt[d.b] == 1 && g_opt_is_const[d.b] != 0 && opt_le_not_redef(start, dj, inst_k, d.a) {
+                        off += g_opt_cval[d.b]; idx = d.a; ilim = dj; ip += 1; continue
+                    }
+                    if g_opt_def_cnt[d.a] == 1 && g_opt_is_const[d.a] != 0 && opt_le_not_redef(start, dj, inst_k, d.b) {
+                        off += g_opt_cval[d.a]; idx = d.b; ilim = dj; ip += 1; continue
+                    }
+                }
+                break
+            }
+        }
+        // Unwrap constant offset on base
+        var blim = inst_k
+        var bp: i64 = 0
+        while bp < 2 {
+            let dj = opt_le_find_bb_def(start, bb_s, blim, base)
+            if dj < 0 { break }
+            let d = &g_ir[start + dj]
+            if d.op == IROp.Add && d.a >= 0 && d.b >= 0 {
+                if g_opt_def_cnt[d.b] == 1 && g_opt_is_const[d.b] != 0 && opt_le_not_redef(start, dj, inst_k, d.a) {
+                    off += g_opt_cval[d.b]; base = d.a; blim = dj; bp += 1; continue
+                }
+                if g_opt_def_cnt[d.a] == 1 && g_opt_is_const[d.a] != 0 && opt_le_not_redef(start, dj, inst_k, d.b) {
+                    off += g_opt_cval[d.a]; base = d.b; blim = dj; bp += 1; continue
+                }
+            }
+            break
+        }
+    } else {
+        if op == IROp.Load || op == IROp.Store {
+            base = inst.a; off = inst.imm
+        } else if op == IROp.MemCheck || op == IROp.RaceCheck {
+            base = inst.a; off = 0
+        } else if op == IROp.ProvCheck {
+            base = inst.b; off = 0
+        } else {
+            return false
+        }
+        if base < 0 { return false }
+        var lim = inst_k
+        var peel: i64 = 0
+        while peel < 4 {
+            let dj = opt_le_find_bb_def(start, bb_s, lim, base)
+            if dj < 0 { break }
+            let d = &g_ir[start + dj]
+            if d.op == IROp.Mov && d.a >= 0 && opt_le_not_redef(start, dj, inst_k, d.a) {
+                base = d.a; lim = dj; peel += 1; continue
+            }
+            if d.op == IROp.Add && d.a >= 0 && d.b >= 0 {
+                if g_opt_def_cnt[d.b] == 1 && g_opt_is_const[d.b] != 0 && opt_le_not_redef(start, dj, inst_k, d.a) {
+                    off += g_opt_cval[d.b]; base = d.a; lim = dj; peel += 1; continue
+                }
+                if g_opt_def_cnt[d.a] == 1 && g_opt_is_const[d.a] != 0 && opt_le_not_redef(start, dj, inst_k, d.b) {
+                    off += g_opt_cval[d.a]; base = d.b; lim = dj; peel += 1; continue
+                }
+                if idx < 0 && opt_le_not_redef(start, dj, inst_k, d.a) && opt_le_not_redef(start, dj, inst_k, d.b) {
+                    var x = d.a
+                    var y = d.b
+                    // Peel constant offset on y (`base + (off + k)`) and on x (`(base + k) + off`)
+                    var yj = opt_le_find_bb_def(start, bb_s, dj, y)
+                    var yp: i64 = 0
+                    while yp < 2 && yj >= 0 {
+                        let yd = &g_ir[start + yj]
+                        if yd.op == IROp.Add && yd.a >= 0 && yd.b >= 0 {
+                            if g_opt_def_cnt[yd.b] == 1 && g_opt_is_const[yd.b] != 0 && opt_le_not_redef(start, yj, inst_k, yd.a) {
+                                off += g_opt_cval[yd.b]; y = yd.a; yj = opt_le_find_bb_def(start, bb_s, yj, y); yp += 1; continue
+                            }
+                            if g_opt_def_cnt[yd.a] == 1 && g_opt_is_const[yd.a] != 0 && opt_le_not_redef(start, yj, inst_k, yd.b) {
+                                off += g_opt_cval[yd.a]; y = yd.b; yj = opt_le_find_bb_def(start, bb_s, yj, y); yp += 1; continue
+                            }
+                        }
+                        break
+                    }
+                    var xj = opt_le_find_bb_def(start, bb_s, dj, x)
+                    var xp: i64 = 0
+                    while xp < 2 && xj >= 0 {
+                        let xd = &g_ir[start + xj]
+                        if xd.op == IROp.Add && xd.a >= 0 && xd.b >= 0 {
+                            if g_opt_def_cnt[xd.b] == 1 && g_opt_is_const[xd.b] != 0 && opt_le_not_redef(start, xj, inst_k, xd.a) {
+                                off += g_opt_cval[xd.b]; x = xd.a; xj = opt_le_find_bb_def(start, bb_s, xj, x); xp += 1; continue
+                            }
+                            if g_opt_def_cnt[xd.a] == 1 && g_opt_is_const[xd.a] != 0 && opt_le_not_redef(start, xj, inst_k, xd.b) {
+                                off += g_opt_cval[xd.a]; x = xd.b; xj = opt_le_find_bb_def(start, bb_s, xj, x); xp += 1; continue
+                            }
+                        }
+                        break
+                    }
+                    base = x; idx = y; scale = 1
+                    break
+                }
+            }
+            break
+        }
+    }
+    if scale == 1 && idx >= 0 && base > idx {
+        let tmp = base; base = idx; idx = tmp
+    }
+    *out_base = base
+    *out_idx = idx
+    *out_scale = scale
+    *out_off = off
+    return true
+}
+
+// Recognize little-endian byte extraction `((src >> (8*k)) & 0xFF) as u8` (with optional `& 0xFF` / `>> 0`)
+@inline(never)
+fn opt_le_extract_byte(start: i64, bb_s: i64, at_k: i64, val_v: i64,
+                       out_src: *i64, out_src_tid: *i64, out_bidx: *i64) -> bool {
+    var cur = val_v
+    var lim = at_k
+    var peel: i64 = 0
+    while peel < 2 {
+        let dj = opt_le_find_bb_def(start, bb_s, lim, cur)
+        if dj < bb_s { return false }
+        let d = &g_ir[start + dj]
+        if d.op == IROp.Mov && d.a >= 0 { cur = d.a; lim = dj; peel += 1; continue }
+        if d.op == IROp.Cast && d.a >= 0 && d.tid == TID_U8 &&
+           (d.imm == TID_U32 || d.imm == TID_I32 || d.imm == TID_U64 || d.imm == TID_I64) {
+            var w = d.a
+            var w_tid = d.imm
+            var wlim = dj
+            // Peel optional Mov / `And(_, 0xFF)`
+            var ap: i64 = 0
+            while ap < 2 {
+                let wj = opt_le_find_bb_def(start, bb_s, wlim, w)
+                if wj < bb_s { break }
+                let wd = &g_ir[start + wj]
+                if wd.op == IROp.Mov && wd.a >= 0 { w = wd.a; wlim = wj; ap += 1; continue }
+                if wd.op == IROp.And && wd.a >= 0 && wd.b >= 0 {
+                    if g_opt_def_cnt[wd.b] == 1 && g_opt_is_const[wd.b] != 0 && (g_opt_cval[wd.b] & 255) == 255 {
+                        w = wd.a; wlim = wj; ap += 1; continue
+                    }
+                    if g_opt_def_cnt[wd.a] == 1 && g_opt_is_const[wd.a] != 0 && (g_opt_cval[wd.a] & 255) == 255 {
+                        w = wd.b; wlim = wj; ap += 1; continue
+                    }
+                }
+                break
+            }
+            // Check Shr/Sar by 8, 16, or 24
+            let sj = opt_le_find_bb_def(start, bb_s, wlim, w)
+            if sj >= bb_s {
+                let sd = &g_ir[start + sj]
+                if (sd.op == IROp.Shr || sd.op == IROp.Sar) && sd.a >= 0 && sd.b >= 0 &&
+                   (sd.tid == TID_U32 || sd.tid == TID_I32 || sd.tid == TID_U64 || sd.tid == TID_I64) &&
+                   g_opt_def_cnt[sd.b] == 1 && g_opt_is_const[sd.b] != 0 {
+                    let sh = g_opt_cval[sd.b]
+                    if sh == 8 || sh == 16 || sh == 24 {
+                        if !opt_le_not_redef(start, sj, at_k, sd.a) { return false }
+                        *out_src = sd.a
+                        *out_src_tid = sd.tid
+                        *out_bidx = sh / 8
+                        return true
+                    }
+                }
+            }
+            if !opt_le_not_redef(start, dj, at_k, w) { return false }
+            *out_src = w
+            *out_src_tid = w_tid
+            *out_bidx = 0
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+// Verify span [span_lo .. span_hi] contains NO unsafe ops and NO aliasing stores (or loads if moving stores).
+// Hoisting across a store is ONLY permitted if exact same (base, idx, scale) with strictly disjoint const offset!
+@inline(never)
+fn opt_le_span_safe(start: i64, bb_s: i64, span_lo: i64, span_hi: i64,
+                    base: i64, idx: i64, scale: i64, off0: i64, is_store_move: bool,
+                    skip_a: *i64, skip_b: *i64) -> bool {
+    if !opt_le_not_redef(start, span_lo - 1, span_hi, base) { return false }
+    if idx >= 0 && !opt_le_not_redef(start, span_lo - 1, span_hi, idx) { return false }
+    var j = span_lo
+    while j <= span_hi {
+        var is_skip: bool = false
+        var si: i64 = 0
+        while si < 4 {
+            if skip_a[si] == j || skip_b[si] == j { is_skip = true; break }
+            si += 1
+        }
+        if is_skip { j += 1; continue }
+        let inst = &g_ir[start + j]
+        let op = inst.op
+        if op == IROp.Nop || inst_is_pure(op) || op == IROp.NullTrap || op == IROp.BoundsTrap ||
+           op == IROp.MemCheck || op == IROp.ProvCheck || op == IROp.RaceCheck {
+            j += 1; continue
+        }
+        if op == IROp.Store || op == IROp.StoreIdx {
+            var sb: i64 = -1; var si2: i64 = -1; var ss: i64 = 0; var so: i64 = 0
+            if !opt_le_decomp_addr(start, bb_s, j, &sb, &si2, &ss, &so) { return false }
+            let ssz = type_sizeof(inst.tid)
+            if sb != base || si2 != idx || ss != scale || ssz <= 0 { return false }
+            if !(so + ssz <= off0 || so >= off0 + 4) { return false }
+            j += 1; continue
+        }
+        if op == IROp.Load || op == IROp.LoadIdx {
+            if !is_store_move { j += 1; continue }
+            var lb: i64 = -1; var li2: i64 = -1; var ls: i64 = 0; var lo: i64 = 0
+            if !opt_le_decomp_addr(start, bb_s, j, &lb, &li2, &ls, &lo) { return false }
+            let lsz = type_sizeof(inst.tid)
+            if lb != base || li2 != idx || ls != scale || lsz <= 0 { return false }
+            if !(lo + lsz <= off0 || lo >= off0 + 4) { return false }
+            j += 1; continue
+        }
+        return false
+    }
+    return true
+}
+
+// Match 1-byte MemCheck/ProvCheck and RaceCheck for all 4 byte accesses acc_k[0..3].
+// Strict all-or-nothing rule: either ALL 4 match (and get widened to 4-byte before combined access)
+// or 0 match (already proven/elided). Any partial 1..3 match aborts combine safely!
+@inline(never)
+fn opt_le_match_checks(start: i64, bb_s: i64, acc_k: *i64,
+                       base: i64, idx: i64, scale: i64, off0: i64, want_wr: i64, span_hi: i64,
+                       out_mc: *i64, out_rc: *i64) -> bool {
+    var m: i64 = 0
+    while m < 4 {
+        out_mc[m] = -1
+        out_rc[m] = -1
+        var j = acc_k[m] - 1
+        var steps: i64 = 0
+        while j >= bb_s && steps < 24 {
+            let inst = &g_ir[start + j]
+            let op = inst.op
+            if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
+               op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+               (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
+                break
+            }
+            if out_mc[m] < 0 && (op == IROp.MemCheck || op == IROp.ProvCheck) &&
+               inst.imm == 1 && ((inst.aux >> 30) & 1) == want_wr {
+                var cb: i64 = -1; var ci: i64 = -1; var cs: i64 = 0; var co: i64 = 0
+                if opt_le_decomp_addr(start, bb_s, j, &cb, &ci, &cs, &co) &&
+                   cb == base && ci == idx && cs == scale && co == off0 + m {
+                    out_mc[m] = j
+                }
+            }
+            if out_rc[m] < 0 && op == IROp.RaceCheck &&
+               (inst.imm & 65535) == 1 && ((inst.imm >> 30) & 1) == want_wr {
+                var rb: i64 = -1; var ri: i64 = -1; var rs: i64 = 0; var ro: i64 = 0
+                if opt_le_decomp_addr(start, bb_s, j, &rb, &ri, &rs, &ro) &&
+                   rb == base && ri == idx && rs == scale && ro == off0 + m {
+                    out_rc[m] = j
+                }
+            }
+            if out_mc[m] >= 0 && out_rc[m] >= 0 { break }
+            steps += 1
+            j -= 1
+        }
+        m += 1
+    }
+    // Validate MemCheck/ProvCheck (must be 0 or 4)
+    var mc_cnt: i64 = 0
+    m = 0
+    while m < 4 { if out_mc[m] >= 0 { mc_cnt += 1 }; m += 1 }
+    if mc_cnt != 0 && mc_cnt != 4 { return false }
+    if mc_cnt == 4 {
+        let c0 = &g_ir[start + out_mc[0]]
+        let op0 = c0.op
+        let stk0 = (c0.aux >> 29) & 1
+        let pb0 = c0.a
+        var p0 = c0.a
+        if op0 == IROp.ProvCheck { p0 = c0.b }
+        if !opt_le_not_redef(start, out_mc[0], span_hi, p0) { return false }
+        if op0 == IROp.ProvCheck && !opt_le_not_redef(start, out_mc[0], span_hi, pb0) { return false }
+        m = 1
+        while m < 4 {
+            var q: i64 = 0
+            while q < m { if out_mc[q] == out_mc[m] { return false }; q += 1 }
+            let cm = &g_ir[start + out_mc[m]]
+            if cm.op != op0 || ((cm.aux >> 29) & 1) != stk0 { return false }
+            if op0 == IROp.ProvCheck && cm.a != pb0 { return false }
+            m += 1
+        }
+    }
+    // Validate RaceCheck (must be 0 or 4)
+    var rc_cnt: i64 = 0
+    m = 0
+    while m < 4 { if out_rc[m] >= 0 { rc_cnt += 1 }; m += 1 }
+    if rc_cnt != 0 && rc_cnt != 4 { return false }
+    if rc_cnt == 4 {
+        let r0 = &g_ir[start + out_rc[0]]
+        let flg0 = r0.imm & (~65535)
+        if !opt_le_not_redef(start, out_rc[0], span_hi, r0.a) { return false }
+        m = 1
+        while m < 4 {
+            var q: i64 = 0
+            while q < m { if out_rc[q] == out_rc[m] { return false }; q += 1 }
+            let rm = &g_ir[start + out_rc[m]]
+            if (rm.imm & (~65535)) != flg0 { return false }
+            m += 1
+        }
+    }
+    return true
+}
+
+// Recursively collect 4 byte-load leaves from an Or/Add LE load tree `b0 | (b1<<8) | (b2<<16) | (b3<<24)`
+@inline(never)
+fn opt_le_collect_load_terms(start: i64, bb_s: i64, at_k: i64, v: i64, depth: i64,
+                             out_ld: *i64, out_sh: *i64, out_cnt: *i64) -> bool {
+    if depth > 4 || *out_cnt >= 4 { return false }
+    let dj = opt_le_find_bb_def(start, bb_s, at_k, v)
+    if dj < bb_s { return false }
+    let d = &g_ir[start + dj]
+    if (d.op == IROp.Or || d.op == IROp.Add) && d.a >= 0 && d.b >= 0 {
+        if depth > 0 && g_opt_use_cnt[v] != 1 { return false }
+        if !opt_le_collect_load_terms(start, bb_s, dj, d.a, depth + 1, out_ld, out_sh, out_cnt) { return false }
+        return opt_le_collect_load_terms(start, bb_s, dj, d.b, depth + 1, out_ld, out_sh, out_cnt)
+    }
+    var cur = v
+    var lim = at_k
+    var sh: i64 = 0
+    if d.op == IROp.Shl && d.a >= 0 && d.b >= 0 && g_opt_def_cnt[d.b] == 1 && g_opt_is_const[d.b] != 0 {
+        let sv = g_opt_cval[d.b]
+        if sv == 8 || sv == 16 || sv == 24 {
+            if depth > 0 && g_opt_use_cnt[v] != 1 { return false }
+            sh = sv
+            cur = d.a
+            lim = dj
+        }
+    }
+    // Peel 0..2 optional zero-extending Casts/Movs (opt_copy_dce often folds u8->u32 Cast away directly!)
+    var cp: i64 = 0
+    while cp < 2 {
+        let cj = opt_le_find_bb_def(start, bb_s, lim, cur)
+        if cj < bb_s { return false }
+        let cd = &g_ir[start + cj]
+        if cd.op == IROp.Mov && cd.a >= 0 { cur = cd.a; lim = cj; cp += 1; continue }
+        if cd.op == IROp.Cast && cd.a >= 0 {
+            if cd.imm == TID_U8 && (cd.tid == TID_U32 || cd.tid == TID_I32 || cd.tid == TID_U64 || cd.tid == TID_I64) {
+                cur = cd.a; lim = cj; break
+            }
+            if (cd.imm == TID_U32 || cd.imm == TID_U16) && (cd.tid == TID_U64 || cd.tid == TID_I64) {
+                cur = cd.a; lim = cj; cp += 1; continue
+            }
+            return false
+        }
+        break
+    }
+    let lj = opt_le_find_bb_def(start, bb_s, lim, cur)
+    if lj < bb_s { return false }
+    let ld = &g_ir[start + lj]
+    if (ld.op != IROp.Load && ld.op != IROp.LoadIdx) || ld.tid != TID_U8 { return false }
+    if g_opt_use_cnt[ld.dst] != 1 { return false }
+    let idx = *out_cnt
+    out_ld[idx] = lj
+    out_sh[idx] = sh
+    *out_cnt = idx + 1
+    return true
+}
+
+@inline(never)
+fn opt_le_emit_widened_chk(start: i64, mc_k: i64, rc_k: i64) {
+    if mc_k >= 0 {
+        let op = g_ir[start + mc_k].op
+        let a0 = g_ir[start + mc_k].a
+        let b0 = g_ir[start + mc_k].b
+        let ax0 = g_ir[start + mc_k].aux
+        let sr0 = g_ir[start + mc_k].sret
+        let ln0 = g_ir[start + mc_k].line
+        let pr0 = g_ir[start + mc_k].proof
+        let ni = ir_emit(op, -1, a0, b0, 4, TID_VOID)
+        g_ir[ni].aux = ax0; g_ir[ni].sret = sr0; g_ir[ni].line = ln0; g_ir[ni].proof = pr0
+    }
+    if rc_k >= 0 {
+        let a0 = g_ir[start + rc_k].a
+        let im0 = (g_ir[start + rc_k].imm & (~65535)) | 4
+        let ax0 = g_ir[start + rc_k].aux
+        let ln0 = g_ir[start + rc_k].line
+        let ni = ir_emit(IROp.RaceCheck, -1, a0, -1, im0, TID_VOID)
+        g_ir[ni].aux = ax0; g_ir[ni].line = ln0
+    }
+}
+
+@inline(never)
+fn opt_le_byte_combine_once(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var vc    = g_funcs[fi].vreg_count
+    if cnt < 8 || cnt > 4000 { return 0 }
+    opt_ensure_vreg_cap(vc + 16)
+    opt_ensure_hoist_cap(cnt)
+    count_defs_and_uses(fi)
+
+    // Matched plan: mode 1 = LE Load, mode 2 = LE Store, mode 3 = LE Load-XOR-Store
+    var mode: i64 = 0
+    var ld_k: [4]i64
+    var st_k: [4]i64
+    var rd_mc: [4]i64
+    var rd_rc: [4]i64
+    var wr_mc: [4]i64
+    var wr_rc: [4]i64
+    var emit_at: i64 = -1
+    var root_k: i64 = -1
+    var src_v: i64 = -1
+    var src_tid: i64 = TID_U32
+    var dummy_skip: [4]i64
+    var di: i64 = 0
+    while di < 4 {
+        ld_k[di] = -1; st_k[di] = -1; rd_mc[di] = -1; rd_rc[di] = -1
+        wr_mc[di] = -1; wr_rc[di] = -1; dummy_skip[di] = -1
+        di += 1
+    }
+
+    var bb_s: i64 = 0
+    var k: i64 = 0
+    while k < cnt && mode == 0 {
+        // Pre-scan current BB [bb_s .. bb_e) for >= 4 u8 loads or >= 4 u8 stores; skip BB in O(1) otherwise!
+        bb_s = k
+        var bb_ld: i64 = 0
+        var bb_st: i64 = 0
+        var bb_e = k
+        while bb_e < cnt {
+            let bi = &g_ir[start + bb_e]
+            let bop = bi.op
+            if bop == IROp.Label && bb_e > bb_s { break }
+            if bi.tid == TID_U8 {
+                if bop == IROp.Load || bop == IROp.LoadIdx { bb_ld += 1 }
+                else if bop == IROp.Store || bop == IROp.StoreIdx { bb_st += 1 }
+            }
+            if bop == IROp.Jmp || bop == IROp.BrZ || bop == IROp.BrNZ || bop == IROp.Ret || bop == IROp.Switch {
+                bb_e += 1
+                break
+            }
+            bb_e += 1
+        }
+        if bb_ld < 4 && bb_st < 4 { k = bb_e; continue }
+
+        k = bb_s
+        while k < bb_e && mode == 0 {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Label { bb_s = k + 1; k += 1; continue }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret || op == IROp.Switch {
+            k += 1; continue
+        }
+
+        // Pattern 3 (LE Load-XOR-Store) & Pattern 2 (LE Store): anchor on TID_U8 Store/StoreIdx
+        if bb_st >= 4 && (op == IROp.Store || op == IROp.StoreIdx) && inst.tid == TID_U8 {
+            var val0 = inst.b
+            if op == IROp.StoreIdx { val0 = inst.sret }
+            var base0: i64 = -1; var idx0: i64 = -1; var sc0: i64 = 0; var off0: i64 = 0
+            if val0 >= 0 && opt_le_decomp_addr(start, bb_s, k, &base0, &idx0, &sc0, &off0) {
+                // Check Pattern 3 first: val0 = Xor(ld0, byte_k(src))
+                let xd0_j = opt_le_find_bb_def(start, bb_s, k, val0)
+                if xd0_j >= bb_s && g_ir[start + xd0_j].op == IROp.Xor && g_ir[start + xd0_j].tid == TID_U8 &&
+                   g_opt_use_cnt[val0] == 1 {
+                    let xd0 = &g_ir[start + xd0_j]
+                    var cand_ld0: i64 = -1
+                    var cand_src: i64 = -1
+                    var cand_stid: i64 = TID_U32
+                    var cand_bi0: i64 = -1
+                    // Try (a = load, b = byte) and (b = load, a = byte)
+                    var side: i64 = 0
+                    while side < 2 && cand_ld0 < 0 {
+                        var la = xd0.a; var ba = xd0.b
+                        if side == 1 { la = xd0.b; ba = xd0.a }
+                        let lj = opt_le_find_bb_def(start, bb_s, xd0_j, la)
+                        if lj >= bb_s {
+                            let ldi = &g_ir[start + lj]
+                            if (ldi.op == IROp.Load || ldi.op == IROp.LoadIdx) && ldi.tid == TID_U8 &&
+                               g_opt_use_cnt[ldi.dst] == 1 {
+                                var lb: i64 = -1; var li: i64 = -1; var ls: i64 = 0; var lo: i64 = 0
+                                if opt_le_decomp_addr(start, bb_s, lj, &lb, &li, &ls, &lo) &&
+                                   lb == base0 && li == idx0 && ls == sc0 && lo == off0 {
+                                    if opt_le_extract_byte(start, bb_s, xd0_j, ba, &cand_src, &cand_stid, &cand_bi0) &&
+                                       cand_bi0 == 0 {
+                                        cand_ld0 = lj
+                                    }
+                                }
+                            }
+                        }
+                        side += 1
+                    }
+                    if cand_ld0 >= 0 {
+                        ld_k[0] = cand_ld0; st_k[0] = k
+                        ld_k[1] = -1; ld_k[2] = -1; ld_k[3] = -1
+                        st_k[1] = -1; st_k[2] = -1; st_k[3] = -1
+                        var found_cnt: i64 = 1
+                        var j = k + 1
+                        var limit_j = k + 72
+                        if limit_j > cnt { limit_j = cnt }
+                        while j < limit_j && found_cnt < 4 {
+                            let ji = &g_ir[start + j]
+                            let jop = ji.op
+                            if jop == IROp.Label || jop == IROp.Jmp || jop == IROp.BrZ || jop == IROp.BrNZ ||
+                               jop == IROp.Ret || jop == IROp.Call || jop == IROp.CallExtern || jop == IROp.CallInd ||
+                               jop == IROp.Syscall || jop == IROp.Asm || (jop >= IROp.AtomicLoad && jop <= IROp.AtomicFence) {
+                                break
+                            }
+                            if (jop == IROp.Store || jop == IROp.StoreIdx) && ji.tid == TID_U8 {
+                                var vj = ji.b
+                                if jop == IROp.StoreIdx { vj = ji.sret }
+                                var sb: i64 = -1; var si2: i64 = -1; var ss: i64 = 0; var so: i64 = 0
+                                if vj >= 0 && opt_le_decomp_addr(start, bb_s, j, &sb, &si2, &ss, &so) &&
+                                   sb == base0 && si2 == idx0 && ss == sc0 && so > off0 && so <= off0 + 3 {
+                                    let bi = so - off0
+                                    if st_k[bi] < 0 {
+                                        let xdj = opt_le_find_bb_def(start, bb_s, j, vj)
+                                        if xdj >= bb_s && g_ir[start + xdj].op == IROp.Xor && g_ir[start + xdj].tid == TID_U8 &&
+                                           g_opt_use_cnt[vj] == 1 {
+                                            let xd = &g_ir[start + xdj]
+                                            var s2: i64 = 0
+                                            while s2 < 2 && st_k[bi] < 0 {
+                                                var la = xd.a; var ba = xd.b
+                                                if s2 == 1 { la = xd.b; ba = xd.a }
+                                                let lj = opt_le_find_bb_def(start, bb_s, xdj, la)
+                                                if lj >= bb_s {
+                                                    let ldi = &g_ir[start + lj]
+                                                    if (ldi.op == IROp.Load || ldi.op == IROp.LoadIdx) && ldi.tid == TID_U8 &&
+                                                       g_opt_use_cnt[ldi.dst] == 1 {
+                                                        var lb: i64 = -1; var li: i64 = -1; var ls: i64 = 0; var lo: i64 = 0
+                                                        var bsrc: i64 = -1; var bstid: i64 = 0; var bbi: i64 = -1
+                                                        if opt_le_decomp_addr(start, bb_s, lj, &lb, &li, &ls, &lo) &&
+                                                           lb == base0 && li == idx0 && ls == sc0 && lo == off0 + bi &&
+                                                           opt_le_extract_byte(start, bb_s, xdj, ba, &bsrc, &bstid, &bbi) &&
+                                                           bsrc == cand_src && bbi == bi {
+                                                            ld_k[bi] = lj
+                                                            st_k[bi] = j
+                                                            found_cnt += 1
+                                                        }
+                                                    }
+                                                }
+                                                s2 += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                        if found_cnt == 4 {
+                            var slo = ld_k[0]; var shi = st_k[0]
+                            var mi: i64 = 1
+                            while mi < 4 {
+                                if ld_k[mi] < slo { slo = ld_k[mi] }
+                                if st_k[mi] > shi { shi = st_k[mi] }
+                                mi += 1
+                            }
+                            let ld0_i = &g_ir[start + ld_k[0]]
+                            let st0_i = &g_ir[start + st_k[0]]
+                            let opnds_ok = opt_le_not_redef(start, slo - 1, shi, cand_src) &&
+                                opt_le_not_redef(start, ld_k[0], shi, ld0_i.a) &&
+                                (ld0_i.op != IROp.LoadIdx || opt_le_not_redef(start, ld_k[0], shi, ld0_i.b)) &&
+                                opt_le_not_redef(start, st_k[0], shi, st0_i.a) &&
+                                (st0_i.op != IROp.StoreIdx || opt_le_not_redef(start, st_k[0], shi, st0_i.b))
+                            if opnds_ok &&
+                               opt_le_span_safe(start, bb_s, slo, shi, base0, idx0, sc0, off0, true, &ld_k[0], &st_k[0]) &&
+                               opt_le_match_checks(start, bb_s, &ld_k[0], base0, idx0, sc0, off0, 0, shi, &rd_mc[0], &rd_rc[0]) &&
+                               opt_le_match_checks(start, bb_s, &st_k[0], base0, idx0, sc0, off0, 1, shi, &wr_mc[0], &wr_rc[0]) {
+                                mode = 3
+                                emit_at = shi
+                                src_v = cand_src
+                                src_tid = cand_stid
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // Pattern 2: 4 consecutive LE TID_U8 stores of bytes 0..3 of `cand_src`
+                var p2_src: i64 = -1; var p2_stid: i64 = TID_U32; var p2_bi0: i64 = -1
+                if opt_le_extract_byte(start, bb_s, k, val0, &p2_src, &p2_stid, &p2_bi0) &&
+                   p2_bi0 >= 0 && p2_bi0 <= 3 {
+                    let base_off = off0 - p2_bi0
+                    st_k[0] = -1; st_k[1] = -1; st_k[2] = -1; st_k[3] = -1
+                    st_k[p2_bi0] = k
+                    var found_cnt: i64 = 1
+                    var j = k + 1
+                    var limit_j = k + 48
+                    if limit_j > cnt { limit_j = cnt }
+                    while j < limit_j && found_cnt < 4 {
+                        let ji = &g_ir[start + j]
+                        let jop = ji.op
+                        if jop == IROp.Label || jop == IROp.Jmp || jop == IROp.BrZ || jop == IROp.BrNZ ||
+                           jop == IROp.Ret || jop == IROp.Call || jop == IROp.CallExtern || jop == IROp.CallInd ||
+                           jop == IROp.Syscall || jop == IROp.Asm || (jop >= IROp.AtomicLoad && jop <= IROp.AtomicFence) {
+                            break
+                        }
+                        if (jop == IROp.Store || jop == IROp.StoreIdx) && ji.tid == TID_U8 {
+                            var vj = ji.b
+                            if jop == IROp.StoreIdx { vj = ji.sret }
+                            var sb: i64 = -1; var si2: i64 = -1; var ss: i64 = 0; var so: i64 = 0
+                            if vj >= 0 && opt_le_decomp_addr(start, bb_s, j, &sb, &si2, &ss, &so) &&
+                               sb == base0 && si2 == idx0 && ss == sc0 && so >= base_off && so <= base_off + 3 {
+                                let bi = so - base_off
+                                if st_k[bi] < 0 {
+                                    var bsrc: i64 = -1; var bstid: i64 = 0; var bbi: i64 = -1
+                                    if opt_le_extract_byte(start, bb_s, j, vj, &bsrc, &bstid, &bbi) &&
+                                       bsrc == p2_src && bbi == bi {
+                                        st_k[bi] = j
+                                        found_cnt += 1
+                                    }
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if found_cnt == 4 {
+                        var slo = st_k[0]; var shi = st_k[0]
+                        var mi: i64 = 1
+                        while mi < 4 {
+                            if st_k[mi] < slo { slo = st_k[mi] }
+                            if st_k[mi] > shi { shi = st_k[mi] }
+                            mi += 1
+                        }
+                        let st0_i = &g_ir[start + st_k[0]]
+                        let opnds_ok = opt_le_not_redef(start, slo - 1, shi, p2_src) &&
+                            opt_le_not_redef(start, st_k[0], shi, st0_i.a) &&
+                            (st0_i.op != IROp.StoreIdx || opt_le_not_redef(start, st_k[0], shi, st0_i.b))
+                        if opnds_ok &&
+                           opt_le_span_safe(start, bb_s, slo, shi, base0, idx0, sc0, base_off, true, &st_k[0], &dummy_skip[0]) &&
+                           opt_le_match_checks(start, bb_s, &st_k[0], base0, idx0, sc0, base_off, 1, shi, &wr_mc[0], &wr_rc[0]) {
+                            mode = 2
+                            emit_at = shi
+                            src_v = p2_src
+                            src_tid = p2_stid
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pattern 1: 4-byte LE load combine `b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)`
+        if bb_ld >= 4 && (op == IROp.Or || op == IROp.Add) &&
+           (inst.tid == TID_U32 || inst.tid == TID_I32 || inst.tid == TID_U64 || inst.tid == TID_I64) {
+            var tmp_ld: [4]i64
+            var tmp_sh: [4]i64
+            var tcnt: i64 = 0
+            if opt_le_collect_load_terms(start, bb_s, k + 1, inst.dst, 0, &tmp_ld[0], &tmp_sh[0], &tcnt) && tcnt == 4 {
+                ld_k[0] = -1; ld_k[1] = -1; ld_k[2] = -1; ld_k[3] = -1
+                var perm_ok: bool = true
+                var ti: i64 = 0
+                while ti < 4 {
+                    let bi = tmp_sh[ti] / 8
+                    if bi < 0 || bi > 3 || ld_k[bi] >= 0 { perm_ok = false; break }
+                    ld_k[bi] = tmp_ld[ti]
+                    ti += 1
+                }
+                if perm_ok {
+                    var b0: i64 = -1; var i0: i64 = -1; var s0: i64 = 0; var o0: i64 = 0
+                    if opt_le_decomp_addr(start, bb_s, ld_k[0], &b0, &i0, &s0, &o0) {
+                        var addr_ok: bool = true
+                        var slo = ld_k[0]; var shi = ld_k[0]
+                        ti = 1
+                        while ti < 4 {
+                            var bt: i64 = -1; var it: i64 = -1; var st: i64 = 0; var ot: i64 = 0
+                            if !opt_le_decomp_addr(start, bb_s, ld_k[ti], &bt, &it, &st, &ot) ||
+                               bt != b0 || it != i0 || st != s0 || ot != o0 + ti {
+                                addr_ok = false; break
+                            }
+                            if ld_k[ti] < slo { slo = ld_k[ti] }
+                            if ld_k[ti] > shi { shi = ld_k[ti] }
+                            ti += 1
+                        }
+                        if addr_ok {
+                            let ld0_i = &g_ir[start + ld_k[0]]
+                            let opnds_ok = opt_le_not_redef(start, ld_k[0], shi, ld0_i.a) &&
+                                (ld0_i.op != IROp.LoadIdx || opt_le_not_redef(start, ld_k[0], shi, ld0_i.b))
+                            if opnds_ok &&
+                               opt_le_span_safe(start, bb_s, slo, shi, b0, i0, s0, o0, false, &ld_k[0], &dummy_skip[0]) &&
+                               opt_le_match_checks(start, bb_s, &ld_k[0], b0, i0, s0, o0, 0, shi, &rd_mc[0], &rd_rc[0]) {
+                                mode = 1
+                                emit_at = shi
+                                root_k = k
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        k += 1
+        }
+        if mode == 0 { k = bb_e }
+    }
+
+    if mode == 0 { return 0 }
+
+    // Mark replaced byte ops & 1-byte checks in g_lp_hoist[]
+    k = 0
+    while k < cnt { g_lp_hoist[k] = 0; k += 1 }
+    var m: i64 = 0
+    while m < 4 {
+        if mode == 1 || mode == 3 {
+            if ld_k[m] >= 0 { g_lp_hoist[ld_k[m]] = 1 }
+            if rd_mc[m] >= 0 { g_lp_hoist[rd_mc[m]] = 1 }
+            if rd_rc[m] >= 0 { g_lp_hoist[rd_rc[m]] = 1 }
+        }
+        if mode == 2 || mode == 3 {
+            if st_k[m] >= 0 { g_lp_hoist[st_k[m]] = 1 }
+            if wr_mc[m] >= 0 { g_lp_hoist[wr_mc[m]] = 1 }
+            if wr_rc[m] >= 0 { g_lp_hoist[wr_rc[m]] = 1 }
+        }
+        m += 1
+    }
+
+    // Snapshot byte-0 load/store operands before ir_emit can realloc g_ir
+    var ld0_op: i64 = 0; var ld0_a: i64 = -1; var ld0_b: i64 = -1; var ld0_imm: i64 = 0; var ld0_aux: i64 = 0; var ld0_ln: i64 = 0
+    if mode == 1 || mode == 3 {
+        ld0_op = g_ir[start + ld_k[0]].op; ld0_a = g_ir[start + ld_k[0]].a; ld0_b = g_ir[start + ld_k[0]].b
+        ld0_imm = g_ir[start + ld_k[0]].imm; ld0_aux = g_ir[start + ld_k[0]].aux; ld0_ln = g_ir[start + ld_k[0]].line
+    }
+    var st0_op: i64 = 0; var st0_a: i64 = -1; var st0_b: i64 = -1; var st0_imm: i64 = 0; var st0_aux: i64 = 0; var st0_ln: i64 = 0
+    if mode == 2 || mode == 3 {
+        st0_op = g_ir[start + st_k[0]].op; st0_a = g_ir[start + st_k[0]].a; st0_b = g_ir[start + st_k[0]].b
+        st0_imm = g_ir[start + st_k[0]].imm; st0_aux = g_ir[start + st_k[0]].aux; st0_ln = g_ir[start + st_k[0]].line
+    }
+    var root_dst: i64 = -1; var root_tid: i64 = TID_U32; var root_ln: i64 = 0
+    if mode == 1 {
+        root_dst = g_ir[start + root_k].dst; root_tid = g_ir[start + root_k].tid; root_ln = g_ir[start + root_k].line
+    }
+
+    var comb_ld_v: i64 = -1
+    let new_start = g_ir_cnt
+    k = 0
+    while k < cnt {
+        if k == emit_at {
+            if mode == 1 {
+                opt_le_emit_widened_chk(start, rd_mc[0], rd_rc[0])
+                comb_ld_v = vc; vc += 1
+                let lni = ir_emit(ld0_op, comb_ld_v, ld0_a, ld0_b, ld0_imm, TID_U32)
+                g_ir[lni].aux = ld0_aux; g_ir[lni].line = ld0_ln
+            } else if mode == 2 {
+                opt_le_emit_widened_chk(start, wr_mc[0], wr_rc[0])
+                var sv32 = src_v
+                if src_tid != TID_U32 {
+                    sv32 = vc; vc += 1
+                    ir_emit(IROp.Cast, sv32, src_v, -1, src_tid, TID_U32)
+                }
+                if st0_op == IROp.Store {
+                    let sni = ir_emit(IROp.Store, -1, st0_a, sv32, st0_imm, TID_U32)
+                    g_ir[sni].line = st0_ln
+                } else {
+                    let sni = ir_emit(IROp.StoreIdx, -1, st0_a, st0_b, st0_imm, TID_U32)
+                    g_ir[sni].aux = st0_aux; g_ir[sni].sret = sv32; g_ir[sni].line = st0_ln
+                }
+            } else if mode == 3 {
+                opt_le_emit_widened_chk(start, rd_mc[0], rd_rc[0])
+                let t_ld = vc; vc += 1
+                let lni = ir_emit(ld0_op, t_ld, ld0_a, ld0_b, ld0_imm, TID_U32)
+                g_ir[lni].aux = ld0_aux; g_ir[lni].line = ld0_ln
+                var sv32 = src_v
+                if src_tid != TID_U32 {
+                    sv32 = vc; vc += 1
+                    ir_emit(IROp.Cast, sv32, src_v, -1, src_tid, TID_U32)
+                }
+                let t_xr = vc; vc += 1
+                let xni = ir_emit(IROp.Xor, t_xr, t_ld, sv32, 0, TID_U32)
+                g_ir[xni].line = st0_ln
+                opt_le_emit_widened_chk(start, wr_mc[0], wr_rc[0])
+                if st0_op == IROp.Store {
+                    let sni = ir_emit(IROp.Store, -1, st0_a, t_xr, st0_imm, TID_U32)
+                    g_ir[sni].line = st0_ln
+                } else {
+                    let sni = ir_emit(IROp.StoreIdx, -1, st0_a, st0_b, st0_imm, TID_U32)
+                    g_ir[sni].aux = st0_aux; g_ir[sni].sret = t_xr; g_ir[sni].line = st0_ln
+                }
+            }
+            k += 1
+            continue
+        }
+        if mode == 1 && k == root_k {
+            if root_tid == TID_U32 {
+                let mni = ir_emit(IROp.Mov, root_dst, comb_ld_v, -1, 0, TID_U32)
+                g_ir[mni].line = root_ln
+            } else {
+                let cni = ir_emit(IROp.Cast, root_dst, comb_ld_v, -1, TID_U32, root_tid)
+                g_ir[cni].line = root_ln
+            }
+            k += 1
+            continue
+        }
+        if g_lp_hoist[k] != 0 { k += 1; continue }
+        let op = g_ir[start + k].op
+        if op != IROp.Nop {
+            let d0 = g_ir[start + k].dst; let a0 = g_ir[start + k].a; let b0 = g_ir[start + k].b
+            let im0 = g_ir[start + k].imm; let t0 = g_ir[start + k].tid
+            let ax0 = g_ir[start + k].aux; let sr0 = g_ir[start + k].sret
+            let ln0 = g_ir[start + k].line; let pr0 = g_ir[start + k].proof
+            let ni = ir_emit(op, d0, a0, b0, im0, t0)
+            g_ir[ni].aux = ax0; g_ir[ni].sret = sr0; g_ir[ni].line = ln0; g_ir[ni].proof = pr0
+        }
+        k += 1
+    }
+
+    g_funcs[fi].ir_start = new_start
+    g_funcs[fi].ir_count = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+    return 1
+}
+
+@inline(never)
+fn opt_le_byte_combine_fn(fi: i64) -> i64 {
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt < 8 || cnt > 4000 { return 0 }
+    // Fast O(1)-per-inst per-BB gate: require at least ONE BB with >= 4 TID_U8 loads OR >= 4 TID_U8 stores
+    var bb_ld: i64 = 0
+    var bb_st: i64 = 0
+    var has_cand: bool = false
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret || op == IROp.Switch {
+            bb_ld = 0
+            bb_st = 0
+        } else if inst.tid == TID_U8 {
+            if op == IROp.Load || op == IROp.LoadIdx {
+                bb_ld += 1
+                if bb_ld >= 4 { has_cand = true; break }
+            } else if op == IROp.Store || op == IROp.StoreIdx {
+                bb_st += 1
+                if bb_st >= 4 { has_cand = true; break }
+            }
+        }
+        k += 1
+    }
+    if !has_cand { return 0 }
+
+    var total: i64 = 0
+    var iter: i64 = 0
+    while iter < 16 {
+        if opt_le_byte_combine_once(fi) == 0 { break }
+        ir_reclaim_old()
+        opt_copy_dce_fn(fi)
+        total += 1
+        iter += 1
+    }
+    return total
+}
+

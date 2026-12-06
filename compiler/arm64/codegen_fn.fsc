@@ -1,0 +1,1583 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Per-Function AArch64 Codegen ---
+fn a64_codegen_fn(fi: i64) {
+    a64_ra_allocate_fn(fi)
+    g_mc_cold_cnt = 0
+
+    // Align function entry to 16 bytes with A64 NOPs (+ 4-byte CFI signature prefix for addr_taken fns)
+    while (g_code.len & 15) != 0 {
+        a64_nop()
+    }
+    if (g_san_flags & SAN_CFI) != 0 && g_emit_shared == 0 && g_funcs[fi].addr_taken != 0 {
+        a64_nop(); a64_nop(); a64_nop()
+        a64_emit(cfi_sig_hash_fn(fi))
+    }
+    g_funcs[fi].code_off = g_code.len
+
+    let is_darwin = (a64_effective_abi(g_funcs[fi].abi) == AbiKind.DarwinARM64)
+    let fn_use_sret = a64_uses_sret(g_funcs[fi].ret_tid)
+    let sstart = g_funcs[fi].slot_start
+    let pcnt   = g_funcs[fi].param_cnt
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    g_a64_long_br = (cnt > 8192)
+
+    // Check whether caller frame could ever be referenced by callee (LeaLocal / stack-obj / aggregate slot)
+    var fn_has_local_addr: bool = false
+    var lsi: i64 = 0
+    while lsi < g_funcs[fi].slot_count {
+        let lsl = &g_all_slots[sstart + lsi]
+        if lsl.addr_taken != 0 || type_is_aggregate(lsl.type_id) { fn_has_local_addr = true; break }
+        lsi += 1
+    }
+    if !fn_has_local_addr {
+        var lk: i64 = 0
+        while lk < cnt {
+            let lop = g_ir[start + lk].op
+            if lop == IROp.LeaLocal || lop == IROp.StackObjPush || lop == IROp.StackObjPop {
+                fn_has_local_addr = true; break
+            }
+            lk += 1
+        }
+    }
+
+    // Form-A (Contract 4.2): Check if AArch64 leaf function can be completely frameless (incl. fatal traps!)
+    var is_frameless_leaf: bool = false
+    if g_has_calls == 0 && g_used_callee_gpr == 0 && g_used_callee_xmm == 0 &&
+       g_arm_frame_sz == 16 && !fn_use_sret {
+        var fl_ok: bool = true
+        var pic: i64 = 0
+        var pfc: i64 = 0
+        var psi: i64 = 0
+        while psi < g_funcs[fi].slot_count {
+            let sl = &g_all_slots[sstart + psi]
+            if sl.home_vreg < 0 { fl_ok = false; break }
+            if psi < pcnt {
+                if type_is_aggregate(sl.type_id) { fl_ok = false; break }
+                if type_is_xmm(sl.type_id) { pfc += 1 } else { pic += 1 }
+            }
+            psi += 1
+        }
+        if pic > 8 || pfc > 8 { fl_ok = false }
+        if fl_ok {
+            var si2: i64 = 0
+            while si2 < cnt {
+                let sop = g_ir[start + si2].op
+                // Fatal non-returning traps (BoundsTrap/NullTrap/*OvfTrap/CfiCheck) ARE allowed on ARM64
+                // because SP is already 16B-aligned at function entry and __ficsh_rt_trap never returns!
+                if sop == IROp.MemCheck || sop == IROp.ProvCheck ||
+                   (sop >= IROp.MemCheckRange && sop <= IROp.RaceCheck) ||
+                   sop == IROp.SpatialCheck || sop == IROp.FetchBounds || sop == IROp.FetchBoundsBase ||
+                   sop == IROp.SlotLoad || sop == IROp.SlotStore || sop == IROp.LeaLocal {
+                    fl_ok = false; break
+                }
+                si2 += 1
+            }
+        }
+        is_frameless_leaf = fl_ok
+    }
+
+    // Form-A Early-Exit (E_fast, Contract 4.2) & Form-B Callee-Save Shrink-Wrapping
+    var ef: EFastPlan
+    ef.active = false
+    ef.body_start = 0
+    var ef_jcc_patch: i64 = -1
+    if !is_frameless_leaf && !fn_use_sret && g_opt_level >= 1 {
+        ra_detect_efast(fi, 1, false, &ef)
+        if ef.active {
+            var ra_c = ef.cmp_a_reg
+            if type_sizeof(ef.cmp_a_tid) < 8 {
+                a64_normalize_narrow(A64_S0, ef.cmp_a_reg, ef.cmp_a_tid)
+                ra_c = A64_S0
+            }
+            if ef.cmp_idx >= 0 {
+                let cc = a64_cmp_cc_int(ef.cmp_op)
+                var take_cc: i64 = cc
+                if ef.layout == 1 {
+                    if ef.br_op == IROp.BrZ { take_cc = cc } else { take_cc = cc ^ 1 }
+                } else {
+                    if ef.br_op == IROp.BrZ { take_cc = cc ^ 1 } else { take_cc = cc }
+                }
+                if ef.cmp_b_is_imm && ef.cmp_b_val == 0 && (ef.cmp_op == IROp.Eq || ef.cmp_op == IROp.Ne) {
+                    if take_cc == A64_CC_EQ { ef_jcc_patch = a64_cbz_patch(ra_c) }
+                    else                    { ef_jcc_patch = a64_cbnz_patch(ra_c) }
+                } else {
+                    if ef.cmp_b_is_imm {
+                        if ef.cmp_b_val >= 0 && ef.cmp_b_val <= 4095 {
+                            a64_cmp_imm(ra_c, ef.cmp_b_val)
+                        } else {
+                            a64_mov_ri64(A64_S1, ef.cmp_b_val)
+                            a64_cmp_rr(ra_c, A64_S1)
+                        }
+                    } else {
+                        var rb_c = ef.cmp_b_val
+                        if type_sizeof(ef.cmp_b_tid) < 8 {
+                            a64_normalize_narrow(A64_S1, ef.cmp_b_val, ef.cmp_b_tid)
+                            rb_c = A64_S1
+                        }
+                        a64_cmp_rr(ra_c, rb_c)
+                    }
+                    ef_jcc_patch = a64_b_cond_patch(take_cc)
+                }
+            } else {
+                var want_zero: bool = false
+                if ef.layout == 1 { want_zero = (ef.br_op == IROp.BrNZ) }
+                else              { want_zero = (ef.br_op == IROp.BrZ) }
+                if want_zero { ef_jcc_patch = a64_cbz_patch(ra_c) }
+                else         { ef_jcc_patch = a64_cbnz_patch(ra_c) }
+            }
+        }
+    }
+    let ef_active = ef.active
+    let ef_body_start = ef.body_start
+    let ef_ret_kind = ef.ret_kind
+    let ef_ret_val = ef.ret_val
+    let ef_ret_tid = ef.ret_tid
+
+    var form_b_active: bool = false
+    var form_b_ret_idx: i64 = -1
+    var form_b_save_ir: i64 = -1
+    var fb_ret_patches: [16]i64
+    var fb_ret_cnt: i64 = 0
+    if !is_frameless_leaf && !ef_active && g_opt_level >= 1 {
+        if ra_detect_form_b(fi, &form_b_ret_idx) {
+            form_b_active = true
+            form_b_save_ir = form_b_ret_idx + 1
+        }
+    }
+
+    // --- Prologue: Bottom-Anchored Positive-Offset Frame (omitted for frameless leaf!) ---
+    var cs_gprs: [12]i64
+    var cs_gpr_cnt: i64 = 0
+    var cs_fps: [10]i64
+    var cs_fp_cnt: i64 = 0
+    var fp_save_start: i64 = 16
+    var r: i64 = 19
+    var k: i64 = 0
+    if !is_frameless_leaf {
+        a64_add_any(A64_SP, A64_SP, -g_arm_frame_sz)
+        if g_arm_fp_off <= 504 {
+            a64_stp64(A64_FP, A64_LR, A64_SP, g_arm_fp_off)
+            a64_add_any(A64_FP, A64_SP, g_arm_fp_off)
+        } else {
+            a64_add_any(A64_S0, A64_SP, g_arm_fp_off)
+            a64_stp64(A64_FP, A64_LR, A64_S0, 0)
+            a64_mov_rr(A64_FP, A64_S0)
+        }
+
+        // Collect used callee-saved GPRs x19..x28 and FP d8..d15
+        r = 19
+        while r <= 28 {
+            if (g_used_callee_gpr & (1 << r)) != 0 {
+                cs_gprs[cs_gpr_cnt] = r
+                cs_gpr_cnt += 1
+            }
+            r += 1
+        }
+        r = 8
+        while r <= 15 {
+            if (g_used_callee_xmm & (1 << r)) != 0 {
+                cs_fps[cs_fp_cnt] = r
+                cs_fp_cnt += 1
+            }
+            r += 1
+        }
+        fp_save_start = 16 + align_up(cs_gpr_cnt * 8, 16)
+        if !form_b_active {
+            var save_off: i64 = 16
+            k = 0
+            while k + 1 < cs_gpr_cnt {
+                a64_stp64(cs_gprs[k], cs_gprs[k + 1], A64_FP, save_off)
+                save_off += 16
+                k += 2
+            }
+            if k < cs_gpr_cnt {
+                a64_str64(cs_gprs[k], A64_FP, save_off)
+                save_off += 16
+            }
+            save_off = fp_save_start
+            k = 0
+            while k + 1 < cs_fp_cnt {
+                a64_stp_f64(cs_fps[k], cs_fps[k + 1], A64_FP, save_off)
+                save_off += 16
+                k += 2
+            }
+            if k < cs_fp_cnt {
+                a64_str_f64(cs_fps[k], A64_FP, save_off)
+            }
+        }
+
+        // Save hidden sret pointer (x8) if returning >16B non-HFA aggregate
+        if fn_use_sret {
+            a64_str64(A64_X8, A64_FP, g_sret_slot_off)
+        }
+    }
+
+    // Receive incoming ABI parameters (caller's SP = x29 + (g_arm_frame_sz - g_arm_fp_off))
+    a64_emit_unpack_params(is_darwin, sstart, pcnt)
+
+    // --- Lower Every IR Instruction ---
+    g_jmp_patch_cnt = 0
+    g_cold_cnt = 0
+    g_ret_patch_cnt = 0
+    g_sw_patch_cnt = 0
+    var acnt: i64 = 0
+    var cur_call_idx: i64 = 0
+
+    var i: i64 = ef_body_start
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+
+        if op == IROp.Nop {
+            i += 1
+            continue
+        }
+        if op == IROp.Label {
+            if g_opt_level >= 2 && g_opt_size == 0 && inst.dst >= 0 && inst.dst < g_funcs[fi].label_count {
+                if (g_lbl_is_loop[inst.dst] & 1) != 0 {
+                    // 16-byte loop header alignment on AArch64 (W5.3)
+                    while (g_code.len & 15) != 0 { a64_nop() }
+                }
+            }
+            g_lbl_code_off[inst.dst] = g_code.len
+            if form_b_active && i == form_b_save_ir {
+                // Form-B deferred callee-save stp/str at strictly-dominating loop-depth-0 L_cont!
+                var fb_off: i64 = 16
+                var fk2: i64 = 0
+                while fk2 + 1 < cs_gpr_cnt {
+                    a64_stp64(cs_gprs[fk2], cs_gprs[fk2 + 1], A64_FP, fb_off)
+                    fb_off += 16
+                    fk2 += 2
+                }
+                if fk2 < cs_gpr_cnt {
+                    a64_str64(cs_gprs[fk2], A64_FP, fb_off)
+                }
+                fb_off = fp_save_start
+                fk2 = 0
+                while fk2 + 1 < cs_fp_cnt {
+                    a64_stp_f64(cs_fps[fk2], cs_fps[fk2 + 1], A64_FP, fb_off)
+                    fb_off += 16
+                    fk2 += 2
+                }
+                if fk2 < cs_fp_cnt {
+                    a64_str_f64(cs_fps[fk2], A64_FP, fb_off)
+                }
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.ConstI {
+            if inst.dst >= 0 && (g_ra_fold_imm[inst.dst] != 0 || (g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 1)) {
+                i += 1
+                continue
+            }
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            a64_mov_ri64(dr, inst.imm)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.ConstF {
+            var dv: i64 = 0
+            if g_ra_reg[inst.dst] >= 0 { dv = g_ra_reg[inst.dst] }
+            if inst.tid == TID_F32 {
+                let b32 = (inst.imm as u64) & 0xFFFFFFFFu64
+                if b32 == 0u64 {
+                    a64_fmov_s_w(dv, A64_XZR)
+                } else {
+                    let fimm = a64_encode_fmov_imm8(b32, false)
+                    if fimm >= 0 {
+                        a64_fmov_imm(0, dv, fimm)
+                    } else {
+                        a64_mov_ri64(A64_S0, inst.imm & 0xFFFFFFFF)
+                        a64_fmov_s_w(dv, A64_S0)
+                    }
+                }
+            } else {
+                let b64 = inst.imm as u64
+                if b64 == 0u64 {
+                    a64_fmov_d_x(dv, A64_XZR)
+                } else {
+                    let fimm = a64_encode_fmov_imm8(b64, true)
+                    if fimm >= 0 {
+                        a64_fmov_imm(1, dv, fimm)
+                    } else {
+                        a64_mov_ri64(A64_S0, inst.imm)
+                        a64_fmov_d_x(dv, A64_S0)
+                    }
+                }
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv) }
+            i += 1
+            continue
+        }
+        if op == IROp.Mov {
+            if type_is_xmm(inst.tid) || g_ra_is_xmm[inst.dst] != 0 {
+                let sr = a64_load_fp(inst.a, 0)
+                a64_store_fp_from(inst.dst, sr)
+            } else {
+                let sr = a64_load_gpr(inst.a, A64_S0)
+                a64_store_gpr_from(inst.dst, sr)
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.SlotLoad {
+            let sl = &g_all_slots[sstart + inst.imm]
+            a64_emit_typed_load(inst.dst, A64_FP, sl.stack_off, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.SlotStore {
+            let sl = &g_all_slots[sstart + inst.imm]
+            a64_emit_typed_store(A64_FP, sl.stack_off, inst.a, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.LeaLocal {
+            if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 2 {
+                i += 1
+                continue
+            }
+            let sl = &g_all_slots[sstart + inst.imm]
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            a64_add_any(dr, A64_FP, sl.stack_off)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.LeaGlobal {
+            let gl = &g_globals[inst.imm]
+            // Fuse single-use `t = LeaGlobal(g); dst = Load(t, 0, tid64_gpr)` -> 2-insn `adrp + ldr [x, #off]`!
+            if inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
+                var gl_off = gl.bss_off
+                if gl.has_init != 0 { gl_off = gl.data_off }
+                if (gl_off & 7) == 0 {
+                    var j = i + 1
+                    while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                    if j < cnt {
+                        let nxt = &g_ir[start + j]
+                        if nxt.op == IROp.Load && nxt.a == inst.dst && nxt.imm == 0 &&
+                           !type_is_xmm(nxt.tid) && !type_is_aggregate(nxt.tid) && type_sizeof(nxt.tid) == 8 {
+                            var dr: i64 = A64_S0
+                            if nxt.dst >= 0 && g_ra_reg[nxt.dst] >= 0 { dr = g_ra_reg[nxt.dst] }
+                            let p = a64_adrp_ldr64(dr)
+                            if gl.has_init != 0 { add_reloc_fmt(RelocKind.GlobalData, RelocFmt.Arm64AdrpLdr64, p, gl.data_off) }
+                            else                { add_reloc_fmt(RelocKind.GlobalBss, RelocFmt.Arm64AdrpLdr64, p, gl.bss_off) }
+                            if nxt.dst >= 0 && g_ra_reg[nxt.dst] < 0 { a64_store_gpr_from(nxt.dst, dr) }
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let p = a64_adrp_add(dr)
+            if gl.has_init != 0 {
+                add_reloc_fmt(RelocKind.GlobalData, RelocFmt.Arm64AdrpAdd, p, gl.data_off)
+            } else {
+                add_reloc_fmt(RelocKind.GlobalBss, RelocFmt.Arm64AdrpAdd, p, gl.bss_off)
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.LeaRodata {
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let p = a64_adrp_add(dr)
+            add_reloc_fmt(RelocKind.Rodata, RelocFmt.Arm64AdrpAdd, p, inst.imm)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.LeaFn {
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let p = a64_adrp_add(dr)
+            add_reloc_fmt(RelocKind.FnAddr, RelocFmt.Arm64AdrpAdd, p, inst.imm)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.Load {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            // Contiguous 8B GPR LDP pairing (ARMv8.0-A: requires d1 != d2, nxt.a != inst.dst, aligned disp in [-512,504])
+            if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 && !type_is_xmm(inst.tid) &&
+               type_sizeof(inst.tid) == 8 && (inst.imm & 7) == 0 && inst.imm >= -512 && inst.imm <= 504 {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                if j < cnt {
+                    let nxt = &g_ir[start + j]
+                    if nxt.op == IROp.Load && nxt.a == inst.a && nxt.a != inst.dst &&
+                       nxt.dst >= 0 && g_ra_reg[nxt.dst] >= 0 && !type_is_xmm(nxt.tid) &&
+                       type_sizeof(nxt.tid) == 8 && nxt.imm == inst.imm + 8 &&
+                       g_ra_reg[inst.dst] != g_ra_reg[nxt.dst] {
+                        a64_ldp64(g_ra_reg[inst.dst], g_ra_reg[nxt.dst], ar, inst.imm)
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            a64_emit_typed_load(inst.dst, ar, inst.imm, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.Store {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            // Contiguous 8B GPR STP pairing
+            if inst.b >= 0 && g_ra_reg[inst.b] >= 0 && !type_is_xmm(inst.tid) &&
+               type_sizeof(inst.tid) == 8 && (inst.imm & 7) == 0 && inst.imm >= -512 && inst.imm <= 504 {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                if j < cnt {
+                    let nxt = &g_ir[start + j]
+                    if nxt.op == IROp.Store && nxt.a == inst.a && nxt.b >= 0 && g_ra_reg[nxt.b] >= 0 &&
+                       !type_is_xmm(nxt.tid) && type_sizeof(nxt.tid) == 8 && nxt.imm == inst.imm + 8 {
+                        a64_stp64(g_ra_reg[inst.b], g_ra_reg[nxt.b], ar, inst.imm)
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+            a64_emit_typed_store(ar, inst.imm, inst.b, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.LoadIdx {
+            let base_r = a64_load_gpr(inst.a, A64_S0)
+            let idx_r  = a64_load_gpr(inst.b, A64_S1)
+            let sc = inst.aux
+            let lsz = type_sizeof(inst.tid)
+            // 1-instruction ARMv8.0-A scaled register-offset load when disp == 0 and scale matches 1 or elem size
+            if inst.imm == 0 && (sc == 1 || sc == lsz) {
+                let sbit: i64 = (sc == lsz && lsz > 1) as i64
+                let lk = g_types[inst.tid].kind
+                if lk == TypeKind.F32 || lk == TypeKind.F64 || type_is_simd(inst.tid) {
+                    var dv: i64 = 0
+                    if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { dv = g_ra_reg[inst.dst] }
+                    if lk == TypeKind.F32      { a64_ldr_f32_reg(dv, base_r, idx_r, sbit) }
+                    else if lk == TypeKind.F64 { a64_ldr_f64_reg(dv, base_r, idx_r, sbit) }
+                    else                       { a64_ldr_v128_reg(dv, base_r, idx_r, sbit) }
+                    if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv) }
+                } else {
+                    var dr: i64 = A64_S0
+                    if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+                    if lk == TypeKind.I8                         { a64_ldrsb_reg(dr, base_r, idx_r) }
+                    else if lk == TypeKind.U8 || lk == TypeKind.Bool { a64_ldrb_reg(dr, base_r, idx_r) }
+                    else if lk == TypeKind.I16                   { a64_ldrsh_reg(dr, base_r, idx_r, sbit) }
+                    else if lk == TypeKind.U16                   { a64_ldrh_reg(dr, base_r, idx_r, sbit) }
+                    else if lk == TypeKind.I32                   { a64_ldrsw_reg(dr, base_r, idx_r, sbit) }
+                    else if lk == TypeKind.U32                   { a64_ldr32_reg(dr, base_r, idx_r, sbit) }
+                    else                                         { a64_ldr64_reg(dr, base_r, idx_r, sbit) }
+                    if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+                }
+                i += 1
+                continue
+            }
+            if sc == 1      { a64_add_rr(A64_S0, base_r, idx_r) }
+            else if sc == 2 { a64_add_lsl(A64_S0, base_r, idx_r, 1) }
+            else if sc == 4 { a64_add_lsl(A64_S0, base_r, idx_r, 2) }
+            else if sc == 8 { a64_add_lsl(A64_S0, base_r, idx_r, 3) }
+            else if sc == 16 { a64_add_lsl(A64_S0, base_r, idx_r, 4) }
+            else if base_r == A64_S0 && idx_r == A64_S1 {
+                a64_mov_ri64(A64_S0, sc)
+                a64_mul(A64_S1, A64_S1, A64_S0)
+                a64_load_gpr_into(inst.a, A64_S0)
+                a64_add_rr(A64_S0, A64_S0, A64_S1)
+            } else {
+                var mul_r = A64_S1
+                if idx_r == A64_S1 { mul_r = A64_S0 }
+                a64_mov_ri64(mul_r, sc)
+                a64_mul(mul_r, idx_r, mul_r)
+                a64_add_rr(A64_S0, base_r, mul_r)
+            }
+            a64_emit_typed_load(inst.dst, A64_S0, inst.imm, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.StoreIdx {
+            let base_r = a64_load_gpr(inst.a, A64_S0)
+            let idx_r  = a64_load_gpr(inst.b, A64_S1)
+            let sc = inst.aux
+            let ssz = type_sizeof(inst.tid)
+            let sk = g_types[inst.tid].kind
+            let is_fp_st = (sk == TypeKind.F32 || sk == TypeKind.F64 || type_is_simd(inst.tid))
+            let val_needs_scr = (g_ra_reg[inst.sret] < 0)
+            let both_scr_busy = (base_r == A64_S0 && idx_r == A64_S1)
+            // 1-instruction ARMv8.0-A scaled register-offset store when disp == 0, scale matches, and val load cannot clobber base/idx (even on >32KB frames where A64_S1 is addr scratch)
+            if inst.imm == 0 && (sc == 1 || sc == ssz) && !(val_needs_scr && (both_scr_busy || idx_r == A64_S1)) {
+                let sbit: i64 = (sc == ssz && ssz > 1) as i64
+                if is_fp_st {
+                    let vv = a64_load_fp(inst.sret, 0)
+                    if sk == TypeKind.F32      { a64_str_f32_reg(vv, base_r, idx_r, sbit) }
+                    else if sk == TypeKind.F64 { a64_str_f64_reg(vv, base_r, idx_r, sbit) }
+                    else                       { a64_str_v128_reg(vv, base_r, idx_r, sbit) }
+                } else {
+                    var v_scr = A64_S1
+                    if base_r == A64_S1 || idx_r == A64_S1 { v_scr = A64_S0 }
+                    let vr = a64_load_gpr(inst.sret, v_scr)
+                    if ssz == 1      { a64_strb_reg(vr, base_r, idx_r) }
+                    else if ssz == 2 { a64_strh_reg(vr, base_r, idx_r, sbit) }
+                    else if ssz == 4 { a64_str32_reg(vr, base_r, idx_r, sbit) }
+                    else             { a64_str64_reg(vr, base_r, idx_r, sbit) }
+                }
+                i += 1
+                continue
+            }
+            if sc == 1      { a64_add_rr(A64_S0, base_r, idx_r) }
+            else if sc == 2 { a64_add_lsl(A64_S0, base_r, idx_r, 1) }
+            else if sc == 4 { a64_add_lsl(A64_S0, base_r, idx_r, 2) }
+            else if sc == 8 { a64_add_lsl(A64_S0, base_r, idx_r, 3) }
+            else if sc == 16 { a64_add_lsl(A64_S0, base_r, idx_r, 4) }
+            else if both_scr_busy {
+                a64_mov_ri64(A64_S0, sc)
+                a64_mul(A64_S1, A64_S1, A64_S0)
+                a64_load_gpr_into(inst.a, A64_S0)
+                a64_add_rr(A64_S0, A64_S0, A64_S1)
+            } else {
+                var mul_r = A64_S1
+                if idx_r == A64_S1 { mul_r = A64_S0 }
+                a64_mov_ri64(mul_r, sc)
+                a64_mul(mul_r, idx_r, mul_r)
+                a64_add_rr(A64_S0, base_r, mul_r)
+            }
+            a64_emit_typed_store(A64_S0, inst.imm, inst.sret, inst.tid)
+            i += 1
+            continue
+        }
+        if op == IROp.Memcpy {
+            a64_load_gpr_into(inst.a, A64_X0)
+            a64_load_gpr_into(inst.b, A64_X1)
+            a64_emit_memcpy_x0_x1(inst.imm)
+            i += 1
+            continue
+        }
+        if op == IROp.Memzero {
+            a64_load_gpr_into(inst.a, A64_X0)
+            a64_emit_memzero_x0(inst.imm)
+            i += 1
+            continue
+        }
+
+        // --- Integer Binary (3-Address + Imm12 + Bitmask Imm + Intra-Hot TBZ/TBNZ + True 32-bit W ALU) ---
+        if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let is_u32 = (inst.tid == TID_U32)
+            var did_imm: bool = false
+            if (op == IROp.Add || op == IROp.Sub) && inst.b >= 0 && (g_ra_is_imm32[inst.b] & 1) != 0 {
+                let imm = g_ra_cval[inst.b]
+                if is_u32 {
+                    if op == IROp.Add { a64_add32_imm(dr, ar, imm) }
+                    else              { a64_sub32_imm(dr, ar, imm) }
+                } else {
+                    if op == IROp.Add { a64_add_imm(dr, ar, imm) }
+                    else              { a64_sub_imm(dr, ar, imm) }
+                }
+                did_imm = true
+            } else if (op == IROp.And || op == IROp.Or || op == IROp.Xor) && inst.b >= 0 &&
+                      (g_ra_is_imm32[inst.b] != 0 || g_ra_remat_kind[inst.b] == 1) {
+                var cval: i64 = g_ra_cval[inst.b]
+                if g_ra_is_imm32[inst.b] == 0 { cval = g_ra_remat_val[inst.b] }
+                let cu = cval as u64
+                var is64_bm: i64 = 1
+                if is_u32 { is64_bm = 0 }
+                let bm = a64_encode_bitmask_imm(cu, is64_bm)
+                // Intra-hot TBZ/TBNZ (or TST+B.cond fallback) fusion on single-use And(x, 1 << bit) -> BrZ/BrNZ
+                if op == IROp.And && bm >= 0 && cu != 0u64 && (cu & (cu - 1u64)) == 0u64 &&
+                   inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
+                    var bit: i64 = 0
+                    var tmp_u = cu
+                    while (tmp_u & 1u64) == 0u64 { tmp_u = tmp_u >> 1u64; bit += 1 }
+                    if type_sizeof(inst.tid) == 8 || bit < 32 {
+                        var j1 = i + 1
+                        while j1 < cnt && (g_ir[start + j1].op == IROp.Nop ||
+                                           (g_ir[start + j1].op == IROp.ConstI && g_ir[start + j1].dst >= 0 && g_ra_fold_imm[g_ir[start + j1].dst] != 0)) {
+                            j1 += 1
+                        }
+                        if j1 < cnt {
+                            let n1 = &g_ir[start + j1]
+                            if (n1.op == IROp.BrZ || n1.op == IROp.BrNZ) && n1.a == inst.dst {
+                                let want_z = (n1.op == IROp.BrZ)
+                                var pb: i64 = 0
+                                if !g_a64_long_br && cnt <= 1500 {
+                                    if want_z { pb = a64_tbz_patch(ar, bit) }
+                                    else      { pb = a64_tbnz_patch(ar, bit) }
+                                } else {
+                                    let bm64 = a64_encode_bitmask_imm(cu, 1)
+                                    a64_tst_imm(ar, bm64)
+                                    if want_z { pb = a64_b_cond_patch(A64_CC_EQ) }
+                                    else      { pb = a64_b_cond_patch(A64_CC_NE) }
+                                }
+                                ra_push_jmp_patch(pb, n1.imm)
+                                i = j1 + 1
+                                continue
+                            }
+                            if (n1.op == IROp.Eq || n1.op == IROp.Ne) && n1.a == inst.dst &&
+                               n1.b >= 0 && (g_ra_is_imm32[n1.b] & 1) != 0 && g_ra_cval[n1.b] == 0 &&
+                               n1.dst >= 0 && g_ra_fused_cmp[n1.dst] != 0 {
+                                var j2 = j1 + 1
+                                while j2 < cnt && (g_ir[start + j2].op == IROp.Nop ||
+                                                   (g_ir[start + j2].op == IROp.ConstI && g_ir[start + j2].dst >= 0 && g_ra_fold_imm[g_ir[start + j2].dst] != 0)) {
+                                    j2 += 1
+                                }
+                                if j2 < cnt {
+                                    let n2 = &g_ir[start + j2]
+                                    if (n2.op == IROp.BrZ || n2.op == IROp.BrNZ) && n2.a == n1.dst {
+                                        let want_z = (n1.op == IROp.Eq && n2.op == IROp.BrNZ) || (n1.op == IROp.Ne && n2.op == IROp.BrZ)
+                                        var pb: i64 = 0
+                                        if !g_a64_long_br && cnt <= 1500 {
+                                            if want_z { pb = a64_tbz_patch(ar, bit) }
+                                            else      { pb = a64_tbnz_patch(ar, bit) }
+                                        } else {
+                                            let bm64 = a64_encode_bitmask_imm(cu, 1)
+                                            a64_tst_imm(ar, bm64)
+                                            if want_z { pb = a64_b_cond_patch(A64_CC_EQ) }
+                                            else      { pb = a64_b_cond_patch(A64_CC_NE) }
+                                        }
+                                        ra_push_jmp_patch(pb, n2.imm)
+                                        i = j2 + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if bm >= 0 {
+                    if is_u32 {
+                        if op == IROp.And     { a64_and32_imm(dr, ar, bm) }
+                        else if op == IROp.Or { a64_orr32_imm(dr, ar, bm) }
+                        else                  { a64_eor32_imm(dr, ar, bm) }
+                    } else {
+                        if op == IROp.And     { a64_and_imm(dr, ar, bm) }
+                        else if op == IROp.Or { a64_orr_imm(dr, ar, bm) }
+                        else                  { a64_eor_imm(dr, ar, bm) }
+                    }
+                    did_imm = true
+                }
+            }
+            if !did_imm {
+                let br = a64_load_gpr(inst.b, A64_S1)
+                if is_u32 {
+                    if op == IROp.Add      { a64_add32_rr(dr, ar, br) }
+                    else if op == IROp.Sub { a64_sub32_rr(dr, ar, br) }
+                    else if op == IROp.And { a64_and32_rr(dr, ar, br) }
+                    else if op == IROp.Or  { a64_orr32_rr(dr, ar, br) }
+                    else                   { a64_eor32_rr(dr, ar, br) }
+                } else {
+                    if op == IROp.Add      { a64_add_rr(dr, ar, br) }
+                    else if op == IROp.Sub { a64_sub_rr(dr, ar, br) }
+                    else if op == IROp.And { a64_and_rr(dr, ar, br) }
+                    else if op == IROp.Or  { a64_orr_rr(dr, ar, br) }
+                    else                   { a64_eor_rr(dr, ar, br) }
+                }
+            }
+            if !is_u32 && (op == IROp.Add || op == IROp.Sub) {
+                a64_normalize_narrow(dr, dr, inst.tid)
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Multiply, High Multiply, Divide & Remainder (Erratum 835769 Safe: no MSUB) ---
+        if op == IROp.Mul || op == IROp.UMulHi || op == IROp.SMulHi {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            let br = a64_load_gpr(inst.b, A64_S1)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            if op == IROp.Mul {
+                if inst.tid == TID_U32 {
+                    a64_mul32(dr, ar, br)
+                } else {
+                    a64_mul(dr, ar, br)
+                    a64_normalize_narrow(dr, dr, inst.tid)
+                }
+            } else if op == IROp.UMulHi {
+                a64_umulh(dr, ar, br)
+            } else {
+                a64_smulh(dr, ar, br)
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+        if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            let br = a64_load_gpr(inst.b, A64_S1)
+            let sz = type_sizeof(inst.tid)
+            let is_u32 = (inst.tid == TID_U32)
+            if op == IROp.SDiv || op == IROp.UDiv {
+                var dr: i64 = A64_S0
+                if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+                if op == IROp.SDiv {
+                    if sz <= 4 { a64_sdiv32(dr, ar, br); a64_normalize_narrow(dr, dr, inst.tid) }
+                    else       { a64_sdiv(dr, ar, br) }
+                } else {
+                    if sz <= 4 { a64_udiv32(dr, ar, br); if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) } }
+                    else       { a64_udiv(dr, ar, br) }
+                }
+                if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+                i += 1
+                continue
+            }
+            // SRem / URem: separate DIV + MUL + SUB on baseline (Cortex-A53 Erratum 835769 safe);
+            // non-baseline MSUB strictly gated on (g_cpu_feats & ARM_FEAT_LSE) != 0 (Contract 4.4)!
+            let use_msub = (g_cpu_feats & ARM_FEAT_LSE) != 0
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 && g_ra_reg[inst.dst] != ar && g_ra_reg[inst.dst] != br {
+                dr = g_ra_reg[inst.dst]
+            }
+            var qr: i64 = A64_X0
+            if ar != A64_S0 && br != A64_S0 && dr != A64_S0 { qr = A64_S0 }
+            else if ar != A64_S1 && br != A64_S1 && dr != A64_S1 { qr = A64_S1 }
+            if op == IROp.SRem {
+                if sz <= 4 {
+                    a64_sdiv32(qr, ar, br)
+                    if use_msub { a64_msub32(dr, qr, br, ar) }
+                    else        { a64_mul32(qr, qr, br); a64_sub_rr(dr, ar, qr) }
+                    a64_normalize_narrow(dr, dr, inst.tid)
+                } else {
+                    a64_sdiv(qr, ar, br)
+                    if use_msub { a64_msub(dr, qr, br, ar) }
+                    else        { a64_mul(qr, qr, br); a64_sub_rr(dr, ar, qr) }
+                }
+            } else {
+                if sz <= 4 {
+                    a64_udiv32(qr, ar, br)
+                    if use_msub {
+                        a64_msub32(dr, qr, br, ar)
+                        if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) }
+                    } else {
+                        a64_mul32(qr, qr, br)
+                        if is_u32 { a64_sub32_rr(dr, ar, qr) }
+                        else      { a64_sub_rr(dr, ar, qr); a64_normalize_narrow(dr, dr, inst.tid) }
+                    }
+                } else {
+                    a64_udiv(qr, ar, br)
+                    if use_msub { a64_msub(dr, qr, br, ar) }
+                    else        { a64_mul(qr, qr, br); a64_sub_rr(dr, ar, qr) }
+                }
+            }
+            if g_ra_reg[inst.dst] < 0 || dr != g_ra_reg[inst.dst] { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Shifts (64-bit & 32-bit, Immediate & Variable + Shifted-Register ALU/CMP Fusion) ---
+        if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let is32 = (type_sizeof(inst.tid) <= 4)
+            let is_u32 = (inst.tid == TID_U32)
+            if inst.b >= 0 && (g_ra_is_imm32[inst.b] & 1) != 0 {
+                let sh = g_ra_cval[inst.b]
+                // Single-use 64-bit shifted-register ALU/CMP fusion (ARMv8.0-A: 1 insn instead of 2!)
+                if !is32 && (sh & 63) > 0 && inst.dst >= 0 && g_ra_def_cnt[inst.dst] == 1 && g_ra_use_cnt[inst.dst] == 1 {
+                    var j = i + 1
+                    while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                    if j < cnt {
+                        let nxt = &g_ir[start + j]
+                        let nop = nxt.op
+                        var st: i64 = 0
+                        if op == IROp.Shr      { st = 1 }
+                        else if op == IROp.Sar { st = 2 }
+                        let sh6 = sh & 63
+                        if (nop == IROp.Add || nop == IROp.Sub || nop == IROp.And || nop == IROp.Or || nop == IROp.Xor) &&
+                           type_sizeof(nxt.tid) == 8 && nxt.a != nxt.b &&
+                           (nxt.b == inst.dst || (nop != IROp.Sub && nxt.a == inst.dst)) {
+                            var other_v = nxt.a
+                            if nxt.a == inst.dst { other_v = nxt.b }
+                            let or_r = a64_load_gpr(other_v, A64_S1)
+                            var ndr: i64 = A64_S0
+                            if g_ra_reg[nxt.dst] >= 0 { ndr = g_ra_reg[nxt.dst] }
+                            if nop == IROp.Add      { a64_add_sh(ndr, or_r, ar, st, sh6) }
+                            else if nop == IROp.Sub { a64_sub_sh(ndr, or_r, ar, st, sh6) }
+                            else if nop == IROp.And { a64_and_sh(ndr, or_r, ar, st, sh6) }
+                            else if nop == IROp.Or  { a64_orr_sh(ndr, or_r, ar, st, sh6) }
+                            else                    { a64_eor_sh(ndr, or_r, ar, st, sh6) }
+                            if g_ra_reg[nxt.dst] < 0 { a64_store_gpr_from(nxt.dst, ndr) }
+                            i = j + 1
+                            continue
+                        } else if nop >= IROp.Eq && nop <= IROp.UGe && nxt.b == inst.dst && nxt.a != inst.dst {
+                            let lr_r = a64_load_gpr(nxt.a, A64_S1)
+                            a64_cmp_sh(lr_r, ar, st, sh6)
+                            let cc = a64_cmp_cc_int(nop)
+                            if nxt.dst >= 0 && g_ra_fused_cmp[nxt.dst] != 0 {
+                                var j2 = j + 1
+                                while j2 < cnt && g_ir[start + j2].op == IROp.Nop { j2 += 1 }
+                                if j2 < cnt {
+                                    let n2 = &g_ir[start + j2]
+                                    if n2.op == IROp.BrZ || n2.op == IROp.BrNZ {
+                                        var bcc = cc
+                                        if n2.op == IROp.BrZ { bcc = cc ^ 1 }
+                                        let p = a64_b_cond_patch(bcc)
+                                        ra_push_jmp_patch(p, n2.imm)
+                                        i = j2 + 1
+                                        continue
+                                    } else if n2.op == IROp.Select {
+                                        if n2.tid == TID_F32 || n2.tid == TID_F64 {
+                                            var ft_s: i64 = 0
+                                            if n2.tid == TID_F64 { ft_s = 1 }
+                                            let av_s = a64_load_fp(n2.b, 0)
+                                            let bv_s = a64_load_fp(n2.aux, 1)
+                                            var dv_s: i64 = 0
+                                            if g_ra_reg[n2.dst] >= 0 { dv_s = g_ra_reg[n2.dst] }
+                                            a64_fcsel(ft_s, dv_s, av_s, bv_s, cc)
+                                            if g_ra_reg[n2.dst] < 0 { a64_store_fp_from(n2.dst, dv_s) }
+                                        } else {
+                                            let tb = a64_load_gpr(n2.b, A64_S0)
+                                            let fb = a64_load_gpr(n2.aux, A64_S1)
+                                            var sdr: i64 = A64_S0
+                                            if g_ra_reg[n2.dst] >= 0 { sdr = g_ra_reg[n2.dst] }
+                                            a64_csel(sdr, tb, fb, cc)
+                                            if g_ra_reg[n2.dst] < 0 { a64_store_gpr_from(n2.dst, sdr) }
+                                        }
+                                        i = j2 + 1
+                                        continue
+                                    }
+                                }
+                            }
+                            var cdr: i64 = A64_S0
+                            if g_ra_reg[nxt.dst] >= 0 { cdr = g_ra_reg[nxt.dst] }
+                            a64_cset(cdr, cc)
+                            if g_ra_reg[nxt.dst] < 0 { a64_store_gpr_from(nxt.dst, cdr) }
+                            i = j + 1
+                            continue
+                        }
+                    }
+                }
+                if is32 {
+                    if op == IROp.Shl      { a64_lsl32_imm(dr, ar, sh) }
+                    else if op == IROp.Shr { a64_lsr32_imm(dr, ar, sh) }
+                    else                   { a64_asr32_imm(dr, ar, sh) }
+                    if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) }
+                } else {
+                    if op == IROp.Shl      { a64_lsl_imm(dr, ar, sh) }
+                    else if op == IROp.Shr { a64_lsr_imm(dr, ar, sh) }
+                    else                   { a64_asr_imm(dr, ar, sh) }
+                }
+            } else {
+                let br = a64_load_gpr(inst.b, A64_S1)
+                if is32 {
+                    if op == IROp.Shl      { a64_lslv32(dr, ar, br) }
+                    else if op == IROp.Shr { a64_lsrv32(dr, ar, br) }
+                    else                   { a64_asrv32(dr, ar, br) }
+                    if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) }
+                } else {
+                    if op == IROp.Shl      { a64_lslv(dr, ar, br) }
+                    else if op == IROp.Shr { a64_lsrv(dr, ar, br) }
+                    else                   { a64_asrv(dr, ar, br) }
+                }
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Bit Rotates (32-bit & 64-bit, strict ARMv8.0-A EXTR / RORV) ---
+        if op == IROp.Rol || op == IROp.Ror {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let is32 = (type_sizeof(inst.tid) <= 4)
+            let is_u32 = (inst.tid == TID_U32)
+            if inst.b >= 0 && (g_ra_is_imm32[inst.b] & 1) != 0 &&
+               g_ra_cval[inst.b] >= 0 && g_ra_cval[inst.b] <= 63 {
+                let k = g_ra_cval[inst.b]
+                if is32 {
+                    let r = k & 31
+                    if r == 0 {
+                        a64_mov32_rr(dr, ar)
+                    } else if op == IROp.Ror {
+                        enc_a64_extr(dr, ar, ar, r, 0)
+                    } else {
+                        enc_a64_extr(dr, ar, ar, 32 - r, 0)
+                    }
+                    if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) }
+                } else {
+                    let r = k & 63
+                    if r == 0 {
+                        a64_mov_rr(dr, ar)
+                    } else if op == IROp.Ror {
+                        enc_a64_extr(dr, ar, ar, r, 1)
+                    } else {
+                        enc_a64_extr(dr, ar, ar, 64 - r, 1)
+                    }
+                }
+            } else {
+                let br = a64_load_gpr(inst.b, A64_S1)
+                if is32 {
+                    if op == IROp.Ror {
+                        a64_rorv32(dr, ar, br)
+                    } else {
+                        a64_neg32(A64_S1, br)
+                        a64_rorv32(dr, ar, A64_S1)
+                    }
+                    if !is_u32 { a64_normalize_narrow(dr, dr, inst.tid) }
+                } else {
+                    if op == IROp.Ror {
+                        a64_rorv(dr, ar, br)
+                    } else {
+                        a64_neg(A64_S1, br)
+                        a64_rorv(dr, ar, A64_S1)
+                    }
+                }
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Integer Unary ---
+        if op == IROp.Neg || op == IROp.BitNot || op == IROp.LNot {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            let is_u32 = (inst.tid == TID_U32)
+            if op == IROp.Neg {
+                if is_u32 { a64_neg32(dr, ar) }
+                else      { a64_neg(dr, ar); a64_normalize_narrow(dr, dr, inst.tid) }
+            } else if op == IROp.BitNot {
+                if is_u32 { a64_mvn32(dr, ar) }
+                else      { a64_mvn(dr, ar); a64_normalize_narrow(dr, dr, inst.tid) }
+            } else {
+                a64_cmp_imm(ar, 0)
+                a64_cset(dr, A64_CC_EQ)
+            }
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Integer Comparisons (with Fused CBZ/CBNZ, Cmp+Branch & Cmp+Select) ---
+        if op >= IROp.Eq && op <= IROp.UGe {
+            let ar = a64_load_gpr(inst.a, A64_S0)
+            // 1-instruction CBZ / CBNZ fusion for `Eq/Ne(x, 0) + BrZ/BrNZ`!
+            if (op == IROp.Eq || op == IROp.Ne) && inst.dst >= 0 && g_ra_fused_cmp[inst.dst] != 0 &&
+               inst.b >= 0 && (g_ra_is_imm32[inst.b] & 1) != 0 && g_ra_cval[inst.b] == 0 {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                let nxt = &g_ir[start + j]
+                if nxt.op == IROp.BrZ || nxt.op == IROp.BrNZ {
+                    let want_zero = (op == IROp.Eq && nxt.op == IROp.BrNZ) || (op == IROp.Ne && nxt.op == IROp.BrZ)
+                    var p: i64 = 0
+                    if want_zero { p = a64_cbz_patch(ar) }
+                    else         { p = a64_cbnz_patch(ar) }
+                    ra_push_jmp_patch(p, nxt.imm)
+                    i = j + 1
+                    continue
+                }
+            }
+            if inst.b >= 0 && (g_ra_is_imm32[inst.b] & 1) != 0 {
+                a64_cmp_imm(ar, g_ra_cval[inst.b])
+            } else {
+                let br = a64_load_gpr(inst.b, A64_S1)
+                a64_cmp_rr(ar, br)
+            }
+            let cc = a64_cmp_cc_int(op)
+            if inst.dst >= 0 && g_ra_fused_cmp[inst.dst] != 0 {
+                var j = i + 1
+                while j < cnt && g_ir[start + j].op == IROp.Nop { j += 1 }
+                let nxt = &g_ir[start + j]
+                if nxt.op == IROp.BrZ || nxt.op == IROp.BrNZ {
+                    var bcc = cc
+                    if nxt.op == IROp.BrZ { bcc = cc ^ 1 }
+                    let p = a64_b_cond_patch(bcc)
+                    ra_push_jmp_patch(p, nxt.imm)
+                    i = j + 1
+                    continue
+                } else if nxt.op == IROp.Select {
+                    if nxt.tid == TID_F32 || nxt.tid == TID_F64 {
+                        var ft_s: i64 = 0
+                        if nxt.tid == TID_F64 { ft_s = 1 }
+                        let av_s = a64_load_fp(nxt.b, 0)
+                        let bv_s = a64_load_fp(nxt.aux, 1)
+                        var dv_s: i64 = 0
+                        if g_ra_reg[nxt.dst] >= 0 { dv_s = g_ra_reg[nxt.dst] }
+                        a64_fcsel(ft_s, dv_s, av_s, bv_s, cc)
+                        if g_ra_reg[nxt.dst] < 0 { a64_store_fp_from(nxt.dst, dv_s) }
+                    } else {
+                        let tb = a64_load_gpr(nxt.b, A64_S0)
+                        let fb = a64_load_gpr(nxt.aux, A64_S1)
+                        var dr: i64 = A64_S0
+                        if g_ra_reg[nxt.dst] >= 0 { dr = g_ra_reg[nxt.dst] }
+                        a64_csel(dr, tb, fb, cc)
+                        if g_ra_reg[nxt.dst] < 0 { a64_store_gpr_from(nxt.dst, dr) }
+                    }
+                    i = j + 1
+                    continue
+                }
+            }
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            a64_cset(dr, cc)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        if op >= IROp.FAdd && op <= IROp.FMax {
+            let ni_fp = a64_emit_scalar_fp_op(inst, op, start, cnt, i)
+            if ni_fp >= 0 { i = ni_fp; continue }
+        }
+        if (op >= IROp.VSplat && op <= IROp.VEqMask) || (op >= IROp.VShlI && op <= IROp.VShuf) {
+            if a64_emit_simd_op(inst, op) { i += 1; continue }
+        }
+
+        // --- Type Conversions (Cast) ---
+        if op == IROp.Cast {
+            let src_tid = inst.imm
+            let dst_tid = inst.tid
+            let sf = type_is_float(src_tid)
+            let df = type_is_float(dst_tid)
+            if sf && df {
+                let sv = a64_load_fp(inst.a, 0)
+                var dv: i64 = 0
+                if g_ra_reg[inst.dst] >= 0 { dv = g_ra_reg[inst.dst] }
+                if src_tid == TID_F32 && dst_tid == TID_F64      { a64_fcvt_d_s(dv, sv) }
+                else if src_tid == TID_F64 && dst_tid == TID_F32 { a64_fcvt_s_d(dv, sv) }
+                else if dst_tid == TID_F32                       { a64_fmov_ff(0, dv, sv) }
+                else                                             { a64_fmov_ff(1, dv, sv) }
+                if g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv) }
+            } else if !sf && df {
+                let sr = a64_load_gpr(inst.a, A64_S0)
+                var dv: i64 = 0
+                if g_ra_reg[inst.dst] >= 0 { dv = g_ra_reg[inst.dst] }
+                var ft: i64 = 0
+                if dst_tid == TID_F64 { ft = 1 }
+                if type_is_unsigned(src_tid) { a64_ucvtf(ft, dv, sr) }
+                else                         { a64_scvtf(ft, dv, sr) }
+                if g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv) }
+            } else if sf && !df {
+                let sv = a64_load_fp(inst.a, 0)
+                var dr: i64 = A64_S0
+                if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+                var ft: i64 = 0
+                if src_tid == TID_F64 { ft = 1 }
+                if type_is_unsigned(dst_tid) { a64_fcvtzu(ft, dr, sv) }
+                else                         { a64_fcvtzs(ft, dr, sv) }
+                a64_normalize_narrow(dr, dr, dst_tid)
+                if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            } else {
+                let sr = a64_load_gpr(inst.a, A64_S0)
+                var dr: i64 = A64_S0
+                if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+                if g_types[dst_tid].kind == TypeKind.Bool {
+                    a64_cmp_imm(sr, 0)
+                    a64_cset(dr, A64_CC_NE)
+                } else {
+                    a64_normalize_narrow(dr, sr, dst_tid)
+                }
+                if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            }
+            i += 1
+            continue
+        }
+
+        // --- Branchless Conditional Select ---
+        if op == IROp.Select {
+            let cr = a64_load_gpr(inst.a, A64_S0)
+            a64_cmp_imm(cr, 0)
+            if inst.tid == TID_F32 || inst.tid == TID_F64 {
+                var ft_s: i64 = 0
+                if inst.tid == TID_F64 { ft_s = 1 }
+                let av_s = a64_load_fp(inst.b, 0)
+                let bv_s = a64_load_fp(inst.aux, 1)
+                var dv_s: i64 = 0
+                if g_ra_reg[inst.dst] >= 0 { dv_s = g_ra_reg[inst.dst] }
+                a64_fcsel(ft_s, dv_s, av_s, bv_s, A64_CC_NE)
+                if g_ra_reg[inst.dst] < 0 { a64_store_fp_from(inst.dst, dv_s) }
+                i += 1
+                continue
+            }
+            let tb = a64_load_gpr(inst.b, A64_S0)
+            let fb = a64_load_gpr(inst.aux, A64_S1)
+            var dr: i64 = A64_S0
+            if g_ra_reg[inst.dst] >= 0 { dr = g_ra_reg[inst.dst] }
+            a64_csel(dr, tb, fb, A64_CC_NE)
+            if g_ra_reg[inst.dst] < 0 { a64_store_gpr_from(inst.dst, dr) }
+            i += 1
+            continue
+        }
+
+        // --- Control Flow ---
+        if op == IROp.Jmp {
+            let p = a64_b_patch()
+            ra_push_jmp_patch(p, inst.imm)
+            i += 1
+            continue
+        }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            let cr = a64_load_gpr(inst.a, A64_S0)
+            var p: i64 = 0
+            if op == IROp.BrZ { p = a64_cbz_patch(cr) }
+            else              { p = a64_cbnz_patch(cr) }
+            ra_push_jmp_patch(p, inst.imm)
+            i += 1
+            continue
+        }
+        if op == IROp.Switch {
+            let sw = &g_sw_tbls[inst.imm]
+            a64_load_gpr_into(inst.a, A64_S0)
+            if sw.min_val > 0 && sw.min_val <= 4095 {
+                a64_sub_imm(A64_S0, A64_S0, sw.min_val)
+            } else if sw.min_val < 0 && -sw.min_val <= 4095 {
+                a64_add_imm(A64_S0, A64_S0, -sw.min_val)
+            } else if sw.min_val != 0 {
+                a64_mov_ri64(A64_S1, sw.min_val)
+                a64_sub_rr(A64_S0, A64_S0, A64_S1)
+            }
+            if sw.span <= 4095 {
+                a64_cmp_imm(A64_S0, sw.span)
+            } else {
+                a64_mov_ri64(A64_S1, sw.span)
+                a64_cmp_rr(A64_S0, A64_S1)
+            }
+            let p_def = a64_b_cond_patch(A64_CC_CS)
+            ra_push_jmp_patch(p_def, sw.def_lbl)
+            buf_align(&g_rodata, 4)
+            let ro_off = g_rodata.len
+            var sk: i64 = 0
+            while sk < sw.span {
+                buf_u32(&g_rodata, 0)
+                sk += 1
+            }
+            // W2.5 1-ADRP Table-Relative Switch (Tier-0 x16/x17 only; drops adr self!)
+            let p_ro = a64_adrp_add(A64_S1)
+            add_reloc_fmt(RelocKind.Rodata, RelocFmt.Arm64AdrpAdd, p_ro, ro_off)
+            a64_ldrsw_reg(A64_S0, A64_S1, A64_S0, 1)
+            a64_add_rr(A64_S1, A64_S1, A64_S0)
+            a64_br(A64_S1)
+            ra_push_sw_patch(ro_off, ro_off, inst.imm)
+            i += 1
+            continue
+        }
+
+        // --- Calls & Syscall ---
+        if op == IROp.Arg {
+            pass_arg_reserve(acnt + 1)
+            g_pass_arg_a[acnt] = inst.a
+            g_pass_arg_b[acnt] = inst.tid
+            acnt += 1
+            i += 1
+            continue
+        }
+        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            // W3.3: Sibling / Self Tail-Call Optimization on AArch64 (all restored regs x19..30/d8..15 disjoint from x0..7/v0..7)
+            if op == IROp.Call && g_opt_level >= 1 && !fn_has_local_addr && !fn_use_sret {
+                let callee = inst.imm
+                if callee >= 0 && callee < g_func_cnt && g_funcs[callee].defined != 0 &&
+                   a64_effective_abi(g_funcs[callee].abi) == a64_effective_abi(g_funcs[fi].abi) &&
+                   !type_is_aggregate(inst.tid) {
+                    var j_ret = i + 1
+                    var mv_dst: i64 = -1
+                    while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Mov &&
+                       inst.dst >= 0 && g_ir[start + j_ret].a == inst.dst &&
+                       g_ir[start + j_ret].tid == inst.tid {
+                        mv_dst = g_ir[start + j_ret].dst
+                        j_ret += 1
+                        while j_ret < cnt && g_ir[start + j_ret].op == IROp.Nop { j_ret += 1 }
+                    }
+                    if j_ret < cnt && g_ir[start + j_ret].op == IROp.Ret {
+                        let ri = &g_ir[start + j_ret]
+                        var ret_match: bool = false
+                        if ri.tid == TID_VOID && ri.a < 0 {
+                            ret_match = true
+                        } else if ri.tid == inst.tid && !type_is_aggregate(ri.tid) &&
+                                  ((inst.dst >= 0 && ri.a == inst.dst) || (mv_dst >= 0 && ri.a == mv_dst)) {
+                            ret_match = true
+                        }
+                        if ret_match {
+                            var args_ok: bool = true
+                            var nic: i64 = 0; var nfc: i64 = 0
+                            var ai: i64 = 0
+                            while ai < acnt {
+                                let at = g_pass_arg_b[ai]
+                                if type_is_aggregate(at) { args_ok = false; break }
+                                if type_is_xmm(at) { nfc += 1 } else { nic += 1 }
+                                ai += 1
+                            }
+                            if nic > 8 || nfc > 8 { args_ok = false }
+                            if args_ok {
+                                var pg_dst: [16]i64
+                                var pg_sr: [16]i64
+                                var pg_sv: [16]i64
+                                var pg_cnt: i64 = 0
+                                var pf_dst: [16]i64
+                                var pf_sr: [16]i64
+                                var pf_sv: [16]i64
+                                var pf_cnt: i64 = 0
+                                var gi: i64 = 0; var xi: i64 = 0
+                                ai = 0
+                                while ai < acnt {
+                                    let av = g_pass_arg_a[ai]
+                                    if type_is_xmm(g_pass_arg_b[ai]) {
+                                        pf_dst[pf_cnt] = xi
+                                        pf_sr[pf_cnt] = g_ra_reg[av]
+                                        pf_sv[pf_cnt] = av
+                                        pf_cnt += 1
+                                        xi += 1
+                                    } else {
+                                        pg_dst[pg_cnt] = gi
+                                        pg_sr[pg_cnt] = g_ra_reg[av]
+                                        pg_sv[pg_cnt] = av
+                                        pg_cnt += 1
+                                        gi += 1
+                                    }
+                                    ai += 1
+                                }
+                                if pg_cnt > 0 { a64_emit_parallel_copy_gpr(&pg_dst[0], &pg_sr[0], &pg_sv[0], pg_cnt, false) }
+                                if pf_cnt > 0 { a64_emit_parallel_copy_fp(&pf_dst[0], &pf_sr[0], &pf_sv[0], pf_cnt) }
+                                if !is_frameless_leaf {
+                                    var roff = fp_save_start
+                                    var tk: i64 = 0
+                                    while tk + 1 < cs_fp_cnt {
+                                        a64_ldp_f64(cs_fps[tk], cs_fps[tk + 1], A64_FP, roff)
+                                        roff += 16; tk += 2
+                                    }
+                                    if tk < cs_fp_cnt { a64_ldr_f64(cs_fps[tk], A64_FP, roff) }
+                                    roff = 16
+                                    tk = 0
+                                    while tk + 1 < cs_gpr_cnt {
+                                        a64_ldp64(cs_gprs[tk], cs_gprs[tk + 1], A64_FP, roff)
+                                        roff += 16; tk += 2
+                                    }
+                                    if tk < cs_gpr_cnt { a64_ldr64(cs_gprs[tk], A64_FP, roff) }
+                                    if g_arm_fp_off <= 504 {
+                                        a64_ldp64(A64_FP, A64_LR, A64_SP, g_arm_fp_off)
+                                    } else {
+                                        a64_mov_rr(A64_S0, A64_FP)
+                                        a64_ldp64(A64_FP, A64_LR, A64_S0, 0)
+                                    }
+                                    a64_add_any(A64_SP, A64_SP, g_arm_frame_sz)
+                                }
+                                let ptco = a64_b_patch()
+                                add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, ptco, callee)
+                                acnt = 0
+                                i = j_ret + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // W3.5: Save live caller-saved vregs to dedicated fixed frame slots BEFORE call arg setup,
+            // and restore AFTER call.dst is stored (call.dst reg strictly excluded from sg/sf!)
+            var sg: u64 = 0
+            var sf: u64 = 0
+            while cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] < i { cur_call_idx += 1 }
+            if cur_call_idx < g_ra_call_cnt && g_ra_call_pos[cur_call_idx] == i {
+                sg = g_ra_call_save_gpr[cur_call_idx]
+                sf = g_ra_call_save_fp[cur_call_idx]
+                cur_call_idx += 1
+            }
+            if sg != 0 {
+                var cgr: [32]i64
+                var cgc: i64 = 0
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sg & (1u64 << (sr as u64))) != 0 { cgr[cgc] = sr; cgc += 1 }
+                    sr += 1
+                }
+                var ci2: i64 = 0
+                while ci2 < cgc {
+                    let r1 = cgr[ci2]
+                    let o1 = g_ra_csave_gpr_off[r1]
+                    if ci2 + 1 < cgc && g_ra_csave_gpr_off[cgr[ci2 + 1]] == o1 + 8 && o1 >= 0 && o1 <= 504 && (o1 & 7) == 0 {
+                        a64_stp64(r1, cgr[ci2 + 1], A64_FP, o1)
+                        ci2 += 2
+                    } else {
+                        a64_str64(r1, A64_FP, o1)
+                        ci2 += 1
+                    }
+                }
+            }
+            if sf != 0 {
+                var cfr: [32]i64
+                var cfc: i64 = 0
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sf & (1u64 << (sr as u64))) != 0 { cfr[cfc] = sr; cfc += 1 }
+                    sr += 1
+                }
+                var ci2: i64 = 0
+                while ci2 < cfc {
+                    let r1 = cfr[ci2]
+                    let o1 = g_ra_csave_fp_off[r1]
+                    if ci2 + 1 < cfc && g_ra_csave_fp_off[cfr[ci2 + 1]] == o1 + 16 && o1 >= 0 && o1 <= 1008 && (o1 & 15) == 0 {
+                        a64_stp_v128(r1, cfr[ci2 + 1], A64_FP, o1)
+                        ci2 += 2
+                    } else {
+                        a64_str_v128(r1, A64_FP, o1)
+                        ci2 += 1
+                    }
+                }
+            }
+            a64_emit_call_or_syscall(inst, g_pass_arg_a, g_pass_arg_b, acnt)
+            if sg != 0 {
+                var cgr: [32]i64
+                var cgc: i64 = 0
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sg & (1u64 << (sr as u64))) != 0 { cgr[cgc] = sr; cgc += 1 }
+                    sr += 1
+                }
+                var ci2: i64 = 0
+                while ci2 < cgc {
+                    let r1 = cgr[ci2]
+                    let o1 = g_ra_csave_gpr_off[r1]
+                    if ci2 + 1 < cgc && g_ra_csave_gpr_off[cgr[ci2 + 1]] == o1 + 8 && o1 >= 0 && o1 <= 504 && (o1 & 7) == 0 {
+                        a64_ldp64(r1, cgr[ci2 + 1], A64_FP, o1)
+                        ci2 += 2
+                    } else {
+                        a64_ldr64(r1, A64_FP, o1)
+                        ci2 += 1
+                    }
+                }
+            }
+            if sf != 0 {
+                var cfr: [32]i64
+                var cfc: i64 = 0
+                var sr: i64 = 0
+                while sr < 32 {
+                    if (sf & (1u64 << (sr as u64))) != 0 { cfr[cfc] = sr; cfc += 1 }
+                    sr += 1
+                }
+                var ci2: i64 = 0
+                while ci2 < cfc {
+                    let r1 = cfr[ci2]
+                    let o1 = g_ra_csave_fp_off[r1]
+                    if ci2 + 1 < cfc && g_ra_csave_fp_off[cfr[ci2 + 1]] == o1 + 16 && o1 >= 0 && o1 <= 1008 && (o1 & 15) == 0 {
+                        a64_ldp_v128(r1, cfr[ci2 + 1], A64_FP, o1)
+                        ci2 += 2
+                    } else {
+                        a64_ldr_v128(r1, A64_FP, o1)
+                        ci2 += 1
+                    }
+                }
+            }
+            acnt = 0
+            i += 1
+            continue
+        }
+
+        if op == IROp.Asm {
+            a64_emit_asm_op(inst)
+            i += 1; continue
+        }
+        if (op >= IROp.BoundsTrap && op <= IROp.ShlOvfTrap) || (op >= IROp.MemCheckRange && op <= IROp.FetchBoundsBase) {
+            let ni_mc = a64_emit_mem_check_op(inst, op, start, cnt, i)
+            if ni_mc >= 0 { i = ni_mc; continue }
+        }
+
+        // --- Return ---
+        if op == IROp.Ret {
+            if inst.a >= 0 && inst.tid != TID_VOID {
+                if type_is_aggregate(inst.tid) {
+                    let sz = type_sizeof(inst.tid)
+                    if fn_use_sret {
+                        a64_load_gpr_into(inst.a, A64_X1)
+                        a64_ldr64(A64_X0, A64_FP, g_sret_slot_off)
+                        a64_emit_memcpy_x0_x1(sz)
+                    } else {
+                        a64_load_gpr_into(inst.a, A64_X8)
+                        var esz: i64 = 0
+                        let hcnt = a64_hfa_info(inst.tid, &esz)
+                        if hcnt > 0 {
+                            var hi: i64 = 0
+                            while hi < hcnt {
+                                if esz == 4      { a64_ldr_f32(hi, A64_X8, hi * 4) }
+                                else if esz == 8 { a64_ldr_f64(hi, A64_X8, hi * 8) }
+                                else             { a64_ldr_v128(hi, A64_X8, hi * 16) }
+                                hi += 1
+                            }
+                        } else {
+                            var rem0 = sz
+                            if rem0 > 8 { rem0 = 8 }
+                            a64_load_le_bytes(A64_X0, A64_X8, 0, rem0)
+                            if sz > 8 {
+                                a64_load_le_bytes(A64_X1, A64_X8, 8, sz - 8)
+                            }
+                        }
+                    }
+                } else if type_is_xmm(inst.tid) {
+                    a64_load_fp_into(inst.a, 0)
+                } else {
+                    let hr = g_ra_reg[inst.a]
+                    if hr >= 0 {
+                        if inst.tid != TID_BOOL { a64_normalize_narrow(A64_X0, hr, inst.tid) }
+                        else                    { a64_mov_rr(A64_X0, hr) }
+                    } else {
+                        a64_load_gpr_into(inst.a, A64_X0)
+                        if inst.tid != TID_BOOL { a64_normalize_narrow(A64_X0, A64_X0, inst.tid) }
+                    }
+                }
+            }
+            if form_b_active && i <= form_b_ret_idx && fb_ret_cnt < 16 {
+                let p = a64_b_patch()
+                fb_ret_patches[fb_ret_cnt] = p
+                fb_ret_cnt += 1
+            } else if i != cnt - 1 {
+                if is_frameless_leaf {
+                    a64_ret()
+                } else {
+                    let p = a64_b_patch()
+                    ra_push_ret_patch(p)
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if op >= IROp.AtomicLoad && op <= IROp.AtomicFence {
+            if a64_emit_atomic_op(inst, op) { i += 1; continue }
+        }
+
+        i += 1
+    }
+
+    // --- Epilogue ---
+    let epilogue_off = g_code.len
+    var rp: i64 = 0
+    while rp < g_ret_patch_cnt {
+        a64_patch_branch(g_ret_patch_off[rp], epilogue_off)
+        rp += 1
+    }
+
+    // Patch all internal label branches
+    var jp: i64 = 0
+    while jp < g_jmp_patch_cnt {
+        let po = g_jmp_patch_off[jp]
+        let tgt = g_lbl_code_off[g_jmp_patch_lbl[jp]]
+        a64_patch_branch(po, tgt)
+        jp += 1
+    }
+
+    // Patch .rodata jump tables with (target_code_off - table_ro_off); emitters add (text_vaddr - ro_vaddr)
+    var sp: i64 = 0
+    while sp < g_sw_patch_cnt {
+        let sw = &g_sw_tbls[g_sw_patch_idx[sp]]
+        let ro = g_sw_patch_ro[sp]
+        var sk: i64 = 0
+        while sk < sw.span {
+            let tgt = g_lbl_code_off[g_sw_lbls[sw.entry_start + sk]]
+            buf_patch32(&g_rodata, ro + sk * 4, tgt - ro)
+            sk += 1
+        }
+        add_sw_reloc(ro, sw.span)
+        sp += 1
+    }
+
+    if is_frameless_leaf {
+        a64_ret()
+    } else {
+        // Restore callee-saved FP d8..d15
+        var roff = fp_save_start
+        k = 0
+        while k + 1 < cs_fp_cnt {
+            a64_ldp_f64(cs_fps[k], cs_fps[k + 1], A64_FP, roff)
+            roff += 16
+            k += 2
+        }
+        if k < cs_fp_cnt {
+            a64_ldr_f64(cs_fps[k], A64_FP, roff)
+        }
+
+        // Restore callee-saved GPRs x19..x28
+        roff = 16
+        k = 0
+        while k + 1 < cs_gpr_cnt {
+            a64_ldp64(cs_gprs[k], cs_gprs[k + 1], A64_FP, roff)
+            roff += 16
+            k += 2
+        }
+        if k < cs_gpr_cnt {
+            a64_ldr64(cs_gprs[k], A64_FP, roff)
+        }
+
+        // Restore (x29, x30) and deallocate bottom-anchored frame
+        if g_arm_fp_off <= 504 {
+            a64_ldp64(A64_FP, A64_LR, A64_SP, g_arm_fp_off)
+        } else {
+            a64_mov_rr(A64_S0, A64_FP)
+            a64_ldp64(A64_FP, A64_LR, A64_S0, 0)
+        }
+        a64_add_any(A64_SP, A64_SP, g_arm_frame_sz)
+        a64_ret()
+    }
+
+    // Form-B fast epilogue (restores ONLY x29/x30 + SP, zero callee-save loads!)
+    if form_b_active && fb_ret_cnt > 0 {
+        let fb_ep_off = g_code.len
+        var fbi: i64 = 0
+        while fbi < fb_ret_cnt {
+            a64_patch_branch(fb_ret_patches[fbi], fb_ep_off)
+            fbi += 1
+        }
+        if g_arm_fp_off <= 504 {
+            a64_ldp64(A64_FP, A64_LR, A64_SP, g_arm_fp_off)
+        } else {
+            a64_mov_rr(A64_S0, A64_FP)
+            a64_ldp64(A64_FP, A64_LR, A64_S0, 0)
+        }
+        a64_add_any(A64_SP, A64_SP, g_arm_frame_sz)
+        a64_ret()
+    }
+
+    // Form-A E_fast frameless early-return stub (0 frame setup, 0 callee-saves, bare `ret`!)
+    if ef_active && ef_jcc_patch >= 0 {
+        a64_patch_branch(ef_jcc_patch, g_code.len)
+        if ef_ret_kind == 1 {
+            a64_mov_ri64(A64_X0, ef_ret_val)
+            if ef_ret_tid != TID_BOOL { a64_normalize_narrow(A64_X0, A64_X0, ef_ret_tid) }
+        } else if ef_ret_kind == 2 {
+            if ef_ret_tid != TID_BOOL { a64_normalize_narrow(A64_X0, ef_ret_val, ef_ret_tid) }
+            else                      { a64_mov_rr(A64_X0, ef_ret_val) }
+        } else if ef_ret_kind == 3 {
+            if ef_ret_val != 0 {
+                if ef_ret_tid == TID_F32 { a64_fmov_ff(0, 0, ef_ret_val) }
+                else                     { a64_fmov_ff(1, 0, ef_ret_val) }
+            }
+        } else if ef_ret_kind == 4 {
+            let b32 = (ef_ret_val as u64) & 0xFFFFFFFFu64
+            if b32 == 0u64 {
+                a64_fmov_s_w(0, A64_XZR)
+            } else {
+                let fimm = a64_encode_fmov_imm8(b32, false)
+                if fimm >= 0 { a64_fmov_imm(0, 0, fimm) }
+                else { a64_mov_ri64(A64_S0, ef_ret_val & 0xFFFFFFFF); a64_fmov_s_w(0, A64_S0) }
+            }
+        } else if ef_ret_kind == 5 {
+            let b64 = ef_ret_val as u64
+            if b64 == 0u64 {
+                a64_fmov_d_x(0, A64_XZR)
+            } else {
+                let fimm = a64_encode_fmov_imm8(b64, true)
+                if fimm >= 0 { a64_fmov_imm(1, 0, fimm) }
+                else { a64_mov_ri64(A64_S0, ef_ret_val); a64_fmov_d_x(0, A64_S0) }
+            }
+        }
+        a64_ret()
+    }
+
+    a64_emit_cold_stubs(fi)
+    g_a64_long_br = false
+    g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
+}
+

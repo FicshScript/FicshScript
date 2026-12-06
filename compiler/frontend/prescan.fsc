@@ -1,0 +1,770 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Top-Level Pre-Scanner (Pass 2a: decl shells & templates, Pass 2b: full resolution) ---
+// --- Duplicate top-level declaration detection ---
+// Pass 2a records every cfg-enabled top-level declaration by module, namespace and name, and rejects a
+// second one. Without this, a repeated const/enum/type alias sent Pass 2b into an endless loop (it jumps
+// back to the first declaration's end), and a repeated fn/struct/var was accepted with one copy silently
+// shadowing the other.
+const DECL_NS_TYPE: i64 = 1    // struct, union, enum, type alias, generic struct
+const DECL_NS_VALUE: i64 = 2   // const, global var, fn, extern fn, generic fn
+
+const DECL_KIND_CONST: i64 = 1
+const DECL_KIND_VAR: i64 = 2
+const DECL_KIND_FN: i64 = 3
+const DECL_KIND_EXTERN_FN: i64 = 4
+const DECL_KIND_GENERIC_FN: i64 = 5
+const DECL_KIND_STRUCT: i64 = 6
+const DECL_KIND_UNION: i64 = 7
+const DECL_KIND_GENERIC_STRUCT: i64 = 8
+const DECL_KIND_ENUM: i64 = 9
+const DECL_KIND_TYPE_ALIAS: i64 = 10
+
+struct DeclSeen {
+    mod_hash: u64,
+    name_hash: u64,
+    ns: i64,        // 0 = empty slot
+    kind: i64,
+    tok_pos: i64,   // token index of the declared name
+}
+
+var g_decl_seen: *DeclSeen
+var g_decl_seen_mask: i64 = 0
+var g_decl_seen_cnt: i64 = 0
+
+fn decl_kind_name(kind: i64) -> *const u8 {
+    if kind == DECL_KIND_CONST { return "const" }
+    if kind == DECL_KIND_VAR { return "global var" }
+    if kind == DECL_KIND_FN { return "fn" }
+    if kind == DECL_KIND_EXTERN_FN { return "extern fn" }
+    if kind == DECL_KIND_GENERIC_FN { return "generic fn" }
+    if kind == DECL_KIND_STRUCT { return "struct" }
+    if kind == DECL_KIND_UNION { return "union" }
+    if kind == DECL_KIND_GENERIC_STRUCT { return "generic struct" }
+    if kind == DECL_KIND_ENUM { return "enum" }
+    if kind == DECL_KIND_TYPE_ALIAS { return "type alias" }
+    return "declaration"
+}
+
+// Slot holding (mh, nh, ns), or the empty slot where it belongs.
+fn decl_seen_slot(mh: u64, nh: u64, ns: i64) -> i64 {
+    let h = nh ^ (mh * 0x9E3779B97F4A7C15u64) ^ (ns as u64)
+    var slot = (h as i64) & g_decl_seen_mask
+    while g_decl_seen[slot].ns != 0 {
+        let e = &g_decl_seen[slot]
+        if e.ns == ns && e.name_hash == nh && e.mod_hash == mh { return slot }
+        slot = (slot + 1) & g_decl_seen_mask
+    }
+    return slot
+}
+
+fn decl_seen_grow() {
+    let old = g_decl_seen
+    let old_len = g_decl_seen_mask + 1
+    var new_len: i64 = 1024
+    if old != null { new_len = old_len * 2 }
+    g_decl_seen = mmap_alloc_buf(new_len, sizeof(DeclSeen)) as *DeclSeen
+    g_decl_seen_mask = new_len - 1
+    if old == null { return }
+    var i: i64 = 0
+    while i < old_len {
+        if old[i].ns != 0 {
+            let s = decl_seen_slot(old[i].mod_hash, old[i].name_hash, old[i].ns)
+            g_decl_seen[s].mod_hash = old[i].mod_hash
+            g_decl_seen[s].name_hash = old[i].name_hash
+            g_decl_seen[s].ns = old[i].ns
+            g_decl_seen[s].kind = old[i].kind
+            g_decl_seen[s].tok_pos = old[i].tok_pos
+        }
+        i += 1
+    }
+    sys_munmap(old as *u8, align_up(old_len * sizeof(DeclSeen), 4096))
+}
+
+fn decl_die_duplicate(kind: i64, pos: i64, prev_kind: i64, prev_pos: i64) {
+    let t = &g_toks[pos]
+    let p = &g_toks[prev_pos]
+    if g_diag_json != 0 {
+        print_cstr("{\"severity\":\"error\",\"code\":\"compile\",\"file\":")
+        if t.file != null {
+            print_cstr("\"")
+            let rf = src_path_real(t.file)
+            json_str_body(rf, cstr_len(rf))
+            print_cstr("\"")
+        } else {
+            print_cstr("null")
+        }
+        json_key_i64("line", t.line); json_key_i64("col", t.col)
+        json_key_i64("endLine", t.line); json_key_i64("endCol", t.col + t.len)
+        print_cstr(",\"message\":\"duplicate declaration of ")
+        let kn = decl_kind_name(kind)
+        json_str_body(kn, cstr_len(kn))
+        print_cstr(" '")
+        json_str_body(t.ptr, t.len)
+        print_cstr("'\"")
+        if t.len > 0 && t.ptr != null {
+            print_cstr(",\"near\":\"")
+            json_str_body(t.ptr, t.len)
+            print_cstr("\"")
+        }
+        if p.line > 0 { json_key_i64("relatedLine", p.line) }
+        if p.file != null {
+            print_cstr(",\"relatedFile\":\"")
+            let prf = src_path_real(p.file)
+            json_str_body(prf, cstr_len(prf))
+            print_cstr("\"")
+        }
+        print_cstr("}\n")
+        sys_exit(1)
+    }
+    eprint_cstr("ficshc error [")
+    if t.file != null { eprint_cstr(t.file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(t.line)
+    eprint_cstr("]: duplicate declaration of ")
+    eprint_cstr(decl_kind_name(kind))
+    eprint_cstr(" '")
+    eprint_str(t.ptr, t.len)
+    eprint_cstr("' (previous ")
+    eprint_cstr(decl_kind_name(prev_kind))
+    eprint_cstr(" declaration at ")
+    if p.file != null { eprint_cstr(p.file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(p.line)
+    eprint_cstr(")\n")
+    sys_exit(1)
+}
+
+// Record the top-level declaration whose name token is at name_pos; die if its module already declares
+// that name in the same namespace.
+fn decl_note(mh: u64, ns: i64, kind: i64, name_pos: i64) {
+    if name_pos < 0 || name_pos >= g_tok_cnt { return }
+    let nt = &g_toks[name_pos]
+    if nt.kind != TokKind.Ident { return }
+    let nh = fnv1a(nt.ptr, nt.len)
+    if g_decl_seen == null || (g_decl_seen_cnt + 1) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
+    let slot = decl_seen_slot(mh, nh, ns)
+    if g_decl_seen[slot].ns != 0 {
+        if kind == DECL_KIND_FN && g_decl_seen[slot].kind == DECL_KIND_FN &&
+           nt.file != null && cstr_eq(nt.file, "<ficsh_rt>") &&
+           g_decl_seen[slot].tok_pos >= 0 && g_decl_seen[slot].tok_pos < g_tok_cnt &&
+           g_toks[g_decl_seen[slot].tok_pos].file != null &&
+           cstr_eq(g_toks[g_decl_seen[slot].tok_pos].file, "<ficsh_rt_decls>") {
+            g_decl_seen[slot].tok_pos = name_pos
+            return
+        }
+        decl_die_duplicate(kind, name_pos, g_decl_seen[slot].kind, g_decl_seen[slot].tok_pos)
+    }
+    g_decl_seen[slot].mod_hash = mh
+    g_decl_seen[slot].name_hash = nh
+    g_decl_seen[slot].ns = ns
+    g_decl_seen[slot].kind = kind
+    g_decl_seen[slot].tok_pos = name_pos
+    g_decl_seen_cnt += 1
+}
+
+fn prescan_program() {
+    prescan_from(0)
+}
+
+fn prescan_from(start_pos: i64) {
+    // Pass 2a: Pre-register all structs/unions, generic templates, enums, type aliases, and const shells
+    // so cross-file and forward references resolve cleanly regardless of import order.
+    g_tok_pos = start_pos
+    var when_depth_2a: i64 = 0
+    while tok_kind() != TokKind.Eof {
+        parse_attrs_mode(true)
+        let k = tok_kind()
+        if k == TokKind.Eof { break }
+        validate_attrs_for_decl(k)
+        if k == TokKind.KwWhen {
+            enter_top_when(&when_depth_2a)
+            continue
+        }
+        if k == TokKind.RBrace && when_depth_2a > 0 {
+            tok_adv()
+            when_depth_2a -= 1
+            skip_when_else_chain()
+            continue
+        }
+        let mh = cur_mod_hash()
+
+        if k == TokKind.KwImport {
+            tok_adv()
+            if tok_kind() == TokKind.Ident { tok_adv() }
+            while tok_kind() == TokKind.Dot { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+            if tok_kind() == TokKind.KwAs { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+            continue
+        }
+
+        if k == TokKind.KwType {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
+                tok_adv()
+                if tok_kind() == TokKind.Assign {
+                    decl_note(mh, DECL_NS_TYPE, DECL_KIND_TYPE_ALIAS, name_pos)
+                    tok_adv()
+                    let rhs_pos = g_tok_pos
+                    if alias_find_idx_mod(mh, nh) < 0 {
+                        alias_register_mod(mh, nh, rhs_pos)
+                    }
+                    skip_type_syntax()
+                }
+            }
+            continue
+        }
+
+        if k == TokKind.KwConst {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
+                tok_adv()
+                var type_pos: i64 = -1
+                if tok_kind() == TokKind.Colon {
+                    tok_adv()
+                    type_pos = g_tok_pos
+                    skip_type_syntax()
+                }
+                if tok_kind() == TokKind.Assign {
+                    decl_note(mh, DECL_NS_VALUE, DECL_KIND_CONST, name_pos)
+                    tok_adv()
+                    let expr_pos = g_tok_pos
+                    if const_find_mod(mh, nh) < 0 {
+                        consts_ensure_cap(g_const_cnt + 1)
+                        let ci = g_const_cnt
+                        g_const_cnt += 1
+                        g_consts[ci].name_hash = nh
+                        g_consts[ci].mod_hash = mh
+                        g_consts[ci].val = 0
+                        g_consts[ci].type_id = TID_I64
+                        g_consts[ci].is_float = 0
+                        g_consts[ci].is_rodata = 0
+                        g_consts[ci].type_tok_pos = type_pos
+                        g_consts[ci].expr_tok_pos = expr_pos
+                        g_consts[ci].end_tok_pos = -1
+                        g_consts[ci].state = 0
+                        const_ht_put(nh, ci)
+                    }
+                    skip_top_init_expr()
+                }
+            }
+            continue
+        }
+
+        if k == TokKind.KwEnum {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                let nt = cur_tok()
+                let eh = fnv1a(nt.ptr, nt.len)
+                let name_pos = g_tok_pos
+                tok_adv()
+                if tok_kind() == TokKind.LBrace {
+                    decl_note(mh, DECL_NS_TYPE, DECL_KIND_ENUM, name_pos)
+                    let body_pos = g_tok_pos
+                    skip_balanced_braces()
+                    if enum_find_info_mod(mh, eh) < 0 {
+                        enum_register_mod(mh, eh, body_pos, g_tok_pos)
+                    }
+                }
+            }
+            continue
+        }
+
+        if k == TokKind.KwStruct || k == TokKind.KwUnion {
+            let is_u: i64 = (k == TokKind.KwUnion) as i64
+            tok_adv()
+            if tok_kind() != TokKind.Ident { continue }
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            let name_pos = g_tok_pos
+            tok_adv()
+            if tok_kind() == TokKind.LBrack {
+                // Generic struct template: struct Vec[T] { ... }
+                decl_note(mh, DECL_NS_TYPE, DECL_KIND_GENERIC_STRUCT, name_pos)
+                gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
+                let ti = g_gen_tmpl_cnt
+                g_gen_tmpl_cnt += 1
+                g_gen_tmpls[ti].kind = 0
+                g_gen_tmpls[ti].name_hash = nh
+                g_gen_tmpls[ti].mod_hash = mh
+                g_gen_tmpls[ti].tok_pos = g_tok_pos
+                g_gen_tmpls[ti].is_packed = g_attr.is_packed
+                g_gen_tmpls[ti].align_val = g_attr.align_val
+                tok_adv() // '['
+                var tp: i64 = 0
+                while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                    if tp > 0 {
+                        tok_expect(TokKind.Comma, "expected ',' in generic params")
+                        if tok_kind() == TokKind.RBrack { break }
+                    }
+                    if tp >= MAX_GEN_TPARAMS { tok_die("too many generic type parameters (maximum 8)") }
+                    g_gen_tmpls[ti].tparam_hash[tp] = fnv1a(cur_tok().ptr, cur_tok().len)
+                    tp += 1
+                    tok_adv()
+                }
+                g_gen_tmpls[ti].tparam_cnt = tp
+                tok_expect(TokKind.RBrack, "expected ']'")
+                skip_balanced_braces()
+                continue
+            }
+            if tok_kind() == TokKind.LBrace {
+                // Only bodies conflict; a bodiless forward declaration may precede its definition.
+                var skind = DECL_KIND_STRUCT
+                if is_u != 0 { skind = DECL_KIND_UNION }
+                decl_note(mh, DECL_NS_TYPE, skind, name_pos)
+            }
+            let rsid = struct_register_mod(mh, nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
+            g_structs[rsid].body_tok_pos = g_tok_pos
+            if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
+            continue
+        }
+
+        if k == TokKind.KwVar {
+            tok_adv()
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_VAR, g_tok_pos)
+                tok_adv()
+            }
+            if tok_kind() == TokKind.Colon { tok_adv(); skip_type_syntax() }
+            if tok_kind() == TokKind.Assign { tok_adv(); skip_top_init_expr() }
+            continue
+        }
+
+        if k == TokKind.KwExtern {
+            tok_adv()
+            if tok_kind() == TokKind.Str { tok_adv() }
+            if tok_kind() == TokKind.KwFn { tok_adv() }
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_EXTERN_FN, g_tok_pos)
+                tok_adv()
+            }
+            if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+            if tok_kind() == TokKind.Arrow { tok_adv(); skip_inline_attrs(); skip_type_syntax() }
+            continue
+        }
+
+        if k == TokKind.KwFn {
+            if peek_kind(2) == TokKind.LBrack {
+                // Generic function template: fn swap[T](...) { ... }
+                tok_adv() // 'fn'
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_GENERIC_FN, g_tok_pos)
+                let nt = cur_tok()
+                let nh = fnv1a(nt.ptr, nt.len)
+                tok_adv() // name
+                gen_tmpls_ensure_cap(g_gen_tmpl_cnt + 1)
+                let ti = g_gen_tmpl_cnt
+                g_gen_tmpl_cnt += 1
+                g_gen_tmpls[ti].kind = 1
+                g_gen_tmpls[ti].name_hash = nh
+                g_gen_tmpls[ti].mod_hash = mh
+                g_gen_tmpls[ti].tok_pos = g_tok_pos
+                g_gen_tmpls[ti].inline_hint = g_attr.inline_hint
+                g_gen_tmpls[ti].abi = g_attr.abi
+                g_gen_tmpls[ti].alloc_role = g_attr.alloc_role
+                g_gen_tmpls[ti].alloc_arg = g_attr.alloc_arg
+                g_gen_tmpls[ti].alloc_domain = g_attr.alloc_domain
+                g_gen_tmpls[ti].alloc_size_arg_p1 = g_attr.alloc_size_arg_p1
+                g_gen_tmpls[ti].alloc_flags = g_attr.alloc_flags
+                g_gen_tmpls[ti].res_kind = g_attr.res_kind
+                g_gen_tmpls[ti].res_fail = g_attr.res_fail
+                g_gen_tmpls[ti].res_arg = g_attr.res_arg
+                g_gen_tmpls[ti].contract_start = g_attr.contract_start
+                g_gen_tmpls[ti].contract_cnt = g_attr.contract_cnt
+                g_gen_tmpls[ti].no_bounds = g_attr.no_bounds
+                g_gen_tmpls[ti].mem_suppress = g_attr.mem_suppress
+                tok_adv() // '['
+                var tp: i64 = 0
+                while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                    if tp > 0 {
+                        tok_expect(TokKind.Comma, "expected ',' in generic fn params")
+                        if tok_kind() == TokKind.RBrack { break }
+                    }
+                    if tp >= MAX_GEN_TPARAMS { tok_die("too many generic type parameters (maximum 8)") }
+                    g_gen_tmpls[ti].tparam_hash[tp] = fnv1a(cur_tok().ptr, cur_tok().len)
+                    tp += 1
+                    tok_adv()
+                }
+                g_gen_tmpls[ti].tparam_cnt = tp
+                tok_expect(TokKind.RBrack, "expected ']'")
+                skip_balanced_parens()
+                if tok_kind() == TokKind.Arrow {
+                    tok_adv()
+                    while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
+                }
+                skip_balanced_braces()
+                continue
+            }
+            tok_adv() // 'fn'
+            if tok_kind() == TokKind.Ident {
+                decl_note(mh, DECL_NS_VALUE, DECL_KIND_FN, g_tok_pos)
+                tok_adv()
+            }
+            if tok_kind() == TokKind.LParen { skip_balanced_parens() }
+            if tok_kind() == TokKind.Arrow { tok_adv(); skip_inline_attrs(); skip_type_syntax() }
+            if tok_kind() == TokKind.LBrace { skip_balanced_braces() }
+            continue
+        }
+
+        if k == TokKind.LBrace {
+            skip_balanced_braces()
+            continue
+        }
+        tok_adv()
+    }
+    if when_depth_2a != 0 {
+        tok_die("unclosed 'when' block (missing '}')")
+    }
+
+    // Pass 2b: Resolve consts, enums, type aliases, struct layouts, globals, externs, fns
+    g_tok_pos = start_pos
+    var when_depth_2b: i64 = 0
+    while tok_kind() != TokKind.Eof {
+        parse_attrs()
+        let k = tok_kind()
+        if k == TokKind.Eof { break }
+        validate_attrs_for_decl(k)
+        if k == TokKind.KwWhen {
+            enter_top_when(&when_depth_2b)
+            continue
+        }
+        if k == TokKind.RBrace && when_depth_2b > 0 {
+            tok_adv()
+            when_depth_2b -= 1
+            skip_when_else_chain()
+            continue
+        }
+        let mh = cur_mod_hash()
+
+        if k == TokKind.KwImport {
+            tok_adv()
+            tok_adv()
+            while tok_kind() == TokKind.Dot { tok_adv(); tok_adv() }
+            if tok_kind() == TokKind.KwAs { tok_adv(); tok_adv() }
+            continue
+        }
+
+        if k == TokKind.KwType {
+            tok_adv()
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            tok_expect(TokKind.Assign, "expected '=' in type alias")
+            let ai = alias_find_idx_mod(mh, nh)
+            if ai >= 0 {
+                ensure_alias_resolved(ai)
+                g_tok_pos = g_aliases[ai].end_tok_pos
+            } else {
+                alias_add_mod(mh, nh, parse_type())
+            }
+            continue
+        }
+
+        if k == TokKind.KwConst {
+            tok_adv()
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            var ctid: i64 = -1
+            if tok_kind() == TokKind.Colon {
+                tok_adv()
+                ctid = parse_type()
+            }
+            tok_expect(TokKind.Assign, "expected '=' in const declaration")
+            let ci = const_find_mod(mh, nh)
+            if ci >= 0 {
+                ensure_const_resolved(ci)
+                g_tok_pos = g_consts[ci].end_tok_pos
+            } else {
+                consts_ensure_cap(g_const_cnt + 1)
+                let nci = g_const_cnt
+                g_const_cnt += 1
+                g_consts[nci].name_hash = nh
+                g_consts[nci].mod_hash = mh
+                g_consts[nci].type_tok_pos = -1
+                g_consts[nci].expr_tok_pos = g_tok_pos
+                g_consts[nci].state = 0
+                const_ht_put(nh, nci)
+                if ctid >= 0 && type_is_aggregate(ctid) {
+                    ensure_type_laid_out(ctid)
+                    g_consts[nci].type_id = ctid
+                    buf_align(&g_rodata, type_alignof(ctid))
+                    let ro_off = g_rodata.len
+                    emit_const_init_into(&g_rodata, ctid)
+                    g_consts[nci].val = ro_off
+                    g_consts[nci].is_float = 0
+                    g_consts[nci].is_rodata = 1
+                    g_consts[nci].is_untyped = 0
+                    g_consts[nci].is_hi64 = 0
+                } else {
+                    var val = eval_const_expr()
+                    var is_f = g_const_is_float
+                    let expr_tid = g_const_expr_tid
+                    let is_hi = g_const_hi64
+                    var is_unt: i64 = 0
+                    if ctid < 0 {
+                        if expr_tid >= 0 { ctid = expr_tid }
+                        else if is_f != 0 { ctid = TID_F64; is_unt = 1 }
+                        else { ctid = TID_I64; is_unt = 1 }
+                    } else if type_is_float(ctid) {
+                        if is_f == 0 { val = f64_bits_from_i64(val) as i64 }
+                        is_f = 1
+                    }
+                    g_consts[nci].type_id = ctid
+                    g_consts[nci].val = val
+                    g_consts[nci].is_float = is_f
+                    g_consts[nci].is_rodata = 0
+                    g_consts[nci].is_untyped = is_unt
+                    g_consts[nci].is_hi64 = is_hi
+                }
+                g_consts[nci].end_tok_pos = g_tok_pos
+                g_consts[nci].state = 1
+            }
+            continue
+        }
+
+        if k == TokKind.KwEnum {
+            tok_adv()
+            let nt = cur_tok()
+            let eh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            let ei = enum_find_info_mod(mh, eh)
+            if ei >= 0 {
+                ensure_enum_resolved(ei)
+                g_tok_pos = g_enums[ei].end_tok_pos
+            } else {
+                tok_expect(TokKind.LBrace, "expected '{' in enum")
+                var next_val: i64 = 0
+                var vcnt: i64 = 0
+                while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+                    if vcnt > 0 {
+                        tok_expect(TokKind.Comma, "expected ',' between enum variants")
+                        if tok_kind() == TokKind.RBrace { break }
+                    }
+                    if tok_kind() != TokKind.Ident { tok_die("expected enum variant name") }
+                    let vt = cur_tok()
+                    let vh = fnv1a(vt.ptr, vt.len)
+                    tok_adv()
+                    if tok_kind() == TokKind.Assign {
+                        tok_adv()
+                        next_val = eval_const_expr()
+                    }
+                    enum_var_add_mod(mh, eh, vh, next_val)
+                    next_val += 1
+                    vcnt += 1
+                }
+                tok_expect(TokKind.RBrace, "expected '}' closing enum")
+            }
+            continue
+        }
+
+        if k == TokKind.KwStruct || k == TokKind.KwUnion {
+            let is_u: i64 = (k == TokKind.KwUnion) as i64
+            tok_adv()
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            if tok_kind() == TokKind.LBrack {
+                let gti = gen_tmpl_find_mod(0, mh, nh)
+                if gti >= 0 && g_attr.align_val > g_gen_tmpls[gti].align_val {
+                    g_gen_tmpls[gti].align_val = g_attr.align_val
+                }
+                skip_balanced_brackets()
+                skip_balanced_braces()
+                continue
+            }
+            let sid = struct_find_mod(mh, nh)
+            if sid >= 0 && g_structs[sid].laid_out == 0 && g_attr.align_val > g_structs[sid].explicit_align {
+                g_structs[sid].explicit_align = g_attr.align_val
+            }
+            parse_struct_body(sid, is_u)
+            continue
+        }
+
+        if k == TokKind.KwVar {
+            tok_adv()
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            tok_expect(TokKind.Colon, "expected ':' in global var")
+            let gtid = parse_type()
+            ensure_type_laid_out(gtid)
+            let gsz = type_sizeof(gtid)
+            var gal = type_alignof(gtid)
+            if g_attr.align_val > gal { gal = g_attr.align_val }
+            if gal < 8 { gal = 8 }
+            globals_ensure_cap(g_global_cnt + 1)
+            let gi = g_global_cnt
+            g_global_cnt += 1
+            g_globals[gi].name_hash = nh
+            g_globals[gi].mod_hash = mh
+            global_ht_put(nh, gi)
+            g_globals[gi].name_ptr = nt.ptr
+            g_globals[gi].name_len = nt.len
+            g_globals[gi].type_id = gtid
+
+            if tok_kind() == TokKind.Assign {
+                tok_adv()
+                let init_pos = g_tok_pos
+                if type_is_aggregate(gtid) {
+                    buf_align(&g_data_buf, gal)
+                    g_globals[gi].data_off = g_data_buf.len
+                    g_globals[gi].bss_off = 0
+                    g_globals[gi].has_init = 1
+                    emit_const_init_into(&g_data_buf, gtid)
+                    continue
+                }
+                let init_v = eval_const_expr()
+                check_const_init_type(gtid, init_v, init_pos, "type mismatch in global var initializer")
+                var iv = init_v
+                if gtid == TID_F32 { iv = f64_bits_to_f32_bits(iv as u64) as i64 }
+                g_globals[gi].init_val = iv
+                if iv != 0 {
+                    g_globals[gi].has_init = 1
+                    buf_align(&g_data_buf, gal)
+                    g_globals[gi].data_off = g_data_buf.len
+                    g_globals[gi].bss_off = 0
+                    if gsz == 1      { buf_u8(&g_data_buf, iv) }
+                    else if gsz == 2 { buf_u16(&g_data_buf, iv) }
+                    else if gsz == 4 { buf_u32(&g_data_buf, iv) }
+                    else             { buf_u64(&g_data_buf, iv) }
+                    continue
+                }
+            }
+            // Zero-initialized in .bss
+            g_globals[gi].has_init = 0
+            g_bss_size = align_up(g_bss_size, gal)
+            g_globals[gi].bss_off = g_bss_size
+            g_globals[gi].data_off = 0
+            var alloc_sz = gsz
+            if alloc_sz < 8 { alloc_sz = 8 }
+            g_bss_size += alloc_sz
+            continue
+        }
+
+        if k == TokKind.KwExtern {
+            tok_adv()
+            if tok_kind() != TokKind.Str {
+                tok_die("expected library string after 'extern'")
+            }
+            let lib_tok = cur_tok()
+            let lib_name = str_dup_cstr(lib_tok.ptr, lib_tok.len)
+            tok_adv()
+            tok_expect(TokKind.KwFn, "expected 'fn' in extern declaration")
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            var sym_name = g_attr.link_name
+            if sym_name == null { sym_name = str_dup_cstr(nt.ptr, nt.len) }
+            tok_adv()
+            var pstart: i64 = 0
+            var pcnt: i64 = 0
+            var rtid: i64 = TID_VOID
+            var is_var: i64 = 0
+            var sigc: FnSigContracts
+            parse_fn_sig_contracts(&pstart, &pcnt, &rtid, &is_var, true, &sigc)
+            let ei = extern_fn_add_mod(mh, nh, sym_name, lib_name, rtid, g_attr.abi)
+            g_ext_fns[ei].mod_hash = mh
+            g_ext_fns[ei].param_start = pstart
+            g_ext_fns[ei].param_cnt = pcnt
+            g_ext_fns[ei].is_variadic = is_var
+            g_ext_fns[ei].alloc_role = sigc.alloc_role
+            g_ext_fns[ei].alloc_arg = sigc.alloc_arg
+            g_ext_fns[ei].alloc_domain = sigc.alloc_domain
+            g_ext_fns[ei].alloc_size_arg_p1 = sigc.alloc_size_arg_p1
+            g_ext_fns[ei].alloc_flags = sigc.alloc_flags
+            g_ext_fns[ei].res_kind = sigc.res_kind
+            g_ext_fns[ei].res_fail = sigc.res_fail
+            g_ext_fns[ei].res_arg = sigc.res_arg
+            g_ext_fns[ei].contract_start = sigc.contract_start
+            g_ext_fns[ei].contract_cnt = sigc.contract_cnt
+            continue
+        }
+
+        if k == TokKind.KwFn {
+            tok_adv()
+            let nt = cur_tok()
+            let nh = fnv1a(nt.ptr, nt.len)
+            tok_adv()
+            if tok_kind() == TokKind.LBrack {
+                skip_balanced_brackets()
+                skip_balanced_parens()
+                if tok_kind() == TokKind.Arrow {
+                    tok_adv()
+                    while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
+                }
+                skip_balanced_braces()
+                continue
+            }
+            var pstart: i64 = 0
+            var pcnt: i64 = 0
+            var rtid: i64 = TID_VOID
+            var dummy_var: i64 = 0
+            var sigc: FnSigContracts
+            parse_fn_sig_contracts(&pstart, &pcnt, &rtid, &dummy_var, false, &sigc)
+            var fi: i64 = -1
+            let is_rt_body = (nt.file != null && cstr_eq(nt.file, "<ficsh_rt>"))
+            let is_rt_decl = (nt.file != null && cstr_eq(nt.file, "<ficsh_rt_decls>"))
+            if is_rt_body {
+                let prev_fi = func_find_mod(mh, nh)
+                if prev_fi >= 0 && g_funcs[prev_fi].is_runtime_fn != 0 {
+                    fi = prev_fi
+                }
+            }
+            if fi < 0 {
+                funcs_ensure_cap(g_func_cnt + 1)
+                fi = g_func_cnt
+                g_func_cnt += 1
+                g_funcs[fi].name_hash = nh
+                g_funcs[fi].mod_hash = mh
+                func_ht_put(nh, fi)
+            }
+            g_funcs[fi].name_ptr = nt.ptr
+            g_funcs[fi].file = nt.file
+            g_funcs[fi].name_len = nt.len
+            g_funcs[fi].ret_tid = rtid
+            g_funcs[fi].param_start = pstart
+            g_funcs[fi].param_cnt = pcnt
+            g_funcs[fi].abi = g_attr.abi
+            g_funcs[fi].inline_hint = g_attr.inline_hint
+            g_funcs[fi].is_hot = g_attr.is_hot
+            g_funcs[fi].is_cold = g_attr.is_cold
+            g_funcs[fi].alloc_role = sigc.alloc_role
+            g_funcs[fi].alloc_arg = sigc.alloc_arg
+            g_funcs[fi].alloc_domain = sigc.alloc_domain
+            g_funcs[fi].alloc_size_arg_p1 = sigc.alloc_size_arg_p1
+            g_funcs[fi].alloc_flags = sigc.alloc_flags
+            g_funcs[fi].res_kind = sigc.res_kind
+            g_funcs[fi].res_fail = sigc.res_fail
+            g_funcs[fi].res_arg = sigc.res_arg
+            g_funcs[fi].contract_start = sigc.contract_start
+            g_funcs[fi].contract_cnt = sigc.contract_cnt
+            g_funcs[fi].is_exported = g_attr.is_exported
+            g_funcs[fi].no_bounds = g_attr.no_bounds
+            g_funcs[fi].mem_suppress = g_attr.mem_suppress
+            g_funcs[fi].defined = 1
+            g_funcs[fi].is_live = 1
+            if is_rt_body || is_rt_decl {
+                g_funcs[fi].is_runtime_fn = 1
+            }
+            if str_eq_cstr(nt.ptr, nt.len, "main") {
+                g_main_fn_idx = fi
+            }
+            skip_balanced_braces()
+            continue
+        }
+
+        tok_die("unexpected top-level declaration")
+    }
+    if when_depth_2b != 0 {
+        tok_die("unclosed 'when' block (missing '}')")
+    }
+}

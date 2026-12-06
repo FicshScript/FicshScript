@@ -1,0 +1,694 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- First-Class @intrinsic(...) & Polymorphic @atomic_* Intrinsics ---
+fn atomic_validate_ptr_tid(ptr_tid: i64, allow_ptr_elem: bool, require_mut: bool, arg_pos: i64) -> i64 {
+    if !type_is_ptr(ptr_tid) {
+        tok_die_from(arg_pos, "atomic intrinsic requires a pointer argument (*T)")
+    }
+    if require_mut && (g_types[ptr_tid].flags & 1) != 0 {
+        tok_die_from(arg_pos, "cannot mutate through '*const' pointer in atomic operation")
+    }
+    let elem = g_types[ptr_tid].inner
+    let k = g_types[elem].kind
+    if k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.Bool ||
+       k == TypeKind.I16 || k == TypeKind.U16 ||
+       k == TypeKind.I32 || k == TypeKind.U32 ||
+       k == TypeKind.I64 || k == TypeKind.U64 {
+        return elem
+    }
+    if allow_ptr_elem && k == TypeKind.Ptr {
+        return elem
+    }
+    if allow_ptr_elem {
+        tok_die_from(arg_pos, "atomic operation requires naturally aligned 8/16/32/64-bit integer, bool, or pointer element")
+    }
+    tok_die_from(arg_pos, "atomic arithmetic/bitwise fetch operation requires 8/16/32/64-bit integer element")
+    return TID_I64
+}
+
+fn parse_atomic_ord_tag() -> i64 {
+    let pos = g_tok_pos
+    if tok_kind() != TokKind.Ident {
+        tok_die("expected atomic memory ordering (relaxed, acquire, release, acq_rel, or seq_cst)")
+    }
+    let t = cur_tok()
+    let p = t.ptr
+    let l = t.len
+    tok_adv()
+    if str_eq_cstr(p, l, "relaxed") { return ATOMIC_RELAXED }
+    if str_eq_cstr(p, l, "acquire") { return ATOMIC_ACQUIRE }
+    if str_eq_cstr(p, l, "release") { return ATOMIC_RELEASE }
+    if str_eq_cstr(p, l, "acq_rel") { return ATOMIC_ACQ_REL }
+    if str_eq_cstr(p, l, "seq_cst") { return ATOMIC_SEQ_CST }
+    tok_die_at(pos, "unknown atomic memory ordering (expected relaxed, acquire, release, acq_rel, or seq_cst)")
+    return ATOMIC_SEQ_CST
+}
+
+fn atomic_check_ord_load(ord: i64, ord_pos: i64) {
+    if ord != ATOMIC_RELAXED && ord != ATOMIC_ACQUIRE && ord != ATOMIC_SEQ_CST {
+        tok_die_from(ord_pos, "invalid memory ordering for @atomic_load (valid: relaxed, acquire, seq_cst)")
+    }
+}
+
+fn atomic_check_ord_store(ord: i64, ord_pos: i64) {
+    if ord != ATOMIC_RELAXED && ord != ATOMIC_RELEASE && ord != ATOMIC_SEQ_CST {
+        tok_die_from(ord_pos, "invalid memory ordering for @atomic_store (valid: relaxed, release, seq_cst)")
+    }
+}
+
+fn atomic_check_ord_rmw(ord: i64, ord_pos: i64) {
+    if ord < ATOMIC_RELAXED || ord > ATOMIC_SEQ_CST {
+        tok_die_from(ord_pos, "invalid memory ordering for atomic RMW (valid: relaxed, acquire, release, acq_rel, seq_cst)")
+    }
+}
+
+fn atomic_check_ord_cas(succ: i64, fail: i64, succ_pos: i64, succ_end: i64, fail_pos: i64) {
+    if succ < ATOMIC_RELAXED || succ > ATOMIC_SEQ_CST {
+        tok_die_range(succ_pos, succ_end, "invalid success memory ordering for @atomic_cas")
+    }
+    if fail != ATOMIC_RELAXED && fail != ATOMIC_ACQUIRE && fail != ATOMIC_SEQ_CST {
+        tok_die_from(fail_pos, "invalid failure memory ordering for @atomic_cas (valid: relaxed, acquire, seq_cst)")
+    }
+    if fail > succ || (succ == ATOMIC_RELEASE && fail != ATOMIC_RELAXED) ||
+       (succ == ATOMIC_ACQ_REL && fail == ATOMIC_SEQ_CST) {
+        tok_die_from(fail_pos, "@atomic_cas failure ordering cannot be stronger than success ordering")
+    }
+}
+
+fn atomic_check_ord_fence(ord: i64, ord_pos: i64) {
+    if ord != ATOMIC_ACQUIRE && ord != ATOMIC_RELEASE && ord != ATOMIC_ACQ_REL && ord != ATOMIC_SEQ_CST {
+        tok_die_from(ord_pos, "invalid memory ordering for @atomic_fence (valid: acquire, release, acq_rel, seq_cst)")
+    }
+}
+
+fn lower_at_intrinsic(out: *ExprVal) {
+    let at_pos = g_tok_pos
+    tok_adv() // '@'
+    if tok_kind() != TokKind.Ident {
+        tok_die_from(at_pos, "expected intrinsic name after '@'")
+    }
+    let name_pos = g_tok_pos
+    let nt = cur_tok()
+    let p = nt.ptr
+    let l = nt.len
+    tok_adv()
+    tok_expect(TokKind.LParen, "expected '(' after @intrinsic name")
+
+    // Zero-arg hardware intrinsics
+    if str_eq_cstr(p, l, "rdtsc") {
+        tok_expect(TokKind.RParen, "expected ')' after @rdtsc")
+        let dst = ir_new_vreg(TID_U64)
+        ir_emit(IROp.Asm, dst, -1, -1, AsmOp.Rdtsc, TID_U64)
+        out.vreg = dst; out.tid = TID_U64
+        return
+    }
+    if str_eq_cstr(p, l, "stack_ptr") {
+        tok_expect(TokKind.RParen, "expected ')' after @stack_ptr")
+        let dst = ir_new_vreg(TID_U64)
+        ir_emit(IROp.Asm, dst, -1, -1, AsmOp.StackPtr, TID_U64)
+        out.vreg = dst; out.tid = TID_U64
+        return
+    }
+    if str_eq_cstr(p, l, "umulhi") {
+        let a_pos = g_tok_pos
+        var ae: ExprVal
+        lower_rval(&ae)
+        adapt_lit(&ae, TID_U64, a_pos)
+        if ae.tid != TID_U64 {
+            tok_die_from(a_pos, "@umulhi first argument must have type u64")
+        }
+        tok_expect(TokKind.Comma, "expected ',' after first @umulhi argument")
+        let b_pos = g_tok_pos
+        var be: ExprVal
+        lower_rval(&be)
+        adapt_lit(&be, TID_U64, b_pos)
+        if be.tid != TID_U64 {
+            tok_die_from(b_pos, "@umulhi second argument must have type u64")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after @umulhi")
+        let dst = ir_new_vreg(TID_U64)
+        ir_emit(IROp.UMulHi, dst, ae.vreg, be.vreg, 0, TID_U64)
+        out.vreg = dst; out.tid = TID_U64
+        return
+    }
+    if str_eq_cstr(p, l, "pause") || str_eq_cstr(p, l, "nop") || str_eq_cstr(p, l, "trap") ||
+       str_eq_cstr(p, l, "mfence") || str_eq_cstr(p, l, "lfence") || str_eq_cstr(p, l, "sfence") {
+        tok_expect(TokKind.RParen, "expected ')' after hardware intrinsic")
+        var aop: i64 = AsmOp.Nop
+        if str_eq_cstr(p, l, "pause")       { aop = AsmOp.Pause }
+        else if str_eq_cstr(p, l, "trap")   { aop = AsmOp.Int3 }
+        else if str_eq_cstr(p, l, "mfence") { aop = AsmOp.Mfence }
+        else if str_eq_cstr(p, l, "lfence") { aop = AsmOp.Lfence }
+        else if str_eq_cstr(p, l, "sfence") { aop = AsmOp.Sfence }
+        ir_emit(IROp.Asm, -1, -1, -1, aop, TID_U64)
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+
+    // Unary bit-manipulation hardware intrinsics
+    if str_eq_cstr(p, l, "bswap64") || str_eq_cstr(p, l, "bswap32") ||
+       str_eq_cstr(p, l, "popcnt") || str_eq_cstr(p, l, "lzcnt") || str_eq_cstr(p, l, "tzcnt") ||
+       str_eq_cstr(p, l, "bsr") || str_eq_cstr(p, l, "bsf") {
+        var aop: i64 = AsmOp.Bswap64
+        var req_tid: i64 = TID_U64
+        if str_eq_cstr(p, l, "bswap32") {
+            aop = AsmOp.Bswap32
+            req_tid = TID_U32
+        } else if str_eq_cstr(p, l, "popcnt") {
+            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_POPCNT) {
+                tok_die_range(at_pos, name_pos, "@popcnt requires POPCNT (--cpu=x86-64-v2 or higher; not in --cpu=baseline)")
+            }
+            aop = AsmOp.Popcnt
+        } else if str_eq_cstr(p, l, "lzcnt") {
+            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_LZCNT) {
+                tok_die_range(at_pos, name_pos, "@lzcnt requires LZCNT (--cpu=x86-64-v3 or higher; use @bsr on --cpu=baseline)")
+            }
+            aop = AsmOp.Lzcnt
+        } else if str_eq_cstr(p, l, "tzcnt") {
+            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_BMI1) {
+                tok_die_range(at_pos, name_pos, "@tzcnt requires BMI1 (--cpu=x86-64-v3 or higher; use @bsf on --cpu=baseline)")
+            }
+            aop = AsmOp.Tzcnt
+        } else if str_eq_cstr(p, l, "bsr") {
+            if g_target_arch != ARCH_X86_64 {
+                tok_die_range(at_pos, name_pos, "@bsr is x86_64-only (use @lzcnt on aarch64)")
+            }
+            aop = AsmOp.Bsr
+        } else if str_eq_cstr(p, l, "bsf") {
+            if g_target_arch != ARCH_X86_64 {
+                tok_die_range(at_pos, name_pos, "@bsf is x86_64-only (use @tzcnt on aarch64)")
+            }
+            aop = AsmOp.Bsf
+        }
+        let arg_pos = g_tok_pos
+        var xe: ExprVal
+        lower_rval(&xe)
+        adapt_lit(&xe, req_tid, arg_pos)
+        if xe.tid != req_tid {
+            if req_tid == TID_U32 {
+                tok_die_from(arg_pos, "@bswap32 argument must have type u32")
+            }
+            tok_die_from(arg_pos, "bit-manipulation intrinsic argument must have type u64")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after bit-manipulation intrinsic")
+        let dst = ir_new_vreg(req_tid)
+        ir_emit(IROp.Asm, dst, xe.vreg, -1, aop, req_tid)
+        out.vreg = dst; out.tid = req_tid
+        return
+    }
+
+    // x86-64 CPUID & XGETBV
+    if str_eq_cstr(p, l, "cpuid") {
+        if g_target_arch != ARCH_X86_64 {
+            tok_die_range(at_pos, name_pos, "@cpuid() is only available on x86_64 targets")
+        }
+        let p_leaf = g_tok_pos
+        var e_leaf: ExprVal; lower_rval(&e_leaf)
+        adapt_lit(&e_leaf, TID_U32, p_leaf)
+        tok_expect(TokKind.Comma, "expected ',' in @cpuid(leaf, subleaf, out)")
+        let p_sub = g_tok_pos
+        var e_sub: ExprVal; lower_rval(&e_sub)
+        adapt_lit(&e_sub, TID_U32, p_sub)
+        tok_expect(TokKind.Comma, "expected ',' in @cpuid(leaf, subleaf, out)")
+        var e_out: ExprVal; lower_rval(&e_out)
+        tok_expect(TokKind.RParen, "expected ')' after @cpuid")
+        let dst = ir_new_vreg(TID_I64)
+        let idx = ir_emit(IROp.Asm, dst, e_leaf.vreg, e_sub.vreg, AsmOp.CpuidEx, TID_I64)
+        g_ir[idx].aux = e_out.vreg
+        out.vreg = dst; out.tid = TID_I64
+        return
+    }
+    if str_eq_cstr(p, l, "xgetbv") {
+        if g_target_arch != ARCH_X86_64 {
+            tok_die_range(at_pos, name_pos, "@xgetbv() is only available on x86_64 targets")
+        }
+        let p_xcr = g_tok_pos
+        var e_xcr: ExprVal; lower_rval(&e_xcr)
+        adapt_lit(&e_xcr, TID_U32, p_xcr)
+        tok_expect(TokKind.RParen, "expected ')' after @xgetbv")
+        let dst = ir_new_vreg(TID_U64)
+        ir_emit(IROp.Asm, dst, e_xcr.vreg, -1, AsmOp.Xgetbv, TID_U64)
+        out.vreg = dst; out.tid = TID_U64
+        return
+    }
+
+    // Raw OS syscall: @syscall(num, ...) -> i64
+    if str_eq_cstr(p, l, "syscall") {
+        var avs: [8]i64
+        var acnt: i64 = 0
+        while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+            if acnt > 0 {
+                tok_expect(TokKind.Comma, "expected ',' in @syscall")
+                if tok_kind() == TokKind.RParen { break }
+            }
+            if acnt >= 7 { tok_die("too many arguments in @syscall (maximum 7)") }
+            var ae: ExprVal
+            lower_rval(&ae)
+            avs[acnt] = ae.vreg
+            acnt += 1
+        }
+        tok_expect(TokKind.RParen, "expected ')' after @syscall")
+        var si: i64 = 0
+        while si < acnt {
+            ir_emit(IROp.Arg, -1, avs[si], -1, si, TID_I64)
+            si += 1
+        }
+        let dst = ir_new_vreg(TID_I64)
+        let idx = ir_emit(IROp.Syscall, dst, -1, -1, 0, TID_I64)
+        g_ir[idx].aux = acnt
+        out.vreg = dst; out.tid = TID_I64
+        return
+    }
+
+    // Hardware math: @sqrt(x) and @fma(a, b, c)
+    if str_eq_cstr(p, l, "sqrt") {
+        var ae: ExprVal
+        lower_rval(&ae)
+        tok_expect(TokKind.RParen, "expected ')' after @sqrt")
+        var ft = ae.tid
+        if !type_is_float(ft) {
+            ae.vreg = emit_cast_if_needed(ae.vreg, ft, TID_F64)
+            ft = TID_F64
+        }
+        let dst = ir_new_vreg(ft)
+        ir_emit(IROp.FSqrt, dst, ae.vreg, -1, 0, ft)
+        out.vreg = dst; out.tid = ft
+        return
+    }
+    if str_eq_cstr(p, l, "fma") {
+        if !target_has_fma() {
+            tok_die_range(at_pos, name_pos, "@fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
+        }
+        let pa = g_tok_pos
+        var ea: ExprVal; lower_rval(&ea)
+        tok_expect(TokKind.Comma, "expected ',' in @fma(a, b, c)")
+        let pb = g_tok_pos
+        var eb: ExprVal; lower_rval(&eb)
+        tok_expect(TokKind.Comma, "expected ',' in @fma(a, b, c)")
+        let pc = g_tok_pos
+        var ec: ExprVal; lower_rval(&ec)
+        tok_expect(TokKind.RParen, "expected ')' after @fma")
+        var ft = TID_F64
+        let any_exp_f64 = (ea.tid == TID_F64 && ea.is_lit == 0) ||
+                          (eb.tid == TID_F64 && eb.is_lit == 0) ||
+                          (ec.tid == TID_F64 && ec.is_lit == 0)
+        if !any_exp_f64 && (ea.tid == TID_F32 || eb.tid == TID_F32 || ec.tid == TID_F32) {
+            ft = TID_F32
+        }
+        adapt_lit(&ea, ft, pa)
+        adapt_lit(&eb, ft, pb)
+        adapt_lit(&ec, ft, pc)
+        let va = emit_cast_if_needed(ea.vreg, ea.tid, ft)
+        let vb = emit_cast_if_needed(eb.vreg, eb.tid, ft)
+        let vc = emit_cast_if_needed(ec.vreg, ec.tid, ft)
+        let dst = ir_new_vreg(ft)
+        let idx = ir_emit(IROp.VFma, dst, va, vb, 0, ft)
+        g_ir[idx].aux = vc
+        out.vreg = dst; out.tid = ft
+        return
+    }
+
+    // Compiler runtime verifier hooks (@rt_*)
+    if str_eq_cstr(p, l, "rt_enable_mt") {
+        tok_expect(TokKind.RParen, "expected ')' after @rt_enable_mt")
+        if g_mem_mode >= 1 && g_single_threaded == 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_enable_mt"))
+            if rfi >= 0 {
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 0
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_reg_slab") {
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_reg_slab")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_reg_slab")
+        if g_mem_mode >= 1 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_reg_slab"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_PTR_U8)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_forget_range") {
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_forget_range")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_forget_range")
+        if g_mem_mode >= 2 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_forget_range"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_trap") {
+        let tline = cur_tok().line
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_trap")
+        if g_mem_mode >= 1 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_trap"))
+            if rfi >= 0 {
+                let lv = ir_new_vreg(TID_I64)
+                ir_emit(IROp.ConstI, lv, -1, -1, tline, TID_I64)
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, lv, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_mark_init") {
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_mark_init")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_mark_init")
+        if (g_san_flags & SAN_UNINIT) != 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_mark_init"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 2
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_copy_init") {
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_copy_init")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_copy_init")
+        var e2: ExprVal; lower_rval(&e2)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_copy_init")
+        if (g_san_flags & SAN_UNINIT) != 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_copy_init"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e2.vreg, -1, 2, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 3
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_check_range") {
+        let rline = cur_tok().line
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_check_range")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_check_range")
+        let rflags = eval_const_expr()
+        tok_expect(TokKind.RParen, "expected ')' after @rt_check_range")
+        if g_mem_mode == 2 || g_mem_mode == 3 || g_mem_mode == 5 {
+            let mr = ir_emit(IROp.MemCheckRange, -1, e0.vreg, e1.vreg, rflags, TID_VOID)
+            g_ir[mr].aux = rline
+            g_ir[mr].line = rline
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_tsan_range") {
+        let tline = cur_tok().line
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_tsan_range")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_tsan_range")
+        var e2: ExprVal; lower_rval(&e2)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_tsan_range")
+        if (g_san_flags & SAN_TSAN) != 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_tsan_range"))
+            if rfi >= 0 {
+                let lv = ir_new_vreg(TID_I64)
+                ir_emit(IROp.ConstI, lv, -1, -1, tline, TID_I64)
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, e2.vreg, -1, 2, TID_I64)
+                ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                let ci = ir_emit(IROp.Call, -1, -1, -1, rfi, TID_VOID)
+                g_ir[ci].aux = 4
+            }
+        }
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "rt_tsan_thread") {
+        var e0: ExprVal; lower_rval(&e0)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_tsan_thread")
+        var e1: ExprVal; lower_rval(&e1)
+        tok_expect(TokKind.Comma, "expected ',' in @rt_tsan_thread")
+        var e2: ExprVal; lower_rval(&e2)
+        tok_expect(TokKind.RParen, "expected ')' after @rt_tsan_thread")
+        let rv = ir_new_vreg(TID_I64)
+        if (g_san_flags & SAN_TSAN) != 0 {
+            let rfi = func_find(fnv1a_cstr("__ficsh_rt_tsan_thread"))
+            if rfi >= 0 {
+                ir_emit(IROp.Arg, -1, e0.vreg, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, e1.vreg, -1, 1, TID_U64)
+                ir_emit(IROp.Arg, -1, e2.vreg, -1, 2, TID_U64)
+                let ci = ir_emit(IROp.Call, rv, -1, -1, rfi, TID_I64)
+                g_ir[ci].aux = 3
+                out.vreg = rv; out.tid = TID_I64
+                return
+            }
+        }
+        ir_emit(IROp.ConstI, rv, -1, -1, 0, TID_I64)
+        out.vreg = rv; out.tid = TID_I64
+        return
+    }
+
+    // 11 Polymorphic @atomic_* Intrinsics with explicit ordering tags
+    if str_eq_cstr(p, l, "atomic_fence") {
+        let ord_pos = g_tok_pos
+        let ord = parse_atomic_ord_tag()
+        atomic_check_ord_fence(ord, ord_pos)
+        tok_expect(TokKind.RParen, "expected ')' after @atomic_fence")
+        ir_emit(IROp.AtomicFence, -1, -1, -1, ord, TID_VOID)
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "atomic_load") {
+        let ep_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true, false, ep_pos)
+        tok_expect(TokKind.Comma, "expected ',' before memory ordering in @atomic_load(ptr, ord)")
+        let ord_pos = g_tok_pos
+        let ord = parse_atomic_ord_tag()
+        atomic_check_ord_load(ord, ord_pos)
+        tok_expect(TokKind.RParen, "expected ')' after @atomic_load")
+        let dst = ir_new_vreg(elem)
+        ir_emit(IROp.AtomicLoad, dst, ep.vreg, -1, ord, elem)
+        out.vreg = dst; out.tid = elem
+        return
+    }
+    if str_eq_cstr(p, l, "atomic_store") {
+        let ep_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true, true, ep_pos)
+        tok_expect(TokKind.Comma, "expected ',' in @atomic_store(ptr, val, ord)")
+        let ev_pos = g_tok_pos
+        var ev: ExprVal; lower_rval(&ev)
+        adapt_lit(&ev, elem, ev_pos)
+        if !type_assign_compat(elem, ev.tid) { tok_die_from(ev_pos, "type mismatch in @atomic_store value") }
+        let vv = emit_cast_if_needed(ev.vreg, ev.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before memory ordering in @atomic_store(ptr, val, ord)")
+        let ord_pos = g_tok_pos
+        let ord = parse_atomic_ord_tag()
+        atomic_check_ord_store(ord, ord_pos)
+        tok_expect(TokKind.RParen, "expected ')' after @atomic_store")
+        ir_emit(IROp.AtomicStore, -1, ep.vreg, vv, ord, elem)
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+    if str_eq_cstr(p, l, "atomic_cas") {
+        let ep_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true, true, ep_pos)
+        tok_expect(TokKind.Comma, "expected ',' in @atomic_cas(ptr, expected_ptr, desired, succ, fail)")
+        let eexp_pos = g_tok_pos
+        var eexp: ExprVal; lower_rval(&eexp)
+        if !type_is_ptr(eexp.tid) || (g_types[eexp.tid].flags & 1) != 0 || !type_assign_compat(elem, g_types[eexp.tid].inner) {
+            tok_die_from(eexp_pos, "@atomic_cas expected_ptr must be mutable *T matching target *T")
+        }
+        tok_expect(TokKind.Comma, "expected ',' before desired in @atomic_cas")
+        let edes_pos = g_tok_pos
+        var edes: ExprVal; lower_rval(&edes)
+        adapt_lit(&edes, elem, edes_pos)
+        if !type_assign_compat(elem, edes.tid) { tok_die_from(edes_pos, "type mismatch in @atomic_cas desired value") }
+        let dv = emit_cast_if_needed(edes.vreg, edes.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before success ordering in @atomic_cas")
+        let succ_pos = g_tok_pos
+        let succ = parse_atomic_ord_tag()
+        let succ_end = g_tok_pos - 1
+        tok_expect(TokKind.Comma, "expected ',' before failure ordering in @atomic_cas")
+        let fail_pos = g_tok_pos
+        let fail = parse_atomic_ord_tag()
+        atomic_check_ord_cas(succ, fail, succ_pos, succ_end, fail_pos)
+        tok_expect(TokKind.RParen, "expected ')' after @atomic_cas")
+        let exp_v = ir_new_vreg(elem)
+        ir_emit(IROp.Load, exp_v, eexp.vreg, -1, 0, elem)
+        let old_v = ir_new_vreg(elem)
+        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+        g_ir[ci].aux = dv
+        let ok_v = ir_new_vreg(TID_BOOL)
+        ir_emit(IROp.Eq, ok_v, old_v, exp_v, 0, TID_BOOL)
+        let l_done = ir_new_label()
+        ir_emit(IROp.BrNZ, -1, ok_v, -1, l_done, TID_BOOL)
+        ir_emit(IROp.Store, -1, eexp.vreg, old_v, 0, elem)
+        ir_emit(IROp.Label, l_done, -1, -1, 0, TID_VOID)
+        out.vreg = ok_v; out.tid = TID_BOOL
+        return
+    }
+    if str_eq_cstr(p, l, "atomic_cas_val") {
+        let ep_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, true, true, ep_pos)
+        tok_expect(TokKind.Comma, "expected ',' in @atomic_cas_val(ptr, expected, desired, succ, fail)")
+        let eexp_pos = g_tok_pos
+        var eexp: ExprVal; lower_rval(&eexp)
+        adapt_lit(&eexp, elem, eexp_pos)
+        if !type_assign_compat(elem, eexp.tid) { tok_die_from(eexp_pos, "type mismatch in @atomic_cas_val expected value") }
+        let exp_v = emit_cast_if_needed(eexp.vreg, eexp.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before desired in @atomic_cas_val")
+        let edes_pos = g_tok_pos
+        var edes: ExprVal; lower_rval(&edes)
+        adapt_lit(&edes, elem, edes_pos)
+        if !type_assign_compat(elem, edes.tid) { tok_die_from(edes_pos, "type mismatch in @atomic_cas_val desired value") }
+        let dv = emit_cast_if_needed(edes.vreg, edes.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before success ordering in @atomic_cas_val")
+        let succ_pos = g_tok_pos
+        let succ = parse_atomic_ord_tag()
+        let succ_end = g_tok_pos - 1
+        tok_expect(TokKind.Comma, "expected ',' before failure ordering in @atomic_cas_val")
+        let fail_pos = g_tok_pos
+        let fail = parse_atomic_ord_tag()
+        atomic_check_ord_cas(succ, fail, succ_pos, succ_end, fail_pos)
+        tok_expect(TokKind.RParen, "expected ')' after @atomic_cas_val")
+        let old_v = ir_new_vreg(elem)
+        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+        g_ir[ci].aux = dv
+        out.vreg = old_v; out.tid = elem
+        return
+    }
+
+    var rop: i64 = -1
+    var allow_ptr: bool = false
+    if str_eq_cstr(p, l, "atomic_xchg")           { rop = IROp.AtomicXchg; allow_ptr = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_add") { rop = IROp.AtomicFetchAdd }
+    else if str_eq_cstr(p, l, "atomic_fetch_sub") { rop = IROp.AtomicFetchSub }
+    else if str_eq_cstr(p, l, "atomic_fetch_and") { rop = IROp.AtomicFetchAnd }
+    else if str_eq_cstr(p, l, "atomic_fetch_or")  { rop = IROp.AtomicFetchOr }
+    else if str_eq_cstr(p, l, "atomic_fetch_xor") { rop = IROp.AtomicFetchXor }
+    if rop >= 0 {
+        let ep_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        let elem = atomic_validate_ptr_tid(ep.tid, allow_ptr, true, ep_pos)
+        tok_expect(TokKind.Comma, "expected ',' in atomic RMW intrinsic")
+        let ev_pos = g_tok_pos
+        var ev: ExprVal; lower_rval(&ev)
+        adapt_lit(&ev, elem, ev_pos)
+        if !type_assign_compat(elem, ev.tid) { tok_die_from(ev_pos, "type mismatch in atomic RMW operand") }
+        let vv = emit_cast_if_needed(ev.vreg, ev.tid, elem)
+        tok_expect(TokKind.Comma, "expected ',' before memory ordering in atomic RMW intrinsic")
+        let ord_pos = g_tok_pos
+        let ord = parse_atomic_ord_tag()
+        atomic_check_ord_rmw(ord, ord_pos)
+        tok_expect(TokKind.RParen, "expected ')' after atomic RMW intrinsic")
+        let dst = ir_new_vreg(elem)
+        ir_emit(rop, dst, ep.vreg, vv, ord, elem)
+        out.vreg = dst; out.tid = elem
+        return
+    }
+
+    tok_die_range(at_pos, name_pos, "unknown @intrinsic")
+}
+
+// Raw Machine-Code Escape Hatch
+// Supports:
+//   asm { db 0x90, 0x90 }    // raw x86-64 bytes
+//   asm { dw 0xD503201F }    // raw AArch64 32-bit instruction words
+fn lower_asm_stmt() {
+    tok_adv() // 'asm'
+    tok_expect(TokKind.LBrace, "expected '{' after asm")
+    var dir_cnt: i64 = 0
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+        skip_semis()
+        if tok_kind() == TokKind.RBrace { break }
+        if tok_kind() != TokKind.Ident {
+            tok_die("asm { ... } only supports raw 'db' (x86_64) and 'dw' (aarch64) directives; use @intrinsics (e.g. @pause(), @rdtsc(), @bswap64(x)) for hardware operations")
+        }
+        let op_pos = g_tok_pos
+        let op_t = cur_tok()
+        let op_p = op_t.ptr
+        let op_l = op_t.len
+        tok_adv()
+        dir_cnt += 1
+
+        if str_eq_cstr(op_p, op_l, "db") {
+            if g_target_arch != ARCH_X86_64 {
+                tok_die_from(op_pos, "inline asm 'db' is only valid on x86_64 (use 'dw' for 32-bit AArch64 words)")
+            }
+            var vcnt: i64 = 0
+            while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Semi && tok_kind() != TokKind.Eof {
+                if vcnt > 0 {
+                    if tok_kind() != TokKind.Comma { break }
+                    tok_adv()
+                    if tok_kind() == TokKind.RBrace || tok_kind() == TokKind.Semi { break }
+                }
+                let b = eval_const_expr()
+                ir_emit_aux(IROp.Asm, -1, -1, -1, AsmOp.RawByte, b & 0xFF)
+                vcnt += 1
+            }
+            if vcnt == 0 { tok_die_from(op_pos, "expected at least one byte expression after 'db'") }
+            continue
+        }
+        if str_eq_cstr(op_p, op_l, "dw") {
+            if g_target_arch != ARCH_AARCH64 {
+                tok_die_from(op_pos, "inline asm 'dw' is only valid on aarch64 targets")
+            }
+            var vcnt: i64 = 0
+            while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Semi && tok_kind() != TokKind.Eof {
+                if vcnt > 0 {
+                    if tok_kind() != TokKind.Comma { break }
+                    tok_adv()
+                    if tok_kind() == TokKind.RBrace || tok_kind() == TokKind.Semi { break }
+                }
+                let w = eval_const_expr()
+                ir_emit_aux(IROp.Asm, -1, -1, -1, AsmOp.RawWord32, w & 0xFFFFFFFF)
+                vcnt += 1
+            }
+            if vcnt == 0 { tok_die_from(op_pos, "expected at least one word expression after 'dw'") }
+            continue
+        }
+        tok_die_from(op_pos, "unsupported asm directive (expected 'db' on x86_64 or 'dw' on aarch64; use @intrinsics for hardware operations)")
+    }
+    if dir_cnt == 0 {
+        tok_die("expected 'db' or 'dw' directive inside asm { ... }")
+    }
+    tok_expect(TokKind.RBrace, "expected '}' closing asm block")
+}
+
+// Statement Lowering

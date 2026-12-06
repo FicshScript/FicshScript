@@ -1,0 +1,728 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Outgoing Call & Syscall Lowering (AAPCS64 + DarwinARM64) ---
+fn a64_emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64) {
+    let op = call_inst.op
+
+    // Direct parallel-copy call path: skips [sp + g_call_stage_off] round-trips for ALL register-arg
+    // Call / CallExtern (non-variadic) / CallInd (even with arbitrary reg permutations/cycles!)
+    if (op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd) &&
+       !type_is_aggregate(call_inst.tid) && call_inst.sret < 0 {
+        var is_var_f: bool = false
+        if op == IROp.CallExtern && g_ext_fns[call_inst.imm].is_variadic != 0 { is_var_f = true }
+        if !is_var_f {
+            var can_direct: bool = true
+            var g_dst: [10]i64
+            var g_sreg: [10]i64
+            var g_svreg: [10]i64
+            var g_cnt: i64 = 0
+            var f_dst: [8]i64
+            var f_sreg: [8]i64
+            var f_svreg: [8]i64
+            var f_cnt: i64 = 0
+            var fi: i64 = 0
+            while fi < acnt {
+                let at = arg_t[fi]
+                if type_is_aggregate(at) { can_direct = false; break }
+                if type_is_xmm(at) {
+                    if f_cnt >= 8 { can_direct = false; break }
+                    f_dst[f_cnt]   = f_cnt
+                    f_sreg[f_cnt]  = g_ra_reg[arg_v[fi]]
+                    f_svreg[f_cnt] = arg_v[fi]
+                    f_cnt += 1
+                } else {
+                    if g_cnt >= 8 { can_direct = false; break }
+                    g_dst[g_cnt]   = g_cnt
+                    g_sreg[g_cnt]  = g_ra_reg[arg_v[fi]]
+                    g_svreg[g_cnt] = arg_v[fi]
+                    g_cnt += 1
+                }
+                fi += 1
+            }
+            if can_direct {
+                var ind_in_reg: bool = false
+                if op == IROp.CallInd && g_ra_reg[call_inst.a] >= 0 {
+                    g_dst[g_cnt]   = A64_S1
+                    g_sreg[g_cnt]  = g_ra_reg[call_inst.a]
+                    g_svreg[g_cnt] = -1
+                    g_cnt += 1
+                    ind_in_reg = true
+                }
+                a64_emit_parallel_copy_gpr(&g_dst[0], &g_sreg[0], &g_svreg[0], g_cnt, ind_in_reg)
+                a64_emit_parallel_copy_fp(&f_dst[0], &f_sreg[0], &f_svreg[0], f_cnt)
+                if op == IROp.Call {
+                    let p = a64_bl_patch()
+                    add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, p, call_inst.imm)
+                } else if op == IROp.CallExtern {
+                    let p = a64_adrp_ldr64(A64_S0)
+                    add_reloc_fmt(RelocKind.ImportSlot, RelocFmt.Arm64AdrpLdr64, p, g_ext_fns[call_inst.imm].got_slot_idx)
+                    a64_blr(A64_S0)
+                } else {
+                    if !ind_in_reg {
+                        a64_load_gpr_into(call_inst.a, A64_S0)
+                    }
+                    a64_blr(A64_S0)
+                }
+                if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
+                    if type_is_xmm(call_inst.tid) {
+                        a64_store_fp_from(call_inst.dst, 0)
+                    } else if op == IROp.CallExtern || op == IROp.CallInd {
+                        a64_normalize_narrow(A64_X0, A64_X0, call_inst.tid)
+                        a64_store_gpr_from(call_inst.dst, A64_X0)
+                    } else {
+                        a64_store_gpr_from(call_inst.dst, A64_X0)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    // Direct parallel-copy Linux/Android AArch64 Syscall: x8 = sysno, x0..x5 = args 0..5, svc #0
+    if op == IROp.Syscall && acnt <= 7 {
+        var can_sys: bool = true
+        var g_dst: [7]i64
+        var g_sreg: [7]i64
+        var g_svreg: [7]i64
+        var si: i64 = 0
+        while si < acnt {
+            if type_is_xmm(arg_t[si]) || type_is_aggregate(arg_t[si]) { can_sys = false; break }
+            if si == 0 { g_dst[si] = A64_X8 } else { g_dst[si] = si - 1 }
+            g_sreg[si]  = g_ra_reg[arg_v[si]]
+            g_svreg[si] = arg_v[si]
+            si += 1
+        }
+        if can_sys {
+            a64_emit_parallel_copy_gpr(&g_dst[0], &g_sreg[0], &g_svreg[0], acnt, false)
+            a64_svc0()
+            if call_inst.dst >= 0 { a64_store_gpr_from(call_inst.dst, A64_X0) }
+            return
+        }
+    }
+
+    // Stage all argument values into conflict-free [sp + g_call_stage_off + k*16]
+    var i: i64 = 0
+    while i < acnt {
+        let soff = g_call_stage_off + i * 16
+        let at = arg_t[i]
+        if type_is_xmm(at) {
+            let vr = a64_load_fp(arg_v[i], 0)
+            if at == TID_F32      { a64_str_f32(vr, A64_SP, soff) }
+            else if at == TID_F64 { a64_str_f64(vr, A64_SP, soff) }
+            else                  { a64_str_v128(vr, A64_SP, soff) }
+        } else {
+            let gr = a64_load_gpr(arg_v[i], A64_X0)
+            a64_str64(gr, A64_SP, soff)
+        }
+        i += 1
+    }
+    let sret_stage_off = g_call_stage_off + acnt * 16
+    if call_inst.sret >= 0 {
+        let sr = a64_load_gpr(call_inst.sret, A64_X0)
+        a64_str64(sr, A64_SP, sret_stage_off)
+    }
+    let fn_stage_off = g_call_stage_off + (acnt + 1) * 16
+    if op == IROp.CallInd {
+        let fr = a64_load_gpr(call_inst.a, A64_X0)
+        a64_str64(fr, A64_SP, fn_stage_off)
+    }
+
+    // Direct Linux/Android AArch64 Syscall: x8 = sysno, x0..x5 = args 0..5, svc #0
+    if op == IROp.Syscall {
+        if acnt > 0 { a64_ldr64(A64_X8, A64_SP, g_call_stage_off) }
+        var k: i64 = 1
+        while k < acnt && k <= 6 {
+            a64_ldr64(k - 1, A64_SP, g_call_stage_off + k * 16)
+            k += 1
+        }
+        a64_svc0()
+        if call_inst.dst >= 0 { a64_store_gpr_from(call_inst.dst, A64_X0) }
+        return
+    }
+
+    var abi_hint: i64 = AbiKind.Default
+    var is_variadic: bool = false
+    var fixed_cnt: i64 = acnt
+    if op == IROp.Call {
+        abi_hint = g_funcs[call_inst.imm].abi
+        fixed_cnt = g_funcs[call_inst.imm].param_cnt
+    } else if op == IROp.CallExtern {
+        abi_hint = g_ext_fns[call_inst.imm].abi
+        is_variadic = (g_ext_fns[call_inst.imm].is_variadic != 0)
+        fixed_cnt = g_ext_fns[call_inst.imm].param_cnt
+    }
+    let is_darwin = (a64_effective_abi(abi_hint) == AbiKind.DarwinARM64)
+    let use_sret  = a64_uses_sret(call_inst.tid)
+
+    // Pass A: Place stack-passed arguments FIRST (before loading x0..x7 / v0..v7)
+    var ngrn: i64 = 0
+    var nsrn: i64 = 0
+    var nsaa: i64 = 0
+    i = 0
+    while i < acnt {
+        let soff = g_call_stage_off + i * 16
+        let at = arg_t[i]
+        let is_vararg = is_darwin && is_variadic && (i >= fixed_cnt)
+
+        if type_is_aggregate(at) {
+            let sz = type_sizeof(at)
+            var esz: i64 = 0
+            let hcnt = a64_hfa_info(at, &esz)
+            if hcnt > 0 {
+                if !is_vararg && nsrn + hcnt <= 8 {
+                    nsrn += hcnt
+                } else {
+                    if !is_vararg { nsrn = 8 }
+                    var al = esz
+                    if !is_darwin && al < 8 { al = 8 }
+                    if is_vararg && al < 8  { al = 8 }
+                    nsaa = align_up(nsaa, al)
+                    a64_ldr64(A64_X1, A64_SP, soff)
+                    a64_add_any(A64_X0, A64_SP, nsaa)
+                    a64_emit_memcpy_x0_x1(sz)
+                    if is_darwin && !is_vararg { nsaa += sz } else { nsaa += align_up(sz, 8) }
+                }
+            } else if sz <= 16 {
+                let nregs = (sz + 7) / 8
+                var al_g = ngrn
+                if type_alignof(at) >= 16 && (al_g & 1) != 0 && !is_darwin { al_g += 1 }
+                if !is_vararg && al_g + nregs <= 8 {
+                    ngrn = al_g + nregs
+                } else {
+                    if !is_vararg { ngrn = 8 }
+                    var al = type_alignof(at)
+                    if !is_darwin && al < 8 { al = 8 }
+                    if is_vararg && al < 8  { al = 8 }
+                    nsaa = align_up(nsaa, al)
+                    a64_ldr64(A64_X1, A64_SP, soff)
+                    a64_add_any(A64_X0, A64_SP, nsaa)
+                    a64_emit_memcpy_x0_x1(sz)
+                    if is_darwin && !is_vararg { nsaa += sz } else { nsaa += align_up(sz, 8) }
+                }
+            } else {
+                // >16B non-HFA composite passed by pointer
+                if !is_vararg && ngrn < 8 {
+                    ngrn += 1
+                } else {
+                    if !is_vararg { ngrn = 8 }
+                    nsaa = align_up(nsaa, 8)
+                    a64_ldr64(A64_X0, A64_SP, soff)
+                    a64_str64(A64_X0, A64_SP, nsaa)
+                    nsaa += 8
+                }
+            }
+        } else if type_is_xmm(at) {
+            if !is_vararg && nsrn < 8 {
+                nsrn += 1
+            } else {
+                if !is_vararg { nsrn = 8 }
+                let sz = type_sizeof(at)
+                var al = sz
+                if !is_darwin && al < 8 { al = 8 }
+                if is_vararg && al < 8  { al = 8 }
+                nsaa = align_up(nsaa, al)
+                if at == TID_F32 && !is_vararg {
+                    a64_ldr_f32(0, A64_SP, soff)
+                    a64_str_f32(0, A64_SP, nsaa)
+                } else if at == TID_F32 && is_vararg {
+                    // C default argument promotion: variadic float promoted to double on stack
+                    a64_ldr_f32(0, A64_SP, soff)
+                    a64_fcvt_d_s(0, 0)
+                    a64_str_f64(0, A64_SP, nsaa)
+                } else if at == TID_F64 {
+                    a64_ldr_f64(0, A64_SP, soff)
+                    a64_str_f64(0, A64_SP, nsaa)
+                } else {
+                    a64_ldr_v128(0, A64_SP, soff)
+                    a64_str_v128(0, A64_SP, nsaa)
+                }
+                if is_darwin && !is_vararg { nsaa += sz } else if sz > 8 { nsaa += 16 } else { nsaa += 8 }
+            }
+        } else {
+            if !is_vararg && ngrn < 8 {
+                ngrn += 1
+            } else {
+                if !is_vararg { ngrn = 8 }
+                let sz = type_sizeof(at)
+                var al = sz
+                if !is_darwin || is_vararg { al = 8 }
+                nsaa = align_up(nsaa, al)
+                a64_ldr64(A64_X0, A64_SP, soff)
+                if is_darwin && !is_vararg && sz == 1      { a64_strb(A64_X0, A64_SP, nsaa); nsaa += 1 }
+                else if is_darwin && !is_vararg && sz == 2 { a64_strh(A64_X0, A64_SP, nsaa); nsaa += 2 }
+                else if is_darwin && !is_vararg && sz == 4 { a64_str32(A64_X0, A64_SP, nsaa); nsaa += 4 }
+                else                                       { a64_str64(A64_X0, A64_SP, nsaa); nsaa += 8 }
+            }
+        }
+        i += 1
+    }
+
+    // Pass B: Load register-passed arguments into x0..x7 & v0..v7
+    ngrn = 0
+    nsrn = 0
+    i = 0
+    while i < acnt {
+        let soff = g_call_stage_off + i * 16
+        let at = arg_t[i]
+        let is_vararg = is_darwin && is_variadic && (i >= fixed_cnt)
+        if is_vararg { i += 1; continue }
+
+        if type_is_aggregate(at) {
+            let sz = type_sizeof(at)
+            var esz: i64 = 0
+            let hcnt = a64_hfa_info(at, &esz)
+            if hcnt > 0 {
+                if nsrn + hcnt <= 8 {
+                    a64_ldr64(A64_S0, A64_SP, soff)
+                    var hi: i64 = 0
+                    while hi < hcnt {
+                        if esz == 4      { a64_ldr_f32(nsrn + hi, A64_S0, hi * 4) }
+                        else if esz == 8 { a64_ldr_f64(nsrn + hi, A64_S0, hi * 8) }
+                        else             { a64_ldr_v128(nsrn + hi, A64_S0, hi * 16) }
+                        hi += 1
+                    }
+                    nsrn += hcnt
+                } else {
+                    nsrn = 8
+                }
+            } else if sz <= 16 {
+                let nregs = (sz + 7) / 8
+                var al_g = ngrn
+                if type_alignof(at) >= 16 && (al_g & 1) != 0 && !is_darwin { al_g += 1 }
+                if al_g + nregs <= 8 {
+                    a64_ldr64(A64_X8, A64_SP, soff)
+                    var rem0 = sz
+                    if rem0 > 8 { rem0 = 8 }
+                    a64_load_le_bytes(al_g, A64_X8, 0, rem0)
+                    if sz > 8 {
+                        a64_load_le_bytes(al_g + 1, A64_X8, 8, sz - 8)
+                    }
+                    ngrn = al_g + nregs
+                } else {
+                    ngrn = 8
+                }
+            } else {
+                if ngrn < 8 {
+                    a64_ldr64(ngrn, A64_SP, soff)
+                    ngrn += 1
+                } else {
+                    ngrn = 8
+                }
+            }
+        } else if type_is_xmm(at) {
+            if nsrn < 8 {
+                if at == TID_F32      { a64_ldr_f32(nsrn, A64_SP, soff) }
+                else if at == TID_F64 { a64_ldr_f64(nsrn, A64_SP, soff) }
+                else                  { a64_ldr_v128(nsrn, A64_SP, soff) }
+                nsrn += 1
+            }
+        } else {
+            if ngrn < 8 {
+                a64_ldr64(ngrn, A64_SP, soff)
+                ngrn += 1
+            }
+        }
+        i += 1
+    }
+
+    // Hidden sret pointer goes in x8 (AAPCS64 & DarwinARM64)
+    if use_sret {
+        a64_ldr64(A64_X8, A64_SP, sret_stage_off)
+    }
+
+    // Emit Call / Inline GOT CallExtern / Indirect CallInd
+    if op == IROp.Call {
+        let p = a64_bl_patch()
+        add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, p, call_inst.imm)
+    } else if op == IROp.CallExtern {
+        let p = a64_adrp_ldr64(A64_S0)
+        add_reloc_fmt(RelocKind.ImportSlot, RelocFmt.Arm64AdrpLdr64, p, g_ext_fns[call_inst.imm].got_slot_idx)
+        a64_blr(A64_S0)
+    } else {
+        a64_ldr64(A64_S0, A64_SP, fn_stage_off)
+        a64_blr(A64_S0)
+    }
+
+    // Collect return value
+    if type_is_aggregate(call_inst.tid) {
+        if !use_sret && call_inst.sret >= 0 {
+            let sz = type_sizeof(call_inst.tid)
+            a64_ldr64(A64_X8, A64_SP, sret_stage_off)
+            var esz: i64 = 0
+            let hcnt = a64_hfa_info(call_inst.tid, &esz)
+            if hcnt > 0 {
+                var hi: i64 = 0
+                while hi < hcnt {
+                    if esz == 4      { a64_str_f32(hi, A64_X8, hi * 4) }
+                    else if esz == 8 { a64_str_f64(hi, A64_X8, hi * 8) }
+                    else             { a64_str_v128(hi, A64_X8, hi * 16) }
+                    hi += 1
+                }
+            } else {
+                var rem0 = sz
+                if rem0 > 8 { rem0 = 8 }
+                a64_store_le_bytes(A64_X8, 0, A64_X0, rem0)
+                if sz > 8 {
+                    a64_store_le_bytes(A64_X8, 8, A64_X1, sz - 8)
+                }
+            }
+        }
+    } else if call_inst.dst >= 0 && call_inst.tid != TID_VOID {
+        if type_is_xmm(call_inst.tid) {
+            a64_store_fp_from(call_inst.dst, 0)
+        } else {
+            a64_normalize_narrow(A64_X0, A64_X0, call_inst.tid)
+            a64_store_gpr_from(call_inst.dst, A64_X0)
+        }
+    }
+}
+
+
+// Unpack incoming AAPCS64 / DarwinARM64 parameters into register-allocated vregs and frame slots
+fn a64_emit_unpack_params(is_darwin: bool, sstart: i64, pcnt: i64) {
+    let caller_sp_off = g_arm_frame_sz - g_arm_fp_off
+    var has_agg_param_p: bool = false
+    var pi_chk: i64 = 0
+    while pi_chk < pcnt {
+        if type_is_aggregate(g_all_slots[sstart + pi_chk].type_id) { has_agg_param_p = true; break }
+        pi_chk += 1
+    }
+    if !has_agg_param_p {
+        // Fast cycle-breaking parallel-copy prologue: Pass 1A stores spilled/slotted reg params,
+        // Pass 1B permutes register-allocated params (0 moves when RA matches x0..x7/v0..v7!),
+        // Pass 1C loads stack-passed params.
+        var pg_dst: [8]i64
+        var pg_sreg: [8]i64
+        var pg_svreg: [8]i64
+        var pg_tid: [8]i64
+        var pg_cnt: i64 = 0
+        var pf_dst: [8]i64
+        var pf_sreg: [8]i64
+        var pf_svreg: [8]i64
+        var pf_cnt: i64 = 0
+        var ngrn: i64 = 0
+        var nsrn: i64 = 0
+        var has_stk_p: bool = false
+        var pi: i64 = 0
+        while pi < pcnt {
+            let sl = &g_all_slots[sstart + pi]
+            let ptid = sl.type_id
+            if type_is_xmm(ptid) {
+                if nsrn < 8 {
+                    if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 {
+                        pf_dst[pf_cnt]   = g_ra_reg[sl.home_vreg]
+                        pf_sreg[pf_cnt]  = nsrn
+                        pf_svreg[pf_cnt] = -1
+                        pf_cnt += 1
+                    } else if sl.home_vreg >= 0 {
+                        a64_store_fp_from(sl.home_vreg, nsrn)
+                    } else if ptid == TID_F32 {
+                        a64_str_f32(nsrn, A64_FP, sl.stack_off)
+                    } else if ptid == TID_F64 {
+                        a64_str_f64(nsrn, A64_FP, sl.stack_off)
+                    } else {
+                        a64_str_v128(nsrn, A64_FP, sl.stack_off)
+                    }
+                    nsrn += 1
+                } else {
+                    has_stk_p = true
+                }
+            } else {
+                if ngrn < 8 {
+                    if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 {
+                        pg_dst[pg_cnt]   = g_ra_reg[sl.home_vreg]
+                        pg_sreg[pg_cnt]  = ngrn
+                        pg_svreg[pg_cnt] = -1
+                        pg_tid[pg_cnt]   = ptid
+                        pg_cnt += 1
+                    } else if sl.home_vreg >= 0 {
+                        a64_normalize_narrow(A64_S0, ngrn, ptid)
+                        a64_str64(A64_S0, A64_FP, g_ra_spill[sl.home_vreg])
+                    } else {
+                        let sz = type_sizeof(ptid)
+                        if sz == 1      { a64_strb(ngrn, A64_FP, sl.stack_off) }
+                        else if sz == 2 { a64_strh(ngrn, A64_FP, sl.stack_off) }
+                        else if sz == 4 { a64_str32(ngrn, A64_FP, sl.stack_off) }
+                        else            { a64_str64(ngrn, A64_FP, sl.stack_off) }
+                    }
+                    ngrn += 1
+                } else {
+                    has_stk_p = true
+                }
+            }
+            pi += 1
+        }
+        a64_emit_parallel_copy_gpr(&pg_dst[0], &pg_sreg[0], &pg_svreg[0], pg_cnt, false)
+        var pk: i64 = 0
+        while pk < pg_cnt {
+            a64_normalize_narrow(pg_dst[pk], pg_dst[pk], pg_tid[pk])
+            pk += 1
+        }
+        a64_emit_parallel_copy_fp(&pf_dst[0], &pf_sreg[0], &pf_svreg[0], pf_cnt)
+        if has_stk_p {
+            ngrn = 0
+            nsrn = 0
+            var nsaa: i64 = 0
+            pi = 0
+            while pi < pcnt {
+                let sl = &g_all_slots[sstart + pi]
+                let ptid = sl.type_id
+                if type_is_xmm(ptid) {
+                    if nsrn < 8 {
+                        nsrn += 1
+                    } else {
+                        let sz = type_sizeof(ptid)
+                        var al = sz
+                        if !is_darwin && al < 8 { al = 8 }
+                        nsaa = align_up(nsaa, al)
+                        if ptid == TID_F32      { a64_ldr_f32(0, A64_FP, caller_sp_off + nsaa) }
+                        else if ptid == TID_F64 { a64_ldr_f64(0, A64_FP, caller_sp_off + nsaa) }
+                        else                    { a64_ldr_v128(0, A64_FP, caller_sp_off + nsaa) }
+                        if sl.home_vreg >= 0 { a64_store_fp_from(sl.home_vreg, 0) }
+                        else if ptid == TID_F32 { a64_str_f32(0, A64_FP, sl.stack_off) }
+                        else if ptid == TID_F64 { a64_str_f64(0, A64_FP, sl.stack_off) }
+                        else                    { a64_str_v128(0, A64_FP, sl.stack_off) }
+                        if is_darwin { nsaa += sz } else if sz > 8 { nsaa += 16 } else { nsaa += 8 }
+                    }
+                } else {
+                    if ngrn < 8 {
+                        ngrn += 1
+                    } else {
+                        let sz = type_sizeof(ptid)
+                        var al = sz
+                        if !is_darwin { al = 8 }
+                        nsaa = align_up(nsaa, al)
+                        let pk2 = g_types[ptid].kind
+                        var tr: i64 = A64_S0
+                        if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 { tr = g_ra_reg[sl.home_vreg] }
+                        if pk2 == TypeKind.I8                          { a64_ldrsb(tr, A64_FP, caller_sp_off + nsaa) }
+                        else if pk2 == TypeKind.U8 || pk2 == TypeKind.Bool { a64_ldrb(tr, A64_FP, caller_sp_off + nsaa) }
+                        else if pk2 == TypeKind.I16                    { a64_ldrsh(tr, A64_FP, caller_sp_off + nsaa) }
+                        else if pk2 == TypeKind.U16                    { a64_ldrh(tr, A64_FP, caller_sp_off + nsaa) }
+                        else if pk2 == TypeKind.I32                    { a64_ldrsw(tr, A64_FP, caller_sp_off + nsaa) }
+                        else if pk2 == TypeKind.U32                    { a64_ldr32(tr, A64_FP, caller_sp_off + nsaa) }
+                        else                                           { a64_ldr64(tr, A64_FP, caller_sp_off + nsaa) }
+                        if sl.home_vreg >= 0 {
+                            if g_ra_reg[sl.home_vreg] < 0 { a64_str64(tr, A64_FP, g_ra_spill[sl.home_vreg]) }
+                        } else {
+                            if sz == 1      { a64_strb(tr, A64_FP, sl.stack_off) }
+                            else if sz == 2 { a64_strh(tr, A64_FP, sl.stack_off) }
+                            else if sz == 4 { a64_str32(tr, A64_FP, sl.stack_off) }
+                            else            { a64_str64(tr, A64_FP, sl.stack_off) }
+                        }
+                        if is_darwin { nsaa += sz } else { nsaa += 8 }
+                    }
+                }
+                pi += 1
+            }
+        }
+    } else {
+    var ngrn: i64 = 0
+    var nsrn: i64 = 0
+    var nsaa: i64 = 0
+    var pi: i64 = 0
+    while pi < pcnt {
+        let sl = &g_all_slots[sstart + pi]
+        let ptid = sl.type_id
+        if type_is_aggregate(ptid) {
+            let sz = type_sizeof(ptid)
+            var esz: i64 = 0
+            let hcnt = a64_hfa_info(ptid, &esz)
+            if hcnt > 0 {
+                if nsrn + hcnt <= 8 {
+                    var hi: i64 = 0
+                    while hi < hcnt {
+                        if esz == 4      { a64_str_f32(nsrn + hi, A64_FP, sl.stack_off + hi * 4) }
+                        else if esz == 8 { a64_str_f64(nsrn + hi, A64_FP, sl.stack_off + hi * 8) }
+                        else             { a64_str_v128(nsrn + hi, A64_FP, sl.stack_off + hi * 16) }
+                        hi += 1
+                    }
+                    nsrn += hcnt
+                } else {
+                    nsrn = 8
+                    var al = esz
+                    if !is_darwin && al < 8 { al = 8 }
+                    nsaa = align_up(nsaa, al)
+                    a64_add_any(A64_S0, A64_FP, caller_sp_off + nsaa)
+                    a64_add_any(A64_X8, A64_FP, sl.stack_off)
+                    var hcoff: i64 = 0
+                    while hcoff + 8 <= sz {
+                        a64_ldr64(A64_S1, A64_S0, hcoff)
+                        a64_str64(A64_S1, A64_X8, hcoff)
+                        hcoff += 8
+                    }
+                    if hcoff + 4 <= sz {
+                        a64_ldr32(A64_S1, A64_S0, hcoff)
+                        a64_str32(A64_S1, A64_X8, hcoff)
+                    }
+                    if is_darwin { nsaa += sz } else { nsaa += align_up(sz, 8) }
+                }
+            } else if sz <= 16 {
+                let nregs = (sz + 7) / 8
+                var al_g = ngrn
+                if type_alignof(ptid) >= 16 && (al_g & 1) != 0 && !is_darwin { al_g += 1 }
+                if al_g + nregs <= 8 {
+                    var rem0 = sz
+                    if rem0 > 8 { rem0 = 8 }
+                    a64_store_le_bytes(A64_FP, sl.stack_off, al_g, rem0)
+                    if sz > 8 {
+                        a64_store_le_bytes(A64_FP, sl.stack_off + 8, al_g + 1, sz - 8)
+                    }
+                    ngrn = al_g + nregs
+                } else {
+                    ngrn = 8
+                    var al = type_alignof(ptid)
+                    if !is_darwin && al < 8 { al = 8 }
+                    nsaa = align_up(nsaa, al)
+                    a64_add_any(A64_S0, A64_FP, caller_sp_off + nsaa)
+                    a64_add_any(A64_X8, A64_FP, sl.stack_off)
+                    var scoff: i64 = 0
+                    while scoff + 8 <= sz {
+                        a64_ldr64(A64_S1, A64_S0, scoff)
+                        a64_str64(A64_S1, A64_X8, scoff)
+                        scoff += 8
+                    }
+                    if scoff + 4 <= sz {
+                        a64_ldr32(A64_S1, A64_S0, scoff)
+                        a64_str32(A64_S1, A64_X8, scoff)
+                        scoff += 4
+                    }
+                    if scoff + 2 <= sz {
+                        a64_ldrh(A64_S1, A64_S0, scoff)
+                        a64_strh(A64_S1, A64_X8, scoff)
+                        scoff += 2
+                    }
+                    if scoff < sz {
+                        a64_ldrb(A64_S1, A64_S0, scoff)
+                        a64_strb(A64_S1, A64_X8, scoff)
+                    }
+                    if is_darwin { nsaa += sz } else { nsaa += align_up(sz, 8) }
+                }
+            } else {
+                // >16B non-HFA composite received by pointer; copy into callee's local slot
+                // Save x0..x7 above ngrn? Note: memcpy only clobbers x0..x3, so handle carefully:
+                // Actually copy via x16/x17 loop so x0..x7 remaining params are NEVER clobbered
+                var src_ptr_reg: i64 = A64_S0
+                if ngrn < 8 {
+                    a64_mov_rr(A64_S0, ngrn)
+                    ngrn += 1
+                } else {
+                    ngrn = 8
+                    nsaa = align_up(nsaa, 8)
+                    a64_ldr64(A64_S0, A64_FP, caller_sp_off + nsaa)
+                    nsaa += 8
+                }
+                // Copy sz bytes from [x16] to [x29 + sl.stack_off] using x16, x17, x8, x0 (x0 is already free since ngrn >= 1)
+                a64_add_any(A64_X8, A64_FP, sl.stack_off)
+                if sz <= 128 {
+                    var coff: i64 = 0
+                    while coff + 16 <= sz {
+                        a64_ldp64(A64_S1, A64_X0, src_ptr_reg, coff)
+                        a64_stp64(A64_S1, A64_X0, A64_X8, coff)
+                        coff += 16
+                    }
+                    if coff < sz {
+                        let tail = sz - 16
+                        if (tail & 7) == 0 {
+                            a64_ldp64(A64_S1, A64_X0, src_ptr_reg, tail)
+                            a64_stp64(A64_S1, A64_X0, A64_X8, tail)
+                        } else {
+                            a64_ldur64(A64_S1, src_ptr_reg, tail)
+                            a64_ldur64(A64_X0, src_ptr_reg, tail + 8)
+                            a64_stur64(A64_S1, A64_X8, tail)
+                            a64_stur64(A64_X0, A64_X8, tail + 8)
+                        }
+                    }
+                } else {
+                    a64_mov_ri64(A64_X0, sz >> 3)
+                    let lp_cp = g_code.len
+                    a64_ldr64(A64_S1, A64_S0, 0)
+                    a64_str64(A64_S1, A64_X8, 0)
+                    a64_add_imm(A64_S0, A64_S0, 8)
+                    a64_add_imm(A64_X8, A64_X8, 8)
+                    a64_sub_imm(A64_X0, A64_X0, 1)
+                    let jb = a64_cbnz_patch(A64_X0)
+                    a64_patch_branch(jb, lp_cp)
+                    var rem_c: i64 = 0
+                    while rem_c < (sz & 7) {
+                        a64_ldrb(A64_S1, A64_S0, rem_c)
+                        a64_strb(A64_S1, A64_X8, rem_c)
+                        rem_c += 1
+                    }
+                }
+            }
+        } else if type_is_xmm(ptid) {
+            if nsrn < 8 {
+                if sl.home_vreg >= 0 { a64_store_fp_from(sl.home_vreg, nsrn) }
+                else if ptid == TID_F32 { a64_str_f32(nsrn, A64_FP, sl.stack_off) }
+                else if ptid == TID_F64 { a64_str_f64(nsrn, A64_FP, sl.stack_off) }
+                else                    { a64_str_v128(nsrn, A64_FP, sl.stack_off) }
+                nsrn += 1
+            } else {
+                let sz = type_sizeof(ptid)
+                var al = sz
+                if !is_darwin && al < 8 { al = 8 }
+                nsaa = align_up(nsaa, al)
+                if ptid == TID_F32      { a64_ldr_f32(0, A64_FP, caller_sp_off + nsaa) }
+                else if ptid == TID_F64 { a64_ldr_f64(0, A64_FP, caller_sp_off + nsaa) }
+                else                    { a64_ldr_v128(0, A64_FP, caller_sp_off + nsaa) }
+                if sl.home_vreg >= 0 { a64_store_fp_from(sl.home_vreg, 0) }
+                else if ptid == TID_F32 { a64_str_f32(0, A64_FP, sl.stack_off) }
+                else if ptid == TID_F64 { a64_str_f64(0, A64_FP, sl.stack_off) }
+                else                    { a64_str_v128(0, A64_FP, sl.stack_off) }
+                if is_darwin { nsaa += sz } else if sz > 8 { nsaa += 16 } else { nsaa += 8 }
+            }
+        } else {
+            if ngrn < 8 {
+                if sl.home_vreg >= 0 {
+                    let dr = g_ra_reg[sl.home_vreg]
+                    if dr >= 0 {
+                        a64_normalize_narrow(dr, ngrn, ptid)
+                    } else {
+                        a64_normalize_narrow(A64_S0, ngrn, ptid)
+                        a64_str64(A64_S0, A64_FP, g_ra_spill[sl.home_vreg])
+                    }
+                } else {
+                    let sz = type_sizeof(ptid)
+                    if sz == 1      { a64_strb(ngrn, A64_FP, sl.stack_off) }
+                    else if sz == 2 { a64_strh(ngrn, A64_FP, sl.stack_off) }
+                    else if sz == 4 { a64_str32(ngrn, A64_FP, sl.stack_off) }
+                    else            { a64_str64(ngrn, A64_FP, sl.stack_off) }
+                }
+                ngrn += 1
+            } else {
+                let sz = type_sizeof(ptid)
+                var al = sz
+                if !is_darwin { al = 8 }
+                nsaa = align_up(nsaa, al)
+                let pk = g_types[ptid].kind
+                var tr: i64 = A64_S0
+                if sl.home_vreg >= 0 && g_ra_reg[sl.home_vreg] >= 0 { tr = g_ra_reg[sl.home_vreg] }
+                if pk == TypeKind.I8                         { a64_ldrsb(tr, A64_FP, caller_sp_off + nsaa) }
+                else if pk == TypeKind.U8 || pk == TypeKind.Bool { a64_ldrb(tr, A64_FP, caller_sp_off + nsaa) }
+                else if pk == TypeKind.I16                   { a64_ldrsh(tr, A64_FP, caller_sp_off + nsaa) }
+                else if pk == TypeKind.U16                   { a64_ldrh(tr, A64_FP, caller_sp_off + nsaa) }
+                else if pk == TypeKind.I32                   { a64_ldrsw(tr, A64_FP, caller_sp_off + nsaa) }
+                else if pk == TypeKind.U32                   { a64_ldr32(tr, A64_FP, caller_sp_off + nsaa) }
+                else                                         { a64_ldr64(tr, A64_FP, caller_sp_off + nsaa) }
+                if sl.home_vreg >= 0 {
+                    if g_ra_reg[sl.home_vreg] < 0 { a64_str64(tr, A64_FP, g_ra_spill[sl.home_vreg]) }
+                } else {
+                    if sz == 1      { a64_strb(tr, A64_FP, sl.stack_off) }
+                    else if sz == 2 { a64_strh(tr, A64_FP, sl.stack_off) }
+                    else if sz == 4 { a64_str32(tr, A64_FP, sl.stack_off) }
+                    else            { a64_str64(tr, A64_FP, sl.stack_off) }
+                }
+                if is_darwin { nsaa += sz } else { nsaa += 8 }
+            }
+        }
+        pi += 1
+    }
+    }
+
+}

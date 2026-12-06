@@ -1,0 +1,878 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- W5.3b: Full Bottom-Up + Top-Down f64x2 Tree SLP Vectorizer ---
+// Seeds on pairs of independent FSqrt(TID_F64) ops, extends bottom-up through isomorphic
+// FAdd/FSub/FMul/FDiv trees (with DAG sharing) and top-down through FMul(a, sqrt) -> FDiv -> FMul
+// consumer trees. 100% IEEE-754 bit-exact and 100% baseline ISA pure (SSE2 / ARMv8.0-A NEON).
+struct SLPTree {
+    cnt: i64,
+    v0:  [48]i64,
+    v1:  [48]i64,
+    k0:  [48]i64,
+    k1:  [48]i64,
+    op:  [48]i64,   // 0 = leaf VInsert, 1 = leaf VSplat, -1 = core chain, else IROp.VAdd/VSub/VMul/VDiv
+    la:  [48]i64,
+    lb:  [48]i64,
+    vec: [48]i64,
+}
+var g_slp_tree: SLPTree
+var g_slp_spos: [64]i64
+
+fn opt_slp_is_barrier(op: i64) -> bool {
+    return op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ ||
+           op == IROp.Ret || op == IROp.Switch ||
+           op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd ||
+           op == IROp.Syscall || op == IROp.Asm ||
+           op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem ||
+           (op >= IROp.AddOvfTrap && op <= IROp.ShlOvfTrap) ||
+           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+           (op >= IROp.MemCheckRange && op <= IROp.RaceCheck)
+}
+
+fn opt_slp_find_pair(t: *SLPTree, v0: i64, v1: i64) -> i64 {
+    var i: i64 = 0
+    while i < t.cnt {
+        if t.v0[i] == v0 && t.v1[i] == v1 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn opt_slp_match_bu(t: *SLPTree, start: i64, seg_s: i64, s0: i64, s1: i64,
+                    v0: i64, v1: i64, depth: i64) -> i64 {
+    let ex = opt_slp_find_pair(t, v0, v1)
+    if ex >= 0 { return ex }
+    if v0 < 0 || v1 < 0 || g_opt_def_cnt[v0] != 1 || g_opt_def_cnt[v1] != 1 { return -1 }
+    if t.cnt >= 24 { return -1 }
+    let k0 = g_opt_def_idx[v0]
+    let k1 = g_opt_def_idx[v1]
+    if v0 == v1 {
+        if k0 >= s1 { return -1 }
+        let idx = t.cnt
+        t.cnt += 1
+        t.v0[idx] = v0; t.v1[idx] = v1; t.k0[idx] = -1; t.k1[idx] = -1
+        t.op[idx] = 1; t.la[idx] = -1; t.lb[idx] = -1; t.vec[idx] = -1
+        return idx
+    }
+    if depth < 4 && t.cnt <= 20 && k0 >= seg_s && k0 < s0 && k1 > s0 && k1 < s1 {
+        let op0 = g_ir[start + k0].op
+        let op1 = g_ir[start + k1].op
+        let t0 = g_ir[start + k0].tid
+        let t1 = g_ir[start + k1].tid
+        if op0 == op1 && t0 == TID_F64 && t1 == TID_F64 &&
+           (op0 == IROp.FAdd || op0 == IROp.FSub || op0 == IROp.FMul || op0 == IROp.FDiv) {
+            var dup_k: bool = false
+            var ci: i64 = 0
+            while ci < t.cnt {
+                if t.k0[ci] == k0 || t.k1[ci] == k1 || t.k0[ci] == k1 || t.k1[ci] == k0 {
+                    dup_k = true; break
+                }
+                ci += 1
+            }
+            if !dup_k {
+                let saved_cnt = t.cnt
+                let la = opt_slp_match_bu(t, start, seg_s, s0, s1, g_ir[start + k0].a, g_ir[start + k1].a, depth + 1)
+                var lb: i64 = -1
+                if la >= 0 {
+                    lb = opt_slp_match_bu(t, start, seg_s, s0, s1, g_ir[start + k0].b, g_ir[start + k1].b, depth + 1)
+                }
+                if la >= 0 && lb >= 0 && t.cnt < 24 {
+                    var vop = IROp.VAdd
+                    if op0 == IROp.FSub      { vop = IROp.VSub }
+                    else if op0 == IROp.FMul { vop = IROp.VMul }
+                    else if op0 == IROp.FDiv { vop = IROp.VDiv }
+                    let idx = t.cnt
+                    t.cnt += 1
+                    t.v0[idx] = v0; t.v1[idx] = v1; t.k0[idx] = k0; t.k1[idx] = k1
+                    t.op[idx] = vop; t.la[idx] = la; t.lb[idx] = lb; t.vec[idx] = -1
+                    return idx
+                }
+                t.cnt = saved_cnt
+            }
+        }
+    }
+    if k0 >= s0 || k1 >= s1 { return -1 }
+    let idx = t.cnt
+    t.cnt += 1
+    t.v0[idx] = v0; t.v1[idx] = v1; t.k0[idx] = -1; t.k1[idx] = -1
+    t.op[idx] = 0; t.la[idx] = -1; t.lb[idx] = -1; t.vec[idx] = -1
+    return idx
+}
+
+fn opt_slp_vreg_has_live_use(start: i64, cnt: i64, v: i64) -> bool {
+    var k: i64 = 0
+    while k < cnt {
+        if g_lp_hoist[k] != 2 {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop {
+                if inst.a == v || inst.b == v || inst.sret == v ||
+                   (inst_uses_aux_vreg(inst) && inst.aux == v) {
+                    return true
+                }
+            }
+        }
+        k += 1
+    }
+    return false
+}
+
+@inline(never)
+fn opt_slp_f64x2_once(fi: i64) -> i64 {
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_opt_level < 2 || g_opt_size != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var vc    = g_funcs[fi].vreg_count
+    if cnt < 4 || opt_fn_over_budget(start, cnt, 3500) { return 0 }
+
+    // O(N) fast bail: zero overhead on non-FP functions (e.g. ficshc self-host)
+    var sq_total: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        if g_ir[start + k].op == IROp.FSqrt && g_ir[start + k].tid == TID_F64 {
+            sq_total += 1
+            if sq_total >= 2 { break }
+        }
+        k += 1
+    }
+    if sq_total < 2 { return 0 }
+
+    opt_ensure_vreg_cap(vc + 64)
+    opt_ensure_hoist_cap(cnt)
+    count_defs_and_uses(fi)
+
+    let tree = &g_slp_tree
+    var seg_s: i64 = 0
+    while seg_s < cnt {
+        while seg_s < cnt && opt_slp_is_barrier(g_ir[start + seg_s].op) { seg_s += 1 }
+        if seg_s >= cnt { break }
+        var seg_e: i64 = seg_s
+        while seg_e + 1 < cnt && !opt_slp_is_barrier(g_ir[start + seg_e + 1].op) { seg_e += 1 }
+
+        // Collect single-def FSqrt(TID_F64) seeds in [seg_s .. seg_e]
+        var n_sq: i64 = 0
+        k = seg_s
+        while k <= seg_e {
+            let si = &g_ir[start + k]
+            if si.op == IROp.FSqrt && si.tid == TID_F64 &&
+               si.dst >= 0 && g_opt_def_cnt[si.dst] == 1 &&
+               si.a >= 0 && g_opt_def_cnt[si.a] == 1 && g_opt_def_idx[si.a] < k {
+                if n_sq < 64 {
+                    g_slp_spos[n_sq] = k
+                    n_sq += 1
+                }
+            }
+            k += 1
+        }
+
+        var pi: i64 = 0
+        while pi + 1 < n_sq {
+            let s0 = g_slp_spos[pi]
+            let a0 = g_ir[start + s0].a
+            let d0 = g_ir[start + s0].dst
+
+            var pj: i64 = pi + 1
+            while pj < n_sq && pj <= pi + 4 {
+                let s1 = g_slp_spos[pj]
+                let a1 = g_ir[start + s1].a
+                let d1 = g_ir[start + s1].dst
+
+                // Match optional single-use FMul(a0, d0) + FDiv(num0, m0) in (s0 .. s1)
+                var m0: i64 = -1
+                var q0: i64 = -1
+                var num0: i64 = -1
+                if g_opt_use_cnt[d0] == 1 {
+                    var uk = s0 + 1
+                    while uk < s1 {
+                        let ui = &g_ir[start + uk]
+                        if ui.op == IROp.FMul && ui.tid == TID_F64 &&
+                           ui.dst >= 0 && g_opt_def_cnt[ui.dst] == 1 &&
+                           ((ui.a == a0 && ui.b == d0) || (ui.a == d0 && ui.b == a0)) {
+                            m0 = uk
+                            break
+                        }
+                        uk += 1
+                    }
+                    if m0 >= 0 {
+                        let pm0 = g_ir[start + m0].dst
+                        if g_opt_use_cnt[pm0] == 1 {
+                            var qk = m0 + 1
+                            while qk < s1 {
+                                let qi = &g_ir[start + qk]
+                                if qi.op == IROp.FDiv && qi.tid == TID_F64 &&
+                                   qi.dst >= 0 && g_opt_def_cnt[qi.dst] == 1 &&
+                                   qi.b == pm0 && qi.a >= 0 &&
+                                   g_opt_def_cnt[qi.a] == 1 && g_opt_def_idx[qi.a] < s0 {
+                                    q0 = qk
+                                    num0 = qi.a
+                                    break
+                                }
+                                qk += 1
+                            }
+                        }
+                    }
+                }
+
+                // Match isomorphic consumer chain of s1 in (s1 .. seg_e]
+                var m1: i64 = -1
+                var q1: i64 = -1
+                var num1: i64 = -1
+                if m0 >= 0 && g_opt_use_cnt[d1] == 1 {
+                    var uk = s1 + 1
+                    while uk <= seg_e {
+                        let ui = &g_ir[start + uk]
+                        if ui.op == IROp.FMul && ui.tid == TID_F64 &&
+                           ui.dst >= 0 && g_opt_def_cnt[ui.dst] == 1 &&
+                           ((ui.a == a1 && ui.b == d1) || (ui.a == d1 && ui.b == a1)) {
+                            m1 = uk
+                            break
+                        }
+                        uk += 1
+                    }
+                    if m1 >= 0 && q0 >= 0 {
+                        let pm1 = g_ir[start + m1].dst
+                        if g_opt_use_cnt[pm1] == 1 {
+                            var qk = m1 + 1
+                            while qk <= seg_e {
+                                let qi = &g_ir[start + qk]
+                                if qi.op == IROp.FDiv && qi.tid == TID_F64 &&
+                                   qi.dst >= 0 && g_opt_def_cnt[qi.dst] == 1 &&
+                                   qi.b == pm1 && qi.a >= 0 &&
+                                   (qi.a == num0 || (g_opt_def_cnt[qi.a] == 1 && g_opt_def_idx[qi.a] < s0)) {
+                                    q1 = qk
+                                    num1 = qi.a
+                                    break
+                                }
+                                qk += 1
+                            }
+                        }
+                    }
+                }
+
+                var stage: i64 = 0
+                if m0 >= 0 && m1 >= 0 {
+                    stage = 1
+                    if q0 >= 0 && q1 >= 0 { stage = 2 }
+                    else { q0 = -1; q1 = -1 }
+                } else {
+                    m0 = -1; m1 = -1; q0 = -1; q1 = -1
+                }
+
+                var first_store: i64 = s1
+                k = s0
+                while k < s1 {
+                    let sop = g_ir[start + k].op
+                    if sop == IROp.Store || sop == IROp.StoreIdx || sop == IROp.Memcpy ||
+                       sop == IROp.Memzero || sop == IROp.SlotStore || opt_is_verify_op(sop) {
+                        first_store = k
+                        break
+                    }
+                    k += 1
+                }
+
+                // Try full bottom-up tree first (attempt 0); fall back to leaf (a0, a1) (attempt 1)
+                var slice_ok: bool = false
+                var root_node: i64 = -1
+                var attempt: i64 = 0
+                while attempt < 2 && !slice_ok {
+                    tree.cnt = 0
+                    if attempt == 0 {
+                        root_node = opt_slp_match_bu(tree, start, seg_s, s0, s1, a0, a1, 0)
+                    } else {
+                        tree.v0[0] = a0; tree.v1[0] = a1; tree.k0[0] = -1; tree.k1[0] = -1
+                        tree.op[0] = 0; tree.la[0] = -1; tree.lb[0] = -1; tree.vec[0] = -1
+                        if a0 == a1 { tree.op[0] = 1 }
+                        tree.cnt = 1
+                        root_node = 0
+                    }
+                    if root_node < 0 { attempt += 1; continue }
+
+                    var z: i64 = 0
+                    while z < cnt { g_lp_hoist[z] = 0; z += 1 }
+                    g_lp_hoist[s0] = 2
+                    g_lp_hoist[s1] = 2
+                    if m0 >= 0 { g_lp_hoist[m0] = 2 }
+                    if m1 >= 0 { g_lp_hoist[m1] = 2 }
+                    if q0 >= 0 { g_lp_hoist[q0] = 2 }
+                    if q1 >= 0 { g_lp_hoist[q1] = 2 }
+                    var ti: i64 = 0
+                    while ti < tree.cnt {
+                        if tree.k0[ti] >= 0 { g_lp_hoist[tree.k0[ti]] = 2 }
+                        if tree.k1[ti] >= 0 { g_lp_hoist[tree.k1[ti]] = 2 }
+                        ti += 1
+                    }
+
+                    // Verify no interior k0 result is used by an unreplaced instruction in (k0 .. s0 - 1]
+                    var ok_cur: bool = true
+                    ti = 0
+                    while ti < tree.cnt && ok_cur {
+                        if tree.k0[ti] >= 0 {
+                            let tv0 = tree.v0[ti]
+                            var uk = tree.k0[ti] + 1
+                            while uk < s0 {
+                                if g_lp_hoist[uk] != 2 {
+                                    let ui = &g_ir[start + uk]
+                                    if ui.op != IROp.Nop &&
+                                       (ui.a == tv0 || ui.b == tv0 || ui.sret == tv0 ||
+                                        (inst_uses_aux_vreg(ui) && ui.aux == tv0)) {
+                                        ok_cur = false; break
+                                    }
+                                }
+                                uk += 1
+                            }
+                        }
+                        ti += 1
+                    }
+
+                    // Seed in_slice with every leaf operand defined in (s0 .. s1)
+                    ti = 0
+                    while ti < tree.cnt && ok_cur {
+                        if tree.op[ti] == 0 || tree.op[ti] == 1 {
+                            let lv0 = tree.v0[ti]
+                            let lv1 = tree.v1[ti]
+                            if g_opt_def_cnt[lv0] != 1 || g_opt_def_cnt[lv1] != 1 { ok_cur = false; break }
+                            let d_lv0 = g_opt_def_idx[lv0]
+                            let d_lv1 = g_opt_def_idx[lv1]
+                            if d_lv0 >= s0 || (d_lv0 >= 0 && g_lp_hoist[d_lv0] == 2) { ok_cur = false; break }
+                            if d_lv1 >= s1 || (d_lv1 >= 0 && g_lp_hoist[d_lv1] == 2) { ok_cur = false; break }
+                            if d_lv1 > s0 && d_lv1 < s1 { g_lp_hoist[d_lv1] = 1 }
+                        }
+                        ti += 1
+                    }
+
+                    // Close in_slice backward across (s0 .. s1)
+                    k = s1 - 1
+                    while k > s0 && ok_cur {
+                        if g_lp_hoist[k] != 1 { k -= 1; continue }
+                        let si = &g_ir[start + k]
+                        let sop = si.op
+                        if !inst_has_vreg_dst(sop) || si.dst < 0 || g_opt_def_cnt[si.dst] != 1 {
+                            ok_cur = false; break
+                        }
+                        var op_ok = inst_is_pure(sop)
+                        if !op_ok && (sop == IROp.Load || sop == IROp.LoadIdx) && k < first_store {
+                            op_ok = true
+                        }
+                        if !op_ok { ok_cur = false; break }
+
+                        var opvs: [4]i64
+                        opvs[0] = si.a
+                        opvs[1] = si.b
+                        opvs[2] = si.sret
+                        opvs[3] = -1
+                        if inst_uses_aux_vreg(si) { opvs[3] = si.aux }
+                        var oi: i64 = 0
+                        while oi < 4 {
+                            let ov = opvs[oi]
+                            if ov >= 0 {
+                                if g_opt_def_cnt[ov] != 1 { ok_cur = false; break }
+                                let od = g_opt_def_idx[ov]
+                                if od >= k || (od >= 0 && g_lp_hoist[od] == 2) { ok_cur = false; break }
+                                if od > s0 { g_lp_hoist[od] = 1 }
+                            }
+                            oi += 1
+                        }
+                        k -= 1
+                    }
+
+                    if ok_cur { slice_ok = true }
+                    else { attempt += 1 }
+                }
+
+                if slice_ok {
+                    var out0_dst = d0; var out1_dst = d1
+                    var core_k0 = s0; var core_k1 = s1
+                    if stage == 1 {
+                        out0_dst = g_ir[start + m0].dst; out1_dst = g_ir[start + m1].dst
+                        core_k0 = m0; core_k1 = m1
+                    } else if stage == 2 {
+                        out0_dst = g_ir[start + q0].dst; out1_dst = g_ir[start + q1].dst
+                        core_k0 = q0; core_k1 = q1
+                    }
+                    let line0 = g_ir[start + s0].line
+
+                    // Register core result node in tree, then run 2 top-down FMul consumer passes!
+                    let bu_cnt = tree.cnt
+                    let core_idx = tree.cnt
+                    tree.cnt += 1
+                    tree.v0[core_idx] = out0_dst; tree.v1[core_idx] = out1_dst
+                    tree.k0[core_idx] = core_k0; tree.k1[core_idx] = core_k1
+                    tree.op[core_idx] = -1; tree.la[core_idx] = root_node; tree.lb[core_idx] = -1
+                    tree.vec[core_idx] = -1
+
+                    var fpass: i64 = 0
+                    while fpass < 2 && tree.cnt <= 44 {
+                        var u0: i64 = s0 + 1
+                        while u0 < s1 && tree.cnt <= 44 {
+                            if g_lp_hoist[u0] == 0 {
+                                let i0 = &g_ir[start + u0]
+                                if i0.op == IROp.FMul && i0.tid == TID_F64 &&
+                                   i0.dst >= 0 && g_opt_def_cnt[i0.dst] == 1 {
+                                    // Find a vectorized tree node whose v0 is an operand of u0
+                                    var matched_ni: i64 = -1
+                                    var other0: i64 = -1
+                                    var ni: i64 = 0
+                                    while ni < tree.cnt {
+                                        if tree.k0[ni] >= 0 {
+                                            if i0.a == tree.v0[ni] { matched_ni = ni; other0 = i0.b; break }
+                                            if i0.b == tree.v0[ni] { matched_ni = ni; other0 = i0.a; break }
+                                        }
+                                        ni += 1
+                                    }
+                                    if matched_ni >= 0 && other0 >= 0 {
+                                        var u1: i64 = s1 + 1
+                                        while u1 <= seg_e {
+                                            if g_lp_hoist[u1] == 0 {
+                                                let i1 = &g_ir[start + u1]
+                                                if i1.op == IROp.FMul && i1.tid == TID_F64 &&
+                                                   i1.dst >= 0 && g_opt_def_cnt[i1.dst] == 1 {
+                                                    var other1: i64 = -1
+                                                    if i1.a == tree.v1[matched_ni]      { other1 = i1.b }
+                                                    else if i1.b == tree.v1[matched_ni] { other1 = i1.a }
+                                                    if other1 >= 0 {
+                                                        var nj = opt_slp_find_pair(tree, other0, other1)
+                                                        if nj < 0 && g_opt_def_cnt[other0] == 1 && g_opt_def_cnt[other1] == 1 {
+                                                            let d_o0 = g_opt_def_idx[other0]
+                                                            let d_o1 = g_opt_def_idx[other1]
+                                                            if d_o0 < s0 && d_o1 < s0 &&
+                                                               (d_o0 < 0 || g_lp_hoist[d_o0] != 2) &&
+                                                               (d_o1 < 0 || g_lp_hoist[d_o1] != 2) {
+                                                                nj = tree.cnt
+                                                                tree.cnt += 1
+                                                                tree.v0[nj] = other0; tree.v1[nj] = other1
+                                                                tree.k0[nj] = -1; tree.k1[nj] = -1
+                                                                tree.op[nj] = 0
+                                                                if other0 == other1 { tree.op[nj] = 1 }
+                                                                tree.la[nj] = -1; tree.lb[nj] = -1; tree.vec[nj] = -1
+                                                            }
+                                                        }
+                                                        if nj >= 0 && tree.cnt < 48 {
+                                                            let fi_n = tree.cnt
+                                                            tree.cnt += 1
+                                                            tree.v0[fi_n] = i0.dst; tree.v1[fi_n] = i1.dst
+                                                            tree.k0[fi_n] = u0; tree.k1[fi_n] = u1
+                                                            tree.op[fi_n] = IROp.VMul
+                                                            tree.la[fi_n] = matched_ni; tree.lb[fi_n] = nj
+                                                            tree.vec[fi_n] = -1
+                                                            g_lp_hoist[u0] = 2
+                                                            g_lp_hoist[u1] = 2
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            u1 += 1
+                                        }
+                                    }
+                                }
+                            }
+                            u0 += 1
+                        }
+                        fpass += 1
+                    }
+
+                    // Rewrite IR!
+                    let new_start = g_ir_cnt
+                    // 1) Prefix [0 .. s0 - 1] skipping replaced bottom-up k0 ops
+                    k = 0
+                    while k < s0 {
+                        if g_lp_hoist[k] != 2 {
+                            let op = g_ir[start + k].op
+                            if op != IROp.Nop {
+                                let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                                let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                                let ni = ir_emit(op, dst, a, b, imm, tid)
+                                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                            }
+                        }
+                        k += 1
+                    }
+                    // 2) Hoisted in_slice in (s0 .. s1)
+                    k = s0 + 1
+                    while k < s1 {
+                        if g_lp_hoist[k] == 1 {
+                            let op = g_ir[start + k].op
+                            let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                            let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                            let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                            let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                            let ni = ir_emit(op, dst, a, b, imm, tid)
+                            g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                        }
+                        k += 1
+                    }
+                    // 3) Emit bottom-up f64x2 tree nodes [0 .. bu_cnt - 1]
+                    var ti: i64 = 0
+                    while ti < bu_cnt {
+                        let nv = vc; vc += 1
+                        tree.vec[ti] = nv
+                        let top = tree.op[ti]
+                        if top == 1 {
+                            let ni = ir_emit(IROp.VSplat, nv, tree.v0[ti], -1, 0, TID_F64X2)
+                            g_ir[ni].line = line0
+                        } else if top == 0 {
+                            let ni = ir_emit(IROp.VInsert, nv, tree.v0[ti], tree.v1[ti], 1, TID_F64X2)
+                            g_ir[ni].line = line0
+                        } else {
+                            let ni = ir_emit(top, nv, tree.vec[tree.la[ti]], tree.vec[tree.lb[ti]], 0, TID_F64X2)
+                            g_ir[ni].line = line0
+                        }
+                        ti += 1
+                    }
+                    // 4) Emit core VSqrt [+ VMul + VDiv]
+                    let v_a = tree.vec[root_node]
+                    let v_d = vc; vc += 1
+                    let i_sq = ir_emit(IROp.VSqrt, v_d, v_a, -1, 0, TID_F64X2)
+                    g_ir[i_sq].line = line0
+                    var v_res = v_d
+                    if stage >= 1 {
+                        let v_m = vc; vc += 1
+                        let i_mu = ir_emit(IROp.VMul, v_m, v_a, v_d, 0, TID_F64X2)
+                        g_ir[i_mu].line = line0
+                        v_res = v_m
+                        if stage >= 2 {
+                            let v_num = vc; vc += 1
+                            if num0 == num1 {
+                                let i_sp = ir_emit(IROp.VSplat, v_num, num0, -1, 0, TID_F64X2)
+                                g_ir[i_sp].line = line0
+                            } else {
+                                let i_sp = ir_emit(IROp.VInsert, v_num, num0, num1, 1, TID_F64X2)
+                                g_ir[i_sp].line = line0
+                            }
+                            let v_q = vc; vc += 1
+                            let i_dv = ir_emit(IROp.VDiv, v_q, v_num, v_m, 0, TID_F64X2)
+                            g_ir[i_dv].line = line0
+                            v_res = v_q
+                        }
+                    }
+                    tree.vec[core_idx] = v_res
+                    // 5) Emit forward leaves + non-leaf forward VMul nodes at s0; defer leaf forward VMuls to their u0!
+                    var defer_fwd: [48]i64
+                    ti = 0
+                    while ti < tree.cnt { defer_fwd[ti] = 0; ti += 1 }
+                    ti = core_idx + 1
+                    while ti < tree.cnt {
+                        if tree.k0[ti] > s0 && tree.k0[ti] < s1 {
+                            var used_in_tree: bool = false
+                            var tj: i64 = ti + 1
+                            while tj < tree.cnt {
+                                if tree.la[tj] == ti || tree.lb[tj] == ti { used_in_tree = true; break }
+                                tj += 1
+                            }
+                            if !used_in_tree { defer_fwd[ti] = 1 }
+                        }
+                        ti += 1
+                    }
+                    ti = core_idx + 1
+                    while ti < tree.cnt {
+                        let nv = vc; vc += 1
+                        tree.vec[ti] = nv
+                        if defer_fwd[ti] == 0 {
+                            let top = tree.op[ti]
+                            if top == 1 {
+                                let ni = ir_emit(IROp.VSplat, nv, tree.v0[ti], -1, 0, TID_F64X2)
+                                g_ir[ni].line = line0
+                            } else if top == 0 {
+                                let ni = ir_emit(IROp.VInsert, nv, tree.v0[ti], tree.v1[ti], 1, TID_F64X2)
+                                g_ir[ni].line = line0
+                            } else {
+                                let ni = ir_emit(top, nv, tree.vec[tree.la[ti]], tree.vec[tree.lb[ti]], 0, TID_F64X2)
+                                g_ir[ni].line = line0
+                            }
+                        }
+                        ti += 1
+                    }
+                    // 6) Emit VExtract ONLY for non-deferred nodes whose scalar lanes still have unreplaced uses!
+                    // Emit lane 1 (non-destructive pshufd/movhpd) BEFORE lane 0 so lane 0 coalesces into vec's register!
+                    ti = 0
+                    while ti < tree.cnt {
+                        if tree.k0[ti] >= 0 && defer_fwd[ti] == 0 {
+                            if opt_slp_vreg_has_live_use(start, cnt, tree.v1[ti]) {
+                                let ie = ir_emit(IROp.VExtract, tree.v1[ti], tree.vec[ti], -1, 1, TID_F64X2)
+                                g_ir[ie].line = line0
+                            }
+                            if opt_slp_vreg_has_live_use(start, cnt, tree.v0[ti]) {
+                                let ie = ir_emit(IROp.VExtract, tree.v0[ti], tree.vec[ti], -1, 0, TID_F64X2)
+                                g_ir[ie].line = line0
+                            }
+                        }
+                        ti += 1
+                    }
+                    // 7) Remainder [s0 + 1 .. cnt - 1]: emit deferred leaf VMuls right at their u0, skip other hoisted/replaced
+                    k = s0 + 1
+                    while k < cnt {
+                        if g_lp_hoist[k] == 0 {
+                            let op = g_ir[start + k].op
+                            if op != IROp.Nop {
+                                let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                                let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                                let ni = ir_emit(op, dst, a, b, imm, tid)
+                                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                            }
+                        } else if g_lp_hoist[k] == 2 && k < s1 {
+                            ti = core_idx + 1
+                            while ti < tree.cnt {
+                                if defer_fwd[ti] != 0 && tree.k0[ti] == k {
+                                    let ni = ir_emit(tree.op[ti], tree.vec[ti], tree.vec[tree.la[ti]], tree.vec[tree.lb[ti]], 0, TID_F64X2)
+                                    g_ir[ni].line = line0
+                                    if opt_slp_vreg_has_live_use(start, cnt, tree.v1[ti]) {
+                                        let ie = ir_emit(IROp.VExtract, tree.v1[ti], tree.vec[ti], -1, 1, TID_F64X2)
+                                        g_ir[ie].line = line0
+                                    }
+                                    if opt_slp_vreg_has_live_use(start, cnt, tree.v0[ti]) {
+                                        let ie = ir_emit(IROp.VExtract, tree.v0[ti], tree.vec[ti], -1, 0, TID_F64X2)
+                                        g_ir[ie].line = line0
+                                    }
+                                    break
+                                }
+                                ti += 1
+                            }
+                        }
+                        k += 1
+                    }
+
+                    g_funcs[fi].ir_start = new_start
+                    g_funcs[fi].ir_count = g_ir_cnt - new_start
+                    g_funcs[fi].vreg_count = vc
+                    return 1
+                }
+                pj += 1
+            }
+            pi += 1
+        }
+        seg_s = seg_e + 1
+    }
+    return 0
+}
+
+// --- W5.3b+: Critical-Path Grouping of Independent f64x2 VSqrt/VDiv Chains ---
+// Hoists independent (slice + VInsert + VSqrt [+ VMul + VDiv] + VExtract*2) chains right after the
+// preceding chain in the same barrier-free segment so all long-latency sqrtpd/divpd overlap in the ROB.
+@inline(never)
+fn opt_slp_group_vec_chains_once(fi: i64) -> i64 {
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_opt_level < 2 || g_opt_size != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt < 8 || opt_fn_over_budget(start, cnt, 3500) { return 0 }
+
+    // O(N) fast bail: zero overhead unless function contains >= 2 VSqrt(TID_F64X2)
+    var vsq_total: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        if g_ir[start + k].op == IROp.VSqrt && g_ir[start + k].tid == TID_F64X2 {
+            vsq_total += 1
+            if vsq_total >= 2 { break }
+        }
+        k += 1
+    }
+    if vsq_total < 2 { return 0 }
+
+    opt_ensure_vreg_cap(g_funcs[fi].vreg_count + 16)
+    opt_ensure_hoist_cap(cnt)
+    count_defs_and_uses(fi)
+
+    var q_pos: [32]i64
+    var q_end: [32]i64
+    var seg_s: i64 = 0
+    while seg_s < cnt {
+        while seg_s < cnt && opt_slp_is_barrier(g_ir[start + seg_s].op) { seg_s += 1 }
+        if seg_s >= cnt { break }
+        var seg_e: i64 = seg_s
+        while seg_e + 1 < cnt && !opt_slp_is_barrier(g_ir[start + seg_e + 1].op) { seg_e += 1 }
+
+        // Collect VSqrt(TID_F64X2) chains and their contiguous consumer tail [VSqrt .. VExtract]
+        var n_q: i64 = 0
+        k = seg_s
+        while k <= seg_e {
+            if g_ir[start + k].op == IROp.VSqrt && g_ir[start + k].tid == TID_F64X2 {
+                if n_q < 32 {
+                    var ce = k
+                    var cur_v = g_ir[start + k].dst
+                    // Walk contiguous VMul / VSplat / VInsert / VDiv / VExtract chain
+                    var scan = k + 1
+                    while scan <= seg_e && scan <= k + 8 {
+                        let sop = g_ir[start + scan].op
+                        if sop == IROp.VMul || sop == IROp.VDiv {
+                            if g_ir[start + scan].a == cur_v || g_ir[start + scan].b == cur_v {
+                                cur_v = g_ir[start + scan].dst
+                                ce = scan
+                                scan += 1
+                                continue
+                            }
+                            break
+                        } else if sop == IROp.VSplat || sop == IROp.VInsert {
+                            // Allow numerator setup right before VDiv
+                            if scan + 1 <= seg_e && g_ir[start + scan + 1].op == IROp.VDiv &&
+                               (g_ir[start + scan + 1].a == cur_v || g_ir[start + scan + 1].b == cur_v) {
+                                scan += 1
+                                continue
+                            }
+                            break
+                        } else if sop == IROp.VExtract && g_ir[start + scan].a == cur_v {
+                            ce = scan
+                            scan += 1
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    q_pos[n_q] = k
+                    q_end[n_q] = ce
+                    n_q += 1
+                }
+            }
+            k += 1
+        }
+
+        var qi: i64 = 0
+        while qi + 1 < n_q {
+            let anchor = q_end[qi]
+            let c_sq = q_pos[qi + 1]
+            let c_end = q_end[qi + 1]
+            if c_sq <= anchor { qi += 1; continue }
+
+            // Mark chain [c_sq .. c_end] and compute backward pure slice inside (anchor .. c_end]
+            k = anchor
+            while k <= c_end { g_lp_hoist[k] = 0; k += 1 }
+            var first_store: i64 = c_end + 1
+            k = anchor + 1
+            while k <= c_end {
+                let sop = g_ir[start + k].op
+                if sop == IROp.Store || sop == IROp.StoreIdx || sop == IROp.Memcpy ||
+                   sop == IROp.Memzero || sop == IROp.SlotStore || opt_is_verify_op(sop) {
+                    first_store = k
+                    break
+                }
+                k += 1
+            }
+
+            k = c_sq
+            while k <= c_end { g_lp_hoist[k] = 1; k += 1 }
+
+            var slice_ok: bool = true
+            k = c_end
+            while k > anchor && slice_ok {
+                if g_lp_hoist[k] != 1 { k -= 1; continue }
+                let si = &g_ir[start + k]
+                let sop = si.op
+                if !inst_has_vreg_dst(sop) || si.dst < 0 || g_opt_def_cnt[si.dst] != 1 {
+                    slice_ok = false; break
+                }
+                var op_ok = inst_is_pure(sop)
+                if !op_ok && (sop == IROp.Load || sop == IROp.LoadIdx) && k < first_store {
+                    op_ok = true
+                }
+                if !op_ok { slice_ok = false; break }
+
+                var opvs: [4]i64
+                opvs[0] = si.a
+                opvs[1] = si.b
+                opvs[2] = si.sret
+                opvs[3] = -1
+                if inst_uses_aux_vreg(si) { opvs[3] = si.aux }
+                var oi: i64 = 0
+                while oi < 4 {
+                    let ov = opvs[oi]
+                    if ov >= 0 {
+                        if g_opt_def_cnt[ov] != 1 { slice_ok = false; break }
+                        let od = g_opt_def_idx[ov]
+                        if od >= k { slice_ok = false; break }
+                        if od > anchor { g_lp_hoist[od] = 1 }
+                    }
+                    oi += 1
+                }
+                k -= 1
+            }
+
+            if slice_ok {
+                // Only rewrite if at least one unmarked instruction sits before c_sq (strict progress!)
+                var has_gap: bool = false
+                k = anchor + 1
+                while k < c_sq {
+                    if g_lp_hoist[k] == 0 && g_ir[start + k].op != IROp.Nop {
+                        has_gap = true; break
+                    }
+                    k += 1
+                }
+                if has_gap {
+                    let new_start = g_ir_cnt
+                    // 1) [0 .. anchor]
+                    k = 0
+                    while k <= anchor {
+                        let op = g_ir[start + k].op
+                        if op != IROp.Nop {
+                            let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                            let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                            let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                            let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                            let ni = ir_emit(op, dst, a, b, imm, tid)
+                            g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                        }
+                        k += 1
+                    }
+                    // 2) Marked chain + slice in (anchor .. c_end]
+                    k = anchor + 1
+                    while k <= c_end {
+                        if g_lp_hoist[k] == 1 {
+                            let op = g_ir[start + k].op
+                            let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                            let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                            let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                            let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                            let ni = ir_emit(op, dst, a, b, imm, tid)
+                            g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                        }
+                        k += 1
+                    }
+                    // 3) Unmarked instructions in (anchor .. c_end]
+                    k = anchor + 1
+                    while k <= c_end {
+                        if g_lp_hoist[k] == 0 {
+                            let op = g_ir[start + k].op
+                            if op != IROp.Nop {
+                                let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                                let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                                let ni = ir_emit(op, dst, a, b, imm, tid)
+                                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                            }
+                        }
+                        k += 1
+                    }
+                    // 4) [c_end + 1 .. cnt - 1]
+                    k = c_end + 1
+                    while k < cnt {
+                        let op = g_ir[start + k].op
+                        if op != IROp.Nop {
+                            let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                            let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                            let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                            let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                            let ni = ir_emit(op, dst, a, b, imm, tid)
+                            g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+                        }
+                        k += 1
+                    }
+                    g_funcs[fi].ir_start = new_start
+                    g_funcs[fi].ir_count = g_ir_cnt - new_start
+                    return 1
+                }
+            }
+            qi += 1
+        }
+        seg_s = seg_e + 1
+    }
+    return 0
+}
+

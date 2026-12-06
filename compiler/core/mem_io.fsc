@@ -1,0 +1,312 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Chunked Growable Bump Arena (via sys_mmap; scales without fixed cap) ---
+var g_arena_base: *u8
+var g_arena_pos: i64 = 0
+var g_arena_cap: i64 = 0
+var g_arena_chunk_sz: i64 = 0
+
+fn arena_init() {
+    g_arena_chunk_sz = 32 * 1024 * 1024
+    g_arena_cap = g_arena_chunk_sz
+    g_arena_base = sys_mmap(g_arena_cap)
+    g_arena_pos = 0
+}
+
+fn arena_alloc(size: i64) -> *u8 {
+    var sz = size
+    if sz <= 0 { sz = 16 }
+    // 16-byte aligned bump allocation
+    var pos = (g_arena_pos + 15) & (~15)
+    if pos + sz > g_arena_cap {
+        // Large single allocation gets a dedicated mapping so current chunk isn't wasted
+        if sz > g_arena_chunk_sz / 2 {
+            return sys_mmap(align_up(sz, 65536))
+        }
+        if g_arena_chunk_sz < 256 * 1024 * 1024 {
+            g_arena_chunk_sz = g_arena_chunk_sz * 2
+        }
+        var ncap = g_arena_chunk_sz
+        if sz > ncap { ncap = align_up(sz, 65536) }
+        g_arena_base = sys_mmap(ncap)
+        g_arena_cap = ncap
+        g_arena_pos = 0
+        pos = 0
+    }
+    let ptr = g_arena_base + pos
+    g_arena_pos = pos + sz
+    return ptr
+}
+
+// Allocate an mmap-backed typed buffer of `cap` elements of `elem_sz` bytes (page-rounded, zero-filled).
+fn mmap_alloc_buf(cap: i64, elem_sz: i64) -> *u8 {
+    return sys_mmap(align_up(cap * elem_sz, 4096))
+}
+
+// Grow an mmap-backed typed buffer to at least min_cap elements, unmapping the old backing buffer.
+fn mmap_grow_buf(old_ptr: *u8, old_cap: i64, elem_sz: i64, min_cap: i64, out_cap: *i64) -> *u8 {
+    var ncap = old_cap
+    if ncap < 16 { ncap = 16 }
+    while ncap < min_cap { ncap = ncap * 2 }
+    let old_bytes = align_up(old_cap * elem_sz, 4096)
+    let new_bytes = align_up(ncap * elem_sz, 4096)
+    let np = sys_mmap(new_bytes)
+    if old_ptr != null && old_cap > 0 {
+        mem_copy(np, old_ptr, old_cap * elem_sz)
+        sys_munmap(old_ptr, old_bytes)
+    }
+    out_cap[0] = ncap
+    return np
+}
+
+fn mem_zero(dst: *u8, len: i64) {
+    let wlen = len & (-8)
+    let wd = dst as *u64
+    var wi: i64 = 0
+    let wcnt = wlen >> 3
+    while wi < wcnt {
+        wd[wi] = 0u64
+        wi += 1
+    }
+    var i = wlen
+    while i < len {
+        dst[i] = 0u8
+        i += 1
+    }
+}
+
+fn mem_copy(dst: *u8, src: *const u8, len: i64) {
+    let wlen = len & (-8)
+    let wd = dst as *u64
+    let ws = src as *const u64
+    var wi: i64 = 0
+    let wcnt = wlen >> 3
+    while wi < wcnt {
+        wd[wi] = ws[wi]
+        wi += 1
+    }
+    var i = wlen
+    while i < len {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+fn cstr_len(s: *const u8) -> i64 {
+    var n: i64 = 0
+    while s[n] != 0 {
+        n += 1
+    }
+    return n
+}
+
+fn str_eq(a: *const u8, alen: i64, b: *const u8, blen: i64) -> bool {
+    if alen != blen {
+        return false
+    }
+    var i: i64 = 0
+    while i < alen {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn str_eq_cstr(a: *const u8, alen: i64, cstr: *const u8) -> bool {
+    return str_eq(a, alen, cstr, cstr_len(cstr))
+}
+
+fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    return str_eq(a, cstr_len(a), b, cstr_len(b))
+}
+
+fn str_dup_cstr(p: *const u8, len: i64) -> *u8 {
+    let out = arena_alloc(len + 1)
+    mem_copy(out, p, len)
+    out[len] = 0u8
+    return out
+}
+
+fn fnv1a(p: *const u8, len: i64) -> u64 {
+    var h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    var i: i64 = 0
+    while i < len {
+        h = h ^ (p[i] as u64)
+        h = h * prime
+        i += 1
+    }
+    return h
+}
+
+fn fnv1a_cstr(s: *const u8) -> u64 {
+    return fnv1a(s, cstr_len(s))
+}
+
+// --- Dynamic Byte Buffer (for machine code, rodata, ELF64, PE32+) ---
+struct Buf {
+    data: *u8,
+    len: i64,
+    cap: i64,
+}
+
+fn buf_init(b: *Buf, cap: i64) {
+    b.data = sys_mmap(cap)
+    b.len = 0
+    b.cap = cap
+}
+
+fn buf_reserve(b: *Buf, extra: i64) {
+    if b.len + extra <= b.cap {
+        return
+    }
+    let old_data = b.data
+    let old_cap = b.cap
+    var ncap = old_cap * 2
+    if ncap < b.len + extra {
+        ncap = b.len + extra + 4096
+    }
+    let ndata = sys_mmap(ncap)
+    mem_copy(ndata, old_data, b.len)
+    sys_munmap(old_data, old_cap)
+    b.data = ndata
+    b.cap = ncap
+}
+
+fn buf_u8(b: *Buf, v: i64) {
+    buf_reserve(b, 1)
+    b.data[b.len] = (v & 0xFF) as u8
+    b.len += 1
+}
+
+fn buf_u16(b: *Buf, v: i64) {
+    buf_reserve(b, 2)
+    b.data[b.len]     = (v & 0xFF) as u8
+    b.data[b.len + 1] = ((v >> 8) & 0xFF) as u8
+    b.len += 2
+}
+
+fn buf_u32(b: *Buf, v: i64) {
+    buf_reserve(b, 4)
+    let p = (b.data + b.len) as *u32
+    p[0] = (v & 0xFFFFFFFF) as u32
+    b.len += 4
+}
+
+fn buf_u64(b: *Buf, v: i64) {
+    buf_reserve(b, 8)
+    let p = (b.data + b.len) as *i64
+    p[0] = v
+    b.len += 8
+}
+
+fn buf_bytes(b: *Buf, src: *const u8, len: i64) {
+    buf_reserve(b, len)
+    mem_copy(b.data + b.len, src, len)
+    b.len += len
+}
+
+fn buf_cstr(b: *Buf, s: *const u8) {
+    let n = cstr_len(s)
+    buf_bytes(b, s, n + 1)
+}
+
+fn buf_zeros(b: *Buf, count: i64) {
+    buf_reserve(b, count)
+    mem_zero(b.data + b.len, count)
+    b.len += count
+}
+
+fn buf_align(b: *Buf, align: i64) {
+    let rem = b.len % align
+    if rem != 0 {
+        buf_zeros(b, align - rem)
+    }
+}
+
+fn buf_patch16(b: *Buf, off: i64, v: i64) {
+    b.data[off]     = (v & 0xFF) as u8
+    b.data[off + 1] = ((v >> 8) & 0xFF) as u8
+}
+
+fn buf_patch32(b: *Buf, off: i64, v: i64) {
+    let p = (b.data + off) as *u32
+    p[0] = (v & 0xFFFFFFFF) as u32
+}
+
+fn buf_patch64(b: *Buf, off: i64, v: i64) {
+    let p = (b.data + off) as *i64
+    p[0] = v
+}
+
+fn align_up(v: i64, a: i64) -> i64 {
+    if a <= 1 {
+        return v
+    }
+    if (a & (a - 1)) == 0 {
+        return (v + a - 1) & (-a)
+    }
+    return ((v + a - 1) / a) * a
+}
+
+// --- File Helpers ---
+// Reusable mmap scratch buffer so multi-file builds perform 1 mmap total instead of 1 per file.
+var g_read_scratch: *u8
+var g_read_scratch_cap: i64 = 0
+
+fn read_file_into(path: *const u8, out_len: *i64) -> *u8 {
+    let fd = sys_open(path, O_RDONLY, 0)
+    if fd < 0 {
+        return null as *u8
+    }
+    if g_read_scratch == null {
+        g_read_scratch_cap = 256 * 1024
+        g_read_scratch = sys_mmap(g_read_scratch_cap)
+    }
+    var total: i64 = 0
+    loop {
+        if total + 65536 > g_read_scratch_cap {
+            let ncap = g_read_scratch_cap * 2
+            let nbuf = sys_mmap(ncap)
+            if total > 0 { mem_copy(nbuf, g_read_scratch, total) }
+            sys_munmap(g_read_scratch, g_read_scratch_cap)
+            g_read_scratch = nbuf
+            g_read_scratch_cap = ncap
+        }
+        let n = sys_read(fd, g_read_scratch + total, 65536)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+    sys_close(fd)
+    let out = arena_alloc(total + 1)
+    if total > 0 { mem_copy(out, g_read_scratch, total) }
+    out[total] = 0u8
+    out_len[0] = total
+    return out
+}
+
+fn write_file_buf(path: *const u8, b: *Buf, mode: i64) {
+    let fd = sys_open(path, O_WRONLY_CREAT_TRUNC, mode)
+    if fd < 0 {
+        if g_diag_json != 0 {
+            diag_json("error", "compile", path, 0, 0, 0, 0, "cannot write output file")
+            print_cstr("}\n")
+            sys_exit(1)
+        }
+        eprint_cstr("ficshc error: cannot write output file: ")
+        eprint_cstr(path)
+        eprint_cstr("\n")
+        sys_exit(1)
+    }
+    write_all(fd, b.data, b.len)
+    sys_close(fd)
+}

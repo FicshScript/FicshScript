@@ -1,0 +1,1258 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Phase 4 Concurrency Proofs: Disjoint Ctx, Quiescent Main, CFG Must-Held Locks, Frozen/Pure-Atomic Fields & HB Elision ---
+fn ma_conc_ptr_struct_idx(tid: i64) -> i64 {
+    if tid < 0 || tid >= g_type_cnt { return -1 }
+    if g_types[tid].kind != TypeKind.Ptr { return -1 }
+    let inner = g_types[tid].inner
+    if inner < 0 || inner >= g_type_cnt { return -1 }
+    if g_types[inner].kind == TypeKind.Struct { return g_types[inner].count }
+    if g_types[inner].kind == TypeKind.Array {
+        let et = g_types[inner].inner
+        if et >= 0 && et < g_type_cnt && g_types[et].kind == TypeKind.Struct { return g_types[et].count }
+    }
+    return -1
+}
+
+fn ma_conc_ptr_exact_struct(tid: i64) -> i64 {
+    if tid < 0 || tid >= g_type_cnt || g_types[tid].kind != TypeKind.Ptr { return -1 }
+    let inner = g_types[tid].inner
+    if inner >= 0 && inner < g_type_cnt && g_types[inner].kind == TypeKind.Struct { return g_types[inner].count }
+    return -1
+}
+
+fn ma_conc_struct_field_idx(si: i64, off: i64, wid: i64) -> i64 {
+    if si < 0 || si >= g_struct_cnt || off < 0 || wid <= 0 { return -1 }
+    let st = &g_structs[si]
+    if st.is_union != 0 || st.size <= 0 || off + wid > st.size { return -1 }
+    let fs = st.field_start
+    let fc = st.field_count
+    var j: i64 = 0
+    while j < fc {
+        let gf = fs + j
+        let foff = g_fields[gf].offset
+        let fsz = type_sizeof(g_fields[gf].type_id)
+        if fsz > 0 && off >= foff && off + wid <= foff + fsz { return gf }
+        j += 1
+    }
+    return -1
+}
+
+fn ma_conc_is_tsan_range_callee(callee: i64) -> bool {
+    if callee < 0 || callee >= g_func_cnt { return false }
+    if g_funcs[callee].contract_cnt > 0 { return true }
+    let p = g_funcs[callee].name_ptr
+    let l = g_funcs[callee].name_len
+    if p == null || l <= 0 { return false }
+    return str_eq_cstr(p, l, "mem_copy_bytes") || str_eq_cstr(p, l, "mem_move_bytes") ||
+           str_eq_cstr(p, l, "mem_set_bytes") || str_eq_cstr(p, l, "mem_cmp_bytes") ||
+           str_eq_cstr(p, l, "str_len")
+}
+
+// Compute per-block must-held single lock (id > 0, mode: 1=EXCL, 2=SHARED) for a worker function.
+// Returns blk_cnt (> 0) on success, 0 on bailout (too many blocks or Switch).
+@inline(never)
+fn ma_conc_cfg_lockset(fi: i64, v_lck: *i64, blk_in_id: *i64, blk_in_md: *i64) -> i64 {
+    let f = &g_funcs[fi]
+    let s = f.ir_start; let c = f.ir_count
+    var k: i64 = 0
+    while k < c {
+        if g_ir[s + k].op == IROp.Switch { return 0 }
+        k += 1
+    }
+    let bcnt = ma_build_cfg(s, c, f.label_count)
+    if bcnt <= 0 || bcnt > 128 { return 0 }
+    var out_id: [128]i64
+    var out_md: [128]i64
+    var b: i64 = 0
+    while b < bcnt {
+        blk_in_id[b] = -1; blk_in_md[b] = 0
+        out_id[b] = -1; out_md[b] = 0
+        b += 1
+    }
+    blk_in_id[0] = 0; blk_in_md[0] = 0
+    var it: i64 = 0
+    while it < 12 {
+        var chg: bool = false
+        b = 0
+        while b < bcnt {
+            if blk_in_id[b] == -1 { b += 1; continue }
+            var cur_id = blk_in_id[b]
+            var cur_md = blk_in_md[b]
+            var acnt: i64 = 0
+            var ki = g_ma_blk_start[b]
+            let ke = g_ma_blk_end[b]
+            while ki < ke {
+                let inst = &g_ir[s + ki]
+                let op = inst.op
+                if op == IROp.Arg {
+                    pass_arg_reserve(acnt + 1)
+                    g_pass_arg_a[acnt] = inst.a; acnt += 1
+                } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    let cfl = ma_call_flags(inst)
+                    let rarg = ma_call_res_arg(inst)
+                    if (cfl & MF_LOCK_ACQ) != 0 && (cfl & MF_LOCK_TRY) == 0 && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
+                        let lid = v_lck[g_pass_arg_a[rarg]]
+                        var lmd: i64 = 1
+                        if (cfl & MF_RWLOCK_RD) != 0 { lmd = 2 }
+                        if lid > 0 && cur_id == 0 {
+                            cur_id = lid; cur_md = lmd
+                        } else {
+                            cur_id = 0; cur_md = 0
+                        }
+                    } else if (cfl & MF_LOCK_REL) != 0 {
+                        cur_id = 0; cur_md = 0
+                    } else if !(op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "sync_pause")) {
+                        cur_id = 0; cur_md = 0
+                    }
+                    acnt = 0
+                }
+                ki += 1
+            }
+            if out_id[b] != cur_id || out_md[b] != cur_md {
+                out_id[b] = cur_id; out_md[b] = cur_md
+                chg = true
+            }
+            var si2: i64 = 0
+            while si2 < 2 {
+                var nb = g_ma_succ1[b]
+                if si2 == 0 { nb = g_ma_succ0[b] }
+                if nb >= 0 && nb < bcnt {
+                    var nid = blk_in_id[nb]
+                    var nmd = blk_in_md[nb]
+                    if nid == -1 {
+                        nid = cur_id; nmd = cur_md
+                    } else if nid == cur_id && nid > 0 {
+                        if cur_md == 2 || nmd == 2 { nmd = 2 } else { nmd = 1 }
+                    } else {
+                        nid = 0; nmd = 0
+                    }
+                    if nid != blk_in_id[nb] || nmd != blk_in_md[nb] {
+                        blk_in_id[nb] = nid; blk_in_md[nb] = nmd
+                        chg = true
+                    }
+                }
+                si2 += 1
+            }
+            b += 1
+        }
+        if !chg { break }
+        it += 1
+    }
+    return bcnt
+}
+
+// Track per-vreg struct pointer (v_si, v_off, v_int, v_lck) across a function fi.
+// Uses f_ptr_lck (when pass_mode >= 1) to populate v_lck on Load of struct lock-pointer fields.
+@inline(never)
+fn ma_conc_track_vregs(fi: i64, main_fi: i64, f_ptr_lck: *i64,
+                       v_si: *i64, v_off: *i64, v_int: *i64, v_lck: *i64, v_alloc: *i64) {
+    let f = &g_funcs[fi]
+    let s = f.ir_start; let c = f.ir_count
+    let vc = f.vreg_count; let scnt = f.slot_count; let sstart = f.slot_start
+    var v: i64 = 0
+    while v < vc {
+        v_si[v] = -1; v_off[v] = -1; v_int[v] = 0; v_lck[v] = 0; v_alloc[v] = 0
+        g_ma_vreg_ckn[v] = 0; g_ma_vreg_cval[v] = 0; g_ma_vreg_aid[v] = 0
+        v += 1
+    }
+    var sl: i64 = 0
+    while sl < scnt {
+        let lsl = &g_all_slots[sstart + sl]
+        let psi = ma_conc_ptr_exact_struct(lsl.type_id)
+        if lsl.is_param != 0 && psi >= 0 {
+            g_ma_cur_said[sl] = psi; g_ma_cur_soff_val[sl] = 0; g_ma_cur_sloc[sl] = 0
+        } else {
+            g_ma_cur_said[sl] = -2; g_ma_cur_soff_val[sl] = -1; g_ma_cur_sloc[sl] = 0
+        }
+        sl += 1
+    }
+    // Note: g_ma_vreg_aid[v] stores mul/shl constant stride (> 0) for element-aligned index arithmetic!
+    var k: i64 = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        let op = inst.op
+        if op == IROp.ConstI && inst.dst >= 0 {
+            g_ma_vreg_ckn[inst.dst] = 1; g_ma_vreg_cval[inst.dst] = inst.imm
+        } else if op == IROp.Mul && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+            if g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_cval[inst.b] > 0 { g_ma_vreg_aid[inst.dst] = g_ma_vreg_cval[inst.b] }
+            else if g_ma_vreg_ckn[inst.a] != 0 && g_ma_vreg_cval[inst.a] > 0 { g_ma_vreg_aid[inst.dst] = g_ma_vreg_cval[inst.a] }
+        } else if op == IROp.Shl && inst.dst >= 0 && inst.b >= 0 {
+            if g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_cval[inst.b] >= 0 && g_ma_vreg_cval[inst.b] < 20 {
+                g_ma_vreg_aid[inst.dst] = 1 << g_ma_vreg_cval[inst.b]
+            }
+        } else if op == IROp.LeaLocal && inst.dst >= 0 {
+            let psi = ma_conc_ptr_struct_idx(inst.tid)
+            if psi >= 0 { v_si[inst.dst] = psi; v_off[inst.dst] = 0; v_int[inst.dst] = 0 }
+            if fi == main_fi && inst.imm >= 0 && inst.imm < scnt {
+                v_lck[inst.dst] = (1 << 40) | (fi << 20) | inst.imm
+            }
+        } else if op == IROp.LeaGlobal && inst.dst >= 0 {
+            let psi = ma_conc_ptr_struct_idx(inst.tid)
+            if psi >= 0 { v_si[inst.dst] = psi; v_off[inst.dst] = 0; v_int[inst.dst] = 0 }
+            if inst.imm >= 0 { v_lck[inst.dst] = (2 << 40) | inst.imm }
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+            let d = inst.dst; let si2 = inst.imm
+            if g_ma_cur_said[si2] >= 0 {
+                v_si[d] = g_ma_cur_said[si2]
+                v_off[d] = g_ma_cur_soff_val[si2]
+                v_int[d] = g_ma_cur_sloc[si2]
+            } else {
+                let psi = ma_conc_ptr_exact_struct(inst.tid)
+                if psi >= 0 { v_si[d] = psi; v_off[d] = 0; v_int[d] = 0 }
+            }
+        } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+            let si2 = inst.imm; let av = inst.a
+            if v_si[av] >= 0 {
+                if g_ma_cur_said[si2] == -2 {
+                    g_ma_cur_said[si2] = v_si[av]; g_ma_cur_soff_val[si2] = v_off[av]; g_ma_cur_sloc[si2] = v_int[av]
+                } else if g_ma_cur_said[si2] != v_si[av] || g_ma_cur_soff_val[si2] != v_off[av] {
+                    g_ma_cur_soff_val[si2] = -1
+                }
+                if v_int[av] != 0 { g_ma_cur_sloc[si2] = 1 }
+            } else {
+                g_ma_cur_said[si2] = -1; g_ma_cur_soff_val[si2] = -1
+            }
+        } else if op == IROp.Mov && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst; let av = inst.a
+            v_si[d] = v_si[av]; v_off[d] = v_off[av]; v_int[d] = v_int[av]
+            v_lck[d] = v_lck[av]; v_alloc[d] = v_alloc[av]
+        } else if op == IROp.Cast && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst; let av = inst.a
+            let psi = ma_conc_ptr_exact_struct(inst.tid)
+            if psi >= 0 && (v_si[av] == psi || v_alloc[av] != 0) {
+                v_si[d] = psi; v_off[d] = 0; v_int[d] = 0
+            } else if v_si[av] >= 0 && ma_conc_ptr_exact_struct(inst.tid) == v_si[av] {
+                v_si[d] = v_si[av]; v_off[d] = v_off[av]; v_int[d] = v_int[av]
+            }
+        } else if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst; let av = inst.a
+            if v_si[av] >= 0 {
+                let si0 = v_si[av]
+                let ssz = g_structs[si0].size
+                v_si[d] = si0
+                if inst.b >= 0 && g_ma_vreg_ckn[inst.b] != 0 && v_off[av] >= 0 && ssz > 0 {
+                    let noff = v_off[av] + g_ma_vreg_cval[inst.b]
+                    if noff >= 0 && noff < ssz {
+                        v_off[d] = noff
+                        if noff != 0 || ma_conc_ptr_exact_struct(inst.tid) != si0 { v_int[d] = 1 } else { v_int[d] = v_int[av] }
+                    } else if noff >= 0 && (noff % ssz) == 0 {
+                        v_off[d] = 0
+                        if ma_conc_ptr_exact_struct(inst.tid) != si0 { v_int[d] = 1 } else { v_int[d] = 0 }
+                    } else {
+                        v_off[d] = -1; v_int[d] = 1
+                    }
+                } else if inst.b >= 0 && g_ma_vreg_aid[inst.b] > 0 && ssz > 0 && (g_ma_vreg_aid[inst.b] % ssz) == 0 && v_off[av] >= 0 {
+                    v_off[d] = v_off[av]
+                    if v_off[av] != 0 || ma_conc_ptr_exact_struct(inst.tid) != si0 { v_int[d] = 1 } else { v_int[d] = v_int[av] }
+                } else {
+                    v_off[d] = -1; v_int[d] = 1
+                }
+            }
+        } else if op == IROp.Sub && inst.dst >= 0 && inst.a >= 0 {
+            if v_si[inst.a] >= 0 {
+                v_si[inst.dst] = v_si[inst.a]; v_off[inst.dst] = -1; v_int[inst.dst] = 1
+            }
+        } else if op == IROp.Load && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst
+            let psi = ma_conc_ptr_exact_struct(inst.tid)
+            if psi >= 0 { v_si[d] = psi; v_off[d] = 0; v_int[d] = 0 }
+            if f_ptr_lck != null && v_si[inst.a] >= 0 && v_off[inst.a] >= 0 {
+                let gf = ma_conc_struct_field_idx(v_si[inst.a], v_off[inst.a] + inst.imm, type_sizeof(inst.tid))
+                if gf >= 0 && f_ptr_lck[gf] > 0 { v_lck[d] = f_ptr_lck[gf] }
+            }
+        } else if op == IROp.Call && inst.dst >= 0 {
+            var ra: i64 = 0
+            let r = audit_call_role(inst, &ra)
+            if r == AllocRole.Alloc { v_alloc[inst.dst] = 1 }
+            let psi = ma_conc_ptr_exact_struct(inst.tid)
+            if psi >= 0 { v_si[inst.dst] = psi; v_off[inst.dst] = 0; v_int[inst.dst] = 0 }
+        }
+        k += 1
+    }
+}
+
+@inline(never)
+fn ma_conc_prove_program(in_worker: *i64, has_spawn_f: *i64) {
+    let n = g_func_cnt
+    if n <= 0 || g_struct_cnt <= 0 { return }
+
+    // Locate main() and verify it is never called recursively or address-taken
+    let h_main = fnv1a_cstr("main")
+    var main_fi: i64 = -1
+    var fi: i64 = 0
+    while fi < n {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].name_hash == h_main &&
+           str_eq_cstr(g_funcs[fi].name_ptr, g_funcs[fi].name_len, "main") {
+            main_fi = fi; break
+        }
+        fi += 1
+    }
+    if main_fi >= 0 && (in_worker[main_fi] != 0 || g_funcs[main_fi].addr_taken != 0) { main_fi = -1 }
+    if main_fi >= 0 {
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+                let s0 = g_funcs[fi].ir_start; let c0 = g_funcs[fi].ir_count
+                var k0: i64 = 0
+                while k0 < c0 {
+                    if g_ir[s0 + k0].op == IROp.Call && g_ir[s0 + k0].imm == main_fi { main_fi = -1; break }
+                    k0 += 1
+                }
+                if main_fi < 0 { break }
+            }
+            fi += 1
+        }
+    }
+
+    // 1. Analyze main() for quiescent regions + disjoint/private spawn records
+    var main_c: i64 = 1
+    if main_fi >= 0 && g_funcs[main_fi].ir_count > 0 { main_c = g_funcs[main_fi].ir_count }
+    let main_q = mmap_alloc_buf(main_c, sizeof(i64)) as *i64
+    var untracked_spawn: i64 = 0
+    // If any function other than main spawns threads, conservatively mark untracked
+    fi = 0
+    while fi < n {
+        if fi != main_fi && has_spawn_f[fi] != 0 { untracked_spawn = 1 }
+        fi += 1
+    }
+    var sp_wfi: [16]i64; var sp_is_lp: [16]i64; var sp_N: [16]i64
+    var sp_lo: [16]i64; var sp_hi: [16]i64; var sp_k: [16]i64; var sp_iv: [16]i64
+    var sp_th_sl: [16]i64; var sp_ctx_sl: [16]i64; var sp_esz: [16]i64; var sp_ctx_arr: [16]i64
+    var sp_jn_lo: [16]i64; var sp_jn_hi: [16]i64; var sp_jn_k: [16]i64; var sp_jn_iv: [16]i64
+    var sp_priv: [16]i64
+    var sp_cnt: i64 = 0
+
+    if main_fi >= 0 && g_funcs[main_fi].ir_count > 0 {
+        let mf = &g_funcs[main_fi]
+        let ms = mf.ir_start; let mc = mf.ir_count
+        let mvc = mf.vreg_count; let msc = mf.slot_count; let mss = mf.slot_start
+        ma_ensure_vreg_cap(mvc + 1)
+        ma_ensure_slot_cap(msc + 1)
+
+        // Collect labels & loops in main
+        var ml_id: [128]i64; var ml_pos: [128]i64; var ml_cnt: i64 = 0
+        var lp_lo: [32]i64; var lp_hi: [32]i64; var lp_iv: [32]i64; var lp_N: [32]i64
+        var lp_cnt: i64 = 0
+        var k: i64 = 0
+        while k < mc {
+            let op = g_ir[ms + k].op
+            if op == IROp.Label && ml_cnt < 128 {
+                ml_id[ml_cnt] = g_ir[ms + k].dst; ml_pos[ml_cnt] = k; ml_cnt += 1
+            } else if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && lp_cnt < 32 {
+                let tgt = g_ir[ms + k].imm
+                var li: i64 = 0
+                while li < ml_cnt {
+                    if ml_id[li] == tgt && ml_pos[li] < k {
+                        lp_lo[lp_cnt] = ml_pos[li]; lp_hi[lp_cnt] = k
+                        lp_iv[lp_cnt] = -1; lp_N[lp_cnt] = -1
+                        lp_cnt += 1
+                        break
+                    }
+                    li += 1
+                }
+            }
+            k += 1
+        }
+        // Identify simple top-level counted loops: for iv in 0..N
+        var li: i64 = 0
+        while li < lp_cnt {
+            let lo = lp_lo[li]; let hi = lp_hi[li]
+            var nested: bool = false
+            var lj: i64 = 0
+            while lj < lp_cnt {
+                if lj != li && lp_lo[lj] <= lo && lp_hi[lj] >= hi { nested = true; break }
+                lj += 1
+            }
+            if !nested && hi - lo >= 8 && g_ir[ms + hi].op == IROp.Jmp && lo + 5 < hi {
+                // Pattern: L_hdr: v_i = slot_load iv; v_lim = slot_load lim_sl | const_i N; v_c = slt v_i, v_lim; brz v_c exit_lbl
+                let i1 = &g_ir[ms + lo + 1]
+                let i2 = &g_ir[ms + lo + 2]
+                let i3 = &g_ir[ms + lo + 3]
+                let i4 = &g_ir[ms + lo + 4]
+                if i1.op == IROp.SlotLoad && (i2.op == IROp.SlotLoad || i2.op == IROp.ConstI) &&
+                   i3.op == IROp.SLt && i3.a == i1.dst && i3.b == i2.dst &&
+                   i4.op == IROp.BrZ && i4.a == i3.dst {
+                    let ivs = i1.imm
+                    let exit_lid = i4.imm
+                    var exit_pos: i64 = -1
+                    var mi: i64 = 0
+                    while mi < ml_cnt { if ml_id[mi] == exit_lid { exit_pos = ml_pos[mi]; break }; mi += 1 }
+                    if ivs >= 0 && ivs < msc && g_all_slots[mss + ivs].addr_taken == 0 &&
+                       exit_pos >= hi + 1 && exit_pos <= hi + 2 {
+                        // Find initial 0 for ivs and constant N > 0 for limit before lo
+                        var iv_zero: bool = false
+                        var lim_n: i64 = -1
+                        var lim_sl: i64 = -1
+                        if i2.op == IROp.ConstI { lim_n = i2.imm } else { lim_sl = i2.imm }
+                        var bk = lo - 1
+                        var bsteps: i64 = 0
+                        while bk >= 0 && bsteps < 14 {
+                            let bi = &g_ir[ms + bk]
+                            if bi.op == IROp.Label || bi.op == IROp.Jmp || bi.op == IROp.BrZ || bi.op == IROp.BrNZ || bi.op == IROp.Ret { break }
+                            if bi.op == IROp.SlotStore && bi.imm == ivs && bi.a >= 0 {
+                                // check if bi.a was ConstI(0)
+                                var bk2 = bk - 1
+                                while bk2 >= 0 && bk - bk2 <= 8 {
+                                    if g_ir[ms + bk2].dst == bi.a {
+                                        if g_ir[ms + bk2].op == IROp.ConstI && g_ir[ms + bk2].imm == 0 { iv_zero = true }
+                                        break
+                                    }
+                                    bk2 -= 1
+                                }
+                            } else if lim_sl >= 0 && bi.op == IROp.SlotStore && bi.imm == lim_sl && bi.a >= 0 {
+                                var bk2 = bk - 1
+                                while bk2 >= 0 && bk - bk2 <= 8 {
+                                    if g_ir[ms + bk2].dst == bi.a {
+                                        if g_ir[ms + bk2].op == IROp.ConstI && g_ir[ms + bk2].imm > 0 { lim_n = g_ir[ms + bk2].imm }
+                                        break
+                                    }
+                                    bk2 -= 1
+                                }
+                            }
+                            bk -= 1; bsteps += 1
+                        }
+                        if iv_zero && lim_n > 0 {
+                            // Verify single ivs += 1 at end, no lim_sl writes, no Ret/Switch/detach/early-exit inside [lo, hi]
+                            var ok_lp: bool = true
+                            var iv_wr_cnt: i64 = 0
+                            var lk = lo + 5
+                            while lk < hi {
+                                let li_i = &g_ir[ms + lk]
+                                let lop = li_i.op
+                                if lop == IROp.Ret || lop == IROp.Switch { ok_lp = false; break }
+                                if (ma_call_flags(li_i) & MF_THREAD_DETACH) != 0 { ok_lp = false; break }
+                                if lop == IROp.Jmp || lop == IROp.BrZ || lop == IROp.BrNZ {
+                                    var tpos: i64 = -1
+                                    var mj: i64 = 0
+                                    while mj < ml_cnt { if ml_id[mj] == li_i.imm { tpos = ml_pos[mj]; break }; mj += 1 }
+                                    if tpos < lo || tpos > hi { ok_lp = false; break }
+                                } else if lop == IROp.SlotStore {
+                                    if lim_sl >= 0 && li_i.imm == lim_sl { ok_lp = false; break }
+                                    if li_i.imm == ivs {
+                                        iv_wr_cnt += 1
+                                        if lk >= 3 && g_ir[ms + lk - 1].op == IROp.Add && g_ir[ms + lk - 1].dst == li_i.a &&
+                                           g_ir[ms + lk - 2].op == IROp.ConstI && g_ir[ms + lk - 2].imm == 1 &&
+                                           g_ir[ms + lk - 3].op == IROp.SlotLoad && g_ir[ms + lk - 3].imm == ivs &&
+                                           g_ir[ms + lk - 1].a == g_ir[ms + lk - 3].dst && g_ir[ms + lk - 1].b == g_ir[ms + lk - 2].dst {
+                                            // iv = iv + 1 matched!
+                                        } else {
+                                            ok_lp = false; break
+                                        }
+                                    }
+                                }
+                                lk += 1
+                            }
+                            if ok_lp && iv_wr_cnt == 1 {
+                                lp_iv[li] = ivs; lp_N[li] = lim_n
+                            }
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+
+        // Track vreg addressing in main: v_lea_sl, v_idx_sl, v_idx_str, v_foff, v_sl_src, v_mul_sl, v_mul_k
+        let mv_lea = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_isl = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_ist = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_fof = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_sl  = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_msl = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        let mv_mk  = mmap_alloc_buf(mvc + 1, sizeof(i64)) as *i64
+        var v: i64 = 0
+        while v < mvc {
+            mv_lea[v] = -1; mv_isl[v] = -1; mv_ist[v] = 0; mv_fof[v] = 0
+            mv_sl[v] = -1; mv_msl[v] = -1; mv_mk[v] = 0
+            g_ma_vreg_ckn[v] = 0; g_ma_vreg_cval[v] = 0; g_ma_vreg_fn[v] = -1
+            v += 1
+        }
+        var acnt: i64 = 0
+        k = 0
+        while k < mc {
+            let inst = &g_ir[ms + k]
+            let op = inst.op
+            if op == IROp.ConstI && inst.dst >= 0 {
+                g_ma_vreg_ckn[inst.dst] = 1; g_ma_vreg_cval[inst.dst] = inst.imm
+            } else if op == IROp.LeaFn && inst.dst >= 0 {
+                g_ma_vreg_fn[inst.dst] = inst.imm
+            } else if op == IROp.LeaLocal && inst.dst >= 0 {
+                mv_lea[inst.dst] = inst.imm; mv_isl[inst.dst] = -1; mv_ist[inst.dst] = 0; mv_fof[inst.dst] = 0
+            } else if op == IROp.SlotLoad && inst.dst >= 0 {
+                mv_sl[inst.dst] = inst.imm
+            } else if op == IROp.Mul && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                if mv_sl[inst.a] >= 0 && g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_cval[inst.b] > 0 {
+                    mv_msl[inst.dst] = mv_sl[inst.a]; mv_mk[inst.dst] = g_ma_vreg_cval[inst.b]
+                } else if mv_sl[inst.b] >= 0 && g_ma_vreg_ckn[inst.a] != 0 && g_ma_vreg_cval[inst.a] > 0 {
+                    mv_msl[inst.dst] = mv_sl[inst.b]; mv_mk[inst.dst] = g_ma_vreg_cval[inst.a]
+                }
+            } else if op == IROp.Shl && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                if mv_sl[inst.a] >= 0 && g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_cval[inst.b] >= 0 && g_ma_vreg_cval[inst.b] < 20 {
+                    mv_msl[inst.dst] = mv_sl[inst.a]; mv_mk[inst.dst] = 1 << g_ma_vreg_cval[inst.b]
+                }
+            } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
+                let d = inst.dst; let av = inst.a
+                mv_lea[d] = mv_lea[av]; mv_isl[d] = mv_isl[av]; mv_ist[d] = mv_ist[av]; mv_fof[d] = mv_fof[av]
+                mv_sl[d] = mv_sl[av]; g_ma_vreg_fn[d] = g_ma_vreg_fn[av]
+            } else if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 {
+                let d = inst.dst; let av = inst.a
+                if mv_lea[av] >= 0 {
+                    mv_lea[d] = mv_lea[av]
+                    if inst.b >= 0 && mv_isl[av] == -1 && mv_fof[av] == 0 && mv_msl[inst.b] >= 0 {
+                        mv_isl[d] = mv_msl[inst.b]; mv_ist[d] = mv_mk[inst.b]; mv_fof[d] = 0
+                    } else if inst.b >= 0 && g_ma_vreg_ckn[inst.b] != 0 && mv_fof[av] >= 0 {
+                        mv_isl[d] = mv_isl[av]; mv_ist[d] = mv_ist[av]; mv_fof[d] = mv_fof[av] + g_ma_vreg_cval[inst.b]
+                    } else {
+                        mv_isl[d] = -2; mv_fof[d] = -1
+                    }
+                }
+            } else if op == IROp.Sub && inst.dst >= 0 && inst.a >= 0 {
+                if mv_lea[inst.a] >= 0 { mv_lea[inst.dst] = mv_lea[inst.a]; mv_isl[inst.dst] = -2; mv_fof[inst.dst] = -1 }
+            } else if op == IROp.Arg {
+                pass_arg_reserve(acnt + 1)
+                g_pass_arg_a[acnt] = inst.a; acnt += 1
+            } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                let cfl = ma_call_flags(inst)
+                let rarg = ma_call_res_arg(inst)
+                var ea: i64 = 0; var ca: i64 = 0; var sk: i64 = 0
+                if ma_is_spawn_call(inst, &ea, &ca, &sk) {
+                    if sk != 1 || op == IROp.CallExtern || sp_cnt >= 16 {
+                        untracked_spawn = 1
+                    } else {
+                        var enc_lp: i64 = -1
+                        var l2: i64 = 0
+                        while l2 < lp_cnt {
+                            if k >= lp_lo[l2] && k <= lp_hi[l2] { enc_lp = l2; break }
+                            l2 += 1
+                        }
+                        if enc_lp >= 0 && lp_N[enc_lp] <= 0 {
+                            untracked_spawn = 1
+                        } else {
+                            var wfi: i64 = -1
+                            if ea >= 0 && ea < acnt && g_pass_arg_a[ea] >= 0 { wfi = g_ma_vreg_fn[g_pass_arg_a[ea]] }
+                            // Resolve destination Thread handle slot
+                            var th_v: i64 = -1
+                            if inst.sret >= 0 {
+                                th_v = inst.sret
+                                if k + 1 < mc && g_ir[ms + k + 1].op == IROp.Memcpy &&
+                                   g_ir[ms + k + 1].b >= 0 && mv_lea[g_ir[ms + k + 1].b] == mv_lea[inst.sret] &&
+                                   g_ir[ms + k + 1].a >= 0 {
+                                    th_v = g_ir[ms + k + 1].a
+                                }
+                            }
+                            var th_sl: i64 = -1
+                            if th_v >= 0 && mv_lea[th_v] >= 0 && mv_fof[th_v] == 0 {
+                                if enc_lp >= 0 {
+                                    if mv_isl[th_v] == lp_iv[enc_lp] && mv_ist[th_v] == 16 { th_sl = mv_lea[th_v] }
+                                } else {
+                                    if mv_isl[th_v] == -1 { th_sl = mv_lea[th_v] }
+                                }
+                            }
+                            if th_sl < 0 || wfi < 0 || wfi >= n {
+                                untracked_spawn = 1
+                            } else {
+                                let ri = sp_cnt; sp_cnt += 1
+                                sp_wfi[ri] = wfi
+                                sp_th_sl[ri] = th_sl
+                                sp_ctx_sl[ri] = -1; sp_esz[ri] = 0; sp_ctx_arr[ri] = 0; sp_priv[ri] = 0
+                                sp_jn_lo[ri] = -1; sp_jn_hi[ri] = -1; sp_jn_k[ri] = -1; sp_jn_iv[ri] = -1
+                                if enc_lp >= 0 {
+                                    sp_is_lp[ri] = 1; sp_N[ri] = lp_N[enc_lp]
+                                    sp_lo[ri] = lp_lo[enc_lp]; sp_hi[ri] = lp_hi[enc_lp]; sp_iv[ri] = lp_iv[enc_lp]; sp_k[ri] = k
+                                } else {
+                                    sp_is_lp[ri] = 0; sp_N[ri] = 1
+                                    sp_lo[ri] = k; sp_hi[ri] = k; sp_iv[ri] = -1; sp_k[ri] = k
+                                }
+                                if ca >= 0 && ca < acnt && g_pass_arg_a[ca] >= 0 {
+                                    let cv = g_pass_arg_a[ca]
+                                    let csl = mv_lea[cv]
+                                    if csl >= 0 && csl < msc && mv_fof[cv] == 0 {
+                                        let ctid = g_all_slots[mss + csl].type_id
+                                        if enc_lp >= 0 {
+                                            if type_is_array(ctid) && mv_isl[cv] == lp_iv[enc_lp] &&
+                                               type_sizeof(g_types[ctid].inner) == mv_ist[cv] && mv_ist[cv] > 0 {
+                                                sp_ctx_sl[ri] = csl; sp_esz[ri] = mv_ist[cv]; sp_ctx_arr[ri] = 1
+                                            }
+                                        } else {
+                                            if mv_isl[cv] == -1 && type_sizeof(ctid) > 0 {
+                                                sp_ctx_sl[ri] = csl; sp_esz[ri] = type_sizeof(ctid); sp_ctx_arr[ri] = 0
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (cfl & MF_THREAD_DETACH) != 0 {
+                    untracked_spawn = 1
+                } else if (cfl & MF_THREAD_JOIN) != 0 && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
+                    let tv = g_pass_arg_a[rarg]
+                    let jtsl = mv_lea[tv]
+                    if jtsl >= 0 && mv_fof[tv] == 0 {
+                        var jlp: i64 = -1
+                        var l2: i64 = 0
+                        while l2 < lp_cnt {
+                            if k >= lp_lo[l2] && k <= lp_hi[l2] { jlp = l2; break }
+                            l2 += 1
+                        }
+                        var ri: i64 = 0
+                        while ri < sp_cnt {
+                            if sp_jn_k[ri] < 0 && sp_th_sl[ri] == jtsl && k > sp_hi[ri] {
+                                if sp_is_lp[ri] == 1 {
+                                    if jlp >= 0 && lp_N[jlp] == sp_N[ri] && mv_isl[tv] == lp_iv[jlp] && mv_ist[tv] == 16 {
+                                        sp_jn_lo[ri] = lp_lo[jlp]; sp_jn_hi[ri] = lp_hi[jlp]; sp_jn_iv[ri] = lp_iv[jlp]; sp_jn_k[ri] = k
+                                        break
+                                    }
+                                } else {
+                                    if jlp < 0 && mv_isl[tv] == -1 {
+                                        // Verify no Ret/Switch/jump skips over join k from sp_k[ri]..k
+                                        var ok_jn: bool = true
+                                        var m2 = sp_k[ri] + 1
+                                        while m2 < k {
+                                            let mop = g_ir[ms + m2].op
+                                            if mop == IROp.Ret || mop == IROp.Switch { ok_jn = false; break }
+                                            if mop == IROp.Jmp || mop == IROp.BrZ || mop == IROp.BrNZ {
+                                                var tp: i64 = -1
+                                                var mj: i64 = 0
+                                                while mj < ml_cnt { if ml_id[mj] == g_ir[ms + m2].imm { tp = ml_pos[mj]; break }; mj += 1 }
+                                                if tp < sp_k[ri] || tp > k { ok_jn = false; break }
+                                            }
+                                            m2 += 1
+                                        }
+                                        if ok_jn {
+                                            sp_jn_lo[ri] = k; sp_jn_hi[ri] = k; sp_jn_iv[ri] = -1; sp_jn_k[ri] = k
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            ri += 1
+                        }
+                    }
+                }
+                acnt = 0
+            }
+            k += 1
+        }
+
+        // Verify no thread handle slot is overwritten between spawn and join, and no backward jump crosses a spawn
+        var ri: i64 = 0
+        while ri < sp_cnt {
+            if sp_jn_k[ri] < 0 { untracked_spawn = 1 }
+            else {
+                var m2 = sp_hi[ri] + 1
+                while m2 < sp_jn_lo[ri] {
+                    let mi2 = &g_ir[ms + m2]
+                    if (mi2.op == IROp.Store || mi2.op == IROp.Memcpy || mi2.op == IROp.Memzero) &&
+                       mi2.a >= 0 && mv_lea[mi2.a] == sp_th_sl[ri] {
+                        sp_jn_k[ri] = -1; untracked_spawn = 1; break
+                    }
+                    m2 += 1
+                }
+                var l2: i64 = 0
+                while l2 < lp_cnt {
+                    if lp_lo[l2] < sp_lo[ri] && lp_hi[l2] >= sp_lo[ri] { untracked_spawn = 1 }
+                    l2 += 1
+                }
+            }
+            ri += 1
+        }
+
+        // Compute quiescent map main_q[k]
+        k = 0
+        while k < mc {
+            if untracked_spawn != 0 {
+                main_q[k] = 0
+            } else {
+                var q_ok: i64 = 1
+                ri = 0
+                while ri < sp_cnt {
+                    if !(k < sp_lo[ri] || (sp_jn_k[ri] >= 0 && k > sp_jn_hi[ri])) { q_ok = 0; break }
+                    ri += 1
+                }
+                main_q[k] = q_ok
+            }
+            k += 1
+        }
+
+        // Validate private/disjoint ctx slots in main and stamp PRF_THREAD_LOCAL on their main accesses
+        ri = 0
+        while ri < sp_cnt {
+            let csl = sp_ctx_sl[ri]
+            if csl >= 0 && sp_jn_k[ri] >= 0 {
+                var ok_p: bool = true
+                // Must not share csl with any other spawn record
+                var rj: i64 = 0
+                while rj < sp_cnt {
+                    if rj != ri && sp_ctx_sl[rj] == csl { ok_p = false; break }
+                    rj += 1
+                }
+                if ok_p {
+                    k = 0
+                    while k < mc {
+                        let inst = &g_ir[ms + k]
+                        let op = inst.op
+                        if (op == IROp.Store && inst.b >= 0 && mv_lea[inst.b] == csl) ||
+                           (op == IROp.Ret && inst.a >= 0 && mv_lea[inst.a] == csl) ||
+                           (op == IROp.Cast && inst.a >= 0 && mv_lea[inst.a] == csl) ||
+                           (op == IROp.SlotStore && inst.a >= 0 && mv_lea[inst.a] == csl) {
+                            ok_p = false; break
+                        }
+                        if op == IROp.Arg && inst.a >= 0 && mv_lea[inst.a] == csl {
+                            // Only allowed as the ctx arg of this exact spawn call!
+                            var is_own_sp: bool = false
+                            var k2 = k + 1
+                            while k2 < mc && k2 <= k + 4 {
+                                if g_ir[ms + k2].op != IROp.Arg {
+                                    if k2 == sp_k[ri] { is_own_sp = true }
+                                    break
+                                }
+                                k2 += 1
+                            }
+                            if !is_own_sp { ok_p = false; break }
+                        }
+                        if (op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                            op == IROp.Memcpy || op == IROp.Memzero || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+                           ((inst.a >= 0 && mv_lea[inst.a] == csl) || (op == IROp.Memcpy && inst.b >= 0 && mv_lea[inst.b] == csl)) {
+                            var pv = inst.b
+                            if inst.a >= 0 && mv_lea[inst.a] == csl { pv = inst.a }
+                            if sp_is_lp[ri] == 0 {
+                                if !(k < sp_k[ri] || k > sp_jn_k[ri]) { ok_p = false; break }
+                            } else {
+                                var aw = type_sizeof(inst.tid)
+                                if op == IROp.Memcpy || op == IROp.Memzero { aw = inst.imm }
+                                if aw <= 0 { aw = 8 }
+                                var foff = mv_fof[pv]
+                                if op == IROp.Load || op == IROp.Store { foff += inst.imm }
+                                let in_sp_pre = (k >= sp_lo[ri] && k < sp_k[ri] && mv_isl[pv] == sp_iv[ri] && mv_ist[pv] == sp_esz[ri] && foff >= 0 && foff + aw <= sp_esz[ri])
+                                let in_jn_pst = (k > sp_jn_k[ri] && k <= sp_jn_hi[ri] && mv_isl[pv] == sp_jn_iv[ri] && mv_ist[pv] == sp_esz[ri] && foff >= 0 && foff + aw <= sp_esz[ri])
+                                if !(k < sp_lo[ri] || k > sp_jn_hi[ri] || in_sp_pre || in_jn_pst) { ok_p = false; break }
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                if ok_p {
+                    sp_priv[ri] = 1
+                    // Stamp PRF_THREAD_LOCAL on all main accesses to csl
+                    k = 0
+                    while k < mc {
+                        let inst = &g_ir[ms + k]
+                        let op = inst.op
+                        if (op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                            op == IROp.Memcpy || op == IROp.Memzero || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+                           inst.a >= 0 && mv_lea[inst.a] == csl &&
+                           !(op == IROp.Memcpy && inst.b >= 0 && mv_lea[inst.b] != csl && main_q[k] == 0) {
+                            inst.proof = inst.proof | PRF_THREAD_LOCAL
+                        }
+                        k += 1
+                    }
+                }
+            }
+            ri += 1
+        }
+        // Stamp PRF_THREAD_LOCAL on all quiescent instructions in main
+        k = 0
+        while k < mc {
+            if main_q[k] != 0 {
+                let op = g_ir[ms + k].op
+                if op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                   op == IROp.Memcpy || op == IROp.Memzero || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+                    g_ir[ms + k].proof = g_ir[ms + k].proof | PRF_THREAD_LOCAL
+                }
+            }
+            k += 1
+        }
+        sys_munmap(mv_lea as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_isl as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_ist as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_fof as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_sl  as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_msl as *u8, (mvc + 1) * sizeof(i64))
+        sys_munmap(mv_mk  as *u8, (mvc + 1) * sizeof(i64))
+    }
+
+    // 2. Verify worker_ctx_priv[wfi] and stamp PRF_THREAD_LOCAL on direct param-0 field ops inside wfi
+    let leafn_cnt = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            let s0 = g_funcs[fi].ir_start; let c0 = g_funcs[fi].ir_count
+            var k0: i64 = 0
+            while k0 < c0 {
+                if g_ir[s0 + k0].op == IROp.LeaFn && g_ir[s0 + k0].imm >= 0 && g_ir[s0 + k0].imm < n {
+                    leafn_cnt[g_ir[s0 + k0].imm] += 1
+                }
+                k0 += 1
+            }
+        }
+        fi += 1
+    }
+    var wfi: i64 = 0
+    while wfi < n {
+        if in_worker[wfi] != 0 && leafn_cnt[wfi] > 0 && g_funcs[wfi].defined != 0 && g_funcs[wfi].is_runtime_fn == 0 {
+            var pcnt: i64 = 0
+            var esz: i64 = -1
+            var ri: i64 = 0
+            while ri < sp_cnt {
+                if sp_wfi[ri] == wfi && sp_priv[ri] != 0 {
+                    pcnt += 1
+                    if esz < 0 { esz = sp_esz[ri] } else if esz != sp_esz[ri] { esz = 0 }
+                }
+                ri += 1
+            }
+            if pcnt == leafn_cnt[wfi] && esz > 0 {
+                let wf = &g_funcs[wfi]
+                let ws = wf.ir_start; let wc = wf.ir_count
+                let wvc = wf.vreg_count; let wsc = wf.slot_count; let wss = wf.slot_start
+                var p0_sl: i64 = -1
+                var sl: i64 = 0
+                while sl < wsc {
+                    if g_all_slots[wss + sl].is_param != 0 && g_all_slots[wss + sl].param_idx == 0 &&
+                       type_is_ptr(g_all_slots[wss + sl].type_id) {
+                        p0_sl = sl; break
+                    }
+                    sl += 1
+                }
+                if p0_sl >= 0 && g_all_slots[wss + p0_sl].addr_taken == 0 {
+                    ma_ensure_vreg_cap(wvc + 1)
+                    let p0_off = mmap_alloc_buf(wvc + 1, sizeof(i64)) as *i64
+                    var v: i64 = 0
+                    while v < wvc { p0_off[v] = -2; g_ma_vreg_ckn[v] = 0; g_ma_vreg_cval[v] = 0; v += 1 }
+                    var ok_w: bool = true
+                    var k: i64 = 0
+                    while k < wc {
+                        let inst = &g_ir[ws + k]
+                        let op = inst.op
+                        if op == IROp.ConstI && inst.dst >= 0 {
+                            g_ma_vreg_ckn[inst.dst] = 1; g_ma_vreg_cval[inst.dst] = inst.imm
+                        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm == p0_sl {
+                            p0_off[inst.dst] = 0
+                        } else if op == IROp.Mov && inst.dst >= 0 && inst.a >= 0 && p0_off[inst.a] != -2 {
+                            p0_off[inst.dst] = p0_off[inst.a]
+                        } else if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && p0_off[inst.a] != -2 {
+                            if inst.b >= 0 && g_ma_vreg_ckn[inst.b] != 0 && p0_off[inst.a] >= 0 {
+                                let noff = p0_off[inst.a] + g_ma_vreg_cval[inst.b]
+                                if noff >= 0 && noff < esz { p0_off[inst.dst] = noff } else { ok_w = false; break }
+                            } else { ok_w = false; break }
+                        } else if op == IROp.Sub && inst.a >= 0 && p0_off[inst.a] != -2 {
+                            ok_w = false; break
+                        } else if (op == IROp.Cast || op == IROp.Arg || op == IROp.Ret || op == IROp.SlotStore ||
+                                   op == IROp.Memcpy || op == IROp.Memzero || op == IROp.LoadIdx || op == IROp.StoreIdx) &&
+                                  ((inst.a >= 0 && p0_off[inst.a] != -2) || (inst.b >= 0 && p0_off[inst.b] != -2)) {
+                            ok_w = false; break
+                        } else if op == IROp.Store && inst.b >= 0 && p0_off[inst.b] != -2 {
+                            ok_w = false; break
+                        } else if (op == IROp.Load || op == IROp.Store || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+                                  inst.a >= 0 && p0_off[inst.a] != -2 {
+                            let aw = type_sizeof(inst.tid)
+                            var disp: i64 = 0
+                            if op == IROp.Load || op == IROp.Store { disp = inst.imm }
+                            if p0_off[inst.a] < 0 || aw <= 0 || p0_off[inst.a] + disp < 0 || p0_off[inst.a] + disp + aw > esz {
+                                ok_w = false; break
+                            }
+                        }
+                        k += 1
+                    }
+                    if ok_w {
+                        k = 0
+                        while k < wc {
+                            let inst = &g_ir[ws + k]
+                            let op = inst.op
+                            if (op == IROp.Load || op == IROp.Store || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+                               inst.a >= 0 && p0_off[inst.a] >= 0 {
+                                inst.proof = inst.proof | PRF_THREAD_LOCAL
+                            }
+                            k += 1
+                        }
+                    }
+                    sys_munmap(p0_off as *u8, (wvc + 1) * sizeof(i64))
+                }
+            }
+        }
+        wfi += 1
+    }
+    sys_munmap(leafn_cnt as *u8, n * sizeof(i64))
+
+    // 3. Compute in_concurrent[n] (all workers + non-main spawners + callees from non-quiescent main)
+    let in_conc = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let cq = mmap_alloc_buf(n + 1, sizeof(i64)) as *i64
+    var qh: i64 = 0; var qt: i64 = 0
+    fi = 0
+    while fi < n {
+        if in_worker[fi] != 0 || (fi != main_fi && has_spawn_f[fi] != 0) {
+            if in_conc[fi] == 0 { in_conc[fi] = 1; cq[qt] = fi; qt += 1 }
+        }
+        fi += 1
+    }
+    if main_fi >= 0 {
+        let ms = g_funcs[main_fi].ir_start; let mc = g_funcs[main_fi].ir_count
+        var k: i64 = 0
+        while k < mc {
+            if main_q[k] == 0 && g_ir[ms + k].op == IROp.Call {
+                let w = g_ir[ms + k].imm
+                if w >= 0 && w < n && !ma_is_sync_stdlib(w) && in_conc[w] == 0 {
+                    in_conc[w] = 1; cq[qt] = w; qt += 1
+                }
+            }
+            k += 1
+        }
+    }
+    while qh < qt {
+        let u = cq[qh]; qh += 1
+        if g_funcs[u].defined == 0 || g_funcs[u].is_runtime_fn != 0 || ma_is_sync_stdlib(u) { continue }
+        let s0 = g_funcs[u].ir_start; let c0 = g_funcs[u].ir_count
+        var k0: i64 = 0
+        while k0 < c0 {
+            if g_ir[s0 + k0].op == IROp.Call {
+                let w = g_ir[s0 + k0].imm
+                if w >= 0 && w < n && !ma_is_sync_stdlib(w) && in_conc[w] == 0 {
+                    in_conc[w] = 1; cq[qt] = w; qt += 1
+                }
+            }
+            k0 += 1
+        }
+    }
+    sys_munmap(cq as *u8, (n + 1) * sizeof(i64))
+
+    // 4. Whole-program struct field proofs (CFG must-held locks, frozen read-only, pure-atomic)
+    var fc_cap: i64 = 1
+    if g_field_cnt > 0 { fc_cap = g_field_cnt }
+    let s_disq    = mmap_alloc_buf(g_struct_cnt, sizeof(i64)) as *i64
+    let f_ptr_lck = mmap_alloc_buf(fc_cap, sizeof(i64)) as *i64
+    let f_na_rd   = mmap_alloc_buf(fc_cap, sizeof(i64)) as *i64
+    let f_na_wr   = mmap_alloc_buf(fc_cap, sizeof(i64)) as *i64
+    let f_at_op   = mmap_alloc_buf(fc_cap, sizeof(i64)) as *i64
+    let f_lck_id  = mmap_alloc_buf(fc_cap, sizeof(i64)) as *i64
+    var si: i64 = 0
+    while si < g_struct_cnt {
+        if g_structs[si].is_union != 0 || g_structs[si].size <= 0 { s_disq[si] = 1 }
+        si += 1
+    }
+
+    // Pass 4a: Discover unique lock-pointer fields & disqualify aliased/cast/escaped structs
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 || ma_is_sync_stdlib(fi) { fi += 1; continue }
+        let f = &g_funcs[fi]
+        let s = f.ir_start; let c = f.ir_count
+        let vc = f.vreg_count; let scnt = f.slot_count
+        if c <= 0 { fi += 1; continue }
+        ma_ensure_vreg_cap(vc + 1)
+        ma_ensure_slot_cap(scnt + 1)
+        let v_si = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_off = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_int = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_lck = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_alloc = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        ma_conc_track_vregs(fi, main_fi, null as *i64, v_si, v_off, v_int, v_lck, v_alloc)
+
+        var acnt: i64 = 0
+        var k: i64 = 0
+        while k < c {
+            let inst = &g_ir[s + k]
+            let op = inst.op
+            var is_conc = (in_conc[fi] != 0)
+            if fi == main_fi { is_conc = (main_q[k] == 0) }
+            if op == IROp.Add && inst.a >= 0 && v_si[inst.a] >= 0 && inst.dst >= 0 {
+                // Disqualify embedded struct type if interior pointer has type *OtherStruct
+                let dsi = ma_conc_ptr_exact_struct(inst.tid)
+                if dsi >= 0 && dsi != v_si[inst.a] { s_disq[dsi] = 1; s_disq[v_si[inst.a]] = 1 }
+            } else if op == IROp.SlotStore && inst.a >= 0 && v_si[inst.a] >= 0 && v_int[inst.a] != 0 {
+                s_disq[v_si[inst.a]] = 1
+            } else if op == IROp.Store && inst.a >= 0 && inst.b >= 0 {
+                if v_si[inst.b] >= 0 && v_int[inst.b] != 0 { s_disq[v_si[inst.b]] = 1 }
+                if v_si[inst.a] >= 0 {
+                    let s0 = v_si[inst.a]
+                    if v_off[inst.a] < 0 {
+                        s_disq[s0] = 1
+                    } else {
+                        let gf = ma_conc_struct_field_idx(s0, v_off[inst.a] + inst.imm, type_sizeof(inst.tid))
+                        if gf >= 0 && type_is_ptr(g_fields[gf].type_id) {
+                            if v_lck[inst.b] > 0 {
+                                if f_ptr_lck[gf] == 0 { f_ptr_lck[gf] = v_lck[inst.b] }
+                                else if f_ptr_lck[gf] != v_lck[inst.b] { f_ptr_lck[gf] = -1 }
+                            } else {
+                                f_ptr_lck[gf] = -1
+                            }
+                        }
+                    }
+                }
+            } else if op == IROp.Cast && inst.a >= 0 {
+                let dsi = ma_conc_ptr_exact_struct(inst.tid)
+                if v_si[inst.a] >= 0 && dsi != v_si[inst.a] {
+                    // Allow ONLY quiescent `heap_free(p as *u8)` immediately followed by Arg + Free call
+                    var ok_free_cast: bool = false
+                    if !is_conc && inst.tid == TID_PTR_U8 && inst.dst >= 0 && k + 2 < c &&
+                       g_ir[s + k + 1].op == IROp.Arg && g_ir[s + k + 1].a == inst.dst {
+                        var ra: i64 = 0
+                        if audit_call_role(&g_ir[s + k + 2], &ra) == AllocRole.Free { ok_free_cast = true }
+                    }
+                    if !ok_free_cast { s_disq[v_si[inst.a]] = 1 }
+                }
+                if dsi >= 0 && v_si[inst.a] != dsi {
+                    if !(!is_conc && v_alloc[inst.a] != 0) { s_disq[dsi] = 1 }
+                }
+            } else if op == IROp.Memcpy || op == IROp.Memzero {
+                if is_conc {
+                    if inst.a >= 0 && v_si[inst.a] >= 0 { s_disq[v_si[inst.a]] = 1 }
+                    if op == IROp.Memcpy && inst.b >= 0 && v_si[inst.b] >= 0 { s_disq[v_si[inst.b]] = 1 }
+                }
+            } else if op == IROp.Ret {
+                if inst.a >= 0 && v_si[inst.a] >= 0 && v_int[inst.a] != 0 { s_disq[v_si[inst.a]] = 1 }
+            } else if op == IROp.Asm {
+                if inst.a >= 0 && v_si[inst.a] >= 0 { s_disq[v_si[inst.a]] = 1 }
+                if inst.b >= 0 && v_si[inst.b] >= 0 { s_disq[v_si[inst.b]] = 1 }
+                if inst.dst >= 0 {
+                    let dsi = ma_conc_ptr_exact_struct(inst.tid)
+                    if dsi >= 0 { s_disq[dsi] = 1 }
+                }
+            } else if op == IROp.Arg {
+                pass_arg_reserve(acnt + 1)
+                g_pass_arg_a[acnt] = inst.a; acnt += 1
+            } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                let cfl = ma_call_flags(inst)
+                let is_lck_call = (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0
+                if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    var ai2: i64 = 0
+                    while ai2 < acnt {
+                        let av = g_pass_arg_a[ai2]
+                        if av >= 0 && v_si[av] >= 0 { s_disq[v_si[av]] = 1 }
+                        ai2 += 1
+                    }
+                    if inst.dst >= 0 {
+                        let dsi = ma_conc_ptr_exact_struct(inst.tid)
+                        if dsi >= 0 { s_disq[dsi] = 1 }
+                    }
+                } else if !is_lck_call {
+                    var ai2: i64 = 0
+                    while ai2 < acnt {
+                        let av = g_pass_arg_a[ai2]
+                        if av >= 0 && v_si[av] >= 0 && v_int[av] != 0 { s_disq[v_si[av]] = 1 }
+                        ai2 += 1
+                    }
+                }
+                acnt = 0
+            }
+            k += 1
+        }
+        sys_munmap(v_si as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_off as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_int as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_lck as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_alloc as *u8, (vc + 1) * sizeof(i64))
+        fi += 1
+    }
+
+    // Pass 4b: Collect concurrent read/write/atomic/must-held-lock summaries per struct field
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 || ma_is_sync_stdlib(fi) { fi += 1; continue }
+        if in_conc[fi] == 0 && fi != main_fi { fi += 1; continue }
+        let f = &g_funcs[fi]
+        let s = f.ir_start; let c = f.ir_count
+        let vc = f.vreg_count; let scnt = f.slot_count
+        if c <= 0 { fi += 1; continue }
+        ma_ensure_vreg_cap(vc + 1)
+        ma_ensure_slot_cap(scnt + 1)
+        let v_si = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_off = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_int = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_lck = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_alloc = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        ma_conc_track_vregs(fi, main_fi, f_ptr_lck, v_si, v_off, v_int, v_lck, v_alloc)
+
+        var has_lck_acq: bool = false
+        var k: i64 = 0
+        while k < c {
+            if (ma_call_flags(&g_ir[s + k]) & MF_LOCK_ACQ) != 0 { has_lck_acq = true; break }
+            k += 1
+        }
+        var blk_in_id: [128]i64
+        var blk_in_md: [128]i64
+        var bcnt: i64 = 0
+        if in_conc[fi] != 0 && has_lck_acq {
+            bcnt = ma_conc_cfg_lockset(fi, v_lck, &blk_in_id[0], &blk_in_md[0])
+        }
+
+        // Walk either block-by-block (with CFG must-held lock) or linearly (cur_id = 0)
+        var nblocks: i64 = 1
+        if bcnt > 0 { nblocks = bcnt }
+        var b: i64 = 0
+        while b < nblocks {
+            var ks: i64 = 0
+            var ke: i64 = c
+            var cur_id: i64 = 0
+            var cur_md: i64 = 0
+            if bcnt > 0 {
+                ks = g_ma_blk_start[b]
+                ke = g_ma_blk_end[b]
+                if blk_in_id[b] > 0 { cur_id = blk_in_id[b]; cur_md = blk_in_md[b] }
+            }
+            var acnt: i64 = 0
+            k = ks
+            while k < ke {
+                let inst = &g_ir[s + k]
+                let op = inst.op
+                var is_conc = true
+                if fi == main_fi { is_conc = (main_q[k] == 0) }
+                if op == IROp.Arg {
+                    pass_arg_reserve(acnt + 1)
+                    g_pass_arg_a[acnt] = inst.a; acnt += 1
+                } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    if bcnt > 0 {
+                        let cfl = ma_call_flags(inst)
+                        let rarg = ma_call_res_arg(inst)
+                        if (cfl & MF_LOCK_ACQ) != 0 && (cfl & MF_LOCK_TRY) == 0 && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
+                            let lid = v_lck[g_pass_arg_a[rarg]]
+                            var lmd: i64 = 1
+                        if (cfl & MF_RWLOCK_RD) != 0 { lmd = 2 }
+                            if lid > 0 && cur_id == 0 { cur_id = lid; cur_md = lmd } else { cur_id = 0; cur_md = 0 }
+                        } else if (cfl & MF_LOCK_REL) != 0 {
+                            cur_id = 0; cur_md = 0
+                        } else if !(op == IROp.Call && inst.imm >= 0 && inst.imm < n &&
+                                    str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "sync_pause")) {
+                            cur_id = 0; cur_md = 0
+                        }
+                    }
+                    acnt = 0
+                } else if is_conc && (op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                                      (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+                          inst.a >= 0 && v_si[inst.a] >= 0 && s_disq[v_si[inst.a]] == 0 {
+                    let s0 = v_si[inst.a]
+                    let is_atom = (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)
+                    let is_wr = (op == IROp.Store || op == IROp.StoreIdx || op == IROp.AtomicStore || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor))
+                    let aw = type_sizeof(inst.tid)
+                    var eff_off = v_off[inst.a]
+                    if op == IROp.Load || op == IROp.Store { eff_off += inst.imm }
+                    else if op == IROp.LoadIdx || op == IROp.StoreIdx { eff_off = -1 }
+                    let gf = ma_conc_struct_field_idx(s0, eff_off, aw)
+                    if gf < 0 {
+                        s_disq[s0] = 1
+                    } else if is_atom {
+                        f_at_op[gf] = 1
+                    } else {
+                        if is_wr { f_na_wr[gf] = 1 } else { f_na_rd[gf] = 1 }
+                        let lck_ok = (cur_id > 0 && (!is_wr || cur_md == 1))
+                        if lck_ok {
+                            if f_lck_id[gf] == 0 { f_lck_id[gf] = cur_id }
+                            else if f_lck_id[gf] != cur_id { f_lck_id[gf] = -1 }
+                        } else {
+                            f_lck_id[gf] = -1
+                        }
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+        sys_munmap(v_si as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_off as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_int as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_lck as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_alloc as *u8, (vc + 1) * sizeof(i64))
+        fi += 1
+    }
+
+    // Pass 4c: Stamp PRF_THREAD_LOCAL on frozen read-only, pure-atomic, and CFG-lock-protected struct fields
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 || ma_is_sync_stdlib(fi) { fi += 1; continue }
+        if in_conc[fi] == 0 && fi != main_fi { fi += 1; continue }
+        let f = &g_funcs[fi]
+        let s = f.ir_start; let c = f.ir_count
+        let vc = f.vreg_count; let scnt = f.slot_count
+        if c <= 0 { fi += 1; continue }
+        ma_ensure_vreg_cap(vc + 1)
+        ma_ensure_slot_cap(scnt + 1)
+        let v_si = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_off = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_int = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_lck = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        let v_alloc = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+        ma_conc_track_vregs(fi, main_fi, f_ptr_lck, v_si, v_off, v_int, v_lck, v_alloc)
+
+        var k: i64 = 0
+        while k < c {
+            let inst = &g_ir[s + k]
+            let op = inst.op
+            if (inst.proof & PRF_THREAD_LOCAL) == 0 &&
+               (op == IROp.Load || op == IROp.Store || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+               inst.a >= 0 && v_si[inst.a] >= 0 && s_disq[v_si[inst.a]] == 0 {
+                let s0 = v_si[inst.a]
+                let is_atom = (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)
+                let is_wr = (op == IROp.Store || op == IROp.AtomicStore || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor))
+                var eff_off = v_off[inst.a]
+                if op == IROp.Load || op == IROp.Store { eff_off += inst.imm }
+                let gf = ma_conc_struct_field_idx(s0, eff_off, type_sizeof(inst.tid))
+                if gf >= 0 {
+                    let frozen = (!is_atom && !is_wr && f_na_wr[gf] == 0 && f_at_op[gf] == 0)
+                    let pure_at = (is_atom && f_na_rd[gf] == 0 && f_na_wr[gf] == 0)
+                    let lck_prot = (!is_atom && f_at_op[gf] == 0 && f_lck_id[gf] > 0)
+                    if frozen || pure_at || lck_prot {
+                        inst.proof = inst.proof | PRF_THREAD_LOCAL
+                    }
+                }
+            }
+            k += 1
+        }
+        sys_munmap(v_si as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_off as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_int as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_lck as *u8, (vc + 1) * sizeof(i64))
+        sys_munmap(v_alloc as *u8, (vc + 1) * sizeof(i64))
+        fi += 1
+    }
+
+    // 5. Whole-program TSan HB elision: ONLY when 0 concurrent RaceChecks, 0 tsan_range/FFI/allocs, 0 untracked spawns
+    if untracked_spawn == 0 && main_fi >= 0 && (g_mem_suppress_mask & (MA_CAT_RACE | MA_CAT_CONCURRENT)) == 0 {
+        var can_elide: bool = true
+        fi = 0
+        while fi < n && can_elide {
+            if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 || ma_is_sync_stdlib(fi) { fi += 1; continue }
+            if in_conc[fi] == 0 && fi != main_fi { fi += 1; continue }
+            if (g_funcs[fi].mem_suppress & (MA_CAT_RACE | MA_CAT_CONCURRENT)) != 0 { can_elide = false; break }
+            let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
+            var k: i64 = 0
+            while k < c {
+                var is_conc = true
+                if fi == main_fi { is_conc = (main_q[k] == 0) }
+                if is_conc {
+                    let inst = &g_ir[s + k]
+                    let op = inst.op
+                    if op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                       op == IROp.Memcpy || op == IROp.Memzero || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+                        if (inst.proof & PRF_THREAD_LOCAL) == 0 { can_elide = false; break }
+                    } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Asm || op == IROp.Syscall {
+                        can_elide = false; break
+                    } else if op == IROp.Call {
+                        var ra: i64 = 0
+                        if audit_call_role(inst, &ra) != AllocRole.None || ma_conc_is_tsan_range_callee(inst.imm) {
+                            can_elide = false; break
+                        }
+                    }
+                }
+                k += 1
+            }
+            fi += 1
+        }
+        if can_elide { g_ma_tsan_elide_hb = 1 }
+    }
+
+    sys_munmap(main_q as *u8, main_c * sizeof(i64))
+    sys_munmap(in_conc as *u8, n * sizeof(i64))
+    sys_munmap(s_disq as *u8, g_struct_cnt * sizeof(i64))
+    sys_munmap(f_ptr_lck as *u8, fc_cap * sizeof(i64))
+    sys_munmap(f_na_rd as *u8, fc_cap * sizeof(i64))
+    sys_munmap(f_na_wr as *u8, fc_cap * sizeof(i64))
+    sys_munmap(f_at_op as *u8, fc_cap * sizeof(i64))
+    sys_munmap(f_lck_id as *u8, fc_cap * sizeof(i64))
+}
+

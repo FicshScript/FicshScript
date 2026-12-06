@@ -1,0 +1,870 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Frontend Part 2: Expressions, Stmts & Lowering
+
+struct ExprVal {
+    vreg: i64,        // value vreg, or addr vreg if is_lval != 0 and slot_idx < 0
+    tid: i64,         // TypeId
+    is_lval: i64,     // 1 if lvalue
+    slot_idx: i64,    // >= 0 if direct scalar local slot (not yet addr-taken)
+    is_const: i64,    // 1 if immutable (`let`, rodata `const`, or deref through `*const T`)
+    tmp_slot_p1: i64, // slot_idx + 1 if freshly-created unaliased aggregate rvalue temp slot, else 0
+    is_lit: i64,      // 0 = typed/non-lit, 1 = unsuffixed int literal, 2 = unsuffixed float literal
+    lit_val: i64,     // literal value (int bits or IEEE-754 f64 bits)
+    lit_ir_idx: i64,  // IR instruction index of ConstI/ConstF in g_ir[]
+    lit_neg: i64,     // 1 if negated via unary '-' or '~' on unsuffixed int literal
+    lit_hi64: i64,    // 1 if non-negated int literal >= 2^63 (bit 63 set)
+    lit_neg_min: i64, // 1 if explicit signed suffixed literal equals |MIN| (valid only under unary '-')
+}
+
+// Per-function lowering state
+var g_cur_fn_idx: i64 = 0
+var g_cur_slot_base: i64 = 0
+var g_cur_slot_cnt: i64 = 0
+
+// Growable lexical scope, defer, loop, and reachability scratch buffers
+var g_scope_slot_mark: *i64
+var g_scope_defer_mark: *i64
+var g_scope_cap: i64 = 0
+var g_scope_depth: i64 = 0
+
+var g_defer_tok_pos: *i64
+var g_defer_cap: i64 = 0
+var g_defer_cnt: i64 = 0
+
+// Loop break/continue target stacks
+var g_loop_cont_lbl: *i64
+var g_loop_brk_lbl: *i64
+var g_loop_defer_mark: *i64
+var g_loop_cap: i64 = 0
+var g_loop_depth: i64 = 0
+
+var g_fe_lbl_reach: *u8
+var g_fe_lbl_cap: i64 = 0
+
+fn frontend_expr_init() {
+    g_scope_cap = 128
+    g_scope_slot_mark  = mmap_alloc_buf(g_scope_cap, sizeof(i64)) as *i64
+    g_scope_defer_mark = mmap_alloc_buf(g_scope_cap, sizeof(i64)) as *i64
+    g_scope_depth = 0
+
+    g_defer_cap = 256
+    g_defer_tok_pos = mmap_alloc_buf(g_defer_cap, sizeof(i64)) as *i64
+    g_defer_cnt = 0
+
+    g_loop_cap = 128
+    g_loop_cont_lbl   = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_brk_lbl    = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_defer_mark = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
+    g_loop_depth = 0
+
+    g_fe_lbl_cap = 1024
+    g_fe_lbl_reach = mmap_alloc_buf(g_fe_lbl_cap, sizeof(u8))
+}
+
+fn defer_push(pos: i64) {
+    if g_defer_cnt >= g_defer_cap {
+        g_defer_tok_pos = mmap_grow_buf(g_defer_tok_pos as *u8, g_defer_cap, sizeof(i64), g_defer_cnt + 1, &g_defer_cap) as *i64
+    }
+    g_defer_tok_pos[g_defer_cnt] = pos
+    g_defer_cnt += 1
+}
+
+fn loop_push(cont_lbl: i64, brk_lbl: i64, dmark: i64) {
+    if g_loop_depth >= g_loop_cap {
+        let old_cap = g_loop_cap
+        var ncap = old_cap
+        g_loop_cont_lbl   = mmap_grow_buf(g_loop_cont_lbl as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &ncap) as *i64
+        g_loop_brk_lbl    = mmap_grow_buf(g_loop_brk_lbl as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &ncap) as *i64
+        g_loop_defer_mark = mmap_grow_buf(g_loop_defer_mark as *u8, old_cap, sizeof(i64), g_loop_depth + 1, &g_loop_cap) as *i64
+    }
+    g_loop_cont_lbl[g_loop_depth] = cont_lbl
+    g_loop_brk_lbl[g_loop_depth] = brk_lbl
+    g_loop_defer_mark[g_loop_depth] = dmark
+    g_loop_depth += 1
+}
+
+fn fn_add_slot(nhash: u64, tid: i64, is_param: i64, param_idx: i64) -> i64 {
+    let idx = g_cur_slot_cnt
+    let gidx = g_cur_slot_base + idx
+    all_slots_ensure_cap(gidx + 1)
+    g_cur_slot_cnt += 1
+    g_all_slot_cnt = g_cur_slot_base + g_cur_slot_cnt
+    g_all_slots[gidx].name_hash = nhash
+    g_all_slots[gidx].type_id = tid
+    g_all_slots[gidx].stack_off = 0
+    g_all_slots[gidx].addr_taken = type_is_aggregate(tid) as i64
+    g_all_slots[gidx].home_vreg = -1
+    g_all_slots[gidx].is_param = is_param
+    g_all_slots[gidx].param_idx = param_idx
+    g_all_slots[gidx].is_const = 0
+    g_all_slots[gidx].is_named = (nhash != 0) as i64
+    return idx
+}
+
+fn fn_find_slot(nhash: u64) -> i64 {
+    if nhash == 0 { return -1 }
+    for i in 0..g_cur_slot_cnt rev {
+        if g_all_slots[g_cur_slot_base + i].name_hash == nhash {
+            return i
+        }
+    }
+    return -1
+}
+
+fn scope_push() {
+    if g_scope_depth >= g_scope_cap {
+        let old_cap = g_scope_cap
+        var ncap = old_cap
+        g_scope_slot_mark  = mmap_grow_buf(g_scope_slot_mark as *u8, old_cap, sizeof(i64), g_scope_depth + 1, &ncap) as *i64
+        g_scope_defer_mark = mmap_grow_buf(g_scope_defer_mark as *u8, old_cap, sizeof(i64), g_scope_depth + 1, &g_scope_cap) as *i64
+    }
+    g_scope_slot_mark[g_scope_depth] = g_cur_slot_cnt
+    g_scope_defer_mark[g_scope_depth] = g_defer_cnt
+    g_scope_depth += 1
+}
+
+fn run_defers_down_to(target_cnt: i64) {
+    for i in target_cnt..g_defer_cnt rev {
+        let saved_pos = g_tok_pos
+        let saved_defer = g_defer_cnt
+        g_tok_pos = g_defer_tok_pos[i]
+        // Lower the deferred statement (temporarily prevent re-running same defers)
+        g_defer_cnt = i
+        lower_stmt()
+        g_defer_cnt = saved_defer
+        g_tok_pos = saved_pos
+    }
+}
+
+fn scope_pop() {
+    g_scope_depth -= 1
+    let dmark = g_scope_defer_mark[g_scope_depth]
+    run_defers_down_to(dmark)
+    g_defer_cnt = dmark
+    // Hide popped names while keeping every slot index alive for IR & regalloc
+    var i = g_scope_slot_mark[g_scope_depth]
+    while i < g_cur_slot_cnt {
+        g_all_slots[g_cur_slot_base + i].name_hash = 0u64
+        i += 1
+    }
+}
+
+// Convert ExprVal -> materialized address vreg (marks local addr_taken if needed)
+fn expr_materialize_addr(e: *ExprVal) -> i64 {
+    if e.is_lval == 0 {
+        tok_die("expression is not addressable / assignable")
+    }
+    if e.slot_idx >= 0 {
+        g_all_slots[g_cur_slot_base + e.slot_idx].addr_taken = 1
+        let av = ir_new_vreg(type_make_ptr(e.tid, 0))
+        ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, type_make_ptr(e.tid, 0))
+        e.vreg = av
+        e.slot_idx = -1
+        return av
+    }
+    return e.vreg
+}
+
+// Ensure ExprVal holds an rvalue (for scalars: loads from slot or pointer; aggregates keep addr)
+fn expr_to_rval(e: *ExprVal) -> i64 {
+    if e.is_lval == 0 {
+        e.is_const = 0
+        return e.vreg
+    }
+    e.is_lval = 0
+    e.is_const = 0
+    if type_is_aggregate(e.tid) {
+        if e.slot_idx >= 0 {
+            let av = ir_new_vreg(type_make_ptr(e.tid, 0))
+            g_all_slots[g_cur_slot_base + e.slot_idx].addr_taken = 1
+            ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, type_make_ptr(e.tid, 0))
+            e.vreg = av
+            e.slot_idx = -1
+        }
+        return e.vreg
+    }
+    if e.slot_idx >= 0 {
+        let v = ir_new_vreg(e.tid)
+        ir_emit(IROp.SlotLoad, v, -1, -1, e.slot_idx, e.tid)
+        e.vreg = v
+        e.slot_idx = -1
+        return v
+    }
+    let v = ir_new_vreg(e.tid)
+    ir_emit(IROp.Load, v, e.vreg, -1, 0, e.tid)
+    e.vreg = v
+    return v
+}
+
+fn emit_cast_if_needed(v: i64, from_tid: i64, to_tid: i64) -> i64 {
+    if from_tid == to_tid {
+        return v
+    }
+    let dst = ir_new_vreg(to_tid)
+    ir_emit(IROp.Cast, dst, v, -1, from_tid, to_tid)
+    return dst
+}
+
+fn emit_const_i(val: i64, tid: i64) -> i64 {
+    let v = ir_new_vreg(tid)
+    ir_emit(IROp.ConstI, v, -1, -1, val, tid)
+    return v
+}
+
+fn clear_lit(e: *ExprVal) {
+    e.is_lit = 0
+    e.lit_neg = 0
+    e.lit_hi64 = 0
+    e.lit_ir_idx = -1
+    e.lit_neg_min = 0
+}
+
+fn adapt_lit(e: *ExprVal, dst_tid: i64, pos: i64) {
+    if e.is_lit == 0 { return }
+    if e.is_lit == 1 {
+        if !type_is_int(dst_tid) || dst_tid == TID_BOOL {
+            return
+        }
+        if !lit_int_fits(e.lit_val, e.lit_neg, e.lit_hi64, dst_tid) {
+            tok_die_from(pos, "integer literal out of range for target type")
+        }
+        g_ir[e.lit_ir_idx].tid = dst_tid
+        g_vreg_tid[e.vreg] = dst_tid
+        e.tid = dst_tid
+        clear_lit(e)
+        return
+    }
+    if e.is_lit == 2 {
+        if !type_is_float(dst_tid) {
+            return
+        }
+        if dst_tid == TID_F32 && e.tid == TID_F64 {
+            let b32 = f64_bits_to_f32_bits(e.lit_val as u64) as i64
+            g_ir[e.lit_ir_idx].imm = b32
+            g_ir[e.lit_ir_idx].tid = TID_F32
+            g_vreg_tid[e.vreg] = TID_F32
+            e.tid = TID_F32
+            e.lit_val = b32
+        } else {
+            g_ir[e.lit_ir_idx].tid = dst_tid
+            g_vreg_tid[e.vreg] = dst_tid
+            e.tid = dst_tid
+        }
+        clear_lit(e)
+        return
+    }
+}
+
+fn adapt_binop_lits(a: *ExprVal, b: *ExprVal, a_pos: i64, b_pos: i64) {
+    if a.is_lit != 0 && b.is_lit == 0 {
+        if (a.is_lit == 1 && type_is_int(b.tid) && b.tid != TID_BOOL) ||
+           (a.is_lit == 2 && type_is_float(b.tid)) {
+            adapt_lit(a, b.tid, a_pos)
+        }
+    } else if b.is_lit != 0 && a.is_lit == 0 {
+        if (b.is_lit == 1 && type_is_int(a.tid) && a.tid != TID_BOOL) ||
+           (b.is_lit == 2 && type_is_float(a.tid)) {
+            adapt_lit(b, a.tid, b_pos)
+        }
+    }
+}
+
+// Expression Lowering (Full Precedence)
+fn lower_rval(out: *ExprVal) {
+    lower_expr(out)
+    expr_to_rval(out)
+}
+
+fn lower_expr(out: *ExprVal) {
+    lower_or(out)
+}
+
+fn lower_or(out: *ExprVal) {
+    lower_and(out)
+    if tok_kind() != TokKind.Or {
+        return
+    }
+    expr_to_rval(out)
+    while tok_kind() == TokKind.Or {
+        tok_adv()
+        let res = ir_new_vreg(TID_BOOL)
+        let lbl_true = ir_new_label()
+        let lbl_end = ir_new_label()
+        ir_emit(IROp.BrNZ, -1, out.vreg, -1, lbl_true, TID_BOOL)
+        var rhs: ExprVal
+        lower_and(&rhs)
+        expr_to_rval(&rhs)
+        let nb = emit_cast_if_needed(rhs.vreg, rhs.tid, TID_BOOL)
+        ir_emit(IROp.Mov, res, nb, -1, 0, TID_BOOL)
+        ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+        ir_emit(IROp.Label, lbl_true, -1, -1, 0, TID_VOID)
+        let one = emit_const_i(1, TID_BOOL)
+        ir_emit(IROp.Mov, res, one, -1, 0, TID_BOOL)
+        ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+        out.vreg = res
+        out.tid = TID_BOOL
+        out.is_lval = 0
+        out.slot_idx = -1
+        clear_lit(out)
+    }
+}
+
+fn lower_and(out: *ExprVal) {
+    lower_bitor(out)
+    if tok_kind() != TokKind.And {
+        return
+    }
+    expr_to_rval(out)
+    while tok_kind() == TokKind.And {
+        tok_adv()
+        let res = ir_new_vreg(TID_BOOL)
+        let lbl_false = ir_new_label()
+        let lbl_end = ir_new_label()
+        ir_emit(IROp.BrZ, -1, out.vreg, -1, lbl_false, TID_BOOL)
+        var rhs: ExprVal
+        lower_bitor(&rhs)
+        expr_to_rval(&rhs)
+        let nb = emit_cast_if_needed(rhs.vreg, rhs.tid, TID_BOOL)
+        ir_emit(IROp.Mov, res, nb, -1, 0, TID_BOOL)
+        ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+        ir_emit(IROp.Label, lbl_false, -1, -1, 0, TID_VOID)
+        let zero = emit_const_i(0, TID_BOOL)
+        ir_emit(IROp.Mov, res, zero, -1, 0, TID_BOOL)
+        ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+        out.vreg = res
+        out.tid = TID_BOOL
+        out.is_lval = 0
+        out.slot_idx = -1
+        clear_lit(out)
+    }
+}
+
+fn type_ptrs_compat_cmp(a: i64, b: i64) -> bool {
+    if a == TID_PTR_VOID && (type_is_ptr(b) || g_types[b].kind == TypeKind.FnPtr) { return true }
+    if b == TID_PTR_VOID && (type_is_ptr(a) || g_types[a].kind == TypeKind.FnPtr) { return true }
+    if type_is_ptr(a) && type_is_ptr(b) {
+        return g_types[a].inner == g_types[b].inner || g_types[a].inner == TID_VOID || g_types[b].inner == TID_VOID
+    }
+    return false
+}
+
+fn check_binop_bitwise(op_pos: i64, lt: i64, rt: i64) {
+    if type_is_simd(lt) {
+        if lt != rt { tok_die_at(op_pos, "type mismatch in SIMD bitwise operator") }
+        return
+    }
+    if !type_is_int(lt) || lt == TID_BOOL || lt != rt {
+        tok_die_at(op_pos, "type mismatch in bitwise operator (operands must have matching integer types)")
+    }
+}
+
+fn check_binop_eq(op_pos: i64, lt: i64, rt: i64) {
+    if lt == rt {
+        if type_is_aggregate(lt) || lt == TID_VOID {
+            tok_die_at(op_pos, "equality operator is not supported on aggregate or void types")
+        }
+        return
+    }
+    if type_ptrs_compat_cmp(lt, rt) { return }
+    tok_die_at(op_pos, "type mismatch in equality comparison (use an explicit 'as' cast)")
+}
+
+fn check_binop_rel(op_pos: i64, lt: i64, rt: i64) {
+    if lt == rt {
+        if (type_is_int(lt) && lt != TID_BOOL) || type_is_float(lt) || type_is_ptr(lt) {
+            return
+        }
+        tok_die_at(op_pos, "ordering comparison requires numeric or pointer operands")
+    }
+    if type_is_ptr(lt) && type_is_ptr(rt) && type_ptrs_compat_cmp(lt, rt) { return }
+    tok_die_at(op_pos, "type mismatch in ordering comparison (use an explicit 'as' cast)")
+}
+
+fn lower_bitor(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_bitxor(out)
+    while tok_kind() == TokKind.Pipe {
+        let op_pos = g_tok_pos
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_bitxor(&rhs)
+        expr_to_rval(&rhs)
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        check_binop_bitwise(op_pos, out.tid, rhs.tid)
+        let dst = ir_new_vreg(out.tid)
+        if type_is_simd(out.tid) {
+            ir_emit(IROp.VOr, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else {
+            ir_emit(IROp.Or, dst, out.vreg, rhs.vreg, 0, out.tid)
+        }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_bitxor(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_bitand(out)
+    while tok_kind() == TokKind.Caret {
+        let op_pos = g_tok_pos
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_bitand(&rhs)
+        expr_to_rval(&rhs)
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        check_binop_bitwise(op_pos, out.tid, rhs.tid)
+        let dst = ir_new_vreg(out.tid)
+        if type_is_simd(out.tid) {
+            ir_emit(IROp.VXor, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else {
+            ir_emit(IROp.Xor, dst, out.vreg, rhs.vreg, 0, out.tid)
+        }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_bitand(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_eq(out)
+    while tok_kind() == TokKind.Amp {
+        let op_pos = g_tok_pos
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_eq(&rhs)
+        expr_to_rval(&rhs)
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        check_binop_bitwise(op_pos, out.tid, rhs.tid)
+        let dst = ir_new_vreg(out.tid)
+        if type_is_simd(out.tid) {
+            ir_emit(IROp.VAnd, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else {
+            ir_emit(IROp.And, dst, out.vreg, rhs.vreg, 0, out.tid)
+        }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_eq(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_rel(out)
+    while tok_kind() == TokKind.Eq || tok_kind() == TokKind.Ne {
+        let op_pos = g_tok_pos
+        let k = tok_kind()
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_rel(&rhs)
+        expr_to_rval(&rhs)
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        check_binop_eq(op_pos, out.tid, rhs.tid)
+        let dst = ir_new_vreg(TID_BOOL)
+        if type_is_float(out.tid) {
+            if k == TokKind.Eq { ir_emit(IROp.FEq, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else               { ir_emit(IROp.FNe, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        } else {
+            if k == TokKind.Eq { ir_emit(IROp.Eq, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+            else               { ir_emit(IROp.Ne, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+        }
+        out.vreg = dst
+        out.tid = TID_BOOL
+        clear_lit(out)
+    }
+}
+
+fn lower_rel(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_shift(out)
+    while tok_kind() == TokKind.Lt || tok_kind() == TokKind.Le ||
+          tok_kind() == TokKind.Gt || tok_kind() == TokKind.Ge {
+        let op_pos = g_tok_pos
+        let k = tok_kind()
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_shift(&rhs)
+        expr_to_rval(&rhs)
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        check_binop_rel(op_pos, out.tid, rhs.tid)
+        let dst = ir_new_vreg(TID_BOOL)
+        if type_is_float(out.tid) {
+            if k == TokKind.Lt      { ir_emit(IROp.FLt, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else if k == TokKind.Le { ir_emit(IROp.FLe, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else if k == TokKind.Gt { ir_emit(IROp.FGt, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else                    { ir_emit(IROp.FGe, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        } else {
+            let u = type_is_unsigned(out.tid) || type_is_ptr(out.tid)
+            if u {
+                if k == TokKind.Lt      { ir_emit(IROp.ULt, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else if k == TokKind.Le { ir_emit(IROp.ULe, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else if k == TokKind.Gt { ir_emit(IROp.UGt, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else                    { ir_emit(IROp.UGe, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+            } else {
+                if k == TokKind.Lt      { ir_emit(IROp.SLt, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else if k == TokKind.Le { ir_emit(IROp.SLe, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else if k == TokKind.Gt { ir_emit(IROp.SGt, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+                else                    { ir_emit(IROp.SGe, dst, out.vreg, rhs.vreg, 0, TID_BOOL) }
+            }
+        }
+        out.vreg = dst
+        out.tid = TID_BOOL
+        clear_lit(out)
+    }
+}
+
+fn lower_shift(out: *ExprVal) {
+    lower_add(out)
+    while tok_kind() == TokKind.Shl || tok_kind() == TokKind.Shr {
+        let op_pos = g_tok_pos
+        let k = tok_kind()
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        lower_add(&rhs)
+        expr_to_rval(&rhs)
+        // Shift RHS count is exempt from peer-type matching (never truncates LHS to RHS width)
+        if !type_is_int(out.tid) || out.tid == TID_BOOL || !type_is_int(rhs.tid) || rhs.tid == TID_BOOL {
+            tok_die_at(op_pos, "shift operator requires integer operands")
+        }
+        let dst = ir_new_vreg(out.tid)
+        if k == TokKind.Shl {
+            ir_emit(IROp.Shl, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else if type_is_unsigned(out.tid) {
+            ir_emit(IROp.Shr, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else {
+            ir_emit(IROp.Sar, dst, out.vreg, rhs.vreg, 0, out.tid)
+        }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_add(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_mul(out)
+    while tok_kind() == TokKind.Plus || tok_kind() == TokKind.Minus {
+        let op_pos = g_tok_pos
+        let k = tok_kind()
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_mul(&rhs)
+        expr_to_rval(&rhs)
+
+        if type_is_simd(out.tid) {
+            if rhs.tid != out.tid { tok_die_at(op_pos, "type mismatch in SIMD addition/subtraction") }
+            let dst = ir_new_vreg(out.tid)
+            if k == TokKind.Plus { ir_emit(IROp.VAdd, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else                 { ir_emit(IROp.VSub, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            out.vreg = dst
+            clear_lit(out)
+            continue
+        }
+        // Pointer arithmetic (ptr +/- int, ptr - ptr)
+        if type_is_ptr(out.tid) || type_is_array(out.tid) {
+            let elem_tid = g_types[out.tid].inner
+            let esz = type_sizeof(elem_tid)
+            if k == TokKind.Minus && (type_is_ptr(rhs.tid) || type_is_array(rhs.tid)) {
+                let relem = g_types[rhs.tid].inner
+                if elem_tid != relem && elem_tid != TID_VOID && relem != TID_VOID {
+                    tok_die_at(op_pos, "pointer subtraction requires pointers to the same element type")
+                }
+                let diff = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Sub, diff, out.vreg, rhs.vreg, 0, TID_I64)
+                if esz > 1 {
+                    let csz = emit_const_i(esz, TID_I64)
+                    let q = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.SDiv, q, diff, csz, 0, TID_I64)
+                    out.vreg = q
+                } else {
+                    out.vreg = diff
+                }
+                out.tid = TID_I64
+                clear_lit(out)
+                continue
+            }
+            if !type_is_int(rhs.tid) || rhs.tid == TID_BOOL {
+                tok_die_at(op_pos, "pointer arithmetic requires an integer offset")
+            }
+            var off_v = rhs.vreg
+            if type_sizeof(rhs.tid) < 8 {
+                off_v = emit_cast_if_needed(off_v, rhs.tid, TID_I64)
+            }
+            if esz > 1 {
+                let csz = emit_const_i(esz, TID_I64)
+                let scaled = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Mul, scaled, off_v, csz, 0, TID_I64)
+                off_v = scaled
+            }
+            var pflags: i64 = 0
+            if type_is_ptr(out.tid) {
+                pflags = g_types[out.tid].flags & 1
+            } else if out.is_const != 0 {
+                pflags = 1
+            }
+            let res_tid = type_make_ptr(elem_tid, pflags)
+            let dst = ir_new_vreg(res_tid)
+            if k == TokKind.Plus { ir_emit(IROp.Add, dst, out.vreg, off_v, 0, res_tid) }
+            else                 { ir_emit(IROp.Sub, dst, out.vreg, off_v, 0, res_tid) }
+            out.vreg = dst
+            out.tid = res_tid
+            out.is_const = 0
+            clear_lit(out)
+            continue
+        }
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        if out.tid != rhs.tid || (!type_is_float(out.tid) && (!type_is_int(out.tid) || out.tid == TID_BOOL)) {
+            tok_die_at(op_pos, "type mismatch in '+'/'-' operator (use an explicit 'as' cast)")
+        }
+        if type_is_float(out.tid) {
+            let dst = ir_new_vreg(out.tid)
+            if k == TokKind.Plus { ir_emit(IROp.FAdd, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else                 { ir_emit(IROp.FSub, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            out.vreg = dst
+            clear_lit(out)
+            continue
+        }
+        let dst = ir_new_vreg(out.tid)
+        if k == TokKind.Plus { ir_emit(IROp.Add, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        else                 { ir_emit(IROp.Sub, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_mul(out: *ExprVal) {
+    let lhs_pos = g_tok_pos
+    lower_cast(out)
+    while tok_kind() == TokKind.Star || tok_kind() == TokKind.Slash || tok_kind() == TokKind.Percent {
+        if tok_kind() == TokKind.Star && g_tok_pos > 0 && g_toks[g_tok_pos].line != g_toks[g_tok_pos - 1].line {
+            break
+        }
+        let op_pos = g_tok_pos
+        let k = tok_kind()
+        expr_to_rval(out)
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_cast(&rhs)
+        expr_to_rval(&rhs)
+
+        if type_is_simd(out.tid) {
+            if rhs.tid != out.tid { tok_die_at(op_pos, "type mismatch in SIMD multiplication/division") }
+            let dst = ir_new_vreg(out.tid)
+            if k == TokKind.Star       { ir_emit(IROp.VMul, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else if k == TokKind.Slash { ir_emit(IROp.VDiv, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else                       { tok_die_at(op_pos, "modulo '%' is not supported on SIMD vectors") }
+            out.vreg = dst
+            clear_lit(out)
+            continue
+        }
+        adapt_binop_lits(out, &rhs, lhs_pos, rhs_pos)
+        if out.tid != rhs.tid || (!type_is_float(out.tid) && (!type_is_int(out.tid) || out.tid == TID_BOOL)) {
+            tok_die_at(op_pos, "type mismatch in '*'/'/'/'%' operator (use an explicit 'as' cast)")
+        }
+        if type_is_float(out.tid) {
+            let dst = ir_new_vreg(out.tid)
+            if k == TokKind.Star       { ir_emit(IROp.FMul, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else if k == TokKind.Slash { ir_emit(IROp.FDiv, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else                       { tok_die_at(op_pos, "modulo '%' is not supported on floating-point types") }
+            out.vreg = dst
+            clear_lit(out)
+            continue
+        }
+        let dst = ir_new_vreg(out.tid)
+        let u = type_is_unsigned(out.tid)
+        if k == TokKind.Star {
+            ir_emit(IROp.Mul, dst, out.vreg, rhs.vreg, 0, out.tid)
+        } else if k == TokKind.Slash {
+            if u { ir_emit(IROp.UDiv, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else { ir_emit(IROp.SDiv, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        } else {
+            if u { ir_emit(IROp.URem, dst, out.vreg, rhs.vreg, 0, out.tid) }
+            else { ir_emit(IROp.SRem, dst, out.vreg, rhs.vreg, 0, out.tid) }
+        }
+        out.vreg = dst
+        clear_lit(out)
+    }
+}
+
+fn lower_cast(out: *ExprVal) {
+    let cast_pos = g_tok_pos
+    lower_unary(out)
+    if out.lit_neg_min != 0 {
+        tok_die_from(cast_pos, "integer literal out of range for explicit type suffix")
+    }
+    while tok_kind() == TokKind.KwAs {
+        expr_to_rval(out)
+        tok_adv()
+        let dst_tid = parse_type()
+        out.vreg = emit_cast_if_needed(out.vreg, out.tid, dst_tid)
+        out.tid = dst_tid
+        out.is_lval = 0
+        out.slot_idx = -1
+        out.tmp_slot_p1 = 0
+        clear_lit(out)
+    }
+}
+
+fn lower_unary(out: *ExprVal) {
+    let k = tok_kind()
+    if k == TokKind.Minus {
+        let m_pos = g_tok_pos
+        tok_adv()
+        if tok_kind() == TokKind.Int {
+            let stid = lit_suf_to_tid(cur_tok().sub)
+            if stid >= 0 && type_is_unsigned(stid) {
+                tok_die_from(m_pos, "cannot negate unsigned integer literal")
+            }
+        }
+        lower_unary(out)
+        expr_to_rval(out)
+        if out.lit_neg_min != 0 {
+            var stored: i64 = out.lit_val
+            if out.tid == TID_I8       { stored = -128 }
+            else if out.tid == TID_I16 { stored = -32768 }
+            else if out.tid == TID_I32 { stored = -2147483648 }
+            g_ir[out.lit_ir_idx].imm = stored
+            out.lit_val = stored
+            out.lit_neg_min = 0
+            out.lit_hi64 = 0
+            return
+        }
+        if out.is_lit == 1 {
+            if out.lit_neg == 0 {
+                if out.lit_hi64 != 0 {
+                    if (out.lit_val as u64) != 0x8000000000000000 {
+                        tok_die_from(m_pos, "negated integer literal overflows 64-bit signed range")
+                    }
+                    out.lit_neg = 1
+                    out.lit_hi64 = 0
+                    g_ir[out.lit_ir_idx].imm = out.lit_val
+                    return
+                }
+                if out.lit_val != 0 {
+                    let nv = -out.lit_val
+                    out.lit_val = nv
+                    out.lit_neg = 1
+                    g_ir[out.lit_ir_idx].imm = nv
+                }
+                return
+            } else {
+                if (out.lit_val as u64) == 0x8000000000000000 {
+                    out.lit_neg = 0
+                    out.lit_hi64 = 1
+                    g_ir[out.lit_ir_idx].imm = out.lit_val
+                    return
+                }
+                let nv = -out.lit_val
+                out.lit_val = nv
+                out.lit_neg = (nv < 0) as i64
+                out.lit_hi64 = 0
+                g_ir[out.lit_ir_idx].imm = nv
+                return
+            }
+        }
+        if out.is_lit == 2 {
+            let nb = ((out.lit_val as u64) ^ 0x8000000000000000u64) as i64
+            out.lit_val = nb
+            g_ir[out.lit_ir_idx].imm = nb
+            return
+        }
+        let dst = ir_new_vreg(out.tid)
+        if type_is_float(out.tid) {
+            ir_emit(IROp.FNeg, dst, out.vreg, -1, 0, out.tid)
+        } else {
+            ir_emit(IROp.Neg, dst, out.vreg, -1, 0, out.tid)
+        }
+        out.vreg = dst
+        clear_lit(out)
+        return
+    }
+    if k == TokKind.Bang {
+        let b_pos = g_tok_pos
+        tok_adv()
+        lower_unary(out)
+        expr_to_rval(out)
+        if out.lit_neg_min != 0 { tok_die_from(b_pos, "integer literal out of range for explicit type suffix") }
+        let dst = ir_new_vreg(TID_BOOL)
+        ir_emit(IROp.LNot, dst, out.vreg, -1, 0, TID_BOOL)
+        out.vreg = dst
+        out.tid = TID_BOOL
+        clear_lit(out)
+        return
+    }
+    if k == TokKind.Tilde {
+        let t_pos = g_tok_pos
+        tok_adv()
+        lower_unary(out)
+        expr_to_rval(out)
+        if out.lit_neg_min != 0 { tok_die_from(t_pos, "integer literal out of range for explicit type suffix") }
+        if out.is_lit == 1 {
+            let nv = ~out.lit_val
+            out.lit_val = nv
+            out.lit_neg = (nv < 0) as i64
+            out.lit_hi64 = 0
+            g_ir[out.lit_ir_idx].imm = nv
+            return
+        }
+        let dst = ir_new_vreg(out.tid)
+        ir_emit(IROp.BitNot, dst, out.vreg, -1, 0, out.tid)
+        out.vreg = dst
+        clear_lit(out)
+        return
+    }
+    if k == TokKind.Amp {
+        let amp_pos = g_tok_pos
+        tok_adv()
+        lower_unary(out)
+        if out.is_lval == 0 {
+            tok_die_from(amp_pos, "expression is not addressable / assignable")
+        }
+        let av = expr_materialize_addr(out)
+        let pflags = out.is_const
+        out.vreg = av
+        if type_is_array(out.tid) {
+            out.tid = type_make_ptr(g_types[out.tid].inner, pflags)
+        } else {
+            out.tid = type_make_ptr(out.tid, pflags)
+        }
+        out.is_lval = 0
+        out.slot_idx = -1
+        out.is_const = 0
+        out.tmp_slot_p1 = 0
+        return
+    }
+    if k == TokKind.Star {
+        let star_pos = g_tok_pos
+        tok_adv()
+        lower_unary(out)
+        expr_to_rval(out)
+        if !type_is_ptr(out.tid) {
+            tok_die_from(star_pos, "cannot dereference non-pointer type")
+        }
+        let was_const = g_types[out.tid].flags & 1
+        out.tid = g_types[out.tid].inner
+        out.is_lval = 1
+        out.slot_idx = -1
+        out.is_const = was_const
+        out.tmp_slot_p1 = 0
+        return
+    }
+    lower_postfix(out)
+}
+

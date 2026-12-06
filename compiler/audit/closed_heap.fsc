@@ -1,0 +1,930 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Whole-Program Closed-Ownership Recursive Struct Verification (Sub-step 2.2) ---
+// Proves that a self-recursive heap struct S (trees, lists, ASTs) is constructed exclusively
+// via exact-size full-init unique-child constructors, read only via non-freeing borrow readers,
+// and destroyed exhaustively via unique-consume destructors with zero aliasing/leaks/UAF.
+// When verified across every function in the program, stamps PRF_LIVE|PRF_INBOUNDS|PRF_SAME_OBJ|PRF_INIT
+// on all *S field accesses and PRF_LOCAL_LIFECYCLE on all heap_alloc/heap_free of S.
+const CO_ROLE_NONE    = 0
+const CO_ROLE_CTOR    = 1
+const CO_ROLE_DTOR    = 2
+const CO_ROLE_READER  = 3
+const CO_ROLE_OWNER   = 4
+const CO_ROLE_BUILDER = 5
+
+fn co_is_ptr_to(tid: i64, s_tid: i64) -> bool {
+    return tid >= 0 && tid < g_type_cnt && g_types[tid].kind == TypeKind.Ptr && g_types[tid].inner == s_tid
+}
+
+fn co_tid_mentions(tid: i64, s_tid: i64, depth: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt || depth > 4 { return false }
+    if tid == s_tid { return true }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.Array {
+        return co_tid_mentions(g_types[tid].inner, s_tid, depth + 1)
+    }
+    if k == TypeKind.Struct || k == TypeKind.Union {
+        let si = g_types[tid].count
+        if si >= 0 && si < g_struct_cnt {
+            let fs = g_structs[si].field_start
+            let fc = g_structs[si].field_count
+            var j: i64 = 0
+            while j < fc {
+                if co_tid_mentions(g_fields[fs + j].type_id, s_tid, depth + 1) { return true }
+                j += 1
+            }
+        }
+        return false
+    }
+    if k == TypeKind.FnPtr {
+        if co_tid_mentions(g_types[tid].inner, s_tid, depth + 1) { return true }
+        let ps = g_types[tid].param_start
+        let pc = g_types[tid].count
+        var j: i64 = 0
+        while j < pc {
+            if co_tid_mentions(g_fnptr_params[ps + j], s_tid, depth + 1) { return true }
+            j += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn co_find_field_at(si: i64, off: i64) -> i64 {
+    let fs = g_structs[si].field_start
+    let fc = g_structs[si].field_count
+    var j: i64 = 0
+    while j < fc {
+        if g_fields[fs + j].offset == off { return j }
+        j += 1
+    }
+    return -1
+}
+
+fn co_verify_ctor(fi: i64, s_tid: i64, si: i64, child_mask: u64, all_fmask: u64, roles: *i64, out_uses_zeroed: *i64, stamp: i64, stamp_lc: i64) -> bool {
+    let f = &g_funcs[fi]
+    let start = f.ir_start; let cnt = f.ir_count
+    let vc = f.vreg_count; let sstart = f.slot_start; let scnt = f.slot_count
+    if cnt <= 0 || vc <= 0 || scnt > 128 { return false }
+    let blk_cnt = ma_build_cfg(start, cnt, f.label_count)
+    if blk_cnt <= 0 || blk_cnt > 64 { return false }
+
+    let s_sz = g_structs[si].size
+    ma_ensure_aux_cap(vc * 9)
+    let v_uses = g_ma_aux_buf
+    let v_is_c = g_ma_aux_buf + vc
+    let v_cval = g_ma_aux_buf + vc * 2
+    let v_is_z = g_ma_aux_buf + vc * 3
+    let v_is_n = g_ma_aux_buf + vc * 4
+    let v_noff = g_ma_aux_buf + vc * 5
+    let v_ctor = g_ma_aux_buf + vc * 6
+    let v_cmpn = g_ma_aux_buf + vc * 7
+    let v_cmpe = g_ma_aux_buf + vc * 8
+    var v: i64 = 0
+    while v < vc {
+        v_uses[v] = 0; v_is_c[v] = 0; v_cval[v] = 0; v_is_z[v] = 0
+        v_is_n[v] = 0; v_noff[v] = 0; v_ctor[v] = 0; v_cmpn[v] = 0; v_cmpe[v] = 0
+        v += 1
+    }
+
+    var n_sl: i64 = -1
+    var ok: bool = true
+    var s: i64 = 0
+    while s < scnt {
+        let stid = g_all_slots[sstart + s].type_id
+        if co_is_ptr_to(stid, s_tid) {
+            if g_all_slots[sstart + s].addr_taken != 0 { ok = false; break }
+            if n_sl < 0 { n_sl = s } else { ok = false; break }
+        } else if co_tid_mentions(stid, s_tid, 0) {
+            ok = false; break
+        }
+        s += 1
+    }
+
+    var alloc_k: i64 = -1
+    var alloc_zeroed: i64 = 0
+    var alloc_cnt: i64 = 0
+    var parg_v: [16]i64
+    var parg_c: i64 = 0
+    var i: i64 = 0
+    while i < cnt && ok {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Switch || op == IROp.Asm || op == IROp.Syscall || op == IROp.CallExtern ||
+           op == IROp.CallInd || op == IROp.Memcpy || op == IROp.Memzero {
+            ok = false; break
+        }
+        if inst.a >= 0 && inst.a < vc { v_uses[inst.a] += 1 }
+        if inst.b >= 0 && inst.b < vc { v_uses[inst.b] += 1 }
+        if inst.sret >= 0 && inst.sret < vc { v_uses[inst.sret] += 1 }
+        if op == IROp.ConstI && inst.dst >= 0 && inst.dst < vc {
+            v_is_c[inst.dst] = 1; v_cval[inst.dst] = inst.imm
+            if inst.imm == 0 { v_is_z[inst.dst] = 1 }
+        } else if op == IROp.Arg {
+            if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+        } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+            let cf = &g_funcs[inst.imm]
+            let is_ha  = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc")
+            let is_haz = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc_zeroed")
+            if is_ha || is_haz {
+                if alloc_cnt != 0 || parg_c < 1 || inst.dst < 0 || inst.dst >= vc { ok = false; break }
+                let sv = parg_v[0]
+                if sv < 0 || sv >= vc || v_is_c[sv] == 0 || v_cval[sv] != s_sz { ok = false; break }
+                alloc_cnt = 1; alloc_k = i
+                if is_haz { alloc_zeroed = 1 }
+                v_is_n[inst.dst] = 1; v_noff[inst.dst] = 0
+            } else if roles[inst.imm] == CO_ROLE_CTOR {
+                if inst.dst >= 0 && inst.dst < vc { v_ctor[inst.dst] = 1 }
+            } else {
+                if g_ma_sum_may_free_any[inst.imm] != 0 || co_tid_mentions(cf.ret_tid, s_tid, 0) { ok = false; break }
+                var ai: i64 = 0
+                while ai < parg_c {
+                    let av = parg_v[ai]
+                    if av >= 0 && av < vc && (v_is_n[av] != 0 || v_ctor[av] != 0) { ok = false; break }
+                    ai += 1
+                }
+            }
+            parg_c = 0
+        } else if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            v_is_c[inst.dst] = v_is_c[inst.a]; v_cval[inst.dst] = v_cval[inst.a]; v_is_z[inst.dst] = v_is_z[inst.a]
+            v_is_n[inst.dst] = v_is_n[inst.a]; v_noff[inst.dst] = v_noff[inst.a]; v_ctor[inst.dst] = v_ctor[inst.a]
+        } else if op == IROp.Cast && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_z[inst.a] != 0 {
+                v_is_z[inst.dst] = 1
+            } else if v_is_n[inst.a] != 0 {
+                if co_is_ptr_to(inst.tid, s_tid) { v_is_n[inst.dst] = 1; v_noff[inst.dst] = v_noff[inst.a] }
+                else { ok = false; break }
+            } else if v_ctor[inst.a] != 0 {
+                if co_is_ptr_to(inst.tid, s_tid) { v_ctor[inst.dst] = 1 }
+                else { ok = false; break }
+            } else if co_tid_mentions(inst.tid, s_tid, 0) {
+                ok = false; break
+            }
+        } else if op == IROp.SlotStore && inst.a >= 0 && inst.a < vc {
+            if inst.imm == n_sl {
+                if v_is_n[inst.a] == 0 || v_noff[inst.a] != 0 { ok = false; break }
+            } else if v_is_n[inst.a] != 0 || v_ctor[inst.a] != 0 {
+                ok = false; break
+            }
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.dst < vc {
+            if n_sl >= 0 && inst.imm == n_sl { v_is_n[inst.dst] = 1; v_noff[inst.dst] = 0 }
+        } else if op == IROp.Add && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_n[inst.a] != 0 {
+                if inst.b >= 0 && inst.b < vc && v_is_c[inst.b] != 0 {
+                    v_is_n[inst.dst] = 1; v_noff[inst.dst] = v_noff[inst.a] + v_cval[inst.b]
+                } else { ok = false; break }
+            } else if v_ctor[inst.a] != 0 || (inst.b >= 0 && inst.b < vc && (v_is_n[inst.b] != 0 || v_ctor[inst.b] != 0)) {
+                ok = false; break
+            }
+        } else if op == IROp.Sub && inst.dst >= 0 && inst.dst < vc {
+            if (inst.a >= 0 && inst.a < vc && (v_is_n[inst.a] != 0 || v_ctor[inst.a] != 0)) ||
+               (inst.b >= 0 && inst.b < vc && (v_is_n[inst.b] != 0 || v_ctor[inst.b] != 0)) {
+                ok = false; break
+            }
+        } else if (op == IROp.Eq || op == IROp.Ne) && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+            if (v_is_n[inst.a] != 0 && v_noff[inst.a] == 0 && v_is_z[inst.b] != 0) ||
+               (v_is_n[inst.b] != 0 && v_noff[inst.b] == 0 && v_is_z[inst.a] != 0) {
+                v_cmpn[inst.dst] = 1
+                v_cmpe[inst.dst] = (op == IROp.Eq) as i64
+            }
+        }
+        i += 1
+    }
+    if alloc_cnt != 1 { ok = false }
+
+    if ok {
+        // Forward CFG dataflow over <= 64 blocks: track must_init (intersection) & may_child (union)
+        var reached: [64]i64
+        var must_in: [64]u64
+        var may_in:  [64]u64
+        var null_in: [64]i64
+        var b: i64 = 0
+        while b < blk_cnt {
+            reached[b] = 0; must_in[b] = all_fmask; may_in[b] = 0u64; null_in[b] = 0
+            b += 1
+        }
+        reached[0] = 1
+        if alloc_zeroed != 0 { must_in[0] = all_fmask } else { must_in[0] = 0u64 }
+        var it: i64 = 0
+        while it < 16 && ok {
+            var chg: i64 = 0
+            b = 0
+            while b < blk_cnt && ok {
+                if reached[b] == 0 { b += 1; continue }
+                var cur_mi = must_in[b]
+                var cur_mc = may_in[b]
+                let cur_nl = null_in[b]
+                var k = g_ma_blk_start[b]
+                let ke = g_ma_blk_end[b]
+                while k < ke && ok {
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+                    if op == IROp.Store && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+                        if v_is_n[inst.a] != 0 {
+                            if cur_nl != 0 { ok = false; break }
+                            let fidx = co_find_field_at(si, v_noff[inst.a])
+                            if fidx < 0 || fidx >= 16 { ok = false; break }
+                            let fbit = 1u64 << (fidx as u64)
+                            if (child_mask & fbit) != 0 {
+                                if (cur_mc & fbit) != 0 { ok = false; break }
+                                let val_ok = (v_is_z[inst.b] != 0) || (v_ctor[inst.b] != 0 && v_uses[inst.b] == 1)
+                                if !val_ok { ok = false; break }
+                                cur_mc = cur_mc | fbit
+                            } else if v_is_n[inst.b] != 0 || v_ctor[inst.b] != 0 {
+                                ok = false; break
+                            }
+                            cur_mi = cur_mi | fbit
+                        } else if v_is_n[inst.b] != 0 || v_ctor[inst.b] != 0 {
+                            ok = false; break
+                        }
+                    } else if op == IROp.Load && inst.a >= 0 && inst.a < vc {
+                        if v_is_n[inst.a] != 0 {
+                            if cur_nl != 0 { ok = false; break }
+                            let fidx = co_find_field_at(si, v_noff[inst.a])
+                            if fidx < 0 || fidx >= 16 { ok = false; break }
+                            let fbit = 1u64 << (fidx as u64)
+                            if (child_mask & fbit) != 0 || (cur_mi & fbit) == 0 { ok = false; break }
+                        }
+                    } else if op == IROp.Ret {
+                        if inst.a < 0 || inst.a >= vc { ok = false; break }
+                        if v_is_z[inst.a] != 0 {
+                            // Returning null is only safe if no children were already attached (prevents leak!)
+                            if cur_mc != 0 { ok = false; break }
+                        } else if v_is_n[inst.a] != 0 && v_noff[inst.a] == 0 {
+                            if cur_nl != 0 || cur_mi != all_fmask { ok = false; break }
+                        } else {
+                            ok = false; break
+                        }
+                    }
+                    k += 1
+                }
+                if !ok { break }
+                // Propagate along outgoing CFG edges
+                let last_i = ke - 1
+                let last_op = g_ir[start + last_i].op
+                var ei: i64 = 0
+                while ei < 2 {
+                    var succ = g_ma_succ0[b]
+                    if ei == 1 { succ = g_ma_succ1[b] }
+                    if succ >= 0 && succ < blk_cnt {
+                        var e_nl = cur_nl
+                        if (last_op == IROp.BrZ || last_op == IROp.BrNZ) && g_ir[start + last_i].a >= 0 &&
+                           g_ir[start + last_i].a < vc && v_cmpn[g_ir[start + last_i].a] != 0 {
+                            let is_eq = (v_cmpe[g_ir[start + last_i].a] != 0)
+                            var taken_is_null: bool = false
+                            if is_eq { taken_is_null = (last_op == IROp.BrNZ) }
+                            else     { taken_is_null = (last_op == IROp.BrZ) }
+                            if ei == 0 { if taken_is_null { e_nl = 1 } else { e_nl = 0 } }
+                            else       { if taken_is_null { e_nl = 0 } else { e_nl = 1 } }
+                        }
+                        if reached[succ] == 0 {
+                            reached[succ] = 1; must_in[succ] = cur_mi; may_in[succ] = cur_mc; null_in[succ] = e_nl
+                            chg = 1
+                        } else {
+                            let n_mi = must_in[succ] & cur_mi
+                            let n_mc = may_in[succ] | cur_mc
+                            var n_nl = null_in[succ]
+                            if e_nl == 0 { n_nl = 0 }
+                            if n_mi != must_in[succ] || n_mc != may_in[succ] || n_nl != null_in[succ] {
+                                must_in[succ] = n_mi; may_in[succ] = n_mc; null_in[succ] = n_nl
+                                chg = 1
+                            }
+                        }
+                    }
+                    ei += 1
+                }
+                b += 1
+            }
+            if chg == 0 { break }
+            it += 1
+        }
+        if it >= 16 { ok = false }
+    }
+
+    if ok {
+        if alloc_zeroed != 0 { *out_uses_zeroed = 1 }
+        if stamp != 0 && alloc_k >= 0 {
+            g_ir[start + alloc_k].proof = g_ir[start + alloc_k].proof | PRF_ALLOC_FULL_INIT
+            if stamp_lc != 0 && alloc_zeroed == 0 {
+                g_ir[start + alloc_k].proof = g_ir[start + alloc_k].proof | PRF_LOCAL_LIFECYCLE
+            }
+            i = 0
+            while i < cnt {
+                let inst = &g_ir[start + i]
+                if (inst.op == IROp.Load || inst.op == IROp.Store) && inst.a >= 0 && inst.a < vc && v_is_n[inst.a] != 0 {
+                    inst.proof = inst.proof | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
+                }
+                i += 1
+            }
+        }
+    }
+    return ok
+}
+
+fn co_verify_dtor(fi: i64, s_tid: i64, si: i64, p_idx: i64, child_mask: u64, roles: *i64, stamp: i64, stamp_lc: i64) -> bool {
+    let f = &g_funcs[fi]
+    let start = f.ir_start; let cnt = f.ir_count
+    let vc = f.vreg_count; let sstart = f.slot_start; let scnt = f.slot_count
+    if cnt <= 0 || vc <= 0 || scnt > 128 { return false }
+    let blk_cnt = ma_build_cfg(start, cnt, f.label_count)
+    if blk_cnt <= 0 || blk_cnt > 64 { return false }
+
+    var n_sl: i64 = -1
+    var ok: bool = true
+    var s: i64 = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        if sl.is_param != 0 && sl.param_idx == p_idx {
+            if sl.addr_taken != 0 { ok = false; break }
+            n_sl = s
+        } else if co_tid_mentions(sl.type_id, s_tid, 0) {
+            ok = false; break
+        }
+        s += 1
+    }
+    if n_sl < 0 || !ok { return false }
+
+    ma_ensure_aux_cap(vc * 9)
+    let v_is_c = g_ma_aux_buf
+    let v_cval = g_ma_aux_buf + vc
+    let v_is_z = g_ma_aux_buf + vc * 2
+    let v_is_n = g_ma_aux_buf + vc * 3
+    let v_noff = g_ma_aux_buf + vc * 4
+    let v_chf  = g_ma_aux_buf + vc * 5
+    let v_cmpn = g_ma_aux_buf + vc * 6
+    let v_cmpf = g_ma_aux_buf + vc * 7
+    let v_cmpe = g_ma_aux_buf + vc * 8
+    var v: i64 = 0
+    while v < vc {
+        v_is_c[v] = 0; v_cval[v] = 0; v_is_z[v] = 0
+        v_is_n[v] = 0; v_noff[v] = 0; v_chf[v] = -1
+        v_cmpn[v] = 0; v_cmpf[v] = -1; v_cmpe[v] = 0
+        v += 1
+    }
+
+    var free_k: i64 = -1
+    var i: i64 = 0
+    while i < cnt && ok {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Switch || op == IROp.Asm || op == IROp.Syscall || op == IROp.CallExtern ||
+           op == IROp.CallInd || op == IROp.Memcpy || op == IROp.Memzero {
+            ok = false; break
+        }
+        if op == IROp.ConstI && inst.dst >= 0 && inst.dst < vc {
+            v_is_c[inst.dst] = 1; v_cval[inst.dst] = inst.imm
+            if inst.imm == 0 { v_is_z[inst.dst] = 1 }
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.dst < vc {
+            if inst.imm == n_sl { v_is_n[inst.dst] = 1; v_noff[inst.dst] = 0 }
+        } else if op == IROp.SlotStore && inst.a >= 0 && inst.a < vc {
+            if inst.imm == n_sl || v_is_n[inst.a] != 0 || v_chf[inst.a] >= 0 { ok = false; break }
+        } else if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            v_is_c[inst.dst] = v_is_c[inst.a]; v_cval[inst.dst] = v_cval[inst.a]; v_is_z[inst.dst] = v_is_z[inst.a]
+            v_is_n[inst.dst] = v_is_n[inst.a]; v_noff[inst.dst] = v_noff[inst.a]; v_chf[inst.dst] = v_chf[inst.a]
+        } else if op == IROp.Cast && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_z[inst.a] != 0 {
+                v_is_z[inst.dst] = 1
+            } else if v_is_n[inst.a] != 0 {
+                if inst.tid == TID_PTR_U8 || co_is_ptr_to(inst.tid, s_tid) {
+                    v_is_n[inst.dst] = 1; v_noff[inst.dst] = v_noff[inst.a]
+                } else { ok = false; break }
+            } else if v_chf[inst.a] >= 0 {
+                if co_is_ptr_to(inst.tid, s_tid) { v_chf[inst.dst] = v_chf[inst.a] }
+                else { ok = false; break }
+            }
+        } else if op == IROp.Add && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_n[inst.a] != 0 {
+                if inst.b >= 0 && inst.b < vc && v_is_c[inst.b] != 0 {
+                    v_is_n[inst.dst] = 1; v_noff[inst.dst] = v_noff[inst.a] + v_cval[inst.b]
+                } else { ok = false; break }
+            } else if v_chf[inst.a] >= 0 || (inst.b >= 0 && inst.b < vc && (v_is_n[inst.b] != 0 || v_chf[inst.b] >= 0)) {
+                ok = false; break
+            }
+        } else if op == IROp.Sub && inst.dst >= 0 && inst.dst < vc {
+            if (inst.a >= 0 && inst.a < vc && (v_is_n[inst.a] != 0 || v_chf[inst.a] >= 0)) ||
+               (inst.b >= 0 && inst.b < vc && (v_is_n[inst.b] != 0 || v_chf[inst.b] >= 0)) {
+                ok = false; break
+            }
+        } else if op == IROp.Load && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_n[inst.a] != 0 {
+                let fidx = co_find_field_at(si, v_noff[inst.a])
+                if fidx < 0 || fidx >= 16 { ok = false; break }
+                if (child_mask & (1u64 << (fidx as u64))) != 0 { v_chf[inst.dst] = fidx }
+            } else if v_chf[inst.a] >= 0 {
+                ok = false; break
+            }
+        } else if op == IROp.Store && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+            if v_is_n[inst.a] != 0 || v_chf[inst.a] >= 0 || v_is_n[inst.b] != 0 || v_chf[inst.b] >= 0 {
+                ok = false; break
+            }
+        } else if (op == IROp.Eq || op == IROp.Ne) && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+            if (v_is_n[inst.a] != 0 && v_noff[inst.a] == 0 && v_is_z[inst.b] != 0) ||
+               (v_is_n[inst.b] != 0 && v_noff[inst.b] == 0 && v_is_z[inst.a] != 0) {
+                v_cmpn[inst.dst] = 1; v_cmpe[inst.dst] = (op == IROp.Eq) as i64
+            } else if v_chf[inst.a] >= 0 && v_is_z[inst.b] != 0 {
+                v_cmpf[inst.dst] = v_chf[inst.a]; v_cmpe[inst.dst] = (op == IROp.Eq) as i64
+            } else if v_chf[inst.b] >= 0 && v_is_z[inst.a] != 0 {
+                v_cmpf[inst.dst] = v_chf[inst.b]; v_cmpe[inst.dst] = (op == IROp.Eq) as i64
+            }
+        }
+        i += 1
+    }
+
+    if ok {
+        // Forward CFG dataflow over <= 64 blocks: exhaustive child consume + single heap_free(n)
+        var reached:   [64]i64
+        var null_in:   [64]i64
+        var mcons_in:  [64]u64
+        var ycons_in:  [64]u64
+        var mfree_in:  [64]i64
+        var yfree_in:  [64]i64
+        var b: i64 = 0
+        while b < blk_cnt {
+            reached[b] = 0; null_in[b] = 0; mcons_in[b] = child_mask; ycons_in[b] = 0u64
+            mfree_in[b] = 1; yfree_in[b] = 0
+            b += 1
+        }
+        reached[0] = 1; mcons_in[0] = 0u64; mfree_in[0] = 0
+        var parg_v: [16]i64
+        var it: i64 = 0
+        while it < 16 && ok {
+            var chg: i64 = 0
+            b = 0
+            while b < blk_cnt && ok {
+                if reached[b] == 0 { b += 1; continue }
+                let cur_nl = null_in[b]
+                var cur_mc = mcons_in[b]
+                var cur_yc = ycons_in[b]
+                var cur_mf = mfree_in[b]
+                var cur_yf = yfree_in[b]
+                var parg_c: i64 = 0
+                var k = g_ma_blk_start[b]
+                let ke = g_ma_blk_end[b]
+                while k < ke && ok {
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+                    if op == IROp.Arg {
+                        if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+                    } else if op == IROp.Load && inst.a >= 0 && inst.a < vc && v_is_n[inst.a] != 0 {
+                        if cur_nl != 0 || cur_yf != 0 { ok = false; break }
+                        let fidx = co_find_field_at(si, v_noff[inst.a])
+                        if fidx < 0 || fidx >= 16 { ok = false; break }
+                        let fbit = 1u64 << (fidx as u64)
+                        if (child_mask & fbit) != 0 && (cur_yc & fbit) != 0 { ok = false; break }
+                    } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                        let cf = &g_funcs[inst.imm]
+                        if str_eq_cstr(cf.name_ptr, cf.name_len, "heap_free") {
+                            if cur_nl != 0 || cur_yf != 0 || cur_mc != child_mask || parg_c < 1 { ok = false; break }
+                            let av = parg_v[0]
+                            if av < 0 || av >= vc || v_is_n[av] == 0 || v_noff[av] != 0 { ok = false; break }
+                            cur_mf = 1; cur_yf = 1; free_k = k
+                        } else if roles[inst.imm] == CO_ROLE_DTOR {
+                            if cur_nl != 0 || cur_yf != 0 || parg_c < 1 { ok = false; break }
+                            var found_cf: i64 = -1
+                            var ai: i64 = 0
+                            while ai < parg_c {
+                                let av = parg_v[ai]
+                                if av >= 0 && av < vc {
+                                    if v_is_n[av] != 0 { ok = false; break }
+                                    if v_chf[av] >= 0 {
+                                        if found_cf < 0 { found_cf = v_chf[av] } else { ok = false; break }
+                                    }
+                                }
+                                ai += 1
+                            }
+                            if !ok || found_cf < 0 { ok = false; break }
+                            let fbit = 1u64 << (found_cf as u64)
+                            if (cur_yc & fbit) != 0 { ok = false; break }
+                            cur_mc = cur_mc | fbit; cur_yc = cur_yc | fbit
+                        } else {
+                            if g_ma_sum_may_free_any[inst.imm] != 0 || co_tid_mentions(cf.ret_tid, s_tid, 0) { ok = false; break }
+                            var ai: i64 = 0
+                            while ai < parg_c {
+                                let av = parg_v[ai]
+                                if av >= 0 && av < vc && (v_is_n[av] != 0 || v_chf[av] >= 0) { ok = false; break }
+                                ai += 1
+                            }
+                        }
+                        parg_c = 0
+                    } else if op == IROp.Ret {
+                        if inst.a >= 0 && inst.a < vc && (v_is_n[inst.a] != 0 || v_chf[inst.a] >= 0) { ok = false; break }
+                        if cur_nl != 0 {
+                            if cur_yf != 0 || cur_yc != 0 { ok = false; break }
+                        } else {
+                            if cur_mf == 0 { ok = false; break }
+                        }
+                    }
+                    k += 1
+                }
+                if !ok { break }
+                let last_i = ke - 1
+                let last_op = g_ir[start + last_i].op
+                var ei: i64 = 0
+                while ei < 2 {
+                    var succ = g_ma_succ0[b]
+                    if ei == 1 { succ = g_ma_succ1[b] }
+                    if succ >= 0 && succ < blk_cnt {
+                        var e_nl = cur_nl
+                        var e_mc = cur_mc
+                        if (last_op == IROp.BrZ || last_op == IROp.BrNZ) && g_ir[start + last_i].a >= 0 && g_ir[start + last_i].a < vc {
+                            let cv = g_ir[start + last_i].a
+                            let is_eq = (v_cmpe[cv] != 0)
+                            var taken_is_null: bool = false
+                            if is_eq { taken_is_null = (last_op == IROp.BrNZ) }
+                            else     { taken_is_null = (last_op == IROp.BrZ) }
+                            if v_cmpn[cv] != 0 {
+                                if ei == 0 { if taken_is_null { e_nl = 1 } else { e_nl = 0 } }
+                                else       { if taken_is_null { e_nl = 0 } else { e_nl = 1 } }
+                            } else if v_cmpf[cv] >= 0 {
+                                let fbit = 1u64 << (v_cmpf[cv] as u64)
+                                if (ei == 0 && taken_is_null) || (ei == 1 && !taken_is_null) {
+                                    e_mc = e_mc | fbit
+                                }
+                            }
+                        }
+                        if reached[succ] == 0 {
+                            reached[succ] = 1; null_in[succ] = e_nl; mcons_in[succ] = e_mc
+                            ycons_in[succ] = cur_yc; mfree_in[succ] = cur_mf; yfree_in[succ] = cur_yf
+                            chg = 1
+                        } else {
+                            var n_nl = null_in[succ]
+                            if e_nl == 0 { n_nl = 0 }
+                            let n_mc = mcons_in[succ] & e_mc
+                            let n_yc = ycons_in[succ] | cur_yc
+                            let n_mf = mfree_in[succ] & cur_mf
+                            let n_yf = yfree_in[succ] | cur_yf
+                            if n_nl != null_in[succ] || n_mc != mcons_in[succ] || n_yc != ycons_in[succ] ||
+                               n_mf != mfree_in[succ] || n_yf != yfree_in[succ] {
+                                null_in[succ] = n_nl; mcons_in[succ] = n_mc; ycons_in[succ] = n_yc
+                                mfree_in[succ] = n_mf; yfree_in[succ] = n_yf
+                                chg = 1
+                            }
+                        }
+                    }
+                    ei += 1
+                }
+                b += 1
+            }
+            if chg == 0 { break }
+            it += 1
+        }
+        if it >= 16 || free_k < 0 { ok = false }
+    }
+
+    if ok && stamp != 0 {
+        if stamp_lc != 0 {
+            g_ir[start + free_k].proof = g_ir[start + free_k].proof | PRF_LOCAL_LIFECYCLE
+        } else {
+            g_ir[start + free_k].proof = g_ir[start + free_k].proof | PRF_UNIQUE_FREE
+        }
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Load && inst.a >= 0 && inst.a < vc && v_is_n[inst.a] != 0 {
+                inst.proof = inst.proof | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
+            }
+            i += 1
+        }
+    }
+    return ok
+}
+
+fn co_verify_reader(fi: i64, s_tid: i64, si: i64, child_mask: u64, roles: *i64, stamp: i64) -> bool {
+    let f = &g_funcs[fi]
+    if g_ma_sum_may_free_any[fi] != 0 { return false }
+    let start = f.ir_start; let cnt = f.ir_count
+    let vc = f.vreg_count; let sstart = f.slot_start; let scnt = f.slot_count
+    if cnt <= 0 || vc <= 0 || scnt > 128 { return false }
+
+    var s_is_p: [128]i64
+    var s: i64 = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        s_is_p[s] = 0
+        if co_is_ptr_to(sl.type_id, s_tid) {
+            if sl.addr_taken != 0 { return false }
+            s_is_p[s] = 1
+        } else if co_tid_mentions(sl.type_id, s_tid, 0) {
+            return false
+        }
+        s += 1
+    }
+
+    ma_ensure_aux_cap(vc * 5)
+    let v_is_c = g_ma_aux_buf
+    let v_cval = g_ma_aux_buf + vc
+    let v_is_z = g_ma_aux_buf + vc * 2
+    let v_is_s = g_ma_aux_buf + vc * 3
+    let v_soff = g_ma_aux_buf + vc * 4
+    var v: i64 = 0
+    while v < vc { v_is_c[v] = 0; v_cval[v] = 0; v_is_z[v] = 0; v_is_s[v] = 0; v_soff[v] = 0; v += 1 }
+
+    var ok: bool = true
+    var parg_v: [16]i64
+    var parg_c: i64 = 0
+    var i: i64 = 0
+    while i < cnt && ok {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Asm || op == IROp.Syscall || op == IROp.CallExtern ||
+           op == IROp.CallInd || op == IROp.Memcpy || op == IROp.Memzero {
+            ok = false; break
+        }
+        if op == IROp.Switch {
+            if inst.a >= 0 && inst.a < vc && v_is_s[inst.a] != 0 { ok = false; break }
+        }
+        if op == IROp.ConstI && inst.dst >= 0 && inst.dst < vc {
+            v_is_c[inst.dst] = 1; v_cval[inst.dst] = inst.imm
+            if inst.imm == 0 { v_is_z[inst.dst] = 1 }
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.dst < vc && inst.imm >= 0 && inst.imm < scnt {
+            if s_is_p[inst.imm] != 0 { v_is_s[inst.dst] = 1; v_soff[inst.dst] = 0 }
+        } else if op == IROp.SlotStore && inst.a >= 0 && inst.a < vc && inst.imm >= 0 && inst.imm < scnt {
+            if s_is_p[inst.imm] != 0 {
+                if !(v_is_z[inst.a] != 0 || (v_is_s[inst.a] != 0 && v_soff[inst.a] == 0)) { ok = false; break }
+            } else if v_is_s[inst.a] != 0 {
+                ok = false; break
+            }
+        } else if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            v_is_c[inst.dst] = v_is_c[inst.a]; v_cval[inst.dst] = v_cval[inst.a]; v_is_z[inst.dst] = v_is_z[inst.a]
+            v_is_s[inst.dst] = v_is_s[inst.a]; v_soff[inst.dst] = v_soff[inst.a]
+        } else if op == IROp.Cast && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_z[inst.a] != 0 {
+                v_is_z[inst.dst] = 1
+            } else if v_is_s[inst.a] != 0 {
+                if co_is_ptr_to(inst.tid, s_tid) { v_is_s[inst.dst] = 1; v_soff[inst.dst] = v_soff[inst.a] }
+                else { ok = false; break }
+            } else if co_tid_mentions(inst.tid, s_tid, 0) {
+                ok = false; break
+            }
+        } else if op == IROp.Add && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_s[inst.a] != 0 {
+                if inst.b >= 0 && inst.b < vc && v_is_c[inst.b] != 0 {
+                    v_is_s[inst.dst] = 1; v_soff[inst.dst] = v_soff[inst.a] + v_cval[inst.b]
+                } else { ok = false; break }
+            } else if inst.b >= 0 && inst.b < vc && v_is_s[inst.b] != 0 {
+                ok = false; break
+            }
+        } else if op == IROp.Sub && inst.dst >= 0 && inst.dst < vc {
+            if (inst.a >= 0 && inst.a < vc && v_is_s[inst.a] != 0) ||
+               (inst.b >= 0 && inst.b < vc && v_is_s[inst.b] != 0) { ok = false; break }
+        } else if op == IROp.Load && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+            if v_is_s[inst.a] != 0 {
+                let fidx = co_find_field_at(si, v_soff[inst.a])
+                if fidx < 0 || fidx >= 16 { ok = false; break }
+                if (child_mask & (1u64 << (fidx as u64))) != 0 { v_is_s[inst.dst] = 1; v_soff[inst.dst] = 0 }
+            }
+        } else if op == IROp.Store && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+            if v_is_s[inst.a] != 0 || v_is_s[inst.b] != 0 { ok = false; break }
+        } else if op == IROp.Arg {
+            if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+        } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+            if co_tid_mentions(g_funcs[inst.imm].ret_tid, s_tid, 0) { ok = false; break }
+            var ai: i64 = 0
+            while ai < parg_c {
+                let av = parg_v[ai]
+                if av >= 0 && av < vc && v_is_s[av] != 0 {
+                    if roles[inst.imm] != CO_ROLE_READER || v_soff[av] != 0 { ok = false; break }
+                }
+                ai += 1
+            }
+            parg_c = 0
+        } else if op == IROp.Ret && inst.a >= 0 && inst.a < vc {
+            if v_is_s[inst.a] != 0 { ok = false; break }
+        }
+        i += 1
+    }
+
+    if ok && stamp != 0 {
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Load && inst.a >= 0 && inst.a < vc && v_is_s[inst.a] != 0 {
+                inst.proof = inst.proof | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
+            }
+            i += 1
+        }
+    }
+    return ok
+}
+
+fn co_verify_owner(fi: i64, s_tid: i64, si: i64, child_mask: u64, roles: *i64, stamp: i64) -> bool {
+    let f = &g_funcs[fi]
+    let start = f.ir_start; let cnt = f.ir_count
+    let vc = f.vreg_count; let sstart = f.slot_start; let scnt = f.slot_count
+    if cnt <= 0 || vc <= 0 || scnt > 128 { return false }
+    let blk_cnt = ma_build_cfg(start, cnt, f.label_count)
+    if blk_cnt <= 0 || blk_cnt > 256 { return false }
+
+    var s_is_p: [128]i64
+    var s: i64 = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        s_is_p[s] = 0
+        if co_is_ptr_to(sl.type_id, s_tid) {
+            if sl.addr_taken != 0 { return false }
+            s_is_p[s] = 1
+        } else if co_tid_mentions(sl.type_id, s_tid, 0) {
+            return false
+        }
+        s += 1
+    }
+
+    // Exact CFG backward slot liveness (128 slots = 2 x u64 per block)
+    var out_lo: [256]u64; var out_hi: [256]u64
+    ma_uop_compute_slot_liveness(start, scnt, blk_cnt, &out_lo[0], &out_hi[0])
+    var b: i64 = 0
+
+    ma_ensure_aux_cap(vc * 11)
+    let v_lu    = g_ma_aux_buf
+    let v_def   = g_ma_aux_buf + vc
+    let v_dcnt  = g_ma_aux_buf + vc * 2
+    let v_uses  = g_ma_aux_buf + vc * 3
+    let v_is_c  = g_ma_aux_buf + vc * 4
+    let v_cval  = g_ma_aux_buf + vc * 5
+    let v_is_z  = g_ma_aux_buf + vc * 6
+    let v_is_s  = g_ma_aux_buf + vc * 7
+    let v_soff  = g_ma_aux_buf + vc * 8
+    let v_srcsl = g_ma_aux_buf + vc * 9
+    let v_ctor  = g_ma_aux_buf + vc * 10
+    var v: i64 = 0
+    while v < vc {
+        v_lu[v] = -1; v_def[v] = -1; v_dcnt[v] = 0; v_uses[v] = 0
+        v_is_c[v] = 0; v_cval[v] = 0; v_is_z[v] = 0
+        v_is_s[v] = 0; v_soff[v] = 0; v_srcsl[v] = -1; v_ctor[v] = 0
+        v += 1
+    }
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if inst.a >= 0 && inst.a < vc { v_lu[inst.a] = i; v_uses[inst.a] += 1 }
+        if inst.b >= 0 && inst.b < vc { v_lu[inst.b] = i; v_uses[inst.b] += 1 }
+        if inst.sret >= 0 && inst.sret < vc { v_lu[inst.sret] = i; v_uses[inst.sret] += 1 }
+        if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+            if v_def[inst.dst] < 0 { v_def[inst.dst] = i }
+            v_dcnt[inst.dst] += 1
+            if op == IROp.ConstI { v_is_c[inst.dst] = 1; v_cval[inst.dst] = inst.imm; if inst.imm == 0 { v_is_z[inst.dst] = 1 } }
+        }
+        i += 1
+    }
+    b = 0
+    while b < blk_cnt {
+        let be = g_ma_blk_end[b] - 1
+        var ei: i64 = 0
+        while ei < 2 {
+            var succ = g_ma_succ0[b]
+            if ei == 1 { succ = g_ma_succ1[b] }
+            if succ >= 0 && succ < blk_cnt && g_ma_blk_start[succ] <= g_ma_blk_start[b] {
+                let ls = g_ma_blk_start[succ]
+                v = 0
+                while v < vc {
+                    if v_def[v] >= 0 && v_def[v] < ls && v_lu[v] >= ls && v_lu[v] < be { v_lu[v] = be }
+                    v += 1
+                }
+            }
+            ei += 1
+        }
+        b += 1
+    }
+    v = 0
+    while v < vc { if v_dcnt[v] > 1 { v_lu[v] = cnt }; v += 1 }
+
+    var ok: bool = true
+    var parg_v: [16]i64
+    var parg_c: i64 = 0
+    b = 0
+    while b < blk_cnt && ok {
+        var k = g_ma_blk_start[b]
+        let ke = g_ma_blk_end[b]
+        parg_c = 0
+        while k < ke && ok {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Switch || op == IROp.Asm || op == IROp.Syscall { ok = false; break }
+            if op == IROp.SlotLoad && inst.dst >= 0 && inst.dst < vc && inst.imm >= 0 && inst.imm < scnt {
+                if s_is_p[inst.imm] != 0 { v_is_s[inst.dst] = 1; v_soff[inst.dst] = 0; v_srcsl[inst.dst] = inst.imm }
+            } else if op == IROp.SlotStore && inst.a >= 0 && inst.a < vc && inst.imm >= 0 && inst.imm < scnt {
+                if s_is_p[inst.imm] != 0 {
+                    // Must store either null or a single-use fresh CTOR return (no aliasing between *S slots!)
+                    if !(v_is_z[inst.a] != 0 || (v_ctor[inst.a] != 0 && v_uses[inst.a] == 1)) { ok = false; break }
+                } else if v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0 {
+                    ok = false; break
+                }
+            } else if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                v_is_c[inst.dst] = v_is_c[inst.a]; v_cval[inst.dst] = v_cval[inst.a]; v_is_z[inst.dst] = v_is_z[inst.a]
+                v_is_s[inst.dst] = v_is_s[inst.a]; v_soff[inst.dst] = v_soff[inst.a]
+                v_srcsl[inst.dst] = v_srcsl[inst.a]; v_ctor[inst.dst] = v_ctor[inst.a]
+            } else if op == IROp.Cast && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                if v_is_z[inst.a] != 0 { v_is_z[inst.dst] = 1 }
+                else if v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0 {
+                    if co_is_ptr_to(inst.tid, s_tid) {
+                        v_is_s[inst.dst] = v_is_s[inst.a]; v_soff[inst.dst] = v_soff[inst.a]
+                        v_srcsl[inst.dst] = v_srcsl[inst.a]; v_ctor[inst.dst] = v_ctor[inst.a]
+                    } else { ok = false; break }
+                } else if co_tid_mentions(inst.tid, s_tid, 0) { ok = false; break }
+            } else if op == IROp.Add && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                if v_is_s[inst.a] != 0 {
+                    if inst.b >= 0 && inst.b < vc && v_is_c[inst.b] != 0 {
+                        v_is_s[inst.dst] = 1; v_soff[inst.dst] = v_soff[inst.a] + v_cval[inst.b]; v_srcsl[inst.dst] = v_srcsl[inst.a]
+                    } else { ok = false; break }
+                } else if v_ctor[inst.a] != 0 || (inst.b >= 0 && inst.b < vc && (v_is_s[inst.b] != 0 || v_ctor[inst.b] != 0)) {
+                    ok = false; break
+                }
+            } else if op == IROp.Sub && inst.dst >= 0 && inst.dst < vc {
+                if (inst.a >= 0 && inst.a < vc && (v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0)) ||
+                   (inst.b >= 0 && inst.b < vc && (v_is_s[inst.b] != 0 || v_ctor[inst.b] != 0)) { ok = false; break }
+            } else if op == IROp.Load && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                if v_is_s[inst.a] != 0 {
+                    let fidx = co_find_field_at(si, v_soff[inst.a])
+                    if fidx < 0 || fidx >= 16 || (child_mask & (1u64 << (fidx as u64))) != 0 { ok = false; break }
+                }
+            } else if op == IROp.Store && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+                if v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0 || v_is_s[inst.b] != 0 || v_ctor[inst.b] != 0 {
+                    ok = false; break
+                }
+            } else if op == IROp.Memcpy || op == IROp.Memzero {
+                if (inst.a >= 0 && inst.a < vc && (v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0)) ||
+                   (inst.b >= 0 && inst.b < vc && (v_is_s[inst.b] != 0 || v_ctor[inst.b] != 0)) { ok = false; break }
+            } else if op == IROp.Arg {
+                if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+            } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                let cr = roles[inst.imm]
+                if cr == CO_ROLE_CTOR {
+                    if inst.dst >= 0 && inst.dst < vc { v_ctor[inst.dst] = 1; v_is_s[inst.dst] = 1; v_soff[inst.dst] = 0 }
+                } else if cr == CO_ROLE_DTOR {
+                    var ai: i64 = 0
+                    while ai < parg_c {
+                        let av = parg_v[ai]
+                        if av >= 0 && av < vc && (v_is_s[av] != 0 || v_ctor[av] != 0) {
+                            if v_soff[av] != 0 || v_lu[av] > k { ok = false; break }
+                            if v_ctor[av] != 0 && v_uses[av] == 1 {
+                                // Fresh unaliased CTOR return passed directly to DTOR
+                            } else if v_srcsl[av] >= 0 && s_is_p[v_srcsl[av]] != 0 {
+                                let osl = v_srcsl[av]
+                                if ma_uop_slot_live_after(start, b, k, osl, &out_lo[0], &out_hi[0]) { ok = false; break }
+                                var vv: i64 = 0
+                                while vv < vc {
+                                    if vv != av && v_srcsl[vv] == osl && v_def[vv] >= 0 &&
+                                       (v_def[vv] < k || v_dcnt[vv] > 1) && v_lu[vv] > k {
+                                        ok = false; break
+                                    }
+                                    vv += 1
+                                }
+                            } else { ok = false; break }
+                        }
+                        ai += 1
+                    }
+                } else if cr == CO_ROLE_READER {
+                    var ai: i64 = 0
+                    while ai < parg_c {
+                        let av = parg_v[ai]
+                        if av >= 0 && av < vc && (v_is_s[av] != 0 || v_ctor[av] != 0) && v_soff[av] != 0 {
+                            ok = false; break
+                        }
+                        ai += 1
+                    }
+                } else {
+                    if co_tid_mentions(g_funcs[inst.imm].ret_tid, s_tid, 0) { ok = false; break }
+                    var ai: i64 = 0
+                    while ai < parg_c {
+                        let av = parg_v[ai]
+                        if av >= 0 && av < vc && (v_is_s[av] != 0 || v_ctor[av] != 0) { ok = false; break }
+                        ai += 1
+                    }
+                }
+                parg_c = 0
+            } else if op == IROp.CallExtern || op == IROp.CallInd {
+                var ai: i64 = 0
+                while ai < parg_c {
+                    let av = parg_v[ai]
+                    if av >= 0 && av < vc && (v_is_s[av] != 0 || v_ctor[av] != 0) { ok = false; break }
+                    ai += 1
+                }
+                parg_c = 0
+            } else if op == IROp.Ret && inst.a >= 0 && inst.a < vc {
+                if v_is_s[inst.a] != 0 || v_ctor[inst.a] != 0 { ok = false; break }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    if ok && stamp != 0 {
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Load && inst.a >= 0 && inst.a < vc && v_is_s[inst.a] != 0 {
+                inst.proof = inst.proof | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
+            }
+            i += 1
+        }
+    }
+    return ok
+}
+

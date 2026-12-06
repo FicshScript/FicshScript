@@ -1,0 +1,626 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Dedicated RPO CFG linear typestate verifier for non-memory resources (FDs, sockets, threads) & locks.
+// Zero cost on functions without resource/lock calls (bypassed via has_res_or_lock == false).
+fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64, scnt: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let fn_fl = g_funcs[fi].alloc_flags
+    let is_lock_acq_fn = (fn_fl & (MF_LOCK_ACQ | MF_LOCK_TRY)) != 0
+    let is_lock_rel_fn = (fn_fl & MF_LOCK_REL) != 0
+
+    // 1. Pre-scan IR for resource acquisitions (up to MA_MAX_RES)
+    var res_cnt: i64 = 0
+    var res_kind: [32]u64
+    var res_fail: [32]i64
+    var res_line: [32]i64
+    var res_acq_ir: [32]i64
+    var res_rel_ir: [32]i64
+    var res_rel_cnt: [32]i64
+    var res_bad: [32]i64
+    var res_esc: [32]i64
+    var res_is_thr: [32]i64
+
+    var k: i64 = 0
+    while k < cnt {
+        g_ma_inst_aid[k] = -1
+        g_ma_free_inst_aid[k] = -1
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.Call || inst.op == IROp.CallExtern {
+            let fl = ma_call_flags(inst)
+            if (fl & (MF_RES_ACQUIRE | MF_THREAD_SPAWN)) != 0 && res_cnt < MA_MAX_RES {
+                let r = res_cnt
+                res_cnt += 1
+                g_ma_inst_aid[k] = r
+                res_kind[r]    = ma_call_res_kind(inst)
+                res_fail[r]    = ma_call_res_fail(inst)
+                res_line[r]    = inst.line
+                res_acq_ir[r]  = k
+                res_rel_ir[r]  = -1
+                res_rel_cnt[r] = 0
+                res_bad[r]     = 0
+                res_esc[r]     = 0
+                res_is_thr[r]  = ((fl & MF_THREAD_SPAWN) != 0) as i64
+                if res_is_thr[r] != 0 { res_fail[r] = 2 }
+            }
+        }
+        k += 1
+    }
+
+    // Lock object table (up to MA_MAX_LOCKS distinct lock keys per function)
+    var lck_cnt: i64 = 0
+    var lck_kind: [16]i64
+    var lck_id: [16]i64
+    var lck_off: [16]i64
+    var lck_line: [16]i64
+    var lck_bad: [16]i64
+    var lck_acq_ir: [16]i64
+    var lck_rel_ir: [16]i64
+
+    // Per-block dataflow tables (allocated only for functions with resources/locks!)
+    let in_res = mmap_alloc_buf(blk_cnt * MA_MAX_RES, sizeof(i64)) as *i64
+    let in_lck = mmap_alloc_buf(blk_cnt * MA_MAX_LOCKS, sizeof(i64)) as *i64
+    let in_srid = mmap_alloc_buf(blk_cnt * (scnt + 1), sizeof(i64)) as *i64
+    let cur_srid = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
+    let v_rid = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_key_k = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_key_id = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_key_off = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_ckn = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_cval = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_cmp_rid = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_cmp_ok_t = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64 // 1 if true branch means OPEN/HELD
+    let v_cmp_lck = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let v_cmp_lrd = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let s_key_k = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
+    let s_key_id = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
+    let s_key_off = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
+
+    var b: i64 = 0
+    while b < blk_cnt {
+        g_ma_reached[b] = 0
+        g_ma_dirty[b] = 0
+        var r0: i64 = 0
+        while r0 < MA_MAX_RES { in_res[b * MA_MAX_RES + r0] = MA_RES_NONE; r0 += 1 }
+        var l0: i64 = 0
+        while l0 < MA_MAX_LOCKS { in_lck[b * MA_MAX_LOCKS + l0] = MA_LK_UNHELD; l0 += 1 }
+        var s0: i64 = 0
+        while s0 < scnt { in_srid[b * (scnt + 1) + s0] = -1; s0 += 1 }
+        b += 1
+    }
+    g_ma_reached[0] = 1
+    g_ma_dirty[0] = 1
+    var r0: i64 = 0
+    while r0 < res_cnt { in_res[r0] = MA_RES_OTHER; r0 += 1 }
+
+    var cur_res: [32]i64
+    var alt_res: [32]i64
+    var cur_lck: [16]i64
+    var alt_lck: [16]i64
+
+    var s_init: i64 = 0
+    while s_init < scnt {
+        let sl = &g_all_slots[sstart + s_init]
+        if sl.is_param != 0 && type_is_ptr(sl.type_id) {
+            s_key_k[s_init] = MA_HF_PARAM; s_key_id[s_init] = sl.param_idx; s_key_off[s_init] = 0
+        } else {
+            s_key_k[s_init] = 0; s_key_id[s_init] = -1; s_key_off[s_init] = 0
+        }
+        s_init += 1
+    }
+
+    var phase: i64 = 0
+    while phase < 2 {
+        var max_it: i64 = blk_cnt * 4 + 16
+        if max_it > 64 { max_it = 64 }
+        if phase == 1 { max_it = 1 }
+        var it: i64 = 0
+        while it < max_it {
+            var any_chg: i64 = 0
+            var ri: i64 = 0
+            while ri < rpo_cnt {
+                b = g_ma_rpo[ri]
+                if g_ma_reached[b] == 0 { ri += 1; continue }
+                if phase == 0 {
+                    if g_ma_dirty[b] == 0 { ri += 1; continue }
+                    g_ma_dirty[b] = 0
+                }
+                var r: i64 = 0
+                while r < res_cnt { cur_res[r] = in_res[b * MA_MAX_RES + r]; r += 1 }
+                var l: i64 = 0
+                while l < lck_cnt { cur_lck[l] = in_lck[b * MA_MAX_LOCKS + l]; l += 1 }
+                var s: i64 = 0
+                while s < scnt {
+                    cur_srid[s] = in_srid[b * (scnt + 1) + s]
+                    s += 1
+                }
+                var v0: i64 = 0
+                while v0 < vc {
+                    v_rid[v0] = -1; v_key_k[v0] = 0; v_key_id[v0] = -1; v_key_off[v0] = 0
+                    v_ckn[v0] = 0; v_cval[v0] = 0
+                    v_cmp_rid[v0] = -1; v_cmp_ok_t[v0] = 0
+                    v_cmp_lck[v0] = -1; v_cmp_lrd[v0] = 0
+                    v0 += 1
+                }
+
+                var acnt: i64 = 0
+                k = g_ma_blk_start[b]
+                let kend = g_ma_blk_end[b]
+                while k < kend {
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+                    if op == IROp.ConstI && inst.dst >= 0 {
+                        v_ckn[inst.dst] = 1; v_cval[inst.dst] = inst.imm
+                    } else if op == IROp.LeaLocal && inst.dst >= 0 {
+                        v_key_k[inst.dst] = MA_HF_LOCAL; v_key_id[inst.dst] = inst.imm; v_key_off[inst.dst] = 0
+                        if inst.imm >= 0 && inst.imm < scnt && cur_srid[inst.imm] >= 0 {
+                            v_rid[inst.dst] = cur_srid[inst.imm]
+                        }
+                    } else if op == IROp.LeaGlobal && inst.dst >= 0 {
+                        v_key_k[inst.dst] = MA_HF_GLOBAL; v_key_id[inst.dst] = inst.imm; v_key_off[inst.dst] = 0
+                    } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                        v_rid[inst.dst] = cur_srid[inst.imm]
+                        v_key_k[inst.dst] = s_key_k[inst.imm]
+                        v_key_id[inst.dst] = s_key_id[inst.imm]
+                        v_key_off[inst.dst] = s_key_off[inst.imm]
+                        // `let ok = thread_valid(t)` followed by `if !ok`: the local still carries the test
+                        if k > g_ma_blk_start[b] && g_ir[start + k - 1].op == IROp.SlotStore &&
+                           g_ir[start + k - 1].imm == inst.imm && g_ir[start + k - 1].a >= 0 {
+                            let pv = g_ir[start + k - 1].a
+                            v_cmp_rid[inst.dst] = v_cmp_rid[pv]
+                            v_cmp_ok_t[inst.dst] = v_cmp_ok_t[pv]
+                            v_cmp_lck[inst.dst] = v_cmp_lck[pv]
+                            v_cmp_lrd[inst.dst] = v_cmp_lrd[pv]
+                        }
+                    } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                        cur_srid[inst.imm] = v_rid[inst.a]
+                        s_key_k[inst.imm] = v_key_k[inst.a]
+                        s_key_id[inst.imm] = v_key_id[inst.a]
+                        s_key_off[inst.imm] = v_key_off[inst.a]
+                    } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
+                        v_rid[inst.dst] = v_rid[inst.a]
+                        v_key_k[inst.dst] = v_key_k[inst.a]
+                        v_key_id[inst.dst] = v_key_id[inst.a]
+                        v_key_off[inst.dst] = v_key_off[inst.a]
+                        v_cmp_rid[inst.dst] = v_cmp_rid[inst.a]
+                        v_cmp_ok_t[inst.dst] = v_cmp_ok_t[inst.a]
+                        v_cmp_lck[inst.dst] = v_cmp_lck[inst.a]
+                        v_cmp_lrd[inst.dst] = v_cmp_lrd[inst.a]
+                    } else if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                        if v_key_k[inst.a] != 0 && v_ckn[inst.b] != 0 {
+                            v_key_k[inst.dst] = v_key_k[inst.a]
+                            v_key_id[inst.dst] = v_key_id[inst.a]
+                            v_key_off[inst.dst] = v_key_off[inst.a] + v_cval[inst.b]
+                        }
+                    } else if op == IROp.Load && inst.dst >= 0 && inst.a >= 0 {
+                        if v_key_k[inst.a] != 0 && type_is_ptr(inst.tid) {
+                            // Loading `*Mutex` field from struct param (e.g. `c.lock`): treat field offset as lock key
+                            v_key_k[inst.dst] = v_key_k[inst.a]
+                            v_key_id[inst.dst] = v_key_id[inst.a]
+                            v_key_off[inst.dst] = v_key_off[inst.a] + inst.imm + 10000
+                        }
+                    } else if op == IROp.Store && inst.a >= 0 && inst.b >= 0 {
+                        let srid = v_rid[inst.b]
+                        if srid >= 0 && srid < res_cnt {
+                            if v_key_k[inst.a] == MA_HF_LOCAL && v_key_id[inst.a] >= 0 && v_key_id[inst.a] < scnt && v_key_off[inst.a] == 0 && inst.imm == 0 {
+                                cur_srid[v_key_id[inst.a]] = srid
+                            } else {
+                                // Stored into heap/global/param/array -> resource escaped to caller/container
+                                cur_res[srid] = MA_RES_OTHER
+                                res_esc[srid] = 1
+                            }
+                        }
+                    } else if op == IROp.Memcpy && inst.a >= 0 && inst.b >= 0 {
+                        var srid = v_rid[inst.b]
+                        if srid < 0 && v_key_k[inst.b] == MA_HF_LOCAL && v_key_id[inst.b] >= 0 && v_key_id[inst.b] < scnt {
+                            srid = cur_srid[v_key_id[inst.b]]
+                        }
+                        if srid >= 0 && srid < res_cnt {
+                            if v_key_k[inst.a] == MA_HF_LOCAL && v_key_id[inst.a] >= 0 && v_key_id[inst.a] < scnt && v_key_off[inst.a] == 0 {
+                                cur_srid[v_key_id[inst.a]] = srid
+                            } else {
+                                cur_res[srid] = MA_RES_OTHER
+                                res_esc[srid] = 1
+                            }
+                        }
+                    } else if op == IROp.LNot && inst.dst >= 0 && inst.a >= 0 {
+                        if v_cmp_rid[inst.a] >= 0 {
+                            v_cmp_rid[inst.dst] = v_cmp_rid[inst.a]
+                            v_cmp_ok_t[inst.dst] = 1 - v_cmp_ok_t[inst.a]
+                        }
+                        if v_cmp_lck[inst.a] >= 0 {
+                            v_cmp_lck[inst.dst] = v_cmp_lck[inst.a]
+                            v_cmp_lrd[inst.dst] = v_cmp_lrd[inst.a]
+                            v_cmp_ok_t[inst.dst] = 1 - v_cmp_ok_t[inst.a]
+                        }
+                    } else if (op == IROp.SLt || op == IROp.SGe || op == IROp.Eq || op == IROp.Ne) &&
+                              inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                        let ar = v_rid[inst.a]
+                        if ar >= 0 && ar < res_cnt && v_ckn[inst.b] != 0 && v_cval[inst.b] == 0 {
+                            if res_fail[ar] == 1 && op == IROp.SLt { v_cmp_rid[inst.dst] = ar; v_cmp_ok_t[inst.dst] = 0 }
+                            else if res_fail[ar] == 1 && op == IROp.SGe { v_cmp_rid[inst.dst] = ar; v_cmp_ok_t[inst.dst] = 1 }
+                            else if res_fail[ar] == 0 && op == IROp.Eq  { v_cmp_rid[inst.dst] = ar; v_cmp_ok_t[inst.dst] = 0 }
+                            else if res_fail[ar] == 0 && op == IROp.Ne  { v_cmp_rid[inst.dst] = ar; v_cmp_ok_t[inst.dst] = 1 }
+                        }
+                    } else if op == IROp.Arg {
+                        pass_arg_reserve(acnt + 1)
+                        g_pass_arg_a[acnt] = inst.a
+                        g_pass_arg_b[acnt] = inst.tid
+                        acnt += 1
+                    } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                        let fl = ma_call_flags(inst)
+                        let rkind = ma_call_res_kind(inst)
+                        let rarg  = ma_call_res_arg(inst)
+                        var handled_arg: i64 = -1
+                        if (fl & (MF_RES_RELEASE | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 && rarg >= 0 && rarg < acnt {
+                            handled_arg = rarg
+                            let av = g_pass_arg_a[rarg]
+                            var rid: i64 = -1
+                            if av >= 0 {
+                                rid = v_rid[av]
+                                if rid < 0 && v_key_k[av] == MA_HF_LOCAL && v_key_id[av] >= 0 && v_key_id[av] < scnt {
+                                    rid = cur_srid[v_key_id[av]]
+                                }
+                            }
+                            if rid >= 0 && rid < res_cnt {
+                                if rkind != 0 && res_kind[rid] != 0 && res_kind[rid] != rkind {
+                                    if phase == 1 {
+                                        audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "releasing resource with mismatched handle kind", res_line[rid])
+                                    }
+                                    res_bad[rid] = 1
+                                } else {
+                                    let rst = cur_res[rid]
+                                    if phase == 1 {
+                                        if rst == MA_RES_CLOSED {
+                                            audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "definite double-release of resource handle", res_line[rid])
+                                            res_bad[rid] = 1
+                                        } else if (rst & MA_RES_CLOSED) != 0 {
+                                            audit_diag(fi, MA_CAT_RESOURCE, false, inst.line, "potential double-release of resource handle on some path", res_line[rid])
+                                            res_bad[rid] = 1
+                                        }
+                                        if res_rel_ir[rid] < 0 { res_rel_ir[rid] = k; res_rel_cnt[rid] = 1 }
+                                        else if res_rel_ir[rid] != k { res_rel_cnt[rid] += 1 }
+                                        g_ma_free_inst_aid[k] = 1000 + rid
+                                    }
+                                    cur_res[rid] = MA_RES_CLOSED
+                                }
+                            }
+                        } else if (fl & MF_RES_USE) != 0 && rarg >= 0 && rarg < acnt {
+                            handled_arg = rarg
+                            let av = g_pass_arg_a[rarg]
+                            if av >= 0 {
+                                let rid = v_rid[av]
+                                if rid >= 0 && rid < res_cnt {
+                                    if phase == 1 { g_ma_free_inst_aid[k] = 1000 + rid }
+                                    if rkind != 0 && res_kind[rid] != 0 && res_kind[rid] != rkind {
+                                        if phase == 1 {
+                                            audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "using resource with mismatched handle kind", res_line[rid])
+                                        }
+                                        res_bad[rid] = 1
+                                    } else if cur_res[rid] == MA_RES_CLOSED {
+                                        if phase == 1 {
+                                            audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "use-after-close of released resource handle", res_line[rid])
+                                        }
+                                        res_bad[rid] = 1
+                                    }
+                                }
+                            }
+                        } else if (fl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && rarg >= 0 && rarg < acnt {
+                            handled_arg = rarg
+                            let av = g_pass_arg_a[rarg]
+                            if av >= 0 && v_key_k[av] != 0 {
+                                let kk = v_key_k[av]; let kid = v_key_id[av]; let koff = v_key_off[av]
+                                var li: i64 = -1
+                                var l2: i64 = 0
+                                while l2 < lck_cnt {
+                                    if lck_kind[l2] == kk && lck_id[l2] == kid && lck_off[l2] == koff { li = l2; break }
+                                    l2 += 1
+                                }
+                                if li < 0 && lck_cnt < MA_MAX_LOCKS {
+                                    li = lck_cnt; lck_cnt += 1
+                                    lck_kind[li] = kk; lck_id[li] = kid; lck_off[li] = koff
+                                    lck_line[li] = inst.line; lck_bad[li] = 0
+                                    lck_acq_ir[li] = -1; lck_rel_ir[li] = -1
+                                    cur_lck[li] = MA_LK_UNHELD
+                                }
+                                if li >= 0 {
+                                    let is_rd = (fl & MF_RWLOCK_RD) != 0
+                                    let is_wr = (fl & MF_RWLOCK_WR) != 0
+                                    let lst = cur_lck[li]
+                                    if (fl & MF_LOCK_ACQ) != 0 {
+                                        if lst == MA_LK_WR || lst == MA_LK_RD {
+                                            if phase == 1 {
+                                                audit_diag(fi, MA_CAT_LOCK, true, inst.line, "re-acquiring already held lock (self-deadlock)", lck_line[li])
+                                            }
+                                            lck_bad[li] = 1
+                                        }
+                                        if is_rd { cur_lck[li] = MA_LK_RD } else { cur_lck[li] = MA_LK_WR }
+                                        lck_line[li] = inst.line
+                                        if phase == 1 { lck_acq_ir[li] = k; g_ma_free_inst_aid[k] = li }
+                                    } else if (fl & MF_LOCK_TRY) != 0 {
+                                        if lst == MA_LK_WR || lst == MA_LK_RD {
+                                            if phase == 1 {
+                                                audit_diag(fi, MA_CAT_LOCK, true, inst.line, "try-locking already held lock", lck_line[li])
+                                            }
+                                            lck_bad[li] = 1
+                                        }
+                                        if inst.dst >= 0 {
+                                            v_cmp_lck[inst.dst] = li
+                                            v_cmp_lrd[inst.dst] = is_rd as i64
+                                            v_cmp_ok_t[inst.dst] = 1
+                                        }
+                                        if is_rd { cur_lck[li] = MA_LK_UNHELD | MA_LK_RD }
+                                        else     { cur_lck[li] = MA_LK_UNHELD | MA_LK_WR }
+                                        lck_line[li] = inst.line
+                                        if phase == 1 { lck_acq_ir[li] = k; g_ma_free_inst_aid[k] = li }
+                                    } else {
+                                        // MF_LOCK_REL
+                                        if !is_lock_rel_fn {
+                                            if lst == MA_LK_UNHELD {
+                                                if phase == 1 {
+                                                    // A lock this function did not create may be held by its caller: name the label for that
+                                                    if lck_kind[li] == MA_HF_LOCAL {
+                                                        audit_diag(fi, MA_CAT_LOCK, true, inst.line, "releasing unheld lock", 0)
+                                                    } else {
+                                                        audit_diag(fi, MA_CAT_LOCK, true, inst.line, "releasing unheld lock; if this function unlocks for its caller, mark the lock parameter @release(\"mutex\")", 0)
+                                                    }
+                                                }
+                                                lck_bad[li] = 1
+                                            } else if is_rd && lst == MA_LK_WR {
+                                                if phase == 1 {
+                                                    audit_diag(fi, MA_CAT_LOCK, true, inst.line, "releasing write-locked rwlock with rdunlock", lck_line[li])
+                                                }
+                                                lck_bad[li] = 1
+                                            } else if is_wr && lst == MA_LK_RD {
+                                                if phase == 1 {
+                                                    audit_diag(fi, MA_CAT_LOCK, true, inst.line, "releasing read-locked rwlock with wrunlock", lck_line[li])
+                                                }
+                                                lck_bad[li] = 1
+                                            }
+                                        }
+                                        cur_lck[li] = MA_LK_UNHELD
+                                        if phase == 1 { lck_rel_ir[li] = k; g_ma_free_inst_aid[k] = li }
+                                    }
+                                }
+                            }
+                        } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                  str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "thread_valid") &&
+                                  acnt >= 1 && inst.dst >= 0 {
+                            handled_arg = 0
+                            let av = g_pass_arg_a[0]
+                            var rid: i64 = -1
+                            if av >= 0 {
+                                rid = v_rid[av]
+                                if rid < 0 && v_key_k[av] == MA_HF_LOCAL && v_key_id[av] >= 0 && v_key_id[av] < scnt {
+                                    rid = cur_srid[v_key_id[av]]
+                                }
+                            }
+                            if rid >= 0 && rid < res_cnt {
+                                v_cmp_rid[inst.dst] = rid
+                                v_cmp_ok_t[inst.dst] = 1
+                            }
+                        }
+                        // Unannotated calls receiving a resource escape it conservatively
+                        var ai: i64 = 0
+                        while ai < acnt {
+                            if ai != handled_arg {
+                                let av = g_pass_arg_a[ai]
+                                if av >= 0 {
+                                    var erid = v_rid[av]
+                                    if erid < 0 && v_key_k[av] == MA_HF_LOCAL && v_key_id[av] >= 0 && v_key_id[av] < scnt {
+                                        erid = cur_srid[v_key_id[av]]
+                                    }
+                                    if erid >= 0 && erid < res_cnt {
+                                        cur_res[erid] = MA_RES_OTHER
+                                        res_esc[erid] = 1
+                                    }
+                                }
+                            }
+                            ai += 1
+                        }
+                        acnt = 0
+                        // Bind newly acquired resource
+                        let nrid = g_ma_inst_aid[k]
+                        if nrid >= 0 && nrid < res_cnt {
+                            if res_fail[nrid] == 1 || res_fail[nrid] == 0 || res_fail[nrid] == 2 {
+                                cur_res[nrid] = MA_RES_OPEN | MA_RES_FAILED
+                            } else {
+                                cur_res[nrid] = MA_RES_OPEN
+                            }
+                            if inst.dst >= 0 { v_rid[inst.dst] = nrid }
+                            if inst.sret >= 0 {
+                                if v_key_k[inst.sret] == MA_HF_LOCAL && v_key_id[inst.sret] >= 0 && v_key_id[inst.sret] < scnt && v_key_off[inst.sret] == 0 {
+                                    cur_srid[v_key_id[inst.sret]] = nrid
+                                    v_rid[inst.sret] = nrid
+                                } else {
+                                    // Returned aggregate written directly into array element / heap / struct field -> escaped
+                                    cur_res[nrid] = MA_RES_OTHER
+                                    res_esc[nrid] = 1
+                                }
+                            }
+                        }
+                    } else if op == IROp.Ret {
+                        // Returned resource transfers ownership to caller
+                        if inst.a >= 0 {
+                            var rrid = v_rid[inst.a]
+                            if rrid < 0 && v_key_k[inst.a] == MA_HF_LOCAL && v_key_id[inst.a] >= 0 && v_key_id[inst.a] < scnt {
+                                rrid = cur_srid[v_key_id[inst.a]]
+                            }
+                            if rrid >= 0 && rrid < res_cnt {
+                                cur_res[rrid] = MA_RES_OTHER
+                                res_esc[rrid] = 1
+                            }
+                        }
+                        if phase == 1 {
+                            var r2: i64 = 0
+                            while r2 < res_cnt {
+                                let rst = cur_res[r2]
+                                if rst == MA_RES_OPEN || rst == (MA_RES_OPEN | MA_RES_FAILED) {
+                                    if res_is_thr[r2] != 0 {
+                                        audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "thread handle leaked without thread_join or thread_detach", res_line[r2])
+                                    } else {
+                                        audit_diag(fi, MA_CAT_RESOURCE, true, inst.line, "definite resource leak (unclosed handle before return)", res_line[r2])
+                                    }
+                                    res_bad[r2] = 1
+                                } else if (rst & MA_RES_OPEN) != 0 && (rst & MA_RES_OTHER) == 0 {
+                                    audit_diag(fi, MA_CAT_RESOURCE, false, inst.line, "potential resource leak on some control-flow path", res_line[r2])
+                                    res_bad[r2] = 1
+                                }
+                                r2 += 1
+                            }
+                            if !is_lock_acq_fn {
+                                var l2: i64 = 0
+                                while l2 < lck_cnt {
+                                    let lst = cur_lck[l2]
+                                    if lst == MA_LK_WR || lst == MA_LK_RD {
+                                        if lck_kind[l2] == MA_HF_LOCAL {
+                                            audit_diag(fi, MA_CAT_LOCK, true, inst.line, "returning while holding lock (lock leak / deadlock)", lck_line[l2])
+                                        } else {
+                                            audit_diag(fi, MA_CAT_LOCK, true, inst.line, "returning while holding lock (lock leak / deadlock); if this function locks for its caller, mark the lock parameter @acquire(\"mutex\")", lck_line[l2])
+                                        }
+                                        lck_bad[l2] = 1
+                                    } else if (lst & (MA_LK_WR | MA_LK_RD)) != 0 {
+                                        if lck_kind[l2] == MA_HF_LOCAL {
+                                            audit_diag(fi, MA_CAT_LOCK, false, inst.line, "potentially returning while holding lock on some path", lck_line[l2])
+                                        } else {
+                                            audit_diag(fi, MA_CAT_LOCK, false, inst.line, "potentially returning while holding lock on some path; if this function locks for its caller, mark the lock parameter @acquire(\"mutex\")", lck_line[l2])
+                                        }
+                                        lck_bad[l2] = 1
+                                    }
+                                    l2 += 1
+                                }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+
+                // Propagate resource & lock state along outgoing CFG edges (with constant-branch, fail-check & try_lock refinement!)
+                if phase == 0 && kend > g_ma_blk_start[b] {
+                    let last = &g_ir[start + kend - 1]
+                    var skip_e0: bool = false
+                    var skip_e1: bool = false
+                    if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 && v_ckn[last.a] != 0 {
+                        let cv = v_cval[last.a]
+                        let taken = (last.op == IROp.BrZ && cv == 0) || (last.op == IROp.BrNZ && cv != 0)
+                        if taken { skip_e1 = true } else { skip_e0 = true }
+                    }
+                    var e_i: i64 = 0
+                    while e_i < 2 {
+                        if (e_i == 0 && skip_e0) || (e_i == 1 && skip_e1) { e_i += 1; continue }
+                        var dst = g_ma_succ0[b]
+                        if e_i == 1 { dst = g_ma_succ1[b] }
+                        if dst >= 0 && dst < blk_cnt {
+                            var r2: i64 = 0
+                            while r2 < res_cnt { alt_res[r2] = cur_res[r2]; r2 += 1 }
+                            var l2: i64 = 0
+                            while l2 < lck_cnt { alt_lck[l2] = cur_lck[l2]; l2 += 1 }
+                            if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 {
+                                // Taken edge (e_i==0): BrNZ means cond true, BrZ means cond false
+                                let cond_true = ((e_i == 0 && last.op == IROp.BrNZ) || (e_i == 1 && last.op == IROp.BrZ))
+                                let cr = v_cmp_rid[last.a]
+                                if cr >= 0 && cr < res_cnt {
+                                    let is_open_path = (cond_true && v_cmp_ok_t[last.a] != 0) || (!cond_true && v_cmp_ok_t[last.a] == 0)
+                                    if is_open_path { alt_res[cr] = MA_RES_OPEN }
+                                    else            { alt_res[cr] = MA_RES_FAILED }
+                                }
+                                let cl = v_cmp_lck[last.a]
+                                if cl >= 0 && cl < lck_cnt {
+                                    let is_held_path = (cond_true && v_cmp_ok_t[last.a] != 0) || (!cond_true && v_cmp_ok_t[last.a] == 0)
+                                    if is_held_path {
+                                        if v_cmp_lrd[last.a] != 0 { alt_lck[cl] = MA_LK_RD } else { alt_lck[cl] = MA_LK_WR }
+                                    } else {
+                                        alt_lck[cl] = MA_LK_UNHELD
+                                    }
+                                }
+                            }
+                            let first = (g_ma_reached[dst] == 0)
+                            g_ma_reached[dst] = 1
+                            var chg: i64 = 0
+                            if first { chg = 1 }
+                            r2 = 0
+                            while r2 < res_cnt {
+                                let idx = dst * MA_MAX_RES + r2
+                                var nv = alt_res[r2]
+                                if !first { nv = in_res[idx] | nv }
+                                if nv != in_res[idx] { in_res[idx] = nv; chg = 1 }
+                                r2 += 1
+                            }
+                            l2 = 0
+                            while l2 < lck_cnt {
+                                let idx = dst * MA_MAX_LOCKS + l2
+                                var nv = alt_lck[l2]
+                                if !first { nv = in_lck[idx] | nv }
+                                if nv != in_lck[idx] { in_lck[idx] = nv; chg = 1 }
+                                l2 += 1
+                            }
+                            var s2: i64 = 0
+                            while s2 < scnt {
+                                let idx = dst * (scnt + 1) + s2
+                                var nv = cur_srid[s2]
+                                if !first && in_srid[idx] >= 0 && in_srid[idx] != nv { nv = in_srid[idx] }
+                                if nv != in_srid[idx] { in_srid[idx] = nv; chg = 1 }
+                                s2 += 1
+                            }
+                            if chg != 0 { g_ma_dirty[dst] = 1; any_chg = 1 }
+                        }
+                        e_i += 1
+                    }
+                }
+                ri += 1
+            }
+            if any_chg == 0 { break }
+            it += 1
+        }
+        phase += 1
+    }
+
+    // Stamp PRF_RES_BALANCED uniformly across ALL sites of cleanly balanced, non-escaping resources & locks
+    var r3: i64 = 0
+    while r3 < res_cnt {
+        if res_bad[r3] == 0 && res_esc[r3] == 0 && res_acq_ir[r3] >= 0 && res_rel_ir[r3] >= 0 {
+            g_ir[start + res_acq_ir[r3]].proof = g_ir[start + res_acq_ir[r3]].proof | PRF_RES_BALANCED
+        }
+        r3 += 1
+    }
+    var ks: i64 = 0
+    while ks < cnt {
+        let tag = g_ma_free_inst_aid[ks]
+        if tag >= 1000 {
+            let rid = tag - 1000
+            if rid >= 0 && rid < res_cnt && res_bad[rid] == 0 && res_esc[rid] == 0 && res_acq_ir[rid] >= 0 && res_rel_ir[rid] >= 0 {
+                g_ir[start + ks].proof = g_ir[start + ks].proof | PRF_RES_BALANCED
+            }
+        } else if tag >= 0 && tag < lck_cnt {
+            if lck_bad[tag] == 0 && lck_acq_ir[tag] >= 0 && lck_rel_ir[tag] >= 0 {
+                g_ir[start + ks].proof = g_ir[start + ks].proof | PRF_RES_BALANCED
+            }
+        }
+        ks += 1
+    }
+
+    sys_munmap(in_res as *u8, blk_cnt * MA_MAX_RES * sizeof(i64))
+    sys_munmap(in_lck as *u8, blk_cnt * MA_MAX_LOCKS * sizeof(i64))
+    sys_munmap(in_srid as *u8, blk_cnt * (scnt + 1) * sizeof(i64))
+    sys_munmap(cur_srid as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(v_rid as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_key_k as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_key_id as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_key_off as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_ckn as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_cval as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_cmp_rid as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_cmp_ok_t as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_cmp_lck as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_cmp_lrd as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(s_key_k as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(s_key_id as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(s_key_off as *u8, (scnt + 1) * sizeof(i64))
+}
+

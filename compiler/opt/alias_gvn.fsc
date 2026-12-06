@@ -1,0 +1,562 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- W2.2 Sound Base-Object + Escape + @noalias Alias Analysis ---
+fn opt_alias_ensure_cap(vc: i64) {
+    if vc + 16 <= g_aa_vcap { return }
+    var nc = g_aa_vcap
+    if nc < 1024 { nc = 1024 }
+    while nc < vc + 16 { nc = nc * 2 }
+    if g_aa_kind != null {
+        var nc2 = g_aa_vcap
+        g_aa_kind    = mmap_grow_buf(g_aa_kind as *u8, g_aa_vcap, sizeof(i64), nc, &nc2) as *i64
+        g_aa_id      = mmap_grow_buf(g_aa_id as *u8, g_aa_vcap, sizeof(i64), nc, &nc2) as *i64
+        g_aa_off_kn  = mmap_grow_buf(g_aa_off_kn as *u8, g_aa_vcap, sizeof(i64), nc, &nc2) as *i64
+        g_aa_off     = mmap_grow_buf(g_aa_off as *u8, g_aa_vcap, sizeof(i64), nc, &nc2) as *i64
+        g_aa_vdef_bb = mmap_grow_buf(g_aa_vdef_bb as *u8, g_aa_vcap, sizeof(i64), nc, &g_aa_vcap) as *i64
+    } else {
+        g_aa_kind    = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_aa_id      = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_aa_off_kn  = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_aa_off     = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_aa_vdef_bb = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_aa_vcap    = nc
+    }
+}
+
+fn opt_alias_analyze(fi: i64) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    opt_alias_ensure_cap(vc)
+    opt_fill_i64(g_aa_kind, vc, AA_UNKNOWN)
+    opt_fill_i64(g_aa_vdef_bb, vc, -1)
+
+    var lim_sc = scnt
+    if lim_sc > 512 { lim_sc = 512 }
+    var si: i64 = 0
+    while si < lim_sc {
+        g_aa_slot_esc[si] = 0u8
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param != 0 && sl.home_vreg >= 0 && sl.home_vreg < vc && type_is_ptr(sl.type_id) {
+            if (g_types[sl.type_id].flags & 2) != 0 {
+                g_aa_kind[sl.home_vreg]   = AA_NOALIAS
+                g_aa_id[sl.home_vreg]     = sl.param_idx
+                g_aa_off_kn[sl.home_vreg] = 1
+                g_aa_off[sl.home_vreg]    = 0
+            }
+        }
+        si += 1
+    }
+
+    // 1-pass: record defining BB, seed base objects, and mark escaping local slots
+    var has_aa_seed: bool = false
+    var b: i64 = 0
+    while b < g_cfg_bb_cnt {
+        var k = g_cfg_bb_start[b]
+        let ke = g_cfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop {
+                let d = inst.dst
+                if d >= 0 && d < vc && inst_has_vreg_dst(op) {
+                    g_aa_vdef_bb[d] = b
+                    if g_opt_def_cnt[d] == 1 {
+                        if op == IROp.LeaLocal && inst.imm >= 0 {
+                            g_aa_kind[d] = AA_LOCAL; g_aa_id[d] = inst.imm; g_aa_off_kn[d] = 1; g_aa_off[d] = 0; has_aa_seed = true
+                        } else if op == IROp.LeaGlobal {
+                            g_aa_kind[d] = AA_GLOBAL; g_aa_id[d] = inst.imm; g_aa_off_kn[d] = 1; g_aa_off[d] = 0; has_aa_seed = true
+                        } else if op == IROp.LeaRodata {
+                            g_aa_kind[d] = AA_RODATA; g_aa_id[d] = inst.imm; g_aa_off_kn[d] = 1; g_aa_off[d] = 0; has_aa_seed = true
+                        } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                  (g_funcs[inst.imm].alloc_role == AllocRole.Alloc || (g_funcs[inst.imm].alloc_flags & MF_REGION_ALLOC) != 0) {
+                            g_aa_kind[d] = AA_ALLOC; g_aa_id[d] = k; g_aa_off_kn[d] = 1; g_aa_off[d] = 0; has_aa_seed = true
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    if !has_aa_seed { return }
+    // Propagate through Mov / ptr-ptr Cast / Add / Sub + detect local escapes in 1 combined pass
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        let d = inst.dst
+        if d >= 0 && d < vc && g_opt_def_cnt[d] == 1 && g_aa_kind[d] == AA_UNKNOWN {
+            if (op == IROp.Mov || (op == IROp.Cast && type_is_ptr(inst.tid))) && inst.a >= 0 && inst.a < vc && g_aa_kind[inst.a] != AA_UNKNOWN {
+                g_aa_kind[d]   = g_aa_kind[inst.a]
+                g_aa_id[d]     = g_aa_id[inst.a]
+                g_aa_off_kn[d] = g_aa_off_kn[inst.a]
+                g_aa_off[d]    = g_aa_off[inst.a]
+            } else if (op == IROp.Add || op == IROp.Sub) && inst.a >= 0 && inst.a < vc && g_aa_kind[inst.a] != AA_UNKNOWN {
+                g_aa_kind[d] = g_aa_kind[inst.a]
+                g_aa_id[d]   = g_aa_id[inst.a]
+                if g_aa_off_kn[inst.a] != 0 && inst.b >= 0 && inst.b < vc && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+                    g_aa_off_kn[d] = 1
+                    if op == IROp.Add { g_aa_off[d] = g_aa_off[inst.a] + g_opt_cval[inst.b] }
+                    else              { g_aa_off[d] = g_aa_off[inst.a] - g_opt_cval[inst.b] }
+                } else {
+                    g_aa_off_kn[d] = 0
+                }
+            } else if op == IROp.Add && inst.b >= 0 && inst.b < vc && g_aa_kind[inst.b] != AA_UNKNOWN {
+                g_aa_kind[d] = g_aa_kind[inst.b]
+                g_aa_id[d]   = g_aa_id[inst.b]
+                if g_aa_off_kn[inst.b] != 0 && inst.a >= 0 && inst.a < vc && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {
+                    g_aa_off_kn[d] = 1
+                    g_aa_off[d]    = g_aa_off[inst.b] + g_opt_cval[inst.a]
+                } else {
+                    g_aa_off_kn[d] = 0
+                }
+            }
+        }
+        if op == IROp.Store && inst.b >= 0 && inst.b < vc && g_aa_kind[inst.b] == AA_LOCAL && g_aa_id[inst.b] < lim_sc {
+            g_aa_slot_esc[g_aa_id[inst.b]] = 1u8
+        } else if op == IROp.StoreIdx && inst.sret >= 0 && inst.sret < vc && g_aa_kind[inst.sret] == AA_LOCAL && g_aa_id[inst.sret] < lim_sc {
+            g_aa_slot_esc[g_aa_id[inst.sret]] = 1u8
+        } else if (op == IROp.Arg || op == IROp.Ret || op == IROp.Select || (op == IROp.Cast && !type_is_ptr(inst.tid))) {
+            if inst.a >= 0 && inst.a < vc && g_aa_kind[inst.a] == AA_LOCAL && g_aa_id[inst.a] < lim_sc { g_aa_slot_esc[g_aa_id[inst.a]] = 1u8 }
+            if inst.b >= 0 && inst.b < vc && g_aa_kind[inst.b] == AA_LOCAL && g_aa_id[inst.b] < lim_sc { g_aa_slot_esc[g_aa_id[inst.b]] = 1u8 }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && g_aa_kind[inst.aux] == AA_LOCAL && g_aa_id[inst.aux] < lim_sc { g_aa_slot_esc[g_aa_id[inst.aux]] = 1u8 }
+        } else if (op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd) && inst.sret >= 0 && inst.sret < vc && g_aa_kind[inst.sret] == AA_LOCAL && g_aa_id[inst.sret] < lim_sc {
+            g_aa_slot_esc[g_aa_id[inst.sret]] = 1u8
+        }
+        k += 1
+    }
+}
+
+// Sound base-object + exact-offset alias query (ZERO type-based aliasing).
+// sz1/sz2 < 0 indicates an unknown dynamic offset within that base object.
+fn opt_alias_may(p1: i64, disp1: i64, sz1: i64, p2: i64, disp2: i64, sz2: i64) -> bool {
+    if p1 < 0 || p2 < 0 { return true }
+    // Same base vreg with known static offsets & sizes -> exact byte-interval disjointness!
+    if p1 == p2 && sz1 > 0 && sz2 > 0 {
+        return !(disp1 + sz1 <= disp2 || disp2 + sz2 <= disp1)
+    }
+    let k1 = g_aa_kind[p1]
+    let k2 = g_aa_kind[p2]
+    let id1 = g_aa_id[p1]
+    let id2 = g_aa_id[p2]
+    if k1 == AA_RODATA || k2 == AA_RODATA { return false } // rodata is immutable
+    if k1 != AA_UNKNOWN && k2 != AA_UNKNOWN {
+        if k1 != k2 {
+            // Distinct memory domains (local vs global vs fresh alloc vs @noalias param) never alias
+            // Note: @noalias param may alias global if caller passed &global, so only disjoint from local/alloc/other @noalias
+            if (k1 == AA_NOALIAS && k2 == AA_GLOBAL) || (k2 == AA_NOALIAS && k1 == AA_GLOBAL) { return true }
+            return false
+        }
+        if id1 != id2 { return false }
+        // Same base object: check exact byte-interval disjointness if both offsets known
+        if sz1 > 0 && sz2 > 0 && g_aa_off_kn[p1] != 0 && g_aa_off_kn[p2] != 0 {
+            let o1 = g_aa_off[p1] + disp1
+            let o2 = g_aa_off[p2] + disp2
+            return !(o1 + sz1 <= o2 || o2 + sz2 <= o1)
+        }
+        return true
+    }
+    // One known non-escaping local vs unknown pointer -> strictly no-alias
+    if k1 == AA_LOCAL && id1 >= 0 && id1 < 512 && g_aa_slot_esc[id1] == 0u8 { return false }
+    if k2 == AA_LOCAL && id2 >= 0 && id2 < 512 && g_aa_slot_esc[id2] == 0u8 { return false }
+    return true
+}
+
+// --- W2.2 DomTree-Scoped Expression, Check & Alias-Aware Load GVN ---
+fn opt_gvn_is_comm(op: i64) -> bool {
+    return op == IROp.Add || op == IROp.Mul || op == IROp.And || op == IROp.Or ||
+           op == IROp.Xor || op == IROp.Eq || op == IROp.Ne ||
+           op == IROp.FAdd || op == IROp.FMul || op == IROp.FEq || op == IROp.FNe
+}
+
+fn opt_gvn_is_vn_op(op: i64) -> bool {
+    if op == IROp.Cast { return true }
+    if op >= IROp.Add && op <= IROp.UGe &&
+       op != IROp.SDiv && op != IROp.UDiv && op != IROp.SRem && op != IROp.URem {
+        return true
+    }
+    if op >= IROp.FAdd && op <= IROp.FMax { return true }
+    return false
+}
+
+fn opt_gvn_vreg_dom_ok(v: i64, cur_bb: i64, vc: i64) -> bool {
+    if v < 0 { return true }
+    if v >= vc || g_opt_def_cnt[v] != 1 { return false }
+    let dbb = g_aa_vdef_bb[v]
+    if dbb < 0 { return true } // unmodified entry parameter
+    return opt_dom_dominates(dbb, cur_bb)
+}
+
+@inline(never)
+fn opt_dom_gvn_fn(fi: i64) -> i64 {
+    if g_opt_level < 2 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
+    if cnt <= 20 || lc <= 0 || vc <= 0 || cnt > 2048 { return 0 }
+    if opt_cfg_build(fi, false) == 0 || g_cfg_rpo_cnt <= 1 { return 0 }
+
+    count_defs_and_uses(fi)
+    opt_alias_analyze(fi)
+
+    // Precompute per-block may_free and may_write flags + pred counts for sound merge/loop barriers
+    let is_mt_tsan = (g_mem_mode >= 4 && g_ma_prog_mt != 0)
+    let is_mt = (g_ma_prog_mt != 0)
+    var fn_mfree: bool = false
+    var fn_mwrite: bool = false
+    var b: i64 = 0
+    while b < g_cfg_bb_cnt {
+        g_gvn_lp_mfree[b] = 0u8
+        g_gvn_lp_mwrite[b] = 0u8
+        b += 1
+    }
+    var ri: i64 = 0
+    while ri < g_cfg_rpo_cnt {
+        let u = g_cfg_rpo[ri]
+        var k = g_cfg_bb_start[u]
+        let ke = g_cfg_bb_end[u]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero {
+                g_gvn_lp_mwrite[u] = 1u8; fn_mwrite = true
+            } else if op == IROp.Call {
+                if inst.imm != g_rt_fn_try_range && inst.imm != g_rt_fn_fetch_bounds {
+                    g_gvn_lp_mwrite[u] = 1u8; fn_mwrite = true
+                    if ma_call_may_free(inst) || is_mt { g_gvn_lp_mfree[u] = 1u8; fn_mfree = true }
+                }
+            } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                      (op == IROp.Asm && !opt_is_pure_reg_asm(inst)) || op == IROp.StackObjPop ||
+                      (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
+                g_gvn_lp_mwrite[u] = 1u8; fn_mwrite = true
+                if op != IROp.AtomicLoad || is_mt { g_gvn_lp_mfree[u] = 1u8; fn_mfree = true }
+            }
+            k += 1
+        }
+        ri += 1
+    }
+
+    g_gvn_epoch += 1
+    let gvn_ep = g_gvn_epoch
+    var v0: i64 = 0
+    while v0 < g_cfg_bb_cnt { g_cfg_dfs_vis[v0] = 0u8; v0 += 1 }
+    g_gvn_e_cnt = 0
+    g_gvn_c_cnt = 0
+    g_gvn_l_cnt = 0
+    let want_uninit = (g_san_flags & SAN_UNINIT) != 0
+    let allow_ld_gvn = !is_mt_tsan
+
+    var changed: i64 = 0
+    var moved_cnt: i64 = 0
+    var cur_cep: i64 = 0
+    var cur_mep: i64 = 0
+    var next_cep: i64 = 1
+    var next_mep: i64 = 1
+
+    // Iterative pre-order DFS over Cooper-Harvey-Kennedy Dominator Tree
+    var sp: i64 = 0
+    g_gvn_dfs_bb[0] = 0
+    g_gvn_dfs_st[0] = 0
+    sp = 1
+    while sp > 0 {
+        sp -= 1
+        let cur_b = g_gvn_dfs_bb[sp]
+        let st    = g_gvn_dfs_st[sp]
+        if st == 1 {
+            // Pop scoped Expr, Check, and Load entries pushed in cur_b
+            let old_ec = g_gvn_dfs_ecnt[sp]
+            while g_gvn_e_cnt > old_ec {
+                g_gvn_e_cnt -= 1
+                let h = g_gvn_e_hash[g_gvn_e_cnt]
+                g_gvn_ht_head[h] = g_gvn_e_next[g_gvn_e_cnt]
+            }
+            g_gvn_c_cnt = g_gvn_dfs_ccnt[sp]
+            let old_lc = g_gvn_dfs_lcnt[sp]
+            g_gvn_l_cnt = old_lc
+            cur_cep = g_gvn_dfs_cep[sp]
+            cur_mep = g_gvn_dfs_mep[sp]
+            // Restore any parent Load entries killed inside cur_b's subtree
+            var li0: i64 = 0
+            while li0 < old_lc {
+                if g_gvn_l_alive[li0] == cur_b + 1 { g_gvn_l_alive[li0] = 0 }
+                li0 += 1
+            }
+            continue
+        }
+        // Save scope marks on DFS stack for post-order restore
+        let sav_cep = cur_cep
+        let sav_mep = cur_mep
+        let sav_ec  = g_gvn_e_cnt
+        let sav_cc  = g_gvn_c_cnt
+        let sav_lc  = g_gvn_l_cnt
+        g_gvn_dfs_bb[sp]   = cur_b
+        g_gvn_dfs_st[sp]   = 1
+        g_gvn_dfs_ecnt[sp] = sav_ec
+        g_gvn_dfs_ccnt[sp] = sav_cc
+        g_gvn_dfs_lcnt[sp] = sav_lc
+        g_gvn_dfs_cep[sp]  = sav_cep
+        g_gvn_dfs_mep[sp]  = sav_mep
+        sp += 1
+
+        // Sound merge/loop barrier: if cur_b has >= 2 preds (or single pred != idom[cur_b]),
+        // walk backwards from preds up to idom[cur_b] to check if any intervening block or loop body may free/write!
+        if cur_b > 0 && (g_gvn_c_cnt > 0 || g_gvn_l_cnt > 0) && (fn_mfree || fn_mwrite) {
+            let id_b = g_cfg_idom[cur_b]
+            var need_scan: bool = false
+            var is_lhdr: bool = false
+            var pcnt_b: i64 = 0
+            var pe0 = g_cfg_pred_head[cur_b]
+            while pe0 >= 0 {
+                let p0 = g_cfg_pred_to[pe0]
+                if g_cfg_rpo_pos[p0] < g_cfg_rpo_cnt {
+                    pcnt_b += 1
+                    if p0 != id_b { need_scan = true }
+                    if opt_dom_dominates(cur_b, p0) { is_lhdr = true }
+                }
+                pe0 = g_cfg_pred_next[pe0]
+            }
+            if need_scan || pcnt_b != 1 {
+                var path_mf: bool = false
+                var path_mw: bool = false
+                if is_lhdr {
+                    if g_gvn_lp_mfree[cur_b] != 0u8 { path_mf = true }
+                    if g_gvn_lp_mwrite[cur_b] != 0u8 { path_mw = true }
+                }
+                var vis_cnt: i64 = 0
+                var wsp: i64 = 0
+                pe0 = g_cfg_pred_head[cur_b]
+                while pe0 >= 0 {
+                    let p0 = g_cfg_pred_to[pe0]
+                    if p0 != id_b && g_cfg_rpo_pos[p0] < g_cfg_rpo_cnt {
+                        if wsp < 64 { g_cfg_dfs_stk[wsp] = p0; wsp += 1 }
+                        else { path_mf = true; path_mw = true }
+                    }
+                    pe0 = g_cfg_pred_next[pe0]
+                }
+                g_cfg_dfs_vis[id_b] = 1u8
+                while wsp > 0 && !(path_mf && path_mw) {
+                    wsp -= 1
+                    let x = g_cfg_dfs_stk[wsp]
+                    if g_cfg_dfs_vis[x] != 0u8 { continue }
+                    g_cfg_dfs_vis[x] = 1u8
+                    g_cfg_dfs_stk[64 + vis_cnt] = x
+                    vis_cnt += 1
+                    if vis_cnt >= 64 { path_mf = true; path_mw = true; break }
+                    if g_gvn_lp_mfree[x] != 0u8 { path_mf = true }
+                    if g_gvn_lp_mwrite[x] != 0u8 { path_mw = true }
+                    if x != cur_b {
+                        var px = g_cfg_pred_head[x]
+                        while px >= 0 {
+                            let pp = g_cfg_pred_to[px]
+                            if g_cfg_rpo_pos[pp] < g_cfg_rpo_cnt && g_cfg_dfs_vis[pp] == 0u8 {
+                                if wsp < 64 { g_cfg_dfs_stk[wsp] = pp; wsp += 1 }
+                                else { path_mf = true; path_mw = true; break }
+                            }
+                            px = g_cfg_pred_next[px]
+                        }
+                    }
+                }
+                g_cfg_dfs_vis[id_b] = 0u8
+                var vc_k: i64 = 0
+                while vc_k < vis_cnt { g_cfg_dfs_vis[g_cfg_dfs_stk[64 + vc_k]] = 0u8; vc_k += 1 }
+                if path_mf { cur_cep = next_cep; next_cep += 1 }
+                if path_mw { cur_mep = next_mep; next_mep += 1 }
+            }
+        }
+
+        let has_dom_kids = (g_cfg_dom_head[cur_b] >= 0)
+        var k = g_cfg_bb_start[cur_b]
+        let ke = g_cfg_bb_end[cur_b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k += 1; continue }
+
+            // 1. Dominator Check GVN (NullTrap, BoundsTrap, CfiCheck, MemCheck, ProvCheck)
+            if g_mem_mode >= 1 && (op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.CfiCheck ||
+                                   op == IROp.MemCheck || op == IROp.ProvCheck) {
+                let is_pure_chk = (op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.CfiCheck)
+                var ok_op = opt_gvn_vreg_dom_ok(inst.a, cur_b, vc)
+                if ok_op && (op == IROp.BoundsTrap || op == IROp.ProvCheck) {
+                    ok_op = opt_gvn_vreg_dom_ok(inst.b, cur_b, vc)
+                }
+                if ok_op && inst.a >= 0 {
+                    var c_ep: i64 = -1
+                    var c_wr: i64 = 0
+                    var c_sz: i64 = inst.imm
+                    if !is_pure_chk {
+                        c_ep = cur_cep
+                        if ((inst.aux >> 30) & 1) != 0 { c_wr = 1 }
+                        if (inst.proof & PRF_INIT) != 0 { c_wr = 2 } // init-proven
+                    }
+                    var hit: bool = false
+                    var ci: i64 = g_gvn_c_cnt - 1
+                    while ci >= 0 {
+                        if g_gvn_c_op[ci] == op && g_gvn_c_a[ci] == inst.a && g_gvn_c_b[ci] == inst.b {
+                            if is_pure_chk {
+                                if op != IROp.CfiCheck || g_gvn_c_imm[ci] == c_sz {
+                                    hit = true; break
+                                }
+                            } else if g_gvn_c_ep[ci] == c_ep && g_gvn_c_imm[ci] >= c_sz {
+                                // Sound SAN_UNINIT check: both read (0), init-proven (2), and write (1) checks
+                                // guarantee [ptr..ptr+sz_dom) is live, in-bounds, and initialized at runtime!
+                                if !want_uninit || g_gvn_c_wr[ci] == 0 || g_gvn_c_wr[ci] == 2 || g_gvn_c_wr[ci] == 1 {
+                                    hit = true; break
+                                }
+                            }
+                        }
+                        ci -= 1
+                    }
+                    if hit {
+                        inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.b = -1
+                        if op == IROp.NullTrap { g_stat_null_elim += 1 }
+                        else if op == IROp.BoundsTrap { g_stat_bounds_elim += 1 }
+                        else if op == IROp.MemCheck || op == IROp.ProvCheck { g_stat_memchk_comb += 1 }
+                        changed += 1
+                    } else if has_dom_kids && g_gvn_c_cnt < GVN_MAX_CHK {
+                        let nc = g_gvn_c_cnt
+                        g_gvn_c_cnt += 1
+                        g_gvn_c_op[nc]  = op
+                        g_gvn_c_a[nc]   = inst.a
+                        g_gvn_c_b[nc]   = inst.b
+                        g_gvn_c_imm[nc] = c_sz
+                        g_gvn_c_wr[nc]  = c_wr
+                        g_gvn_c_ep[nc]  = c_ep
+                    }
+                }
+                k += 1; continue
+            }
+
+            // 2. Dominator Pure Single-Def Expression GVN
+            if opt_gvn_is_vn_op(op) && inst.dst >= 0 && inst.dst < vc && g_opt_def_cnt[inst.dst] == 1 &&
+               opt_gvn_vreg_dom_ok(inst.a, cur_b, vc) && opt_gvn_vreg_dom_ok(inst.b, cur_b, vc) {
+                var ka = inst.a
+                var kb = inst.b
+                if opt_gvn_is_comm(op) && ka > kb {
+                    let t = ka; ka = kb; kb = t
+                }
+                let h = ((op * 131 + ka * 31 + kb * 17 + inst.imm * 7 + inst.tid * 3) & GVN_HT_MASK)
+                var ei: i64 = -1
+                if g_gvn_ht_gen[h] == gvn_ep { ei = g_gvn_ht_head[h] }
+                var found_dst: i64 = -1
+                while ei >= 0 {
+                    if g_gvn_e_op[ei] == op && g_gvn_e_a[ei] == ka && g_gvn_e_b[ei] == kb &&
+                       g_gvn_e_imm[ei] == inst.imm && g_gvn_e_tid[ei] == inst.tid {
+                        found_dst = g_gvn_e_dst[ei]
+                        break
+                    }
+                    ei = g_gvn_e_next[ei]
+                }
+                if found_dst >= 0 && found_dst != inst.dst {
+                    inst.op = IROp.Mov; inst.a = found_dst; inst.b = -1; inst.imm = 0
+                    g_stat_cse += 1
+                    changed += 1
+                    moved_cnt += 1
+                } else if has_dom_kids && g_gvn_e_cnt < GVN_MAX_E {
+                    let ne = g_gvn_e_cnt
+                    g_gvn_e_cnt += 1
+                    g_gvn_e_op[ne]   = op
+                    g_gvn_e_a[ne]    = ka
+                    g_gvn_e_b[ne]    = kb
+                    g_gvn_e_imm[ne]  = inst.imm
+                    g_gvn_e_tid[ne]  = inst.tid
+                    g_gvn_e_dst[ne]  = inst.dst
+                    g_gvn_e_hash[ne] = h
+                    if g_gvn_ht_gen[h] == gvn_ep { g_gvn_e_next[ne] = g_gvn_ht_head[h] }
+                    else                         { g_gvn_e_next[ne] = -1; g_gvn_ht_gen[h] = gvn_ep }
+                    g_gvn_ht_head[h] = ne
+                }
+                k += 1; continue
+            }
+
+            // 3. Sound Alias-Aware Dominator Scalar Load GVN
+            if allow_ld_gvn && op == IROp.Load && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 &&
+               g_opt_def_cnt[inst.dst] == 1 && opt_gvn_vreg_dom_ok(inst.a, cur_b, vc) {
+                var found_ld: i64 = -1
+                var li = g_gvn_l_cnt - 1
+                while li >= 0 {
+                    if g_gvn_l_alive[li] == 0 && g_gvn_l_ep[li] == cur_mep &&
+                       g_gvn_l_base[li] == inst.a && g_gvn_l_imm[li] == inst.imm && g_gvn_l_tid[li] == inst.tid {
+                        found_ld = g_gvn_l_dst[li]
+                        break
+                    }
+                    li -= 1
+                }
+                if found_ld >= 0 && found_ld != inst.dst {
+                    inst.op = IROp.Mov; inst.a = found_ld; inst.b = -1; inst.imm = 0
+                    g_stat_cse += 1
+                    changed += 1
+                    moved_cnt += 1
+                } else if has_dom_kids && g_gvn_l_cnt < GVN_MAX_LD {
+                    let nl = g_gvn_l_cnt
+                    g_gvn_l_cnt += 1
+                    g_gvn_l_base[nl]  = inst.a
+                    g_gvn_l_imm[nl]   = inst.imm
+                    g_gvn_l_tid[nl]   = inst.tid
+                    g_gvn_l_dst[nl]   = inst.dst
+                    g_gvn_l_ep[nl]    = cur_mep
+                    g_gvn_l_alive[nl] = 0
+                }
+                k += 1; continue
+            }
+
+            // 4. Memory & Epoch Barriers (alias-aware for Store/StoreIdx; conservative for Call/Atomic/Bulk)
+            if op == IROp.Store || op == IROp.StoreIdx {
+                if g_gvn_l_cnt > 0 {
+                    var ssz: i64 = type_sizeof(inst.tid)
+                    if op == IROp.StoreIdx { ssz = -1 } // unknown dynamic index offset
+                    var li: i64 = 0
+                    while li < g_gvn_l_cnt {
+                        if g_gvn_l_alive[li] == 0 && g_gvn_l_ep[li] == cur_mep {
+                            let lsz = type_sizeof(g_gvn_l_tid[li])
+                            if opt_alias_may(inst.a, inst.imm, ssz, g_gvn_l_base[li], g_gvn_l_imm[li], lsz) {
+                                g_gvn_l_alive[li] = cur_b + 1 // scoped kill: restored when leaving cur_b!
+                            }
+                        }
+                        li += 1
+                    }
+                }
+            } else if op == IROp.Memcpy || op == IROp.Memzero {
+                cur_mep = next_mep; next_mep += 1
+            } else if op == IROp.Call {
+                if inst.imm != g_rt_fn_try_range && inst.imm != g_rt_fn_fetch_bounds {
+                    cur_mep = next_mep; next_mep += 1
+                    if ma_call_may_free(inst) || is_mt {
+                        cur_cep = next_cep; next_cep += 1
+                    }
+                }
+            } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                      (op == IROp.Asm && !opt_is_pure_reg_asm(inst)) || op == IROp.StackObjPop ||
+                      (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) {
+                cur_mep = next_mep; next_mep += 1
+                if op != IROp.AtomicLoad || is_mt {
+                    cur_cep = next_cep; next_cep += 1
+                }
+            }
+            k += 1
+        }
+
+        // Push DomTree children of cur_b
+        var ch = g_cfg_dom_head[cur_b]
+        while ch >= 0 {
+            if sp < 4094 {
+                g_gvn_dfs_bb[sp] = ch
+                g_gvn_dfs_st[sp] = 0
+                sp += 1
+            }
+            ch = g_cfg_dom_next[ch]
+        }
+    }
+    return moved_cnt
+}
+

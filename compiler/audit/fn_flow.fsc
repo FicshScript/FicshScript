@@ -1,0 +1,1571 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+fn audit_fn(fi: i64) {
+    let fsup = g_mem_suppress_mask | g_funcs[fi].mem_suppress
+    if (fsup & MA_CAT_ALL) == MA_CAT_ALL { return }
+
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 0 { return }
+    let vc     = g_funcs[fi].vreg_count
+    let lcnt   = g_funcs[fi].label_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    let ret_is_ptr = type_is_ptr(g_funcs[fi].ret_tid)
+    let ret_is_agg = type_is_aggregate(g_funcs[fi].ret_tid)
+
+    ma_ensure_inst_cap(cnt)
+
+    var scan: AuditFnScan
+    if !ma_audit_prescan_fn(fi, start, cnt, sstart, scnt, ret_is_ptr, ret_is_agg, &scan) { return }
+    var aid_cnt: i64 = scan.aid_cnt
+    let has_deref = scan.has_deref
+    let has_ptr_int = scan.has_ptr_int
+    let has_ptr_ptr_cast = scan.has_ptr_ptr_cast
+    let has_leafn = scan.has_leafn
+    let has_bounds = scan.has_bounds
+    let has_local_arr = scan.has_local_arr
+    let has_ptr_arith = scan.has_ptr_arith
+    let has_res_or_lock = scan.has_res_or_lock
+    let has_fallible = scan.has_fallible
+    let has_cal_proof = scan.has_cal_proof
+    var i: i64 = 0
+
+    ma_ensure_vreg_cap(vc)
+    ma_ensure_slot_cap(scnt)
+
+    // Count per-slot stores & addr_taken BEFORE ma_init_param_aids (for immutable param/local alloc_sz_slot & fallible rtok)
+    if has_fallible || has_cal_proof || aid_cnt > 0 {
+        var rs0: i64 = 0
+        while rs0 < scnt {
+            g_ma_slot_rtok[rs0] = 0
+            g_ma_slot_nst[rs0] = g_all_slots[sstart + rs0].addr_taken * 2
+            rs0 += 1
+        }
+        i = 0
+        while i < cnt {
+            let ss0 = &g_ir[start + i]
+            if ss0.op == IROp.SlotStore && ss0.imm >= 0 && ss0.imm < scnt { g_ma_slot_nst[ss0.imm] += 1 }
+            i += 1
+        }
+    }
+
+    // Synthesize caller-owned parameter aids for non-exported internal functions with proven caller invariants
+    // (Under W3.2 Phase A/B split, allowed in MT non-shared programs for non-spawning callees receiving
+    // strictly thread-local / epoch-live pointers that never escaped to any thread.)
+    var param_aid: [8]i64
+    var pi_init: i64 = 0
+    while pi_init < MA_MAX_PEFF_ARGS { param_aid[pi_init] = -1; pi_init += 1 }
+    if has_cal_proof && g_emit_shared == 0 && (g_ma_prog_has_spawn == 0 || g_ma_fn_has_spawn[fi] == 0) {
+        ma_init_param_aids(fi, sstart, scnt, &aid_cnt, &param_aid[0])
+    }
+
+    let blk_cnt = ma_build_cfg(start, cnt, lcnt)
+    if blk_cnt == 0 { return }
+
+    let rpo_cnt = ma_compute_rpo(blk_cnt)
+    let nw = ma_mask_words(aid_cnt)
+    let track_ranges = (has_bounds || aid_cnt > 0 || (has_local_arr && has_ptr_arith))
+
+    // O(cnt) cross-BB liveness pre-scan: single-BB local temporaries never need per-block CFG merge tables!
+    var s0: i64 = 0
+    while s0 < scnt {
+        let sl0 = &g_all_slots[sstart + s0]
+        if sl0.is_param != 0 || sl0.addr_taken != 0 { g_ma_s_cross_bb[s0] = 1 }
+        else { g_ma_s_cross_bb[s0] = 0 }
+        g_ma_s_def_blk[s0] = -1
+        g_ma_s_st_blk[s0] = -1
+        s0 += 1
+    }
+    var cb_b: i64 = 0
+    while cb_b < blk_cnt {
+        let cb_s = g_ma_blk_start[cb_b]
+        let cb_e = g_ma_blk_end[cb_b]
+        let cb_loop = (g_ma_succ0[cb_b] >= 0 && g_ma_rpo_pos[g_ma_succ0[cb_b]] <= g_ma_rpo_pos[cb_b]) ||
+                      (g_ma_succ1[cb_b] >= 0 && g_ma_rpo_pos[g_ma_succ1[cb_b]] <= g_ma_rpo_pos[cb_b])
+        var cb_k = cb_s
+        while cb_k < cb_e {
+            let cbi = &g_ir[start + cb_k]
+            let cbop = cbi.op
+            if cbop == IROp.SlotStore && cbi.imm >= 0 && cbi.imm < scnt {
+                let sl_c = cbi.imm
+                g_ma_s_def_blk[sl_c] = cb_b
+                if g_ma_s_st_blk[sl_c] >= 0 && g_ma_s_st_blk[sl_c] != cb_b {
+                    g_ma_s_cross_bb[sl_c] = 1
+                } else {
+                    g_ma_s_st_blk[sl_c] = cb_b
+                }
+                if aid_cnt > 0 && (cb_loop || (cb_b > 0 && type_is_ptr(g_all_slots[sstart + sl_c].type_id))) {
+                    g_ma_s_cross_bb[sl_c] = 1
+                }
+            } else if cbop == IROp.SlotLoad && cbi.imm >= 0 && cbi.imm < scnt {
+                if g_ma_s_def_blk[cbi.imm] != cb_b {
+                    g_ma_s_cross_bb[cbi.imm] = 1
+                }
+            } else if cbop == IROp.LeaLocal && cbi.imm >= 0 && cbi.imm < scnt {
+                g_ma_s_cross_bb[cbi.imm] = 1
+            }
+            cb_k += 1
+        }
+        cb_b += 1
+    }
+
+    // Compact tracked-slot lists (cross-BB slots only for per-block CFG merge tables):
+    //   g_ma_tslots: cross-BB ptr/agg/fnptr slots (+ 64-bit int slots when function has ptr<->int casts)
+    //   g_ma_islots: cross-BB scalar integer/slice slots used in bounds/alloc/index math (bounded <= 48)
+    var ts_cnt: i64 = 0
+    var is_cnt: i64 = 0
+    var has_islot_overflow: bool = false
+    s0 = 0
+    while s0 < scnt {
+        let sl0 = &g_all_slots[sstart + s0]
+        let stid0 = sl0.type_id
+        g_ma_slot_is_rhs[s0] = 0
+        if g_ma_s_cross_bb[s0] != 0 {
+            if type_is_ptr(stid0) ||
+               (type_is_aggregate(stid0) && (has_ptr_int || has_ptr_ptr_cast || ma_type_can_hold_ptr(stid0, 0))) ||
+               (stid0 >= 0 && g_types[stid0].kind == TypeKind.FnPtr) ||
+               (has_ptr_int && type_is_int(stid0) && type_sizeof(stid0) >= 8) {
+                g_ma_tslots[ts_cnt] = s0
+                ts_cnt += 1
+            }
+            if track_ranges && (type_is_int(stid0) || (stid0 >= 0 && g_types[stid0].kind == TypeKind.Slice)) {
+                var is_cap: i64 = 96
+                if blk_cnt > 64 { is_cap = 48 }
+                if is_cnt < is_cap {
+                    g_ma_islots[is_cnt] = s0
+                    is_cnt += 1
+                    g_ma_s_cross_bb[s0] = 3
+                } else {
+                    has_islot_overflow = true
+                }
+            }
+        }
+        g_ma_cur_said[s0] = -1
+        if nw > 0 { ma_mask_zero_n(g_ma_cur_smask, s0, nw) }
+        g_ma_cur_sst[s0] = MA_NONE
+        g_ma_cur_sloc[s0] = 0
+        g_ma_cur_snull[s0] = MA_NULL_NONE
+        g_ma_cur_soff_st[s0] = MA_OFF_ZERO
+        g_ma_cur_soff_val[s0] = 0
+        g_ma_cur_sfn[s0] = -1
+        g_ma_cur_sckn[s0] = 0
+        g_ma_cur_scval[s0] = 0
+        g_ma_cur_rlo[s0] = MA_INF_LO
+        g_ma_cur_rhi[s0] = MA_INF_HI
+        g_ma_cur_rlt_slot[s0] = -1
+        g_ma_cur_rlt_off[s0] = 0
+        g_ma_cur_db[s0 * MA_DB_K] = -1
+        s0 += 1
+    }
+    // In huge functions (>256 blocks) with no allocs/bounds, skip integer-range CFG tracking
+    if blk_cnt > 256 && aid_cnt == 0 && !has_bounds {
+        var ci0: i64 = 0
+        while ci0 < is_cnt { g_ma_s_cross_bb[g_ma_islots[ci0]] = 1; ci0 += 1 }
+        is_cnt = 0
+        has_islot_overflow = false
+    }
+
+    // Initialize block metadata (only block 0 entry state is seeded; b > 0 copied on first reach in audit_merge_edge!)
+    if aid_cnt > 0 { ma_ensure_in_st_cap(blk_cnt * aid_cnt) }
+    if ts_cnt > 0  { ma_ensure_in_sl_cap(blk_cnt * ts_cnt) }
+    if is_cnt > 0  { ma_ensure_in_rng_cap(blk_cnt * is_cnt) }
+    g_ma_has_db_any = 0
+    g_ma_db_blk_is = blk_cnt * is_cnt
+    g_ma_cur_has_leafn = has_leafn as i64
+    var hf_cnt: i64 = 0
+
+    var b: i64 = 0
+    while b < blk_cnt {
+        g_ma_reached[b] = 0
+        g_ma_dirty[b] = 0
+        g_ma_blk_visits[b] = 0
+        b += 1
+    }
+    var ti_z: i64 = 0
+    while ti_z < ts_cnt {
+        g_ma_in_said[ti_z] = -1
+        if nw > 0 { ma_mask_zero_n(g_ma_in_smask, ti_z, nw) }
+        g_ma_in_sst[ti_z] = MA_NONE
+        g_ma_in_sloc[ti_z] = 0
+        g_ma_in_snull[ti_z] = MA_NULL_NONE
+        g_ma_in_soff_st[ti_z] = MA_OFF_ZERO
+        g_ma_in_soff_val[ti_z] = 0
+        g_ma_in_sfn[ti_z] = -1
+        ti_z += 1
+    }
+    var ii_z: i64 = 0
+    while ii_z < is_cnt {
+        g_ma_in_rlo[ii_z] = MA_INF_LO
+        g_ma_in_rhi[ii_z] = MA_INF_HI
+        g_ma_in_rlt_slot[ii_z] = -1
+        g_ma_in_rlt_off[ii_z] = 0
+        g_ma_in_db[ii_z * MA_DB_K] = -1
+        ii_z += 1
+    }
+    g_ma_reached[0] = 1
+    g_ma_dirty[0] = 1
+    var a0: i64 = 0
+    while a0 < aid_cnt {
+        if g_ma_aid_from_param[a0] >= 0 {
+            let p0 = g_ma_aid_from_param[a0]
+            let ini0 = g_ma_cal_pinit[fi * MA_MAX_PEFF_ARGS + p0]
+            g_ma_in_st[a0] = MA_ALIVE
+            g_ma_in_init_must[a0] = 0u64
+            g_ma_in_init_may[a0] = ~0u64
+            g_ma_in_init_all[a0] = ini0
+            g_ma_in_init_any[a0] = 1
+        } else {
+            g_ma_in_st[a0] = MA_OTHER
+            g_ma_in_init_must[a0] = 0u64
+            g_ma_in_init_may[a0] = 0u64
+            g_ma_in_init_all[a0] = 0
+            g_ma_in_init_any[a0] = 0
+        }
+        a0 += 1
+    }
+    var ti0: i64 = 0
+    while ti0 < ts_cnt {
+        let sl0 = &g_all_slots[sstart + g_ma_tslots[ti0]]
+        if sl0.is_param != 0 && type_is_ptr(sl0.type_id) {
+            g_ma_in_sloc[ti0] = MA_LOC_PARAM_PTR
+            g_ma_in_snull[ti0] = MA_NULL_YES | MA_NULL_NO
+            if has_cal_proof && sl0.param_idx >= 0 && sl0.param_idx < MA_MAX_PEFF_ARGS {
+                let p0 = sl0.param_idx
+                if g_ma_cal_pnn[fi * MA_MAX_PEFF_ARGS + p0] != 0 {
+                    g_ma_in_snull[ti0] = MA_NULL_NO
+                }
+                let pa0 = param_aid[p0]
+                if pa0 >= 0 {
+                    g_ma_in_said[ti0] = pa0
+                    if nw > 0 { ma_mask_set_single(g_ma_in_smask, ti0, pa0) }
+                    g_ma_in_sst[ti0] = MA_ALIVE
+                    g_ma_in_snull[ti0] = MA_NULL_NO
+                }
+            }
+        }
+        ti0 += 1
+    }
+    var ii0: i64 = 0
+    while ii0 < is_cnt {
+        let sl0 = &g_all_slots[sstart + g_ma_islots[ii0]]
+        if sl0.is_param != 0 && type_is_unsigned(sl0.type_id) {
+            g_ma_in_rlo[ii0] = 0
+            let sw = type_sizeof(sl0.type_id)
+            if sw == 1      { g_ma_in_rhi[ii0] = 255 }
+            else if sw == 2 { g_ma_in_rhi[ii0] = 65535 }
+            else if sw == 4 { g_ma_in_rhi[ii0] = 4294967295 }
+        }
+        if has_cal_proof && sl0.is_param != 0 && type_is_int(sl0.type_id) &&
+           sl0.param_idx >= 0 && sl0.param_idx < MA_MAX_PEFF_ARGS {
+            let cidx = fi * MA_MAX_PEFF_ARGS + sl0.param_idx
+            let clo = g_ma_cal_pilo[cidx]
+            let chi = g_ma_cal_pihi[cidx]
+            if clo > g_ma_in_rlo[ii0] { g_ma_in_rlo[ii0] = clo }
+            if chi < g_ma_in_rhi[ii0] { g_ma_in_rhi[ii0] = chi }
+        }
+        ii0 += 1
+    }
+
+    // Converged RPO fixed-point CFG dataflow + final diagnostic pass (phase 0 = solve, phase 1 = emit diagnostics)
+    var max_solve_it = blk_cnt * 4 + 32
+    if max_solve_it > 256 { max_solve_it = 256 }
+
+    // Pre-scan simple counted full-init loops (`for i in 0..lim { p[i] = ... }`) for PRF_INIT / PRF_ALLOC_FULL_INIT
+    // Only needed when at least one uninitialized allocation exists in this function.
+    var has_uninit_aid: bool = false
+    var ua0: i64 = 0
+    while ua0 < aid_cnt {
+        if g_ma_aid_raw_uninit[ua0] != 0 || (g_ma_aid_from_param[ua0] >= 0 && g_ma_cal_pinit[fi * MA_MAX_PEFF_ARGS + g_ma_aid_from_param[ua0]] == 0) {
+            has_uninit_aid = true; break
+        }
+        ua0 += 1
+    }
+    var lfi_exit_blk: [16]i64
+    var lfi_base_sl:  [16]i64
+    var lfi_lim_sl:   [16]i64
+    var lfi_src_lsl:  [16]i64
+    var lfi_lim_c:    [16]i64
+    var lfi_w:        [16]i64
+    var lfi_cnt:      i64 = 0
+    if has_uninit_aid {
+        lfi_cnt = ma_prescan_loop_full_init(start, blk_cnt, scnt,
+            &lfi_exit_blk[0], &lfi_base_sl[0], &lfi_lim_sl[0], &lfi_src_lsl[0], &lfi_lim_c[0], &lfi_w[0])
+    }
+
+
+    var ctx: AuditFnCtx
+    ctx.fi = fi; ctx.start = start; ctx.sstart = sstart; ctx.scnt = scnt
+    ctx.blk_cnt = blk_cnt; ctx.aid_cnt = aid_cnt; ctx.nw = nw
+    ctx.ts_cnt = ts_cnt; ctx.is_cnt = is_cnt
+    ctx.has_islot_overflow = has_islot_overflow; ctx.track_ranges = track_ranges
+    ctx.ret_is_ptr = ret_is_ptr; ctx.ret_is_agg = ret_is_agg; ctx.has_fallible = has_fallible
+
+    var phase: i64 = 0
+    while phase < 2 {
+        g_ma_cur_phase = phase
+        var max_it = max_solve_it
+        ctx.phase = phase
+        if phase == 1 { max_it = 1 }
+        var iter: i64 = 0
+        while iter < max_it {
+            var any_changed: i64 = 0
+            // Reset per-vreg maps sequentially (1 stream at a time -> avoids 35-way L1/TLB thrashing!)
+            if iter == 0 {
+                if has_fallible {
+                    ma_fill_i64(g_ma_vreg_rtok, vc, 0)
+                    ma_fill_i64(g_ma_vreg_rpol, vc, 0)
+                }
+                ma_fill_i64(g_ma_vreg_aid, vc, -1)
+                if nw > 0 { ma_fill_u64(g_ma_vreg_mask, vc * 4, 0u64) }
+                ma_fill_i64(g_ma_vreg_st, vc, MA_NONE)
+                ma_fill_i64(g_ma_vreg_loc, vc, 0)
+                ma_fill_i64(g_ma_vreg_null, vc, MA_NULL_NONE)
+                ma_fill_i64(g_ma_vreg_off_st, vc, MA_OFF_ZERO)
+                ma_fill_i64(g_ma_vreg_off_val, vc, 0)
+                ma_fill_i64(g_ma_vreg_ovf, vc, MA_OVF_NONE)
+                ma_fill_i64(g_ma_vreg_fn, vc, -1)
+                ma_fill_i64(g_ma_vreg_sslot, vc, -1)
+                ma_fill_i64(g_ma_vreg_is_lea, vc, 0)
+                ma_fill_i64(g_ma_vreg_ckn, vc, 0)
+                ma_fill_i64(g_ma_vreg_cval, vc, 0)
+                ma_fill_i64(g_ma_cmp_v, vc, -1)
+                ma_fill_i64(g_ma_cmp_op, vc, 0)
+                ma_fill_i64(g_ma_is_zero, vc, 0)
+                ma_fill_i64(g_ma_vreg_ro_len, vc, -1)
+                if track_ranges {
+                    ma_fill_i64(g_ma_vreg_off_lo, vc, MA_INF_LO)
+                    ma_fill_i64(g_ma_vreg_off_hi, vc, MA_INF_HI)
+                    ma_fill_i64(g_ma_vreg_off_rlt_s, vc, -1)
+                    ma_fill_i64(g_ma_vreg_off_req_s, vc, -1)
+                    ma_fill_i64(g_ma_vreg_rlo, vc, MA_INF_LO)
+                    ma_fill_i64(g_ma_vreg_rhi, vc, MA_INF_HI)
+                    ma_fill_i64(g_ma_vreg_rlt_s, vc, -1)
+                    ma_fill_i64(g_ma_vreg_req_s, vc, -1)
+                    ma_fill_i64(g_ma_vreg_bin_op, vc, 0)
+                }
+            }
+
+            var ri: i64 = 0
+            while ri < rpo_cnt {
+                b = g_ma_rpo[ri]
+                if g_ma_reached[b] == 0 { ri += 1; continue }
+                if phase == 0 {
+                    if g_ma_dirty[b] == 0 { ri += 1; continue }
+                    g_ma_dirty[b] = 0
+                    g_ma_blk_visits[b] += 1
+                }
+                var pend_aid: i64 = -1   // fallible allocation whose result went into a reassigned local
+                let bb_rlt_slots = &g_ma_sc_bb_rlt[0]
+                var bb_rlt_cnt: i64 = 0
+                let bb_rng_dirty = &g_ma_sc_bb_rng[0]
+                var bb_rng_dirty_cnt: i64 = 0
+                var bb_rng_dirty_ovf: bool = false
+                var a: i64 = 0
+                while a < aid_cnt {
+                    let idx = b * aid_cnt + a
+                    g_ma_cur_st[a]        = g_ma_in_st[idx]
+                    g_ma_cur_init_must[a] = g_ma_in_init_must[idx]
+                    g_ma_cur_init_may[a]  = g_ma_in_init_may[idx]
+                    g_ma_cur_init_all[a]  = g_ma_in_init_all[idx]
+                    g_ma_cur_init_any[a]  = g_ma_in_init_any[idx]
+                    a += 1
+                }
+                var ti: i64 = 0
+                while ti < ts_cnt {
+                    let s = g_ma_tslots[ti]
+                    let idx = b * ts_cnt + ti
+                    g_ma_cur_said[s]     = g_ma_in_said[idx]
+                    if nw > 0 {
+                        ma_mask_copy(g_ma_cur_smask, s, g_ma_in_smask, idx, nw)
+                        g_ma_cur_sst[s]  = g_ma_in_sst[idx]
+                    }
+                    g_ma_cur_sloc[s]     = g_ma_in_sloc[idx]
+                    g_ma_cur_snull[s]    = g_ma_in_snull[idx]
+                    g_ma_cur_soff_st[s]  = g_ma_in_soff_st[idx]
+                    g_ma_cur_soff_val[s] = g_ma_in_soff_val[idx]
+                    if g_ma_cur_has_leafn != 0 { g_ma_cur_sfn[s] = g_ma_in_sfn[idx] }
+                    ti += 1
+                }
+                if lfi_cnt > 0 {
+                    var lf_i: i64 = 0
+                    while lf_i < lfi_cnt {
+                        if lfi_exit_blk[lf_i] == b {
+                            let bsl = lfi_base_sl[lf_i]
+                            let laid = g_ma_cur_said[bsl]
+                            if laid >= 0 && laid < aid_cnt && g_ma_cur_st[laid] == MA_ALIVE &&
+                               g_ma_cur_soff_st[bsl] == MA_OFF_ZERO &&
+                               (!ma_mask_nonzero(g_ma_cur_smask, bsl, nw) || ma_mask_is_singleton(g_ma_cur_smask, bsl, laid, nw)) {
+                                let lw = lfi_w[lf_i]
+                                var cov_ok: bool = false
+                                if lfi_lim_c[lf_i] >= 0 && g_ma_aid_size_kn[laid] != 0 &&
+                                   g_ma_aid_size_val[laid] > 0 && g_ma_aid_size_val[laid] <= lfi_lim_c[lf_i] * lw {
+                                    cov_ok = true
+                                } else if g_ma_aid_sz_slot[laid] >= 0 && g_ma_aid_sz_scale[laid] == lw && g_ma_aid_sz_add[laid] <= 0 &&
+                                          (g_ma_aid_sz_slot[laid] == lfi_lim_sl[lf_i] || g_ma_aid_sz_slot[laid] == lfi_src_lsl[lf_i]) {
+                                    cov_ok = true
+                                }
+                                if cov_ok {
+                                    g_ma_cur_init_all[laid] = 1
+                                    g_ma_cur_init_any[laid] = g_ma_cur_init_any[laid] | 1
+                                    if phase == 1 && g_ma_aid_uninit_rd[laid] == 0 && g_ma_aid_uninit_esc[laid] == 0 {
+                                        g_ma_aid_full_init[laid] = 1
+                                    }
+                                }
+                            }
+                        }
+                        lf_i += 1
+                    }
+                }
+                var ii: i64 = 0
+                while ii < is_cnt {
+                    let s = g_ma_islots[ii]
+                    let idx = b * is_cnt + ii
+                    g_ma_cur_rlo[s]      = g_ma_in_rlo[idx]
+                    g_ma_cur_rhi[s]      = g_ma_in_rhi[idx]
+                    g_ma_cur_rlt_slot[s] = g_ma_in_rlt_slot[idx]
+                    g_ma_cur_rlt_off[s]  = g_ma_in_rlt_off[idx]
+                    if g_ma_has_db_any != 0 {
+                        let idb = idx * MA_DB_K
+                        let cdb = s * MA_DB_K
+                        let de0 = g_ma_in_db[idb]
+                        g_ma_cur_db[cdb] = de0
+                        if de0 >= 0 {
+                            let de1 = g_ma_in_db[idb + 1]
+                            g_ma_cur_db[cdb + 1] = de1
+                            if de1 >= 0 {
+                                let de2 = g_ma_in_db[idb + 2]
+                                g_ma_cur_db[cdb + 2] = de2
+                                if de2 >= 0 { g_ma_cur_db[cdb + 3] = g_ma_in_db[idb + 3] }
+                            }
+                        }
+                    }
+                    ii += 1
+                }
+                if hf_cnt > 0 {
+                    let hf_base = b * MA_HF_STRIDE
+                    var hi: i64 = 0
+                    while hi < hf_cnt {
+                        let idx = hf_base + hi
+                        g_ma_cur_hf_aid[hi]     = g_ma_in_hf_aid[idx]
+                        ma_mask_copy(&g_ma_cur_hf_mask[0], hi, g_ma_in_hf_mask, idx, nw)
+                        g_ma_cur_hf_st[hi]      = g_ma_in_hf_st[idx]
+                        g_ma_cur_hf_null[hi]    = g_ma_in_hf_null[idx]
+                        g_ma_cur_hf_off_st[hi]  = g_ma_in_hf_off_st[idx]
+                        g_ma_cur_hf_off_val[hi] = g_ma_in_hf_off_val[idx]
+                        hi += 1
+                    }
+                }
+
+                var acnt: i64 = 0
+                var k = g_ma_blk_start[b]
+                let kend = g_ma_blk_end[b]
+                while k < kend {
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+
+                    if op == IROp.ConstI {
+                        if inst.dst >= 0 {
+                            let d = inst.dst
+                            if g_ma_vreg_ckn[d] != 0 && g_ma_vreg_cval[d] == inst.imm &&
+                               g_ma_vreg_aid[d] == -1 && g_ma_vreg_is_lea[d] == 0 {
+                                k += 1; continue
+                            }
+                            if g_ma_vreg_aid[d] != -1 {
+                                g_ma_vreg_aid[d] = -1
+                                if nw > 0 { ma_mask_zero_n(g_ma_vreg_mask, d, nw) }
+                            }
+                            if g_ma_vreg_loc[d] != 0 {
+                                g_ma_vreg_loc[d] = 0
+                                g_ma_vreg_st[d] = MA_NONE
+                                g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                                g_ma_vreg_off_val[d] = 0
+                                g_ma_vreg_is_lea[d] = 0
+                                g_ma_vreg_sslot[d] = -1
+                            }
+                            if g_ma_vreg_ovf[d] != MA_OVF_NONE { g_ma_vreg_ovf[d] = MA_OVF_NONE }
+                            if g_ma_cur_has_leafn != 0 && g_ma_vreg_fn[d] != -1 { g_ma_vreg_fn[d] = -1 }
+                            g_ma_vreg_ckn[d] = 1
+                            g_ma_vreg_cval[d] = inst.imm
+                            if track_ranges {
+                                let cv = ma_clamp_rng(inst.imm)
+                                g_ma_vreg_rlo[d] = cv
+                                g_ma_vreg_rhi[d] = cv
+                                if g_ma_vreg_rlt_s[d] != -1 { g_ma_vreg_rlt_s[d] = -1 }
+                                if g_ma_vreg_req_s[d] != -1 { g_ma_vreg_req_s[d] = -1 }
+                                if g_ma_vreg_bin_op[d] != 0 { g_ma_vreg_bin_op[d] = 0 }
+                            }
+                            if inst.imm == 0 {
+                                g_ma_is_zero[d] = 1
+                                g_ma_vreg_null[d] = MA_NULL_YES
+                            } else {
+                                if g_ma_is_zero[d] != 0 { g_ma_is_zero[d] = 0 }
+                                g_ma_vreg_null[d] = MA_NULL_NO
+                            }
+                        }
+                    } else if op == IROp.LeaLocal {
+                        if inst.dst >= 0 {
+                            let d = inst.dst
+                            g_ma_vreg_loc[d] = MA_LOC_STACK
+                            g_ma_vreg_aid[d] = -1
+                            ma_mask_zero(g_ma_vreg_mask, d)
+                            g_ma_vreg_st[d] = MA_NONE
+                            g_ma_vreg_null[d] = MA_NULL_NO
+                            g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                            g_ma_vreg_off_val[d] = 0
+                            g_ma_vreg_off_lo[d] = 0
+                            g_ma_vreg_off_hi[d] = 0
+                            g_ma_vreg_off_rlt_s[d] = -1
+                            g_ma_vreg_off_req_s[d] = -1
+                            g_ma_vreg_ovf[d] = MA_OVF_NONE
+                            g_ma_vreg_fn[d] = -1
+                            g_ma_vreg_sslot[d] = inst.imm
+                            g_ma_vreg_is_lea[d] = 1
+                        }
+                        // Taking &local_ptr (out-param): conservatively untrack to avoid false leak/null
+                        if inst.imm >= 0 && inst.imm < scnt {
+                            let stid = g_all_slots[sstart + inst.imm].type_id
+                            if type_is_ptr(stid) {
+                                let oa = g_ma_cur_said[inst.imm]
+                                ma_mark_aid_escaped(oa, g_ma_cur_smask, inst.imm, aid_cnt)
+                                if oa >= 0 && oa < aid_cnt { g_ma_cur_st[oa] = MA_OTHER }
+                                if ma_mask_nonzero(g_ma_cur_smask, inst.imm, nw) {
+                                    var lim = aid_cnt
+                                    if lim > 255 { lim = 255 }
+                                    var ma: i64 = 0
+                                    while ma < lim {
+                                        if ma_mask_has_bit(g_ma_cur_smask, inst.imm, ma) {
+                                            g_ma_cur_st[ma] = MA_OTHER
+                                        }
+                                        ma += 1
+                                    }
+                                }
+                                g_ma_cur_said[inst.imm] = -1
+                                ma_mask_zero(g_ma_cur_smask, inst.imm)
+                                g_ma_cur_sst[inst.imm] = MA_OTHER
+                                g_ma_cur_snull[inst.imm] = MA_NULL_YES | MA_NULL_NO
+                                g_ma_cur_soff_st[inst.imm] = MA_OFF_ZERO
+                                g_ma_cur_soff_val[inst.imm] = 0
+                            } else if type_is_int(stid) {
+                                // Address-taken integer local may be modified through pointer -> widen range
+                                g_ma_cur_rlo[inst.imm] = MA_INF_LO
+                                g_ma_cur_rhi[inst.imm] = MA_INF_HI
+                                g_ma_cur_rlt_slot[inst.imm] = -1
+                                g_ma_cur_rlt_off[inst.imm] = 0
+                                if track_ranges { g_ma_cur_db[inst.imm * MA_DB_K] = -1 }
+                            }
+                        }
+                    } else if op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn {
+                        if inst.dst >= 0 {
+                            let d = inst.dst
+                            g_ma_vreg_loc[d] = MA_LOC_STATIC
+                            g_ma_vreg_aid[d] = -1
+                            ma_mask_zero(g_ma_vreg_mask, d)
+                            g_ma_vreg_st[d] = MA_NONE
+                            g_ma_vreg_null[d] = MA_NULL_NO
+                            g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                            g_ma_vreg_off_val[d] = 0
+                            g_ma_vreg_off_lo[d] = 0
+                            g_ma_vreg_off_hi[d] = 0
+                            g_ma_vreg_off_rlt_s[d] = -1
+                            g_ma_vreg_off_req_s[d] = -1
+                            g_ma_vreg_ovf[d] = MA_OVF_NONE
+                            if op == IROp.LeaFn { g_ma_vreg_fn[d] = inst.imm }
+                            else                { g_ma_vreg_fn[d] = -1 }
+                            if op == IROp.LeaRodata && inst.imm >= 0 && inst.imm < g_rodata.len {
+                                var rl: i64 = 0
+                                let rop = g_rodata.data
+                                while inst.imm + rl < g_rodata.len && rl < 4096 && rop[inst.imm + rl] != 0 {
+                                    rl += 1
+                                }
+                                g_ma_vreg_ro_len[d] = rl
+                            } else {
+                                g_ma_vreg_ro_len[d] = -1
+                            }
+                            g_ma_vreg_sslot[d] = -1
+                            g_ma_vreg_is_lea[d] = 0
+                        }
+                    } else if op == IROp.SlotLoad {
+                        if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                            let d = inst.dst
+                            let sl = inst.imm
+                            let saved_a = g_ma_cur_said[sl]
+                            if saved_a <= -2 {
+                                g_ma_vreg_aid[d] = -1
+                                g_ma_vreg_is_lea[d] = 1
+                                g_ma_vreg_sslot[d] = -(saved_a + 2)
+                            } else {
+                                g_ma_vreg_aid[d] = saved_a
+                                g_ma_vreg_is_lea[d] = 0
+                                g_ma_vreg_sslot[d] = sl
+                            }
+                            if nw > 0 { ma_mask_copy(g_ma_vreg_mask, d, g_ma_cur_smask, sl, nw) }
+                            g_ma_vreg_st[d] = g_ma_cur_sst[sl]
+                            g_ma_vreg_loc[d] = g_ma_cur_sloc[sl]
+                            g_ma_vreg_null[d] = g_ma_cur_snull[sl]
+                            g_ma_vreg_off_st[d] = g_ma_cur_soff_st[sl]
+                            g_ma_vreg_off_val[d] = g_ma_cur_soff_val[sl]
+                            if g_ma_cur_soff_st[sl] == MA_OFF_ZERO {
+                                g_ma_vreg_off_lo[d] = 0; g_ma_vreg_off_hi[d] = 0
+                            } else if g_ma_cur_soff_st[sl] == MA_OFF_NONZERO && g_ma_cur_soff_val[sl] != 0 {
+                                let ov = ma_clamp_rng(g_ma_cur_soff_val[sl])
+                                g_ma_vreg_off_lo[d] = ov; g_ma_vreg_off_hi[d] = ov
+                            } else {
+                                g_ma_vreg_off_lo[d] = MA_INF_LO; g_ma_vreg_off_hi[d] = MA_INF_HI
+                            }
+                            if g_ma_vreg_off_rlt_s[d] != -1 { g_ma_vreg_off_rlt_s[d] = -1 }
+                            if g_ma_vreg_off_req_s[d] != -1 { g_ma_vreg_off_req_s[d] = -1 }
+                            if g_ma_vreg_ovf[d] != MA_OVF_NONE { g_ma_vreg_ovf[d] = MA_OVF_NONE }
+                            if g_ma_cur_has_leafn != 0 { g_ma_vreg_fn[d] = g_ma_cur_sfn[sl] }
+                            if track_ranges {
+                                g_ma_vreg_rlo[d] = g_ma_cur_rlo[sl]
+                                g_ma_vreg_rhi[d] = g_ma_cur_rhi[sl]
+                                let rls = g_ma_cur_rlt_slot[sl]
+                                g_ma_vreg_rlt_s[d] = rls
+                                if rls >= 0 {
+                                    g_ma_vreg_rlt_sc[d] = 1
+                                    g_ma_vreg_rlt_o[d] = g_ma_cur_rlt_off[sl]
+                                }
+                                g_ma_vreg_req_s[d] = sl
+                                g_ma_vreg_req_sc[d] = 1
+                                g_ma_vreg_req_a[d] = 0
+                                if g_ma_vreg_bin_op[d] != 0 { g_ma_vreg_bin_op[d] = 0 }
+                            }
+                            // Only propagate exact known constant from immutable `let` slots or singleton range
+                            if g_all_slots[sstart + sl].is_const != 0 && g_ma_cur_sckn[sl] != 0 {
+                                g_ma_vreg_ckn[d] = 1
+                                g_ma_vreg_cval[d] = g_ma_cur_scval[sl]
+                            } else if g_ma_cur_rlo[sl] == g_ma_cur_rhi[sl] && g_ma_cur_rlo[sl] > MA_INF_LO && g_ma_cur_rhi[sl] < MA_INF_HI {
+                                g_ma_vreg_ckn[d] = 1
+                                g_ma_vreg_cval[d] = g_ma_cur_rlo[sl]
+                            } else {
+                                g_ma_vreg_ckn[d] = 0
+                            }
+                            if has_fallible {
+                                if g_ma_slot_rblk[sl] < 0 || g_ma_slot_rblk[sl] == b {
+                                    g_ma_vreg_rtok[d] = g_ma_slot_rtok[sl]
+                                    g_ma_vreg_rpol[d] = g_ma_slot_rpol[sl]
+                                } else {
+                                    g_ma_vreg_rtok[d] = 0
+                                }
+                            }
+                        }
+                    } else if op == IROp.SlotStore {
+                        if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                            let sl = inst.imm
+                            let av = inst.a
+                            if has_fallible {
+                                g_ma_slot_rtok[sl] = g_ma_vreg_rtok[av]
+                                g_ma_slot_rpol[sl] = g_ma_vreg_rpol[av]
+                                g_ma_slot_rblk[sl] = -1
+                                if g_ma_slot_nst[sl] > 1 {
+                                    // Reassigned local: the result is only trusted by a branch in this same block
+                                    g_ma_slot_rblk[sl] = b
+                                    if g_ma_vreg_rtok[av] > 0 {
+                                        if pend_aid >= 0 { ma_forget_fallible(pend_aid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt) }
+                                        pend_aid = g_ma_vreg_rtok[av] - 1
+                                    }
+                                }
+                            }
+                            if g_ma_vreg_aid[av] < 0 && g_ma_vreg_is_lea[av] != 0 && g_ma_vreg_sslot[av] >= 0 {
+                                g_ma_cur_said[sl] = -(g_ma_vreg_sslot[av] + 2)
+                            } else {
+                                g_ma_cur_said[sl] = g_ma_vreg_aid[av]
+                            }
+                            if nw > 0 { ma_mask_copy(g_ma_cur_smask, sl, g_ma_vreg_mask, av, nw) }
+                            g_ma_cur_sst[sl] = ma_vreg_eff_st(av, aid_cnt)
+                            g_ma_cur_sloc[sl] = g_ma_vreg_loc[av]
+                            g_ma_cur_snull[sl] = g_ma_vreg_null[av]
+                            g_ma_cur_soff_st[sl] = g_ma_vreg_off_st[av]
+                            g_ma_cur_soff_val[sl] = g_ma_vreg_off_val[av]
+                            g_ma_cur_sfn[sl] = g_ma_vreg_fn[av]
+                            if g_all_slots[sstart + sl].is_const != 0 && g_ma_vreg_ckn[av] != 0 {
+                                g_ma_cur_sckn[sl] = 1
+                                g_ma_cur_scval[sl] = g_ma_vreg_cval[av]
+                            } else {
+                                g_ma_cur_sckn[sl] = 0
+                            }
+                            if track_ranges && (g_ma_s_cross_bb[sl] != 1 || has_islot_overflow) {
+                                if has_islot_overflow && g_ma_s_cross_bb[sl] == 1 {
+                                    if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = sl; bb_rng_dirty_cnt += 1 }
+                                    else { bb_rng_dirty_ovf = true }
+                                }
+                                let old_sl_hi = g_ma_cur_rhi[sl]
+                                let old_rlt_s = g_ma_cur_rlt_slot[sl]
+                                let old_rlt_o = g_ma_cur_rlt_off[sl]
+                                let eq_s  = g_ma_vreg_req_s[av]
+                                let eq_sc = g_ma_vreg_req_sc[av]
+                                let eq_a  = g_ma_vreg_req_a[av]
+                                g_ma_cur_rlo[sl] = g_ma_vreg_rlo[av]
+                                g_ma_cur_rhi[sl] = g_ma_vreg_rhi[av]
+                                // Monotonic non-increasing update: either non-underflowing self-decrement sl' = sl + eq_a (eq_a < 0)
+                                // or proven av < sl + rlt_o with rlt_o <= 1 (e.g. hi = mid where mid < hi)
+                                var mono_dec: bool = false
+                                var mono_d: i64 = 0
+                                if eq_s == sl && eq_sc == 1 && eq_a < 0 && eq_a > -1000000 && g_ma_vreg_rlo[av] > MA_FIN_LO {
+                                    mono_dec = true; mono_d = eq_a
+                                } else if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] == sl &&
+                                          g_ma_vreg_rlt_o[av] <= 1 && g_ma_vreg_rlt_o[av] > -1000000 {
+                                    mono_dec = true; mono_d = g_ma_vreg_rlt_o[av] - 1
+                                }
+                                if mono_dec {
+                                    // Preserve & tighten sl's existing rlt_slot and DB_4 upper bounds by mono_d <= 0
+                                    if old_rlt_s >= 0 && old_rlt_s != sl && old_rlt_o + mono_d > -1000000 && old_rlt_o + mono_d < 1000000 {
+                                        g_ma_cur_rlt_slot[sl] = old_rlt_s
+                                        g_ma_cur_rlt_off[sl]  = old_rlt_o + mono_d
+                                    } else {
+                                        g_ma_cur_rlt_slot[sl] = -1
+                                        g_ma_cur_rlt_off[sl]  = 0
+                                    }
+                                    let sdb = sl * MA_DB_K
+                                    if g_ma_cur_db[sdb] >= 0 {
+                                        var out_j: i64 = 0
+                                        var dj: i64 = 0
+                                        while dj < MA_DB_K {
+                                            let e = g_ma_cur_db[sdb + dj]
+                                            if e < 0 { break }
+                                            let y = e >> 24
+                                            let no = (e & MA_DB_OFF_MASK) - MA_DB_BIAS + mono_d
+                                            if no > -1000000 && no < 1000000 {
+                                                g_ma_cur_db[sdb + out_j] = (y << 24) | (no + MA_DB_BIAS)
+                                                out_j += 1
+                                            }
+                                            dj += 1
+                                        }
+                                        if out_j < MA_DB_K { g_ma_cur_db[sdb + out_j] = -1 }
+                                    }
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_s[av] != sl {
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, g_ma_vreg_rlt_s[av], g_ma_vreg_rlt_o[av])
+                                    }
+                                } else {
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] != sl {
+                                        g_ma_cur_rlt_slot[sl] = g_ma_vreg_rlt_s[av]
+                                        g_ma_cur_rlt_off[sl]  = g_ma_vreg_rlt_o[av]
+                                        if g_ma_vreg_rlt_s[av] >= 0 {
+                                            g_ma_slot_is_rhs[g_ma_vreg_rlt_s[av]] = 1
+                                            if g_ma_s_cross_bb[sl] == 0 && bb_rlt_cnt < 32 {
+                                                bb_rlt_slots[bb_rlt_cnt] = sl
+                                                bb_rlt_cnt += 1
+                                            }
+                                        }
+                                    } else {
+                                        g_ma_cur_rlt_slot[sl] = -1
+                                        g_ma_cur_rlt_off[sl]  = 0
+                                    }
+                                    g_ma_cur_db[sl * MA_DB_K] = -1
+                                    if g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_s[av] != sl {
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, g_ma_vreg_rlt_s[av], g_ma_vreg_rlt_o[av])
+                                    }
+                                    if eq_s >= 0 && eq_s < scnt && eq_s != sl && eq_sc == 1 &&
+                                       g_ma_s_cross_bb[sl] == 3 && g_ma_s_cross_bb[eq_s] == 3 &&
+                                       (eq_a == 0 || (eq_a > -1000000 && eq_a < 1000000 && g_ma_cur_rlo[eq_s] > MA_FIN_LO && g_ma_cur_rhi[eq_s] < MA_FIN_HI)) {
+                                        // Copy/offset sl = eq_s + eq_a: inherit eq_s DB_4 edges & record sl < eq_s + (eq_a + 1)
+                                        let edb = eq_s * MA_DB_K
+                                        var dj: i64 = 0
+                                        while dj < MA_DB_K {
+                                            let e = g_ma_cur_db[edb + dj]
+                                            if e < 0 { break }
+                                            let y = e >> 24
+                                            if y != sl {
+                                                let no = (e & MA_DB_OFF_MASK) - MA_DB_BIAS + eq_a
+                                                ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, y, no)
+                                            }
+                                            dj += 1
+                                        }
+                                        ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sl, eq_s, eq_a + 1)
+                                    }
+                                }
+                                // Preserve u < sl + o on non-overflowing self-increment sl' = sl + k (k > 0)
+                                let safe_self_inc = (eq_s == sl && eq_sc == 1 && eq_a > 0 && eq_a < 1000000 &&
+                                                     old_sl_hi < MA_FIN_HI - eq_a && g_ma_vreg_rhi[av] < MA_FIN_HI)
+                                // Invalidate any other integer slot whose symbolic upper bound depended on `sl`
+                                if !safe_self_inc && is_cnt > 0 {
+                                    ma_db_inval_dep(sl, is_cnt)
+                                }
+                            } else if is_cnt > 0 {
+                                // Non-tracked slot overwrite: still invalidate dependent islots
+                                ma_db_inval_dep(sl, is_cnt)
+                            }
+                            var br2: i64 = 0
+                            while br2 < bb_rlt_cnt {
+                                let os2 = bb_rlt_slots[br2]
+                                if os2 != sl && g_ma_cur_rlt_slot[os2] == sl {
+                                    g_ma_cur_rlt_slot[os2] = -1
+                                    g_ma_cur_rlt_off[os2]  = 0
+                                }
+                                br2 += 1
+                            }
+                            // Invalidate any allocation whose symbolic size depended on mutated slot `sl`
+                            var ai_inv: i64 = 0
+                            while ai_inv < aid_cnt {
+                                if g_ma_aid_sz_slot[ai_inv] == sl {
+                                    g_ma_aid_sz_slot[ai_inv] = -1
+                                }
+                                ai_inv += 1
+                            }
+                        }
+                    } else if op == IROp.Mov || op == IROp.Cast {
+                        if inst.dst >= 0 && inst.a >= 0 {
+                            let d = inst.dst
+                            let av = inst.a
+                            g_ma_vreg_aid[d] = g_ma_vreg_aid[av]
+                            ma_mask_copy(g_ma_vreg_mask, d, g_ma_vreg_mask, av, nw)
+                            g_ma_vreg_st[d] = g_ma_vreg_st[av]
+                            g_ma_vreg_loc[d] = g_ma_vreg_loc[av]
+                            g_ma_vreg_null[d] = g_ma_vreg_null[av]
+                            g_ma_vreg_off_st[d] = g_ma_vreg_off_st[av]
+                            g_ma_vreg_off_val[d] = g_ma_vreg_off_val[av]
+                            g_ma_vreg_off_lo[d] = g_ma_vreg_off_lo[av]
+                            g_ma_vreg_off_hi[d] = g_ma_vreg_off_hi[av]
+                            g_ma_vreg_off_rlt_s[d] = g_ma_vreg_off_rlt_s[av]
+                            g_ma_vreg_off_rlt_sc[d] = g_ma_vreg_off_rlt_sc[av]
+                            g_ma_vreg_off_rlt_o[d] = g_ma_vreg_off_rlt_o[av]
+                            g_ma_vreg_off_req_s[d] = g_ma_vreg_off_req_s[av]
+                            g_ma_vreg_off_req_sc[d] = g_ma_vreg_off_req_sc[av]
+                            g_ma_vreg_off_req_a[d] = g_ma_vreg_off_req_a[av]
+                            g_ma_vreg_ovf[d] = g_ma_vreg_ovf[av]
+                            g_ma_vreg_fn[d] = g_ma_vreg_fn[av]
+                            g_ma_vreg_sslot[d] = g_ma_vreg_sslot[av]
+                            g_ma_vreg_is_lea[d] = g_ma_vreg_is_lea[av]
+                            g_ma_vreg_ro_len[d] = g_ma_vreg_ro_len[av]
+                            g_ma_vreg_ckn[d] = g_ma_vreg_ckn[av]
+                            g_ma_vreg_cval[d] = g_ma_vreg_cval[av]
+                            g_ma_vreg_rlo[d] = g_ma_vreg_rlo[av]
+                            g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av]
+                            g_ma_vreg_rlt_s[d] = g_ma_vreg_rlt_s[av]
+                            g_ma_vreg_rlt_sc[d] = g_ma_vreg_rlt_sc[av]
+                            g_ma_vreg_rlt_o[d] = g_ma_vreg_rlt_o[av]
+                            g_ma_vreg_req_s[d] = g_ma_vreg_req_s[av]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[av]
+                            g_ma_vreg_req_a[d] = g_ma_vreg_req_a[av]
+                            if track_ranges {
+                                if op == IROp.Mov {
+                                    g_ma_vreg_bin_op[d] = g_ma_vreg_bin_op[av]
+                                    g_ma_vreg_bin_a[d]  = g_ma_vreg_bin_a[av]
+                                    g_ma_vreg_bin_b[d]  = g_ma_vreg_bin_b[av]
+                                } else {
+                                    g_ma_vreg_bin_op[d] = 0
+                                }
+                            }
+                            g_ma_is_zero[d] = g_ma_is_zero[av]
+                            if has_fallible && g_ma_vreg_rtok[av] != 0 {
+                                g_ma_vreg_rtok[d] = g_ma_vreg_rtok[av]
+                                g_ma_vreg_rpol[d] = g_ma_vreg_rpol[av]
+                            }
+                            if op == IROp.Mov && g_ma_is_zero[av] == 0 {
+                                if g_ma_cmp_v[av] >= 0 {
+                                    g_ma_cmp_v[d] = g_ma_cmp_v[av]
+                                    g_ma_cmp_eq[d] = g_ma_cmp_eq[av]
+                                }
+                                if g_ma_cmp_op[av] != 0 {
+                                    g_ma_cmp_op[d] = g_ma_cmp_op[av]
+                                    g_ma_cmp_a[d] = g_ma_cmp_a[av]
+                                    g_ma_cmp_b[d] = g_ma_cmp_b[av]
+                                }
+                            }
+                            if op == IROp.Cast {
+                                // Ptr -> Int: attach provenance taint (and mark escaped for local-lifecycle safety)
+                                if type_is_ptr(inst.imm) && type_is_int(inst.tid) {
+                                    g_ma_vreg_loc[d] = g_ma_vreg_loc[av] | MA_LOC_PTR_INT
+                                    ma_mark_aid_escaped(g_ma_vreg_aid[av], g_ma_vreg_mask, av, aid_cnt)
+                                } else if type_is_int(inst.imm) && type_is_ptr(inst.tid) {
+                                    // Int -> Ptr: verify provenance, diagnose forged/corrupted casts, stamp PRF_SAME_OBJ on clean roundtrip
+                                    if g_ma_is_zero[av] != 0 {
+                                        g_ma_vreg_null[d] = MA_NULL_YES
+                                        g_ma_vreg_loc[d] = 0
+                                    } else if (g_ma_vreg_loc[av] & MA_LOC_PTR_INT_BAD) != 0 {
+                                        g_ma_vreg_loc[d] = g_ma_vreg_loc[av] | MA_LOC_PTR_INT_BAD
+                                        if phase == 1 {
+                                            audit_diag(fi, MA_CAT_PTR_INT, g_mem_strict_static != 0, inst.line, "integer-to-pointer cast with corrupted/cross-object provenance", 0)
+                                        }
+                                    } else if g_ma_vreg_aid[av] < 0 && !ma_mask_nonzero(g_ma_vreg_mask, av, nw) &&
+                                              (g_ma_vreg_loc[av] & (MA_LOC_STACK | MA_LOC_STATIC | MA_LOC_PARAM_PTR | MA_LOC_PTR_INT)) == 0 {
+                                        if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_cval[av] != 0 {
+                                            g_ma_vreg_loc[d] = MA_LOC_PTR_INT_BAD
+                                            if phase == 1 {
+                                                audit_diag(fi, MA_CAT_PTR_INT, g_mem_strict_static != 0, inst.line, "integer-to-pointer cast from non-pointer constant (forged pointer)", 0)
+                                            }
+                                        }
+                                    } else if (g_ma_vreg_loc[av] & MA_LOC_PTR_INT) != 0 && g_ma_vreg_aid[av] >= 0 &&
+                                              g_ma_vreg_off_st[av] != MA_OFF_MAYBE {
+                                        if phase == 1 { inst.proof = inst.proof | PRF_SAME_OBJ }
+                                    }
+                                } else if type_is_int(inst.tid) && type_is_int(inst.imm) {
+                                    // Narrowing cast of dynamic integer can truncate allocation size
+                                    if type_sizeof(inst.tid) < type_sizeof(inst.imm) && g_ma_vreg_ckn[av] == 0 {
+                                        g_ma_vreg_ovf[d] = MA_OVF_MAY
+                                    }
+                                    // Unsigned integer type range tightening
+                                    if type_is_unsigned(inst.tid) {
+                                        let dw = type_sizeof(inst.tid)
+                                        if g_ma_vreg_rlo[d] < 0 { g_ma_vreg_rlo[d] = 0 }
+                                        if dw == 1 && g_ma_vreg_rhi[d] > 255 { g_ma_vreg_rhi[d] = 255 }
+                                        else if dw == 2 && g_ma_vreg_rhi[d] > 65535 { g_ma_vreg_rhi[d] = 65535 }
+                                        else if dw == 4 && g_ma_vreg_rhi[d] > 4294967295 { g_ma_vreg_rhi[d] = 4294967295 }
+                                        if inst.tid == TID_BOOL && g_ma_vreg_rhi[d] > 1 { g_ma_vreg_rhi[d] = 1 }
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == IROp.And || op == IROp.Or || op == IROp.Xor || op == IROp.URem || op == IROp.SRem ||
+                              op == IROp.Shr || op == IROp.Sar || op == IROp.SDiv || op == IROp.UDiv {
+                        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                            let d = inst.dst
+                            let av = inst.a
+                            let bv = inst.b
+                            g_ma_vreg_rlo[d] = MA_INF_LO
+                            g_ma_vreg_rhi[d] = MA_INF_HI
+                            g_ma_vreg_rlt_s[d] = -1
+                            g_ma_vreg_req_s[d] = -1
+                            g_ma_vreg_ckn[d] = 0
+                            if track_ranges {
+                                g_ma_vreg_bin_op[d] = op
+                                g_ma_vreg_bin_a[d]  = av
+                                g_ma_vreg_bin_b[d]  = bv
+                            }
+                            // Pointer-tainted integer bit-tagging (Or low tag, And align-untag, Xor obfuscation)
+                            let a_pi = (g_ma_vreg_loc[av] & MA_LOC_PTR_INT) != 0
+                            let b_pi = (g_ma_vreg_loc[bv] & MA_LOC_PTR_INT) != 0
+                            if a_pi && !b_pi {
+                                g_ma_vreg_aid[d] = g_ma_vreg_aid[av]
+                                ma_mask_copy(g_ma_vreg_mask, d, g_ma_vreg_mask, av, nw)
+                                g_ma_vreg_st[d] = g_ma_vreg_st[av]
+                                g_ma_vreg_loc[d] = g_ma_vreg_loc[av]
+                                g_ma_vreg_null[d] = g_ma_vreg_null[av]
+                                if op == IROp.Or && g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] >= 0 && g_ma_vreg_cval[bv] <= 7 {
+                                    g_ma_vreg_off_st[d] = MA_OFF_NONZERO
+                                    g_ma_vreg_off_val[d] = g_ma_vreg_cval[bv]
+                                } else if op == IROp.And && g_ma_vreg_ckn[bv] != 0 &&
+                                          (g_ma_vreg_cval[bv] == -2 || g_ma_vreg_cval[bv] == -4 || g_ma_vreg_cval[bv] == -8 || g_ma_vreg_cval[bv] == -16) {
+                                    g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                                    g_ma_vreg_off_val[d] = 0
+                                    g_ma_vreg_off_lo[d] = 0
+                                    g_ma_vreg_off_hi[d] = 0
+                                } else {
+                                    g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+                                    g_ma_vreg_off_val[d] = 0
+                                }
+                            } else if a_pi && b_pi {
+                                g_ma_vreg_loc[d] = MA_LOC_PTR_INT | MA_LOC_PTR_INT_BAD
+                                g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+                            }
+                            // Numeric range & symbolic upper-bound tightening (constant + variable RHS)
+                            if op == IROp.And {
+                                if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv])
+                                } else if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_cval[av] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[av])
+                                } else if g_ma_vreg_rlo[bv] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[bv] }
+                                    if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv] + 1
+                                    } else if g_ma_vreg_rlt_s[bv] >= 0 && g_ma_vreg_rlt_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[bv]
+                                    }
+                                } else if g_ma_vreg_rlo[av] >= 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[av] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] }
+                                    if g_ma_vreg_req_s[av] >= 0 && g_ma_vreg_req_sc[av] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[av] + 1
+                                    } else if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av]
+                                    }
+                                }
+                            } else if op == IROp.URem {
+                                if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv] - 1)
+                                } else if g_ma_vreg_rlo[bv] >= 1 {
+                                    g_ma_vreg_rlo[d] = 0
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_rhi[bv] - 1) }
+                                    if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv]
+                                    }
+                                }
+                            } else if op == IROp.SRem {
+                                if g_ma_vreg_rlo[av] >= 0 {
+                                    if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 {
+                                        g_ma_vreg_rlo[d] = 0
+                                        g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_cval[bv] - 1)
+                                    } else if g_ma_vreg_rlo[bv] >= 1 {
+                                        g_ma_vreg_rlo[d] = 0
+                                        if g_ma_vreg_rhi[bv] < MA_INF_HI { g_ma_vreg_rhi[d] = ma_clamp_rng(g_ma_vreg_rhi[bv] - 1) }
+                                        if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+                                            g_ma_vreg_rlt_s[d]  = g_ma_vreg_req_s[bv]
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            g_ma_vreg_rlt_o[d]  = g_ma_vreg_req_a[bv]
+                                        }
+                                    }
+                                }
+                            } else if op == IROp.Shr || op == IROp.Sar || op == IROp.SDiv || op == IROp.UDiv {
+                                var is_half: bool = false
+                                if (op == IROp.Shr || op == IROp.Sar) && g_ma_vreg_ckn[bv] != 0 &&
+                                   g_ma_vreg_cval[bv] >= 0 && g_ma_vreg_cval[bv] < 64 {
+                                    let sh = g_ma_vreg_cval[bv]
+                                    if sh == 1 { is_half = true }
+                                    if g_ma_vreg_rlo[av] >= 0 {
+                                        g_ma_vreg_rlo[d] = g_ma_vreg_rlo[av] >> sh
+                                        if g_ma_vreg_rhi[av] < MA_INF_HI { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] >> sh }
+                                        if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_o[av] <= 0 {
+                                            g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            g_ma_vreg_rlt_o[d]  = 0
+                                        }
+                                    } else if op == IROp.Shr && type_is_unsigned(inst.tid) && sh >= 1 {
+                                        g_ma_vreg_rlo[d] = 0
+                                        g_ma_vreg_rhi[d] = ma_clamp_rng((~0u64 >> (sh as u64)) as i64)
+                                    }
+                                } else if (op == IROp.SDiv || op == IROp.UDiv) && g_ma_vreg_rlo[av] >= 0 && g_ma_vreg_rlo[bv] >= 1 {
+                                    if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] == 2 { is_half = true }
+                                    if g_ma_vreg_rhi[bv] < MA_INF_HI && g_ma_vreg_rhi[bv] > 0 {
+                                        g_ma_vreg_rlo[d] = g_ma_vreg_rlo[av] / g_ma_vreg_rhi[bv]
+                                    } else {
+                                        g_ma_vreg_rlo[d] = 0
+                                    }
+                                    if g_ma_vreg_rhi[av] < MA_INF_HI {
+                                        g_ma_vreg_rhi[d] = g_ma_vreg_rhi[av] / g_ma_vreg_rlo[bv]
+                                    }
+                                    if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_rlt_o[av] <= 0 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = 0
+                                    }
+                                }
+                                // Overflow-proven midpoint Case 1: (lo + hi) >> 1 (or / 2)
+                                if track_ranges && is_half && g_ma_vreg_bin_op[av] == IROp.Add {
+                                    let ma = g_ma_vreg_bin_a[av]
+                                    let mb = g_ma_vreg_bin_b[av]
+                                    if ma >= 0 && mb >= 0 && g_ma_vreg_rlo[ma] >= 0 && g_ma_vreg_rlo[mb] >= 0 &&
+                                       g_ma_vreg_rhi[ma] < MA_INF_HI && g_ma_vreg_rhi[mb] < MA_INF_HI {
+                                        // Both in [0, 2^62 - 1] -> ma + mb <= 2^63 - 2 (strictly overflow-free!)
+                                        var sa_m: i64 = -1; var sb_m: i64 = -1
+                                        if g_ma_vreg_is_lea[ma] == 0 { sa_m = g_ma_vreg_sslot[ma] }
+                                        if g_ma_vreg_is_lea[mb] == 0 { sb_m = g_ma_vreg_sslot[mb] }
+                                        var db_o: i64 = 0
+                                        if sa_m >= 0 && sb_m >= 0 && ma_db_query_lt(g_ma_cur_db, sa_m, scnt, sb_m, &db_o) && db_o <= 1 {
+                                            if g_ma_vreg_rlo[ma] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[ma] }
+                                            if g_ma_vreg_rhi[mb] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[mb] }
+                                            g_ma_vreg_rlt_s[d]  = sb_m
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                            else         { g_ma_vreg_rlt_o[d] = 1 }
+                                        } else if sa_m >= 0 && sb_m >= 0 && ma_db_query_lt(g_ma_cur_db, sb_m, scnt, sa_m, &db_o) && db_o <= 1 {
+                                            if g_ma_vreg_rlo[mb] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[mb] }
+                                            if g_ma_vreg_rhi[ma] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[ma] }
+                                            g_ma_vreg_rlt_s[d]  = sa_m
+                                            g_ma_vreg_rlt_sc[d] = 1
+                                            if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                            else         { g_ma_vreg_rlt_o[d] = 1 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == IROp.Add || op == IROp.Sub {
+                        if inst.dst >= 0 && inst.a >= 0 {
+                            let d = inst.dst
+                            var src_p = inst.a
+                            var off_v = inst.b
+                            let a_has_p = (g_ma_vreg_aid[inst.a] >= 0 || ma_mask_nonzero(g_ma_vreg_mask, inst.a, nw) || g_ma_vreg_loc[inst.a] != 0)
+                            let b_has_p = (inst.b >= 0 && (g_ma_vreg_aid[inst.b] >= 0 || ma_mask_nonzero(g_ma_vreg_mask, inst.b, nw) || g_ma_vreg_loc[inst.b] != 0))
+                            if op == IROp.Add && !a_has_p && b_has_p {
+                                src_p = inst.b
+                                off_v = inst.a
+                            }
+                            g_ma_vreg_aid[d] = g_ma_vreg_aid[src_p]
+                            ma_mask_copy(g_ma_vreg_mask, d, g_ma_vreg_mask, src_p, nw)
+                            g_ma_vreg_st[d] = g_ma_vreg_st[src_p]
+                            g_ma_vreg_loc[d] = g_ma_vreg_loc[src_p]
+                            if a_has_p || b_has_p {
+                                g_ma_vreg_sslot[d] = g_ma_vreg_sslot[src_p]
+                                g_ma_vreg_is_lea[d] = g_ma_vreg_is_lea[src_p]
+                            } else {
+                                g_ma_vreg_sslot[d] = -1
+                                g_ma_vreg_is_lea[d] = 0
+                            }
+                            g_ma_vreg_null[d] = g_ma_vreg_null[src_p]
+                            g_ma_vreg_fn[d] = -1
+                            // Detect cross-object pointer-integer arithmetic (e.g. a + (b - a))
+                            if (a_has_p && b_has_p && inst.b >= 0 &&
+                                g_ma_vreg_aid[inst.a] != g_ma_vreg_aid[inst.b]) ||
+                               ((g_ma_vreg_loc[inst.a] & MA_LOC_PTR_INT_BAD) != 0) ||
+                               (inst.b >= 0 && (g_ma_vreg_loc[inst.b] & MA_LOC_PTR_INT_BAD) != 0) {
+                                g_ma_vreg_loc[d] = g_ma_vreg_loc[d] | MA_LOC_PTR_INT | MA_LOC_PTR_INT_BAD
+                            }
+                            // Pointer offset lattice + dynamic byte-offset range propagation
+                            if a_has_p || b_has_p {
+                                let prev_st = g_ma_vreg_off_st[src_p]
+                                let prev_ov = g_ma_vreg_off_val[src_p]
+                                if off_v >= 0 && g_ma_vreg_ckn[off_v] != 0 && (prev_st == MA_OFF_ZERO || prev_st == MA_OFF_NONZERO) {
+                                    let dv = g_ma_vreg_cval[off_v]
+                                    if prev_st == MA_OFF_NONZERO && prev_ov == 0 {
+                                        g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+                                        g_ma_vreg_off_val[d] = 0
+                                        g_ma_vreg_off_lo[d] = MA_INF_LO
+                                        g_ma_vreg_off_hi[d] = MA_INF_HI
+                                    } else {
+                                        var nv = prev_ov + dv
+                                        if op == IROp.Sub { nv = prev_ov - dv }
+                                        g_ma_vreg_off_val[d] = nv
+                                        let cv = ma_clamp_rng(nv)
+                                        g_ma_vreg_off_lo[d] = cv
+                                        g_ma_vreg_off_hi[d] = cv
+                                        if nv == 0 { g_ma_vreg_off_st[d] = MA_OFF_ZERO }
+                                        else       { g_ma_vreg_off_st[d] = MA_OFF_NONZERO }
+                                    }
+                                    g_ma_vreg_off_rlt_s[d] = -1
+                                    g_ma_vreg_off_req_s[d] = -1
+                                } else {
+                                    g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+                                    if prev_st == MA_OFF_MAYBE && prev_ov > 0 && off_v >= 0 && g_ma_vreg_ckn[off_v] != 0 {
+                                        if op == IROp.Add { g_ma_vreg_off_val[d] = prev_ov + g_ma_vreg_cval[off_v] }
+                                        else              { g_ma_vreg_off_val[d] = prev_ov - g_ma_vreg_cval[off_v] }
+                                    } else {
+                                        g_ma_vreg_off_val[d] = 0
+                                    }
+                                    if off_v >= 0 {
+                                        let p_lo = g_ma_vreg_off_lo[src_p]
+                                        let p_hi = g_ma_vreg_off_hi[src_p]
+                                        if op == IROp.Add {
+                                            g_ma_vreg_off_lo[d] = ma_rng_add(p_lo, g_ma_vreg_rlo[off_v])
+                                            g_ma_vreg_off_hi[d] = ma_rng_add(p_hi, g_ma_vreg_rhi[off_v])
+                                            if prev_st == MA_OFF_ZERO {
+                                                g_ma_vreg_off_rlt_s[d]  = g_ma_vreg_rlt_s[off_v]
+                                                g_ma_vreg_off_rlt_sc[d] = g_ma_vreg_rlt_sc[off_v]
+                                                g_ma_vreg_off_rlt_o[d]  = g_ma_vreg_rlt_o[off_v]
+                                                g_ma_vreg_off_req_s[d]  = g_ma_vreg_req_s[off_v]
+                                                g_ma_vreg_off_req_sc[d] = g_ma_vreg_req_sc[off_v]
+                                                g_ma_vreg_off_req_a[d]  = g_ma_vreg_req_a[off_v]
+                                            } else {
+                                                g_ma_vreg_off_rlt_s[d] = -1
+                                                g_ma_vreg_off_req_s[d] = -1
+                                            }
+                                        } else {
+                                            g_ma_vreg_off_lo[d] = ma_rng_sub(p_lo, g_ma_vreg_rhi[off_v])
+                                            g_ma_vreg_off_hi[d] = ma_rng_sub(p_hi, g_ma_vreg_rlo[off_v])
+                                            g_ma_vreg_off_rlt_s[d] = -1
+                                            g_ma_vreg_off_req_s[d] = -1
+                                        }
+                                    } else {
+                                        g_ma_vreg_off_lo[d] = MA_INF_LO
+                                        g_ma_vreg_off_hi[d] = MA_INF_HI
+                                        g_ma_vreg_off_rlt_s[d] = -1
+                                        g_ma_vreg_off_req_s[d] = -1
+                                    }
+                                }
+                            } else {
+                                g_ma_vreg_off_st[d] = MA_OFF_ZERO
+                                g_ma_vreg_off_val[d] = 0
+                                g_ma_vreg_off_lo[d] = 0
+                                g_ma_vreg_off_hi[d] = 0
+                                g_ma_vreg_off_rlt_s[d] = -1
+                                g_ma_vreg_off_req_s[d] = -1
+                            }
+                            // Numeric interval + symbolic linear relation + overflow check
+                            g_ma_vreg_rlt_s[d] = -1
+                            g_ma_vreg_req_s[d] = -1
+                            if inst.b >= 0 {
+                                let av = inst.a; let bv = inst.b
+                                if track_ranges {
+                                    g_ma_vreg_bin_op[d] = op
+                                    g_ma_vreg_bin_a[d]  = av
+                                    g_ma_vreg_bin_b[d]  = bv
+                                }
+                                if op == IROp.Add {
+                                    g_ma_vreg_rlo[d] = ma_rng_add(g_ma_vreg_rlo[av], g_ma_vreg_rlo[bv])
+                                    g_ma_vreg_rhi[d] = ma_rng_add(g_ma_vreg_rhi[av], g_ma_vreg_rhi[bv])
+                                    if g_ma_vreg_req_s[av] >= 0 && g_ma_vreg_ckn[bv] != 0 {
+                                        g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[av]
+                                        g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[av]
+                                        g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[av] + g_ma_vreg_cval[bv]
+                                    } else if g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_ckn[av] != 0 {
+                                        g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[bv]
+                                        g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[bv]
+                                        g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[bv] + g_ma_vreg_cval[av]
+                                    }
+                                    if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_ckn[bv] != 0 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av] + g_ma_vreg_cval[bv]
+                                    }
+                                    // Overflow-proven midpoint Case 2: lo + ((hi - lo) >> 1) or lo + ((hi - lo) / 2)
+                                    if track_ranges && !a_has_p && !b_has_p {
+                                        var lo_v = av; var hv = bv
+                                        var hop = g_ma_vreg_bin_op[hv]
+                                        if hop != IROp.Shr && hop != IROp.Sar && hop != IROp.SDiv && hop != IROp.UDiv {
+                                            lo_v = bv; hv = av; hop = g_ma_vreg_bin_op[hv]
+                                        }
+                                        if (hop == IROp.Shr || hop == IROp.Sar || hop == IROp.SDiv || hop == IROp.UDiv) {
+                                            let hb_rhs = g_ma_vreg_bin_b[hv]
+                                            let is_h2 = (hb_rhs >= 0 && g_ma_vreg_ckn[hb_rhs] != 0 &&
+                                                         (((hop == IROp.Shr || hop == IROp.Sar) && g_ma_vreg_cval[hb_rhs] == 1) ||
+                                                          ((hop == IROp.SDiv || hop == IROp.UDiv) && g_ma_vreg_cval[hb_rhs] == 2)))
+                                            let diff_v = g_ma_vreg_bin_a[hv]
+                                            if is_h2 && diff_v >= 0 && g_ma_vreg_bin_op[diff_v] == IROp.Sub {
+                                                let hi_v = g_ma_vreg_bin_a[diff_v]
+                                                let lo2_v = g_ma_vreg_bin_b[diff_v]
+                                                var s_lo: i64 = -1; var s_lo2: i64 = -1; var s_hi: i64 = -1
+                                                if g_ma_vreg_is_lea[lo_v] == 0 { s_lo = g_ma_vreg_sslot[lo_v] }
+                                                if lo2_v >= 0 && g_ma_vreg_is_lea[lo2_v] == 0 { s_lo2 = g_ma_vreg_sslot[lo2_v] }
+                                                if hi_v >= 0 && g_ma_vreg_is_lea[hi_v] == 0 { s_hi = g_ma_vreg_sslot[hi_v] }
+                                                if (lo2_v == lo_v || (s_lo >= 0 && s_lo == s_lo2)) && hi_v >= 0 &&
+                                                   g_ma_vreg_rlo[lo_v] >= 0 {
+                                                    var db_o: i64 = 0
+                                                    if s_lo >= 0 && s_hi >= 0 &&
+                                                       ma_db_query_lt(g_ma_cur_db, s_lo, scnt, s_hi, &db_o) && db_o <= 1 {
+                                                        if g_ma_vreg_rlo[lo_v] > g_ma_vreg_rlo[d] { g_ma_vreg_rlo[d] = g_ma_vreg_rlo[lo_v] }
+                                                        if g_ma_vreg_rhi[hi_v] < g_ma_vreg_rhi[d] { g_ma_vreg_rhi[d] = g_ma_vreg_rhi[hi_v] }
+                                                        g_ma_vreg_rlt_s[d]  = s_hi
+                                                        g_ma_vreg_rlt_sc[d] = 1
+                                                        if db_o <= 0 { g_ma_vreg_rlt_o[d] = 0 }
+                                                        else         { g_ma_vreg_rlt_o[d] = 1 }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    g_ma_vreg_rlo[d] = ma_rng_sub(g_ma_vreg_rlo[av], g_ma_vreg_rhi[bv])
+                                    g_ma_vreg_rhi[d] = ma_rng_sub(g_ma_vreg_rhi[av], g_ma_vreg_rlo[bv])
+                                    if g_ma_vreg_req_s[av] >= 0 && g_ma_vreg_ckn[bv] != 0 {
+                                        g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[av]
+                                        g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[av]
+                                        g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[av] - g_ma_vreg_cval[bv]
+                                    }
+                                    if g_ma_vreg_rlt_s[av] >= 0 && g_ma_vreg_rlt_sc[av] == 1 && g_ma_vreg_ckn[bv] != 0 {
+                                        g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                                        g_ma_vreg_rlt_sc[d] = 1
+                                        g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av] - g_ma_vreg_cval[bv]
+                                    }
+                                }
+                                if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_ckn[bv] != 0 {
+                                    let ca = g_ma_vreg_cval[av]
+                                    let cb = g_ma_vreg_cval[bv]
+                                    g_ma_vreg_ckn[d] = 1
+                                    var ovf_now: bool = false
+                                    if op == IROp.Add { ovf_now = ma_add_ovf(ca, cb); g_ma_vreg_cval[d] = ca + cb }
+                                    else              { ovf_now = ma_sub_ovf(ca, cb); g_ma_vreg_cval[d] = ca - cb }
+                                    if ovf_now || g_ma_vreg_ovf[av] == MA_OVF_DEF || g_ma_vreg_ovf[bv] == MA_OVF_DEF {
+                                        g_ma_vreg_ovf[d] = MA_OVF_DEF
+                                    } else {
+                                        g_ma_vreg_ovf[d] = MA_OVF_NONE
+                                    }
+                                } else {
+                                    g_ma_vreg_ckn[d] = 0
+                                    if g_ma_vreg_ovf[av] == MA_OVF_DEF || g_ma_vreg_ovf[bv] == MA_OVF_DEF {
+                                        g_ma_vreg_ovf[d] = MA_OVF_DEF
+                                    } else if g_ma_vreg_ovf[av] == MA_OVF_NONE && g_ma_vreg_ovf[bv] == MA_OVF_NONE &&
+                                              g_ma_vreg_rlo[av] > MA_FIN_LO && g_ma_vreg_rhi[av] < MA_FIN_HI &&
+                                              g_ma_vreg_rlo[bv] > MA_FIN_LO && g_ma_vreg_rhi[bv] < MA_FIN_HI {
+                                        g_ma_vreg_ovf[d] = MA_OVF_NONE
+                                    } else {
+                                        g_ma_vreg_ovf[d] = MA_OVF_MAY
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == IROp.Mul || op == IROp.Shl {
+                        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                            let d = inst.dst
+                            let av = inst.a; let bv = inst.b
+                            g_ma_vreg_rlo[d] = MA_INF_LO
+                            g_ma_vreg_rhi[d] = MA_INF_HI
+                            g_ma_vreg_rlt_s[d] = -1
+                            g_ma_vreg_req_s[d] = -1
+                            g_ma_vreg_ckn[d] = 0
+                            if track_ranges {
+                                g_ma_vreg_bin_op[d] = op
+                                g_ma_vreg_bin_a[d]  = av
+                                g_ma_vreg_bin_b[d]  = bv
+                            }
+                            // Compute positive constant multiplier `sc` if available (Mul by const or Shl by const)
+                            var sc: i64 = 0
+                            var var_v: i64 = -1
+                            if op == IROp.Mul {
+                                if g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] > 0 && g_ma_vreg_cval[bv] <= 65536 {
+                                    sc = g_ma_vreg_cval[bv]; var_v = av
+                                } else if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_cval[av] > 0 && g_ma_vreg_cval[av] <= 65536 {
+                                    sc = g_ma_vreg_cval[av]; var_v = bv
+                                }
+                            } else if op == IROp.Shl && g_ma_vreg_ckn[bv] != 0 && g_ma_vreg_cval[bv] >= 0 && g_ma_vreg_cval[bv] <= 16 {
+                                sc = 1 << g_ma_vreg_cval[bv]; var_v = av
+                            }
+                            if sc > 0 && var_v >= 0 {
+                                let vlo = g_ma_vreg_rlo[var_v]
+                                let vhi = g_ma_vreg_rhi[var_v]
+                                if vlo > MA_INF_LO / sc && vlo < MA_INF_HI / sc { g_ma_vreg_rlo[d] = ma_clamp_rng(vlo * sc) }
+                                if vhi > MA_INF_LO / sc && vhi < MA_INF_HI / sc { g_ma_vreg_rhi[d] = ma_clamp_rng(vhi * sc) }
+                                if g_ma_vreg_rlt_s[var_v] >= 0 && g_ma_vreg_rlt_sc[var_v] == 1 {
+                                    g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[var_v]
+                                    g_ma_vreg_rlt_sc[d] = sc
+                                    g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[var_v]
+                                }
+                                if g_ma_vreg_req_s[var_v] >= 0 && g_ma_vreg_req_sc[var_v] == 1 {
+                                    g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[var_v]
+                                    g_ma_vreg_req_sc[d] = sc
+                                    g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[var_v] * sc
+                                }
+                            }
+                            if g_ma_vreg_ckn[av] != 0 && g_ma_vreg_ckn[bv] != 0 {
+                                let ca = g_ma_vreg_cval[av]
+                                let cb = g_ma_vreg_cval[bv]
+                                g_ma_vreg_ckn[d] = 1
+                                var ovf_now: bool = false
+                                if op == IROp.Mul {
+                                    ovf_now = ma_mul_ovf(ca, cb)
+                                    g_ma_vreg_cval[d] = ca * cb
+                                } else {
+                                    ovf_now = ma_shl_ovf(ca, cb)
+                                    if cb >= 0 && cb < 64 { g_ma_vreg_cval[d] = ca << cb }
+                                    else                  { g_ma_vreg_cval[d] = 0 }
+                                }
+                                let cv = ma_clamp_rng(g_ma_vreg_cval[d])
+                                g_ma_vreg_rlo[d] = cv; g_ma_vreg_rhi[d] = cv
+                                if g_ma_vreg_cval[d] == 0 { g_ma_is_zero[d] = 1 }
+                                if ovf_now || g_ma_vreg_ovf[av] == MA_OVF_DEF || g_ma_vreg_ovf[bv] == MA_OVF_DEF {
+                                    g_ma_vreg_ovf[d] = MA_OVF_DEF
+                                } else {
+                                    g_ma_vreg_ovf[d] = MA_OVF_NONE
+                                }
+                            } else {
+                                if g_ma_vreg_ovf[av] == MA_OVF_DEF || g_ma_vreg_ovf[bv] == MA_OVF_DEF {
+                                    g_ma_vreg_ovf[d] = MA_OVF_DEF
+                                } else if sc > 0 && var_v >= 0 && g_ma_vreg_ovf[var_v] == MA_OVF_NONE &&
+                                          g_ma_vreg_rlo[var_v] >= 0 && g_ma_vreg_rhi[var_v] < MA_FIN_HI &&
+                                          g_ma_vreg_rhi[var_v] <= MA_MAX_ALLOC_BYTES / sc {
+                                    g_ma_vreg_ovf[d] = MA_OVF_NONE
+                                } else {
+                                    g_ma_vreg_ovf[d] = MA_OVF_MAY
+                                }
+                            }
+                        }
+                    } else if op == IROp.BitNot {
+                        if inst.dst >= 0 && inst.a >= 0 {
+                            let d = inst.dst
+                            let av = inst.a
+                            if g_ma_vreg_ckn[av] != 0 {
+                                g_ma_vreg_ckn[d] = 1
+                                g_ma_vreg_cval[d] = ~g_ma_vreg_cval[av]
+                                let cv = ma_clamp_rng(g_ma_vreg_cval[d])
+                                g_ma_vreg_rlo[d] = cv
+                                g_ma_vreg_rhi[d] = cv
+                            }
+                        }
+                    } else if op == IROp.Neg {
+                        if inst.dst >= 0 && inst.a >= 0 {
+                            let d = inst.dst
+                            let av = inst.a
+                            g_ma_vreg_rlo[d] = ma_rng_sub(0, g_ma_vreg_rhi[av])
+                            g_ma_vreg_rhi[d] = ma_rng_sub(0, g_ma_vreg_rlo[av])
+                            if g_ma_vreg_ckn[av] != 0 {
+                                g_ma_vreg_ckn[d] = 1
+                                g_ma_vreg_cval[d] = -g_ma_vreg_cval[av]
+                                if g_ma_vreg_cval[av] == (-9223372036854775807 - 1) {
+                                    g_ma_vreg_ovf[d] = MA_OVF_DEF
+                                }
+                            }
+                        }
+                    } else if op == IROp.Select {
+                        if inst.dst >= 0 && inst.b >= 0 && inst.aux >= 0 {
+                            let d = inst.dst
+                            ma_mask_copy(g_ma_vreg_mask, d, g_ma_vreg_mask, inst.b, nw)
+                            ma_mask_or_into(g_ma_vreg_mask, d, g_ma_vreg_mask, inst.aux, nw)
+                            g_ma_vreg_aid[d] = g_ma_vreg_aid[inst.b]
+                            if g_ma_vreg_aid[d] < 0 { g_ma_vreg_aid[d] = g_ma_vreg_aid[inst.aux] }
+                            g_ma_vreg_st[d] = ma_vreg_eff_st(inst.b, aid_cnt) | ma_vreg_eff_st(inst.aux, aid_cnt)
+                            g_ma_vreg_loc[d] = g_ma_vreg_loc[inst.b] | g_ma_vreg_loc[inst.aux]
+                            g_ma_vreg_null[d] = g_ma_vreg_null[inst.b] | g_ma_vreg_null[inst.aux]
+                            var slo = g_ma_vreg_rlo[inst.b]
+                            if g_ma_vreg_rlo[inst.aux] < slo { slo = g_ma_vreg_rlo[inst.aux] }
+                            var shi = g_ma_vreg_rhi[inst.b]
+                            if g_ma_vreg_rhi[inst.aux] > shi { shi = g_ma_vreg_rhi[inst.aux] }
+                            g_ma_vreg_rlo[d] = slo; g_ma_vreg_rhi[d] = shi
+                            if g_ma_vreg_off_st[inst.b] == g_ma_vreg_off_st[inst.aux] && g_ma_vreg_off_val[inst.b] == g_ma_vreg_off_val[inst.aux] {
+                                g_ma_vreg_off_st[d] = g_ma_vreg_off_st[inst.b]
+                                g_ma_vreg_off_val[d] = g_ma_vreg_off_val[inst.b]
+                            } else {
+                                g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+                                g_ma_vreg_off_val[d] = 0
+                            }
+                            if g_ma_vreg_fn[inst.b] == g_ma_vreg_fn[inst.aux] { g_ma_vreg_fn[d] = g_ma_vreg_fn[inst.b] }
+                            else { g_ma_vreg_fn[d] = -2 }
+                        }
+                    } else if op == IROp.LNot {
+                        if inst.dst >= 0 && inst.a >= 0 {
+                            if has_fallible {
+                                g_ma_vreg_rtok[inst.dst] = g_ma_vreg_rtok[inst.a]
+                                g_ma_vreg_rpol[inst.dst] = ma_flip_when(g_ma_vreg_rpol[inst.a])
+                            }
+                            if g_ma_cmp_v[inst.a] >= 0 {
+                                g_ma_cmp_v[inst.dst] = g_ma_cmp_v[inst.a]
+                                g_ma_cmp_eq[inst.dst] = 1 - g_ma_cmp_eq[inst.a]
+                            }
+                            if g_ma_cmp_op[inst.a] != 0 {
+                                g_ma_cmp_op[inst.dst] = ma_invert_cmp_op(g_ma_cmp_op[inst.a])
+                                g_ma_cmp_a[inst.dst] = g_ma_cmp_a[inst.a]
+                                g_ma_cmp_b[inst.dst] = g_ma_cmp_b[inst.a]
+                            }
+                        }
+                    } else if op == IROp.Eq || op == IROp.Ne || op == IROp.SLt || op == IROp.SLe ||
+                              op == IROp.SGt || op == IROp.SGe || op == IROp.ULt || op == IROp.ULe ||
+                              op == IROp.UGt || op == IROp.UGe {
+                        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                            g_ma_cmp_op[inst.dst] = op
+                            g_ma_cmp_a[inst.dst] = inst.a
+                            g_ma_cmp_b[inst.dst] = inst.b
+                            if op == IROp.Eq || op == IROp.Ne {
+                                if g_ma_is_zero[inst.b] != 0 {
+                                    g_ma_cmp_v[inst.dst] = inst.a
+                                    g_ma_cmp_eq[inst.dst] = (op == IROp.Eq) as i64
+                                } else if g_ma_is_zero[inst.a] != 0 {
+                                    g_ma_cmp_v[inst.dst] = inst.b
+                                    g_ma_cmp_eq[inst.dst] = (op == IROp.Eq) as i64
+                                }
+                            }
+                        }
+                    } else if op == IROp.BoundsTrap {
+                        if inst.a >= 0 && inst.b >= 0 {
+                            let iv_lo = g_ma_vreg_rlo[inst.a]
+                            let iv_hi = g_ma_vreg_rhi[inst.a]
+                            let lv_lo = g_ma_vreg_rlo[inst.b]
+                            let lv_hi = g_ma_vreg_rhi[inst.b]
+                            var b_slot: i64 = -1
+                            if g_ma_vreg_is_lea[inst.b] == 0 { b_slot = g_ma_vreg_sslot[inst.b] }
+                            var is_oob_err: bool = false
+                            var proven_ib: bool = false
+                            if lv_hi >= 0 && lv_hi < MA_FIN_HI && (iv_lo >= lv_hi || (iv_hi < MA_FIN_HI && iv_hi < 0)) {
+                                is_oob_err = true
+                                if phase == 1 { audit_diag(fi, MA_CAT_OOB, true, inst.line, "compile-time index out of bounds", 0) }
+                            } else if iv_lo >= 0 && lv_lo >= 0 && iv_hi < MA_FIN_HI && iv_hi < lv_lo {
+                                proven_ib = true
+                            } else if iv_lo >= 0 && b_slot >= 0 && g_ma_vreg_rlt_s[inst.a] == b_slot &&
+                                      g_ma_vreg_rlt_sc[inst.a] == 1 && g_ma_vreg_rlt_o[inst.a] <= 0 {
+                                proven_ib = true
+                            } else if b_slot >= 0 && g_ma_vreg_req_s[inst.a] == b_slot &&
+                                      g_ma_vreg_req_sc[inst.a] == 1 && g_ma_vreg_req_a[inst.a] >= 0 {
+                                is_oob_err = true
+                                if phase == 1 { audit_diag(fi, MA_CAT_OOB, true, inst.line, "compile-time symbolic index out of bounds", 0) }
+                            } else if iv_lo >= 0 && b_slot >= 0 {
+                                // Sparse Pentagon DB_4 depth-2 transitive bounds proof
+                                var db_o: i64 = 0
+                                if g_ma_vreg_req_s[inst.a] >= 0 && g_ma_vreg_req_sc[inst.a] == 1 &&
+                                   ma_db_query_lt(g_ma_cur_db, g_ma_vreg_req_s[inst.a], scnt, b_slot, &db_o) &&
+                                   db_o + g_ma_vreg_req_a[inst.a] <= 0 {
+                                    proven_ib = true
+                                } else if g_ma_vreg_rlt_s[inst.a] >= 0 && g_ma_vreg_rlt_sc[inst.a] == 1 &&
+                                          ma_db_query_lt(g_ma_cur_db, g_ma_vreg_rlt_s[inst.a], scnt, b_slot, &db_o) &&
+                                          g_ma_vreg_rlt_o[inst.a] + db_o - 1 <= 0 {
+                                    proven_ib = true
+                                }
+                            }
+                            if proven_ib && phase == 1 { inst.proof = inst.proof | PRF_INBOUNDS }
+                            // Passing BoundsTrap dominates the immediately following address arithmetic & same-BB uses
+                            if !is_oob_err {
+                                if g_ma_vreg_rlo[inst.a] < 0 { g_ma_vreg_rlo[inst.a] = 0 }
+                                if lv_hi > 0 && lv_hi < MA_FIN_HI && lv_hi - 1 < g_ma_vreg_rhi[inst.a] {
+                                    g_ma_vreg_rhi[inst.a] = lv_hi - 1
+                                }
+                                if b_slot >= 0 {
+                                    g_ma_vreg_rlt_s[inst.a]  = b_slot
+                                    g_ma_vreg_rlt_sc[inst.a] = 1
+                                    g_ma_vreg_rlt_o[inst.a]  = 0
+                                    if g_ma_vreg_is_lea[inst.a] == 0 && g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt {
+                                        let sa_bt = g_ma_vreg_sslot[inst.a]
+                                        if has_islot_overflow && g_ma_s_cross_bb[sa_bt] == 1 {
+                                            if bb_rng_dirty_cnt < 64 { bb_rng_dirty[bb_rng_dirty_cnt] = sa_bt; bb_rng_dirty_cnt += 1 }
+                                            else { bb_rng_dirty_ovf = true }
+                                        }
+                                        if g_ma_cur_rlo[sa_bt] < 0 { g_ma_cur_rlo[sa_bt] = 0 }
+                                        if lv_hi > 0 && lv_hi < MA_FIN_HI && lv_hi - 1 < g_ma_cur_rhi[sa_bt] {
+                                            g_ma_cur_rhi[sa_bt] = lv_hi - 1
+                                        }
+                                        if sa_bt != b_slot {
+                                            ma_db_add(g_ma_cur_db, g_ma_cur_rlt_slot, g_ma_cur_rlt_off, sa_bt, b_slot, 0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if op == IROp.Load || op == IROp.LoadIdx || op == IROp.Store || op == IROp.StoreIdx ||
+                              (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) || op == IROp.Memcpy || op == IROp.Memzero {
+                        ctx.hf_cnt = hf_cnt
+                        ctx.bb_rng_dirty_cnt = bb_rng_dirty_cnt
+                        ctx.bb_rng_dirty_ovf = bb_rng_dirty_ovf
+                        ma_audit_mem_op(&ctx, inst, op)
+                        hf_cnt = ctx.hf_cnt
+                        bb_rng_dirty_cnt = ctx.bb_rng_dirty_cnt
+                        bb_rng_dirty_ovf = ctx.bb_rng_dirty_ovf
+                    } else if op == IROp.Arg {
+                        pass_arg_reserve(acnt + 1)
+                        g_pass_arg_a[acnt] = inst.a
+                        g_pass_arg_b[acnt] = inst.tid
+                        acnt += 1
+                    } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                        ctx.hf_cnt = hf_cnt
+                        ma_audit_call_op(&ctx, b, k, inst, op, acnt)
+                        hf_cnt = ctx.hf_cnt
+                        acnt = 0
+                    } else if op == IROp.Ret {
+                        ctx.hf_cnt = hf_cnt
+                        ma_audit_ret_op(&ctx, inst)
+                    }
+                    k += 1
+                }
+
+                // Propagate block exit state into successor blocks (with null/realloc & O(1) numeric range branch refinement)
+                if phase == 0 {
+                    ctx.hf_cnt = hf_cnt
+                    any_changed += ma_audit_propagate_succs(&ctx, b, kend, pend_aid)
+                }
+                if bb_rng_dirty_ovf {
+                    var us: i64 = 0
+                    while us < scnt {
+                        if g_ma_s_cross_bb[us] == 1 {
+                            g_ma_cur_rlo[us] = MA_INF_LO
+                            g_ma_cur_rhi[us] = MA_INF_HI
+                            g_ma_cur_rlt_slot[us] = -1
+                            g_ma_cur_rlt_off[us] = 0
+                            g_ma_cur_db[us * MA_DB_K] = -1
+                        }
+                        us += 1
+                    }
+                } else if bb_rng_dirty_cnt > 0 {
+                    var di: i64 = 0
+                    while di < bb_rng_dirty_cnt {
+                        let us = bb_rng_dirty[di]
+                        g_ma_cur_rlo[us] = MA_INF_LO
+                        g_ma_cur_rhi[us] = MA_INF_HI
+                        g_ma_cur_rlt_slot[us] = -1
+                        g_ma_cur_rlt_off[us] = 0
+                        g_ma_cur_db[us * MA_DB_K] = -1
+                        di += 1
+                    }
+                }
+                ri += 1
+            }
+            if any_changed == 0 { break }
+            iter += 1
+        }
+        phase += 1
+    }
+
+    ma_audit_finalize_fn(fi, start, cnt, vc, sstart, scnt, blk_cnt, rpo_cnt, aid_cnt, has_deref, has_res_or_lock, &param_aid[0])
+}

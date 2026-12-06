@@ -1,0 +1,932 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- W2.4: General Levelized 4-Lane Loop-Carried Bottom-Up/Top-Down SLP ---
+// Vectorizes pure-ALU single-BB counted loops operating on 4*G (1 <= G <= 6) loop-carried
+// u32/i32/f32 state variables into 128-bit baseline SIMD (VAdd/VSub/VMul/VDiv/VAnd/VOr/VXor/
+// VShlI/VShrI/VSarI/VShuf), packing once on entry and unpacking once on exit.
+struct SLPV4Dag {
+    ncnt:     i64,
+    op:       [384]i64,   // -1 = INPUT(a=state_idx), -2 = INV(a=vreg), else IROp.*
+    a:        [384]i64,
+    b:        [384]i64,
+    imm:      [384]i64,
+    lvl:      [384]i64,
+    hash:     [384]u64,
+    vec:      [384]i64,
+    lane:     [384]i64,
+    done:     [384]i64,
+    em_cnt:   i64,
+    em_op:    [256]i64,
+    em_dst:   [256]i64,
+    em_a:     [256]i64,
+    em_b:     [256]i64,
+    em_imm:   [256]i64,
+    sh_cnt:   i64,
+    sh_vec:   [64]i64,
+    sh_mask:  [64]i64,
+    sh_dst:   [64]i64,
+    sp_cnt:   i64,
+    sp_src:   [16]i64,
+    sp_dst:   [16]i64,
+    grp_cnt:  i64,
+    grp_st:   [24]i64,    // g*4 + l -> state_idx
+    grp_vec:  [6]i64,
+}
+var g_slp4: SLPV4Dag
+
+fn opt_slp4_mix(x: u64) -> u64 {
+    var z = x ^ (x >> 30)
+    z = z * 0xBF58476D1CE4E5B9u64
+    z = z ^ (z >> 27)
+    z = z * 0x94D049BB133111EBu64
+    return z ^ (z >> 31)
+}
+
+fn opt_slp4_is_comm(op: i64) -> bool {
+    return op == IROp.Add || op == IROp.And || op == IROp.Or || op == IROp.Xor ||
+           op == IROp.FAdd || op == IROp.FMul
+}
+
+fn opt_slp4_emit(d: *SLPV4Dag, op: i64, dst: i64, a: i64, b: i64, imm: i64) -> bool {
+    if d.em_cnt >= 256 { return false }
+    let i = d.em_cnt
+    d.em_op[i] = op; d.em_dst[i] = dst; d.em_a[i] = a; d.em_b[i] = b; d.em_imm[i] = imm
+    d.em_cnt = i + 1
+    return true
+}
+
+fn opt_slp4_resolve_tuple(d: *SLPV4Dag, p0: i64, p1: i64, p2: i64, p3: i64, vc: *i64) -> i64 {
+    var ps: [4]i64
+    ps[0] = p0; ps[1] = p1; ps[2] = p2; ps[3] = p3
+    // Case 1: Identical invariant leaf -> VSplat (cached)
+    if p0 == p1 && p1 == p2 && p2 == p3 && d.op[p0] == -2 {
+        let sv = d.a[p0]
+        var si: i64 = 0
+        while si < d.sp_cnt {
+            if d.sp_src[si] == sv { return d.sp_dst[si] }
+            si += 1
+        }
+        let nv = *vc; *vc += 1
+        if !opt_slp4_emit(d, IROp.VSplat, nv, sv, -1, 0) { return -1 }
+        if d.sp_cnt < 16 { d.sp_src[d.sp_cnt] = sv; d.sp_dst[d.sp_cnt] = nv; d.sp_cnt += 1 }
+        return nv
+    }
+    // Case 2: All 4 already belong to the SAME vector V -> identity or cached VShuf
+    let v0 = d.vec[p0]
+    if v0 >= 0 && d.vec[p1] == v0 && d.vec[p2] == v0 && d.vec[p3] == v0 {
+        let mask = (d.lane[p0] & 3) | ((d.lane[p1] & 3) << 2) | ((d.lane[p2] & 3) << 4) | ((d.lane[p3] & 3) << 6)
+        if mask == 0xE4 { return v0 }
+        var ci: i64 = 0
+        while ci < d.sh_cnt {
+            if d.sh_vec[ci] == v0 && d.sh_mask[ci] == mask { return d.sh_dst[ci] }
+            ci += 1
+        }
+        let nv = *vc; *vc += 1
+        if !opt_slp4_emit(d, IROp.VShuf, nv, v0, -1, mask) { return -1 }
+        if d.sh_cnt < 64 { d.sh_vec[d.sh_cnt] = v0; d.sh_mask[d.sh_cnt] = mask; d.sh_dst[d.sh_cnt] = nv; d.sh_cnt += 1 }
+        return nv
+    }
+    // Case 3: All 4 are distinct unassigned INPUT leaves -> form a new 4-lane state vector group
+    if d.op[p0] == -1 && d.op[p1] == -1 && d.op[p2] == -1 && d.op[p3] == -1 &&
+       d.vec[p0] < 0 && d.vec[p1] < 0 && d.vec[p2] < 0 && d.vec[p3] < 0 &&
+       p0 != p1 && p0 != p2 && p0 != p3 && p1 != p2 && p1 != p3 && p2 != p3 &&
+       d.grp_cnt < 6 {
+        let g = d.grp_cnt
+        let gv = *vc; *vc += 1
+        d.grp_vec[g] = gv
+        var l: i64 = 0
+        while l < 4 {
+            let pn = ps[l]
+            d.grp_st[g * 4 + l] = d.a[pn]
+            d.vec[pn] = gv
+            d.lane[pn] = l
+            l += 1
+        }
+        d.grp_cnt = g + 1
+        return gv
+    }
+    return -1
+}
+
+@inline(never)
+fn opt_slp_v4_loop_once(fi: i64) -> i64 {
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_opt_level < 2 || g_opt_size != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
+    if cnt < 16 || lc <= 0 || opt_fn_over_budget(start, cnt, 3500) { return 0 }
+    // Fast O(N) bail: require >= 12 pure 32-bit ALU ops (u32/i32/f32) before label/DU scan
+    var n32: i64 = 0
+    var sk4: i64 = 0
+    while sk4 < cnt {
+        let mt4 = g_ir[start + sk4].tid
+        if mt4 == TID_U32 || mt4 == TID_I32 || mt4 == TID_F32 {
+            let op4 = g_ir[start + sk4].op
+            if (op4 >= IROp.Add && op4 <= IROp.Ror) || (op4 >= IROp.FAdd && op4 <= IROp.FDiv) {
+                n32 += 1
+                if n32 >= 12 { break }
+            }
+        }
+        sk4 += 1
+    }
+    if n32 < 12 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
+    if !opt_has_small_brnz_loop(fi, 512) { return 0 }
+
+    opt_ensure_vreg_cap(vc + 256)
+    count_defs_and_uses(fi)
+
+    let d = &g_slp4
+    var h: i64 = 0
+    while h < cnt {
+        if g_ir[start + h].op != IROp.Label { h += 1; continue }
+        let l_body = g_ir[start + h].dst
+        if l_body < 0 || l_body >= lc || g_lp_done[l_body] != 0 || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 12 || be - h > 512 || g_ir[start + be].op != IROp.BrNZ || g_ir[start + be].imm != l_body {
+            h += 1; continue
+        }
+        var prev_i = h - 1
+        while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
+        if prev_i < 0 { h += 1; continue }
+        let pop = g_ir[start + prev_i].op
+        if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
+
+        // Back-edge condition at cdi
+        let cond_v = g_ir[start + be].a
+        if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { h += 1; continue }
+        let cdi = g_opt_def_idx[cond_v]
+        if cdi <= h + 10 || cdi >= be { h += 1; continue }
+        let cmp_op = g_ir[start + cdi].op
+        if cmp_op != IROp.SLt && cmp_op != IROp.SLe && cmp_op != IROp.ULt && cmp_op != IROp.ULe && cmp_op != IROp.Ne {
+            h += 1; continue
+        }
+        let iv_v    = g_ir[start + cdi].a
+        let bound_v = g_ir[start + cdi].b
+        if iv_v < 0 || bound_v < 0 || iv_v == bound_v { h += 1; continue }
+        var ok: bool = true
+        var k = cdi + 1
+        while k < be { if g_ir[start + k].op != IROp.Nop { ok = false; break }; k += 1 }
+        if !ok { h += 1; continue }
+
+        var iv_bound_c_pos: i64 = -1
+        if g_opt_def_cnt[bound_v] == 1 && g_opt_is_const[bound_v] != 0 {
+            let bd = g_opt_def_idx[bound_v]
+            if bd > h && bd < cdi { iv_bound_c_pos = bd }
+        }
+
+        // Scan body: verify pure 32-bit ALU + single IV increment, collect etid
+        var iv_upd_pos: i64 = -1
+        var iv_step_c_pos: i64 = -1
+        var iv_defs: i64 = 0
+        var etid: i64 = -1
+        k = h + 1
+        while k < cdi {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop || k == iv_bound_c_pos { k += 1; continue }
+            if op == IROp.ConstI || op == IROp.ConstF { k += 1; continue }
+            if inst_has_vreg_dst(op) && inst.dst == iv_v {
+                iv_defs += 1
+                if op == IROp.Add && inst.a == iv_v && inst.b >= 0 &&
+                   g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+                    iv_upd_pos = k
+                    let sd = g_opt_def_idx[inst.b]
+                    if sd > h && sd < cdi { iv_step_c_pos = sd }
+                    k += 1; continue
+                }
+                ok = false; break
+            }
+            if op == IROp.Mov {
+                let mt = inst.tid
+                if mt != TID_U32 && mt != TID_I32 && mt != TID_F32 { ok = false; break }
+                if etid < 0 { etid = mt } else if etid != mt { ok = false; break }
+                k += 1; continue
+            }
+            if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or || op == IROp.Xor {
+                let mt = inst.tid
+                if mt != TID_U32 && mt != TID_I32 { ok = false; break }
+                if etid < 0 { etid = mt } else if etid != mt { ok = false; break }
+                k += 1; continue
+            }
+            if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror {
+                let mt = inst.tid
+                if mt != TID_U32 && mt != TID_I32 { ok = false; break }
+                if op == IROp.Sar && mt != TID_I32 { ok = false; break }
+                if etid < 0 { etid = mt } else if etid != mt { ok = false; break }
+                if inst.b < 0 || g_opt_def_cnt[inst.b] != 1 || g_opt_is_const[inst.b] == 0 { ok = false; break }
+                let shc = g_opt_cval[inst.b]
+                if shc < 1 || shc > 31 { ok = false; break }
+                k += 1; continue
+            }
+            if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv {
+                if inst.tid != TID_F32 { ok = false; break }
+                if etid < 0 { etid = TID_F32 } else if etid != TID_F32 { ok = false; break }
+                k += 1; continue
+            }
+            ok = false; break
+        }
+        if !ok || iv_defs != 1 || iv_upd_pos < 0 || etid < 0 { h += 1; continue }
+
+        // Classify vregs: def_in[v] (bit0), def_before[v] (bit1), used_out[v] (bit2), const_only_sh (bit3)
+        var v: i64 = 0
+        while v < vc { g_lp_def[v] = 0; v += 1 }
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k += 1; continue }
+            if k < h {
+                if inst_has_vreg_dst(op) && inst.dst >= 0 { g_lp_def[inst.dst] = g_lp_def[inst.dst] | 2 }
+            }
+            if k < h || k > be {
+                if inst.a >= 0 { g_lp_def[inst.a] = g_lp_def[inst.a] | 4 }
+                if inst.b >= 0 { g_lp_def[inst.b] = g_lp_def[inst.b] | 4 }
+                if inst.sret >= 0 { g_lp_def[inst.sret] = g_lp_def[inst.sret] | 4 }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_lp_def[inst.aux] = g_lp_def[inst.aux] | 4 }
+            } else if k > h && k < cdi && k != iv_upd_pos && k != iv_step_c_pos && k != iv_bound_c_pos {
+                if op != IROp.ConstI && op != IROp.ConstF {
+                    if inst_has_vreg_dst(op) && inst.dst >= 0 { g_lp_def[inst.dst] = g_lp_def[inst.dst] | 1 }
+                    if inst.a == iv_v || inst.b == iv_v { ok = false; break }
+                }
+            }
+            k += 1
+        }
+        if !ok { h += 1; continue }
+
+        // Collect loop-carried state vregs (def_in && (def_before || used_out))
+        var st_vreg: [24]i64
+        var st_cnt: i64 = 0
+        v = 0
+        while v < vc {
+            let fl = g_lp_def[v]
+            if (fl & 1) != 0 && ((fl & 2) != 0 || (fl & 4) != 0) {
+                if (fl & 2) == 0 { ok = false; break } // live-out temp without pre-loop def
+                if st_cnt >= 24 { ok = false; break }
+                st_vreg[st_cnt] = v
+                st_cnt += 1
+            }
+            v += 1
+        }
+        if !ok || st_cnt < 4 || (st_cnt & 3) != 0 { h += 1; continue }
+
+        // Build Symbolic DAG g_slp4 using g_cse_ver[v] as cur_node[v]
+        d.ncnt = 0; d.em_cnt = 0; d.sh_cnt = 0; d.sp_cnt = 0; d.grp_cnt = 0
+        v = 0
+        while v < vc { g_cse_ver[v] = -1; v += 1 }
+        var si: i64 = 0
+        while si < st_cnt {
+            let nid = d.ncnt; d.ncnt += 1
+            d.op[nid] = -1; d.a[nid] = si; d.b[nid] = -1; d.imm[nid] = 0
+            d.lvl[nid] = 0; d.hash[nid] = 0x517CC1B727220A95u64
+            d.vec[nid] = -1; d.lane[nid] = -1; d.done[nid] = 1
+            g_cse_ver[st_vreg[si]] = nid
+            si += 1
+        }
+        var max_lvl: i64 = 0
+        var scalar_ops: i64 = 0
+        k = h + 1
+        while k < cdi {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop || k == iv_upd_pos || k == iv_step_c_pos || k == iv_bound_c_pos ||
+               op == IROp.ConstI || op == IROp.ConstF {
+                k += 1; continue
+            }
+            if op == IROp.Mov {
+                if inst.a < 0 { ok = false; break }
+                var na = g_cse_ver[inst.a]
+                if na < 0 {
+                    if (g_lp_def[inst.a] & 1) != 0 || d.ncnt >= 380 { ok = false; break }
+                    na = d.ncnt; d.ncnt += 1
+                    d.op[na] = -2; d.a[na] = inst.a; d.b[na] = -1; d.imm[na] = 0
+                    d.lvl[na] = 0; d.hash[na] = opt_slp4_mix(0x9E3779B97F4A7C15u64 ^ (inst.a as u64))
+                    d.vec[na] = -1; d.lane[na] = -1; d.done[na] = 1
+                    g_cse_ver[inst.a] = na
+                }
+                g_cse_ver[inst.dst] = na
+                k += 1; continue
+            }
+            if d.ncnt >= 380 { ok = false; break }
+            if inst.a < 0 { ok = false; break }
+            var na = g_cse_ver[inst.a]
+            if na < 0 {
+                if (g_lp_def[inst.a] & 1) != 0 { ok = false; break }
+                na = d.ncnt; d.ncnt += 1
+                d.op[na] = -2; d.a[na] = inst.a; d.b[na] = -1; d.imm[na] = 0
+                d.lvl[na] = 0; d.hash[na] = opt_slp4_mix(0x9E3779B97F4A7C15u64 ^ (inst.a as u64))
+                d.vec[na] = -1; d.lane[na] = -1; d.done[na] = 1
+                g_cse_ver[inst.a] = na
+            }
+            var nb: i64 = -1
+            var imm_v: i64 = 0
+            var n_lvl = d.lvl[na] + 1
+            var nh: u64 = 0u64
+            if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror {
+                imm_v = g_opt_cval[inst.b]
+                nh = opt_slp4_mix(((op as u64) << 40) ^ ((imm_v as u64) << 24) ^ d.hash[na])
+            } else {
+                if inst.b < 0 { ok = false; break }
+                nb = g_cse_ver[inst.b]
+                if nb < 0 {
+                    if (g_lp_def[inst.b] & 1) != 0 || d.ncnt >= 380 { ok = false; break }
+                    nb = d.ncnt; d.ncnt += 1
+                    d.op[nb] = -2; d.a[nb] = inst.b; d.b[nb] = -1; d.imm[nb] = 0
+                    d.lvl[nb] = 0; d.hash[nb] = opt_slp4_mix(0x9E3779B97F4A7C15u64 ^ (inst.b as u64))
+                    d.vec[nb] = -1; d.lane[nb] = -1; d.done[nb] = 1
+                    g_cse_ver[inst.b] = nb
+                }
+                if d.lvl[nb] + 1 > n_lvl { n_lvl = d.lvl[nb] + 1 }
+                var ha = d.hash[na]; var hb = d.hash[nb]
+                if opt_slp4_is_comm(op) && hb < ha { let t = ha; ha = hb; hb = t }
+                nh = opt_slp4_mix(((op as u64) << 48) ^ opt_slp4_mix(ha) ^ (hb * 0x9E3779B97F4A7C15u64))
+            }
+            let nid = d.ncnt; d.ncnt += 1
+            d.op[nid] = op; d.a[nid] = na; d.b[nid] = nb; d.imm[nid] = imm_v
+            d.lvl[nid] = n_lvl; d.hash[nid] = nh
+            d.vec[nid] = -1; d.lane[nid] = -1; d.done[nid] = 0
+            if n_lvl > max_lvl { max_lvl = n_lvl }
+            g_cse_ver[inst.dst] = nid
+            scalar_ops += 1
+            k += 1
+        }
+        if !ok || scalar_ops < 12 || max_lvl == 0 { h += 1; continue }
+
+        var out_node: [24]i64
+        si = 0
+        while si < st_cnt {
+            out_node[si] = g_cse_ver[st_vreg[si]]
+            if out_node[si] < 0 { ok = false; break }
+            si += 1
+        }
+        if !ok { h += 1; continue }
+
+        // Level-by-level 4-tuple isomorphic packing with automatic VShuf synthesis
+        var tmp_vc = vc
+        var lvl: i64 = 1
+        while lvl <= max_lvl && ok {
+            var ni: i64 = 0
+            while ni < d.ncnt && ok {
+                if d.done[ni] != 0 || d.lvl[ni] != lvl { ni += 1; continue }
+                let bop = d.op[ni]; let bimm = d.imm[ni]; let bh = d.hash[ni]
+                var bkt: [24]i64
+                var bcnt: i64 = 0
+                var nj = ni
+                while nj < d.ncnt {
+                    if d.done[nj] == 0 && d.lvl[nj] == lvl && d.op[nj] == bop && d.imm[nj] == bimm && d.hash[nj] == bh {
+                        if bcnt >= 24 { ok = false; break }
+                        bkt[bcnt] = nj; bcnt += 1
+                    }
+                    nj += 1
+                }
+                if !ok || bcnt < 4 || (bcnt & 3) != 0 { ok = false; break }
+
+                var bi: i64 = 0
+                while bi < bcnt && ok {
+                    var q: [4]i64
+                    q[0] = bkt[bi]; q[1] = bkt[bi + 1]; q[2] = bkt[bi + 2]; q[3] = bkt[bi + 3]
+
+                    // Commutative operand alignment toward a common already-vectorized source
+                    if d.b[q[0]] >= 0 && opt_slp4_is_comm(bop) {
+                        var ref_v = d.vec[d.a[q[0]]]
+                        if ref_v < 0 { ref_v = d.vec[d.b[q[0]]] }
+                        if ref_v >= 0 {
+                            var ql: i64 = 0
+                            while ql < 4 {
+                                if d.vec[d.a[q[ql]]] != ref_v && d.vec[d.b[q[ql]]] == ref_v {
+                                    let ts = d.a[q[ql]]; d.a[q[ql]] = d.b[q[ql]]; d.b[q[ql]] = ts
+                                }
+                                ql += 1
+                            }
+                        }
+                    }
+
+                    // Order lanes 0..3 to match an already-vectorized operand's lane permutation (prefer higher-level / fresher!)
+                    var sort_by: i64 = 0 // 1 = by a, 2 = by b
+                    var a_ok: bool = false
+                    var b_ok: bool = false
+                    let va0 = d.vec[d.a[q[0]]]
+                    if va0 >= 0 && d.vec[d.a[q[1]]] == va0 && d.vec[d.a[q[2]]] == va0 && d.vec[d.a[q[3]]] == va0 {
+                        let lm = (1 << d.lane[d.a[q[0]]]) | (1 << d.lane[d.a[q[1]]]) | (1 << d.lane[d.a[q[2]]]) | (1 << d.lane[d.a[q[3]]])
+                        if lm == 15 { a_ok = true }
+                    }
+                    if d.b[q[0]] >= 0 {
+                        let vb0 = d.vec[d.b[q[0]]]
+                        if vb0 >= 0 && d.vec[d.b[q[1]]] == vb0 && d.vec[d.b[q[2]]] == vb0 && d.vec[d.b[q[3]]] == vb0 {
+                            let lm = (1 << d.lane[d.b[q[0]]]) | (1 << d.lane[d.b[q[1]]]) | (1 << d.lane[d.b[q[2]]]) | (1 << d.lane[d.b[q[3]]])
+                            if lm == 15 { b_ok = true }
+                        }
+                    }
+                    if a_ok && b_ok {
+                        if d.lvl[d.b[q[0]]] > d.lvl[d.a[q[0]]] { sort_by = 2 } else { sort_by = 1 }
+                    } else if a_ok {
+                        sort_by = 1
+                    } else if b_ok {
+                        sort_by = 2
+                    }
+                    if sort_by != 0 {
+                        var sq: [4]i64
+                        var ql: i64 = 0
+                        while ql < 4 {
+                            var ln = d.lane[d.a[q[ql]]]
+                            if sort_by == 2 { ln = d.lane[d.b[q[ql]]] }
+                            sq[ln] = q[ql]
+                            ql += 1
+                        }
+                        q[0] = sq[0]; q[1] = sq[1]; q[2] = sq[2]; q[3] = sq[3]
+                    }
+
+                    let v_a = opt_slp4_resolve_tuple(d, d.a[q[0]], d.a[q[1]], d.a[q[2]], d.a[q[3]], &tmp_vc)
+                    if v_a < 0 { ok = false; break }
+                    var v_b: i64 = -1
+                    if d.b[q[0]] >= 0 {
+                        v_b = opt_slp4_resolve_tuple(d, d.b[q[0]], d.b[q[1]], d.b[q[2]], d.b[q[3]], &tmp_vc)
+                        if v_b < 0 { ok = false; break }
+                    }
+
+                    var res_v: i64 = -1
+                    if bop == IROp.Rol {
+                        let t1 = tmp_vc; tmp_vc += 1
+                        let t2 = tmp_vc; tmp_vc += 1
+                        res_v = tmp_vc; tmp_vc += 1
+                        if !opt_slp4_emit(d, IROp.VShlI, t1, v_a, -1, bimm) ||
+                           !opt_slp4_emit(d, IROp.VShrI, t2, v_a, -1, 32 - bimm) ||
+                           !opt_slp4_emit(d, IROp.VOr, res_v, t1, t2, 0) { ok = false; break }
+                    } else if bop == IROp.Ror {
+                        let t1 = tmp_vc; tmp_vc += 1
+                        let t2 = tmp_vc; tmp_vc += 1
+                        res_v = tmp_vc; tmp_vc += 1
+                        if !opt_slp4_emit(d, IROp.VShrI, t1, v_a, -1, bimm) ||
+                           !opt_slp4_emit(d, IROp.VShlI, t2, v_a, -1, 32 - bimm) ||
+                           !opt_slp4_emit(d, IROp.VOr, res_v, t1, t2, 0) { ok = false; break }
+                    } else if bop == IROp.Shl || bop == IROp.Shr || bop == IROp.Sar {
+                        var vop = IROp.VShlI
+                        if bop == IROp.Shr { vop = IROp.VShrI }
+                        else if bop == IROp.Sar { vop = IROp.VSarI }
+                        res_v = tmp_vc; tmp_vc += 1
+                        if !opt_slp4_emit(d, vop, res_v, v_a, -1, bimm) { ok = false; break }
+                    } else {
+                        var vop = IROp.VAdd
+                        if bop == IROp.Sub || bop == IROp.FSub      { vop = IROp.VSub }
+                        else if bop == IROp.FMul                    { vop = IROp.VMul }
+                        else if bop == IROp.FDiv                    { vop = IROp.VDiv }
+                        else if bop == IROp.And                     { vop = IROp.VAnd }
+                        else if bop == IROp.Or                      { vop = IROp.VOr }
+                        else if bop == IROp.Xor                     { vop = IROp.VXor }
+                        res_v = tmp_vc; tmp_vc += 1
+                        if !opt_slp4_emit(d, vop, res_v, v_a, v_b, 0) { ok = false; break }
+                    }
+
+                    var ql: i64 = 0
+                    while ql < 4 {
+                        d.vec[q[ql]] = res_v; d.lane[q[ql]] = ql; d.done[q[ql]] = 1
+                        ql += 1
+                    }
+                    bi += 4
+                }
+                ni += 1
+            }
+            lvl += 1
+        }
+        if !ok || d.grp_cnt * 4 != st_cnt { h += 1; continue }
+
+        // Resolve back-edge state vector outputs (emits VShuf automatically if rotated!)
+        var out_vec: [6]i64
+        var gi: i64 = 0
+        while gi < d.grp_cnt {
+            let s0 = d.grp_st[gi * 4]; let s1 = d.grp_st[gi * 4 + 1]
+            let s2 = d.grp_st[gi * 4 + 2]; let s3 = d.grp_st[gi * 4 + 3]
+            let ov = opt_slp4_resolve_tuple(d, out_node[s0], out_node[s1], out_node[s2], out_node[s3], &tmp_vc)
+            if ov < 0 { ok = false; break }
+            out_vec[gi] = ov
+            gi += 1
+        }
+        if !ok || d.em_cnt * 3 >= scalar_ops * 2 { h += 1; continue }
+
+        // --- Profitability Confirmed: Rewrite Loop Into Pure 128-bit Vector IR ---
+        var vtid = TID_U32X4
+        if etid == TID_I32 { vtid = TID_I32X4 }
+        else if etid == TID_F32 { vtid = TID_F32X4 }
+
+        vc = tmp_vc
+        opt_ensure_vreg_cap(vc + d.grp_cnt * 8 + 32)
+        g_lp_done[l_body] = 1
+        let new_start = g_ir_cnt
+
+        // 1) Prefix [0 .. h - 1]
+        k = 0
+        while k < h {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop {
+                let ni = ir_emit(inst.op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+                g_ir[ni].aux = inst.aux; g_ir[ni].sret = inst.sret; g_ir[ni].line = inst.line; g_ir[ni].proof = inst.proof
+            }
+            k += 1
+        }
+        // 2) Preheader pack: pack each 4-lane state group ONCE before L_body (skipped on 0-trip!)
+        gi = 0
+        while gi < d.grp_cnt {
+            let v0 = st_vreg[d.grp_st[gi * 4]]
+            let v1 = st_vreg[d.grp_st[gi * 4 + 1]]
+            let v2 = st_vreg[d.grp_st[gi * 4 + 2]]
+            let v3 = st_vreg[d.grp_st[gi * 4 + 3]]
+            let t0 = vc; vc += 1
+            let t1 = vc; vc += 1
+            let t2 = vc; vc += 1
+            let t3 = vc; vc += 1
+            ir_emit(IROp.VSplat, t0, v0, -1, 0, vtid)
+            ir_emit(IROp.VInsert, t1, t0, v1, 1, vtid)
+            ir_emit(IROp.VInsert, t2, t1, v2, 2, vtid)
+            ir_emit(IROp.VInsert, t3, t2, v3, 3, vtid)
+            ir_emit(IROp.Mov, d.grp_vec[gi], t3, -1, 0, vtid)
+            gi += 1
+        }
+        // 3) L_body + vectorized DAG + back-edge Mov + original IV update & BrNZ
+        ir_emit(IROp.Label, l_body, -1, -1, 0, TID_VOID)
+        var ei: i64 = 0
+        while ei < d.em_cnt {
+            ir_emit(d.em_op[ei], d.em_dst[ei], d.em_a[ei], d.em_b[ei], d.em_imm[ei], vtid)
+            ei += 1
+        }
+        gi = 0
+        while gi < d.grp_cnt {
+            if out_vec[gi] != d.grp_vec[gi] {
+                ir_emit(IROp.Mov, d.grp_vec[gi], out_vec[gi], -1, 0, vtid)
+            }
+            gi += 1
+        }
+        if iv_step_c_pos >= 0 {
+            let si0 = &g_ir[start + iv_step_c_pos]
+            ir_emit(si0.op, si0.dst, si0.a, si0.b, si0.imm, si0.tid)
+        }
+        let ivu = &g_ir[start + iv_upd_pos]
+        ir_emit(ivu.op, ivu.dst, ivu.a, ivu.b, ivu.imm, ivu.tid)
+        if iv_bound_c_pos >= 0 {
+            let bi0 = &g_ir[start + iv_bound_c_pos]
+            ir_emit(bi0.op, bi0.dst, bi0.a, bi0.b, bi0.imm, bi0.tid)
+        }
+        let cmpi = &g_ir[start + cdi]
+        ir_emit(cmpi.op, cmpi.dst, cmpi.a, cmpi.b, cmpi.imm, cmpi.tid)
+        let bei = &g_ir[start + be]
+        ir_emit(bei.op, bei.dst, bei.a, bei.b, bei.imm, bei.tid)
+
+        // 4) Postheader unpack: extract final lanes ONCE after BrNZ (before L_exit!)
+        gi = 0
+        while gi < d.grp_cnt {
+            var ln: i64 = 0
+            while ln < 4 {
+                ir_emit(IROp.VExtract, st_vreg[d.grp_st[gi * 4 + ln]], d.grp_vec[gi], -1, ln, vtid)
+                ln += 1
+            }
+            gi += 1
+        }
+        // 5) Suffix [be + 1 .. cnt - 1]
+        k = be + 1
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop {
+                let ni = ir_emit(inst.op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+                g_ir[ni].aux = inst.aux; g_ir[ni].sret = inst.sret; g_ir[ni].line = inst.line; g_ir[ni].proof = inst.proof
+            }
+            k += 1
+        }
+
+        g_funcs[fi].ir_start = new_start
+        g_funcs[fi].ir_count = g_ir_cnt - new_start
+        g_funcs[fi].vreg_count = vc
+        return 1
+    }
+    return 0
+}
+
+// --- W5.3c+: Single-BB Loop-Carried Fixed-Offset Field Scalar Promotion ---
+// Promotes non-overlapping fixed-offset Load/Store fields off a single loop-invariant base pointer
+// in a pure single-BB bottom-tested loop into loop-carried vregs (Load before loop, Store on exit).
+@inline(never)
+fn opt_loop_field_promote_once(fi: i64) -> i64 {
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_opt_level < 2 || g_opt_size != 0 { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
+    if cnt <= 6 || opt_fn_over_budget(start, cnt, 3500) || lc <= 0 { return 0 }
+    var has_st: bool = false
+    var sk0: i64 = 0
+    while sk0 < cnt {
+        if g_ir[start + sk0].op == IROp.Store { has_st = true; break }
+        sk0 += 1
+    }
+    if !has_st { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
+    if !opt_has_small_brnz_loop(fi, 7500) { return 0 }
+    opt_ensure_vreg_cap(vc + 64)
+    count_defs_and_uses(fi)
+
+    let f_imm    = &g_fp_imm[0]
+    let f_tid    = &g_fp_tid[0]
+    let f_sz     = &g_fp_sz[0]
+    let f_lcnt   = &g_fp_lcnt[0]
+    let f_scnt   = &g_fp_scnt[0]
+    let f_lk     = &g_fp_lk[0]
+    let f_sk     = &g_fp_sk[0]
+    let f_vreg   = &g_fp_vreg[0]
+    let f_direct = &g_fp_direct[0]
+
+    var h: i64 = 0
+    while h < cnt {
+        if g_ir[start + h].op != IROp.Label { h += 1; continue }
+        let l_body = g_ir[start + h].dst
+        if l_body < 0 || l_body >= lc || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 2 || g_ir[start + be].op != IROp.BrNZ || g_ir[start + be].imm != l_body {
+            h += 1; continue
+        }
+        // Preheader must fall through into l_body
+        var prev_i = h - 1
+        while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
+        if prev_i < 0 { h += 1; continue }
+        let pop = g_ir[start + prev_i].op
+        if pop == IROp.Jmp || pop == IROp.Ret || pop == IROp.Switch { h += 1; continue }
+
+        // Verify strictly single-BB, trap/call/atomic-free body with all Loads/Stores off one invariant base_p
+        var v: i64 = 0
+        while v < vc { g_lp_def[v] = 0; v += 1 }
+        var k: i64 = h + 1
+        while k <= be {
+            let inst = &g_ir[start + k]
+            if inst_has_vreg_dst(inst.op) && inst.dst >= 0 { g_lp_def[inst.dst] += 1 }
+            k += 1
+        }
+
+        var ok: bool = true
+        var base_p: i64 = -1
+        var nf: i64 = 0
+        k = h + 1
+        while k < be {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k += 1; continue }
+            if op == IROp.Load || op == IROp.Store {
+                let sz = type_sizeof(inst.tid)
+                if inst.a < 0 || sz <= 0 || g_lp_def[inst.a] != 0 || g_opt_def_cnt[inst.a] != 1 {
+                    ok = false; break
+                }
+                if base_p < 0 { base_p = inst.a }
+                else if base_p != inst.a { ok = false; break }
+                // Find or insert field (inst.imm, sz) verifying zero partial overlap
+                var fi_idx: i64 = -1
+                var fi_i: i64 = 0
+                while fi_i < nf {
+                    if f_imm[fi_i] == inst.imm {
+                        if f_tid[fi_i] != inst.tid || f_sz[fi_i] != sz { ok = false; break }
+                        fi_idx = fi_i
+                        break
+                    }
+                    if !(inst.imm + sz <= f_imm[fi_i] || f_imm[fi_i] + f_sz[fi_i] <= inst.imm) {
+                        ok = false; break
+                    }
+                    fi_i += 1
+                }
+                if !ok { break }
+                if fi_idx < 0 {
+                    if nf >= 48 { ok = false; break }
+                    fi_idx = nf
+                    f_imm[nf] = inst.imm
+                    f_tid[nf] = inst.tid
+                    f_sz[nf] = sz
+                    f_lcnt[nf] = 0
+                    f_scnt[nf] = 0
+                    f_lk[nf] = -1
+                    f_sk[nf] = -1
+                    f_vreg[nf] = -1
+                    f_direct[nf] = 0
+                    nf += 1
+                }
+                if op == IROp.Load {
+                    if inst.dst < 0 || g_opt_def_cnt[inst.dst] != 1 { ok = false; break }
+                    f_lcnt[fi_idx] += 1
+                    f_lk[fi_idx] = k
+                } else {
+                    f_scnt[fi_idx] += 1
+                    f_sk[fi_idx] = k
+                }
+            } else if !inst_is_pure(op) {
+                ok = false; break
+            }
+            k += 1
+        }
+        if !ok || base_p < 0 || nf == 0 { h += 1; continue }
+
+        // Check promotable fields: f_scnt == 1 && (f_lcnt == 0 || (f_lcnt == 1 && f_lk < f_sk))
+        var prom_cnt: i64 = 0
+        var fi_i: i64 = 0
+        while fi_i < nf {
+            if f_scnt[fi_i] == 1 && (f_lcnt[fi_i] == 0 || (f_lcnt[fi_i] == 1 && f_lk[fi_i] < f_sk[fi_i])) {
+                f_vreg[fi_i] = vc
+                vc += 1
+                prom_cnt += 1
+                // Check if loaded vreg is ONLY used inside (f_lk .. f_sk] -> direct substitution (no Mov!)
+                if f_lcnt[fi_i] == 1 {
+                    let lv = g_ir[start + f_lk[fi_i]].dst
+                    let sk = f_sk[fi_i]
+                    var direct: i64 = 1
+                    k = 0
+                    while k < cnt {
+                        if k <= h || k > sk {
+                            let ui = &g_ir[start + k]
+                            if ui.op != IROp.Nop {
+                                if ui.a == lv || ui.b == lv || ui.sret == lv ||
+                                   (inst_uses_aux_vreg(ui) && ui.aux == lv) {
+                                    direct = 0; break
+                                }
+                            }
+                        }
+                        k += 1
+                    }
+                    f_direct[fi_i] = direct
+                }
+            }
+            fi_i += 1
+        }
+        if prom_cnt == 0 { h += 1; continue }
+
+        // Build direct-substitution map g_mc_base[v] for promoted loads AND direct-dest store sources!
+        opt_ensure_vreg_cap(vc + 16)
+        v = 0
+        while v < vc { g_mc_base[v] = v; v += 1 }
+        fi_i = 0
+        while fi_i < nf {
+            if f_vreg[fi_i] >= 0 && f_lcnt[fi_i] == 1 && f_direct[fi_i] != 0 {
+                g_mc_base[g_ir[start + f_lk[fi_i]].dst] = f_vreg[fi_i]
+            }
+            fi_i += 1
+        }
+        // Coalesce `val_v = Op(...); Store(base_p, val_v, d)` directly into `f_vreg = Op(...)` (zero Mov, zero dup vreg!)
+        let f_defk = &g_fp_defk[0]
+        fi_i = 0
+        while fi_i < nf {
+            f_defk[fi_i] = -1
+            if f_vreg[fi_i] >= 0 {
+                let sk = f_sk[fi_i]
+                let sv = g_ir[start + sk].b
+                if sv >= 0 && g_opt_def_cnt[sv] == 1 && g_mc_base[sv] == sv {
+                    let dk = g_opt_def_idx[sv]
+                    if dk > h && dk < sk && g_ir[start + dk].op != IROp.Load && g_ir[start + dk].tid == f_tid[fi_i] {
+                        var lv: i64 = -1
+                        if f_lcnt[fi_i] == 1 { lv = g_ir[start + f_lk[fi_i]].dst }
+                        var ok_coal: bool = true
+                        // 1) sv must NOT be used outside [sk .. cnt-1] (only at sk or later)
+                        k = 0
+                        while k < sk {
+                            if k != dk {
+                                let ui = &g_ir[start + k]
+                                if ui.op != IROp.Nop &&
+                                   (ui.a == sv || ui.b == sv || ui.sret == sv ||
+                                    (inst_uses_aux_vreg(ui) && ui.aux == sv)) {
+                                    ok_coal = false; break
+                                }
+                            }
+                            k += 1
+                        }
+                        // 2) lv (if direct-mapped to f_vreg) must NOT be used in (dk .. sk]
+                        if ok_coal && lv >= 0 && f_direct[fi_i] != 0 {
+                            k = dk + 1
+                            while k <= sk {
+                                let ui = &g_ir[start + k]
+                                if ui.op != IROp.Nop &&
+                                   (ui.a == lv || ui.b == lv || ui.sret == lv ||
+                                    (inst_uses_aux_vreg(ui) && ui.aux == lv)) {
+                                    ok_coal = false; break
+                                }
+                                k += 1
+                            }
+                        }
+                        if ok_coal {
+                            f_defk[fi_i] = dk
+                            g_mc_base[sv] = f_vreg[fi_i]
+                        }
+                    }
+                }
+            }
+            fi_i += 1
+        }
+
+        // Emit rewritten IR: prefix + preheader Loads + L_body + exit Stores + tail
+        let new_start = g_ir_cnt
+        k = 0
+        while k < h {
+            let op = g_ir[start + k].op
+            if op != IROp.Nop {
+                let dst = g_ir[start + k].dst; let a = g_ir[start + k].a; let b = g_ir[start + k].b
+                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                let aux = g_ir[start + k].aux; let sret = g_ir[start + k].sret
+                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                let ni = ir_emit(op, dst, a, b, imm, tid)
+                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+            }
+            k += 1
+        }
+        // Preheader initial loads for promoted fields with f_lcnt == 1
+        fi_i = 0
+        while fi_i < nf {
+            if f_vreg[fi_i] >= 0 && f_lcnt[fi_i] == 1 {
+                let ln = g_ir[start + f_lk[fi_i]].line
+                let ni = ir_emit(IROp.Load, f_vreg[fi_i], base_p, -1, f_imm[fi_i], f_tid[fi_i])
+                g_ir[ni].line = ln
+            }
+            fi_i += 1
+        }
+        // L_body [h .. be]
+        k = h
+        while k <= be {
+            let op = g_ir[start + k].op
+            if op == IROp.Nop { k += 1; continue }
+            var handled: bool = false
+            if op == IROp.Load || op == IROp.Store {
+                fi_i = 0
+                while fi_i < nf {
+                    if f_vreg[fi_i] >= 0 {
+                        if op == IROp.Load && f_lk[fi_i] == k {
+                            if f_direct[fi_i] == 0 {
+                                let dst = g_ir[start + k].dst; let tid = g_ir[start + k].tid; let ln = g_ir[start + k].line
+                                let ni = ir_emit(IROp.Mov, dst, f_vreg[fi_i], -1, 0, tid)
+                                g_ir[ni].line = ln
+                            }
+                            handled = true; break
+                        }
+                        if op == IROp.Store && f_sk[fi_i] == k {
+                            var nb = g_ir[start + k].b
+                            if nb >= 0 { nb = g_mc_base[nb] }
+                            let tid = g_ir[start + k].tid; let ln = g_ir[start + k].line
+                            if nb != f_vreg[fi_i] {
+                                let ni = ir_emit(IROp.Mov, f_vreg[fi_i], nb, -1, 0, tid)
+                                g_ir[ni].line = ln
+                            }
+                            handled = true; break
+                        }
+                    }
+                    fi_i += 1
+                }
+            }
+            if !handled {
+                var dst = g_ir[start + k].dst
+                if inst_has_vreg_dst(op) && dst >= 0 && g_mc_base[dst] != dst {
+                    dst = g_mc_base[dst]
+                }
+                var a = g_ir[start + k].a; if a >= 0 { a = g_mc_base[a] }
+                var b = g_ir[start + k].b; if b >= 0 { b = g_mc_base[b] }
+                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                var aux = g_ir[start + k].aux
+                if inst_uses_aux_vreg(&g_ir[start + k]) && aux >= 0 { aux = g_mc_base[aux] }
+                var sret = g_ir[start + k].sret; if sret >= 0 { sret = g_mc_base[sret] }
+                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                let ni = ir_emit(op, dst, a, b, imm, tid)
+                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+            }
+            k += 1
+        }
+        // Exit stores right after be
+        fi_i = 0
+        while fi_i < nf {
+            if f_vreg[fi_i] >= 0 {
+                let ln = g_ir[start + f_sk[fi_i]].line
+                let ni = ir_emit(IROp.Store, -1, base_p, f_vreg[fi_i], f_imm[fi_i], f_tid[fi_i])
+                g_ir[ni].line = ln
+            }
+            fi_i += 1
+        }
+        // Tail [be + 1 .. cnt - 1]
+        k = be + 1
+        while k < cnt {
+            let op = g_ir[start + k].op
+            if op != IROp.Nop {
+                let dst = g_ir[start + k].dst
+                var a = g_ir[start + k].a; if a >= 0 { a = g_mc_base[a] }
+                var b = g_ir[start + k].b; if b >= 0 { b = g_mc_base[b] }
+                let imm = g_ir[start + k].imm; let tid = g_ir[start + k].tid
+                var aux = g_ir[start + k].aux
+                if inst_uses_aux_vreg(&g_ir[start + k]) && aux >= 0 { aux = g_mc_base[aux] }
+                var sret = g_ir[start + k].sret; if sret >= 0 { sret = g_mc_base[sret] }
+                let line = g_ir[start + k].line; let proof = g_ir[start + k].proof
+                let ni = ir_emit(op, dst, a, b, imm, tid)
+                g_ir[ni].aux = aux; g_ir[ni].sret = sret; g_ir[ni].line = line; g_ir[ni].proof = proof
+            }
+            k += 1
+        }
+
+        g_funcs[fi].ir_start = new_start
+        g_funcs[fi].ir_count = g_ir_cnt - new_start
+        g_funcs[fi].vreg_count = vc
+        return 1
+    }
+    return 0
+}
+

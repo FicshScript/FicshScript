@@ -1,0 +1,1048 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+fn lower_block() {
+    tok_expect(TokKind.LBrace, "expected '{'")
+    scope_push()
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+        skip_semis()
+        if tok_kind() == TokKind.RBrace { break }
+        lower_stmt()
+    }
+    scope_pop()
+    tok_expect(TokKind.RBrace, "expected '}'")
+}
+
+// Lower `when cond1 { ... } [else when cond2 { ... }]* [else { ... }]` chains
+fn lower_when_stmt() {
+    let cond_ok = eval_cfg_cond()
+    if tok_kind() != TokKind.LBrace { tok_die("expected '{' after 'when' condition") }
+    if cond_ok {
+        lower_block()
+        skip_when_else_chain()
+    } else {
+        skip_balanced_braces()
+        if tok_kind() == TokKind.KwElse {
+            tok_adv() // 'else'
+            if tok_kind() == TokKind.KwWhen {
+                tok_adv()
+                lower_when_stmt()
+            } else {
+                if tok_kind() != TokKind.LBrace { tok_die("expected '{' or 'when' after 'else'") }
+                lower_block()
+            }
+        }
+    }
+}
+
+fn lower_stmt() {
+    skip_semis()
+    let k = tok_kind()
+
+    if k == TokKind.LBrace {
+        lower_block()
+        return
+    }
+
+    if k == TokKind.KwDefer {
+        tok_adv()
+        defer_push(g_tok_pos)
+        // Skip the deferred statement for now (will be lowered in LIFO at scope/return exit)
+        if tok_kind() == TokKind.LBrace {
+            skip_balanced_braces()
+        } else {
+            var dline = cur_tok().line
+            var pdepth: i64 = 0
+            var bdepth: i64 = 0
+            var cdepth: i64 = 0
+            while tok_kind() != TokKind.Eof {
+                let tk = tok_kind()
+                if pdepth == 0 && bdepth == 0 && cdepth == 0 {
+                    if tk == TokKind.Semi || tk == TokKind.RBrace || cur_tok().line != dline {
+                        break
+                    }
+                }
+                if tk == TokKind.LParen      { pdepth += 1 }
+                else if tk == TokKind.RParen { if pdepth > 0 { pdepth -= 1 } }
+                else if tk == TokKind.LBrack { bdepth += 1 }
+                else if tk == TokKind.RBrack { if bdepth > 0 { bdepth -= 1 } }
+                else if tk == TokKind.LBrace { cdepth += 1 }
+                else if tk == TokKind.RBrace { if cdepth > 0 { cdepth -= 1 } }
+                dline = cur_tok().line
+                tok_adv()
+            }
+            if tok_kind() == TokKind.Semi { tok_adv() }
+        }
+        return
+    }
+
+    if k == TokKind.KwAsm {
+        lower_asm_stmt()
+        return
+    }
+
+    // when cond1 { ... } [else when cond2 { ... }]* [else { ... }]
+    if k == TokKind.KwWhen {
+        tok_adv()
+        lower_when_stmt()
+        return
+    }
+
+    // match expr { pat1, pat2 => body, _ => body }
+    if k == TokKind.KwMatch {
+        tok_adv()
+        var scrut: ExprVal
+        lower_rval(&scrut)
+        tok_expect(TokKind.LBrace, "expected '{' after match expression")
+        let lbl_end = ir_new_label()
+        while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+            skip_semis()
+            if tok_kind() == TokKind.RBrace { break }
+
+            // Check wildcard `_` arm
+            if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "_") {
+                tok_adv()
+                tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
+                lower_block()
+                ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+                continue
+            }
+
+            // Collect 1..N comma-separated constant patterns for this arm
+            var pats: [64]i64
+            var pcnt: i64 = 0
+            while tok_kind() != TokKind.FatArrow && tok_kind() != TokKind.Eof {
+                if pcnt > 0 { tok_expect(TokKind.Comma, "expected ',' or '=>' in match arm") }
+                let pat_pos = g_tok_pos
+                let pv = eval_const_expr()
+                if pcnt < 64 {
+                    pats[pcnt] = pv
+                    pcnt += 1
+                } else {
+                    tok_die_from(pat_pos, "too many patterns in single match arm")
+                }
+            }
+            if pcnt == 0 { tok_die("expected pattern before '=>' in match arm") }
+            tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
+            let lbl_next = ir_new_label()
+            if pcnt == 1 {
+                let cv = emit_const_i(pats[0], scrut.tid)
+                let eq = ir_new_vreg(TID_BOOL)
+                ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
+                ir_emit(IROp.BrZ, -1, eq, -1, lbl_next, TID_BOOL)
+            } else {
+                let lbl_arm = ir_new_label()
+                var pi: i64 = 0
+                while pi < pcnt {
+                    let cv = emit_const_i(pats[pi], scrut.tid)
+                    let eq = ir_new_vreg(TID_BOOL)
+                    ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
+                    if pi + 1 < pcnt {
+                        ir_emit(IROp.BrNZ, -1, eq, -1, lbl_arm, TID_BOOL)
+                    } else {
+                        ir_emit(IROp.BrZ, -1, eq, -1, lbl_next, TID_BOOL)
+                    }
+                    pi += 1
+                }
+                ir_emit(IROp.Label, lbl_arm, -1, -1, 0, TID_VOID)
+            }
+            lower_block()
+            ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+            ir_emit(IROp.Label, lbl_next, -1, -1, 0, TID_VOID)
+        }
+        tok_expect(TokKind.RBrace, "expected '}' closing match")
+        ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+        return
+    }
+
+    if k == TokKind.KwLet || k == TokKind.KwVar {
+        let var_pos = g_tok_pos
+        let is_let: i64 = (k == TokKind.KwLet) as i64
+        tok_adv()
+        let nt = cur_tok()
+        let nh = fnv1a(nt.ptr, nt.len)
+        tok_adv()
+        var tid: i64 = -1
+        if tok_kind() == TokKind.Colon {
+            tok_adv()
+            tid = parse_type()
+        }
+        if tok_kind() == TokKind.Assign {
+            tok_adv()
+            var rhs: ExprVal
+            let rhs_pos = g_tok_pos
+            lower_rval(&rhs)
+            if tid < 0 {
+                if rhs.is_lit == 1 && rhs.lit_hi64 != 0 {
+                    tok_die_from(rhs_pos, "integer literal exceeds i64 range; add 'u64' suffix or explicit ': u64' type")
+                }
+                tid = rhs.tid
+            } else {
+                adapt_lit(&rhs, tid, rhs_pos)
+                if !type_assign_compat(tid, rhs.tid) {
+                    tok_die_from(rhs_pos, "type mismatch in variable initializer")
+                }
+            }
+            if type_is_aggregate(tid) {
+                if rhs.tmp_slot_p1 > 0 && rhs.tid == tid &&
+                   (g_scope_depth == 0 || (rhs.tmp_slot_p1 - 1) >= g_scope_slot_mark[g_scope_depth - 1]) {
+                    let adopted = rhs.tmp_slot_p1 - 1
+                    g_all_slots[g_cur_slot_base + adopted].name_hash = nh
+                    g_all_slots[g_cur_slot_base + adopted].is_const = is_let
+                    g_all_slots[g_cur_slot_base + adopted].is_named = 1
+                } else {
+                    let si = fn_add_slot(nh, tid, 0, 0)
+                    g_all_slots[g_cur_slot_base + si].is_const = is_let
+                    let av = ir_new_vreg(type_make_ptr(tid, 0))
+                    ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(tid, 0))
+                    ir_emit(IROp.Memcpy, -1, av, rhs.vreg, type_sizeof(tid), TID_VOID)
+                }
+            } else {
+                let si = fn_add_slot(nh, tid, 0, 0)
+                g_all_slots[g_cur_slot_base + si].is_const = is_let
+                var vv = rhs.vreg
+                if (type_is_float(tid) || (type_is_int(tid) && type_sizeof(tid) < 8)) && rhs.tid != tid {
+                    vv = emit_cast_if_needed(vv, rhs.tid, tid)
+                }
+                ir_emit(IROp.SlotStore, -1, vv, -1, si, tid)
+            }
+        } else {
+            if is_let != 0 { tok_die_from(var_pos, "let declaration requires an initializer ('= expr'); use 'var' for zero-initialization") }
+            if tid < 0 { tok_die_from(var_pos, "var declaration requires type or initializer") }
+            let si = fn_add_slot(nh, tid, 0, 0)
+            g_all_slots[g_cur_slot_base + si].is_const = is_let
+            if type_is_aggregate(tid) {
+                let av = ir_new_vreg(type_make_ptr(tid, 0))
+                ir_emit(IROp.LeaLocal, av, -1, -1, si, type_make_ptr(tid, 0))
+                ir_emit(IROp.Memzero, -1, av, -1, type_sizeof(tid), TID_VOID)
+            } else if type_is_float(tid) {
+                let zv = ir_new_vreg(tid)
+                ir_emit(IROp.ConstF, zv, -1, -1, 0, tid)
+                ir_emit(IROp.SlotStore, -1, zv, -1, si, tid)
+            } else if type_is_simd(tid) {
+                let zs = emit_const_i(0, TID_I32)
+                let zv = ir_new_vreg(tid)
+                ir_emit(IROp.VSplat, zv, zs, -1, 0, tid)
+                ir_emit(IROp.SlotStore, -1, zv, -1, si, tid)
+            } else {
+                let zv = emit_const_i(0, tid)
+                ir_emit(IROp.SlotStore, -1, zv, -1, si, tid)
+            }
+        }
+        return
+    }
+
+    if k == TokKind.KwIf {
+        tok_adv()
+        var cond: ExprVal
+        lower_rval(&cond)
+        let lbl_false = ir_new_label()
+        ir_emit(IROp.BrZ, -1, cond.vreg, -1, lbl_false, TID_BOOL)
+        lower_block()
+        if tok_kind() == TokKind.KwElse {
+            tok_adv()
+            let lbl_end = ir_new_label()
+            ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+            ir_emit(IROp.Label, lbl_false, -1, -1, 0, TID_VOID)
+            if tok_kind() == TokKind.KwIf {
+                lower_stmt()
+            } else {
+                lower_block()
+            }
+            ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+        } else {
+            ir_emit(IROp.Label, lbl_false, -1, -1, 0, TID_VOID)
+        }
+        return
+    }
+
+    if k == TokKind.KwWhile {
+        tok_adv()
+        let lbl_head = ir_new_label()
+        let lbl_end = ir_new_label()
+        loop_push(lbl_head, lbl_end, g_defer_cnt)
+
+        ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
+        var cond: ExprVal
+        lower_rval(&cond)
+        ir_emit(IROp.BrZ, -1, cond.vreg, -1, lbl_end, TID_BOOL)
+        lower_block()
+        ir_emit(IROp.Jmp, -1, -1, -1, lbl_head, TID_VOID)
+        ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+
+        g_loop_depth -= 1
+        return
+    }
+
+    if k == TokKind.KwLoop {
+        tok_adv()
+        let lbl_head = ir_new_label()
+        let lbl_end = ir_new_label()
+        loop_push(lbl_head, lbl_end, g_defer_cnt)
+
+        ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
+        lower_block()
+        ir_emit(IROp.Jmp, -1, -1, -1, lbl_head, TID_VOID)
+        ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+
+        g_loop_depth -= 1
+        return
+    }
+
+    // for i in lo..hi [by step] [rev] { ... }
+    // for [i,] [&]x in seq [rev] { ... }
+    if k == TokKind.KwFor {
+        tok_adv()
+        let bind_pos = g_tok_pos
+        var has_idx: i64 = 0
+        var idx_hash: u64 = 0
+        var elem_is_ref: i64 = 0
+        var elem_hash: u64 = 0
+
+        if tok_kind() == TokKind.Amp {
+            tok_adv()
+            if tok_kind() != TokKind.Ident { tok_die("expected identifier after '&' in for loop") }
+            let et = cur_tok()
+            elem_is_ref = 1
+            elem_hash = fnv1a(et.ptr, et.len)
+            tok_adv()
+        } else if tok_kind() == TokKind.Ident {
+            let t1 = cur_tok()
+            let h1 = fnv1a(t1.ptr, t1.len)
+            tok_adv()
+            if tok_kind() == TokKind.Comma {
+                tok_adv()
+                has_idx = 1
+                idx_hash = h1
+                if tok_kind() == TokKind.Amp {
+                    tok_adv()
+                    elem_is_ref = 1
+                }
+                if tok_kind() != TokKind.Ident { tok_die("expected element binding identifier after ',' in for loop") }
+                let t2 = cur_tok()
+                elem_hash = fnv1a(t2.ptr, t2.len)
+                tok_adv()
+            } else {
+                elem_hash = h1
+            }
+        } else {
+            tok_die("expected binding identifier in for loop")
+        }
+
+        tok_expect(TokKind.KwIn, "expected 'in' in for loop")
+
+        let first_pos = g_tok_pos
+        var first_e: ExprVal
+        lower_expr(&first_e)
+
+        if tok_kind() == TokKind.DotDot {
+            // Range loop: for i in lo..hi [by step] [rev] { ... }
+            if has_idx != 0 || elem_is_ref != 0 {
+                tok_die_from(bind_pos, "range for loop takes a single index variable (cannot use ',' or '&')")
+            }
+            expr_to_rval(&first_e)
+            adapt_lit(&first_e, TID_I64, first_pos)
+            if first_e.tid != TID_I64 {
+                tok_die_from(first_pos, "for range start bound must have type i64")
+            }
+
+            tok_adv() // '..'
+            let end_pos = g_tok_pos
+            var end_e: ExprVal
+            lower_rval(&end_e)
+            adapt_lit(&end_e, TID_I64, end_pos)
+            if end_e.tid != TID_I64 {
+                tok_die_from(end_pos, "for range end bound must have type i64")
+            }
+
+            var has_step: i64 = 0
+            var step_is_const: i64 = 0
+            var step_cval: i64 = 1
+            var step_e: ExprVal
+            if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "by") {
+                has_step = 1
+                tok_adv()
+                let step_pos = g_tok_pos
+                lower_rval(&step_e)
+                if step_e.is_lit == 1 {
+                    if step_e.lit_neg != 0 || (step_e.lit_val == 0 && step_e.lit_hi64 == 0) {
+                        tok_die_from(step_pos, "for loop 'by' step must be positive")
+                    }
+                    step_is_const = 1
+                    step_cval = step_e.lit_val
+                } else if step_e.vreg >= 0 && g_ir_cnt > 0 && g_ir[g_ir_cnt - 1].op == IROp.ConstI && g_ir[g_ir_cnt - 1].dst == step_e.vreg {
+                    if g_ir[g_ir_cnt - 1].imm <= 0 {
+                        tok_die_from(step_pos, "for loop 'by' step must be positive")
+                    }
+                    step_is_const = 1
+                    step_cval = g_ir[g_ir_cnt - 1].imm
+                }
+                adapt_lit(&step_e, TID_I64, step_pos)
+                if step_e.tid != TID_I64 {
+                    tok_die_from(step_pos, "for loop 'by' step must have type i64")
+                }
+            }
+
+            var is_rev: i64 = 0
+            if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "rev") {
+                is_rev = 1
+                tok_adv()
+            }
+
+            let step_is_one = (has_step == 0 || (step_is_const != 0 && step_cval == 1))
+
+            scope_push()
+            let si = fn_add_slot(elem_hash, TID_I64, 0, 0)
+            let lbl_head = ir_new_label()
+            let lbl_step = ir_new_label()
+            let lbl_end  = ir_new_label()
+            loop_push(lbl_step, lbl_end, g_defer_cnt)
+
+            if is_rev == 0 {
+                // Forward range loop
+                ir_emit(IROp.SlotStore, -1, first_e.vreg, -1, si, TID_I64)
+                let end_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+                ir_emit(IROp.SlotStore, -1, end_e.vreg, -1, end_slot, TID_I64)
+                var step_slot: i64 = -1
+                if !step_is_one {
+                    step_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+                    ir_emit(IROp.SlotStore, -1, step_e.vreg, -1, step_slot, TID_I64)
+                    if step_is_const == 0 {
+                        let z0 = emit_const_i(0, TID_I64)
+                        let bad_s = ir_new_vreg(TID_BOOL)
+                        ir_emit(IROp.SLe, bad_s, step_e.vreg, z0, 0, TID_BOOL)
+                        ir_emit(IROp.BrNZ, -1, bad_s, -1, lbl_end, TID_BOOL)
+                    }
+                }
+
+                ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
+                let iv = ir_new_vreg(TID_I64)
+                ir_emit(IROp.SlotLoad, iv, -1, -1, si, TID_I64)
+                let ev = ir_new_vreg(TID_I64)
+                ir_emit(IROp.SlotLoad, ev, -1, -1, end_slot, TID_I64)
+                let cmp = ir_new_vreg(TID_BOOL)
+                ir_emit(IROp.SLt, cmp, iv, ev, 0, TID_BOOL)
+                ir_emit(IROp.BrZ, -1, cmp, -1, lbl_end, TID_BOOL)
+
+                lower_block()
+
+                ir_emit(IROp.Label, lbl_step, -1, -1, 0, TID_VOID)
+                let iv2 = ir_new_vreg(TID_I64)
+                ir_emit(IROp.SlotLoad, iv2, -1, -1, si, TID_I64)
+                var sv: i64 = 0
+                if step_is_one {
+                    sv = emit_const_i(1, TID_I64)
+                } else {
+                    sv = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.SlotLoad, sv, -1, -1, step_slot, TID_I64)
+                }
+                let next_v = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Add, next_v, iv2, sv, 0, TID_I64)
+                ir_emit(IROp.SlotStore, -1, next_v, -1, si, TID_I64)
+                ir_emit(IROp.Jmp, -1, -1, -1, lbl_head, TID_VOID)
+                ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+            } else {
+                // Reverse range loop: exact reverse of lo..hi [by step]
+                var step_slot: i64 = -1
+                if !step_is_one {
+                    step_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+                    ir_emit(IROp.SlotStore, -1, step_e.vreg, -1, step_slot, TID_I64)
+                    if step_is_const == 0 {
+                        let z0 = emit_const_i(0, TID_I64)
+                        let bad_s = ir_new_vreg(TID_BOOL)
+                        ir_emit(IROp.SLe, bad_s, step_e.vreg, z0, 0, TID_BOOL)
+                        ir_emit(IROp.BrNZ, -1, bad_s, -1, lbl_end, TID_BOOL)
+                    }
+                }
+                let ok_rng = ir_new_vreg(TID_BOOL)
+                ir_emit(IROp.SLt, ok_rng, first_e.vreg, end_e.vreg, 0, TID_BOOL)
+                ir_emit(IROp.BrZ, -1, ok_rng, -1, lbl_end, TID_BOOL)
+
+                let lo_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+                ir_emit(IROp.SlotStore, -1, first_e.vreg, -1, lo_slot, TID_I64)
+
+                let one_i = emit_const_i(1, TID_I64)
+                let last_idx = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Sub, last_idx, end_e.vreg, one_i, 0, TID_I64)
+                var init_v = last_idx
+                if !step_is_one {
+                    let diff_u = ir_new_vreg(TID_U64)
+                    ir_emit(IROp.Sub, diff_u, last_idx, first_e.vreg, 0, TID_U64)
+                    let sv_u = emit_cast_if_needed(step_e.vreg, TID_I64, TID_U64)
+                    let k_cnt = ir_new_vreg(TID_U64)
+                    ir_emit(IROp.UDiv, k_cnt, diff_u, sv_u, 0, TID_U64)
+                    let off_v = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.Mul, off_v, k_cnt, sv_u, 0, TID_I64)
+                    init_v = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.Add, init_v, first_e.vreg, off_v, 0, TID_I64)
+                }
+                ir_emit(IROp.SlotStore, -1, init_v, -1, si, TID_I64)
+
+                ir_emit(IROp.Label, lbl_head, -1, -1, 0, TID_VOID)
+                lower_block()
+
+                ir_emit(IROp.Label, lbl_step, -1, -1, 0, TID_VOID)
+                let iv2 = ir_new_vreg(TID_I64)
+                ir_emit(IROp.SlotLoad, iv2, -1, -1, si, TID_I64)
+                let lov = ir_new_vreg(TID_I64)
+                ir_emit(IROp.SlotLoad, lov, -1, -1, lo_slot, TID_I64)
+                let done = ir_new_vreg(TID_BOOL)
+                ir_emit(IROp.SLe, done, iv2, lov, 0, TID_BOOL)
+                ir_emit(IROp.BrNZ, -1, done, -1, lbl_end, TID_BOOL)
+                var sv: i64 = 0
+                if step_is_one {
+                    sv = emit_const_i(1, TID_I64)
+                } else {
+                    sv = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.SlotLoad, sv, -1, -1, step_slot, TID_I64)
+                }
+                let next_v = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Sub, next_v, iv2, sv, 0, TID_I64)
+                ir_emit(IROp.SlotStore, -1, next_v, -1, si, TID_I64)
+                ir_emit(IROp.Jmp, -1, -1, -1, lbl_head, TID_VOID)
+                ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+            }
+
+            g_loop_depth -= 1
+            scope_pop()
+            return
+        }
+
+        // Collection loop: for [i,] [&]x in seq [rev] { ... }
+        if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "by") {
+            tok_die("for loop 'by' step is only supported on ranges (lo..hi)")
+        }
+        var is_rev_c: i64 = 0
+        if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "rev") {
+            is_rev_c = 1
+            tok_adv()
+        }
+
+        var base_ptr: i64 = 0
+        var len_v: i64 = 0
+        var elem_tid: i64 = TID_VOID
+        var elem_const: i64 = 0
+
+        if type_is_slice(first_e.tid) {
+            var saddr: i64 = 0
+            if first_e.is_lval != 0 { saddr = expr_materialize_addr(&first_e) } else { saddr = first_e.vreg }
+            elem_tid = g_types[first_e.tid].inner
+            elem_const = 0
+            let ptid = type_make_ptr(elem_tid, 0)
+            base_ptr = ir_new_vreg(ptid)
+            ir_emit(IROp.Load, base_ptr, saddr, -1, 0, ptid)
+            let c8 = emit_const_i(8, TID_I64)
+            let la = ir_new_vreg(type_make_ptr(TID_I64, 0))
+            ir_emit(IROp.Add, la, saddr, c8, 0, type_make_ptr(TID_I64, 0))
+            len_v = ir_new_vreg(TID_I64)
+            ir_emit(IROp.Load, len_v, la, -1, 0, TID_I64)
+        } else if type_is_array(first_e.tid) {
+            elem_tid = g_types[first_e.tid].inner
+            if first_e.is_lval != 0 {
+                elem_const = first_e.is_const
+                base_ptr = expr_materialize_addr(&first_e)
+            } else {
+                // Non-lvalue array temporary: expose element pointers as *const T
+                elem_const = 1
+                base_ptr = first_e.vreg
+            }
+            len_v = emit_const_i(g_types[first_e.tid].count, TID_I64)
+        } else {
+            tok_die_from(first_pos, "for-in target must be a range (lo..hi), slice ([]T), or fixed array ([N]T)")
+        }
+
+        let elem_ptr_tid = type_make_ptr(elem_tid, elem_const)
+        let elem_sz = type_sizeof(elem_tid)
+
+        scope_push()
+        let base_slot = fn_add_slot(0u64, elem_ptr_tid, 0, 0)
+        ir_emit(IROp.SlotStore, -1, base_ptr, -1, base_slot, elem_ptr_tid)
+        let len_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+        ir_emit(IROp.SlotStore, -1, len_v, -1, len_slot, TID_I64)
+
+        var idx_slot: i64 = 0
+        if has_idx != 0 {
+            idx_slot = fn_add_slot(idx_hash, TID_I64, 0, 0)
+            g_all_slots[g_cur_slot_base + idx_slot].is_const = 1
+        } else {
+            idx_slot = fn_add_slot(0u64, TID_I64, 0, 0)
+        }
+
+        var elem_slot: i64 = 0
+        if elem_is_ref != 0 {
+            elem_slot = fn_add_slot(elem_hash, elem_ptr_tid, 0, 0)
+        } else {
+            elem_slot = fn_add_slot(elem_hash, elem_tid, 0, 0)
+        }
+        g_all_slots[g_cur_slot_base + elem_slot].is_const = 1
+
+        let lbl_head_c = ir_new_label()
+        let lbl_step_c = ir_new_label()
+        let lbl_end_c  = ir_new_label()
+        loop_push(lbl_step_c, lbl_end_c, g_defer_cnt)
+
+        if is_rev_c == 0 {
+            let z0 = emit_const_i(0, TID_I64)
+            ir_emit(IROp.SlotStore, -1, z0, -1, idx_slot, TID_I64)
+            ir_emit(IROp.Label, lbl_head_c, -1, -1, 0, TID_VOID)
+            let iv = ir_new_vreg(TID_I64)
+            ir_emit(IROp.SlotLoad, iv, -1, -1, idx_slot, TID_I64)
+            let lv = ir_new_vreg(TID_I64)
+            ir_emit(IROp.SlotLoad, lv, -1, -1, len_slot, TID_I64)
+            let cmp = ir_new_vreg(TID_BOOL)
+            ir_emit(IROp.SLt, cmp, iv, lv, 0, TID_BOOL)
+            ir_emit(IROp.BrZ, -1, cmp, -1, lbl_end_c, TID_BOOL)
+
+            let bp = ir_new_vreg(elem_ptr_tid)
+            ir_emit(IROp.SlotLoad, bp, -1, -1, base_slot, elem_ptr_tid)
+            var off_v = iv
+            if elem_sz != 1 {
+                let sz_v = emit_const_i(elem_sz, TID_I64)
+                off_v = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Mul, off_v, iv, sz_v, 0, TID_I64)
+            }
+            let ep = ir_new_vreg(elem_ptr_tid)
+            ir_emit(IROp.Add, ep, bp, off_v, 0, elem_ptr_tid)
+            if elem_is_ref != 0 {
+                ir_emit(IROp.SlotStore, -1, ep, -1, elem_slot, elem_ptr_tid)
+            } else if type_is_aggregate(elem_tid) {
+                let ea = ir_new_vreg(type_make_ptr(elem_tid, 0))
+                ir_emit(IROp.LeaLocal, ea, -1, -1, elem_slot, type_make_ptr(elem_tid, 0))
+                ir_emit(IROp.Memcpy, -1, ea, ep, elem_sz, TID_VOID)
+            } else {
+                let ev = ir_new_vreg(elem_tid)
+                ir_emit(IROp.Load, ev, ep, -1, 0, elem_tid)
+                ir_emit(IROp.SlotStore, -1, ev, -1, elem_slot, elem_tid)
+            }
+
+            lower_block()
+
+            ir_emit(IROp.Label, lbl_step_c, -1, -1, 0, TID_VOID)
+            let iv2 = ir_new_vreg(TID_I64)
+            ir_emit(IROp.SlotLoad, iv2, -1, -1, idx_slot, TID_I64)
+            let one = emit_const_i(1, TID_I64)
+            let next_v = ir_new_vreg(TID_I64)
+            ir_emit(IROp.Add, next_v, iv2, one, 0, TID_I64)
+            ir_emit(IROp.SlotStore, -1, next_v, -1, idx_slot, TID_I64)
+            ir_emit(IROp.Jmp, -1, -1, -1, lbl_head_c, TID_VOID)
+            ir_emit(IROp.Label, lbl_end_c, -1, -1, 0, TID_VOID)
+        } else {
+            let z0 = emit_const_i(0, TID_I64)
+            let has_any = ir_new_vreg(TID_BOOL)
+            ir_emit(IROp.SLt, has_any, z0, len_v, 0, TID_BOOL)
+            ir_emit(IROp.BrZ, -1, has_any, -1, lbl_end_c, TID_BOOL)
+            let one_i = emit_const_i(1, TID_I64)
+            let init_idx = ir_new_vreg(TID_I64)
+            ir_emit(IROp.Sub, init_idx, len_v, one_i, 0, TID_I64)
+            ir_emit(IROp.SlotStore, -1, init_idx, -1, idx_slot, TID_I64)
+
+            ir_emit(IROp.Label, lbl_head_c, -1, -1, 0, TID_VOID)
+            let iv = ir_new_vreg(TID_I64)
+            ir_emit(IROp.SlotLoad, iv, -1, -1, idx_slot, TID_I64)
+            let bp = ir_new_vreg(elem_ptr_tid)
+            ir_emit(IROp.SlotLoad, bp, -1, -1, base_slot, elem_ptr_tid)
+            var off_v = iv
+            if elem_sz != 1 {
+                let sz_v = emit_const_i(elem_sz, TID_I64)
+                off_v = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Mul, off_v, iv, sz_v, 0, TID_I64)
+            }
+            let ep = ir_new_vreg(elem_ptr_tid)
+            ir_emit(IROp.Add, ep, bp, off_v, 0, elem_ptr_tid)
+            if elem_is_ref != 0 {
+                ir_emit(IROp.SlotStore, -1, ep, -1, elem_slot, elem_ptr_tid)
+            } else if type_is_aggregate(elem_tid) {
+                let ea = ir_new_vreg(type_make_ptr(elem_tid, 0))
+                ir_emit(IROp.LeaLocal, ea, -1, -1, elem_slot, type_make_ptr(elem_tid, 0))
+                ir_emit(IROp.Memcpy, -1, ea, ep, elem_sz, TID_VOID)
+            } else {
+                let ev = ir_new_vreg(elem_tid)
+                ir_emit(IROp.Load, ev, ep, -1, 0, elem_tid)
+                ir_emit(IROp.SlotStore, -1, ev, -1, elem_slot, elem_tid)
+            }
+
+            lower_block()
+
+            ir_emit(IROp.Label, lbl_step_c, -1, -1, 0, TID_VOID)
+            let iv2 = ir_new_vreg(TID_I64)
+            ir_emit(IROp.SlotLoad, iv2, -1, -1, idx_slot, TID_I64)
+            let z0b = emit_const_i(0, TID_I64)
+            let done = ir_new_vreg(TID_BOOL)
+            ir_emit(IROp.SLe, done, iv2, z0b, 0, TID_BOOL)
+            ir_emit(IROp.BrNZ, -1, done, -1, lbl_end_c, TID_BOOL)
+            let one = emit_const_i(1, TID_I64)
+            let next_v = ir_new_vreg(TID_I64)
+            ir_emit(IROp.Sub, next_v, iv2, one, 0, TID_I64)
+            ir_emit(IROp.SlotStore, -1, next_v, -1, idx_slot, TID_I64)
+            ir_emit(IROp.Jmp, -1, -1, -1, lbl_head_c, TID_VOID)
+            ir_emit(IROp.Label, lbl_end_c, -1, -1, 0, TID_VOID)
+        }
+
+        g_loop_depth -= 1
+        scope_pop()
+        return
+    }
+
+    if k == TokKind.KwBreak {
+        let kw_pos = g_tok_pos
+        tok_adv()
+        if g_loop_depth <= 0 { tok_die_from(kw_pos, "break outside loop") }
+        run_defers_down_to(g_loop_defer_mark[g_loop_depth - 1])
+        ir_emit(IROp.Jmp, -1, -1, -1, g_loop_brk_lbl[g_loop_depth - 1], TID_VOID)
+        return
+    }
+
+    if k == TokKind.KwContinue {
+        let kw_pos = g_tok_pos
+        tok_adv()
+        if g_loop_depth <= 0 { tok_die_from(kw_pos, "continue outside loop") }
+        run_defers_down_to(g_loop_defer_mark[g_loop_depth - 1])
+        ir_emit(IROp.Jmp, -1, -1, -1, g_loop_cont_lbl[g_loop_depth - 1], TID_VOID)
+        return
+    }
+
+    if k == TokKind.KwReturn {
+        tok_adv()
+        let ret_tid = g_funcs[g_cur_fn_idx].ret_tid
+        if ret_tid == TID_VOID || tok_kind() == TokKind.RBrace || tok_kind() == TokKind.Semi {
+            run_defers_down_to(0)
+            ir_emit(IROp.Ret, -1, -1, -1, 0, TID_VOID)
+        } else {
+            var rv: ExprVal
+            let rv_pos = g_tok_pos
+            lower_rval(&rv)
+            adapt_lit(&rv, ret_tid, rv_pos)
+            if !type_assign_compat(ret_tid, rv.tid) {
+                tok_die_from(rv_pos, "return expression type does not match function return type")
+            }
+            var v = rv.vreg
+            if (type_is_float(ret_tid) || (type_is_int(ret_tid) && ret_tid != TID_BOOL && type_sizeof(ret_tid) < 8)) && rv.tid != ret_tid {
+                v = emit_cast_if_needed(v, rv.tid, ret_tid)
+            }
+            run_defers_down_to(0)
+            ir_emit(IROp.Ret, -1, v, -1, 0, ret_tid)
+        }
+        return
+    }
+
+    // Expression statement or assignment
+    let lhs_pos = g_tok_pos
+    var lhs: ExprVal
+    lower_expr(&lhs)
+    let ak_pos = g_tok_pos
+    let ak = tok_kind()
+    if ak == TokKind.Assign || (ak >= TokKind.PlusEq && ak <= TokKind.ShrEq) {
+        if lhs.is_lval == 0 { tok_die_from(lhs_pos, "assignment target is not assignable") }
+        if lhs.is_const != 0 { tok_die_from(lhs_pos, "cannot assign to immutable 'let' binding or '*const' target") }
+        tok_adv()
+        var rhs: ExprVal
+        let rhs_pos = g_tok_pos
+        lower_rval(&rhs)
+
+        if ak == TokKind.Assign {
+            adapt_lit(&rhs, lhs.tid, rhs_pos)
+            if !type_assign_compat(lhs.tid, rhs.tid) {
+                tok_die_from(rhs_pos, "type mismatch in assignment")
+            }
+            if type_is_aggregate(lhs.tid) {
+                let dst_a = expr_materialize_addr(&lhs)
+                ir_emit(IROp.Memcpy, -1, dst_a, rhs.vreg, type_sizeof(lhs.tid), TID_VOID)
+            } else {
+                var vv = rhs.vreg
+                if (type_is_float(lhs.tid) || (lhs.slot_idx >= 0 && type_is_int(lhs.tid) && type_sizeof(lhs.tid) < 8)) && rhs.tid != lhs.tid {
+                    vv = emit_cast_if_needed(vv, rhs.tid, lhs.tid)
+                }
+                if lhs.slot_idx >= 0 {
+                    ir_emit(IROp.SlotStore, -1, vv, -1, lhs.slot_idx, lhs.tid)
+                } else {
+                    ir_emit(IROp.Store, -1, lhs.vreg, vv, 0, lhs.tid)
+                }
+            }
+            return
+        }
+
+        // Compound assignment: load old lhs, apply op, store back
+        if ak == TokKind.ShlEq || ak == TokKind.ShrEq {
+            if !type_is_int(lhs.tid) || lhs.tid == TID_BOOL || !type_is_int(rhs.tid) || rhs.tid == TID_BOOL {
+                tok_die_at(ak_pos, "shift compound assignment requires integer operands")
+            }
+        } else if type_is_ptr(lhs.tid) && (ak == TokKind.PlusEq || ak == TokKind.MinusEq) {
+            if !type_is_int(rhs.tid) || rhs.tid == TID_BOOL {
+                tok_die_at(ak_pos, "pointer compound assignment requires an integer offset")
+            }
+        } else {
+            adapt_lit(&rhs, lhs.tid, rhs_pos)
+            if lhs.tid != rhs.tid {
+                tok_die_from(rhs_pos, "type mismatch in compound assignment (use an explicit 'as' cast)")
+            }
+        }
+        var old_v: i64 = 0
+        if lhs.slot_idx >= 0 {
+            old_v = ir_new_vreg(lhs.tid)
+            ir_emit(IROp.SlotLoad, old_v, -1, -1, lhs.slot_idx, lhs.tid)
+        } else {
+            old_v = ir_new_vreg(lhs.tid)
+            ir_emit(IROp.Load, old_v, lhs.vreg, -1, 0, lhs.tid)
+        }
+
+        var rv = rhs.vreg
+        // Pointer scaling for += / -=
+        if type_is_ptr(lhs.tid) && (ak == TokKind.PlusEq || ak == TokKind.MinusEq) {
+            if type_sizeof(rhs.tid) < 8 {
+                rv = emit_cast_if_needed(rv, rhs.tid, TID_I64)
+            }
+            let esz = type_sizeof(g_types[lhs.tid].inner)
+            if esz > 1 {
+                let csz = emit_const_i(esz, TID_I64)
+                let scaled = ir_new_vreg(TID_I64)
+                ir_emit(IROp.Mul, scaled, rv, csz, 0, TID_I64)
+                rv = scaled
+            }
+        }
+
+        let res = ir_new_vreg(lhs.tid)
+        if type_is_simd(lhs.tid) {
+            if ak == TokKind.PlusEq       { ir_emit(IROp.VAdd, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.MinusEq { ir_emit(IROp.VSub, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.StarEq  { ir_emit(IROp.VMul, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.SlashEq { ir_emit(IROp.VDiv, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.OrEq    { ir_emit(IROp.VOr,  res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.AndEq   { ir_emit(IROp.VAnd, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.CaretEq { ir_emit(IROp.VXor, res, old_v, rv, 0, lhs.tid) }
+            else                          { tok_die_at(ak_pos, "invalid compound assignment operator for SIMD vector") }
+        } else if type_is_float(lhs.tid) {
+            if ak == TokKind.PlusEq       { ir_emit(IROp.FAdd, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.MinusEq { ir_emit(IROp.FSub, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.StarEq  { ir_emit(IROp.FMul, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.SlashEq { ir_emit(IROp.FDiv, res, old_v, rv, 0, lhs.tid) }
+            else                          { tok_die_at(ak_pos, "invalid compound assignment operator for floating-point type") }
+        } else {
+            let u = type_is_unsigned(lhs.tid)
+            if ak == TokKind.PlusEq          { ir_emit(IROp.Add, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.MinusEq    { ir_emit(IROp.Sub, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.StarEq     { ir_emit(IROp.Mul, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.SlashEq    { if u { ir_emit(IROp.UDiv, res, old_v, rv, 0, lhs.tid) } else { ir_emit(IROp.SDiv, res, old_v, rv, 0, lhs.tid) } }
+            else if ak == TokKind.PercentEq  { if u { ir_emit(IROp.URem, res, old_v, rv, 0, lhs.tid) } else { ir_emit(IROp.SRem, res, old_v, rv, 0, lhs.tid) } }
+            else if ak == TokKind.OrEq       { ir_emit(IROp.Or,  res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.AndEq      { ir_emit(IROp.And, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.CaretEq    { ir_emit(IROp.Xor, res, old_v, rv, 0, lhs.tid) }
+            else if ak == TokKind.ShlEq      { ir_emit(IROp.Shl, res, old_v, rv, 0, lhs.tid) }
+            else                             { if u { ir_emit(IROp.Shr, res, old_v, rv, 0, lhs.tid) } else { ir_emit(IROp.Sar, res, old_v, rv, 0, lhs.tid) } }
+        }
+
+        if lhs.slot_idx >= 0 {
+            ir_emit(IROp.SlotStore, -1, res, -1, lhs.slot_idx, lhs.tid)
+        } else {
+            ir_emit(IROp.Store, -1, lhs.vreg, res, 0, lhs.tid)
+        }
+    }
+}
+
+// Helper: lower the body of function `fi` (assumes cur_tok() is '{')
+fn lower_fn_body(fi: i64) {
+    g_cur_fn_idx = fi
+    g_cur_vreg_cnt = 0
+    g_cur_label_cnt = 0
+    g_cur_slot_base = g_all_slot_cnt
+    g_cur_slot_cnt = 0
+    g_scope_depth = 0
+    g_defer_cnt = 0
+    g_loop_depth = 0
+
+    let ir_start = g_ir_cnt
+
+    // Register parameter slots (indices 0 .. param_cnt - 1)
+    let pstart = g_funcs[fi].param_start
+    let pcnt = g_funcs[fi].param_cnt
+    var pi: i64 = 0
+    while pi < pcnt {
+        fn_add_slot(g_fn_params[pstart + pi].name_hash, g_fn_params[pstart + pi].type_id, 1, pi)
+        pi += 1
+    }
+
+    lower_block()
+    let close_pos = g_tok_pos - 1
+
+    // Ensure trailing Ret (strict CFG reachability check on non-void functions)
+    if g_ir_cnt == ir_start || g_ir[g_ir_cnt - 1].op != IROp.Ret {
+        if g_funcs[fi].ret_tid == TID_VOID {
+            ir_emit(IROp.Ret, -1, -1, -1, 0, TID_VOID)
+        } else {
+            if g_ir_cnt == ir_start {
+                tok_die_at(close_pos, "non-void function is missing a return statement")
+            }
+            if g_cur_label_cnt > g_fe_lbl_cap {
+                g_fe_lbl_reach = mmap_grow_buf(g_fe_lbl_reach, g_fe_lbl_cap, sizeof(u8), g_cur_label_cnt, &g_fe_lbl_cap)
+            }
+            var li: i64 = 0
+            while li < g_cur_label_cnt {
+                g_fe_lbl_reach[li] = 0u8
+                li += 1
+            }
+            var changed: i64 = 1
+            var end_reach: i64 = 0
+            while changed != 0 {
+                changed = 0
+                var reach: i64 = 1
+                var k = ir_start
+                while k < g_ir_cnt {
+                    let op = g_ir[k].op
+                    if op == IROp.Label {
+                        let lid = g_ir[k].dst
+                        if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] != 0 { reach = 1 }
+                    } else if reach != 0 {
+                        if op == IROp.Ret {
+                            reach = 0
+                        } else if op == IROp.Jmp {
+                            let lid = g_ir[k].imm
+                            if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] == 0 {
+                                g_fe_lbl_reach[lid] = 1u8
+                                changed = 1
+                            }
+                            reach = 0
+                        } else if op == IROp.BrZ || op == IROp.BrNZ {
+                            let lid = g_ir[k].imm
+                            if lid >= 0 && lid < g_cur_label_cnt && g_fe_lbl_reach[lid] == 0 {
+                                g_fe_lbl_reach[lid] = 1u8
+                                changed = 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                end_reach = reach
+            }
+            if end_reach != 0 {
+                tok_die_at(close_pos, "not all control paths return a value in non-void function")
+            }
+            ir_emit(IROp.Ret, -1, -1, -1, 0, TID_VOID)
+        }
+    }
+
+    g_funcs[fi].ir_start = ir_start
+    g_funcs[fi].ir_count = g_ir_cnt - ir_start
+    g_funcs[fi].vreg_count = g_cur_vreg_cnt
+    g_funcs[fi].label_count = g_cur_label_cnt
+    g_funcs[fi].slot_start = g_cur_slot_base
+    g_funcs[fi].slot_count = g_all_slot_cnt - g_cur_slot_base
+}
+
+// --- Pass 3: Lower All Top-Level & Monomorphized Generic Functions into IR ---
+fn lower_program() {
+    lower_from(0)
+}
+
+fn lower_from(start_pos: i64) {
+    g_tok_pos = start_pos
+    var when_depth_3: i64 = 0
+    while tok_kind() != TokKind.Eof {
+        parse_attrs()
+        let k = tok_kind()
+        if k == TokKind.Eof { break }
+        if k == TokKind.KwWhen {
+            enter_top_when(&when_depth_3)
+            continue
+        }
+        if k == TokKind.RBrace && when_depth_3 > 0 {
+            tok_adv()
+            when_depth_3 -= 1
+            skip_when_else_chain()
+            continue
+        }
+        if k == TokKind.KwExtern {
+            tok_adv() // 'extern'
+            tok_adv() // "lib"
+            tok_adv() // 'fn'
+            tok_adv() // name
+            skip_balanced_parens()
+            if tok_kind() == TokKind.Arrow {
+                tok_adv()
+                skip_inline_attrs()
+                parse_type()
+            }
+            continue
+        }
+        if k == TokKind.KwVar || k == TokKind.KwConst || k == TokKind.KwType {
+            // Already resolved; skip as a unit because the type may itself contain `fn(` or `extern fn(`
+            skip_top_decl()
+            continue
+        }
+        if k != TokKind.KwFn {
+            if k == TokKind.LBrace {
+                skip_balanced_braces()
+            } else {
+                tok_adv()
+            }
+            continue
+        }
+
+        let mh = cur_mod_hash()
+        tok_adv() // 'fn'
+        let nt = cur_tok()
+        let nh = fnv1a(nt.ptr, nt.len)
+        tok_adv()
+
+        // Skip generic fn templates (lowered when monomorphized below)
+        if tok_kind() == TokKind.LBrack {
+            skip_balanced_brackets()
+            skip_balanced_parens()
+            if tok_kind() == TokKind.Arrow {
+                tok_adv()
+                while tok_kind() != TokKind.LBrace && tok_kind() != TokKind.Eof { tok_adv() }
+            }
+            skip_balanced_braces()
+            continue
+        }
+
+        var fi = func_find_mod(mh, nh)
+        if fi < 0 { fi = func_find(nh) }
+
+        skip_balanced_parens()
+        if tok_kind() == TokKind.Arrow {
+            tok_adv()
+            skip_inline_attrs()
+            parse_type()
+        }
+        lower_fn_body(fi)
+        ir_reclaim_old()
+    }
+
+    // Drain generic function instantiation queue (supports generics calling generics)
+    var progress: bool = true
+    while progress {
+        progress = false
+        var gi: i64 = 0
+        while gi < g_gen_inst_cnt {
+            if g_gen_insts[gi].kind == 1 && g_gen_insts[gi].lowered == 0 {
+                g_gen_insts[gi].lowered = 1
+                progress = true
+                let fi = g_gen_insts[gi].result_id
+                let tmpl_idx = g_gen_insts[gi].tmpl_idx
+
+                let saved_tbind = g_tbind_cnt
+                var ai: i64 = 0
+                while ai < g_gen_insts[gi].arg_cnt {
+                    tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[ai], g_gen_insts[gi].arg_tids[ai])
+                    ai += 1
+                }
+
+                g_tok_pos = g_gen_tmpls[tmpl_idx].tok_pos
+                skip_balanced_brackets()
+                skip_balanced_parens()
+                if tok_kind() == TokKind.Arrow {
+                    tok_adv()
+                    skip_inline_attrs()
+                    parse_type()
+                }
+                lower_fn_body(fi)
+                ir_reclaim_old()
+                g_tbind_cnt = saved_tbind
+            }
+            gi += 1
+        }
+    }
+}

@@ -1,0 +1,1042 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Pass 3b2: Intra-BB Redundant Load Elimination & Store-to-Load Forwarding ---
+// Eliminates redundant reloads of identical addresses and forwards recently stored values
+// within the same basic block, with exact disjoint-slot awareness for local LeaLocal addresses.
+fn opt_load_fwd_fn(fi: i64) -> i64 {
+    var me: i64 = 32
+    if g_opt_level >= 3 { me = 64 }
+    return opt_load_fwd_fn_ex(fi, me)
+}
+
+fn opt_load_fwd_fn_ex(fi: i64, max_e_in: i64) -> i64 {
+    if g_opt_level < 2 { return 0 }
+    let vc     = g_funcs[fi].vreg_count
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let lc     = g_funcs[fi].label_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    if cnt <= 1 || vc <= 0 { return 0 }
+    // Quick pre-check before touching per-vreg/per-label arrays
+    var has_load: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let lop = g_ir[start + i].op
+        if lop == IROp.Load || lop == IROp.LoadIdx { has_load = true; break }
+        i += 1
+    }
+    if !has_load { return 0 }
+    opt_ensure_vreg_cap(vc + 8)
+    opt_ensure_lbl_cap(lc + 4)
+
+    opt_fill_i64(g_mc_base, vc, -1)
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param != 0 && sl.home_vreg >= 0 && sl.home_vreg < vc {
+            g_mc_base[sl.home_vreg] = -2
+        }
+        si += 1
+    }
+    var l: i64 = 0
+    while l < lc {
+        g_lp_pos[l] = -1
+        g_lp_refs[l] = 0
+        l += 1
+    }
+    // Single fused pre-scan: build g_mc_base (unique single-def LeaLocal) and g_lp_pos/g_lp_refs
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        if op == IROp.Label {
+            if inst.dst >= 0 && inst.dst < lc { g_lp_pos[inst.dst] = i }
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            if inst.imm >= 0 && inst.imm < lc { g_lp_refs[inst.imm] += 1 }
+        }
+        if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            if op == IROp.LeaLocal && g_mc_base[inst.dst] == -1 {
+                g_mc_base[inst.dst] = inst.imm
+            } else {
+                g_mc_base[inst.dst] = -2
+            }
+        }
+        i += 1
+    }
+
+    let e_kind = &g_lf_e_kind[0]  // 0 = Load/Store(base, disp), 1 = LoadIdx/StoreIdx(base, idx, scale, disp)
+    let e_base = &g_lf_e_base[0]
+    let e_idx  = &g_lf_e_idx[0]
+    let e_scl  = &g_lf_e_scl[0]
+    let e_disp = &g_lf_e_disp[0]
+    let e_tid  = &g_lf_e_tid[0]
+    let e_val  = &g_lf_e_val[0]
+    let e_vb   = &g_lf_e_vb[0]
+    let e_vi   = &g_lf_e_vi[0]
+    let e_vv   = &g_lf_e_vv[0]
+    let e_slot = &g_lf_e_slot[0]  // >= 0 if base is direct LeaLocal(slot)
+    let e_sz   = &g_lf_e_sz[0]
+    let e_stp  = &g_lf_e_stp[0]   // >= 0: IR index of dead-store candidate in current BB; -1 if observed/load
+    var ecnt: i64 = 0
+    var has_dse: i64 = 0
+    var max_e: i64 = max_e_in
+    if max_e > 64 { max_e = 64 }
+
+    // Forward-edge single-predecessor snapshot table (16 labels x up to 16 entries each)
+    var snap_lbl: [16]i64
+    var snap_cnt: [16]i64
+    var nsnap: i64 = 0
+
+    var changed: i64 = 0
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        var op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+
+        if op == IROp.Label {
+            let lid = inst.dst
+            ecnt = 0
+            has_dse = 0
+            var si_s: i64 = 0
+            while si_s < nsnap {
+                if snap_lbl[si_s] == lid {
+                    let sc_n = snap_cnt[si_s]
+                    let sbase = si_s * 16
+                    var sk: i64 = 0
+                    while sk < sc_n {
+                        e_kind[sk] = g_lf_snap_kind[sbase + sk]
+                        e_base[sk] = g_lf_snap_base[sbase + sk]
+                        e_idx[sk]  = g_lf_snap_idx[sbase + sk]
+                        e_scl[sk]  = g_lf_snap_scl[sbase + sk]
+                        e_disp[sk] = g_lf_snap_disp[sbase + sk]
+                        e_tid[sk]  = g_lf_snap_tid[sbase + sk]
+                        e_val[sk]  = g_lf_snap_val[sbase + sk]
+                        e_vb[sk]   = g_lf_snap_vb[sbase + sk]
+                        e_vi[sk]   = g_lf_snap_vi[sbase + sk]
+                        e_vv[sk]   = g_lf_snap_vv[sbase + sk]
+                        e_slot[sk] = g_lf_snap_slot[sbase + sk]
+                        e_sz[sk]   = g_lf_snap_sz[sbase + sk]
+                        e_stp[sk]  = -1
+                        sk += 1
+                    }
+                    ecnt = sc_n
+                    break
+                }
+                si_s += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Snapshot live table onto forward single-predecessor edge (no fallthrough into target label)
+        if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && ecnt > 0 && nsnap < 16 {
+            let tgt = inst.imm
+            if tgt >= 0 && tgt < lc && g_lp_refs[tgt] == 1 && g_lp_pos[tgt] > i {
+                var pp = g_lp_pos[tgt] - 1
+                while pp >= 0 && g_ir[start + pp].op == IROp.Nop { pp -= 1 }
+                var has_ft: bool = true
+                if pp >= 0 {
+                    let pop = g_ir[start + pp].op
+                    if pop == IROp.Jmp || pop == IROp.Ret || pop == IROp.Switch { has_ft = false }
+                }
+                if !has_ft {
+                    var sc_n = ecnt
+                    if sc_n > 16 { sc_n = 16 }
+                    let sbase = nsnap * 16
+                    var sk: i64 = 0
+                    while sk < sc_n {
+                        g_lf_snap_kind[sbase + sk] = e_kind[sk]
+                        g_lf_snap_base[sbase + sk] = e_base[sk]
+                        g_lf_snap_idx[sbase + sk]  = e_idx[sk]
+                        g_lf_snap_scl[sbase + sk]  = e_scl[sk]
+                        g_lf_snap_disp[sbase + sk] = e_disp[sk]
+                        g_lf_snap_tid[sbase + sk]  = e_tid[sk]
+                        g_lf_snap_val[sbase + sk]  = e_val[sk]
+                        g_lf_snap_vb[sbase + sk]   = e_vb[sk]
+                        g_lf_snap_vi[sbase + sk]   = e_vi[sk]
+                        g_lf_snap_vv[sbase + sk]   = e_vv[sk]
+                        g_lf_snap_slot[sbase + sk] = e_slot[sk]
+                        g_lf_snap_sz[sbase + sk]   = e_sz[sk]
+                        sk += 1
+                    }
+                    snap_lbl[nsnap] = tgt
+                    snap_cnt[nsnap] = sc_n
+                    nsnap += 1
+                }
+            }
+        }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            if has_dse != 0 {
+                var dk: i64 = 0
+                while dk < ecnt { e_stp[dk] = -1; dk += 1 }
+                has_dse = 0
+            }
+            i += 1
+            continue
+        }
+
+        // Trapping or potentially-observing ops prevent intra-BB DSE of prior stores (preserve load-fwd!)
+        if op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.MemCheck || op == IROp.ProvCheck ||
+           (op >= IROp.AddOvfTrap && op <= IROp.ShlOvfTrap) ||
+           (op >= IROp.MemCheckRange && op <= IROp.RaceCheck) ||
+           op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem ||
+           (op == IROp.SlotLoad && inst.imm >= 0 && inst.imm < scnt && g_all_slots[sstart + inst.imm].addr_taken != 0) {
+            if has_dse != 0 {
+                var dk: i64 = 0
+                while dk < ecnt { e_stp[dk] = -1; dk += 1 }
+                has_dse = 0
+            }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_cse_ver[inst.dst] += 1 }
+            i += 1
+            continue
+        }
+
+        // Control termination / side-effect barriers clear the memory table
+        // Pure check ops (MemCheck/ProvCheck/MemCheckRange/CfiCheck/RaceCheck) do NOT modify memory!
+        if op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch ||
+           op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           op == IROp.Asm || op == IROp.Memcpy || op == IROp.Memzero ||
+           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+           (op >= IROp.ProvExpose && op <= IROp.StackObjPop) {
+            ecnt = 0
+            has_dse = 0
+            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_cse_ver[inst.dst] += 1 }
+            i += 1
+            continue
+        }
+        if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && g_all_slots[sstart + inst.imm].addr_taken != 0 {
+            var k: i64 = 0
+            while k < ecnt {
+                if e_slot[k] < 0 || e_slot[k] == inst.imm {
+                    ecnt -= 1
+                    e_kind[k] = e_kind[ecnt]; e_base[k] = e_base[ecnt]; e_idx[k] = e_idx[ecnt]
+                    e_scl[k] = e_scl[ecnt]; e_disp[k] = e_disp[ecnt]; e_tid[k] = e_tid[ecnt]
+                    e_val[k] = e_val[ecnt]; e_vb[k] = e_vb[ecnt]; e_vi[k] = e_vi[ecnt]
+                    e_vv[k] = e_vv[ecnt]; e_slot[k] = e_slot[ecnt]; e_sz[k] = e_sz[ecnt]; e_stp[k] = e_stp[ecnt]
+                } else {
+                    k += 1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && inst.a >= 0 {
+            let kind: i64 = (op == IROp.LoadIdx) as i64
+            let b = inst.a
+            var ix: i64 = -1
+            var sc: i64 = 0
+            if kind != 0 { ix = inst.b; sc = inst.aux }
+            let dp = inst.imm
+            let td = inst.tid
+            let sz = type_sizeof(td)
+            var hit_v: i64 = -1
+            var k: i64 = 0
+            while k < ecnt {
+                if e_kind[k] == kind && e_base[k] == b && e_idx[k] == ix && e_scl[k] == sc &&
+                   e_disp[k] == dp && e_tid[k] == td {
+                    if g_cse_ver[b] == e_vb[k] && (ix < 0 || g_cse_ver[ix] == e_vi[k]) &&
+                       g_cse_ver[e_val[k]] == e_vv[k] && e_val[k] != inst.dst {
+                        hit_v = e_val[k]
+                        break
+                    }
+                }
+                k += 1
+            }
+            if hit_v >= 0 {
+                inst.op = IROp.Mov
+                inst.a = hit_v
+                inst.b = -1
+                inst.imm = 0
+                inst.aux = 0
+                g_cse_ver[inst.dst] += 1
+                changed += 1
+            } else {
+                // Any unforwarded Load that may alias a pending dead-store candidate marks that store observed
+                var ld_slot: i64 = -1
+                if kind == 0 { ld_slot = g_mc_base[b] }
+                if has_dse != 0 {
+                    k = 0
+                    while k < ecnt {
+                        if e_stp[k] >= 0 {
+                            var disj: bool = false
+                            if ld_slot >= 0 && e_slot[k] >= 0 {
+                                if ld_slot != e_slot[k] { disj = true }
+                                else if sz > 0 && e_sz[k] > 0 && (dp + sz <= e_disp[k] || e_disp[k] + e_sz[k] <= dp) { disj = true }
+                            } else if kind == 0 && e_kind[k] == 0 && b == e_base[k] && g_cse_ver[b] == e_vb[k] &&
+                                      sz > 0 && e_sz[k] > 0 && dp >= -1000000 && dp <= 1000000 &&
+                                      e_disp[k] >= -1000000 && e_disp[k] <= 1000000 &&
+                                      (dp + sz <= e_disp[k] || e_disp[k] + e_sz[k] <= dp) {
+                                disj = true
+                            }
+                            if !disj { e_stp[k] = -1 }
+                        }
+                        k += 1
+                    }
+                }
+                g_cse_ver[inst.dst] += 1
+                if inst.dst != b && inst.dst != ix {
+                    var pos = ecnt
+                    if pos >= max_e { pos = max_e - 1 } else { ecnt += 1 }
+                    e_kind[pos] = kind
+                    e_base[pos] = b
+                    e_idx[pos]  = ix
+                    e_scl[pos]  = sc
+                    e_disp[pos] = dp
+                    e_tid[pos]  = td
+                    e_val[pos]  = inst.dst
+                    e_vb[pos]   = g_cse_ver[b]
+                    if ix >= 0 { e_vi[pos] = g_cse_ver[ix] } else { e_vi[pos] = 0 }
+                    e_vv[pos]   = g_cse_ver[inst.dst]
+                    e_slot[pos] = ld_slot
+                    e_sz[pos]   = sz
+                    e_stp[pos]  = -1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if (op == IROp.Store || op == IROp.StoreIdx) && inst.a >= 0 {
+            let kind: i64 = (op == IROp.StoreIdx) as i64
+            let b = inst.a
+            var ix: i64 = -1
+            var sc: i64 = 0
+            var val_v = inst.b
+            if kind != 0 { ix = inst.b; sc = inst.aux; val_v = inst.sret }
+            let dp = inst.imm
+            let td = inst.tid
+            let sz = type_sizeof(td)
+            var st_slot: i64 = -1
+            if kind == 0 { st_slot = g_mc_base[b] }
+            // Invalidate all potentially aliasing entries & kill provably overwritten intra-BB dead stores
+            var k: i64 = 0
+            while k < ecnt {
+                if e_stp[k] >= 0 && e_kind[k] == kind && e_base[k] == b && g_cse_ver[b] == e_vb[k] &&
+                   (kind == 0 || (e_idx[k] == ix && e_scl[k] == sc && (ix < 0 || g_cse_ver[ix] == e_vi[k]))) &&
+                   e_disp[k] == dp && e_sz[k] == sz && sz > 0 {
+                    g_ir[start + e_stp[k]].op = IROp.Nop
+                    changed += 1
+                }
+                var keep: bool = false
+                if st_slot >= 0 && e_slot[k] >= 0 {
+                    if st_slot != e_slot[k] {
+                        keep = true
+                    } else if sz > 0 && e_sz[k] > 0 && (dp + sz <= e_disp[k] || e_disp[k] + e_sz[k] <= dp) {
+                        keep = true
+                    }
+                } else if kind == 0 && e_kind[k] == 0 && b == e_base[k] && g_cse_ver[b] == e_vb[k] &&
+                          sz > 0 && e_sz[k] > 0 && dp >= -1000000 && dp <= 1000000 &&
+                          e_disp[k] >= -1000000 && e_disp[k] <= 1000000 &&
+                          (dp + sz <= e_disp[k] || e_disp[k] + e_sz[k] <= dp) {
+                    keep = true
+                }
+                if !keep {
+                    ecnt -= 1
+                    e_kind[k] = e_kind[ecnt]; e_base[k] = e_base[ecnt]; e_idx[k] = e_idx[ecnt]
+                    e_scl[k] = e_scl[ecnt]; e_disp[k] = e_disp[ecnt]; e_tid[k] = e_tid[ecnt]
+                    e_val[k] = e_val[ecnt]; e_vb[k] = e_vb[ecnt]; e_vi[k] = e_vi[ecnt]
+                    e_vv[k] = e_vv[ecnt]; e_slot[k] = e_slot[ecnt]; e_sz[k] = e_sz[ecnt]; e_stp[k] = e_stp[ecnt]
+                } else {
+                    k += 1
+                }
+            }
+            // Record the stored value for immediate store-to-load forwarding & DSE tracking
+            if val_v >= 0 && !type_is_aggregate(td) {
+                var pos = ecnt
+                if pos >= max_e { pos = max_e - 1 } else { ecnt += 1 }
+                e_kind[pos] = kind
+                e_base[pos] = b
+                e_idx[pos]  = ix
+                e_scl[pos]  = sc
+                e_disp[pos] = dp
+                e_tid[pos]  = td
+                e_val[pos]  = val_v
+                e_vb[pos]   = g_cse_ver[b]
+                if ix >= 0 { e_vi[pos] = g_cse_ver[ix] } else { e_vi[pos] = 0 }
+                e_vv[pos]   = g_cse_ver[val_v]
+                e_slot[pos] = st_slot
+                e_sz[pos]   = sz
+                e_stp[pos]  = i
+                has_dse = 1
+            }
+            i += 1
+            continue
+        }
+
+        if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            g_cse_ver[inst.dst] += 1
+        }
+        i += 1
+    }
+    return changed
+}
+
+// --- Pass 3b2 (W3.2): Safe Local Memcpy Copy-Source Forwarding & Dead Local Copy Elision ---
+// INVARIANT: allow_arg_fwd MUST be false before Phase 2 inlining (opt_inline_fn aliases caller's
+// by-value aggregate Arg directly!), and true ONLY after all inlining is finished.
+fn opt_copy_elide_fn(fi: i64, allow_arg_fwd: bool) -> i64 {
+    if g_opt_level < 2 { return 0 }
+    let vc     = g_funcs[fi].vreg_count
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    if cnt <= 2 || vc <= 0 || scnt <= 0 || scnt > 512 { return 0 }
+
+    // Quick pre-check: skip functions without any small Memcpy
+    var has_mc: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.Memcpy && g_ir[start + i].imm > 0 && g_ir[start + i].imm <= 128 {
+            has_mc = true; break
+        }
+        i += 1
+    }
+    if !has_mc { return 0 }
+
+    opt_ensure_vreg_cap(vc + 8)
+    count_defs_and_uses(fi)
+
+    // Compute exact local slot + const byte offset for single-def LeaLocal / Mov / Cast / Add(_, ConstI)
+    // g_mc_base[v]: >= 0 = unique local slot, -1 = none, -2 = multiple/unknown
+    // g_mc_off[v]:  exact byte offset from LeaLocal(slot) (valid when g_mc_base[v] >= 0, or -1 if dynamic offset)
+    var v: i64 = 0
+    while v < vc {
+        g_mc_base[v] = -1
+        g_mc_off[v]  = 0
+        v += 1
+    }
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if inst.op == IROp.LeaLocal && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+            if g_opt_def_cnt[inst.dst] == 1 {
+                g_mc_base[inst.dst] = inst.imm
+                g_mc_off[inst.dst] = 0
+            } else {
+                g_mc_base[inst.dst] = -2
+            }
+        }
+        i += 1
+    }
+    var pass: i64 = 0
+    while pass < 4 {
+        var ch: bool = false
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if inst.dst >= 0 && (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub || op == IROp.Select) {
+                var ns: i64 = -1
+                var no: i64 = -1
+                if op == IROp.Mov || op == IROp.Cast {
+                    if inst.a >= 0 && g_mc_base[inst.a] != -1 {
+                        ns = g_mc_base[inst.a]; no = g_mc_off[inst.a]
+                    }
+                } else if op == IROp.Add {
+                    if inst.a >= 0 && g_mc_base[inst.a] != -1 {
+                        ns = g_mc_base[inst.a]
+                        if g_mc_off[inst.a] >= 0 && inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+                            let cv = g_opt_cval[inst.b]
+                            if cv >= -65536 && cv <= 65536 { no = g_mc_off[inst.a] + cv }
+                        }
+                    } else if inst.b >= 0 && g_mc_base[inst.b] != -1 {
+                        ns = g_mc_base[inst.b]
+                        if g_mc_off[inst.b] >= 0 && inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {
+                            let cv = g_opt_cval[inst.a]
+                            if cv >= -65536 && cv <= 65536 { no = g_mc_off[inst.b] + cv }
+                        }
+                    }
+                } else if op == IROp.Sub {
+                    if inst.a >= 0 && g_mc_base[inst.a] != -1 { ns = g_mc_base[inst.a]; no = -1 }
+                    if inst.b >= 0 && g_mc_base[inst.b] != -1 { ns = -2; no = -1 }
+                } else if op == IROp.Select {
+                    if (inst.b >= 0 && g_mc_base[inst.b] != -1) || (inst.aux >= 0 && g_mc_base[inst.aux] != -1) {
+                        ns = -2; no = -1
+                    }
+                }
+                if ns != -1 {
+                    if g_opt_def_cnt[inst.dst] != 1 { ns = -2; no = -1 }
+                    if g_mc_base[inst.dst] == -1 {
+                        g_mc_base[inst.dst] = ns; g_mc_off[inst.dst] = no; ch = true
+                    } else if g_mc_base[inst.dst] != ns {
+                        if g_mc_base[inst.dst] != -2 { g_mc_base[inst.dst] = -2; g_mc_off[inst.dst] = -1; ch = true }
+                    } else if g_mc_off[inst.dst] != no && g_mc_off[inst.dst] != -1 {
+                        g_mc_off[inst.dst] = -1; ch = true
+                    }
+                }
+            }
+            i += 1
+        }
+        if !ch { break }
+        pass += 1
+    }
+
+    // Determine non-escaping local slots (slot_esc[s] == 0 iff &slot never escapes/aliases outside known ops)
+    let slot_esc = &g_ce_slot_esc[0]
+    let slot_has_mc = &g_ce_slot_has_mc[0]
+    var si: i64 = 0
+    while si < scnt {
+        slot_esc[si] = (g_all_slots[sstart + si].is_param != 0) as u8
+        slot_has_mc[si] = 0u8
+        si += 1
+    }
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        var sa: i64 = -1; var sb: i64 = -1; var ss: i64 = -1; var sx: i64 = -1
+        if inst.a >= 0 { sa = g_mc_base[inst.a] }
+        if inst.b >= 0 { sb = g_mc_base[inst.b] }
+        if inst.sret >= 0 { ss = g_mc_base[inst.sret] }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { sx = g_mc_base[inst.aux] }
+        if sa == -1 && sb == -1 && ss == -1 && sx == -1 { i += 1; continue }
+
+        if ss >= 0 { slot_esc[ss] = 1u8 }
+        if op == IROp.Mov || op == IROp.Add {
+            // Propagated above
+        } else if op == IROp.Cast {
+            if sa >= 0 && !type_is_ptr(inst.tid) { slot_esc[sa] = 1u8 }
+        } else if op == IROp.Sub {
+            if sb >= 0 { slot_esc[sb] = 1u8 }
+        } else if op == IROp.Load || op == IROp.NullTrap || op == IROp.MemCheck || op == IROp.ProvCheck ||
+                  op == IROp.MemCheckRange || op == IROp.StackObjPush || op == IROp.StackObjPop ||
+                  (op >= IROp.Eq && op <= IROp.UGe) {
+            // Non-escaping read/check
+        } else if op == IROp.LoadIdx {
+            if sb >= 0 { slot_esc[sb] = 1u8 }
+        } else if op == IROp.Store || op == IROp.StoreIdx {
+            if sb >= 0 { slot_esc[sb] = 1u8 }
+        } else if op == IROp.Memcpy {
+            // dst (sa) and src (sb) do not escape the address itself
+        } else if op == IROp.Memzero {
+            // dst (sa) does not escape
+        } else if op == IROp.Arg {
+            if sa >= 0 {
+                // Aggregate by-value Arg to a non-inlined defined FicshScript Call does not escape caller's slot
+                var ok_agg_arg: bool = false
+                if allow_arg_fwd && type_is_aggregate(inst.tid) && g_mc_off[inst.a] == 0 {
+                    var ck = i + 1
+                    while ck < cnt && (g_ir[start + ck].op == IROp.Arg || g_ir[start + ck].op == IROp.Nop) { ck += 1 }
+                    if ck < cnt && g_ir[start + ck].op == IROp.Call {
+                        let cfi = g_ir[start + ck].imm
+                        if cfi >= 0 && cfi < g_func_cnt && g_funcs[cfi].defined != 0 {
+                            ok_agg_arg = true
+                        }
+                    }
+                }
+                if !ok_agg_arg { slot_esc[sa] = 1u8 }
+            }
+            if sb >= 0 { slot_esc[sb] = 1u8 }
+        } else {
+            if sa >= 0 { slot_esc[sa] = 1u8 }
+            if sb >= 0 { slot_esc[sb] = 1u8 }
+            if sx >= 0 { slot_esc[sx] = 1u8 }
+        }
+        i += 1
+    }
+
+    // Pass 1: Intra-BB + forward single-predecessor copy-source forwarding from Memcpy(LeaLocal(cp_slot), src, sz)
+    let lc = g_funcs[fi].label_count
+    opt_build_lbl_info(fi)
+    let cp_slot = &g_ce_cp_slot[0]
+    let cp_src  = &g_ce_cp_src[0]
+    let cp_sslt = &g_ce_cp_sslt[0]
+    let cp_sz   = &g_ce_cp_sz[0]
+    let cp_sver = &g_ce_cp_sver[0]
+    var ncp: i64 = 0
+    // Forward single-predecessor snapshots (up to 16 labels x 8 entries)
+    let csn_lbl  = &g_ce_csn_lbl[0]
+    let csn_cnt  = &g_ce_csn_cnt[0]
+    let csn_slot = &g_ce_csn_slot[0]
+    let csn_src  = &g_ce_csn_src[0]
+    let csn_sslt = &g_ce_csn_sslt[0]
+    let csn_sz   = &g_ce_csn_sz[0]
+    let csn_sver = &g_ce_csn_sver[0]
+    var ncsn: i64 = 0
+    var changed: i64 = 0
+
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+
+        if op == IROp.Label {
+            let lid = inst.dst
+            // Preserve active copies across fallthrough-only labels (0 jumps targeting lid)
+            if !(lid >= 0 && lid < lc && g_lp_refs[lid] == 0) {
+                ncp = 0
+                var si_s: i64 = 0
+                while si_s < ncsn {
+                    if csn_lbl[si_s] == lid {
+                        let sc_n = csn_cnt[si_s]
+                        let sb = si_s * 8
+                        var sk: i64 = 0
+                        while sk < sc_n {
+                            cp_slot[sk] = csn_slot[sb + sk]
+                            cp_src[sk]  = csn_src[sb + sk]
+                            cp_sslt[sk] = csn_sslt[sb + sk]
+                            cp_sz[sk]   = csn_sz[sb + sk]
+                            cp_sver[sk] = csn_sver[sb + sk]
+                            sk += 1
+                        }
+                        ncp = sc_n
+                        break
+                    }
+                    si_s += 1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Snapshot active copies onto forward single-predecessor edge (no fallthrough into target label)
+        if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && ncp > 0 && ncsn < 16 {
+            let tgt = inst.imm
+            if tgt >= 0 && tgt < lc && g_lp_refs[tgt] == 1 && g_lp_pos[tgt] > i {
+                var pp = g_lp_pos[tgt] - 1
+                while pp >= 0 && g_ir[start + pp].op == IROp.Nop { pp -= 1 }
+                var has_ft: bool = true
+                if pp >= 0 {
+                    let pop = g_ir[start + pp].op
+                    if pop == IROp.Jmp || pop == IROp.Ret || pop == IROp.Switch { has_ft = false }
+                }
+                if !has_ft {
+                    var sc_n = ncp
+                    if sc_n > 8 { sc_n = 8 }
+                    let sb = ncsn * 8
+                    var sk: i64 = 0
+                    while sk < sc_n {
+                        csn_slot[sb + sk] = cp_slot[sk]
+                        csn_src[sb + sk]  = cp_src[sk]
+                        csn_sslt[sb + sk] = cp_sslt[sk]
+                        csn_sz[sb + sk]   = cp_sz[sk]
+                        csn_sver[sb + sk] = cp_sver[sk]
+                        sk += 1
+                    }
+                    csn_lbl[ncsn] = tgt
+                    csn_cnt[ncsn] = sc_n
+                    ncsn += 1
+                }
+            }
+        }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            i += 1
+            continue
+        }
+
+        if op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch ||
+           op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           op == IROp.Asm || (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+           (op >= IROp.ProvExpose && op <= IROp.StackObjPop) {
+            ncp = 0
+            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_cse_ver[inst.dst] += 1 }
+            i += 1
+            continue
+        }
+
+        // Forward Load(cp_slot + off, tid) -> Load(cp_src, off, tid)
+        if op == IROp.Load && inst.dst >= 0 && inst.a >= 0 && ncp > 0 {
+            let lsl = g_mc_base[inst.a]
+            let loff = g_mc_off[inst.a]
+            if lsl >= 0 && loff >= 0 {
+                let toff = loff + inst.imm
+                let lsz = type_sizeof(inst.tid)
+                var k: i64 = 0
+                while k < ncp {
+                    if cp_slot[k] == lsl && toff >= 0 && lsz > 0 && toff + lsz <= cp_sz[k] &&
+                       g_cse_ver[cp_src[k]] == cp_sver[k] {
+                        inst.a = cp_src[k]
+                        inst.imm = toff
+                        changed += 1
+                        break
+                    }
+                    k += 1
+                }
+            }
+            g_cse_ver[inst.dst] += 1
+            i += 1
+            continue
+        }
+
+        // Forward aggregate by-value Arg(cp_slot) -> Arg(cp_src) ONLY post-inlining when cp_src is a local slot
+        if allow_arg_fwd && op == IROp.Arg && inst.a >= 0 && ncp > 0 && type_is_aggregate(inst.tid) {
+            let asl = g_mc_base[inst.a]
+            if asl >= 0 && g_mc_off[inst.a] == 0 {
+                let asz = type_sizeof(inst.tid)
+                var k: i64 = 0
+                while k < ncp {
+                    if cp_slot[k] == asl && cp_sz[k] == asz && cp_sslt[k] >= 0 &&
+                       g_cse_ver[cp_src[k]] == cp_sver[k] {
+                        // Verify the matching Call is a defined FicshScript function with no intervening writes
+                        var ck = i + 1
+                        var safe_call: bool = false
+                        while ck < cnt {
+                            let cop = g_ir[start + ck].op
+                            if cop == IROp.Arg || cop == IROp.Nop { ck += 1; continue }
+                            if cop == IROp.Call {
+                                let cfi = g_ir[start + ck].imm
+                                if cfi >= 0 && cfi < g_func_cnt && g_funcs[cfi].defined != 0 {
+                                    safe_call = true
+                                }
+                            }
+                            break
+                        }
+                        if safe_call {
+                            inst.a = cp_src[k]
+                            changed += 1
+                        }
+                        break
+                    }
+                    k += 1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if op == IROp.Memcpy && inst.a >= 0 && inst.b >= 0 {
+            // Chained copy forwarding: Memcpy(other, cp_slot, sz) -> Memcpy(other, cp_src, sz)
+            let dst_sl = g_mc_base[inst.a]
+            let src_sl = g_mc_base[inst.b]
+            if src_sl >= 0 && g_mc_off[inst.b] == 0 && ncp > 0 {
+                var k: i64 = 0
+                while k < ncp {
+                    if cp_slot[k] == src_sl && cp_sz[k] == inst.imm &&
+                       dst_sl != cp_slot[k] && (cp_sslt[k] < 0 || dst_sl != cp_sslt[k]) &&
+                       g_cse_ver[cp_src[k]] == cp_sver[k] {
+                        inst.b = cp_src[k]
+                        changed += 1
+                        break
+                    }
+                    k += 1
+                }
+            }
+            // Invalidate active copies whose dst or src might alias this Memcpy destination
+            var k: i64 = 0
+            while k < ncp {
+                var kill: bool = false
+                if dst_sl >= 0 && slot_esc[dst_sl] == 0 {
+                    if cp_slot[k] == dst_sl || cp_sslt[k] == dst_sl { kill = true }
+                } else {
+                    if cp_sslt[k] < 0 || slot_esc[cp_sslt[k]] != 0 { kill = true }
+                    if dst_sl == cp_slot[k] { kill = true }
+                }
+                if kill {
+                    ncp -= 1
+                    cp_slot[k] = cp_slot[ncp]; cp_src[k] = cp_src[ncp]
+                    cp_sslt[k] = cp_sslt[ncp]; cp_sz[k] = cp_sz[ncp]; cp_sver[k] = cp_sver[ncp]
+                } else {
+                    k += 1
+                }
+            }
+            // Record new active copy if dst is non-escaping LeaLocal(dst_sl) at offset 0
+            if dst_sl >= 0 && g_mc_off[inst.a] == 0 && slot_esc[dst_sl] == 0 &&
+               inst.imm > 0 && inst.imm <= 128 && inst.a != inst.b {
+                let s_sl = g_mc_base[inst.b]
+                if s_sl != dst_sl && (s_sl < 0 || g_mc_off[inst.b] == 0) {
+                    slot_has_mc[dst_sl] = 1u8
+                    var pos = ncp
+                    if pos >= 16 { pos = 15 } else { ncp += 1 }
+                    cp_slot[pos] = dst_sl
+                    cp_src[pos]  = inst.b
+                    cp_sslt[pos] = s_sl
+                    cp_sz[pos]   = inst.imm
+                    cp_sver[pos] = g_cse_ver[inst.b]
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memzero || op == IROp.SlotStore {
+            var st_sl: i64 = -1
+            if op == IROp.SlotStore {
+                st_sl = inst.imm
+            } else if op != IROp.StoreIdx && inst.a >= 0 {
+                st_sl = g_mc_base[inst.a]
+            }
+            var k: i64 = 0
+            while k < ncp {
+                var kill: bool = false
+                if st_sl >= 0 && st_sl < scnt && slot_esc[st_sl] == 0 {
+                    if cp_slot[k] == st_sl || cp_sslt[k] == st_sl { kill = true }
+                } else {
+                    if cp_sslt[k] < 0 || slot_esc[cp_sslt[k]] != 0 { kill = true }
+                    if st_sl == cp_slot[k] { kill = true }
+                }
+                if kill {
+                    ncp -= 1
+                    cp_slot[k] = cp_slot[ncp]; cp_src[k] = cp_src[ncp]
+                    cp_sslt[k] = cp_sslt[ncp]; cp_sz[k] = cp_sz[ncp]; cp_sver[k] = cp_sver[ncp]
+                } else {
+                    k += 1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            g_cse_ver[inst.dst] += 1
+        }
+        i += 1
+    }
+
+    // Pass 2: Dead local copy elision — if a non-escaping Memcpy target slot now has ZERO
+    // reads/checks/uses anywhere in the function, NOP its dead Memcpy & Memzero writes!
+    let slot_live = &g_ce_slot_live[0]
+    si = 0
+    while si < scnt {
+        slot_live[si] = 0u8
+        if slot_has_mc[si] == 0 || slot_esc[si] != 0 {
+            slot_live[si] = 1u8
+        }
+        si += 1
+    }
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        if op == IROp.SlotLoad && inst.imm >= 0 && inst.imm < scnt {
+            slot_live[inst.imm] = 1u8
+            i += 1; continue
+        }
+        var sa: i64 = -1; var sb: i64 = -1; var ss: i64 = -1; var sx: i64 = -1
+        if inst.a >= 0 { sa = g_mc_base[inst.a] }
+        if inst.b >= 0 { sb = g_mc_base[inst.b] }
+        if inst.sret >= 0 { ss = g_mc_base[inst.sret] }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { sx = g_mc_base[inst.aux] }
+        if sa == -1 && sb == -1 && ss == -1 && sx == -1 { i += 1; continue }
+
+        if op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub ||
+           op == IROp.StackObjPush || op == IROp.StackObjPop {
+            // Pure address calc / stack-frame tracking
+        } else if op == IROp.Memcpy {
+            if sb >= 0 { slot_live[sb] = 1u8 }
+        } else if op == IROp.Memzero {
+            // Dead write if slot has no reads
+        } else {
+            if sa >= 0 { slot_live[sa] = 1u8 }
+            if sb >= 0 { slot_live[sb] = 1u8 }
+            if ss >= 0 { slot_live[ss] = 1u8 }
+            if sx >= 0 { slot_live[sx] = 1u8 }
+        }
+        i += 1
+    }
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if (inst.op == IROp.Memcpy || inst.op == IROp.Memzero) && inst.a >= 0 {
+            let dsl = g_mc_base[inst.a]
+            if dsl >= 0 && dsl < scnt && slot_live[dsl] == 0 {
+                inst.op = IROp.Nop
+                inst.dst = -1; inst.a = -1; inst.b = -1; inst.sret = -1
+                changed += 1
+            }
+        }
+        i += 1
+    }
+    return changed
+}
+
+
+// --- Pass 3c: Addressing-Mode & SIB Memory Folding ([base + idx*scale + disp32]) ---
+fn same_bb_no_clobber(start: i64, def_i: i64, use_i: i64, v1: i64, v2: i64) -> bool {
+    if def_i < 0 || def_i >= use_i { return false }
+    var k = def_i + 1
+    while k < use_i {
+        let op = g_ir[start + k].op
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret || op == IROp.Switch {
+            return false
+        }
+        if inst_has_vreg_dst(op) {
+            let d = g_ir[start + k].dst
+            if d >= 0 && (d == v1 || d == v2) { return false }
+        }
+        k += 1
+    }
+    return true
+}
+
+fn opt_addr_fold_fn(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 1 { return 0 }
+    var has_mem: bool = false
+    var mi: i64 = 0
+    while mi < cnt {
+        let mop = g_ir[start + mi].op
+        if mop == IROp.Load || mop == IROp.Store || mop == IROp.LoadIdx || mop == IROp.StoreIdx {
+            has_mem = true; break
+        }
+        mi += 1
+    }
+    if !has_mem { return 0 }
+    count_defs_and_uses(fi)
+    var changed: i64 = 0
+
+    var min_be_tgt: i64 = cnt
+    if opt_build_lbl_info(fi) != 0 {
+        let lc = g_funcs[fi].label_count
+        var l: i64 = 0
+        while l < lc {
+            let tpos = g_lp_pos[l]
+            if tpos >= 0 && g_lp_maxj[l] > tpos && tpos < min_be_tgt { min_be_tgt = tpos }
+            l += 1
+        }
+    }
+
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        // Fold `LoadIdx/StoreIdx(base, ConstI(c), scale, disp)` -> `Load/Store(base, disp + c * scale)` (W5.3a)
+        if (op == IROp.LoadIdx || op == IROp.StoreIdx) && inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+            let ndisp = inst.imm + g_opt_cval[inst.b] * inst.aux
+            if ndisp >= -2000000000 && ndisp <= 2000000000 {
+                if op == IROp.LoadIdx {
+                    inst.op = IROp.Load
+                    inst.b = -1
+                    inst.aux = 0
+                    inst.imm = ndisp
+                } else {
+                    inst.op = IROp.Store
+                    inst.b = inst.sret
+                    inst.sret = -1
+                    inst.aux = 0
+                    inst.imm = ndisp
+                }
+                changed += 1
+                i += 1
+                continue
+            }
+        }
+        // Fold `LoadIdx/StoreIdx(base, Add(iv, ConstI(c)), scale, disp)` -> `disp + c * scale`!
+        if (op == IROp.LoadIdx || op == IROp.StoreIdx) && inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 {
+            let bi = g_opt_def_idx[inst.b]
+            if bi >= 0 && bi < i {
+                let binst = &g_ir[start + bi]
+                if (binst.op == IROp.Add || binst.op == IROp.Sub) && binst.a >= 0 && binst.b >= 0 &&
+                   g_opt_def_cnt[binst.b] == 1 && g_opt_is_const[binst.b] != 0 {
+                    var c = g_opt_cval[binst.b]
+                    if binst.op == IROp.Sub { c = -c }
+                    let ndisp = inst.imm + c * inst.aux
+                    if ndisp >= -2000000000 && ndisp <= 2000000000 &&
+                       same_bb_no_clobber(start, bi, i, binst.a, -1) {
+                        inst.b = binst.a
+                        inst.imm = ndisp
+                        changed += 1
+                        i += 1
+                        continue
+                    }
+                }
+            }
+        }
+        if op != IROp.Load && op != IROp.Store {
+            i += 1
+            continue
+        }
+        let addr_v = inst.a
+        if addr_v < 0 || g_opt_def_cnt[addr_v] != 1 {
+            i += 1
+            continue
+        }
+        let di = g_opt_def_idx[addr_v]
+        if di < 0 || di >= i {
+            i += 1
+            continue
+        }
+        let ainst = &g_ir[start + di]
+        if ainst.op == IROp.Add || ainst.op == IROp.Sub {
+            let b_const = (ainst.b >= 0 && g_opt_def_cnt[ainst.b] == 1 && g_opt_is_const[ainst.b] != 0)
+            if b_const && ainst.a >= 0 {
+                var off = g_opt_cval[ainst.b]
+                if ainst.op == IROp.Sub { off = -off }
+                let ndisp = inst.imm + off
+                if ndisp >= -2000000000 && ndisp <= 2000000000 {
+                    var can_fold_disp: bool = same_bb_no_clobber(start, di, i, ainst.a, -1)
+                    if !can_fold_disp && g_opt_def_cnt[ainst.a] == 0 {
+                        can_fold_disp = true
+                    } else if !can_fold_disp && g_opt_def_cnt[ainst.a] == 1 {
+                        let da = g_opt_def_idx[ainst.a]
+                        if da >= 0 && da < di && (same_bb_no_clobber(start, da, di, -1, -1) || da < min_be_tgt) {
+                            can_fold_disp = true
+                        }
+                    }
+                    if can_fold_disp {
+                        inst.a = ainst.a
+                        inst.imm = ndisp
+                        changed += 1
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            // Fold `Add(base, off)` into SIB `LoadIdx` / `StoreIdx`!
+            if ainst.op == IROp.Add && ainst.a >= 0 && ainst.b >= 0 && !b_const {
+                var base_v = ainst.a
+                var idx_v  = ainst.b
+                var scale: i64 = 1
+                var check_from = di
+
+                // Check if idx_v is `Shl(raw_idx, 1|2|3)` or `Mul(raw_idx, 2|4|8)`
+                if g_opt_def_cnt[idx_v] == 1 {
+                    let si = g_opt_def_idx[idx_v]
+                    if si >= 0 && si < di {
+                        let sinst = &g_ir[start + si]
+                        let sb_const = (sinst.b >= 0 && g_opt_def_cnt[sinst.b] == 1 && g_opt_is_const[sinst.b] != 0)
+                        if sinst.op == IROp.Shl && sb_const && sinst.a >= 0 {
+                            let sh = g_opt_cval[sinst.b]
+                            if sh >= 1 && sh <= 3 {
+                                idx_v = sinst.a
+                                scale = 1 << sh
+                                check_from = si
+                            }
+                        } else if sinst.op == IROp.Mul && sb_const && sinst.a >= 0 {
+                            let mv = g_opt_cval[sinst.b]
+                            if mv == 2 || mv == 4 || mv == 8 {
+                                idx_v = sinst.a
+                                scale = mv
+                                check_from = si
+                            }
+                        }
+                    }
+                }
+                if same_bb_no_clobber(start, check_from, i, base_v, idx_v) {
+                    if op == IROp.Load {
+                        inst.op = IROp.LoadIdx
+                        inst.a = base_v
+                        inst.b = idx_v
+                        inst.aux = scale
+                        changed += 1
+                    } else {
+                        let val_v = inst.b
+                        inst.op = IROp.StoreIdx
+                        inst.a = base_v
+                        inst.b = idx_v
+                        inst.sret = val_v
+                        inst.aux = scale
+                        changed += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return changed
+}
+
+

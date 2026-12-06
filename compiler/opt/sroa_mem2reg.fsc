@@ -1,0 +1,722 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- W2.1 Pass 0.5: Field-Level SROA (non-escaping local structs <= 64B, <= 8 scalar fields) ---
+fn opt_sroa_is_scalar_tid(tid: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return false }
+    if type_is_aggregate(tid) || type_is_simd(tid) { return false }
+    let sz = type_sizeof(tid)
+    return sz == 1 || sz == 2 || sz == 4 || sz == 8
+}
+
+fn opt_sroa_find_field(sidx: i64, off: i64, tid: i64) -> i64 {
+    let fs = g_structs[sidx].field_start
+    let fc = g_structs[sidx].field_count
+    var fi0: i64 = 0
+    while fi0 < fc {
+        if g_fields[fs + fi0].offset == off && g_fields[fs + fi0].type_id == tid {
+            return fi0
+        }
+        fi0 += 1
+    }
+    return -1
+}
+
+@inline(never)
+fn opt_sroa_fn(fi: i64) -> i64 {
+    if g_opt_level < 2 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    var vc     = g_funcs[fi].vreg_count
+    if cnt <= 2 || scnt <= 0 || vc <= 0 { return 0 }
+    var lim_sc = scnt
+    if lim_sc > 512 { lim_sc = 512 }
+
+    // 1. Identify candidate non-param local TypeKind.Struct slots (<= 64B, 1..8 scalar non-overlapping fields)
+    var cand_cnt: i64 = 0
+    var si: i64 = 0
+    while si < lim_sc {
+        g_sroa_ok[si] = 0u8
+        g_sroa_padless[si] = 0u8
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param == 0 && sl.type_id >= 0 && sl.type_id < g_type_cnt &&
+           g_types[sl.type_id].kind == TypeKind.Struct {
+            let sz = type_sizeof(sl.type_id)
+            let sidx = g_types[sl.type_id].count
+            if sz > 0 && sz <= 64 && sidx >= 0 && sidx < g_struct_cnt {
+                let fs = g_structs[sidx].field_start
+                let fc = g_structs[sidx].field_count
+                if fc >= 1 && fc <= 8 {
+                    var ok_f: bool = true
+                    var fsum: i64 = 0
+                    var f0: i64 = 0
+                    while f0 < fc {
+                        let ft = g_fields[fs + f0].type_id
+                        let fo = g_fields[fs + f0].offset
+                        if !opt_sroa_is_scalar_tid(ft) { ok_f = false; break }
+                        let fsz = type_sizeof(ft)
+                        if fo < 0 || fo + fsz > sz { ok_f = false; break }
+                        var f1: i64 = 0
+                        while f1 < f0 {
+                            let fo1 = g_fields[fs + f1].offset
+                            let fsz1 = type_sizeof(g_fields[fs + f1].type_id)
+                            if !(fo + fsz <= fo1 || fo1 + fsz1 <= fo) { ok_f = false; break }
+                            f1 += 1
+                        }
+                        if !ok_f { break }
+                        fsum += fsz
+                        f0 += 1
+                    }
+                    if ok_f {
+                        g_sroa_ok[si] = 1u8
+                        g_sroa_fcnt[si] = fc
+                        if fsum == sz { g_sroa_padless[si] = 1u8 }
+                        cand_cnt += 1
+                    }
+                }
+            }
+        }
+        si += 1
+    }
+    if cand_cnt == 0 { return 0 }
+
+    // Ensure scratch vreg tables
+    if vc + 16 > g_sroa_vcap {
+        var nc = g_sroa_vcap
+        if nc < 1024 { nc = 1024 }
+        while nc < vc + 16 { nc = nc * 2 }
+        if g_sroa_vslot != null {
+            var nc2 = g_sroa_vcap
+            g_sroa_vslot = mmap_grow_buf(g_sroa_vslot as *u8, g_sroa_vcap, sizeof(i64), nc, &nc2) as *i64
+            g_sroa_voff  = mmap_grow_buf(g_sroa_voff as *u8, g_sroa_vcap, sizeof(i64), nc, &g_sroa_vcap) as *i64
+        } else {
+            g_sroa_vslot = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+            g_sroa_voff  = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+            g_sroa_vcap  = nc
+        }
+    }
+    count_defs_and_uses(fi)
+    opt_fill_i64(g_sroa_vslot, vc, -1)
+    opt_fill_i64(g_sroa_voff, vc, 0)
+
+    // 2. Propagate (slot, const_offset) from LeaLocal through Mov / ptr-ptr Cast / Add(const) / Sub(const)
+    var has_lea: bool = false
+    var pass: i64 = 0
+    while pass < 3 {
+        var chg: bool = false
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < lim_sc && g_sroa_ok[inst.imm] != 0u8 {
+                has_lea = true
+                if inst.dst >= 0 && inst.dst < vc {
+                    if g_opt_def_cnt[inst.dst] != 1 {
+                        g_sroa_ok[inst.imm] = 0u8
+                    } else if g_sroa_vslot[inst.dst] < 0 {
+                        g_sroa_vslot[inst.dst] = inst.imm
+                        g_sroa_voff[inst.dst] = 0
+                        chg = true
+                    }
+                }
+            } else if op == IROp.Mov && inst.dst >= 0 && inst.a >= 0 && g_sroa_vslot[inst.a] >= 0 {
+                let sl_a = g_sroa_vslot[inst.a]
+                if g_opt_def_cnt[inst.dst] != 1 {
+                    g_sroa_ok[sl_a] = 0u8
+                } else if g_sroa_vslot[inst.dst] < 0 {
+                    g_sroa_vslot[inst.dst] = sl_a
+                    g_sroa_voff[inst.dst] = g_sroa_voff[inst.a]
+                    chg = true
+                }
+            } else if op == IROp.Cast && inst.dst >= 0 && inst.a >= 0 && g_sroa_vslot[inst.a] >= 0 {
+                let sl_a = g_sroa_vslot[inst.a]
+                if !type_is_ptr(inst.tid) || g_opt_def_cnt[inst.dst] != 1 {
+                    g_sroa_ok[sl_a] = 0u8
+                } else if g_sroa_vslot[inst.dst] < 0 {
+                    g_sroa_vslot[inst.dst] = sl_a
+                    g_sroa_voff[inst.dst] = g_sroa_voff[inst.a]
+                    chg = true
+                }
+            } else if (op == IROp.Add || op == IROp.Sub) && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                let sa = g_sroa_vslot[inst.a]
+                let sb = g_sroa_vslot[inst.b]
+                if sa >= 0 && sb >= 0 {
+                    g_sroa_ok[sa] = 0u8
+                    g_sroa_ok[sb] = 0u8
+                } else if sa >= 0 {
+                    if g_opt_def_cnt[inst.dst] == 1 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+                        let d = g_opt_cval[inst.b]
+                        var noff = g_sroa_voff[inst.a] + d
+                        if op == IROp.Sub { noff = g_sroa_voff[inst.a] - d }
+                        if g_sroa_vslot[inst.dst] < 0 {
+                            g_sroa_vslot[inst.dst] = sa
+                            g_sroa_voff[inst.dst] = noff
+                            chg = true
+                        }
+                    } else {
+                        g_sroa_ok[sa] = 0u8
+                    }
+                } else if sb >= 0 {
+                    if op == IROp.Add && g_opt_def_cnt[inst.dst] == 1 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {
+                        if g_sroa_vslot[inst.dst] < 0 {
+                            g_sroa_vslot[inst.dst] = sb
+                            g_sroa_voff[inst.dst] = g_sroa_voff[inst.b] + g_opt_cval[inst.a]
+                            chg = true
+                        }
+                    } else {
+                        g_sroa_ok[sb] = 0u8
+                    }
+                }
+            }
+            k += 1
+        }
+        if !chg { break }
+        pass += 1
+    }
+    if !has_lea { return 0 }
+
+    // 3. Validate EVERY use of every derived pointer across the entire function
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop || op == IROp.LeaLocal || op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub {
+            k += 1; continue
+        }
+        var sa: i64 = -1
+        var sb: i64 = -1
+        var ss: i64 = -1
+        if inst.a >= 0 && inst.a < vc { sa = g_sroa_vslot[inst.a] }
+        if inst.b >= 0 && inst.b < vc { sb = g_sroa_vslot[inst.b] }
+        if inst.sret >= 0 && inst.sret < vc { ss = g_sroa_vslot[inst.sret] }
+        var sx: i64 = -1
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc { sx = g_sroa_vslot[inst.aux] }
+        if sa < 0 && sb < 0 && ss < 0 && sx < 0 { k += 1; continue }
+
+        if op == IROp.Load && sa >= 0 && sb < 0 && ss < 0 && sx < 0 {
+            if g_sroa_ok[sa] != 0u8 {
+                let sidx = g_types[g_all_slots[sstart + sa].type_id].count
+                if opt_sroa_find_field(sidx, g_sroa_voff[inst.a] + inst.imm, inst.tid) < 0 {
+                    g_sroa_ok[sa] = 0u8
+                }
+            }
+        } else if op == IROp.Store && ss < 0 && sx < 0 {
+            if sb >= 0 { g_sroa_ok[sb] = 0u8 } // pointer to local struct escaping into memory!
+            if sa >= 0 && g_sroa_ok[sa] != 0u8 {
+                let sidx = g_types[g_all_slots[sstart + sa].type_id].count
+                if opt_sroa_find_field(sidx, g_sroa_voff[inst.a] + inst.imm, inst.tid) < 0 {
+                    g_sroa_ok[sa] = 0u8
+                }
+            }
+        } else if op == IROp.Memzero && sa >= 0 && sb < 0 && ss < 0 && sx < 0 {
+            if g_sroa_ok[sa] != 0u8 {
+                let sz = type_sizeof(g_all_slots[sstart + sa].type_id)
+                if g_sroa_voff[inst.a] != 0 || inst.imm != sz { g_sroa_ok[sa] = 0u8 }
+            }
+        } else if op == IROp.Memcpy && ss < 0 && sx < 0 {
+            if sa >= 0 && sb >= 0 {
+                if g_all_slots[sstart + sa].type_id != g_all_slots[sstart + sb].type_id ||
+                   g_sroa_voff[inst.a] != 0 || g_sroa_voff[inst.b] != 0 ||
+                   inst.imm != type_sizeof(g_all_slots[sstart + sa].type_id) {
+                    g_sroa_ok[sa] = 0u8
+                    g_sroa_ok[sb] = 0u8
+                }
+            } else if sa >= 0 {
+                if g_sroa_voff[inst.a] != 0 || inst.imm != type_sizeof(g_all_slots[sstart + sa].type_id) {
+                    g_sroa_ok[sa] = 0u8
+                }
+            } else if sb >= 0 {
+                // Struct -> external memory Memcpy: require padless struct for 100% bit-exact padding preservation
+                if g_sroa_voff[inst.b] != 0 || inst.imm != type_sizeof(g_all_slots[sstart + sb].type_id) ||
+                   g_sroa_padless[sb] == 0u8 {
+                    g_sroa_ok[sb] = 0u8
+                }
+            }
+        } else if (op == IROp.NullTrap || op == IROp.MemCheck || op == IROp.MemCheckRange) && sa >= 0 && sb < 0 && ss < 0 && sx < 0 {
+            // Validated exact-field local accesses need no null/heap check once promoted to scalar slots
+        } else if op == IROp.ProvCheck && sa >= 0 && sa == sb && ss < 0 && sx < 0 {
+            // Same-object provenance check on promoted local struct
+        } else {
+            // Any escape (Arg, Call.sret, Ret, StackObjPush/Pop, LoadIdx/StoreIdx, Atomic*, cmp, Select, etc.)
+            if sa >= 0 { g_sroa_ok[sa] = 0u8 }
+            if sb >= 0 { g_sroa_ok[sb] = 0u8 }
+            if ss >= 0 { g_sroa_ok[ss] = 0u8 }
+            if sx >= 0 { g_sroa_ok[sx] = 0u8 }
+        }
+        k += 1
+    }
+
+    // Check surviving promotable structs
+    var total_new_slots: i64 = 0
+    var promo_cnt: i64 = 0
+    si = 0
+    while si < lim_sc {
+        if g_sroa_ok[si] != 0u8 {
+            g_sroa_fbase[si] = scnt + total_new_slots
+            total_new_slots += g_sroa_fcnt[si]
+            promo_cnt += 1
+        }
+        si += 1
+    }
+    if promo_cnt == 0 { return 0 }
+
+    // 4. Relocate caller slots and append fresh non-addr-taken scalar field slots
+    all_slots_ensure_cap(g_all_slot_cnt + scnt + total_new_slots + 16)
+    let nsbase = g_all_slot_cnt
+    var rj: i64 = 0
+    while rj < scnt {
+        g_all_slots[nsbase + rj] = g_all_slots[sstart + rj]
+        rj += 1
+    }
+    g_all_slot_cnt = nsbase + scnt
+    si = 0
+    while si < lim_sc {
+        if g_sroa_ok[si] != 0u8 {
+            let stid = g_all_slots[nsbase + si].type_id
+            let sidx = g_types[stid].count
+            let fs = g_structs[sidx].field_start
+            let fc = g_structs[sidx].field_count
+            var f0: i64 = 0
+            while f0 < fc {
+                let gidx = g_all_slot_cnt
+                g_all_slot_cnt += 1
+                g_all_slots[gidx].name_hash  = 0u64
+                g_all_slots[gidx].type_id    = g_fields[fs + f0].type_id
+                g_all_slots[gidx].stack_off  = 0
+                g_all_slots[gidx].addr_taken = 0
+                g_all_slots[gidx].home_vreg  = -1
+                g_all_slots[gidx].is_param   = 0
+                g_all_slots[gidx].param_idx  = 0
+                g_all_slots[gidx].is_const   = 0
+                g_all_slots[gidx].is_named   = 0
+                f0 += 1
+            }
+        }
+        si += 1
+    }
+
+    // 5. Rewrite IR in one append pass
+    let new_start = g_ir_cnt
+    k = 0
+    while k < cnt {
+        let i_op    = g_ir[start + k].op
+        let i_dst   = g_ir[start + k].dst
+        let i_a     = g_ir[start + k].a
+        let i_b     = g_ir[start + k].b
+        let i_imm   = g_ir[start + k].imm
+        let i_aux   = g_ir[start + k].aux
+        let i_sret  = g_ir[start + k].sret
+        let i_tid   = g_ir[start + k].tid
+        let i_line  = g_ir[start + k].line
+        let i_proof = g_ir[start + k].proof
+        if i_op == IROp.Nop { k += 1; continue }
+
+        var sa: i64 = -1
+        var sb: i64 = -1
+        if i_a >= 0 && i_a < vc && g_sroa_vslot[i_a] >= 0 && g_sroa_ok[g_sroa_vslot[i_a]] != 0u8 { sa = g_sroa_vslot[i_a] }
+        if i_b >= 0 && i_b < vc && g_sroa_vslot[i_b] >= 0 && g_sroa_ok[g_sroa_vslot[i_b]] != 0u8 { sb = g_sroa_vslot[i_b] }
+
+        if i_op == IROp.Load && sa >= 0 {
+            let sidx = g_types[g_all_slots[nsbase + sa].type_id].count
+            let fi0 = opt_sroa_find_field(sidx, g_sroa_voff[i_a] + i_imm, i_tid)
+            let ni = ir_emit(IROp.SlotLoad, i_dst, -1, -1, g_sroa_fbase[sa] + fi0, i_tid)
+            g_ir[ni].line = i_line
+            k += 1; continue
+        }
+        if i_op == IROp.Store && sa >= 0 {
+            let sidx = g_types[g_all_slots[nsbase + sa].type_id].count
+            let fi0 = opt_sroa_find_field(sidx, g_sroa_voff[i_a] + i_imm, i_tid)
+            let ni = ir_emit(IROp.SlotStore, -1, i_b, -1, g_sroa_fbase[sa] + fi0, i_tid)
+            g_ir[ni].line = i_line
+            k += 1; continue
+        }
+        if i_op == IROp.Memzero && sa >= 0 {
+            let sidx = g_types[g_all_slots[nsbase + sa].type_id].count
+            let fs = g_structs[sidx].field_start
+            let fc = g_structs[sidx].field_count
+            var f0: i64 = 0
+            while f0 < fc {
+                let ft = g_fields[fs + f0].type_id
+                let zv = vc; vc += 1
+                var zop = IROp.ConstI
+                if type_is_float(ft) { zop = IROp.ConstF }
+                let n0 = ir_emit(zop, zv, -1, -1, 0, ft)
+                g_ir[n0].line = i_line
+                let n1 = ir_emit(IROp.SlotStore, -1, zv, -1, g_sroa_fbase[sa] + f0, ft)
+                g_ir[n1].line = i_line
+                f0 += 1
+            }
+            k += 1; continue
+        }
+        if i_op == IROp.Memcpy && (sa >= 0 || sb >= 0) {
+            if sa >= 0 && sb >= 0 {
+                if sa != sb {
+                    let sidx = g_types[g_all_slots[nsbase + sa].type_id].count
+                    let fs = g_structs[sidx].field_start
+                    let fc = g_structs[sidx].field_count
+                    var f0: i64 = 0
+                    while f0 < fc {
+                        let ft = g_fields[fs + f0].type_id
+                        let tv = vc; vc += 1
+                        let n0 = ir_emit(IROp.SlotLoad, tv, -1, -1, g_sroa_fbase[sb] + f0, ft)
+                        g_ir[n0].line = i_line
+                        let n1 = ir_emit(IROp.SlotStore, -1, tv, -1, g_sroa_fbase[sa] + f0, ft)
+                        g_ir[n1].line = i_line
+                        f0 += 1
+                    }
+                }
+            } else if sa >= 0 {
+                let sidx = g_types[g_all_slots[nsbase + sa].type_id].count
+                let fs = g_structs[sidx].field_start
+                let fc = g_structs[sidx].field_count
+                var f0: i64 = 0
+                while f0 < fc {
+                    let ft = g_fields[fs + f0].type_id
+                    let fo = g_fields[fs + f0].offset
+                    let tv = vc; vc += 1
+                    let n0 = ir_emit(IROp.Load, tv, i_b, -1, fo, ft)
+                    g_ir[n0].line = i_line
+                    let n1 = ir_emit(IROp.SlotStore, -1, tv, -1, g_sroa_fbase[sa] + f0, ft)
+                    g_ir[n1].line = i_line
+                    f0 += 1
+                }
+            } else {
+                let sidx = g_types[g_all_slots[nsbase + sb].type_id].count
+                let fs = g_structs[sidx].field_start
+                let fc = g_structs[sidx].field_count
+                var f0: i64 = 0
+                while f0 < fc {
+                    let ft = g_fields[fs + f0].type_id
+                    let fo = g_fields[fs + f0].offset
+                    let tv = vc; vc += 1
+                    let n0 = ir_emit(IROp.SlotLoad, tv, -1, -1, g_sroa_fbase[sb] + f0, ft)
+                    g_ir[n0].line = i_line
+                    let n1 = ir_emit(IROp.Store, -1, i_a, tv, fo, ft)
+                    g_ir[n1].line = i_line
+                    f0 += 1
+                }
+            }
+            k += 1; continue
+        }
+        if (i_op == IROp.NullTrap || i_op == IROp.MemCheck || i_op == IROp.MemCheckRange) && sa >= 0 {
+            k += 1; continue
+        }
+        if i_op == IROp.ProvCheck && sa >= 0 && sa == sb {
+            k += 1; continue
+        }
+        let ni = ir_emit(i_op, i_dst, i_a, i_b, i_imm, i_tid)
+        g_ir[ni].aux   = i_aux
+        g_ir[ni].sret  = i_sret
+        g_ir[ni].line  = i_line
+        g_ir[ni].proof = i_proof
+        k += 1
+    }
+
+    // Mark replaced struct slots as dead scalar slots so backend allocates 0 stack bytes & unlocks frameless leaf
+    si = 0
+    while si < lim_sc {
+        if g_sroa_ok[si] != 0u8 {
+            g_all_slots[nsbase + si].type_id    = TID_I64
+            g_all_slots[nsbase + si].addr_taken = 0
+            g_all_slots[nsbase + si].home_vreg  = -1
+        }
+        si += 1
+    }
+
+    g_funcs[fi].slot_start = nsbase
+    g_funcs[fi].slot_count = scnt + total_new_slots
+    g_funcs[fi].ir_start   = new_start
+    g_funcs[fi].ir_count   = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+    g_stat_sroa += promo_cnt
+    ir_reclaim_old()
+    return promo_cnt
+}
+
+// --- W2.3 IR-Level Self Tail-Recursion Elimination (TRE -> Loop) ---
+// Soundness guards: no LeaLocal, no StackObjPush/Pop, non-aggregate return, all params in home_vreg.
+@inline(never)
+fn opt_tre_fn(fi: i64) -> i64 {
+    if g_opt_level < 2 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    let pcnt   = g_funcs[fi].param_cnt
+    let rtid   = g_funcs[fi].ret_tid
+    if cnt <= 2 || pcnt <= 0 || pcnt > 8 || pcnt > scnt || type_is_aggregate(rtid) { return 0 }
+    var phv: [8]i64
+    var ptid: [8]i64
+    var pi: i64 = 0
+    while pi < pcnt {
+        let sl = &g_all_slots[sstart + pi]
+        if sl.is_param == 0 || sl.param_idx != pi || sl.home_vreg < 0 || type_is_aggregate(sl.type_id) { return 0 }
+        phv[pi]  = sl.home_vreg
+        ptid[pi] = sl.type_id
+        pi += 1
+    }
+    // Pre-scan: forbid LeaLocal / StackObjPush / StackObjPop and check if any self tail-call exists
+    var tail_cnt: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let op = g_ir[start + k].op
+        if op == IROp.LeaLocal || op == IROp.StackObjPush || op == IROp.StackObjPop { return 0 }
+        if op == IROp.Call && g_ir[start + k].imm == fi && g_ir[start + k].aux == pcnt {
+            var nx = k + 1
+            while nx < cnt && g_ir[start + nx].op == IROp.Nop { nx += 1 }
+            var want_v = g_ir[start + k].dst
+            if nx < cnt && g_ir[start + nx].op == IROp.Mov && want_v >= 0 && g_ir[start + nx].a == want_v {
+                want_v = g_ir[start + nx].dst
+                nx += 1
+                while nx < cnt && g_ir[start + nx].op == IROp.Nop { nx += 1 }
+            }
+            if nx < cnt && g_ir[start + nx].op == IROp.Ret {
+                let ra = g_ir[start + nx].a
+                if (rtid == TID_VOID && ra < 0) || (rtid != TID_VOID && want_v >= 0 && ra == want_v) {
+                    tail_cnt += 1
+                }
+            }
+        }
+        k += 1
+    }
+    if tail_cnt == 0 { return 0 }
+
+    var vc = g_funcs[fi].vreg_count
+    var lc = g_funcs[fi].label_count
+    let l_tre = lc
+    lc += 1
+    let new_start = g_ir_cnt
+    ir_emit(IROp.Label, l_tre, -1, -1, 0, TID_VOID)
+
+    var pending_cnt: i64 = 0
+    var did: i64 = 0
+    k = 0
+    while k < cnt {
+        let i_op    = g_ir[start + k].op
+        let i_dst   = g_ir[start + k].dst
+        let i_a     = g_ir[start + k].a
+        let i_b     = g_ir[start + k].b
+        let i_imm   = g_ir[start + k].imm
+        let i_aux   = g_ir[start + k].aux
+        let i_sret  = g_ir[start + k].sret
+        let i_tid   = g_ir[start + k].tid
+        let i_line  = g_ir[start + k].line
+        let i_proof = g_ir[start + k].proof
+        if i_op == IROp.Nop { k += 1; continue }
+        if i_op == IROp.Arg {
+            pass_arg_reserve(pending_cnt + 1)
+            g_pass_arg_a[pending_cnt] = start + k
+            pending_cnt += 1
+            k += 1
+            continue
+        }
+        if i_op == IROp.Call && i_imm == fi && i_aux == pcnt && pending_cnt == pcnt {
+            var nx = k + 1
+            while nx < cnt && g_ir[start + nx].op == IROp.Nop { nx += 1 }
+            var want_v = i_dst
+            if nx < cnt && g_ir[start + nx].op == IROp.Mov && want_v >= 0 && g_ir[start + nx].a == want_v {
+                want_v = g_ir[start + nx].dst
+                nx += 1
+                while nx < cnt && g_ir[start + nx].op == IROp.Nop { nx += 1 }
+            }
+            if nx < cnt && g_ir[start + nx].op == IROp.Ret &&
+               ((rtid == TID_VOID && g_ir[start + nx].a < 0) || (rtid != TID_VOID && want_v >= 0 && g_ir[start + nx].a == want_v)) {
+                var args_ord: bool = true
+                var aoi: i64 = 0
+                while aoi < pcnt {
+                    if g_ir[g_pass_arg_a[aoi]].imm != aoi { args_ord = false; break }
+                    aoi += 1
+                }
+                if args_ord {
+                    // Parallel copy incoming Args -> temp vregs -> parameter home_vregs, then jump to l_tre!
+                    var tmps: [8]i64
+                    var ai: i64 = 0
+                    while ai < pcnt {
+                        let arg_a   = g_ir[g_pass_arg_a[ai]].a
+                        let arg_tid = g_ir[g_pass_arg_a[ai]].tid
+                        let tv = vc; vc += 1
+                        tmps[ai] = tv
+                        if ptid[ai] != arg_tid && type_is_int(ptid[ai]) && ptid[ai] != TID_BOOL && type_sizeof(ptid[ai]) < 8 {
+                            let m0 = ir_emit(IROp.Cast, tv, arg_a, -1, arg_tid, ptid[ai])
+                            g_ir[m0].line = i_line
+                        } else {
+                            let m0 = ir_emit(IROp.Mov, tv, arg_a, -1, 0, ptid[ai])
+                            g_ir[m0].line = i_line
+                        }
+                        ai += 1
+                    }
+                    ai = 0
+                    while ai < pcnt {
+                        let m1 = ir_emit(IROp.Mov, phv[ai], tmps[ai], -1, 0, ptid[ai])
+                        g_ir[m1].line = i_line
+                        ai += 1
+                    }
+                    let j0 = ir_emit(IROp.Jmp, -1, -1, -1, l_tre, TID_VOID)
+                    g_ir[j0].line = i_line
+                    pending_cnt = 0
+                    did += 1
+                    k = nx + 1
+                    continue
+                }
+            }
+        }
+        // Flush pending Args for non-tail calls
+        var pa: i64 = 0
+        while pa < pending_cnt {
+            let ap = g_pass_arg_a[pa]
+            let a_op = g_ir[ap].op; let a_dst = g_ir[ap].dst; let a_a = g_ir[ap].a; let a_b = g_ir[ap].b
+            let a_imm = g_ir[ap].imm; let a_aux = g_ir[ap].aux; let a_tid = g_ir[ap].tid; let a_line = g_ir[ap].line
+            let ni = ir_emit(a_op, a_dst, a_a, a_b, a_imm, a_tid)
+            g_ir[ni].aux = a_aux; g_ir[ni].line = a_line
+            pa += 1
+        }
+        pending_cnt = 0
+        let ni = ir_emit(i_op, i_dst, i_a, i_b, i_imm, i_tid)
+        g_ir[ni].aux   = i_aux
+        g_ir[ni].sret  = i_sret
+        g_ir[ni].line  = i_line
+        g_ir[ni].proof = i_proof
+        k += 1
+    }
+    if did == 0 { g_ir_cnt = new_start; return 0 }
+    g_funcs[fi].ir_start    = new_start
+    g_funcs[fi].ir_count    = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count  = vc
+    g_funcs[fi].label_count = lc
+    ir_reclaim_old()
+    return did
+}
+
+// --- Pass 1: Mem2Reg (promote non-addr-taken scalar local slots to vregs; safe to re-run after post-inline SROA) ---
+fn opt_mem2reg_fn(fi: i64) {
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var vc     = g_funcs[fi].vreg_count
+
+    var si: i64 = 0
+    while si < scnt {
+        let gidx = sstart + si
+        let stid = g_all_slots[gidx].type_id
+        if g_all_slots[gidx].addr_taken == 0 && !type_is_aggregate(stid) {
+            if g_all_slots[gidx].home_vreg < 0 {
+                g_all_slots[gidx].home_vreg = vc
+                vc += 1
+                g_stat_mem2reg += 1
+            }
+        } else {
+            g_all_slots[gidx].home_vreg = -1
+        }
+        si += 1
+    }
+    g_funcs[fi].vreg_count = vc
+    opt_ensure_vreg_cap(vc)
+
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if inst.op == IROp.SlotLoad {
+            let hv = g_all_slots[sstart + inst.imm].home_vreg
+            if hv >= 0 {
+                inst.op = IROp.Mov
+                inst.a = hv
+                inst.b = -1
+                inst.imm = 0
+            }
+        } else if inst.op == IROp.SlotStore {
+            let hv = g_all_slots[sstart + inst.imm].home_vreg
+            if hv >= 0 {
+                inst.op = IROp.Mov
+                inst.dst = hv
+                inst.b = -1
+                inst.imm = 0
+            }
+        }
+        i += 1
+    }
+}
+
+@inline(always)
+fn opt_fill_i64(p: *i64, n: i64, fill64: i64) {
+    var i: i64 = 0
+    while i + 4 <= n {
+        p[i] = fill64
+        p[i + 1] = fill64
+        p[i + 2] = fill64
+        p[i + 3] = fill64
+        i += 4
+    }
+    while i < n {
+        p[i] = fill64
+        i += 1
+    }
+}
+
+fn count_defs_and_uses(fi: i64) {
+    let vc = g_funcs[fi].vreg_count
+    opt_ensure_vreg_cap(vc)
+    let dc = g_opt_def_cnt
+    let uc = g_opt_use_cnt
+    let di = g_opt_def_idx
+    let ic = g_opt_is_const
+    let co = g_opt_copy_of
+    let cv = g_opt_cval
+    opt_fill_i64(dc, vc, 0)
+    opt_fill_i64(uc, vc, 0)
+    // Parameter & local home_vregs: initialize metadata cleanly (avoids 3x O(vc) array fills!)
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var si: i64 = 0
+    while si < scnt {
+        let hv = g_all_slots[sstart + si].home_vreg
+        if hv >= 0 {
+            di[hv] = -1
+            ic[hv] = 0
+            co[hv] = -1
+            if g_all_slots[sstart + si].is_param != 0 {
+                dc[hv] += 1
+            }
+        }
+        si += 1
+    }
+
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        if inst.dst >= 0 && op != IROp.Label && inst_has_vreg_dst(op) {
+            let d = inst.dst
+            dc[d] += 1
+            di[d] = i
+            if op == IROp.ConstI {
+                ic[d] = 1
+                cv[d] = inst.imm
+                co[d] = -1
+            } else if op == IROp.Mov && inst.a >= 0 {
+                ic[d] = 0
+                co[d] = inst.a
+            } else {
+                ic[d] = 0
+                co[d] = -1
+            }
+        }
+        if inst.a >= 0 { uc[inst.a] += 1 }
+        if inst.b >= 0 { uc[inst.b] += 1 }
+        if inst.sret >= 0 { uc[inst.sret] += 1 }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 {
+            uc[inst.aux] += 1
+        }
+        i += 1
+    }
+}
+

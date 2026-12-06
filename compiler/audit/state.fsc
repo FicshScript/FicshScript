@@ -1,0 +1,867 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Static CFG Memory & Allocation-Flow Auditor
+// Non-Rust philosophy: unrestricted C-style raw pointers & arbitrary aliasing
+//   - Interprocedural summary inference for unannotated alloc-returning & freeing/consuming wrappers
+//   - Bitmask alias tracking + handle-state tracking across converged CFG fixed-point dataflow
+//   - Hard ERROR on obvious compile-time bugs:
+//       * unconditional memory leak & loop re-allocation overwrite leak
+//       * definite double-free & freeing stack/global/static pointers
+//       * definite use-after-free (loads, stores, atomics, memcpy/memzero, calls, returns)
+//       * dangling stack escapes (returning &local, returning slice/struct containing &local,
+//         storing &local into a global)
+//       * definite null pointer dereference
+//       * compile-time constant out-of-bounds array/slice index & negative alloc size
+//   - WARNING on uncertain/branch-ambiguous paths:
+//       * potential leak / double-free / use-after-free on some path
+//       * storing &local into caller pointer parameter
+//       * optional -Wmem-unchecked-alloc warning on dereferencing unchecked @alloc return
+//   - Granular opt-out: @no_mem_audit, @allow(mem_leak|mem_uaf|mem_double_free|mem_escape|
+//     mem_null|mem_oob|mem_unchecked_alloc|mem_warn|mem_all), --no-mem-audit,
+//     --no-mem-warnings, -Wno-mem-*, and --mem-warnings-as-errors
+
+const MA_NONE  = 0
+const MA_ALIVE = 1
+const MA_FREED = 2
+const MA_OTHER = 4
+
+// Pointer origin / location bitflags
+const MA_LOC_STACK          = 1
+const MA_LOC_STATIC         = 2
+const MA_LOC_CONTAINS_STACK = 4
+const MA_LOC_PARAM_PTR      = 8
+const MA_LOC_PTR_INT        = 16
+const MA_LOC_PTR_INT_BAD    = 32
+
+// Nullability abstract lattice bitflags
+const MA_NULL_NONE      = 0
+const MA_NULL_YES       = 1
+const MA_NULL_NO        = 2
+const MA_NULL_UNCHECKED = 4
+
+// Pointer offset lattice (for interior-pointer free detection & constant bounds proofs)
+const MA_OFF_ZERO    = 0   // exact allocation base (offset == 0)
+const MA_OFF_NONZERO = 1   // definitely displaced (off_val holds exact signed byte offset if known)
+const MA_OFF_MAYBE   = 2   // unknown or branch-ambiguous offset
+
+// Arithmetic overflow lattice (for allocation-size overflow detection)
+const MA_OVF_NONE = 0
+const MA_OVF_DEF  = 1
+const MA_OVF_MAY  = 2
+
+const MA_MAX_ALLOC_BYTES = 281474976710656 // 1 << 48 (256 TB)
+
+// 256-bit AidSet (4 x u64, bit 255 = overflow summary bit) & Heap-Field Graph constants
+const MA_MASK_WORDS = 4
+const MA_HF_STRIDE  = 64
+const MA_HF_LOCAL   = 1
+const MA_HF_HEAP    = 2
+const MA_HF_PARAM   = 3
+const MA_HF_GLOBAL  = 4
+
+// Interprocedural multi-effect & container-field summary constants
+const MA_PEFF_MUST_FREE = 1
+const MA_PEFF_MAY_FREE  = 2
+const MA_PEFF_CONSUME   = 4
+const MA_PEFF_REALLOC   = 8
+const MA_MAX_PEFF_ARGS  = 8
+
+// When a MA_FEFF_ALLOC effect leaves the caller owning an allocation, relative to the return value
+const MA_WHEN_ALWAYS    = 0   // on every return
+const MA_WHEN_NONZERO   = 1   // only when the function returns nonzero/true/non-null
+const MA_WHEN_ZERO      = 2   // only when the function returns zero/false/null (error-code style)
+const MA_WHEN_UNKNOWN   = 3   // depends on something the caller cannot test: never reported as a leak
+
+const MA_FEFF_ALLOC     = 1
+const MA_FEFF_FREE      = 2
+const MA_FEFF_USE       = 3
+const MA_MAX_FEFF       = 4
+
+// Linear resource & lock typestate constants
+const MA_MAX_RES    = 32
+const MA_RES_NONE   = 0
+const MA_RES_OPEN   = 1
+const MA_RES_CLOSED = 2
+const MA_RES_FAILED = 4
+const MA_RES_OTHER  = 8
+
+const MA_MAX_LOCKS  = 16
+const MA_LK_UNHELD  = 1
+const MA_LK_WR      = 2
+const MA_LK_RD      = 4
+
+// Symbolic interval bounds (half INT64_MAX so addition/subtraction never wraps)
+const MA_INF_LO = -4611686018427387904
+const MA_INF_HI =  4611686018427387904
+const MA_FIN_HI =  2305843009213693952
+const MA_FIN_LO = -2305843009213693952
+const MA_DB_K        = 4
+const MA_DB_BIAS     = 1048576     // 2^20 bias for packed off in [-1000000, 1000000]
+const MA_DB_OFF_MASK = 16777215    // 0xFFFFFF
+const MA_SQ_MAX      = 3037000499  // floor(sqrt(INT64_MAX)): 3037000499^2 = 9223372030926249001 < INT64_MAX
+
+var g_audit_errors: i64 = 0
+var g_audit_warnings: i64 = 0
+var g_ma_suppress_diags: i64 = 0    // 1 during Phase 2 selective dirty-fn re-audit (Phase 1 already emitted diagnostics)
+var g_ma_in_reverify: i64 = 0       // 1 during Phase 2 re-audit (do not double-count g_ma_cal_cnt)
+var g_ma_prog_mt: i64 = 0           // 1 if module spawns threads or emits --shared (0 => 0.0ms concurrency bypass)
+var g_ma_tsan_elide_hb: i64 = 0     // 1 if whole-program concurrency audit proved 0 residual concurrent race checks
+
+// Growable interprocedural summary buffers (indexed by func idx)
+var g_ma_sum_ret_alloc: *i64    // 1 = inferred must-return alloc
+var g_ma_sum_ret_region: *i64   // 1 = inferred MUST-region return (ALL non-null return paths are region-owned)
+var g_ma_sum_ret_dom: *u64      // inferred return allocator domain hash
+var g_ma_sum_ret_zero: *i64     // 1 = inferred return allocation is zeroed/initialized
+var g_ma_sum_param_role: *i64   // AllocRole.Free / Consume / None (first param compat)
+var g_ma_sum_param_arg: *i64    // 0-based param idx
+var g_ma_sum_param_may: *i64    // 0 = must, 1 = may
+var g_ma_sum_peff: *i64         // [sum_cap * 8] MA_PEFF_* bitmask per param 0..7
+var g_ma_sum_pdom: *u64         // [sum_cap * 8] domain hash per param 0..7
+var g_ma_sum_feff_cnt: *i64     // [sum_cap] number of container field effects (0..4)
+var g_ma_sum_feff_param: *i64   // [sum_cap * 4] param idx
+var g_ma_sum_feff_off: *i64     // [sum_cap * 4] field byte offset
+var g_ma_sum_feff_kind: *i64    // [sum_cap * 4] MA_FEFF_*
+var g_ma_sum_feff_dom: *u64     // [sum_cap * 4] domain hash
+var g_ma_sum_feff_when: *i64    // [sum_cap * 4] MA_WHEN_* (MA_FEFF_ALLOC only)
+var g_ma_sum_pborrow: *i64      // [sum_cap * 8] 1 iff pointer param never escapes/frees/stores/returns
+var g_ma_sum_pproven: *i64      // [sum_cap * 8] 1 iff pborrow==1 AND all param derefs statically proven safe
+var g_ma_sum_may_free_any: *i64 // [sum_cap] 1 iff fn may directly/transitively free/realloc/consume/ffi/syscall
+var g_ma_sum_may_alloc_any: *i64 // [sum_cap] 1 iff fn may directly/transitively alloc/realloc/region_alloc/ffi/syscall
+var g_ma_sig_hash: [512]i64     // signature-partitioned CallInd summary (addr_taken fns by cfi_sig_hash_fn)
+var g_ma_sig_mfa:  [512]i64     // 1 iff any addr_taken fn with this signature has may_free_any != 0
+var g_ma_sig_maa:  [512]i64     // 1 iff any addr_taken fn with this signature has may_alloc_any != 0
+var g_ma_sig_cnt:  i64 = 0
+var g_ma_sig_ovf:  i64 = 0
+var g_ma_cfi_closed: i64 = 0    // 1 iff whole-program closed-world CFI holds (no forged/cast/union/untyped FnPtrs)
+var g_ma_sum_valid_cnt: i64 = 0 // number of functions covered by audit_infer_summaries() (0 if --no-mem-audit)
+var g_ma_cal_cnt: *i64          // [sum_cap] -1=ineligible, 0=eligible no calls, >0=direct calls seen
+var g_ma_cal_expected: *i64     // [sum_cap] exact total direct Call sites targeting fi across whole program
+var g_ma_cal_pnn: *i64          // [sum_cap * 8] 1 iff all callers pass MA_NULL_NO
+var g_ma_cal_plive: *i64        // [sum_cap * 8] 1 iff all callers pass live single-obj ptr
+var g_ma_cal_p_alias: *i64      // [sum_cap * 8] 1 iff param may alias another pointer param at any call site
+var g_ma_cal_pmin_sz: *i64      // [sum_cap * 8] min guaranteed available byte size across all callers
+var g_ma_cal_pinit: *i64        // [sum_cap * 8] 1 iff all callers pass fully-initialized ptr
+var g_ma_cal_pilo: *i64         // [sum_cap * 8] min integer arg lower bound across all callers
+var g_ma_cal_pihi: *i64         // [sum_cap * 8] max integer arg upper bound across all callers
+var g_ma_cal_psz_q: *i64        // [sum_cap * 8] param index q where avail_sz >= arg[q]*sc + ad (-1=none)
+var g_ma_cal_psz_sc: *i64       // [sum_cap * 8] symbolic scale
+var g_ma_cal_psz_ad: *i64       // [sum_cap * 8] symbolic additive constant
+var g_ma_topo_order: *i64       // [sum_cap] Tarjan reverse-topo order (callees first; walk backward for callers first)
+var g_ma_in_cycle: *i64         // [sum_cap] 1 if fn is recursive or in a multi-fn SCC cycle
+var g_ma_fn_in_worker: *i64     // [sum_cap] Phase A concurrency: 1 if reachable from thread_spawn / parallel_for (or --shared)
+var g_ma_fn_has_spawn: *i64     // [sum_cap] Phase A concurrency: 1 if fn directly/transitively spawns/chan-sends (or --shared)
+var g_ma_topo_cnt: i64 = 0
+var g_ma_sum_cap: i64 = 0
+var g_ma_prog_has_spawn: i64 = 0    // 1 if program spawns threads or sends on channels
+
+// Deferred PRF_LOCAL_LIFECYCLE candidates (allocations only passed to BORROW_ONLY helpers)
+var g_ma_dlc_fi: [256]i64
+var g_ma_dlc_air: [256]i64
+var g_ma_dlc_fir: [256]i64
+var g_ma_dlc_ccnt: [256]i64
+var g_ma_dlc_cfi: [1024]i64         // [256 * 4]
+var g_ma_dlc_cp: [1024]i64          // [256 * 4]
+var g_ma_dlc_cnt: i64 = 0
+
+// Growable per-function scratch buffers (no fixed per-fn alloc/block/slot/vreg caps)
+var g_ma_blk_start: *i64
+var g_ma_blk_end: *i64
+var g_ma_succ0: *i64
+var g_ma_succ1: *i64
+var g_ma_reached: *i64
+var g_ma_dirty: *i64
+var g_ma_blk_visits: *i64
+var g_ma_rpo: *i64
+var g_ma_rpo_pos: *i64
+var g_ma_dfs_stk: *i64
+var g_ma_dfs_vis: *i64
+var g_ma_blk_cap: i64 = 0
+
+var g_ma_lbl_blk: *i64
+var g_ma_lbl_cap: i64 = 0
+
+var g_ma_in_st: *i64         // [blk_cnt * aid_cnt]
+var g_ma_in_init_must: *u64  // [blk_cnt * aid_cnt]
+var g_ma_in_init_may: *u64   // [blk_cnt * aid_cnt]
+var g_ma_in_init_all: *i64   // [blk_cnt * aid_cnt]
+var g_ma_in_init_any: *i64   // [blk_cnt * aid_cnt]
+var g_ma_in_st_cap: i64 = 0
+
+var g_ma_in_said: *i64       // [blk_cnt * ts_cnt]
+var g_ma_in_smask: *u64      // [blk_cnt * ts_cnt * 4]
+var g_ma_in_sst: *i64        // [blk_cnt * ts_cnt]
+var g_ma_in_sloc: *i64       // [blk_cnt * ts_cnt]
+var g_ma_in_snull: *i64      // [blk_cnt * ts_cnt]
+var g_ma_in_soff_st: *i64    // [blk_cnt * ts_cnt]
+var g_ma_in_soff_val: *i64   // [blk_cnt * ts_cnt]
+var g_ma_in_sfn: *i64        // [blk_cnt * ts_cnt]
+var g_ma_in_sl_cap: i64 = 0
+
+// Numeric interval & Sparse Pentagon DB_4 state per integer slot [blk_cnt * is_cnt]
+var g_ma_in_rlo: *i64
+var g_ma_in_rhi: *i64
+var g_ma_in_rlt_slot: *i64
+var g_ma_in_rlt_off: *i64
+var g_ma_in_db: *i64         // [in_rng_cap * MA_DB_K] compact -1-terminated packed (y << 24) | (off + MA_DB_BIAS)
+var g_ma_in_rng_cap: i64 = 0
+
+// Field-sensitive abstract heap & aggregate graph [blk_cnt * MA_HF_STRIDE]
+var g_ma_in_hf_aid: *i64
+var g_ma_in_hf_mask: *u64    // [blk_cnt * MA_HF_STRIDE * 4]
+var g_ma_in_hf_st: *i64
+var g_ma_in_hf_null: *i64
+var g_ma_in_hf_off_st: *i64
+var g_ma_in_hf_off_val: *i64
+var g_ma_in_hf_cap: i64 = 0
+
+var g_ma_hf_kind: [64]i64
+var g_ma_hf_id: [64]i64
+var g_ma_hf_off: [64]i64
+var g_ma_cur_hf_aid: [64]i64
+var g_ma_cur_hf_mask: [256]u64
+var g_ma_cur_hf_st: [64]i64
+var g_ma_cur_hf_null: [64]i64
+var g_ma_cur_hf_off_st: [64]i64
+var g_ma_cur_hf_off_val: [64]i64
+var g_ma_alt_hf_st: [64]i64
+// Static non-reentrant scratch arrays for audit_fn (avoids per-BB/per-branch/per-call stack Memzero)
+var g_ma_sc_ck_tmp:    [8]i64
+var g_ma_sc_cp_tmp:    [8]i64
+var g_ma_sc_cl_tmp:    [8]i64
+var g_ma_sc_bb_rlt:    [32]i64
+var g_ma_sc_bb_rng:    [64]i64
+var g_ma_sc_sav_sl:    [4]i64
+var g_ma_sc_sav_lo:    [4]i64
+var g_ma_sc_sav_hi:    [4]i64
+var g_ma_sc_sav_ls:    [4]i64
+var g_ma_sc_sav_lo2:   [4]i64
+var g_ma_sc_sav_db:    [16]i64
+var g_ma_sc_cand_sl:   [4]i64
+var g_ma_sc_or_sl:     [8]i64
+var g_ma_sc_sav_sl_t:  [4]i64
+var g_ma_sc_sav_lo_t:  [4]i64
+var g_ma_sc_sav_hi_t:  [4]i64
+var g_ma_sc_sav_ls_t:  [4]i64
+var g_ma_sc_sav_lo2_t: [4]i64
+var g_ma_sc_sav_db_t:  [16]i64
+var g_ma_sc_cand_t:    [4]i64
+var g_ma_sc_rmask:     [4]u64
+var g_ma_slot_is_rhs:  *i64
+var g_ma_has_db_any:   i64 = 0
+var g_ma_db_blk_is:    i64 = 0
+var g_ma_cur_has_leafn: i64 = 0
+
+var g_ma_inst_aid: *i64      // per IR inst in current fn -> aid or -1
+var g_ma_free_inst_aid: *i64 // per IR inst -> unique aid freed (-1=none, -2=multi)
+var g_ma_inst_cap: i64 = 0
+
+var g_ma_vreg_aid: *i64
+var g_ma_vreg_mask: *u64     // [vreg_cap * 4]
+var g_ma_vreg_st: *i64
+var g_ma_vreg_loc: *i64
+var g_ma_vreg_null: *i64
+var g_ma_vreg_off_st: *i64   // MA_OFF_*
+var g_ma_vreg_off_val: *i64  // signed byte offset from base when off_st != MAYBE
+var g_ma_vreg_off_lo: *i64   // dynamic byte-offset lower bound
+var g_ma_vreg_off_hi: *i64   // dynamic byte-offset upper bound
+var g_ma_vreg_off_rlt_s: *i64 // dynamic byte offset: off < slot[s]*scale + rlt_off*scale
+var g_ma_vreg_off_rlt_sc: *i64
+var g_ma_vreg_off_rlt_o: *i64
+var g_ma_vreg_off_req_s: *i64 // exact byte offset: off == slot[s]*scale + req_add
+var g_ma_vreg_off_req_sc: *i64
+var g_ma_vreg_off_req_a: *i64
+var g_ma_vreg_ovf: *i64      // MA_OVF_*
+var g_ma_vreg_fn: *i64       // LeaFn target fi (-1=none, -2=ambiguous)
+var g_ma_vreg_sslot: *i64    // local slot index if LeaLocal or SlotLoad
+var g_ma_vreg_is_lea: *i64   // 1 if vreg is address of sslot (LeaLocal), 0 if value from SlotLoad
+var g_ma_vreg_ckn: *i64      // 1 if constant int value known
+var g_ma_vreg_cval: *i64     // constant int value
+var g_ma_vreg_rlo: *i64      // numeric interval [rlo, rhi]
+var g_ma_vreg_rhi: *i64
+var g_ma_vreg_rlt_s: *i64    // v < slot[rlt_s] + rlt_o (scaled by rlt_sc)
+var g_ma_vreg_rlt_sc: *i64
+var g_ma_vreg_rlt_o: *i64
+var g_ma_vreg_req_s: *i64    // v == slot[req_s] * req_sc + req_a
+var g_ma_vreg_req_sc: *i64
+var g_ma_vreg_req_a: *i64
+var g_ma_vreg_rtok: *i64     // which allocation this value reports success of (0 = none)
+var g_ma_vreg_rpol: *i64     // MA_WHEN_NONZERO / MA_WHEN_ZERO: value of vreg on which it succeeded
+var g_ma_cmp_v: *i64         // vreg compared against null (0), or -1
+var g_ma_cmp_eq: *i64        // 1 if Eq(v, 0), 0 if Ne(v, 0)
+var g_ma_cmp_op: *i64        // relational compare IROp (SLt/SLe/SGt/SGe/ULt/ULe/UGt/UGe/Eq/Ne) or 0
+var g_ma_cmp_a: *i64         // LHS vreg of relational compare
+var g_ma_cmp_b: *i64         // RHS vreg of relational compare
+var g_ma_is_zero: *i64       // 1 if vreg is ConstI(0)
+var g_ma_vreg_ro_len: *i64   // >=0 if vreg is LeaRodata C-string of known byte length
+var g_ma_vreg_bin_op: *i64   // defining binary IROp (Add/Sub/Mul/Shr/Sar/SDiv/UDiv) or 0
+var g_ma_vreg_bin_a: *i64    // LHS vreg of binary op
+var g_ma_vreg_bin_b: *i64    // RHS vreg of binary op
+var g_ma_vreg_cap: i64 = 0
+
+var g_ma_aid_alloc_line: *i64
+var g_ma_aid_free_line: *i64
+var g_ma_aid_domain: *u64    // allocator domain hash (0 = unspecified)
+var g_ma_aid_region: *i64    // -1=normal heap, -2=region handle, >=0=region owner key
+var g_ma_aid_realloc_src: *i64
+var g_ma_aid_realloc_smask: *u64 // [aid_cap * 4]
+var g_ma_aid_realloc_prev: *i64
+var g_ma_aid_realloc_slot: *i64
+var g_ma_aid_size_kn: *i64       // 1 if constant non-negative alloc size known
+var g_ma_aid_size_val: *i64      // exact byte size of allocation
+var g_ma_aid_sz_slot: *i64       // symbolic alloc size: slot * scale + add
+var g_ma_aid_sz_scale: *i64
+var g_ma_aid_sz_add: *i64
+var g_ma_aid_raw_uninit: *i64    // 1 if raw uninitialized allocator (heap_alloc/malloc/arena_push)
+var g_ma_aid_uninit_rd: *i64     // 1 if any load from aid lacked PRF_INIT
+var g_ma_aid_uninit_esc: *i64    // 1 if raw uninit aid escaped/returned before full init on any path
+var g_ma_aid_full_init: *i64     // 1 if aid was proven fully initialized
+var g_ma_cur_phase: i64 = 0      // current audit_fn phase (0=solve, 1=diag/proof)
+var g_ma_aid_alloc_ir: *i64      // IR idx within fn of @alloc site (-1 if @realloc/CallInd)
+var g_ma_aid_free_ir: *i64       // IR idx within fn of single @free site (-1 if none)
+var g_ma_aid_free_cnt: *i64      // distinct @free sites touching this aid
+var g_ma_aid_escaped: *i64       // 1 if returned, stored to mem, passed to non-free call, or LeaLocal-aliased
+var g_ma_aid_bad_deref: *i64     // 1 if any dereference lacked static bounds proof
+var g_ma_aid_bad_free: *i64      // 1 if double-free, may-free, interior-free, or realloc-touched
+var g_ma_aid_alive_ret: *i64     // 1 if MA_ALIVE at any Ret or loop overwrite
+var g_ma_aid_from_param: *i64    // -1 if local alloc, 0..7 if synthetic caller-proven param aid
+var g_ma_aid_bcal_cnt: *i64      // count of BORROW_ONLY call sites this local aid was passed to
+var g_ma_aid_bcal_fi: *i64       // [aid_cap * 4] callee fi
+var g_ma_aid_bcal_p: *i64        // [aid_cap * 4] callee param idx
+var g_ma_cur_st: *i64
+var g_ma_alt_st: *i64
+var g_ma_fail_st: *i64       // allocation states on the edge where a fallible helper reported failure
+var g_ma_fail_sst: *i64
+var g_ma_fail_hf_st: [64]i64
+var g_ma_slot_rtok: *i64     // per-slot copy of g_ma_vreg_rtok / g_ma_vreg_rpol
+var g_ma_slot_rpol: *i64
+var g_ma_slot_rblk: *i64     // block that stored the token (-1 = slot written once: valid everywhere)
+var g_ma_slot_nst: *i64      // number of stores to the slot
+var g_ma_cur_init_must: *u64
+var g_ma_cur_init_may: *u64
+var g_ma_cur_init_all: *i64
+var g_ma_cur_init_any: *i64
+var g_ma_aid_cap: i64 = 0
+var g_ma_aux_buf: *i64 = null
+var g_ma_aux_cap: i64 = 0
+
+fn ma_ensure_aux_cap(need: i64) {
+    if need <= g_ma_aux_cap { return }
+    var nc = g_ma_aux_cap
+    if nc < 4096 { nc = 4096 }
+    while nc < need { nc = nc * 2 }
+    if g_ma_aux_buf == null {
+        g_ma_aux_buf = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+        g_ma_aux_cap = nc
+    } else {
+        g_ma_aux_buf = mmap_grow_buf(g_ma_aux_buf as *u8, g_ma_aux_cap, sizeof(i64), need, &g_ma_aux_cap) as *i64
+    }
+}
+
+var g_ma_cur_said: *i64
+var g_ma_cur_smask: *u64         // [slot_cap * 4]
+var g_ma_cur_sst: *i64
+var g_ma_cur_sloc: *i64
+var g_ma_cur_snull: *i64
+var g_ma_cur_soff_st: *i64
+var g_ma_cur_soff_val: *i64
+var g_ma_cur_sfn: *i64
+var g_ma_cur_sckn: *i64
+var g_ma_cur_scval: *i64
+var g_ma_cur_rlo: *i64
+var g_ma_cur_rhi: *i64
+var g_ma_cur_rlt_slot: *i64
+var g_ma_cur_rlt_off: *i64
+var g_ma_cur_db: *i64            // [slot_cap * MA_DB_K] compact -1-terminated packed (y << 24) | (off + MA_DB_BIAS)
+var g_ma_alt_rlo: *i64
+var g_ma_alt_rhi: *i64
+var g_ma_alt_rlt_slot: *i64
+var g_ma_alt_rlt_off: *i64
+var g_ma_alt2_rlo: *i64
+var g_ma_alt2_rhi: *i64
+var g_ma_alt2_rlt_slot: *i64
+var g_ma_alt2_rlt_off: *i64
+var g_ma_alt_sst: *i64
+var g_ma_alt_snull: *i64
+var g_ma_alt_snull2: *i64
+var g_ma_tslots: *i64
+var g_ma_islots: *i64
+var g_ma_s_cross_bb: *i64
+var g_ma_s_def_blk: *i64
+var g_ma_s_st_blk: *i64
+var g_ma_slot_cap: i64 = 0
+
+fn audit_init() {
+    g_ma_sum_cap    = 512
+    g_ma_blk_cap    = 256
+    g_ma_lbl_cap    = 1024
+    g_ma_in_st_cap  = 16384
+    g_ma_in_sl_cap  = 65536
+    g_ma_in_rng_cap = 65536
+    g_ma_in_hf_cap  = 16384
+    g_ma_inst_cap   = 4096
+    g_ma_vreg_cap   = 8192
+    g_ma_aid_cap    = 64
+    g_ma_slot_cap   = 256
+
+    g_ma_sum_ret_alloc  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_region = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_dom    = mmap_alloc_buf(g_ma_sum_cap, sizeof(u64)) as *u64
+    g_ma_sum_ret_zero   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_role = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_arg  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_may  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_peff       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_sum_pdom       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(u64)) as *u64
+    g_ma_sum_feff_cnt   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_feff_param = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
+    g_ma_sum_feff_off   = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
+    g_ma_sum_feff_kind  = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
+    g_ma_sum_feff_dom   = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(u64)) as *u64
+    g_ma_sum_feff_when  = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
+    g_ma_sum_pborrow    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_sum_pproven    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_sum_may_free_any = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_may_alloc_any = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_cal_cnt        = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_cal_expected   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_cal_pnn        = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_plive      = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_p_alias    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_pmin_sz    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_pinit      = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_pilo       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_pihi       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_psz_q      = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_psz_sc     = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_cal_psz_ad     = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_topo_order     = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_in_cycle       = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_fn_in_worker   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_fn_has_spawn   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+
+    g_ma_blk_start  = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_blk_end    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_succ0      = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_succ1      = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_reached    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_dirty      = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_blk_visits = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_rpo        = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_rpo_pos    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_dfs_stk    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_dfs_vis    = mmap_alloc_buf(g_ma_blk_cap, sizeof(i64)) as *i64
+    g_ma_lbl_blk    = mmap_alloc_buf(g_ma_lbl_cap, sizeof(i64)) as *i64
+
+    g_ma_in_st        = mmap_alloc_buf(g_ma_in_st_cap, sizeof(i64)) as *i64
+    g_ma_in_init_must = mmap_alloc_buf(g_ma_in_st_cap, sizeof(u64)) as *u64
+    g_ma_in_init_may  = mmap_alloc_buf(g_ma_in_st_cap, sizeof(u64)) as *u64
+    g_ma_in_init_all  = mmap_alloc_buf(g_ma_in_st_cap, sizeof(i64)) as *i64
+    g_ma_in_init_any  = mmap_alloc_buf(g_ma_in_st_cap, sizeof(i64)) as *i64
+
+    g_ma_in_said     = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_smask    = mmap_alloc_buf(g_ma_in_sl_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
+    g_ma_in_sst      = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_sloc     = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_snull    = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_soff_st  = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_soff_val = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+    g_ma_in_sfn      = mmap_alloc_buf(g_ma_in_sl_cap, sizeof(i64)) as *i64
+
+    g_ma_in_rlo      = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
+    g_ma_in_rhi      = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
+    g_ma_in_rlt_slot = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
+    g_ma_in_rlt_off  = mmap_alloc_buf(g_ma_in_rng_cap, sizeof(i64)) as *i64
+    g_ma_in_db       = mmap_alloc_buf(g_ma_in_rng_cap * MA_DB_K, sizeof(i64)) as *i64
+
+    g_ma_in_hf_aid     = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
+    g_ma_in_hf_mask    = mmap_alloc_buf(g_ma_in_hf_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
+    g_ma_in_hf_st      = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
+    g_ma_in_hf_null    = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
+    g_ma_in_hf_off_st  = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
+    g_ma_in_hf_off_val = mmap_alloc_buf(g_ma_in_hf_cap, sizeof(i64)) as *i64
+
+    g_ma_inst_aid      = mmap_alloc_buf(g_ma_inst_cap, sizeof(i64)) as *i64
+    g_ma_free_inst_aid = mmap_alloc_buf(g_ma_inst_cap, sizeof(i64)) as *i64
+
+    g_ma_vreg_aid        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_mask       = mmap_alloc_buf(g_ma_vreg_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
+    g_ma_vreg_st         = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_loc        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_null       = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_st     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_val    = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_lo     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_hi     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_rlt_s  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_rlt_sc = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_rlt_o  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_req_s  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_req_sc = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_off_req_a  = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_ovf        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_fn         = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_sslot      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_is_lea     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_ckn        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_cval       = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rlo        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rhi        = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rlt_s      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rlt_sc     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rlt_o      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_req_s      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_req_sc     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_req_a      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rtok       = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_rpol       = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_v           = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_eq          = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_op          = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_a           = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_cmp_b           = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_is_zero         = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_ro_len     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_op     = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_a      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+    g_ma_vreg_bin_b      = mmap_alloc_buf(g_ma_vreg_cap, sizeof(i64)) as *i64
+
+    g_ma_aid_alloc_line    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_free_line     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_domain        = mmap_alloc_buf(g_ma_aid_cap, sizeof(u64)) as *u64
+    g_ma_aid_region        = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_realloc_src   = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_realloc_smask = mmap_alloc_buf(g_ma_aid_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
+    g_ma_aid_realloc_prev  = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_realloc_slot  = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_size_kn       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_size_val      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_sz_slot       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_sz_scale      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_sz_add        = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_raw_uninit    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_uninit_rd     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_uninit_esc    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_full_init     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_alloc_ir      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_free_ir       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_free_cnt      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_escaped       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_bad_deref     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_bad_free      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_alive_ret     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_from_param    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_bcal_cnt      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_bcal_fi       = mmap_alloc_buf(g_ma_aid_cap * 4, sizeof(i64)) as *i64
+    g_ma_aid_bcal_p        = mmap_alloc_buf(g_ma_aid_cap * 4, sizeof(i64)) as *i64
+    g_ma_cur_st            = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_alt_st            = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_fail_st           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_cur_init_must     = mmap_alloc_buf(g_ma_aid_cap, sizeof(u64)) as *u64
+    g_ma_cur_init_may      = mmap_alloc_buf(g_ma_aid_cap, sizeof(u64)) as *u64
+    g_ma_cur_init_all      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_cur_init_any      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+
+    g_ma_cur_said     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_smask    = mmap_alloc_buf(g_ma_slot_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
+    g_ma_cur_sst      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_sloc     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_snull    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_soff_st  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_soff_val = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_sfn      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_sckn     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_scval    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_rlo      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_rhi      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_rlt_slot = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_rlt_off  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_cur_db       = mmap_alloc_buf(g_ma_slot_cap * MA_DB_K, sizeof(i64)) as *i64
+    g_ma_alt_rlo      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_rhi      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_rlt_slot = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_rlt_off  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt2_rlo     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt2_rhi     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt2_rlt_slot = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt2_rlt_off  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_sst      = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_snull    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_alt_snull2   = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_fail_sst     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_rtok    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_rpol    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_rblk    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_nst     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_tslots       = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_islots       = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_s_cross_bb   = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_s_def_blk    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_is_rhs  = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_s_st_blk     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+}
+
+fn ma_ensure_sum_cap(need: i64) {
+    if need <= g_ma_sum_cap { return }
+    let old = g_ma_sum_cap
+    var nc = old
+    var nc8 = old * MA_MAX_PEFF_ARGS
+    var nc4 = old * MA_MAX_FEFF
+    g_ma_sum_ret_alloc  = mmap_grow_buf(g_ma_sum_ret_alloc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_region = mmap_grow_buf(g_ma_sum_ret_region as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_dom    = mmap_grow_buf(g_ma_sum_ret_dom as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_sum_ret_zero   = mmap_grow_buf(g_ma_sum_ret_zero as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_role = mmap_grow_buf(g_ma_sum_param_role as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_arg  = mmap_grow_buf(g_ma_sum_param_arg as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_may  = mmap_grow_buf(g_ma_sum_param_may as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_peff       = mmap_grow_buf(g_ma_sum_peff as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_sum_pdom       = mmap_grow_buf(g_ma_sum_pdom as *u8, old * MA_MAX_PEFF_ARGS, sizeof(u64), need * MA_MAX_PEFF_ARGS, &nc8) as *u64
+    g_ma_sum_feff_cnt   = mmap_grow_buf(g_ma_sum_feff_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_feff_param = mmap_grow_buf(g_ma_sum_feff_param as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
+    g_ma_sum_feff_off   = mmap_grow_buf(g_ma_sum_feff_off as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
+    g_ma_sum_feff_kind  = mmap_grow_buf(g_ma_sum_feff_kind as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
+    g_ma_sum_feff_dom   = mmap_grow_buf(g_ma_sum_feff_dom as *u8, old * MA_MAX_FEFF, sizeof(u64), need * MA_MAX_FEFF, &nc4) as *u64
+    g_ma_sum_feff_when  = mmap_grow_buf(g_ma_sum_feff_when as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
+    g_ma_sum_pborrow    = mmap_grow_buf(g_ma_sum_pborrow as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_sum_pproven    = mmap_grow_buf(g_ma_sum_pproven as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_sum_may_free_any = mmap_grow_buf(g_ma_sum_may_free_any as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_may_alloc_any = mmap_grow_buf(g_ma_sum_may_alloc_any as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cal_cnt        = mmap_grow_buf(g_ma_cal_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cal_expected   = mmap_grow_buf(g_ma_cal_expected as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cal_pnn        = mmap_grow_buf(g_ma_cal_pnn as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_plive      = mmap_grow_buf(g_ma_cal_plive as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_p_alias    = mmap_grow_buf(g_ma_cal_p_alias as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_pmin_sz    = mmap_grow_buf(g_ma_cal_pmin_sz as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_pinit      = mmap_grow_buf(g_ma_cal_pinit as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_pilo       = mmap_grow_buf(g_ma_cal_pilo as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_pihi       = mmap_grow_buf(g_ma_cal_pihi as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_psz_q      = mmap_grow_buf(g_ma_cal_psz_q as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_psz_sc     = mmap_grow_buf(g_ma_cal_psz_sc as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_cal_psz_ad     = mmap_grow_buf(g_ma_cal_psz_ad as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_topo_order     = mmap_grow_buf(g_ma_topo_order as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_cycle       = mmap_grow_buf(g_ma_in_cycle as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fn_in_worker   = mmap_grow_buf(g_ma_fn_in_worker as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fn_has_spawn   = mmap_grow_buf(g_ma_fn_has_spawn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_cap = nc
+}
+
+fn ma_ensure_blk_cap(need: i64) {
+    if need <= g_ma_blk_cap { return }
+    let old = g_ma_blk_cap
+    var nc = old
+    g_ma_blk_start  = mmap_grow_buf(g_ma_blk_start as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_blk_end    = mmap_grow_buf(g_ma_blk_end as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_succ0      = mmap_grow_buf(g_ma_succ0 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_succ1      = mmap_grow_buf(g_ma_succ1 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_reached    = mmap_grow_buf(g_ma_reached as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_dirty      = mmap_grow_buf(g_ma_dirty as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_blk_visits = mmap_grow_buf(g_ma_blk_visits as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_rpo        = mmap_grow_buf(g_ma_rpo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_rpo_pos    = mmap_grow_buf(g_ma_rpo_pos as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_dfs_stk    = mmap_grow_buf(g_ma_dfs_stk as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_dfs_vis    = mmap_grow_buf(g_ma_dfs_vis as *u8, old, sizeof(i64), need, &g_ma_blk_cap) as *i64
+}
+
+fn ma_ensure_lbl_cap(need: i64) {
+    if need <= g_ma_lbl_cap { return }
+    g_ma_lbl_blk = mmap_grow_buf(g_ma_lbl_blk as *u8, g_ma_lbl_cap, sizeof(i64), need, &g_ma_lbl_cap) as *i64
+}
+
+fn ma_ensure_inst_cap(need: i64) {
+    if need <= g_ma_inst_cap { return }
+    let old = g_ma_inst_cap
+    var nc = old
+    g_ma_inst_aid      = mmap_grow_buf(g_ma_inst_aid as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_free_inst_aid = mmap_grow_buf(g_ma_free_inst_aid as *u8, old, sizeof(i64), need, &g_ma_inst_cap) as *i64
+}
+
+fn ma_ensure_vreg_cap(need: i64) {
+    if need <= g_ma_vreg_cap { return }
+    let old = g_ma_vreg_cap
+    var nc = old
+    var nc4 = old * MA_MASK_WORDS
+    g_ma_vreg_aid        = mmap_grow_buf(g_ma_vreg_aid as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_mask       = mmap_grow_buf(g_ma_vreg_mask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
+    g_ma_vreg_st         = mmap_grow_buf(g_ma_vreg_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_loc        = mmap_grow_buf(g_ma_vreg_loc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_null       = mmap_grow_buf(g_ma_vreg_null as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_st     = mmap_grow_buf(g_ma_vreg_off_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_val    = mmap_grow_buf(g_ma_vreg_off_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_lo     = mmap_grow_buf(g_ma_vreg_off_lo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_hi     = mmap_grow_buf(g_ma_vreg_off_hi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_rlt_s  = mmap_grow_buf(g_ma_vreg_off_rlt_s as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_rlt_sc = mmap_grow_buf(g_ma_vreg_off_rlt_sc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_rlt_o  = mmap_grow_buf(g_ma_vreg_off_rlt_o as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_req_s  = mmap_grow_buf(g_ma_vreg_off_req_s as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_req_sc = mmap_grow_buf(g_ma_vreg_off_req_sc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_off_req_a  = mmap_grow_buf(g_ma_vreg_off_req_a as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_ovf        = mmap_grow_buf(g_ma_vreg_ovf as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_fn         = mmap_grow_buf(g_ma_vreg_fn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_sslot      = mmap_grow_buf(g_ma_vreg_sslot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_is_lea     = mmap_grow_buf(g_ma_vreg_is_lea as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_ckn        = mmap_grow_buf(g_ma_vreg_ckn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_cval       = mmap_grow_buf(g_ma_vreg_cval as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rlo        = mmap_grow_buf(g_ma_vreg_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rhi        = mmap_grow_buf(g_ma_vreg_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rlt_s      = mmap_grow_buf(g_ma_vreg_rlt_s as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rlt_sc     = mmap_grow_buf(g_ma_vreg_rlt_sc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rlt_o      = mmap_grow_buf(g_ma_vreg_rlt_o as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_req_s      = mmap_grow_buf(g_ma_vreg_req_s as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_req_sc     = mmap_grow_buf(g_ma_vreg_req_sc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_req_a      = mmap_grow_buf(g_ma_vreg_req_a as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rtok       = mmap_grow_buf(g_ma_vreg_rtok as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_rpol       = mmap_grow_buf(g_ma_vreg_rpol as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_v           = mmap_grow_buf(g_ma_cmp_v as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_eq          = mmap_grow_buf(g_ma_cmp_eq as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_op          = mmap_grow_buf(g_ma_cmp_op as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_a           = mmap_grow_buf(g_ma_cmp_a as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cmp_b           = mmap_grow_buf(g_ma_cmp_b as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_is_zero         = mmap_grow_buf(g_ma_is_zero as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_ro_len     = mmap_grow_buf(g_ma_vreg_ro_len as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_op     = mmap_grow_buf(g_ma_vreg_bin_op as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_a      = mmap_grow_buf(g_ma_vreg_bin_a as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_vreg_bin_b      = mmap_grow_buf(g_ma_vreg_bin_b as *u8, old, sizeof(i64), need, &g_ma_vreg_cap) as *i64
+}
+
+fn ma_ensure_aid_cap(need: i64) {
+    if need <= g_ma_aid_cap { return }
+    let old = g_ma_aid_cap
+    var nc = old
+    var nc4 = old * MA_MASK_WORDS
+    g_ma_aid_alloc_line    = mmap_grow_buf(g_ma_aid_alloc_line as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_free_line     = mmap_grow_buf(g_ma_aid_free_line as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_domain        = mmap_grow_buf(g_ma_aid_domain as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_aid_region        = mmap_grow_buf(g_ma_aid_region as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_realloc_src   = mmap_grow_buf(g_ma_aid_realloc_src as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_realloc_smask = mmap_grow_buf(g_ma_aid_realloc_smask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
+    g_ma_aid_realloc_prev  = mmap_grow_buf(g_ma_aid_realloc_prev as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_realloc_slot  = mmap_grow_buf(g_ma_aid_realloc_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_size_kn       = mmap_grow_buf(g_ma_aid_size_kn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_size_val      = mmap_grow_buf(g_ma_aid_size_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_sz_slot       = mmap_grow_buf(g_ma_aid_sz_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_sz_scale      = mmap_grow_buf(g_ma_aid_sz_scale as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_sz_add        = mmap_grow_buf(g_ma_aid_sz_add as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_raw_uninit    = mmap_grow_buf(g_ma_aid_raw_uninit as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_uninit_rd     = mmap_grow_buf(g_ma_aid_uninit_rd as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_uninit_esc    = mmap_grow_buf(g_ma_aid_uninit_esc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_full_init     = mmap_grow_buf(g_ma_aid_full_init as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_alloc_ir      = mmap_grow_buf(g_ma_aid_alloc_ir as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_free_ir       = mmap_grow_buf(g_ma_aid_free_ir as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_free_cnt      = mmap_grow_buf(g_ma_aid_free_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_escaped       = mmap_grow_buf(g_ma_aid_escaped as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_bad_deref     = mmap_grow_buf(g_ma_aid_bad_deref as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_bad_free      = mmap_grow_buf(g_ma_aid_bad_free as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_alive_ret     = mmap_grow_buf(g_ma_aid_alive_ret as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_from_param    = mmap_grow_buf(g_ma_aid_from_param as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_bcal_cnt      = mmap_grow_buf(g_ma_aid_bcal_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_bcal_fi       = mmap_grow_buf(g_ma_aid_bcal_fi as *u8, old * 4, sizeof(i64), need * 4, &nc4) as *i64
+    g_ma_aid_bcal_p        = mmap_grow_buf(g_ma_aid_bcal_p as *u8, old * 4, sizeof(i64), need * 4, &nc4) as *i64
+    g_ma_cur_st            = mmap_grow_buf(g_ma_cur_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fail_st           = mmap_grow_buf(g_ma_fail_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_st            = mmap_grow_buf(g_ma_alt_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_init_must     = mmap_grow_buf(g_ma_cur_init_must as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_cur_init_may      = mmap_grow_buf(g_ma_cur_init_may as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_cur_init_all      = mmap_grow_buf(g_ma_cur_init_all as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_init_any      = mmap_grow_buf(g_ma_cur_init_any as *u8, old, sizeof(i64), need, &g_ma_aid_cap) as *i64
+}
+
+fn ma_ensure_slot_cap(need: i64) {
+    if need <= g_ma_slot_cap { return }
+    let old = g_ma_slot_cap
+    var nc = old
+    var nc4 = old * MA_MASK_WORDS
+    g_ma_cur_said      = mmap_grow_buf(g_ma_cur_said as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_smask     = mmap_grow_buf(g_ma_cur_smask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
+    g_ma_cur_sst       = mmap_grow_buf(g_ma_cur_sst as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_sloc      = mmap_grow_buf(g_ma_cur_sloc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_snull     = mmap_grow_buf(g_ma_cur_snull as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_soff_st   = mmap_grow_buf(g_ma_cur_soff_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_soff_val  = mmap_grow_buf(g_ma_cur_soff_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_sfn       = mmap_grow_buf(g_ma_cur_sfn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_sckn      = mmap_grow_buf(g_ma_cur_sckn as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_scval     = mmap_grow_buf(g_ma_cur_scval as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_rlo       = mmap_grow_buf(g_ma_cur_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_rhi       = mmap_grow_buf(g_ma_cur_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_rlt_slot  = mmap_grow_buf(g_ma_cur_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_cur_rlt_off   = mmap_grow_buf(g_ma_cur_rlt_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    var nc_db = old * MA_DB_K
+    g_ma_cur_db        = mmap_grow_buf(g_ma_cur_db as *u8, old * MA_DB_K, sizeof(i64), need * MA_DB_K, &nc_db) as *i64
+    g_ma_alt_rlo       = mmap_grow_buf(g_ma_alt_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_rhi       = mmap_grow_buf(g_ma_alt_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_rlt_slot  = mmap_grow_buf(g_ma_alt_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_rlt_off   = mmap_grow_buf(g_ma_alt_rlt_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt2_rlo      = mmap_grow_buf(g_ma_alt2_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt2_rhi      = mmap_grow_buf(g_ma_alt2_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt2_rlt_slot = mmap_grow_buf(g_ma_alt2_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt2_rlt_off  = mmap_grow_buf(g_ma_alt2_rlt_off as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_sst       = mmap_grow_buf(g_ma_alt_sst as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_snull     = mmap_grow_buf(g_ma_alt_snull as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_alt_snull2    = mmap_grow_buf(g_ma_alt_snull2 as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_fail_sst      = mmap_grow_buf(g_ma_fail_sst as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_rtok     = mmap_grow_buf(g_ma_slot_rtok as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_rpol     = mmap_grow_buf(g_ma_slot_rpol as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_rblk     = mmap_grow_buf(g_ma_slot_rblk as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_nst      = mmap_grow_buf(g_ma_slot_nst as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_tslots        = mmap_grow_buf(g_ma_tslots as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_islots        = mmap_grow_buf(g_ma_islots as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_s_cross_bb    = mmap_grow_buf(g_ma_s_cross_bb as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_s_def_blk     = mmap_grow_buf(g_ma_s_def_blk as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_is_rhs   = mmap_grow_buf(g_ma_slot_is_rhs as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_s_st_blk      = mmap_grow_buf(g_ma_s_st_blk as *u8, old, sizeof(i64), need, &g_ma_slot_cap) as *i64
+}
+
+fn ma_ensure_in_st_cap(need: i64) {
+    if need <= g_ma_in_st_cap { return }
+    let old = g_ma_in_st_cap
+    var nc = old
+    g_ma_in_st        = mmap_grow_buf(g_ma_in_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_init_must = mmap_grow_buf(g_ma_in_init_must as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_in_init_may  = mmap_grow_buf(g_ma_in_init_may as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_in_init_all  = mmap_grow_buf(g_ma_in_init_all as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_init_any  = mmap_grow_buf(g_ma_in_init_any as *u8, old, sizeof(i64), need, &g_ma_in_st_cap) as *i64
+}
+
+fn ma_ensure_in_sl_cap(need: i64) {
+    if need <= g_ma_in_sl_cap { return }
+    let old = g_ma_in_sl_cap
+    var nc = old
+    var nc4 = old * MA_MASK_WORDS
+    g_ma_in_said     = mmap_grow_buf(g_ma_in_said as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_smask    = mmap_grow_buf(g_ma_in_smask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
+    g_ma_in_sst      = mmap_grow_buf(g_ma_in_sst as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_sloc     = mmap_grow_buf(g_ma_in_sloc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_snull    = mmap_grow_buf(g_ma_in_snull as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_soff_st  = mmap_grow_buf(g_ma_in_soff_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_soff_val = mmap_grow_buf(g_ma_in_soff_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_sfn      = mmap_grow_buf(g_ma_in_sfn as *u8, old, sizeof(i64), need, &g_ma_in_sl_cap) as *i64
+}
+
+fn ma_ensure_in_rng_cap(need: i64) {
+    if need <= g_ma_in_rng_cap { return }
+    let old = g_ma_in_rng_cap
+    var nc = old
+    var nc_db = old * MA_DB_K
+    g_ma_in_rlo      = mmap_grow_buf(g_ma_in_rlo as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_rhi      = mmap_grow_buf(g_ma_in_rhi as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_rlt_slot = mmap_grow_buf(g_ma_in_rlt_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_db       = mmap_grow_buf(g_ma_in_db as *u8, old * MA_DB_K, sizeof(i64), need * MA_DB_K, &nc_db) as *i64
+    g_ma_in_rlt_off  = mmap_grow_buf(g_ma_in_rlt_off as *u8, old, sizeof(i64), need, &g_ma_in_rng_cap) as *i64
+}
+
+fn ma_ensure_in_hf_cap(need: i64) {
+    if need <= g_ma_in_hf_cap { return }
+    let old = g_ma_in_hf_cap
+    var nc = old
+    var nc4 = old * MA_MASK_WORDS
+    g_ma_in_hf_aid     = mmap_grow_buf(g_ma_in_hf_aid as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_hf_mask    = mmap_grow_buf(g_ma_in_hf_mask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
+    g_ma_in_hf_st      = mmap_grow_buf(g_ma_in_hf_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_hf_null    = mmap_grow_buf(g_ma_in_hf_null as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_hf_off_st  = mmap_grow_buf(g_ma_in_hf_off_st as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_in_hf_off_val = mmap_grow_buf(g_ma_in_hf_off_val as *u8, old, sizeof(i64), need, &g_ma_in_hf_cap) as *i64
+}
+

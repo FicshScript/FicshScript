@@ -1,0 +1,1545 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Conservative whole-program query: can this call instruction free/realloc/consume/reset/spawn?
+// For CallInd under CFI-enforced whole-program builds (g_emit_shared == 0, g_mem_mode >= 2),
+// partitions possible callees by CFI signature hash (0 matching addr_taken fns => conservative true).
+fn ma_call_may_free(inst: *IRInst) -> bool {
+    if g_mem_audit == 0 || g_ma_sum_valid_cnt <= 0 { return true }
+    let op = inst.op
+    if op == IROp.Call {
+        if g_ma_sum_may_free_any == null || inst.imm < 0 || inst.imm >= g_ma_sum_valid_cnt ||
+           inst.imm >= g_func_cnt || inst.imm >= g_ma_sum_cap || g_funcs[inst.imm].is_runtime_fn != 0 {
+            return true
+        }
+        return g_ma_sum_may_free_any[inst.imm] != 0
+    }
+    if op == IROp.CallInd {
+        if g_emit_shared != 0 || g_mem_mode < 2 || g_ma_sig_ovf != 0 || inst.imm == 0 { return true }
+        var si: i64 = 0
+        while si < g_ma_sig_cnt {
+            if g_ma_sig_hash[si] == inst.imm {
+                return g_ma_sig_mfa[si] != 0
+            }
+            si += 1
+        }
+        return true
+    }
+    return true
+}
+
+// Conservative whole-program query: can this call instruction allocate heap/region memory or spawn?
+fn ma_call_may_alloc(inst: *IRInst) -> bool {
+    if g_mem_audit == 0 || g_ma_sum_valid_cnt <= 0 { return true }
+    let op = inst.op
+    if op == IROp.Call {
+        if g_ma_sum_may_alloc_any == null || inst.imm < 0 || inst.imm >= g_ma_sum_valid_cnt ||
+           inst.imm >= g_func_cnt || inst.imm >= g_ma_sum_cap || g_funcs[inst.imm].is_runtime_fn != 0 {
+            return true
+        }
+        return g_ma_sum_may_alloc_any[inst.imm] != 0
+    }
+    if op == IROp.CallInd {
+        if g_emit_shared != 0 || g_mem_mode < 2 || g_ma_sig_ovf != 0 || inst.imm == 0 { return true }
+        var si: i64 = 0
+        while si < g_ma_sig_cnt {
+            if g_ma_sig_hash[si] == inst.imm {
+                return g_ma_sig_maa[si] != 0
+            }
+            si += 1
+        }
+        return true
+    }
+    return true
+}
+
+// Compute effective state of a pointer vreg (prefers handle state from slot if known; 256-bit AidSet)
+fn ma_vreg_eff_st(v: i64, aid_cnt: i64) -> i64 {
+    let vst = g_ma_vreg_st[v]
+    if vst != MA_NONE { return vst }
+    let nw = ma_mask_words(aid_cnt)
+    if ma_mask_nonzero(g_ma_vreg_mask, v, nw) {
+        var st: i64 = MA_NONE
+        var lim = aid_cnt
+        if lim > 255 { lim = 255 }
+        var a: i64 = 0
+        while a < lim {
+            if ma_mask_has_bit(g_ma_vreg_mask, v, a) {
+                st = st | g_ma_cur_st[a]
+            }
+            a += 1
+        }
+        return st
+    }
+    let aid = g_ma_vreg_aid[v]
+    if aid >= 0 && aid < aid_cnt { return g_ma_cur_st[aid] }
+    return MA_NONE
+}
+
+fn ma_vreg_ref_free_line(v: i64, aid_cnt: i64) -> i64 {
+    let aid = g_ma_vreg_aid[v]
+    if aid >= 0 && aid < aid_cnt && g_ma_aid_free_line[aid] > 0 {
+        return g_ma_aid_free_line[aid]
+    }
+    let nw = ma_mask_words(aid_cnt)
+    if ma_mask_nonzero(g_ma_vreg_mask, v, nw) {
+        var lim = aid_cnt
+        if lim > 255 { lim = 255 }
+        var a: i64 = 0
+        while a < lim {
+            if ma_mask_has_bit(g_ma_vreg_mask, v, a) && g_ma_aid_free_line[a] > 0 {
+                return g_ma_aid_free_line[a]
+            }
+            a += 1
+        }
+    }
+    return 0
+}
+
+fn ma_mark_aid_escaped(aid: i64, mask_arr: *u64, mask_idx: i64, aid_cnt: i64) {
+    if aid >= 0 && aid < aid_cnt {
+        g_ma_aid_escaped[aid] = 1
+        if g_ma_cur_phase == 1 && g_ma_aid_raw_uninit[aid] != 0 && g_ma_cur_init_all[aid] == 0 {
+            g_ma_aid_uninit_esc[aid] = 1
+        }
+    }
+    let nw = ma_mask_words(aid_cnt)
+    if mask_arr != null && ma_mask_nonzero(mask_arr, mask_idx, nw) {
+        var lim = aid_cnt
+        if lim > 255 { lim = 255 }
+        var ma: i64 = 0
+        while ma < lim {
+            if ma_mask_has_bit(mask_arr, mask_idx, ma) {
+                g_ma_aid_escaped[ma] = 1
+                if g_ma_cur_phase == 1 && g_ma_aid_raw_uninit[ma] != 0 && g_ma_cur_init_all[ma] == 0 {
+                    g_ma_aid_uninit_esc[ma] = 1
+                }
+            }
+            ma += 1
+        }
+    }
+}
+
+// --- Field-Sensitive Heap & Aggregate Field Graph Helpers ---
+fn ma_hf_find(hf_cnt: i64, kind: i64, id: i64, off: i64) -> i64 {
+    var hi: i64 = 0
+    while hi < hf_cnt {
+        if g_ma_hf_kind[hi] == kind && g_ma_hf_id[hi] == id && g_ma_hf_off[hi] == off {
+            return hi
+        }
+        hi += 1
+    }
+    return -1
+}
+
+fn ma_hf_find_or_add(hf_cnt_p: *i64, kind: i64, id: i64, off: i64, blk_cnt: i64) -> i64 {
+    let cur = hf_cnt_p[0]
+    let ex = ma_hf_find(cur, kind, id, off)
+    if ex >= 0 { return ex }
+    if cur >= MA_HF_STRIDE { return -1 }
+    if cur == 0 {
+        ma_ensure_in_hf_cap(blk_cnt * MA_HF_STRIDE)
+    }
+    let hi = cur
+    hf_cnt_p[0] = cur + 1
+    g_ma_hf_kind[hi] = kind
+    g_ma_hf_id[hi] = id
+    g_ma_hf_off[hi] = off
+    g_ma_cur_hf_aid[hi] = -1
+    ma_mask_zero(&g_ma_cur_hf_mask[0], hi)
+    g_ma_cur_hf_st[hi] = MA_NONE
+    g_ma_cur_hf_null[hi] = MA_NULL_NONE
+    g_ma_cur_hf_off_st[hi] = MA_OFF_ZERO
+    g_ma_cur_hf_off_val[hi] = 0
+    var b: i64 = 0
+    while b < blk_cnt {
+        let idx = b * MA_HF_STRIDE + hi
+        g_ma_in_hf_aid[idx] = -1
+        ma_mask_zero(g_ma_in_hf_mask, idx)
+        g_ma_in_hf_st[idx] = MA_NONE
+        g_ma_in_hf_null[idx] = MA_NULL_NONE
+        g_ma_in_hf_off_st[idx] = MA_OFF_ZERO
+        g_ma_in_hf_off_val[idx] = 0
+        b += 1
+    }
+    return hi
+}
+
+fn ma_resolve_obj_key(addr_v: i64, disp: i64, aid_cnt: i64, out_kind: *i64, out_id: *i64, out_off: *i64) -> bool {
+    if addr_v < 0 { return false }
+    let ost = g_ma_vreg_off_st[addr_v]
+    if ost == MA_OFF_MAYBE { return false }
+    let ov = g_ma_vreg_off_val[addr_v]
+    if ost == MA_OFF_NONZERO && ov == 0 { return false }
+    let eff_off = ov + disp
+    if g_ma_vreg_is_lea[addr_v] != 0 && g_ma_vreg_sslot[addr_v] >= 0 {
+        out_kind[0] = MA_HF_LOCAL
+        out_id[0] = g_ma_vreg_sslot[addr_v]
+        out_off[0] = eff_off
+        return true
+    }
+    let aid = g_ma_vreg_aid[addr_v]
+    let nw = ma_mask_words(aid_cnt)
+    if aid >= 0 && aid < aid_cnt && (!ma_mask_nonzero(g_ma_vreg_mask, addr_v, nw) || ma_mask_is_singleton(g_ma_vreg_mask, addr_v, aid, nw)) {
+        out_kind[0] = MA_HF_HEAP
+        out_id[0] = aid
+        out_off[0] = eff_off
+        return true
+    }
+    if (g_ma_vreg_loc[addr_v] & MA_LOC_PARAM_PTR) != 0 && g_ma_vreg_sslot[addr_v] >= 0 {
+        out_kind[0] = MA_HF_PARAM
+        out_id[0] = g_ma_vreg_sslot[addr_v]
+        out_off[0] = eff_off
+        return true
+    }
+    return false
+}
+
+// Transitively mark allocations stored inside object `(kind, id)` as escaped (and optionally MA_OTHER)
+fn ma_escape_obj_fields(hf_cnt: i64, kind: i64, id: i64, aid_cnt: i64, mark_other: bool, depth: i64) {
+    if hf_cnt <= 0 || depth >= 4 { return }
+    let nw = ma_mask_words(aid_cnt)
+    var hi: i64 = 0
+    while hi < hf_cnt {
+        if g_ma_hf_kind[hi] == kind && g_ma_hf_id[hi] == id {
+            let ca = g_ma_cur_hf_aid[hi]
+            let has_m = ma_mask_nonzero(&g_ma_cur_hf_mask[0], hi, nw)
+            if ca >= 0 || has_m {
+                ma_mark_aid_escaped(ca, &g_ma_cur_hf_mask[0], hi, aid_cnt)
+                if mark_other {
+                    if ca >= 0 && ca < aid_cnt {
+                        if g_ma_cur_st[ca] != MA_FREED { g_ma_cur_st[ca] = MA_OTHER }
+                        g_ma_cur_init_any[ca] = 1
+                        g_ma_cur_init_may[ca] = ~0u64
+                        ma_escape_obj_fields(hf_cnt, MA_HF_HEAP, ca, aid_cnt, true, depth + 1)
+                    }
+                    if has_m {
+                        var lim = aid_cnt
+                        if lim > 255 { lim = 255 }
+                        var ma: i64 = 0
+                        while ma < lim {
+                            if ma_mask_has_bit(&g_ma_cur_hf_mask[0], hi, ma) {
+                                if g_ma_cur_st[ma] != MA_FREED { g_ma_cur_st[ma] = MA_OTHER }
+                                g_ma_cur_init_any[ma] = 1
+                                g_ma_cur_init_may[ma] = ~0u64
+                                ma_escape_obj_fields(hf_cnt, MA_HF_HEAP, ma, aid_cnt, true, depth + 1)
+                            }
+                            ma += 1
+                        }
+                    }
+                }
+            }
+        }
+        hi += 1
+    }
+}
+
+fn ma_init_chunk_shift(sz: i64) -> i64 {
+    if sz <= 64    { return 0 }
+    if sz <= 128   { return 1 }
+    if sz <= 256   { return 2 }
+    if sz <= 512   { return 3 }
+    if sz <= 1024  { return 4 }
+    if sz <= 2048  { return 5 }
+    if sz <= 4096  { return 6 }
+    if sz <= 8192  { return 7 }
+    if sz <= 16384 { return 8 }
+    if sz <= 32768 { return 9 }
+    if sz <= 65536 { return 10 }
+    return 0
+}
+
+fn ma_init_bits_for(asz: i64, off: i64, w: i64) -> u64 {
+    if off < 0 || w <= 0 || asz > 65536 { return 0 }
+    let sh = ma_init_chunk_shift(asz)
+    if sh == 0 {
+        if off + w <= 64 { return ma_byte_mask(off, w) }
+        return 0
+    }
+    let unit = 1 << sh
+    if (off & (unit - 1)) != 0 || w < unit || (w & (unit - 1)) != 0 { return 0 }
+    let coff = off >> sh
+    let cw   = w >> sh
+    if coff + cw <= 64 { return ma_byte_mask(coff, cw) }
+    return 0
+}
+
+fn ma_init_may_bits_for(asz: i64, off: i64, w: i64) -> u64 {
+    if off < 0 || w <= 0 || asz <= 0 || asz > 65536 { return 0 }
+    let sh = ma_init_chunk_shift(asz)
+    let c0 = off >> sh
+    let c1 = (off + w - 1) >> sh
+    if c0 >= 64 { return 0 }
+    var ce = c1
+    if ce > 63 { ce = 63 }
+    return ma_byte_mask(c0, ce - c0 + 1)
+}
+
+// Iterative Reverse Post-Order (RPO) over CFG starting from block 0
+fn ma_compute_rpo(blk_cnt: i64) -> i64 {
+    ma_ensure_blk_cap(blk_cnt * 2 + 4)
+    var b: i64 = 0
+    while b < blk_cnt {
+        g_ma_dfs_vis[b] = 0
+        g_ma_rpo_pos[b] = blk_cnt
+        b += 1
+    }
+    var sp: i64 = 0
+    var post_cnt: i64 = 0
+    // Stack encodes (blk << 1) | state (0 = enter, 1 = post-exit)
+    g_ma_dfs_stk[0] = 0
+    sp = 1
+    g_ma_dfs_vis[0] = 1
+    while sp > 0 {
+        sp -= 1
+        let item = g_ma_dfs_stk[sp]
+        let u = item >> 1
+        let st = item & 1
+        if st == 1 {
+            g_ma_rpo[post_cnt] = u
+            post_cnt += 1
+            continue
+        }
+        // Push post-exit then unvisited children (succ1 then succ0 so succ0 visited first)
+        g_ma_dfs_stk[sp] = (u << 1) | 1
+        sp += 1
+        let s1 = g_ma_succ1[u]
+        if s1 >= 0 && s1 < blk_cnt && g_ma_dfs_vis[s1] == 0 {
+            g_ma_dfs_vis[s1] = 1
+            g_ma_dfs_stk[sp] = s1 << 1
+            sp += 1
+        }
+        let s0 = g_ma_succ0[u]
+        if s0 >= 0 && s0 < blk_cnt && g_ma_dfs_vis[s0] == 0 {
+            g_ma_dfs_vis[s0] = 1
+            g_ma_dfs_stk[sp] = s0 << 1
+            sp += 1
+        }
+    }
+    // Reverse postorder in place -> RPO
+    var lo: i64 = 0
+    var hi: i64 = post_cnt - 1
+    while lo < hi {
+        let tmp = g_ma_rpo[lo]
+        g_ma_rpo[lo] = g_ma_rpo[hi]
+        g_ma_rpo[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+    var k: i64 = 0
+    while k < post_cnt {
+        g_ma_rpo_pos[g_ma_rpo[k]] = k
+        k += 1
+    }
+    return post_cnt
+}
+
+// --- W3.1 Lean Sparse Pentagon (I x DB_4, depth-2 closure) & Mul-Inversion Helpers ---
+
+fn ma_type_has_array(tid: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return false }
+    let k = g_types[tid].kind
+    if k == TypeKind.Array { return true }
+    if k == TypeKind.Struct {
+        let sidx = g_types[tid].count
+        if sidx >= 0 && sidx < g_struct_cnt {
+            let fs = g_structs[sidx].field_start
+            let fc = g_structs[sidx].field_count
+            var fi0: i64 = 0
+            while fi0 < fc {
+                let ft = g_fields[fs + fi0].type_id
+                if ft >= 0 && ft < g_type_cnt {
+                    if g_types[ft].kind == TypeKind.Array { return true }
+                    if g_types[ft].kind == TypeKind.Struct {
+                        let sidx2 = g_types[ft].count
+                        if sidx2 >= 0 && sidx2 < g_struct_cnt {
+                            let fs2 = g_structs[sidx2].field_start
+                            let fc2 = g_structs[sidx2].field_count
+                            var fi1: i64 = 0
+                            while fi1 < fc2 {
+                                let ft2 = g_fields[fs2 + fi1].type_id
+                                if ft2 >= 0 && ft2 < g_type_cnt && g_types[ft2].kind == TypeKind.Array { return true }
+                                fi1 += 1
+                            }
+                        }
+                    }
+                }
+                fi0 += 1
+            }
+        }
+    }
+    return false
+}
+
+fn ma_type_can_hold_ptr(tid: i64, depth: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return true }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.FnPtr || k == TypeKind.Union { return true }
+    if k == TypeKind.Array {
+        if depth >= 3 { return true }
+        return ma_type_can_hold_ptr(g_types[tid].inner, depth + 1)
+    }
+    if k == TypeKind.Struct {
+        if depth >= 3 { return true }
+        let sidx = g_types[tid].count
+        if sidx < 0 || sidx >= g_struct_cnt { return true }
+        let fs = g_structs[sidx].field_start
+        let fc = g_structs[sidx].field_count
+        var fi0: i64 = 0
+        while fi0 < fc {
+            if ma_type_can_hold_ptr(g_fields[fs + fi0].type_id, depth + 1) { return true }
+            fi0 += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn ma_db_clear_slot(db: *i64, s: i64) {
+    db[s * MA_DB_K] = -1
+}
+
+fn ma_db_inval_dep(sl: i64, is_cnt: i64) {
+    if sl >= 0 && g_ma_slot_is_rhs[sl] == 0 { return }
+    var ii2: i64 = 0
+    while ii2 < is_cnt {
+        let os = g_ma_islots[ii2]
+        if os != sl {
+            if g_ma_cur_rlt_slot[os] == sl {
+                g_ma_cur_rlt_slot[os] = -1
+                g_ma_cur_rlt_off[os]  = 0
+            }
+            if g_ma_has_db_any != 0 {
+                let odb = os * MA_DB_K
+                if g_ma_cur_db[odb] >= 0 {
+                    var out_j: i64 = 0
+                    var dj: i64 = 0
+                    while dj < MA_DB_K {
+                        let e = g_ma_cur_db[odb + dj]
+                        if e < 0 { break }
+                        if (e >> 24) != sl {
+                            if out_j != dj { g_ma_cur_db[odb + out_j] = e }
+                            out_j += 1
+                        }
+                        dj += 1
+                    }
+                    if out_j < MA_DB_K { g_ma_cur_db[odb + out_j] = -1 }
+                }
+            }
+        }
+        ii2 += 1
+    }
+}
+
+fn ma_db_add(db: *i64, rlt_s: *i64, rlt_o: *i64, s: i64, y: i64, off: i64) {
+    if s < 0 || y < 0 || s == y || off < -1000000 || off > 1000000 { return }
+    if g_ma_has_db_any == 0 {
+        g_ma_has_db_any = 1
+        var zi: i64 = 0
+        while zi < g_ma_db_blk_is { g_ma_in_db[zi * MA_DB_K] = -1; zi += 1 }
+    }
+    g_ma_slot_is_rhs[y] = 1
+    let base = s * MA_DB_K
+    let packed = (y << 24) | (off + MA_DB_BIAS)
+    var j: i64 = 0
+    while j < MA_DB_K {
+        let e = db[base + j]
+        if e < 0 {
+            db[base + j] = packed
+            if j + 1 < MA_DB_K { db[base + j + 1] = -1 }
+            if rlt_s != null && (rlt_s[s] < 0 || j == 0) {
+                rlt_s[s] = y
+                rlt_o[s] = off
+            }
+            return
+        }
+        if (e >> 24) == y {
+            let old_off = (e & MA_DB_OFF_MASK) - MA_DB_BIAS
+            if off < old_off { db[base + j] = packed }
+            if rlt_s != null && rlt_s[s] == y && off < rlt_o[s] { rlt_o[s] = off }
+            return
+        }
+        j += 1
+    }
+    db[base + MA_DB_K - 1] = packed
+}
+
+// Query s < target_y + out_off[0] using depth-1 and depth-2 transitive DB_4 closure
+fn ma_db_query_lt(db: *i64, s: i64, scnt: i64, target_y: i64, out_off: *i64) -> bool {
+    if s < 0 || s >= scnt || target_y < 0 || target_y >= scnt || s == target_y { return false }
+    let base = s * MA_DB_K
+    if db[base] < 0 { return false }
+    var found: bool = false
+    var best_o: i64 = 1000000000
+    var j: i64 = 0
+    while j < MA_DB_K {
+        let e1 = db[base + j]
+        if e1 < 0 { break }
+        let z = e1 >> 24
+        let o1 = (e1 & MA_DB_OFF_MASK) - MA_DB_BIAS
+        if z == target_y {
+            if !found || o1 < best_o { best_o = o1; found = true }
+        } else if z >= 0 && z < scnt && z != s {
+            let zbase = z * MA_DB_K
+            var k: i64 = 0
+            while k < MA_DB_K {
+                let e2 = db[zbase + k]
+                if e2 < 0 { break }
+                if (e2 >> 24) == target_y {
+                    let o2 = (e2 & MA_DB_OFF_MASK) - MA_DB_BIAS
+                    let ot = o1 + o2 - 1
+                    if !found || ot < best_o { best_o = ot; found = true }
+                    break
+                }
+                k += 1
+            }
+        }
+        j += 1
+    }
+    if found { out_off[0] = best_o }
+    return found
+}
+
+fn ma_isqrt(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    var lo: i64 = 0
+    var hi: i64 = MA_SQ_MAX
+    if n < hi { hi = n }
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1) >> 1)
+        if mid * mid <= n { lo = mid }
+        else              { hi = mid - 1 }
+    }
+    return lo
+}
+
+// 5-condition inductive square-guard proof for `sx * sx <= U` / `sx * sx < U` at loop header `hdr_b`.
+// Proves 0 <= sx <= MA_SQ_MAX across all loop iterations so `sx * sx` NEVER overflows signed i64.
+fn ma_check_inductive_sq_guard(start: i64, blk_cnt: i64, hdr_b: i64, sx: i64, eff_u_hi: i64,
+                               scnt: i64, sstart: i64) -> bool {
+    if sx < 0 || sx >= scnt || hdr_b < 0 || hdr_b >= blk_cnt { return false }
+    if eff_u_hi < 0 || eff_u_hi >= 9223372030926249001 { return false }
+    let sl = &g_all_slots[sstart + sx]
+    if sl.addr_taken != 0 || sl.is_param != 0 { return false }
+    let hdr_rpo = g_ma_rpo_pos[hdr_b]
+    if hdr_rpo < 0 { return false }
+
+    // Find loop back-edge span [hdr_rpo .. max_lrpo]
+    var max_lrpo: i64 = -1
+    var lb: i64 = 0
+    while lb < blk_cnt {
+        if g_ma_rpo_pos[lb] >= hdr_rpo && (g_ma_succ0[lb] == hdr_b || g_ma_succ1[lb] == hdr_b) {
+            if g_ma_rpo_pos[lb] > max_lrpo { max_lrpo = g_ma_rpo_pos[lb] }
+        }
+        lb += 1
+    }
+    if max_lrpo < hdr_rpo { return false }
+
+    // Verify (C1) all pre-loop stores write 0 <= x0 <= MA_SQ_MAX, and (C2/C3) unique guard-dominated sx' = sx + k
+    var init_cnt: i64 = 0
+    var inc_cnt: i64 = 0
+    var step_k: i64 = 0
+    var bb: i64 = 0
+    while bb < blk_cnt {
+        let brpo = g_ma_rpo_pos[bb]
+        if brpo < 0 { bb += 1; continue }
+        let bs = g_ma_blk_start[bb]
+        let be = g_ma_blk_end[bb]
+        var k = bs
+        while k < be {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.SlotStore && inst.imm == sx {
+                if brpo < hdr_rpo {
+                    // C1: pre-loop entry store must be ConstI in [0, MA_SQ_MAX]
+                    var ok_init: bool = false
+                    var p = k - 1
+                    while p >= bs {
+                        let pi = &g_ir[start + p]
+                        if inst_has_vreg_dst(pi.op) && pi.dst == inst.a {
+                            if pi.op == IROp.ConstI && pi.imm >= 0 && pi.imm <= MA_SQ_MAX { ok_init = true }
+                            break
+                        }
+                        p -= 1
+                    }
+                    if !ok_init { return false }
+                    init_cnt += 1
+                } else if brpo <= max_lrpo {
+                    // C2 & C3: unique guard-dominated (brpo > hdr_rpo) increment sx' = sx + k (1 <= k <= MA_SQ_MAX)
+                    if bb == hdr_b { return false }
+                    inc_cnt += 1
+                    if inc_cnt > 1 { return false }
+                    var ok_inc: bool = false
+                    var kv: i64 = 0
+                    var p = k - 1
+                    while p >= bs {
+                        let pi = &g_ir[start + p]
+                        if inst_has_vreg_dst(pi.op) && pi.dst == inst.a {
+                            if pi.op == IROp.Add && pi.a >= 0 && pi.b >= 0 {
+                                var got_sx: bool = false
+                                var got_k: bool = false
+                                var q = p - 1
+                                while q >= bs {
+                                    let qi = &g_ir[start + q]
+                                    if qi.op == IROp.SlotLoad && qi.imm == sx && (qi.dst == pi.a || qi.dst == pi.b) {
+                                        got_sx = true
+                                    } else if qi.op == IROp.ConstI && (qi.dst == pi.a || qi.dst == pi.b) &&
+                                              qi.imm >= 1 && qi.imm <= MA_SQ_MAX {
+                                        got_k = true
+                                        kv = qi.imm
+                                    }
+                                    q -= 1
+                                }
+                                if got_sx && got_k { ok_inc = true; step_k = kv }
+                            }
+                            break
+                        }
+                        p -= 1
+                    }
+                    if !ok_inc { return false }
+                }
+            }
+            k += 1
+        }
+        bb += 1
+    }
+    if init_cnt == 0 || inc_cnt != 1 { return false }
+    // C5: (MA_SQ_MAX - step_k)^2 > eff_u_hi guarantees (sx + step_k) <= MA_SQ_MAX whenever sx^2 <= eff_u_hi
+    let rem = MA_SQ_MAX - step_k
+    if rem <= 0 { return false }
+    return rem * rem > eff_u_hi
+}
+
+// Refine integer slot intervals, DB_4 edges & overflow-proven Mul inversion along `av <op> bv`
+fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
+                        rlo: *i64, rhi: *i64, rlt_s: *i64, rlt_o: *i64,
+                        db: *i64, scnt: i64,
+                        start: i64, blk_cnt: i64, cur_b: i64, sstart: i64, aid_cnt: i64) {
+    if cmp_op == 0 || av < 0 || bv < 0 { return }
+    var sa: i64 = -1
+    var a_add: i64 = 0
+    if g_ma_vreg_is_lea[av] == 0 { sa = g_ma_vreg_sslot[av] }
+    if sa < 0 && g_ma_vreg_req_s[av] >= 0 && g_ma_vreg_req_sc[av] == 1 {
+        sa = g_ma_vreg_req_s[av]
+        a_add = g_ma_vreg_req_a[av]
+    }
+    var sb: i64 = -1
+    var b_add: i64 = 0
+    if g_ma_vreg_is_lea[bv] == 0 { sb = g_ma_vreg_sslot[bv] }
+    if sb < 0 && g_ma_vreg_req_s[bv] >= 0 && g_ma_vreg_req_sc[bv] == 1 {
+        sb = g_ma_vreg_req_s[bv]
+        b_add = g_ma_vreg_req_a[bv]
+    }
+    let a_lo = g_ma_vreg_rlo[av]
+    let a_hi = g_ma_vreg_rhi[av]
+    let b_lo = g_ma_vreg_rlo[bv]
+    let b_hi = g_ma_vreg_rhi[bv]
+
+    if cmp_op == IROp.SLt {
+        if sa >= 0 && sa < scnt {
+            if b_hi < MA_INF_HI {
+                let nh = ma_clamp_rng(b_hi - 1 - a_add)
+                if nh < rhi[sa] { rhi[sa] = nh }
+            }
+            if sb >= 0 && sb < scnt && sb != sa {
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add)
+            }
+        }
+        if sb >= 0 && sb < scnt {
+            if a_lo > MA_INF_LO {
+                let nl = ma_clamp_rng(a_lo + 1 - b_add)
+                if nl > rlo[sb] { rlo[sb] = nl }
+            }
+        }
+    } else if cmp_op == IROp.SLe {
+        if sa >= 0 && sa < scnt {
+            if b_hi < MA_INF_HI {
+                let nh = ma_clamp_rng(b_hi - a_add)
+                if nh < rhi[sa] { rhi[sa] = nh }
+            }
+            if sb >= 0 && sb < scnt && sb != sa {
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add + 1)
+            }
+        }
+        if sb >= 0 && sb < scnt {
+            if a_lo > MA_INF_LO {
+                let nl = ma_clamp_rng(a_lo - b_add)
+                if nl > rlo[sb] { rlo[sb] = nl }
+            }
+        }
+    } else if cmp_op == IROp.SGt {
+        if sa >= 0 && sa < scnt {
+            if b_lo > MA_INF_LO {
+                let nl = ma_clamp_rng(b_lo + 1 - a_add)
+                if nl > rlo[sa] { rlo[sa] = nl }
+            }
+        }
+        if sb >= 0 && sb < scnt {
+            if a_hi < MA_INF_HI {
+                let nh = ma_clamp_rng(a_hi - 1 - b_add)
+                if nh < rhi[sb] { rhi[sb] = nh }
+            }
+            if sa >= 0 && sa < scnt && sa != sb {
+                ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add)
+            }
+        }
+    } else if cmp_op == IROp.SGe {
+        if sa >= 0 && sa < scnt {
+            if b_lo > MA_INF_LO {
+                let nl = ma_clamp_rng(b_lo - a_add)
+                if nl > rlo[sa] { rlo[sa] = nl }
+            }
+        }
+        if sb >= 0 && sb < scnt {
+            if a_hi < MA_INF_HI {
+                let nh = ma_clamp_rng(a_hi - b_add)
+                if nh < rhi[sb] { rhi[sb] = nh }
+            }
+            if sa >= 0 && sa < scnt && sa != sb {
+                ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add + 1)
+            }
+        }
+    } else if cmp_op == IROp.ULt {
+        if sa >= 0 && sa < scnt && a_add == 0 {
+            if b_hi >= 0 && b_hi < MA_INF_HI {
+                if rlo[sa] < 0 { rlo[sa] = 0 }
+                if b_hi - 1 < rhi[sa] { rhi[sa] = b_hi - 1 }
+            }
+            if sb >= 0 && sb < scnt && sb != sa && b_add == 0 && b_lo >= 0 {
+                if rlo[sa] < 0 { rlo[sa] = 0 }
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, 0)
+            }
+        }
+    } else if cmp_op == IROp.ULe {
+        if sa >= 0 && sa < scnt && a_add == 0 {
+            if b_hi >= 0 && b_hi < MA_INF_HI {
+                if rlo[sa] < 0 { rlo[sa] = 0 }
+                if b_hi < rhi[sa] { rhi[sa] = b_hi }
+            }
+            if sb >= 0 && sb < scnt && sb != sa && b_add == 0 && b_lo >= 0 {
+                if rlo[sa] < 0 { rlo[sa] = 0 }
+                ma_db_add(db, rlt_s, rlt_o, sa, sb, 1)
+            }
+        }
+    } else if cmp_op == IROp.Eq {
+        if sa >= 0 && sa < scnt && g_ma_vreg_ckn[bv] != 0 {
+            let cv = ma_clamp_rng(g_ma_vreg_cval[bv] - a_add)
+            rlo[sa] = cv; rhi[sa] = cv
+        }
+        if sb >= 0 && sb < scnt && g_ma_vreg_ckn[av] != 0 {
+            let cv = ma_clamp_rng(g_ma_vreg_cval[av] - b_add)
+            rlo[sb] = cv; rhi[sb] = cv
+        }
+        if sa >= 0 && sa < scnt && sb >= 0 && sb < scnt && sa != sb {
+            ma_db_add(db, rlt_s, rlt_o, sa, sb, b_add - a_add + 1)
+            ma_db_add(db, rlt_s, rlt_o, sb, sa, a_add - b_add + 1)
+        }
+    }
+
+    // General overflow-proven non-negative multiplication inversion (x * y <= U or x * y < U)
+    var mul_v: i64 = -1
+    var u_v: i64 = -1
+    var u_sl: i64 = -1
+    var u_add: i64 = 0
+    var strict_lt: bool = false
+    if (cmp_op == IROp.SLt || cmp_op == IROp.SLe || cmp_op == IROp.ULt || cmp_op == IROp.ULe) &&
+       g_ma_vreg_bin_op[av] == IROp.Mul {
+        mul_v = av; u_v = bv; u_sl = sb; u_add = b_add
+        strict_lt = (cmp_op == IROp.SLt || cmp_op == IROp.ULt)
+    } else if (cmp_op == IROp.SGt || cmp_op == IROp.SGe || cmp_op == IROp.UGt || cmp_op == IROp.UGe) &&
+              g_ma_vreg_bin_op[bv] == IROp.Mul {
+        mul_v = bv; u_v = av; u_sl = sa; u_add = a_add
+        strict_lt = (cmp_op == IROp.SGt || cmp_op == IROp.UGt)
+    }
+    if mul_v >= 0 && u_v >= 0 && u_add == 0 {
+        let mx = g_ma_vreg_bin_a[mul_v]
+        let my = g_ma_vreg_bin_b[mul_v]
+        if mx >= 0 && my >= 0 {
+            let xlo = g_ma_vreg_rlo[mx]; let xhi = g_ma_vreg_rhi[mx]
+            let ylo = g_ma_vreg_rlo[my]; let yhi = g_ma_vreg_rhi[my]
+            let ulo = g_ma_vreg_rlo[u_v]; let uhi = g_ma_vreg_rhi[u_v]
+            var sx: i64 = -1; var sy: i64 = -1
+            if g_ma_vreg_is_lea[mx] == 0 { sx = g_ma_vreg_sslot[mx] }
+            if g_ma_vreg_is_lea[my] == 0 { sy = g_ma_vreg_sslot[my] }
+            var eff_uhi = uhi
+            var u_bounded: bool = (uhi < MA_FIN_HI)
+            if !u_bounded && u_sl >= 0 && u_sl < scnt {
+                let utid = g_all_slots[sstart + u_sl].type_id
+                if utid >= 0 && g_types[utid].kind == TypeKind.Slice {
+                    eff_uhi = MA_MAX_ALLOC_BYTES; u_bounded = true
+                } else {
+                    var ai_u: i64 = 0
+                    while ai_u < aid_cnt {
+                        if g_ma_aid_sz_slot[ai_u] == u_sl { eff_uhi = MA_MAX_ALLOC_BYTES; u_bounded = true; break }
+                        ai_u += 1
+                    }
+                }
+            }
+            let direct_ok = (xlo >= 0 && ylo >= 0 && xhi <= MA_SQ_MAX && yhi <= MA_SQ_MAX)
+            var sq_ok: bool = false
+            if !direct_ok && sx >= 0 && sx == sy && xlo >= 0 && ulo >= 0 && u_bounded {
+                sq_ok = ma_check_inductive_sq_guard(start, blk_cnt, cur_b, sx, eff_uhi, scnt, sstart)
+            }
+            if direct_ok || sq_ok {
+                var u_lim = eff_uhi
+                if strict_lt && u_lim > 0 { u_lim -= 1 }
+                if sx >= 0 && sx < scnt && ylo >= 1 {
+                    if u_bounded && u_lim >= 0 {
+                        var nh = u_lim / ylo
+                        if sx == sy { nh = ma_isqrt(u_lim) }
+                        if nh < rhi[sx] { rhi[sx] = nh }
+                    }
+                    if u_sl >= 0 && u_sl < scnt && u_sl != sx && ulo >= 0 {
+                        if strict_lt || (ylo >= 2 && ulo >= 1) {
+                            ma_db_add(db, rlt_s, rlt_o, sx, u_sl, 0)
+                        } else {
+                            ma_db_add(db, rlt_s, rlt_o, sx, u_sl, 1)
+                        }
+                    }
+                }
+                if sy >= 0 && sy < scnt && sy != sx && xlo >= 1 {
+                    if u_bounded && u_lim >= 0 {
+                        let nh = u_lim / xlo
+                        if nh < rhi[sy] { rhi[sy] = nh }
+                    }
+                    if u_sl >= 0 && u_sl < scnt && u_sl != sy && ulo >= 0 {
+                        if strict_lt || (xlo >= 2 && ulo >= 1) {
+                            ma_db_add(db, rlt_s, rlt_o, sy, u_sl, 0)
+                        } else {
+                            ma_db_add(db, rlt_s, rlt_o, sy, u_sl, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Propagate state from block `src_blk` into successor block `dst_blk`; returns 1 if changed
+fn audit_merge_edge(src_blk: i64, dst_blk: i64, aid_cnt: i64, ts_cnt: i64, is_cnt: i64, hf_cnt: i64,
+                    cur_st: *i64, cur_said: *i64, cur_smask: *u64,
+                    cur_sst: *i64, cur_sloc: *i64, cur_snull: *i64,
+                    cur_rlo: *i64, cur_rhi: *i64, cur_rlt_s: *i64, cur_rlt_o: *i64,
+                    cur_hf_st: *i64) -> i64 {
+    if dst_blk < 0 { return 0 }
+    let nw = ma_mask_words(aid_cnt)
+    if g_ma_reached[dst_blk] == 0 {
+        g_ma_reached[dst_blk] = 1
+        let st_base = dst_blk * aid_cnt
+        var a: i64 = 0
+        while a < aid_cnt {
+            let idx = st_base + a
+            g_ma_in_st[idx]        = cur_st[a]
+            g_ma_in_init_must[idx] = g_ma_cur_init_must[a]
+            g_ma_in_init_may[idx]  = g_ma_cur_init_may[a]
+            g_ma_in_init_all[idx]  = g_ma_cur_init_all[a]
+            g_ma_in_init_any[idx]  = g_ma_cur_init_any[a]
+            a += 1
+        }
+        let sl_base = dst_blk * ts_cnt
+        var ti: i64 = 0
+        while ti < ts_cnt {
+            let s = g_ma_tslots[ti]
+            let idx = sl_base + ti
+            g_ma_in_said[idx]     = cur_said[s]
+            if nw > 0 {
+                ma_mask_copy(g_ma_in_smask, idx, cur_smask, s, nw)
+                g_ma_in_sst[idx]  = cur_sst[s]
+            }
+            g_ma_in_sloc[idx]     = cur_sloc[s]
+            g_ma_in_snull[idx]    = cur_snull[s]
+            g_ma_in_soff_st[idx]  = g_ma_cur_soff_st[s]
+            g_ma_in_soff_val[idx] = g_ma_cur_soff_val[s]
+            if g_ma_cur_has_leafn != 0 { g_ma_in_sfn[idx] = g_ma_cur_sfn[s] }
+            ti += 1
+        }
+        let r_base = dst_blk * is_cnt
+        var ii: i64 = 0
+        while ii < is_cnt {
+            let s = g_ma_islots[ii]
+            let idx = r_base + ii
+            g_ma_in_rlo[idx]      = cur_rlo[s]
+            g_ma_in_rhi[idx]      = cur_rhi[s]
+            let rls0 = cur_rlt_s[s]
+            g_ma_in_rlt_slot[idx] = rls0
+            if rls0 >= 0 { g_ma_in_rlt_off[idx] = cur_rlt_o[s] } else { g_ma_in_rlt_off[idx] = 0 }
+            if g_ma_has_db_any != 0 {
+                let idb = idx * MA_DB_K
+                let cdb = s * MA_DB_K
+                let de0 = g_ma_cur_db[cdb]
+                g_ma_in_db[idb] = de0
+                if de0 >= 0 {
+                    let de1 = g_ma_cur_db[cdb + 1]
+                    g_ma_in_db[idb + 1] = de1
+                    if de1 >= 0 {
+                        let de2 = g_ma_cur_db[cdb + 2]
+                        g_ma_in_db[idb + 2] = de2
+                        if de2 >= 0 { g_ma_in_db[idb + 3] = g_ma_cur_db[cdb + 3] }
+                    }
+                }
+            }
+            ii += 1
+        }
+        if hf_cnt > 0 {
+            let hf_base = dst_blk * MA_HF_STRIDE
+            var hi: i64 = 0
+            while hi < hf_cnt {
+                let idx = hf_base + hi
+                g_ma_in_hf_aid[idx]     = g_ma_cur_hf_aid[hi]
+                if nw > 0 { ma_mask_copy(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw) }
+                g_ma_in_hf_st[idx]      = cur_hf_st[hi]
+                g_ma_in_hf_null[idx]    = g_ma_cur_hf_null[hi]
+                g_ma_in_hf_off_st[idx]  = g_ma_cur_hf_off_st[hi]
+                g_ma_in_hf_off_val[idx] = g_ma_cur_hf_off_val[hi]
+                hi += 1
+            }
+        }
+        g_ma_dirty[dst_blk] = 1
+        return 1
+    }
+    var changed: i64 = 0
+    let is_widen = (g_ma_rpo_pos[dst_blk] <= g_ma_rpo_pos[src_blk] || g_ma_blk_visits[dst_blk] >= 3)
+
+    let st_base = dst_blk * aid_cnt
+    var a: i64 = 0
+    while a < aid_cnt {
+        let idx = st_base + a
+        let old_s = g_ma_in_st[idx]
+        let new_s = old_s | cur_st[a]
+        if new_s != old_s {
+            g_ma_in_st[idx] = new_s
+            changed = 1
+        }
+        // Merge init lattice: must/all intersect (&), may/any union (|)
+        let old_im = g_ma_in_init_must[idx]
+        let new_im = old_im & g_ma_cur_init_must[a]
+        if new_im != old_im { g_ma_in_init_must[idx] = new_im; changed = 1 }
+
+        let old_iy = g_ma_in_init_may[idx]
+        let new_iy = old_iy | g_ma_cur_init_may[a]
+        if new_iy != old_iy { g_ma_in_init_may[idx] = new_iy; changed = 1 }
+
+        let old_ia = g_ma_in_init_all[idx]
+        let new_ia = old_ia & g_ma_cur_init_all[a]
+        if new_ia != old_ia { g_ma_in_init_all[idx] = new_ia; changed = 1 }
+
+        let old_in = g_ma_in_init_any[idx]
+        let new_in = old_in | g_ma_cur_init_any[a]
+        if new_in != old_in { g_ma_in_init_any[idx] = new_in; changed = 1 }
+        a += 1
+    }
+
+    let sl_base = dst_blk * ts_cnt
+    var ti: i64 = 0
+    while ti < ts_cnt {
+        let s = g_ma_tslots[ti]
+        let idx = sl_base + ti
+        let old_a = g_ma_in_said[idx]
+        var new_a = cur_said[s]
+        if old_a == new_a { new_a = old_a }
+        else if old_a == -1 { new_a = cur_said[s] }
+        else if new_a == -1 { new_a = old_a }
+        else if old_a <= -2 || new_a <= -2 { new_a = -1 }
+        else { new_a = old_a }
+        if new_a != old_a {
+            g_ma_in_said[idx] = new_a
+            changed = 1
+        }
+        if nw > 0 {
+            if ma_mask_or_into(g_ma_in_smask, idx, cur_smask, s, nw) != 0 { changed = 1 }
+            let old_ss = g_ma_in_sst[idx]
+            let new_ss = old_ss | cur_sst[s]
+            if new_ss != old_ss {
+                g_ma_in_sst[idx] = new_ss
+                changed = 1
+            }
+        }
+        let old_l = g_ma_in_sloc[idx]
+        let new_l = old_l | cur_sloc[s]
+        if new_l != old_l {
+            g_ma_in_sloc[idx] = new_l
+            changed = 1
+        }
+        let old_n = g_ma_in_snull[idx]
+        let new_n = old_n | cur_snull[s]
+        if new_n != old_n {
+            g_ma_in_snull[idx] = new_n
+            changed = 1
+        }
+        // Merge pointer offset state
+        let old_os = g_ma_in_soff_st[idx]
+        let old_ov = g_ma_in_soff_val[idx]
+        var new_os = g_ma_cur_soff_st[s]
+        var new_ov = g_ma_cur_soff_val[s]
+        if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE {
+            new_os = MA_OFF_MAYBE
+            if is_widen { new_ov = 0 }
+            else if old_ov > new_ov { new_ov = old_ov }
+        } else if old_os != new_os {
+            new_os = MA_OFF_MAYBE
+            if !is_widen && old_ov >= 0 && new_ov >= 0 {
+                if old_ov > new_ov { new_ov = old_ov }
+            } else {
+                new_ov = 0
+            }
+        } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
+            new_os = MA_OFF_NONZERO; new_ov = 0
+        }
+        if new_os != old_os || new_ov != old_ov {
+            g_ma_in_soff_st[idx] = new_os
+            g_ma_in_soff_val[idx] = new_ov
+            changed = 1
+        }
+        // Merge function-pointer target (only when function contains LeaFn)
+        if g_ma_cur_has_leafn != 0 {
+            let old_fn = g_ma_in_sfn[idx]
+            var new_fn = g_ma_cur_sfn[s]
+            if old_fn == new_fn { new_fn = old_fn }
+            else if old_fn == -1 { new_fn = new_fn }
+            else if new_fn == -1 { new_fn = old_fn }
+            else { new_fn = -2 }
+            if new_fn != old_fn {
+                g_ma_in_sfn[idx] = new_fn
+                changed = 1
+            }
+        }
+        ti += 1
+    }
+
+    // Merge numeric intervals + symbolic upper-bound constraints (with back-edge widening)
+    let r_base = dst_blk * is_cnt
+    var ii: i64 = 0
+    while ii < is_cnt {
+        let idx = r_base + ii
+        let old_lo = g_ma_in_rlo[idx]
+        let old_hi = g_ma_in_rhi[idx]
+        let old_ls = g_ma_in_rlt_slot[idx]
+        if old_lo == MA_INF_LO && old_hi == MA_INF_HI && old_ls < 0 {
+            if g_ma_has_db_any == 0 || g_ma_in_db[idx * MA_DB_K] < 0 {
+                ii += 1
+                continue
+            }
+        }
+        let s = g_ma_islots[ii]
+        var new_lo = cur_rlo[s]
+        var new_hi = cur_rhi[s]
+        if new_lo < old_lo {
+            if is_widen { new_lo = MA_INF_LO }
+        } else {
+            new_lo = old_lo
+        }
+        if new_hi > old_hi {
+            if is_widen { new_hi = MA_INF_HI }
+        } else {
+            new_hi = old_hi
+        }
+        if new_lo != old_lo || new_hi != old_hi {
+            g_ma_in_rlo[idx] = new_lo
+            g_ma_in_rhi[idx] = new_hi
+            changed = 1
+        }
+        let old_lo2 = g_ma_in_rlt_off[idx]
+        var new_ls = cur_rlt_s[s]
+        var new_lo2 = cur_rlt_o[s]
+        if old_ls == new_ls && old_ls >= 0 {
+            if new_lo2 < old_lo2 { new_lo2 = old_lo2 }
+            if is_widen && new_lo2 > old_lo2 { new_ls = -1; new_lo2 = 0 }
+        } else {
+            new_ls = -1; new_lo2 = 0
+        }
+        if new_ls != old_ls || new_lo2 != old_lo2 {
+            g_ma_in_rlt_slot[idx] = new_ls
+            g_ma_in_rlt_off[idx] = new_lo2
+            changed = 1
+        }
+        // Logozzo-Fahndrich Sparse Pentagon DB_4 join/widening: compact exact intersection DB1 \cap DB2
+        if g_ma_has_db_any != 0 {
+            let idb = idx * MA_DB_K
+            if g_ma_in_db[idb] >= 0 {
+                let cdb = s * MA_DB_K
+                if g_ma_cur_db[cdb] < 0 {
+                    g_ma_in_db[idb] = -1
+                    changed = 1
+                } else {
+                    var out_j: i64 = 0
+                    var dj: i64 = 0
+                    while dj < MA_DB_K {
+                        let oe = g_ma_in_db[idb + dj]
+                        if oe < 0 { break }
+                        let oy = oe >> 24
+                        let oo = (oe & MA_DB_OFF_MASK) - MA_DB_BIAS
+                        var found_c: bool = false
+                        var co: i64 = 0
+                        var ck: i64 = 0
+                        while ck < MA_DB_K {
+                            let ce = g_ma_cur_db[cdb + ck]
+                            if ce < 0 { break }
+                            if (ce >> 24) == oy {
+                                found_c = true; co = (ce & MA_DB_OFF_MASK) - MA_DB_BIAS; break
+                            }
+                            ck += 1
+                        }
+                        if !found_c {
+                            changed = 1
+                        } else if co > oo {
+                            if is_widen {
+                                changed = 1
+                            } else {
+                                g_ma_in_db[idb + out_j] = (oy << 24) | (co + MA_DB_BIAS)
+                                out_j += 1
+                                changed = 1
+                            }
+                        } else {
+                            if out_j != dj { g_ma_in_db[idb + out_j] = oe }
+                            out_j += 1
+                        }
+                        dj += 1
+                    }
+                    if out_j < MA_DB_K { g_ma_in_db[idb + out_j] = -1 }
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // Merge active heap-field graph entries
+    if hf_cnt > 0 {
+        let hf_base = dst_blk * MA_HF_STRIDE
+        var hi: i64 = 0
+        while hi < hf_cnt {
+            let idx = hf_base + hi
+            let old_a = g_ma_in_hf_aid[idx]
+            var new_a = g_ma_cur_hf_aid[hi]
+            if old_a == new_a { new_a = old_a }
+            else if old_a < 0 { new_a = new_a }
+            else { new_a = old_a }
+            if new_a != old_a { g_ma_in_hf_aid[idx] = new_a; changed = 1 }
+            if ma_mask_or_into(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw) != 0 { changed = 1 }
+            let old_st = g_ma_in_hf_st[idx]
+            let new_st = old_st | cur_hf_st[hi]
+            if new_st != old_st { g_ma_in_hf_st[idx] = new_st; changed = 1 }
+
+            let old_n = g_ma_in_hf_null[idx]
+            let new_n = old_n | g_ma_cur_hf_null[hi]
+            if new_n != old_n { g_ma_in_hf_null[idx] = new_n; changed = 1 }
+
+            let old_os = g_ma_in_hf_off_st[idx]
+            let old_ov = g_ma_in_hf_off_val[idx]
+            var new_os = g_ma_cur_hf_off_st[hi]
+            var new_ov = g_ma_cur_hf_off_val[hi]
+            if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE || old_os != new_os {
+                new_os = MA_OFF_MAYBE; new_ov = 0
+            } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
+                new_os = MA_OFF_NONZERO; new_ov = 0
+            }
+            if new_os != old_os || new_ov != old_ov {
+                g_ma_in_hf_off_st[idx] = new_os
+                g_ma_in_hf_off_val[idx] = new_ov
+                changed = 1
+            }
+            hi += 1
+        }
+    }
+
+    if changed != 0 { g_ma_dirty[dst_blk] = 1 }
+    return changed
+}
+
+// Check pointer dereference for null, UAF, static/symbolic OOB (heap + stack), & uninit read; returns PRF_* bits
+fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: bool,
+                      aid_cnt: i64, sstart: i64, scnt: i64, line: i64,
+                      uaf_def_msg: *const u8, uaf_pot_msg: *const u8) -> i64 {
+    if ptr_v < 0 { return 0 }
+    var prf: i64 = 0
+    let nst = g_ma_vreg_null[ptr_v]
+    if nst == MA_NULL_YES {
+        audit_diag(fi, MA_CAT_NULL, true, line, "definite null pointer dereference", 0)
+    } else if nst == MA_NULL_NO {
+        prf = prf | PRF_NONNULL
+    } else if g_mem_warn_unchecked != 0 && nst == MA_NULL_UNCHECKED {
+        audit_diag(fi, MA_CAT_UNCHECKED, false, line, "dereferencing allocation without null check", 0)
+    }
+
+    let loc = g_ma_vreg_loc[ptr_v]
+    let bad_prov = (loc & MA_LOC_PTR_INT_BAD) != 0
+    if bad_prov && (loc & MA_LOC_PTR_INT) != 0 {
+        audit_diag(fi, MA_CAT_PTR_INT, true, line, "dereferencing pointer with cross-object/corrupted provenance", 0)
+    }
+
+    // 1. Stack local LeaLocal bounds verification
+    if g_ma_vreg_is_lea[ptr_v] != 0 && g_ma_vreg_sslot[ptr_v] >= 0 && g_ma_vreg_sslot[ptr_v] < scnt && acc_width > 0 {
+        let sl_sz = type_sizeof(g_all_slots[sstart + g_ma_vreg_sslot[ptr_v]].type_id)
+        if sl_sz > 0 {
+            let ost = g_ma_vreg_off_st[ptr_v]
+            let ov  = g_ma_vreg_off_val[ptr_v]
+            if ost == MA_OFF_ZERO || (ost == MA_OFF_NONZERO && ov != 0) {
+                let eff_off = ov + disp
+                if eff_off < 0 || eff_off + acc_width > sl_sz {
+                    audit_diag(fi, MA_CAT_OOB, true, line, "compile-time stack buffer out-of-bounds access", 0)
+                } else if !bad_prov {
+                    prf = prf | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
+                }
+            } else {
+                let eff_lo = ma_rng_add(g_ma_vreg_off_lo[ptr_v], disp)
+                let eff_hi = ma_rng_add(g_ma_vreg_off_hi[ptr_v], disp)
+                if eff_lo >= sl_sz || (eff_hi < MA_FIN_HI && eff_hi < 0) {
+                    audit_diag(fi, MA_CAT_OOB, true, line, "definite stack buffer out-of-bounds access", 0)
+                } else if eff_lo >= 0 && eff_hi < MA_FIN_HI && eff_hi + acc_width <= sl_sz {
+                    if !bad_prov { prf = prf | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT }
+                } else if (eff_hi < MA_FIN_HI && eff_hi + acc_width > sl_sz) || (eff_lo > MA_FIN_LO && eff_lo < 0) {
+                    audit_diag(fi, MA_CAT_OOB, false, line, "potential stack buffer out-of-bounds access", 0)
+                }
+            }
+        }
+        return prf
+    }
+
+    // 2. Heap allocation lifecycle, bounds (constant + symbolic), & definite initialization check
+    let aid = g_ma_vreg_aid[ptr_v]
+    let nw = ma_mask_words(aid_cnt)
+    let has_m = ma_mask_nonzero(g_ma_vreg_mask, ptr_v, nw)
+    if aid >= 0 || has_m {
+        let st = ma_vreg_eff_st(ptr_v, aid_cnt)
+        if st == MA_FREED {
+            audit_diag(fi, MA_CAT_UAF, true, line, uaf_def_msg, ma_vreg_ref_free_line(ptr_v, aid_cnt))
+            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1 }
+        } else if (st & MA_FREED) != 0 {
+            audit_diag(fi, MA_CAT_UAF, false, line, uaf_pot_msg, ma_vreg_ref_free_line(ptr_v, aid_cnt))
+            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1 }
+        } else if st == MA_ALIVE && aid >= 0 && aid < aid_cnt &&
+                  (!has_m || ma_mask_is_singleton(g_ma_vreg_mask, ptr_v, aid, nw)) {
+            let is_param_aid = (g_ma_aid_from_param[aid] >= 0)
+            let ost = g_ma_vreg_off_st[ptr_v]
+            let ov  = g_ma_vreg_off_val[ptr_v]
+            var proven_oob_ok: bool = false
+            var exact_off: i64 = -1
+
+            if acc_width > 0 {
+                // Case A: Exact constant offset + known constant allocation size
+                if g_ma_aid_size_kn[aid] != 0 && (ost == MA_OFF_ZERO || (ost == MA_OFF_NONZERO && ov != 0)) {
+                    let eff_off = ov + disp
+                    exact_off = eff_off
+                    let asz = g_ma_aid_size_val[aid]
+                    if eff_off < 0 || eff_off + acc_width > asz {
+                        if !is_param_aid {
+                            audit_diag(fi, MA_CAT_OOB, true, line, "compile-time heap buffer out-of-bounds access", g_ma_aid_alloc_line[aid])
+                        }
+                        g_ma_aid_bad_deref[aid] = 1
+                    } else {
+                        proven_oob_ok = true
+                    }
+                } else {
+                    // Case B: Dynamic concrete interval against constant allocation size
+                    let eff_lo = ma_rng_add(g_ma_vreg_off_lo[ptr_v], disp)
+                    let eff_hi = ma_rng_add(g_ma_vreg_off_hi[ptr_v], disp)
+                    if g_ma_aid_size_kn[aid] != 0 {
+                        let asz = g_ma_aid_size_val[aid]
+                        if eff_lo >= asz || (eff_lo > MA_INF_LO && eff_lo + acc_width > asz) || (eff_hi < MA_FIN_HI && eff_hi < 0) {
+                            if !is_param_aid {
+                                audit_diag(fi, MA_CAT_OOB, true, line, "definite dynamic heap buffer out-of-bounds access", g_ma_aid_alloc_line[aid])
+                            }
+                            g_ma_aid_bad_deref[aid] = 1
+                        } else if eff_lo >= 0 && eff_hi < MA_FIN_HI && eff_hi + acc_width <= asz {
+                            proven_oob_ok = true
+                        } else if (eff_hi < MA_FIN_HI && eff_hi >= asz) || (eff_lo > MA_FIN_LO && eff_lo < 0) ||
+                                  (ost == MA_OFF_MAYBE && ov > 0 && ov + disp >= asz) {
+                            if !is_param_aid {
+                                audit_diag(fi, MA_CAT_OOB, false, line, "potential dynamic heap buffer out-of-bounds access", g_ma_aid_alloc_line[aid])
+                            }
+                            g_ma_aid_bad_deref[aid] = 1
+                        } else {
+                            g_ma_aid_bad_deref[aid] = 1
+                        }
+                    }
+                    // Case C: Symbolic relational bound against symbolic alloc size (slot * scale + add)
+                    let sz_s  = g_ma_aid_sz_slot[aid]
+                    let sz_sc = g_ma_aid_sz_scale[aid]
+                    let sz_ad = g_ma_aid_sz_add[aid]
+                    if !proven_oob_ok && sz_s >= 0 && sz_sc > 0 {
+                        // Exact symbolic index `p[n]` on `alloc(n * sc + ad)`
+                        if g_ma_vreg_off_req_s[ptr_v] == sz_s && g_ma_vreg_off_req_sc[ptr_v] == sz_sc {
+                            let eq_add = g_ma_vreg_off_req_a[ptr_v] + disp
+                            if eq_add >= sz_ad {
+                                if !is_param_aid {
+                                    audit_diag(fi, MA_CAT_OOB, true, line, "definite symbolic heap buffer out-of-bounds access", g_ma_aid_alloc_line[aid])
+                                }
+                                g_ma_aid_bad_deref[aid] = 1
+                            } else if eff_lo >= 0 && eq_add + acc_width <= sz_ad {
+                                proven_oob_ok = true
+                            }
+                        } else if g_ma_vreg_off_rlt_s[ptr_v] == sz_s && g_ma_vreg_off_rlt_sc[ptr_v] == sz_sc {
+                            // Scaled relational bound: off <= (slot + rlt_o - 1) * sc + disp
+                            let ro = g_ma_vreg_off_rlt_o[ptr_v]
+                            let max_extra = (ro - 1) * sz_sc + disp + acc_width
+                            if eff_lo >= 0 && max_extra <= sz_ad {
+                                proven_oob_ok = true
+                            } else if max_extra > sz_ad {
+                                if !is_param_aid {
+                                    audit_diag(fi, MA_CAT_OOB, false, line, "potential symbolic off-by-one heap buffer out-of-bounds access", g_ma_aid_alloc_line[aid])
+                                }
+                                g_ma_aid_bad_deref[aid] = 1
+                            }
+                        } else if eff_lo >= 0 {
+                            // Sparse Pentagon DB_4 depth-2 transitive relational proof against sz_s
+                            var db_o: i64 = 0
+                            if g_ma_vreg_off_req_s[ptr_v] >= 0 && g_ma_vreg_off_req_sc[ptr_v] == sz_sc &&
+                               ma_db_query_lt(g_ma_cur_db, g_ma_vreg_off_req_s[ptr_v], scnt, sz_s, &db_o) {
+                                let max_extra = (db_o - 1) * sz_sc + g_ma_vreg_off_req_a[ptr_v] + disp + acc_width
+                                if max_extra <= sz_ad { proven_oob_ok = true }
+                            } else if g_ma_vreg_off_rlt_s[ptr_v] >= 0 && g_ma_vreg_off_rlt_sc[ptr_v] == sz_sc &&
+                                      ma_db_query_lt(g_ma_cur_db, g_ma_vreg_off_rlt_s[ptr_v], scnt, sz_s, &db_o) {
+                                let ro = g_ma_vreg_off_rlt_o[ptr_v] + db_o - 1
+                                let max_extra = (ro - 1) * sz_sc + disp + acc_width
+                                if max_extra <= sz_ad { proven_oob_ok = true }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !bad_prov { prf = prf | PRF_LIVE }
+            if proven_oob_ok && !bad_prov {
+                prf = prf | PRF_INBOUNDS | PRF_SAME_OBJ
+                if !is_load {
+                    if g_ma_cur_init_all[aid] != 0 || g_ma_aid_raw_uninit[aid] == 0 {
+                        prf = prf | PRF_INIT
+                    }
+                }
+            } else {
+                g_ma_aid_bad_deref[aid] = 1
+            }
+
+            // Definite initialization verification on reads from raw uninitialized heap allocations
+            if is_load && acc_width > 0 {
+                if g_ma_cur_init_all[aid] != 0 {
+                    prf = prf | PRF_INIT
+                } else if g_ma_aid_raw_uninit[aid] != 0 {
+                    if g_ma_cur_init_any[aid] == 0 {
+                        if !is_param_aid {
+                            audit_diag(fi, MA_CAT_UNINIT, true, line, "reading from uninitialized heap allocation", g_ma_aid_alloc_line[aid])
+                        }
+                        g_ma_aid_uninit_rd[aid] = 1
+                    } else if exact_off >= 0 {
+                        let asz_i = g_ma_aid_size_val[aid]
+                        var need_m: u64 = 0
+                        var may_m: u64 = 0
+                        if g_ma_aid_size_kn[aid] != 0 {
+                            need_m = ma_init_bits_for(asz_i, exact_off, acc_width)
+                            may_m  = ma_init_may_bits_for(asz_i, exact_off, acc_width)
+                        } else if exact_off + acc_width <= 64 {
+                            need_m = ma_byte_mask(exact_off, acc_width)
+                            may_m  = need_m
+                        }
+                        if need_m != 0 && (g_ma_cur_init_must[aid] & need_m) == need_m {
+                            prf = prf | PRF_INIT
+                        } else if !is_param_aid && (g_ma_cur_init_any[aid] & 2) == 0 && may_m != 0 && g_ma_aid_size_kn[aid] != 0 && asz_i <= 65536 {
+                            if (g_ma_cur_init_may[aid] & may_m) == 0 ||
+                               (asz_i <= 64 && (g_ma_cur_init_may[aid] & may_m) != may_m) {
+                                audit_diag(fi, MA_CAT_UNINIT, true, line, "reading uninitialized field/bytes of heap allocation", g_ma_aid_alloc_line[aid])
+                            } else if need_m != 0 {
+                                audit_diag(fi, MA_CAT_UNINIT, false, line, "reading potentially uninitialized heap memory on some path", g_ma_aid_alloc_line[aid])
+                            }
+                            g_ma_aid_uninit_rd[aid] = 1
+                        } else {
+                            g_ma_aid_uninit_rd[aid] = 1
+                        }
+                    } else {
+                        g_ma_aid_uninit_rd[aid] = 1
+                    }
+                } else {
+                    prf = prf | PRF_INIT
+                }
+            }
+        } else {
+            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1; if is_load { g_ma_aid_uninit_rd[aid] = 1 } }
+        }
+    }
+    return prf
+}
+
+// Verify explicit & built-in FFI memory contracts (@reads/@writes/@writes_all/@inout/@reads_cstr/@writes_cstr/@nonnull/@escapes)
+fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstart: i64, scnt: i64, phase: i64) {
+    var ck: [8]i64
+    var cp: [8]i64
+    var cl: [8]i64
+    let ccnt = ma_get_call_contracts(inst, &ck[0], &cp[0], &cl[0])
+    if ccnt <= 0 { return }
+    var all_range_proven: bool = true
+    var has_range_contract: bool = false
+    var all_reads_init: bool = true
+    var ri_chk: i64 = 0
+    while ri_chk < ccnt {
+        let rk = ck[ri_chk]
+        if rk == MC_READS || rk == MC_INOUT {
+            let rpa = cp[ri_chk]
+            if rpa >= 0 && rpa < acnt {
+                let rpv = g_pass_arg_a[rpa]
+                if rpv >= 0 {
+                    let raid = g_ma_vreg_aid[rpv]
+                    if raid >= 0 && raid < aid_cnt && g_ma_cur_init_all[raid] == 0 && g_ma_aid_raw_uninit[raid] != 0 {
+                        all_reads_init = false
+                    }
+                }
+            }
+        }
+        ri_chk += 1
+    }
+    var ci: i64 = 0
+    while ci < ccnt {
+        let kind = ck[ci]
+        let pa   = cp[ci]
+        let la   = cl[ci]
+        if pa >= 0 && pa < acnt {
+            let pv = g_pass_arg_a[pa]
+            if pv >= 0 {
+                let aid = g_ma_vreg_aid[pv]
+                let nw = ma_mask_words(aid_cnt)
+                let has_m = ma_mask_nonzero(g_ma_vreg_mask, pv, nw)
+                if kind == MC_NONNULL {
+                    if phase == 1 && g_ma_vreg_null[pv] == MA_NULL_YES {
+                        audit_diag(fi, MA_CAT_NULL, true, inst.line, "passing definite null pointer to @nonnull parameter", 0)
+                    }
+                } else if kind == MC_ESCAPES {
+                    if phase == 1 && (g_ma_vreg_loc[pv] & MA_LOC_STACK) != 0 {
+                        audit_diag(fi, MA_CAT_ESCAPE, true, inst.line, "passing address of local stack variable to @escapes parameter", 0)
+                    }
+                } else if kind == MC_READS_CSTR {
+                    if phase == 1 && (aid >= 0 || has_m) {
+                        let st = ma_vreg_eff_st(pv, aid_cnt)
+                        if st == MA_FREED {
+                            audit_diag(fi, MA_CAT_UAF, true, inst.line, "definite use-after-free passing freed string to FFI call", ma_vreg_ref_free_line(pv, aid_cnt))
+                        }
+                    }
+                } else if kind == MC_WRITES_CSTR {
+                    // e.g. strcpy(dst, src): check src rodata literal length against dst buffer size
+                    has_range_contract = true
+                    var proved: bool = false
+                    if la >= 0 && la < acnt {
+                        let sv = g_pass_arg_a[la]
+                        if sv >= 0 && g_ma_vreg_ro_len[sv] >= 0 {
+                            let need_b = g_ma_vreg_ro_len[sv] + 1
+                            var avail: i64 = -1
+                            if aid >= 0 && aid < aid_cnt && g_ma_aid_size_kn[aid] != 0 &&
+                               (g_ma_vreg_off_st[pv] == MA_OFF_ZERO || (g_ma_vreg_off_st[pv] == MA_OFF_NONZERO && g_ma_vreg_off_val[pv] != 0)) {
+                                avail = g_ma_aid_size_val[aid] - g_ma_vreg_off_val[pv]
+                            } else if g_ma_vreg_is_lea[pv] != 0 && g_ma_vreg_sslot[pv] >= 0 && g_ma_vreg_sslot[pv] < scnt {
+                                avail = type_sizeof(g_all_slots[sstart + g_ma_vreg_sslot[pv]].type_id) - g_ma_vreg_off_val[pv]
+                            }
+                            if avail >= 0 {
+                                if need_b > avail {
+                                    if phase == 1 {
+                                        audit_diag(fi, MA_CAT_FFI, true, inst.line, "FFI string write overflows destination buffer", 0)
+                                    }
+                                } else {
+                                    proved = true
+                                }
+                            }
+                        }
+                    }
+                    if !proved { all_range_proven = false }
+                    if aid >= 0 && aid < aid_cnt {
+                        g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2
+                        g_ma_cur_init_may[aid] = ~0u64
+                    }
+                } else if kind == MC_READS || kind == MC_WRITES || kind == MC_WRITES_ALL || kind == MC_INOUT {
+                    has_range_contract = true
+                    var proved: bool = false
+                    var live_ok: bool = true
+                    if aid >= 0 || has_m {
+                        let st = ma_vreg_eff_st(pv, aid_cnt)
+                        if st == MA_FREED {
+                            live_ok = false
+                            if phase == 1 {
+                                audit_diag(fi, MA_CAT_UAF, true, inst.line, "definite use-after-free in FFI memory operation", ma_vreg_ref_free_line(pv, aid_cnt))
+                            }
+                        } else if (st & MA_FREED) != 0 {
+                            live_ok = false
+                        }
+                    }
+                    // Determine available buffer bytes & requested length bounds
+                    var avail: i64 = -1
+                    var off_ok: bool = (g_ma_vreg_off_st[pv] == MA_OFF_ZERO || (g_ma_vreg_off_st[pv] == MA_OFF_NONZERO && g_ma_vreg_off_val[pv] != 0))
+                    var off_v: i64 = g_ma_vreg_off_val[pv]
+                    if off_ok && aid >= 0 && aid < aid_cnt && g_ma_aid_size_kn[aid] != 0 && (!has_m || ma_mask_is_singleton(g_ma_vreg_mask, pv, aid, nw)) {
+                        avail = g_ma_aid_size_val[aid] - off_v
+                    } else if off_ok && g_ma_vreg_is_lea[pv] != 0 && g_ma_vreg_sslot[pv] >= 0 && g_ma_vreg_sslot[pv] < scnt {
+                        avail = type_sizeof(g_all_slots[sstart + g_ma_vreg_sslot[pv]].type_id) - off_v
+                    }
+                    var len_lo: i64 = MA_INF_LO
+                    var len_hi: i64 = MA_INF_HI
+                    var lv: i64 = -1
+                    if la >= 0 && la < acnt {
+                        lv = g_pass_arg_a[la]
+                        if lv >= 0 {
+                            len_lo = g_ma_vreg_rlo[lv]
+                            len_hi = g_ma_vreg_rhi[lv]
+                        }
+                    }
+                    if avail >= 0 {
+                        if off_v < 0 || len_lo > avail || (len_hi < MA_FIN_HI && len_hi < 0) {
+                            if phase == 1 {
+                                audit_diag(fi, MA_CAT_FFI, true, inst.line, "FFI buffer access exceeds allocation bounds", 0)
+                            }
+                            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1 }
+                        } else if live_ok && off_v >= 0 && len_lo >= 0 && len_hi < MA_FIN_HI && len_hi <= avail {
+                            proved = true
+                        }
+                    } else if live_ok && lv >= 0 && aid >= 0 && aid < aid_cnt && off_v == 0 &&
+                              g_ma_aid_sz_slot[aid] >= 0 && g_ma_aid_sz_scale[aid] == 1 && g_ma_aid_sz_add[aid] >= 0 {
+                        if g_ma_vreg_req_s[lv] == g_ma_aid_sz_slot[aid] && g_ma_vreg_req_sc[lv] == 1 &&
+                           g_ma_vreg_req_a[lv] <= g_ma_aid_sz_add[aid] && len_lo >= 0 {
+                            proved = true
+                        } else if g_ma_vreg_rlt_s[lv] == g_ma_aid_sz_slot[aid] && g_ma_vreg_rlt_sc[lv] == 1 &&
+                                  g_ma_vreg_rlt_o[lv] <= g_ma_aid_sz_add[aid] + 1 && len_lo >= 0 {
+                            proved = true
+                        }
+                    }
+                    if (kind == MC_READS || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
+                        if g_ma_cur_init_all[aid] == 0 && g_ma_aid_raw_uninit[aid] != 0 {
+                            if g_ma_cur_init_any[aid] == 0 {
+                                if phase == 1 {
+                                    audit_diag(fi, MA_CAT_UNINIT, true, inst.line, "reading uninitialized heap buffer in FFI call", g_ma_aid_alloc_line[aid])
+                                }
+                                g_ma_aid_uninit_rd[aid] = 1
+                            }
+                            proved = false
+                        }
+                    }
+                    if (kind == MC_WRITES || kind == MC_WRITES_ALL || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
+                        if g_ma_cur_init_all[aid] == 0 && g_ma_aid_raw_uninit[aid] != 0 {
+                            proved = false
+                        }
+                        g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2
+                        g_ma_cur_init_may[aid] = ~0u64
+                        // Only explicit @writes_all(len) (never spatial @writes(len) like os_read/net_recv)
+                        // with all @reads inputs initialized may promote to full initialization.
+                        if kind == MC_WRITES_ALL && all_reads_init {
+                            let sym_full_w = (g_ma_aid_sz_slot[aid] >= 0 && g_ma_aid_sz_scale[aid] > 0 &&
+                                              g_ma_vreg_req_s[lv] == g_ma_aid_sz_slot[aid] &&
+                                              g_ma_vreg_req_sc[lv] == g_ma_aid_sz_scale[aid] &&
+                                              g_ma_vreg_req_a[lv] >= g_ma_aid_sz_add[aid])
+                            if off_ok && off_v == 0 && ((g_ma_aid_size_kn[aid] != 0 && len_lo >= g_ma_aid_size_val[aid]) || sym_full_w) {
+                                g_ma_cur_init_all[aid] = 1
+                                g_ma_cur_init_must[aid] = ~0u64
+                                let air_w = g_ma_aid_alloc_ir[aid]
+                                if g_ma_aid_uninit_rd[aid] == 0 && g_ma_aid_uninit_esc[aid] == 0 &&
+                                   air_w >= g_ma_blk_start[cur_b] && air_w < g_ma_blk_end[cur_b] {
+                                    g_ma_aid_full_init[aid] = 1
+                                }
+                            }
+                        }
+                    }
+                    if !proved { all_range_proven = false }
+                }
+            }
+        }
+        ci += 1
+    }
+    if phase == 1 && has_range_contract && all_range_proven {
+        inst.proof = inst.proof | PRF_INBOUNDS | PRF_LIVE
+    }
+}
+

@@ -1,0 +1,639 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// This file is a Runtime Component under Section 5.2 of the License.
+
+// mode == 0: Point-A pre-synthesis BFS (roots exclude on_exit so demand synthesis knows if allocs/res are live)
+// mode == 1: Point-A post-synthesis BFS (before optimize_program; keeps try_range/fetch_bounds if MemCheck/ProvCheck live)
+// mode == 2: Point-B post-opt BFS (before codegen; recomputes addr_taken, computes 6-bit g_tramp_need, compacts externs)
+fn cg_dce_push(fi: i64, q: *i64, tail: *i64) {
+    if fi < 0 || fi >= g_func_cnt { return }
+    if g_funcs[fi].defined == 0 || g_funcs[fi].is_live != 0 { return }
+    g_funcs[fi].is_live = 1
+    let t = tail[0]
+    q[t] = fi
+    tail[0] = t + 1
+}
+
+fn cg_dce_mark_live(mode: i64) {
+    if g_func_cnt <= 0 { return }
+    if g_target_os == OS_WINDOWS && g_emit_shared == 0 && g_rt_fn_win_init_args < 0 {
+        g_rt_fn_win_init_args = func_find(fnv1a_cstr("__ficsh_crt_win_init_args"))
+    }
+    let q_cap = g_func_cnt + 16
+    let q = mmap_alloc_buf(q_cap, sizeof(i64)) as *i64
+    var head: i64 = 0
+    var tail: i64 = 0
+
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        g_funcs[fi].is_live = 0
+        fi += 1
+    }
+
+    // Roots: main (when executable), all @export fns, Win64 CRT args helper, and on_exit (modes 1 & 2)
+    if g_emit_shared == 0 && g_main_fn_idx >= 0 && g_main_fn_idx < g_func_cnt {
+        cg_dce_push(g_main_fn_idx, q, &tail)
+        if g_target_os == OS_WINDOWS && g_funcs[g_main_fn_idx].param_cnt > 0 && g_rt_fn_win_init_args >= 0 {
+            cg_dce_push(g_rt_fn_win_init_args, q, &tail)
+        }
+    }
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_exported != 0 {
+            cg_dce_push(fi, q, &tail)
+        }
+        fi += 1
+    }
+    if mode >= 1 && g_mem_mode >= 1 && g_emit_shared == 0 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+        cg_dce_push(g_rt_fn_on_exit, q, &tail)
+    }
+
+    // Deterministic BFS in strict IR scan order
+    while head < tail {
+        let cur = q[head]
+        head += 1
+        let start = g_funcs[cur].ir_start
+        let cnt   = g_funcs[cur].ir_count
+        var i: i64 = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Call || op == IROp.LeaFn {
+                cg_dce_push(inst.imm, q, &tail)
+            } else if op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.AddOvfTrap ||
+                      op == IROp.SubOvfTrap || op == IROp.MulOvfTrap || op == IROp.ShlOvfTrap ||
+                      op == IROp.CfiCheck {
+                cg_dce_push(g_rt_fn_trap, q, &tail)
+            } else if op == IROp.MemCheck {
+                cg_dce_push(g_rt_fn_check_access, q, &tail)
+                if mode == 1 && g_mem_mode >= 2 && g_opt_level >= 1 {
+                    cg_dce_push(g_rt_fn_try_range, q, &tail)
+                    cg_dce_push(g_rt_fn_fetch_bounds, q, &tail)
+                }
+            } else if op == IROp.ProvCheck {
+                cg_dce_push(g_rt_fn_check_prov, q, &tail)
+                if mode == 1 && g_mem_mode >= 2 && g_opt_level >= 1 {
+                    cg_dce_push(g_rt_fn_try_range, q, &tail)
+                    cg_dce_push(g_rt_fn_fetch_bounds, q, &tail)
+                }
+            } else if op == IROp.SpatialCheck {
+                if inst.aux < 0 { cg_dce_push(g_rt_fn_check_access, q, &tail) }
+                else            { cg_dce_push(g_rt_fn_check_prov, q, &tail) }
+            } else if op == IROp.FetchBounds {
+                cg_dce_push(g_rt_fn_fetch_bounds, q, &tail)
+            } else if op == IROp.MemCheckRange {
+                cg_dce_push(g_rt_fn_check_range, q, &tail)
+            } else if op == IROp.ProvExpose {
+                cg_dce_push(g_rt_fn_prov_expose, q, &tail)
+            } else if op == IROp.ProvFromInt {
+                cg_dce_push(g_rt_fn_prov_from_int, q, &tail)
+            } else if op == IROp.StackObjPush {
+                cg_dce_push(g_rt_fn_stack_push, q, &tail)
+            } else if op == IROp.StackObjPop {
+                cg_dce_push(g_rt_fn_stack_pop, q, &tail)
+            } else if op == IROp.RaceCheck {
+                cg_dce_push(g_rt_fn_race_check, q, &tail)
+            }
+            i += 1
+        }
+    }
+
+    sys_munmap(q as *u8, align_up(q_cap * sizeof(i64), 4096))
+
+    if mode == 0 { return }
+
+    // Point-A (mode == 1): Dead-Extern & Dead-Library Compaction on pre-opt live functions.
+    // Strips unreachable std/ & runtime externs/DT_NEEDED while preserving explicit user extern calls
+    // inside reachable functions (even behind constant branches like symbol-version probe tests).
+    if mode == 1 {
+        let ext_cap = g_ext_fn_cnt + 1
+        let ext_live = mmap_alloc_buf(ext_cap, sizeof(i64)) as *i64
+        var ei: i64 = 0
+        while ei < ext_cap { ext_live[ei] = 0; ei += 1 }
+        fi = 0
+        while fi < g_func_cnt {
+            if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 {
+                let start = g_funcs[fi].ir_start
+                let cnt   = g_funcs[fi].ir_count
+                var i: i64 = 0
+                while i < cnt {
+                    let inst = &g_ir[start + i]
+                    if inst.op == IROp.CallExtern && inst.imm >= 0 && inst.imm < g_ext_fn_cnt {
+                        ext_live[inst.imm] = 1
+                    }
+                    i += 1
+                }
+            }
+            fi += 1
+        }
+        if g_ext_fn_cnt > 0 {
+            let ext_remap = mmap_alloc_buf(ext_cap, sizeof(i64)) as *i64
+            var new_ecnt: i64 = 0
+            ei = 0
+            while ei < g_ext_fn_cnt {
+                if ext_live[ei] != 0 {
+                    ext_remap[ei] = new_ecnt
+                    if new_ecnt != ei {
+                        g_ext_fns[new_ecnt] = g_ext_fns[ei]
+                    }
+                    g_ext_fns[new_ecnt].got_slot_idx = new_ecnt
+                    new_ecnt += 1
+                } else {
+                    ext_remap[ei] = -1
+                }
+                ei += 1
+            }
+            if new_ecnt != g_ext_fn_cnt {
+                g_ext_fn_cnt = new_ecnt
+                // Rebuild g_ht_extfn cleanly for any late extern_fn_add (e.g. Win64 ExitProcess)
+                var hi: i64 = 0
+                while hi <= g_ht_extfn_mask { g_ht_extfn[hi] = -1; hi += 1 }
+                ei = 0
+                while ei < g_ext_fn_cnt {
+                    var slot = (g_ext_fns[ei].name_hash as i64) & g_ht_extfn_mask
+                    while g_ht_extfn[slot] >= 0 { slot = (slot + 1) & g_ht_extfn_mask }
+                    g_ht_extfn[slot] = ei
+                    ei += 1
+                }
+                // Remap CallExtern.imm in all live functions
+                fi = 0
+                while fi < g_func_cnt {
+                    if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 {
+                        let start = g_funcs[fi].ir_start
+                        let cnt   = g_funcs[fi].ir_count
+                        var i: i64 = 0
+                        while i < cnt {
+                            if g_ir[start + i].op == IROp.CallExtern {
+                                let old_e = g_ir[start + i].imm
+                                if old_e >= 0 && old_e < ext_cap {
+                                    g_ir[start + i].imm = ext_remap[old_e]
+                                }
+                            }
+                            i += 1
+                        }
+                    }
+                    fi += 1
+                }
+            }
+            sys_munmap(ext_remap as *u8, align_up(ext_cap * sizeof(i64), 4096))
+        }
+        sys_munmap(ext_live as *u8, align_up(ext_cap * sizeof(i64), 4096))
+
+        if g_ext_lib_cnt > 0 {
+            let lib_cap = g_ext_lib_cnt + 1
+            let lib_live = mmap_alloc_buf(lib_cap, sizeof(i64)) as *i64
+            let lib_remap = mmap_alloc_buf(lib_cap, sizeof(i64)) as *i64
+            var li: i64 = 0
+            while li < lib_cap { lib_live[li] = 0; lib_remap[li] = -1; li += 1 }
+            ei = 0
+            while ei < g_ext_fn_cnt {
+                let lidx = g_ext_fns[ei].lib_idx
+                if lidx >= 0 && lidx < g_ext_lib_cnt { lib_live[lidx] = 1 }
+                ei += 1
+            }
+            var new_lcnt: i64 = 0
+            li = 0
+            while li < g_ext_lib_cnt {
+                if lib_live[li] != 0 {
+                    lib_remap[li] = new_lcnt
+                    if new_lcnt != li { g_ext_libs[new_lcnt] = g_ext_libs[li] }
+                    new_lcnt += 1
+                }
+                li += 1
+            }
+            if new_lcnt != g_ext_lib_cnt {
+                g_ext_lib_cnt = new_lcnt
+                ei = 0
+                while ei < g_ext_fn_cnt {
+                    g_ext_fns[ei].lib_idx = lib_remap[g_ext_fns[ei].lib_idx]
+                    ei += 1
+                }
+            }
+            sys_munmap(lib_live as *u8, align_up(lib_cap * sizeof(i64), 4096))
+            sys_munmap(lib_remap as *u8, align_up(lib_cap * sizeof(i64), 4096))
+        }
+        return
+    }
+
+    // Point-B (mode == 2): Recompute addr_taken strictly from live LeaFn targets + compute exact 6-bit g_tramp_need
+    g_tramp_need = 0
+    fi = 0
+    while fi < g_func_cnt {
+        g_funcs[fi].addr_taken = 0
+        fi += 1
+    }
+
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 {
+            let start = g_funcs[fi].ir_start
+            let cnt   = g_funcs[fi].ir_count
+            // Match ra_core.fsc exact FP/SIMD & AVX2 presence check (W4.4 per-site live-FP + AVX2 trampoline split)
+            var fn_has_fp: bool = false
+            var fn_has_avx2: bool = false
+            let sstart = g_funcs[fi].slot_start
+            let scnt   = g_funcs[fi].slot_count
+            var si: i64 = 0
+            while si < scnt {
+                if g_all_slots[sstart + si].home_vreg >= 0 {
+                    let stid = g_all_slots[sstart + si].type_id
+                    if type_is_xmm(stid) { fn_has_fp = true }
+                    if type_is_avx2(stid) { fn_has_avx2 = true }
+                }
+                si += 1
+            }
+            var i: i64 = 0
+            var need_mc: bool = false
+            var need_pc: bool = false
+            var need_mcr: bool = false
+            var need_fb: bool = false
+            while i < cnt {
+                let inst = &g_ir[start + i]
+                let op = inst.op
+                if op == IROp.Nop { i += 1; continue }
+                if !fn_has_fp && type_is_xmm(inst.tid) {
+                    fn_has_fp = true
+                }
+                if !fn_has_avx2 && type_is_avx2(inst.tid) {
+                    fn_has_avx2 = true
+                }
+                if op == IROp.LeaFn && inst.imm >= 0 && inst.imm < g_func_cnt {
+                    g_funcs[inst.imm].addr_taken = 1
+                } else if op == IROp.MemCheck {
+                    need_mc = true
+                } else if op == IROp.ProvCheck {
+                    need_pc = true
+                } else if op == IROp.SpatialCheck {
+                    if inst.aux < 0 { need_mc = true } else { need_pc = true }
+                } else if op == IROp.MemCheckRange {
+                    need_mcr = true
+                } else if op == IROp.FetchBounds {
+                    need_fb = true
+                }
+                i += 1
+            }
+            if need_mc {
+                g_tramp_need = g_tramp_need | TRAMP_MC_GPR
+                if fn_has_fp { g_tramp_need = g_tramp_need | TRAMP_MC_FP }
+                if fn_has_avx2 { g_tramp_need = g_tramp_need | TRAMP_MC_AVX }
+            }
+            if need_pc {
+                g_tramp_need = g_tramp_need | TRAMP_PC_GPR
+                if fn_has_fp { g_tramp_need = g_tramp_need | TRAMP_PC_FP }
+                if fn_has_avx2 { g_tramp_need = g_tramp_need | TRAMP_PC_AVX }
+            }
+            if need_mcr {
+                g_tramp_need = g_tramp_need | TRAMP_MCR_GPR
+                if fn_has_fp { g_tramp_need = g_tramp_need | TRAMP_MCR_FP }
+                if fn_has_avx2 { g_tramp_need = g_tramp_need | TRAMP_MCR_AVX }
+            }
+            if need_fb {
+                g_tramp_need = g_tramp_need | TRAMP_FB_GPR
+                if fn_has_fp { g_tramp_need = g_tramp_need | TRAMP_FB_FP }
+                if fn_has_avx2 { g_tramp_need = g_tramp_need | TRAMP_FB_AVX }
+            }
+        }
+        fi += 1
+    }
+}
+
+// Phase 2.5: Compute deterministic 12-module demand bitmask from live IR and synthesize ONLY needed bodies.
+fn mem_rt_synthesize_demanded() {
+    if g_mem_mode == 0 { return }
+
+    var mod_mask: i64 = 0
+    var has_live_alloc_or_res: bool = (g_emit_shared != 0)
+    var prog_calls_enable_mt: bool = false
+    var has_live_opaque_ffi: bool = (g_emit_shared != 0)
+    var has_live_race_or_sync: bool = false
+    var has_live_chk: bool = false
+
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            let start = g_funcs[fi].ir_start
+            let cnt   = g_funcs[fi].ir_count
+            var i: i64 = 0
+            while i < cnt {
+                let inst = &g_ir[start + i]
+                let op = inst.op
+                if op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.AddOvfTrap ||
+                   op == IROp.SubOvfTrap || op == IROp.MulOvfTrap || op == IROp.ShlOvfTrap ||
+                   op == IROp.CfiCheck {
+                    mod_mask = mod_mask | RT_MOD_TRAP
+                } else if op == IROp.MemCheck {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE
+                    has_live_chk = true
+                } else if op == IROp.ProvCheck {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_PROV
+                    has_live_chk = true
+                } else if op == IROp.SpatialCheck {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE
+                    if inst.aux >= 0 { mod_mask = mod_mask | RT_MOD_PROV }
+                } else if op == IROp.MemCheckRange {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE
+                } else if op == IROp.ProvExpose || op == IROp.ProvFromInt {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_PROV
+                } else if op == IROp.StackObjPush || op == IROp.StackObjPop {
+                    mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_STKOBJ
+                } else if op == IROp.RaceCheck {
+                    has_live_race_or_sync = true
+                } else if op == IROp.Call {
+                    let c = inst.imm
+                    if c == g_rt_fn_trap || c == g_rt_fn_mru_clear_st || c == g_rt_fn_mru_inv_range {
+                        mod_mask = mod_mask | RT_MOD_TRAP
+                    } else if c == g_rt_fn_enable_mt {
+                        mod_mask = mod_mask | RT_MOD_TRAP
+                        prog_calls_enable_mt = true
+                    } else if c == g_rt_fn_res_acq || c == g_rt_fn_res_rel || c == g_rt_fn_res_use || c == g_rt_fn_lck_op {
+                        mod_mask = mod_mask | RT_MOD_RES_LCK
+                        has_live_alloc_or_res = true
+                    } else if c == g_rt_fn_on_alloc || c == g_rt_fn_on_alloc_ht || c == g_rt_fn_on_free ||
+                              c == g_rt_fn_pre_realloc || c == g_rt_fn_on_realloc || c == g_rt_fn_reg_slab ||
+                              c == g_rt_fn_is_bibop || c == g_rt_fn_is_bibop_fast || c == g_rt_fn_scrub_dd ||
+                              c == g_rt_fn_forget_range || c == g_rt_fn_check_access || c == g_rt_fn_check_range ||
+                              c == g_rt_fn_pm_get || c == g_rt_fn_find_slab || c == g_rt_fn_find_slab_fast ||
+                              c == g_rt_fn_dom_intern || c == g_rt_fn_on_mremap {
+                        if g_mem_mode == 1 { mod_mask = mod_mask | RT_MOD_ALLOC_FAST }
+                        else               { mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE }
+                        if c == g_rt_fn_on_alloc || c == g_rt_fn_on_alloc_ht || c == g_rt_fn_on_free ||
+                           c == g_rt_fn_pre_realloc || c == g_rt_fn_on_realloc || c == g_rt_fn_reg_slab ||
+                           c == g_rt_fn_on_mremap {
+                            has_live_alloc_or_res = true
+                        }
+                    } else if c == g_rt_fn_on_realloc_inplace {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_REALLOC_INPLACE
+                        has_live_alloc_or_res = true
+                    } else if c == g_rt_fn_check_prov || c == g_rt_fn_prov_expose || c == g_rt_fn_prov_from_int {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_PROV
+                    } else if c == g_rt_fn_stack_push || c == g_rt_fn_stack_pop {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_STKOBJ
+                    } else if c == g_rt_fn_region_alloc || c == g_rt_fn_region_reset {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_REGION
+                        has_live_alloc_or_res = true
+                    } else if c == g_rt_fn_check_redzone {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_REDZONE
+                    } else if c == g_rt_fn_try_range || c == g_rt_fn_fetch_bounds {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_SPATIAL_RANGE
+                    } else if c == g_rt_fn_mark_init || c == g_rt_fn_mark_sys || c == g_rt_fn_copy_init {
+                        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE
+                    } else if c == g_rt_fn_race_check || c == g_rt_fn_tsan_thread ||
+                              c == g_rt_fn_tsan_sync_rel || c == g_rt_fn_tsan_sync_acq ||
+                              c == g_rt_fn_tsan_rw_op || c == g_rt_fn_tsan_fence {
+                        has_live_race_or_sync = true
+                    }
+                } else if op == IROp.CallExtern {
+                    if !mem_rt_is_safe_std_extern(inst.imm, fi) { has_live_opaque_ffi = true }
+                } else if op == IROp.CallInd {
+                    if !mem_rt_is_std_tls_fn(fi) && (inst.imm == 0 || ((inst.proof >> 24) & 255) != 0) { has_live_opaque_ffi = true }
+                } else if op == IROp.Syscall {
+                    if !mem_rt_is_std_syscall_fn(fi) { has_live_opaque_ffi = true }
+                }
+                i += 1
+            }
+        }
+        // Check live allocator wrapper thunks (LeaFn of @alloc/@free/@realloc)
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_runtime_fn != 0 &&
+           g_funcs[fi].name_ptr != null && cstr_eq(g_funcs[fi].name_ptr, "__ficsh_alloc_thunk") {
+            has_live_alloc_or_res = true
+            if g_mem_mode == 1 { mod_mask = mod_mask | RT_MOD_ALLOC_FAST }
+            else               { mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE }
+        }
+        fi += 1
+    }
+
+    // Also keep on_exit off when zero live allocs, checks, opaque FFI, or resources exist in executable mode
+    if !has_live_alloc_or_res && !has_live_chk && !has_live_opaque_ffi && g_emit_shared == 0 {
+        g_rt_program_has_allocs = 0
+    }
+    if g_rt_program_has_allocs != 0 && g_emit_shared == 0 {
+        if g_mem_mode == 1 {
+            if (mod_mask & RT_MOD_RES_LCK) == 0 { mod_mask = mod_mask | RT_MOD_ALLOC_FAST }
+        } else {
+            if (mod_mask & RT_MOD_RES_LCK) == 0 { mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE }
+        }
+    }
+
+    // Spatial range helpers (try_range / fetch_bounds) needed if ir_opt can hoist MemCheck/ProvCheck
+    if g_mem_mode >= 2 && g_opt_level >= 1 && has_live_chk {
+        mod_mask = mod_mask | RT_MOD_ALLOC_STRICT_CORE | RT_MOD_SPATIAL_RANGE
+    }
+
+    // SAN_UNINIT module: ONLY when (g_san_flags & SAN_UNINIT) != 0 and strict core is demanded
+    if (g_san_flags & SAN_UNINIT) != 0 && (mod_mask & RT_MOD_ALLOC_STRICT_CORE) != 0 {
+        mod_mask = mod_mask | RT_MOD_UNINIT
+    }
+
+    // SAN_TSAN module: omit ONLY when provably single-threaded, non-shared, no proof-elision bypass, no enable_mt, no opaque FFI
+    if (g_san_flags & SAN_TSAN) != 0 {
+        let can_elide_tsan = (g_ma_prog_mt == 0 && g_emit_shared == 0 && g_mem_no_proof_elision == 0 &&
+                              !prog_calls_enable_mt && !has_live_opaque_ffi && !has_live_race_or_sync)
+        if !can_elide_tsan {
+            mod_mask = mod_mask | RT_MOD_TSAN
+        } else {
+            // Let ir_opt inline away any empty ST stub (e.g. @rt_tsan_range in std/mem.fsc str_len)
+            if g_rt_fn_tsan_range >= 0 { g_funcs[g_rt_fn_tsan_range].inline_hint = InlineHint.Always }
+            if g_rt_fn_tsan_clear_range >= 0 { g_funcs[g_rt_fn_tsan_clear_range].inline_hint = InlineHint.Always }
+        }
+    }
+
+    // Dependency closure: any non-zero module implies RT_MOD_TRAP
+    if mod_mask != 0 {
+        mod_mask = mod_mask | RT_MOD_TRAP
+    }
+    g_rt_mod_mask = mod_mask
+    if mod_mask == 0 { return }
+
+    var src: Buf
+    buf_init(&src, 65536)
+    mem_rt_emit_demanded_src(&src, mod_mask)
+    if src.len == 0 { return }
+
+    if g_tok_cnt > 0 && g_toks[g_tok_cnt - 1].kind == TokKind.Eof {
+        g_tok_cnt -= 1
+    }
+    let tok_start = g_tok_cnt
+    lex_source(src.data, src.len, "<ficsh_rt>")
+    lex_finish()
+    prescan_from(tok_start)
+    lower_from(tok_start)
+}
+
+fn mem_report_missing_str(op: IROp, prf: i64, is_wr: bool) -> *const u8 {
+    if op == IROp.NullTrap { return "nonnull" }
+    if op == IROp.BoundsTrap { return "inbounds" }
+    if op == IROp.CfiCheck { return "cfi_known" }
+    if op == IROp.RaceCheck { return "thread_local" }
+    if op == IROp.MemCheckRange {
+        if (prf & PRF_LIVE) == 0 { return "live,inbounds" }
+        if (prf & PRF_INBOUNDS) == 0 { return "inbounds" }
+        return "init"
+    }
+    let m_live = (prf & PRF_LIVE) == 0
+    let m_oob  = (prf & PRF_INBOUNDS) == 0
+    let m_init = !is_wr && (prf & PRF_INIT) == 0
+    let m_same = (op == IROp.ProvCheck && (prf & PRF_SAME_OBJ) == 0)
+    if m_live && m_oob && m_init { return "live,inbounds,init" }
+    if m_live && m_oob { return "live,inbounds" }
+    if m_live && m_init { return "live,init" }
+    if m_oob && m_init { return "inbounds,init" }
+    if m_live { return "live" }
+    if m_oob { return "inbounds" }
+    if m_init { return "init" }
+    if m_same { return "same_obj" }
+    return "write_init"
+}
+
+fn mem_report_op_name(op: IROp) -> *const u8 {
+    if op == IROp.NullTrap      { return "NullTrap" }
+    if op == IROp.BoundsTrap    { return "BoundsTrap" }
+    if op == IROp.MemCheck      { return "MemCheck" }
+    if op == IROp.ProvCheck     { return "ProvCheck" }
+    if op == IROp.MemCheckRange { return "MemCheckRange" }
+    if op == IROp.CfiCheck      { return "CfiCheck" }
+    if op == IROp.RaceCheck     { return "RaceCheck" }
+    if op == IROp.SpatialCheck  { return "SpatialCheck" }
+    return "Check"
+}
+
+fn print_mem_report() {
+    var tot_fns: i64 = 0
+    var tot_clean_fns: i64 = 0
+    var tot_null: i64 = 0
+    var tot_bounds: i64 = 0
+    var tot_mem: i64 = 0
+    var tot_prov: i64 = 0
+    var tot_range: i64 = 0
+    var tot_spatial: i64 = 0
+    var tot_cfi: i64 = 0
+    var tot_race: i64 = 0
+
+    if g_diag_json == 0 {
+        eprint_cstr("=== ficshc memory proof report ===\n")
+        eprint_cstr("  static proofs elided   : null=")
+        eprint_i64(g_stat_prf_null); eprint_cstr(" bounds="); eprint_i64(g_stat_prf_bounds)
+        eprint_cstr(" memchk="); eprint_i64(g_stat_prf_memchk); eprint_cstr(" alloc="); eprint_i64(g_stat_prf_alloc)
+        eprint_cstr(" ovf="); eprint_i64(g_stat_prf_ovf); eprint_cstr(" cfi="); eprint_i64(g_stat_prf_cfi)
+        eprint_cstr(" race="); eprint_i64(g_stat_prf_race)
+        if g_ma_tsan_elide_hb != 0 { eprint_cstr(" tsan_hb=elided") }
+        eprint_cstr("\n")
+    }
+
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.is_runtime_fn == 0 {
+            tot_fns += 1
+            let start = f.ir_start
+            let cnt = f.ir_count
+            var fn_null: i64 = 0
+            var fn_bounds: i64 = 0
+            var fn_mem: i64 = 0
+            var fn_prov: i64 = 0
+            var fn_range: i64 = 0
+            var fn_spatial: i64 = 0
+            var fn_cfi: i64 = 0
+            var fn_race: i64 = 0
+            var i: i64 = 0
+            while i < cnt {
+                let op = g_ir[start + i].op
+                if op == IROp.NullTrap           { fn_null += 1 }
+                else if op == IROp.BoundsTrap    { fn_bounds += 1 }
+                else if op == IROp.MemCheck      { fn_mem += 1 }
+                else if op == IROp.ProvCheck     { fn_prov += 1 }
+                else if op == IROp.MemCheckRange { fn_range += 1 }
+                else if op == IROp.SpatialCheck  { fn_spatial += 1 }
+                else if op == IROp.CfiCheck      { fn_cfi += 1 }
+                else if op == IROp.RaceCheck     { fn_race += 1 }
+                i += 1
+            }
+            let fn_tot = fn_null + fn_bounds + fn_mem + fn_prov + fn_range + fn_spatial + fn_cfi + fn_race
+            tot_null += fn_null; tot_bounds += fn_bounds; tot_mem += fn_mem
+            tot_prov += fn_prov; tot_range += fn_range; tot_spatial += fn_spatial
+            tot_cfi += fn_cfi; tot_race += fn_race
+            if fn_tot == 0 { tot_clean_fns += 1 }
+
+            if fn_tot > 0 || g_mem_report >= 3 {
+                if g_diag_json != 0 {
+                    print_cstr("{\"kind\":\"proof_summary\",\"fn\":\"")
+                    json_str_body(f.name_ptr, f.name_len)
+                    print_cstr("\",\"file\":")
+                    if f.file != null {
+                        print_cstr("\""); let rf = src_path_real(f.file); json_str_body(rf, cstr_len(rf)); print_cstr("\"")
+                    } else { print_cstr("null") }
+                    json_key_i64("residual", fn_tot)
+                    json_key_i64("null", fn_null); json_key_i64("bounds", fn_bounds)
+                    json_key_i64("mem", fn_mem); json_key_i64("prov", fn_prov)
+                    json_key_i64("range", fn_range); json_key_i64("spatial", fn_spatial)
+                    json_key_i64("cfi", fn_cfi); json_key_i64("race", fn_race)
+                    print_cstr("}\n")
+                } else {
+                    eprint_cstr("  fn "); eprint_str(f.name_ptr, f.name_len)
+                    if fn_tot == 0 {
+                        eprint_cstr(" : 0 residual (100% static)\n")
+                    } else {
+                        eprint_cstr(" : "); eprint_i64(fn_tot); eprint_cstr(" residual (")
+                        var sep: bool = false
+                        if fn_null > 0    { eprint_cstr("null="); eprint_i64(fn_null); sep = true }
+                        if fn_bounds > 0  { if sep { eprint_cstr(" ") }; eprint_cstr("bounds="); eprint_i64(fn_bounds); sep = true }
+                        if fn_mem > 0     { if sep { eprint_cstr(" ") }; eprint_cstr("mem="); eprint_i64(fn_mem); sep = true }
+                        if fn_prov > 0    { if sep { eprint_cstr(" ") }; eprint_cstr("prov="); eprint_i64(fn_prov); sep = true }
+                        if fn_range > 0   { if sep { eprint_cstr(" ") }; eprint_cstr("range="); eprint_i64(fn_range); sep = true }
+                        if fn_spatial > 0 { if sep { eprint_cstr(" ") }; eprint_cstr("spatial="); eprint_i64(fn_spatial); sep = true }
+                        if fn_cfi > 0     { if sep { eprint_cstr(" ") }; eprint_cstr("cfi="); eprint_i64(fn_cfi); sep = true }
+                        if fn_race > 0    { if sep { eprint_cstr(" ") }; eprint_cstr("race="); eprint_i64(fn_race) }
+                        eprint_cstr(")\n")
+                    }
+                }
+            }
+            if fn_tot > 0 && g_mem_report >= 2 {
+                i = 0
+                while i < cnt {
+                    let inst = &g_ir[start + i]
+                    let op = inst.op
+                    if op == IROp.NullTrap || op == IROp.BoundsTrap || op == IROp.MemCheck ||
+                       op == IROp.ProvCheck || op == IROp.MemCheckRange || op == IROp.SpatialCheck ||
+                       op == IROp.CfiCheck || op == IROp.RaceCheck {
+                        let is_wr = ((op == IROp.MemCheck || op == IROp.ProvCheck) && ((inst.aux >> 30) & 1) != 0) ||
+                                    (op == IROp.SpatialCheck && inst.imm < 0)
+                        let why = mem_report_missing_str(op, inst.proof, is_wr)
+                        let kname = mem_report_op_name(op)
+                        if g_diag_json != 0 {
+                            print_cstr("{\"kind\":\"proof_missed\",\"fn\":\"")
+                            json_str_body(f.name_ptr, f.name_len)
+                            print_cstr("\",\"file\":")
+                            if f.file != null {
+                                print_cstr("\""); let rf = src_path_real(f.file); json_str_body(rf, cstr_len(rf)); print_cstr("\"")
+                            } else { print_cstr("null") }
+                            json_key_i64("line", inst.line)
+                            print_cstr(",\"check\":\""); print_cstr(kname)
+                            print_cstr("\",\"missing\":\""); print_cstr(why)
+                            print_cstr("\"}\n")
+                        } else {
+                            eprint_cstr("    [")
+                            if f.file != null { eprint_cstr(f.file) } else { eprint_cstr("<input>") }
+                            eprint_cstr(":"); eprint_i64(inst.line); eprint_cstr("] ")
+                            eprint_cstr(kname); eprint_cstr(" — missing proof: "); eprint_cstr(why); eprint_cstr("\n")
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        fi += 1
+    }
+    let tot_res = tot_null + tot_bounds + tot_mem + tot_prov + tot_range + tot_spatial + tot_cfi + tot_race
+    if g_diag_json == 0 {
+        eprint_cstr("  functions 100% static  : "); eprint_i64(tot_clean_fns); eprint_cstr(" / "); eprint_i64(tot_fns); eprint_cstr("\n")
+        eprint_cstr("  surviving checks total : "); eprint_i64(tot_res)
+        eprint_cstr(" (null="); eprint_i64(tot_null); eprint_cstr(" bounds="); eprint_i64(tot_bounds)
+        eprint_cstr(" mem="); eprint_i64(tot_mem); eprint_cstr(" prov="); eprint_i64(tot_prov)
+        eprint_cstr(" range="); eprint_i64(tot_range); eprint_cstr(" spatial="); eprint_i64(tot_spatial)
+        eprint_cstr(" cfi="); eprint_i64(tot_cfi); eprint_cstr(" race="); eprint_i64(tot_race); eprint_cstr(")\n")
+    }
+}

@@ -1,0 +1,684 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native AArch64 Backend (ARMv8-A)
+// Supports:
+//   - AAPCS64     (aarch64-linux, aarch64-android)
+//   - DarwinARM64 (aarch64-macos: variadic-on-stack, packed fixed stack args)
+//   - Hard x18 reservation (NEVER in RA pools, scratch, or emitted code)
+//   - Bottom-anchored positive-offset frames (32KB single-insn scaled access)
+//   - Cortex-A53 errata 843419 & 835769 safe under --cpu=baseline
+//   - ARMv8.0-A LL/SC & --cpu=lse ARMv8.1-A atomics (with narrow CAS sign-ext)
+//   - Full 128-bit NEON SIMD (exact x86-64 f32x4 VHAdd order, v8..v15 scalar only)
+
+fn a64_effective_abi(abi: i64) -> i64 {
+    if abi == AbiKind.AAPCS64     { return AbiKind.AAPCS64 }
+    if abi == AbiKind.DarwinARM64 { return AbiKind.DarwinARM64 }
+    if g_target_os == OS_MACOS    { return AbiKind.DarwinARM64 }
+    return AbiKind.AAPCS64
+}
+
+// Recursively classify Homogeneous Floating-point / Short-Vector Aggregates (HFA/HVA).
+// Returns total leaf count (1..4) and writes element size (4, 8, or 16) to out_esz, or 0 if not HFA/HVA.
+fn a64_hfa_walk(tid: i64, out_esz: *i64) -> i64 {
+    let k = g_types[tid].kind
+    if k == TypeKind.F32 {
+        if out_esz[0] == 0 { out_esz[0] = 4 }
+        if out_esz[0] != 4 { return -1 }
+        return 1
+    }
+    if k == TypeKind.F64 {
+        if out_esz[0] == 0 { out_esz[0] = 8 }
+        if out_esz[0] != 8 { return -1 }
+        return 1
+    }
+    if type_is_simd(tid) && !type_is_avx2(tid) {
+        if out_esz[0] == 0 { out_esz[0] = 16 }
+        if out_esz[0] != 16 { return -1 }
+        return 1
+    }
+    if k == TypeKind.Array {
+        let cnt = g_types[tid].count
+        if cnt <= 0 || cnt > 4 { return -1 }
+        let sub = a64_hfa_walk(g_types[tid].inner, out_esz)
+        if sub <= 0 { return -1 }
+        let total = sub * cnt
+        if total > 4 { return -1 }
+        return total
+    }
+    if k == TypeKind.Struct {
+        let sid = g_types[tid].count
+        let fstart = g_structs[sid].field_start
+        let fcnt   = g_structs[sid].field_count
+        if fcnt <= 0 { return -1 }
+        var total: i64 = 0
+        var fi: i64 = 0
+        while fi < fcnt {
+            let sub = a64_hfa_walk(g_fields[fstart + fi].type_id, out_esz)
+            if sub <= 0 { return -1 }
+            total += sub
+            if total > 4 { return -1 }
+            fi += 1
+        }
+        return total
+    }
+    return -1
+}
+
+fn a64_hfa_info(tid: i64, out_esz: *i64) -> i64 {
+    out_esz[0] = 0
+    if !type_is_aggregate(tid) { return 0 }
+    let cnt = a64_hfa_walk(tid, out_esz)
+    if cnt <= 0 || cnt > 4 { return 0 }
+    if type_sizeof(tid) != cnt * out_esz[0] { return 0 }
+    return cnt
+}
+
+fn a64_uses_sret(tid: i64) -> bool {
+    if !type_is_aggregate(tid) { return false }
+    var esz: i64 = 0
+    if a64_hfa_info(tid, &esz) > 0 { return false }
+    return type_sizeof(tid) > 16
+}
+
+// --- Register Allocator Setup for AArch64 via shared ra_core.fsc TargetRADesc ---
+fn a64_ra_allocate_fn(fi: i64) {
+    var desc: TargetRADesc
+    mem_zero((&desc) as *u8, sizeof(TargetRADesc))
+    desc.is_arm64 = 1
+    desc.is_win = 0
+    if a64_uses_sret(g_funcs[fi].ret_tid) { desc.uses_sret = 1 }
+    desc.imm_fold_mode = 1        // 12-bit unsigned immediates (0..4095) + shift immediates
+    desc.frame_positive_offs = 1  // Bottom-anchored positive x29-relative offsets (32KB reach)
+
+    // Callee-saved GPRs: x19..x28 (10 registers; x18 strictly EXCLUDED)
+    var r: i64 = 19
+    while r <= 28 {
+        desc.gpr_cs[desc.gpr_cs_cnt] = r
+        desc.gpr_cs_cnt += 1
+        r += 1
+    }
+
+    let sstart = g_funcs[fi].slot_start
+    var has_agg_param: bool = false
+    var pscan: i64 = 0
+    while pscan < g_funcs[fi].param_cnt {
+        if type_is_aggregate(g_all_slots[sstart + pscan].type_id) { has_agg_param = true; break }
+        pscan += 1
+    }
+    var uses_vfma: bool = false
+    var fscan: i64 = 0
+    let fstart = g_funcs[fi].ir_start
+    let fcnt   = g_funcs[fi].ir_count
+    while fscan < fcnt {
+        if g_ir[fstart + fscan].op == IROp.VFma { uses_vfma = true; break }
+        fscan += 1
+    }
+
+    // Caller-saved GPRs: x9..x15, x5..x7, x0..x4, x8 (16 caller-saved + 10 CS = 26 GPRs; x16/x17 Tier-0; x18 hard-banned!)
+    r = 9
+    while r <= 15 {
+        desc.gpr_tmp[desc.gpr_tmp_cnt] = r
+        desc.gpr_tmp_cnt += 1
+        r += 1
+    }
+    r = 5
+    while r <= 7 {
+        desc.gpr_tmp[desc.gpr_tmp_cnt] = r
+        desc.gpr_tmp_cnt += 1
+        r += 1
+    }
+    r = 0
+    while r <= 4 {
+        desc.gpr_tmp[desc.gpr_tmp_cnt] = r
+        desc.gpr_tmp_cnt += 1
+        r += 1
+    }
+    desc.gpr_tmp[desc.gpr_tmp_cnt] = A64_X8
+    desc.gpr_tmp_cnt += 1
+
+    // Parameter caller-saved pool: x0..x7, x9..x15 when !has_agg_param (0-move parallel-copy prologue!), else x9..x15
+    if !has_agg_param {
+        r = 0
+        while r <= 7 {
+            desc.param_tmp[desc.param_tmp_cnt] = r
+            desc.param_tmp_cnt += 1
+            r += 1
+        }
+    }
+    r = 9
+    while r <= 15 {
+        desc.param_tmp[desc.param_tmp_cnt] = r
+        desc.param_tmp_cnt += 1
+        r += 1
+    }
+
+    // Callee-saved FP: v8..v15 (d8..d15 ONLY -> callee_fp_saves_v128 = 0)
+    desc.callee_fp_saves_v128 = 0
+    desc.callee_fp_saves_v256 = 0
+    r = 8
+    while r <= 15 {
+        desc.fp_cs[desc.fp_cs_cnt] = r
+        desc.fp_cs_cnt += 1
+        r += 1
+    }
+
+    // Caller-saved FP/NEON: v16..v31 + v2..v7 (up to 30 FP/NEON regs; reserve v2..v3 only when VFma present)
+    var first_fp_tmp: i64 = 2
+    if uses_vfma { first_fp_tmp = 4 }
+    r = 16
+    while r <= 31 {
+        desc.fp_tmp[desc.fp_tmp_cnt] = r
+        desc.fp_tmp_cnt += 1
+        r += 1
+    }
+    r = first_fp_tmp
+    while r <= 7 {
+        desc.fp_tmp[desc.fp_tmp_cnt] = r
+        desc.fp_tmp_cnt += 1
+        r += 1
+    }
+    if !has_agg_param {
+        r = first_fp_tmp
+        while r <= 7 {
+            desc.fp_param_tmp[desc.fp_param_tmp_cnt] = r
+            desc.fp_param_tmp_cnt += 1
+            r += 1
+        }
+    }
+    r = 16
+    while r <= 31 {
+        desc.fp_param_tmp[desc.fp_param_tmp_cnt] = r
+        desc.fp_param_tmp_cnt += 1
+        r += 1
+    }
+
+    ra_allocate_fn_desc(fi, &desc)
+}
+
+// --- Vreg Load / Store Helpers (Positive x29 Offsets) ---
+fn a64_load_gpr(v: i64, scratch: i64) -> i64 {
+    let hr = g_ra_reg[v]
+    if hr >= 0 { return hr }
+    if g_ra_remat_kind[v] == 1 {
+        a64_mov_ri64(scratch, g_ra_remat_val[v])
+        return scratch
+    }
+    if g_ra_remat_kind[v] == 2 {
+        a64_add_any(scratch, A64_FP, g_ra_remat_val[v])
+        return scratch
+    }
+    a64_ldr64(scratch, A64_FP, g_ra_spill[v])
+    return scratch
+}
+
+fn a64_load_gpr_into(v: i64, dst_reg: i64) {
+    let hr = g_ra_reg[v]
+    if hr >= 0 {
+        a64_mov_rr(dst_reg, hr)
+    } else if g_ra_remat_kind[v] == 1 {
+        a64_mov_ri64(dst_reg, g_ra_remat_val[v])
+    } else if g_ra_remat_kind[v] == 2 {
+        a64_add_any(dst_reg, A64_FP, g_ra_remat_val[v])
+    } else {
+        a64_ldr64(dst_reg, A64_FP, g_ra_spill[v])
+    }
+}
+
+fn a64_store_gpr_from(v: i64, src_reg: i64) {
+    if v < 0 { return }
+    let hr = g_ra_reg[v]
+    if hr >= 0 {
+        a64_mov_rr(hr, src_reg)
+    } else {
+        a64_str64(src_reg, A64_FP, g_ra_spill[v])
+    }
+}
+
+fn a64_load_fp(v: i64, scratch: i64) -> i64 {
+    let hr = g_ra_reg[v]
+    if hr >= 0 { return hr }
+    let tid = g_ra_tid[v]
+    if tid == TID_F32      { a64_ldr_f32(scratch, A64_FP, g_ra_spill[v]) }
+    else if tid == TID_F64 { a64_ldr_f64(scratch, A64_FP, g_ra_spill[v]) }
+    else                   { a64_ldr_v128(scratch, A64_FP, g_ra_spill[v]) }
+    return scratch
+}
+
+fn a64_load_fp_into(v: i64, dst_v: i64) {
+    let hr = g_ra_reg[v]
+    let tid = g_ra_tid[v]
+    if hr >= 0 {
+        if tid == TID_F32      { a64_fmov_ff(0, dst_v, hr) }
+        else if tid == TID_F64 { a64_fmov_ff(1, dst_v, hr) }
+        else                   { a64_vmov16b(dst_v, hr) }
+    } else {
+        if tid == TID_F32      { a64_ldr_f32(dst_v, A64_FP, g_ra_spill[v]) }
+        else if tid == TID_F64 { a64_ldr_f64(dst_v, A64_FP, g_ra_spill[v]) }
+        else                   { a64_ldr_v128(dst_v, A64_FP, g_ra_spill[v]) }
+    }
+}
+
+fn a64_store_fp_from(v: i64, src_v: i64) {
+    if v < 0 { return }
+    let hr = g_ra_reg[v]
+    let tid = g_ra_tid[v]
+    if hr >= 0 {
+        if tid == TID_F32      { a64_fmov_ff(0, hr, src_v) }
+        else if tid == TID_F64 { a64_fmov_ff(1, hr, src_v) }
+        else                   { a64_vmov16b(hr, src_v) }
+    } else {
+        if tid == TID_F32      { a64_str_f32(src_v, A64_FP, g_ra_spill[v]) }
+        else if tid == TID_F64 { a64_str_f64(src_v, A64_FP, g_ra_spill[v]) }
+        else                   { a64_str_v128(src_v, A64_FP, g_ra_spill[v]) }
+    }
+}
+
+// Normalize narrow 8/16/32-bit integer register according to exact signed/unsigned type
+fn a64_normalize_narrow(dst: i64, src: i64, tid: i64) {
+    let k = g_types[tid].kind
+    if k == TypeKind.I8                         { a64_sxtb(dst, src) }
+    else if k == TypeKind.U8 || k == TypeKind.Bool { a64_uxtb(dst, src) }
+    else if k == TypeKind.I16                   { a64_sxth(dst, src) }
+    else if k == TypeKind.U16                   { a64_uxth(dst, src) }
+    else if k == TypeKind.I32                   { a64_sxtw(dst, src) }
+    else if k == TypeKind.U32                   { a64_mov32_rr(dst, src) }
+    else if dst != src                          { a64_mov_rr(dst, src) }
+}
+
+fn a64_emit_typed_load(dst_v: i64, base: i64, disp: i64, tid: i64) {
+    if type_is_xmm(tid) {
+        var dv: i64 = 0
+        if g_ra_reg[dst_v] >= 0 { dv = g_ra_reg[dst_v] }
+        if tid == TID_F32      { a64_ldr_f32(dv, base, disp) }
+        else if tid == TID_F64 { a64_ldr_f64(dv, base, disp) }
+        else                   { a64_ldr_v128(dv, base, disp) }
+        if g_ra_reg[dst_v] < 0 { a64_store_fp_from(dst_v, dv) }
+        return
+    }
+    var dr: i64 = A64_S0
+    if g_ra_reg[dst_v] >= 0 { dr = g_ra_reg[dst_v] }
+    let k = g_types[tid].kind
+    if k == TypeKind.I8                         { a64_ldrsb(dr, base, disp) }
+    else if k == TypeKind.U8 || k == TypeKind.Bool { a64_ldrb(dr, base, disp) }
+    else if k == TypeKind.I16                   { a64_ldrsh(dr, base, disp) }
+    else if k == TypeKind.U16                   { a64_ldrh(dr, base, disp) }
+    else if k == TypeKind.I32                   { a64_ldrsw(dr, base, disp) }
+    else if k == TypeKind.U32                   { a64_ldr32(dr, base, disp) }
+    else                                        { a64_ldr64(dr, base, disp) }
+    if g_ra_reg[dst_v] < 0 { a64_store_gpr_from(dst_v, dr) }
+}
+
+fn a64_emit_typed_store(base: i64, disp: i64, val_v: i64, tid: i64) {
+    if type_is_xmm(tid) {
+        let vr = a64_load_fp(val_v, 0)
+        if tid == TID_F32      { a64_str_f32(vr, base, disp) }
+        else if tid == TID_F64 { a64_str_f64(vr, base, disp) }
+        else                   { a64_str_v128(vr, base, disp) }
+        return
+    }
+    let sz = type_sizeof(tid)
+    var scale: i64 = 3
+    if sz == 1      { scale = 0 }
+    else if sz == 2 { scale = 1 }
+    else if sz == 4 { scale = 2 }
+    var b_reg = base
+    var d_off = disp
+    // Pre-materialize large/unaligned disp into A64_S0 so a64_ldr_uoff NEVER clobbers vr == A64_S1!
+    let align_mask = (1 << scale) - 1
+    let fits_uoff = (d_off >= 0 && (d_off & align_mask) == 0 && (d_off >> scale) < 4096)
+    let fits_simm = (d_off >= -256 && d_off <= 255)
+    if !fits_uoff && !fits_simm {
+        a64_add_any(A64_S0, b_reg, d_off)
+        b_reg = A64_S0
+        d_off = 0
+    }
+    var v_scr = A64_S1
+    if b_reg == A64_S1 { v_scr = A64_S0 }
+    let vr = a64_load_gpr(val_v, v_scr)
+    if sz == 1      { a64_strb(vr, b_reg, d_off) }
+    else if sz == 2 { a64_strh(vr, b_reg, d_off) }
+    else if sz == 4 { a64_str32(vr, b_reg, d_off) }
+    else            { a64_str64(vr, b_reg, d_off) }
+}
+
+// Inline byte-exact memcpy from src (x1) to dst (x0), clobbers ONLY x0, x1, x2, x3 (prologue-safe!)
+fn a64_emit_memcpy_x0_x1(sz: i64) {
+    if sz <= 0 { return }
+    if sz <= 128 {
+        var off: i64 = 0
+        while off + 16 <= sz {
+            a64_ldp64(A64_X2, A64_X3, A64_X1, off)
+            a64_stp64(A64_X2, A64_X3, A64_X0, off)
+            off += 16
+        }
+        if off < sz && sz >= 16 {
+            let tail = sz - 16
+            if (tail & 7) == 0 {
+                a64_ldp64(A64_X2, A64_X3, A64_X1, tail)
+                a64_stp64(A64_X2, A64_X3, A64_X0, tail)
+            } else {
+                a64_ldur64(A64_X2, A64_X1, tail)
+                a64_ldur64(A64_X3, A64_X1, tail + 8)
+                a64_stur64(A64_X2, A64_X0, tail)
+                a64_stur64(A64_X3, A64_X0, tail + 8)
+            }
+            return
+        }
+        while off + 8 <= sz {
+            a64_ldr64(A64_X2, A64_X1, off)
+            a64_str64(A64_X2, A64_X0, off)
+            off += 8
+        }
+        if off + 4 <= sz {
+            a64_ldr32(A64_X2, A64_X1, off)
+            a64_str32(A64_X2, A64_X0, off)
+            off += 4
+        }
+        if off + 2 <= sz {
+            a64_ldrh(A64_X2, A64_X1, off)
+            a64_strh(A64_X2, A64_X0, off)
+            off += 2
+        }
+        if off < sz {
+            a64_ldrb(A64_X2, A64_X1, off)
+            a64_strb(A64_X2, A64_X0, off)
+        }
+        return
+    }
+    // Word loop (8B chunks) + byte tail
+    let words = sz >> 3
+    let rem   = sz & 7
+    a64_mov_ri64(A64_X3, words)
+    let loop8 = g_code.len
+    a64_ldr64(A64_X2, A64_X1, 0)
+    a64_str64(A64_X2, A64_X0, 0)
+    a64_add_imm(A64_X0, A64_X0, 8)
+    a64_add_imm(A64_X1, A64_X1, 8)
+    a64_sub_imm(A64_X3, A64_X3, 1)
+    let jb = a64_cbnz_patch(A64_X3)
+    a64_patch_branch(jb, loop8)
+    var roff: i64 = 0
+    while roff < rem {
+        a64_ldrb(A64_X2, A64_X1, roff)
+        a64_strb(A64_X2, A64_X0, roff)
+        roff += 1
+    }
+}
+
+// Inline byte-exact memzero at dst (x0), clobbers x0, x3
+fn a64_emit_memzero_x0(sz: i64) {
+    if sz <= 0 { return }
+    if sz <= 64 {
+        var off: i64 = 0
+        while off + 16 <= sz {
+            a64_stp64(A64_XZR, A64_XZR, A64_X0, off)
+            off += 16
+        }
+        while off + 8 <= sz {
+            a64_str64(A64_XZR, A64_X0, off)
+            off += 8
+        }
+        if off + 4 <= sz { a64_str32(A64_XZR, A64_X0, off); off += 4 }
+        if off + 2 <= sz { a64_strh(A64_XZR, A64_X0, off); off += 2 }
+        if off < sz      { a64_strb(A64_XZR, A64_X0, off) }
+        return
+    }
+    let words = sz >> 3
+    let rem   = sz & 7
+    a64_mov_ri64(A64_X3, words)
+    let loop8 = g_code.len
+    a64_str64(A64_XZR, A64_X0, 0)
+    a64_add_imm(A64_X0, A64_X0, 8)
+    a64_sub_imm(A64_X3, A64_X3, 1)
+    let jb = a64_cbnz_patch(A64_X3)
+    a64_patch_branch(jb, loop8)
+    var roff: i64 = 0
+    while roff < rem {
+        a64_strb(A64_XZR, A64_X0, roff)
+        roff += 1
+    }
+}
+
+// Load `nbytes` (1..8) little-endian bytes from [base + disp] into dst_reg (clobbers A64_S0/A64_S1)
+fn a64_load_le_bytes(dst_reg: i64, base: i64, disp: i64, nbytes: i64) {
+    if nbytes == 8 { a64_ldr64(dst_reg, base, disp); return }
+    if nbytes == 4 { a64_ldr32(dst_reg, base, disp); return }
+    if nbytes == 2 { a64_ldrh(dst_reg, base, disp); return }
+    if nbytes == 1 { a64_ldrb(dst_reg, base, disp); return }
+    // General 3/5/6/7-byte little-endian pack (never over-reads past struct end)
+    a64_movz(dst_reg, 0, 0)
+    var k = nbytes - 1
+    while k >= 0 {
+        a64_lsl_imm(dst_reg, dst_reg, 8)
+        a64_ldrb(A64_S0, base, disp + k)
+        a64_orr_rr(dst_reg, dst_reg, A64_S0)
+        k -= 1
+    }
+}
+
+// Store `nbytes` (1..8) little-endian bytes from src_reg to [base + disp] (clobbers A64_S0/A64_S1)
+fn a64_store_le_bytes(base: i64, disp: i64, src_reg: i64, nbytes: i64) {
+    if nbytes == 8 { a64_str64(src_reg, base, disp); return }
+    if nbytes == 4 { a64_str32(src_reg, base, disp); return }
+    if nbytes == 2 { a64_strh(src_reg, base, disp); return }
+    if nbytes == 1 { a64_strb(src_reg, base, disp); return }
+    a64_mov_rr(A64_S0, src_reg)
+    var k: i64 = 0
+    while k < nbytes {
+        a64_strb(A64_S0, base, disp + k)
+        a64_lsr_imm(A64_S0, A64_S0, 8)
+        k += 1
+    }
+}
+
+fn a64_cmp_cc_int(op: i64) -> i64 {
+    if op == IROp.Eq  { return A64_CC_EQ }
+    if op == IROp.Ne  { return A64_CC_NE }
+    if op == IROp.SLt { return A64_CC_LT }
+    if op == IROp.SLe { return A64_CC_LE }
+    if op == IROp.SGt { return A64_CC_GT }
+    if op == IROp.SGe { return A64_CC_GE }
+    if op == IROp.ULt { return A64_CC_CC }
+    if op == IROp.ULe { return A64_CC_LS }
+    if op == IROp.UGt { return A64_CC_HI }
+    return A64_CC_CS // UGe
+}
+
+fn a64_cmp_cc_fp(op: i64) -> i64 {
+    if op == IROp.FEq { return A64_CC_EQ }
+    if op == IROp.FNe { return A64_CC_NE }
+    if op == IROp.FLt { return A64_CC_MI } // NaN-safe
+    if op == IROp.FLe { return A64_CC_LS } // NaN-safe
+    if op == IROp.FGt { return A64_CC_GT } // NaN-safe
+    return A64_CC_GE                       // FGe, NaN-safe
+}
+
+// Unified cycle-breaking parallel-copy emitter for AArch64 GPRs (breaks cycles via Tier-0 A64_S0 = x16).
+// If move_s1_to_s0 is true, copies A64_S1 -> A64_S0 right after Phase 1 so Phase 2 (>32KB spill loads) cannot clobber it.
+fn a64_emit_parallel_copy_gpr(dst: *i64, src_reg: *i64, src_vreg: *i64, cnt: i64, move_s1_to_s0: bool) {
+    if cnt <= 0 || cnt > 16 { return }
+    var sreg: [16]i64
+    var done: [16]i64
+    var rem_rr: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let sr = src_reg[k]
+        sreg[k] = sr
+        if sr >= 0 {
+            if sr == dst[k] {
+                done[k] = 1
+            } else {
+                done[k] = 0
+                rem_rr += 1
+            }
+        } else {
+            done[k] = 0
+        }
+        k += 1
+    }
+    while rem_rr > 0 {
+        var ready: i64 = -1
+        k = 0
+        while k < cnt {
+            if done[k] == 0 && sreg[k] >= 0 {
+                let d = dst[k]
+                var blocked: bool = false
+                var j: i64 = 0
+                while j < cnt {
+                    if j != k && done[j] == 0 && sreg[j] == d {
+                        blocked = true
+                        break
+                    }
+                    j += 1
+                }
+                if !blocked { ready = k; break }
+            }
+            k += 1
+        }
+        if ready >= 0 {
+            a64_mov_rr(dst[ready], sreg[ready])
+            done[ready] = 1
+            rem_rr -= 1
+        } else {
+            var cyc: i64 = -1
+            k = 0
+            while k < cnt {
+                if done[k] == 0 && sreg[k] >= 0 { cyc = k; break }
+                k += 1
+            }
+            if cyc < 0 { break }
+            let d = dst[cyc]
+            a64_mov_rr(A64_S0, d)
+            var j: i64 = 0
+            while j < cnt {
+                if done[j] == 0 && sreg[j] == d { sreg[j] = A64_S0 }
+                j += 1
+            }
+        }
+    }
+    if move_s1_to_s0 {
+        a64_mov_rr(A64_S0, A64_S1)
+    }
+    k = 0
+    while k < cnt {
+        if done[k] == 0 && sreg[k] < 0 {
+            a64_load_gpr_into(src_vreg[k], dst[k])
+            done[k] = 1
+        }
+        k += 1
+    }
+}
+
+// Unified cycle-breaking parallel-copy emitter for AArch64 FP/NEON regs (v0/v1 free scratch, else 3x EOR.16B swap).
+fn a64_emit_parallel_copy_fp(dst: *i64, src_reg: *i64, src_vreg: *i64, cnt: i64) {
+    if cnt <= 0 || cnt > 16 { return }
+    var sreg: [16]i64
+    var done: [16]i64
+    var rem_rr: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let sr = src_reg[k]
+        sreg[k] = sr
+        if sr >= 0 {
+            if sr == dst[k] {
+                done[k] = 1
+            } else {
+                done[k] = 0
+                rem_rr += 1
+            }
+        } else {
+            done[k] = 0
+        }
+        k += 1
+    }
+    while rem_rr > 0 {
+        var ready: i64 = -1
+        k = 0
+        while k < cnt {
+            if done[k] == 0 && sreg[k] >= 0 {
+                let d = dst[k]
+                var blocked: bool = false
+                var j: i64 = 0
+                while j < cnt {
+                    if j != k && done[j] == 0 && sreg[j] == d {
+                        blocked = true
+                        break
+                    }
+                    j += 1
+                }
+                if !blocked { ready = k; break }
+            }
+            k += 1
+        }
+        if ready >= 0 {
+            a64_vmov16b(dst[ready], sreg[ready])
+            done[ready] = 1
+            rem_rr -= 1
+        } else {
+            var cyc: i64 = -1
+            k = 0
+            while k < cnt {
+                if done[k] == 0 && sreg[k] >= 0 { cyc = k; break }
+                k += 1
+            }
+            if cyc < 0 { break }
+            let d = dst[cyc]
+            let s = sreg[cyc]
+            var tmp: i64 = -1
+            var cand: i64 = 0
+            while cand <= 1 {
+                var busy: bool = false
+                var j: i64 = 0
+                while j < cnt {
+                    if (done[j] == 0 && sreg[j] == cand) || (done[j] != 0 && dst[j] == cand) {
+                        busy = true
+                        break
+                    }
+                    j += 1
+                }
+                if !busy { tmp = cand; break }
+                cand += 1
+            }
+            if tmp >= 0 {
+                a64_vmov16b(tmp, d)
+                var j: i64 = 0
+                while j < cnt {
+                    if done[j] == 0 && sreg[j] == d { sreg[j] = tmp }
+                    j += 1
+                }
+            } else {
+                // Bit-exact 128-bit in-place swap via 3 baseline NEON eor.16b
+                a64_veor16b(s, s, d)
+                a64_veor16b(d, d, s)
+                a64_veor16b(s, s, d)
+                done[cyc] = 1
+                rem_rr -= 1
+                var j: i64 = 0
+                while j < cnt {
+                    if done[j] == 0 && sreg[j] == d {
+                        sreg[j] = s
+                        if dst[j] == s {
+                            done[j] = 1
+                            rem_rr -= 1
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    k = 0
+    while k < cnt {
+        if done[k] == 0 && sreg[k] < 0 {
+            a64_load_fp_into(src_vreg[k], dst[k])
+            done[k] = 1
+        }
+        k += 1
+    }
+}
+

@@ -1,0 +1,1338 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+var g_x64_r11_allocated: bool = false
+var g_x64_bibop_mc_off: i64 = -1
+var g_x64_bibop_mc_gpr_off: i64 = -1
+var g_x64_bibop_mc_avx_off: i64 = -1
+var g_x64_bibop_pc_off: i64 = -1
+var g_x64_bibop_pc_gpr_off: i64 = -1
+var g_x64_bibop_pc_avx_off: i64 = -1
+var g_x64_bibop_pch_off: i64 = -1
+var g_x64_bibop_pch_gpr_off: i64 = -1
+var g_x64_bibop_pch_avx_off: i64 = -1
+var g_x64_mcr_off: i64 = -1
+var g_x64_mcr_gpr_off: i64 = -1
+var g_x64_mcr_avx_off: i64 = -1
+var g_x64_fb_fp_off: i64 = -1
+var g_x64_fb_gpr_off: i64 = -1
+var g_x64_fb_avx_off: i64 = -1
+
+// Contract 3 Tier-2 preserve-all FetchBounds trampoline (vec_mode: 0=GPR, 1=SSE2, 2=AVX2):
+//   Entry: RAX = ptr, R11 = max_acc | (allow_untracked << 24); RSP % 16 == 8.
+//   Exit:  RAX = lim, R11 = base; ALL allocatable GPRs & live XMM/YMMs preserved!
+//   Fast path: inline ST MRU lookup saves ONLY RCX/RDX/R8 (0 XMM saves, 0 calls on 99.9% hit!).
+//   Slow path: saves remaining caller-saved GPRs (+ XMM/YMM if save_vecs), Win64 32B shadow + 16B RSP.
+fn x64_emit_fetch_bounds_trampoline(is_win: bool, vec_mode: i64) -> i64 {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let entry_off = g_code.len
+    let save_vecs = (vec_mode != 0)
+    let use_avx2  = (vec_mode == 2)
+
+    // Save RCX, RDX, R8 (24B -> RSP % 16 == 0)
+    enc_push(REG_RCX)
+    enc_push(REG_RDX)
+    enc_push(REG_R8)
+
+    // Fast path: check __ficsh_rt_mt_on == 0 && ptr >= 65536
+    let p_mt = enc_mov_r64_rip(REG_R8)
+    x64_add_global_reloc(p_mt, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R8, REG_R8)
+    let s0 = enc_jcc_rel32(5) // jnz .slow
+    enc_alu_ri(7, REG_RAX, 65536)
+    let s1 = enc_jcc_rel32(2) // jb .slow
+
+    // MRU lookup: rcx = (((ptr >> 12) * 69905) >> 15) & 510; rdx = mb; r8 = msz
+    enc_mov_rr(REG_RCX, REG_RAX)
+    enc_shift_imm(5, REG_RCX, 12)
+    enc_imul_rri(REG_RCX, REG_RCX, 69905)
+    enc_shift_imm(5, REG_RCX, 15)
+    enc_alu_ri(4, REG_RCX, 510)
+    let p_mru = enc_lea_rip(REG_RDX)
+    x64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    enc_load64_sib(REG_R8, REG_RDX, REG_RCX, 8, 8)  // r8  = msz
+    enc_load64_sib(REG_RDX, REG_RDX, REG_RCX, 8, 0) // rdx = mb
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_alu_ri(4, REG_RCX, 16777215)                 // rcx = ma (24-bit max_acc)
+    enc_alu_rr(0x39, REG_R8, REG_RCX)                // cmp msz, ma
+    let s2 = enc_jcc_rel32(2) // jb .slow (also catches msz == 0)
+    enc_mov_rr(REG_RCX, REG_RAX)
+    enc_alu_rr(0x29, REG_RCX, REG_RDX)               // rcx = ptr - mb
+    let s3 = enc_jcc_rel32(2) // jb .slow (ptr < mb)
+    enc_alu_rr(0x39, REG_RCX, REG_R8)                // cmp (ptr - mb), msz
+    let s4 = enc_jcc_rel32(3) // jae .slow (ptr >= mb + msz)
+
+    // HIT! RAX = msz - ma + 1, R11 = mb
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_alu_ri(4, REG_RCX, 16777215)                 // rcx = ma
+    enc_alu_rr(0x29, REG_R8, REG_RCX)                // r8 = msz - ma
+    enc_alu_ri(0, REG_R8, 1)                         // r8 = msz - ma + 1
+    enc_mov_rr(REG_RAX, REG_R8)
+    enc_mov_rr(REG_R11, REG_RDX)
+    enc_pop(REG_R8)
+    enc_pop(REG_RDX)
+    enc_pop(REG_RCX)
+    enc_ret()
+
+    // .slow: RAX = ptr, R11 = meta untouched; RCX, RDX, R8 pushed (RSP % 16 == 0)
+    let slow_off = g_code.len
+    buf_patch32(&g_code, s0, slow_off - (s0 + 4))
+    buf_patch32(&g_code, s1, slow_off - (s1 + 4))
+    buf_patch32(&g_code, s2, slow_off - (s2 + 4))
+    buf_patch32(&g_code, s3, slow_off - (s3 + 4))
+    buf_patch32(&g_code, s4, slow_off - (s4 + 4))
+    if is_win {
+        enc_push(REG_R9)
+        enc_push(REG_R10) // +16B -> RSP % 16 == 0
+        var sp_adj: i64 = 48 // [rsp+0..31]=32B shadow, [rsp+32..39]=out_base
+        var vec_off: i64 = 48
+        if save_vecs {
+            if use_avx2 { sp_adj = 576; vec_off = 64 }
+            else        { sp_adj = 144; vec_off = 48 }
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(true, use_avx2, vec_off) }
+        enc_mov_rr(REG_RCX, REG_RAX)             // arg0: ptr
+        enc_lea_disp(REG_RDX, REG_RSP, 32)       // arg1: &out_base
+        enc_mov_rr(REG_R8, REG_R11)
+        enc_alu_ri(4, REG_R8, 16777215)          // arg2: max_acc
+        enc_mov_rr(REG_R9, REG_R11)
+        enc_shift_imm(5, REG_R9, 24)             // arg3: allow_untracked
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_fetch_bounds)
+        enc_load64(REG_R11, REG_RSP, 32)         // R11 = out_base; RAX = lim
+        if save_vecs { x64_emit_restore_caller_vecs(true, use_avx2, vec_off) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_pop(REG_RDX)
+        enc_pop(REG_RCX)
+        enc_ret()
+    } else {
+        enc_push(REG_R9)
+        enc_push(REG_R10)
+        enc_push(REG_RSI)
+        enc_push(REG_RDI) // +32B -> RSP % 16 == 0
+        var sp_adj: i64 = 16 // [rsp+0..7]=out_base
+        var vec_off: i64 = 16
+        if save_vecs {
+            if use_avx2 { sp_adj = 544; vec_off = 32 }
+            else        { sp_adj = 272; vec_off = 16 }
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(false, use_avx2, vec_off) }
+        enc_mov_rr(REG_RDI, REG_RAX)             // arg0: ptr
+        enc_mov_rr(REG_RSI, REG_RSP)             // arg1: &out_base
+        enc_mov_rr(REG_RDX, REG_R11)
+        enc_alu_ri(4, REG_RDX, 16777215)         // arg2: max_acc
+        enc_mov_rr(REG_RCX, REG_R11)
+        enc_shift_imm(5, REG_RCX, 24)            // arg3: allow_untracked
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_fetch_bounds)
+        enc_load64(REG_R11, REG_RSP, 0)          // R11 = out_base; RAX = lim
+        if save_vecs { x64_emit_restore_caller_vecs(false, use_avx2, vec_off) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RDI)
+        enc_pop(REG_RSI)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_pop(REG_RDX)
+        enc_pop(REG_RCX)
+        enc_ret()
+    }
+    return entry_off
+}
+
+// Shared custom-ABI MemCheckRange cold trampoline (vec_mode: 0=GPR-only, 1=SSE2 XMM, 2=AVX2 YMM):
+//   Entry: R11=ptr, RAX=len, RCX=flags, RDX=line; RSP % 16 == 8.
+fn x64_emit_check_range_trampoline(is_win: bool, vec_mode: i64) -> i64 {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let entry_off = g_code.len
+    let save_vecs = (vec_mode != 0)
+    let use_avx2  = (vec_mode == 2)
+    if is_win {
+        enc_push(REG_R8); enc_push(REG_R9); enc_push(REG_R10) // 24B -> RSP % 16 == 0
+        var sp_adj: i64 = 32
+        if save_vecs {
+            sp_adj = 128
+            if use_avx2 { sp_adj = 544 }
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(true, use_avx2, 32) }
+        enc_mov_rr(REG_R8, REG_RCX)
+        enc_mov_rr(REG_R9, REG_RDX)
+        enc_mov_rr(REG_RDX, REG_RAX)
+        enc_mov_rr(REG_RCX, REG_R11)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_range)
+        if save_vecs { x64_emit_restore_caller_vecs(true, use_avx2, 32) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_R10); enc_pop(REG_R9); enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_R8); enc_push(REG_R9); enc_push(REG_R10)
+        enc_push(REG_RSI); enc_push(REG_RDI)                  // 40B -> RSP % 16 == 0
+        var sp_adj: i64 = 0
+        if save_vecs {
+            sp_adj = 256
+            if use_avx2 { sp_adj = 512 }
+            enc_alu_ri(5, REG_RSP, sp_adj)
+            x64_emit_save_caller_vecs(false, use_avx2, 0)
+        }
+        enc_mov_rr(REG_RDI, REG_R11)
+        enc_mov_rr(REG_RSI, REG_RAX)
+        enc_mov_rr(REG_R10, REG_RDX)
+        enc_mov_rr(REG_RDX, REG_RCX)
+        enc_mov_rr(REG_RCX, REG_R10)
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_range)
+        if save_vecs {
+            x64_emit_restore_caller_vecs(false, use_avx2, 0)
+            enc_alu_ri(0, REG_RSP, sp_adj)
+        }
+        enc_pop(REG_RDI); enc_pop(REG_RSI)
+        enc_pop(REG_R10); enc_pop(REG_R9); enc_pop(REG_R8)
+        enc_ret()
+    }
+    return entry_off
+}
+
+fn x64_add_global_reloc(patch_off: i64, gi: i64) {
+    if g_globals[gi].has_init != 0 {
+        add_reloc(RelocKind.GlobalData, patch_off, g_globals[gi].data_off)
+    } else {
+        add_reloc(RelocKind.GlobalBss, patch_off, g_globals[gi].bss_off)
+    }
+}
+
+fn x64_emit_save_caller_vecs(is_win: bool, use_avx2: bool, base_off: i64) {
+    if use_avx2 {
+        var r: i64 = 0
+        while r < 16 {
+            enc_store_v256(REG_RSP, base_off + r * 32, r)
+            r += 1
+        }
+        enc_vzeroupper()
+    } else {
+        var lim: i64 = 16
+        if is_win { lim = 6 }
+        var r: i64 = 0
+        while r < lim {
+            enc_store_v128(REG_RSP, base_off + r * 16, r)
+            r += 1
+        }
+    }
+}
+
+fn x64_emit_restore_caller_vecs(is_win: bool, use_avx2: bool, base_off: i64) {
+    if use_avx2 {
+        var r: i64 = 0
+        while r < 16 {
+            enc_load_v256(r, REG_RSP, base_off + r * 32)
+            r += 1
+        }
+    } else {
+        var lim: i64 = 16
+        if is_win { lim = 6 }
+        var r: i64 = 0
+        while r < lim {
+            enc_load_v128(r, REG_RSP, base_off + r * 16)
+            r += 1
+        }
+    }
+}
+
+// Emit shared module-global custom-ABI BiBOP MemCheck trampoline (vec_mode: 0=GPR, 1=SSE2, 2=AVX2):
+//   Entry: RAX = p, RCX = cold_asz (<0 write, >0 read), RDX = line; R11 scratch; RSP % 16 == 8.
+fn x64_emit_bibop_check_trampoline(is_win: bool, vec_mode: i64) -> i64 {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let entry_off = g_code.len
+
+    // Step 0: [min_addr, max_addr) fast bailout (0 pushes for globals / untracked stack!)
+    let p_mx = enc_cmp_r64_rip(REG_RAX)
+    x64_add_global_reloc(p_mx, g_rt_gl_max_addr)
+    let j_ret0 = enc_jcc_rel32(3)              // jae .ret_direct (also catches max_addr == 0)
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_alu_rr(0x85, REG_R11, REG_R11)
+    let j_pos0 = enc_jcc_rel32(9)              // jns
+    enc_neg(REG_R11)
+    buf_patch32(&g_code, j_pos0, g_code.len - (j_pos0 + 4))
+    enc_alu_rr(0x01, REG_R11, REG_RAX)         // r11 = p + acc_n
+    let j_wrap = enc_jcc_rel32(2)              // jc .check_bibop (do NOT bypass min_addr on wrap!)
+    let p_mn = enc_cmp_r64_rip(REG_R11)
+    x64_add_global_reloc(p_mn, g_rt_gl_min_addr)
+    let j_ret1 = enc_jcc_rel32(6)              // jbe .ret_direct (p + acc_n <= min_addr)
+    let j_go = enc_jmp_rel32()
+    let ret_direct_off = g_code.len
+    buf_patch32(&g_code, j_ret0, ret_direct_off - (j_ret0 + 4))
+    buf_patch32(&g_code, j_ret1, ret_direct_off - (j_ret1 + 4))
+    enc_ret()
+
+    // Step 1: Save 4 working regs (32B -> RSP % 16 == 8) while keeping RAX=p, RCX=cold_asz, RDX=line intact
+    let check_bibop_off = g_code.len
+    buf_patch32(&g_code, j_wrap, check_bibop_off - (j_wrap + 4))
+    buf_patch32(&g_code, j_go, check_bibop_off - (j_go + 4))
+    enc_push(REG_R8)
+    enc_push(REG_R9)
+    enc_push(REG_R10)
+    enc_push(REG_RBX)
+
+    // Tier-1 static BSS BiBOP bitmap check
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_ri(4, REG_R8, -65536)              // r8 = slab = p & ~65535
+    let p_bb = enc_mov_r64_rip(REG_R9)
+    x64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    enc_test_ri(REG_R9, 1)                     // odd sentinel == uninitialized?
+    let s0 = enc_jcc_rel32(5)                  // jnz .slow
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_rr(0x29, REG_R11, REG_R9)          // slab - bbase
+    let s1 = enc_jcc_rel32(2)                  // jb .slow
+    enc_shift_imm(5, REG_R11, 16)              // rel = (slab - bbase) >> 16
+    enc_alu_ri(7, REG_R11, 524288)             // rel < 524288?
+    let s2 = enc_jcc_rel32(3)                  // jae .slow
+    enc_mov_rr(REG_R10, REG_R11)
+    enc_shift_imm(5, REG_R10, 6)               // wi = rel >> 6
+    let p_bm = enc_lea_rip(REG_R9)
+    x64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    enc_load64_sib(REG_R9, REG_R9, REG_R10, 8, 0)
+    enc_bt_rr(REG_R9, REG_R11)                 // CF = bit(bibop_bm[wi], rel & 63)
+    let s3 = enc_jcc_rel32(3)                  // jnc .slow
+
+    // Step 2: BiBOP slot lookup (R8 = slab -> mp, R9 = off = p - ubase, R10 = meta, R11 = req_sz)
+    var mp_shift: i64 = 4
+    if g_mem_mode >= 4 { mp_shift = 5 }
+    enc_mov_rr(REG_R9, REG_RAX)
+    enc_alu_rr(0x29, REG_R9, REG_R8)           // p - slab
+    enc_load64(REG_R11, REG_R8, 16)            // bh[2] = data_off
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // rel = p - slab - data_off
+    let s4 = enc_jcc_rel32(2)                  // jb .slow
+    enc_load64(REG_R10, REG_R8, 40)            // bh[5] = recip40
+    enc_imul_rr(REG_R10, REG_R9)
+    enc_shift_imm(5, REG_R10, 40)              // r10 = idx
+    enc_load64(REG_R11, REG_R8, 24)            // bh[3] = slot_cnt
+    enc_alu_rr(0x39, REG_R10, REG_R11)
+    let s5 = enc_jcc_rel32(3)                  // jae .slow
+    enc_load64(REG_R11, REG_R8, 8)             // bh[1] = block_sz
+    enc_imul_rr(REG_R11, REG_R10)              // idx * block_sz (USER_HDR_OFF = 0)
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // r9 = off = p - ubase
+    let s6 = enc_jcc_rel32(2)                  // jb .slow
+    enc_shift_imm(4, REG_R10, mp_shift)        // idx * mp_stride (16 in modes 2-3, 32 in modes 4-5)
+    enc_lea_sib(REG_R8, REG_R8, REG_R10, 1, 128) // r8 = mp = slab + 128 + idx * mp_stride
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = mp[0] = meta (bits 0..15=req_sz, 16..17=st, 18=init_all, 32..63=inline_bm32)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_shift_imm(5, REG_R11, 16)
+    enc_alu_ri(4, REG_R11, 3)                  // st = (meta >> 16) & 3
+    enc_alu_ri(7, REG_R11, 1)                  // st == 1?
+    let s7 = enc_jcc_rel32(5)                  // jne .slow
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_alu_ri(4, REG_R11, 65535)              // r11 = req_sz = meta & 65535
+
+    // Bounds check: off + acc_n <= req_sz
+    enc_mov_rr(REG_RBX, REG_RCX)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let j_pos1 = enc_jcc_rel32(9)
+    enc_neg(REG_RBX)
+    buf_patch32(&g_code, j_pos1, g_code.len - (j_pos1 + 4))
+    enc_alu_rr(0x01, REG_RBX, REG_R9)          // rbx = off + acc_n
+    let s8 = enc_jcc_rel32(2)                  // jc .slow
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let s9 = enc_jcc_rel32(7)                  // ja .slow
+
+    // Step 3: init_all == 1 (bit 18 = 262144) vs inline req_sz <= 32 vs ST slab_bm req_sz > 32
+    // Omitted completely when SAN_UNINIT == 0 (e.g. --memory=verified): fall directly into .hit_init_all!
+    var j_ia: i64 = -1
+    var j_prom: i64 = -1
+    var j_fr0: i64 = -1
+    var j_fr1: i64 = -1
+    var j_fr3: i64 = -1
+    var j_fr4: i64 = -1
+    var s10: i64 = -1
+    var s11: i64 = -1
+    var s12: i64 = -1
+    var sg1: i64 = -1
+    var sg2: i64 = -1
+    var sg3: i64 = -1
+    var sg4: i64 = -1
+    var sg5: i64 = -1
+    var sg9: i64 = -1
+    if (g_san_flags & SAN_UNINIT) != 0 {
+    enc_test_ri(REG_R10, 262144)
+    j_ia = enc_jcc_rel32(5)                // jnz .hit_init_all
+    enc_alu_ri(7, REG_R11, 32)
+    let j_gt32 = enc_jcc_rel32(7)              // ja .gt32 (>32B partial init)
+
+    // Inline <= 32B init_bm check/update (save cold_asz in R10 while using CL)
+    enc_mov_rr(REG_R10, REG_RCX)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)          // rbx = acc_n (1..32)
+    enc_mov_rr(REG_RCX, REG_RBX)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)                  // (1u64 << acc_n) - 1
+    enc_mov_rr(REG_RCX, REG_R9)                // cl = off
+    enc_shift_cl(4, REG_RBX)                   // rbx = mask m
+    enc_mov_rr(REG_RCX, REG_R10)               // restore cold_asz in RCX
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_wr = enc_jcc_rel32(8)                // js .inline_wr
+    // Read path (ST & MT safe on x86-64 TSO; inline_bm32 is upper 32 bits of mp[0] at [mp + 4])
+    enc_load32_u(REG_R10, REG_R8, 4)
+    enc_alu_rr(0x21, REG_R10, REG_RBX)
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    s11 = enc_jcc_rel32(5)                 // jne .slow (uninit read!)
+    j_fr0 = enc_jmp_rel32()
+
+    // Inline write path (ST only; single 64-bit RMW on mp[0] avoids store-forwarding stall!)
+    buf_patch32(&g_code, j_wr, g_code.len - (j_wr + 4))
+    let p_mt0 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    s12 = enc_jcc_rel32(5)                 // jnz .slow
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = meta (including upper 32b inline_bm32)
+    enc_shift_imm(4, REG_RBX, 32)              // rbx = mask << 32
+    enc_alu_rr(0x09, REG_R10, REG_RBX)         // r10 |= (mask << 32)
+    enc_alu_ri(1, REG_R10, 536870912)          // r10 |= init_any (bit 29)
+    enc_mov_rr(REG_RCX, REG_R11)               // cl = req_sz (1..32); never jumps to .slow after this
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)                  // full = (1u64 << req_sz) - 1
+    enc_shift_imm(4, REG_RBX, 32)              // full << 32
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x21, REG_RCX, REG_RBX)
+    enc_alu_rr(0x39, REG_RCX, REG_RBX)
+    let j_part = enc_jcc_rel32(5)              // jne .inline_wr_partial
+    enc_alu_ri(1, REG_R10, 262144)             // init_all (bit 18)
+    enc_store64(REG_R8, 0, REG_R10)
+    j_prom = enc_jmp_rel32()
+    buf_patch32(&g_code, j_part, g_code.len - (j_part + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    j_fr1 = enc_jmp_rel32()
+
+    // .gt32: BiBOP 16-bit init_pref check (ST & MT safe) + ST in-slab bitmap fast path!
+    buf_patch32(&g_code, j_gt32, g_code.len - (j_gt32 + 4))
+    enc_shift_imm(5, REG_R10, 32)              // r10 = init_pref (0..65535)
+    enc_alu_rr(0x39, REG_RBX, REG_R10)         // cmp (off + acc_n), init_pref
+    let j_pref = enc_jcc_rel32(6)              // jbe .hit_pref
+    let p_mt_gt = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt_gt, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    s10 = enc_jcc_rel32(5)                 // MT -> .slow (uses bh[7] spinlock)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_alu_rr(0x29, REG_R10, REG_R9)          // r10 = acc_n
+    enc_alu_ri(7, REG_R10, 8)
+    sg1 = enc_jcc_rel32(7)                 // acc_n > 8 -> .slow
+    enc_mov_rr(REG_R11, REG_R9)
+    enc_alu_ri(4, REG_R11, 63)                 // off & 63
+    enc_alu_rr(0x01, REG_R11, REG_R10)         // (off & 63) + acc_n
+    enc_alu_ri(7, REG_R11, 64)
+    sg2 = enc_jcc_rel32(7)                 // straddles 64b word -> .slow
+    // Compute 64-bit bitmask m in R10 while preserving RCX in R11
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_mov_ri64(REG_R10, 1)
+    enc_shift_cl(4, REG_R10)
+    enc_alu_ri(5, REG_R10, 1)
+    enc_mov_rr(REG_RCX, REG_R9)
+    enc_shift_cl(4, REG_R10)                   // r10 = ((1u64 << acc_n) - 1) << (off & 63)
+    enc_mov_rr(REG_RCX, REG_R11)               // restore cold_asz in RCX
+    // Compute bm_base in R11 using R8 (saved on stack if write)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_gt_wr = enc_jcc_rel32(8)             // js .gt32_wr
+    // .gt32_rd: R8 = mp (dead after slab/idx), RBX free, R9 = off, R10 = mask
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)             // r11 = slab
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 128)
+    enc_shift_imm(5, REG_R8, mp_shift)         // r8 = idx
+    enc_load32_u(REG_RBX, REG_R11, 36)         // bm_stride
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    sg3 = enc_jcc_rel32(4)                 // jz .slow
+    enc_imul_rr(REG_R8, REG_RBX)               // idx * bm_stride
+    enc_load32_u(REG_RBX, REG_R11, 32)         // bm_off
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    sg4 = enc_jcc_rel32(4)                 // jz .slow
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)          // r11 = bm
+    enc_shift_imm(5, REG_R9, 6)                // r9 = wi = off >> 6
+    enc_load64_sib(REG_R11, REG_R11, REG_R9, 8, 0) // bm[wi]
+    enc_alu_rr(0x21, REG_R11, REG_R10)
+    enc_alu_rr(0x39, REG_R11, REG_R10)
+    sg5 = enc_jcc_rel32(5)                 // jne .slow (uninit read!)
+    j_fr3 = enc_jmp_rel32()
+    // .gt32_wr: R8 = mp, R9 = off, R10 = mask, RBX = off + acc_n
+    buf_patch32(&g_code, j_gt_wr, g_code.len - (j_gt_wr + 4))
+    enc_push(REG_R8)                           // save mp at [rsp + 16]
+    enc_push(REG_R9)                           // save off at [rsp + 8]
+    enc_push(REG_RBX)                          // save off + acc_n at [rsp]
+    enc_load64(REG_R11, REG_R8, 0)
+    enc_alu_ri(4, REG_R11, 65535)              // req_sz
+    enc_shift_imm(5, REG_R9, 6)                // r9 = wi (0..255)
+    enc_alu_rr(0x39, REG_RBX, REG_R11)         // off + acc_n == req_sz?
+    let j_nlst = enc_jcc_rel32(5)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 63)
+    enc_alu_rr(0x09, REG_R9, REG_RBX)          // mark bit 63 = is_last
+    buf_patch32(&g_code, j_nlst, g_code.len - (j_nlst + 4))
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)             // r11 = slab
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 128)
+    enc_shift_imm(5, REG_R8, mp_shift)         // r8 = idx
+    enc_load32_u(REG_RBX, REG_R11, 36)         // bm_stride
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg6 = enc_jcc_rel32(4)                 // jz .gt_pop_slow
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)         // bm_off
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg7 = enc_jcc_rel32(4)                 // jz .gt_pop_slow
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)          // r11 = bm
+    // If writing final byte AND byte 1 is already initialized (dense init), let slow path promote init_all + MRU
+    enc_alu_rr(0x85, REG_R9, REG_R9)
+    let j_npro = enc_jcc_rel32(9)              // jns .do_gt_wr (bit 63 == 0)
+    enc_load64(REG_RBX, REG_R11, 0)            // bm[0]
+    enc_test_ri(REG_RBX, 2)                    // bit 1 set (dense sequential init)?
+    let sg8 = enc_jcc_rel32(5)                 // jnz .gt_pop_slow
+    enc_alu_ri(4, REG_R9, 255)                 // clear bit 63 -> r9 = wi
+    buf_patch32(&g_code, j_npro, g_code.len - (j_npro + 4))
+    enc_load64_sib(REG_RBX, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x09, REG_RBX, REG_R10)
+    enc_store64_sib(REG_R11, REG_R9, 8, 0, REG_RBX)
+    enc_pop(REG_RBX)                           // restore off + acc_n
+    enc_pop(REG_R9)                            // restore off
+    enc_pop(REG_R8)                            // restore mp
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_alu_ri(1, REG_R10, 1610612736)         // init_any (bit 29) | bm_dirty (bit 30)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_shift_imm(5, REG_R11, 32)              // old_pref
+    enc_alu_rr(0x39, REG_R9, REG_R11)          // off <= old_pref?
+    let j_np0 = enc_jcc_rel32(7)               // ja .gt_wr_store
+    enc_alu_rr(0x39, REG_RBX, REG_R11)         // off + acc_n > old_pref?
+    let j_np1 = enc_jcc_rel32(6)               // jbe .gt_wr_store
+    enc_mov_rr(REG_R11, REG_RBX)
+    enc_shift_imm(4, REG_R11, 32)              // new_pref << 32
+    enc_mov32_rr(REG_R10, REG_R10)             // clear upper 32 bits of meta
+    enc_alu_rr(0x09, REG_R10, REG_R11)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_alu_ri(4, REG_R11, 65535)              // req_sz
+    enc_alu_rr(0x39, REG_RBX, REG_R11)         // new_pref >= req_sz?
+    let j_np2 = enc_jcc_rel32(2)               // jb .gt_wr_store
+    enc_alu_ri(1, REG_R10, 262144)             // promote init_all (bit 18)
+    let gt_wr_store_off = g_code.len
+    buf_patch32(&g_code, j_np0, gt_wr_store_off - (j_np0 + 4))
+    buf_patch32(&g_code, j_np1, gt_wr_store_off - (j_np1 + 4))
+    buf_patch32(&g_code, j_np2, gt_wr_store_off - (j_np2 + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    j_fr4 = enc_jmp_rel32()
+    let gt_pop_slow_off = g_code.len
+    buf_patch32(&g_code, sg6, gt_pop_slow_off - (sg6 + 4))
+    buf_patch32(&g_code, sg7, gt_pop_slow_off - (sg7 + 4))
+    buf_patch32(&g_code, sg8, gt_pop_slow_off - (sg8 + 4))
+    enc_pop(REG_RBX)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    sg9 = enc_jmp_rel32()
+
+    // .hit_pref: fall through into .hit_init_all with R11 = init_pref
+    let hit_pref_off = g_code.len
+    buf_patch32(&g_code, j_pref, hit_pref_off - (j_pref + 4))
+    enc_mov_rr(REG_R11, REG_R10)
+    }
+
+    // .hit_init_all: populate L1 MRU (ST only) using exact `p >> 12` hash
+    let hit_ia_off = g_code.len
+    if j_ia >= 0 { buf_patch32(&g_code, j_ia, hit_ia_off - (j_ia + 4)) }
+    if j_prom >= 0 { buf_patch32(&g_code, j_prom, hit_ia_off - (j_prom + 4)) }
+    let p_mt1 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let j_fr2 = enc_jcc_rel32(5)               // jnz .fast_ret
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_rr(0x29, REG_R8, REG_R9)           // r8 = ubase = p - off
+    enc_mov_rr(REG_R9, REG_RAX)
+    enc_shift_imm(5, REG_R9, 12)
+    enc_imul_rri(REG_R9, REG_R9, 69905)
+    enc_shift_imm(5, REG_R9, 15)
+    enc_alu_ri(4, REG_R9, 510)
+    let p_mru = enc_lea_rip(REG_R10)
+    x64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    enc_store64_sib(REG_R10, REG_R9, 8, 0, REG_R8)
+    enc_store64_sib(REG_R10, REG_R9, 8, 8, REG_R11)
+
+    // .fast_ret
+    let fast_ret_off = g_code.len
+    if j_fr0 >= 0 { buf_patch32(&g_code, j_fr0, fast_ret_off - (j_fr0 + 4)) }
+    if j_fr1 >= 0 { buf_patch32(&g_code, j_fr1, fast_ret_off - (j_fr1 + 4)) }
+    buf_patch32(&g_code, j_fr2, fast_ret_off - (j_fr2 + 4))
+    if j_fr3 >= 0 { buf_patch32(&g_code, j_fr3, fast_ret_off - (j_fr3 + 4)) }
+    if j_fr4 >= 0 { buf_patch32(&g_code, j_fr4, fast_ret_off - (j_fr4 + 4)) }
+    enc_pop(REG_RBX)
+    enc_pop(REG_R10)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    enc_ret()
+
+    // .slow: full caller-saved GPR (+ XMM/YMM when save_vecs) preservation around __ficsh_rt_check_access
+    let slow_off = g_code.len
+    buf_patch32(&g_code, s0, slow_off - (s0 + 4))
+    buf_patch32(&g_code, s1, slow_off - (s1 + 4))
+    buf_patch32(&g_code, s2, slow_off - (s2 + 4))
+    buf_patch32(&g_code, s3, slow_off - (s3 + 4))
+    buf_patch32(&g_code, s4, slow_off - (s4 + 4))
+    buf_patch32(&g_code, s5, slow_off - (s5 + 4))
+    buf_patch32(&g_code, s6, slow_off - (s6 + 4))
+    buf_patch32(&g_code, s7, slow_off - (s7 + 4))
+    buf_patch32(&g_code, s8, slow_off - (s8 + 4))
+    buf_patch32(&g_code, s9, slow_off - (s9 + 4))
+    if s10 >= 0 { buf_patch32(&g_code, s10, slow_off - (s10 + 4)) }
+    if s11 >= 0 { buf_patch32(&g_code, s11, slow_off - (s11 + 4)) }
+    if s12 >= 0 { buf_patch32(&g_code, s12, slow_off - (s12 + 4)) }
+    if sg1 >= 0 { buf_patch32(&g_code, sg1, slow_off - (sg1 + 4)) }
+    if sg2 >= 0 { buf_patch32(&g_code, sg2, slow_off - (sg2 + 4)) }
+    if sg3 >= 0 { buf_patch32(&g_code, sg3, slow_off - (sg3 + 4)) }
+    if sg4 >= 0 { buf_patch32(&g_code, sg4, slow_off - (sg4 + 4)) }
+    if sg5 >= 0 { buf_patch32(&g_code, sg5, slow_off - (sg5 + 4)) }
+    if sg9 >= 0 { buf_patch32(&g_code, sg9, slow_off - (sg9 + 4)) }
+
+    let save_vecs = (vec_mode != 0)
+    let use_avx2  = (vec_mode == 2)
+    if is_win {
+        var sp_adj: i64 = 40                   // 32 shadow + 8 align (RSP % 16 == 0)
+        if save_vecs {
+            sp_adj = 136                       // 32 shadow + 96 xmm0..5 + 8 align
+            if use_avx2 { sp_adj = 552 }       // 32 shadow + 512 ymm0..15 + 8 align
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(true, use_avx2, 32) }
+        enc_mov_rr(REG_R8, REG_RDX)            // line
+        enc_mov_rr(REG_RDX, REG_RCX)           // cold_asz
+        enc_mov_rr(REG_RCX, REG_RAX)           // p
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
+        if save_vecs { x64_emit_restore_caller_vecs(true, use_avx2, 32) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_RSI)
+        enc_push(REG_RDI)                      // RSP % 16 == 8
+        var sp_adj: i64 = 8                    // 8 align (RSP % 16 == 0)
+        if save_vecs {
+            sp_adj = 264                       // 256 xmm0..15 + 8 align
+            if use_avx2 { sp_adj = 520 }       // 512 ymm0..15 + 8 align
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(false, use_avx2, 0) }
+        enc_mov_rr(REG_RDI, REG_RAX)           // p
+        enc_mov_rr(REG_RSI, REG_RCX)           // cold_asz (RDX is already line)
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_access)
+        if save_vecs { x64_emit_restore_caller_vecs(false, use_avx2, 0) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_RDI)
+        enc_pop(REG_RSI)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    }
+    return entry_off
+}
+
+// Emit shared module-global custom-ABI BiBOP ProvCheck trampoline (vec_mode: 0=GPR, 1=SSE2, 2=AVX2):
+//   Entry: R11 = bp, RAX = dp, RCX = cold_asz (0=arith, <0 write, >0 read), RDX = line; RSP % 16 == 8.
+//   out_hint_off[0] receives strict-only PRF_PB_HINT pre-entry (skips stk_active check for non-LeaLocal const struct offsets).
+fn x64_emit_bibop_prov_trampoline(is_win: bool, vec_mode: i64, out_hint_off: *i64) -> i64 {
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let hint_entry_off = g_code.len
+    out_hint_off[0] = hint_entry_off
+    enc_push(REG_R8)                           // 1 temp reg (8B -> RSP % 16 == 0)
+    enc_alu_rr(0x85, REG_R11, REG_R11)         // bp == 0?
+    let j_h_go = enc_jcc_rel32(4)              // jz .go
+    let j_h_skip = enc_jmp_rel32()             // jmp .after_stk (strict PRF_PB_HINT ignores stk_active)
+
+    while (g_code.len & 15) != 0 { enc_nop() }
+    let entry_off = g_code.len
+
+    // Step 0: sound range bailout when bp != 0, stk_active == 0, and neither bp nor [dp, dp+acc_n) overlaps [min_addr, max_addr)
+    enc_push(REG_R8)                           // 1 temp reg (8B -> RSP % 16 == 0)
+    enc_alu_rr(0x85, REG_R11, REG_R11)         // bp == 0?
+    let j_go0 = enc_jcc_rel32(4)               // jz .go
+    let p_sa = enc_mov_r64_rip(REG_R8)
+    x64_add_global_reloc(p_sa, g_rt_gl_stk_active)
+    enc_alu_rr(0x85, REG_R8, REG_R8)           // stk_active != 0?
+    let j_go1 = enc_jcc_rel32(5)               // jnz .go
+    buf_patch32(&g_code, j_h_skip, g_code.len - (j_h_skip + 4))
+    let p_mx = enc_mov_r64_rip(REG_R8)
+    x64_add_global_reloc(p_mx, g_rt_gl_max_addr)
+    enc_alu_rr(0x85, REG_R8, REG_R8)           // max_addr == 0?
+    let j_ret0 = enc_jcc_rel32(4)              // jz .ret_direct
+    enc_alu_rr(0x39, REG_R11, REG_R8)          // cmp bp, max_addr
+    let j_bp_hi = enc_jcc_rel32(3)             // jae .chk_dp
+    let p_mn0 = enc_cmp_r64_rip(REG_R11)       // cmp bp, [min_addr]
+    x64_add_global_reloc(p_mn0, g_rt_gl_min_addr)
+    let j_go2 = enc_jcc_rel32(3)               // jae .go (bp in [min, max))
+    buf_patch32(&g_code, j_bp_hi, g_code.len - (j_bp_hi + 4))
+    enc_mov_rr(REG_R8, REG_RCX)
+    enc_alu_rr(0x85, REG_R8, REG_R8)
+    let j_pos0 = enc_jcc_rel32(9)              // jns
+    enc_neg(REG_R8)
+    buf_patch32(&g_code, j_pos0, g_code.len - (j_pos0 + 4))
+    enc_alu_rr(0x01, REG_R8, REG_RAX)          // r8 = dp + acc_n
+    let j_go3 = enc_jcc_rel32(2)               // jc .go (wrap!)
+    let p_mx1 = enc_cmp_r64_rip(REG_RAX)       // cmp dp, [max_addr]
+    x64_add_global_reloc(p_mx1, g_rt_gl_max_addr)
+    let j_ret1 = enc_jcc_rel32(3)              // jae .ret_direct (dp >= max_addr, no wrap)
+    let p_mn1 = enc_cmp_r64_rip(REG_R8)        // cmp dp + acc_n, [min_addr]
+    x64_add_global_reloc(p_mn1, g_rt_gl_min_addr)
+    let j_ret2 = enc_jcc_rel32(2)              // jb .ret_direct (dp + acc_n < min_addr)
+    let j_go4 = enc_jmp_rel32()
+    let ret_direct_off = g_code.len
+    buf_patch32(&g_code, j_ret0, ret_direct_off - (j_ret0 + 4))
+    buf_patch32(&g_code, j_ret1, ret_direct_off - (j_ret1 + 4))
+    buf_patch32(&g_code, j_ret2, ret_direct_off - (j_ret2 + 4))
+    enc_pop(REG_R8)
+    enc_ret()
+
+    // .go: R8 is ALREADY pushed! Push remaining 4 regs (total 5 = 40B -> RSP % 16 == 0); [rsp] == bp
+    let go_off = g_code.len
+    buf_patch32(&g_code, j_h_go, go_off - (j_h_go + 4))
+    buf_patch32(&g_code, j_go0, go_off - (j_go0 + 4))
+    buf_patch32(&g_code, j_go1, go_off - (j_go1 + 4))
+    buf_patch32(&g_code, j_go2, go_off - (j_go2 + 4))
+    buf_patch32(&g_code, j_go3, go_off - (j_go3 + 4))
+    buf_patch32(&g_code, j_go4, go_off - (j_go4 + 4))
+    enc_push(REG_R9)
+    enc_push(REG_R10)
+    enc_push(REG_RBX)
+    enc_push(REG_R11)
+
+    // Tier-1 BiBOP bitmap check on bp (R11)
+    enc_mov_rr(REG_R8, REG_R11)
+    enc_alu_ri(4, REG_R8, -65536)              // r8 = slab = bp & ~65535
+    let p_bb = enc_mov_r64_rip(REG_R9)
+    x64_add_global_reloc(p_bb, g_rt_gl_bibop_bm_base)
+    enc_test_ri(REG_R9, 1)
+    let s0 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_RBX, REG_R8)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)
+    let s1 = enc_jcc_rel32(2)
+    enc_shift_imm(5, REG_RBX, 16)
+    enc_alu_ri(7, REG_RBX, 524288)
+    let s2 = enc_jcc_rel32(3)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_shift_imm(5, REG_R10, 6)
+    let p_bm = enc_lea_rip(REG_R9)
+    x64_add_global_reloc(p_bm, g_rt_gl_bibop_bm)
+    enc_load64_sib(REG_R9, REG_R9, REG_R10, 8, 0)
+    enc_bt_rr(REG_R9, REG_RBX)
+    let s3 = enc_jcc_rel32(3)
+
+    // BiBOP slot lookup on bp (R11)
+    var mp_shift: i64 = 4
+    if g_mem_mode >= 4 { mp_shift = 5 }
+    enc_mov_rr(REG_R9, REG_R11)
+    enc_alu_rr(0x29, REG_R9, REG_R8)           // bp - slab
+    enc_load64(REG_RBX, REG_R8, 16)            // bh[2] = data_off
+    enc_alu_rr(0x29, REG_R9, REG_RBX)          // rel_bp = bp - slab - data_off
+    let s4 = enc_jcc_rel32(2)
+    enc_load64(REG_R10, REG_R8, 40)            // bh[5] = recip40
+    enc_imul_rr(REG_R10, REG_R9)
+    enc_shift_imm(5, REG_R10, 40)              // r10 = idx
+    enc_load64(REG_RBX, REG_R8, 24)            // bh[3] = slot_cnt
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    let s5 = enc_jcc_rel32(3)
+    enc_load64(REG_RBX, REG_R8, 8)             // bh[1] = block_sz
+    enc_imul_rr(REG_RBX, REG_R10)              // idx * block_sz (USER_HDR_OFF = 0)
+    enc_alu_rr(0x29, REG_R9, REG_RBX)          // r9 = off_bp = bp - ubase
+    let s6 = enc_jcc_rel32(2)
+    enc_shift_imm(4, REG_R10, mp_shift)
+    enc_lea_sib(REG_R8, REG_R8, REG_R10, 1, 128) // r8 = mp
+    enc_load64(REG_R10, REG_R8, 0)             // r10 = meta
+    enc_mov_rr(REG_RBX, REG_R10)
+    enc_shift_imm(5, REG_RBX, 16)
+    enc_alu_ri(4, REG_RBX, 3)
+    enc_alu_ri(7, REG_RBX, 1)
+    let s7 = enc_jcc_rel32(5)                  // st != 1
+    enc_mov_rr(REG_RBX, REG_R10)
+    enc_alu_ri(4, REG_RBX, 65535)              // rbx = req_sz = meta & 65535
+    enc_alu_rr(0x39, REG_R9, REG_RBX)          // verify bp - ubase < req_sz
+    let s8 = enc_jcc_rel32(3)                  // jae .slow
+
+    // Compute ubase = bp - off_bp, then off_dp = dp - ubase (in R9), req_sz -> R11
+    enc_alu_rr(0x29, REG_R11, REG_R9)          // r11 = ubase
+    enc_mov_rr(REG_R9, REG_RAX)                // dp
+    enc_alu_rr(0x29, REG_R9, REG_R11)          // r9 = off_dp = dp - ubase
+    let s9 = enc_jcc_rel32(2)                  // jb .slow (dp < ubase)
+    enc_mov_rr(REG_R11, REG_RBX)               // r11 = req_sz
+
+    // Check cold_asz == 0 (one-past-end pointer arithmetic)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_acc = enc_jcc_rel32(5)               // jnz .has_acc
+    enc_alu_rr(0x39, REG_R9, REG_R11)          // off_dp <= req_sz?
+    let s10 = enc_jcc_rel32(7)                 // ja .slow
+    let j_fr0 = enc_jmp_rel32()
+
+    // .has_acc: off_dp + acc_n <= req_sz
+    buf_patch32(&g_code, j_acc, g_code.len - (j_acc + 4))
+    enc_mov_rr(REG_RBX, REG_RCX)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let j_pos1 = enc_jcc_rel32(9)
+    enc_neg(REG_RBX)
+    buf_patch32(&g_code, j_pos1, g_code.len - (j_pos1 + 4))
+    enc_alu_rr(0x01, REG_RBX, REG_R9)          // rbx = off_dp + acc_n
+    let s11 = enc_jcc_rel32(2)                 // jc .slow
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let s12 = enc_jcc_rel32(7)                 // ja .slow
+
+    // Check init_all vs inline req_sz <= 32 vs ST slab_bm req_sz > 32
+    // Omitted completely when SAN_UNINIT == 0 (e.g. --memory=verified): fall directly into .hit_init_all!
+    var j_ia: i64 = -1
+    var j_prom: i64 = -1
+    var j_fr1: i64 = -1
+    var j_fr2: i64 = -1
+    var j_fr4: i64 = -1
+    var j_fr5: i64 = -1
+    var s13: i64 = -1
+    var s14: i64 = -1
+    var s15: i64 = -1
+    var sg1: i64 = -1
+    var sg2: i64 = -1
+    var sg3: i64 = -1
+    var sg4: i64 = -1
+    var sg5: i64 = -1
+    var sg9: i64 = -1
+    if (g_san_flags & SAN_UNINIT) != 0 {
+    enc_test_ri(REG_R10, 262144)
+    j_ia = enc_jcc_rel32(5)
+    enc_alu_ri(7, REG_R11, 32)
+    let j_gt32 = enc_jcc_rel32(7)
+
+    enc_mov_rr(REG_R10, REG_RCX)
+    enc_alu_rr(0x29, REG_RBX, REG_R9)          // acc_n
+    enc_mov_rr(REG_RCX, REG_RBX)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)
+    enc_mov_rr(REG_RCX, REG_R9)                // off_dp
+    enc_shift_cl(4, REG_RBX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_wr = enc_jcc_rel32(8)
+    enc_load32_u(REG_R10, REG_R8, 4)
+    enc_alu_rr(0x21, REG_R10, REG_RBX)
+    enc_alu_rr(0x39, REG_R10, REG_RBX)
+    s14 = enc_jcc_rel32(5)
+    j_fr1 = enc_jmp_rel32()
+
+    buf_patch32(&g_code, j_wr, g_code.len - (j_wr + 4))
+    let p_mt0 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt0, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    s15 = enc_jcc_rel32(5)
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_shift_imm(4, REG_RBX, 32)
+    enc_alu_rr(0x09, REG_R10, REG_RBX)
+    enc_alu_ri(1, REG_R10, 536870912)
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_cl(4, REG_RBX)
+    enc_alu_ri(5, REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 32)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_alu_rr(0x21, REG_RCX, REG_RBX)
+    enc_alu_rr(0x39, REG_RCX, REG_RBX)
+    let j_part = enc_jcc_rel32(5)
+    enc_alu_ri(1, REG_R10, 262144)
+    enc_store64(REG_R8, 0, REG_R10)
+    j_prom = enc_jmp_rel32()
+    buf_patch32(&g_code, j_part, g_code.len - (j_part + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    j_fr2 = enc_jmp_rel32()
+
+    // .gt32: BiBOP 16-bit init_pref check (ST & MT safe) + ST in-slab bitmap fast path!
+    buf_patch32(&g_code, j_gt32, g_code.len - (j_gt32 + 4))
+    enc_shift_imm(5, REG_R10, 32)              // r10 = init_pref (0..65535)
+    enc_alu_rr(0x39, REG_RBX, REG_R10)         // cmp (off_dp + acc_n), init_pref
+    let j_pref = enc_jcc_rel32(6)              // jbe .hit_pref
+    let p_mt_gt = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt_gt, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    s13 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_R10, REG_RBX)
+    enc_alu_rr(0x29, REG_R10, REG_R9)
+    enc_alu_ri(7, REG_R10, 8)
+    sg1 = enc_jcc_rel32(7)
+    enc_mov_rr(REG_R11, REG_R9)
+    enc_alu_ri(4, REG_R11, 63)
+    enc_alu_rr(0x01, REG_R11, REG_R10)
+    enc_alu_ri(7, REG_R11, 64)
+    sg2 = enc_jcc_rel32(7)
+    enc_mov_rr(REG_R11, REG_RCX)
+    enc_mov_rr(REG_RCX, REG_R10)
+    enc_mov_ri64(REG_R10, 1)
+    enc_shift_cl(4, REG_R10)
+    enc_alu_ri(5, REG_R10, 1)
+    enc_mov_rr(REG_RCX, REG_R9)
+    enc_shift_cl(4, REG_R10)
+    enc_mov_rr(REG_RCX, REG_R11)
+    enc_alu_rr(0x85, REG_RCX, REG_RCX)
+    let j_gt_wr = enc_jcc_rel32(8)
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 128)
+    enc_shift_imm(5, REG_R8, mp_shift)
+    enc_load32_u(REG_RBX, REG_R11, 36)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    sg3 = enc_jcc_rel32(4)
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    sg4 = enc_jcc_rel32(4)
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)
+    enc_shift_imm(5, REG_R9, 6)
+    enc_load64_sib(REG_R11, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x21, REG_R11, REG_R10)
+    enc_alu_rr(0x39, REG_R11, REG_R10)
+    sg5 = enc_jcc_rel32(5)
+    j_fr4 = enc_jmp_rel32()
+    buf_patch32(&g_code, j_gt_wr, g_code.len - (j_gt_wr + 4))
+    enc_push(REG_R8)
+    enc_push(REG_R9)
+    enc_push(REG_RBX)
+    enc_load64(REG_R11, REG_R8, 0)
+    enc_alu_ri(4, REG_R11, 65535)
+    enc_shift_imm(5, REG_R9, 6)
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let j_nlst = enc_jcc_rel32(5)
+    enc_mov_ri64(REG_RBX, 1)
+    enc_shift_imm(4, REG_RBX, 63)
+    enc_alu_rr(0x09, REG_R9, REG_RBX)
+    buf_patch32(&g_code, j_nlst, g_code.len - (j_nlst + 4))
+    enc_mov_rr(REG_R11, REG_R8)
+    enc_alu_ri(4, REG_R11, -65536)
+    enc_alu_rr(0x29, REG_R8, REG_R11)
+    enc_alu_ri(5, REG_R8, 128)
+    enc_shift_imm(5, REG_R8, mp_shift)
+    enc_load32_u(REG_RBX, REG_R11, 36)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg6 = enc_jcc_rel32(4)
+    enc_imul_rr(REG_R8, REG_RBX)
+    enc_load32_u(REG_RBX, REG_R11, 32)
+    enc_alu_rr(0x85, REG_RBX, REG_RBX)
+    let sg7 = enc_jcc_rel32(4)
+    enc_alu_rr(0x01, REG_R11, REG_RBX)
+    enc_alu_rr(0x01, REG_R11, REG_R8)
+    enc_alu_rr(0x85, REG_R9, REG_R9)
+    let j_npro = enc_jcc_rel32(9)
+    enc_load64(REG_RBX, REG_R11, 0)
+    enc_test_ri(REG_RBX, 2)
+    let sg8 = enc_jcc_rel32(5)
+    enc_alu_ri(4, REG_R9, 255)
+    buf_patch32(&g_code, j_npro, g_code.len - (j_npro + 4))
+    enc_load64_sib(REG_RBX, REG_R11, REG_R9, 8, 0)
+    enc_alu_rr(0x09, REG_RBX, REG_R10)
+    enc_store64_sib(REG_R11, REG_R9, 8, 0, REG_RBX)
+    enc_pop(REG_RBX)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    enc_load64(REG_R10, REG_R8, 0)
+    enc_alu_ri(1, REG_R10, 1610612736)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_shift_imm(5, REG_R11, 32)              // old_pref
+    enc_alu_rr(0x39, REG_R9, REG_R11)          // off_dp <= old_pref?
+    let j_np0 = enc_jcc_rel32(7)               // ja .gt_wr_store
+    enc_alu_rr(0x39, REG_RBX, REG_R11)         // off_dp + acc_n > old_pref?
+    let j_np1 = enc_jcc_rel32(6)               // jbe .gt_wr_store
+    enc_mov_rr(REG_R11, REG_RBX)
+    enc_shift_imm(4, REG_R11, 32)
+    enc_mov32_rr(REG_R10, REG_R10)
+    enc_alu_rr(0x09, REG_R10, REG_R11)
+    enc_mov_rr(REG_R11, REG_R10)
+    enc_alu_ri(4, REG_R11, 65535)
+    enc_alu_rr(0x39, REG_RBX, REG_R11)
+    let j_np2 = enc_jcc_rel32(2)               // jb .gt_wr_store
+    enc_alu_ri(1, REG_R10, 262144)             // promote init_all
+    let gt_wr_store_off = g_code.len
+    buf_patch32(&g_code, j_np0, gt_wr_store_off - (j_np0 + 4))
+    buf_patch32(&g_code, j_np1, gt_wr_store_off - (j_np1 + 4))
+    buf_patch32(&g_code, j_np2, gt_wr_store_off - (j_np2 + 4))
+    enc_store64(REG_R8, 0, REG_R10)
+    j_fr5 = enc_jmp_rel32()
+    let gt_pop_slow_off = g_code.len
+    buf_patch32(&g_code, sg6, gt_pop_slow_off - (sg6 + 4))
+    buf_patch32(&g_code, sg7, gt_pop_slow_off - (sg7 + 4))
+    buf_patch32(&g_code, sg8, gt_pop_slow_off - (sg8 + 4))
+    enc_pop(REG_RBX)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    sg9 = enc_jmp_rel32()
+
+    // .hit_pref: fall through into .hit_init_all with R11 = init_pref
+    let hit_pref_off = g_code.len
+    buf_patch32(&g_code, j_pref, hit_pref_off - (j_pref + 4))
+    enc_mov_rr(REG_R11, REG_R10)
+    }
+
+    // .hit_init_all: populate L1 MRU keyed by bp ([rsp]) with (ubase = dp - off_dp, req_sz/init_pref = R11)
+    let hit_ia_off = g_code.len
+    if j_ia >= 0 { buf_patch32(&g_code, j_ia, hit_ia_off - (j_ia + 4)) }
+    if j_prom >= 0 { buf_patch32(&g_code, j_prom, hit_ia_off - (j_prom + 4)) }
+    let p_mt1 = enc_mov_r64_rip(REG_R10)
+    x64_add_global_reloc(p_mt1, g_rt_gl_mt_on)
+    enc_alu_rr(0x85, REG_R10, REG_R10)
+    let j_fr3 = enc_jcc_rel32(5)
+    enc_mov_rr(REG_R8, REG_RAX)
+    enc_alu_rr(0x29, REG_R8, REG_R9)           // ubase = dp - off_dp
+    enc_load64(REG_R9, REG_RSP, 0)             // bp
+    enc_shift_imm(5, REG_R9, 12)
+    enc_imul_rri(REG_R9, REG_R9, 69905)
+    enc_shift_imm(5, REG_R9, 15)
+    enc_alu_ri(4, REG_R9, 510)
+    let p_mru = enc_lea_rip(REG_R10)
+    x64_add_global_reloc(p_mru, g_rt_gl_mru_base)
+    enc_store64_sib(REG_R10, REG_R9, 8, 0, REG_R8)
+    enc_store64_sib(REG_R10, REG_R9, 8, 8, REG_R11)
+
+    let fast_ret_off = g_code.len
+    buf_patch32(&g_code, j_fr0, fast_ret_off - (j_fr0 + 4))
+    if j_fr1 >= 0 { buf_patch32(&g_code, j_fr1, fast_ret_off - (j_fr1 + 4)) }
+    if j_fr2 >= 0 { buf_patch32(&g_code, j_fr2, fast_ret_off - (j_fr2 + 4)) }
+    buf_patch32(&g_code, j_fr3, fast_ret_off - (j_fr3 + 4))
+    if j_fr4 >= 0 { buf_patch32(&g_code, j_fr4, fast_ret_off - (j_fr4 + 4)) }
+    if j_fr5 >= 0 { buf_patch32(&g_code, j_fr5, fast_ret_off - (j_fr5 + 4)) }
+    enc_pop(REG_R11)
+    enc_pop(REG_RBX)
+    enc_pop(REG_R10)
+    enc_pop(REG_R9)
+    enc_pop(REG_R8)
+    enc_ret()
+
+    // .slow: RSP % 16 == 0, [rsp] == bp, RAX == dp, RCX == cold_asz, RDX == line
+    let slow_off = g_code.len
+    buf_patch32(&g_code, s0, slow_off - (s0 + 4))
+    buf_patch32(&g_code, s1, slow_off - (s1 + 4))
+    buf_patch32(&g_code, s2, slow_off - (s2 + 4))
+    buf_patch32(&g_code, s3, slow_off - (s3 + 4))
+    buf_patch32(&g_code, s4, slow_off - (s4 + 4))
+    buf_patch32(&g_code, s5, slow_off - (s5 + 4))
+    buf_patch32(&g_code, s6, slow_off - (s6 + 4))
+    buf_patch32(&g_code, s7, slow_off - (s7 + 4))
+    buf_patch32(&g_code, s8, slow_off - (s8 + 4))
+    buf_patch32(&g_code, s9, slow_off - (s9 + 4))
+    buf_patch32(&g_code, s10, slow_off - (s10 + 4))
+    buf_patch32(&g_code, s11, slow_off - (s11 + 4))
+    buf_patch32(&g_code, s12, slow_off - (s12 + 4))
+    if s13 >= 0 { buf_patch32(&g_code, s13, slow_off - (s13 + 4)) }
+    if s14 >= 0 { buf_patch32(&g_code, s14, slow_off - (s14 + 4)) }
+    if s15 >= 0 { buf_patch32(&g_code, s15, slow_off - (s15 + 4)) }
+    if sg1 >= 0 { buf_patch32(&g_code, sg1, slow_off - (sg1 + 4)) }
+    if sg2 >= 0 { buf_patch32(&g_code, sg2, slow_off - (sg2 + 4)) }
+    if sg3 >= 0 { buf_patch32(&g_code, sg3, slow_off - (sg3 + 4)) }
+    if sg4 >= 0 { buf_patch32(&g_code, sg4, slow_off - (sg4 + 4)) }
+    if sg5 >= 0 { buf_patch32(&g_code, sg5, slow_off - (sg5 + 4)) }
+    if sg9 >= 0 { buf_patch32(&g_code, sg9, slow_off - (sg9 + 4)) }
+
+    let save_vecs = (vec_mode != 0)
+    let use_avx2  = (vec_mode == 2)
+    if is_win {
+        var sp_adj: i64 = 32                   // 32 shadow (RSP % 16 == 0)
+        if save_vecs {
+            sp_adj = 128                       // 32 shadow + 96 xmm0..5
+            if use_avx2 { sp_adj = 544 }       // 32 shadow + 512 ymm0..15
+        }
+        enc_alu_ri(5, REG_RSP, sp_adj)
+        if save_vecs { x64_emit_save_caller_vecs(true, use_avx2, 32) }
+        enc_mov_rr(REG_R8, REG_RCX)            // cold_asz
+        enc_mov_rr(REG_R9, REG_RDX)            // line
+        enc_mov_rr(REG_RDX, REG_RAX)           // dp
+        enc_load64(REG_RCX, REG_RSP, sp_adj)   // bp
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        if save_vecs { x64_emit_restore_caller_vecs(true, use_avx2, 32) }
+        enc_alu_ri(0, REG_RSP, sp_adj)
+        enc_pop(REG_R11)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    } else {
+        enc_push(REG_RSI)
+        enc_push(REG_RDI)                      // RSP % 16 == 0, bp at [rsp + 16]
+        var sp_adj: i64 = 0                    // RSP % 16 == 0 already!
+        if save_vecs {
+            sp_adj = 256                       // 256 xmm0..15
+            if use_avx2 { sp_adj = 512 }       // 512 ymm0..15
+        }
+        if sp_adj > 0 { enc_alu_ri(5, REG_RSP, sp_adj) }
+        if save_vecs { x64_emit_save_caller_vecs(false, use_avx2, 0) }
+        enc_mov_rr(REG_R11, REG_RCX)           // cold_asz
+        enc_mov_rr(REG_RCX, REG_RDX)           // line
+        enc_mov_rr(REG_RDX, REG_R11)           // cold_asz
+        enc_mov_rr(REG_RSI, REG_RAX)           // dp
+        enc_load64(REG_RDI, REG_RSP, sp_adj + 16) // bp
+        enc_mov_ri64(REG_RAX, 0)
+        let pc = enc_call_rel32()
+        add_reloc(RelocKind.FnCall, pc, g_rt_fn_check_prov)
+        if save_vecs { x64_emit_restore_caller_vecs(false, use_avx2, 0) }
+        if sp_adj > 0 { enc_alu_ri(0, REG_RSP, sp_adj) }
+        enc_pop(REG_RDI)
+        enc_pop(REG_RSI)
+        enc_pop(REG_R11)
+        enc_pop(REG_RBX)
+        enc_pop(REG_R10)
+        enc_pop(REG_R9)
+        enc_pop(REG_R8)
+        enc_ret()
+    }
+    return entry_off
+}
+
+var g_x64_ro_fneg32_off: i64 = -1
+var g_x64_ro_fneg64_off: i64 = -1
+
+// --- Emit Entry Point (_start) & Codegen All Functions ---
+fn codegen_program_x64() {
+    g_x64_ro_fneg32_off = -1
+    g_x64_ro_fneg64_off = -1
+    g_x64_bibop_mc_off = -1
+    g_x64_bibop_mc_gpr_off = -1
+    g_x64_bibop_mc_avx_off = -1
+    g_x64_bibop_pc_off = -1
+    g_x64_bibop_pc_gpr_off = -1
+    g_x64_bibop_pc_avx_off = -1
+    g_x64_bibop_pch_off = -1
+    g_x64_bibop_pch_gpr_off = -1
+    g_x64_bibop_pch_avx_off = -1
+    g_x64_mcr_off = -1
+    g_x64_mcr_gpr_off = -1
+    g_x64_mcr_avx_off = -1
+    g_x64_fb_fp_off = -1
+    g_x64_fb_gpr_off = -1
+    g_x64_fb_avx_off = -1
+    if g_emit_shared == 0 && g_main_fn_idx < 0 {
+        die_msg("no main() function defined")
+    }
+
+    // On Windows PE32+, automatically import kernel32.dll!ExitProcess for clean exit
+    g_win_exit_ext_idx = -1
+    if g_emit_shared == 0 && g_target_os == OS_WINDOWS {
+        g_win_exit_ext_idx = extern_fn_add(
+            fnv1a_cstr("__ficsh_win_ExitProcess"),
+            "ExitProcess",
+            "kernel32.dll",
+            TID_VOID,
+            AbiKind.Win64
+        )
+    }
+
+    // Resolve optional Win64 CRT argc/argv helper (works in both --memory=off and --memory>=fast)
+    if g_emit_shared == 0 && g_target_os == OS_WINDOWS {
+        g_rt_fn_win_init_args = func_find(fnv1a_cstr("__ficsh_crt_win_init_args"))
+    }
+
+    // Emit _start at g_code offset 0 (omitted for --shared libraries)
+    if g_emit_shared == 0 {
+        if g_target_os == OS_WINDOWS {
+            // Windows x64 entry: parse GetCommandLineA when main takes (argc, argv), else pass (0, null)
+            if g_funcs[g_main_fn_idx].param_cnt > 0 && g_rt_fn_win_init_args >= 0 {
+                enc_alu_ri(5, REG_RSP, 56)           // 32B shadow + 8B argv_out + 16B aligned
+                enc_lea_disp(REG_RCX, REG_RSP, 32)   // &argv_out
+                let p_args = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_args, g_rt_fn_win_init_args)
+                enc_mov_rr(REG_RCX, REG_RAX)         // argc
+                enc_load64(REG_RDX, REG_RSP, 32)     // argv
+            } else {
+                enc_alu_ri(5, REG_RSP, 40)
+                enc_mov_ri64(REG_RCX, 0)
+                enc_mov_ri64(REG_RDX, 0)
+            }
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RCX, REG_RAX)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
+            enc_mov32_rr(REG_RCX, REG_RAX)
+            let p_exit = enc_call_rip_ind()
+            add_reloc(RelocKind.ImportSlot, p_exit, g_ext_fns[g_win_exit_ext_idx].got_slot_idx)
+            enc_int3()
+        } else if g_target_os == OS_MACOS {
+            // macOS x86-64 LC_MAIN entry: dyld calls _start(argc in rdi, argv in rsi) as a C fn
+            // RSP is 8 mod 16 on entry -> push rbp aligns stack to 16 bytes for calls.
+            enc_push(REG_RBP)
+            enc_mov_rr(REG_RBP, REG_RSP)
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RDI, REG_RAX)
+                enc_mov_ri64(REG_RAX, 0)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
+            enc_pop(REG_RBP)
+            enc_ret()
+        } else {
+            // Linux x86-64 entry: mov rdi,[rsp]; lea rsi,[rsp+8]; and rsp,-16; call main; [call on_exit]; mov rdi,rax; mov eax,231; syscall
+            enc_load64(REG_RDI, REG_RSP, 0)
+            enc_lea_disp(REG_RSI, REG_RSP, 8)
+            enc_alu_ri(4, REG_RSP, -16) // and rsp, -16
+            let p_main = enc_call_rel32()
+            add_reloc(RelocKind.FnCall, p_main, g_main_fn_idx)
+            if g_mem_mode >= 1 && g_rt_program_has_allocs != 0 && g_rt_fn_on_exit >= 0 {
+                enc_mov_rr(REG_RDI, REG_RAX)
+                enc_mov_ri64(REG_RAX, 0)
+                let p_rt_ex = enc_call_rel32()
+                add_reloc(RelocKind.FnCall, p_rt_ex, g_rt_fn_on_exit)
+            }
+            enc_mov_rr(REG_RDI, REG_RAX)
+            enc_mov_ri64(REG_RAX, 231)  // SYS_exit_group (clean for both static & dynamic/threaded)
+            enc_syscall()
+        }
+    }
+
+    // Emit ONLY demanded module-global shared custom-ABI BiBOP/MemCheckRange trampolines (GPR / SSE2 / AVX2!)
+    if g_mem_mode >= 2 && g_tramp_need != 0 && g_rt_gl_mru_base >= 0 && g_rt_gl_bibop_bm >= 0 &&
+       g_rt_gl_bibop_bm_base >= 0 && g_rt_gl_mt_on >= 0 {
+        let tgt_win = (g_target_os == OS_WINDOWS)
+        let has_avx = cpu_has(CPU_FEAT_AVX)
+        if g_rt_fn_check_access >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 {
+            if (g_tramp_need & TRAMP_MC_FP) != 0 {
+                g_x64_bibop_mc_off = x64_emit_bibop_check_trampoline(tgt_win, 1)
+            }
+            if (g_tramp_need & TRAMP_MC_GPR) != 0 {
+                g_x64_bibop_mc_gpr_off = x64_emit_bibop_check_trampoline(tgt_win, 0)
+            }
+            if has_avx && (g_tramp_need & TRAMP_MC_AVX) != 0 {
+                g_x64_bibop_mc_avx_off = x64_emit_bibop_check_trampoline(tgt_win, 2)
+            }
+        }
+        if g_rt_fn_check_prov >= 0 && g_rt_gl_min_addr >= 0 && g_rt_gl_max_addr >= 0 && g_rt_gl_stk_active >= 0 {
+            if (g_tramp_need & TRAMP_PC_FP) != 0 {
+                g_x64_bibop_pc_off = x64_emit_bibop_prov_trampoline(tgt_win, 1, &g_x64_bibop_pch_off)
+            }
+            if (g_tramp_need & TRAMP_PC_GPR) != 0 {
+                g_x64_bibop_pc_gpr_off = x64_emit_bibop_prov_trampoline(tgt_win, 0, &g_x64_bibop_pch_gpr_off)
+            }
+            if has_avx && (g_tramp_need & TRAMP_PC_AVX) != 0 {
+                g_x64_bibop_pc_avx_off = x64_emit_bibop_prov_trampoline(tgt_win, 2, &g_x64_bibop_pch_avx_off)
+            }
+        }
+        if g_rt_fn_check_range >= 0 {
+            if (g_tramp_need & TRAMP_MCR_FP) != 0 {
+                g_x64_mcr_off = x64_emit_check_range_trampoline(tgt_win, 1)
+            }
+            if (g_tramp_need & TRAMP_MCR_GPR) != 0 {
+                g_x64_mcr_gpr_off = x64_emit_check_range_trampoline(tgt_win, 0)
+            }
+            if has_avx && (g_tramp_need & TRAMP_MCR_AVX) != 0 {
+                g_x64_mcr_avx_off = x64_emit_check_range_trampoline(tgt_win, 2)
+            }
+        }
+        if g_rt_fn_fetch_bounds >= 0 {
+            if (g_tramp_need & TRAMP_FB_FP) != 0 {
+                g_x64_fb_fp_off = x64_emit_fetch_bounds_trampoline(tgt_win, 1)
+            }
+            if (g_tramp_need & TRAMP_FB_GPR) != 0 {
+                g_x64_fb_gpr_off = x64_emit_fetch_bounds_trampoline(tgt_win, 0)
+            }
+            if has_avx && (g_tramp_need & TRAMP_FB_AVX) != 0 {
+                g_x64_fb_avx_off = x64_emit_fetch_bounds_trampoline(tgt_win, 2)
+            }
+        }
+    }
+
+    // W1.3 Whole-Function Hot/Cold .text Partitioning:
+    // Pass 1 (Hot .text): user/stdlib functions (is_cold == 0 && is_runtime_fn == 0)
+    // Pass 2 (Cold .text): @cold functions and compiler-emitted slow runtime helpers
+    // Compute exact CFI range [g_cfi_first_fn .. g_cfi_last_fn] in exact emitted order!
+    g_cfi_first_fn = -1
+    g_cfi_last_fn = -1
+    var cfi_s: i64 = 0
+    while cfi_s < g_func_cnt {
+        if g_funcs[cfi_s].defined != 0 && g_funcs[cfi_s].is_live != 0 &&
+           g_funcs[cfi_s].is_cold == 0 && g_funcs[cfi_s].is_runtime_fn == 0 &&
+           g_funcs[cfi_s].addr_taken != 0 {
+            if g_cfi_first_fn < 0 { g_cfi_first_fn = cfi_s }
+            g_cfi_last_fn = cfi_s
+        }
+        cfi_s += 1
+    }
+    cfi_s = 0
+    while cfi_s < g_func_cnt {
+        if g_funcs[cfi_s].defined != 0 && g_funcs[cfi_s].is_live != 0 &&
+           (g_funcs[cfi_s].is_cold != 0 || g_funcs[cfi_s].is_runtime_fn != 0) &&
+           g_funcs[cfi_s].addr_taken != 0 {
+            if g_cfi_first_fn < 0 { g_cfi_first_fn = cfi_s }
+            g_cfi_last_fn = cfi_s
+        }
+        cfi_s += 1
+    }
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 &&
+           g_funcs[fi].is_cold == 0 && g_funcs[fi].is_runtime_fn == 0 {
+            codegen_fn(fi)
+        }
+        fi += 1
+    }
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 &&
+           (g_funcs[fi].is_cold != 0 || g_funcs[fi].is_runtime_fn != 0) {
+            codegen_fn(fi)
+        }
+        fi += 1
+    }
+}
+
+fn eprint_hex_byte(b: u8) {
+    let hex = "0123456789abcdef"
+    var out: [2]u8
+    out[0] = hex[((b as i64) >> 4) & 15]
+    out[1] = hex[(b as i64) & 15]
+    write_all(2, &out[0], 2)
+}
+
+fn asm_dump_program() {
+    eprint_cstr("=== MACHINE CODE SUMMARY (--dump-asm) ===\n")
+    eprint_cstr("Total .text bytes: "); eprint_i64(g_code.len); eprint_cstr("\n")
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            eprint_cstr("fn ")
+            if g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+                eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+            } else {
+                eprint_cstr("<anon>")
+            }
+            eprint_cstr("  off="); eprint_i64(g_funcs[fi].code_off)
+            eprint_cstr("  size="); eprint_i64(g_funcs[fi].code_size)
+            eprint_cstr(" B:\n  ")
+            var k: i64 = 0
+            while k < g_funcs[fi].code_size {
+                if k > 0 && (k & 15) == 0 { eprint_cstr("\n  ") }
+                eprint_hex_byte(g_code.data[g_funcs[fi].code_off + k])
+                eprint_cstr(" ")
+                k += 1
+            }
+            eprint_cstr("\n")
+        }
+        fi += 1
+    }
+}

@@ -1,0 +1,313 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- W2.1 Shared Reusable CFG, Cooper-Harvey-Kennedy DomTree & Natural LoopInfo ---
+fn opt_dom_dominates(a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 || a >= g_cfg_bb_cnt || b >= g_cfg_bb_cnt { return false }
+    if g_cfg_tin[a] <= 0 || g_cfg_tin[b] <= 0 { return false }
+    return g_cfg_tin[a] <= g_cfg_tin[b] && g_cfg_tout[b] <= g_cfg_tout[a]
+}
+
+fn opt_cfg_intersect(b1_in: i64, b2_in: i64) -> i64 {
+    var f1 = b1_in
+    var f2 = b2_in
+    while f1 != f2 {
+        while g_cfg_rpo_pos[f1] > g_cfg_rpo_pos[f2] {
+            f1 = g_cfg_idom[f1]
+            if f1 < 0 { return 0 }
+        }
+        while g_cfg_rpo_pos[f2] > g_cfg_rpo_pos[f1] {
+            f2 = g_cfg_idom[f2]
+            if f2 < 0 { return 0 }
+        }
+    }
+    return f1
+}
+
+fn opt_cfg_add_pred(dst_b: i64, src_b: i64) {
+    if dst_b < 0 || g_cfg_pred_cnt >= 4096 { return }
+    let e = g_cfg_pred_cnt
+    g_cfg_pred_cnt += 1
+    g_cfg_pred_to[e] = src_b
+    g_cfg_pred_next[e] = g_cfg_pred_head[dst_b]
+    g_cfg_pred_head[dst_b] = e
+}
+
+// Build CFG, RPO, Cooper-Harvey-Kennedy DomTree, Euler tin/tout, and (optionally) Natural LoopInfo.
+// Returns 1 on success, 0 if function is empty, contains Switch, or exceeds OPT_MAX_BB (2048).
+fn opt_cfg_build(fi: i64, need_loops: bool) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let lc    = g_funcs[fi].label_count
+    if cnt <= 0 { g_cfg_bb_cnt = 0; g_cfg_rpo_cnt = 0; return 0 }
+    if lc + 4 > g_cfg_lbl_bb_cap {
+        var nc = g_cfg_lbl_bb_cap
+        if nc < 256 { nc = 256 }
+        while nc < lc + 4 { nc = nc * 2 }
+        if g_cfg_lbl_bb != null {
+            g_cfg_lbl_bb = mmap_grow_buf(g_cfg_lbl_bb as *u8, g_cfg_lbl_bb_cap, sizeof(i64), nc, &g_cfg_lbl_bb_cap) as *i64
+        } else {
+            g_cfg_lbl_bb = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+            g_cfg_lbl_bb_cap = nc
+        }
+    }
+    var l0: i64 = 0
+    while l0 < lc { g_cfg_lbl_bb[l0] = -1; l0 += 1 }
+
+    // 1. Partition instructions into basic blocks
+    var bb: i64 = 0
+    var in_bb: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let op = g_ir[start + i].op
+        if op == IROp.Nop { i += 1; continue }
+        if op == IROp.Switch { g_cfg_bb_cnt = 0; g_cfg_rpo_cnt = 0; return 0 }
+        if op == IROp.Label {
+            if in_bb {
+                g_cfg_bb_end[bb] = i
+                bb += 1
+                in_bb = false
+            }
+            if bb >= OPT_MAX_BB { g_cfg_bb_cnt = 0; g_cfg_rpo_cnt = 0; return 0 }
+            g_cfg_bb_start[bb] = i
+            in_bb = true
+            let lid = g_ir[start + i].dst
+            if lid >= 0 && lid < lc { g_cfg_lbl_bb[lid] = bb }
+            i += 1
+            continue
+        }
+        if !in_bb {
+            if bb >= OPT_MAX_BB { g_cfg_bb_cnt = 0; g_cfg_rpo_cnt = 0; return 0 }
+            g_cfg_bb_start[bb] = i
+            in_bb = true
+        }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret {
+            g_cfg_bb_end[bb] = i + 1
+            bb += 1
+            in_bb = false
+        }
+        i += 1
+    }
+    if in_bb {
+        g_cfg_bb_end[bb] = cnt
+        bb += 1
+    }
+    if bb <= 0 { g_cfg_bb_cnt = 0; g_cfg_rpo_cnt = 0; return 0 }
+    g_cfg_bb_cnt = bb
+
+    // 2. Wire successor and predecessor edges
+    g_cfg_pred_cnt = 0
+    var b: i64 = 0
+    while b < bb {
+        g_cfg_s0[b] = -1
+        g_cfg_s1[b] = -1
+        g_cfg_pred_head[b] = -1
+        g_cfg_rpo_pos[b] = bb
+        g_cfg_idom[b] = -1
+        g_cfg_dom_head[b] = -1
+        g_cfg_dom_next[b] = -1
+        g_cfg_tin[b] = 0
+        g_cfg_tout[b] = 0
+        g_cfg_loop_depth[b] = 0
+        g_cfg_loop_hdr[b] = -1
+        g_cfg_dfs_vis[b] = 0u8
+        b += 1
+    }
+    b = 0
+    while b < bb {
+        var last_k = g_cfg_bb_end[b] - 1
+        while last_k >= g_cfg_bb_start[b] && g_ir[start + last_k].op == IROp.Nop { last_k -= 1 }
+        var lop: i64 = IROp.Nop
+        var limm: i64 = -1
+        if last_k >= g_cfg_bb_start[b] {
+            lop = g_ir[start + last_k].op
+            limm = g_ir[start + last_k].imm
+        }
+        if lop == IROp.Ret {
+            // no successors
+        } else if lop == IROp.Jmp {
+            if limm >= 0 && limm < lc && g_cfg_lbl_bb[limm] >= 0 {
+                let t = g_cfg_lbl_bb[limm]
+                g_cfg_s0[b] = t
+                opt_cfg_add_pred(t, b)
+            }
+        } else if lop == IROp.BrZ || lop == IROp.BrNZ {
+            var ft: i64 = -1
+            if b + 1 < bb { ft = b + 1 }
+            var tgt: i64 = -1
+            if limm >= 0 && limm < lc { tgt = g_cfg_lbl_bb[limm] }
+            g_cfg_s0[b] = ft
+            if ft >= 0 { opt_cfg_add_pred(ft, b) }
+            if tgt >= 0 && tgt != ft {
+                g_cfg_s1[b] = tgt
+                opt_cfg_add_pred(tgt, b)
+            }
+        } else if b + 1 < bb {
+            g_cfg_s0[b] = b + 1
+            opt_cfg_add_pred(b + 1, b)
+        }
+        b += 1
+    }
+
+    // 3. Iterative RPO from entry block 0
+    var sp: i64 = 0
+    var post_cnt: i64 = 0
+    g_cfg_dfs_stk[0] = 0
+    sp = 1
+    g_cfg_dfs_vis[0] = 1u8
+    while sp > 0 {
+        sp -= 1
+        let item = g_cfg_dfs_stk[sp]
+        let u = item >> 1
+        if (item & 1) != 0 {
+            g_cfg_rpo[post_cnt] = u
+            post_cnt += 1
+            continue
+        }
+        g_cfg_dfs_stk[sp] = (u << 1) | 1
+        sp += 1
+        let s1 = g_cfg_s1[u]
+        if s1 >= 0 && g_cfg_dfs_vis[s1] == 0u8 {
+            g_cfg_dfs_vis[s1] = 1u8
+            g_cfg_dfs_stk[sp] = s1 << 1
+            sp += 1
+        }
+        let s0 = g_cfg_s0[u]
+        if s0 >= 0 && g_cfg_dfs_vis[s0] == 0u8 {
+            g_cfg_dfs_vis[s0] = 1u8
+            g_cfg_dfs_stk[sp] = s0 << 1
+            sp += 1
+        }
+    }
+    // Reverse postorder in-place
+    var l: i64 = 0
+    var r: i64 = post_cnt - 1
+    while l < r {
+        let tmp = g_cfg_rpo[l]
+        g_cfg_rpo[l] = g_cfg_rpo[r]
+        g_cfg_rpo[r] = tmp
+        l += 1
+        r -= 1
+    }
+    var ri: i64 = 0
+    while ri < post_cnt {
+        g_cfg_rpo_pos[g_cfg_rpo[ri]] = ri
+        ri += 1
+    }
+    g_cfg_rpo_cnt = post_cnt
+
+    // 4. Cooper-Harvey-Kennedy iterative Dominators
+    g_cfg_idom[0] = 0
+    var changed: bool = true
+    var dom_it: i64 = 0
+    while changed && dom_it < 32 {
+        changed = false
+        ri = 1
+        while ri < post_cnt {
+            let u = g_cfg_rpo[ri]
+            var new_idom: i64 = -1
+            var pe = g_cfg_pred_head[u]
+            while pe >= 0 {
+                let p = g_cfg_pred_to[pe]
+                if g_cfg_idom[p] >= 0 {
+                    if new_idom < 0 { new_idom = p }
+                    else { new_idom = opt_cfg_intersect(p, new_idom) }
+                }
+                pe = g_cfg_pred_next[pe]
+            }
+            if new_idom >= 0 && g_cfg_idom[u] != new_idom {
+                g_cfg_idom[u] = new_idom
+                changed = true
+            }
+            ri += 1
+        }
+        dom_it += 1
+    }
+
+    // 5. Build Dominator Tree child lists & Euler tour (tin/tout) for O(1) dominance queries
+    ri = post_cnt - 1
+    while ri >= 1 {
+        let u = g_cfg_rpo[ri]
+        let id = g_cfg_idom[u]
+        if id >= 0 && id != u {
+            g_cfg_dom_next[u] = g_cfg_dom_head[id]
+            g_cfg_dom_head[id] = u
+        }
+        ri -= 1
+    }
+    var tick: i64 = 0
+    sp = 1
+    g_cfg_dfs_stk[0] = 0
+    while sp > 0 {
+        sp -= 1
+        let item = g_cfg_dfs_stk[sp]
+        let u = item >> 1
+        if (item & 1) != 0 {
+            g_cfg_tout[u] = tick
+            continue
+        }
+        tick += 1
+        g_cfg_tin[u] = tick
+        g_cfg_dfs_stk[sp] = (u << 1) | 1
+        sp += 1
+        var ch = g_cfg_dom_head[u]
+        while ch >= 0 {
+            g_cfg_dfs_stk[sp] = ch << 1
+            sp += 1
+            ch = g_cfg_dom_next[ch]
+        }
+    }
+
+    // 6. Natural loop detection via dominating back-edges (u -> h where h dom u)
+    if !need_loops { return 1 }
+    ri = 0
+    while ri < post_cnt {
+        let u = g_cfg_rpo[ri]
+        var si_e: i64 = 0
+        while si_e < 2 {
+            var h = g_cfg_s0[u]
+            if si_e == 1 { h = g_cfg_s1[u] }
+            if h >= 0 && opt_dom_dominates(h, u) {
+                var kb: i64 = 0
+                while kb < bb { g_cfg_dfs_vis[kb] = 0u8; kb += 1 }
+                g_cfg_dfs_vis[h] = 1u8
+                g_cfg_loop_depth[h] += 1
+                if g_cfg_loop_hdr[h] < 0 || g_cfg_loop_depth[h] > g_cfg_loop_depth[g_cfg_loop_hdr[h]] {
+                    g_cfg_loop_hdr[h] = h
+                }
+                var wsp: i64 = 0
+                if u != h {
+                    g_cfg_dfs_vis[u] = 1u8
+                    g_cfg_dfs_stk[0] = u
+                    wsp = 1
+                }
+                while wsp > 0 {
+                    wsp -= 1
+                    let cur = g_cfg_dfs_stk[wsp]
+                    g_cfg_loop_depth[cur] += 1
+                    if g_cfg_loop_hdr[cur] < 0 || g_cfg_loop_depth[h] >= g_cfg_loop_depth[g_cfg_loop_hdr[cur]] {
+                        g_cfg_loop_hdr[cur] = h
+                    }
+                    var pe = g_cfg_pred_head[cur]
+                    while pe >= 0 {
+                        let p = g_cfg_pred_to[pe]
+                        if g_cfg_rpo_pos[p] < post_cnt && g_cfg_dfs_vis[p] == 0u8 {
+                            g_cfg_dfs_vis[p] = 1u8
+                            g_cfg_dfs_stk[wsp] = p
+                            wsp += 1
+                        }
+                        pe = g_cfg_pred_next[pe]
+                    }
+                }
+            }
+            si_e += 1
+        }
+        ri += 1
+    }
+    return 1
+}
+

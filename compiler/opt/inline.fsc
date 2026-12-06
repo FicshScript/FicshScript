@@ -1,0 +1,1009 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Pass 4: Multi-Block Small Function Inlining ---
+fn can_inline_callee(callee: i64) -> bool {
+    if g_funcs[callee].defined == 0 { return false }
+    if g_funcs[callee].is_runtime_fn != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
+    if g_funcs[callee].inline_hint == InlineHint.Never { return false }
+    if g_funcs[callee].label_count >= 64 { return false }
+    let cnt = g_funcs[callee].ir_count
+    var max_cnt: i64 = 56
+    if g_opt_size == 2 {
+        // -Oz: only honor explicit @inline(always)
+        if g_funcs[callee].inline_hint != InlineHint.Always { return false }
+        max_cnt = 40
+    } else if g_opt_size == 1 {
+        // -Os: size-neutral tiny helpers only (or @inline(always))
+        max_cnt = 10
+        if g_funcs[callee].inline_hint == InlineHint.Always { max_cnt = 48 }
+    } else if g_opt_level >= 3 {
+        // -O3: expanded budget for loop-free helpers
+        max_cnt = 72
+        if g_funcs[callee].is_hot != 0 { max_cnt = 96 }
+        if g_funcs[callee].inline_hint == InlineHint.Always { max_cnt = 128 }
+    } else {
+        // -O2: balanced default
+        if g_funcs[callee].is_hot != 0 { max_cnt = 72 }
+        if g_funcs[callee].inline_hint == InlineHint.Always { max_cnt = 96 }
+    }
+    if g_funcs[callee].is_cold != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
+    if cnt <= 0 { return false }
+    // Validate slots: allow promoted vregs, by-value aggregate params (aliased), and small local slots (<= 256B)
+    let sstart = g_funcs[callee].slot_start
+    let scnt   = g_funcs[callee].slot_count
+    let cpcnt  = g_funcs[callee].param_cnt
+    if cpcnt > scnt || scnt > 64 { return false }
+    var cloned_bytes: i64 = 0
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if si < cpcnt && (sl.is_param == 0 || sl.param_idx != si) {
+            return false
+        }
+        if sl.home_vreg < 0 {
+            if si >= cpcnt || !type_is_aggregate(sl.type_id) {
+                cloned_bytes += align_up(type_sizeof(sl.type_id), 8)
+            }
+        }
+        si += 1
+    }
+    if cloned_bytes > 256 { return false }
+    // Count live computational instructions; exclude non-computational labels/constants/traps/checks & detect loops
+    let start = g_funcs[callee].ir_start
+    var live_cnt: i64 = 0
+    var total_cnt: i64 = 0
+    var cold_calls: i64 = 0
+    var seen_lbl_mask: u64 = 0
+    var has_loop: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        var op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        total_cnt += 1
+        if op == IROp.Label {
+            if inst.dst >= 0 && inst.dst < 64 {
+                seen_lbl_mask = seen_lbl_mask | (1u64 << (inst.dst as u64))
+            }
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            if inst.imm >= 0 && inst.imm < 64 &&
+               (seen_lbl_mask & (1u64 << (inst.imm as u64))) != 0 {
+                has_loop = true
+            }
+        }
+        if op != IROp.Label && op != IROp.ConstI && !opt_is_verify_op(op) {
+            if !(op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_funcs[inst.imm].is_runtime_fn != 0) {
+                live_cnt += 1
+            }
+        }
+        if op == IROp.CallExtern || op == IROp.CallInd ||
+           op == IROp.StackObjPush || op == IROp.StackObjPop {
+            return false
+        }
+        if op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
+            if inst.imm < 0 || inst.imm >= scnt { return false }
+            if (op == IROp.SlotLoad || op == IROp.SlotStore) &&
+               inst.imm < cpcnt && type_is_aggregate(g_all_slots[sstart + inst.imm].type_id) {
+                return false
+            }
+        }
+        if op == IROp.Call {
+            let sub = inst.imm
+            if sub == callee || sub < 0 || sub >= g_func_cnt || inst.sret >= 0 ||
+               g_funcs[sub].inline_hint != InlineHint.Never {
+                return false
+            }
+            cold_calls += 1
+            if cold_calls > 1 { return false }
+        }
+        i += 1
+    }
+    if has_loop && g_funcs[callee].inline_hint != InlineHint.Always && live_cnt > 24 { return false }
+    if live_cnt <= 0 || live_cnt > max_cnt || total_cnt > max_cnt * 3 + 128 { return false }
+    if cold_calls > 0 && live_cnt > max_cnt && g_funcs[callee].inline_hint != InlineHint.Always { return false }
+    return true
+}
+
+fn can_inline_callee_cached(callee: i64) -> bool {
+    if callee >= 0 && callee < g_opt_inl_cap {
+        let c = g_opt_inl_cache[callee]
+        if c == 1 { return false }
+        if c == 2 { return true }
+    }
+    let res = can_inline_callee(callee)
+    if callee >= 0 && callee < g_opt_inl_cap {
+        if res { g_opt_inl_cache[callee] = 2 }
+        else   { g_opt_inl_cache[callee] = 1 }
+    }
+    return res
+}
+
+fn opt_inline_fn(fi: i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var caller_u_cnt: i64 = -1
+    var has_any: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.Call {
+            let callee = g_ir[start + i].imm
+            if callee != fi && can_inline_callee_cached(callee) {
+                if g_funcs[callee].inline_hint == InlineHint.Always {
+                    has_any = true
+                    break
+                }
+                if caller_u_cnt < 0 {
+                    caller_u_cnt = opt_user_cost_span(start, 0, cnt)
+                }
+                if caller_u_cnt <= 1200 || opt_user_cost_span(g_funcs[callee].ir_start, 0, g_funcs[callee].ir_count) <= 32 {
+                    has_any = true
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_any {
+        return false
+    }
+
+    let new_start = g_ir_cnt
+    if caller_u_cnt < 0 { caller_u_cnt = opt_user_cost_span(start, 0, cnt) }
+    var grow_budget: i64 = 1200
+    if g_mem_mode >= 2 { grow_budget = 3000 }
+    var vc = g_funcs[fi].vreg_count
+    var lc = g_funcs[fi].label_count
+    var cur_sstart = g_funcs[fi].slot_start
+    var cur_scnt   = g_funcs[fi].slot_count
+    var slots_relocated: bool = false
+    var did_inline: bool = false
+    let slot_map = &g_p15_slot_map[0]
+    var pending_cnt: i64 = 0
+
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if inst.op == IROp.Arg {
+            pass_arg_reserve(pending_cnt + 1)
+            g_pass_arg_a[pending_cnt] = start + i
+            pending_cnt += 1
+            i += 1
+            continue
+        }
+        var allow_site = inst.op == IROp.Call && inst.imm != fi && can_inline_callee_cached(inst.imm)
+        if allow_site {
+            let chk_c = inst.imm
+            if g_funcs[chk_c].inline_hint != InlineHint.Always {
+                if caller_u_cnt > 1200 && opt_user_cost_span(g_funcs[chk_c].ir_start, 0, g_funcs[chk_c].ir_count) > 32 {
+                    allow_site = false
+                } else if (g_ir_cnt - new_start) > cnt + grow_budget {
+                    allow_site = false
+                }
+            }
+        }
+        if allow_site {
+            did_inline = true
+            let callee = inst.imm
+            let cvc = g_funcs[callee].vreg_count
+            let clc = g_funcs[callee].label_count
+            opt_ensure_vreg_cap(vc + cvc + 8)
+            opt_ensure_lbl_cap(lc + clc + 4)
+            if true {
+                g_stat_inline += 1
+                let vbase = vc
+                vc += cvc
+                let lbase = lc
+                let exit_lbl = lbase + clc
+                lc = exit_lbl + 1
+
+                let csstart = g_funcs[callee].slot_start
+                let cscnt   = g_funcs[callee].slot_count
+                let cpcnt   = g_funcs[callee].param_cnt
+
+                // Check whether any callee slot requires cloning into caller's LocalSlot table
+                var need_clone: bool = false
+                var si: i64 = 0
+                while si < cscnt {
+                    let csl = &g_all_slots[csstart + si]
+                    if csl.home_vreg < 0 && !(si < cpcnt && type_is_aggregate(csl.type_id)) {
+                        need_clone = true
+                        break
+                    }
+                    si += 1
+                }
+                if need_clone {
+                    if !slots_relocated {
+                        all_slots_ensure_cap(g_all_slot_cnt + cur_scnt + cscnt + 64)
+                        let nsbase = g_all_slot_cnt
+                        var rj: i64 = 0
+                        while rj < cur_scnt {
+                            g_all_slots[nsbase + rj] = g_all_slots[cur_sstart + rj]
+                            rj += 1
+                        }
+                        cur_sstart = nsbase
+                        g_all_slot_cnt = nsbase + cur_scnt
+                        slots_relocated = true
+                    } else {
+                        all_slots_ensure_cap(g_all_slot_cnt + cscnt + 16)
+                    }
+                }
+
+                // Map callee slots (aggregate params alias caller arg pointer directly; locals get cloned slots)
+                si = 0
+                while si < cscnt {
+                    let csl = &g_all_slots[csstart + si]
+                    if csl.home_vreg >= 0 {
+                        slot_map[si] = -1
+                    } else if si < cpcnt && type_is_aggregate(csl.type_id) {
+                        if si < pending_cnt {
+                            slot_map[si] = -2 - g_ir[g_pass_arg_a[si]].a
+                        } else {
+                            slot_map[si] = -1
+                        }
+                    } else {
+                        let gidx = g_all_slot_cnt
+                        g_all_slot_cnt += 1
+                        g_all_slots[gidx].name_hash  = 0u64
+                        g_all_slots[gidx].type_id    = csl.type_id
+                        g_all_slots[gidx].stack_off  = 0
+                        g_all_slots[gidx].addr_taken = csl.addr_taken
+                        g_all_slots[gidx].home_vreg  = -1
+                        g_all_slots[gidx].is_param   = 0
+                        g_all_slots[gidx].param_idx  = 0
+                        g_all_slots[gidx].is_const   = csl.is_const
+                        g_all_slots[gidx].is_named   = 0
+                        let new_si = cur_scnt
+                        cur_scnt += 1
+                        slot_map[si] = new_si
+                    }
+                    si += 1
+                }
+
+                // Bind incoming Arg values into callee's parameter home_vregs or cloned non-agg slots
+                var ai: i64 = 0
+                while ai < pending_cnt && ai < cpcnt {
+                    let arg_inst = &g_ir[g_pass_arg_a[ai]]
+                    let phv = g_all_slots[csstart + ai].home_vreg
+                    let ptid = g_all_slots[csstart + ai].type_id
+                    if phv >= 0 {
+                        if ptid != arg_inst.tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
+                            ir_emit(IROp.Cast, vbase + phv, arg_inst.a, -1, arg_inst.tid, ptid)
+                        } else {
+                            ir_emit(IROp.Mov, vbase + phv, arg_inst.a, -1, 0, arg_inst.tid)
+                        }
+                    } else if !type_is_aggregate(ptid) && slot_map[ai] >= 0 {
+                        ir_emit(IROp.SlotStore, -1, arg_inst.a, -1, slot_map[ai], ptid)
+                    }
+                    ai += 1
+                }
+                pending_cnt = 0
+
+                // Emit remapped callee body (including remapped labels, cloned slots, & early returns)
+                let cstart = g_funcs[callee].ir_start
+                let ccnt   = g_funcs[callee].ir_count
+                let ret_tid = g_funcs[callee].ret_tid
+                let ret_is_agg = type_is_aggregate(ret_tid)
+                var need_exit_lbl: bool = false
+                var j: i64 = 0
+                while j < ccnt {
+                    let ci = &g_ir[cstart + j]
+                    if ci.op == IROp.Nop { j += 1; continue }
+                    if ci.op == IROp.Label {
+                        ir_emit(IROp.Label, lbase + ci.dst, -1, -1, 0, TID_VOID)
+                        j += 1
+                        continue
+                    }
+                    if ci.op == IROp.Jmp || ci.op == IROp.BrZ || ci.op == IROp.BrNZ {
+                        var na = ci.a
+                        if na >= 0 { na += vbase }
+                        ir_emit(ci.op, -1, na, -1, lbase + ci.imm, ci.tid)
+                        j += 1
+                        continue
+                    }
+                    if ci.op == IROp.Ret {
+                        if ret_is_agg {
+                            if ci.a >= 0 && inst.sret >= 0 {
+                                ir_emit(IROp.Memcpy, -1, inst.sret, vbase + ci.a, type_sizeof(ret_tid), TID_VOID)
+                            }
+                        } else if ci.a >= 0 && inst.dst >= 0 {
+                            ir_emit(IROp.Mov, inst.dst, vbase + ci.a, -1, 0, inst.tid)
+                        }
+                        if j != ccnt - 1 {
+                            ir_emit(IROp.Jmp, -1, -1, -1, exit_lbl, TID_VOID)
+                            need_exit_lbl = true
+                        }
+                        j += 1
+                        continue
+                    }
+                    if ci.op == IROp.LeaLocal {
+                        let ms = slot_map[ci.imm]
+                        if ms <= -2 {
+                            let ni = ir_emit(IROp.Mov, vbase + ci.dst, -2 - ms, -1, 0, ci.tid)
+                            g_ir[ni].line = ci.line
+                            g_ir[ni].proof = ci.proof
+                        } else {
+                            let ni = ir_emit(IROp.LeaLocal, vbase + ci.dst, -1, -1, ms, ci.tid)
+                            g_ir[ni].line = ci.line
+                            g_ir[ni].proof = ci.proof
+                        }
+                        j += 1
+                        continue
+                    }
+                    if ci.op == IROp.SlotLoad {
+                        let ni = ir_emit(IROp.SlotLoad, vbase + ci.dst, -1, -1, slot_map[ci.imm], ci.tid)
+                        g_ir[ni].line = ci.line
+                        g_ir[ni].proof = ci.proof
+                        j += 1
+                        continue
+                    }
+                    if ci.op == IROp.SlotStore {
+                        var na = ci.a
+                        if na >= 0 { na += vbase }
+                        let ni = ir_emit(IROp.SlotStore, -1, na, -1, slot_map[ci.imm], ci.tid)
+                        g_ir[ni].line = ci.line
+                        g_ir[ni].proof = ci.proof
+                        j += 1
+                        continue
+                    }
+                    var nd = ci.dst
+                    var na = ci.a
+                    var nb = ci.b
+                    var naux = ci.aux
+                    var nsret = ci.sret
+                    if inst_has_vreg_dst(ci.op) && nd >= 0 { nd += vbase }
+                    if na >= 0 { na += vbase }
+                    if nb >= 0 { nb += vbase }
+                    if nsret >= 0 { nsret += vbase }
+                    if inst_uses_aux_vreg(ci) && naux >= 0 { naux += vbase }
+                    let ni = ir_emit(ci.op, nd, na, nb, ci.imm, ci.tid)
+                    g_ir[ni].aux = naux
+                    g_ir[ni].sret = nsret
+                    g_ir[ni].line = ci.line
+                    g_ir[ni].proof = ci.proof
+                    j += 1
+                }
+                if need_exit_lbl {
+                    ir_emit(IROp.Label, exit_lbl, -1, -1, 0, TID_VOID)
+                }
+                i += 1
+                continue
+            }
+        }
+        // Flush any buffered Args for non-inlined calls/syscalls
+        var pa: i64 = 0
+        while pa < pending_cnt {
+            let ainst = &g_ir[g_pass_arg_a[pa]]
+            let ni = ir_emit(ainst.op, ainst.dst, ainst.a, ainst.b, ainst.imm, ainst.tid)
+            g_ir[ni].aux = ainst.aux
+            g_ir[ni].line = ainst.line
+            pa += 1
+        }
+        pending_cnt = 0
+
+        if inst.op != IROp.Nop {
+            let ni = ir_emit(inst.op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].sret = inst.sret
+            g_ir[ni].line = inst.line
+            g_ir[ni].proof = inst.proof
+        }
+        i += 1
+    }
+
+    if !did_inline {
+        g_ir_cnt = new_start
+        return false
+    }
+    g_funcs[fi].ir_start = new_start
+    g_funcs[fi].ir_count = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+    g_funcs[fi].label_count = lc
+    if slots_relocated {
+        g_funcs[fi].slot_start = cur_sstart
+        g_funcs[fi].slot_count = cur_scnt
+    }
+    return true
+}
+
+// =========================================================================
+// W1.2 Phase 1.5: Pre-Instrument Flat Non-SSA Slot-IR Inliner & Safe Cleanup
+// Runs strictly BEFORE mem_rt_instrument_program() on -O2/-O3/-Os so callers
+// pass exact bounds/liveness/null/init context into inlined helper bodies.
+// =========================================================================
+
+fn opt_p15_agg_param_is_readonly(callee: i64, param_si: i64) -> bool {
+    let start = g_funcs[callee].ir_start
+    let cnt   = g_funcs[callee].ir_count
+    let vc    = g_funcs[callee].vreg_count
+    if cnt <= 0 || vc <= 0 { return true }
+    opt_ensure_vreg_cap(vc + 8)
+    var v: i64 = 0
+    while v < vc { g_mc_static[v] = 0; v += 1 }
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.LeaLocal && inst.imm == param_si && inst.dst >= 0 {
+            g_mc_static[inst.dst] = 1
+        } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+                  inst.dst >= 0 && inst.a >= 0 && g_mc_static[inst.a] != 0 {
+            g_mc_static[inst.dst] = 1
+        } else if (op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero ||
+                   (op >= IROp.AtomicStore && op <= IROp.AtomicCas)) &&
+                  inst.a >= 0 && g_mc_static[inst.a] != 0 {
+            return false
+        } else if op == IROp.Arg && inst.a >= 0 && g_mc_static[inst.a] != 0 && type_is_ptr(inst.tid) {
+            return false
+        } else if op == IROp.SlotStore && inst.a >= 0 && g_mc_static[inst.a] != 0 {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn opt_p15_can_inline(caller: i64, callee: i64, in_loop: bool, multi_call: bool) -> bool {
+    if callee == caller || mem_rt_is_phase15_blocked(callee) { return false }
+    let fc = &g_funcs[callee]
+    let fr = &g_funcs[caller]
+    if fc.no_bounds != fr.no_bounds || fc.mem_suppress != fr.mem_suppress { return false }
+    if fc.is_cold != 0 && fc.inline_hint != InlineHint.Always { return false }
+    let cnt   = fc.ir_count
+    let sstart = fc.slot_start
+    let scnt  = fc.slot_count
+    let cpcnt = fc.param_cnt
+    if cnt <= 0 || cpcnt > scnt || scnt > 64 { return false }
+
+    var cloned_bytes: i64 = 0
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if si < cpcnt && (sl.is_param == 0 || sl.param_idx != si) { return false }
+        let is_agg_p = (si < cpcnt && type_is_aggregate(sl.type_id))
+        if !is_agg_p {
+            // Ironclad guard: never clone addr_taken local slots into a loop or multi-call caller
+            if (in_loop || multi_call) && sl.addr_taken != 0 { return false }
+            cloned_bytes += align_up(type_sizeof(sl.type_id), 8)
+        } else if (in_loop || multi_call) && !opt_p15_agg_param_is_readonly(callee, si) {
+            return false
+        }
+        si += 1
+    }
+    if cloned_bytes > 256 { return false }
+
+    let start = fc.ir_start
+    var live_cnt: i64 = 0
+    var total_cnt: i64 = 0
+    var call_cnt: i64 = 0
+    var seen_lbl: u64 = 0u64
+    var has_loop: bool = false
+    var has_p15_benefit: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        total_cnt += 1
+        if op == IROp.BoundsTrap {
+            has_p15_benefit = true
+        } else if g_mem_mode >= 2 && (op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+                                      op == IROp.Memcpy || op == IROp.Memzero || (op >= IROp.AtomicLoad && op <= IROp.AtomicCas)) {
+            has_p15_benefit = true
+        }
+        if op == IROp.Label {
+            if inst.dst >= 0 && inst.dst < 64 { seen_lbl = seen_lbl | (1u64 << (inst.dst as u64)) }
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            if inst.imm >= 0 && inst.imm < 64 && (seen_lbl & (1u64 << (inst.imm as u64))) != 0 {
+                has_loop = true
+            }
+        }
+        if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           op == IROp.Switch || op == IROp.StackObjPush || op == IROp.StackObjPop ||
+           (op == IROp.Asm && (inst.imm == AsmOp.RawByte || inst.imm == AsmOp.RawWord32)) {
+            return false
+        }
+        if op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
+            if inst.imm < 0 || inst.imm >= scnt { return false }
+            if (op == IROp.SlotLoad || op == IROp.SlotStore) &&
+               inst.imm < cpcnt && type_is_aggregate(g_all_slots[sstart + inst.imm].type_id) {
+                return false
+            }
+        }
+        if op == IROp.Call {
+            let sub = inst.imm
+            if sub == callee || sub == caller || sub < 0 || sub >= g_func_cnt { return false }
+            if g_mem_mode >= 2 || g_funcs[sub].alloc_role != AllocRole.None || g_funcs[sub].alloc_flags != 0 {
+                has_p15_benefit = true
+            }
+            call_cnt += 1
+            if g_mem_mode == 1 && call_cnt > 1 { return false }
+            if call_cnt > 4 { return false }
+        }
+        if op != IROp.Label && op != IROp.ConstI && !opt_is_verify_op(op) {
+            live_cnt += 1
+        }
+        i += 1
+    }
+    if !has_p15_benefit { return false }
+    var max_live: i64 = 64
+    if fc.inline_hint == InlineHint.Always {
+        max_live = 112
+        if g_mem_mode == 1 { max_live = 96 }
+    } else if g_opt_size == 1 {
+        if has_loop { return false }
+        max_live = 16
+    } else if g_mem_mode == 1 {
+        if has_loop && live_cnt > 24 { return false }
+        max_live = 48
+    } else if g_opt_level >= 3 {
+        if has_loop {
+            max_live = 64
+            if g_ma_cal_expected != null && callee < g_ma_sum_cap && g_ma_cal_expected[callee] == 1 { max_live = 112 }
+        } else {
+            max_live = 96
+        }
+    } else {
+        if has_loop {
+            max_live = 48
+            if g_ma_cal_expected != null && callee < g_ma_sum_cap && g_ma_cal_expected[callee] == 1 { max_live = 80 }
+        } else {
+            max_live = 64
+        }
+    }
+    if live_cnt <= 0 || live_cnt > max_live || total_cnt > max_live * 3 + 128 { return false }
+    return true
+}
+
+// Strictly semantics-preserving pre-instrument cleanup on a dirty Phase 1.5 function:
+// pure same-type Mov propagation + non-PRF_OVF_FEED pure integer const-fold + dead ConstI/Mov Nop.
+// NEVER touches Cast, Load, Store, Memcpy, Memzero, Atomic*, Traps, or PRF_OVF_FEED arithmetic!
+fn opt_p15_cleanup_fn(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return }
+    count_defs_and_uses(fi)
+    var v: i64 = 0
+    while v < vc { g_opt_copy_of[v] = -1; v += 1 }
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if inst.op == IROp.Mov && inst.dst >= 0 && inst.a >= 0 &&
+           g_opt_def_cnt[inst.dst] == 1 && g_opt_def_cnt[inst.a] == 1 && inst.dst != inst.a {
+            let def_a = g_opt_def_idx[inst.a]
+            if def_a >= 0 && def_a < i && g_ir[start + def_a].tid == inst.tid {
+                var r = inst.a
+                var hops: i64 = 0
+                while r >= 0 && g_opt_copy_of[r] >= 0 && hops < 8 { r = g_opt_copy_of[r]; hops += 1 }
+                if r != inst.dst { g_opt_copy_of[inst.dst] = r }
+            }
+        }
+        i += 1
+    }
+    // Rewrite operands using single-def Mov copies and fold safe non-ovf-feed integer constants
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        if inst.a >= 0 && g_opt_copy_of[inst.a] >= 0 { inst.a = g_opt_copy_of[inst.a] }
+        if inst.b >= 0 && g_opt_copy_of[inst.b] >= 0 { inst.b = g_opt_copy_of[inst.b] }
+        if inst.sret >= 0 && g_opt_copy_of[inst.sret] >= 0 { inst.sret = g_opt_copy_of[inst.sret] }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && g_opt_copy_of[inst.aux] >= 0 { inst.aux = g_opt_copy_of[inst.aux] }
+        // Safe non-ovf-feed pure integer constant folding (never pointers, never PRF_OVF_FEED)
+        if (inst.proof & PRF_OVF_FEED) == 0 && !type_is_ptr(inst.tid) && type_is_int(inst.tid) &&
+           inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 &&
+           g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 &&
+           g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+            let ca = g_opt_cval[inst.a]; let cb = g_opt_cval[inst.b]
+            var folded: bool = false; var res: i64 = 0
+            if op == IROp.Add      { res = ca + cb; folded = true }
+            else if op == IROp.Sub { res = ca - cb; folded = true }
+            else if op == IROp.Mul { res = ca * cb; folded = true }
+            else if op == IROp.And { res = ca & cb; folded = true }
+            else if op == IROp.Or  { res = ca | cb; folded = true }
+            else if op == IROp.Xor { res = ca ^ cb; folded = true }
+            else if op == IROp.Eq  { res = (ca == cb) as i64; folded = true }
+            else if op == IROp.Ne  { res = (ca != cb) as i64; folded = true }
+            else if op == IROp.SLt { res = (ca < cb) as i64; folded = true }
+            else if op == IROp.SLe { res = (ca <= cb) as i64; folded = true }
+            else if op == IROp.SGt { res = (ca > cb) as i64; folded = true }
+            else if op == IROp.SGe { res = (ca >= cb) as i64; folded = true }
+            if folded {
+                if inst.tid == TID_I32 { res = (res as i32) as i64 }
+                else if inst.tid == TID_U32 { res = ((res as u32) as u64) as i64 }
+                else if inst.tid == TID_U8 { res = (res & 255) }
+                else if inst.tid == TID_I8 { res = (res as i8) as i64 }
+                else if inst.tid == TID_U16 { res = (res & 65535) }
+                else if inst.tid == TID_I16 { res = (res as i16) as i64 }
+                else if inst.tid == TID_BOOL { res = (res != 0) as i64 }
+                inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = res
+                if g_opt_def_cnt[inst.dst] == 1 { g_opt_is_const[inst.dst] = 1; g_opt_cval[inst.dst] = res }
+            }
+        }
+        i += 1
+    }
+    // Remove strictly dead Mov copies that were propagated away
+    count_defs_and_uses(fi)
+    i = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        if (inst.op == IROp.Mov || inst.op == IROp.ConstI) && inst.dst >= 0 && g_opt_use_cnt[inst.dst] == 0 {
+            inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.b = -1
+        }
+        i += 1
+    }
+}
+
+fn opt_p15_inline_fn(fi: i64, global_rem: *i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 0 || global_rem[0] <= 0 { return false }
+    var max_caller: i64 = 500
+    if g_mem_mode >= 2 { max_caller = 2500 }
+    if cnt > max_caller { return false }
+
+    // Pre-scan backward-branch loop spans & per-callee site counts in fi
+    let lbl_id   = &g_p15_lbl_id[0];   let lbl_pos  = &g_p15_lbl_pos[0];  var lbl_cnt: i64 = 0
+    let loop_lo  = &g_p15_loop_lo[0];  let loop_hi  = &g_p15_loop_hi[0];  var loop_cnt: i64 = 0
+    let site_cal = &g_p15_site_cal[0]; let site_cnt = &g_p15_site_cnt[0]; var site_n: i64 = 0
+    var has_any: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let op = g_ir[start + i].op
+        if op == IROp.Label && lbl_cnt < 128 {
+            lbl_id[lbl_cnt] = g_ir[start + i].dst; lbl_pos[lbl_cnt] = i; lbl_cnt += 1
+        } else if (op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ) && loop_cnt < 32 {
+            let tgt = g_ir[start + i].imm
+            var li: i64 = 0
+            while li < lbl_cnt {
+                if lbl_id[li] == tgt && lbl_pos[li] < i {
+                    loop_lo[loop_cnt] = lbl_pos[li]; loop_hi[loop_cnt] = i; loop_cnt += 1; break
+                }
+                li += 1
+            }
+        } else if op == IROp.Call {
+            let cal = g_ir[start + i].imm
+            if cal >= 0 && cal < g_func_cnt && cal != fi && !mem_rt_is_phase15_blocked(cal) {
+                var found: bool = false
+                var si0: i64 = 0
+                while si0 < site_n {
+                    if site_cal[si0] == cal { site_cnt[si0] += 1; found = true; break }
+                    si0 += 1
+                }
+                if !found && site_n < 64 {
+                    site_cal[site_n] = cal; site_cnt[site_n] = 1; site_n += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if site_n == 0 { return false }
+
+    // Quick check if at least one call site passes opt_p15_can_inline
+    i = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.Call {
+            let cal = g_ir[start + i].imm
+            var in_lp: bool = false
+            var li: i64 = 0
+            while li < loop_cnt { if i >= loop_lo[li] && i <= loop_hi[li] { in_lp = true; break }; li += 1 }
+            var mc: bool = false
+            var si0: i64 = 0
+            while si0 < site_n { if site_cal[si0] == cal { mc = (site_cnt[si0] > 1); break }; si0 += 1 }
+            if opt_p15_can_inline(fi, cal, in_lp, mc) { has_any = true; break }
+        }
+        i += 1
+    }
+    if !has_any { return false }
+
+    let new_start = g_ir_cnt
+    var grow_budget: i64 = 400
+    if g_mem_mode >= 2 { grow_budget = 1800 }
+    var vc = g_funcs[fi].vreg_count
+    var lc = g_funcs[fi].label_count
+    var cur_sstart = g_funcs[fi].slot_start
+    var cur_scnt   = g_funcs[fi].slot_count
+    var slots_relocated: bool = false
+    let slot_map = &g_p15_slot_map[0]
+    var pending_cnt: i64 = 0
+    var did_any: bool = false
+
+    i = 0
+    while i < cnt {
+        let i_op    = g_ir[start + i].op
+        let i_dst   = g_ir[start + i].dst
+        let i_a     = g_ir[start + i].a
+        let i_b     = g_ir[start + i].b
+        let i_imm   = g_ir[start + i].imm
+        let i_aux   = g_ir[start + i].aux
+        let i_sret  = g_ir[start + i].sret
+        let i_tid   = g_ir[start + i].tid
+        let i_line  = g_ir[start + i].line
+        let i_proof = g_ir[start + i].proof
+        if i_op == IROp.Arg {
+            pass_arg_reserve(pending_cnt + 1)
+            g_pass_arg_a[pending_cnt] = start + i
+            pending_cnt += 1
+            i += 1
+            continue
+        }
+        var allow_site: bool = false
+        var site_in_lp: bool = false
+        if i_op == IROp.Call && i_imm != fi && global_rem[0] > 0 && (g_ir_cnt - new_start) <= cnt + grow_budget {
+            var li: i64 = 0
+            while li < loop_cnt { if i >= loop_lo[li] && i <= loop_hi[li] { site_in_lp = true; break }; li += 1 }
+            var mc: bool = false
+            var si0: i64 = 0
+            while si0 < site_n { if site_cal[si0] == i_imm { mc = (site_cnt[si0] > 1); break }; si0 += 1 }
+            if opt_p15_can_inline(fi, i_imm, site_in_lp, mc) &&
+               pending_cnt == g_funcs[i_imm].param_cnt {
+                allow_site = true
+            }
+        }
+        if allow_site {
+            let callee  = i_imm
+            let cvc     = g_funcs[callee].vreg_count
+            let clc     = g_funcs[callee].label_count
+            let csstart = g_funcs[callee].slot_start
+            let cscnt   = g_funcs[callee].slot_count
+            let cpcnt   = g_funcs[callee].param_cnt
+            let cstart  = g_funcs[callee].ir_start
+            let ccnt    = g_funcs[callee].ir_count
+            let ret_tid = g_funcs[callee].ret_tid
+            let ret_is_agg = type_is_aggregate(ret_tid)
+            opt_ensure_vreg_cap(vc + cvc + 16)
+            opt_ensure_lbl_cap(lc + clc + 4)
+
+            did_any = true
+            g_stat_inline += 1
+            let vbase = vc
+            vc += cvc
+            let lbase = lc
+            let exit_lbl = lbase + clc
+            lc = exit_lbl + 1
+
+            // Relocate caller slots if needed so cloned callee slots are contiguous
+            if cscnt > 0 {
+                if !slots_relocated {
+                    all_slots_ensure_cap(g_all_slot_cnt + cur_scnt + cscnt + 64)
+                    let nsbase = g_all_slot_cnt
+                    var rj: i64 = 0
+                    while rj < cur_scnt {
+                        g_all_slots[nsbase + rj] = g_all_slots[cur_sstart + rj]
+                        rj += 1
+                    }
+                    cur_sstart = nsbase
+                    g_all_slot_cnt = nsbase + cur_scnt
+                    slots_relocated = true
+                } else {
+                    all_slots_ensure_cap(g_all_slot_cnt + cscnt + 16)
+                }
+            }
+
+            // Map callee slots (read-only aggregate params alias caller arg ptr; all others get fresh cloned slots)
+            let agg_copy_slot = &g_p15_agg_copy[0]
+            var si: i64 = 0
+            while si < 16 { agg_copy_slot[si] = -1; si += 1 }
+            si = 0
+            while si < cscnt {
+                let csl = &g_all_slots[csstart + si]
+                if si < cpcnt && type_is_aggregate(csl.type_id) {
+                    if opt_p15_agg_param_is_readonly(callee, si) {
+                        slot_map[si] = -2 - g_ir[g_pass_arg_a[si]].a
+                    } else {
+                        let gidx = g_all_slot_cnt
+                        g_all_slot_cnt += 1
+                        g_all_slots[gidx].name_hash  = 0u64
+                        g_all_slots[gidx].type_id    = csl.type_id
+                        g_all_slots[gidx].stack_off  = 0
+                        g_all_slots[gidx].addr_taken = 1
+                        g_all_slots[gidx].home_vreg  = -1
+                        g_all_slots[gidx].is_param   = 0
+                        g_all_slots[gidx].param_idx  = 0
+                        g_all_slots[gidx].is_const   = 0
+                        g_all_slots[gidx].is_named   = 0
+                        let new_si = cur_scnt; cur_scnt += 1
+                        slot_map[si] = new_si
+                        if si < 16 { agg_copy_slot[si] = new_si }
+                    }
+                } else {
+                    let gidx = g_all_slot_cnt
+                    g_all_slot_cnt += 1
+                    g_all_slots[gidx].name_hash  = 0u64
+                    g_all_slots[gidx].type_id    = csl.type_id
+                    g_all_slots[gidx].stack_off  = 0
+                    g_all_slots[gidx].addr_taken = csl.addr_taken
+                    g_all_slots[gidx].home_vreg  = -1
+                    g_all_slots[gidx].is_param   = 0
+                    g_all_slots[gidx].param_idx  = 0
+                    if site_in_lp { g_all_slots[gidx].is_const = 0 } else { g_all_slots[gidx].is_const = csl.is_const }
+                    g_all_slots[gidx].is_named   = 0
+                    let new_si = cur_scnt; cur_scnt += 1
+                    slot_map[si] = new_si
+                }
+                si += 1
+            }
+
+            // Bind incoming Arg values into cloned parameter slots (before emitting callee body)
+            var ai: i64 = 0
+            while ai < pending_cnt && ai < cpcnt {
+                let arg_a   = g_ir[g_pass_arg_a[ai]].a
+                let arg_tid = g_ir[g_pass_arg_a[ai]].tid
+                let ptid    = g_all_slots[csstart + ai].type_id
+                if type_is_aggregate(ptid) {
+                    if ai < 16 && agg_copy_slot[ai] >= 0 {
+                        let tmp_v = vc; vc += 1
+                        let ptr_t = type_make_ptr(ptid, 0)
+                        ir_emit(IROp.LeaLocal, tmp_v, -1, -1, agg_copy_slot[ai], ptr_t)
+                        ir_emit(IROp.Memcpy, -1, tmp_v, arg_a, type_sizeof(ptid), TID_VOID)
+                    }
+                } else if slot_map[ai] >= 0 {
+                    if ptid != arg_tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
+                        let cv = vc; vc += 1
+                        ir_emit(IROp.Cast, cv, arg_a, -1, arg_tid, ptid)
+                        ir_emit(IROp.SlotStore, -1, cv, -1, slot_map[ai], ptid)
+                    } else {
+                        ir_emit(IROp.SlotStore, -1, arg_a, -1, slot_map[ai], ptid)
+                    }
+                }
+                ai += 1
+            }
+            pending_cnt = 0
+
+            // Emit remapped callee body (copy all fields before ir_emit to avoid dangling pointers!)
+            var need_exit_lbl: bool = false
+            var j: i64 = 0
+            while j < ccnt {
+                let c_op    = g_ir[cstart + j].op
+                let c_dst   = g_ir[cstart + j].dst
+                let c_a     = g_ir[cstart + j].a
+                let c_b     = g_ir[cstart + j].b
+                let c_imm   = g_ir[cstart + j].imm
+                let c_aux   = g_ir[cstart + j].aux
+                let c_sret  = g_ir[cstart + j].sret
+                let c_tid   = g_ir[cstart + j].tid
+                let c_line  = g_ir[cstart + j].line
+                let c_proof = g_ir[cstart + j].proof & (PRF_TEFF_MASK | PRF_OVF_FEED)
+                let c_has_aux = inst_uses_aux_vreg(&g_ir[cstart + j])
+                if c_op == IROp.Nop { j += 1; continue }
+                if c_op == IROp.Label {
+                    ir_emit(IROp.Label, lbase + c_dst, -1, -1, 0, TID_VOID)
+                    j += 1; continue
+                }
+                if c_op == IROp.Jmp || c_op == IROp.BrZ || c_op == IROp.BrNZ {
+                    var na = c_a
+                    if na >= 0 { na += vbase }
+                    let ni = ir_emit(c_op, -1, na, -1, lbase + c_imm, c_tid)
+                    g_ir[ni].line = c_line
+                    j += 1; continue
+                }
+                if c_op == IROp.Ret {
+                    if ret_is_agg {
+                        if c_a >= 0 && i_sret >= 0 {
+                            let ni = ir_emit(IROp.Memcpy, -1, i_sret, vbase + c_a, type_sizeof(ret_tid), TID_VOID)
+                            g_ir[ni].line = c_line
+                        }
+                    } else if c_a >= 0 && i_dst >= 0 {
+                        let ni = ir_emit(IROp.Mov, i_dst, vbase + c_a, -1, 0, i_tid)
+                        g_ir[ni].line = c_line
+                    }
+                    if j != ccnt - 1 {
+                        ir_emit(IROp.Jmp, -1, -1, -1, exit_lbl, TID_VOID)
+                        need_exit_lbl = true
+                    }
+                    j += 1; continue
+                }
+                if c_op == IROp.LeaLocal {
+                    let ms = slot_map[c_imm]
+                    if ms <= -2 {
+                        let ni = ir_emit(IROp.Mov, vbase + c_dst, -2 - ms, -1, 0, c_tid)
+                        g_ir[ni].line = c_line; g_ir[ni].proof = c_proof
+                    } else {
+                        let ni = ir_emit(IROp.LeaLocal, vbase + c_dst, -1, -1, ms, c_tid)
+                        g_ir[ni].line = c_line; g_ir[ni].proof = c_proof
+                    }
+                    j += 1; continue
+                }
+                if c_op == IROp.SlotLoad {
+                    let ni = ir_emit(IROp.SlotLoad, vbase + c_dst, -1, -1, slot_map[c_imm], c_tid)
+                    g_ir[ni].line = c_line; g_ir[ni].proof = c_proof
+                    j += 1; continue
+                }
+                if c_op == IROp.SlotStore {
+                    var na = c_a
+                    if na >= 0 { na += vbase }
+                    let ni = ir_emit(IROp.SlotStore, -1, na, -1, slot_map[c_imm], c_tid)
+                    g_ir[ni].line = c_line; g_ir[ni].proof = c_proof
+                    j += 1; continue
+                }
+                var nd = c_dst; var na = c_a; var nb = c_b; var naux = c_aux; var nsret = c_sret
+                if inst_has_vreg_dst(c_op) && nd >= 0 { nd += vbase }
+                if na >= 0 { na += vbase }
+                if nb >= 0 { nb += vbase }
+                if nsret >= 0 { nsret += vbase }
+                if c_has_aux && naux >= 0 { naux += vbase }
+                let ni = ir_emit(c_op, nd, na, nb, c_imm, c_tid)
+                g_ir[ni].aux   = naux
+                g_ir[ni].sret  = nsret
+                g_ir[ni].line  = c_line
+                g_ir[ni].proof = c_proof
+                j += 1
+            }
+            if need_exit_lbl {
+                ir_emit(IROp.Label, exit_lbl, -1, -1, 0, TID_VOID)
+            }
+            global_rem[0] -= ccnt
+            i += 1
+            continue
+        }
+        // Flush buffered Args for non-inlined calls/syscalls
+        var pa: i64 = 0
+        while pa < pending_cnt {
+            let ap = g_pass_arg_a[pa]
+            let a_op = g_ir[ap].op; let a_dst = g_ir[ap].dst; let a_a = g_ir[ap].a; let a_b = g_ir[ap].b
+            let a_imm = g_ir[ap].imm; let a_aux = g_ir[ap].aux; let a_tid = g_ir[ap].tid; let a_line = g_ir[ap].line
+            let ni = ir_emit(a_op, a_dst, a_a, a_b, a_imm, a_tid)
+            g_ir[ni].aux = a_aux; g_ir[ni].line = a_line
+            pa += 1
+        }
+        pending_cnt = 0
+
+        if i_op != IROp.Nop {
+            let ni = ir_emit(i_op, i_dst, i_a, i_b, i_imm, i_tid)
+            g_ir[ni].aux   = i_aux
+            g_ir[ni].sret  = i_sret
+            g_ir[ni].line  = i_line
+            g_ir[ni].proof = i_proof
+        }
+        i += 1
+    }
+    if !did_any {
+        g_ir_cnt = new_start
+        return false
+    }
+    g_funcs[fi].ir_start   = new_start
+    g_funcs[fi].ir_count   = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+    g_funcs[fi].label_count = lc
+    if slots_relocated {
+        g_funcs[fi].slot_start = cur_sstart
+        g_funcs[fi].slot_count = cur_scnt
+    }
+    opt_p15_cleanup_fn(fi)
+    return true
+}
+
+fn opt_phase15_program() -> i64 {
+    if g_opt_level < 2 || g_mem_mode < 2 || g_mem_audit == 0 || g_opt_size >= 2 { return 0 }
+    if g_func_cnt <= 0 || g_ma_topo_cnt <= 0 { return 0 }
+    opt_ensure_inl_cap(g_func_cnt + 16)
+    var fi: i64 = 0
+    while fi < g_func_cnt { g_p15_dirty[fi] = 0; fi += 1 }
+    g_opt_pre_instrument = 1
+    var global_rem: i64 = 1500
+    if g_mem_mode >= 2 { global_rem = 16000 }
+    var dirty_cnt: i64 = 0
+    // Bottom-up Tarjan SCC order (callees before callers)
+    var ti: i64 = 0
+    while ti < g_ma_topo_cnt {
+        let u = g_ma_topo_order[ti]
+        if u >= 0 && u < g_func_cnt && g_funcs[u].defined != 0 && g_funcs[u].is_runtime_fn == 0 &&
+           !mem_rt_is_alloc_impl(u) && !ma_is_sync_stdlib(u) {
+            if opt_p15_inline_fn(u, &global_rem) {
+                g_p15_dirty[u] = 1
+                dirty_cnt += 1
+                ir_reclaim_old()
+                ir_maybe_compact(false)
+            }
+        }
+        ti += 1
+    }
+    g_opt_pre_instrument = 0
+    return dirty_cnt
+}

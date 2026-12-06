@@ -1,0 +1,1118 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// (excluding Tier-0 reserved scratch: RAX/R11/XMM15 on x86-64; x16/x17/v0/v1 on AArch64).
+// Returns clobber bitmasks for allocatable GPRs (out_gpr) and FP regs (out_fp).
+// Note: Call/CallExtern/CallInd/Syscall caller-save clobbers are tracked via exact cross-call checks.
+fn ra_op_clobber_mask(is_arm64: i64, inst: *IRInst, b_is_imm: bool, out_gpr: *u64, out_fp: *u64) {
+    var cg: u64 = 0u64
+    var cf: u64 = 0u64
+    let op = inst.op
+    if is_arm64 == 0 {
+        // x86-64: RCX = bit 1, RDX = bit 2 (RAX=0, R11=11 are hard-reserved Tier-0 scratch)
+        if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem ||
+           op == IROp.UMulHi || op == IROp.SMulHi {
+            cg = cg | (1u64 << 2u64) // RDX (div/mul uses R11 as divisor/multiplicand)
+        } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) && !b_is_imm {
+            cg = cg | (1u64 << 1u64) // RCX (shift count CL)
+        } else if op == IROp.ShlOvfTrap {
+            cg = cg | (1u64 << 1u64) | (1u64 << 2u64) // RCX, RDX
+        } else if op == IROp.MulOvfTrap && inst.aux != 0 {
+            cg = cg | (1u64 << 2u64) // unsigned mul writes RDX:RAX
+        } else if op == IROp.Memcpy {
+            if inst.imm > 128 {
+                cg = cg | (1u64 << 1u64) // rep movsb uses RCX (RDI/RSI saved via push/pop)
+            }
+        } else if op == IROp.Memzero {
+            if inst.imm > 64 {
+                cg = cg | (1u64 << 1u64) // rep stosb uses RCX (RDI saved via push/pop)
+            }
+        } else if op == IROp.CfiCheck {
+            cg = cg | (1u64 << 1u64) | (1u64 << 2u64) // RCX, RDX (Switch uses only Tier-0 RAX/R11)
+        } else if op == IROp.Asm {
+            let aop = inst.imm
+            if aop == AsmOp.Rdtsc {
+                cg = cg | (1u64 << 2u64) // RDX
+            } else if aop == AsmOp.CpuidEx || aop == AsmOp.Xgetbv {
+                cg = cg | (1u64 << 1u64) | (1u64 << 2u64) // RCX, RDX (RBX saved via push/pop)
+            } else if aop == AsmOp.Popcnt || aop == AsmOp.Lzcnt || aop == AsmOp.Tzcnt ||
+                      aop == AsmOp.Bsr || aop == AsmOp.Bsf {
+                cg = cg | (1u64 << 1u64) // RCX
+            }
+        } else if op == IROp.MemCheck || op == IROp.ProvCheck || op == IROp.MemCheckRange {
+            // Inline MRU check / BiBOP check trampoline scratch (RCX, RDX; SpatialCheck & FetchBounds use Tier-0 RAX/R11 only!)
+            cg = cg | (1u64 << 1u64) | (1u64 << 2u64)
+        } else if op == IROp.AtomicCas || (op >= IROp.AtomicFetchAnd && op <= IROp.AtomicFetchXor) {
+            // Atomic CAS / bit-RMW loop uses RCX/RDX (addr in R11, old in RAX)
+            cg = cg | (1u64 << 1u64) | (1u64 << 2u64)
+        }
+    } else {
+        // AArch64: x0..x4 (bits 0..4), x8 (bit 8); Tier-0 x16(S0)/x17(S1) hard-reserved, x18 hard-banned
+        if op == IROp.Memcpy || op == IROp.Memzero {
+            cg = cg | 31u64 // x0..x4
+        } else if op == IROp.SRem || op == IROp.URem {
+            cg = cg | 1u64 // x0 (3rd scratch when both operands & dst spilled)
+        } else if op == IROp.MemCheck || op == IROp.ProvCheck || op == IROp.MemCheckRange ||
+                  op == IROp.ProvExpose || op == IROp.ProvFromInt ||
+                  op == IROp.StackObjPush || op == IROp.StackObjPop || op == IROp.RaceCheck ||
+                  op == IROp.CfiCheck {
+            cg = cg | 31u64 | (1u64 << 8u64) // x0..x4, x8 (SpatialCheck & FetchBounds use Tier-0 x16/x17 only!)
+        } else if op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor {
+            cg = cg | 31u64 // x0..x4
+        } else if op == IROp.Asm {
+            if inst.imm == AsmOp.RawWord32 { cg = cg | 31u64 }
+        } else if op == IROp.AddOvfTrap || op == IROp.SubOvfTrap || op == IROp.MulOvfTrap || op == IROp.ShlOvfTrap {
+            cg = cg | 31u64 // x0..x4
+        }
+    }
+    out_gpr[0] = cg
+    out_fp[0]  = cf
+}
+
+@inline(always)
+fn ra_op_clobber_gpr_fast(is_arm64: i64, inst: *IRInst, b_is_imm: bool) -> u64 {
+    let op = inst.op
+    if is_arm64 == 0 {
+        if op < IROp.Memcpy { return 0u64 }
+        if op > IROp.Ror && op < IROp.Switch { return 0u64 }
+        if op >= IROp.Arg && op <= IROp.Syscall { return 0u64 }
+        var cg: u64 = 0u64
+        var cf: u64 = 0u64
+        ra_op_clobber_mask(0, inst, b_is_imm, &cg, &cf)
+        return cg
+    } else {
+        if op < IROp.Memcpy { return 0u64 }
+        if op > IROp.URem && op < IROp.Asm { return 0u64 }
+        var cg: u64 = 0u64
+        var cf: u64 = 0u64
+        ra_op_clobber_mask(1, inst, b_is_imm, &cg, &cf)
+        return cg
+    }
+}
+
+var g_ra_rseg_min_s: [64]i64
+var g_ra_rseg_max_e: [64]i64
+var g_ra_rseg_tail: [64]i64
+var g_ra_rseg_cur: [64]i64
+
+// O(1) amortized forward conflict check (when scan_s >= 0, advances monotonic cursor past e <= scan_s).
+// Pass scan_s < 0 for exact full-list check (used when second-chance re-coloring an evicted vreg).
+fn ra_vreg_conflicts_rslot(v: i64, rslot: i64, scan_s: i64) -> bool {
+    var rs = g_ra_rseg_head[rslot]
+    if rs < 0 { return false }
+    if g_ra_end[v] <= g_ra_rseg_min_s[rslot] || g_ra_start[v] >= g_ra_rseg_max_e[rslot] { return false }
+    if scan_s >= 0 {
+        var c = g_ra_rseg_cur[rslot]
+        while c >= 0 && g_ra_rseg_e[c] <= scan_s {
+            c = g_ra_rseg_next[c]
+        }
+        g_ra_rseg_cur[rslot] = c
+        rs = c
+        if rs < 0 { return false }
+    }
+    var vs = g_ra_vseg_head[v]
+    while vs >= 0 && rs >= 0 {
+        let v_s = g_ra_vseg_s[vs]
+        let v_e = g_ra_vseg_e[vs]
+        let r_s = g_ra_rseg_s[rs]
+        let r_e = g_ra_rseg_e[rs]
+        if v_e <= r_s {
+            vs = g_ra_vseg_next[vs]
+        } else if r_e <= v_s {
+            rs = g_ra_rseg_next[rs]
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn ra_rslot_assign_vreg(v: i64, rslot: i64) {
+    var vs = g_ra_vseg_head[v]
+    if vs < 0 { return }
+    let tail = g_ra_rseg_tail[rslot]
+    if tail >= 0 && g_ra_vseg_s[vs] >= g_ra_rseg_s[tail] {
+        var prev = tail
+        while vs >= 0 {
+            let s = g_ra_vseg_s[vs]
+            let e = g_ra_vseg_e[vs]
+            let nn = ra_rseg_alloc(s, e, v, -1)
+            g_ra_rseg_next[prev] = nn
+            if g_ra_rseg_cur[rslot] < 0 { g_ra_rseg_cur[rslot] = nn }
+            prev = nn
+            if s < g_ra_rseg_min_s[rslot] { g_ra_rseg_min_s[rslot] = s }
+            if e > g_ra_rseg_max_e[rslot] { g_ra_rseg_max_e[rslot] = e }
+            vs = g_ra_vseg_next[vs]
+        }
+        g_ra_rseg_tail[rslot] = prev
+        return
+    }
+    var prev: i64 = -1
+    var cur = g_ra_rseg_head[rslot]
+    while vs >= 0 {
+        let s = g_ra_vseg_s[vs]
+        let e = g_ra_vseg_e[vs]
+        while cur >= 0 && g_ra_rseg_s[cur] < s {
+            prev = cur
+            cur = g_ra_rseg_next[cur]
+        }
+        let nn = ra_rseg_alloc(s, e, v, cur)
+        if prev < 0 { g_ra_rseg_head[rslot] = nn }
+        else        { g_ra_rseg_next[prev] = nn }
+        if cur < 0  { g_ra_rseg_tail[rslot] = nn }
+        if g_ra_rseg_cur[rslot] < 0 || s < g_ra_rseg_s[g_ra_rseg_cur[rslot]] {
+            g_ra_rseg_cur[rslot] = nn
+        }
+        prev = nn
+        if s < g_ra_rseg_min_s[rslot] { g_ra_rseg_min_s[rslot] = s }
+        if e > g_ra_rseg_max_e[rslot] { g_ra_rseg_max_e[rslot] = e }
+        vs = g_ra_vseg_next[vs]
+    }
+}
+
+fn ra_rslot_unassign_vreg(v: i64, rslot: i64, scan_s: i64) {
+    let vend = g_ra_end[v]
+    var prev: i64 = -1
+    var cur = g_ra_rseg_head[rslot]
+    var first_act: i64 = -1
+    while cur >= 0 && g_ra_rseg_s[cur] < vend {
+        let nxt = g_ra_rseg_next[cur]
+        if g_ra_rseg_v[cur] == v {
+            if prev < 0 { g_ra_rseg_head[rslot] = nxt }
+            else        { g_ra_rseg_next[prev] = nxt }
+        } else {
+            if first_act < 0 && (scan_s < 0 || g_ra_rseg_e[cur] > scan_s) { first_act = cur }
+            prev = cur
+        }
+        cur = nxt
+    }
+    if cur < 0 {
+        g_ra_rseg_tail[rslot] = prev
+    } else if first_act < 0 {
+        var fc = cur
+        if scan_s >= 0 {
+            while fc >= 0 && g_ra_rseg_e[fc] <= scan_s { fc = g_ra_rseg_next[fc] }
+        }
+        first_act = fc
+    }
+    let hd = g_ra_rseg_head[rslot]
+    if hd < 0 {
+        g_ra_rseg_tail[rslot] = -1
+        g_ra_rseg_cur[rslot] = -1
+        g_ra_rseg_min_s[rslot] = 1000000000
+        g_ra_rseg_max_e[rslot] = -1000000000
+    } else {
+        g_ra_rseg_cur[rslot] = first_act
+        g_ra_rseg_min_s[rslot] = g_ra_rseg_s[hd]
+        g_ra_rseg_max_e[rslot] = g_ra_rseg_e[g_ra_rseg_tail[rslot]]
+    }
+}
+
+// Evaluate evicting all vregs in rslot overlapping v (starting from active cursor when scan_s >= 0).
+fn ra_rslot_eval_evict(v: i64, rslot: i64, is_xmm: bool, scan_s: i64) -> i64 {
+    var seen: [32]i64
+    var scnt: i64 = 0
+    var sum_prio: i64 = 0
+    let my_p = g_ra_prio[v]
+    var vs = g_ra_vseg_head[v]
+    var rs = g_ra_rseg_head[rslot]
+    if scan_s >= 0 { rs = g_ra_rseg_cur[rslot] }
+    while vs >= 0 && rs >= 0 {
+        let v_s = g_ra_vseg_s[vs]
+        let v_e = g_ra_vseg_e[vs]
+        let r_s = g_ra_rseg_s[rs]
+        let r_e = g_ra_rseg_e[rs]
+        if v_e <= r_s {
+            vs = g_ra_vseg_next[vs]
+        } else if r_e <= v_s {
+            rs = g_ra_rseg_next[rs]
+        } else {
+            let ov = g_ra_rseg_v[rs]
+            var dup: bool = false
+            var k: i64 = 0
+            while k < scnt {
+                if seen[k] == ov { dup = true; break }
+                k += 1
+            }
+            if !dup {
+                if scnt >= 32 { return -1 }
+                if g_ra_evict_cnt[ov] >= 2 { return -1 }
+                let op = g_ra_prio[ov]
+                if g_ra_is_param_hv[ov] != 0 {
+                    if is_xmm || op * 2 >= my_p { return -1 }
+                }
+                if op > my_p || (op == my_p && g_ra_end[ov] <= g_ra_end[v]) { return -1 }
+                seen[scnt] = ov
+                scnt += 1
+                sum_prio += op
+                if sum_prio > my_p { return -1 }
+            }
+            if v_e <= r_e { vs = g_ra_vseg_next[vs] }
+            else          { rs = g_ra_rseg_next[rs] }
+        }
+    }
+    if scnt == 0 { return 0 }
+    if sum_prio == my_p && (scnt > 1 || g_ra_end[seen[0]] <= g_ra_end[v]) { return -1 }
+    return sum_prio
+}
+
+// Execute eviction of all vregs overlapping v in rslot, recording victims into out_ev[0..out_cnt-1].
+fn ra_rslot_do_evict_list(v: i64, rslot: i64, scan_s: i64, out_ev: *i64) -> i64 {
+    var ecnt: i64 = 0
+    var vs = g_ra_vseg_head[v]
+    var rs = g_ra_rseg_head[rslot]
+    if scan_s >= 0 { rs = g_ra_rseg_cur[rslot] }
+    while vs >= 0 && rs >= 0 {
+        let v_s = g_ra_vseg_s[vs]
+        let v_e = g_ra_vseg_e[vs]
+        let r_s = g_ra_rseg_s[rs]
+        let r_e = g_ra_rseg_e[rs]
+        if v_e <= r_s {
+            vs = g_ra_vseg_next[vs]
+        } else if r_e <= v_s {
+            rs = g_ra_rseg_next[rs]
+        } else {
+            let ov = g_ra_rseg_v[rs]
+            var dup: bool = false
+            var k: i64 = 0
+            while k < ecnt {
+                if out_ev[k] == ov { dup = true; break }
+                k += 1
+            }
+            if !dup && ecnt < 32 {
+                out_ev[ecnt] = ov
+                ecnt += 1
+            }
+            if v_e <= r_e { vs = g_ra_vseg_next[vs] }
+            else          { rs = g_ra_rseg_next[rs] }
+        }
+    }
+    var k: i64 = 0
+    while k < ecnt {
+        let ov = out_ev[k]
+        ra_rslot_unassign_vreg(ov, rslot, scan_s)
+        g_ra_reg[ov] = -1
+        g_ra_csave[ov] = 0
+        g_ra_evict_cnt[ov] += 1
+        k += 1
+    }
+    return ecnt
+}
+
+fn ra_vreg_conflicts_sslot(v: i64, sk: i64) -> bool {
+    var ss = g_ra_sseg_head[sk]
+    var vs = g_ra_vseg_head[v]
+    while vs >= 0 && ss >= 0 {
+        let v_s = g_ra_vseg_s[vs]
+        let v_e = g_ra_vseg_e[vs]
+        let s_s = g_ra_sseg_s[ss]
+        let s_e = g_ra_sseg_e[ss]
+        if v_e <= s_s {
+            vs = g_ra_vseg_next[vs]
+        } else if s_e <= v_s {
+            ss = g_ra_sseg_next[ss]
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn ra_sslot_add_vreg(v: i64, sk: i64) {
+    var vs = g_ra_vseg_head[v]
+    if vs < 0 { return }
+    let tail = g_ra_sseg_tail[sk]
+    if tail >= 0 && g_ra_vseg_s[vs] >= g_ra_sseg_s[tail] {
+        var prev = tail
+        while vs >= 0 {
+            let s = g_ra_vseg_s[vs]
+            let e = g_ra_vseg_e[vs]
+            let nn = ra_sseg_alloc(s, e, -1)
+            g_ra_sseg_next[prev] = nn
+            prev = nn
+            if e > g_ra_sseg_max_e[sk] { g_ra_sseg_max_e[sk] = e }
+            vs = g_ra_vseg_next[vs]
+        }
+        g_ra_sseg_tail[sk] = prev
+        return
+    }
+    var prev: i64 = -1
+    var cur = g_ra_sseg_head[sk]
+    while vs >= 0 {
+        let s = g_ra_vseg_s[vs]
+        let e = g_ra_vseg_e[vs]
+        while cur >= 0 && g_ra_sseg_s[cur] < s {
+            prev = cur
+            cur = g_ra_sseg_next[cur]
+        }
+        let nn = ra_sseg_alloc(s, e, cur)
+        if prev < 0 { g_ra_sseg_head[sk] = nn }
+        else        { g_ra_sseg_next[prev] = nn }
+        if cur < 0  { g_ra_sseg_tail[sk] = nn }
+        if e > g_ra_sseg_max_e[sk] { g_ra_sseg_max_e[sk] = e }
+        prev = nn
+        vs = g_ra_vseg_next[vs]
+    }
+}
+
+fn ra_pick_free_reg_greedy(pool: *i64, cnt: i64, v: i64, is_xmm: bool, clob_mask: u64, avoid1: i64, avoid2: i64, scan_s: i64) -> i64 {
+    var fb: i64 = -1
+    let vs = g_ra_start[v]
+    var k: i64 = 0
+    while k < cnt {
+        let r = pool[k]
+        if (clob_mask & (1u64 << (r as u64))) == 0 {
+            var rslot = r
+            if is_xmm { rslot = 32 + r }
+            if g_ra_rseg_max_e[rslot] <= vs || !ra_vreg_conflicts_rslot(v, rslot, scan_s) {
+                if r != avoid1 && r != avoid2 { return r }
+                if fb < 0 { fb = r }
+            }
+        }
+        k += 1
+    }
+    return fb
+}
+
+// ARMv8.0-A logical bitmask predicate (matches enc_arm64.fsc:a64_encode_bitmask_imm)
+fn ra_is_a64_bitmask(val_in: u64, is64: i64) -> bool {
+    var val = val_in
+    if is64 == 0 {
+        val = val & 0xFFFFFFFFu64
+        if val == 0u64 || val == 0xFFFFFFFFu64 { return false }
+        val = val | (val << 32)
+    } else {
+        if val == 0u64 || val == 0xFFFFFFFFFFFFFFFFu64 { return false }
+    }
+    var esz: i64 = 64
+    var test_sz: i64 = 2
+    while test_sz <= 32 {
+        let rot = (val >> (test_sz as u64)) | (val << ((64 - test_sz) as u64))
+        if rot == val { esz = test_sz; break }
+        test_sz = test_sz * 2
+    }
+    if esz == 64 && is64 == 0 { return false }
+    var mask: u64 = 0xFFFFFFFFFFFFFFFFu64
+    if esz < 64 { mask = (1u64 << (esz as u64)) - 1u64 }
+    let pat = val & mask
+    var p = pat
+    if (pat & 1u64) != 0u64 {
+        p = (~pat) & mask
+        if p == 0u64 { return false }
+    }
+    while (p & 1u64) == 0u64 { p = p >> 1u64 }
+    return (p & (p + 1u64)) == 0u64
+}
+
+@inline(always)
+fn ra_is_b_imm_folded_tid(op: i64, tid: i64, b: i64, imm_fold_mode: i64) -> bool {
+    if b < 0 { return false }
+    let f = g_ra_is_imm32[b]
+    if f == 0 { return false }
+    if imm_fold_mode == 1 {
+        if (f & 1) != 0 {
+            if op == IROp.Add || op == IROp.Sub || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
+                return true
+            }
+            if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
+               g_ra_cval[b] >= 0 && g_ra_cval[b] <= 63 {
+                return true
+            }
+        }
+        if op == IROp.And || op == IROp.Or || op == IROp.Xor {
+            if tid == TID_U32 { return (f & 4) != 0 }
+            return (f & 2) != 0
+        }
+        return false
+    }
+    if op == IROp.Add || op == IROp.Sub || op == IROp.And || op == IROp.Or ||
+       op == IROp.Xor || op == IROp.Mul || op == IROp.BoundsTrap || (op >= IROp.Eq && op <= IROp.UGe) {
+        return true
+    }
+    if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar || op == IROp.Rol || op == IROp.Ror) &&
+       g_ra_cval[b] >= 0 && g_ra_cval[b] <= 63 {
+        return true
+    }
+    return false
+}
+
+@inline(always)
+fn ra_is_b_imm_folded(op: i64, b: i64, imm_fold_mode: i64) -> bool {
+    return ra_is_b_imm_folded_tid(op, TID_I64, b, imm_fold_mode)
+}
+
+// Mark vreg `uv` as used in BB `b` during backward liveness setup (sets use[b] bit if not already in def[b]).
+fn ra_bb_note_use(use_ptr: *u64, def_ptr: *u64, uv: i64) {
+    if uv < 0 { return }
+    let wi = uv >> 6
+    let bit = 1u64 << ((uv & 63) as u64)
+    if (def_ptr[wi] & bit) == 0u64 {
+        use_ptr[wi] = use_ptr[wi] | bit
+    }
+}
+
+fn ra_bb_note_def(def_ptr: *u64, dv: i64) {
+    if dv < 0 { return }
+    let wi = dv >> 6
+    def_ptr[wi] = def_ptr[wi] | (1u64 << ((dv & 63) as u64))
+}
+
+// Compute CFG-exact backward bitset liveness, ascending disjoint live segments per vreg,
+// exact call-crossing flags/costs, exact per-vreg clobber masks, and exact per-IR live-FP flags.
+// Returns true on success; returns false (triggering single-span fallback) if bb_cnt * words > 131072.
+fn ra_compute_exact_liveness(fi: i64, desc: *TargetRADesc, call_cnt: i64, be_cnt: i64, do_csave_cost: bool) -> bool {
+    let vc     = g_funcs[fi].vreg_count
+    let lcnt   = g_funcs[fi].label_count
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    if cnt <= 0 || vc <= 0 { return false }
+
+    let words = (vc + 63) >> 6
+
+    // 1. Partition IR into basic blocks
+    var bb_cnt: i64 = 0
+    var b_open: i64 = 0
+    var i: i64 = 0
+    while i < cnt {
+        let op = g_ir[start + i].op
+        if op == IROp.Label && i > b_open {
+            ra_ensure_bb_cap(bb_cnt + 1)
+            g_ra_bb_start[bb_cnt] = b_open
+            g_ra_bb_end[bb_cnt]   = i - 1
+            bb_cnt += 1
+            b_open = i
+        }
+        if op == IROp.Label {
+            let lid = g_ir[start + i].dst
+            if lid >= 0 && lid < lcnt { g_ra_lbl_bb[lid] = bb_cnt }
+        }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Switch || op == IROp.Ret {
+            ra_ensure_bb_cap(bb_cnt + 1)
+            g_ra_bb_start[bb_cnt] = b_open
+            g_ra_bb_end[bb_cnt]   = i
+            bb_cnt += 1
+            b_open = i + 1
+        }
+        i += 1
+    }
+    if b_open < cnt {
+        ra_ensure_bb_cap(bb_cnt + 1)
+        g_ra_bb_start[bb_cnt] = b_open
+        g_ra_bb_end[bb_cnt]   = cnt - 1
+        bb_cnt += 1
+    }
+    if bb_cnt <= 0 || (bb_cnt > 1 && bb_cnt * words > 16384) { return false }
+
+    var lot_base: *u64 = null as *u64
+    var b: i64 = 0
+    if bb_cnt > 1 {
+    // 2. Build outgoing CFG edges
+    var edge_cnt: i64 = 0
+    b = 0
+    while b < bb_cnt {
+        g_ra_bb_estart[b] = edge_cnt
+        let last_i = g_ra_bb_end[b]
+        let inst = &g_ir[start + last_i]
+        let op = inst.op
+        if op == IROp.Jmp {
+            let tgt = g_ra_lbl_bb[inst.imm]
+            if tgt >= 0 && tgt < bb_cnt {
+                ra_ensure_edge_cap(edge_cnt + 1)
+                g_ra_edge_to[edge_cnt] = tgt; edge_cnt += 1
+            }
+        } else if op == IROp.BrZ || op == IROp.BrNZ {
+            if b + 1 < bb_cnt {
+                ra_ensure_edge_cap(edge_cnt + 1)
+                g_ra_edge_to[edge_cnt] = b + 1; edge_cnt += 1
+            }
+            let tgt = g_ra_lbl_bb[inst.imm]
+            if tgt >= 0 && tgt < bb_cnt && tgt != b + 1 {
+                ra_ensure_edge_cap(edge_cnt + 1)
+                g_ra_edge_to[edge_cnt] = tgt; edge_cnt += 1
+            }
+        } else if op == IROp.Switch {
+            let sw = &g_sw_tbls[inst.imm]
+            var sk: i64 = -1
+            while sk < sw.span {
+                var slbl = sw.def_lbl
+                if sk >= 0 { slbl = g_sw_lbls[sw.entry_start + sk] }
+                if slbl >= 0 && slbl < lcnt {
+                    let tgt = g_ra_lbl_bb[slbl]
+                    if tgt >= 0 && tgt < bb_cnt {
+                        ra_ensure_edge_cap(edge_cnt + 1)
+                        g_ra_edge_to[edge_cnt] = tgt; edge_cnt += 1
+                    }
+                }
+                sk += 1
+            }
+        } else if op != IROp.Ret {
+            if b + 1 < bb_cnt {
+                ra_ensure_edge_cap(edge_cnt + 1)
+                g_ra_edge_to[edge_cnt] = b + 1; edge_cnt += 1
+            }
+        }
+        g_ra_bb_ecnt[b] = edge_cnt - g_ra_bb_estart[b]
+        b += 1
+    }
+
+    // 3. Allocate & zero 4 bitset arrays: use, def, live_in, live_out (each bb_cnt * words u64s)
+    let plane = bb_cnt * words
+    ra_ensure_lbits_cap(plane * 4)
+    mem_zero(g_ra_lbits as *u8, plane * 4 * sizeof(u64))
+    let use_base = g_ra_lbits
+    let def_base = g_ra_lbits + plane
+    let lin_base = g_ra_lbits + plane * 2
+    lot_base = g_ra_lbits + plane * 3
+
+    // Compute per-BB use[b] and def[b]
+    var ci_f: i64 = 0
+    b = 0
+    while b < bb_cnt {
+        let up = use_base + b * words
+        let dp = def_base + b * words
+        i = g_ra_bb_start[b]
+        let bend = g_ra_bb_end[b]
+        while i <= bend {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Nop || op == IROp.Label { i += 1; continue }
+            if op == IROp.ConstI && inst.dst >= 0 && g_ra_fold_imm[inst.dst] != 0 { i += 1; continue }
+            if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && g_ra_fold_load[inst.dst] != 0 { i += 1; continue }
+
+            if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                while ci_f < call_cnt && g_ra_call_pos[ci_f] < i { ci_f += 1 }
+                if ci_f < call_cnt && g_ra_call_pos[ci_f] == i {
+                    let ast = g_ra_call_arg_start[ci_f]
+                    let ac  = g_ra_call_arg_cnt[ci_f]
+                    var pa: i64 = 0
+                    while pa < ac {
+                        ra_bb_note_use(up, dp, g_ra_call_args[ast + pa])
+                        pa += 1
+                    }
+                }
+            }
+            if !((op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Select) && inst.a >= 0 && g_ra_fused_cmp[inst.a] != 0) {
+                if inst.a >= 0 && g_ra_fold_load[inst.a] != 0 {
+                    let lda = &g_ir[start + g_ra_load_def_pos[inst.a]]
+                    ra_bb_note_use(up, dp, lda.a)
+                    if lda.op == IROp.LoadIdx { ra_bb_note_use(up, dp, lda.b) }
+                } else {
+                    ra_bb_note_use(up, dp, inst.a)
+                }
+            }
+            if !ra_is_b_imm_folded_tid(op, inst.tid, inst.b, desc.imm_fold_mode) {
+                if inst.b >= 0 && g_ra_fold_load[inst.b] != 0 {
+                    let ldb = &g_ir[start + g_ra_load_def_pos[inst.b]]
+                    ra_bb_note_use(up, dp, ldb.a)
+                    if ldb.op == IROp.LoadIdx { ra_bb_note_use(up, dp, ldb.b) }
+                } else {
+                    ra_bb_note_use(up, dp, inst.b)
+                }
+            }
+            ra_bb_note_use(up, dp, inst.sret)
+            if inst_uses_aux_vreg(inst) { ra_bb_note_use(up, dp, inst.aux) }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && g_ra_fused_cmp[inst.dst] == 0 {
+                ra_bb_note_def(dp, inst.dst)
+            }
+            i += 1
+        }
+        b += 1
+    }
+
+    // 4. Backward dataflow fixpoint (1 pass exact on acyclic CFGs; reverse BB order converges fast on loops)
+    var changed: bool = true
+    var first_iter: bool = true
+    while changed {
+        changed = false
+        b = bb_cnt - 1
+        while b >= 0 {
+            let ec = g_ra_bb_ecnt[b]
+            if ec == 0 {
+                if first_iter {
+                    let li = lin_base + b * words
+                    let up = use_base + b * words
+                    var w: i64 = 0
+                    while w < words {
+                        let u = up[w]
+                        if u != 0u64 { li[w] = u; changed = true }
+                        w += 1
+                    }
+                }
+            } else {
+                let lo = lot_base + b * words
+                let li = lin_base + b * words
+                let up = use_base + b * words
+                let dp = def_base + b * words
+                let es = g_ra_bb_estart[b]
+                if ec == 1 {
+                    let sb0 = lin_base + g_ra_edge_to[es] * words
+                    var w: i64 = 0
+                    if first_iter {
+                        while w < words {
+                            let out_w = sb0[w]
+                            let in_w = up[w] | (out_w & (~dp[w]))
+                            if out_w != 0u64 || in_w != 0u64 {
+                                lo[w] = out_w
+                                li[w] = in_w
+                                changed = true
+                            }
+                            w += 1
+                        }
+                    } else {
+                        while w < words {
+                            let out_w = sb0[w]
+                            if out_w != lo[w] {
+                                lo[w] = out_w
+                                li[w] = up[w] | (out_w & (~dp[w]))
+                                changed = true
+                            }
+                            w += 1
+                        }
+                    }
+                } else if ec == 2 {
+                    let sb0 = lin_base + g_ra_edge_to[es] * words
+                    let sb1 = lin_base + g_ra_edge_to[es + 1] * words
+                    var w: i64 = 0
+                    if first_iter {
+                        while w < words {
+                            let out_w = sb0[w] | sb1[w]
+                            let in_w = up[w] | (out_w & (~dp[w]))
+                            if out_w != 0u64 || in_w != 0u64 {
+                                lo[w] = out_w
+                                li[w] = in_w
+                                changed = true
+                            }
+                            w += 1
+                        }
+                    } else {
+                        while w < words {
+                            let out_w = sb0[w] | sb1[w]
+                            if out_w != lo[w] {
+                                lo[w] = out_w
+                                li[w] = up[w] | (out_w & (~dp[w]))
+                                changed = true
+                            }
+                            w += 1
+                        }
+                    }
+                } else {
+                    var w: i64 = 0
+                    while w < words {
+                        var out_w: u64 = 0u64
+                        var ek: i64 = 0
+                        while ek < ec {
+                            let sb = g_ra_edge_to[es + ek]
+                            out_w = out_w | lin_base[sb * words + w]
+                            ek += 1
+                        }
+                        if first_iter || out_w != lo[w] {
+                            let in_w = up[w] | (out_w & (~dp[w]))
+                            if out_w != lo[w] || in_w != li[w] {
+                                lo[w] = out_w
+                                li[w] = in_w
+                                changed = true
+                            }
+                        }
+                        w += 1
+                    }
+                }
+            }
+            b -= 1
+        }
+        first_iter = false
+        if be_cnt == 0 { break }
+    }
+    }
+
+    // 5. Build exact ascending disjoint live segments + exact cross-call + clobbers + per-site live-FP
+    // Invariant: g_ra_bb_act[0..act_cnt-1] holds EXACTLY the currently live vregs (g_ra_vseg_hi[v] >= 0),
+    // with O(1) swap-remove via g_ra_bb_pos[v].
+    g_ra_vseg_cnt = 0
+    var cur_ci: i64 = call_cnt - 1
+    b = bb_cnt - 1
+    while b >= 0 {
+        let b_lo = g_ra_bb_start[b]
+        let b_hi = g_ra_bb_end[b]
+        var act_cnt: i64 = 0
+        var fp_live_cnt: i64 = 0
+
+        // Activate vregs live-out of BB b (skip when single-BB)
+        if bb_cnt > 1 && lot_base != null {
+        let lo = lot_base + b * words
+        var w: i64 = 0
+        while w < words {
+            var bits = lo[w]
+            if bits != 0u64 {
+                let vbase = w << 6
+                var bidx: i64 = 0
+                while bits != 0u64 {
+                    if (bits & 0xFFFFFFFFu64) == 0u64 { bits = bits >> 32u64; bidx += 32; continue }
+                    if (bits & 0xFFFFu64) == 0u64     { bits = bits >> 16u64; bidx += 16; continue }
+                    if (bits & 255u64) == 0u64        { bits = bits >> 8u64;  bidx += 8;  continue }
+                    if (bits & 1u64) != 0u64 {
+                        let uv = vbase + bidx
+                        if uv < vc && g_ra_vseg_hi[uv] < 0 {
+                            g_ra_vseg_hi[uv] = b_hi + 1
+                            if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                            g_ra_bb_pos[uv] = act_cnt
+                            g_ra_bb_act[act_cnt] = uv
+                            act_cnt += 1
+                        }
+                    }
+                    bits = bits >> 1u64
+                    bidx += 1
+                }
+            }
+            w += 1
+        }
+        }
+
+        // Walk BB b backward from b_hi down to b_lo
+        i = b_hi
+        while i >= b_lo {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Nop || op == IROp.Label {
+                g_ra_ir_live_fp[i] = 0u8
+                if fp_live_cnt > 0 { g_ra_ir_live_fp[i] = 1u8 }
+                i -= 1
+                continue
+            }
+            if (op == IROp.ConstI && inst.dst >= 0 && g_ra_fold_imm[inst.dst] != 0) ||
+               ((op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && g_ra_fold_load[inst.dst] != 0) {
+                g_ra_ir_live_fp[i] = 0u8
+                if fp_live_cnt > 0 { g_ra_ir_live_fp[i] = 1u8 }
+                i -= 1
+                continue
+            }
+
+            // Step 1: Kill dst (defined at i -> not live across i; O(1) swap-remove from g_ra_bb_act)
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && g_ra_fused_cmp[inst.dst] == 0 {
+                let dv = inst.dst
+                let hi = g_ra_vseg_hi[dv]
+                if hi >= 0 {
+                    if hi > i { ra_vseg_prepend(dv, i, hi) }
+                    else      { ra_vseg_prepend(dv, i, i + 1) }
+                    g_ra_vseg_hi[dv] = -2
+                    if g_ra_is_xmm[dv] != 0 { fp_live_cnt -= 1 }
+                    let pos = g_ra_bb_pos[dv]
+                    act_cnt -= 1
+                    let last = g_ra_bb_act[act_cnt]
+                    g_ra_bb_act[pos] = last
+                    g_ra_bb_pos[last] = pos
+                } else {
+                    // Dead def: occupy [i, i + 1) so dst does not clobber live-through regs
+                    ra_vseg_prepend(dv, i, i + 1)
+                }
+            }
+
+            // Special x64 <= 16B agg sret: must remain live across Call/CallExtern
+            let is_x64_reg_sret = ((op == IROp.Call || op == IROp.CallExtern) && inst.sret >= 0 &&
+                                   desc.is_arm64 == 0 && type_is_aggregate(inst.tid) && type_sizeof(inst.tid) <= 16)
+            if is_x64_reg_sret {
+                let sv = inst.sret
+                if g_ra_vseg_hi[sv] < 0 {
+                    g_ra_vseg_hi[sv] = i + 1
+                    if g_ra_is_xmm[sv] != 0 { fp_live_cnt += 1 }
+                    g_ra_bb_pos[sv] = act_cnt
+                    g_ra_bb_act[act_cnt] = sv
+                    act_cnt += 1
+                }
+            }
+
+            // Step 2: Active vregs in g_ra_bb_act[0..act_cnt-1] are EXACTLY the vregs live across i!
+            g_ra_ir_live_fp[i] = 0u8
+            if fp_live_cnt > 0 { g_ra_ir_live_fp[i] = 1u8 }
+
+            let is_call = (op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall)
+            if is_call {
+                while cur_ci >= 0 && g_ra_call_pos[cur_ci] > i { cur_ci -= 1 }
+                var cw: i64 = 0
+                if do_csave_cost && cur_ci >= 0 && g_ra_call_pos[cur_ci] == i { cw = g_ra_call_wt[cur_ci] }
+                var ak: i64 = 0
+                while ak < act_cnt {
+                    let av = g_ra_bb_act[ak]
+                    g_ra_cross[av] = 1
+                    if cw > 0 { g_ra_cross_cost[av] += cw }
+                    ak += 1
+                }
+            }
+
+            let b_folded = ra_is_b_imm_folded_tid(op, inst.tid, inst.b, desc.imm_fold_mode)
+
+            // Step 3: Activate vregs read by instruction i
+            if is_call && cur_ci >= 0 && g_ra_call_pos[cur_ci] == i {
+                let ast = g_ra_call_arg_start[cur_ci]
+                let ac  = g_ra_call_arg_cnt[cur_ci]
+                var pa: i64 = 0
+                while pa < ac {
+                    let uv = g_ra_call_args[ast + pa]
+                    if uv >= 0 && g_ra_vseg_hi[uv] < 0 {
+                        g_ra_vseg_hi[uv] = i
+                        if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                        g_ra_bb_pos[uv] = act_cnt
+                        g_ra_bb_act[act_cnt] = uv
+                        act_cnt += 1
+                    }
+                    pa += 1
+                }
+            }
+            if !((op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Select) && inst.a >= 0 && g_ra_fused_cmp[inst.a] != 0) {
+                if inst.a >= 0 && g_ra_fold_load[inst.a] != 0 {
+                    let lda = &g_ir[start + g_ra_load_def_pos[inst.a]]
+                    var uv = lda.a
+                    if uv >= 0 && g_ra_vseg_hi[uv] < 0 {
+                        g_ra_vseg_hi[uv] = i
+                        if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                        g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                    }
+                    if lda.op == IROp.LoadIdx {
+                        uv = lda.b
+                        if uv >= 0 && g_ra_vseg_hi[uv] < 0 {
+                            g_ra_vseg_hi[uv] = i
+                            if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                            g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                        }
+                    }
+                } else if inst.a >= 0 && g_ra_vseg_hi[inst.a] < 0 {
+                    let uv = inst.a
+                    g_ra_vseg_hi[uv] = i
+                    if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                    g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                }
+            }
+            if !b_folded {
+                if inst.b >= 0 && g_ra_fold_load[inst.b] != 0 {
+                    let ldb = &g_ir[start + g_ra_load_def_pos[inst.b]]
+                    var uv = ldb.a
+                    if uv >= 0 && g_ra_vseg_hi[uv] < 0 {
+                        g_ra_vseg_hi[uv] = i
+                        if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                        g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                    }
+                    if ldb.op == IROp.LoadIdx {
+                        uv = ldb.b
+                        if uv >= 0 && g_ra_vseg_hi[uv] < 0 {
+                            g_ra_vseg_hi[uv] = i
+                            if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                            g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                        }
+                    }
+                } else if inst.b >= 0 && g_ra_vseg_hi[inst.b] < 0 {
+                    let uv = inst.b
+                    g_ra_vseg_hi[uv] = i
+                    if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                    g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+                }
+            }
+            if !is_x64_reg_sret && inst.sret >= 0 && g_ra_vseg_hi[inst.sret] < 0 {
+                let uv = inst.sret
+                g_ra_vseg_hi[uv] = i
+                if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+            }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && g_ra_vseg_hi[inst.aux] < 0 {
+                let uv = inst.aux
+                g_ra_vseg_hi[uv] = i
+                if g_ra_is_xmm[uv] != 0 { fp_live_cnt += 1 }
+                g_ra_bb_pos[uv] = act_cnt; g_ra_bb_act[act_cnt] = uv; act_cnt += 1
+            }
+
+            // Step 3b: Apply per-op fixed hw clobbers to BOTH live-across AND input operands of i
+            let cg = ra_op_clobber_gpr_fast(desc.is_arm64, inst, b_folded)
+            if cg != 0u64 {
+                var ak: i64 = 0
+                while ak < act_cnt {
+                    let av = g_ra_bb_act[ak]
+                    g_ra_clob_gpr[av] = g_ra_clob_gpr[av] | cg
+                    ak += 1
+                }
+            }
+
+            i -= 1
+        }
+
+        // Step C: Close all segments still live at entry of BB b
+        var ak: i64 = 0
+        while ak < act_cnt {
+            let av = g_ra_bb_act[ak]
+            let hi = g_ra_vseg_hi[av]
+            var lo_s = b_lo
+            if b == 0 && g_ra_is_param_hv[av] != 0 { lo_s = -1 }
+            if hi > lo_s { ra_vseg_prepend(av, lo_s, hi) }
+            else         { ra_vseg_prepend(av, lo_s, lo_s + 1) }
+            g_ra_vseg_hi[av] = -2
+            ak += 1
+        }
+
+        b -= 1
+    }
+
+    // Ensure every parameter home_vreg covers entry [-1, 0) even if unused or redefined before use
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.home_vreg >= 0 && sl.is_param != 0 {
+            ra_vseg_prepend(sl.home_vreg, -1, 0)
+        }
+        si += 1
+    }
+
+    // Populate exact g_ra_start[v], g_ra_end[v], g_ra_vseg_len[v]
+    var v: i64 = 0
+    while v < vc {
+        var seg = g_ra_vseg_head[v]
+        if seg >= 0 {
+            g_ra_start[v] = g_ra_vseg_s[seg]
+            var mx_e = g_ra_vseg_e[seg]
+            var tlen: i64 = 0
+            while seg >= 0 {
+                tlen += g_ra_vseg_e[seg] - g_ra_vseg_s[seg]
+                if g_ra_vseg_e[seg] > mx_e { mx_e = g_ra_vseg_e[seg] }
+                seg = g_ra_vseg_next[seg]
+            }
+            g_ra_end[v] = mx_e
+            g_ra_vseg_len[v] = tlen
+        } else {
+            g_ra_start[v] = 1000000000
+            g_ra_end[v] = -1
+            g_ra_vseg_len[v] = 0
+        }
+        v += 1
+    }
+    return true
+}
+
+fn note_vreg_use(v: i64, pos: i64) {
+    if v < 0 { return }
+    if pos < g_ra_start[v] { g_ra_start[v] = pos }
+    if pos > g_ra_end[v]   { g_ra_end[v] = pos }
+}
+
+fn note_vreg_def(v: i64, pos: i64, tid: i64) {
+    if v < 0 { return }
+    if pos < g_ra_start[v] { g_ra_start[v] = pos }
+    if pos > g_ra_end[v]   { g_ra_end[v] = pos }
+    g_ra_tid[v] = tid
+    if type_is_xmm(tid) { g_ra_is_xmm[v] = 1 }
+}
+
+fn ra_pool_contains(pool: *i64, cnt: i64, reg: i64) -> bool {
+    var k: i64 = 0
+    while k < cnt {
+        if pool[k] == reg { return true }
+        k += 1
+    }
+    return false
+}
+
+fn ra_pick_free_reg(pool: *i64, cnt: i64, busy_until: *i64, s: i64, avoid_r: i64) -> i64 {
+    var fb: i64 = -1
+    var k: i64 = 0
+    while k < cnt {
+        let r = pool[k]
+        if busy_until[r] <= s {
+            if r != avoid_r { return r }
+            if fb < 0 { fb = r }
+        }
+        k += 1
+    }
+    return fb
+}
+
+// Strict whitelist of pure, non-trapping, non-writing, non-branching IR ops permitted strictly
+// between a folded single-use Load/LoadIdx and its unique same-BB consumer (x86-64 W3).
+fn ra_is_pure_between_load(op: i64) -> bool {
+    if op == IROp.Nop { return true }
+    if op >= IROp.ConstI && op <= IROp.LeaFn && op != IROp.SlotStore { return true }
+    if op == IROp.Load || op == IROp.LoadIdx { return true }
+    if op >= IROp.Add && op <= IROp.Ror && (op < IROp.SDiv || op > IROp.URem) { return true }
+    if op >= IROp.Eq && op <= IROp.FMax { return true }
+    if op >= IROp.VSplat && op <= IROp.Select { return true }
+    if op >= IROp.VShlI && op <= IROp.VShuf { return true }
+    return false
+}
+
+// Attempt to fold single-use Load/LoadIdx defining `cand` into consumer at IR offset `u`.
+// need_kind: 1 = 64-bit int/ptr, 2 = u32, 3 = f64, 4 = f32, 5 = int cmp (64-bit or matching u32).
+// allow_ro_chk: true only in verified/strict+ unsuppressed user functions where ld was already checked before p.
+fn ra_try_fold_load(start: i64, u: i64, cand: i64, need_kind: i64, other_v: i64, allow_ro_chk: bool) -> bool {
+    if cand < 0 { return false }
+    let p = g_ra_load_def_pos[cand]
+    if p < 0 || p >= u || (u - p) > 64 { return false }
+    if g_ra_def_cnt[cand] != 1 || g_ra_use_cnt[cand] != 1 || g_ra_is_param_hv[cand] != 0 { return false }
+    if g_ra_fold_load[cand] != 0 { return false }
+    let ld = &g_ir[start + p]
+    if ld.a < 0 { return false }
+    if ld.imm < -2147483648 || ld.imm > 2147483647 { return false }
+    var idx_v: i64 = -1
+    if ld.op == IROp.LoadIdx {
+        if ld.b < 0 { return false }
+        if ld.aux != 1 && ld.aux != 2 && ld.aux != 4 && ld.aux != 8 { return false }
+        idx_v = ld.b
+    } else if ld.op != IROp.Load {
+        return false
+    }
+    let ltid = ld.tid
+    if type_is_simd(ltid) || type_is_avx2(ltid) || type_is_aggregate(ltid) { return false }
+    if need_kind == 1 {
+        if type_is_xmm(ltid) || type_sizeof(ltid) != 8 { return false }
+    } else if need_kind == 2 {
+        if ltid != TID_U32 { return false }
+    } else if need_kind == 3 {
+        if ltid != TID_F64 { return false }
+    } else if need_kind == 4 {
+        if ltid != TID_F32 { return false }
+    } else if need_kind == 5 {
+        if !type_is_xmm(ltid) && type_sizeof(ltid) == 8 {
+            // 64-bit scalar int/ptr cmp
+        } else if ltid == TID_U32 && other_v >= 0 && g_ra_tid[other_v] == TID_U32 {
+            if g_ra_is_imm32[other_v] != 0 && (g_ra_cval[other_v] < 0 || g_ra_cval[other_v] > 2147483647) {
+                return false
+            }
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    // Verify ZERO side effects, traps, control-flow, labels, memory writes, or base/idx redefs in (p, u).
+    // Check-transparent (W1.3): may cross unrelated READ-ONLY MemCheck/ProvCheck/SpatialCheck when allow_ro_chk,
+    // NEVER crossing any check/trap guarding ld's pointer/index, any write check, RaceCheck, Atomic*, or Null/BoundsTrap.
+    var u_steps: i64 = 0
+    var k = p + 1
+    while k < u {
+        let ik = &g_ir[start + k]
+        let kop = ik.op
+        if ra_is_pure_between_load(kop) {
+            if inst_has_vreg_dst(kop) && ik.dst >= 0 {
+                if ik.dst == ld.a || (idx_v >= 0 && ik.dst == idx_v) { return false }
+            }
+            if kop != IROp.Nop {
+                u_steps += 1
+                if u_steps > 24 { return false }
+            }
+        } else if allow_ro_chk &&
+                  ((kop == IROp.MemCheck && ((ik.aux >> 30) & 1) == 0) ||
+                   (kop == IROp.ProvCheck && ((ik.aux >> 30) & 1) == 0) ||
+                   (kop == IROp.SpatialCheck && ik.imm >= 0)) {
+            if ik.a == ld.a || ik.b == ld.a ||
+               (idx_v >= 0 && (ik.a == idx_v || ik.b == idx_v)) {
+                return false
+            }
+        } else {
+            return false
+        }
+        k += 1
+    }
+    g_ra_fold_load[cand] = 1
+    return true
+}
+
+// Helper: try assigning a free register (no eviction) to v (used for both primary pass and second-chance re-color).

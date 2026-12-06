@@ -1,0 +1,1458 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// This file is a Runtime Component under Section 5.2 of the License.
+
+fn mem_rt_instrument_fn(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    if cnt <= 0 { return }
+    let fn_p = g_funcs[fi].name_ptr
+    let fn_l = g_funcs[fi].name_len
+    let is_alloc_impl = mem_rt_is_alloc_impl(fi)
+    let skip_internal_alloc_hooks = mem_rt_skip_internal_alloc_hooks(fi)
+    let want_memchk = (g_mem_mode == 2 || g_mem_mode == 3 || g_mem_mode == 5)
+    let want_prov   = (g_san_flags & SAN_PROVENANCE) != 0
+    let want_uninit = (g_san_flags & SAN_UNINIT) != 0
+    let want_cfi    = (g_san_flags & SAN_CFI) != 0
+    let want_tsan   = (g_san_flags & SAN_TSAN) != 0
+    let fn_mflags = g_funcs[fi].alloc_flags
+    let use_prf = (g_mem_audit != 0 && g_mem_no_proof_elision == 0)
+    let is_tsan_skip_acc  = is_alloc_impl || ma_is_sync_stdlib(fi)
+    let is_tsan_skip_sync = is_alloc_impl ||
+                            (use_prf && g_ma_tsan_elide_hb != 0) ||
+                            (fn_mflags & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 ||
+                            str_eq_cstr(fn_p, fn_l, "sync_tsan_trampoline") ||
+                            str_eq_cstr(fn_p, fn_l, "thread_spawn_raw")
+    let skip_res_lck_hooks = is_alloc_impl ||
+                             (fn_mflags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY |
+                                           MF_RES_ACQUIRE | MF_RES_RELEASE | MF_RES_USE |
+                                           MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL |
+                                           MF_THREAD_SPAWN | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 ||
+                             str_eq_cstr(fn_p, fn_l, "cond_wait")
+    var vc = g_funcs[fi].vreg_count
+    let orig_scnt = g_funcs[fi].slot_count
+    let orig_sstart = g_funcs[fi].slot_start
+
+    var own_free_slot: i64 = -1
+    if g_funcs[fi].alloc_role == AllocRole.Free {
+        var osi: i64 = 0
+        while osi < orig_scnt {
+            let osl = &g_all_slots[orig_sstart + osi]
+            if osl.is_param != 0 && osl.param_idx == g_funcs[fi].alloc_arg {
+                own_free_slot = osi
+                break
+            }
+            osi += 1
+        }
+    }
+
+    mem_rt_ensure_vreg_cap(vc + 64)
+    mem_rt_ensure_slot_cap(orig_scnt + 64)
+
+    g_rt_cur_bb_gen += 1
+    var v: i64 = 0
+    while v < vc {
+        g_rt_v_static[v] = 0
+        g_rt_v_slot[v] = -1
+        g_rt_v_full_init[v] = 0
+        g_rt_v_zero[v] = 0
+        g_rt_v_cval[v] = 0
+        g_rt_v_stk_obj[v] = -1
+        g_rt_v_gen[v] = 0
+        v += 1
+    }
+    var si: i64 = 0
+    while si < orig_scnt {
+        g_rt_s_static[si] = 0
+        g_rt_s_full_init[si] = 0
+        g_rt_s_shadow_pb[si] = -1
+        g_rt_s_stk_need[si] = 0
+        g_rt_s_pbase[si] = -1
+        g_rt_s_gen[si] = 0
+        si += 1
+    }
+
+    var has_labels: bool = false
+    var has_ptr_arith: bool = false
+    var stk_push_cnt: i64 = 0
+    mem_rt_prescan_fn(start, cnt, vc, orig_scnt, orig_sstart, want_memchk, is_alloc_impl, use_prf, &has_labels, &has_ptr_arith, &stk_push_cnt)
+
+    var scnt = orig_scnt
+    var sstart = orig_sstart
+    let use_shadow_pb = mem_rt_alloc_shadow_pb(fi, orig_scnt, orig_sstart, want_memchk, is_alloc_impl, has_labels, has_ptr_arith, stk_push_cnt, &scnt, &sstart)
+
+    var cc_k: [8]i64
+    var cc_p: [8]i64
+    var cc_l: [8]i64
+    var ext_ptrs: [8]i64
+    let new_start = g_ir_cnt
+    var pend_cnt: i64 = 0
+
+    mem_rt_emit_entry_hooks(orig_scnt, sstart, stk_push_cnt, use_shadow_pb, &vc)
+
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+
+        if op == IROp.BoundsTrap {
+            if use_prf && (inst.proof & PRF_INBOUNDS) != 0 {
+                g_stat_prf_bounds += 1
+                i += 1
+                continue
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].line = inst.line
+            g_ir[ni].proof = inst.proof
+            i += 1
+            continue
+        }
+
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            // O(1) BB-generation bump resets per-BB non-null & intra-block provenance base
+            if op == IROp.Label {
+                g_rt_cur_bb_gen += 1
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].sret = inst.sret
+            g_ir[ni].line = inst.line
+            i += 1
+            continue
+        }
+
+        if op == IROp.ConstI {
+            if inst.dst >= 0 {
+                g_rt_v_cval[inst.dst] = inst.imm
+                if inst.imm == 0 { g_rt_v_zero[inst.dst] = 1 }
+                else if inst.imm > 0 && inst.imm <= 4096 { g_rt_v_zero[inst.dst] = 2 }
+                else if inst.imm >= -4096 && inst.imm < 0 { g_rt_v_zero[inst.dst] = 3 }
+                else { g_rt_v_zero[inst.dst] = 0 }
+                g_rt_v_static[inst.dst] = 0
+                rt_set_v_bb(inst.dst, (inst.imm != 0) as i64, -1)
+                g_rt_v_slot[inst.dst] = -1
+                g_rt_v_full_init[inst.dst] = 0
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].line = inst.line
+            i += 1
+            continue
+        }
+
+        if op == IROp.LeaLocal || op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn {
+            if inst.dst >= 0 {
+                g_rt_v_zero[inst.dst] = 0
+                g_rt_v_full_init[inst.dst] = 0
+                g_rt_v_slot[inst.dst] = -1
+                g_rt_v_stk_obj[inst.dst] = -1
+                if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < orig_scnt && g_rt_s_stk_need[inst.imm] == 1 {
+                    g_rt_v_static[inst.dst] = 2
+                    g_rt_v_stk_obj[inst.dst] = inst.imm
+                    rt_set_v_bb(inst.dst, 1, inst.dst)
+                } else if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < orig_scnt && g_rt_s_stk_need[inst.imm] == 2 {
+                    g_rt_v_static[inst.dst] = 3
+                    g_rt_v_stk_obj[inst.dst] = inst.imm
+                    rt_set_v_bb(inst.dst, 1, inst.dst)
+                } else {
+                    g_rt_v_static[inst.dst] = 1
+                    rt_set_v_bb(inst.dst, 1, -1)
+                }
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].line = inst.line
+            i += 1
+            continue
+        }
+
+        if op == IROp.SlotStore {
+            if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                g_rt_s_static[inst.imm] = g_rt_v_static[inst.a]
+                g_rt_s_stk_src[inst.imm] = g_rt_v_stk_obj[inst.a]
+                rt_set_s_bb(inst.imm, rt_get_v_nonnull(inst.a), rt_get_v_pbase(inst.a))
+                g_rt_s_pb_hint[inst.imm] = rt_get_v_pb_hint(inst.a)
+                g_rt_s_full_init[inst.imm] = g_rt_v_full_init[inst.a]
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].line = inst.line
+            if use_shadow_pb && inst.imm >= 0 && inst.imm < orig_scnt && inst.a >= 0 {
+                let sh = g_rt_s_shadow_pb[inst.imm]
+                if sh >= 0 {
+                    var pb_v = rt_get_v_pbase(inst.a)
+                    if pb_v < 0 { pb_v = inst.a }
+                    ir_emit(IROp.SlotStore, -1, pb_v, -1, sh, TID_PTR_U8)
+                }
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.SlotLoad {
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].line = inst.line
+            if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                g_rt_v_static[inst.dst] = g_rt_s_static[inst.imm]
+                g_rt_v_stk_obj[inst.dst] = g_rt_s_stk_src[inst.imm]
+                let spb = rt_get_s_pbase(inst.imm)
+                let spbh = rt_get_s_pb_hint(inst.imm)
+                rt_set_v_bb(inst.dst, rt_get_s_nonnull(inst.imm), spb)
+                if spbh != 0 && spb >= 0 { rt_set_v_pb_hint(inst.dst, 1) }
+                g_rt_v_full_init[inst.dst] = g_rt_s_full_init[inst.imm]
+                g_rt_v_zero[inst.dst] = 0
+                g_rt_v_slot[inst.dst] = inst.imm
+                if use_shadow_pb && inst.imm < orig_scnt && spb < 0 {
+                    let sh = g_rt_s_shadow_pb[inst.imm]
+                    if sh >= 0 {
+                        let pb_v = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.SlotLoad, pb_v, -1, -1, sh, TID_PTR_U8)
+                        rt_set_v_pbase(inst.dst, pb_v)
+                        rt_set_s_pbase(inst.imm, pb_v)
+                        g_rt_v_static[pb_v] = 0
+                        rt_set_v_bb(pb_v, 0, -1)
+                        g_rt_v_slot[pb_v] = -1
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub {
+            if inst.dst >= 0 && inst.a >= 0 {
+                g_rt_v_static[inst.dst] = g_rt_v_static[inst.a]
+                g_rt_v_stk_obj[inst.dst] = g_rt_v_stk_obj[inst.a]
+                var d_nn: i64 = (g_rt_v_static[inst.a] != 0) as i64
+                var d_nb: i64 = -1
+                var d_noff: i64 = 0
+                if op == IROp.Mov || op == IROp.Cast {
+                    d_nn = rt_get_v_nonnull(inst.a)
+                    g_rt_v_slot[inst.dst] = g_rt_v_slot[inst.a]
+                    g_rt_v_zero[inst.dst] = g_rt_v_zero[inst.a]
+                    g_rt_v_cval[inst.dst] = g_rt_v_cval[inst.a]
+                    g_rt_v_full_init[inst.dst] = g_rt_v_full_init[inst.a]
+                    d_nb = rt_get_v_nbase(inst.a)
+                    d_noff = rt_get_v_noff(inst.a)
+                } else {
+                    g_rt_v_slot[inst.dst] = -1
+                    g_rt_v_zero[inst.dst] = 0
+                    g_rt_v_cval[inst.dst] = 0
+                    g_rt_v_full_init[inst.dst] = g_rt_v_full_init[inst.a]
+                    if op == IROp.Add && g_rt_v_static[inst.a] == 0 && inst.b >= 0 &&
+                       (g_rt_v_zero[inst.b] == 1 || g_rt_v_zero[inst.b] == 2) {
+                        let c_add = g_rt_v_cval[inst.b]
+                        let prev_nb = rt_get_v_nbase(inst.a)
+                        if prev_nb >= 0 {
+                            let tot_off = rt_get_v_noff(inst.a) + c_add
+                            if tot_off >= 0 && tot_off <= 4096 { d_nb = prev_nb; d_noff = tot_off }
+                        } else if c_add >= 0 && c_add <= 4096 {
+                            d_nb = inst.a; d_noff = c_add
+                        }
+                    }
+                }
+                var d_pb = rt_get_v_pbase(inst.a)
+                var d_pbh: i64 = 0
+                if op == IROp.Mov || op == IROp.Cast {
+                    if !want_prov && g_rt_v_static[inst.a] == 0 { d_pbh = rt_get_v_pb_hint(inst.a) }
+                } else if (op == IROp.Add || op == IROp.Sub) && g_rt_v_static[inst.a] != 1 {
+                    let is_small_c = (!want_prov && g_rt_v_static[inst.a] == 0 && inst.b >= 0 && g_rt_v_zero[inst.b] != 0)
+                    if d_pb < 0 {
+                        d_pb = inst.a
+                        if is_small_c { d_pbh = 1 }
+                    } else if is_small_c && rt_get_v_pb_hint(inst.a) != 0 {
+                        d_pbh = 1
+                    }
+                }
+                rt_set_v_bb(inst.dst, d_nn, d_pb)
+                if d_pbh != 0 { rt_set_v_pb_hint(inst.dst, 1) }
+                if d_nb >= 0 { rt_set_v_nbase(inst.dst, d_nb, d_noff) }
+            }
+            // PNVI-ae-udi runtime provenance hooks on unproven Ptr<->Int casts in provenance/full
+            if op == IROp.Cast && want_prov && !is_alloc_impl && inst.a >= 0 {
+                if type_is_ptr(inst.imm) && type_is_int(inst.tid) && g_rt_v_static[inst.a] == 0 && g_rt_v_zero[inst.a] != 1 {
+                    if !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) && g_rt_fn_prov_expose >= 0 {
+                        let pe = ir_emit(IROp.ProvExpose, -1, inst.a, -1, 0, TID_VOID)
+                        g_ir[pe].aux = inst.line
+                        g_ir[pe].line = inst.line
+                    }
+                }
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].line = inst.line
+            g_ir[ni].proof = inst.proof
+            if op == IROp.Cast && want_prov && !is_alloc_impl && inst.dst >= 0 && inst.a >= 0 {
+                if type_is_int(inst.imm) && type_is_ptr(inst.tid) && g_rt_v_zero[inst.a] != 1 {
+                    if !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) && g_rt_fn_prov_from_int >= 0 {
+                        let pf = ir_emit(IROp.ProvFromInt, -1, inst.dst, -1, 0, TID_VOID)
+                        g_ir[pf].aux = inst.line
+                        g_ir[pf].line = inst.line
+                    }
+                    rt_set_v_pbase(inst.dst, inst.dst)
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Memory loads, stores & atomic memory ops: emit NullTrap + MemCheck/ProvCheck (with proof elision)
+        if op == IROp.Load || op == IROp.Store || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+            let is_wr: i64 = (op == IROp.Store || op == IROp.AtomicStore) as i64
+            if inst.a >= 0 && g_rt_v_static[inst.a] == 3 {
+                // Non-escaping local stack array: inline unsigned bounds check with trap kind 17 (0 registry calls!)
+                if want_memchk && !is_alloc_impl {
+                    let ss = g_rt_v_stk_obj[inst.a]
+                    if ss >= 0 && ss < orig_scnt {
+                        let slot_sz = type_sizeof(g_all_slots[sstart + ss].type_id)
+                        var asz = type_sizeof(inst.tid)
+                        if asz <= 0 { asz = 1 }
+                        let pb = rt_get_v_pbase(inst.a)
+                        let disp = ((op == IROp.Load || op == IROp.Store) as i64) * inst.imm
+                        if pb == inst.a && disp == 0 && asz <= slot_sz {
+                            // Direct base access within array bounds
+                        } else if use_prf && (inst.proof & PRF_INBOUNDS) != 0 && asz <= slot_sz {
+                            g_stat_prf_memchk += 1
+                        } else {
+                            mem_rt_ensure_vreg_cap(vc + 72)
+                            var acc_p = inst.a
+                            if disp != 0 {
+                                let dv = vc; vc += 1
+                                acc_p = vc; vc += 1
+                                ir_emit(IROp.ConstI, dv, -1, -1, disp, TID_I64)
+                                ir_emit(IROp.Add, acc_p, inst.a, dv, 0, TID_PTR_U8)
+                            }
+                            let base_v = vc; vc += 1
+                            let off_v  = vc; vc += 1
+                            let lim_v  = vc; vc += 1
+                            ir_emit(IROp.LeaLocal, base_v, -1, -1, ss, TID_PTR_U8)
+                            ir_emit(IROp.Sub, off_v, acc_p, base_v, 0, TID_U64)
+                            var lim: i64 = 0
+                            if asz <= slot_sz { lim = slot_sz - asz + 1 }
+                            ir_emit(IROp.ConstI, lim_v, -1, -1, lim, TID_U64)
+                            let bt = ir_emit(IROp.BoundsTrap, -1, off_v, lim_v, inst.line, TID_VOID)
+                            g_ir[bt].aux = 17
+                            g_ir[bt].line = inst.line
+                            g_ir[bt].proof = inst.proof
+                            g_stat_memchk_emitted += 1
+                        }
+                    }
+                }
+            } else if inst.a >= 0 && g_rt_v_static[inst.a] == 2 {
+                // Registered stack object: never null; check provenance bounds on derived pointer arithmetic
+                if want_memchk && !is_alloc_impl {
+                    let pb = rt_get_v_pbase(inst.a)
+                    if pb >= 0 && pb != inst.a {
+                        if use_prf && (inst.proof & PRF_INBOUNDS) != 0 {
+                            g_stat_prf_memchk += 1
+                        } else {
+                            let asz = type_sizeof(inst.tid)
+                            let pc = ir_emit(IROp.ProvCheck, -1, pb, inst.a, asz, TID_VOID)
+                            g_ir[pc].aux = (inst.line & 536870911) | (is_wr << 30) | (1 << 29)
+                            g_ir[pc].line = inst.line
+                            g_ir[pc].proof = inst.proof
+                            g_stat_memchk_emitted += 1
+                        }
+                    }
+                }
+            } else if inst.a >= 0 && g_rt_v_static[inst.a] == 0 {
+                var null_chk_v = inst.a
+                let apb = rt_get_v_pbase(inst.a)
+                let anb = rt_get_v_nbase(inst.a)
+                if anb >= 0 { null_chk_v = anb }
+                else if apb >= 0 { null_chk_v = apb }
+                let nslot = g_rt_v_slot[null_chk_v]
+                if use_prf && (inst.proof & PRF_NONNULL) != 0 {
+                    rt_set_v_nonnull(null_chk_v, 1)
+                    if nslot >= 0 && nslot < scnt { rt_set_s_nonnull(nslot, 1) }
+                    g_stat_prf_null += 1
+                } else if rt_get_v_nonnull(null_chk_v) == 0 && (nslot < 0 || rt_get_s_nonnull(nslot) == 0) {
+                    let nt = ir_emit(IROp.NullTrap, -1, null_chk_v, -1, inst.line, TID_VOID)
+                    g_ir[nt].line = inst.line
+                    rt_set_v_nonnull(null_chk_v, 1)
+                    if nslot >= 0 && nslot < scnt { rt_set_s_nonnull(nslot, 1) }
+                    g_stat_null_emitted += 1
+                } else {
+                    g_stat_null_elim += 1
+                }
+                if want_memchk && !is_alloc_impl {
+                    let init_elide_ok = !want_uninit || ((inst.proof & PRF_INIT) != 0) || (is_wr != 0 && g_rt_v_full_init[inst.a] != 0)
+                    if !want_prov {
+                        if use_prf && (inst.proof & (PRF_LIVE | PRF_INBOUNDS)) == (PRF_LIVE | PRF_INBOUNDS) && init_elide_ok {
+                            g_stat_prf_memchk += 1
+                        } else {
+                            let asz = type_sizeof(inst.tid)
+                            if apb >= 0 && apb != inst.a {
+                                let pc = ir_emit(IROp.ProvCheck, -1, apb, inst.a, asz, TID_VOID)
+                                var pc_aux = (inst.line & 536870911) | (is_wr << 30)
+                                var pc_prf = inst.proof
+                                if !want_prov && rt_get_v_pb_hint(inst.a) != 0 {
+                                    pc_prf = pc_prf | PRF_PB_HINT
+                                    pc_aux = pc_aux | (1 << 31)
+                                }
+                                g_ir[pc].aux = pc_aux
+                                g_ir[pc].line = inst.line
+                                g_ir[pc].proof = pc_prf
+                            } else {
+                                let mc = ir_emit(IROp.MemCheck, -1, inst.a, -1, asz, TID_VOID)
+                                g_ir[mc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[mc].line = inst.line
+                                g_ir[mc].proof = inst.proof
+                            }
+                            g_stat_memchk_emitted += 1
+                        }
+                    } else {
+                        if use_prf && (inst.proof & (PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ)) == (PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ) && init_elide_ok {
+                            g_stat_prf_memchk += 1
+                        } else {
+                            let asz = type_sizeof(inst.tid)
+                            if apb >= 0 && apb != inst.a {
+                                let pc = ir_emit(IROp.ProvCheck, -1, apb, inst.a, asz, TID_VOID)
+                                g_ir[pc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[pc].line = inst.line
+                                g_ir[pc].proof = inst.proof
+                            } else {
+                                let mc = ir_emit(IROp.MemCheck, -1, inst.a, -1, asz, TID_VOID)
+                                g_ir[mc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[mc].line = inst.line
+                                g_ir[mc].proof = inst.proof
+                            }
+                            g_stat_memchk_emitted += 1
+                        }
+                    }
+                }
+            }
+            // In provenance/full modes, verify spatial provenance of derived pointer values stored to memory
+            if op == IROp.Store && want_prov && !is_alloc_impl && inst.b >= 0 && type_is_ptr(inst.tid) &&
+               g_rt_v_static[inst.b] == 0 && !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) {
+                let vpb = rt_get_v_pbase(inst.b)
+                if vpb >= 0 && vpb != inst.b {
+                    let pc2 = ir_emit(IROp.ProvCheck, -1, vpb, inst.b, 0, TID_VOID)
+                    g_ir[pc2].aux = (inst.line & 536870911)
+                    g_ir[pc2].line = inst.line
+                    g_ir[pc2].proof = inst.proof
+                }
+            }
+            let is_atom_op: i64 = (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) as i64
+            let is_wr_tsan: i64 = (op == IROp.Store || op == IROp.AtomicStore || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor)) as i64
+            // TSan pre-op release HB edge for Release/AcqRel/SeqCst atomic writes/RMWs
+            if want_tsan && !is_tsan_skip_sync && is_atom_op != 0 && g_rt_fn_tsan_sync_rel >= 0 && inst.a >= 0 {
+                var ord_rel = inst.imm
+                if op == IROp.AtomicCas { ord_rel = inst.imm & 15 }
+                if (op == IROp.AtomicStore || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor)) &&
+                   (ord_rel == ATOMIC_RELEASE || ord_rel >= ATOMIC_ACQ_REL) {
+                    ir_emit(IROp.Arg, -1, inst.a, -1, 0, TID_PTR_U8)
+                    let hr = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_rel, TID_VOID)
+                    g_ir[hr].aux = 1
+                }
+            }
+            // Proof-elided FastTrack TSan RaceCheck (elided on PRF_THREAD_LOCAL & single-threaded modules)
+            if want_tsan && !is_tsan_skip_acc && g_rt_fn_race_check >= 0 && inst.a >= 0 {
+                if use_prf && ((inst.proof & PRF_THREAD_LOCAL) != 0 || g_ma_prog_mt == 0) {
+                    g_stat_prf_race += 1
+                } else {
+                    var rc_ptr_v = inst.a
+                    if (op == IROp.Load || op == IROp.Store) && inst.imm != 0 {
+                        let off_v = vc; vc += 1
+                        let eff_v = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, off_v, -1, -1, inst.imm, TID_I64)
+                        ir_emit(IROp.Add, eff_v, inst.a, off_v, 0, TID_PTR_U8)
+                        rc_ptr_v = eff_v
+                    }
+                    var rsz = type_sizeof(inst.tid)
+                    if rsz <= 0 { rsz = 8 }
+                    let rflg = (is_wr_tsan << 30) | (is_atom_op << 29) | (rsz & 65535)
+                    let rc = ir_emit(IROp.RaceCheck, -1, rc_ptr_v, -1, rflg, TID_VOID)
+                    g_ir[rc].aux = inst.line
+                    g_ir[rc].line = inst.line
+                }
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].sret = inst.sret
+            g_ir[ni].line = inst.line
+            g_ir[ni].proof = inst.proof
+            // TSan post-op acquire HB edge for Acquire/AcqRel/SeqCst atomic loads/RMWs
+            if want_tsan && !is_tsan_skip_sync && is_atom_op != 0 && g_rt_fn_tsan_sync_acq >= 0 && inst.a >= 0 {
+                if op == IROp.AtomicCas {
+                    let succ_o = inst.imm & 15
+                    let fail_o = (inst.imm >> 4) & 15
+                    let succ_acq = (succ_o == ATOMIC_ACQUIRE || succ_o >= ATOMIC_ACQ_REL)
+                    let fail_acq = (fail_o == ATOMIC_ACQUIRE || fail_o >= ATOMIC_ACQ_REL)
+                    if succ_acq || fail_acq {
+                        var cond_v: i64 = -1
+                        if fail_acq {
+                            cond_v = vc; vc += 1
+                            mem_rt_ensure_vreg_cap(vc + 64)
+                            ir_emit(IROp.ConstI, cond_v, -1, -1, 1, TID_I64)
+                        } else {
+                            let eq_v = vc; vc += 1
+                            cond_v = vc; vc += 1
+                            mem_rt_ensure_vreg_cap(vc + 64)
+                            ir_emit(IROp.Eq, eq_v, inst.dst, inst.b, 0, TID_BOOL)
+                            ir_emit(IROp.Cast, cond_v, eq_v, -1, TID_BOOL, TID_I64)
+                        }
+                        ir_emit(IROp.Arg, -1, inst.a, -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, cond_v, -1, 1, TID_I64)
+                        let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_acq, TID_VOID)
+                        g_ir[ha].aux = 2
+                    }
+                } else if (op == IROp.AtomicLoad || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor)) &&
+                          (inst.imm == ATOMIC_ACQUIRE || inst.imm >= ATOMIC_ACQ_REL) {
+                    let c1 = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, c1, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, inst.a, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, c1, -1, 1, TID_I64)
+                    let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_acq, TID_VOID)
+                    g_ir[ha].aux = 2
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // AtomicFence: establish TSan fence HB edge for Release/Acquire/AcqRel/SeqCst fences
+        if op == IROp.AtomicFence {
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].line = inst.line
+            if want_tsan && !is_tsan_skip_sync && g_rt_fn_tsan_fence >= 0 && inst.imm != 0 {
+                let ov = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, ov, -1, -1, inst.imm, TID_I64)
+                ir_emit(IROp.Arg, -1, ov, -1, 0, TID_I64)
+                let hf = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_fence, TID_VOID)
+                g_ir[hf].aux = 1
+            }
+            i += 1
+            continue
+        }
+
+        // Bulk memory ops (Memcpy / Memzero): emit NullTrap + check full byte range in strict/provenance/full unless proven safe
+        if op == IROp.Memcpy || op == IROp.Memzero {
+            if !is_alloc_impl && inst.imm > 0 {
+                let bulk_nonnull = use_prf && (inst.proof & PRF_NONNULL) != 0
+                if inst.a >= 0 && g_rt_v_static[inst.a] == 0 {
+                    var null_chk_d = inst.a
+                    let dpb = rt_get_v_pbase(inst.a)
+                    if dpb >= 0 { null_chk_d = dpb }
+                    let dslot = g_rt_v_slot[null_chk_d]
+                    if bulk_nonnull {
+                        rt_set_v_nonnull(null_chk_d, 1)
+                        if dslot >= 0 && dslot < scnt { rt_set_s_nonnull(dslot, 1) }
+                        g_stat_prf_null += 1
+                    } else if rt_get_v_nonnull(null_chk_d) == 0 && (dslot < 0 || rt_get_s_nonnull(dslot) == 0) {
+                        let nt = ir_emit(IROp.NullTrap, -1, null_chk_d, -1, inst.line, TID_VOID)
+                        g_ir[nt].line = inst.line
+                        rt_set_v_nonnull(null_chk_d, 1)
+                        if dslot >= 0 && dslot < scnt { rt_set_s_nonnull(dslot, 1) }
+                        g_stat_null_emitted += 1
+                    } else {
+                        g_stat_null_elim += 1
+                    }
+                }
+                if op == IROp.Memcpy && inst.b >= 0 && g_rt_v_static[inst.b] == 0 {
+                    var null_chk_s = inst.b
+                    let spb = rt_get_v_pbase(inst.b)
+                    if spb >= 0 { null_chk_s = spb }
+                    let sslot = g_rt_v_slot[null_chk_s]
+                    if bulk_nonnull {
+                        rt_set_v_nonnull(null_chk_s, 1)
+                        if sslot >= 0 && sslot < scnt { rt_set_s_nonnull(sslot, 1) }
+                        g_stat_prf_null += 1
+                    } else if rt_get_v_nonnull(null_chk_s) == 0 && (sslot < 0 || rt_get_s_nonnull(sslot) == 0) {
+                        let nt2 = ir_emit(IROp.NullTrap, -1, null_chk_s, -1, inst.line, TID_VOID)
+                        g_ir[nt2].line = inst.line
+                        rt_set_v_nonnull(null_chk_s, 1)
+                        if sslot >= 0 && sslot < scnt { rt_set_s_nonnull(sslot, 1) }
+                        g_stat_null_emitted += 1
+                    } else {
+                        g_stat_null_elim += 1
+                    }
+                }
+            }
+            if want_memchk && !is_alloc_impl && inst.imm > 0 {
+                let dst_full = !want_uninit || (inst.a >= 0 && g_rt_v_full_init[inst.a] != 0)
+                let dst_elide = use_prf && (inst.proof & (PRF_LIVE | PRF_INBOUNDS)) == (PRF_LIVE | PRF_INBOUNDS) && dst_full
+                let src_elide = use_prf && (inst.proof & (PRF_LIVE | PRF_INBOUNDS)) == (PRF_LIVE | PRF_INBOUNDS) && (!want_uninit || (inst.proof & PRF_INIT) != 0)
+                if inst.a >= 0 && g_rt_v_static[inst.a] == 0 {
+                    if dst_elide {
+                        g_stat_prf_memchk += 1
+                    } else {
+                        let mr = ir_emit(IROp.MemCheckRange, -1, inst.a, -1, (inst.imm << 4) | 1, TID_VOID)
+                        g_ir[mr].aux = inst.line
+                        g_ir[mr].line = inst.line
+                        g_ir[mr].proof = inst.proof
+                        g_stat_memchk_emitted += 1
+                    }
+                }
+                if op == IROp.Memcpy && inst.b >= 0 && g_rt_v_static[inst.b] == 0 {
+                    if src_elide {
+                        g_stat_prf_memchk += 1
+                    } else {
+                        let mr2 = ir_emit(IROp.MemCheckRange, -1, inst.b, -1, (inst.imm << 4) | 0, TID_VOID)
+                        g_ir[mr2].aux = inst.line
+                        g_ir[mr2].line = inst.line
+                        g_ir[mr2].proof = inst.proof
+                        g_stat_memchk_emitted += 1
+                    }
+                }
+            }
+            if want_tsan && !is_tsan_skip_acc && g_rt_fn_tsan_range >= 0 && inst.imm > 0 {
+                if use_prf && ((inst.proof & PRF_THREAD_LOCAL) != 0 || g_ma_prog_mt == 0) {
+                    g_stat_prf_race += 1
+                } else {
+                    let lenv = vc; vc += 1
+                    let wrv = vc; vc += 1
+                    let lnv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, lenv, -1, -1, inst.imm, TID_I64)
+                    ir_emit(IROp.ConstI, wrv, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.ConstI, lnv, -1, -1, inst.line, TID_I64)
+                    if inst.a >= 0 {
+                        ir_emit(IROp.Arg, -1, inst.a, -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, lenv, -1, 1, TID_I64)
+                        ir_emit(IROp.Arg, -1, wrv, -1, 2, TID_I64)
+                        ir_emit(IROp.Arg, -1, lnv, -1, 3, TID_I64)
+                        let h1 = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_range, TID_VOID)
+                        g_ir[h1].aux = 4
+                    }
+                    if op == IROp.Memcpy && inst.b >= 0 {
+                        let rdv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, rdv, -1, -1, 0, TID_I64)
+                        ir_emit(IROp.Arg, -1, inst.b, -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, lenv, -1, 1, TID_I64)
+                        ir_emit(IROp.Arg, -1, rdv, -1, 2, TID_I64)
+                        ir_emit(IROp.Arg, -1, lnv, -1, 3, TID_I64)
+                        let h2 = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_range, TID_VOID)
+                        g_ir[h2].aux = 4
+                    }
+                }
+            }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            g_ir[ni].aux = inst.aux
+            g_ir[ni].sret = inst.sret
+            g_ir[ni].line = inst.line
+            g_ir[ni].proof = inst.proof
+            i += 1
+            continue
+        }
+
+        // Buffer Arg instructions so we can inspect/hook @alloc, @free, @realloc
+        if op == IROp.Arg {
+            pass_arg_reserve(pend_cnt + 1)
+            g_pass_arg_a[pend_cnt] = start + i
+            pend_cnt += 1
+            i += 1
+            continue
+        }
+
+        if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            var role_arg: i64 = 0
+            let role = audit_call_role(inst, &role_arg)
+            let cfl = ma_call_flags(inst)
+            let rarg_idx = ma_call_res_arg(inst)
+            let rkind32 = mem_rt_dom32(ma_call_res_kind(inst))
+            let rfail = ma_call_res_fail(inst)
+            let elide_res = use_prf && (inst.proof & PRF_RES_BALANCED) != 0
+            let do_alloc_hooks = !skip_internal_alloc_hooks
+            let do_res_hooks = !skip_res_lck_hooks && !elide_res
+
+            if (role == AllocRole.Alloc || role == AllocRole.Free || role == AllocRole.Realloc) && do_alloc_hooks {
+                g_rt_program_has_allocs = 1
+            }
+            if !skip_res_lck_hooks && (cfl & (MF_REGION_INIT | MF_REGION_ALLOC)) != 0 {
+                g_rt_program_has_allocs = 1
+            }
+            if do_res_hooks && (cfl & (MF_RES_ACQUIRE | MF_THREAD_SPAWN | MF_LOCK_ACQ | MF_LOCK_TRY)) != 0 {
+                g_rt_program_has_allocs = 1
+            }
+
+            // Capture size arg, free ptr arg, region/resource/lock args, and FFI contracts BEFORE flushing args
+            var free_ptr_v: i64 = -1
+            if (role == AllocRole.Free || role == AllocRole.Realloc) && role_arg >= 0 && role_arg < pend_cnt {
+                free_ptr_v = g_ir[g_pass_arg_a[role_arg]].a
+            }
+            var alloc_sz_v: i64 = -1
+            if role == AllocRole.Alloc || role == AllocRole.Realloc || (cfl & MF_REGION_ALLOC) != 0 {
+                var eff_r = role
+                if eff_r == AllocRole.None { eff_r = AllocRole.Alloc }
+                let sidx = ma_call_size_arg(inst, eff_r)
+                if sidx >= 0 && sidx < pend_cnt {
+                    let sa = &g_ir[g_pass_arg_a[sidx]]
+                    if type_is_int(sa.tid) { alloc_sz_v = sa.a }
+                }
+            }
+            var res_arg_v: i64 = -1
+            if rarg_idx >= 0 && rarg_idx < pend_cnt {
+                res_arg_v = g_ir[g_pass_arg_a[rarg_idx]].a
+            }
+
+            var cc_cnt: i64 = 0
+            if g_mem_mode >= 2 && !is_alloc_impl && (op == IROp.Call || op == IROp.CallExtern) {
+                cc_cnt = ma_get_call_contracts(inst, &cc_k[0], &cc_p[0], &cc_l[0])
+            }
+            var has_cstr_write: bool = false
+            if cc_cnt > 0 {
+                var ci0: i64 = 0
+                while ci0 < cc_cnt {
+                    if cc_k[ci0] == MC_WRITES_CSTR { has_cstr_write = true; break }
+                    ci0 += 1
+                }
+            }
+
+            var ext_pcnt: i64 = 0
+            if op == IROp.CallExtern && role == AllocRole.None && g_mem_mode >= 2 && !is_alloc_impl && (cc_cnt == 0 || has_cstr_write) {
+                var ep: i64 = 0
+                while ep < pend_cnt && ext_pcnt < 8 {
+                    let ea = &g_ir[g_pass_arg_a[ep]]
+                    if type_is_ptr(ea.tid) && ea.a >= 0 && g_rt_v_static[ea.a] == 0 {
+                        ext_ptrs[ext_pcnt] = ea.a
+                        ext_pcnt += 1
+                    }
+                    ep += 1
+                }
+            }
+
+            // Emit pre-call FFI MemCheckRange for @reads / @writes / @writes_all / @inout contracts (elided when proven)
+            if want_memchk && cc_cnt > 0 && !(use_prf && (inst.proof & (PRF_INBOUNDS | PRF_LIVE)) == (PRF_INBOUNDS | PRF_LIVE)) {
+                var ci: i64 = 0
+                while ci < cc_cnt {
+                    let ck = cc_k[ci]
+                    if ck == MC_READS || ck == MC_WRITES || ck == MC_WRITES_ALL || ck == MC_INOUT {
+                        let pa_i = cc_p[ci]
+                        let la_i = cc_l[ci]
+                        if pa_i >= 0 && pa_i < pend_cnt && la_i >= 0 && la_i < pend_cnt {
+                            let pv = g_ir[g_pass_arg_a[pa_i]].a
+                            let lv = g_ir[g_pass_arg_a[la_i]].a
+                            if pv >= 0 && lv >= 0 && g_rt_v_static[pv] != 1 {
+                                if ck == MC_READS || ck == MC_INOUT {
+                                    let mr = ir_emit(IROp.MemCheckRange, -1, pv, lv, 0, TID_VOID)
+                                    g_ir[mr].aux = inst.line
+                                    g_ir[mr].line = inst.line
+                                    g_stat_memchk_emitted += 1
+                                }
+                                if ck == MC_WRITES || ck == MC_WRITES_ALL || ck == MC_INOUT {
+                                    // For internal FicshScript @writes(len) calls (e.g. os_read, net_recv), check
+                                    // bounds+liveness (flags=4) without prematurely marking unwritten bytes init.
+                                    var wr_fl: i64 = 1
+                                    if ck == MC_WRITES && op == IROp.Call { wr_fl = 4 }
+                                    let mr2 = ir_emit(IROp.MemCheckRange, -1, pv, lv, wr_fl, TID_VOID)
+                                    g_ir[mr2].aux = inst.line
+                                    g_ir[mr2].line = inst.line
+                                    g_stat_memchk_emitted += 1
+                                }
+                            }
+                        }
+                    } else if ck == MC_READS_CSTR {
+                        let pa_i = cc_p[ci]
+                        if pa_i >= 0 && pa_i < pend_cnt {
+                            let pv = g_ir[g_pass_arg_a[pa_i]].a
+                            if pv >= 0 && g_rt_v_static[pv] == 0 {
+                                let mc = ir_emit(IROp.MemCheck, -1, pv, -1, 1, TID_VOID)
+                                g_ir[mc].aux = inst.line & 536870911
+                                g_ir[mc].line = inst.line
+                                g_stat_memchk_emitted += 1
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            // Emit pre-call TSan range checks for @reads / @writes / @writes_all / @inout contracts
+            if want_tsan && !is_tsan_skip_acc && cc_cnt > 0 && g_rt_fn_tsan_range >= 0 && !(use_prf && g_ma_prog_mt == 0) {
+                var ci: i64 = 0
+                while ci < cc_cnt {
+                    let ck = cc_k[ci]
+                    if ck == MC_READS || ck == MC_WRITES || ck == MC_WRITES_ALL || ck == MC_INOUT {
+                        let pa_i = cc_p[ci]
+                        let la_i = cc_l[ci]
+                        if pa_i >= 0 && pa_i < pend_cnt && la_i >= 0 && la_i < pend_cnt {
+                            let pv = g_ir[g_pass_arg_a[pa_i]].a
+                            let lv = g_ir[g_pass_arg_a[la_i]].a
+                            if pv >= 0 && lv >= 0 {
+                                let lnv = vc; vc += 1
+                                mem_rt_ensure_vreg_cap(vc + 64)
+                                ir_emit(IROp.ConstI, lnv, -1, -1, inst.line, TID_I64)
+                                if ck == MC_READS || ck == MC_INOUT {
+                                    let rdv = vc; vc += 1
+                                    mem_rt_ensure_vreg_cap(vc + 64)
+                                    ir_emit(IROp.ConstI, rdv, -1, -1, 0, TID_I64)
+                                    ir_emit(IROp.Arg, -1, pv, -1, 0, TID_PTR_U8)
+                                    ir_emit(IROp.Arg, -1, lv, -1, 1, TID_I64)
+                                    ir_emit(IROp.Arg, -1, rdv, -1, 2, TID_I64)
+                                    ir_emit(IROp.Arg, -1, lnv, -1, 3, TID_I64)
+                                    let h1 = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_range, TID_VOID)
+                                    g_ir[h1].aux = 4
+                                }
+                                if ck == MC_WRITES || ck == MC_WRITES_ALL || ck == MC_INOUT {
+                                    let wrv = vc; vc += 1
+                                    mem_rt_ensure_vreg_cap(vc + 64)
+                                    ir_emit(IROp.ConstI, wrv, -1, -1, 1, TID_I64)
+                                    ir_emit(IROp.Arg, -1, pv, -1, 0, TID_PTR_U8)
+                                    ir_emit(IROp.Arg, -1, lv, -1, 1, TID_I64)
+                                    ir_emit(IROp.Arg, -1, wrv, -1, 2, TID_I64)
+                                    ir_emit(IROp.Arg, -1, lnv, -1, 3, TID_I64)
+                                    let h2 = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_range, TID_VOID)
+                                    g_ir[h2].aux = 4
+                                }
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            // Enable MT mode on raw extern pthread_create / CreateThread in tsan/full
+            var win_cv_mtx_v: i64 = -1
+            if want_tsan && op == IROp.CallExtern && inst.imm >= 0 && inst.imm < g_ext_fn_cnt {
+                let enm = g_ext_fns[inst.imm].sym_name
+                if enm != null && (cstr_eq(enm, "pthread_create") || cstr_eq(enm, "CreateThread")) && g_rt_fn_enable_mt >= 0 {
+                    let hem = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_enable_mt, TID_VOID)
+                    g_ir[hem].aux = 0
+                } else if !is_tsan_skip_sync && enm != null && cstr_eq(enm, "SleepConditionVariableSRW") && pend_cnt >= 2 && g_rt_fn_tsan_sync_rel >= 0 {
+                    win_cv_mtx_v = g_ir[g_pass_arg_a[1]].a
+                    if win_cv_mtx_v >= 0 {
+                        ir_emit(IROp.Arg, -1, win_cv_mtx_v, -1, 0, TID_PTR_U8)
+                        let hr = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_rel, TID_VOID)
+                        g_ir[hr].aux = 1
+                    }
+                }
+            }
+            // TSan pre-call lock release HB edge (mutex_unlock / spin_unlock / rwlock_rdunlock / rwlock_wrunlock)
+            if want_tsan && !is_tsan_skip_sync && (cfl & MF_LOCK_REL) != 0 && res_arg_v >= 0 {
+                let rw_wr_k = mem_rt_dom32(fnv1a_cstr("rwlock_wr"))
+                if (cfl & MF_RWLOCK_RD) != 0 && g_rt_fn_tsan_rw_op >= 0 {
+                    let opv = vc; vc += 1; let c1 = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, opv, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.ConstI, c1, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, opv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, c1, -1, 2, TID_I64)
+                    let hr = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_rw_op, TID_VOID)
+                    g_ir[hr].aux = 3
+                } else if rkind32 == rw_wr_k && g_rt_fn_tsan_rw_op >= 0 {
+                    let opv = vc; vc += 1; let c1 = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, opv, -1, -1, 3, TID_I64)
+                    ir_emit(IROp.ConstI, c1, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, opv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, c1, -1, 2, TID_I64)
+                    let hr = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_rw_op, TID_VOID)
+                    g_ir[hr].aux = 3
+                } else if g_rt_fn_tsan_sync_rel >= 0 {
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    let hr = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_rel, TID_VOID)
+                    g_ir[hr].aux = 1
+                }
+            }
+
+            // Upgrade unproven arithmetic feeding @alloc/@realloc/@region_alloc size to trapping overflow ops
+            if (role == AllocRole.Alloc || role == AllocRole.Realloc || (cfl & MF_REGION_ALLOC) != 0) && alloc_sz_v >= 0 && !is_alloc_impl {
+                if use_prf && (inst.proof & PRF_NO_OVERFLOW) != 0 {
+                    g_stat_prf_ovf += 1
+                } else {
+                    mem_rt_upgrade_size_ovf(new_start, alloc_sz_v, inst.line)
+                }
+            }
+
+            // Indirect call protection: NullTrap in fast/verified/tsan, inline CFI magic check when SAN_CFI active (elided if PRF_CFI_KNOWN)
+            if op == IROp.CallInd && inst.a >= 0 {
+                if want_cfi && g_emit_shared == 0 && inst.imm != 0 && !str_eq_cstr(fn_p, fn_l, "sync_tsan_trampoline") && !mem_rt_is_std_tls_fn(fi) {
+                    if use_prf && (inst.proof & PRF_CFI_KNOWN) != 0 {
+                        g_stat_prf_cfi += 1
+                        if (inst.proof & PRF_NONNULL) == 0 && g_rt_v_static[inst.a] == 0 && rt_get_v_nonnull(inst.a) == 0 {
+                            let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, inst.line, TID_VOID)
+                            g_ir[nt].line = inst.line
+                        }
+                    } else {
+                        let cc = ir_emit(IROp.CfiCheck, -1, inst.a, -1, inst.imm, TID_VOID)
+                        g_ir[cc].aux = inst.line
+                        g_ir[cc].line = inst.line
+                    }
+                } else if g_rt_v_static[inst.a] == 0 {
+                    if use_prf && (inst.proof & PRF_NONNULL) != 0 {
+                        g_stat_prf_null += 1
+                    } else if rt_get_v_nonnull(inst.a) == 0 {
+                        let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, inst.line, TID_VOID)
+                        g_ir[nt].line = inst.line
+                        rt_set_v_nonnull(inst.a, 1)
+                        g_stat_null_emitted += 1
+                    }
+                }
+            }
+
+            // Proof-based local lifecycle elision (paired alloc+free proven non-escaping, single-free, inbounds & initialized)
+            // In modes 4-5 (tsan/full), gated on provably thread-local (ST non-shared program OR function-local PRF_THREAD_LOCAL)
+            let lc_tsan_ok = (g_mem_mode <= 3) ||
+                             (g_mem_mode <= 5 && ((g_ma_prog_mt == 0 && g_emit_shared == 0) || (inst.proof & PRF_THREAD_LOCAL) != 0))
+            let elide_lc = use_prf && (inst.proof & PRF_LOCAL_LIFECYCLE) != 0 && g_mem_mode >= 1 && lc_tsan_ok
+            let skip_own_free = (own_free_slot >= 0 && free_ptr_v >= 0 && g_rt_v_slot[free_ptr_v] == own_free_slot)
+            let dom_free32 = mem_rt_dom32(ma_call_domain(inst, role_arg))
+            let dom_alloc32 = mem_rt_dom32(ma_call_domain(inst, -1))
+
+            // W2.5B / W4.3: Fuse direct heap_free / heap_alloc / heap_alloc_zeroed / unique heap_realloc into 1 call (modes 1..5)
+            var fuse_free: bool = false
+            var fuse_free_uniq: bool = false
+            var fuse_realloc: bool = false
+            var fuse_alloc: i64 = 0 // 0=none, 1=heap_alloc_tracked, 2=heap_alloc_zeroed_tracked
+            if g_mem_mode >= 1 && g_mem_mode <= 5 && do_alloc_hooks && !elide_lc && !is_alloc_impl && op == IROp.Call && inst.imm >= 0 {
+                if pend_cnt == 1 && role == AllocRole.Free && !skip_own_free && free_ptr_v >= 0 &&
+                   str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_free") {
+                    if g_mem_mode >= 2 && use_prf && (inst.proof & PRF_UNIQUE_FREE) != 0 && g_rt_fn_heap_free_uniq >= 0 {
+                        fuse_free = true
+                        fuse_free_uniq = true
+                    } else if g_rt_fn_heap_free_trk >= 0 {
+                        fuse_free = true
+                    }
+                } else if pend_cnt == 2 && role == AllocRole.Realloc && g_mem_mode >= 2 && inst.dst >= 0 &&
+                          use_prf && (inst.proof & PRF_UNALIASED_REALLOC) != 0 && g_rt_fn_heap_realloc_uniq >= 0 &&
+                          str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_realloc") {
+                    fuse_realloc = true
+                } else if pend_cnt == 1 && role == AllocRole.Alloc && inst.dst >= 0 {
+                    let is_ha = str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_alloc")
+                    let is_haz = str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_alloc_zeroed")
+                    if is_haz || (is_ha && (g_mem_mode == 1 || !want_uninit) && !(use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0)) {
+                        if g_rt_fn_heap_alloc_z_trk >= 0 { fuse_alloc = 2 }
+                    } else if is_ha {
+                        if g_rt_fn_heap_alloc_trk >= 0 { fuse_alloc = 1 }
+                    }
+                }
+            }
+
+            // Pre-call hook for @free (checks domain + poisons) or @realloc (validates alive + domain without poisoning)
+            if role == AllocRole.Free && free_ptr_v >= 0 && g_rt_fn_on_free >= 0 && do_alloc_hooks && !skip_own_free && !fuse_free {
+                if elide_lc {
+                    g_stat_prf_alloc += 1
+                } else {
+                    let line_v = vc; vc += 1
+                    let dom_v = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.ConstI, dom_v, -1, -1, dom_free32, TID_I64)
+                    ir_emit(IROp.Arg, -1, free_ptr_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, line_v, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, dom_v, -1, 2, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_on_free, TID_VOID)
+                    g_ir[hc].aux = 3
+                }
+            } else if role == AllocRole.Realloc && free_ptr_v >= 0 && g_rt_fn_pre_realloc >= 0 && do_alloc_hooks && !fuse_realloc {
+                let line_v = vc; vc += 1
+                let dom_v = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.ConstI, dom_v, -1, -1, dom_free32, TID_I64)
+                ir_emit(IROp.Arg, -1, free_ptr_v, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, line_v, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, dom_v, -1, 2, TID_I64)
+                let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_pre_realloc, TID_VOID)
+                g_ir[hc].aux = 3
+            }
+
+            // Pre-call region reset/destroy hooks (poison before arena_destroy munmaps!)
+            if !skip_res_lck_hooks && res_arg_v >= 0 && (cfl & (MF_REGION_RESET | MF_REGION_DESTROY)) != 0 {
+                let is_des: i64 = ((cfl & MF_REGION_DESTROY) != 0) as i64
+                if g_mem_mode >= 2 && g_rt_fn_region_reset >= 0 {
+                    if use_prf && (inst.proof & PRF_REGION_LOCAL) != 0 {
+                        g_stat_prf_alloc += 1
+                    } else {
+                        let dv = vc; vc += 1
+                        let lv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, dv, -1, -1, is_des, TID_I64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, dv, -1, 1, TID_I64)
+                        ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
+                        let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_region_reset, TID_VOID)
+                        g_ir[hc].aux = 3
+                    }
+                }
+                if is_des != 0 && g_rt_fn_res_rel >= 0 {
+                    let kv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(fnv1a_cstr("region")), TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_rel, TID_VOID)
+                    g_ir[hc].aux = 3
+                }
+            }
+
+            // Pre-call resource release/use, thread join/detach, and lock protocol hooks (elided if PRF_RES_BALANCED)
+            if do_res_hooks && res_arg_v >= 0 {
+                if (cfl & (MF_RES_RELEASE | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 && g_rt_fn_res_rel >= 0 {
+                    var ekind = rkind32
+                    if (cfl & (MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 {
+                        ekind = mem_rt_dom32(fnv1a_cstr("thread")) | (1 << 32)
+                    }
+                    let kv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, ekind, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_rel, TID_VOID)
+                    g_ir[hc].aux = 3
+                } else if (cfl & MF_RES_USE) != 0 && g_rt_fn_res_use >= 0 {
+                    let kv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, rkind32, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_use, TID_VOID)
+                    g_ir[hc].aux = 3
+                } else if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && g_rt_fn_lck_op >= 0 {
+                    var lmode: i64 = 1
+                    if (cfl & MF_RWLOCK_RD) != 0 { lmode = 2 }
+                    var lop: i64 = 0
+                    if (cfl & MF_LOCK_REL) != 0 { lop = 2 }
+                    let omv = vc; vc += 1
+                    let okv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | lop, TID_I64)
+                    ir_emit(IROp.ConstI, okv, -1, -1, 1, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_lck_op, TID_VOID)
+                    g_ir[hc].aux = 4
+                }
+            }
+
+            // A raw `syscall(SYS_read, fd, buf, len)` fills `buf` with as many bytes as it returns
+            var sys_buf_v: i64 = -1
+            if want_memchk && op == IROp.Syscall && g_rt_fn_mark_sys >= 0 {
+                let sys_arg = mem_rt_syscall_out_arg(start, i, pend_cnt)
+                if sys_arg >= 0 && sys_arg < pend_cnt { sys_buf_v = g_ir[g_pass_arg_a[sys_arg]].a }
+            }
+
+            // Prepare fused tracked call extra constants BEFORE emitting contiguous Arg sequence
+            var fuse_line_v: i64 = -1
+            var fuse_dom_v: i64 = -1
+            if fuse_free || fuse_realloc {
+                fuse_line_v = vc; vc += 1
+                fuse_dom_v = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, fuse_line_v, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.ConstI, fuse_dom_v, -1, -1, dom_free32, TID_I64)
+            } else if fuse_alloc != 0 {
+                let pre_init_f = !want_uninit || (use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0) ||
+                                 ma_is_zeroed_alloc(inst) || !ma_is_raw_uninit_alloc(inst) || (fuse_alloc == 2)
+                var enc_line_f = inst.line
+                if g_mem_mode >= 2 && pre_init_f { enc_line_f = enc_line_f | 1073741824 }
+                fuse_line_v = vc; vc += 1
+                fuse_dom_v = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, fuse_line_v, -1, -1, enc_line_f, TID_I64)
+                ir_emit(IROp.ConstI, fuse_dom_v, -1, -1, dom_alloc32, TID_I64)
+            }
+
+            // Emit original call args + call (in --memory=fast, deterministically zero unproven raw heap_alloc)
+            var pa: i64 = 0
+            while pa < pend_cnt {
+                let ai = &g_ir[g_pass_arg_a[pa]]
+                let ni = ir_emit(ai.op, ai.dst, ai.a, ai.b, ai.imm, ai.tid)
+                g_ir[ni].aux = ai.aux
+                g_ir[ni].line = ai.line
+                g_ir[ni].proof = ai.proof
+                pa += 1
+            }
+            pend_cnt = 0
+
+            var call_imm = inst.imm
+            var call_aux = inst.aux
+            if fuse_free {
+                ir_emit(IROp.Arg, -1, fuse_line_v, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, fuse_dom_v, -1, 2, TID_I64)
+                if fuse_free_uniq { call_imm = g_rt_fn_heap_free_uniq }
+                else              { call_imm = g_rt_fn_heap_free_trk }
+                call_aux = 3
+            } else if fuse_realloc {
+                ir_emit(IROp.Arg, -1, fuse_line_v, -1, 2, TID_I64)
+                ir_emit(IROp.Arg, -1, fuse_dom_v, -1, 3, TID_I64)
+                call_imm = g_rt_fn_heap_realloc_uniq
+                call_aux = 4
+            } else if fuse_alloc == 1 {
+                ir_emit(IROp.Arg, -1, fuse_line_v, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, fuse_dom_v, -1, 2, TID_I64)
+                call_imm = g_rt_fn_heap_alloc_trk
+                call_aux = 3
+            } else if fuse_alloc == 2 {
+                ir_emit(IROp.Arg, -1, fuse_line_v, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, fuse_dom_v, -1, 2, TID_I64)
+                call_imm = g_rt_fn_heap_alloc_z_trk
+                call_aux = 3
+            } else if elide_lc && g_mem_mode >= 1 && g_mem_mode <= 5 && op == IROp.Call && !is_alloc_impl && inst.imm >= 0 {
+                if g_rt_fn_heap_alloc_ug >= 0 && str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_alloc") {
+                    call_imm = g_rt_fn_heap_alloc_ug
+                } else if g_rt_fn_heap_free_ug >= 0 && str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_free") {
+                    call_imm = g_rt_fn_heap_free_ug
+                }
+            } else if (g_mem_mode == 1 || !want_uninit) && op == IROp.Call && !is_alloc_impl && g_rt_fn_heap_alloc_z >= 0 &&
+               inst.imm >= 0 && str_eq_cstr(g_funcs[inst.imm].name_ptr, g_funcs[inst.imm].name_len, "heap_alloc") &&
+               !(use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0) {
+                call_imm = g_rt_fn_heap_alloc_z
+            }
+
+            var orig_dst = inst.dst
+            if sys_buf_v >= 0 && orig_dst < 0 { orig_dst = vc; vc += 1; mem_rt_ensure_vreg_cap(vc + 64) }
+            let orig = ir_emit(op, orig_dst, inst.a, inst.b, call_imm, inst.tid)
+            g_ir[orig].aux = call_aux
+            g_ir[orig].sret = inst.sret
+            g_ir[orig].line = inst.line
+            g_ir[orig].proof = inst.proof
+
+            // Post-call hook for @alloc or @realloc (registers pointer, size, source line & domain)
+            if role == AllocRole.Alloc && inst.dst >= 0 && g_rt_fn_on_alloc >= 0 && do_alloc_hooks {
+                let pre_init = !want_uninit || (use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0) ||
+                               ma_is_zeroed_alloc(inst) || !ma_is_raw_uninit_alloc(inst)
+                if pre_init { g_rt_v_full_init[inst.dst] = 1 }
+                else        { g_rt_v_full_init[inst.dst] = 0 }
+                if elide_lc {
+                    g_rt_v_full_init[inst.dst] = 1
+                    g_stat_prf_alloc += 1
+                } else if fuse_alloc == 0 {
+                    var sz_v = alloc_sz_v
+                    if sz_v < 0 {
+                        sz_v = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, sz_v, -1, -1, 0, TID_I64)
+                    }
+                    var enc_line = inst.line
+                    if g_mem_mode >= 2 && pre_init { enc_line = enc_line | 1073741824 }
+                    let line_v = vc; vc += 1
+                    let dom_v = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, line_v, -1, -1, enc_line, TID_I64)
+                    ir_emit(IROp.ConstI, dom_v, -1, -1, dom_alloc32, TID_I64)
+                    ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, sz_v, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, line_v, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, dom_v, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_on_alloc, TID_VOID)
+                    g_ir[hc].aux = 4
+                }
+                rt_set_v_pbase(inst.dst, inst.dst)
+            } else if role == AllocRole.Realloc && inst.dst >= 0 && g_rt_fn_on_realloc >= 0 && do_alloc_hooks {
+                g_rt_v_full_init[inst.dst] = 0
+                if !fuse_realloc {
+                var sz_v = alloc_sz_v
+                if sz_v < 0 {
+                    sz_v = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, sz_v, -1, -1, 0, TID_I64)
+                }
+                let line_v = vc; vc += 1
+                let dom_v = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.ConstI, dom_v, -1, -1, dom_alloc32, TID_I64)
+                if op == IROp.Call && g_rt_fn_on_alloc >= 0 {
+                    // Internal FicshScript @realloc (e.g. heap_realloc) already freed old_ptr via hooked
+                    // @free BEFORE returning it to the free list; only refresh new_ptr's line metadata
+                    // so we never race with another thread reusing old_ptr
+                    ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, sz_v, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, line_v, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, dom_v, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_on_alloc, TID_VOID)
+                    g_ir[hc].aux = 4
+                } else {
+                    var old_v = free_ptr_v
+                    if old_v < 0 {
+                        old_v = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, old_v, -1, -1, 0, TID_PTR_U8)
+                    }
+                    ir_emit(IROp.Arg, -1, old_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, inst.dst, -1, 1, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, sz_v, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, line_v, -1, 3, TID_I64)
+                    ir_emit(IROp.Arg, -1, dom_v, -1, 4, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_on_realloc, TID_VOID)
+                    g_ir[hc].aux = 5
+                }
+                }
+                rt_set_v_pbase(inst.dst, inst.dst)
+            }
+
+            // Post-call region init & region alloc hooks
+            if !skip_res_lck_hooks {
+                if (cfl & MF_REGION_INIT) != 0 && res_arg_v >= 0 && g_rt_fn_res_acq >= 0 {
+                    let kv = vc; vc += 1
+                    let fv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(fnv1a_cstr("region")), TID_I64)
+                    ir_emit(IROp.ConstI, fv, -1, -1, 0, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_acq, TID_VOID)
+                    g_ir[hc].aux = 4
+                } else if (cfl & MF_REGION_ALLOC) != 0 && res_arg_v >= 0 && inst.dst >= 0 {
+                    let elide_reg = use_prf && (inst.proof & PRF_REGION_LOCAL) != 0
+                    if elide_reg {
+                        g_rt_v_full_init[inst.dst] = 1
+                        g_stat_prf_alloc += 1
+                    } else {
+                        g_rt_v_full_init[inst.dst] = 0
+                    }
+                    rt_set_v_pbase(inst.dst, inst.dst)
+                    if !elide_reg && g_mem_mode >= 2 && g_rt_fn_region_alloc >= 0 {
+                        var sz_v = alloc_sz_v
+                        if sz_v < 0 {
+                            sz_v = vc; vc += 1
+                            mem_rt_ensure_vreg_cap(vc + 64)
+                            ir_emit(IROp.ConstI, sz_v, -1, -1, 0, TID_I64)
+                        }
+                        let lv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, inst.dst, -1, 1, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, sz_v, -1, 2, TID_I64)
+                        ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                        let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_region_alloc, TID_VOID)
+                        g_ir[hc].aux = 4
+                    }
+                }
+            }
+
+            // Post-call resource acquire, thread spawn, and lock acquire/try_acquire hooks
+            if do_res_hooks {
+                if (cfl & MF_RES_ACQUIRE) != 0 && inst.dst >= 0 && g_rt_fn_res_acq >= 0 {
+                    let kv = vc; vc += 1
+                    let fv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, rkind32, TID_I64)
+                    ir_emit(IROp.ConstI, fv, -1, -1, rfail, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_acq, TID_VOID)
+                    g_ir[hc].aux = 4
+                } else if (cfl & MF_THREAD_SPAWN) != 0 && g_rt_fn_res_acq >= 0 {
+                    var th_v = inst.sret
+                    var tfm: i64 = 3
+                    if th_v < 0 && inst.dst >= 0 { th_v = inst.dst; tfm = 0 }
+                    if th_v >= 0 {
+                        let kv = vc; vc += 1
+                        let fv = vc; vc += 1
+                        let lv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(fnv1a_cstr("thread")), TID_I64)
+                        ir_emit(IROp.ConstI, fv, -1, -1, tfm, TID_I64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.Arg, -1, th_v, -1, 0, TID_I64)
+                        ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                        ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
+                        ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                        let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_acq, TID_VOID)
+                        g_ir[hc].aux = 4
+                    }
+                } else if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY)) != 0 && res_arg_v >= 0 && g_rt_fn_lck_op >= 0 {
+                    var lmode: i64 = 1
+                    if (cfl & MF_RWLOCK_RD) != 0 { lmode = 2 }
+                    var okv: i64 = -1
+                    if (cfl & MF_LOCK_TRY) != 0 && inst.dst >= 0 {
+                        okv = inst.dst
+                    } else {
+                        okv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, okv, -1, -1, 1, TID_I64)
+                    }
+                    let omv = vc; vc += 1
+                    let lv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | 1, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_lck_op, TID_VOID)
+                    g_ir[hc].aux = 4
+                }
+            }
+
+            // Post-call TSan lock acquire HB edge (mutex_lock / spin_lock / rwlock_rdlock / rwlock_wrlock / try_*)
+            if want_tsan && !is_tsan_skip_sync && (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY)) != 0 && res_arg_v >= 0 {
+                let rw_wr_k = mem_rt_dom32(fnv1a_cstr("rwlock_wr"))
+                var ok_v: i64 = -1
+                if (cfl & MF_LOCK_TRY) != 0 && inst.dst >= 0 {
+                    ok_v = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.Cast, ok_v, inst.dst, -1, inst.tid, TID_I64)
+                } else {
+                    ok_v = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, ok_v, -1, -1, 1, TID_I64)
+                }
+                if (cfl & MF_RWLOCK_RD) != 0 && g_rt_fn_tsan_rw_op >= 0 {
+                    let opv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, opv, -1, -1, 0, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, opv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, ok_v, -1, 2, TID_I64)
+                    let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_rw_op, TID_VOID)
+                    g_ir[ha].aux = 3
+                } else if rkind32 == rw_wr_k && g_rt_fn_tsan_rw_op >= 0 {
+                    let opv = vc; vc += 1
+                    mem_rt_ensure_vreg_cap(vc + 64)
+                    ir_emit(IROp.ConstI, opv, -1, -1, 2, TID_I64)
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, opv, -1, 1, TID_I64)
+                    ir_emit(IROp.Arg, -1, ok_v, -1, 2, TID_I64)
+                    let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_rw_op, TID_VOID)
+                    g_ir[ha].aux = 3
+                } else if g_rt_fn_tsan_sync_acq >= 0 {
+                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                    ir_emit(IROp.Arg, -1, ok_v, -1, 1, TID_I64)
+                    let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_acq, TID_VOID)
+                    g_ir[ha].aux = 2
+                }
+            }
+            if want_tsan && win_cv_mtx_v >= 0 && g_rt_fn_tsan_sync_acq >= 0 {
+                let c1 = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, c1, -1, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, win_cv_mtx_v, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, c1, -1, 1, TID_I64)
+                let ha = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_tsan_sync_acq, TID_VOID)
+                g_ir[ha].aux = 2
+            }
+
+            if sys_buf_v >= 0 {
+                ir_emit(IROp.Arg, -1, sys_buf_v, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, orig_dst, -1, 1, TID_I64)
+                let sm = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_mark_sys, TID_VOID)
+                g_ir[sm].aux = 2
+            }
+
+            // Post-call opaque/cstr FFI buffer init marking + 0xFE trailing redzone verification in strict/provenance/full
+            if want_memchk && ext_pcnt > 0 {
+                let neg1_v = vc; vc += 1
+                let rzl_v = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, neg1_v, -1, -1, -1, TID_I64)
+                ir_emit(IROp.ConstI, rzl_v, -1, -1, inst.line, TID_I64)
+                var ep: i64 = 0
+                while ep < ext_pcnt {
+                    if g_rt_fn_check_redzone >= 0 {
+                        ir_emit(IROp.Arg, -1, ext_ptrs[ep], -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, rzl_v, -1, 1, TID_I64)
+                        let rz = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_check_redzone, TID_VOID)
+                        g_ir[rz].aux = 2
+                    }
+                    if g_rt_fn_mark_init >= 0 {
+                        ir_emit(IROp.Arg, -1, ext_ptrs[ep], -1, 0, TID_PTR_U8)
+                        ir_emit(IROp.Arg, -1, neg1_v, -1, 1, TID_I64)
+                        let mc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_mark_init, TID_VOID)
+                        g_ir[mc].aux = 2
+                    }
+                    ep += 1
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Flush any dangling buffered Args (defensive)
+        var pa: i64 = 0
+        while pa < pend_cnt {
+            let ai = &g_ir[g_pass_arg_a[pa]]
+            let ni = ir_emit(ai.op, ai.dst, ai.a, ai.b, ai.imm, ai.tid)
+            g_ir[ni].aux = ai.aux
+            g_ir[ni].line = ai.line
+            pa += 1
+        }
+        pend_cnt = 0
+
+        if op == IROp.Ret && want_prov && !is_alloc_impl && inst.a >= 0 && type_is_ptr(g_funcs[fi].ret_tid) &&
+           g_rt_v_static[inst.a] == 0 && !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) {
+            let rpb = rt_get_v_pbase(inst.a)
+            if rpb >= 0 && rpb != inst.a {
+                let pcr = ir_emit(IROp.ProvCheck, -1, rpb, inst.a, 0, TID_VOID)
+                g_ir[pcr].aux = (inst.line & 536870911)
+                g_ir[pcr].line = inst.line
+                g_ir[pcr].proof = inst.proof
+            }
+        }
+        if op == IROp.Ret && stk_push_cnt > 0 && g_rt_fn_stack_pop >= 0 {
+            // One pop per return covering [lowest registered object, highest object end) of this frame,
+            // computed branchlessly from the slots' addresses (see __ficsh_rt_stack_pop).
+            var box_lo: i64 = -1
+            var box_hi: i64 = -1
+            var psi: i64 = 0
+            while psi < orig_scnt {
+                if g_rt_s_stk_need[psi] == 1 {
+                    let pssz = type_sizeof(g_all_slots[sstart + psi].type_id)
+                    mem_rt_ensure_vreg_cap(vc + 72)
+                    let pav = vc; vc += 1
+                    ir_emit(IROp.LeaLocal, pav, -1, -1, psi, TID_PTR_U8)
+                    let pcv = vc; vc += 1
+                    ir_emit(IROp.ConstI, pcv, -1, -1, pssz, TID_I64)
+                    let pev = vc; vc += 1
+                    ir_emit(IROp.Add, pev, pav, pcv, 0, TID_PTR_U8)
+                    if box_lo < 0 {
+                        box_lo = pav
+                        box_hi = pev
+                    } else {
+                        let c_lo = vc; vc += 1
+                        ir_emit(IROp.ULt, c_lo, pav, box_lo, 0, TID_BOOL)
+                        let m_lo = vc; vc += 1
+                        let s_lo = ir_emit(IROp.Select, m_lo, c_lo, pav, 0, TID_PTR_U8)
+                        g_ir[s_lo].aux = box_lo
+                        box_lo = m_lo
+                        let c_hi = vc; vc += 1
+                        ir_emit(IROp.UGt, c_hi, pev, box_hi, 0, TID_BOOL)
+                        let m_hi = vc; vc += 1
+                        let s_hi = ir_emit(IROp.Select, m_hi, c_hi, pev, 0, TID_PTR_U8)
+                        g_ir[s_hi].aux = box_hi
+                        box_hi = m_hi
+                    }
+                }
+                psi += 1
+            }
+            let sp = ir_emit(IROp.StackObjPop, -1, box_lo, box_hi, 0, TID_VOID)
+            g_ir[sp].aux = 0
+            g_ir[sp].line = inst.line
+        }
+
+        let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+        g_ir[ni].aux = inst.aux
+        g_ir[ni].sret = inst.sret
+        g_ir[ni].line = inst.line
+        g_ir[ni].proof = inst.proof
+        i += 1
+    }
+
+    g_funcs[fi].ir_start = new_start
+    g_funcs[fi].ir_count = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+}

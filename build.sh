@@ -148,36 +148,15 @@ if [ -z "$TARGET" ]; then
 fi
 
 case "$TARGET" in
-    x86_64-linux)    HOST_SHIMS="compiler/host_linux.fsc compiler/host_cpu_x64.fsc";        OUT_EXT="" ;;
-    aarch64-linux)   HOST_SHIMS="compiler/host_linux_arm64.fsc compiler/host_cpu_arm64.fsc"; OUT_EXT="" ;;
-    x86_64-windows)  HOST_SHIMS="compiler/host_win64.fsc compiler/host_cpu_x64.fsc";        OUT_EXT=".exe" ;;
-    x86_64-macos)    HOST_SHIMS="compiler/host_macos.fsc compiler/host_cpu_x64.fsc";        OUT_EXT="" ;;
-    aarch64-macos)   HOST_SHIMS="compiler/host_macos.fsc compiler/host_cpu_arm64.fsc";      OUT_EXT="" ;;
+    x86_64-linux)    OUT_EXT="" ;;
+    aarch64-linux)   OUT_EXT="" ;;
+    x86_64-windows)  OUT_EXT=".exe" ;;
+    x86_64-macos)    OUT_EXT="" ;;
+    aarch64-macos)   OUT_EXT="" ;;
     *) echo "build.sh error: unsupported compiler host target: $TARGET" >&2; exit 1 ;;
 esac
 
-CORE_SRCS="
-  compiler/common.fsc
-  $HOST_SHIMS
-  compiler/types.fsc
-  compiler/lexer.fsc
-  compiler/ir.fsc
-  compiler/frontend_decl.fsc
-  compiler/frontend_expr.fsc
-  compiler/mem_audit.fsc
-  compiler/mem_rt.fsc
-  compiler/ir_opt.fsc
-  compiler/ra_core.fsc
-  compiler/enc_x64.fsc
-  compiler/backend_x64.fsc
-  compiler/enc_arm64.fsc
-  compiler/backend_arm64.fsc
-  compiler/emit_elf64.fsc
-  compiler/emit_pe64.fsc
-  compiler/sha256.fsc
-  compiler/emit_macho64.fsc
-  compiler/main.fsc
-"
+CORE_SRCS="compiler/ficshc.fsc"
 
 echo "Building ficshc for $TARGET (--cpu=$CPU_PROFILE --memory=$MEM_MODE) using: $PREV_COMPILER"
 "$PREV_COMPILER" --version 2>&1 || true

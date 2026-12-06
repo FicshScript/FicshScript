@@ -1,0 +1,552 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+fn emit_elf64_dynamic(out_path: *const u8) {
+    let is_shared = g_emit_shared != 0
+    let is_arm64  = g_target_arch == ARCH_AARCH64
+    let is_android = g_target_os == OS_ANDROID
+    let is_pie    = is_shared || is_android || is_arm64
+
+    // Android PIE executables always link Bionic's libc.so even with 0 explicit externs.
+    if is_android && !is_shared {
+        extern_lib_intern("libc.so")
+    }
+
+    var e_type: i64 = 2          // ET_EXEC
+    var e_machine: i64 = 0x3E    // EM_X86_64
+    var vaddr_base: i64 = ELF_VADDR_BASE
+    var page_align: i64 = 0x1000
+    var glob_dat_reloc: i64 = 6  // R_X86_64_GLOB_DAT
+    if is_arm64 {
+        e_machine = 0xB7         // EM_AARCH64
+        glob_dat_reloc = 1025    // R_AARCH64_GLOB_DAT
+        page_align = 0x10000     // 64KB for aarch64-linux
+    }
+    if is_android {
+        page_align = 0x4000      // 16KB mandatory for Android 15+
+    }
+    if is_pie {
+        e_type = 3               // ET_DYN
+        vaddr_base = 0
+    }
+
+    // Collect defined @export functions
+    var exp_fns: *i64 = arena_alloc((g_func_cnt + 1) * sizeof(i64)) as *i64
+    var exp_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 && g_funcs[fi].is_exported != 0 && g_funcs[fi].name_len > 0 && g_funcs[fi].name_ptr != null {
+            exp_fns[exp_cnt] = fi
+            exp_cnt += 1
+        }
+        fi += 1
+    }
+
+    // Split explicit sym@VER / sym@@VER overrides and resolve @@ defaults from host Linux .so files
+    var base_syms = arena_alloc((g_ext_fn_cnt + 1) * sizeof(*const u8)) as **const u8
+    var sym_vers  = arena_alloc((g_ext_fn_cnt + 1) * sizeof(*const u8)) as **const u8
+    var ei: i64 = 0
+    while ei < g_ext_fn_cnt {
+        let raw = g_ext_fns[ei].sym_name
+        var at_pos: i64 = -1
+        var k: i64 = 0
+        while raw[k] != 0 {
+            if raw[k] == ('@' as u8) {
+                at_pos = k
+                break
+            }
+            k += 1
+        }
+        if at_pos > 0 {
+            base_syms[ei] = str_dup_cstr(raw, at_pos)
+            var vp = at_pos + 1
+            if raw[vp] == ('@' as u8) { vp += 1 }
+            let vlen = cstr_len(raw + vp)
+            if vlen > 0 {
+                sym_vers[ei] = str_dup_cstr(raw + vp, vlen)
+            } else {
+                sym_vers[ei] = null as *u8
+            }
+        } else {
+            base_syms[ei] = raw
+            sym_vers[ei] = null as *u8
+        }
+        ei += 1
+    }
+
+    if g_target_os == OS_LINUX && g_ext_fn_cnt > 0 && host_default_os() == OS_LINUX && g_target_arch == host_arch() {
+        var ld_cache_len: i64 = 0
+        let ld_cache = read_file_into("/etc/ld.so.cache", &ld_cache_len)
+        var li_v: i64 = 0
+        while li_v < g_ext_lib_cnt {
+            var has_unres = false
+            var check_ei: i64 = 0
+            while check_ei < g_ext_fn_cnt {
+                if g_ext_fns[check_ei].lib_idx == li_v && sym_vers[check_ei] == null {
+                    has_unres = true
+                    break
+                }
+                check_ei += 1
+            }
+            if has_unres {
+                var so_len: i64 = 0
+                let so = elf_open_host_so(g_ext_libs[li_v].name, e_machine, ld_cache, ld_cache_len, &so_len)
+                if so != null {
+                    elf_resolve_so_versions(so, so_len, li_v, base_syms, sym_vers)
+                }
+            }
+            li_v += 1
+        }
+    }
+
+    // Build .dynstr
+    var dynstr: Buf
+    buf_init(&dynstr, 65536)
+    buf_u8(&dynstr, 0) // index 0 = empty string
+
+    var li: i64 = 0
+    while li < g_ext_lib_cnt {
+        g_ext_libs[li].dynstr_off = dynstr.len
+        buf_cstr(&dynstr, g_ext_libs[li].name)
+        li += 1
+    }
+
+    var soname_off: i64 = 0
+    if is_shared {
+        soname_off = dynstr.len
+        if g_soname != null {
+            buf_cstr(&dynstr, g_soname)
+        } else {
+            buf_cstr(&dynstr, elf_basename(out_path))
+        }
+    }
+
+    var fn_name_offs: *i64 = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        fn_name_offs[ei] = dynstr.len
+        buf_cstr(&dynstr, base_syms[ei])
+        ei += 1
+    }
+
+    var exp_name_offs: *i64 = arena_alloc((exp_cnt + 1) * sizeof(i64)) as *i64
+    var xi: i64 = 0
+    while xi < exp_cnt {
+        let f = &g_funcs[exp_fns[xi]]
+        exp_name_offs[xi] = dynstr.len
+        buf_bytes(&dynstr, f.name_ptr, f.name_len)
+        buf_u8(&dynstr, 0)
+        xi += 1
+    }
+
+    // Group needed symbol versions by library and append version strings to .dynstr
+    var sym_ver_ndx = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        sym_ver_ndx[ei] = 1 // VER_NDX_GLOBAL (unversioned)
+        ei += 1
+    }
+    var vaux = arena_alloc((g_ext_fn_cnt + 1) * sizeof(ElfVernauxRec)) as *ElfVernauxRec
+    var lib_vstart = arena_alloc((g_ext_lib_cnt + 1) * sizeof(i64)) as *i64
+    var lib_vcnt   = arena_alloc((g_ext_lib_cnt + 1) * sizeof(i64)) as *i64
+    var vaux_cnt: i64 = 0
+    var next_ver_ndx: i64 = 2
+    var verneed_cnt: i64 = 0
+    li = 0
+    while li < g_ext_lib_cnt {
+        lib_vstart[li] = vaux_cnt
+        var cnt: i64 = 0
+        ei = 0
+        while ei < g_ext_fn_cnt {
+            if g_ext_fns[ei].lib_idx == li && sym_vers[ei] != null {
+                let vn = sym_vers[ei]
+                var found_ndx: i64 = 0
+                var vi = lib_vstart[li]
+                while vi < vaux_cnt {
+                    if cstr_eq(vaux[vi].ver_name, vn) {
+                        found_ndx = vaux[vi].ver_ndx
+                        break
+                    }
+                    vi += 1
+                }
+                if found_ndx != 0 {
+                    sym_ver_ndx[ei] = found_ndx
+                } else {
+                    let vn_off = dynstr.len
+                    buf_cstr(&dynstr, vn)
+                    vaux[vaux_cnt].lib_idx = li
+                    vaux[vaux_cnt].ver_name = vn
+                    vaux[vaux_cnt].dynstr_off = vn_off
+                    vaux[vaux_cnt].hash = elf_sysv_hash(vn, cstr_len(vn))
+                    vaux[vaux_cnt].ver_ndx = next_ver_ndx
+                    sym_ver_ndx[ei] = next_ver_ndx
+                    next_ver_ndx += 1
+                    vaux_cnt += 1
+                    cnt += 1
+                }
+            }
+            ei += 1
+        }
+        lib_vcnt[li] = cnt
+        if cnt > 0 { verneed_cnt += 1 }
+        li += 1
+    }
+    let has_versym = verneed_cnt > 0
+
+    var phnum: i64 = 6 // PT_PHDR, PT_INTERP, PT_LOAD RX, PT_LOAD RW, PT_DYNAMIC, PT_GNU_STACK
+    if is_shared {
+        phnum = 4      // PT_LOAD RX, PT_LOAD RW, PT_DYNAMIC, PT_GNU_STACK
+    }
+    let hdr_sz: i64 = 64 + phnum * 56
+
+    // Dynamic linker path (executables only)
+    var interp_str = "/lib64/ld-linux-x86-64.so.2"
+    if is_android {
+        interp_str = "/system/bin/linker64"
+    } else if is_arm64 {
+        interp_str = "/lib/ld-linux-aarch64.so.1"
+    }
+    var interp_off: i64 = hdr_sz
+    var interp_len: i64 = 0
+    if !is_shared {
+        interp_len = cstr_len(interp_str) + 1
+    }
+
+    // RX segment layout (starting from file offset 0, vaddr vaddr_base)
+    let dynstr_off = align_up(interp_off + interp_len, 8)
+    let dynsym_off = align_up(dynstr_off + dynstr.len, 8)
+    let dynsym_cnt = 1 + g_ext_fn_cnt + exp_cnt // 0=STN_UNDEF, 1..ext=imports, ext+1..=exports
+    let dynsym_sz  = dynsym_cnt * 24
+
+    // Populated SysV .hash: nbucket(4) + nchain(4) + bucket[nbucket] + chain[dynsym_cnt]
+    var nbucket: i64 = 1
+    if exp_cnt > 0 {
+        nbucket = exp_cnt | 1
+    }
+    let hash_off = align_up(dynsym_off + dynsym_sz, 4)
+    let hash_sz  = (2 + nbucket + dynsym_cnt) * 4
+
+    // Optional .gnu.version + .gnu.version_r for versioned symbol imports
+    var versym_off: i64 = 0
+    var versym_sz: i64 = 0
+    var verneed_off: i64 = 0
+    var verneed_sz: i64 = 0
+    var after_ver = hash_off + hash_sz
+    if has_versym {
+        versym_off  = align_up(hash_off + hash_sz, 2)
+        versym_sz   = dynsym_cnt * 2
+        verneed_off = align_up(versym_off + versym_sz, 8)
+        verneed_sz  = (verneed_cnt + vaux_cnt) * 16
+        after_ver   = verneed_off + verneed_sz
+    }
+
+    // .rela.dyn: g_ext_fn_cnt entries * 24 bytes (GLOB_DAT)
+    let rela_off = align_up(after_ver, 8)
+    let rela_sz  = g_ext_fn_cnt * 24
+
+    var text_align: i64 = 64
+    if is_arm64 {
+        text_align = 32
+        if (g_cpu_feats & ARM_FEAT_LSE) == 0 { text_align = 4096 }
+    }
+    let text_off = align_up(rela_off + rela_sz, text_align)
+    let ro_off   = align_up(text_off + g_code.len, 16)
+    let rx_end   = ro_off + g_rodata.len
+
+    // RW segment layout
+    let rw_file_off = align_up(rx_end, 4096)
+    var rw_vaddr = vaddr_base + rw_file_off
+    if page_align > 4096 {
+        rw_vaddr = vaddr_base + rw_file_off + page_align
+    }
+
+    // Exact .dynamic entry count:
+    //   g_ext_lib_cnt DT_NEEDED + [1 DT_SONAME] + 5 core tags + [3 RELA tags] + [3 VER tags] + 3 flags + 1 DT_NULL
+    var dyn_cnt: i64 = g_ext_lib_cnt + 5 + 3 + 1
+    if is_shared        { dyn_cnt += 1 }
+    if g_ext_fn_cnt > 0 { dyn_cnt += 3 }
+    if has_versym       { dyn_cnt += 3 }
+    let dyn_sz     = dyn_cnt * 16
+    let dyn_off_rw: i64 = 0
+
+    let got_off_rw = align_up(dyn_off_rw + dyn_sz, 8)
+    let got_sz     = g_ext_fn_cnt * 8
+
+    let data_off_rw = align_up(got_off_rw + got_sz, 128)
+    let data_len    = g_data_buf.len
+    let rw_filesz   = data_off_rw + data_len
+
+    let bss_off_rw = align_up(rw_filesz, 128)
+    var bss_sz     = align_up(g_bss_size, 128)
+    if bss_sz < 4096 { bss_sz = 4096 }
+    let rw_memsz   = bss_off_rw + bss_sz
+
+    let text_vaddr = vaddr_base + text_off
+    let ro_vaddr   = vaddr_base + ro_off
+    let dyn_vaddr  = rw_vaddr + dyn_off_rw
+    let got_vaddr  = rw_vaddr + got_off_rw
+    let data_vaddr = rw_vaddr + data_off_rw
+    let bss_vaddr  = rw_vaddr + bss_off_rw
+    var entry_vaddr: i64 = text_vaddr
+    if is_shared {
+        entry_vaddr = 0
+    }
+
+    elf_patch_relocs(text_vaddr, ro_vaddr, data_vaddr, bss_vaddr, got_vaddr)
+
+    // Populate SysV hash buckets & chains for defined @export symbols
+    var buckets: *i64 = arena_alloc(nbucket * sizeof(i64)) as *i64
+    var chains: *i64  = arena_alloc(dynsym_cnt * sizeof(i64)) as *i64
+    mem_zero(buckets as *u8, nbucket * sizeof(i64))
+    mem_zero(chains as *u8, dynsym_cnt * sizeof(i64))
+    xi = 0
+    while xi < exp_cnt {
+        let f = &g_funcs[exp_fns[xi]]
+        let sym_idx = 1 + g_ext_fn_cnt + xi
+        let h = elf_sysv_hash(f.name_ptr, f.name_len)
+        let b = h % nbucket
+        chains[sym_idx] = buckets[b]
+        buckets[b] = sym_idx
+        xi += 1
+    }
+
+    var out: Buf
+    buf_init(&out, rw_file_off + rw_filesz + 4096)
+    elf_write_ehdr(&out, e_type, e_machine, entry_vaddr, phnum)
+
+    if !is_shared {
+        // 1. PT_PHDR (6) - required by Bionic & glibc on PIE executables to compute load bias
+        elf_write_phdr(&out, 6 | (4 << 32), 0x40, vaddr_base + 0x40, phnum * 56, phnum * 56)
+        elf_phdr_align(&out, 8)
+        // 2. PT_INTERP (3)
+        elf_write_phdr(&out, 3 | (4 << 32), interp_off, vaddr_base + interp_off, interp_len, interp_len)
+        elf_phdr_align(&out, 1)
+    }
+    // PT_LOAD RX (1)
+    elf_write_phdr(&out, 1 | (5 << 32), 0, vaddr_base, rx_end, rx_end)
+    elf_phdr_align(&out, page_align)
+    // PT_LOAD RW (1)
+    elf_write_phdr(&out, 1 | (6 << 32), rw_file_off, rw_vaddr, rw_filesz, rw_memsz)
+    elf_phdr_align(&out, page_align)
+    // PT_DYNAMIC (2)
+    elf_write_phdr(&out, 2 | (6 << 32), rw_file_off + dyn_off_rw, dyn_vaddr, dyn_sz, dyn_sz)
+    elf_phdr_align(&out, 8)
+    // PT_GNU_STACK (0x6474E551): PF_R | PF_W
+    elf_write_phdr(&out, 0x6474E551 | (6 << 32), 0, 0, 0, 0)
+    elf_phdr_align(&out, 16)
+
+    // .interp (executables only)
+    if !is_shared {
+        buf_cstr(&out, interp_str)
+    }
+
+    // .dynstr
+    buf_zeros(&out, dynstr_off - out.len)
+    buf_bytes(&out, dynstr.data, dynstr.len)
+
+    // .dynsym
+    buf_zeros(&out, dynsym_off - out.len)
+    buf_zeros(&out, 24) // entry 0: STN_UNDEF
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        buf_u32(&out, fn_name_offs[ei]) // st_name
+        buf_u8(&out, 0x12)              // (STB_GLOBAL << 4) | STT_FUNC
+        buf_u8(&out, 0)                 // STV_DEFAULT
+        buf_u16(&out, 0)                // SHN_UNDEF
+        buf_u64(&out, 0)                // st_value
+        buf_u64(&out, 0)                // st_size
+        ei += 1
+    }
+    xi = 0
+    while xi < exp_cnt {
+        let f = &g_funcs[exp_fns[xi]]
+        buf_u32(&out, exp_name_offs[xi])            // st_name
+        buf_u8(&out, 0x12)                          // (STB_GLOBAL << 4) | STT_FUNC
+        buf_u8(&out, 0)                             // STV_DEFAULT
+        buf_u16(&out, 1)                            // .text section index = 1
+        buf_u64(&out, text_vaddr + f.code_off)      // st_value
+        buf_u64(&out, f.code_size)                  // st_size
+        xi += 1
+    }
+
+    // .hash (SysV)
+    buf_zeros(&out, hash_off - out.len)
+    buf_u32(&out, nbucket)
+    buf_u32(&out, dynsym_cnt)
+    var bi: i64 = 0
+    while bi < nbucket {
+        buf_u32(&out, buckets[bi])
+        bi += 1
+    }
+    var ci: i64 = 0
+    while ci < dynsym_cnt {
+        buf_u32(&out, chains[ci])
+        ci += 1
+    }
+
+    if has_versym {
+        // .gnu.version (SHT_GNU_versym): 1 u16 entry per .dynsym symbol
+        buf_zeros(&out, versym_off - out.len)
+        buf_u16(&out, 0) // index 0: STN_UNDEF -> VER_NDX_LOCAL
+        ei = 0
+        while ei < g_ext_fn_cnt {
+            buf_u16(&out, sym_ver_ndx[ei])
+            ei += 1
+        }
+        xi = 0
+        while xi < exp_cnt {
+            buf_u16(&out, 1) // @export symbols -> VER_NDX_GLOBAL
+            xi += 1
+        }
+
+        // .gnu.version_r (SHT_GNU_verneed): Elf64_Verneed + Elf64_Vernaux per library
+        buf_zeros(&out, verneed_off - out.len)
+        var vn_emitted: i64 = 0
+        li = 0
+        while li < g_ext_lib_cnt {
+            let vc = lib_vcnt[li]
+            if vc > 0 {
+                vn_emitted += 1
+                var vn_next: i64 = 0
+                if vn_emitted < verneed_cnt {
+                    vn_next = (1 + vc) * 16
+                }
+                buf_u16(&out, 1)                         // vn_version = VER_NEED_CURRENT
+                buf_u16(&out, vc)                        // vn_cnt
+                buf_u32(&out, g_ext_libs[li].dynstr_off) // vn_file
+                buf_u32(&out, 16)                        // vn_aux
+                buf_u32(&out, vn_next)                   // vn_next
+
+                let vstart = lib_vstart[li]
+                var vi: i64 = 0
+                while vi < vc {
+                    let va = &vaux[vstart + vi]
+                    var vna_next: i64 = 0
+                    if vi + 1 < vc { vna_next = 16 }
+                    buf_u32(&out, va.hash)       // vna_hash
+                    buf_u16(&out, 0)             // vna_flags
+                    buf_u16(&out, va.ver_ndx)    // vna_other
+                    buf_u32(&out, va.dynstr_off) // vna_name
+                    buf_u32(&out, vna_next)      // vna_next
+                    vi += 1
+                }
+            }
+            li += 1
+        }
+    }
+
+    // .rela.dyn (R_X86_64_GLOB_DAT / R_AARCH64_GLOB_DAT)
+    buf_zeros(&out, rela_off - out.len)
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        buf_u64(&out, got_vaddr + ei * 8)                  // r_offset
+        let r_info = ((ei + 1) << 32) | glob_dat_reloc     // sym index (1-based) | GLOB_DAT
+        buf_u64(&out, r_info)                              // r_info
+        buf_u64(&out, 0)                                   // r_addend
+        ei += 1
+    }
+
+    // .text & .rodata
+    buf_zeros(&out, text_off - out.len)
+    buf_bytes(&out, g_code.data, g_code.len)
+    buf_zeros(&out, ro_off - out.len)
+    buf_bytes(&out, g_rodata.data, g_rodata.len)
+
+    // RW segment: .dynamic + .got + .data
+    buf_zeros(&out, rw_file_off - out.len)
+
+    // .dynamic entries
+    li = 0
+    while li < g_ext_lib_cnt {
+        buf_u64(&out, 1)                                   // DT_NEEDED
+        buf_u64(&out, g_ext_libs[li].dynstr_off)
+        li += 1
+    }
+    if is_shared {
+        buf_u64(&out, 14); buf_u64(&out, soname_off)       // DT_SONAME
+    }
+    buf_u64(&out, 4);  buf_u64(&out, vaddr_base + hash_off)   // DT_HASH
+    buf_u64(&out, 5);  buf_u64(&out, vaddr_base + dynstr_off) // DT_STRTAB
+    buf_u64(&out, 6);  buf_u64(&out, vaddr_base + dynsym_off) // DT_SYMTAB
+    buf_u64(&out, 10); buf_u64(&out, dynstr.len)              // DT_STRSZ
+    buf_u64(&out, 11); buf_u64(&out, 24)                      // DT_SYMENT
+    if g_ext_fn_cnt > 0 {
+        buf_u64(&out, 7); buf_u64(&out, vaddr_base + rela_off) // DT_RELA
+        buf_u64(&out, 8); buf_u64(&out, rela_sz)               // DT_RELASZ
+        buf_u64(&out, 9); buf_u64(&out, 24)                    // DT_RELAENT
+    }
+    if has_versym {
+        buf_u64(&out, 0x6FFFFFF0); buf_u64(&out, vaddr_base + versym_off)  // DT_VERSYM
+        buf_u64(&out, 0x6FFFFFFE); buf_u64(&out, vaddr_base + verneed_off) // DT_VERNEED
+        buf_u64(&out, 0x6FFFFFFF); buf_u64(&out, verneed_cnt)              // DT_VERNEEDNUM
+    }
+    var flags1: i64 = 1 // DF_1_NOW
+    if is_pie && !is_shared {
+        flags1 = flags1 | 0x08000000 // DF_1_PIE
+    }
+    buf_u64(&out, 24);         buf_u64(&out, 0)      // DT_BIND_NOW
+    buf_u64(&out, 30);         buf_u64(&out, 8)      // DT_FLAGS = DF_BIND_NOW
+    buf_u64(&out, 0x6FFFFFFB); buf_u64(&out, flags1) // DT_FLAGS_1
+    buf_u64(&out, 0);          buf_u64(&out, 0)      // DT_NULL
+
+    // .got
+    buf_zeros(&out, (rw_file_off + got_off_rw) - out.len)
+    buf_zeros(&out, got_sz)
+
+    // .data
+    buf_zeros(&out, (rw_file_off + data_off_rw) - out.len)
+    buf_bytes(&out, g_data_buf.data, data_len)
+
+    var lay: ElfSecLayout
+    mem_zero((&lay) as *u8, sizeof(ElfSecLayout))
+    lay.text_off     = text_off
+    lay.text_vaddr   = text_vaddr
+    lay.text_sz      = g_code.len
+    lay.ro_off       = ro_off
+    lay.ro_vaddr     = ro_vaddr
+    lay.ro_sz        = g_rodata.len
+    lay.data_off     = rw_file_off + data_off_rw
+    lay.data_vaddr   = data_vaddr
+    lay.data_sz      = data_len
+    lay.bss_off      = rw_file_off + rw_filesz
+    lay.bss_vaddr    = bss_vaddr
+    lay.bss_sz       = bss_sz
+    lay.is_dynamic   = 1
+    lay.interp_off   = interp_off
+    lay.interp_vaddr = vaddr_base + interp_off
+    lay.interp_sz    = interp_len
+    lay.dynstr_off   = dynstr_off
+    lay.dynstr_vaddr = vaddr_base + dynstr_off
+    lay.dynstr_sz    = dynstr.len
+    lay.dynsym_off   = dynsym_off
+    lay.dynsym_vaddr = vaddr_base + dynsym_off
+    lay.dynsym_sz    = dynsym_sz
+    lay.hash_off     = hash_off
+    lay.hash_vaddr   = vaddr_base + hash_off
+    lay.hash_sz      = hash_sz
+    if has_versym {
+        lay.versym_off    = versym_off
+        lay.versym_vaddr  = vaddr_base + versym_off
+        lay.versym_sz     = versym_sz
+        lay.verneed_off   = verneed_off
+        lay.verneed_vaddr = vaddr_base + verneed_off
+        lay.verneed_sz    = verneed_sz
+        lay.verneed_cnt   = verneed_cnt
+    }
+    lay.rela_off     = rela_off
+    lay.rela_vaddr   = vaddr_base + rela_off
+    lay.rela_sz      = rela_sz
+    lay.dyn_off      = rw_file_off + dyn_off_rw
+    lay.dyn_vaddr    = dyn_vaddr
+    lay.dyn_sz       = dyn_sz
+    lay.got_off      = rw_file_off + got_off_rw
+    lay.got_vaddr    = got_vaddr
+    lay.got_sz       = got_sz
+    elf_append_sections(&out, &lay)
+
+    write_file_buf(out_path, &out, MODE_EXEC)
+}
