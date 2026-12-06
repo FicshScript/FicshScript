@@ -24,29 +24,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_DIR = ROOT / "benchmarks" / "suite"
 
-COMPILER_SRCS_X64_LINUX = [
-    "compiler/common.fsc",
-    "compiler/host_linux.fsc",
-    "compiler/host_cpu_x64.fsc",
-    "compiler/types.fsc",
-    "compiler/lexer.fsc",
-    "compiler/ir.fsc",
-    "compiler/frontend_decl.fsc",
-    "compiler/frontend_expr.fsc",
-    "compiler/mem_audit.fsc",
-    "compiler/mem_rt.fsc",
-    "compiler/ir_opt.fsc",
-    "compiler/ra_core.fsc",
-    "compiler/enc_x64.fsc",
-    "compiler/backend_x64.fsc",
-    "compiler/enc_arm64.fsc",
-    "compiler/backend_arm64.fsc",
-    "compiler/emit_elf64.fsc",
-    "compiler/emit_pe64.fsc",
-    "compiler/sha256.fsc",
-    "compiler/emit_macho64.fsc",
-    "compiler/main.fsc",
-]
+COMPILER_SRCS_X64_LINUX = ["compiler/ficshc.fsc"]
+INACTIVE_HOST_SHIMS = {"os_linux_arm64.fsc", "os_win64.fsc", "os_macos.fsc", "cpu_arm64.fsc"}
 
 
 def detect_sysinfo():
@@ -184,14 +163,18 @@ def run_wl_binary(bin_path: Path, pin: str, trials: int = 3, fsprof_path: str = 
 
 
 # ---------------------------------------------------------------------------
-# 1. Self-Hosting Compiler Throughput (All 21 compiler/*.fsc files)
+# 1. Self-Hosting Compiler Throughput (Modular compiler/**/*.fsc via ficshc.fsc)
 # ---------------------------------------------------------------------------
 def bench_self_host(ficshc: str, workdir: Path, reps: int):
-    print("\n=== [1] Self-Hosting Compiler Throughput (21 compiler/*.fsc files) ===", flush=True)
     srcs = [str(ROOT / s) for s in COMPILER_SRCS_X64_LINUX]
-    total_loc = sum(len((ROOT / s).read_text().splitlines()) for s in COMPILER_SRCS_X64_LINUX)
-    total_bytes = sum((ROOT / s).stat().st_size for s in COMPILER_SRCS_X64_LINUX)
-    print(f"  Compiler corpus: {len(srcs)} files, {total_loc:,} LOC, {total_bytes / 1024:.1f} KB", flush=True)
+    active_files = sorted(
+        p for p in (ROOT / "compiler").rglob("*.fsc")
+        if p.name not in INACTIVE_HOST_SHIMS
+    )
+    total_loc = sum(len(p.read_text().splitlines()) for p in active_files)
+    total_bytes = sum(p.stat().st_size for p in active_files)
+    print(f"\n=== [1] Self-Hosting Compiler Throughput ({len(active_files)} compiler/**/*.fsc files) ===", flush=True)
+    print(f"  Compiler corpus: {len(active_files)} files, {total_loc:,} LOC, {total_bytes / 1024:.1f} KB", flush=True)
 
     configs = [
         ("check", ["--check"]),

@@ -165,9 +165,10 @@ done
 
 echo ""
 echo "  [B] Self-Hosting Compiler (compile speed, Peak RSS & binary size):"
-COMP_SRCS="compiler/common.fsc compiler/host_linux.fsc compiler/host_cpu_x64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
-LOC=$(cat $COMP_SRCS | wc -l)
-N_FILES=$(echo $COMP_SRCS | wc -w)
+COMP_SRCS="compiler/ficshc.fsc"
+COMP_ALL_FILES=$(find compiler -name '*.fsc' ! -name 'os_linux_arm64.fsc' ! -name 'os_win64.fsc' ! -name 'os_macos.fsc' ! -name 'cpu_arm64.fsc' | sort)
+LOC=$(cat $COMP_ALL_FILES | wc -l)
+N_FILES=$(echo "$COMP_ALL_FILES" | wc -l)
 echo "  Codebase: $LOC lines across $N_FILES files"
 for cfg in "-O0 --memory=fast" "-O1 --memory=fast" "-O2 --memory=fast --no-mem-audit" "-O2 --memory=fast" "-O2 --memory=off" "-O3 --memory=fast" "-Os --memory=fast" "-Oz --memory=fast" "-Oz --memory=off"; do
     prof=$("$FSPROF" "$FICSHC" $cfg $COMP_SRCS -o build/bench/self_tmp 2>/dev/null | tr '\n' ' ')
