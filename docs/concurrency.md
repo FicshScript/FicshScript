@@ -1,4 +1,4 @@
-# FicshScript Concurrency & Multithreading Specification (26.2.0.2)
+# FicshScript Concurrency & Multithreading Specification (26.2.1.0)
 
 FicshScript exposes native OS threads, hardware atomics, and explicit synchronization primitives without a mandatory green-thread scheduler, garbage collector, borrow checker, or hidden background threads.
 

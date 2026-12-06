@@ -1,5 +1,28 @@
 # Changelog
 
+## 26.2.1.0 (2026-12-06)
+
+### Compiler Architecture
+- **Modularized self-hosted compiler (`compiler/ficshc.fsc`):** split 25 monolithic `compiler/*.fsc` files into 93 focused files across 13 subsystem directories (`core`, `host`, `lex`, `ir`, `frontend`, `audit`, `mem_rt`, `opt`, `ra`, `x64`, `arm64`, `emit`, `driver`) with single-entry `when`-selected OS/CPU host shims, scratch-buffer arena file reads, and module/type lookup fast paths—cutting self-hosting compile time (`-O2 --memory=fast`, 89 active files, 77.6K LOC) to `701.5 ms` (`110.6K LOC/s`, `238.5 ms` / `325.3K LOC/s` for `--check`).
+
+### Optimizer, Codegen & Register Allocation
+- **IR optimizer (`compiler/opt/`):** added Phase 1.5 and Phase 2 cost-aware inliners, scalar replacement of aggregates (SROA), dominator-tree GVN, self tail-recursion elimination, unroll-and-jam, 4-lane SLP vectorization, `SpatialCheck` hoisting, proof-flag preservation across passes, call-graph dead code elimination (CG-DCE), and faster DCE/LICM.
+- **Backends & register allocator (`compiler/x64/`, `compiler/arm64/`, `compiler/ra/`):** added x86-64/AArch64 SIMD and `SpatialCheck`/`FetchBounds` lowering, Tier-2 inline checks, 1-LEA jump tables, `SAN_PROVENANCE` enforcement, register-allocator fast paths with multi-arch parity, and emitter patching.
+
+### Static Auditing & Runtime Memory Verification
+- **New `--memory=verified` tier & composable sanitizers:** added `--memory=verified` (full spatial+temporal safety without quarantine/uninit/CFI overhead), `--sanitize=*`, and `--mem-report=*`.
+- **Static proofs (`compiler/audit/`):** added sparse Pentagon range proofs, ownership/arena/unique-free proofs, concurrency SCC analysis for TSan elision, and closed-world CFI.
+- **Demand runtime synthesis (`compiler/mem_rt/`):** synthesized only reachable runtime helpers, added PageMap/TSan/realloc fast paths, and unbounded provenance tracking—reducing `strict` grand geomean from `1.78x` to `1.02x` Clang `-O3` (`38.4 MB` peak RSS), `provenance` from `1.87x` to `1.04x`, `verified` to `0.99x`, and cold startup hello-world binaries to `4.0–11.0 KB` (`110–123 µs`).
+
+### Standard Library
+- **`std.mem`:** replaced legacy slab allocator with a PageMap slab allocator, OS-TLS `ThreadHeap` with owner-only reclamation (8-core allocator scaling up to `836.6 Mops/s`, `7.64x` / `95%` eff in `--memory=off`), proof-guided fast paths, and composable sanitize guards.
+- **`std.collections`:** added SIMD SwissTable `MapI64`, generational `Pool` improvements, and outlined container growth.
+- **`std.sync`:** added 8-byte `Mutex`/`RWLock` and Vyukov bounded MPMC `Channel`.
+
+### Tests & Benchmarks
+- Added unified parallel test runner, binary/pass auditors, C11 differential and profile-guided EMI fuzzers, `ficshc_strict`/JSON/compiler-bomb fuzzers, optimizer red-team & verifier-bypass suites, 26.2 language torture, RA stress, C-ABI interop, ULP math, concurrency/stdlib/toolchain matrix suites, QEMU ARM64, and expanded CI.
+- Updated unified 5-release (`v26.1.0.1` → `v26.2.1.0`) 24-workload evolution, toolchain, and MT scaling benchmarks: default `-O2 --memory=fast` reached `0.90x` Clang 23.1 `-O3` (`3.05x` faster than `v26.1.0.1`).
+
 ## 26.2.0.2 (2026-12-05)
 
 ### Runtime Bug Fixes

@@ -1,6 +1,6 @@
-# FicshScript Guide for AI Coding Agents (`ficshc` 26.2.0.2)
+# FicshScript Guide for AI Coding Agents (`ficshc` 26.2.1.0)
 
-This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.2.0.2 compiler and `std/` sources.
+This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.2.1.0 compiler and `std/` sources.
 
 ## 1. Hard Rules: Do Not Hallucinate
 
