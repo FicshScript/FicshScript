@@ -216,7 +216,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 ### `std.collections`
 - `struct Vec[T] { data: *T, len: i64, cap: i64 }`: `vec_init[T](v, cap)`, `vec_free[T](v)`, `vec_push[T](v, item)`, `vec_pop[T](v) -> T`, `vec_slice[T](v) -> []T`
 - `struct RingBuf[T] { data: *T, cap: i64, head: i64, tail: i64, len: i64 }`: `ring_init[T](r, cap)`, `ring_free[T](r)`, `ring_push[T](r, item) -> bool`, `ring_pop[T](r, out: *T) -> bool`
-- `struct MapKV[V] { key: i64, val: V }`, `struct MapI64[V] { kv: *MapKV[V], used: *u8, cap: i64, len: i64 }`: `map_init[V](m, cap_pow2)`, `map_free[V](m)`, `map_put[V](m, key: i64, val: V) -> bool`, `map_get[V](m, key: i64, out: *V) -> bool`
+- `struct MapKV[V] { key: i64, val: V }`, `struct MapI64[V] { kv: *MapKV[V], used: *u8, cap: i64, len: i64 }` (`used[i] == 0` empty, `0x80 | h2` non-zero occupied control tag for 16-way SIMD probing): `map_init[V](m, cap_pow2)`, `map_free[V](m)`, `map_put[V](m, key: i64, val: V) -> bool`, `map_get[V](m, key: i64, out: *V) -> bool`
 
 ### `std.math`
 - Constants: `MATH_PI`, `MATH_TAU`, `MATH_HALF_PI`, `MATH_INV_TAU`

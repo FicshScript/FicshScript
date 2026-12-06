@@ -189,7 +189,7 @@ Fixed-capacity FIFO ring buffer. Fields: `data: *T`, `cap: i64`, `head: i64`, `t
 
 ### `struct MapI64[V]`
 
-Fixed-capacity open-addressed hash table mapping `i64` keys to `V`. `MapKV[V]` fields: `key: i64`, `val: V`. `MapI64[V]` fields: `kv: *MapKV[V]`, `used: *u8`, `cap: i64`, `len: i64`.
+Fixed-capacity open-addressed hash table mapping `i64` keys to `V` using 16-way SIMD control-byte group probing (SSE2 `pcmpeqb`+`pmovmskb` on x86-64; NEON `cmeq`+`shrn` on AArch64). `MapKV[V]` fields: `key: i64`, `val: V`. `MapI64[V]` fields: `kv: *MapKV[V]`, `used: *u8` (`0` = empty, `0x80 | h2` = occupied control tag), `cap: i64`, `len: i64`.
 
 | Signature | Behavior |
 |---|---|
