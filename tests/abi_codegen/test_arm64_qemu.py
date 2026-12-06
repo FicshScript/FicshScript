@@ -28,17 +28,21 @@ DEFAULT_FICSHC = os.environ.get("FICSHC", os.path.join(ROOT, "build", "ficshc"))
 AUDITOR = os.path.join(ROOT, "tests", "tools", "audit_binaries.py")
 
 ARM64_CASES = [
-    ("tests/test_core.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/lang/test_26_2_uncovered_features.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/test_ir_opts.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/test_autovec.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/test_ra_pressure.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/test_lang_codegen_edges.fsc", ["-O2", "--memory=fast"], 0, False),
-    ("tests/test_mem_move_overlap.fsc", ["-O2", "--memory=strict"], 0, False),
-    ("tests/test_std_full.fsc", ["-O2", "--memory=strict"], 0, False),
-    ("tests/test_mt_litmus.fsc", ["-O2", "--memory=fast"], 0, True),
-    ("tests/opt/opt_aliasing_barriers.fsc", ["-O2", "--memory=strict"], 0, False),
-    ("tests/abi_codegen/test_ra_torture.fsc", ["-O2", "--memory=fast"], 0, False),
+    ("tests/test_core.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/lang/test_26_2_uncovered_features.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_ir_opts.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_autovec.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_ra_pressure.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_lang_codegen_edges.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_mem_move_overlap.fsc", ["-O2", "--memory=strict"], 0, False, True),
+    ("tests/test_std_full.fsc", ["-O2", "--memory=fast"], 0, False, True),
+    ("tests/test_std_full.fsc", ["-O2", "--memory=strict"], 0, False, True),
+    # QEMU TCG on x86-64 translates ARM64 STLR without mfence (known MTTCG store-buffering gap);
+    # still compile + ISA/LSE-audit test_mt_litmus here, and execute it natively on Apple Silicon.
+    ("tests/test_mt_litmus.fsc", ["-O2", "--memory=fast"], 0, True, False),
+    ("tests/concurrency/test_atomics_and_iriw_litmus.fsc", ["-O2", "--memory=fast"], 0, True, True),
+    ("tests/opt/opt_aliasing_barriers.fsc", ["-O2", "--memory=strict"], 0, False, True),
+    ("tests/abi_codegen/test_ra_torture.fsc", ["-O2", "--memory=fast"], 0, False, True),
 ]
 
 ARM64_TRAPS = [
@@ -77,7 +81,7 @@ def main() -> int:
     passes = 0
     fails = 0
     try:
-        for rel, flags, want_rc, is_atomic in ARM64_CASES:
+        for rel, flags, want_rc, is_atomic, run_qemu in ARM64_CASES:
             src = os.path.join(ROOT, rel)
             if not os.path.isfile(src):
                 continue
@@ -107,7 +111,7 @@ def main() -> int:
                     continue
                 passes += 1
 
-                if qemu:
+                if qemu and run_qemu:
                     # Only run LSE binaries if QEMU supports ARMv8.1 LSE (QEMU default max CPU does)
                     rc, _, err = run_cmd(qemu_cmd + [outb], timeout=60)
                     if rc != want_rc:
