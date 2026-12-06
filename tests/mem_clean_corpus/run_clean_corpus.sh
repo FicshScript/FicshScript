@@ -33,6 +33,7 @@ CASES=(
     "$DIR/06_ptr_arith_provenance.fsc"
     "$DIR/07_concurrency_clean.fsc"
     "$DIR/08_outparam_tpool_clean.fsc"
+    "$DIR/10_realworld_ffi_and_arena_churn.fsc"
 )
 
 WARN_OK_CASES=(
