@@ -1,0 +1,474 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// tests/test_strict_record_table.fsc - Strict record-table growth, recycling, and >262,144 diagnostics.
+//
+// Regression suite for the 26.2.0.1 strict record-table ring wraparound bug (formerly capped at 64 chunks =
+// 262,144 records with rec_cnt % rec_cap aliasing live/freed/retired hash entries).
+//
+// Clean subcommands (exit 0; default with no args runs all clean cases):
+//   repro          - exact FS-Cord repro: 64 KiB heap_alloc + 300,000 arena_push + heap_free + arena_destroy
+//   live           - multiple live large heap blocks held across 2x300,000 arena_push + destroy cycles
+//   reuse          - freed & retired large blocks reused at the same VA after >262,144 pushes (in ret_q & evicted)
+//   scale          - 1,000,000 arena_push calls across 4 arenas (both sequential recycling & 4 simultaneous)
+//   mt             - 4 threads x 75,000 arena_push (= 300,000 records) concurrent with reads on a shared large block
+//
+// Trap subcommands (exit 134 under --memory=strict/provenance):
+//   trap-leak-below, trap-leak-above, trap-leak-before
+//   trap-dfree-below, trap-dfree-above, trap-dfree-unmap-above
+//   trap-domain-below, trap-domain-above, trap-domain-region-above
+//   trap-uaf-below, trap-uaf-above, trap-uaf-before
+
+import std.io
+import std.os
+import std.mem
+when threading == "multi" {
+    import std.sync
+}
+
+const N_OVER = 300000
+const N_SCALE_PER_ARENA = 250000
+
+@inline(never)
+fn sink_u8(v: u8) -> i64 {
+    return v as i64
+}
+
+@inline(never)
+fn fill_arena(a: *Arena, count: i64) -> *u8 {
+    var last: *u8 = null
+    var i: i64 = 0
+    while i < count {
+        let p = arena_push(a, 16, 16)
+        if p == null { return null as *u8 }
+        p[0] = ((i & 127) + 1) as u8
+        p[15] = ((i & 63) + 2) as u8
+        last = p
+        i += 1
+    }
+    return last
+}
+
+// 1. Exact FS-Cord repro: 64 KiB heap block + 300,000 arena_push calls + heap_free + arena_destroy
+@inline(never)
+fn test_repro() -> i64 {
+    let big = heap_alloc(65536)
+    if big == null { return 1 }
+    big[0] = 1u8
+    big[65535] = 9u8
+    var a: Arena
+    arena_init(&a, N_OVER * 32)
+    var i: i64 = 0
+    while i < N_OVER {
+        let p = arena_push(&a, 16, 16)
+        if p == null {
+            heap_free(big)
+            arena_destroy(&a)
+            return 2
+        }
+        p[0] = 2u8
+        i += 1
+    }
+    let ok = (big[0] == 1u8 && big[65535] == 9u8)
+    heap_free(big)
+    arena_destroy(&a)
+    if !ok { return 3 }
+    return 0
+}
+
+// 2. Live records held across >262,144 arena_push growth AND forget_range free-list recycling
+@inline(never)
+fn test_live_record() -> i64 {
+    let b0 = heap_alloc(65536)
+    if b0 == null { return 10 }
+    let b1 = heap_alloc(131072)
+    if b1 == null { heap_free(b0); return 11 }
+    let b2 = heap_alloc(65536)
+    if b2 == null { heap_free(b1); heap_free(b0); return 12 }
+    b0[0] = 11u8; b0[32768] = 12u8; b0[65535] = 13u8
+    b1[0] = 21u8; b1[65536] = 22u8; b1[131071] = 23u8
+    b2[0] = 31u8; b2[32768] = 32u8; b2[65535] = 33u8
+
+    var a1: Arena
+    arena_init(&a1, N_OVER * 32)
+    let l1 = fill_arena(&a1, N_OVER)
+    arena_destroy(&a1)
+
+    var a2: Arena
+    arena_init(&a2, N_OVER * 32)
+    let l2 = fill_arena(&a2, N_OVER)
+    let ok = (l1 != null && l2 != null &&
+              b0[0] == 11u8 && b0[32768] == 12u8 && b0[65535] == 13u8 &&
+              b1[0] == 21u8 && b1[65536] == 22u8 && b1[131071] == 23u8 &&
+              b2[0] == 31u8 && b2[32768] == 32u8 && b2[65535] == 33u8)
+    heap_free(b0)
+    heap_free(b1)
+    heap_free(b2)
+    arena_destroy(&a2)
+    if !ok { return 13 }
+    return 0
+}
+
+// 3. Address reuse: a tracked block is freed and its mapping retired, >262,144 other tracked allocations follow,
+//    then a new block lands at the EXACT same address and is freed.
+//    Covers:
+//      (a) heap_alloc(65536) evicted from heap_large_q -> forget_range (ret_q st == 3) -> 300k arena_push -> reuse;
+//      (b) os_mmap(16384) retired to ret_q (st == 3) -> 300k arena_push -> exact VA reuse & unmap (16 KiB hole < 32 KiB pf_leaf);
+//      (c) os_mmap(16384) retired + 1,200 x 64 KiB unmaps (evicting from 1,024-entry ret_q via ht_del) -> 300k arena_push -> exact VA reuse & unmap.
+@inline(never)
+fn test_address_reuse() -> i64 {
+    // Warm up rec_dir, ht, and lrg above 300k records first so subsequent pushes reuse the free list.
+    var aw: Arena
+    arena_init(&aw, N_OVER * 36)
+    let _ = fill_arena(&aw, N_OVER)
+    arena_destroy(&aw)
+
+    // Part (a): large heap_alloc(65536) freed and evicted from the 16-entry quarantine ring, >262,144 pushes, then realloc & free.
+    let guard_hi = heap_alloc(65536)
+    if guard_hi == null { return 20 }
+    guard_hi[0] = 1u8
+    let b1 = heap_alloc(65536)
+    if b1 == null { heap_free(guard_hi); return 21 }
+    b1[0] = 44u8
+    let guard_lo = heap_alloc(65536)
+    if guard_lo == null { heap_free(b1); heap_free(guard_hi); return 22 }
+    guard_lo[0] = 2u8
+    heap_free(b1)
+    for k in 0..17 {
+        let tmp = heap_alloc(131072)
+        if tmp == null { heap_free(guard_lo); heap_free(guard_hi); return 23 }
+        tmp[0] = (k & 127) as u8
+        heap_free(tmp)
+    }
+    var a: Arena
+    arena_init(&a, N_OVER * 32)
+    let _ = fill_arena(&a, N_OVER)
+    let b2 = heap_alloc(65536)
+    if b2 == null { arena_destroy(&a); heap_free(guard_lo); heap_free(guard_hi); return 24 }
+    b2[0] = 77u8; b2[65535] = 88u8
+    let ok_a = (guard_hi[0] == 1u8 && guard_lo[0] == 2u8 && b2[0] == 77u8 && b2[65535] == 88u8)
+    heap_free(b2)
+    arena_destroy(&a)
+    heap_free(guard_lo)
+    heap_free(guard_hi)
+    if !ok_a { return 24 }
+
+    // Part (b) & (c): 16 KiB os_mmap holes bounded by guards (smaller than 32 KiB pf_leaf and 256 KiB rec chunks,
+    // so runtime-internal mmaps never steal the hole -> deterministic exact VA reuse on Linux).
+    let g0 = os_mmap(16384)
+    if g0 == null { return 25 }
+    g0[0] = 1u8
+    let m1 = os_mmap(16384)
+    if m1 == null { let _ = os_munmap(g0, 16384); return 25 }
+    m1[0] = 55u8; m1[16383] = 56u8
+    let addr1 = m1 as u64
+    let g1 = os_mmap(16384)
+    if g1 == null { let _ = os_munmap(m1, 16384); let _ = os_munmap(g0, 16384); return 25 }
+    g1[0] = 2u8
+    let m2 = os_mmap(16384)
+    if m2 == null { let _ = os_munmap(g1, 16384); let _ = os_munmap(m1, 16384); let _ = os_munmap(g0, 16384); return 25 }
+    m2[0] = 65u8; m2[16383] = 66u8
+    let addr2 = m2 as u64
+    let g2 = os_mmap(16384)
+    if g2 == null {
+        let _ = os_munmap(m2, 16384); let _ = os_munmap(g1, 16384); let _ = os_munmap(m1, 16384); let _ = os_munmap(g0, 16384)
+        return 25
+    }
+    g2[0] = 3u8
+
+    // Part (b): retire m1 (stays in ret_q with st == 3), run >262,144 pushes, re-map at exact addr1 & free.
+    let _ = os_munmap(m1, 16384)
+    var ab: Arena
+    arena_init(&ab, N_OVER * 32)
+    let _ = fill_arena(&ab, N_OVER)
+    let m1_new = os_mmap(16384)
+    if m1_new == null {
+        arena_destroy(&ab)
+        let _ = os_munmap(g2, 16384); let _ = os_munmap(m2, 16384); let _ = os_munmap(g1, 16384); let _ = os_munmap(g0, 16384)
+        return 26
+    }
+    m1_new[0] = 77u8; m1_new[16383] = 78u8
+    let matched_b = ((m1_new as u64) == addr1)
+    let ok_b = (m1_new[0] == 77u8 && m1_new[16383] == 78u8)
+    let _ = os_munmap(m1_new, 16384)
+    arena_destroy(&ab)
+
+    // Part (c): retire m2, force FIFO eviction from the 1,024-entry ret_q via 1,200 x 64 KiB unmaps (cannot take
+    // the 16 KiB hole), run >262,144 pushes, then re-map at exact addr2 & free.
+    let _ = os_munmap(m2, 16384)
+    for k in 0..1200 {
+        let pg = os_mmap(65536)
+        if pg == null {
+            let _ = os_munmap(g2, 16384); let _ = os_munmap(g1, 16384); let _ = os_munmap(g0, 16384)
+            return 27
+        }
+        pg[0] = (k & 127) as u8
+        let _ = os_munmap(pg, 65536)
+    }
+    var ac: Arena
+    arena_init(&ac, N_OVER * 32)
+    let _ = fill_arena(&ac, N_OVER)
+    let m2_new = os_mmap(16384)
+    if m2_new == null {
+        arena_destroy(&ac)
+        let _ = os_munmap(g2, 16384); let _ = os_munmap(g1, 16384); let _ = os_munmap(g0, 16384)
+        return 28
+    }
+    m2_new[0] = 99u8; m2_new[16383] = 100u8
+    // Note: m1_new was also unmapped above, so m2_new may take either exact retired hole (addr1 or addr2).
+    let matched_c = ((m2_new as u64) == addr2 || (m2_new as u64) == addr1)
+    let ok_c = (g0[0] == 1u8 && g1[0] == 2u8 && g2[0] == 3u8 && m2_new[0] == 99u8 && m2_new[16383] == 100u8)
+    let _ = os_munmap(m2_new, 16384)
+    arena_destroy(&ac)
+    let _ = os_munmap(g2, 16384)
+    let _ = os_munmap(g1, 16384)
+    let _ = os_munmap(g0, 16384)
+    if !ok_b || !ok_c { return 29 }
+    if !matched_b || !matched_c {
+        io_print("note: address_reuse exact VA match: in_retq=")
+        if matched_b { io_print("yes") } else { io_print("no") }
+        io_print(" post_evict=")
+        if matched_c { io_println("yes") } else { io_println("no") }
+    }
+    return 0
+}
+
+// 4. At scale: 1,000,000 arena_push calls across 4 arenas, each destroyed, leak report = 0.
+//    Tests both sequential (4 x 250k with forget_range recycling) and simultaneous (4 x 250k = 1M live records).
+@inline(never)
+fn test_at_scale() -> i64 {
+    // 4a. 4 sequential arenas x 250,000 pushes = 1,000,000 pushes (recycled via forget_range + free list)
+    for k in 0..4 {
+        var a: Arena
+        arena_init(&a, N_SCALE_PER_ARENA * 36)
+        let last = fill_arena(&a, N_SCALE_PER_ARENA)
+        if last == null || last[0] == 0u8 {
+            arena_destroy(&a)
+            return 30 + k
+        }
+        arena_destroy(&a)
+    }
+
+    // 4b. 4 simultaneous live arenas x 250,000 pushes = 1,000,000 concurrent live records (2-level rec_dir growth)
+    var a0: Arena; var a1: Arena; var a2: Arena; var a3: Arena
+    arena_init(&a0, N_SCALE_PER_ARENA * 36)
+    arena_init(&a1, N_SCALE_PER_ARENA * 36)
+    arena_init(&a2, N_SCALE_PER_ARENA * 36)
+    arena_init(&a3, N_SCALE_PER_ARENA * 36)
+    let p0 = fill_arena(&a0, N_SCALE_PER_ARENA)
+    let p1 = fill_arena(&a1, N_SCALE_PER_ARENA)
+    let p2 = fill_arena(&a2, N_SCALE_PER_ARENA)
+    let p3 = fill_arena(&a3, N_SCALE_PER_ARENA)
+    let ok = (p0 != null && p1 != null && p2 != null && p3 != null &&
+              p0[0] != 0u8 && p1[0] != 0u8 && p2[0] != 0u8 && p3[0] != 0u8)
+    arena_destroy(&a0)
+    arena_destroy(&a1)
+    arena_destroy(&a2)
+    arena_destroy(&a3)
+    if !ok { return 35 }
+    return 0
+}
+
+// 5. Multithreaded stress above 262,144 records (concurrent lock-free ht_check_lf + rec_grow + ht_grow + ht_del)
+when threading == "multi" {
+    struct MtCtx {
+        shared: *u8,
+        pushes: i64,
+        checksum: i64,
+        err: i64,
+    }
+
+    fn mt_worker(ctx: *MtCtx) {
+        var a: Arena
+        arena_init(&a, ctx.pushes * 32)
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < ctx.pushes {
+            let p = arena_push(&a, 16, 16)
+            if p == null { ctx.err = 1; arena_destroy(&a); return }
+            p[0] = ((i & 63) + 1) as u8
+            if (i & 255) == 0 {
+                acc += (ctx.shared[0] as i64) + (ctx.shared[65535] as i64)
+            }
+            i += 1
+        }
+        arena_destroy(&a)
+        ctx.checksum = acc
+    }
+
+    @inline(never)
+    fn test_mt_above_limit() -> i64 {
+        let shared = heap_alloc(65536)
+        if shared == null { return 40 }
+        shared[0] = 3u8
+        shared[65535] = 4u8
+        var ctxs: [4]MtCtx
+        var ths: [4]Thread
+        for t in 0..4 {
+            ctxs[t].shared = shared
+            ctxs[t].pushes = 75000
+            ctxs[t].checksum = 0
+            ctxs[t].err = 0
+            ths[t] = thread_spawn[MtCtx](mt_worker, &ctxs[t])
+            if !thread_valid(ths[t]) {
+                for j in 0..t { let _ = thread_join(&ths[j]) }
+                heap_free(shared)
+                return 41
+            }
+        }
+        var ok: bool = true
+        for t in 0..4 {
+            let _ = thread_join(&ths[t])
+            if ctxs[t].err != 0 || ctxs[t].checksum <= 0 { ok = false }
+        }
+        if shared[0] != 3u8 || shared[65535] != 4u8 { ok = false }
+        heap_free(shared)
+        if !ok { return 42 }
+        return 0
+    }
+} else {
+    @inline(never)
+    fn test_mt_above_limit() -> i64 { return 0 }
+}
+
+// --- Intentional runtime trap cases (below & above 262,144 records) ---
+
+@allow(mem_all)
+@inline(never)
+fn trap_leak(n_push: i64, alloc_before: bool) -> i64 {
+    var p: *u8 = null
+    if alloc_before {
+        p = heap_alloc(65536)
+        if p == null { return 1 }
+        p[0] = 5u8
+    }
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let _ = fill_arena(&a, n_push)
+    if !alloc_before {
+        p = heap_alloc(65536)
+        if p == null { arena_destroy(&a); return 1 }
+        p[0] = 5u8
+    }
+    arena_destroy(&a)
+    return (sink_u8(p[0]) & 0)
+}
+
+@allow(mem_all)
+@inline(never)
+fn trap_dfree(n_push: i64) -> i64 {
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let _ = fill_arena(&a, n_push)
+    let p = heap_alloc(65536)
+    if p == null { arena_destroy(&a); return 1 }
+    p[0] = 7u8
+    heap_free(p)
+    heap_free(p)
+    arena_destroy(&a)
+    return 0
+}
+
+@allow(mem_all)
+@inline(never)
+fn trap_dfree_unmap(n_push: i64) -> i64 {
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let _ = fill_arena(&a, n_push)
+    let p = os_mmap(65536)
+    if p == null { arena_destroy(&a); return 1 }
+    p[0] = 7u8
+    let _ = os_munmap(p, 65536)
+    let _ = os_munmap(p, 65536)
+    arena_destroy(&a)
+    return 0
+}
+
+@allow(mem_all)
+@inline(never)
+fn trap_domain_mmap(n_push: i64) -> i64 {
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let _ = fill_arena(&a, n_push)
+    let p = os_mmap(65536)
+    if p == null { arena_destroy(&a); return 1 }
+    p[0] = 8u8
+    heap_free(p)
+    arena_destroy(&a)
+    return 0
+}
+
+@allow(mem_all)
+@inline(never)
+fn trap_domain_region(n_push: i64) -> i64 {
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let last = fill_arena(&a, n_push)
+    if last == null { arena_destroy(&a); return 1 }
+    heap_free(last)
+    arena_destroy(&a)
+    return 0
+}
+
+@allow(mem_all)
+@inline(never)
+fn trap_uaf(n_push: i64, free_before: bool) -> i64 {
+    var p: *u8 = null
+    if free_before {
+        p = heap_alloc(65536)
+        if p == null { return 1 }
+        p[0] = 42u8
+        heap_free(p)
+    }
+    var a: Arena
+    arena_init(&a, n_push * 32)
+    let _ = fill_arena(&a, n_push)
+    if !free_before {
+        p = heap_alloc(65536)
+        if p == null { arena_destroy(&a); return 1 }
+        p[0] = 42u8
+        heap_free(p)
+    }
+    let v = sink_u8(p[0])
+    arena_destroy(&a)
+    return v
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc <= 1 {
+        var rc = test_repro()
+        if rc != 0 { return rc }
+        rc = test_live_record()
+        if rc != 0 { return rc }
+        rc = test_address_reuse()
+        if rc != 0 { return rc }
+        rc = test_at_scale()
+        if rc != 0 { return rc }
+        rc = test_mt_above_limit()
+        return rc
+    }
+    let cmd = argv[1] as *const u8
+    if str_equal(cmd, "repro")                   { return test_repro() }
+    if str_equal(cmd, "live")                    { return test_live_record() }
+    if str_equal(cmd, "reuse")                   { return test_address_reuse() }
+    if str_equal(cmd, "scale")                   { return test_at_scale() }
+    if str_equal(cmd, "mt")                      { return test_mt_above_limit() }
+    if str_equal(cmd, "trap-leak-below")         { return trap_leak(128, false) }
+    if str_equal(cmd, "trap-leak-above")         { return trap_leak(N_OVER, false) }
+    if str_equal(cmd, "trap-leak-before")        { return trap_leak(N_OVER, true) }
+    if str_equal(cmd, "trap-dfree-below")        { return trap_dfree(128) }
+    if str_equal(cmd, "trap-dfree-above")        { return trap_dfree(N_OVER) }
+    if str_equal(cmd, "trap-dfree-unmap-above")  { return trap_dfree_unmap(N_OVER) }
+    if str_equal(cmd, "trap-domain-below")       { return trap_domain_mmap(128) }
+    if str_equal(cmd, "trap-domain-above")       { return trap_domain_mmap(N_OVER) }
+    if str_equal(cmd, "trap-domain-region-above"){ return trap_domain_region(N_OVER) }
+    if str_equal(cmd, "trap-uaf-below")          { return trap_uaf(128, false) }
+    if str_equal(cmd, "trap-uaf-above")          { return trap_uaf(N_OVER, false) }
+    if str_equal(cmd, "trap-uaf-before")         { return trap_uaf(N_OVER, true) }
+    io_eprintln("unknown subcommand")
+    return 99
+}

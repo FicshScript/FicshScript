@@ -205,6 +205,10 @@ done
 rm -f build/test_strict_arena_destroy_*
 echo "  ok: destroyed arena ranges reusable by untracked mappings, still trapped while quarantined"
 
+# 7e. Strict record table: no wraparound aliasing past 262,144 records (2-level rec_dir, backward-shift ht_del,
+#     free-list recycling, bounded st==3 ret_q, 1M at-scale, MT >262k, and leak/dfree/domain/UAF traps above limit).
+./tests/test_strict_record_table.sh
+
 echo ""
 echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do
