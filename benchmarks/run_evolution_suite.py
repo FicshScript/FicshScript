@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0) and
+"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0 -> 26.2.1.0) and
 6-toolchain (FicshScript, GCC, Clang, Rust, Go, V) 24-workload benchmark suite.
 """
 
@@ -34,7 +34,7 @@ SUITE_DIR = ROOT / "benchmarks" / "suite"
 MANIFEST_PATH = SUITE_DIR / "manifest.json"
 LEGACY_GIT_REV = "afd68ac"
 
-DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0"]
+DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0", "26.2.1.0"]
 LEGACY_VERSIONS = {"26.1.0.1", "26.1.2.2"}
 
 
@@ -145,21 +145,25 @@ def ver_slug(ver: str) -> str:
     return "fs_" + ver.replace(".", "_")
 
 
-def build_configs(arch: str, versions: list, version_bins: dict, work_root: Path):
+def build_configs(arch: str, versions: list, version_bins: dict, work_root: Path, local_versions: set = None):
     fs_cpu = "--cpu=x86-64-v3" if arch == "v3" else "--cpu=baseline"
     c_march = "-march=x86-64-v3" if arch == "v3" else "-march=x86-64"
     rust_cpu = "x86-64-v3" if arch == "v3" else "x86-64"
     go_amd64 = "v3" if arch == "v3" else "v1"
+    local_versions = local_versions or set()
 
     cfgs = []
     latest_ver = versions[-1]
     for ver in versions:
         slug = ver_slug(ver)
-        exe = str(version_bins[ver])
+        exe = str(version_bins[ver]) if ver in version_bins else ""
         is_legacy = ver in LEGACY_VERSIONS
         extra_audit = ["--no-mem-audit"] if is_legacy else []
-        iso_cwd = str(work_root / f"cwd_{ver}")
-        Path(iso_cwd).mkdir(parents=True, exist_ok=True)
+        if ver in local_versions:
+            iso_cwd = str(ROOT)
+        else:
+            iso_cwd = str(work_root / f"cwd_{ver}")
+            Path(iso_cwd).mkdir(parents=True, exist_ok=True)
 
         modes = [
             ("fast", "-O2", "fast", f"FicshScript {ver} -O2 (fast)"),
@@ -169,6 +173,7 @@ def build_configs(arch: str, versions: list, version_bins: dict, work_root: Path
         ]
         if ver == latest_ver:
             modes.insert(1, ("o3_fast", "-O3", "fast", f"FicshScript {ver} -O3 (fast)"))
+            modes.insert(2, ("verified", "-O2", "verified", f"FicshScript {ver} -O2 (verified)"))
 
         for mid, opt_flag, safety, label in modes:
             mem_flag = "--memory=off" if mid == "off" else f"--memory={safety}"
@@ -380,14 +385,20 @@ def compute_geomeans(results_wls, categories, all_cfg_ids, allowed_wids=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Run unified 4-version FicshScript + 6-language 24-workload suite")
+    ap = argparse.ArgumentParser(description="Run unified FicshScript evolution + 6-language 24-workload suite")
     ap.add_argument("--versions", default=",".join(DEFAULT_VERSIONS))
+    ap.add_argument("--local-version", action="append", default=[],
+                    help="Map a version to a local ficshc binary as VER=PATH (e.g. 26.2.1.0=./build/ficshc)")
+    ap.add_argument("--merge-from", default="",
+                    help="Preserve existing workload/compiler records from a prior evolution JSON")
+    ap.add_argument("--only-versions", default="",
+                    help="Only compile and run these FicshScript versions (requires --merge-from for other configs)")
     ap.add_argument("--trials", type=int, default=5)
     ap.add_argument("--compile-reps", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=25.0)
     ap.add_argument("--workloads", default="")
     ap.add_argument("--retime-json", default="", help="Reuse already-compiled binaries and compile stats from an existing JSON")
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_evolution"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_evolution"))
     args = ap.parse_args()
 
     prev_compile_map = {}
@@ -396,7 +407,23 @@ def main():
         for pw in prev_data.get("workloads", []):
             prev_compile_map[pw["id"]] = {r["id"]: r for r in pw.get("results", [])}
 
+    merge_data = None
+    merge_map = {}
+    if args.merge_from:
+        merge_data = json.loads(Path(args.merge_from).read_text())
+        for mw in merge_data.get("workloads", []):
+            merge_map[mw["id"]] = {r["id"]: r for r in mw.get("results", [])}
+
     versions = [v.strip() for v in args.versions.split(",") if v.strip()]
+    only_versions = {v.strip() for v in args.only_versions.split(",") if v.strip()} if args.only_versions else None
+    local_map = {}
+    for item in args.local_version:
+        if "=" not in item:
+            raise ValueError(f"Invalid --local-version {item!r}, expected VER=PATH")
+        lver, lpath = item.split("=", 1)
+        local_map[lver.strip()] = Path(lpath.strip()).resolve()
+    local_versions = set(local_map.keys())
+
     manifest = json.loads(MANIFEST_PATH.read_text())
     sys_info = detect_cpu_info()
 
@@ -405,19 +432,37 @@ def main():
     work_root.mkdir(parents=True, exist_ok=True)
     leg_dir = work_root / "legacy_src"
 
+    active_versions = [v for v in versions if (only_versions is None or v in only_versions)]
     version_bins = {}
-    for ver in versions:
-        dest = fetch_release(ver, rel_dir)
-        version_bins[ver] = dest / "ficshc"
+    for ver in active_versions:
+        if ver in local_map:
+            version_bins[ver] = local_map[ver]
+        else:
+            dest = fetch_release(ver, rel_dir)
+            version_bins[ver] = dest / "ficshc"
 
-    prepare_legacy_sources(manifest, leg_dir)
-    comp_info = detect_compilers(version_bins)
+    if any(v in LEGACY_VERSIONS for v in active_versions):
+        prepare_legacy_sources(manifest, leg_dir)
+
+    if merge_data and only_versions is not None:
+        comp_info = dict(merge_data.get("compilers", {}))
+        for ver in active_versions:
+            exe = version_bins[ver]
+            vstr = ver_cmd([str(exe), "--version"])
+            if ver in local_versions and f"ficshc {ver} " not in vstr:
+                git_sha = ver_cmd(["git", "rev-parse", "--short", "HEAD"])
+                vstr = f"ficshc {ver} (local build {git_sha}; {vstr})"
+            comp_info[f"ficshc_{ver}"] = {"path": str(exe), "version": vstr}
+    else:
+        comp_info = detect_compilers(version_bins)
 
     wl_filter = set(args.workloads.split(",")) if args.workloads else None
     workloads = [w for w in manifest["workloads"] if not wl_filter or w["id"] in wl_filter]
-    fsprof_path = ensure_fsprof(str(version_bins[versions[-1]]), work_root)
+    fsprof_bin_ver = active_versions[-1] if active_versions else versions[-1]
+    fsprof_path = ensure_fsprof(str(version_bins[fsprof_bin_ver]), work_root)
 
-    print(f"FicshScript Evolution + 6-Language Suite | Versions: {', '.join(versions)}")
+    mode_desc = f"ONLY {', '.join(sorted(only_versions))} (merged from {Path(args.merge_from).name})" if only_versions else "ALL"
+    print(f"FicshScript Evolution + 6-Language Suite | Versions: {', '.join(versions)} | Run: {mode_desc}")
     print(f"CPU: {sys_info['cpu']} ({sys_info['physical_cores']}P/{sys_info['logical_cpus']}L, gov={sys_info['governor']})")
     print(f"Pinning: ST=[{sys_info['pin_single']}], MT=[{sys_info['pin_mt']}] | trials={args.trials}, compile_reps={args.compile_reps} | fsprof={'yes' if fsprof_path else 'no'}")
     print("-" * 108, flush=True)
@@ -430,15 +475,25 @@ def main():
         out_dir.mkdir(parents=True, exist_ok=True)
         pin = sys_info["pin_mt"] if wl["mt"] else sys_info["pin_single"]
 
-        cfgs = build_configs(wl["arch"], versions, version_bins, work_root)
+        cfgs = build_configs(wl["arch"], versions, version_bins, work_root, local_versions)
         print(f"\n=== [{wl['category']}] {wid}: {wl['title']} (pin={pin}) ===", flush=True)
 
         compiled = []
         cfg_records = {}
         ref_chk = None
+        if wid in merge_map and "clang_o3" in merge_map[wid] and "checksum" in merge_map[wid]["clang_o3"]:
+            ref_chk = merge_map[wid]["clang_o3"]["checksum"]
 
         for cfg in cfgs:
             cid = cfg["id"]
+            if only_versions is not None and cfg.get("fs_ver") not in only_versions:
+                mrec = merge_map.get(wid, {}).get(cid)
+                if mrec is not None:
+                    cfg_records[cid] = mrec
+                else:
+                    print(f"  [WARN missing] {cid:20s}: not found in --merge-from", flush=True)
+                continue
+
             src = src_for_cfg(wl_dir, wid, cfg, leg_dir)
             bin_path = out_dir / cid
             prev_rec = prev_compile_map.get(wid, {}).get(cid)
@@ -537,6 +592,8 @@ def main():
 
         clang_med = cfg_records.get("clang_o3", {}).get("runtime", {}).get("median_ms")
         for cfg in cfgs:
+            if only_versions is not None and cfg.get("fs_ver") not in only_versions and cfg["id"] != "clang_o3":
+                continue
             rec = cfg_records.get(cfg["id"], {})
             if "runtime" not in rec:
                 continue
@@ -559,14 +616,14 @@ def main():
             "results": [cfg_records[c["id"]] for c in cfgs if c["id"] in cfg_records],
         })
 
-    sample_cfgs = build_configs("baseline", versions, version_bins, work_root)
+    sample_cfgs = build_configs("baseline", versions, version_bins, work_root, local_versions)
     all_cfg_ids = [c["id"] for c in sample_cfgs]
     cfg_meta = {c["id"]: {"label": c["label"], "lang": c["lang"], "safety": c["safety"],
                           "fs_ver": c.get("fs_ver"), "mode": c.get("mode")} for c in sample_cfgs}
 
     cat_summary, grand_summary = compute_geomeans(results_wls, manifest["categories"], all_cfg_ids)
 
-    # Common subsets for apples-to-apples strict & provenance comparisons across all 4 versions
+    # Common subsets for apples-to-apples strict & provenance comparisons across all versions
     strict_ids = [f"{ver_slug(v)}_strict" for v in versions]
     prov_ids = [f"{ver_slug(v)}_prov" for v in versions]
     common_strict_wids = {

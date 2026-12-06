@@ -182,6 +182,7 @@ def bench_self_host(ficshc: str, workdir: Path, reps: int):
         ("O1_fast", ["-O1", "--memory=fast"]),
         ("O2_off", ["-O2", "--memory=off"]),
         ("O2_fast", ["-O2", "--memory=fast"]),
+        ("O2_verified", ["-O2", "--memory=verified"]),
         ("O2_strict", ["-O2", "--memory=strict"]),
         ("O2_prov", ["-O2", "--memory=provenance"]),
         ("O3_fast", ["-O3", "--memory=fast"]),
@@ -227,7 +228,7 @@ def bench_self_host(ficshc: str, workdir: Path, reps: int):
             pass_reports[cid] = res["stderr"].strip()
 
     return {
-        "files": len(srcs),
+        "files": len(active_files),
         "total_loc": total_loc,
         "total_bytes": total_bytes,
         "rows": rows,
@@ -366,7 +367,7 @@ def bench_scaling(ficshc: str, workdir: Path, reps: int):
 # ---------------------------------------------------------------------------
 # 3. Optimization & Code-Size Frontier (-O0, -O1, -O2, -O3, -Os, -Oz)
 # ---------------------------------------------------------------------------
-def bench_opt_size_frontier(ficshc: str, workdir: Path, sys_info: dict, trials: int, comp_reps: int):
+def bench_opt_size_frontier(ficshc: str, workdir: Path, sys_info: dict, trials: int, comp_reps: int, prev_sf: dict = None, ficsh_only: bool = False):
     print("\n=== [3] Optimization & Code-Size Frontier (-O0/-O1/-O2/-O3/-Os/-Oz) ===", flush=True)
     wls = [
         "06_bytecode_vm",
@@ -398,11 +399,15 @@ def bench_opt_size_frontier(ficshc: str, workdir: Path, sys_info: dict, trials: 
     ext_map = {"ficsh": "fsc", "c": "c", "rust": "rs"}
     out_dir = workdir / "size_frontier"
     out_dir.mkdir(parents=True, exist_ok=True)
+    prev_pw = (prev_sf or {}).get("per_workload", {})
 
     per_wl = {}
     for wid in wls:
         per_wl[wid] = {}
         for cid, lang, cmd_fn in cfgs:
+            if ficsh_only and lang != "ficsh" and cid in prev_pw.get(wid, {}):
+                per_wl[wid][cid] = prev_pw[wid][cid]
+                continue
             src = SUITE_DIR / wid / f"bench.{ext_map[lang]}"
             ob = out_dir / f"{wid}_{cid}"
             cres, cerr = time_cmd(cmd_fn(src, ob), reps=comp_reps)
@@ -445,7 +450,7 @@ def bench_opt_size_frontier(ficshc: str, workdir: Path, sys_info: dict, trials: 
 # ---------------------------------------------------------------------------
 # 4. Data-Race Detection Comparison (--memory=tsan/full vs GCC/Clang TSan)
 # ---------------------------------------------------------------------------
-def bench_tsan(ficshc: str, workdir: Path, sys_info: dict, trials: int, comp_reps: int, fsprof_path: str = None):
+def bench_tsan(ficshc: str, workdir: Path, sys_info: dict, trials: int, comp_reps: int, fsprof_path: str = None, prev_ts: dict = None, ficsh_only: bool = False):
     print("\n=== [4] Data-Race Detection: --memory=tsan / full vs GCC & Clang TSan ===", flush=True)
     wls = [
         "17_mt_parallel_compute",
@@ -463,12 +468,21 @@ def bench_tsan(ficshc: str, workdir: Path, sys_info: dict, trials: int, comp_rep
     out_dir = workdir / "tsan"
     out_dir.mkdir(parents=True, exist_ok=True)
     results = {}
+    prev_res = (prev_ts or {}).get("results", {})
 
     for wid in wls:
         print(f"  -- {wid} --", flush=True)
         results[wid] = {}
         base_ms = None
         for cid, lang, cmd_fn in cfgs:
+            if ficsh_only and lang != "ficsh" and cid in prev_res.get(wid, {}):
+                rec = dict(prev_res[wid][cid])
+                if base_ms and "runtime_ms" in rec:
+                    rec["ratio_vs_fs_fast"] = round(rec["runtime_ms"] / base_ms, 3)
+                results[wid][cid] = rec
+                if "runtime_ms" in rec:
+                    print(f"    {cid:12s} | {rec['runtime_ms']:8.2f} ms ({rec['ratio_vs_fs_fast']:5.2f}x fs_fast) | rss={rec['median_rss_kb'] / 1024:6.1f} MB | (cached)", flush=True)
+                continue
             src = SUITE_DIR / wid / ("bench.fsc" if lang == "ficsh" else "bench.c")
             ob = out_dir / f"{wid}_{cid}"
             cres, cerr = time_cmd(cmd_fn(src, ob), reps=comp_reps)
@@ -592,7 +606,7 @@ def bench_ablations(ficshc: str, workdir: Path, sys_info: dict, trials: int):
 # ---------------------------------------------------------------------------
 # 6. Cold Process Startup Latency (200 sequential spawns pinned to core 0)
 # ---------------------------------------------------------------------------
-def bench_cold_startup(ficshc: str, workdir: Path, sys_info: dict, spawns: int = 200):
+def bench_cold_startup(ficshc: str, workdir: Path, sys_info: dict, spawns: int = 200, prev_cs: dict = None, ficsh_only: bool = False):
     print(f"\n=== [6] Cold Process Startup Latency ({spawns} sequential spawns, pinned core {sys_info['pin_single']}) ===", flush=True)
     sdir = workdir / "startup"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -605,16 +619,18 @@ def bench_cold_startup(ficshc: str, workdir: Path, sys_info: dict, spawns: int =
     (sdir / "hello.v").write_text("module main\nfn main() { println('ok') }\n")
 
     targets = [
-        ("fs_Oz_off",   [ficshc, "-Oz", "--memory=off",  str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_oz_off")], sdir / "bin_fs_oz_off", None),
-        ("fs_O2_off",   [ficshc, "-O2", "--memory=off",  str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_off")],    sdir / "bin_fs_off", None),
-        ("fs_O2_fast",  [ficshc, "-O2", "--memory=fast", str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_fast")],   sdir / "bin_fs_fast", None),
-        ("fs_O2_strict",[ficshc, "-O2", "--memory=strict", str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_strict")], sdir / "bin_fs_strict", None),
-        ("gcc_O2",      ["gcc", "-O2", str(sdir / "hello.c"), "-o", str(sdir / "bin_gcc")],                             sdir / "bin_gcc", None),
-        ("clang_O2",    ["clang", "-O2", str(sdir / "hello.c"), "-o", str(sdir / "bin_clang")],                         sdir / "bin_clang", None),
-        ("rust_O3",     ["rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "panic=abort", str(sdir / "hello.rs"), "-o", str(sdir / "bin_rust")], sdir / "bin_rust", None),
-        ("go",          ["go", "build", "-o", str(sdir / "bin_go"), str(sdir / "hello.go")],                            sdir / "bin_go", str(sdir)),
-        ("v_prod",      ["v", "-prod", "-cc", "gcc", "-o", str(sdir / "bin_v"), str(sdir / "hello.v")],                 sdir / "bin_v", None),
+        ("fs_Oz_off",      [ficshc, "-Oz", "--memory=off",      str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_oz_off")],    sdir / "bin_fs_oz_off", None),
+        ("fs_O2_off",      [ficshc, "-O2", "--memory=off",      str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_off")],       sdir / "bin_fs_off", None),
+        ("fs_O2_fast",     [ficshc, "-O2", "--memory=fast",     str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_fast")],      sdir / "bin_fs_fast", None),
+        ("fs_O2_verified", [ficshc, "-O2", "--memory=verified", str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_verified")],  sdir / "bin_fs_verified", None),
+        ("fs_O2_strict",   [ficshc, "-O2", "--memory=strict",   str(sdir / "hello.fsc"), "-o", str(sdir / "bin_fs_strict")],    sdir / "bin_fs_strict", None),
+        ("gcc_O2",         ["gcc", "-O2", str(sdir / "hello.c"), "-o", str(sdir / "bin_gcc")],                                  sdir / "bin_gcc", None),
+        ("clang_O2",       ["clang", "-O2", str(sdir / "hello.c"), "-o", str(sdir / "bin_clang")],                              sdir / "bin_clang", None),
+        ("rust_O3",        ["rustc", "--edition", "2021", "-C", "opt-level=3", "-C", "panic=abort", str(sdir / "hello.rs"), "-o", str(sdir / "bin_rust")], sdir / "bin_rust", None),
+        ("go",             ["go", "build", "-o", str(sdir / "bin_go"), str(sdir / "hello.go")],                                 sdir / "bin_go", str(sdir)),
+        ("v_prod",         ["v", "-prod", "-cc", "gcc", "-o", str(sdir / "bin_v"), str(sdir / "hello.v")],                      sdir / "bin_v", None),
     ]
+    prev_rows = {r["id"]: r for r in (prev_cs or {}).get("rows", [])}
 
     # Pin this driver process briefly via taskset for spawns? Better: invoke binary directly via os.posix_spawn or subprocess pinned!
     # Pinning the subprocess call itself adds taskset exec overhead; instead set affinity on the child via preexec or pin current python process to pin_single during the startup loop!
@@ -628,9 +644,14 @@ def bench_cold_startup(ficshc: str, workdir: Path, sys_info: dict, spawns: int =
     rows = []
     try:
         for cid, cmd, bp, cwd in targets:
+            if ficsh_only and not cid.startswith("fs_") and cid in prev_rows:
+                r = prev_rows[cid]
+                print(f"  {cid:14s} | median={r['median_us']:7.1f} us | p95={r['p95_us']:7.1f} us | bin={r['binary_bytes'] / 1024:7.1f} KB (cached)", flush=True)
+                rows.append(r)
+                continue
             _, err = time_cmd(cmd, cwd=cwd, reps=1)
             if err:
-                print(f"  [FAIL] {cid:12s}: {err}", flush=True)
+                print(f"  [FAIL] {cid:14s}: {err}", flush=True)
                 rows.append({"id": cid, "error": err})
                 continue
             # Warmup 10 spawns
@@ -647,7 +668,7 @@ def bench_cold_startup(ficshc: str, workdir: Path, sys_info: dict, spawns: int =
             p95 = samples_us[int(spawns * 0.95)]
             mean = statistics.mean(samples_us)
             sz_kb = bp.stat().st_size / 1024.0
-            print(f"  {cid:12s} | median={med:7.1f} us ({med / 1000:.3f} ms) | p95={p95:7.1f} us | bin={sz_kb:7.1f} KB", flush=True)
+            print(f"  {cid:14s} | median={med:7.1f} us ({med / 1000:.3f} ms) | p95={p95:7.1f} us | bin={sz_kb:7.1f} KB", flush=True)
             rows.append({
                 "id": cid,
                 "median_us": round(med, 1),
@@ -800,15 +821,18 @@ def main():
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--compile-reps", type=int, default=3)
     ap.add_argument("--spawns", type=int, default=200)
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_toolchain"))
+    ap.add_argument("--merge-from", default="", help="Reuse non-FicshScript reference rows from a prior toolchain JSON")
+    ap.add_argument("--ficsh-only", action="store_true", help="Only run FicshScript configurations (requires --merge-from)")
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_toolchain"))
     args = ap.parse_args()
 
+    prev_data = json.loads(Path(args.merge_from).read_text()) if args.merge_from else {}
     sys_info = detect_sysinfo()
     workdir = ROOT / "build" / "toolchain_bench"
     workdir.mkdir(parents=True, exist_ok=True)
     fsprof_path = ensure_fsprof(args.ficshc, workdir)
 
-    print(f"FicshScript Extended Toolchain Suite | CPU: {sys_info['cpu']} ({sys_info['physical_cores']}P/{sys_info['logical_cpus']}L, gov={sys_info['governor']}) | fsprof={'yes' if fsprof_path else 'no'}", flush=True)
+    print(f"FicshScript Extended Toolchain Suite | CPU: {sys_info['cpu']} ({sys_info['physical_cores']}P/{sys_info['logical_cpus']}L, gov={sys_info['governor']}) | fsprof={'yes' if fsprof_path else 'no'} | ficsh_only={args.ficsh_only}", flush=True)
 
     payload = {
         "schema_version": 1,
@@ -816,10 +840,10 @@ def main():
         "system": sys_info,
         "self_host": bench_self_host(args.ficshc, workdir, args.compile_reps),
         "scaling": bench_scaling(args.ficshc, workdir, args.compile_reps),
-        "opt_size_frontier": bench_opt_size_frontier(args.ficshc, workdir, sys_info, args.trials, args.compile_reps),
-        "tsan": bench_tsan(args.ficshc, workdir, sys_info, args.trials, args.compile_reps, fsprof_path),
+        "opt_size_frontier": bench_opt_size_frontier(args.ficshc, workdir, sys_info, args.trials, args.compile_reps, prev_data.get("opt_size_frontier"), args.ficsh_only),
+        "tsan": bench_tsan(args.ficshc, workdir, sys_info, args.trials, args.compile_reps, fsprof_path, prev_data.get("tsan"), args.ficsh_only),
         "ablations": bench_ablations(args.ficshc, workdir, sys_info, args.trials),
-        "cold_startup": bench_cold_startup(args.ficshc, workdir, sys_info, args.spawns),
+        "cold_startup": bench_cold_startup(args.ficshc, workdir, sys_info, args.spawns, prev_data.get("cold_startup"), args.ficsh_only),
     }
 
     out_prefix = Path(args.out_prefix)

@@ -41,8 +41,8 @@ def fmt_ratio(v):
 
 def main():
     ap = argparse.ArgumentParser(description="Generate Markdown report from benchmark JSON")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_full.json"))
-    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_report.md"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_full.json"))
+    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_report.md"))
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text())

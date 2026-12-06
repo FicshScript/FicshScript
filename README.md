@@ -124,11 +124,11 @@ AGENTS.md     Repository instructions for AI coding agents
 
 ## Benchmarks
 
-Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.7` x86-64, pinned single-threaded `taskset -c 0` and 8-core MT `taskset -c 0..7`, separate compile phase + 7 interleaved execution rounds after warmup with verified checksums, median `IQR/median = 3.10%` across 620 timed cells). Every FicshScript milestone (`v26.1.0.1`, `v26.1.2.2`, `v26.1.3.2`, `v26.2.0.0`) and all five reference toolchains (`gcc 16.2`, `clang 23.1`, `rustc 1.100`, `go 1.27`, `V 0.5.2`) were benchmarked together across the same 24 workloads.
+Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.7` x86-64, pinned single-threaded `taskset -c 0` and 8-core MT `taskset -c 0..7`, separate compile phase + 7 interleaved execution rounds after warmup with verified checksums, median `IQR/median = 2.44%` across 740 timed cells and `0.87%` across `26.2.1.0`). Every FicshScript milestone (`v26.1.0.1`, `v26.1.2.2`, `v26.1.3.2`, `v26.2.0.0`, `v26.2.1.0`) and all five reference toolchains (`gcc 16.2`, `clang 23.1`, `rustc 1.100`, `go 1.27`, `V 0.5.2`) are compared across the same 24 workloads.
 
-Full methodology, per-workload matrices, dispersion stats, extended toolchain/TSan/scaling/startup results, threat-model caveats, reproduction commands, and raw JSON/CSV datasets are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md), [benchmarks/results/26.2.0.0_ryzen7700x_report.md](benchmarks/results/26.2.0.0_ryzen7700x_report.md), and [benchmarks/results/26.2.0.0_ryzen7700x_toolchain_report.md](benchmarks/results/26.2.0.0_ryzen7700x_toolchain_report.md).
+Full methodology, per-workload matrices, dispersion stats, extended toolchain/TSan/scaling/startup results, threat-model caveats, reproduction commands, and raw JSON/CSV datasets are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md), [benchmarks/results/26.2.1.0_ryzen7700x_report.md](benchmarks/results/26.2.1.0_ryzen7700x_report.md), and [benchmarks/results/26.2.1.0_ryzen7700x_toolchain_report.md](benchmarks/results/26.2.1.0_ryzen7700x_toolchain_report.md).
 
-![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.2.0.0)](assets/benchmark_26_2_0_0_evolution.png)
+![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.2.1.0)](assets/benchmark_26_2_1_0_evolution.png)
 
 Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal category weight, lower is faster):
 
@@ -143,11 +143,15 @@ Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal categ
 | `ficshc 26.1.3.2` `-O2 --memory=off` | 1.04x | 1.19x | 1.14x | 1.00x | 1.06x | 1.12x | 0.77x | 14.7 ms | 2.3 / 36.3 MB |
 | `ficshc 26.1.3.2` `-O2 --memory=fast` | 1.08x | 1.19x | 1.16x | 1.09x | 1.06x | 1.27x | 0.76x | 23.3 ms | 2.4 / 36.3 MB |
 | `ficshc 26.1.3.2` `-O2 --memory=strict` | 1.79x | 1.27x | 1.88x | 1.78x | 1.18x | 5.62x | 1.16x | 43.8 ms | 2.5 / 64.5 MB |
-| **`ficshc 26.2.0.0` `-O2 --memory=off`** | **1.04x** | 1.19x | 1.14x | 1.00x | 1.05x | 1.12x | 0.78x | 14.9 ms | 2.4 / 36.3 MB |
-| **`ficshc 26.2.0.0` `-O3 --memory=fast`** | **1.07x** | 1.16x | 1.16x | 1.09x | 1.07x | 1.27x | 0.77x | 22.6 ms | 2.4 / 36.3 MB |
-| **`ficshc 26.2.0.0` `-O2 --memory=fast` (default)** | **1.08x** | 1.20x | 1.16x | 1.11x | 1.07x | 1.25x | 0.77x | 22.4 ms | 2.4 / 36.3 MB |
-| **`ficshc 26.2.0.0` `-O2 --memory=strict`** | **1.78x** | 1.27x | 1.87x | 1.74x | 1.17x | 5.72x | 1.15x | 43.5 ms | 2.5 / 64.5 MB |
-| **`ficshc 26.2.0.0` `-O2 --memory=provenance`** | **1.87x** | 1.31x | 1.89x | 1.73x | 1.17x | 6.12x | 1.40x | 43.6 ms | 2.5 / 64.5 MB |
+| `ficshc 26.2.0.0` `-O2 --memory=off` | 1.04x | 1.19x | 1.14x | 1.00x | 1.05x | 1.12x | 0.78x | 14.9 ms | 2.4 / 36.3 MB |
+| `ficshc 26.2.0.0` `-O2 --memory=fast` | 1.08x | 1.20x | 1.16x | 1.11x | 1.07x | 1.25x | 0.77x | 22.4 ms | 2.4 / 36.3 MB |
+| `ficshc 26.2.0.0` `-O2 --memory=strict` | 1.78x | 1.27x | 1.87x | 1.74x | 1.17x | 5.72x | 1.15x | 43.5 ms | 2.5 / 64.5 MB |
+| **`ficshc 26.2.1.0` `-O2 --memory=fast` (default)** | **0.90x** | 1.01x | 0.98x | 0.71x | 0.96x | 1.02x | 0.76x | 17.9 ms | 2.4 / 36.3 MB |
+| **`ficshc 26.2.1.0` `-O3 --memory=fast`** | **0.90x** | 1.00x | 0.99x | 0.71x | 0.96x | 1.02x | 0.78x | 17.9 ms | 2.4 / 36.3 MB |
+| **`ficshc 26.2.1.0` `-O2 --memory=off`** | **0.91x** | 1.01x | 0.95x | 0.76x | 0.96x | 1.02x | 0.77x | 11.4 ms | 2.3 / 36.3 MB |
+| **`ficshc 26.2.1.0` `-O2 --memory=verified`** | **0.99x** | 1.02x | 1.09x | 0.76x | 1.02x | 1.13x | 0.97x | 29.3 ms | 2.5 / 36.4 MB |
+| **`ficshc 26.2.1.0` `-O2 --memory=strict`** | **1.02x** | 1.04x | 1.15x | 0.78x | 1.04x | 1.18x | 0.96x | 33.9 ms | 2.6 / 38.4 MB |
+| **`ficshc 26.2.1.0` `-O2 --memory=provenance`** | **1.04x** | 1.08x | 1.18x | 0.78x | 1.03x | 1.21x | 1.05x | 33.9 ms | 2.6 / 38.4 MB |
 | `clang 23.1 -O3` / `-O2` | 1.00x / 1.01x | 1.00x | 1.00x | 1.00x | 1.00x | 1.00x | 1.00x | 59.5 / 57.4 ms | 4.4 / 38.0 MB |
 | `gcc 16.2 -O3` / `-O2` | 1.03x / 1.09x | 1.13x | 0.97x | 1.06x | 0.97x | 1.05x | 1.01x | 80.9 / 75.6 ms | 4.4 / 38.0 MB |
 | `rustc 1.100 -O3` (safe) | 1.09x | 1.11x | 1.12x | 1.21x | 1.43x | 1.13x | 0.69x | 105.6 ms | 4.8 / 38.6 MB |
@@ -156,20 +160,20 @@ Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal categ
 | `gcc 16.2 -O2` ASan+UBSan | 2.50x | 5.56x | 1.83x | 3.07x | 1.46x | 4.88x | 1.10x | 126.7 ms | 19.7 / 506.2 MB |
 | `clang 23.1 -O2` ASan+UBSan | 2.79x | 7.04x | 2.24x | 3.76x | 1.55x | 4.65x | 1.11x | 142.0 ms | 17.8 / 507.1 MB |
 
-From `v26.1.0.1` to `v26.2.0.0`, FicshScript improved by `2.49x` (`off`), `2.54x` (`fast`), `7.12x` (`strict`, 22-workload common subset), and `10.23x` (`provenance`, 23-workload common subset) while preserving identical runtime performance across the `26.2.0.0` syntax overhaul (`26.1.3.2` vs `26.2.0.0` within `0.3%` and faster mean compile time). In the extended `26.2.0.0` toolchain suite, `ficshc` self-hosts all 21 compiler files (`57.4K` LOC) in `797 ms` (`71.9K LOC/s`, `312 ms` for `--check`), achieves `160 µs` cold startup (`149 µs` `--memory=off` vs `313 µs` Clang, `385 µs` GCC, `444 µs` Rust), and runs 4P1C channel data-race detection under `--memory=tsan` in `257 ms` (`2.1 MB` RSS vs `1,600 ms` / `32.7 MB` for Clang TSan). Note that `--memory=fast`, `--memory=strict`, safe Rust, Go/V GC, and ASan+UBSan enforce different safety properties, and Go/V run scalar loops on explicit SIMD workloads `01`/`02`; see Section 5 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the full caveat list, per-workload matrix, and remaining gaps.
+From `v26.1.0.1` to `v26.2.1.0`, FicshScript improved by `2.85x` (`off`), `3.05x` (`fast`), `11.83x` (`strict`, 22-workload common subset), and `18.80x` (`provenance`, 23-workload common subset). From `v26.2.0.0` to `v26.2.1.0` alone, SROA/DomTree GVN/4-lane SLP/Phase 1.5 inlining, sparse Pentagon proofs, demand runtime synthesis, PageMap + OS-TLS `ThreadHeap`, SIMD SwissTable `MapI64`, and modular compiler architecture cut default `fast` from `1.08x` to `0.90x` (`-20%` compile time), `strict` from `1.78x` to `1.02x` (`38.4 MB` peak RSS vs `506–507 MB` ASan), and `provenance` from `1.87x` to `1.04x`, while adding production `--memory=verified` at `0.99x`. In the extended `26.2.1.0` toolchain suite, `ficshc` self-hosts all 89 active compiler files (`77.6K` LOC) in `701.5 ms` (`110.6K LOC/s`; `238.5 ms` / `325.3K LOC/s` for `--check`), achieves `123 µs` cold startup (`110 µs` `--memory=off` in `5.3 KB` vs `313 µs` Clang, `385 µs` GCC, `444 µs` Rust), and runs data-race detection under `--memory=tsan` in `85.0 ms` (`18_mt_channel_pipeline`, `1.02x fs_fast`, `2.2 MB` RSS vs `1,600 ms` / `32.7 MB` Clang TSan) and `30.8 ms` (`23_mt_rwlock_atomic`, `1.02x fs_fast`, `2.2 MB` vs `498.5 ms` / `36.3 MB` Clang TSan). Note that `--memory=fast`, `--memory=verified`, `--memory=strict`, safe Rust, Go/V GC, and ASan+UBSan enforce different safety properties, and Go/V run scalar loops on explicit SIMD workloads `01`/`02`; see Section 5 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the full caveat list, per-workload matrix, and remaining gaps.
 
-Multithreading scaling on `ficshc 26.2.0.0` (`./benchmarks/run_mt_benchmarks.sh`, Ryzen 7 7700X, pinned physical cores `0..7`, median of 5 trials):
+Multithreading scaling on `ficshc 26.2.1.0` (`./benchmarks/run_mt_benchmarks.sh`, Ryzen 7 7700X, pinned physical cores `0..7`, median of 5 trials):
 
 | Threads | `parallel_for` (`--memory=fast`) | Pre-MT / Concurrent Allocator (`--memory=off`) | Pre-MT / Concurrent Allocator (`--memory=fast`) |
 |---:|---:|---:|---:|
-| 1 (pre-MT ST) | - | 6.70 ms (298.3 Mops/s) | 21.04 ms (95.0 Mops/s) |
-| 1 (MT) | 115.35 ms (1.00x) | 12.17 ms (164.3 Mops/s) | 44.49 ms (44.9 Mops/s) |
-| 2 | 57.10 ms (2.02x) | 11.60 ms (344.8 Mops/s) | 46.28 ms (86.4 Mops/s) |
-| 4 | 29.02 ms (3.97x) | 11.88 ms (673.5 Mops/s) | 210.38 ms (38.0 Mops/s)* |
-| 8 | 14.14 ms (8.15x) | 159.64 ms (100.2 Mops/s)* | 187.09 ms (85.5 Mops/s)* |
-| 16 (SMT, unpinned) | 8.45 ms (13.16x) | - | - |
+| 1 (pre-MT ST) | - | 7.24 ms (276.3 Mops/s) | 21.09 ms (94.8 Mops/s) |
+| 1 (MT) | 112.33 ms (1.00x) | 18.27 ms (109.4 Mops/s) | 50.91 ms (39.2 Mops/s) |
+| 2 | 61.20 ms (1.83x) | 18.63 ms (214.7 Mops/s, 1.96x) | 50.86 ms (78.6 Mops/s, 2.00x) |
+| 4 | 30.98 ms (3.62x) | 18.79 ms (425.6 Mops/s, 3.89x) | 69.63 ms (114.8 Mops/s, 2.92x) |
+| 8 | 15.16 ms (7.40x) | 19.12 ms (836.6 Mops/s, 7.64x) | 77.01 ms (207.7 Mops/s, 5.29x) |
+| 16 (SMT, unpinned) | 7.73 ms (14.46x) | - | - |
 
-*\*Stack-address sharding across 64 shards experiences occasional birthday-paradox lock contention when 4–8 threads hash to a shared shard; see Section 6 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md).*
+*OS-TLS `ThreadHeap` with owner-only reclamation eliminates the prior 64-shard stack-hashing contention (`836.6 Mops/s` at 8 cores, `95%` scaling efficiency in `--memory=off`); see Section 6 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md).*
 
 Full tables, raw JSON/CSV data, and the Linux, native Windows, and Apple Silicon CI verification matrix are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md).
 

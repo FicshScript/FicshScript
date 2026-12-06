@@ -53,12 +53,14 @@ def ver_slug(v: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="Generate Markdown report from evolution benchmark JSON")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_evolution.json"))
-    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.2.0.0_ryzen7700x_report.md"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_evolution.json"))
+    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_report.md"))
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text())
     versions = data["versions"]
+    v_last = versions[-1]
+    s_last = ver_slug(v_last)
     sys_info = data["system"]
     comp_info = data["compilers"]
     cats = data["categories"]
@@ -74,54 +76,66 @@ def main():
         for w in wls for r in w["results"]
         if "runtime" in r and r["runtime"]["median_ms"] > 0
     ]
+    iqrs_last = [
+        r["runtime"]["iqr_ms"] / r["runtime"]["median_ms"] * 100.0
+        for w in wls for r in w["results"]
+        if r["id"].startswith(s_last + "_") and "runtime" in r and r["runtime"]["median_ms"] > 0
+    ]
 
     lines = []
-    lines.append("# FicshScript Cross-Version Evolution & Multi-Language Benchmark Report (`26.2.0.0`)")
+    lines.append(f"# FicshScript Cross-Version Evolution & Multi-Language Benchmark Report (`{v_last}`)")
     lines.append("")
     lines.append(f"- **Timestamp (UTC)**: `{data['timestamp_utc']}`")
     lines.append(f"- **FicshScript Releases**: {', '.join(f'`v{v}`' for v in versions)}")
     lines.append(f"- **Host**: `{sys_info['cpu']}` ({sys_info['physical_cores']}P / {sys_info['logical_cpus']}L, governor=`{sys_info['governor']}`, `{sys_info['os']}`)")
     lines.append(f"- **Pinning**: Single-threaded `taskset -c {sys_info['pin_single']}`, Multithreaded `taskset -c {sys_info['pin_mt']}`")
-    lines.append(f"- **Protocol**: Separate compile phase (`{data['compile_reps']}` reps) followed by interleaved alternating round-robin execution (`n = {data['trials']}` timed rounds after warmup; median IQR/median = `{statistics.median(iqrs):.2f}%` across `{len(iqrs)}` timed cells)")
+    last_iqr_s = f"; `{v_last}` median IQR/median = `{statistics.median(iqrs_last):.2f}%` across `{len(iqrs_last)}` cells" if iqrs_last else ""
+    lines.append(f"- **Protocol**: Separate compile phase (`{data['compile_reps']}` reps) followed by interleaved alternating round-robin execution (`n = {data['trials']}` timed rounds after warmup; median IQR/median = `{statistics.median(iqrs):.2f}%` across `{len(iqrs)}` timed cells{last_iqr_s})")
     lines.append("- **Toolchains**:")
     for k, v in comp_info.items():
         lines.append(f"  - `{k}`: `{v['version']}`")
     lines.append("")
 
-    # 1. Unified Summary Table (all 4 FicshScript versions + all 5 reference languages)
-    lines.append("## 1. Unified Summary: FicshScript Evolution & Reference Languages (24 Workloads)")
+    # 1. Unified Summary Table (all FicshScript versions + all 5 reference languages)
+    lines.append(f"## 1. Unified Summary: FicshScript Evolution & Reference Languages ({len(wls)} Workloads)")
     lines.append("")
     lines.append("Grand geometric mean across all 6 domains (equal category weight, `Clang 23.1 -O3 = 1.00x`, lower is faster):")
     lines.append("")
 
-    summary_rows = [
-        ("fs_26_1_0_1_off",    "FicshScript `26.1.0.1` `-O2 --memory=off`"),
-        ("fs_26_1_0_1_fast",   "FicshScript `26.1.0.1` `-O2 --memory=fast`"),
-        ("fs_26_1_0_1_strict", "FicshScript `26.1.0.1` `-O2 --memory=strict` *(22/24)*"),
-        ("fs_26_1_0_1_prov",   "FicshScript `26.1.0.1` `-O2 --memory=provenance` *(23/24)*"),
-        ("fs_26_1_2_2_off",    "FicshScript `26.1.2.2` `-O2 --memory=off`"),
-        ("fs_26_1_2_2_fast",   "FicshScript `26.1.2.2` `-O2 --memory=fast`"),
-        ("fs_26_1_2_2_strict", "FicshScript `26.1.2.2` `-O2 --memory=strict` *(23/24)*"),
-        ("fs_26_1_2_2_prov",   "FicshScript `26.1.2.2` `-O2 --memory=provenance`"),
-        ("fs_26_1_3_2_off",    "FicshScript `26.1.3.2` `-O2 --memory=off`"),
-        ("fs_26_1_3_2_fast",   "FicshScript `26.1.3.2` `-O2 --memory=fast`"),
-        ("fs_26_1_3_2_strict", "FicshScript `26.1.3.2` `-O2 --memory=strict`"),
-        ("fs_26_1_3_2_prov",   "FicshScript `26.1.3.2` `-O2 --memory=provenance`"),
-        ("fs_26_2_0_0_off",    "**FicshScript `26.2.0.0` `-O2 --memory=off`**"),
-        ("fs_26_2_0_0_o3_fast","**FicshScript `26.2.0.0` `-O3 --memory=fast`**"),
-        ("fs_26_2_0_0_fast",   "**FicshScript `26.2.0.0` `-O2 --memory=fast` (default)**"),
-        ("fs_26_2_0_0_strict", "**FicshScript `26.2.0.0` `-O2 --memory=strict`**"),
-        ("fs_26_2_0_0_prov",   "**FicshScript `26.2.0.0` `-O2 --memory=provenance`**"),
-        ("clang_o3",           "Clang `23.1` `-O3`"),
-        ("clang_o2",           "Clang `23.1` `-O2`"),
-        ("gcc_o3",             "GCC `16.2` `-O3`"),
-        ("gcc_o2",             "GCC `16.2` `-O2`"),
-        ("rust_o3",            "Rust `1.100` `-O3` (safe)"),
-        ("go",                 "Go `1.27`"),
-        ("v_prod",             "V `0.5.2` `-prod`"),
-        ("gcc_asan",           "GCC `16.2` `-O2` ASan+UBSan"),
-        ("clang_asan",         "Clang `23.1` `-O2` ASan+UBSan"),
-    ]
+    summary_rows = []
+    for ver in versions:
+        sv = ver_slug(ver)
+        is_latest = (ver == v_last)
+        b = "**" if is_latest else ""
+        modes = [
+            ("off",      f"{b}FicshScript `{ver}` `-O2 --memory=off`{b}"),
+            ("o3_fast",  f"{b}FicshScript `{ver}` `-O3 --memory=fast`{b}"),
+            ("fast",     f"{b}FicshScript `{ver}` `-O2 --memory=fast`" + (" (default)" if is_latest else "") + b),
+            ("verified", f"{b}FicshScript `{ver}` `-O2 --memory=verified`{b}"),
+            ("strict",   f"{b}FicshScript `{ver}` `-O2 --memory=strict`{b}"),
+            ("prov",     f"{b}FicshScript `{ver}` `-O2 --memory=provenance`{b}"),
+        ]
+        for mid, lbl in modes:
+            cid = f"{sv}_{mid}"
+            if cid not in cfg_stats:
+                continue
+            st = cfg_stats[cid]
+            if st["completed"] < st["total"]:
+                lbl = f"{lbl} *({st['completed']}/{st['total']})*"
+            summary_rows.append((cid, lbl))
+
+    summary_rows.extend([
+        ("clang_o3",   "Clang `23.1` `-O3`"),
+        ("clang_o2",   "Clang `23.1` `-O2`"),
+        ("gcc_o3",     "GCC `16.2` `-O3`"),
+        ("gcc_o2",     "GCC `16.2` `-O2`"),
+        ("rust_o3",    "Rust `1.100` `-O3` (safe)"),
+        ("go",         "Go `1.27`"),
+        ("v_prod",     "V `0.5.2` `-prod`"),
+        ("gcc_asan",   "GCC `16.2` `-O2` ASan+UBSan"),
+        ("clang_asan", "Clang `23.1` `-O2` ASan+UBSan"),
+    ])
+
     cat_cols = [c["id"] for c in cats]
     cat_hdr = " | ".join(c["title"].split(",")[0].split("&")[0].strip() for c in cats)
     lines.append(f"| Toolchain / Configuration | Grand Geomean | {cat_hdr} | Mean Compile | Med / Peak RSS |")
@@ -132,44 +146,44 @@ def main():
         cvals = " | ".join(fmt_ratio(cat_gms[c].get(cid)) for c in cat_cols)
         comp = f"{st['mean_compile_ms']:.1f} ms"
         rss = f"{fmt_kb_mb(st['median_rss_kb'])} / {fmt_kb_mb(st['peak_rss_kb'])} MB"
-        gm_s = f"**{fmt_ratio(gm)}**" if cid.startswith("fs_26_2_0_0") else fmt_ratio(gm)
+        gm_s = f"**{fmt_ratio(gm)}**" if cid.startswith(s_last + "_") else fmt_ratio(gm)
         lines.append(f"| {lbl} | {gm_s} | {cvals} | {comp} | {rss} |")
     lines.append("")
 
     # Common-subset apples-to-apples note
+    s0 = ver_slug(versions[0])
+    n_cs = len(data.get("common_strict_workloads", []))
+    n_cp = len(data.get("common_prov_workloads", []))
+    strict_chain = " → ".join(f"`{v}` **{c22[f'{ver_slug(v)}_strict']:.2f}x**" for v in versions)
+    prov_chain = " → ".join(f"`{v}` **{c23[f'{ver_slug(v)}_prov']:.2f}x**" for v in versions)
     lines.append("### Apples-to-Apples Strict & Provenance Common-Subset Geomeans")
     lines.append("")
     lines.append(
-        f"- **22-workload common `--memory=strict` subset** (excluding `08_binary_trees` and `11_ecs_pool` where pre-BiBOP verifiers exceeded 20s): "
-        f"`26.1.0.1` **{c22['fs_26_1_0_1_strict']:.2f}x** → `26.1.2.2` **{c22['fs_26_1_2_2_strict']:.2f}x** → "
-        f"`26.1.3.2` **{c22['fs_26_1_3_2_strict']:.2f}x** → `26.2.0.0` **{c22['fs_26_2_0_0_strict']:.2f}x** "
-        f"(**{c22['fs_26_1_0_1_strict'] / c22['fs_26_2_0_0_strict']:.2f}× speedup**)."
+        f"- **{n_cs}-workload common `--memory=strict` subset** (excluding `08_binary_trees` and `11_ecs_pool` where pre-BiBOP verifiers exceeded 20s): "
+        f"{strict_chain} (**{c22[f'{s0}_strict'] / c22[f'{s_last}_strict']:.2f}× speedup**)."
     )
     lines.append(
-        f"- **23-workload common `--memory=provenance` subset** (excluding `11_ecs_pool` where `26.1.0.1` exceeded 20s): "
-        f"`26.1.0.1` **{c23['fs_26_1_0_1_prov']:.2f}x** → `26.1.2.2` **{c23['fs_26_1_2_2_prov']:.2f}x** → "
-        f"`26.1.3.2` **{c23['fs_26_1_3_2_prov']:.2f}x** → `26.2.0.0` **{c23['fs_26_2_0_0_prov']:.2f}x** "
-        f"(**{c23['fs_26_1_0_1_prov'] / c23['fs_26_2_0_0_prov']:.2f}× speedup**)."
+        f"- **{n_cp}-workload common `--memory=provenance` subset** (excluding `11_ecs_pool` where `{versions[0]}` exceeded 20s): "
+        f"{prov_chain} (**{c23[f'{s0}_prov'] / c23[f'{s_last}_prov']:.2f}× speedup**)."
     )
     lines.append("")
 
     # 2. Full 24-Workload Runtime Matrix (ms)
-    lines.append("## 2. Full 24-Workload Runtime Matrix (Median ms — Lower Is Faster)")
+    lines.append(f"## 2. Full {len(wls)}-Workload Runtime Matrix (Median ms — Lower Is Faster)")
     lines.append("")
-    rt_cols = [
-        ("fs_26_1_0_1_fast",   "26.1.0.1 fast"),
-        ("fs_26_1_2_2_fast",   "26.1.2.2 fast"),
-        ("fs_26_1_3_2_fast",   "26.1.3.2 fast"),
-        ("fs_26_2_0_0_fast",   "26.2.0.0 fast"),
-        ("fs_26_2_0_0_off",    "26.2.0.0 off"),
-        ("fs_26_2_0_0_strict", "26.2.0.0 strict"),
+    rt_cols = [(f"{ver_slug(v)}_fast", f"{v} fast") for v in versions]
+    rt_cols.extend([
+        (f"{s_last}_off",      f"{v_last} off"),
+        (f"{s_last}_verified", f"{v_last} verified"),
+        (f"{s_last}_strict",   f"{v_last} strict"),
         ("gcc_o3",             "GCC -O3"),
         ("clang_o3",           "Clang -O3"),
         ("rust_o3",            "Rust -O3"),
         ("go",                 "Go 1.27"),
         ("v_prod",             "V -prod"),
         ("gcc_asan",           "GCC ASan"),
-    ]
+    ])
+    rt_cols = [(cid, lbl) for cid, lbl in rt_cols if cid in cfg_stats]
     lines.append("| Workload | " + " | ".join(lbl for _, lbl in rt_cols) + " |")
     lines.append("|---|" + "|".join("---:" for _ in rt_cols) + "|")
     for w in wls:
@@ -183,16 +197,8 @@ def main():
     # 3. Full 24-Workload Strict & Provenance Evolution Table (ms)
     lines.append("## 3. Memory-Verifier Evolution Across Releases (`--memory=strict` & `--memory=provenance`, Median ms)")
     lines.append("")
-    ver_cols = [
-        ("fs_26_1_0_1_strict", "26.1.0.1 strict"),
-        ("fs_26_1_2_2_strict", "26.1.2.2 strict"),
-        ("fs_26_1_3_2_strict", "26.1.3.2 strict"),
-        ("fs_26_2_0_0_strict", "26.2.0.0 strict"),
-        ("fs_26_1_0_1_prov",   "26.1.0.1 prov"),
-        ("fs_26_1_2_2_prov",   "26.1.2.2 prov"),
-        ("fs_26_1_3_2_prov",   "26.1.3.2 prov"),
-        ("fs_26_2_0_0_prov",   "26.2.0.0 prov"),
-    ]
+    ver_cols = [(f"{ver_slug(v)}_strict", f"{v} strict") for v in versions] + \
+               [(f"{ver_slug(v)}_prov", f"{v} prov") for v in versions]
     lines.append("| Workload | " + " | ".join(lbl for _, lbl in ver_cols) + " |")
     lines.append("|---|" + "|".join("---:" for _ in ver_cols) + "|")
     for w in wls:
@@ -210,18 +216,18 @@ def main():
         lines.append("")
         lines.append("| Configuration | Total (ms) | p50 (µs) | p99 (µs) | p99.9 (µs) |")
         lines.append("|---|---:|---:|---:|---:|")
-        for cid, lbl in [
-            ("fs_26_1_0_1_fast", "FicshScript 26.1.0.1 fast"),
-            ("fs_26_1_2_2_fast", "FicshScript 26.1.2.2 fast"),
-            ("fs_26_1_3_2_fast", "FicshScript 26.1.3.2 fast"),
-            ("fs_26_2_0_0_fast", "FicshScript 26.2.0.0 fast"),
-            ("fs_26_2_0_0_strict", "FicshScript 26.2.0.0 strict"),
+        tcp_rows = [(f"{ver_slug(v)}_fast", f"FicshScript {v} fast") for v in versions]
+        if f"{s_last}_verified" in cfg_stats:
+            tcp_rows.append((f"{s_last}_verified", f"FicshScript {v_last} verified"))
+        tcp_rows.extend([
+            (f"{s_last}_strict", f"FicshScript {v_last} strict"),
             ("gcc_o3", "GCC 16.2 -O3"),
             ("clang_o3", "Clang 23.1 -O3"),
             ("rust_o3", "Rust 1.100 -O3"),
             ("go", "Go 1.27"),
             ("v_prod", "V 0.5.2 -prod"),
-        ]:
+        ])
+        for cid, lbl in tcp_rows:
             rec = get_rec(tcp_wl, cid)
             if rec:
                 rt = rec["runtime"]
