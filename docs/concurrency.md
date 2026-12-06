@@ -69,7 +69,7 @@ Both CAS intrinsics are strong (no spurious failures):
 
 ## 3. Atomic IR and Backend Lowering
 
-### IR Opcodes (`compiler/ir.fsc`)
+### IR Opcodes (`compiler/ir/ir_defs.fsc`)
 
 All atomics lower into architecture-independent IR instructions carrying element `tid` and ordering metadata:
 - `AtomicLoad` (`dst = load(a)`, `imm = ord`)
@@ -79,7 +79,7 @@ All atomics lower into architecture-independent IR instructions carrying element
 - `AtomicFetchAdd`, `AtomicFetchSub`, `AtomicFetchAnd`, `AtomicFetchOr`, `AtomicFetchXor` (`dst = old_val`, `a = ptr`, `b = operand`, `imm = ord`)
 - `AtomicFence` (`imm = ord`)
 
-### Optimizer Rules (`compiler/ir_opt.fsc`)
+### Optimizer Rules (`compiler/opt/`)
 
 - Atomic operations are observable memory effects: never dropped by DCE, never deduplicated by CSE, never hoisted by LICM, and loops containing atomics are skipped by auto-vectorization and speculative unrolling.
 - CSE and memory-check combining reset across acquiring, releasing, `seq_cst`, RMW, and fence instructions.
@@ -115,7 +115,7 @@ See [docs/stdlib.md](stdlib.md#stdsync) for the full `std.sync` API reference.
 
 ## 5. Thread-Safe Allocator, Verifier, and External Threads
 
-- Default builds: `std/mem.fsc` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt.fsc` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
+- Default builds: `std/mem.fsc` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt/` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
 - Startup mode and publication:
   - In normal executables, locking stays inactive until multithreaded mode is published, avoiding lock overhead in single-threaded code. `thread_spawn` and `thread_spawn_raw` call `mem_enable_mt()` (`seq_cst` store + `@rt_enable_mt()`) before starting the OS thread.
   - In `--shared` libraries (`.so` / `.dylib`) built without `--single-threaded`, both `g_mem_mt_enabled` and `__ficsh_rt_mt_on` start initialized to `1` in `.data`, so host threads calling exported functions are immediately thread-safe without needing an init constructor.

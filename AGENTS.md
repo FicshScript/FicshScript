@@ -6,7 +6,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Self-hosted `ficshc` compiler (21 `.fsc` files per host build: 19 shared files + 1 OS shim + 1 CPU shim).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (93 `.fsc` files across 13 subsystem directories; 89 active per host build via `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
 - `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
@@ -30,30 +30,29 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 ./tests/build_macos_suite.sh build/macos_ci
 ```
 
-Compiler source order when invoking `ficshc` directly on `compiler/` (replace the two `host_*.fsc` files for non-Linux-x64 hosts):
+Invoking `ficshc` directly on the compiler uses the single-entry module root `compiler/ficshc.fsc` (which selects the matching `host/` OS & CPU shims automatically from `--target`):
+
+```bash
+./build/ficshc -O2 --target=x86_64-linux --cpu=baseline --memory=fast compiler/ficshc.fsc -o build/ficshc
+```
+
+Compiler subsystem layout (`compiler/`):
 
 ```text
-compiler/common.fsc
-compiler/host_linux.fsc          # or host_linux_arm64.fsc / host_win64.fsc / host_macos.fsc
-compiler/host_cpu_x64.fsc        # or host_cpu_arm64.fsc
-compiler/types.fsc
-compiler/lexer.fsc
-compiler/ir.fsc
-compiler/frontend_decl.fsc
-compiler/frontend_expr.fsc
-compiler/mem_audit.fsc
-compiler/mem_rt.fsc
-compiler/ir_opt.fsc
-compiler/ra_core.fsc
-compiler/enc_x64.fsc
-compiler/backend_x64.fsc
-compiler/enc_arm64.fsc
-compiler/backend_arm64.fsc
-compiler/emit_elf64.fsc
-compiler/emit_pe64.fsc
-compiler/sha256.fsc
-compiler/emit_macho64.fsc
-compiler/main.fsc
+compiler/ficshc.fsc       # Single-entry module root (when-selected host shims + pipeline imports)
+compiler/core/            # config, mem_io, diag, sha256
+compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cpu_x64, cpu_arm64
+compiler/lex/             # float_parse, lexer
+compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
+compiler/frontend/        # modules, attrs_types, const_eval, prescan, expr_core, expr_postfix, intrinsics, stmt
+compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
+compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
+compiler/opt/             # Architecture-independent IR optimizer passes & driver (20 files)
+compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
+compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (7 files)
+compiler/arm64/           # AArch64 encoder, call ABI, codegen, and runtime trampolines (6 files)
+compiler/emit/            # Native binary emitters (elf64_common, elf64_dynamic, pe64, macho64)
+compiler/driver/          # CLI driver & reporting (main.fsc)
 ```
 
 ## Invariants to Preserve

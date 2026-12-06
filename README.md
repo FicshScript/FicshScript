@@ -180,7 +180,7 @@ Copyright (c) 2026 Gavin
 The FicshScript compiler, standard library, and toolchain are licensed under the **FicshScript Public License, Version 1.0 (FSPL-1.0)**. See [LICENSE.md](LICENSE.md) for the full text.
 
 - Compiler and toolchain: distributed copies and modifications must keep source code available under FSPL-1.0 (Section 4).
-- Compiled applications and Runtime Components: programs compiled with FicshScript, including incorporated Runtime Components (`std/` and `compiler/mem_rt.fsc`), may be distributed under any license, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
+- Compiled applications and Runtime Components: programs compiled with FicshScript, including incorporated Runtime Components (`std/` and `compiler/mem_rt/`), may be distributed under any license, including proprietary licenses, with no attribution or source disclosure requirement (Section 5).
 - Independent implementations: separate implementations of the FicshScript language specification are not subject to FSPL-1.0 copyleft conditions (Section 6).
 
 ## Contributing

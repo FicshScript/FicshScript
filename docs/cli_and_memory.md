@@ -27,7 +27,7 @@ This guide covers common `ficshc` build invocations, annotating custom allocator
 
 ## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
-Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/mem_audit.fsc`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
+Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/audit/`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
 
 ### Errors vs Warnings
 
