@@ -129,7 +129,7 @@ def audit_x64_baseline(paths, require_tool: bool) -> int:
     return fails
 
 
-def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, require_tool: bool) -> int:
+def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, allow_cfi_prefix: bool, require_tool: bool) -> int:
     fails = 0
     for path in paths:
         txt = disassemble(path, "arm64", require_tool)
@@ -146,7 +146,8 @@ def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, require_to
         lse_count = 0
         isb_count = 0
 
-        for line in txt.splitlines():
+        lines = txt.splitlines()
+        for idx, line in enumerate(lines):
             m = DISASM_LINE_RE.match(line)
             if not m:
                 continue
@@ -155,7 +156,19 @@ def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, require_to
             ops = (m.group(3) or "").lower()
 
             if mnem in ("<unknown>", ".word", ".inst", "udf"):
-                bad_unknown.append(line.strip())
+                # In --memory=strict/provenance/full, a 4-byte CFI signature word (bit31|bit0 set)
+                # sits immediately before an addr_taken function symbol header (`<sym>:`).
+                is_cfi_tag = False
+                if allow_cfi_prefix:
+                    nxt = ""
+                    for j in range(idx + 1, min(idx + 4, len(lines))):
+                        if lines[j].strip():
+                            nxt = lines[j].strip()
+                            break
+                    if nxt.endswith(">:"):
+                        is_cfi_tag = True
+                if not is_cfi_tag:
+                    bad_unknown.append(line.strip())
             if re.search(r"\b[xw]18\b", ops):
                 bad_x18.append(line.strip())
             if ARM64_LSE_RE.match(mnem):
@@ -171,7 +184,7 @@ def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, require_to
                     bad_843419.append(line.strip())
 
         if mode == "baseline" and is_elf:
-            # Verify .text alignment >= 4096 so page offset matches runtime vaddr for erratum 843419
+            # Verify .text vaddr is 4096-byte aligned so code offsets match runtime page offsets for erratum 843419
             elf_errs = check_elf_text_align(path, 4096)
             if elf_errs:
                 bad_843419.extend(elf_errs)
@@ -217,8 +230,8 @@ def check_elf_text_align(path: str, min_align: int):
         sh_name, _, _, sh_addr, _, _, _, _, sh_addralign, _ = struct.unpack_from("<IIQQQQIIQQ", data, so)
         end = shstr.find(b"\0", sh_name)
         name = shstr[sh_name:end].decode("utf-8", errors="ignore")
-        if name == ".text" and (sh_addralign < min_align or (sh_addr & (min_align - 1)) != 0):
-            errs.append(f".text addr=0x{sh_addr:x} align={sh_addralign} < {min_align}")
+        if name == ".text" and (sh_addr & (min_align - 1)) != 0:
+            errs.append(f".text addr=0x{sh_addr:x} not aligned to {min_align}")
     return errs
 
 
@@ -523,6 +536,7 @@ def main() -> int:
     ap.add_argument("--arm64-lse", nargs="+", metavar="BIN")
     ap.add_argument("--expect-lse", action="store_true")
     ap.add_argument("--expect-isb", action="store_true")
+    ap.add_argument("--allow-cfi-prefix", action="store_true")
     ap.add_argument("--elf", metavar="BIN")
     ap.add_argument("--pe", metavar="BIN")
     ap.add_argument("--macho", metavar="BIN")
@@ -549,9 +563,9 @@ def main() -> int:
         if args.x64_baseline:
             fails += audit_x64_baseline(args.x64_baseline, args.require_tools)
         if args.arm64_baseline:
-            fails += audit_arm64(args.arm64_baseline, "baseline", False, False, args.require_tools)
+            fails += audit_arm64(args.arm64_baseline, "baseline", False, False, args.allow_cfi_prefix, args.require_tools)
         if args.arm64_lse:
-            fails += audit_arm64(args.arm64_lse, "lse", args.expect_lse, args.expect_isb, args.require_tools)
+            fails += audit_arm64(args.arm64_lse, "lse", args.expect_lse, args.expect_isb, args.allow_cfi_prefix, args.require_tools)
         if args.elf:
             fails += audit_elf(args)
         if args.pe:
