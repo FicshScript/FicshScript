@@ -77,7 +77,7 @@ if [ -x "$TMP/cc_strict-O2" ]; then
     fi
 fi
 
-# IR shape: number of runtime checks (mem_check, mem_check_range, prov_check) inside a loop, per function.
+# IR shape: number of runtime checks (mem_check, mem_check_range, prov_check, spatial_check) inside a loop, per function.
 # A loop is the span between a label and a later branch back to it.
 if "$FICSHC" -O2 --memory=strict --no-mem-audit --dump-ir "$SRC" -o "$TMP/cc_ir.bin" >/dev/null 2>"$TMP/cc_ir.txt"; then
     awk '
@@ -90,7 +90,7 @@ if "$FICSHC" -O2 --memory=strict --no-mem-audit --dump-ir "$SRC" -o "$TMP/cc_ir.
                     for (i = 1; i < j; i++) {
                         if (line[i] ~ ("^ *L" lbl ":")) {
                             for (k = i + 1; k < j; k++) {
-                                if (!(k in seen) && line[k] ~ /(mem_check|mem_check_range|prov_check) /) { seen[k] = 1; cnt++ }
+                                if (!(k in seen) && line[k] ~ /(mem_check|mem_check_range|prov_check|spatial_check) /) { seen[k] = 1; cnt++ }
                             }
                         }
                     }
