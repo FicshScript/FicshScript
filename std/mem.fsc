@@ -12,14 +12,16 @@
 import std.os
 
 // --- Cross-Platform Zero-Libc Heap Allocator (Static + Runtime Tracked) ---
-// Fine-grained size-class slab / free-list allocator backed by os_mmap/VirtualAlloc.
-// Block header (16 bytes immediately before returned user pointer):
-//   [0..7]  : req_size (exact user-requested byte size)
-//   [8..15] : class_idx (0..21 for pooled small blocks up to 32KB, or -map_sz for large mmap)
-// Size classes:
-//   0..14  : 32, 48, 64, 80, ..., 256 (16-byte steps -> O(1) cls = (total >> 4) - 2)
-//   15..21 : 512, 1024, 2048, 4096, 8192, 16384, 32768 (3-step binary split)
-const HEAP_NUM_CLASSES = 22
+// --memory=off : 22 size classes (32..32768) with inline 16B header (zero PageMap overhead).
+// Checked modes: 33 headerless SlabPageHdr classes (USER_HDR_OFF = 0):
+//   0..27  : 16..16384 in 64KB PM_SLAB64 slabs (128B SlabPageHdr + mp[])
+//   28..32 : 20480, 24576, 32768, 40960, 49184 in 256KB PM_SLAB256 slabs
+//   >49152 : PM_LARGE os_mmap with 32B page-base prefix (ptr = raw + 32)
+when memory == "off" {
+    const HEAP_NUM_CLASSES = 22
+} else {
+    const HEAP_NUM_CLASSES = 33
+}
 const HEAP_NUM_SHARDS  = 64
 const HEAP_MAX_ALLOC: i64 = 281474976710656
 
@@ -42,29 +44,46 @@ fn checked_add_i64(a: i64, b: i64) -> i64 {
     return a + b
 }
 
-// 128-byte aligned per-shard allocator state (256 bytes = 4 exact 64B cache lines = 2 L2 spatial pairs -> zero false sharing)
-@align(128)
-struct HeapShard {
-    lock: u32,
-    _pad0: u32,
-    slab_ptr: *u8,
-    slab_end: *u8,
-    free_lists: [22]*u8,
-    _pad1: [7]u64,
+// 128-byte aligned per-shard allocator state (exact multiple of 128B -> zero false sharing)
+when memory == "off" {
+    @align(128)
+    struct HeapShard {
+        lock: u32,
+        _pad0: u32,
+        slab_ptr: *u8,
+        slab_end: *u8,
+        free_lists: [22]*u8,
+        _pad1: [7]u64,
+    }
+} else {
+    @align(128)
+    struct HeapShard {
+        lock: u32,
+        _pad0: u32,
+        slab_ptr: *u8,
+        slab_end: *u8,
+        free_lists: [33]*u8,
+        _pad1: [12]u64,
+    }
 }
 
 var g_heap_shards: [64]HeapShard
 
 when memory != "off" {
     struct HeapBibopShard {
-        slab_ptr: [22]*u8,
-        slab_end: [22]*u8,
+        slab_ptr: [33]*u8,
+        slab_end: [33]*u8,
     }
 
     var g_heap_bibop: [64]HeapBibopShard
     var g_bibop_pool_ptr: *u8
     var g_bibop_pool_end: *u8
+    var g_bibop_small_cnt: i64 = 0
     var g_bibop_pool_lock: u32 = 0
+    var g_bibop256_pool_ptr: *u8
+    var g_bibop256_pool_end: *u8
+    var g_bibop_med_cnt: i64 = 0
+    var g_bibop256_pool_lock: u32 = 0
 }
 
 // Per-shard FIFO quarantine ring & large-block PROT_NONE quarantine (only when sanitize == "quarantine")
@@ -102,11 +121,6 @@ var g_mem_mt_pad1: [8]u64
 // init if externally created threads or C/FFI callbacks will execute FicshScript code.
 fn mem_enable_mt() {
     when threading == "multi" {
-        when memory != "off" {
-            if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
-                g_fast_bibop_warmup = 65
-            }
-        }
         @atomic_store(&g_mem_mt_enabled, 1i32, seq_cst)
         @rt_enable_mt()
     }
@@ -114,11 +128,6 @@ fn mem_enable_mt() {
 
 @inline(always)
 fn mem_prefer_bibop() {
-    when memory != "off" {
-        if !mem_is_mt() {
-            g_fast_bibop_warmup = 65
-        }
-    }
 }
 
 fn mem_is_mt() -> bool {
@@ -169,104 +178,495 @@ when memory != "off" {
 @no_bounds_check
 @allow(mem_all)
 fn heap_bibop_grow(sh: i64, cls: i64, block_sz: i64) -> *u8 {
-    // Carve a 64KB-aligned single-size-class BiBOP slab from a 1MB (16-slab) super-chunk
-    var pheld: bool = false
-    when threading == "multi" {
-        if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
-            while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
-                while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
-            }
-            pheld = true
-        }
+    // Unified 128B SlabPageHdr slab allocator (USER_HDR_OFF = 0):
+    //   cls 0..27  -> 64KB-aligned PM_SLAB64 (first 2 individual 64KB, then 1MB super-chunks)
+    //   cls 28..32 -> 256KB-aligned PM_SLAB256 (first 1 individual 256KB, then 2MB super-chunks)
+    let is_256 = (cls >= 28)
+    var slab_sz: i64 = 65536
+    var magic: u64 = 0x46534249424F5031u64
+    if is_256 {
+        slab_sz = 262144
+        magic = 0x46534249424F5032u64
     }
-    var aligned = g_bibop_pool_ptr
+    var aligned = null as *u8
     var new_sc = null as *u8
-    if aligned == null || (aligned + 65536) > g_bibop_pool_end {
-        when os == "windows" {
-            let raw = os_mmap(1048576)
-            if raw == null {
-                when threading == "multi" { if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
-                return null as *u8
+    var sc_sz: i64 = 0
+    if !is_256 {
+        var pheld: bool = false
+        when threading == "multi" {
+            if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                    while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
+                }
+                pheld = true
             }
-            if ((raw as u64) & 65535u64) == 0 {
-                aligned = raw
-                g_bibop_pool_end = raw + 1048576
-            } else {
-                let raw2 = os_mmap(1114112)
-                if raw2 == null {
+        }
+        var use_single: bool = false
+        when os == "windows" {
+            if g_bibop_small_cnt < 2 { use_single = true }
+        }
+        if use_single {
+            g_bibop_small_cnt += 1
+            when threading == "multi" { if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
+            aligned = os_mmap_aligned(65536, 65536, null as **u8)
+            if aligned == null { return null as *u8 }
+        } else {
+            aligned = g_bibop_pool_ptr
+            if aligned == null || (aligned + 65536) > g_bibop_pool_end {
+                let sc = os_mmap_aligned(1048576, 262144, null as **u8)
+                if sc == null {
                     when threading == "multi" { if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
                     return null as *u8
                 }
-                let au = ((raw2 as u64) + 65535u64) & (~65535u64)
-                aligned = au as *u8
-                g_bibop_pool_end = aligned + 1048576
+                aligned = sc
+                g_bibop_pool_end = sc + 1048576
+                new_sc = sc
+                sc_sz = 1048576
             }
-        } else {
-            let raw = os_mmap(1114112)
-            if raw == null {
-                when threading == "multi" { if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
-                return null as *u8
-            }
-            let ru = raw as u64
-            let au = (ru + 65535u64) & (~65535u64)
-            aligned = au as *u8
-            g_bibop_pool_end = aligned + 1048576
+            g_bibop_pool_ptr = aligned + 65536
+            when threading == "multi" { if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
         }
-        new_sc = aligned
-    }
-    g_bibop_pool_ptr = aligned + 65536
-    when threading == "multi" {
-        if pheld { @atomic_store(&g_bibop_pool_lock, 0u32, release) }
+    } else {
+        when os != "windows" {
+            var pheld0: bool = false
+            when threading == "multi" {
+                if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                    while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                        while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
+                    }
+                    pheld0 = true
+                }
+            }
+            if g_bibop_pool_ptr != null && ((g_bibop_pool_end as u64) - (g_bibop_pool_ptr as u64)) >= 262144u64 {
+                g_bibop_pool_end = g_bibop_pool_end - 262144
+                aligned = g_bibop_pool_end
+            }
+            when threading == "multi" { if pheld0 { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
+        }
+        if aligned == null {
+        var pheld: bool = false
+        when threading == "multi" {
+            if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                while @atomic_cas_val(&g_bibop256_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                    while @atomic_load(&g_bibop256_pool_lock, relaxed) != 0 { @pause() }
+                }
+                pheld = true
+            }
+        }
+        if g_bibop_med_cnt < 1 {
+            g_bibop_med_cnt += 1
+            when threading == "multi" { if pheld { @atomic_store(&g_bibop256_pool_lock, 0u32, release) } }
+            aligned = os_mmap_aligned(262144, 262144, null as **u8)
+            if aligned == null { return null as *u8 }
+        } else {
+            aligned = g_bibop256_pool_ptr
+            if aligned == null || (aligned + 262144) > g_bibop256_pool_end {
+                let sc = os_mmap_aligned(2097152, 262144, null as **u8)
+                if sc == null {
+                    when threading == "multi" { if pheld { @atomic_store(&g_bibop256_pool_lock, 0u32, release) } }
+                    return null as *u8
+                }
+                aligned = sc
+                g_bibop256_pool_end = sc + 2097152
+                new_sc = sc
+                sc_sz = 2097152
+            }
+            g_bibop256_pool_ptr = aligned + 262144
+            when threading == "multi" { if pheld { @atomic_store(&g_bibop256_pool_lock, 0u32, release) } }
+        }
+        }
     }
     when memory != "off" && memory != "fast" {
-        if new_sc != null { @rt_reg_slab(new_sc, new_sc + 1048576) }
+        if new_sc != null { @rt_reg_slab(new_sc, new_sc + sc_sz) }
     }
-    var max_slots: i64 = 0
-    var data_off: i64 = 0
+    let mp_stride: i64 = __FICSH_RT_MP_STRIDE as i64
     var bm_off: i64 = 0
     var bm_stride: i64 = 0
-    when memory == "fast" {
-        max_slots = (65536 - 64) / (block_sz + 16)
-        data_off = (64 + max_slots * 16 + 15) & (-16)
-        if block_sz >= 64 && (data_off & 31) == 0 { data_off += 16 }
-    } else {
-        when sanitize == "uninit" {
-            if block_sz >= 64 { bm_stride = (((block_sz - 16) + 63) >> 6) * 8 }
-        }
-        max_slots = (65536 - 64) / (block_sz + 16 + bm_stride)
-        if bm_stride > 0 {
-            bm_off = (64 + max_slots * 16 + 7) & (-8)
-            data_off = (bm_off + max_slots * bm_stride + 15) & (-16)
-        } else {
-            data_off = (64 + max_slots * 16 + 15) & (-16)
-        }
-        if block_sz >= 64 && (data_off & 31) == 0 { data_off += 16 }
+    when sanitize == "uninit" {
+        if block_sz > 32 { bm_stride = ((block_sz + 63) >> 6) * 8 }
     }
-    var slot_cnt = (65536 - data_off) / block_sz
+    let max_slots = (slab_sz - 128) / (block_sz + mp_stride + bm_stride)
+    var data_off: i64 = 0
+    if bm_stride > 0 {
+        bm_off = (128 + max_slots * mp_stride + 7) & (-8)
+        data_off = (bm_off + max_slots * bm_stride + 31) & (-32)
+    } else {
+        data_off = (128 + max_slots * mp_stride + 31) & (-32)
+    }
+    var slot_cnt = (slab_sz - data_off) / block_sz
     if slot_cnt > max_slots { slot_cnt = max_slots }
     var p2_sh: u64 = 0
-    if block_sz == 32 { p2_sh = 5u64 }
+    if block_sz == 16 { p2_sh = 4u64 }
+    else if block_sz == 32 { p2_sh = 5u64 }
     else if block_sz == 64 { p2_sh = 6u64 }
     else if block_sz == 128 { p2_sh = 7u64 }
     else if block_sz == 256 { p2_sh = 8u64 }
     let bh = aligned as *u64
-    bh[0] = 0x46534249424F5031u64
+    bh[0] = magic
     bh[1] = block_sz as u64
     bh[2] = data_off as u64
     bh[3] = slot_cnt as u64
     bh[4] = (bm_off as u64) | ((bm_stride as u64) << 32)
-    bh[5] = (4294967296u64 + (block_sz as u64) - 1u64) / (block_sz as u64)
+    bh[5] = (1099511627776u64 + (block_sz as u64) - 1u64) / (block_sz as u64)
     bh[6] = p2_sh
     bh[7] = (cls as u64) << 32
-    @rt_reg_slab(aligned, aligned + 65536)
+    bh[8] = sh as u64
+    bh[14] = 0u64
+    if is_256 { bh[14] = 1u64 }
+    @rt_reg_slab(aligned, aligned + slab_sz)
+    if is_256 && ((__ficsh_rt_pm_get(aligned as u64) & 15u32) != 2u32) {
+        return null as *u8
+    }
     let base = aligned + data_off
     g_heap_bibop[sh].slab_ptr[cls] = base + block_sz
     g_heap_bibop[sh].slab_end[cls] = base + slot_cnt * block_sz
     return base
 }
+}
 
-const HEAP_TAG_LEGACY: i64 = 65536
-var g_legacy_free: [22]*u8
+// --- Zero-Libc OS-TLS ThreadHeap & Mimalloc Owner-Only Slab Reclamation (when threading == "multi") ---
+// std/mem.fsc imports ZERO libc symbols; std/sync.fsc registers OS-TLS callbacks via mem_register_tls()
+// before enabling MT. Under --shared, OS-TLS has a null destructor and only our spawned threads attach.
+when threading == "multi" {
+    when memory == "off" {
+        @align(128)
+        struct ThreadHeap {
+            owner_tid: u64,
+            in_use: u32,
+            idx: i32,
+            slab_ptr: *u8,
+            slab_end: *u8,
+            free_lists: [22]*u8,
+            remote_free: [22]u64,
+        }
+    } else {
+        @align(128)
+        struct ThreadHeap {
+            owner_tid: u64,
+            in_use: u32,
+            idx: i32,
+            free_lists: [33]*u8,
+            slab_ptr: [33]*u8,
+            slab_end: [33]*u8,
+            slab_head: [33]*u8,
+            q_ring: [64]*u8,
+            q_cls: [64]u8,
+            q_head: i32,
+            q_cnt: i32,
+        }
+    }
+
+    var g_mem_tls_ready: i32 = 0
+    var g_mem_tls_get_fn: fn() -> *u8
+    var g_mem_tls_set_fn: fn(*u8)
+    var g_mem_tls_tid_fn: fn() -> u64
+    var g_th_pool: [64]*ThreadHeap
+    var g_th_pool_lock: u32 = 0
+    var g_th_bump_ptr: *u8
+    var g_th_bump_end: *u8
+
+    @inline(always)
+    @no_bounds_check
+    @allow(mem_all)
+    fn heap_tls_get_raw() -> *u8 {
+        let f = g_mem_tls_get_fn
+        return f()
+    }
+
+    @inline(always)
+    @no_bounds_check
+    @allow(mem_all)
+    fn heap_tls_set_raw(p: *u8) {
+        let f = g_mem_tls_set_fn
+        f(p)
+    }
+
+    @inline(always)
+    @no_bounds_check
+    @allow(mem_all)
+    fn heap_tls_tid_raw() -> u64 {
+        let f = g_mem_tls_tid_fn
+        return f()
+    }
+
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn mem_register_tls(get_fn: fn() -> *u8, set_fn: fn(*u8), tid_fn: fn() -> u64) {
+        g_mem_tls_get_fn = get_fn
+        g_mem_tls_set_fn = set_fn
+        g_mem_tls_tid_fn = tid_fn
+        @atomic_store(&g_mem_tls_ready, 1i32, release)
+        when memory != "off" && os != "windows" {
+            __ficsh_rt_set_tid_cb(mem_current_tid)
+        }
+    }
+
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn heap_tls_attach() -> *ThreadHeap {
+        // Fast scan: reuse any released immortal ThreadHeap slot (CAS in_use 0 -> 1)
+        var i: i64 = 0
+        while i < 64 {
+            let p = @atomic_load(&g_th_pool[i], acquire)
+            if p != null {
+                if @atomic_cas_val(&p.in_use, 0u32, 1u32, acquire, relaxed) == 0u32 {
+                    p.owner_tid = heap_tls_tid_raw()
+                    heap_tls_set_raw(p as *u8)
+                    return p
+                }
+            }
+            i += 1
+        }
+        // Slow path: carve a new immortal 128B-aligned ThreadHeap under pool lock
+        while @atomic_cas_val(&g_th_pool_lock, 0u32, 1u32, acquire, relaxed) != 0u32 {
+            while @atomic_load(&g_th_pool_lock, relaxed) != 0u32 { @pause() }
+        }
+        var slot: i64 = -1
+        i = 0
+        while i < 64 {
+            let p = g_th_pool[i]
+            if p != null {
+                if @atomic_cas_val(&p.in_use, 0u32, 1u32, acquire, relaxed) == 0u32 {
+                    @atomic_store(&g_th_pool_lock, 0u32, release)
+                    p.owner_tid = heap_tls_tid_raw()
+                    heap_tls_set_raw(p as *u8)
+                    return p
+                }
+            } else if slot < 0 {
+                slot = i
+            }
+            i += 1
+        }
+        if slot < 0 {
+            @atomic_store(&g_th_pool_lock, 0u32, release)
+            return null as *ThreadHeap
+        }
+        let need = (sizeof(ThreadHeap) + 127) & (-128)
+        var mem = g_th_bump_ptr
+        if mem == null || (mem + need) > g_th_bump_end {
+            let chunk = os_mmap(65536)
+            if chunk == null {
+                @atomic_store(&g_th_pool_lock, 0u32, release)
+                return null as *ThreadHeap
+            }
+            mem = (((chunk as u64) + 127u64) & (~127u64)) as *u8
+            g_th_bump_end = chunk + 65536
+        }
+        g_th_bump_ptr = mem + need
+        let np = mem as *ThreadHeap
+        np.idx = slot as i32
+        np.in_use = 1u32
+        np.owner_tid = heap_tls_tid_raw()
+        @atomic_store(&g_th_pool[slot], np, release)
+        @atomic_store(&g_th_pool_lock, 0u32, release)
+        heap_tls_set_raw(np as *u8)
+        return np
+    }
+
+    // Destructor callback invoked on OS thread exit: ZERO alloc, ZERO FlsSetValue, ZERO os_exit!
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn mem_tls_teardown(raw: *u8) {
+        if raw == null { return }
+        let th = raw as *ThreadHeap
+        th.owner_tid = 0u64
+        @atomic_store(&th.in_use, 0u32, release)
+    }
+
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn mem_tls_attach_current() {
+        if @atomic_load(&g_mem_tls_ready, acquire) == 0 { return }
+        if heap_tls_get_raw() == null {
+            let _ = heap_tls_attach()
+        }
+    }
+
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn mem_tls_detach_current() {
+        if @atomic_load(&g_mem_tls_ready, acquire) == 0 { return }
+        let raw = heap_tls_get_raw()
+        if raw != null {
+            heap_tls_set_raw(null as *u8)
+            mem_tls_teardown(raw)
+        }
+    }
+
+    // Fast OS-TLS TID lookup for runtime lock verifier (returns 0 if TLS unavailable -> fallback __ficsh_rt_tid)
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn mem_current_tid() -> u64 {
+        if @atomic_load(&g_mem_tls_ready, acquire) == 0 { return 0u64 }
+        var raw = heap_tls_get_raw()
+        when output != "shared" {
+            if raw == null && @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                raw = heap_tls_attach() as *u8
+            }
+        }
+        if raw != null {
+            return (raw as *ThreadHeap).owner_tid
+        }
+        return 0u64
+    }
+
+    when memory != "off" {
+        when sanitize == "quarantine" {
+            @inline(always)
+            @no_bounds_check
+            @allow(mem_all)
+            fn heap_th_quarantine_flush(th: *ThreadHeap, raw: *u8, cls: i64) {
+                let idx = th.q_head as i64
+                if th.q_cnt >= 64 {
+                    let old_raw = th.q_ring[idx]
+                    let old_cls = (th.q_cls[idx] as i64) & 127
+                    if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
+                        (old_raw as **u8)[0] = th.free_lists[old_cls]
+                        th.free_lists[old_cls] = old_raw
+                    }
+                } else {
+                    th.q_cnt = th.q_cnt + 1i32
+                }
+                th.q_ring[idx] = raw
+                th.q_cls[idx] = cls as u8
+                th.q_head = ((idx + 1) & 63) as i32
+            }
+        }
+
+        @inline(never)
+        @no_bounds_check
+        @allow(mem_all)
+        fn heap_bibop_grow_th(th: *ThreadHeap, cls: i64, block_sz: i64) -> *u8 {
+            let is_256 = (cls >= 28)
+            var slab_sz: i64 = 65536
+            var magic: u64 = 0x46534249424F5031u64
+            if is_256 {
+                slab_sz = 262144
+                magic = 0x46534249424F5032u64
+            }
+            var aligned = null as *u8
+            var new_sc = null as *u8
+            var sc_sz: i64 = 0
+            if !is_256 {
+                while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                    while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
+                }
+                if g_bibop_small_cnt < 2 {
+                    g_bibop_small_cnt += 1
+                    @atomic_store(&g_bibop_pool_lock, 0u32, release)
+                    aligned = os_mmap_aligned(65536, 65536, null as **u8)
+                    if aligned == null { return null as *u8 }
+                } else {
+                    aligned = g_bibop_pool_ptr
+                    if aligned == null || (aligned + 65536) > g_bibop_pool_end {
+                        let sc = os_mmap_aligned(1048576, 262144, null as **u8)
+                        if sc == null {
+                            @atomic_store(&g_bibop_pool_lock, 0u32, release)
+                            return null as *u8
+                        }
+                        aligned = sc
+                        g_bibop_pool_end = sc + 1048576
+                        new_sc = sc
+                        sc_sz = 1048576
+                    }
+                    g_bibop_pool_ptr = aligned + 65536
+                    @atomic_store(&g_bibop_pool_lock, 0u32, release)
+                }
+            } else {
+                when os != "windows" {
+                    while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                        while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
+                    }
+                    if g_bibop_pool_ptr != null && ((g_bibop_pool_end as u64) - (g_bibop_pool_ptr as u64)) >= 262144u64 {
+                        g_bibop_pool_end = g_bibop_pool_end - 262144
+                        aligned = g_bibop_pool_end
+                    }
+                    @atomic_store(&g_bibop_pool_lock, 0u32, release)
+                }
+                if aligned == null {
+                while @atomic_cas_val(&g_bibop256_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                    while @atomic_load(&g_bibop256_pool_lock, relaxed) != 0 { @pause() }
+                }
+                if g_bibop_med_cnt < 1 {
+                    g_bibop_med_cnt += 1
+                    @atomic_store(&g_bibop256_pool_lock, 0u32, release)
+                    aligned = os_mmap_aligned(262144, 262144, null as **u8)
+                    if aligned == null { return null as *u8 }
+                } else {
+                    aligned = g_bibop256_pool_ptr
+                    if aligned == null || (aligned + 262144) > g_bibop256_pool_end {
+                        let sc = os_mmap_aligned(2097152, 262144, null as **u8)
+                        if sc == null {
+                            @atomic_store(&g_bibop256_pool_lock, 0u32, release)
+                            return null as *u8
+                        }
+                        aligned = sc
+                        g_bibop256_pool_end = sc + 2097152
+                        new_sc = sc
+                        sc_sz = 2097152
+                    }
+                    g_bibop256_pool_ptr = aligned + 262144
+                    @atomic_store(&g_bibop256_pool_lock, 0u32, release)
+                }
+                }
+            }
+            when memory != "off" && memory != "fast" {
+                if new_sc != null { @rt_reg_slab(new_sc, new_sc + sc_sz) }
+            }
+            let mp_stride: i64 = __FICSH_RT_MP_STRIDE as i64
+            var bm_off: i64 = 0
+            var bm_stride: i64 = 0
+            when sanitize == "uninit" {
+                if block_sz > 32 { bm_stride = ((block_sz + 63) >> 6) * 8 }
+            }
+            let max_slots = (slab_sz - 128) / (block_sz + mp_stride + bm_stride)
+            var data_off: i64 = 0
+            if bm_stride > 0 {
+                bm_off = (128 + max_slots * mp_stride + 7) & (-8)
+                data_off = (bm_off + max_slots * bm_stride + 31) & (-32)
+            } else {
+                data_off = (128 + max_slots * mp_stride + 31) & (-32)
+            }
+            var slot_cnt = (slab_sz - data_off) / block_sz
+            if slot_cnt > max_slots { slot_cnt = max_slots }
+            var p2_sh: u64 = 0
+            if block_sz == 16 { p2_sh = 4u64 }
+            else if block_sz == 32 { p2_sh = 5u64 }
+            else if block_sz == 64 { p2_sh = 6u64 }
+            else if block_sz == 128 { p2_sh = 7u64 }
+            else if block_sz == 256 { p2_sh = 8u64 }
+            let bh = aligned as *u64
+            bh[0] = magic
+            bh[1] = block_sz as u64
+            bh[2] = data_off as u64
+            bh[3] = slot_cnt as u64
+            bh[4] = (bm_off as u64) | ((bm_stride as u64) << 32)
+            bh[5] = (1099511627776u64 + (block_sz as u64) - 1u64) / (block_sz as u64)
+            bh[6] = p2_sh
+            bh[7] = (cls as u64) << 32
+            bh[8] = (32768 | (th.idx as i64)) as u64
+            bh[9] = th as u64
+            bh[10] = 0u64
+            bh[11] = th.slab_head[cls] as u64
+            bh[14] = 0u64
+            if is_256 { bh[14] = 1u64 }
+            @rt_reg_slab(aligned, aligned + slab_sz)
+            if is_256 && ((__ficsh_rt_pm_get(aligned as u64) & 15u32) != 2u32) {
+                return null as *u8
+            }
+            th.slab_head[cls] = aligned
+            let base = aligned + data_off
+            th.slab_ptr[cls] = base + block_sz
+            th.slab_end[cls] = base + slot_cnt * block_sz
+            return base
+        }
+    }
 }
 
 const HEAP_LARGE_NUM_BINS = 14
@@ -428,17 +828,11 @@ fn heap_quarantine_flush(sh: i64, s: *HeapShard, raw: *u8, cls: i64) {
     let idx = q.head as i64
     if q.cnt >= 64 {
         let old_raw = q.ring[idx]
-        let old_tag = q.cls[idx] as i64
-        let old_cls = old_tag & 127
+        let old_cls = (q.cls[idx] as i64) & 127
         if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
             let link = old_raw as **u8
-            if (old_tag & 128) != 0 {
-                link[0] = g_legacy_free[old_cls]
-                g_legacy_free[old_cls] = old_raw
-            } else {
-                link[0] = s.free_lists[old_cls]
-                s.free_lists[old_cls] = old_raw
-            }
+            link[0] = s.free_lists[old_cls]
+            s.free_lists[old_cls] = old_raw
         }
     } else {
         q.cnt = q.cnt + 1i32
@@ -452,7 +846,7 @@ fn heap_quarantine_flush(sh: i64, s: *HeapShard, raw: *u8, cls: i64) {
 @no_bounds_check
 @allow(mem_all)
 fn heap_large_q_push(raw: *u8, map_sz: i64) {
-    // Quarantine freed large blocks with PROT_NONE before os_munmap (cap at 8MB per block to avoid hoarding)
+    // Quarantine freed large blocks with PROT_NONE before eviction recycling / os_munmap (cap at 8MB)
     let adr = raw as i64
     if map_sz > 8388608 {
         @rt_forget_range(adr, map_sz)
@@ -480,7 +874,23 @@ fn heap_large_q_push(raw: *u8, map_sz: i64) {
     }
     if old_a != 0 && old_s > 0 {
         @rt_forget_range(old_a, old_s)
-        os_munmap(old_a as *u8, old_s)
+        let old_p = old_a as *u8
+        if __ficsh_rt_use_redzone == 0 {
+            let b = heap_large_size_to_bin(old_s)
+            if b >= 0 && heap_large_bin_size(b) == old_s {
+                var rw_ok: bool = false
+                when os == "windows" {
+                    rw_ok = (os_mprotect_rw(old_p, old_s) != 0)
+                } else {
+                    rw_ok = (os_mprotect_rw(old_p, old_s) == 0)
+                }
+                if rw_ok {
+                    heap_ug_lcache_push(old_p, old_s)
+                    return
+                }
+            }
+        }
+        os_munmap(old_p, old_s)
     }
 }
 
@@ -658,10 +1068,13 @@ fn heap_shard_ptr_unlock(s: *HeapShard) {
     @atomic_store(&s.lock, 0u32, release)
 }
 
-// Unified size-class mapping:
-//   cls 0..14 : 32..256 (step 16)
-//   cls 15..20: 576, 1088, 2112, 4160, 8256, 16448  (pow2 + 64B so pow2 req + 16B hdr + 32B redzone never overflows!)
-//   cls 21    : 32768
+// Size-class mapping:
+//   --memory=off : 22 classes (32..32768) with inline 16B header
+//   Checked modes: 33 headerless SlabPageHdr classes (USER_HDR_OFF = 0):
+//     0..15  : 16..256 (step 16) in 64KB PM_SLAB64
+//     16..27 : 320, 384, 512, 640, 768, 1024, 1536, 2048, 3072, 4096, 8192, 16384 in 64KB PM_SLAB64
+//     28..32 : 20480, 24576, 32768, 40960, 49184 in 256KB PM_SLAB256
+when memory == "off" {
 @inline(always)
 fn heap_cls_to_size(cls: i64) -> i64 {
     if cls < 15 { return (cls + 2) << 4 }
@@ -687,154 +1100,130 @@ fn heap_size_to_cls(total: i64) -> i64 {
     }
     return -1
 }
-
-when memory != "off" {
-    var g_fast_bibop_warmup: i64 = 0
+} else {
+@inline(always)
+fn heap_cls_to_size(cls: i64) -> i64 {
+    if cls <= 15 { return (cls + 1) << 4 }
+    if cls <= 21 {
+        if cls <= 18 {
+            if cls == 16 { return 320 }
+            if cls == 17 { return 384 }
+            return 512
+        }
+        if cls == 19 { return 640 }
+        if cls == 20 { return 768 }
+        return 1024
+    }
+    if cls <= 27 {
+        if cls <= 24 {
+            if cls == 22 { return 1536 }
+            if cls == 23 { return 2048 }
+            return 3072
+        }
+        if cls == 25 { return 4128 }
+        if cls == 26 { return 8224 }
+        return 16416
+    }
+    if cls <= 30 {
+        if cls == 28 { return 20480 }
+        if cls == 29 { return 24576 }
+        return 32800
+    }
+    if cls == 31 { return 40960 }
+    return 49184
 }
 
-@inline(never)
-@no_bounds_check
-fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> *u8 {
-    if cls >= 0 {
-        let block_sz = heap_cls_to_size(cls)
-        let s = &g_heap_shards[sh]
-        var raw = null as *u8
-        var is_legacy_wu: bool = false
-        when memory == "fast" {
-            var use_bp: bool = (cls <= 19)
-            if !held && req > 0 && use_bp {
-                let wu = g_fast_bibop_warmup
-                if wu <= 64 { g_fast_bibop_warmup = wu + 1; use_bp = false; is_legacy_wu = true }
-            }
-            if use_bp {
-                let bs = &g_heap_bibop[sh]
-                raw = bs.slab_ptr[cls]
-                if raw == null || (raw + block_sz) > bs.slab_end[cls] {
-                    raw = heap_bibop_grow(sh, cls, block_sz)
-                    if raw == null {
-                        when threading == "multi" {
-                            if held { heap_shard_ptr_unlock(s) }
-                        }
-                        return null as *u8
-                    }
-                } else {
-                    bs.slab_ptr[cls] = raw + block_sz
+@inline(always)
+fn heap_size_to_cls(total: i64) -> i64 {
+    if total <= 256 { return (total >> 4) - 1 }
+    if total <= 49184 {
+        if total <= 2048 {
+            if total <= 640 {
+                if total <= 384 {
+                    if total <= 320 { return 16 }
+                    return 17
                 }
-            } else {
-                if is_legacy_wu && g_legacy_free[cls] != null {
-                    raw = g_legacy_free[cls]
-                    g_legacy_free[cls] = (raw as **u8)[0]
-                } else {
-                    raw = s.slab_ptr
-                    if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
-                        raw = raw + 16
-                    }
-                    if raw == null || (raw + block_sz) > s.slab_end {
-                        raw = heap_slab_grow(sh, block_sz)
-                        if raw == null {
-                            when threading == "multi" {
-                                if held { heap_shard_ptr_unlock(s) }
-                            }
-                            return null as *u8
-                        }
-                    } else {
-                        s.slab_ptr = raw + block_sz
-                    }
-                }
+                if total <= 512 { return 18 }
+                return 19
             }
-        } else when memory != "off" {
-            var use_bp: bool = (cls <= 20)
-            if !held && req > 0 {
-                let wu = g_fast_bibop_warmup
-                if wu <= 32 { g_fast_bibop_warmup = wu + 1; use_bp = false; is_legacy_wu = true }
+            if total <= 1024 {
+                if total <= 768 { return 20 }
+                return 21
             }
-            if use_bp {
-                let bs = &g_heap_bibop[sh]
-                raw = bs.slab_ptr[cls]
-                if raw == null || (raw + block_sz) > bs.slab_end[cls] {
-                    raw = heap_bibop_grow(sh, cls, block_sz)
-                    if raw == null {
-                        when threading == "multi" {
-                            if held { heap_shard_ptr_unlock(s) }
-                        }
-                        return null as *u8
-                    }
-                } else {
-                    bs.slab_ptr[cls] = raw + block_sz
-                }
-            } else {
-                if is_legacy_wu && g_legacy_free[cls] != null {
-                    raw = g_legacy_free[cls]
-                    g_legacy_free[cls] = (raw as **u8)[0]
-                } else {
-                    raw = s.slab_ptr
-                    if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
-                        raw = raw + 16
-                    }
-                    if raw == null || (raw + block_sz) > s.slab_end {
-                        raw = heap_slab_grow(sh, block_sz)
-                        if raw == null {
-                            when threading == "multi" {
-                                if held { heap_shard_ptr_unlock(s) }
-                            }
-                            return null as *u8
-                        }
-                    } else {
-                        s.slab_ptr = raw + block_sz
-                    }
-                }
-            }
-        } else {
-            raw = s.slab_ptr
-            if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
-                raw = raw + 16
-            }
-            if raw == null || (raw + block_sz) > s.slab_end {
-                raw = heap_slab_grow(sh, block_sz)
-                if raw == null {
-                    when threading == "multi" {
-                        if held { heap_shard_ptr_unlock(s) }
-                    }
-                    return null as *u8
-                }
-            } else {
-                s.slab_ptr = raw + block_sz
-            }
+            if total <= 1536 { return 22 }
+            return 23
         }
-        when threading == "multi" {
-            if held { heap_shard_ptr_unlock(s) }
-        }
-        let hdr = raw as *i64
-        hdr[0] = req
-        when memory != "off" {
-            if is_legacy_wu {
-                hdr[1] = (sh << 8) | cls | HEAP_TAG_LEGACY
-            } else {
-                hdr[1] = (sh << 8) | cls
+        if total <= 16416 {
+            if total <= 4128 {
+                if total <= 3072 { return 24 }
+                return 25
             }
-        } else {
-            hdr[1] = (sh << 8) | cls
+            if total <= 8224 { return 26 }
+            return 27
         }
-        let uptr = raw + 16
-        when memory != "off" && memory != "fast" {
-            if __ficsh_rt_use_redzone != 0 {
-                let rz = block_sz - 16 - req
-                if rz >= 32 {
-                    let rzp = (uptr + req) as *u64
-                    rzp[0] = 0xFEFEFEFEFEFEFEFEu64
-                    rzp[1] = 0xFEFEFEFEFEFEFEFEu64
-                    rzp[2] = 0xFEFEFEFEFEFEFEFEu64
-                    rzp[3] = 0xFEFEFEFEFEFEFEFEu64
-                } else if rz > 0 {
-                    var ri: i64 = 0
-                    while ri < rz { (uptr + req)[ri] = 0xFEu8; ri += 1 }
-                }
-            }
+        if total <= 32800 {
+            if total <= 20480 { return 28 }
+            if total <= 24576 { return 29 }
+            return 30
         }
-        return uptr
+        if total <= 40960 { return 31 }
+        return 32
     }
-    // Large allocation (> 32 KB, or > 16 KB in strict+): page-aligned os_mmap (with extent cache in off/fast)
-    // Offset user pointer by +32B (header at raw + 16) so large allocations are 32B AVX2-aligned.
+    return -1
+}
+}
+
+@inline(always)
+@no_bounds_check
+@allow(mem_all)
+fn heap_zero_bytes(p: *u8, n: i64) {
+    if n <= 0 { return }
+    if n == 16 {
+        (p as *u64)[0] = 0u64
+        (p as *u64)[1] = 0u64
+        return
+    }
+    if n == 24 {
+        (p as *u64)[0] = 0u64
+        (p as *u64)[1] = 0u64
+        (p as *u64)[2] = 0u64
+        return
+    }
+    if n == 32 {
+        let zv = u8x16.splat(0u8)
+        u8x16.store(p, zv)
+        u8x16.store(p + 16, zv)
+        return
+    }
+    var zi: i64 = 0
+    if n >= 16 {
+        let zv = u8x16.splat(0u8)
+        while zi + 64 <= n {
+            u8x16.store(p + zi, zv)
+            u8x16.store(p + zi + 16, zv)
+            u8x16.store(p + zi + 32, zv)
+            u8x16.store(p + zi + 48, zv)
+            zi += 64
+        }
+        while zi + 16 <= n {
+            u8x16.store(p + zi, zv)
+            zi += 16
+        }
+    }
+    while zi + 8 <= n {
+        ((p + zi) as *u64)[0] = 0u64
+        zi += 8
+    }
+    while zi < n {
+        p[zi] = 0u8
+        zi += 1
+    }
+}
+
+@inline(always)
+@no_bounds_check
+@allow(mem_all)
+fn heap_large_map_sz(req: i64) -> i64 {
     var total = (req + 47) & (-16)
     when memory != "off" && memory != "fast" {
         if __ficsh_rt_use_redzone != 0 { total = (req + 79) & (-16) }
@@ -854,6 +1243,82 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> 
             }
         }
     }
+    return map_sz
+}
+
+@inline(never)
+@no_bounds_check
+fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> *u8 {
+    if cls >= 0 {
+        let block_sz = heap_cls_to_size(cls)
+        let s = &g_heap_shards[sh]
+        var raw = null as *u8
+        when memory != "off" {
+            let bs = &g_heap_bibop[sh]
+            raw = bs.slab_ptr[cls]
+            if raw == null || (raw + block_sz) > bs.slab_end[cls] {
+                raw = heap_bibop_grow(sh, cls, block_sz)
+                if raw == null {
+                    when threading == "multi" {
+                        if held { heap_shard_ptr_unlock(s) }
+                    }
+                    if cls >= 28 {
+                        // Fallback to PM_LARGE if PM_SLAB256 PageMap saturated
+                        return heap_alloc_slow(req, -1, 0, false, need_zero)
+                    }
+                    return null as *u8
+                }
+            } else {
+                bs.slab_ptr[cls] = raw + block_sz
+            }
+            when threading == "multi" {
+                if held { heap_shard_ptr_unlock(s) }
+            }
+            // Fresh OS-zeroed slab bump (USER_HDR_OFF = 0): zeroing skipped even when need_zero == true!
+            when memory != "fast" {
+                if __ficsh_rt_use_redzone != 0 {
+                    let rz = block_sz - req
+                    if rz >= 32 {
+                        let rzp = (raw + req) as *u64
+                        rzp[0] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[2] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                    } else if rz > 0 {
+                        var ri: i64 = 0
+                        while ri < rz { (raw + req)[ri] = 0xFEu8; ri += 1 }
+                    }
+                }
+            }
+            return raw
+        } else {
+            raw = s.slab_ptr
+            if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
+                raw = raw + 16
+            }
+            if raw == null || (raw + block_sz) > s.slab_end {
+                raw = heap_slab_grow(sh, block_sz)
+                if raw == null {
+                    when threading == "multi" {
+                        if held { heap_shard_ptr_unlock(s) }
+                    }
+                    return null as *u8
+                }
+            } else {
+                s.slab_ptr = raw + block_sz
+            }
+            when threading == "multi" {
+                if held { heap_shard_ptr_unlock(s) }
+            }
+            let hdr = raw as *i64
+            hdr[0] = req
+            hdr[1] = (sh << 8) | cls
+            // Fresh OS-zeroed slab bump: user bytes raw+16..raw+16+req are already zero!
+            return raw + 16
+        }
+    }
+    // Large allocation (> 32 KB in off, > 48 KB in checked): page-aligned os_mmap with 32B prefix (ptr = raw + 32)
+    let map_sz = heap_large_map_sz(req)
     var was_cached: bool = false
     let raw = heap_mmap_raw(map_sz, &was_cached)
     if raw == null { return null as *u8 }
@@ -862,29 +1327,7 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> 
     hdr[1] = -map_sz
     let uptr = raw + 32
     if need_zero && was_cached && req > 0 {
-        var zi: i64 = 0
-        if req >= 16 {
-            let zv = u8x16.splat(0u8)
-            while zi + 64 <= req {
-                u8x16.store(uptr + zi, zv)
-                u8x16.store(uptr + zi + 16, zv)
-                u8x16.store(uptr + zi + 32, zv)
-                u8x16.store(uptr + zi + 48, zv)
-                zi += 64
-            }
-            while zi + 16 <= req {
-                u8x16.store(uptr + zi, zv)
-                zi += 16
-            }
-        }
-        while zi + 8 <= req {
-            ((uptr + zi) as *u64)[0] = 0u64
-            zi += 8
-        }
-        while zi < req {
-            uptr[zi] = 0u8
-            zi += 1
-        }
+        heap_zero_bytes(uptr, req)
     }
     when memory != "off" && memory != "fast" {
         if __ficsh_rt_use_redzone != 0 {
@@ -899,50 +1342,96 @@ fn heap_alloc_slow(req: i64, cls: i64, sh: i64, held: bool, need_zero: bool) -> 
 }
 
 @no_bounds_check
-fn heap_alloc(size: i64) -> @alloc("heap", size) *u8 {
-    if size < 0 || size > HEAP_MAX_ALLOC {
-        when memory != "off" { @rt_trap(8) }
-        return null as *u8
-    }
-    let req = size
-    var alloc_req = req
-    when memory != "off" && memory != "fast" {
-        // Reserve 32-byte trailing redzone only when opaque FFI or --shared is present
-        if __ficsh_rt_use_redzone != 0 { alloc_req = alloc_req + 32 }
-    }
-    if alloc_req < 16 { alloc_req = 16 }
-    let total = (alloc_req + 31) & (-16)
-    var cls = heap_size_to_cls(total)
-    when memory != "off" && memory != "fast" {
-        // Route cls 21 (32768B) to large os_mmap so BiBOP stays <= 16448B (zero 44% slab waste)
-        if cls >= 21 { cls = -1 }
-    }
-    if cls < 0 {
-        return heap_alloc_slow(req, -1, 0, false, false)
-    }
+@inline(never)
+fn heap_alloc_mt(req: i64, cls: i64) -> *u8 {
     when threading == "multi" {
-        if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
-            let s = &g_heap_shards[0]
-            let head = s.free_lists[cls]
-            if head != null {
-                s.free_lists[cls] = (head as **u8)[0]
-                let hdr = head as *i64
-                hdr[0] = req
-                hdr[1] = cls
-                let uptr = head + 16
-                when memory != "off" && memory != "fast" {
-                    if __ficsh_rt_use_redzone != 0 {
-                        let rzp = (uptr + req) as *u64
-                        rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
-                        rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
-                    }
-                }
-                return uptr
+        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+            var raw_th = heap_tls_get_raw()
+            when output != "shared" {
+                if raw_th == null { raw_th = heap_tls_attach() as *u8 }
             }
-            return heap_alloc_slow(req, cls, 0, false, false)
+            if raw_th != null {
+                let th = raw_th as *ThreadHeap
+                when memory == "off" {
+                    let tag = 32768 | ((th.idx as i64) << 8) | cls
+                    var raw = th.free_lists[cls]
+                    if raw != null {
+                        th.free_lists[cls] = (raw as **u8)[0]
+                        let hdr = raw as *i64
+                        hdr[0] = req; hdr[1] = tag
+                        return raw + 16
+                    }
+                    if @atomic_load(&th.remote_free[cls], relaxed) != 0 {
+                        let ch = @atomic_xchg(&th.remote_free[cls], 0u64, acquire) as *u8
+                        if ch != null {
+                            th.free_lists[cls] = (ch as **u8)[0]
+                            let hdr = ch as *i64
+                            hdr[0] = req; hdr[1] = tag
+                            return ch + 16
+                        }
+                    }
+                    let block_sz = heap_cls_to_size(cls)
+                    raw = th.slab_ptr
+                    if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
+                        raw = raw + 16
+                    }
+                    if raw == null || (raw + block_sz) > th.slab_end {
+                        let mem = os_mmap(1048576)
+                        if mem == null { return null as *u8 }
+                        raw = mem
+                        if block_sz >= 64 { raw = mem + 16 }
+                        th.slab_end = mem + 1048576
+                    }
+                    th.slab_ptr = raw + block_sz
+                    let hdr = raw as *i64
+                    hdr[0] = req; hdr[1] = tag
+                    return raw + 16
+                } else {
+                    var raw = th.free_lists[cls]
+                    if raw != null {
+                        th.free_lists[cls] = (raw as **u8)[0]
+                    } else {
+                        let bsz = heap_cls_to_size(cls)
+                        let cur = th.slab_ptr[cls]
+                        if cur != null && (cur + bsz) <= th.slab_end[cls] {
+                            raw = cur
+                            th.slab_ptr[cls] = cur + bsz
+                        } else {
+                            // Owner-only drain of remote_free chains across owned slabs for cls
+                            var sl = th.slab_head[cls]
+                            while sl != null {
+                                let bh = sl as *u64
+                                if @atomic_load(&bh[10], relaxed) != 0 {
+                                    let ch = @atomic_xchg(&bh[10], 0u64, acquire) as *u8
+                                    if ch != null {
+                                        raw = ch
+                                        th.free_lists[cls] = (ch as **u8)[0]
+                                        break
+                                    }
+                                }
+                                sl = bh[11] as *u8
+                            }
+                            if raw == null {
+                                raw = heap_bibop_grow_th(th, cls, bsz)
+                                if raw == null {
+                                    if cls >= 28 { return heap_alloc_slow(req, -1, 0, false, false) }
+                                    return null as *u8
+                                }
+                            }
+                        }
+                    }
+                    when memory != "fast" {
+                        if __ficsh_rt_use_redzone != 0 {
+                            let rzp = (raw + req) as *u64
+                            rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                            rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                        }
+                    }
+                    return raw
+                }
+            }
         }
-        var sp_probe: i64 = 0
-        let sp = (&sp_probe) as u64
+        let sp = @stack_ptr()
         let h = ((sp >> 14) ^ (sp >> 20)) * 2654435761u64
         let sh = ((h >> 26) as i64) & 63
         let s = &g_heap_shards[sh]
@@ -951,121 +1440,346 @@ fn heap_alloc(size: i64) -> @alloc("heap", size) *u8 {
         if head != null {
             s.free_lists[cls] = (head as **u8)[0]
             heap_shard_ptr_unlock(s)
-            let hdr = head as *i64
-            hdr[0] = req
-            hdr[1] = (sh << 8) | cls
-            let uptr = head + 16
-            when memory != "off" && memory != "fast" {
-                if __ficsh_rt_use_redzone != 0 {
-                    let rzp = (uptr + req) as *u64
-                    rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
-                    rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+            when memory == "off" {
+                let hdr = head as *i64
+                hdr[0] = req
+                hdr[1] = (sh << 8) | cls
+                return head + 16
+            } else {
+                when memory != "fast" {
+                    if __ficsh_rt_use_redzone != 0 {
+                        let rzp = (head + req) as *u64
+                        rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                    }
                 }
+                return head
             }
-            return uptr
         }
         return heap_alloc_slow(req, cls, sh, true, false)
     } else {
-        let s = &g_heap_shards[0]
-        let head = s.free_lists[cls]
-        if head != null {
-            s.free_lists[cls] = (head as **u8)[0]
-            let hdr = head as *i64
-            hdr[0] = req
-            hdr[1] = cls
-            let uptr = head + 16
-            when memory != "off" && memory != "fast" {
-                if __ficsh_rt_use_redzone != 0 {
-                    let rzp = (uptr + req) as *u64
-                    rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
-                    rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
-                }
-            }
-            return uptr
-        }
         return heap_alloc_slow(req, cls, 0, false, false)
     }
 }
 
 @no_bounds_check
+@inline(never)
+@allow(mem_uninit)
+fn heap_alloc_zeroed_mt(req: i64, cls: i64) -> *u8 {
+    when threading == "multi" {
+        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+            var raw_th = heap_tls_get_raw()
+            when output != "shared" {
+                if raw_th == null { raw_th = heap_tls_attach() as *u8 }
+            }
+            if raw_th != null {
+                let th = raw_th as *ThreadHeap
+                when memory == "off" {
+                    let tag = 32768 | ((th.idx as i64) << 8) | cls
+                    var raw = th.free_lists[cls]
+                    if raw != null {
+                        th.free_lists[cls] = (raw as **u8)[0]
+                        let hdr = raw as *i64
+                        hdr[0] = req; hdr[1] = tag
+                        let p = raw + 16
+                        heap_zero_bytes(p, req)
+                        return p
+                    }
+                    if @atomic_load(&th.remote_free[cls], relaxed) != 0 {
+                        let ch = @atomic_xchg(&th.remote_free[cls], 0u64, acquire) as *u8
+                        if ch != null {
+                            th.free_lists[cls] = (ch as **u8)[0]
+                            let hdr = ch as *i64
+                            hdr[0] = req; hdr[1] = tag
+                            let p = ch + 16
+                            heap_zero_bytes(p, req)
+                            return p
+                        }
+                    }
+                    let block_sz = heap_cls_to_size(cls)
+                    raw = th.slab_ptr
+                    if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
+                        raw = raw + 16
+                    }
+                    if raw == null || (raw + block_sz) > th.slab_end {
+                        let mem = os_mmap(1048576)
+                        if mem == null { return null as *u8 }
+                        raw = mem
+                        if block_sz >= 64 { raw = mem + 16 }
+                        th.slab_end = mem + 1048576
+                    }
+                    th.slab_ptr = raw + block_sz
+                    let hdr = raw as *i64
+                    hdr[0] = req; hdr[1] = tag
+                    return raw + 16
+                } else {
+                    var raw = th.free_lists[cls]
+                    var is_fresh: bool = false
+                    if raw != null {
+                        th.free_lists[cls] = (raw as **u8)[0]
+                    } else {
+                        let bsz = heap_cls_to_size(cls)
+                        let cur = th.slab_ptr[cls]
+                        if cur != null && (cur + bsz) <= th.slab_end[cls] {
+                            raw = cur
+                            th.slab_ptr[cls] = cur + bsz
+                            is_fresh = true
+                        } else {
+                            var sl = th.slab_head[cls]
+                            while sl != null {
+                                let bh = sl as *u64
+                                if @atomic_load(&bh[10], relaxed) != 0 {
+                                    let ch = @atomic_xchg(&bh[10], 0u64, acquire) as *u8
+                                    if ch != null {
+                                        raw = ch
+                                        th.free_lists[cls] = (ch as **u8)[0]
+                                        break
+                                    }
+                                }
+                                sl = bh[11] as *u8
+                            }
+                            if raw == null {
+                                raw = heap_bibop_grow_th(th, cls, bsz)
+                                if raw == null {
+                                    if cls >= 28 { return heap_alloc_slow(req, -1, 0, false, true) }
+                                    return null as *u8
+                                }
+                                is_fresh = true
+                            }
+                        }
+                    }
+                    if !is_fresh && req > 0 { heap_zero_bytes(raw, req) }
+                    when memory != "fast" {
+                        if __ficsh_rt_use_redzone != 0 {
+                            let rzp = (raw + req) as *u64
+                            rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                            rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                        }
+                    }
+                    return raw
+                }
+            }
+        }
+        let sp = @stack_ptr()
+        let h = ((sp >> 14) ^ (sp >> 20)) * 2654435761u64
+        let sh = ((h >> 26) as i64) & 63
+        let s = &g_heap_shards[sh]
+        heap_shard_ptr_lock(s)
+        let head = s.free_lists[cls]
+        if head != null {
+            s.free_lists[cls] = (head as **u8)[0]
+            heap_shard_ptr_unlock(s)
+            when memory == "off" {
+                let hdr = head as *i64
+                hdr[0] = req
+                hdr[1] = (sh << 8) | cls
+                let p = head + 16
+                heap_zero_bytes(p, req)
+                return p
+            } else {
+                heap_zero_bytes(head, req)
+                when memory != "fast" {
+                    if __ficsh_rt_use_redzone != 0 {
+                        let rzp = (head + req) as *u64
+                        rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                    }
+                }
+                return head
+            }
+        }
+        return heap_alloc_slow(req, cls, sh, true, true)
+    } else {
+        return heap_alloc_slow(req, cls, 0, false, true)
+    }
+}
+
+@no_bounds_check
+fn heap_alloc(size: i64) -> @alloc("heap", size) *u8 {
+    if size < 0 || size > HEAP_MAX_ALLOC {
+        when memory != "off" { @rt_trap(8) }
+        return null as *u8
+    }
+    let req = size
+    var cls: i64 = -1
+    when memory == "off" {
+        var alloc_req = req
+        if alloc_req < 16 { alloc_req = 16 }
+        cls = heap_size_to_cls((alloc_req + 31) & (-16))
+    } else {
+        if req <= 49152 {
+            var alloc_req = req
+            when memory != "fast" {
+                if __ficsh_rt_use_redzone != 0 {
+                    alloc_req = alloc_req + 32
+                } else {
+                    when sanitize == "provenance" { alloc_req = alloc_req + 1 }
+                }
+            }
+            if alloc_req < 16 { alloc_req = 16 }
+            cls = heap_size_to_cls((alloc_req + 15) & (-16))
+        }
+    }
+    if cls < 0 {
+        return heap_alloc_slow(req, -1, 0, false, false)
+    }
+    when threading == "multi" {
+        if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+            return heap_alloc_mt(req, cls)
+        }
+    }
+    let s = &g_heap_shards[0]
+    let head = s.free_lists[cls]
+    if head != null {
+        s.free_lists[cls] = (head as **u8)[0]
+        when memory == "off" {
+            let hdr = head as *i64
+            hdr[0] = req
+            hdr[1] = cls
+            return head + 16
+        } else {
+            when memory != "fast" {
+                if __ficsh_rt_use_redzone != 0 {
+                    let rzp = (head + req) as *u64
+                    rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                    rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
+                }
+            }
+            return head
+        }
+    }
+    return heap_alloc_slow(req, cls, 0, false, false)
+}
+
+@no_bounds_check
 fn heap_free(@free("heap") ptr: *u8) {
     if ptr == null { return }
-    let raw = ptr - 16
-    let tag = (raw as *i64)[1]
-    if tag >= 0 {
-        let cls = tag & 255
-        if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
-            when threading == "multi" {
-                if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+    when memory == "off" {
+        let raw = ptr - 16
+        let tag = (raw as *i64)[1]
+        if tag >= 0 {
+            let cls = tag & 255
+            if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
+                when threading == "multi" {
+                    if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+                        let s = &g_heap_shards[0]
+                        (raw as **u8)[0] = s.free_lists[cls]
+                        s.free_lists[cls] = raw
+                        return
+                    }
+                    if (tag & 32768) != 0 {
+                        let oidx = (tag >> 8) & 63
+                        var my_th = null as *ThreadHeap
+                        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+                            my_th = heap_tls_get_raw() as *ThreadHeap
+                        }
+                        if my_th != null && (my_th.idx as i64) == oidx {
+                            (raw as **u8)[0] = my_th.free_lists[cls]
+                            my_th.free_lists[cls] = raw
+                            return
+                        }
+                        let o_th = @atomic_load(&g_th_pool[oidx], acquire)
+                        if o_th != null {
+                            loop {
+                                let old_h = @atomic_load(&o_th.remote_free[cls], relaxed)
+                                (raw as **u8)[0] = old_h as *u8
+                                if @atomic_cas_val(&o_th.remote_free[cls], old_h, raw as u64, release, relaxed) == old_h { break }
+                            }
+                            return
+                        }
+                    }
+                    let sh = (tag >> 8) & 63
+                    let s = &g_heap_shards[sh]
+                    heap_shard_ptr_lock(s)
+                    (raw as **u8)[0] = s.free_lists[cls]
+                    s.free_lists[cls] = raw
+                    heap_shard_ptr_unlock(s)
+                } else {
+                    let s = &g_heap_shards[0]
+                    (raw as **u8)[0] = s.free_lists[cls]
+                    s.free_lists[cls] = raw
+                }
+                return
+            }
+        }
+        if tag < 0 {
+            heap_free_large(raw - 16, -tag)
+        }
+    } else {
+        // Checked modes: ALWAYS dispatch on find_slab / PageMap FIRST (never read ptr - 16 unless PM_LARGE!)
+        let p = ptr as u64
+        var slab: u64 = 0
+        when memory == "fast" {
+            slab = __ficsh_rt_find_slab_fast(p)
+        } else {
+            slab = __ficsh_rt_find_slab(p)
+        }
+        if slab != 0 {
+            let bh = slab as *u64
+            let cls = (bh[7] >> 32) as i64
+            if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
+                when threading == "multi" {
+                    if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+                        let s = &g_heap_shards[0]
+                        when sanitize == "quarantine" {
+                            heap_quarantine_flush(0, s, ptr, cls)
+                        } else {
+                            (ptr as **u8)[0] = s.free_lists[cls]
+                            s.free_lists[cls] = ptr
+                        }
+                        return
+                    }
+                    let owner = bh[9]
+                    if owner != 0 {
+                        var my_th: u64 = 0
+                        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+                            my_th = heap_tls_get_raw() as u64
+                        }
+                        if my_th == owner {
+                            let th = owner as *ThreadHeap
+                            when sanitize == "quarantine" {
+                                heap_th_quarantine_flush(th, ptr, cls)
+                            } else {
+                                (ptr as **u8)[0] = th.free_lists[cls]
+                                th.free_lists[cls] = ptr
+                            }
+                            return
+                        }
+                        // Mimalloc owner-only slab reclamation: remote threads ONLY push onto bh[10] (MPSC Treiber)
+                        loop {
+                            let old_h = @atomic_load(&bh[10], relaxed)
+                            (ptr as **u8)[0] = old_h as *u8
+                            if @atomic_cas_val(&bh[10], old_h, ptr as u64, release, relaxed) == old_h { break }
+                        }
+                        return
+                    }
+                    let sh = (bh[8] as i64) & 63
+                    let s = &g_heap_shards[sh]
+                    heap_shard_ptr_lock(s)
+                    when sanitize == "quarantine" {
+                        heap_quarantine_flush(sh, s, ptr, cls)
+                    } else {
+                        (ptr as **u8)[0] = s.free_lists[cls]
+                        s.free_lists[cls] = ptr
+                    }
+                    heap_shard_ptr_unlock(s)
+                } else {
                     let s = &g_heap_shards[0]
                     when sanitize == "quarantine" {
-                        var qcls = cls
-                        if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
-                        heap_quarantine_flush(0, s, raw, qcls)
-                    } else when memory != "off" {
-                        let link = raw as **u8
-                        if (tag & HEAP_TAG_LEGACY) != 0 {
-                            link[0] = g_legacy_free[cls]
-                            g_legacy_free[cls] = raw
-                        } else {
-                            link[0] = s.free_lists[cls]
-                            s.free_lists[cls] = raw
-                        }
+                        heap_quarantine_flush(0, s, ptr, cls)
                     } else {
-                        let link = raw as **u8
-                        link[0] = s.free_lists[cls]
-                        s.free_lists[cls] = raw
+                        (ptr as **u8)[0] = s.free_lists[cls]
+                        s.free_lists[cls] = ptr
                     }
-                    return
-                }
-                let sh = (tag >> 8) & 63
-                let s = &g_heap_shards[sh]
-                heap_shard_ptr_lock(s)
-                when sanitize == "quarantine" {
-                    var qcls = cls
-                    if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
-                    heap_quarantine_flush(sh, s, raw, qcls)
-                } else when memory != "off" {
-                    let link = raw as **u8
-                    if (tag & HEAP_TAG_LEGACY) != 0 {
-                        link[0] = g_legacy_free[cls]
-                        g_legacy_free[cls] = raw
-                    } else {
-                        link[0] = s.free_lists[cls]
-                        s.free_lists[cls] = raw
-                    }
-                } else {
-                    let link = raw as **u8
-                    link[0] = s.free_lists[cls]
-                    s.free_lists[cls] = raw
-                }
-                heap_shard_ptr_unlock(s)
-            } else {
-                let s = &g_heap_shards[0]
-                when sanitize == "quarantine" {
-                    var qcls = cls
-                    if (tag & HEAP_TAG_LEGACY) != 0 { qcls = cls | 128 }
-                    heap_quarantine_flush(0, s, raw, qcls)
-                } else when memory != "off" {
-                    let link = raw as **u8
-                    if (tag & HEAP_TAG_LEGACY) != 0 {
-                        link[0] = g_legacy_free[cls]
-                        g_legacy_free[cls] = raw
-                    } else {
-                        link[0] = s.free_lists[cls]
-                        s.free_lists[cls] = raw
-                    }
-                } else {
-                    let link = raw as **u8
-                    link[0] = s.free_lists[cls]
-                    s.free_lists[cls] = raw
                 }
             }
             return
         }
-    }
-    if tag < 0 {
-        heap_free_large(raw - 16, -tag)
+        let raw = ptr - 16
+        let tag = (raw as *i64)[1]
+        if tag < 0 {
+            heap_free_large(raw - 16, -tag)
+        }
     }
 }
 
@@ -1076,12 +1790,12 @@ fn heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8 
     }
     if ptr == null { return heap_alloc(new_size) }
     let req = new_size
-    let raw = ptr - 16
-    let hdr = raw as *i64
-    let old_req = hdr[0]
-    let tag = hdr[1]
-    // In strict/provenance/tsan/full, ALWAYS move on realloc so aliases to old ptr deterministically trap UAF
-    when memory == "off" || memory == "fast" {
+    var old_req: i64 = 0
+    when memory == "off" {
+        let raw = ptr - 16
+        let hdr = raw as *i64
+        old_req = hdr[0]
+        let tag = hdr[1]
         if tag >= 0 {
             let cls = tag & 255
             if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
@@ -1097,8 +1811,74 @@ fn heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8 
                 hdr[0] = req
                 return ptr
             }
+            when os == "linux" || os == "android" {
+                if req > 32768 && map_sz > 0 {
+                    let new_map_sz = heap_large_map_sz(req)
+                    if new_map_sz != map_sz && (heap_large_size_to_bin(map_sz) < 0 || heap_large_size_to_bin(new_map_sz) < 0) {
+                        let nr = os_mremap(raw - 16, map_sz, new_map_sz)
+                        if nr != null {
+                            let nhdr = (nr + 16) as *i64
+                            nhdr[0] = req
+                            nhdr[1] = -new_map_sz
+                            return nr + 32
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Checked modes: dispatch on find_slab / PageMap FIRST (never read ptr - 16 unless PM_LARGE!)
+        let p = ptr as u64
+        var slab: u64 = 0
+        when memory == "fast" {
+            slab = __ficsh_rt_find_slab_fast(p)
+        } else {
+            slab = __ficsh_rt_find_slab(p)
+        }
+        if slab != 0 {
+            let bh = slab as *u64
+            let bsz = bh[1]; let doff = bh[2]; let recip = bh[5]
+            let idx = ((p - (slab + doff)) * recip) >> 40
+            let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
+            old_req = (mp[0] & 65535u64) as i64
+            when memory == "fast" {
+                if req > 0 && req <= (bsz as i64) {
+                    return ptr
+                }
+            }
+        } else {
+            let raw = ptr - 16
+            let hdr = raw as *i64
+            old_req = hdr[0]
+            let tag = hdr[1]
+            when memory == "fast" {
+                if tag < 0 {
+                    let map_sz = -tag
+                    if req > 0 && req <= map_sz - 32 && (req >= (map_sz >> 2) || map_sz <= 65536) {
+                        hdr[0] = req
+                        return ptr
+                    }
+                    when os == "linux" || os == "android" {
+                        if req > 49152 && map_sz > 0 {
+                            let new_map_sz = heap_large_map_sz(req)
+                            if new_map_sz != map_sz && (heap_large_size_to_bin(map_sz) < 0 || heap_large_size_to_bin(new_map_sz) < 0) {
+                                let nr = os_mremap(raw - 16, map_sz, new_map_sz)
+                                if nr != null {
+                                    let nhdr = (nr + 16) as *i64
+                                    nhdr[0] = req
+                                    nhdr[1] = -new_map_sz
+                                    let np = nr + 32
+                                    __ficsh_rt_on_mremap(ptr, np, req, (raw - 16) as i64, map_sz, new_map_sz, 0)
+                                    return np
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+    // In strict/provenance/tsan/full, heap_realloc ALWAYS moves so aliases to old ptr deterministically trap UAF
     let np = heap_alloc(req)
     if np == null { return null as *u8 }
     var copy_n = old_req
@@ -1153,98 +1933,63 @@ fn heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8 {
         when memory != "off" { @rt_trap(8) }
         return null as *u8
     }
-    var alloc_req = size
-    when memory != "off" && memory != "fast" {
-        if __ficsh_rt_use_redzone != 0 { alloc_req = alloc_req + 32 }
-    }
-    if alloc_req < 16 { alloc_req = 16 }
-    var cls = heap_size_to_cls((alloc_req + 31) & (-16))
-    when memory != "off" && memory != "fast" {
-        if cls >= 21 { cls = -1 }
+    var cls: i64 = -1
+    when memory == "off" {
+        var alloc_req = size
+        if alloc_req < 16 { alloc_req = 16 }
+        cls = heap_size_to_cls((alloc_req + 31) & (-16))
+    } else {
+        if size <= 49152 {
+            var alloc_req = size
+            when memory != "fast" {
+                if __ficsh_rt_use_redzone != 0 {
+                    alloc_req = alloc_req + 32
+                } else {
+                    when sanitize == "provenance" { alloc_req = alloc_req + 1 }
+                }
+            }
+            if alloc_req < 16 { alloc_req = 16 }
+            cls = heap_size_to_cls((alloc_req + 15) & (-16))
+        }
     }
     if cls < 0 {
         return heap_alloc_slow(size, -1, 0, false, true)
     }
-    var use_st_fast: bool = true
-    when memory != "off" && memory != "fast" {
-        if __ficsh_rt_use_redzone != 0 { use_st_fast = false }
-    }
-    if use_st_fast {
-        var is_st: bool = true
-        when threading == "multi" {
-            is_st = (@atomic_load(&g_mem_mt_enabled, relaxed) == 0)
+    when threading == "multi" {
+        if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+            return heap_alloc_zeroed_mt(size, cls)
         }
-        if is_st {
-            let s = &g_heap_shards[0]
-            let head = s.free_lists[cls]
-            if head != null {
-                s.free_lists[cls] = (head as **u8)[0]
-                let hdr = head as *i64
-                hdr[0] = size
-                hdr[1] = cls
-                let p = head + 16
-                if size > 0 {
-                    var i: i64 = 0
-                    if size >= 16 {
-                        let zv = u8x16.splat(0u8)
-                        while i + 64 <= size {
-                            u8x16.store(p + i, zv)
-                            u8x16.store(p + i + 16, zv)
-                            u8x16.store(p + i + 32, zv)
-                            u8x16.store(p + i + 48, zv)
-                            i += 64
-                        }
-                        while i + 16 <= size {
-                            u8x16.store(p + i, zv)
-                            i += 16
-                        }
-                    }
-                    while i + 8 <= size {
-                        ((p + i) as *u64)[0] = 0u64
-                        i += 8
-                    }
-                    while i < size {
-                        p[i] = 0u8
-                        i += 1
-                    }
+    }
+    let s = &g_heap_shards[0]
+    let head = s.free_lists[cls]
+    if head != null {
+        s.free_lists[cls] = (head as **u8)[0]
+        when memory == "off" {
+            let hdr = head as *i64
+            hdr[0] = size
+            hdr[1] = cls
+            let p = head + 16
+            heap_zero_bytes(p, size)
+            return p
+        } else {
+            heap_zero_bytes(head, size)
+            when memory != "fast" {
+                if __ficsh_rt_use_redzone != 0 {
+                    let rzp = (head + size) as *u64
+                    rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                    rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
                 }
-                return p
             }
+            return head
         }
     }
-    let p = heap_alloc(size)
-    if p == null || size <= 0 { return p }
-    // Small block (cls >= 0 guaranteed above): zero user bytes
-    var i: i64 = 0
-    if size >= 16 {
-        let zv = u8x16.splat(0u8)
-        while i + 64 <= size {
-            u8x16.store(p + i, zv)
-            u8x16.store(p + i + 16, zv)
-            u8x16.store(p + i + 32, zv)
-            u8x16.store(p + i + 48, zv)
-            i += 64
-        }
-        while i + 16 <= size {
-            u8x16.store(p + i, zv)
-            i += 16
-        }
-    }
-    while i + 8 <= size {
-        ((p + i) as *u64)[0] = 0u64
-        i += 8
-    }
-    while i < size {
-        p[i] = 0u8
-        i += 1
-    }
-    return p
+    return heap_alloc_slow(size, cls, 0, false, true)
 }
 
-// --- Fused Tracked Alloc / Free Fast Paths (W2.5B: fast / strict / provenance) ---
-// Combines heap_alloc/heap_alloc_zeroed/heap_free with BiBOP metadata registration/teardown
+// --- Fused Tracked Alloc / Free Fast Paths (W2.5B / W4.3: all checked modes fast..full) ---
+// Combines heap_alloc/heap_alloc_zeroed/heap_free with SlabPageHdr metadata registration/teardown
 // in a single call (zero redundant bitmap lookups, zero separate on_alloc/on_free/quarantine calls).
-when memory == "fast" || memory == "verified" || memory == "strict" || memory == "provenance" {
+when memory != "off" {
 @inline(never)
 @no_bounds_check
 @allow(mem_all)
@@ -1257,17 +2002,18 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
     when threading == "multi" {
         use_st = (@atomic_load(&g_mem_mt_enabled, relaxed) == 0)
     }
-    if use_st {
+    if use_st && size <= 49152 {
         let req = size
         var alloc_req = req
         when memory != "fast" {
-            if __ficsh_rt_use_redzone != 0 { alloc_req = alloc_req + 32 }
+            if __ficsh_rt_use_redzone != 0 {
+                alloc_req = alloc_req + 32
+            } else {
+                when sanitize == "provenance" { alloc_req = alloc_req + 1 }
+            }
         }
         if alloc_req < 16 { alloc_req = 16 }
-        var cls = heap_size_to_cls((alloc_req + 31) & (-16))
-        when memory != "fast" {
-            if cls >= 21 { cls = -1 }
-        }
+        let cls = heap_size_to_cls((alloc_req + 15) & (-16))
         if cls >= 0 {
             let s = &g_heap_shards[0]
             var raw = s.free_lists[cls]
@@ -1285,38 +2031,33 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                 }
             }
             if raw != null {
-                let hdr = raw as *i64
-                hdr[0] = req
-                hdr[1] = cls
-                let uptr = raw + 16
-                let p = uptr as u64
-                let slab = p & (~65535u64)
+                let p = raw as u64
+                var slab = p & (~65535u64)
+                if cls >= 28 { slab = p & (~262143u64) }
                 let d32 = dom as u32
+                let bh = slab as *u64
+                let doff = bh[2]
+                let recip = bh[5]
+                let idx = ((p - (slab + doff)) * recip) >> 40
+                let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
                 when memory == "fast" {
-                    if cls <= 19 {
-                        let bh = slab as *u64
-                        let doff = bh[2]
-                        let recip = bh[5]
-                        let idx = ((p - (slab + doff)) * recip) >> 32
-                        let mp = (slab + 64u64 + idx * 16u64) as *u64
-                        let old_st = mp[0] & 3u64
-                        mp[1] = ((req as u64) & 4294967295u64) | ((d32 as u64) << 32)
-                        mp[0] = 1u64 | (((raw_line as u64) & 4294967295u64) << 32)
-                        if old_st != 1 { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
-                    } else {
+                    var didx: i64 = 0
+                    if d32 == __FICSH_RT_HEAP_D32 { didx = 1 }
+                    else if d32 != 0 { didx = __ficsh_rt_dom_intern(d32) }
+                    if didx < 0 {
+                        mp[0] = ((req as u64) & 65535u64) | (1u64 << 26)
                         __ficsh_rt_on_alloc_ht(p, req, raw_line, d32)
+                    } else {
+                        let old_st = (mp[0] >> 16) & 3u64
+                        mp[0] = ((req as u64) & 65535u64) | (1u64 << 16) | (((didx as u64) & 255u64) << 18) | (((raw_line as u64) & 4294967295u64) << 32)
+                        if old_st != 1 { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                     }
                 } else {
                     if __ficsh_rt_use_redzone != 0 {
-                        let rzp = (uptr + req) as *u64
+                        let rzp = (raw + req) as *u64
                         rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
                         rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
                     }
-                    let bh = slab as *u64
-                    let doff = bh[2]
-                    let recip = bh[5]
-                    let idx = ((p - (slab + doff)) * recip) >> 32
-                    let mp = (slab + 64u64 + idx * 16u64) as *u64
                     var pre_init = (raw_line & 1073741824) != 0
                     when sanitize != "uninit" { pre_init = true }
                     let line = raw_line & 1073741823
@@ -1347,14 +2088,17 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                             var fm: u64 = 4294967295
                             if su < 32 { fm = (1u64 << su) - 1u64 }
                             nw0 = nw0 | (fm << 32)
+                        } else if su > 32 {
+                            nw0 = nw0 | (su << 32)
                         }
                     }
                     mp[1] = ((line as u64) & 4294967295u64) | ((d32 as u64) << 32)
+                    when sanitize == "tsan" { mp[2] = 0u64 }
                     mp[0] = nw0
                     if su > 0 && pre_init { __ficsh_rt_mru_put(p, p, su) }
                     if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                 }
-                return uptr
+                return raw
             }
         }
     }
@@ -1375,17 +2119,18 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
     when threading == "multi" {
         use_st = (@atomic_load(&g_mem_mt_enabled, relaxed) == 0)
     }
-    when memory != "fast" {
-        if __ficsh_rt_use_redzone != 0 { use_st = false }
-    }
-    if use_st {
+    if use_st && size <= 49152 {
         let req = size
         var alloc_req = req
-        if alloc_req < 16 { alloc_req = 16 }
-        var cls = heap_size_to_cls((alloc_req + 31) & (-16))
         when memory != "fast" {
-            if cls >= 21 { cls = -1 }
+            if __ficsh_rt_use_redzone != 0 {
+                alloc_req = alloc_req + 32
+            } else {
+                when sanitize == "provenance" { alloc_req = alloc_req + 1 }
+            }
         }
+        if alloc_req < 16 { alloc_req = 16 }
+        let cls = heap_size_to_cls((alloc_req + 15) & (-16))
         if cls >= 0 {
             let s = &g_heap_shards[0]
             var raw = s.free_lists[cls]
@@ -1403,62 +2148,38 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                 }
             }
             if raw != null {
-                let hdr = raw as *i64
-                hdr[0] = req
-                hdr[1] = cls
-                let uptr = raw + 16
                 if !is_fresh && req > 0 {
-                    if req == 16 {
-                        (uptr as *u64)[0] = 0u64
-                        (uptr as *u64)[1] = 0u64
-                    } else if req == 24 {
-                        (uptr as *u64)[0] = 0u64
-                        (uptr as *u64)[1] = 0u64
-                        (uptr as *u64)[2] = 0u64
-                    } else if req == 32 {
-                        let zv = u8x16.splat(0u8)
-                        u8x16.store(uptr, zv)
-                        u8x16.store(uptr + 16, zv)
-                    } else {
-                        var zi: i64 = 0
-                        if req >= 16 {
-                            let zv = u8x16.splat(0u8)
-                            while zi + 64 <= req {
-                                u8x16.store(uptr + zi, zv)
-                                u8x16.store(uptr + zi + 16, zv)
-                                u8x16.store(uptr + zi + 32, zv)
-                                u8x16.store(uptr + zi + 48, zv)
-                                zi += 64
-                            }
-                            while zi + 16 <= req { u8x16.store(uptr + zi, zv); zi += 16 }
-                        }
-                        while zi + 8 <= req { ((uptr + zi) as *u64)[0] = 0u64; zi += 8 }
-                        while zi < req { uptr[zi] = 0u8; zi += 1 }
+                    heap_zero_bytes(raw, req)
+                }
+                when memory != "fast" {
+                    if __ficsh_rt_use_redzone != 0 {
+                        let rzp = (raw + req) as *u64
+                        rzp[0] = 0xFEFEFEFEFEFEFEFEu64; rzp[1] = 0xFEFEFEFEFEFEFEFEu64
+                        rzp[2] = 0xFEFEFEFEFEFEFEFEu64; rzp[3] = 0xFEFEFEFEFEFEFEFEu64
                     }
                 }
-                let p = uptr as u64
-                let slab = p & (~65535u64)
+                let p = raw as u64
+                var slab = p & (~65535u64)
+                if cls >= 28 { slab = p & (~262143u64) }
                 let d32 = dom as u32
+                let bh = slab as *u64
+                let doff = bh[2]
+                let recip = bh[5]
+                let idx = ((p - (slab + doff)) * recip) >> 40
+                let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
                 when memory == "fast" {
-                    if cls <= 19 {
-                        let bh = slab as *u64
-                        let doff = bh[2]
-                        let recip = bh[5]
-                        let idx = ((p - (slab + doff)) * recip) >> 32
-                        let mp = (slab + 64u64 + idx * 16u64) as *u64
-                        let old_st = mp[0] & 3u64
-                        mp[1] = ((req as u64) & 4294967295u64) | ((d32 as u64) << 32)
-                        mp[0] = 1u64 | (((raw_line as u64) & 4294967295u64) << 32)
-                        if old_st != 1 { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
-                    } else {
+                    var didx: i64 = 0
+                    if d32 == __FICSH_RT_HEAP_D32 { didx = 1 }
+                    else if d32 != 0 { didx = __ficsh_rt_dom_intern(d32) }
+                    if didx < 0 {
+                        mp[0] = ((req as u64) & 65535u64) | (1u64 << 26)
                         __ficsh_rt_on_alloc_ht(p, req, raw_line, d32)
+                    } else {
+                        let old_st = (mp[0] >> 16) & 3u64
+                        mp[0] = ((req as u64) & 65535u64) | (1u64 << 16) | (((didx as u64) & 255u64) << 18) | (((raw_line as u64) & 4294967295u64) << 32)
+                        if old_st != 1 { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                     }
                 } else {
-                    let bh = slab as *u64
-                    let doff = bh[2]
-                    let recip = bh[5]
-                    let idx = ((p - (slab + doff)) * recip) >> 32
-                    let mp = (slab + 64u64 + idx * 16u64) as *u64
                     let line = raw_line & 1073741823
                     let su = (req as u64) & 65535u64
                     var gen: u64 = 0
@@ -1485,13 +2206,16 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                         var fm: u64 = 4294967295
                         if su < 32 { fm = (1u64 << su) - 1u64 }
                         nw0 = nw0 | (fm << 32)
+                    } else if su > 32 {
+                        nw0 = nw0 | (su << 32)
                     }
                     mp[1] = ((line as u64) & 4294967295u64) | ((d32 as u64) << 32)
+                    when sanitize == "tsan" { mp[2] = 0u64 }
                     mp[0] = nw0
                     if su > 0 { __ficsh_rt_mru_put(p, p, su) }
                     if !was_live { __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] += 1 }
                 }
-                return uptr
+                return raw
             }
         }
     }
@@ -1511,33 +2235,34 @@ fn heap_free_tracked(ptr: *u8, line: i64, dom: i64) {
     }
     if use_st {
         let p = ptr as u64
-        let slab = p & (~65535u64)
-        var is_bp: bool = false
+        var slab: u64 = 0
         when memory == "fast" {
-            is_bp = __ficsh_rt_is_bibop_fast(slab)
+            slab = __ficsh_rt_find_slab_fast(p)
         } else {
-            is_bp = __ficsh_rt_is_bibop(slab)
+            slab = __ficsh_rt_find_slab(p)
         }
-        if is_bp {
+        if slab != 0 {
             let bh = slab as *u64
             let bsz = bh[1]; let doff = bh[2]; let scnt = bh[3]; let recip = bh[5]
             if recip != 0 && p >= slab + doff {
-                let idx = ((p - (slab + doff)) * recip) >> 32
-                if idx < scnt && p == slab + doff + idx * bsz + 16u64 {
-                    let mp = (slab + 64u64 + idx * 16u64) as *u64
+                let idx = ((p - (slab + doff)) * recip) >> 40
+                if idx < scnt && p == slab + doff + idx * bsz {
+                    let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
                     let d32 = dom as u32
                     let cls = (bh[7] >> 32) as i64
                     when memory == "fast" {
                         let w0 = mp[0]
-                        if (w0 & 3u64) == 1 {
-                            let edom = ((mp[1] >> 32) & 4294967295u64) as u32
+                        if (w0 & (1u64 << 26)) == 0 && ((w0 >> 16) & 3u64) == 1 {
+                            let didx = ((w0 >> 18) & 255u64) as i64
+                            var edom: u32 = 0u32
+                            if didx == 1 { edom = __FICSH_RT_HEAP_D32 }
+                            else if didx > 1 { edom = __ficsh_rt_dom_tbl[didx] }
                             if d32 == 0 || edom == 0 || edom == d32 {
-                                mp[0] = 2u64 | (((line as u64) & 4294967295u64) << 32)
+                                mp[0] = (w0 & 65535u64) | (2u64 << 16) | (((line as u64) & 4294967295u64) << 32)
                                 __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] -= 1
-                                let raw = ptr - 16
                                 let s = &g_heap_shards[0]
-                                (raw as **u8)[0] = s.free_lists[cls]
-                                s.free_lists[cls] = raw
+                                (ptr as **u8)[0] = s.free_lists[cls]
+                                s.free_lists[cls] = ptr
                                 return
                             }
                         }
@@ -1551,7 +2276,7 @@ fn heap_free_tracked(ptr: *u8, line: i64, dom: i64) {
                                     let ms0 = __ficsh_rt_mru_slot(p); __ficsh_rt_mru_base[ms0 + 1] = 0u64
                                     let ms1 = __ficsh_rt_mru_slot(p + (req as u64) - 1u64); __ficsh_rt_mru_base[ms1 + 1] = 0u64
                                 } else if req > 4096 {
-                                    __ficsh_rt_mru_clear_st()
+                                    __ficsh_rt_mru_inv_range(p, req)
                                 }
                                 let ngen = (((w0 >> 20) + 1u64) & 255u64)
                                 let bmd = w0 & (1u64 << 30)
@@ -1561,12 +2286,11 @@ fn heap_free_tracked(ptr: *u8, line: i64, dom: i64) {
                                 __ficsh_rt_free_epoch += 1
                                 when sanitize == "quarantine" {
                                     __ficsh_rt_scrub_dd(ptr, req)
-                                    heap_quarantine_flush(0, &g_heap_shards[0], ptr - 16, cls)
+                                    heap_quarantine_flush(0, &g_heap_shards[0], ptr, cls)
                                 } else {
-                                    let raw = ptr - 16
                                     let s = &g_heap_shards[0]
-                                    (raw as **u8)[0] = s.free_lists[cls]
-                                    s.free_lists[cls] = raw
+                                    (ptr as **u8)[0] = s.free_lists[cls]
+                                    s.free_lists[cls] = ptr
                                 }
                                 return
                             }
@@ -1589,22 +2313,19 @@ when memory != "fast" {
 fn heap_free_unique_tracked(ptr: *u8, line: i64, dom: i64) {
     if ptr == null { return }
     var use_st: bool = (__ficsh_rt_use_redzone == 0)
-    when sanitize == "tsan" {
-        use_st = false
-    }
     when threading == "multi" {
         if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 { use_st = false }
     }
     if use_st {
         let p = ptr as u64
-        let slab = p & (~65535u64)
-        if __ficsh_rt_is_bibop(slab) {
+        let slab = __ficsh_rt_find_slab(p)
+        if slab != 0 {
             let bh = slab as *u64
             let bsz = bh[1]; let doff = bh[2]; let scnt = bh[3]; let recip = bh[5]
             if recip != 0 && p >= slab + doff {
-                let idx = ((p - (slab + doff)) * recip) >> 32
-                if idx < scnt && p == slab + doff + idx * bsz + 16u64 {
-                    let mp = (slab + 64u64 + idx * 16u64) as *u64
+                let idx = ((p - (slab + doff)) * recip) >> 40
+                if idx < scnt && p == slab + doff + idx * bsz {
+                    let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
                     let w0 = mp[0]
                     if ((w0 >> 16) & 3u64) == 1 {
                         let d32 = dom as u32
@@ -1620,9 +2341,7 @@ fn heap_free_unique_tracked(ptr: *u8, line: i64, dom: i64) {
                                 let ms0 = __ficsh_rt_mru_slot(p); __ficsh_rt_mru_base[ms0 + 1] = 0u64
                                 let ms1 = __ficsh_rt_mru_slot(p + (req as u64) - 1u64); __ficsh_rt_mru_base[ms1 + 1] = 0u64
                             } else if req > 4096 {
-                                var mp_i = p & (~4095u64)
-                                let mp_e = p + (req as u64)
-                                while mp_i < mp_e { __ficsh_rt_mru_base[__ficsh_rt_mru_slot(mp_i) + 1] = 0u64; mp_i += 4096 }
+                                __ficsh_rt_mru_inv_range(p, req)
                             }
                             let ngen = (((w0 >> 20) & 255u64) + 1u64) & 255u64
                             let bmd = w0 & (1u64 << 30)
@@ -1631,10 +2350,9 @@ fn heap_free_unique_tracked(ptr: *u8, line: i64, dom: i64) {
                             __ficsh_rt_bp_live[(((p >> 19) as i64) & 63) * 8] -= 1
                             __ficsh_rt_free_epoch += 1
                             let cls = (bh[7] >> 32) as i64
-                            let raw = ptr - 16
                             let s = &g_heap_shards[0]
-                            (raw as **u8)[0] = s.free_lists[cls]
-                            s.free_lists[cls] = raw
+                            (ptr as **u8)[0] = s.free_lists[cls]
+                            s.free_lists[cls] = ptr
                             return
                         }
                     }
@@ -1663,7 +2381,7 @@ fn heap_free_unique_tracked(ptr: *u8, line: i64, dom: i64) {
 }
 
 // Proof-guided unique realloc (PRF_UNALIASED_REALLOC): zero live aliases exist to ptr on success,
-// enabling safe in-place resize (updating hdr[0] + BiBOP/HT metadata + MRU) and alias-free large-block reuse!
+// enabling safe in-place resize, Linux/Android os_mremap(MREMAP_MAYMOVE), and alias-free large-block reuse!
 @inline(never)
 @no_bounds_check
 @allow(mem_all)
@@ -1675,34 +2393,39 @@ fn heap_realloc_unique_tracked(ptr: *u8, new_size: i64, line: i64, dom: i64) -> 
     if ptr == null { return heap_alloc_tracked(new_size, line, dom) }
     __ficsh_rt_pre_realloc(ptr, line, dom)
     let req = new_size
-    let raw = ptr - 16
-    let hdr = raw as *i64
-    let old_req = hdr[0]
-    let tag = hdr[1]
     var use_st: bool = (__ficsh_rt_use_redzone == 0)
     when threading == "multi" {
         if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 { use_st = false }
     }
-    if use_st {
-        if tag >= 0 {
-            let cls = tag & 255
-            if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
-                let block_sz = heap_cls_to_size(cls)
-                if req <= block_sz - 16 {
-                    if __ficsh_rt_on_realloc_inplace(ptr, old_req, req, line) != 0 {
-                        when memory == "verified" {
-                            when sanitize != "uninit" {
-                                if req > old_req { mem_set_bytes(ptr + old_req, 0u8, req - old_req) }
-                            }
-                        }
-                        hdr[0] = req
-                        return ptr
+    let p = ptr as u64
+    let slab = __ficsh_rt_find_slab(p)
+    var old_req: i64 = 0
+    if slab != 0 {
+        let bh = slab as *u64
+        let bsz = bh[1]; let doff = bh[2]; let recip = bh[5]
+        let idx = ((p - (slab + doff)) * recip) >> 40
+        let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
+        old_req = (mp[0] & 65535u64) as i64
+        var max_inpl = bsz as i64
+        when sanitize == "provenance" { max_inpl = max_inpl - 1 }
+        if use_st && req <= max_inpl {
+            if __ficsh_rt_on_realloc_inplace(ptr, old_req, req, line) != 0 {
+                when memory == "verified" {
+                    when sanitize != "uninit" {
+                        if req > old_req { mem_set_bytes(ptr + old_req, 0u8, req - old_req) }
                     }
                 }
+                return ptr
             }
-        } else {
+        }
+    } else {
+        let raw = ptr - 16
+        let hdr = raw as *i64
+        old_req = hdr[0]
+        let tag = hdr[1]
+        if use_st && tag < 0 {
             let map_sz = -tag
-            if req <= map_sz - 32 && (req >= (map_sz >> 2) || map_sz <= 65536) {
+            if req > 49152 && req <= map_sz - 32 && (req >= (map_sz >> 2) || map_sz <= 65536) {
                 if __ficsh_rt_on_realloc_inplace(ptr, old_req, req, line) != 0 {
                     when memory == "verified" {
                         when sanitize != "uninit" {
@@ -1711,6 +2434,31 @@ fn heap_realloc_unique_tracked(ptr: *u8, new_size: i64, line: i64, dom: i64) -> 
                     }
                     hdr[0] = req
                     return ptr
+                }
+            }
+            when os == "linux" || os == "android" {
+                if req > 49152 && map_sz > 0 {
+                    let new_map_sz = heap_large_map_sz(req)
+                    if new_map_sz != map_sz && (heap_large_size_to_bin(map_sz) < 0 || heap_large_size_to_bin(new_map_sz) < 0) {
+                        let nr = os_mremap(raw - 16, map_sz, new_map_sz)
+                        if nr != null {
+                            let nhdr = (nr + 16) as *i64
+                            nhdr[0] = req
+                            nhdr[1] = -new_map_sz
+                            let np = nr + 32
+                            __ficsh_rt_on_mremap(ptr, np, req, (raw - 16) as i64, map_sz, new_map_sz, line)
+                            when memory == "verified" {
+                                when sanitize != "uninit" {
+                                    if req > old_req {
+                                        var z_end = req
+                                        if z_end > map_sz - 32 { z_end = map_sz - 32 }
+                                        if z_end > old_req { mem_set_bytes(np + old_req, 0u8, z_end - old_req) }
+                                    }
+                                }
+                            }
+                            return np
+                        }
+                    }
                 }
             }
         }
@@ -1763,55 +2511,98 @@ fn heap_realloc_unique_tracked(ptr: *u8, new_size: i64, line: i64, dom: i64) -> 
 }
 }
 
-// Proof-guided unguarded fast-path for statically proven PRF_LOCAL_LIFECYCLE allocations in fast/strict/provenance.
-// Always uses an isolated slab pool (tag bit 20, own g_ug_lock in MT) so it NEVER shares slabs or freelists with tracked BiBOP.
+// Proof-guided unguarded fast-path for statically proven PRF_LOCAL_LIFECYCLE allocations in checked modes.
+// Uses isolated 64KB PM_UNGUARDED SlabPageHdr slabs (USER_HDR_OFF = 0, data_off = 128, own g_ug_lock in MT)
+// so it NEVER shares slabs or freelists with tracked BiBOP.
 when memory != "off" {
-var g_ug_free: [22]*u8
-var g_ug_slab_ptr: *u8 = null
-var g_ug_slab_end: *u8 = null
+var g_ug_free: [28]*u8
+var g_ug_slab_ptr: [28]*u8
+var g_ug_slab_end: [28]*u8
+var g_ug_pool_ptr: *u8
+var g_ug_pool_end: *u8
+var g_ug_slab_cnt: i64 = 0
 var g_ug_lock: u32 = 0
-@align(32)
-var g_ug_bss: [16384]u8
-var g_ug_bss_used: i32 = 0
 
 @inline(never)
 @no_bounds_check
 @allow(mem_all)
 fn heap_alloc_slow_ug(req: i64, cls: i64, held: bool) -> *u8 {
-    if cls >= 0 {
+    if cls >= 0 && cls < 28 {
         let block_sz = heap_cls_to_size(cls)
-        var raw = g_ug_slab_ptr
-        if raw != null && block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
-            raw = raw + 16
+        var raw = g_ug_slab_ptr[cls]
+        if raw != null && (raw + block_sz) <= g_ug_slab_end[cls] {
+            g_ug_slab_ptr[cls] = raw + block_sz
+            when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
+            return raw
         }
-        if raw == null || (raw + block_sz) > g_ug_slab_end {
-            var mem = null as *u8
-            var msz: i64 = 65536
-            if g_ug_bss_used == 0 && block_sz <= 4096 {
-                g_ug_bss_used = 1i32
-                mem = &g_ug_bss[0]
-                msz = 16384
+        var aligned = null as *u8
+        when memory == "fast" && os != "windows" {
+            var pheld_ug: bool = false
+            when threading == "multi" {
+                if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                    while @atomic_cas_val(&g_bibop_pool_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+                        while @atomic_load(&g_bibop_pool_lock, relaxed) != 0 { @pause() }
+                    }
+                    pheld_ug = true
+                }
+            }
+            aligned = g_bibop_pool_ptr
+            if aligned == null || (aligned + 65536) > g_bibop_pool_end {
+                let sc = os_mmap_aligned(1048576, 262144, null as **u8)
+                if sc != null {
+                    aligned = sc
+                    g_bibop_pool_end = sc + 1048576
+                    g_bibop_pool_ptr = sc + 65536
+                } else {
+                    aligned = null as *u8
+                }
             } else {
-                mem = os_mmap(65536)
+                g_bibop_pool_ptr = aligned + 65536
             }
-            if mem == null {
-                when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
-                return null as *u8
-            }
-            raw = (((mem as u64) + 15u64) & (~15u64)) as *u8
-            if block_sz >= 64 && (((raw as u64) & 31u64) == 0) {
-                raw = raw + 16
-            }
-            g_ug_slab_ptr = raw + block_sz
-            g_ug_slab_end = mem + msz
+            when threading == "multi" { if pheld_ug { @atomic_store(&g_bibop_pool_lock, 0u32, release) } }
         } else {
-            g_ug_slab_ptr = raw + block_sz
+            if g_ug_slab_cnt < 2 {
+                g_ug_slab_cnt += 1
+                aligned = os_mmap_aligned(65536, 65536, null as **u8)
+            } else {
+                aligned = g_ug_pool_ptr
+                if aligned == null || (aligned + 65536) > g_ug_pool_end {
+                    let sc = os_mmap_aligned(1048576, 65536, null as **u8)
+                    if sc != null {
+                        aligned = sc
+                        g_ug_pool_end = sc + 1048576
+                        g_ug_pool_ptr = sc + 65536
+                    } else {
+                        aligned = null as *u8
+                    }
+                } else {
+                    g_ug_pool_ptr = aligned + 65536
+                }
+            }
         }
+        if aligned == null {
+            when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
+            return null as *u8
+        }
+        let slot_cnt = (65536 - 128) / block_sz
+        let bh = aligned as *u64
+        bh[0] = 0x46535547534C4142u64
+        bh[1] = block_sz as u64
+        bh[2] = 128u64
+        bh[3] = slot_cnt as u64
+        bh[7] = (cls as u64) << 32
+        @rt_reg_slab(aligned, aligned + 65536)
+        if (__ficsh_rt_pm_get(aligned as u64) & 15u32) == 6u32 {
+            let base = aligned + 128
+            g_ug_slab_ptr[cls] = base + block_sz
+            g_ug_slab_end[cls] = base + slot_cnt * block_sz
+            when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
+            return base
+        }
+        // PageMap saturated (>512 GiB VA): release lock and fall back to os_mmap 32B-prefix large allocation
         when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
-        let hdr = raw as *i64
-        hdr[0] = req
-        hdr[1] = cls | 1048576
-        return raw + 16
+    } else {
+        when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
     }
     let total = (req + 47) & (-16)
     let ps = os_page_size()
@@ -1824,28 +2615,32 @@ fn heap_alloc_slow_ug(req: i64, cls: i64, held: bool) -> *u8 {
     return raw + 32
 }
 
+@inline(never)
 @no_bounds_check
 @allow(mem_all)
-fn heap_alloc_unguarded(size: i64) -> *u8 {
+fn heap_alloc_ug_fallback(size: i64) -> *u8 {
     if size < 0 || size > HEAP_MAX_ALLOC {
         @rt_trap(8)
         return null as *u8
     }
     let req = size
+    if req > 16384 { return heap_alloc_slow_ug(req, -1, false) }
     var alloc_req = req
     if alloc_req < 16 { alloc_req = 16 }
-    let total = (alloc_req + 31) & (-16)
-    let cls = heap_size_to_cls(total)
-    if cls < 0 { return heap_alloc_slow_ug(req, -1, false) }
+    let cls = heap_size_to_cls((alloc_req + 15) & (-16))
+    if cls < 0 || cls >= 28 { return heap_alloc_slow_ug(req, -1, false) }
     when threading == "multi" {
         if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
             let head = g_ug_free[cls]
             if head != null {
                 g_ug_free[cls] = (head as **u8)[0]
-                let hdr = head as *i64
-                hdr[0] = req
-                hdr[1] = cls | 1048576
-                return head + 16
+                return head
+            }
+            let bsz = heap_cls_to_size(cls)
+            let cur = g_ug_slab_ptr[cls]
+            if cur != null && (cur + bsz) <= g_ug_slab_end[cls] {
+                g_ug_slab_ptr[cls] = cur + bsz
+                return cur
             }
             return heap_alloc_slow_ug(req, cls, false)
         }
@@ -1856,20 +2651,27 @@ fn heap_alloc_unguarded(size: i64) -> *u8 {
         if head != null {
             g_ug_free[cls] = (head as **u8)[0]
             @atomic_store(&g_ug_lock, 0u32, release)
-            let hdr = head as *i64
-            hdr[0] = req
-            hdr[1] = cls | 1048576
-            return head + 16
+            return head
+        }
+        let bsz = heap_cls_to_size(cls)
+        let cur = g_ug_slab_ptr[cls]
+        if cur != null && (cur + bsz) <= g_ug_slab_end[cls] {
+            g_ug_slab_ptr[cls] = cur + bsz
+            @atomic_store(&g_ug_lock, 0u32, release)
+            return cur
         }
         return heap_alloc_slow_ug(req, cls, true)
     } else {
         let head = g_ug_free[cls]
         if head != null {
             g_ug_free[cls] = (head as **u8)[0]
-            let hdr = head as *i64
-            hdr[0] = req
-            hdr[1] = cls | 1048576
-            return head + 16
+            return head
+        }
+        let bsz = heap_cls_to_size(cls)
+        let cur = g_ug_slab_ptr[cls]
+        if cur != null && (cur + bsz) <= g_ug_slab_end[cls] {
+            g_ug_slab_ptr[cls] = cur + bsz
+            return cur
         }
         return heap_alloc_slow_ug(req, cls, false)
     }
@@ -1877,35 +2679,114 @@ fn heap_alloc_unguarded(size: i64) -> *u8 {
 
 @no_bounds_check
 @allow(mem_all)
-fn heap_free_unguarded(ptr: *u8) {
-    if ptr == null { return }
-    let raw = ptr - 16
-    let tag = (raw as *i64)[1]
-    if tag >= 0 {
-        let cls = tag & 255
-        if (cls as u64) < (HEAP_NUM_CLASSES as u64) {
-            when threading == "multi" {
-                if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
-                    (raw as **u8)[0] = g_ug_free[cls]
-                    g_ug_free[cls] = raw
-                    return
+fn heap_alloc_unguarded(size: i64) -> *u8 {
+    if (size as u64) <= 256u64 {
+        var alloc_req = size
+        if alloc_req < 16 { alloc_req = 16 }
+        let cls = ((alloc_req + 15) >> 4) - 1
+        when threading == "multi" {
+            if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+                let head = g_ug_free[cls]
+                if head != null {
+                    g_ug_free[cls] = (head as **u8)[0]
+                    return head
                 }
-                while @atomic_cas_val(&g_ug_lock, 0u32, 1u32, acquire, relaxed) != 0 {
-                    while @atomic_load(&g_ug_lock, relaxed) != 0 { @pause() }
-                }
-                (raw as **u8)[0] = g_ug_free[cls]
-                g_ug_free[cls] = raw
-                @atomic_store(&g_ug_lock, 0u32, release)
-                return
-            } else {
-                (raw as **u8)[0] = g_ug_free[cls]
-                g_ug_free[cls] = raw
-                return
+            }
+        } else {
+            let head = g_ug_free[cls]
+            if head != null {
+                g_ug_free[cls] = (head as **u8)[0]
+                return head
             }
         }
     }
+    return heap_alloc_ug_fallback(size)
+}
+
+@inline(never)
+@no_bounds_check
+@allow(mem_all)
+fn heap_free_ug_mt(ptr: *u8, cls: i64, bh: *u64) {
+    when threading == "multi" {
+        when sanitize == "tsan" {
+            __ficsh_rt_tsan_clear_range(ptr, bh[1] as i64)
+        }
+        while @atomic_cas_val(&g_ug_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+            while @atomic_load(&g_ug_lock, relaxed) != 0 { @pause() }
+        }
+        (ptr as **u8)[0] = g_ug_free[cls]
+        g_ug_free[cls] = ptr
+        @atomic_store(&g_ug_lock, 0u32, release)
+    }
+}
+
+@inline(never)
+@no_bounds_check
+@allow(mem_all)
+fn heap_free_ug_large_or_page(ptr: *u8) {
+    let p = ptr as u64
+    if (__ficsh_rt_pm_get(p) & 15u32) == 6u32 {
+        let slab = p & (~65535u64)
+        let bh = slab as *u64
+        let cls = (bh[7] >> 32) as i64
+        if (cls as u64) < 28u64 {
+            when threading == "multi" {
+                if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+                    (ptr as **u8)[0] = g_ug_free[cls]
+                    g_ug_free[cls] = ptr
+                    return
+                }
+                heap_free_ug_mt(ptr, cls, bh)
+                return
+            } else {
+                (ptr as **u8)[0] = g_ug_free[cls]
+                g_ug_free[cls] = ptr
+                return
+            }
+        }
+        return
+    }
+    let raw = ptr - 16
+    let hdr = raw as *i64
+    let tag = hdr[1]
     if tag < 0 {
+        when threading == "multi" && sanitize == "tsan" {
+            if @atomic_load(&g_mem_mt_enabled, relaxed) != 0 {
+                __ficsh_rt_tsan_clear_range(ptr, hdr[0])
+            }
+        }
         os_munmap(raw - 16, -tag)
+    }
+}
+
+@no_bounds_check
+@allow(mem_all)
+fn heap_free_unguarded(ptr: *u8) {
+    if ptr == null { return }
+    let p = ptr as u64
+    // Large os_mmap allocations always return raw + 32 (4KB-aligned + 32), so (p & 4095) != 32
+    // guarantees a 64KB PM_UNGUARDED slab without a PageMap lookup.
+    if (p & 4095u64) == 32u64 {
+        heap_free_ug_large_or_page(ptr)
+        return
+    }
+    let slab = p & (~65535u64)
+    let bh = slab as *u64
+    let cls = (bh[7] >> 32) as i64
+    if (cls as u64) < 28u64 {
+        when threading == "multi" {
+            if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
+                (ptr as **u8)[0] = g_ug_free[cls]
+                g_ug_free[cls] = ptr
+                return
+            }
+            heap_free_ug_mt(ptr, cls, bh)
+            return
+        } else {
+            (ptr as **u8)[0] = g_ug_free[cls]
+            g_ug_free[cls] = ptr
+            return
+        }
     }
 }
 }
@@ -1964,7 +2845,11 @@ fn arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8 {
     return a.base + p
 }
 
-// --- Generational Handle[T] & Pool[T] (Zero-Cost Generational Slot Storage) ---
+// --- Generational Handle[T] & Pool[T] (O(1) Freelist + Parity Generations + Fused Metadata) ---
+// Preserves all 6 public fields (data, gens, alive, cap, count, next_free) for full compatibility.
+// Generations use parity: odd = live (1, 3, ...), even = dead (0 = unused, 2, 4, ...; skips 0 on wrap).
+// Metadata (gens: [cap]u32, free_next: [cap]i32, alive: [cap]u8) is fused into one zeroed allocation
+// so pool_init is O(1) with <= 2 total allocations and pool_get requires a single gens[i] load.
 struct Handle[T] {
     idx: u32,
     gen: u32,
@@ -1977,79 +2862,91 @@ struct Pool[T] {
     cap: i64,
     count: i64,
     next_free: i64,
+    bump: i64,
+    free_head: i32,
+    free_next: *i32,
 }
 
 fn pool_init[T](p: *Pool[T], cap: i64) {
-    if cap < 0 {
+    if cap < 0 || cap > 2147483647 {
         when memory != "off" { @rt_trap(8) }
-        p.data = null as *T; p.gens = null as *u32; p.alive = null as *u8
-        p.cap = 0; p.count = 0; p.next_free = 0
+        p.data = null as *T; p.gens = null as *u32; p.alive = null as *u8; p.free_next = null as *i32
+        p.cap = 0; p.count = 0; p.next_free = 0; p.bump = 0; p.free_head = -1i32
+        return
+    }
+    if cap == 0 {
+        p.data = null as *T; p.gens = null as *u32; p.alive = null as *u8; p.free_next = null as *i32
+        p.cap = 0; p.count = 0; p.next_free = 0; p.bump = 0; p.free_head = -1i32
         return
     }
     let data_bytes = checked_mul_i64(cap, sizeof(T))
-    let gens_bytes = checked_mul_i64(cap, sizeof(u32))
-    p.data  = heap_alloc(data_bytes) as *T
-    p.gens  = heap_alloc(gens_bytes) as *u32
-    p.alive = heap_alloc(cap)
-    p.cap   = cap
-    p.count = 0
-    p.next_free = 0
-    for i in 0..cap {
-        p.gens[i] = 1u32
-        p.alive[i] = 0u8
+    let meta_bytes = checked_mul_i64(cap, 9)
+    let data = heap_alloc(data_bytes) as *T
+    let meta = heap_alloc_zeroed(meta_bytes)
+    if data == null || meta == null {
+        if data != null { heap_free(data as *u8) }
+        if meta != null { heap_free(meta) }
+        p.data = null as *T; p.gens = null as *u32; p.alive = null as *u8; p.free_next = null as *i32
+        p.cap = 0; p.count = 0; p.next_free = 0; p.bump = 0; p.free_head = -1i32
+        return
     }
+    p.data      = data
+    p.gens      = meta as *u32
+    p.free_next = (meta + (cap * 4)) as *i32
+    p.alive     = meta + (cap * 8)
+    p.cap       = cap
+    p.count     = 0
+    p.next_free = 0
+    p.bump      = 0
+    p.free_head = -1i32
 }
 
 fn pool_destroy[T](p: *Pool[T]) {
-    if p.data != null  { heap_free(p.data as *u8); p.data = null as *T }
-    if p.gens != null  { heap_free(p.gens as *u8); p.gens = null as *u32 }
-    if p.alive != null { heap_free(p.alive); p.alive = null as *u8 }
-    p.cap = 0
-    p.count = 0
+    if p.data != null { heap_free(p.data as *u8); p.data = null as *T }
+    if p.gens != null { heap_free(p.gens as *u8); p.gens = null as *u32 }
+    p.alive     = null as *u8
+    p.free_next = null as *i32
+    p.cap       = 0
+    p.count     = 0
     p.next_free = 0
+    p.bump      = 0
+    p.free_head = -1i32
 }
 
+@inline(always)
 fn pool_insert[T](p: *Pool[T], val: T) -> Handle[T] {
-    if p.count >= p.cap {
+    let fh = p.free_head
+    if fh >= 0 {
+        let i = fh as i64
+        let nxt = p.free_next[i]
+        p.free_head = nxt
+        let ng = p.gens[i] + 1u32
+        p.gens[i] = ng
+        p.alive[i] = 1u8
+        p.data[i] = val
+        p.count += 1
+        if nxt >= 0 { p.next_free = nxt as i64 } else { p.next_free = p.bump }
+        return Handle[T] { idx: i as u32, gen: ng }
+    }
+    let i = p.bump
+    if i >= p.cap {
         return Handle[T] { idx: 0u32, gen: 0u32 }
     }
-    let cap = p.cap
-    let alive = p.alive
-    var start = p.next_free
-    if start < 0 || start >= cap { start = 0 }
-    var i = start
-    while i < cap {
-        if alive[i] == 0 {
-            alive[i] = 1u8
-            p.data[i] = val
-            p.count += 1
-            var nf = i + 1
-            if nf >= cap { nf = 0 }
-            p.next_free = nf
-            return Handle[T] { idx: i as u32, gen: p.gens[i] }
-        }
-        i += 1
-    }
-    i = 0
-    while i < start {
-        if alive[i] == 0 {
-            alive[i] = 1u8
-            p.data[i] = val
-            p.count += 1
-            p.next_free = i + 1
-            return Handle[T] { idx: i as u32, gen: p.gens[i] }
-        }
-        i += 1
-    }
-    return Handle[T] { idx: 0u32, gen: 0u32 }
+    p.bump = i + 1
+    p.gens[i] = 1u32
+    p.alive[i] = 1u8
+    p.data[i] = val
+    p.count += 1
+    p.next_free = i + 1
+    return Handle[T] { idx: i as u32, gen: 1u32 }
 }
 
 @inline(always)
 fn pool_get[T](p: *Pool[T], h: Handle[T]) -> *T {
     let i = h.idx as i64
     let g = h.gen
-    if g == 0 || i >= p.cap { return null as *T }
-    if p.alive[i] == 0 || p.gens[i] != g { return null as *T }
+    if (g & 1u32) == 0 || i >= p.bump { return null as *T }
+    if p.gens[i] != g { return null as *T }
     return &p.data[i]
 }
 
@@ -2057,14 +2954,16 @@ fn pool_get[T](p: *Pool[T], h: Handle[T]) -> *T {
 fn pool_remove[T](p: *Pool[T], h: Handle[T]) -> bool {
     let i = h.idx as i64
     let g = h.gen
-    if g == 0 || i >= p.cap { return false }
-    if p.alive[i] == 0 || p.gens[i] != g { return false }
+    if (g & 1u32) == 0 || i >= p.bump { return false }
+    if p.gens[i] != g { return false }
     p.alive[i] = 0u8
-    var ng = (p.gens[i] + 1u32) as u32
-    if ng == 0 { ng = 1u32 }
+    var ng = g + 1u32
+    if ng == 0 { ng = 2u32 }
     p.gens[i] = ng
+    p.free_next[i] = p.free_head
+    p.free_head = i as i32
     p.count -= 1
-    if i < p.next_free { p.next_free = i }
+    p.next_free = i
     return true
 }
 
@@ -2116,7 +3015,7 @@ fn ctz16_nonzero(m: u32) -> i64 {
 }
 
 @no_bounds_check
-fn mem_copy_bytes(@writes(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
+fn mem_copy_bytes(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
     if len <= 0 { return }
     if len <= 16 {
         if len == 16 {
@@ -2252,7 +3151,7 @@ fn mem_copy_bytes(@writes(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
 }
 
 @no_bounds_check
-fn mem_move_bytes(@writes(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
+fn mem_move_bytes(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
     if len <= 0 { return }
     let du = dst as u64
     let su = src as u64
@@ -2332,7 +3231,7 @@ fn mem_move_bytes(@writes(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
 }
 
 @no_bounds_check
-fn mem_set_bytes(@writes(len) dst: *u8, val: u8, len: i64) {
+fn mem_set_bytes(@writes_all(len) dst: *u8, val: u8, len: i64) {
     if len <= 0 { return }
     if len < 16 {
         if len >= 8 {

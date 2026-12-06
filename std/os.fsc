@@ -266,6 +266,134 @@ fn os_mprotect_none(ptr: *u8, len: i64) -> i64 {
     }
 }
 
+@allow(mem_all)
+fn os_mprotect_rw(ptr: *u8, len: i64) -> i64 {
+    when os == "windows" {
+        // PAGE_READWRITE = 0x04
+        var old: u32 = 0
+        return win_VirtualProtect(ptr as *void, len as u64, 4u32, &old) as i64
+    } else when os == "macos" {
+        return mac_mprotect(ptr as *void, len as u64, OS_PROT_RW as i32) as i64
+    } else when arch == "aarch64" {
+        return @syscall(226, ptr, len, OS_PROT_RW)
+    } else {
+        return @syscall(10, ptr, len, OS_PROT_RW)
+    }
+}
+
+// Aligned OS anonymous memory mapping (untracked raw pages for allocator/verifier internals).
+// POSIX: over-maps size + align - page_size and unmaps non-zero prefix/suffix (*out_raw = aligned).
+// Windows: direct VirtualAlloc for align <= 64KB; MEM_RESERVE + aligned MEM_COMMIT for > 64KB (*out_raw = raw reserve).
+@allow(mem_all)
+fn os_mmap_aligned(size: i64, align: i64, out_raw: **u8) -> *u8 {
+    if out_raw != null { *out_raw = null as *u8 }
+    if size <= 0 || align <= 0 || (align & (align - 1)) != 0 { return null as *u8 }
+    when os == "windows" {
+        if align <= 65536 {
+            let p = win_VirtualAlloc(null, size as u64, 0x3000u32, 0x04u32)
+            if out_raw != null { *out_raw = p }
+            return p
+        }
+        let total = size + align - 65536
+        let raw = win_VirtualAlloc(null, total as u64, 0x2000u32, 0x01u32) // MEM_RESERVE | PAGE_NOACCESS
+        if raw == null { return null as *u8 }
+        let am = (align as u64) - 1u64
+        let aligned = (((raw as u64) + am) & (~am)) as *u8
+        let c = win_VirtualAlloc(aligned as *void, size as u64, 0x1000u32, 0x04u32) // MEM_COMMIT | PAGE_READWRITE
+        if c == null {
+            win_VirtualFree(raw as *void, 0u64, 0x8000u32)
+            return null as *u8
+        }
+        if out_raw != null { *out_raw = raw }
+        return aligned
+    } else {
+        let ps = os_page_size()
+        if align <= ps {
+            var p: *u8 = null as *u8
+            when os == "macos" {
+                let mp = mac_mmap(null, size as u64, OS_PROT_RW as i32, OS_MAP_PRIV_ANON as i32, -1i32, 0)
+                if (mp as i64) != -1 { p = mp }
+            } else when arch == "aarch64" {
+                let r = @syscall(222, 0, size, OS_PROT_RW, OS_MAP_PRIV_ANON, -1, 0)
+                if (r as u64) < (0u64 - 4095u64) { p = r as *u8 }
+            } else {
+                let r = @syscall(9, 0, size, OS_PROT_RW, OS_MAP_PRIV_ANON, -1, 0)
+                if (r as u64) < (0u64 - 4095u64) { p = r as *u8 }
+            }
+            if out_raw != null { *out_raw = p }
+            return p
+        }
+        let total = size + align - ps
+        var raw: *u8 = null as *u8
+        when os == "macos" {
+            let mp = mac_mmap(null, total as u64, OS_PROT_RW as i32, OS_MAP_PRIV_ANON as i32, -1i32, 0)
+            if (mp as i64) != -1 { raw = mp }
+        } else when arch == "aarch64" {
+            let r = @syscall(222, 0, total, OS_PROT_RW, OS_MAP_PRIV_ANON, -1, 0)
+            if (r as u64) < (0u64 - 4095u64) { raw = r as *u8 }
+        } else {
+            let r = @syscall(9, 0, total, OS_PROT_RW, OS_MAP_PRIV_ANON, -1, 0)
+            if (r as u64) < (0u64 - 4095u64) { raw = r as *u8 }
+        }
+        if raw == null { return null as *u8 }
+        let am = (align as u64) - 1u64
+        let aligned = (((raw as u64) + am) & (~am)) as *u8
+        let pre = ((aligned as u64) - (raw as u64)) as i64
+        let suf = total - pre - size
+        if pre > 0 {
+            when os == "macos" { mac_munmap(raw as *void, pre as u64) }
+            else when arch == "aarch64" { @syscall(215, raw, pre) }
+            else { @syscall(11, raw, pre) }
+        }
+        if suf > 0 {
+            let sp = ((aligned as u64) + (size as u64)) as *u8
+            when os == "macos" { mac_munmap(sp as *void, suf as u64) }
+            else when arch == "aarch64" { @syscall(215, sp, suf) }
+            else { @syscall(11, sp, suf) }
+        }
+        if out_raw != null { *out_raw = aligned }
+        return aligned
+    }
+}
+
+@allow(mem_all)
+fn os_munmap_aligned(base: *u8, size: i64, raw_base: *u8) -> i64 {
+    when os == "windows" {
+        var r = raw_base
+        if r == null { r = base }
+        if r == null { return 0 }
+        return win_VirtualFree(r as *void, 0u64, 0x8000u32) as i64
+    } else when os == "macos" {
+        if base == null { return 0 }
+        return mac_munmap(base as *void, size as u64) as i64
+    } else when arch == "aarch64" {
+        if base == null { return 0 }
+        return @syscall(215, base, size)
+    } else {
+        if base == null { return 0 }
+        return @syscall(11, base, size)
+    }
+}
+
+// Linux/Android MREMAP_MAYMOVE (returns null on unsupported OS or failure for clean fallback).
+@allow(mem_all)
+fn os_mremap(old_ptr: *u8, old_len: i64, new_len: i64) -> *u8 {
+    if old_ptr == null || old_len <= 0 || new_len <= 0 { return null as *u8 }
+    when os == "linux" || os == "android" {
+        when arch == "aarch64" {
+            let r = @syscall(216, old_ptr, old_len, new_len, 1) // __NR_mremap, MREMAP_MAYMOVE=1
+            if (r as u64) >= (0u64 - 4095u64) { return null as *u8 }
+            return r as *u8
+        } else {
+            let r = @syscall(25, old_ptr, old_len, new_len, 1)  // SYS_mremap, MREMAP_MAYMOVE=1
+            if (r as u64) >= (0u64 - 4095u64) { return null as *u8 }
+            return r as *u8
+        }
+    } else {
+        return null as *u8
+    }
+}
+
 fn os_exit(code: i64) {
     when os == "windows" {
         win_ExitProcess(code as u32)
