@@ -20,29 +20,7 @@ FICSHC="${FICSHC:-$ROOT/build/ficshc}"
 WORK="$(mktemp -d /tmp/ficsh_s6.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
-COMPILER_SRCS=(
-    "$ROOT/compiler/common.fsc"
-    "$ROOT/compiler/host_linux.fsc"
-    "$ROOT/compiler/host_cpu_x64.fsc"
-    "$ROOT/compiler/types.fsc"
-    "$ROOT/compiler/lexer.fsc"
-    "$ROOT/compiler/ir.fsc"
-    "$ROOT/compiler/frontend_decl.fsc"
-    "$ROOT/compiler/frontend_expr.fsc"
-    "$ROOT/compiler/mem_audit.fsc"
-    "$ROOT/compiler/mem_rt.fsc"
-    "$ROOT/compiler/ir_opt.fsc"
-    "$ROOT/compiler/ra_core.fsc"
-    "$ROOT/compiler/enc_x64.fsc"
-    "$ROOT/compiler/backend_x64.fsc"
-    "$ROOT/compiler/enc_arm64.fsc"
-    "$ROOT/compiler/backend_arm64.fsc"
-    "$ROOT/compiler/emit_elf64.fsc"
-    "$ROOT/compiler/emit_pe64.fsc"
-    "$ROOT/compiler/sha256.fsc"
-    "$ROOT/compiler/emit_macho64.fsc"
-    "$ROOT/compiler/main.fsc"
-)
+COMPILER_SRCS=("$ROOT/compiler/ficshc.fsc")
 
 # Default strict local gates (Ryzen 7700X reference); relax noisy-VM ceilings under CI=true
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
@@ -59,7 +37,7 @@ else
     S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-25.0}"
 fi
 
-echo "[S6] 1/3 Measuring self-host 21-file compile time (gate <= ${S6_COMPILE_GATE_MS} ms, best of 3)..."
+echo "[S6] 1/3 Measuring self-host compile time (gate <= ${S6_COMPILE_GATE_MS} ms, best of 3)..."
 BEST_COMPILE_MS=999999
 for run in 1 2 3; do
     t_out=$("$FICSHC" --time-passes -O2 "${COMPILER_SRCS[@]}" -o "$WORK/ficshc_timed" 2>&1)

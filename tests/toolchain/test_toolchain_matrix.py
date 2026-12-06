@@ -33,16 +33,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DEFAULT_FICSHC = os.environ.get("FICSHC", os.path.join(ROOT, "build", "ficshc"))
 AUDITOR = os.path.join(ROOT, "tests", "tools", "audit_binaries.py")
 
-COMPILER_SRCS = [
-    os.path.join(ROOT, "compiler", f)
-    for f in [
-        "common.fsc", "host_linux.fsc", "host_cpu_x64.fsc", "types.fsc", "lexer.fsc",
-        "ir.fsc", "frontend_decl.fsc", "frontend_expr.fsc", "mem_audit.fsc", "mem_rt.fsc",
-        "ir_opt.fsc", "ra_core.fsc", "enc_x64.fsc", "backend_x64.fsc", "enc_arm64.fsc",
-        "backend_arm64.fsc", "emit_elf64.fsc", "emit_pe64.fsc", "sha256.fsc",
-        "emit_macho64.fsc", "main.fsc",
-    ]
-]
+COMPILER_SRCS = [os.path.join(ROOT, "compiler", "ficshc.fsc")]
 
 
 def run_cmd(cmd, cwd=None, timeout=60):

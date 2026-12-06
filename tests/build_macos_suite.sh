@@ -24,7 +24,7 @@ mkdir -p "$OUT/tmp_src"
 
 echo "Cross-compiling macOS ARM64 + x86-64 Mach-O bundle into $OUT..."
 
-MAC_ARM64_COMP_SRCS="compiler/common.fsc compiler/host_macos.fsc compiler/host_cpu_arm64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
+MAC_ARM64_COMP_SRCS="compiler/ficshc.fsc"
 
 # 1. Native Apple Silicon compiler binary (ficshc_arm64)
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast $MAC_ARM64_COMP_SRCS -o "$OUT/ficshc_arm64"

@@ -30,29 +30,7 @@ import tempfile
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 HOST_FICSHC = os.environ.get("FICSHC", os.path.join(ROOT, "build", "ficshc"))
 
-COMPILER_SRCS = [
-    "compiler/common.fsc",
-    "compiler/host_linux.fsc",
-    "compiler/host_cpu_x64.fsc",
-    "compiler/types.fsc",
-    "compiler/lexer.fsc",
-    "compiler/ir.fsc",
-    "compiler/frontend_decl.fsc",
-    "compiler/frontend_expr.fsc",
-    "compiler/mem_audit.fsc",
-    "compiler/mem_rt.fsc",
-    "compiler/ir_opt.fsc",
-    "compiler/ra_core.fsc",
-    "compiler/enc_x64.fsc",
-    "compiler/backend_x64.fsc",
-    "compiler/enc_arm64.fsc",
-    "compiler/backend_arm64.fsc",
-    "compiler/emit_elf64.fsc",
-    "compiler/emit_pe64.fsc",
-    "compiler/sha256.fsc",
-    "compiler/emit_macho64.fsc",
-    "compiler/main.fsc",
-]
+COMPILER_SRCS = ["compiler/ficshc.fsc"]
 
 TARGETED_PROBES = [
     ("const_fold_int64_min_div_m1", ["-O2"], "const A = ((-9223372036854775807) - 1) / (-1)\nfn main() -> i64 { return A }\n"),

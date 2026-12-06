@@ -19,31 +19,9 @@ FICSHC="${FICSHC:-$ROOT/build/ficshc}"
 WORK="$(mktemp -d /tmp/ficsh_s5.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
-COMPILER_SRCS=(
-    "$ROOT/compiler/common.fsc"
-    "$ROOT/compiler/host_linux.fsc"
-    "$ROOT/compiler/host_cpu_x64.fsc"
-    "$ROOT/compiler/types.fsc"
-    "$ROOT/compiler/lexer.fsc"
-    "$ROOT/compiler/ir.fsc"
-    "$ROOT/compiler/frontend_decl.fsc"
-    "$ROOT/compiler/frontend_expr.fsc"
-    "$ROOT/compiler/mem_audit.fsc"
-    "$ROOT/compiler/mem_rt.fsc"
-    "$ROOT/compiler/ir_opt.fsc"
-    "$ROOT/compiler/ra_core.fsc"
-    "$ROOT/compiler/enc_x64.fsc"
-    "$ROOT/compiler/backend_x64.fsc"
-    "$ROOT/compiler/enc_arm64.fsc"
-    "$ROOT/compiler/backend_arm64.fsc"
-    "$ROOT/compiler/emit_elf64.fsc"
-    "$ROOT/compiler/emit_pe64.fsc"
-    "$ROOT/compiler/sha256.fsc"
-    "$ROOT/compiler/emit_macho64.fsc"
-    "$ROOT/compiler/main.fsc"
-)
+COMPILER_SRCS=("$ROOT/compiler/ficshc.fsc")
 
-echo "[S5] 1/3 Compiling 21-file ficshc with --mem-warnings-as-errors (0 warnings gate)..."
+echo "[S5] 1/3 Compiling ficshc with --mem-warnings-as-errors (0 warnings gate)..."
 "$FICSHC" --mem-warnings-as-errors -O2 "${COMPILER_SRCS[@]}" -o "$WORK/ficshc_werror"
 
 echo "[S5] 2/3 Building ficshc_strict (--memory=strict -O2)..."

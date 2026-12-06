@@ -25,7 +25,7 @@ mkdir -p "$OUT/tmp_src"
 echo "Cross-compiling Win64 PE32+ verification bundle into $OUT..."
 
 # 0. Native Windows x86-64 compiler binary (ficshc.exe)
-WIN_COMP_SRCS="compiler/common.fsc compiler/host_win64.fsc compiler/host_cpu_x64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
+WIN_COMP_SRCS="compiler/ficshc.fsc"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast $WIN_COMP_SRCS -o "$OUT/ficshc.exe"
 if command -v python3 >/dev/null 2>&1 && [ -f tests/tools/audit_binaries.py ]; then
     python3 tests/tools/audit_binaries.py --pe "$OUT/ficshc.exe" --x64-baseline "$OUT/ficshc.exe"

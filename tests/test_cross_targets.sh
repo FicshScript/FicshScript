@@ -221,7 +221,7 @@ fn Java_com_ficsh_Bridge_allocCheck(env: *void, thiz: *void, n: i64) -> i64 {
 }
 EOF
 
-CORE_NO_HOST="compiler/common.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
+COMP_ENTRY="compiler/ficshc.fsc"
 
 # --- 3. x86_64-macos & aarch64-macos Mach-O builds (including Apple Silicon ficshc) ---
 ./build/ficshc --target=x86_64-macos -O2 "$OUT/cross_app.fsc" -o "$OUT/mac_x64_a"
@@ -234,13 +234,13 @@ cmp "$OUT/mac_x64_a" "$OUT/mac_x64_b"
 cmp "$OUT/mac_arm64_a" "$OUT/mac_arm64_b"
 ./build/ficshc --target=aarch64-macos --cpu=apple-m1 --shared --soname @rpath/libficsh.dylib -O2 "$OUT/cross_lib.fsc" -o "$OUT/libmac_arm64.dylib"
 
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_macos_a"
-./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 $CORE_NO_HOST compiler/host_macos.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_macos_b"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$COMP_ENTRY" -o "$OUT/ficshc_arm64_macos_a"
+./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 "$COMP_ENTRY" -o "$OUT/ficshc_arm64_macos_b"
 cmp "$OUT/ficshc_arm64_macos_a" "$OUT/ficshc_arm64_macos_b"
 
 # --- 4. aarch64-linux & aarch64-android ELF64 PIE / JNI .so builds ---
 ./build/ficshc --target=aarch64-linux --cpu=baseline -O2 "$OUT/cross_app.fsc" -o "$OUT/linux_arm64_app"
-./build/ficshc --target=aarch64-linux --cpu=baseline -O2 $CORE_NO_HOST compiler/host_linux_arm64.fsc compiler/host_cpu_arm64.fsc -o "$OUT/ficshc_arm64_linux"
+./build/ficshc --target=aarch64-linux --cpu=baseline -O2 "$COMP_ENTRY" -o "$OUT/ficshc_arm64_linux"
 ./build/ficshc --target=aarch64-android --cpu=baseline -Oz "$OUT/cross_app.fsc" -o "$OUT/android_app_oz"
 ./build/ficshc --target=aarch64-android --cpu=baseline --shared --soname libficsh_jni.so -Oz "$OUT/cross_lib.fsc" -o "$OUT/libficsh_jni.so"
 

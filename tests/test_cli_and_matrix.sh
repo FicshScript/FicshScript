@@ -707,7 +707,7 @@ done
 # 5. Extended S5 (ficshc_strict & ficshc_provenance self-hosting + cross-targets)
 #    & Self-host fixpoint across -O0, -O3, -Os, -Oz
 # =========================================================================
-COMP_SRCS="$ROOT/compiler/common.fsc $ROOT/compiler/host_linux.fsc $ROOT/compiler/host_cpu_x64.fsc $ROOT/compiler/types.fsc $ROOT/compiler/lexer.fsc $ROOT/compiler/ir.fsc $ROOT/compiler/frontend_decl.fsc $ROOT/compiler/frontend_expr.fsc $ROOT/compiler/mem_audit.fsc $ROOT/compiler/mem_rt.fsc $ROOT/compiler/ir_opt.fsc $ROOT/compiler/ra_core.fsc $ROOT/compiler/enc_x64.fsc $ROOT/compiler/backend_x64.fsc $ROOT/compiler/enc_arm64.fsc $ROOT/compiler/backend_arm64.fsc $ROOT/compiler/emit_elf64.fsc $ROOT/compiler/emit_pe64.fsc $ROOT/compiler/sha256.fsc $ROOT/compiler/emit_macho64.fsc $ROOT/compiler/main.fsc"
+COMP_SRCS="$ROOT/compiler/ficshc.fsc"
 
 for mode in strict provenance; do
     out=$("$FICSHC" -O2 "--memory=$mode" --mem-warnings-as-errors $COMP_SRCS -o "$WORK/ficshc_${mode}" 2>&1)
