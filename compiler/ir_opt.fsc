@@ -2803,7 +2803,10 @@ fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
                     if di >= 0 && di < i && g_ir[start + di].op == IROp.LNot && g_ir[start + di].a >= 0 {
                         let src_x = g_ir[start + di].a
                         if same_bb_no_clobber(start, di, i, src_x, -1) {
+                            let old_a = inst.a
                             inst.a = src_x
+                            if old_a >= 0 && old_a < vc && g_opt_use_cnt[old_a] > 0 { g_opt_use_cnt[old_a] -= 1 }
+                            if src_x >= 0 && src_x < vc { g_opt_use_cnt[src_x] += 1 }
                             if inst.op == IROp.BrZ { inst.op = IROp.BrNZ }
                             else                   { inst.op = IROp.BrZ }
                             pchg += 1
@@ -3032,6 +3035,7 @@ fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
                         var br_op: i64 = 0
                         var ltgt: i64 = -1
                         var invert_cmp: bool = false
+                        var cz_c: i64 = -1
                         if br < cnt && (g_ir[start + br].op == IROp.BrZ || g_ir[start + br].op == IROp.BrNZ) {
                             bv = g_ir[start + br].a
                             br_op = g_ir[start + br].op
@@ -3042,8 +3046,10 @@ fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
                             var cz_v: i64 = -1
                             if cmp_i.a >= 0 && cmp_i.b >= 0 && g_opt_def_cnt[cmp_i.b] == 1 && g_opt_is_const[cmp_i.b] != 0 && g_opt_cval[cmp_i.b] == 0 {
                                 cz_v = cmp_i.a
+                                cz_c = cmp_i.b
                             } else if cmp_i.a >= 0 && cmp_i.b >= 0 && g_opt_def_cnt[cmp_i.a] == 1 && g_opt_is_const[cmp_i.a] != 0 && g_opt_cval[cmp_i.a] == 0 {
                                 cz_v = cmp_i.b
+                                cz_c = cmp_i.a
                             }
                             if cz_v >= 0 {
                                 var br2 = br + 1
@@ -3057,7 +3063,28 @@ fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
                                 }
                             }
                         }
-                        if bv >= 0 && ltgt >= 0 && ltgt < lcnt && ltgt != l_join {
+                        // Threading jumps over everything between L_join and the branch: only unused constants
+                        // or the single-use zero constant feeding the join's own Eq/Ne compare may sit there;
+                        // anything else (e.g. `mask = -1` ahead of `s != null`, or overwriting `bv`) would be
+                        // skipped on the redirected edge.
+                        var thr_ok: bool = true
+                        var tsp = lpos + 1
+                        while tsp < br {
+                            let tsi = &g_ir[start + tsp]
+                            if tsi.op == IROp.ConstI {
+                                if tsi.dst < 0 || tsi.dst >= vc {
+                                    thr_ok = false
+                                    break
+                                }
+                                let by_cmp = cz_c >= 0 && tsi.dst == cz_c && tsi.dst != bv
+                                if !(g_opt_use_cnt[tsi.dst] == 0 || (g_opt_use_cnt[tsi.dst] == 1 && by_cmp)) {
+                                    thr_ok = false
+                                    break
+                                }
+                            }
+                            tsp += 1
+                        }
+                        if thr_ok && bv >= 0 && ltgt >= 0 && ltgt < lcnt && ltgt != l_join {
                             var bk = i - 1
                             var found_k: bool = false
                             var kval: i64 = 0
@@ -3084,6 +3111,7 @@ fn opt_cfg_cleanup_fn(fi: i64) -> i64 {
                                 if invert_cmp { cond_nz = !cond_nz }
                                 if (br_op == IROp.BrZ && !cond_nz) || (br_op == IROp.BrNZ && cond_nz) {
                                     g_ir[start + i].imm = ltgt
+                                    g_stat_cfg_thread += 1
                                     pchg += 1
                                 }
                             }
@@ -3271,13 +3299,35 @@ fn opt_range_cmp_fn(fi: i64) -> i64 {
             i += 1; continue
         }
 
-        var x2: i64 = -1; var cv2: i64 = 0; var fl2: bool = false
+        var x2: i64 = -1; var cv2: i64 = 0; var fl2: bool = false; var c2_reg: i64 = -1
         if c2.a == x1 && c2.b >= 0 && g_opt_def_cnt[c2.b] == 1 && g_opt_is_const[c2.b] != 0 {
-            x2 = c2.a; cv2 = g_opt_cval[c2.b]; fl2 = false
+            x2 = c2.a; cv2 = g_opt_cval[c2.b]; fl2 = false; c2_reg = c2.b
         } else if c2.b == x1 && c2.a >= 0 && g_opt_def_cnt[c2.a] == 1 && g_opt_is_const[c2.a] != 0 {
-            x2 = c2.b; cv2 = g_opt_cval[c2.a]; fl2 = true
+            x2 = c2.b; cv2 = g_opt_cval[c2.a]; fl2 = true; c2_reg = c2.a
         }
         if x2 != x1 { i += 1; continue }
+
+        // Only unused ConstIs or c2's own single-use constant may sit between b1 and i2;
+        // any other ConstI (e.g. conditional `g = 7` after the first bound check) must not be
+        // hoisted above or bypassed by the combined range branch.
+        var skip_ok: bool = true
+        var skp = b1 + 1
+        while skp < i2 {
+            let ski = &g_ir[start + skp]
+            if ski.op == IROp.ConstI {
+                if ski.dst < 0 || ski.dst >= vc {
+                    skip_ok = false
+                    break
+                }
+                let own_c2 = ski.dst == c2_reg && g_opt_def_cnt[ski.dst] == 1 && g_opt_use_cnt[ski.dst] == 1
+                if !(g_opt_use_cnt[ski.dst] == 0 || own_c2) {
+                    skip_ok = false
+                    break
+                }
+            }
+            skp += 1
+        }
+        if !skip_ok { i += 1; continue }
 
         var is_lo1: i64 = 0; var is_u1: i64 = 0; var bd1: i64 = 0
         var is_lo2: i64 = 0; var is_u2: i64 = 0; var bd2: i64 = 0
@@ -3319,16 +3369,6 @@ fn opt_range_cmp_fn(fi: i64) -> i64 {
     while i < cnt {
         if fi_k < nf && i == f_start[fi_k] {
             let end_k = f_end[fi_k]
-            // Preserve any ConstI instructions that sat between b1 and i2 in case other uses reference them
-            var m = i
-            while m <= end_k {
-                if g_ir[start + m].op == IROp.ConstI {
-                    let ci_inst = g_ir[start + m]
-                    let ni = ir_emit(ci_inst.op, ci_inst.dst, ci_inst.a, ci_inst.b, ci_inst.imm, ci_inst.tid)
-                    g_ir[ni].aux = ci_inst.aux; g_ir[ni].sret = ci_inst.sret; g_ir[ni].line = ci_inst.line
-                }
-                m += 1
-            }
             let c_lo = vc; vc += 1
             let diff = vc; vc += 1
             let c_w  = vc; vc += 1
@@ -9258,6 +9298,22 @@ fn opt_autovec_reduce_once(fi: i64) -> i64 {
         }
         if g_opt_def_cnt[ld_v] != 1 || g_opt_use_cnt[ld_v] != 1 { h += 1; continue }
 
+        // Only unused ConstIs or the single-use `1` feeding `iv += 1` may live in the body;
+        // any other ConstI (e.g. `ran = 1`, `s = 0`, or an in-loop `bound_v` def) would be
+        // skipped by the vector loop or read uninitialized in the preheader.
+        let iv_c1 = g_ir[start + iv_pos].b
+        k = h + 1
+        while k < cdi {
+            let ci = &g_ir[start + k]
+            if ci.op == IROp.ConstI {
+                if ci.dst < 0 || ci.dst >= vc { ok = false; break }
+                let own_inc = ci.dst == iv_c1 && g_opt_def_cnt[ci.dst] == 1 && g_opt_use_cnt[ci.dst] == 1
+                if !(g_opt_use_cnt[ci.dst] == 0 || own_inc) { ok = false; break }
+            }
+            k += 1
+        }
+        if !ok { h += 1; continue }
+
         // Verify iv is initialized to non-negative ConstI/Mov-const prior to h
         var out_defs: i64 = 0
         k = 0
@@ -12230,6 +12286,21 @@ fn opt_switch_tables_fn(fi: i64) -> i64 {
                 break
             }
 
+            // The jump table bypasses everything between the chain's previous branch and this test.
+            // Only this test's own single-use constants (Nop'd below) may live there; any other ConstI
+            // (e.g. `var g = 7` at the top of an else block) would be skipped on every switch path.
+            var byp_ok: bool = true
+            var byp: i64 = cur_scan
+            while byp < eq_pos {
+                if g_ir[start + byp].op == IROp.ConstI {
+                    let own_c = byp == cp && cv >= 0 && g_opt_use_cnt[cv] == 1
+                    let own_lo = byp == lo_cp && lo_v_reg >= 0 && g_opt_use_cnt[lo_v_reg] == 1
+                    if !own_c && !own_lo { byp_ok = false; break }
+                }
+                byp += 1
+            }
+            if !byp_ok { break }
+
             if n_tests >= 510 || n_cases + rng_w + 1 > 256 || n_blks >= 255 { break }
             let bi = &g_ir[start + bp]
 
@@ -12440,6 +12511,7 @@ fn opt_switch_tables_fn(fi: i64) -> i64 {
                             }
                             ti += 1
                         }
+                        g_stat_switch_tbl += 1
                         changed += 1
                     }
                 }
@@ -12522,13 +12594,34 @@ fn opt_bitmask_or_fn(fi: i64) -> i64 {
             if s >= cnt { break }
             let eqi = &g_ir[start + s]
             if eqi.op != IROp.Eq || eqi.dst < 0 || g_opt_use_cnt[eqi.dst] != 1 || type_is_float(eqi.tid) { break }
-            var ci_v: i64 = 0; var ok_c: bool = false
+            var ci_v: i64 = 0; var ok_c: bool = false; var ci_reg: i64 = -1
             if eqi.a == scrut && eqi.b >= 0 && g_opt_def_cnt[eqi.b] == 1 && g_opt_is_const[eqi.b] != 0 {
-                ci_v = g_opt_cval[eqi.b]; ok_c = true
+                ci_v = g_opt_cval[eqi.b]; ok_c = true; ci_reg = eqi.b
             } else if eqi.b == scrut && eqi.a >= 0 && g_opt_def_cnt[eqi.a] == 1 && g_opt_is_const[eqi.a] != 0 {
-                ci_v = g_opt_cval[eqi.a]; ok_c = true
+                ci_v = g_opt_cval[eqi.a]; ok_c = true; ci_reg = eqi.a
             }
             if !ok_c { break }
+            // Only unused ConstIs or this compare's own single-use constant may sit between the
+            // previous branch and eqi; any other ConstI (e.g. `g = 7` between tests) must not be
+            // bypassed or hoisted above the combined bitmask check.
+            var skip_ok: bool = true
+            var skp = cur
+            while skp < s {
+                let ski = &g_ir[start + skp]
+                if ski.op == IROp.ConstI {
+                    if ski.dst < 0 || ski.dst >= vc {
+                        skip_ok = false
+                        break
+                    }
+                    let own_ci = ski.dst == ci_reg && g_opt_def_cnt[ski.dst] == 1 && g_opt_use_cnt[ski.dst] == 1
+                    if !(g_opt_use_cnt[ski.dst] == 0 || own_ci) {
+                        skip_ok = false
+                        break
+                    }
+                }
+                skp += 1
+            }
+            if !skip_ok { break }
             var bp = s + 1
             while bp < cnt && g_ir[start + bp].op == IROp.Nop { bp += 1 }
             if bp >= cnt { break }
@@ -12598,16 +12691,6 @@ fn opt_bitmask_or_fn(fi: i64) -> i64 {
     while k < cnt {
         if mi < nm && k == m_start[mi] {
             let ek = m_end[mi]
-            // Preserve any ConstI instructions inside [k..ek] in case external uses reference them
-            var r = k
-            while r <= ek {
-                if g_ir[start + r].op == IROp.ConstI {
-                    let ci_inst = g_ir[start + r]
-                    let ni = ir_emit(ci_inst.op, ci_inst.dst, ci_inst.a, ci_inst.b, ci_inst.imm, ci_inst.tid)
-                    g_ir[ni].aux = ci_inst.aux; g_ir[ni].sret = ci_inst.sret; g_ir[ni].line = ci_inst.line
-                }
-                r += 1
-            }
             var miss_t = m_miss_lbl[mi]
             var need_miss_lbl: bool = false
             if miss_t < 0 {
