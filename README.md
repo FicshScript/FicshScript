@@ -50,7 +50,7 @@ FicshScript source files use the `.fsc` extension. The older `.fs` extension, wh
 
 ### Building from source
 
-FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.2.0.0`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
+FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.2.0.1`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
 
 ```bash
 # Fetch the SHA-256-verified previous release and self-host stage2 == stage3
