@@ -589,7 +589,8 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
 def check_required_tools(req_csv: str) -> List[str]:
     missing = []
     for tok in [t.strip() for t in req_csv.split(",") if t.strip()]:
-        if not shutil.which(tok):
+        alts = [a.strip() for a in tok.split("|") if a.strip()]
+        if not any(shutil.which(a) for a in alts):
             missing.append(tok)
     return missing
 
