@@ -152,7 +152,8 @@ Fields: `base: *u8`, `pos: i64`, `cap: i64`.
 
 | Signature | Behavior |
 |---|---|
-| `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` | Copies `len` bytes (word-at-a-time fast path plus byte tail). |
+| `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` | Copies `len` bytes using a SIMD/word fast path; **`dst` and `src` ranges must not overlap** (use `mem_move_bytes` for overlapping ranges). |
+| `mem_move_bytes(dst: *u8, src: *const u8, len: i64)` | Overlap-safe copy of `len` bytes from `src` to `dst` (handles `dst < src`, `dst > src`, and disjoint ranges). |
 | `mem_set_bytes(dst: *u8, val: u8, len: i64)` | Fills `len` bytes at `dst` with `val`. |
 | `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64` | Unsigned lexicographical comparison (`< 0`, `0`, `> 0`). |
 | `str_len(s: *const u8) -> i64` | Length of a NUL-terminated byte string. |

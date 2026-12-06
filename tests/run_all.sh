@@ -111,7 +111,8 @@ for mode in fast strict; do
         for tsrc in \
             tests/test_opt_switch_table_const.fsc \
             tests/test_opt_cfg_threading_const.fsc \
-            tests/test_opt_const_skip_audit.fsc
+            tests/test_opt_const_skip_audit.fsc \
+            tests/test_mem_move_overlap.fsc
         do
             tbase=$(basename "$tsrc" .fsc)
             ./build/ficshc $ol --memory=$mode "$tsrc" -o "build/${tbase}_${mode}_${ol}"
@@ -119,8 +120,8 @@ for mode in fast strict; do
         done
     done
 done
-rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_*
-echo "  ok: ConstI-skip optimizer regressions passed across -O0..-Oz (fast & strict)"
+rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_* build/test_mem_move_overlap_*
+echo "  ok: ConstI-skip optimizer & mem_move_bytes overlap regressions passed across -O0..-Oz (fast & strict)"
 for cpu in baseline x86-64-v2 x86-64-v3 native; do
     ./build/ficshc -O2 --cpu=$cpu tests/test_autovec.fsc -o build/test_autovec_$cpu
     if [ "$cpu" = "baseline" ] || [ "$cpu" = "native" ] || \
