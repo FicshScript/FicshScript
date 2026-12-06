@@ -154,7 +154,11 @@ def run_one_seed(seed: int, args, env_caps: dict):
             if rc != 0:
                 fails.append(f"FAIL [ARM64-COMPILE] seed={seed}: {err[:200]}")
             else:
-                rc, out, err = run_cmd([env_caps["qemu_arm64"], a64], timeout=20)
+                qcmd = [env_caps["qemu_arm64"]]
+                sysroot = os.environ.get("QEMU_LD_PREFIX") or ("/usr/aarch64-linux-gnu" if os.path.isdir("/usr/aarch64-linux-gnu") else "")
+                if sysroot:
+                    qcmd.extend(["-L", sysroot])
+                rc, out, err = run_cmd(qcmd + [a64], timeout=20)
                 if rc != 0 or (ref_out is not None and norm_hex(out) != ref_out):
                     fails.append(f"FAIL [ARM64-DIFF] seed={seed}: rc={rc} got='{norm_hex(out)}' ref='{ref_out}' {err[:120]}")
                 else:

@@ -436,7 +436,8 @@ def run_declarative_test(
                                 exec_prefix = [binp]
                             elif tgt == "aarch64-linux":
                                 if HOST_QEMU_ARM64:
-                                    exec_prefix = [HOST_QEMU_ARM64, binp]
+                                    sysroot = os.environ.get("QEMU_LD_PREFIX") or ("/usr/aarch64-linux-gnu" if os.path.isdir("/usr/aarch64-linux-gnu") else "")
+                                    exec_prefix = ([HOST_QEMU_ARM64, "-L", sysroot, binp] if sysroot else [HOST_QEMU_ARM64, binp])
                                 else:
                                     continue
                             elif tgt == "x86_64-windows":
@@ -593,7 +594,13 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
     # Pillar: abi_codegen + cross_targets
     add_if_exists("cross_targets", "abi_codegen", "tests/test_cross_targets.sh", [], 180)
     add_if_exists("abi_c_interop", "abi_codegen", "tests/abi_codegen/test_abi_c_interop.py", ["--ficshc", ficshc] + (["--require-tools"] if require_tools else []), 180)
-    add_if_exists("qemu_arm64_exec", "abi_codegen", "tests/abi_codegen/test_arm64_qemu.py", ["--ficshc", ficshc] + (["--require-qemu"] if require_tools and HOST_QEMU_ARM64 else []), 240)
+    a64_flags = ["--ficshc", ficshc]
+    if require_tools:
+        if HOST_QEMU_ARM64:
+            a64_flags.append("--require-qemu")
+        if shutil.which("llvm-objdump") or shutil.which("aarch64-linux-gnu-objdump"):
+            a64_flags.append("--require-tools")
+    add_if_exists("qemu_arm64_exec", "abi_codegen", "tests/abi_codegen/test_arm64_qemu.py", a64_flags, 240)
 
     # Pillar: stdlib differential math ULP oracle
     add_if_exists("stdlib_math_ulp", "stdlib", "tests/stdlib/test_math_ulp.py", ["--ficshc", ficshc], 120)

@@ -5,6 +5,7 @@
 ## Verification
 
 - [ ] `./tests/run_all.sh` passes locally (self-hosting `stage2 == stage3` fixpoint, baseline ISA checks, memory modes, multithreading suites, fuzzer, and cross-target audit)
+- [ ] `./tests/run_tests.sh --tier=pr` passes locally (red-team C11 differential/EMI/chaos fuzzers, optimizer/verifier bypasses, C-ABI interop, math ULP oracle, and toolchain matrix)
 - [ ] `./tests/build_win64_suite.sh build/win64_ci` and `./tests/build_macos_suite.sh build/macos_ci` succeed (if compiler, `std/`, runtime, or tests changed)
 - [ ] New source files include the FSPL-1.0 license header (and Section 5.2 Runtime Component notice if in `std/` or runtime support)
 

@@ -27,7 +27,9 @@ echo "Cross-compiling Win64 PE32+ verification bundle into $OUT..."
 # 0. Native Windows x86-64 compiler binary (ficshc.exe)
 WIN_COMP_SRCS="compiler/common.fsc compiler/host_win64.fsc compiler/host_cpu_x64.fsc compiler/types.fsc compiler/lexer.fsc compiler/ir.fsc compiler/frontend_decl.fsc compiler/frontend_expr.fsc compiler/mem_audit.fsc compiler/mem_rt.fsc compiler/ir_opt.fsc compiler/ra_core.fsc compiler/enc_x64.fsc compiler/backend_x64.fsc compiler/enc_arm64.fsc compiler/backend_arm64.fsc compiler/emit_elf64.fsc compiler/emit_pe64.fsc compiler/sha256.fsc compiler/emit_macho64.fsc compiler/main.fsc"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast $WIN_COMP_SRCS -o "$OUT/ficshc.exe"
-if command -v objdump >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && [ -f tests/tools/audit_binaries.py ]; then
+    python3 tests/tools/audit_binaries.py --pe "$OUT/ficshc.exe" --x64-baseline "$OUT/ficshc.exe"
+elif command -v objdump >/dev/null 2>&1; then
     FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
     if objdump -d "$OUT/ficshc.exe" | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
         echo "FAIL: non-baseline instruction detected in $OUT/ficshc.exe" >&2
@@ -35,24 +37,61 @@ if command -v objdump >/dev/null 2>&1; then
     fi
 fi
 
-# 1. Core & Win64 ABI / generics / struct return / __chkstk
+# 1. Core & Win64 ABI / generics / struct return / __chkstk / language / RA / optimizer
 ./build/ficshc -O2 --target=x86_64-windows tests/test_win64.fsc -o "$OUT/test_win64.exe"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_abi_win64.fsc -o "$OUT/test_abi_win64_fast.exe"
 ./build/ficshc -O2 --target=x86_64-windows --memory=off  tests/test_abi_win64.fsc -o "$OUT/test_abi_win64_off.exe"
+./build/ficshc -O2 --target=x86_64-windows tests/test_ir_opts.fsc -o "$OUT/test_ir_opts.exe"
+./build/ficshc -O2 --target=x86_64-windows tests/test_ra_pressure.fsc -o "$OUT/test_ra_pressure.exe"
+./build/ficshc -O2 --target=x86_64-windows tests/test_lang_codegen_edges.fsc -o "$OUT/test_lang_codegen_edges.exe"
+./build/ficshc -O2 --target=x86_64-windows tests/lang/test_26_2_uncovered_features.fsc -o "$OUT/test_26_2_uncovered.exe"
+./build/ficshc -O2 --target=x86_64-windows tests/abi_codegen/test_ra_torture.fsc -o "$OUT/test_ra_torture.exe"
 
-# 2. Stdlib across all 4 memory modes + -O3 and -Oz
+# Multi-page (>128 KiB) Win64 __chkstk stack probe test
+cat << 'EOF' > "$OUT/tmp_src/test_win64_chkstk.fsc"
+@inline(never)
+fn probe_big_frame(seed: u8) -> i64 {
+    var big: [147456]u8
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 147456 {
+        big[i] = ((i & 63) as u8) + seed
+        i += 4096
+    }
+    big[147455] = seed
+    i = 0
+    while i < 147456 {
+        sum += big[i] as i64
+        i += 4096
+    }
+    return sum + (big[147455] as i64)
+}
+fn main() -> i64 {
+    let r = probe_big_frame(3u8)
+    // 36 page touches (all i%64==0 -> value 3) + 1 final byte (3) = 37 * 3 = 111
+    if r != 111 { return 1 }
+    return 0
+}
+EOF
+./build/ficshc -O2 --target=x86_64-windows --memory=fast "$OUT/tmp_src/test_win64_chkstk.fsc" -o "$OUT/test_win64_chkstk.exe"
+
+# 2. Stdlib, networking (WinSock2), golden f64 formatting, and extended stdlib
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --target=x86_64-windows --memory=$mode tests/test_std_win64.fsc -o "$OUT/test_std_win64_${mode}.exe"
 done
 ./build/ficshc -O3 --target=x86_64-windows --memory=fast tests/test_std_win64.fsc -o "$OUT/test_std_win64_o3.exe"
 ./build/ficshc -Oz --target=x86_64-windows --memory=fast tests/test_std_win64.fsc -o "$OUT/test_std_win64_oz.exe"
+./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_net_win64.fsc -o "$OUT/test_net_win64.exe"
+./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_std_f64_print.fsc -o "$OUT/test_std_f64_print.exe"
+./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_std_extended.fsc -o "$OUT/test_std_extended.exe"
 
-# 3. Multithreading litmus suite (fast & off)
+# 3. Multithreading litmus & atomics/IRIW suite
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_litmus.fsc -o "$OUT/test_mt_litmus_fast.exe"
 ./build/ficshc -O2 --target=x86_64-windows --memory=off  tests/test_mt_litmus.fsc -o "$OUT/test_mt_litmus_off.exe"
+./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/concurrency/test_atomics_and_iriw_litmus.fsc -o "$OUT/test_atomics_litmus.exe"
 
-# 4. Multithreading 8-thread stress suite across all 4 memory modes
-for mode in fast strict provenance off; do
+# 4. Multithreading 8-thread stress suite across ALL 6 memory modes
+for mode in fast strict provenance tsan full off; do
     ./build/ficshc -O2 --target=x86_64-windows --memory=$mode tests/test_mt_stress.fsc -o "$OUT/test_mt_stress_${mode}.exe"
 done
 
@@ -110,6 +149,43 @@ fn main() -> i64 {
 }
 EOF
 ./build/ficshc -O2 --target=x86_64-windows --memory=provenance --no-mem-audit "$OUT/tmp_src/trap_prov.fsc" -o "$OUT/trap_prov.exe"
+
+cat << 'EOF' > "$OUT/tmp_src/trap_uninit.fsc"
+import std.mem
+@inline(never)
+fn read_byte(p: *u8) -> i64 { return p[0] as i64 }
+fn main() -> i64 {
+    let p = heap_alloc(64)
+    let v = read_byte(p)
+    heap_free(p)
+    return v
+}
+EOF
+./build/ficshc -O2 --target=x86_64-windows --memory=strict --no-mem-audit "$OUT/tmp_src/trap_uninit.fsc" -o "$OUT/trap_uninit.exe"
+
+cat << 'EOF' > "$OUT/tmp_src/trap_stack_oob.fsc"
+import std.mem
+@inline(never)
+fn smash(p: *u8, n: i64) { mem_set_bytes(p, 0x5Au8, n) }
+fn main() -> i64 {
+    var a: [32]u8
+    smash(&a[0], 48)
+    return a[0] as i64
+}
+EOF
+./build/ficshc -O2 --target=x86_64-windows --memory=strict --no-mem-audit "$OUT/tmp_src/trap_stack_oob.fsc" -o "$OUT/trap_stack_oob.exe"
+
+cat << 'EOF' > "$OUT/tmp_src/trap_cfi.fsc"
+fn callee1(a: i64) -> i64 { return a + 1 }
+@inline(never)
+fn call2(f: fn(i64, i64) -> i64) -> i64 { return f(10, 20) }
+fn main() -> i64 {
+    let f1: fn(i64) -> i64 = callee1
+    let f2: fn(i64, i64) -> i64 = f1 as fn(i64, i64) -> i64
+    return call2(f2)
+}
+EOF
+./build/ficshc -O2 --target=x86_64-windows --memory=strict --no-mem-audit "$OUT/tmp_src/trap_cfi.fsc" -o "$OUT/trap_cfi.exe"
 
 # 7. Multithreading benchmark
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast benchmarks/bench_mt.fsc -o "$OUT/bench_mt_fast.exe"

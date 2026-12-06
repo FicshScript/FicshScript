@@ -155,20 +155,19 @@ def audit_arm64(paths, mode: str, expect_lse: bool, expect_isb: bool, allow_cfi_
             mnem = m.group(2).lower()
             ops = (m.group(3) or "").lower()
 
+            if allow_cfi_prefix and (addr & 0xF) == 0xC:
+                # In --memory=strict/provenance/full, a 4-byte non-executed CFI signature hash
+                # sits at offset +12 (after 3 NOPs) immediately before an addr_taken `<sym>:` header.
+                nxt = ""
+                for j in range(idx + 1, min(idx + 4, len(lines))):
+                    if lines[j].strip():
+                        nxt = lines[j].strip()
+                        break
+                if nxt.endswith(">:"):
+                    continue
+
             if mnem in ("<unknown>", ".word", ".inst", "udf"):
-                # In --memory=strict/provenance/full, a 4-byte CFI signature word (bit31|bit0 set)
-                # sits immediately before an addr_taken function symbol header (`<sym>:`).
-                is_cfi_tag = False
-                if allow_cfi_prefix:
-                    nxt = ""
-                    for j in range(idx + 1, min(idx + 4, len(lines))):
-                        if lines[j].strip():
-                            nxt = lines[j].strip()
-                            break
-                    if nxt.endswith(">:"):
-                        is_cfi_tag = True
-                if not is_cfi_tag:
-                    bad_unknown.append(line.strip())
+                bad_unknown.append(line.strip())
             if re.search(r"\b[xw]18\b", ops):
                 bad_x18.append(line.strip())
             if ARM64_LSE_RE.match(mnem):

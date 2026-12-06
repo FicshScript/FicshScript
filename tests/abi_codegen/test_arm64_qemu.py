@@ -67,6 +67,11 @@ def main() -> int:
     if args.require_qemu and not qemu:
         print("FAIL: --require-qemu set but qemu-aarch64-static/qemu-aarch64 not found", file=sys.stderr)
         return 1
+    qemu_cmd = [qemu] if qemu else []
+    if qemu:
+        sysroot = os.environ.get("QEMU_LD_PREFIX") or ("/usr/aarch64-linux-gnu" if os.path.isdir("/usr/aarch64-linux-gnu") else "")
+        if sysroot:
+            qemu_cmd.extend(["-L", sysroot])
 
     work = tempfile.mkdtemp(prefix="ficsh_arm64_")
     passes = 0
@@ -104,7 +109,7 @@ def main() -> int:
 
                 if qemu:
                     # Only run LSE binaries if QEMU supports ARMv8.1 LSE (QEMU default max CPU does)
-                    rc, _, err = run_cmd([qemu, outb], timeout=60)
+                    rc, _, err = run_cmd(qemu_cmd + [outb], timeout=60)
                     if rc != want_rc:
                         print(f"FAIL [ARM64-QEMU {rel} {cpu}]: expected rc={want_rc}, got rc={rc} | {err[:200]}")
                         fails += 1
@@ -124,7 +129,7 @@ def main() -> int:
                     print(f"FAIL [ARM64-TRAP-COMPILE {name}]: {err[:200]}")
                     fails += 1
                     continue
-                rc, _, err = run_cmd([qemu, tbin], timeout=20)
+                rc, _, err = run_cmd(qemu_cmd + [tbin], timeout=20)
                 if rc != 134:
                     print(f"FAIL [ARM64-TRAP-QEMU {name}]: expected rc=134, got rc={rc} | {err[:160]}")
                     fails += 1
