@@ -1,5 +1,23 @@
 # Changelog
 
+## 26.2.1.1 (2026-12-07)
+
+### Static Memory Audit & Concurrency Fixes
+- **Fixed inferred allocator sizing (`compiler/audit/summaries.fsc`, `helpers.fsc`, `fn_mem_calls.fsc`, `compiler/mem_rt/hooks.fsc`):** stopped treating caller argument 0/1 as the byte size of helpers inferred to return fresh allocations or reallocations (which caused false `mem_oob` and `mem_ffi` errors). Interprocedural summaries now track returned allocation size as a constant (`sizeof(T)`), an affine parameter expression (`param * scale + add`), or unknown (no compile-time bounds verdict), composing transitively through multi-level wrappers.
+- **Fixed CFG-sensitive parameter free summaries (`compiler/audit/summaries.fsc`):** replaced the flat branch-flag check with a path-sensitive CFG parameter-effect solver (`ma_peff_cfg`) that infers `MUST_FREE` whenever every reachable return path frees the parameter (including after branches and through null-guarded free wrappers), eliminating false `mem_leak` findings at ownership hand-offs while preserving mutual-recursion SCC soundness.
+- **Fixed return-conditional parameter free summaries (`compiler/audit/summaries.fsc`, `fn_prep.fsc`, `fn_mem_calls.fsc`, `fn_exit.fsc`):** helpers that free an argument only on a `false`/`0` (or non-zero) return value now record their condition (`g_ma_sum_peff_when`) and refine caller branch edges (freed on the error edge, live on the continuing edge), eliminating false `mem_uaf`, `mem_double_free`, and `mem_leak` diagnostics after checking the return value.
+- **Fixed realloc-wrapper failure-path tracking (`compiler/audit/summaries.fsc`, `helpers.fsc`, `fn_mem_calls.fsc`):** inferred `heap_realloc` wrappers are now summarized as `MA_PEFF_REALLOC` (consuming the old pointer only when the return value is non-null) so freeing the old block on `null` no longer triggers a false `mem_double_free`, while freeing the old block after a successful realloc is still caught.
+- **Fixed per-path CFG locksets in concurrency race detection (`compiler/audit/concurrency_detect.fsc`):** replaced the flat linear `held_lck_h` stack with a per-block MUST-held lock bitmask CFG fixpoint (`ma_conc_compute_blk_locks`, using intersection at merges and `try_lock` branch refinement), so early `mutex_unlock` + `return` paths inside loops/branches no longer clear the held lock on continuing paths and cause false `mem_race` errors.
+
+### Optimizer Bug Fixes
+- **Fixed `-O2 --memory=strict` / `--memory=provenance` compiler SIGSEGV (`compiler/opt/range_version.fsc`):** guarded `g_lp_def[a_iv]` in `opt_spec_range_version_once` with `pat_a_ok` so a failed Pattern A match no longer reads `g_lp_def[-1]`, and added defensive non-negative index guards in `opt_spec_range_version_once`. Verified the full compiler self-hosted with `--memory=strict` across the regression, fuzz, adversarial, and stress suites.
+
+### Standard Library
+- **Added `chan_len[T](ch: *Channel[T]) -> i64` to `std.sync`:** returns the buffered item count (masking `CHAN_CLOSED_BIT`, clamped to `[0, ch.cap]`; exact when quiescent, approximate under concurrency). Documented in `docs/stdlib.md` and `docs/agent_guide.md`.
+
+### Tests
+- Added positive (across `-O0`/`-O2` and `fast`/`strict` with `--mem-warnings-as-errors`) and negative regression tests for all five static-audit fixes to `tests/test_mem_audit.sh`, added `tests/test_opt_range_version_pat_a_fail.fsc` (strict + provenance at `-O2`) to `tests/run_all.sh`, and added `chan_len[T]` coverage to `tests/test_std_full.fsc` and `tests/test_std_sync_try_edges.fsc`.
+
 ## 26.2.1.0 (2026-12-06)
 
 ### Compiler Architecture
