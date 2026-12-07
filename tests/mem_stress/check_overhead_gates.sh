@@ -118,12 +118,27 @@ for m in off fast strict provenance; do
     "$FICSHC" -I "$ROOT" -O2 "--memory=$m" "$ROOT/benchmarks/bench_mem_modes.fsc" -o "$WORK/bm_$m"
 done
 
+PIN_CMD=()
+if command -v taskset >/dev/null 2>&1; then
+    PIN_CMD=(taskset -c 0)
+fi
+
 OFF_LIST=""; FAST_LIST=""; STRICT_LIST=""; PROV_LIST=""
+for m in off fast strict provenance; do
+    "${PIN_CMD[@]}" "$WORK/bm_$m" >/dev/null
+done
 for r in $(seq 1 15); do
-    OFF_LIST="$OFF_LIST $("$WORK/bm_off" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-    FAST_LIST="$FAST_LIST $("$WORK/bm_fast" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-    STRICT_LIST="$STRICT_LIST $("$WORK/bm_strict" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-    PROV_LIST="$PROV_LIST $("$WORK/bm_provenance" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+    if [ $((r % 2)) -eq 1 ]; then
+        OFF_LIST="$OFF_LIST $("${PIN_CMD[@]}" "$WORK/bm_off" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        FAST_LIST="$FAST_LIST $("${PIN_CMD[@]}" "$WORK/bm_fast" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        STRICT_LIST="$STRICT_LIST $("${PIN_CMD[@]}" "$WORK/bm_strict" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        PROV_LIST="$PROV_LIST $("${PIN_CMD[@]}" "$WORK/bm_provenance" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+    else
+        PROV_LIST="$PROV_LIST $("${PIN_CMD[@]}" "$WORK/bm_provenance" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        STRICT_LIST="$STRICT_LIST $("${PIN_CMD[@]}" "$WORK/bm_strict" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        FAST_LIST="$FAST_LIST $("${PIN_CMD[@]}" "$WORK/bm_fast" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+        OFF_LIST="$OFF_LIST $("${PIN_CMD[@]}" "$WORK/bm_off" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
+    fi
 done
 med_of() { echo "$1" | tr ' ' '\n' | grep -v '^$' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}'; }
 
