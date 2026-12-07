@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0 -> 26.2.1.0) and
+"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0 -> 26.2.1.0 -> 26.2.1.3) and
 6-toolchain (FicshScript, GCC, Clang, Rust, Go, V) 24-workload benchmark suite.
 """
 
@@ -34,7 +34,7 @@ SUITE_DIR = ROOT / "benchmarks" / "suite"
 MANIFEST_PATH = SUITE_DIR / "manifest.json"
 LEGACY_GIT_REV = "afd68ac"
 
-DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0", "26.2.1.0"]
+DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0", "26.2.1.0", "26.2.1.3"]
 LEGACY_VERSIONS = {"26.1.0.1", "26.1.2.2"}
 
 
@@ -388,7 +388,7 @@ def main():
     ap = argparse.ArgumentParser(description="Run unified FicshScript evolution + 6-language 24-workload suite")
     ap.add_argument("--versions", default=",".join(DEFAULT_VERSIONS))
     ap.add_argument("--local-version", action="append", default=[],
-                    help="Map a version to a local ficshc binary as VER=PATH (e.g. 26.2.1.0=./build/ficshc)")
+                    help="Map a version to a local ficshc binary as VER=PATH (e.g. 26.2.1.3=./build/ficshc)")
     ap.add_argument("--merge-from", default="",
                     help="Preserve existing workload/compiler records from a prior evolution JSON")
     ap.add_argument("--only-versions", default="",
@@ -398,7 +398,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=25.0)
     ap.add_argument("--workloads", default="")
     ap.add_argument("--retime-json", default="", help="Reuse already-compiled binaries and compile stats from an existing JSON")
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_evolution"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_evolution"))
     args = ap.parse_args()
 
     prev_compile_map = {}

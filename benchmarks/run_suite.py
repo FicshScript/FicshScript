@@ -250,7 +250,7 @@ def main():
     ap.add_argument("--trials", type=int, default=5, help="Number of timed interleaved rounds")
     ap.add_argument("--compile-reps", type=int, default=3, help="Compile timing repetitions")
     ap.add_argument("--smoke", action="store_true", help="Compile + validate checksums only (1 trial)")
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_full"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_full"))
     args = ap.parse_args()
 
     manifest = json.loads(MANIFEST_PATH.read_text())

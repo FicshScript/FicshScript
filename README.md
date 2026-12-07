@@ -15,7 +15,22 @@
 
 FicshScript is a standalone, self-hosted systems programming language and native compiler (`ficshc`). It generates x86-64 and AArch64 machine code directly to native executables and shared libraries without GCC, Clang, LLVM, an external assembler, or an external linker.
 
-The language keeps C-style low-level control: raw pointers with unrestricted aliasing, explicit manual memory management, packed/aligned structs, inline assembly, SIMD vectors, and OS-thread concurrency. On top of that, the compiler enables static allocation-flow checking and low-overhead runtime memory verification by default, without a garbage collector or borrow checker.
+## Philosophy
+
+FicshScript is a **memory-verified** systems language, not a **fully memory-safe** language:
+
+- **Explicit, C-class control:** Raw pointers with unrestricted aliasing (`*T`, `*const T`, `*noalias T`), explicit manual memory management, `@packed`/`@align(N)` layouts, unions, built-in SIMD, hardware intrinsics, raw `asm`, and direct OS-thread concurrency—with no garbage collector, no borrow checker, and no hidden background runtime.
+- **Verified by default, tiered by choice:** Every compile runs static CFG/interprocedural memory auditing alongside proof-elided runtime verification (`--memory=fast` by default). You can step up to spatial and live-state verification (`--memory=verified`), bounded quarantine + uninitialized-read + CFI checks (`--memory=strict`), pointer-arithmetic provenance (`--memory=provenance`), dynamic data-race detection (`--memory=tsan` / `full`), or composable `--sanitize=*` flags—or explicitly opt out with `--memory=off`.
+- **Honest verification boundaries:** Static auditing and runtime tiers catch specific, documented classes of memory and concurrency bugs, but they do not make arbitrary raw pointers, `extern` C FFI, raw `asm`, or `@syscall` code formally memory-safe. See [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) for exact per-tier guarantees and non-guarantees.
+
+| Verification Mode | What It Verifies at Runtime (on top of Static Audit) | What It Does **Not** Cover |
+|---|---|---|
+| `--memory=fast` *(default)* | Slice/array bounds, null derefs, alloc-size overflow, double/invalid/interior/domain-mismatch frees, resource/lock misuse, exit leaks, zeroing of unproven `heap_alloc` | Heap UAF, raw-pointer heap/stack OOB, uninit reads on custom allocs, provenance escapes, data races |
+| `--memory=verified` | Everything in `fast` + PageMap/BiBOP spatial bounds and live-state checks on tracked heap & stack accesses (catches overflows & UAF on *still-freed* slots) | UAF after slot reuse (no quarantine), uninit tracking, CFI, provenance escapes, data races |
+| `--memory=strict` | Everything in `verified` + bounded quarantine (`0xDD` poison + FIFO / `PROT_NONE`), per-byte uninitialized heap-read tracking, closed-world indirect-call CFI | Reuse past quarantine capacity, `extern fn` / cross-DSO CFI, provenance escapes, data races |
+| `--memory=provenance` | Everything in `strict` + pointer-arithmetic spatial/temporal provenance & unexposed-allocation forgery checks | Data races (unless combined with `--sanitize=tsan`) |
+| `--memory=tsan` / `full` | FastTrack vector-clock data-race detection across OS threads (`tsan` on `fast` + quarantine; `full` on `provenance`) | Unexecuted interleavings, >64 active thread slots, unannotated C FFI / raw `asm` |
+| `--memory=off` | No runtime checks, hooks, or verifier tables emitted | All runtime checks disabled (static audit still runs unless `--no-mem-audit`) |
 
 ## Targets
 
@@ -50,7 +65,7 @@ FicshScript source files use the `.fsc` extension. The older `.fs` extension, wh
 
 ### Building from source
 
-FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.2.1.1`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
+FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.2.1.3`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
 
 ```bash
 # Fetch the SHA-256-verified previous release and self-host stage2 == stage3
@@ -101,12 +116,12 @@ git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 Language and toolchain highlights:
 
 - Explicit systems control: raw `*T`, `*const T`, and `*noalias T` pointers, `@packed` and `@align(N)` structs, unions, `sizeof`/`alignof`/`offsetof`, `defer`, `@syscall(...)`, `@intrinsics`, and raw `asm { db/dw }`.
-- Ergonomics without a runtime: monomorphized generics (`struct Vec[T]`, `fn swap[T]`), `match`, `loop`, `for` over ranges (`lo..hi by step rev`) and slices/arrays, bounds-checked slices `[]T`, unified `when ... else when` conditional compilation (including conditional `import`s), qualified imports (`import a.b as alias`), pure-integer IEEE-754 constant folding, and variadic C FFI (`...`).
-- Optimizing compiler (`-O0` through `-O3`, `-Os`, `-Oz`): SSA-style IR with `mem2reg`, constant folding, CSE, copy propagation, DCE, cost-aware inlining, branchless if-conversion, loop inversion, guarded LICM and check hoisting, exact 64-bit constant division lowering, SIB folding, bounded loop unrolling, auto-vectorization (SSE2, AVX2, or NEON with runtime alias guards and strict IEEE-754 semantics by default), loop-weighted linear-scan register allocation, and out-of-line trap stubs.
+- Ergonomics without a runtime: monomorphized generics (`struct Vec[T]`, `fn swap[T]`), `match`, `loop`, `for` over ranges (`lo..hi by step rev`) and slices/arrays, bounds-checked slices `[]T`, unified `when ... else when` conditional compilation (including conditional `import`s and `memory`/`sanitize` predicates), qualified imports (`import a.b as alias`), pure-integer IEEE-754 constant folding, and variadic C FFI (`...`).
+- Optimizing compiler (`-O0` through `-O3`, `-Os`, `-Oz`): SSA-style IR with SROA, `mem2reg`, constant folding, dominator-tree GVN/CSE, copy propagation, DCE, Phase 1.5 and Phase 2 cost-aware inlining, self tail-recursion elimination, branchless if-conversion, 1-LEA jump tables, loop inversion, guarded LICM and invariant check hoisting, exact 64-bit constant division lowering, SIB folding, bounded unrolling & unroll-and-jam, loop auto-vectorization + 4-lane SLP vectorization (SSE2, AVX2, or NEON with runtime alias guards and strict IEEE-754 semantics by default), call-graph DCE with demand runtime synthesis, loop-weighted linear-scan register allocation, and out-of-line cold trap stubs.
 - Capability-based CPU profiles: `--cpu=baseline` is the default and stays strictly within x86-64 SSE/SSE2/SSE3 (2008+ CPUs) or ARMv8.0-A (Cortex-A53 errata safe, no LSE, `x18` reserved). Higher tiers (`x86-64-v2`, `x86-64-v3`, `lse`/`apple-m1`, `native`) are explicit opt-in.
-- Static and runtime memory verification on by default: an intra-procedural CFG auditor checks `@alloc`/`@free`/`@consume`/`@realloc` flows and stack escapes at compile time, while `--memory=fast` checks slice/array bounds, null dereferences, double/invalid frees, and exit leaks at runtime. `--memory=strict` adds heap UAF and overflow checks, `--memory=provenance` checks pointer-arithmetic escapes, and `--memory=off` disables all runtime instrumentation.
-- Explicit OS-thread concurrency: polymorphic atomic intrinsics with compile-time ordering validation, native OS threads (`pthread` on Linux/Android/macOS, `CreateThread` on Windows), `SpinLock`, `Mutex`, `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`, bounded `Channel[T]`, `ThreadPool`, and `parallel_for`. The 64-shard heap allocator and verifier are thread-safe by default; `--single-threaded` compiles out their locks.
-- Portable standard library (`std/`): `os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, and `testing`, using direct syscalls on Linux and native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, Android `libc.so`) elsewhere.
+- Static and tiered runtime memory verification on by default: a CFG and interprocedural static auditor checks `@alloc`/`@free`/`@consume`/`@realloc`, resource (`fd`/`socket`), lock, and concurrency flows, generates sparse Pentagon range proofs, and elides provably redundant checks (inspectable via `--mem-report`). At runtime, `--memory=fast` (default), `--memory=verified`, `--memory=strict`, `--memory=provenance`, `--memory=tsan`, `--memory=full`, composable `--sanitize=*` flags, and `--memory=off` let you choose the exact verification tier you need.
+- Explicit OS-thread concurrency: polymorphic `@atomic_*` intrinsics with compile-time ordering validation, native OS threads (`pthread` on Linux/Android/macOS, `CreateThread` on Windows), `SpinLock`, 8-byte `Mutex` and `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`, Vyukov bounded MPMC `Channel[T]`, `ThreadPool`, and `parallel_for`. The PageMap slab allocator with OS-TLS `ThreadHeap` (owner-only reclamation, 64-shard fallback) and runtime verifier are thread-safe by default; `--single-threaded` compiles out their locks.
+- Portable standard library (`std/`): `os`, `io`, `fmt`, `mem` (PageMap slab allocator, `Arena`, O(1) generational `Pool[T]`), `collections` (`Vec[T]`, `RingBuf[T]`, 16-way SIMD SwissTable `MapI64[V]`), `math`, `sync`, `net`, and `testing`, using direct syscalls on Linux and native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, Android `libc.so`) elsewhere.
 
 ## Repository Layout
 
@@ -124,11 +139,11 @@ AGENTS.md     Repository instructions for AI coding agents
 
 ## Benchmarks
 
-Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.7` x86-64, pinned single-threaded `taskset -c 0` and 8-core MT `taskset -c 0..7`, separate compile phase + 7 interleaved execution rounds after warmup with verified checksums, median `IQR/median = 2.44%` across 740 timed cells and `0.87%` across `26.2.1.0`). Every FicshScript milestone (`v26.1.0.1`, `v26.1.2.2`, `v26.1.3.2`, `v26.2.0.0`, `v26.2.1.0`) and all five reference toolchains (`gcc 16.2`, `clang 23.1`, `rustc 1.100`, `go 1.27`, `V 0.5.2`) are compared across the same 24 workloads.
+Measured on an AMD Ryzen 7 7700X (`performance` governor, Linux `7.3.7` x86-64, pinned single-threaded `taskset -c 0` and 8-core MT `taskset -c 0..7`, separate compile phase + 7 interleaved execution rounds after warmup with verified checksums, median `IQR/median = 2.43%` across 836 timed cells and `2.01%` across `26.2.1.3`). Every FicshScript milestone (`v26.1.0.1`, `v26.1.2.2`, `v26.1.3.2`, `v26.2.0.0`, `v26.2.1.0`, `v26.2.1.3`) and all five reference toolchains (`gcc 16.2`, `clang 23.1`, `rustc 1.100`, `go 1.27`, `V 0.5.2`) are compared across the same 24 workloads.
 
-Full methodology, per-workload matrices, dispersion stats, extended toolchain/TSan/scaling/startup results, threat-model caveats, reproduction commands, and raw JSON/CSV datasets are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md), [benchmarks/results/26.2.1.0_ryzen7700x_report.md](benchmarks/results/26.2.1.0_ryzen7700x_report.md), and [benchmarks/results/26.2.1.0_ryzen7700x_toolchain_report.md](benchmarks/results/26.2.1.0_ryzen7700x_toolchain_report.md).
+Full methodology, per-workload matrices, dispersion stats, extended toolchain/TSan/scaling/startup results, threat-model caveats, reproduction commands, and raw JSON/CSV datasets are in [docs/benchmark_methodology.md](docs/benchmark_methodology.md), [benchmarks/results/26.2.1.3_ryzen7700x_report.md](benchmarks/results/26.2.1.3_ryzen7700x_report.md), and [benchmarks/results/26.2.1.3_ryzen7700x_toolchain_report.md](benchmarks/results/26.2.1.3_ryzen7700x_toolchain_report.md).
 
-![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.2.1.0)](assets/benchmark_26_2_1_0_evolution.png)
+![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.2.1.3)](assets/benchmark_26_2_1_3_evolution.png)
 
 Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal category weight, lower is faster):
 
@@ -146,12 +161,15 @@ Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal categ
 | `ficshc 26.2.0.0` `-O2 --memory=off` | 1.04x | 1.19x | 1.14x | 1.00x | 1.05x | 1.12x | 0.78x | 14.9 ms | 2.4 / 36.3 MB |
 | `ficshc 26.2.0.0` `-O2 --memory=fast` | 1.08x | 1.20x | 1.16x | 1.11x | 1.07x | 1.25x | 0.77x | 22.4 ms | 2.4 / 36.3 MB |
 | `ficshc 26.2.0.0` `-O2 --memory=strict` | 1.78x | 1.27x | 1.87x | 1.74x | 1.17x | 5.72x | 1.15x | 43.5 ms | 2.5 / 64.5 MB |
-| **`ficshc 26.2.1.0` `-O2 --memory=fast` (default)** | **0.90x** | 1.01x | 0.98x | 0.71x | 0.96x | 1.02x | 0.76x | 17.9 ms | 2.4 / 36.3 MB |
-| **`ficshc 26.2.1.0` `-O3 --memory=fast`** | **0.90x** | 1.00x | 0.99x | 0.71x | 0.96x | 1.02x | 0.78x | 17.9 ms | 2.4 / 36.3 MB |
-| **`ficshc 26.2.1.0` `-O2 --memory=off`** | **0.91x** | 1.01x | 0.95x | 0.76x | 0.96x | 1.02x | 0.77x | 11.4 ms | 2.3 / 36.3 MB |
-| **`ficshc 26.2.1.0` `-O2 --memory=verified`** | **0.99x** | 1.02x | 1.09x | 0.76x | 1.02x | 1.13x | 0.97x | 29.3 ms | 2.5 / 36.4 MB |
-| **`ficshc 26.2.1.0` `-O2 --memory=strict`** | **1.02x** | 1.04x | 1.15x | 0.78x | 1.04x | 1.18x | 0.96x | 33.9 ms | 2.6 / 38.4 MB |
-| **`ficshc 26.2.1.0` `-O2 --memory=provenance`** | **1.04x** | 1.08x | 1.18x | 0.78x | 1.03x | 1.21x | 1.05x | 33.9 ms | 2.6 / 38.4 MB |
+| `ficshc 26.2.1.0` `-O2 --memory=off` | 0.91x | 1.01x | 0.95x | 0.76x | 0.96x | 1.02x | 0.77x | 11.4 ms | 2.3 / 36.3 MB |
+| `ficshc 26.2.1.0` `-O2 --memory=fast` | 0.90x | 1.01x | 0.98x | 0.71x | 0.96x | 1.02x | 0.76x | 17.9 ms | 2.4 / 36.3 MB |
+| `ficshc 26.2.1.0` `-O2 --memory=strict` | 1.02x | 1.04x | 1.15x | 0.78x | 1.04x | 1.18x | 0.96x | 33.9 ms | 2.6 / 38.4 MB |
+| **`ficshc 26.2.1.3` `-O2 --memory=fast` (default)** | **0.80x** | 0.94x | 0.97x | 0.72x | 0.96x | 0.81x | 0.51x | 18.6 ms | 2.4 / 36.3 MB |
+| **`ficshc 26.2.1.3` `-O3 --memory=fast`** | **0.80x** | 0.94x | 0.96x | 0.73x | 0.95x | 0.82x | 0.51x | 18.4 ms | 2.4 / 36.3 MB |
+| **`ficshc 26.2.1.3` `-O2 --memory=off`** | **0.81x** | 0.94x | 0.98x | 0.80x | 0.95x | 0.78x | 0.52x | 11.8 ms | 2.3 / 36.3 MB |
+| **`ficshc 26.2.1.3` `-O2 --memory=verified`** | **0.99x** | 1.00x | 1.12x | 0.82x | 1.02x | 0.98x | 1.04x | 29.2 ms | 2.5 / 36.4 MB |
+| **`ficshc 26.2.1.3` `-O2 --memory=strict`** | **1.03x** | 1.01x | 1.18x | 0.82x | 1.10x | 1.05x | 1.05x | 33.8 ms | 2.6 / 38.4 MB |
+| **`ficshc 26.2.1.3` `-O2 --memory=provenance`** | **1.06x** | 1.05x | 1.15x | 0.83x | 1.09x | 1.08x | 1.18x | 33.8 ms | 2.6 / 38.4 MB |
 | `clang 23.1 -O3` / `-O2` | 1.00x / 1.01x | 1.00x | 1.00x | 1.00x | 1.00x | 1.00x | 1.00x | 59.5 / 57.4 ms | 4.4 / 38.0 MB |
 | `gcc 16.2 -O3` / `-O2` | 1.03x / 1.09x | 1.13x | 0.97x | 1.06x | 0.97x | 1.05x | 1.01x | 80.9 / 75.6 ms | 4.4 / 38.0 MB |
 | `rustc 1.100 -O3` (safe) | 1.09x | 1.11x | 1.12x | 1.21x | 1.43x | 1.13x | 0.69x | 105.6 ms | 4.8 / 38.6 MB |
@@ -160,7 +178,7 @@ Grand geometric mean across all 6 domains (`Clang 23.1 -O3 = 1.00x`, equal categ
 | `gcc 16.2 -O2` ASan+UBSan | 2.50x | 5.56x | 1.83x | 3.07x | 1.46x | 4.88x | 1.10x | 126.7 ms | 19.7 / 506.2 MB |
 | `clang 23.1 -O2` ASan+UBSan | 2.79x | 7.04x | 2.24x | 3.76x | 1.55x | 4.65x | 1.11x | 142.0 ms | 17.8 / 507.1 MB |
 
-From `v26.1.0.1` to `v26.2.1.0`, FicshScript improved by `2.85x` (`off`), `3.05x` (`fast`), `11.83x` (`strict`, 22-workload common subset), and `18.80x` (`provenance`, 23-workload common subset). From `v26.2.0.0` to `v26.2.1.0` alone, SROA/DomTree GVN/4-lane SLP/Phase 1.5 inlining, sparse Pentagon proofs, demand runtime synthesis, PageMap + OS-TLS `ThreadHeap`, SIMD SwissTable `MapI64`, and modular compiler architecture cut default `fast` from `1.08x` to `0.90x` (`-20%` compile time), `strict` from `1.78x` to `1.02x` (`38.4 MB` peak RSS vs `506–507 MB` ASan), and `provenance` from `1.87x` to `1.04x`, while adding production `--memory=verified` at `0.99x`. In the extended `26.2.1.0` toolchain suite, `ficshc` self-hosts all 89 active compiler files (`77.6K` LOC) in `701.5 ms` (`110.6K LOC/s`; `238.5 ms` / `325.3K LOC/s` for `--check`), achieves `123 µs` cold startup (`110 µs` `--memory=off` in `5.3 KB` vs `313 µs` Clang, `385 µs` GCC, `444 µs` Rust), and runs data-race detection under `--memory=tsan` in `85.0 ms` (`18_mt_channel_pipeline`, `1.02x fs_fast`, `2.2 MB` RSS vs `1,600 ms` / `32.7 MB` Clang TSan) and `30.8 ms` (`23_mt_rwlock_atomic`, `1.02x fs_fast`, `2.2 MB` vs `498.5 ms` / `36.3 MB` Clang TSan). Note that `--memory=fast`, `--memory=verified`, `--memory=strict`, safe Rust, Go/V GC, and ASan+UBSan enforce different safety properties, and Go/V run scalar loops on explicit SIMD workloads `01`/`02`; see Section 5 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the full caveat list, per-workload matrix, and remaining gaps.
+From `v26.1.0.1` to `v26.2.1.3`, FicshScript improved by `3.19x` (`off`), `3.45x` (`fast`), `11.69x` (`strict`, 22-workload common subset), and `18.55x` (`provenance`, 23-workload common subset). From `v26.2.1.0` to `v26.2.1.3` alone, scalar unroll-and-jam, multi-use/leaf-reuse `f64x2` SLP + `unpckhpd`/`trn2` lane folding, loop-site single-caller inlining, Kind-11 LICM base-offset reassociation, Form-C switch-leaf shrink-wrapping, spilled load rematerialization + XMM0 spill caching, `u8x16.min` `str_len` + CPUID-gated ERMS bulk memory ops, and adaptive spin-mutex `Channel[T]` brought **all 6 domains below `1.00x` Clang 23.1 `-O3`** in both `fast` (`0.80x` grand geomean) and `off` (`0.81x`), cutting `MT & Net` from `0.76x` to `0.51x`, `Alloc & Dispatch` from `1.02x` to `0.81x`, and `Numeric` from `1.01x` to `0.94x` (with `04_nbody_f64` at `0.91x`, `20_bvh_raytracer` at `0.95x`, `21_arena_ast_eval` at `0.73x`, and `18_mt_channel_pipeline` at `0.75x`). In the extended `26.2.1.3` toolchain suite, `ficshc` self-hosts all 89 active compiler files (`83.8K` LOC) in `789.7 ms` (`106.1K LOC/s`; `273.8 ms` / `306.1K LOC/s` for `--check`), achieves `128.6 µs` cold startup (`114.5 µs` `--memory=off` in `5.3 KB` vs `313.3 µs` Clang, `384.7 µs` GCC, `443.9 µs` Rust), and runs data-race detection under `--memory=tsan` in `49.5 ms` (`18_mt_channel_pipeline`, `1.05x fs_fast`, `2.1 MB` RSS vs `1,600.1 ms` / `32.7 MB` Clang TSan) and `29.3 ms` (`23_mt_rwlock_atomic`, `0.99x fs_fast`, `2.2 MB` vs `498.5 ms` / `36.3 MB` Clang TSan). Note that `--memory=fast`, `--memory=verified`, `--memory=strict`, safe Rust, Go/V GC, and ASan+UBSan verify and enforce different memory and concurrency properties, and Go/V run scalar loops on explicit SIMD workloads `01`/`02`; see Section 5 of [docs/benchmark_methodology.md](docs/benchmark_methodology.md) for the full caveat list, per-workload matrix, and remaining gaps.
 
 Multithreading scaling on `ficshc 26.2.1.0` (`./benchmarks/run_mt_benchmarks.sh`, Ryzen 7 7700X, pinned physical cores `0..7`, median of 5 trials):
 

@@ -55,13 +55,14 @@ VERSION_SUBTITLES = {
     "26.1.3.2": "Final 26.1.x",
     "26.2.0.0": "New Syntax",
     "26.2.1.0": "Opt & Runtime",
+    "26.2.1.3": "Perf & Sync",
 }
 
 
 def main():
     ap = argparse.ArgumentParser(description="Plot FicshScript cross-version evolution & 6-language infographic")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_evolution.json"))
-    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_2_1_0_evolution.png"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_evolution.json"))
+    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_2_1_3_evolution.png"))
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text())
@@ -100,12 +101,13 @@ def main():
     FG = "#0f172a"
     MUTED = "#475569"
 
-    # Progression palette (slate -> light sky -> sky -> royal blue -> vivid teal for latest)
+    # Progression palette (slate -> light sky -> sky -> blue -> royal blue -> vivid teal for latest)
     C_V0 = "#94a3b8"     # 26.1.0.1
     C_V1 = "#7dd3fc"     # 26.1.2.2
     C_V2 = "#38bdf8"     # 26.1.3.2
-    C_V3 = "#2563eb"     # 26.2.0.0
-    C_VL = "#0d9488"     # 26.2.1.0 (vivid emerald-teal primary)
+    C_V3 = "#60a5fa"     # 26.2.0.0
+    C_V4 = "#2563eb"     # 26.2.1.0
+    C_VL = "#0d9488"     # 26.2.1.3 (vivid emerald-teal primary)
 
     C_MODE_OFF = "#0ea5e9"
     C_MODE_FAST = "#0d9488"
@@ -184,12 +186,12 @@ def main():
         ax1.text(ref_x, rv * rmult, rlbl, color=rcol, fontsize=7.9, fontweight="bold",
                  va=rva, ha="left", bbox=dict(facecolor=PANEL_BG, edgecolor="none", pad=0.4, alpha=0.88))
 
-    # Non-overlapping placements: (dx, y_mult, use_arrow) per version index (0..4)
+    # Non-overlapping placements: (dx, y_mult, use_arrow) per version index (0..5)
     label_offsets = {
-        "prov":   [(0.0, 1.25, False), (0.0, 0.72, False), (0.0, 1.27, False), (0.0, 1.27, False), (-0.18, 1.58, True)],
-        "strict": [(0.0, 0.74, False), (0.0, 1.24, False), (0.24, 0.83, False), (0.18, 0.78, False), (0.26, 1.32, True)],
-        "fast":   [(0.0, 1.25, False), (0.0, 1.25, False), (-0.02, 1.25, False), (-0.14, 1.22, False), (-0.20, 0.72, True)],
-        "off":    [(0.0, 0.74, False), (0.0, 0.73, False), (0.0, 0.74, False), (0.0, 0.74, False), (0.24, 0.71, True)],
+        "prov":   [(0.0, 1.25, False), (0.0, 0.72, False), (0.0, 1.27, False), (0.0, 1.27, False), (-0.12, 1.62, True), (-0.12, 1.68, True)],
+        "strict": [(0.0, 0.74, False), (0.0, 1.24, False), (0.24, 0.83, False), (0.18, 0.78, False), (0.18, 1.30, True),  (0.28, 1.28, True)],
+        "fast":   [(0.0, 1.25, False), (0.0, 1.25, False), (-0.02, 1.25, False), (-0.14, 1.22, False), (-0.22, 0.72, True), (-0.18, 0.74, True)],
+        "off":    [(0.0, 0.74, False), (0.0, 0.73, False), (0.0, 0.74, False), (0.0, 0.74, False), (0.22, 0.74, True),  (0.28, 0.75, True)],
     }
 
     for mid, lbl, col, mk, lw, ls in mode_lines:
@@ -215,7 +217,7 @@ def main():
                          fontweight="bold", ha="center", va="center", bbox=bbox_kw, zorder=5)
 
     ax1.set_yscale("log")
-    ax1.set_ylim(0.55, 32.0)
+    ax1.set_ylim(0.48, 32.0)
     ax1.set_xlim(-0.35, n_vers - 1 + 2.30)
     ax1.set_xticks(xv)
     ax1.set_xticklabels([f"v{v}\n({VERSION_SUBTITLES.get(v, '')})" for v in versions],
@@ -244,7 +246,7 @@ def main():
         "alloc_safety": "Alloc &\nDispatch",
         "mt": "MT, Sync\n& Net I/O",
     }
-    ver_colors = [C_V0, C_V1, C_V2, C_V3, C_VL]
+    ver_colors = [C_V0, C_V1, C_V2, C_V3, C_V4, C_VL]
     series_b = [(f"{ver_slug(v)}_fast", f"FS v{v} fast", ver_colors[min(i, len(ver_colors) - 1)])
                 for i, v in enumerate(versions)]
     series_b.extend([
@@ -437,10 +439,12 @@ def main():
 
     n_cs = len(data.get("common_strict_workloads", []))
     n_cp = len(data.get("common_prov_workloads", []))
+    modern_vers = [f"v{v}" for v in versions if v not in ("26.1.0.1", "26.1.2.2")]
+    modern_str = (", ".join(modern_vers[:-1]) + f", and {modern_vers[-1]}") if len(modern_vers) > 1 else modern_vers[0]
     fig.text(
         0.026, 0.012,
         f"* Notes: Equal category weight across all 6 domains ({n_wls} workloads). Every FicshScript release compiles with its own bundled std/ "
-        f"(v26.1.0.1 and v26.1.2.2 use identical pre-26.2 syntax sources; v26.1.3.2, v26.2.0.0, and v{v_last} use 26.2 .fsc sources).\n"
+        f"(v26.1.0.1 and v26.1.2.2 use identical pre-26.2 syntax sources; {modern_str} use 26.2 .fsc sources).\n"
         f"  Pre-BiBOP strict/provenance verifiers exceeded the 20s timeout on 08_binary_trees (v26.1.0.1/v26.1.2.2 strict) and 11_ecs_pool (v26.1.0.1 strict/prov); "
         f"apples-to-apples common-subset speedups (v{v0} → v{v_last}) are {sp_strict:.2f}× ({n_cs}/{n_wls} strict) and {sp_prov:.2f}× ({n_cp}/{n_wls} prov). "
         f"Go/V run scalar loops on explicit SIMD workloads 01/02.",

@@ -823,7 +823,7 @@ def main():
     ap.add_argument("--spawns", type=int, default=200)
     ap.add_argument("--merge-from", default="", help="Reuse non-FicshScript reference rows from a prior toolchain JSON")
     ap.add_argument("--ficsh-only", action="store_true", help="Only run FicshScript configurations (requires --merge-from)")
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.0_ryzen7700x_toolchain"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_toolchain"))
     args = ap.parse_args()
 
     prev_data = json.loads(Path(args.merge_from).read_text()) if args.merge_from else {}
