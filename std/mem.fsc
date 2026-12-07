@@ -3014,9 +3014,58 @@ fn ctz16_nonzero(m: u32) -> i64 {
     }
 }
 
+var g_mem_erms_state: i32 = 0 // 0=unknown, 1=no, 2=yes (x86-64 CPUID ERMS)
+
+@inline(never)
+@no_bounds_check
+fn mem_detect_erms() -> i32 {
+    when arch == "x86_64" {
+        var regs: [4]u32
+        @cpuid(0u32, 0u32, &regs[0])
+        var res: i32 = 1
+        if regs[0] >= 7u32 {
+            @cpuid(7u32, 0u32, &regs[0])
+            if (regs[1] & (1u32 << 9u32)) != 0u32 {
+                res = 2
+            }
+        }
+        @atomic_store(&g_mem_erms_state, res, relaxed)
+        return res
+    } else {
+        return 1
+    }
+}
+
+@inline(never)
+@no_bounds_check
+fn mem_copy_erms_init(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
+    when arch == "x86_64" {
+        if mem_detect_erms() == 2 {
+            @rep_movsb(dst, src, len as u64)
+            return
+        }
+    }
+    mem_copy_bytes(dst, src, len)
+}
+
+@inline(never)
+@no_bounds_check
+fn mem_set_erms_init(@writes_all(len) dst: *u8, val: u8, len: i64) {
+    when arch == "x86_64" {
+        if mem_detect_erms() == 2 {
+            @rep_stosb(dst, val, len as u64)
+            return
+        }
+    }
+    mem_set_bytes(dst, val, len)
+}
+
 @no_bounds_check
 fn mem_copy_bytes(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i64) {
     if len <= 0 { return }
+    when memory == "fast" {
+        if dst == null || src == null { @rt_trap(2); return }
+    }
     if len <= 16 {
         if len == 16 {
             u8x16.store(dst, u8x16.load(src))
@@ -3068,6 +3117,20 @@ fn mem_copy_bytes(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i6
         u8x16.store(dst + len - 32, v2)
         u8x16.store(dst + len - 16, v3)
         return
+    }
+    when arch == "x86_64" && feature != "avx2" {
+        // Baseline-pure hardware ERMS dispatch for large copies (avoids 4KB-aliased huge-buffer stalls)
+        if len >= 1024 && (len <= 131072 || (((dst as u64) ^ (src as u64)) & 4095u64) != 0u64) {
+            let erms = @atomic_load(&g_mem_erms_state, relaxed)
+            if erms == 2 {
+                @rep_movsb(dst, src, len as u64)
+                return
+            }
+            if erms == 0 {
+                mem_copy_erms_init(dst, src, len)
+                return
+            }
+        }
     }
     // Store first 16B unaligned, then align destination to 16B for pointer-walking SIMD loops
     u8x16.store(dst, u8x16.load(src))
@@ -3233,6 +3296,9 @@ fn mem_move_bytes(@writes_all(len) dst: *u8, @reads(len) src: *const u8, len: i6
 @no_bounds_check
 fn mem_set_bytes(@writes_all(len) dst: *u8, val: u8, len: i64) {
     if len <= 0 { return }
+    when memory == "fast" {
+        if dst == null { @rt_trap(2); return }
+    }
     if len < 16 {
         if len >= 8 {
             let w = (val as u64) * 0x0101010101010101u64
@@ -3272,6 +3338,19 @@ fn mem_set_bytes(@writes_all(len) dst: *u8, val: u8, len: i64) {
         u8x16.store(dst + len - 32, vv)
         u8x16.store(dst + len - 16, vv)
         return
+    }
+    when arch == "x86_64" && feature != "avx2" {
+        if len >= 1024 {
+            let erms = @atomic_load(&g_mem_erms_state, relaxed)
+            if erms == 2 {
+                @rep_stosb(dst, val, len as u64)
+                return
+            }
+            if erms == 0 {
+                mem_set_erms_init(dst, val, len)
+                return
+            }
+        }
     }
     // Store first 16B unaligned, then align destination to 16B for pointer-walking SIMD loops
     u8x16.store(dst, vv)
@@ -3513,40 +3592,21 @@ fn str_len(s: *const u8) -> i64 {
             if k3 != 0 { return (p as i64) - (s as i64) + 48 + ctz16_nonzero(k3) }
             p = p + 64
         }
-        // 128B-aligned fast ASCII zero-byte scan: ((v - 1) & 0x80) has zero false negatives
-        // across all 256 byte values; if triggered by high bytes (>= 0x81), transitions to exact SWAR.
-        let v1 = u8x16.splat(1u8)
-        let v80 = u8x16.splat(0x80u8)
+        // 128B-aligned exact zero-byte scan via unsigned bytewise min (SSE2 pminub / ARMv8.0-A umin.16b).
+        // Exact across all 256 byte values (including UTF-8) with zero false positives or negatives.
         loop {
-            let z0 = (u8x16.load(p) - v1) | (u8x16.load(p + 16) - v1)
-            let z1 = (u8x16.load(p + 32) - v1) | (u8x16.load(p + 48) - v1)
-            let z2 = (u8x16.load(p + 64) - v1) | (u8x16.load(p + 80) - v1)
-            let z3 = (u8x16.load(p + 96) - v1) | (u8x16.load(p + 112) - v1)
-            if u8x16.eq_mask(((z0 | z1) | (z2 | z3)) & v80, zv) != 0xFFFF { break }
+            let m0 = u8x16.min(u8x16.load(p), u8x16.load(p + 16))
+            let m1 = u8x16.min(u8x16.load(p + 32), u8x16.load(p + 48))
+            let m2 = u8x16.min(u8x16.load(p + 64), u8x16.load(p + 80))
+            let m3 = u8x16.min(u8x16.load(p + 96), u8x16.load(p + 112))
+            if u8x16.eq_mask(u8x16.min(u8x16.min(m0, m1), u8x16.min(m2, m3)), zv) != 0 { break }
             p = p + 128
         }
-        // Verify the 128B block that triggered; if no NUL (UTF-8 high bytes), finish in exact SWAR loop
         var vi: i64 = 0
         while vi < 128 {
             let em = u8x16.eq_mask(u8x16.load(p + vi), zv)
             if em != 0 { return (p as i64) - (s as i64) + vi + ctz16_nonzero(em) }
             vi += 16
-        }
-        p = p + 128
-        let vff = u8x16.splat(0xFFu8)
-        loop {
-            let a0 = u8x16.load(p); let q0 = (a0 - v1) & (a0 ^ vff)
-            let a1 = u8x16.load(p + 16); let q1 = (a1 - v1) & (a1 ^ vff)
-            let a2 = u8x16.load(p + 32); let q2 = (a2 - v1) & (a2 ^ vff)
-            let a3 = u8x16.load(p + 48); let q3 = (a3 - v1) & (a3 ^ vff)
-            if u8x16.eq_mask(((q0 | q1) | (q2 | q3)) & v80, zv) != 0xFFFF { break }
-            p = p + 64
-        }
-        var si: i64 = 0
-        while si < 64 {
-            let em = u8x16.eq_mask(u8x16.load(p + si), zv)
-            if em != 0 { return (p as i64) - (s as i64) + si + ctz16_nonzero(em) }
-            si += 16
         }
         return 0
     } else {
@@ -3601,10 +3661,6 @@ fn str_len(s: *const u8) -> i64 {
                 p = (((s as u64) + 16u64) & (~15u64)) as *const u8
             }
         }
-        let v1 = u8x16.splat(1u8)
-        let v80 = u8x16.splat(0x80u8)
-        let vff = u8x16.splat(0xFFu8)
-        var use_exact: bool = false
         loop {
             let page_end = ((((chunk_start as u64) | 4095u64) + 1u64) as *const u8)
             // Align up to 16B boundary without crossing page_end
@@ -3633,47 +3689,18 @@ fn str_len(s: *const u8) -> i64 {
                 }
                 p = p + 16
             }
-            // 128B-aligned fast ASCII scan within current 4KB page
-            if !use_exact {
-                while p < page_end {
-                    let z0 = (u8x16.load(p) - v1) | (u8x16.load(p + 16) - v1)
-                    let z1 = (u8x16.load(p + 32) - v1) | (u8x16.load(p + 48) - v1)
-                    let z2 = (u8x16.load(p + 64) - v1) | (u8x16.load(p + 80) - v1)
-                    let z3 = (u8x16.load(p + 96) - v1) | (u8x16.load(p + 112) - v1)
-                    if u8x16.eq_mask(((z0 | z1) | (z2 | z3)) & v80, zv) != 0xFFFF {
-                        var vi: i64 = 0
-                        while vi < 128 {
-                            let em = u8x16.eq_mask(u8x16.load(p + vi), zv)
-                            if em != 0 {
-                                let pos = p + vi + ctz16_nonzero(em)
-                                let n = (pos as i64) - (s as i64)
-                                @rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
-                                when sanitize == "tsan" {
-                                    @rt_tsan_range(s as *u8, n + 1, 0)
-                                }
-                                return n
-                            }
-                            vi += 16
-                        }
-                        use_exact = true
-                        p = p + 128
-                        break
-                    }
-                    p = p + 128
-                }
-            }
-            // Exact SWAR fallback within current 4KB page (for UTF-8 / high bytes >= 0x81)
+            // 128B-aligned exact zero-byte scan within current 4KB page
             while p < page_end {
-                let a0 = u8x16.load(p); let q0 = (a0 - v1) & (a0 ^ vff)
-                let a1 = u8x16.load(p + 16); let q1 = (a1 - v1) & (a1 ^ vff)
-                let a2 = u8x16.load(p + 32); let q2 = (a2 - v1) & (a2 ^ vff)
-                let a3 = u8x16.load(p + 48); let q3 = (a3 - v1) & (a3 ^ vff)
-                if u8x16.eq_mask(((q0 | q1) | (q2 | q3)) & v80, zv) != 0xFFFF {
-                    var si: i64 = 0
-                    while si < 64 {
-                        let em = u8x16.eq_mask(u8x16.load(p + si), zv)
+                let m0 = u8x16.min(u8x16.load(p), u8x16.load(p + 16))
+                let m1 = u8x16.min(u8x16.load(p + 32), u8x16.load(p + 48))
+                let m2 = u8x16.min(u8x16.load(p + 64), u8x16.load(p + 80))
+                let m3 = u8x16.min(u8x16.load(p + 96), u8x16.load(p + 112))
+                if u8x16.eq_mask(u8x16.min(u8x16.min(m0, m1), u8x16.min(m2, m3)), zv) != 0 {
+                    var vi: i64 = 0
+                    while vi < 128 {
+                        let em = u8x16.eq_mask(u8x16.load(p + vi), zv)
                         if em != 0 {
-                            let pos = p + si + ctz16_nonzero(em)
+                            let pos = p + vi + ctz16_nonzero(em)
                             let n = (pos as i64) - (s as i64)
                             @rt_check_range(chunk_start as *u8, (pos as i64) - (chunk_start as i64) + 1, 2)
                             when sanitize == "tsan" {
@@ -3681,10 +3708,10 @@ fn str_len(s: *const u8) -> i64 {
                             }
                             return n
                         }
-                        si += 16
+                        vi += 16
                     }
                 }
-                p = p + 64
+                p = p + 128
             }
             // Verify [chunk_start, page_end) and byte 0 of next page BEFORE crossing into next page
             @rt_check_range(chunk_start as *u8, (page_end as i64) - (chunk_start as i64), 2)
