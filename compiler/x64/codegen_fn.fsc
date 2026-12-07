@@ -5,6 +5,96 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
+// Emit one validated frameless Form-C Switch-Leaf fast-path arm directly into scratch regs {R10, R11, RAX}
+fn x64_emit_sl_load_gpr(dst_r: i64, base_r: i64, disp: i64, tid: i64) {
+    let k = g_types[tid].kind
+    if k == TypeKind.I8                              { enc_load8_s(dst_r, base_r, disp) }
+    else if k == TypeKind.U8 || k == TypeKind.Bool   { enc_load8_u(dst_r, base_r, disp) }
+    else if k == TypeKind.I16                        { enc_load16_s(dst_r, base_r, disp) }
+    else if k == TypeKind.U16                        { enc_load16_u(dst_r, base_r, disp) }
+    else if k == TypeKind.I32                        { enc_load32_s(dst_r, base_r, disp) }
+    else if k == TypeKind.U32                        { enc_load32_u(dst_r, base_r, disp) }
+    else                                             { enc_load64(dst_r, base_r, disp) }
+}
+
+fn x64_emit_sl_load_sib_gpr(dst_r: i64, base_r: i64, idx_r: i64, scale: i64, disp: i64, tid: i64) {
+    let k = g_types[tid].kind
+    if k == TypeKind.I8                              { enc_load8_s_sib(dst_r, base_r, idx_r, scale, disp) }
+    else if k == TypeKind.U8 || k == TypeKind.Bool   { enc_load8_u_sib(dst_r, base_r, idx_r, scale, disp) }
+    else if k == TypeKind.I16                        { enc_load16_s_sib(dst_r, base_r, idx_r, scale, disp) }
+    else if k == TypeKind.U16                        { enc_load16_u_sib(dst_r, base_r, idx_r, scale, disp) }
+    else if k == TypeKind.I32                        { enc_load32_s_sib(dst_r, base_r, idx_r, scale, disp) }
+    else if k == TypeKind.U32                        { enc_load32_u_sib(dst_r, base_r, idx_r, scale, disp) }
+    else                                             { enc_load64_sib(dst_r, base_r, idx_r, scale, disp) }
+}
+
+fn x64_emit_switch_leaf_arm(sl: *SwitchLeafPlan, start: i64, arm_idx: i64, ret_tid: i64) {
+    var sregs: [3]i64
+    sregs[0] = 10; sregs[1] = 11; sregs[2] = 0
+    var tv: [8]i64
+    var tr: [8]i64
+    var tcnt: i64 = 0
+    var s_used: i64 = 0
+    var k = sl.arm_start[arm_idx]
+    let ke = sl.arm_end[arm_idx]
+    while k <= ke {
+        let ai = &g_ir[start + k]
+        let aop = ai.op
+        if aop == IROp.Nop { k += 1; continue }
+        if aop == IROp.Ret {
+            let rv_r = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt, ai.a)
+            if enc_normalize_narrow_rr(REG_RAX, rv_r, ret_tid) {
+                // normalized directly into RAX (including bool zero-ext)
+            } else if rv_r != REG_RAX {
+                enc_mov_rr(REG_RAX, rv_r)
+            }
+            enc_ret()
+            return
+        }
+        if aop == IROp.NullTrap {
+            let pr = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt, ai.a)
+            enc_alu_rr(0x85, pr, pr)
+            let j_trap = enc_jcc_rel32(4)
+            ra_push_cold_trap(j_trap, 2, ai.imm)
+            k += 1; continue
+        }
+        if aop == IROp.BoundsTrap {
+            let ir_r = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt, ai.a)
+            let lr_r = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt, ai.b)
+            enc_alu_rr(0x39, ir_r, lr_r)
+            let j_trap = enc_jcc_rel32(3)
+            var tkind: i64 = 1
+            if ai.aux > 0 { tkind = ai.aux }
+            ra_push_cold_trap(j_trap, tkind, ai.imm)
+            k += 1; continue
+        }
+        if sl.zero_vreg >= 0 && (aop == IROp.Xor || aop == IROp.Add || aop == IROp.Sub) {
+            var other_v = ai.a
+            if aop != IROp.Sub && ai.a == sl.zero_vreg { other_v = ai.b }
+            let or = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt, other_v)
+            tv[tcnt] = ai.dst; tr[tcnt] = or; tcnt += 1
+            k += 1; continue
+        }
+        let dr = sregs[s_used]
+        s_used += 1
+        tv[tcnt] = ai.dst; tr[tcnt] = dr; tcnt += 1
+        if aop == IROp.ConstI {
+            enc_mov_ri64(dr, ai.imm)
+        } else if aop == IROp.Mov {
+            let sr = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt - 1, ai.a)
+            if sr != dr { enc_mov_rr(dr, sr) }
+        } else if aop == IROp.Load {
+            let br = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt - 1, ai.a)
+            x64_emit_sl_load_gpr(dr, br, ai.imm, ai.tid)
+        } else if aop == IROp.LoadIdx {
+            let br = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt - 1, ai.a)
+            let ir = sl_lookup_reg(sl, &tv[0], &tr[0], tcnt - 1, ai.b)
+            x64_emit_sl_load_sib_gpr(dr, br, ir, ai.aux, ai.imm, ai.tid)
+        }
+        k += 1
+    }
+}
+
 // --- Compile One Function fi to x86-64 Machine Code ---
 fn codegen_fn(fi: i64) {
     ra_allocate_fn(fi)
@@ -174,6 +264,54 @@ fn codegen_fn(fi: i64) {
         }
     }
 
+    // Form-C Switch-Leaf Shrink-Wrapping (pre-prologue frameless fast path for 1..2 trivial switch leaf returns)
+    var sl_active: bool = false
+    if !is_frameless_leaf && !ef_active && !form_b_active && !fn_use_sret &&
+       g_opt_level >= 2 && g_opt_size == 0 && g_fn_uses_avx2 == 0 {
+        var sl: SwitchLeafPlan
+        ra_detect_switch_leaf_fast(fi, is_win, &sl)
+        if sl.active {
+            sl_active = true
+            if sl.tag_null_reg >= 0 {
+                enc_alu_rr(0x85, sl.tag_null_reg, sl.tag_null_reg)
+                let j_nt = enc_jcc_rel32(4)
+                ra_push_cold_trap(j_nt, 2, sl.tag_null_imm)
+            }
+            if sl.tag_is_load {
+                x64_emit_sl_load_gpr(REG_RAX, sl.tag_base_reg, sl.tag_off, sl.tag_tid)
+            } else if type_sizeof(sl.tag_tid) < 8 && enc_normalize_narrow_rr(REG_RAX, sl.tag_base_reg, sl.tag_tid) {
+                // normalized directly into RAX
+            } else {
+                enc_mov_rr(REG_RAX, sl.tag_base_reg)
+            }
+            if sl.arm_cnt == 2 && sl.arm_val[0] == 0 && sl.arm_val[1] == 1 {
+                enc_alu_ri(7, REG_RAX, 1)              // cmp rax, 1
+                let j_pro = enc_jcc_rel32(7)           // ja .prologue (handles >= 2 AND < 0!)
+                let j_a1  = enc_jcc_rel32(4)           // je .arm1
+                x64_emit_switch_leaf_arm(&sl, start, 0, g_funcs[fi].ret_tid)
+                let a1_off = g_code.len
+                buf_patch32(&g_code, j_a1, a1_off - (j_a1 + 4))
+                x64_emit_switch_leaf_arm(&sl, start, 1, g_funcs[fi].ret_tid)
+                let pro_off = g_code.len
+                buf_patch32(&g_code, j_pro, pro_off - (j_pro + 4))
+            } else {
+                var ai: i64 = 0
+                while ai < sl.arm_cnt {
+                    if sl.arm_val[ai] == 0 {
+                        enc_alu_rr(0x85, REG_RAX, REG_RAX)
+                    } else {
+                        enc_alu_ri(7, REG_RAX, sl.arm_val[ai])
+                    }
+                    let j_next = enc_jcc_rel32(5)      // jne .next
+                    x64_emit_switch_leaf_arm(&sl, start, ai, g_funcs[fi].ret_tid)
+                    let nxt_off = g_code.len
+                    buf_patch32(&g_code, j_next, nxt_off - (j_next + 4))
+                    ai += 1
+                }
+            }
+        }
+    }
+
     // --- Prologue ---
     var r: i64 = 0
     var saved_gpr_cnt: i64 = 0
@@ -257,6 +395,8 @@ fn codegen_fn(fi: i64) {
     var acnt: i64 = 0
     var cur_call_idx: i64 = 0
 
+    g_x64_xmm0_v = -1
+    g_x64_xmm0_next_v = -1
     var i: i64 = ef_body_start
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -266,7 +406,10 @@ fn codegen_fn(fi: i64) {
             i += 1
             continue
         }
+        g_x64_xmm0_v = g_x64_xmm0_next_v
+        g_x64_xmm0_next_v = -1
         if op == IROp.Label {
+            g_x64_xmm0_v = -1
             if g_opt_level >= 2 && g_opt_size == 0 && inst.dst >= 0 && inst.dst < g_funcs[fi].label_count {
                 let lflags = g_lbl_is_loop[inst.dst]
                 if (lflags & 1) != 0 {
@@ -422,7 +565,7 @@ fn codegen_fn(fi: i64) {
             continue
         }
         if op == IROp.Load {
-            if inst.dst >= 0 && g_ra_fold_load[inst.dst] != 0 {
+            if inst.dst >= 0 && (g_ra_fold_load[inst.dst] != 0 || (g_ra_reg[inst.dst] < 0 && g_ra_remat_kind[inst.dst] == 4)) {
                 i += 1
                 continue
             }
@@ -464,11 +607,20 @@ fn codegen_fn(fi: i64) {
                                 let st = &g_ir[start + j2]
                                 if st.op == IROp.Store && st.a == inst.a && st.imm == inst.imm &&
                                    st.tid == inst.tid && st.b == a1.dst {
-                                    let ar = load_gpr(inst.a, REG_RAX)
+                                    var ar: i64 = -1
+                                    var disp = inst.imm
+                                    if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                                        let td = g_ra_remat_val[inst.a] + inst.imm
+                                        if td >= -2147483648 && td <= 2147483647 {
+                                            ar = REG_RBP
+                                            disp = td
+                                        }
+                                    }
+                                    if ar < 0 { ar = load_gpr(inst.a, REG_RAX) }
                                     if type_sizeof(inst.tid) == 8 {
-                                        enc_alu_mi(rmw_ext, ar, inst.imm, rmw_imm)
+                                        enc_alu_mi(rmw_ext, ar, disp, rmw_imm)
                                     } else {
-                                        enc_alu32_mi(rmw_ext, ar, inst.imm, rmw_imm)
+                                        enc_alu32_mi(rmw_ext, ar, disp, rmw_imm)
                                     }
                                     i = j2 + 1
                                     continue
@@ -478,14 +630,32 @@ fn codegen_fn(fi: i64) {
                     }
                 }
             }
-            let ar = load_gpr(inst.a, REG_RAX)
-            emit_typed_load(inst.dst, ar, inst.imm, inst.tid)
+            var ar: i64 = -1
+            var disp = inst.imm
+            if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                let td = g_ra_remat_val[inst.a] + inst.imm
+                if td >= -2147483648 && td <= 2147483647 {
+                    ar = REG_RBP
+                    disp = td
+                }
+            }
+            if ar < 0 { ar = load_gpr(inst.a, REG_RAX) }
+            emit_typed_load(inst.dst, ar, disp, inst.tid)
             i += 1
             continue
         }
         if op == IROp.Store {
-            let ar = load_gpr(inst.a, REG_RAX)
-            emit_typed_store(ar, inst.imm, inst.b, inst.tid)
+            var ar: i64 = -1
+            var disp = inst.imm
+            if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                let td = g_ra_remat_val[inst.a] + inst.imm
+                if td >= -2147483648 && td <= 2147483647 {
+                    ar = REG_RBP
+                    disp = td
+                }
+            }
+            if ar < 0 { ar = load_gpr(inst.a, REG_RAX) }
+            emit_typed_store(ar, disp, inst.b, inst.tid)
             i += 1
             continue
         }
@@ -494,16 +664,34 @@ fn codegen_fn(fi: i64) {
                 i += 1
                 continue
             }
-            let base_r = load_gpr(inst.a, REG_RAX)
+            var base_r: i64 = -1
+            var disp = inst.imm
+            if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                let td = g_ra_remat_val[inst.a] + inst.imm
+                if td >= -2147483648 && td <= 2147483647 {
+                    base_r = REG_RBP
+                    disp = td
+                }
+            }
+            if base_r < 0 { base_r = load_gpr(inst.a, REG_RAX) }
             let idx_r  = load_gpr(inst.b, REG_R11)
-            emit_typed_load_sib(inst.dst, base_r, idx_r, inst.aux, inst.imm, inst.tid)
+            emit_typed_load_sib(inst.dst, base_r, idx_r, inst.aux, disp, inst.tid)
             i += 1
             continue
         }
         if op == IROp.StoreIdx {
-            let base_r = load_gpr(inst.a, REG_RAX)
+            var base_r: i64 = -1
+            var disp = inst.imm
+            if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                let td = g_ra_remat_val[inst.a] + inst.imm
+                if td >= -2147483648 && td <= 2147483647 {
+                    base_r = REG_RBP
+                    disp = td
+                }
+            }
+            if base_r < 0 { base_r = load_gpr(inst.a, REG_RAX) }
             let idx_r  = load_gpr(inst.b, REG_R11)
-            emit_typed_store_sib(base_r, idx_r, inst.aux, inst.imm, inst.sret, inst.tid)
+            emit_typed_store_sib(base_r, idx_r, inst.aux, disp, inst.sret, inst.tid)
             i += 1
             continue
         }
@@ -560,19 +748,35 @@ fn codegen_fn(fi: i64) {
         if op == IROp.Memzero {
             let sz = inst.imm
             if sz <= 0 { i += 1; continue }
-            if sz <= 64 {
-                let dst_r = load_gpr(inst.a, REG_RAX)
+            var memz_lim: i64 = 256
+            if g_opt_size != 0 { memz_lim = 64 }
+            if sz <= memz_lim {
+                var dst_r: i64 = -1
+                var base_off: i64 = 0
+                if g_ra_reg[inst.a] < 0 && g_ra_remat_kind[inst.a] == 2 && !is_frameless_leaf {
+                    let td = g_ra_remat_val[inst.a]
+                    if td >= -2147483648 && td <= 2147483647 - sz {
+                        dst_r = REG_RBP
+                        base_off = td
+                    }
+                }
+                if dst_r < 0 { dst_r = load_gpr(inst.a, REG_RAX) }
                 if sz >= 16 { enc_sse_rr(0, 0x57, 0, 0) } // xorps xmm0, xmm0
                 var off: i64 = 0
                 while off + 16 <= sz {
-                    enc_store_v128(dst_r, off, 0)
+                    enc_store_v128(dst_r, base_off + off, 0)
                     off += 16
                 }
+                if off < sz && sz >= 16 {
+                    enc_store_v128(dst_r, base_off + sz - 16, 0)
+                    i += 1
+                    continue
+                }
                 if off < sz { enc_mov_ri64(REG_R11, 0) }
-                while off + 8 <= sz { enc_store64(dst_r, off, REG_R11); off += 8 }
-                if off + 4 <= sz    { enc_store32(dst_r, off, REG_R11); off += 4 }
-                if off + 2 <= sz    { enc_store16(dst_r, off, REG_R11); off += 2 }
-                if off < sz         { enc_store8(dst_r, off, REG_R11) }
+                while off + 8 <= sz { enc_store64(dst_r, base_off + off, REG_R11); off += 8 }
+                if off + 4 <= sz    { enc_store32(dst_r, base_off + off, REG_R11); off += 4 }
+                if off + 2 <= sz    { enc_store16(dst_r, base_off + off, REG_R11); off += 2 }
+                if off < sz         { enc_store8(dst_r, base_off + off, REG_R11) }
                 i += 1
                 continue
             }
@@ -806,7 +1010,29 @@ fn codegen_fn(fi: i64) {
             let is32 = (type_sizeof(inst.tid) <= 4) || (inst.aux == 1)
             let is_u32 = (inst.tid == TID_U32) || (inst.aux == 1 && (op == IROp.UDiv || op == IROp.URem))
             let need_sext64 = (inst.aux == 1 && type_sizeof(inst.tid) == 8 && (op == IROp.SDiv || op == IROp.SRem))
-            if op == IROp.SDiv || op == IROp.SRem {
+            if !is32 && g_opt_level >= 2 && g_opt_size == 0 {
+                // 32-bit BypassSlowDivision: if both operands fit in [0, 0xFFFFFFFF], unsigned `div r11d`
+                // produces exact 64-bit signed AND unsigned quotient/remainder (~3x lower latency) and identical #DE on 0.
+                enc_mov_rr(REG_RDX, REG_RAX)
+                enc_alu_rr(0x09, REG_RDX, REG_R11)       // or rdx, r11
+                enc_shift_imm(5, REG_RDX, 32)            // shr rdx, 32 (ZF=1 && rdx==0 iff both fit in u32)
+                let j_slow_off = g_code.len
+                enc_jcc_rel8(5, 0)                       // jne .slow64
+                enc_udiv32(REG_R11)                      // div r11d (rdx is already 0!)
+                let j_done_off = g_code.len
+                enc_jmp_rel8(0)                          // jmp .done
+                let slow_off = g_code.len
+                g_code.data[j_slow_off + 1] = ((slow_off - (j_slow_off + 2)) & 0xFF) as u8
+                if op == IROp.SDiv || op == IROp.SRem {
+                    enc_cqo()
+                    enc_idiv(REG_R11)
+                } else {
+                    enc_mov_ri64(REG_RDX, 0)
+                    enc_udiv(REG_R11)
+                }
+                let done_off = g_code.len
+                g_code.data[j_done_off + 1] = ((done_off - (j_done_off + 2)) & 0xFF) as u8
+            } else if op == IROp.SDiv || op == IROp.SRem {
                 if is32 { enc_cdq(); enc_idiv32(REG_R11) }
                 else    { enc_cqo(); enc_idiv(REG_R11) }
             } else {
@@ -991,13 +1217,17 @@ fn codegen_fn(fi: i64) {
                     emit_cmp_folded_load_imm(is_u32_cmp, ld, g_ra_cval[inst.b])
                 } else {
                     let br = load_gpr(inst.b, REG_RAX)
-                    emit_alu_folded_load(is_u32_cmp, 0x39, br, ld) // cmp [mem_a], br
+                    var copc: i64 = 0x39
+                    if ld.tid == TID_U8 { copc = 0x38 }
+                    emit_alu_folded_load(is_u32_cmp, copc, br, ld) // cmp [mem_a], br
                 }
             } else if fold_b {
                 let ld = &g_ir[start + g_ra_load_def_pos[inst.b]]
                 let is_u32_cmp = (ld.tid == TID_U32)
                 let ar = load_gpr(inst.a, REG_RAX)
-                emit_alu_folded_load(is_u32_cmp, 0x3B, ar, ld) // cmp ar, [mem_b]
+                var copc: i64 = 0x3B
+                if ld.tid == TID_U8 { copc = 0x3A }
+                emit_alu_folded_load(is_u32_cmp, copc, ar, ld) // cmp ar, [mem_b]
             } else {
                 let ar = load_gpr(inst.a, REG_RAX)
                 if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
@@ -1075,7 +1305,7 @@ fn codegen_fn(fi: i64) {
             let ni_fp = x64_emit_scalar_fp_op(inst, op, start, cnt, i)
             if ni_fp >= 0 { i = ni_fp; continue }
         }
-        if (op >= IROp.VSplat && op <= IROp.VEqMask) || (op >= IROp.VShlI && op <= IROp.VShuf) {
+        if (op >= IROp.VSplat && op <= IROp.VEqMask) || (op >= IROp.VShlI && op <= IROp.VMinU8) {
             if x64_emit_simd_op(inst, op, is_frameless_leaf) { i += 1; continue }
         }
 
@@ -1212,6 +1442,10 @@ fn codegen_fn(fi: i64) {
             add_reloc(RelocKind.Rodata, p_ro, ro_off)
             enc_movsxd_sib4(REG_RAX, REG_R11, REG_RAX)
             enc_alu_rr(0x01, REG_R11, REG_RAX)
+            // Keep 3-byte `jmp *%r11` from straddling/ending on a 32-byte fetch/op-cache boundary
+            if g_opt_size == 0 && (g_code.len & 31) >= 29 {
+                enc_nop_pad(32 - (g_code.len & 31))
+            }
             enc_jmp_r(REG_R11)
             ra_push_sw_patch(ro_off, ro_off, inst.imm)
             i += 1
@@ -1403,6 +1637,7 @@ fn codegen_fn(fi: i64) {
                     sr += 1
                 }
             }
+            g_x64_xmm0_next_v = -1
             acnt = 0
             i += 1
             continue
@@ -1478,6 +1713,20 @@ fn codegen_fn(fi: i64) {
                 fb_ret_cnt += 1
             } else if i != cnt - 1 {
                 if is_frameless_leaf && g_fn_uses_avx2 == 0 {
+                    enc_ret()
+                } else if !form_b_active && g_opt_level >= 2 && g_opt_size == 0 &&
+                          saved_gpr_cnt <= 3 && g_used_callee_xmm == 0 && g_fn_uses_avx2 == 0 {
+                    if g_frame_stack_bytes > 0 {
+                        enc_lea_disp(REG_RSP, REG_RBP, -(saved_gpr_cnt * 8))
+                    }
+                    var er: i64 = 15
+                    while er >= 0 {
+                        if (g_used_callee_gpr & (1 << er)) != 0 {
+                            enc_pop(er)
+                        }
+                        er -= 1
+                    }
+                    enc_pop(REG_RBP)
                     enc_ret()
                 } else {
                     let p = enc_jmp_rel32()
@@ -1617,6 +1866,6 @@ fn codegen_fn(fi: i64) {
         enc_ret()
     }
 
-    x64_emit_cold_stubs(fi, is_win, is_frameless_leaf)
+    x64_emit_cold_stubs(fi, is_win, is_frameless_leaf || sl_active)
     g_funcs[fi].code_size = g_code.len - g_funcs[fi].code_off
 }

@@ -133,7 +133,7 @@ fn ra_greedy_color_fn(desc: *TargetRADesc, live_cnt: i64, do_csave_cost: bool) {
         if ln < 1 { ln = 1 }
         if ln > 1000000 { ln = 1000000 }
         var denom = ln + 96
-        if g_ra_is_xmm[v] != 0 { denom = ln + 128 }
+        if g_ra_is_xmm[v] != 0 { denom = ln + 32 }
         g_ra_prio[v] = (w * 4096) / denom
         g_ra_force_spill[v] = 0
         k += 1
@@ -416,6 +416,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
 
     // Pass 0: Identify single-def foldable constants & fused Cmp+Branch/Select pairs
     var has_cand_load: bool = false
+    var has_fp_load: bool = false
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -454,6 +455,7 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
             } else if (op == IROp.Load || op == IROp.LoadIdx) && desc.is_arm64 == 0 {
                 g_ra_load_def_pos[inst.dst] = i
                 has_cand_load = true
+                if op == IROp.Load && (inst.tid == TID_F64 || inst.tid == TID_F32) { has_fp_load = true }
             }
         }
         if inst.a >= 0 { g_ra_use_cnt[inst.a] += 1 }
@@ -513,7 +515,20 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                 }
             }
         }
-        if inst.a >= 0 { g_ra_nonimm_cnt[inst.a] += 1 }
+        if inst.a >= 0 {
+            var lea_fold_a: bool = false
+            if desc.is_arm64 == 0 && g_ra_remat_kind[inst.a] == 2 {
+                if (op == IROp.Load || op == IROp.Store) &&
+                   inst.imm >= -1000000000 && inst.imm <= 1000000000 {
+                    lea_fold_a = true
+                } else if op == IROp.Memzero {
+                    var memz_lim: i64 = 256
+                    if g_opt_size != 0 { memz_lim = 64 }
+                    if inst.imm <= memz_lim { lea_fold_a = true }
+                }
+            }
+            if !lea_fold_a { g_ra_nonimm_cnt[inst.a] += 1 }
+        }
         if inst.sret >= 0 { g_ra_nonimm_cnt[inst.sret] += 1 }
         if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_ra_nonimm_cnt[inst.aux] += 1 }
         if inst.b >= 0 {
@@ -558,11 +573,13 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                     }
                 }
             } else if op >= IROp.Eq && op <= IROp.UGe {
+                var cnk: i64 = 5
+                if op == IROp.Eq || op == IROp.Ne || (op >= IROp.ULt && op <= IROp.UGe) { cnk = 6 }
                 if inst.b >= 0 && g_ra_is_imm32[inst.b] != 0 {
-                    ra_try_fold_load(start, u, inst.a, 5, inst.b, allow_ro_chk)
+                    ra_try_fold_load(start, u, inst.a, cnk, inst.b, allow_ro_chk)
                 } else {
-                    if !ra_try_fold_load(start, u, inst.b, 5, inst.a, allow_ro_chk) {
-                        ra_try_fold_load(start, u, inst.a, 5, inst.b, allow_ro_chk)
+                    if !ra_try_fold_load(start, u, inst.b, cnk, inst.a, allow_ro_chk) {
+                        ra_try_fold_load(start, u, inst.a, cnk, inst.b, allow_ro_chk)
                     }
                 }
             } else if (op >= IROp.FAdd && op <= IROp.FDiv) || op == IROp.FMin || op == IROp.FMax {
@@ -836,7 +853,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
                    op == IROp.FMin || op == IROp.FMax ||
                    op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul || op == IROp.VDiv ||
                    op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor || op == IROp.VInsert ||
-                   op == IROp.VShlI || op == IROp.VShrI || op == IROp.VSarI {
+                   op == IROp.VShlI || op == IROp.VShrI || op == IROp.VSarI || op == IROp.VRolI ||
+                   op == IROp.VMinU8 {
                     if fa {
                         if inst.b >= 0 { g_ra_pref_v[inst.dst] = inst.b }
                         if op >= IROp.Add && op <= IROp.Xor {
@@ -1049,8 +1067,8 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     }
 
     // Pass 4: Priority-first greedy register allocation driven by TargetRADesc
-    var sp_off: [256]i64
-    var sp_sz:  [256]i64
+    let sp_off = &g_ra_sp_off[0]
+    let sp_sz  = &g_ra_sp_sz[0]
     var sp_cnt: i64 = 0
     var r: i64 = 0
     g_used_callee_gpr = 0
@@ -1091,11 +1109,11 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
         si += 1
     }
 
-    // Collect live vregs and run priority-first greedy coloring
+    // Collect live vregs and run priority-first greedy coloring (skip x64 fold-only LeaLocal vregs)
     var live_cnt: i64 = 0
     v = 0
     while v < vc {
-        if g_ra_vseg_head[v] >= 0 {
+        if g_ra_vseg_head[v] >= 0 && !(desc.is_arm64 == 0 && g_ra_remat_kind[v] == 2 && g_ra_nonimm_cnt[v] == 0) {
             g_ra_order[live_cnt] = v
             live_cnt += 1
         }
@@ -1103,6 +1121,76 @@ fn ra_allocate_fn_desc(fi: i64, desc: *TargetRADesc) {
     }
 
     ra_greedy_color_fn(desc, live_cnt, do_csave_cost)
+
+    // W5.4: Spilled Same-BB Disjoint Load Rematerialization (x86-64 scalar f64/f32)
+    // Eliminates redundant load+spill+reload copies when the source [base+disp] is live & unmodified across [dp..ep].
+    if desc.is_arm64 == 0 && has_fp_load {
+        var ri: i64 = 0
+        while ri < live_cnt {
+            v = g_ra_order[ri]
+            if g_ra_reg[v] < 0 && g_ra_remat_kind[v] == 0 && g_ra_is_xmm[v] != 0 &&
+               (g_ra_tid[v] == TID_F64 || g_ra_tid[v] == TID_F32) &&
+               g_ra_def_cnt[v] == 1 && g_ra_fold_load[v] == 0 {
+                let dp = g_ra_load_def_pos[v]
+                let ep = g_ra_end[v]
+                let vh = g_ra_vseg_head[v]
+                if dp >= 0 && dp < ep && ep < cnt && g_ra_start[v] == dp &&
+                   vh >= 0 && g_ra_vseg_next[vh] < 0 && g_ir[start + dp].op == IROp.Load {
+                    let ld = &g_ir[start + dp]
+                    let base = ld.a
+                    let disp = ld.imm
+                    let lsz  = type_sizeof(ld.tid)
+                    if base >= 0 && g_ra_reg[base] >= 0 && g_ra_is_xmm[base] == 0 &&
+                       g_ra_csave[base] == 0 && g_ra_def_cnt[base] <= 1 &&
+                       g_ra_start[base] <= dp && g_ra_end[base] >= ep &&
+                       disp >= -2147483648 && disp <= 2147483647 {
+                        let base_r = g_ra_reg[base]
+                        var rm_ok: bool = true
+                        var k = dp + 1
+                        while k <= ep {
+                            let ki = &g_ir[start + k]
+                            let kop = ki.op
+                            if kop != IROp.Nop {
+                                if kop == IROp.Label || kop == IROp.Jmp || kop == IROp.BrZ || kop == IROp.BrNZ ||
+                                   kop == IROp.Ret || kop == IROp.Switch ||
+                                   kop == IROp.Call || kop == IROp.CallExtern || kop == IROp.CallInd ||
+                                   kop == IROp.Syscall || kop == IROp.Asm ||
+                                   kop == IROp.Memcpy || kop == IROp.Memzero ||
+                                   kop == IROp.StoreIdx || kop == IROp.SlotStore ||
+                                   (kop >= IROp.AddOvfTrap && kop <= IROp.ShlOvfTrap) ||
+                                   (kop >= IROp.AtomicLoad && kop <= IROp.AtomicFence) ||
+                                   opt_is_verify_op(kop) {
+                                    rm_ok = false; break
+                                }
+                                if kop == IROp.Store {
+                                    let ssz2 = type_sizeof(ki.tid)
+                                    if ki.a != base || !(ki.imm + ssz2 <= disp || disp + lsz <= ki.imm) {
+                                        rm_ok = false; break
+                                    }
+                                }
+                                if inst_has_vreg_dst(kop) && ki.dst >= 0 && g_ra_is_xmm[ki.dst] == 0 && g_ra_reg[ki.dst] == base_r {
+                                    rm_ok = false; break
+                                }
+                                var cg_rm: u64 = 0u64
+                                var cf_rm: u64 = 0u64
+                                let b_imm_rm = ra_is_b_imm_folded_tid(kop, ki.tid, ki.b, desc.imm_fold_mode)
+                                ra_op_clobber_mask(0, ki, b_imm_rm, &cg_rm, &cf_rm)
+                                if (cg_rm & (1u64 << (base_r as u64))) != 0u64 {
+                                    rm_ok = false; break
+                                }
+                            }
+                            k += 1
+                        }
+                        if rm_ok {
+                            g_ra_remat_kind[v] = 4
+                            g_ra_remat_val[v]  = dp
+                        }
+                    }
+                }
+            }
+            ri += 1
+        }
+    }
 
     // Exact-segment spill slot coloring for uncolored non-rematerializable vregs
     g_ra_sseg_cnt = 0

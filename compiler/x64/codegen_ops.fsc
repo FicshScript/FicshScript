@@ -233,7 +233,7 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         if inst.dst >= 0 && g_ra_reg[inst.dst] < 0 { store_xmm_from(inst.dst, out_x) }
         return true
     }
-    if op >= IROp.VAdd && op <= IROp.VXor {
+    if (op >= IROp.VAdd && op <= IROp.VXor) || op == IROp.VMinU8 {
         let dx = g_ra_reg[inst.dst]
         // Opt-In 256-bit AVX2 3-address VEX path (f32x8 / i32x8, x86-64-v3 / native AVX2 ONLY)
         if type_is_avx2(inst.tid) {
@@ -302,6 +302,8 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         } else if op == IROp.VXor {
             if is_fp_vec { sse_pref = 0; sse_opc = 0x57 }
             else         { sse_pref = 0x66; sse_opc = 0xEF } // pxor (SSE2 int domain!)
+        } else if op == IROp.VMinU8 {
+            sse_pref = 0x66; sse_opc = 0xDA // pminub (baseline SSE2)
         } else if inst.tid == TID_F32X4 {
             sse_pref = 0
             if op == IROp.VAdd      { sse_opc = 0x58 }
@@ -330,7 +332,7 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         }
         let ax = g_ra_reg[inst.a]
         let bx = g_ra_reg[inst.b]
-        let is_comm = (op == IROp.VAdd || op == IROp.VMul || op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor)
+        let is_comm = (op == IROp.VAdd || op == IROp.VMul || op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor || op == IROp.VMinU8)
         var out_x: i64 = 0
         var rhs_v: i64 = inst.b
         if dx >= 0 && dx == ax {
@@ -338,6 +340,10 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
             rhs_v = inst.b
         } else if dx >= 0 && dx == bx && is_comm {
             out_x = dx
+            rhs_v = inst.a
+        } else if dx >= 0 && is_comm && bx >= 0 && ax < 0 && x64_can_fold_v128_spill(inst.a, is_frameless_leaf) {
+            out_x = dx
+            load_xmm_into(inst.b, out_x)
             rhs_v = inst.a
         } else if dx >= 0 && dx != bx {
             out_x = dx
@@ -366,6 +372,19 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         let ax = g_ra_reg[inst.a]
         let bx = g_ra_reg[inst.b]
         if inst.tid == TID_F64X2 {
+            // Fuse adjacent rematerialized f64 loads [base+disp] and [base+disp+8] into a single 128-bit movups
+            if lane == 1 && ax < 0 && bx < 0 && g_ra_remat_kind[inst.a] == 4 && g_ra_remat_kind[inst.b] == 4 {
+                let lia = &g_ir[g_x64_cur_ir_start + g_ra_remat_val[inst.a]]
+                let lib = &g_ir[g_x64_cur_ir_start + g_ra_remat_val[inst.b]]
+                if g_ra_reg[lia.a] == g_ra_reg[lib.a] && lib.imm == lia.imm + 8 {
+                    var out_x: i64 = 0
+                    if dx >= 0 { out_x = dx }
+                    else       { g_x64_xmm0_v = -1 }
+                    enc_load_v128(out_x, g_ra_reg[lia.a], lia.imm)
+                    if dx < 0 { store_xmm_from(inst.dst, 0) }
+                    return true
+                }
+            }
             var out_x: i64 = 0
             if dx >= 0 && dx == ax {
                 out_x = dx
@@ -376,7 +395,17 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
                 out_x = 0
                 load_xmm_into(inst.a, 0)
             }
-            if lane == 1 && bx < 0 && g_ra_remat_kind[inst.b] != 3 {
+            if lane == 2 {
+                if x64_can_fold_v128_spill(inst.b, is_frameless_leaf) {
+                    enc_sse_mem(0x66, 0x15, out_x, REG_RBP, g_ra_spill[inst.b]) // unpckhpd out_x, [rbp+spill] (baseline SSE2)
+                } else {
+                    let xb = load_xmm(inst.b, 1)
+                    enc_sse_rr(0x66, 0x15, out_x, xb) // unpckhpd out_x, xb ([out_x.hi, xb.hi])
+                }
+            } else if lane == 1 && bx < 0 && g_ra_remat_kind[inst.b] == 4 {
+                let li = &g_ir[g_x64_cur_ir_start + g_ra_remat_val[inst.b]]
+                enc_sse_mem(0x66, 0x16, out_x, g_ra_reg[li.a], li.imm) // movhpd out_x, [base+disp] (remat)
+            } else if lane == 1 && bx < 0 && g_ra_remat_kind[inst.b] == 0 && inst.b != g_x64_xmm0_v {
                 enc_sse_mem(0x66, 0x16, out_x, REG_RBP, g_ra_spill[inst.b]) // movhpd out_x, [rbp+spill] (baseline SSE2)
             } else {
                 let xb = load_xmm(inst.b, 1)
@@ -558,7 +587,7 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
     }
     if op == IROp.VEqMask {
         let ax = g_ra_reg[inst.a]
-        if ax >= 0 { enc_movaps_rr(0, ax) } else { load_xmm_into(inst.a, 0) }
+        if ax >= 0 { g_x64_xmm0_v = -1; enc_movaps_rr(0, ax) } else { load_xmm_into(inst.a, 0) }
         let xb = load_xmm(inst.b, 1)
         enc_sse_rr(0x66, 0x74, 0, xb) // pcmpeqb xmm0, xb (baseline SSE2)
         var dr: i64 = REG_RAX
@@ -611,6 +640,32 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         var out_x: i64 = 0
         if dx >= 0 { out_x = dx }
         enc_pshufd(out_x, src_x, inst.imm & 255)
+        if dx < 0 { store_xmm_from(inst.dst, 0) }
+        return true
+    }
+    if op == IROp.VRolI {
+        // Baseline SSE2 4-lane 32-bit rotate-left by immediate k in 0..31:
+        //   k == 16 -> 2-inst pshuflw $0xB1 + pshufhw $0xB1 (0 scratch regs, 0 shift-port pressure!)
+        //   other k -> movaps + pslld + psrld + por using scratch xmm1 (0 extra allocated XMM regs!)
+        let dx = g_ra_reg[inst.dst]
+        let ax = g_ra_reg[inst.a]
+        let sh = inst.imm & 31
+        var out_x: i64 = 0
+        if dx >= 0 { out_x = dx }
+        if sh == 0 {
+            if ax != out_x { load_xmm_into(inst.a, out_x) }
+        } else if sh == 16 {
+            var src_x: i64 = 0
+            if ax >= 0 { src_x = ax } else { load_xmm_into(inst.a, 0) }
+            enc_pshuflw(out_x, src_x, 0xB1)
+            enc_pshufhw(out_x, out_x, 0xB1)
+        } else {
+            if ax != out_x { load_xmm_into(inst.a, out_x) }
+            enc_movaps_rr(1, out_x)
+            enc_pshift_imm(0x72, 6, out_x, sh)        // pslld out_x, sh
+            enc_pshift_imm(0x72, 2, 1, 32 - sh)       // psrld xmm1, 32 - sh
+            enc_sse_rr(0x66, 0xEB, out_x, 1)          // por   out_x, xmm1
+        }
         if dx < 0 { store_xmm_from(inst.dst, 0) }
         return true
     }
@@ -746,6 +801,27 @@ fn x64_emit_asm_op(inst: *IRInst) {
             // Read-only current SP (baseline x86-64, zero addr_taken)
             enc_mov_rr(REG_RAX, REG_RSP)
             store_gpr_from(inst.dst, REG_RAX)
+        } else if aop == AsmOp.RepMovsb {
+            // Baseline x86-64 rep movsb (a=dst, b=src, aux=len; RDI/RSI saved for Win64/live safety, RCX clobbered)
+            enc_push(REG_RDI)
+            enc_push(REG_RSI)
+            load_gpr_into(inst.a, REG_RAX)
+            load_gpr_into(inst.b, REG_R11)
+            load_gpr_into(inst.aux, REG_RCX)
+            enc_mov_rr(REG_RDI, REG_RAX)
+            enc_mov_rr(REG_RSI, REG_R11)
+            buf_u8(&g_code, 0xF3); buf_u8(&g_code, 0xA4) // rep movsb
+            enc_pop(REG_RSI)
+            enc_pop(REG_RDI)
+        } else if aop == AsmOp.RepStosb {
+            // Baseline x86-64 rep stosb (a=dst, b=val, aux=len; RDI saved for Win64/live safety, RCX clobbered)
+            enc_push(REG_RDI)
+            load_gpr_into(inst.a, REG_R11)
+            load_gpr_into(inst.b, REG_RAX)
+            load_gpr_into(inst.aux, REG_RCX)
+            enc_mov_rr(REG_RDI, REG_R11)
+            buf_u8(&g_code, 0xF3); buf_u8(&g_code, 0xAA) // rep stosb
+            enc_pop(REG_RDI)
         }
         return
     }

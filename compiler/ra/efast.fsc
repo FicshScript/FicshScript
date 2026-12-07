@@ -250,7 +250,7 @@ fn ra_detect_efast(fi: i64, is_arm64: i64, is_win: bool, out: *EFastPlan) {
                     let ui = &g_ir[start + uk]
                     if ui.a == dv { luses += 1 }
                     if ui.b == dv { luses += 1 }
-                    if ui.aux == dv && (ui.op == IROp.Select || ui.op == IROp.VFma || ui.op == IROp.AtomicCas) { luses += 1 }
+                    if ui.aux == dv && inst_uses_aux_vreg(ui) { luses += 1 }
                     if ui.sret == dv && (ui.op == IROp.StoreIdx || ui.op == IROp.SpatialCheck) { luses += 1 }
                     uk += 1
                 }
@@ -308,7 +308,7 @@ fn ra_detect_form_b(fi: i64, out_ret_idx: *i64) -> bool {
         var vchk: [5]i64
         vchk[0] = -1; vchk[1] = fi2.a; vchk[2] = fi2.b; vchk[3] = -1; vchk[4] = -1
         if inst_has_vreg_dst(fop) { vchk[0] = fi2.dst }
-        if fop == IROp.Select || fop == IROp.VFma || fop == IROp.AtomicCas || fop == IROp.SpatialCheck { vchk[3] = fi2.aux }
+        if inst_uses_aux_vreg(fi2) { vchk[3] = fi2.aux }
         if fop == IROp.StoreIdx || fop == IROp.SpatialCheck { vchk[4] = fi2.sret }
         var vc_i: i64 = 0
         while vc_i < 5 {
@@ -343,4 +343,263 @@ fn ra_detect_form_b(fi: i64, out_ret_idx: *i64) -> bool {
     }
     out_ret_idx[0] = r_idx
     return true
+}
+
+// Contract 4.2 Form-C Switch-Leaf Shrink-Wrapping (x86-64):
+// Detects functions whose entry dispatches via Switch (on an entry param or param-relative scalar Load,
+// optionally preceded by a TRE header label / entry 0-constant / NullTrap) with 1..2 trivial frameless
+// leaf return arms (ConstI / Mov / Cast / Load / LoadIdx / NullTrap / BoundsTrap / 0-identity -> Ret).
+struct SwitchLeafPlan {
+    active: bool,
+    tag_is_load: bool,
+    tag_base_reg: i64,
+    tag_off: i64,
+    tag_tid: i64,
+    tag_null_reg: i64,
+    tag_null_imm: i64,
+    zero_vreg: i64,
+    ep_cnt: i64,
+    ep_v: [6]i64,
+    ep_r: [6]i64,
+    ep_t: [6]i64,
+    arm_cnt: i64,
+    arm_val: [2]i64,
+    arm_start: [2]i64,
+    arm_end: [2]i64,
+}
+
+fn sl_lookup_reg(p: *SwitchLeafPlan, tv: *i64, tr: *i64, tcnt: i64, v: i64) -> i64 {
+    if v < 0 { return -1 }
+    var i: i64 = tcnt - 1
+    while i >= 0 {
+        if tv[i] == v { return tr[i] }
+        i -= 1
+    }
+    i = 0
+    while i < p.ep_cnt {
+        if p.ep_v[i] == v {
+            if type_sizeof(p.ep_t[i]) != 8 { return -1 }
+            return p.ep_r[i]
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn ra_detect_switch_leaf_fast(fi: i64, is_win: bool, out: *SwitchLeafPlan) {
+    out.active = false
+    out.tag_is_load = false
+    out.tag_base_reg = -1
+    out.tag_off = 0
+    out.tag_tid = TID_I64
+    out.tag_null_reg = -1
+    out.tag_null_imm = 0
+    out.zero_vreg = -1
+    out.ep_cnt = 0
+    out.arm_cnt = 0
+
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let sstart = g_funcs[fi].slot_start
+    let pcnt   = g_funcs[fi].param_cnt
+    let rtid   = g_funcs[fi].ret_tid
+    if cnt < 6 || pcnt <= 0 || rtid == TID_VOID || type_is_aggregate(rtid) || type_is_xmm(rtid) { return }
+    if g_used_callee_gpr == 0 && g_frame_stack_bytes == 0 { return }
+
+    var sysv_r: [6]i64
+    sysv_r[0] = 7; sysv_r[1] = 6; sysv_r[2] = 2; sysv_r[3] = 1; sysv_r[4] = 8; sysv_r[5] = 9
+    var win_r: [4]i64
+    win_r[0] = 1; win_r[1] = 2; win_r[2] = 8; win_r[3] = 9
+    var epic: i64 = 0
+    var epi: i64 = 0
+    while epi < pcnt {
+        let sl = &g_all_slots[sstart + epi]
+        let ptid = sl.type_id
+        if type_is_aggregate(ptid) { return }
+        if is_win {
+            if epi < 4 && !type_is_xmm(ptid) && sl.home_vreg >= 0 && out.ep_cnt < 6 {
+                out.ep_v[out.ep_cnt] = sl.home_vreg
+                out.ep_r[out.ep_cnt] = win_r[epi]
+                out.ep_t[out.ep_cnt] = ptid
+                out.ep_cnt += 1
+            }
+        } else if !type_is_xmm(ptid) {
+            if epic < 6 && sl.home_vreg >= 0 && out.ep_cnt < 6 {
+                out.ep_v[out.ep_cnt] = sl.home_vreg
+                out.ep_r[out.ep_cnt] = sysv_r[epic]
+                out.ep_t[out.ep_cnt] = ptid
+                out.ep_cnt += 1
+            }
+            epic += 1
+        }
+        epi += 1
+    }
+    if out.ep_cnt <= 0 { return }
+
+    // Scan entry prefix: [ConstI zero_v=0] [Label l_hdr] [NullTrap(ep)] [tag = Load(ep, off)] Switch(tag)
+    var saw_lbl: bool = false
+    var tag_v: i64 = -1
+    var sw_idx: i64 = -1
+    var ek: i64 = 0
+    var elim = cnt
+    if elim > 8 { elim = 8 }
+    while ek < elim {
+        let ei = &g_ir[start + ek]
+        let eop = ei.op
+        if eop == IROp.Nop { ek += 1; continue }
+        if eop == IROp.ConstI && !saw_lbl && out.zero_vreg < 0 && ei.imm == 0 && ei.dst >= 0 {
+            // Ensure zero_vreg does not alias any parameter home_vreg
+            var pz: i64 = 0
+            while pz < out.ep_cnt { if out.ep_v[pz] == ei.dst { return }; pz += 1 }
+            out.zero_vreg = ei.dst
+            ek += 1; continue
+        }
+        if eop == IROp.Label && !saw_lbl {
+            saw_lbl = true
+            ek += 1; continue
+        }
+        if eop == IROp.NullTrap && out.tag_null_reg < 0 && tag_v < 0 && ei.a >= 0 {
+            var pi: i64 = -1
+            var pj: i64 = 0
+            while pj < out.ep_cnt { if out.ep_v[pj] == ei.a { pi = pj; break }; pj += 1 }
+            if pi < 0 || type_sizeof(out.ep_t[pi]) != 8 { return }
+            out.tag_null_reg = out.ep_r[pi]
+            out.tag_null_imm = ei.imm
+            ek += 1; continue
+        }
+        if eop == IROp.Load && tag_v < 0 && ei.dst >= 0 && ei.a >= 0 &&
+           !type_is_aggregate(ei.tid) && !type_is_xmm(ei.tid) &&
+           ei.imm >= -2147483648 && ei.imm <= 2147483647 {
+            var pi: i64 = -1
+            var pj: i64 = 0
+            while pj < out.ep_cnt { if out.ep_v[pj] == ei.a { pi = pj; break }; pj += 1 }
+            if pi < 0 || type_sizeof(out.ep_t[pi]) != 8 { return }
+            out.tag_is_load = true
+            out.tag_base_reg = out.ep_r[pi]
+            out.tag_off = ei.imm
+            out.tag_tid = ei.tid
+            tag_v = ei.dst
+            ek += 1; continue
+        }
+        if eop == IROp.Switch && ei.a >= 0 {
+            if tag_v >= 0 {
+                if ei.a != tag_v { return }
+            } else {
+                var pi: i64 = -1
+                var pj: i64 = 0
+                while pj < out.ep_cnt { if out.ep_v[pj] == ei.a { pi = pj; break }; pj += 1 }
+                if pi < 0 { return }
+                out.tag_is_load = false
+                out.tag_base_reg = out.ep_r[pi]
+                out.tag_tid = out.ep_t[pi]
+            }
+            sw_idx = ei.imm
+            break
+        }
+        return
+    }
+    if sw_idx < 0 || sw_idx >= g_sw_tbl_cnt { return }
+    let sw = &g_sw_tbls[sw_idx]
+    if sw.span < 2 || sw.span > 64 { return }
+    if sw.min_val < -2147483648 || sw.min_val + sw.span > 2147483647 { return }
+
+    // Scratch regs guaranteed disjoint from all SysV/Win64 arg regs: R10 (10), R11 (11), RAX (0)
+    var sregs: [3]i64
+    sregs[0] = 10; sregs[1] = 11; sregs[2] = 0
+
+    let lcnt = g_funcs[fi].label_count
+    var si: i64 = 0
+    while si < sw.span && out.arm_cnt < 2 {
+        let albl = g_sw_lbls[sw.entry_start + si]
+        if albl >= 0 && albl < lcnt && albl != sw.def_lbl {
+            let apos = g_lbl_ir_pos[albl]
+            if apos >= 0 && apos + 1 < cnt {
+                var tv: [8]i64
+                var tr: [8]i64
+                var tcnt: i64 = 0
+                var s_used: i64 = 0
+                var arm_ok: bool = false
+                var arm_end_k: i64 = -1
+                var k = apos + 1
+                var steps: i64 = 0
+                while k < cnt && steps < 7 {
+                    let ai = &g_ir[start + k]
+                    let aop = ai.op
+                    if aop == IROp.Nop { k += 1; continue }
+                    steps += 1
+                    if aop == IROp.Ret {
+                        if ai.a >= 0 && sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) >= 0 {
+                            arm_ok = true
+                            arm_end_k = k
+                        }
+                        break
+                    }
+                    if aop == IROp.NullTrap {
+                        if sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) < 0 { break }
+                        k += 1; continue
+                    }
+                    if aop == IROp.BoundsTrap {
+                        if sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) < 0 ||
+                           sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.b) < 0 { break }
+                        k += 1; continue
+                    }
+                    if ai.dst < 0 || ai.dst == out.zero_vreg || tcnt >= 8 { break }
+                    var clob_ep: bool = false
+                    var epc: i64 = 0
+                    while epc < out.ep_cnt { if out.ep_v[epc] == ai.dst { clob_ep = true; break }; epc += 1 }
+                    if clob_ep { break }
+
+                    // Entry 0-identity (e.g., TRE involution accumulator Xor(v, 0) / Sub(v, 0) / Add(v, 0))
+                    if out.zero_vreg >= 0 && (aop == IROp.Xor || aop == IROp.Add || aop == IROp.Sub) &&
+                       !type_is_aggregate(ai.tid) && !type_is_xmm(ai.tid) {
+                        var other_v: i64 = -1
+                        if ai.b == out.zero_vreg { other_v = ai.a }
+                        else if aop != IROp.Sub && ai.a == out.zero_vreg { other_v = ai.b }
+                        if other_v >= 0 {
+                            let or = sl_lookup_reg(out, &tv[0], &tr[0], tcnt, other_v)
+                            if or >= 0 {
+                                tv[tcnt] = ai.dst; tr[tcnt] = or; tcnt += 1
+                                k += 1; continue
+                            }
+                        }
+                        break
+                    }
+                    if s_used >= 3 { break }
+                    if aop == IROp.ConstI && !type_is_aggregate(ai.tid) && !type_is_xmm(ai.tid) {
+                        tv[tcnt] = ai.dst; tr[tcnt] = sregs[s_used]; tcnt += 1; s_used += 1
+                        k += 1; continue
+                    }
+                    if aop == IROp.Mov && !type_is_aggregate(ai.tid) && !type_is_xmm(ai.tid) {
+                        if sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) < 0 { break }
+                        tv[tcnt] = ai.dst; tr[tcnt] = sregs[s_used]; tcnt += 1; s_used += 1
+                        k += 1; continue
+                    }
+                    if aop == IROp.Load && !type_is_aggregate(ai.tid) && !type_is_xmm(ai.tid) &&
+                       ai.imm >= -2147483648 && ai.imm <= 2147483647 {
+                        if sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) < 0 { break }
+                        tv[tcnt] = ai.dst; tr[tcnt] = sregs[s_used]; tcnt += 1; s_used += 1
+                        k += 1; continue
+                    }
+                    if aop == IROp.LoadIdx && !type_is_aggregate(ai.tid) && !type_is_xmm(ai.tid) &&
+                       ai.imm >= -2147483648 && ai.imm <= 2147483647 &&
+                       (ai.aux == 1 || ai.aux == 2 || ai.aux == 4 || ai.aux == 8) {
+                        if sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.a) < 0 ||
+                           sl_lookup_reg(out, &tv[0], &tr[0], tcnt, ai.b) < 0 { break }
+                        tv[tcnt] = ai.dst; tr[tcnt] = sregs[s_used]; tcnt += 1; s_used += 1
+                        k += 1; continue
+                    }
+                    break
+                }
+                if arm_ok {
+                    let ai_idx = out.arm_cnt
+                    out.arm_val[ai_idx]   = sw.min_val + si
+                    out.arm_start[ai_idx] = apos + 1
+                    out.arm_end[ai_idx]   = arm_end_k
+                    out.arm_cnt += 1
+                }
+            }
+        }
+        si += 1
+    }
+    if out.arm_cnt > 0 { out.active = true }
 }
