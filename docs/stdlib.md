@@ -273,6 +273,7 @@ Fixed-capacity MPMC channel with no per-message allocations.
 | `chan_try_send[T](ch: *Channel[T], val: T) -> bool` | Non-blocking send; returns `false` if full or closed. |
 | `chan_recv[T](ch: *Channel[T], out: *T) -> bool` | Blocking receive; drains buffered items, then returns `false` when closed and empty. |
 | `chan_try_recv[T](ch: *Channel[T], out: *T) -> bool` | Non-blocking receive. |
+| `chan_len[T](ch: *Channel[T]) -> i64` | Returns the number of buffered items (exact when quiescent; approximate under concurrency). |
 
 ### `ThreadPool` and `parallel_for`
 

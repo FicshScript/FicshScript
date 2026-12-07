@@ -235,7 +235,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
   - `sem_init(s, initial)`, `sem_wait`, `sem_try_wait`, `sem_post`, `sem_post_n(s, n)`
   - `barrier_init(b, count)`, `barrier_wait(b) -> bool`
   - `once_run(o, f: fn())`
-- Channel: `chan_init[T](ch, cap) -> bool`, `chan_free[T](ch)`, `chan_close[T](ch)`, `chan_send[T](ch, val) -> bool`, `chan_try_send[T](ch, val) -> bool`, `chan_recv[T](ch, out: *T) -> bool`, `chan_try_recv[T](ch, out: *T) -> bool`
+- Channel: `chan_init[T](ch, cap) -> bool`, `chan_free[T](ch)`, `chan_close[T](ch)`, `chan_send[T](ch, val) -> bool`, `chan_try_send[T](ch, val) -> bool`, `chan_recv[T](ch, out: *T) -> bool`, `chan_try_recv[T](ch, out: *T) -> bool`, `chan_len[T](ch) -> i64` (approximate under concurrency)
 - Pool: `tpool_init(tp, num_workers, queue_cap) -> bool`, `tpool_submit(tp, func: fn(*void), arg: *void) -> bool`, `tpool_try_submit(tp, func, arg) -> bool`, `tpool_wait_idle(tp)`, `tpool_destroy(tp)`, `parallel_for(tp, count, chunk, work: fn(i64, i64, *void), ctx: *void)`
 
 ### `std.net`
