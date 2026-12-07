@@ -274,6 +274,367 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
     }
 }
 
+// Path-sensitive CFG parameter free/realloc summary for `fi` (runs only when p_cfg_mask != 0).
+// Models each pointer param pi in p_cfg_mask assuming caller passed a non-null live pointer:
+//   2 bits per param in 16-bit state `st`: bit 0 = P_ALIVE (still unfreed), bit 1 = P_FREED (freed), 0 = null-guarded/unreached.
+// Classifies each param as MUST_FREE (every reachable return frees), conditional MAY_FREE/REALLOC
+// (freed iff return is zero or nonzero), or unconditional MAY_FREE (when = MA_WHEN_UNKNOWN).
+@inline(never)
+fn ma_peff_cfg(fi: i64, p_cfg_mask: i64, in_scc_id: *i64, cur_scc: i64, new_ret_alloc: i64,
+               p_saw_fr: *i64, peff: *i64, peff_when: *i64) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let scnt   = g_funcs[fi].slot_count
+    let is_void = type_sizeof(g_funcs[fi].ret_tid) == 0
+
+    var fn_ptok: [8]i64
+    var fn_ppol: [8]i64
+    var p_saw_realloc: [8]i64
+    var acc: [8]i64   // bit 0 = FREED on zero, bit 1 = FREED on nonzero, bit 2 = ALIVE on zero, bit 3 = ALIVE on nonzero
+    var pi0: i64 = 0
+    while pi0 < MA_MAX_PEFF_ARGS {
+        fn_ptok[pi0] = 0; fn_ppol[pi0] = MA_WHEN_NONZERO; p_saw_realloc[pi0] = 0; acc[pi0] = 0
+        pi0 += 1
+    }
+    var v: i64 = 0
+    while v < vc {
+        g_ma_vreg_rtok[v] = 0; g_ma_vreg_rpol[v] = 0; g_ma_vreg_ckn[v] = 0
+        v += 1
+    }
+    var s: i64 = 0
+    while s < scnt {
+        g_ma_slot_rtok[s] = 0; g_ma_slot_rpol[s] = 0
+        s += 1
+    }
+
+    // 1. Trace constant return values, call return tokens, and LNot/Mov propagation of param null-checks
+    var acnt: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        let d = inst.dst
+        if op == IROp.ConstI {
+            if d >= 0 && inst.imm == 0 { g_ma_vreg_ckn[d] = 1 } else if d >= 0 { g_ma_vreg_ckn[d] = 2 }
+        } else if op == IROp.Mov || op == IROp.Cast || op == IROp.Neg {
+            if d >= 0 && inst.a >= 0 {
+                if g_ma_vreg_ckn[inst.a] == 0 {
+                    g_ma_vreg_rtok[d] = g_ma_vreg_rtok[inst.a]
+                    g_ma_vreg_rpol[d] = g_ma_vreg_rpol[inst.a]
+                } else if g_ma_vreg_rtok[d] == 0 && op != IROp.Mov {
+                    g_ma_vreg_ckn[d] = g_ma_vreg_ckn[inst.a]
+                }
+                if op == IROp.Mov && g_ma_cmp_v[inst.a] >= 0 {
+                    g_ma_cmp_v[d] = g_ma_cmp_v[inst.a]
+                    g_ma_cmp_eq[d] = g_ma_cmp_eq[inst.a]
+                }
+            }
+        } else if op == IROp.SlotStore {
+            if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+                g_ma_slot_rtok[inst.imm] = g_ma_vreg_rtok[inst.a]
+                g_ma_slot_rpol[inst.imm] = g_ma_vreg_rpol[inst.a]
+            }
+        } else if op == IROp.SlotLoad {
+            if d >= 0 && inst.imm >= 0 && inst.imm < scnt {
+                g_ma_vreg_rtok[d] = g_ma_slot_rtok[inst.imm]
+                g_ma_vreg_rpol[d] = g_ma_slot_rpol[inst.imm]
+            }
+        } else if op == IROp.LNot {
+            if d >= 0 && inst.a >= 0 {
+                g_ma_vreg_rtok[d] = g_ma_vreg_rtok[inst.a]
+                g_ma_vreg_rpol[d] = ma_flip_when(g_ma_vreg_rpol[inst.a])
+                if g_ma_cmp_v[inst.a] >= 0 {
+                    g_ma_cmp_v[d] = g_ma_cmp_v[inst.a]
+                    g_ma_cmp_eq[d] = 1 - g_ma_cmp_eq[inst.a]
+                }
+            }
+        } else if op == IROp.Eq || op == IROp.Ne {
+            if d >= 0 && g_ma_cmp_v[d] >= 0 {
+                g_ma_vreg_rtok[d] = g_ma_vreg_rtok[g_ma_cmp_v[d]]
+                g_ma_vreg_rpol[d] = g_ma_vreg_rpol[g_ma_cmp_v[d]]
+                if op == IROp.Eq { g_ma_vreg_rpol[d] = ma_flip_when(g_ma_vreg_rpol[d]) }
+            }
+        } else if op == IROp.Arg {
+            pass_arg_reserve(acnt + 1)
+            g_pass_arg_a[acnt] = inst.a
+            acnt += 1
+        } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            if d >= 0 { g_ma_vreg_rtok[d] = k + 1; g_ma_vreg_rpol[d] = MA_WHEN_NONZERO }
+            var rarg: i64 = 0
+            var rmay: i64 = 0
+            let role = audit_eff_call_role(inst, &rarg, &rmay)
+            var ai: i64 = 0
+            while ai < acnt {
+                let av = g_pass_arg_a[ai]
+                if av >= 0 {
+                    let pi = g_ma_vreg_loc[av]
+                    if pi >= 0 && pi < MA_MAX_PEFF_ARGS && g_ma_vreg_off_val[av] == 0 && (p_cfg_mask & (1 << pi)) != 0 {
+                        var cw: i64 = -1
+                        if role == AllocRole.Realloc && ai == rarg {
+                            cw = MA_WHEN_NONZERO
+                            p_saw_realloc[pi] = 1
+                        } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                  g_funcs[inst.imm].alloc_role == AllocRole.None && ai < MA_MAX_PEFF_ARGS {
+                            let ce = g_ma_sum_peff[inst.imm * MA_MAX_PEFF_ARGS + ai]
+                            let cw0 = g_ma_sum_peff_when[inst.imm * MA_MAX_PEFF_ARGS + ai]
+                            if (ce & MA_PEFF_REALLOC) != 0 {
+                                cw = MA_WHEN_NONZERO
+                                p_saw_realloc[pi] = 1
+                            } else if (ce & MA_PEFF_MAY_FREE) != 0 && (cw0 == MA_WHEN_ZERO || cw0 == MA_WHEN_NONZERO) {
+                                cw = cw0
+                            }
+                        }
+                        if cw >= 0 {
+                            if fn_ptok[pi] != 0 && fn_ptok[pi] != k + 1 { fn_ptok[pi] = -1 }
+                            else { fn_ptok[pi] = k + 1; fn_ppol[pi] = cw }
+                        }
+                    }
+                }
+                ai += 1
+            }
+            acnt = 0
+        }
+        k += 1
+    }
+
+    // 2. Propagate 2-bit per-param states over the CFG (g_ma_dirty holds block entry state)
+    let blk_cnt = ma_build_cfg(start, cnt, g_funcs[fi].label_count)
+    if blk_cnt == 0 { return }
+    var b: i64 = 0
+    while b < blk_cnt { g_ma_dirty[b] = 0; b += 1 }
+    var init_st: i64 = 0
+    pi0 = 0
+    while pi0 < MA_MAX_PEFF_ARGS {
+        if (p_cfg_mask & (1 << pi0)) != 0 { init_st = init_st | (1 << (2 * pi0)) }
+        pi0 += 1
+    }
+    g_ma_dirty[0] = init_st
+
+    var blk_ptok: [8]i64
+    var blk_ppol: [8]i64
+    var final: bool = false
+    var rounds: i64 = 0
+    loop {
+        var changed: bool = false
+        b = 0
+        while b < blk_cnt {
+            var st = g_ma_dirty[b]
+            if st == 0 { b += 1; continue }
+            pi0 = 0
+            while pi0 < MA_MAX_PEFF_ARGS { blk_ptok[pi0] = 0; blk_ppol[pi0] = MA_WHEN_NONZERO; pi0 += 1 }
+            acnt = 0
+            k = g_ma_blk_start[b]
+            while k < g_ma_blk_end[b] {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Arg {
+                    pass_arg_reserve(acnt + 1)
+                    g_pass_arg_a[acnt] = inst.a
+                    acnt += 1
+                } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    var rarg: i64 = 0
+                    var rmay: i64 = 0
+                    let role = audit_eff_call_role(inst, &rarg, &rmay)
+                    var ai: i64 = 0
+                    while ai < acnt {
+                        let av = g_pass_arg_a[ai]
+                        if av >= 0 {
+                            let pi = g_ma_vreg_loc[av]
+                            if pi >= 0 && pi < MA_MAX_PEFF_ARGS && g_ma_vreg_off_val[av] == 0 && (p_cfg_mask & (1 << pi)) != 0 {
+                                let cur_es = (st >> (2 * pi)) & 3
+                                if cur_es != 0 {
+                                    // Kind: 0=none, 1=must_free, 2=cond_free/realloc, 3=unknown_may_free
+                                    var fk: i64 = 0
+                                    var cw: i64 = MA_WHEN_UNKNOWN
+                                    if role == AllocRole.Free && ai == rarg {
+                                        if rmay == 0 { fk = 1 }
+                                        else {
+                                            fk = 3
+                                            if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                               g_funcs[inst.imm].alloc_role == AllocRole.None && ai < MA_MAX_PEFF_ARGS {
+                                                let cw0 = g_ma_sum_peff_when[inst.imm * MA_MAX_PEFF_ARGS + ai]
+                                                if cw0 == MA_WHEN_ZERO || cw0 == MA_WHEN_NONZERO { fk = 2; cw = cw0 }
+                                            }
+                                        }
+                                    } else if role == AllocRole.Realloc && ai == rarg {
+                                        fk = 2; cw = MA_WHEN_NONZERO
+                                    } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                              g_funcs[inst.imm].alloc_role == AllocRole.None && ai < MA_MAX_PEFF_ARGS {
+                                        let ce = g_ma_sum_peff[inst.imm * MA_MAX_PEFF_ARGS + ai]
+                                        let cw0 = g_ma_sum_peff_when[inst.imm * MA_MAX_PEFF_ARGS + ai]
+                                        if (ce & MA_PEFF_MUST_FREE) != 0 {
+                                            fk = 1
+                                        } else if (ce & MA_PEFF_REALLOC) != 0 {
+                                            fk = 2; cw = MA_WHEN_NONZERO
+                                        } else if (ce & MA_PEFF_MAY_FREE) != 0 {
+                                            if cw0 == MA_WHEN_ZERO || cw0 == MA_WHEN_NONZERO { fk = 2; cw = cw0 }
+                                            else { fk = 3 }
+                                        }
+                                    }
+                                    // Unsummarized same-SCC peer (or self-recursion) counts as handling pi on iter 0 once fi
+                                    // frees pi on a base case; if any peer proves MAY_FREE (fk==3), iter 1 downgrades the SCC.
+                                    if fk == 0 && op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                       in_scc_id[inst.imm] == cur_scc && p_saw_fr[pi] != 0 {
+                                        fk = 1
+                                    }
+                                    if fk == 1 {
+                                        st = (st & ~(3 << (2 * pi))) | (2 << (2 * pi))
+                                        blk_ptok[pi] = 0
+                                    } else if fk == 2 {
+                                        st = st | (2 << (2 * pi))
+                                        blk_ptok[pi] = k + 1
+                                        blk_ppol[pi] = cw
+                                    } else if fk == 3 {
+                                        st = st | (2 << (2 * pi))
+                                        blk_ptok[pi] = 0
+                                    }
+                                }
+                            }
+                        }
+                        ai += 1
+                    }
+                    acnt = 0
+                } else if op == IROp.Ret && final {
+                    var rtok: i64 = 0
+                    var rpol: i64 = 0
+                    var rck: i64 = 0
+                    if inst.a >= 0 {
+                        rtok = g_ma_vreg_rtok[inst.a]
+                        rpol = g_ma_vreg_rpol[inst.a]
+                        rck  = g_ma_vreg_ckn[inst.a]
+                    }
+                    var pi: i64 = 0
+                    while pi < MA_MAX_PEFF_ARGS {
+                        if (p_cfg_mask & (1 << pi)) != 0 {
+                            let es = (st >> (2 * pi)) & 3
+                            if es != 0 {
+                                var pt = blk_ptok[pi]
+                                var pp = blk_ppol[pi]
+                                if pt == 0 && fn_ptok[pi] > 0 { pt = fn_ptok[pi]; pp = fn_ppol[pi] }
+                                if rck == 1 {
+                                    if (es & 2) != 0 { acc[pi] = acc[pi] | 1 }
+                                    if (es & 1) != 0 { acc[pi] = acc[pi] | 4 }
+                                } else if rck == 2 {
+                                    if (es & 2) != 0 { acc[pi] = acc[pi] | 2 }
+                                    if (es & 1) != 0 { acc[pi] = acc[pi] | 8 }
+                                } else if pt > 0 && rtok == pt {
+                                    var fpol = rpol
+                                    if pp == MA_WHEN_ZERO { fpol = ma_flip_when(fpol) }
+                                    if (es & 2) != 0 {
+                                        if fpol == MA_WHEN_NONZERO { acc[pi] = acc[pi] | 2 }
+                                        else                       { acc[pi] = acc[pi] | 1 }
+                                    }
+                                    if (es & 1) != 0 {
+                                        if fpol == MA_WHEN_NONZERO { acc[pi] = acc[pi] | 4 }
+                                        else                       { acc[pi] = acc[pi] | 8 }
+                                    }
+                                } else {
+                                    if (es & 2) != 0 { acc[pi] = acc[pi] | 3 }
+                                    if (es & 1) != 0 { acc[pi] = acc[pi] | 12 }
+                                }
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+                k += 1
+            }
+            if !final {
+                var t0 = st
+                var t1 = st
+                let last = &g_ir[start + g_ma_blk_end[b] - 1]
+                if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 {
+                    // (a) Param null-guard edge: a caller passing a live non-null allocation cannot take the pi == null edge
+                    var pv: i64 = -1
+                    var null_on_taken: bool = false
+                    if g_ma_cmp_v[last.a] >= 0 {
+                        pv = g_ma_cmp_v[last.a]
+                        let is_eq = (g_ma_cmp_eq[last.a] != 0)
+                        if last.op == IROp.BrNZ { null_on_taken = is_eq }
+                        else                    { null_on_taken = !is_eq }
+                    } else if g_ma_vreg_loc[last.a] >= 0 {
+                        pv = last.a
+                        null_on_taken = (last.op == IROp.BrZ)
+                    }
+                    if pv >= 0 {
+                        let npi = g_ma_vreg_loc[pv]
+                        if npi >= 0 && npi < MA_MAX_PEFF_ARGS && g_ma_vreg_off_val[pv] == 0 && (p_cfg_mask & (1 << npi)) != 0 {
+                            if null_on_taken { t0 = t0 & ~(3 << (2 * npi)) }
+                            else             { t1 = t1 & ~(3 << (2 * npi)) }
+                        }
+                    }
+                    // (b) Conditional-free / realloc branch refinement
+                    let btok = g_ma_vreg_rtok[last.a]
+                    if btok > 0 {
+                        var pi: i64 = 0
+                        while pi < MA_MAX_PEFF_ARGS {
+                            if (p_cfg_mask & (1 << pi)) != 0 && ((st >> (2 * pi)) & 3) == 3 {
+                                var pt = blk_ptok[pi]
+                                var pp = blk_ppol[pi]
+                                if pt == 0 && fn_ptok[pi] > 0 { pt = fn_ptok[pi]; pp = fn_ppol[pi] }
+                                if pt > 0 && btok == pt {
+                                    var fpol = g_ma_vreg_rpol[last.a]
+                                    if pp == MA_WHEN_ZERO { fpol = ma_flip_when(fpol) }
+                                    let clr = ~(3 << (2 * pi))
+                                    if (last.op == IROp.BrNZ) == (fpol == MA_WHEN_NONZERO) {
+                                        t0 = (t0 & clr) | (2 << (2 * pi))
+                                        t1 = (t1 & clr) | (1 << (2 * pi))
+                                    } else {
+                                        t1 = (t1 & clr) | (2 << (2 * pi))
+                                        t0 = (t0 & clr) | (1 << (2 * pi))
+                                    }
+                                }
+                            }
+                            pi += 1
+                        }
+                    }
+                }
+                let s0 = g_ma_succ0[b]
+                let s1 = g_ma_succ1[b]
+                if s0 >= 0 && (g_ma_dirty[s0] | t0) != g_ma_dirty[s0] { g_ma_dirty[s0] = g_ma_dirty[s0] | t0; changed = true }
+                if s1 >= 0 && (g_ma_dirty[s1] | t1) != g_ma_dirty[s1] { g_ma_dirty[s1] = g_ma_dirty[s1] | t1; changed = true }
+            }
+            b += 1
+        }
+        if final { break }
+        rounds += 1
+        if !changed || rounds > 64 { final = true }
+    }
+
+    // 3. Classify each tracked parameter from accumulated return states
+    var pi: i64 = 0
+    while pi < MA_MAX_PEFF_ARGS {
+        if (p_cfg_mask & (1 << pi)) != 0 {
+            peff[pi] = peff[pi] & (~(MA_PEFF_MUST_FREE | MA_PEFF_MAY_FREE | MA_PEFF_REALLOC))
+            let freed = acc[pi] & 3
+            let alive = (acc[pi] >> 2) & 3
+            if freed == 0 {
+                peff_when[pi] = MA_WHEN_UNKNOWN
+            } else if alive == 0 {
+                peff[pi] = peff[pi] | MA_PEFF_MUST_FREE
+                peff_when[pi] = MA_WHEN_ALWAYS
+            } else if !is_void && (freed & alive) == 0 {
+                if freed == 2 {
+                    if p_saw_realloc[pi] != 0 && new_ret_alloc != 0 {
+                        peff[pi] = peff[pi] | MA_PEFF_REALLOC
+                    } else {
+                        peff[pi] = peff[pi] | MA_PEFF_MAY_FREE
+                    }
+                    peff_when[pi] = MA_WHEN_NONZERO
+                } else {
+                    peff[pi] = peff[pi] | MA_PEFF_MAY_FREE
+                    peff_when[pi] = MA_WHEN_ZERO
+                }
+            } else {
+                peff[pi] = peff[pi] | MA_PEFF_MAY_FREE
+                peff_when[pi] = MA_WHEN_UNKNOWN
+            }
+        }
+        pi += 1
+    }
+}
+
 fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
     if g_funcs[fi].alloc_role != AllocRole.None || (g_funcs[fi].alloc_flags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) != 0 {
@@ -302,6 +663,8 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     //   vreg_off_val = field byte offset from param ptr (-1 if not direct param+off)
     //   vreg_rlo = domain hash (cast to i64) of fresh alloc, vreg_rhi = field_load param_idx (-1 if not loaded from param field)
     //   vreg_cval = field_load byte offset
+    //   vreg_rlt_s/rlt_o = integer const known/val; vreg_req_s/req_sc/req_a = integer param*scale+add
+    //   vreg_off_rlt_s/sc/o, vreg_off_lo = returned allocation size (kind/param/scale/val)
     var v: i64 = 0
     while v < vc {
         g_ma_vreg_aid[v] = 0
@@ -315,6 +678,15 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
         g_ma_is_zero[v] = 0
         g_ma_cmp_v[v] = -1
         g_ma_cmp_eq[v] = 0
+        g_ma_vreg_rlt_s[v] = 0
+        g_ma_vreg_rlt_o[v] = 0
+        g_ma_vreg_req_s[v] = -1
+        g_ma_vreg_req_sc[v] = 0
+        g_ma_vreg_req_a[v] = 0
+        g_ma_vreg_off_rlt_s[v] = MA_RETSZ_UNKNOWN
+        g_ma_vreg_off_rlt_sc[v] = -1
+        g_ma_vreg_off_rlt_o[v] = 0
+        g_ma_vreg_off_lo[v] = 0
         v += 1
     }
     var s: i64 = 0
@@ -325,10 +697,41 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
         g_ma_cur_rhi[s] = -1
         g_ma_cur_scval[s] = 0
         let sl = &g_all_slots[sstart + s]
+        g_ma_slot_nst[s] = sl.addr_taken * 2
+        g_ma_cur_sckn[s] = 0
+        g_ma_alt2_rlo[s] = 0
+        g_ma_cur_rlt_slot[s] = -1
+        g_ma_alt_rlo[s] = 0
+        g_ma_alt_rhi[s] = 0
+        g_ma_alt_rlt_slot[s] = MA_RETSZ_UNKNOWN
+        g_ma_alt_rlt_off[s] = -1
+        g_ma_alt2_rlt_slot[s] = 0
+        g_ma_alt2_rlt_off[s] = 0
         if sl.is_param != 0 && type_is_ptr(sl.type_id) {
             g_ma_cur_sloc[s] = sl.param_idx
         } else {
             g_ma_cur_sloc[s] = -1
+            if sl.is_param != 0 && type_is_int(sl.type_id) && sl.param_idx >= 0 && sl.param_idx < MA_MAX_PEFF_ARGS {
+                g_ma_cur_rlt_slot[s] = sl.param_idx
+                g_ma_alt_rlo[s] = 1
+                g_ma_alt_rhi[s] = 0
+            }
+        }
+        s += 1
+    }
+    var ks0: i64 = 0
+    while ks0 < cnt {
+        let si0 = &g_ir[start + ks0]
+        if si0.op == IROp.SlotStore && si0.imm >= 0 && si0.imm < scnt {
+            g_ma_slot_nst[si0.imm] += 1
+        }
+        ks0 += 1
+    }
+    s = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        if sl.is_param != 0 && g_ma_slot_nst[s] > 0 {
+            g_ma_cur_rlt_slot[s] = -1
         }
         s += 1
     }
@@ -338,6 +741,11 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     var ret_other_cnt: i64 = 0
     var ret_dom: u64 = 0
     var ret_zero: i64 = 1
+    var ret_sz_kind: i64 = MA_RETSZ_UNKNOWN
+    var ret_sz_param: i64 = -1
+    var ret_sz_scale: i64 = 0
+    var ret_sz_val: i64 = 0
+    var p_cfg_mask: i64 = 0
     var saw_non_null_br: i64 = 0
     var may_free_any: i64 = 0
     var may_alloc_any: i64 = 0
@@ -397,12 +805,57 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
             }
         } else if op == IROp.ConstI {
             if inst.dst >= 0 && inst.imm == 0 { g_ma_is_zero[inst.dst] = 1 }
-            if inst.dst >= 0 { g_ma_vreg_cval[inst.dst] = inst.imm; g_ma_vreg_ckn[inst.dst] = 1 }
+            if inst.dst >= 0 {
+                g_ma_vreg_cval[inst.dst] = inst.imm; g_ma_vreg_ckn[inst.dst] = 1
+                g_ma_vreg_rlt_s[inst.dst] = 1; g_ma_vreg_rlt_o[inst.dst] = inst.imm
+            }
         } else if op == IROp.Mul {
-            // Constant index scaling, as in `out[0]` or `out[1]`
-            if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 && g_ma_vreg_ckn[inst.a] != 0 && g_ma_vreg_ckn[inst.b] != 0 {
-                g_ma_vreg_cval[inst.dst] = g_ma_vreg_cval[inst.a] * g_ma_vreg_cval[inst.b]
-                g_ma_vreg_ckn[inst.dst] = 1
+            // Constant index scaling, as in `out[0]` or `out[1]`, plus affine size scaling `n * sizeof(T)`
+            if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+                let d = inst.dst
+                if g_ma_vreg_ckn[inst.a] != 0 && g_ma_vreg_ckn[inst.b] != 0 &&
+                   !ma_mul_ovf(g_ma_vreg_cval[inst.a], g_ma_vreg_cval[inst.b]) {
+                    g_ma_vreg_cval[d] = g_ma_vreg_cval[inst.a] * g_ma_vreg_cval[inst.b]
+                    g_ma_vreg_ckn[d] = 1
+                }
+                if type_is_int(inst.tid) {
+                    if g_ma_vreg_rlt_s[inst.a] != 0 && g_ma_vreg_rlt_s[inst.b] != 0 &&
+                       !ma_mul_ovf(g_ma_vreg_rlt_o[inst.a], g_ma_vreg_rlt_o[inst.b]) {
+                        g_ma_vreg_rlt_s[d] = 1
+                        g_ma_vreg_rlt_o[d] = g_ma_vreg_rlt_o[inst.a] * g_ma_vreg_rlt_o[inst.b]
+                    } else if g_ma_vreg_req_s[inst.a] >= 0 && g_ma_vreg_rlt_s[inst.b] != 0 && g_ma_vreg_rlt_o[inst.b] > 0 {
+                        let c = g_ma_vreg_rlt_o[inst.b]
+                        if !ma_mul_ovf(g_ma_vreg_req_sc[inst.a], c) && !ma_mul_ovf(g_ma_vreg_req_a[inst.a], c) {
+                            g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.a]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.a] * c
+                            g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.a] * c
+                        }
+                    } else if g_ma_vreg_req_s[inst.b] >= 0 && g_ma_vreg_rlt_s[inst.a] != 0 && g_ma_vreg_rlt_o[inst.a] > 0 {
+                        let c = g_ma_vreg_rlt_o[inst.a]
+                        if !ma_mul_ovf(g_ma_vreg_req_sc[inst.b], c) && !ma_mul_ovf(g_ma_vreg_req_a[inst.b], c) {
+                            g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.b]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.b] * c
+                            g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.b] * c
+                        }
+                    }
+                }
+            }
+        } else if op == IROp.Shl {
+            if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 && type_is_int(inst.tid) &&
+               g_ma_vreg_rlt_s[inst.b] != 0 && g_ma_vreg_rlt_o[inst.b] >= 0 && g_ma_vreg_rlt_o[inst.b] < 62 {
+                let d = inst.dst
+                let sh = g_ma_vreg_rlt_o[inst.b]
+                if g_ma_vreg_rlt_s[inst.a] != 0 && !ma_shl_ovf(g_ma_vreg_rlt_o[inst.a], sh) {
+                    g_ma_vreg_rlt_s[d] = 1
+                    g_ma_vreg_rlt_o[d] = g_ma_vreg_rlt_o[inst.a] << sh
+                } else if g_ma_vreg_req_s[inst.a] >= 0 {
+                    let f: i64 = 1 << sh
+                    if !ma_mul_ovf(g_ma_vreg_req_sc[inst.a], f) && !ma_mul_ovf(g_ma_vreg_req_a[inst.a], f) {
+                        g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.a]
+                        g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.a] * f
+                        g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.a] * f
+                    }
+                }
             }
         } else if op == IROp.LeaLocal {
             if inst.dst >= 0 { g_ma_vreg_is_lea[inst.dst] = 1 }
@@ -415,22 +868,63 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
         } else if op == IROp.SlotLoad {
             if inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
                 let d = inst.dst
-                g_ma_vreg_aid[d]     = g_ma_cur_said[inst.imm]
-                g_ma_vreg_loc[d]     = g_ma_cur_sloc[inst.imm]
-                g_ma_vreg_off_val[d] = g_ma_cur_soff_val[inst.imm]
-                g_ma_vreg_rlo[d]     = g_ma_cur_rlo[inst.imm]
-                g_ma_vreg_rhi[d]     = g_ma_cur_rhi[inst.imm]
-                g_ma_vreg_cval[d]    = g_ma_cur_scval[inst.imm]
+                g_ma_vreg_aid[d]        = g_ma_cur_said[inst.imm]
+                g_ma_vreg_loc[d]        = g_ma_cur_sloc[inst.imm]
+                g_ma_vreg_off_val[d]    = g_ma_cur_soff_val[inst.imm]
+                g_ma_vreg_rlo[d]        = g_ma_cur_rlo[inst.imm]
+                g_ma_vreg_rhi[d]        = g_ma_cur_rhi[inst.imm]
+                g_ma_vreg_cval[d]       = g_ma_cur_scval[inst.imm]
+                g_ma_vreg_rlt_s[d]      = g_ma_cur_sckn[inst.imm]
+                g_ma_vreg_rlt_o[d]      = g_ma_alt2_rlo[inst.imm]
+                g_ma_vreg_req_s[d]      = g_ma_cur_rlt_slot[inst.imm]
+                g_ma_vreg_req_sc[d]     = g_ma_alt_rlo[inst.imm]
+                g_ma_vreg_req_a[d]      = g_ma_alt_rhi[inst.imm]
+                g_ma_vreg_off_rlt_s[d]  = g_ma_alt_rlt_slot[inst.imm]
+                g_ma_vreg_off_rlt_sc[d] = g_ma_alt_rlt_off[inst.imm]
+                g_ma_vreg_off_rlt_o[d]  = g_ma_alt2_rlt_slot[inst.imm]
+                g_ma_vreg_off_lo[d]     = g_ma_alt2_rlt_off[inst.imm]
             }
         } else if op == IROp.SlotStore {
             if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
                 let av = inst.a
+                let prev_aid = g_ma_cur_said[inst.imm]
                 g_ma_cur_said[inst.imm]     = g_ma_vreg_aid[av]
                 g_ma_cur_sloc[inst.imm]     = g_ma_vreg_loc[av]
                 g_ma_cur_soff_val[inst.imm] = g_ma_vreg_off_val[av]
                 g_ma_cur_rlo[inst.imm]      = g_ma_vreg_rlo[av]
                 g_ma_cur_rhi[inst.imm]      = g_ma_vreg_rhi[av]
                 g_ma_cur_scval[inst.imm]    = g_ma_vreg_cval[av]
+                if g_ma_slot_nst[inst.imm] <= 1 {
+                    g_ma_cur_sckn[inst.imm]     = g_ma_vreg_rlt_s[av]
+                    g_ma_alt2_rlo[inst.imm]     = g_ma_vreg_rlt_o[av]
+                    g_ma_cur_rlt_slot[inst.imm] = g_ma_vreg_req_s[av]
+                    g_ma_alt_rlo[inst.imm]      = g_ma_vreg_req_sc[av]
+                    g_ma_alt_rhi[inst.imm]      = g_ma_vreg_req_a[av]
+                } else {
+                    g_ma_cur_sckn[inst.imm]     = 0
+                    g_ma_cur_rlt_slot[inst.imm] = -1
+                }
+                if g_ma_vreg_aid[av] != 0 {
+                    if prev_aid == 0 {
+                        g_ma_alt_rlt_slot[inst.imm]  = g_ma_vreg_off_rlt_s[av]
+                        g_ma_alt_rlt_off[inst.imm]   = g_ma_vreg_off_rlt_sc[av]
+                        g_ma_alt2_rlt_slot[inst.imm] = g_ma_vreg_off_rlt_o[av]
+                        g_ma_alt2_rlt_off[inst.imm]  = g_ma_vreg_off_lo[av]
+                    } else if g_ma_alt_rlt_slot[inst.imm] != g_ma_vreg_off_rlt_s[av] ||
+                              g_ma_alt_rlt_off[inst.imm]  != g_ma_vreg_off_rlt_sc[av] ||
+                              g_ma_alt2_rlt_slot[inst.imm] != g_ma_vreg_off_rlt_o[av] ||
+                              g_ma_alt2_rlt_off[inst.imm]  != g_ma_vreg_off_lo[av] {
+                        g_ma_alt_rlt_slot[inst.imm]  = MA_RETSZ_UNKNOWN
+                        g_ma_alt_rlt_off[inst.imm]   = -1
+                        g_ma_alt2_rlt_slot[inst.imm] = 0
+                        g_ma_alt2_rlt_off[inst.imm]  = 0
+                    }
+                } else {
+                    g_ma_alt_rlt_slot[inst.imm]  = MA_RETSZ_UNKNOWN
+                    g_ma_alt_rlt_off[inst.imm]   = -1
+                    g_ma_alt2_rlt_slot[inst.imm] = 0
+                    g_ma_alt2_rlt_off[inst.imm]  = 0
+                }
             }
         } else if op == IROp.Mov || op == IROp.Cast {
             if inst.dst >= 0 && inst.a >= 0 {
@@ -482,6 +976,19 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                 g_ma_vreg_rhi[d]     = g_ma_vreg_rhi[av]
                 g_ma_vreg_cval[d]    = g_ma_vreg_cval[av]
                 g_ma_is_zero[d]      = g_ma_is_zero[av]
+                if op == IROp.Mov || type_is_ptr(inst.tid) {
+                    g_ma_vreg_off_rlt_s[d]  = g_ma_vreg_off_rlt_s[av]
+                    g_ma_vreg_off_rlt_sc[d] = g_ma_vreg_off_rlt_sc[av]
+                    g_ma_vreg_off_rlt_o[d]  = g_ma_vreg_off_rlt_o[av]
+                    g_ma_vreg_off_lo[d]     = g_ma_vreg_off_lo[av]
+                }
+                if op == IROp.Mov || (type_is_int(inst.tid) && type_is_int(inst.imm) && type_sizeof(inst.tid) >= type_sizeof(inst.imm)) {
+                    g_ma_vreg_rlt_s[d]  = g_ma_vreg_rlt_s[av]
+                    g_ma_vreg_rlt_o[d]  = g_ma_vreg_rlt_o[av]
+                    g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[av]
+                    g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[av]
+                    g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[av]
+                }
             }
         } else if op == IROp.Add || op == IROp.Sub {
             if inst.dst >= 0 && inst.a >= 0 {
@@ -504,6 +1011,31 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                     let fo = g_ma_vreg_cval[inst.a]
                     g_ma_vreg_rhi[d] = fp
                     g_ma_vreg_cval[d] = fo
+                }
+                if type_is_int(inst.tid) && inst.b >= 0 {
+                    if g_ma_vreg_rlt_s[inst.a] != 0 && g_ma_vreg_rlt_s[inst.b] != 0 {
+                        let ca = g_ma_vreg_rlt_o[inst.a]; let cb = g_ma_vreg_rlt_o[inst.b]
+                        if op == IROp.Add && !ma_add_ovf(ca, cb) { g_ma_vreg_rlt_s[d] = 1; g_ma_vreg_rlt_o[d] = ca + cb }
+                        else if op == IROp.Sub && !ma_sub_ovf(ca, cb) { g_ma_vreg_rlt_s[d] = 1; g_ma_vreg_rlt_o[d] = ca - cb }
+                    } else if g_ma_vreg_req_s[inst.a] >= 0 && g_ma_vreg_rlt_s[inst.b] != 0 {
+                        let cb = g_ma_vreg_rlt_o[inst.b]
+                        if op == IROp.Add && !ma_add_ovf(g_ma_vreg_req_a[inst.a], cb) {
+                            g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.a]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.a]
+                            g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.a] + cb
+                        } else if op == IROp.Sub && !ma_sub_ovf(g_ma_vreg_req_a[inst.a], cb) {
+                            g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.a]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.a]
+                            g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.a] - cb
+                        }
+                    } else if op == IROp.Add && g_ma_vreg_rlt_s[inst.a] != 0 && g_ma_vreg_req_s[inst.b] >= 0 {
+                        let ca = g_ma_vreg_rlt_o[inst.a]
+                        if !ma_add_ovf(g_ma_vreg_req_a[inst.b], ca) {
+                            g_ma_vreg_req_s[d]  = g_ma_vreg_req_s[inst.b]
+                            g_ma_vreg_req_sc[d] = g_ma_vreg_req_sc[inst.b]
+                            g_ma_vreg_req_a[d]  = g_ma_vreg_req_a[inst.b] + ca
+                        }
+                    }
                 }
             }
         } else if op == IROp.Load || op == IROp.LoadIdx {
@@ -610,9 +1142,11 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                                     if saw_non_null_br == 0 { peff[pi] = peff[pi] | MA_PEFF_MUST_FREE }
                                     else                    { peff[pi] = peff[pi] | MA_PEFF_MAY_FREE }
                                     p_blk_h[pi] = 1; p_saw_fr[pi] = 1
+                                    p_cfg_mask = p_cfg_mask | (1 << pi)
                                     if cdom != 0 { pdom[pi] = cdom }
-                                } else if (eff & MA_PEFF_MAY_FREE) != 0 {
+                                } else if (eff & (MA_PEFF_MAY_FREE | MA_PEFF_REALLOC)) != 0 {
                                     peff[pi] = peff[pi] | MA_PEFF_MAY_FREE
+                                    p_cfg_mask = p_cfg_mask | (1 << pi)
                                     if cdom != 0 { pdom[pi] = cdom }
                                 } else if (eff & MA_PEFF_CONSUME) != 0 {
                                     peff[pi] = peff[pi] | MA_PEFF_CONSUME
@@ -680,6 +1214,7 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                             if saw_non_null_br == 0 && rmay == 0 { peff[pi] = peff[pi] | MA_PEFF_MUST_FREE }
                             else                                 { peff[pi] = peff[pi] | MA_PEFF_MAY_FREE }
                             if rmay == 0 { p_blk_h[pi] = 1; p_saw_fr[pi] = 1 }
+                            p_cfg_mask = p_cfg_mask | (1 << pi)
                             if cdom != 0 { pdom[pi] = cdom }
                         } else if role == AllocRole.Consume {
                             peff[pi] = peff[pi] | MA_PEFF_CONSUME
@@ -727,12 +1262,68 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                 }
                 bci += 1
             }
-            acnt = 0
             if (role == AllocRole.Alloc || role == AllocRole.Realloc) && inst.dst >= 0 {
-                g_ma_vreg_aid[inst.dst] = 1
-                g_ma_vreg_rlo[inst.dst] = ma_call_domain(inst, -1) as i64
+                let d = inst.dst
+                g_ma_vreg_aid[d] = 1
+                g_ma_vreg_rlo[d] = ma_call_domain(inst, -1) as i64
                 if !ma_is_zeroed_alloc(inst) { ret_zero = 0 }
+                var rk: i64 = MA_RETSZ_UNKNOWN
+                var rp: i64 = -1
+                var rsc: i64 = 0
+                var rval: i64 = 0
+                let is_inf_w = (op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+                                g_funcs[inst.imm].alloc_role == AllocRole.None &&
+                                (g_funcs[inst.imm].alloc_flags & MF_REGION_ALLOC) == 0)
+                if !is_inf_w {
+                    let sai = ma_call_size_arg(inst, role)
+                    if sai >= 0 && sai < acnt && g_pass_arg_a[sai] >= 0 {
+                        let sv = g_pass_arg_a[sai]
+                        if g_ma_vreg_rlt_s[sv] != 0 && g_ma_vreg_rlt_o[sv] >= 0 && g_ma_vreg_rlt_o[sv] <= MA_MAX_ALLOC_BYTES {
+                            rk = MA_RETSZ_CONST; rval = g_ma_vreg_rlt_o[sv]
+                        } else if g_ma_vreg_req_s[sv] >= 0 && g_ma_vreg_req_sc[sv] > 0 {
+                            rk = MA_RETSZ_PARAM; rp = g_ma_vreg_req_s[sv]; rsc = g_ma_vreg_req_sc[sv]; rval = g_ma_vreg_req_a[sv]
+                        }
+                    }
+                } else {
+                    let cfi = inst.imm
+                    let ck = g_ma_sum_ret_sz_kind[cfi]
+                    if ck == MA_RETSZ_CONST {
+                        rk = MA_RETSZ_CONST; rval = g_ma_sum_ret_sz_val[cfi]
+                    } else if ck == MA_RETSZ_PARAM {
+                        let cp = g_ma_sum_ret_sz_param[cfi]
+                        let csc = g_ma_sum_ret_sz_scale[cfi]
+                        let cadd = g_ma_sum_ret_sz_val[cfi]
+                        if cp >= 0 && cp < acnt && csc > 0 && g_pass_arg_a[cp] >= 0 {
+                            let sv = g_pass_arg_a[cp]
+                            if g_ma_vreg_rlt_s[sv] != 0 {
+                                let cv = g_ma_vreg_rlt_o[sv]
+                                if !ma_mul_ovf(cv, csc) {
+                                    let prod = cv * csc
+                                    if !ma_add_ovf(prod, cadd) {
+                                        let tot = prod + cadd
+                                        if tot >= 0 && tot <= MA_MAX_ALLOC_BYTES {
+                                            rk = MA_RETSZ_CONST; rval = tot
+                                        }
+                                    }
+                                }
+                            } else if g_ma_vreg_req_s[sv] >= 0 && g_ma_vreg_req_sc[sv] > 0 {
+                                if !ma_mul_ovf(g_ma_vreg_req_sc[sv], csc) && !ma_mul_ovf(g_ma_vreg_req_a[sv], csc) {
+                                    let nsc = g_ma_vreg_req_sc[sv] * csc
+                                    let pa = g_ma_vreg_req_a[sv] * csc
+                                    if nsc > 0 && !ma_add_ovf(pa, cadd) {
+                                        rk = MA_RETSZ_PARAM; rp = g_ma_vreg_req_s[sv]; rsc = nsc; rval = pa + cadd
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                g_ma_vreg_off_rlt_s[d]  = rk
+                g_ma_vreg_off_rlt_sc[d] = rp
+                g_ma_vreg_off_rlt_o[d]  = rsc
+                g_ma_vreg_off_lo[d]     = rval
             }
+            acnt = 0
         } else if op == IROp.Ret {
             var rp0: i64 = 0
             while rp0 < MA_MAX_PEFF_ARGS {
@@ -748,6 +1339,15 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
                     ret_alloc_cnt += 1
                     let rd = g_ma_vreg_rlo[inst.a] as u64
                     if rd != 0 { ret_dom = rd }
+                    let rk = g_ma_vreg_off_rlt_s[inst.a]
+                    let rp = g_ma_vreg_off_rlt_sc[inst.a]
+                    let rsc = g_ma_vreg_off_rlt_o[inst.a]
+                    let rval = g_ma_vreg_off_lo[inst.a]
+                    if ret_alloc_cnt == 1 {
+                        ret_sz_kind = rk; ret_sz_param = rp; ret_sz_scale = rsc; ret_sz_val = rval
+                    } else if ret_sz_kind != rk || ret_sz_param != rp || ret_sz_scale != rsc || ret_sz_val != rval {
+                        ret_sz_kind = MA_RETSZ_UNKNOWN; ret_sz_param = -1; ret_sz_scale = 0; ret_sz_val = 0
+                    }
                 } else if g_ma_is_zero[inst.a] == 0 {
                     ret_other_cnt += 1
                 }
@@ -762,15 +1362,42 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
     if new_ret_alloc != g_ma_sum_ret_alloc[fi] { g_ma_sum_ret_alloc[fi] = new_ret_alloc; changed = 1 }
     if new_ret_alloc != 0 && ret_dom != g_ma_sum_ret_dom[fi] { g_ma_sum_ret_dom[fi] = ret_dom; changed = 1 }
     if new_ret_alloc != 0 && ret_zero != g_ma_sum_ret_zero[fi] { g_ma_sum_ret_zero[fi] = ret_zero; changed = 1 }
+    if new_ret_alloc == 0 {
+        ret_sz_kind = MA_RETSZ_UNKNOWN; ret_sz_param = -1; ret_sz_scale = 0; ret_sz_val = 0
+    }
+    if ret_sz_kind != g_ma_sum_ret_sz_kind[fi] || ret_sz_param != g_ma_sum_ret_sz_param[fi] ||
+       ret_sz_scale != g_ma_sum_ret_sz_scale[fi] || ret_sz_val != g_ma_sum_ret_sz_val[fi] {
+        g_ma_sum_ret_sz_kind[fi]  = ret_sz_kind
+        g_ma_sum_ret_sz_param[fi] = ret_sz_param
+        g_ma_sum_ret_sz_scale[fi] = ret_sz_scale
+        g_ma_sum_ret_sz_val[fi]   = ret_sz_val
+        changed = 1
+    }
+
+    var peff_when: [8]i64
+    var pw0: i64 = 0
+    while pw0 < MA_MAX_PEFF_ARGS { peff_when[pw0] = MA_WHEN_UNKNOWN; pw0 += 1 }
+    if p_cfg_mask != 0 {
+        ma_peff_cfg(fi, p_cfg_mask, in_scc_id, cur_scc, new_ret_alloc, &p_saw_fr[0], &peff[0], &peff_when[0])
+    }
 
     var first_role: i64 = AllocRole.None
     var first_arg: i64 = 0
     var first_may: i64 = 0
+    if new_ret_alloc != 0 {
+        var rpi: i64 = 0
+        while rpi < MA_MAX_PEFF_ARGS {
+            if (peff[rpi] & MA_PEFF_REALLOC) != 0 {
+                first_role = AllocRole.Realloc
+                first_arg  = rpi
+                first_may  = 0
+                break
+            }
+            rpi += 1
+        }
+    }
     var pi: i64 = 0
     while pi < MA_MAX_PEFF_ARGS {
-        if p_saw_fr[pi] != 0 && p_saw_scc[pi] != 0 && p_bad_ret[pi] == 0 {
-            peff[pi] = (peff[pi] & (~MA_PEFF_MAY_FREE)) | MA_PEFF_MUST_FREE
-        }
         let idx = fi * MA_MAX_PEFF_ARGS + pi
         if g_mem_mode >= 1 {
             if peff[pi] != 0 { p_esc[pi] = 1 }
@@ -778,6 +1405,7 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
             if nb != g_ma_sum_pborrow[idx] { g_ma_sum_pborrow[idx] = nb; changed = 1 }
         }
         if peff[pi] != g_ma_sum_peff[idx] { g_ma_sum_peff[idx] = peff[pi]; changed = 1 }
+        if peff_when[pi] != g_ma_sum_peff_when[idx] { g_ma_sum_peff_when[idx] = peff_when[pi]; changed = 1 }
         if pdom[pi] != g_ma_sum_pdom[idx] { g_ma_sum_pdom[idx] = pdom[pi]; changed = 1 }
         if first_role == AllocRole.None && peff[pi] != 0 {
             if (peff[pi] & MA_PEFF_MUST_FREE) != 0      { first_role = AllocRole.Free; first_arg = pi; first_may = 0 }
@@ -989,6 +1617,10 @@ fn audit_infer_summaries() {
         g_ma_sum_ret_region[fi] = 0
         g_ma_sum_ret_dom[fi]   = 0u64
         g_ma_sum_ret_zero[fi]  = 0
+        g_ma_sum_ret_sz_kind[fi]  = MA_RETSZ_UNKNOWN
+        g_ma_sum_ret_sz_param[fi] = -1
+        g_ma_sum_ret_sz_scale[fi] = 0
+        g_ma_sum_ret_sz_val[fi]   = 0
         g_ma_sum_param_role[fi] = AllocRole.None
         g_ma_sum_param_arg[fi]  = 0
         g_ma_sum_param_may[fi]  = 0
@@ -1014,6 +1646,7 @@ fn audit_infer_summaries() {
         var pi: i64 = 0
         while pi < MA_MAX_PEFF_ARGS {
             g_ma_sum_peff[fi * MA_MAX_PEFF_ARGS + pi] = 0
+            g_ma_sum_peff_when[fi * MA_MAX_PEFF_ARGS + pi] = MA_WHEN_UNKNOWN
             g_ma_sum_pdom[fi * MA_MAX_PEFF_ARGS + pi] = 0u64
             g_ma_sum_pborrow[fi * MA_MAX_PEFF_ARGS + pi] = 0
             g_ma_sum_pproven[fi * MA_MAX_PEFF_ARGS + pi] = 0
@@ -1208,6 +1841,10 @@ fn audit_infer_summaries() {
                             g_ma_sum_may_free_any[wn] = 1
                             g_ma_sum_may_alloc_any[wn] = 1
                             g_ma_sum_ret_alloc[wn] = 0
+                            g_ma_sum_ret_sz_kind[wn] = MA_RETSZ_UNKNOWN
+                            g_ma_sum_ret_sz_param[wn] = -1
+                            g_ma_sum_ret_sz_scale[wn] = 0
+                            g_ma_sum_ret_sz_val[wn] = 0
                             g_ma_sum_ret_region[wn] = 0
                             g_ma_sum_feff_cnt[wn] = 0
                             var pp0: i64 = 0

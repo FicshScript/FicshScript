@@ -121,6 +121,264 @@ fn ma_conc_lock_hash(kk: i64, kid: i64, koff: i64) -> u64 {
     return h
 }
 
+// Per-path CFG MUST-held lockset solver for RacerD (called only when fi acquires/releases locks).
+// Populates per-block entry bitmasks `blk_wr` (exclusive) and `blk_rd` (rwlock read) via intersection
+// at CFG merges, plus per-instruction lock op/bit tables for intra-block updates.
+// Preserves g_ma_cur_sloc[0..scnt] computed by the caller's thread-escape pre-scan.
+@inline(never)
+fn ma_conc_compute_blk_locks(fi: i64, blk_cnt: i64, lck_tbl: *u64, out_lck_cnt: *i64,
+                             inst_lck_op: *i64, inst_lck_bit: *i64, blk_wr: *u64, blk_rd: *u64) {
+    let s = g_funcs[fi].ir_start
+    let c = g_funcs[fi].ir_count
+    let vc = g_funcs[fi].vreg_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt = g_funcs[fi].slot_count
+
+    var k: i64 = 0
+    while k < c {
+        inst_lck_op[k] = 0
+        inst_lck_bit[k] = -1
+        k += 1
+    }
+    var v: i64 = 0
+    while v < vc {
+        g_ma_vreg_is_lea[v] = 0
+        g_ma_vreg_sslot[v] = -1
+        g_ma_vreg_off_val[v] = 0
+        g_ma_vreg_off_st[v] = MA_OFF_ZERO
+        g_ma_vreg_ckn[v] = 0
+        g_ma_vreg_cval[v] = 0
+        g_ma_vreg_rtok[v] = 0
+        g_ma_vreg_rpol[v] = 0
+        v += 1
+    }
+    var sl: i64 = 0
+    while sl < scnt {
+        let lsl = &g_all_slots[sstart + sl]
+        g_ma_cur_soff_val[sl] = 0
+        g_ma_cur_soff_st[sl] = MA_OFF_ZERO
+        g_ma_slot_rtok[sl] = 0
+        g_ma_slot_rpol[sl] = 0
+        if lsl.is_param != 0 && type_is_ptr(lsl.type_id) {
+            g_ma_cur_sst[sl] = 3
+            g_ma_cur_scval[sl] = lsl.param_idx
+        } else {
+            g_ma_cur_sst[sl] = 0
+            g_ma_cur_scval[sl] = -1
+        }
+        sl += 1
+    }
+
+    // 1. Resolve lock object hashes per lock call and track try_lock boolean results
+    var lck_cnt: i64 = 0
+    var acnt: i64 = 0
+    k = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        let op = inst.op
+        if op == IROp.ConstI && inst.dst >= 0 {
+            g_ma_vreg_ckn[inst.dst] = 1
+            g_ma_vreg_cval[inst.dst] = inst.imm
+        } else if op == IROp.LeaLocal && inst.dst >= 0 {
+            g_ma_vreg_is_lea[inst.dst] = 1
+            g_ma_vreg_sslot[inst.dst] = inst.imm
+            g_ma_vreg_off_val[inst.dst] = 0
+            g_ma_vreg_off_st[inst.dst] = MA_OFF_ZERO
+        } else if op == IROp.LeaGlobal && inst.dst >= 0 {
+            g_ma_vreg_is_lea[inst.dst] = 2
+            g_ma_vreg_sslot[inst.dst] = inst.imm
+            g_ma_vreg_off_val[inst.dst] = 0
+            g_ma_vreg_off_st[inst.dst] = MA_OFF_ZERO
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
+            let d = inst.dst; let si2 = inst.imm
+            g_ma_vreg_is_lea[d] = g_ma_cur_sst[si2]
+            g_ma_vreg_sslot[d] = g_ma_cur_scval[si2]
+            g_ma_vreg_off_val[d] = g_ma_cur_soff_val[si2]
+            g_ma_vreg_off_st[d] = g_ma_cur_soff_st[si2]
+            g_ma_vreg_rtok[d] = g_ma_slot_rtok[si2]
+            g_ma_vreg_rpol[d] = g_ma_slot_rpol[si2]
+        } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
+            let si2 = inst.imm; let av = inst.a
+            g_ma_cur_sst[si2] = g_ma_vreg_is_lea[av]
+            g_ma_cur_scval[si2] = g_ma_vreg_sslot[av]
+            g_ma_cur_soff_val[si2] = g_ma_vreg_off_val[av]
+            g_ma_cur_soff_st[si2] = g_ma_vreg_off_st[av]
+            g_ma_slot_rtok[si2] = g_ma_vreg_rtok[av]
+            g_ma_slot_rpol[si2] = g_ma_vreg_rpol[av]
+        } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst; let av = inst.a
+            g_ma_vreg_is_lea[d] = g_ma_vreg_is_lea[av]
+            g_ma_vreg_sslot[d] = g_ma_vreg_sslot[av]
+            g_ma_vreg_off_val[d] = g_ma_vreg_off_val[av]
+            g_ma_vreg_off_st[d] = g_ma_vreg_off_st[av]
+            if g_ma_vreg_ckn[av] == 0 {
+                g_ma_vreg_rtok[d] = g_ma_vreg_rtok[av]
+                g_ma_vreg_rpol[d] = g_ma_vreg_rpol[av]
+            }
+        } else if op == IROp.LNot && inst.dst >= 0 && inst.a >= 0 {
+            if g_ma_vreg_rtok[inst.a] != 0 {
+                g_ma_vreg_rtok[inst.dst] = g_ma_vreg_rtok[inst.a]
+                g_ma_vreg_rpol[inst.dst] = 1 - g_ma_vreg_rpol[inst.a]
+            }
+        } else if (op == IROp.Eq || op == IROp.Ne) && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+            var tv: i64 = -1
+            var cv: i64 = -1
+            if g_ma_vreg_rtok[inst.a] != 0 && g_ma_vreg_ckn[inst.b] != 0 { tv = inst.a; cv = g_ma_vreg_cval[inst.b] }
+            else if g_ma_vreg_rtok[inst.b] != 0 && g_ma_vreg_ckn[inst.a] != 0 { tv = inst.b; cv = g_ma_vreg_cval[inst.a] }
+            if tv >= 0 && (cv == 0 || cv == 1) {
+                g_ma_vreg_rtok[inst.dst] = g_ma_vreg_rtok[tv]
+                var pol = g_ma_vreg_rpol[tv]
+                if (cv == 0 && op == IROp.Eq) || (cv == 1 && op == IROp.Ne) { pol = 1 - pol }
+                g_ma_vreg_rpol[inst.dst] = pol
+            }
+        } else if (op == IROp.Add || op == IROp.Sub) && inst.dst >= 0 && inst.a >= 0 {
+            let d = inst.dst; let av = inst.a
+            g_ma_vreg_is_lea[d] = g_ma_vreg_is_lea[av]
+            g_ma_vreg_sslot[d] = g_ma_vreg_sslot[av]
+            if inst.b >= 0 && g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_off_st[av] != MA_OFF_MAYBE {
+                if op == IROp.Add { g_ma_vreg_off_val[d] = g_ma_vreg_off_val[av] + g_ma_vreg_cval[inst.b] }
+                else              { g_ma_vreg_off_val[d] = g_ma_vreg_off_val[av] - g_ma_vreg_cval[inst.b] }
+                if g_ma_vreg_off_val[d] == 0 { g_ma_vreg_off_st[d] = MA_OFF_ZERO } else { g_ma_vreg_off_st[d] = MA_OFF_NONZERO }
+            } else {
+                g_ma_vreg_off_val[d] = 0; g_ma_vreg_off_st[d] = MA_OFF_MAYBE
+            }
+        } else if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && inst.a >= 0 {
+            if g_ma_vreg_is_lea[inst.a] == 3 && type_is_ptr(inst.tid) {
+                g_ma_vreg_is_lea[inst.dst] = 4
+                g_ma_vreg_sslot[inst.dst] = g_ma_vreg_off_val[inst.a] + inst.imm
+                g_ma_vreg_off_val[inst.dst] = 0
+                g_ma_vreg_off_st[inst.dst] = MA_OFF_ZERO
+            }
+        } else if op == IROp.Arg {
+            pass_arg_reserve(acnt + 1)
+            g_pass_arg_a[acnt] = inst.a
+            acnt += 1
+        } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            let cfl = ma_call_flags(inst)
+            let rarg = ma_call_res_arg(inst)
+            if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
+                let lv = g_pass_arg_a[rarg]
+                let lk_k = g_ma_vreg_is_lea[lv]
+                let lk_id = g_ma_vreg_sslot[lv]
+                let lk_off = g_ma_vreg_off_val[lv]
+                if lk_k != 0 {
+                    let lh = ma_conc_lock_hash(lk_k, lk_id, lk_off)
+                    var bit: i64 = -1
+                    var li: i64 = 0
+                    while li < lck_cnt {
+                        if lck_tbl[li] == lh { bit = li; break }
+                        li += 1
+                    }
+                    if bit < 0 && lck_cnt < 64 {
+                        bit = lck_cnt
+                        lck_tbl[lck_cnt] = lh
+                        lck_cnt += 1
+                    }
+                    if bit >= 0 {
+                        let is_rd = ((cfl & MF_RWLOCK_RD) != 0)
+                        if (cfl & MF_LOCK_TRY) != 0 {
+                            if is_rd { inst_lck_op[k] = 4 } else { inst_lck_op[k] = 3 }
+                            inst_lck_bit[k] = bit
+                            if inst.dst >= 0 {
+                                if is_rd { g_ma_vreg_rtok[inst.dst] = -(bit + 1) }
+                                else     { g_ma_vreg_rtok[inst.dst] = bit + 1 }
+                                g_ma_vreg_rpol[inst.dst] = 1
+                            }
+                        } else if (cfl & MF_LOCK_ACQ) != 0 {
+                            if is_rd { inst_lck_op[k] = 2 } else { inst_lck_op[k] = 1 }
+                            inst_lck_bit[k] = bit
+                        } else {
+                            inst_lck_op[k] = 5
+                            inst_lck_bit[k] = bit
+                        }
+                    }
+                }
+            }
+            acnt = 0
+        }
+        k += 1
+    }
+    out_lck_cnt[0] = lck_cnt
+
+    // 2. CFG MUST-held lockset fixpoint (intersection at merges)
+    var b: i64 = 0
+    while b < blk_cnt {
+        g_ma_dirty[b] = 0
+        blk_wr[b] = 0u64
+        blk_rd[b] = 0u64
+        b += 1
+    }
+    if blk_cnt <= 0 || lck_cnt <= 0 { return }
+    g_ma_dirty[0] = 1
+    var rounds: i64 = 0
+    loop {
+        var changed: bool = false
+        b = 0
+        while b < blk_cnt {
+            if g_ma_dirty[b] == 0 { b += 1; continue }
+            var wr = blk_wr[b]
+            var rd = blk_rd[b]
+            let bs = g_ma_blk_start[b]
+            let be = g_ma_blk_end[b]
+            var i = bs
+            while i < be {
+                let lop = inst_lck_op[i]
+                let bit = inst_lck_bit[i]
+                if bit >= 0 && bit < 64 {
+                    let bm: u64 = 1u64 << bit
+                    if lop == 1      { wr = wr | bm; rd = rd & (~bm) }
+                    else if lop == 2 { rd = rd | bm }
+                    else if lop == 5 { wr = wr & (~bm); rd = rd & (~bm) }
+                }
+                i += 1
+            }
+            var t0_wr = wr; var t0_rd = rd
+            var t1_wr = wr; var t1_rd = rd
+            if be > bs {
+                let last = &g_ir[s + be - 1]
+                if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 && g_ma_vreg_rtok[last.a] != 0 {
+                    let tok = g_ma_vreg_rtok[last.a]
+                    let is_rd = (tok < 0)
+                    var bit: i64 = tok - 1
+                    if is_rd { bit = (-tok) - 1 }
+                    if bit >= 0 && bit < 64 {
+                        let bm: u64 = 1u64 << bit
+                        let ok_on_taken = ((g_ma_vreg_rpol[last.a] != 0) == (last.op == IROp.BrNZ))
+                        if ok_on_taken {
+                            if is_rd { t0_rd = t0_rd | bm } else { t0_wr = t0_wr | bm; t0_rd = t0_rd & (~bm) }
+                        } else {
+                            if is_rd { t1_rd = t1_rd | bm } else { t1_wr = t1_wr | bm; t1_rd = t1_rd & (~bm) }
+                        }
+                    }
+                }
+            }
+            let s0 = g_ma_succ0[b]
+            if s0 >= 0 && s0 < blk_cnt {
+                if g_ma_dirty[s0] == 0 {
+                    g_ma_dirty[s0] = 1; blk_wr[s0] = t0_wr; blk_rd[s0] = t0_rd; changed = true
+                } else {
+                    let nwr = blk_wr[s0] & t0_wr
+                    let nrd = blk_rd[s0] & t0_rd
+                    if nwr != blk_wr[s0] || nrd != blk_rd[s0] { blk_wr[s0] = nwr; blk_rd[s0] = nrd; changed = true }
+                }
+            }
+            let s1 = g_ma_succ1[b]
+            if s1 >= 0 && s1 < blk_cnt {
+                if g_ma_dirty[s1] == 0 {
+                    g_ma_dirty[s1] = 1; blk_wr[s1] = t1_wr; blk_rd[s1] = t1_rd; changed = true
+                } else {
+                    let nwr = blk_wr[s1] & t1_wr
+                    let nrd = blk_rd[s1] & t1_rd
+                    if nwr != blk_wr[s1] || nrd != blk_rd[s1] { blk_wr[s1] = nwr; blk_rd[s1] = nrd; changed = true }
+                }
+            }
+            b += 1
+        }
+        rounds += 1
+        if !changed || rounds > 64 { break }
+    }
+}
+
 // `if !thread_valid(t) { .. }`: find the instructions that only run when the thread failed to start.
 // `k` is the thread_valid call; the range [out_from, out_to) is empty when the result is not branched on.
 @inline(never)
@@ -653,12 +911,13 @@ fn audit_concurrency() {
             sl += 1
         }
 
-        // Quick pre-scan of fi for lock-free sync primitives (Release/Acquire/Fence/Barrier/Once/CondVar/Channel)
+        // Quick pre-scan of fi for lock-free sync primitives (Release/Acquire/Fence/Barrier/Once/CondVar/Channel) & locks
         var fn_has_sync: i64 = 0
         var fn_has_fence_rel: i64 = 0
         var fn_has_fence_acq: i64 = 0
         var fn_has_rel_store: i64 = 0
         var fn_has_acq_load: i64 = 0
+        var fn_has_lock: i64 = 0
         var k: i64 = 0
         while k < c {
             let inst = &g_ir[s + k]
@@ -671,8 +930,9 @@ fn audit_concurrency() {
                 if inst.imm >= ATOMIC_ACQUIRE { fn_has_sync = 1 }
                 if (op == IROp.AtomicStore || op >= IROp.AtomicXchg) && inst.imm >= ATOMIC_RELEASE { fn_has_rel_store = 1 }
                 if (op == IROp.AtomicLoad || op >= IROp.AtomicXchg) && (inst.imm == ATOMIC_ACQUIRE || inst.imm >= ATOMIC_ACQ_REL) { fn_has_acq_load = 1 }
-            } else if op == IROp.Call && ma_is_sync_barrier_call(inst) {
-                fn_has_sync = 1
+            } else if op == IROp.Call || op == IROp.CallExtern {
+                if op == IROp.Call && ma_is_sync_barrier_call(inst) { fn_has_sync = 1 }
+                if (ma_call_flags(inst) & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 { fn_has_lock = 1 }
             }
             k += 1
         }
@@ -754,10 +1014,29 @@ fn audit_concurrency() {
             k += 1
         }
 
-        // Main pass over fi: stamp PRF_THREAD_LOCAL, check Concurrent-UAF, locksets, rwlock-rd writes, relaxed-pub
-        var held_lck_h: [8]u64
-        var held_lck_rd: [8]i64
-        var held_lck_cnt: i64 = 0
+        // Main pass over fi: stamp PRF_THREAD_LOCAL, check Concurrent-UAF, per-path CFG locksets, rwlock-rd writes, relaxed-pub
+        var lck_tbl: [64]u64
+        var lck_tbl_cnt: i64 = 0
+        var lock_blk_cnt: i64 = 0
+        var inst_lck_op: *i64 = null as *i64
+        var inst_lck_bit: *i64 = null as *i64
+        var blk_wr: *u64 = null as *u64
+        var blk_rd: *u64 = null as *u64
+        if fn_has_lock != 0 {
+            lock_blk_cnt = ma_build_cfg(s, c, g_funcs[fi].label_count)
+            if lock_blk_cnt > 0 {
+                inst_lck_op  = mmap_alloc_buf(c, sizeof(i64)) as *i64
+                inst_lck_bit = mmap_alloc_buf(c, sizeof(i64)) as *i64
+                blk_wr       = mmap_alloc_buf(lock_blk_cnt, sizeof(u64)) as *u64
+                blk_rd       = mmap_alloc_buf(lock_blk_cnt, sizeof(u64)) as *u64
+                ma_conc_compute_blk_locks(fi, lock_blk_cnt, &lck_tbl[0], &lck_tbl_cnt, inst_lck_op, inst_lck_bit, blk_wr, blk_rd)
+            } else {
+                fn_has_lock = 0
+            }
+        }
+        var cur_lck_b: i64 = 0
+        var cur_lck_wr: u64 = 0u64
+        var cur_lck_rd_m: u64 = 0u64
 
         var st_slot: [32]i64
         var st_vreg: [32]i64
@@ -825,6 +1104,13 @@ fn audit_concurrency() {
         acnt = 0
         k = 0
         while k < c {
+            if fn_has_lock != 0 && blk_wr != null && blk_rd != null {
+                while cur_lck_b < lock_blk_cnt && k >= g_ma_blk_end[cur_lck_b] { cur_lck_b += 1 }
+                if cur_lck_b < lock_blk_cnt && k == g_ma_blk_start[cur_lck_b] {
+                    cur_lck_wr = blk_wr[cur_lck_b]
+                    cur_lck_rd_m = blk_rd[cur_lck_b]
+                }
+            }
             let inst = &g_ir[s + k]
             let op = inst.op
             if op == IROp.ConstI && inst.dst >= 0 {
@@ -1014,14 +1300,21 @@ fn audit_concurrency() {
                 // Check write under rwlock_rdlock (always an immediate static race error!)
                 var cur_lck_h: u64 = 0
                 var cur_lck_rd: i64 = 0
-                if held_lck_cnt > 0 {
-                    // Prefer exclusive lock if any held
-                    var li: i64 = 0
-                    while li < held_lck_cnt {
-                        if held_lck_rd[li] == 0 { cur_lck_h = held_lck_h[li]; cur_lck_rd = 0; break }
-                        li += 1
+                if fn_has_lock != 0 {
+                    // Prefer exclusive lock if any held on all paths reaching this instruction
+                    if cur_lck_wr != 0u64 {
+                        var li: i64 = 0
+                        while li < lck_tbl_cnt {
+                            if (cur_lck_wr & (1u64 << li)) != 0u64 { cur_lck_h = lck_tbl[li]; cur_lck_rd = 0; break }
+                            li += 1
+                        }
+                    } else if cur_lck_rd_m != 0u64 {
+                        var li: i64 = 0
+                        while li < lck_tbl_cnt {
+                            if (cur_lck_rd_m & (1u64 << li)) != 0u64 { cur_lck_h = lck_tbl[li]; cur_lck_rd = 1; break }
+                            li += 1
+                        }
                     }
-                    if cur_lck_h == 0 { cur_lck_h = held_lck_h[0]; cur_lck_rd = 1 }
                 }
                 if is_wr != 0 && is_atom == 0 && cur_lck_h != 0 && cur_lck_rd != 0 && !is_tl &&
                    (okind != 0 || (in_worker[fi] != 0 && inst.a >= 0 && (g_ma_vreg_is_lea[inst.a] == 3 || g_ma_vreg_is_lea[inst.a] == 4))) {
@@ -1090,33 +1383,15 @@ fn audit_concurrency() {
                 var ea: i64 = 0; var ca: i64 = 0; var sk: i64 = 0
                 var tr_f: i64 = 0
 
-                // Track lock acquire / release for RacerD lockset
-                if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
-                    let lv = g_pass_arg_a[rarg]
-                    let lk_k = g_ma_vreg_is_lea[lv]
-                    let lk_id = g_ma_vreg_sslot[lv]
-                    let lk_off = g_ma_vreg_off_val[lv]
-                    if lk_k != 0 {
-                        let lh = ma_conc_lock_hash(lk_k, lk_id, lk_off)
-                        let lrd: i64 = ((cfl & MF_RWLOCK_RD) != 0) as i64
-                        if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY)) != 0 {
-                            if held_lck_cnt < 8 {
-                                held_lck_h[held_lck_cnt] = lh
-                                held_lck_rd[held_lck_cnt] = lrd
-                                held_lck_cnt += 1
-                            }
-                        } else {
-                            var li: i64 = held_lck_cnt - 1
-                            while li >= 0 {
-                                if held_lck_h[li] == lh {
-                                    held_lck_h[li] = held_lck_h[held_lck_cnt - 1]
-                                    held_lck_rd[li] = held_lck_rd[held_lck_cnt - 1]
-                                    held_lck_cnt -= 1
-                                    break
-                                }
-                                li -= 1
-                            }
-                        }
+                // Track lock acquire / release for intra-block RacerD lockset
+                if fn_has_lock != 0 && inst_lck_op != null && inst_lck_bit != null {
+                    let lop = inst_lck_op[k]
+                    let lbit = inst_lck_bit[k]
+                    if lbit >= 0 && lbit < 64 {
+                        let bm: u64 = 1u64 << lbit
+                        if lop == 1      { cur_lck_wr = cur_lck_wr | bm; cur_lck_rd_m = cur_lck_rd_m & (~bm) }
+                        else if lop == 2 { cur_lck_rd_m = cur_lck_rd_m | bm }
+                        else if lop == 5 { cur_lck_wr = cur_lck_wr & (~bm); cur_lck_rd_m = cur_lck_rd_m & (~bm) }
                     }
                 }
 
@@ -1287,6 +1562,12 @@ fn audit_concurrency() {
                 }
             }
             k += 1
+        }
+        if fn_has_lock != 0 {
+            sys_munmap(inst_lck_op as *u8, c * sizeof(i64))
+            sys_munmap(inst_lck_bit as *u8, c * sizeof(i64))
+            sys_munmap(blk_wr as *u8, lock_blk_cnt * sizeof(u64))
+            sys_munmap(blk_rd as *u8, lock_blk_cnt * sizeof(u64))
         }
         fi += 1
     }

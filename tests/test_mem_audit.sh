@@ -9,7 +9,7 @@
 # Static CFG allocation-flow auditor regression suite.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FICSHC="$ROOT/build/ficshc"
+FICSHC="${FICSHC:-$ROOT/build/ficshc}"
 TMP="$ROOT/build/audit_tmp"
 mkdir -p "$TMP"
 PASS=0
@@ -116,6 +116,382 @@ expect_ok "cli_wno_mem_leak" "-Wno-mem-leak" 'fn main() -> i64 { let p = malloc(
 expect_ok "cli_no_mem_warnings" "--no-mem-warnings --mem-warnings-as-errors" "$BRANCH_LEAK"
 expect_err "cli_warn_unchecked_alloc" "-Wmem-unchecked-alloc --mem-warnings-as-errors" "without null check" 'fn main() -> i64 { let p = malloc(32); p[0] = 1 as u8; free(p); return 0 }'
 expect_ok "cli_warn_unchecked_alloc_checked" "-Wmem-unchecked-alloc --mem-warnings-as-errors" 'fn main() -> i64 { let p = malloc(32); if p == null { return 1 }; p[0] = 1 as u8; free(p); return 0 }'
+
+# --- 26.2.1.1 audit regression suite: helper return-size, CFG free/cond-free/realloc summaries & CFG locksets ---
+expect_std_run_matrix() {
+    name="$1"; body="$2"
+    printf "%s\n" "$body" > "$TMP/${name}.fsc"
+    for ol in -O0 -O2; do
+        for mode in fast strict; do
+            bin="$TMP/${name}_${mode}${ol}"
+            out=$("$FICSHC" $ol --memory=$mode --mem-warnings-as-errors "$TMP/${name}.fsc" -o "$bin" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                echo "FAIL [${name} ${mode} ${ol}]: expected compile=0, got rc=$rc: $out"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+            run_out=$("$bin" 2>&1)
+            run_rc=$?
+            if [ "$run_rc" -ne 0 ]; then
+                echo "FAIL [${name} ${mode} ${ol}]: expected run=0, got rc=$run_rc: $run_out"
+                FAIL=$((FAIL + 1))
+            else
+                PASS=$((PASS + 1))
+            fi
+        done
+    done
+}
+
+expect_std_err() {
+    name="$1"; flags="$2"; pat="$3"; body="$4"
+    printf "%s\n" "$body" > "$TMP/${name}.fsc"
+    out=$("$FICSHC" $flags "$TMP/${name}.fsc" -o "$TMP/${name}.bin" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && echo "$out" | grep -qi "$pat"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [$name]: expected error matching '$pat', got rc=$rc: $out"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+# Positive 1a: helper returning fresh allocation must not be sized by caller arg 0
+expect_std_run_matrix "v26_2_1_1_a_size_from_first_arg" 'import std.mem
+struct Meta { guild_id: u64, }
+struct Req { meta: Meta, priority: i32, }
+fn req_new(op: i32) -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    let r = mem as *Req
+    return r
+}
+fn wrap_new(op: i32, id: u64) -> *Req {
+    let r = req_new(op)
+    return r
+}
+fn wrap_send(r: *Req, reason: *const u8) -> i64 {
+    let id = r.meta.guild_id as i64 + (r.priority as i64)
+    heap_free(r as *u8)
+    return id
+}
+fn request(gid: u64) -> i64 {
+    let r = wrap_new(3 as i32, gid)
+    r.meta.guild_id = gid
+    r.priority = 1 as i32
+    return wrap_send(r, "x")
+}
+fn main() -> i32 {
+    if request(41 as u64) != 42 { return 1 }
+    return 0
+}'
+
+# Positive 1b: realloc wrapper sized by callee param * scale (not caller arg 0 pointer)
+expect_std_run_matrix "v26_2_1_1_a2_realloc_wrapper_size" 'import std.mem
+fn grow(p: *i64, n: i64) -> *i64 {
+    let np = heap_realloc(p as *u8, n * 8) as *i64
+    if np == null { return null as *i64 }
+    return np
+}
+fn work(n: i64) -> i64 {
+    let a = heap_alloc(64) as *i64
+    if a == null { return -1 }
+    a[0] = 7
+    let b = grow(a, n)
+    if b == null { return -2 }
+    b[31] = 9
+    let v = b[0] + b[31]
+    heap_free(b as *u8)
+    return v
+}
+fn main() -> i32 {
+    if work(32) != 16 { return 1 }
+    return 0
+}'
+
+# Positive 1c: helper with dynamic/unknown size gets unknown bounds (no false OOB or mem_ffi)
+expect_std_run_matrix "v26_2_1_1_a3_unknown_size_wrapper" 'import std.mem
+fn make_dyn(tag: i64, a: i64, b: i64) -> *u8 {
+    var sz = a + b
+    if sz < 32 { sz = 32 }
+    let p = heap_alloc(sz)
+    return p
+}
+fn main() -> i32 {
+    let p = make_dyn(1, 16, 16)
+    if p == null { return 1 }
+    mem_set_bytes(p, 0u8, 32)
+    p[31] = 7u8
+    let ok = (p[31] == 7u8)
+    heap_free(p)
+    if !ok { return 2 }
+    return 0
+}'
+
+# Positive 2: hand-off to callee that frees on every path after branching (and null-guarded free wrapper)
+expect_std_run_matrix "v26_2_1_1_b_handoff_free_after_branch" 'import std.mem
+struct Req { id: u64, prio: i64, }
+fn req_new() -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    return mem as *Req
+}
+fn req_free_guarded(r: *Req) {
+    if r != null { heap_free(r as *u8) }
+}
+fn req_send(r: *Req, reason: *const u8) -> i64 {
+    if reason == null {
+        req_free_guarded(r)
+        return 0
+    }
+    let v = r.id as i64 + r.prio
+    req_free_guarded(r)
+    return v
+}
+fn request(gid: u64) -> i64 {
+    let r = req_new()
+    if r == null { return -2 }
+    r.id = gid
+    r.prio = 1
+    return req_send(r, "x")
+}
+fn main() -> i32 {
+    if request(41 as u64) != 42 { return 1 }
+    return 0
+}'
+
+# Positive 3: callee freeing parameter only on false return; caller branches on return value
+expect_std_run_matrix "v26_2_1_1_c_free_on_false_return" 'import std.mem
+struct Req { id: u64, prio: i64, }
+fn req_new() -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    mem_set_bytes(mem, 0 as u8, sizeof(Req))
+    return mem as *Req
+}
+fn req_check(r: *Req, limit: i64) -> bool {
+    if limit < 0 {
+        heap_free(r as *u8)
+        return false
+    }
+    return true
+}
+fn request(gid: u64, limit: i64) -> i64 {
+    let r = req_new()
+    if r == null { return -2 }
+    if !req_check(r, limit) { return -3 }
+    r.id = gid
+    r.prio = 1
+    let v = r.id as i64 + r.prio
+    heap_free(r as *u8)
+    return v
+}
+fn main() -> i32 {
+    if request(41 as u64, 5) != 42 { return 1 }
+    if request(41 as u64, -1) != -3 { return 2 }
+    return 0
+}'
+
+# Positive 4: realloc wrapper failure path frees old block without false double-free
+expect_std_run_matrix "v26_2_1_1_d_realloc_failure_free_old" 'import std.mem
+fn grow(p: *i64, n: i64) -> *i64 {
+    let np = heap_realloc(p as *u8, n * 8) as *i64
+    if np == null { return null as *i64 }
+    return np
+}
+fn work(n: i64) -> i64 {
+    let a = heap_alloc(64) as *i64
+    if a == null { return -1 }
+    a[0] = 7
+    let b = grow(a, n)
+    if b == null {
+        heap_free(a as *u8)
+        return -2
+    }
+    let v = b[0]
+    heap_free(b as *u8)
+    return v
+}
+fn main() -> i32 {
+    if work(32) != 7 { return 1 }
+    return 0
+}'
+
+# Positive 5: mutex-held writes after early unlock+return inside loop are not a data race
+expect_std_run_matrix "v26_2_1_1_e_mutex_early_unlock_race" 'import std.mem
+import std.sync
+var g_mtx: Mutex
+var g_n: i64 = 0
+var g_total: i64 = 0
+fn note(x: i64) -> bool {
+    mutex_lock(&g_mtx)
+    var i: i64 = 0
+    while i < g_n {
+        if i == x {
+            mutex_unlock(&g_mtx)
+            return false
+        }
+        i += 1
+    }
+    if g_n < 1000 { g_n += 1 }
+    g_total += 1
+    mutex_unlock(&g_mtx)
+    return true
+}
+fn worker(ctx: *i64) {
+    for k in 0..500 { note(k + 100000 * ctx[0]) }
+}
+fn main() -> i32 {
+    var a: i64 = 1
+    var b: i64 = 2
+    var ta = thread_spawn[i64](worker, &a)
+    var tb = thread_spawn[i64](worker, &b)
+    thread_join(&ta)
+    thread_join(&tb)
+    if g_total != 1000 { return 1 }
+    return 0
+}'
+
+# Negative 1a: real OOB write past a helper-returned sizeof(T) block is still caught
+expect_std_err "v26_2_1_1_neg_a_helper_oob" "-O2 --mem-warnings-as-errors" "out-of-bounds" 'import std.mem
+struct Req { a: i64, b: i64, }
+fn req_new(tag: i32) -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    return mem as *Req
+}
+fn main() -> i32 {
+    let r = req_new(64 as i32)
+    if r == null { return 1 }
+    let p = r as *i64
+    p[2] = 99
+    heap_free(r as *u8)
+    return 0
+}'
+
+# Negative 1b: real OOB write past a realloc wrapper with constant count is still caught
+expect_std_err "v26_2_1_1_neg_a2_realloc_oob" "-O2 --mem-warnings-as-errors" "out-of-bounds" 'import std.mem
+fn grow(p: *i64, n: i64) -> *i64 {
+    let np = heap_realloc(p as *u8, n * 8) as *i64
+    if np == null { return null as *i64 }
+    return np
+}
+fn main() -> i32 {
+    let a = heap_alloc(16) as *i64
+    if a == null { return 1 }
+    let b = grow(a, 4)
+    if b == null { heap_free(a as *u8); return 2 }
+    b[4] = 1
+    heap_free(b as *u8)
+    return 0
+}'
+
+# Negative 2: hand-off to callee that does not free on one path is still caught as a leak
+expect_std_err "v26_2_1_1_neg_b_handoff_leak" "-O2 --mem-warnings-as-errors" "leak" 'import std.mem
+struct Req { id: i64, }
+fn req_new() -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    return mem as *Req
+}
+fn req_send_leaky(r: *Req, flag: i64) -> i64 {
+    if flag != 0 {
+        heap_free(r as *u8)
+        return 1
+    }
+    return r.id
+}
+fn run(flag: i64) -> i64 {
+    let r = req_new()
+    if r == null { return -1 }
+    r.id = 7
+    return req_send_leaky(r, flag)
+}
+fn main() -> i32 {
+    if run(1) != 1 { return 1 }
+    return 0
+}'
+
+# Negative 3: use after a callee that frees unconditionally (even after branching) is still caught as UAF
+expect_std_err "v26_2_1_1_neg_c_uaf_after_free" "-O2 --mem-warnings-as-errors" "use-after-free" 'import std.mem
+struct Req { id: i64, }
+fn req_new() -> *Req {
+    let mem = heap_alloc(sizeof(Req))
+    if mem == null { return null as *Req }
+    return mem as *Req
+}
+fn req_drop(r: *Req, flag: i64) -> i64 {
+    if flag != 0 {
+        heap_free(r as *u8)
+        return 0
+    }
+    heap_free(r as *u8)
+    return 1
+}
+fn run(flag: i64) -> i64 {
+    let r = req_new()
+    if r == null { return -1 }
+    r.id = 5
+    let _ = req_drop(r, flag)
+    return r.id
+}
+fn main() -> i32 {
+    let _ = run(0)
+    return 0
+}'
+
+# Negative 4: freeing old block after a successful realloc wrapper is still caught as double-free
+expect_std_err "v26_2_1_1_neg_d_dfree_after_ok_realloc" "-O2 --mem-warnings-as-errors" "double-free" 'import std.mem
+fn grow(p: *i64, n: i64) -> *i64 {
+    let np = heap_realloc(p as *u8, n * 8) as *i64
+    if np == null { return null as *i64 }
+    return np
+}
+fn work(n: i64) -> i64 {
+    let a = heap_alloc(64) as *i64
+    if a == null { return -1 }
+    a[0] = 7
+    let b = grow(a, n)
+    if b == null {
+        heap_free(a as *u8)
+        return -2
+    }
+    heap_free(a as *u8)
+    let v = b[0]
+    heap_free(b as *u8)
+    return v
+}
+fn main() -> i32 {
+    let _ = work(16)
+    return 0
+}'
+
+# Negative 5: write outside the lock (including after non-returning unlock branch) is still caught as data race
+expect_std_err "v26_2_1_1_neg_e_race_outside_lock" "-O2 --mem-warnings-as-errors" "data race" 'import std.sync
+var g_mtx: Mutex
+var g_total: i64 = 0
+fn bump(early: bool) {
+    mutex_lock(&g_mtx)
+    if early {
+        mutex_unlock(&g_mtx)
+    }
+    g_total += 1
+    if !early {
+        mutex_unlock(&g_mtx)
+    }
+}
+fn worker(ctx: *i64) {
+    bump(ctx[0] != 0)
+}
+fn main() -> i32 {
+    var a: i64 = 0
+    var b: i64 = 1
+    var ta = thread_spawn[i64](worker, &a)
+    var tb = thread_spawn[i64](worker, &b)
+    thread_join(&ta)
+    thread_join(&tb)
+    return 0
+}'
 
 rm -rf "$TMP"
 echo "Static Memory Auditor Suite: $PASS passed, $FAIL failed"

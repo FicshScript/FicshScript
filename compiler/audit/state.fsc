@@ -71,11 +71,16 @@ const MA_PEFF_CONSUME   = 4
 const MA_PEFF_REALLOC   = 8
 const MA_MAX_PEFF_ARGS  = 8
 
-// When a MA_FEFF_ALLOC effect leaves the caller owning an allocation, relative to the return value
+// When a MA_FEFF_ALLOC or MA_PEFF_MAY_FREE/REALLOC effect happens, relative to the return value
 const MA_WHEN_ALWAYS    = 0   // on every return
 const MA_WHEN_NONZERO   = 1   // only when the function returns nonzero/true/non-null
 const MA_WHEN_ZERO      = 2   // only when the function returns zero/false/null (error-code style)
 const MA_WHEN_UNKNOWN   = 3   // depends on something the caller cannot test: never reported as a leak
+
+// Inferred return-block size summary kind for unannotated allocator/realloc wrappers
+const MA_RETSZ_UNKNOWN  = 0   // unknown size (no compile-time bounds verdict)
+const MA_RETSZ_CONST    = 1   // exact constant byte size (g_ma_sum_ret_sz_val >= 0)
+const MA_RETSZ_PARAM    = 2   // linear size: arg[param] * scale + val (scale > 0)
 
 const MA_FEFF_ALLOC     = 1
 const MA_FEFF_FREE      = 2
@@ -117,10 +122,15 @@ var g_ma_sum_ret_alloc: *i64    // 1 = inferred must-return alloc
 var g_ma_sum_ret_region: *i64   // 1 = inferred MUST-region return (ALL non-null return paths are region-owned)
 var g_ma_sum_ret_dom: *u64      // inferred return allocator domain hash
 var g_ma_sum_ret_zero: *i64     // 1 = inferred return allocation is zeroed/initialized
-var g_ma_sum_param_role: *i64   // AllocRole.Free / Consume / None (first param compat)
+var g_ma_sum_ret_sz_kind: *i64  // MA_RETSZ_* inferred return block size summary kind
+var g_ma_sum_ret_sz_param: *i64 // param idx (0..7) when MA_RETSZ_PARAM, else -1
+var g_ma_sum_ret_sz_scale: *i64 // positive scale when MA_RETSZ_PARAM
+var g_ma_sum_ret_sz_val: *i64   // exact const bytes (MA_RETSZ_CONST) or additive offset (MA_RETSZ_PARAM)
+var g_ma_sum_param_role: *i64   // AllocRole.Free / Consume / Realloc / None (first param compat)
 var g_ma_sum_param_arg: *i64    // 0-based param idx
 var g_ma_sum_param_may: *i64    // 0 = must, 1 = may
 var g_ma_sum_peff: *i64         // [sum_cap * 8] MA_PEFF_* bitmask per param 0..7
+var g_ma_sum_peff_when: *i64    // [sum_cap * 8] MA_WHEN_* condition on return value for free/realloc
 var g_ma_sum_pdom: *u64         // [sum_cap * 8] domain hash per param 0..7
 var g_ma_sum_feff_cnt: *i64     // [sum_cap] number of container field effects (0..4)
 var g_ma_sum_feff_param: *i64   // [sum_cap * 4] param idx
@@ -311,6 +321,8 @@ var g_ma_aid_realloc_src: *i64
 var g_ma_aid_realloc_smask: *u64 // [aid_cap * 4]
 var g_ma_aid_realloc_prev: *i64
 var g_ma_aid_realloc_slot: *i64
+var g_ma_aid_cfree_prev: *i64    // pre-call state of aid before a conditional-free helper call
+var g_ma_aid_cfree_slot: *i64    // slot passed to a conditional-free helper call (-1 if none)
 var g_ma_aid_size_kn: *i64       // 1 if constant non-negative alloc size known
 var g_ma_aid_size_val: *i64      // exact byte size of allocation
 var g_ma_aid_sz_slot: *i64       // symbolic alloc size: slot * scale + add
@@ -408,15 +420,20 @@ fn audit_init() {
     g_ma_aid_cap    = 64
     g_ma_slot_cap   = 256
 
-    g_ma_sum_ret_alloc  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_ret_region = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_ret_dom    = mmap_alloc_buf(g_ma_sum_cap, sizeof(u64)) as *u64
-    g_ma_sum_ret_zero   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_param_role = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_param_arg  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_param_may  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
-    g_ma_sum_peff       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
-    g_ma_sum_pdom       = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(u64)) as *u64
+    g_ma_sum_ret_alloc    = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_region   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_dom      = mmap_alloc_buf(g_ma_sum_cap, sizeof(u64)) as *u64
+    g_ma_sum_ret_zero     = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_sz_kind  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_sz_param = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_sz_scale = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ret_sz_val   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_role   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_arg    = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_param_may    = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_peff         = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_sum_peff_when    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
+    g_ma_sum_pdom         = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(u64)) as *u64
     g_ma_sum_feff_cnt   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_feff_param = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
     g_ma_sum_feff_off   = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
@@ -538,6 +555,8 @@ fn audit_init() {
     g_ma_aid_realloc_smask = mmap_alloc_buf(g_ma_aid_cap * MA_MASK_WORDS, sizeof(u64)) as *u64
     g_ma_aid_realloc_prev  = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_realloc_slot  = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_cfree_prev    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_cfree_slot    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_size_kn       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_size_val      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_sz_slot       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
@@ -611,15 +630,20 @@ fn ma_ensure_sum_cap(need: i64) {
     var nc = old
     var nc8 = old * MA_MAX_PEFF_ARGS
     var nc4 = old * MA_MAX_FEFF
-    g_ma_sum_ret_alloc  = mmap_grow_buf(g_ma_sum_ret_alloc as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_ret_region = mmap_grow_buf(g_ma_sum_ret_region as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_ret_dom    = mmap_grow_buf(g_ma_sum_ret_dom as *u8, old, sizeof(u64), need, &nc) as *u64
-    g_ma_sum_ret_zero   = mmap_grow_buf(g_ma_sum_ret_zero as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_param_role = mmap_grow_buf(g_ma_sum_param_role as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_param_arg  = mmap_grow_buf(g_ma_sum_param_arg as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_param_may  = mmap_grow_buf(g_ma_sum_param_may as *u8, old, sizeof(i64), need, &nc) as *i64
-    g_ma_sum_peff       = mmap_grow_buf(g_ma_sum_peff as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
-    g_ma_sum_pdom       = mmap_grow_buf(g_ma_sum_pdom as *u8, old * MA_MAX_PEFF_ARGS, sizeof(u64), need * MA_MAX_PEFF_ARGS, &nc8) as *u64
+    g_ma_sum_ret_alloc    = mmap_grow_buf(g_ma_sum_ret_alloc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_region   = mmap_grow_buf(g_ma_sum_ret_region as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_dom      = mmap_grow_buf(g_ma_sum_ret_dom as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_sum_ret_zero     = mmap_grow_buf(g_ma_sum_ret_zero as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_sz_kind  = mmap_grow_buf(g_ma_sum_ret_sz_kind as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_sz_param = mmap_grow_buf(g_ma_sum_ret_sz_param as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_sz_scale = mmap_grow_buf(g_ma_sum_ret_sz_scale as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ret_sz_val   = mmap_grow_buf(g_ma_sum_ret_sz_val as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_role   = mmap_grow_buf(g_ma_sum_param_role as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_arg    = mmap_grow_buf(g_ma_sum_param_arg as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_param_may    = mmap_grow_buf(g_ma_sum_param_may as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_peff         = mmap_grow_buf(g_ma_sum_peff as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_sum_peff_when    = mmap_grow_buf(g_ma_sum_peff_when as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
+    g_ma_sum_pdom         = mmap_grow_buf(g_ma_sum_pdom as *u8, old * MA_MAX_PEFF_ARGS, sizeof(u64), need * MA_MAX_PEFF_ARGS, &nc8) as *u64
     g_ma_sum_feff_cnt   = mmap_grow_buf(g_ma_sum_feff_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_feff_param = mmap_grow_buf(g_ma_sum_feff_param as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
     g_ma_sum_feff_off   = mmap_grow_buf(g_ma_sum_feff_off as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
@@ -740,6 +764,8 @@ fn ma_ensure_aid_cap(need: i64) {
     g_ma_aid_realloc_smask = mmap_grow_buf(g_ma_aid_realloc_smask as *u8, old * MA_MASK_WORDS, sizeof(u64), need * MA_MASK_WORDS, &nc4) as *u64
     g_ma_aid_realloc_prev  = mmap_grow_buf(g_ma_aid_realloc_prev as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_realloc_slot  = mmap_grow_buf(g_ma_aid_realloc_slot as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_cfree_prev    = mmap_grow_buf(g_ma_aid_cfree_prev as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_cfree_slot    = mmap_grow_buf(g_ma_aid_cfree_slot as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_size_kn       = mmap_grow_buf(g_ma_aid_size_kn as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_size_val      = mmap_grow_buf(g_ma_aid_size_val as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_sz_slot       = mmap_grow_buf(g_ma_aid_sz_slot as *u8, old, sizeof(i64), need, &nc) as *i64
