@@ -1,6 +1,6 @@
 # Getting Started with FicshScript
 
-FicshScript is a low-level native systems language that compiles directly to x86-64 and AArch64 binaries for Linux, Windows, macOS, and Android. It gives you raw pointers, explicit allocation, SIMD, inline assembly, and OS threads, while checking memory flows at compile time and catching common memory errors at runtime by default.
+FicshScript is a low-level, **memory-verified** native systems language that compiles directly to x86-64 and AArch64 binaries for Linux, Windows, macOS, and Android. It gives you unrestricted raw pointers, explicit allocation, SIMD, inline assembly, and OS threads—without a garbage collector or borrow checker—while running static memory auditing and tiered runtime verification by default.
 
 This guide covers installing or building `ficshc` and walks through the language features you will use day to day.
 
@@ -305,17 +305,17 @@ fn main() -> i64 {
 }
 ```
 
-What happens when something goes wrong:
+FicshScript is **memory-verified**, not **fully memory-safe**: raw pointers, manual allocation, C FFI, and raw `asm` remain unrestricted, and each verification tier checks a concrete set of properties:
 
-- At compile time, the static CFG auditor rejects definite leaks, double-frees, use-after-frees, and returning the address of a local variable (`return &local`).
-- At runtime (`--memory=fast`, default), slice/array out-of-bounds accesses, null dereferences, double/invalid frees, and leaked heap allocations on exit print a diagnostic to stderr and abort with exit code `134`.
-- For deeper checks during testing, build with `--memory=strict` (heap UAF and buffer overflow) or `--memory=provenance` (pointer-arithmetic object escape). Use `--memory=off` if you explicitly want no runtime checks.
+- At compile time, the static CFG/interprocedural auditor rejects definite leaks, double/interior/domain-mismatch frees, use-after-frees, returning the address of a local variable (`return &local`), definite null derefs, constant OOB, and definite resource/lock misuse.
+- At runtime (`--memory=fast`, default), slice/array out-of-bounds accesses, null dereferences, allocation-size overflows, double/invalid/interior/domain-mismatch frees, resource/lock misuse, and leaked heap allocations on exit print a diagnostic to stderr and abort with exit code `134`.
+- For deeper verification during development or CI, step up to `--memory=verified` (spatial bounds & live-slot checks without debug sanitizers), `--memory=strict` (adds bounded quarantine, uninitialized heap-read tracking, and closed-world CFI), `--memory=provenance` (pointer-arithmetic escapes), `--memory=tsan` / `--memory=full` (dynamic data-race detection), or mix flags with `--sanitize=*`. Use `--mem-report=missed` to inspect surviving runtime checks, or `--memory=off` if you explicitly want no runtime instrumentation.
 
-See [docs/cli_and_memory.md](cli_and_memory.md) for custom allocator annotations (`@alloc`, `@free`, `@consume`, `@realloc`) and debugging recipes.
+See [docs/cli_and_memory.md](cli_and_memory.md) for custom allocator annotations (`@alloc`, `@free`, `@consume`, `@realloc`), debugging recipes, and exact per-tier guarantees vs. non-guarantees.
 
 ## 8. Conditional Compilation, Cross-Compilation, and Shared Libraries
 
-Use `when cond { ... } else when cond2 { ... } else { ... }` at top level (including conditional `import`s) and inside functions to branch on `os`, `arch`, `cpu`, `feature`, `threading`, `output`, or `memory`.
+Use `when cond { ... } else when cond2 { ... } else { ... }` at top level (including conditional `import`s) and inside functions to branch on `os`, `arch`, `cpu`, `feature`, `threading`, `output`, `memory`, or `sanitize`.
 
 ```ficsh
 import std.io
@@ -445,7 +445,7 @@ fn main() -> i64 {
 }
 ```
 
-Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@rdtsc()`, `@trap()`, `@bswap32(x)`, `@bswap64(x)`, `@popcnt(x)` (`x86-64-v2+` or baseline AArch64), `@lzcnt(x)` and `@tzcnt(x)` (`x86-64-v3+` or baseline AArch64), `@sqrt(x)`, `@fma(a, b, c)`. x86-64-only: `@cpuid`, `@xgetbv`, `@bsr`, `@bsf`, `asm { db ... }`. AArch64-only: `asm { dw ... }`.
+Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@rdtsc()`, `@stack_ptr()`, `@umulhi(a, b)`, `@trap()`, `@bswap32(x)`, `@bswap64(x)`, `@popcnt(x)` (`x86-64-v2+` or baseline AArch64), `@lzcnt(x)` and `@tzcnt(x)` (`x86-64-v3+` or baseline AArch64), `@sqrt(x)`, `@fma(a, b, c)`. x86-64-only: `@cpuid`, `@xgetbv`, `@bsr`, `@bsf`, `asm { db ... }`. AArch64-only: `asm { dw ... }`.
 
 ## 11. Multithreading
 

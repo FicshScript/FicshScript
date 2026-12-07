@@ -2,7 +2,7 @@
 
 FicshScript is a low-level native systems programming language compiled by `ficshc` directly to x86-64 and AArch64 machine code (Linux ELF64, Android ARMv8-A ELF64, Windows PE32+, and macOS Mach-O 64) with no external compiler, assembler, or linker.
 
-The design pairs unrestricted raw pointers and manual memory management with static allocation-flow checking and default-on tiered runtime verification, avoiding both garbage collection and borrow-checker annotations.
+The design makes FicshScript a **memory-verified** systems language rather than a fully memory-safe language: it pairs unrestricted raw pointers and manual memory management with compile-time static auditing and default-on, proof-elided tiered runtime verification, avoiding both garbage collection and borrow-checker restrictions.
 
 ## 1. Lexical Structure
 
@@ -68,7 +68,7 @@ Declaration attributes:
 | `@allow(mem_...)` | `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 
 Inline parameter and return contracts (on `fn` and `extern fn` signatures):
-- Parameter contracts (placed before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
+- Parameter contracts (placed before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@writes_all(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
 - Return contracts (placed after `->`, before the return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`.
 - Unnamed function-pointer types support only the four inline ownership effects: `fn(i64) -> @alloc *u8`, `fn(@free *u8)`, `fn(@consume *u8)`, and `fn(@realloc *u8, i64) -> *u8`.
 
@@ -82,13 +82,14 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - `feature`: `"sse4_1"`, `"popcnt"`, `"avx2"`, `"fma"`, `"bmi1"`, `"lzcnt"`, `"neon"`, `"lse"`
 - `threading`: `"multi"` (default), `"single"` (`--single-threaded`)
 - `output`: `"exe"` (default), `"shared"` (`--shared`)
-- `memory`: `"off"`, `"fast"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"`
+- `memory`: `"off"`, `"fast"`, `"verified"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"`
+- `sanitize`: `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` (matches active orthogonal sanitizer flags enabled by the `--memory=*` preset or `--sanitize=*`)
 
 Untaken `when` branches are lexically skipped: imports inside them are not loaded, and declarations/statements inside them are not type-checked.
 
 ### Intrinsics (`@name(...)`) and Raw `asm`
 
-- Hardware & system intrinsics: `@rdtsc()`, `@pause()`, `@nop()`, `@trap()`, `@mfence()`, `@lfence()`, `@sfence()`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`, `@popcnt(x: u64) -> u64`, `@lzcnt(x: u64) -> u64`, `@tzcnt(x: u64) -> u64`, `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out) -> i64`, `@xgetbv(xcr) -> u64`, `@syscall(num, ...) -> i64`, `@sqrt(x)`, `@fma(a, b, c)`.
+- Hardware & system intrinsics: `@rdtsc()`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@pause()`, `@nop()`, `@trap()`, `@mfence()`, `@lfence()`, `@sfence()`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`, `@popcnt(x: u64) -> u64`, `@lzcnt(x: u64) -> u64`, `@tzcnt(x: u64) -> u64`, `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out) -> i64`, `@xgetbv(xcr) -> u64`, `@syscall(num, ...) -> i64`, `@sqrt(x)`, `@fma(a, b, c)`.
 - Polymorphic atomics (11 intrinsics with explicit contextual ordering tags `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`): `@atomic_load`, `@atomic_store`, `@atomic_xchg`, `@atomic_cas`, `@atomic_cas_val`, `@atomic_fetch_add`, `@atomic_fetch_sub`, `@atomic_fetch_and`, `@atomic_fetch_or`, `@atomic_fetch_xor`, `@atomic_fence`.
 - Raw machine-code escape hatch: `asm { db 0x90, ... }` (x86-64 bytes) and `asm { dw 0xD503201F, ... }` (AArch64 32-bit instruction words).
 
@@ -141,16 +142,18 @@ Using an intrinsic or vector type unavailable in the selected profile is a compi
 
 ## 6. Memory Verification
 
-Memory verification has two layers, both enabled by default across all `-O*` levels:
+FicshScript provides two cooperating verification layers, both enabled by default across all `-O*` levels. Because the language preserves unrestricted raw pointers, manual allocation, C FFI, and raw `asm`, each layer verifies a concrete set of properties rather than providing a sound whole-program memory-safety guarantee (see [docs/cli_and_memory.md](cli_and_memory.md#what-verification-covers-vs-what-it-does-not-guarantee) for full boundaries):
 
-1. Static CFG Allocation-Flow Auditor (`compiler/audit/`): tracks inline `@alloc`, `@free`, `@consume`, `@realloc`, region, resource, lock, and thread contracts (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, and `if p == null` path refinement. Unannotated calls `foo(p)` are non-consuming reads. Definite leaks, double-frees, UAFs, and `return &local` stack escapes are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, reject unprovable hazards with `--mem-strict-static`, filter with `-Wno-mem-<cat>` / `--no-mem-warnings`, disable with `--no-mem-audit`).
-2. Tiered Runtime Verification (`--memory=*`, `compiler/mem_rt/`):
-   - `--memory=fast` (default): slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double-free and invalid-free traps, and exit leak reporting (aborts with exit code `134` on trap or leak).
-   - `--memory=strict`: adds `MemCheck` on heap/stack loads/stores/atomics (with `[min, max)` bypass, BiBOP/seqlock metadata, and an L1 live-block cache), uninitialized heap-read detection, `0xDD` poisoning, indirect-call CFI, and quarantine UAF / heap & stack buffer overflow traps.
-   - `--memory=provenance`: adds `ProvCheck` spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`).
-   - `--memory=tsan`: combines `fast` with dynamic vector-clock data-race detection across OS threads and lock-protocol verification.
-   - `--memory=full`: combines `provenance` and `tsan` (full spatial, temporal, provenance, uninit, and race verification).
-   - `--memory=off`: disables all runtime checks and hooks.
+1. Static CFG & Interprocedural Memory Auditor (`compiler/audit/`): tracks inline `@alloc`, `@free`, `@consume`, `@realloc`, region, resource (`fd`/`socket`), lock, and thread contracts (plus `extern` C `malloc`/`calloc`/`free`/`realloc`) using 3-bit powerset states (`ALIVE | FREED | OTHER`), local pointer aliasing, `if p == null` path refinement, interprocedural summaries (inferred returned allocation sizes, CFG-sensitive and return-conditional free/realloc wrappers), concurrency/CFG-lockset race checks, and sparse Pentagon range proofs (within finite per-function tracking caps). Unannotated non-freeing calls `foo(p)` are treated as non-consuming reads. Definite leaks, double/interior/domain-mismatch frees, UAFs, `return &local` stack escapes, definite null derefs, constant OOB, and definite lock/resource misuse are compile errors; branch-ambiguous cases emit warnings (upgrade with `--mem-warnings-as-errors`, reject unprovable hazards with `--mem-strict-static`, filter with `-Wno-mem-<cat>` / `--no-mem-warnings` / `@allow(...)`, disable with `--no-mem-audit`). Proven invariants stamp `PRF_*` IR certificates for runtime check elision, inspectable via `--mem-report`.
+2. Tiered Runtime Verification (`--memory=*` and `--sanitize=*`, `compiler/mem_rt/`, demand-synthesized so only reachable helpers are emitted):
+   - `--memory=fast` (default): slice and fixed-array bounds traps, null-pointer dereference traps, allocation-size overflow traps, PageMap/BiBOP + 64-shard fallback O(1) double/invalid/interior/domain-mismatch free traps, tracked resource/lock protocol checks, deterministic zeroing of unproven `heap_alloc` calls, and exit leak reporting (aborts with exit code `134` on trap or leak). Does not check heap UAF or raw-pointer heap/stack OOB.
+   - `--memory=verified`: adds `MemCheck`/`SpatialCheck`/`FetchBounds` on tracked heap and stack accesses via the wait-free 3-level PageMap, BiBOP slab metadata, write-once 2-level record directory (up to `2^31` records), and MRU cache—catching spatial overflows and UAF on *still-freed* slots without quarantine, uninit-read, CFI, provenance, or TSan overhead.
+   - `--memory=strict`: adds `SAN_QUARANTINE | SAN_UNINIT | SAN_CFI`—bounded quarantine (`0xDD` poisoning, 64-slot small-slab FIFO, 16-entry `PROT_NONE` large/arena quarantine), per-byte uninitialized heap-read tracking, and closed-world indirect-call CFI (`fn(...)` in executables).
+   - `--memory=provenance`: adds `SAN_PROVENANCE` (`ProvCheck`, `ProvExpose`, `ProvFromInt`) spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`) and forged pointers into unexposed allocations.
+   - `--memory=tsan`: combines `fast` with `SAN_QUARANTINE | SAN_TSAN` (proof-elided FastTrack vector-clock data-race detection across up to 64 active OS thread slots).
+   - `--memory=full`: combines `provenance` and `tsan` (all sanitizers enabled).
+   - `--sanitize=<list>`: orthogonally enables or clears `quarantine`, `uninit`, `provenance`, `cfi`, `tsan` (`all` / `none`) on top of any `--memory=*` preset.
+   - `--memory=off`: disables all runtime checks, hooks, and verifier tables.
 
 ## 7. Optimization Levels
 
@@ -160,9 +163,9 @@ Optimization levels are independent of `--memory=*` and `--cpu=*`. Runtime check
 |---|---|---|
 | `-O0` | Fast compile, direct debugging | No IR optimization passes, no register allocation. |
 | `-O1` | Lightweight optimization | `mem2reg`, constant folding, copy propagation, DCE, CSE, local check elimination, linear-scan RA. |
-| `-O2` (default) | General performance | `-O1` plus cost-aware inlining, SIB folding, branchless if-conversion (`Select`), loop inversion, guarded-preheader LICM and invariant check hoisting, exact 64-bit constant div/mod lowering, lightweight auto-vectorization (SSE2, AVX2, or NEON with runtime alias guards and scalar remainder), bounded 2x loop unrolling, loop-weighted RA with coalescing, loop alignment, and out-of-line cold trap stubs. |
+| `-O2` (default) | General performance | `-O1` plus SROA, Phase 1.5 and Phase 2 cost-aware inlining, dominator-tree GVN, load forwarding, self tail-recursion elimination, IPCP, SIB folding, branchless if-conversion (`Select`), 1-LEA dense `match` jump tables, loop inversion, guarded-preheader LICM and invariant/spatial check hoisting, speculative range versioning, exact 64-bit constant div/mod lowering, loop auto-vectorization + 4-lane SLP vectorization (SSE2, AVX2, or NEON with runtime alias guards and scalar remainder), bounded unrolling & unroll-and-jam, call-graph DCE with demand runtime synthesis, loop-weighted RA with coalescing, loop alignment, and out-of-line cold trap stubs. |
 | `-O3` | Higher throughput | `-O2` plus larger inlining budget and bounded 4x loop unrolling. |
-| `-Os` | Balanced binary size | `-O1` plus guarded LICM/hoisting, small-callee inlining, and SIB folding; skips loop unrolling, auto-vectorization, and loop padding. |
+| `-Os` | Balanced binary size | `-O1` plus SROA, DomTree GVN, small-callee inlining, branchless if-conversion, 1-LEA jump tables, and SIB folding; skips code-expanding loop inversion, div lowering, unrolling, auto-vectorization, and loop padding. |
 | `-Oz` | Minimum binary size | Minimal size-preserving passes (`@inline(always)` only), 1-byte function packing, and stripped `.symtab`/COFF symbols (Android keeps section headers as required by Bionic). |
 
 Floating-point optimizations preserve strict IEEE-754 rounding by default. FMA contraction and relaxed FP rewrites require `--fast-math` (and hardware FMA support on the target profile).
@@ -187,15 +190,17 @@ ficshc [options] file1.fsc [file2.fsc ...]
   -Os / -Oz                     Optimize for executable size
   --fast-math                   Allow relaxed floating-point transformations
   --single-threaded             Compile out allocator and verifier locks (`when threading == "single"`)
-  --memory=fast|strict|provenance|tsan|full|off   Runtime verification mode (default: fast)
+  --memory=fast|verified|strict|provenance|tsan|full|off   Runtime verification mode (default: fast)
+  --sanitize=<list>             Enable orthogonal sanitizers: quarantine,uninit,provenance,cfi,tsan|all|none
   --no-mem-audit                Disable static alloc/free auditor
   --mem-warnings-as-errors      Promote static audit warnings to errors
   --mem-strict-static           Reject statically unprovable memory/race hazards
-  --no-proof-elision            Force runtime checks even when statically proven safe
+  --no-proof-elision            Force runtime checks even when statically proven redundant
   --no-mem-warnings             Suppress non-fatal static memory warnings
   -Wno-mem-<cat>                Suppress category: leak|uaf|double-free|escape|null|oob|
-                                concurrent|race|uninit|alloc-overflow|interior-free|
-                                ptr-int-cast|indirect-call|alloc-mismatch|ffi|resource|lock|all
+                                unchecked-alloc|concurrent|race|uninit|alloc-overflow|
+                                interior-free|ptr-int-cast|indirect-call|alloc-mismatch|
+                                ffi|resource|lock|all
   -Wmem-unchecked-alloc         Warn when dereferencing @alloc/@realloc without null check
   --dump-ir[=pre|post|all]      Dump architecture-independent IR to stderr
   --dump-asm                    Dump per-function machine code bytes and sizes
@@ -203,6 +208,7 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --diagnostics=json            Emit diagnostics as JSON lines to stdout
   --time-passes                 Print per-pass compilation timings
   --opt-report                  Print optimization and register-allocation counts
+  --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
   -I <dir>                      Add module import search directory
   --version / -V / -h / --help  Print version or usage
 ```

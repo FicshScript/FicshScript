@@ -18,7 +18,7 @@ import std.mem as mem
 | [`std.os`](#stdos) | File I/O, virtual memory (`os_mmap`), monotonic clock, sleep, `os_rdtsc`, `os_page_size`, exit |
 | [`std.io`](#stdio) | Stdout/stderr printing for strings, integers, hex, and floats |
 | [`std.fmt`](#stdfmt) | Growable `StrBuf` string builder and decimal `i64` parsing |
-| [`std.mem`](#stdmem) | Thread-safe 64-shard heap allocator, `Arena`, generational `Pool[T]`, byte/string/FNV-1a helpers |
+| [`std.mem`](#stdmem) | PageMap slab heap allocator with OS-TLS `ThreadHeap`, `Arena`, O(1) generational `Pool[T]`, byte/string/FNV-1a helpers |
 | [`std.collections`](#stdcollections) | Generic `Vec[T]`, `RingBuf[T]`, and open-addressed `MapI64[V]` |
 | [`std.math`](#stdmath) | Math constants, min/max/abs/clamp/floor, `sin_f64`/`cos_f64`, `dot_f32x4`, `Rng64` |
 | [`std.sync`](#stdsync) | Atomics, OS `Thread`, `SpinLock`/`Mutex`/`RWLock`/`CondVar`/`Semaphore`/`Barrier`/`Once`, `Channel[T]`, `ThreadPool`, `parallel_for` |
@@ -51,6 +51,11 @@ Low-level OS primitives backed by direct syscalls on Linux/Android, `libSystem.B
 | `os_sleep_ms(ms: i64)` | Sleeps the calling thread for `ms` milliseconds. |
 | `os_rdtsc() -> u64` | Reads the hardware counter (`rdtsc` on x86-64, `CNTVCT_EL0` on AArch64). |
 | `os_page_size() -> i64` | Returns the runtime OS page size (4 KB, 16 KB, or 64 KB), cached after the first call. |
+
+Low-level untracked virtual-memory helpers (primarily used by `std.mem` / allocator internals; not tracked by `@alloc`/`@free`):
+- `os_mprotect_none(ptr: *u8, len: i64) -> i64` / `os_mprotect_rw(ptr: *u8, len: i64) -> i64`: toggles page access between no-access (`PROT_NONE` / `PAGE_NOACCESS`) and read-write.
+- `os_mmap_aligned(size: i64, align: i64, out_raw: **u8) -> *u8` / `os_munmap_aligned(base: *u8, size: i64, raw_base: *u8) -> i64`: power-of-two aligned anonymous mapping and release (preserves Windows `VirtualAlloc` reserve base in `out_raw`).
+- `os_mremap(old_ptr: *u8, old_len: i64, new_len: i64) -> *u8`: Linux/Android `mremap(..., MREMAP_MAYMOVE)`; returns `null` on macOS/Windows or failure.
 
 ## `std.io`
 
@@ -111,18 +116,19 @@ fn main() -> i64 {
 
 ## `std.mem`
 
-64-shard slab heap allocator (22 size classes up to 32 KB, direct page-aligned `os_mmap` above 32 KB), bump `Arena`, generational `Pool[T]`, and byte/string utilities.
+Thread-safe PageMap slab heap allocator with OS-TLS `ThreadHeap` owner-only reclamation (and 64-shard fallback for pre-MT/unattached threads): 33 headerless slab size classes up to 48 KB in checked modes (`64 KB` slabs for 16 B–16 KB, `256 KB` slabs for 20 KB–48 KB, direct `os_mmap` above 48 KB) and 22 inline-header size classes up to 32 KB in `--memory=off`. Also provides overflow-checked size arithmetic (`checked_mul_i64`, `checked_add_i64`), bump `Arena`, O(1) generational `Pool[T]`, and byte/string utilities.
 
 ### Heap Allocator
 
 | Signature | Behavior |
 |---|---|
-| `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class). |
-| `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8` | Allocates `size` zero-initialized bytes (marked initialized for `--memory=strict` uninit checks). |
-| `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_alloc_zeroed`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported. |
-| `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Allocates `new_size`, copies `min(old_req, new_size)` bytes, and frees `ptr`. If `ptr == null`, acts as `heap_alloc`. |
-| `mem_enable_mt()` | Enables allocator and runtime-verifier locks. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
-| `mem_is_mt() -> bool` | Reports whether multithreaded locking is active (always `false` under `--single-threaded`). |
+| `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class; unproven allocations are deterministically zeroed in `--memory=fast` and non-`uninit` checked modes). |
+| `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8` | Allocates `size` zero-initialized bytes (marked initialized for `--sanitize=uninit` / `--memory=strict` checks). |
+| `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_alloc_zeroed`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported via owner-only slab reclamation. |
+| `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Resizes `ptr` to `new_size` (in-place/mremap fast paths when valid, otherwise allocates, copies `min(old_req, new_size)` bytes, and frees `ptr`). If `ptr == null`, acts as `heap_alloc`. |
+| `mem_enable_mt()` | Enables allocator and runtime-verifier MT synchronization. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
+| `mem_is_mt() -> bool` | Reports whether multithreaded mode is active (always `false` under `--single-threaded`). |
+| `checked_mul_i64(a: i64, b: i64) -> i64` / `checked_add_i64(a: i64, b: i64) -> i64` | Non-negative overflow-checked size math (traps with allocation-size overflow in checked modes, or returns `-1` under `--memory=off`). |
 
 ### Bump Allocator (`struct Arena`)
 
@@ -137,8 +143,9 @@ Fields: `base: *u8`, `pos: i64`, `cap: i64`.
 
 ### Generational Pool (`struct Pool[T]`, `struct Handle[T]`)
 
+O(1) intrusive-freelist generational handle pool with parity generations (odd = live, even = dead) and fused metadata allocation.
 `Handle[T]` fields: `idx: u32`, `gen: u32` (`gen == 0` indicates an invalid/full handle).
-`Pool[T]` fields: `data: *T`, `gens: *u32`, `alive: *u8`, `cap: i64`, `count: i64`.
+`Pool[T]` fields: `data: *T`, `gens: *u32`, `alive: *u8`, `cap: i64`, `count: i64`, `next_free: i64`, `bump: i64`, `free_head: i32`, `free_next: *i32`.
 
 | Signature | Behavior |
 |---|---|
@@ -248,7 +255,7 @@ Atomics, OS threads, locks, channels, thread pool, and `parallel_for` across Lin
 
 ### Synchronization Primitives
 
-`SpinLock`, `Mutex`, `RWLock`, `CondVar`, and `Once` are ready to use when zero-initialized (including local `var m: Mutex` or zeroed globals). `Semaphore` and `Barrier` require `sem_init` / `barrier_init`.
+`SpinLock`, `Mutex` (8-byte adaptive-spin futex / Windows `SRWLOCK`), `RWLock` (8-byte writer-preferring futex / Windows `SRWLOCK`), `CondVar`, and `Once` are ready to use when zero-initialized (including local `var m: Mutex` or zeroed globals). `Semaphore` and `Barrier` require `sem_init` / `barrier_init`.
 
 | Type | Functions |
 |---|---|
@@ -262,7 +269,7 @@ Atomics, OS threads, locks, channels, thread pool, and `parallel_for` across Lin
 
 ### Bounded Generic `Channel[T]`
 
-Fixed-capacity MPMC channel with no per-message allocations.
+Fixed-capacity Vyukov MPMC ring-buffer channel with no per-message allocations.
 
 | Signature | Behavior |
 |---|---|

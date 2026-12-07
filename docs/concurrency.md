@@ -111,18 +111,22 @@ AArch64 LL/SC loops under `--cpu=baseline` execute entirely in registers with no
 - macOS (`aarch64`, `x86_64`, macOS 14.4+): `libSystem.B.dylib` pthreads, `pthread_threadid_np`, `sysconf(_SC_NPROCESSORS_ONLN)`, `sched_yield`, and public `os_sync_wait_on_address` / `os_sync_wake_by_address_any` / `os_sync_wake_by_address_all`.
 - Windows (`x86_64`): `kernel32.dll` `CreateThread`, `WaitForSingleObject`, `CloseHandle`, `SwitchToThread`, `GetCurrentThreadId`, `GetSystemInfo`, `SRWLOCK`, and `CONDITION_VARIABLE`.
 
+- `Mutex` and `RWLock` are compact 8-byte zero-initialized futex/SRWLOCK structs (adaptive spin + waiter tracking on POSIX/macOS, native `SRWLOCK` on Windows), and `Channel[T]` uses a cache-line-padded Vyukov bounded MPMC ring buffer.
+
 See [docs/stdlib.md](stdlib.md#stdsync) for the full `std.sync` API reference.
 
-## 5. Thread-Safe Allocator, Verifier, and External Threads
+## 5. Thread-Safe Allocator, Verifier, Concurrency Auditing, and External Threads
 
-- Default builds: `std/mem.fsc` uses 64 128-byte-aligned thread-stack-sharded `HeapShard` arenas (22 size classes each), and `compiler/mem_rt/` uses 64 128-byte-aligned slab-sharded tables in `--memory=fast` (plus locked growable tables in `strict` and `provenance`).
+- Default builds (`std/mem.fsc` + `compiler/mem_rt/`):
+  - **Heap allocator:** Uses a PageMap slab allocator (`33` headerless size classes up to 48 KB in checked modes, or `22` inline-header classes up to 32 KB in `--memory=off`, with direct `os_mmap` above) paired with per-thread OS-TLS `ThreadHeap` caches and owner-only slab reclamation in multithreaded mode (eliminating stack-hashing contention across cores), falling back to 64 128-byte-aligned `HeapShard`s for pre-MT or unattached threads.
+  - **Runtime verifier:** Demand runtime synthesis omits unused verifier tables completely. When active, `--memory=fast` uses the wait-free 3-level radix PageMap (`16.5 KiB` BSS root) + BiBOP slab metadata (with 64-shard lazily attached hash tables as fallback), while `--memory=verified`, `strict`, `provenance`, and `full` combine PageMap/BiBOP with a write-once 2-level record directory (`4,096` initial records in `.bss`, growing dynamically via direct OS allocation up to `2^31` records without re-entering `heap_alloc`), lock-free seqlock reads, and Knuth-R backward-shift deletion.
+  - **Static & dynamic race verification:** The static auditor (`compiler/audit/`) runs CFG-lockset concurrency and concurrent-UAF auditing by default on multithreaded code. `--memory=tsan` and `--memory=full` (or `--sanitize=tsan`) add proof-elided FastTrack vector-clock data-race detection across up to 64 active OS thread slots—verifying observed interleavings dynamically rather than statically proving race freedom across all schedules.
 - Startup mode and publication:
   - In normal executables, locking stays inactive until multithreaded mode is published, avoiding lock overhead in single-threaded code. `thread_spawn` and `thread_spawn_raw` call `mem_enable_mt()` (`seq_cst` store + `@rt_enable_mt()`) before starting the OS thread.
   - In `--shared` libraries (`.so` / `.dylib`) built without `--single-threaded`, both `g_mem_mt_enabled` and `__ficsh_rt_mt_on` start initialized to `1` in `.data`, so host threads calling exported functions are immediately thread-safe without needing an init constructor.
   - External threads in executables (for example, C FFI callbacks running on an audio or driver thread): call `mem_enable_mt()` once during single-threaded startup before any foreign thread can enter FicshScript code.
 - Single-threaded builds (`--single-threaded`): sets `when threading == "single"` and omits locking instructions from both `std/mem.fsc` and `<ficsh_rt>`.
-- Growable verifier tables: `<ficsh_rt>` starts in `.bss` (8,192 slots, zero startup `mmap`) and grows/compacts dynamically via direct OS memory allocation under internal locks whenever load exceeds 70%, avoiding re-entrancy with `heap_alloc`.
 
 ## 6. Planned Thread-Local Storage (`@thread_local`)
 
-Native `@thread_local var x: T` is planned for a future release (`PT_TLS` on ELF64, `.tls` / `IMAGE_TLS_DIRECTORY64` on PE32+, and Mach-O TLV sections on macOS). Until then, pass a typed per-thread `*Ctx` pointer to `thread_spawn[T]` or `parallel_for`.
+Language-level `@thread_local var x: T` syntax is planned for a future release (`PT_TLS` on ELF64, `.tls` / `IMAGE_TLS_DIRECTORY64` on PE32+, and Mach-O TLV sections on macOS). While `std.mem` and `std.sync` internally use OS TLS keys (`pthread_key_*` / `TlsAlloc`) to attach per-thread `ThreadHeap`s, user code should pass a typed per-thread `*Ctx` pointer to `thread_spawn[T]` or `parallel_for`.

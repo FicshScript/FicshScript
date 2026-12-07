@@ -118,7 +118,7 @@ Attach directly above a top-level declaration:
 
 ### Inline Parameter & Return Contracts
 Contracts sit directly on the parameter or return type in `fn` and `extern fn` signatures (and `extern fn` parameters must be named):
-- **Parameter contracts** (before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
+- **Parameter contracts** (before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@writes_all(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
 - **Return contracts** (after `->`, before return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`.
 
 ```ficsh
@@ -140,7 +140,8 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 | `feature` | `"sse4_1"`, `"popcnt"`, `"avx2"`, `"fma"`, `"bmi1"`, `"lzcnt"`, `"neon"`, `"lse"` |
 | `threading` | `"multi"` (default), `"single"` (`--single-threaded`) |
 | `output` | `"exe"` (default), `"shared"` (`--shared`) |
-| `memory` | `"off"`, `"fast"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"` |
+| `memory` | `"off"`, `"fast"`, `"verified"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"` |
+| `sanitize` | `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` |
 
 ## 4. Intrinsics, SIMD, Raw `asm`, and Atomics
 
@@ -149,7 +150,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 - Math: `@sqrt(x) -> f32 | f64`, `@fma(a, b, c) -> f32 | f64` (requires AArch64 or x86-64 `--cpu=x86-64-v3`/`native` FMA).
 - System: `@syscall(num [, a1..a6]) -> i64` (max 7 args; Linux/Android kernel ABI).
 - Hardware ops:
-  - Portable: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@trap()`, `@rdtsc() -> u64`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`.
+  - Portable: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@trap()`, `@rdtsc() -> u64`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`.
   - Feature-gated on x86-64 (baseline on AArch64): `@popcnt(x: u64) -> u64` (`x86-64-v2+`), `@lzcnt(x: u64) -> u64` (`x86-64-v3+`), `@tzcnt(x: u64) -> u64` (`x86-64-v3+`).
   - x86-64 only: `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out_u32_4) -> i64`, `@xgetbv(xcr) -> u64`.
 - Runtime verifier MT hook: `@rt_enable_mt()` (prefer `mem_enable_mt()` from `std.mem`, which enables both allocator and verifier).
@@ -192,6 +193,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
   - `os_open(path: *const u8, flags: i64, mode: i64) -> i64`
   - `os_close(fd: i64) -> i64`
   - `os_mmap(len: i64) -> *u8`, `os_munmap(ptr: *u8, len: i64) -> i64`
+  - Low-level untracked VM helpers (allocator/runtime internals): `os_mprotect_none(ptr, len) -> i64`, `os_mprotect_rw(ptr, len) -> i64`, `os_mmap_aligned(size, align, out_raw: **u8) -> *u8`, `os_munmap_aligned(base, size, raw_base) -> i64`, `os_mremap(old_ptr, old_len, new_len) -> *u8` (Linux/Android only)
   - `os_exit(code: i64)`, `os_clock_ns() -> i64`, `os_sleep_ms(ms: i64)`, `os_rdtsc() -> u64`, `os_page_size() -> i64`
 
 ### `std.io`
@@ -208,9 +210,9 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - `fmt_parse_i64(s: *const u8, out: *i64) -> bool`
 
 ### `std.mem`
-- Heap: `heap_alloc(size: i64) -> @alloc("heap", size) *u8`, `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8`, `heap_free(@free("heap") ptr: *u8)`, `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8`, `mem_enable_mt()`, `mem_is_mt() -> bool`
+- Heap: `heap_alloc(size: i64) -> @alloc("heap", size) *u8`, `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8`, `heap_free(@free("heap") ptr: *u8)`, `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8`, `mem_enable_mt()`, `mem_is_mt() -> bool`, `checked_mul_i64(a: i64, b: i64) -> i64`, `checked_add_i64(a: i64, b: i64) -> i64`
 - Arena: `struct Arena { base: *u8, pos: i64, cap: i64 }`; `arena_init(@region_init a: *Arena, cap: i64)`, `arena_destroy(@region_destroy a: *Arena)`, `arena_reset(@region_reset a: *Arena)`, `arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8`
-- Generational Pool: `struct Handle[T] { idx: u32, gen: u32 }`, `struct Pool[T] { data: *T, gens: *u32, alive: *u8, cap: i64, count: i64 }`; `pool_init[T](p, cap)`, `pool_destroy[T](p)`, `pool_insert[T](p, val) -> Handle[T]`, `pool_get[T](p, h) -> *T`, `pool_remove[T](p, h) -> bool`
+- Generational Pool: `struct Handle[T] { idx: u32, gen: u32 }`, `struct Pool[T] { data: *T, gens: *u32, alive: *u8, cap: i64, count: i64, next_free: i64, bump: i64, free_head: i32, free_next: *i32 }`; `pool_init[T](p, cap)`, `pool_destroy[T](p)`, `pool_insert[T](p, val) -> Handle[T]`, `pool_get[T](p, h) -> *T`, `pool_remove[T](p, h) -> bool`
 - Bytes/Strings: `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` (non-overlapping ranges only), `mem_move_bytes(dst: *u8, src: *const u8, len: i64)` (overlap-safe), `mem_set_bytes(dst: *u8, val: u8, len: i64)`, `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64`, `str_len(s: *const u8) -> i64`, `str_equal(a: *const u8, b: *const u8) -> bool`, `hash_fnv1a(p: *const u8, len: i64) -> u64`
 
 ### `std.collections`
@@ -248,7 +250,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 
 ## 6. Working Cleanly with Memory Verification
 
-Both the static auditor and `--memory=fast` are ON by default:
+FicshScript is a **memory-verified** language (not fully memory-safe): raw pointers, manual allocation, C FFI, and raw `asm` remain unrestricted, while both the static auditor and `--memory=fast` are ON by default (step up to `--memory=verified`, `strict`, `provenance`, `tsan`, `full`, or `--sanitize=*` for stronger runtime checks):
 
 1. **Pair every allocation with `defer` right after the null check:**
    ```ficsh
@@ -273,11 +275,13 @@ ficshc -O0 app.fsc -o app && ./app
 # Standard build (-O2 --cpu=baseline --memory=fast)
 ficshc app.fsc -o app && ./app
 
-# Hunt heap UAF, buffer overflows, provenance escapes, or data races
+# Hunt heap/stack overflows, UAF, provenance escapes, or data races
+ficshc -O2 --memory=verified app.fsc -o app && ./app
 ficshc -O2 --memory=strict app.fsc -o app && ./app
 ficshc -O2 --memory=provenance app.fsc -o app && ./app
 ficshc -O2 --memory=tsan app.fsc -o app && ./app
 ficshc -O2 --memory=full app.fsc -o app && ./app
+ficshc -O2 --memory=verified --sanitize=cfi,tsan app.fsc -o app && ./app
 
 # Strict CI mode (promote branch-ambiguous memory warnings to errors)
 ficshc -O2 --mem-warnings-as-errors app.fsc -o app
@@ -292,8 +296,9 @@ ficshc --target=aarch64-android --shared --soname libjni.so -O2 lib.fsc -o libjn
 ficshc --check app.fsc
 ficshc --check --diagnostics=json app.fsc
 
-# Inspect optimizer decisions or IR when tuning
+# Inspect optimizer decisions, surviving memory checks, or IR when tuning
 ficshc -O2 --opt-report --time-passes app.fsc -o app
+ficshc -O2 --memory=verified --mem-report=missed app.fsc -o app
 ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 

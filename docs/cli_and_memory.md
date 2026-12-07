@@ -1,6 +1,6 @@
 # Compiler CLI, Memory Verification, and Optimization
 
-This guide covers common `ficshc` build invocations, annotating custom allocators for the static memory auditor, debugging with `--memory=strict` and `--memory=provenance`, choosing optimization and CPU flags, and inspecting generated IR and machine code.
+This guide covers common `ficshc` build invocations, the static memory auditor and inline contracts, runtime verification modes (`--memory=*`) and composable sanitizers (`--sanitize=*`), exact verification guarantees vs. non-guarantees, optimization and CPU flags, and compiler introspection tools (`--opt-report`, `--mem-report`, IR/asm dumps).
 
 ## 1. Common Build Recipes
 
@@ -8,11 +8,13 @@ This guide covers common `ficshc` build invocations, annotating custom allocator
 |---|---|
 | Default build (`-O2 --cpu=baseline --memory=fast`) | `./build/ficshc app.fsc -o app` |
 | Unoptimized debug build | `./build/ficshc -O0 app.fsc -o app` |
-| Catch heap UAF and buffer overflows | `./build/ficshc -O2 --memory=strict app.fsc -o app` |
+| Spatial bounds & live-slot checks without debug sanitizers | `./build/ficshc -O2 --memory=verified app.fsc -o app` |
+| Catch heap/stack overflows, UAF (quarantine), uninit reads, CFI | `./build/ficshc -O2 --memory=strict app.fsc -o app` |
 | Catch pointer-arithmetic object escapes | `./build/ficshc -O2 --memory=provenance app.fsc -o app` |
 | Catch multithreaded data races (TSan) | `./build/ficshc -O2 --memory=tsan app.fsc -o app` |
-| Full spatial, provenance, uninit, and race checks | `./build/ficshc -O2 --memory=full app.fsc -o app` |
-| Host-native performance with default safety | `./build/ficshc -O3 --cpu=native --memory=fast app.fsc -o app` |
+| All runtime checks (bounds, quarantine, uninit, provenance, CFI, TSan) | `./build/ficshc -O2 --memory=full app.fsc -o app` |
+| Mix a preset with orthogonal sanitizers | `./build/ficshc -O2 --memory=verified --sanitize=cfi,tsan app.fsc -o app` |
+| Host-native performance with default verification (`--memory=fast`) | `./build/ficshc -O3 --cpu=native --memory=fast app.fsc -o app` |
 | Bare-metal build with runtime checks disabled | `./build/ficshc -O3 --cpu=native --memory=off app.fsc -o app` |
 | Single-threaded binary (no allocator/verifier locks) | `./build/ficshc -O2 --single-threaded app.fsc -o app` |
 | Smallest stripped binary | `./build/ficshc -Oz app.fsc -o app` |
@@ -22,24 +24,28 @@ This guide covers common `ficshc` build invocations, annotating custom allocator
 | Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fsc -o libapp.so` |
 | Cross-compile macOS `.dylib` shared library | `./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libapp.dylib -O2 lib.fsc -o libapp.dylib` |
 | Inspect optimizer counts and pass timings | `./build/ficshc -O2 --opt-report --time-passes app.fsc -o app` |
+| Inspect static proof elisions and surviving runtime checks | `./build/ficshc -O2 --memory=verified --mem-report=missed app.fsc -o app` |
 | Check syntax, types, and memory audit (no codegen) | `./build/ficshc --check app.fsc` |
 | Machine-readable JSON diagnostics (for editors/CI) | `./build/ficshc --check --diagnostics=json app.fsc` |
 
 ## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
-Every compile runs an intra-procedural CFG allocation-flow pass (`compiler/audit/`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes across branches, local pointer aliases, and `if p == null` guards.
+Every compile runs a CFG and interprocedural memory-auditing pass (`compiler/audit/`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes, local pointer aliases, `if p == null` path refinements, inferred interprocedural summaries (returned allocation sizes, path-sensitive and return-conditional free/realloc wrappers), linear resource handles (`fd`/`socket`), lock typestate (`Mutex`/`SpinLock`/`RWLock`), concurrency/CFG-lockset race hazards, and sparse Pentagon integer/index range proofs. In addition to reporting compile-time diagnostics, it stamps proof-carrying IR certificates (`PRF_*`) so downstream passes can elide provably redundant runtime checks.
 
 ### Errors vs Warnings
 
 Compile errors (definite bugs on all paths):
-- Unconditional leak: allocated pointer is neither freed, consumed, stored to memory, nor returned.
-- Definite double-free: freeing an already-freed pointer.
-- Definite use-after-free: dereferencing or indexing a freed pointer.
-- Stack address escape: returning `&local` from a function.
+- Unconditional leak: allocated pointer or linear resource (`fd`/`socket`) is neither freed/released, consumed, stored to memory, nor returned.
+- Definite double-free, interior-pointer free, allocator domain mismatch, or freeing a stack/global address.
+- Definite use-after-free: dereferencing, indexing, or passing a freed pointer (or using a released resource).
+- Stack address escape: returning `&local` (or an aggregate containing `&local`) or storing `&local` into a global.
+- Definite null dereference, compile-time constant out-of-bounds array/slice index, negative/overflowing constant allocation size, and definite lock protocol errors (e.g., forgetting to unlock or unlocking an unheld lock).
 
-Warnings (branch-ambiguous paths, such as freeing only inside one arm of an `if`):
+Warnings (branch-ambiguous or uncertain paths, such as freeing only inside one arm of an `if`):
 - Printed to stderr without failing compilation.
 - Promote warnings to errors in CI with `--mem-warnings-as-errors`.
+- Reject statically unprovable memory/race hazards with `--mem-strict-static`.
+- Suppress per-function diagnostics with `@allow(mem_...)` or per-build with `-Wno-mem-<cat>` / `--no-mem-warnings`.
 - Bypass the static auditor with `--no-mem-audit`.
 
 ### Annotating Custom Allocators and Wrappers
@@ -112,41 +118,72 @@ The lock kind is `"mutex"`, `"spinlock"`, `"rwlock_rd"`, or `"rwlock_wr"` (plus 
 let gl_clear = glXGetProcAddress("glClear") as extern fn(u32)
 ```
 
-## 3. Runtime Memory Verification (`--memory=*`)
+## 3. Runtime Memory Verification (`--memory=*` and `--sanitize=*`)
 
-Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`, `-Oz`). When a trap fires, the runtime writes a diagnostic to stderr and exits with code `134`. Under `--memory=fast`, leaked heap allocations reported at process exit also change a `0` exit code to `134`.
+Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`, `-Oz`) and embed only reachable runtime helpers via demand synthesis (`compiler/mem_rt/`). When a trap fires, the runtime writes a diagnostic to stderr and exits with code `134`. Under checked modes (`--memory != off`), leaked heap allocations or unreleased tracked resources/locks reported at process exit also change a `0` exit code to `134`.
 
-| Mode | Checks Performed | Typical Overhead | When to Use |
+### Verification Presets (`--memory=*`)
+
+| Mode | Checks Performed | Typical Overhead (`26.2.1.0`, 24-workload suite vs `off`) | When to Use |
 |---|---|---|---|
-| `--memory=fast` (default) | Slice and fixed-array bounds traps, null-pointer dereference traps, 64-shard O(1) double/invalid-free traps, and exit leak summary. Redundant checks are statically elided or loop-hoisted (with 0-trip guards). | ~0-2% on compute; ~6% geomean across 24 workloads | Default for development and releases |
-| `--memory=strict` | Everything in `fast`, plus heap/stack spatial bounds, uninitialized heap read detection, `0xDD` poisoning, FIFO and `PROT_NONE` quarantine UAF traps, indirect-call CFI, and allocation size overflow checks. Uses proof-carrying IR elision, loop range-check hoisting, BiBOP/seqlock metadata, and an L1 pointer cache. | ~0-2% on hoisted compute (`bench_simd`, `bench_matmul`, `bench_hash`); ~10% on `bench_mem_modes` | Daily development with full spatial/temporal/uninit checks, test suites, fuzzing |
-| `--memory=provenance` | Everything in `strict`, plus `ProvCheck` spatial and temporal provenance checks on pointer arithmetic, catching cross-object escapes like `a + (b - a)`. | ~0-2% on SIMD/hash; ~9% on `bench_mem_modes` | Auditing raw pointer arithmetic and FFI boundaries |
-| `--memory=tsan` | Everything in `fast`, plus dynamic vector-clock data-race detection across OS threads and lock protocol verification. | Workload-dependent (high on shared-memory loops) | Hunting concurrent data races |
-| `--memory=full` | Combines `provenance` and `tsan` (full spatial, temporal, provenance, uninit, and race checks). | Highest (diagnostic tier) | Deep CI verification and bug hunting |
-| `--memory=off` | No runtime checks, hooks, or verifier tables emitted. | 0% | Explicit opt-out after verification |
+| `--memory=fast` (default) | Slice and fixed-array bounds traps, null-pointer dereference traps, allocation-size overflow traps, PageMap/BiBOP + 64-shard fallback O(1) double/invalid/interior/domain-mismatch free traps, resource/lock protocol checks, deterministic zeroing of unproven `heap_alloc`, and exit leak summary. Redundant checks are statically proof-elided or loop-hoisted (with 0-trip guards). | ~0–1% median (`0.994x` geomean, `0.90x` Clang `-O3`) | Default for development and releases |
+| `--memory=verified` | Everything in `fast`, plus runtime spatial bounds and live-state checks (`MemCheck` / `SpatialCheck` / `FetchBounds`) on tracked heap and stack accesses via the wait-free 3-level PageMap, BiBOP slab metadata, 2-level record directory (up to `2^31` records), and MRU cache—without quarantine, uninit-read, CFI, provenance, or TSan overhead. | ~9% median (`1.094x` geomean, `0.99x` Clang `-O3`) | Low-overhead runtime bounds and live-slot verification in production or CI |
+| `--memory=strict` | Everything in `verified`, plus `quarantine` (`0xDD` poison, 64-slot per-thread/shard FIFO small-slab quarantine, 16-entry `PROT_NONE` large/arena quarantine), `uninit` (per-byte uninitialized heap-read tracking), and `cfi` (closed-world indirect-call signature validation). | ~8% median (`1.120x` geomean, `1.02x` Clang `-O3`; `38.4 MB` peak RSS) | Daily development, test suites, fuzzing |
+| `--memory=provenance` | Everything in `strict`, plus `provenance` (`ProvCheck`, `ProvExpose`, `ProvFromInt`) spatial and temporal pointer-arithmetic provenance checks, catching cross-object escapes (`a + (b - a)`) and forged pointers into unexposed allocations. | ~11% median (`1.153x` geomean, `1.04x` Clang `-O3`) | Auditing raw pointer arithmetic and FFI boundaries |
+| `--memory=tsan` | Everything in `fast`, plus `quarantine` and `tsan` (proof-elided FastTrack vector-clock data-race detection across up to 64 active OS thread slots). | Workload-dependent (`1.01x–1.18x` vs `fast` on 24-suite MT workloads; higher when accesses cannot be proven thread-local) | Hunting concurrent data races |
+| `--memory=full` | Combines `provenance` and `tsan` (all sanitizers enabled: `quarantine,uninit,provenance,cfi,tsan`). | Highest (diagnostic tier) | Deep CI verification and bug hunting |
+| `--memory=off` | No runtime checks, hooks, or verifier tables emitted. (Static audit still runs unless `--no-mem-audit`.) | `0%` (`1.00x` baseline) | Explicit opt-out after verification |
 
-Additional static-auditor flags:
+### Composable Sanitizers (`--sanitize=<list>`)
+
+Sanitizers can be layered orthogonally onto any `--memory=*` preset via `--sanitize=quarantine,uninit,provenance,cfi,tsan` (or `all` / `none`):
+
+- `quarantine`: delays freed-slot reuse (64-slot small-slab FIFO + 16-entry `PROT_NONE` large/arena quarantine) and poisons freed memory with `0xDD`.
+- `uninit`: tracks per-byte initialization on non-zeroed heap allocations and traps uninitialized reads.
+- `provenance`: enforces base-object provenance across pointer arithmetic and pointer-integer round-trips.
+- `cfi`: validates indirect `fn(...)` call targets against closed-world function signatures (executables only; `extern fn(...)` is exempt).
+- `tsan`: enables FastTrack vector-clock data-race detection across OS threads.
+
+Setting `--sanitize=none` clears the preset's default sanitizer bits; adding a sanitizer automatically raises the underlying runtime metadata tier as needed (for example, `--memory=verified --sanitize=cfi` enables closed-world CFI without quarantine or uninit tracking).
+
+### What Verification Covers vs. What It Does Not Guarantee
+
+FicshScript is a **memory-verified** language, not a **fully memory-safe** language. Keeping unrestricted raw pointers, manual allocation, C FFI, and raw `asm` means every verification tier has concrete, documented boundaries:
+
+- **Static auditor bounds:** The compile-time auditor is a bug-finder and proof generator, not a sound whole-program safety proof. It tracks finite per-function caps (256-bit `AidSet`, 64 tracked heap fields, 32 resources, 16 locks, 48 integer slots); beyond a cap, unmodeled items fall back conservatively (no unsound proof elision, though a static bug diagnostic on an overflowed item may not fire—use runtime tiers as a backstop).
+- **`--memory=fast` (default) boundaries:** Does **not** detect heap UAF, raw-pointer heap/stack buffer overflows (outside checked slice/array indexing), uninitialized reads on custom unzeroed allocators, provenance escapes, or data races.
+- **`--memory=verified` boundaries:** Catches spatial OOB on tracked heap/stack objects and UAF while a freed slot remains unallocated, but because quarantine is off, a dangling pointer dereferenced *after* the slab slot is reused for a new allocation will **not** trap. It also does not track uninitialized reads, CFI, provenance, or data races.
+- **`--memory=strict` / `provenance` boundaries:** Quarantine is **bounded** (64 small slots per thread/shard; 16 large/arena entries), so UAF after a slot ages out of quarantine and is reused will not be caught (unlike capability-based or borrow-checked temporal safety). CFI applies to `fn(...)` pointers in non-`--shared` executables and does not validate `extern fn(...)` pointers or cross-DSO callbacks.
+- **`--memory=tsan` / `full` boundaries:** Dynamic vector-clock race detection catches conflicting unsynchronized accesses that occur on the executed schedule (up to 64 concurrent thread slots); it does not statically prove race freedom across unexecuted interleavings.
+- **Outside verification scope across all tiers:** Unannotated `extern` C libraries (beyond boundary contract checks and redzones), raw `asm { db/dw }`, raw `@syscall(...)` side effects, `union` type-punning, non-allocation signed/unsigned integer wraparound, and explicit opt-outs (`--memory=off`, `@no_bounds_check`, `@allow(...)`, `--no-mem-audit`).
+
+### Additional Static-Auditor Flags
+
 - `--mem-warnings-as-errors`: promote static memory warnings to compile errors.
 - `--mem-strict-static`: promote statically unprovable memory/race hazards to compile errors.
-- `--no-proof-elision`: keep runtime checks even where the static auditor proved safety (defense-in-depth testing).
+- `--no-proof-elision`: keep runtime checks even where the static auditor proved checks redundant (defense-in-depth testing).
 - `--no-mem-warnings`: suppress non-fatal static memory warnings.
-- `-Wno-mem-<cat>`: suppress a specific warning category (`leak`, `uaf`, `double-free`, `escape`, `null`, `oob`, `concurrent`, `race`, `uninit`, `alloc-overflow`, `interior-free`, `ptr-int-cast`, `indirect-call`, `alloc-mismatch`, `ffi`, `resource`, `lock`, or `all`).
+- `-Wno-mem-<cat>`: suppress a specific warning category (`leak`, `uaf`, `double-free`, `escape`, `null`, `oob`, `unchecked-alloc`, `concurrent`, `race`, `uninit`, `alloc-overflow`, `interior-free`, `ptr-int-cast`, `indirect-call`, `alloc-mismatch`, `ffi`, `resource`, `lock`, or `all`).
 - `-Wmem-unchecked-alloc`: warn when dereferencing an `@alloc`/`@realloc` pointer without a null check.
 - `--no-mem-audit`: bypass the compile-time static auditor.
 
 Debugging workflow when a pointer-heavy program misbehaves:
 
 ```bash
-# Catch heap UAF and heap buffer overflows
+# Catch heap/stack overflows, quarantined UAF, uninit reads, and CFI failures
 ./build/ficshc -O2 --memory=strict my_app.fsc -o my_app_strict
 ./my_app_strict
 
-# Catch cross-object pointer-arithmetic escapes
+# Catch cross-object pointer-arithmetic escapes and forged pointers
 ./build/ficshc -O2 --memory=provenance my_app.fsc -o my_app_prov
 ./my_app_prov
+
+# Catch dynamic data races across OS threads
+./build/ficshc -O2 --memory=tsan my_app.fsc -o my_app_tsan
+./my_app_tsan
 ```
 
-Trap messages name the specific failure (`slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `heap buffer overflow`, `stack buffer overflow`, or `provenance out-of-bounds pointer escape`) and the source line of the faulting statement. `stack buffer overflow` comes from strict mode's registry of local arrays whose address reaches a call or pointer arithmetic: each such array is registered on function entry and removed by address on return.
+Trap messages name the specific failure and the source line of the faulting statement: `slice index out of bounds`, `null pointer dereference`, `double-free detected`, `invalid free`, `strict use-after-free detected`, `strict heap buffer overflow detected`, `strict stack buffer overflow detected`, `provenance out-of-bounds pointer escape detected`, `provenance forgery into unexposed allocation detected`, `allocation size integer overflow detected`, `interior pointer free detected`, `allocator domain mismatch detected`, `uninitialized memory read detected`, `external library buffer overflow detected`, `concurrent data race or use-after-free detected`, `invalid indirect function call target (CFI) detected`, and `resource or lock protocol misuse detected`. `strict stack buffer overflow detected` comes from tracking local arrays whose address reaches a call or pointer arithmetic: each such array is registered on function entry and removed on return.
 
 ## 4. Optimization Levels, CPU Profiles, and Flags
 
@@ -154,9 +191,9 @@ Trap messages name the specific failure (`slice index out of bounds`, `null poin
 
 - `-O0`: No IR optimization passes, no register allocation. Fastest compiles and direct stack-slot layout for `gdb`.
 - `-O1`: `mem2reg`, constant folding, copy propagation, DCE, CSE, local check elimination, linear-scan register allocation.
-- `-O2` (default): Adds cost-aware inlining, SIB folding, branchless if-conversion (`Select`), loop inversion, guarded LICM and invariant check hoisting, exact 64-bit constant division lowering, auto-vectorization (SSE2, AVX2, or NEON with runtime alias guards), bounded 2x loop unrolling, loop-weighted RA with coalescing, loop alignment, and cold out-of-line trap stubs.
+- `-O2` (default): Adds SROA, Phase 1.5 and Phase 2 cost-aware inlining, dominator-tree GVN, load forwarding, self tail-recursion elimination, IPCP, SIB folding, branchless if-conversion (`Select`), 1-LEA dense `match` jump tables, loop inversion, guarded LICM and invariant/spatial check hoisting, speculative range versioning, exact 64-bit constant division lowering, loop auto-vectorization and 4-lane SLP vectorization (SSE2, AVX2, or NEON with runtime alias guards), bounded unrolling & unroll-and-jam, call-graph DCE with demand runtime synthesis, loop-weighted RA with coalescing, loop alignment, and cold out-of-line trap stubs.
 - `-O3`: Wider inlining budget and bounded 4x loop unrolling.
-- `-Os`: Keeps `-O1` plus LICM, small-callee inlining, and SIB folding; skips unrolling, auto-vectorization, and loop padding.
+- `-Os`: Keeps `-O1` plus SROA, DomTree GVN, small-callee inlining, branchless if-conversion, 1-LEA jump tables, and SIB folding; skips code-expanding loop inversion, div lowering, unrolling, auto-vectorization, and loop padding.
 - `-Oz`: Minimal size-preserving passes (`@inline(always)` only), 1-byte function packing, and stripped symbol tables (Android retains section headers for Bionic).
 
 ### CPU Profiles (`--cpu=*`)
@@ -175,13 +212,15 @@ Other codegen flags:
 
 ## 5. Compiler Introspection and Binary Inspection
 
-### Optimization Reports and Pass Timings
+### Optimization Reports, Proof Reports, and Pass Timings
 
 ```bash
 ./build/ficshc -O2 --opt-report --time-passes my_app.fsc -o my_app
+./build/ficshc -O2 --memory=verified --mem-report=missed my_app.fsc -o my_app
 ```
 
-`--opt-report` prints pre/post-optimization IR instruction counts, `mem2reg` promotions, inlined calls, LICM hoists, auto-vectorized and unrolled loops, eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, register assignments/spills, and `.text` size.
+- `--opt-report`: prints pre/post-optimization IR instruction counts, `mem2reg` promotions, constant folding/CSE, copy-prop/DCE kills, inlined calls, SIB folds, LICM hoists, constant div lowering, unrolled and auto-vectorized loops, `switch-tbl` / `cfg-thr` counts, emitted/eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, `OvfTrap` counts, static proof-elision counts (`null`/`bounds`/`memchk`/`alloc`/`uninit`/`race`), register assignments/spills, coalesced moves, and `.text` size.
+- `--mem-report[=summary|missed|all]`: prints static proof elision totals, per-function counts of surviving runtime checks (`null`, `bounds`, `mem`, `prov`, `range`, `spatial`, `cfi`, `race`), and—with `missed` or `all`—each surviving check's source line and missing proof reason. Combines with `--diagnostics=json` to emit machine-readable `proof_summary` and `proof_missed` JSON lines.
 
 ### IR and Machine-Code Dumps
 
