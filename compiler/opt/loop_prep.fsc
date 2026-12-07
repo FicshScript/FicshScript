@@ -717,6 +717,193 @@ fn opt_local_slot_unmodified_in_loop(fi: i64, slot: i64, load_off: i64, load_sz:
     return true
 }
 
+// Trace single-def pointer chain (Mov / ptr-ptr Cast / Add / Sub) up to depth 4 to its originating
+// non-param LeaLocal slot (or -1). Because every step has g_opt_def_cnt == 1, any returned slot is a MUST-base.
+fn opt_local_slot_base(fi: i64, v_in: i64) -> i64 {
+    let start  = g_funcs[fi].ir_start
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var v = v_in
+    var d: i64 = 0
+    while d < 4 && v >= 0 && g_opt_def_cnt[v] == 1 {
+        let di = g_opt_def_idx[v]
+        if di < 0 { return -1 }
+        let inst = &g_ir[start + di]
+        if inst.op == IROp.LeaLocal {
+            let sl = inst.imm
+            if sl >= 0 && sl < scnt && g_all_slots[sstart + sl].is_param == 0 {
+                return sl
+            }
+            return -1
+        }
+        if inst.op == IROp.Mov || (inst.op == IROp.Cast && type_is_ptr(inst.tid)) {
+            v = inst.a; d += 1; continue
+        }
+        if (inst.op == IROp.Add || inst.op == IROp.Sub) && inst.a >= 0 && type_is_ptr(inst.tid) {
+            v = inst.a; d += 1; continue
+        }
+        return -1
+    }
+    return -1
+}
+
+// Sound whole-function check: prove local slot `slot` NEVER escapes anywhere in `fi`, and that
+// `load_addr_v` is NOT in the over-approximated set of vregs derived from `LeaLocal(slot)`.
+fn opt_local_slot_no_escape_disjoint(fi: i64, slot: i64, load_addr_v: i64) -> bool {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    if slot < 0 || slot >= scnt || g_all_slots[sstart + slot].is_param != 0 { return false }
+    if load_addr_v < 0 || load_addr_v >= vc { return false }
+    if slot < 512 && g_licm_sl_state[slot] == 2u8 { return false }
+    if g_all_slots[sstart + slot].addr_taken == 0 {
+        if slot < 512 { g_licm_sl_state[slot] = 1u8 }
+        return true
+    }
+    if opt_local_slot_base(fi, load_addr_v) == slot { return false }
+    // Fast O(1) path when `slot` was already proven non-escaping in `fi`:
+    // any pointer originating from a param, Load/LoadIdx, Call, global/rodata/fn, or distinct local slot cannot alias `slot`.
+    if slot < 512 && g_licm_sl_state[slot] == 1u8 {
+        var rv = load_addr_v
+        var rd: i64 = 0
+        while rd < 4 && rv >= 0 && g_opt_def_cnt[rv] == 1 {
+            let rdi = g_opt_def_idx[rv]
+            if rdi < 0 { return true } // function parameter
+            let ri = &g_ir[start + rdi]
+            let rop = ri.op
+            if rop == IROp.Load || rop == IROp.LoadIdx || rop == IROp.LeaGlobal || rop == IROp.LeaRodata ||
+               rop == IROp.LeaFn || rop == IROp.Call || rop == IROp.CallExtern || rop == IROp.CallInd {
+                return true
+            }
+            if rop == IROp.LeaLocal { return ri.imm != slot }
+            if rop == IROp.Mov || (rop == IROp.Cast && type_is_ptr(ri.tid)) ||
+               (rop == IROp.Sub && ri.a >= 0 && type_is_ptr(ri.tid)) {
+                rv = ri.a; rd += 1; continue
+            }
+            if rop == IROp.Add && ri.a >= 0 && ri.b >= 0 && type_is_ptr(ri.tid) {
+                // Only step to ri.a when ri.b is provably non-pointer (or param), never Add(offset, &slot)
+                let b_nonptr = (g_opt_def_cnt[ri.b] == 0) ||
+                               (g_opt_def_cnt[ri.b] == 1 && (g_opt_def_idx[ri.b] < 0 || !type_is_ptr(g_ir[start + g_opt_def_idx[ri.b]].tid)))
+                if b_nonptr {
+                    rv = ri.a; rd += 1; continue
+                }
+            }
+            break
+        }
+        if rv >= 0 && g_opt_def_cnt[rv] == 0 { return true }
+    }
+    opt_ensure_vreg_cap(vc + 4)
+
+    opt_fill_i64(g_opt_vpmask as *i64, vc, 0)
+    var found_lea: bool = false
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.LeaLocal && inst.imm == slot {
+            if inst.dst < 0 {
+                if slot < 512 { g_licm_sl_state[slot] = 2u8 }
+                return false
+            }
+            g_opt_vpmask[inst.dst] = 1u64
+            found_lea = true
+        }
+        k += 1
+    }
+    if !found_lea {
+        if slot < 512 { g_licm_sl_state[slot] = 1u8 }
+        return true
+    }
+    var p: i64 = 0
+    var converged: bool = false
+    while p < 8 {
+        var der_changed: bool = false
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if inst.dst >= 0 && (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) {
+                var der: u64 = 0
+                if inst.a >= 0 && g_opt_vpmask[inst.a] != 0 { der = 1u64 }
+                if op == IROp.Add && inst.b >= 0 && g_opt_vpmask[inst.b] != 0 { der = 1u64 }
+                if der != 0 {
+                    if op == IROp.Cast && !type_is_ptr(inst.tid) {
+                        if slot < 512 { g_licm_sl_state[slot] = 2u8 }
+                        return false
+                    }
+                    if (g_opt_vpmask[inst.dst] & 1u64) == 0 {
+                        g_opt_vpmask[inst.dst] = g_opt_vpmask[inst.dst] | 1u64
+                        der_changed = true
+                    }
+                }
+            } else if op == IROp.Select && inst.dst >= 0 {
+                if (inst.b >= 0 && g_opt_vpmask[inst.b] != 0) || (inst.aux >= 0 && g_opt_vpmask[inst.aux] != 0) {
+                    if (g_opt_vpmask[inst.dst] & 2u64) == 0 {
+                        g_opt_vpmask[inst.dst] = g_opt_vpmask[inst.dst] | 2u64
+                        der_changed = true
+                    }
+                }
+            }
+            k += 1
+        }
+        if !der_changed { converged = true; break }
+        p += 1
+    }
+    if !converged {
+        if slot < 512 { g_licm_sl_state[slot] = 2u8 }
+        return false
+    }
+    if g_opt_vpmask[load_addr_v] != 0 { return false }
+
+    k = 0
+    while k < cnt {
+        let ui = &g_ir[start + k]
+        let uop = ui.op
+        if uop == IROp.Nop { k += 1; continue }
+        var ma: u64 = 0
+        var mb: u64 = 0
+        var ms: u64 = 0
+        var mx: u64 = 0
+        if ui.a >= 0 { ma = g_opt_vpmask[ui.a] }
+        if ui.b >= 0 { mb = g_opt_vpmask[ui.b] }
+        if ui.sret >= 0 { ms = g_opt_vpmask[ui.sret] }
+        if inst_uses_aux_vreg(ui) && ui.aux >= 0 { mx = g_opt_vpmask[ui.aux] }
+        if (ma | mb | ms | mx) == 0 { k += 1; continue }
+        if ms != 0 { if slot < 512 { g_licm_sl_state[slot] = 2u8 }; return false }
+        if ((ma | mb | mx) & 2u64) != 0 {
+            if uop != IROp.ULt && uop != IROp.UGt && uop != IROp.Select && uop != IROp.StackObjPop {
+                if slot < 512 { g_licm_sl_state[slot] = 2u8 }
+                return false
+            }
+            k += 1; continue
+        }
+        if uop == IROp.Mov || uop == IROp.Cast || uop == IROp.Add {
+            // Propagated above
+        } else if uop == IROp.Sub {
+            if mb != 0 { if slot < 512 { g_licm_sl_state[slot] = 2u8 }; return false }
+        } else if uop == IROp.Select {
+            if ma != 0 { if slot < 512 { g_licm_sl_state[slot] = 2u8 }; return false }
+        } else if uop == IROp.Load || uop == IROp.NullTrap || uop == IROp.BoundsTrap || uop == IROp.MemCheck ||
+                  uop == IROp.StackObjPush || uop == IROp.StackObjPop || uop == IROp.ProvCheck ||
+                  uop == IROp.Eq || uop == IROp.Ne || uop == IROp.ULt || uop == IROp.UGt || uop == IROp.ULe || uop == IROp.UGe {
+            // Pure read / metadata / comparison
+        } else if uop == IROp.LoadIdx || uop == IROp.MemCheckRange {
+            if mb != 0 { if slot < 512 { g_licm_sl_state[slot] = 2u8 }; return false }
+        } else if uop == IROp.Store || uop == IROp.StoreIdx || uop == IROp.Memzero {
+            if mb != 0 { if slot < 512 { g_licm_sl_state[slot] = 2u8 }; return false }
+        } else if uop == IROp.Memcpy {
+            // Byte copy into/out of local slot without escaping pointer value
+        } else {
+            if slot < 512 { g_licm_sl_state[slot] = 2u8 }
+            return false
+        }
+        k += 1
+    }
+    if slot < 512 { g_licm_sl_state[slot] = 1u8 }
+    return true
+}
+
 fn opt_nonneg_const_init(inst: *IRInst) -> i64 {
     if inst.op == IROp.ConstI && inst.imm >= 0 { return inst.imm }
     if inst.op == IROp.Mov && inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 &&

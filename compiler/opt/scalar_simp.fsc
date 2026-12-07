@@ -17,29 +17,66 @@ fn trunc_const_for_tid(val: i64, tid: i64) -> i64 {
     return val
 }
 
+var g_opt_cf_folded_br: i64 = 0
+
 fn opt_const_fold_fn(fi: i64) -> i64 {
     count_defs_and_uses(fi)
+    g_opt_cf_folded_br = 0
     var changed: i64 = 0
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
+    g_dce_gen += 1
+    var cur_gen = g_dce_gen
+    var bb_has_bdg: bool = false
 
     var i: i64 = 0
     while i < cnt {
+        if i > 0 {
+            let prev = &g_ir[start + i - 1]
+            let pop = prev.op
+            if pop == IROp.Label || pop == IROp.Jmp || pop == IROp.Ret || pop == IROp.Switch {
+                if bb_has_bdg { cur_gen += 1; bb_has_bdg = false }
+            } else if pop == IROp.ConstI && prev.dst >= 0 {
+                if !(g_opt_def_cnt[prev.dst] == 1 && g_opt_is_const[prev.dst] != 0) {
+                    g_dce_bdg[prev.dst] = cur_gen
+                    g_dce_bdv[prev.dst] = prev.imm
+                    bb_has_bdg = true
+                }
+            } else if pop == IROp.Mov && prev.dst >= 0 && prev.a >= 0 {
+                if g_opt_def_cnt[prev.a] == 1 && g_opt_is_const[prev.a] != 0 {
+                    g_dce_bdg[prev.dst] = cur_gen
+                    g_dce_bdv[prev.dst] = g_opt_cval[prev.a]
+                    bb_has_bdg = true
+                } else if bb_has_bdg && g_dce_bdg[prev.a] == cur_gen {
+                    g_dce_bdg[prev.dst] = cur_gen
+                    g_dce_bdv[prev.dst] = g_dce_bdv[prev.a]
+                } else if bb_has_bdg {
+                    g_dce_bdg[prev.dst] = 0
+                }
+            } else if bb_has_bdg && inst_has_vreg_dst(pop) && prev.dst >= 0 {
+                g_dce_bdg[prev.dst] = 0
+            }
+        }
         let inst = &g_ir[start + i]
         var op = inst.op
         if op == IROp.Nop { i += 1; continue }
 
-        let a_const = (inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0)
-        var b_const = (inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0)
+        let a_sconst = (inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0)
+        let a_const  = a_sconst || (bb_has_bdg && inst.a >= 0 && g_dce_bdg[inst.a] == cur_gen)
+        let b_sconst = (inst.b >= 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0)
+        var b_const  = b_sconst || (bb_has_bdg && inst.b >= 0 && g_dce_bdg[inst.b] == cur_gen)
         var av: i64 = 0
         var bv: i64 = 0
-        if a_const { av = g_opt_cval[inst.a] }
-        if b_const { bv = g_opt_cval[inst.b] }
+        if a_sconst     { av = g_opt_cval[inst.a] }
+        else if a_const { av = g_dce_bdv[inst.a] }
+        if b_sconst     { bv = g_opt_cval[inst.b] }
+        else if b_const { bv = g_dce_bdv[inst.b] }
 
         // Constant branch folding
         if op == IROp.BrZ && a_const {
             if av == 0 { inst.op = IROp.Jmp; inst.a = -1 }
             else       { inst.op = IROp.Nop; inst.a = -1 }
+            g_opt_cf_folded_br += 1
             changed += 1
             i += 1
             continue
@@ -47,6 +84,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         if op == IROp.BrNZ && a_const {
             if av != 0 { inst.op = IROp.Jmp; inst.a = -1 }
             else       { inst.op = IROp.Nop; inst.a = -1 }
+            g_opt_cf_folded_br += 1
             changed += 1
             i += 1
             continue
@@ -144,6 +182,124 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             continue
         }
 
+        // Strict IEEE-754 floating-point constant folding (finite non-NaN inputs & result; skips div-by-±0.0)
+        if (op == IROp.FNeg || op == IROp.FSqrt) && inst.a >= 0 &&
+           (inst.tid == TID_F64 || inst.tid == TID_F32) &&
+           g_opt_def_cnt[inst.a] == 1 && g_opt_def_idx[inst.a] >= 0 {
+            let da = &g_ir[start + g_opt_def_idx[inst.a]]
+            if da.op == IROp.ConstF && da.tid == inst.tid {
+                if op == IROp.FNeg {
+                    var nbits = da.imm
+                    if inst.tid == TID_F64 { nbits = ((nbits as u64) ^ (1u64 << 63)) as i64 }
+                    else                   { nbits = ((nbits as u64) ^ (1u64 << 31)) as i64 }
+                    inst.op = IROp.ConstF
+                    inst.a = -1
+                    inst.b = -1
+                    inst.imm = nbits
+                    changed += 1
+                    i += 1
+                    continue
+                } else if inst.tid == TID_F64 {
+                    let au = da.imm as u64
+                    if (au >> 63) == 0u64 && ((au >> 52) & 0x7FFu64) != 0x7FFu64 {
+                        var ab = au
+                        var rf = @sqrt(((&ab) as *f64)[0])
+                        let ru = ((&rf) as *u64)[0]
+                        if ((ru >> 52) & 0x7FFu64) != 0x7FFu64 {
+                            inst.op = IROp.ConstF
+                            inst.a = -1
+                            inst.b = -1
+                            inst.imm = ru as i64
+                            changed += 1
+                            i += 1
+                            continue
+                        }
+                    }
+                } else {
+                    let au = (da.imm as u64) & 0xFFFFFFFFu64
+                    if (au >> 31) == 0u64 && ((au >> 23) & 0xFFu64) != 0xFFu64 {
+                        var ab32: u32 = au as u32
+                        var rf32: f32 = @sqrt(((&ab32) as *f32)[0])
+                        let ru32: u32 = ((&rf32) as *u32)[0]
+                        if ((ru32 >> 23) & 0xFFu32) != 0xFFu32 {
+                            inst.op = IROp.ConstF
+                            inst.a = -1
+                            inst.b = -1
+                            inst.imm = (ru32 as u64) as i64
+                            changed += 1
+                            i += 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if (op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv) &&
+           (inst.tid == TID_F64 || inst.tid == TID_F32) &&
+           inst.a >= 0 && inst.b >= 0 &&
+           g_opt_def_cnt[inst.a] == 1 && g_opt_def_idx[inst.a] >= 0 &&
+           g_opt_def_cnt[inst.b] == 1 && g_opt_def_idx[inst.b] >= 0 {
+            let da = &g_ir[start + g_opt_def_idx[inst.a]]
+            let db = &g_ir[start + g_opt_def_idx[inst.b]]
+            if da.op == IROp.ConstF && db.op == IROp.ConstF && da.tid == inst.tid && db.tid == inst.tid {
+                if inst.tid == TID_F64 {
+                    let au = da.imm as u64
+                    let bu = db.imm as u64
+                    let a_fin = ((au >> 52) & 0x7FFu64) != 0x7FFu64
+                    let b_fin = ((bu >> 52) & 0x7FFu64) != 0x7FFu64
+                    let div_ok = (op != IROp.FDiv || (bu & 0x7FFFFFFFFFFFFFFFu64) != 0u64)
+                    if a_fin && b_fin && div_ok {
+                        var ab = au
+                        var bb = bu
+                        let fa = ((&ab) as *f64)[0]
+                        let fb = ((&bb) as *f64)[0]
+                        var fr: f64 = 0.0
+                        if op == IROp.FAdd      { fr = fa + fb }
+                        else if op == IROp.FSub { fr = fa - fb }
+                        else if op == IROp.FMul { fr = fa * fb }
+                        else                    { fr = fa / fb }
+                        let ru = ((&fr) as *u64)[0]
+                        if ((ru >> 52) & 0x7FFu64) != 0x7FFu64 {
+                            inst.op = IROp.ConstF
+                            inst.a = -1
+                            inst.b = -1
+                            inst.imm = ru as i64
+                            changed += 1
+                            i += 1
+                            continue
+                        }
+                    }
+                } else {
+                    let au = (da.imm as u64) & 0xFFFFFFFFu64
+                    let bu = (db.imm as u64) & 0xFFFFFFFFu64
+                    let a_fin = ((au >> 23) & 0xFFu64) != 0xFFu64
+                    let b_fin = ((bu >> 23) & 0xFFu64) != 0xFFu64
+                    let div_ok = (op != IROp.FDiv || (bu & 0x7FFFFFFFu64) != 0u64)
+                    if a_fin && b_fin && div_ok {
+                        var ab32: u32 = au as u32
+                        var bb32: u32 = bu as u32
+                        let fa = ((&ab32) as *f32)[0]
+                        let fb = ((&bb32) as *f32)[0]
+                        var fr: f32 = 0.0f32
+                        if op == IROp.FAdd      { fr = fa + fb }
+                        else if op == IROp.FSub { fr = fa - fb }
+                        else if op == IROp.FMul { fr = fa * fb }
+                        else                    { fr = fa / fb }
+                        let ru32: u32 = ((&fr) as *u32)[0]
+                        if ((ru32 >> 23) & 0xFFu32) != 0xFFu32 {
+                            inst.op = IROp.ConstF
+                            inst.a = -1
+                            inst.b = -1
+                            inst.imm = (ru32 as u64) as i64
+                            changed += 1
+                            i += 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
         // Binary constant folding
         if a_const && b_const && op >= IROp.Add && op <= IROp.UGe {
             var ok: bool = true
@@ -192,6 +348,10 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             else if op == IROp.SLe  { res = (av <= bv) as i64 }
             else if op == IROp.SGt  { res = (av > bv) as i64 }
             else if op == IROp.SGe  { res = (av >= bv) as i64 }
+            else if op == IROp.ULt  { res = ((av as u64) < (bv as u64)) as i64 }
+            else if op == IROp.ULe  { res = ((av as u64) <= (bv as u64)) as i64 }
+            else if op == IROp.UGt  { res = ((av as u64) > (bv as u64)) as i64 }
+            else if op == IROp.UGe  { res = ((av as u64) >= (bv as u64)) as i64 }
             else { ok = false }
 
             if ok {
@@ -206,8 +366,8 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         }
 
         // Canonicalize commutative ops with LHS constant -> RHS constant (enables immediate folding)
-        if a_const && !b_const && (op == IROp.Add || op == IROp.Mul || op == IROp.And ||
-                                   op == IROp.Or || op == IROp.Xor || op == IROp.Eq || op == IROp.Ne) {
+        if a_sconst && !b_const && (op == IROp.Add || op == IROp.Mul || op == IROp.And ||
+                                    op == IROp.Or || op == IROp.Xor || op == IROp.Eq || op == IROp.Ne) {
             let tmp_v = inst.a
             inst.a = inst.b
             inst.b = tmp_v
@@ -497,6 +657,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         }
         i += 1
     }
+    g_dce_gen = cur_gen
     return changed
 }
 
@@ -747,23 +908,9 @@ fn opt_copy_dce_fn(fi: i64) -> i64 {
 
 
 // --- Pass 3b: Local Basic-Block CSE (Common Subexpression Elimination) ---
+@inline(always)
 fn cse_is_candidate(op: i64) -> bool {
-    if op == IROp.LeaLocal || op == IROp.LeaGlobal || op == IROp.LeaRodata {
-        return true
-    }
-    if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.And ||
-       op == IROp.Or || op == IROp.Xor || op == IROp.Shl || op == IROp.Sar || op == IROp.Shr ||
-       op == IROp.UMulHi || op == IROp.SMulHi || op == IROp.Rol || op == IROp.Ror {
-        return true
-    }
-    if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv ||
-       op == IROp.FMin || op == IROp.FMax ||
-       op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul || op == IROp.VDiv || op == IROp.VSplat ||
-       op == IROp.VInsert || op == IROp.VEqMask ||
-       (op >= IROp.VShlI && op <= IROp.VShuf) {
-        return true
-    }
-    return false
+    return g_op_is_cse[op & 255] == 1u8
 }
 
 @inline(never)
@@ -784,12 +931,10 @@ fn opt_cse_fn_ex(fi: i64, have_du: bool) -> i64 {
         var op = inst.op
         if op == IROp.Nop { i += 1; continue }
 
+        let csek = g_op_is_cse[op & 255]
         // Reset CSE table at join points, control termination, and calls in O(1) via epoch bump
         // Pure check/trap ops (MemCheck/ProvCheck/MemCheckRange/CfiCheck/RaceCheck) and BrZ/BrNZ fallthrough preserve CSE!
-        if op == IROp.Label || op == IROp.Jmp || op == IROp.Ret ||
-           op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
-           (op >= IROp.AddOvfTrap && op <= IROp.ShlOvfTrap) ||
-           (op >= IROp.ProvExpose && op <= IROp.StackObjPop) {
+        if csek == 2u8 {
             cur_gen += 1
             if inst_has_vreg_dst(op) && inst.dst >= 0 {
                 g_cse_ver[inst.dst] += 1
@@ -798,7 +943,7 @@ fn opt_cse_fn_ex(fi: i64, have_du: bool) -> i64 {
             continue
         }
 
-        if cse_is_candidate(op) && inst.dst >= 0 {
+        if csek == 1u8 && inst.dst >= 0 {
             var ka_is_c: i64 = 0
             var ka_val: i64 = inst.a
             if inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {

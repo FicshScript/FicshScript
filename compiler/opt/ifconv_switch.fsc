@@ -107,7 +107,87 @@ fn ifconv_fmm_resolve(cmp_op: i64, cmp_a: i64, cmp_b: i64, br_is_z: bool,
     return 0
 }
 
+// Match a non-trapping constant-offset Load arm `[c = ConstI(off);] [p = Add(base, c);] v = Load(p_or_base, imm); [dst = Mov(v)]`
+// Returns index right after the arm's last matched inst, or -1 if no match.
+fn ifconv_match_const_off_load(start: i64, cnt: i64, pos_in: i64,
+                               out_base: *i64, out_off: *i64, out_tid: *i64, out_dst: *i64) -> i64 {
+    var k = pos_in
+    while k < cnt && g_ir[start + k].op == IROp.Nop { k += 1 }
+    if k >= cnt { return -1 }
+
+    var c_v: i64 = -1
+    var c_val: i64 = 0
+    if g_ir[start + k].op == IROp.ConstI && g_ir[start + k].dst >= 0 &&
+       g_opt_def_cnt[g_ir[start + k].dst] == 1 && g_opt_use_cnt[g_ir[start + k].dst] == 1 {
+        c_v = g_ir[start + k].dst
+        c_val = g_ir[start + k].imm
+        k += 1
+        while k < cnt && g_ir[start + k].op == IROp.Nop { k += 1 }
+        if k >= cnt { return -1 }
+    }
+
+    var add_p: i64 = -1
+    var base_v: i64 = -1
+    var add_off: i64 = 0
+    if g_ir[start + k].op == IROp.Add && g_ir[start + k].dst >= 0 &&
+       g_ir[start + k].a >= 0 && g_ir[start + k].b >= 0 &&
+       g_opt_def_cnt[g_ir[start + k].dst] == 1 && g_opt_use_cnt[g_ir[start + k].dst] == 1 {
+        let ai = &g_ir[start + k]
+        if c_v >= 0 {
+            if ai.b == c_v      { base_v = ai.a; add_off = c_val; add_p = ai.dst }
+            else if ai.a == c_v { base_v = ai.b; add_off = c_val; add_p = ai.dst }
+            else                { return -1 }
+        } else if g_opt_def_cnt[ai.b] == 1 && g_opt_is_const[ai.b] != 0 {
+            base_v = ai.a; add_off = g_opt_cval[ai.b]; add_p = ai.dst
+        } else if g_opt_def_cnt[ai.a] == 1 && g_opt_is_const[ai.a] != 0 {
+            base_v = ai.b; add_off = g_opt_cval[ai.a]; add_p = ai.dst
+        } else {
+            return -1
+        }
+        k += 1
+        while k < cnt && g_ir[start + k].op == IROp.Nop { k += 1 }
+        if k >= cnt { return -1 }
+    } else if c_v >= 0 {
+        return -1
+    }
+
+    let ld = &g_ir[start + k]
+    if ld.op != IROp.Load || ld.a < 0 || ld.dst < 0 ||
+       type_is_aggregate(ld.tid) || type_is_simd(ld.tid) {
+        return -1
+    }
+    var off: i64 = ld.imm
+    if add_p >= 0 {
+        if ld.a != add_p { return -1 }
+        off += add_off
+    } else {
+        base_v = ld.a
+    }
+    if off < -2147483648 || off > 2147483647 { return -1 }
+
+    var dst_v = ld.dst
+    let ld_tid = ld.tid
+    k += 1
+    while k < cnt && g_ir[start + k].op == IROp.Nop { k += 1 }
+    if k < cnt && g_ir[start + k].op == IROp.Mov &&
+       g_ir[start + k].a == dst_v && g_ir[start + k].dst >= 0 &&
+       g_opt_def_cnt[dst_v] == 1 && g_opt_use_cnt[dst_v] == 1 {
+        dst_v = g_ir[start + k].dst
+        k += 1
+        while k < cnt && g_ir[start + k].op == IROp.Nop { k += 1 }
+    }
+    *out_base = base_v
+    *out_off  = off
+    *out_tid  = ld_tid
+    *out_dst  = dst_v
+    return k
+}
+
 fn opt_if_convert_fn(fi: i64) -> i64 {
+    return opt_if_convert_fn_ex(fi, false)
+}
+
+fn opt_if_convert_fn_ex(fi: i64, have_du: bool) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     if g_opt_level < 2 || g_opt_size >= 2 { return 0 }
     let start = g_funcs[fi].ir_start
@@ -125,7 +205,7 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
     if !has_br { return 0 }
     opt_ensure_vreg_cap(vc + 64)
 
-    count_defs_and_uses(fi)
+    if !have_du { count_defs_and_uses(fi) }
     var have_lbl_info: bool = false
 
     // Pre-mark parameter home_vregs (defined implicitly at function entry)
@@ -611,6 +691,121 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
                 }
             }
         }
+
+        // Pattern C: Non-speculative Branchless Conditional-Offset Load for Tail-Merged If-Then-Else
+        //   BrZ/BrNZ cond, L_else; [c=ConstI; p=Add(base,c);] dst = Load(p/base, off1) [; dst=Mov]; Jmp L_tgt;
+        //   Label L_else;          [c=ConstI; p=Add(base,c);] dst = Load(p/base, off2) [; dst=Mov]; (Jmp L_tgt | Label L_tgt)
+        // -> c_t = ConstI(off_t); c_f = ConstI(off_f); off = Select(cond, c_t, c_f); dst = LoadIdx(base, off, 1, 0); [Jmp L_tgt]
+        var base_v: i64 = -1
+        var off_1: i64 = 0
+        var ld_tid: i64 = 0
+        var t_dst: i64 = -1
+        var jmp1_k: i64 = -1
+        if i + 1 < cnt {
+            let op_n1 = g_ir[start + i + 1].op
+            if op_n1 == IROp.Load || op_n1 == IROp.Add || op_n1 == IROp.ConstI || op_n1 == IROp.Nop {
+                jmp1_k = ifconv_match_const_off_load(start, cnt, i + 1, &base_v, &off_1, &ld_tid, &t_dst)
+            }
+        }
+        if jmp1_k > i + 1 && jmp1_k < cnt && g_ir[start + jmp1_k].op == IROp.Jmp && t_dst != cond_v {
+            let end_lbl = g_ir[start + jmp1_k].imm
+            var l_el_k = jmp1_k + 1
+            while l_el_k < cnt && g_ir[start + l_el_k].op == IROp.Nop { l_el_k += 1 }
+            if l_el_k < cnt && g_ir[start + l_el_k].op == IROp.Label && g_ir[start + l_el_k].dst == skip_lbl {
+                var e_base: i64 = -1
+                var off_2: i64 = 0
+                var e_tid: i64 = 0
+                var e_dst: i64 = -1
+                let after_e_k = ifconv_match_const_off_load(start, cnt, l_el_k + 1, &e_base, &off_2, &e_tid, &e_dst)
+                if after_e_k > l_el_k + 1 && after_e_k < cnt &&
+                   e_base == base_v && e_tid == ld_tid && e_dst == t_dst {
+                    var need_jmp: bool = false
+                    var clear_end: i64 = -1
+                    if g_ir[start + after_e_k].op == IROp.Jmp && g_ir[start + after_e_k].imm == end_lbl {
+                        need_jmp = true
+                        clear_end = after_e_k + 1
+                    } else if g_ir[start + after_e_k].op == IROp.Label && g_ir[start + after_e_k].dst == end_lbl {
+                        need_jmp = false
+                        clear_end = after_e_k
+                    }
+                    if clear_end > i && skip_lbl >= 0 && skip_lbl < lc {
+                        if !have_lbl_info { opt_build_lbl_info(fi); have_lbl_info = true }
+                        let req_slots: i64 = 4 + (need_jmp as i64)
+                        if g_lp_refs[skip_lbl] == 1 && (clear_end - i) >= req_slots {
+                            let br_was_z = (br.op == IROp.BrZ)
+                            let saved_line = br.line
+                            var off_t = off_1
+                            var off_f = off_2
+                            if !br_was_z { off_t = off_2; off_f = off_1 }
+                            // Check if immediately preceding integer Cmp can be sunk right before Select
+                            var sink_cmp_k: i64 = -1
+                            var saved_cmp: IRInst
+                            if off_t != off_f && (clear_end - i) >= req_slots + 1 {
+                                var pk = i - 1
+                                while pk >= 0 && g_ir[start + pk].op == IROp.Nop { pk -= 1 }
+                                if pk >= 0 {
+                                    let ci = &g_ir[start + pk]
+                                    if ci.op >= IROp.Eq && ci.op <= IROp.UGe && ci.dst == cond_v &&
+                                       g_opt_def_cnt[cond_v] == 1 && g_opt_use_cnt[cond_v] == 1 {
+                                        sink_cmp_k = pk
+                                        ir_copy_inst(&saved_cmp, ci)
+                                    }
+                                }
+                            }
+                            var ck = i
+                            while ck < clear_end {
+                                g_ir[start + ck].op = IROp.Nop
+                                g_ir[start + ck].dst = -1; g_ir[start + ck].a = -1
+                                g_ir[start + ck].b = -1; g_ir[start + ck].sret = -1
+                                ck += 1
+                            }
+                            var wp = i
+                            if off_t == off_f {
+                                let ld = &g_ir[start + wp]
+                                ld.op = IROp.Load; ld.dst = t_dst; ld.a = base_v; ld.b = -1
+                                ld.imm = off_t; ld.aux = 0; ld.sret = -1; ld.tid = ld_tid; ld.line = saved_line
+                                wp += 1
+                            } else {
+                                let c_t = vc; vc += 1
+                                let c_f = vc; vc += 1
+                                let off_v = vc; vc += 1
+                                let i0 = &g_ir[start + wp]
+                                i0.op = IROp.ConstI; i0.dst = c_t; i0.a = -1; i0.b = -1
+                                i0.imm = off_t; i0.aux = 0; i0.sret = -1; i0.tid = TID_I64; i0.line = saved_line
+                                wp += 1
+                                let i1 = &g_ir[start + wp]
+                                i1.op = IROp.ConstI; i1.dst = c_f; i1.a = -1; i1.b = -1
+                                i1.imm = off_f; i1.aux = 0; i1.sret = -1; i1.tid = TID_I64; i1.line = saved_line
+                                wp += 1
+                                if sink_cmp_k >= 0 {
+                                    g_ir[start + sink_cmp_k].op = IROp.Nop
+                                    g_ir[start + sink_cmp_k].dst = -1; g_ir[start + sink_cmp_k].a = -1
+                                    g_ir[start + sink_cmp_k].b = -1; g_ir[start + sink_cmp_k].sret = -1
+                                    ir_copy_inst(&g_ir[start + wp], &saved_cmp)
+                                    wp += 1
+                                }
+                                let sel = &g_ir[start + wp]
+                                sel.op = IROp.Select; sel.dst = off_v; sel.a = cond_v; sel.b = c_t
+                                sel.aux = c_f; sel.imm = 0; sel.sret = -1; sel.tid = TID_I64; sel.line = saved_line
+                                wp += 1
+                                let ldi = &g_ir[start + wp]
+                                ldi.op = IROp.LoadIdx; ldi.dst = t_dst; ldi.a = base_v; ldi.b = off_v
+                                ldi.imm = 0; ldi.aux = 1; ldi.sret = -1; ldi.tid = ld_tid; ldi.line = saved_line
+                                wp += 1
+                            }
+                            if need_jmp {
+                                let jp = &g_ir[start + wp]
+                                jp.op = IROp.Jmp; jp.dst = -1; jp.a = -1; jp.b = -1
+                                jp.imm = end_lbl; jp.aux = 0; jp.sret = -1; jp.tid = TID_VOID; jp.line = saved_line
+                            }
+                            changed += 1
+                            i = clear_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
         i += 1
     }
     g_funcs[fi].vreg_count = vc
@@ -622,12 +817,16 @@ fn opt_if_convert_fn(fi: i64) -> i64 {
 // Collapses `t = Op1(x, y); ...; x = Op2(t, z)` (where old `x` is dead in [i+1..j])
 // into `x = Op1(x, y); ...; x = Op2(x, z)`, eliminating redundant register moves & spills
 fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
+    return opt_dead_src_coalesce_fn_ex(fi, false)
+}
+
+fn opt_dead_src_coalesce_fn_ex(fi: i64, have_du: bool) -> i64 {
     if g_opt_level < 2 { return 0 }
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     if cnt <= 2 { return 0 }
 
-    count_defs_and_uses(fi)
+    if !have_du { count_defs_and_uses(fi) }
 
     var changed: i64 = 0
     var i: i64 = 0
@@ -639,7 +838,9 @@ fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
            op == IROp.Rol || op == IROp.Ror ||
            op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul ||
            op == IROp.FMin || op == IROp.FMax ||
-           op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul {
+           op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul ||
+           op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor ||
+           (op >= IROp.VShlI && op <= IROp.VMinU8) {
             let t = inst.dst
             if t >= 0 && g_opt_def_cnt[t] == 1 && g_opt_use_cnt[t] >= 1 && g_opt_use_cnt[t] <= 2 {
                 // Find the unique consumer j of t in the same basic block (check-transparent: preserves pbase/x liveness via dead_x scan)
@@ -680,7 +881,8 @@ fn opt_dead_src_coalesce_fn(fi: i64) -> i64 {
                     let x = ji.dst
                     let is_comm = (op == IROp.Add || op == IROp.Mul || op == IROp.And ||
                                    op == IROp.Or || op == IROp.Xor || op == IROp.FAdd ||
-                                   op == IROp.FMul || op == IROp.VAdd || op == IROp.VMul)
+                                   op == IROp.FMul || op == IROp.VAdd || op == IROp.VMul ||
+                                   op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor)
                     if x >= 0 && x != t && (inst.a == x || (is_comm && inst.b == x)) &&
                        inst_dst_is_xmm(inst) == inst_dst_is_xmm(ji) &&
                        type_sizeof(inst.tid) == type_sizeof(ji.tid) {

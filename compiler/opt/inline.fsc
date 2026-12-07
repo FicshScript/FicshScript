@@ -6,16 +6,17 @@
 // repository.
 
 // --- Pass 4: Multi-Block Small Function Inlining ---
-fn can_inline_callee(callee: i64) -> bool {
-    if g_funcs[callee].defined == 0 { return false }
-    if g_funcs[callee].is_runtime_fn != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
-    if g_funcs[callee].inline_hint == InlineHint.Never { return false }
-    if g_funcs[callee].label_count >= 64 { return false }
+// Returns 0 = not inlineable, 1 = normal inlineable, 2 = loop helper (>24 live insts; bounded caller budget)
+fn can_inline_callee_kind(callee: i64) -> i64 {
+    if g_funcs[callee].defined == 0 { return 0 }
+    if g_funcs[callee].is_runtime_fn != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return 0 }
+    if g_funcs[callee].inline_hint == InlineHint.Never { return 0 }
+    if g_funcs[callee].label_count >= 64 { return 0 }
     let cnt = g_funcs[callee].ir_count
     var max_cnt: i64 = 56
     if g_opt_size == 2 {
         // -Oz: only honor explicit @inline(always)
-        if g_funcs[callee].inline_hint != InlineHint.Always { return false }
+        if g_funcs[callee].inline_hint != InlineHint.Always { return 0 }
         max_cnt = 40
     } else if g_opt_size == 1 {
         // -Os: size-neutral tiny helpers only (or @inline(always))
@@ -31,35 +32,49 @@ fn can_inline_callee(callee: i64) -> bool {
         if g_funcs[callee].is_hot != 0 { max_cnt = 72 }
         if g_funcs[callee].inline_hint == InlineHint.Always { max_cnt = 96 }
     }
-    if g_funcs[callee].is_cold != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return false }
-    if cnt <= 0 { return false }
+    if g_funcs[callee].is_cold != 0 && g_funcs[callee].inline_hint != InlineHint.Always { return 0 }
+    if cnt <= 0 { return 0 }
     // Validate slots: allow promoted vregs, by-value aggregate params (aliased), and small local slots (<= 256B)
     let sstart = g_funcs[callee].slot_start
     let scnt   = g_funcs[callee].slot_count
     let cpcnt  = g_funcs[callee].param_cnt
-    if cpcnt > scnt || scnt > 64 { return false }
+    let is_single_caller = (g_opt_size == 0 && g_opt_level >= 2 &&
+                            callee >= 0 && callee < g_opt_inl_cap && g_opt_call_sites[callee] == 1 &&
+                            g_funcs[callee].addr_taken == 0 && g_funcs[callee].is_exported == 0)
+    var max_scnt: i64 = 64
+    var max_cbytes: i64 = 256
+    if is_single_caller && g_funcs[callee].label_count <= 24 { max_scnt = 128; max_cbytes = 512 }
+    if cpcnt > scnt || scnt > max_scnt { return 0 }
     var cloned_bytes: i64 = 0
+    var has_cloned_agg: bool = false
     var si: i64 = 0
     while si < scnt {
         let sl = &g_all_slots[sstart + si]
         if si < cpcnt && (sl.is_param == 0 || sl.param_idx != si) {
-            return false
+            return 0
         }
         if sl.home_vreg < 0 {
-            if si >= cpcnt || !type_is_aggregate(sl.type_id) {
+            if si < cpcnt && type_is_aggregate(sl.type_id) {
+                if !opt_p15_agg_param_is_readonly(callee, si) {
+                    if !is_single_caller || g_mem_mode >= 2 { return 0 }
+                    has_cloned_agg = true
+                    cloned_bytes += align_up(type_sizeof(sl.type_id), 8)
+                }
+            } else {
                 cloned_bytes += align_up(type_sizeof(sl.type_id), 8)
             }
         }
         si += 1
     }
-    if cloned_bytes > 256 { return false }
+    if cloned_bytes > max_cbytes { return 0 }
     // Count live computational instructions; exclude non-computational labels/constants/traps/checks & detect loops
     let start = g_funcs[callee].ir_start
     var live_cnt: i64 = 0
     var total_cnt: i64 = 0
     var cold_calls: i64 = 0
+    var any_calls: i64 = 0
     var seen_lbl_mask: u64 = 0
-    var has_loop: bool = false
+    var backedge_cnt: i64 = 0
     var i: i64 = 0
     while i < cnt {
         let inst = &g_ir[start + i]
@@ -73,7 +88,7 @@ fn can_inline_callee(callee: i64) -> bool {
         } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
             if inst.imm >= 0 && inst.imm < 64 &&
                (seen_lbl_mask & (1u64 << (inst.imm as u64))) != 0 {
-                has_loop = true
+                backedge_cnt += 1
             }
         }
         if op != IROp.Label && op != IROp.ConstI && !opt_is_verify_op(op) {
@@ -81,72 +96,159 @@ fn can_inline_callee(callee: i64) -> bool {
                 live_cnt += 1
             }
         }
-        if op == IROp.CallExtern || op == IROp.CallInd ||
+        if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Switch ||
            op == IROp.StackObjPush || op == IROp.StackObjPop {
-            return false
+            return 0
         }
         if op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
-            if inst.imm < 0 || inst.imm >= scnt { return false }
+            if inst.imm < 0 || inst.imm >= scnt { return 0 }
             if (op == IROp.SlotLoad || op == IROp.SlotStore) &&
                inst.imm < cpcnt && type_is_aggregate(g_all_slots[sstart + inst.imm].type_id) {
-                return false
+                return 0
             }
         }
         if op == IROp.Call {
             let sub = inst.imm
-            if sub == callee || sub < 0 || sub >= g_func_cnt || inst.sret >= 0 ||
-               g_funcs[sub].inline_hint != InlineHint.Never {
-                return false
+            if sub == callee || sub < 0 || sub >= g_func_cnt || inst.sret >= 0 {
+                return 0
             }
-            cold_calls += 1
-            if cold_calls > 1 { return false }
+            any_calls += 1
+            if g_funcs[sub].inline_hint == InlineHint.Never {
+                cold_calls += 1
+            } else if !is_single_caller {
+                return 0
+            }
+            if !is_single_caller && cold_calls > 1 { return 0 }
+            if is_single_caller && any_calls > 6 { return 0 }
         }
         i += 1
     }
-    if has_loop && g_funcs[callee].inline_hint != InlineHint.Always && live_cnt > 24 { return false }
-    if live_cnt <= 0 || live_cnt > max_cnt || total_cnt > max_cnt * 3 + 128 { return false }
-    if cold_calls > 0 && live_cnt > max_cnt && g_funcs[callee].inline_hint != InlineHint.Always { return false }
-    return true
+    var kind: i64 = 1
+    let extra_slots = (scnt > 64 || cloned_bytes > 256 || has_cloned_agg)
+    if !extra_slots && any_calls == cold_calls && (cold_calls <= 1 || g_funcs[callee].inline_hint == InlineHint.Always) {
+        var orig_ok: bool = true
+        if backedge_cnt > 0 && g_funcs[callee].inline_hint != InlineHint.Always {
+            if g_opt_size != 0 || backedge_cnt > 1 || cold_calls > 1 {
+                if live_cnt > 24 { orig_ok = false }
+            } else {
+                var loop_lim: i64 = 36
+                if cold_calls > 0 { loop_lim = 24 }
+                if callee >= 0 && callee < g_opt_inl_cap && g_opt_call_sites[callee] <= 2 {
+                    loop_lim = 52
+                }
+                if live_cnt > loop_lim { orig_ok = false }
+                else if live_cnt > 24 { kind = 2 }
+            }
+        }
+        if orig_ok && live_cnt > 0 && live_cnt <= max_cnt && total_cnt <= max_cnt * 3 + 128 {
+            if !(cold_calls > 0 && live_cnt > max_cnt && g_funcs[callee].inline_hint != InlineHint.Always) {
+                return kind
+            }
+        }
+    }
+    // Loop-site-only inlining (kind = 3): larger private single-caller helpers with compact CFG & few sub-calls
+    if is_single_caller && g_funcs[callee].label_count <= 24 && any_calls <= 6 &&
+       live_cnt > 0 && live_cnt <= 380 && total_cnt <= 1200 && backedge_cnt <= 2 {
+        return 3
+    }
+    return 0
 }
 
-fn can_inline_callee_cached(callee: i64) -> bool {
+fn can_inline_callee_cached(callee: i64) -> i64 {
     if callee >= 0 && callee < g_opt_inl_cap {
         let c = g_opt_inl_cache[callee]
-        if c == 1 { return false }
-        if c == 2 { return true }
+        if c == 1 { return 0 }
+        if c == 2 { return 1 }
+        if c == 3 { return 2 }
+        if c == 4 { return 3 }
     }
-    let res = can_inline_callee(callee)
+    let res = can_inline_callee_kind(callee)
     if callee >= 0 && callee < g_opt_inl_cap {
-        if res { g_opt_inl_cache[callee] = 2 }
-        else   { g_opt_inl_cache[callee] = 1 }
+        if res == 0      { g_opt_inl_cache[callee] = 1 }
+        else if res == 1 { g_opt_inl_cache[callee] = 2 }
+        else if res == 2 { g_opt_inl_cache[callee] = 3 }
+        else             { g_opt_inl_cache[callee] = 4 }
     }
     return res
+}
+
+fn opt_inline_compute_loop_spans(start: i64, cnt: i64, orig_lcnt: i64) {
+    opt_ensure_lbl_cap(orig_lcnt + 1)
+    var l: i64 = 0
+    while l < orig_lcnt { g_lp_pos[l] = -1; g_lp_maxj[l] = -1; l += 1 }
+    var j: i64 = 0
+    while j < cnt {
+        let inst = &g_ir[start + j]
+        let op = inst.op
+        if op == IROp.Label {
+            if inst.dst >= 0 && inst.dst < orig_lcnt { g_lp_pos[inst.dst] = j }
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            let tgt = inst.imm
+            if tgt >= 0 && tgt < orig_lcnt && g_lp_pos[tgt] >= 0 && j > g_lp_maxj[tgt] {
+                g_lp_maxj[tgt] = j
+            }
+        }
+        j += 1
+    }
 }
 
 fn opt_inline_fn(fi: i64) -> bool {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
+    let orig_lcnt = g_funcs[fi].label_count
     var caller_u_cnt: i64 = -1
     var has_any: bool = false
+    var saw_ik3: bool = false
+    var loops_ready: bool = false
     var i: i64 = 0
     while i < cnt {
         if g_ir[start + i].op == IROp.Call {
             let callee = g_ir[start + i].imm
-            if callee != fi && can_inline_callee_cached(callee) {
-                if g_funcs[callee].inline_hint == InlineHint.Always {
-                    has_any = true
-                    break
-                }
-                if caller_u_cnt < 0 {
-                    caller_u_cnt = opt_user_cost_span(start, 0, cnt)
-                }
-                if caller_u_cnt <= 1200 || opt_user_cost_span(g_funcs[callee].ir_start, 0, g_funcs[callee].ir_count) <= 32 {
-                    has_any = true
-                    break
+            if callee != fi {
+                let ik = can_inline_callee_cached(callee)
+                if ik > 0 {
+                    if g_funcs[callee].inline_hint == InlineHint.Always {
+                        has_any = true
+                        break
+                    }
+                    if caller_u_cnt < 0 {
+                        caller_u_cnt = opt_user_cost_span(start, 0, cnt)
+                    }
+                    if ik == 3 {
+                        if orig_lcnt > 0 && caller_u_cnt <= 320 {
+                            saw_ik3 = true
+                        }
+                    } else if ik == 2 {
+                        if caller_u_cnt <= 500 {
+                            has_any = true
+                            break
+                        }
+                    } else if caller_u_cnt <= 1200 || opt_user_cost_span(g_funcs[callee].ir_start, 0, g_funcs[callee].ir_count) <= 32 {
+                        has_any = true
+                        break
+                    }
                 }
             }
         }
         i += 1
+    }
+    if !has_any && saw_ik3 {
+        opt_inline_compute_loop_spans(start, cnt, orig_lcnt)
+        loops_ready = true
+        var le_chk: i64 = -1
+        i = 0
+        while i < cnt {
+            let inst_c = &g_ir[start + i]
+            if inst_c.op == IROp.Label && inst_c.dst >= 0 && inst_c.dst < orig_lcnt {
+                if g_lp_maxj[inst_c.dst] > le_chk { le_chk = g_lp_maxj[inst_c.dst] }
+            } else if inst_c.op == IROp.Call && inst_c.imm != fi && i <= le_chk {
+                if can_inline_callee_cached(inst_c.imm) == 3 {
+                    has_any = true
+                    break
+                }
+            }
+            i += 1
+        }
     }
     if !has_any {
         return false
@@ -164,10 +266,14 @@ fn opt_inline_fn(fi: i64) -> bool {
     var did_inline: bool = false
     let slot_map = &g_p15_slot_map[0]
     var pending_cnt: i64 = 0
+    var loop_end: i64 = -1
 
     i = 0
     while i < cnt {
         let inst = &g_ir[start + i]
+        if loops_ready && inst.op == IROp.Label && inst.dst >= 0 && inst.dst < orig_lcnt {
+            if g_lp_maxj[inst.dst] > loop_end { loop_end = g_lp_maxj[inst.dst] }
+        }
         if inst.op == IROp.Arg {
             pass_arg_reserve(pending_cnt + 1)
             g_pass_arg_a[pending_cnt] = start + i
@@ -175,14 +281,52 @@ fn opt_inline_fn(fi: i64) -> bool {
             i += 1
             continue
         }
-        var allow_site = inst.op == IROp.Call && inst.imm != fi && can_inline_callee_cached(inst.imm)
+        var site_ik: i64 = 0
+        if inst.op == IROp.Call && inst.imm != fi {
+            site_ik = can_inline_callee_cached(inst.imm)
+        }
+        var allow_site = (site_ik > 0)
         if allow_site {
             let chk_c = inst.imm
             if g_funcs[chk_c].inline_hint != InlineHint.Always {
-                if caller_u_cnt > 1200 && opt_user_cost_span(g_funcs[chk_c].ir_start, 0, g_funcs[chk_c].ir_count) > 32 {
+                if site_ik == 3 {
+                    if orig_lcnt <= 0 || caller_u_cnt > 320 {
+                        allow_site = false
+                    } else {
+                        if !loops_ready {
+                            opt_inline_compute_loop_spans(start, cnt, orig_lcnt)
+                            loops_ready = true
+                            var li0: i64 = 0
+                            while li0 < i {
+                                let li_i = &g_ir[start + li0]
+                                if li_i.op == IROp.Label && li_i.dst >= 0 && li_i.dst < orig_lcnt {
+                                    if g_lp_maxj[li_i.dst] > loop_end { loop_end = g_lp_maxj[li_i.dst] }
+                                }
+                                li0 += 1
+                            }
+                        }
+                        if i > loop_end || (g_ir_cnt - new_start) > cnt + grow_budget {
+                            allow_site = false
+                        }
+                    }
+                } else if site_ik == 2 && caller_u_cnt > 500 {
+                    allow_site = false
+                } else if caller_u_cnt > 1200 && opt_user_cost_span(g_funcs[chk_c].ir_start, 0, g_funcs[chk_c].ir_count) > 32 {
                     allow_site = false
                 } else if (g_ir_cnt - new_start) > cnt + grow_budget {
                     allow_site = false
+                }
+            }
+            if allow_site && site_ik >= 2 {
+                // Guard against inlining mutual recursion (callee calls caller fi)
+                let cs0 = g_funcs[chk_c].ir_start
+                let cc0 = g_funcs[chk_c].ir_count
+                var ck0: i64 = 0
+                while ck0 < cc0 {
+                    if g_ir[cs0 + ck0].op == IROp.Call && g_ir[cs0 + ck0].imm == fi {
+                        allow_site = false; break
+                    }
+                    ck0 += 1
                 }
             }
         }
@@ -191,7 +335,8 @@ fn opt_inline_fn(fi: i64) -> bool {
             let callee = inst.imm
             let cvc = g_funcs[callee].vreg_count
             let clc = g_funcs[callee].label_count
-            opt_ensure_vreg_cap(vc + cvc + 8)
+            let cpcnt_r = g_funcs[callee].param_cnt
+            opt_ensure_vreg_cap(vc + cvc + cpcnt_r + 8)
             opt_ensure_lbl_cap(lc + clc + 4)
             if true {
                 g_stat_inline += 1
@@ -210,7 +355,7 @@ fn opt_inline_fn(fi: i64) -> bool {
                 var si: i64 = 0
                 while si < cscnt {
                     let csl = &g_all_slots[csstart + si]
-                    if csl.home_vreg < 0 && !(si < cpcnt && type_is_aggregate(csl.type_id)) {
+                    if csl.home_vreg < 0 && !(si < cpcnt && type_is_aggregate(csl.type_id) && opt_p15_agg_param_is_readonly(callee, si)) {
                         need_clone = true
                         break
                     }
@@ -233,13 +378,13 @@ fn opt_inline_fn(fi: i64) -> bool {
                     }
                 }
 
-                // Map callee slots (aggregate params alias caller arg pointer directly; locals get cloned slots)
+                // Map callee slots (alias-free readonly aggregate params alias caller arg ptr; others get cloned slots)
                 si = 0
                 while si < cscnt {
                     let csl = &g_all_slots[csstart + si]
                     if csl.home_vreg >= 0 {
                         slot_map[si] = -1
-                    } else if si < cpcnt && type_is_aggregate(csl.type_id) {
+                    } else if si < cpcnt && type_is_aggregate(csl.type_id) && opt_p15_agg_param_is_readonly(callee, si) {
                         if si < pending_cnt {
                             slot_map[si] = -2 - g_ir[g_pass_arg_a[si]].a
                         } else {
@@ -251,11 +396,16 @@ fn opt_inline_fn(fi: i64) -> bool {
                         g_all_slots[gidx].name_hash  = 0u64
                         g_all_slots[gidx].type_id    = csl.type_id
                         g_all_slots[gidx].stack_off  = 0
-                        g_all_slots[gidx].addr_taken = csl.addr_taken
+                        if si < cpcnt && type_is_aggregate(csl.type_id) {
+                            g_all_slots[gidx].addr_taken = 1
+                            g_all_slots[gidx].is_const   = 0
+                        } else {
+                            g_all_slots[gidx].addr_taken = csl.addr_taken
+                            g_all_slots[gidx].is_const   = csl.is_const
+                        }
                         g_all_slots[gidx].home_vreg  = -1
                         g_all_slots[gidx].is_param   = 0
                         g_all_slots[gidx].param_idx  = 0
-                        g_all_slots[gidx].is_const   = csl.is_const
                         g_all_slots[gidx].is_named   = 0
                         let new_si = cur_scnt
                         cur_scnt += 1
@@ -264,20 +414,26 @@ fn opt_inline_fn(fi: i64) -> bool {
                     si += 1
                 }
 
-                // Bind incoming Arg values into callee's parameter home_vregs or cloned non-agg slots
+                // Bind incoming Arg values into callee's parameter home_vregs or cloned slots
                 var ai: i64 = 0
                 while ai < pending_cnt && ai < cpcnt {
-                    let arg_inst = &g_ir[g_pass_arg_a[ai]]
+                    let arg_a   = g_ir[g_pass_arg_a[ai]].a
+                    let arg_tid = g_ir[g_pass_arg_a[ai]].tid
                     let phv = g_all_slots[csstart + ai].home_vreg
                     let ptid = g_all_slots[csstart + ai].type_id
                     if phv >= 0 {
-                        if ptid != arg_inst.tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
-                            ir_emit(IROp.Cast, vbase + phv, arg_inst.a, -1, arg_inst.tid, ptid)
+                        if ptid != arg_tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
+                            ir_emit(IROp.Cast, vbase + phv, arg_a, -1, arg_tid, ptid)
                         } else {
-                            ir_emit(IROp.Mov, vbase + phv, arg_inst.a, -1, 0, arg_inst.tid)
+                            ir_emit(IROp.Mov, vbase + phv, arg_a, -1, 0, arg_tid)
                         }
+                    } else if type_is_aggregate(ptid) && slot_map[ai] >= 0 {
+                        let tmp_v = vc; vc += 1
+                        let ptr_t = type_make_ptr(ptid, 0)
+                        ir_emit(IROp.LeaLocal, tmp_v, -1, -1, slot_map[ai], ptr_t)
+                        ir_emit(IROp.Memcpy, -1, tmp_v, arg_a, type_sizeof(ptid), TID_VOID)
                     } else if !type_is_aggregate(ptid) && slot_map[ai] >= 0 {
-                        ir_emit(IROp.SlotStore, -1, arg_inst.a, -1, slot_map[ai], ptid)
+                        ir_emit(IROp.SlotStore, -1, arg_a, -1, slot_map[ai], ptid)
                     }
                     ai += 1
                 }
@@ -420,27 +576,112 @@ fn opt_p15_agg_param_is_readonly(callee: i64, param_si: i64) -> bool {
     let start = g_funcs[callee].ir_start
     let cnt   = g_funcs[callee].ir_count
     let vc    = g_funcs[callee].vreg_count
+    let cpcnt = g_funcs[callee].param_cnt
     if cnt <= 0 || vc <= 0 { return true }
+    // Fast O(N) bail before fixpoint: any external call / syscall / asm / atomic-write can alias caller aggregate
+    var fk: i64 = 0
+    while fk < cnt {
+        let fop = g_ir[start + fk].op
+        if fop == IROp.CallExtern || fop == IROp.CallInd || fop == IROp.Syscall || fop == IROp.Asm ||
+           (fop >= IROp.AtomicStore && fop <= IROp.AtomicCas) {
+            return false
+        }
+        if fop == IROp.Call {
+            let fsub = g_ir[start + fk].imm
+            if !(fsub >= 0 && fsub < g_func_cnt && g_funcs[fsub].is_runtime_fn != 0) {
+                return false
+            }
+        }
+        fk += 1
+    }
     opt_ensure_vreg_cap(vc + 8)
+    // g_mc_static[v]: 1 iff v may be derived from LeaLocal(param_si)
+    // g_mc_base[v]:   >= cpcnt iff v is exclusively derived from a single non-param local slot; -2 = unknown/mixed; -1 = uninit
     var v: i64 = 0
-    while v < vc { g_mc_static[v] = 0; v += 1 }
+    while v < vc { g_mc_static[v] = 0; g_mc_base[v] = -1; v += 1 }
+    var iter: i64 = 0
+    var converged: bool = false
+    while iter < 8 {
+        var chg: bool = false
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                let d = inst.dst
+                var p_der: i64 = 0
+                if op == IROp.LeaLocal && inst.imm == param_si {
+                    p_der = 1
+                } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Sub) && inst.a >= 0 && g_mc_static[inst.a] != 0 {
+                    p_der = 1
+                } else if op == IROp.Add && ((inst.a >= 0 && g_mc_static[inst.a] != 0) || (inst.b >= 0 && g_mc_static[inst.b] != 0)) {
+                    p_der = 1
+                } else if op == IROp.Select && ((inst.b >= 0 && g_mc_static[inst.b] != 0) || (inst.aux >= 0 && g_mc_static[inst.aux] != 0)) {
+                    p_der = 1
+                }
+                if p_der != 0 && g_mc_static[d] == 0 {
+                    g_mc_static[d] = 1
+                    chg = true
+                }
+
+                var cand: i64 = -2
+                if op == IROp.LeaLocal && inst.imm >= cpcnt {
+                    cand = inst.imm
+                } else if (op == IROp.Mov || (op == IROp.Cast && type_is_ptr(inst.tid))) && inst.a >= 0 && g_mc_base[inst.a] >= cpcnt {
+                    cand = g_mc_base[inst.a]
+                } else if op == IROp.Add && type_is_ptr(inst.tid) && inst.a >= 0 && g_mc_base[inst.a] >= cpcnt &&
+                          inst.b >= 0 && g_mc_static[inst.b] == 0 && g_mc_base[inst.b] == -2 {
+                    // Only allow Add(local_slot_ptr, ConstI) as strictly local
+                    var is_ci: bool = false
+                    var ck: i64 = k - 1
+                    while ck >= 0 && ck >= k - 8 {
+                        let cop = g_ir[start + ck].op
+                        if cop == IROp.Label { break }
+                        if inst_has_vreg_dst(cop) && g_ir[start + ck].dst == inst.b { is_ci = (cop == IROp.ConstI); break }
+                        ck -= 1
+                    }
+                    if is_ci { cand = g_mc_base[inst.a] }
+                }
+                if g_mc_base[d] == -1 {
+                    g_mc_base[d] = cand
+                    chg = true
+                } else if g_mc_base[d] != cand && g_mc_base[d] != -2 {
+                    g_mc_base[d] = -2
+                    chg = true
+                }
+            }
+            k += 1
+        }
+        if !chg { converged = true; break }
+        iter += 1
+    }
+    if !converged { return false }
+
+    // Verify no direct write/escape of param_si AND no potentially-aliasing external write in callee
     var k: i64 = 0
     while k < cnt {
         let inst = &g_ir[start + k]
         let op = inst.op
-        if op == IROp.LeaLocal && inst.imm == param_si && inst.dst >= 0 {
-            g_mc_static[inst.dst] = 1
-        } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
-                  inst.dst >= 0 && inst.a >= 0 && g_mc_static[inst.a] != 0 {
-            g_mc_static[inst.dst] = 1
-        } else if (op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero ||
-                   (op >= IROp.AtomicStore && op <= IROp.AtomicCas)) &&
-                  inst.a >= 0 && g_mc_static[inst.a] != 0 {
+        if op == IROp.Nop { k += 1; continue }
+        if op == IROp.Arg && inst.a >= 0 && g_mc_static[inst.a] != 0 { return false }
+        if op == IROp.SlotStore && inst.a >= 0 && g_mc_static[inst.a] != 0 { return false }
+        if op == IROp.Ret && inst.a >= 0 && g_mc_static[inst.a] != 0 { return false }
+        if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm ||
+           (op >= IROp.AtomicStore && op <= IROp.AtomicCas) {
             return false
-        } else if op == IROp.Arg && inst.a >= 0 && g_mc_static[inst.a] != 0 && type_is_ptr(inst.tid) {
-            return false
-        } else if op == IROp.SlotStore && inst.a >= 0 && g_mc_static[inst.a] != 0 {
-            return false
+        }
+        if op == IROp.Call {
+            if inst.sret >= 0 && g_mc_static[inst.sret] != 0 { return false }
+            if !(inst.imm >= 0 && inst.imm < g_func_cnt && g_funcs[inst.imm].is_runtime_fn != 0) {
+                return false
+            }
+        }
+        if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero {
+            if inst.a >= 0 && g_mc_static[inst.a] != 0 { return false }
+            if op == IROp.Store && inst.b >= 0 && g_mc_static[inst.b] != 0 { return false }
+            if op == IROp.StoreIdx && inst.sret >= 0 && g_mc_static[inst.sret] != 0 { return false }
+            // Must write provably ONLY to a non-param local slot of callee (cannot alias caller's aggregate)
+            if inst.a < 0 || g_mc_base[inst.a] < cpcnt { return false }
         }
         k += 1
     }

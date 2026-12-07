@@ -453,19 +453,11 @@ fn opt_slp_v4_loop_once(fi: i64) -> i64 {
 
                     var res_v: i64 = -1
                     if bop == IROp.Rol {
-                        let t1 = tmp_vc; tmp_vc += 1
-                        let t2 = tmp_vc; tmp_vc += 1
                         res_v = tmp_vc; tmp_vc += 1
-                        if !opt_slp4_emit(d, IROp.VShlI, t1, v_a, -1, bimm) ||
-                           !opt_slp4_emit(d, IROp.VShrI, t2, v_a, -1, 32 - bimm) ||
-                           !opt_slp4_emit(d, IROp.VOr, res_v, t1, t2, 0) { ok = false; break }
+                        if !opt_slp4_emit(d, IROp.VRolI, res_v, v_a, -1, bimm & 31) { ok = false; break }
                     } else if bop == IROp.Ror {
-                        let t1 = tmp_vc; tmp_vc += 1
-                        let t2 = tmp_vc; tmp_vc += 1
                         res_v = tmp_vc; tmp_vc += 1
-                        if !opt_slp4_emit(d, IROp.VShrI, t1, v_a, -1, bimm) ||
-                           !opt_slp4_emit(d, IROp.VShlI, t2, v_a, -1, 32 - bimm) ||
-                           !opt_slp4_emit(d, IROp.VOr, res_v, t1, t2, 0) { ok = false; break }
+                        if !opt_slp4_emit(d, IROp.VRolI, res_v, v_a, -1, (32 - bimm) & 31) { ok = false; break }
                     } else if bop == IROp.Shl || bop == IROp.Shr || bop == IROp.Sar {
                         var vop = IROp.VShlI
                         if bop == IROp.Shr { vop = IROp.VShrI }
@@ -676,26 +668,24 @@ fn opt_loop_field_promote_once(fi: i64) -> i64 {
             if op == IROp.Nop { k += 1; continue }
             if op == IROp.Load || op == IROp.Store {
                 let sz = type_sizeof(inst.tid)
-                if inst.a < 0 || sz <= 0 || g_lp_def[inst.a] != 0 || g_opt_def_cnt[inst.a] != 1 {
+                if inst.a < 0 || sz <= 0 || g_lp_def[inst.a] != 0 || g_opt_def_cnt[inst.a] > 1 {
                     ok = false; break
                 }
                 if base_p < 0 { base_p = inst.a }
                 else if base_p != inst.a { ok = false; break }
-                // Find or insert field (inst.imm, sz) verifying zero partial overlap
+                // Find or insert field (inst.imm, sz); disqualify only overlapping/mixed-width fields
                 var fi_idx: i64 = -1
+                var has_ov: bool = false
                 var fi_i: i64 = 0
                 while fi_i < nf {
-                    if f_imm[fi_i] == inst.imm {
-                        if f_tid[fi_i] != inst.tid || f_sz[fi_i] != sz { ok = false; break }
+                    if f_imm[fi_i] == inst.imm && f_tid[fi_i] == inst.tid && f_sz[fi_i] == sz {
                         fi_idx = fi_i
-                        break
-                    }
-                    if !(inst.imm + sz <= f_imm[fi_i] || f_imm[fi_i] + f_sz[fi_i] <= inst.imm) {
-                        ok = false; break
+                    } else if !(inst.imm + sz <= f_imm[fi_i] || f_imm[fi_i] + f_sz[fi_i] <= inst.imm) {
+                        f_scnt[fi_i] = 99
+                        has_ov = true
                     }
                     fi_i += 1
                 }
-                if !ok { break }
                 if fi_idx < 0 {
                     if nf >= 48 { ok = false; break }
                     fi_idx = nf
@@ -710,8 +700,9 @@ fn opt_loop_field_promote_once(fi: i64) -> i64 {
                     f_direct[nf] = 0
                     nf += 1
                 }
+                if has_ov { f_scnt[fi_idx] = 99 }
                 if op == IROp.Load {
-                    if inst.dst < 0 || g_opt_def_cnt[inst.dst] != 1 { ok = false; break }
+                    if inst.dst < 0 || g_opt_def_cnt[inst.dst] != 1 { f_scnt[fi_idx] = 99 }
                     f_lcnt[fi_idx] += 1
                     f_lk[fi_idx] = k
                 } else {
@@ -725,36 +716,138 @@ fn opt_loop_field_promote_once(fi: i64) -> i64 {
         }
         if !ok || base_p < 0 || nf == 0 { h += 1; continue }
 
-        // Check promotable fields: f_scnt == 1 && (f_lcnt == 0 || (f_lcnt == 1 && f_lk < f_sk))
-        var prom_cnt: i64 = 0
-        var fi_i: i64 = 0
-        while fi_i < nf {
-            if f_scnt[fi_i] == 1 && (f_lcnt[fi_i] == 0 || (f_lcnt[fi_i] == 1 && f_lk[fi_i] < f_sk[fi_i])) {
-                f_vreg[fi_i] = vc
-                vc += 1
-                prom_cnt += 1
-                // Check if loaded vreg is ONLY used inside (f_lk .. f_sk] -> direct substitution (no Mov!)
-                if f_lcnt[fi_i] == 1 {
-                    let lv = g_ir[start + f_lk[fi_i]].dst
-                    let sk = f_sk[fi_i]
-                    var direct: i64 = 1
-                    k = 0
-                    while k < cnt {
-                        if k <= h || k > sk {
-                            let ui = &g_ir[start + k]
-                            if ui.op != IROp.Nop {
-                                if ui.a == lv || ui.b == lv || ui.sret == lv ||
-                                   (inst_uses_aux_vreg(ui) && ui.aux == lv) {
-                                    direct = 0; break
+        // Register-budgeted field promotion: count existing loop-carried & loop-invariant live vregs
+        // against target register file capacity so promotion never causes register-spill thrashing.
+        var max_fp_live: i64 = 9
+        var max_gpr_live: i64 = 7
+        if g_target_arch == ARCH_AARCH64 {
+            max_fp_live = 18
+            max_gpr_live = 14
+        } else if g_target_os == OS_WINDOWS {
+            max_fp_live = 7
+            max_gpr_live = 6
+        }
+        var exist_fp: i64 = 0
+        var exist_gpr: i64 = 0
+        // Reuse g_lp_def (> 0 for loop-defined, 0 for invariant; mark -1 once counted)
+        k = h + 1
+        while k <= be {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop {
+                if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                    let dv = inst.dst
+                    if g_lp_def[dv] > 0 && g_opt_def_cnt[dv] > g_lp_def[dv] {
+                        if type_is_xmm(inst.tid) { exist_fp += 1 } else { exist_gpr += 1 }
+                        g_lp_def[dv] = -1
+                    }
+                }
+                var uvs: [4]i64
+                uvs[0] = inst.a; uvs[1] = inst.b; uvs[2] = inst.sret; uvs[3] = -1
+                if inst_uses_aux_vreg(inst) { uvs[3] = inst.aux }
+                var ui0: i64 = 0
+                while ui0 < 4 {
+                    let uv = uvs[ui0]
+                    if uv >= 0 && uv < vc && g_lp_def[uv] == 0 {
+                        g_lp_def[uv] = -1
+                        var utid: i64 = TID_I64
+                        var is_imm_c: bool = false
+                        if g_opt_def_cnt[uv] == 1 {
+                            let udi = g_opt_def_idx[uv]
+                            if udi >= 0 {
+                                let uop = g_ir[start + udi].op
+                                utid = g_ir[start + udi].tid
+                                if uop == IROp.ConstI || uop == IROp.ConstF { is_imm_c = true }
+                            } else {
+                                // Unmodified function parameter: check slot type
+                                let sstart_f = g_funcs[fi].slot_start
+                                let scnt_f = g_funcs[fi].slot_count
+                                var psi: i64 = 0
+                                while psi < scnt_f {
+                                    if g_all_slots[sstart_f + psi].home_vreg == uv {
+                                        utid = g_all_slots[sstart_f + psi].type_id
+                                        break
+                                    }
+                                    psi += 1
                                 }
                             }
                         }
-                        k += 1
+                        if !is_imm_c && g_opt_use_cnt[uv] >= 1 {
+                            if type_is_xmm(utid) { exist_fp += 1 } else { exist_gpr += 1 }
+                        }
                     }
-                    f_direct[fi_i] = direct
+                    ui0 += 1
                 }
             }
+            k += 1
+        }
+        var fp_budget = max_fp_live - exist_fp
+        if fp_budget < 0 { fp_budget = 0 }
+        var gpr_budget = max_gpr_live - exist_gpr
+        if gpr_budget < 0 { gpr_budget = 0 }
+
+        // Score eligible fields by loop access frequency & load use count, then promote highest-value within budget
+        var f_score: [48]i64
+        var f_elig: [48]i64
+        var fi_i: i64 = 0
+        while fi_i < nf {
+            f_elig[fi_i] = 0
+            f_score[fi_i] = 0
+            if f_scnt[fi_i] == 1 && (f_lcnt[fi_i] == 0 || (f_lcnt[fi_i] == 1 && f_lk[fi_i] < f_sk[fi_i])) {
+                f_elig[fi_i] = 1
+                var sc = f_lcnt[fi_i] * 16 + f_scnt[fi_i] * 8
+                if f_lcnt[fi_i] == 1 {
+                    let lv = g_ir[start + f_lk[fi_i]].dst
+                    if lv >= 0 && lv < vc { sc += g_opt_use_cnt[lv] * 4 }
+                }
+                f_score[fi_i] = sc
+            }
             fi_i += 1
+        }
+
+        var prom_cnt: i64 = 0
+        while fp_budget > 0 || gpr_budget > 0 {
+            var best_f: i64 = -1
+            var best_sc: i64 = -1
+            fi_i = 0
+            while fi_i < nf {
+                if f_elig[fi_i] != 0 {
+                    let is_fp_f = type_is_xmm(f_tid[fi_i])
+                    if (is_fp_f && fp_budget > 0) || (!is_fp_f && gpr_budget > 0) {
+                        if f_score[fi_i] > best_sc {
+                            best_sc = f_score[fi_i]
+                            best_f = fi_i
+                        }
+                    }
+                }
+                fi_i += 1
+            }
+            if best_f < 0 { break }
+            f_elig[best_f] = 0
+            if type_is_xmm(f_tid[best_f]) { fp_budget -= 1 } else { gpr_budget -= 1 }
+            f_vreg[best_f] = vc
+            vc += 1
+            prom_cnt += 1
+            // Check if loaded vreg is ONLY used inside (f_lk .. f_sk] -> direct substitution (no Mov!)
+            if f_lcnt[best_f] == 1 {
+                let lv = g_ir[start + f_lk[best_f]].dst
+                let sk = f_sk[best_f]
+                var direct: i64 = 1
+                k = 0
+                while k < cnt {
+                    if k <= h || k > sk {
+                        let ui = &g_ir[start + k]
+                        if ui.op != IROp.Nop {
+                            if ui.a == lv || ui.b == lv || ui.sret == lv ||
+                               (inst_uses_aux_vreg(ui) && ui.aux == lv) {
+                                direct = 0; break
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                f_direct[best_f] = direct
+            }
         }
         if prom_cnt == 0 { h += 1; continue }
 
