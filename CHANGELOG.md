@@ -1,5 +1,26 @@
 # Changelog
 
+## 26.2.1.3 (2026-12-07)
+
+### Compiler Optimizations & Code Generation
+- **IR & backend primitives (`compiler/ir/`, `compiler/frontend/`, `compiler/x64/`, `compiler/arm64/`, `compiler/mem_rt/`):** added `u8x16.min` (`IROp.VMinU8`, baseline SSE2 `pminub` / ARMv8.0-A NEON `umin.16b`), `IROp.VRolI` vector rotates, `VInsert(lane=2)` high-half packing (`unpckhpd` / ARMv8.0-A `trn2.2d`), and checked `@rep_movsb`/`@rep_stosb` intrinsics (`AsmOp.RepMovsb`/`AsmOp.RepStosb`, rejecting `*const` destinations and emitting guarded `NullTrap`, `BoundsTrap`, and `MemCheckRange` checks under runtime memory verification).
+- **Optimizer passes (`compiler/opt/`):**
+  - Added 4-way scalar unroll-and-jam (`opt_unroll_jam_scalar_once` in `loop_unroll.fsc`) with parameter-slot protection, pre-write read validation, and IV-escape guards.
+  - Extended `f64x2` SLP (`slp_f64x2.fsc`) with multi-use root-store vectorization, `VExtract` leaf reuse, RAW disjointness verification for sunk stores, and `VInsert(VExtract, VExtract)` → `unpcklpd`/`unpckhpd`/`Mov` folding (`opt_slp_fold_extract_insert_fn`).
+  - Added loop-site-only single-caller inlining (`inline.fsc`) with fixpoint readonly-aggregate verification and cloned aggregate-parameter `Memcpy` for mutable value arguments.
+  - Added Kind-11 LICM base-offset reassociation (`licm.fsc`, emitted cleanly post-`gpass` so `opt_aff_clone0` never reads mutated IR), unmodified-parameter and fault-free proof hoisting, and guarded `opt_spatial_check_hoist_once` (`range_spec.fsc`) against hoisting `FetchBounds` into self-recursive TRE prologues.
+  - Extended `sroa_mem2reg.fsc` with padded-struct `Memcpy` disqualification fixpoint, `cfg_cleanup.fsc` with O(N) orphan-label-gated CFG reachability and `IROp.Switch` label ref counting, and `ifconv_switch.fsc`/`scalar_simp.fsc` with tighter folding.
+- **Register allocation & x86-64 codegen (`compiler/ra/`, `compiler/x64/`):** added Form-C switch-leaf shrink-wrapping (`ra/efast.fsc`, `x64/codegen_fn.fsc`), same-BB disjoint spilled `Load(base, imm)` rematerialization (`ra/allocator.fsc`) with adjacent `VInsert` `movups` fusion, commutative `ax < 0 && bx >= 0` spill-fold operand swap, adjacent-instruction XMM0 spill caching, `u8` `cmpb` load folding, and 32-bit `BypassSlowDivision`.
+- **Compile-time & auditor throughput (`compiler/core/mem_io.fsc`, `compiler/audit/`, `compiler/mem_rt/`):** widened `mem_zero`, `mem_copy`, `ma_fill_i64`, and `ma_fill_u64` to 64B/iter baseline `u8x16` SIMD loops, converted `audit_summarize_one`'s 22-way vreg init loop to sequential fills, accelerated DAG audit flow and live-only `mem_rt` prescans (with `mem_rt_prepare_leafns` ordered before the `addr_taken` scan).
+
+### Standard Library
+- **`std.sync` (`std/sync.fsc`):** replaced `Channel[T]` with a cache-line-0 adaptive spin-mutex ring with single-flight futex wakeups, `cap > 1073741824` overflow checks, and coalesced lock-held control reads for fast `strict`/`verified`/`provenance`/`tsan` checking.
+- **`std.mem` (`std/mem.fsc`):** accelerated `str_len` with 64B/iter `u8x16.min` SIMD scanning and added CPUID-gated ERMS `@rep_movsb`/`@rep_stosb` bulk copy/set paths with Zen 4KB-alias guards and `--memory=fast` null guards.
+
+### Documentation & Benchmarks
+- Documented FicshScript's memory-verified philosophy and `--memory=verified` tier across `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `docs/`.
+- Updated the unified 6-release (`v26.1.0.1` → `v26.2.1.3`) 24-workload evolution suite, extended toolchain suite, and chart (`assets/benchmark_26_2_1_3_evolution.png`): default `-O2 --memory=fast` improved from `0.90x` to `0.80x` Clang 23.1 `-O3` (`3.45x` faster than `v26.1.0.1`, with all 6 domains below `1.00x`: `Numeric 0.94x`, `Int 0.97x`, `Data Structs 0.72x`, `Strings 0.96x`, `Alloc 0.81x`, `MT & Net 0.51x`), `--memory=off` to `0.81x`, `--memory=verified` at `0.99x`, `--memory=strict` at `1.03x`, `--memory=provenance` at `1.06x`, and `--memory=tsan` on `18_mt_channel_pipeline` to `49.5 ms` (`32.3x` faster than Clang TSan).
+
 ## 26.2.1.2 (2026-12-07)
 
 ### Static Memory Audit Fixes
