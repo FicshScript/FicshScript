@@ -9,7 +9,7 @@
 # Tiered runtime memory verification regression suite (fast, strict, provenance, off).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FICSHC="$ROOT/build/ficshc"
+FICSHC="${FICSHC:-$ROOT/build/ficshc}"
 TMP="$ROOT/build/rt_tmp"
 mkdir -p "$TMP"
 PASS=0
@@ -519,6 +519,180 @@ fn main() -> i64 {
     heap_free(p)
     return 0
 }'
+
+# === v26.2.1.2 regressions (Bugs 7, 8, 9) ===
+
+# Bug 7: reused fd from raw @syscall (memfd_create + socketpair) after os_open/defer os_close must not false-trap
+# in --memory=fast or --memory=strict, while __ficsh_rt_res_use actually runs on write_fd_helper.
+BUG7_SRC='import std.os
+@inline(never)
+fn open_ro(path: *const u8) -> i64 {
+    return os_open(path, OS_O_RDONLY, 0)
+}
+@inline(never)
+fn read_file_like_core(path: *const u8, out: *u8, cap: i64) -> i64 {
+    let fd = open_ro(path)
+    if fd < 0 { return -1 }
+    defer os_close(fd)
+    var total: i64 = 0
+    while true {
+        let n = os_read(fd, out + total, cap - total)
+        if n < 0 { return -2 }
+        if n == 0 { break }
+        if total + n > cap { return -3 }
+        total += n
+    }
+    return total
+}
+@inline(never)
+fn write_fd_helper(fd: i64, p: *const u8, n: i64) -> i64 {
+    return os_write(fd, p, n)
+}
+fn main() -> i32 {
+    var tmp: [16]u8
+    let r = read_file_like_core("/dev/null", &tmp[0], 16)
+    if r < 0 { return 1 }
+    var mfd: i64 = -1
+    when arch == "aarch64" {
+        mfd = @syscall(279, "bug7" as *const u8, 0)
+    } else {
+        mfd = @syscall(319, "bug7" as *const u8, 0)
+    }
+    if mfd < 0 { return 2 }
+    var msg: [4]u8
+    msg[0] = 65u8; msg[1] = 66u8; msg[2] = 67u8; msg[3] = 10u8
+    let w1 = write_fd_helper(mfd, &msg[0], 4)
+    if w1 != 4 { let _ = os_close(mfd); return 3 }
+    let _ = os_close(mfd)
+    let r2 = read_file_like_core("/dev/null", &tmp[0], 16)
+    if r2 < 0 { return 4 }
+    var sv: [2]i32
+    sv[0] = -1i32; sv[1] = -1i32
+    var sp: i64 = -1
+    when arch == "aarch64" {
+        sp = @syscall(199, 1, 1, 0, &sv[0])
+    } else {
+        sp = @syscall(53, 1, 1, 0, &sv[0])
+    }
+    if sp != 0 { return 5 }
+    let w2 = write_fd_helper(sv[0] as i64, &msg[0], 4)
+    if w2 != 4 {
+        let _ = os_close(sv[0] as i64)
+        let _ = os_close(sv[1] as i64)
+        return 6
+    }
+    var got: [4]u8
+    let n2 = os_read(sv[1] as i64, &got[0], 4)
+    let _ = os_close(sv[0] as i64)
+    let _ = os_close(sv[1] as i64)
+    if n2 != 4 || got[0] != 65u8 { return 7 }
+    return 0
+}'
+expect_pass "v26_2_1_2_bug7_reused_fd_o0_fast" "-O0 --memory=fast --mem-warnings-as-errors" "$BUG7_SRC"
+expect_pass "v26_2_1_2_bug7_reused_fd_o0_strict" "-O0 --memory=strict --mem-warnings-as-errors" "$BUG7_SRC"
+expect_pass "v26_2_1_2_bug7_reused_fd_o2_fast" "-O2 --memory=fast --mem-warnings-as-errors" "$BUG7_SRC"
+expect_pass "v26_2_1_2_bug7_reused_fd_o2_strict" "-O2 --memory=strict --mem-warnings-as-errors" "$BUG7_SRC"
+if command -v nm >/dev/null 2>&1; then
+    printf "%s\n" "$BUG7_SRC" > "$TMP/bug7_sym.fsc"
+    if "$FICSHC" -O2 --memory=fast "$TMP/bug7_sym.fsc" -o "$TMP/bug7_sym.bin" 2>/dev/null && \
+       nm "$TMP/bug7_sym.bin" 2>/dev/null | grep -q "__ficsh_rt_res_use" && \
+       nm "$TMP/bug7_sym.bin" 2>/dev/null | grep -q "__ficsh_rt_res_acq" && \
+       nm "$TMP/bug7_sym.bin" 2>/dev/null | grep -q "__ficsh_rt_res_rel"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [v26_2_1_2_bug7_res_use_present]: expected __ficsh_rt_res_{acq,rel,use} in binary"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
+# Bug 8: -O2 inlined close helper must not free tracked allocation through heap_free_unguarded
+BUG8_SRC='import std.mem
+struct Inner { limit: i64, }
+struct Obj { g: *Inner, a: i64, }
+fn obj_new() -> *Obj {
+    let g = heap_alloc(sizeof(Inner)) as *Inner
+    if g == null { return null as *Obj }
+    let o = heap_alloc(sizeof(Obj)) as *Obj
+    if o == null {
+        heap_free(g as *u8)
+        return null as *Obj
+    }
+    g.limit = 0
+    o.g = g
+    o.a = 0
+    return o
+}
+fn obj_close(o: *Obj) {
+    if o == null { return }
+    heap_free(o.g as *u8)
+    heap_free(o as *u8)
+}
+fn obj_setup(o: *Obj, k: i64) -> i64 { if k < 0 { return 1 } o.a = k; return 0 }
+fn obj_open(k: i64) -> *Obj {
+    let o = obj_new()
+    if o == null { return null as *Obj }
+    if obj_setup(o, k) != 0 {
+        obj_close(o)
+        return null as *Obj
+    }
+    return o
+}
+fn main() -> i32 {
+    let o = obj_open(3)
+    if o == null { return 2 }
+    let v = o.a
+    obj_close(o)
+    let b = obj_open(-1)
+    if b != null {
+        obj_close(b)
+        return 3
+    }
+    if v != 3 { return 1 }
+    return 0
+}'
+expect_pass "v26_2_1_2_bug8_o2_strict" "-O2 --memory=strict --mem-warnings-as-errors" "$BUG8_SRC"
+expect_pass "v26_2_1_2_bug8_o2_provenance" "-O2 --memory=provenance --mem-warnings-as-errors" "$BUG8_SRC"
+expect_pass "v26_2_1_2_bug8_o2_verified" "-O2 --memory=verified --mem-warnings-as-errors" "$BUG8_SRC"
+
+# Bug 8 Negative: real leaked block at -O2 in strict, provenance, and verified is still reported
+BUG8_NEG_SRC='import std.mem
+fn main() -> i32 {
+    let p = heap_alloc(24)
+    if p == null { return 1 }
+    p[0] = 7u8
+    if p[0] != 7u8 { return 2 }
+    return 0
+}'
+expect_trap "v26_2_1_2_bug8_neg_real_leak_strict" "-O2 --memory=strict --no-mem-audit" "leaked 24 bytes" "$BUG8_NEG_SRC"
+expect_trap "v26_2_1_2_bug8_neg_real_leak_provenance" "-O2 --memory=provenance --no-mem-audit" "leaked 24 bytes" "$BUG8_NEG_SRC"
+expect_trap "v26_2_1_2_bug8_neg_real_leak_verified" "-O2 --memory=verified --no-mem-audit" "leaked 24 bytes" "$BUG8_NEG_SRC"
+
+# Bug 9: >512 functions compiled with --no-mem-audit at -O2 --memory=strict must not read g_ma_sum_* OOB
+BUG9_FILE="$TMP/v26_2_1_2_bug9_600fns.fsc"
+{
+    echo 'import std.mem'
+    i=0
+    while [ "$i" -lt 600 ]; do
+        echo "fn f_${i}(x: i64) -> i64 { return x + ${i} }"
+        i=$((i + 1))
+    done
+    echo 'fn main() -> i32 {'
+    echo '    let p = heap_alloc(32)'
+    echo '    if p == null { return 1 }'
+    echo '    p[0] = (f_599(1) - 600) as u8'
+    echo '    let v = p[0] as i32'
+    echo '    heap_free(p)'
+    echo '    return v'
+    echo '}'
+} > "$BUG9_FILE"
+b9_out=$("$FICSHC" -O2 --no-mem-audit --memory=strict "$BUG9_FILE" -o "$TMP/v26_2_1_2_bug9.bin" 2>&1)
+b9_rc=$?
+if [ "$b9_rc" -eq 0 ] && "$TMP/v26_2_1_2_bug9.bin"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL [v26_2_1_2_bug9_no_mem_audit_over_512_fns]: rc=$b9_rc out=$b9_out"
+    FAIL=$((FAIL + 1))
+fi
 
 rm -rf "$TMP"
 echo "Runtime Memory Verification Suite: $PASS passed, $FAIL failed"

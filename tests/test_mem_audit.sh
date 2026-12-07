@@ -493,6 +493,403 @@ fn main() -> i32 {
     return 0
 }'
 
+# === v26.2.1.2 regressions (Bugs 1-6 positive & negative) ===
+
+# Bug 1 Positive: helper-returned arena (region) blocks through helper chains never count as leaked/overwritten
+expect_std_run_matrix "v26_2_1_2_bug1_arena_helper_chain" 'import std.mem
+struct Parser { a: *Arena, pos: i64, }
+struct Node { tag: i64, text: *u8, }
+fn p_alloc_str(p: *Parser, n: i64) -> *u8 {
+    let s = arena_push(p.a, n, 8)
+    if s == null { return null as *u8 }
+    s[0] = 65u8
+    return s
+}
+fn p_alloc_node(p: *Parser) -> *Node {
+    let m = arena_push(p.a, sizeof(Node), 8)
+    if m == null { return null as *Node }
+    let nd = m as *Node
+    nd.tag = 0
+    nd.text = null as *u8
+    return nd
+}
+fn parse_value(p: *Parser, count: i64) -> *Node {
+    var last: *Node = null as *Node
+    for i in 0..count {
+        let s = p_alloc_str(p, 16)
+        if s == null { return null as *Node }
+        let nd = p_alloc_node(p)
+        if nd == null { return null as *Node }
+        if i == 5 { return null as *Node }
+        nd.tag = i + 1
+        nd.text = s
+        last = nd
+    }
+    return last
+}
+fn main() -> i32 {
+    var a: Arena
+    arena_init(&a, 4096)
+    defer arena_destroy(&a)
+    var p = Parser { a: &a, pos: 0 }
+    let nd = parse_value(&p, 3)
+    if nd == null || nd.tag != 3 || nd.text[0] != 65u8 { return 1 }
+    let early = parse_value(&p, 8)
+    if early != null { return 2 }
+    return 0
+}'
+
+# Bug 1 Negative: real leak of a heap (not arena) block returned by a helper is still caught
+expect_std_err "v26_2_1_2_neg1_heap_helper_leak" "-O2 --mem-warnings-as-errors" "memory leak" 'import std.mem
+fn make_heap_str(n: i64) -> *u8 {
+    let s = heap_alloc(n)
+    if s == null { return null as *u8 }
+    s[0] = 65u8
+    return s
+}
+fn parse_bad(flag: i64) -> i64 {
+    let s = make_heap_str(16)
+    if s == null { return -1 }
+    if flag != 0 { return -2 }
+    let v = s[0] as i64
+    heap_free(s)
+    return v
+}
+fn main() -> i32 {
+    let _ = parse_bad(1)
+    return 0
+}'
+
+# Bug 2 Positive: constructor whose outer object owns an inner block + 2-hop close helper
+expect_std_run_matrix "v26_2_1_2_bug2_owner_inner_state" 'import std.mem
+struct GState { mainthread: *LState, limit: i64, }
+struct LState { g: *GState, val: i64, }
+fn le_newstate() -> *LState {
+    let g = heap_alloc(sizeof(GState)) as *GState
+    if g == null { return null as *LState }
+    let L = heap_alloc(sizeof(LState)) as *LState
+    if L == null {
+        heap_free(g as *u8)
+        return null as *LState
+    }
+    g.mainthread = L
+    g.limit = 1024
+    L.g = g
+    L.val = 42
+    return L
+}
+fn le_close_state(L: *LState) {
+    let g = L.g
+    let mt = g.mainthread
+    heap_free(g as *u8)
+    heap_free(mt as *u8)
+}
+fn le_close(L: *LState) {
+    if L == null { return }
+    le_close_state(L)
+}
+fn state_new() -> *LState {
+    return le_newstate()
+}
+fn state_close(L: *LState) {
+    le_close(L)
+}
+fn main() -> i32 {
+    let L = state_new()
+    if L == null { return 1 }
+    let v = L.val + L.g.limit
+    state_close(L)
+    if v != 1066 { return 2 }
+    return 0
+}'
+
+# Bug 2 Negative: inner block allocated in constructor that is never stored or freed is still caught
+expect_std_err "v26_2_1_2_neg2_inner_block_leaked" "-O2 --mem-warnings-as-errors" "memory leak" 'import std.mem
+struct Inner { x: i64, }
+struct Outer { tag: i64, }
+fn bad_new() -> *Outer {
+    let g = heap_alloc(sizeof(Inner)) as *Inner
+    if g == null { return null as *Outer }
+    g.x = 7
+    let o = heap_alloc(sizeof(Outer)) as *Outer
+    if o == null {
+        heap_free(g as *u8)
+        return null as *Outer
+    }
+    o.tag = g.x
+    return o
+}
+fn main() -> i32 {
+    let o = bad_new()
+    if o == null { return 1 }
+    heap_free(o as *u8)
+    return 0
+}'
+
+# Bug 3 Positive: objects kept in a dynamically indexed local pointer array (f_local_pointer_array)
+expect_std_run_matrix "v26_2_1_2_bug3_local_pointer_array" 'import std.mem
+struct Req { id: i64, }
+fn req_new(id: i64) -> *Req {
+    if id > 100 { return null as *Req }
+    let m = heap_alloc(sizeof(Req))
+    if m == null { return null as *Req }
+    let r = m as *Req
+    r.id = id
+    return r
+}
+fn req_free(r: *Req) { if r != null { heap_free(r as *u8) } }
+fn submit_all(first: i64, n: i64) -> i64 {
+    var kids: [4]*Req
+    for i in 0..4 { kids[i] = null as *Req }
+    var nk: i64 = 0
+    var k: i64 = 0
+    while k < n && nk < 4 {
+        let r = req_new(first + k)
+        if r == null {
+            for i in 0..nk { req_free(kids[i]) }
+            return -1
+        }
+        kids[nk] = r
+        nk += 1
+        k += 1
+    }
+    var sum: i64 = 0
+    for i in 0..nk {
+        sum += kids[i].id
+        req_free(kids[i])
+    }
+    return sum
+}
+fn main() -> i32 {
+    if submit_all(1, 3) != 6 { return 1 }
+    if submit_all(99, 3) != -1 { return 2 }
+    return 0
+}'
+
+# Bug 3 Negative: constant array slot overwritten without freeing first allocation is still caught
+expect_std_err "v26_2_1_2_neg3_array_slot_overwrite_leak" "-O2 --mem-warnings-as-errors" "memory leak" 'import std.mem
+struct Req { id: i64, }
+fn req_new(id: i64) -> *Req {
+    let m = heap_alloc(sizeof(Req))
+    if m == null { return null as *Req }
+    let r = m as *Req
+    r.id = id
+    return r
+}
+fn bad_overwrite() -> i64 {
+    var kids: [4]*Req
+    kids[0] = req_new(1)
+    if kids[0] == null { return -1 }
+    kids[0] = req_new(2)
+    if kids[0] == null { return -2 }
+    let v = kids[0].id
+    heap_free(kids[0] as *u8)
+    return v
+}
+fn main() -> i32 {
+    let _ = bad_overwrite()
+    return 0
+}'
+
+# Bug 4 Positive: heap pointers stored in a struct pushed into a Vec by value (h_struct_pushed_into_vec)
+expect_std_run_matrix "v26_2_1_2_bug4_struct_pushed_into_vec" 'import std.mem
+import std.collections
+struct Job { url: *u8, key: *u8, }
+fn dup(n: i64) -> *u8 {
+    let m = heap_alloc(n)
+    if m == null { return null as *u8 }
+    m[0] = 0 as u8
+    return m
+}
+fn queue(jobs: *Vec[Job]) -> i64 {
+    var job: Job
+    job.url = dup(8)
+    job.key = dup(8)
+    let before = jobs.len
+    if job.url != null && job.key != null { vec_push[Job](jobs, job) }
+    if jobs.len == before {
+        if job.url != null { heap_free(job.url) }
+        if job.key != null { heap_free(job.key) }
+        return -1
+    }
+    return 0
+}
+fn main() -> i32 {
+    var jobs: Vec[Job]
+    vec_init[Job](&jobs, 4)
+    let rc = queue(&jobs)
+    for i in 0..jobs.len {
+        heap_free(jobs.data[i].url)
+        heap_free(jobs.data[i].key)
+    }
+    vec_free[Job](&jobs)
+    if rc != 0 { return 1 }
+    return 0
+}'
+
+# Bug 4 Negative: container push that copies the struct and then frees the strings is caught
+expect_std_err "v26_2_1_2_neg4_push_then_free_strings" "-O2 --mem-warnings-as-errors" "double-free\|use-after-free" 'import std.mem
+import std.collections
+struct Job { url: *u8, key: *u8, }
+fn bad_push(jobs: *Vec[Job], j: Job) {
+    vec_push[Job](jobs, j)
+    if j.url != null { heap_free(j.url) }
+    if j.key != null { heap_free(j.key) }
+}
+fn main() -> i32 {
+    var jobs: Vec[Job]
+    vec_init[Job](&jobs, 4)
+    var job: Job
+    job.url = heap_alloc(8)
+    job.key = heap_alloc(8)
+    if job.url == null || job.key == null {
+        if job.url != null { heap_free(job.url) }
+        if job.key != null { heap_free(job.key) }
+        vec_free[Job](&jobs)
+        return 1
+    }
+    job.url[0] = 1u8
+    job.key[0] = 2u8
+    bad_push(&jobs, job)
+    heap_free(job.url)
+    vec_free[Job](&jobs)
+    return 0
+}'
+
+# Bug 5 Positive: idempotent free-and-null helper called on failure and again by caller (g_free_and_null_twice)
+expect_std_run_matrix "v26_2_1_2_bug5_free_and_null_twice" 'import std.mem
+struct Entry { text: *u8, files: *u8, n: i64, }
+fn entry_free(e: *Entry) {
+    if e.text != null { heap_free(e.text) }
+    e.text = null as *u8
+    if e.files != null { heap_free(e.files) }
+    e.files = null as *u8
+    e.n = 0
+}
+fn entry_set_files(e: *Entry, n: i64) -> bool {
+    if n <= 0 { return true }
+    e.files = heap_alloc(n)
+    if e.files == null || n > 64 {
+        entry_free(e)
+        return false
+    }
+    e.n = n
+    return true
+}
+fn add(n: i64) -> i64 {
+    var e: Entry
+    mem_set_bytes((&e) as *u8, 0 as u8, sizeof(Entry))
+    e.text = heap_alloc(16)
+    if e.text == null { return -2 }
+    if !entry_set_files(&e, n) {
+        entry_free(&e)
+        return -1
+    }
+    let got = e.n
+    entry_free(&e)
+    return got
+}
+fn main() -> i32 {
+    if add(8) != 8 { return 1 }
+    if add(100) != -1 { return 2 }
+    return 0
+}'
+
+# Bug 5 Negative: real second free when helper does NOT null the field is still caught
+expect_std_err "v26_2_1_2_neg5_free_without_null_twice" "-O2 --mem-warnings-as-errors" "double-free" 'import std.mem
+struct Entry { text: *u8, files: *u8, n: i64, }
+fn entry_free_bad(e: *Entry) {
+    if e.text != null { heap_free(e.text) }
+    if e.files != null { heap_free(e.files) }
+    e.n = 0
+}
+fn entry_set_files_bad(e: *Entry, n: i64) -> bool {
+    if n <= 0 { return true }
+    e.files = heap_alloc(n)
+    if e.files == null || n > 64 {
+        entry_free_bad(e)
+        return false
+    }
+    e.n = n
+    return true
+}
+fn add_bad(n: i64) -> i64 {
+    var e: Entry
+    mem_set_bytes((&e) as *u8, 0 as u8, sizeof(Entry))
+    e.text = heap_alloc(16)
+    if e.text == null { return -2 }
+    if !entry_set_files_bad(&e, n) {
+        entry_free_bad(&e)
+        return -1
+    }
+    let got = e.n
+    entry_free_bad(&e)
+    return got
+}
+fn main() -> i32 {
+    let _ = add_bad(100)
+    return 0
+}'
+
+# Bug 6 Positive: loop index bounded by checked parameter + FFI copy from unknown-size callback pointer
+expect_std_run_matrix "v26_2_1_2_bug6_bounded_loop_and_ffi_param" 'import std.mem
+fn interleave(src: *const i64, n: i64) -> i64 {
+    if n <= 0 || n > 8 { return -1 }
+    var tmp: [8]i64
+    var w: i64 = 0
+    var a: i64 = 0
+    var b: i64 = n / 2
+    while w < n {
+        if (w & 1) == 0 && a < n / 2 {
+            tmp[w] = src[a]
+            a += 1
+        } else if b < n {
+            tmp[w] = src[b]
+            b += 1
+        } else {
+            tmp[w] = src[a]
+            a += 1
+        }
+        w += 1
+    }
+    var sum: i64 = 0
+    for i in 0..n { sum += tmp[i] }
+    return sum
+}
+fn read_u32_at(base: *const u8, off: i64) -> u32 {
+    var v: u32 = 0u32
+    mem_move_bytes((&v) as *u8, base + off, 4)
+    return v
+}
+fn main() -> i32 {
+    var arr: [8]i64
+    for i in 0..8 { arr[i] = i + 1 }
+    if interleave(&arr[0], 6) != 21 { return 1 }
+    var raw: [8]u8
+    raw[4] = 42u8; raw[5] = 0u8; raw[6] = 0u8; raw[7] = 0u8
+    if read_u32_at(&raw[0], 4) != 42u32 { return 2 }
+    return 0
+}'
+
+# Bug 6 Negative: unbounded / over-bound loop index into stack array is still reported
+expect_std_err "v26_2_1_2_neg6_unbounded_oob_index" "-O2 --mem-warnings-as-errors" "out-of-bounds\|out of bounds" 'fn bad_oob(n: i64) -> i64 {
+    if n <= 0 || n > 16 { return -1 }
+    var tmp: [8]i64
+    let p = &tmp[0]
+    var sum: i64 = 0
+    var w: i64 = 0
+    while w < n {
+        p[w] = w + 1
+        sum += p[w]
+        w += 1
+    }
+    return sum
+}
+fn main() -> i32 {
+    let _ = bad_oob(10)
+    return 0
+}'
+
 rm -rf "$TMP"
 echo "Static Memory Auditor Suite: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
