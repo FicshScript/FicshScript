@@ -30,7 +30,7 @@ This guide covers common `ficshc` build invocations, the static memory auditor a
 
 ## 2. Static Memory Auditor (`@alloc`, `@free`, `@consume`, `@realloc`)
 
-Every compile runs a CFG and interprocedural memory-auditing pass (`compiler/audit/`, typically under 2% of `-O2` compile time). It tracks allocation lifetimes, local pointer aliases, `if p == null` path refinements, inferred interprocedural summaries (returned allocation sizes, path-sensitive and return-conditional free/realloc wrappers), linear resource handles (`fd`/`socket`), lock typestate (`Mutex`/`SpinLock`/`RWLock`), concurrency/CFG-lockset race hazards, and sparse Pentagon integer/index range proofs. In addition to reporting compile-time diagnostics, it stamps proof-carrying IR certificates (`PRF_*`) so downstream passes can elide provably redundant runtime checks.
+Every compile runs a CFG and interprocedural memory-auditing pass (`compiler/audit/`). It takes about a quarter of `-O2` compile time (measured: ~0.21 s of ~0.8 s when `ficshc` builds itself, ~3 ms of an 11-19 ms single-file benchmark, and ~10 ms of ~26 ms for programs importing `std.sync`), and about two thirds of `--check`. Its per-function cost is bounded (see [Per-Function Audit Budget](#per-function-audit-budget)). It tracks allocation lifetimes, local pointer aliases, `if p == null` path refinements, inferred interprocedural summaries (returned allocation sizes, path-sensitive and return-conditional free/realloc wrappers), linear resource handles (`fd`/`socket`), lock typestate (`Mutex`/`SpinLock`/`RWLock`), concurrency/CFG-lockset race hazards, and sparse Pentagon integer/index range proofs. In addition to reporting compile-time diagnostics, it stamps proof-carrying IR certificates (`PRF_*`) so downstream passes can elide provably redundant runtime checks.
 
 ### Errors vs Warnings
 
@@ -47,6 +47,19 @@ Warnings (branch-ambiguous or uncertain paths, such as freeing only inside one a
 - Reject statically unprovable memory/race hazards with `--mem-strict-static`.
 - Suppress per-function diagnostics with `@allow(mem_...)` or per-build with `-Wno-mem-<cat>` / `--no-mem-warnings`.
 - Bypass the static auditor with `--no-mem-audit`.
+
+### Per-Function Audit Budget
+
+The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.
+
+A skipped function is not verified statically, but it is not trusted either:
+- It gets no `PRF_*` proofs and no static memory diagnostics (not even definite errors); every runtime check of the selected `--memory=` tier stays in place.
+- The compiler prints one informational note per function, for example `ficshc mem-audit note [fn big:5] [mem_audit_budget]: function too large for the static memory audit: ...`. It is a note, not a warning: `--mem-warnings-as-errors` still succeeds. `--no-mem-warnings`, `-Wno-mem-all`, and `@allow(mem_warn)` hide it. With `--diagnostics=json` it is a `"severity":"note"` object with code `mem_audit_budget`.
+- `--mem-strict-static` reports it as an error instead, because that mode rejects code the auditor cannot check. Split the function to fix it.
+- `--mem-report` lists the skipped functions under `static audit skipped` (JSON kind `audit_budget`).
+- Whole-program proofs that need every function audited without warnings (closed-ownership and paired-unique proofs) are turned off for a program that contains a skipped function.
+
+`--audit-stats` prints deterministic audit work counters (IR instructions scanned, block visits, CFG edge merges, state cells loaded and merged, per-block state bytes, and the most expensive function). They depend only on the input, so CI can gate on them instead of wall time (see `tests/test_audit_scaling.sh`).
 
 ### Annotating Custom Allocators and Wrappers
 
