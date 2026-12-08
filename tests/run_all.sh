@@ -155,6 +155,7 @@ echo "  ok: ELF64 .symtab contains expected symbols"
 echo ""
 echo "[6/13] Running static CFG memory auditor tests..."
 ./tests/test_mem_audit.sh
+./tests/test_audit_scaling.sh
 
 echo ""
 echo "[7/13] Running runtime memory verification tests (all 4 modes)..."
