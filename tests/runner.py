@@ -14,6 +14,14 @@ Features:
   - Declarative `// TEST:` directive tests across all pillars
   - Integrated orchestration of all standalone & legacy suites (zero orphaned suites)
   - XFAIL -> XPASS red-team scorecard tracking (auto-fails when a known bug is fixed)
+  - Audit-ON proof-soundness oracle for every `KIND=trap` case: the primary trap run is compiled with
+    `--no-mem-audit` (the auditor would reject many definite bugs), which also disables proof elision.
+    So each (target, cpu, opt, mode) is compiled once more with the auditor ON (same flags, minus
+    `--no-mem-audit`), letting PRF_* proofs delete runtime checks. That run must either fail to compile
+    with a static memory-audit error ("static memory audit failed"; any other compile error FAILs) or
+    exit with the expected trap code (134) for every ARGS set; otherwise the case FAILs with
+    `AUDIT-ON-ESCAPE <mode> <case>` (an auditor proof elided the check that catches the bug).
+    A known, tracked escape can be marked with `// TEST: AUDIT_ON_XFAIL=<id>` (XFAIL/XPASS as usual).
   - Strict tool verification (`--require-tools=...`, zero silent skips)
   - Per-process wall-time & exact peak RSS measurement via os.wait4
   - JUnit XML & JSON report emission
@@ -252,6 +260,7 @@ def run_declarative_test(
 ) -> CaseOutcome:
     t0 = time.monotonic()
     xfail_id = dirs.get("XFAIL", "").strip()
+    xfail_key = "XFAIL"
     kind = dirs.get("KIND", "run").strip()
     timeout = float(dirs.get("TIMEOUT", "25"))
     exact_opts = dirs.get("OPTS_EXACT", "0") == "1"
@@ -286,11 +295,30 @@ def run_declarative_test(
             if ok:
                 return CaseOutcome(
                     rel_path, pillar, "XPASS", dt, max_rss, xfail_id,
-                    f"Bug {xfail_id} now PASSES! Remove XFAIL={xfail_id} to lock regression.",
+                    f"Bug {xfail_id} now PASSES! Remove {xfail_key}={xfail_id} to lock regression.",
                     repro,
                 )
             return CaseOutcome(rel_path, pillar, "XFAIL", dt, max_rss, xfail_id, detail, repro)
         return CaseOutcome(rel_path, pillar, "PASS" if ok else "FAIL", dt, max_rss, "", detail, repro)
+
+    def exec_cmd_for(tgt: str, cpu: str, binp: str) -> Optional[Tuple[List[str], Dict[str, str]]]:
+        """Execution prefix and env for a built binary, or None when this host cannot run it."""
+        exec_env = os.environ.copy()
+        if tgt == "x86_64-linux":
+            if not cpu_can_execute(cpu):
+                return None
+            return [binp], exec_env
+        if tgt == "aarch64-linux":
+            if not HOST_QEMU_ARM64:
+                return None
+            sysroot = os.environ.get("QEMU_LD_PREFIX") or ("/usr/aarch64-linux-gnu" if os.path.isdir("/usr/aarch64-linux-gnu") else "")
+            return ([HOST_QEMU_ARM64, "-L", sysroot, binp] if sysroot else [HOST_QEMU_ARM64, binp]), exec_env
+        if tgt == "x86_64-windows":
+            if not HOST_WINE:
+                return None
+            exec_env["WINEDEBUG"] = "-all"
+            return [HOST_WINE, binp], exec_env
+        return None
 
     try:
         # Handle check_json
@@ -406,26 +434,10 @@ def run_declarative_test(
                                 continue
 
                             # Determine execution command for target
-                            exec_prefix: Optional[List[str]] = None
-                            exec_env = os.environ.copy()
-                            if tgt == "x86_64-linux":
-                                if not cpu_can_execute(cpu):
-                                    continue
-                                exec_prefix = [binp]
-                            elif tgt == "aarch64-linux":
-                                if HOST_QEMU_ARM64:
-                                    sysroot = os.environ.get("QEMU_LD_PREFIX") or ("/usr/aarch64-linux-gnu" if os.path.isdir("/usr/aarch64-linux-gnu") else "")
-                                    exec_prefix = ([HOST_QEMU_ARM64, "-L", sysroot, binp] if sysroot else [HOST_QEMU_ARM64, binp])
-                                else:
-                                    continue
-                            elif tgt == "x86_64-windows":
-                                if HOST_WINE:
-                                    exec_env["WINEDEBUG"] = "-all"
-                                    exec_prefix = [HOST_WINE, binp]
-                                else:
-                                    continue
-                            else:
+                            exec_cmd = exec_cmd_for(tgt, cpu, binp)
+                            if exec_cmd is None:
                                 continue
+                            exec_prefix, exec_env = exec_cmd
 
                             for argv in arg_sets:
                                 rr = run_proc(exec_prefix + argv, timeout=timeout, env=exec_env)
@@ -460,6 +472,53 @@ def run_declarative_test(
                                         )
                             if os.path.exists(binp):
                                 os.remove(binp)
+
+        # Audit-ON proof-soundness oracle (see module docstring): the runs above used --no-mem-audit, which
+        # also turns proof elision off. Rebuild with the auditor ON so its PRF_* proofs delete checks; the
+        # result must be a static memory-audit rejection or the same trap. Every escape is collected.
+        if kind == "trap":
+            ao_xfail_id = dirs.get("AUDIT_ON_XFAIL", "").strip()
+            ao_flags = [fl for fl in extra_flags if fl != "--no-mem-audit"]
+            ao_escapes: List[str] = []
+            ao_repro = ""
+            for tgt in targets:
+                for cpu in cpus:
+                    for opt in opts:
+                        for mode in modes:
+                            run_idx += 1
+                            binp = os.path.join(case_dir, f"b_{run_idx}")
+                            c = [compiler, "-I", ROOT, opt, f"--memory={mode}"]
+                            if tgt != "x86_64-linux":
+                                c.append(f"--target={tgt}")
+                            if cpu != "baseline":
+                                c.append(f"--cpu={cpu}")
+                            c.extend(ao_flags)
+                            c.extend([src_path, "-o", binp])
+                            rc_c = run_proc(c, timeout=timeout)
+                            max_rss = max(max_rss, rc_c.max_rss_kb)
+                            comp_out = rc_c.stderr + rc_c.stdout
+                            if rc_c.rc != 0:
+                                if "static memory audit failed" in comp_out:
+                                    continue  # bug caught statically by the auditor
+                                return finish(False, f"AUDIT-ON-COMPILE [{tgt} {cpu} {opt} {mode}] rc={rc_c.rc} without a static memory-audit error: {comp_out[:260]}", " ".join(c))
+                            exec_cmd = exec_cmd_for(tgt, cpu, binp)
+                            if exec_cmd is None:
+                                continue
+                            exec_prefix, exec_env = exec_cmd
+                            for argv in arg_sets:
+                                rr = run_proc(exec_prefix + argv, timeout=timeout, env=exec_env)
+                                max_rss = max(max_rss, rr.max_rss_kb)
+                                if rr.rc != want_exit:
+                                    ao_escapes.append(
+                                        f"AUDIT-ON-ESCAPE {mode} {rel_path} [{tgt} {cpu} {opt} args={argv}] expected exit {want_exit}, got {rr.rc}: {(rr.stderr + rr.stdout)[:160]}"
+                                    )
+                                    ao_repro = ao_repro or " ".join(c)
+                            if os.path.exists(binp):
+                                os.remove(binp)
+            if ao_xfail_id:
+                xfail_id, xfail_key = ao_xfail_id, "AUDIT_ON_XFAIL"
+            if ao_escapes:
+                return finish(False, " | ".join(ao_escapes), ao_repro)
         return finish(True)
     except Exception as e:
         return finish(False, f"runner exception: {e}")

@@ -6,12 +6,22 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 #
-# tests/mem_adversary/run_adversary.sh - Four-Dimensional Dual-Oracle Adversarial Suite
+# tests/mem_adversary/run_adversary.sh - Five-Dimensional Adversarial Suite
 # Runs all 14 blind-spot categories (174 purposeful bugs + 61 tricky clean controls = 235 cases):
 #   1. Static Oracle: default / --mem-warnings-as-errors / --mem-strict-static category match
 #   2. Proof-Elided Runtime Oracle: --no-mem-audit across specified --memory=* modes (must exit 134)
 #   3. Defense-in-Depth Oracle: --no-mem-audit --no-proof-elision (must exit 134)
 #   4. Clean-Control Oracle: --mem-warnings-as-errors + exit 0 across all 6 memory modes & opt levels
+#   5. Audit-ON Proof-Soundness Oracle: every bug case with RT_MODES is compiled again with the static
+#      auditor ON (default flags + EXTRA_OPTS + --memory=<m> + the same opt levels as Dimension 2, and
+#      no --no-mem-audit), so the auditor's PRF_* proofs really delete runtime checks. Each run must
+#      EITHER fail to compile with a static memory-audit error ("static memory audit failed"; any other
+#      compile error is a FAIL) OR exit with the runtime trap code 134. Anything else is reported as
+#      "AUDIT-ON-ESCAPE <mode> <case>": a proof elided the check that should have caught the bug, i.e. a
+#      soundness bug in compiler/audit/. Dimensions 2 and 3 cannot see such bugs because --no-mem-audit
+#      turns proof elision off. All escapes of a case are reported (not just the first).
+#      tests/proof_soundness/run_mutation_smoke.sh checks that this oracle kills deliberately unsound
+#      auditor mutants.
 
 set -euo pipefail
 
@@ -46,7 +56,13 @@ if [ -f "$SO_SRC" ]; then
     "$FICSHC" --shared --memory=off -I "$ROOT" -o "$SO_BIN" "$SO_SRC"
 fi
 
-export ROOT ADV_DIR FICSHC FULL_MATRIX WORK SO_BIN
+# Dimension 5 bookkeeping: one line per audit-on run caught statically / trapped at run time
+AO_STATIC_FILE="$WORK/ao_static_cnt"
+AO_TRAP_FILE="$WORK/ao_trap_cnt"
+: > "$AO_STATIC_FILE"
+: > "$AO_TRAP_FILE"
+
+export ROOT ADV_DIR FICSHC FULL_MATRIX WORK SO_BIN AO_STATIC_FILE AO_TRAP_FILE
 
 run_one_case() {
     local f="$1"
@@ -248,6 +264,46 @@ run_one_case() {
         fi
     fi
 
+    # --- Dimension 5: Audit-ON Proof-Soundness Oracle (auditor ON, proof elision active) ---
+    if [ "$kind" = "bug" ] && [ -n "$rt_modes" ] && [ "$rt_modes" != "none" ]; then
+        local ao_fail=0 ao_m ao_opt ao_list="-O2"
+        if [ "$FULL_MATRIX" -eq 1 ]; then ao_list="-O0 -O2 -O3 -Oz"; fi
+        for ao_m in ${rt_modes//,/ }; do
+            for ao_opt in $ao_list; do
+                set +e
+                out=$("$FICSHC" -I "$ROOT" $extra_opts "$ao_opt" "--memory=$ao_m" -o "$bin" "$f" 2>&1)
+                rc=$?
+                set -e
+                if [ "$rc" -ne 0 ]; then
+                    if echo "$out" | grep -q "static memory audit failed"; then
+                        echo 1 >> "$AO_STATIC_FILE"
+                        continue
+                    fi
+                    echo "FAIL [AUDIT-ON-COMPILE $ao_m $ao_opt] $rel: rc=$rc without a static memory-audit error | $(echo "$out" | head -n 3 | tr '\n' ' ')"
+                    ao_fail=1
+                    continue
+                fi
+                set +e
+                if [ -n "$env_ld" ]; then
+                    out=$(LD_LIBRARY_PATH="$env_ld" timeout 10 "$bin" 2>&1)
+                else
+                    out=$(timeout 10 "$bin" 2>&1)
+                fi
+                rc=$?
+                set -e
+                if [ "$rc" -ne 134 ]; then
+                    echo "AUDIT-ON-ESCAPE $ao_m $rel [$ao_opt]: compiled with the audit on and exited rc=$rc instead of trapping (134) | $(echo "$out" | head -n 2 | tr '\n' ' ')"
+                    ao_fail=1
+                    continue
+                fi
+                echo 1 >> "$AO_TRAP_FILE"
+            done
+        done
+        if [ "$ao_fail" -ne 0 ]; then
+            return 1
+        fi
+    fi
+
     rm -f "$bin"
     return 0
 }
@@ -272,13 +328,15 @@ fi
 
 FAIL_LOG="$WORK/failures.log"
 PASS_CNT_FILE="$WORK/pass_cnt"
-touch "$FAIL_LOG"
+FAIL_CNT_FILE="$WORK/fail_cnt"
+touch "$FAIL_LOG" "$FAIL_CNT_FILE"
 
 printf '%s\n' "${FILES[@]}" | xargs -P "$JOBS" -I {} bash -c '
     if out=$(run_one_case "$1" 2>&1); then
         echo 1 >> "'"$PASS_CNT_FILE"'"
     else
         echo "$out" >> "'"$FAIL_LOG"'"
+        echo 1 >> "'"$FAIL_CNT_FILE"'"
     fi
 ' _ {}
 
@@ -286,12 +344,18 @@ PASS_CNT=0
 if [ -f "$PASS_CNT_FILE" ]; then
     PASS_CNT=$(wc -l < "$PASS_CNT_FILE")
 fi
-FAIL_CNT=$(wc -l < "$FAIL_LOG")
+# Count failing cases, not log lines: Dimension 5 reports every escaping (mode, opt) of a case.
+FAIL_CNT=$(wc -l < "$FAIL_CNT_FILE")
+AO_STATIC=$(wc -l < "$AO_STATIC_FILE")
+AO_TRAP=$(wc -l < "$AO_TRAP_FILE")
+AO_ESCAPES=$(grep -c '^AUDIT-ON-ESCAPE ' "$FAIL_LOG" || true)
 
 if [ "$FAIL_CNT" -gt 0 ]; then
     cat "$FAIL_LOG"
+    echo "Audit-ON oracle: $AO_ESCAPES escape(s), $AO_TRAP trapped, $AO_STATIC caught statically"
     echo "Adversarial 14-Blindspot Suite: $PASS_CNT passed, $FAIL_CNT failed (out of $TOTAL cases)"
     exit 1
 fi
 
-echo "Adversarial 14-Blindspot Suite: $PASS_CNT passed, 0 failed (all $TOTAL cases verified across static + runtime + defense-in-depth + clean-control oracles)"
+echo "Audit-ON oracle: 0 escapes ($AO_TRAP runs trapped with proofs active, $AO_STATIC caught statically)"
+echo "Adversarial 14-Blindspot Suite: $PASS_CNT passed, 0 failed (all $TOTAL cases verified across static + runtime + defense-in-depth + audit-on + clean-control oracles)"

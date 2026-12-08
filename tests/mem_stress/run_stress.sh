@@ -7,6 +7,9 @@
 # repository.
 #
 # tests/mem_stress/run_stress.sh - Master S1-S6 Compiler, Runtime, Fuzzer & Overhead Gate Orchestrator
+# S3 also runs an audit-ON proof-soundness oracle: each 14-mutator bug mutant is rebuilt with the static
+# auditor ON (no --no-mem-audit), so PRF_* proofs delete runtime checks, and must either be rejected by a
+# static memory-audit error or trap with 134. Otherwise it reports "AUDIT-ON-ESCAPE <mode> <case>".
 # Usage:
 #   ./tests/mem_stress/run_stress.sh          # fast CI profile (~30-45s)
 #   ./tests/mem_stress/run_stress.sh --deep   # extended soak/fuzz/opt-matrix profile
@@ -224,6 +227,54 @@ for seed in $(seq 1 "$MUT_SEEDS"); do
     done
 done
 echo "  [S3] Mutation oracle: $MUT_TOTAL/$MUT_TOTAL active bug mutations caught (0 escapes)!"
+
+# Audit-ON proof-soundness oracle: the runtime oracle above uses --no-mem-audit, which also disables the
+# auditor's PRF_* proof elision, so an unsound proof can never show up there. Rebuild every mutant with the
+# auditor ON (default flags, same -O2 and --memory mode) so proofs really delete checks. Each build must
+# EITHER fail with a static memory-audit error OR trap with 134; anything else is "AUDIT-ON-ESCAPE <mode>
+# <case>" (a proof elided the check that catches the bug). All escapes are listed before failing.
+AO_ESC=0
+AO_STATIC=0
+AO_TRAP=0
+for seed in $(seq 1 "$MUT_SEEDS"); do
+    for mut in $(seq 1 14); do
+        src="$WORK/s3/mut_${seed}_${mut}.fsc"
+        rt_m="strict"
+        case "$mut" in
+            1|2) rt_m="tsan" ;;
+            7)   rt_m="provenance" ;;
+            5|10|14) rt_m="fast" ;;
+        esac
+        set +e
+        ao_out=$("$FICSHC" -I "$ROOT" -O2 "--memory=$rt_m" "$src" -o "$WORK/s3/mbin_ao" 2>&1)
+        ao_crc=$?
+        ao_rc=0
+        if [ "$ao_crc" -eq 0 ]; then
+            timeout 15 "$WORK/s3/mbin_ao" >/dev/null 2>&1
+            ao_rc=$?
+        fi
+        set -e
+        if [ "$ao_crc" -ne 0 ]; then
+            if echo "$ao_out" | grep -q "static memory audit failed"; then
+                AO_STATIC=$((AO_STATIC + 1))
+                continue
+            fi
+            echo "FAIL [S3-AUDIT-ON-COMPILE] seed=$seed mut=$mut mode=$rt_m: rc=$ao_crc without a static memory-audit error | $(echo "$ao_out" | head -n 3 | tr '\n' ' ')" >&2
+            exit 1
+        fi
+        if [ "$ao_rc" -ne 134 ]; then
+            echo "AUDIT-ON-ESCAPE $rt_m s3/mut_${seed}_${mut} (seed=$seed mut=$mut): compiled with the audit on and exited rc=$ao_rc instead of trapping (134)" >&2
+            AO_ESC=$((AO_ESC + 1))
+            continue
+        fi
+        AO_TRAP=$((AO_TRAP + 1))
+    done
+done
+if [ "$AO_ESC" -ne 0 ]; then
+    echo "FAIL [S3-AUDIT-ON] $AO_ESC of $MUT_TOTAL mutants escaped with the audit on (reproduce: build tests/mem_stress/fuzz_mem_differential.fsc, run it as '<bin> <seed> <mut> m.fsc', then 'ficshc -I . -O2 --memory=<mode> m.fsc -o m && ./m')" >&2
+    exit 1
+fi
+echo "  [S3] Audit-ON oracle: $MUT_TOTAL/$MUT_TOTAL mutants caught with proofs active ($AO_TRAP trapped, $AO_STATIC static, 0 escapes)!"
 
 # ------------------------------------------------------------------
 # S4: Optimizer-Adversary Suite (-O0..-O3/-Os/-Oz, baseline & native)
