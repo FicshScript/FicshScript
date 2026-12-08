@@ -80,7 +80,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
 
 - `let` declares an immutable local binding.
 - `var` declares a mutable local or global variable. Local `var x: T` without an initializer is zero-initialized. Global `var` requires an explicit `: Type`.
-- `const` declares a top-level compile-time constant (with pure-integer IEEE-754 float folding).
+- `const` declares a top-level compile-time constant (scalars with pure-integer IEEE-754 float folding, string literals `const TAG = "v1"`, and read-only aggregate tables).
 - Conversions between distinct integer widths or signedness, floats and integers, pointers and integers, or different pointer types use explicit `as`. Unsuffixed numeric literals adapt automatically to the expected numeric type in context (with compile-time range checking), while optional suffixes (`0u64`, `255u8`, `-128i8`, `3.5f32`) force an exact type.
 
 ```ficsh
@@ -109,7 +109,7 @@ fn main() -> i64 {
 }
 ```
 
-Unconstrained unsuffixed literals default to `i64` and `f64`. String literals are NUL-terminated `*const u8` pointers in `.rodata`.
+Unconstrained unsuffixed literals default to `i64` and `f64`. String literals are NUL-terminated `*const u8` pointers in `.rodata` (supporting `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, and `\xHH`; unknown escapes are a compile error) and do not implicitly coerce to `[]const u8`—slice explicitly with `"hello"[..]`.
 
 ### Core Types
 
@@ -120,7 +120,7 @@ Unconstrained unsuffixed literals default to `i64` and `f64`. String literals ar
 | Floating-point | `f32` (`1.5f32`), `f64` (`1.5`) |
 | Boolean and void | `bool` (`true`, `false`), `void` |
 | Pointers | `*T`, `*const T`, `*noalias T` (`null`) |
-| Arrays and slices | `[N]T`, `[]T` (`{ ptr: *T, len: i64 }`) |
+| Arrays and slices | `[N]T`, `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) |
 | 128-bit SIMD (baseline) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` |
 | 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` |
 
@@ -198,7 +198,7 @@ union FloatBits {
     u: u32,
 }
 
-fn sum_slice(xs: []i64) -> i64 {
+fn sum_slice(xs: []const i64) -> i64 {
     var total: i64 = 0
     for x in xs {
         total += x
@@ -221,10 +221,11 @@ fn main() -> i64 {
     fb.f = 1.5f32
     io_print("1.5f32 bits = "); io_print_hex(fb.u as u64); io_println("")
 
-    var nums: [6]i64
-    for i, &slot in nums { slot[0] = (i + 1) * 10 }
-    let mid: []i64 = nums[1..4]
+    let nums = [10, 20, 30, 40, 50, 60]
+    let mid = nums[1..4]
+    let all = nums[..]
     io_print("slice sum = "); io_print_i64(sum_slice(mid)); io_println("")
+    io_print("full sum = "); io_print_i64(sum_slice(all)); io_println("")
 
     let f: fn(i64, i64) -> i64 = add
     io_print("apply(19, 23) = "); io_print_i64(apply(19, 23, f)); io_println("")
@@ -234,7 +235,7 @@ fn main() -> i64 {
 
 ## 6. Generics and Qualified Imports
 
-Structs and functions support monomorphized type parameters with `[T]`. Type arguments are passed explicitly at instantiation sites.
+Structs and functions support monomorphized type parameters with `[T]`. Generic function calls infer `[T]` automatically from their arguments whenever every type parameter appears in the parameter list; explicit `[T]` remains accepted and is required on generic struct types/literals (`Pair[A, B]`) and return-only generic calls.
 
 ```ficsh
 import std.io as io
@@ -257,9 +258,9 @@ fn make_pair[A, B](a: A, b: B) -> Pair[A, B] {
 fn main() -> i64 {
     var x: i64 = 10
     var y: i64 = 20
-    swap[i64](&x, &y)
+    swap(&x, &y)
 
-    let p = make_pair[i64, f64](x, 3.5)
+    let p = make_pair(x, 3.5)
     io.io_print("first="); io.io_print_i64(p.first)
     io.io_print(" second="); io.io_print_f64(p.second, 1); io.io_println("")
     return 0
@@ -277,13 +278,13 @@ import std.collections
 
 fn main() -> i64 {
     var v: Vec[i64]
-    vec_init[i64](&v, 8)
-    defer vec_free[i64](&v)
+    vec_init(&v, 8)
+    defer vec_free(&v)
 
     for i in 0..5 {
-        vec_push[i64](&v, i * i)
+        vec_push(&v, i * i)
     }
-    let sl = vec_slice[i64](&v)
+    let sl = vec_slice(&v)
     io_print("Vec len="); io_print_i64(sl.len)
     io_print(" last="); io_print_i64(sl[sl.len - 1]); io_println("")
 

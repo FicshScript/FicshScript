@@ -10,10 +10,10 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 - Keywords (31): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 - Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), with optional explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `255u8`, `-128i8`). Unsuffixed integer literals adapt to the expected integer type in declarations, assignments, calls, returns, and binary operations (with compile-time range checking), defaulting to `i64` when unconstrained.
 - Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Unsuffixed float literals adapt to `f32` or `f64` from context and default to `f64`; suffixes `f32` and `f64` force an exact type. Literals are converted exactly with round-half-to-even (subnormals included; values past `f64` range become `inf`).
-- Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\\'`. Unsuffixed byte value `0..255` adapting to integer contexts (default `i64`).
-- String literals: `"..."`, NUL-terminated `*const u8` stored in `.rodata`. Escapes supported: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` (any other `\X` yields literal `X`).
+- Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\"'`, `'\\'`, `'\xHH'` (two hex digits). Unknown escape sequences are a compile error. Unsuffixed byte value `0..255` adapting to integer contexts (default `i64`).
+- String literals: `"..."`, NUL-terminated `*const u8` stored in `.rodata`. Escapes supported: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, and `\xHH` (two hex digits); unknown or malformed escapes are a compile error. String literals do not implicitly coerce to `[]const u8`; slice explicitly with `"..."[..]`.
 - Semicolons `;` are optional statement separators. Binary `*` at the start of a new line terminates the preceding expression so `*ptr = val` on the next line parses as a dereference assignment. Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; use `defer { ... }` for multi-statement defers.
-- Commas `,` are required between `struct`/`union`/`enum` fields/variants and struct literal fields, with optional trailing commas accepted in `struct`/`union`/`enum` definitions, struct literals, parameter lists, call arguments, and generic type lists.
+- Commas `,` are required between `struct`/`union`/`enum` fields/variants and struct/array literal elements, with optional trailing commas accepted in `struct`/`union`/`enum` definitions, struct and array literals, parameter lists, call arguments, and generic type lists.
 
 ## 2. Type System
 
@@ -27,18 +27,20 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` (opt-in, x86-64 AVX2 only) | `32/32` |
 | Pointers | `*T`, `*const T`, `*noalias T`, `*const noalias T` (`null`) | `8/8` |
 | Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
-| Slices | `[]T` (`{ ptr: *T, len: i64 }`) | `16/8` |
+| Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
 | Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
 | Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params) | instantiated per concrete type tuple |
 | Function pointers | `fn(T1, T2) -> Ret` (structural type checking; inline `@alloc`/`@free`/`@consume`/`@realloc` ownership effects) | `8/8` |
 | Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked) | `8/8` |
 
-Pointer and conversion rules:
-- `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T`, and `*const void` with `*const T`. Neither drops `const`: passing a `*const T` as `*void` requires an explicit `as *void`.
+Pointer, slice, and conversion rules:
+- `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T`, and `*const void` with `*const T`. `*T` converts implicitly to `*const T`, and `[]T` converts implicitly to `[]const T`. None of these drop `const`: passing `*const T` as `*void`/`*T` or `[]const T` as `[]T` requires an explicit `as` cast.
 - Converting between distinct integer widths or signedness, between `f32` and `f64`, between integers and floats, between distinct non-void pointer types, between pointers and integers, or dropping `const` requires an explicit `as` cast. Unsuffixed numeric literals adapt automatically when in range.
 - `as` binds tighter than `* / % + -` and looser than unary `- ! ~ & *`.
 - Binary arithmetic, bitwise, and comparison operators require matching operand types (with unsuffixed literals adapting to the typed peer); shift counts (`<<`, `>>`) accept any integer type without coercing the left operand.
-- `let` bindings and dereferences through `*const T` are immutable; `&arr` on `[N]T` yields `*T` (or `*const T`).
+- `let` bindings, elements of `[]const T`, and dereferences through `*const T` are immutable; `&arr` on `[N]T` yields `*T` (or `*const T`).
+- Slicing supports `base[lo..hi]`, `base[..]` (`0..len`), `base[lo..]` (`lo..len`), and `base[..hi]` (`0..hi`) on fixed arrays, slices, and string literals/constants (raw pointers require explicit `ptr[lo..hi]`). Slicing a `*const T`, `[]const T`, `const`/`let` array, temporary array literal, or string literal yields `[]const T`. String literals (`*const u8`) never implicitly coerce to `[]const u8`; slice explicitly with `"..."[..]`.
+- Local array literals `[e0, e1, ...]` allocate a stack `[N]T` array inside functions (zero-copy adopted by `let`/`var` bindings); element types adapt to an expected `[N]T` context (with exact length checking) or infer from the elements.
 
 ## 3. Declarations, Attributes, and Modules
 
@@ -46,10 +48,10 @@ Pointer and conversion rules:
 
 - Top-level declarations: `import`, `const`, `var` (explicit `: Type` required, initializer strictly type-checked), `type`, `enum`, `struct`, `union`, `extern "<lib>" fn ...` (named parameters required), `fn`, and `when` blocks.
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
-- Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
-- Statements: `let` (initializer required), `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` and arrays `[N]T`, binding `*const T` for `&x` on immutable `let`/`const` arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
+- Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
+- Statements: `let` (initializer required), `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through).
-- Generic functions and structs require explicit type arguments at every use (`swap[i64](&a, &b)`, `Vec[i64]`).
+- Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`).
 
 ### Attributes & Inline Contracts
 

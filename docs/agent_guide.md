@@ -6,19 +6,18 @@ This is a self-contained reference for AI coding agents writing FicshScript (`.f
 
 FicshScript looks superficially like a mix of Rust, Zig, and C, so agents commonly hallucinate features from those languages. Do NOT generate any of the following:
 
-- **No methods, `impl` blocks, `self`, traits, interfaces, or operator overloading.** All operations on structs are free functions (`vec_push[i64](&v, 10)`, never `v.push(10)`). Only built-in SIMD types have static methods (`f32x4.splat(...)`).
-- **No generic type inference.** Always supply explicit `[T]` arguments at every call, struct literal, and type annotation (`swap[i64](&a, &b)`, `Vec[i64]`, `Pair[i64, f64] { ... }`). Max 8 type parameters per generic declaration.
-- **No local array literals or slice literals.** `[1, 2, 3]` ONLY works in global `const`/`var` initializers, NOT inside functions. Inside functions, declare `var a: [3]i64` (zero-initialized) and assign `a[0] = 1; a[1] = 2; a[2] = 3`. Build slices via `a[0..3]` or `ptr[0..n]`.
-- **No built-in `string` / `str` type.** String literals have type `*const u8` (NUL-terminated in `.rodata`). Use `*const u8` for read-only C-strings, `*u8` for mutable buffers, `[]u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
-- **No `const` with string literals.** `const S = "hi"` is a compile error (`eval_const_expr` only folds scalars/enums/layout queries). Use a helper `fn` returning `"hi"` or a local `let`.
-- **No `\xHH`, `\u{...}`, or octal escapes.** Only `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` work. `\x41` produces literal `"x41"`. Construct arbitrary bytes with `u8` values (`0x1Bu8`).
+- **No methods, `impl` blocks, `self`, traits, interfaces, or operator overloading.** All operations on structs are free functions (`vec_push(&v, 10)`, never `v.push(10)`). Only built-in SIMD types have static methods (`f32x4.splat(...)`).
+- **Call-site generic type inference works for functions; explicit `[T]` is still required on struct types/literals and return-only calls.** Generic functions infer `[T]` from arguments whenever every type parameter appears in the parameter list (`swap(&a, &b)`, `vec_push(&v, 10)`, `chan_send(&ch, i)`, `thread_spawn(work, &ctx)`). Always write explicit `[T]` on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`empty[i64]()`). Max 8 type parameters per generic declaration.
+- **Local array literals work (`let a = [1, 2, 3]`, `var b: [3]u8 = [1, 2, 3]`), but no slice literals (`&[1, 2, 3]`).** Build slices explicitly with `[..]`, `[lo..]`, `[..hi]`, or `[lo..hi]` (`a[..]`, `b[1..]`, `ptr[0..n]`, `"hello"[..]`). Empty array literals `[]` are not allowed; typed local array literals require exact length.
+- **No built-in `string` / `str` type, and no implicit string-to-slice coercion.** String literals have type `*const u8` (NUL-terminated in `.rodata`) and **never** implicitly coerce to `[]const u8`; slice explicitly with `"hello"[..]` (type `[]const u8`). Use `*const u8` for C-strings, `*u8` for mutable buffers, `[]u8` / `[]const u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
+- **No `\u{...}` or octal escapes, and unknown escapes are a compile error.** Supported escapes in both string and char literals: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, and `\xHH` (exact two hex digits, e.g. `"\x1B[31m"`, `'\x1B'`). Any other `\X` fails to compile.
 - **No octal integer prefix (`0o755`).** Only decimal, hex (`0xFF`), and binary (`0b1010`).
 - **No `var p: *T = 0` anywhere (local or global).** Use `null`, `null as *T`, or omit the initializer on `var` (`var p: *T` zero-initializes to `null`).
 - **No `pub`, `static`, `isize`, or `usize`.** Use `i64`/`u64` directly; top-level symbols in loaded files are visible across modules.
 - **No closures, lambdas, nested functions, tuples, destructuring, tagged unions, exceptions, `goto`, `do-while`, `switch`, `++`, `--`, `::`, `..=`, or ternary `?:`.**
 - **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms. Every `match` arm requires `{ ... }`.
 - **No mutating `let` bindings or dropping `const`.** `let` always requires `= expr` and is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
-- **No local `const`.** `const` is top-level only; use `let` inside functions.
+- **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"`, and aggregate `.rodata` tables); use `let` inside functions.
 
 ## 2. Syntax, Precedence, and Quirks
 
@@ -48,7 +47,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 11. `*`, `/`, `%` (int, float, SIMD; no SIMD integer `/`)
 12. **`as <Type>`** (binds **tighter** than `* / % + -` and **looser** than unary `- ! ~ & *`)
 13. Prefix unary: `-`, `!`, `~`, `&`, `*`
-14. Postfix: `.field` (struct/union, single-level `*Struct` auto-deref, slice `.ptr`/`.len`), `[idx]` (index / SIMD const lane extract), `[lo..hi]` (subslice), `(args...)`
+14. Postfix: `.field` (struct/union, single-level `*Struct` auto-deref, slice `.ptr`/`.len`), `[idx]` (index / SIMD const lane extract), `[lo..hi]` / `[..]` / `[lo..]` / `[..hi]` (subslice), `(args...)`
 
 **Literals, casts, and strict typing rules:**
 - Integer literals accept optional explicit suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `10u8`, `-128i8`). Unsuffixed integer and float literals adapt automatically to the expected target type in declarations, assignments, calls, returns, and binary operations (range-checked at compile time; unconstrained defaults are `i64` and `f64`).
@@ -62,6 +61,7 @@ import std.io
 import std.mem as mem          // qualified access: mem.heap_alloc(...)
 
 const N = 16                   // scalar i64 (or f64 if float expr)
+const TAG = "v1"               // string *const u8 in .rodata (sliceable as TAG[..])
 const LUT: [4]i32 = [1, 2, 3, 4] // aggregate const requires explicit `: Type`
 var g_count: i64 = 0           // global var requires explicit `: Type`
 var g_arr: [4]i64 = [1, 2, 3, 4]
@@ -84,14 +84,14 @@ fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
 - `while cond { ... }` and `loop { ... }` (infinite loop; does not fall through without `break`).
 - `for` loops:
   - Range: `for i in lo..hi [by step] [rev] { ... }` (`i: i64`, half-open `[lo, hi)`, positive `step`, `rev` visits the exact reverse sequence).
-  - Collection (`[]T` or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On immutable `let` or `.rodata` `const` arrays, `&x` binds `*const T`.
+  - Collection (`[]T`, `[]const T`, or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On `[]const T` or immutable `let`/`const`/temporary arrays, `&x` binds `*const T`. To iterate a string literal, slice it explicitly: `for ch in "hi"[..] { ... }`.
 - `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: scalar integer equality only, constant patterns (`eval_const_expr`), braces required on every arm, evaluated top-to-bottom, no fallthrough, put `_` last.
 - `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return` (after evaluating the return value).
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers
-- `&arr` on `[N]T` yields `*T` (or `*const T`), NOT `*[N]T`. Pass `&arr[0]` or `&arr` when a `*T` is expected.
-- Slice `[]T` is `{ ptr: *T, len: i64 }`. Create from array, pointer, or slice via `base[lo..hi]`. Both `.ptr` and `.len` are readable and assignable.
+- Local array literal: `let a = [1, 2, 3]` (`[3]i64`), `var b: [3]u8 = [1, 2, 3]` (adapts unsuffixed literals; exact length required when typed). `&arr` on `[N]T` yields `*T` (or `*const T`), NOT `*[N]T`. Pass `&arr[0]` or `&arr` when a `*T` is expected.
+- Slice `[]T` is `{ ptr: *T, len: i64 }`, and `[]const T` is `{ ptr: *const T, len: i64 }`. `[]T` converts implicitly to `[]const T`; dropping `const` requires explicit `as []T`. Create slices via `base[lo..hi]`, `base[..]`, `base[lo..]`, or `base[..hi]` (raw pointers require explicit `ptr[lo..hi]`; string literals and `const` strings support `"hi"[..]` → `[]const u8`). Slicing `*const T`, `[]const T`, `let`/`const` arrays, temporary arrays, or string literals produces `[]const T`. Both `.ptr` and `.len` are readable (and assignable on mutable `var` slices).
 - Struct literal: `Point { x: 1, y: 2 }` (commas required between fields, optional trailing comma; omitted fields are zero-initialized). Global `const`/`var` initializers support recursive nested structs and arrays.
 - Pointer auto-deref: `p.field` works on `*Struct` (single level only, not `**Struct`). Indexing `p[0]` works on any `*T` (and is often cleaner than `*p`).
 - Function pointer type: `fn(T1, T2) -> Ret` (omit `-> Ret` for `void`; no parameter names in the type; optional inline ownership effects `fn(i64) -> @alloc *u8`, `fn(@free *u8)`, `fn(@consume *u8)`, `fn(@realloc *u8, i64) -> *u8`). Assign any concrete defined `fn` by name (`let cb: fn(i64, i64) -> i64 = add`). Cannot take a function pointer to an `extern` or generic function directly (wrap it in a small concrete `fn`).
@@ -322,21 +322,21 @@ struct Item {
 
 fn main() -> i64 {
     var items: Vec[Item]
-    vec_init[Item](&items, 8)
-    defer vec_free[Item](&items)
+    vec_init(&items, 8)
+    defer vec_free(&items)
 
     var lookup: MapI64[i64]
-    map_init[i64](&lookup, 32)
-    defer map_free[i64](&lookup)
+    map_init(&lookup, 32)
+    defer map_free(&lookup)
 
     for i in 0..5 {
-        vec_push[Item](&items, Item { id: i + 100, weight: (i as f64) * 1.5 })
-        map_put[i64](&lookup, i + 100, i)
+        vec_push(&items, Item { id: i + 100, weight: (i as f64) * 1.5 })
+        map_put(&lookup, i + 100, i)
     }
 
     var idx: i64 = 0
-    if map_get[i64](&lookup, 103, &idx) {
-        let sl = vec_slice[Item](&items)
+    if map_get(&lookup, 103, &idx) {
+        let sl = vec_slice(&items)
         var sb: StrBuf
         strbuf_init(&sb, 64)
         defer strbuf_free(&sb)
@@ -379,23 +379,23 @@ struct ProdCtx {
 
 fn producer(ctx: *ProdCtx) {
     for i in 1..(ctx.count + 1) {
-        chan_send[i64](ctx.ch, i)
+        chan_send(ctx.ch, i)
     }
-    chan_close[i64](ctx.ch)
+    chan_close(ctx.ch)
 }
 
 fn main() -> i64 {
     var ch: Channel[i64]
-    if !chan_init[i64](&ch, 16) { return 1 }
-    defer chan_free[i64](&ch)
+    if !chan_init(&ch, 16) { return 1 }
+    defer chan_free(&ch)
 
     var ctx = ProdCtx { ch: &ch, count: 100 }
-    var th = thread_spawn[ProdCtx](producer, &ctx)
+    var th = thread_spawn(producer, &ctx)
     if !thread_valid(th) { return 1 }
 
     var sum: i64 = 0
     var val: i64 = 0
-    while chan_recv[i64](&ch, &val) {
+    while chan_recv(&ch, &val) {
         sum += val
     }
     thread_join(&th)

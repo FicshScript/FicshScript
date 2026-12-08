@@ -169,7 +169,7 @@ O(1) intrusive-freelist generational handle pool with parity generations (odd = 
 
 ## `std.collections`
 
-Generic value containers backed by `std.mem`. Remember to pass explicit type arguments (e.g. `vec_push[i64](&v, 42)`).
+Generic value containers backed by `std.mem`. Generic type parameters are inferred automatically at call sites (e.g. `vec_push(&v, 42)`); explicit `[T]` arguments remain accepted.
 
 ### `struct Vec[T]`
 
