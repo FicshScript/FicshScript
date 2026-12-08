@@ -171,16 +171,23 @@ O(1) intrusive-freelist generational handle pool with parity generations (odd = 
 
 Generic value containers backed by `std.mem`. Generic type parameters are inferred automatically at call sites (e.g. `vec_push(&v, 42)`); explicit `[T]` arguments remain accepted.
 
+### Empty Containers and Allocation Failure
+
+- **Failed `*_init` allocation (every mode, including `--memory=off`):** `vec_init`, `ring_init`, and `map_init` leave an empty container with `cap == 0`. Check `cap == 0` to detect the failure. `vec_push` tries to grow such a `Vec` again. `ring_push`/`ring_pop` and `map_put`/`map_get` return `false` without touching memory. Calling the `*_free` function is still required and safe.
+- **Fatal errors:** a `vec_push` that cannot grow the buffer (every mode) and `vec_pop` on an empty `Vec` (checked modes) print `ficsh runtime trap [std.collections]: <reason>` to stderr and exit with code `134`, the same status as runtime memory traps. They never return, so a failed check cannot fall through to an out-of-bounds read or write. The reasons are `vec_push: out of memory growing Vec` and `vec_pop on empty Vec`.
+
+`--memory=off` has no `vec_pop` check, like every other runtime check in that mode: the caller must guarantee `v.len > 0`. Popping an empty `Vec` there sets `len` to `-1`, and the next `vec_push` writes `v.data[-1]`, in front of the buffer, where `--memory=off` keeps the allocator's inline block header. The out-of-memory abort is not a check on the caller's code: it replaces the old silent return when the allocator reports failure. It sits in the out-of-line growth path, so the `vec_push` fast path is unchanged.
+
 ### `struct Vec[T]`
 
 Fields: `data: *T`, `len: i64`, `cap: i64`.
 
 | Signature | Behavior |
 |---|---|
-| `vec_init[T](v: *Vec[T], initial_cap: i64)` | Allocates storage (minimum capacity 4). |
+| `vec_init[T](v: *Vec[T], initial_cap: i64)` | Allocates storage (minimum capacity 4). If the allocation fails, leaves an empty `Vec` with `data == null`, `cap == 0`. |
 | `vec_free[T](v: *Vec[T])` | Frees `v.data` and resets fields. |
-| `vec_push[T](v: *Vec[T], item: T)` | Appends `item`, doubling capacity when full. |
-| `vec_pop[T](v: *Vec[T]) -> T` | Removes and returns the last element (requires `v.len > 0`). |
+| `vec_push[T](v: *Vec[T], item: T)` | Appends `item`, doubling capacity when full. If growing fails, traps with `vec_push: out of memory growing Vec` (exit `134`). |
+| `vec_pop[T](v: *Vec[T]) -> T` | Removes and returns the last element. Requires `v.len > 0`; on an empty `Vec` it traps with `vec_pop on empty Vec` (exit `134`) in checked modes. Under `--memory=off` an empty pop is undefined behavior. |
 | `vec_slice[T](v: *Vec[T]) -> []T` | Returns a slice over `v.data[0..v.len]`. |
 
 ### `struct RingBuf[T]`
@@ -189,7 +196,7 @@ Fixed-capacity FIFO ring buffer. Fields: `data: *T`, `cap: i64`, `head: i64`, `t
 
 | Signature | Behavior |
 |---|---|
-| `ring_init[T](r: *RingBuf[T], cap: i64)` | Allocates a ring buffer (minimum capacity 4). |
+| `ring_init[T](r: *RingBuf[T], cap: i64)` | Allocates a ring buffer (minimum capacity 4). If the allocation fails, leaves a zero-capacity ring (`data == null`, `cap == 0`) on which `ring_push` and `ring_pop` return `false`. |
 | `ring_free[T](r: *RingBuf[T])` | Frees backing storage. |
 | `ring_push[T](r: *RingBuf[T], item: T) -> bool` | Enqueues `item`; returns `false` if full. |
 | `ring_pop[T](r: *RingBuf[T], out: *T) -> bool` | Dequeues oldest element into `out[0]`; returns `false` if empty. |
@@ -200,7 +207,7 @@ Fixed-capacity open-addressed hash table mapping `i64` keys to `V` using 16-way 
 
 | Signature | Behavior |
 |---|---|
-| `map_init[V](m: *MapI64[V], cap_pow2: i64)` | Rounds capacity up to a power of two (minimum 16) and allocates arrays. |
+| `map_init[V](m: *MapI64[V], cap_pow2: i64)` | Rounds capacity up to a power of two (minimum 16) and allocates arrays. If either array cannot be allocated, leaves a zero-capacity table (`cap == 0`) on which `map_put` and `map_get` return `false`; `map_free` releases whichever array was allocated. |
 | `map_free[V](m: *MapI64[V])` | Frees internal arrays and resets fields. |
 | `map_put[V](m: *MapI64[V], key: i64, val: V) -> bool` | Inserts or updates `key`; returns `false` if the table is full. |
 | `map_get[V](m: *MapI64[V], key: i64, out: *V) -> bool` | Looks up `key` and writes to `out[0]`; returns `false` if missing. |
