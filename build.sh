@@ -19,6 +19,7 @@ mkdir -p build
 
 PREV_VER="$(tr -d ' \t\r\n' < PREV_RELEASE 2>/dev/null || echo '26.1.0.0')"
 PREV_COMPILER="${PREV_FICSHC:-}"
+ARG_COMPILER=""
 FETCH_PREV=0
 TARGET=""
 MEM_MODE="fast"
@@ -45,8 +46,8 @@ EOF
             exit 0
             ;;
         *)
-            if [ -z "$PREV_COMPILER" ]; then
-                PREV_COMPILER="$1"
+            if [ -z "$ARG_COMPILER" ]; then
+                ARG_COMPILER="$1"
             else
                 echo "build.sh error: unexpected argument: $1" >&2
                 exit 1
@@ -55,6 +56,11 @@ EOF
             ;;
     esac
 done
+
+# A positional compiler path takes precedence over $PREV_FICSHC
+if [ -n "$ARG_COMPILER" ]; then
+    PREV_COMPILER="$ARG_COMPILER"
+fi
 
 # Detect host triple
 HOST_OS="$(uname -s)"
