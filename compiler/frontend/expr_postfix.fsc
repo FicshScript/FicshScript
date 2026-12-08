@@ -23,6 +23,7 @@ fn lower_postfix(out: *ExprVal) {
             // Slice .ptr and .len
             if type_is_slice(out.tid) {
                 let was_lval = out.is_lval
+                let sl_const = g_types[out.tid].flags & 1
                 var base: i64 = 0
                 if was_lval != 0 {
                     base = expr_materialize_addr(out)
@@ -30,7 +31,7 @@ fn lower_postfix(out: *ExprVal) {
                     base = out.vreg
                 }
                 if str_eq_cstr(ft.ptr, ft.len, "ptr") {
-                    let pt = type_make_ptr(g_types[out.tid].inner, 0)
+                    let pt = type_make_ptr(g_types[out.tid].inner, sl_const)
                     if was_lval != 0 {
                         out.vreg = base
                         out.tid = pt
@@ -151,20 +152,27 @@ fn lower_postfix(out: *ExprVal) {
                 continue
             }
 
-            // Compute base pointer, optional slice/array len (for bounds checks) & element type
+            // Compute base pointer, optional slice/array len (for bounds checks & omitted slice end) & element type
             var base_ptr: i64 = 0
             var elem_tid: i64 = TID_U8
             var sl_len_v: i64 = -1
             var elem_const: i64 = 0
             var idx_res_lval: i64 = 1
+            var len_kind: i64 = 0   // 0 = raw ptr (no len), 1 = slice at src_saddr, 2 = fixed array, 3 = string lit
+            var src_saddr: i64 = -1
+            var known_len_c: i64 = 0
             let idx_line = cur_tok().line
             let emit_bounds = (g_mem_mode >= 1 && g_funcs[g_cur_fn_idx].no_bounds == 0 && g_funcs[g_cur_fn_idx].is_runtime_fn == 0)
             if type_is_slice(out.tid) {
                 var saddr: i64 = 0
                 if out.is_lval != 0 { saddr = expr_materialize_addr(out) } else { saddr = out.vreg }
+                src_saddr = saddr
+                len_kind = 1
                 elem_tid = g_types[out.tid].inner
-                base_ptr = ir_new_vreg(type_make_ptr(elem_tid, 0))
-                ir_emit(IROp.Load, base_ptr, saddr, -1, 0, type_make_ptr(elem_tid, 0))
+                elem_const = g_types[out.tid].flags & 1
+                let sl_pt = type_make_ptr(elem_tid, elem_const)
+                base_ptr = ir_new_vreg(sl_pt)
+                ir_emit(IROp.Load, base_ptr, saddr, -1, 0, sl_pt)
                 if emit_bounds {
                     let c8 = emit_const_i(8, TID_I64)
                     let la = ir_new_vreg(type_make_ptr(TID_I64, 0))
@@ -173,38 +181,96 @@ fn lower_postfix(out: *ExprVal) {
                     ir_emit(IROp.Load, sl_len_v, la, -1, 0, TID_I64)
                 }
             } else if type_is_array(out.tid) {
-                elem_const = out.is_const
                 if out.is_lval != 0 {
+                    elem_const = out.is_const
                     base_ptr = expr_materialize_addr(out)
                 } else {
                     base_ptr = out.vreg
                     idx_res_lval = 0
-                    elem_const = 0
+                    elem_const = 1
                 }
                 elem_tid = g_types[out.tid].inner
+                len_kind = 2
+                known_len_c = g_types[out.tid].count
                 if emit_bounds {
-                    sl_len_v = emit_const_i(g_types[out.tid].count, TID_I64)
+                    sl_len_v = emit_const_i(known_len_c, TID_I64)
                 }
             } else if type_is_ptr(out.tid) {
                 elem_const = g_types[out.tid].flags & 1
+                if out.is_lit == 3 {
+                    len_kind = 3
+                    known_len_c = out.lit_val
+                }
                 base_ptr = expr_to_rval(out)
                 elem_tid = g_types[out.tid].inner
             } else {
                 tok_die_range(post_pos, brk_pos - 1, "indexing non-pointer/array/slice type")
             }
 
+            var is_slice_op: bool = false
+            var omit_lo: bool = false
+            var omit_hi: bool = false
             var idx_e: ExprVal
-            lower_rval(&idx_e)
-
-            // Slice creation: base[start..end]
+            var end_e: ExprVal
             if tok_kind() == TokKind.DotDot {
+                is_slice_op = true
+                omit_lo = true
                 tok_adv()
-                var end_e: ExprVal
-                lower_rval(&end_e)
+                idx_e.vreg = emit_const_i(0, TID_I64)
+                idx_e.tid = TID_I64
+                if tok_kind() == TokKind.RBrack {
+                    omit_hi = true
+                } else {
+                    let end_pos = g_tok_pos
+                    lower_rval_expect(&end_e, -1)
+                    adapt_lit(&end_e, TID_I64, end_pos)
+                }
+            } else {
+                let idx_pos = g_tok_pos
+                lower_rval_expect(&idx_e, -1)
+                adapt_lit(&idx_e, TID_I64, idx_pos)
+                if tok_kind() == TokKind.DotDot {
+                    is_slice_op = true
+                    tok_adv()
+                    if tok_kind() == TokKind.RBrack {
+                        omit_hi = true
+                    } else {
+                        let end_pos = g_tok_pos
+                        lower_rval_expect(&end_e, -1)
+                        adapt_lit(&end_e, TID_I64, end_pos)
+                    }
+                }
+            }
+
+            // Slice creation: base[lo..hi], base[..], base[lo..], base[..hi]
+            if is_slice_op {
                 tok_expect(TokKind.RBrack, "expected ']' closing slice range")
 
-                // Bounds check subslice against source slice length when g_mem_mode >= 1
-                if sl_len_v >= 0 && g_mem_mode >= 1 {
+                if len_kind == 3 && emit_bounds && sl_len_v < 0 {
+                    sl_len_v = emit_const_i(known_len_c, TID_I64)
+                }
+                if omit_hi {
+                    if len_kind == 0 {
+                        tok_die_from(brk_pos, "cannot omit slice end bound on raw pointer (specify 'ptr[lo..hi]')")
+                    }
+                    if sl_len_v >= 0 {
+                        end_e.vreg = sl_len_v
+                    } else if len_kind == 1 {
+                        let c8_h = emit_const_i(8, TID_I64)
+                        let la_h = ir_new_vreg(type_make_ptr(TID_I64, 0))
+                        ir_emit(IROp.Add, la_h, src_saddr, c8_h, 0, type_make_ptr(TID_I64, 0))
+                        let lv_h = ir_new_vreg(TID_I64)
+                        ir_emit(IROp.Load, lv_h, la_h, -1, 0, TID_I64)
+                        end_e.vreg = lv_h
+                    } else {
+                        end_e.vreg = emit_const_i(known_len_c, TID_I64)
+                    }
+                    end_e.tid = TID_I64
+                }
+
+                // Bounds check subslice against source length when g_mem_mode >= 1
+                // (Skip trivially-valid full slice [..] on fixed arrays and string literals)
+                if sl_len_v >= 0 && g_mem_mode >= 1 && !(omit_lo && omit_hi && len_kind >= 2) {
                     let c1 = emit_const_i(1, TID_I64)
                     let len_p1 = ir_new_vreg(TID_I64)
                     ir_emit(IROp.Add, len_p1, sl_len_v, c1, 0, TID_I64)
@@ -222,14 +288,14 @@ fn lower_postfix(out: *ExprVal) {
                     soff = ir_new_vreg(TID_I64)
                     ir_emit(IROp.Mul, soff, idx_e.vreg, csz, 0, TID_I64)
                 }
-                let ptr_tid = type_make_ptr(elem_tid, 0)
+                let ptr_tid = type_make_ptr(elem_tid, elem_const)
                 let sptr = ir_new_vreg(ptr_tid)
                 ir_emit(IROp.Add, sptr, base_ptr, soff, 0, ptr_tid)
                 let slen = ir_new_vreg(TID_I64)
                 ir_emit(IROp.Sub, slen, end_e.vreg, idx_e.vreg, 0, TID_I64)
 
                 // Materialize temporary slice on stack
-                let stid = type_make_slice(elem_tid)
+                let stid = type_make_slice_flags(elem_tid, elem_const)
                 let tmp_slot = fn_add_slot(0u64, stid, 0, 0)
                 let saddr = ir_new_vreg(type_make_ptr(stid, 0))
                 ir_emit(IROp.LeaLocal, saddr, -1, -1, tmp_slot, type_make_ptr(stid, 0))
@@ -243,11 +309,14 @@ fn lower_postfix(out: *ExprVal) {
                 out.tid = stid
                 out.is_lval = 0
                 out.slot_idx = -1
+                out.is_const = 0
                 out.tmp_slot_p1 = tmp_slot + 1
+                clear_lit(out)
                 continue
             }
 
             out.tmp_slot_p1 = 0
+            clear_lit(out)
             tok_expect(TokKind.RBrack, "expected ']'")
             // Slice element bounds check when g_mem_mode >= 1
             if sl_len_v >= 0 && g_mem_mode >= 1 {
@@ -844,12 +913,15 @@ fn lower_primary(out: *ExprVal) {
     if k == TokKind.Str {
         let t = cur_tok()
         let ro_off = rodata_add_str(t.ptr, t.len)
+        let slen = g_rodata.len - ro_off - 1
         tok_adv()
         let cstr_tid = type_make_ptr(TID_U8, 1)
         let dst = ir_new_vreg(cstr_tid)
         ir_emit(IROp.LeaRodata, dst, -1, -1, ro_off, cstr_tid)
         out.vreg = dst
         out.tid = cstr_tid
+        out.is_lit = 3
+        out.lit_val = slen
         return
     }
     if k == TokKind.LParen {
