@@ -5,6 +5,202 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
+// Bytes of dense per-block dataflow state audit_fn would allocate: one in-state row per basic block for
+// every allocation id (5 x i64), cross-block pointer slot (7 x i64 + 4-word AidSet), cross-block integer
+// slot (4 x i64 + MA_DB_K), the heap-field graph (MA_HF_STRIDE rows of 6 x i64 + 4-word AidSet, allocated on
+// first field access), and the resource/lock tables (MA_MAX_RES + MA_MAX_LOCKS + scnt + 1 x i64).
+fn ma_audit_state_bytes(blk_cnt: i64, aid_cnt: i64, ts_cnt: i64, is_cnt: i64, scnt: i64,
+                        has_deref: bool, has_res_or_lock: bool) -> i64 {
+    var row: i64 = aid_cnt * 40 + ts_cnt * (7 * 8 + MA_MASK_WORDS * 8) + is_cnt * (4 * 8 + MA_DB_K * 8)
+    if has_deref { row += MA_HF_STRIDE * (6 * 8 + MA_MASK_WORDS * 8) }
+    if has_res_or_lock { row += (MA_MAX_RES + MA_MAX_LOCKS + scnt + 1) * 8 }
+    return blk_cnt * row
+}
+
+fn ma_msg_cstr(buf: *u8, pos: i64, cap: i64, s: *const u8) -> i64 {
+    var p = pos
+    var i: i64 = 0
+    while s[i] != 0u8 && p < cap - 1 {
+        buf[p] = s[i]
+        p += 1
+        i += 1
+    }
+    buf[p] = 0u8
+    return p
+}
+
+fn ma_msg_i64(buf: *u8, pos: i64, cap: i64, v: i64) -> i64 {
+    var tmp: [24]u8
+    var n: i64 = 0
+    var u = v
+    if u <= 0 {
+        tmp[0] = 48u8
+        n = 1
+    }
+    while u > 0 {
+        tmp[n] = ((u % 10) + 48) as u8
+        u = u / 10
+        n += 1
+    }
+    var p = pos
+    while n > 0 && p < cap - 1 {
+        n -= 1
+        buf[p] = tmp[n]
+        p += 1
+    }
+    buf[p] = 0u8
+    return p
+}
+
+fn ma_fn_first_line(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    var i: i64 = 0
+    while i < g_funcs[fi].ir_count {
+        if g_ir[start + i].line > 0 { return g_ir[start + i].line }
+        i += 1
+    }
+    return 0
+}
+
+// The flow audit of `fi` is over budget: record it (for --mem-report and the warning-free whole-program
+// proof gates) and print one note. Nothing was stamped or reported for this function, so its runtime checks
+// stay. Under --mem-strict-static the skipped function is rejected instead, since nothing in it was checked.
+fn ma_audit_over_budget(fi: i64, why: i64, amount: i64, blk_cnt: i64, cells: i64) {
+    if why == MA_BUDGET_WORK {
+        g_ma_st_work += g_ma_fn_work
+        if g_ma_fn_work > g_ma_st_max_work { g_ma_st_max_work = g_ma_fn_work; g_ma_st_max_work_fi = fi }
+    }
+    var first: bool = true
+    if fi >= 0 && fi < g_ma_sum_cap {
+        if g_ma_fn_budget[fi] != MA_BUDGET_NONE { first = false } else { g_ma_budget_fn_cnt += 1 }
+        g_ma_fn_budget[fi] = why
+        g_ma_fn_budget_est[fi] = amount
+    }
+    // Phase 2 re-audit runs with diagnostics suppressed: only mention functions Phase 1 did not already report
+    if g_ma_suppress_diags != 0 && !first { return }
+    let hard = (g_mem_strict_static != 0 && g_ma_in_reverify == 0)
+    if !hard {
+        let sup = g_mem_suppress_mask | g_funcs[fi].mem_suppress
+        if g_mem_no_warnings != 0 || (sup & MA_SUPPRESS_WARN) != 0 { return }
+    }
+    var msg: [400]u8
+    let mb = &msg[0]
+    var p: i64 = 0
+    p = ma_msg_cstr(mb, p, 400, "function too large for the static memory audit: ")
+    p = ma_msg_i64(mb, p, 400, blk_cnt)
+    p = ma_msg_cstr(mb, p, 400, " blocks x ")
+    p = ma_msg_i64(mb, p, 400, cells)
+    if why == MA_BUDGET_STATE {
+        p = ma_msg_cstr(mb, p, 400, " tracked values need ~")
+        p = ma_msg_i64(mb, p, 400, (amount + 1048575) / 1048576)
+        p = ma_msg_cstr(mb, p, 400, " MiB of per-block state (budget ")
+        p = ma_msg_i64(mb, p, 400, MA_AUDIT_STATE_BUDGET / 1048576)
+        p = ma_msg_cstr(mb, p, 400, " MiB)")
+    } else {
+        p = ma_msg_cstr(mb, p, 400, " tracked values needed more than ")
+        p = ma_msg_i64(mb, p, 400, MA_AUDIT_WORK_BUDGET)
+        p = ma_msg_cstr(mb, p, 400, " state updates to reach a fixed point")
+    }
+    if hard {
+        p = ma_msg_cstr(mb, p, 400, "; --mem-strict-static rejects code the audit cannot check (split the function)")
+    } else {
+        p = ma_msg_cstr(mb, p, 400, "; no static proofs or memory diagnostics for this function, runtime checks are kept")
+    }
+    let line = ma_fn_first_line(fi)
+    if hard { g_audit_errors += 1 }
+    if g_diag_json != 0 {
+        var sev: *const u8 = "note"
+        if hard { sev = "error" }
+        diag_json(sev, "mem_audit_budget", g_funcs[fi].file, line, 0, line, 0, mb)
+        json_key_i64("blocks", blk_cnt)
+        json_key_i64("trackedValues", cells)
+        if why == MA_BUDGET_STATE { json_key_i64("stateBytes", amount) } else { json_key_i64("stateUpdates", amount) }
+        print_cstr("}\n")
+        return
+    }
+    if hard { eprint_cstr("ficshc mem-audit error [fn ") } else { eprint_cstr("ficshc mem-audit note [fn ") }
+    if g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+        eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+    } else {
+        eprint_cstr("<anon>")
+    }
+    eprint_cstr(":")
+    eprint_i64(line)
+    eprint_cstr("] [mem_audit_budget]: ")
+    eprint_cstr(mb)
+    eprint_cstr("\n")
+}
+
+// --mem-report section listing functions whose flow audit was skipped by the budget (prints nothing otherwise)
+fn audit_print_budget_report() {
+    if g_ma_budget_fn_cnt <= 0 || g_ma_fn_budget == null { return }
+    if g_diag_json == 0 {
+        eprint_cstr("  static audit skipped   : ")
+        eprint_i64(g_ma_budget_fn_cnt)
+        eprint_cstr(" function(s) over the per-function audit budget (no static proofs, runtime checks kept)\n")
+    }
+    var fi: i64 = 0
+    while fi < g_func_cnt && fi < g_ma_sum_cap {
+        let why = g_ma_fn_budget[fi]
+        if why != MA_BUDGET_NONE {
+            let f = &g_funcs[fi]
+            if g_diag_json != 0 {
+                print_cstr("{\"kind\":\"audit_budget\",\"fn\":\"")
+                json_str_body(f.name_ptr, f.name_len)
+                print_cstr("\",\"file\":")
+                if f.file != null {
+                    print_cstr("\""); let rf = src_path_real(f.file); json_str_body(rf, cstr_len(rf)); print_cstr("\"")
+                } else { print_cstr("null") }
+                if why == MA_BUDGET_STATE {
+                    print_cstr(",\"reason\":\"state\"")
+                    json_key_i64("stateBytes", g_ma_fn_budget_est[fi])
+                    json_key_i64("budget", MA_AUDIT_STATE_BUDGET)
+                } else {
+                    print_cstr(",\"reason\":\"work\"")
+                    json_key_i64("stateUpdates", g_ma_fn_budget_est[fi])
+                    json_key_i64("budget", MA_AUDIT_WORK_BUDGET)
+                }
+                print_cstr("}\n")
+            } else {
+                eprint_cstr("    fn "); eprint_str(f.name_ptr, f.name_len)
+                if why == MA_BUDGET_STATE {
+                    eprint_cstr(" : static audit skipped (~")
+                    eprint_i64((g_ma_fn_budget_est[fi] + 1048575) / 1048576)
+                    eprint_cstr(" MiB per-block state > ")
+                    eprint_i64(MA_AUDIT_STATE_BUDGET / 1048576)
+                    eprint_cstr(" MiB budget)\n")
+                } else {
+                    eprint_cstr(" : static audit skipped (fixed point needed > ")
+                    eprint_i64(MA_AUDIT_WORK_BUDGET)
+                    eprint_cstr(" state updates)\n")
+                }
+            }
+        }
+        fi += 1
+    }
+}
+
+fn ma_stats_fn_name(fi: i64) {
+    if fi >= 0 && fi < g_func_cnt && g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+        eprint_cstr(" (fn "); eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len); eprint_cstr(")")
+    }
+}
+
+// --stats: deterministic static-audit work counters (independent of timing, for CI gates)
+fn audit_print_stats() {
+    eprint_cstr("=== ficshc audit stats ===\n")
+    eprint_cstr("  total audit work units   : "); eprint_i64(g_ma_st_insts + g_ma_st_work); eprint_cstr(" (IR instructions scanned + state cells)\n")
+    eprint_cstr("  IR instructions scanned  : "); eprint_i64(g_ma_st_insts); eprint_cstr("\n")
+    eprint_cstr("  flow-audited functions   : "); eprint_i64(g_ma_st_flow_fns); eprint_cstr("\n")
+    eprint_cstr("  over-budget functions    : "); eprint_i64(g_ma_budget_fn_cnt); eprint_cstr("\n")
+    eprint_cstr("  block transfer visits    : "); eprint_i64(g_ma_st_blk_visits); eprint_cstr("\n")
+    eprint_cstr("  CFG edge merges          : "); eprint_i64(g_ma_st_merges); eprint_cstr("\n")
+    eprint_cstr("  state cells loaded/merged: "); eprint_i64(g_ma_st_work); eprint_cstr("\n")
+    eprint_cstr("  max fn state cells       : "); eprint_i64(g_ma_st_max_work); ma_stats_fn_name(g_ma_st_max_work_fi); eprint_cstr("\n")
+    eprint_cstr("  per-block state bytes    : "); eprint_i64(g_ma_st_state_bytes); eprint_cstr("\n")
+    eprint_cstr("  max fn state bytes (est) : "); eprint_i64(g_ma_st_max_bytes); ma_stats_fn_name(g_ma_st_max_bytes_fi); eprint_cstr("\n")
+}
+
 fn audit_fn(fi: i64) {
     let fsup = g_mem_suppress_mask | g_funcs[fi].mem_suppress
     if (fsup & MA_CAT_ALL) == MA_CAT_ALL { return }
@@ -12,6 +208,7 @@ fn audit_fn(fi: i64) {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
     if cnt <= 0 { return }
+    g_ma_st_insts += cnt
     let vc     = g_funcs[fi].vreg_count
     let lcnt   = g_funcs[fi].label_count
     let sstart = g_funcs[fi].slot_start
@@ -171,6 +368,19 @@ fn audit_fn(fi: i64) {
         is_cnt = 0
         has_islot_overflow = false
     }
+
+    // Per-function budget: the fixed point below keeps one dense in-state row per block, so its memory and
+    // per-pass time grow as blocks x tracked values. Past the budget, skip the flow audit for this function
+    // before allocating anything (no proofs, no diagnostics: runtime checks stay) and say so in a note.
+    let est_bytes = ma_audit_state_bytes(blk_cnt, aid_cnt, ts_cnt, is_cnt, scnt, has_deref, has_res_or_lock)
+    if est_bytes > g_ma_st_max_bytes { g_ma_st_max_bytes = est_bytes; g_ma_st_max_bytes_fi = fi }
+    if est_bytes > MA_AUDIT_STATE_BUDGET {
+        ma_audit_over_budget(fi, MA_BUDGET_STATE, est_bytes, blk_cnt, aid_cnt + ts_cnt + is_cnt)
+        return
+    }
+    g_ma_st_flow_fns += 1
+    g_ma_st_state_bytes += est_bytes
+    g_ma_fn_work = 0
 
     // Initialize block metadata (only block 0 entry state is seeded; b > 0 copied on first reach in audit_merge_edge!)
     if aid_cnt > 0 { ma_ensure_in_st_cap(blk_cnt * aid_cnt) }
@@ -487,6 +697,9 @@ fn audit_fn(fi: i64) {
                     g_ma_dirty[b] = 0
                     g_ma_blk_visits[b] += 1
                 }
+                g_ma_st_blk_visits += 1
+                g_ma_st_insts += g_ma_blk_end[b] - g_ma_blk_start[b]
+                g_ma_fn_work += aid_cnt + ts_cnt + is_cnt + hf_cnt
                 var pend_aid: i64 = -1   // fallible allocation whose result went into a reassigned local
                 let bb_rlt_slots = &g_ma_sc_bb_rlt[0]
                 var bb_rlt_cnt: i64 = 0
@@ -1671,6 +1884,12 @@ fn audit_fn(fi: i64) {
                     ctx.hf_cnt = hf_cnt
                     any_changed += ma_audit_propagate_succs(&ctx, b, kend, pend_aid)
                 }
+                // Work budget for the iterated phase-0 fixed point (phase 0 stamps no proofs, records no call
+                // facts, and emits no diagnostics, so stopping here leaves nothing half-done)
+                if phase == 0 && g_ma_fn_work > MA_AUDIT_WORK_BUDGET {
+                    ma_audit_over_budget(fi, MA_BUDGET_WORK, g_ma_fn_work, blk_cnt, aid_cnt + ts_cnt + is_cnt)
+                    return
+                }
                 if bb_rng_dirty_ovf {
                     var us: i64 = 0
                     while us < scnt {
@@ -1703,5 +1922,7 @@ fn audit_fn(fi: i64) {
         phase += 1
     }
 
+    g_ma_st_work += g_ma_fn_work
+    if g_ma_fn_work > g_ma_st_max_work { g_ma_st_max_work = g_ma_fn_work; g_ma_st_max_work_fi = fi }
     ma_audit_finalize_fn(fi, start, cnt, vc, sstart, scnt, blk_cnt, rpo_cnt, aid_cnt, has_deref, has_res_or_lock, &param_aid[0])
 }
