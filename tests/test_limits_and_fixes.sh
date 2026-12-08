@@ -524,5 +524,72 @@ $TIMEOUT "$FICSHC" "./build/limits_fixes_tmp/self_import.fsc" -o "$TMP/self_impo
 "$TMP/self_import"
 echo "  ok: duplicate declarations rejected with both locations; when variants, modules, namespaces, path spellings fine"
 
+# 15. Ergonomics upgrades: generic inference, local array literals, [..] shorthands, []const T, \xHH, const strings, and Option-2 rejections
+for mode in fast strict provenance off; do
+    $TIMEOUT "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors tests/lang/test_ergonomics_upgrades.fsc -o "$TMP/ergo_$mode"
+    "$TMP/ergo_$mode"
+done
+
+expect_err_msg() {
+    name="$1"
+    pat="$2"
+    code="$3"
+    printf '%b\n' "$code" > "$TMP/$name.fsc"
+    set +e
+    out=$("$FICSHC" --check "$TMP/$name.fsc" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "FAIL: expected compile error for $name"
+        exit 1
+    fi
+    if [ -n "$pat" ] && ! printf '%s\n' "$out" | grep -q "$pat"; then
+        echo "FAIL: wrong diagnostic for $name (expected '$pat'): $out"
+        exit 1
+    fi
+}
+
+# Option 2 enforcement: string literals do NOT implicitly coerce to []const u8 or []u8
+expect_err_msg opt2_let      '\[..\]' 'fn main() -> i64 { let s: []const u8 = "hi"; return s.len }'
+expect_err_msg opt2_call     '\[..\]' 'fn f(s: []const u8) -> i64 { return s.len }\nfn main() -> i64 { return f("hi") }'
+expect_err_msg opt2_ret      '\[..\]' 'fn f() -> []const u8 { return "hi" }\nfn main() -> i64 { return f().len }'
+expect_err_msg opt2_cast     '\[..\]' 'fn main() -> i64 { let s = "hi" as []const u8; return s.len }'
+expect_err_msg opt2_const    '\[..\]' 'const S: []const u8 = "hi"\nfn main() -> i64 { return 0 }'
+expect_err_msg opt2_gen      '\[..\]' 'fn f[T](s: []const T) -> i64 { return s.len }\nfn main() -> i64 { return f("hi") }'
+expect_err_msg opt2_for      '\[..\]' 'fn main() -> i64 { for b in "hi" { } return 0 }'
+expect_err_msg opt2_mut      'mutable' 'fn main() -> i64 { let s: []u8 = "hi"; return s.len }'
+expect_err_msg opt2_cstr     '\[..\]' 'const S = "hi"\nfn main() -> i64 { let sl: []const u8 = S; return sl.len }'
+
+# []const T immutability enforcement
+expect_err_msg csl_mut_elem  'immutable' 'fn main() -> i64 { var a = [1, 2]; let s: []const i64 = a[..]; s[0] = 9; return 0 }'
+expect_err_msg csl_drop      'type mismatch' 'fn main() -> i64 { var a = [1, 2]; let s: []const i64 = a[..]; let m: []i64 = s; return m[0] }'
+expect_err_msg csl_ro_arr    'immutable' 'const RO: [2]i64 = [1, 2]\nfn main() -> i64 { let s = RO[..]; s[0] = 9; return 0 }'
+expect_err_msg csl_let_arr   'immutable' 'fn main() -> i64 { let a = [1, 2]; let s = a[..]; s[0] = 9; return 0 }'
+expect_err_msg csl_for_ref   'immutable' 'fn main() -> i64 { var a = [1, 2]; let s: []const i64 = a[..]; for &x in s { x[0] = 9 } return 0 }'
+expect_err_msg csl_ptr       'type mismatch' 'fn main() -> i64 { var a = [1, 2]; let s: []const i64 = a[..]; let p: *i64 = s.ptr; return p[0] }'
+
+# Local array literal & [..] validation
+expect_err_msg arr_empty     'empty array literal' 'fn main() -> i64 { let a = []; return 0 }'
+expect_err_msg arr_len       'length does not match' 'fn main() -> i64 { var a: [3]i64 = [1, 2]; return a[0] }'
+expect_err_msg arr_range     'out of range' 'fn main() -> i64 { var a: [2]u8 = [1, 300]; return a[0] as i64 }'
+expect_err_msg arr_mismatch  'element type mismatch' 'fn main() -> i64 { let a = [1i32, 2i64]; return 0 }'
+expect_err_msg ptr_omit_hi   'cannot omit slice end' 'fn main() -> i64 { var x: i64 = 1; let p: *i64 = &x; let s = p[..]; return s.len }'
+expect_err_msg arr_escape    'dangling' 'fn bad() -> []i64 { var a = [1, 2, 3]; return a[..] }\nfn main() -> i64 { return bad().len }'
+
+# Generic inference rejections
+expect_err_msg gen_ret_only  'cannot infer' 'fn z[T]() -> T { var v: T; return v }\nfn main() -> i64 { let x = z(); return 0 }'
+expect_err_msg gen_conflict  'conflicting inferred' 'fn same[T](a: T, b: T) {}\nfn main() -> i64 { same(1i32, 2i64); return 0 }'
+expect_err_msg gen_null      'cannot infer' 'fn take[T](p: *T) {}\nfn main() -> i64 { take(null); return 0 }'
+expect_err_msg gen_const     'argument type mismatch' 'fn mutp[T](p: *T) {}\nfn main() -> i64 { let x: i64 = 1; mutp(&x); return 0 }'
+
+# Strict escape & const string rejections
+expect_err_msg esc_str_bad   'unknown escape' 'fn main() -> i64 { let s = "bad \\q"; return s[0] as i64 }'
+expect_err_msg esc_str_hex1  'invalid hex escape' 'fn main() -> i64 { let s = "\\x1"; return s[0] as i64 }'
+expect_err_msg esc_str_hexz  'invalid hex escape' 'fn main() -> i64 { let s = "\\xZZ"; return s[0] as i64 }'
+expect_err_msg esc_chr_bad   'unknown escape' "fn main() -> i64 { let c = '\\\\q'; return c }"
+expect_err_msg esc_chr_hexz  'invalid hex escape' "fn main() -> i64 { let c = '\\\\xGG'; return c }"
+expect_err_msg const_str_num 'cannot use aggregate or string' 'const S = "hi"\nconst X = S + 1\nfn main() -> i64 { return X }'
+echo "  ok: generic inference, local array literals, [..] shorthands, []const T, \\xHH, const strings, and Option-2 diagnostics"
+
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
