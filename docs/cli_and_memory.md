@@ -232,7 +232,7 @@ Other codegen flags:
 ./build/ficshc -O2 --memory=verified --mem-report=missed my_app.fsc -o my_app
 ```
 
-- `--opt-report`: prints pre/post-optimization IR instruction counts, `mem2reg` promotions, constant folding/CSE, copy-prop/DCE kills, inlined calls, SIB folds, LICM hoists, constant div lowering, unrolled and auto-vectorized loops, `switch-tbl` / `cfg-thr` counts, emitted/eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, `OvfTrap` counts, static proof-elision counts (`null`/`bounds`/`memchk`/`alloc`/`uninit`/`race`), register assignments/spills, coalesced moves, and `.text` size.
+- `--opt-report`: prints pre/post-optimization IR instruction counts, `mem2reg` promotions, constant folding/CSE, copy-prop/DCE kills, inlined calls, SIB folds, LICM hoists, constant div lowering, unrolled and auto-vectorized loops (`autovec` counts loop vectorization only), SLP packs (`SLP packs f64x2/v4`: f64x2 SLP trees formed by the sqrt- and adjacent-store-seeded passes / 4-lane state groups packed by the loop-carried v4 SLP), `switch-tbl` / `cfg-thr` counts, emitted/eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, `OvfTrap` counts, static proof-elision counts (`null`/`bounds`/`memchk`/`alloc`/`uninit`/`race`), register assignments/spills, coalesced moves, and `.text` size.
 - `--mem-report[=summary|missed|all]`: prints static proof elision totals, per-function counts of surviving runtime checks (`null`, `bounds`, `mem`, `prov`, `range`, `spatial`, `cfi`, `race`), and—with `missed` or `all`—each surviving check's source line and missing proof reason. Combines with `--diagnostics=json` to emit machine-readable `proof_summary` and `proof_missed` JSON lines.
 
 ### IR and Machine-Code Dumps

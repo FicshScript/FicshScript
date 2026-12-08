@@ -36,6 +36,8 @@ PATTERNS = {
     "div_lower": (r"LICM / div-lower\s*:\s*(\d+)\s*/\s*(\d+)", 2),
     "unrolled": (r"unrolled / autovec\s*:\s*(\d+)\s*/\s*(\d+)", 1),
     "autovec": (r"unrolled / autovec\s*:\s*(\d+)\s*/\s*(\d+)", 2),
+    "slp_f64x2": (r"SLP packs f64x2/v4\s*:\s*(\d+)\s*/\s*(\d+)", 1),
+    "slp_v4": (r"SLP packs f64x2/v4\s*:\s*(\d+)\s*/\s*(\d+)", 2),
     "switch_tbl": (r"switch-tbl / cfg-thr\s*:\s*(\d+)\s*/\s*(\d+)", 1),
     "cfg_thr": (r"switch-tbl / cfg-thr\s*:\s*(\d+)\s*/\s*(\d+)", 2),
     "null_elim": (r"NullTrap emit/elim/hst\s*:\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", 2),
@@ -57,6 +59,8 @@ DEFAULT_RUNS = [
     ("tests/test_opt_switch_table_const.fsc", ["-O2", "--memory=fast"]),
     ("tests/test_strict_check_cost.fsc", ["-O2", "--memory=strict", "--no-mem-audit"]),
     ("benchmarks/bench_matmul.fsc", ["-O2", "--memory=fast"]),
+    ("benchmarks/suite/04_nbody_f64/bench.fsc", ["-O2", "--memory=fast"]),
+    ("benchmarks/suite/19_chacha20_stream/bench.fsc", ["-O2", "--memory=fast"]),
 ]
 
 
