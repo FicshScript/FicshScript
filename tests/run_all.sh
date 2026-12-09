@@ -120,6 +120,14 @@ for mode in off fast strict full; do
 done
 rm -f build/test_struct_copy_layouts
 echo "  ok: struct copy and literal layouts (padding, packed, union, nested, by-value args/returns) passed across -O0..-Oz and 4 memory modes"
+for mode in off fast strict full; do
+    for ol in -O0 -O2 -O3 -Oz; do
+        ./build/ficshc $ol --memory=$mode tests/test_internal_abi.fsc -o build/test_internal_abi
+        ./build/test_internal_abi >/dev/null
+    done
+done
+rm -f build/test_internal_abi
+echo "  ok: aggregates passed between internal, address-taken and register-pressure call shapes (8..72 bytes) passed across -O0..-Oz and 4 memory modes"
 for mode in fast strict; do
     for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
         for tsrc in \

@@ -763,7 +763,7 @@ done
 # 6. Pairwise (opt, mode) matrix on core tests
 # =========================================================================
 PAIRS="-O0:strict -O0:tsan -O1:provenance -O2:full -O3:strict -O3:provenance -Os:fast -Os:strict -Oz:strict -Oz:off"
-CORE_TESTS="test_core.fsc test_full_lang.fsc test_abi_generics.fsc test_ir_opts.fsc test_struct_copy_layouts.fsc test_ra_pressure.fsc test_std_extended.fsc test_mt_litmus.fsc"
+CORE_TESTS="test_core.fsc test_full_lang.fsc test_abi_generics.fsc test_ir_opts.fsc test_struct_copy_layouts.fsc test_internal_abi.fsc test_ra_pressure.fsc test_std_extended.fsc test_mt_litmus.fsc"
 for tc in $CORE_TESTS; do
     for pair in $PAIRS; do
         opt="${pair%%:*}"
@@ -775,7 +775,7 @@ done
 # =========================================================================
 # 7. Cross-target compile + AArch64 disassembly/errata audit + Win64 Wine execution
 # =========================================================================
-ARM_TESTS="test_ir_opts.fsc test_autovec.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc test_ra_pressure.fsc test_std_extended.fsc"
+ARM_TESTS="test_ir_opts.fsc test_autovec.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc test_internal_abi.fsc test_ra_pressure.fsc test_std_extended.fsc"
 for tc in $ARM_TESTS; do
     for cpu in baseline lse; do
         for mode in fast strict provenance; do
@@ -807,7 +807,7 @@ done
 
 # Wine Win64 execution of expanded suites + deep-stack TID test
 if command -v wine >/dev/null 2>&1; then
-    for tc in test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_net_win64.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc; do
+    for tc in test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_net_win64.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc test_internal_abi.fsc; do
         exe="$WORK/${tc%.fsc}.exe"
         if "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --memory=fast "$ROOT/tests/$tc" -o "$exe" 2>"$WORK/w64.log"; then
             WINEDEBUG=-all timeout 25 wine "$exe" >/dev/null 2>&1
