@@ -286,7 +286,7 @@ Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) ru
 | Baseline ISA audit (no post-SSE3; no ARM64 LSE/`x18`/A53 errata) | `run_all.sh`, `test_cross_targets.sh` | Verified | Verified (`ficshc.exe`) | Verified (`llvm-objdump`) |
 | Core, ABI, generics, optimizer, auto-vec, diagnostics, stdlib | `test_core`, `test_abi_*`, `test_ir_opts`, `test_autovec`, `test_diagnostics.sh`, `test_std_*` | Verified (all 4 mem modes) | Verified (CI `.exe` bundle) | Verified (`test_autovec`, `test_std`) |
 | Static auditor & runtime memory traps | `test_mem_audit.sh`, `test_mem_rt.sh`, `test_strict_check_cost.sh`, `trap_*.exe` | Verified | Verified (`trap_*.exe`) | Shared compiler/IR |
-| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (271/271) | Shared compiler/IR | Shared compiler/IR |
+| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (281/281) | Shared compiler/IR | Shared compiler/IR |
 | S1-S6 torture, 16T fault injection, differential fuzzer, opt adversary, strict dogfood, overhead gates | `tests/mem_stress/run_stress.sh` | Verified (S1-S6) | Shared compiler/IR | Shared compiler/IR |
 | Red-Team PR suite (C11 diff, EMI, `ficshc_strict` chaos, C-ABI, QEMU ARM64, math ULP) & internal-cap boundary suite | `tests/run_tests.sh --tier=pr`, `tests/test_mem_boundaries.sh` | Verified | Shared compiler/IR | Shared compiler/IR |
 | Atomic widths, MP and `seq_cst` Store-Buffering litmus | `test_mt_litmus.fsc`, `test_atomics_litmus.fsc` | Verified (32/32) | Verified (`fast` & `off`) | Verified |
