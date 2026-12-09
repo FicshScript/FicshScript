@@ -562,6 +562,260 @@ fn parse_struct_body(sid: i64, is_u: i64) {
     g_types[tid].align = max_align
 }
 
+// --- Generic instantiation context: depth limit and error notes ---
+// Every generic instance records the instance that was being lowered when it was first requested (`parent`), so
+// nesting depth is bounded and a diagnostic raised inside an instance can name the instantiations that led there.
+const GEN_INST_DEPTH_MAX: i64 = 64
+const GEN_INST_NAME_MAX: i64 = 112      // longest printed instance name before deeper type text is elided
+const GEN_INST_NOTE_HEAD: i64 = 5       // innermost links shown when a chain of notes is elided
+const GEN_INST_NOTE_TAIL: i64 = 3       // outermost links shown when a chain of notes is elided
+const IB_UNLIMITED: i64 = 1 << 40
+
+// Scratch text buffer for rendering instance names (diagnostics only).
+var g_ib: Buf
+var g_ib_limit: i64 = 0
+var g_ib_cut: i64 = 0
+
+fn ib_ensure() {
+    if g_ib.data == null { buf_init(&g_ib, 8192) }
+}
+
+fn ib_put(p: *const u8, n: i64) {
+    var m = n
+    let room = g_ib_limit - g_ib.len
+    if m > room { m = room; g_ib_cut = 1 }
+    if m > 0 { buf_bytes(&g_ib, p, m) }
+}
+
+fn ib_cstr(s: *const u8) {
+    ib_put(s, cstr_len(s))
+}
+
+fn ib_uint(v: i64) {
+    var tmp: [24]u8
+    if v <= 0 { ib_cstr("0"); return }
+    var u = v
+    var idx: i64 = 23
+    while u > 0 {
+        tmp[idx] = ((u % 10) + 48) as u8
+        u = u / 10
+        idx -= 1
+    }
+    ib_put(&tmp[idx + 1], 23 - idx)
+}
+
+fn ib_prim_name(k: i64) -> *const u8 {
+    if k == TypeKind.Void  { return "void" }
+    if k == TypeKind.Bool  { return "bool" }
+    if k == TypeKind.I8    { return "i8" }
+    if k == TypeKind.U8    { return "u8" }
+    if k == TypeKind.I16   { return "i16" }
+    if k == TypeKind.U16   { return "u16" }
+    if k == TypeKind.I32   { return "i32" }
+    if k == TypeKind.U32   { return "u32" }
+    if k == TypeKind.I64   { return "i64" }
+    if k == TypeKind.U64   { return "u64" }
+    if k == TypeKind.F32   { return "f32" }
+    if k == TypeKind.F64   { return "f64" }
+    if k == TypeKind.F32x4 { return "f32x4" }
+    if k == TypeKind.F64x2 { return "f64x2" }
+    if k == TypeKind.I32x4 { return "i32x4" }
+    if k == TypeKind.U32x4 { return "u32x4" }
+    if k == TypeKind.U8x16 { return "u8x16" }
+    if k == TypeKind.I64x2 { return "i64x2" }
+    if k == TypeKind.F32x8 { return "f32x8" }
+    return "i32x8"
+}
+
+// Append `Name[Arg, ...]` for a generic template and its type arguments.
+fn ib_inst(tmpl_idx: i64, args: *i64, cnt: i64) {
+    let nt = &g_toks[g_gen_tmpls[tmpl_idx].tok_pos - 1]
+    ib_put(nt.ptr, nt.len)
+    ib_cstr("[")
+    var i: i64 = 0
+    while i < cnt {
+        if i > 0 { ib_cstr(", ") }
+        ib_tid(args[i])
+        i += 1
+    }
+    ib_cstr("]")
+}
+
+// Append a source-like spelling of a type (diagnostics only; stops once the current name budget is spent).
+fn ib_tid(tid: i64) {
+    if g_ib.len >= g_ib_limit { g_ib_cut = 1; return }
+    if tid < 0 || tid >= g_type_cnt { ib_cstr("?"); return }
+    let k = g_types[tid].kind
+    if k < TypeKind.Ptr {
+        ib_cstr(ib_prim_name(k))
+    } else if k == TypeKind.Ptr {
+        ib_cstr("*")
+        if (g_types[tid].flags & 1) != 0 { ib_cstr("const ") }
+        else if (g_types[tid].flags & 2) != 0 { ib_cstr("noalias ") }
+        ib_tid(g_types[tid].inner)
+    } else if k == TypeKind.Slice {
+        ib_cstr("[]")
+        if (g_types[tid].flags & 1) != 0 { ib_cstr("const ") }
+        ib_tid(g_types[tid].inner)
+    } else if k == TypeKind.Array {
+        ib_cstr("[")
+        ib_uint(g_types[tid].count)
+        ib_cstr("]")
+        ib_tid(g_types[tid].inner)
+    } else if k == TypeKind.Struct || k == TypeKind.Union {
+        let sid = g_types[tid].count
+        if sid < 0 || sid >= g_struct_cnt {
+            ib_cstr("?")
+        } else {
+            let gi = g_structs[sid].gen_inst_idx
+            if gi >= 0 && gi < g_gen_inst_cnt {
+                ib_inst(g_gen_insts[gi].tmpl_idx, &g_gen_insts[gi].arg_tids[0], g_gen_insts[gi].arg_cnt)
+            } else {
+                ib_put(g_structs[sid].name_ptr, g_structs[sid].name_len)
+            }
+        }
+    } else if k == TypeKind.Enum {
+        let ei = g_types[tid].count
+        var np: i64 = -1
+        if ei >= 0 && ei < g_enum_cnt { np = g_enums[ei].body_tok_pos - 1 }
+        if np >= 0 && g_toks[np].kind == TokKind.Ident { ib_put(g_toks[np].ptr, g_toks[np].len) }
+        else { ib_cstr("enum") }
+    } else if k == TypeKind.FnPtr {
+        ib_cstr("fn(")
+        var pi: i64 = 0
+        while pi < g_types[tid].count {
+            if pi > 0 { ib_cstr(", ") }
+            ib_tid(g_fnptr_params[g_types[tid].param_start + pi])
+            pi += 1
+        }
+        ib_cstr(")")
+        if g_types[tid].inner != TID_VOID {
+            ib_cstr(" -> ")
+            ib_tid(g_types[tid].inner)
+        }
+    } else {
+        ib_cstr("?")
+    }
+}
+
+// Render one instance name into g_ib (elided to GEN_INST_NAME_MAX bytes) and return its start offset.
+// The caller consumes g_ib.data[start..g_ib.len) and then resets g_ib.len = start.
+fn ib_render_inst(tmpl_idx: i64, args: *i64, cnt: i64) -> i64 {
+    ib_ensure()
+    let start = g_ib.len
+    g_ib_limit = start + GEN_INST_NAME_MAX
+    g_ib_cut = 0
+    ib_inst(tmpl_idx, args, cnt)
+    g_ib_limit = IB_UNLIMITED
+    if g_ib_cut != 0 { buf_bytes(&g_ib, "...", 3) }
+    return start
+}
+
+fn ib_render_gen_inst(gi: i64) -> i64 {
+    return ib_render_inst(g_gen_insts[gi].tmpl_idx, &g_gen_insts[gi].arg_tids[0], g_gen_insts[gi].arg_cnt)
+}
+
+// Text-mode notes after an error raised while an instance was being lowered: innermost instantiation first.
+fn gen_inst_notes_text() {
+    let cur = g_cur_inst
+    if cur < 0 || cur >= g_gen_inst_cnt { return }
+    let n = g_gen_insts[cur].depth
+    let elide = n > GEN_INST_NOTE_HEAD + GEN_INST_NOTE_TAIL + 2
+    var k: i64 = 0
+    var gi = cur
+    while gi >= 0 && k < n {
+        if elide && k >= GEN_INST_NOTE_HEAD && k < n - GEN_INST_NOTE_TAIL {
+            if k == GEN_INST_NOTE_HEAD {
+                eprint_cstr("note: ... ")
+                eprint_i64(n - GEN_INST_NOTE_HEAD - GEN_INST_NOTE_TAIL)
+                eprint_cstr(" more instantiations ...\n")
+            }
+        } else {
+            let start = ib_render_gen_inst(gi)
+            let rt = &g_toks[g_gen_insts[gi].req_tok]
+            eprint_cstr("note: in instantiation of ")
+            eprint_str(g_ib.data + start, g_ib.len - start)
+            eprint_cstr(" requested at ")
+            if rt.file != null { eprint_cstr(rt.file) } else { eprint_cstr("<input>") }
+            eprint_cstr(":")
+            eprint_i64(rt.line)
+            eprint_cstr("\n")
+            g_ib.len = start
+        }
+        gi = g_gen_insts[gi].parent
+        k += 1
+    }
+}
+
+// JSON-mode counterpart: appends `,"instantiations":[{"name":..,"file":..,"line":..},..]` (innermost first,
+// complete chain) to the diagnostic object being printed. Emits nothing outside an instance.
+fn gen_inst_notes_json() {
+    let cur = g_cur_inst
+    if cur < 0 || cur >= g_gen_inst_cnt { return }
+    print_cstr(",\"instantiations\":[")
+    var gi = cur
+    var k: i64 = 0
+    while gi >= 0 && k < g_gen_insts[cur].depth {
+        let start = ib_render_gen_inst(gi)
+        let rt = &g_toks[g_gen_insts[gi].req_tok]
+        if k > 0 { print_cstr(",") }
+        print_cstr("{\"name\":\"")
+        json_str_body(g_ib.data + start, g_ib.len - start)
+        print_cstr("\",\"file\":")
+        if rt.file != null { print_cstr("\""); let rf = src_path_real(rt.file); json_str_body(rf, cstr_len(rf)); print_cstr("\"") } else { print_cstr("null") }
+        json_key_i64("line", rt.line)
+        print_cstr("}")
+        g_ib.len = start
+        gi = g_gen_insts[gi].parent
+        k += 1
+    }
+    print_cstr("]")
+}
+
+// Depth the instance about to be created at `err_pos` would have; dies when it exceeds GEN_INST_DEPTH_MAX.
+fn gen_inst_check_depth(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: i64) -> i64 {
+    var depth: i64 = 1
+    let parent = g_cur_inst
+    if parent >= 0 { depth = g_gen_insts[parent].depth + 1 }
+    if depth <= GEN_INST_DEPTH_MAX { return depth }
+
+    // Chain: outermost instance .. requesting instance, then the instance that was refused.
+    var chain: [72]i64
+    var n: i64 = 0
+    var gi = parent
+    while gi >= 0 && n < 70 {
+        chain[n] = gi
+        n += 1
+        gi = g_gen_insts[gi].parent
+    }
+    ib_ensure()
+    g_ib.len = 0
+    g_ib_limit = IB_UNLIMITED
+    ib_cstr("generic instantiation depth limit (")
+    ib_uint(GEN_INST_DEPTH_MAX)
+    ib_cstr(") exceeded: ")
+    let total = n + 1
+    var li: i64 = 0
+    while li < total {
+        if total > 7 && li >= 3 && li < total - 3 {
+            if li == 3 {
+                ib_cstr("... (")
+                ib_uint(total - 6)
+                ib_cstr(" more) -> ")
+            }
+        } else {
+            // The rendered text stays in g_ib: it is part of the message.
+            if li == total - 1 { ib_render_inst(tmpl_idx, arg_tids, arg_cnt) }
+            else { ib_render_gen_inst(chain[n - 1 - li]) }
+            if li < total - 1 { ib_cstr(" -> ") }
+        }
+        li += 1
+    }
+    buf_u8(&g_ib, 0)
+    tok_die_at(err_pos, g_ib.data)
+    return depth
+}
+
 // Instantiate generic struct `tmpl_idx` with concrete `arg_tids[0..arg_cnt]` -> TypeId
 fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: i64) -> i64 {
     let key = gen_inst_key(tmpl_idx, arg_tids, arg_cnt)
@@ -575,6 +829,7 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: 
     if arg_cnt != g_gen_tmpls[tmpl_idx].tparam_cnt {
         tok_die_from(err_pos, "wrong number of generic type arguments for struct")
     }
+    let inst_depth = gen_inst_check_depth(tmpl_idx, arg_tids, arg_cnt, err_pos)
 
     // Allocate fresh concrete StructInfo & TypeId immediately (allows self-referential *Vec[T]!)
     structs_ensure_cap(g_struct_cnt + 1)
@@ -611,10 +866,15 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: 
     i = 0
     while i < arg_cnt { g_gen_insts[gi].arg_tids[i] = arg_tids[i]; i += 1 }
     g_gen_insts[gi].lowered = 1
+    g_gen_insts[gi].parent = g_cur_inst
+    g_gen_insts[gi].depth = inst_depth
+    g_gen_insts[gi].req_tok = err_pos
 
     // Save parser pos & bind type parameters
     let saved_pos = g_tok_pos
     let saved_tbind = g_tbind_cnt
+    let saved_inst = g_cur_inst
+    g_cur_inst = gi
     i = 0
     while i < arg_cnt {
         tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[i], arg_tids[i])
@@ -625,6 +885,7 @@ fn instantiate_gen_struct(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: 
     skip_balanced_brackets() // skip `[T1, T2]`
     parse_struct_body(sid, 0)
 
+    g_cur_inst = saved_inst
     g_tbind_cnt = saved_tbind
     g_tok_pos = saved_pos
     return tid
@@ -995,6 +1256,7 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: i64)
     if arg_cnt != g_gen_tmpls[tmpl_idx].tparam_cnt {
         tok_die_from(err_pos, "wrong number of generic type arguments for function")
     }
+    let inst_depth = gen_inst_check_depth(tmpl_idx, arg_tids, arg_cnt, err_pos)
 
     funcs_ensure_cap(g_func_cnt + 1)
     gen_insts_ensure_cap(g_gen_inst_cnt + 1)
@@ -1010,10 +1272,15 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: i64)
     i = 0
     while i < arg_cnt { g_gen_insts[gi].arg_tids[i] = arg_tids[i]; i += 1 }
     g_gen_insts[gi].lowered = 0
+    g_gen_insts[gi].parent = g_cur_inst
+    g_gen_insts[gi].depth = inst_depth
+    g_gen_insts[gi].req_tok = err_pos
 
     // Parse parameter & return types + inline contracts under bound T -> register concrete FuncInfo
     let saved_pos = g_tok_pos
     let saved_tbind = g_tbind_cnt
+    let saved_inst = g_cur_inst
+    g_cur_inst = gi
     i = 0
     while i < arg_cnt {
         tbind_push(g_gen_tmpls[tmpl_idx].tparam_hash[i], arg_tids[i])
@@ -1031,6 +1298,7 @@ fn instantiate_gen_fn(tmpl_idx: i64, arg_tids: *i64, arg_cnt: i64, err_pos: i64)
     var dummy_var: i64 = 0
     var sigc: FnSigContracts
     parse_fn_sig_contracts(&pstart, &pcnt, &rtid, &dummy_var, false, &sigc)
+    g_cur_inst = saved_inst
 
     g_funcs[fi].name_hash = key
     g_funcs[fi].mod_hash = g_gen_tmpls[tmpl_idx].mod_hash
