@@ -141,6 +141,56 @@ else
 fi
 if "$FICSHC" --check --diagnostics=json "$TMP/cap256.fsc" 2>/dev/null | grep -q '"severity":"note","code":"mem_audit_budget"'; then ok; else bad "missing JSON allocation-id-cap note"; fi
 
+# 7. Non-convergence at the sweep cap (min(4 * blocks + 32, 256) phase-0 sweeps). A fact that travels around a loop
+# nest needs about one sweep per nesting level, so a 300-deep nest stops before its fixed point. Reading proofs from
+# that partial state deleted a bounds check that should trap (tests/mem_adversary/04_dynamic_oob/
+# bug_40_sweep_cap_nonconverged_nest_300.fsc covers that end to end): the function must instead get no proofs, keep
+# its runtime checks, and be counted. gen_nest <depth> <file>: `s` is incremented 3 times per outer iteration in the
+# innermost loop and indexes a 2-element array at the top of the outermost loop body, so the second outer iteration
+# indexes arr[3].
+gen_nest() {
+    awk -v d="$1" 'BEGIN {
+        print "import std.io"; print ""
+        print "fn big() -> i64 {"; print "    var s: i64 = 0"; print "    var arr: [2]i64"
+        print "    arr[0] = 0"; print "    arr[1] = 0"
+        for (i = 0; i < d; i++) {
+            lim = 1; if (i == 0) lim = 2; else if (i == d - 1) lim = 3
+            printf "    var i%d: i64 = 0; while i%d < %d {\n", i, i, lim
+            if (i == 0) print "        arr[s] = 1"
+        }
+        print "    s += 1"
+        for (i = d - 1; i >= 0; i--) printf "    i%d += 1 }\n", i
+        print "    return s + arr[1]"; print "}"
+        print "fn main() -> i64 { io_print_i64(big()); return 0 }"
+    }' > "$2"
+}
+gen_nest 100 "$TMP/nest100.fsc"
+gen_nest 300 "$TMP/nest300.fsc"
+"$FICSHC" --check --audit-stats "$TMP/nest100.fsc" > "$TMP/nest100.out" 2>&1 || bad "nest 100 --check failed: $(cat "$TMP/nest100.out")"
+if [ "$(stat_of "$TMP/nest100.out" "non-converged fns")" = "0" ] && [ "$(stat_of "$TMP/nest100.out" "over-budget functions")" = "0" ] &&
+   ! grep -q "mem_audit_budget" "$TMP/nest100.out"; then ok; else bad "a 100-deep nest converges and must stay flow-audited: $(head -n 8 "$TMP/nest100.out")"; fi
+"$FICSHC" --check --audit-stats "$TMP/nest300.fsc" > "$TMP/nest300.out" 2>&1 || bad "nest 300 --check failed: $(cat "$TMP/nest300.out")"
+if [ "$(stat_of "$TMP/nest300.out" "non-converged fns")" = "1" ] && [ "$(stat_of "$TMP/nest300.out" "over-budget functions")" = "1" ]; then ok; else bad "a 300-deep nest must be counted as non-converged: $(cat "$TMP/nest300.out")"; fi
+if grep -q "note \[fn big:.*\[mem_audit_budget\]: function too deeply nested.*did not reach a fixed point within 256 sweeps" "$TMP/nest300.out"; then ok; else bad "missing non-convergence note"; fi
+for t in nest100 nest300; do
+    "$FICSHC" -O2 --mem-warnings-as-errors --mem-report=all "$TMP/$t.fsc" -o "$TMP/$t.bin" > "$TMP/${t}_full.out" 2>&1 || bad "$t: --mem-warnings-as-errors failed: $(cat "$TMP/${t}_full.out")"
+    "$TMP/$t.bin" > "$TMP/$t.run" 2>&1; rc=$?
+    if [ "$rc" -eq 134 ] && grep -q "slice index out of bounds" "$TMP/$t.run"; then ok; else bad "$t: arr[3] must trap with the default audit (rc=$rc): $(cat "$TMP/$t.run")"; fi
+    "$FICSHC" -O2 --no-proof-elision "$TMP/$t.fsc" -o "$TMP/${t}_ref.bin" > /dev/null 2>&1
+    "$TMP/${t}_ref.bin" > /dev/null 2>&1; rc_ref=$?
+    if [ "$rc_ref" -eq 134 ]; then ok; else bad "$t: --no-proof-elision reference must trap (rc=$rc_ref)"; fi
+done
+if grep -q "fn big : static audit skipped (no fixed point within 256 sweeps)" "$TMP/nest300_full.out"; then ok; else bad "--mem-report does not list the non-converged function"; fi
+if grep -q "fn big : 1 residual (bounds=1)" "$TMP/nest300_full.out"; then ok; else bad "non-converged function lost its bounds check: $(grep 'fn big' "$TMP/nest300_full.out")"; fi
+if "$FICSHC" --check --mem-strict-static "$TMP/nest300.fsc" > "$TMP/nest300_ss.out" 2>&1; then
+    bad "--mem-strict-static accepted a function whose audit did not converge"
+elif grep -q "error \[fn big:.*\[mem_audit_budget\]: function too deeply nested" "$TMP/nest300_ss.out"; then
+    ok
+else
+    bad "--mem-strict-static failed without the non-convergence error: $(cat "$TMP/nest300_ss.out")"
+fi
+if "$FICSHC" --check --diagnostics=json "$TMP/nest300.fsc" 2>/dev/null | grep -q '"severity":"note","code":"mem_audit_budget"'; then ok; else bad "missing JSON non-convergence note"; fi
+
 rm -rf "$TMP"
 echo "Static Auditor Scaling Suite: $PASS passed, $FAIL failed (N=$N: $W1 units, 4N=$N4: $W4 units)"
 [ "$FAIL" -eq 0 ]
