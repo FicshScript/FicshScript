@@ -1,0 +1,1123 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Shared GPU SSA IR Optimizer
+// (Constant Folding, Algebraic/Strength Reduction, Copy Prop, Dom-Tree CSE,
+//  Divergence- & Pressure-Aware LICM, and SSA Dead Code Elimination)
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_opt.divergence
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct GpuOptStats {
+    folded: i64,
+    strred: i64,
+    cse: i64,
+    licm: i64,
+    dce: i64,
+    unrolled: i64,
+    coal_ok: i64,
+    coal_strided: i64,
+    coal_irreg: i64,
+    lds_bank_warn: i64,
+}
+
+var g_gpu_opt_stats: GpuOptStats
+
+fn gpu_opt_stats_reset() {
+    g_gpu_opt_stats.folded = 0
+    g_gpu_opt_stats.strred = 0
+    g_gpu_opt_stats.cse = 0
+    g_gpu_opt_stats.licm = 0
+    g_gpu_opt_stats.dce = 0
+    g_gpu_opt_stats.unrolled = 0
+    g_gpu_opt_stats.coal_ok = 0
+    g_gpu_opt_stats.coal_strided = 0
+    g_gpu_opt_stats.coal_irreg = 0
+    g_gpu_opt_stats.lds_bank_warn = 0
+}
+
+@inline(always)
+fn gopt_sext_mask(v: i64, tid: i64) -> i64 {
+    if tid == TID_BOOL { if (v & 1) != 0 { return 1 } else { return 0 } }
+    let sz = type_sizeof(tid)
+    let is_u = type_is_unsigned(tid) || type_is_ptr(tid)
+    if sz == 1 {
+        let u = v & 0xFF
+        if !is_u && (u & 0x80) != 0 { return u | (~0xFF) }
+        return u
+    }
+    if sz == 2 {
+        let u = v & 0xFFFF
+        if !is_u && (u & 0x8000) != 0 { return u | (~0xFFFF) }
+        return u
+    }
+    if sz == 4 {
+        let u = v & 0xFFFFFFFF
+        if !is_u && (u & 0x80000000) != 0 { return u | (~0xFFFFFFFF) }
+        return u
+    }
+    return v
+}
+
+@inline(always)
+fn gopt_uval(v: i64, tid: i64) -> u64 {
+    if tid == TID_BOOL { return (v & 1) as u64 }
+    let sz = type_sizeof(tid)
+    if sz == 1 { return (v & 0xFF) as u64 }
+    if sz == 2 { return (v & 0xFFFF) as u64 }
+    if sz == 4 { return (v & 0xFFFFFFFF) as u64 }
+    return v as u64
+}
+
+@inline(always)
+fn gopt_bit_width(tid: i64) -> i64 {
+    if tid == TID_BOOL { return 1 }
+    let sz = type_sizeof(tid)
+    if sz <= 1 { return 8 }
+    if sz == 2 { return 16 }
+    if sz == 4 { return 32 }
+    return 64
+}
+
+fn gopt_pow2_log(v: i64, tid: i64) -> i64 {
+    let uv = gopt_uval(v, tid)
+    if uv <= 1u64 { return -1 }
+    if (uv & (uv - 1u64)) != 0u64 { return -1 }
+    var k: i64 = 0
+    var x = uv
+    while x > 1u64 {
+        x = x >> 1u64
+        k += 1
+    }
+    if k >= gopt_bit_width(tid) { return -1 }
+    return k
+}
+
+fn gopt_compute_ptr_slot(fi: i64, ptr_slot: *i64) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    if vc <= 0 { return }
+    var vi: i64 = 0
+    while vi < vc { ptr_slot[vi] = -1; vi += 1 }
+    if cnt <= 0 { return }
+    var pass: i64 = 0
+    while pass < 3 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.LeaLocal && inst.dst >= 0 && inst.dst < vc {
+                ptr_slot[inst.dst] = inst.imm
+            } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+                      inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && ptr_slot[inst.a] >= 0 {
+                ptr_slot[inst.dst] = ptr_slot[inst.a]
+            }
+            k += 1
+        }
+        pass += 1
+    }
+}
+
+// Compute immutable read-only parameter slots (`param_ro[slot] != 0u8`)
+fn gopt_find_ro_param_slots(fi: i64, param_ro: *u8) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    if scnt <= 0 { return }
+
+    var si: i64 = 0
+    while si < scnt {
+        if g_all_slots[sstart + si].is_param != 0 && g_all_slots[sstart + si].is_shared == 0 {
+            param_ro[si] = 1u8
+        } else {
+            param_ro[si] = 0u8
+        }
+        si += 1
+    }
+    if vc <= 0 || cnt <= 0 { return }
+    let ptr_slot = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    gopt_compute_ptr_slot(fi, ptr_slot)
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt {
+            param_ro[inst.imm] = 0u8
+        } else if (op == IROp.Store || op == IROp.StoreIdx || op == IROp.GpuStoreAS ||
+                   op == IROp.GpuStoreVecAS || op == IROp.Memcpy || op == IROp.Memzero ||
+                   (op >= IROp.AtomicStore && op <= IROp.AtomicFetchXor) ||
+                   op == IROp.GpuAtomicAS) && inst.a >= 0 && inst.a < vc {
+            let sl_a = ptr_slot[inst.a]
+            if sl_a >= 0 && sl_a < scnt { param_ro[sl_a] = 0u8 }
+        }
+        k += 1
+    }
+    sys_munmap(ptr_slot as *u8, align_up(vc * sizeof(i64), 4096))
+}
+
+fn gopt_is_pure_cse_op(op: i64, inst: *IRInst, param_ro: *u8, scnt: i64, ptr_slot: *i64, vc: i64) -> bool {
+    if (g_op_gpu_flags[op] & GPUF_CONVERGENT) != 0 { return false }
+    if op >= IROp.Add && op <= IROp.SMulHi {
+        if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem { return false }
+        return true
+    }
+    if op >= IROp.Neg && op <= IROp.Ror { return true }
+    if op >= IROp.Eq && op <= IROp.UGe { return true }
+    if op >= IROp.FAdd && op <= IROp.FMax { return true }
+    if op == IROp.Cast || op == IROp.Select || op == IROp.GpuHalfConv || op == IROp.GpuDp4a { return true }
+    if op == IROp.GpuKernArgLoad || op == IROp.GpuWorkitemId || op == IROp.GpuSubgroupInfo ||
+       op == IROp.GpuLeaShared || op == IROp.LeaLocal {
+        return true
+    }
+    if op == IROp.SlotLoad && inst.imm >= 0 && inst.imm < scnt && param_ro[inst.imm] != 0u8 {
+        return true
+    }
+    if op == IROp.GpuLoadAS && (inst.imm & 15) == AS_PRIVATE && ptr_slot != null &&
+       inst.a >= 0 && inst.a < vc {
+        let sl = ptr_slot[inst.a]
+        if sl >= 0 && sl < scnt && param_ro[sl] != 0u8 { return true }
+    }
+    return false
+}
+
+fn gopt_is_commutative(op: i64) -> bool {
+    return op == IROp.Add || op == IROp.Mul || op == IROp.And || op == IROp.Or || op == IROp.Xor ||
+           op == IROp.Eq || op == IROp.Ne || op == IROp.UMulHi || op == IROp.SMulHi ||
+           op == IROp.FAdd || op == IROp.FMul || op == IROp.FEq || op == IROp.FNe ||
+           op == IROp.FMin || op == IROp.FMax
+}
+
+// Track vreg Tid cleanly when appending new constants during strength reduction
+fn gopt_append_vreg_tid(fi: i64, new_vc: i64, cur_vtid: *i64) {
+    let ds = gpu_vreg_tid_alloc(new_vc)
+    var i: i64 = 0
+    while i < new_vc {
+        g_gpu_vreg_tid[ds + i] = cur_vtid[i]
+        i += 1
+    }
+    g_gpu_fn_meta[fi].vtid_start = ds
+    g_gpu_fn_meta[fi].vtid_cnt   = new_vc
+}
+
+fn gpu_opt_const_alg_fn(fi: i64) {
+    let meta  = &g_gpu_fn_meta[fi]
+    var start = g_funcs[fi].ir_start
+    var cnt   = g_funcs[fi].ir_count
+    var vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    var vtid_cap = vc + 64
+    var cur_vtid = mmap_alloc_buf(vtid_cap, sizeof(i64)) as *i64
+    var v: i64 = 0
+    while v < vc {
+        if meta.vtid_cnt == vc { cur_vtid[v] = g_gpu_vreg_tid[meta.vtid_start + v] }
+        else { cur_vtid[v] = TID_I64 }
+        v += 1
+    }
+
+    var vc_cap = vc + 64
+    var c_known  = mmap_alloc_buf(vc_cap, sizeof(u8))
+    var c_val    = mmap_alloc_buf(vc_cap, sizeof(i64)) as *i64
+    var copy_src = mmap_alloc_buf(vc_cap, sizeof(i64)) as *i64
+    var root     = mmap_alloc_buf(vc_cap, sizeof(i64)) as *i64
+
+    // Pending ConstI insertions for strength reductions (Mul/UDiv/URem -> Shl/Shr/And)
+    var sr_cap = cnt + 4
+    var sr_shift_k = mmap_alloc_buf(sr_cap, sizeof(i64)) as *i64
+    var sr_mask_v  = mmap_alloc_buf(sr_cap, sizeof(i64)) as *i64
+    var need_sr_rebuild = false
+
+    var round: i64 = 0
+    while round < 3 {
+        var r_changed = false
+        var ki: i64 = 0
+        while ki < cnt { sr_shift_k[ki] = -1; sr_mask_v[ki] = -1; ki += 1 }
+        v = 0
+        while v < vc {
+            c_known[v] = 0u8
+            c_val[v] = 0
+            copy_src[v] = -1
+            root[v] = v
+            v += 1
+        }
+
+        // Collapse trivial GpuPhis & record Mov/ConstI
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k += 1; continue }
+            let d = inst.dst
+            if d >= 0 && d < vc {
+                if op == IROp.ConstI && type_is_int(inst.tid) || op == IROp.ConstI && inst.tid == TID_BOOL {
+                    c_known[d] = 1u8
+                    c_val[d] = gopt_sext_mask(inst.imm, inst.tid)
+                    cur_vtid[d] = inst.tid
+                } else if op == IROp.Mov && inst.a >= 0 && inst.a < vc && inst.a != d && cur_vtid[d] == cur_vtid[inst.a] {
+                    copy_src[d] = inst.a
+                } else if op == IROp.GpuPhi && inst.aux > 0 {
+                    var common: i64 = -1
+                    var same = true
+                    var pi: i64 = 0
+                    while pi < inst.aux {
+                        let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                        if pv != d {
+                            if pv < 0 || pv >= vc { same = false; break }
+                            if common < 0 { common = pv }
+                            else if common != pv { same = false; break }
+                        }
+                        pi += 1
+                    }
+                    if same && common >= 0 && cur_vtid[d] == cur_vtid[common] {
+                        inst.op = IROp.Mov
+                        inst.a = common; inst.b = -1; inst.imm = 0; inst.aux = 0; inst.tid = cur_vtid[d]
+                        copy_src[d] = common
+                        r_changed = true
+                    }
+                }
+            }
+            k += 1
+        }
+
+        // Resolve copy chains
+        v = 0
+        while v < vc {
+            var cur = v
+            var steps: i64 = 0
+            while steps < 32 && copy_src[cur] >= 0 {
+                cur = copy_src[cur]
+                steps += 1
+            }
+            if steps >= 32 { cur = v }
+            root[v] = cur
+            if c_known[cur] != 0u8 && c_known[v] == 0u8 {
+                c_known[v] = 1u8
+                c_val[v] = c_val[cur]
+            }
+            v += 1
+        }
+
+        // Rewrite all uses via root[]
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop || op == IROp.Label { k += 1; continue }
+            if op == IROp.GpuPhi {
+                var pi: i64 = 0
+                while pi < inst.aux {
+                    let pa = &g_gpu_phi_args[inst.imm + pi]
+                    if pa.val_vreg >= 0 && pa.val_vreg < vc && root[pa.val_vreg] != pa.val_vreg {
+                        pa.val_vreg = root[pa.val_vreg]
+                        r_changed = true
+                    }
+                    pi += 1
+                }
+            } else {
+                if inst.a >= 0 && inst.a < vc && root[inst.a] != inst.a { inst.a = root[inst.a]; r_changed = true }
+                if inst.b >= 0 && inst.b < vc && root[inst.b] != inst.b { inst.b = root[inst.b]; r_changed = true }
+                if inst.sret >= 0 && inst.sret < vc && root[inst.sret] != inst.sret { inst.sret = root[inst.sret]; r_changed = true }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && root[inst.aux] != inst.aux {
+                    inst.aux = root[inst.aux]; r_changed = true
+                }
+            }
+
+            // Constant fold & algebraic simplification on scalar integer/bool SSA ops
+            let d = inst.dst
+            if d < 0 || d >= vc { k += 1; continue }
+            let tid = cur_vtid[d]
+            if type_is_float(tid) || type_is_simd(tid) || type_is_aggregate(tid) {
+                k += 1; continue
+            }
+
+            let ka = (inst.a >= 0 && inst.a < vc && c_known[inst.a] != 0u8)
+            let kb = (inst.b >= 0 && inst.b < vc && c_known[inst.b] != 0u8)
+            var av: i64 = 0; if ka { av = c_val[inst.a] }
+            var bv: i64 = 0; if kb { bv = c_val[inst.b] }
+
+            // Binary arithmetic & bitwise constant fold
+            if op >= IROp.Add && op <= IROp.Shr && ka && kb {
+                var ok = true
+                var rv: i64 = 0
+                let ua = gopt_uval(av, tid)
+                let ub = gopt_uval(bv, tid)
+                let bw = gopt_bit_width(tid)
+                if op == IROp.Add { rv = av + bv }
+                else if op == IROp.Sub { rv = av - bv }
+                else if op == IROp.Mul { rv = av * bv }
+                else if op == IROp.SDiv {
+                    if bv == 0 || (bv == -1 && av == (-9223372036854775807 - 1)) || (bw == 32 && bv == -1 && av == -2147483648) { ok = false }
+                    else { rv = av / bv }
+                } else if op == IROp.UDiv {
+                    if ub == 0u64 { ok = false } else { rv = (ua / ub) as i64 }
+                } else if op == IROp.SRem {
+                    if bv == 0 || (bv == -1 && av == (-9223372036854775807 - 1)) || (bw == 32 && bv == -1 && av == -2147483648) { ok = false }
+                    else { rv = av % bv }
+                } else if op == IROp.URem {
+                    if ub == 0u64 { ok = false } else { rv = (ua % ub) as i64 }
+                } else if op == IROp.And { rv = (ua & ub) as i64 }
+                else if op == IROp.Or  { rv = (ua | ub) as i64 }
+                else if op == IROp.Xor { rv = (ua ^ ub) as i64 }
+                else if op == IROp.Shl {
+                    let sh = (ub & ((bw - 1) as u64))
+                    rv = (ua << sh) as i64
+                } else if op == IROp.Shr {
+                    let sh = (ub & ((bw - 1) as u64))
+                    rv = (ua >> sh) as i64
+                } else if op == IROp.Sar {
+                    let sh = ((ub & ((bw - 1) as u64)) as i64)
+                    rv = av >> sh
+                } else { ok = false }
+                if ok {
+                    let mrv = gopt_sext_mask(rv, tid)
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = mrv; inst.aux = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = mrv
+                    g_gpu_opt_stats.folded += 1
+                    r_changed = true; k += 1; continue
+                }
+            }
+
+            // Unary constant fold
+            if (op == IROp.Neg || op == IROp.BitNot || op == IROp.LNot) && ka {
+                var rv: i64 = 0
+                if op == IROp.Neg { rv = -av }
+                else if op == IROp.BitNot {
+                    if tid == TID_BOOL { if av == 0 { rv = 1 } else { rv = 0 } }
+                    else { rv = ~av }
+                } else {
+                    if av == 0 { rv = 1 } else { rv = 0 }
+                }
+                let mrv = gopt_sext_mask(rv, tid)
+                inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = mrv; inst.aux = 0; inst.tid = tid
+                c_known[d] = 1u8; c_val[d] = mrv
+                g_gpu_opt_stats.folded += 1
+                r_changed = true; k += 1; continue
+            }
+
+            // Integer comparisons on constants
+            if op >= IROp.Eq && op <= IROp.UGe && ka && kb && inst.a >= 0 && inst.a < vc {
+                let otid = cur_vtid[inst.a]
+                if !type_is_float(otid) {
+                    let ua = gopt_uval(av, otid)
+                    let ub = gopt_uval(bv, otid)
+                    var res: i64 = 0
+                    if op == IROp.Eq { if ua == ub { res = 1 } }
+                    else if op == IROp.Ne { if ua != ub { res = 1 } }
+                    else if op == IROp.SLt { if av < bv { res = 1 } }
+                    else if op == IROp.SLe { if av <= bv { res = 1 } }
+                    else if op == IROp.SGt { if av > bv { res = 1 } }
+                    else if op == IROp.SGe { if av >= bv { res = 1 } }
+                    else if op == IROp.ULt { if ua < ub { res = 1 } }
+                    else if op == IROp.ULe { if ua <= ub { res = 1 } }
+                    else if op == IROp.UGt { if ua > ub { res = 1 } }
+                    else if op == IROp.UGe { if ua >= ub { res = 1 } }
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = res; inst.aux = 0; inst.tid = TID_BOOL
+                    c_known[d] = 1u8; c_val[d] = res
+                    g_gpu_opt_stats.folded += 1
+                    r_changed = true; k += 1; continue
+                }
+            }
+
+            // Integer Cast constant fold
+            if op == IROp.Cast && ka && inst.a >= 0 && inst.a < vc && !type_is_float(cur_vtid[inst.a]) {
+                let mrv = gopt_sext_mask(av, tid)
+                inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = mrv; inst.aux = 0; inst.tid = tid
+                c_known[d] = 1u8; c_val[d] = mrv
+                g_gpu_opt_stats.folded += 1
+                r_changed = true; k += 1; continue
+            }
+
+            // Algebraic & strength reduction identities
+            if op == IROp.Add {
+                if kb && bv == 0 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if ka && av == 0 {
+                    inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            } else if op == IROp.Sub {
+                if kb && bv == 0 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if inst.a >= 0 && inst.a == inst.b {
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = 0; g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            } else if op == IROp.Mul {
+                if (kb && bv == 0) || (ka && av == 0) {
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = 0; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if kb && bv == 1 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if ka && av == 1 {
+                    inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if kb {
+                    let lg = gopt_pow2_log(bv, tid)
+                    if lg >= 1 { sr_shift_k[k] = lg; need_sr_rebuild = true }
+                } else if ka {
+                    let lg = gopt_pow2_log(av, tid)
+                    if lg >= 1 { inst.a = inst.b; sr_shift_k[k] = lg; need_sr_rebuild = true }
+                }
+            } else if op == IROp.UDiv && kb {
+                let lg = gopt_pow2_log(bv, tid)
+                if bv == 1 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if lg >= 1 {
+                    sr_shift_k[k] = lg; need_sr_rebuild = true
+                }
+            } else if op == IROp.URem && kb {
+                let lg = gopt_pow2_log(bv, tid)
+                if bv == 1 {
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = 0; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if lg >= 1 {
+                    sr_mask_v[k] = (1 << lg) - 1; need_sr_rebuild = true
+                }
+            } else if op == IROp.And {
+                if (kb && bv == 0) || (ka && av == 0) {
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = 0; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if inst.a >= 0 && inst.a == inst.b {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            } else if op == IROp.Or {
+                if kb && bv == 0 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if ka && av == 0 {
+                    inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if inst.a >= 0 && inst.a == inst.b {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            } else if op == IROp.Xor {
+                if kb && bv == 0 {
+                    inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if ka && av == 0 {
+                    inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if inst.a >= 0 && inst.a == inst.b {
+                    inst.op = IROp.ConstI; inst.a = -1; inst.b = -1; inst.imm = 0; inst.tid = tid
+                    c_known[d] = 1u8; c_val[d] = 0; g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            } else if (op == IROp.Shl || op == IROp.Shr || op == IROp.Sar) && kb && bv == 0 {
+                inst.op = IROp.Mov; inst.b = -1; inst.tid = tid; g_gpu_opt_stats.strred += 1; r_changed = true
+            } else if op == IROp.Select {
+                if ka {
+                    if av != 0 { inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.aux = 0; inst.tid = tid }
+                    else { inst.op = IROp.Mov; inst.a = inst.aux; inst.b = -1; inst.aux = 0; inst.tid = tid }
+                    g_gpu_opt_stats.strred += 1; r_changed = true
+                } else if inst.b >= 0 && inst.b == inst.aux {
+                    inst.op = IROp.Mov; inst.a = inst.b; inst.b = -1; inst.aux = 0; inst.tid = tid
+                    g_gpu_opt_stats.strred += 1; r_changed = true
+                }
+            }
+            k += 1
+        }
+
+        if need_sr_rebuild {
+            need_sr_rebuild = false
+            let new_start = g_ir_cnt
+            let cur_s = g_funcs[fi].ir_start
+            var rk: i64 = 0
+            while rk < cnt {
+                var cp = g_ir[cur_s + rk]
+                if sr_shift_k[rk] >= 1 || sr_mask_v[rk] >= 0 {
+                    let d = cp.dst
+                    let dtid = cur_vtid[d]
+                    let c_imm = sr_shift_k[rk]
+                    var imm_val = c_imm
+                    var new_op = IROp.Shl
+                    if cp.op == IROp.UDiv { new_op = IROp.Shr }
+                    if sr_mask_v[rk] >= 0 { imm_val = sr_mask_v[rk]; new_op = IROp.And }
+                    if vc >= vtid_cap {
+                        cur_vtid = mmap_grow_buf(cur_vtid as *u8, vtid_cap, sizeof(i64), vc + 16, &vtid_cap) as *i64
+                    }
+                    let kv = vc
+                    vc += 1
+                    cur_vtid[kv] = dtid
+                    ir_emit(IROp.ConstI, kv, -1, -1, imm_val, dtid)
+                    cp.op = new_op
+                    cp.b  = kv
+                    g_gpu_opt_stats.strred += 1
+                    r_changed = true
+                }
+                ir_emit_copy(&cp)
+                rk += 1
+            }
+            g_funcs[fi].vreg_count = vc
+            ir_install_rebuilt(fi, new_start)
+            ir_reclaim_old()
+            start = g_funcs[fi].ir_start
+            cnt   = g_funcs[fi].ir_count
+            if cnt + 4 > sr_cap {
+                let os = sr_cap
+                var ns = os
+                sr_shift_k = mmap_grow_buf(sr_shift_k as *u8, os, sizeof(i64), cnt + 64, &ns) as *i64
+                sr_mask_v  = mmap_grow_buf(sr_mask_v as *u8, os, sizeof(i64), cnt + 64, &sr_cap) as *i64
+            }
+            // Grow scratch arrays if vc increased
+            if vc > vc_cap {
+                let oc = vc_cap
+                var nc = oc; c_known  = mmap_grow_buf(c_known, oc, sizeof(u8), vc + 64, &nc)
+                nc = oc;     c_val    = mmap_grow_buf(c_val as *u8, oc, sizeof(i64), vc + 64, &nc) as *i64
+                nc = oc;     copy_src = mmap_grow_buf(copy_src as *u8, oc, sizeof(i64), vc + 64, &nc) as *i64
+                root     = mmap_grow_buf(root as *u8, oc, sizeof(i64), vc + 64, &vc_cap) as *i64
+            }
+            gopt_append_vreg_tid(fi, vc, cur_vtid)
+            r_changed = true
+        }
+
+        if !r_changed { break }
+        round += 1
+    }
+
+    sys_munmap(cur_vtid as *u8, align_up(vtid_cap * sizeof(i64), 4096))
+    sys_munmap(c_known, align_up(vc_cap * sizeof(u8), 4096))
+    sys_munmap(c_val as *u8, align_up(vc_cap * sizeof(i64), 4096))
+    sys_munmap(copy_src as *u8, align_up(vc_cap * sizeof(i64), 4096))
+    sys_munmap(root as *u8, align_up(vc_cap * sizeof(i64), 4096))
+    sys_munmap(sr_shift_k as *u8, align_up(sr_cap * sizeof(i64), 4096))
+    sys_munmap(sr_mask_v as *u8, align_up(sr_cap * sizeof(i64), 4096))
+}
+
+struct CseEntry {
+    op: i64,
+    tid: i64,
+    imm: i64,
+    a_key: i64,
+    b_key: i64,
+    a_is_c: u8,
+    b_is_c: u8,
+    aux: i64,
+    val_vreg: i64,
+    next_in_bucket: i64,
+}
+
+const CSE_HT_BUCKETS = 1024
+
+fn gpu_opt_cse_fn(fi: i64) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let scnt   = g_funcs[fi].slot_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { return }
+
+    let param_ro = mmap_alloc_buf(scnt + 1, sizeof(u8))
+    gopt_find_ro_param_slots(fi, param_ro)
+
+    let ptr_slot = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    gopt_compute_ptr_slot(fi, ptr_slot)
+
+    let c_known = mmap_alloc_buf(vc, sizeof(u8))
+    let c_val   = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let canon   = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    var vi: i64 = 0
+    while vi < vc {
+        c_known[vi] = 0u8
+        c_val[vi] = 0
+        canon[vi] = vi
+        vi += 1
+    }
+    var sk: i64 = 0
+    while sk < cnt {
+        let si = &g_ir[start + sk]
+        if si.op == IROp.ConstI && si.dst >= 0 && si.dst < vc &&
+           (type_is_int(si.tid) || si.tid == TID_BOOL) {
+            c_known[si.dst] = 1u8
+            c_val[si.dst] = gopt_sext_mask(si.imm, si.tid)
+        }
+        sk += 1
+    }
+
+    let buckets = mmap_alloc_buf(CSE_HT_BUCKETS, sizeof(i64)) as *i64
+    var bi0: i64 = 0
+    while bi0 < CSE_HT_BUCKETS { buckets[bi0] = -1; bi0 += 1 }
+
+    var ent_cap = cnt + 64
+    let ents = mmap_alloc_buf(ent_cap, sizeof(CseEntry)) as *CseEntry
+    var ent_cnt: i64 = 0
+    let saved_ent = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    let undo_bkt  = mmap_alloc_buf(ent_cap, sizeof(i64)) as *i64
+
+    let vtid = g_gpu_vreg_tid + g_gpu_fn_meta[fi].vtid_start
+    let has_vtid = (g_gpu_fn_meta[fi].vtid_cnt == vc)
+
+    gcfg_ensure_stk_cap(bb_cnt * 2 + 8)
+    var dtop: i64 = 0
+    g_gcfg_dfs_stk[0] = 0
+    g_gcfg_dfs_state[0] = -2
+
+    while dtop >= 0 {
+        let ub = g_gcfg_dfs_stk[dtop]
+        let st = g_gcfg_dfs_state[dtop]
+        if st == -2 {
+            saved_ent[ub] = ent_cnt
+            var k = g_gcfg_bb_start[ub]
+            let ke = g_gcfg_bb_end[ub]
+            while k < ke {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Nop || op == IROp.Label || op == IROp.GpuPhi {
+                    k += 1; continue
+                }
+                if inst.a >= 0 && inst.a < vc && canon[inst.a] != inst.a { inst.a = canon[inst.a] }
+                if inst.b >= 0 && inst.b < vc && canon[inst.b] != inst.b { inst.b = canon[inst.b] }
+                if inst.sret >= 0 && inst.sret < vc && canon[inst.sret] != inst.sret { inst.sret = canon[inst.sret] }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && canon[inst.aux] != inst.aux {
+                    inst.aux = canon[inst.aux]
+                }
+
+                if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                    if !has_vtid || vtid[inst.dst] == vtid[inst.a] {
+                        canon[inst.dst] = canon[inst.a]
+                    }
+                    k += 1; continue
+                }
+
+                if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc &&
+                   gopt_is_pure_cse_op(op, inst, param_ro, scnt, ptr_slot, vc) {
+                    var a_is_c: u8 = 0u8
+                    var a_key: i64 = inst.a
+                    if inst.a >= 0 && inst.a < vc && c_known[inst.a] != 0u8 {
+                        a_is_c = 1u8; a_key = c_val[inst.a]
+                    }
+                    var b_is_c: u8 = 0u8
+                    var b_key: i64 = inst.b
+                    if inst.b >= 0 && inst.b < vc && c_known[inst.b] != 0u8 {
+                        b_is_c = 1u8; b_key = c_val[inst.b]
+                    }
+                    if gopt_is_commutative(op) && inst.b >= 0 {
+                        if a_is_c > b_is_c || (a_is_c == b_is_c && a_key > b_key) {
+                            let tc = a_is_c; a_is_c = b_is_c; b_is_c = tc
+                            let tk = a_key;  a_key  = b_key;  b_key  = tk
+                        }
+                    }
+                    var eax: i64 = -1
+                    if inst_uses_aux_vreg(inst) { eax = inst.aux }
+                    var key_tid = inst.tid
+                    if has_vtid { key_tid = vtid[inst.dst] }
+                    let h_raw = ((op * 1315423911) ^ (key_tid * 2654435761) ^ (inst.imm * 97531) ^
+                                 (a_key * 1000003) ^ (b_key * 49157) ^ ((a_is_c as i64) * 313) ^
+                                 ((b_is_c as i64) * 617) ^ (eax * 193))
+                    let bkt = h_raw & (CSE_HT_BUCKETS - 1)
+                    var cur_e = buckets[bkt]
+                    var hit_v: i64 = -1
+                    while cur_e >= 0 {
+                        let e = &ents[cur_e]
+                        if e.op == op && e.tid == key_tid && e.imm == inst.imm &&
+                           e.a_is_c == a_is_c && e.b_is_c == b_is_c &&
+                           e.a_key == a_key && e.b_key == b_key && e.aux == eax {
+                            hit_v = e.val_vreg
+                            break
+                        }
+                        cur_e = e.next_in_bucket
+                    }
+                    if hit_v >= 0 {
+                        inst.op = IROp.Mov
+                        inst.a = hit_v; inst.b = -1; inst.imm = 0; inst.aux = 0
+                        inst.tid = key_tid
+                        canon[inst.dst] = hit_v
+                        g_gpu_opt_stats.cse += 1
+                    } else if ent_cnt < ent_cap {
+                        let ni = ent_cnt
+                        ent_cnt += 1
+                        ents[ni].op = op; ents[ni].tid = key_tid; ents[ni].imm = inst.imm
+                        ents[ni].a_key = a_key; ents[ni].b_key = b_key
+                        ents[ni].a_is_c = a_is_c; ents[ni].b_is_c = b_is_c; ents[ni].aux = eax
+                        ents[ni].val_vreg = inst.dst
+                        ents[ni].next_in_bucket = buckets[bkt]
+                        buckets[bkt] = ni
+                        undo_bkt[ni] = bkt
+                    }
+                }
+                k += 1
+            }
+            g_gcfg_dfs_state[dtop] = g_gcfg_dom_head[ub]
+        } else if st == -1 {
+            let tgt = saved_ent[ub]
+            while ent_cnt > tgt {
+                ent_cnt -= 1
+                let bkt = undo_bkt[ent_cnt]
+                buckets[bkt] = ents[ent_cnt].next_in_bucket
+            }
+            dtop -= 1
+        } else {
+            let child = st
+            g_gcfg_dfs_state[dtop] = g_gcfg_dom_next[child]
+            if g_gcfg_dom_next[child] < 0 { g_gcfg_dfs_state[dtop] = -1 }
+            dtop += 1
+            g_gcfg_dfs_stk[dtop] = child
+            g_gcfg_dfs_state[dtop] = -2
+        }
+        if dtop >= 0 && g_gcfg_dfs_state[dtop] < -2 { g_gcfg_dfs_state[dtop] = -1 }
+    }
+
+    sys_munmap(param_ro, align_up(scnt + 1, 4096))
+    sys_munmap(ptr_slot as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(c_known, align_up(vc * sizeof(u8), 4096))
+    sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(canon as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(buckets as *u8, align_up(CSE_HT_BUCKETS * sizeof(i64), 4096))
+    sys_munmap(ents as *u8, align_up(ent_cap * sizeof(CseEntry), 4096))
+    sys_munmap(saved_ent as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(undo_bkt as *u8, align_up(ent_cap * sizeof(i64), 4096))
+}
+
+fn gpu_opt_licm_fn(fi: i64) {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let scnt   = g_funcs[fi].slot_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 1 || g_gcfg_has_irreducible != 0 { return }
+
+    let meta = &g_gpu_fn_meta[fi]
+    let has_div = (meta.div_cnt == vc)
+    let param_ro = mmap_alloc_buf(scnt + 1, sizeof(u8))
+    gopt_find_ro_param_slots(fi, param_ro)
+    let ptr_slot = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    gopt_compute_ptr_slot(fi, ptr_slot)
+
+    let def_bb     = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_k      = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let is_const_v = mmap_alloc_buf(vc, sizeof(u8))
+    let is_hoist   = mmap_alloc_buf(cnt + 4, sizeof(u8))
+    let hoist_to   = mmap_alloc_buf(cnt + 4, sizeof(i64)) as *i64
+    var v: i64 = 0
+    while v < vc { def_bb[v] = -1; def_k[v] = -1; is_const_v[v] = 0u8; v += 1 }
+    var b: i64 = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            is_hoist[k] = 0u8
+            hoist_to[k] = -1
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst >= 0 && inst.dst < vc {
+                def_bb[inst.dst] = b
+                def_k[inst.dst]  = k
+                if inst.op == IROp.ConstI || inst.op == IROp.ConstF {
+                    is_const_v[inst.dst] = 1u8
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    var total_hoisted: i64 = 0
+    var hdr: i64 = 0
+    while hdr < bb_cnt {
+        if g_gcfg_loop_is_hdr[hdr] == 0u8 { hdr += 1; continue }
+        // Find unique outside preheader predecessor
+        var pre: i64 = -1
+        var out_preds: i64 = 0
+        var pi: i64 = 0
+        while pi < g_gcfg_pred_cnt[hdr] {
+            let pbb = g_gcfg_pred_from[g_gcfg_pred_off[hdr] + pi]
+            if !(pbb == hdr || gpu_bb_in_loop(pbb, hdr)) {
+                pre = pbb
+                out_preds += 1
+            }
+            pi += 1
+        }
+        if out_preds != 1 || pre < 0 || g_gcfg_succ_cnt[pre] != 1 { hdr += 1; continue }
+
+        var div_hoisted: i64 = 0
+        var changed = true
+        while changed {
+            changed = false
+            b = 0
+            while b < bb_cnt {
+                if !(b == hdr || gpu_bb_in_loop(b, hdr)) { b += 1; continue }
+                var k = g_gcfg_bb_start[b]
+                let ke = g_gcfg_bb_end[b]
+                while k < ke {
+                    if is_hoist[k] != 0u8 { k += 1; continue }
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+                    let d = inst.dst
+                    if op == IROp.Nop || op == IROp.ConstI || op == IROp.ConstF || op == IROp.GpuPhi ||
+                       !inst_has_vreg_dst(op) || d < 0 || d >= vc {
+                        k += 1; continue
+                    }
+                    if !gopt_is_pure_cse_op(op, inst, param_ro, scnt, ptr_slot, vc) {
+                        k += 1; continue
+                    }
+                    // Check operands strictly outside loop (dominate preheader) or loop-local constants
+                    var inv = true
+                    if inst.a >= 0 && inst.a < vc {
+                        let da = def_bb[inst.a]
+                        if da >= 0 && (da == hdr || gpu_bb_in_loop(da, hdr) || !gpu_cfg_dom(da, pre)) {
+                            if !(is_const_v[inst.a] != 0u8 && def_k[inst.a] >= 0) { inv = false }
+                        }
+                    }
+                    if inv && inst.b >= 0 && inst.b < vc {
+                        let db = def_bb[inst.b]
+                        if db >= 0 && (db == hdr || gpu_bb_in_loop(db, hdr) || !gpu_cfg_dom(db, pre)) {
+                            if !(is_const_v[inst.b] != 0u8 && def_k[inst.b] >= 0) { inv = false }
+                        }
+                    }
+                    if inv && inst.sret >= 0 && inst.sret < vc {
+                        let ds = def_bb[inst.sret]
+                        if ds >= 0 && (ds == hdr || gpu_bb_in_loop(ds, hdr) || !gpu_cfg_dom(ds, pre)) {
+                            if !(is_const_v[inst.sret] != 0u8 && def_k[inst.sret] >= 0) { inv = false }
+                        }
+                    }
+                    if inv && inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                        let dx = def_bb[inst.aux]
+                        if dx >= 0 && (dx == hdr || gpu_bb_in_loop(dx, hdr) || !gpu_cfg_dom(dx, pre)) {
+                            if !(is_const_v[inst.aux] != 0u8 && def_k[inst.aux] >= 0) { inv = false }
+                        }
+                    }
+                    if !inv { k += 1; continue }
+                    if has_div && g_gpu_vreg_div[meta.div_start + d] == (DIV_DIVERGENT as u8) {
+                        if div_hoisted >= 8 { k += 1; continue }
+                        div_hoisted += 1
+                    }
+                    // Also hoist any loop-local ConstI/ConstF operand on demand into preheader
+                    if inst.a >= 0 && inst.a < vc && is_const_v[inst.a] != 0u8 && def_k[inst.a] >= 0 {
+                        let ca = def_bb[inst.a]
+                        if ca == hdr || gpu_bb_in_loop(ca, hdr) {
+                            let cka = def_k[inst.a]
+                            if is_hoist[cka] == 0u8 {
+                                is_hoist[cka] = 1u8; hoist_to[cka] = pre; def_bb[inst.a] = pre; total_hoisted += 1
+                            }
+                        }
+                    }
+                    if inst.b >= 0 && inst.b < vc && is_const_v[inst.b] != 0u8 && def_k[inst.b] >= 0 {
+                        let cb = def_bb[inst.b]
+                        if cb == hdr || gpu_bb_in_loop(cb, hdr) {
+                            let ckb = def_k[inst.b]
+                            if is_hoist[ckb] == 0u8 {
+                                is_hoist[ckb] = 1u8; hoist_to[ckb] = pre; def_bb[inst.b] = pre; total_hoisted += 1
+                            }
+                        }
+                    }
+                    if inst.sret >= 0 && inst.sret < vc && is_const_v[inst.sret] != 0u8 && def_k[inst.sret] >= 0 {
+                        let cs = def_bb[inst.sret]
+                        if cs == hdr || gpu_bb_in_loop(cs, hdr) {
+                            let cks = def_k[inst.sret]
+                            if is_hoist[cks] == 0u8 {
+                                is_hoist[cks] = 1u8; hoist_to[cks] = pre; def_bb[inst.sret] = pre; total_hoisted += 1
+                            }
+                        }
+                    }
+                    if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && is_const_v[inst.aux] != 0u8 && def_k[inst.aux] >= 0 {
+                        let cx = def_bb[inst.aux]
+                        if cx == hdr || gpu_bb_in_loop(cx, hdr) {
+                            let ckx = def_k[inst.aux]
+                            if is_hoist[ckx] == 0u8 {
+                                is_hoist[ckx] = 1u8; hoist_to[ckx] = pre; def_bb[inst.aux] = pre; total_hoisted += 1
+                            }
+                        }
+                    }
+                    is_hoist[k] = 1u8
+                    hoist_to[k] = pre
+                    def_bb[d] = pre
+                    total_hoisted += 1
+                    g_gpu_opt_stats.licm += 1
+                    changed = true
+                    k += 1
+                }
+                b += 1
+            }
+        }
+        hdr += 1
+    }
+
+    if total_hoisted > 0 {
+        let new_start = g_ir_cnt
+        b = 0
+        while b < bb_cnt {
+            var k = g_gcfg_bb_start[b]
+            let ke = g_gcfg_bb_end[b]
+            var term_k = ke
+            if ke > k && gpu_is_terminator(g_ir[start + ke - 1].op) { term_k = ke - 1 }
+            while k < term_k {
+                if is_hoist[k] == 0u8 {
+                    var cp = g_ir[start + k]
+                    ir_emit_copy(&cp)
+                }
+                k += 1
+            }
+            // Emit hoisted ConstI/ConstF before non-constant hoisted instructions
+            var hk: i64 = 0
+            while hk < cnt {
+                if is_hoist[hk] != 0u8 && hoist_to[hk] == b &&
+                   (g_ir[start + hk].op == IROp.ConstI || g_ir[start + hk].op == IROp.ConstF) {
+                    var cp = g_ir[start + hk]
+                    ir_emit_copy(&cp)
+                }
+                hk += 1
+            }
+            hk = 0
+            while hk < cnt {
+                if is_hoist[hk] != 0u8 && hoist_to[hk] == b &&
+                   g_ir[start + hk].op != IROp.ConstI && g_ir[start + hk].op != IROp.ConstF {
+                    var cp = g_ir[start + hk]
+                    ir_emit_copy(&cp)
+                }
+                hk += 1
+            }
+            while k < ke {
+                var cp = g_ir[start + k]
+                ir_emit_copy(&cp)
+                k += 1
+            }
+            b += 1
+        }
+        ir_install_rebuilt(fi, new_start)
+        ir_reclaim_old()
+    }
+
+    sys_munmap(param_ro, align_up(scnt + 1, 4096))
+    sys_munmap(ptr_slot as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(is_const_v, align_up(vc * sizeof(u8), 4096))
+    sys_munmap(is_hoist, align_up(cnt + 4, 4096))
+    sys_munmap(hoist_to as *u8, align_up((cnt + 4) * sizeof(i64), 4096))
+}
+
+fn gpu_opt_dce_fn(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    let def_k = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let v_live = mmap_alloc_buf(vc, sizeof(u8))
+    let workq = mmap_alloc_buf(vc + 4, sizeof(i64)) as *i64
+    var wq_cnt: i64 = 0
+
+    var v: i64 = 0
+    while v < vc { def_k[v] = -1; v_live[v] = 0u8; v += 1 }
+
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+            if def_k[inst.dst] == -1 { def_k[inst.dst] = k }
+            else { def_k[inst.dst] = -2 }
+        }
+        k += 1
+    }
+
+    // Seed roots: side-effecting / control / trap / sync / barrier / coop instructions
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        let is_pure_def = inst_has_vreg_dst(op) &&
+            ((g_op_gpu_flags[op] as i64) & ((GPUF_CONVERGENT as i64) | (GPUF_MEM_SIDE_EFFECT as i64))) == 0 &&
+            op != IROp.GpuAtomicAS && op != IROp.GpuLoadAS && op != IROp.GpuLoadVecAS &&
+            op != IROp.Load && op != IROp.LoadIdx
+        if !is_pure_def {
+            if op == IROp.GpuPhi {
+                var pi: i64 = 0
+                while pi < inst.aux {
+                    let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                    if pv >= 0 && pv < vc && v_live[pv] == 0u8 {
+                        v_live[pv] = 1u8; workq[wq_cnt] = pv; wq_cnt += 1
+                    }
+                    pi += 1
+                }
+            } else {
+                if inst.a >= 0 && inst.a < vc && v_live[inst.a] == 0u8 { v_live[inst.a] = 1u8; workq[wq_cnt] = inst.a; wq_cnt += 1 }
+                if inst.b >= 0 && inst.b < vc && v_live[inst.b] == 0u8 { v_live[inst.b] = 1u8; workq[wq_cnt] = inst.b; wq_cnt += 1 }
+                if inst.sret >= 0 && inst.sret < vc && v_live[inst.sret] == 0u8 { v_live[inst.sret] = 1u8; workq[wq_cnt] = inst.sret; wq_cnt += 1 }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && v_live[inst.aux] == 0u8 {
+                    v_live[inst.aux] = 1u8; workq[wq_cnt] = inst.aux; wq_cnt += 1
+                }
+            }
+        }
+        k += 1
+    }
+
+    var wi: i64 = 0
+    while wi < wq_cnt {
+        let u = workq[wi]
+        wi += 1
+        let dk = def_k[u]
+        if dk < 0 { continue }
+        let inst = &g_ir[start + dk]
+        if inst.op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                if pv >= 0 && pv < vc && v_live[pv] == 0u8 {
+                    v_live[pv] = 1u8; workq[wq_cnt] = pv; wq_cnt += 1
+                }
+                pi += 1
+            }
+        } else {
+            if inst.a >= 0 && inst.a < vc && v_live[inst.a] == 0u8 { v_live[inst.a] = 1u8; workq[wq_cnt] = inst.a; wq_cnt += 1 }
+            if inst.b >= 0 && inst.b < vc && v_live[inst.b] == 0u8 { v_live[inst.b] = 1u8; workq[wq_cnt] = inst.b; wq_cnt += 1 }
+            if inst.sret >= 0 && inst.sret < vc && v_live[inst.sret] == 0u8 { v_live[inst.sret] = 1u8; workq[wq_cnt] = inst.sret; wq_cnt += 1 }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && v_live[inst.aux] == 0u8 {
+                v_live[inst.aux] = 1u8; workq[wq_cnt] = inst.aux; wq_cnt += 1
+            }
+        }
+    }
+
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        let is_pure_def = op != IROp.Nop && inst_has_vreg_dst(op) &&
+            ((g_op_gpu_flags[op] as i64) & ((GPUF_CONVERGENT as i64) | (GPUF_MEM_SIDE_EFFECT as i64))) == 0 &&
+            op != IROp.GpuAtomicAS && op != IROp.GpuLoadAS && op != IROp.GpuLoadVecAS &&
+            op != IROp.Load && op != IROp.LoadIdx
+        if is_pure_def && inst.dst >= 0 && inst.dst < vc && def_k[inst.dst] == k && v_live[inst.dst] == 0u8 {
+            inst.op = IROp.Nop
+            g_gpu_opt_stats.dce += 1
+        }
+        k += 1
+    }
+
+    // Compact any Nops left by DCE or earlier passes
+    var wp: i64 = 0
+    k = 0
+    while k < cnt {
+        if g_ir[start + k].op != IROp.Nop {
+            if wp != k { g_ir[start + wp] = g_ir[start + k] }
+            wp += 1
+        }
+        k += 1
+    }
+    g_funcs[fi].ir_count = wp
+
+    sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(v_live, align_up(vc * sizeof(u8), 4096))
+    sys_munmap(workq as *u8, align_up((vc + 4) * sizeof(i64), 4096))
+}

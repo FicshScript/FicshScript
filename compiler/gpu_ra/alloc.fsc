@@ -11,6 +11,7 @@ import core.config
 import core.mem_io
 import core.diag
 import gpu_ra.state as gpu_ra_state
+import gpu_ra.verify as gpu_ra_verify
 import amdgpu.isa_tables
 
 when os == "linux" && arch == "x86_64" {
@@ -303,7 +304,41 @@ fn gra_assign_spill_slot(f: *GpuMirFn, v: i64, wave_size: i64) -> i64 {
     let off = f.scratch_bytes
     f.scratch_bytes += w * 4
     f.vregs[v].spill_off = off
+    f.spill_cnt += 1
     return off
+}
+
+fn gra_collect_copy_hints(f: *GpuMirFn) {
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            if inst.op == GMIR_COPY && inst.dst_kind == GOP_VREG && inst.sk0 == GOP_VREG &&
+               inst.d_sub == 0 && inst.s0_sub == 0 && inst.dst != inst.s0 {
+                let d = inst.dst; let s = inst.s0
+                if f.vregs[d].rc == f.vregs[s].rc && f.vregs[s].live_end <= f.vregs[d].live_start &&
+                   f.vregs[d].pref_vreg < 0 {
+                    f.vregs[d].pref_vreg = s
+                }
+            } else if inst.op == GMIR_PHI && inst.dst_kind == GOP_VREG {
+                let d = inst.dst
+                var pi: i64 = 0
+                while pi < inst.aux && f.vregs[d].pref_vreg < 0 {
+                    let pa = &f.phi_args[inst.imm + pi]
+                    if pa.val_kind == GOP_VREG && pa.val >= 0 && pa.val < f.vreg_cnt && pa.val != d {
+                        let s = pa.val
+                        if f.vregs[d].rc == f.vregs[s].rc && f.vregs[s].live_end <= f.vregs[d].live_start {
+                            f.vregs[d].pref_vreg = s
+                        }
+                    }
+                    pi += 1
+                }
+            }
+            idx = inst.next
+        }
+        b += 1
+    }
 }
 
 fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
@@ -403,7 +438,24 @@ fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
             }
         }
 
-        var phys = gra_find_free_reg(pool, limit, min_start, cur_w, cur_a)
+        var phys: i64 = -1
+        let pref = f.vregs[cur].pref_vreg
+        if pref >= 0 && pref < f.vreg_cnt {
+            let pp = f.vregs[pref].phys
+            if pp >= min_start && (pp % cur_a) == 0 && pp + cur_w <= limit {
+                var ok_p = true
+                var ri0: i64 = 0
+                while ri0 < cur_w {
+                    if gra_test_bit(pool, pp + ri0) { ok_p = false; break }
+                    ri0 += 1
+                }
+                if ok_p {
+                    phys = pp
+                    f.coalesced_copies += 1
+                }
+            }
+        }
+        if phys < 0 { phys = gra_find_free_reg(pool, limit, min_start, cur_w, cur_a) }
         if phys < 0 {
             // Spill the active interval with the furthest live_end (if > cur_end)
             var best_idx: i64 = -1
@@ -888,7 +940,6 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
         var idx = f.bbs[b].head
         while idx >= 0 {
             let nxt = f.insts[idx].next
-            let inst = &f.insts[idx]
 
             // Handle GOP_VREG uses: reload into temp slots (v248..v254 / s98..s104) if spilled
             var reload_slot_v: i64 = 248
@@ -897,128 +948,155 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
             var _wr_tmp: i64 = 0
 
             // Src0
-            if inst.sk0 == GOP_VREG {
-                let vr = &f.vregs[inst.s0]
+            if f.insts[idx].sk0 == GOP_VREG {
+                let vr = f.vregs[f.insts[idx].s0]
                 let is_s = !grc_is_vgpr(vr.rc)
                 if vr.phys >= 0 {
-                    if is_s { inst.sk0 = GOP_PHYS_S } else { inst.sk0 = GOP_PHYS_V }
-                    inst.s0 = vr.phys + inst.s0_sub
+                    if is_s { f.insts[idx].sk0 = GOP_PHYS_S } else { f.insts[idx].sk0 = GOP_PHYS_V }
+                    f.insts[idx].s0 = vr.phys + f.insts[idx].s0_sub
                 } else {
-                    wide_rc = vr.rc; _wr_tmp = inst.s0_sub
-                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let op_w = gv_op_src_width(&f.insts[idx], 0)
+                    wide_rc = vr.rc; _wr_tmp = f.insts[idx].s0_sub
+                    if f.insts[idx].aux < 2 && op_w < 2 {
+                        if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
+                    } else {
+                        _wr_tmp = 0
+                    }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
                         let tp = reload_slot_s; reload_slot_s += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
-                        inst.sk0 = GOP_PHYS_S; inst.s0 = tp + (inst.s0_sub - _wr_tmp)
+                        f.insts[idx].sk0 = GOP_PHYS_S; f.insts[idx].s0 = tp + (f.insts[idx].s0_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
                     } else {
                         let tp = reload_slot_v; reload_slot_v += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
-                        inst.sk0 = GOP_PHYS_V; inst.s0 = tp + (inst.s0_sub - _wr_tmp)
+                        f.insts[idx].sk0 = GOP_PHYS_V; f.insts[idx].s0 = tp + (f.insts[idx].s0_sub - _wr_tmp)
                         f.has_spill_tmp_v = 1
                     }
                 }
-            } else if inst.sk0 == GOP_PHYS_S || inst.sk0 == GOP_PHYS_V {
-                inst.s0 = inst.s0 + inst.s0_sub
+            } else if f.insts[idx].sk0 == GOP_PHYS_S || f.insts[idx].sk0 == GOP_PHYS_V {
+                f.insts[idx].s0 = f.insts[idx].s0 + f.insts[idx].s0_sub
             }
             // Src1
-            if inst.sk1 == GOP_VREG {
-                let vr = &f.vregs[inst.s1]
+            if f.insts[idx].sk1 == GOP_VREG {
+                let vr = f.vregs[f.insts[idx].s1]
                 let is_s = !grc_is_vgpr(vr.rc)
                 if vr.phys >= 0 {
-                    if is_s { inst.sk1 = GOP_PHYS_S } else { inst.sk1 = GOP_PHYS_V }
-                    inst.s1 = vr.phys + inst.s1_sub
+                    if is_s { f.insts[idx].sk1 = GOP_PHYS_S } else { f.insts[idx].sk1 = GOP_PHYS_V }
+                    f.insts[idx].s1 = vr.phys + f.insts[idx].s1_sub
                 } else {
-                    wide_rc = vr.rc; _wr_tmp = inst.s1_sub
-                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let op_w = gv_op_src_width(&f.insts[idx], 1)
+                    wide_rc = vr.rc; _wr_tmp = f.insts[idx].s1_sub
+                    if f.insts[idx].aux < 2 && op_w < 2 {
+                        if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
+                    } else {
+                        _wr_tmp = 0
+                    }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
                         let tp = reload_slot_s; reload_slot_s += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
-                        inst.sk1 = GOP_PHYS_S; inst.s1 = tp + (inst.s1_sub - _wr_tmp)
+                        f.insts[idx].sk1 = GOP_PHYS_S; f.insts[idx].s1 = tp + (f.insts[idx].s1_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
                     } else {
                         let tp = reload_slot_v; reload_slot_v += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
-                        inst.sk1 = GOP_PHYS_V; inst.s1 = tp + (inst.s1_sub - _wr_tmp)
+                        f.insts[idx].sk1 = GOP_PHYS_V; f.insts[idx].s1 = tp + (f.insts[idx].s1_sub - _wr_tmp)
                         f.has_spill_tmp_v = 1
                     }
                 }
-            } else if inst.sk1 == GOP_PHYS_S || inst.sk1 == GOP_PHYS_V {
-                inst.s1 = inst.s1 + inst.s1_sub
+            } else if f.insts[idx].sk1 == GOP_PHYS_S || f.insts[idx].sk1 == GOP_PHYS_V {
+                f.insts[idx].s1 = f.insts[idx].s1 + f.insts[idx].s1_sub
             }
             // Src2
-            if inst.sk2 == GOP_VREG {
-                let vr = &f.vregs[inst.s2]
+            if f.insts[idx].sk2 == GOP_VREG {
+                let vr = f.vregs[f.insts[idx].s2]
                 let is_s = !grc_is_vgpr(vr.rc)
                 if vr.phys >= 0 {
-                    if is_s { inst.sk2 = GOP_PHYS_S } else { inst.sk2 = GOP_PHYS_V }
-                    inst.s2 = vr.phys + inst.s2_sub
+                    if is_s { f.insts[idx].sk2 = GOP_PHYS_S } else { f.insts[idx].sk2 = GOP_PHYS_V }
+                    f.insts[idx].s2 = vr.phys + f.insts[idx].s2_sub
                 } else {
-                    wide_rc = vr.rc; _wr_tmp = inst.s2_sub
-                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let op_w = gv_op_src_width(&f.insts[idx], 2)
+                    wide_rc = vr.rc; _wr_tmp = f.insts[idx].s2_sub
+                    if f.insts[idx].aux < 2 && op_w < 2 {
+                        if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
+                    } else {
+                        _wr_tmp = 0
+                    }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
                         let tp = reload_slot_s; reload_slot_s += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
-                        inst.sk2 = GOP_PHYS_S; inst.s2 = tp + (inst.s2_sub - _wr_tmp)
+                        f.insts[idx].sk2 = GOP_PHYS_S; f.insts[idx].s2 = tp + (f.insts[idx].s2_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
                     } else {
                         let tp = reload_slot_v; reload_slot_v += lw
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
-                        inst.sk2 = GOP_PHYS_V; inst.s2 = tp + (inst.s2_sub - _wr_tmp)
+                        f.insts[idx].sk2 = GOP_PHYS_V; f.insts[idx].s2 = tp + (f.insts[idx].s2_sub - _wr_tmp)
                         f.has_spill_tmp_v = 1
                     }
                 }
-            } else if inst.sk2 == GOP_PHYS_S || inst.sk2 == GOP_PHYS_V {
-                inst.s2 = inst.s2 + inst.s2_sub
+            } else if f.insts[idx].sk2 == GOP_PHYS_S || f.insts[idx].sk2 == GOP_PHYS_V {
+                f.insts[idx].s2 = f.insts[idx].s2 + f.insts[idx].s2_sub
             }
 
             // Dst
-            if inst.dst_kind == GOP_VREG {
-                let vr = &f.vregs[inst.dst]
+            if f.insts[idx].dst_kind == GOP_VREG {
+                let vr = f.vregs[f.insts[idx].dst]
                 let is_s = !grc_is_vgpr(vr.rc)
                 if vr.phys >= 0 {
-                    if is_s { inst.dst_kind = GOP_PHYS_S } else { inst.dst_kind = GOP_PHYS_V }
-                    inst.dst = vr.phys + inst.d_sub
+                    if is_s { f.insts[idx].dst_kind = GOP_PHYS_S } else { f.insts[idx].dst_kind = GOP_PHYS_V }
+                    f.insts[idx].dst = vr.phys + f.insts[idx].d_sub
                 } else {
-                    wide_rc = vr.rc; _wr_tmp = inst.d_sub
-                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let op_w = gv_op_dst_width(f.insts[idx].op)
+                    wide_rc = vr.rc; _wr_tmp = f.insts[idx].d_sub
+                    if f.insts[idx].aux < 2 && op_w < 2 {
+                        if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
+                    } else {
+                        _wr_tmp = 0
+                    }
                     if is_s {
                         let tp: i64 = 96
-                        inst.dst_kind = GOP_PHYS_S; inst.dst = tp + (inst.d_sub - _wr_tmp)
+                        f.insts[idx].dst_kind = GOP_PHYS_S; f.insts[idx].dst = tp + (f.insts[idx].d_sub - _wr_tmp)
                         gra_emit_spill_store_at(f, idx, false, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
                     } else {
                         let tp: i64 = 248
-                        inst.dst_kind = GOP_PHYS_V; inst.dst = tp + (inst.d_sub - _wr_tmp)
+                        f.insts[idx].dst_kind = GOP_PHYS_V; f.insts[idx].dst = tp + (f.insts[idx].d_sub - _wr_tmp)
                         gra_emit_spill_store_at(f, idx, false, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
                         f.has_spill_tmp_v = 1
                     }
                 }
-            } else if inst.dst_kind == GOP_PHYS_S || inst.dst_kind == GOP_PHYS_V {
-                inst.dst = inst.dst + inst.d_sub
+            } else if f.insts[idx].dst_kind == GOP_PHYS_S || f.insts[idx].dst_kind == GOP_PHYS_V {
+                f.insts[idx].dst = f.insts[idx].dst + f.insts[idx].d_sub
             }
             // Dst2
-            if inst.dst2_kind == GOP_VREG {
-                let vr = &f.vregs[inst.dst2]
+            if f.insts[idx].dst2_kind == GOP_VREG {
+                let vr = f.vregs[f.insts[idx].dst2]
                 let is_s = !grc_is_vgpr(vr.rc)
                 if vr.phys >= 0 {
-                    if is_s { inst.dst2_kind = GOP_PHYS_S } else { inst.dst2_kind = GOP_PHYS_V }
-                    inst.dst2 = vr.phys
+                    if is_s { f.insts[idx].dst2_kind = GOP_PHYS_S } else { f.insts[idx].dst2_kind = GOP_PHYS_V }
+                    f.insts[idx].dst2 = vr.phys
                 } else {
                     let tp: i64 = 100
-                    inst.dst2_kind = GOP_PHYS_S; inst.dst2 = tp
+                    f.insts[idx].dst2_kind = GOP_PHYS_S; f.insts[idx].dst2 = tp
                     gra_emit_spill_store_at(f, idx, false, vr.rc, tp, vr.spill_off, true, 255)
                     f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
                 }
             }
 
-            // Expand GMIR_COPY into S_MOV_B32 / V_MOV_B32
-            if inst.op == GMIR_COPY {
-                let is_s = (inst.dst_kind == GOP_PHYS_S)
-                if is_s { inst.op = AmdOp.S_MOV_B32 } else { inst.op = AmdOp.V_MOV_B32 }
+            // Expand GMIR_COPY into S_MOV_B32 / V_MOV_B32 (or delete self-moves eliminated by coalescing)
+            if f.insts[idx].op == GMIR_COPY {
+                if (f.insts[idx].dst_kind == GOP_PHYS_S || f.insts[idx].dst_kind == GOP_PHYS_V) &&
+                   f.insts[idx].dst_kind == f.insts[idx].sk0 && f.insts[idx].dst == f.insts[idx].s0 &&
+                   f.insts[idx].d_sub == 0 && f.insts[idx].s0_sub == 0 {
+                    gmir_unlink_inst(f, idx)
+                    idx = nxt
+                    continue
+                }
+                let is_s = (f.insts[idx].dst_kind == GOP_PHYS_S)
+                if is_s { f.insts[idx].op = AmdOp.S_MOV_B32 } else { f.insts[idx].op = AmdOp.V_MOV_B32 }
             }
 
             idx = nxt
@@ -1029,12 +1107,16 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
 
 fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc) {
     gmir_rebuild_preds(f)
+    let init_bb_cnt   = f.bb_cnt
+    let init_inst_cap = f.inst_cap
+    let init_vreg_cnt = f.vreg_cnt
     var ctx: GraCtx
     ctx.f = f
     ctx.td = td
-    ctx.act_vreg = mmap_alloc_buf(f.vreg_cnt + 16, sizeof(i64)) as *i64
+    ctx.act_vreg = mmap_alloc_buf(init_vreg_cnt + 16, sizeof(i64)) as *i64
 
     gra_compute_liveness(&ctx)
+    if g_opt_level >= 1 { gra_collect_copy_hints(f) }
     gra_run_linear_scan(&ctx, false) // SGPR pass
     gra_run_linear_scan(&ctx, true)  // VGPR pass
 
@@ -1074,10 +1156,17 @@ fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc) {
     f.max_sgpr_used = max_s
     f.max_vgpr_used = max_v
 
-    sys_munmap(ctx.live_in as *u8, align_up(f.bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
-    sys_munmap(ctx.live_out as *u8, align_up(f.bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
-    sys_munmap(ctx.bb_start_pos as *u8, align_up(f.bb_cnt * sizeof(i64), 4096))
-    sys_munmap(ctx.bb_end_pos as *u8, align_up(f.bb_cnt * sizeof(i64), 4096))
-    sys_munmap(ctx.inst_pos as *u8, align_up((f.inst_cap + 8) * sizeof(i64), 4096))
-    sys_munmap(ctx.act_vreg as *u8, align_up((f.vreg_cnt + 16) * sizeof(i64), 4096))
+    var v_pool = 1024
+    if f.isa_gen >= 11 { v_pool = 1536 }
+    var occ = v_pool / max_v
+    if occ > 16 { occ = 16 }
+    if occ < 1 { occ = 1 }
+    f.est_occupancy = occ
+
+    sys_munmap(ctx.live_in as *u8, align_up(init_bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
+    sys_munmap(ctx.live_out as *u8, align_up(init_bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
+    sys_munmap(ctx.bb_start_pos as *u8, align_up(init_bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_end_pos as *u8, align_up(init_bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.inst_pos as *u8, align_up((init_inst_cap + 8) * sizeof(i64), 4096))
+    sys_munmap(ctx.act_vreg as *u8, align_up((init_vreg_cnt + 16) * sizeof(i64), 4096))
 }

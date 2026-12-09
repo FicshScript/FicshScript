@@ -1,0 +1,349 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.os
+import std.mem
+import std.gpu
+
+// Kernel 1: Constant folding, algebraic/pow2 strength reduction, dom-tree CSE, and LICM
+@kernel(workgroup = [64, 1, 1])
+fn k_opt_fold_cse_licm(out: []global u32, a: []const global u32, n: u32, k1: u32, k2: u32, iters: u32) {
+    let gid = @global_id_x()
+    if gid >= n { return }
+
+    // Constant fold + pow2 strength reductions (div/rem/mul 32, 4, 0, 1)
+    let cfold = ((16u32 * 4u32) + 8u32) - (12u32 / 3u32)
+    let sr1 = gid / 32u32
+    let sr2 = gid % 32u32
+    let sr3 = gid * 4u32
+    let alg = (gid ^ gid) + (gid & gid) + (gid * 1u32) + (gid * 0u32)
+
+    // Repeated expressions with separate literal constants to trigger CSE
+    let x1 = a[gid]
+    let cse_a1 = (x1 + 17u32) * (k1 ^ 17u32)
+    let cse_a2 = (x1 + 17u32) * (k1 ^ 17u32)
+    let base_val = cse_a1 + (cse_a2 ^ cfold) + sr1 + sr2 + sr3 + alg
+
+    // Loop with invariant expression (LICM target)
+    var acc: u32 = base_val
+    var t: u32 = 0u32
+    while t < iters {
+        let inv1 = (k1 * 13u32 + k2 * 7u32) ^ (k1 + 5u32)
+        let inv2 = (k2 * 9u32 + 3u32) + inv1
+        acc = acc + inv2 + t
+        t += 1u32
+    }
+    out[gid] = acc
+}
+
+// Kernel 2: Innermost constant-trip loop unrolling (8-tap stencil)
+@kernel(workgroup = [64, 1, 1])
+fn k_unroll_stencil8(out: []global f32, inp: []const global f32, n: u32) {
+    let gid = @global_id_x()
+    if gid >= n { return }
+    var acc: f32 = 0.0f32
+    var k: u32 = 0u32
+    while k < 8u32 {
+        acc = acc + inp[gid + k] * (1.0f32 + (k as f32))
+        k += 1u32
+    }
+    out[gid] = acc
+}
+
+// Kernel 3: 4-stream independent global loads + dependent FMA chains (ILP list scheduler + waitcnt)
+@kernel(workgroup = [64, 1, 1])
+fn k_ilp4_sched(out: []global f32, a: []const global f32, b: []const global f32,
+                c: []const global f32, d: []const global f32, n: u32, alpha: f32, beta: f32) {
+    let gid = @global_id_x()
+    if gid < n && gid < (a.len as u32) && gid < (b.len as u32) && gid < (c.len as u32) && gid < (d.len as u32) && gid < (out.len as u32) {
+        let va = a[gid]
+        let vb = b[gid]
+        let vc = c[gid]
+        let vd = d[gid]
+        let p0 = va * alpha + vb
+        let p1 = vc * beta + vd
+        let p2 = va * 2.0f32 - vc
+        let p3 = vb + vd * 3.0f32
+        out[gid] = (p0 + p1) + (p2 * p3)
+    }
+}
+
+// Kernel 4: Shared-memory workgroup tile reduction (coalescing + lgkmcnt/dscnt + LDS)
+@kernel(workgroup = [128, 1, 1])
+fn k_shared_reduce128(out: []global f32, inp: []const global f32, n: u32) {
+    @shared var smem: [128]f32
+    let tid = @local_id_x()
+    let gid = @global_id_x()
+    if gid < n {
+        smem[tid] = inp[gid]
+    } else {
+        smem[tid] = 0.0f32
+    }
+    @barrier_workgroup()
+
+    var stride: u32 = 64u32
+    while stride > 0u32 {
+        if tid < stride {
+            smem[tid] = smem[tid] + smem[tid + stride]
+        }
+        @barrier_workgroup()
+        stride = stride / 2u32
+    }
+
+    if tid == 0u32 {
+        out[@workgroup_id_x()] = smem[0]
+    }
+}
+
+fn parse_dec_i64(s: *const u8) -> i64 {
+    if s == null || s[0] == 0u8 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while s[i] != 0u8 {
+        let c = s[i]
+        if c < ('0' as u8) || c > ('9' as u8) { return -1 }
+        v = v * 10 + ((c - ('0' as u8)) as i64)
+        i += 1
+    }
+    return v
+}
+
+fn write_cstr(fd: i64, s: *const u8) {
+    var l: i64 = 0
+    while s[l] != 0u8 { l += 1 }
+    os_write(fd, s, l)
+}
+
+fn write_u64(fd: i64, v: u64) {
+    var buf: [32]u8
+    var n: i64 = 0
+    var x = v
+    if x == 0u64 {
+        buf[0] = '0' as u8
+        os_write(fd, &buf[0], 1)
+        return
+    }
+    while x > 0u64 {
+        buf[n] = (('0' as u64) + (x % 10u64)) as u8
+        x = x / 10u64
+        n += 1
+    }
+    var i: i64 = 0
+    while i < n / 2 {
+        let tmp = buf[i]
+        buf[i] = buf[n - 1 - i]
+        buf[n - 1 - i] = tmp
+        i += 1
+    }
+    os_write(fd, &buf[0], n)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var iters_bench: i64 = 1
+    if argc > 1 {
+        let parsed = parse_dec_i64(argv[1])
+        if parsed > 0 { iters_bench = parsed }
+    }
+
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) {
+        write_cstr(2, "p2c_opt_suite: gpu_init(0) failed\n")
+        return 1
+    }
+    var q = gpu_queue(&dev)
+
+    let n_u32: i64 = 4096
+    let n_sten: i64 = 2048
+    let n_wg: i64 = 4096 / 128
+
+    let pu_in  = heap_alloc_zeroed(n_u32 * sizeof(u32))
+    let pu_out = heap_alloc_zeroed(n_u32 * sizeof(u32))
+    let pf_in  = heap_alloc_zeroed((n_u32 + 16) * sizeof(f32))
+    let pf_a   = heap_alloc_zeroed(n_u32 * sizeof(f32))
+    let pf_b   = heap_alloc_zeroed(n_u32 * sizeof(f32))
+    let pf_c   = heap_alloc_zeroed(n_u32 * sizeof(f32))
+    let pf_d   = heap_alloc_zeroed(n_u32 * sizeof(f32))
+    let pf_s   = heap_alloc_zeroed(n_sten * sizeof(f32))
+    let pf_ilp = heap_alloc_zeroed(n_u32 * sizeof(f32))
+    let pf_red = heap_alloc_zeroed(n_wg * sizeof(f32))
+
+    let hu_in  = (pu_in as *u32)[0..n_u32]
+    let hu_out = (pu_out as *u32)[0..n_u32]
+    let hf_in  = (pf_in as *f32)[0..(n_u32 + 16)]
+    let hf_a   = (pf_a as *f32)[0..n_u32]
+    let hf_b   = (pf_b as *f32)[0..n_u32]
+    let hf_c   = (pf_c as *f32)[0..n_u32]
+    let hf_d   = (pf_d as *f32)[0..n_u32]
+    let hf_s   = (pf_s as *f32)[0..n_sten]
+    let hf_ilp = (pf_ilp as *f32)[0..n_u32]
+    let hf_red = (pf_red as *f32)[0..n_wg]
+
+    var i: i64 = 0
+    while i < n_u32 + 16 {
+        hf_in[i] = ((i % 7) as f32) * 0.5f32
+        if i < n_u32 {
+            hu_in[i] = ((i * 3 + 5) & 1023) as u32
+            hf_a[i] = ((i % 13) as f32) * 0.25f32
+            hf_b[i] = ((i % 5) as f32) * 1.0f32
+            hf_c[i] = ((i % 9) as f32) * 0.5f32
+            hf_d[i] = ((i % 11) as f32) * 0.25f32
+        }
+        i += 1
+    }
+
+    var gu_in  = gpu_alloc[u32](&dev, n_u32)
+    var gu_out = gpu_alloc[u32](&dev, n_u32)
+    var gf_in  = gpu_alloc[f32](&dev, n_u32 + 16)
+    var gf_a   = gpu_alloc[f32](&dev, n_u32)
+    var gf_b   = gpu_alloc[f32](&dev, n_u32)
+    var gf_c   = gpu_alloc[f32](&dev, n_u32)
+    var gf_d   = gpu_alloc[f32](&dev, n_u32)
+    var gf_s   = gpu_alloc[f32](&dev, n_sten)
+    var gf_ilp = gpu_alloc[f32](&dev, n_u32)
+    var gf_red = gpu_alloc[f32](&dev, n_wg)
+
+    gpu_upload(&q, &gu_in, hu_in)
+    gpu_upload(&q, &gf_in, hf_in)
+    gpu_upload(&q, &gf_a, hf_a)
+    gpu_upload(&q, &gf_b, hf_b)
+    gpu_upload(&q, &gf_c, hf_c)
+    gpu_upload(&q, &gf_d, hf_d)
+    gpu_sync(&q)
+
+    let cfg_64_u = GpuLaunchCfg { grid: Dim3 { x: (n_u32 / 64) as u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    let cfg_64_s = GpuLaunchCfg { grid: Dim3 { x: (n_sten / 64) as u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    let cfg_128  = GpuLaunchCfg { grid: Dim3 { x: n_wg as u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 128u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+
+    let t0 = os_clock_ns()
+    var rep: i64 = 0
+    var launch_err: i64 = 0
+    while rep < iters_bench && launch_err == 0 {
+        let rc1 = @gpu_launch(&q, cfg_64_u, k_opt_fold_cse_licm,
+            gpu_slice(&gu_out), gpu_const_slice(&gu_in), n_u32 as u32, 11u32, 23u32, 4u32)
+        if rc1 != 0 { write_cstr(2, "launch k_opt_fold_cse_licm failed\n"); launch_err = 2; break }
+
+        let rc2 = @gpu_launch(&q, cfg_64_s, k_unroll_stencil8,
+            gpu_slice(&gf_s), gpu_const_slice(&gf_in), n_sten as u32)
+        if rc2 != 0 { write_cstr(2, "launch k_unroll_stencil8 failed\n"); launch_err = 3; break }
+
+        let rc3 = @gpu_launch(&q, cfg_64_u, k_ilp4_sched,
+            gpu_slice(&gf_ilp), gpu_const_slice(&gf_a), gpu_const_slice(&gf_b),
+            gpu_const_slice(&gf_c), gpu_const_slice(&gf_d), n_u32 as u32, 1.5f32, 2.5f32)
+        if rc3 != 0 { write_cstr(2, "launch k_ilp4_sched failed\n"); launch_err = 4; break }
+
+        let rc4 = @gpu_launch(&q, cfg_128, k_shared_reduce128,
+            gpu_slice(&gf_red), gpu_const_slice(&gf_in), n_u32 as u32)
+        if rc4 != 0 { write_cstr(2, "launch k_shared_reduce128 failed\n"); launch_err = 5; break }
+
+        rep += 1
+    }
+    gpu_sync(&q)
+    let t1 = os_clock_ns()
+
+    gpu_download(&q, hu_out, &gu_out)
+    gpu_download(&q, hf_s, &gf_s)
+    gpu_download(&q, hf_ilp, &gf_ilp)
+    gpu_download(&q, hf_red, &gf_red)
+    gpu_sync(&q)
+
+    // Verify all 4 kernels against CPU reference
+    var mismatches: i64 = 0
+    let k1: u32 = 11u32
+    let k2: u32 = 23u32
+    let iters: u32 = 4u32
+    let cfold = ((16u32 * 4u32) + 8u32) - (12u32 / 3u32)
+    i = 0
+    while i < n_u32 {
+        let gid = i as u32
+        let x1 = hu_in[i]
+        let cse_a1 = (x1 + 17u32) * (k1 ^ 17u32)
+        let cse_a2 = (x1 + 17u32) * (k1 ^ 17u32)
+        let alg = (gid ^ gid) + (gid & gid) + (gid * 1u32) + (gid * 0u32)
+        var exp_u = cse_a1 + (cse_a2 ^ cfold) + (gid / 32u32) + (gid % 32u32) + (gid * 4u32) + alg
+        var t: u32 = 0u32
+        while t < iters {
+            let inv1 = (k1 * 13u32 + k2 * 7u32) ^ (k1 + 5u32)
+            let inv2 = (k2 * 9u32 + 3u32) + inv1
+            exp_u = exp_u + inv2 + t
+            t += 1u32
+        }
+        if hu_out[i] != exp_u { mismatches += 1 }
+
+        let va = hf_a[i]; let vb = hf_b[i]; let vc = hf_c[i]; let vd = hf_d[i]
+        let p0 = va * 1.5f32 + vb
+        let p1 = vc * 2.5f32 + vd
+        let p2 = va * 2.0f32 - vc
+        let p3 = vb + vd * 3.0f32
+        let exp_ilp = (p0 + p1) + (p2 * p3)
+        var d_ilp = hf_ilp[i] - exp_ilp
+        if d_ilp < 0.0f32 { d_ilp = -d_ilp }
+        if d_ilp > 0.001f32 { mismatches += 1 }
+
+        if i < n_sten {
+            var acc_s: f32 = 0.0f32
+            var sk: i64 = 0
+            while sk < 8 {
+                acc_s = acc_s + hf_in[i + sk] * (1.0f32 + (sk as f32))
+                sk += 1
+            }
+            var d_s = hf_s[i] - acc_s
+            if d_s < 0.0f32 { d_s = -d_s }
+            if d_s > 0.001f32 { mismatches += 1 }
+        }
+        i += 1
+    }
+
+    var wg: i64 = 0
+    while wg < n_wg {
+        var acc_r: f32 = 0.0f32
+        var li: i64 = 0
+        while li < 128 {
+            acc_r = acc_r + hf_in[wg * 128 + li]
+            li += 1
+        }
+        var d_r = hf_red[wg] - acc_r
+        if d_r < 0.0f32 { d_r = -d_r }
+        if d_r > 0.001f32 { mismatches += 1 }
+        wg += 1
+    }
+
+    let elapsed_us = ((t1 - t0) / 1000) as u64
+    write_cstr(1, "p2c_opt_suite[")
+    write_cstr(1, gpu_backend_name(&dev))
+    write_cstr(1, "]: mismatches=")
+    write_u64(1, mismatches as u64)
+    write_cstr(1, " elapsed_us=")
+    write_u64(1, elapsed_us)
+    write_cstr(1, "\n")
+
+    gpu_free(&dev, &gu_in)
+    gpu_free(&dev, &gu_out)
+    gpu_free(&dev, &gf_in)
+    gpu_free(&dev, &gf_a)
+    gpu_free(&dev, &gf_b)
+    gpu_free(&dev, &gf_c)
+    gpu_free(&dev, &gf_d)
+    gpu_free(&dev, &gf_s)
+    gpu_free(&dev, &gf_ilp)
+    gpu_free(&dev, &gf_red)
+
+    heap_free(pu_in)
+    heap_free(pu_out)
+    heap_free(pf_in)
+    heap_free(pf_a)
+    heap_free(pf_b)
+    heap_free(pf_c)
+    heap_free(pf_d)
+    heap_free(pf_s)
+    heap_free(pf_ilp)
+    heap_free(pf_red)
+    gpu_shutdown(&dev)
+
+    if launch_err != 0 { return launch_err }
+    if mismatches != 0 { return 6 }
+    return 0
+}

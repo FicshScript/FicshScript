@@ -1,0 +1,657 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Innermost Constant-Trip Loop Unrolling & Memory/LDS Analysis
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_opt.divergence
+import gpu_opt.opt_ssa
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn gpu_opt_try_unroll_one(fi: i64) -> bool {
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    var vc     = g_funcs[fi].vreg_count
+    let meta   = &g_gpu_fn_meta[fi]
+    if cnt <= 0 || vc <= 0 { return false }
+
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 2 || g_gcfg_has_irreducible != 0 { return false }
+
+    // Map ConstI values & single-def instructions
+    let c_known = mmap_alloc_buf(vc, sizeof(u8))
+    let c_val   = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_k   = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_bb  = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    var v: i64 = 0
+    while v < vc { c_known[v] = 0u8; c_val[v] = 0; def_k[v] = -1; def_bb[v] = -1; v += 1 }
+
+    var b: i64 = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                let d = inst.dst
+                def_bb[d] = b
+                if def_k[d] == -1 { def_k[d] = k } else { def_k[d] = -2 }
+                if op == IROp.ConstI {
+                    c_known[d] = 1u8
+                    c_val[d] = gopt_sext_mask(inst.imm, inst.tid)
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Find an eligible innermost constant-trip loop
+    var pick_hdr: i64 = -1
+    var pick_pre: i64 = -1
+    var pick_latch: i64 = -1
+    var pick_exit: i64 = -1
+    var pick_body_succ: i64 = -1
+    var pick_trips: i64 = 0
+
+    var hdr: i64 = 0
+    while hdr < bb_cnt {
+        if g_gcfg_loop_is_hdr[hdr] == 0u8 { hdr += 1; continue }
+
+        // Must be innermost (no other loop header has loop_parent == hdr)
+        var has_child = false
+        var oh: i64 = 0
+        while oh < bb_cnt {
+            if oh != hdr && g_gcfg_loop_is_hdr[oh] != 0u8 && g_gcfg_loop_parent[oh] == hdr {
+                has_child = true; break
+            }
+            oh += 1
+        }
+        if has_child { hdr += 1; continue }
+
+        // Unique outside preheader + unique inside latch
+        var pre: i64 = -1; var out_p: i64 = 0
+        var latch: i64 = -1; var in_p: i64 = 0
+        var pi: i64 = 0
+        while pi < g_gcfg_pred_cnt[hdr] {
+            let pbb = g_gcfg_pred_from[g_gcfg_pred_off[hdr] + pi]
+            if pbb == hdr || gpu_bb_in_loop(pbb, hdr) {
+                latch = pbb; in_p += 1
+            } else {
+                pre = pbb; out_p += 1
+            }
+            pi += 1
+        }
+        if out_p != 1 || in_p != 1 || pre < 0 || latch < 0 || latch == hdr { hdr += 1; continue }
+        if g_gcfg_succ_cnt[hdr] != 2 || g_gcfg_succ_cnt[latch] != 1 { hdr += 1; continue }
+
+        // Check header exits to single exit_bb outside loop, other succ enters loop body
+        let s0 = g_gcfg_succ_to[g_gcfg_succ_off[hdr] + 0]
+        let s1 = g_gcfg_succ_to[g_gcfg_succ_off[hdr] + 1]
+        let s0_in = (s0 == hdr || gpu_bb_in_loop(s0, hdr))
+        let s1_in = (s1 == hdr || gpu_bb_in_loop(s1, hdr))
+        if s0_in == s1_in { hdr += 1; continue }
+        var body_bb = s0; var exit_bb = s1
+        if s1_in { body_bb = s1; exit_bb = s0 }
+
+        // Verify all loop blocks have no unsafe ops, no nested exits outside hdr->exit_bb, and <= 32 insts
+        var safe_loop = true
+        var loop_insts: i64 = 0
+        var hdr_lbl = g_gcfg_bb_lbl[hdr]
+        var pre_lbl = g_gcfg_bb_lbl[pre]
+        var latch_lbl = g_gcfg_bb_lbl[latch]
+        var exit_lbl = g_gcfg_bb_lbl[exit_bb]
+        if hdr_lbl < 0 || pre_lbl < 0 || latch_lbl < 0 || exit_lbl < 0 { safe_loop = false }
+
+        b = 0
+        while b < bb_cnt && safe_loop {
+            if b == hdr || gpu_bb_in_loop(b, hdr) {
+                if g_gcfg_bb_lbl[b] < 0 { safe_loop = false; break }
+                if b != hdr {
+                    var si: i64 = 0
+                    while si < g_gcfg_succ_cnt[b] {
+                        let sb = g_gcfg_succ_to[g_gcfg_succ_off[b] + si]
+                        if sb != hdr && !gpu_bb_in_loop(sb, hdr) { safe_loop = false; break }
+                        si += 1
+                    }
+                }
+                var k = g_gcfg_bb_start[b]
+                let ke = g_gcfg_bb_end[b]
+                while k < ke {
+                    let op = g_ir[start + k].op
+                    if op != IROp.Nop && op != IROp.Label { loop_insts += 1 }
+                    if op == IROp.GpuBarrier || op == IROp.GpuAtomicAS || op == IROp.Switch ||
+                       op == IROp.GpuCoopMma || op == IROp.GpuCoopMmaArgs || op == IROp.GpuTrap {
+                        safe_loop = false; break
+                    }
+                    k += 1
+                }
+            }
+            b += 1
+        }
+        if !safe_loop || loop_insts > 36 { hdr += 1; continue }
+
+        // Check header terminator is conditional branch jumping to exit_lbl on false (or body_lbl on true)
+        let hk0 = g_gcfg_bb_start[hdr]
+        let hk1 = g_gcfg_bb_end[hdr]
+        if hk1 <= hk0 { hdr += 1; continue }
+        let term = &g_ir[start + hk1 - 1]
+        if term.op != IROp.BrZ && term.op != IROp.GpuBrUniform && term.op != IROp.BrNZ { hdr += 1; continue }
+        var jump_on_false = (term.op == IROp.BrZ || (term.op == IROp.GpuBrUniform && term.aux == GPU_BRU_Z))
+        if jump_on_false {
+            if term.imm != exit_lbl { hdr += 1; continue }
+        } else {
+            if term.imm != g_gcfg_bb_lbl[body_bb] { hdr += 1; continue }
+        }
+
+        let cond_v = term.a
+        if cond_v < 0 || cond_v >= vc || def_bb[cond_v] != hdr || def_k[cond_v] < 0 { hdr += 1; continue }
+        let cmp = &g_ir[start + def_k[cond_v]]
+        if cmp.op != IROp.SLt && cmp.op != IROp.ULt && cmp.op != IROp.SLe && cmp.op != IROp.ULe { hdr += 1; continue }
+        let iv = cmp.a
+        let bnd_v = cmp.b
+        if iv < 0 || iv >= vc || bnd_v < 0 || bnd_v >= vc || c_known[bnd_v] == 0u8 { hdr += 1; continue }
+        if def_bb[iv] != hdr || def_k[iv] < 0 || g_ir[start + def_k[iv]].op != IROp.GpuPhi { hdr += 1; continue }
+
+        let iv_phi = &g_ir[start + def_k[iv]]
+        if iv_phi.aux != 2 { hdr += 1; continue }
+        var init_v: i64 = -1
+        var iv_next: i64 = -1
+        var pi2: i64 = 0
+        while pi2 < 2 {
+            let pa = &g_gpu_phi_args[iv_phi.imm + pi2]
+            if pa.pred_lbl == pre_lbl { init_v = pa.val_vreg }
+            else if pa.pred_lbl == latch_lbl { iv_next = pa.val_vreg }
+            pi2 += 1
+        }
+        if init_v < 0 || iv_next < 0 || c_known[init_v] == 0u8 || def_k[iv_next] < 0 { hdr += 1; continue }
+        let step_inst = &g_ir[start + def_k[iv_next]]
+        if step_inst.op != IROp.Add || step_inst.a != iv || step_inst.b < 0 || step_inst.b >= vc || c_known[step_inst.b] == 0u8 {
+            hdr += 1; continue
+        }
+        let init_c = c_val[init_v]
+        let step_c = c_val[step_inst.b]
+        let bnd_c  = c_val[bnd_v]
+        if step_c <= 0 { hdr += 1; continue }
+
+        var trips: i64 = 0
+        if cmp.op == IROp.SLt || cmp.op == IROp.ULt {
+            if bnd_c > init_c { trips = (bnd_c - init_c + step_c - 1) / step_c }
+        } else {
+            if bnd_c >= init_c { trips = (bnd_c - init_c) / step_c + 1 }
+        }
+        var max_trips = 8
+        if loop_insts <= 12 { max_trips = 16 }
+        if trips < 2 || trips > max_trips || trips * loop_insts > 192 { hdr += 1; continue }
+
+        // Reject if any exit_bb GpuPhi references a block other than hdr with tricky def outside
+        pick_hdr = hdr; pick_pre = pre; pick_latch = latch; pick_exit = exit_bb
+        pick_body_succ = body_bb; pick_trips = trips
+        break
+    }
+
+    if pick_hdr < 0 {
+        sys_munmap(c_known, align_up(vc * sizeof(u8), 4096))
+        sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+        return false
+    }
+
+    // Collect loop blocks in RPO order (`loop_bbs[0] == pick_hdr`, `loop_bbs[loop_cnt - 1] == pick_latch`)
+    let loop_bbs = mmap_alloc_buf(bb_cnt + 2, sizeof(i64)) as *i64
+    let bb_to_lidx = mmap_alloc_buf(bb_cnt + 2, sizeof(i64)) as *i64
+    b = 0
+    while b < bb_cnt { bb_to_lidx[b] = -1; b += 1 }
+    var loop_cnt: i64 = 0
+    var ri: i64 = 0
+    while ri < g_gcfg_rpo_cnt {
+        let rb = g_gcfg_rpo[ri]
+        if rb == pick_hdr || gpu_bb_in_loop(rb, pick_hdr) {
+            bb_to_lidx[rb] = loop_cnt
+            loop_bbs[loop_cnt] = rb
+            loop_cnt += 1
+        }
+        ri += 1
+    }
+    if loop_cnt <= 1 || loop_bbs[0] != pick_hdr || loop_bbs[loop_cnt - 1] != pick_latch {
+        sys_munmap(loop_bbs as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+        sys_munmap(bb_to_lidx as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+        sys_munmap(c_known, align_up(vc * sizeof(u8), 4096))
+        sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+        return false
+    }
+
+    // Mark vregs defined inside the loop & vregs used outside the loop
+    let in_loop_def = mmap_alloc_buf(vc, sizeof(u8))
+    let used_out    = mmap_alloc_buf(vc, sizeof(u8))
+    v = 0
+    while v < vc {
+        if def_bb[v] >= 0 && bb_to_lidx[def_bb[v]] >= 0 { in_loop_def[v] = 1u8 } else { in_loop_def[v] = 0u8 }
+        used_out[v] = 0u8
+        v += 1
+    }
+    b = 0
+    while b < bb_cnt {
+        if bb_to_lidx[b] < 0 {
+            var ko = g_gcfg_bb_start[b]
+            let koe = g_gcfg_bb_end[b]
+            while ko < koe {
+                let oi = &g_ir[start + ko]
+                if oi.op == IROp.GpuPhi {
+                    var pi_o: i64 = 0
+                    while pi_o < oi.aux {
+                        let pv = g_gpu_phi_args[oi.imm + pi_o].val_vreg
+                        if pv >= 0 && pv < vc { used_out[pv] = 1u8 }
+                        pi_o += 1
+                    }
+                } else {
+                    if oi.a >= 0 && oi.a < vc { used_out[oi.a] = 1u8 }
+                    if oi.b >= 0 && oi.b < vc { used_out[oi.b] = 1u8 }
+                    if oi.sret >= 0 && oi.sret < vc { used_out[oi.sret] = 1u8 }
+                    if inst_uses_aux_vreg(oi) && oi.aux >= 0 && oi.aux < vc { used_out[oi.aux] = 1u8 }
+                }
+                ko += 1
+            }
+        }
+        b += 1
+    }
+    let hk0 = g_gcfg_bb_start[pick_hdr]
+    let hk1 = g_gcfg_bb_end[pick_hdr]
+    var hdr_leak = false
+    var chk_k = hk0
+    while chk_k < hk1 {
+        let ci = &g_ir[start + chk_k]
+        if ci.op != IROp.Nop && ci.op != IROp.Label && ci.op != IROp.GpuPhi &&
+           inst_has_vreg_dst(ci.op) && ci.dst >= 0 && ci.dst < vc && used_out[ci.dst] != 0u8 {
+            hdr_leak = true; break
+        }
+        chk_k += 1
+    }
+    if hdr_leak {
+        sys_munmap(used_out, align_up(vc, 4096))
+        sys_munmap(in_loop_def, align_up(vc, 4096))
+        sys_munmap(loop_bbs as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+        sys_munmap(bb_to_lidx as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+        sys_munmap(c_known, align_up(vc * sizeof(u8), 4096))
+        sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+        sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+        return false
+    }
+
+    var vtid_cap = vc + pick_trips * (vc + 8) + 64
+    var cur_vtid = mmap_alloc_buf(vtid_cap, sizeof(i64)) as *i64
+    v = 0
+    while v < vc {
+        if meta.vtid_cnt == vc { cur_vtid[v] = g_gpu_vreg_tid[meta.vtid_start + v] }
+        else { cur_vtid[v] = TID_I64 }
+        v += 1
+    }
+    var next_vreg = vc
+
+    let pre_lbl   = g_gcfg_bb_lbl[pick_pre]
+    let hdr_lbl   = g_gcfg_bb_lbl[pick_hdr]
+    let latch_lbl = g_gcfg_bb_lbl[pick_latch]
+    let exit_lbl  = g_gcfg_bb_lbl[pick_exit]
+    let body_lbl  = g_gcfg_bb_lbl[pick_body_succ]
+
+    // Snapshot previous & current iteration vreg mappings (`vreg -> iter remapped vreg`)
+    let prev_map = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let cur_map  = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    v = 0
+    while v < vc { prev_map[v] = v; cur_map[v] = v; v += 1 }
+
+    // Track hdr GpuPhi descriptors (`phi_dst, pre_val, latch_val`)
+    var hdr_phi_cnt: i64 = 0
+    var pk = hk0
+    while pk < hk1 {
+        if g_ir[start + pk].op == IROp.GpuPhi { hdr_phi_cnt += 1 }
+        pk += 1
+    }
+    let phi_dst   = mmap_alloc_buf(hdr_phi_cnt + 2, sizeof(i64)) as *i64
+    let phi_pre   = mmap_alloc_buf(hdr_phi_cnt + 2, sizeof(i64)) as *i64
+    let phi_latch = mmap_alloc_buf(hdr_phi_cnt + 2, sizeof(i64)) as *i64
+    var hp_i: i64 = 0
+    pk = hk0
+    while pk < hk1 {
+        let pinst = &g_ir[start + pk]
+        if pinst.op == IROp.GpuPhi {
+            phi_dst[hp_i] = pinst.dst
+            var p0: i64 = -1; var p1: i64 = -1
+            var ai: i64 = 0
+            while ai < pinst.aux {
+                let pa = &g_gpu_phi_args[pinst.imm + ai]
+                if pa.pred_lbl == pre_lbl { p0 = pa.val_vreg }
+                else if pa.pred_lbl == latch_lbl { p1 = pa.val_vreg }
+                ai += 1
+            }
+            phi_pre[hp_i] = p0
+            phi_latch[hp_i] = p1
+            hp_i += 1
+        }
+        pk += 1
+    }
+
+    // Rebuild IR replacing loop `loop_bbs` at `pick_hdr`'s position with `pick_trips` unrolled iterations
+    let new_start = g_ir_cnt
+    var final_latch_lbl: i64 = -1
+    var lb_emitted = false
+
+    // Map old BB label -> unrolled iter label for current iteration
+    let lbl_cap = g_funcs[fi].label_count + 16
+    let iter_lbls = mmap_alloc_buf(loop_cnt + 2, sizeof(i64)) as *i64
+    let hdr_lbls  = mmap_alloc_buf(pick_trips + 2, sizeof(i64)) as *i64
+    hdr_lbls[0] = hdr_lbl
+    var hi_l: i64 = 1
+    while hi_l < pick_trips {
+        let nl = g_funcs[fi].label_count
+        g_funcs[fi].label_count = nl + 1
+        hdr_lbls[hi_l] = nl
+        hi_l += 1
+    }
+
+    b = 0
+    while b < bb_cnt {
+        if bb_to_lidx[b] >= 0 {
+            if !lb_emitted && b == pick_hdr {
+                lb_emitted = true
+                var it: i64 = 0
+                while it < pick_trips {
+                    // Allocate labels for this iteration (using pre-allocated hdr_lbls[it])
+                    var lbi: i64 = 0
+                    while lbi < loop_cnt {
+                        if lbi == 0 {
+                            iter_lbls[0] = hdr_lbls[it]
+                        } else {
+                            let nl = g_funcs[fi].label_count
+                            g_funcs[fi].label_count = nl + 1
+                            iter_lbls[lbi] = nl
+                        }
+                        lbi += 1
+                    }
+
+                    // Resolve header GpuPhis for iteration `it` into cur_map
+                    v = 0
+                    while v < vc {
+                        if in_loop_def[v] != 0u8 { cur_map[v] = -1 } else { cur_map[v] = v }
+                        v += 1
+                    }
+                    var hi: i64 = 0
+                    while hi < hdr_phi_cnt {
+                        let d = phi_dst[hi]
+                        if it == 0 {
+                            cur_map[d] = phi_pre[hi]
+                        } else {
+                            let lv = phi_latch[hi]
+                            if lv >= 0 && lv < vc && prev_map[lv] >= 0 { cur_map[d] = prev_map[lv] }
+                            else { cur_map[d] = lv }
+                        }
+                        hi += 1
+                    }
+                    // Pre-allocate new vregs for all non-phi definitions inside this iteration
+                    v = 0
+                    while v < vc {
+                        if in_loop_def[v] != 0u8 && cur_map[v] < 0 {
+                            if next_vreg >= vtid_cap {
+                                cur_vtid = mmap_grow_buf(cur_vtid as *u8, vtid_cap, sizeof(i64), next_vreg + 16, &vtid_cap) as *i64
+                            }
+                            let nv = next_vreg
+                            next_vreg += 1
+                            cur_vtid[nv] = cur_vtid[v]
+                            cur_map[v] = nv
+                        }
+                        v += 1
+                    }
+
+                    // Emit instructions of each block in loop_bbs for iteration `it`
+                    lbi = 0
+                    while lbi < loop_cnt {
+                        let orig_bb = loop_bbs[lbi]
+                        var ok = g_gcfg_bb_start[orig_bb]
+                        let oke = g_gcfg_bb_end[orig_bb]
+                        ir_emit(IROp.Label, iter_lbls[lbi], -1, -1, 0, TID_VOID)
+                        while ok < oke {
+                            let oi = &g_ir[start + ok]
+                            let oop = oi.op
+                            if oop == IROp.Nop || oop == IROp.Label || oop == IROp.GpuPhi {
+                                ok += 1; continue
+                            }
+                            // Drop header exit conditional branch; jump cleanly into body_bb
+                            if orig_bb == pick_hdr && ok == oke - 1 {
+                                let body_lidx = bb_to_lidx[pick_body_succ]
+                                ir_emit(IROp.Jmp, -1, -1, -1, iter_lbls[body_lidx], TID_VOID)
+                                ok += 1; continue
+                            }
+                            // Latch terminator: if final iter, jump to exit_lbl; else jump to next iter header (next_iter_hdr)
+                            var cp = oi[0]
+                            if cp.dst >= 0 && cp.dst < vc && in_loop_def[cp.dst] != 0u8 {
+                                cp.dst = cur_map[cp.dst]
+                            }
+                            if cp.a >= 0 && cp.a < vc && cur_map[cp.a] >= 0 { cp.a = cur_map[cp.a] }
+                            if cp.b >= 0 && cp.b < vc && cur_map[cp.b] >= 0 { cp.b = cur_map[cp.b] }
+                            if cp.sret >= 0 && cp.sret < vc && cur_map[cp.sret] >= 0 { cp.sret = cur_map[cp.sret] }
+                            if inst_uses_aux_vreg(&cp) && cp.aux >= 0 && cp.aux < vc && cur_map[cp.aux] >= 0 {
+                                cp.aux = cur_map[cp.aux]
+                            }
+                            if cp.op == IROp.Jmp || cp.op == IROp.BrZ || cp.op == IROp.BrNZ || cp.op == IROp.GpuBrUniform {
+                                let tgt_bb = g_gcfg_lbl_bb[cp.imm]
+                                if orig_bb == pick_latch && cp.imm == hdr_lbl {
+                                    if it == pick_trips - 1 {
+                                        var ov: i64 = 0
+                                        while ov < vc {
+                                            if in_loop_def[ov] != 0u8 && used_out[ov] != 0u8 {
+                                                var src_v = cur_map[ov]
+                                                var hi2: i64 = 0
+                                                while hi2 < hdr_phi_cnt {
+                                                    if phi_dst[hi2] == ov {
+                                                        let lv = phi_latch[hi2]
+                                                        if lv >= 0 && lv < vc && cur_map[lv] >= 0 { src_v = cur_map[lv] }
+                                                        else { src_v = lv }
+                                                        break
+                                                    }
+                                                    hi2 += 1
+                                                }
+                                                if src_v >= 0 && src_v != ov {
+                                                    ir_emit(IROp.Mov, ov, src_v, -1, 0, cur_vtid[ov])
+                                                }
+                                            }
+                                            ov += 1
+                                        }
+                                        final_latch_lbl = iter_lbls[lbi]
+                                        cp.op = IROp.Jmp
+                                        cp.a = -1; cp.b = -1; cp.imm = exit_lbl; cp.tid = TID_VOID
+                                    } else {
+                                        cp.op = IROp.Jmp
+                                        cp.a = -1; cp.b = -1; cp.imm = hdr_lbls[it + 1]; cp.tid = TID_VOID
+                                    }
+                                } else if tgt_bb >= 0 && bb_to_lidx[tgt_bb] >= 0 {
+                                    cp.imm = iter_lbls[bb_to_lidx[tgt_bb]]
+                                }
+                            }
+                            ir_emit_copy(&cp)
+                            ok += 1
+                        }
+                        lbi += 1
+                    }
+
+                    v = 0
+                    while v < vc { prev_map[v] = cur_map[v]; v += 1 }
+                    it += 1
+                }
+            }
+            b += 1
+            continue
+        }
+
+        // Non-loop block: copy instructions verbatim
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            var cp = g_ir[start + k]
+            ir_emit_copy(&cp)
+            k += 1
+        }
+        b += 1
+    }
+
+    // Update any non-loop GpuPhi referencing hdr_lbl -> final_latch_lbl regardless of BB order
+    if final_latch_lbl >= 0 {
+        var rk = new_start
+        while rk < g_ir_cnt {
+            if g_ir[rk].op == IROp.GpuPhi {
+                var pi3: i64 = 0
+                while pi3 < g_ir[rk].aux {
+                    let pa = &g_gpu_phi_args[g_ir[rk].imm + pi3]
+                    if pa.pred_lbl == hdr_lbl {
+                        pa.pred_lbl = final_latch_lbl
+                    }
+                    pi3 += 1
+                }
+            }
+            rk += 1
+        }
+    }
+
+    g_funcs[fi].vreg_count = next_vreg
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+    gopt_append_vreg_tid(fi, next_vreg, cur_vtid)
+    g_gpu_opt_stats.unrolled += 1
+
+    sys_munmap(hdr_lbls as *u8, align_up((pick_trips + 2) * sizeof(i64), 4096))
+    sys_munmap(iter_lbls as *u8, align_up((loop_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(used_out, align_up(vc, 4096))
+    sys_munmap(phi_dst as *u8, align_up((hdr_phi_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(phi_pre as *u8, align_up((hdr_phi_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(phi_latch as *u8, align_up((hdr_phi_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(prev_map as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(cur_map as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(cur_vtid as *u8, align_up(vtid_cap * sizeof(i64), 4096))
+    sys_munmap(in_loop_def, align_up(vc, 4096))
+    sys_munmap(loop_bbs as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(bb_to_lidx as *u8, align_up((bb_cnt + 2) * sizeof(i64), 4096))
+    sys_munmap(c_known, align_up(vc * sizeof(u8), 4096))
+    sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_k as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+    return true
+}
+
+fn gpu_opt_unroll_fn(fi: i64) {
+    var iter: i64 = 0
+    while iter < 4 {
+        if !gpu_opt_try_unroll_one(fi) { break }
+        iter += 1
+    }
+}
+
+// Read-only Global Memory Coalescing & Shared Memory 32-Bank Analyzer (for --debug-gpu=report)
+fn gpu_opt_mem_analyze_fn(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    let c_known = mmap_alloc_buf(vc, sizeof(u8))
+    let c_val   = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let is_lin  = mmap_alloc_buf(vc, sizeof(u8))
+    let lin_mul = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+
+    var v: i64 = 0
+    while v < vc { c_known[v] = 0u8; c_val[v] = 0; is_lin[v] = 0u8; lin_mul[v] = 0; v += 1 }
+
+    var pass: i64 = 0
+    while pass < 3 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            if op != IROp.Nop && inst_has_vreg_dst(op) && d >= 0 && d < vc {
+                if op == IROp.ConstI {
+                    c_known[d] = 1u8; c_val[d] = inst.imm
+                } else if op == IROp.GpuWorkitemId &&
+                          (inst.imm == GPU_WID_GLOBAL_X || inst.imm == GPU_WID_LOCAL_X || inst.imm == GPU_WID_LOCAL_LINEAR) {
+                    is_lin[d] = 1u8; lin_mul[d] = 1
+                } else if (op == IROp.Mov || op == IROp.Cast) && inst.a >= 0 && inst.a < vc && is_lin[inst.a] != 0u8 {
+                    is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.a]
+                } else if op == IROp.Mul && inst.a >= 0 && inst.b >= 0 && inst.a < vc && inst.b < vc {
+                    if is_lin[inst.a] != 0u8 && c_known[inst.b] != 0u8 {
+                        is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.a] * c_val[inst.b]
+                    } else if is_lin[inst.b] != 0u8 && c_known[inst.a] != 0u8 {
+                        is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.b] * c_val[inst.a]
+                    }
+                } else if op == IROp.Shl && inst.a >= 0 && inst.b >= 0 && is_lin[inst.a] != 0u8 && c_known[inst.b] != 0u8 {
+                    let sh = c_val[inst.b]
+                    if sh >= 0 && sh < 20 { is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.a] << (sh as u64) }
+                } else if (op == IROp.Add || op == IROp.Sub) && inst.a >= 0 && inst.b >= 0 && inst.a < vc && inst.b < vc {
+                    if is_lin[inst.a] != 0u8 && is_lin[inst.b] == 0u8 {
+                        is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.a]
+                    } else if op == IROp.Add && is_lin[inst.b] != 0u8 && is_lin[inst.a] == 0u8 {
+                        is_lin[d] = 1u8; lin_mul[d] = lin_mul[inst.b]
+                    }
+                }
+            }
+            k += 1
+        }
+        pass += 1
+    }
+
+    let meta = &g_gpu_fn_meta[fi]
+    let has_div = (meta.div_cnt == vc)
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if (op == IROp.GpuLoadAS || op == IROp.GpuStoreAS) && inst.a >= 0 && inst.a < vc {
+            let asid = inst.imm & 15
+            let esz = type_sizeof(inst.tid)
+            if asid == AS_GLOBAL {
+                if has_div && g_gpu_vreg_div[meta.div_start + inst.a] <= (DIV_SG_UNIFORM as u8) {
+                    g_gpu_opt_stats.coal_ok += 1
+                } else if is_lin[inst.a] != 0u8 {
+                    if lin_mul[inst.a] == esz || lin_mul[inst.a] == 1 { g_gpu_opt_stats.coal_ok += 1 }
+                    else { g_gpu_opt_stats.coal_strided += 1 }
+                } else {
+                    g_gpu_opt_stats.coal_irreg += 1
+                }
+            } else if asid == AS_SHARED && is_lin[inst.a] != 0u8 {
+                let dwords = lin_mul[inst.a] / 4
+                if dwords >= 16 && (dwords & (dwords - 1)) == 0 {
+                    g_gpu_opt_stats.lds_bank_warn += 1
+                }
+            }
+        }
+        k += 1
+    }
+
+    sys_munmap(c_known, align_up(vc, 4096))
+    sys_munmap(c_val as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(is_lin, align_up(vc, 4096))
+    sys_munmap(lin_mul as *u8, align_up(vc * sizeof(i64), 4096))
+}
