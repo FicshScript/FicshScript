@@ -28,9 +28,8 @@ Header directives, in the first 40 lines (`// PROBE: KEY=VALUE`):
   OPTS    -O levels to build at (default: -O2)
   FLAGS   extra compiler flags for both builds (for example --sanitize=cfi)
   RUNS    runs per build before it counts as MISS (default 1; the race probes use 4)
-  XFAIL   a known hole that is not fixed on this branch, named by the fix that will fix it (S5 = integer
-          wrap in intervals / sweep cap), or FINDING-<id> for one found by these
-          probes (listed in the report that came with the probes). The probe must still fail the oracle: PROOF-ESCAPE
+  XFAIL   a known hole that is not fixed on this branch, named by the fix that will fix it, or FINDING-<id> for
+          one found by these probes (listed in the report that came with the probes). The probe must still fail the oracle: PROOF-ESCAPE
           (a proof removes a check the reference build keeps) or, for a hole in the reference build itself,
           PROBE-INVALID (the reference build does not trap either). When it no longer fails, it reports XPASS and
           fails the run, so the marker gets removed.
