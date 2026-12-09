@@ -25,8 +25,13 @@ Any exit status other than 0 and 134 (a trap) is reported as a crash.
   python3 tests/proof_soundness/fuzz_audit_wrap.py --seeds 2000 --seed-offset 1000 --jobs 4 --keep /tmp/wrapfail
   python3 tests/proof_soundness/fuzz_audit_wrap.py --seed 17 --print     # show program 17 and its cases
 
-With --check-o0 the reference is also built at -O0 and compared (a mismatch between the two references is an
-optimizer or code generation difference, not an auditor proof, and is reported separately).
+With --check-o0 the reference is also built at -O0 and compared. A mismatch between the two references is an
+optimizer or code generation difference, not an auditor proof: it is reported as OPT-HOLE (the optimized build does
+not trap where -O0 does), OPT-FALSE-TRAP or OPT-MISMATCH and counts as a failure.
+
+Besides the classic shapes the generator adds, from a second random stream, narrow index operands without `as i64`
+(an Add that wraps at its own width feeding a bounds check), pointer arithmetic, struct fields, lockstep counters
+and `i + b` with a bounded `b`; --classic leaves those out and reproduces the original programs for a seed.
 """
 
 import argparse
@@ -91,10 +96,15 @@ def boundary_values(t, rng):
 
 
 class Gen:
-    def __init__(self, seed):
+    def __init__(self, seed, classic=False):
         self.rng = random.Random(seed)
+        # The extended shapes draw from their own generator so that a seed produces the same classic program with
+        # or without them (--classic switches them off)
+        self.rng2 = random.Random(seed * 7919 + 13)
+        self.classic = classic
         self.seed = seed
         self.fn_count = 0
+        self.uid = 0
 
     # ----- expressions -------------------------------------------------------------------------------------
     def lit(self, t, v=None):
@@ -369,6 +379,226 @@ class Gen:
             o.append(f"{p}if {xi} >= 0 && {xi} < s.len {{ acc += s[{xi}] }}")
         return o
 
+    # ----- extended shapes: implicit narrow operands, pointer arithmetic, struct fields, counters ---------------
+    def fresh(self, base):
+        self.uid += 1
+        return f"{base}{self.uid}"
+
+    def ext_sink(self, env, ind):
+        saved = self.rng
+        self.rng = self.rng2
+        try:
+            return self.ext_sink_inner(env, ind)
+        finally:
+            self.rng = saved
+
+    def ext_sink_inner(self, env, ind):
+        r = self.rng
+        p = "    " * ind
+        o = []
+        kind = r.choices(["narrow", "narrow_iv", "ptr", "field", "lockstep", "relA", "counted", "counted_ptr", "blocked"],
+                         [6, 2, 3, 3, 4, 2, 5, 2, 3])[0]
+        t = r.choice(["i8", "u8", "i16", "u16", "i32", "u32", "i32", "u16"])
+        k1 = self.lit(t, r.choice([1, 1, 2, 3, 8]))
+        k2 = self.lit(t, r.choice([1, 2, 4, 5]))
+        kw = r.choice([1, 2, 3, 8])
+        if kind == "narrow":
+            # the index is a narrow value used without `as i64`: the optimizer sees a narrow Add feeding the bounds check
+            ne = self.fresh("ne")
+            o.append(f"{p}let {ne}: {t} = {self.simple(t, env)}")
+            form = r.randrange(9)
+            if form == 0:
+                o.append(f"{p}acc += s[{ne}]")
+            elif form == 1:
+                o.append(f"{p}if ({ne} as i64) < s.len {{ acc += s[{ne}] }}")
+            elif form == 2:
+                o.append(f"{p}acc += s[{ne}]")
+                o.append(f"{p}acc += s[({ne} as i64) + {kw}]")
+            elif form == 3:
+                o.append(f"{p}acc += s[{ne} + {k1}]")
+                o.append(f"{p}acc += s[{ne} + {k2}]")
+            elif form == 4:
+                o.append(f"{p}acc += s[{ne} + {k1}]")
+                o.append(f"{p}acc += s[{ne}]")
+            elif form == 5:
+                o.append(f"{p}if {ne} >= {self.lit(t, 0)} && {ne} < {self.lit(t, 8)} {{ acc += la[{ne} + {k1}] }}")
+            elif form == 6:
+                o.append(f"{p}if ({ne} as i64) < s.len {{ acc += s[{ne} + {k1}] }}")
+            elif form == 7:
+                o.append(f"{p}acc += s[({ne} as i64) + {kw}]")
+                o.append(f"{p}acc += s[{ne} + {k1}]")
+            else:
+                o.append(f"{p}if ({ne} as i64) >= 0 && ({ne} as i64) + {kw} < s.len {{ acc += s[{ne} + {k1}] + s[{ne}] }}")
+        elif kind == "narrow_iv":
+            iv = self.fresh("j")
+            gv = self.fresh("h")
+            o.append(f"{p}var {iv}: {t} = {self.expr(t, env, 1)}")
+            o.append(f"{p}var {gv}: i64 = 0")
+            o.append(f"{p}while {iv} < {self.expr(t, env, 1)} {{")
+            o.append(f"{p}    acc += s[{iv}]")
+            if r.random() < 0.5:
+                o.append(f"{p}    acc += s[{iv} + {k1}]")
+            o.append(f"{p}    {iv} += {self.expr(t, env, 1)}")
+            o.append(f"{p}    {gv} += 1")
+            o.append(f"{p}    if {gv} > 6 {{ break }}")
+            o.append(f"{p}}}")
+        elif kind == "ptr":
+            pb = self.fresh("pb")
+            o.append(f"{p}let {pb}: *i64 = &g_arr[0]")
+            form = r.randrange(5)
+            if form == 0:
+                x = self.idx(env)
+                o.append(f"{p}if {x} >= 0 && {x} < s.len {{ acc += *({pb} + {x}) }}")
+            elif form == 1:
+                ne = self.fresh("ne")
+                o.append(f"{p}let {ne}: {t} = {self.simple(t, env)}")
+                o.append(f"{p}if ({ne} as i64) >= 0 && ({ne} as i64) < s.len {{ acc += *({pb} + {ne}) }}")
+            elif form == 2:
+                ne = self.fresh("ne")
+                o.append(f"{p}let {ne}: {t} = {self.simple(t, env)}")
+                o.append(f"{p}if ({ne} as i64) >= 0 && ({ne} as i64) + {kw} < s.len {{ acc += *({pb} + ({ne} + {k1})) }}")
+            elif form == 3:
+                x = self.idx(env)
+                y = self.idx(env)
+                q = self.fresh("pq")
+                o.append(f"{p}if {x} >= 0 && {x} < 8 && {y} >= 0 && {y} < 8 {{")
+                o.append(f"{p}    let {q} = {pb} + {x}")
+                o.append(f"{p}    acc += *({q} + {y}) + {pb}[{y}]")
+                o.append(f"{p}}}")
+            else:
+                ne = self.fresh("ne")
+                o.append(f"{p}let {ne}: {t} = {self.simple(t, env)}")
+                o.append(f"{p}if {ne} >= {self.lit(t, 0)} && {ne} < {self.lit(t, 8)} {{ acc += {pb}[{ne} + {k1}] }}")
+        elif kind == "field":
+            q = self.fresh("q")
+            o.append(f"{p}var {q}: Q")
+            o.append(f"{p}{q}.a = {self.idx(env)}")
+            o.append(f"{p}{q}.b = ({self.simple('i32', env)})")
+            o.append(f"{p}{q}.c = ({self.simple('u8', env)})")
+            form = r.randrange(6)
+            if form == 0:
+                o.append(f"{p}if {q}.b >= 0 && {q}.b < 8 {{ acc += {q}.v[{q}.b] }}")
+            elif form == 1:
+                o.append(f"{p}if {q}.a >= 0 && {q}.a < 8 {{ acc += {q}.v[{q}.a] }}")
+            elif form == 2:
+                o.append(f"{p}acc += {q}.v[{q}.c & 7u8]")
+            elif form == 3:
+                o.append(f"{p}if {q}.b < 8 {{ acc += {q}.v[{q}.b + {self.lit('i32', kw)}] }}")
+            elif form == 4:
+                o.append(f"{p}acc += {q}.v[{q}.c]")
+            else:
+                o.append(f"{p}if {q}.b >= 0 && {q}.b < s.len {{ acc += s[{q}.b] + s[{q}.b + {self.lit('i32', kw)}] }}")
+        elif kind == "lockstep":
+            # a counter stepped once per iteration beside the driver: sound to bound only if nothing breaks the pairing
+            iv = self.fresh("li")
+            cv = self.fresh("lc")
+            gv = self.fresh("lg")
+            c0 = r.choice(["0", "0", "1", "-1", "2", self.idx(env, 1), "9223372036854775800", "(-9223372036854775800)"])
+            i0 = r.choice(["0", "0", "1", "2", self.idx(env, 1), "9223372036854775800"])
+            o.append(f"{p}var {iv}: i64 = {i0}")
+            o.append(f"{p}var {cv}: i64 = {c0}")
+            o.append(f"{p}var {gv}: i64 = 0")
+            o.append(f"{p}while {iv} < s.len {{")
+            use = r.randrange(4)
+            if use == 0:
+                o.append(f"{p}    if {cv} >= 0 && {cv} < s.len {{ acc += s[{cv}] }}")
+            elif use == 1:
+                o.append(f"{p}    if {cv} >= 0 {{ acc += s[{cv}] }}")
+            elif use == 2:
+                o.append(f"{p}    if {cv} < s.len {{ acc += s[{cv}] }}")
+            else:
+                o.append(f"{p}    acc += s[{cv}]")
+            shape = r.randrange(5)
+            if shape == 0:
+                o.append(f"{p}    {cv} += 1")
+                o.append(f"{p}    {iv} += 1")
+            elif shape == 1:
+                o.append(f"{p}    {iv} += 1")
+                o.append(f"{p}    {cv} += 1")
+            elif shape == 2:
+                o.append(f"{p}    {cv} += 1")
+                o.append(f"{p}    if acc > 3 {{ {cv} += 1 }}")
+                o.append(f"{p}    {iv} += 1")
+            elif shape == 3:
+                o.append(f"{p}    if acc > 3 {{ {cv} += 1 }}")
+                o.append(f"{p}    {iv} += {self.idx(env, 1)}")
+            else:
+                o.append(f"{p}    {cv} += 1")
+                o.append(f"{p}    {cv} += 1")
+                o.append(f"{p}    {iv} += 2")
+            o.append(f"{p}    {gv} += 1")
+            o.append(f"{p}    if {gv} > 6 {{ break }}")
+            o.append(f"{p}}}")
+        elif kind in ("counted", "counted_ptr"):
+            # counted loops the optimizer recognizes (constant or parameter start, invariant bound, power-of-two step):
+            # the bounds check on the induction variable is removed or hoisted into the preheader
+            k = self.fresh("ck")
+            if kind == "counted":
+                # an unguarded `s[k]` traps at the first out-of-range k, so any start ends the loop quickly
+                lo = r.choice(["0", "0", "1", "3", "(-1)", self.idx(env, 1), self.idx(env, 1), "9223372036854775800"])
+            else:
+                # the guarded body never traps: only starts from which the loop is short
+                lo = r.choice(["0", "0", "1", "3", "(-1)", "(s.len - 3)", "9223372036854775800"])
+            his = ["s.len", "s.len", "s.len", "8", "(s.len - 1)"]
+            if kind == "counted":
+                his.append(self.idx(env, 1))
+            if kind == "counted" or lo != "9223372036854775800":
+                # near i64 max `lo + 5` wraps and a guarded loop would then run for ~2^62 steps at -O0
+                his.append(f"({lo}) + 5")
+            hi = r.choice(his)
+            step = r.choice([1, 1, 1, 2, 4, 8])
+            by = f" by {step}" if step != 1 else ""
+            rng = r.choice(["..", "..", ".."])
+            o.append(f"{p}for {k} in {lo}{rng}{hi}{by} {{")
+            if kind == "counted":
+                o.append(f"{p}    acc += s[{k}]")
+                if r.random() < 0.5:
+                    o.append(f"{p}    acc += s[{k} + {kw}]")
+                if r.random() < 0.3:
+                    o.append(f"{p}    acc += la[{k} & 7]")
+                if r.random() < 0.3:
+                    o.append(f"{p}    la[{k} & 7] = acc")
+            else:
+                pb = self.fresh("pb")
+                # raw pointer arithmetic is not trapped in any mode: keep every dereference inside g_arr
+                o.append(f"{p}    let {pb}: *i64 = &g_arr[0]")
+                o.append(f"{p}    if {k} >= 0 && {k} + {kw} < 16 {{ acc += *({pb} + {k}) + {pb}[{k} + {kw}] }}")
+            o.append(f"{p}}}")
+        elif kind == "blocked":
+            # a loop that handles K elements per step under `i + K <= n`, then a tail: the shape that unrolling and
+            # vectorization turn into a trip count; `i + K` wraps for a start near i64 max
+            iv = self.fresh("bi")
+            kk = r.choice([2, 4, 4, 8])
+            lo = r.choice(["0", "0", "1", self.idx(env, 1), self.idx(env, 1), "9223372036854775800"])
+            hi = r.choice(["s.len", "s.len", self.idx(env, 1)])
+            o.append(f"{p}var {iv}: i64 = {lo}")
+            o.append(f"{p}while {iv} + {kk} <= {hi} {{")
+            terms = " + ".join(f"s[{iv} + {j}]" if j else f"s[{iv}]" for j in range(kk))
+            o.append(f"{p}    acc += {terms}")
+            o.append(f"{p}    {iv} += {kk}")
+            o.append(f"{p}}}")
+            o.append(f"{p}while {iv} < s.len {{")
+            o.append(f"{p}    acc += s[{iv}]")
+            o.append(f"{p}    {iv} += 1")
+            o.append(f"{p}}}")
+        else:
+            # i + b with b bounded above by a small constant cannot pass i64 max when i < len
+            i = self.idx(env, 1)
+            b = self.idx(env, 1)
+            j = self.fresh("rj")
+            kk = r.choice([0, 1, 1, 2])
+            o.append(f"{p}if {i} >= 0 && {i} < s.len && {b} <= {kk} {{")
+            o.append(f"{p}    let {j} = {i} + {b}")
+            f2 = r.randrange(3)
+            if f2 == 0:
+                o.append(f"{p}    if {j} < s.len {{ acc += s[{j}] }}")
+            elif f2 == 1:
+                o.append(f"{p}    if {j} >= 0 && {j} < s.len {{ acc += s[{j}] }}")
+            else:
+                o.append(f"{p}    if {j} >= 0 {{ acc += s[{j}] }}")
+            o.append(f"{p}}}")
+        return o
+
     # ----- functions and the whole program -----------------------------------------------------------------
     def function(self, k):
         r = self.rng
@@ -385,6 +615,9 @@ class Gen:
             env.append((nm, t))
         for i in range(r.randint(1, 3)):
             body.extend(self.sink(env, 1))
+        if not self.classic:
+            for i in range(self.rng2.choice([0, 1, 1, 2])):
+                body.extend(self.ext_sink(env, 1))
         sig = ", ".join(f"{n}: {t}" for n, t in params)
         lines = ["@inline(never)", f"fn f{k}(s: []i64, {sig}) -> i64 {{", "    var acc: i64 = 0", "    var la: [8]i64"]
         lines.extend(body)
@@ -396,6 +629,7 @@ class Gen:
         out = [
             "import std.io",
             "var g_arr: [16]i64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]",
+            "struct Q { a: i64, b: i32, c: u8, v: [8]i64 }",
             "fn parse(p: *u8) -> i64 {",
             "    var i: i64 = 0",
             "    var neg: bool = false",
@@ -456,7 +690,7 @@ def build(ficshc, src, out, flags):
 
 
 def one_seed(args, seed):
-    g = Gen(seed)
+    g = Gen(seed, args.classic)
     nfns = g.rng.randint(args.min_fns, args.max_fns)
     text, sigs = g.program(nfns)
     cases = g.cases(sigs, args.cases_per_fn)
@@ -509,7 +743,16 @@ def one_seed(args, seed):
             if o0_bin:
                 zr, zo, ze = run([o0_bin] + argv)
                 if zr != rr or (zr == 0 and zo != ro):
+                    # -O0 keeps every check and does no reassociation: a difference means the optimizer removed a check
+                    # (the check-removal passes in compiler/opt/) or changed a result
+                    if zr == 134 and rr == 0:
+                        kind = "OPT-HOLE"
+                    elif zr == 0 and rr == 134:
+                        kind = "OPT-FALSE-TRAP"
+                    else:
+                        kind = "OPT-MISMATCH"
                     res["o0"].append((cmdline, f"-O0 rc={zr} out={zo.strip()!r} vs ref rc={rr} out={ro.strip()!r}"))
+                    res["fail"].append((kind, cmdline, f"-O0 rc={zr} out={zo.strip()!r} vs {args.opt} rc={rr} out={ro.strip()!r}"))
         if res["fail"] and args.keep:
             os.makedirs(args.keep, exist_ok=True)
             with open(os.path.join(args.keep, f"seed{seed}.fsc"), "w") as f:
@@ -533,7 +776,9 @@ def main():
     ap.add_argument("--cases-per-fn", type=int, default=14)
     ap.add_argument("--keep", default=None, help="directory to save the source of failing programs")
     ap.add_argument("--print", action="store_true", help="print the program for --seed and exit")
-    ap.add_argument("--check-o0", action="store_true")
+    ap.add_argument("--check-o0", action="store_true",
+                    help="also build the reference at -O0 and report a difference as OPT-HOLE / OPT-FALSE-TRAP / OPT-MISMATCH")
+    ap.add_argument("--classic", action="store_true", help="only the original shapes (no implicit narrow operands, pointers, fields, counters)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -541,7 +786,7 @@ def main():
         print(f"error: compiler not found at {args.ficshc} (run ./build.sh first)", file=sys.stderr)
         return 2
     if args.print:
-        g = Gen(args.seed if args.seed is not None else args.seed_offset)
+        g = Gen(args.seed if args.seed is not None else args.seed_offset, args.classic)
         nfns = g.rng.randint(args.min_fns, args.max_fns)
         text, sigs = g.program(nfns)
         print(text)
