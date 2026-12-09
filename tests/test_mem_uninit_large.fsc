@@ -1,0 +1,829 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Per-byte uninitialized-read tracking on heap objects of every size (`uninit` sanitizer:
+// --memory=strict / provenance / full, --sanitize=uninit). Run by tests/test_mem_boundaries.sh.
+// With no argument every scenario runs and must exit 0 in every memory mode (no false positives);
+// each named argument runs one scenario that must trap with the diagnostic listed in the script.
+// Covers sizes 1 B .. 64 MiB plus a 1 GiB object touched sparsely (peak RSS must stay small),
+// first / last / page / 2 MiB-boundary bytes, partial words, random-order fills, realloc (grow,
+// shrink, BiBOP <-> large moves), mem_copy / mem_move from partly initialized sources, mem_set
+// edges, reuse after free, OS reads, atomics, MT writers on adjacent bytes and chunks, loops
+// whose write marks could be hoisted (zero / negative trip counts, early exits, read-ahead), and
+// byte-by-byte sequential writes (the runtime's single-threaded append fast path).
+
+import std.io
+import std.mem
+import std.os
+import std.sync
+
+const KIB = 1024
+const MIB = 1048576
+
+@inline(never)
+fn dyn_i(x: i64) -> i64 { return x }
+
+@inline(never)
+fn sink(v: i64) { if v == -999999 { io_print("") } }
+
+@inline(never)
+fn rd(p: *u8, off: i64) -> i64 { return p[dyn_i(off)] as i64 }
+
+// Current resident set size in KiB from /proc/self/status (0 when unavailable)
+@inline(never)
+fn vm_rss_kb() -> i64 {
+    when os != "linux" { return 0 }
+    var buf: [4096]u8
+    let fd = os_open("/proc/self/status", OS_O_RDONLY, 0)
+    if fd < 0 { return 0 }
+    var n: i64 = 0
+    while n < 4095 {
+        let r = os_read(fd, &buf[n], 4095 - n)
+        if r <= 0 { break }
+        n += r
+    }
+    os_close(fd)
+    var i: i64 = 0
+    while i + 6 < n {
+        if buf[i] == 86u8 && buf[i + 1] == 109u8 && buf[i + 2] == 82u8 && buf[i + 3] == 83u8 && buf[i + 4] == 83u8 && buf[i + 5] == 58u8 {
+            var j = i + 6
+            var v: i64 = 0
+            while j < n && (buf[j] == 32u8 || buf[j] == 9u8) { j += 1 }
+            while j < n && buf[j] >= 48u8 && buf[j] <= 57u8 { v = v * 10 + ((buf[j] - 48u8) as i64); j += 1 }
+            return v
+        }
+        i += 1
+    }
+    return 0
+}
+
+// =====================================================================================
+// Clean scenarios
+// =====================================================================================
+
+@inline(never)
+fn clean_one_size(sz: i64) -> i64 {
+    let p = heap_alloc(sz)
+    if p == null { return 1 }
+    p[dyn_i(0)] = 11u8
+    p[dyn_i(sz - 1)] = 22u8
+    var first_v: i64 = 11
+    if sz == 1 { first_v = 22 }
+    if rd(p, 0) != first_v || rd(p, sz - 1) != 22 { heap_free(p); return 2 }
+    var b: i64 = 4096
+    while b <= 3 * 4096 && b + 1 < sz {
+        p[dyn_i(b - 1)] = 33u8
+        p[dyn_i(b)] = 44u8
+        if rd(p, b - 1) != 33 || rd(p, b) != 44 { heap_free(p); return 3 }
+        b += 4096
+    }
+    if sz >= 24 {
+        // Partial word: a u32 store makes exactly its four bytes readable
+        ((p + dyn_i(8)) as *u32)[0] = 0x01020304u32
+        if ((p + dyn_i(8)) as *u32)[0] != 0x01020304u32 { heap_free(p); return 4 }
+        if ((p + dyn_i(10)) as *u16)[0] != 0x0102u16 { heap_free(p); return 5 }
+        if rd(p, 11) != 1 { heap_free(p); return 6 }
+    }
+    // Fill in two unaligned halves, then read everything back
+    var h = sz / 2
+    if sz > 8 { h += 3 }
+    mem_set_bytes(p, 7u8, h)
+    mem_set_bytes(p + h, 7u8, sz - h)
+    var s: i64 = 0
+    if sz <= 8 * MIB {
+        var i: i64 = 0
+        while i + 8 <= sz { s += (((p + i) as *u64)[0] & 255u64) as i64; i += 8 }
+        while i < sz { s += p[i] as i64; i += 1 }
+        if s != 7 * ((sz / 8) + (sz % 8)) { heap_free(p); return 7 }
+    } else {
+        var i: i64 = 0
+        while i < sz { s += p[i] as i64; i += 4093 }
+        s += p[sz - 1] as i64
+        if s != 7 * (((sz + 4092) / 4093) + 1) { heap_free(p); return 8 }
+    }
+    heap_free(p)
+    return 0
+}
+
+@inline(never)
+fn clean_sizes() -> i64 {
+    var sizes: [25]i64
+    sizes[0] = 1; sizes[1] = 7; sizes[2] = 8; sizes[3] = 9; sizes[4] = 16
+    sizes[5] = 63; sizes[6] = 64; sizes[7] = 65; sizes[8] = 4095; sizes[9] = 4096
+    sizes[10] = 4097; sizes[11] = 32752; sizes[12] = 32753; sizes[13] = 49152; sizes[14] = 49153
+    sizes[15] = 65536; sizes[16] = 262144; sizes[17] = 262145; sizes[18] = 262152
+    sizes[19] = 2 * MIB - 1; sizes[20] = 2 * MIB; sizes[21] = 2 * MIB + 1
+    sizes[22] = 8 * MIB + 1; sizes[23] = 16 * MIB; sizes[24] = 64 * MIB
+    for i in 0..25 {
+        let rc = clean_one_size(sizes[i])
+        if rc != 0 { return 100 * (i + 1) + rc }
+    }
+    return 0
+}
+
+// Writes every u64 word of an object in a scattered order (except word `skip`), the tail bytes,
+// then reads everything back.
+@inline(never)
+fn random_fill(sz: i64, skip: i64) -> i64 {
+    let p = heap_alloc(sz)
+    if p == null { return 1 }
+    let nw = sz / 8
+    let w = p as *u64
+    for i in 0..nw {
+        let k = (i * 7919) % nw
+        if k != skip { w[k] = (k as u64) * 3u64 }
+    }
+    var t = nw * 8
+    while t < sz { p[t] = 5u8; t += 1 }
+    var s: u64 = 0
+    for i in 0..nw { s = s + w[i] }
+    t = nw * 8
+    while t < sz { s = s + (p[t] as u64); t += 1 }
+    heap_free(p)
+    let want = ((nw as u64) * ((nw - 1) as u64) / 2u64) * 3u64 + ((sz - nw * 8) as u64) * 5u64
+    if s != want { return 2 }
+    return 0
+}
+
+// Byte-granular scattered fill (every byte once, in a permuted order), then a full read
+@inline(never)
+fn random_fill_bytes(sz: i64) -> i64 {
+    let p = heap_alloc(sz)
+    if p == null { return 1 }
+    for i in 0..sz {
+        let k = (i * 104729) % sz
+        p[k] = (k & 63) as u8
+    }
+    var s: i64 = 0
+    for i in 0..sz { s += p[i] as i64 }
+    var want: i64 = 0
+    for i in 0..sz { want += i & 63 }
+    heap_free(p)
+    if s != want { return 2 }
+    return 0
+}
+
+@inline(never)
+fn clean_random() -> i64 {
+    if random_fill(3 * MIB + 5, -1) != 0 { return 1 }
+    if random_fill(4096 + 24, -1) != 0 { return 2 }
+    if random_fill_bytes(300007) != 0 { return 3 }
+    if random_fill_bytes(70001) != 0 { return 4 }
+    return 0
+}
+
+// A 1 GiB object touched in one 4 KiB window and one byte per 64 MiB: the shadow must stay
+// proportional to the touched memory (a flat per-byte bitmap would need 128 MiB). The RSS bound
+// leaves room for transparent huge pages (each touch may fault in 2 MiB).
+@inline(never)
+fn clean_1g() -> i64 {
+    var bad: i64 = 0
+    let sz: i64 = 1024 * MIB
+    let rss0 = vm_rss_kb()
+    let p = heap_alloc(sz)
+    let mid = 512 * MIB + 100
+    mem_set_bytes(p + mid, 5u8, 4096)
+    p[dyn_i(0)] = 1u8
+    p[dyn_i(sz - 1)] = 2u8
+    var s: i64 = 0
+    for i in 0..4096 { s += p[mid + i] as i64 }
+    s += rd(p, 0) + rd(p, sz - 1)
+    var off: i64 = 0
+    while off < sz { p[off + 77] = 3u8; off += 64 * MIB }
+    off = 0
+    while off < sz { s += p[off + 77] as i64; off += 64 * MIB }
+    // Resident growth while the object is live: the touched pages plus the shadow
+    let rss1 = vm_rss_kb()
+    heap_free(p)
+    if s != 5 * 4096 + 3 + 3 * 16 { bad = 1 }
+    if rss0 > 0 && rss1 - rss0 > 96 * KIB {
+        io_print("1 GiB sparse object raised RSS by ")
+        io_print_i64(rss1 - rss0)
+        io_println(" KiB")
+        bad = 2
+    }
+    let z = heap_alloc_zeroed(sz)
+    if rd(z, 0) + rd(z, 123456789) + rd(z, sz - 1) != 0 { bad = 3 }
+    heap_free(z)
+    return bad
+}
+
+@inline(never)
+fn clean_realloc() -> i64 {
+    var bad: i64 = 0
+    // Large -> larger: may grow in place or move (mremap); the prefix and a sparse run must survive
+    var p = heap_alloc(300000)
+    mem_set_bytes(p, 1u8, 1000)
+    mem_set_bytes(p + 250000, 2u8, 8)
+    p = heap_realloc(p, 900000)
+    if rd(p, 999) != 1 || rd(p, 250007) != 2 || rd(p, 0) != 1 { bad = 1 }
+    mem_set_bytes(p + 300000, 3u8, 600000)
+    if rd(p, 899999) != 3 || rd(p, 300000) != 3 { bad = 2 }
+    // Shrink large -> large
+    p = heap_realloc(p, 260000)
+    if rd(p, 250000) != 2 || rd(p, 999) != 1 { bad = 3 }
+    heap_free(p)
+    // BiBOP -> large (always moves)
+    var q = heap_alloc(40000)
+    q[dyn_i(0)] = 9u8
+    q[dyn_i(39999)] = 8u8
+    mem_set_bytes(q + 100, 4u8, 100)
+    q = heap_realloc(q, 5 * MIB)
+    if rd(q, 0) != 9 || rd(q, 39999) != 8 || rd(q, 150) != 4 { bad = 4 }
+    // Large -> BiBOP (always moves)
+    q = heap_realloc(q, 1000)
+    if rd(q, 0) != 9 || rd(q, 199) != 4 { bad = 5 }
+    heap_free(q)
+    // 1 MiB -> 64 MiB with a sparse pattern
+    var r = heap_alloc(MIB)
+    r[dyn_i(0)] = 1u8
+    mem_set_bytes(r + 700000, 6u8, 10)
+    r[dyn_i(MIB - 1)] = 7u8
+    r = heap_realloc(r, 64 * MIB)
+    if rd(r, 0) != 1 || rd(r, 700009) != 6 || rd(r, MIB - 1) != 7 { bad = 6 }
+    r[dyn_i(64 * MIB - 1)] = 5u8
+    if rd(r, 64 * MIB - 1) != 5 { bad = 7 }
+    heap_free(r)
+    return bad
+}
+
+@inline(never)
+fn clean_copy_set() -> i64 {
+    var bad: i64 = 0
+    // mem_copy from a partly initialized source: allowed (the source needs some initialized byte),
+    // and the whole destination counts as initialized afterwards
+    let src = heap_alloc(600000)
+    let dst = heap_alloc(600000)
+    mem_set_bytes(src + 1000, 9u8, 1000)
+    mem_copy_bytes(dst, src as *const u8, 600000)
+    sink(rd(dst, 300000))
+    if rd(dst, 1500) != 9 { bad = 1 }
+    heap_free(src)
+    heap_free(dst)
+    // mem_move inside one object: the destination range becomes initialized
+    let m = heap_alloc(MIB)
+    mem_set_bytes(m, 1u8, 4096)
+    mem_move_bytes(m + 2048, m as *const u8, 600000)
+    sink(rd(m, 602047))
+    if rd(m, 2048) != 1 { bad = 2 }
+    heap_free(m)
+    // mem_set on an unaligned interior range
+    let s = heap_alloc(MIB)
+    mem_set_bytes(s + 12345, 1u8, 700000)
+    if rd(s, 12345) != 1 || rd(s, 712344) != 1 || rd(s, 400000) != 1 { bad = 3 }
+    heap_free(s)
+    return bad
+}
+
+@inline(never)
+fn clean_reuse() -> i64 {
+    var bad: i64 = 0
+    // Allocate / sparsely write / free many large objects so records and shadow nodes recycle
+    for k in 0..300 {
+        let sz = MIB + (k % 7) * 4096
+        let p = heap_alloc(sz)
+        let o = (k * 997) % sz
+        p[o] = 3u8
+        p[sz - 1] = 4u8
+        mem_set_bytes(p + 300000, 5u8, 100)
+        if (p[o] as i64) != 3 || rd(p, sz - 1) != 4 || rd(p, 300050) != 5 { bad = 1 }
+        heap_free(p)
+    }
+    // Zeroed large allocations are fully readable
+    let z = heap_alloc_zeroed(64 * MIB)
+    if rd(z, 0) + rd(z, 32 * MIB + 1) + rd(z, 64 * MIB - 1) != 0 { bad = 2 }
+    heap_free(z)
+    return bad
+}
+
+@inline(never)
+fn clean_os_read() -> i64 {
+    when os != "linux" { return 0 }
+    let buf = heap_alloc(MIB)
+    if buf == null { return 1 }
+    let fd = os_open("/proc/self/exe", OS_O_RDONLY, 0)
+    if fd < 0 { heap_free(buf); return 2 }
+    var got: i64 = 0
+    while got < 200000 {
+        let n = os_read(fd, buf + 300001 + got, 200000 - got)
+        if n <= 0 { break }
+        got += n
+    }
+    os_close(fd)
+    if got < 64 { heap_free(buf); return 3 }
+    var s: i64 = 0
+    for i in 0..got { s += buf[300001 + i] as i64 }
+    sink(s)
+    let ok = buf[300002] == 69u8 && buf[300003] == 76u8 && buf[300004] == 70u8
+    heap_free(buf)
+    if !ok { return 4 }
+    return 0
+}
+
+@inline(never)
+fn clean_atomics() -> i64 {
+    let p = heap_alloc(MIB)
+    if p == null { return 1 }
+    let a = (p + dyn_i(600000)) as *AtomicI64
+    ai64_store(a, 5)
+    let _ = ai64_fetch_add(a, 1)
+    var e: i64 = 6
+    let _ = ai64_cas(a, &e, 9)
+    if ai64_load(a) != 9 { heap_free(p); return 2 }
+    sink(rd(p, 600003))
+    heap_free(p)
+    return 0
+}
+
+struct MtCtx {
+    buf: *u8,
+    tid: i64,
+    skip: i64,
+}
+
+fn mt_writer(c: *MtCtx) {
+    // Interleaved bytes: thread t owns bytes 300001 + 8*j + t
+    for j in 0..8192 {
+        if j != c.skip { c.buf[300001 + 8 * j + c.tid] = (c.tid + 1) as u8 }
+    }
+    // Own 4 KiB chunk straddling page boundaries
+    mem_set_bytes(c.buf + MIB + 7 + c.tid * 4096, (c.tid + 1) as u8, 4096)
+}
+
+@inline(never)
+fn mt_adjacent(skip_tid: i64, skip_j: i64) -> i64 {
+    let p = heap_alloc(4 * MIB)
+    if p == null { return 1 }
+    var ctx: [8]MtCtx
+    var th: [8]Thread
+    for t in 0..8 {
+        ctx[t].buf = p
+        ctx[t].tid = t
+        ctx[t].skip = -1
+        if t == skip_tid { ctx[t].skip = skip_j }
+    }
+    for t in 0..8 { th[t] = thread_spawn[MtCtx](mt_writer, &ctx[t]) }
+    for t in 0..8 { let _ = thread_join(&th[t]) }
+    var s: i64 = 0
+    if skip_tid >= 0 { s += rd(p, 300001 + 8 * skip_j + skip_tid) }
+    for i in 0..65536 { s += p[300001 + i] as i64 }
+    for i in 0..32768 { s += p[MIB + 7 + i] as i64 }
+    heap_free(p)
+    if s != 8192 * 36 + 4096 * 36 { return 2 }
+    return 0
+}
+
+struct PubCtx {
+    buf: *u8,
+    prog: AtomicI64,
+    sum: i64,
+}
+
+fn pub_writer(c: *PubCtx) {
+    for k in 0..1024 {
+        mem_set_bytes(c.buf + 777 + k * 4096, ((k & 63) + 1) as u8, 4096)
+        ai64_store(&c.prog, k + 1)
+    }
+}
+
+fn pub_reader(c: *PubCtx) {
+    var seen: i64 = 0
+    var s: i64 = 0
+    while seen < 1024 {
+        let k = ai64_load(&c.prog)
+        if k > seen {
+            // Bytes published by the other thread (after its marks) must read clean
+            for i in 0..4096 { s += c.buf[777 + (k - 1) * 4096 + i] as i64 }
+            seen = k
+        } else {
+            sync_pause()
+        }
+    }
+    c.sum = s
+}
+
+@inline(never)
+fn clean_mt() -> i64 {
+    let rc = mt_adjacent(-1, -1)
+    if rc != 0 { return rc }
+    var c: PubCtx
+    c.buf = heap_alloc(4 * MIB + 4096)
+    if c.buf == null { return 3 }
+    ai64_store(&c.prog, 0)
+    c.sum = 0
+    var t1 = thread_spawn[PubCtx](pub_writer, &c)
+    var t2 = thread_spawn[PubCtx](pub_reader, &c)
+    let _ = thread_join(&t1)
+    let _ = thread_join(&t2)
+    sink(c.sum)
+    if c.sum <= 0 { heap_free(c.buf); return 4 }
+    heap_free(c.buf)
+    return 0
+}
+
+// Writes p[off .. off + n) one byte at a time through a data-dependent cursor (no range hoisting),
+// so every byte past the init prefix goes through the runtime's sequential-write path
+@inline(never)
+fn cursor_fill(p: *u8, off: i64, n: i64) {
+    var pos: i64 = 0
+    var st: u64 = 88172645463325252u64
+    while pos < n {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let run = 1 + ((st & 7u64) as i64)
+        var k: i64 = 0
+        while k < run && pos < n { p[off + pos] = 1u8; pos += 1; k += 1 }
+    }
+}
+
+@inline(never)
+fn clean_append() -> i64 {
+    var bad: i64 = 0
+    // Whole object, then a full read
+    let p = heap_alloc(3 * MIB + 7)
+    cursor_fill(p, 0, 3 * MIB + 7)
+    var s: i64 = 0
+    for i in 0..(3 * MIB + 7) { s += p[i] as i64 }
+    if s != 3 * MIB + 7 { bad = 1 }
+    heap_free(p)
+    // Through an interior base pointer, after a prefix written through the object base
+    let q = heap_alloc(MIB)
+    cursor_fill(q, 0, 4096)
+    let qi = q + dyn_i(4096)
+    cursor_fill(qi, 0, 200000)
+    s = 0
+    for i in 0..204096 { s += q[i] as i64 }
+    if s != 204096 { bad = 2 }
+    heap_free(q)
+    // Many objects in a row (records and MRU slots recycle)
+    for k in 0..50 {
+        let r = heap_alloc(300000 + k * 4096)
+        cursor_fill(r, 0, 70000)
+        if rd(r, 69999) != 1 { bad = 3 }
+        heap_free(r)
+    }
+    // A hole, sequential writes past it, then the hole filled: the prefix catches up and appending resumes
+    let h = heap_alloc(MIB)
+    cursor_fill(h, 0, 1000)
+    cursor_fill(h, 1001, 5000)
+    cursor_fill(h, 1000, 1)
+    cursor_fill(h, 6001, 10000)
+    s = 0
+    for i in 0..16001 { s += h[i] as i64 }
+    if s != 16001 { bad = 4 }
+    heap_free(h)
+    return bad
+}
+
+@inline(never)
+fn trap_append(which: i64) -> i64 {
+    if which == 0 {
+        // Bytes past the last sequential write stay uninitialized
+        let p = heap_alloc(MIB)
+        cursor_fill(p, 0, 300001)
+        sink(rd(p, 300000))
+        sink(rd(p, 300001))
+        heap_free(p)
+    } else if which == 1 {
+        // A new object at a recycled record / address starts uninitialized again
+        for k in 0..40 {
+            let p = heap_alloc(MIB)
+            cursor_fill(p, 0, 100000)
+            heap_free(p)
+        }
+        let q = heap_alloc(MIB)
+        sink(rd(q, 50000))
+        heap_free(q)
+    } else if which == 2 {
+        // Sequential writes that run past the end are still bounds-checked
+        let p = heap_alloc(300000)
+        cursor_fill(p, 0, dyn_i(300016))
+        heap_free(p)
+    } else if which == 3 {
+        // A one-byte hole between two sequential runs stays uninitialized
+        let p = heap_alloc(MIB)
+        cursor_fill(p, 0, 500000)
+        cursor_fill(p, 500001, 100000)
+        sink(rd(p, 500001))
+        sink(rd(p, 500000))
+        heap_free(p)
+    } else if which == 4 {
+        // Appending after a realloc that grew the object: bytes past the new writes stay uninitialized
+        let p = heap_alloc(400000)
+        cursor_fill(p, 0, 400000)
+        let q = heap_realloc(p, 2 * MIB)
+        cursor_fill(q, 400000, 1000)
+        sink(rd(q, 400999))
+        sink(rd(q, 401000))
+        heap_free(q)
+    } else {
+        // A freed object's cached prefix does not carry over to the next object at that address
+        let p = heap_alloc(MIB)
+        cursor_fill(p, 0, 1000)
+        heap_free(p)
+        let q = heap_alloc(MIB)
+        cursor_fill(q, 0, 500)
+        sink(rd(q, 499))
+        sink(rd(q, 600))
+        heap_free(q)
+    }
+    return 0
+}
+
+@inline(never)
+fn clean_hoist() -> i64 {
+    let p = heap_alloc(MIB)
+    if p == null { return 1 }
+    let n = dyn_i(MIB)
+    for i in 0..n { p[i] = (i & 127) as u8 }
+    var s: i64 = 0
+    for i in 0..n { s += p[i] as i64 }
+    if s != (MIB / 128) * (127 * 128 / 2) { heap_free(p); return 2 }
+    let z = dyn_i(0)
+    for i in 0..z { p[i] = 1u8 }
+    let ng = dyn_i(-5)
+    for i in 0..ng { p[i] = 1u8 }
+    heap_free(p)
+    // u32 stores at every other slot, then reads of exactly those slots
+    let q = heap_alloc(MIB)
+    if q == null { return 3 }
+    let w = q as *u32
+    let nw = dyn_i(MIB / 8)
+    for i in 0..nw { w[2 * i] = 1u32 }
+    var t: i64 = 0
+    for i in 0..nw { t += w[2 * i] as i64 }
+    heap_free(q)
+    if t != MIB / 8 { return 4 }
+    return 0
+}
+
+// =====================================================================================
+// Trap scenarios (each must stop with "uninitialized memory read detected")
+// =====================================================================================
+
+// Initializes every byte except `hole`, then reads the hole
+@inline(never)
+fn trap_hole(sz: i64, hole: i64) -> i64 {
+    let p = heap_alloc(sz)
+    if p == null { return 1 }
+    mem_set_bytes(p, 1u8, hole)
+    mem_set_bytes(p + hole + 1, 1u8, sz - hole - 1)
+    sink(rd(p, hole))
+    heap_free(p)
+    return 0
+}
+
+@inline(never)
+fn trap_sparse_1g(which: i64) -> i64 {
+    let sz: i64 = 1024 * MIB
+    let p = heap_alloc(sz)
+    if p == null { return 1 }
+    let mid = 512 * MIB + 100
+    mem_set_bytes(p + mid, 5u8, 4096)
+    var off: i64 = mid + 4096
+    if which == 1 { off = mid - 1 }
+    if which == 2 { off = 0 }
+    if which == 3 { off = sz - 1 }
+    sink(rd(p, off))
+    heap_free(p)
+    return 0
+}
+
+@inline(never)
+fn trap_partial_word(off: i64) -> i64 {
+    let p = heap_alloc(MIB)
+    if p == null { return 1 }
+    ((p + dyn_i(off)) as *u32)[0] = 7u32
+    ((p + dyn_i(off + 8)) as *u16)[0] = 7u16
+    sink(((p + dyn_i(off)) as *u64)[0] as i64)
+    heap_free(p)
+    return 0
+}
+
+@inline(never)
+fn trap_realloc(which: i64) -> i64 {
+    if which == 0 {
+        var p = heap_alloc(300000)
+        if p == null { return 1 }
+        mem_set_bytes(p, 1u8, 300000)
+        p = heap_realloc(p, 900000)
+        sink(rd(p, 300000))
+        heap_free(p)
+    } else if which == 1 {
+        var p = heap_alloc(MIB)
+        if p == null { return 1 }
+        mem_set_bytes(p, 1u8, 700000)
+        mem_set_bytes(p + 700001, 1u8, MIB - 700001)
+        p = heap_realloc(p, 64 * MIB)
+        sink(rd(p, 700000))
+        heap_free(p)
+    } else if which == 2 {
+        var p = heap_alloc(40000)
+        if p == null { return 1 }
+        mem_set_bytes(p, 1u8, 20000)
+        mem_set_bytes(p + 20001, 1u8, 19999)
+        p = heap_realloc(p, 5 * MIB)
+        sink(rd(p, 20000))
+        heap_free(p)
+    } else if which == 3 {
+        var p = heap_alloc(600000)
+        if p == null { return 1 }
+        mem_set_bytes(p, 1u8, 500)
+        mem_set_bytes(p + 501, 1u8, 600000 - 501)
+        p = heap_realloc(p, 1000)
+        sink(rd(p, 500))
+        heap_free(p)
+    } else {
+        var p = heap_alloc(2 * MIB)
+        if p == null { return 1 }
+        mem_set_bytes(p, 1u8, MIB)
+        mem_set_bytes(p + MIB + 1, 1u8, MIB - 1)
+        p = heap_realloc(p, MIB + 5000)
+        sink(rd(p, MIB))
+        heap_free(p)
+    }
+    return 0
+}
+
+@inline(never)
+fn trap_copy_set(which: i64) -> i64 {
+    if which == 0 {
+        // A source with no initialized byte at all
+        let src = heap_alloc(600000)
+        let dst = heap_alloc(600000)
+        if dyn_i(0) == 1 { mem_set_bytes(src, 1u8, 10) }
+        mem_copy_bytes(dst, src as *const u8, dyn_i(600000))
+        sink(rd(dst, 0))
+        heap_free(src)
+        heap_free(dst)
+    } else if which == 1 {
+        let m = heap_alloc(MIB)
+        if m == null { return 1 }
+        mem_set_bytes(m, 1u8, 4096)
+        mem_move_bytes(m + 2048, m as *const u8, 600000)
+        sink(rd(m, 602048))
+        heap_free(m)
+    } else {
+        let s = heap_alloc(MIB)
+        if s == null { return 1 }
+        mem_set_bytes(s + 12345, 1u8, 700000)
+        if which == 2 { sink(rd(s, 12344)) } else { sink(rd(s, 712345)) }
+        heap_free(s)
+    }
+    return 0
+}
+
+@inline(never)
+fn trap_reuse(sparse: bool) -> i64 {
+    for k in 0..40 {
+        let p = heap_alloc(MIB)
+        if p == null { return 1 }
+        if sparse { mem_set_bytes(p + 300000, 1u8, 100) } else { mem_set_bytes(p, 1u8, MIB) }
+        heap_free(p)
+    }
+    let q = heap_alloc(MIB)
+    if q == null { return 1 }
+    var off: i64 = 100
+    if sparse { off = 300050 }
+    sink(rd(q, off))
+    heap_free(q)
+    return 0
+}
+
+// A short read initializes only the bytes it returned
+@inline(never)
+fn trap_os_read_short() -> i64 {
+    when os != "linux" { return 0 }
+    let buf = heap_alloc(MIB)
+    if buf == null { return 1 }
+    let fd = os_open("/proc/self/stat", OS_O_RDONLY, 0)
+    if fd < 0 { heap_free(buf); return 2 }
+    let n = os_read(fd, buf + 300001, 200000)
+    os_close(fd)
+    if n <= 0 || n >= 200000 { heap_free(buf); return 3 }
+    sink(rd(buf, 300001 + n - 1))
+    sink(rd(buf, 300001 + n))
+    heap_free(buf)
+    return 0
+}
+
+@inline(never)
+fn trap_atomic(which: i64) -> i64 {
+    let p = heap_alloc(MIB)
+    if p == null { return 1 }
+    ai64_store((p + dyn_i(600000)) as *AtomicI64, 1)
+    let a = (p + dyn_i(600008)) as *AtomicI64
+    if which == 0 { sink(ai64_load(a)) } else { sink(ai64_fetch_add(a, 1)) }
+    heap_free(p)
+    return 0
+}
+
+@inline(never)
+fn trap_hoist(which: i64) -> i64 {
+    let q = heap_alloc(MIB)
+    if q == null { return 1 }
+    let n = dyn_i(MIB)
+    let k = dyn_i(70000)
+    var s: i64 = 0
+    if which == 0 {
+        let z = dyn_i(0)
+        for i in 0..z { q[i] = 1u8 }
+        s += rd(q, 0)
+    } else if which == 1 {
+        let ng = dyn_i(-5)
+        for i in 0..ng { q[i] = 1u8 }
+        s += rd(q, 0)
+    } else if which == 2 {
+        // Early exit: iterations after the break never ran, so their bytes stay uninitialized
+        for i in 0..n {
+            if i == k { break }
+            q[i] = 1u8
+        }
+        s += rd(q, k)
+    } else if which == 3 {
+        // Read-ahead inside a writing loop must see only the bytes written so far
+        for i in 0..n {
+            q[i] = 1u8
+            if i == k { s += q[i + 1] as i64 }
+        }
+    } else {
+        // Strided u32 stores leave the other half of every u64 uninitialized
+        let w = q as *u32
+        let nw = dyn_i(MIB / 8)
+        for i in 0..nw { w[2 * i] = 1u32 }
+        s += ((q + dyn_i(8 * 1000)) as *u64)[0] as i64
+    }
+    sink(s)
+    heap_free(q)
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 {
+        let c = argv[1]
+        if str_equal(c, "hole-64")         { return trap_hole(64, 37) }
+        if str_equal(c, "hole-4097")       { return trap_hole(4097, 4096) }
+        if str_equal(c, "hole-262144")     { return trap_hole(262144, 262143) }
+        if str_equal(c, "hole-262145")     { return trap_hole(262145, 4096) }
+        if str_equal(c, "hole-300000")     { return trap_hole(300000, 200000) }
+        if str_equal(c, "hole-2m-first")   { return trap_hole(2 * MIB + 1, 0) }
+        if str_equal(c, "hole-8m-2mb")     { return trap_hole(8 * MIB + 1, 2 * MIB) }
+        if str_equal(c, "hole-64m-last")   { return trap_hole(64 * MIB, 64 * MIB - 1) }
+        if str_equal(c, "sparse-1g-after") { return trap_sparse_1g(0) }
+        if str_equal(c, "sparse-1g-before"){ return trap_sparse_1g(1) }
+        if str_equal(c, "sparse-1g-first") { return trap_sparse_1g(2) }
+        if str_equal(c, "sparse-1g-last")  { return trap_sparse_1g(3) }
+        if str_equal(c, "partial-word")    { return trap_partial_word(300008) }
+        if str_equal(c, "partial-word-pg") { return trap_partial_word(4096 * 77 - 4) }
+        if str_equal(c, "random-hole")     { return random_fill(3 * MIB + 5, 200000) }
+        if str_equal(c, "realloc-tail")    { return trap_realloc(0) }
+        if str_equal(c, "realloc-64m-hole"){ return trap_realloc(1) }
+        if str_equal(c, "realloc-b2l-hole"){ return trap_realloc(2) }
+        if str_equal(c, "realloc-l2b-hole"){ return trap_realloc(3) }
+        if str_equal(c, "realloc-shrink-hole") { return trap_realloc(4) }
+        if str_equal(c, "memcpy-src-none") { return trap_copy_set(0) }
+        if str_equal(c, "memmove-edge")    { return trap_copy_set(1) }
+        if str_equal(c, "memset-before")   { return trap_copy_set(2) }
+        if str_equal(c, "memset-after")    { return trap_copy_set(3) }
+        if str_equal(c, "reuse-full")      { return trap_reuse(false) }
+        if str_equal(c, "reuse-sparse")    { return trap_reuse(true) }
+        if str_equal(c, "os-read-short")   { return trap_os_read_short() }
+        if str_equal(c, "atomic-load")     { return trap_atomic(0) }
+        if str_equal(c, "atomic-rmw")      { return trap_atomic(1) }
+        if str_equal(c, "mt-adjacent-hole"){ return mt_adjacent(5, 4000) }
+        if str_equal(c, "hoist-zero-trip") { return trap_hoist(0) }
+        if str_equal(c, "hoist-neg-trip")  { return trap_hoist(1) }
+        if str_equal(c, "hoist-break")     { return trap_hoist(2) }
+        if str_equal(c, "hoist-read-ahead"){ return trap_hoist(3) }
+        if str_equal(c, "hoist-stride")    { return trap_hoist(4) }
+        if str_equal(c, "append-read-ahead") { return trap_append(0) }
+        if str_equal(c, "append-reuse")    { return trap_append(1) }
+        if str_equal(c, "append-oob")      { return trap_append(2) }
+        if str_equal(c, "append-hole")     { return trap_append(3) }
+        if str_equal(c, "append-realloc")  { return trap_append(4) }
+        if str_equal(c, "append-stale")    { return trap_append(5) }
+        io_println("unknown scenario")
+        return 99
+    }
+    var rc = clean_sizes()
+    if rc == 0 { rc = clean_random(); if rc != 0 { rc += 10000 } }
+    if rc == 0 { rc = clean_1g(); if rc != 0 { rc += 20000 } }
+    if rc == 0 { rc = clean_realloc(); if rc != 0 { rc += 30000 } }
+    if rc == 0 { rc = clean_copy_set(); if rc != 0 { rc += 40000 } }
+    if rc == 0 { rc = clean_reuse(); if rc != 0 { rc += 50000 } }
+    if rc == 0 { rc = clean_os_read(); if rc != 0 { rc += 60000 } }
+    if rc == 0 { rc = clean_atomics(); if rc != 0 { rc += 70000 } }
+    if rc == 0 { rc = clean_mt(); if rc != 0 { rc += 80000 } }
+    if rc == 0 { rc = clean_hoist(); if rc != 0 { rc += 90000 } }
+    if rc == 0 { rc = clean_append(); if rc != 0 { rc += 100000 } }
+    if rc != 0 {
+        io_print("FAIL clean scenario code ")
+        io_print_i64(rc)
+        io_println("")
+        return 1
+    }
+    return 0
+}

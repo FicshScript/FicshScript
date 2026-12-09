@@ -81,6 +81,60 @@ for mode in fast strict provenance tsan full; do
 done
 
 # =========================================================================
+# Part A2: per-byte uninit tracking at every object size (1 B .. 64 MiB, 1 GiB sparse)
+# Clean scenarios must exit 0 in every mode; each trap scenario must report an
+# uninitialized read in the uninit modes, with and without the static auditor's proofs.
+# =========================================================================
+UL_SRC="$ROOT/tests/test_mem_uninit_large.fsc"
+UL_TRAPS="hole-64 hole-4097 hole-262144 hole-262145 hole-300000 hole-2m-first hole-8m-2mb hole-64m-last
+  sparse-1g-after sparse-1g-before sparse-1g-first sparse-1g-last partial-word partial-word-pg random-hole
+  realloc-tail realloc-64m-hole realloc-b2l-hole realloc-l2b-hole realloc-shrink-hole memcpy-src-none
+  memmove-edge memset-before memset-after reuse-full reuse-sparse os-read-short atomic-load atomic-rmw
+  mt-adjacent-hole hoist-zero-trip hoist-neg-trip hoist-break hoist-read-ahead hoist-stride
+  append-read-ahead append-reuse append-hole append-realloc append-stale"
+for mode in off fast verified strict provenance tsan full; do
+    for opt in -O0 -O2; do
+        for aud in on off; do
+            case "$mode" in strict|provenance|full) ;; *) [ "$aud" = off ] && continue ;; esac
+            BIN="$WORK/ul_${mode}${opt}_${aud}"
+            AFLAG=""
+            [ "$aud" = off ] && AFLAG="--no-mem-audit"
+            out=$("$FICSHC" -I "$ROOT" "$opt" "--memory=$mode" $AFLAG "$UL_SRC" -o "$BIN" 2>&1)
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+                record_fail "UNINIT-COMPILE $mode $opt audit=$aud" "rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+                continue
+            fi
+            out=$(timeout 60 "$BIN" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                record_pass
+            else
+                record_fail "UNINIT-CLEAN $mode $opt audit=$aud" "expected rc=0, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+            fi
+            case "$mode" in strict|provenance|full) ;; *) continue ;; esac
+            for sub in $UL_TRAPS; do
+                out=$(timeout 30 "$BIN" "$sub" 2>&1)
+                rc=$?
+                if [ "$rc" -eq 134 ] && echo "$out" | grep -q "uninitialized memory read detected"; then
+                    record_pass
+                else
+                    record_fail "UNINIT-TRAP $mode $opt audit=$aud $sub" "expected rc=134 + uninitialized read, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+                fi
+            done
+            # The overflowing write goes through a derived pointer: provenance modes name it a pointer escape
+            out=$(timeout 30 "$BIN" append-oob 2>&1)
+            rc=$?
+            if [ "$rc" -eq 134 ] && echo "$out" | grep -qE "buffer overflow|out-of-bounds pointer escape"; then
+                record_pass
+            else
+                record_fail "UNINIT-TRAP $mode $opt audit=$aud append-oob" "expected rc=134 + out-of-bounds write, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+            fi
+        done
+    done
+done
+
+# =========================================================================
 # Part B: Static Auditor internal-cap boundaries (N-1, N, N+1) via Python gen
 # =========================================================================
 python3 - "$WORK" << 'PY'
