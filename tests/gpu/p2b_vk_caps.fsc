@@ -1,0 +1,268 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.os
+import std.mem
+import std.gpu
+
+// Full Vulkan 1.1..1.4 & AMD gfx1101 kernel exercising subgroup_size=32, @subgroup_rotate,
+// @dot4x8_i32/@dot4x8_u32, @f32_to_f16/@f16_to_f32/@f32_to_bf16/@bf16_to_f32, @expect,
+// and 16x16x16 @coop_mma_16x16x16_f16_f32.
+@kernel(workgroup = [64, 1, 1], subgroup_size = 32)
+fn k_sg_rotate_dot(
+    out_rot: []global u32,
+    out_sg:  []global u32,
+    out_dot: []global i32,
+    out_f:   []global f32,
+    in_u:    []const global u32,
+    in_f:    []const global f32
+) {
+    let gid  = @global_id_x()
+    let lane = @subgroup_lane()
+    let sgsz = @subgroup_size()
+    if gid == 0u32 { out_sg[0] = sgsz }
+
+    let v = @expect(lane * 10u32 + 1u32 + (gid / 32u32), 1u32)
+    out_rot[gid] = @subgroup_rotate(v, 5u32)
+
+    let d1 = @dot4x8_u32(in_u[gid], 0x01010101u32, 0u32)
+    let d2 = @dot4x8_i32(in_u[gid], 0x01010101u32, d1 as i32)
+    out_dot[gid] = d2
+
+    let h  = @f32_to_f16(in_f[gid])
+    let bf = @f32_to_bf16(in_f[gid])
+    out_f[gid * 2u32 + 0u32] = @f16_to_f32(h)
+    out_f[gid * 2u32 + 1u32] = @bf16_to_f32(bf)
+}
+
+@kernel(workgroup = [64, 1, 1])
+fn k_coop_16x16(
+    a: *const global u16,
+    b: *const global u16,
+    c: *const global f32,
+    d: *global f32,
+    stride: u32
+) {
+    @coop_mma_16x16x16_f16_f32(a, b, c, d, stride)
+}
+
+fn write_str(fd: i64, s: *const u8) {
+    var l: i64 = 0
+    while s[l] != 0u8 { l += 1 }
+    os_write(fd, s, l)
+}
+
+fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { return -v }
+    return v
+}
+
+fn host_f32_to_f16_simple(x: f32) -> u16 {
+    if x == 0.0f32 { return 0u16 }
+    var v = x
+    var sign: u32 = 0u32
+    if v < 0.0f32 { sign = 0x8000u32; v = -v }
+    let bits = *((&v) as *const u32)
+    let exp = ((bits >> 23u32) & 0xFFu32) as i32 - 127
+    let mant = bits & 0x7FFFFFu32
+    if exp < -14 { return sign as u16 }
+    let he = (exp + 15) as u32
+    let hm = mant >> 13u32
+    return (sign | (he << 10u32) | hm) as u16
+}
+
+fn host_sbyte(v: u32, sh: u32) -> i32 {
+    let b = ((v >> sh) & 0xFFu32) as i32
+    if b >= 128 { return b - 256 }
+    return b
+}
+
+fn main() -> i32 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) {
+        write_str(OS_STDERR, "FAIL: gpu_init failed\n")
+        return 1i32
+    }
+    var caps: GpuDeviceCaps
+    if gpu_device_caps(&dev, &caps) != GPU_OK {
+        gpu_shutdown(&dev)
+        return 2i32
+    }
+    if (caps.cap_lo & GPU_CAP_LO_SUBGROUP_SHUFFLE) == 0u64 {
+        write_str(OS_STDERR, "FAIL: missing subgroup shuffle capability\n")
+        gpu_shutdown(&dev)
+        return 3i32
+    }
+
+    var q = gpu_queue(&dev)
+    let n: i64 = 64
+    let p_in_u  = heap_alloc_zeroed(n * 4)
+    let p_in_f  = heap_alloc_zeroed(n * 4)
+    let p_rot   = heap_alloc_zeroed(n * 4)
+    let p_sg    = heap_alloc_zeroed(16)
+    let p_dot   = heap_alloc_zeroed(n * 4)
+    let p_out_f = heap_alloc_zeroed(n * 2 * 4)
+
+    let in_u  = (p_in_u as *u32)[0..n]
+    let in_f  = (p_in_f as *f32)[0..n]
+    let rot   = (p_rot as *u32)[0..n]
+    let sg_m  = (p_sg as *u32)[0..4]
+    let dot   = (p_dot as *i32)[0..n]
+    let out_f = (p_out_f as *f32)[0..(n * 2)]
+
+    var i: i64 = 0
+    while i < n {
+        in_u[i] = 0x01020304u32 + (i as u32) * 0x00010203u32
+        in_f[i] = ((i - 30) as f32) * 0.5f32
+        rot[i] = 0u32
+        dot[i] = 0i32
+        i += 1
+    }
+    sg_m[0] = 0u32
+
+    var d_in_u  = gpu_alloc[u32](&dev, n)
+    var d_in_f  = gpu_alloc[f32](&dev, n)
+    var d_rot   = gpu_alloc[u32](&dev, n)
+    var d_sg    = gpu_alloc[u32](&dev, 4)
+    var d_dot   = gpu_alloc[i32](&dev, n)
+    var d_out_f = gpu_alloc[f32](&dev, n * 2)
+
+    var err: i64 = 0
+    var tk: u64 = 0u64
+    if gpu_upload_async[u32](&dev, &d_in_u, p_in_u, n * 4, &tk) != GPU_OK { err = 1 }
+    if err == 0 && gpu_upload_async[f32](&dev, &d_in_f, p_in_f, n * 4, &tk) != GPU_OK { err = 2 }
+
+    let cfg = GpuLaunchCfg {
+        grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    if err == 0 && @gpu_launch(&q, cfg, k_sg_rotate_dot,
+            gpu_slice[u32](&d_rot), gpu_slice[u32](&d_sg), gpu_slice[i32](&d_dot), gpu_slice[f32](&d_out_f),
+            gpu_const_slice[u32](&d_in_u), gpu_const_slice[f32](&d_in_f)) != GPU_OK {
+        err = 3
+    }
+    if err == 0 && gpu_download[u32](&q, sg_m, &d_sg) != GPU_OK { err = 4 }
+    var td1: u64 = 0u64
+    var td2: u64 = 0u64
+    var td3: u64 = 0u64
+    if err == 0 && gpu_download_async[u32](&dev, p_rot, &d_rot, n * 4, &td1) != GPU_OK { err = 5 }
+    if err == 0 && gpu_download_async[i32](&dev, p_dot, &d_dot, n * 4, &td2) != GPU_OK { err = 6 }
+    if err == 0 && gpu_download_async[f32](&dev, p_out_f, &d_out_f, n * 2 * 4, &td3) != GPU_OK { err = 7 }
+    if err == 0 && gpu_wait(&dev, td3) != GPU_OK { err = 8 }
+
+    if err == 0 {
+        let sgsz = sg_m[0] as i64
+        if sgsz <= 0 || sgsz > 64 { err = 9 }
+        // When subgroup_size=32 control is active on RADV/AMD, sgsz == 32; on 1.1/1.2 or Lavapipe accept native 8..64
+        if (caps.cap_lo & GPU_CAP_LO_SUBGROUP_SIZE_CTRL) != 0u64 && caps.min_sg_size <= 32i32 && caps.max_sg_size >= 32i32 && sgsz != 32 {
+            write_str(OS_STDERR, "FAIL: subgroup_size=32 control not honored\n")
+            err = 10
+        }
+        i = 0
+        while err == 0 && i < n {
+            let sg_base = (i / sgsz) * sgsz
+            let lane    = i % sgsz
+            let src_i   = sg_base + ((lane + 5) % sgsz)
+            let exp_rot = ((src_i % sgsz) * 10 + 1 + (src_i / 32)) as u32
+            if rot[i] != exp_rot {
+                write_str(OS_STDERR, "FAIL: @subgroup_rotate mismatch\n")
+                err = 11
+                break
+            }
+            let w = in_u[i]
+            let u_acc = ((w & 0xFFu32) + ((w >> 8u32) & 0xFFu32) + ((w >> 16u32) & 0xFFu32) + ((w >> 24u32) & 0xFFu32)) as i32
+            let s_acc = u_acc + host_sbyte(w, 0u32) + host_sbyte(w, 8u32) + host_sbyte(w, 16u32) + host_sbyte(w, 24u32)
+            if dot[i] != s_acc {
+                write_str(OS_STDERR, "FAIL: @dot4x8 mismatch\n")
+                err = 12
+                break
+            }
+            if abs_f32(out_f[i * 2 + 0] - in_f[i]) > 0.01f32 || abs_f32(out_f[i * 2 + 1] - in_f[i]) > 0.25f32 {
+                write_str(OS_STDERR, "FAIL: f16/bf16 round-trip mismatch\n")
+                err = 13
+                break
+            }
+            i += 1
+        }
+    }
+
+    // Cooperative matrix 16x16x16 check
+    let p_a = heap_alloc_zeroed(256 * 2); let p_b = heap_alloc_zeroed(256 * 2)
+    let p_c = heap_alloc_zeroed(256 * 4); let p_d = heap_alloc_zeroed(256 * 4)
+    let p_af = heap_alloc_zeroed(256 * 4); let p_bf = heap_alloc_zeroed(256 * 4)
+    let ha = (p_a as *u16)[0..256]; let hb = (p_b as *u16)[0..256]
+    let hc = (p_c as *f32)[0..256]; let hd = (p_d as *f32)[0..256]
+    let af = (p_af as *f32)[0..256]; let bf = (p_bf as *f32)[0..256]
+
+    var r: i64 = 0
+    while r < 16 {
+        var c: i64 = 0
+        while c < 16 {
+            let idx = r * 16 + c
+            let av = (((r * 2 + c) % 5) as f32) * 0.5f32 - 0.5f32
+            let bv = (((c + r * 3) % 4) as f32) * 0.5f32
+            af[idx] = av; bf[idx] = bv
+            ha[idx] = host_f32_to_f16_simple(av)
+            hb[idx] = host_f32_to_f16_simple(bv)
+            hc[idx] = ((r * 3 + c) as f32) * 0.125f32
+            hd[idx] = 0.0f32
+            c += 1
+        }
+        r += 1
+    }
+
+    var da = gpu_alloc[u16](&dev, 256); var db = gpu_alloc[u16](&dev, 256)
+    var dc = gpu_alloc[f32](&dev, 256); var dd = gpu_alloc[f32](&dev, 256)
+    if err == 0 && gpu_upload[u16](&q, &da, ha) != GPU_OK { err = 14 }
+    if err == 0 && gpu_upload[u16](&q, &db, hb) != GPU_OK { err = 15 }
+    if err == 0 && gpu_upload[f32](&q, &dc, hc) != GPU_OK { err = 16 }
+    if err == 0 && @gpu_launch(&q, cfg, k_coop_16x16,
+            gpu_const_ptr[u16](&da), gpu_const_ptr[u16](&db),
+            gpu_const_ptr[f32](&dc), gpu_ptr[f32](&dd), 16u32) != GPU_OK {
+        err = 17
+    }
+    if err == 0 && gpu_download[f32](&q, hd, &dd) != GPU_OK { err = 18 }
+    if err == 0 {
+        r = 0
+        while r < 16 {
+            var c: i64 = 0
+            while c < 16 {
+                var acc = hc[r * 16 + c]
+                var kk: i64 = 0
+                while kk < 16 {
+                    acc = acc + af[r * 16 + kk] * bf[kk * 16 + c]
+                    kk += 1
+                }
+                if abs_f32(hd[r * 16 + c] - acc) > 0.02f32 {
+                    write_str(OS_STDERR, "FAIL: k_coop_16x16 mismatch\n")
+                    err = 19
+                    break
+                }
+                c += 1
+            }
+            if err != 0 { break }
+            r += 1
+        }
+    }
+
+    gpu_sync(&q)
+    gpu_free[u16](&dev, &da); gpu_free[u16](&dev, &db); gpu_free[f32](&dev, &dc); gpu_free[f32](&dev, &dd)
+    gpu_free[u32](&dev, &d_in_u); gpu_free[f32](&dev, &d_in_f)
+    gpu_free[u32](&dev, &d_rot); gpu_free[u32](&dev, &d_sg); gpu_free[i32](&dev, &d_dot); gpu_free[f32](&dev, &d_out_f)
+    heap_free(p_a); heap_free(p_b); heap_free(p_c); heap_free(p_d); heap_free(p_af); heap_free(p_bf)
+    heap_free(p_in_u); heap_free(p_in_f); heap_free(p_rot); heap_free(p_sg); heap_free(p_dot); heap_free(p_out_f)
+
+    if err == 0 {
+        write_str(OS_STDOUT, "PASS p2b_vk_caps backend=")
+        write_str(OS_STDOUT, gpu_backend_name(&dev))
+        write_str(OS_STDOUT, "\n")
+    }
+    gpu_shutdown(&dev)
+    if err != 0 { return 1i32 }
+    return 0i32
+}

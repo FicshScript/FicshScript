@@ -304,16 +304,12 @@ h2="$(sha256sum "$TMP/cat8b/vec_add.spv" | awk '{print $1}')"
 validate_spv "$TMP/cat8a/vec_add.spv" vulkan1.4
 echo "  ok: Cat 8 deterministic SHA-256 ($h1) & multi-target emit"
 
-# 9. Negative CLI target gating in Phase 1A.2
-if "$FICSHC" --gpu=vulkan:1.0 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_vk10.err"; then
-    echo "FAIL: vulkan:1.0 succeeded unexpectedly in Phase 1A.2"; exit 1
-fi
-grep -q "Phase 2" "$TMP/neg_vk10.err"
-
-if "$FICSHC" --gpu=vulkan:1.1 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_vk11.err"; then
-    echo "FAIL: vulkan:1.1 succeeded unexpectedly in Phase 1A.2"; exit 1
-fi
-grep -q "Phase 2" "$TMP/neg_vk11.err"
+# 9. Positive Vulkan 1.0/1.1 SSBO mode + negative unimplemented target gating
+mkdir -p "$TMP/cat9_vk10" "$TMP/cat9_vk11"
+"$FICSHC" --gpu=vulkan:1.0 --gpu-emit-only --gpu-emit-dir="$TMP/cat9_vk10" "$TMP/vec_add.fsc"
+validate_spv "$TMP/cat9_vk10/vec_add.spv" vulkan1.0
+"$FICSHC" --gpu=vulkan:1.1 --gpu-emit-only --gpu-emit-dir="$TMP/cat9_vk11" "$TMP/vec_add.fsc"
+validate_spv "$TMP/cat9_vk11/vec_add.spv" vulkan1.1
 
 if "$FICSHC" --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_nv.err"; then
     echo "FAIL: nvidia-only --gpu-emit-only succeeded without NVIDIA backend"; exit 1
