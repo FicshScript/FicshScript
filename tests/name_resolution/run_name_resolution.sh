@@ -13,6 +13,10 @@
 #      gen_matrix.py also checks every case against an independent model of the rule.
 #   2. Hijack, names-order, module-alias and unimported-name cases (cases/*/expect) at -O0/-O2 and --memory=fast/off.
 #   3. Import-permutation test: the order of the import lines changes neither behavior nor lowered IR.
+#   4. Spelling test: multi-file cases (including a file that imports the entry file, a module reached by two stems
+#      and a module found through -I) built from the case directory, the repository root, an unrelated directory
+#      and with ./, .. and absolute spellings of the entry file; behavior, lowered IR and the `add 'import X'`
+#      stem in the diagnostics are the same in every spelling.
 # usage: tests/name_resolution/run_name_resolution.sh [ficshc]   (default ./build/ficshc; UPDATE=1 rewrites expected/)
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,3 +40,5 @@ echo "  ok: name-resolution matrices (call/value/qual/type/tier) match the rule 
 python3 "$HERE/check_cases.py" "$FICSHC" "$ROOT" "$HERE/cases"
 python3 "$HERE/perm_check.py" "$FICSHC" "$ROOT" "$HERE/perm" 12
 echo "  ok: hijack/names-order/alias/unimported cases and import-permutation test"
+python3 "$HERE/check_spellings.py" "$FICSHC" "$ROOT" "$HERE/cases"
+echo "  ok: multi-file cases behave the same from every working directory and entry-file spelling"
