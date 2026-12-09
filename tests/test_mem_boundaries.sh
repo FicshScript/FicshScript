@@ -91,7 +91,8 @@ def write(name, txt):
     with open(os.path.join(d, name), "w") as f:
         f.write(txt)
 
-# 1. AidSet 256-bit cap: 254, 255, 256, 260 live allocations (clean & planted leak at last)
+# 1. AidSet 256-bit cap: 254, 255, 256, 260 live allocations (clean & planted leak at last). Up to 255 ids the
+#    leak is found statically; past that the function's flow audit is skipped visibly (check_static_skipped).
 for n in (254, 255, 256, 260):
     for leak in (False, True):
         lines = ["import std.mem", "fn main() -> i64 {"]
@@ -223,9 +224,34 @@ check_static_bug_xfail() {
     fi
 }
 
+# check_static_skipped <name> <file> <ids>: a function past the 255-id AidSet capacity skips its flow audit, so the
+# skip must be visible (a mem_audit_budget note naming the id count) and --mem-strict-static must reject it.
+check_static_skipped() {
+    local name="$1" f="$2" ids="$3"
+    local out rc
+    out=$("$FICSHC" -I "$ROOT" -O2 --mem-warnings-as-errors "$f" -o "$WORK/st_bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] && echo "$out" | grep -q "note .*\[mem_audit_budget\]: function has too many allocation sites.*: $ids allocation ids"; then
+        record_pass
+    else
+        record_fail "AUDIT-SKIP $name" "expected rc=0 with a $ids-id mem_audit_budget note, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+    fi
+    out=$("$FICSHC" -I "$ROOT" -O2 --mem-strict-static "$f" -o "$WORK/st_bin" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ] && echo "$out" | grep -q "error .*\[mem_audit_budget\]"; then
+        record_pass
+    else
+        record_fail "AUDIT-SKIP $name" "expected --mem-strict-static to reject the skipped function, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
+    fi
+}
+
 for n in 254 255 256 260; do
     check_static_clean "aid_${n}_clean" "$WORK/aid_${n}_clean.fsc"
-    check_static_bug   "aid_${n}_leak"  "$WORK/aid_${n}_leak.fsc" "mem_leak"
+    if [ "$n" -le 255 ]; then
+        check_static_bug     "aid_${n}_leak" "$WORK/aid_${n}_leak.fsc" "mem_leak"
+    else
+        check_static_skipped "aid_${n}_leak" "$WORK/aid_${n}_leak.fsc" "$n"
+    fi
 done
 for n in 63 64 65; do
     check_static_clean "hf_${n}_clean" "$WORK/hf_${n}_clean.fsc"
