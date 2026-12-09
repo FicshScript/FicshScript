@@ -156,7 +156,7 @@ Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`,
 Sanitizers can be layered orthogonally onto any `--memory=*` preset via `--sanitize=quarantine,uninit,provenance,cfi,tsan` (or `all` / `none`):
 
 - `quarantine`: delays freed-slot reuse (64-slot small-slab FIFO + 16-entry `PROT_NONE` large/arena quarantine) and poisons freed memory with `0xDD`.
-- `uninit`: tracks per-byte initialization on non-zeroed heap allocations and traps uninitialized reads.
+- `uninit`: tracks per-byte initialization on non-zeroed heap allocations and traps uninitialized reads. `mem_copy_bytes` and `mem_move_bytes` carry that state byte for byte (in memmove order for overlapping ranges): a destination byte copied from an initialized source byte becomes initialized, so reading a byte that was copied from an uninitialized one still traps. A destination byte that was already initialized stays initialized.
 - `provenance`: enforces base-object provenance across pointer arithmetic and pointer-integer round-trips.
 - `cfi`: validates indirect `fn(...)` call targets against closed-world function signatures (executables only; `extern fn(...)` is exempt).
 - `tsan`: enables FastTrack vector-clock data-race detection across OS threads.
