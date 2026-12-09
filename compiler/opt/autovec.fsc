@@ -7,7 +7,8 @@
 
 // --- Lightweight Automatic Vectorization (Architecture-Independent IR) ---
 // Recognizes simple unit-stride counted innermost loops on f32 / f64 / i32 with
-// contiguous LoadIdx/StoreIdx, independent iterations, conservative dependency check,
+// contiguous LoadIdx/StoreIdx (loads also at a constant element offset |k| <= 16,
+// as in stencils and FIR filters), independent iterations, conservative dependency check,
 // runtime pointer-aliasing overlap guards, SSE2 (baseline/v2) or AVX2 (v3/native)
 // vector width, strict IEEE-754 semantics (FMA only on --fast-math), and scalar remainder
 
@@ -94,6 +95,8 @@ fn opt_autovec_once(fi: i64) -> i64 {
         var dst_base: i64 = -1
         var store_cnt: i64 = 0
         var rd_bases: [8]i64
+        var rd_lo: [8]i64    // smallest and largest constant byte offset read off each base (`src[i - 1]`, `src[i + 1]`)
+        var rd_hi: [8]i64
         var rd_cnt: i64 = 0
         var body_insts: i64 = 0
 
@@ -145,16 +148,30 @@ fn opt_autovec_once(fi: i64) -> i64 {
                 if ld_tid != TID_F32 && ld_tid != TID_F64 && ld_tid != TID_I32 && ld_tid != TID_U8 { ok = false; break }
                 if elem_tid < 0 { elem_tid = ld_tid; elem_sz = type_sizeof(ld_tid) }
                 else if elem_tid != ld_tid { ok = false; break }
-                if inst.a < 0 || inst.b != iv_v || inst.aux != elem_sz || inst.imm != 0 {
+                if inst.a < 0 || inst.b != iv_v || inst.aux != elem_sz {
                     ok = false; break
                 }
-                // Record distinct read base pointers
+                // A constant offset of whole elements, |k| <= 16 (`src[i + k]` once addr_fold moved k into imm)
+                if inst.imm % elem_sz != 0 || inst.imm < -16 * elem_sz || inst.imm > 16 * elem_sz {
+                    ok = false; break
+                }
+                // Record distinct read base pointers and the offset range read off each
                 var seen: bool = false
                 var r: i64 = 0
-                while r < rd_cnt { if rd_bases[r] == inst.a { seen = true; break }; r += 1 }
+                while r < rd_cnt {
+                    if rd_bases[r] == inst.a {
+                        seen = true
+                        if inst.imm < rd_lo[r] { rd_lo[r] = inst.imm }
+                        if inst.imm > rd_hi[r] { rd_hi[r] = inst.imm }
+                        break
+                    }
+                    r += 1
+                }
                 if !seen {
                     if rd_cnt >= 8 { ok = false; break }
                     rd_bases[rd_cnt] = inst.a
+                    rd_lo[rd_cnt] = inst.imm
+                    rd_hi[rd_cnt] = inst.imm
                     rd_cnt += 1
                 }
                 k += 1; continue
@@ -183,11 +200,14 @@ fn opt_autovec_once(fi: i64) -> i64 {
         if !ok || store_cnt == 0 || in_iv_defs != 1 || iv_upd_pos < 0 || elem_tid < 0 {
             h += 1; continue
         }
-        // Verify dst_base and all rd_bases are loop-invariant
+        // Verify dst_base and all rd_bases are loop-invariant. A load off the store's own base must read the
+        // element the iteration stores (offset 0): `dst[i] = dst[i - 1] + x` carries a value from the previous
+        // iteration, which a vector of lanes loaded at once would not see.
         if g_lp_def[dst_base] != 0 { h += 1; continue }
         var ri: i64 = 0
         while ri < rd_cnt {
             if g_lp_def[rd_bases[ri]] != 0 { ok = false; break }
+            if rd_bases[ri] == dst_base && (rd_lo[ri] != 0 || rd_hi[ri] != 0) { ok = false; break }
             ri += 1
         }
         if !ok { h += 1; continue }
@@ -369,6 +389,8 @@ fn opt_autovec_once(fi: i64) -> i64 {
             }
             ir_emit(IROp.Add, dst_end, dst_base, end_off, 0, TID_U64)
 
+            // Each base is read over [sb + iv * esz + rd_lo, sb + end * esz + rd_hi): the bytes the scalar loop reads
+            // from here on, widened by the constant offsets, so an overlap with the stored range at any offset fails.
             ri = 0
             while ri < rd_cnt {
                 let sb = rd_bases[ri]
@@ -379,12 +401,26 @@ fn opt_autovec_once(fi: i64) -> i64 {
                         src_cur = vc; vc += 1
                         ir_emit(IROp.Add, src_cur, sb, iv_off, 0, TID_U64)
                     }
+                    if rd_lo[ri] != 0 {
+                        let c_lo = vc; vc += 1
+                        let s_lo = vc; vc += 1
+                        ir_emit(IROp.ConstI, c_lo, -1, -1, rd_lo[ri], TID_I64)
+                        ir_emit(IROp.Add, s_lo, src_cur, c_lo, 0, TID_U64)
+                        src_cur = s_lo
+                    }
                     let c1 = vc; vc += 1
                     ir_emit(IROp.ULe, c1, dst_end, src_cur, 0, TID_BOOL)
                     ir_emit(IROp.BrNZ, -1, c1, -1, l_disj, TID_BOOL)
-                    let src_end = vc; vc += 1
+                    var src_end = vc; vc += 1
                     let c2      = vc; vc += 1
                     ir_emit(IROp.Add, src_end, sb, end_off, 0, TID_U64)
+                    if rd_hi[ri] != 0 {
+                        let c_hi = vc; vc += 1
+                        let s_hi = vc; vc += 1
+                        ir_emit(IROp.ConstI, c_hi, -1, -1, rd_hi[ri], TID_I64)
+                        ir_emit(IROp.Add, s_hi, src_end, c_hi, 0, TID_U64)
+                        src_end = s_hi
+                    }
                     ir_emit(IROp.ULe, c2, src_end, dst_cur, 0, TID_BOOL)
                     ir_emit(IROp.BrZ, -1, c2, -1, l_rem_chk, TID_BOOL)
                     ir_emit(IROp.Label, l_disj, -1, -1, 0, TID_VOID)
@@ -483,10 +519,13 @@ fn opt_autovec_once(fi: i64) -> i64 {
             if op == IROp.LoadIdx {
                 let nd = vc; vc += 1
                 if vmap_cnt < 32 { vmap_old[vmap_cnt] = inst.dst; vmap_new[vmap_cnt] = nd; vmap_cnt += 1 }
+                // Lanes iv + k .. iv + k + lanes - 1: the constant offset stays in the displacement
+                let ld_imm = inst.imm
+                let ld_line = inst.line
                 let ni = ir_emit(IROp.LoadIdx, nd, inst.a, iv_v, elem_sz, vec_tid)
                 g_ir[ni].aux = elem_sz
-                g_ir[ni].imm = 0
-                g_ir[ni].line = inst.line
+                g_ir[ni].imm = ld_imm
+                g_ir[ni].line = ld_line
                 k += 1; continue
             }
             if op == IROp.StoreIdx {
