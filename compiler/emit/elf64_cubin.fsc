@@ -1,0 +1,333 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native NVIDIA CUBIN ELF64 Emitter (SM 6.0 .. SM 12.1)
+
+import core.config
+import core.mem_io
+import core.diag
+import emit.elf64_common
+import nv_sass.nv_targets
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const NV_EM_CUDA         = 190
+const NV_SHT_CUDA_INFO   = 0x70000000
+const NV_STO_CUDA_ENTRY  = 0x10
+
+struct NvElfKernelDesc {
+    name_ptr: *const u8,
+    name_len: i64,
+    code_ptr: *u8,
+    code_len: i64,
+    param_base: i64,
+    kernarg_size: i64,
+    smem_bytes: i64,
+    local_bytes: i64,
+    reg_cnt: i64,
+    bar_cnt: i64,
+    crs_depth: i64,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    param_cnt: i64,
+    param_off: *i64,
+    param_sz: *i64,
+    exit_offs: *i64,
+    exit_cnt: i64,
+    ctaid_offs: *i64,
+    ctaid_cnt: i64,
+}
+
+fn nv_info_hval(b: *Buf, attr: i64, val: i64) {
+    buf_u8(b, 3); buf_u8(b, attr & 0xFF); buf_u16(b, val & 0xFFFF)
+}
+
+fn nv_info_sval_hdr(b: *Buf, attr: i64, byte_len: i64) {
+    buf_u8(b, 4); buf_u8(b, attr & 0xFF); buf_u16(b, byte_len & 0xFFFF)
+}
+
+fn nv_write_sym(b: *Buf, st_name: i64, info: i64, other: i64, shndx: i64, val: i64, sz: i64) {
+    buf_u32(b, st_name)
+    buf_u8(b, info & 0xFF)
+    buf_u8(b, other & 0xFF)
+    buf_u16(b, shndx & 0xFFFF)
+    buf_u64(b, val)
+    buf_u64(b, sz)
+}
+
+fn nv_add_prefixed(st: *Buf, pfx: *const u8, kname: *const u8, klen: i64) -> i64 {
+    let off = st.len
+    buf_bytes(st, pfx, cstr_len(pfx))
+    buf_bytes(st, kname, klen)
+    buf_u8(st, 0)
+    return off
+}
+
+fn nv_cubin_build_per_kern_info(kerns: *NvElfKernelDesc, k_cnt: i64, k_ibufs: *Buf) {
+    var ki: i64 = 0
+    while ki < k_cnt {
+        let kp = &kerns[ki]
+        let b = &k_ibufs[ki]
+        buf_init(b, 128 + kp.param_cnt * 16 + kp.exit_cnt * 4 + kp.ctaid_cnt * 4)
+        let c0_sym = 1 + 2 * ki
+        nv_info_sval_hdr(b, 0x0A /*EIATTR_PARAM_CBANK*/, 8)
+        buf_u32(b, c0_sym); buf_u16(b, kp.param_base); buf_u16(b, kp.kernarg_size)
+        nv_info_hval(b, 0x19 /*EIATTR_CBANK_PARAM_SIZE*/, kp.kernarg_size)
+        var pi = kp.param_cnt - 1
+        while pi >= 0 {
+            nv_info_sval_hdr(b, 0x17 /*EIATTR_KPARAM_INFO*/, 12)
+            buf_u32(b, 0)
+            buf_u16(b, pi)
+            buf_u16(b, kp.param_off[pi])
+            let fs = ((kp.param_sz[pi] & 0x3FFF) << 18) | (0x1F << 12)
+            buf_u32(b, fs)
+            pi -= 1
+        }
+        nv_info_hval(b, 0x1B /*EIATTR_MAXREG_COUNT*/, 255)
+        nv_info_sval_hdr(b, 0x1E /*EIATTR_CRS_STACK_SIZE*/, 4)
+        buf_u32(b, kp.crs_depth)
+        if kp.wg_x > 0 {
+            nv_info_sval_hdr(b, 0x10 /*EIATTR_REQNTID*/, 12)
+            buf_u32(b, kp.wg_x)
+            var wy = 1; if kp.wg_y > 0 { wy = kp.wg_y }
+            var wz = 1; if kp.wg_z > 0 { wz = kp.wg_z }
+            buf_u32(b, wy); buf_u32(b, wz)
+        }
+        if kp.exit_cnt > 0 {
+            nv_info_sval_hdr(b, 0x1C /*EIATTR_EXIT_INSTR_OFFSETS*/, kp.exit_cnt * 4)
+            var ei: i64 = 0
+            while ei < kp.exit_cnt { buf_u32(b, kp.exit_offs[ei]); ei += 1 }
+        }
+        if kp.ctaid_cnt > 0 {
+            nv_info_sval_hdr(b, 0x1D /*EIATTR_S2RCTAID_INSTR_OFFSETS*/, kp.ctaid_cnt * 4)
+            var ci: i64 = 0
+            while ci < kp.ctaid_cnt { buf_u32(b, kp.ctaid_offs[ci]); ci += 1 }
+        }
+        ki += 1
+    }
+}
+
+fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i64, out: *Buf) {
+    let sm = NV_ARCH_TABLE[arch_idx].sm_num
+    let has_fam = (qual == NV_QUAL_FAMILY_F)
+
+    var shstr: Buf; var strtab: Buf; var symtab: Buf; var mod_info: Buf; var fam_note: Buf
+    buf_init(&shstr, 256 + k_cnt * 128)
+    buf_init(&strtab, 128 + k_cnt * 64)
+    buf_init(&symtab, 64 + k_cnt * 96)
+    buf_init(&mod_info, 128 + k_cnt * 32)
+    buf_init(&fam_note, 64)
+
+    buf_u8(&shstr, 0); buf_u8(&strtab, 0)
+    let shn_shstr = shstr.len; buf_cstr(&shstr, ".shstrtab")
+    let shn_str   = shstr.len; buf_cstr(&shstr, ".strtab")
+    let shn_sym   = shstr.len; buf_cstr(&shstr, ".symtab")
+    let shn_minfo = shstr.len; buf_cstr(&shstr, ".nv.info")
+    var shn_fnote: i64 = 0
+    if has_fam {
+        shn_fnote = shstr.len; buf_cstr(&shstr, ".note.nv.family")
+        // ELF Note: namesz=8 ("NVIDIA\0\0"), descsz=4, type=1, desc=sm
+        buf_u32(&fam_note, 7); buf_u32(&fam_note, 4); buf_u32(&fam_note, 1)
+        buf_cstr(&fam_note, "NVIDIA"); buf_u8(&fam_note, 0)
+        buf_u32(&fam_note, sm)
+    }
+
+    // Per-kernel section metadata arrays (single slab of 16 * k_stride i64 slots)
+    let k_stride  = k_cnt + 1
+    let k_slab    = mmap_alloc_buf(16 * k_stride, sizeof(i64)) as *i64
+    let k_n_info  = k_slab
+    let k_n_c0    = k_slab + 1 * k_stride
+    let k_n_text  = k_slab + 2 * k_stride
+    let k_n_shm   = k_slab + 3 * k_stride
+    let k_n_loc   = k_slab + 4 * k_stride
+    let k_sh_text = k_slab + 5 * k_stride
+    let k_sh_c0   = k_slab + 6 * k_stride
+    let k_sh_info = k_slab + 7 * k_stride
+    let k_sh_shm  = k_slab + 8 * k_stride
+    let k_sh_loc  = k_slab + 9 * k_stride
+    let k_fn_stro = k_slab + 10 * k_stride
+    let k_c0_stro = k_slab + 11 * k_stride
+    let k_off_info = k_slab + 12 * k_stride
+    let k_off_c0   = k_slab + 13 * k_stride
+    let k_off_text = k_slab + 14 * k_stride
+    let k_c0_sz    = k_slab + 15 * k_stride
+
+    var next_sh: i64 = 5
+    if has_fam { next_sh = 6 }
+    var ki: i64 = 0
+    while ki < k_cnt {
+        let kp = &kerns[ki]
+        k_sh_info[ki] = next_sh; next_sh += 1
+        k_sh_c0[ki]   = next_sh; next_sh += 1
+        k_sh_text[ki] = next_sh; next_sh += 1
+        k_sh_shm[ki]  = -1; k_sh_loc[ki] = -1
+        if kp.smem_bytes > 0  { k_sh_shm[ki] = next_sh; next_sh += 1 }
+        if kp.local_bytes > 0 { k_sh_loc[ki] = next_sh; next_sh += 1 }
+
+        k_n_info[ki]  = nv_add_prefixed(&shstr, ".nv.info.", kp.name_ptr, kp.name_len)
+        k_n_c0[ki]    = nv_add_prefixed(&shstr, ".nv.constant0.", kp.name_ptr, kp.name_len)
+        k_n_text[ki]  = nv_add_prefixed(&shstr, ".text.", kp.name_ptr, kp.name_len)
+        if kp.smem_bytes > 0  { k_n_shm[ki] = nv_add_prefixed(&shstr, ".nv.shared.", kp.name_ptr, kp.name_len) }
+        if kp.local_bytes > 0 { k_n_loc[ki] = nv_add_prefixed(&shstr, ".nv.local.", kp.name_ptr, kp.name_len) }
+
+        k_fn_stro[ki] = strtab.len
+        buf_bytes(&strtab, kp.name_ptr, kp.name_len); buf_u8(&strtab, 0)
+        k_c0_stro[ki] = nv_add_prefixed(&strtab, ".nv.constant0.", kp.name_ptr, kp.name_len)
+        ki += 1
+    }
+    let shnum = next_sh
+
+    // Populate .symtab: NULL(0), local section syms (c0 + text per kernel), then global kernel FUNC syms
+    let first_global = 1 + 2 * k_cnt
+    nv_write_sym(&symtab, 0, 0, 0, 0, 0, 0)
+    ki = 0
+    while ki < k_cnt {
+        let c0_sz = align_up(kerns[ki].param_base + kerns[ki].kernarg_size, 16)
+        nv_write_sym(&symtab, k_c0_stro[ki], 0x03 /*LOCAL|SECTION*/, 0, k_sh_c0[ki], 0, c0_sz)
+        nv_write_sym(&symtab, 0, 0x03 /*LOCAL|SECTION*/, 0, k_sh_text[ki], 0, kerns[ki].code_len)
+        ki += 1
+    }
+    ki = 0
+    while ki < k_cnt {
+        nv_write_sym(&symtab, k_fn_stro[ki], 0x12 /*GLOBAL|FUNC*/, NV_STO_CUDA_ENTRY, k_sh_text[ki], 0, kerns[ki].code_len)
+        ki += 1
+    }
+
+    // Module .nv.info
+    nv_info_sval_hdr(&mod_info, 0x37 /*EIATTR_CUDA_API_VERSION*/, 4)
+    if sm >= 100 { buf_u32(&mod_info, 130) } else { buf_u32(&mod_info, 120) }
+    ki = 0
+    while ki < k_cnt {
+        let sym_i = first_global + ki
+        nv_info_sval_hdr(&mod_info, 0x2F /*EIATTR_REGCOUNT*/, 8)
+        buf_u32(&mod_info, sym_i); buf_u32(&mod_info, kerns[ki].reg_cnt)
+        nv_info_sval_hdr(&mod_info, 0x12 /*EIATTR_MIN_STACK_SIZE*/, 8)
+        buf_u32(&mod_info, sym_i); buf_u32(&mod_info, 0)
+        nv_info_sval_hdr(&mod_info, 0x11 /*EIATTR_FRAME_SIZE*/, 8)
+        buf_u32(&mod_info, sym_i); buf_u32(&mod_info, align_up(kerns[ki].local_bytes, 16))
+        ki += 1
+    }
+
+    // Per-kernel .nv.info.<k> buffers
+    let k_ibufs = mmap_alloc_buf(k_cnt + 1, sizeof(Buf)) as *Buf
+    nv_cubin_build_per_kern_info(kerns, k_cnt, k_ibufs)
+
+    // Compute file layout: 2 Phdrs (PT_PHDR, PT_LOAD covering alloc sections)
+    let phnum: i64 = 2
+    var cur_off: i64 = 64 + phnum * 56
+    let off_shstr = cur_off; cur_off += shstr.len
+    cur_off = align_up(cur_off, 4)
+    let off_str   = cur_off; cur_off += strtab.len
+    cur_off = align_up(cur_off, 8)
+    let off_sym   = cur_off; cur_off += symtab.len
+    cur_off = align_up(cur_off, 4)
+    let off_minfo = cur_off; cur_off += mod_info.len
+    var off_fnote: i64 = 0
+    if has_fam { cur_off = align_up(cur_off, 4); off_fnote = cur_off; cur_off += fam_note.len }
+
+    var alloc_start: i64 = -1
+    var alloc_end: i64 = 0
+    ki = 0
+    while ki < k_cnt {
+        cur_off = align_up(cur_off, 4)
+        k_off_info[ki] = cur_off; cur_off += k_ibufs[ki].len
+        cur_off = align_up(cur_off, 16)
+        if alloc_start < 0 { alloc_start = cur_off }
+        k_off_c0[ki] = cur_off
+        k_c0_sz[ki]  = align_up(kerns[ki].param_base + kerns[ki].kernarg_size, 16)
+        cur_off += k_c0_sz[ki]
+        cur_off = align_up(cur_off, 128)
+        k_off_text[ki] = cur_off; cur_off += kerns[ki].code_len
+        alloc_end = cur_off
+        ki += 1
+    }
+    if alloc_start < 0 { alloc_start = cur_off; alloc_end = cur_off }
+    cur_off = align_up(cur_off, 8)
+    let off_shdr = cur_off
+    let total_sz = off_shdr + shnum * 64
+
+    buf_init(out, total_sz + 64)
+    var osabi: i64 = 51; var abiver: i64 = 7; var e_flags: i64 = 0
+    if sm >= 100 {
+        osabi = 41; abiver = 8
+        e_flags = ((sm & 0xFF) << 8) | ((sm & 0xFF) << 16)
+        if qual == NV_QUAL_ACCEL_A { e_flags = e_flags | 0x8 }
+    } else {
+        e_flags = (sm & 0xFF) | ((sm & 0xFF) << 16) | 0x500
+        if qual == NV_QUAL_ACCEL_A { e_flags = e_flags | 0x800 }
+    }
+    elf_write_ehdr_ex(out, 2 /*ET_EXEC*/, NV_EM_CUDA, osabi, abiver, e_flags, 0, phnum)
+    elf_write_phdr(out, 6 | (4 << 32), 64, 64, phnum * 56, phnum * 56); elf_phdr_align(out, 8)
+    elf_write_phdr(out, 1 | (5 << 32), alloc_start, 0, alloc_end - alloc_start, alloc_end - alloc_start); elf_phdr_align(out, 128)
+
+    buf_zeros(out, off_shstr - out.len); buf_bytes(out, shstr.data, shstr.len)
+    buf_zeros(out, off_str - out.len);   buf_bytes(out, strtab.data, strtab.len)
+    buf_zeros(out, off_sym - out.len);   buf_bytes(out, symtab.data, symtab.len)
+    buf_zeros(out, off_minfo - out.len); buf_bytes(out, mod_info.data, mod_info.len)
+    if has_fam { buf_zeros(out, off_fnote - out.len); buf_bytes(out, fam_note.data, fam_note.len) }
+    ki = 0
+    while ki < k_cnt {
+        buf_zeros(out, k_off_info[ki] - out.len); buf_bytes(out, k_ibufs[ki].data, k_ibufs[ki].len)
+        buf_zeros(out, k_off_c0[ki] - out.len);   buf_zeros(out, k_c0_sz[ki])
+        buf_zeros(out, k_off_text[ki] - out.len); buf_bytes(out, kerns[ki].code_ptr, kerns[ki].code_len)
+        ki += 1
+    }
+
+    // Section headers
+    buf_zeros(out, off_shdr - out.len)
+    elf_write_shdr_a(out, 0, 0, 0, 0, 0); elf_write_shdr_b(out, 0, 0, 0, 0, 0)
+    elf_write_shdr_a(out, shn_shstr, 3, 0, 0, off_shstr); elf_write_shdr_b(out, shstr.len, 0, 0, 1, 0)
+    elf_write_shdr_a(out, shn_str,   3, 0, 0, off_str);   elf_write_shdr_b(out, strtab.len, 0, 0, 1, 0)
+    elf_write_shdr_a(out, shn_sym,   2, 0, 0, off_sym);   elf_write_shdr_b(out, symtab.len, 2, first_global, 8, 24)
+    elf_write_shdr_a(out, shn_minfo, NV_SHT_CUDA_INFO, 0, 0, off_minfo); elf_write_shdr_b(out, mod_info.len, 3, 0, 4, 0)
+    if has_fam {
+        elf_write_shdr_a(out, shn_fnote, 7, 0, 0, off_fnote); elf_write_shdr_b(out, fam_note.len, 0, 0, 4, 0)
+    }
+    ki = 0
+    while ki < k_cnt {
+        let kp = &kerns[ki]
+        elf_write_shdr_a(out, k_n_info[ki], NV_SHT_CUDA_INFO, 0, 0, k_off_info[ki])
+        elf_write_shdr_b(out, k_ibufs[ki].len, 3, k_sh_text[ki], 4, 0)
+        elf_write_shdr_a(out, k_n_c0[ki], 1, 2, 0, k_off_c0[ki])
+        elf_write_shdr_b(out, k_c0_sz[ki], 0, k_sh_text[ki], 4, 0)
+        elf_write_shdr_a(out, k_n_text[ki], 1, 6, 0, k_off_text[ki])
+        let sh_inf = ((kp.reg_cnt & 0xFF) << 24) | ((kp.bar_cnt & 0xF) << 20)
+        elf_write_shdr_b(out, kp.code_len, 3, sh_inf, 128, 0)
+        if kp.smem_bytes > 0 {
+            elf_write_shdr_a(out, k_n_shm[ki], 8, 3, 0, k_off_text[ki] + kp.code_len)
+            elf_write_shdr_b(out, kp.smem_bytes, 0, k_sh_text[ki], 16, 0)
+        }
+        if kp.local_bytes > 0 {
+            elf_write_shdr_a(out, k_n_loc[ki], 8, 3, 0, k_off_text[ki] + kp.code_len)
+            elf_write_shdr_b(out, kp.local_bytes, 0, k_sh_text[ki], 16, 0)
+        }
+        ki += 1
+    }
+
+    buf_patch64(out, 40, off_shdr)
+    buf_patch16(out, 58, 64)
+    buf_patch16(out, 60, shnum)
+    buf_patch16(out, 62, 1) // .shstrtab is section 1
+
+    buf_free_raw(&shstr); buf_free_raw(&strtab); buf_free_raw(&symtab); buf_free_raw(&mod_info); buf_free_raw(&fam_note)
+    ki = 0; while ki < k_cnt { buf_free_raw(&k_ibufs[ki]); ki += 1 }
+    sys_munmap(k_ibufs as *u8, align_up((k_cnt + 1) * sizeof(Buf), 4096))
+    sys_munmap(k_slab as *u8,  align_up(16 * k_stride * sizeof(i64), 4096))
+}
+
+fn buf_free_raw(b: *Buf) {
+    if b.data != null { sys_munmap(b.data, b.cap); b.data = null }
+}

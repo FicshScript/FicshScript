@@ -1,0 +1,776 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - NVIDIA SASS Register Allocation, Spills & 6-Scoreboard Scheduler
+
+import core.config
+import core.mem_io
+import core.diag
+import nv_sass.nv_targets
+import nv_sass.nv_mir
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+// Reserve R248..R252 as conflict-free spill/phi scratch (R248:249 even pair, R250:251 even pair, R252 single).
+// On Volta+ hardware reserves R253..R254 for PC and R255 is RZ, leaving R0..R247 (248 GPRs) allocatable.
+const NV_ALLOC_GPRS  = 248
+const NV_SCR_S0_BASE = 248
+const NV_SCR_S1_BASE = 250
+const NV_SCR_S2      = 252
+const NV_ALLOC_PREDS = 6
+const NV_SCR_PRED    = 6
+const NV_ALLOC_BARS  = 16
+
+fn nv_is_term_op(op: i64) -> bool {
+    return op == NvOp.Bra || op == NvOp.Exit || op == NvOp.Trap
+}
+
+fn nv_emit_edge_copy_before_term(f: *NvMirFn, bb: i64, dk: i64, d: i64, dsub: i64, sk: i64, s: i64, ssub: i64) {
+    var anchor = f.bbs[bb].first_inst
+    while anchor >= 0 && !nv_is_term_op(f.insts[anchor].op) {
+        anchor = f.insts[anchor].next
+    }
+    let cp = nvmir_alloc_inst(f)
+    let p = &f.insts[cp]
+    p.op = NvOp.Mov
+    p.dst_kind = dk; p.dst = d; p.dst_sub = dsub
+    p.s0_kind  = sk; p.s0  = s; p.s0_sub  = ssub
+    nvmir_insert_before(f, bb, anchor, cp)
+}
+
+fn nv_get_or_split_phi_edge(f: *NvMirFn, pred_bb: i64, phi_bb: i64, split_map: *i64, bb_lim: i64) -> i64 {
+    if f.bbs[pred_bb].succ_cnt <= 1 { return pred_bb }
+    let key = pred_bb * bb_lim + phi_bb
+    if split_map[key] >= 0 { return split_map[key] }
+    let edge_bb = nvmir_new_bb(f)
+    split_map[key] = edge_bb
+    // Redirect Bra targeting phi_bb inside pred_bb -> edge_bb
+    var cur = f.bbs[pred_bb].first_inst
+    while cur >= 0 {
+        let ip = &f.insts[cur]
+        if ip.op == NvOp.Bra && ip.s0_kind == NVOP_BB && ip.s0 == phi_bb {
+            ip.s0 = edge_bb
+        }
+        cur = ip.next
+    }
+    if f.bbs[pred_bb].succ0 == phi_bb { f.bbs[pred_bb].succ0 = edge_bb }
+    if f.bbs[pred_bb].succ1 == phi_bb { f.bbs[pred_bb].succ1 = edge_bb }
+    nvmir_add_succ(f, edge_bb, phi_bb)
+    let _br = nvmir_emit(f, edge_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, phi_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    return edge_bb
+}
+
+fn nv_lower_phis(f: *NvMirFn) {
+    let orig_bb_cnt = f.bb_cnt
+    if orig_bb_cnt <= 0 { return }
+    let split_sz = orig_bb_cnt * orig_bb_cnt + 16
+    let split_map = mmap_alloc_buf(split_sz, sizeof(i64)) as *i64
+    var zi: i64 = 0
+    while zi < split_sz { split_map[zi] = -1; zi += 1 }
+
+    // Per-BB parallel copy scratch buffers (max 256 phis per block handled dynamically)
+    var cp_cap: i64 = 64
+    var cp_dst = mmap_grow_buf(null as *u8, 0, sizeof(i64), cp_cap, &cp_cap) as *i64
+    var cp_dsub = mmap_grow_buf(null as *u8, 0, sizeof(i64), cp_cap, &cp_cap) as *i64
+    var cp_src = mmap_grow_buf(null as *u8, 0, sizeof(i64), cp_cap, &cp_cap) as *i64
+    var cp_ssub = mmap_grow_buf(null as *u8, 0, sizeof(i64), cp_cap, &cp_cap) as *i64
+    var cp_sk = mmap_grow_buf(null as *u8, 0, sizeof(i64), cp_cap, &cp_cap) as *i64
+    var cp_done = mmap_grow_buf(null as *u8, 0, sizeof(u8), cp_cap, &cp_cap)
+
+    var bi: i64 = 0
+    while bi < orig_bb_cnt {
+        // Count PHIs in block bi
+        var has_phi = false
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            if f.insts[cur].op == NvOp.Phi { has_phi = true; break }
+            cur = f.insts[cur].next
+        }
+        if !has_phi { bi += 1; continue }
+
+        // Collect unique predecessor MIR BBs referencing PHIs in block bi
+        var p_i: i64 = 0
+        while p_i < orig_bb_cnt {
+            var cnt: i64 = 0
+            cur = f.bbs[bi].first_inst
+            while cur >= 0 {
+                if f.insts[cur].op == NvOp.Phi {
+                    var pa = f.insts[cur].imm
+                    while pa >= 0 {
+                        if f.phi_args[pa].pred_bb == p_i {
+                            if cnt >= cp_cap {
+                                let ocap = cp_cap
+                                var ncap = ocap
+                                cp_dst  = mmap_grow_buf(cp_dst as *u8, ocap, sizeof(i64), cnt + 1, &ncap) as *i64
+                                var nc2 = ocap
+                                cp_dsub = mmap_grow_buf(cp_dsub as *u8, ocap, sizeof(i64), cnt + 1, &nc2) as *i64
+                                nc2 = ocap
+                                cp_src  = mmap_grow_buf(cp_src as *u8, ocap, sizeof(i64), cnt + 1, &nc2) as *i64
+                                nc2 = ocap
+                                cp_ssub = mmap_grow_buf(cp_ssub as *u8, ocap, sizeof(i64), cnt + 1, &nc2) as *i64
+                                nc2 = ocap
+                                cp_sk   = mmap_grow_buf(cp_sk as *u8, ocap, sizeof(i64), cnt + 1, &nc2) as *i64
+                                nc2 = ocap
+                                cp_done = mmap_grow_buf(cp_done, ocap, sizeof(u8), cnt + 1, &nc2)
+                                cp_cap = ncap
+                            }
+                            cp_dst[cnt]  = f.insts[cur].dst
+                            cp_dsub[cnt] = f.insts[cur].dst_sub
+                            cp_src[cnt]  = f.phi_args[pa].val
+                            cp_ssub[cnt] = f.phi_args[pa].sub
+                            cp_sk[cnt]   = f.phi_args[pa].kind
+                            cp_done[cnt] = 0u8
+                            cnt += 1
+                            break
+                        }
+                        pa = f.phi_args[pa].next
+                    }
+                }
+                cur = f.insts[cur].next
+            }
+            if cnt > 0 {
+                let target_edge = nv_get_or_split_phi_edge(f, p_i, bi, split_map, orig_bb_cnt)
+                // Emit non-conflicting copies first, break cycles with a temp vreg
+                var rem = cnt
+                while rem > 0 {
+                    var prog = false
+                    var i: i64 = 0
+                    while i < cnt {
+                        if cp_done[i] == 0u8 {
+                            var used_as_src = false
+                            var j: i64 = 0
+                            while j < cnt {
+                                if j != i && cp_done[j] == 0u8 && cp_sk[j] == NVOP_VREG &&
+                                   cp_src[j] == cp_dst[i] && cp_ssub[j] == cp_dsub[i] {
+                                    used_as_src = true; break
+                                }
+                                j += 1
+                            }
+                            if !used_as_src {
+                                if !(cp_sk[i] == NVOP_VREG && cp_src[i] == cp_dst[i] && cp_ssub[i] == cp_dsub[i]) {
+                                    nv_emit_edge_copy_before_term(f, target_edge, NVOP_VREG, cp_dst[i], cp_dsub[i], cp_sk[i], cp_src[i], cp_ssub[i])
+                                }
+                                cp_done[i] = 1u8
+                                rem -= 1
+                                prog = true
+                            }
+                        }
+                        i += 1
+                    }
+                    if !prog {
+                        // Break cycle on first remaining copy
+                        var cidx: i64 = 0
+                        while cidx < cnt && cp_done[cidx] != 0u8 { cidx += 1 }
+                        let tmp = nvmir_new_vreg(f, NVRC_GPR)
+                        nv_emit_edge_copy_before_term(f, target_edge, NVOP_VREG, tmp, 0, cp_sk[cidx], cp_src[cidx], cp_ssub[cidx])
+                        var j: i64 = 0
+                        while j < cnt {
+                            if cp_done[j] == 0u8 && cp_sk[j] == NVOP_VREG && cp_src[j] == cp_src[cidx] && cp_ssub[j] == cp_ssub[cidx] {
+                                cp_sk[j] = NVOP_VREG; cp_src[j] = tmp; cp_ssub[j] = 0
+                            }
+                            j += 1
+                        }
+                    }
+                }
+            }
+            p_i += 1
+        }
+
+        // Convert Phi instructions in block bi to Nop
+        cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            if f.insts[cur].op == NvOp.Phi { f.insts[cur].op = NvOp.Nop; f.insts[cur].dst_kind = NVOP_NONE }
+            cur = f.insts[cur].next
+        }
+        bi += 1
+    }
+
+    sys_munmap(split_map as *u8, align_up(split_sz * sizeof(i64), 4096))
+    sys_munmap(cp_dst as *u8,  align_up(cp_cap * sizeof(i64), 4096))
+    sys_munmap(cp_dsub as *u8, align_up(cp_cap * sizeof(i64), 4096))
+    sys_munmap(cp_src as *u8,  align_up(cp_cap * sizeof(i64), 4096))
+    sys_munmap(cp_ssub as *u8, align_up(cp_cap * sizeof(i64), 4096))
+    sys_munmap(cp_sk as *u8,   align_up(cp_cap * sizeof(i64), 4096))
+    sys_munmap(cp_done,        align_up(cp_cap * sizeof(u8), 4096))
+}
+
+fn nv_vreg_touch(f: *NvMirFn, kind: i64, val: i64, pos: i64, is_def: bool) {
+    if kind != NVOP_VREG || val < 0 || val >= f.vreg_cnt { return }
+    let vr = &f.vregs[val]
+    if vr.def_pos < 0 || pos < vr.def_pos { vr.def_pos = pos }
+    if pos > vr.last_use { vr.last_use = pos }
+    let _d = is_def
+}
+
+fn nv_op_needs_64_s0(op: i64) -> bool {
+    return op == NvOp.Ldg || op == NvOp.Stg || op == NvOp.AtomG ||
+           op == NvOp.DAdd || op == NvOp.DMul || op == NvOp.DFma || op == NvOp.DSetP
+}
+
+fn nv_op_needs_64_s1(op: i64) -> bool {
+    return op == NvOp.DAdd || op == NvOp.DMul || op == NvOp.DFma || op == NvOp.DSetP
+}
+
+fn nv_op_needs_64_dst(op: i64, subop: i64) -> bool {
+    if op == NvOp.IMad64 || op == NvOp.DAdd || op == NvOp.DMul || op == NvOp.DFma { return true }
+    if op == NvOp.Ldg && (subop & 7) >= NVMEM_B64 { return true }
+    if op == NvOp.AtomG && ((subop >> 4) & 7) == 2 { return true }
+    return false
+}
+
+fn nv_emit_spill_ldl(f: *NvMirFn, bb: i64, anchor: i64, phys: i64, spill_off: i64, is_pair: bool, is_pred: bool) {
+    if is_pred {
+        let ld = nvmir_alloc_inst(f)
+        f.insts[ld].op = NvOp.Ldl; f.insts[ld].dst_kind = NVOP_PHYS; f.insts[ld].dst = NV_SCR_S2
+        f.insts[ld].s0_kind = NVOP_ZERO; f.insts[ld].imm = spill_off; f.insts[ld].subop = NVMEM_B32
+        nvmir_insert_before(f, bb, anchor, ld)
+        let cp = nvmir_alloc_inst(f)
+        f.insts[cp].op = NvOp.ISetP; f.insts[cp].dst_kind = NVOP_PHYS; f.insts[cp].dst = phys
+        f.insts[cp].s0_kind = NVOP_PHYS; f.insts[cp].s0 = NV_SCR_S2
+        f.insts[cp].s1_kind = NVOP_ZERO; f.insts[cp].subop = NVCMP_NE
+        nvmir_insert_before(f, bb, anchor, cp)
+        return
+    }
+    let ld = nvmir_alloc_inst(f)
+    f.insts[ld].op = NvOp.Ldl; f.insts[ld].dst_kind = NVOP_PHYS; f.insts[ld].dst = phys
+    f.insts[ld].s0_kind = NVOP_ZERO; f.insts[ld].imm = spill_off
+    var sub_mt = NVMEM_B32
+    if is_pair { sub_mt = NVMEM_B64 }
+    f.insts[ld].subop = sub_mt
+    nvmir_insert_before(f, bb, anchor, ld)
+}
+
+fn nv_emit_spill_stl(f: *NvMirFn, bb: i64, anchor: i64, phys: i64, spill_off: i64, is_pair: bool, is_pred: bool) {
+    if is_pred {
+        let zero = nvmir_alloc_inst(f)
+        f.insts[zero].op = NvOp.MovImm; f.insts[zero].dst_kind = NVOP_PHYS; f.insts[zero].dst = NV_SCR_S2; f.insts[zero].imm = 0
+        nvmir_insert_after(f, bb, anchor, zero)
+        let one = nvmir_alloc_inst(f)
+        f.insts[one].op = NvOp.MovImm; f.insts[one].dst_kind = NVOP_PHYS; f.insts[one].dst = NV_SCR_S2; f.insts[one].imm = 1
+        f.insts[one].pred_kind = NVOP_PHYS; f.insts[one].pred = phys
+        nvmir_insert_after(f, bb, zero, one)
+        let st = nvmir_alloc_inst(f)
+        f.insts[st].op = NvOp.Stl; f.insts[st].s0_kind = NVOP_ZERO; f.insts[st].s1_kind = NVOP_PHYS; f.insts[st].s1 = NV_SCR_S2
+        f.insts[st].imm = spill_off; f.insts[st].subop = NVMEM_B32
+        nvmir_insert_after(f, bb, one, st)
+        return
+    }
+    let st = nvmir_alloc_inst(f)
+    f.insts[st].op = NvOp.Stl; f.insts[st].s0_kind = NVOP_ZERO; f.insts[st].s1_kind = NVOP_PHYS; f.insts[st].s1 = phys
+    f.insts[st].imm = spill_off; st_set_subop(&f.insts[st], is_pair)
+    nvmir_insert_after(f, bb, anchor, st)
+}
+
+fn st_set_subop(p: *NvMirInst, is_pair: bool) {
+    if is_pair { p.subop = NVMEM_B64 } else { p.subop = NVMEM_B32 }
+}
+
+fn nv_ra_compute_intervals(f: *NvMirFn) {
+    let vc = f.vreg_cnt
+    let bb_cnt = f.bb_cnt
+    let bb_stride = bb_cnt + 4
+    let bb_pos = mmap_alloc_buf(2 * bb_stride, sizeof(i64)) as *i64
+    let bb_first_pos = bb_pos
+    let bb_last_pos  = bb_pos + bb_stride
+    var pos: i64 = 0
+    var bi: i64 = 0
+    while bi < bb_cnt {
+        bb_first_pos[bi] = pos
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            let ip = &f.insts[cur]
+            nv_vreg_touch(f, ip.s0_kind, ip.s0, pos, false)
+            nv_vreg_touch(f, ip.s1_kind, ip.s1, pos, false)
+            nv_vreg_touch(f, ip.s2_kind, ip.s2, pos, false)
+            nv_vreg_touch(f, ip.pred_kind, ip.pred, pos, false)
+            nv_vreg_touch(f, ip.dst_kind, ip.dst, pos, true)
+            nv_vreg_touch(f, ip.dst_p_kind, ip.dst_p, pos, true)
+            pos += 1
+            cur = ip.next
+        }
+        bb_last_pos[bi] = pos - 1
+        bi += 1
+    }
+
+    var pass_b: i64 = 0
+    while pass_b < 2 {
+        bi = 0
+        while bi < bb_cnt {
+            var s: i64 = 0
+            while s < f.bbs[bi].succ_cnt {
+                var succ = f.bbs[bi].succ1
+                if s == 0 { succ = f.bbs[bi].succ0 }
+                if succ >= 0 && bb_first_pos[succ] <= bb_first_pos[bi] {
+                    let hdr_p = bb_first_pos[succ]
+                    let end_p = bb_last_pos[bi]
+                    var vi: i64 = 0
+                    while vi < vc {
+                        if f.vregs[vi].def_pos >= 0 && f.vregs[vi].def_pos <= hdr_p && f.vregs[vi].last_use >= hdr_p {
+                            if end_p > f.vregs[vi].last_use { f.vregs[vi].last_use = end_p }
+                        }
+                        vi += 1
+                    }
+                }
+                s += 1
+            }
+            bi += 1
+        }
+        pass_b += 1
+    }
+    sys_munmap(bb_pos as *u8, align_up(2 * bb_stride * sizeof(i64), 4096))
+}
+
+fn nv_ra_assign_gpr2(f: *NvMirFn, vr_id: i64, gpr_owner: *i64, peak_gpr_p: *i64) {
+    let vr = &f.vregs[vr_id]
+    var got: i64 = -1
+    var k: i64 = 0
+    while k + 1 < NV_ALLOC_GPRS {
+        if gpr_owner[k] < 0 && gpr_owner[k + 1] < 0 { got = k; break }
+        k += 2
+    }
+    if got >= 0 {
+        vr.phys = got; gpr_owner[got] = vr_id; gpr_owner[got + 1] = vr_id
+        if got + 1 > *peak_gpr_p { *peak_gpr_p = got + 1 }
+        return
+    }
+    var vic_k: i64 = -1; var max_u: i64 = vr.last_use
+    k = 0
+    while k + 1 < NV_ALLOC_GPRS {
+        var u = f.vregs[gpr_owner[k]].last_use
+        if gpr_owner[k + 1] >= 0 && f.vregs[gpr_owner[k + 1]].last_use > u { u = f.vregs[gpr_owner[k + 1]].last_use }
+        if u > max_u { max_u = u; vic_k = k }
+        k += 2
+    }
+    if vic_k >= 0 {
+        var o0 = gpr_owner[vic_k]; var o1 = gpr_owner[vic_k + 1]
+        if o0 >= 0 {
+            f.local_bytes = align_up(f.local_bytes, 8)
+            f.vregs[o0].phys = -1; f.vregs[o0].spill_off = f.local_bytes
+            if f.vregs[o0].rc == NVRC_GPR2 { f.local_bytes += 8 } else { f.local_bytes += 4 }
+            k = 0; while k < NV_ALLOC_GPRS { if gpr_owner[k] == o0 { gpr_owner[k] = -1 }; k += 1 }
+        }
+        if o1 >= 0 && o1 != o0 {
+            f.local_bytes = align_up(f.local_bytes, 4)
+            f.vregs[o1].phys = -1; f.vregs[o1].spill_off = f.local_bytes; f.local_bytes += 4
+            k = 0; while k < NV_ALLOC_GPRS { if gpr_owner[k] == o1 { gpr_owner[k] = -1 }; k += 1 }
+        }
+        vr.phys = vic_k; gpr_owner[vic_k] = vr_id; gpr_owner[vic_k + 1] = vr_id
+        if vic_k + 1 > *peak_gpr_p { *peak_gpr_p = vic_k + 1 }
+    } else {
+        f.local_bytes = align_up(f.local_bytes, 8)
+        vr.phys = -1; vr.spill_off = f.local_bytes; f.local_bytes += 8
+    }
+}
+
+fn nv_ra_assign_phys(f: *NvMirFn, order: *i64, n_act: i64, peak_gpr_p: *i64, peak_bar_p: *i64) {
+    var gpr_owner:  [248]i64
+    var pred_owner: [6]i64
+    var bar_owner:  [16]i64
+    var k: i64 = 0
+    while k < 248 { gpr_owner[k] = -1; k += 1 }
+    k = 0; while k < 6  { pred_owner[k] = -1; k += 1 }
+    k = 0; while k < 16 { bar_owner[k] = -1; k += 1 }
+
+    var i: i64 = 0
+    while i < n_act {
+        let vr_id = order[i]
+        let vr = &f.vregs[vr_id]
+        let dpos = vr.def_pos
+        let rc = vr.rc
+
+        k = 0
+        while k < NV_ALLOC_GPRS {
+            let ow = gpr_owner[k]
+            if ow >= 0 && f.vregs[ow].last_use < dpos { gpr_owner[k] = -1 }
+            k += 1
+        }
+        k = 0
+        while k < NV_ALLOC_PREDS {
+            let ow = pred_owner[k]
+            if ow >= 0 && f.vregs[ow].last_use < dpos { pred_owner[k] = -1 }
+            k += 1
+        }
+        k = 0
+        while k < NV_ALLOC_BARS {
+            let ow = bar_owner[k]
+            if ow >= 0 && f.vregs[ow].last_use < dpos { bar_owner[k] = -1 }
+            k += 1
+        }
+
+        if rc == NVRC_PRED || rc == NVRC_UPRED {
+            var got: i64 = -1
+            k = 0
+            while k < NV_ALLOC_PREDS { if pred_owner[k] < 0 { got = k; break }; k += 1 }
+            if got >= 0 {
+                vr.phys = got; pred_owner[got] = vr_id
+            } else {
+                var victim_k: i64 = 0; var max_u: i64 = vr.last_use
+                k = 0
+                while k < NV_ALLOC_PREDS {
+                    if f.vregs[pred_owner[k]].last_use > max_u { max_u = f.vregs[pred_owner[k]].last_use; victim_k = k }
+                    k += 1
+                }
+                if max_u > vr.last_use {
+                    let vic = pred_owner[victim_k]
+                    f.local_bytes = align_up(f.local_bytes, 4)
+                    f.vregs[vic].phys = -1; f.vregs[vic].spill_off = f.local_bytes; f.local_bytes += 4
+                    vr.phys = victim_k; pred_owner[victim_k] = vr_id
+                } else {
+                    f.local_bytes = align_up(f.local_bytes, 4)
+                    vr.phys = -1; vr.spill_off = f.local_bytes; f.local_bytes += 4
+                }
+            }
+        } else if rc == NVRC_BAR {
+            var got: i64 = 0
+            k = 0
+            while k < NV_ALLOC_BARS { if bar_owner[k] < 0 { got = k; break }; k += 1 }
+            vr.phys = got; bar_owner[got] = vr_id
+            if got + 1 > *peak_bar_p { *peak_bar_p = got + 1 }
+        } else if rc == NVRC_GPR2 {
+            nv_ra_assign_gpr2(f, vr_id, &gpr_owner[0], peak_gpr_p)
+        } else {
+            var got: i64 = -1
+            k = 0
+            while k < NV_ALLOC_GPRS { if gpr_owner[k] < 0 { got = k; break }; k += 1 }
+            if got >= 0 {
+                vr.phys = got; gpr_owner[got] = vr_id
+                if got > *peak_gpr_p { *peak_gpr_p = got }
+            } else {
+                var vic_k: i64 = 0; var max_u: i64 = vr.last_use
+                k = 0
+                while k < NV_ALLOC_GPRS {
+                    if f.vregs[gpr_owner[k]].rc != NVRC_GPR2 && f.vregs[gpr_owner[k]].last_use > max_u {
+                        max_u = f.vregs[gpr_owner[k]].last_use; vic_k = k
+                    }
+                    k += 1
+                }
+                if max_u > vr.last_use {
+                    let vic = gpr_owner[vic_k]
+                    f.local_bytes = align_up(f.local_bytes, 4)
+                    f.vregs[vic].phys = -1; f.vregs[vic].spill_off = f.local_bytes; f.local_bytes += 4
+                    vr.phys = vic_k; gpr_owner[vic_k] = vr_id
+                    if vic_k > *peak_gpr_p { *peak_gpr_p = vic_k }
+                } else {
+                    f.local_bytes = align_up(f.local_bytes, 4)
+                    vr.phys = -1; vr.spill_off = f.local_bytes; f.local_bytes += 4
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn nv_ra_rewrite_spills(f: *NvMirFn) -> bool {
+    var had_spills = false
+    let bb_cnt = f.bb_cnt
+    var bi: i64 = 0
+    while bi < bb_cnt {
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            let nxt = f.insts[cur].next
+            let op = f.insts[cur].op
+            if op == NvOp.Nop { cur = nxt; continue }
+
+            if f.insts[cur].s0_kind == NVOP_VREG {
+                let id = f.insts[cur].s0; let sub = f.insts[cur].s0_sub
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].s0_kind = NVOP_PHYS; f.insts[cur].s0 = ph + sub
+                } else {
+                    had_spills = true
+                    let is_pair = (f.vregs[id].rc == NVRC_GPR2 && sub == 0 && nv_op_needs_64_s0(op))
+                    nv_emit_spill_ldl(f, bi, cur, NV_SCR_S0_BASE, f.vregs[id].spill_off + sub * 4, is_pair, false)
+                    f.insts[cur].s0_kind = NVOP_PHYS; f.insts[cur].s0 = NV_SCR_S0_BASE
+                }
+            }
+            if f.insts[cur].s1_kind == NVOP_VREG {
+                let id = f.insts[cur].s1; let sub = f.insts[cur].s1_sub
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].s1_kind = NVOP_PHYS; f.insts[cur].s1 = ph + sub
+                } else {
+                    had_spills = true
+                    let is_pair = (f.vregs[id].rc == NVRC_GPR2 && sub == 0 && nv_op_needs_64_s1(op))
+                    nv_emit_spill_ldl(f, bi, cur, NV_SCR_S1_BASE, f.vregs[id].spill_off + sub * 4, is_pair, false)
+                    f.insts[cur].s1_kind = NVOP_PHYS; f.insts[cur].s1 = NV_SCR_S1_BASE
+                }
+            }
+            if f.insts[cur].s2_kind == NVOP_VREG {
+                let id = f.insts[cur].s2; let sub = f.insts[cur].s2_sub
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].s2_kind = NVOP_PHYS; f.insts[cur].s2 = ph + sub
+                } else {
+                    had_spills = true
+                    let isp = (f.vregs[id].rc == NVRC_PRED)
+                    var scr = NV_SCR_S2
+                    if isp { scr = NV_SCR_PRED }
+                    nv_emit_spill_ldl(f, bi, cur, scr, f.vregs[id].spill_off + sub * 4, false, isp)
+                    f.insts[cur].s2_kind = NVOP_PHYS; f.insts[cur].s2 = scr
+                }
+            }
+            if f.insts[cur].pred_kind == NVOP_VREG {
+                let id = f.insts[cur].pred
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].pred_kind = NVOP_PHYS; f.insts[cur].pred = ph
+                } else {
+                    had_spills = true
+                    nv_emit_spill_ldl(f, bi, cur, NV_SCR_PRED, f.vregs[id].spill_off, false, true)
+                    f.insts[cur].pred_kind = NVOP_PHYS; f.insts[cur].pred = NV_SCR_PRED
+                }
+            }
+            if f.insts[cur].dst_kind == NVOP_VREG {
+                let id = f.insts[cur].dst; let sub = f.insts[cur].dst_sub
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].dst_kind = NVOP_PHYS; f.insts[cur].dst = ph + sub
+                } else {
+                    had_spills = true
+                    let is_p = (f.vregs[id].rc == NVRC_PRED)
+                    let is_pair = (!is_p && f.vregs[id].rc == NVRC_GPR2 && sub == 0 && nv_op_needs_64_dst(op, f.insts[cur].subop))
+                    var scr = NV_SCR_S0_BASE
+                    if is_p { scr = NV_SCR_PRED }
+                    f.insts[cur].dst_kind = NVOP_PHYS; f.insts[cur].dst = scr
+                    nv_emit_spill_stl(f, bi, cur, scr, f.vregs[id].spill_off + sub * 4, is_pair, is_p)
+                }
+            }
+            if f.insts[cur].dst_p_kind == NVOP_VREG {
+                let id = f.insts[cur].dst_p
+                let ph = f.vregs[id].phys
+                if ph >= 0 {
+                    f.insts[cur].dst_p_kind = NVOP_PHYS; f.insts[cur].dst_p = ph
+                } else {
+                    had_spills = true
+                    f.insts[cur].dst_p_kind = NVOP_PHYS; f.insts[cur].dst_p = NV_SCR_PRED
+                    nv_emit_spill_stl(f, bi, cur, NV_SCR_PRED, f.vregs[id].spill_off, false, true)
+                }
+            }
+            cur = nxt
+        }
+        bi += 1
+    }
+    return had_spills
+}
+
+fn nv_reg_alloc(f: *NvMirFn) {
+    let vc = f.vreg_cnt
+    if vc == 0 { return }
+
+    nv_ra_compute_intervals(f)
+
+    let order = mmap_alloc_buf(vc + 4, sizeof(i64)) as *i64
+    var n_act: i64 = 0
+    var vi: i64 = 0
+    while vi < vc {
+        if f.vregs[vi].def_pos >= 0 { order[n_act] = vi; n_act += 1 }
+        vi += 1
+    }
+    var i: i64 = 1
+    while i < n_act {
+        let key = order[i]
+        let kd = f.vregs[key].def_pos
+        var j = i - 1
+        while j >= 0 && f.vregs[order[j]].def_pos > kd {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = key
+        i += 1
+    }
+
+    var peak_gpr: i64 = 7
+    var peak_bar: i64 = 0
+    nv_ra_assign_phys(f, order, n_act, &peak_gpr, &peak_bar)
+    sys_munmap(order as *u8, align_up((vc + 4) * sizeof(i64), 4096))
+
+    let had_spills = nv_ra_rewrite_spills(f)
+
+    var reg_cnt = peak_gpr + 1
+    if had_spills && reg_cnt < NV_SCR_S2 + 1 { reg_cnt = NV_SCR_S2 + 1 }
+    if f.sm_num >= 70 { reg_cnt += 2 }
+    if reg_cnt < 8 { reg_cnt = 8 }
+    if reg_cnt > 255 { reg_cnt = 255 }
+    f.max_reg = reg_cnt
+    f.max_bar = peak_bar
+}
+
+fn nv_is_var_latency_op(op: i64) -> bool {
+    return op == NvOp.Ldc || op == NvOp.S2r || op == NvOp.MuFu || op == NvOp.Ldg ||
+           op == NvOp.Stg || op == NvOp.Lds || op == NvOp.Sts || op == NvOp.Ldl ||
+           op == NvOp.Stl || op == NvOp.AtomG || op == NvOp.AtomS || op == NvOp.Vote ||
+           op == NvOp.Shfl || op == NvOp.DAdd || op == NvOp.DMul || op == NvOp.DFma ||
+           op == NvOp.DSetP || op == NvOp.F2F || op == NvOp.F2I || op == NvOp.I2F
+}
+
+fn nv_is_barrier_drain_op(op: i64) -> bool {
+    return op == NvOp.Bar || op == NvOp.MemBar || op == NvOp.Bssy || op == NvOp.BSync ||
+           op == NvOp.SSy || op == NvOp.Sync || op == NvOp.WarpSync || op == NvOp.Bra ||
+           op == NvOp.Exit || op == NvOp.Trap
+}
+
+fn nv_is_store_or_atom(op: i64) -> bool {
+    return op == NvOp.Stg || op == NvOp.Sts || op == NvOp.Stl || op == NvOp.AtomG || op == NvOp.AtomS
+}
+
+fn nv_wait_src(kind: i64, reg: i64, wr_sb: *i64, wr_cyc: *i64, rd_cyc: *i64, cur_cyc: i64, wt_mask: *i64, max_st: *i64, active_sbs: *i64) {
+    if kind != NVOP_PHYS || reg < 0 || reg >= 255 { return }
+    let sb = wr_sb[reg]
+    if sb >= 0 && (*active_sbs & (1 << sb)) != 0 {
+        *wt_mask = *wt_mask | (1 << sb)
+    }
+    let need = wr_cyc[reg] - cur_cyc
+    if need > *max_st { *max_st = need }
+    if cur_cyc > rd_cyc[reg] { rd_cyc[reg] = cur_cyc }
+}
+
+fn nv_calc_deps(f: *NvMirFn) {
+    let serial = (g_gpu_sched_mode == GPU_SCHED_SERIAL)
+    var gpr_sb:   [256]i64
+    var gpr_wcyc: [256]i64
+    var gpr_rcyc: [256]i64
+    var prd_sb:   [8]i64
+    var prd_wcyc: [8]i64
+
+    var bi: i64 = 0
+    while bi < f.bb_cnt {
+        var i: i64 = 0
+        while i < 256 { gpr_sb[i] = -1; gpr_wcyc[i] = 0; gpr_rcyc[i] = 0; i += 1 }
+        i = 0
+        while i < 8 { prd_sb[i] = -1; prd_wcyc[i] = 0; i += 1 }
+
+        var cur_cyc: i64 = 16
+        var active_sbs: i64 = 0
+        var sb_rr: i64 = 0
+
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            let p = &f.insts[cur]
+            if p.op == NvOp.Nop {
+                p.stall = 1u8; p.wr_bar = -1 as i8; p.rd_bar = -1 as i8; p.wt_mask = 0u8
+                cur = p.next; continue
+            }
+
+            var wt: i64 = 0
+            var st: i64 = 1
+            if serial {
+                wt = active_sbs
+                active_sbs = 0
+                st = 15
+            } else {
+                nv_wait_src(p.s0_kind, p.s0, &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
+                nv_wait_src(p.s1_kind, p.s1, &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
+                if p.op == NvOp.Sel || p.op == NvOp.ISetP {
+                    if p.s2_kind == NVOP_PHYS && p.s2 < 7 {
+                        if prd_sb[p.s2] >= 0 && (active_sbs & (1 << prd_sb[p.s2])) != 0 { wt = wt | (1 << prd_sb[p.s2]) }
+                        let nd = prd_wcyc[p.s2] - cur_cyc
+                        if nd > st { st = nd }
+                    }
+                } else {
+                    nv_wait_src(p.s2_kind, p.s2, &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
+                }
+                if p.pred_kind == NVOP_PHYS && p.pred < 7 {
+                    if prd_sb[p.pred] >= 0 && (active_sbs & (1 << prd_sb[p.pred])) != 0 { wt = wt | (1 << prd_sb[p.pred]) }
+                    let nd = prd_wcyc[p.pred] - cur_cyc
+                    if nd > st { st = nd }
+                }
+                if nv_is_barrier_drain_op(p.op) {
+                    wt = wt | active_sbs
+                }
+                if st < 1 { st = 1 }
+                if st > 15 { st = 15 }
+                active_sbs = active_sbs & (~wt)
+            }
+
+            p.wt_mask = wt as u8
+            p.stall   = st as u8
+            if (f.sm_num < 120) && (st >= 6 || wt != 0) { p.yield_bit = 1u8 } else { p.yield_bit = 0u8 }
+
+            cur_cyc += st
+            var wr_sb_id: i64 = -1
+            var rd_sb_id: i64 = -1
+            let is_var = nv_is_var_latency_op(p.op)
+            var lat = 6
+            if !is_var && (p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP) { lat = 13 }
+
+            if is_var && (p.dst_kind == NVOP_PHYS || p.dst_p_kind == NVOP_PHYS) {
+                wr_sb_id = sb_rr
+                sb_rr = (sb_rr + 1) % 6
+                if (active_sbs & (1 << wr_sb_id)) != 0 {
+                    p.wt_mask = (p.wt_mask as i64 | (1 << wr_sb_id)) as u8
+                }
+                active_sbs = active_sbs | (1 << wr_sb_id)
+            }
+            if nv_is_store_or_atom(p.op) {
+                rd_sb_id = sb_rr
+                sb_rr = (sb_rr + 1) % 6
+                if (active_sbs & (1 << rd_sb_id)) != 0 {
+                    p.wt_mask = (p.wt_mask as i64 | (1 << rd_sb_id)) as u8
+                }
+                active_sbs = active_sbs | (1 << rd_sb_id)
+            }
+            p.wr_bar = wr_sb_id as i8
+            p.rd_bar = rd_sb_id as i8
+
+            if p.dst_kind == NVOP_PHYS && p.dst >= 0 && p.dst < 255 {
+                if p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP {
+                    if p.dst < 7 { prd_sb[p.dst] = wr_sb_id; prd_wcyc[p.dst] = cur_cyc + 13 }
+                } else if p.op != NvOp.Bssy {
+                    gpr_sb[p.dst] = wr_sb_id; gpr_wcyc[p.dst] = cur_cyc + lat
+                    if nv_op_needs_64_dst(p.op, p.subop) && p.dst + 1 < 255 {
+                        gpr_sb[p.dst + 1] = wr_sb_id; gpr_wcyc[p.dst + 1] = cur_cyc + lat
+                    }
+                }
+            }
+            if p.dst_p_kind == NVOP_PHYS && p.dst_p >= 0 && p.dst_p < 7 {
+                prd_sb[p.dst_p] = wr_sb_id; prd_wcyc[p.dst_p] = cur_cyc + 13
+            }
+
+            if serial && p.next == -1 {
+                // Ensure final instruction at BB boundary drains cleanly if serial
+                if (p.op != NvOp.Exit && p.op != NvOp.Trap && p.op != NvOp.Bra) {
+                    p.wt_mask = (p.wt_mask as i64 | active_sbs) as u8
+                }
+            }
+            cur = p.next
+        }
+        bi += 1
+    }
+}
+
+fn nv_verify_post_ra(f: *NvMirFn) {
+    if f.max_reg > 255 || f.max_reg < 1 {
+        die_msg("nv_verify_post_ra: max_reg out of valid SM range [1..255]")
+    }
+    var bi: i64 = 0
+    while bi < f.bb_cnt {
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            let p = &f.insts[cur]
+            if p.dst_kind == NVOP_VREG || p.s0_kind == NVOP_VREG || p.s1_kind == NVOP_VREG ||
+               p.s2_kind == NVOP_VREG || p.pred_kind == NVOP_VREG || p.dst_p_kind == NVOP_VREG {
+                die_msg("nv_verify_post_ra: unallocated virtual register remained after RA")
+            }
+            if (p.wr_bar as i64) == 6 || (p.rd_bar as i64) == 6 || (p.wr_bar as i64) > 7 || (p.rd_bar as i64) > 7 {
+                die_msg("nv_verify_post_ra: invalid scoreboard ID (6 reserved/forbidden)")
+            }
+            if (p.stall as i64) < 1 || (p.stall as i64) > 15 {
+                die_msg("nv_verify_post_ra: invalid stall cycle count (expected 1..15)")
+            }
+            cur = p.next
+        }
+        bi += 1
+    }
+}

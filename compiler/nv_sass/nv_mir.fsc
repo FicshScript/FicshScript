@@ -1,0 +1,513 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - NVIDIA SASS Machine IR (SM 6.0 .. SM 12.1)
+
+import core.config
+import core.mem_io
+import nv_sass.nv_targets
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+// Register classes
+const NVRC_GPR   = 0   // 32-bit R0..R251 (R252..R254 scratch, RZ=255)
+const NVRC_GPR2  = 1   // 64-bit aligned pair (R0,R1)..(R250,R251)
+const NVRC_PRED  = 2   // Predicate P0..P5 (P6 scratch, PT=7)
+const NVRC_UGPR  = 3   // Uniform UR0..UR61 (sm>=75)
+const NVRC_UPRED = 4   // Uniform UP0..UP5 (sm>=75)
+const NVRC_BAR   = 5   // Convergence barrier B0..B15 (sm>=70)
+
+// Operand kinds
+const NVOP_NONE = 0
+const NVOP_VREG = 1
+const NVOP_PHYS = 2
+const NVOP_IMM  = 3
+const NVOP_ZERO = 4
+const NVOP_PT   = 5
+const NVOP_PF   = 6
+const NVOP_CBUF = 7
+const NVOP_BB   = 8
+
+// Special register IDs (S2R)
+const NV_SR_LANE_ID     = 0x00
+const NV_SR_TID_X       = 0x21
+const NV_SR_TID_Y       = 0x22
+const NV_SR_TID_Z       = 0x23
+const NV_SR_CTAID_X     = 0x25
+const NV_SR_CTAID_Y     = 0x26
+const NV_SR_CTAID_Z     = 0x27
+const NV_SR_LANEMASK_EQ = 0x38
+const NV_SR_LANEMASK_LT = 0x39
+const NV_SR_LANEMASK_LE = 0x3A
+const NV_SR_LANEMASK_GT = 0x3B
+const NV_SR_LANEMASK_GE = 0x3C
+const NV_SR_CLOCK_LO    = 0x50
+
+// Comparison subops (NvMirInst.subop low 4 bits)
+const NVCMP_FALSE = 0
+const NVCMP_LT    = 1
+const NVCMP_EQ    = 2
+const NVCMP_LE    = 3
+const NVCMP_GT    = 4
+const NVCMP_NE    = 5
+const NVCMP_GE    = 6
+const NVCMP_TRUE  = 7
+// Float compare unord bit (+8): OR with 8 for Unord*, 7=NUM, 8=NAN
+
+// Memory types (subop & 7)
+const NVMEM_U8   = 0
+const NVMEM_S8   = 1
+const NVMEM_U16  = 2
+const NVMEM_S16  = 3
+const NVMEM_B32  = 4
+const NVMEM_B64  = 5
+const NVMEM_B128 = 6
+
+// Atomic ops (subop & 0xF)
+const NVATOM_ADD  = 0
+const NVATOM_MIN  = 1
+const NVATOM_MAX  = 2
+const NVATOM_INC  = 3
+const NVATOM_DEC  = 4
+const NVATOM_AND  = 5
+const NVATOM_OR   = 6
+const NVATOM_XOR  = 7
+const NVATOM_EXCH = 8
+const NVATOM_CAS  = 9
+
+// Memory scopes
+const NVSCOPE_CTA = 0
+const NVSCOPE_GPU = 2
+const NVSCOPE_SYS = 3
+
+// MUFU ops
+const NVMUFU_COS   = 0
+const NVMUFU_SIN   = 1
+const NVMUFU_EXP2  = 2
+const NVMUFU_LOG2  = 3
+const NVMUFU_RCP   = 4
+const NVMUFU_RSQ   = 5
+const NVMUFU_SQRT  = 8
+
+// SHFL ops
+const NVSHFL_IDX  = 0
+const NVSHFL_UP   = 1
+const NVSHFL_DOWN = 2
+const NVSHFL_BFLY = 3
+
+// VOTE ops
+const NVVOTE_ALL    = 0
+const NVVOTE_ANY    = 1
+const NVVOTE_BALLOT = 2
+
+// LOP3 8-bit truth tables (A=s0, B=s1, C=s2)
+const NVLOP3_AND  = 0xC0 // A & B
+const NVLOP3_OR   = 0xFC // A | B
+const NVLOP3_XOR  = 0x3C // A ^ B
+const NVLOP3_NOTA = 0x0F // ~A
+
+enum NvOp {
+    Nop = 0,
+    Phi = 1,
+    Mov = 2,
+    MovImm = 3,
+    Ldc = 4,
+    S2r = 5,
+    IAdd3 = 6,      // subop bit 0: carry_in_prev, bit 1: carry_out (SM6x IADD2X / SM70 IADD3X)
+    IMad = 7,       // aux: 1=signed
+    IMad64 = 8,     // aux: 1=signed
+    Lop3 = 9,       // imm: lut8 (or LogicOp2 on SM6x via aux)
+    Shf = 10,       // subop: dtype (0=I64,1=U64,2=I32,3=U32), bit 2: right, bit 3: hi_out, bit 4: wrap
+    Shl = 11,       // SM6x SHL / SM70+ lowered via SHF
+    Shr = 12,       // aux: 1=signed arithmetic
+    ISetP = 13,     // subop: cmp(0..7), bit 4: signed, bit 5: pset_op(0=AND,1=OR,2=XOR)
+    IMnMx = 14,
+    Sel = 15,       // s2 is predicate
+    PopC = 16,
+    Flo = 17,       // aux: 1=signed
+    BRev = 18,
+    IDp4 = 19,      // aux: sign flags
+    FAdd = 20,
+    FMul = 21,
+    FFma = 22,
+    FMnMx = 23,
+    FSetP = 24,     // subop: fcmp(1..14)
+    MuFu = 25,      // subop: NVMUFU_*
+    DAdd = 26,
+    DMul = 27,
+    DFma = 28,
+    DSetP = 29,     // subop: fcmp(1..14)
+    F2F = 30,       // subop: dst_log_bytes | (src_log_bytes << 4)
+    F2I = 31,       // subop: dst_log_bytes | (src_log_bytes << 4) | (signed << 8)
+    I2F = 32,       // subop: dst_log_bytes | (src_log_bytes << 4) | (signed << 8)
+    Ldg = 33,       // s0: addr64, imm: byte off, subop: NVMEM_* | (scope << 4)
+    Stg = 34,       // s0: addr64, s1: data, imm: byte off, subop: NVMEM_* | (scope << 4)
+    Lds = 35,       // s0: addr32, imm: byte off, subop: NVMEM_*
+    Sts = 36,       // s0: addr32, s1: data, imm: byte off, subop: NVMEM_*
+    Ldl = 37,       // s0: addr32, imm: byte off, subop: NVMEM_*
+    Stl = 38,       // s0: addr32, s1: data, imm: byte off, subop: NVMEM_*
+    AtomG = 39,     // s0: addr64, s1: data, s2: cmpr, imm: off, subop: NVATOM_* | (type << 4)
+    AtomS = 40,     // s0: addr32, s1: data, s2: cmpr, imm: off, subop: NVATOM_* | (type << 4)
+    Bar = 41,
+    MemBar = 42,    // subop: NVSCOPE_*
+    Vote = 43,      // subop: NVVOTE_*, s0: pred
+    Shfl = 44,      // subop: NVSHFL_*, s0: val, s1: lane, s2: c
+    Bssy = 45,      // dst: bar, s0: target_bb
+    BSync = 46,     // s0: bar
+    SSy = 47,       // s0: target_bb (SM6x)
+    Sync = 48,      // SM6x
+    WarpSync = 49,
+    Bra = 50,       // s0: target_bb, pred_kind/pred
+    Exit = 51,
+    Trap = 52,      // BPT / TRAP
+    Copy = 53,      // lowered edge copy -> MOV
+}
+
+struct NvPhiArg {
+    pred_bb: i64,
+    kind: i64,
+    val: i64,
+    sub: i64,
+    next: i64,
+}
+
+struct NvVreg {
+    rc: i64,
+    phys: i64,
+    spill_off: i64,
+    def_pos: i64,
+    last_use: i64,
+    is_unif: u8,
+}
+
+struct NvMirInst {
+    op: i64,
+    dst_kind: i64,
+    dst: i64,
+    dst_sub: i64,
+    dst_p_kind: i64,
+    dst_p: i64,
+    s0_kind: i64,
+    s0: i64,
+    s0_sub: i64,
+    s0_neg: u8,
+    s0_abs: u8,
+    s1_kind: i64,
+    s1: i64,
+    s1_sub: i64,
+    s1_neg: u8,
+    s1_abs: u8,
+    s2_kind: i64,
+    s2: i64,
+    s2_sub: i64,
+    s2_neg: u8,
+    s2_abs: u8,
+    imm: i64,
+    aux: i64,
+    subop: i64,
+    pred_kind: i64,
+    pred: i64,
+    pred_inv: u8,
+    stall: u8,
+    yield_bit: u8,
+    wr_bar: i8,
+    rd_bar: i8,
+    wt_mask: u8,
+    reuse_mask: u8,
+    bb_idx: i64,
+    next: i64,
+    prev: i64,
+}
+
+struct NvMirBB {
+    id: i64,
+    first_inst: i64,
+    last_inst: i64,
+    succ0: i64,
+    succ1: i64,
+    succ_cnt: i64,
+    byte_off: i64,
+}
+
+struct NvMirFn {
+    arch_idx: i64,
+    qual: i64,
+    sm_num: i64,
+    enc_family: i64,
+    bbs: *NvMirBB,
+    bb_cnt: i64,
+    bb_cap: i64,
+    insts: *NvMirInst,
+    inst_cnt: i64,
+    inst_cap: i64,
+    vregs: *NvVreg,
+    vreg_cnt: i64,
+    vreg_cap: i64,
+    phi_args: *NvPhiArg,
+    phi_cnt: i64,
+    phi_cap: i64,
+    local_bytes: i64,
+    smem_bytes: i64,
+    max_reg: i64,
+    max_bar: i64,
+    crs_depth: i64,
+    has_barrier: i64,
+    has_trap: i64,
+    uses_ctaid: i64,
+}
+
+fn nvmir_init(f: *NvMirFn, arch_idx: i64, qual: i64) {
+    mem_zero(f as *u8, sizeof(NvMirFn))
+    f.arch_idx   = arch_idx
+    f.qual       = qual
+    f.sm_num     = NV_ARCH_TABLE[arch_idx].sm_num
+    f.enc_family = NV_ARCH_TABLE[arch_idx].enc_family
+    f.bbs      = mmap_grow_buf(null as *u8, 0, sizeof(NvMirBB), 16, &f.bb_cap) as *NvMirBB
+    f.insts    = mmap_grow_buf(null as *u8, 0, sizeof(NvMirInst), 128, &f.inst_cap) as *NvMirInst
+    f.vregs    = mmap_grow_buf(null as *u8, 0, sizeof(NvVreg), 128, &f.vreg_cap) as *NvVreg
+    f.phi_args = mmap_grow_buf(null as *u8, 0, sizeof(NvPhiArg), 32, &f.phi_cap) as *NvPhiArg
+    f.max_reg  = 8
+}
+
+fn nvmir_free(f: *NvMirFn) {
+    if f.bbs != null      { sys_munmap(f.bbs as *u8,      align_up(f.bb_cap * sizeof(NvMirBB), 4096)) }
+    if f.insts != null    { sys_munmap(f.insts as *u8,    align_up(f.inst_cap * sizeof(NvMirInst), 4096)) }
+    if f.vregs != null    { sys_munmap(f.vregs as *u8,    align_up(f.vreg_cap * sizeof(NvVreg), 4096)) }
+    if f.phi_args != null { sys_munmap(f.phi_args as *u8, align_up(f.phi_cap * sizeof(NvPhiArg), 4096)) }
+}
+
+fn nvmir_new_bb(f: *NvMirFn) -> i64 {
+    if f.bb_cnt >= f.bb_cap {
+        f.bbs = mmap_grow_buf(f.bbs as *u8, f.bb_cap, sizeof(NvMirBB), f.bb_cnt + 1, &f.bb_cap) as *NvMirBB
+    }
+    let idx = f.bb_cnt
+    f.bb_cnt += 1
+    let b = &f.bbs[idx]
+    b.id = idx
+    b.first_inst = -1
+    b.last_inst  = -1
+    b.succ0      = -1
+    b.succ1      = -1
+    b.succ_cnt   = 0
+    b.byte_off   = 0
+    return idx
+}
+
+fn nvmir_add_succ(f: *NvMirFn, bb: i64, succ: i64) {
+    let b = &f.bbs[bb]
+    if b.succ_cnt == 0 {
+        b.succ0 = succ
+        b.succ_cnt = 1
+    } else if b.succ_cnt == 1 && b.succ0 != succ {
+        b.succ1 = succ
+        b.succ_cnt = 2
+    }
+}
+
+fn nvmir_new_vreg(f: *NvMirFn, rc: i64) -> i64 {
+    if f.vreg_cnt >= f.vreg_cap {
+        f.vregs = mmap_grow_buf(f.vregs as *u8, f.vreg_cap, sizeof(NvVreg), f.vreg_cnt + 1, &f.vreg_cap) as *NvVreg
+    }
+    let idx = f.vreg_cnt
+    f.vreg_cnt += 1
+    let v = &f.vregs[idx]
+    v.rc        = rc
+    v.phys      = -1
+    v.spill_off = -1
+    v.def_pos   = -1
+    v.last_use  = -1
+    v.is_unif   = 0u8
+    return idx
+}
+
+fn nvmir_alloc_inst(f: *NvMirFn) -> i64 {
+    if f.inst_cnt >= f.inst_cap {
+        f.insts = mmap_grow_buf(f.insts as *u8, f.inst_cap, sizeof(NvMirInst), f.inst_cnt + 1, &f.inst_cap) as *NvMirInst
+    }
+    let idx = f.inst_cnt
+    f.inst_cnt += 1
+    mem_zero(&f.insts[idx] as *u8, sizeof(NvMirInst))
+    let ip = &f.insts[idx]
+    ip.dst        = -1
+    ip.dst_p_kind = NVOP_NONE
+    ip.dst_p      = -1
+    ip.pred_kind  = NVOP_PT
+    ip.pred       = 7
+    ip.stall      = 1u8
+    ip.wr_bar     = -1 as i8
+    ip.rd_bar     = -1 as i8
+    ip.bb_idx     = -1
+    ip.next       = -1
+    ip.prev       = -1
+    return idx
+}
+
+fn nvmir_append(f: *NvMirFn, bb: i64, inst_idx: i64) {
+    let b = &f.bbs[bb]
+    let ip = &f.insts[inst_idx]
+    ip.bb_idx = bb
+    ip.next = -1
+    ip.prev = b.last_inst
+    if b.last_inst >= 0 {
+        f.insts[b.last_inst].next = inst_idx
+    } else {
+        b.first_inst = inst_idx
+    }
+    b.last_inst = inst_idx
+}
+
+fn nvmir_prepend(f: *NvMirFn, bb: i64, inst_idx: i64) {
+    let b = &f.bbs[bb]
+    let ip = &f.insts[inst_idx]
+    ip.bb_idx = bb
+    ip.prev = -1
+    ip.next = b.first_inst
+    if b.first_inst >= 0 {
+        f.insts[b.first_inst].prev = inst_idx
+    } else {
+        b.last_inst = inst_idx
+    }
+    b.first_inst = inst_idx
+}
+
+fn nvmir_insert_before(f: *NvMirFn, bb: i64, anchor: i64, inst_idx: i64) {
+    if anchor < 0 {
+        nvmir_append(f, bb, inst_idx)
+        return
+    }
+    let b = &f.bbs[bb]
+    let ip = &f.insts[inst_idx]
+    let ap = &f.insts[anchor]
+    let pv = ap.prev
+    ip.bb_idx = bb
+    ip.prev = pv
+    ip.next = anchor
+    ap.prev = inst_idx
+    if pv >= 0 {
+        f.insts[pv].next = inst_idx
+    } else {
+        b.first_inst = inst_idx
+    }
+}
+
+fn nvmir_insert_after(f: *NvMirFn, bb: i64, anchor: i64, inst_idx: i64) {
+    if anchor < 0 {
+        nvmir_prepend(f, bb, inst_idx)
+        return
+    }
+    let b = &f.bbs[bb]
+    let ip = &f.insts[inst_idx]
+    let ap = &f.insts[anchor]
+    let nx = ap.next
+    ip.bb_idx = bb
+    ip.prev = anchor
+    ip.next = nx
+    ap.next = inst_idx
+    if nx >= 0 {
+        f.insts[nx].prev = inst_idx
+    } else {
+        b.last_inst = inst_idx
+    }
+}
+
+fn nvmir_push_phi_arg(f: *NvMirFn, head: i64, pred_bb: i64, kind: i64, val: i64, sub: i64) -> i64 {
+    if f.phi_cnt >= f.phi_cap {
+        f.phi_args = mmap_grow_buf(f.phi_args as *u8, f.phi_cap, sizeof(NvPhiArg), f.phi_cnt + 1, &f.phi_cap) as *NvPhiArg
+    }
+    let idx = f.phi_cnt
+    f.phi_cnt += 1
+    f.phi_args[idx].pred_bb = pred_bb
+    f.phi_args[idx].kind    = kind
+    f.phi_args[idx].val     = val
+    f.phi_args[idx].sub     = sub
+    f.phi_args[idx].next    = head
+    return idx
+}
+
+fn nvmir_emit(f: *NvMirFn, bb: i64, op: i64, dk: i64, d: i64, dsub: i64,
+              k0: i64, s0: i64, sub0: i64, k1: i64, s1: i64, sub1: i64,
+              k2: i64, s2: i64, sub2: i64, imm: i64, subop: i64) -> i64 {
+    let idx = nvmir_alloc_inst(f)
+    let p = &f.insts[idx]
+    p.op       = op
+    p.dst_kind = dk
+    p.dst      = d
+    p.dst_sub  = dsub
+    p.s0_kind  = k0; p.s0 = s0; p.s0_sub = sub0
+    p.s1_kind  = k1; p.s1 = s1; p.s1_sub = sub1
+    p.s2_kind  = k2; p.s2 = s2; p.s2_sub = sub2
+    p.imm      = imm
+    p.subop    = subop
+    nvmir_append(f, bb, idx)
+    return idx
+}
+
+struct NvEncResult {
+    bytes: *u8,
+    byte_len: i64,
+    byte_cap: i64,
+    exit_offs: *i64,
+    exit_cnt: i64,
+    exit_cap: i64,
+    ctaid_offs: *i64,
+    ctaid_cnt: i64,
+    ctaid_cap: i64,
+}
+
+fn nv_enc_res_init(r: *NvEncResult, init_bytes: i64) {
+    mem_zero(r as *u8, sizeof(NvEncResult))
+    r.bytes      = mmap_grow_buf(null as *u8, 0, 1, init_bytes, &r.byte_cap)
+    r.exit_offs  = mmap_grow_buf(null as *u8, 0, sizeof(i64), 16, &r.exit_cap) as *i64
+    r.ctaid_offs = mmap_grow_buf(null as *u8, 0, sizeof(i64), 16, &r.ctaid_cap) as *i64
+}
+
+fn nv_enc_res_free(r: *NvEncResult) {
+    if r.bytes != null      { sys_munmap(r.bytes,      align_up(r.byte_cap, 4096)) }
+    if r.exit_offs != null  { sys_munmap(r.exit_offs as *u8,  align_up(r.exit_cap * sizeof(i64), 4096)) }
+    if r.ctaid_offs != null { sys_munmap(r.ctaid_offs as *u8, align_up(r.ctaid_cap * sizeof(i64), 4096)) }
+}
+
+fn nv_enc_push_u32(r: *NvEncResult, w: u64) {
+    if r.byte_len + 4 > r.byte_cap {
+        r.bytes = mmap_grow_buf(r.bytes, r.byte_cap, 1, r.byte_len + 64, &r.byte_cap)
+    }
+    let o = r.byte_len
+    r.bytes[o]     = (w & 0xFFu64) as u8
+    r.bytes[o + 1] = ((w >> 8) & 0xFFu64) as u8
+    r.bytes[o + 2] = ((w >> 16) & 0xFFu64) as u8
+    r.bytes[o + 3] = ((w >> 24) & 0xFFu64) as u8
+    r.byte_len = o + 4
+}
+
+fn nv_enc_push_u64(r: *NvEncResult, q: u64) {
+    nv_enc_push_u32(r, q & 0xFFFFFFFFu64)
+    nv_enc_push_u32(r, (q >> 32) & 0xFFFFFFFFu64)
+}
+
+fn nv_enc_add_exit(r: *NvEncResult, off: i64) {
+    if r.exit_cnt >= r.exit_cap {
+        r.exit_offs = mmap_grow_buf(r.exit_offs as *u8, r.exit_cap, sizeof(i64), r.exit_cnt + 1, &r.exit_cap) as *i64
+    }
+    r.exit_offs[r.exit_cnt] = off
+    r.exit_cnt += 1
+}
+
+fn nv_enc_add_ctaid(r: *NvEncResult, off: i64) {
+    if r.ctaid_cnt >= r.ctaid_cap {
+        r.ctaid_offs = mmap_grow_buf(r.ctaid_offs as *u8, r.ctaid_cap, sizeof(i64), r.ctaid_cnt + 1, &r.ctaid_cap) as *i64
+    }
+    r.ctaid_offs[r.ctaid_cnt] = off
+    r.ctaid_cnt += 1
+}

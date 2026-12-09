@@ -107,11 +107,15 @@ if "$FICSHC" --check --debug-gpu=bogus "$TMP/pos_gpu.fsc" 2>/dev/null; then
 fi
 "$FICSHC" "$TMP/pos_gpu.fsc" -o "$TMP/pos_gpu_bin"
 test -x "$TMP/pos_gpu_bin"
-if "$FICSHC" --gpu=nvidia:sm_89 "$TMP/pos_gpu.fsc" -o "$TMP/should_fail" 2>"$TMP/p0_err.txt"; then
-    echo "FAIL: unimplemented target --gpu=nvidia:sm_89 succeeded"; exit 1
+if "$FICSHC" --gpu=nvidia:sm_50 "$TMP/pos_gpu.fsc" -o "$TMP/should_fail" 2>"$TMP/p0_err.txt"; then
+    echo "FAIL: legacy Maxwell --gpu=nvidia:sm_50 succeeded"; exit 1
 fi
-grep -q "GPU codegen backends are not yet implemented" "$TMP/p0_err.txt"
-echo "  ok: CLI validation & unimplemented GPU target gate"
+grep -q "minimum supported architecture is Pascal" "$TMP/p0_err.txt"
+if "$FICSHC" --gpu=nvidia-ptx:sm_89 "$TMP/pos_gpu.fsc" -o "$TMP/should_fail2" 2>"$TMP/p0_err2.txt"; then
+    echo "FAIL: unimplemented target --gpu=nvidia-ptx:sm_89 succeeded"; exit 1
+fi
+grep -q "scheduled for Phase 3B" "$TMP/p0_err2.txt"
+echo "  ok: CLI validation & unsupported GPU target gate"
 
 # 5. Negative compile-time error suite
 check_fail() {

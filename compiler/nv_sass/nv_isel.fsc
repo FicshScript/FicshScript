@@ -1,0 +1,1692 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU IR -> NVIDIA SASS MIR Instruction Selection
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_opt.divergence
+import nv_sass.nv_targets
+import nv_sass.nv_mir
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct NvKernelAbi {
+    param_start: i64,
+    param_cnt: i64,
+    param_off: *i64,
+    param_sz: *i64,
+    cbank_base: i64,
+    trap_off: i64,      // relative to cbank_base, -1 if unused
+    implicit_off: i64,  // relative to cbank_base, -1 if unused
+    kernarg_size: i64,  // total user + implicit param size in bytes
+    need_wg_x: i64,
+    need_wg_y: i64,
+    need_wg_z: i64,
+}
+
+struct NvLoopScope {
+    header_bb: i64,
+    merge_bb: i64,
+    cont_bb: i64,
+}
+
+struct NvIselCtx {
+    fi: i64,
+    f: *NvMirFn,
+    abi: *NvKernelAbi,
+    vc: i64,
+    scnt: i64,
+    sstart: i64,
+
+    vreg_mir: *i64,
+    vreg_tid: *i64,
+    slot_off: *i64,
+    lds_slot_off: *i64,
+    vloc_is_local: *u8,
+    vloc_is_lds: *u8,
+    vloc_slot: *i64,
+    vloc_off: *i64,
+
+    mir_bb_of_ir: *i64,
+    bb_exit_mir: *i64,
+    bb_visited: *u8,
+
+    trap_bb: i64,
+    v_poison: i64,
+    v_wd_ctr: i64,
+    has_watchdog: bool,
+
+    loop_stack: [32]NvLoopScope,
+    loop_depth: i64,
+}
+
+fn nv_abi_init_and_compute(fi: i64, arch_idx: i64, abi: *NvKernelAbi) {
+    let fn_p = &g_funcs[fi]
+    abi.param_start = fn_p.param_start
+    abi.param_cnt   = fn_p.param_cnt
+    abi.cbank_base  = NV_ARCH_TABLE[arch_idx].cbank0_param_base
+    abi.param_off   = mmap_alloc_buf(abi.param_cnt + 1, sizeof(i64)) as *i64
+    abi.param_sz    = mmap_alloc_buf(abi.param_cnt + 1, sizeof(i64)) as *i64
+
+    var off: i64 = 0
+    var pi: i64 = 0
+    while pi < abi.param_cnt {
+        let ptid = g_fn_params[abi.param_start + pi].type_id
+        var sz = type_sizeof(ptid)
+        var al = type_alignof(ptid)
+        if al < 1 { al = 1 }
+        if sz < 1 { sz = 1 }
+        off = align_up(off, al)
+        abi.param_off[pi] = off
+        abi.param_sz[pi]  = sz
+        off += sz
+        pi += 1
+    }
+
+    var has_traps: bool = false
+    var has_loop_or_div: bool = false
+    var need_dyn_wg: bool = (fn_p.gpu_wg_x == 0)
+    abi.need_wg_x = 1; abi.need_wg_y = 0; abi.need_wg_z = 0
+
+    let s = fn_p.ir_start
+    let c = fn_p.ir_count
+    var k: i64 = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        let op = inst.op
+        if op == IROp.BoundsTrap {
+            if g_gpu_trap_mode != GPU_TRAP_OFF && !((inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0) {
+                has_traps = true
+            }
+        } else if op == IROp.NullTrap || op == IROp.GpuTrap {
+            if g_gpu_trap_mode != GPU_TRAP_OFF { has_traps = true }
+        } else if op == IROp.GpuWorkitemId {
+            let sub = inst.imm
+            if sub == GPU_WID_GLOBAL_Y || sub == GPU_WID_WG_Y { abi.need_wg_y = 1 }
+            if sub == GPU_WID_GLOBAL_Z || sub == GPU_WID_WG_Z { abi.need_wg_z = 1 }
+            if (sub >= GPU_WID_WG_SIZE_X && sub <= GPU_WID_WG_SIZE_Z && fn_p.gpu_wg_x == 0) ||
+               (sub >= GPU_WID_NUM_WG_X && sub <= GPU_WID_NUM_WG_Z) {
+                need_dyn_wg = true
+            }
+        } else if op == IROp.GpuSubgroupInfo {
+            if (inst.imm == GPU_SG_ID || inst.imm == GPU_SG_COUNT) && fn_p.gpu_wg_x == 0 {
+                need_dyn_wg = true
+            }
+        } else if op == IROp.CfgLoopMerge || op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem {
+            has_loop_or_div = true
+        }
+        k += 1
+    }
+    if g_gpu_watchdog_iters > 0 && has_loop_or_div { has_traps = true }
+
+    abi.trap_off = -1
+    if has_traps {
+        off = align_up(off, 8)
+        abi.trap_off = off
+        off += 8
+    }
+    abi.implicit_off = -1
+    if need_dyn_wg {
+        off = align_up(off, 4)
+        abi.implicit_off = off
+        off += 24
+    }
+    abi.kernarg_size = align_up(off, 8)
+}
+
+fn nv_abi_free(abi: *NvKernelAbi) {
+    if abi.param_off != null { sys_munmap(abi.param_off as *u8, align_up((abi.param_cnt + 1) * sizeof(i64), 4096)); abi.param_off = null }
+    if abi.param_sz != null  { sys_munmap(abi.param_sz as *u8, align_up((abi.param_cnt + 1) * sizeof(i64), 4096)); abi.param_sz = null }
+}
+
+fn nv_tid_dwords(tid: i64) -> i64 {
+    let sz = type_sizeof(tid)
+    if sz <= 4 { return 1 }
+    return 2
+}
+
+fn nv_tid_rc(tid: i64) -> i64 {
+    if type_sizeof(tid) > 4 { return NVRC_GPR2 }
+    return NVRC_GPR
+}
+
+fn nv_is_signed_tid(tid: i64) -> bool {
+    return type_is_int(tid) && !type_is_unsigned(tid)
+}
+
+fn nv_emit_imm32(f: *NvMirFn, bb: i64, dst: i64, dsub: i64, val: i64) {
+    let v32 = val & 0xFFFFFFFF
+    let _i = nvmir_emit(f, bb, NvOp.MovImm, NVOP_VREG, dst, dsub,
+                        NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, v32, 0)
+}
+
+fn nv_emit_mov(f: *NvMirFn, bb: i64, dst: i64, dsub: i64, sk: i64, s: i64, ssub: i64) {
+    if sk == NVOP_IMM {
+        nv_emit_imm32(f, bb, dst, dsub, s)
+        return
+    }
+    let _i = nvmir_emit(f, bb, NvOp.Mov, NVOP_VREG, dst, dsub,
+                        sk, s, ssub, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+}
+
+fn nv_copy_val(f: *NvMirFn, bb: i64, dst: i64, src: i64, dw: i64) {
+    nv_emit_mov(f, bb, dst, 0, NVOP_VREG, src, 0)
+    if dw > 1 { nv_emit_mov(f, bb, dst, 1, NVOP_VREG, src, 1) }
+}
+
+fn nv_to_imm_or_reg(f: *NvMirFn, bb: i64, imm: i64) -> i64 {
+    let r = nvmir_new_vreg(f, NVRC_GPR)
+    nv_emit_imm32(f, bb, r, 0, imm)
+    return r
+}
+
+fn nv_emit_add64(f: *NvMirFn, bb: i64, d: i64, a: i64, b: i64, is_sub: bool) {
+    let lo = nvmir_new_vreg(f, NVRC_GPR)
+    let hi = nvmir_new_vreg(f, NVRC_GPR)
+    let p_c = nvmir_new_vreg(f, NVRC_PRED)
+    let c32 = nvmir_new_vreg(f, NVRC_GPR)
+    let zero = nvmir_new_vreg(f, NVRC_GPR)
+    let one  = nvmir_new_vreg(f, NVRC_GPR)
+    nv_emit_imm32(f, bb, zero, 0, 0)
+    nv_emit_imm32(f, bb, one,  0, 1)
+
+    if !is_sub {
+        // lo = a_lo + b_lo; c = (lo <u a_lo)
+        let _i0 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, lo, 0,
+                             NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_ZERO, 0, 0, 0, 0)
+        let _c0 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_c, 0,
+                             NVOP_VREG, lo, 0, NVOP_VREG, a, 0, NVOP_NONE, 0, 0, 0, NVCMP_LT)
+        let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, c32, 0,
+                             NVOP_VREG, one, 0, NVOP_VREG, zero, 0, NVOP_VREG, p_c, 0, 0, 0)
+        let _i1 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, hi, 0,
+                             NVOP_VREG, a, 1, NVOP_VREG, b, 1, NVOP_VREG, c32, 0, 0, 0)
+    } else {
+        // borrow = (a_lo <u b_lo); lo = a_lo - b_lo; hi = a_hi - b_hi - borrow
+        let _c0 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_c, 0,
+                             NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, NVCMP_LT)
+        let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, c32, 0,
+                             NVOP_VREG, one, 0, NVOP_VREG, zero, 0, NVOP_VREG, p_c, 0, 0, 0)
+        let i0 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, lo, 0,
+                            NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_ZERO, 0, 0, 0, 0)
+        f.insts[i0].s1_neg = 1u8
+        let th = nvmir_new_vreg(f, NVRC_GPR)
+        let i1 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, th, 0,
+                            NVOP_VREG, a, 1, NVOP_VREG, b, 1, NVOP_ZERO, 0, 0, 0, 0)
+        f.insts[i1].s1_neg = 1u8
+        let i2 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, hi, 0,
+                            NVOP_VREG, th, 0, NVOP_VREG, c32, 0, NVOP_ZERO, 0, 0, 0, 0)
+        f.insts[i2].s1_neg = 1u8
+    }
+    nv_emit_mov(f, bb, d, 0, NVOP_VREG, lo, 0)
+    nv_emit_mov(f, bb, d, 1, NVOP_VREG, hi, 0)
+}
+
+fn nv_emit_u64_add_off(f: *NvMirFn, bb: i64, base64: i64, off32: i64) -> i64 {
+    let off64 = nvmir_new_vreg(f, NVRC_GPR2)
+    nv_emit_mov(f, bb, off64, 0, NVOP_VREG, off32, 0)
+    nv_emit_imm32(f, bb, off64, 1, 0)
+    let res = nvmir_new_vreg(f, NVRC_GPR2)
+    nv_emit_add64(f, bb, res, base64, off64, false)
+    return res
+}
+
+fn nv_emit_icmp_to_pred(f: *NvMirFn, bb: i64, p_dst: i64, cmp: i64, is_signed: bool, dw: i64, a: i64, b: i64) {
+    var sflag = 0; if is_signed { sflag = 16 }
+    if dw == 1 {
+        let _i = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_dst, 0,
+                            NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, cmp | sflag)
+        return
+    }
+    if cmp == NVCMP_EQ || cmp == NVCMP_NE {
+        let p_lo = nvmir_new_vreg(f, NVRC_PRED)
+        let _i0 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_lo, 0,
+                             NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, cmp)
+        var pset = 32; if cmp == NVCMP_EQ { pset = 0 } // 0=AND, 32=OR
+        let _i1 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_dst, 0,
+                             NVOP_VREG, a, 1, NVOP_VREG, b, 1, NVOP_VREG, p_lo, 0, 0, cmp | pset)
+        return
+    }
+    // Strict 64-bit ordered: (hi cmp_strict b_hi) OR ((hi == b_hi) AND (lo cmp_unsigned b_lo))
+    var strict = cmp
+    if cmp == NVCMP_LE { strict = NVCMP_LT }
+    else if cmp == NVCMP_GE { strict = NVCMP_GT }
+    let p_lo = nvmir_new_vreg(f, NVRC_PRED)
+    let p_eq = nvmir_new_vreg(f, NVRC_PRED)
+    let _i0 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_lo, 0,
+                         NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, cmp)
+    // p_eq = (a.hi == b.hi) AND p_lo
+    let _i1 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_eq, 0,
+                         NVOP_VREG, a, 1, NVOP_VREG, b, 1, NVOP_VREG, p_lo, 0, 0, NVCMP_EQ)
+    // p_dst = (a.hi strict b.hi) OR p_eq
+    let _i2 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_dst, 0,
+                         NVOP_VREG, a, 1, NVOP_VREG, b, 1, NVOP_VREG, p_eq, 0, 0, strict | sflag | 32)
+}
+
+fn nv_pred_to_u32(f: *NvMirFn, bb: i64, dst: i64, p_reg: i64) {
+    let one = nv_to_imm_or_reg(f, bb, 1)
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    let _s = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, dst, 0,
+                        NVOP_VREG, one, 0, NVOP_VREG, zero, 0, NVOP_VREG, p_reg, 0, 0, 0)
+}
+
+fn nv_emit_shift64(f: *NvMirFn, bb: i64, d: i64, op: i64, a: i64, sh: i64) {
+    let s32 = nvmir_new_vreg(f, NVRC_GPR)
+    let c3f = nv_to_imm_or_reg(f, bb, 63)
+    let _m = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, s32, 0,
+                        NVOP_VREG, sh, 0, NVOP_VREG, c3f, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+    let c32 = nv_to_imm_or_reg(f, bb, 32)
+    let p_ge = nvmir_new_vreg(f, NVRC_PRED)
+    let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_ge, 0,
+                        NVOP_VREG, s32, 0, NVOP_VREG, c32, 0, NVOP_NONE, 0, 0, 0, NVCMP_GE)
+    let lo_s = nvmir_new_vreg(f, NVRC_GPR)
+    let hi_s = nvmir_new_vreg(f, NVRC_GPR)
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    if op == IROp.Shl {
+        let _0 = nvmir_emit(f, bb, NvOp.Shf, NVOP_VREG, lo_s, 0,
+                            NVOP_ZERO, 0, 0, NVOP_VREG, s32, 0, NVOP_VREG, a, 0, 0, 1 | 16)
+        let _1 = nvmir_emit(f, bb, NvOp.Shf, NVOP_VREG, hi_s, 0,
+                            NVOP_VREG, a, 0, NVOP_VREG, s32, 0, NVOP_VREG, a, 1, 0, 1 | 8 | 16)
+        let hi_b = nvmir_new_vreg(f, NVRC_GPR)
+        let _2 = nvmir_emit(f, bb, NvOp.Shl, NVOP_VREG, hi_b, 0,
+                            NVOP_VREG, a, 0, NVOP_VREG, s32, 0, NVOP_NONE, 0, 0, 0, 0)
+        let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 0,
+                             NVOP_VREG, zero, 0, NVOP_VREG, lo_s, 0, NVOP_VREG, p_ge, 0, 0, 0)
+        let _s1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 1,
+                             NVOP_VREG, hi_b, 0, NVOP_VREG, hi_s, 0, NVOP_VREG, p_ge, 0, 0, 0)
+    } else {
+        let is_sar = (op == IROp.Sar)
+        var dt = 1; var sgn = 0
+        if is_sar { dt = 0; sgn = 1 }
+        let _0 = nvmir_emit(f, bb, NvOp.Shf, NVOP_VREG, lo_s, 0,
+                            NVOP_VREG, a, 0, NVOP_VREG, s32, 0, NVOP_VREG, a, 1, 0, dt | 4 | 16)
+        let lo_b = nvmir_new_vreg(f, NVRC_GPR)
+        let _1 = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, lo_b, 0,
+                            NVOP_VREG, a, 1, NVOP_VREG, s32, 0, NVOP_NONE, 0, 0, 0, sgn)
+        let _2 = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, hi_s, 0,
+                            NVOP_VREG, a, 1, NVOP_VREG, s32, 0, NVOP_NONE, 0, 0, 0, sgn)
+        var hi_b = zero
+        if is_sar {
+            let c31 = nv_to_imm_or_reg(f, bb, 31)
+            hi_b = nvmir_new_vreg(f, NVRC_GPR)
+            let _3 = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, hi_b, 0,
+                                NVOP_VREG, a, 1, NVOP_VREG, c31, 0, NVOP_NONE, 0, 0, 0, 1)
+        }
+        let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 0,
+                             NVOP_VREG, lo_b, 0, NVOP_VREG, lo_s, 0, NVOP_VREG, p_ge, 0, 0, 0)
+        let _s1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 1,
+                             NVOP_VREG, hi_b, 0, NVOP_VREG, hi_s, 0, NVOP_VREG, p_ge, 0, 0, 0)
+    }
+}
+
+fn nv_emit_sysval_u32(f: *NvMirFn, bb: i64, sr_id: i64) -> i64 {
+    let dst = nvmir_new_vreg(f, NVRC_GPR)
+    let _i = nvmir_emit(f, bb, NvOp.S2r, NVOP_VREG, dst, 0,
+                        NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, sr_id, 0)
+    if sr_id >= NV_SR_CTAID_X && sr_id <= NV_SR_CTAID_Z { f.uses_ctaid = 1 }
+    return dst
+}
+
+fn nv_emit_wg_dim(ctx: *NvIselCtx, bb: i64, dim: i64) -> i64 {
+    let f = ctx.f
+    let fn_p = &g_funcs[ctx.fi]
+    var w: i64 = fn_p.gpu_wg_x
+    if dim == 1 { w = fn_p.gpu_wg_y }
+    else if dim == 2 { w = fn_p.gpu_wg_z }
+    if w > 0 { return nv_to_imm_or_reg(f, bb, w) }
+    let r = nvmir_new_vreg(f, NVRC_GPR)
+    let _l = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, r, 0,
+                        NVOP_CBUF, ctx.abi.cbank_base + ctx.abi.implicit_off + dim * 4, 0,
+                        NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+    return r
+}
+
+fn nv_emit_local_linear(ctx: *NvIselCtx, bb: i64) -> i64 {
+    let f = ctx.f
+    let tx = nv_emit_sysval_u32(f, bb, NV_SR_TID_X)
+    let fn_p = &g_funcs[ctx.fi]
+    if fn_p.gpu_wg_y == 1 && fn_p.gpu_wg_z == 1 && fn_p.gpu_wg_x > 0 { return tx }
+    let ty = nv_emit_sysval_u32(f, bb, NV_SR_TID_Y)
+    let wx = nv_emit_wg_dim(ctx, bb, 0)
+    let lin2 = nvmir_new_vreg(f, NVRC_GPR)
+    let _m1 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, lin2, 0,
+                         NVOP_VREG, ty, 0, NVOP_VREG, wx, 0, NVOP_VREG, tx, 0, 0, 0)
+    if fn_p.gpu_wg_z == 1 && fn_p.gpu_wg_x > 0 { return lin2 }
+    let tz = nv_emit_sysval_u32(f, bb, NV_SR_TID_Z)
+    let wy = nv_emit_wg_dim(ctx, bb, 1)
+    let wxy = nvmir_new_vreg(f, NVRC_GPR)
+    let _m2 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, wxy, 0,
+                         NVOP_VREG, wx, 0, NVOP_VREG, wy, 0, NVOP_ZERO, 0, 0, 0, 0)
+    let lin3 = nvmir_new_vreg(f, NVRC_GPR)
+    let _m3 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, lin3, 0,
+                         NVOP_VREG, tz, 0, NVOP_VREG, wxy, 0, NVOP_VREG, lin2, 0, 0, 0)
+    return lin3
+}
+
+fn nv_emit_trap_store(ctx: *NvIselCtx, bb: i64, code: i64, line: i64) {
+    let abi = ctx.abi
+    if abi.trap_off < 0 { return }
+    let f = ctx.f
+    let ptr = nvmir_new_vreg(f, NVRC_GPR2)
+    let off = abi.cbank_base + abi.trap_off
+    let _l0 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, ptr, 0, NVOP_CBUF, off, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+    let _l1 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, ptr, 1, NVOP_CBUF, off + 4, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+    let one = nv_to_imm_or_reg(f, bb, 1)
+    let old = nvmir_new_vreg(f, NVRC_GPR)
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    // Atomically claim trap slot: atomicCAS(&trap[0], 0, 1)
+    let _a0 = nvmir_emit(f, bb, NvOp.AtomG, NVOP_VREG, old, 0,
+                         NVOP_VREG, ptr, 0, NVOP_VREG, one, 0, NVOP_VREG, zero, 0, 0, NVATOM_CAS)
+    let p_win = nvmir_new_vreg(f, NVRC_PRED)
+    let _eq = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_win, 0,
+                         NVOP_VREG, old, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
+    let c_vr = nv_to_imm_or_reg(f, bb, code)
+    let l_vr = nv_to_imm_or_reg(f, bb, line)
+    let s1 = nvmir_emit(f, bb, NvOp.Stg, NVOP_NONE, -1, 0,
+                        NVOP_VREG, ptr, 0, NVOP_VREG, c_vr, 0, NVOP_NONE, 0, 0, 4, NVMEM_B32 | (NVSCOPE_SYS << 4))
+    f.insts[s1].pred_kind = NVOP_VREG; f.insts[s1].pred = p_win
+    let s2 = nvmir_emit(f, bb, NvOp.Stg, NVOP_NONE, -1, 0,
+                        NVOP_VREG, ptr, 0, NVOP_VREG, l_vr, 0, NVOP_NONE, 0, 0, 8, NVMEM_B32 | (NVSCOPE_SYS << 4))
+    f.insts[s2].pred_kind = NVOP_VREG; f.insts[s2].pred = p_win
+    let _mb = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0,
+                         NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVSCOPE_SYS)
+}
+
+fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, code: i64, line: i64) {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let ok_bb = nvmir_new_bb(f)
+    if f.has_barrier == 0 {
+        let fail_bb = nvmir_new_bb(f)
+        nvmir_add_succ(f, bb, fail_bb)
+        nvmir_add_succ(f, bb, ok_bb)
+        let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
+        let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        nv_emit_trap_store(ctx, fail_bb, code, line)
+        let _ex = nvmir_emit(f, fail_bb, NvOp.Exit, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        *cur_bb_p = ok_bb
+        return
+    }
+    // Strategy B: poison warp lane & guard side-effecting stores
+    if ctx.v_poison < 0 {
+        ctx.v_poison = nvmir_new_vreg(f, NVRC_GPR)
+        nv_emit_imm32(f, 0, ctx.v_poison, 0, 0)
+    }
+    let fail_bb = nvmir_new_bb(f)
+    if f.sm_num >= 70 {
+        let bar = nvmir_new_vreg(f, NVRC_BAR)
+        let _bs = nvmir_emit(f, bb, NvOp.Bssy, NVOP_VREG, bar, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        nvmir_add_succ(f, bb, fail_bb); nvmir_add_succ(f, bb, ok_bb)
+        let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
+        let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        nv_emit_trap_store(ctx, fail_bb, code, line)
+        nv_emit_imm32(f, fail_bb, ctx.v_poison, 0, 1)
+        nvmir_add_succ(f, fail_bb, ok_bb)
+        let _jf = nvmir_emit(f, fail_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        let _sy = nvmir_emit(f, ok_bb, NvOp.BSync, NVOP_NONE, -1, 0, NVOP_VREG, bar, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    } else {
+        let _ss = nvmir_emit(f, bb, NvOp.SSy, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        nvmir_add_succ(f, bb, fail_bb); nvmir_add_succ(f, bb, ok_bb)
+        let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
+        let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        nv_emit_trap_store(ctx, fail_bb, code, line)
+        nv_emit_imm32(f, fail_bb, ctx.v_poison, 0, 1)
+        nvmir_add_succ(f, fail_bb, ok_bb)
+        let _jf = nvmir_emit(f, fail_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        let _sy = nvmir_emit(f, ok_bb, NvOp.Sync, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    }
+    *cur_bb_p = ok_bb
+}
+
+fn nv_emit_divrem(f: *NvMirFn, cur_bb_p: *i64, d: i64, dw: i64, is_signed: bool, is_rem: bool, a: i64, b: i64) {
+    // Clean 32/64-bit restoring binary division loop with explicit BB PHIs
+    let bb = *cur_bb_p
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    let one  = nv_to_imm_or_reg(f, bb, 1)
+    var bits = 64; if dw == 1 { bits = 32 }
+    var rc_d = NVRC_GPR2; if dw == 1 { rc_d = NVRC_GPR }
+
+    var ua = a
+    var ub = b
+    var q_neg: i64 = -1
+    var r_neg: i64 = -1
+    if is_signed {
+        let p_an = nvmir_new_vreg(f, NVRC_PRED)
+        let p_bn = nvmir_new_vreg(f, NVRC_PRED)
+        ua = nvmir_new_vreg(f, rc_d)
+        ub = nvmir_new_vreg(f, rc_d)
+        let na = nvmir_new_vreg(f, rc_d)
+        let nb = nvmir_new_vreg(f, rc_d)
+        if dw == 1 {
+            nv_emit_icmp_to_pred(f, bb, p_an, NVCMP_LT, true, 1, a, zero)
+            nv_emit_icmp_to_pred(f, bb, p_bn, NVCMP_LT, true, 1, b, zero)
+            let ia = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, na, 0, NVOP_ZERO, 0, 0, NVOP_VREG, a, 0, NVOP_ZERO, 0, 0, 0, 0)
+            f.insts[ia].s1_neg = 1u8
+            let ib = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, nb, 0, NVOP_ZERO, 0, 0, NVOP_VREG, b, 0, NVOP_ZERO, 0, 0, 0, 0)
+            f.insts[ib].s1_neg = 1u8
+            let _sa = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ua, 0, NVOP_VREG, na, 0, NVOP_VREG, a, 0, NVOP_VREG, p_an, 0, 0, 0)
+            let _sb = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ub, 0, NVOP_VREG, nb, 0, NVOP_VREG, b, 0, NVOP_VREG, p_bn, 0, 0, 0)
+        } else {
+            let z64 = nvmir_new_vreg(f, NVRC_GPR2)
+            nv_emit_imm32(f, bb, z64, 0, 0); nv_emit_imm32(f, bb, z64, 1, 0)
+            nv_emit_icmp_to_pred(f, bb, p_an, NVCMP_LT, true, 2, a, z64)
+            nv_emit_icmp_to_pred(f, bb, p_bn, NVCMP_LT, true, 2, b, z64)
+            nv_emit_add64(f, bb, na, z64, a, true)
+            nv_emit_add64(f, bb, nb, z64, b, true)
+            let _sa0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ua, 0, NVOP_VREG, na, 0, NVOP_VREG, a, 0, NVOP_VREG, p_an, 0, 0, 0)
+            let _sa1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ua, 1, NVOP_VREG, na, 1, NVOP_VREG, a, 1, NVOP_VREG, p_an, 0, 0, 0)
+            let _sb0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ub, 0, NVOP_VREG, nb, 0, NVOP_VREG, b, 0, NVOP_VREG, p_bn, 0, 0, 0)
+            let _sb1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, ub, 1, NVOP_VREG, nb, 1, NVOP_VREG, b, 1, NVOP_VREG, p_bn, 0, 0, 0)
+        }
+        let s_an = nvmir_new_vreg(f, NVRC_GPR); nv_pred_to_u32(f, bb, s_an, p_an)
+        let s_bn = nvmir_new_vreg(f, NVRC_GPR); nv_pred_to_u32(f, bb, s_bn, p_bn)
+        let s_x  = nvmir_new_vreg(f, NVRC_GPR)
+        let _xr  = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, s_x, 0, NVOP_VREG, s_an, 0, NVOP_VREG, s_bn, 0, NVOP_ZERO, 0, 0, NVLOP3_XOR, 0)
+        q_neg = nvmir_new_vreg(f, NVRC_PRED)
+        r_neg = p_an
+        let _pq = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, q_neg, 0, NVOP_VREG, s_x, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
+    }
+
+    let z64_i = nvmir_new_vreg(f, rc_d)
+    nv_emit_imm32(f, bb, z64_i, 0, 0)
+    if dw > 1 { nv_emit_imm32(f, bb, z64_i, 1, 0) }
+    let p_nz = nvmir_new_vreg(f, NVRC_PRED)
+    nv_emit_icmp_to_pred(f, bb, p_nz, NVCMP_NE, false, dw, ub, z64_i)
+
+    let loop_bb = nvmir_new_bb(f)
+    let done_bb = nvmir_new_bb(f)
+    let i_init = nv_to_imm_or_reg(f, bb, bits)
+
+    nvmir_add_succ(f, bb, loop_bb); nvmir_add_succ(f, bb, done_bb)
+    let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, loop_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = p_nz
+    let _jdone = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, done_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+
+    // Loop header: q_p, r_p, i_p
+    let q_p = nvmir_new_vreg(f, rc_d)
+    let r_p = nvmir_new_vreg(f, rc_d)
+    let i_p = nvmir_new_vreg(f, NVRC_GPR)
+    let q_n = nvmir_new_vreg(f, rc_d)
+    let r_n = nvmir_new_vreg(f, rc_d)
+    let i_n = nvmir_new_vreg(f, NVRC_GPR)
+
+    var s: i64 = 0
+    while s < dw {
+        var pa = nvmir_push_phi_arg(f, -1, bb, NVOP_VREG, z64_i, s)
+        pa = nvmir_push_phi_arg(f, pa, loop_bb, NVOP_VREG, q_n, s)
+        let pq = nvmir_emit(f, loop_bb, NvOp.Phi, NVOP_VREG, q_p, s, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, pa, 0)
+        f.insts[pq].aux = 1
+
+        var pr = nvmir_push_phi_arg(f, -1, bb, NVOP_VREG, z64_i, s)
+        pr = nvmir_push_phi_arg(f, pr, loop_bb, NVOP_VREG, r_n, s)
+        let pr_i = nvmir_emit(f, loop_bb, NvOp.Phi, NVOP_VREG, r_p, s, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, pr, 0)
+        f.insts[pr_i].aux = 1
+        s += 1
+    }
+    var pi_a = nvmir_push_phi_arg(f, -1, bb, NVOP_VREG, i_init, 0)
+    pi_a = nvmir_push_phi_arg(f, pi_a, loop_bb, NVOP_VREG, i_n, 0)
+    let pi_i = nvmir_emit(f, loop_bb, NvOp.Phi, NVOP_VREG, i_p, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, pi_a, 0)
+    f.insts[pi_i].aux = 1
+
+    // i_n = i_p - 1; bit = (ua >> i_n) & 1; r1 = (r_p << 1) | bit
+    let neg_one = nvmir_emit(f, loop_bb, NvOp.IAdd3, NVOP_VREG, i_n, 0, NVOP_VREG, i_p, 0, NVOP_VREG, one, 0, NVOP_ZERO, 0, 0, 0, 0)
+    f.insts[neg_one].s1_neg = 1u8
+
+    let bit_v = nvmir_new_vreg(f, NVRC_GPR)
+    if dw == 1 {
+        let tmp = nvmir_new_vreg(f, NVRC_GPR)
+        let _sh = nvmir_emit(f, loop_bb, NvOp.Shr, NVOP_VREG, tmp, 0, NVOP_VREG, ua, 0, NVOP_VREG, i_n, 0, NVOP_NONE, 0, 0, 0, 0)
+        let _an = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, bit_v, 0, NVOP_VREG, tmp, 0, NVOP_VREG, one, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+        let r_sh = nvmir_new_vreg(f, NVRC_GPR)
+        let _rs = nvmir_emit(f, loop_bb, NvOp.Shl, NVOP_VREG, r_sh, 0, NVOP_VREG, r_p, 0, NVOP_VREG, one, 0, NVOP_NONE, 0, 0, 0, 0)
+        let r1  = nvmir_new_vreg(f, NVRC_GPR)
+        let _ro = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, r1, 0, NVOP_VREG, r_sh, 0, NVOP_VREG, bit_v, 0, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+        let p_ge = nvmir_new_vreg(f, NVRC_PRED)
+        nv_emit_icmp_to_pred(f, loop_bb, p_ge, NVCMP_GE, false, 1, r1, ub)
+        let r_sub = nvmir_new_vreg(f, NVRC_GPR)
+        let irs = nvmir_emit(f, loop_bb, NvOp.IAdd3, NVOP_VREG, r_sub, 0, NVOP_VREG, r1, 0, NVOP_VREG, ub, 0, NVOP_ZERO, 0, 0, 0, 0)
+        f.insts[irs].s1_neg = 1u8
+        let _sr = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, r_n, 0, NVOP_VREG, r_sub, 0, NVOP_VREG, r1, 0, NVOP_VREG, p_ge, 0, 0, 0)
+        let q_bit = nvmir_new_vreg(f, NVRC_GPR)
+        let _qb = nvmir_emit(f, loop_bb, NvOp.Shl, NVOP_VREG, q_bit, 0, NVOP_VREG, one, 0, NVOP_VREG, i_n, 0, NVOP_NONE, 0, 0, 0, 0)
+        let q_set = nvmir_new_vreg(f, NVRC_GPR)
+        let _qo = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, q_set, 0, NVOP_VREG, q_p, 0, NVOP_VREG, q_bit, 0, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+        let _sq = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, q_n, 0, NVOP_VREG, q_set, 0, NVOP_VREG, q_p, 0, NVOP_VREG, p_ge, 0, 0, 0)
+    } else {
+        let tmp = nvmir_new_vreg(f, NVRC_GPR2)
+        nv_emit_shift64(f, loop_bb, tmp, IROp.Shr, ua, i_n)
+        let _an = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, bit_v, 0, NVOP_VREG, tmp, 0, NVOP_VREG, one, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+        let r_sh = nvmir_new_vreg(f, NVRC_GPR2)
+        nv_emit_shift64(f, loop_bb, r_sh, IROp.Shl, r_p, one)
+        let r1 = nvmir_new_vreg(f, NVRC_GPR2)
+        let _ro = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, r1, 0, NVOP_VREG, r_sh, 0, NVOP_VREG, bit_v, 0, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+        nv_emit_mov(f, loop_bb, r1, 1, NVOP_VREG, r_sh, 1)
+        let p_ge = nvmir_new_vreg(f, NVRC_PRED)
+        nv_emit_icmp_to_pred(f, loop_bb, p_ge, NVCMP_GE, false, 2, r1, ub)
+        let r_sub = nvmir_new_vreg(f, NVRC_GPR2)
+        nv_emit_add64(f, loop_bb, r_sub, r1, ub, true)
+        let _sr0 = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, r_n, 0, NVOP_VREG, r_sub, 0, NVOP_VREG, r1, 0, NVOP_VREG, p_ge, 0, 0, 0)
+        let _sr1 = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, r_n, 1, NVOP_VREG, r_sub, 1, NVOP_VREG, r1, 1, NVOP_VREG, p_ge, 0, 0, 0)
+        let one64 = nvmir_new_vreg(f, NVRC_GPR2)
+        nv_emit_imm32(f, loop_bb, one64, 0, 1); nv_emit_imm32(f, loop_bb, one64, 1, 0)
+        let q_bit = nvmir_new_vreg(f, NVRC_GPR2)
+        nv_emit_shift64(f, loop_bb, q_bit, IROp.Shl, one64, i_n)
+        let q_set = nvmir_new_vreg(f, NVRC_GPR2)
+        let _qo0 = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, q_set, 0, NVOP_VREG, q_p, 0, NVOP_VREG, q_bit, 0, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+        let _qo1 = nvmir_emit(f, loop_bb, NvOp.Lop3, NVOP_VREG, q_set, 1, NVOP_VREG, q_p, 1, NVOP_VREG, q_bit, 1, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+        let _sq0 = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, q_n, 0, NVOP_VREG, q_set, 0, NVOP_VREG, q_p, 0, NVOP_VREG, p_ge, 0, 0, 0)
+        let _sq1 = nvmir_emit(f, loop_bb, NvOp.Sel, NVOP_VREG, q_n, 1, NVOP_VREG, q_set, 1, NVOP_VREG, q_p, 1, NVOP_VREG, p_ge, 0, 0, 0)
+    }
+
+    let p_more = nvmir_new_vreg(f, NVRC_PRED)
+    let _pm = nvmir_emit(f, loop_bb, NvOp.ISetP, NVOP_VREG, p_more, 0, NVOP_VREG, i_n, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_GT)
+    nvmir_add_succ(f, loop_bb, loop_bb); nvmir_add_succ(f, loop_bb, done_bb)
+    let bl = nvmir_emit(f, loop_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, loop_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    f.insts[bl].pred_kind = NVOP_VREG; f.insts[bl].pred = p_more
+    let _jd2 = nvmir_emit(f, loop_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, done_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+
+    // Done merge PHIs + signed fixup
+    let raw_res = nvmir_new_vreg(f, rc_d)
+    var res_n = q_n; if is_rem { res_n = r_n }
+    s = 0
+    while s < dw {
+        var pd = nvmir_push_phi_arg(f, -1, bb, NVOP_VREG, z64_i, s)
+        pd = nvmir_push_phi_arg(f, pd, loop_bb, NVOP_VREG, res_n, s)
+        let pr_d = nvmir_emit(f, done_bb, NvOp.Phi, NVOP_VREG, raw_res, s, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, pd, 0)
+        f.insts[pr_d].aux = 1
+        s += 1
+    }
+    if is_signed {
+        var neg_p = q_neg; if is_rem { neg_p = r_neg }
+        let neg_v = nvmir_new_vreg(f, rc_d)
+        if dw == 1 {
+            let i_neg = nvmir_emit(f, done_bb, NvOp.IAdd3, NVOP_VREG, neg_v, 0, NVOP_ZERO, 0, 0, NVOP_VREG, raw_res, 0, NVOP_ZERO, 0, 0, 0, 0)
+            f.insts[i_neg].s1_neg = 1u8
+            let _sf = nvmir_emit(f, done_bb, NvOp.Sel, NVOP_VREG, d, 0, NVOP_VREG, neg_v, 0, NVOP_VREG, raw_res, 0, NVOP_VREG, neg_p, 0, 0, 0)
+        } else {
+            nv_emit_add64(f, done_bb, neg_v, z64_i, raw_res, true)
+            let _sf0 = nvmir_emit(f, done_bb, NvOp.Sel, NVOP_VREG, d, 0, NVOP_VREG, neg_v, 0, NVOP_VREG, raw_res, 0, NVOP_VREG, neg_p, 0, 0, 0)
+            let _sf1 = nvmir_emit(f, done_bb, NvOp.Sel, NVOP_VREG, d, 1, NVOP_VREG, neg_v, 1, NVOP_VREG, raw_res, 1, NVOP_VREG, neg_p, 0, 0, 0)
+        }
+    } else {
+        nv_copy_val(f, done_bb, d, raw_res, dw)
+    }
+    *cur_bb_p = done_bb
+}
+
+fn nv_mem_type_from_tid(tid: i64) -> i64 {
+    let sz = type_sizeof(tid)
+    let is_s = nv_is_signed_tid(tid)
+    if sz == 1 { if is_s { return NVMEM_S8 }; return NVMEM_U8 }
+    if sz == 2 { if is_s { return NVMEM_S16 }; return NVMEM_U16 }
+    if sz == 4 { return NVMEM_B32 }
+    return NVMEM_B64
+}
+
+fn nv_emit_sg_vote(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let dv = ctx.vreg_mir[inst.dst]
+    let sub = inst.imm
+    if sub == GPU_SGV_ELECT {
+        let lanemask_lt = nv_emit_sysval_u32(f, bb, NV_SR_LANEMASK_LT)
+        let active = nvmir_new_vreg(f, NVRC_GPR)
+        let _v = nvmir_emit(f, bb, NvOp.Vote, NVOP_VREG, active, 0, NVOP_PT, 7, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVVOTE_BALLOT)
+        let lower = nvmir_new_vreg(f, NVRC_GPR)
+        let _a = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, lower, 0, NVOP_VREG, lanemask_lt, 0, NVOP_VREG, active, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+        let zero = nv_to_imm_or_reg(f, bb, 0)
+        let p_e = nvmir_new_vreg(f, NVRC_PRED)
+        let _e = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_e, 0, NVOP_VREG, lower, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
+        nv_pred_to_u32(f, bb, dv, p_e)
+        return
+    }
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    let p_in = nvmir_new_vreg(f, NVRC_PRED)
+    let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_in, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
+    if sub == GPU_SGV_BALLOT {
+        let _v = nvmir_emit(f, bb, NvOp.Vote, NVOP_VREG, dv, 0, NVOP_VREG, p_in, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVVOTE_BALLOT)
+        return
+    }
+    let p_out = nvmir_new_vreg(f, NVRC_PRED)
+    var vop = NVVOTE_ANY; if sub == GPU_SGV_ALL { vop = NVVOTE_ALL }
+    let v_i = nvmir_emit(f, bb, NvOp.Vote, NVOP_ZERO, 255, 0, NVOP_VREG, p_in, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, vop)
+    f.insts[v_i].dst_p_kind = NVOP_VREG; f.insts[v_i].dst_p = p_out
+    nv_pred_to_u32(f, bb, dv, p_out)
+}
+
+fn nv_emit_sg_shuffle(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let dv = ctx.vreg_mir[inst.dst]
+    let dw = nv_tid_dwords(inst.tid)
+    let sub = inst.imm
+    let val = ctx.vreg_mir[inst.a]
+    let arg = ctx.vreg_mir[inst.b]
+    var sh_op = NVSHFL_IDX
+    var c_val = 0x1F
+    var lane_arg = arg
+    if sub == GPU_SGS_XOR { sh_op = NVSHFL_BFLY }
+    else if sub == GPU_SGS_UP { sh_op = NVSHFL_UP; c_val = 0 }
+    else if sub == GPU_SGS_DOWN { sh_op = NVSHFL_DOWN }
+    else if sub == GPU_SGS_ROTATE {
+        let lid = nv_emit_sysval_u32(f, bb, NV_SR_LANE_ID)
+        let sum = nvmir_new_vreg(f, NVRC_GPR)
+        let _a = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, sum, 0, NVOP_VREG, lid, 0, NVOP_VREG, arg, 0, NVOP_ZERO, 0, 0, 0, 0)
+        let m31 = nv_to_imm_or_reg(f, bb, 31)
+        lane_arg = nvmir_new_vreg(f, NVRC_GPR)
+        let _m = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, lane_arg, 0, NVOP_VREG, sum, 0, NVOP_VREG, m31, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+    }
+    var s: i64 = 0
+    while s < dw {
+        let _sh = nvmir_emit(f, bb, NvOp.Shfl, NVOP_VREG, dv, s,
+                             NVOP_VREG, val, s, NVOP_VREG, lane_arg, 0, NVOP_IMM, c_val, 0, 0, sh_op)
+        s += 1
+    }
+}
+
+fn nv_emit_sg_reduce(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let dv = ctx.vreg_mir[inst.dst]
+    let tid = inst.tid
+    let is_f = type_is_float(tid)
+    let is_s = nv_is_signed_tid(tid)
+    let r_op = inst.imm
+    let cur = nvmir_new_vreg(f, nv_tid_rc(tid))
+    nv_copy_val(f, bb, cur, ctx.vreg_mir[inst.a], nv_tid_dwords(tid))
+    var mask: i64 = 16
+    while mask >= 1 {
+        let peer = nvmir_new_vreg(f, nv_tid_rc(tid))
+        let dw = nv_tid_dwords(tid)
+        var s: i64 = 0
+        while s < dw {
+            let _sh = nvmir_emit(f, bb, NvOp.Shfl, NVOP_VREG, peer, s,
+                                 NVOP_VREG, cur, s, NVOP_IMM, mask, 0, NVOP_IMM, 0x1F, 0, 0, NVSHFL_BFLY)
+            s += 1
+        }
+        let nxt = nvmir_new_vreg(f, nv_tid_rc(tid))
+        if is_f && type_sizeof(tid) == 4 {
+            if r_op == GPU_SGR_ADD {
+                let _a = nvmir_emit(f, bb, NvOp.FAdd, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, 0)
+            } else {
+                var mm_s = 1; if r_op == GPU_SGR_MIN { mm_s = 0 }
+                let _m = nvmir_emit(f, bb, NvOp.FMnMx, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, mm_s)
+            }
+        } else if is_f && type_sizeof(tid) == 8 {
+            if r_op == GPU_SGR_ADD {
+                let _a = nvmir_emit(f, bb, NvOp.DAdd, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, 0)
+            } else {
+                let p_lt = nvmir_new_vreg(f, NVRC_PRED)
+                var cmp = NVCMP_GT; if r_op == GPU_SGR_MIN { cmp = NVCMP_LT }
+                let _d = nvmir_emit(f, bb, NvOp.DSetP, NVOP_VREG, p_lt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, cmp)
+                let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_VREG, p_lt, 0, 0, 0)
+                let _s1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, nxt, 1, NVOP_VREG, cur, 1, NVOP_VREG, peer, 1, NVOP_VREG, p_lt, 0, 0, 0)
+            }
+        } else if dw == 1 {
+            if r_op == GPU_SGR_ADD {
+                let _a = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_ZERO, 0, 0, 0, 0)
+            } else {
+                let p_lt = nvmir_new_vreg(f, NVRC_PRED)
+                var cmp = NVCMP_GT; if r_op == GPU_SGR_MIN { cmp = NVCMP_LT }
+                nv_emit_icmp_to_pred(f, bb, p_lt, cmp, is_s, 1, cur, peer)
+                let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, nxt, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_VREG, p_lt, 0, 0, 0)
+            }
+        } else {
+            nv_emit_add64(f, bb, nxt, cur, peer, false)
+        }
+        nv_copy_val(f, bb, cur, nxt, dw)
+        mask = mask >> 1
+    }
+    nv_copy_val(f, bb, dv, cur, nv_tid_dwords(tid))
+}
+
+fn nv_emit_sg_scan(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let dv = ctx.vreg_mir[inst.dst]
+    let tid = inst.tid
+    let dw = nv_tid_dwords(tid)
+    let is_f = type_is_float(tid)
+    let lid = nv_emit_sysval_u32(f, bb, NV_SR_LANE_ID)
+    let cur = nvmir_new_vreg(f, nv_tid_rc(tid))
+    nv_copy_val(f, bb, cur, ctx.vreg_mir[inst.a], dw)
+    var off: i64 = 1
+    while off <= 16 {
+        let peer = nvmir_new_vreg(f, nv_tid_rc(tid))
+        var s: i64 = 0
+        while s < dw {
+            let _sh = nvmir_emit(f, bb, NvOp.Shfl, NVOP_VREG, peer, s,
+                                 NVOP_VREG, cur, s, NVOP_IMM, off, 0, NVOP_IMM, 0, 0, 0, NVSHFL_UP)
+            s += 1
+        }
+        let off_v = nv_to_imm_or_reg(f, bb, off)
+        let p_ge = nvmir_new_vreg(f, NVRC_PRED)
+        let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_ge, 0, NVOP_VREG, lid, 0, NVOP_VREG, off_v, 0, NVOP_NONE, 0, 0, 0, NVCMP_GE)
+        let sum = nvmir_new_vreg(f, nv_tid_rc(tid))
+        if is_f && type_sizeof(tid) == 4 {
+            let _a = nvmir_emit(f, bb, NvOp.FAdd, NVOP_VREG, sum, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else if is_f && type_sizeof(tid) == 8 {
+            let _a = nvmir_emit(f, bb, NvOp.DAdd, NVOP_VREG, sum, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else if dw == 1 {
+            let _a = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, sum, 0, NVOP_VREG, cur, 0, NVOP_VREG, peer, 0, NVOP_ZERO, 0, 0, 0, 0)
+        } else {
+            nv_emit_add64(f, bb, sum, cur, peer, false)
+        }
+        s = 0
+        while s < dw {
+            let _sl = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, cur, s, NVOP_VREG, sum, s, NVOP_VREG, cur, s, NVOP_VREG, p_ge, 0, 0, 0)
+            s += 1
+        }
+        off = off * 2
+    }
+    if inst.imm == GPU_SGSC_INC_ADD {
+        nv_copy_val(f, bb, dv, cur, dw)
+        return
+    }
+    // Exclusive scan: shift UP by 1; lane 0 -> 0
+    let shf = nvmir_new_vreg(f, nv_tid_rc(tid))
+    var s: i64 = 0
+    while s < dw {
+        let _sh = nvmir_emit(f, bb, NvOp.Shfl, NVOP_VREG, shf, s, NVOP_VREG, cur, s, NVOP_IMM, 1, 0, NVOP_IMM, 0, 0, 0, NVSHFL_UP)
+        s += 1
+    }
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    let p_gt0 = nvmir_new_vreg(f, NVRC_PRED)
+    let _c0 = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_gt0, 0, NVOP_VREG, lid, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_GT)
+    s = 0
+    while s < dw {
+        let _sl = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, dv, s, NVOP_VREG, shf, s, NVOP_VREG, zero, 0, NVOP_VREG, p_gt0, 0, 0, 0)
+        s += 1
+    }
+}
+
+fn nv_emit_cast(f: *NvMirFn, bb: i64, dst: i64, src: i64, src_tid: i64, dst_tid: i64) {
+    let df = type_is_float(dst_tid); let sf = type_is_float(src_tid)
+    let dsz = type_sizeof(dst_tid); let ssz = type_sizeof(src_tid)
+    if df && sf {
+        if dsz == ssz { nv_copy_val(f, bb, dst, src, nv_tid_dwords(dst_tid)); return }
+        var dl = 3; if dsz == 2 { dl = 1 } else if dsz == 4 { dl = 2 }
+        var sl = 3; if ssz == 2 { sl = 1 } else if ssz == 4 { sl = 2 }
+        let _i = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, dst, 0, NVOP_VREG, src, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, dl | (sl << 4))
+        return
+    }
+    if df && !sf {
+        var dl = 3; if dsz == 2 { dl = 1 } else if dsz == 4 { dl = 2 }
+        var sl = 3; if ssz <= 4 { sl = 2 }
+        var sgn = 0; if nv_is_signed_tid(src_tid) { sgn = 256 }
+        let _i = nvmir_emit(f, bb, NvOp.I2F, NVOP_VREG, dst, 0, NVOP_VREG, src, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, dl | (sl << 4) | sgn)
+        return
+    }
+    if !df && sf {
+        var dl = 3; if dsz <= 4 { dl = 2 }
+        var sl = 3; if ssz == 2 { sl = 1 } else if ssz == 4 { sl = 2 }
+        var sgn = 0; if nv_is_signed_tid(dst_tid) { sgn = 256 }
+        let _i = nvmir_emit(f, bb, NvOp.F2I, NVOP_VREG, dst, 0, NVOP_VREG, src, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, dl | (sl << 4) | sgn)
+        return
+    }
+    // Integer <-> Integer / Ptr
+    nv_emit_mov(f, bb, dst, 0, NVOP_VREG, src, 0)
+    if dsz > 4 {
+        if ssz > 4 {
+            nv_emit_mov(f, bb, dst, 1, NVOP_VREG, src, 1)
+        } else if nv_is_signed_tid(src_tid) {
+            let c31 = nv_to_imm_or_reg(f, bb, 31)
+            let _sh = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, dst, 1, NVOP_VREG, src, 0, NVOP_VREG, c31, 0, NVOP_NONE, 0, 0, 0, 1)
+        } else {
+            nv_emit_imm32(f, bb, dst, 1, 0)
+        }
+    }
+}
+
+fn nv_emit_atomic_as(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let sub = inst.imm & 0xFF
+    let as_ = (inst.imm >> 16) & 15
+    let is_sh = (as_ == AS_SHARED) || (ctx.vloc_is_lds[inst.a] != 0u8)
+    let tid = inst.tid
+    let mt = nv_mem_type_from_tid(tid)
+    if sub == GPU_ATM_LOAD || sub == GPU_ATM_STORE {
+        var msc = NVSCOPE_GPU; if is_sh { msc = NVSCOPE_CTA }
+        let _m1 = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, msc)
+        if sub == GPU_ATM_LOAD {
+            var lm = NvOp.Ldg; if is_sh { lm = NvOp.Lds }
+            let _ld = nvmir_emit(f, bb, lm, NVOP_VREG, ctx.vreg_mir[inst.dst], 0,
+                                 NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, mt | (NVSCOPE_GPU << 4))
+        } else {
+            var sm = NvOp.Stg; if is_sh { sm = NvOp.Sts }
+            let _st = nvmir_emit(f, bb, sm, NVOP_NONE, -1, 0,
+                                 NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, ctx.vreg_mir[inst.b], 0, NVOP_NONE, 0, 0, 0, mt | (NVSCOPE_GPU << 4))
+        }
+        return
+    }
+    var aop = NVATOM_ADD
+    var cmpr = -1
+    var data_r = ctx.vreg_mir[inst.b]
+    if sub == GPU_ATM_XCHG { aop = NVATOM_EXCH }
+    else if sub == GPU_ATM_CAS { aop = NVATOM_CAS; cmpr = ctx.vreg_mir[inst.b]; data_r = ctx.vreg_mir[inst.aux] }
+    else if sub == GPU_ATM_SUB {
+        let neg_v = nvmir_new_vreg(f, nv_tid_rc(tid))
+        if nv_tid_dwords(tid) == 1 {
+            let iv = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, neg_v, 0, NVOP_ZERO, 0, 0, NVOP_VREG, data_r, 0, NVOP_ZERO, 0, 0, 0, 0)
+            f.insts[iv].s1_neg = 1u8
+        } else {
+            let z64 = nvmir_new_vreg(f, NVRC_GPR2); nv_emit_imm32(f, bb, z64, 0, 0); nv_emit_imm32(f, bb, z64, 1, 0)
+            nv_emit_add64(f, bb, neg_v, z64, data_r, true)
+        }
+        data_r = neg_v
+    }
+    else if sub == GPU_ATM_MIN { aop = NVATOM_MIN }
+    else if sub == GPU_ATM_MAX { aop = NVATOM_MAX }
+    else if sub == GPU_ATM_AND { aop = NVATOM_AND }
+    else if sub == GPU_ATM_OR  { aop = NVATOM_OR }
+    else if sub == GPU_ATM_XOR { aop = NVATOM_XOR }
+
+    var atype: i64 = 0
+    if type_is_float(tid) { atype = 3 }
+    else if type_sizeof(tid) == 8 { atype = 2 }
+    else if nv_is_signed_tid(tid) { atype = 1 }
+
+    var amop = NvOp.AtomG; if is_sh { amop = NvOp.AtomS }
+    var k2 = NVOP_NONE; var v2 = 0; if cmpr >= 0 { k2 = NVOP_VREG; v2 = cmpr }
+    let _at = nvmir_emit(f, bb, amop, NVOP_VREG, ctx.vreg_mir[inst.dst], 0,
+                         NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, data_r, 0,
+                         k2, v2, 0, 0, aop | (atype << 4))
+}
+
+fn nv_emit_dp4a(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    if f.enc_family == NV_ENC_SM6X {
+        var acc = ctx.vreg_mir[inst.aux]
+        var is_s = 0; if inst.imm == GPU_DOT_I8X4 { is_s = 1 }
+        let c24 = nv_to_imm_or_reg(f, bb, 24)
+        let cff = nv_to_imm_or_reg(f, bb, 0xFF)
+        var bi: i64 = 0
+        while bi < 4 {
+            let sh_l = nv_to_imm_or_reg(f, bb, 24 - bi * 8)
+            let ba = nvmir_new_vreg(f, NVRC_GPR); let bb_v = nvmir_new_vreg(f, NVRC_GPR)
+            if is_s != 0 {
+                let ta = nvmir_new_vreg(f, NVRC_GPR); let tb = nvmir_new_vreg(f, NVRC_GPR)
+                let _la = nvmir_emit(f, bb, NvOp.Shl, NVOP_VREG, ta, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, sh_l, 0, NVOP_NONE, 0, 0, 0, 0)
+                let _ra = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, ba, 0, NVOP_VREG, ta, 0, NVOP_VREG, c24, 0, NVOP_NONE, 0, 0, 0, 1)
+                let _lb = nvmir_emit(f, bb, NvOp.Shl, NVOP_VREG, tb, 0, NVOP_VREG, ctx.vreg_mir[inst.b], 0, NVOP_VREG, sh_l, 0, NVOP_NONE, 0, 0, 0, 0)
+                let _rb = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, bb_v, 0, NVOP_VREG, tb, 0, NVOP_VREG, c24, 0, NVOP_NONE, 0, 0, 0, 1)
+            } else {
+                let sh_r = nv_to_imm_or_reg(f, bb, bi * 8)
+                let ta = nvmir_new_vreg(f, NVRC_GPR); let tb = nvmir_new_vreg(f, NVRC_GPR)
+                let _ra = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, ta, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, sh_r, 0, NVOP_NONE, 0, 0, 0, 0)
+                let _ma = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, ba, 0, NVOP_VREG, ta, 0, NVOP_VREG, cff, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+                let _rb = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, tb, 0, NVOP_VREG, ctx.vreg_mir[inst.b], 0, NVOP_VREG, sh_r, 0, NVOP_NONE, 0, 0, 0, 0)
+                let _mb = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, bb_v, 0, NVOP_VREG, tb, 0, NVOP_VREG, cff, 0, NVOP_ZERO, 0, 0, NVLOP3_AND, 0)
+            }
+            let nxt = nvmir_new_vreg(f, NVRC_GPR)
+            let _im = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, nxt, 0, NVOP_VREG, ba, 0, NVOP_VREG, bb_v, 0, NVOP_VREG, acc, 0, 0, is_s)
+            acc = nxt
+            bi += 1
+        }
+        nv_emit_mov(f, bb, ctx.vreg_mir[inst.dst], 0, NVOP_VREG, acc, 0)
+        return
+    }
+    var sgn = 0; if inst.imm == GPU_DOT_I8X4 { sgn = 3 }
+    let _d = nvmir_emit(f, bb, NvOp.IDp4, NVOP_VREG, ctx.vreg_mir[inst.dst], 0,
+                        NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, ctx.vreg_mir[inst.b], 0,
+                        NVOP_VREG, ctx.vreg_mir[inst.aux], 0, 0, sgn)
+}
+
+fn nv_lower_mem_sync(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let op = inst.op
+
+    if op == IROp.LeaLocal {
+        nv_emit_imm32(f, bb, ctx.vreg_mir[inst.dst], 0, ctx.slot_off[inst.imm])
+        return true
+    }
+    if op == IROp.GpuLeaShared {
+        nv_emit_imm32(f, bb, ctx.vreg_mir[inst.dst], 0, ctx.lds_slot_off[inst.imm])
+        return true
+    }
+    if op == IROp.SlotLoad || op == IROp.SlotStore {
+        let si = inst.imm
+        let is_sh = (ctx.lds_slot_off[si] >= 0)
+        var off = ctx.slot_off[si]; if is_sh { off = ctx.lds_slot_off[si] }
+        let mt = nv_mem_type_from_tid(inst.tid)
+        if op == IROp.SlotLoad {
+            var mop = NvOp.Ldl; if is_sh { mop = NvOp.Lds }
+            let _i = nvmir_emit(f, bb, mop, NVOP_VREG, ctx.vreg_mir[inst.dst], 0,
+                                NVOP_ZERO, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, off, mt)
+        } else {
+            var mop = NvOp.Stl; if is_sh { mop = NvOp.Sts }
+            let _i = nvmir_emit(f, bb, mop, NVOP_NONE, -1, 0,
+                                NVOP_ZERO, 0, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_NONE, 0, 0, off, mt)
+        }
+        return true
+    }
+    if op == IROp.Load || op == IROp.GpuLoadAS {
+        let dv = ctx.vreg_mir[inst.dst]
+        let addr = ctx.vreg_mir[inst.a]
+        var disp: i64 = 0; if op == IROp.Load { disp = inst.imm }
+        let is_sh = (op == IROp.GpuLoadAS && (inst.imm & 15) == AS_SHARED) || (ctx.vloc_is_lds[inst.a] != 0u8)
+        let is_loc = !is_sh && (ctx.vloc_is_local[inst.a] != 0u8)
+        let mt = nv_mem_type_from_tid(inst.tid)
+        if is_sh {
+            let _i = nvmir_emit(f, bb, NvOp.Lds, NVOP_VREG, dv, 0, NVOP_VREG, addr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, disp, mt)
+        } else if is_loc {
+            let _i = nvmir_emit(f, bb, NvOp.Ldl, NVOP_VREG, dv, 0, NVOP_VREG, addr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, disp, mt)
+        } else {
+            let _i = nvmir_emit(f, bb, NvOp.Ldg, NVOP_VREG, dv, 0, NVOP_VREG, addr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, disp, mt | (NVSCOPE_GPU << 4))
+        }
+        return true
+    }
+    if op == IROp.Store || op == IROp.GpuStoreAS {
+        let addr = ctx.vreg_mir[inst.a]
+        let val  = ctx.vreg_mir[inst.b]
+        var disp: i64 = 0; if op == IROp.Store { disp = inst.imm }
+        let is_sh = (op == IROp.GpuStoreAS && (inst.imm & 15) == AS_SHARED) || (ctx.vloc_is_lds[inst.a] != 0u8)
+        let is_loc = !is_sh && (ctx.vloc_is_local[inst.a] != 0u8)
+        let mt = nv_mem_type_from_tid(inst.tid)
+        var p_ok: i64 = -1
+        if ctx.v_poison >= 0 && !is_loc {
+            let z = nv_to_imm_or_reg(f, bb, 0)
+            p_ok = nvmir_new_vreg(f, NVRC_PRED)
+            let _pc = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_ok, 0, NVOP_VREG, ctx.v_poison, 0, NVOP_VREG, z, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
+        }
+        var mop = NvOp.Stg; if is_sh { mop = NvOp.Sts } else if is_loc { mop = NvOp.Stl }
+        let st = nvmir_emit(f, bb, mop, NVOP_NONE, -1, 0, NVOP_VREG, addr, 0, NVOP_VREG, val, 0, NVOP_NONE, 0, 0, disp, mt | (NVSCOPE_GPU << 4))
+        if p_ok >= 0 { f.insts[st].pred_kind = NVOP_VREG; f.insts[st].pred = p_ok }
+        return true
+    }
+    if op == IROp.Memcpy || op == IROp.Memzero {
+        let dst_ptr = ctx.vreg_mir[inst.dst]
+        let sz = inst.imm
+        var off: i64 = 0
+        while off < sz {
+            var step = 1; if (sz - off) >= 4 { step = 4 }
+            var mt = NVMEM_U8; if step == 4 { mt = NVMEM_B32 }
+            var val_r: i64 = -1
+            if op == IROp.Memzero {
+                val_r = nv_to_imm_or_reg(f, bb, 0)
+            } else {
+                val_r = nvmir_new_vreg(f, NVRC_GPR)
+                let src_ptr = ctx.vreg_mir[inst.a]
+                var smop = NvOp.Ldg
+                if ctx.vloc_is_lds[inst.a] != 0u8 { smop = NvOp.Lds } else if ctx.vloc_is_local[inst.a] != 0u8 { smop = NvOp.Ldl }
+                let _ld = nvmir_emit(f, bb, smop, NVOP_VREG, val_r, 0, NVOP_VREG, src_ptr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, off, mt)
+            }
+            var dmop = NvOp.Stg
+            if ctx.vloc_is_lds[inst.dst] != 0u8 { dmop = NvOp.Sts } else if ctx.vloc_is_local[inst.dst] != 0u8 { dmop = NvOp.Stl }
+            let _st = nvmir_emit(f, bb, dmop, NVOP_NONE, -1, 0, NVOP_VREG, dst_ptr, 0, NVOP_VREG, val_r, 0, NVOP_NONE, 0, 0, off, mt)
+            off += step
+        }
+        return true
+    }
+    if op == IROp.GpuBarrier {
+        if (inst.imm & 15) == GPU_SCOPE_WORKGROUP {
+            let _m = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVSCOPE_CTA)
+            let _b = nvmir_emit(f, bb, NvOp.Bar, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else {
+            let _w = nvmir_emit(f, bb, NvOp.WarpSync, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        }
+        return true
+    }
+    if op == IROp.GpuFence {
+        let sc = inst.imm & 15
+        var nvs = NVSCOPE_SYS; if sc == GPU_SCOPE_WORKGROUP { nvs = NVSCOPE_CTA } else if sc == GPU_SCOPE_DEVICE { nvs = NVSCOPE_GPU }
+        let _m = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, nvs)
+        return true
+    }
+    if op == IROp.GpuAtomicAS       { nv_emit_atomic_as(ctx, bb, inst); return true }
+    if op == IROp.GpuSubgroupVote   { nv_emit_sg_vote(ctx, bb, inst); return true }
+    if op == IROp.GpuSubgroupShuffle { nv_emit_sg_shuffle(ctx, bb, inst); return true }
+    if op == IROp.GpuSubgroupReduce { nv_emit_sg_reduce(ctx, bb, inst); return true }
+    if op == IROp.GpuSubgroupScan   { nv_emit_sg_scan(ctx, bb, inst); return true }
+    if op == IROp.GpuDp4a           { nv_emit_dp4a(ctx, bb, inst); return true }
+    if op == IROp.GpuHalfConv {
+        let dv = ctx.vreg_mir[inst.dst]; let va = ctx.vreg_mir[inst.a]; let sub = inst.imm
+        if sub == GPU_HCVT_F32_TO_F16 {
+            let _i = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, dv, 0, NVOP_VREG, va, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 1 | (2 << 4))
+        } else if sub == GPU_HCVT_F16_TO_F32 {
+            let _i = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, dv, 0, NVOP_VREG, va, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 2 | (1 << 4))
+        } else if sub == GPU_HCVT_BF16_TO_F32 {
+            let c16 = nv_to_imm_or_reg(f, bb, 16)
+            let _i = nvmir_emit(f, bb, NvOp.Shl, NVOP_VREG, dv, 0, NVOP_VREG, va, 0, NVOP_VREG, c16, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else {
+            let c16 = nv_to_imm_or_reg(f, bb, 16)
+            let _i = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, dv, 0, NVOP_VREG, va, 0, NVOP_VREG, c16, 0, NVOP_NONE, 0, 0, 0, 0)
+        }
+        return true
+    }
+    return false
+}
+
+fn nv_lower_int_alu(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let op = inst.op
+
+    if op == IROp.Select {
+        let dv = ctx.vreg_mir[inst.dst]
+        let dw = nv_tid_dwords(inst.tid)
+        let zero = nv_to_imm_or_reg(f, bb, 0)
+        let p_c = nvmir_new_vreg(f, NVRC_PRED)
+        let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_c, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
+        let t_vr = ctx.vreg_mir[inst.b]; let f_vr = ctx.vreg_mir[inst.aux]
+        var s: i64 = 0
+        while s < dw {
+            let _sl = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, dv, s, NVOP_VREG, t_vr, s, NVOP_VREG, f_vr, s, NVOP_VREG, p_c, 0, 0, 0)
+            s += 1
+        }
+        return true
+    }
+    if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem {
+        nv_emit_divrem(f, cur_bb_p, ctx.vreg_mir[inst.dst], nv_tid_dwords(inst.tid),
+                       (op == IROp.SDiv || op == IROp.SRem), (op == IROp.SRem || op == IROp.URem),
+                       ctx.vreg_mir[inst.a], ctx.vreg_mir[inst.b])
+        return true
+    }
+    let dw = nv_tid_dwords(inst.tid)
+    let d  = ctx.vreg_mir[inst.dst]
+    var va = -1; if inst.a >= 0 { va = ctx.vreg_mir[inst.a] }
+    var vb = -1; if inst.b >= 0 { vb = ctx.vreg_mir[inst.b] }
+    if op == IROp.Add || op == IROp.Sub {
+        if dw == 1 {
+            let i0 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_ZERO, 0, 0, 0, 0)
+            if op == IROp.Sub { f.insts[i0].s1_neg = 1u8 }
+        } else {
+            nv_emit_add64(f, bb, d, va, vb, op == IROp.Sub)
+        }
+        return true
+    }
+    if op == IROp.Mul {
+        if dw == 1 {
+            let _i = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_ZERO, 0, 0, 0, 0)
+        } else {
+            let _i0 = nvmir_emit(f, bb, NvOp.IMad64, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_ZERO, 0, 0, 0, 0)
+            let _i1 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, d, 1, NVOP_VREG, va, 0, NVOP_VREG, vb, 1, NVOP_VREG, d, 1, 0, 0)
+            let _i2 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, d, 1, NVOP_VREG, va, 1, NVOP_VREG, vb, 0, NVOP_VREG, d, 1, 0, 0)
+        }
+        return true
+    }
+    if op == IROp.UMulHi || op == IROp.SMulHi {
+        let p = nvmir_new_vreg(f, NVRC_GPR2)
+        var sgn = 0; if op == IROp.SMulHi { sgn = 1 }
+        let _i0 = nvmir_emit(f, bb, NvOp.IMad64, NVOP_VREG, p, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_ZERO, 0, 0, 0, sgn)
+        nv_emit_mov(f, bb, d, 0, NVOP_VREG, p, 1)
+        return true
+    }
+    if op == IROp.And || op == IROp.Or || op == IROp.Xor {
+        var lut = NVLOP3_XOR; if op == IROp.And { lut = NVLOP3_AND } else if op == IROp.Or { lut = NVLOP3_OR }
+        var s: i64 = 0
+        while s < dw {
+            let _i = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, d, s, NVOP_VREG, va, s, NVOP_VREG, vb, s, NVOP_ZERO, 0, 0, lut, 0)
+            s += 1
+        }
+        return true
+    }
+    if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar {
+        if dw == 1 {
+            var sop = NvOp.Shr; if op == IROp.Shl { sop = NvOp.Shl }
+            var sar_b = 0; if op == IROp.Sar { sar_b = 1 }
+            let _i = nvmir_emit(f, bb, sop, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, 0, sar_b)
+        } else {
+            nv_emit_shift64(f, bb, d, op, va, vb)
+        }
+        return true
+    }
+    if op == IROp.Neg {
+        if dw == 1 {
+            let i0 = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, d, 0, NVOP_ZERO, 0, 0, NVOP_VREG, va, 0, NVOP_ZERO, 0, 0, 0, 0)
+            f.insts[i0].s1_neg = 1u8
+        } else {
+            let z64 = nvmir_new_vreg(f, NVRC_GPR2); nv_emit_imm32(f, bb, z64, 0, 0); nv_emit_imm32(f, bb, z64, 1, 0)
+            nv_emit_add64(f, bb, d, z64, va, true)
+        }
+        return true
+    }
+    if op == IROp.BitNot {
+        var s: i64 = 0
+        while s < dw {
+            let _i = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, d, s, NVOP_VREG, va, s, NVOP_ZERO, 0, 0, NVOP_ZERO, 0, 0, NVLOP3_NOTA, 0)
+            s += 1
+        }
+        return true
+    }
+    if op == IROp.LNot {
+        let zero = nv_to_imm_or_reg(f, bb, 0)
+        let p = nvmir_new_vreg(f, NVRC_PRED)
+        let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p, 0, NVOP_VREG, va, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
+        nv_pred_to_u32(f, bb, d, p)
+        return true
+    }
+    if op >= IROp.Eq && op <= IROp.UGe {
+        var cmp = NVCMP_EQ; var is_s = false
+        if op == IROp.Ne { cmp = NVCMP_NE }
+        else if op == IROp.SLt { cmp = NVCMP_LT; is_s = true }
+        else if op == IROp.SLe { cmp = NVCMP_LE; is_s = true }
+        else if op == IROp.SGt { cmp = NVCMP_GT; is_s = true }
+        else if op == IROp.SGe { cmp = NVCMP_GE; is_s = true }
+        else if op == IROp.ULt { cmp = NVCMP_LT }
+        else if op == IROp.ULe { cmp = NVCMP_LE }
+        else if op == IROp.UGt { cmp = NVCMP_GT }
+        else if op == IROp.UGe { cmp = NVCMP_GE }
+        let p = nvmir_new_vreg(f, NVRC_PRED)
+        let cdw = nv_tid_dwords(ctx.vreg_tid[inst.a])
+        nv_emit_icmp_to_pred(f, bb, p, cmp, is_s, cdw, va, vb)
+        nv_pred_to_u32(f, bb, d, p)
+        return true
+    }
+    return false
+}
+
+fn nv_lower_fp_alu(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let op = inst.op
+    let dw = nv_tid_dwords(inst.tid)
+    let d  = ctx.vreg_mir[inst.dst]
+    var va = -1; if inst.a >= 0 { va = ctx.vreg_mir[inst.a] }
+    var vb = -1; if inst.b >= 0 { vb = ctx.vreg_mir[inst.b] }
+    if op == IROp.FNeg {
+        let m = nv_to_imm_or_reg(f, bb, 0x80000000)
+        if nv_tid_dwords(inst.tid) == 1 {
+            let _x = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, m, 0, NVOP_ZERO, 0, 0, NVLOP3_XOR, 0)
+        } else {
+            nv_emit_mov(f, bb, d, 0, NVOP_VREG, va, 0)
+            let _x = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, d, 1, NVOP_VREG, va, 1, NVOP_VREG, m, 0, NVOP_ZERO, 0, 0, NVLOP3_XOR, 0)
+        }
+        return
+    }
+    if op == IROp.FSqrt {
+        if dw == 1 {
+            let _i = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_SQRT)
+        } else {
+            // f64 -> f32 -> sqrt -> f64 seeded Newton step
+            let f32_a = nvmir_new_vreg(f, NVRC_GPR)
+            let _c1 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, f32_a, 0, NVOP_VREG, va, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 2 | (3 << 4))
+            let r32 = nvmir_new_vreg(f, NVRC_GPR)
+            let _m = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, r32, 0, NVOP_VREG, f32_a, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_RSQ)
+            let _c2 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, d, 0, NVOP_VREG, r32, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 3 | (2 << 4))
+            let _mu = nvmir_emit(f, bb, NvOp.DMul, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, d, 0, NVOP_NONE, 0, 0, 0, 0)
+        }
+        return
+    }
+    if op == IROp.FDiv {
+        if dw == 1 {
+            let rcp = nvmir_new_vreg(f, NVRC_GPR)
+            let _m = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, rcp, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_RCP)
+            let _q = nvmir_emit(f, bb, NvOp.FMul, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, rcp, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else {
+            let b32 = nvmir_new_vreg(f, NVRC_GPR)
+            let _c1 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, b32, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 2 | (3 << 4))
+            let r32 = nvmir_new_vreg(f, NVRC_GPR)
+            let _m = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, r32, 0, NVOP_VREG, b32, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_RCP)
+            var r64 = nvmir_new_vreg(f, NVRC_GPR2)
+            let _c2 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, r64, 0, NVOP_VREG, r32, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 3 | (2 << 4))
+            // r' = r * (2 - b*r) (two NR iterations for full 53-bit f64 accuracy)
+            let two = nvmir_new_vreg(f, NVRC_GPR2); nv_emit_imm32(f, bb, two, 0, 0); nv_emit_imm32(f, bb, two, 1, 0x40000000)
+            var nr: i64 = 0
+            while nr < 2 {
+                let prod = nvmir_new_vreg(f, NVRC_GPR2)
+                let i_f = nvmir_emit(f, bb, NvOp.DFma, NVOP_VREG, prod, 0, NVOP_VREG, vb, 0, NVOP_VREG, r64, 0, NVOP_VREG, two, 0, 0, 0)
+                f.insts[i_f].s1_neg = 1u8
+                let next_r = nvmir_new_vreg(f, NVRC_GPR2)
+                let _dm = nvmir_emit(f, bb, NvOp.DMul, NVOP_VREG, next_r, 0, NVOP_VREG, r64, 0, NVOP_VREG, prod, 0, NVOP_NONE, 0, 0, 0, 0)
+                r64 = next_r
+                nr += 1
+            }
+            let _f = nvmir_emit(f, bb, NvOp.DMul, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, r64, 0, NVOP_NONE, 0, 0, 0, 0)
+        }
+        return
+    }
+    if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FMin || op == IROp.FMax {
+        if dw == 1 {
+            var nop = NvOp.FAdd
+            if op == IROp.FMul { nop = NvOp.FMul }
+            else if op == IROp.FMin || op == IROp.FMax { nop = NvOp.FMnMx }
+            var mm_f = 0; if op == IROp.FMax { mm_f = 1 }
+            let i0 = nvmir_emit(f, bb, nop, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, 0, mm_f)
+            if op == IROp.FSub { f.insts[i0].s1_neg = 1u8 }
+        } else {
+            if op == IROp.FMin || op == IROp.FMax {
+                let p = nvmir_new_vreg(f, NVRC_PRED)
+                var cmp = NVCMP_GT; if op == IROp.FMin { cmp = NVCMP_LT }
+                let _d = nvmir_emit(f, bb, NvOp.DSetP, NVOP_VREG, p, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, 0, cmp)
+                let _s0 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_VREG, p, 0, 0, 0)
+                let _s1 = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, 1, NVOP_VREG, va, 1, NVOP_VREG, vb, 1, NVOP_VREG, p, 0, 0, 0)
+            } else {
+                var dop = NvOp.DAdd; if op == IROp.FMul { dop = NvOp.DMul }
+                let i0 = nvmir_emit(f, bb, dop, NVOP_VREG, d, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, 0, 0)
+                if op == IROp.FSub { f.insts[i0].s1_neg = 1u8 }
+            }
+        }
+        return
+    }
+    if op >= IROp.FEq && op <= IROp.FGe {
+        var fc = NVCMP_EQ
+        if op == IROp.FNe { fc = NVCMP_NE | 8 } // UnordNe
+        else if op == IROp.FLt { fc = NVCMP_LT }
+        else if op == IROp.FLe { fc = NVCMP_LE }
+        else if op == IROp.FGt { fc = NVCMP_GT }
+        else if op == IROp.FGe { fc = NVCMP_GE }
+        let p = nvmir_new_vreg(f, NVRC_PRED)
+        let fdw = nv_tid_dwords(ctx.vreg_tid[inst.a])
+        var cop = NvOp.DSetP; if fdw == 1 { cop = NvOp.FSetP }
+        let _c = nvmir_emit(f, bb, cop, NVOP_VREG, p, 0, NVOP_VREG, va, 0, NVOP_VREG, vb, 0, NVOP_NONE, 0, 0, 0, fc)
+        nv_pred_to_u32(f, bb, d, p)
+        return
+    }
+}
+
+fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let op = inst.op
+
+    if op == IROp.Label || op == IROp.Nop || op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge ||
+       op == IROp.GpuPhi || op == IROp.GpuAssume || op == IROp.GpuExpect {
+        return
+    }
+    if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+        if g_gpu_trap_mode == GPU_TRAP_OFF { return }
+        if op == IROp.BoundsTrap && (inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0 { return }
+        let p_fail = nvmir_new_vreg(f, NVRC_PRED)
+        if op == IROp.BoundsTrap {
+            let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_fail, 0,
+                                NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, ctx.vreg_mir[inst.b], 0, NVOP_NONE, 0, 0, 0, NVCMP_GE)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, 1, inst.line)
+        } else if op == IROp.NullTrap {
+            let zero64 = nvmir_new_vreg(f, NVRC_GPR2)
+            nv_emit_imm32(f, bb, zero64, 0, 0); nv_emit_imm32(f, bb, zero64, 1, 0)
+            nv_emit_icmp_to_pred(f, bb, p_fail, NVCMP_EQ, false, 2, ctx.vreg_mir[inst.a], zero64)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, 2, inst.line)
+        } else {
+            let zero = nv_to_imm_or_reg(f, bb, 0)
+            let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_fail, 0,
+                                NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, 3, inst.line)
+        }
+        return
+    }
+    if op == IROp.ConstI || op == IROp.ConstF {
+        let dv = ctx.vreg_mir[inst.dst]
+        nv_emit_imm32(f, bb, dv, 0, inst.imm & 0xFFFFFFFF)
+        if nv_tid_dwords(inst.tid) > 1 {
+            nv_emit_imm32(f, bb, dv, 1, (inst.imm >> 32) & 0xFFFFFFFF)
+        }
+        return
+    }
+    if op == IROp.Mov {
+        nv_copy_val(f, bb, ctx.vreg_mir[inst.dst], ctx.vreg_mir[inst.a], nv_tid_dwords(inst.tid))
+        return
+    }
+    if op == IROp.Cast {
+        nv_emit_cast(f, bb, ctx.vreg_mir[inst.dst], ctx.vreg_mir[inst.a], ctx.vreg_tid[inst.a], inst.tid)
+        return
+    }
+    if op == IROp.GpuKernArgLoad {
+        let dv = ctx.vreg_mir[inst.dst]
+        let pi = inst.imm
+        let off = ctx.abi.cbank_base + ctx.abi.param_off[pi]
+        let dw = nv_tid_dwords(inst.tid)
+        let _l0 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, dv, 0, NVOP_CBUF, off, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+        if dw > 1 {
+            let _l1 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, dv, 1, NVOP_CBUF, off + 4, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+        }
+        return
+    }
+    if op == IROp.GpuWorkitemId {
+        let dv = ctx.vreg_mir[inst.dst]
+        let sub = inst.imm
+        var r = -1
+        if sub >= GPU_WID_LOCAL_X && sub <= GPU_WID_LOCAL_Z {
+            r = nv_emit_sysval_u32(f, bb, NV_SR_TID_X + (sub - GPU_WID_LOCAL_X))
+        } else if sub >= GPU_WID_WG_X && sub <= GPU_WID_WG_Z {
+            r = nv_emit_sysval_u32(f, bb, NV_SR_CTAID_X + (sub - GPU_WID_WG_X))
+        } else if sub >= GPU_WID_WG_SIZE_X && sub <= GPU_WID_WG_SIZE_Z {
+            r = nv_emit_wg_dim(ctx, bb, sub - GPU_WID_WG_SIZE_X)
+        } else if sub >= GPU_WID_NUM_WG_X && sub <= GPU_WID_NUM_WG_Z {
+            r = nvmir_new_vreg(f, NVRC_GPR)
+            let dim = sub - GPU_WID_NUM_WG_X
+            let _l = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, r, 0,
+                                NVOP_CBUF, ctx.abi.cbank_base + ctx.abi.implicit_off + 12 + dim * 4, 0,
+                                NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+        } else if sub == GPU_WID_LOCAL_LINEAR {
+            r = nv_emit_local_linear(ctx, bb)
+        } else {
+            let dim = sub - GPU_WID_GLOBAL_X
+            let cta = nv_emit_sysval_u32(f, bb, NV_SR_CTAID_X + dim)
+            let tid = nv_emit_sysval_u32(f, bb, NV_SR_TID_X + dim)
+            let wg  = nv_emit_wg_dim(ctx, bb, dim)
+            r = nvmir_new_vreg(f, NVRC_GPR)
+            let _im = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, r, 0,
+                                 NVOP_VREG, cta, 0, NVOP_VREG, wg, 0, NVOP_VREG, tid, 0, 0, 0)
+        }
+        nv_emit_mov(f, bb, dv, 0, NVOP_VREG, r, 0)
+        return
+    }
+    if op == IROp.GpuSubgroupInfo {
+        let dv = ctx.vreg_mir[inst.dst]
+        let sub = inst.imm
+        if sub == GPU_SG_SIZE { nv_emit_imm32(f, bb, dv, 0, 32) }
+        else if sub == GPU_SG_LANE {
+            let r = nv_emit_sysval_u32(f, bb, NV_SR_LANE_ID)
+            nv_emit_mov(f, bb, dv, 0, NVOP_VREG, r, 0)
+        } else if sub == GPU_SG_ID {
+            let lin = nv_emit_local_linear(ctx, bb)
+            let five = nv_to_imm_or_reg(f, bb, 5)
+            let _sh = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, dv, 0, NVOP_VREG, lin, 0, NVOP_VREG, five, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else {
+            let wx = nv_emit_wg_dim(ctx, bb, 0); let wy = nv_emit_wg_dim(ctx, bb, 1); let wz = nv_emit_wg_dim(ctx, bb, 2)
+            let wxy = nvmir_new_vreg(f, NVRC_GPR)
+            let wtot = nvmir_new_vreg(f, NVRC_GPR)
+            let _m0 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, wxy, 0, NVOP_VREG, wx, 0, NVOP_VREG, wy, 0, NVOP_ZERO, 0, 0, 0, 0)
+            let c31 = nv_to_imm_or_reg(f, bb, 31)
+            let _m1 = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, wtot, 0, NVOP_VREG, wxy, 0, NVOP_VREG, wz, 0, NVOP_VREG, c31, 0, 0, 0)
+            let five = nv_to_imm_or_reg(f, bb, 5)
+            let _sh = nvmir_emit(f, bb, NvOp.Shr, NVOP_VREG, dv, 0, NVOP_VREG, wtot, 0, NVOP_VREG, five, 0, NVOP_NONE, 0, 0, 0, 0)
+        }
+        return
+    }
+    if nv_lower_mem_sync(ctx, cur_bb_p, inst) { return }
+    if nv_lower_int_alu(ctx, cur_bb_p, inst) { return }
+    nv_lower_fp_alu(ctx, bb, inst)
+}
+
+fn nv_emit_loop_watchdog(ctx: *NvIselCtx, cur_bb_p: *i64) {
+    if !ctx.has_watchdog { return }
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let zero = nv_to_imm_or_reg(f, bb, 0)
+    let one  = nv_to_imm_or_reg(f, bb, 1)
+    let isub = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, ctx.v_wd_ctr, 0, NVOP_VREG, ctx.v_wd_ctr, 0, NVOP_VREG, one, 0, NVOP_ZERO, 0, 0, 0, 0)
+    f.insts[isub].s1_neg = 1u8
+    let p_exp = nvmir_new_vreg(f, NVRC_PRED)
+    let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_exp, 0, NVOP_VREG, ctx.v_wd_ctr, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_LE)
+    nv_emit_trap_check(ctx, cur_bb_p, p_exp, 9, 0)
+}
+
+fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
+    if ir_bb < 0 || ir_bb >= g_gcfg_bb_cnt { return }
+    if ctx.bb_visited[ir_bb] != 0u8 { return }
+    ctx.bb_visited[ir_bb] = 1u8
+
+    let f = ctx.f
+    let fn_p = &g_funcs[ctx.fi]
+    let start = fn_p.ir_start
+    var cur_bb = ctx.mir_bb_of_ir[ir_bb]
+    let ke = g_gcfg_bb_end[ir_bb]
+
+    var sel_merge: i64 = -1
+    var loop_merge: i64 = -1
+    var loop_cont: i64 = -1
+    var term_idx: i64 = -1
+    var k = g_gcfg_bb_start[ir_bb]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.CfgSelMerge { sel_merge = g_gcfg_lbl_bb[inst.imm] }
+        else if op == IROp.CfgLoopMerge { loop_merge = g_gcfg_lbl_bb[inst.imm]; loop_cont = g_gcfg_lbl_bb[inst.aux] }
+        else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform || op == IROp.Ret { term_idx = k }
+        else if op == IROp.GpuPhi {
+            let d_vr = ctx.vreg_mir[inst.dst]
+            let dw = nv_tid_dwords(inst.tid)
+            var s: i64 = 0
+            while s < dw {
+                var head: i64 = -1
+                var pi: i64 = 0
+                while pi < inst.aux {
+                    let pa = &g_gpu_phi_args[inst.imm + pi]
+                    let pir = g_gcfg_lbl_bb[pa.pred_lbl]
+                    head = nvmir_push_phi_arg(f, head, pir, NVOP_VREG, ctx.vreg_mir[pa.val_vreg], s)
+                    pi += 1
+                }
+                let _ph = nvmir_emit(f, cur_bb, NvOp.Phi, NVOP_VREG, d_vr, s, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, head, 0)
+                s += 1
+            }
+        }
+        k += 1
+    }
+
+    var is_loop_hdr = (loop_merge >= 0 && loop_cont >= 0)
+    if is_loop_hdr && ctx.loop_depth < 32 {
+        ctx.loop_stack[ctx.loop_depth].header_bb = ir_bb
+        ctx.loop_stack[ctx.loop_depth].merge_bb  = loop_merge
+        ctx.loop_stack[ctx.loop_depth].cont_bb   = loop_cont
+        ctx.loop_depth += 1
+        nv_emit_loop_watchdog(ctx, &cur_bb)
+    }
+
+    k = g_gcfg_bb_start[ir_bb]
+    while k < ke {
+        if k != term_idx {
+            nv_lower_inst(ctx, &cur_bb, &g_ir[start + k])
+        }
+        k += 1
+    }
+
+    // Terminator
+    if term_idx >= 0 {
+        let t = &g_ir[start + term_idx]
+        let top = t.op
+        if top == IROp.Ret {
+            let _ex = nvmir_emit(f, cur_bb, NvOp.Exit, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        } else if top == IROp.Jmp {
+            let succ_ir = g_gcfg_lbl_bb[t.imm]
+            let succ_mir = ctx.mir_bb_of_ir[succ_ir]
+            nvmir_add_succ(f, cur_bb, succ_mir)
+            let _jb = nvmir_emit(f, cur_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, succ_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+            ctx.bb_exit_mir[ir_bb] = cur_bb
+            nv_lower_bb_tree(ctx, succ_ir)
+        } else if top == IROp.BrZ || top == IROp.BrNZ || top == IROp.GpuBrUniform {
+            let zero = nv_to_imm_or_reg(f, cur_bb, 0)
+            let p_cond = nvmir_new_vreg(f, NVRC_PRED)
+            var cmp = NVCMP_NE; if top == IROp.BrZ { cmp = NVCMP_EQ }
+            let _ic = nvmir_emit(f, cur_bb, NvOp.ISetP, NVOP_VREG, p_cond, 0,
+                                 NVOP_VREG, ctx.vreg_mir[t.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, cmp)
+            let tgt_ir  = g_gcfg_lbl_bb[t.imm]
+            var fall_ir = tgt_ir; if g_gcfg_succ_cnt[ir_bb] >= 2 { fall_ir = g_gcfg_succ_to[g_gcfg_succ_off[ir_bb] + 1] }
+            if g_gcfg_succ_cnt[ir_bb] >= 2 && g_gcfg_succ_to[g_gcfg_succ_off[ir_bb] + 1] == tgt_ir {
+                fall_ir = g_gcfg_succ_to[g_gcfg_succ_off[ir_bb]]
+            }
+            let tgt_mir  = ctx.mir_bb_of_ir[tgt_ir]
+            let fall_mir = ctx.mir_bb_of_ir[fall_ir]
+            // Push divergence convergence before divergent conditional branches
+            var merge_ir = loop_merge; if sel_merge >= 0 { merge_ir = sel_merge }
+            if top != IROp.GpuBrUniform && merge_ir >= 0 {
+                let merge_mir = ctx.mir_bb_of_ir[merge_ir]
+                if f.sm_num >= 70 {
+                    let conv_bar = nvmir_new_vreg(f, NVRC_BAR)
+                    let _bs = nvmir_emit(f, cur_bb, NvOp.Bssy, NVOP_VREG, conv_bar, 0, NVOP_BB, merge_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+                    let sy = nvmir_alloc_inst(f)
+                    f.insts[sy].op = NvOp.BSync; f.insts[sy].s0_kind = NVOP_VREG; f.insts[sy].s0 = conv_bar
+                    var anchor = f.bbs[merge_mir].first_inst
+                    while anchor >= 0 && f.insts[anchor].op == NvOp.Phi { anchor = f.insts[anchor].next }
+                    nvmir_insert_before(f, merge_mir, anchor, sy)
+                } else {
+                    let _ss = nvmir_emit(f, cur_bb, NvOp.SSy, NVOP_NONE, -1, 0, NVOP_BB, merge_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+                    f.crs_depth += 16
+                    let sy = nvmir_alloc_inst(f)
+                    f.insts[sy].op = NvOp.Sync
+                    var anchor = f.bbs[merge_mir].first_inst
+                    while anchor >= 0 && f.insts[anchor].op == NvOp.Phi { anchor = f.insts[anchor].next }
+                    nvmir_insert_before(f, merge_mir, anchor, sy)
+                }
+            }
+            nvmir_add_succ(f, cur_bb, tgt_mir)
+            nvmir_add_succ(f, cur_bb, fall_mir)
+            let br = nvmir_emit(f, cur_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, tgt_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+            f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = p_cond
+            let _jf = nvmir_emit(f, cur_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fall_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+            ctx.bb_exit_mir[ir_bb] = cur_bb
+            nv_lower_bb_tree(ctx, tgt_ir)
+            nv_lower_bb_tree(ctx, fall_ir)
+        }
+    } else if ir_bb + 1 < g_gcfg_bb_cnt {
+        let nx_mir = ctx.mir_bb_of_ir[ir_bb + 1]
+        nvmir_add_succ(f, cur_bb, nx_mir)
+        let _jf = nvmir_emit(f, cur_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, nx_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        ctx.bb_exit_mir[ir_bb] = cur_bb
+        nv_lower_bb_tree(ctx, ir_bb + 1)
+    } else {
+        let _ex = nvmir_emit(f, cur_bb, NvOp.Exit, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        ctx.bb_exit_mir[ir_bb] = cur_bb
+    }
+
+    if is_loop_hdr && ctx.loop_depth > 0 { ctx.loop_depth -= 1 }
+}
+
+fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi) {
+    gpu_cfg_build(fi)
+    let fn_p = &g_funcs[fi]
+    let m = &g_gpu_fn_meta[fi]
+    let start = fn_p.ir_start
+    let cnt = fn_p.ir_count
+    let vc = fn_p.vreg_count
+    let scnt = fn_p.slot_count
+    let bb_cnt = g_gcfg_bb_cnt
+
+    nvmir_init(f, arch_idx, qual)
+    nv_abi_init_and_compute(fi, arch_idx, abi)
+
+    var ctx: NvIselCtx
+    mem_zero(&ctx as *u8, sizeof(NvIselCtx))
+    ctx.fi = fi; ctx.f = f; ctx.abi = abi
+    ctx.vc = vc; ctx.scnt = scnt; ctx.sstart = fn_p.slot_start
+    ctx.trap_bb = -1; ctx.v_poison = -1; ctx.v_wd_ctr = -1
+
+    let vc_sz = vc + 16
+    let sc_sz = scnt + 4
+    let bb_sz = bb_cnt + 4
+    let i64_n = 4 * vc_sz + 2 * sc_sz + 2 * bb_sz
+    let u8_n  = 2 * vc_sz + bb_sz
+    let slab_i64 = mmap_alloc_buf(i64_n, sizeof(i64)) as *i64
+    let slab_u8  = mmap_alloc_buf(u8_n, sizeof(u8))
+    ctx.vreg_mir      = slab_i64
+    ctx.vreg_tid      = slab_i64 + vc_sz
+    ctx.vloc_slot     = slab_i64 + 2 * vc_sz
+    ctx.vloc_off      = slab_i64 + 3 * vc_sz
+    ctx.slot_off      = slab_i64 + 4 * vc_sz
+    ctx.lds_slot_off  = slab_i64 + 4 * vc_sz + sc_sz
+    ctx.mir_bb_of_ir  = slab_i64 + 4 * vc_sz + 2 * sc_sz
+    ctx.bb_exit_mir   = slab_i64 + 4 * vc_sz + 2 * sc_sz + bb_sz
+    ctx.vloc_is_local = slab_u8
+    ctx.vloc_is_lds   = slab_u8 + vc_sz
+    ctx.bb_visited    = slab_u8 + 2 * vc_sz
+
+    var v: i64 = 0
+    while v < vc {
+        ctx.vreg_tid[v] = TID_I64
+        if v < m.vtid_cnt && g_gpu_vreg_tid != null { ctx.vreg_tid[v] = g_gpu_vreg_tid[m.vtid_start + v] }
+        ctx.vreg_mir[v] = nvmir_new_vreg(f, nv_tid_rc(ctx.vreg_tid[v]))
+        ctx.vloc_is_local[v] = 0u8; ctx.vloc_is_lds[v] = 0u8
+        ctx.vloc_slot[v] = -1; ctx.vloc_off[v] = 0
+        v += 1
+    }
+
+    var si: i64 = 0
+    while si < scnt { ctx.slot_off[si] = -1; ctx.lds_slot_off[si] = -1; si += 1 }
+    var ks: i64 = 0
+    var has_loop_or_div: bool = false
+    while ks < cnt {
+        let si_inst = &g_ir[start + ks]
+        let si_op = si_inst.op
+        if si_op == IROp.LeaLocal || si_op == IROp.SlotLoad || si_op == IROp.SlotStore || si_op == IROp.GpuLeaShared {
+            let ref_si = si_inst.imm
+            if ref_si >= 0 && ref_si < scnt {
+                if g_all_slots[fn_p.slot_start + ref_si].is_shared != 0 { ctx.lds_slot_off[ref_si] = 0 }
+                else { ctx.slot_off[ref_si] = 0 }
+            }
+        } else if si_op == IROp.GpuBarrier && (si_inst.imm & 15) == GPU_SCOPE_WORKGROUP {
+            f.has_barrier = 1
+        } else if si_op == IROp.CfgLoopMerge {
+            has_loop_or_div = true
+        }
+        ks += 1
+    }
+    si = 0
+    while si < scnt {
+        let stid = g_all_slots[fn_p.slot_start + si].type_id
+        var sz = type_sizeof(stid); var al = type_alignof(stid)
+        if al < 4 { al = 4 }; if sz < 4 { sz = 4 }
+        if ctx.lds_slot_off[si] >= 0 {
+            f.smem_bytes = align_up(f.smem_bytes, al)
+            ctx.lds_slot_off[si] = f.smem_bytes
+            f.smem_bytes += sz
+        } else if ctx.slot_off[si] >= 0 {
+            f.local_bytes = align_up(f.local_bytes, al)
+            ctx.slot_off[si] = f.local_bytes
+            f.local_bytes += sz
+        }
+        si += 1
+    }
+    let smem_limit = NV_ARCH_TABLE[arch_idx].max_smem_kb * 1024
+    if f.smem_bytes > smem_limit {
+        die_msg("NVIDIA SASS backend: @shared memory exceeds SM shared memory limit")
+    }
+
+    var pass_p: i64 = 0
+    while pass_p < 4 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let d = inst.dst
+            if d >= 0 && d < vc {
+                if inst.op == IROp.LeaLocal { ctx.vloc_is_local[d] = 1u8; ctx.vloc_slot[d] = inst.imm }
+                else if inst.op == IROp.GpuLeaShared { ctx.vloc_is_lds[d] = 1u8; ctx.vloc_slot[d] = inst.imm }
+                else if (inst.op == IROp.Mov || inst.op == IROp.Cast || inst.op == IROp.Add) && inst.a >= 0 {
+                    if ctx.vloc_is_local[inst.a] != 0u8 { ctx.vloc_is_local[d] = 1u8 }
+                    if ctx.vloc_is_lds[inst.a] != 0u8   { ctx.vloc_is_lds[d] = 1u8 }
+                }
+            }
+            k += 1
+        }
+        pass_p += 1
+    }
+
+    var b: i64 = 0
+    while b < bb_cnt {
+        ctx.mir_bb_of_ir[b] = nvmir_new_bb(f)
+        ctx.bb_exit_mir[b]  = ctx.mir_bb_of_ir[b]
+        ctx.bb_visited[b]   = 0u8
+        b += 1
+    }
+
+    ctx.has_watchdog = (g_gpu_watchdog_iters > 0 && has_loop_or_div)
+    if ctx.has_watchdog {
+        ctx.v_wd_ctr = nvmir_new_vreg(f, NVRC_GPR)
+        nv_emit_imm32(f, ctx.mir_bb_of_ir[0], ctx.v_wd_ctr, 0, g_gpu_watchdog_iters)
+    }
+
+    nv_lower_bb_tree(&ctx, 0)
+
+    // Remap NvPhiArg.pred_bb from IR block IDs -> actual exit MIR block IDs (skipping internal divrem PHIs aux==1)
+    var ii: i64 = 0
+    while ii < f.inst_cnt {
+        if f.insts[ii].op == NvOp.Phi && f.insts[ii].aux == 0 {
+            var pa = f.insts[ii].imm
+            while pa >= 0 {
+                f.phi_args[pa].pred_bb = ctx.bb_exit_mir[f.phi_args[pa].pred_bb]
+                pa = f.phi_args[pa].next
+            }
+        }
+        ii += 1
+    }
+
+    sys_munmap(slab_i64 as *u8, align_up(i64_n * sizeof(i64), 4096))
+    sys_munmap(slab_u8,          align_up(u8_n * sizeof(u8), 4096))
+}

@@ -1,0 +1,295 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native NVIDIA SASS Backend Driver
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.ir_defs
+import nv_sass.nv_targets
+import nv_sass.nv_mir
+import nv_sass.nv_isel
+import nv_sass.nv_ra_sched
+import nv_sass.nv_enc_sm70
+import nv_sass.nv_enc_sm6x
+import emit.elf64_common
+import emit.elf64_cubin
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct NvCodeObjBlob {
+    arch_id: i64,
+    qual: i64,
+    bytes: *u8,
+    byte_len: i64,
+}
+
+struct NvKernelMeta {
+    fn_idx: i64,
+    arch_id: i64,
+    qual: i64,
+    kernarg_size: i64,
+    trap_off: i64,
+    implicit_off: i64,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    sym_ptr: *u8,
+    sym_len: i64,
+}
+
+var g_nv_blobs: *NvCodeObjBlob
+var g_nv_blob_cap: i64 = 0
+var g_nv_blob_cnt: i64 = 0
+
+var g_nv_kmetas: *NvKernelMeta
+var g_nv_kmeta_cap: i64 = 0
+var g_nv_kmeta_cnt: i64 = 0
+
+fn nv_blob_push(arch_id: i64, qual: i64, bytes: *u8, byte_len: i64) -> i64 {
+    if g_nv_blob_cnt >= g_nv_blob_cap {
+        g_nv_blobs = mmap_grow_buf(g_nv_blobs as *u8, g_nv_blob_cap, sizeof(NvCodeObjBlob), g_nv_blob_cnt + 1, &g_nv_blob_cap) as *NvCodeObjBlob
+    }
+    let idx = g_nv_blob_cnt
+    g_nv_blob_cnt += 1
+    g_nv_blobs[idx].arch_id  = arch_id
+    g_nv_blobs[idx].qual     = qual
+    g_nv_blobs[idx].bytes    = bytes
+    g_nv_blobs[idx].byte_len = byte_len
+    return idx
+}
+
+fn nv_kmeta_push(fn_idx: i64, arch_id: i64, qual: i64, abi: *NvKernelAbi, wg_x: i64, wg_y: i64, wg_z: i64, nptr: *const u8, nlen: i64) {
+    if g_nv_kmeta_cnt >= g_nv_kmeta_cap {
+        g_nv_kmetas = mmap_grow_buf(g_nv_kmetas as *u8, g_nv_kmeta_cap, sizeof(NvKernelMeta), g_nv_kmeta_cnt + 1, &g_nv_kmeta_cap) as *NvKernelMeta
+    }
+    let idx = g_nv_kmeta_cnt
+    g_nv_kmeta_cnt += 1
+    let sym = mmap_alloc_buf(nlen + 1, 1)
+    mem_copy(sym, nptr, nlen)
+    sym[nlen] = 0u8
+    g_nv_kmetas[idx].fn_idx       = fn_idx
+    g_nv_kmetas[idx].arch_id      = arch_id
+    g_nv_kmetas[idx].qual         = qual
+    g_nv_kmetas[idx].kernarg_size = abi.kernarg_size
+    g_nv_kmetas[idx].trap_off     = abi.trap_off
+    g_nv_kmetas[idx].implicit_off = abi.implicit_off
+    g_nv_kmetas[idx].wg_x         = wg_x
+    g_nv_kmetas[idx].wg_y         = wg_y
+    g_nv_kmetas[idx].wg_z         = wg_z
+    g_nv_kmetas[idx].sym_ptr      = sym
+    g_nv_kmetas[idx].sym_len      = nlen
+}
+
+fn nv_sanitize_name(dst: *u8, cap: i64, src: *const u8, slen: i64) -> i64 {
+    var i: i64 = 0
+    var out: i64 = 0
+    while i < slen && out + 1 < cap {
+        let c = src[i]
+        let ok = (c >= ('a' as u8) && c <= ('z' as u8)) ||
+                 (c >= ('A' as u8) && c <= ('Z' as u8)) ||
+                 (c >= ('0' as u8) && c <= ('9' as u8)) ||
+                 c == ('_' as u8) || c == ('-' as u8) || c == ('.' as u8)
+        if ok { dst[out] = c } else { dst[out] = ('_' as u8) }
+        out += 1
+        i += 1
+    }
+    dst[out] = 0u8
+    return out
+}
+
+fn nv_fmt_u64(dst: *u8, v: i64) -> i64 {
+    if v == 0 { dst[0] = ('0' as u8); dst[1] = 0u8; return 1 }
+    var tmp: [24]u8
+    var x = v; var k: i64 = 0
+    while x > 0 { tmp[k] = (('0' as i64) + (x % 10)) as u8; x = x / 10; k += 1 }
+    var i: i64 = 0
+    while i < k { dst[i] = tmp[k - 1 - i]; i += 1 }
+    dst[k] = 0u8
+    return k
+}
+
+fn nv_write_cubin_file(blob: *NvCodeObjBlob, arch_suffix: *const u8, lead_name: *const u8, lead_len: i64) {
+    var path: [512]u8
+    var nbuf: [256]u8
+    let nlen = nv_sanitize_name(&nbuf[0], 240, lead_name, lead_len)
+    var slen: i64 = 0
+    if arch_suffix != null { slen = cstr_len(arch_suffix) }
+
+    if g_gpu_emit_dir != null && cstr_len(g_gpu_emit_dir) > 0 {
+        let dlen = cstr_len(g_gpu_emit_dir)
+        if dlen + nlen + slen + 16 >= 512 { die_msg("CUBIN output path exceeds 512 bytes") }
+        mem_copy(&path[0], g_gpu_emit_dir, dlen)
+        var pos = dlen
+        if g_gpu_emit_dir[dlen - 1] != ('/' as u8) { path[pos] = ('/' as u8); pos += 1 }
+        mem_copy(&path[pos], &nbuf[0], nlen); pos += nlen
+        if slen > 0 { path[pos] = ('.' as u8); pos += 1; mem_copy(&path[pos], arch_suffix, slen); pos += slen }
+        mem_copy(&path[pos], ".cubin", 6); path[pos + 6] = 0u8
+    } else if g_out_path != null && cstr_len(g_out_path) > 0 && !cstr_eq(g_out_path, "a.out") && slen == 0 {
+        let olen = cstr_len(g_out_path)
+        if olen + 1 >= 512 { die_msg("CUBIN output path exceeds 512 bytes") }
+        mem_copy(&path[0], g_out_path, olen + 1)
+    } else {
+        if nlen + slen + 8 >= 512 { die_msg("CUBIN output path exceeds 512 bytes") }
+        mem_copy(&path[0], &nbuf[0], nlen)
+        var pos = nlen
+        if slen > 0 { path[pos] = ('.' as u8); pos += 1; mem_copy(&path[pos], arch_suffix, slen); pos += slen }
+        mem_copy(&path[pos], ".cubin", 6); path[pos + 6] = 0u8
+    }
+
+    var b: Buf
+    b.data = blob.bytes; b.len = blob.byte_len; b.cap = blob.byte_len
+    write_file_buf(&path[0], &b, MODE_FILE)
+}
+
+fn nv_emit_program() {
+    g_nv_blob_cnt = 0
+    g_nv_kmeta_cnt = 0
+    if g_gpu_fn_cnt <= 0 { return }
+
+    var tgt_arches: [32]i64
+    var tgt_quals:  [32]i64
+    let tgt_cnt = nv_parse_targets(&tgt_arches[0], &tgt_quals[0])
+    if tgt_cnt == 0 { return }
+
+    var k_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            k_cnt += 1
+        }
+        fi += 1
+    }
+    if k_cnt == 0 { return }
+
+    let k_fns = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    var ki: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            k_fns[ki] = fi; ki += 1
+        }
+        fi += 1
+    }
+
+    let name_bufs = mmap_alloc_buf(k_cnt * 256, 1)
+    let name_lens = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    ki = 0
+    while ki < k_cnt {
+        let nptr = name_bufs + ki * 256
+        var nlen = nv_sanitize_name(nptr, 240, g_funcs[k_fns[ki]].name_ptr, g_funcs[k_fns[ki]].name_len)
+        var has_dup = false; var occ: i64 = 0; var kj: i64 = 0
+        while kj < k_cnt {
+            if kj != ki {
+                var tmp_n: [256]u8
+                let lj = nv_sanitize_name(&tmp_n[0], 240, g_funcs[k_fns[kj]].name_ptr, g_funcs[k_fns[kj]].name_len)
+                if nlen == lj && str_eq(nptr, nlen, &tmp_n[0], lj) { has_dup = true; if kj < ki { occ += 1 } }
+            }
+            kj += 1
+        }
+        if has_dup { nptr[nlen] = ('_' as u8); nlen += 1; nlen += nv_fmt_u64(nptr + nlen, occ) }
+        name_lens[ki] = nlen
+        ki += 1
+    }
+
+    var ti: i64 = 0
+    while ti < tgt_cnt {
+        let arch_idx = tgt_arches[ti]
+        let qual     = tgt_quals[ti]
+        let kerns = mmap_alloc_buf(k_cnt, sizeof(NvElfKernelDesc)) as *NvElfKernelDesc
+        let abis  = mmap_alloc_buf(k_cnt, sizeof(NvKernelAbi)) as *NvKernelAbi
+        let ress  = mmap_alloc_buf(k_cnt, sizeof(NvEncResult)) as *NvEncResult
+
+        ki = 0
+        while ki < k_cnt {
+            let kfi = k_fns[ki]
+            var mir: NvMirFn
+            nv_isel_fn(kfi, arch_idx, qual, &mir, &abis[ki])
+            nv_lower_phis(&mir)
+            nv_reg_alloc(&mir)
+            nv_calc_deps(&mir)
+            nv_verify_post_ra(&mir)
+
+            if mir.enc_family == NV_ENC_SM6X { nv_encode_sm6x(&mir, &ress[ki]) }
+            else { nv_encode_sm70(&mir, &ress[ki]) }
+
+            if (g_gpu_debug_flags & GPU_DBG_REPORT) != 0 {
+                var tbuf: [32]u8
+                let _tl = nv_format_target_name(arch_idx, qual, &tbuf[0])
+                eprint_cstr("[gpu-nv] "); eprint_cstr(&tbuf[0]); eprint_cstr(" kernel="); eprint_str(name_bufs + ki * 256, name_lens[ki])
+                eprint_cstr(" regs="); eprint_i64(mir.max_reg); eprint_cstr(" smem="); eprint_i64(mir.smem_bytes)
+                eprint_cstr(" local="); eprint_i64(mir.local_bytes); eprint_cstr(" code="); eprint_i64(ress[ki].byte_len); eprint_cstr("\n")
+            }
+
+            let kd = &kerns[ki]
+            kd.name_ptr     = name_bufs + ki * 256
+            kd.name_len     = name_lens[ki]
+            kd.code_ptr     = ress[ki].bytes
+            kd.code_len     = ress[ki].byte_len
+            kd.param_base   = abis[ki].cbank_base
+            kd.kernarg_size = abis[ki].kernarg_size
+            kd.smem_bytes   = mir.smem_bytes
+            kd.local_bytes  = mir.local_bytes
+            kd.reg_cnt      = mir.max_reg
+            kd.bar_cnt      = mir.max_bar
+            kd.crs_depth    = mir.crs_depth
+            kd.wg_x         = g_funcs[kfi].gpu_wg_x
+            kd.wg_y         = g_funcs[kfi].gpu_wg_y
+            kd.wg_z         = g_funcs[kfi].gpu_wg_z
+            kd.param_cnt    = abis[ki].param_cnt
+            kd.param_off    = abis[ki].param_off
+            kd.param_sz     = abis[ki].param_sz
+            kd.exit_offs    = ress[ki].exit_offs
+            kd.exit_cnt     = ress[ki].exit_cnt
+            kd.ctaid_offs   = ress[ki].ctaid_offs
+            kd.ctaid_cnt    = ress[ki].ctaid_cnt
+
+            nv_kmeta_push(kfi, arch_idx, qual, &abis[ki], g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, kd.name_ptr, kd.name_len)
+            nvmir_free(&mir)
+            ki += 1
+        }
+
+        var elf_buf: Buf
+        nv_emit_cubin_elf(kerns, k_cnt, arch_idx, qual, &elf_buf)
+        let saved = mmap_alloc_buf(elf_buf.len, 1)
+        mem_copy(saved, elf_buf.data, elf_buf.len)
+        let bidx = nv_blob_push(arch_idx, qual, saved, elf_buf.len)
+
+        if g_gpu_emit_only != 0 {
+            var sbuf: [32]u8
+            var sfx: *const u8 = null as *const u8
+            if tgt_cnt > 1 {
+                let _tl = nv_format_target_name(arch_idx, qual, &sbuf[0])
+                sfx = &sbuf[0]
+            }
+            nv_write_cubin_file(&g_nv_blobs[bidx], sfx, g_funcs[k_fns[0]].name_ptr, g_funcs[k_fns[0]].name_len)
+        }
+
+        sys_munmap(elf_buf.data, elf_buf.cap)
+        ki = 0
+        while ki < k_cnt {
+            nv_abi_free(&abis[ki]); nv_enc_res_free(&ress[ki]); ki += 1
+        }
+        sys_munmap(kerns as *u8, align_up(k_cnt * sizeof(NvElfKernelDesc), 4096))
+        sys_munmap(abis as *u8,  align_up(k_cnt * sizeof(NvKernelAbi), 4096))
+        sys_munmap(ress as *u8,  align_up(k_cnt * sizeof(NvEncResult), 4096))
+        ti += 1
+    }
+
+    sys_munmap(k_fns as *u8, align_up(k_cnt * sizeof(i64), 4096))
+    sys_munmap(name_bufs, align_up(k_cnt * 256, 4096))
+    sys_munmap(name_lens as *u8, align_up(k_cnt * sizeof(i64), 4096))
+}

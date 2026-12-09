@@ -311,10 +311,14 @@ validate_spv "$TMP/cat9_vk10/vec_add.spv" vulkan1.0
 "$FICSHC" --gpu=vulkan:1.1 --gpu-emit-only --gpu-emit-dir="$TMP/cat9_vk11" "$TMP/vec_add.fsc"
 validate_spv "$TMP/cat9_vk11/vec_add.spv" vulkan1.1
 
-if "$FICSHC" --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_nv.err"; then
-    echo "FAIL: nvidia-only --gpu-emit-only succeeded without NVIDIA backend"; exit 1
+if "$FICSHC" --gpu=nvidia:sm_50 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_nv.err"; then
+    echo "FAIL: legacy Maxwell --gpu=nvidia:sm_50 succeeded"; exit 1
 fi
-grep -q "GPU codegen backends are not yet implemented" "$TMP/neg_nv.err"
-echo "  ok: Cat 9 negative CLI diagnostics verified"
+grep -q "minimum supported architecture is Pascal" "$TMP/neg_nv.err"
+if "$FICSHC" --gpu=nvidia-ptx:sm_89 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_nv2.err"; then
+    echo "FAIL: deferred --gpu=nvidia-ptx:sm_89 succeeded"; exit 1
+fi
+grep -q "scheduled for Phase 3B" "$TMP/neg_nv2.err"
+echo "  ok: Cat 9 Vulkan 1.0/1.1 SSBO & negative CLI diagnostics verified"
 
 echo "PASS: GPU Phase 1A.2 Vulkan SPIR-V suite passed"

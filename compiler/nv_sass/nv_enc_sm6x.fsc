@@ -1,0 +1,380 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - NVIDIA Pascal (SM 6.0 .. SM 6.2) 256-bit Bundle SASS Encoder
+
+import core.config
+import core.mem_io
+import core.diag
+import nv_sass.nv_targets
+import nv_sass.nv_mir
+import nv_sass.nv_ra_sched
+
+@inline(never)
+fn nv6x_set(w: *u64, start: i64, len: i64, val: i64) {
+    var mask = 0xFFFFFFFFFFFFFFFFu64
+    if len < 64 { mask = (1u64 << len) - 1u64 }
+    *w = (*w & ~(mask << start)) | (((val as u64) & mask) << start)
+}
+
+fn nv6x_reg(kind: i64, val: i64) -> i64 {
+    if kind == NVOP_PHYS && val >= 0 && val < 255 { return val }
+    return 255 // RZ
+}
+
+fn nv6x_pred(kind: i64, val: i64) -> i64 {
+    if kind == NVOP_PHYS && val >= 0 && val < 7 { return val }
+    return 7 // PT
+}
+
+fn nv6x_pack_sched(stall: i64, yld: i64, wr_b: i64, rd_b: i64, wt: i64) -> u64 {
+    var wb = 7; if wr_b >= 0 { wb = wr_b & 7 }
+    var rb = 7; if rd_b >= 0 { rb = rd_b & 7 }
+    var s: u64 = (stall & 0xF) as u64
+    s = s | (((yld & 1) as u64) << 4)
+    s = s | ((wb as u64) << 5)
+    s = s | ((rb as u64) << 8)
+    s = s | (((wt & 0x3F) as u64) << 11)
+    return s
+}
+
+fn nv6x_expanded_count(p: *NvMirInst) -> i64 {
+    let op = p.op
+    if op == NvOp.Nop { return 0 }
+    if op == NvOp.IMad64 { return 2 }
+    if op == NvOp.IAdd3 && p.s2_kind == NVOP_PHYS && p.s2 < 255 { return 2 }
+    if op == NvOp.AtomS && (p.subop & 0xF) == NVATOM_CAS { return 3 }
+    return 1
+}
+
+fn nv6x_encode_mem_cf(f: *NvMirFn, p: *NvMirInst, pc: i64, sub_idx: i64, res: *NvEncResult, w_p: *u64, d: i64, s0: i64, s1: i64, s2: i64) {
+    let op = p.op
+    if op == NvOp.Ldg || op == NvOp.Lds || op == NvOp.Ldl {
+        var ldop = 0xEF40; var isg = 0
+        if op == NvOp.Ldg { ldop = 0xEED0; isg = 1 } else if op == NvOp.Lds { ldop = 0xEF48 }
+        nv6x_set(w_p, 48, 16, ldop)
+        nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 24, p.imm)
+        nv6x_set(w_p, 45, 1, isg); nv6x_set(w_p, 46, 2, isg) // cache op
+        nv6x_set(w_p, 48, 3, p.subop & 7)
+    } else if op == NvOp.Stg || op == NvOp.Sts || op == NvOp.Stl {
+        var stop = 0xEF50; var isg = 0
+        if op == NvOp.Stg { stop = 0xEED8; isg = 1 } else if op == NvOp.Sts { stop = 0xEF58 }
+        nv6x_set(w_p, 48, 16, stop)
+        nv6x_set(w_p, 0, 8, s1); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 24, p.imm)
+        nv6x_set(w_p, 45, 1, isg)
+        nv6x_set(w_p, 48, 3, p.subop & 7)
+    } else if op == NvOp.AtomG || op == NvOp.AtomS {
+        let aop = p.subop & 0xF; let atype = (p.subop >> 4) & 7
+        if op == NvOp.AtomS {
+            if aop == NVATOM_CAS {
+                if sub_idx == 0 {
+                    nv6x_set(w_p, 48, 16, 0x5C98); nv6x_set(w_p, 0, 8, NV_SCR_S1_BASE + 1); nv6x_set(w_p, 20, 8, s1); nv6x_set(w_p, 39, 4, 0xF)
+                } else if sub_idx == 1 {
+                    nv6x_set(w_p, 48, 16, 0x5C98); nv6x_set(w_p, 0, 8, NV_SCR_S1_BASE); nv6x_set(w_p, 20, 8, s2); nv6x_set(w_p, 39, 4, 0xF)
+                } else {
+                    nv6x_set(w_p, 48, 16, 0xEE00)
+                    nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 8, NV_SCR_S1_BASE)
+                    var cas_so = 4; if atype == 2 { cas_so = 5 }
+                    nv6x_set(w_p, 52, 4, cas_so)
+                }
+            } else {
+                nv6x_set(w_p, 48, 16, 0xEC00)
+                nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 8, s1)
+                nv6x_set(w_p, 28, 2, atype & 3); nv6x_set(w_p, 30, 22, p.imm >> 2); nv6x_set(w_p, 52, 4, aop)
+            }
+        } else {
+            if aop == NVATOM_CAS {
+                nv6x_set(w_p, 48, 16, 0xEE00)
+                nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 8, s2)
+                var u64b = 0; if atype == 2 { u64b = 1 }
+                nv6x_set(w_p, 28, 20, p.imm); nv6x_set(w_p, 48, 1, 1); nv6x_set(w_p, 49, 1, u64b)
+                nv6x_set(w_p, 50, 2, 1); nv6x_set(w_p, 52, 4, 15)
+            } else {
+                nv6x_set(w_p, 48, 16, 0xED00)
+                nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 20, 8, s1)
+                nv6x_set(w_p, 28, 20, p.imm); nv6x_set(w_p, 48, 1, 1); nv6x_set(w_p, 49, 3, atype); nv6x_set(w_p, 52, 4, aop)
+            }
+        }
+    } else if op == NvOp.Bar {
+        nv6x_set(w_p, 48, 16, 0xF0A8); nv6x_set(w_p, 8, 8, 255); nv6x_set(w_p, 39, 3, 7)
+    } else if op == NvOp.MemBar {
+        var sc = 2; if p.subop == NVSCOPE_CTA { sc = 0 } else if p.subop == NVSCOPE_GPU { sc = 1 }
+        nv6x_set(w_p, 48, 16, 0xEF98); nv6x_set(w_p, 8, 2, sc)
+    } else if op == NvOp.Vote {
+        nv6x_set(w_p, 48, 16, 0x50D8)
+        nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 45, 3, nv6x_pred(p.dst_p_kind, p.dst_p))
+        nv6x_set(w_p, 39, 3, nv6x_pred(p.s0_kind, p.s0)); nv6x_set(w_p, 48, 2, p.subop & 3)
+    } else if op == NvOp.Shfl {
+        nv6x_set(w_p, 48, 16, 0xEF10)
+        nv6x_set(w_p, 0, 8, d); nv6x_set(w_p, 8, 8, s0); nv6x_set(w_p, 48, 3, 7)
+        if p.s1_kind == NVOP_IMM { nv6x_set(w_p, 28, 1, 1); nv6x_set(w_p, 20, 5, p.s1) }
+        else { nv6x_set(w_p, 20, 8, s1) }
+        nv6x_set(w_p, 29, 1, 1); nv6x_set(w_p, 34, 13, p.s2); nv6x_set(w_p, 30, 2, p.subop & 3)
+    } else if op == NvOp.SSy {
+        let rel = f.bbs[p.s0].byte_off - pc - 8
+        nv6x_set(w_p, 48, 16, 0xE290); nv6x_set(w_p, 0, 5, 0xF); nv6x_set(w_p, 20, 24, rel)
+    } else if op == NvOp.Sync {
+        nv6x_set(w_p, 48, 16, 0xF0F8); nv6x_set(w_p, 0, 5, 0xF)
+    } else if op == NvOp.Bra {
+        let rel = f.bbs[p.s0].byte_off - pc - 8
+        nv6x_set(w_p, 48, 16, 0xE240); nv6x_set(w_p, 0, 5, 0xF); nv6x_set(w_p, 20, 24, rel)
+    } else if op == NvOp.Exit || op == NvOp.Trap {
+        nv6x_set(w_p, 48, 16, 0xE300); nv6x_set(w_p, 0, 4, 0xF)
+        nv_enc_add_exit(res, pc)
+    } else {
+        nv6x_set(w_p, 48, 16, 0x50B0); nv6x_set(w_p, 8, 4, 0xF)
+    }
+}
+
+fn nv6x_encode_single(f: *NvMirFn, p: *NvMirInst, pc: i64, sub_idx: i64, res: *NvEncResult) -> u64 {
+    var w: u64 = 0u64
+    let op = p.op
+    var d = 255
+    if p.dst_kind != NVOP_NONE { d = nv6x_reg(p.dst_kind, p.dst) }
+    let s0 = nv6x_reg(p.s0_kind, p.s0)
+    let s1 = nv6x_reg(p.s1_kind, p.s1)
+    let s2 = nv6x_reg(p.s2_kind, p.s2)
+
+    if op == NvOp.Nop || op == NvOp.WarpSync {
+        nv6x_set(&w, 48, 16, 0x50B0); nv6x_set(&w, 8, 4, 0xF)
+    } else if op == NvOp.Mov {
+        nv6x_set(&w, 48, 16, 0x5C98)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 20, 8, s0); nv6x_set(&w, 39, 4, 0xF)
+    } else if op == NvOp.MovImm {
+        nv6x_set(&w, 48, 16, 0x0100)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 12, 4, 0xF); nv6x_set(&w, 20, 32, p.imm)
+    } else if op == NvOp.Ldc {
+        nv6x_set(&w, 48, 16, 0xEF90)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, 255)
+        nv6x_set(&w, 20, 16, p.s0 & 0xFFFF); nv6x_set(&w, 36, 5, 0)
+        let mt = p.subop & 7
+        var sm50_mt = 4
+        if mt == NVMEM_U8 { sm50_mt = 0 } else if mt == NVMEM_S8 { sm50_mt = 1 } else if mt == NVMEM_U16 { sm50_mt = 2 } else if mt == NVMEM_S16 { sm50_mt = 3 } else if mt == NVMEM_B64 { sm50_mt = 5 }
+        nv6x_set(&w, 48, 3, sm50_mt & 7)
+    } else if op == NvOp.S2r {
+        nv6x_set(&w, 48, 16, 0xF0C8)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 20, 8, p.imm & 0xFF)
+        if p.imm >= NV_SR_CTAID_X && p.imm <= NV_SR_CTAID_Z { nv_enc_add_ctaid(res, pc) }
+    } else if op == NvOp.IAdd3 {
+        nv6x_set(&w, 48, 16, 0x5C10)
+        if p.s2_kind == NVOP_PHYS && p.s2 < 255 {
+            if sub_idx == 0 {
+                if d == s2 {
+                    nv6x_set(&w, 0, 8, NV_SCR_S2); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+                    if p.s1_neg != 0u8 { nv6x_set(&w, 48, 1, 1) }
+                } else {
+                    nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+                    if p.s1_neg != 0u8 { nv6x_set(&w, 48, 1, 1) }
+                }
+            } else {
+                var lhs = d; if d == s2 { lhs = NV_SCR_S2 }
+                nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, lhs); nv6x_set(&w, 20, 8, s2)
+            }
+        } else {
+            nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+            if p.s1_neg != 0u8 { nv6x_set(&w, 48, 1, 1) }
+        }
+    } else if op == NvOp.IMad {
+        nv6x_set(&w, 48, 16, 0x5A00)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 39, 8, s2)
+        nv6x_set(&w, 48, 1, p.subop & 1); nv6x_set(&w, 53, 1, p.subop & 1)
+    } else if op == NvOp.IMad64 {
+        nv6x_set(&w, 48, 16, 0x5C38)
+        let sgn = p.subop & 1
+        if sub_idx == 0 {
+            nv6x_set(&w, 0, 8, d + 1); nv6x_set(&w, 39, 1, 1) // HI first so d==s0/s1 is safe
+        } else {
+            nv6x_set(&w, 0, 8, d); nv6x_set(&w, 39, 1, 0)     // LO
+        }
+        nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 40, 1, sgn); nv6x_set(&w, 41, 1, sgn)
+    } else if op == NvOp.Lop3 {
+        nv6x_set(&w, 48, 16, 0x5C40)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 48, 3, 7)
+        let lut = p.imm & 0xFF
+        if lut == NVLOP3_NOTA {
+            nv6x_set(&w, 8, 8, 255); nv6x_set(&w, 20, 8, s0); nv6x_set(&w, 40, 1, 1); nv6x_set(&w, 41, 2, 3) // PASS_B(~s0)
+        } else {
+            var lop = 2; if lut == NVLOP3_AND { lop = 0 } else if lut == NVLOP3_OR { lop = 1 }
+            nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 41, 2, lop)
+        }
+    } else if op == NvOp.Shl {
+        nv6x_set(&w, 48, 16, 0x5C48)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 39, 1, 1)
+    } else if op == NvOp.Shr {
+        nv6x_set(&w, 48, 16, 0x5C28)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 39, 1, 1); nv6x_set(&w, 48, 1, p.subop & 1)
+    } else if op == NvOp.Shf {
+        let right = (p.subop >> 2) & 1
+        var shop = 0x5BF8; if right != 0 { shop = 0x5CF8 }
+        nv6x_set(&w, 48, 16, shop)
+        let dt_in = p.subop & 3
+        var dt = 0; if dt_in == 1 { dt = 2 } else if dt_in == 0 { dt = 3 }
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 39, 8, s2)
+        nv6x_set(&w, 37, 2, dt)
+        if right != 0 && ((p.subop >> 3) & 1) != 0 { nv6x_set(&w, 48, 1, 1) }
+        nv6x_set(&w, 50, 1, (p.subop >> 4) & 1)
+    } else if op == NvOp.ISetP {
+        nv6x_set(&w, 48, 16, 0x5B60)
+        nv6x_set(&w, 0, 3, 7); nv6x_set(&w, 3, 3, nv6x_pred(p.dst_kind, p.dst))
+        nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        var acc = 7; var acc_inv = 0
+        if p.s2_kind == NVOP_PHYS { acc = nv6x_pred(p.s2_kind, p.s2) }
+        else if (p.subop >> 5) != 0 { acc_inv = 1 }
+        nv6x_set(&w, 39, 3, acc); nv6x_set(&w, 42, 1, acc_inv)
+        nv6x_set(&w, 45, 2, (p.subop >> 5) & 3)
+        nv6x_set(&w, 48, 1, (p.subop >> 4) & 1)
+        nv6x_set(&w, 49, 3, p.subop & 7)
+    } else if op == NvOp.Sel {
+        nv6x_set(&w, 48, 16, 0x5CA0)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 39, 3, nv6x_pred(p.s2_kind, p.s2))
+    } else if op == NvOp.FAdd {
+        nv6x_set(&w, 48, 16, 0x5C58)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        if p.s1_neg != 0u8 { nv6x_set(&w, 45, 1, 1) }
+    } else if op == NvOp.FMul {
+        nv6x_set(&w, 48, 16, 0x5C68)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+    } else if op == NvOp.FFma {
+        nv6x_set(&w, 48, 16, 0x5980)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 39, 8, s2)
+    } else if op == NvOp.FMnMx {
+        nv6x_set(&w, 48, 16, 0x5C60)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 39, 3, 7); nv6x_set(&w, 42, 1, p.subop & 1)
+    } else if op == NvOp.FSetP {
+        nv6x_set(&w, 48, 16, 0x5BB0)
+        nv6x_set(&w, 0, 3, 7); nv6x_set(&w, 3, 3, nv6x_pred(p.dst_kind, p.dst))
+        nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 39, 3, 7); nv6x_set(&w, 45, 2, 0); nv6x_set(&w, 48, 4, p.subop & 0xF)
+    } else if op == NvOp.MuFu {
+        nv6x_set(&w, 48, 16, 0x5080)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 4, p.subop & 0xF)
+    } else if op == NvOp.DAdd {
+        nv6x_set(&w, 48, 16, 0x5C70)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        if p.s1_neg != 0u8 { nv6x_set(&w, 45, 1, 1) }
+    } else if op == NvOp.DMul {
+        nv6x_set(&w, 48, 16, 0x5C80)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+    } else if op == NvOp.DFma {
+        nv6x_set(&w, 48, 16, 0x5B70)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1); nv6x_set(&w, 39, 8, s2)
+        if p.s1_neg != 0u8 { nv6x_set(&w, 48, 1, 1) }
+    } else if op == NvOp.DSetP {
+        nv6x_set(&w, 48, 16, 0x5B80)
+        nv6x_set(&w, 0, 3, 7); nv6x_set(&w, 3, 3, nv6x_pred(p.dst_kind, p.dst))
+        nv6x_set(&w, 8, 8, s0); nv6x_set(&w, 20, 8, s1)
+        nv6x_set(&w, 39, 3, 7); nv6x_set(&w, 45, 2, 0); nv6x_set(&w, 48, 4, p.subop & 0xF)
+    } else if op == NvOp.F2F || op == NvOp.F2I || op == NvOp.I2F {
+        let dl = p.subop & 3; let sl = (p.subop >> 4) & 3; let sgn = (p.subop >> 8) & 1
+        var cvop = 0x5CB8; if op == NvOp.F2F { cvop = 0x5CA8 } else if op == NvOp.F2I { cvop = 0x5CB0 }
+        nv6x_set(&w, 48, 16, cvop)
+        nv6x_set(&w, 0, 8, d); nv6x_set(&w, 20, 8, s0)
+        nv6x_set(&w, 8, 2, dl); nv6x_set(&w, 10, 2, sl)
+        if op == NvOp.F2I { nv6x_set(&w, 12, 1, sgn) }
+        if op == NvOp.I2F { nv6x_set(&w, 13, 1, sgn) }
+    } else {
+        nv6x_encode_mem_cf(f, p, pc, sub_idx, res, &w, d, s0, s1, s2)
+    }
+
+    nv6x_set(&w, 16, 3, nv6x_pred(p.pred_kind, p.pred))
+    nv6x_set(&w, 19, 1, p.pred_inv as i64)
+    return w
+}
+
+fn nv_encode_sm6x(f: *NvMirFn, res: *NvEncResult) {
+    // Pass 1: compute SM6x bundle block offsets (first instruction sits at bundle_start + 8)
+    var byte_pos: i64 = 0
+    var bi: i64 = 0
+    while bi < f.bb_cnt {
+        f.bbs[bi].byte_off = byte_pos + 8
+        var cnt: i64 = 0
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 {
+            cnt += nv6x_expanded_count(&f.insts[cur])
+            cur = f.insts[cur].next
+        }
+        if cnt == 0 { cnt = 3 }
+        let bundles = (cnt + 2) / 3
+        byte_pos += bundles * 32
+        bi += 1
+    }
+    nv_enc_res_init(res, byte_pos + 64)
+
+    // Pass 2: emit bundles [u64 sched, u64 i0, u64 i1, u64 i2]
+    var cur_pc: i64 = 0
+    var slot: i64 = 0
+    var sched: u64 = 0u64
+    var w0: u64 = 0u64; var w1: u64 = 0u64; var w2: u64 = 0u64
+
+    var nop_dummy: NvMirInst
+    mem_zero(&nop_dummy as *u8, sizeof(NvMirInst))
+    nop_dummy.op = NvOp.Nop; nop_dummy.pred_kind = NVOP_PT; nop_dummy.pred = 7
+    nop_dummy.stall = 1u8; nop_dummy.wr_bar = -1 as i8; nop_dummy.rd_bar = -1 as i8
+
+    bi = 0
+    while bi < f.bb_cnt {
+        slot = 0; sched = 0u64; w0 = 0u64; w1 = 0u64; w2 = 0u64
+        var bb_emitted: i64 = 0
+        var cur = f.bbs[bi].first_inst
+        while cur >= 0 || (bb_emitted == 0) || (slot != 0) {
+            if cur >= 0 {
+                let p = &f.insts[cur]
+                let nexp = nv6x_expanded_count(p)
+                if nexp == 0 {
+                    cur = p.next
+                    if cur >= 0 || bb_emitted > 0 || slot != 0 { continue }
+                }
+                if nexp > 0 {
+                    var si: i64 = 0
+                    while si < nexp {
+                        let inst_pc = cur_pc + 8 + slot * 8
+                        let enc_w = nv6x_encode_single(f, p, inst_pc, si, res)
+                        var init_st = 6; if g_gpu_sched_mode == GPU_SCHED_SERIAL { init_st = 15 }
+                        var s_bits = nv6x_pack_sched(init_st, 0, -1, -1, 0)
+                        if si + 1 >= nexp {
+                            s_bits = nv6x_pack_sched(p.stall as i64, p.yield_bit as i64, p.wr_bar as i64, p.rd_bar as i64, p.wt_mask as i64)
+                        }
+                        sched = sched | (s_bits << (slot * 21))
+                        if slot == 0 { w0 = enc_w }
+                        else if slot == 1 { w1 = enc_w }
+                        else { w2 = enc_w }
+                        slot += 1
+                        bb_emitted += 1
+                        if slot == 3 {
+                            nv_enc_push_u64(res, sched)
+                            nv_enc_push_u64(res, w0); nv_enc_push_u64(res, w1); nv_enc_push_u64(res, w2)
+                            cur_pc += 32; slot = 0; sched = 0u64; w0 = 0u64; w1 = 0u64; w2 = 0u64
+                        }
+                        si += 1
+                    }
+                    cur = p.next
+                    continue
+                }
+            }
+            // Pad remaining slots of current 3-instr bundle with NOP
+            while slot < 3 {
+                let inst_pc = cur_pc + 8 + slot * 8
+                let enc_w = nv6x_encode_single(f, &nop_dummy, inst_pc, 0, res)
+                let s_bits = nv6x_pack_sched(1, 0, -1, -1, 0)
+                sched = sched | (s_bits << (slot * 21))
+                if slot == 0 { w0 = enc_w }
+                else if slot == 1 { w1 = enc_w }
+                else { w2 = enc_w }
+                slot += 1; bb_emitted += 1
+            }
+            nv_enc_push_u64(res, sched)
+            nv_enc_push_u64(res, w0); nv_enc_push_u64(res, w1); nv_enc_push_u64(res, w2)
+            cur_pc += 32; slot = 0; sched = 0u64; w0 = 0u64; w1 = 0u64; w2 = 0u64
+            if cur < 0 { break }
+        }
+        bi += 1
+    }
+}
