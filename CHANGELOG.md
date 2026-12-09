@@ -1,5 +1,31 @@
 # Changelog
 
+## 26.3.0.0 (2026-12-09)
+
+### Language & Frontend
+- **Slices, literals, and escapes:** added `[]const T` slices, `[..]` / `[lo..]` / `[..hi]` slice shorthands, local stack array literals (`[e0, e1, ...]`) with contextual element typing, top-level `const` string literals and aliases, and `\xHH` escapes (unknown escapes are now compile errors).
+- **Generics:** added call-site generic type argument inference (`swap(&a, &b)`), eager checking of uninstantiated generic templates with placeholder types (also under `--check`), a 64-level instantiation depth limit, and instantiation-chain notes on errors inside generic instances.
+- **Modules and scoping (breaking):** imports are no longer transitive—every file must explicitly `import` each module whose names it uses (unimported symbols are a compile error naming the module to add). Local bindings now shadow module-level names in expression and call position.
+- **`defer` rules (breaking):** `return e` now evaluates and copies aggregate return values before pending defers run; `return` and outer `break`/`continue` inside a `defer` body are compile errors.
+- **Diagnostics & CLI:** added multi-error recovery (one error per failing function body, `--max-errors=N`, default `20`) and `--audit-stats`.
+
+### Optimizer, Codegen & ABI
+- **Loop & IR passes:** added outer-iteration loop interleaving (`--interleave=auto|off|2|4`) for latency-bound loop nests, multi-def IR cleanup (dead definitions, loop-entry vector hoisting, back-edge copy coalescing), and `--opt-report` lines for interleaved loops, SLP packs, multi-def cleanup, and x86-64 STLF hazards.
+- **Struct copies & x86-64 codegen:** added field-by-field SLF-safe aggregate copies, partial struct-literal zeroing (padding and omitted fields only), split float-pair aggregate loads, and long-NOP loop-header alignment.
+- **Aggregate ABIs:** added internal register aggregate passing (up to 64 B in `rdi..r9`/`xmm0..xmm7` between direct-only internal x86-64 Linux/macOS functions), per-eightbyte System V `union` classification, memory passing for unaligned (`@packed`) SysV aggregates, and AArch64 largest-member `union` HFA classification.
+- **Compile speed:** added first-byte keyword lookup, lex-time bracket indexing, hash-table generic-instance lookup, single-base-pointer IR/RA passes, and in-place IR body rebuilds.
+
+### Memory Audit & Runtime Verification
+- **Wrap-aware proofs & audit budgets:** made auditor integer intervals wrap-aware (`+`, `-`, `*`, `<<`, unary `-`, narrowing casts; narrow unsigned-to-signed index casts keep bounds checks), and added per-function state/work/sweep and 255-allocation-id caps that skip the flow audit soundly with a `mem_audit_budget` note (zero proofs, all runtime checks kept).
+- **Soundness fixes:** stack objects whose addresses are stored to memory or merged into unknown pointers are now registered at runtime; tracked+untracked pointer joins drop bounds/init/lifecycle proofs; aggregate returns are checked as reads; unmatched lock/unlock paths withhold `PRF_RES_BALANCED`; address-taken locals reachable by another thread are race-checked; worker-thread analysis follows function pointers and all stores before spawn.
+
+### Standard Library
+- **`std.collections`:** `vec_pop` now traps (exit `134`) on an empty `Vec` in checked modes; `vec_push` traps on OOM in all modes; `vec_init`, `ring_init`, and `map_init` leave `cap == 0` on allocation failure.
+- **`std.sync`:** `chan_init` now traps on `cap * sizeof(T)` overflow in checked modes before checking `cap > 1073741824`.
+
+### Benchmarks & Docs
+- Updated the 7-release (`v26.1.0.1` → `v26.3.0.0`) 24-workload evolution suite, toolchain suite, chart (`assets/benchmark_26_3_0_0_evolution.png`), and docs (`README.md`, `docs/`, `AGENTS.md`, `CONTRIBUTING.md`): default `-O2 --memory=fast` improved `0.80x → 0.77x` Clang 23.1 `-O3` (`3.56x` vs `v26.1.0.1`, all 6 domains `< 1.00x`), `off` `0.81x → 0.78x`, `verified` `0.99x → 0.95x`, `strict` `1.03x → 1.00x`, and `provenance` `1.06x → 1.03x` (`19_chacha20_stream` `-42.6%` to `44.35 ms`, `11_ecs_pool` `-19.6%` to `24.26 ms`), with self-host throughput up to `113.0K LOC/s` (`823.1 ms` across 95 active compiler files / `93.0K` LOC; `308.7K LOC/s` `--check`) and lower mean compile times in every tier.
+
 ## 26.2.1.3 (2026-12-07)
 
 ### Compiler Optimizations & Code Generation
