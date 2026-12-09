@@ -107,7 +107,6 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
         rt_emit_line(src, "var __ficsh_rt_ish_pos: i64 = 0")
         rt_emit_line(src, "var __ficsh_rt_ish_cap: i64 = 0")
         rt_emit_line(src, "var __ficsh_rt_ish_live: i64 = 0")
-        rt_emit_line(src, "var __ficsh_rt_mru_rec: [512]u64")
     }
     if want_stk {
     rt_emit_line(src, "var __ficsh_rt_stk_lo: [1024]u64")
@@ -764,10 +763,11 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "        c += 1")
     rt_emit_line(src, "    }")
     rt_emit_line(src, "}")
-    // Mark in dr every initialized byte of [0, cn) of a source described by its saved init state.
-    // Bytes the source never initialized stay uninitialized in dr (bits are only ever set, never cleared).
+    // Mark in dr every initialized byte of [0, cn) of a source described by its saved init state: the prefix
+    // [0, s_pref), the pending run [s_rl, s_rh) (s_rh == 0: none) and the shadow tree s_ext. Bytes the source
+    // never initialized stay uninitialized in dr (bits are only ever set, never cleared).
     rt_emit_line(src, "@inline(never)")
-    rt_emit_line(src, "fn __ficsh_rt_init_copy_raw(dr: *__FicshRtEnt, s_all: u8, s_any: u8, s_bm: u64, s_ext: *u8, s_pref: i64, s_sz: i64, cn0: i64) {")
+    rt_emit_line(src, "fn __ficsh_rt_init_copy_raw(dr: *__FicshRtEnt, s_all: u8, s_any: u8, s_bm: u64, s_ext: *u8, s_pref: i64, s_rl: i64, s_rh: i64, s_sz: i64, cn0: i64) {")
     rt_emit_line(src, "    var cn = cn0")
     rt_emit_line(src, "    if s_sz > 0 && cn > s_sz { cn = s_sz }")
     rt_emit_line(src, "    if cn <= 0 || dr.init_all != 0 { return }")
@@ -789,6 +789,11 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "    var p = s_pref")
     rt_emit_line(src, "    if p > cn { p = cn }")
     rt_emit_line(src, "    if p > 0 { __ficsh_rt_ent_mark_init(dr, 0, p) }")
+    rt_emit_line(src, "    if s_rh > 0 && s_rl < cn {")
+    rt_emit_line(src, "        var re = s_rh")
+    rt_emit_line(src, "        if re > cn { re = cn }")
+    rt_emit_line(src, "        if re > s_rl { __ficsh_rt_ent_mark_init(dr, s_rl, re - s_rl) }")
+    rt_emit_line(src, "    }")
     rt_emit_line(src, "    if s_ext == null || p >= cn { return }")
     rt_emit_line(src, "    let d = __ficsh_rt_ish_depth(s_sz)")
     rt_emit_line(src, "    if d == 0 { __ficsh_rt_ish_copy_bm(s_ext, p, cn, 0, dr) }")
@@ -797,56 +802,119 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_ent_copy_init(dr: *__FicshRtEnt, sr: *__FicshRtEnt, cn: i64) {")
     rt_emit_line(src, "    if dr == sr { return }")
-    rt_emit_line(src, "    __ficsh_rt_init_copy_raw(dr, sr.init_all, sr.init_any, sr.init_bm, sr.init_ext, sr.init_pref, sr.sz, cn)")
+    rt_emit_line(src, "    __ficsh_rt_init_copy_raw(dr, sr.init_all, sr.init_any, sr.init_bm, sr.init_ext, sr.init_pref, sr.init_rl, sr.init_rh, sr.sz, cn)")
     rt_emit_line(src, "}")
-    // L1 MRU entries filled from a PageMap-large record also remember (record, base) in __ficsh_rt_mru_rec, for the
-    // sequential-write fast path below. Other MRU writers leave it alone; the base copy exposes such overwrites.
+    // Append tokens (single-threaded only). The init state of a record of over 64 bytes with no shadow tree is a
+    // prefix [0, init_pref) plus at most one pending run [init_rl, init_rh) of initialized bytes past a hole
+    // (init_pref < init_rl < init_rh <= sz; init_rh == 0: no run). A record that may grow that state without the
+    // record paths carries two limits: init_lim, the bound a new prefix end must stay below (the run start if a
+    // run is pending, else sz), and init_rlim, the bound for a new run end (sz with a run, else 0). Both are 0
+    // otherwise. tok[s] binds MRU slot s to such a record r; a write through that slot that starts at
+    // init_pref (or at init_rh) and ends below the limit moves init_pref (or init_rh) and the slot size, which
+    // is exactly what __ficsh_rt_ent_mark_init would do. See __ficsh_rt_tok_write and x64_emit_tok_cold.
+    // Invariants:
+    // B (binding): tok[s] == r != 0 implies __ficsh_rt_mru_base[s] == r.ptr and __ficsh_rt_mru_base[s + 1] <=
+    //   r.init_pref, threads have not started, and r is live (st == 1) or has zero limits. Kept by: every
+    //   write of an MRU slot unbinds it (__ficsh_rt_mru_put, __ficsh_rt_mru_zap, the trampolines' slot
+    //   fills), a free invalidates every slot of the object (__ficsh_rt_mru_inv_range) and zeroes the limits,
+    //   __ficsh_rt_enable_mt unbinds all slots, and only __ficsh_rt_mru_put_rec binds, single-threaded.
+    // L (limits): r.init_lim != 0 implies r is live, unregioned, not all-initialized, has no shadow tree, has
+    //   an initialized byte, is over 64 bytes, and the limits match the state above. Kept by:
+    //   __ficsh_rt_tok_off at the start of every other change of the init state (__ficsh_rt_ent_mark_init,
+    //   __ficsh_rt_ent_drop_init, __ficsh_rt_ent_resize_init, free, realloc, record reuse); the limits come
+    //   back only through __ficsh_rt_mru_put_rec, which recomputes them from the state, and the token writers
+    //   update state and limits together.
+    // Several slots may be bound to one record: the writers compare with the record's init_pref, not the slot
+    // size, and a slot size that lags behind init_pref only sends more accesses to the record paths.
     rt_emit_line(src, "@inline(always)")
+    rt_emit_line(src, "fn __ficsh_rt_tok_off(r: *__FicshRtEnt) { r.init_lim = 0; r.init_rlim = 0 }")
+    // Fill the MRU slot of p from record r (base, size = r's init prefix or r's size) and bind the slot to r
+    // when r qualifies (recomputing r's limits). Only called single-threaded.
+    rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_mru_put_rec(p: u64, base: u64, sz: u64, r: *__FicshRtEnt) {")
     rt_emit_line(src, "    let s = __ficsh_rt_mru_slot(p)")
     rt_emit_line(src, "    __ficsh_rt_mru_base[s] = base; __ficsh_rt_mru_base[s + 1] = sz")
-    rt_emit_line(src, "    __ficsh_rt_mru_rec[s] = r as u64; __ficsh_rt_mru_rec[s + 1] = base")
-    rt_emit_line(src, "}")
-    // Single-threaded sequential-write fast path: a write at p through the base pointer bp that starts exactly at the
-    // end of the init prefix cached in the MRU slot of bp (where the record paths put it), bp inside the same object, on a record whose init state is just
-    // that prefix (no shadow tree), extends the prefix like __ficsh_rt_ent_mark_init would. The record is re-validated
-    // (live, same base, same prefix, in bounds), so a stale slot only costs the normal slow path.
-    rt_emit_line(src, "@inline(always)")
-    rt_emit_line(src, "fn __ficsh_rt_append_fast(bp: u64, p: u64, acc: i64) -> bool {")
-    rt_emit_line(src, "    let s = __ficsh_rt_mru_slot(bp)")
-    rt_emit_line(src, "    let mb = __ficsh_rt_mru_base[s]")
-    rt_emit_line(src, "    let ms = __ficsh_rt_mru_base[s + 1]")
-    rt_emit_line(src, "    if mb == 0u64 || p != mb + ms { return false }")
-    rt_emit_line(src, "    let rp = __ficsh_rt_mru_rec[s]")
-    rt_emit_line(src, "    if rp == 0u64 || __ficsh_rt_mru_rec[s + 1] != mb { return false }")
-    rt_emit_line(src, "    let r = rp as *__FicshRtEnt")
-    rt_emit_line(src, "    if r.st != 1 || r.ptr != mb || r.reg != 0u64 || r.init_all != 0 || r.init_ext != null || r.init_pref != (ms as i64) { return false }")
+    rt_emit_line(src, "    __ficsh_rt_mru_tok[s] = 0u64")
     rt_emit_line(src, "    let rsz = r.sz")
-    rt_emit_line(src, "    let np = r.init_pref + acc")
-    rt_emit_line(src, "    if rsz < 4096 || acc <= 0 || np > rsz || bp < mb || bp - mb >= (rsz as u64) { return false }")
-    rt_emit_line(src, "    r.init_any = 1u8")
-    rt_emit_line(src, "    r.init_pref = np")
-    rt_emit_line(src, "    if np >= rsz { r.init_all = 1u8 }")
-    rt_emit_line(src, "    __ficsh_rt_mru_base[s + 1] = np as u64")
+    rt_emit_line(src, "    let pf = r.init_pref")
+    rt_emit_line(src, "    if r.st != 1 || r.reg != 0u64 || r.init_all != 0 || r.init_ext != null || r.init_any == 0 || rsz <= 64 || pf < 0 || pf >= rsz { __ficsh_rt_tok_off(r); return }")
+    rt_emit_line(src, "    if base != r.ptr || sz > (pf as u64) || @atomic_load(&__ficsh_rt_mt_on, relaxed) != 0 { return }")
+    rt_emit_line(src, "    let rh = r.init_rh")
+    rt_emit_line(src, "    if rh > 0 {")
+    rt_emit_line(src, "        if r.init_rl <= pf || rh <= r.init_rl || rh > rsz { __ficsh_rt_tok_off(r); return }")
+    rt_emit_line(src, "        r.init_lim = r.init_rl; r.init_rlim = rsz")
+    rt_emit_line(src, "    } else {")
+    rt_emit_line(src, "        r.init_lim = rsz; r.init_rlim = 0")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    __ficsh_rt_mru_tok[s] = r as u64")
+    rt_emit_line(src, "}")
+    // Token write (single-threaded): a write of [p, p + acc) through base pointer bp, all inside the record bound
+    // to bp's MRU slot, that extends the prefix (merging the pending run into it once they meet), extends the
+    // pending run at its end, or starts the run past the prefix, updates the record like
+    // __ficsh_rt_ent_mark_init would and keeps its limits. Anything else answers false and takes the record paths.
+    rt_emit_line(src, "@inline(always)")
+    rt_emit_line(src, "fn __ficsh_rt_tok_write(bp: u64, p: u64, acc: i64) -> bool {")
+    rt_emit_line(src, "    let s = __ficsh_rt_mru_slot(bp)")
+    rt_emit_line(src, "    let rp = __ficsh_rt_mru_tok[s]")
+    rt_emit_line(src, "    if rp == 0u64 || acc <= 0 { return false }")
+    rt_emit_line(src, "    let r = rp as *__FicshRtEnt")
+    rt_emit_line(src, "    let lp = r.init_lim as u64")
+    rt_emit_line(src, "    if lp == 0u64 { return false }")
+    rt_emit_line(src, "    let mb = __ficsh_rt_mru_base[s]")
+    rt_emit_line(src, "    let rsz = r.sz as u64")
+    rt_emit_line(src, "    if mb != r.ptr || p < mb || bp < mb || bp - mb >= rsz { return false }")
+    rt_emit_line(src, "    let t = p - mb")
+    rt_emit_line(src, "    let te = t + (acc as u64)")
+    rt_emit_line(src, "    if te > rsz || te < t { return false }")
+    rt_emit_line(src, "    let pf = r.init_pref as u64")
+    rt_emit_line(src, "    if t <= pf {")
+    rt_emit_line(src, "        if te <= pf { return true }")
+    rt_emit_line(src, "        if te < lp { r.init_pref = te as i64; __ficsh_rt_mru_base[s + 1] = te; return true }")
+    rt_emit_line(src, "        if r.init_rlim == 0 { return false }")
+    rt_emit_line(src, "        var np = te")
+    rt_emit_line(src, "        let rh = r.init_rh as u64")
+    rt_emit_line(src, "        if rh > np { np = rh }")
+    rt_emit_line(src, "        if np >= rsz { return false }")
+    rt_emit_line(src, "        r.init_pref = np as i64; r.init_rl = 0; r.init_rh = 0; r.init_lim = rsz as i64; r.init_rlim = 0")
+    rt_emit_line(src, "        __ficsh_rt_mru_base[s + 1] = np")
+    rt_emit_line(src, "        return true")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    let lr = r.init_rlim as u64")
+    rt_emit_line(src, "    if lr != 0u64 {")
+    rt_emit_line(src, "        let rh = r.init_rh as u64")
+    rt_emit_line(src, "        if t < lp || t > rh { return false }")
+    rt_emit_line(src, "        if te <= rh { return true }")
+    rt_emit_line(src, "        if te >= lr { return false }")
+    rt_emit_line(src, "        r.init_rh = te as i64")
+    rt_emit_line(src, "        return true")
+    rt_emit_line(src, "    }")
+    rt_emit_line(src, "    if te >= rsz { return false }")
+    rt_emit_line(src, "    r.init_rl = t as i64; r.init_rh = te as i64; r.init_lim = t as i64; r.init_rlim = rsz as i64")
     rt_emit_line(src, "    return true")
     rt_emit_line(src, "}")
-    // Loop-guard shortcut (single-threaded): the MRU slot s caches the init prefix of a live large record with no
-    // shadow tree, p lies in that object and pe reaches past the prefix, so [p, pe) holds a never-written byte (or
-    // runs out of bounds) and an exact-init range check fails. A stale or foreign slot answers false.
+    // Loop-guard shortcut (single-threaded): MRU slot s caches the init prefix of the live large record that
+    // tok[s] is bound to, with no shadow tree; p lies in that object and [p, pe) reaches past the prefix without lying
+    // inside the pending run, so it holds a never-written byte (or runs out of bounds) and an exact-init range
+    // check fails. A stale or foreign slot answers false.
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_pref_short(s: i64, p: u64, pe: u64) -> bool {")
     rt_emit_line(src, "    let mb = __ficsh_rt_mru_base[s]")
     rt_emit_line(src, "    let ms = __ficsh_rt_mru_base[s + 1]")
-    rt_emit_line(src, "    let rp = __ficsh_rt_mru_rec[s]")
-    rt_emit_line(src, "    if mb == 0u64 || rp == 0u64 || __ficsh_rt_mru_rec[s + 1] != mb { return false }")
+    rt_emit_line(src, "    let rp = __ficsh_rt_mru_tok[s]")
+    rt_emit_line(src, "    if mb == 0u64 || rp == 0u64 { return false }")
     rt_emit_line(src, "    let r = rp as *__FicshRtEnt")
     rt_emit_line(src, "    if r.st != 1 || r.ptr != mb || r.reg != 0u64 || r.init_all != 0 || r.init_ext != null || r.init_pref != (ms as i64) { return false }")
-    rt_emit_line(src, "    if r.sz <= 0 || p < mb || p - mb >= (r.sz as u64) { return false }")
-    rt_emit_line(src, "    return pe > mb + ms")
+    rt_emit_line(src, "    if r.sz <= 64 || p < mb || p - mb >= (r.sz as u64) { return false }")
+    rt_emit_line(src, "    if pe <= mb + ms { return false }")
+    rt_emit_line(src, "    let rh = r.init_rh")
+    rt_emit_line(src, "    if rh > 0 && p >= mb + (r.init_rl as u64) && pe <= mb + (rh as u64) { return false }")
+    rt_emit_line(src, "    return true")
     rt_emit_line(src, "}")
-    // Release the shadow of a record (callers hold the record lock or run single-threaded).
+    // Release the shadow of a record and its pending run (callers hold the record lock or run single-threaded).
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_ent_drop_init(r: *__FicshRtEnt) {")
+    rt_emit_line(src, "    __ficsh_rt_tok_off(r)")
+    rt_emit_line(src, "    r.init_rl = 0; r.init_rh = 0")
     rt_emit_line(src, "    let ext = r.init_ext")
     rt_emit_line(src, "    if ext != null {")
     rt_emit_line(src, "        r.init_ext = null as *u8")
@@ -858,8 +926,10 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "fn __ficsh_rt_ent_resize_init(r: *__FicshRtEnt, new_sz: i64) {")
     rt_emit_line(src, "    let old_sz = r.sz")
     rt_emit_line(src, "    if new_sz == old_sz { return }")
+    rt_emit_line(src, "    __ficsh_rt_tok_off(r)")
     rt_emit_line(src, "    let o_all = r.init_all; let o_any = r.init_any; let o_bm = r.init_bm; let o_ext = r.init_ext; let o_pref = r.init_pref")
-    rt_emit_line(src, "    r.init_ext = null as *u8")
+    rt_emit_line(src, "    let o_rl = r.init_rl; let o_rh = r.init_rh")
+    rt_emit_line(src, "    r.init_ext = null as *u8; r.init_rl = 0; r.init_rh = 0")
     rt_emit_line(src, "    r.sz = new_sz")
     rt_emit_line(src, "    if new_sz <= 0 {")
     rt_emit_line(src, "        r.init_pref = 0; r.init_all = 1u8; r.init_any = 1u8; r.init_bm = ~0u64")
@@ -867,7 +937,7 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "        r.init_pref = 0; r.init_all = 0u8; r.init_any = 0u8; r.init_bm = 0u64")
     rt_emit_line(src, "        var cn = old_sz")
     rt_emit_line(src, "        if new_sz < cn { cn = new_sz }")
-    rt_emit_line(src, "        __ficsh_rt_init_copy_raw(r, o_all, o_any, o_bm, o_ext, o_pref, old_sz, cn)")
+    rt_emit_line(src, "        __ficsh_rt_init_copy_raw(r, o_all, o_any, o_bm, o_ext, o_pref, o_rl, o_rh, old_sz, cn)")
     rt_emit_line(src, "    }")
     rt_emit_line(src, "    if o_ext != null && old_sz > 64 { __ficsh_rt_ish_free(o_ext, old_sz) }")
     rt_emit_line(src, "}")
@@ -1322,6 +1392,7 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "@inline(never)")
     rt_emit_line(src, "fn __ficsh_rt_ent_mark_init(r: *__FicshRtEnt, off: i64, n: i64) {")
     rt_emit_line(src, "    if r.init_all != 0 { return }")
+    rt_emit_line(src, "    __ficsh_rt_tok_off(r)")
     rt_emit_line(src, "    r.init_any = 1u8")
     rt_emit_line(src, "    let rsz = r.sz")
     rt_emit_line(src, "    if rsz <= 0 || n < 0 { if rsz > 0 { r.init_pref = rsz } else { r.init_pref = 0 }; r.init_all = 1u8; r.init_bm = ~0u64; __ficsh_rt_ent_drop_init(r); return }")
@@ -1346,15 +1417,32 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "    }")
     rt_emit_line(src, "    let kend = off + cnt")
     rt_emit_line(src, "    var ext = r.init_ext")
+    // No shadow tree: the state is the prefix plus at most one pending run past a hole (see the token notes).
+    // A write that touches the prefix extends it (absorbing the run once they meet), one that touches the run
+    // extends the run, the first write past the prefix starts the run; any other write builds the shadow tree
+    // from the prefix and the run (tree >= prefix holds from then on).
     rt_emit_line(src, "    if ext == null {")
-    rt_emit_line(src, "        if off <= r.init_pref {")
-    rt_emit_line(src, "            if kend > r.init_pref { r.init_pref = kend }")
-    rt_emit_line(src, "            if r.init_pref >= rsz { r.init_all = 1u8 }")
+    rt_emit_line(src, "        let pf = r.init_pref")
+    rt_emit_line(src, "        let rh = r.init_rh")
+    rt_emit_line(src, "        if off <= pf {")
+    rt_emit_line(src, "            var np = pf")
+    rt_emit_line(src, "            if kend > np { np = kend }")
+    rt_emit_line(src, "            if rh > 0 && np >= r.init_rl { if rh > np { np = rh }; r.init_rl = 0; r.init_rh = 0 }")
+    rt_emit_line(src, "            r.init_pref = np")
+    rt_emit_line(src, "            if np >= rsz { r.init_all = 1u8 }")
     rt_emit_line(src, "            return")
     rt_emit_line(src, "        }")
+    rt_emit_line(src, "        if rh == 0 { r.init_rl = off; r.init_rh = kend; return }")
+    rt_emit_line(src, "        if off <= rh && kend >= r.init_rl {")
+    rt_emit_line(src, "            if off < r.init_rl { r.init_rl = off }")
+    rt_emit_line(src, "            if kend > rh { r.init_rh = kend }")
+    rt_emit_line(src, "            return")
+    rt_emit_line(src, "        }")
+    rt_emit_line(src, "        let rl = r.init_rl")
+    rt_emit_line(src, "        r.init_rl = 0; r.init_rh = 0")
     rt_emit_line(src, "        ext = __ficsh_rt_ish_alloc(__ficsh_rt_ish_root_bytes(rsz))")
     rt_emit_line(src, "        if ext == null { r.init_pref = rsz; r.init_all = 1u8; return }")
-    rt_emit_line(src, "        if r.init_pref > 0 && !__ficsh_rt_ish_mark(ext, rsz, 0, r.init_pref) {")
+    rt_emit_line(src, "        if (pf > 0 && !__ficsh_rt_ish_mark(ext, rsz, 0, pf)) || !__ficsh_rt_ish_mark(ext, rsz, rl, rh) {")
     rt_emit_line(src, "            __ficsh_rt_ish_free(ext, rsz)")
     rt_emit_line(src, "            r.init_pref = rsz; r.init_all = 1u8; return")
     rt_emit_line(src, "        }")
@@ -1385,7 +1473,7 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "        return (r.init_bm & wm) == wm")
     rt_emit_line(src, "    }")
     rt_emit_line(src, "    let ext = r.init_ext")
-    rt_emit_line(src, "    if ext == null { return false }")
+    rt_emit_line(src, "    if ext == null { return r.init_rh > 0 && off >= r.init_rl && off + cnt <= r.init_rh }")
     rt_emit_line(src, "    if !__ficsh_rt_ish_check(ext, rsz, off, off + cnt) { return false }")
     if g_single_threaded != 0 {
     rt_emit_line(src, "    if off == 0 && cnt == rsz { r.init_pref = rsz; r.init_all = 1u8; __ficsh_rt_ent_drop_init(r) }")
@@ -1618,6 +1706,7 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "                            if st == 1 || st == 2 {")
     rt_emit_line(src, "                                __ficsh_rt_pf_rec(r, false)")
     rt_emit_line(src, "                                if st == 1 { __ficsh_rt_live_cnt -= 1 }")
+    if want_uninit { rt_emit_line(src, "                                __ficsh_rt_tok_off(r)") }
     rt_emit_line(src, "                                r.st = 3u8")
     rt_emit_line(src, "                                __ficsh_rt_ret_enqueue(ri)")
     rt_emit_line(src, "                            }")
@@ -1643,6 +1732,7 @@ fn mem_rt_emit_strict_tables(src: *Buf, mod_mask: i64) {
     rt_emit_line(src, "                        if st == 1 || st == 2 {")
     rt_emit_line(src, "                            __ficsh_rt_pf_rec(r, false)")
     rt_emit_line(src, "                            if st == 1 { __ficsh_rt_live_cnt -= 1 }")
+    if want_uninit { rt_emit_line(src, "                            __ficsh_rt_tok_off(r)") }
     rt_emit_line(src, "                            r.st = 3u8")
     rt_emit_line(src, "                            __ficsh_rt_ret_enqueue(ri)")
     rt_emit_line(src, "                        }")

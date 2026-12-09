@@ -63,8 +63,16 @@ fn mem_rt_inject_decls() {
         rt_emit_line(&src, "var __ficsh_rt_stk_active: i64 = 0")
         rt_emit_line(&src, "@inline(always)")
         rt_emit_line(&src, "fn __ficsh_rt_mru_slot(p: u64) -> i64 { return (((((p >> 12) * 69905u64) >> 16) as i64) & 255) * 2 }")
-        rt_emit_line(&src, "@inline(always)")
-        rt_emit_line(&src, "fn __ficsh_rt_mru_put(p: u64, base: u64, sz: u64) { let s = __ficsh_rt_mru_slot(p); __ficsh_rt_mru_base[s] = base; __ficsh_rt_mru_base[s + 1] = sz }")
+        if (g_san_flags & SAN_UNINIT) != 0 {
+            // Append tokens of the uninit tracker (see mem_rt_emit_strict_tables): tok[s] (s even, like the MRU
+            // slot index) is the record MRU slot s is bound to, or 0. Every write of an MRU slot unbinds it.
+            rt_emit_line(&src, "var __ficsh_rt_mru_tok: [512]u64")
+            rt_emit_line(&src, "@inline(always)")
+            rt_emit_line(&src, "fn __ficsh_rt_mru_put(p: u64, base: u64, sz: u64) { let s = __ficsh_rt_mru_slot(p); __ficsh_rt_mru_base[s] = base; __ficsh_rt_mru_base[s + 1] = sz; __ficsh_rt_mru_tok[s] = 0u64 }")
+        } else {
+            rt_emit_line(&src, "@inline(always)")
+            rt_emit_line(&src, "fn __ficsh_rt_mru_put(p: u64, base: u64, sz: u64) { let s = __ficsh_rt_mru_slot(p); __ficsh_rt_mru_base[s] = base; __ficsh_rt_mru_base[s + 1] = sz }")
+        }
     }
 
     // Entry-point runtime stubs (replaced in-place by Phase 2.5 demand synthesis if live)
@@ -365,6 +373,15 @@ fn mem_rt_emit_demanded_src(src: *Buf, mod_mask: i64) {
             rt_emit_line(src, "    init_all: u8,")
             rt_emit_line(src, "    init_any: u8,")
             rt_emit_line(src, "    in_lrg: u8,")
+            if (mod_mask & RT_MOD_UNINIT) != 0 {
+                // Uninit tracker of objects over 64 bytes: a pending run [init_rl, init_rh) of initialized bytes
+                // past a hole above init_pref (init_rh == 0: none), and the append limits for a new prefix end
+                // and a new run end (0: no appends without the record paths). See mem_rt_emit_strict_tables.
+                rt_emit_line(src, "    init_rl: i64,")
+                rt_emit_line(src, "    init_rh: i64,")
+                rt_emit_line(src, "    init_lim: i64,")
+                rt_emit_line(src, "    init_rlim: i64,")
+            }
             if (mod_mask & RT_MOD_TSAN) != 0 {
                 rt_emit_line(src, "    tsan_free_clk: u64,")
             }
@@ -383,26 +400,54 @@ fn mem_rt_emit_demanded_src(src: *Buf, mod_mask: i64) {
         } else {
             rt_emit_line(src, "fn __ficsh_rt_bump_free_epoch() { if @atomic_load(&__ficsh_rt_mt_on, relaxed) == 0 { __ficsh_rt_free_epoch += 1 } else { @atomic_fetch_add(&__ficsh_rt_free_epoch, 1u64, acq_rel) } }")
         }
-        rt_emit_line(src, "@inline(never)")
-        rt_emit_line(src, "fn __ficsh_rt_mru_clear_st() { var k: i64 = 0; while k < 512 { __ficsh_rt_mru_base[k + 1] = 0u64; k += 2 } }")
-        rt_emit_line(src, "@inline(never)")
-        rt_emit_line(src, "fn __ficsh_rt_mru_inv_range(base: u64, sz: i64) {")
-        rt_emit_line(src, "    if sz <= 0 { return }")
-        rt_emit_line(src, "    if sz <= 4096 {")
-        rt_emit_line(src, "        let ms0 = __ficsh_rt_mru_slot(base); __ficsh_rt_mru_base[ms0 + 1] = 0u64")
-        rt_emit_line(src, "        let ms1 = __ficsh_rt_mru_slot(base + (sz as u64) - 1u64); __ficsh_rt_mru_base[ms1 + 1] = 0u64")
-        rt_emit_line(src, "        return")
-        rt_emit_line(src, "    }")
-        rt_emit_line(src, "    if sz <= 262144 {")
-        rt_emit_line(src, "        var mp_i = base & (~4095u64)")
-        rt_emit_line(src, "        let mp_e = base + (sz as u64)")
-        rt_emit_line(src, "        while mp_i < mp_e { __ficsh_rt_mru_base[__ficsh_rt_mru_slot(mp_i) + 1] = 0u64; mp_i += 4096u64 }")
-        rt_emit_line(src, "        return")
-        rt_emit_line(src, "    }")
-        rt_emit_line(src, "    __ficsh_rt_mru_clear_st()")
-        rt_emit_line(src, "}")
-        rt_emit_line(src, "@inline(never)")
-        rt_emit_line(src, "fn __ficsh_rt_enable_mt() { var k: i64 = 0; while k < 512 { @atomic_store(&__ficsh_rt_mru_base[k + 1], 0u64, seq_cst); k += 2 }; @atomic_store(&__ficsh_rt_mt_on, 1i32, seq_cst); @atomic_fetch_add(&__ficsh_rt_free_epoch, 1u64, seq_cst) }")
+        if (g_san_flags & SAN_UNINIT) != 0 {
+            // Same as below, but every MRU slot cleared is also unbound from its record (append tokens).
+            rt_emit_line(src, "@inline(always)")
+            rt_emit_line(src, "fn __ficsh_rt_mru_zap(s: i64) { __ficsh_rt_mru_base[s + 1] = 0u64; __ficsh_rt_mru_tok[s] = 0u64 }")
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_mru_clear_st() { var k: i64 = 0; while k < 512 { __ficsh_rt_mru_zap(k); k += 2 } }")
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_mru_inv_range(base: u64, sz: i64) {")
+            rt_emit_line(src, "    if sz <= 0 { return }")
+            rt_emit_line(src, "    if sz <= 4096 {")
+            rt_emit_line(src, "        __ficsh_rt_mru_zap(__ficsh_rt_mru_slot(base))")
+            rt_emit_line(src, "        __ficsh_rt_mru_zap(__ficsh_rt_mru_slot(base + (sz as u64) - 1u64))")
+            rt_emit_line(src, "        return")
+            rt_emit_line(src, "    }")
+            rt_emit_line(src, "    if sz <= 262144 {")
+            rt_emit_line(src, "        var mp_i = base & (~4095u64)")
+            rt_emit_line(src, "        let mp_e = base + (sz as u64)")
+            rt_emit_line(src, "        while mp_i < mp_e { __ficsh_rt_mru_zap(__ficsh_rt_mru_slot(mp_i)); mp_i += 4096u64 }")
+            rt_emit_line(src, "        return")
+            rt_emit_line(src, "    }")
+            rt_emit_line(src, "    __ficsh_rt_mru_clear_st()")
+            rt_emit_line(src, "}")
+            // Append tokens are a single-threaded device: unbind every slot before the first thread can run (and
+            // __ficsh_rt_mru_put_rec binds none once threads run).
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_enable_mt() { var k: i64 = 0; while k < 512 { @atomic_store(&__ficsh_rt_mru_base[k + 1], 0u64, seq_cst); @atomic_store(&__ficsh_rt_mru_tok[k], 0u64, seq_cst); k += 2 }; @atomic_store(&__ficsh_rt_mt_on, 1i32, seq_cst); @atomic_fetch_add(&__ficsh_rt_free_epoch, 1u64, seq_cst) }")
+        } else {
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_mru_clear_st() { var k: i64 = 0; while k < 512 { __ficsh_rt_mru_base[k + 1] = 0u64; k += 2 } }")
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_mru_inv_range(base: u64, sz: i64) {")
+            rt_emit_line(src, "    if sz <= 0 { return }")
+            rt_emit_line(src, "    if sz <= 4096 {")
+            rt_emit_line(src, "        let ms0 = __ficsh_rt_mru_slot(base); __ficsh_rt_mru_base[ms0 + 1] = 0u64")
+            rt_emit_line(src, "        let ms1 = __ficsh_rt_mru_slot(base + (sz as u64) - 1u64); __ficsh_rt_mru_base[ms1 + 1] = 0u64")
+            rt_emit_line(src, "        return")
+            rt_emit_line(src, "    }")
+            rt_emit_line(src, "    if sz <= 262144 {")
+            rt_emit_line(src, "        var mp_i = base & (~4095u64)")
+            rt_emit_line(src, "        let mp_e = base + (sz as u64)")
+            rt_emit_line(src, "        while mp_i < mp_e { __ficsh_rt_mru_base[__ficsh_rt_mru_slot(mp_i) + 1] = 0u64; mp_i += 4096u64 }")
+            rt_emit_line(src, "        return")
+            rt_emit_line(src, "    }")
+            rt_emit_line(src, "    __ficsh_rt_mru_clear_st()")
+            rt_emit_line(src, "}")
+            rt_emit_line(src, "@inline(never)")
+            rt_emit_line(src, "fn __ficsh_rt_enable_mt() { var k: i64 = 0; while k < 512 { @atomic_store(&__ficsh_rt_mru_base[k + 1], 0u64, seq_cst); k += 2 }; @atomic_store(&__ficsh_rt_mt_on, 1i32, seq_cst); @atomic_fetch_add(&__ficsh_rt_free_epoch, 1u64, seq_cst) }")
+        }
     } else {
         rt_emit_line(src, "@inline(never)")
         rt_emit_line(src, "fn __ficsh_rt_enable_mt() { @atomic_store(&__ficsh_rt_mt_on, 1i32, seq_cst) }")
