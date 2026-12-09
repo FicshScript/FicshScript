@@ -298,7 +298,7 @@ mkdir -p "$TMP/many_files"
 python3 - "$TMP/many_files" << 'PY'
 import sys, os
 d = sys.argv[1]
-# 150 CLI files + 150 transitively imported files = 300 total loaded files
+# 150 CLI files + 150 transitively imported files = 300 total loaded files (entry imports four of the CLI files)
 for i in range(150):
     with open(os.path.join(d, f"imp_{i}.fsc"), "w") as f:
         f.write(f"const IMP_C_{i} = {i + 1}\nfn imp_fn_{i}() -> i64 {{ return IMP_C_{i} }}\n")
@@ -306,12 +306,16 @@ for i in range(150):
     with open(os.path.join(d, f"cli_{i}.fsc"), "w") as f:
         f.write(f"import imp_{i}\nfn cli_fn_{i}() -> i64 {{ return imp_fn_{i}() + 1000 }}\n")
 with open(os.path.join(d, "entry.fsc"), "w") as f:
+    for i in (0, 127, 128, 149):
+        f.write(f"import cli_{i}\n")
     f.write("fn main() -> i64 {\n")
     f.write("    let s = cli_fn_0() + cli_fn_127() + cli_fn_128() + cli_fn_149()\n")
     f.write("    if s != (1001 + 1128 + 1129 + 1150) { return 1 }\n")
     f.write("    return 0\n}\n")
 PY
-"$FICSHC" -O2 -I "$TMP/many_files" "$TMP/many_files"/cli_*.fsc "$TMP/many_files/entry.fsc" -o "$TMP/many_files/app"
+# Run from the files' directory: a module is identified by the path it is spelled with, so the names on the command
+# line must match the `import` stems.
+(cd "$TMP/many_files" && "$FICSHC" -O2 -I . cli_*.fsc entry.fsc -o app)
 "$TMP/many_files/app"
 echo "  ok: 300 loaded files (151 CLI args + 150 transitive imports; exceeded old 128 & 256 caps)"
 
