@@ -1,0 +1,387 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Frontend: module-level name resolution.
+//
+// One rule decides every module-level name (function, extern function, generic function and struct, global,
+// const, struct, union, enum, type alias, module alias), in expressions, types and constant expressions:
+//
+//   1. locals (parameters, let/var, loop bindings, generic type parameters) -- the caller's business;
+//   2. the module the use is in (every kind of one namespace together; a module alias is a declaration of
+//      the importing module);
+//   3. the modules it imports directly;
+//   4. every other loaded module (the "third level"; --warn-unimported reports each use that needs it).
+//
+// A name found at a level stops the search there. Two candidates at the same level are an error at the use,
+// naming both declarations. Enum variants resolve only inside the enum the rule picked. A generic body is
+// resolved where its template is written, because the module of a name is the module of its token.
+//
+// The index is prescan.fsc's g_decl_seen (module, name, namespace) table: one probe for the own module, one
+// per direct import, one aggregate probe for the third level. Nothing here iterates a hash table, so the
+// outcome and the diagnostics cannot depend on probe or load order; import order never reaches the output.
+
+const RES_NONE: i64 = 0
+const RES_OWN: i64 = 1
+const RES_IMPORT: i64 = 2
+const RES_OTHER: i64 = 3
+
+const DECL_NS_WARNED: i64 = 32   // or-ed into a namespace: marker entry "this (module, name) was already reported"
+
+// A probe result: the closest level at which a name is declared and the candidates there.
+struct ResName {
+    level: i64,   // RES_NONE / RES_OWN / RES_IMPORT / RES_OTHER
+    mh: u64,      // module of the first candidate (by file name, then line)
+    kind: i64,    // its DECL_KIND_*
+    pos: i64,     // token index of its name
+    cnt: i64,     // number of candidates at this level
+    kind2: i64,   // the second candidate (cnt >= 2)
+    pos2: i64,
+}
+
+var g_warn_unimported: i64 = 0   // --warn-unimported
+
+// --- Diagnostic message builder (one reused arena buffer) ---
+const RM_CAP: i64 = 1024
+var g_rm_buf: *u8
+var g_rm_len: i64 = 0
+
+fn rm_begin() {
+    if g_rm_buf == null { g_rm_buf = arena_alloc(RM_CAP + 1) }
+    g_rm_len = 0
+    g_rm_buf[0] = 0u8
+}
+
+fn rm_put(p: *const u8, n: i64) {
+    var m = n
+    if g_rm_len + m > RM_CAP { m = RM_CAP - g_rm_len }
+    if m > 0 {
+        mem_copy(g_rm_buf + g_rm_len, p, m)
+        g_rm_len += m
+    }
+    g_rm_buf[g_rm_len] = 0u8
+}
+
+fn rm_cstr(s: *const u8) {
+    rm_put(s, cstr_len(s))
+}
+
+fn rm_i64(v: i64) {
+    var tmp: [24]u8
+    if v <= 0 {
+        rm_cstr("0")
+        return
+    }
+    var u: i64 = v
+    var idx: i64 = 23
+    while u > 0 {
+        tmp[idx] = ((u % 10) + 48) as u8
+        u = u / 10
+        idx -= 1
+    }
+    rm_put(&tmp[idx + 1], 23 - idx)
+}
+
+// "file:line" of the token at `pos`.
+fn rm_loc(pos: i64) {
+    let t = &g_toks[pos]
+    if t.file != null { rm_cstr(t.file) } else { rm_cstr("<input>") }
+    rm_cstr(":")
+    rm_i64(t.line)
+}
+
+// "std.mem" for a token of file "std/mem.fsc" (the text to write after `import`).
+fn rm_module_of(pos: i64) {
+    let f = g_toks[pos].file
+    if f == null {
+        rm_cstr("?")
+        return
+    }
+    var n = cstr_len(f)
+    if n >= 4 && f[n - 4] == '.' && f[n - 3] == 'f' && f[n - 2] == 's' && f[n - 1] == 'c' {
+        n -= 4
+    } else if n >= 3 && f[n - 3] == '.' && f[n - 2] == 'f' && f[n - 1] == 's' {
+        n -= 3
+    }
+    let start = g_rm_len
+    rm_put(f, n)
+    var i = start
+    while i < g_rm_len {
+        if g_rm_buf[i] == '/' || g_rm_buf[i] == '\\' { g_rm_buf[i] = '.' as u8 }
+        i += 1
+    }
+}
+
+// --- Direct imports: (importing module, imported module) edges, filled at lex time by mod_alias_add ---
+var g_imp_owner: *u64
+var g_imp_target: *u64
+var g_imp_cnt: i64 = 0
+var g_imp_cap: i64 = 0
+
+fn imp_edge_add(owner: u64, target: u64) {
+    var i: i64 = 0
+    while i < g_imp_cnt {
+        if g_imp_owner[i] == owner && g_imp_target[i] == target { return }
+        i += 1
+    }
+    if g_imp_cnt >= g_imp_cap {
+        let old_cap = g_imp_cap
+        var ncap = old_cap
+        g_imp_owner = mmap_grow_buf(g_imp_owner as *u8, old_cap, sizeof(u64), g_imp_cnt + 1, &ncap) as *u64
+        g_imp_target = mmap_grow_buf(g_imp_target as *u8, old_cap, sizeof(u64), g_imp_cnt + 1, &g_imp_cap) as *u64
+    }
+    g_imp_owner[g_imp_cnt] = owner
+    g_imp_target[g_imp_cnt] = target
+    g_imp_cnt += 1
+}
+
+// The import list of the module being resolved, rebuilt only when the module (or the edge set) changes.
+var g_impc_mh: u64 = 0
+var g_impc_valid: i64 = 0
+var g_impc_edges: i64 = 0
+var g_impc: *u64
+var g_impc_cap: i64 = 0
+var g_impc_cnt: i64 = 0
+
+fn imp_cache_load(cmh: u64) {
+    if g_impc_valid != 0 && g_impc_mh == cmh && g_impc_edges == g_imp_cnt { return }
+    g_impc_cnt = 0
+    var i: i64 = 0
+    while i < g_imp_cnt {
+        if g_imp_owner[i] == cmh {
+            if g_impc_cnt >= g_impc_cap {
+                g_impc = mmap_grow_buf(g_impc as *u8, g_impc_cap, sizeof(u64), g_impc_cnt + 1, &g_impc_cap) as *u64
+            }
+            g_impc[g_impc_cnt] = g_imp_target[i]
+            g_impc_cnt += 1
+        }
+        i += 1
+    }
+    g_impc_mh = cmh
+    g_impc_valid = 1
+    g_impc_edges = g_imp_cnt
+}
+
+// --- Probing the index ---
+fn res_clear(out: *ResName) {
+    out.level = RES_NONE
+    out.mh = 0u64
+    out.kind = 0
+    out.pos = -1
+    out.cnt = 0
+    out.kind2 = 0
+    out.pos2 = -1
+}
+
+// Add a candidate, keeping the two that sort first by (file, line) so the error text is order-independent.
+fn res_add_cand(out: *ResName, mh: u64, kind: i64, pos: i64) {
+    if out.cnt == 0 {
+        out.mh = mh
+        out.kind = kind
+        out.pos = pos
+    } else if decl_tok_less(pos, out.pos) {
+        out.kind2 = out.kind
+        out.pos2 = out.pos
+        out.mh = mh
+        out.kind = kind
+        out.pos = pos
+    } else if out.cnt == 1 || decl_tok_less(pos, out.pos2) {
+        out.kind2 = kind
+        out.pos2 = pos
+    }
+    out.cnt += 1
+}
+
+// Closest level at which `nh` is declared in namespace `ns`, seen from module `cmh`. Returns the level and
+// fills `out`; touches nothing else (no diagnostics), so callers can compare readings of one name.
+fn res_probe(cmh: u64, nh: u64, ns: i64, out: *ResName) -> i64 {
+    res_clear(out)
+    if g_decl_seen == null { return RES_NONE }
+
+    let s0 = decl_seen_slot(cmh, nh, ns)
+    if g_decl_seen[s0].ns != 0 {
+        out.level = RES_OWN
+        out.mh = cmh
+        out.kind = g_decl_seen[s0].kind
+        out.pos = g_decl_seen[s0].tok_pos
+        out.cnt = 1
+        return RES_OWN
+    }
+
+    imp_cache_load(cmh)
+    var i: i64 = 0
+    while i < g_impc_cnt {
+        let m = g_impc[i]
+        let s1 = decl_seen_slot(m, nh, ns)
+        if g_decl_seen[s1].ns != 0 && g_decl_seen[s1].kind != DECL_KIND_MODULE_ALIAS {
+            res_add_cand(out, m, g_decl_seen[s1].kind, g_decl_seen[s1].tok_pos)
+        }
+        i += 1
+    }
+    if out.cnt > 0 {
+        out.level = RES_IMPORT
+        return RES_IMPORT
+    }
+
+    let s2 = decl_seen_slot(0u64, nh, ns | DECL_NS_ANY)
+    if g_decl_seen[s2].ns != 0 {
+        out.level = RES_OTHER
+        out.mh = g_decl_seen[s2].mod1
+        out.kind = g_decl_seen[s2].kind
+        out.pos = g_decl_seen[s2].tok_pos
+        out.cnt = g_decl_seen[s2].count
+        out.kind2 = g_decl_seen[s2].kind2
+        out.pos2 = g_decl_seen[s2].pos2
+        return RES_OTHER
+    }
+    return RES_NONE
+}
+
+// --- Diagnostics ---
+fn res_die_ambiguous(use_pos: i64, r: *ResName) {
+    let ut = &g_toks[use_pos]
+    rm_begin()
+    rm_cstr("ambiguous name '")
+    rm_put(ut.ptr, ut.len)
+    if r.level == RES_IMPORT {
+        rm_cstr("': declared by more than one imported module: ")
+    } else {
+        rm_cstr("': declared by more than one loaded module: ")
+    }
+    rm_cstr(decl_kind_name(r.kind))
+    rm_cstr(" at ")
+    rm_loc(r.pos)
+    rm_cstr(" and ")
+    rm_cstr(decl_kind_name(r.kind2))
+    rm_cstr(" at ")
+    rm_loc(r.pos2)
+    if r.cnt > 2 { rm_cstr(" (and others)") }
+    if r.level == RES_IMPORT {
+        rm_cstr("; qualify the name with a module alias or drop one import")
+    } else {
+        rm_cstr("; import the module you mean, or qualify the name with a module alias")
+    }
+    tok_die_from(use_pos, g_rm_buf)
+}
+
+fn res_die_not_const(use_pos: i64, kind: i64) {
+    let ut = &g_toks[use_pos]
+    rm_begin()
+    rm_cstr("'")
+    rm_put(ut.ptr, ut.len)
+    rm_cstr("' is a ")
+    rm_cstr(decl_kind_name(kind))
+    rm_cstr(", not a compile-time constant")
+    tok_die_from(use_pos, g_rm_buf)
+}
+
+fn res_die_dup_alias(pos: i64, prev_pos: i64) {
+    let t = &g_toks[pos]
+    rm_begin()
+    rm_cstr("duplicate module alias '")
+    rm_put(t.ptr, t.len)
+    rm_cstr("': it already names another module (previous import at ")
+    rm_loc(prev_pos)
+    rm_cstr("); give one of the imports a different name with 'as'")
+    tok_die_at(pos, g_rm_buf)
+}
+
+// --warn-unimported: the use at `use_pos` resolved at the third level, through a module this file does not import.
+// Reported once per (file, name).
+fn res_warn_unimported(cmh: u64, nh: u64, ns: i64, use_pos: i64, r: *ResName) {
+    // Compiler-provided sources (<ficsh_rt>, <ficsh_rt_decls>) are not modules a file can import.
+    let df = g_toks[r.pos].file
+    if df == null || df[0] == '<' { return }
+    if (g_decl_seen_cnt + 2) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
+    let slot = decl_seen_slot(cmh, nh, ns | DECL_NS_WARNED)
+    if g_decl_seen[slot].ns != 0 { return }
+    g_decl_seen[slot].mod_hash = cmh
+    g_decl_seen[slot].name_hash = nh
+    g_decl_seen[slot].ns = ns | DECL_NS_WARNED
+    g_decl_seen[slot].kind = 0
+    g_decl_seen[slot].tok_pos = use_pos
+    g_decl_seen_cnt += 1
+
+    let ut = &g_toks[use_pos]
+    rm_begin()
+    rm_cstr("'")
+    rm_put(ut.ptr, ut.len)
+    rm_cstr("' resolves through module '")
+    rm_module_of(r.pos)
+    rm_cstr("', which this file does not import; add 'import ")
+    rm_module_of(r.pos)
+    rm_cstr("'")
+    if g_diag_json != 0 {
+        diag_json("warning", "unimported", ut.file, ut.line, ut.col, ut.line, ut.col + ut.len, g_rm_buf)
+        print_cstr("}\n")
+        return
+    }
+    eprint_cstr("ficshc warning [")
+    if ut.file != null { eprint_cstr(ut.file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(ut.line)
+    if ut.col > 0 { eprint_cstr(":"); eprint_i64(ut.col) }
+    eprint_cstr("]: ")
+    eprint_cstr(g_rm_buf)
+    eprint_cstr("\n")
+}
+
+// Final step for a chosen reading: reject an ambiguity, report a third-level resolution when asked to.
+fn res_commit(cmh: u64, nh: u64, ns: i64, use_pos: i64, r: *ResName) {
+    if r.cnt >= 2 { res_die_ambiguous(use_pos, r) }
+    if r.level == RES_OTHER && g_warn_unimported != 0 && r.kind != DECL_KIND_MODULE_ALIAS {
+        res_warn_unimported(cmh, nh, ns, use_pos, r)
+    }
+}
+
+// --- Entry points ---
+
+// A name in type position. Returns true and fills `out` if it names a type-namespace declaration.
+fn res_type(cmh: u64, nh: u64, use_pos: i64, out: *ResName) -> bool {
+    if res_probe(cmh, nh, DECL_NS_TYPE, out) == RES_NONE { return false }
+    res_commit(cmh, nh, DECL_NS_TYPE, use_pos, out)
+    return true
+}
+
+// A name in a constant expression or any other value position that has no syntax to tell readings apart.
+fn res_value(cmh: u64, nh: u64, use_pos: i64, out: *ResName) -> bool {
+    if res_probe(cmh, nh, DECL_NS_VALUE, out) == RES_NONE { return false }
+    res_commit(cmh, nh, DECL_NS_VALUE, use_pos, out)
+    return true
+}
+
+// Does a type-namespace declaration of `kind` make sense in front of a token of kind `nk`?
+fn res_type_reading_fits(kind: i64, nk: i64) -> bool {
+    if kind == DECL_KIND_STRUCT || kind == DECL_KIND_UNION || kind == DECL_KIND_FWD_STRUCT { return nk == TokKind.LBrace }
+    if kind == DECL_KIND_GENERIC_STRUCT { return nk == TokKind.LBrack }
+    if kind == DECL_KIND_ENUM { return nk == TokKind.Dot }
+    return false
+}
+
+// A name in expression position, not a local, followed by a token of kind `nk`. The value namespace is always a
+// reading; the type namespace is one when the next token fits it (`S {`, `G[`, `Enum.`). The closer level wins;
+// at the same level the type reading wins, as `S {` and `Enum.V` always have. Returns DECL_NS_VALUE or
+// DECL_NS_TYPE for the chosen reading (committed: ambiguity and third-level warning applied), or 0 if the name is
+// declared nowhere. `rv`/`rt` hold both probes (level 0 = no such reading) so a caller can inspect the other one.
+fn res_ident(cmh: u64, nh: u64, nk: i64, use_pos: i64, rv: *ResName, rt: *ResName) -> i64 {
+    let lv = res_probe(cmh, nh, DECL_NS_VALUE, rv)
+    var lt: i64 = RES_NONE
+    if nk == TokKind.LBrace || nk == TokKind.LBrack || nk == TokKind.Dot {
+        lt = res_probe(cmh, nh, DECL_NS_TYPE, rt)
+        if lt != RES_NONE && !res_type_reading_fits(rt.kind, nk) { lt = RES_NONE }
+    } else {
+        res_clear(rt)
+    }
+    if lt != RES_NONE && (lv == RES_NONE || lt <= lv) {
+        res_commit(cmh, nh, DECL_NS_TYPE, use_pos, rt)
+        return DECL_NS_TYPE
+    }
+    if lv != RES_NONE {
+        res_commit(cmh, nh, DECL_NS_VALUE, use_pos, rv)
+        return DECL_NS_VALUE
+    }
+    return 0
+}

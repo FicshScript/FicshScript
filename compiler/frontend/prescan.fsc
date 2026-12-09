@@ -6,13 +6,18 @@
 // repository.
 
 // --- Top-Level Pre-Scanner (Pass 2a: decl shells & templates, Pass 2b: full resolution) ---
-// --- Duplicate top-level declaration detection ---
+// --- Duplicate top-level declaration detection + the name-resolution index ---
 // Pass 2a records every cfg-enabled top-level declaration by module, namespace and name, and rejects a
 // second one. Without this, a repeated const/enum/type alias sent Pass 2b into an endless loop (it jumps
 // back to the first declaration's end), and a repeated fn/struct/var was accepted with one copy silently
 // shadowing the other.
+// The same table is the resolution index behind frontend/resolve.fsc: one entry per (module, name, namespace)
+// naming the declaration's kind and token, plus one aggregate entry per (name, namespace) -- key module 0,
+// namespace | DECL_NS_ANY -- counting the modules that declare it and remembering the two that sort first by
+// (file, line). A lookup is then a probe for the own module, one per direct import, and one aggregate probe.
 const DECL_NS_TYPE: i64 = 1    // struct, union, enum, type alias, generic struct
 const DECL_NS_VALUE: i64 = 2   // const, global var, fn, extern fn, generic fn
+const DECL_NS_ANY: i64 = 16    // or-ed into the namespace of an aggregate entry
 
 const DECL_KIND_CONST: i64 = 1
 const DECL_KIND_VAR: i64 = 2
@@ -24,13 +29,19 @@ const DECL_KIND_UNION: i64 = 7
 const DECL_KIND_GENERIC_STRUCT: i64 = 8
 const DECL_KIND_ENUM: i64 = 9
 const DECL_KIND_TYPE_ALIAS: i64 = 10
+const DECL_KIND_MODULE_ALIAS: i64 = 11   // `import a.b` / `import a.b as c`: an own-module declaration of `b` / `c`
+const DECL_KIND_FWD_STRUCT: i64 = 12     // bodiless `struct S`: a later body replaces it
 
 struct DeclSeen {
     mod_hash: u64,
     name_hash: u64,
     ns: i64,        // 0 = empty slot
     kind: i64,
-    tok_pos: i64,   // token index of the declared name
+    tok_pos: i64,   // token index of the declared name (aggregate: the first declaration by (file, line))
+    count: i64,     // aggregate: modules declaring this name in this namespace
+    mod1: u64,      // aggregate: module of the first declaration; module alias: the aliased module
+    pos2: i64,      // aggregate: the second declaration by (file, line), -1 if none
+    kind2: i64,
 }
 
 var g_decl_seen: *DeclSeen
@@ -48,6 +59,8 @@ fn decl_kind_name(kind: i64) -> *const u8 {
     if kind == DECL_KIND_GENERIC_STRUCT { return "generic struct" }
     if kind == DECL_KIND_ENUM { return "enum" }
     if kind == DECL_KIND_TYPE_ALIAS { return "type alias" }
+    if kind == DECL_KIND_MODULE_ALIAS { return "module alias" }
+    if kind == DECL_KIND_FWD_STRUCT { return "struct" }
     return "declaration"
 }
 
@@ -75,11 +88,7 @@ fn decl_seen_grow() {
     while i < old_len {
         if old[i].ns != 0 {
             let s = decl_seen_slot(old[i].mod_hash, old[i].name_hash, old[i].ns)
-            g_decl_seen[s].mod_hash = old[i].mod_hash
-            g_decl_seen[s].name_hash = old[i].name_hash
-            g_decl_seen[s].ns = old[i].ns
-            g_decl_seen[s].kind = old[i].kind
-            g_decl_seen[s].tok_pos = old[i].tok_pos
+            g_decl_seen[s] = old[i]
         }
         i += 1
     }
@@ -140,32 +149,119 @@ fn decl_die_duplicate(kind: i64, pos: i64, prev_kind: i64, prev_pos: i64) {
     sys_exit(1)
 }
 
+// File-name order of two source paths (NULL sorts first), for decl_tok_less.
+fn decl_file_cmp(a: *const u8, b: *const u8) -> i64 {
+    if a == b { return 0 }
+    if a == null { return -1 }
+    if b == null { return 1 }
+    var i: i64 = 0
+    loop {
+        let ca = a[i]
+        let cb = b[i]
+        if ca != cb {
+            if ca < cb { return -1 }
+            return 1
+        }
+        if ca == 0 { return 0 }
+        i += 1
+    }
+    return 0
+}
+
+// Source order of two name tokens: file name, then line, then column. It decides which two of several
+// candidates an ambiguity error names, so the message does not depend on load or import order.
+fn decl_tok_less(a: i64, b: i64) -> bool {
+    let ta = &g_toks[a]
+    let tb = &g_toks[b]
+    let fc = decl_file_cmp(ta.file, tb.file)
+    if fc != 0 { return fc < 0 }
+    if ta.line != tb.line { return ta.line < tb.line }
+    return ta.col < tb.col
+}
+
+// Count one more module declaring `nh` in `ns`, keeping the two declarations that sort first.
+fn decl_agg_add(mh: u64, ns: i64, kind: i64, nh: u64, name_pos: i64) {
+    let aslot = decl_seen_slot(0u64, nh, ns | DECL_NS_ANY)
+    let e = &g_decl_seen[aslot]
+    if e.ns == 0 {
+        e.mod_hash = 0u64
+        e.name_hash = nh
+        e.ns = ns | DECL_NS_ANY
+        e.kind = kind
+        e.tok_pos = name_pos
+        e.count = 1
+        e.mod1 = mh
+        e.pos2 = -1
+        e.kind2 = 0
+        g_decl_seen_cnt += 1
+        return
+    }
+    e.count += 1
+    if decl_tok_less(name_pos, e.tok_pos) {
+        e.pos2 = e.tok_pos
+        e.kind2 = e.kind
+        e.tok_pos = name_pos
+        e.kind = kind
+        e.mod1 = mh
+    } else if e.pos2 < 0 || decl_tok_less(name_pos, e.pos2) {
+        e.pos2 = name_pos
+        e.kind2 = kind
+    }
+}
+
 // Record the top-level declaration whose name token is at name_pos; die if its module already declares
-// that name in the same namespace.
-fn decl_note(mh: u64, ns: i64, kind: i64, name_pos: i64) {
+// that name in the same namespace. `target` is the aliased module of a DECL_KIND_MODULE_ALIAS (importing one
+// module twice under one alias is harmless; two modules under one alias is a duplicate declaration).
+fn decl_note_full(mh: u64, ns: i64, kind: i64, name_pos: i64, target: u64) {
     if name_pos < 0 || name_pos >= g_tok_cnt { return }
     let nt = &g_toks[name_pos]
     if nt.kind != TokKind.Ident { return }
     let nh = fnv1a(nt.ptr, nt.len)
-    if g_decl_seen == null || (g_decl_seen_cnt + 1) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
+    if g_decl_seen == null || (g_decl_seen_cnt + 2) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
     let slot = decl_seen_slot(mh, nh, ns)
     if g_decl_seen[slot].ns != 0 {
-        if kind == DECL_KIND_FN && g_decl_seen[slot].kind == DECL_KIND_FN &&
+        let pk = g_decl_seen[slot].kind
+        if kind == DECL_KIND_MODULE_ALIAS && pk == DECL_KIND_MODULE_ALIAS && g_decl_seen[slot].mod1 == target { return }
+        if kind == DECL_KIND_FWD_STRUCT { return }
+        if pk == DECL_KIND_FWD_STRUCT && (kind == DECL_KIND_STRUCT || kind == DECL_KIND_UNION) {
+            g_decl_seen[slot].kind = kind
+            g_decl_seen[slot].tok_pos = name_pos
+            return
+        }
+        if kind == DECL_KIND_FN && pk == DECL_KIND_FN &&
            nt.file != null && cstr_eq(nt.file, "<ficsh_rt>") &&
            g_decl_seen[slot].tok_pos >= 0 && g_decl_seen[slot].tok_pos < g_tok_cnt &&
            g_toks[g_decl_seen[slot].tok_pos].file != null &&
            cstr_eq(g_toks[g_decl_seen[slot].tok_pos].file, "<ficsh_rt_decls>") {
+            let aslot = decl_seen_slot(0u64, nh, ns | DECL_NS_ANY)
+            if g_decl_seen[aslot].ns != 0 && g_decl_seen[aslot].tok_pos == g_decl_seen[slot].tok_pos {
+                g_decl_seen[aslot].tok_pos = name_pos
+            }
             g_decl_seen[slot].tok_pos = name_pos
             return
         }
-        decl_die_duplicate(kind, name_pos, g_decl_seen[slot].kind, g_decl_seen[slot].tok_pos)
+        decl_die_duplicate(kind, name_pos, pk, g_decl_seen[slot].tok_pos)
     }
     g_decl_seen[slot].mod_hash = mh
     g_decl_seen[slot].name_hash = nh
     g_decl_seen[slot].ns = ns
     g_decl_seen[slot].kind = kind
     g_decl_seen[slot].tok_pos = name_pos
+    g_decl_seen[slot].count = 1
+    g_decl_seen[slot].mod1 = 0u64
+    g_decl_seen[slot].pos2 = -1
+    g_decl_seen[slot].kind2 = 0
     g_decl_seen_cnt += 1
+    if kind == DECL_KIND_MODULE_ALIAS {
+        // An alias is visible only inside the importing module: it never joins the cross-module aggregate.
+        g_decl_seen[slot].mod1 = target
+        return
+    }
+    decl_agg_add(mh, ns, kind, nh, name_pos)
+}
+
+fn decl_note(mh: u64, ns: i64, kind: i64, name_pos: i64) {
+    decl_note_full(mh, ns, kind, name_pos, 0u64)
 }
 
 fn prescan_program() {
@@ -196,9 +292,18 @@ fn prescan_from(start_pos: i64) {
 
         if k == TokKind.KwImport {
             tok_adv()
-            if tok_kind() == TokKind.Ident { tok_adv() }
-            while tok_kind() == TokKind.Dot { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
-            if tok_kind() == TokKind.KwAs { tok_adv(); if tok_kind() == TokKind.Ident { tok_adv() } }
+            // The alias (the last path component, or the name after `as`) is a declaration of this module in
+            // both namespaces: it beats every other module's names and clashes with an own top-level name.
+            var alias_pos: i64 = -1
+            if tok_kind() == TokKind.Ident { alias_pos = g_tok_pos; tok_adv() }
+            while tok_kind() == TokKind.Dot { tok_adv(); if tok_kind() == TokKind.Ident { alias_pos = g_tok_pos; tok_adv() } }
+            if tok_kind() == TokKind.KwAs { tok_adv(); if tok_kind() == TokKind.Ident { alias_pos = g_tok_pos; tok_adv() } }
+            if alias_pos >= 0 {
+                let at = &g_toks[alias_pos]
+                let target = mod_alias_target(mh, fnv1a(at.ptr, at.len))
+                decl_note_full(mh, DECL_NS_VALUE, DECL_KIND_MODULE_ALIAS, alias_pos, target)
+                decl_note_full(mh, DECL_NS_TYPE, DECL_KIND_MODULE_ALIAS, alias_pos, target)
+            }
             continue
         }
 
@@ -323,6 +428,8 @@ fn prescan_from(start_pos: i64) {
                 var skind = DECL_KIND_STRUCT
                 if is_u != 0 { skind = DECL_KIND_UNION }
                 decl_note(mh, DECL_NS_TYPE, skind, name_pos)
+            } else {
+                decl_note(mh, DECL_NS_TYPE, DECL_KIND_FWD_STRUCT, name_pos)
             }
             let rsid = struct_register_mod(mh, nt.ptr, nt.len, is_u, g_attr.is_packed, g_attr.align_val)
             g_structs[rsid].body_tok_pos = g_tok_pos

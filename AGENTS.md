@@ -6,7 +6,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (94 `.fsc` files across 13 subsystem directories; 90 active per host build via `when`-selected OS/CPU shims).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (95 `.fsc` files across 13 subsystem directories; 91 active per host build via `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
 - `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
@@ -44,7 +44,7 @@ compiler/core/            # config, mem_io, diag, diag_sink, sha256
 compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cpu_x64, cpu_arm64
 compiler/lex/             # float_parse, lexer
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
-compiler/frontend/        # modules, attrs_types, const_eval, prescan, expr_core, expr_postfix, intrinsics, stmt
+compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt
 compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
 compiler/opt/             # Architecture-independent IR optimizer passes & driver (20 files)
