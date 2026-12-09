@@ -147,6 +147,7 @@ def render_fsc(data):
     lines.append("")
     lines.append("struct AmdOpDesc {")
     lines.append("    fmt: i64,")
+    lines.append("    hw_gfx9: i64,")
     lines.append("    hw_gfx10: i64,")
     lines.append("    hw_gfx11: i64,")
     lines.append("    hw_gfx12: i64,")
@@ -155,10 +156,11 @@ def render_fsc(data):
     lines.append("const AMD_OP_TABLE: [AMD_OP_COUNT]AmdOpDesc = [")
     for op in ops:
         fval = fmts[op["fmt"]]
+        h9 = parse_hex_or_int(op.get("op9", "-1"))
         h10 = parse_hex_or_int(op.get("op10", "-1"))
         h11 = parse_hex_or_int(op["op"])
         h12 = parse_hex_or_int(op.get("op12", "-1"))
-        lines.append(f"    AmdOpDesc {{ fmt: {fval}, hw_gfx10: {h10}, hw_gfx11: {h11}, hw_gfx12: {h12} }}, // {op['name']}")
+        lines.append(f"    AmdOpDesc {{ fmt: {fval}, hw_gfx9: {h9}, hw_gfx10: {h10}, hw_gfx11: {h11}, hw_gfx12: {h12} }}, // {op['name']}")
     lines.extend([
         "]",
         "",
@@ -174,6 +176,7 @@ def render_fsc(data):
         "",
         "@inline(always)",
         "fn amd_op_hw_gen(op: i64, isa_gen: i64) -> i64 {",
+        "    if isa_gen == 9 { return AMD_OP_TABLE[op].hw_gfx9 }",
         "    if isa_gen == 10 { return AMD_OP_TABLE[op].hw_gfx10 }",
         "    if isa_gen == 12 { return AMD_OP_TABLE[op].hw_gfx12 }",
         "    return AMD_OP_TABLE[op].hw_gfx11",
@@ -184,9 +187,12 @@ def render_fsc(data):
 
 
 def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
-    """Exact bit-packer matching amd_enc.fsc across GFX10, GFX11, GFX12."""
+    """Exact bit-packer matching amd_enc.fsc across GFX9 (CDNA), GFX10, GFX11, GFX12."""
     fmt = op["fmt"]
-    if gen == 10:
+    if gen == 9:
+        hw = parse_hex_or_int(op["op9"])
+        asm = op.get("asm9", op["asm"])
+    elif gen == 10:
         hw = parse_hex_or_int(op["op10"])
         asm = op.get("asm10", op["asm"])
     elif gen == 12:
@@ -198,15 +204,15 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
         hw = parse_hex_or_int(op["op"])
         asm = op["asm"]
 
-    null_code = 125 if gen == 10 else 124
+    null_code = 127 if gen == 9 else (125 if gen == 10 else 124)
 
     def reg(tok):
         tok = tok.strip()
-        if tok == "vcc_lo":
+        if tok in ("vcc_lo", "vcc"):
             return 106
         if tok == "null":
             return null_code
-        if tok == "exec_lo":
+        if tok in ("exec_lo", "exec"):
             return 126
         if tok == "-1":
             return 193
@@ -254,7 +260,7 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
             elif a == "depctr_sa_sdst(0)":
                 imm16 = 0xFF1E if (gen == 10 and cpu.startswith("gfx101")) else 0xFF9E
             elif a == "vmcnt(0)":
-                imm16 = 0x3F70 if gen == 10 else 0x03F7
+                imm16 = 0x0F70 if gen == 9 else (0x3F70 if gen == 10 else 0x03F7)
             elif op["name"] == "S_BARRIER_WAIT":
                 imm16 = 0xFFFF
             else:
@@ -262,14 +268,19 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
         w = (0b101111111 << 23) | (hw << 16) | imm16
         return w.to_bytes(4, "little")
     if fmt == "SMEM":
-        if op["name"] == "S_GL1_INV":
+        if op["name"] in ("S_GL1_INV", "S_DCACHE_WB"):
             if gen == 12:
                 return (0xEE0AC07C).to_bytes(4, "little") + (0x00080000).to_bytes(4, "little") + (0).to_bytes(4, "little")
+            if gen == 9:
+                return ((0x30 << 26) | (hw << 18)).to_bytes(4, "little") + (0).to_bytes(4, "little")
             w0 = (0x3D << 26) | (hw << 18)
             w1 = 0
             return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
         sdata, sbase, off = reg(args[0]), reg(args[1]) // 2, int(args[2], 0)
-        if gen == 12:
+        if gen == 9:
+            w0 = (0x30 << 26) | (hw << 18) | (1 << 17) | (sdata << 6) | sbase
+            w1 = off & 0xFFFFF
+        elif gen == 12:
             w0 = (0x3D << 26) | (hw << 13) | (sdata << 6) | sbase
             w1 = (0x7C << 25) | (off & 0xFFFFFF)
         else:
@@ -292,27 +303,42 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
         w = (hw << 25) | (vdst << 17) | (vsrc1 << 9) | src0
         return w.to_bytes(4, "little")
     if fmt in ("VOP3", "VOP3B", "VOP3_CMP"):
+        enc_hi = 0x34 if gen == 9 else 0x35
+        unused_src2 = 0 if gen == 9 else 128
         if fmt == "VOP3_CMP":
             vdst = reg(args[0])
-            src0, src1, src2 = reg(args[1]), reg(args[2]), 128
-            w0 = (0x35 << 26) | (hw << 16) | vdst
+            src0, src1, src2 = reg(args[1]), reg(args[2]), unused_src2
+            w0 = (enc_hi << 26) | (hw << 16) | vdst
         elif fmt == "VOP3B":
             vdst, sdst = reg(args[0]) - 256, reg(args[1])
             src0, src1 = reg(args[2]), reg(args[3])
-            src2 = reg(args[4]) if len(args) > 4 else 128
-            w0 = (0x35 << 26) | (hw << 16) | (sdst << 8) | vdst
+            src2 = reg(args[4]) if len(args) > 4 else unused_src2
+            w0 = (enc_hi << 26) | (hw << 16) | (sdst << 8) | vdst
         else:
             vdst = reg(args[0])
             if vdst >= 256:
                 vdst -= 256
             src0, src1 = reg(args[1]), reg(args[2])
-            src2 = reg(args[3]) if len(args) > 3 else 128
-            w0 = (0x35 << 26) | (hw << 16) | vdst
+            src2 = reg(args[3]) if len(args) > 3 else unused_src2
+            w0 = (enc_hi << 26) | (hw << 16) | vdst
         w1 = (src2 << 18) | (src1 << 9) | src0
+        return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
+    if fmt == "VOP3P":
+        vdst = reg(args[0]) - 256
+        src0, src1, src2 = reg(args[1]), reg(args[2]), reg(args[3])
+        if gen == 9:
+            is_mfma = "MFMA" in op["name"]
+            op_sel_hi2 = 0 if is_mfma else 1
+            op_sel_hi = 0 if is_mfma else 3
+            w0 = (0x34 << 26) | (hw << 16) | (op_sel_hi2 << 14) | vdst
+            w1 = (op_sel_hi << 27) | (src2 << 18) | (src1 << 9) | src0
+        else:
+            w0 = (0x33 << 26) | (hw << 16) | (1 << 14) | vdst
+            w1 = (3 << 27) | (src2 << 18) | (src1 << 9) | src0
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     if fmt in ("GLOBAL", "SCRATCH"):
         seg = 2 if fmt == "GLOBAL" else 1
-        glc = 1 if ("glc" in asm.split() or "TH_ATOMIC_RETURN" in asm) else 0
+        glc = 1 if ("glc" in asm.split() or "sc0" in asm.split() or "TH_ATOMIC_RETURN" in asm) else 0
         is_store = "STORE" in op["name"]
         is_atomic = "ATOMIC" in op["name"]
         if is_atomic:
@@ -324,12 +350,18 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
             vaddr = reg(args[0]) - 256
             vdata = reg(args[1]) - 256
             vdst = 0
-            sve = 0 if gen == 10 else (1 if fmt == "SCRATCH" else 0)
+            sve = 0 if gen in (9, 10) else (1 if fmt == "SCRATCH" else 0)
         else:
             vdst = reg(args[0]) - 256
             vaddr = reg(args[1]) - 256
             vdata = 0
-            sve = 0 if gen == 10 else (1 if fmt == "SCRATCH" else 0)
+            sve = 0 if gen in (9, 10) else (1 if fmt == "SCRATCH" else 0)
+        if gen == 9:
+            saddr = 0x7F
+            sve13 = 1 if (fmt == "SCRATCH" and cpu in ("gfx942", "gfx950")) else 0
+            w0 = (0x37 << 26) | (hw << 18) | (glc << 16) | (seg << 14) | (sve13 << 13)
+            w1 = (vdst << 24) | (saddr << 16) | (vdata << 8) | vaddr
+            return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
         if gen == 10:
             saddr = 0x7D
             w0 = (0x37 << 26) | (hw << 18) | (glc << 16) | (seg << 14)
@@ -359,7 +391,8 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
         else:
             vdst, addr, data0 = reg(args[0]) - 256, reg(args[1]) - 256, reg(args[2]) - 256
             data1 = 0
-        w0 = (0x36 << 26) | (hw << 18)
+        ds_shift = 17 if gen == 9 else 18
+        w0 = (0x36 << 26) | (hw << ds_shift)
         w1 = (vdst << 24) | (data1 << 16) | (data0 << 8) | addr
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     raise ValueError(f"unknown format {fmt}")
@@ -373,10 +406,16 @@ def verify_cpu_gen(data, cpu, gen):
     active_ops = []
     asm_lines = []
     for op in data["ops"]:
-        hw_key = "op10" if gen == 10 else ("op12" if gen == 12 else "op")
+        hw_key = "op9" if gen == 9 else ("op10" if gen == 10 else ("op12" if gen == 12 else "op"))
         if parse_hex_or_int(op.get(hw_key, "-1")) < 0:
             continue
-        if gen == 10:
+        if gen == 9 and cpu == "gfx908" and op["name"] == "V_MFMA_F32_16X16X16F16":
+            continue
+        if gen == 9:
+            asm = op.get("asm9", op["asm"])
+            if cpu in ("gfx942", "gfx950"):
+                asm = asm.replace(" glc", " sc0").replace("16x16x16f16", "16x16x16_f16")
+        elif gen == 10:
             asm = op.get("asm10", op["asm"])
         elif gen == 12:
             asm = op.get("asm12", op["asm"])
@@ -415,11 +454,15 @@ def verify_cpu_gen(data, cpu, gen):
 
 def verify_llvm_mc(data):
     total = 0
-    for cpu, gen in [("gfx1010", 10), ("gfx1030", 10), ("gfx1101", 11), ("gfx1150", 11), ("gfx1200", 12)]:
+    cpus = [
+        ("gfx908", 9), ("gfx90a", 9), ("gfx942", 9), ("gfx950", 9),
+        ("gfx1010", 10), ("gfx1030", 10), ("gfx1101", 11), ("gfx1150", 11), ("gfx1200", 12),
+    ]
+    for cpu, gen in cpus:
         cnt = verify_cpu_gen(data, cpu, gen)
         total += cnt
         print(f"gen_amd_isa OK [{cpu} gen{gen}]: {cnt}/{cnt} opcodes match llvm-mc byte-for-byte")
-    print(f"gen_amd_isa summary OK: {total} checks passed across GFX10.1/10.3/11/11.5/12")
+    print(f"gen_amd_isa summary OK: {total} checks passed across CDNA (GFX9) + RDNA (GFX10.1/10.3/11/11.5/12)")
 
 
 def main():

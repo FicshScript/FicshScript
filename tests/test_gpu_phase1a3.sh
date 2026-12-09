@@ -274,10 +274,10 @@ if command -v spirv-val >/dev/null 2>&1; then
     spirv-val --target-env vulkan1.4 "$TMP/c8a/vec_add.spv"
 fi
 
-if "$FICSHC" --gpu=amd:gfx908 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_908.err"; then
-    echo "FAIL: amd:gfx908 succeeded unexpectedly before Phase 4"; exit 1
+if "$FICSHC" --gpu=amd:gfx900 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_900.err"; then
+    echo "FAIL: unsupported legacy GCN amd:gfx900 succeeded unexpectedly"; exit 1
 fi
-grep -q "Phase 4" "$TMP/neg_908.err"
-echo "  ok: Cat 8 dual-target (.hsaco + .spv), SHA-256 determinism ($h1), & gfx908 gating"
+grep -qi "invalid\|unsupported" "$TMP/neg_900.err"
+echo "  ok: Cat 8 dual-target (.hsaco + .spv), SHA-256 determinism ($h1), & legacy GCN rejection"
 
 echo "PASS: GPU Phase 1A.3 Native AMD gfx1101 COv5 suite passed"

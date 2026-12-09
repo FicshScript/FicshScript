@@ -106,7 +106,7 @@ fn mp_kv_uint(b: *Buf, k: *const u8, v: i64) {
     mp_cstr(b, k); mp_uint(b, v)
 }
 
-fn amd_build_metadata_msgpack(kerns: *AmdElfKernelDesc, k_cnt: i64, isa_target: *const u8, out_mp: *Buf) {
+fn amd_build_metadata_msgpack(kerns: *AmdElfKernelDesc, k_cnt: i64, arch_idx: i64, isa_target: *const u8, out_mp: *Buf) {
     buf_init(out_mp, 1024 + k_cnt * 512)
     mp_map(out_mp, 3)
 
@@ -158,7 +158,7 @@ fn amd_build_metadata_msgpack(kerns: *AmdElfKernelDesc, k_cnt: i64, isa_target: 
         mp_kv_uint(out_mp, ".sgpr_count", kd.sgpr_cnt)
         mp_cstr(out_mp, ".symbol"); mp_str_len(out_mp, &kd_sym[0], kd.name_len + 3)
         mp_kv_uint(out_mp, ".vgpr_count", kd.vgpr_cnt)
-        mp_kv_uint(out_mp, ".wavefront_size", 32)
+        mp_kv_uint(out_mp, ".wavefront_size", AMD_ARCH_TABLE[arch_idx].wave_size)
         ki += 1
     }
 
@@ -184,12 +184,14 @@ fn amd_emit_dynsym_entry(b: *Buf, name_off: i64, info: i64, other: i64, shndx: i
 fn amd_emit_cov5_elf(kerns: *AmdElfKernelDesc, k_cnt: i64, arch_idx: i64, out: *Buf) {
     let mach_id    = AMD_ARCH_TABLE[arch_idx].mach_id
     let isa_gen    = AMD_ARCH_TABLE[arch_idx].isa_gen
+    let arch_num   = AMD_ARCH_TABLE[arch_idx].arch_num
+    let vgpr_gran  = AMD_ARCH_TABLE[arch_idx].vgpr_granule
     let isa_target = amd_arch_isa_str(arch_idx)
     let xnack_supp = AMD_ARCH_TABLE[arch_idx].supports_xnack
     let co_ver     = AMD_ARCH_TABLE[arch_idx].co_version
 
     var mp_buf: Buf
-    amd_build_metadata_msgpack(kerns, k_cnt, isa_target, &mp_buf)
+    amd_build_metadata_msgpack(kerns, k_cnt, arch_idx, isa_target, &mp_buf)
 
     // .note header: n_namesz=7 ("AMDGPU\0"), n_descsz=mp_buf.len, n_type=32
     var note_buf: Buf
@@ -355,18 +357,34 @@ fn amd_emit_cov5_elf(kerns: *AmdElfKernelDesc, k_cnt: i64, arch_idx: i64, out: *
         buf_u32(out, 0)                  // +12 reserved0
         buf_u64(out, entry_off)          // +16 kernel_code_entry_byte_offset
         buf_zeros(out, 20)               // +24 reserved1
-        buf_u32(out, 0)                  // +44 compute_pgm_rsrc3
+        var rsrc3: i64 = 0
+        if isa_gen == 9 && arch_num != 908 {
+            var acc_off = (kd.vgpr_cnt + 3) / 4 - 1
+            if acc_off < 0 { acc_off = 0 }
+            if acc_off > 63 { acc_off = 63 }
+            rsrc3 = acc_off
+        }
+        buf_u32(out, rsrc3)              // +44 compute_pgm_rsrc3
 
-        var gran_v = (kd.vgpr_cnt + 7) / 8 - 1
+        var g_step = vgpr_gran
+        if g_step <= 0 { g_step = 8 }
+        var gran_v = (kd.vgpr_cnt + g_step - 1) / g_step - 1
         if gran_v < 0 { gran_v = 0 }
         var rsrc1_base: i64 = 0xE0A00000
         var denorm: i64 = 0x000F0000
-        if isa_gen == 12 {
+        var gran_s: i64 = 0
+        if isa_gen == 9 {
+            rsrc1_base = 0x00A00000
+            denorm = 0x000C0000
+            var sg = (kd.sgpr_cnt + 7) / 8
+            if sg < 1 { sg = 1 }
+            gran_s = (sg & 15) << 6
+        } else if isa_gen == 12 {
             rsrc1_base = 0xE0000000
             denorm = 0x000C0000
         }
         if g_fast_math != 0 { denorm = 0x00000000 }
-        let rsrc1 = rsrc1_base | denorm | (gran_v & 63)
+        let rsrc1 = rsrc1_base | denorm | gran_s | (gran_v & 63)
         buf_u32(out, rsrc1)              // +48 compute_pgm_rsrc1
 
         var priv_en: i64 = 0
@@ -374,18 +392,22 @@ fn amd_emit_cov5_elf(kerns: *AmdElfKernelDesc, k_cnt: i64, arch_idx: i64, out: *
         let rsrc2 = priv_en | (2 << 1) | ((kd.need_wg_x & 1) << 7) | ((kd.need_wg_y & 1) << 8) |
                     ((kd.need_wg_z & 1) << 9) | ((kd.need_tid_dim & 3) << 11)
         buf_u32(out, rsrc2)              // +52 compute_pgm_rsrc2
-        buf_u16(out, 0x0408)             // +56 kernel_code_properties (KERNARG_PTR + WAVE32)
+        var kprops: i64 = 0x0408         // KERNARG_PTR + WAVE32
+        if isa_gen == 9 { kprops = 0x0008 }
+        buf_u16(out, kprops)             // +56 kernel_code_properties
         buf_zeros(out, 6)                // +58 kernarg_preload + reserved3
         ki += 1
     }
 
     // .text
+    var pad_insn = 0xBF9F0000 // s_code_end (GFX10+)
+    if isa_gen == 9 { pad_insn = 0xBF800000 } // s_nop 0 (GFX9)
     buf_zeros(out, text_off - out.len)
     ki = 0
     while ki < k_cnt {
         let abs_koff = text_off + k_text_off[ki]
         while out.len + 4 <= abs_koff {
-            buf_u32(out, 0xBF9F0000) // s_code_end inter-kernel alignment pad
+            buf_u32(out, pad_insn)
         }
         if out.len < abs_koff {
             buf_zeros(out, abs_koff - out.len)
@@ -395,7 +417,7 @@ fn amd_emit_cov5_elf(kerns: *AmdElfKernelDesc, k_cnt: i64, arch_idx: i64, out: *
     }
     var pi2: i64 = 0
     while pi2 < 64 {
-        buf_u32(out, 0xBF9F0000) // s_code_end (256B icache prefetch guard)
+        buf_u32(out, pad_insn) // 256B icache prefetch guard
         pi2 += 1
     }
 

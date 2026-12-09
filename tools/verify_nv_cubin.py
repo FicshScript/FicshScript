@@ -114,6 +114,7 @@ SM70_FULL_OPS = {
     0xB1D: "BAR.SYNC", 0x992: "MEMBAR", 0x806: "VOTE",
     0x389: "SHFL", 0x589: "SHFL", 0x989: "SHFL", 0xF89: "SHFL",
     0x945: "BSSY", 0x941: "BSYNC", 0x947: "BRA", 0x94D: "EXIT",
+    0x23C: "HMMA.1688.F32", 0x73C: "HMMA.16816.F32",
 }
 
 
@@ -316,7 +317,7 @@ def check_level_2d(kname: str, insts: list[dict], sm: int, require_serial: bool,
 
 
 def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
-                 require_serial: bool, require_watchdog: bool) -> list[str]:
+                 require_serial: bool, require_watchdog: bool, require_hmma: bool = False) -> list[str]:
     errors: list[str] = []
     data = open(path, "rb").read()
     if len(data) < 64 or data[:4] != b"\x7fELF":
@@ -479,6 +480,15 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
 
         check_level_2d(kname, insts, sm, require_serial, require_watchdog, errors)
 
+    if require_hmma:
+        all_mnems = []
+        for tsec in text_secs:
+            code = data[tsec["sh_offset"]:tsec["sh_offset"] + tsec["sh_size"]]
+            insts = decode_sm6x_text(code, sm, []) if sm < 70 else decode_sm70_text(code, sm, [])
+            all_mnems.extend(i["mnem"] for i in insts)
+        if not any(m.startswith("HMMA.") for m in all_mnems):
+            errors.append(f"sm_{sm}: --require-hmma specified but no HMMA tensor-core instruction found")
+
     # Optional external SDK oracle cross-check if nvdisasm is installed
     nvdisasm = shutil.which("nvdisasm")
     if nvdisasm:
@@ -523,7 +533,15 @@ def self_test() -> int:
     ins61 = decode_sm6x_text(buf61, 61, errs)
     assert len(ins61) == 3 and ins61[0]["mnem"] == "S2R" and ins61[1]["mnem"] == "EXIT" and ins61[2]["mnem"] == "NOP", errs
     assert not errs, f"self_test errors: {errs}"
-    # 5. PTX validator self-test
+    # 5. HMMA Tensor Core encoding self-test (SM75 HMMA.1688.F32 & SM80 HMMA.16816.F32)
+    h80 = 0x73C | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
+    h75 = 0x23C | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
+    insh = decode_sm70_text(struct.pack("<QQ", h80 & ((1 << 64) - 1), h80 >> 64), 80, errs)
+    assert len(insh) == 1 and insh[0]["mnem"] == "HMMA.16816.F32", insh
+    insh75 = decode_sm70_text(struct.pack("<QQ", h75 & ((1 << 64) - 1), h75 >> 64), 75, errs)
+    assert len(insh75) == 1 and insh75[0]["mnem"] == "HMMA.1688.F32", insh75
+
+    # 6. PTX validator self-test
     sample_ptx = """.version 7.8
 .target sm_89
 .address_size 64
@@ -554,7 +572,8 @@ L_AU_0:
     return 0
 
 
-def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False):
+def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False,
+                    require_hmma: bool = False):
     errs = []
     m_ver = re.search(r"^\s*\.version\s+(\d+\.\d+)", txt, re.M)
     m_tgt = re.search(r"^\s*\.target\s+(sm_\d+[af]?)", txt, re.M)
@@ -594,13 +613,16 @@ def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog
 
     if require_watchdog and ("%r_wd" not in txt or "__ficsh_trap" not in txt):
         errs.append("PTX --require-watchdog failed: missing %r_wd loop guard or __ficsh_trap store")
+    if require_hmma and "mma.sync.aligned.m16n8k" not in txt:
+        errs.append("PTX --require-hmma failed: missing mma.sync.aligned.m16n8k instruction")
     return errs
 
 
-def verify_ptx_file(path: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False):
+def verify_ptx_file(path: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False,
+                    require_hmma: bool = False):
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         txt = f.read()
-    errs = verify_ptx_text(txt, expect_sm, expect_qual, require_watchdog)
+    errs = verify_ptx_text(txt, expect_sm, expect_qual, require_watchdog, require_hmma)
     if not errs:
         ptxas = shutil.which("ptxas")
         if ptxas and expect_sm is not None:
@@ -621,6 +643,7 @@ def main() -> int:
     ap.add_argument("--expect-qual", choices=["base", "a", "f"], default=None)
     ap.add_argument("--require-serial", action="store_true")
     ap.add_argument("--require-watchdog", action="store_true")
+    ap.add_argument("--require-hmma", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -630,10 +653,10 @@ def main() -> int:
         ap.error("input path required unless --self-test")
 
     if args.ptx:
-        errs = verify_ptx_file(args.cubin, args.expect_sm, args.expect_qual, args.require_watchdog)
+        errs = verify_ptx_file(args.cubin, args.expect_sm, args.expect_qual, args.require_watchdog, args.require_hmma)
         label = "PTX_VERIFY"
     else:
-        errs = verify_cubin(args.cubin, args.expect_sm, args.expect_qual, args.require_serial, args.require_watchdog)
+        errs = verify_cubin(args.cubin, args.expect_sm, args.expect_qual, args.require_serial, args.require_watchdog, args.require_hmma)
         label = "CUBIN_VERIFY"
     if errs:
         for e in errs:

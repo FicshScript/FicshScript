@@ -59,11 +59,13 @@ ZERO_DST_MNEMONICS = {
     "s_code_end",
     "s_gl1_inv",
     "s_dcache_inv",
+    "s_dcache_wb",
     "global_inv",
     "s_clause",
 }
 
 MACH_TO_CPU = {
+    0x30: "gfx908", 0x3F: "gfx90a", 0x4C: "gfx942", 0x4F: "gfx950",
     0x33: "gfx1010", 0x34: "gfx1011", 0x35: "gfx1012", 0x42: "gfx1013",
     0x36: "gfx1030", 0x37: "gfx1031", 0x38: "gfx1032", 0x39: "gfx1033",
     0x3A: "gfx1034", 0x3B: "gfx1035", 0x3C: "gfx1036",
@@ -381,6 +383,11 @@ def build_cfg(insts):
         mn = last["mnem"]
         if mn in ("s_endpgm", "s_code_end"):
             pass
+        elif (bi > 0 and bi + 1 == len(bbs) and
+              all(ins["mnem"] == "s_nop" for ins in bb["insts"]) and
+              bbs[bi - 1]["insts"][-1]["mnem"] in (("s_endpgm", "s_code_end") + tuple(UNCOND_BRANCH_MNEMONICS))):
+            # Inter-kernel / tail GFX9 s_nop 0 alignment padding after s_endpgm or unconditional branch.
+            pass
         elif mn in UNCOND_BRANCH_MNEMONICS:
             bb["succs"].append(idx_to_bb[addr_to_idx[last["target"]]])
         elif mn in BRANCH_MNEMONICS:
@@ -440,7 +447,7 @@ def tarjan_sccs(bbs, reachable):
     return nontrivial
 
 
-def verify_kernel(fn_name: str, insts, abi_info, is_gfx10: bool, require_watchdog: bool, verbose: bool):
+def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool):
     if not insts:
         raise ValueError(f"{fn_name}: empty instruction stream")
     if abi_info and insts[0]["addr"] != abi_info["entry_vaddr"]:
@@ -466,7 +473,7 @@ def verify_kernel(fn_name: str, insts, abi_info, is_gfx10: bool, require_watchdo
             raise ValueError(f"{fn_name}: reachable block {b} ending at 0x{last['addr']:x} ('{last['mnem']}') terminates without s_endpgm")
 
     abi_s = abi_info["abi_sgprs"] if abi_info else 8
-    abi_v = min(3, abi_info["tid_dim"] + 1) if (abi_info and is_gfx10) else 1
+    abi_v = min(3, abi_info["tid_dim"] + 1) if (abi_info and unpacked_tid) else 1
     seed_regs = {("s", r) for r in range(abi_s)} | {("v", r) for r in range(abi_v)}
 
     # Greatest-fixpoint must-defined physical registers across reachable CFG
@@ -544,6 +551,8 @@ def main():
     ap.add_argument("hsaco", help="Path to .hsaco ELF code object")
     ap.add_argument("--mcpu", default=None, help="Override AMDGPU mcpu for llvm-objdump (auto-detected from ELF e_flags by default)")
     ap.add_argument("--require-watchdog", action="store_true", help="Require every loop SCC to have a watchdog guard")
+    ap.add_argument("--require-wmma", action="store_true", help="Require hardware v_wmma_f32_16x16x16_f16 instruction")
+    ap.add_argument("--require-mfma", action="store_true", help="Require hardware v_mfma_f32_16x16x16*f16 instruction")
     ap.add_argument("--verbose", action="store_true", help="Print per-kernel verification summary")
     args = ap.parse_args()
 
@@ -559,12 +568,26 @@ def main():
     if not funcs:
         raise SystemExit(f"verify_amd_hsaco ERROR: no text kernels disassembled in {args.hsaco}")
 
-    is_gfx10 = mcpu.startswith("gfx10")
+    unpacked_tid = mcpu.startswith("gfx10") or mcpu.startswith("gfx9")
+    seen_wmma = False
+    seen_mfma = False
     for fn_name, insts in funcs.items():
-        verify_kernel(fn_name, insts, abis.get(fn_name), is_gfx10, args.require_watchdog, args.verbose)
+        verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose)
+        for ins in insts:
+            if ins["mnem"].startswith("v_wmma_f32_16x16x16_f16"):
+                seen_wmma = True
+            if ins["mnem"].startswith("v_mfma_f32_16x16x16"):
+                seen_mfma = True
+
+    if args.require_wmma and not seen_wmma:
+        raise SystemExit(f"verify_amd_hsaco FAIL: --require-wmma set, but no v_wmma_f32_16x16x16_f16 found in {args.hsaco}")
+    if args.require_mfma and not seen_mfma:
+        raise SystemExit(f"verify_amd_hsaco FAIL: --require-mfma set, but no v_mfma_f32_16x16x16*f16 found in {args.hsaco}")
 
     print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{e_flags & 0xFF:x}"
-          + (", watchdog=verified" if args.require_watchdog else "") + ")")
+          + (", watchdog=verified" if args.require_watchdog else "")
+          + (", wmma=verified" if args.require_wmma else "")
+          + (", mfma=verified" if args.require_mfma else "") + ")")
 
 
 if __name__ == "__main__":
