@@ -39,6 +39,96 @@ fn lower_when_stmt() {
     }
 }
 
+// U6: ops that write no memory and have no effect beyond their result (a trap op only stops the program).
+fn defer_op_is_write_free(op: i64) -> bool {
+    if op == IROp.Nop || op == IROp.Label || op == IROp.SlotLoad || op == IROp.Load || op == IROp.LoadIdx { return true }
+    if op >= IROp.ConstI && op <= IROp.Mov { return true }
+    if op >= IROp.LeaLocal && op <= IROp.LeaFn { return true }
+    if op >= IROp.Add && op <= IROp.FMax { return true }
+    if op >= IROp.VSplat && op <= IROp.VEqMask { return true }
+    if op == IROp.Cast || op == IROp.Select { return true }
+    if op >= IROp.Jmp && op <= IROp.Switch { return true }
+    if op == IROp.BoundsTrap || op == IROp.NullTrap { return true }
+    if op >= IROp.AddOvfTrap && op <= IROp.ShlOvfTrap { return true }
+    return false
+}
+
+// U6: true when vreg `a`, used as the address of the write at IR index `at`, is the address of a global or of a local
+// slot other than `slot` (plus a constant field offset), defined exactly once inside [lo, hi) and before `at`.
+// Anything else (a pointer loaded from memory, a variable's home vreg, an address computed from an index) may reach
+// the returned value.
+fn defer_write_is_disjoint(a: i64, lo: i64, hi: i64, at: i64, slot: i64) -> bool {
+    if a < 0 { return false }
+    var def_idx: i64 = -1
+    var j = lo
+    while j < hi {
+        if g_ir[j].dst == a {
+            if def_idx >= 0 { return false }
+            def_idx = j
+        }
+        j += 1
+    }
+    if def_idx < 0 || def_idx >= at { return false }
+    var si: i64 = 0
+    while si < g_cur_slot_cnt {
+        if g_all_slots[g_cur_slot_base + si].home_vreg == a { return false }
+        si += 1
+    }
+    let dop = g_ir[def_idx].op
+    if dop == IROp.LeaGlobal { return true }
+    if dop == IROp.LeaLocal && g_ir[def_idx].imm != slot { return true }
+    if dop == IROp.Add {
+        // base + constant field offset
+        let ov = g_ir[def_idx].b
+        var oc: i64 = 0
+        var oi: i64 = -1
+        var k = lo
+        while k < hi {
+            if g_ir[k].dst == ov { oc += 1; oi = k }
+            k += 1
+        }
+        if oc != 1 || oi >= def_idx || g_ir[oi].op != IROp.ConstI { return false }
+        return defer_write_is_disjoint(g_ir[def_idx].a, lo, hi, def_idx, slot)
+    }
+    return false
+}
+
+// U6: true when no deferred statement lowered into IR [lo, hi) can write local slot `slot`. Every write in the range
+// must go to a global or to another local slot named directly in the range. A call, an atomic, inline asm or a write
+// through any other pointer keeps the capture copy. The scan is bounded: a longer range keeps the copy.
+fn defer_ir_cannot_write_slot(lo: i64, hi: i64, slot: i64) -> bool {
+    if hi - lo > 256 { return false }
+    var i = lo
+    while i < hi {
+        let op = g_ir[i].op
+        if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero {
+            if !defer_write_is_disjoint(g_ir[i].a, lo, hi, i, slot) { return false }
+        } else if op == IROp.SlotStore {
+            if g_ir[i].imm == slot { return false }
+        } else if !defer_op_is_write_free(op) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// U6: the local slot whose address vreg `v` is, when `v` was defined by a LeaLocal among the last instructions before
+// IR index `before`; -1 otherwise.
+fn ir_recent_local_slot(v: i64, before: i64) -> i64 {
+    var j = before - 1
+    var n: i64 = 0
+    while j >= 0 && n < 32 {
+        if g_ir[j].dst == v {
+            if g_ir[j].op == IROp.LeaLocal { return g_ir[j].imm }
+            return -1
+        }
+        j -= 1
+        n += 1
+    }
+    return -1
+}
+
 fn lower_stmt() {
     skip_semis()
     let k = tok_kind()
@@ -739,15 +829,40 @@ fn lower_stmt() {
             }
             // U6: the return value is captured before any defer runs. A scalar is already in a vreg. An
             // aggregate value is the address of whatever holds it (a local a defer may reassign, memory a defer
-            // frees), so copy it into a hidden slot first. A fresh rvalue temporary is invisible to the defers.
+            // frees), so it is copied into a hidden slot first. A fresh rvalue temporary is invisible to the defers.
+            // The copy is reserved as two placeholders ahead of the deferred code and kept only if a deferred
+            // statement could write the value: when `v` is a local no deferred write can reach, they are dropped.
+            var cap_lo: i64 = -1
             if g_defer_cnt > 0 && type_is_aggregate(ret_tid) && rv.tmp_slot_p1 == 0 {
-                let cap_slot = fn_add_slot(0u64, ret_tid, 0, -1)
-                let cap_addr = ir_new_vreg(type_make_ptr(ret_tid, 0))
-                ir_emit(IROp.LeaLocal, cap_addr, -1, -1, cap_slot, type_make_ptr(ret_tid, 0))
-                ir_emit(IROp.Memcpy, -1, cap_addr, v, type_sizeof(ret_tid), TID_VOID)
-                v = cap_addr
+                cap_lo = ir_emit(IROp.Nop, -1, -1, -1, 0, TID_VOID)
+                ir_emit(IROp.Nop, -1, -1, -1, 0, TID_VOID)
             }
+            let defer_lo = g_ir_cnt
             run_defers_down_to(0)
+            if cap_lo >= 0 && g_fe_poison == 0 {
+                let src_slot = ir_recent_local_slot(v, cap_lo)
+                if src_slot >= 0 && defer_ir_cannot_write_slot(defer_lo, g_ir_cnt, src_slot) {
+                    let nmove = g_ir_cnt - defer_lo
+                    var mk: i64 = 0
+                    while mk < nmove {
+                        g_ir[cap_lo + mk] = g_ir[defer_lo + mk]
+                        mk += 1
+                    }
+                    g_ir_cnt -= 2
+                } else {
+                    let cap_slot = fn_add_slot(0u64, ret_tid, 0, -1)
+                    let cap_addr = ir_new_vreg(type_make_ptr(ret_tid, 0))
+                    g_ir[cap_lo].op = IROp.LeaLocal
+                    g_ir[cap_lo].dst = cap_addr
+                    g_ir[cap_lo].imm = cap_slot
+                    g_ir[cap_lo].tid = type_make_ptr(ret_tid, 0)
+                    g_ir[cap_lo + 1].op = IROp.Memcpy
+                    g_ir[cap_lo + 1].a = cap_addr
+                    g_ir[cap_lo + 1].b = v
+                    g_ir[cap_lo + 1].imm = type_sizeof(ret_tid)
+                    v = cap_addr
+                }
+            }
             ir_emit(IROp.Ret, -1, v, -1, 0, ret_tid)
         }
         return
