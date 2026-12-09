@@ -1,0 +1,1800 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU IR -> Vulkan SPIR-V 1.5/1.6 Lowering
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import spirv.spv_defs
+import spirv.spv_buf
+import spirv.spv_types
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct SpvEmitCtx {
+    fi: i64,
+    m: *SpvMod,
+    tc: *SpvTypes,
+    abi: *SpvPushAbi,
+
+    vc: i64,
+    scnt: i64,
+    sstart: i64,
+    vtid_start: i64,
+    vtid_cnt: i64,
+
+    // Per-slot Function variables
+    slot_vars: *i64,
+
+    // Per-vreg lowered SPIR-V ID and local-slot provenance
+    vreg_spv: *i64,
+    vreg_tid: *i64,
+    vloc_is_local: *u8,
+    vloc_slot: *i64,
+    vloc_off: *i64,
+    vloc_dyn_idx: *i64,
+    vloc_dyn_stride: *i64,
+
+    // Scaled-index tracking for Add(local_ptr, Mul/Shl(idx, stride))
+    vscale_src: *i64,
+    vscale_stride: *i64,
+
+    // Per-BB entry/exit SPIR-V label IDs + trap split continuation labels
+    bb_entry_lbl: *i64,
+    bb_exit_lbl: *i64,
+    bb_body_lbl: *i64,
+    bb_trap_off: *i64,
+    bb_trap_cnt: *i64,
+    trap_ok_lbls: *i64,
+    trap_ok_total: i64,
+
+    has_traps: i64,
+    args_base_u64: i64,
+    trap_buf_u64: i64,
+}
+
+fn spv_vreg_tid_of(ctx: *SpvEmitCtx, v: i64) -> i64 {
+    if v < 0 || v >= ctx.vc { return TID_I64 }
+    return ctx.vreg_tid[v]
+}
+
+fn spv_u64_const_val(ctx: *SpvEmitCtx, v: i64, out_val: *i64) -> bool {
+    let start = g_funcs[ctx.fi].ir_start
+    let cnt   = g_funcs[ctx.fi].ir_count
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.ConstI && inst.dst == v {
+            out_val[0] = inst.imm
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+fn spv_load_explicit_u64_offset(ctx: *SpvEmitCtx, base_u64: i64, byte_off: i64, tid: i64) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    var addr_id = base_u64
+    if byte_off != 0 {
+        addr_id = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, addr_id, base_u64, spv_const_u64(tc, byte_off))
+    }
+    let mem_ty = spv_ty(tc, tid, 2)
+    let ptr_ty = spv_ptr_ty(tc, SPV_SC_PSB, mem_ty)
+    let p_id = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, ptr_ty, p_id, addr_id)
+    var aln = type_alignof(tid)
+    if aln < 1 { aln = 1 }
+    let l_id = spv_alloc_id(m)
+    spv_emit_op5(&m.sec_fndef, SPV_OP_LOAD, mem_ty, l_id, p_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, aln)
+    return l_id
+}
+
+fn spv_load_pc_member(ctx: *SpvEmitCtx, field_idx: i64, tid: i64) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let mem_ty = spv_ty(tc, tid, 2)
+    let p_mem_ty = spv_ptr_ty(tc, SPV_SC_PUSH_CONSTANT, mem_ty)
+    let p_id = spv_alloc_id(m)
+    spv_emit_op4(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, p_mem_ty, p_id, ctx.abi.pc_var, spv_const_u32(tc, field_idx))
+    let l_id = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, mem_ty, l_id, p_id)
+    return l_id
+}
+
+fn spv_copy_param_agg_recursive(
+    ctx: *SpvEmitCtx,
+    tid: i64,
+    src_spilled_off: i64,
+    dst_var: i64,
+    idx_chain: *i64,
+    idx_depth: i64
+) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let k = g_types[tid].kind
+
+    if k == TypeKind.Slice {
+        let u64_t = spv_ty_u64(tc)
+        var s_i: i64 = 0
+        while s_i < 2 {
+            idx_chain[idx_depth] = spv_const_u32(tc, s_i)
+            var val_id: i64 = 0
+            if ctx.abi.pc_spilled != 0 {
+                val_id = spv_load_explicit_u64_offset(ctx, ctx.args_base_u64, src_spilled_off + s_i * 8, TID_U64)
+            } else {
+                let p_pc = spv_ptr_ty(tc, SPV_SC_PUSH_CONSTANT, u64_t)
+                let src_p = spv_alloc_id(m)
+                spv_op(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, 4 + idx_depth + 1)
+                spv_u32(&m.sec_fndef, p_pc)
+                spv_u32(&m.sec_fndef, src_p)
+                spv_u32(&m.sec_fndef, ctx.abi.pc_var)
+                var d: i64 = 0
+                while d <= idx_depth { spv_u32(&m.sec_fndef, idx_chain[d]); d += 1 }
+                val_id = spv_alloc_id(m)
+                spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u64_t, val_id, src_p)
+            }
+            let p_fn = spv_ptr_ty(tc, SPV_SC_FUNCTION, u64_t)
+            let dst_p = spv_alloc_id(m)
+            spv_op(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, 4 + idx_depth)
+            spv_u32(&m.sec_fndef, p_fn)
+            spv_u32(&m.sec_fndef, dst_p)
+            spv_u32(&m.sec_fndef, dst_var)
+            var d2: i64 = 1
+            while d2 <= idx_depth { spv_u32(&m.sec_fndef, idx_chain[d2]); d2 += 1 }
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, dst_p, val_id)
+            s_i += 1
+        }
+        return
+    }
+
+    if k == TypeKind.Struct {
+        let sidx = g_types[tid].count
+        let fs = g_structs[sidx].field_start
+        let fc = g_structs[sidx].field_count
+        var fi0: i64 = 0
+        while fi0 < fc {
+            idx_chain[idx_depth] = spv_const_u32(tc, fi0)
+            spv_copy_param_agg_recursive(ctx, g_fields[fs + fi0].type_id, src_spilled_off + g_fields[fs + fi0].offset, dst_var, idx_chain, idx_depth + 1)
+            fi0 += 1
+        }
+        return
+    }
+
+    if k == TypeKind.Array || k == TypeKind.Union {
+        var elem_tid = g_types[tid].inner
+        var cnt = g_types[tid].count
+        if k == TypeKind.Union {
+            elem_tid = TID_U8
+            cnt = type_sizeof(tid)
+            if cnt < 1 { cnt = 1 }
+        }
+        let esz = type_sizeof(elem_tid)
+        var ei: i64 = 0
+        while ei < cnt {
+            idx_chain[idx_depth] = spv_const_u32(tc, ei)
+            spv_copy_param_agg_recursive(ctx, elem_tid, src_spilled_off + ei * esz, dst_var, idx_chain, idx_depth + 1)
+            ei += 1
+        }
+        return
+    }
+
+    // Scalar/vector leaf copy
+    let mem_ty = spv_ty(tc, tid, 1)
+    var val_id: i64 = 0
+    if ctx.abi.pc_spilled != 0 {
+        val_id = spv_load_explicit_u64_offset(ctx, ctx.args_base_u64, src_spilled_off, tid)
+    } else {
+        let p_pc = spv_ptr_ty(tc, SPV_SC_PUSH_CONSTANT, mem_ty)
+        let src_p = spv_alloc_id(m)
+        spv_op(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, 4 + idx_depth)
+        spv_u32(&m.sec_fndef, p_pc)
+        spv_u32(&m.sec_fndef, src_p)
+        spv_u32(&m.sec_fndef, ctx.abi.pc_var)
+        var d: i64 = 0
+        while d < idx_depth { spv_u32(&m.sec_fndef, idx_chain[d]); d += 1 }
+        val_id = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, mem_ty, val_id, src_p)
+    }
+    let p_fn = spv_ptr_ty(tc, SPV_SC_FUNCTION, mem_ty)
+    let dst_p = spv_alloc_id(m)
+    spv_op(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, 4 + (idx_depth - 1))
+    spv_u32(&m.sec_fndef, p_fn)
+    spv_u32(&m.sec_fndef, dst_p)
+    spv_u32(&m.sec_fndef, dst_var)
+    var d2: i64 = 1
+    while d2 < idx_depth { spv_u32(&m.sec_fndef, idx_chain[d2]); d2 += 1 }
+    spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, dst_p, val_id)
+}
+
+fn spv_to_bool(ctx: *SpvEmitCtx, val_id: i64, val_tid: i64) -> i64 {
+    if val_tid == TID_BOOL { return val_id }
+    let m = ctx.m
+    let tc = ctx.tc
+    let bt = spv_ty_bool(tc)
+    let res = spv_alloc_id(m)
+    if type_is_float(val_tid) {
+        var z = spv_const_f32(tc, 0)
+        if val_tid == TID_F64 { z = spv_const_f64(tc, 0) }
+        spv_emit_op4(&m.sec_fndef, SPV_OP_F_UNORD_NOT_EQUAL, bt, res, val_id, z)
+    } else {
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_NOT_EQUAL, bt, res, val_id, spv_const_int_for_tid(tc, val_tid, 0))
+    }
+    return res
+}
+
+@inline(always)
+fn spv_is_signed(tid: i64) -> bool {
+    return type_is_int(tid) && !type_is_unsigned(tid)
+}
+
+fn spv_to_u32(ctx: *SpvEmitCtx, val_id: i64, val_tid: i64) -> i64 {
+    if val_tid == TID_U32 || val_tid == TID_I32 { return val_id }
+    let m = ctx.m
+    let tc = ctx.tc
+    let u32_t = spv_ty_u32(tc)
+    let res = spv_alloc_id(m)
+    if val_tid == TID_BOOL {
+        spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, res, val_id, spv_const_u32(tc, 1), spv_const_u32(tc, 0))
+    } else if spv_is_signed(val_tid) && type_sizeof(val_tid) < 4 {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_S_CONVERT, u32_t, res, val_id)
+    } else {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u32_t, res, val_id)
+    }
+    return res
+}
+
+fn spv_to_u64(ctx: *SpvEmitCtx, val_id: i64, val_tid: i64) -> i64 {
+    if val_tid == TID_U64 || val_tid == TID_I64 || type_is_ptr(val_tid) { return val_id }
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    let res = spv_alloc_id(m)
+    if val_tid == TID_BOOL {
+        spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u64_t, res, val_id, spv_const_u64(tc, 1), spv_const_u64(tc, 0))
+    } else if spv_is_signed(val_tid) && type_sizeof(val_tid) < 8 {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_S_CONVERT, u64_t, res, val_id)
+    } else {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u64_t, res, val_id)
+    }
+    return res
+}
+
+fn spv_emit_cast(ctx: *SpvEmitCtx, dst: i64, src_v: i64, src_tid: i64, dst_tid: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let dst_ty = spv_ty(tc, dst_tid, 0)
+    let src_ty = spv_ty(tc, src_tid, 0)
+
+    if dst_tid == src_tid {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, dst_ty, dst, src_v)
+        return
+    }
+    if dst_tid == TID_BOOL {
+        let bt = spv_ty_bool(tc)
+        if type_is_float(src_tid) {
+            var z = spv_const_f32(tc, 0)
+            if src_tid == TID_F64 { z = spv_const_f64(tc, 0) }
+            spv_emit_op4(&m.sec_fndef, SPV_OP_F_UNORD_NOT_EQUAL, bt, dst, src_v, z)
+        } else {
+            spv_emit_op4(&m.sec_fndef, SPV_OP_I_NOT_EQUAL, bt, dst, src_v, spv_const_int_for_tid(tc, src_tid, 0))
+        }
+        return
+    }
+    if src_tid == TID_BOOL {
+        if type_is_float(dst_tid) {
+            var f1 = spv_const_f32(tc, 0x3F800000)
+            var f0 = spv_const_f32(tc, 0)
+            if dst_tid == TID_F64 {
+                f1 = spv_const_f64(tc, 0x3FF0000000000000)
+                f0 = spv_const_f64(tc, 0)
+            }
+            spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, dst_ty, dst, src_v, f1, f0)
+        } else {
+            spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, dst_ty, dst, src_v,
+                spv_const_int_for_tid(tc, dst_tid, 1), spv_const_int_for_tid(tc, dst_tid, 0))
+        }
+        return
+    }
+
+    let sf = type_is_float(src_tid)
+    let df = type_is_float(dst_tid)
+    if sf && df {
+        if src_ty == dst_ty {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, dst_ty, dst, src_v)
+        } else {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_F_CONVERT, dst_ty, dst, src_v)
+        }
+        return
+    }
+    if !sf && df {
+        if spv_is_signed(src_tid) {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_S_TO_F, dst_ty, dst, src_v)
+        } else {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_F, dst_ty, dst, src_v)
+        }
+        return
+    }
+    if sf && !df {
+        if spv_is_signed(dst_tid) {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_F_TO_S, dst_ty, dst, src_v)
+        } else {
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_F_TO_U, dst_ty, dst, src_v)
+        }
+        return
+    }
+
+    // Integer / pointer / enum conversions
+    let ssz = type_sizeof(src_tid)
+    let dsz = type_sizeof(dst_tid)
+    if src_ty == dst_ty || ssz == dsz {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, dst_ty, dst, src_v)
+    } else if dsz > ssz && spv_is_signed(src_tid) {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_S_CONVERT, dst_ty, dst, src_v)
+    } else {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, dst_ty, dst, src_v)
+    }
+}
+
+// Resolve a local-slot address expression into a SPIR-V Function pointer via OpAccessChain.
+// Returns (ptr_id, resolved_tid).
+fn spv_emit_local_ptr(ctx: *SpvEmitCtx, addr_v: i64, extra_off: i64, access_tid: i64, out_resolved_tid: *i64) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let si = ctx.vloc_slot[addr_v]
+    var cur_off = ctx.vloc_off[addr_v] + extra_off
+    var dyn_v = ctx.vloc_dyn_idx[addr_v]
+    let dyn_st = ctx.vloc_dyn_stride[addr_v]
+
+    if si < 0 || si >= ctx.scnt {
+        die_msg("SPIR-V backend cannot resolve non-slot Function address")
+    }
+    var cur_tid = g_all_slots[ctx.sstart + si].type_id
+    let base_var = ctx.slot_vars[si]
+
+    var chains: [32]i64
+    var cdepth: i64 = 0
+    let target_spv = spv_ty(tc, access_tid, 1)
+
+    var guard: i64 = 0
+    while guard < 32 && cdepth < 30 {
+        if cur_off == 0 && dyn_v < 0 && (cur_tid == access_tid || spv_ty(tc, cur_tid, 1) == target_spv) {
+            break
+        }
+        let k = g_types[cur_tid].kind
+        if k == TypeKind.Slice {
+            var fidx: i64 = 0
+            if cur_off >= 8 { fidx = 1; cur_off -= 8 }
+            chains[cdepth] = spv_const_u32(tc, fidx)
+            cdepth += 1
+            cur_tid = TID_U64
+            continue
+        }
+        if k == TypeKind.Struct {
+            let sidx = g_types[cur_tid].count
+            let fs = g_structs[sidx].field_start
+            let fc = g_structs[sidx].field_count
+            var best_fi: i64 = 0
+            var fi0: i64 = 0
+            while fi0 < fc {
+                if g_fields[fs + fi0].offset <= cur_off && g_fields[fs + fi0].offset >= g_fields[fs + best_fi].offset {
+                    best_fi = fi0
+                }
+                fi0 += 1
+            }
+            chains[cdepth] = spv_const_u32(tc, best_fi)
+            cdepth += 1
+            cur_off -= g_fields[fs + best_fi].offset
+            cur_tid = g_fields[fs + best_fi].type_id
+            continue
+        }
+        if k == TypeKind.Array {
+            let elem_tid = g_types[cur_tid].inner
+            let esz = type_sizeof(elem_tid)
+            if dyn_v >= 0 && esz > 0 && dyn_st == esz {
+                var idx_id = spv_to_u32(ctx, ctx.vreg_spv[dyn_v], spv_vreg_tid_of(ctx, dyn_v))
+                if cur_off >= esz {
+                    let cadd = cur_off / esz
+                    cur_off = cur_off - cadd * esz
+                    let nidx = spv_alloc_id(m)
+                    spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, spv_ty_u32(tc), nidx, idx_id, spv_const_u32(tc, cadd))
+                    idx_id = nidx
+                }
+                chains[cdepth] = idx_id
+                cdepth += 1
+                dyn_v = -1
+                cur_tid = elem_tid
+                continue
+            }
+            if esz > 0 {
+                let eidx = cur_off / esz
+                chains[cdepth] = spv_const_u32(tc, eidx)
+                cdepth += 1
+                cur_off -= eidx * esz
+                cur_tid = elem_tid
+                continue
+            }
+        }
+        if k == TypeKind.Union {
+            var idx_id = spv_const_u32(tc, cur_off)
+            if dyn_v >= 0 {
+                var dv32 = spv_to_u32(ctx, ctx.vreg_spv[dyn_v], spv_vreg_tid_of(ctx, dyn_v))
+                if dyn_st != 1 {
+                    let mul_id = spv_alloc_id(m)
+                    spv_emit_op4(&m.sec_fndef, SPV_OP_I_MUL, spv_ty_u32(tc), mul_id, dv32, spv_const_u32(tc, dyn_st))
+                    dv32 = mul_id
+                }
+                if cur_off != 0 {
+                    let add_id = spv_alloc_id(m)
+                    spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, spv_ty_u32(tc), add_id, dv32, idx_id)
+                    dv32 = add_id
+                }
+                idx_id = dv32
+                dyn_v = -1
+            }
+            chains[cdepth] = idx_id
+            cdepth += 1
+            cur_off = 0
+            cur_tid = TID_U8
+            break
+        }
+        break
+    }
+
+    if dyn_v >= 0 || cur_off != 0 {
+        die_msg("SPIR-V backend cannot resolve non-constant byte offset into private Function aggregate")
+    }
+    out_resolved_tid[0] = cur_tid
+    if cdepth == 0 {
+        return base_var
+    }
+    let elem_spv = spv_ty(tc, cur_tid, 1)
+    let p_ty = spv_ptr_ty(tc, SPV_SC_FUNCTION, elem_spv)
+    let pid = spv_alloc_id(m)
+    spv_op(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, 4 + cdepth)
+    spv_u32(&m.sec_fndef, p_ty)
+    spv_u32(&m.sec_fndef, pid)
+    spv_u32(&m.sec_fndef, base_var)
+    var d: i64 = 0
+    while d < cdepth {
+        spv_u32(&m.sec_fndef, chains[d])
+        d += 1
+    }
+    return pid
+}
+
+fn spv_load_fn_or_psb(ctx: *SpvEmitCtx, addr_v: i64, disp: i64, val_tid: i64) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    var mem_id: i64 = 0
+    if ctx.vloc_is_local[addr_v] != 0u8 {
+        var rtid: i64 = val_tid
+        let ptr_id = spv_emit_local_ptr(ctx, addr_v, disp, val_tid, &rtid)
+        let r_spv_ty = spv_ty(tc, rtid, 1)
+        mem_id = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, r_spv_ty, mem_id, ptr_id)
+        if rtid == TID_U8 && val_tid != TID_U8 && val_tid != TID_I8 && val_tid != TID_BOOL {
+            die_msg("SPIR-V backend does not support unaligned scalar load from Function union")
+        }
+    } else {
+        var addr_id = ctx.vreg_spv[addr_v]
+        if disp != 0 {
+            let naddr = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, naddr, addr_id, spv_const_u64(tc, disp))
+            addr_id = naddr
+        }
+        let mem_ty = spv_ty(tc, val_tid, 2)
+        let p_ty = spv_ptr_ty(tc, SPV_SC_PSB, mem_ty)
+        let p_id = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, p_ty, p_id, addr_id)
+        var aln = type_alignof(val_tid)
+        if aln < 1 { aln = 1 }
+        mem_id = spv_alloc_id(m)
+        spv_emit_op5(&m.sec_fndef, SPV_OP_LOAD, mem_ty, mem_id, p_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, aln)
+    }
+
+    if val_tid == TID_BOOL {
+        let bt = spv_ty_bool(tc)
+        let b_id = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_NOT_EQUAL, bt, b_id, mem_id, spv_const_u8(tc, 0))
+        return b_id
+    }
+    return mem_id
+}
+
+fn spv_store_fn_or_psb(ctx: *SpvEmitCtx, addr_v: i64, disp: i64, val_v: i64, val_tid: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    var store_val = ctx.vreg_spv[val_v]
+    if val_tid == TID_BOOL {
+        let u8_t = spv_ty_u8(tc)
+        let sv = spv_alloc_id(m)
+        spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u8_t, sv, store_val, spv_const_u8(tc, 1), spv_const_u8(tc, 0))
+        store_val = sv
+    }
+    if ctx.vloc_is_local[addr_v] != 0u8 {
+        var rtid: i64 = val_tid
+        let ptr_id = spv_emit_local_ptr(ctx, addr_v, disp, val_tid, &rtid)
+        spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, ptr_id, store_val)
+    } else {
+        var addr_id = ctx.vreg_spv[addr_v]
+        if disp != 0 {
+            let naddr = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, naddr, addr_id, spv_const_u64(tc, disp))
+            addr_id = naddr
+        }
+        let mem_ty = spv_ty(tc, val_tid, 2)
+        let p_ty = spv_ptr_ty(tc, SPV_SC_PSB, mem_ty)
+        let p_id = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, p_ty, p_id, addr_id)
+        var aln = type_alignof(val_tid)
+        if aln < 1 { aln = 1 }
+        spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, p_id, store_val, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, aln)
+    }
+}
+
+fn spv_emit_memzero(ctx: *SpvEmitCtx, dst_v: i64, sz: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    if sz <= 0 { return }
+    if ctx.vloc_is_local[dst_v] != 0u8 {
+        let dtid = spv_vreg_tid_of(ctx, dst_v)
+        var elem_tid = dtid
+        if type_is_ptr(dtid) { elem_tid = g_types[dtid].inner }
+        if ctx.vloc_off[dst_v] == 0 && ctx.vloc_dyn_idx[dst_v] < 0 && type_sizeof(elem_tid) == sz {
+            var rtid: i64 = elem_tid
+            let pid = spv_emit_local_ptr(ctx, dst_v, 0, elem_tid, &rtid)
+            let nval = spv_const_null(tc, spv_ty(tc, rtid, 1))
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, pid, nval)
+            return
+        }
+    }
+    var off: i64 = 0
+    while off + 8 <= sz {
+        let c0 = spv_const_u64(tc, 0)
+        if ctx.vloc_is_local[dst_v] != 0u8 {
+            var rt: i64 = TID_U64
+            let p = spv_emit_local_ptr(ctx, dst_v, off, TID_U64, &rt)
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, p, c0)
+        } else {
+            var addr_id = ctx.vreg_spv[dst_v]
+            if off != 0 {
+                addr_id = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, spv_ty_u64(tc), addr_id, ctx.vreg_spv[dst_v], spv_const_u64(tc, off))
+            }
+            let p = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, spv_ty_u64(tc)), p, addr_id)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, p, c0, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        off += 8
+    }
+    while off < sz {
+        let c0_8 = spv_const_u8(tc, 0)
+        if ctx.vloc_is_local[dst_v] != 0u8 {
+            var rt: i64 = TID_U8
+            let p = spv_emit_local_ptr(ctx, dst_v, off, TID_U8, &rt)
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, p, c0_8)
+        } else {
+            var addr_id = ctx.vreg_spv[dst_v]
+            if off != 0 {
+                addr_id = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, spv_ty_u64(tc), addr_id, ctx.vreg_spv[dst_v], spv_const_u64(tc, off))
+            }
+            let p = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, spv_ty_u8(tc)), p, addr_id)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, p, c0_8, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        off += 1
+    }
+}
+
+fn spv_emit_memcpy(ctx: *SpvEmitCtx, dst_v: i64, src_v: i64, sz: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    if sz <= 0 { return }
+    let dtid = spv_vreg_tid_of(ctx, dst_v)
+    let stid = spv_vreg_tid_of(ctx, src_v)
+    if ctx.vloc_is_local[dst_v] != 0u8 && ctx.vloc_is_local[src_v] != 0u8 {
+        var delem = dtid
+        if type_is_ptr(dtid) { delem = g_types[dtid].inner }
+        var selem = stid
+        if type_is_ptr(stid) { selem = g_types[stid].inner }
+        if delem == selem && type_sizeof(delem) == sz {
+            var rtd: i64 = delem
+            var rts: i64 = selem
+            let pd = spv_emit_local_ptr(ctx, dst_v, 0, delem, &rtd)
+            let ps = spv_emit_local_ptr(ctx, src_v, 0, selem, &rts)
+            if rtd == rts {
+                spv_emit_op2(&m.sec_fndef, SPV_OP_COPY_MEMORY, pd, ps)
+                return
+            }
+        }
+    }
+    // General byte/qword unrolled copy between Function and/or PhysicalStorageBuffer
+    let u64_t = spv_ty_u64(tc)
+    let u8_t  = spv_ty_u8(tc)
+    var off: i64 = 0
+    while off + 8 <= sz {
+        var val_id: i64 = 0
+        if ctx.vloc_is_local[src_v] != 0u8 {
+            var rts: i64 = TID_U64
+            let ps = spv_emit_local_ptr(ctx, src_v, off, TID_U64, &rts)
+            val_id = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u64_t, val_id, ps)
+        } else {
+            var sa = ctx.vreg_spv[src_v]
+            if off != 0 {
+                sa = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, sa, ctx.vreg_spv[src_v], spv_const_u64(tc, off))
+            }
+            let ps = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u64_t), ps, sa)
+            val_id = spv_alloc_id(m)
+            spv_emit_op5(&m.sec_fndef, SPV_OP_LOAD, u64_t, val_id, ps, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        if ctx.vloc_is_local[dst_v] != 0u8 {
+            var rtd: i64 = TID_U64
+            let pd = spv_emit_local_ptr(ctx, dst_v, off, TID_U64, &rtd)
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, pd, val_id)
+        } else {
+            var da = ctx.vreg_spv[dst_v]
+            if off != 0 {
+                da = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, da, ctx.vreg_spv[dst_v], spv_const_u64(tc, off))
+            }
+            let pd = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u64_t), pd, da)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, pd, val_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        off += 8
+    }
+    while off < sz {
+        var val_id: i64 = 0
+        if ctx.vloc_is_local[src_v] != 0u8 {
+            var rts: i64 = TID_U8
+            let ps = spv_emit_local_ptr(ctx, src_v, off, TID_U8, &rts)
+            val_id = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u8_t, val_id, ps)
+        } else {
+            var sa = ctx.vreg_spv[src_v]
+            if off != 0 {
+                sa = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, sa, ctx.vreg_spv[src_v], spv_const_u64(tc, off))
+            }
+            let ps = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u8_t), ps, sa)
+            val_id = spv_alloc_id(m)
+            spv_emit_op5(&m.sec_fndef, SPV_OP_LOAD, u8_t, val_id, ps, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        if ctx.vloc_is_local[dst_v] != 0u8 {
+            var rtd: i64 = TID_U8
+            let pd = spv_emit_local_ptr(ctx, dst_v, off, TID_U8, &rtd)
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, pd, val_id)
+        } else {
+            var da = ctx.vreg_spv[dst_v]
+            if off != 0 {
+                da = spv_alloc_id(m)
+                spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, da, ctx.vreg_spv[dst_v], spv_const_u64(tc, off))
+            }
+            let pd = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u8_t), pd, da)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, pd, val_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 1)
+        }
+        off += 1
+    }
+}
+
+fn spv_write_trap_u32(ctx: *SpvEmitCtx, base_u64: i64, byte_off: i64, val_id: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    let u32_t = spv_ty_u32(tc)
+    var addr = base_u64
+    if byte_off != 0 {
+        addr = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, addr, base_u64, spv_const_u64(tc, byte_off))
+    }
+    let ptr = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u32_t), ptr, addr)
+    spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, ptr, val_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 4)
+}
+
+fn spv_write_trap_u64(ctx: *SpvEmitCtx, base_u64: i64, byte_off: i64, val_id: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u64_t = spv_ty_u64(tc)
+    var addr = base_u64
+    if byte_off != 0 {
+        addr = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u64_t, addr, base_u64, spv_const_u64(tc, byte_off))
+    }
+    let ptr = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, spv_ptr_ty(tc, SPV_SC_PSB, u64_t), ptr, addr)
+    spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, ptr, val_id, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 8)
+}
+
+fn spv_emit_strategy_a_trap(
+    ctx: *SpvEmitCtx,
+    trap_cond_bool: i64,
+    trap_kind: i64,
+    src_line: i64,
+    bad_val_u64: i64,
+    exp_lim_u64: i64,
+    ok_lbl: i64
+) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let bt    = spv_ty_bool(tc)
+    let u32_t = spv_ty_u32(tc)
+    let v3_t  = spv_ty_v3u32(tc)
+
+    let trap_lbl = spv_alloc_id(m)
+    spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, ok_lbl, 0)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, trap_cond_bool, trap_lbl, ok_lbl)
+
+    spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, trap_lbl)
+    if ctx.trap_buf_u64 != 0 {
+        let p_psb_u32 = spv_ptr_ty(tc, SPV_SC_PSB, u32_t)
+        let tptr = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, p_psb_u32, tptr, ctx.trap_buf_u64)
+
+        let nz_buf = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_NOT_EQUAL, bt, nz_buf, ctx.trap_buf_u64, spv_const_u64(tc, 0))
+        let l_try  = spv_alloc_id(m)
+        let l_ret  = spv_alloc_id(m)
+        spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, l_ret, 0)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, nz_buf, l_try, l_ret)
+
+        spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_try)
+        let sc_dev = spv_const_u32(tc, SPV_SCOPE_DEVICE)
+        let sem_eq  = spv_const_u32(tc, SPV_SEM_ACQ_REL | SPV_SEM_UNIFORM_MEM | SPV_SEM_MAKE_AVAIL | SPV_SEM_MAKE_VIS)
+        let sem_neq = spv_const_u32(tc, SPV_SEM_ACQUIRE | SPV_SEM_UNIFORM_MEM | SPV_SEM_MAKE_VIS)
+        let old = spv_alloc_id(m)
+        spv_op(&m.sec_fndef, SPV_OP_ATOMIC_COMPARE_EXCHANGE, 9)
+        spv_u32(&m.sec_fndef, u32_t)
+        spv_u32(&m.sec_fndef, old)
+        spv_u32(&m.sec_fndef, tptr)
+        spv_u32(&m.sec_fndef, sc_dev)
+        spv_u32(&m.sec_fndef, sem_eq)
+        spv_u32(&m.sec_fndef, sem_neq)
+        spv_u32(&m.sec_fndef, spv_const_u32(tc, 1))
+        spv_u32(&m.sec_fndef, spv_const_u32(tc, 0))
+
+        let won = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_EQUAL, bt, won, old, spv_const_u32(tc, 0))
+        let l_wr  = spv_alloc_id(m)
+        let l_wdn = spv_alloc_id(m)
+        spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, l_wdn, 0)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, won, l_wr, l_wdn)
+
+        spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_wr)
+        let wg_vec = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, v3_t, wg_vec, spv_get_bi_wg_id(tc))
+        let wgx = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, wgx, wg_vec, 0)
+        let wgy = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, wgy, wg_vec, 1)
+        let wgz = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, wgz, wg_vec, 2)
+        let li_vec = spv_alloc_id(m)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, v3_t, li_vec, spv_get_bi_local_id(tc))
+        let lix = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, lix, li_vec, 0)
+        let liy = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, liy, li_vec, 1)
+        let liz = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, liz, li_vec, 2)
+
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 4, spv_const_u32(tc, trap_kind))
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 8, spv_const_u32(tc, ctx.fi))
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 12, spv_const_u32(tc, src_line))
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 16, wgx)
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 20, wgy)
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 24, wgz)
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 28, lix)
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 32, liy)
+        spv_write_trap_u32(ctx, ctx.trap_buf_u64, 36, liz)
+        spv_write_trap_u64(ctx, ctx.trap_buf_u64, 40, bad_val_u64)
+        spv_write_trap_u64(ctx, ctx.trap_buf_u64, 48, exp_lim_u64)
+        spv_write_trap_u64(ctx, ctx.trap_buf_u64, 56, spv_const_u64(tc, 0))
+
+        let sem_rel = spv_const_u32(tc, SPV_SEM_RELEASE | SPV_SEM_UNIFORM_MEM | SPV_SEM_MAKE_AVAIL)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_ATOMIC_STORE, tptr, sc_dev, sem_rel, spv_const_u32(tc, 2))
+        spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, l_wdn)
+
+        spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_wdn)
+        spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, l_ret)
+
+        spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_ret)
+    }
+    spv_emit_op0(&m.sec_fndef, SPV_OP_RETURN)
+
+    spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, ok_lbl)
+}
+
+fn spv_emit_kernel(fi: i64, vk_ver: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { return }
+
+    var mod: SpvMod
+    spv_mod_init(&mod, vk_ver)
+    var tc: SpvTypes
+    spv_types_init(&tc, &mod)
+
+    let meta   = &g_gpu_fn_meta[fi]
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    let scnt   = g_funcs[fi].slot_count
+    let sstart = g_funcs[fi].slot_start
+    let pcnt   = g_funcs[fi].param_cnt
+    let pstart = g_funcs[fi].param_start
+
+    var has_traps: i64 = 0
+    if g_mem_mode != 0 && g_gpu_trap_mode != GPU_TRAP_OFF {
+        var tk: i64 = 0
+        while tk < cnt {
+            let op = g_ir[start + tk].op
+            if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+                has_traps = 1
+                break
+            }
+            tk += 1
+        }
+    }
+
+    var abi: SpvPushAbi
+    spv_build_push_abi(&tc, &abi, fi, has_traps)
+
+    var ctx: SpvEmitCtx
+    ctx.fi = fi
+    ctx.m  = &mod
+    ctx.tc = &tc
+    ctx.abi = &abi
+    ctx.vc = vc
+    ctx.scnt = scnt
+    ctx.sstart = sstart
+    ctx.vtid_start = meta.vtid_start
+    ctx.vtid_cnt = meta.vtid_cnt
+    ctx.has_traps = has_traps
+    ctx.args_base_u64 = 0
+    ctx.trap_buf_u64 = 0
+
+    let vc_sz = vc + 4
+    ctx.slot_vars       = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
+    ctx.vreg_spv        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vreg_tid        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vloc_is_local   = mmap_alloc_buf(vc_sz, sizeof(u8))
+    ctx.vloc_slot       = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vloc_off        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vloc_dyn_idx    = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vloc_dyn_stride = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vscale_src      = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vscale_stride   = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+
+    var vi: i64 = 0
+    while vi < vc_sz {
+        ctx.vreg_spv[vi] = 0
+        if vi < meta.vtid_cnt { ctx.vreg_tid[vi] = g_gpu_vreg_tid[meta.vtid_start + vi] }
+        else { ctx.vreg_tid[vi] = TID_I64 }
+        ctx.vloc_is_local[vi]   = 0u8
+        ctx.vloc_slot[vi]       = -1
+        ctx.vloc_off[vi]        = 0
+        ctx.vloc_dyn_idx[vi]    = -1
+        ctx.vloc_dyn_stride[vi] = 0
+        ctx.vscale_src[vi]      = -1
+        ctx.vscale_stride[vi]   = 0
+        vi += 1
+    }
+
+    var si: i64 = 0
+    while si < scnt { ctx.slot_vars[si] = 0; si += 1 }
+
+    // Pre-Pass A: track constant values, scaled offsets, and local-slot pointer provenance
+    let c_known = mmap_alloc_buf(vc_sz, sizeof(u8))
+    let c_val   = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    vi = 0
+    while vi < vc_sz { c_known[vi] = 0u8; c_val[vi] = 0; vi += 1 }
+
+    var pass_a: i64 = 0
+    while pass_a < 3 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            if op == IROp.ConstI && d >= 0 && d < vc {
+                c_known[d] = 1u8; c_val[d] = inst.imm
+            } else if op == IROp.Mov && d >= 0 && d < vc && inst.a >= 0 && inst.a < vc {
+                if c_known[inst.a] != 0u8 { c_known[d] = 1u8; c_val[d] = c_val[inst.a] }
+                if ctx.vloc_is_local[inst.a] != 0u8 {
+                    ctx.vloc_is_local[d]   = 1u8
+                    ctx.vloc_slot[d]       = ctx.vloc_slot[inst.a]
+                    ctx.vloc_off[d]        = ctx.vloc_off[inst.a]
+                    ctx.vloc_dyn_idx[d]    = ctx.vloc_dyn_idx[inst.a]
+                    ctx.vloc_dyn_stride[d] = ctx.vloc_dyn_stride[inst.a]
+                }
+            } else if op == IROp.Cast && d >= 0 && d < vc && inst.a >= 0 && inst.a < vc {
+                if c_known[inst.a] != 0u8 && !type_is_float(inst.tid) && !type_is_float(inst.imm) {
+                    c_known[d] = 1u8; c_val[d] = c_val[inst.a]
+                }
+                if ctx.vloc_is_local[inst.a] != 0u8 && type_is_ptr(inst.tid) {
+                    ctx.vloc_is_local[d]   = 1u8
+                    ctx.vloc_slot[d]       = ctx.vloc_slot[inst.a]
+                    ctx.vloc_off[d]        = ctx.vloc_off[inst.a]
+                    ctx.vloc_dyn_idx[d]    = ctx.vloc_dyn_idx[inst.a]
+                    ctx.vloc_dyn_stride[d] = ctx.vloc_dyn_stride[inst.a]
+                }
+            } else if op == IROp.LeaLocal && d >= 0 && d < vc {
+                ctx.vloc_is_local[d]   = 1u8
+                ctx.vloc_slot[d]       = inst.imm
+                ctx.vloc_off[d]        = 0
+                ctx.vloc_dyn_idx[d]    = -1
+                ctx.vloc_dyn_stride[d] = 0
+            } else if op == IROp.Mul && d >= 0 && d < vc && inst.a >= 0 && inst.b >= 0 {
+                if c_known[inst.b] != 0u8 {
+                    if c_known[inst.a] != 0u8 {
+                        c_known[d] = 1u8; c_val[d] = c_val[inst.a] * c_val[inst.b]
+                    } else if c_val[inst.b] > 0 {
+                        ctx.vscale_src[d] = inst.a; ctx.vscale_stride[d] = c_val[inst.b]
+                    }
+                } else if c_known[inst.a] != 0u8 && c_val[inst.a] > 0 {
+                    ctx.vscale_src[d] = inst.b; ctx.vscale_stride[d] = c_val[inst.a]
+                }
+            } else if op == IROp.Shl && d >= 0 && d < vc && inst.a >= 0 && inst.b >= 0 && c_known[inst.b] != 0u8 {
+                let sh = c_val[inst.b]
+                if sh >= 0 && sh < 30 {
+                    if c_known[inst.a] != 0u8 {
+                        c_known[d] = 1u8; c_val[d] = c_val[inst.a] << (sh as u64)
+                    } else {
+                        ctx.vscale_src[d] = inst.a; ctx.vscale_stride[d] = 1 << (sh as u64)
+                    }
+                }
+            } else if (op == IROp.Add || op == IROp.Sub) && d >= 0 && d < vc && inst.a >= 0 && inst.b >= 0 {
+                if ctx.vloc_is_local[inst.a] != 0u8 {
+                    if c_known[inst.b] != 0u8 {
+                        ctx.vloc_is_local[d]   = 1u8
+                        ctx.vloc_slot[d]       = ctx.vloc_slot[inst.a]
+                        ctx.vloc_dyn_idx[d]    = ctx.vloc_dyn_idx[inst.a]
+                        ctx.vloc_dyn_stride[d] = ctx.vloc_dyn_stride[inst.a]
+                        if op == IROp.Add { ctx.vloc_off[d] = ctx.vloc_off[inst.a] + c_val[inst.b] }
+                        else { ctx.vloc_off[d] = ctx.vloc_off[inst.a] - c_val[inst.b] }
+                    } else if op == IROp.Add && ctx.vloc_dyn_idx[inst.a] < 0 {
+                        var dv = inst.b
+                        var ds: i64 = 1
+                        if ctx.vscale_src[inst.b] >= 0 {
+                            dv = ctx.vscale_src[inst.b]
+                            ds = ctx.vscale_stride[inst.b]
+                        }
+                        ctx.vloc_is_local[d]   = 1u8
+                        ctx.vloc_slot[d]       = ctx.vloc_slot[inst.a]
+                        ctx.vloc_off[d]        = ctx.vloc_off[inst.a]
+                        ctx.vloc_dyn_idx[d]    = dv
+                        ctx.vloc_dyn_stride[d] = ds
+                    }
+                }
+            }
+            k += 1
+        }
+        pass_a += 1
+    }
+    sys_munmap(c_known, align_up(vc_sz * sizeof(u8), 4096))
+    sys_munmap(c_val as *u8, align_up(vc_sz * sizeof(i64), 4096))
+
+    // Guard against unlowerable GpuPhi/Select across local pointers (should not arise in Phase 1A)
+    var kk: i64 = 0
+    while kk < cnt {
+        let inst = &g_ir[start + kk]
+        if inst.op == IROp.GpuPhi && inst.dst >= 0 && ctx.vloc_is_local[inst.dst] != 0u8 {
+            die_msg("SPIR-V local Function pointer phi is not supported")
+        }
+        kk += 1
+    }
+
+    // Pre-Pass B: allocate BB labels & trap continuation labels
+    ctx.bb_entry_lbl = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    ctx.bb_exit_lbl  = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    ctx.bb_body_lbl  = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    ctx.bb_trap_off  = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    ctx.bb_trap_cnt  = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    ctx.trap_ok_total = 0
+
+    let fn_id = spv_alloc_id(&mod)
+    spv_name(&mod, fn_id, g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+
+    var b: i64 = 0
+    while b < bb_cnt {
+        ctx.bb_entry_lbl[b] = spv_alloc_id(&mod)
+        var t_c: i64 = 0
+        if has_traps != 0 {
+            var k = g_gcfg_bb_start[b]
+            let ke = g_gcfg_bb_end[b]
+            while k < ke {
+                let top = g_ir[start + k].op
+                if top == IROp.BoundsTrap || top == IROp.NullTrap || top == IROp.GpuTrap {
+                    t_c += 1
+                }
+                k += 1
+            }
+        }
+        ctx.bb_trap_off[b] = ctx.trap_ok_total
+        ctx.bb_trap_cnt[b] = t_c
+        if g_gcfg_loop_is_hdr[b] != 0u8 && t_c > 0 {
+            ctx.bb_body_lbl[b] = spv_alloc_id(&mod)
+        } else {
+            ctx.bb_body_lbl[b] = ctx.bb_entry_lbl[b]
+        }
+        ctx.trap_ok_total += t_c
+        b += 1
+    }
+
+    ctx.trap_ok_lbls = mmap_alloc_buf(ctx.trap_ok_total + 4, sizeof(i64)) as *i64
+    var ti0: i64 = 0
+    while ti0 < ctx.trap_ok_total {
+        ctx.trap_ok_lbls[ti0] = spv_alloc_id(&mod)
+        ti0 += 1
+    }
+    b = 0
+    while b < bb_cnt {
+        let tc_b = ctx.bb_trap_cnt[b]
+        if tc_b > 0 {
+            ctx.bb_exit_lbl[b] = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + tc_b - 1]
+        } else {
+            ctx.bb_exit_lbl[b] = ctx.bb_body_lbl[b]
+        }
+        b += 1
+    }
+
+    // Pre-allocate SPIR-V IDs for constants and every SSA value-defining instruction
+    b = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            if op != IROp.Nop && inst_has_vreg_dst(op) && d >= 0 && d < vc {
+                if op == IROp.ConstI {
+                    ctx.vreg_spv[d] = spv_const_int_for_tid(&tc, inst.tid, inst.imm)
+                    ctx.vreg_tid[d] = inst.tid
+                } else if op == IROp.ConstF {
+                    if inst.tid == TID_F64 {
+                        ctx.vreg_spv[d] = spv_const_f64(&tc, inst.imm)
+                    } else {
+                        ctx.vreg_spv[d] = spv_const_f32(&tc, inst.imm)
+                    }
+                    ctx.vreg_tid[d] = inst.tid
+                } else if ctx.vloc_is_local[d] == 0u8 {
+                    ctx.vreg_spv[d] = spv_alloc_id(&mod)
+                    if ctx.vreg_tid[d] < 0 { ctx.vreg_tid[d] = gpu_inst_result_tid(inst) }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Ensure Function OpVariable storage types & pointers are emitted before OpFunction
+    let void_t = spv_ty_void(&tc)
+    let fn_t   = spv_ty_fn_void(&tc)
+    var slot_ptr_tys = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
+    var slot_val_tys = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
+    si = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.home_vreg < 0 {
+            let st = spv_ty(&tc, sl.type_id, 1)
+            slot_val_tys[si] = st
+            slot_ptr_tys[si] = spv_ptr_ty(&tc, SPV_SC_FUNCTION, st)
+        } else {
+            slot_val_tys[si] = 0
+            slot_ptr_tys[si] = 0
+        }
+        si += 1
+    }
+
+    // Emit Function prologue & all Function OpVariables in entry BB 0
+    spv_emit_op4(&mod.sec_fndef, SPV_OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, ctx.bb_entry_lbl[0])
+
+    si = 0
+    while si < scnt {
+        if slot_ptr_tys[si] != 0 {
+            let sv = spv_alloc_id(&mod)
+            ctx.slot_vars[si] = sv
+            spv_emit_op3(&mod.sec_fndef, SPV_OP_VARIABLE, slot_ptr_tys[si], sv, SPV_SC_FUNCTION)
+        }
+        si += 1
+    }
+    sys_munmap(slot_ptr_tys as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
+    sys_munmap(slot_val_tys as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
+
+    // Load spilled args BDA base pointer & trap buffer BDA pointer at entry if needed
+    if abi.pc_var != 0 {
+        if abi.pc_spilled != 0 {
+            ctx.args_base_u64 = spv_load_pc_member(&ctx, 0, TID_U64)
+            if has_traps != 0 {
+                ctx.trap_buf_u64 = spv_load_explicit_u64_offset(&ctx, ctx.args_base_u64, abi.trap_off, TID_U64)
+            }
+        } else if has_traps != 0 {
+            ctx.trap_buf_u64 = spv_load_pc_member(&ctx, abi.trap_field, TID_U64)
+        }
+    }
+
+    // Materialize PushConstant -> Function OpVariable copies for aggregate / slice kernel parameters
+    var pi_p: i64 = 0
+    while pi_p < pcnt && pi_p < scnt {
+        let ptid = g_fn_params[pstart + pi_p].type_id
+        if type_is_aggregate(ptid) && ctx.slot_vars[pi_p] != 0 {
+            var idx_chain: [32]i64
+            idx_chain[0] = spv_const_u32(&tc, pi_p)
+            spv_copy_param_agg_recursive(&ctx, ptid, abi.param_off[pi_p], ctx.slot_vars[pi_p], &idx_chain[0], 1)
+        }
+        pi_p += 1
+    }
+
+    // Lower each basic block in order
+    let glsl_id = spv_use_glsl(&mod)
+    let lc = g_funcs[fi].label_count
+    b = 0
+    while b < bb_cnt {
+        if b > 0 {
+            spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, ctx.bb_entry_lbl[b])
+        }
+        var trap_cursor: i64 = 0
+        var hdr_split_done: bool = false
+        let need_hdr_split = (g_gcfg_loop_is_hdr[b] != 0u8 && ctx.bb_trap_cnt[b] > 0)
+
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop || op == IROp.Label { k += 1; continue }
+
+            // OpPhi must stay strictly at top of entry block before OpLoopMerge/OpBranch
+            if op == IROp.GpuPhi {
+                let d = inst.dst
+                let rty = spv_ty(&tc, spv_vreg_tid_of(&ctx, d), 0)
+                let wc = 3 + inst.aux * 2
+                spv_op(&mod.sec_fndef, SPV_OP_PHI, wc)
+                spv_u32(&mod.sec_fndef, rty)
+                spv_u32(&mod.sec_fndef, ctx.vreg_spv[d])
+                var phi_i: i64 = 0
+                while phi_i < inst.aux {
+                    let pa = &g_gpu_phi_args[inst.imm + phi_i]
+                    let p_bb = g_gcfg_lbl_bb[pa.pred_lbl]
+                    spv_u32(&mod.sec_fndef, ctx.vreg_spv[pa.val_vreg])
+                    spv_u32(&mod.sec_fndef, ctx.bb_exit_lbl[p_bb])
+                    phi_i += 1
+                }
+                k += 1
+                continue
+            }
+
+            if need_hdr_split && !hdr_split_done {
+                hdr_split_done = true
+                // Locate the CfgLoopMerge on this loop header so OpLoopMerge sits in entry block
+                var m_lbl: i64 = -1
+                var c_lbl: i64 = -1
+                var lk = k
+                while lk < ke {
+                    if g_ir[start + lk].op == IROp.CfgLoopMerge {
+                        m_lbl = g_ir[start + lk].imm
+                        c_lbl = g_ir[start + lk].aux
+                        break
+                    }
+                    lk += 1
+                }
+                if m_lbl >= 0 && c_lbl >= 0 {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_LOOP_MERGE, ctx.bb_entry_lbl[g_gcfg_lbl_bb[m_lbl]], ctx.bb_entry_lbl[g_gcfg_lbl_bb[c_lbl]], 0)
+                }
+                spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, ctx.bb_body_lbl[b])
+                spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, ctx.bb_body_lbl[b])
+            }
+
+            if op == IROp.ConstI || op == IROp.ConstF {
+                k += 1
+                continue
+            }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && ctx.vloc_is_local[inst.dst] != 0u8 {
+                k += 1
+                continue
+            }
+
+            if op == IROp.GpuKernArgLoad {
+                let d = inst.dst
+                let dtid = spv_vreg_tid_of(&ctx, d)
+                var loaded_id: i64 = 0
+                if abi.pc_spilled != 0 {
+                    loaded_id = spv_load_explicit_u64_offset(&ctx, ctx.args_base_u64, abi.param_off[inst.imm], dtid)
+                } else {
+                    loaded_id = spv_load_pc_member(&ctx, inst.imm, dtid)
+                }
+                if dtid == TID_BOOL {
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_I_NOT_EQUAL, spv_ty_bool(&tc), ctx.vreg_spv[d], loaded_id, spv_const_u8(&tc, 0))
+                } else {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, spv_ty(&tc, dtid, 0), ctx.vreg_spv[d], loaded_id)
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.GpuWorkitemId {
+                let d = inst.dst
+                let dst_id = ctx.vreg_spv[d]
+                let u32_t = spv_ty_u32(&tc)
+                let v3_t  = spv_ty_v3u32(&tc)
+                let kind  = inst.imm
+                if kind >= GPU_WID_WG_SIZE_X && kind <= GPU_WID_WG_SIZE_Z {
+                    var cid: i64 = 0
+                    if g_funcs[fi].gpu_wg_x > 0 {
+                        var val = g_funcs[fi].gpu_wg_x
+                        if kind == GPU_WID_WG_SIZE_Y { val = g_funcs[fi].gpu_wg_y }
+                        else if kind == GPU_WID_WG_SIZE_Z { val = g_funcs[fi].gpu_wg_z }
+                        if val <= 0 { val = 1 }
+                        cid = spv_const_u32(&tc, val)
+                    } else {
+                        spv_ensure_wg_spec_consts(&tc)
+                        cid = tc.spec_wg_x
+                        if kind == GPU_WID_WG_SIZE_Y { cid = tc.spec_wg_y }
+                        else if kind == GPU_WID_WG_SIZE_Z { cid = tc.spec_wg_z }
+                    }
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, u32_t, dst_id, cid)
+                } else if kind == GPU_WID_LOCAL_LINEAR {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_LOAD, u32_t, dst_id, spv_get_bi_local_linear(&tc))
+                } else {
+                    var bi_var: i64 = 0
+                    var comp: i64 = 0
+                    if kind <= GPU_WID_GLOBAL_Z {
+                        bi_var = spv_get_bi_global_id(&tc); comp = kind - GPU_WID_GLOBAL_X
+                    } else if kind <= GPU_WID_LOCAL_Z {
+                        bi_var = spv_get_bi_local_id(&tc); comp = kind - GPU_WID_LOCAL_X
+                    } else if kind <= GPU_WID_WG_Z {
+                        bi_var = spv_get_bi_wg_id(&tc); comp = kind - GPU_WID_WG_X
+                    } else {
+                        bi_var = spv_get_bi_num_wg(&tc); comp = kind - GPU_WID_NUM_WG_X
+                    }
+                    let vec_id = spv_alloc_id(&mod)
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_LOAD, v3_t, vec_id, bi_var)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, dst_id, vec_id, comp)
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.GpuSubgroupInfo {
+                let d = inst.dst
+                let dst_id = ctx.vreg_spv[d]
+                let u32_t = spv_ty_u32(&tc)
+                var bi_var = spv_get_bi_sg_size(&tc)
+                if inst.imm == GPU_SG_LANE { bi_var = spv_get_bi_sg_lane(&tc) }
+                else if inst.imm == GPU_SG_ID { bi_var = spv_get_bi_sg_id(&tc) }
+                else if inst.imm == GPU_SG_COUNT { bi_var = spv_get_bi_sg_cnt(&tc) }
+                spv_emit_op3(&mod.sec_fndef, SPV_OP_LOAD, u32_t, dst_id, bi_var)
+                k += 1
+                continue
+            }
+
+            if op == IROp.Mov {
+                let rtid = spv_vreg_tid_of(&ctx, inst.dst)
+                spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, spv_ty(&tc, rtid, 0), ctx.vreg_spv[inst.dst], ctx.vreg_spv[inst.a])
+                k += 1
+                continue
+            }
+
+            if op == IROp.SlotLoad {
+                let rtid = inst.tid
+                let si_l = inst.imm
+                let raw_id = spv_alloc_id(&mod)
+                spv_emit_op3(&mod.sec_fndef, SPV_OP_LOAD, spv_ty(&tc, rtid, 1), raw_id, ctx.slot_vars[si_l])
+                if rtid == TID_BOOL {
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_I_NOT_EQUAL, spv_ty_bool(&tc), ctx.vreg_spv[inst.dst], raw_id, spv_const_u8(&tc, 0))
+                } else {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, spv_ty(&tc, rtid, 0), ctx.vreg_spv[inst.dst], raw_id)
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.SlotStore {
+                let stid = inst.tid
+                let si_s = inst.imm
+                var sv = ctx.vreg_spv[inst.a]
+                if stid == TID_BOOL {
+                    let bv = sv
+                    sv = spv_alloc_id(&mod)
+                    spv_emit_op5(&mod.sec_fndef, SPV_OP_SELECT, spv_ty_u8(&tc), sv, bv, spv_const_u8(&tc, 1), spv_const_u8(&tc, 0))
+                }
+                spv_emit_op2(&mod.sec_fndef, SPV_OP_STORE, ctx.slot_vars[si_s], sv)
+                k += 1
+                continue
+            }
+
+            if op == IROp.Load || op == IROp.GpuLoadAS {
+                var disp: i64 = 0
+                if op == IROp.Load { disp = inst.imm }
+                let loaded = spv_load_fn_or_psb(&ctx, inst.a, disp, inst.tid)
+                spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, spv_ty(&tc, inst.tid, 0), ctx.vreg_spv[inst.dst], loaded)
+                k += 1
+                continue
+            }
+
+            if op == IROp.Store || op == IROp.GpuStoreAS {
+                var disp: i64 = 0
+                if op == IROp.Store { disp = inst.imm }
+                spv_store_fn_or_psb(&ctx, inst.a, disp, inst.b, inst.tid)
+                k += 1
+                continue
+            }
+
+            if op == IROp.Memcpy {
+                spv_emit_memcpy(&ctx, inst.a, inst.b, inst.imm)
+                k += 1
+                continue
+            }
+            if op == IROp.Memzero {
+                spv_emit_memzero(&ctx, inst.a, inst.imm)
+                k += 1
+                continue
+            }
+
+            // Arithmetic / Bitwise / Comparison / Cast / Select
+            if op >= IROp.Add && op <= IROp.SMulHi {
+                let d_id = ctx.vreg_spv[inst.dst]
+                let dtid = inst.tid
+                let dty  = spv_ty(&tc, dtid, 0)
+                let a_id = ctx.vreg_spv[inst.a]
+                let b_id = ctx.vreg_spv[inst.b]
+                if op == IROp.UMulHi || op == IROp.SMulHi {
+                    let pt = spv_alloc_id(&mod)
+                    spv_emit_op3(&mod.sec_types, SPV_OP_TYPE_STRUCT, pt, dty, dty)
+                    let ext_res = spv_alloc_id(&mod)
+                    var mul_op = SPV_OP_U_MUL_EXTENDED
+                    if op == IROp.SMulHi { mul_op = SPV_OP_S_MUL_EXTENDED }
+                    spv_emit_op4(&mod.sec_fndef, mul_op, pt, ext_res, a_id, b_id)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, dty, d_id, ext_res, 1)
+                } else {
+                    var sop = SPV_OP_I_ADD
+                    if op == IROp.Sub { sop = SPV_OP_I_SUB }
+                    else if op == IROp.Mul { sop = SPV_OP_I_MUL }
+                    else if op == IROp.SDiv { sop = SPV_OP_S_DIV }
+                    else if op == IROp.UDiv { sop = SPV_OP_U_DIV }
+                    else if op == IROp.SRem { sop = SPV_OP_S_REM }
+                    else if op == IROp.URem { sop = SPV_OP_U_MOD }
+                    else if op == IROp.And { if dtid == TID_BOOL { sop = SPV_OP_LOGICAL_AND } else { sop = SPV_OP_BITWISE_AND } }
+                    else if op == IROp.Or { if dtid == TID_BOOL { sop = SPV_OP_LOGICAL_OR } else { sop = SPV_OP_BITWISE_OR } }
+                    else if op == IROp.Xor { if dtid == TID_BOOL { sop = SPV_OP_LOGICAL_NOT_EQUAL } else { sop = SPV_OP_BITWISE_XOR } }
+                    else if op == IROp.Shl { sop = SPV_OP_SHIFT_LEFT_LOGICAL }
+                    else if op == IROp.Sar { sop = SPV_OP_SHIFT_RIGHT_ARITH }
+                    else if op == IROp.Shr { sop = SPV_OP_SHIFT_RIGHT_LOGICAL }
+                    spv_emit_op4(&mod.sec_fndef, sop, dty, d_id, a_id, b_id)
+                }
+                k += 1
+                continue
+            }
+
+            if op >= IROp.Neg && op <= IROp.Ror {
+                let d_id = ctx.vreg_spv[inst.dst]
+                let dtid = inst.tid
+                let dty  = spv_ty(&tc, dtid, 0)
+                let a_id = ctx.vreg_spv[inst.a]
+                if op == IROp.Neg {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_S_NEGATE, dty, d_id, a_id)
+                } else if op == IROp.BitNot {
+                    if dtid == TID_BOOL {
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_LOGICAL_NOT, dty, d_id, a_id)
+                    } else {
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_NOT, dty, d_id, a_id)
+                    }
+                } else if op == IROp.LNot {
+                    let atid = spv_vreg_tid_of(&ctx, inst.a)
+                    if atid == TID_BOOL {
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_LOGICAL_NOT, dty, d_id, a_id)
+                    } else {
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_I_EQUAL, spv_ty_bool(&tc), d_id, a_id, spv_const_int_for_tid(&tc, atid, 0))
+                    }
+                } else {
+                    // Rol / Ror lowered cleanly to masked shifts + OR
+                    let bits = type_sizeof(dtid) * 8
+                    let b_id = ctx.vreg_spv[inst.b]
+                    let c_mask = spv_const_int_for_tid(&tc, dtid, bits - 1)
+                    let c_bits = spv_const_int_for_tid(&tc, dtid, bits)
+                    let sh_m = spv_alloc_id(&mod)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_BITWISE_AND, dty, sh_m, b_id, c_mask)
+                    let inv_raw = spv_alloc_id(&mod)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_I_SUB, dty, inv_raw, c_bits, sh_m)
+                    let inv_m = spv_alloc_id(&mod)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_BITWISE_AND, dty, inv_m, inv_raw, c_mask)
+                    let p1 = spv_alloc_id(&mod)
+                    let p2 = spv_alloc_id(&mod)
+                    if op == IROp.Rol {
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, dty, p1, a_id, sh_m)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, dty, p2, a_id, inv_m)
+                    } else {
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, dty, p1, a_id, sh_m)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, dty, p2, a_id, inv_m)
+                    }
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_BITWISE_OR, dty, d_id, p1, p2)
+                }
+                k += 1
+                continue
+            }
+
+            if op >= IROp.Eq && op <= IROp.UGe {
+                let d_id = ctx.vreg_spv[inst.dst]
+                let bt   = spv_ty_bool(&tc)
+                let a_id = ctx.vreg_spv[inst.a]
+                let b_id = ctx.vreg_spv[inst.b]
+                let atid = spv_vreg_tid_of(&ctx, inst.a)
+                var cop = SPV_OP_I_EQUAL
+                if atid == TID_BOOL {
+                    if op == IROp.Ne { cop = SPV_OP_LOGICAL_NOT_EQUAL } else { cop = SPV_OP_LOGICAL_EQUAL }
+                } else {
+                    if op == IROp.Ne { cop = SPV_OP_I_NOT_EQUAL }
+                    else if op == IROp.SLt { cop = SPV_OP_S_LESS_THAN }
+                    else if op == IROp.SLe { cop = SPV_OP_S_LESS_THAN_EQUAL }
+                    else if op == IROp.SGt { cop = SPV_OP_S_GREATER_THAN }
+                    else if op == IROp.SGe { cop = SPV_OP_S_GREATER_THAN_EQUAL }
+                    else if op == IROp.ULt { cop = SPV_OP_U_LESS_THAN }
+                    else if op == IROp.ULe { cop = SPV_OP_U_LESS_THAN_EQUAL }
+                    else if op == IROp.UGt { cop = SPV_OP_U_GREATER_THAN }
+                    else if op == IROp.UGe { cop = SPV_OP_U_GREATER_THAN_EQUAL }
+                }
+                spv_emit_op4(&mod.sec_fndef, cop, bt, d_id, a_id, b_id)
+                k += 1
+                continue
+            }
+
+            if op >= IROp.FAdd && op <= IROp.FMax {
+                let d_id = ctx.vreg_spv[inst.dst]
+                let a_id = ctx.vreg_spv[inst.a]
+                var b_id: i64 = -1
+                if inst.b >= 0 { b_id = ctx.vreg_spv[inst.b] }
+                let fty = spv_ty(&tc, inst.tid, 0)
+                if op >= IROp.FEq && op <= IROp.FGe {
+                    let bt = spv_ty_bool(&tc)
+                    var fcop = SPV_OP_F_ORD_EQUAL
+                    if op == IROp.FNe { fcop = SPV_OP_F_UNORD_NOT_EQUAL }
+                    else if op == IROp.FLt { fcop = SPV_OP_F_ORD_LESS_THAN }
+                    else if op == IROp.FLe { fcop = SPV_OP_F_ORD_LESS_THAN_EQUAL }
+                    else if op == IROp.FGt { fcop = SPV_OP_F_ORD_GREATER_THAN }
+                    else if op == IROp.FGe { fcop = SPV_OP_F_ORD_GREATER_THAN_EQ }
+                    spv_emit_op4(&mod.sec_fndef, fcop, bt, d_id, a_id, b_id)
+                } else if op == IROp.FNeg {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_F_NEGATE, fty, d_id, a_id)
+                } else if op == IROp.FSqrt {
+                    spv_emit_op5(&mod.sec_fndef, SPV_OP_EXT_INST, fty, d_id, glsl_id, GLSL_SQRT, a_id)
+                } else if op == IROp.FMin || op == IROp.FMax {
+                    if g_fast_math == 0 {
+                        let cmp_id = spv_alloc_id(&mod)
+                        var cmp_op = SPV_OP_F_ORD_LESS_THAN
+                        if op == IROp.FMax { cmp_op = SPV_OP_F_ORD_GREATER_THAN }
+                        spv_emit_op4(&mod.sec_fndef, cmp_op, spv_ty_bool(&tc), cmp_id, a_id, b_id)
+                        spv_emit_op5(&mod.sec_fndef, SPV_OP_SELECT, fty, d_id, cmp_id, a_id, b_id)
+                    } else {
+                        var gop = GLSL_FMIN
+                        if op == IROp.FMax { gop = GLSL_FMAX }
+                        spv_op(&mod.sec_fndef, SPV_OP_EXT_INST, 7)
+                        spv_u32(&mod.sec_fndef, fty); spv_u32(&mod.sec_fndef, d_id)
+                        spv_u32(&mod.sec_fndef, glsl_id); spv_u32(&mod.sec_fndef, gop)
+                        spv_u32(&mod.sec_fndef, a_id); spv_u32(&mod.sec_fndef, b_id)
+                    }
+                } else {
+                    var fop = SPV_OP_F_ADD
+                    if op == IROp.FSub { fop = SPV_OP_F_SUB }
+                    else if op == IROp.FMul { fop = SPV_OP_F_MUL }
+                    else if op == IROp.FDiv { fop = SPV_OP_F_DIV }
+                    spv_emit_op4(&mod.sec_fndef, fop, fty, d_id, a_id, b_id)
+                    if g_fast_math == 0 && mod.vk_ver < 14 && (op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul) {
+                        spv_decorate0(&mod, d_id, SPV_DEC_NO_CONTRACTION)
+                    }
+                }
+                k += 1
+                continue
+            }
+
+            if op >= IROp.VSplat && op <= IROp.VFma {
+                let d_id = ctx.vreg_spv[inst.dst]
+                let vtid = inst.tid
+                let vty  = spv_ty(&tc, vtid, 0)
+                let is_vf = (vtid == TID_F32X4 || vtid == TID_F64X2)
+                let lanes = (vtid == TID_F32X4 || vtid == TID_I32X4 || vtid == TID_U32X4)
+                var nlanes: i64 = 2
+                var elem_tid = TID_F64
+                if vtid == TID_I64X2 { elem_tid = TID_I64 }
+                else if vtid == TID_F32X4 { elem_tid = TID_F32; nlanes = 4 }
+                else if vtid == TID_I32X4 { elem_tid = TID_I32; nlanes = 4 }
+                else if vtid == TID_U32X4 { elem_tid = TID_U32; nlanes = 4 }
+                let ety = spv_ty(&tc, elem_tid, 0)
+                let a_id = ctx.vreg_spv[inst.a]
+
+                if op == IROp.VSplat {
+                    spv_op(&mod.sec_fndef, SPV_OP_COMPOSITE_CONSTRUCT, 3 + nlanes)
+                    spv_u32(&mod.sec_fndef, vty); spv_u32(&mod.sec_fndef, d_id)
+                    var li: i64 = 0
+                    while li < nlanes { spv_u32(&mod.sec_fndef, a_id); li += 1 }
+                } else if op == IROp.VExtract {
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, d_id, a_id, inst.imm)
+                } else if op == IROp.VInsert {
+                    spv_emit_op5(&mod.sec_fndef, SPV_OP_COMPOSITE_INSERT, vty, d_id, ctx.vreg_spv[inst.b], a_id, inst.imm)
+                } else if op == IROp.VHAdd {
+                    let e0 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e0, a_id, 0)
+                    let e1 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e1, a_id, 1)
+                    var add_op = SPV_OP_I_ADD
+                    if is_vf { add_op = SPV_OP_F_ADD }
+                    if nlanes == 2 {
+                        spv_emit_op4(&mod.sec_fndef, add_op, ety, d_id, e0, e1)
+                    } else {
+                        let e2 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e2, a_id, 2)
+                        let e3 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e3, a_id, 3)
+                        let s01 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s01, e0, e1)
+                        let s23 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s23, e2, e3)
+                        spv_emit_op4(&mod.sec_fndef, add_op, ety, d_id, s01, s23)
+                    }
+                } else if op == IROp.VSqrt {
+                    spv_emit_op5(&mod.sec_fndef, SPV_OP_EXT_INST, vty, d_id, glsl_id, GLSL_SQRT, a_id)
+                } else if op == IROp.VFma {
+                    spv_op(&mod.sec_fndef, SPV_OP_EXT_INST, 8)
+                    spv_u32(&mod.sec_fndef, vty); spv_u32(&mod.sec_fndef, d_id)
+                    spv_u32(&mod.sec_fndef, glsl_id); spv_u32(&mod.sec_fndef, GLSL_FMA)
+                    spv_u32(&mod.sec_fndef, a_id); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.b]); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.aux])
+                } else {
+                    var vop = SPV_OP_I_ADD
+                    if op == IROp.VAdd { if is_vf { vop = SPV_OP_F_ADD } else { vop = SPV_OP_I_ADD } }
+                    else if op == IROp.VSub { if is_vf { vop = SPV_OP_F_SUB } else { vop = SPV_OP_I_SUB } }
+                    else if op == IROp.VMul { if is_vf { vop = SPV_OP_F_MUL } else { vop = SPV_OP_I_MUL } }
+                    else if op == IROp.VDiv { vop = SPV_OP_F_DIV }
+                    else if op == IROp.VAnd { vop = SPV_OP_BITWISE_AND }
+                    else if op == IROp.VOr  { vop = SPV_OP_BITWISE_OR }
+                    else if op == IROp.VXor { vop = SPV_OP_BITWISE_XOR }
+                    spv_emit_op4(&mod.sec_fndef, vop, vty, d_id, a_id, ctx.vreg_spv[inst.b])
+                }
+                let _unused_lanes = lanes
+                k += 1
+                continue
+            }
+
+            if op == IROp.Cast {
+                spv_emit_cast(&ctx, ctx.vreg_spv[inst.dst], ctx.vreg_spv[inst.a], inst.imm, inst.tid)
+                k += 1
+                continue
+            }
+
+            if op == IROp.Select {
+                let c_bool = spv_to_bool(&ctx, ctx.vreg_spv[inst.a], spv_vreg_tid_of(&ctx, inst.a))
+                spv_emit_op5(&mod.sec_fndef, SPV_OP_SELECT, spv_ty(&tc, inst.tid, 0), ctx.vreg_spv[inst.dst],
+                    c_bool, ctx.vreg_spv[inst.b], ctx.vreg_spv[inst.aux])
+                k += 1
+                continue
+            }
+
+            if op == IROp.GpuAssume {
+                if mod.vk_ver >= 14 && (inst.proof & PRF_ASSUME_REQUIRES) != 0 && (g_gpu_debug_flags & GPU_DBG_NO_ASSUME) == 0 {
+                    mod.need_caps = mod.need_caps | SPV_NEED_EXPECT_ASSUME
+                    let cb = spv_to_bool(&ctx, ctx.vreg_spv[inst.a], spv_vreg_tid_of(&ctx, inst.a))
+                    spv_emit_op1(&mod.sec_fndef, SPV_OP_ASSUME_TRUE_KHR, cb)
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+                if has_traps == 0 { k += 1; continue }
+                let ok_lbl = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
+                trap_cursor += 1
+                let bt = spv_ty_bool(&tc)
+                if op == IROp.BoundsTrap {
+                    let idx_u64 = spv_to_u64(&ctx, ctx.vreg_spv[inst.a], spv_vreg_tid_of(&ctx, inst.a))
+                    let len_u64 = spv_to_u64(&ctx, ctx.vreg_spv[inst.b], spv_vreg_tid_of(&ctx, inst.b))
+                    let oob = spv_alloc_id(&mod)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_U_GREATER_THAN_EQUAL, bt, oob, idx_u64, len_u64)
+                    spv_emit_strategy_a_trap(&ctx, oob, 1, inst.imm, idx_u64, len_u64, ok_lbl)
+                } else if op == IROp.NullTrap {
+                    let ptr_u64 = spv_to_u64(&ctx, ctx.vreg_spv[inst.a], spv_vreg_tid_of(&ctx, inst.a))
+                    let is_z = spv_alloc_id(&mod)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_I_EQUAL, bt, is_z, ptr_u64, spv_const_u64(&tc, 0))
+                    spv_emit_strategy_a_trap(&ctx, is_z, 2, inst.imm, spv_const_u64(&tc, 0), spv_const_u64(&tc, 0), ok_lbl)
+                } else {
+                    spv_emit_strategy_a_trap(&ctx, spv_const_bool(&tc, 1), inst.imm, inst.line, spv_const_u64(&tc, 0), spv_const_u64(&tc, 0), ok_lbl)
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.CfgSelMerge {
+                spv_emit_op2(&mod.sec_fndef, SPV_OP_SELECTION_MERGE, ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]], 0)
+                k += 1
+                continue
+            }
+            if op == IROp.CfgLoopMerge {
+                if !need_hdr_split {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_LOOP_MERGE, ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]], ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.aux]], 0)
+                }
+                k += 1
+                continue
+            }
+            if op == IROp.Jmp {
+                spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]])
+                k += 1
+                continue
+            }
+            if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform {
+                let c_bool = spv_to_bool(&ctx, ctx.vreg_spv[inst.a], spv_vreg_tid_of(&ctx, inst.a))
+                let tgt_lbl = ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]]
+                let fall_lbl = ctx.bb_entry_lbl[b + 1]
+                var is_nz = (op == IROp.BrNZ)
+                if op == IROp.GpuBrUniform { is_nz = (inst.aux == GPU_BRU_NZ) }
+                if is_nz {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, c_bool, tgt_lbl, fall_lbl)
+                } else {
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, c_bool, fall_lbl, tgt_lbl)
+                }
+                k += 1
+                continue
+            }
+            if op == IROp.Switch {
+                let sw = &g_sw_tbls[inst.imm]
+                let def_spv = ctx.bb_entry_lbl[g_gcfg_lbl_bb[sw.def_lbl]]
+                let stid = spv_vreg_tid_of(&ctx, inst.a)
+                let lit_words = (type_sizeof(stid) > 4)
+                var w_per_case: i64 = 2
+                if lit_words { w_per_case = 3 }
+                spv_op(&mod.sec_fndef, SPV_OP_SWITCH, 3 + sw.span * w_per_case)
+                spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.a])
+                spv_u32(&mod.sec_fndef, def_spv)
+                var sk: i64 = 0
+                while sk < sw.span {
+                    let cval = sw.min_val + sk
+                    if lit_words {
+                        let uv = cval as u64
+                        spv_u32(&mod.sec_fndef, (uv & 0xFFFFFFFFu64) as i64)
+                        spv_u32(&mod.sec_fndef, ((uv >> 32u64) & 0xFFFFFFFFu64) as i64)
+                    } else {
+                        spv_u32(&mod.sec_fndef, cval & 0xFFFFFFFF)
+                    }
+                    spv_u32(&mod.sec_fndef, ctx.bb_entry_lbl[g_gcfg_lbl_bb[g_sw_lbls[sw.entry_start + sk]]])
+                    sk += 1
+                }
+                k += 1
+                continue
+            }
+            if op == IROp.Ret {
+                spv_emit_op0(&mod.sec_fndef, SPV_OP_RETURN)
+                k += 1
+                continue
+            }
+
+            die_msg("unsupported IR opcode in SPIR-V compute backend")
+        }
+        b += 1
+    }
+    spv_emit_op0(&mod.sec_fndef, SPV_OP_FUNCTION_END)
+
+    // Populate ExecutionMode, EntryPoint, MemoryModel, Extensions, Capabilities
+    var wg_x = g_funcs[fi].gpu_wg_x
+    var wg_y = g_funcs[fi].gpu_wg_y
+    var wg_z = g_funcs[fi].gpu_wg_z
+    if wg_x > 0 {
+        if wg_y <= 0 { wg_y = 1 }
+        if wg_z <= 0 { wg_z = 1 }
+        spv_emit_op5(&mod.sec_execmode, SPV_OP_EXECUTION_MODE, fn_id, SPV_EM_LOCAL_SIZE, wg_x, wg_y, wg_z)
+    } else if mod.vk_ver >= 13 {
+        spv_ensure_wg_spec_consts(&tc)
+        spv_emit_op5(&mod.sec_execmode, SPV_OP_EXECUTION_MODE_ID, fn_id, SPV_EM_LOCAL_SIZE_ID, tc.spec_wg_x, tc.spec_wg_y, tc.spec_wg_z)
+    } else {
+        spv_emit_op5(&mod.sec_execmode, SPV_OP_EXECUTION_MODE, fn_id, SPV_EM_LOCAL_SIZE, 64, 1, 1)
+    }
+
+    if mod.vk_ver >= 14 && g_fast_math == 0 && (mod.uses_f32 != 0 || mod.uses_f64 != 0) {
+        mod.need_caps = mod.need_caps | SPV_NEED_FLOAT_CONTROLS2
+        let c0 = spv_const_u32(&tc, 0)
+        if mod.uses_f32 != 0 {
+            spv_emit_op4(&mod.sec_execmode, SPV_OP_EXECUTION_MODE_ID, fn_id, SPV_EM_FP_FAST_MATH_DEFAULT, spv_ty_f32(&tc), c0)
+        }
+        if mod.uses_f64 != 0 {
+            spv_emit_op4(&mod.sec_execmode, SPV_OP_EXECUTION_MODE_ID, fn_id, SPV_EM_FP_FAST_MATH_DEFAULT, spv_ty_f64(&tc), c0)
+        }
+    }
+
+    // OpEntryPoint GLCompute %fn_id "main" <iface_vars...>
+    let ep_name = "main"
+    let ep_wc = 3 + spv_str_words(4) + mod.iface_cnt
+    spv_op(&mod.sec_entry, SPV_OP_ENTRY_POINT, ep_wc)
+    spv_u32(&mod.sec_entry, SPV_EXEC_GL_COMPUTE)
+    spv_u32(&mod.sec_entry, fn_id)
+    spv_emit_str(&mod.sec_entry, ep_name, 4)
+    var iv_i: i64 = 0
+    while iv_i < mod.iface_cnt {
+        spv_u32(&mod.sec_entry, mod.iface_vars[iv_i])
+        iv_i += 1
+    }
+
+    // OpMemoryModel PhysicalStorageBuffer64 Vulkan
+    spv_emit_op2(&mod.sec_memmodel, SPV_OP_MEMORY_MODEL, SPV_ADDR_PSB64, SPV_MM_VULKAN)
+
+    // OpCapability & OpExtension
+    spv_emit_cap(&mod, SPV_CAP_SHADER)
+    if (mod.need_caps & SPV_NEED_INT64) != 0              { spv_emit_cap(&mod, SPV_CAP_INT64) }
+    if (mod.need_caps & SPV_NEED_FLOAT64) != 0            { spv_emit_cap(&mod, SPV_CAP_FLOAT64) }
+    if (mod.need_caps & SPV_NEED_FLOAT16) != 0            { spv_emit_cap(&mod, SPV_CAP_FLOAT16) }
+    if (mod.need_caps & SPV_NEED_INT16) != 0              { spv_emit_cap(&mod, SPV_CAP_INT16) }
+    if (mod.need_caps & SPV_NEED_INT8) != 0               { spv_emit_cap(&mod, SPV_CAP_INT8) }
+    if (mod.need_caps & SPV_NEED_PC16) != 0               { spv_emit_cap(&mod, SPV_CAP_PC_16BIT) }
+    if (mod.need_caps & SPV_NEED_PC8) != 0                { spv_emit_cap(&mod, SPV_CAP_PC_8BIT) }
+    if (mod.need_caps & SPV_NEED_GROUP_NON_UNIFORM) != 0  { spv_emit_cap(&mod, SPV_CAP_GROUP_NON_UNIFORM) }
+    if (mod.need_caps & SPV_NEED_VMM) != 0 {
+        spv_emit_cap(&mod, SPV_CAP_VMM)
+        spv_emit_cap(&mod, SPV_CAP_VMM_DEVICE_SCOPE)
+    }
+    if (mod.need_caps & SPV_NEED_PSB) != 0                { spv_emit_cap(&mod, SPV_CAP_PSB_ADDRESSES) }
+    if (mod.need_caps & SPV_NEED_FLOAT_CONTROLS2) != 0 {
+        spv_emit_cap(&mod, SPV_CAP_FLOAT_CONTROLS2)
+        spv_emit_ext_str(&mod, "SPV_KHR_float_controls2")
+    }
+    if (mod.need_caps & SPV_NEED_EXPECT_ASSUME) != 0 {
+        spv_emit_cap(&mod, SPV_CAP_EXPECT_ASSUME_KHR)
+        spv_emit_ext_str(&mod, "SPV_KHR_expect_assume")
+    }
+
+    var out_buf: Buf
+    spv_mod_finalize(&mod, &out_buf)
+
+    var blob: SpvKernelBlob
+    blob.fn_idx     = fi
+    blob.vk_ver     = vk_ver
+    blob.spv_ver    = mod.spv_ver
+    blob.cap_lo     = GPU_CAP_LO_BDA_64 | GPU_CAP_LO_VULKAN_MEM_MODEL | GPU_CAP_LO_VMM_DEVICE_SCOPE | GPU_CAP_LO_SCALAR_BLOCK_LAYOUT
+    blob.cap_hi     = 0u64
+    blob.pc_size    = abi.pc_size
+    blob.pc_spilled = abi.pc_spilled
+    blob.trap_off   = abi.trap_off
+    blob.wg_x       = g_funcs[fi].gpu_wg_x
+    blob.wg_y       = g_funcs[fi].gpu_wg_y
+    blob.wg_z       = g_funcs[fi].gpu_wg_z
+    blob.byte_len   = out_buf.len
+    blob.bytes      = mmap_alloc_buf(out_buf.len, 1)
+    mem_copy(blob.bytes, out_buf.data, out_buf.len)
+    spv_blob_push(&blob)
+
+    spv_buf_free(&out_buf)
+    sys_munmap(ctx.trap_ok_lbls as *u8, align_up((ctx.trap_ok_total + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_entry_lbl as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_exit_lbl as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_body_lbl as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_trap_off as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_trap_cnt as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.slot_vars as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.vreg_spv as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vreg_tid as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_is_local, align_up(vc_sz * sizeof(u8), 4096))
+    sys_munmap(ctx.vloc_slot as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_off as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_dyn_idx as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_dyn_stride as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vscale_src as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vscale_stride as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    spv_push_abi_free(&abi)
+    spv_types_free(&tc)
+    spv_mod_free(&mod)
+}

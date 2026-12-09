@@ -41,7 +41,7 @@ fn main() -> i64 { return 0 }
 EOF
 
 "$FICSHC" --check --debug-gpu=ir,verify "$TMP/coords_all.fsc" 2>"$TMP/coords_ir.txt"
-"$FICSHC" --gpu=vulkan:1.4 --gpu-emit-only --debug-gpu=ir,verify "$TMP/coords_all.fsc" 2>"$TMP/coords_emit.txt"
+"$FICSHC" --gpu=vulkan:1.4 --gpu-emit-only --gpu-emit-dir="$TMP" --debug-gpu=ir,verify "$TMP/coords_all.fsc" 2>"$TMP/coords_emit.txt"
 grep -q "@kernel fn all_coords" "$TMP/coords_ir.txt"
 if grep -qE "^\s+call\b" "$TMP/coords_ir.txt"; then
     echo "FAIL: residual call remained in all_coords IR after Phase G0 inlining"

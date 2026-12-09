@@ -1,0 +1,247 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - SPIR-V 11-Section Binary Stream Assembler
+
+import core.config
+import core.mem_io
+import spirv.spv_defs
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct SpvMod {
+    // 11 canonical SPIR-V module sections (Spec §2.4)
+    sec_cap: Buf,
+    sec_ext: Buf,
+    sec_extinst: Buf,
+    sec_memmodel: Buf,
+    sec_entry: Buf,
+    sec_execmode: Buf,
+    sec_debug: Buf,
+    sec_annot: Buf,
+    sec_types: Buf,
+    sec_fndecl: Buf,
+    sec_fndef: Buf,
+
+    next_id: i64,
+    vk_ver: i64,
+    spv_ver: i64,
+    need_caps: i64,
+    uses_f32: i64,
+    uses_f64: i64,
+    uses_f16: i64,
+    glsl_ext_id: i64,
+
+    // Interface variables for OpEntryPoint
+    iface_vars: *i64,
+    iface_cap: i64,
+    iface_cnt: i64,
+}
+
+fn spv_mod_init(m: *SpvMod, vk_ver: i64) {
+    buf_init(&m.sec_cap, 256)
+    buf_init(&m.sec_ext, 256)
+    buf_init(&m.sec_extinst, 128)
+    buf_init(&m.sec_memmodel, 64)
+    buf_init(&m.sec_entry, 256)
+    buf_init(&m.sec_execmode, 256)
+    buf_init(&m.sec_debug, 512)
+    buf_init(&m.sec_annot, 1024)
+    buf_init(&m.sec_types, 2048)
+    buf_init(&m.sec_fndecl, 64)
+    buf_init(&m.sec_fndef, 4096)
+
+    m.next_id = 1
+    m.vk_ver = vk_ver
+    if vk_ver >= 13 { m.spv_ver = SPV_VER_1_6 }
+    else if vk_ver == 12 { m.spv_ver = SPV_VER_1_5 }
+    else if vk_ver == 11 { m.spv_ver = SPV_VER_1_3 }
+    else { m.spv_ver = SPV_VER_1_0 }
+
+    m.need_caps = SPV_NEED_INT64 | SPV_NEED_VMM | SPV_NEED_PSB
+    m.uses_f32 = 0
+    m.uses_f64 = 0
+    m.uses_f16 = 0
+    m.glsl_ext_id = 0
+
+    m.iface_cap = 32
+    m.iface_cnt = 0
+    m.iface_vars = mmap_alloc_buf(m.iface_cap, sizeof(i64)) as *i64
+}
+
+fn spv_buf_free(b: *Buf) {
+    if b.data != null && b.cap > 0 {
+        sys_munmap(b.data, b.cap)
+    }
+    b.data = null
+    b.len = 0
+    b.cap = 0
+}
+
+fn spv_mod_free(m: *SpvMod) {
+    spv_buf_free(&m.sec_cap)
+    spv_buf_free(&m.sec_ext)
+    spv_buf_free(&m.sec_extinst)
+    spv_buf_free(&m.sec_memmodel)
+    spv_buf_free(&m.sec_entry)
+    spv_buf_free(&m.sec_execmode)
+    spv_buf_free(&m.sec_debug)
+    spv_buf_free(&m.sec_annot)
+    spv_buf_free(&m.sec_types)
+    spv_buf_free(&m.sec_fndecl)
+    spv_buf_free(&m.sec_fndef)
+    if m.iface_vars != null {
+        sys_munmap(m.iface_vars as *u8, align_up(m.iface_cap * sizeof(i64), 4096))
+        m.iface_vars = null
+    }
+}
+
+@inline(always)
+fn spv_alloc_id(m: *SpvMod) -> i64 {
+    let id = m.next_id
+    m.next_id = id + 1
+    return id
+}
+
+fn spv_add_iface_var(m: *SpvMod, var_id: i64) {
+    var i: i64 = 0
+    while i < m.iface_cnt {
+        if m.iface_vars[i] == var_id { return }
+        i += 1
+    }
+    if m.iface_cnt >= m.iface_cap {
+        m.iface_vars = mmap_grow_buf(m.iface_vars as *u8, m.iface_cap, sizeof(i64), m.iface_cnt + 1, &m.iface_cap) as *i64
+    }
+    m.iface_vars[m.iface_cnt] = var_id
+    m.iface_cnt += 1
+}
+
+@inline(always)
+fn spv_u32(b: *Buf, w: i64) {
+    buf_u32(b, w)
+}
+
+@inline(always)
+fn spv_op(b: *Buf, opcode: i64, wc: i64) {
+    buf_u32(b, ((wc & 0xFFFF) << 16) | (opcode & 0xFFFF))
+}
+
+fn spv_str_words(slen: i64) -> i64 {
+    return (slen + 4) / 4
+}
+
+fn spv_emit_str(b: *Buf, s: *const u8, slen: i64) {
+    let nwords = spv_str_words(slen)
+    var w: i64 = 0
+    while w < nwords {
+        var packed: i64 = 0
+        var bi: i64 = 0
+        while bi < 4 {
+            let idx = w * 4 + bi
+            if idx < slen {
+                packed = packed | ((s[idx] as i64) << (bi * 8))
+            }
+            bi += 1
+        }
+        buf_u32(b, packed)
+        w += 1
+    }
+}
+
+fn spv_emit_op0(b: *Buf, opcode: i64) {
+    spv_op(b, opcode, 1)
+}
+
+fn spv_emit_op1(b: *Buf, opcode: i64, a0: i64) {
+    spv_op(b, opcode, 2); spv_u32(b, a0)
+}
+
+fn spv_emit_op2(b: *Buf, opcode: i64, a0: i64, a1: i64) {
+    spv_op(b, opcode, 3); spv_u32(b, a0); spv_u32(b, a1)
+}
+
+fn spv_emit_op3(b: *Buf, opcode: i64, a0: i64, a1: i64, a2: i64) {
+    spv_op(b, opcode, 4); spv_u32(b, a0); spv_u32(b, a1); spv_u32(b, a2)
+}
+
+fn spv_emit_op4(b: *Buf, opcode: i64, a0: i64, a1: i64, a2: i64, a3: i64) {
+    spv_op(b, opcode, 5); spv_u32(b, a0); spv_u32(b, a1); spv_u32(b, a2); spv_u32(b, a3)
+}
+
+fn spv_emit_op5(b: *Buf, opcode: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) {
+    spv_op(b, opcode, 6); spv_u32(b, a0); spv_u32(b, a1); spv_u32(b, a2); spv_u32(b, a3); spv_u32(b, a4)
+}
+
+fn spv_decorate0(m: *SpvMod, target: i64, dec: i64) {
+    spv_emit_op2(&m.sec_annot, SPV_OP_DECORATE, target, dec)
+}
+
+fn spv_decorate1(m: *SpvMod, target: i64, dec: i64, val: i64) {
+    spv_emit_op3(&m.sec_annot, SPV_OP_DECORATE, target, dec, val)
+}
+
+fn spv_member_decorate1(m: *SpvMod, struct_ty: i64, member: i64, dec: i64, val: i64) {
+    spv_emit_op4(&m.sec_annot, SPV_OP_MEMBER_DECORATE, struct_ty, member, dec, val)
+}
+
+fn spv_name(m: *SpvMod, target: i64, s: *const u8, slen: i64) {
+    if g_emit_debug == 0 || s == null || slen <= 0 { return }
+    spv_op(&m.sec_debug, SPV_OP_NAME, 2 + spv_str_words(slen))
+    spv_u32(&m.sec_debug, target)
+    spv_emit_str(&m.sec_debug, s, slen)
+}
+
+fn spv_use_glsl(m: *SpvMod) -> i64 {
+    if m.glsl_ext_id != 0 { return m.glsl_ext_id }
+    let id = spv_alloc_id(m)
+    m.glsl_ext_id = id
+    let ename = "GLSL.std.450"
+    let elen = 12
+    spv_op(&m.sec_extinst, SPV_OP_EXT_INST_IMPORT, 2 + spv_str_words(elen))
+    spv_u32(&m.sec_extinst, id)
+    spv_emit_str(&m.sec_extinst, ename, elen)
+    return id
+}
+
+fn spv_emit_cap(m: *SpvMod, cap: i64) {
+    spv_emit_op1(&m.sec_cap, SPV_OP_CAPABILITY, cap)
+}
+
+fn spv_emit_ext_str(m: *SpvMod, s: *const u8) {
+    let slen = cstr_len(s)
+    spv_op(&m.sec_ext, SPV_OP_EXTENSION, 1 + spv_str_words(slen))
+    spv_emit_str(&m.sec_ext, s, slen)
+}
+
+fn spv_mod_finalize(m: *SpvMod, out: *Buf) {
+    buf_init(out, m.sec_types.len + m.sec_fndef.len + 1024)
+    buf_u32(out, SPV_MAGIC)
+    buf_u32(out, m.spv_ver)
+    buf_u32(out, 0x46530000) // 'FS' generator word
+    buf_u32(out, m.next_id)
+    buf_u32(out, 0)
+
+    if m.sec_cap.len > 0      { buf_bytes(out, m.sec_cap.data, m.sec_cap.len) }
+    if m.sec_ext.len > 0      { buf_bytes(out, m.sec_ext.data, m.sec_ext.len) }
+    if m.sec_extinst.len > 0  { buf_bytes(out, m.sec_extinst.data, m.sec_extinst.len) }
+    if m.sec_memmodel.len > 0 { buf_bytes(out, m.sec_memmodel.data, m.sec_memmodel.len) }
+    if m.sec_entry.len > 0    { buf_bytes(out, m.sec_entry.data, m.sec_entry.len) }
+    if m.sec_execmode.len > 0 { buf_bytes(out, m.sec_execmode.data, m.sec_execmode.len) }
+    if m.sec_debug.len > 0    { buf_bytes(out, m.sec_debug.data, m.sec_debug.len) }
+    if m.sec_annot.len > 0    { buf_bytes(out, m.sec_annot.data, m.sec_annot.len) }
+    if m.sec_types.len > 0    { buf_bytes(out, m.sec_types.data, m.sec_types.len) }
+    if m.sec_fndecl.len > 0   { buf_bytes(out, m.sec_fndecl.data, m.sec_fndecl.len) }
+    if m.sec_fndef.len > 0    { buf_bytes(out, m.sec_fndef.data, m.sec_fndef.len) }
+}
