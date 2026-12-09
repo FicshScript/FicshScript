@@ -145,6 +145,17 @@ for mode in fast strict; do
 done
 rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_* build/opt_multidef_* build/test_mem_move_overlap_*
 echo "  ok: ConstI-skip and multi-def optimizer & mem_move_bytes overlap regressions passed across -O0..-Oz (fast & strict)"
+for mode in off fast strict; do
+    for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
+        for il in off 2 4; do
+            ./build/ficshc $ol --memory=$mode --interleave=$il tests/opt/opt_interleave_levels.fsc -o build/opt_interleave_levels
+            ./build/opt_interleave_levels
+        done
+    done
+done
+rm -f build/opt_interleave_levels
+python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_interleave
+echo "  ok: loop interleaving (forced x2 and x4 against the oracles, remainders, bail cases, first-fault trap order, interleave counts) passed across -O0..-Oz and off/fast/strict"
 for mode in strict provenance; do
     ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_opt_range_version_pat_a_fail.fsc -o "build/test_opt_rv_pata_${mode}"
     "./build/test_opt_rv_pata_${mode}"

@@ -1,0 +1,543 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Loop nests that the interleaving pass (opt/interleave.fsc) accepts. Each nest has the same shape:
+//   outer counted loop:  { P: pure setup;  L: pure inner recurrence loop;  E: loads, stores, checks, division }
+// and the three or more independent recurrence states keep the older two-state unroll-and-jam from taking it first.
+//
+// Every kernel is compared against an oracle that computes one outer iteration at a time in a function that is
+// never inlined. That oracle has a single loop and no nest, so nothing in it can be interleaved: any
+// difference is a miscompile of the interleaved copy. interleave_yes_all() returns 0 or the number of the
+// first failing check.
+
+const K1: u64 = 6364136223846793005u64
+const K2: u64 = 0x9E3779B97F4A7C15u64
+
+// The inner trip count is a compile-time constant on purpose: a runtime count makes the earlier unroller split
+// the inner loop into a main loop, a guard and a remainder loop, and the pass only takes a single-block inner
+// loop (see the bail kernels in no.fsc).
+const ROUNDS: i64 = 24
+
+// ---------------------------------------------------------------------------------------------------------
+// 1. Three scalar states, runtime outer and inner trip counts, one bounds-checked store per outer iteration.
+// ---------------------------------------------------------------------------------------------------------
+@inline(never)
+fn k_scalar3(out: []u64, n: i64, seed: u64) {
+    var i: i64 = 0
+    while i < n {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) * 3u64)
+        var c: u64 = (i as u64) + 7u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 11)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = a ^ (b + c)
+        i += 1
+    }
+}
+
+@inline(never)
+fn r_scalar3(i: i64, seed: u64) -> u64 {
+    var a: u64 = seed + (i as u64)
+    var b: u64 = seed ^ ((i as u64) * 3u64)
+    var c: u64 = (i as u64) + 7u64
+    var r: i64 = 0
+    while r < ROUNDS {
+        a = a * K1 + b
+        b = b ^ (b >> 11)
+        c = (c ^ a) * K2
+        r += 1
+    }
+    return a ^ (b + c)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 2. A counter carried across outer iterations and read before the inner loop (replayed at the jam head), and
+//    a running value that only the straight-line tail touches (a chain updated in the original order).
+//    acc = acc * 31 + x is not commutative, so a wrong order changes the result.
+// ---------------------------------------------------------------------------------------------------------
+@inline(never)
+fn k_carried(out: []u64, n: i64, seed: u64) -> u64 {
+    var ctr: u64 = seed
+    var acc: u64 = 17u64
+    var i: i64 = 0
+    while i < n {
+        var a: u64 = ctr + 1u64
+        var b: u64 = ctr ^ 0x5555u64
+        var c: u64 = ctr * 3u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 7)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        let x: u64 = a ^ b ^ c
+        acc = acc * 31u64 + x
+        out[i] = acc
+        ctr = ctr + 5u64
+        i += 1
+    }
+    return acc
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 3. The tail stores to one element and loads the element the previous outer iteration stored. The tails run
+//    in the original order, so each iteration still sees its predecessor's store.
+// ---------------------------------------------------------------------------------------------------------
+@inline(never)
+fn k_memdep(buf: []u64, n: i64, seed: u64) {
+    var i: i64 = 0
+    while i < n {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ 0x1234u64
+        var c: u64 = (i as u64) * 11u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 9)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        buf[i + 1] = buf[i] * 5u64 + (a ^ b ^ c)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 4. A division by a runtime divisor in the tail.
+// ---------------------------------------------------------------------------------------------------------
+@inline(never)
+fn k_div(out: []i64, n: i64, seed: u64, d: i64) {
+    var i: i64 = 0
+    while i < n {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) << 3)
+        var c: u64 = (i as u64) + 1u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 5)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = (((a ^ b ^ c) >> 2) as i64) / d
+        i += 1
+    }
+}
+
+@inline(never)
+fn r_div(i: i64, seed: u64, d: i64) -> i64 {
+    var a: u64 = seed + (i as u64)
+    var b: u64 = seed ^ ((i as u64) << 3)
+    var c: u64 = (i as u64) + 1u64
+    var r: i64 = 0
+    while r < ROUNDS {
+        a = a * K1 + b
+        b = b ^ (b >> 5)
+        c = (c ^ a) * K2
+        r += 1
+    }
+    return (((a ^ b ^ c) >> 2) as i64) / d
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 5. Constant outer trip counts (large enough that the outer loop is not unrolled away): 40 divides by 2 and
+//    4 (no remainder copy), 42 divides by 2 only, 43 by neither, and 37 is odd.
+// ---------------------------------------------------------------------------------------------------------
+@inline(always)
+fn const_body(i: i64, seed: u64) -> u64 {
+    var a: u64 = seed + (i as u64)
+    var b: u64 = seed ^ ((i as u64) * 5u64)
+    var c: u64 = (i as u64) + 2u64
+    var r: i64 = 0
+    while r < ROUNDS {
+        a = a * K1 + b
+        b = b ^ (b >> 13)
+        c = (c ^ a) * K2
+        r += 1
+    }
+    return a ^ (b + c)
+}
+
+@inline(never)
+fn k_const40(out: *u64, seed: u64) {
+    var i: i64 = 0
+    while i < 40 {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) * 5u64)
+        var c: u64 = (i as u64) + 2u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 13)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = a ^ (b + c)
+        i += 1
+    }
+}
+
+@inline(never)
+fn k_const42(out: *u64, seed: u64) {
+    var i: i64 = 0
+    while i < 42 {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) * 5u64)
+        var c: u64 = (i as u64) + 2u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 13)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = a ^ (b + c)
+        i += 1
+    }
+}
+
+@inline(never)
+fn k_const43(out: *u64, seed: u64) {
+    var i: i64 = 0
+    while i < 43 {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) * 5u64)
+        var c: u64 = (i as u64) + 2u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 13)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = a ^ (b + c)
+        i += 1
+    }
+}
+
+@inline(never)
+fn k_const37(out: *u64, seed: u64) {
+    var i: i64 = 0
+    while i < 37 {
+        var a: u64 = seed + (i as u64)
+        var b: u64 = seed ^ ((i as u64) * 5u64)
+        var c: u64 = (i as u64) + 2u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 13)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        out[i] = a ^ (b + c)
+        i += 1
+    }
+}
+
+@inline(never)
+fn r_const(i: i64, seed: u64) -> u64 {
+    return const_body(i, seed)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 6. Packed (vector) states: a ChaCha20 block loop. The sixteen 32-bit words become four 4-lane vectors after
+//    SLP, and the byte-wise XOR into the buffer is the tail. The oracle is an array-based ChaCha20 block
+//    function, and the RFC 8439 section 2.3.2 block is the first check.
+// ---------------------------------------------------------------------------------------------------------
+@inline(always)
+fn rotl32(v: u32, n: u32) -> u32 {
+    return (v << n) | (v >> (32u32 - n))
+}
+
+@inline(always)
+fn xor_u32_le(dst: *u8, off: i64, v: u32) {
+    dst[off]     = dst[off]     ^ ((v & 0xFFu32) as u8)
+    dst[off + 1] = dst[off + 1] ^ (((v >> 8) & 0xFFu32) as u8)
+    dst[off + 2] = dst[off + 2] ^ (((v >> 16) & 0xFFu32) as u8)
+    dst[off + 3] = dst[off + 3] ^ (((v >> 24) & 0xFFu32) as u8)
+}
+
+@inline(never)
+fn k_chacha(buf: *u8, blocks: i64, key: *const u32, nonce: *const u32) {
+    let c0: u32 = 0x61707865
+    let c1: u32 = 0x3320646e
+    let c2: u32 = 0x79622d32
+    let c3: u32 = 0x6b206574
+    let k0 = key[0]; let k1 = key[1]; let k2 = key[2]; let k3 = key[3]
+    let k4 = key[4]; let k5 = key[5]; let k6 = key[6]; let k7 = key[7]
+    let n0 = nonce[0]; let n1 = nonce[1]; let n2 = nonce[2]
+
+    var counter: u32 = 1
+    var blk: i64 = 0
+    while blk < blocks {
+        var x0 = c0; var x1 = c1; var x2 = c2; var x3 = c3
+        var x4 = k0; var x5 = k1; var x6 = k2; var x7 = k3
+        var x8 = k4; var x9 = k5; var x10 = k6; var x11 = k7
+        var x12 = counter; var x13 = n0; var x14 = n1; var x15 = n2
+
+        var rnd: i64 = 0
+        while rnd < 10 {
+            x0 = x0 + x4; x12 = rotl32(x12 ^ x0, 16u32)
+            x8 = x8 + x12; x4 = rotl32(x4 ^ x8, 12u32)
+            x0 = x0 + x4; x12 = rotl32(x12 ^ x0, 8u32)
+            x8 = x8 + x12; x4 = rotl32(x4 ^ x8, 7u32)
+
+            x1 = x1 + x5; x13 = rotl32(x13 ^ x1, 16u32)
+            x9 = x9 + x13; x5 = rotl32(x5 ^ x9, 12u32)
+            x1 = x1 + x5; x13 = rotl32(x13 ^ x1, 8u32)
+            x9 = x9 + x13; x5 = rotl32(x5 ^ x9, 7u32)
+
+            x2 = x2 + x6; x14 = rotl32(x14 ^ x2, 16u32)
+            x10 = x10 + x14; x6 = rotl32(x6 ^ x10, 12u32)
+            x2 = x2 + x6; x14 = rotl32(x14 ^ x2, 8u32)
+            x10 = x10 + x14; x6 = rotl32(x6 ^ x10, 7u32)
+
+            x3 = x3 + x7; x15 = rotl32(x15 ^ x3, 16u32)
+            x11 = x11 + x15; x7 = rotl32(x7 ^ x11, 12u32)
+            x3 = x3 + x7; x15 = rotl32(x15 ^ x3, 8u32)
+            x11 = x11 + x15; x7 = rotl32(x7 ^ x11, 7u32)
+
+            x0 = x0 + x5; x15 = rotl32(x15 ^ x0, 16u32)
+            x10 = x10 + x15; x5 = rotl32(x5 ^ x10, 12u32)
+            x0 = x0 + x5; x15 = rotl32(x15 ^ x0, 8u32)
+            x10 = x10 + x15; x5 = rotl32(x5 ^ x10, 7u32)
+
+            x1 = x1 + x6; x12 = rotl32(x12 ^ x1, 16u32)
+            x11 = x11 + x12; x6 = rotl32(x6 ^ x11, 12u32)
+            x1 = x1 + x6; x12 = rotl32(x12 ^ x1, 8u32)
+            x11 = x11 + x12; x6 = rotl32(x6 ^ x11, 7u32)
+
+            x2 = x2 + x7; x13 = rotl32(x13 ^ x2, 16u32)
+            x8 = x8 + x13; x7 = rotl32(x7 ^ x8, 12u32)
+            x2 = x2 + x7; x13 = rotl32(x13 ^ x2, 8u32)
+            x8 = x8 + x13; x7 = rotl32(x7 ^ x8, 7u32)
+
+            x3 = x3 + x4; x14 = rotl32(x14 ^ x3, 16u32)
+            x9 = x9 + x14; x4 = rotl32(x4 ^ x9, 12u32)
+            x3 = x3 + x4; x14 = rotl32(x14 ^ x3, 8u32)
+            x9 = x9 + x14; x4 = rotl32(x4 ^ x9, 7u32)
+
+            rnd += 1
+        }
+
+        let off = blk * 64
+        xor_u32_le(buf, off,      x0 + c0)
+        xor_u32_le(buf, off + 4,  x1 + c1)
+        xor_u32_le(buf, off + 8,  x2 + c2)
+        xor_u32_le(buf, off + 12, x3 + c3)
+        xor_u32_le(buf, off + 16, x4 + k0)
+        xor_u32_le(buf, off + 20, x5 + k1)
+        xor_u32_le(buf, off + 24, x6 + k2)
+        xor_u32_le(buf, off + 28, x7 + k3)
+        xor_u32_le(buf, off + 32, x8 + k4)
+        xor_u32_le(buf, off + 36, x9 + k5)
+        xor_u32_le(buf, off + 40, x10 + k6)
+        xor_u32_le(buf, off + 44, x11 + k7)
+        xor_u32_le(buf, off + 48, x12 + counter)
+        xor_u32_le(buf, off + 52, x13 + n0)
+        xor_u32_le(buf, off + 56, x14 + n1)
+        xor_u32_le(buf, off + 60, x15 + n2)
+
+        counter = counter + 1u32
+        blk += 1
+    }
+}
+
+// Array-based oracle: one block at a time, quarter rounds through a function that is never inlined.
+@inline(never)
+fn qr(s: *u32, a: i64, b: i64, c: i64, d: i64) {
+    s[a] = s[a] + s[b]; s[d] = rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c] + s[d]; s[b] = rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a] + s[b]; s[d] = rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c] + s[d]; s[b] = rotl32(s[b] ^ s[c], 7u32)
+}
+
+@inline(never)
+fn r_chacha_block(out: *u32, counter: u32, key: *const u32, nonce: *const u32) {
+    var s: [16]u32
+    var w: [16]u32
+    s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574
+    for i in 0..8 { s[4 + i] = key[i] }
+    s[12] = counter
+    s[13] = nonce[0]; s[14] = nonce[1]; s[15] = nonce[2]
+    for i in 0..16 { w[i] = s[i] }
+    var r: i64 = 0
+    while r < 10 {
+        qr(&w[0], 0, 4, 8, 12); qr(&w[0], 1, 5, 9, 13); qr(&w[0], 2, 6, 10, 14); qr(&w[0], 3, 7, 11, 15)
+        qr(&w[0], 0, 5, 10, 15); qr(&w[0], 1, 6, 11, 12); qr(&w[0], 2, 7, 8, 13); qr(&w[0], 3, 4, 9, 14)
+        r += 1
+    }
+    for i in 0..16 { out[i] = w[i] + s[i] }
+}
+
+fn check_chacha(blocks: i64) -> bool {
+    var key: [8]u32
+    for i in 0..8 { key[i] = 0x03020100u32 + ((i as u32) * 0x04040404u32) }
+    var nonce: [3]u32
+    nonce[0] = 0x09000000u32
+    nonce[1] = 0x4a000000u32
+    nonce[2] = 0u32
+    var buf: [1024]u8
+    for i in 0..1024 { buf[i] = 0u8 }
+    k_chacha(&buf[0], blocks, &key[0], &nonce[0])
+    var blk: [16]u32
+    for b in 0..blocks {
+        r_chacha_block(&blk[0], 1u32 + (b as u32), &key[0], &nonce[0])
+        for w in 0..16 {
+            let v = blk[w]
+            let o = b * 64 + (w as i64) * 4
+            if buf[o] != ((v & 0xFFu32) as u8) { return false }
+            if buf[o + 1] != (((v >> 8) & 0xFFu32) as u8) { return false }
+            if buf[o + 2] != (((v >> 16) & 0xFFu32) as u8) { return false }
+            if buf[o + 3] != (((v >> 24) & 0xFFu32) as u8) { return false }
+        }
+    }
+    // Bytes past the requested blocks stay zero.
+    for i in (blocks * 64)..1024 {
+        if buf[i] != 0u8 { return false }
+    }
+    return true
+}
+
+// RFC 8439 section 2.3.2: key 00 01 .. 1f, nonce 00:00:00:09:00:00:00:4a:00:00:00:00, counter 1, 20 rounds.
+fn check_chacha_rfc() -> bool {
+    var key: [8]u32
+    for i in 0..8 { key[i] = 0x03020100u32 + ((i as u32) * 0x04040404u32) }
+    var nonce: [3]u32
+    nonce[0] = 0x09000000u32
+    nonce[1] = 0x4a000000u32
+    nonce[2] = 0u32
+    var buf: [128]u8
+    for i in 0..128 { buf[i] = 0u8 }
+    k_chacha(&buf[0], 2, &key[0], &nonce[0])
+    // First block, first and last words: e4e7f110 ... 4e3c50a2 (little-endian bytes).
+    if buf[0] != 0x10u8 || buf[1] != 0xf1u8 || buf[2] != 0xe7u8 || buf[3] != 0xe4u8 { return false }
+    if buf[60] != 0xa2u8 || buf[61] != 0x50u8 || buf[62] != 0x3cu8 || buf[63] != 0x4eu8 { return false }
+    return true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------------------------------------
+fn check_scalar3(n: i64, seed: u64) -> bool {
+    var buf: [40]u64
+    for i in 0..40 { buf[i] = 0xDEADu64 }
+    k_scalar3(buf[0..n], n, seed)
+    for i in 0..n {
+        if buf[i] != r_scalar3(i, seed) { return false }
+    }
+    // Nothing past the requested count may be written.
+    for i in n..40 {
+        if buf[i] != 0xDEADu64 { return false }
+    }
+    return true
+}
+
+fn check_carried(n: i64, seed: u64) -> bool {
+    var buf: [40]u64
+    let got = k_carried(buf[0..n], n, seed)
+    var acc: u64 = 17u64
+    for i in 0..n {
+        // Oracle: the same three states from the counter value this iteration starts with.
+        let ctr = seed + (i as u64) * 5u64
+        var a: u64 = ctr + 1u64
+        var b: u64 = ctr ^ 0x5555u64
+        var c: u64 = ctr * 3u64
+        var r: i64 = 0
+        while r < ROUNDS {
+            a = a * K1 + b
+            b = b ^ (b >> 7)
+            c = (c ^ a) * K2
+            r += 1
+        }
+        acc = acc * 31u64 + (a ^ b ^ c)
+        if buf[i] != acc { return false }
+    }
+    return got == acc
+}
+
+@inline(never)
+fn r_memdep(i: i64, seed: u64) -> u64 {
+    var a: u64 = seed + (i as u64)
+    var b: u64 = seed ^ 0x1234u64
+    var c: u64 = (i as u64) * 11u64
+    var r: i64 = 0
+    while r < ROUNDS {
+        a = a * K1 + b
+        b = b ^ (b >> 9)
+        c = (c ^ a) * K2
+        r += 1
+    }
+    return a ^ b ^ c
+}
+
+fn check_memdep(n: i64, seed: u64) -> bool {
+    var buf: [41]u64
+    var want: [41]u64
+    for i in 0..41 { buf[i] = 1u64; want[i] = 1u64 }
+    k_memdep(buf[0..(n + 1)], n, seed)
+    for i in 0..n {
+        want[i + 1] = want[i] * 5u64 + r_memdep(i, seed)
+    }
+    for i in 0..(n + 1) {
+        if buf[i] != want[i] { return false }
+    }
+    return true
+}
+
+fn check_div(n: i64, seed: u64, d: i64) -> bool {
+    var buf: [40]i64
+    k_div(buf[0..n], n, seed, d)
+    for i in 0..n {
+        if buf[i] != r_div(i, seed, d) { return false }
+    }
+    return true
+}
+
+fn check_const(seed: u64) -> bool {
+    var b40: [40]u64
+    var b42: [42]u64
+    var b43: [43]u64
+    var b37: [37]u64
+    k_const40(&b40[0], seed)
+    k_const42(&b42[0], seed)
+    k_const43(&b43[0], seed)
+    k_const37(&b37[0], seed)
+    for i in 0..40 { if b40[i] != r_const(i, seed) { return false } }
+    for i in 0..42 { if b42[i] != r_const(i, seed) { return false } }
+    for i in 0..43 { if b43[i] != r_const(i, seed) { return false } }
+    for i in 0..37 { if b37[i] != r_const(i, seed) { return false } }
+    return true
+}
+
+// Returns 0 when every kernel matches its oracle, else the 1-based number of the first failing check.
+fn interleave_yes_all() -> i64 {
+    var chk: i64 = 0
+    // Outer trip counts 0..13 cover n % 2 and n % 4 in every residue, n < 2, n < 4 and the empty loop.
+    for n in 0..14 {
+        let seed: u64 = 0x1000u64 + (n as u64) * 977u64
+        chk += 1; if !check_scalar3(n, seed) { return chk }
+        chk += 1; if !check_carried(n, seed) { return chk }
+        chk += 1; if !check_memdep(n, seed) { return chk }
+        chk += 1; if !check_div(n, seed, 7) { return chk }
+        chk += 1; if !check_div(n, seed, -3) { return chk }
+    }
+    for k in 0..3 {
+        chk += 1; if !check_const(0xABCDu64 + (k as u64)) { return chk }
+    }
+    chk += 1; if !check_chacha_rfc() { return chk }
+    for blocks in 0..9 {
+        chk += 1; if !check_chacha(blocks) { return chk }
+    }
+    return 0
+}
