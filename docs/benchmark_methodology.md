@@ -1,15 +1,15 @@
 # Benchmark Methodology, Evolution Results, and Verification Matrix
 
-This document covers how the FicshScript benchmark suite is structured and run, the unified cross-version (`v26.1.0.1` → `v26.1.2.2` → `v26.1.3.2` → `v26.2.0.0` → `v26.2.1.0` → `v26.2.1.3`) and 6-language measurements on the x86-64 reference machine, trial dispersion statistics, extended toolchain/TSan/scaling/startup benchmarks, measurement caveats, and the cross-platform CI verification matrix.
+This document covers how the FicshScript benchmark suite is structured and run, the unified cross-version (`v26.1.0.1` → `v26.1.2.2` → `v26.1.3.2` → `v26.2.0.0` → `v26.2.1.0` → `v26.2.1.3` → `v26.3.0.0`) and 6-language measurements on the x86-64 reference machine, trial dispersion statistics, extended toolchain/TSan/scaling/startup benchmarks, measurement caveats, and the cross-platform CI verification matrix.
 
-Raw measurements (all 840 workload/configuration cells across 24 workloads, 6 FicshScript releases, and 5 reference toolchains, with per-trial timings, interquartile ranges, standard deviations, compile times, binary sizes, peak RSS, tail latencies, and verified output checksums) are checked into the repository:
+Raw measurements (all 936 workload/configuration cells across 24 workloads, 7 FicshScript releases, and 5 reference toolchains, with per-trial timings, interquartile ranges, standard deviations, compile times, binary sizes, peak RSS, tail latencies, and verified output checksums) are checked into the repository:
 
-- Unified 6-version evolution & 6-language suite (`26.2.1.3`): [26.2.1.3_ryzen7700x_evolution.json](../benchmarks/results/26.2.1.3_ryzen7700x_evolution.json) | [26.2.1.3_ryzen7700x_evolution.csv](../benchmarks/results/26.2.1.3_ryzen7700x_evolution.csv) | [26.2.1.3_ryzen7700x_report.md](../benchmarks/results/26.2.1.3_ryzen7700x_report.md)
-- Extended toolchain, scaling, size-frontier, TSan, ablation, and cold-startup suite (`26.2.1.3`): [26.2.1.3_ryzen7700x_toolchain.json](../benchmarks/results/26.2.1.3_ryzen7700x_toolchain.json) | [26.2.1.3_ryzen7700x_toolchain_report.md](../benchmarks/results/26.2.1.3_ryzen7700x_toolchain_report.md)
+- Unified 7-version evolution & 6-language suite (`26.3.0.0`): [26.3.0.0_ryzen7700x_evolution.json](../benchmarks/results/26.3.0.0_ryzen7700x_evolution.json) | [26.3.0.0_ryzen7700x_evolution.csv](../benchmarks/results/26.3.0.0_ryzen7700x_evolution.csv) | [26.3.0.0_ryzen7700x_report.md](../benchmarks/results/26.3.0.0_ryzen7700x_report.md)
+- Extended toolchain, scaling, size-frontier, TSan, ablation, and cold-startup suite (`26.3.0.0`): [26.3.0.0_ryzen7700x_toolchain.json](../benchmarks/results/26.3.0.0_ryzen7700x_toolchain.json) | [26.3.0.0_ryzen7700x_toolchain_report.md](../benchmarks/results/26.3.0.0_ryzen7700x_toolchain_report.md)
 
-## Compiler Evolution & Multi-Language Chart (`v26.1.0.1` → `v26.2.1.3`)
+## Compiler Evolution & Multi-Language Chart (`v26.1.0.1` → `v26.3.0.0`)
 
-![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.2.1.3)](../assets/benchmark_26_2_1_3_evolution.png)
+![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.3.0.0)](../assets/benchmark_26_3_0_0_evolution.png)
 
 ## 1. Environment and Reproducibility
 
@@ -19,14 +19,14 @@ Reference machine used for all runs:
 - OS: `Linux 7.3.7-2-cachyos-eac` (`x86_64`)
 - Core pinning: single-threaded workloads pinned to `taskset -c 0`; multithreaded workloads pinned 1:1 across physical cores `taskset -c 0,1,2,3,4,5,6,7`
 - Toolchains:
-  - `ficshc`: SHA-256-verified GitHub Release binaries for `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, and `26.2.1.0`, plus `26.2.1.3` (`./build/ficshc`, native `x86_64-linux`, each compiling against its own bundled `std/`)
+  - `ficshc`: SHA-256-verified GitHub Release binaries for `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, and `26.2.1.3`, plus `26.3.0.0` (`./build/ficshc`, native `x86_64-linux`, each compiling against its own bundled `std/`)
   - `gcc`: `gcc (GCC) 16.2.1 20261122`
   - `clang`: `clang version 23.1.5`
   - `rustc`: `rustc 1.100.1 (20ddd0171 2026-11-25)`
   - `go`: `go1.27.4` (`linux/amd64`)
   - `v`: `V 0.5.2`
 
-To reproduce the unified 6-version + 6-language evolution suite (or incrementally benchmark only the latest FicshScript build merged onto saved baselines), Markdown report, chart, and extended toolchain benchmarks:
+To reproduce the unified 7-version + 6-language evolution suite (or incrementally benchmark only the latest FicshScript build merged onto saved baselines), Markdown report, chart, and extended toolchain benchmarks:
 
 ```bash
 # Full run: fetch SHA-256-verified releases, compile all configs x 24 workloads, validate checksums
@@ -36,17 +36,17 @@ python3 benchmarks/run_evolution_suite.py \
 
 # Or FicshScript-only incremental update merged onto existing baselines:
 python3 benchmarks/run_evolution_suite.py \
-    --local-version 26.2.1.3=./build/ficshc \
-    --merge-from benchmarks/results/26.2.1.3_ryzen7700x_evolution.json \
-    --only-versions 26.2.1.3 \
+    --local-version 26.3.0.0=./build/ficshc \
+    --merge-from benchmarks/results/26.3.0.0_ryzen7700x_evolution.json \
+    --only-versions 26.3.0.0 \
     --trials 1 --compile-reps 3 --timeout 20 \
     --out-prefix build/bench_out/phase1
 
 # Phase 2: compile-free 7-trial interleaved execution pass over the compiled binaries
 python3 benchmarks/run_evolution_suite.py \
-    --local-version 26.2.1.3=./build/ficshc \
-    --merge-from benchmarks/results/26.2.1.3_ryzen7700x_evolution.json \
-    --only-versions 26.2.1.3 \
+    --local-version 26.3.0.0=./build/ficshc \
+    --merge-from benchmarks/results/26.3.0.0_ryzen7700x_evolution.json \
+    --only-versions 26.3.0.0 \
     --trials 7 --compile-reps 3 --timeout 20 \
     --retime-json build/bench_out/phase1.json \
     --out-prefix build/bench_out/evolution
@@ -108,10 +108,10 @@ The suite spans 24 workloads grouped into 6 categories (5 in Numeric, 4 each in 
 
 ### Configurations and Compiler Flags
 
-Every workload is built across 35 configurations (where `ARCH` is `baseline` / `x86-64` / `v1`, except `02_simd_f32x8` which uses `x86-64-v3` / `v3`):
+Every workload is built across 39 configurations (where `ARCH` is `baseline` / `x86-64` / `v1`, except `02_simd_f32x8` which uses `x86-64-v3` / `v3`):
 
-- FicshScript `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0` (`4` modes each): `-O2 --cpu=ARCH --memory={off,fast,strict,provenance}`.
-- FicshScript `26.2.1.3` (`6` configs): `-O2 --cpu=ARCH --memory={off,fast,verified,strict,provenance}` and `-O3 --cpu=ARCH --memory=fast`.
+- FicshScript `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3` (`4` modes each): `-O2 --cpu=ARCH --memory={off,fast,strict,provenance}`.
+- FicshScript `26.3.0.0` (`6` configs): `-O2 --cpu=ARCH --memory={off,fast,verified,strict,provenance}` and `-O3 --cpu=ARCH --memory=fast`.
 - GCC 16.2 (`3`): `-O2`, `-O3`, and `-O2 -fsanitize=address,undefined` with `-march=ARCH -lm -pthread`.
 - Clang 23.1 (`3`): `-O2`, `-O3`, and `-O2 -fsanitize=address,undefined` with `-march=ARCH -lm -pthread`.
 - Rust 1.100 (`1`): `rustc --edition 2021 -C opt-level=3 -C panic=abort -C target-cpu=ARCH`.
@@ -120,10 +120,10 @@ Every workload is built across 35 configurations (where `ARCH` is `baseline` / `
 
 ### Parity, Timing, and Historical-Release Rules
 
-1. **Identical algorithms across FicshScript releases**: `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, and `26.2.1.3` compile the exact same `26.2` `.fsc` sources directly with default static memory auditing enabled. Pre-`26.2` releases (`26.1.0.1` and `26.1.2.2`, which predate `.fsc` and the `26.2` syntax overhaul) compile the identical-algorithm pre-migration sources from commit `afd68ac` as `.fs` files (stripping `as u64` on 3 top-level `const` lines in `23_mt_rwlock_atomic.fs` for `26.1.0.1`, and passing `--no-mem-audit` solely to bypass static-auditor false positives in those older releases without altering any runtime `--memory=*` instrumentation). Each release resolves its own bundled `std/`.
+1. **Identical algorithms across FicshScript releases**: `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, and `26.3.0.0` compile the exact same `26.2` `.fsc` sources directly with default static memory auditing enabled. Pre-`26.2` releases (`26.1.0.1` and `26.1.2.2`, which predate `.fsc` and the `26.2` syntax overhaul) compile the identical-algorithm pre-migration sources from commit `afd68ac` as `.fs` files (stripping `as u64` on 3 top-level `const` lines in `23_mt_rwlock_atomic.fs` for `26.1.0.1`, and passing `--no-mem-audit` solely to bypass static-auditor false positives in those older releases without altering any runtime `--memory=*` instrumentation). Each release resolves its own bundled `std/`.
 2. **Standard library only**: No external crates, packages, or third-party C libraries are used in any language. Safe Rust implementations contain zero `unsafe` blocks except the explicit x86 SSE2/AVX2 intrinsics in `01_simd_f32x4` and `02_simd_f32x8`. Go and V use portable scalar loops in `01`/`02` (noted in Section 5).
 3. **Separate compile & execution phases**: Compile latency is measured in Phase 1 (median wall-clock time of 3 clean builds per configuration; binary size is the exact ELF64 byte size). Phase 2 runs an untimed warmup followed by `n = 7` timed interleaved alternating rounds across the already-compiled binaries so compilation heat does not perturb CPU boost clocks during execution trials.
-4. **Timeout guard for legacy pre-BiBOP verifiers**: Individual binary runs enforce a 20-second process-group timeout. All 6 FicshScript releases complete `24/24` workloads in `off` and `fast`; `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, and `26.2.1.3` complete `24/24` in all modes, while legacy pre-BiBOP verifiers exceeded 20 seconds on `08_binary_trees` (`26.1.0.1` & `26.1.2.2` `strict`) and `11_ecs_pool` (`26.1.0.1` `strict` & `provenance`). Both full-available and strict common-subset (`22/24` strict, `23/24` provenance) geomeans are reported.
+4. **Timeout guard for legacy pre-BiBOP verifiers**: Individual binary runs enforce a 20-second process-group timeout. All 7 FicshScript releases complete `24/24` workloads in `off` and `fast`; `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, and `26.3.0.0` complete `24/24` in all modes, while legacy pre-BiBOP verifiers exceeded 20 seconds on `08_binary_trees` (`26.1.0.1` & `26.1.2.2` `strict`) and `11_ecs_pool` (`26.1.0.1` `strict` & `provenance`). Both full-available and strict common-subset (`22/24` strict, `23/24` provenance) geomeans are reported.
 5. **Timing, peak RSS (`benchmarks/fsprof.fsc`), and checksums**: Execution is wrapped out-of-process with `fsprof` (`CLOCK_MONOTONIC` wall clock and `wait4` `ru_maxrss`), and every binary's output checksum is verified against `clang -O3` (exact integer equality on all 19 integer/memory/MT/net workloads; bounded floating-point tolerance on `01`..`04` and `20`).
 
 ## 3. Statistical Methodology and Dispersion
@@ -152,12 +152,16 @@ Point estimates use the **median** of the 7 timed trials; multi-workload aggrega
 | `ficshc 26.2.1.0` `-O2 fast` | 24/24 | 0.900x | 0.902x | 17.9 | 2.4 / 36.3 MB |
 | `ficshc 26.2.1.0` `-O2 strict` | 24/24 | 1.016x | 1.016x | 33.9 | 2.6 / 38.4 MB |
 | `ficshc 26.2.1.0` `-O2 prov` | 24/24 | 1.044x | 1.046x | 33.9 | 2.6 / 38.4 MB |
-| **`ficshc 26.2.1.3` `-O2 fast` (default)** | **24/24** | **0.798x** | **0.797x** | **18.6** | **2.4 / 36.3 MB** |
-| **`ficshc 26.2.1.3` `-O3 fast`** | **24/24** | **0.798x** | **0.798x** | **18.4** | **2.4 / 36.3 MB** |
-| **`ficshc 26.2.1.3` `-O2 off`** | **24/24** | **0.810x** | **0.809x** | **11.8** | **2.3 / 36.3 MB** |
-| **`ficshc 26.2.1.3` `-O2 verified`** | **24/24** | **0.993x** | **0.992x** | **29.2** | **2.5 / 36.4 MB** |
-| **`ficshc 26.2.1.3` `-O2 strict`** | **24/24** | **1.028x** | **1.025x** | **33.8** | **2.6 / 38.4 MB** |
-| **`ficshc 26.2.1.3` `-O2 prov`** | **24/24** | **1.058x** | **1.056x** | **33.8** | **2.6 / 38.4 MB** |
+| `ficshc 26.2.1.3` `-O2 off` | 24/24 | 0.810x | 0.809x | 11.8 | 2.3 / 36.3 MB |
+| `ficshc 26.2.1.3` `-O2 fast` | 24/24 | 0.798x | 0.797x | 18.6 | 2.4 / 36.3 MB |
+| `ficshc 26.2.1.3` `-O2 strict` | 24/24 | 1.028x | 1.025x | 33.8 | 2.6 / 38.4 MB |
+| `ficshc 26.2.1.3` `-O2 prov` | 24/24 | 1.058x | 1.056x | 33.8 | 2.6 / 38.4 MB |
+| **`ficshc 26.3.0.0` `-O2 fast` (default)** | **24/24** | **0.772x** | **0.772x** | **17.6** | **2.4 / 36.3 MB** |
+| **`ficshc 26.3.0.0` `-O3 fast`** | **24/24** | **0.769x** | **0.769x** | **17.5** | **2.4 / 36.3 MB** |
+| **`ficshc 26.3.0.0` `-O2 off`** | **24/24** | **0.783x** | **0.783x** | **11.3** | **2.4 / 36.3 MB** |
+| **`ficshc 26.3.0.0` `-O2 verified`** | **24/24** | **0.955x** | **0.955x** | **28.0** | **2.5 / 36.4 MB** |
+| **`ficshc 26.3.0.0` `-O2 strict`** | **24/24** | **1.001x** | **0.998x** | **31.9** | **2.6 / 38.4 MB** |
+| **`ficshc 26.3.0.0` `-O2 prov`** | **24/24** | **1.031x** | **1.030x** | **32.0** | **2.6 / 38.4 MB** |
 | `Clang 23.1 -O3` / `-O2` | 24/24 | 1.000x / 1.012x | 1.000x / 1.018x | 59.5 / 57.4 | 4.4 / 38.0 MB |
 | `GCC 16.2 -O3` / `-O2` | 24/24 | 1.032x / 1.085x | 1.039x / 1.105x | 80.9 / 75.6 | 4.4 / 38.0 MB |
 | `Rust 1.100 -O3` (safe) | 24/24 | 1.090x | 1.078x | 105.6 | 4.8 / 38.6 MB |
@@ -166,69 +170,69 @@ Point estimates use the **median** of the 7 timed trials; multi-workload aggrega
 | `GCC 16.2 -O2` ASan+UBSan | 24/24 | 2.503x | 2.647x | 126.7 | 19.7 / 506.2 MB |
 | `Clang 23.1 -O2` ASan+UBSan | 24/24 | 2.793x | 2.975x | 142.0 | 17.8 / 507.1 MB |
 
-### Trial-to-Trial Dispersion (`n = 7`, All 836 Completed Cells)
+### Trial-to-Trial Dispersion (`n = 7`, All 932 Completed Cells)
 
-- Relative interquartile range (`IQR / median`): median `2.43%`, 90th percentile `18.19%`; `359/836` cells (`42.9%`) are below `2%` and `584/836` (`69.9%`) are below `5%`.
-- Coefficient of variation (`stddev / median`): median `2.03%`, 90th percentile `14.74%`.
-- `ficshc 26.2.1.3` cells only (`144` cells): median `IQR / median = 2.01%`, 90th percentile `5.89%`, median `CV = 1.64%`.
+- Relative interquartile range (`IQR / median`): median `2.51%`, 90th percentile `17.67%`; `395/932` cells (`42.4%`) are below `2%` and `653/932` (`70.1%`) are below `5%`.
+- Coefficient of variation (`stddev / median`): median `2.01%`, 90th percentile `14.35%`.
+- `ficshc 26.3.0.0` cells only (`144` cells): median `IQR / median = 2.63%`, 90th percentile `14.44%`, median `CV = 1.89%`.
 
-## 4. Evolution & Multi-Language Results (`v26.1.0.1` → `v26.2.1.3`)
+## 4. Evolution & Multi-Language Results (`v26.1.0.1` → `v26.3.0.0`)
 
-### Per-Workload Evolution (`--memory=fast` Default Across All 6 Releases + `26.2.1.3` `off`/`strict` vs Clang & Rust, Median ms)
+### Per-Workload Evolution (`--memory=fast` Default Across All 7 Releases + `26.3.0.0` `off`/`strict` vs Clang & Rust, Median ms)
 
-| Workload | `26.1.0.1` fast | `26.1.2.2` fast | `26.1.3.2` fast | `26.2.0.0` fast | `26.2.1.0` fast | **`26.2.1.3` fast (vs `26.1.0.1`)** | `26.2.1.3` off | `26.2.1.3` strict | `Clang -O3` | `Rust -O3` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SIMD f32x4` | 20.41 | 20.42 | 20.77 | 20.64 | 20.00 | **20.29** (1.01x) | 20.32 | 20.48 | 20.16 | 21.16 |
-| `SIMD f32x8 (AVX2)` | 31.39 | 31.60 | 20.76 | 20.88 | 20.06 | **20.45** (1.53x) | 20.55 | 20.34 | 20.42 | 29.65 |
-| `MatMul 512 f32` | 31.94 | 31.20 | 31.43 | 31.53 | 25.28 | **26.12** (1.22x) | 26.61 | 26.33 | 30.74 | 31.16 |
-| `N-Body f64` | 89.90 | 90.33 | 75.11 | 75.64 | 62.49 | **54.87** (1.64x) | 54.71 | 54.84 | 60.11 | 70.77 |
-| `BVH Raytracer` | 94.48 | 94.35 | 47.44 | 48.61 | 32.90 | **24.76** (3.82x) | 24.07 | 34.79 | 26.20 | 24.14 |
-| `Sieve + Quicksort` | 27.92 | 26.84 | 26.94 | 27.03 | 26.48 | **26.97** (1.04x) | 26.83 | 29.95 | 26.64 | 26.72 |
-| `Bytecode VM` | 401.3 | 282.1 | 90.77 | 89.42 | 90.71 | **89.24** (4.50x) | 92.03 | 102.4 | 101.5 | 129.5 |
-| `LZ77 Codec` | 27.52 | 23.42 | 19.53 | 19.40 | 18.81 | **17.70** (1.55x) | 17.72 | 30.41 | 17.17 | 20.64 |
-| `ChaCha20 64MB` | 332.9 | 449.5 | 142.5 | 145.7 | 77.07 | **77.25** (4.31x) | 78.53 | 77.40 | 80.33 | 82.29 |
-| `Binary Trees` | 273.0 | 243.1 | 163.3 | 163.7 | 66.03 | **67.64** (4.04x) | 104.0 | 66.84 | 225.9 | 258.3 |
-| `Graph Dijkstra` | 104.3 | 56.77 | 37.14 | 38.53 | 32.64 | **31.57** (3.30x) | 31.40 | 42.64 | 28.26 | 30.34 |
-| `HashMap i64` | 87.82 | 85.33 | 62.36 | 65.30 | 37.47 | **42.05** (2.09x) | 41.85 | 45.72 | 59.04 | 101.0 |
-| `ECS Pool[T]` | 10452.7 | 72.60 | 37.98 | 37.47 | 31.34 | **30.16** (346.58x) | 30.37 | 34.83 | 26.63 | 27.18 |
-| `JSON Parse+Fmt` | 51.27 | 48.14 | 14.68 | 14.86 | 11.64 | **12.93** (3.97x) | 12.65 | 15.00 | 14.87 | 16.86 |
-| `Bulk Mem/Strlen` | 248.8 | 34.71 | 15.90 | 15.96 | 15.17 | **13.37** (18.61x) | 13.33 | 17.31 | 13.14 | 34.29 |
-| `FNV-1a + CRC32` | 194.9 | 194.8 | 196.7 | 196.8 | 194.8 | **195.1** (1.00x) | 194.9 | 195.0 | 196.6 | 193.8 |
-| `Mixed Alloc+Vec` | 27.66 | 35.53 | 24.69 | 24.70 | 15.19 | **11.40** (2.43x) | 12.36 | 12.13 | 13.93 | 19.66 |
-| `Indirect Calls` | 101.6 | 101.8 | 101.3 | 101.2 | 99.64 | **99.95** (1.02x) | 96.58 | 117.0 | 97.16 | 97.50 |
-| `Arena AST Eval` | 13.47 | 11.88 | 18.20 | 17.40 | 17.63 | **10.00** (1.35x) | 8.80 | 14.79 | 13.63 | 15.29 |
-| `Realloc >4KB` | 313.8 | 241.1 | 14.44 | 13.97 | 10.36 | **9.48** (33.11x) | 8.72 | 14.69 | 13.60 | 14.18 |
-| `MT Parallel For` | 87.30 | 84.92 | 84.85 | 85.35 | 84.83 | **27.14** (3.22x) | 28.58 | 88.82 | 84.77 | 100.5 |
-| `MT Channel 4P1C` | 1129.5 | 2477.1 | 66.35 | 68.70 | 79.81 | **48.06** (23.50x) | 48.31 | 120.2 | 64.01 | 42.74 |
-| `MT RWLock+MPMC` | 39.87 | 513.9 | 34.47 | 34.40 | 30.20 | **29.32** (1.36x) | 30.51 | 65.48 | 109.7 | 30.34 |
-| `TCP Echo RTT` | 139.9 | 140.7 | 139.6 | 138.7 | 132.8 | **135.7** (1.03x) | 135.0 | 136.7 | 133.2 | 135.9 |
+| Workload | `26.1.0.1` fast | `26.1.2.2` fast | `26.1.3.2` fast | `26.2.0.0` fast | `26.2.1.0` fast | `26.2.1.3` fast | **`26.3.0.0` fast (vs `26.1.0.1`)** | `26.3.0.0` off | `26.3.0.0` strict | `Clang -O3` | `Rust -O3` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SIMD f32x4` | 20.41 | 20.42 | 20.77 | 20.64 | 20.00 | 20.29 | **20.16** (1.01x) | 20.87 | 20.11 | 20.16 | 21.16 |
+| `SIMD f32x8 (AVX2)` | 31.39 | 31.60 | 20.76 | 20.88 | 20.06 | 20.45 | **20.43** (1.54x) | 20.44 | 20.25 | 20.42 | 29.65 |
+| `MatMul 512 f32` | 31.94 | 31.20 | 31.43 | 31.53 | 25.28 | 26.12 | **24.91** (1.28x) | 25.05 | 26.03 | 30.74 | 31.16 |
+| `N-Body f64` | 89.90 | 90.33 | 75.11 | 75.64 | 62.49 | 54.87 | **54.54** (1.65x) | 54.73 | 54.36 | 60.11 | 70.77 |
+| `BVH Raytracer` | 94.48 | 94.35 | 47.44 | 48.61 | 32.90 | 24.76 | **24.94** (3.79x) | 23.92 | 35.12 | 26.20 | 24.14 |
+| `Sieve + Quicksort` | 27.92 | 26.84 | 26.94 | 27.03 | 26.48 | 26.97 | **26.57** (1.05x) | 26.50 | 29.18 | 26.64 | 26.72 |
+| `Bytecode VM` | 401.3 | 282.1 | 90.77 | 89.42 | 90.71 | 89.24 | **87.96** (4.56x) | 91.95 | 101.2 | 101.5 | 129.5 |
+| `LZ77 Codec` | 27.52 | 23.42 | 19.53 | 19.40 | 18.81 | 17.70 | **17.85** (1.54x) | 17.83 | 30.34 | 17.17 | 20.64 |
+| `ChaCha20 64MB` | 332.9 | 449.5 | 142.5 | 145.7 | 77.07 | 77.25 | **44.35** (7.51x) | 44.00 | 44.52 | 80.33 | 82.29 |
+| `Binary Trees` | 273.0 | 243.1 | 163.3 | 163.7 | 66.03 | 67.64 | **67.99** (4.02x) | 103.7 | 66.80 | 225.9 | 258.3 |
+| `Graph Dijkstra` | 104.3 | 56.77 | 37.14 | 38.53 | 32.64 | 31.57 | **30.51** (3.42x) | 31.47 | 44.89 | 28.26 | 30.34 |
+| `HashMap i64` | 87.82 | 85.33 | 62.36 | 65.30 | 37.47 | 42.05 | **46.21** (1.90x) | 42.09 | 53.84 | 59.04 | 101.0 |
+| `ECS Pool[T]` | 10452.7 | 72.60 | 37.98 | 37.47 | 31.34 | 30.16 | **24.26** (430.92x) | 23.84 | 28.75 | 26.63 | 27.18 |
+| `JSON Parse+Fmt` | 51.27 | 48.14 | 14.68 | 14.86 | 11.64 | 12.93 | **11.67** (4.39x) | 11.72 | 13.41 | 14.87 | 16.86 |
+| `Bulk Mem/Strlen` | 248.8 | 34.71 | 15.90 | 15.96 | 15.17 | 13.37 | **13.64** (18.24x) | 13.25 | 17.28 | 13.14 | 34.29 |
+| `FNV-1a + CRC32` | 194.9 | 194.8 | 196.7 | 196.8 | 194.8 | 195.1 | **195.5** (1.00x) | 195.4 | 195.0 | 196.6 | 193.8 |
+| `Mixed Alloc+Vec` | 27.66 | 35.53 | 24.69 | 24.70 | 15.19 | 11.40 | **11.47** (2.41x) | 12.42 | 11.61 | 13.93 | 19.66 |
+| `Indirect Calls` | 101.6 | 101.8 | 101.3 | 101.2 | 99.64 | 99.95 | **100.4** (1.01x) | 97.13 | 117.2 | 97.16 | 97.50 |
+| `Arena AST Eval` | 13.47 | 11.88 | 18.20 | 17.40 | 17.63 | 10.00 | **9.88** (1.36x) | 8.80 | 15.25 | 13.63 | 15.29 |
+| `Realloc >4KB` | 313.8 | 241.1 | 14.44 | 13.97 | 10.36 | 9.48 | **9.77** (32.13x) | 8.92 | 15.01 | 13.60 | 14.18 |
+| `MT Parallel For` | 87.30 | 84.92 | 84.85 | 85.35 | 84.83 | 27.14 | **27.45** (3.18x) | 27.68 | 88.81 | 84.77 | 100.5 |
+| `MT Channel 4P1C` | 1129.5 | 2477.1 | 66.35 | 68.70 | 79.81 | 48.06 | **48.54** (23.27x) | 49.45 | 123.5 | 64.01 | 42.74 |
+| `MT RWLock+MPMC` | 39.87 | 513.9 | 34.47 | 34.40 | 30.20 | 29.32 | **29.74** (1.34x) | 31.79 | 66.63 | 109.7 | 30.34 |
+| `TCP Echo RTT` | 139.9 | 140.7 | 139.6 | 138.7 | 132.8 | 135.7 | **140.6** (1.00x) | 145.8 | 142.4 | 133.2 | 135.9 |
 
-### Aggregate Speedup Summary (`v26.1.0.1` → `v26.2.1.3`)
+### Aggregate Speedup Summary (`v26.1.0.1` → `v26.3.0.0`)
 
-- **Equal-category-weighted grand geomean speedups (`v26.1.0.1` → `v26.2.1.3`)**:
-  - `--memory=off` (`24/24`): `2.58x → 0.81x` (**3.19× faster**)
-  - `--memory=fast` (`24/24`, default): `2.75x → 0.80x` (**3.45× faster**; `-O3 fast`: `0.80x`)
-  - `--memory=strict` (`22/24` common subset): `12.59x → 1.08x` (**11.69× faster**, while finishing `24/24` at `1.03x`)
-  - `--memory=provenance` (`23/24` common subset): `19.14x → 1.03x` (**18.55× faster**, finishing `24/24` at `1.06x`)
-- **Runtime verification overhead in `26.2.1.3` relative to `26.2.1.3 --memory=off` (24 workloads)**:
-  - `--memory=fast`: `0.985x` geomean, `1.00x` median (max `1.14x` on `21_arena_ast_eval`)
-  - `--memory=verified`: `1.225x` geomean, `1.12x` median (max `3.07x` on `17_mt_parallel_compute`, where `off`/`fast` apply 4-way scalar unroll-and-jam)
-  - `--memory=strict`: `1.266x` geomean, `1.13x` median (max `3.11x` on `17_mt_parallel_compute`)
-  - `--memory=provenance`: `1.305x` geomean, `1.16x` median (max `3.68x` on `18_mt_channel_pipeline`)
+- **Equal-category-weighted grand geomean speedups (`v26.1.0.1` → `v26.3.0.0`)**:
+  - `--memory=off` (`24/24`): `2.58x → 0.78x` (**3.30× faster**)
+  - `--memory=fast` (`24/24`, default): `2.75x → 0.77x` (**3.56× faster**; `-O3 fast`: `0.77x`)
+  - `--memory=strict` (`22/24` common subset): `12.59x → 1.07x` (**11.82× faster**, while finishing `24/24` at `1.00x`)
+  - `--memory=provenance` (`23/24` common subset): `19.14x → 1.01x` (**18.87× faster**, finishing `24/24` at `1.03x`)
+- **Runtime verification overhead in `26.3.0.0` relative to `26.3.0.0 --memory=off` (24 workloads)**:
+  - `--memory=fast`: `0.987x` geomean, `1.00x` median (max `1.12x` on `21_arena_ast_eval`)
+  - `--memory=verified`: `1.220x` geomean, `1.10x` median (max `3.19x` on `17_mt_parallel_compute`, where `off`/`fast` apply 4-way scalar unroll-and-jam)
+  - `--memory=strict`: `1.275x` geomean, `1.18x` median (max `3.21x` on `17_mt_parallel_compute`)
+  - `--memory=provenance`: `1.316x` geomean, `1.20x` median (max `4.09x` on `18_mt_channel_pipeline`)
 
-### Extended Toolchain, Scaling, Data-Race (`--memory=tsan`), and Startup Highlights (`26.2.1.3`)
+### Extended Toolchain, Scaling, Data-Race (`--memory=tsan`), and Startup Highlights (`26.3.0.0`)
 
-Full tables are in [26.2.1.3_ryzen7700x_toolchain_report.md](../benchmarks/results/26.2.1.3_ryzen7700x_toolchain_report.md):
+Full tables are in [26.3.0.0_ryzen7700x_toolchain_report.md](../benchmarks/results/26.3.0.0_ryzen7700x_toolchain_report.md):
 
-- **Self-hosting throughput (89 active `compiler/**/*.fsc` files, 83,797 LOC)**: `--check` completes in `273.8 ms` (`306.1K LOC/s`), `-O2 --memory=off` in `582.0 ms` (`144.0K LOC/s`), `-O2 --memory=fast` in `789.7 ms` (`106.1K LOC/s`, `2.59 MB` binary), `-O2 --memory=verified` in `908.7 ms` (`92.2K LOC/s`), and `-Oz --memory=fast` in `583.1 ms` (`143.7K LOC/s`, `2.16 MB`).
-- **Multi-module & generics scaling (2K → 40K LOC)**: `40K LOC` (27 files) compiles in `97.7 ms` (`--check`), `120.5 ms` (`-O2 fast`, `320.0K LOC/s`), and `140.9 ms` (`-O2 strict`), with sub-linear empirical scaling exponents (`0.55`–`0.74`).
-- **Optimization & code-size frontier (6 workloads vs `Clang -O2 = 1.00x`)**: `fs_O2_fast` reaches `0.79x` (`48.0 KB` mean binary, `17.7 ms` compile), `fs_Os_fast` `1.06x` (`40.3 KB`), and `fs_Oz_off` `1.23x` (`14.7 KB` — smaller than `gcc -Oz` `16.7 KB` and `clang -Oz` `16.8 KB`).
+- **Self-hosting throughput (95 active `compiler/**/*.fsc` files out of 99 total, 92,968 LOC)**: `--check` completes in `301.2 ms` (`308.7K LOC/s`), `-O2 --memory=off` in `607.3 ms` (`153.1K LOC/s`), `-O2 --memory=fast` in `823.1 ms` (`113.0K LOC/s`, `2.83 MB` binary), `-O2 --memory=verified` in `1,004.9 ms` (`92.5K LOC/s`), and `-Oz --memory=fast` in `594.3 ms` (`156.4K LOC/s`, `2.33 MB`).
+- **Multi-module & generics scaling (2K → 40K LOC)**: `40K LOC` (27 files) compiles in `92.0 ms` (`--check`), `123.8 ms` (`-O2 fast`, `311.5K LOC/s`), and `142.0 ms` (`-O2 strict`), with sub-linear empirical scaling exponents (`0.57`–`0.74`).
+- **Optimization & code-size frontier (6 workloads vs `Clang -O2 = 1.00x`)**: `fs_O2_fast` reaches `0.91x` (`48.0 KB` mean binary, `16.9 ms` compile), `fs_O3_fast` `0.90x` (`48.0 KB`, `16.5 ms`), `fs_Os_fast` `1.34x` (`40.3 KB`), and `fs_Oz_off` `1.59x` (`14.7 KB` — smaller than `gcc -Oz` `16.7 KB` and `clang -Oz` `16.8 KB`).
 - **Data-race detection (`--memory=tsan` / `--memory=full`)**:
-  - `18_mt_channel_pipeline`: `fs_tsan` `49.5 ms` (`1.05x fs_fast`, `2.1 MB` RSS) and `fs_full` `170.4 ms` (`2.1 MB`) vs `gcc -fsanitize=thread` `1,633.2 ms` (`34.8 MB`) and `clang -fsanitize=thread` `1,600.1 ms` (`32.7 MB`).
-  - `23_mt_rwlock_atomic`: `fs_tsan` `29.3 ms` (`0.99x fs_fast`, `2.2 MB` RSS) and `fs_full` `67.2 ms` (`2.2 MB`) vs `gcc_tsan` `487.7 ms` (`38.3 MB`) and `clang_tsan` `498.5 ms` (`36.3 MB`).
-  - `17_mt_parallel_compute`: `fs_tsan` `99.5 ms` (`22.8 MB`) vs `clang_tsan` `126.2 ms` (`47.8 MB`).
-  - `24_tcp_echo_latency`: `fs_tsan` `138.2 ms` (`1.03x fs_fast`, `2.4 MB`) vs `clang_tsan` `141.3 ms` (`31.0 MB`).
-- **Cold process startup latency (200 sequential spawns, pinned core 0)**: `114.5 µs` (`-O2 off`, `5.3 KB`), `115.4 µs` (`-Oz off`, `4.0 KB`), `128.6 µs` (`-O2 fast`, `11.1 KB`), `127.7 µs` / `127.4 µs` (`-O2 verified`/`strict`, `22.4`/`35.5 KB`) vs `313.3 µs` (`clang -O2`), `384.7 µs` (`gcc -O2`), `443.9 µs` (`rust -O3`), `518.0 µs` (`v -prod`), and `753.8 µs` (`go`).
+  - `18_mt_channel_pipeline`: `fs_tsan` `44.5 ms` (`0.89x fs_fast`, `2.1 MB` RSS) and `fs_full` `201.8 ms` (`2.1 MB`) vs `gcc -fsanitize=thread` `1,170.7 ms` (`32.9 MB`) and `clang -fsanitize=thread` `1,074.7 ms` (`33.4 MB`).
+  - `23_mt_rwlock_atomic`: `fs_tsan` `29.1 ms` (`1.01x fs_fast`, `2.2 MB` RSS) and `fs_full` `80.0 ms` (`2.2 MB`) vs `gcc_tsan` `409.3 ms` (`38.5 MB`) and `clang_tsan` `428.5 ms` (`36.2 MB`).
+  - `17_mt_parallel_compute`: `fs_tsan` `102.3 ms` (`22.7 MB`) vs `clang_tsan` `85.7 ms` (`48.0 MB`).
+  - `24_tcp_echo_latency`: `fs_tsan` `136.3 ms` (`1.01x fs_fast`, `2.4 MB`) vs `clang_tsan` `137.6 ms` (`31.0 MB`).
+- **Cold process startup latency (200 sequential spawns, pinned core 0)**: `114.2 µs` (`-O2 off`, `5.3 KB`), `113.9 µs` (`-Oz off`, `4.0 KB`), `126.8 µs` (`-O2 fast`, `11.1 KB`), `127.5 µs` / `125.4 µs` (`-O2 verified`/`strict`, `22.4`/`35.5 KB`) vs `282.9 µs` (`clang -O2`), `283.8 µs` (`gcc -O2`), `395.9 µs` (`rust -O3`), `446.5 µs` (`v -prod`), and `493.7 µs` (`go`).
 
 ### Key Engineering Milestones Across Releases
 
@@ -237,15 +241,16 @@ Full tables are in [26.2.1.3_ryzen7700x_toolchain_report.md](../benchmarks/resul
 3. **`v26.1.3.2` → `v26.2.0.0`**: Completed the two-release syntax overhaul (strict typing, integer literal suffixes + single-pass adaptation, `*const u8` strings, inline contracts, `when` blocks, `@intrinsics`, polymorphic `@atomic_*`, `loop` & extended `for`, removal of legacy keywords) with zero runtime regression (`1.037x → 1.036x` `off`, `1.078x → 1.081x` `fast`, `1.787x → 1.784x` `strict`) and faster mean compile times (`23.3 ms → 22.4 ms`).
 4. **`v26.2.0.0` → `v26.2.1.0`**: Added Phase 1.5/P2 inliners, SROA, DomTree GVN, self-TRE, unroll-and-jam, 4-lane SLP, x86-64/AArch64 SIMD lowering, 1-LEA jump tables, sparse Pentagon proofs, concurrency SCC analysis, closed-world CFI, demand runtime synthesis + call-graph DCE, PageMap slab allocator with OS-TLS `ThreadHeap`, SIMD SwissTable `MapI64`, 8-byte `Mutex`/`RWLock`, Vyukov MPMC `Channel`, `--memory=verified`, and modular compiler architecture (`compiler/ficshc.fsc`) — driving `fast` to `0.90x`, `off` to `0.91x`, `verified` to `0.99x`, `strict` to `1.02x` (with peak RSS down from `64.5 MB` to `38.4 MB`), `provenance` to `1.04x`, mean compile time down `20–24%`, cold startup down to `110–124 µs` (`4–11 KB` binaries), and self-hosting throughput up to `110.6K LOC/s` (`325.3K LOC/s` `--check`).
 5. **`v26.2.1.0` → `v26.2.1.3`**: Added scalar unroll-and-jam, multi-use & leaf-reuse `f64x2` SLP with `unpckhpd`/`trn2` lane folding, loop-site single-caller inlining, Kind-11 LICM base-offset reassociation, Form-C switch-leaf shrink-wrapping, spilled load rematerialization, commutative spill-fold operand swap, adjacent-instruction XMM0 spill caching, `u8` `cmpb` load folding, 32-bit `BypassSlowDivision`, `u8x16.min` `str_len` + CPUID-gated ERMS `@rep_movsb`/`@rep_stosb`, and adaptive spin-mutex `Channel[T]` — bringing **every single category below `1.00x` Clang 23.1 `-O3`** (`0.80x` `fast`, `0.81x` `off`, `0.99x` `verified`, `1.03x` `strict`, `1.06x` `provenance`) and cutting `MT & Net` to `0.51x` (surpassing Go 1.27's `0.59x`).
+6. **`v26.2.1.3` → `v26.3.0.0`**: Added SLF-friendly field-by-field aggregate copies and partial struct-literal zeroing, multi-def IR cleanup (dead definition removal, loop-entry vector hoisting, back-edge copy coalescing), independent outer-loop interleaving (`--interleave`), internal register aggregate passing (up to 64 bytes), long-NOP loop-header alignment, indexed-token/first-byte lexing, hash-indexed generic instances, archetype generic checking, single-base-pointer IR/RA passes, and stack-object/pointer-join/wrap-aware audit soundness hardening — driving `fast` to **`0.77x`** (`0.77x` `-O3 fast`), `off` to **`0.78x`**, `verified` to **`0.95x`**, `strict` to **`1.00x`**, and `provenance` to **`1.03x`**, cutting `19_chacha20_stream` by `42.6%` (`77.25 → 44.35 ms`, ahead of GCC `-O3`), `11_ecs_pool` by `19.6%` (`30.16 → 24.26 ms`, ahead of Clang and Rust), and `12_json_lex_parse` by `9.7%` (`12.93 → 11.67 ms`), while raising self-hosting throughput to `113.0K LOC/s` across 95 active compiler files (`93.0K` LOC) and lowering mean benchmark compile times across every tier.
 
 ## 5. Limitations, Threat-Model Differences, and Known Weaknesses
 
 1. **Remaining performance gaps**:
-   - `18_mt_channel_pipeline` (`strict`/`prov`): `FS fast` (`48.06 ms`, `0.75x`) now beats C pthreads (`64.01 ms`) and `FS tsan` dropped to `49.5 ms` (`32.3×` faster than Clang TSan), while `strict` (`120.2 ms`) and `provenance` (`177.6 ms`) incur per-op stack-object spatial checks on stack-allocated `Channel[T]` under MT mode (where the MRU cache is disabled for thread safety), and Go's userspace-scheduled `chan` (`27.61 ms`) still leads on pure 4P1C channel throughput.
-   - `07_lz77_codec` (`strict`/`prov`): `FS fast` (`17.70 ms`, `1.03x`) closely tracks Clang (`17.17 ms`), while `strict` (`30.41 ms`, `1.77x`) and `prov` (`27.27 ms`, `1.59x`) retain per-match bounds/provenance checks on variable-offset window lookups.
-   - `09_graph_dijkstra` & `11_ecs_pool`: `FS fast` (`1.12x` and `1.13x`) and `strict` (`1.51x` and `1.31x`) still trail Clang slightly on indirect graph/handle traversal.
-   - `17_mt_parallel_compute` (`verified`/`strict`/`prov`): `FS fast` (`27.14 ms`, `0.32x`) and `FS off` (`28.58 ms`) benefit from 4-way scalar unroll-and-jam on the inner SplitMix64 loop, while `verified`/`strict`/`prov` (`87.8–88.8 ms`) stay scalar when `S_post` carries a `MemCheck`.
-   - `19_chacha20_stream`: `FS fast`/`strict` (`77.25 ms`, `0.96x`) beat Clang `-O3` (`80.33 ms`) and Rust `-O3` (`82.29 ms`), while GCC `-O3` (`51.51 ms`) still leads by auto-vectorizing 4 independent 64-byte blocks across SSE2/AVX2 lanes.
+   - `18_mt_channel_pipeline` (`strict`/`prov`): `FS fast` (`48.54 ms`, `0.76x`) beats C pthreads (`64.01 ms`) and `FS tsan` runs in `44.5 ms` (`24.2×` faster than Clang TSan's `1,074.7 ms`), while `strict` (`123.5 ms`) and `provenance` (`202.3 ms`, reflecting `26.3.0.0`'s stack-object address-store registration) incur per-op stack-object spatial checks on stack-allocated `Channel[T]` under MT mode (where the MRU cache is disabled for thread safety), and Go's userspace-scheduled `chan` (`27.61 ms`) still leads on pure 4P1C channel throughput.
+   - `07_lz77_codec` (`strict`/`prov`): `FS fast` (`17.85 ms`, `1.04x`) closely tracks Clang (`17.17 ms`), while `strict` (`30.34 ms`, `1.77x`) and `prov` (`27.21 ms`, `1.58x`) retain per-match bounds/provenance checks on variable-offset window lookups.
+   - `09_graph_dijkstra`: `FS fast` (`30.51 ms`, `1.08x`) narrowed the gap vs Clang (`28.26 ms`) and `strict` (`44.89 ms`, `1.59x`) still trails on indirect graph heap/adjacency traversal (whereas `11_ecs_pool` now beats Clang and Rust at `24.26 ms`, `0.91x` in `fast` and `28.75 ms`, `1.08x` in `strict`).
+   - `17_mt_parallel_compute` (`verified`/`strict`/`prov`): `FS fast` (`27.45 ms`, `0.32x`) and `FS off` (`27.68 ms`) benefit from 4-way scalar unroll-and-jam on the inner SplitMix64 loop, while `verified`/`strict`/`prov` (`88.2–89.0 ms`) stay scalar when `S_post` carries a `MemCheck`.
+   - `19_chacha20_stream`: Closed in `26.3.0.0` — independent outer-loop interleaving (`--interleave`) and multi-def cleanup cut `FS fast`/`strict`/`prov` from `77.25 ms` to `43.82–44.52 ms` (`0.55x` Clang `-O3`), surpassing GCC `-O3` (`51.51 ms`), Clang `-O3` (`80.33 ms`), and Rust `-O3` (`82.29 ms`).
 2. **Verification tiers and language safety models are not equivalent**:
    - FicshScript is a memory-verified systems language rather than a fully memory-safe language; each `--memory=*` tier checks a specific set of properties on top of unrestricted raw pointers, manual allocation, C FFI, and raw `asm`:
    - `--memory=fast` (default) enforces static allocation-flow/escape/resource/lock auditing plus runtime slice/array bounds, null dereferences, allocation-size overflows, double/invalid/interior/domain-mismatch frees, resource/lock protocol checks, deterministic zeroing of unproven `heap_alloc` calls, and exit leak detection—but does **not** catch heap UAF, raw-pointer heap/stack overflows, provenance escapes, or data races.
@@ -255,7 +260,7 @@ Full tables are in [26.2.1.3_ryzen7700x_toolchain_report.md](../benchmarks/resul
    - Go and V rely on garbage collection (Boehm GC in V `-prod`) plus bounds checks. In `08_binary_trees`, Boehm GC skips per-node recursive `free()` calls, whereas manual-free C/Rust/FicshScript walk and free every node (with `26.2.1.0`'s OS-TLS `ThreadHeap`, FicshScript `fast` reaches `66.03 ms`, outpacing even Boehm GC's `102.3 ms`).
    - GCC/Clang `-fsanitize=address,undefined` catches heap/stack/global spatial/temporal errors and C UB via 1/8th shadow memory and quarantine (causing `506–507 MB` peak RSS here), but does not detect uninitialized reads (that requires MSan) or provenance escapes.
 3. **Go and V SIMD parity in `01_simd_f32x4` and `02_simd_f32x8`**: Go and V do not expose portable 128/256-bit x86 SIMD intrinsics, so both run unrolled scalar loops on `01` and `02`. That lifts their Numeric category geomeans to `3.52x` (Go) and `5.13x` (V) and inflates their grand geomeans relative to their non-SIMD performance.
-4. **Compile-time `<immintrin.h>` asymmetry**: In `02_simd_f32x8`, GCC (`194.3 ms` at `-O3`) and Clang (`113.2 ms`) parse tens of thousands of lines of `<immintrin.h>` headers, while `f32x8` is a built-in type in FicshScript (`9.3 ms` `off`, `16.6 ms` `fast`, `30.3 ms` `strict`). Excluding both explicit SIMD workloads (`01` and `02`), mean compile times across the remaining 22 sources are `71.7 ms` (`gcc -O2`), `77.7 ms` (`gcc -O3`), `55.0 ms` (`clang -O2`), `57.5 ms` (`clang -O3`), `109.2 ms` (`rust -O3`), `23.7 ms` (`go`), vs `12.0 ms` (`fs 26.2.1.3 off`), `18.7 ms` (`fs 26.2.1.3 fast`), `29.5 ms` (`fs 26.2.1.3 verified`), and `34.1 ms` (`fs 26.2.1.3 strict`).
+4. **Compile-time `<immintrin.h>` asymmetry**: In `02_simd_f32x8`, GCC (`194.3 ms` at `-O3`) and Clang (`113.2 ms`) parse tens of thousands of lines of `<immintrin.h>` headers, while `f32x8` is a built-in type in FicshScript (`9.0 ms` `off`, `15.5 ms` `fast`, `26.3 ms` `strict`). Excluding both explicit SIMD workloads (`01` and `02`), mean compile times across the remaining 22 sources are `71.7 ms` (`gcc -O2`), `77.7 ms` (`gcc -O3`), `55.0 ms` (`clang -O2`), `57.5 ms` (`clang -O3`), `109.2 ms` (`rust -O3`), `23.7 ms` (`go`), vs `11.5 ms` (`fs 26.3.0.0 off`), `17.7 ms` (`fs 26.3.0.0 fast`), `28.3 ms` (`fs 26.3.0.0 verified`), and `32.3 ms` (`fs 26.3.0.0 strict`).
 5. **Binary size and Linux RSS batching**: `ficshc` embeds only demand-synthesized runtime helpers statically (`~11 KB` hello world in `fast`, `~35 KB` in `strict`). On Linux, `gcc -fsanitize=address` dynamically links `libasan.so` (`52 KB` mean binary) whereas `clang -fsanitize=address` links `libclang_rt.asan` statically (`3.28 MB` mean binary). Under Linux `SPLIT_RSS_COUNTING`, static zero-libc binaries that fault fewer than 64 pages (`256 KB`) report `ru_maxrss = 0`.
 6. **`gcc -O2` vs `gcc -O3` on `03_matmul_f32`**: GCC keeps the `ikj` loop scalar at `-O2` and auto-vectorizes it at `-O3`, so tables and charts normalize against `clang -O3` and compare against `gcc -O3`.
 
