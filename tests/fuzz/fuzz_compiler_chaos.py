@@ -46,10 +46,10 @@ TARGETED_PROBES = [
     # --- Confirmed live compiler crash/OOB/hang bombs (tracked via XFAIL) ---
     ("c01_import_pbuf_overflow_600", ["-O2"], "import " + ".".join(["abcd"] * 120) + "\nfn main() -> i64 { return 0 }\n", "C-01"),
     ("c02_offsetof_array_oob", ["-O2"], "fn main() -> i64 { return offsetof([999999]u8, missing) }\n", "C-02"),
-    ("c04_infinite_gen_struct", ["-O2"], "struct Bad[T] { x: Bad[*T] }\nfn main() -> i64 { var b: Bad[i64]; return 0 }\n", "C-04"),
-    ("c04_infinite_gen_fn", ["-O2"], "fn boom[T]() { boom[*T]() }\nfn main() -> i64 { boom[i64](); return 0 }\n", "C-04"),
 
     # --- Hardened 26.2 probes that MUST exit 0 or 1 cleanly under ficshc_strict ---
+    ("c04_infinite_gen_struct", ["-O2"], "struct Bad[T] { x: Bad[*T] }\nfn main() -> i64 { var b: Bad[i64]; return 0 }\n", ""),
+    ("c04_infinite_gen_fn", ["-O2"], "fn boom[T]() { boom[*T]() }\nfn main() -> i64 { boom[i64](); return 0 }\n", ""),
     ("align_huge_clean_fail", ["-O2"], "var g0: i64 = 1\n@align(4611686018427387904)\nvar g1: i64 = 2\nfn main() -> i64 { return g0 + g1 }\n", ""),
     ("const_fold_i64_min_div_m1", ["-O2"], "const A = (-9223372036854775807 - 1) / (-1)\nfn main() -> i64 { return A }\n", ""),
     ("ir_opt_i64_min_div_m1", ["-O2"], "fn f() -> i64 { let a: i64 = -9223372036854775807 - 1; let b: i64 = -1; return a / b }\nfn main() -> i64 { return f() }\n", ""),
