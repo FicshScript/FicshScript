@@ -47,7 +47,7 @@ compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
 compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt
 compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
-compiler/opt/             # Architecture-independent IR optimizer passes & driver (20 files)
+compiler/opt/             # Architecture-independent IR optimizer passes & driver (21 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
 compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (7 files)
 compiler/arm64/           # AArch64 encoder, call ABI, codegen, and runtime trampolines (6 files)
