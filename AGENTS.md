@@ -6,7 +6,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (97 `.fsc` files across 13 subsystem directories; 93 active per host build via `when`-selected OS/CPU shims).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (99 `.fsc` files across 13 subsystem directories; 95 active per host build via `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
 - `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
@@ -47,7 +47,7 @@ compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
 compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt, archetype, arch_registry (generated)
 compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
-compiler/opt/             # Architecture-independent IR optimizer passes & driver (21 files)
+compiler/opt/             # Architecture-independent IR optimizer passes & driver (22 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
 compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (7 files)
 compiler/arm64/           # AArch64 encoder, call ABI, codegen, and runtime trampolines (6 files)

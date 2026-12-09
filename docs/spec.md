@@ -200,6 +200,7 @@ ficshc [options] file1.fsc [file2.fsc ...]
   -Os / -Oz                     Optimize for executable size
   --fast-math                   Allow relaxed floating-point transformations
   --single-threaded             Compile out allocator and verifier locks (`when threading == "single"`)
+  --interleave=auto|off|2|4     Interleave outer iterations of latency-bound loop nests (default: auto)
   --memory=fast|verified|strict|provenance|tsan|full|off   Runtime verification mode (default: fast)
   --sanitize=<list>             Enable orthogonal sanitizers: quarantine,uninit,provenance,cfi,tsan|all|none
   --no-mem-audit                Disable static alloc/free auditor
