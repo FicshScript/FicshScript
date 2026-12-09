@@ -1,0 +1,498 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// TEST: KIND=ir_check
+// TEST: OPTS=-O2
+// TEST: MODES=verified,strict,provenance
+// TEST: FLAGS=--no-mem-audit
+// TEST: ARGS=ratio;stress;stack-shards
+// TEST: TIMEOUT=120
+// TEST: EXPECT_IR=/fn vl_cond_copy [^\n]*\n(?:(?!\nfn )[\s\S])*?call imm=[0-9]+ aux=3[\s\S]*fn vl_masked [^\n]*\n(?:(?!\nfn )[\s\S])*?call imm=[0-9]+ aux=3/
+// TEST: TIERS=pr,nightly
+
+// Range-versioned loops in multithreaded programs (runtime __ficsh_rt_try_range).
+//
+// A loop whose per-access checks the optimizer replaces by one preheader guard keeps a check-free copy
+// behind `__ficsh_rt_try_range` and the exact checked copy for a failed guard. Until 26.3 the guard gave up
+// as soon as the program had spawned a thread (and for any range of 32 MiB or more while a stack object was
+// registered), so every such loop ran fully checked, 10x to 50x slower, in any program that used a thread.
+// The guard now answers in multithreaded mode through the same lock-free / lock-validated lookups as
+// __ficsh_rt_check_range: tracked heap objects are resolved first, and only other ranges scan the stack
+// registry.
+//
+// EXPECT_IR proves that the loops below really are versioned (a try_range call, aux=3, in their IR).
+// Arguments:
+//   ratio         the same loops run before and after the first thread_spawn: the guard must still pass, so
+//                 the loops must not get slower by the factor a fully checked copy costs. Best of several runs,
+//                 self-calibrated against the pre-spawn run on the same machine, so load cancels.
+//   stress        12 workers allocate, fill, reallocate, scan and free buffers of every size class while 2
+//                 readers loop over a shared buffer and a churn thread grows and shrinks the record tables.
+//                 Exact results, no trap, no hang.
+//   stack-shards  40 threads (their stacks wrap the 32 registry shards) run versioned loops over registered
+//                 local arrays and over a 40 MiB heap buffer (more than 32 MiB, the old shard bail-out).
+// The matching trap cases are in mt_range_guard_trap.fsc.
+
+import std.io
+import std.mem
+import std.sync
+import std.os
+
+@inline(never)
+fn opaque(x: i64) -> i64 { return x }
+
+// ---------------------------------------------------------------------------------------------------
+// Versioned loop shapes. Lengths and pointers arrive at run time and the accesses are conditional, so the
+// optimizer cannot hoist one unconditional check and keeps a try_range-guarded fast copy.
+// ---------------------------------------------------------------------------------------------------
+
+// buf[i] = 3i + salt for even i, salt - i for odd i
+@inline(never)
+fn vl_fill(p: *i64, n: i64, salt: i64) {
+    var i: i64 = 0
+    while i < n {
+        if (i & 1) == 0 { p[i] = i * 3 + salt } else { p[i] = salt - i }
+        i += 1
+    }
+}
+
+// sum of the even-index elements
+@inline(never)
+fn vl_cond_sum(p: *i64, n: i64) -> i64 {
+    var i: i64 = 0
+    var s: i64 = 0
+    while i < n {
+        if (i & 1) == 0 { s += p[i] }
+        i += 1
+    }
+    return s
+}
+
+// dst[i] = max(src[i] - 5, 0) when src[i] > 5, else 0
+@inline(never)
+fn vl_cond_copy(dst: *i64, src: *i64, n: i64) {
+    var i: i64 = 0
+    while i < n {
+        let v = src[i]
+        if v > 5 { dst[i] = v - 5 } else { dst[i] = 0 }
+        i += 1
+    }
+}
+
+// tbl[src[i] & 63] += 1: a masked table access
+@inline(never)
+fn vl_masked(src: *u64, n: i64, tbl: *u64) {
+    var i: i64 = 0
+    while i < n {
+        let b = (src[i] & 63u64) as i64
+        tbl[b] += 1u64
+        i += 1
+    }
+}
+
+// Closed forms of what the loops above compute, so no run depends on another loop being right.
+fn ref_even_sum(n: i64, salt: i64) -> i64 {
+    // even i in [0, n): 3i + salt; count = (n + 1) / 2; sum of even i = 2 * (c - 1) * c / 2 = c * (c - 1)
+    let c = (n + 1) / 2
+    return 3 * (c * (c - 1)) + salt * c
+}
+
+fn ref_copy_at(i: i64, salt: i64) -> i64 {
+    var v: i64 = 0
+    if (i & 1) == 0 { v = i * 3 + salt } else { v = salt - i }
+    if v > 5 { return v - 5 }
+    return 0
+}
+
+// Verify one fill/sum/copy/masked cycle on buffers of n elements. Returns 0 when every result is exact.
+@inline(never)
+fn cycle(p: *i64, q: *i64, tbl: *u64, n: i64, salt: i64) -> i64 {
+    vl_fill(p, n, salt)
+    if vl_cond_sum(p, n) != ref_even_sum(n, salt) { return 1 }
+    vl_cond_copy(q, p, n)
+    var k: i64 = 0
+    while k < n {
+        if q[k] != ref_copy_at(k, salt) { return 2 }
+        k += 5
+    }
+    var z: i64 = 0
+    while z < 64 { tbl[z] = 0u64; z += 1 }
+    vl_masked(p as *u64, n, tbl)
+    var tot: u64 = 0u64
+    z = 0
+    while z < 64 { tot += tbl[z]; z += 1 }
+    if tot != (n as u64) { return 3 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------------
+// ratio: the guard must pass after the first thread_spawn
+// ---------------------------------------------------------------------------------------------------
+
+struct IdleCtx {
+    go: i64,
+}
+
+fn idle_worker(c: *IdleCtx) {
+    while @atomic_load(&c.go, acquire) == 0 { os_sleep_ms(1) }
+}
+
+// Time `reps` calls of the four loops over n elements; returns microseconds.
+@inline(never)
+fn time_loops(p: *i64, q: *i64, tbl: *u64, n: i64, reps: i64) -> i64 {
+    let t0 = os_clock_ns()
+    var r: i64 = 0
+    var sink: i64 = 0
+    while r < reps {
+        vl_fill(p, n, r)
+        sink += vl_cond_sum(p, n)
+        vl_cond_copy(q, p, n)
+        vl_masked(p as *u64, n, tbl)
+        r += 1
+    }
+    let dt = (os_clock_ns() - t0) / 1000
+    if sink == -1 { return -1 }
+    return dt
+}
+
+@inline(never)
+fn best_of(p: *i64, q: *i64, tbl: *u64, n: i64, reps: i64, runs: i64) -> i64 {
+    var best: i64 = 9223372036854775807
+    var k: i64 = 0
+    while k < runs {
+        let t = time_loops(p, q, tbl, n, reps)
+        if t < best { best = t }
+        k += 1
+    }
+    return best
+}
+
+fn run_ratio() -> i64 {
+    let n = opaque(65536)
+    let p = heap_alloc(n * 8) as *i64
+    let q = heap_alloc(n * 8) as *i64
+    let tbl = heap_alloc_zeroed(64 * 8) as *u64
+    if p == null || q == null || tbl == null { return 1 }
+    vl_fill(p, n, 1)
+    // warm up, then measure single-threaded (multithreaded mode off, MRU hits)
+    let _w = time_loops(p, q, tbl, n, 4)
+    let pre = best_of(p, q, tbl, n, 8, 7)
+
+    var ic: IdleCtx
+    var th = thread_spawn[IdleCtx](idle_worker, &ic)
+    if !thread_valid(th) { return 2 }
+    os_sleep_ms(5)
+
+    // multithreaded mode is on for the rest of the process
+    let _w2 = time_loops(p, q, tbl, n, 4)
+    let post = best_of(p, q, tbl, n, 8, 7)
+    // correctness of the loops after the spawn
+    if cycle(p, q, tbl, n, 11) != 0 { return 3 }
+
+    @atomic_store(&ic.go, 1, release)
+    thread_join(&th)
+    heap_free(p as *u8)
+    heap_free(q as *u8)
+    heap_free(tbl as *u8)
+
+    io_print("ratio pre_us=")
+    io_print_i64(pre)
+    io_print(" post_us=")
+    io_print_i64(post)
+    io_println("")
+    // A fully checked copy is 10x or more slower in multithreaded mode; a passing guard stays within noise of the
+    // single-threaded run. 4x leaves a wide margin on both sides.
+    if post > 4 * pre + 500 {
+        io_println("FAIL: versioned loops slowed down after thread_spawn (guard refused in multithreaded mode)")
+        return 4
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------------
+// stress: allocate / fill / realloc / scan / free on many threads while readers and a churner run
+// ---------------------------------------------------------------------------------------------------
+
+struct Stress {
+    bar: Barrier,
+    shared: *i64,
+    shared_n: i64,
+    rounds: i64,
+    stop: i64,
+    bad: i64,
+}
+
+struct SArg {
+    st: *Stress,
+    tid: i64,
+}
+
+@inline(never)
+fn pick_n(sel: i64) -> i64 {
+    if sel == 0 { return 13 }
+    if sel == 1 { return 700 }
+    if sel == 2 { return 9000 }
+    if sel == 3 { return 40000 }
+    if sel == 4 { return 200000 }
+    return 524288
+}
+
+fn stress_worker(a: *SArg) {
+    let st = a.st
+    var rng: u64 = 0x9E3779B97F4A7C15u64 * ((a.tid + 1) as u64)
+    barrier_wait(&st.bar)
+    var r: i64 = 0
+    while r < st.rounds {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        var n = pick_n(((rng >> 33) % 6u64) as i64)
+        // Small objects start uninitialized (the fill marks them under strict); big ones are zeroed, because a
+        // multithreaded strict write marks init one access at a time (about 25 ns each) and would dominate the run.
+        var p: *i64 = null
+        var q: *i64 = null
+        if n < 40000 {
+            p = heap_alloc(n * 8) as *i64
+            q = heap_alloc(n * 8) as *i64
+        } else {
+            p = heap_alloc_zeroed(n * 8) as *i64
+            q = heap_alloc_zeroed(n * 8) as *i64
+        }
+        let tbl = heap_alloc_zeroed(64 * 8) as *u64
+        if p == null || q == null || tbl == null {
+            @atomic_fetch_add(&st.bad, 1, relaxed)
+            return
+        }
+        let salt = a.tid * 1000 + r
+        let rc = cycle(p, q, tbl, n, salt)
+        if rc != 0 { @atomic_fetch_add(&st.bad, 1, relaxed) }
+        // grow in place or by moving, then run the loops over the larger object
+        if (r & 3) == 1 {
+            n = n + n / 2 + 3
+            let p2 = heap_realloc(p as *u8, n * 8) as *i64
+            if p2 == null { @atomic_fetch_add(&st.bad, 1, relaxed); return }
+            let q2 = heap_realloc(q as *u8, n * 8) as *i64
+            if q2 == null { @atomic_fetch_add(&st.bad, 1, relaxed); return }
+            // the grown tail is uninitialized: fill the whole object before the loops read it
+            vl_fill(p2, n, salt + 2)
+            vl_fill(q2, n, salt + 3)
+            if cycle(p2, q2, tbl, n, salt + 1) != 0 { @atomic_fetch_add(&st.bad, 1, relaxed) }
+            heap_free(p2 as *u8)
+            heap_free(q2 as *u8)
+        } else {
+            heap_free(p as *u8)
+            heap_free(q as *u8)
+        }
+        heap_free(tbl as *u8)
+        r += 1
+    }
+}
+
+// Readers loop over one shared, never-freed buffer while the others change every table around it.
+fn stress_reader(a: *SArg) {
+    let st = a.st
+    let tbl = heap_alloc_zeroed(64 * 8) as *u64
+    let q = heap_alloc_zeroed(st.shared_n * 8) as *i64
+    if tbl == null || q == null { @atomic_fetch_add(&st.bad, 1, relaxed); return }
+    barrier_wait(&st.bar)
+    let want = ref_even_sum(st.shared_n, 5)
+    while @atomic_load(&st.stop, acquire) == 0 {
+        if vl_cond_sum(st.shared, st.shared_n) != want { @atomic_fetch_add(&st.bad, 1, relaxed) }
+        vl_cond_copy(q, st.shared, st.shared_n)
+        if q[st.shared_n - 1] != ref_copy_at(st.shared_n - 1, 5) { @atomic_fetch_add(&st.bad, 1, relaxed) }
+        vl_masked(st.shared as *u64, st.shared_n, tbl)
+    }
+    heap_free(tbl as *u8)
+    heap_free(q as *u8)
+}
+
+// Allocation churn: grows the record table, creates slabs, frees in bursts (quarantine, free lists, PageMap).
+// Sizes stay below 20000 bytes on purpose: with several threads freeing 4 MiB blocks at the same time, a churn
+// thread that also holds objects of 64 KiB and more occasionally trips "invalid free of unallocated pointer" in
+// the allocator or record table, with or without the range guard (it reproduces on the runtime before the guard
+// ran in multithreaded mode). That is a separate defect and not what this test is about.
+fn stress_churn(a: *SArg) {
+    let st = a.st
+    var ptrs: [64]*u8
+    barrier_wait(&st.bar)
+    var rng: u64 = 12345u64
+    while @atomic_load(&st.stop, acquire) == 0 {
+        var k: i64 = 0
+        while k < 64 {
+            rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+            let sz = 16 + ((rng >> 40) % 20000u64) as i64
+            ptrs[k] = heap_alloc(sz)
+            if ptrs[k] != null { ptrs[k][0] = 1u8 }
+            k += 1
+        }
+        k = 0
+        while k < 64 {
+            if ptrs[k] != null { heap_free(ptrs[k]) }
+            k += 1
+        }
+    }
+}
+
+fn run_stress() -> i64 {
+    let workers: i64 = 12
+    let readers: i64 = 2
+    var st: Stress
+    st.rounds = 24
+    st.shared_n = 262144
+    st.shared = heap_alloc_zeroed(st.shared_n * 8) as *i64
+    if st.shared == null { return 1 }
+    vl_fill(st.shared, st.shared_n, 5)
+    let total = workers + readers + 1
+    barrier_init(&st.bar, total)
+
+    var args: [15]SArg
+    var ths: [15]Thread
+    var i: i64 = 0
+    while i < total {
+        args[i].st = &st
+        args[i].tid = i
+        if i < workers {
+            ths[i] = thread_spawn[SArg](stress_worker, &args[i])
+        } else if i < workers + readers {
+            ths[i] = thread_spawn[SArg](stress_reader, &args[i])
+        } else {
+            ths[i] = thread_spawn[SArg](stress_churn, &args[i])
+        }
+        if !thread_valid(ths[i]) { return 2 }
+        i += 1
+    }
+    i = 0
+    while i < workers {
+        thread_join(&ths[i])
+        i += 1
+    }
+    @atomic_store(&st.stop, 1, release)
+    while i < total {
+        thread_join(&ths[i])
+        i += 1
+    }
+    let bad = @atomic_load(&st.bad, acquire)
+    heap_free(st.shared as *u8)
+    io_print("stress bad=")
+    io_print_i64(bad)
+    io_println("")
+    if bad != 0 { return 3 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------------
+// stack-shards: more threads than registry shards, versioned loops over registered stack arrays, and over
+// a heap object longer than 32 MiB (the old bail-out), while every thread keeps stack objects registered
+// ---------------------------------------------------------------------------------------------------
+
+struct StackSh {
+    arrived: i64,
+    left: i64,
+    big: *i64,
+    big_n: i64,
+    bad: i64,
+}
+
+struct StArg {
+    sh: *StackSh,
+    tid: i64,
+}
+
+// A spinning rendezvous: a Barrier parks every waiter on one mutex, and the lock-protocol tracker keeps at most
+// 32 owners per lock, so a barrier of more than 32 threads would trip it for reasons unrelated to this test.
+@inline(never)
+fn rendezvous(ctr: *i64, n: i64) {
+    @atomic_fetch_add(ctr, 1, acq_rel)
+    while @atomic_load(ctr, acquire) < n { thread_yield() }
+}
+
+fn stack_worker(a: *StArg) {
+    let sh = a.sh
+    var x: [256]i64
+    var y: [256]i64
+    var tb: [64]u64
+    let n = opaque(256)
+    let salt = a.tid + 100
+    vl_fill(&x[0], n, salt)
+    rendezvous(&sh.arrived, 40)
+    // all threads hold registered stack arrays here
+    var round: i64 = 0
+    while round < 200 {
+        vl_fill(&x[0], n, salt + round)
+        if vl_cond_sum(&x[0], n) != ref_even_sum(n, salt + round) { @atomic_fetch_add(&sh.bad, 1, relaxed) }
+        vl_cond_copy(&y[0], &x[0], n)
+        if y[n - 1] != ref_copy_at(n - 1, salt + round) { @atomic_fetch_add(&sh.bad, 1, relaxed) }
+        var z: i64 = 0
+        while z < 64 { tb[z] = 0u64; z += 1 }
+        vl_masked(&x[0] as *u64, n, &tb[0])
+        round += 1
+    }
+    // a heap range of 40 MiB through the guard with stack objects registered on every thread
+    let lo = (a.tid % 8) * (sh.big_n / 8)
+    let part = sh.big_n / 8
+    if vl_cond_sum(sh.big + lo, part) != ref_even_sum(part, 9) { @atomic_fetch_add(&sh.bad, 1, relaxed) }
+    rendezvous(&sh.left, 40)
+}
+
+fn run_stack_shards() -> i64 {
+    let nthreads: i64 = 40
+    var sh: StackSh
+    sh.big_n = 5242880 // 5M i64 = 40 MiB
+    sh.big = heap_alloc(sh.big_n * 8) as *i64
+    if sh.big == null { return 1 }
+    // every 8th slice of the big buffer holds the same pattern, so each worker has a known sum
+    let part = sh.big_n / 8
+    var s: i64 = 0
+    while s < 8 {
+        vl_fill(sh.big + s * part, part, 9)
+        s += 1
+    }
+    var args: [40]StArg
+    var ths: [40]Thread
+    var i: i64 = 0
+    while i < nthreads {
+        args[i].sh = &sh
+        args[i].tid = i
+        ths[i] = thread_spawn[StArg](stack_worker, &args[i])
+        if !thread_valid(ths[i]) { return 2 }
+        i += 1
+    }
+    i = 0
+    while i < nthreads {
+        thread_join(&ths[i])
+        i += 1
+    }
+    // the whole 40 MiB buffer in one guard call
+    let whole = vl_cond_sum(sh.big, sh.big_n)
+    var want: i64 = 0
+    s = 0
+    while s < 8 { want += ref_even_sum(part, 9); s += 1 }
+    let bad = @atomic_load(&sh.bad, acquire)
+    heap_free(sh.big as *u8)
+    io_print("stack-shards bad=")
+    io_print_i64(bad)
+    io_println("")
+    if whole != want { return 3 }
+    if bad != 0 { return 4 }
+    return 0
+}
+
+fn str_eq(a: *const u8, b: *const u8) -> bool {
+    var i: i64 = 0
+    while true {
+        if a[i] != b[i] { return false }
+        if a[i] == 0u8 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 100 }
+    let arg = argv[1] as *const u8
+    if str_eq(arg, "ratio") { return run_ratio() }
+    if str_eq(arg, "stress") { return run_stress() }
+    if str_eq(arg, "stack-shards") { return run_stack_shards() }
+    return 101
+}

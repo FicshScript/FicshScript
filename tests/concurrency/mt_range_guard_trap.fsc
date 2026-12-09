@@ -1,0 +1,237 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// TEST: KIND=trap
+// TEST: OPTS=-O2
+// TEST: MODES=verified,strict,provenance
+// TEST: ARGS=oob-slab;oob-large;oob-huge;oob-masked;oob-stack;oob-worker-heap;uaf-slab;uaf-large;uaf-by-other-thread;uaf-masked
+// TEST: EXPECT_STDERR=/\[line [0-9]+\]: (strict (heap|stack) buffer overflow|provenance out-of-bounds pointer escape|strict use-after-free) detected/
+// TEST: TIMEOUT=60
+// TEST: TIERS=pr,nightly
+
+// The multithreaded range guard (__ficsh_rt_try_range) must still send a bad range to the exact checked loop:
+// after thread_spawn every case below has to trap exactly as it does in a single-threaded program, with the
+// same diagnostic, at the line of the first bad access, and before the guarded loop can touch the object.
+// Cases:
+//   oob-slab         16 element heap object (BiBOP slab), loop runs one element too far
+//   oob-large        1 MiB heap object (PageMap-large record), one element too far
+//   oob-huge         40 MiB heap object (more than 32 registry shards), one element too far
+//   oob-masked       masked table whose mask (63) admits one more slot than the object has (63)
+//   oob-stack        registered stack array overflowed by one element in a worker thread
+//   oob-worker-heap  heap object overflowed by a worker thread while another worker churns the allocator
+//   uaf-slab         slab object freed, then looped over
+//   uaf-large        large object freed, then looped over
+//   uaf-by-other-thread  object freed by a joined worker thread, then looped over by the main thread
+//   uaf-masked       freed object behind a masked table access
+// Uninitialized-read traps after thread_spawn are in mt_range_guard_uninit_trap.fsc.
+
+import std.io
+import std.mem
+import std.sync
+import std.os
+
+@inline(never)
+fn opaque(x: i64) -> i64 { return x }
+
+// Range-versioned loop shapes (see mt_range_guard.fsc): run-time pointers and lengths, conditional accesses.
+@inline(never)
+fn vl_fill(p: *i64, n: i64, salt: i64) {
+    var i: i64 = 0
+    while i < n {
+        if (i & 1) == 0 { p[i] = i * 3 + salt } else { p[i] = salt - i }
+        i += 1
+    }
+}
+
+@inline(never)
+fn vl_cond_sum(p: *i64, n: i64) -> i64 {
+    var i: i64 = 0
+    var s: i64 = 0
+    while i < n {
+        if (i & 1) == 0 { s += p[i] }
+        i += 1
+    }
+    return s
+}
+
+@inline(never)
+fn vl_masked(src: *u64, n: i64, tbl: *u64) {
+    var i: i64 = 0
+    while i < n {
+        let b = (src[i] & 63u64) as i64
+        tbl[b] += 1u64
+        i += 1
+    }
+}
+
+struct IdleCtx {
+    go: i64,
+}
+
+fn idle_worker(c: *IdleCtx) {
+    while @atomic_load(&c.go, acquire) == 0 { os_sleep_ms(1) }
+}
+
+var g_idle: IdleCtx
+
+// After this returns the program is multithreaded for the rest of its life.
+fn go_multithreaded() -> Thread {
+    var t = thread_spawn[IdleCtx](idle_worker, &g_idle)
+    os_sleep_ms(2)
+    return t
+}
+
+// ---- cases ----------------------------------------------------------------------------------------
+
+fn case_oob(n_elems: i64) -> i64 {
+    let n = opaque(n_elems)
+    let p = heap_alloc(n * 8) as *i64
+    if p == null { return 1 }
+    vl_fill(p, n, 1)
+    // one past the end: the guard has to fail and the checked copy has to trap at the store
+    vl_fill(p, n + 1, 2)
+    let s = vl_cond_sum(p, n)
+    heap_free(p as *u8)
+    return s
+}
+
+fn case_oob_masked() -> i64 {
+    let n = opaque(512)
+    let tbl = heap_alloc_zeroed(63 * 8) as *u64
+    let src = heap_alloc_zeroed(n * 8) as *u64
+    if tbl == null || src == null { return 1 }
+    // mask 63 admits slots 0..63 but the table has 63 slots; make slot 63 reachable
+    var i: i64 = 0
+    while i < n { src[i] = (i & 63) as u64; i += 1 }
+    vl_masked(src, n, tbl)
+    heap_free(tbl as *u8)
+    heap_free(src as *u8)
+    return 0
+}
+
+struct StackArg {
+    n: i64,
+}
+
+fn stack_overflow_worker(a: *StackArg) {
+    var buf: [64]i64
+    let n = opaque(64)
+    vl_fill(&buf[0], n, 1)
+    // overflow the registered array by one element
+    vl_fill(&buf[0], n + a.n, 2)
+}
+
+fn case_oob_stack() -> i64 {
+    var a: StackArg
+    a.n = 1
+    var t = thread_spawn[StackArg](stack_overflow_worker, &a)
+    thread_join(&t)
+    return 0
+}
+
+struct HeapArg {
+    p: *i64,
+    n: i64,
+    go: i64,
+}
+
+fn churn_worker(a: *HeapArg) {
+    var k: i64 = 0
+    while @atomic_load(&a.go, acquire) == 0 {
+        let q = heap_alloc(1024 + (k & 1023) * 64)
+        if q != null { q[0] = 1u8; heap_free(q) }
+        k += 1
+    }
+}
+
+fn overflow_worker(a: *HeapArg) {
+    vl_fill(a.p, a.n, 1)
+    vl_fill(a.p, a.n + 1, 2)
+}
+
+fn case_oob_worker_heap() -> i64 {
+    var h: HeapArg
+    h.n = opaque(200000)
+    h.go = 0
+    h.p = heap_alloc(h.n * 8) as *i64
+    if h.p == null { return 1 }
+    var c = thread_spawn[HeapArg](churn_worker, &h)
+    var w = thread_spawn[HeapArg](overflow_worker, &h)
+    thread_join(&w)
+    @atomic_store(&h.go, 1, release)
+    thread_join(&c)
+    heap_free(h.p as *u8)
+    return 0
+}
+
+fn case_uaf(n_elems: i64) -> i64 {
+    let n = opaque(n_elems)
+    let p = heap_alloc(n * 8) as *i64
+    if p == null { return 1 }
+    vl_fill(p, n, 1)
+    heap_free(p as *u8)
+    // dangling: the guard must see the freed object
+    return vl_cond_sum(p, n)
+}
+
+fn free_worker(a: *HeapArg) {
+    heap_free(a.p as *u8)
+}
+
+fn case_uaf_by_other_thread() -> i64 {
+    var h: HeapArg
+    h.n = opaque(30000)
+    h.p = heap_alloc(h.n * 8) as *i64
+    if h.p == null { return 1 }
+    vl_fill(h.p, h.n, 1)
+    var t = thread_spawn[HeapArg](free_worker, &h)
+    thread_join(&t)
+    return vl_cond_sum(h.p, h.n)
+}
+
+fn case_uaf_masked() -> i64 {
+    let n = opaque(256)
+    let tbl = heap_alloc_zeroed(64 * 8) as *u64
+    let src = heap_alloc_zeroed(n * 8) as *u64
+    if tbl == null || src == null { return 1 }
+    heap_free(tbl as *u8)
+    vl_masked(src, n, tbl)
+    heap_free(src as *u8)
+    return 0
+}
+
+fn str_eq(a: *const u8, b: *const u8) -> bool {
+    var i: i64 = 0
+    while true {
+        if a[i] != b[i] { return false }
+        if a[i] == 0u8 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 { return 100 }
+    let arg = argv[1] as *const u8
+    var th = go_multithreaded()
+    var rc: i64 = 101
+    if str_eq(arg, "oob-slab") { rc = case_oob(16) }
+    else if str_eq(arg, "oob-large") { rc = case_oob(131072) }
+    else if str_eq(arg, "oob-huge") { rc = case_oob(5242880) }
+    else if str_eq(arg, "oob-masked") { rc = case_oob_masked() }
+    else if str_eq(arg, "oob-stack") { rc = case_oob_stack() }
+    else if str_eq(arg, "oob-worker-heap") { rc = case_oob_worker_heap() }
+    else if str_eq(arg, "uaf-slab") { rc = case_uaf(16) }
+    else if str_eq(arg, "uaf-large") { rc = case_uaf(131072) }
+    else if str_eq(arg, "uaf-by-other-thread") { rc = case_uaf_by_other_thread() }
+    else if str_eq(arg, "uaf-masked") { rc = case_uaf_masked() }
+    @atomic_store(&g_idle.go, 1, release)
+    thread_join(&th)
+    // a trap never returns; every case must reach one
+    io_println("not detected")
+    return 9
+}
