@@ -132,6 +132,59 @@ fn ma_mark_aid_escaped(aid: i64, mask_arr: *u64, mask_idx: i64, aid_cnt: i64) {
     }
 }
 
+// A dereference through a pointer that no single allocation describes (it may refer to several allocations, or to one
+// allocation and to an object the auditor does not track) proves nothing about any of them. Every allocation the pointer
+// may refer to loses the "only accessed through proven dereferences" property, so PRF_LOCAL_LIFECYCLE, PRF_ALLOC_FULL_INIT
+// and the other per-allocation proofs are not stamped on it. Without this only the primary allocation was recorded, and
+// the result depended on the order of the join.
+fn ma_poison_deref(aid: i64, mask_arr: *u64, mask_idx: i64, aid_cnt: i64, is_load: bool) {
+    if aid >= 0 && aid < aid_cnt {
+        g_ma_aid_bad_deref[aid] = 1
+        if is_load { g_ma_aid_uninit_rd[aid] = 1 }
+    }
+    let nw = ma_mask_words(aid_cnt)
+    if mask_arr != null && ma_mask_nonzero(mask_arr, mask_idx, nw) {
+        var lim = aid_cnt
+        if lim > 255 { lim = 255 }
+        var ma: i64 = 0
+        while ma < lim {
+            if ma_mask_has_bit(mask_arr, mask_idx, ma) {
+                g_ma_aid_bad_deref[ma] = 1
+                if is_load { g_ma_aid_uninit_rd[ma] = 1 }
+            }
+            ma += 1
+        }
+    }
+}
+
+// Join of two null states. MA_NULL_NONE means "nothing is known" (a loaded or returned pointer), not "no pointer": the join
+// of an unknown pointer with a checked non-null one is unknown, not non-null.
+fn ma_null_join(a: i64, b: i64) -> i64 {
+    if a == b { return a }
+    if a == MA_NULL_NONE || b == MA_NULL_NONE { return MA_NULL_NONE }
+    return a | b
+}
+
+// Null state of a slot on the edge of a pointer-vs-null branch. The branch itself proves the null state on its edge. When the
+// slot was believed to be the opposite, the state is marked MA_NULL_JUNK: the belief came from an early (or imprecise) pass,
+// so the pointer on this edge is not counted as an untracked pointer when the edge joins another state (see audit_merge_edge).
+fn ma_null_narrow(cur: i64, to: i64) -> i64 {
+    let c = cur & 7
+    if (c == MA_NULL_YES && to == MA_NULL_NO) || (c == MA_NULL_NO && to == MA_NULL_YES) { return to | MA_NULL_JUNK }
+    if (cur & MA_NULL_JUNK) != 0 && c == to { return cur }
+    return (cur & MA_NULL_MAYUNK) | to
+}
+
+// The address of stack slot `v`'s object reached a place where accesses through it cannot be attributed to the object
+// (a join with a different object or an untracked pointer, or memory). Direct accesses to the object then prove
+// nothing that would justify leaving the object out of the runtime registry.
+fn ma_taint_stack_obj(said: i64) {
+    if said <= -2 {
+        let sl = -(said + 2)
+        if sl < g_ma_slot_cap { g_ma_s_taint[sl] = 1 }
+    }
+}
+
 // --- Field-Sensitive Heap & Aggregate Field Graph Helpers ---
 fn ma_hf_find(hf_cnt: i64, kind: i64, id: i64, off: i64) -> i64 {
     var hi: i64 = 0
@@ -962,11 +1015,30 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
         let idx = sl_base + ti
         let old_a = g_ma_in_said[idx]
         var new_a = cur_said[s]
+        // The slot keeps the object it holds on either path, so ownership (leaks, frees) stays exact. When the other path holds
+        // a pointer the auditor does not track (loaded, passed in, global) and not a definitely-null one, the slot is marked
+        // MA_NULL_MAYUNK, and a pointer read from it is not described by that object alone (see SlotLoad). A join of two
+        // different stack objects, or of a stack object and an allocation, keeps neither: -1.
         if old_a == new_a { new_a = old_a }
         else if old_a == -1 { new_a = cur_said[s] }
         else if new_a == -1 { new_a = old_a }
         else if old_a <= -2 || new_a <= -2 { new_a = -1 }
         else { new_a = old_a }
+        let old_n = g_ma_in_snull[idx]
+        let cur_n = cur_snull[s]
+        let old_junk = (old_n & MA_NULL_JUNK) != 0
+        let cur_junk = (cur_n & MA_NULL_JUNK) != 0
+        var unk = (old_n | cur_n) & MA_NULL_MAYUNK
+        let old_tr = old_a != -1 || (nw > 0 && ma_mask_nonzero(g_ma_in_smask, idx, nw))
+        let cur_tr = cur_said[s] != -1 || (nw > 0 && ma_mask_nonzero(cur_smask, s, nw))
+        if old_tr != cur_tr {
+            if !old_tr && !old_junk && (old_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+            if !cur_tr && !cur_junk && (cur_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+        }
+        if (new_a == -1 && old_a != cur_said[s]) || unk != 0 {
+            ma_taint_stack_obj(old_a)
+            ma_taint_stack_obj(cur_said[s])
+        }
         if new_a != old_a {
             g_ma_in_said[idx] = new_a
             changed = 1
@@ -986,8 +1058,8 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
             g_ma_in_sloc[idx] = new_l
             changed = 1
         }
-        let old_n = g_ma_in_snull[idx]
-        let new_n = old_n | cur_snull[s]
+        var new_n: i64 = ma_null_join(old_n & 7, cur_n & 7) | unk
+        if old_junk && cur_junk { new_n = new_n | MA_NULL_JUNK }
         if new_n != old_n {
             g_ma_in_snull[idx] = new_n
             changed = 1
@@ -1136,17 +1208,28 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
             let idx = hf_base + hi
             let old_a = g_ma_in_hf_aid[idx]
             var new_a = g_ma_cur_hf_aid[hi]
+            // The field keeps the allocation it holds on either path, so ownership (leaks, frees) stays exact. When the other
+            // path holds a pointer the auditor does not track, the entry is marked MA_NULL_MAYUNK, and a pointer loaded
+            // from it is not described by that allocation alone (see the Load handler).
             if old_a == new_a { new_a = old_a }
             else if old_a < 0 { new_a = new_a }
             else { new_a = old_a }
+            let old_tr = old_a >= 0 || ma_mask_nonzero(g_ma_in_hf_mask, idx, nw)
+            let cur_tr = g_ma_cur_hf_aid[hi] >= 0 || ma_mask_nonzero(&g_ma_cur_hf_mask[0], hi, nw)
+            let old_n = g_ma_in_hf_null[idx]
+            let cur_n = g_ma_cur_hf_null[hi]
+            var unk = (old_n | cur_n) & MA_NULL_MAYUNK
+            if old_tr != cur_tr {
+                if !old_tr && (old_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+                if !cur_tr && (cur_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+            }
             if new_a != old_a { g_ma_in_hf_aid[idx] = new_a; changed = 1 }
             if ma_mask_or_into(g_ma_in_hf_mask, idx, &g_ma_cur_hf_mask[0], hi, nw) != 0 { changed = 1 }
             let old_st = g_ma_in_hf_st[idx]
             let new_st = old_st | cur_hf_st[hi]
             if new_st != old_st { g_ma_in_hf_st[idx] = new_st; changed = 1 }
 
-            let old_n = g_ma_in_hf_null[idx]
-            let new_n = old_n | g_ma_cur_hf_null[hi]
+            let new_n = ma_null_join(old_n & 7, cur_n & 7) | unk
             if new_n != old_n { g_ma_in_hf_null[idx] = new_n; changed = 1 }
 
             let old_os = g_ma_in_hf_off_st[idx]
@@ -1202,7 +1285,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
                 let eff_off = ov + disp
                 if eff_off < 0 || eff_off + acc_width > sl_sz {
                     audit_diag(fi, MA_CAT_OOB, true, line, "compile-time stack buffer out-of-bounds access", 0)
-                } else if !bad_prov {
+                } else if !bad_prov && g_ma_s_taint[g_ma_vreg_sslot[ptr_v]] == 0 {
                     prf = prf | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT
                 }
             } else {
@@ -1212,7 +1295,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
                     if eff_lo >= sl_sz || (eff_hi < MA_FIN_HI && eff_hi < 0) {
                         audit_diag(fi, MA_CAT_OOB, true, line, "definite stack buffer out-of-bounds access", 0)
                     } else if eff_lo >= 0 && eff_hi < MA_FIN_HI && eff_hi + acc_width <= sl_sz {
-                        if !bad_prov { prf = prf | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT }
+                        if !bad_prov && g_ma_s_taint[g_ma_vreg_sslot[ptr_v]] == 0 { prf = prf | PRF_LIVE | PRF_INBOUNDS | PRF_SAME_OBJ | PRF_INIT }
                     } else if (eff_hi < MA_FIN_HI && eff_hi + acc_width > sl_sz) || (eff_lo > MA_FIN_LO && eff_lo < 0) {
                         audit_diag(fi, MA_CAT_OOB, false, line, "potential stack buffer out-of-bounds access", 0)
                     }
@@ -1230,10 +1313,10 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
         let st = ma_vreg_eff_st(ptr_v, aid_cnt)
         if st == MA_FREED {
             audit_diag(fi, MA_CAT_UAF, true, line, uaf_def_msg, ma_vreg_ref_free_line(ptr_v, aid_cnt))
-            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1 }
+            ma_poison_deref(aid, g_ma_vreg_mask, ptr_v, aid_cnt, is_load)
         } else if (st & MA_FREED) != 0 {
             audit_diag(fi, MA_CAT_UAF, false, line, uaf_pot_msg, ma_vreg_ref_free_line(ptr_v, aid_cnt))
-            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1 }
+            ma_poison_deref(aid, g_ma_vreg_mask, ptr_v, aid_cnt, is_load)
         } else if st == MA_ALIVE && aid >= 0 && aid < aid_cnt &&
                   (!has_m || ma_mask_is_singleton(g_ma_vreg_mask, ptr_v, aid, nw)) {
             let is_param_aid = (g_ma_aid_from_param[aid] >= 0)
@@ -1381,7 +1464,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
                 }
             }
         } else {
-            if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_deref[aid] = 1; if is_load { g_ma_aid_uninit_rd[aid] = 1 } }
+            ma_poison_deref(aid, g_ma_vreg_mask, ptr_v, aid_cnt, is_load)
         }
     }
     return prf

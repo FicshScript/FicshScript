@@ -272,6 +272,7 @@ fn audit_fn(fi: i64) {
     let has_leafn = scan.has_leafn
     let has_bounds = scan.has_bounds
     let has_local_arr = scan.has_local_arr
+    let has_lea_local = scan.has_lea_local
     let has_ptr_arith = scan.has_ptr_arith
     let has_res_or_lock = scan.has_res_or_lock
     let has_fallible = scan.has_fallible
@@ -393,7 +394,9 @@ fn audit_fn(fi: i64) {
         if nw > 0 { ma_mask_zero_n(g_ma_cur_smask, s0, nw) }
         g_ma_cur_sst[s0] = MA_NONE
         g_ma_cur_sloc[s0] = 0
-        g_ma_cur_snull[s0] = MA_NULL_NONE
+        // A local that has not been written yet holds zero (the frontend stores the initial value anyway). Treating it as
+        // definitely null, not unknown, keeps the join at a loop head from reading "no value yet" as an untracked pointer.
+        if g_all_slots[sstart + s0].is_param != 0 { g_ma_cur_snull[s0] = MA_NULL_NONE } else { g_ma_cur_snull[s0] = MA_NULL_YES }
         g_ma_cur_soff_st[s0] = MA_OFF_ZERO
         g_ma_cur_soff_val[s0] = 0
         g_ma_cur_sfn[s0] = -1
@@ -449,7 +452,7 @@ fn audit_fn(fi: i64) {
         if nw > 0 { ma_mask_zero_n(g_ma_in_smask, ti_z, nw) }
         g_ma_in_sst[ti_z] = MA_NONE
         g_ma_in_sloc[ti_z] = 0
-        g_ma_in_snull[ti_z] = MA_NULL_NONE
+        if g_all_slots[sstart + g_ma_tslots[ti_z]].is_param != 0 { g_ma_in_snull[ti_z] = MA_NULL_NONE } else { g_ma_in_snull[ti_z] = MA_NULL_YES }
         g_ma_in_soff_st[ti_z] = MA_OFF_ZERO
         g_ma_in_soff_val[ti_z] = 0
         g_ma_in_sfn[ti_z] = -1
@@ -563,7 +566,7 @@ fn audit_fn(fi: i64) {
     // Bug 3: mark local TypeKind.Array slots that are ever dynamically indexed (non-literal offset)
     // Bug 4: detect active `let before = base.field` snapshot tested by `if base.field == before`
     var ds0: i64 = 0
-    while ds0 < scnt { g_ma_s_dyn_arr[ds0] = 0; ds0 += 1 }
+    while ds0 < scnt { g_ma_s_dyn_arr[ds0] = 0; g_ma_s_taint[ds0] = 0; ds0 += 1 }
     g_ma_snap_slot = -1; g_ma_snap_base_sl = -1; g_ma_snap_off = 0
     g_ma_snap_cmp_blk = -1; g_ma_snap_eq_succ = -1
     if has_local_arr || aid_cnt > 0 {
@@ -679,7 +682,9 @@ fn audit_fn(fi: i64) {
     ctx.ret_is_ptr = ret_is_ptr; ctx.ret_is_agg = ret_is_agg; ctx.has_fallible = has_fallible
 
     // Acyclic CFG with no tracked heap allocs/snapshots converges in 1 RPO pass: run phase 1 directly with edge propagation!
-    var is_dag_1pass: bool = (aid_cnt == 0 && g_ma_snap_slot < 0)
+    // A function with address-taken stack objects needs the fixed point first: the objects whose addresses meet in a join
+    // are found there, and their direct accesses must not be stamped before that is known (g_ma_s_taint).
+    var is_dag_1pass: bool = (aid_cnt == 0 && g_ma_snap_slot < 0 && !has_lea_local)
     if is_dag_1pass {
         var dr: i64 = 0
         while dr < rpo_cnt {
@@ -1003,7 +1008,16 @@ fn audit_fn(fi: i64) {
                             if nw > 0 { ma_mask_copy(g_ma_vreg_mask, d, g_ma_cur_smask, sl, nw) }
                             g_ma_vreg_st[d] = g_ma_cur_sst[sl]
                             g_ma_vreg_loc[d] = g_ma_cur_sloc[sl]
-                            g_ma_vreg_null[d] = g_ma_cur_snull[sl]
+                            g_ma_vreg_null[d] = g_ma_cur_snull[sl] & 7
+                            if (g_ma_cur_snull[sl] & MA_NULL_MAYUNK) != 0 {
+                                // The slot holds a tracked object on one path and an untracked pointer on another, so no single
+                                // object describes the pointer: keep every allocation in the set, drop the primary one.
+                                if saved_a >= 0 { ma_mask_set_bit(g_ma_vreg_mask, d, saved_a) }
+                                g_ma_vreg_aid[d] = -1
+                                g_ma_vreg_is_lea[d] = 0
+                                g_ma_vreg_sslot[d] = sl
+                                g_ma_vreg_null[d] = MA_NULL_NONE
+                            }
                             g_ma_vreg_off_st[d] = g_ma_cur_soff_st[sl]
                             g_ma_vreg_off_val[d] = g_ma_cur_soff_val[sl]
                             if g_ma_cur_soff_st[sl] == MA_OFF_ZERO {
@@ -1976,13 +1990,28 @@ fn audit_fn(fi: i64) {
                     } else if op == IROp.Select {
                         if inst.dst >= 0 && inst.b >= 0 && inst.aux >= 0 {
                             let d = inst.dst
+                            // The pointer is one of two operands: a tracked allocation is the answer only when the other
+                            // operand is the same allocation or definitely null. Anything else is an unknown object
+                            // (mask kept, so the allocations it may be still lose their per-allocation proofs).
+                            let sa_b = g_ma_vreg_aid[inst.b]
+                            let sa_x = g_ma_vreg_aid[inst.aux]
+                            var sel_a: i64 = sa_b
+                            if sa_b != sa_x {
+                                if sa_b >= 0 && sa_x >= 0 { sel_a = sa_b }
+                                else if sa_b < 0 && g_ma_vreg_null[inst.b] == MA_NULL_YES && g_ma_vreg_is_lea[inst.b] == 0 { sel_a = sa_x }
+                                else if sa_x < 0 && g_ma_vreg_null[inst.aux] == MA_NULL_YES && g_ma_vreg_is_lea[inst.aux] == 0 { sel_a = sa_b }
+                                else { sel_a = -1 }
+                            }
+                            if sel_a == -1 && sa_b != sa_x {
+                                if g_ma_vreg_is_lea[inst.b] != 0 && g_ma_vreg_sslot[inst.b] >= 0 { ma_taint_stack_obj(-(g_ma_vreg_sslot[inst.b] + 2)) }
+                                if g_ma_vreg_is_lea[inst.aux] != 0 && g_ma_vreg_sslot[inst.aux] >= 0 { ma_taint_stack_obj(-(g_ma_vreg_sslot[inst.aux] + 2)) }
+                            }
                             ma_mask_copy(g_ma_vreg_mask, d, g_ma_vreg_mask, inst.b, nw)
                             ma_mask_or_into(g_ma_vreg_mask, d, g_ma_vreg_mask, inst.aux, nw)
-                            g_ma_vreg_aid[d] = g_ma_vreg_aid[inst.b]
-                            if g_ma_vreg_aid[d] < 0 { g_ma_vreg_aid[d] = g_ma_vreg_aid[inst.aux] }
+                            g_ma_vreg_aid[d] = sel_a
                             g_ma_vreg_st[d] = ma_vreg_eff_st(inst.b, aid_cnt) | ma_vreg_eff_st(inst.aux, aid_cnt)
                             g_ma_vreg_loc[d] = g_ma_vreg_loc[inst.b] | g_ma_vreg_loc[inst.aux]
-                            g_ma_vreg_null[d] = g_ma_vreg_null[inst.b] | g_ma_vreg_null[inst.aux]
+                            g_ma_vreg_null[d] = ma_null_join(g_ma_vreg_null[inst.b], g_ma_vreg_null[inst.aux])
                             var slo = g_ma_vreg_rlo[inst.b]
                             if g_ma_vreg_rlo[inst.aux] < slo { slo = g_ma_vreg_rlo[inst.aux] }
                             var shi = g_ma_vreg_rhi[inst.b]
