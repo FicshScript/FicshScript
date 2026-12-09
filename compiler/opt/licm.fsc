@@ -24,6 +24,33 @@ fn opt_licm_and_checks_once(fi: i64) -> i64 {
     return opt_licm_and_checks_once_ex(fi, false)
 }
 
+// Kind 3 index: is `v`, read by the check at `k`, this iteration's iv plus a constant d with -64 <= d <= 64?
+// Matches the iv itself (d = 0) when the check runs before the iv update at `iv_def_k`, and a single-def 64-bit
+// `iv + c`, `c + iv` or `iv - c` computed in the loop before that update (`a[c + 1]`, `a[c - 1]`). On a match
+// writes d to *out_d.
+fn opt_licm_iv_const_off(start: i64, h: i64, k: i64, v: i64, iv_v: i64, iv_def_k: i64, out_d: *i64) -> bool {
+    if v < 0 || iv_v < 0 { return false }
+    if v == iv_v {
+        if k >= iv_def_k { return false }
+        *out_d = 0
+        return true
+    }
+    if g_opt_def_cnt[v] != 1 { return false }
+    let dk = g_opt_def_idx[v]
+    if dk <= h || dk >= iv_def_k { return false }
+    let d = &g_ir[start + dk]
+    if d.tid != TID_I64 && d.tid != TID_U64 { return false }
+    var c_v: i64 = -1
+    if (d.op == IROp.Add || d.op == IROp.Sub) && d.a == iv_v { c_v = d.b }
+    else if d.op == IROp.Add && d.b == iv_v { c_v = d.a }
+    if c_v < 0 || g_opt_def_cnt[c_v] != 1 || g_opt_is_const[c_v] == 0 { return false }
+    var c = g_opt_cval[c_v]
+    if c < -64 || c > 64 { return false }
+    if d.op == IROp.Sub { c = -c }
+    *out_d = c
+    return true
+}
+
 fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
     if g_funcs[fi].is_runtime_fn != 0 { return 0 }
     let start = g_funcs[fi].ir_start
@@ -421,6 +448,7 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
 
             var gflag: i64 = 0
             if in_guard != 0 && !guard_matches_outer { gflag = 65536 }
+            var bt_d: i64 = 0
 
             // Kind 1: Pure loop-invariant LICM (or unmodified local-slot Load — safe across multi-BB!)
             // Exclude comparisons (Eq..UGe, FEq..FGe) so branch fusion stays intact
@@ -618,8 +646,9 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                     if gflag != 0 { has_guarded_hoist = 1 }
                     meaningful_hoist += 1
                 } else if saw_side_effect == 0 && op == IROp.BoundsTrap && iv_v >= 0 && iv_step == 1 && no_early_exit != 0 && in_guard == 0 &&
-                          inst.a == iv_v && k < iv_def_k && inst.b >= 0 && g_lp_def[inst.b] == 0 {
-                    // Kind 3: BoundsTrap(iv, len) -> BoundsTrap(last, len). A check after the iv update reads first+1 .. last+1.
+                          inst.b >= 0 && g_lp_def[inst.b] == 0 && opt_licm_iv_const_off(start, h, k, inst.a, iv_v, iv_def_k, &bt_d) {
+                    // Kind 3: BoundsTrap(iv + d, len) -> BoundsTrap(last + d, len), plus a check of first + d when d < 0.
+                    // A check after the iv update reads first+1 .. last+1, so the matcher only takes the iv before it.
                     g_lp_hoist[k] = 3
                     meaningful_hoist += 1
                 } else if g_mem_mode >= 2 && no_mut_call != 0 && (op == IROp.MemCheck || op == IROp.ProvCheck) {
@@ -1087,7 +1116,20 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                     }
                     g_stat_memchk_comb += 1
                 } else if hk == 3 {
-                    let inst = &g_ir[start + k]
+                    // Counted BoundsTrap(iv + d, len) -> BoundsTrap(last + d, len) [+ BoundsTrap(first + d, len) when d < 0].
+                    // The index takes every value first + d .. last + d in increasing order (step 1, first >= 0, |d| <= 64).
+                    // For d >= 0 they are all non-negative and the largest decides: `last + d` wrapping past INT64_MAX
+                    // still traps through the unsigned compare, as the iteration that wraps would. For d < 0 the first
+                    // index first + d >= -64 is checked too: a negative one traps, as the first iteration would, and
+                    // otherwise every index lies between the two checked ends.
+                    // `iv_v` holds `first` here, in the preheader. Both checks keep the trap kind and line.
+                    let i_a = g_ir[start + k].a
+                    let i_len = g_ir[start + k].b
+                    let i_imm = g_ir[start + k].imm
+                    let i_aux = g_ir[start + k].aux
+                    let i_line = g_ir[start + k].line
+                    var d: i64 = 0
+                    opt_licm_iv_const_off(start, h, k, i_a, iv_v, iv_def_k, &d)
                     var last_v = bound_v
                     if !iv_is_sle {
                         let c1_v = vc; vc += 1
@@ -1095,9 +1137,23 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                         ir_emit(IROp.ConstI, c1_v, -1, -1, 1, TID_I64)
                         ir_emit(IROp.Sub, last_v, bound_v, c1_v, 0, TID_I64)
                     }
-                    let bt = ir_emit(IROp.BoundsTrap, -1, last_v, inst.b, inst.imm, TID_VOID)
-                    g_ir[bt].aux = inst.aux
-                    g_ir[bt].line = inst.line
+                    if d != 0 {
+                        let cd_v = vc; vc += 1
+                        let ld_v = vc; vc += 1
+                        ir_emit(IROp.ConstI, cd_v, -1, -1, d, TID_I64)
+                        ir_emit(IROp.Add, ld_v, last_v, cd_v, 0, TID_I64)
+                        if d < 0 {
+                            let fd_v = vc; vc += 1
+                            ir_emit(IROp.Add, fd_v, iv_v, cd_v, 0, TID_I64)
+                            let bt0 = ir_emit(IROp.BoundsTrap, -1, fd_v, i_len, i_imm, TID_VOID)
+                            g_ir[bt0].aux = i_aux
+                            g_ir[bt0].line = i_line
+                        }
+                        last_v = ld_v
+                    }
+                    let bt = ir_emit(IROp.BoundsTrap, -1, last_v, i_len, i_imm, TID_VOID)
+                    g_ir[bt].aux = i_aux
+                    g_ir[bt].line = i_line
                     g_stat_bounds_hoist += 1
                 } else if hk == 4 || hk == 11 {
                     if hk == 4 { g_stat_bounds_elim += 1 }
