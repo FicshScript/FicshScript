@@ -286,7 +286,7 @@ Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) ru
 | Baseline ISA audit (no post-SSE3; no ARM64 LSE/`x18`/A53 errata) | `run_all.sh`, `test_cross_targets.sh` | Verified | Verified (`ficshc.exe`) | Verified (`llvm-objdump`) |
 | Core, ABI, generics, optimizer, auto-vec, diagnostics, stdlib | `test_core`, `test_abi_*`, `test_ir_opts`, `test_autovec`, `test_diagnostics.sh`, `test_std_*` | Verified (all 4 mem modes) | Verified (CI `.exe` bundle) | Verified (`test_autovec`, `test_std`) |
 | Static auditor & runtime memory traps | `test_mem_audit.sh`, `test_mem_rt.sh`, `test_strict_check_cost.sh`, `trap_*.exe` | Verified | Verified (`trap_*.exe`) | Shared compiler/IR |
-| 14-blindspot adversarial memory suite (4 oracles) | `tests/mem_adversary/run_adversary.sh` | Verified (301/301) | Shared compiler/IR | Shared compiler/IR |
+| 14-blindspot adversarial memory suite (5 oracles incl. audit-on) | `tests/mem_adversary/run_adversary.sh` | Verified (352/352) | Shared compiler/IR | Shared compiler/IR |
 | Proof-soundness probes (one probe set per `PRF_*` proof kind; proofs on vs `--no-proof-elision`) | `tests/proof_soundness/run_proof_probes.py` | Verified (181 probes) | Shared compiler/IR | Shared compiler/IR |
 | Tier-refinement oracle (every non-trapping run agrees across `off`/`fast`/`verified`/`strict`/`provenance`/`tsan`/`full`) | `tests/proof_soundness/tier_refinement.py` | Verified (7 tiers x 3 opt levels) | Shared compiler/IR | Shared compiler/IR |
 | S1-S6 torture, 16T fault injection, differential fuzzer, opt adversary, strict dogfood, overhead gates | `tests/mem_stress/run_stress.sh` | Verified (S1-S6) | Shared compiler/IR | Shared compiler/IR |

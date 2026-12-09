@@ -365,7 +365,7 @@ echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 python3 ./tests/abi_codegen/test_abi_c_interop.py --ficshc ./build/ficshc
 
 echo ""
-echo "[12/13] Running 14-blindspot adversarial memory-safety suite (274 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
+echo "[12/13] Running 14-blindspot adversarial memory-safety suite (352 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
 ./tests/mem_adversary/run_adversary.sh
 python3 ./tests/proof_soundness/check_elision_golden.py
 python3 ./tests/proof_soundness/run_proof_probes.py
