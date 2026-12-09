@@ -2422,6 +2422,331 @@ fn audit_infer_summaries() {
     }
 }
 
+// --- Init-clear summaries (uninit tracker only) ---
+// A std byte copy gives each destination byte the init state of its source byte, so it can make initialized memory
+// uninitialized again. g_ma_sum_clr[fi] over-approximates the memory a call to fi may clear that way: bit p is
+// memory reached by pointer arithmetic from pointer param p, MA_CLR_ANY any other tracked memory (reached through a
+// pointer loaded from memory, a global, an unknown call result). A fresh allocation made inside the callee and
+// untracked stack or static memory do not count. The pointer origins are a flow-insensitive union over all stores
+// to each local slot, so a slot reassigned later in a loop still contributes all its values.
+// A copy whose source is reached only from pointer params clears nothing when those params point to fully initialized
+// memory at the call: its effect goes to g_ma_sum_clr_c, conditional on the params in g_ma_sum_clr_p. Once a function
+// may clear unconditionally, that clear may reach the sources of the conditional copies, so both become unconditional.
+const MA_ORG_FRESH = 512
+const MA_ORG_UNTR  = 1024
+const MA_ORG_UNK   = 2048
+
+fn ma_clr_of_org(o: i64) -> i64 {
+    var r = o & 255
+    if (o & MA_ORG_UNK) != 0 { r = r | MA_CLR_ANY }
+    return r
+}
+
+// Caller-side clear bits of a call whose callee clears cm, given the origins of its arguments
+fn ma_clr_args(cm: i64, parg: *i64, org: *i64) -> i64 {
+    var r = cm & MA_CLR_ANY
+    var ai: i64 = 0
+    while ai < 16 {
+        let av = parg[ai]
+        if (ai < MA_MAX_PEFF_ARGS && (cm & (1 << ai)) != 0) || (ai >= MA_MAX_PEFF_ARGS && (cm & MA_CLR_ANY) != 0) {
+            if av >= 0 { r = r | ma_clr_of_org(org[av]) } else if ai < MA_MAX_PEFF_ARGS { r = r | MA_CLR_ANY }
+        }
+        ai += 1
+    }
+    return r
+}
+
+// Adds the clear e of a copy (or callee) whose source origins are so to acc (MA_CLR_ACC_*): none when the source is
+// untracked stack / static memory only (__ficsh_rt_copy_init_rng copies that as initialized), conditional on the
+// source params when it is reached from params only, unconditional otherwise
+const MA_CLR_ACC_U = 0      // unconditional clear bits
+const MA_CLR_ACC_C = 1      // conditional clear bits
+const MA_CLR_ACC_P = 2      // params the conditional clears depend on
+const MA_CLR_ACC_COPY = 3   // 1 iff the function has a std byte copy that may clear
+fn ma_clr_add(acc: *i64, e: i64, so: i64) {
+    let sv = so & ~MA_ORG_UNTR
+    if sv == 0 || e == 0 { return }
+    if (sv & ~255) == 0 {
+        acc[MA_CLR_ACC_C] = acc[MA_CLR_ACC_C] | e
+        acc[MA_CLR_ACC_P] = acc[MA_CLR_ACC_P] | sv
+        return
+    }
+    acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | e
+}
+
+@inline(never)
+fn ma_clr_scan_fn(fi: i64, org: *i64, sorg: *i64, lt_hash: *i64, lt_clr: *i64, lt_cnt: i64, lt_bad: bool, cb_any: bool, acc: *i64) {
+    let f = &g_funcs[fi]
+    let start = f.ir_start
+    let cnt = f.ir_count
+    let vc = f.vreg_count
+    let sstart = f.slot_start
+    let scnt = f.slot_count
+    var s: i64 = 0
+    while s < scnt {
+        let sl = &g_all_slots[sstart + s]
+        sorg[s] = 0
+        if sl.is_param != 0 && type_is_ptr(sl.type_id) {
+            if sl.param_idx >= 0 && sl.param_idx < MA_MAX_PEFF_ARGS { sorg[s] = 1 << sl.param_idx }
+            else { sorg[s] = MA_ORG_UNK }
+        }
+        if sl.addr_taken != 0 { sorg[s] = sorg[s] | MA_ORG_UNK }
+        s += 1
+    }
+    var v0: i64 = 0
+    while v0 < vc { org[v0] = 0; v0 += 1 }
+    var parg: [16]i64
+    var round: i64 = 0
+    var stable: bool = false
+    while !stable {
+        // Origins only grow (a union over every definition of a vreg and every store to a slot), so rounds repeat
+        // until nothing changes; the clear bits of the last round use the final origins.
+        stable = true
+        var pa: i64 = 0
+        while pa < 16 { parg[pa] = -1; pa += 1 }
+        acc[MA_CLR_ACC_U] = 0
+        acc[MA_CLR_ACC_C] = 0
+        acc[MA_CLR_ACC_P] = 0
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            if op == IROp.SlotStore {
+                if inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 && inst.a < vc {
+                    let no = sorg[inst.imm] | org[inst.a]
+                    if no != sorg[inst.imm] { sorg[inst.imm] = no; stable = false }
+                }
+            } else if op == IROp.Arg {
+                if inst.imm >= 0 && inst.imm < 16 && inst.a >= 0 && inst.a < vc { parg[inst.imm] = inst.a }
+            } else if op == IROp.Call || op == IROp.CallInd || op == IROp.CallExtern || op == IROp.Syscall {
+                if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                    let cf = &g_funcs[inst.imm]
+                    if ma_is_copy_fn(inst.imm) {
+                        var so: i64 = MA_ORG_UNK
+                        if parg[1] >= 0 { so = org[parg[1]] }
+                        if (so & ~MA_ORG_UNTR) != 0 { acc[MA_CLR_ACC_COPY] = 1 }
+                        var e: i64 = MA_CLR_ANY
+                        if parg[0] >= 0 { e = ma_clr_of_org(org[parg[0]]) }
+                        ma_clr_add(acc, e, so)
+                    } else if cf.is_runtime_fn == 0 {
+                        if cf.defined == 0 {
+                            if cb_any { acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | ma_clr_args(MA_CLR_ALL, &parg[0], org) }
+                        } else if inst.imm < g_ma_sum_cap {
+                            let cu = g_ma_sum_clr[inst.imm]
+                            if cu != 0 { acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | ma_clr_args(cu, &parg[0], org) }
+                            let cc = g_ma_sum_clr_c[inst.imm]
+                            if cc != 0 {
+                                let cp = g_ma_sum_clr_p[inst.imm]
+                                var so: i64 = 0
+                                var pi: i64 = 0
+                                while pi < MA_MAX_PEFF_ARGS {
+                                    if (cp & (1 << pi)) != 0 {
+                                        if parg[pi] >= 0 { so = so | org[parg[pi]] } else { so = so | MA_ORG_UNK }
+                                    }
+                                    pi += 1
+                                }
+                                ma_clr_add(acc, ma_clr_args(cc, &parg[0], org), so)
+                            }
+                        }
+                    }
+                } else if op == IROp.CallInd {
+                    // A target outside the signature table is foreign code (it clears only through a callback) or a
+                    // function cast to another signature (address-taken: then cb_any holds)
+                    var cm: i64 = 0
+                    if cb_any { cm = MA_CLR_ALL }
+                    if !lt_bad && inst.imm != 0 {
+                        var si: i64 = 0
+                        while si < lt_cnt {
+                            if lt_hash[si] == inst.imm { cm = lt_clr[si]; break }
+                            si += 1
+                        }
+                    }
+                    if cm != 0 { acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | ma_clr_args(cm, &parg[0], org) }
+                } else if op == IROp.CallExtern {
+                    if cb_any { acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | ma_clr_args(MA_CLR_ALL, &parg[0], org) }
+                } else if op == IROp.Call {
+                    acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | ma_clr_args(MA_CLR_ALL, &parg[0], org)
+                }
+                if d >= 0 && d < vc {
+                    var fresh: bool = false
+                    if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                        let cr = g_funcs[inst.imm].alloc_role
+                        if cr == AllocRole.Alloc || cr == AllocRole.Realloc ||
+                           (g_funcs[inst.imm].alloc_flags & MF_REGION_ALLOC) != 0 ||
+                           (inst.imm < g_ma_sum_cap && g_ma_sum_ret_alloc[inst.imm] != 0) {
+                            fresh = true
+                        }
+                    }
+                    var ro: i64 = MA_ORG_UNK
+                    if fresh { ro = MA_ORG_FRESH }
+                    if (org[d] | ro) != org[d] { org[d] = org[d] | ro; stable = false }
+                }
+                pa = 0
+                while pa < 16 { parg[pa] = -1; pa += 1 }
+            } else if inst_has_vreg_dst(op) && d >= 0 && d < vc {
+                var o: i64 = 0
+                if op == IROp.ConstI || op == IROp.ConstF {
+                    o = 0
+                } else if op == IROp.SlotLoad {
+                    if inst.imm >= 0 && inst.imm < scnt { o = sorg[inst.imm] } else { o = MA_ORG_UNK }
+                } else if op == IROp.LeaLocal {
+                    o = MA_ORG_UNTR
+                    if inst.imm >= 0 && inst.imm < scnt {
+                        let lsl = &g_all_slots[sstart + inst.imm]
+                        if lsl.is_param != 0 && type_is_aggregate(lsl.type_id) {
+                            if lsl.param_idx >= 0 && lsl.param_idx < MA_MAX_PEFF_ARGS { o = 1 << lsl.param_idx }
+                            else { o = MA_ORG_UNK }
+                        }
+                    }
+                } else if op == IROp.LeaGlobal || op == IROp.LeaRodata || op == IROp.LeaFn {
+                    o = MA_ORG_UNTR
+                } else if op == IROp.Load || op == IROp.LoadIdx || op == IROp.Asm ||
+                          (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) || op == IROp.FetchBounds ||
+                          op == IROp.FetchBoundsBase {
+                    o = MA_ORG_UNK
+                } else {
+                    if inst.a >= 0 && inst.a < vc { o = o | org[inst.a] }
+                    if inst.b >= 0 && inst.b < vc { o = o | org[inst.b] }
+                    if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc { o = o | org[inst.aux] }
+                    // An integer turned into a pointer without a pointer origin may point anywhere
+                    if op == IROp.Cast && o == 0 && type_is_ptr(inst.tid) && inst.a >= 0 { o = MA_ORG_UNK }
+                }
+                if (org[d] | o) != org[d] { org[d] = org[d] | o; stable = false }
+            }
+            k += 1
+        }
+        round += 1
+        if !stable && round >= 12 {
+            acc[MA_CLR_ACC_U] = MA_CLR_ALL
+            acc[MA_CLR_ACC_COPY] = 1
+            break
+        }
+    }
+    if acc[MA_CLR_ACC_U] != 0 {
+        acc[MA_CLR_ACC_U] = acc[MA_CLR_ACC_U] | acc[MA_CLR_ACC_C]
+        acc[MA_CLR_ACC_C] = 0
+        acc[MA_CLR_ACC_P] = 0
+    }
+}
+
+fn audit_infer_clr_summaries() {
+    let n = g_func_cnt
+    g_ma_prog_clr = 0
+    g_ma_prog_cb_clr = 0
+    if n <= 0 { return }
+    ma_ensure_sum_cap(n)
+    var fi: i64 = 0
+    while fi < n { g_ma_sum_clr[fi] = 0; g_ma_sum_clr_c[fi] = 0; g_ma_sum_clr_p[fi] = 0; fi += 1 }
+    var si0: i64 = 0
+    while si0 < 512 { g_ma_sig_clr[si0] = 0; si0 += 1 }
+    if (g_san_flags & SAN_UNINIT) == 0 { return }
+    var max_vc: i64 = 1
+    var max_sc: i64 = 1
+    fi = 0
+    while fi < n {
+        if g_funcs[fi].vreg_count > max_vc { max_vc = g_funcs[fi].vreg_count }
+        if g_funcs[fi].slot_count > max_sc { max_sc = g_funcs[fi].slot_count }
+        fi += 1
+    }
+    let org = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let sorg = mmap_alloc_buf(max_sc, sizeof(i64)) as *i64
+    let fsig = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    var lt_hash: [512]i64
+    var lt_clr: [512]i64
+    fi = 0
+    while fi < n {
+        fsig[fi] = 0
+        if g_funcs[fi].defined != 0 && g_funcs[fi].addr_taken != 0 { fsig[fi] = cfi_sig_hash_fn(fi) }
+        fi += 1
+    }
+    var converged: bool = false
+    var any_copy: bool = false
+    var acc: [4]i64
+    var it: i64 = 0
+    while it < 64 {
+        // Signature-partitioned CallInd targets and extern callbacks, from the current summaries
+        var lt_cnt: i64 = 0
+        var lt_bad: bool = g_emit_shared != 0 || g_mem_mode < 2
+        var cb_any: bool = g_emit_shared != 0
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].defined != 0 && g_funcs[fi].addr_taken != 0 {
+                let c = g_ma_sum_clr[fi] | g_ma_sum_clr_c[fi]
+                if c != 0 { cb_any = true }
+                var found: i64 = -1
+                var si: i64 = 0
+                while si < lt_cnt {
+                    if lt_hash[si] == fsig[fi] { found = si; break }
+                    si += 1
+                }
+                if found >= 0 { lt_clr[found] = lt_clr[found] | c }
+                else if lt_cnt < 512 { lt_hash[lt_cnt] = fsig[fi]; lt_clr[lt_cnt] = c; lt_cnt += 1 }
+                else { lt_bad = true }
+            }
+            fi += 1
+        }
+        var changed: bool = false
+        fi = 0
+        while fi < n {
+            let f = &g_funcs[fi]
+            if f.defined != 0 && f.is_runtime_fn == 0 && f.ir_count > 0 && !ma_is_copy_fn(fi) {
+                acc[MA_CLR_ACC_COPY] = 0
+                ma_clr_scan_fn(fi, org, sorg, &lt_hash[0], &lt_clr[0], lt_cnt, lt_bad, cb_any, &acc[0])
+                if acc[MA_CLR_ACC_COPY] != 0 { any_copy = true }
+                // Monotone join with the previous round (an unconditional clear absorbs the conditional ones)
+                var u = g_ma_sum_clr[fi] | acc[MA_CLR_ACC_U]
+                var c = g_ma_sum_clr_c[fi] | acc[MA_CLR_ACC_C]
+                var p = g_ma_sum_clr_p[fi] | acc[MA_CLR_ACC_P]
+                if u != 0 { u = u | c; c = 0; p = 0 }
+                if u != g_ma_sum_clr[fi] || c != g_ma_sum_clr_c[fi] || p != g_ma_sum_clr_p[fi] {
+                    g_ma_sum_clr[fi] = u
+                    g_ma_sum_clr_c[fi] = c
+                    g_ma_sum_clr_p[fi] = p
+                    changed = true
+                }
+            }
+            fi += 1
+        }
+        it += 1
+        if !changed { converged = true; break }
+    }
+    fi = 0
+    while fi < n {
+        let f = &g_funcs[fi]
+        if !converged && f.defined != 0 && f.is_runtime_fn == 0 && !ma_is_copy_fn(fi) {
+            g_ma_sum_clr[fi] = MA_CLR_ALL
+            g_ma_sum_clr_c[fi] = 0
+            g_ma_sum_clr_p[fi] = 0
+        }
+        if (g_ma_sum_clr[fi] | g_ma_sum_clr_c[fi]) != 0 {
+            g_ma_prog_clr = 1
+            if f.defined != 0 && f.addr_taken != 0 { g_ma_prog_cb_clr = 1 }
+        }
+        fi += 1
+    }
+    // Threads see clears of memory the clearing function does not return to its caller (a fresh object it shares)
+    if any_copy { g_ma_prog_clr = 1 }
+    if g_emit_shared != 0 && g_ma_prog_clr != 0 { g_ma_prog_cb_clr = 1 }
+    // CallInd: union per signature, aligned with g_ma_sig_hash (audit_infer_summaries)
+    var si2: i64 = 0
+    while si2 < g_ma_sig_cnt {
+        var c2: i64 = 0
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].defined != 0 && g_funcs[fi].addr_taken != 0 && fsig[fi] == g_ma_sig_hash[si2] {
+                c2 = c2 | g_ma_sum_clr[fi] | g_ma_sum_clr_c[fi]
+            }
+            fi += 1
+        }
+        g_ma_sig_clr[si2] = c2
+        si2 += 1
+    }
+    sys_munmap(org as *u8, max_vc * sizeof(i64))
+    sys_munmap(sorg as *u8, max_sc * sizeof(i64))
+    sys_munmap(fsig as *u8, n * sizeof(i64))
+}
+
 fn ma_type_has_fnptr(tid: i64, depth: i64) -> bool {
     if tid < 0 || tid >= g_type_cnt || depth > 4 { return false }
     let k = g_types[tid].kind

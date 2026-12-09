@@ -15,6 +15,197 @@ import ir.ir_defs
 import audit.state as audit_state
 import audit.helpers as audit_helpers
 import opt.common
+import mem_rt.state as mem_rt_state
+
+// With the uninit tracker, the memory whose init state this call may clear (g_ma_sum_clr | g_ma_sum_clr_c bits: bit p =
+// memory reached from argument p, MA_CLR_ANY = memory reached through escaped pointers), whatever the init state of the
+// arguments (ma_call_clr_pre refines it at an audited call site). A std byte copy (ma_is_copy_fn) is 0 here: its call
+// site handles the clear itself. In a program with threads every call may synchronize with a thread that cleared
+// shared memory, so it may clear anything.
+fn ma_call_clr_mask(inst: *IRInst) -> i64 {
+    if (g_san_flags & SAN_UNINIT) == 0 { return 0 }
+    if g_mem_audit == 0 || g_ma_sum_valid_cnt <= 0 || g_ma_sum_clr == null { return MA_CLR_ALL }
+    if g_ma_prog_clr == 0 { return 0 }
+    let op = inst.op
+    if op != IROp.Call && op != IROp.CallInd && op != IROp.CallExtern && op != IROp.Syscall { return 0 }
+    if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt &&
+       (g_funcs[inst.imm].is_runtime_fn != 0 || ma_is_copy_fn(inst.imm)) {
+        return 0
+    }
+    if g_ma_prog_has_spawn != 0 || g_emit_shared != 0 { return MA_CLR_ALL }
+    if op == IROp.Call {
+        if inst.imm < 0 || inst.imm >= g_ma_sum_valid_cnt || inst.imm >= g_func_cnt || inst.imm >= g_ma_sum_cap {
+            return MA_CLR_ALL
+        }
+        let f = &g_funcs[inst.imm]
+        if f.defined == 0 {
+            if g_ma_prog_cb_clr != 0 { return MA_CLR_ALL }
+            return 0
+        }
+        return g_ma_sum_clr[inst.imm] | g_ma_sum_clr_c[inst.imm]
+    }
+    if op == IROp.CallInd {
+        // As in audit_infer_clr_summaries: a target outside the signature table is foreign code or a function cast to
+        // another signature, so it clears only if some address-taken function does (g_ma_prog_cb_clr)
+        if g_emit_shared == 0 && g_mem_mode >= 2 && g_ma_sig_ovf == 0 && inst.imm != 0 {
+            var si: i64 = 0
+            while si < g_ma_sig_cnt {
+                if g_ma_sig_hash[si] == inst.imm { return g_ma_sig_clr[si] }
+                si += 1
+            }
+        }
+        if g_ma_prog_cb_clr != 0 { return MA_CLR_ALL }
+        return 0
+    }
+    if op == IROp.CallExtern && g_ma_prog_cb_clr != 0 { return MA_CLR_ALL }
+    return 0
+}
+
+// Optimizer query: can this call make initialized bytes uninitialized again, so that an init check (or a cached init
+// prefix) from before the call no longer holds after it? Besides ma_call_clr_mask this is the runtime's own init copy
+// of a std byte copy call site (__ficsh_rt_copy_init_rng), which does the clearing.
+fn ma_call_may_clr(inst: *IRInst) -> bool {
+    if (g_san_flags & SAN_UNINIT) == 0 { return false }
+    if inst.op == IROp.Call && inst.imm >= 0 && inst.imm == g_rt_fn_copy_init_rng { return true }
+    return ma_call_clr_mask(inst) != 0
+}
+
+// The bytes [off, off + n) of aid (the whole allocation when off or n is unknown, i.e. < 0) may have been cleared by a
+// copy: drop the full-init and must-init facts over them, and set MA_INIT_CLR so that raw_uninit == 0 (zeroed, param
+// or wrapper allocations) no longer implies init for later reads and writes. MA_INIT_CLR and bit 2 also keep the
+// definite-uninit diagnostics quiet: a copied-over byte is only possibly uninitialized. uninit_rd blocks
+// PRF_ALLOC_FULL_INIT, PRF_LOCAL_LIFECYCLE and pproven, which would let the runtime skip the init state of the object.
+fn ma_init_weaken(aid: i64, off: i64, n: i64) {
+    // Stack memory has no init state in the runtime: a copy into it clears nothing
+    if n == 0 || g_ma_aid_untr[aid] != 0 { return }
+    g_ma_cur_init_all[aid] = 0
+    var kept: bool = false
+    if off >= 0 && n > 0 {
+        if g_ma_aid_size_kn[aid] != 0 {
+            let asz = g_ma_aid_size_val[aid]
+            if asz > 0 && asz <= 65536 {
+                g_ma_cur_init_must[aid] = g_ma_cur_init_must[aid] & ~ma_init_may_bits_for(asz, off, n)
+                kept = true
+            }
+        } else {
+            g_ma_cur_init_must[aid] = g_ma_cur_init_must[aid] & ~ma_byte_mask(off, n)
+            kept = true
+        }
+    }
+    if !kept { g_ma_cur_init_must[aid] = 0u64 }
+    g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2 | MA_INIT_CLR
+    g_ma_cur_init_may[aid] = ~0u64
+    g_ma_aid_uninit_rd[aid] = 1
+    g_ma_aid_clr[aid] = 1
+}
+
+// Weaken every allocation the pointer v may refer to (its aid and alias mask). Returns false when v refers to no
+// tracked allocation and is not a stack address (an unknown pointer, which may refer to any escaped allocation).
+fn ma_init_weaken_vreg(v: i64, off: i64, n: i64, aid_cnt: i64) -> bool {
+    if v < 0 { return false }
+    let nw = ma_mask_words(aid_cnt)
+    let aid = g_ma_vreg_aid[v]
+    let has_m = ma_mask_nonzero(g_ma_vreg_mask, v, nw)
+    if aid >= 0 && aid < aid_cnt && (!has_m || ma_mask_is_singleton(g_ma_vreg_mask, v, aid, nw)) {
+        ma_init_weaken(aid, off, n)
+        return true
+    }
+    var found: bool = false
+    if aid >= 0 && aid < aid_cnt { ma_init_weaken(aid, -1, n); found = true }
+    if has_m {
+        var lim = aid_cnt
+        if lim > 255 { lim = 255 }
+        var ma: i64 = 0
+        while ma < lim {
+            if ma_mask_has_bit(g_ma_vreg_mask, v, ma) { ma_init_weaken(ma, -1, n); found = true }
+            ma += 1
+        }
+    }
+    if found { return true }
+    return g_ma_vreg_is_lea[v] != 0 && g_ma_vreg_sslot[v] >= 0
+}
+
+fn ma_init_weaken_escaped(aid_cnt: i64) {
+    var a: i64 = 0
+    while a < aid_cnt {
+        if g_ma_aid_escaped[a] != 0 { ma_init_weaken(a, -1, -1) }
+        a += 1
+    }
+}
+
+// Before a call changes any state: what the call may clear, from the init state of its arguments when it starts.
+// A std byte copy: 1 unless its source is proven initialized (0). Any other call: its clear bits (ma_call_clr_mask),
+// without the conditional ones (g_ma_sum_clr_c) when every source param they depend on is proven initialized.
+fn ma_call_clr_pre(inst: *IRInst, acnt: i64, aid_cnt: i64) -> i64 {
+    if (g_san_flags & SAN_UNINIT) == 0 || aid_cnt <= 0 { return 0 }
+    let op = inst.op
+    if op == IROp.Call && ma_is_copy_fn(inst.imm) {
+        if acnt >= 3 && ma_copy_src_init(g_pass_arg_a[1], aid_cnt) { return 0 }
+        return 1
+    }
+    let m = ma_call_clr_mask(inst)
+    if m == 0 || op != IROp.Call || g_ma_prog_has_spawn != 0 || g_emit_shared != 0 { return m }
+    let cfi = inst.imm
+    if cfi < 0 || cfi >= g_func_cnt || cfi >= g_ma_sum_cap || g_funcs[cfi].defined == 0 { return m }
+    let cc = g_ma_sum_clr_c[cfi]
+    if cc == 0 { return m }
+    let cp = g_ma_sum_clr_p[cfi]
+    var pi: i64 = 0
+    while pi < MA_MAX_PEFF_ARGS {
+        if (cp & (1 << pi)) != 0 && (pi >= acnt || !ma_copy_src_init(g_pass_arg_a[pi], aid_cnt)) { return m }
+        pi += 1
+    }
+    return g_ma_sum_clr[cfi]
+}
+
+// After a call: weaken what the callee (or, for a std byte copy whose source is not proven initialized, the copy)
+// may have cleared; pre is ma_call_clr_pre from before the call. Runs after the argument loop, which resets init_any
+// of every pointer argument.
+fn ma_audit_call_clr(inst: *IRInst, acnt: i64, aid_cnt: i64, pre: i64) {
+    if (g_san_flags & SAN_UNINIT) == 0 || aid_cnt <= 0 || pre == 0 { return }
+    let op = inst.op
+    if op == IROp.Call && ma_is_copy_fn(inst.imm) {
+        if acnt < 3 { ma_init_weaken_escaped(aid_cnt); return }
+        let dv = g_pass_arg_a[0]
+        let lv = g_pass_arg_a[2]
+        if dv < 0 { ma_init_weaken_escaped(aid_cnt); return }
+        var n: i64 = -1
+        if lv >= 0 && g_ma_vreg_ckn[lv] != 0 { n = g_ma_vreg_cval[lv] }
+        if n == 0 { return }
+        var off: i64 = -1
+        if g_ma_vreg_off_st[dv] == MA_OFF_ZERO { off = 0 }
+        else if g_ma_vreg_off_st[dv] == MA_OFF_NONZERO && g_ma_vreg_off_val[dv] > 0 { off = g_ma_vreg_off_val[dv] }
+        if !ma_init_weaken_vreg(dv, off, n, aid_cnt) { ma_init_weaken_escaped(aid_cnt) }
+        return
+    }
+    let m = pre
+    var unk: bool = (m & MA_CLR_ANY) != 0
+    var ai: i64 = 0
+    while ai < acnt {
+        if (ai < MA_MAX_PEFF_ARGS && (m & (1 << ai)) != 0) || (ai >= MA_MAX_PEFF_ARGS && (m & MA_CLR_ANY) != 0) {
+            let av = g_pass_arg_a[ai]
+            if av >= 0 && !ma_init_weaken_vreg(av, -1, -1, aid_cnt) { unk = true }
+        }
+        ai += 1
+    }
+    if unk { ma_init_weaken_escaped(aid_cnt) }
+}
+
+// Is every byte a std byte copy reads from sv statically initialized (a proven tracked allocation, or a stack object,
+// whose init state the runtime does not track and so copies as initialized)?
+fn ma_copy_src_init(sv: i64, aid_cnt: i64) -> bool {
+    if sv < 0 { return false }
+    let nw = ma_mask_words(aid_cnt)
+    let said = g_ma_vreg_aid[sv]
+    let has_m = ma_mask_nonzero(g_ma_vreg_mask, sv, nw)
+    if said >= 0 && said < aid_cnt {
+        if has_m && !ma_mask_is_singleton(g_ma_vreg_mask, sv, said, nw) { return false }
+        return g_ma_cur_init_all[said] != 0 || g_ma_aid_untr[said] != 0 ||
+               (g_ma_aid_raw_uninit[said] == 0 && (g_ma_cur_init_any[said] & MA_INIT_CLR) == 0)
+    }
+    if has_m { return false }
+    return (g_ma_vreg_is_lea[sv] != 0 && g_ma_vreg_sslot[sv] >= 0) || g_ma_vreg_ro_len[sv] >= 0
+}
 
 fn ma_call_may_free(inst: *IRInst) -> bool {
     if g_mem_audit == 0 || g_ma_sum_valid_cnt <= 0 { return true }
@@ -274,7 +465,7 @@ fn ma_escape_obj_fields(hf_cnt: i64, kind: i64, id: i64, aid_cnt: i64, mark_othe
                 if mark_other {
                     if ca >= 0 && ca < aid_cnt {
                         if g_ma_cur_st[ca] != MA_FREED { g_ma_cur_st[ca] = (g_ma_cur_st[ca] & ~MA_ALIVE) | MA_OTHER }
-                        g_ma_cur_init_any[ca] = 1
+                        g_ma_cur_init_any[ca] = (g_ma_cur_init_any[ca] & MA_INIT_CLR) | 1
                         g_ma_cur_init_may[ca] = ~0u64
                         ma_escape_obj_fields(hf_cnt, MA_HF_HEAP, ca, aid_cnt, true, depth + 1)
                     }
@@ -285,7 +476,7 @@ fn ma_escape_obj_fields(hf_cnt: i64, kind: i64, id: i64, aid_cnt: i64, mark_othe
                         while ma < lim {
                             if ma_mask_has_bit(&g_ma_cur_hf_mask[0], hi, ma) {
                                 if g_ma_cur_st[ma] != MA_FREED { g_ma_cur_st[ma] = (g_ma_cur_st[ma] & ~MA_ALIVE) | MA_OTHER }
-                                g_ma_cur_init_any[ma] = 1
+                                g_ma_cur_init_any[ma] = (g_ma_cur_init_any[ma] & MA_INIT_CLR) | 1
                                 g_ma_cur_init_may[ma] = ~0u64
                                 ma_escape_obj_fields(hf_cnt, MA_HF_HEAP, ma, aid_cnt, true, depth + 1)
                             }
@@ -1452,7 +1643,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
             if proven_oob_ok && !bad_prov {
                 prf = prf | PRF_INBOUNDS | PRF_SAME_OBJ
                 if !is_load {
-                    if g_ma_cur_init_all[aid] != 0 || g_ma_aid_raw_uninit[aid] == 0 {
+                    if g_ma_cur_init_all[aid] != 0 || (g_ma_aid_raw_uninit[aid] == 0 && (g_ma_cur_init_any[aid] & MA_INIT_CLR) == 0) {
                         prf = prf | PRF_INIT
                     }
                 }
@@ -1464,7 +1655,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
             if is_load && acc_width > 0 {
                 if g_ma_cur_init_all[aid] != 0 {
                     prf = prf | PRF_INIT
-                } else if g_ma_aid_raw_uninit[aid] != 0 {
+                } else if g_ma_aid_raw_uninit[aid] != 0 || (g_ma_cur_init_any[aid] & MA_INIT_CLR) != 0 {
                     if g_ma_cur_init_any[aid] == 0 {
                         if !is_param_aid {
                             audit_diag(fi, MA_CAT_UNINIT, true, line, "reading from uninitialized heap allocation", g_ma_aid_alloc_line[aid])
@@ -1483,7 +1674,7 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
                         }
                         if need_m != 0 && (g_ma_cur_init_must[aid] & need_m) == need_m {
                             prf = prf | PRF_INIT
-                        } else if !is_param_aid && (g_ma_cur_init_any[aid] & 2) == 0 && may_m != 0 && g_ma_aid_size_kn[aid] != 0 && asz_i <= 65536 {
+                        } else if !is_param_aid && (g_ma_cur_init_any[aid] & (2 | MA_INIT_CLR)) == 0 && may_m != 0 && g_ma_aid_size_kn[aid] != 0 && asz_i <= 65536 {
                             if (g_ma_cur_init_may[aid] & may_m) == 0 ||
                                (asz_i <= 64 && (g_ma_cur_init_may[aid] & may_m) != may_m) {
                                 audit_diag(fi, MA_CAT_UNINIT, true, line, "reading uninitialized field/bytes of heap allocation", g_ma_aid_alloc_line[aid])
@@ -1518,6 +1709,7 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
     var all_range_proven: bool = true
     var has_range_contract: bool = false
     var all_reads_init: bool = true
+    let copy_fn = (g_san_flags & SAN_UNINIT) != 0 && inst.op == IROp.Call && ma_is_copy_fn(inst.imm)
     var ri_chk: i64 = 0
     while ri_chk < ccnt {
         let rk = ck[ri_chk]
@@ -1527,9 +1719,13 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
                 let rpv = g_pass_arg_a[rpa]
                 if rpv >= 0 {
                     let raid = g_ma_vreg_aid[rpv]
-                    if raid >= 0 && raid < aid_cnt && g_ma_cur_init_all[raid] == 0 && g_ma_aid_raw_uninit[raid] != 0 {
+                    if raid >= 0 && raid < aid_cnt && g_ma_cur_init_all[raid] == 0 &&
+                       (g_ma_aid_raw_uninit[raid] != 0 || (g_ma_cur_init_any[raid] & MA_INIT_CLR) != 0) {
                         all_reads_init = false
                     }
+                    // A std byte copy copies the init state of its source: an unproven source (an unknown pointer
+                    // included) may clear destination bytes, so it never promotes the destination.
+                    if copy_fn && !ma_copy_src_init(rpv, aid_cnt) { all_reads_init = false }
                 }
             }
         }
@@ -1654,7 +1850,7 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
                         }
                     }
                     if (kind == MC_READS || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
-                        if g_ma_cur_init_all[aid] == 0 && g_ma_aid_raw_uninit[aid] != 0 {
+                        if g_ma_cur_init_all[aid] == 0 && (g_ma_aid_raw_uninit[aid] != 0 || (g_ma_cur_init_any[aid] & MA_INIT_CLR) != 0) {
                             if g_ma_cur_init_any[aid] == 0 {
                                 if phase == 1 {
                                     audit_diag(fi, MA_CAT_UNINIT, true, inst.line, "reading uninitialized heap buffer in FFI call", g_ma_aid_alloc_line[aid])
@@ -1665,7 +1861,7 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
                         }
                     }
                     if (kind == MC_WRITES || kind == MC_WRITES_ALL || kind == MC_INOUT) && aid >= 0 && aid < aid_cnt {
-                        if g_ma_cur_init_all[aid] == 0 && g_ma_aid_raw_uninit[aid] != 0 {
+                        if g_ma_cur_init_all[aid] == 0 && (g_ma_aid_raw_uninit[aid] != 0 || (g_ma_cur_init_any[aid] & MA_INIT_CLR) != 0) {
                             proved = false
                         }
                         g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2

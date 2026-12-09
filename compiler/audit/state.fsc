@@ -77,6 +77,9 @@ const MA_PEFF_MAY_FREE  = 2
 const MA_PEFF_CONSUME   = 4
 const MA_PEFF_REALLOC   = 8
 const MA_MAX_PEFF_ARGS  = 8
+const MA_CLR_ANY        = 256     // g_ma_sum_clr: may clear memory not reached through a pointer param (escaped/global)
+const MA_CLR_ALL        = 511     // every param and MA_CLR_ANY
+const MA_INIT_CLR       = 4       // g_ma_cur_init_any bit: a copy may have cleared bytes since the last full init
 
 // When a MA_FEFF_ALLOC or MA_PEFF_MAY_FREE/REALLOC effect happens, relative to the return value
 const MA_WHEN_ALWAYS    = 0   // on every return
@@ -184,6 +187,13 @@ var g_ma_pprov_dep_fi: *i64     // [sum_cap * 8 * 4]
 var g_ma_pprov_dep_p: *i64      // [sum_cap * 8 * 4]
 var g_ma_sum_may_free_any: *i64 // [sum_cap] 1 iff fn may directly/transitively free/realloc/consume/ffi/syscall
 var g_ma_sum_may_alloc_any: *i64 // [sum_cap] 1 iff fn may directly/transitively alloc/realloc/region_alloc/ffi/syscall
+var g_ma_sum_clr: *i64          // [sum_cap] with the uninit tracker: memory whose init state a call may clear (std byte
+                                // copies from uninitialized bytes): bit p = reached from pointer param p, MA_CLR_ANY = other memory
+var g_ma_sum_clr_c: *i64        // [sum_cap] memory a call clears only if some param in g_ma_sum_clr_p is not fully
+var g_ma_sum_clr_p: *i64        // initialized when the call starts (its copies read only from those params); 0 when g_ma_sum_clr != 0
+var g_ma_prog_clr: i64 = 0      // 1 iff some std byte copy may clear (so threads and callbacks may clear)
+var g_ma_prog_cb_clr: i64 = 0   // 1 iff some address-taken function may clear (an extern callback may clear)
+var g_ma_sig_clr:  [512]i64     // union of g_ma_sum_clr | g_ma_sum_clr_c over the addr_taken fns with signature g_ma_sig_hash[i]
 var g_ma_sig_hash: [512]i64     // signature-partitioned CallInd summary (addr_taken fns by cfi_sig_hash_fn)
 var g_ma_sig_mfa:  [512]i64     // 1 iff any addr_taken fn with this signature has may_free_any != 0
 var g_ma_sig_maa:  [512]i64     // 1 iff any addr_taken fn with this signature has may_alloc_any != 0
@@ -402,6 +412,8 @@ var g_ma_aid_sz_add: *i64
 var g_ma_aid_raw_uninit: *i64    // 1 if raw uninitialized allocator (heap_alloc/malloc/arena_push)
 var g_ma_aid_uninit_rd: *i64     // 1 if any load from aid lacked PRF_INIT
 var g_ma_aid_uninit_esc: *i64    // 1 if raw uninit aid escaped/returned before full init on any path
+var g_ma_aid_clr: *i64          // 1 if a std byte copy may have cleared init bytes of aid (ma_init_weaken)
+var g_ma_aid_untr: *i64         // 1 if aid is a param every caller passes stack memory for (no init state to clear)
 var g_ma_aid_full_init: *i64     // 1 if aid was proven fully initialized
 var g_ma_cur_phase: i64 = 0      // current audit_fn phase (0=solve, 1=diag/proof)
 var g_ma_aid_alloc_ir: *i64      // IR idx within fn of @alloc site (-1 if @realloc/CallInd)
@@ -522,6 +534,9 @@ fn audit_init() {
     g_ma_pprov_dep_p    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS * 4, sizeof(i64)) as *i64
     g_ma_sum_may_free_any = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_may_alloc_any = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_clr        = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_clr_c      = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_clr_p      = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_cal_cnt        = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_cal_expected   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_cal_pnn        = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_PEFF_ARGS, sizeof(i64)) as *i64
@@ -649,6 +664,8 @@ fn audit_init() {
     g_ma_aid_raw_uninit    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_uninit_rd     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_uninit_esc    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_clr           = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_untr          = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_full_init     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_alloc_ir      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_free_ir       = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
@@ -747,6 +764,9 @@ fn ma_ensure_sum_cap(need: i64) {
     g_ma_pprov_dep_p    = mmap_grow_buf(g_ma_pprov_dep_p as *u8, old * MA_MAX_PEFF_ARGS * 4, sizeof(i64), need * MA_MAX_PEFF_ARGS * 4, &nc32) as *i64
     g_ma_sum_may_free_any = mmap_grow_buf(g_ma_sum_may_free_any as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_may_alloc_any = mmap_grow_buf(g_ma_sum_may_alloc_any as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_clr        = mmap_grow_buf(g_ma_sum_clr as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_clr_c      = mmap_grow_buf(g_ma_sum_clr_c as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_clr_p      = mmap_grow_buf(g_ma_sum_clr_p as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cal_cnt        = mmap_grow_buf(g_ma_cal_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cal_expected   = mmap_grow_buf(g_ma_cal_expected as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_cal_pnn        = mmap_grow_buf(g_ma_cal_pnn as *u8, old * MA_MAX_PEFF_ARGS, sizeof(i64), need * MA_MAX_PEFF_ARGS, &nc8) as *i64
@@ -873,6 +893,8 @@ fn ma_ensure_aid_cap(need: i64) {
     g_ma_aid_raw_uninit    = mmap_grow_buf(g_ma_aid_raw_uninit as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_uninit_rd     = mmap_grow_buf(g_ma_aid_uninit_rd as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_uninit_esc    = mmap_grow_buf(g_ma_aid_uninit_esc as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_clr           = mmap_grow_buf(g_ma_aid_clr as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_untr          = mmap_grow_buf(g_ma_aid_untr as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_full_init     = mmap_grow_buf(g_ma_aid_full_init as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_alloc_ir      = mmap_grow_buf(g_ma_aid_alloc_ir as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_free_ir       = mmap_grow_buf(g_ma_aid_free_ir as *u8, old, sizeof(i64), need, &nc) as *i64
