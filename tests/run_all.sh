@@ -341,6 +341,7 @@ echo "[10/13] Running malformed-input and CLI diagnostic fuzz suite..."
 echo ""
 echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
+python3 ./tests/abi_codegen/test_abi_c_interop.py --ficshc ./build/ficshc
 
 echo ""
 echo "[12/13] Running 14-blindspot adversarial memory-safety suite (274 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
