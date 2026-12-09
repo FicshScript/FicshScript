@@ -95,7 +95,8 @@ UL_TRAPS="hole-64 hole-4097 hole-262144 hole-262145 hole-300000 hole-2m-first ho
   run-hole run-edge-lo run-edge-hi run-merge-short run-second-hole run-realloc-hole run-header-open
   run-reuse run-interior run-shrink-grow run-range-start run-mt
   copy-hole-large copy-hole-small copy-interior-large copy-interior-small move-overlap-up move-overlap-down
-  move-overlap-small copy-hole-mt"
+  move-overlap-small copy-hole-mt
+  copy-pref-edge copy-small-pref-edge copy-run-edge copy-pref-edge-mt copy-small-pref-edge-mt copy-run-edge-mt"
 for mode in off fast verified strict provenance tsan full; do
     for opt in -O0 -O2; do
         for aud in on off; do
