@@ -96,7 +96,14 @@ UL_TRAPS="hole-64 hole-4097 hole-262144 hole-262145 hole-300000 hole-2m-first ho
   run-reuse run-interior run-shrink-grow run-range-start run-mt
   copy-hole-large copy-hole-small copy-interior-large copy-interior-small move-overlap-up move-overlap-down
   move-overlap-small copy-hole-mt
-  copy-pref-edge copy-small-pref-edge copy-run-edge copy-pref-edge-mt copy-small-pref-edge-mt copy-run-edge-mt"
+  copy-pref-edge copy-small-pref-edge copy-run-edge copy-pref-edge-mt copy-small-pref-edge-mt copy-run-edge-mt
+  clr-prefix clr-prefix-append clr-run clr-tree clr-small-24 clr-small-200 clr-small-3000 clr-large-cached
+  clr-move-up clr-move-down clr-move-small clr-guard clr-guard-large clr-static-loop clr-static-zeroed
+  clr-static-callee clr-static-fnptr clr-static-partial clr-worker
+  clr-prefix-mt clr-prefix-append-mt clr-run-mt clr-tree-mt clr-small-24-mt clr-small-200-mt
+  clr-small-3000-mt clr-large-cached-mt clr-move-up-mt clr-move-down-mt clr-move-small-mt clr-guard-mt
+  clr-guard-large-mt clr-static-loop-mt clr-static-zeroed-mt clr-static-callee-mt clr-static-fnptr-mt
+  clr-static-partial-mt clr-worker-mt"
 for mode in off fast verified strict provenance tsan full; do
     for opt in -O0 -O2; do
         for aud in on off; do

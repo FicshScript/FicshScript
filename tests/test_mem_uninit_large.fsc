@@ -11,7 +11,8 @@
 // each named argument runs one scenario that must trap with the diagnostic listed in the script.
 // Covers sizes 1 B .. 64 MiB plus a 1 GiB object touched sparsely (peak RSS must stay small),
 // first / last / page / 2 MiB-boundary bytes, partial words, random-order fills, realloc (grow,
-// shrink, BiBOP <-> large moves), mem_copy / mem_move from partly initialized sources, mem_set
+// shrink, BiBOP <-> large moves), mem_copy / mem_move from partly initialized sources (byte-exact, including
+// clears of initialized destination bytes and the static proofs and cached lookups they invalidate), mem_set
 // edges, reuse after free, OS reads, atomics, MT writers on adjacent bytes and chunks, loops
 // whose write marks could be hoisted (zero / negative trip counts, early exits, read-ahead),
 // byte-by-byte sequential writes (the runtime's single-threaded append fast path), and writes past
@@ -336,6 +337,116 @@ fn clean_copy_exact() -> i64 {
     if rd(z, 100000) != 12 || rd(z, 102499) != 12 { bad = 13 }
     heap_free(y)
     heap_free(z)
+    return bad
+}
+
+// Copies the bytes through a call the caller cannot see into
+@inline(never)
+fn copy_into(d: *u8, s: *const u8, n: i64) { mem_copy_bytes(d, s, n) }
+
+// A worker that moves uninitialized bytes c.buf[200 .. 220) over initialized c.buf[10 .. 30)
+@inline(never)
+fn clr_worker(c: *MtCtx) { mem_move_bytes(c.buf + 10, (c.buf + 200) as *const u8, 20) }
+
+// A copy from uninitialized source bytes clears the destination bytes; the clear is byte-exact and later writes
+// undo it: bytes next to a cleared range keep their state, rewritten bytes read back, a copy from an initialized
+// source restores the range, moves of initialized bytes over a cleared range initialize it; returns the first
+// failing case (0: all read back)
+@inline(never)
+fn clean_copy_clear() -> i64 {
+    var bad: i64 = 0
+    let u = heap_alloc(64)
+    if u == null { return 1 }
+    u[0] = 1u8
+    // A zeroed object: a cleared byte rewritten by a store, its neighbours still zero
+    let z = heap_alloc_zeroed(256)
+    if z == null { heap_free(u); return 1 }
+    mem_copy_bytes(z + 10, (u + 10) as *const u8, 20)
+    z[15] = 4u8
+    if z[15] != 4u8 || rd(z, 15) != 4 || rd(z, 9) != 0 || rd(z, 30) != 0 { bad = 1 }
+    heap_free(z)
+    // A loop that rewrites every byte after a callee cleared part of the object inside the loop
+    let p = heap_alloc(4096)
+    if p == null { heap_free(u); return 1 }
+    for k in dyn_i(0)..dyn_i(4096) { p[k] = 1u8 }
+    for i in dyn_i(0)..dyn_i(4096) {
+        if i == dyn_i(10) { copy_into(p + 2000, (u + 8) as *const u8, 16) }
+        p[i] = 3u8
+    }
+    if rd(p, 2005) != 3 || sum_range(p, 0, 4096) != 3 * 4096 { bad = 2 }
+    // A cleared range restored by a copy from an initialized source
+    let q = heap_alloc(4096)
+    if q == null { heap_free(u); heap_free(p); return 1 }
+    mem_set_bytes(q, 5u8, 4096)
+    copy_into(p + 100, (u + 1) as *const u8, 50)
+    mem_copy_bytes(p + 100, (q + 7) as *const u8, 50)
+    if rd(p, 100) != 5 || rd(p, 149) != 5 || rd(p, 99) != 3 || rd(p, 150) != 3 { bad = 3 }
+    heap_free(q)
+    heap_free(p)
+    // A large object's prefix split by a clear: both sides read back, the hole is refilled, appends continue
+    let d = heap_alloc(MIB)
+    if d == null { heap_free(u); return 1 }
+    cursor_fill(d, 0, 5000)
+    sink(rd(d, 105))
+    mem_copy_bytes(d + 100, (u + 1) as *const u8, 10)
+    sink(rd(d, 99) + rd(d, 110) + rd(d, 4999))
+    cursor_fill(d, 5000, 1000)
+    cursor_fill(d, 100, 10)
+    sink(sum_range(d, 0, 6000))
+    // A pending run past a hole, cleared and refilled
+    cursor_fill(d, 7000, 300)
+    mem_copy_bytes(d + 7100, (u + 1) as *const u8, 20)
+    sink(rd(d, 7099) + rd(d, 7120) + rd(d, 7299))
+    cursor_fill(d, 7100, 20)
+    sink(sum_range(d, 7000, 7300))
+    // Islands in the shadow tree, cleared inside and restored
+    mem_set_bytes(d + 300000, 2u8, 50000)
+    mem_set_bytes(d + 700000, 2u8, 50000)
+    mem_copy_bytes(d + 710000, (u + 1) as *const u8, 30)
+    sink(rd(d, 709999) + rd(d, 710030) + sum_range(d, 300000, 350000))
+    mem_set_bytes(d + 710000, 2u8, 30)
+    sink(sum_range(d, 700000, 750000))
+    heap_free(d)
+    // Overlapping moves of initialized bytes over a cleared range, in both directions
+    let m = heap_alloc(300000)
+    if m == null { heap_free(u); return 1 }
+    mem_set_bytes(m, 1u8, 20000)
+    mem_copy_bytes(m + 5000, (u + 1) as *const u8, 30)
+    mem_move_bytes(m + 3000, m as *const u8, 4000)
+    sink(sum_range(m, 0, 20000))
+    mem_copy_bytes(m + 15000, (u + 1) as *const u8, 30)
+    mem_move_bytes(m + 14000, (m + 16000) as *const u8, 4000)
+    if sum_range(m, 0, 20000) != 20000 { bad = 4 }
+    heap_free(m)
+    // Small (BiBOP) objects: cleared, then rewritten by a range write
+    var n: i64 = 24
+    while n > 0 {
+        let b = heap_alloc(n)
+        if b == null { heap_free(u); return 1 }
+        for k in dyn_i(0)..dyn_i(n) { b[k] = 1u8 }
+        sink(rd(b, 10))
+        mem_copy_bytes(b + 5, (u + 1) as *const u8, 10)
+        sink(rd(b, 4) + rd(b, 15) + rd(b, n - 1))
+        mem_set_bytes(b + 5, 1u8, 10)
+        if sum_range(b, 0, n) != n { bad = 5 }
+        heap_free(b)
+        if n == 24 { n = 200 } else if n == 200 { n = 3000 } else { n = 0 }
+    }
+    // A worker thread clears a range; after the join the range is rewritten
+    let w = heap_alloc(256)
+    if w == null { heap_free(u); return 1 }
+    mem_set_bytes(w, 1u8, 128)
+    var ctx: MtCtx
+    ctx.buf = w
+    ctx.tid = 0
+    ctx.skip = 0
+    var th = thread_spawn[MtCtx](clr_worker, &ctx)
+    let _ = thread_join(&th)
+    sink(rd(w, 9) + rd(w, 30))
+    mem_set_bytes(w + 10, 1u8, 20)
+    if sum_range(w, 0, 128) != 128 { bad = 6 }
+    heap_free(w)
+    heap_free(u)
     return bad
 }
 
@@ -1125,6 +1236,182 @@ fn trap_copy_edge(which: i64, mt: bool) -> i64 {
     return 0
 }
 
+// A copy from uninitialized source bytes clears initialized destination bytes: reading a cleared byte traps, while
+// the bytes next to the cleared range still read back. The destination's state before the clear is an init
+// prefix, a prefix bound to the append path, a pending run, shadow-tree islands, a small (BiBOP) object, or a
+// large object read through a cached lookup; moves overlap in both directions; a loop's range guard could be
+// hoisted over a range a callee clears; the static cases are reads the auditor could prove initialized before
+// the copy. mt: threads have started (the locked paths)
+@inline(never)
+fn trap_copy_clear(which: i64, mt: bool) -> i64 {
+    if mt {
+        var ctx: MtCtx
+        ctx.buf = null as *u8
+        ctx.tid = 0
+        ctx.skip = 0
+        var th = thread_spawn[MtCtx](run_mt_noop, &ctx)
+        let _ = thread_join(&th)
+    }
+    let u = heap_alloc(64)
+    if u == null { return 1 }
+    u[0] = 1u8
+    if which == 0 {
+        // A large object's init prefix split by the clear
+        let d = heap_alloc(300000)
+        if d == null { heap_free(u); return 1 }
+        mem_set_bytes(d, 1u8, 8000)
+        sink(rd(d, 1020))
+        mem_copy_bytes(d + 1000, (u + 8) as *const u8, 40)
+        sink(rd(d, 999) + rd(d, 1040) + rd(d, 7999))
+        sink(rd(d, 1020))
+        heap_free(d)
+    } else if which == 1 {
+        // The split prefix grows by byte-sequential appends afterwards
+        let d = heap_alloc(MIB)
+        if d == null { heap_free(u); return 1 }
+        cursor_fill(d, 0, 5000)
+        mem_copy_bytes(d + 100, (u + 1) as *const u8, 10)
+        cursor_fill(d, 5000, 1000)
+        sink(rd(d, 99) + rd(d, 110) + rd(d, 5999))
+        sink(rd(d, 105))
+        heap_free(d)
+    } else if which == 2 {
+        // A pending run past a hole, cleared in its middle
+        let d = heap_alloc(MIB)
+        if d == null { heap_free(u); return 1 }
+        cursor_fill(d, 0, 100)
+        cursor_fill(d, 200, 100)
+        mem_copy_bytes(d + 240, (u + 1) as *const u8, 20)
+        sink(rd(d, 50) + rd(d, 239) + rd(d, 260) + rd(d, 299))
+        sink(rd(d, 250))
+        heap_free(d)
+    } else if which == 3 {
+        // Initialized islands in the shadow tree, the clear inside one of them
+        let d = heap_alloc(4 * MIB)
+        if d == null { heap_free(u); return 1 }
+        mem_set_bytes(d + 100000, 1u8, 50000)
+        mem_set_bytes(d + 2 * MIB, 2u8, 50000)
+        mem_copy_bytes(d + 2 * MIB + 7000, (u + 1) as *const u8, 30)
+        sink(rd(d, 100000) + rd(d, 2 * MIB + 6999) + rd(d, 2 * MIB + 7030))
+        sink(rd(d, 2 * MIB + 7010))
+        heap_free(d)
+    } else if which >= 4 && which <= 7 {
+        // Fully initialized small objects and a large one, read (a cached lookup) before the clear
+        var n: i64 = MIB
+        if which == 4 { n = 24 } else if which == 5 { n = 200 } else if which == 6 { n = 3000 }
+        let d = heap_alloc(n)
+        if d == null { heap_free(u); return 1 }
+        var lim = n
+        if lim > 8192 { lim = 8192 }
+        for k in dyn_i(0)..dyn_i(lim) { d[k] = 1u8 }
+        sink(rd(d, 10))
+        mem_copy_bytes(d + 5, (u + 1) as *const u8, 10)
+        sink(rd(d, 4) + rd(d, 15) + rd(d, lim - 1))
+        sink(rd(d, 10))
+        heap_free(d)
+    } else if which == 8 {
+        // Overlap, destination above the source: the source's hole moves up over initialized bytes
+        let m = heap_alloc(300000)
+        if m == null { heap_free(u); return 1 }
+        mem_set_bytes(m + 4096, 1u8, 8192)
+        mem_move_bytes(m + 4096, m as *const u8, 8192)
+        sink(rd(m, 8192) + rd(m, 12287))
+        sink(rd(m, 8191))
+        heap_free(m)
+    } else if which == 9 {
+        // Overlap, destination below the source: the uninitialized tail moves down over initialized bytes
+        let m = heap_alloc(300000)
+        if m == null { heap_free(u); return 1 }
+        mem_set_bytes(m, 1u8, 8192)
+        mem_move_bytes(m, (m + 4096) as *const u8, 8192)
+        sink(rd(m, 0) + rd(m, 4095))
+        sink(rd(m, 4096))
+        heap_free(m)
+    } else if which == 10 {
+        // Overlap inside a small object
+        let q = heap_alloc(256)
+        if q == null { heap_free(u); return 1 }
+        mem_set_bytes(q + 64, 1u8, 192)
+        mem_move_bytes(q + 32, q as *const u8, 128)
+        sink(rd(q, 96) + rd(q, 159) + rd(q, 200))
+        sink(rd(q, 70))
+        heap_free(q)
+    } else if which == 11 || which == 12 {
+        // A loop whose range guard could be hoisted; a callee clears part of the range inside the loop
+        var n: i64 = 4096
+        if which == 12 { n = MIB }
+        let p = heap_alloc(n)
+        if p == null { heap_free(u); return 1 }
+        for k in dyn_i(0)..dyn_i(n) { p[k] = 1u8 }
+        var acc: i64 = 0
+        for i in dyn_i(0)..dyn_i(n) {
+            if i == dyn_i(10) { copy_into(p + (n >> 1), (u + 8) as *const u8, 16) }
+            acc += p[i] as i64
+        }
+        sink(acc)
+        heap_free(p)
+    } else if which == 13 {
+        // Static: initialized by a constant-trip loop, then a direct copy from uninitialized bytes
+        let d = heap_alloc(256)
+        if d == null { heap_free(u); return 1 }
+        for i in 0..256 { d[i] = 1u8 }
+        mem_copy_bytes(d + 10, (u + 10) as *const u8, 20)
+        sink(d[15] as i64)
+        heap_free(d)
+    } else if which == 14 {
+        // Static: a zeroed object
+        let d = heap_alloc_zeroed(256)
+        if d == null { heap_free(u); return 1 }
+        mem_copy_bytes(d + 10, (u + 10) as *const u8, 20)
+        sink(d[15] as i64)
+        heap_free(d)
+    } else if which == 15 {
+        // Static: the copy inside a callee
+        let d = heap_alloc(256)
+        if d == null { heap_free(u); return 1 }
+        for i in 0..256 { d[i] = 1u8 }
+        copy_into(d + 10, (u + 10) as *const u8, 20)
+        sink(d[15] as i64)
+        heap_free(d)
+    } else if which == 16 {
+        // Static: the copy through a function pointer
+        let d = heap_alloc(256)
+        if d == null { heap_free(u); return 1 }
+        for i in 0..256 { d[i] = 1u8 }
+        var f: fn(*u8, *const u8, i64) = copy_into
+        f(d + 10, (u + 10) as *const u8, 20)
+        sink(d[15] as i64)
+        heap_free(d)
+    } else if which == 17 {
+        // Static: a partly initialized source copied over a whole fresh destination
+        let s = heap_alloc(256)
+        let d = heap_alloc(256)
+        if s == null || d == null { heap_free(u); return 1 }
+        for i in 0..128 { s[i] = 1u8 }
+        mem_copy_bytes(d, s as *const u8, 256)
+        sink(d[100] as i64)
+        sink(d[200] as i64)
+        heap_free(s)
+        heap_free(d)
+    } else if which == 18 {
+        // A worker thread clears a range of an initialized object; read after the join
+        let w = heap_alloc(256)
+        if w == null { heap_free(u); return 1 }
+        mem_set_bytes(w, 1u8, 128)
+        var ctx: MtCtx
+        ctx.buf = w
+        ctx.tid = 0
+        ctx.skip = 0
+        var th = thread_spawn[MtCtx](clr_worker, &ctx)
+        let _ = thread_join(&th)
+        sink(rd(w, 9) + rd(w, 30))
+        sink(w[15] as i64)
+        heap_free(w)
+    }
+    heap_free(u)
+    return 0
+}
+
 @inline(never)
 fn trap_reuse(sparse: bool) -> i64 {
     for k in 0..40 {
@@ -1251,6 +1538,44 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if str_equal(c, "copy-pref-edge-mt") { return trap_copy_edge(0, true) }
         if str_equal(c, "copy-small-pref-edge-mt") { return trap_copy_edge(1, true) }
         if str_equal(c, "copy-run-edge-mt") { return trap_copy_edge(2, true) }
+        if str_equal(c, "clr-prefix") { return trap_copy_clear(0, false) }
+        if str_equal(c, "clr-prefix-append") { return trap_copy_clear(1, false) }
+        if str_equal(c, "clr-run") { return trap_copy_clear(2, false) }
+        if str_equal(c, "clr-tree") { return trap_copy_clear(3, false) }
+        if str_equal(c, "clr-small-24") { return trap_copy_clear(4, false) }
+        if str_equal(c, "clr-small-200") { return trap_copy_clear(5, false) }
+        if str_equal(c, "clr-small-3000") { return trap_copy_clear(6, false) }
+        if str_equal(c, "clr-large-cached") { return trap_copy_clear(7, false) }
+        if str_equal(c, "clr-move-up") { return trap_copy_clear(8, false) }
+        if str_equal(c, "clr-move-down") { return trap_copy_clear(9, false) }
+        if str_equal(c, "clr-move-small") { return trap_copy_clear(10, false) }
+        if str_equal(c, "clr-guard") { return trap_copy_clear(11, false) }
+        if str_equal(c, "clr-guard-large") { return trap_copy_clear(12, false) }
+        if str_equal(c, "clr-static-loop") { return trap_copy_clear(13, false) }
+        if str_equal(c, "clr-static-zeroed") { return trap_copy_clear(14, false) }
+        if str_equal(c, "clr-static-callee") { return trap_copy_clear(15, false) }
+        if str_equal(c, "clr-static-fnptr") { return trap_copy_clear(16, false) }
+        if str_equal(c, "clr-static-partial") { return trap_copy_clear(17, false) }
+        if str_equal(c, "clr-worker") { return trap_copy_clear(18, false) }
+        if str_equal(c, "clr-prefix-mt") { return trap_copy_clear(0, true) }
+        if str_equal(c, "clr-prefix-append-mt") { return trap_copy_clear(1, true) }
+        if str_equal(c, "clr-run-mt") { return trap_copy_clear(2, true) }
+        if str_equal(c, "clr-tree-mt") { return trap_copy_clear(3, true) }
+        if str_equal(c, "clr-small-24-mt") { return trap_copy_clear(4, true) }
+        if str_equal(c, "clr-small-200-mt") { return trap_copy_clear(5, true) }
+        if str_equal(c, "clr-small-3000-mt") { return trap_copy_clear(6, true) }
+        if str_equal(c, "clr-large-cached-mt") { return trap_copy_clear(7, true) }
+        if str_equal(c, "clr-move-up-mt") { return trap_copy_clear(8, true) }
+        if str_equal(c, "clr-move-down-mt") { return trap_copy_clear(9, true) }
+        if str_equal(c, "clr-move-small-mt") { return trap_copy_clear(10, true) }
+        if str_equal(c, "clr-guard-mt") { return trap_copy_clear(11, true) }
+        if str_equal(c, "clr-guard-large-mt") { return trap_copy_clear(12, true) }
+        if str_equal(c, "clr-static-loop-mt") { return trap_copy_clear(13, true) }
+        if str_equal(c, "clr-static-zeroed-mt") { return trap_copy_clear(14, true) }
+        if str_equal(c, "clr-static-callee-mt") { return trap_copy_clear(15, true) }
+        if str_equal(c, "clr-static-fnptr-mt") { return trap_copy_clear(16, true) }
+        if str_equal(c, "clr-static-partial-mt") { return trap_copy_clear(17, true) }
+        if str_equal(c, "clr-worker-mt") { return trap_copy_clear(18, true) }
         if str_equal(c, "reuse-full")      { return trap_reuse(false) }
         if str_equal(c, "reuse-sparse")    { return trap_reuse(true) }
         if str_equal(c, "os-read-short")   { return trap_os_read_short() }
@@ -1289,6 +1614,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if rc == 0 { rc = clean_1g(); if rc != 0 { rc += 20000 } }
     if rc == 0 { rc = clean_realloc(); if rc != 0 { rc += 30000 } }
     if rc == 0 { rc = clean_copy_set(); if rc != 0 { rc += 40000 } }
+    if rc == 0 { rc = clean_copy_clear(); if rc != 0 { rc += 130000 } }
     if rc == 0 { rc = clean_reuse(); if rc != 0 { rc += 50000 } }
     if rc == 0 { rc = clean_os_read(); if rc != 0 { rc += 60000 } }
     if rc == 0 { rc = clean_atomics(); if rc != 0 { rc += 70000 } }
@@ -1298,6 +1624,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if rc == 0 { rc = clean_runs(); if rc != 0 { rc += 110000 } }
     // Again with threads started (clean_mt): the locked paths
     if rc == 0 { rc = clean_copy_exact(); if rc != 0 { rc += 120000 } }
+    if rc == 0 { rc = clean_copy_clear(); if rc != 0 { rc += 140000 } }
     if rc != 0 {
         io_print("FAIL clean scenario code ")
         io_print_i64(rc)
