@@ -122,6 +122,7 @@ var g_rt_v_full_init: *i64
 var g_rt_v_zero: *i64
 var g_rt_v_stk_obj: *i64
 var g_rt_v_gen: *i64
+var g_rt_v_sv: *i64
 var g_rt_v_cap: i64 = 0
 var g_rt_s_static: *i64
 var g_rt_s_nonnull: *i64
@@ -135,8 +136,20 @@ var g_rt_s_stk_esc: *i64
 var g_rt_s_stk_src: *i64
 var g_rt_s_stk_arith: *i64
 var g_rt_s_gen: *i64
+// Slot-fact validity. A slot whose address is taken in the IR (a LeaLocal names it) can be written through a
+// pointer or by a callee, so its facts must not outlive such a write. g_rt_alias_ep counts the writes that
+// can reach an address-taken slot (stores through a pointer, bulk memory ops, atomics, calls, asm); g_rt_s_ver
+// counts the explicit SlotStores. rt_slot_ver is their sum for an address-taken slot, so a fact or a
+// vreg->slot link recorded at one version is stale once either counter has moved.
+var g_rt_s_alias: *i64   // bit0: a LeaLocal of the slot exists, bit1: SlotLoad/SlotStore access it
+var g_rt_s_ver: *i64
+var g_rt_s_fv: *i64
+var g_rt_s_nst: *i64
 var g_rt_s_cap: i64 = 0
 var g_rt_cur_bb_gen: i64 = 0
+var g_rt_alias_ep: i64 = 0
+var g_rt_has_alias: i64 = 0
+var g_rt_ks_on: i64 = 0
 
 fn mem_rt_init() {
     g_rt_v_cap = 8192
@@ -153,6 +166,7 @@ fn mem_rt_init() {
     g_rt_v_zero      = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
     g_rt_v_stk_obj   = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
     g_rt_v_gen       = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
+    g_rt_v_sv        = mmap_alloc_buf(g_rt_v_cap, sizeof(i64)) as *i64
     g_rt_s_static    = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_s_nonnull   = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_s_pbase     = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
@@ -165,7 +179,14 @@ fn mem_rt_init() {
     g_rt_s_stk_src   = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_s_stk_arith = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_s_gen       = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_alias     = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_ver       = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_fv        = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
+    g_rt_s_nst       = mmap_alloc_buf(g_rt_s_cap, sizeof(i64)) as *i64
     g_rt_cur_bb_gen  = 1
+    g_rt_alias_ep    = 0
+    g_rt_has_alias   = 0
+    g_rt_ks_on       = 0
     g_rt_fn_trap = -1
     g_rt_fn_on_alloc = -1
     g_rt_fn_on_free = -1
@@ -250,6 +271,7 @@ fn mem_rt_ensure_vreg_cap(need: i64) {
     g_rt_v_full_init = mmap_grow_buf(g_rt_v_full_init as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_v_zero      = mmap_grow_buf(g_rt_v_zero as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_v_stk_obj   = mmap_grow_buf(g_rt_v_stk_obj as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_v_sv        = mmap_grow_buf(g_rt_v_sv as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_v_gen       = mmap_grow_buf(g_rt_v_gen as *u8, old, sizeof(i64), need, &g_rt_v_cap) as *i64
 }
 
@@ -268,6 +290,10 @@ fn mem_rt_ensure_slot_cap(need: i64) {
     g_rt_s_stk_esc   = mmap_grow_buf(g_rt_s_stk_esc as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_s_stk_src   = mmap_grow_buf(g_rt_s_stk_src as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_s_stk_arith = mmap_grow_buf(g_rt_s_stk_arith as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_alias     = mmap_grow_buf(g_rt_s_alias as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_ver       = mmap_grow_buf(g_rt_s_ver as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_fv        = mmap_grow_buf(g_rt_s_fv as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_rt_s_nst       = mmap_grow_buf(g_rt_s_nst as *u8, old, sizeof(i64), need, &nc) as *i64
     g_rt_s_gen       = mmap_grow_buf(g_rt_s_gen as *u8, old, sizeof(i64), need, &g_rt_s_cap) as *i64
 }
 
@@ -341,17 +367,38 @@ fn rt_set_v_pb_hint(v: i64, val: i64) {
     }
     g_rt_v_pb_hint[v] = val
 }
+// Version of slot s: moves whenever the slot is stored to, and (for an address-taken slot) whenever a write
+// that may reach it happens.
+fn rt_slot_ver(s: i64) -> i64 {
+    if (g_rt_s_alias[s] & 1) != 0 { return g_rt_s_ver[s] + g_rt_alias_ep }
+    return g_rt_s_ver[s]
+}
+// The slot vreg v was loaded from, or -1 once the slot has been written since.
+fn rt_vslot(v: i64) -> i64 {
+    let s = g_rt_v_slot[v]
+    if s < 0 { return -1 }
+    if g_rt_v_sv[v] != rt_slot_ver(s) { return -1 }
+    return s
+}
+fn rt_s_fresh(s: i64) -> bool {
+    if g_rt_s_gen[s] != g_rt_cur_bb_gen { return false }
+    return g_rt_s_fv[s] == rt_slot_ver(s)
+}
+// A write that may reach an address-taken local slot: its BB facts and vreg links lapse.
+fn rt_alias_kill() {
+    if g_rt_has_alias != 0 { g_rt_alias_ep += 1 }
+}
 fn rt_get_s_nonnull(s: i64) -> i64 {
     if g_rt_s_static[s] != 0 { return 1 }
-    if g_rt_s_gen[s] == g_rt_cur_bb_gen { return g_rt_s_nonnull[s] }
+    if rt_s_fresh(s) { return g_rt_s_nonnull[s] }
     return 0
 }
 fn rt_get_s_pbase(s: i64) -> i64 {
-    if g_rt_s_gen[s] == g_rt_cur_bb_gen { return g_rt_s_pbase[s] }
+    if rt_s_fresh(s) { return g_rt_s_pbase[s] }
     return -1
 }
 fn rt_get_s_pb_hint(s: i64) -> i64 {
-    if g_rt_s_gen[s] == g_rt_cur_bb_gen { return g_rt_s_pb_hint[s] }
+    if rt_s_fresh(s) { return g_rt_s_pb_hint[s] }
     return 0
 }
 fn rt_set_s_bb(s: i64, nonnull: i64, pbase: i64) {
@@ -359,20 +406,23 @@ fn rt_set_s_bb(s: i64, nonnull: i64, pbase: i64) {
     g_rt_s_pbase[s] = pbase
     g_rt_s_pb_hint[s] = 0
     g_rt_s_gen[s] = g_rt_cur_bb_gen
+    g_rt_s_fv[s] = rt_slot_ver(s)
 }
 fn rt_set_s_nonnull(s: i64, val: i64) {
-    if g_rt_s_gen[s] != g_rt_cur_bb_gen {
+    if !rt_s_fresh(s) {
         g_rt_s_pbase[s] = -1
         g_rt_s_pb_hint[s] = 0
         g_rt_s_gen[s] = g_rt_cur_bb_gen
+        g_rt_s_fv[s] = rt_slot_ver(s)
     }
     g_rt_s_nonnull[s] = val
 }
 fn rt_set_s_pbase(s: i64, pb: i64) {
-    if g_rt_s_gen[s] != g_rt_cur_bb_gen {
+    if !rt_s_fresh(s) {
         g_rt_s_nonnull[s] = (g_rt_s_static[s] != 0) as i64
         g_rt_s_pb_hint[s] = 0
         g_rt_s_gen[s] = g_rt_cur_bb_gen
+        g_rt_s_fv[s] = rt_slot_ver(s)
     }
     g_rt_s_pbase[s] = pb
 }
