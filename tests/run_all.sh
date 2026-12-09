@@ -162,6 +162,8 @@ python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter redte
 echo "  ok: do-while loops (no 0-trip guard: exit at the bottom by !(i < n), i >= n, <=, while true, counting down, u64, steps 2 and 4, i +/- k reads, test before the update, vector and sum shapes, constant and foreign guards) match -O0 and keep their first and last traps across -O0..-Oz and off/fast/verified/strict"
 python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_licm_post_update
 echo "  ok: counted-loop checks that read the counter after its update (slice, heap i64, heap struct) still trap at the last write across -O0..-Oz and fast/verified/strict"
+python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_stencil_
+echo "  ok: hoisted bounds checks on the counter plus a constant (last-iteration, first-iteration, sign-crossing and wrapping reads trap on their line; 0 trips, negative ranges, mutated and post-update counters stay in range) passed across -O0..-Oz and off/fast/verified/strict"
 for mode in strict provenance; do
     ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_opt_range_version_pat_a_fail.fsc -o "build/test_opt_rv_pata_${mode}"
     "./build/test_opt_rv_pata_${mode}"
