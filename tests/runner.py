@@ -585,6 +585,7 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
     add_if_exists("limits_and_fixes", "toolchain", "tests/test_limits_and_fixes.sh", [], 180)
     add_if_exists("source_ext", "toolchain", "tests/test_source_ext.sh", [], 60)
     add_if_exists("diagnostics_json", "toolchain", "tests/test_diagnostics.sh", [], 90)
+    add_if_exists("name_resolution", "toolchain", "tests/name_resolution/run_name_resolution.sh", [ficshc], 300)
     add_if_exists("fuzz_errors_legacy", "toolchain", "tests/test_fuzz_errors.sh", [], 90)
     add_if_exists("cli_and_matrix", "toolchain", "tests/test_cli_and_matrix.sh", [], 600)
     add_if_exists("toolchain_matrix", "toolchain", "tests/toolchain/test_toolchain_matrix.py", ["--ficshc", ficshc] + (["--nightly"] if is_nightly else []), 300)
