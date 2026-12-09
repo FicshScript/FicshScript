@@ -15,7 +15,8 @@
 #   6. Large per-function mem_audit (>64 allocs, >1024 blocks, >256 slots) & >256 returns
 #   7. Duplicate top-level declarations are rejected per module & namespace (no hang),
 #      and one file reached through two path spellings is loaded once
-#   8. Expected types stop at array-literal / parenthesized postfix bases; a defer replay is a fresh statement
+#   8. Expected types stop at array-literal / parenthesized postfix bases; a defer replay is a fresh statement, and a
+#      `defer` inside a deferred block runs at the end of that block without clobbering the pending defers
 #   9. Generic-instance cache (hashed, rehash-stress) and cached parameter patterns of inferred generic calls
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -610,7 +611,7 @@ fi
 # Expected types and postfix bases: an annotation's type belongs to the whole expression, so it must not reach an
 # array literal (or parenthesized group) that is only the base of a postfix: `let c: [2]i64 = [[1, 2], [3, 4]][1]`
 # ---------------------------------------------------------------------------
-for t in test_expect_postfix test_defer_replay_expect test_inferred_call_patterns; do
+for t in test_expect_postfix test_defer_replay_expect test_defer_nested test_inferred_call_patterns; do
     for mode in fast strict off; do
         $TIMEOUT "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors "tests/lang/$t.fsc" -o "$TMP/$t.$mode"
         "$TMP/$t.$mode"
