@@ -86,7 +86,7 @@ fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
   - Range: `for i in lo..hi [by step] [rev] { ... }` (`i: i64`, half-open `[lo, hi)`, positive `step`, `rev` visits the exact reverse sequence).
   - Collection (`[]T`, `[]const T`, or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On `[]const T` or immutable `let`/`const`/temporary arrays, `&x` binds `*const T`. To iterate a string literal, slice it explicitly: `for ch in "hi"[..] { ... }`.
 - `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: scalar integer equality only, constant patterns (`eval_const_expr`), braces required on every arm, evaluated top-to-bottom, no fallthrough, put `_` last.
-- `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return` (after evaluating the return value).
+- `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers
