@@ -9,7 +9,8 @@
 """
 Cross-module name-resolution matrix: generates one small multi-module program per case, compiles and runs it,
 prints one line per case, and checks every case against an independent model of the resolution rule
-(own module > direct imports > other loaded modules; two candidates at one level is an error).
+(own module > direct imports; two candidates at one level is an error; a name declared only in a loaded module the file
+does not import is an error that names the module to import).
 
 usage: gen_matrix.py <ficshc> <repo_root> <mode> [workdir]
   mode call   `zq(-5)`            own module's declaration of every kind vs an imported module's
@@ -17,7 +18,7 @@ usage: gen_matrix.py <ficshc> <repo_root> <mode> [workdir]
        qual   `m1.zq(-5)`         qualified access reaches exactly module m1, whatever main declares
        type   `sizeof(TQ)`, `sizeof(TQ[i64])`, `var x: TQ`, `TQ.A` for every type kind
        tier   one name declared in every subset (<= 2) of {own, import 1, import 2, loaded-only 1,
-              loaded-only 2}, for fn / const / struct / enum / alias, plus generic bodies
+              loaded-only 2}, for fn / const / struct / enum / generic struct / generic fn, plus generic bodies
 
 Derived from the 170-case matrix of the 2026-12 semantics audit (research/repros/semantics/tools/gen_nr.py).
 The output is deterministic (the libc functions used for `extern` probes are pure) and is compared with
@@ -229,10 +230,11 @@ elif MODE == "type":
 
 elif MODE == "tier":
     # main.fsc imports ti1, ti2 and mid; mid imports to1, to2. So ti1/ti2 are direct imports of main, and to1/to2
-    # are loaded but not imported by main (third level). Every subset of size <= 2 of
-    # {own, ti1, ti2, to1, to2} declares `zq`; the model picks the closest level and rejects a tie.
+    # are loaded but not imported by main: a name that only they declare is an error naming the module(s).
+    # Every subset of size <= 2 of {own, ti1, ti2, to1, to2} declares `zq`; the model picks the closest level,
+    # rejects a tie between imports, and rejects a name no closer level provides.
     PLACES = ["own", "ti1", "ti2", "to1", "to2"]
-    LEVEL = {"own": 1, "ti1": 2, "ti2": 2, "to1": 3, "to2": 3}
+    LEVEL = {"own": 1, "ti1": 2, "ti2": 2, "to1": 3, "to2": 3}   # 3 = loaded but not imported: an error
     FILE = {"own": "main", "ti1": "ti1", "ti2": "ti2", "to1": "to1", "to2": "to2"}
     NUM = {"own": 1, "ti1": 2, "ti2": 3, "to1": 4, "to2": 5}
 
@@ -276,27 +278,32 @@ elif MODE == "tier":
                 r = run(case, files)
                 best = min(LEVEL[p] for p in subset)
                 at_best = [p for p in subset if LEVEL[p] == best]
-                if len(at_best) >= 2:
-                    want = ("ERR", "ambiguous name 'zq': declared by more than one %s module" % ("imported" if best == 2 else "loaded"))
+                if best == 3 and len(at_best) >= 2:
+                    want = ("ERR", "'zq' is declared in more than one module, none of which this file imports")
+                elif best == 3:
+                    want = ("ERR", "'zq' is declared in module '%s', which this file does not import; add 'import %s'" % (FILE[at_best[0]], FILE[at_best[0]]))
+                elif len(at_best) >= 2:
+                    want = ("ERR", "ambiguous name 'zq': declared by more than one imported module")
                 else:
                     want = NUM[at_best[0]]
                 v = check("tier %s %s" % (kind, "+".join(subset)), r, want)
                 rows.append("%-8s %-12s %s [%s]" % (kind, "+".join(subset), show(r), v))
 
     # A generic body is resolved where its template is written: lib.fsc's `uses_helper[T]` calls `helper`
-    # (declared in lib_dep, which lib imports); main declares its own `helper` too, and imports lib.
+    # (declared in lib_dep); main declares its own `helper` too, and imports lib. When lib does not import lib_dep
+    # the template's name has no declaration lib can see, whatever main declares or imports.
     for variant, main_decl, lib_imports_dep, want in [
             ("main_has_helper_lib_imports_dep", True, True, 11),
-            ("main_has_helper_lib_no_import", True, False, ("ERR", "ambiguous name 'helper': declared by more than one loaded module")),
+            ("main_has_helper_lib_no_import", True, False, ("ERR", "'helper' is declared in more than one module, none of which this file imports")),
             ("main_no_helper_lib_imports_dep", False, True, 11),
-            ("main_no_helper_lib_no_import", False, False, 11)]:
+            ("main_no_helper_lib_no_import", False, False, ("ERR", "'helper' is declared in module 'lib_dep', which this file does not import; add 'import lib_dep'"))]:
         files = {"io_shim.fsc": SHIM,
                  "lib_dep.fsc": "fn helper() -> i64 { return 11 }\n",
                  "lib.fsc": ("import lib_dep\n" if lib_imports_dep else "") +
                             "fn uses_helper[T](a: T) -> i64 { return helper() }\n"}
         main = "import io_shim\nimport lib\n"
         if not lib_imports_dep:
-            main += "import lib_dep\n"   # loaded, but not an import of lib: lib reaches it at the third level
+            main += "import lib_dep\n"   # loaded (main imports it), but not an import of lib
         if main_decl:
             main += "fn helper() -> i64 { return 22 }\n"
         main += "fn main() -> i64 {\n    pr(uses_helper(0))\n    return 0\n}\n"

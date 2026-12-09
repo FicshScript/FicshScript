@@ -13,13 +13,13 @@ usage: check_cases.py <ficshc> <repo_root> <cases_dir>
 
 A case directory holds the program's modules and an `expect` file, one directive per line:
   main <file>        entry file (default main.fsc)
-  flags <args...>    extra ficshc arguments (e.g. --warn-unimported)
+  flags <args...>    extra ficshc arguments
   exit <n>           the program must exit with n (default 0); not used when `error` is given
   out <text>         one expected stdout line (repeatable; when absent stdout is not checked)
   error <text>       compilation must fail and the diagnostic must contain <text> (repeatable)
   warn <text>        compilation must succeed and stderr must contain <text> (repeatable)
   nowarn <text>      stderr must not contain <text> (repeatable)
-  json <text>        compile with --diagnostics=json added; stdout must contain <text>
+  json <text>        compile with --diagnostics=json added; stdout must contain <text> (also for an `error` case)
 Every case is built at -O0 and -O2 with --memory=fast and at -O2 with --memory=off; all three must agree.
 """
 import os
@@ -69,6 +69,9 @@ def run_case(name, cdir, exp):
             for s in exp["error"]:
                 if s not in r.stderr + r.stdout:
                     failures.append("%s: diagnostic lacks %r; got: %s" % (label, s, (r.stderr + r.stdout).strip()[:300]))
+            for s in exp["json"]:
+                if s not in r.stdout:
+                    failures.append("%s: JSON diagnostics lack %r; got: %s" % (label, s, r.stdout.strip()[:300]))
             continue
         if r.returncode != 0:
             failures.append("%s: compile failed: %s" % (label, (r.stderr + r.stdout).strip()[:300]))
