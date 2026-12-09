@@ -55,6 +55,8 @@ compiler/emit/            # Native binary emitters (elf64_common, elf64_dynamic,
 compiler/driver/          # CLI driver & reporting (main.fsc)
 ```
 
+Every file under `compiler/` imports the modules whose names it uses (`import core.mem_io`, ...; same-basename modules use the root's aliases, e.g. `import audit.state as audit_state`). A file that calls OS or CPU shim functions repeats the root's `when` chain of `import host.os_*` / `import host.cpu_*`. A new file or a new cross-module use needs its import line: `ficshc` reports a name declared only in a module the file does not import as `'x' is declared in module 'm', which this file does not import; add 'import m'`.
+
 ## Invariants to Preserve
 
 - Zero external compiler, assembler, or linker dependencies in the toolchain build.
