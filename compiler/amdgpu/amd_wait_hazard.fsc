@@ -5,7 +5,7 @@
 // A copy of the License is in the LICENSE.md file at the root of this
 // repository.
 
-// FicshScript Compiler (ficshc) - Unified Waitcnt & GFX11 Hardware Hazard Pass
+// FicshScript Compiler (ficshc) - Unified Waitcnt & GFX10/GFX11/GFX12 Hardware Hazard Pass
 
 import core.config
 import core.mem_io
@@ -13,37 +13,71 @@ import gpu_ra.state as gpu_ra_state
 import amdgpu.isa_tables
 
 @inline(always)
-fn amd_make_waitcnt(vm: i64, lgkm: i64, exp: i64) -> i64 {
+fn amd_make_waitcnt(vm: i64, lgkm: i64, exp: i64, isa_gen: i64) -> i64 {
+    if isa_gen == 10 {
+        return (vm & 15) | ((exp & 7) << 4) | ((lgkm & 63) << 8) | (((vm >> 4) & 3) << 14)
+    }
     return ((vm & 63) << 10) | ((lgkm & 63) << 4) | (exp & 7)
 }
 
-fn amd_emit_wait_before(f: *GpuMirFn, anchor: i64, vm: i64, lgkm: i64) {
+fn amd_emit_wait_before(f: *GpuMirFn, anchor: i64, vm: i64, lgkm: i64, ds_only: bool, isa_gen: i64) {
     if vm >= 63 && lgkm >= 63 { return }
+    if isa_gen == 12 {
+        if vm < 63 {
+            let wv = gmir_alloc_inst(f)
+            f.insts[wv].op = AmdOp.S_WAIT_LOADCNT
+            f.insts[wv].imm = vm & 63
+            gmir_insert_before(f, anchor, wv)
+        }
+        if lgkm < 63 {
+            if !ds_only {
+                let wk = gmir_alloc_inst(f)
+                f.insts[wk].op = AmdOp.S_WAIT_KMCNT
+                f.insts[wk].imm = lgkm & 63
+                gmir_insert_before(f, anchor, wk)
+            }
+            let wd = gmir_alloc_inst(f)
+            f.insts[wd].op = AmdOp.S_WAIT_DSCNT
+            f.insts[wd].imm = lgkm & 63
+            gmir_insert_before(f, anchor, wd)
+        }
+        return
+    }
     let w = gmir_alloc_inst(f)
     f.insts[w].op = AmdOp.S_WAITCNT
-    f.insts[w].imm = amd_make_waitcnt(vm, lgkm, 7)
+    f.insts[w].imm = amd_make_waitcnt(vm, lgkm, 7, isa_gen)
     gmir_insert_before(f, anchor, w)
 }
 
-fn amd_emit_vscnt_before(f: *GpuMirFn, anchor: i64, vs: i64) {
+fn amd_emit_vscnt_before(f: *GpuMirFn, anchor: i64, vs: i64, isa_gen: i64) {
     let w = gmir_alloc_inst(f)
-    f.insts[w].op = AmdOp.S_WAITCNT_VSCNT
-    f.insts[w].dst_kind = GOP_PHYS_S; f.insts[w].dst = 124
-    f.insts[w].imm = vs & 63
+    if isa_gen == 12 {
+        f.insts[w].op = AmdOp.S_WAIT_STORECNT
+        f.insts[w].imm = vs & 63
+    } else {
+        f.insts[w].op = AmdOp.S_WAITCNT_VSCNT
+        f.insts[w].dst_kind = GOP_PHYS_S; f.insts[w].dst = 124
+        f.insts[w].imm = vs & 63
+    }
     gmir_insert_before(f, anchor, w)
 }
 
-fn amd_emit_delay_trans_before(f: *GpuMirFn, anchor: i64) {
+fn amd_emit_delay_trans_before(f: *GpuMirFn, anchor: i64, isa_gen: i64) {
     let w = gmir_alloc_inst(f)
-    f.insts[w].op = AmdOp.S_DELAY_ALU
-    f.insts[w].imm = 0x0005 // instid0(TRANS32_DEP_1)
+    if isa_gen == 10 {
+        f.insts[w].op = AmdOp.S_NOP
+        f.insts[w].imm = 0
+    } else {
+        f.insts[w].op = AmdOp.S_DELAY_ALU
+        f.insts[w].imm = 0x0005 // instid0(TRANS32_DEP_1)
+    }
     gmir_insert_before(f, anchor, w)
 }
 
-fn amd_emit_depctr_sa_sdst_before(f: *GpuMirFn, anchor: i64) {
+fn amd_emit_depctr_sa_sdst_before(f: *GpuMirFn, anchor: i64, isa_gen: i64) {
     let w = gmir_alloc_inst(f)
     f.insts[w].op = AmdOp.S_WAITCNT_DEPCTR
-    f.insts[w].imm = 0xFF9E // depctr_sa_sdst(0)
+    if isa_gen == 10 { f.insts[w].imm = 0xFF1E } else { f.insts[w].imm = 0xFF9E }
     gmir_insert_before(f, anchor, w)
 }
 
@@ -60,7 +94,7 @@ fn amd_inst_reads_phys(inst: *GpuMirInst, kind: i64, reg: i64, width: i64) -> bo
     return false
 }
 
-fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
+fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
     let serial = (g_gpu_sched_mode == GPU_SCHED_SERIAL)
 
     var b: i64 = 0
@@ -89,15 +123,32 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
             // Wait counters already emitted manually by RA spill/trap are preserved and clear queues
             if op == AmdOp.S_WAITCNT {
                 let imm_w = f.insts[idx].imm
-                let vm = (imm_w >> 10) & 63
-                let lgkm = (imm_w >> 4) & 63
+                var vm: i64 = 63
+                var lgkm: i64 = 63
+                if isa_gen == 10 {
+                    vm = (imm_w & 15) | (((imm_w >> 14) & 3) << 4)
+                    lgkm = (imm_w >> 8) & 63
+                } else {
+                    vm = (imm_w >> 10) & 63
+                    lgkm = (imm_w >> 4) & 63
+                }
                 if vm < 63 { if vm == 0 { vm_cnt = 0 } else if vm_cnt > vm { vm_cnt = vm } }
                 if lgkm < 63 { if lgkm == 0 { km_cnt = 0 } else if km_cnt > lgkm { km_cnt = lgkm } }
                 idx = nxt; continue
             }
-            if op == AmdOp.S_WAITCNT_VSCNT {
+            if op == AmdOp.S_WAITCNT_VSCNT || op == AmdOp.S_WAIT_STORECNT {
                 let vs_imm = f.insts[idx].imm
                 if vs_imm == 0 { vs_cnt = 0 } else if vs_cnt > vs_imm { vs_cnt = vs_imm }
+                idx = nxt; continue
+            }
+            if op == AmdOp.S_WAIT_LOADCNT {
+                let vm = f.insts[idx].imm
+                if vm == 0 { vm_cnt = 0 } else if vm_cnt > vm { vm_cnt = vm }
+                idx = nxt; continue
+            }
+            if op == AmdOp.S_WAIT_KMCNT || op == AmdOp.S_WAIT_DSCNT {
+                let lgkm = f.insts[idx].imm
+                if lgkm == 0 { km_cnt = 0 } else if km_cnt > lgkm { km_cnt = lgkm }
                 idx = nxt; continue
             }
 
@@ -110,14 +161,22 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
                     if vm_cnt > 0 || serial { want_vm = 0 }
                     if vs_cnt > 0 || serial { want_vs = true }
                 } else {
-                    // Always wait for LDS (lgkmcnt(0)) before workgroup barrier
+                    // Always wait for LDS (lgkmcnt(0)/dscnt(0)) before workgroup barrier
                     want_km = 0
                 }
-                if want_vs { amd_emit_vscnt_before(f, idx, 0); vs_cnt = 0 }
+                if want_vs { amd_emit_vscnt_before(f, idx, 0, isa_gen); vs_cnt = 0 }
                 if want_vm < 63 || want_km < 63 {
-                    amd_emit_wait_before(f, idx, want_vm, want_km)
+                    amd_emit_wait_before(f, idx, want_vm, want_km, (f.insts[idx].imm & GPU_MEM_GLOBAL) == 0, isa_gen)
                     if want_vm == 0 { vm_cnt = 0 }
                     if want_km == 0 { km_cnt = 0 }
+                }
+                if isa_gen == 12 {
+                    f.insts[idx].op = AmdOp.S_BARRIER_SIGNAL
+                    f.insts[idx].imm = -1
+                    let bw = gmir_alloc_inst(f)
+                    f.insts[bw].op = AmdOp.S_BARRIER_WAIT
+                    f.insts[bw].imm = -1
+                    gmir_insert_after(f, idx, bw)
                 }
                 idx = nxt; continue
             }
@@ -151,19 +210,19 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
             }
 
             if need_vm < 63 || need_km < 63 {
-                amd_emit_wait_before(f, idx, need_vm, need_km)
+                amd_emit_wait_before(f, idx, need_vm, need_km, false, isa_gen)
                 if need_vm == 0 { vm_cnt = 0 }
                 if need_km == 0 { km_cnt = 0 }
             }
             if need_vs {
-                amd_emit_vscnt_before(f, idx, 0)
+                amd_emit_vscnt_before(f, idx, 0, isa_gen)
                 vs_cnt = 0
             }
 
             // 2. VALUTransUseHazard (v_sqrt_*, v_rcp_* -> consumer)
             if trans_vreg >= 0 && trans_age < 6 {
                 if amd_inst_reads_phys(&f.insts[idx], GOP_PHYS_V, trans_vreg, 2) {
-                    amd_emit_delay_trans_before(f, idx)
+                    amd_emit_delay_trans_before(f, idx, isa_gen)
                     trans_vreg = -1
                 }
             }
@@ -174,7 +233,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
                 let d_reg = f.insts[idx].dst
                 let bit = 1u64 << (d_reg as u64)
                 if (valu_sgpr_mask & bit) != 0u64 {
-                    amd_emit_depctr_sa_sdst_before(f, idx)
+                    amd_emit_depctr_sa_sdst_before(f, idx, isa_gen)
                     valu_sgpr_mask = valu_sgpr_mask & (~bit)
                 }
             }
@@ -187,7 +246,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
 
             // 4. Track newly issued async ops (always re-index f.insts[idx] since emit helpers may grow f.insts)
             if (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS)) != 0 {
-                if km_cnt >= 15 { amd_emit_wait_before(f, idx, 63, 0); km_cnt = 0 }
+                if km_cnt >= 15 { amd_emit_wait_before(f, idx, 63, 0, false, isa_gen); km_cnt = 0 }
                 let ci = &f.insts[idx]
                 if (ci.flags & GMIR_F_IS_SMEM) != 0 {
                     km_kinds[km_cnt] = GOP_PHYS_S
@@ -203,7 +262,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
                 km_w[km_cnt] = w
                 km_cnt += 1
             } else if (f.insts[idx].flags & GMIR_F_IS_MEM_LD) != 0 {
-                if vm_cnt >= 15 { amd_emit_wait_before(f, idx, 0, 63); vm_cnt = 0 }
+                if vm_cnt >= 15 { amd_emit_wait_before(f, idx, 0, 63, false, isa_gen); vm_cnt = 0 }
                 let ci = &f.insts[idx]
                 vm_regs[vm_cnt] = ci.dst
                 var w = ci.aux; if w <= 0 { w = 1 }
@@ -213,8 +272,12 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
                 vs_cnt += 1
                 if serial {
                     let w = gmir_alloc_inst(f)
-                    f.insts[w].op = AmdOp.S_WAITCNT_VSCNT
-                    f.insts[w].dst_kind = GOP_PHYS_S; f.insts[w].dst = 124; f.insts[w].imm = 0
+                    if isa_gen == 12 {
+                        f.insts[w].op = AmdOp.S_WAIT_STORECNT; f.insts[w].imm = 0
+                    } else {
+                        f.insts[w].op = AmdOp.S_WAITCNT_VSCNT
+                        f.insts[w].dst_kind = GOP_PHYS_S; f.insts[w].dst = 124; f.insts[w].imm = 0
+                    }
                     gmir_insert_after(f, idx, w)
                     vs_cnt = 0
                 }
@@ -228,13 +291,20 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
             }
 
             if serial && (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)) != 0 {
+                let fl = f.insts[idx].flags
                 var nvm: i64 = 63
                 var nkm: i64 = 63
-                if (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS)) != 0 { nkm = 0; km_cnt = 0 }
+                if (fl & (GMIR_F_IS_SMEM | GMIR_F_IS_DS)) != 0 { nkm = 0; km_cnt = 0 }
                 else { nvm = 0; vm_cnt = 0 }
                 let w = gmir_alloc_inst(f)
-                f.insts[w].op = AmdOp.S_WAITCNT
-                f.insts[w].imm = amd_make_waitcnt(nvm, nkm, 7)
+                if isa_gen == 12 {
+                    if nvm == 0 { f.insts[w].op = AmdOp.S_WAIT_LOADCNT; f.insts[w].imm = 0 }
+                    else if (fl & GMIR_F_IS_DS) != 0 { f.insts[w].op = AmdOp.S_WAIT_DSCNT; f.insts[w].imm = 0 }
+                    else { f.insts[w].op = AmdOp.S_WAIT_KMCNT; f.insts[w].imm = 0 }
+                } else {
+                    f.insts[w].op = AmdOp.S_WAITCNT
+                    f.insts[w].imm = amd_make_waitcnt(nvm, nkm, 7, isa_gen)
+                }
                 gmir_insert_after(f, idx, w)
             }
 

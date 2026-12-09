@@ -274,10 +274,10 @@ if command -v spirv-val >/dev/null 2>&1; then
     spirv-val --target-env vulkan1.4 "$TMP/c8a/vec_add.spv"
 fi
 
-if "$FICSHC" --gpu=amd:gfx1030 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_1030.err"; then
-    echo "FAIL: amd:gfx1030 succeeded unexpectedly in Phase 1A.3"; exit 1
+if "$FICSHC" --gpu=amd:gfx908 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_908.err"; then
+    echo "FAIL: amd:gfx908 succeeded unexpectedly before Phase 4"; exit 1
 fi
-grep -q "Phase 2" "$TMP/neg_1030.err"
-echo "  ok: Cat 8 dual-target (.hsaco + .spv), SHA-256 determinism ($h1), & gfx1030 gating"
+grep -q "Phase 4" "$TMP/neg_908.err"
+echo "  ok: Cat 8 dual-target (.hsaco + .spv), SHA-256 determinism ($h1), & gfx908 gating"
 
 echo "PASS: GPU Phase 1A.3 Native AMD gfx1101 COv5 suite passed"

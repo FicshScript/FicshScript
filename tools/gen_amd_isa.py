@@ -7,7 +7,9 @@
 # repository.
 """
 Offline generator and llvm-mc differential verifier for compiler/amdgpu/isa_tables.fsc.
-Reads tools/amd_isa_overlay.json and generates FicshScript data tables + opcode enums.
+Reads tools/amd_isa_overlay.json and generates FicshScript data tables + opcode enums
+across AMD RDNA 1 (GFX10.1), RDNA 2 (GFX10.3), RDNA 3 (GFX11), RDNA 3.5 (GFX11.5),
+RDNA 4 (GFX12), and Generic COv6 targets.
 """
 
 import argparse
@@ -26,6 +28,10 @@ def parse_hex_or_int(v):
     if isinstance(v, int):
         return v
     return int(v, 0)
+
+
+def c_ident(name):
+    return name.upper().replace("-", "_")
 
 
 def render_fsc(data):
@@ -50,21 +56,88 @@ def render_fsc(data):
 
     lines.append("")
     lines.append("// AMDGPU Target Architecture Indices & Capabilities")
+    lines.append(f"const AMD_TGT_COUNT = {len(targets)}")
     for t in targets:
-        tname = t["name"].upper()
-        lines.append(f"const AMD_TGT_{tname:<10} = {t['enum_id']}")
-        lines.append(f"const AMD_{tname}_MACH         = {parse_hex_or_int(t['mach_id'])} // 0x{parse_hex_or_int(t['mach_id']):03x}")
-        lines.append(f"const AMD_{tname}_WAVE_SIZE    = {t['wave_size']}")
-        lines.append(f"const AMD_{tname}_VGPR_GRAN    = {t['vgpr_granule']}")
-        lines.append(f"const AMD_{tname}_MAX_VGPRS    = {t['max_vgprs']}")
-        lines.append(f"const AMD_{tname}_MAX_SGPRS    = {t['max_sgprs']}")
-        lines.append(f"const AMD_{tname}_LDS_MAX      = {t['lds_max_bytes']}")
-        lines.append(f"const AMD_{tname}_PACKED_TID   = {t['packed_tid']}")
-        lines.append(f"const AMD_{tname}_FLAT_SCRATCH = {t['architected_flat_scratch']}")
-        lines.append(f"const AMD_{tname}_XNACK_SUPP   = {t['supports_xnack']}")
+        tname = c_ident(t["name"])
+        lines.append(f"const AMD_TGT_{tname:<16} = {t['enum_id']}")
+        if t["name"] == "gfx1101":
+            lines.append(f"const AMD_GFX1101_MACH         = {parse_hex_or_int(t['mach_id'])} // 0x{parse_hex_or_int(t['mach_id']):03x}")
+            lines.append(f"const AMD_GFX1101_WAVE_SIZE    = {t['wave_size']}")
+            lines.append(f"const AMD_GFX1101_VGPR_GRAN    = {t['vgpr_granule']}")
+            lines.append(f"const AMD_GFX1101_MAX_VGPRS    = {t['max_vgprs']}")
+            lines.append(f"const AMD_GFX1101_MAX_SGPRS    = {t['max_sgprs']}")
+            lines.append(f"const AMD_GFX1101_LDS_MAX      = {t['lds_max_bytes']}")
+            lines.append(f"const AMD_GFX1101_PACKED_TID   = {t['packed_tid']}")
+            lines.append(f"const AMD_GFX1101_FLAT_SCRATCH = {t['architected_flat_scratch']}")
+            lines.append(f"const AMD_GFX1101_XNACK_SUPP   = {t['supports_xnack']}")
+
+    lines.extend([
+        "",
+        "struct AmdArchDesc {",
+        "    mach_id: i64,",
+        "    isa_gen: i64,",
+        "    arch_num: i64,",
+        "    wave_size: i64,",
+        "    vgpr_granule: i64,",
+        "    max_vgprs: i64,",
+        "    max_sgprs: i64,",
+        "    lds_max_bytes: i64,",
+        "    packed_tid: i64,",
+        "    architected_flat_scratch: i64,",
+        "    supports_xnack: i64,",
+        "    wait_model: i64,",
+        "    co_version: i64,",
+        "}",
+        "",
+        "const AMD_ARCH_TABLE: [AMD_TGT_COUNT]AmdArchDesc = [",
+    ])
+    for t in targets:
+        lines.append(
+            f"    AmdArchDesc {{ "
+            f"mach_id: {parse_hex_or_int(t['mach_id'])}, isa_gen: {t['isa_gen']}, arch_num: {t['arch_num']}, "
+            f"wave_size: {t['wave_size']}, vgpr_granule: {t['vgpr_granule']}, max_vgprs: {t['max_vgprs']}, "
+            f"max_sgprs: {t['max_sgprs']}, lds_max_bytes: {t['lds_max_bytes']}, packed_tid: {t['packed_tid']}, "
+            f"architected_flat_scratch: {t['architected_flat_scratch']}, supports_xnack: {t['supports_xnack']}, "
+            f"wait_model: {t['wait_model']}, co_version: {t['co_version']} }},"
+        )
+    lines.extend([
+        "]",
+        "",
+        "fn amd_arch_name(arch_idx: i64) -> *const u8 {",
+    ])
+    for idx, t in enumerate(targets):
+        lines.append(f"    if arch_idx == {idx} {{ return \"{t['name']}\" }}")
+    lines.extend([
+        "    return \"\"",
+        "}",
+        "",
+        "fn amd_arch_isa_str(arch_idx: i64) -> *const u8 {",
+    ])
+    for idx, t in enumerate(targets):
+        lines.append(f"    if arch_idx == {idx} {{ return \"{t['isa_str']}\" }}")
+    lines.extend([
+        "    return \"\"",
+        "}",
+        "",
+        "fn amd_find_target(name_ptr: *const u8, name_len: i64) -> i64 {",
+        "    var i: i64 = 0",
+        "    while i < AMD_TGT_COUNT {",
+        "        let tp = amd_arch_name(i)",
+        "        var j: i64 = 0",
+        "        var match_ok: bool = true",
+        "        while j < name_len {",
+        "            if tp[j] == 0u8 || tp[j] != name_ptr[j] { match_ok = false; break }",
+        "            j += 1",
+        "        }",
+        "        if match_ok && tp[name_len] == 0u8 { return i }",
+        "        i += 1",
+        "    }",
+        "    return -1",
+        "}",
+    ])
 
     lines.append("")
-    lines.append("// Canonical AMDGPU Instruction Enum (AmdOp) + GFX11 Hardware Encodings")
+    lines.append("// Canonical AMDGPU Instruction Enum (AmdOp) + GFX10/11/12 Hardware Encodings")
     lines.append(f"const AMD_OP_COUNT = {len(ops)}")
     lines.append("enum AmdOp {")
     for idx, op in enumerate(ops):
@@ -74,42 +147,65 @@ def render_fsc(data):
     lines.append("")
     lines.append("struct AmdOpDesc {")
     lines.append("    fmt: i64,")
-    lines.append("    hw_op: i64,")
+    lines.append("    hw_gfx10: i64,")
+    lines.append("    hw_gfx11: i64,")
+    lines.append("    hw_gfx12: i64,")
     lines.append("}")
     lines.append("")
     lines.append("const AMD_OP_TABLE: [AMD_OP_COUNT]AmdOpDesc = [")
     for op in ops:
         fval = fmts[op["fmt"]]
-        hval = parse_hex_or_int(op["op"])
-        lines.append(f"    AmdOpDesc {{ fmt: {fval}, hw_op: {hval} }}, // {op['name']}")
-    lines.append("]")
-
-    lines.append("")
-    lines.append("@inline(always)")
-    lines.append("fn amd_op_fmt(op: i64) -> i64 {")
-    lines.append("    return AMD_OP_TABLE[op].fmt")
-    lines.append("}")
-    lines.append("")
-    lines.append("@inline(always)")
-    lines.append("fn amd_op_hw(op: i64) -> i64 {")
-    lines.append("    return AMD_OP_TABLE[op].hw_op")
-    lines.append("}")
-    lines.append("")
+        h10 = parse_hex_or_int(op.get("op10", "-1"))
+        h11 = parse_hex_or_int(op["op"])
+        h12 = parse_hex_or_int(op.get("op12", "-1"))
+        lines.append(f"    AmdOpDesc {{ fmt: {fval}, hw_gfx10: {h10}, hw_gfx11: {h11}, hw_gfx12: {h12} }}, // {op['name']}")
+    lines.extend([
+        "]",
+        "",
+        "@inline(always)",
+        "fn amd_op_fmt(op: i64) -> i64 {",
+        "    return AMD_OP_TABLE[op].fmt",
+        "}",
+        "",
+        "@inline(always)",
+        "fn amd_op_hw(op: i64) -> i64 {",
+        "    return AMD_OP_TABLE[op].hw_gfx11",
+        "}",
+        "",
+        "@inline(always)",
+        "fn amd_op_hw_gen(op: i64, isa_gen: i64) -> i64 {",
+        "    if isa_gen == 10 { return AMD_OP_TABLE[op].hw_gfx10 }",
+        "    if isa_gen == 12 { return AMD_OP_TABLE[op].hw_gfx12 }",
+        "    return AMD_OP_TABLE[op].hw_gfx11",
+        "}",
+        "",
+    ])
     return "\n".join(lines)
 
 
-def encode_ref_word_bytes(op):
-    """Exact bit-packer matching amd_enc.fsc for verification against llvm-mc."""
+def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
+    """Exact bit-packer matching amd_enc.fsc across GFX10, GFX11, GFX12."""
     fmt = op["fmt"]
-    hw = parse_hex_or_int(op["op"])
-    asm = op["asm"]
+    if gen == 10:
+        hw = parse_hex_or_int(op["op10"])
+        asm = op.get("asm10", op["asm"])
+    elif gen == 12:
+        hw = parse_hex_or_int(op["op12"])
+        asm = op.get("asm12", op["asm"])
+        if op["name"].startswith("GLOBAL_ATOMIC_") and "asm12" not in op:
+            asm = asm.replace(" glc", " th:TH_ATOMIC_RETURN")
+    else:
+        hw = parse_hex_or_int(op["op"])
+        asm = op["asm"]
+
+    null_code = 125 if gen == 10 else 124
 
     def reg(tok):
         tok = tok.strip()
         if tok == "vcc_lo":
             return 106
         if tok == "null":
-            return 124
+            return null_code
         if tok == "exec_lo":
             return 126
         if tok == "-1":
@@ -134,7 +230,10 @@ def encode_ref_word_bytes(op):
         w = (0b10 << 30) | (hw << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
         return w.to_bytes(4, "little")
     if fmt == "SOP1":
-        sdst, ssrc0 = reg(args[0]), reg(args[1])
+        if op["name"] == "S_BARRIER_SIGNAL":
+            sdst, ssrc0 = 0, 193
+        else:
+            sdst, ssrc0 = reg(args[0]), reg(args[1])
         w = (0b101111101 << 23) | (sdst << 16) | (hw << 8) | ssrc0
         return w.to_bytes(4, "little")
     if fmt == "SOPK":
@@ -153,22 +252,30 @@ def encode_ref_word_bytes(op):
             if a == "instid0(TRANS32_DEP_1)":
                 imm16 = 0x0005
             elif a == "depctr_sa_sdst(0)":
-                imm16 = 0xFF9E
+                imm16 = 0xFF1E if (gen == 10 and cpu.startswith("gfx101")) else 0xFF9E
             elif a == "vmcnt(0)":
-                imm16 = 0x03F7
+                imm16 = 0x3F70 if gen == 10 else 0x03F7
+            elif op["name"] == "S_BARRIER_WAIT":
+                imm16 = 0xFFFF
             else:
                 imm16 = int(a, 0) & 0xFFFF
         w = (0b101111111 << 23) | (hw << 16) | imm16
         return w.to_bytes(4, "little")
     if fmt == "SMEM":
-        if len(args) == 0:
+        if op["name"] == "S_GL1_INV":
+            if gen == 12:
+                return (0xEE0AC07C).to_bytes(4, "little") + (0x00080000).to_bytes(4, "little") + (0).to_bytes(4, "little")
             w0 = (0x3D << 26) | (hw << 18)
             w1 = 0
             return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
         sdata, sbase, off = reg(args[0]), reg(args[1]) // 2, int(args[2], 0)
-        soff = 0x7C
-        w0 = (0x3D << 26) | (hw << 18) | (sdata << 6) | sbase
-        w1 = (soff << 25) | (off & 0x1FFFFF)
+        if gen == 12:
+            w0 = (0x3D << 26) | (hw << 13) | (sdata << 6) | sbase
+            w1 = (0x7C << 25) | (off & 0xFFFFFF)
+        else:
+            soff = 0x7D if gen == 10 else 0x7C
+            w0 = (0x3D << 26) | (hw << 18) | (sdata << 6) | sbase
+            w1 = (soff << 25) | (off & 0x1FFFFF)
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     if fmt == "VOP1":
         vdst = reg(args[0])
@@ -205,7 +312,7 @@ def encode_ref_word_bytes(op):
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     if fmt in ("GLOBAL", "SCRATCH"):
         seg = 2 if fmt == "GLOBAL" else 1
-        glc = 1 if "glc" in asm.split() else 0
+        glc = 1 if ("glc" in asm.split() or "TH_ATOMIC_RETURN" in asm) else 0
         is_store = "STORE" in op["name"]
         is_atomic = "ATOMIC" in op["name"]
         if is_atomic:
@@ -213,24 +320,31 @@ def encode_ref_word_bytes(op):
             vaddr = reg(args[1]) - 256
             vdata = reg(args[2]) - 256
             sve = 0
-            saddr = 0x7C
-            # llvm-mc encodes returned atomic with glc=1 and sve=0; vdst holds returned value
-            w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14)
-            w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (vdata << 8) | vaddr
         elif is_store:
             vaddr = reg(args[0]) - 256
             vdata = reg(args[1]) - 256
-            sve = 1 if fmt == "SCRATCH" else 0
-            saddr = 0x7C
-            w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14)
-            w1 = (0 << 24) | (sve << 23) | (saddr << 16) | (vdata << 8) | vaddr
+            vdst = 0
+            sve = 0 if gen == 10 else (1 if fmt == "SCRATCH" else 0)
         else:
             vdst = reg(args[0]) - 256
             vaddr = reg(args[1]) - 256
-            sve = 1 if fmt == "SCRATCH" else 0
+            vdata = 0
+            sve = 0 if gen == 10 else (1 if fmt == "SCRATCH" else 0)
+        if gen == 10:
+            saddr = 0x7D
+            w0 = (0x37 << 26) | (hw << 18) | (glc << 16) | (seg << 14)
+            w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (vdata << 8) | vaddr
+            return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
+        if gen == 12:
             saddr = 0x7C
-            w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14)
-            w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (0 << 8) | vaddr
+            th = 1 if is_atomic else 0
+            w0 = (0x3B << 26) | (seg << 24) | (hw << 14) | saddr
+            w1 = (vdata << 23) | (th << 20) | (sve << 17) | vdst
+            w2 = vaddr
+            return w0.to_bytes(4, "little") + w1.to_bytes(4, "little") + w2.to_bytes(4, "little")
+        saddr = 0x7C
+        w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14)
+        w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (vdata << 8) | vaddr
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     if fmt == "DS":
         name = op["name"]
@@ -251,13 +365,30 @@ def encode_ref_word_bytes(op):
     raise ValueError(f"unknown format {fmt}")
 
 
-def verify_llvm_mc(data):
+def verify_cpu_gen(data, cpu, gen):
     llvm_mc = "/opt/rocm/llvm/bin/llvm-mc"
     if not os.path.exists(llvm_mc):
         llvm_mc = "llvm-mc"
-    asm_lines = [op["asm"] for op in data["ops"]]
+
+    active_ops = []
+    asm_lines = []
+    for op in data["ops"]:
+        hw_key = "op10" if gen == 10 else ("op12" if gen == 12 else "op")
+        if parse_hex_or_int(op.get(hw_key, "-1")) < 0:
+            continue
+        if gen == 10:
+            asm = op.get("asm10", op["asm"])
+        elif gen == 12:
+            asm = op.get("asm12", op["asm"])
+            if op["name"].startswith("GLOBAL_ATOMIC_") and "asm12" not in op:
+                asm = asm.replace(" glc", " th:TH_ATOMIC_RETURN")
+        else:
+            asm = op["asm"]
+        active_ops.append(op)
+        asm_lines.append(asm)
+
     proc = subprocess.run(
-        [llvm_mc, "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx1101", "-show-encoding"],
+        [llvm_mc, "-triple=amdgcn-amd-amdhsa", f"-mcpu={cpu}", "-show-encoding"],
         input="\n".join(asm_lines) + "\n",
         text=True,
         capture_output=True,
@@ -267,20 +398,28 @@ def verify_llvm_mc(data):
     for line in proc.stdout.splitlines():
         m = re.search(r"; encoding:\s*\[([^\]]+)\]", line)
         if m:
-            b = bytes(int(x.strip(), 16) for x in m.group(1).split(","))
-            encodings.append(b)
-    if len(encodings) != len(data["ops"]):
-        raise RuntimeError(f"llvm-mc returned {len(encodings)} encodings for {len(data['ops'])} ops")
+            encodings.append(bytes(int(x.strip(), 16) for x in m.group(1).split(",")))
+    if len(encodings) != len(active_ops):
+        raise RuntimeError(f"[{cpu}] llvm-mc returned {len(encodings)} encodings for {len(active_ops)} ops")
 
     mismatches = 0
-    for op, ref in zip(data["ops"], encodings):
-        got = encode_ref_word_bytes(op)
+    for op, asm, ref in zip(active_ops, asm_lines, encodings):
+        got = encode_ref_word_bytes(op, gen=gen, cpu=cpu)
         if got != ref:
-            print(f"MISMATCH {op['name']} ({op['fmt']}): got={got.hex()} expected={ref.hex()} [{op['asm']}]")
+            print(f"MISMATCH [{cpu}] {op['name']} ({op['fmt']}): got={got.hex()} expected={ref.hex()} [{asm}]")
             mismatches += 1
     if mismatches:
         sys.exit(1)
-    print(f"gen_amd_isa OK: {len(data['ops'])}/{len(data['ops'])} GFX11 opcodes match llvm-mc byte-for-byte")
+    return len(active_ops)
+
+
+def verify_llvm_mc(data):
+    total = 0
+    for cpu, gen in [("gfx1010", 10), ("gfx1030", 10), ("gfx1101", 11), ("gfx1150", 11), ("gfx1200", 12)]:
+        cnt = verify_cpu_gen(data, cpu, gen)
+        total += cnt
+        print(f"gen_amd_isa OK [{cpu} gen{gen}]: {cnt}/{cnt} opcodes match llvm-mc byte-for-byte")
+    print(f"gen_amd_isa summary OK: {total} checks passed across GFX10.1/10.3/11/11.5/12")
 
 
 def main():
@@ -298,7 +437,7 @@ def main():
         os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
         with open(OUT_PATH, "w", encoding="utf-8") as f:
             f.write(rendered)
-        print(f"wrote {OUT_PATH} ({len(data['ops'])} ops)")
+        print(f"wrote {OUT_PATH} ({len(data['targets'])} targets, {len(data['ops'])} ops)")
     if args.check:
         if not os.path.exists(OUT_PATH):
             print(f"FAIL: missing {OUT_PATH}", file=sys.stderr)
@@ -308,7 +447,7 @@ def main():
         if cur != rendered:
             print(f"FAIL: {OUT_PATH} is out of date; run python3 tools/gen_amd_isa.py --write", file=sys.stderr)
             sys.exit(1)
-        print(f"gen_amd_isa check OK ({len(data['ops'])} ops)")
+        print(f"gen_amd_isa check OK ({len(data['targets'])} targets, {len(data['ops'])} ops)")
     if args.verify_llvm_mc:
         verify_llvm_mc(data)
 

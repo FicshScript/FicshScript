@@ -108,6 +108,8 @@ struct AmdIselCtx {
     sel_depth: i64,
     loop_stack: [32]AmdLoopScope,
     loop_depth: i64,
+    isa_gen: i64,
+    packed_tid: i64,
     has_watchdog: bool,
     bb0_prologue_tail: i64,
     vreg_def_bb: *i64,
@@ -1435,7 +1437,10 @@ fn isel_emit_global_mem(ctx: *AmdIselCtx, bb: i64, is_store: bool, tid: i64, add
         let sz = type_sizeof(tid)
         var v_off_reg = isel_to_vgpr32(f, bb, GOP_VREG, addr_vr, 0)
         var enc_off = disp
-        if disp < -4096 || disp > 4095 {
+        var off_lo: i64 = -4096
+        var off_hi: i64 = 4095
+        if ctx.isa_gen == 10 { off_lo = -2048; off_hi = 2047 }
+        if disp < off_lo || disp > off_hi {
             let sum = gmir_new_vreg(f, GRC_VGPR)
             isel_emit_add32_or_64(f, bb, sum, 1, GOP_VREG, v_off_reg, GOP_IMM, disp, false)
             v_off_reg = sum
@@ -1479,7 +1484,10 @@ fn isel_emit_global_mem(ctx: *AmdIselCtx, bb: i64, is_store: bool, tid: i64, add
     var eff_disp = disp
     var a_reg = addr_vr
     var a_is_s = addr_is_s
-    if disp < -4096 || disp > 4095 {
+    var off_lo: i64 = -4096
+    var off_hi: i64 = 4095
+    if ctx.isa_gen == 10 { off_lo = -2048; off_hi = 2047 }
+    if disp < off_lo || disp > off_hi {
         let a64 = isel_to_vgpr64(f, bb, GOP_VREG, addr_vr)
         let d64 = isel_to_vgpr64(f, bb, GOP_IMM, disp)
         let sum = gmir_new_vreg(f, GRC_VGPR2)
@@ -1809,7 +1817,10 @@ fn isel_lower_body_inst(ctx: *AmdIselCtx, cur_bb_p: *i64, ir_bb: i64, inst: *IRI
             var rc = GRC_VGPR; if sz >= 8 { rc = GRC_VGPR2 }
             vdst = gmir_new_vreg(f, rc)
         }
-        let ii = isel_emit1(f, bb, sop, GOP_VREG, vdst, 0, GOP_NONE, 0, 0, off, GMIR_F_IS_MEM_LD)
+        var lk0 = GOP_NONE
+        var lv0: i64 = 0
+        if ctx.isa_gen == 10 { lk0 = GOP_VREG; lv0 = ctx.v_zero }
+        let ii = isel_emit1(f, bb, sop, GOP_VREG, vdst, 0, lk0, lv0, 0, off, GMIR_F_IS_MEM_LD)
         if sz >= 8 { f.insts[ii].aux = 2 }
         if dv_unif { isel_copy_ir_vreg(f, bb, dv, GOP_VREG, vdst, s_tid) }
         return
@@ -1824,13 +1835,16 @@ fn isel_lower_body_inst(ctx: *AmdIselCtx, cur_bb_p: *i64, ir_bb: i64, inst: *IRI
         if sz == 1 { sop = AmdOp.SCRATCH_STORE_B8 }
         else if sz == 2 { sop = AmdOp.SCRATCH_STORE_B16 }
         else if sz >= 8 { sop = AmdOp.SCRATCH_STORE_B64 }
+        var sk1 = GOP_NONE
+        var sv1: i64 = 0
+        if ctx.isa_gen == 10 { sk1 = GOP_VREG; sv1 = ctx.v_zero }
         if sz >= 8 {
             let vv64 = isel_to_vgpr64(f, bb, GOP_VREG, vv)
-            let ii = isel_emit1(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv64, 0, off, GMIR_F_IS_MEM_ST)
+            let ii = isel_emit2(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv64, 0, sk1, sv1, 0, off, GMIR_F_IS_MEM_ST)
             f.insts[ii].aux = 2
         } else {
             let vv32 = isel_to_vgpr32(f, bb, GOP_VREG, vv, 0)
-            isel_emit1(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv32, 0, off, GMIR_F_IS_MEM_ST)
+            isel_emit2(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv32, 0, sk1, sv1, 0, off, GMIR_F_IS_MEM_ST)
         }
         return
     }
@@ -3008,7 +3022,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     isel_emit_region(ctx, m_bb, stop_bb)
 }
 
-fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
+fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     gpu_cfg_build(fi)
     let fn_p = &g_funcs[fi]
     let m = &g_gpu_fn_meta[fi]
@@ -3021,15 +3035,19 @@ fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     gmir_fn_init(f)
     amd_abi_init_and_compute(fi, abi)
 
+    let isa_gen = AMD_ARCH_TABLE[arch_idx].isa_gen
+    let packed_tid = AMD_ARCH_TABLE[arch_idx].packed_tid
+    f.isa_gen = isa_gen
     f.user_sgprs = 2 // s[0:1] = kernarg_segment_ptr
     f.sys_sgprs  = abi.need_wg_x + abi.need_wg_y + abi.need_wg_z
-    f.abi_vgprs  = 1 // v0 packed TID (freed after prologue extraction!)
+    if packed_tid != 0 { f.abi_vgprs = 1 } else { f.abi_vgprs = 1 + abi.need_tid_dim }
 
     var ctx: AmdIselCtx
     ctx.fi = fi; ctx.f = f; ctx.abi = abi
     ctx.vc = vc; ctx.scnt = scnt; ctx.sstart = fn_p.slot_start
     ctx.vtid_start = m.vtid_start; ctx.vtid_cnt = m.vtid_cnt
     ctx.sel_depth = 0; ctx.loop_depth = 0
+    ctx.isa_gen = isa_gen; ctx.packed_tid = packed_tid
 
     let vc_sz = vc + 16
     ctx.vreg_mir        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
@@ -3140,7 +3158,7 @@ fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
         }
         si += 1
     }
-    if f.lds_bytes > AMD_GFX1101_LDS_MAX {
+    if f.lds_bytes > AMD_ARCH_TABLE[arch_idx].lds_max_bytes {
         die_msg("AMDGPU backend: workgroup @shared memory exceeds 64 KiB LDS limit")
     }
 
@@ -3228,12 +3246,22 @@ fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
         isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
         isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_lin_id, 0, GOP_VREG, ctx.v_tid_x, 0, 0, 0)
     } else {
-        isel_emit2(f, bb0, AmdOp.V_AND_B32, GOP_VREG, ctx.v_tid_x, 0, GOP_IMM, 0x3FF, 0, GOP_PHYS_V, 0, 0, 0, 0)
-        isel_emit3(f, bb0, AmdOp.V_BFE_U32, GOP_VREG, ctx.v_tid_y, 0, GOP_PHYS_V, 0, 0, GOP_IMM, 10, 0, GOP_IMM, 10, 0, 0)
-        if abi.need_tid_dim >= 2 {
-            isel_emit2(f, bb0, AmdOp.V_LSHRREV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 20, 0, GOP_PHYS_V, 0, 0, 0, 0)
+        if ctx.packed_tid == 0 {
+            isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_x, 0, GOP_PHYS_V, 0, 0, 0, 0)
+            isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_y, 0, GOP_PHYS_V, 1, 0, 0, 0)
+            if abi.need_tid_dim >= 2 {
+                isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_PHYS_V, 2, 0, 0, 0)
+            } else {
+                isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
+            }
         } else {
-            isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
+            isel_emit2(f, bb0, AmdOp.V_AND_B32, GOP_VREG, ctx.v_tid_x, 0, GOP_IMM, 0x3FF, 0, GOP_PHYS_V, 0, 0, 0, 0)
+            isel_emit3(f, bb0, AmdOp.V_BFE_U32, GOP_VREG, ctx.v_tid_y, 0, GOP_PHYS_V, 0, 0, GOP_IMM, 10, 0, GOP_IMM, 10, 0, 0)
+            if abi.need_tid_dim >= 2 {
+                isel_emit2(f, bb0, AmdOp.V_LSHRREV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 20, 0, GOP_PHYS_V, 0, 0, 0, 0)
+            } else {
+                isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
+            }
         }
         // lin_id = (tid_z * wg_y + tid_y) * wg_x + tid_x
         let wx = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(&ctx, bb0, 0, wx)
@@ -3248,6 +3276,9 @@ fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     }
 
     // Copy any used is_param LocalSlots (e.g., slices, POD structs) from kernarg -> private scratch at prologue
+    var psk1 = GOP_NONE
+    var psv1: i64 = 0
+    if ctx.isa_gen == 10 { psk1 = GOP_VREG; psv1 = ctx.v_zero }
     si = 0
     while si < scnt {
         let sl = &g_all_slots[fn_p.slot_start + si]
@@ -3262,20 +3293,20 @@ fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
                     let s2 = gmir_new_vreg(f, GRC_SGPR2)
                     isel_load_kernarg(&ctx, bb0, koff0 + o, 8, false, s2)
                     let v2 = isel_to_vgpr64(f, bb0, GOP_VREG, s2)
-                    let is = isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B64, GOP_NONE, -1, 0, GOP_VREG, v2, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    let is = isel_emit2(f, bb0, AmdOp.SCRATCH_STORE_B64, GOP_NONE, -1, 0, GOP_VREG, v2, 0, psk1, psv1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
                     f.insts[is].aux = 2
                     o += 8
                 } else if o + 4 <= sz {
                     let s1 = gmir_new_vreg(f, GRC_SGPR)
                     isel_load_kernarg(&ctx, bb0, koff0 + o, 4, false, s1)
                     let v1 = isel_to_vgpr32(f, bb0, GOP_VREG, s1, 0)
-                    isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, v1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    isel_emit2(f, bb0, AmdOp.SCRATCH_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, v1, 0, psk1, psv1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
                     o += 4
                 } else {
                     let s1 = gmir_new_vreg(f, GRC_SGPR)
                     isel_load_kernarg(&ctx, bb0, koff0 + o, 1, false, s1)
                     let v1 = isel_to_vgpr32(f, bb0, GOP_VREG, s1, 0)
-                    isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B8, GOP_NONE, -1, 0, GOP_VREG, v1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    isel_emit2(f, bb0, AmdOp.SCRATCH_STORE_B8, GOP_NONE, -1, 0, GOP_VREG, v1, 0, psk1, psv1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
                     o += 1
                 }
             }

@@ -46,12 +46,32 @@ ZERO_DST_MNEMONICS = {
     "s_waitcnt",
     "s_waitcnt_vscnt",
     "s_waitcnt_depctr",
+    "s_wait_loadcnt",
+    "s_wait_storecnt",
+    "s_wait_dscnt",
+    "s_wait_kmcnt",
+    "s_wait_alu",
     "s_delay_alu",
     "s_barrier",
+    "s_barrier_signal",
+    "s_barrier_wait",
     "s_endpgm",
     "s_code_end",
     "s_gl1_inv",
+    "s_dcache_inv",
+    "global_inv",
     "s_clause",
+}
+
+MACH_TO_CPU = {
+    0x33: "gfx1010", 0x34: "gfx1011", 0x35: "gfx1012", 0x42: "gfx1013",
+    0x36: "gfx1030", 0x37: "gfx1031", 0x38: "gfx1032", 0x39: "gfx1033",
+    0x3A: "gfx1034", 0x3B: "gfx1035", 0x3C: "gfx1036",
+    0x41: "gfx1100", 0x46: "gfx1101", 0x47: "gfx1102", 0x44: "gfx1103",
+    0x43: "gfx1150", 0x4A: "gfx1151", 0x55: "gfx1152", 0x58: "gfx1153",
+    0x48: "gfx1200", 0x4E: "gfx1201",
+    0x52: "gfx10-1-generic", 0x53: "gfx10-3-generic",
+    0x54: "gfx11-generic",   0x59: "gfx12-generic",
 }
 
 MULTI_DST_PREFIXES = (
@@ -138,11 +158,11 @@ def parse_elf_kernel_abis(data: bytes):
                 wg_x = (rsrc2 >> 7) & 1
                 wg_y = (rsrc2 >> 8) & 1
                 wg_z = (rsrc2 >> 9) & 1
-                tid_dim = (rsrc2 >> 10) & 3
+                tid_dim = (rsrc2 >> 11) & 3
                 abis[kname] = {
                     "entry_vaddr": st_value + entry_rel,
                     "abi_sgprs": user_sgprs + wg_x + wg_y + wg_z,
-                    "abi_vgprs": max(1, tid_dim + 1) if tid_dim in (0, 1, 2) else 1,
+                    "tid_dim": tid_dim,
                 }
     return abis, e_flags
 
@@ -198,7 +218,9 @@ def classify_inst_regs(mnemonic: str, tail_text: str):
         kept = []
         for t in toks:
             tl = t.lower()
-            if tl in ("glc", "slc", "dlc", "sc0", "sc1", "nt", "sve") or tl.startswith("offset:") or tl.startswith("wait_exp:"):
+            if (tl in ("glc", "slc", "dlc", "sc0", "sc1", "nt", "sve") or
+                tl.startswith("offset:") or tl.startswith("wait_exp:") or
+                tl.startswith("th:") or tl.startswith("scope:")):
                 continue
             kept.append(t)
         if kept:
@@ -229,7 +251,8 @@ def classify_inst_regs(mnemonic: str, tail_text: str):
         return [], uses
 
     if "atomic" in base_mnem or (base_mnem.startswith("ds_") and "_rtn" in base_mnem):
-        has_rtn = ("_rtn" in base_mnem) or ("glc" in tail_text.lower().split()) or ("sc0" in tail_text.lower().split())
+        tl_toks = tail_text.lower().split()
+        has_rtn = ("_rtn" in base_mnem) or ("glc" in tl_toks) or ("sc0" in tl_toks) or any("th_atomic_return" in x for x in tl_toks)
         if has_rtn and len(cleaned_ops) >= 2:
             defs = extract_regs(cleaned_ops[0])
             uses = []
@@ -259,9 +282,9 @@ def classify_inst_regs(mnemonic: str, tail_text: str):
     return defs, uses
 
 
-def parse_objdump(hsaco_path: str):
+def parse_objdump(hsaco_path: str, mcpu: str):
     """Run llvm-objdump and parse per-function instruction streams + encoding words."""
-    cmd = [LLVM_OBJDUMP, "-d", "--mcpu=gfx1101", hsaco_path]
+    cmd = [LLVM_OBJDUMP, "-d", f"--mcpu={mcpu}", hsaco_path]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"llvm-objdump failed on {hsaco_path}: {proc.stderr.strip()}")
@@ -417,7 +440,7 @@ def tarjan_sccs(bbs, reachable):
     return nontrivial
 
 
-def verify_kernel(fn_name: str, insts, abi_info, require_watchdog: bool, verbose: bool):
+def verify_kernel(fn_name: str, insts, abi_info, is_gfx10: bool, require_watchdog: bool, verbose: bool):
     if not insts:
         raise ValueError(f"{fn_name}: empty instruction stream")
     if abi_info and insts[0]["addr"] != abi_info["entry_vaddr"]:
@@ -443,7 +466,7 @@ def verify_kernel(fn_name: str, insts, abi_info, require_watchdog: bool, verbose
             raise ValueError(f"{fn_name}: reachable block {b} ending at 0x{last['addr']:x} ('{last['mnem']}') terminates without s_endpgm")
 
     abi_s = abi_info["abi_sgprs"] if abi_info else 8
-    abi_v = abi_info["abi_vgprs"] if abi_info else 1
+    abi_v = min(3, abi_info["tid_dim"] + 1) if (abi_info and is_gfx10) else 1
     seed_regs = {("s", r) for r in range(abi_s)} | {("v", r) for r in range(abi_v)}
 
     # Greatest-fixpoint must-defined physical registers across reachable CFG
@@ -504,7 +527,7 @@ def verify_kernel(fn_name: str, insts, abi_info, require_watchdog: bool, verbose
                     if s not in scc:
                         has_exit = True
                 for ins in bbs[b]["insts"]:
-                    if ins["mnem"] == "s_add_u32" and ("s97" in [f"{k}{r}" for k, r in ins["defs"]]):
+                    if ins["mnem"] in ("s_add_u32", "s_add_co_u32") and ("s97" in [f"{k}{r}" for k, r in ins["defs"]]):
                         has_wdog_inc = True
             if not has_exit:
                 raise ValueError(f"{fn_name}: infinite loop SCC {sorted(scc)} has no exit edge")
@@ -519,6 +542,7 @@ def verify_kernel(fn_name: str, insts, abi_info, require_watchdog: bool, verbose
 def main():
     ap = argparse.ArgumentParser(description="Offline CPU verifier for FicshScript AMDGPU .hsaco binaries")
     ap.add_argument("hsaco", help="Path to .hsaco ELF code object")
+    ap.add_argument("--mcpu", default=None, help="Override AMDGPU mcpu for llvm-objdump (auto-detected from ELF e_flags by default)")
     ap.add_argument("--require-watchdog", action="store_true", help="Require every loop SCC to have a watchdog guard")
     ap.add_argument("--verbose", action="store_true", help="Print per-kernel verification summary")
     args = ap.parse_args()
@@ -527,12 +551,17 @@ def main():
         data = fp.read()
 
     abis, e_flags = parse_elf_kernel_abis(data)
-    funcs = parse_objdump(args.hsaco)
+    mach_id = e_flags & 0xFF
+    mcpu = args.mcpu or MACH_TO_CPU.get(mach_id)
+    if not mcpu:
+        raise SystemExit(f"verify_amd_hsaco ERROR: unknown AMDGPU e_flags mach 0x{mach_id:02x} in {args.hsaco}")
+    funcs = parse_objdump(args.hsaco, mcpu)
     if not funcs:
         raise SystemExit(f"verify_amd_hsaco ERROR: no text kernels disassembled in {args.hsaco}")
 
+    is_gfx10 = mcpu.startswith("gfx10")
     for fn_name, insts in funcs.items():
-        verify_kernel(fn_name, insts, abis.get(fn_name), args.require_watchdog, args.verbose)
+        verify_kernel(fn_name, insts, abis.get(fn_name), is_gfx10, args.require_watchdog, args.verbose)
 
     print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{e_flags & 0xFF:x}"
           + (", watchdog=verified" if args.require_watchdog else "") + ")")
