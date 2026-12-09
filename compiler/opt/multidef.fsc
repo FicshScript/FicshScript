@@ -1,0 +1,815 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Multi-definition vreg cleanup ---
+// The IR is register-transfer, not SSA: a vreg can be assigned many times, and copy propagation and
+// dead-code removal in scalar_simp.fsc only look at vregs with a single definition or no use at all.
+// This pass handles the rest with exact block-level liveness over the multi-assigned vregs, in functions that loop:
+//   1. Dead-definition removal: a pure definition whose value no path ever reads is removed.
+//   2. Hoisting of loop-entry values: the right-hand side of an expensive pure definition of a multi-assigned
+//      vreg whose operands are all loop-invariant is computed once in the loop preheader into a fresh temp,
+//      and the in-loop definition becomes a copy of that temp.
+//   3. Back-edge copy coalescing: `x = Mov y` copies inside loops are removed by renaming `y` to `x` whenever
+//      the two vregs do not interfere (Chaitin interference, with the copy exception).
+// Only pure instructions are removed, moved or renamed. Memory-verification instructions, checks, calls,
+// stores and everything else with an effect are never touched, so proof stamps and check order are preserved.
+
+import ir.ir_defs
+import core.config
+import core.mem_io
+import ir.types
+import opt.common
+import opt.sroa_mem2reg
+import opt.scalar_simp
+import ir.ir_builder
+
+var g_md_vcap: i64 = 0
+var g_md_cid: *i64      // vreg -> candidate bit index, -1 none, -2 pending
+var g_md_dtk: *i64      // vreg -> definition type key (0 none, >0 dt+1, -1 mixed, -2 pinned parameter home)
+var g_md_ren: *i64      // vreg -> vreg it is renamed to this round, -1 none
+var g_md_mark: *i64     // vreg -> stamp scratch
+var g_md_dcnt: *i64     // vreg -> number of definitions (a parameter home counts its entry definition)
+var g_md_didx: *i64     // vreg -> IR index of its last definition
+var g_md_stamp: i64 = 0
+
+var g_md_bcap: i64 = 0
+var g_md_bs: *i64       // block -> first IR index
+var g_md_be: *i64       // block -> one past the last IR index
+var g_md_s0: *i64       // block -> fall-through / first successor
+var g_md_s1: *i64       // block -> branch target successor
+var g_md_ld: *i64       // block -> loop depth (span-based: covered by a backward edge)
+var g_md_lcap: i64 = 0
+var g_md_lbb: *i64      // label -> block
+var g_md_nb: i64 = 0
+
+var g_md_ccap: i64 = 0
+var g_md_cv: *i64       // candidate index -> vreg
+var g_md_hx: *i64       // candidate index -> head of the pair list where it is the copy destination
+var g_md_hy: *i64       // candidate index -> head of the pair list where it is the copy source
+
+var g_md_wcap: i64 = 0  // capacity (in u64 words) of each bit set array
+var g_md_use: *u64
+var g_md_def: *u64
+var g_md_in: *u64
+var g_md_out: *u64
+var g_md_live: *u64     // scratch: one live set (W words)
+
+var g_md_mv: [1024]i64
+var g_md_px: [512]i64
+var g_md_py: [512]i64
+var g_md_pnx: [512]i64
+var g_md_pny: [512]i64
+var g_md_pbad: [512]i64
+var g_md_np: i64 = 0
+var g_md_hoist_any: bool = false
+
+var g_md_hk: [256]i64   // hoisted instruction index
+var g_md_hh: [256]i64   // header label position the temp is placed before
+var g_md_ht: [256]i64   // temp vreg
+
+fn md_ensure_v(need: i64) {
+    if need <= g_md_vcap { return }
+    let oc = g_md_vcap
+    var nc: i64 = oc
+    g_md_cid  = mmap_grow_buf(g_md_cid as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_dtk  = mmap_grow_buf(g_md_dtk as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_ren  = mmap_grow_buf(g_md_ren as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_mark = mmap_grow_buf(g_md_mark as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_dcnt = mmap_grow_buf(g_md_dcnt as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_didx = mmap_grow_buf(g_md_didx as *u8, oc, sizeof(i64), need, &g_md_vcap) as *i64
+}
+
+fn md_ensure_b(need: i64) {
+    if need <= g_md_bcap { return }
+    let oc = g_md_bcap
+    var nc: i64 = oc
+    g_md_bs = mmap_grow_buf(g_md_bs as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_be = mmap_grow_buf(g_md_be as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_s0 = mmap_grow_buf(g_md_s0 as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_s1 = mmap_grow_buf(g_md_s1 as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_ld = mmap_grow_buf(g_md_ld as *u8, oc, sizeof(i64), need, &g_md_bcap) as *i64
+}
+
+fn md_ensure_l(need: i64) {
+    if need <= g_md_lcap { return }
+    g_md_lbb = mmap_grow_buf(g_md_lbb as *u8, g_md_lcap, sizeof(i64), need, &g_md_lcap) as *i64
+}
+
+fn md_ensure_c(need: i64) {
+    if need <= g_md_ccap { return }
+    let oc = g_md_ccap
+    var nc: i64 = oc
+    g_md_cv = mmap_grow_buf(g_md_cv as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_hx = mmap_grow_buf(g_md_hx as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_md_hy = mmap_grow_buf(g_md_hy as *u8, oc, sizeof(i64), need, &g_md_ccap) as *i64
+}
+
+fn md_ensure_w(need: i64) {
+    if need <= g_md_wcap { return }
+    let oc = g_md_wcap
+    var nc: i64 = oc
+    g_md_use = mmap_grow_buf(g_md_use as *u8, oc, sizeof(u64), need, &nc) as *u64
+    g_md_def = mmap_grow_buf(g_md_def as *u8, oc, sizeof(u64), need, &nc) as *u64
+    g_md_in  = mmap_grow_buf(g_md_in as *u8, oc, sizeof(u64), need, &nc) as *u64
+    g_md_out = mmap_grow_buf(g_md_out as *u8, oc, sizeof(u64), need, &nc) as *u64
+    g_md_live = mmap_grow_buf(g_md_live as *u8, oc, sizeof(u64), need, &g_md_wcap) as *u64
+}
+
+// Register-allocator view of the type a definition gives its vreg (mirrors the note_vreg_def caller in ra/allocator.fsc).
+@inline(always)
+fn md_def_dt(inst: *IRInst) -> i64 {
+    let op = inst.op
+    if op == IROp.FEq || op == IROp.FNe || op == IROp.FLt ||
+       op == IROp.FLe || op == IROp.FGt || op == IROp.FGe {
+        return TID_BOOL
+    }
+    if op == IROp.VExtract || op == IROp.VHAdd {
+        let t = inst.tid
+        if t == TID_F64X2 { return TID_F64 }
+        if t == TID_I64X2 { return TID_I64 }
+        if t == TID_I32X4 || t == TID_I32X8 { return TID_I32 }
+        if t == TID_U32X4 { return TID_U32 }
+        if t == TID_U8X16 { return TID_U8 }
+        return TID_F32
+    }
+    return inst.tid
+}
+
+// Pure instructions that expand to several machine instructions (or have a long latency) at baseline,
+// so recomputing them every loop iteration is worth avoiding.
+@inline(always)
+fn md_hoist_worth(op: i64) -> bool {
+    return op == IROp.VInsert || op == IROp.VSplat || op == IROp.VMul || op == IROp.VDiv ||
+           op == IROp.VSqrt || op == IROp.FDiv || op == IROp.FSqrt
+}
+
+@inline(always)
+fn md_bit_test(p: *u64, base: i64, c: i64) -> bool {
+    return ((p[base + (c >> 6)] >> ((c & 63) as u64)) & 1u64) != 0u64
+}
+
+@inline(always)
+fn md_bit_set(p: *u64, base: i64, c: i64) {
+    let w = base + (c >> 6)
+    p[w] = p[w] | (1u64 << ((c & 63) as u64))
+}
+
+@inline(always)
+fn md_bit_clr(p: *u64, base: i64, c: i64) {
+    let w = base + (c >> 6)
+    p[w] = p[w] & ~(1u64 << ((c & 63) as u64))
+}
+
+// Basic blocks, successors and span-based loop depth. Returns the block count, or 0 when the function has no
+// backward edge (nothing to do), contains a Switch, or has too many blocks.
+@inline(never)
+fn md_build_cfg(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let lc    = g_funcs[fi].label_count
+    md_ensure_l(lc + 4)
+    var l0: i64 = 0
+    while l0 < lc { g_md_lbb[l0] = -1; l0 += 1 }
+    var nb: i64 = 0
+    var in_bb: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let op = g_ir[start + i].op
+        if op == IROp.Nop { i += 1; continue }
+        if op == IROp.Switch { return 0 }
+        if op == IROp.Label {
+            if in_bb {
+                g_md_be[nb] = i
+                nb += 1
+                in_bb = false
+            }
+            if nb >= 8192 { return 0 }
+            md_ensure_b(nb + 2)
+            g_md_bs[nb] = i
+            in_bb = true
+            let lid = g_ir[start + i].dst
+            if lid >= 0 && lid < lc { g_md_lbb[lid] = nb }
+            i += 1
+            continue
+        }
+        if !in_bb {
+            if nb >= 8192 { return 0 }
+            md_ensure_b(nb + 2)
+            g_md_bs[nb] = i
+            in_bb = true
+        }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret {
+            g_md_be[nb] = i + 1
+            nb += 1
+            in_bb = false
+        }
+        i += 1
+    }
+    if in_bb {
+        g_md_be[nb] = cnt
+        nb += 1
+    }
+    if nb <= 0 { return 0 }
+    md_ensure_b(nb + 2)
+    var has_back: bool = false
+    var b: i64 = 0
+    while b < nb {
+        g_md_ld[b] = 0
+        var last_k = g_md_be[b] - 1
+        while last_k >= g_md_bs[b] && g_ir[start + last_k].op == IROp.Nop { last_k -= 1 }
+        var lop: i64 = IROp.Nop
+        var limm: i64 = -1
+        if last_k >= g_md_bs[b] {
+            lop = g_ir[start + last_k].op
+            limm = g_ir[start + last_k].imm
+        }
+        var s0: i64 = -1
+        var s1: i64 = -1
+        if lop == IROp.Ret {
+            // no successors
+        } else if lop == IROp.Jmp {
+            if limm >= 0 && limm < lc { s0 = g_md_lbb[limm] }
+        } else if lop == IROp.BrZ || lop == IROp.BrNZ {
+            var ft: i64 = -1
+            if b + 1 < nb { ft = b + 1 }
+            var tgt: i64 = -1
+            if limm >= 0 && limm < lc { tgt = g_md_lbb[limm] }
+            s0 = ft
+            if tgt >= 0 && tgt != ft { s1 = tgt }
+        } else if b + 1 < nb {
+            s0 = b + 1
+        }
+        g_md_s0[b] = s0
+        g_md_s1[b] = s1
+        if s0 >= 0 && s0 <= b { has_back = true }
+        if s1 >= 0 && s1 <= b { has_back = true }
+        b += 1
+    }
+    if !has_back { return 0 }
+    g_md_ld[nb] = 0
+    b = 0
+    while b < nb {
+        let s0 = g_md_s0[b]
+        let s1 = g_md_s1[b]
+        if s0 >= 0 && s0 <= b { g_md_ld[s0] += 1; g_md_ld[b + 1] -= 1 }
+        if s1 >= 0 && s1 <= b { g_md_ld[s1] += 1; g_md_ld[b + 1] -= 1 }
+        b += 1
+    }
+    var run: i64 = 0
+    b = 0
+    while b < nb {
+        run += g_md_ld[b]
+        g_md_ld[b] = run
+        b += 1
+    }
+    g_md_nb = nb
+    return nb
+}
+
+// Count definitions, find the back-edge copy pairs and pick the vregs whose liveness is tracked: every
+// multi-assigned vreg plus both ends of each pair. Returns the candidate count (0: nothing to do).
+@inline(never)
+fn md_collect(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    g_md_np = 0
+    g_md_hoist_any = false
+    if cnt < 8 || vc <= 0 { return 0 }
+    md_ensure_v(vc + 16)
+    let nb = md_build_cfg(fi)
+    if nb <= 0 { return 0 }
+
+    var v: i64 = 0
+    while v < vc {
+        g_md_cid[v] = -1
+        g_md_dtk[v] = 0
+        g_md_ren[v] = -1
+        g_md_dcnt[v] = 0
+        v += 1
+    }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param != 0 && sl.home_vreg >= 0 && sl.home_vreg < vc {
+            g_md_dtk[sl.home_vreg] = -2
+            g_md_dcnt[sl.home_vreg] = 1
+            g_md_didx[sl.home_vreg] = -1
+        }
+        si += 1
+    }
+    var nmv: i64 = 0
+    var b: i64 = 0
+    while b < nb {
+        let bend = g_md_be[b]
+        let in_loop = g_md_ld[b] > 0
+        var k = g_md_bs[b]
+        while k < bend {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop {
+                if md_hoist_worth(op) { g_md_hoist_any = true }
+                if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                    let d = inst.dst
+                    g_md_dcnt[d] += 1
+                    g_md_didx[d] = k
+                    let key = md_def_dt(inst) + 1
+                    let cur = g_md_dtk[d]
+                    if cur == 0 { g_md_dtk[d] = key }
+                    else if cur != key && cur != -2 { g_md_dtk[d] = -1 }
+                    if op == IROp.Mov && in_loop && nmv < 1024 {
+                        g_md_mv[nmv] = k
+                        nmv += 1
+                    }
+                }
+            }
+            k += 1
+        }
+        b += 1
+    }
+    var mi: i64 = 0
+    while mi < nmv && g_md_np < 512 {
+        let inst = &g_ir[start + g_md_mv[mi]]
+        let x = inst.dst
+        let y = inst.a
+        if y >= 0 && y < vc && x != y && g_md_dcnt[x] >= 2 && g_md_dtk[x] > 0 && g_md_dtk[x] == g_md_dtk[y] {
+            var ok: bool = true
+            if g_md_dcnt[y] == 1 && g_md_didx[y] >= 0 {
+                let yd = g_ir[start + g_md_didx[y]].op
+                if yd == IROp.ConstI || yd == IROp.ConstF || yd == IROp.LeaLocal ||
+                   yd == IROp.LeaGlobal || yd == IROp.LeaRodata || yd == IROp.LeaFn {
+                    ok = false
+                }
+            }
+            if ok {
+                g_md_px[g_md_np] = x
+                g_md_py[g_md_np] = y
+                g_md_pbad[g_md_np] = 0
+                g_md_np += 1
+                g_md_cid[y] = -2
+            }
+        }
+        mi += 1
+    }
+
+    var nc: i64 = 0
+    v = 0
+    while v < vc {
+        if g_md_dcnt[v] >= 2 || g_md_cid[v] == -2 {
+            g_md_cid[v] = nc
+            nc += 1
+        }
+        v += 1
+    }
+    if nc <= 0 { return 0 }
+    // Bound the bit-set footprint (blocks x words per set)
+    let w = (nc + 63) >> 6
+    if nb * w > 400000 { return 0 }
+    md_ensure_c(nc + 8)
+    md_ensure_w(nb * w + w + 8)
+    v = 0
+    while v < vc {
+        let c = g_md_cid[v]
+        if c >= 0 { g_md_cv[c] = v }
+        v += 1
+    }
+    if g_md_np > 0 {
+        var c0: i64 = 0
+        while c0 < nc { g_md_hx[c0] = -1; g_md_hy[c0] = -1; c0 += 1 }
+        var p: i64 = 0
+        while p < g_md_np {
+            let cx = g_md_cid[g_md_px[p]]
+            let cy = g_md_cid[g_md_py[p]]
+            g_md_pnx[p] = g_md_hx[cx]
+            g_md_hx[cx] = p
+            g_md_pny[p] = g_md_hy[cy]
+            g_md_hy[cy] = p
+            p += 1
+        }
+    }
+    return nc
+}
+
+// Block-level liveness over the candidate vregs. Returns false if the fixpoint was not reached.
+@inline(never)
+fn md_liveness(fi: i64, w: i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let vc    = g_funcs[fi].vreg_count
+    let nb    = g_md_nb
+    let cid   = g_md_cid
+    let use_s = g_md_use
+    let def_s = g_md_def
+    let in_s  = g_md_in
+    let out_s = g_md_out
+    var b: i64 = 0
+    while b < nb {
+        let base = b * w
+        var z: i64 = 0
+        while z < w {
+            use_s[base + z] = 0u64
+            def_s[base + z] = 0u64
+            in_s[base + z] = 0u64
+            out_s[base + z] = 0u64
+            z += 1
+        }
+        let bs = g_md_bs[b]
+        var k = g_md_be[b] - 1
+        while k >= bs {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop && op != IROp.Label {
+                if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                    let c = cid[inst.dst]
+                    if c >= 0 {
+                        md_bit_set(def_s, base, c)
+                        md_bit_clr(use_s, base, c)
+                        // Asm may read its destination: keep it live-in
+                        if op == IROp.Asm { md_bit_set(use_s, base, c) }
+                    }
+                }
+                if inst.a >= 0 && inst.a < vc {
+                    let c = cid[inst.a]
+                    if c >= 0 { md_bit_set(use_s, base, c) }
+                }
+                if inst.b >= 0 && inst.b < vc {
+                    let c = cid[inst.b]
+                    if c >= 0 { md_bit_set(use_s, base, c) }
+                }
+                if inst.sret >= 0 && inst.sret < vc {
+                    let c = cid[inst.sret]
+                    if c >= 0 { md_bit_set(use_s, base, c) }
+                }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                    let c = cid[inst.aux]
+                    if c >= 0 { md_bit_set(use_s, base, c) }
+                }
+            }
+            k -= 1
+        }
+        b += 1
+    }
+    var changed: bool = true
+    var sweeps: i64 = 0
+    while changed && sweeps < 24 {
+        changed = false
+        b = nb - 1
+        while b >= 0 {
+            let base = b * w
+            let s0 = g_md_s0[b]
+            let s1 = g_md_s1[b]
+            var z: i64 = 0
+            while z < w {
+                var o: u64 = 0u64
+                if s0 >= 0 { o = o | in_s[s0 * w + z] }
+                if s1 >= 0 { o = o | in_s[s1 * w + z] }
+                let ni = use_s[base + z] | (o & ~def_s[base + z])
+                if o != out_s[base + z] || ni != in_s[base + z] {
+                    out_s[base + z] = o
+                    in_s[base + z] = ni
+                    changed = true
+                }
+                z += 1
+            }
+            b -= 1
+        }
+        sweeps += 1
+    }
+    return !changed
+}
+
+// One backward walk over every block with the exact live-out sets: remove pure definitions of tracked vregs
+// that are not live after the instruction, and rule out back-edge copy pairs whose two vregs interfere.
+// Returns the number of removed definitions; bit 62 of the result is set when a removal may expose more dead
+// definitions of tracked vregs in another block.
+@inline(never)
+fn md_walk(fi: i64, w: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let vc    = g_funcs[fi].vreg_count
+    let nb    = g_md_nb
+    let cid   = g_md_cid
+    let live  = g_md_live
+    let have_pairs = g_md_np > 0
+    var removed: i64 = 0
+    var cascade: bool = false
+    var b: i64 = 0
+    while b < nb {
+        let base = b * w
+        var z: i64 = 0
+        while z < w { live[z] = g_md_out[base + z]; z += 1 }
+        let bs = g_md_bs[b]
+        var k = g_md_be[b] - 1
+        while k >= bs {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop && op != IROp.Label {
+                if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                    let c = cid[inst.dst]
+                    if c >= 0 {
+                        if inst_is_pure(op) && !md_bit_test(live, 0, c) {
+                            if (inst.a >= 0 && inst.a < vc && cid[inst.a] >= 0) ||
+                               (inst.b >= 0 && inst.b < vc && cid[inst.b] >= 0) ||
+                               (inst.sret >= 0 && inst.sret < vc && cid[inst.sret] >= 0) ||
+                               (inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc && cid[inst.aux] >= 0) {
+                                cascade = true
+                            }
+                            inst.op = IROp.Nop
+                            inst.dst = -1
+                            inst.a = -1
+                            inst.b = -1
+                            inst.sret = -1
+                            removed += 1
+                            k -= 1
+                            continue
+                        }
+                        if have_pairs {
+                            // Copy destination: the source must not be live across this definition
+                            var p = g_md_hx[c]
+                            while p >= 0 {
+                                if g_md_pbad[p] == 0 {
+                                    let y = g_md_py[p]
+                                    if md_bit_test(live, 0, cid[y]) && !(op == IROp.Mov && inst.a == y) { g_md_pbad[p] = 1 }
+                                }
+                                p = g_md_pnx[p]
+                            }
+                            // Copy source: the destination must not be live across this definition
+                            p = g_md_hy[c]
+                            while p >= 0 {
+                                if g_md_pbad[p] == 0 {
+                                    let x = g_md_px[p]
+                                    if md_bit_test(live, 0, cid[x]) && !(op == IROp.Mov && inst.a == x) { g_md_pbad[p] = 1 }
+                                }
+                                p = g_md_pny[p]
+                            }
+                        }
+                        md_bit_clr(live, 0, c)
+                        if op == IROp.Asm { md_bit_set(live, 0, c) }
+                    }
+                }
+                if inst.a >= 0 && inst.a < vc {
+                    let c = cid[inst.a]
+                    if c >= 0 { md_bit_set(live, 0, c) }
+                }
+                if inst.b >= 0 && inst.b < vc {
+                    let c = cid[inst.b]
+                    if c >= 0 { md_bit_set(live, 0, c) }
+                }
+                if inst.sret >= 0 && inst.sret < vc {
+                    let c = cid[inst.sret]
+                    if c >= 0 { md_bit_set(live, 0, c) }
+                }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                    let c = cid[inst.aux]
+                    if c >= 0 { md_bit_set(live, 0, c) }
+                }
+            }
+            k -= 1
+        }
+        b += 1
+    }
+    if cascade { removed = removed | (1 << 62) }
+    return removed
+}
+
+// Merge `y` into `x` for each safe back-edge copy `x = Mov y` (a matching: each vreg takes part in at most one
+// merge per round). Returns the number of merged pairs.
+@inline(never)
+fn md_merge(fi: i64, w: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let cid   = g_md_cid
+    if g_md_np <= 0 { return 0 }
+    // Both ends live at function entry would be distinct incoming values
+    var p: i64 = 0
+    while p < g_md_np {
+        if g_md_pbad[p] == 0 &&
+           md_bit_test(g_md_in, 0, cid[g_md_px[p]]) && md_bit_test(g_md_in, 0, cid[g_md_py[p]]) {
+            g_md_pbad[p] = 1
+        }
+        p += 1
+    }
+    g_md_stamp += 1
+    let stamp = g_md_stamp
+    var merged: i64 = 0
+    p = 0
+    while p < g_md_np {
+        if g_md_pbad[p] == 0 {
+            let x = g_md_px[p]
+            let y = g_md_py[p]
+            if g_md_mark[x] != stamp && g_md_mark[y] != stamp {
+                g_md_mark[x] = stamp
+                g_md_mark[y] = stamp
+                g_md_ren[y] = x
+                merged += 1
+            }
+        }
+        p += 1
+    }
+    if merged == 0 { return 0 }
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op != IROp.Nop {
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                let r = g_md_ren[inst.dst]
+                if r >= 0 { inst.dst = r }
+            }
+            if inst.a >= 0 && inst.a < vc {
+                let r = g_md_ren[inst.a]
+                if r >= 0 { inst.a = r }
+            }
+            if inst.b >= 0 && inst.b < vc {
+                let r = g_md_ren[inst.b]
+                if r >= 0 { inst.b = r }
+            }
+            if inst.sret >= 0 && inst.sret < vc {
+                let r = g_md_ren[inst.sret]
+                if r >= 0 { inst.sret = r }
+            }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                let r = g_md_ren[inst.aux]
+                if r >= 0 { inst.aux = r }
+            }
+            if op == IROp.Mov && inst.dst == inst.a {
+                inst.op = IROp.Nop
+                inst.dst = -1
+                inst.a = -1
+            }
+        }
+        i += 1
+    }
+    return merged
+}
+
+// Hoist the right-hand side of expensive pure definitions of multi-assigned vregs whose operands are loop-invariant
+// into the loop preheader (right before the header label), leaving `v = Mov temp` in the loop.
+// Loops are the single-entry bottom-tested loops the LICM pass uses; the outermost invariant loop wins.
+@inline(never)
+fn md_hoist_fn(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
+    if cnt < 16 { return 0 }
+    if opt_build_lbl_info(fi) == 0 { return 0 }
+    opt_ensure_vreg_cap(vc + 16)
+    opt_ensure_hoist_cap(cnt + 8)
+    md_ensure_v(vc + 16)
+    count_defs_and_uses(fi)
+    var k0: i64 = 0
+    while k0 < cnt { g_lp_hoist[k0] = 0; k0 += 1 }
+    var nh: i64 = 0
+    var h: i64 = 0
+    while h < cnt && nh < 256 {
+        if g_ir[start + h].op != IROp.Label { h += 1; continue }
+        let l_body = g_ir[start + h].dst
+        if l_body < 0 || l_body >= lc || g_lp_refs[l_body] != 1 { h += 1; continue }
+        let be = g_lp_maxj[l_body]
+        if be <= h + 1 { h += 1; continue }
+        var prev_i = h - 1
+        while prev_i >= 0 && g_ir[start + prev_i].op == IROp.Nop { prev_i -= 1 }
+        if prev_i < 0 { h += 1; continue }
+        let pop = g_ir[start + prev_i].op
+        if pop == IROp.Jmp || pop == IROp.Ret { h += 1; continue }
+        // Single entry: no jump from outside targets a label inside (h..be]
+        var clean: bool = true
+        var m = h + 1
+        while m <= be {
+            if g_ir[start + m].op == IROp.Label {
+                let lid = g_ir[start + m].dst
+                if lid >= 0 && lid < lc && g_lp_refs[lid] > 0 {
+                    if g_lp_minj[lid] < h || g_lp_maxj[lid] > be { clean = false; break }
+                }
+            }
+            m += 1
+        }
+        if !clean { h += 1; continue }
+        // Mark every vreg defined inside the loop
+        g_md_stamp += 1
+        let stamp = g_md_stamp
+        m = h
+        while m <= be {
+            let mi = &g_ir[start + m]
+            if mi.op != IROp.Nop && inst_has_vreg_dst(mi.op) && mi.dst >= 0 && mi.dst < vc {
+                g_md_mark[mi.dst] = stamp
+            }
+            m += 1
+        }
+        m = h + 1
+        while m < be {
+            let mi = &g_ir[start + m]
+            let mop = mi.op
+            if md_hoist_worth(mop) && g_lp_hoist[m] == 0 && nh < 256 && mi.dst >= 0 && mi.dst < vc &&
+               g_opt_def_cnt[mi.dst] >= 2 {
+                var inv: bool = true
+                if mi.a >= 0 && (mi.a >= vc || g_md_mark[mi.a] == stamp) { inv = false }
+                if mi.b >= 0 && (mi.b >= vc || g_md_mark[mi.b] == stamp) { inv = false }
+                if mi.sret >= 0 { inv = false }
+                if inst_uses_aux_vreg(mi) && mi.aux >= 0 { inv = false }
+                if inv {
+                    g_lp_hoist[m] = 1
+                    g_md_hk[nh] = m
+                    g_md_hh[nh] = h
+                    g_md_ht[nh] = vc + nh
+                    nh += 1
+                }
+            }
+            m += 1
+        }
+        h += 1
+    }
+    if nh == 0 { return 0 }
+
+    // Rebuild the function IR with the temps placed right before their loop header labels
+    let new_start = g_ir_cnt
+    var hp: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        while hp < nh && g_md_hh[hp] == k {
+            let sk = g_md_hk[hp]
+            let ni = ir_emit(g_ir[start + sk].op, g_md_ht[hp], g_ir[start + sk].a, g_ir[start + sk].b,
+                             g_ir[start + sk].imm, g_ir[start + sk].tid)
+            g_ir[ni].aux = g_ir[start + sk].aux
+            g_ir[ni].sret = g_ir[start + sk].sret
+            g_ir[ni].line = g_ir[start + sk].line
+            g_ir[ni].proof = g_ir[start + sk].proof
+            hp += 1
+        }
+        let sop = g_ir[start + k].op
+        if sop != IROp.Nop {
+            if g_lp_hoist[k] == 1 {
+                var tv: i64 = -1
+                var hj: i64 = 0
+                while hj < nh {
+                    if g_md_hk[hj] == k { tv = g_md_ht[hj]; break }
+                    hj += 1
+                }
+                let dt = md_def_dt(&g_ir[start + k])
+                let ni = ir_emit(IROp.Mov, g_ir[start + k].dst, tv, -1, 0, dt)
+                g_ir[ni].aux = 0
+                g_ir[ni].sret = -1
+                g_ir[ni].line = g_ir[start + k].line
+                g_ir[ni].proof = 0
+            } else {
+                let ni = ir_emit(sop, g_ir[start + k].dst, g_ir[start + k].a, g_ir[start + k].b,
+                                 g_ir[start + k].imm, g_ir[start + k].tid)
+                g_ir[ni].aux = g_ir[start + k].aux
+                g_ir[ni].sret = g_ir[start + k].sret
+                g_ir[ni].line = g_ir[start + k].line
+                g_ir[ni].proof = g_ir[start + k].proof
+            }
+        }
+        k += 1
+    }
+    g_funcs[fi].ir_start = new_start
+    g_funcs[fi].ir_count = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc + nh
+    ir_reclaim_old()
+    g_du_valid_fi = -1
+    return nh
+}
+
+// Entry point: returns the number of definitions removed + values hoisted + copies coalesced.
+// The caller passes `has_loop` = false when the function is known to have no backward branch.
+fn opt_multidef_cleanup_fn(fi: i64, has_loop: bool) -> i64 {
+    if !has_loop { return 0 }
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    if g_funcs[fi].ir_count < 8 { return 0 }
+    var total: i64 = 0
+    var removed_any: bool = false
+    var want_hoist: bool = false
+    var round: i64 = 0
+    while round < 3 {
+        let nc = md_collect(fi)
+        if round == 0 { want_hoist = g_md_hoist_any }
+        if nc <= 0 { break }
+        let w = (nc + 63) >> 6
+        if !md_liveness(fi, w) { break }
+        let wr = md_walk(fi, w)
+        let rem = wr & ((1 << 62) - 1)
+        let cascade = (wr >> 62) != 0
+        let co = md_merge(fi, w)
+        total += rem + co
+        if rem > 0 { removed_any = true }
+        g_stat_md_dead += rem
+        g_stat_md_coal += co
+        if !cascade { break }
+        round += 1
+    }
+    if removed_any {
+        opt_copy_dce_fn(fi)
+        g_du_valid_fi = -1
+    }
+    if want_hoist && g_opt_size == 0 {
+        let hz = md_hoist_fn(fi)
+        if hz > 0 { total += hz; g_stat_md_hoist += hz }
+    }
+    return total
+}
