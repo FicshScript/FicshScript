@@ -419,6 +419,74 @@ fn ma_thread_failed_range(start: i64, cnt: i64, k: i64, out_from: *i64, out_to: 
     }
 }
 
+// Flow-insensitive function values of fi, for resolving a spawn's entry function. A linear scan that keeps only
+// the last store to a slot resolves `var w = a; if c { w = b }; thread_spawn(w, ..)` to b and misses a.
+// After the call, g_ma_vreg_fn[v] is the one function vreg v may hold (>= 0), or -1 (not a known function
+// value) / -2 (several). g_ma_cur_sfn[sl] is -1 (nothing stored), the one function stored, or -2 (several or
+// unknown values; always so for a parameter slot or a slot whose address is taken).
+@inline(never)
+fn ma_conc_fn_values(fi: i64) {
+    let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
+    let vc = g_funcs[fi].vreg_count; let scnt = g_funcs[fi].slot_count; let sstart = g_funcs[fi].slot_start
+    var v: i64 = 0
+    while v < vc { g_ma_vreg_fn[v] = -1; v += 1 }
+    var sl: i64 = 0
+    while sl < scnt {
+        if g_all_slots[sstart + sl].is_param != 0 { g_ma_cur_sfn[sl] = -2 } else { g_ma_cur_sfn[sl] = -1 }
+        sl += 1
+    }
+    var k: i64 = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        if inst.op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < scnt { g_ma_cur_sfn[inst.imm] = -2 }
+        k += 1
+    }
+    var pass: i64 = 0
+    var converged: bool = false
+    while pass < 8 {
+        var chg: i64 = 0
+        k = 0
+        while k < c {
+            let inst = &g_ir[s + k]
+            let op = inst.op
+            if op == IROp.LeaFn && inst.dst >= 0 && inst.dst < vc {
+                chg += ma_fnv_merge(g_ma_vreg_fn, inst.dst, inst.imm)
+            } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc {
+                if g_ma_vreg_fn[inst.a] != -1 { chg += ma_fnv_merge(g_ma_vreg_fn, inst.dst, g_ma_vreg_fn[inst.a]) }
+            } else if op == IROp.Select && inst.dst >= 0 && inst.dst < vc && inst.b >= 0 && inst.b < vc && inst.aux >= 0 && inst.aux < vc {
+                if g_ma_vreg_fn[inst.b] != -1 || g_ma_vreg_fn[inst.aux] != -1 {
+                    chg += ma_fnv_merge(g_ma_vreg_fn, inst.dst, g_ma_vreg_fn[inst.b])
+                    chg += ma_fnv_merge(g_ma_vreg_fn, inst.dst, g_ma_vreg_fn[inst.aux])
+                }
+            } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 && inst.a < vc {
+                var nv = g_ma_vreg_fn[inst.a]
+                if nv < 0 { nv = -2 }
+                chg += ma_fnv_merge(g_ma_cur_sfn, inst.imm, nv)
+            } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.dst < vc && inst.imm >= 0 && inst.imm < scnt {
+                if g_ma_cur_sfn[inst.imm] != -1 { chg += ma_fnv_merge(g_ma_vreg_fn, inst.dst, g_ma_cur_sfn[inst.imm]) }
+            }
+            k += 1
+        }
+        if chg == 0 { converged = true; break }
+        pass += 1
+    }
+    if !converged {
+        v = 0
+        while v < vc { g_ma_vreg_fn[v] = -1; v += 1 }
+        sl = 0
+        while sl < scnt { g_ma_cur_sfn[sl] = -2; sl += 1 }
+    }
+}
+
+// Lattice join of function values: -1 none, >= 0 one function, -2 several or unknown. Returns 1 on change.
+fn ma_fnv_merge(tbl: *i64, idx: i64, nv: i64) -> i64 {
+    let cur = tbl[idx]
+    if cur == nv || cur == -2 { return 0 }
+    if cur == -1 { tbl[idx] = nv; return 1 }
+    tbl[idx] = -2
+    return 1
+}
+
 // W3.2 Phase A Concurrency Pre-Pass: runs BEFORE audit_fn() so MT non-shared programs
 // know per-function worker reachability & spawn/channel effects without global kill-switches.
 // Zero cost (0.0 ms) on single-threaded programs.
@@ -448,24 +516,13 @@ fn audit_concurrency_phase_a() {
             let vc = g_funcs[fi].vreg_count; let scnt = g_funcs[fi].slot_count
             ma_ensure_vreg_cap(vc + 1)
             ma_ensure_slot_cap(scnt + 1)
-            var v: i64 = 0
-            while v < vc { g_ma_vreg_fn[v] = -1; v += 1 }
-            var sl: i64 = 0
-            while sl < scnt { g_ma_cur_sfn[sl] = -1; sl += 1 }
+            ma_conc_fn_values(fi)
             var acnt: i64 = 0
             var k: i64 = 0
             while k < c {
                 let inst = &g_ir[s + k]
                 let op = inst.op
-                if op == IROp.LeaFn && inst.dst >= 0 {
-                    g_ma_vreg_fn[inst.dst] = inst.imm
-                } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
-                    g_ma_vreg_fn[inst.dst] = g_ma_vreg_fn[inst.a]
-                } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
-                    g_ma_cur_sfn[inst.imm] = g_ma_vreg_fn[inst.a]
-                } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
-                    g_ma_vreg_fn[inst.dst] = g_ma_cur_sfn[inst.imm]
-                } else if op == IROp.Arg {
+                if op == IROp.Arg {
                     pass_arg_reserve(acnt + 1)
                     g_pass_arg_a[acnt] = inst.a
                     acnt += 1
@@ -922,7 +979,8 @@ fn audit_concurrency() {
                 v += 1
             }
             var sl: i64 = 0
-            while sl < scnt { g_ma_cur_sfn[sl] = -1; g_ma_cur_said[sl] = -1; sl += 1 }
+            while sl < scnt { g_ma_cur_said[sl] = -1; sl += 1 }
+            ma_conc_fn_values(fi)
             // Compute exact backward-edge loop spans [loop_lo, loop_hi] so non-loop spawns inside `if` are not marked multi!
             var lbl_id: [128]i64; var lbl_pos: [128]i64; var lbl_cnt: i64 = 0
             var loop_lo: [32]i64; var loop_hi: [32]i64; var loop_cnt: i64 = 0
@@ -952,15 +1010,12 @@ fn audit_concurrency() {
             while k < c {
                 let inst = &g_ir[s + k]
                 let op = inst.op
-                if op == IROp.LeaFn && inst.dst >= 0 {
-                    g_ma_vreg_fn[inst.dst] = inst.imm
-                } else if op == IROp.LeaLocal && inst.dst >= 0 {
+                if op == IROp.LeaLocal && inst.dst >= 0 {
                     g_ma_vreg_sslot[inst.dst] = inst.imm; g_ma_vreg_is_lea[inst.dst] = 1
                     g_ma_vreg_off_st[inst.dst] = MA_OFF_ZERO
                 } else if op == IROp.ConstI && inst.dst >= 0 {
                     g_ma_vreg_ckn[inst.dst] = 1; g_ma_vreg_cval[inst.dst] = inst.imm
                 } else if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 {
-                    g_ma_vreg_fn[inst.dst] = g_ma_vreg_fn[inst.a]
                     g_ma_vreg_sslot[inst.dst] = g_ma_vreg_sslot[inst.a]
                     g_ma_vreg_is_lea[inst.dst] = g_ma_vreg_is_lea[inst.a]
                     g_ma_vreg_off_st[inst.dst] = g_ma_vreg_off_st[inst.a]
@@ -973,10 +1028,8 @@ fn audit_concurrency() {
                         g_ma_vreg_off_st[inst.dst] = g_ma_vreg_off_st[inst.a]
                     }
                 } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
-                    g_ma_cur_sfn[inst.imm] = g_ma_vreg_fn[inst.a]
                     if g_ma_vreg_is_lea[inst.a] != 0 { g_ma_cur_said[inst.imm] = g_ma_vreg_sslot[inst.a] }
                 } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
-                    g_ma_vreg_fn[inst.dst] = g_ma_cur_sfn[inst.imm]
                     if g_ma_cur_said[inst.imm] >= 0 {
                         g_ma_vreg_sslot[inst.dst] = g_ma_cur_said[inst.imm]
                         g_ma_vreg_is_lea[inst.dst] = 1
