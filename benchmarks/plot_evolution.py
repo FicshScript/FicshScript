@@ -56,13 +56,14 @@ VERSION_SUBTITLES = {
     "26.2.0.0": "New Syntax",
     "26.2.1.0": "Opt & Runtime",
     "26.2.1.3": "Perf & Sync",
+    "26.3.0.0": "Codegen & ABI",
 }
 
 
 def main():
     ap = argparse.ArgumentParser(description="Plot FicshScript cross-version evolution & 6-language infographic")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_evolution.json"))
-    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_2_1_3_evolution.png"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.3.0.0_ryzen7700x_evolution.json"))
+    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_3_0_0_evolution.png"))
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text())
@@ -101,13 +102,14 @@ def main():
     FG = "#0f172a"
     MUTED = "#475569"
 
-    # Progression palette (slate -> light sky -> sky -> blue -> royal blue -> vivid teal for latest)
+    # Progression palette (slate -> light sky -> sky -> blue -> royal blue -> indigo -> vivid teal for latest)
     C_V0 = "#94a3b8"     # 26.1.0.1
     C_V1 = "#7dd3fc"     # 26.1.2.2
     C_V2 = "#38bdf8"     # 26.1.3.2
     C_V3 = "#60a5fa"     # 26.2.0.0
     C_V4 = "#2563eb"     # 26.2.1.0
-    C_VL = "#0d9488"     # 26.2.1.3 (vivid emerald-teal primary)
+    C_V5 = "#4f46e5"     # 26.2.1.3
+    C_VL = "#0d9488"     # 26.3.0.0 (vivid emerald-teal primary)
 
     C_MODE_OFF = "#0ea5e9"
     C_MODE_FAST = "#0d9488"
@@ -186,12 +188,12 @@ def main():
         ax1.text(ref_x, rv * rmult, rlbl, color=rcol, fontsize=7.9, fontweight="bold",
                  va=rva, ha="left", bbox=dict(facecolor=PANEL_BG, edgecolor="none", pad=0.4, alpha=0.88))
 
-    # Non-overlapping placements: (dx, y_mult, use_arrow) per version index (0..5)
+    # Non-overlapping placements: (dx, y_mult, use_arrow) per version index (0..6)
     label_offsets = {
-        "prov":   [(0.0, 1.25, False), (0.0, 0.72, False), (0.0, 1.27, False), (0.0, 1.27, False), (-0.12, 1.62, True), (-0.12, 1.68, True)],
-        "strict": [(0.0, 0.74, False), (0.0, 1.24, False), (0.24, 0.83, False), (0.18, 0.78, False), (0.18, 1.30, True),  (0.28, 1.28, True)],
-        "fast":   [(0.0, 1.25, False), (0.0, 1.25, False), (-0.02, 1.25, False), (-0.14, 1.22, False), (-0.22, 0.72, True), (-0.18, 0.74, True)],
-        "off":    [(0.0, 0.74, False), (0.0, 0.73, False), (0.0, 0.74, False), (0.0, 0.74, False), (0.22, 0.74, True),  (0.28, 0.75, True)],
+        "prov":   [(0.0, 1.25, False), (0.0, 0.72, False), (0.0, 1.27, False), (0.0, 1.27, False), (-0.20, 1.68, True), (-0.06, 2.00, True), (0.12, 1.92, True)],
+        "strict": [(0.0, 0.74, False), (0.0, 1.24, False), (0.24, 0.83, False), (0.18, 0.78, False), (0.08, 1.34, True),  (0.14, 1.50, True),  (0.16, 1.32, True)],
+        "fast":   [(0.0, 1.25, False), (0.0, 1.25, False), (-0.02, 1.25, False), (-0.14, 1.22, False), (-0.24, 0.70, True), (-0.22, 0.66, True), (-0.12, 0.68, True)],
+        "off":    [(0.0, 0.74, False), (0.0, 0.73, False), (0.0, 0.74, False), (0.0, 0.74, False), (0.22, 0.74, True),  (0.22, 0.78, True),  (0.36, 0.76, True)],
     }
 
     for mid, lbl, col, mk, lw, ls in mode_lines:
@@ -246,7 +248,7 @@ def main():
         "alloc_safety": "Alloc &\nDispatch",
         "mt": "MT, Sync\n& Net I/O",
     }
-    ver_colors = [C_V0, C_V1, C_V2, C_V3, C_V4, C_VL]
+    ver_colors = [C_V0, C_V1, C_V2, C_V3, C_V4, C_V5, C_VL]
     series_b = [(f"{ver_slug(v)}_fast", f"FS v{v} fast", ver_colors[min(i, len(ver_colors) - 1)])
                 for i, v in enumerate(versions)]
     series_b.extend([
@@ -269,7 +271,7 @@ def main():
                          bbox=dict(facecolor=PANEL_BG, edgecolor="none", pad=0.25, alpha=0.85))
 
     ax2.set_yscale("log")
-    ax2.set_ylim(0.50, 16.0)
+    ax2.set_ylim(0.45, 16.0)
     ax2.axhline(1.0, color="#334155", linestyle="--", linewidth=1.1, alpha=0.85, zorder=2)
     ax2.set_xticks(xb)
     ax2.set_xticklabels([cat_short.get(c["id"], c["title"]) for c in cats], color=FG, fontsize=9.1, fontweight="bold")

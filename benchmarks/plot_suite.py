@@ -47,8 +47,8 @@ def fmt_size_kb(kb: float) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="Plot FicshScript comprehensive 6-language benchmark infographic")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.2.1.3_ryzen7700x_full.json"))
-    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_2_1_3_comprehensive.png"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.3.0.0_ryzen7700x_full.json"))
+    ap.add_argument("--output", default=str(ROOT / "assets" / "benchmark_26_3_0_0_comprehensive.png"))
     ap.add_argument("--title-suffix", default="", help="Optional suffix appended to the main chart title")
     args = ap.parse_args()
 
