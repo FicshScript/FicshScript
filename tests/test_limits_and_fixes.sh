@@ -16,6 +16,7 @@
 #   7. Duplicate top-level declarations are rejected per module & namespace (no hang),
 #      and one file reached through two path spellings is loaded once
 #   8. Expected types stop at array-literal / parenthesized postfix bases; a defer replay is a fresh statement
+#   9. Generic-instance cache (hashed, rehash-stress) and cached parameter patterns of inferred generic calls
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -609,7 +610,7 @@ fi
 # Expected types and postfix bases: an annotation's type belongs to the whole expression, so it must not reach an
 # array literal (or parenthesized group) that is only the base of a postfix: `let c: [2]i64 = [[1, 2], [3, 4]][1]`
 # ---------------------------------------------------------------------------
-for t in test_expect_postfix test_defer_replay_expect; do
+for t in test_expect_postfix test_defer_replay_expect test_inferred_call_patterns; do
     for mode in fast strict off; do
         $TIMEOUT "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors "tests/lang/$t.fsc" -o "$TMP/$t.$mode"
         "$TMP/$t.$mode"
@@ -643,6 +644,55 @@ if command -v python3 >/dev/null 2>&1; then
     done
     echo "  ok: expected types stop at postfix bases (readable cases, error checks, generated producers x contexts for i64 and u8)"
 fi
+
+# ---------------------------------------------------------------------------
+# Generic-instance cache: a hashed table, grown past several rehashes (the program below holds 18,000 instances:
+# 9,000 probe + 3,000 probe2 functions and 6,000 generic struct types). Each instance is requested several times from
+# different sites and forms (inferred, explicit, through another instance); each must exist exactly once.
+# ---------------------------------------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP/inst_cache.fsc" << 'PYEOF'
+import sys
+N = 3000
+out = ["struct Box[T] { v: T }", "struct Pair[A, B] { a: A, b: B }",
+       "fn probe[T](p: *T) -> i64 { return sizeof(T) }",
+       "fn probe2[T](p: *T, q: *T) -> i64 { return sizeof(T) }"]
+for j in range(N):
+    out.append("struct S%d { a: i64 }" % j)
+for j in range(N):
+    out += ["fn use_%d() -> i64 {" % j, "    var v: S%d" % j, "    var b: Box[S%d]" % j, "    var q: Pair[S%d, i64]" % j,
+            "    return probe(&v) + probe[S%d](&v) + probe2(&v, &v) + probe(&b) + probe(&q)" % j, "}"]
+out += ["fn main() -> i64 {", "    var t: i64 = 0"] + ["    t += use_%d()" % j for j in range(N)]
+# probe(&v) 8 + probe[S](&v) 8 + probe2 8 + probe(&b) 8 + probe(&q) 16 = 48 per site
+out += ["    if t != %d { return 1 }" % (N * 48), "    return 0", "}"]
+open(sys.argv[1], "w").write("\n".join(out) + "\n")
+PYEOF
+    $TIMEOUT "$FICSHC" -O0 --no-mem-audit --dump-ir=pre "$TMP/inst_cache.fsc" -o "$TMP/inst_cache" 2> "$TMP/inst_cache.ir"
+    "$TMP/inst_cache"
+    np=$(grep -c '^fn probe \[' "$TMP/inst_cache.ir" || true)
+    np2=$(grep -c '^fn probe2 \[' "$TMP/inst_cache.ir" || true)
+    if [ "$np" -ne 9000 ] || [ "$np2" -ne 3000 ]; then
+        echo "FAIL: generic-instance cache created $np probe and $np2 probe2 instances (expected 9000 and 3000)"; exit 1
+    fi
+    echo "  ok: generic-instance cache holds 18,000 instances, each created exactly once (9,000 probe, 3,000 probe2)"
+fi
+
+# ---------------------------------------------------------------------------
+# Inferred generic calls scan a template's signature once and keep the parameter positions; a signature that
+# cannot be scanned is never kept, so every call that reaches it still reports the error
+# ---------------------------------------------------------------------------
+printf '%s\n' 'fn bad[T](a T, b: T) -> T { return a }' 'fn f1() -> i64 { return bad(1, 2) }' \
+    'fn f2() -> i64 { return bad(3, 4) }' 'fn main() -> i64 { return f1() + f2() }' > "$TMP/pp_bad_sig.fsc"
+if "$FICSHC" --check --max-errors=0 "$TMP/pp_bad_sig.fsc" > "$TMP/pp_bad_sig.out" 2>&1; then echo "FAIL: malformed generic signature accepted"; exit 1; fi
+grep -q "expected ':' in generic function signature" "$TMP/pp_bad_sig.out" || { echo "FAIL: wrong diagnostic for malformed generic signature"; cat "$TMP/pp_bad_sig.out"; exit 1; }
+printf '%s\n' 'fn two[T](a: T, b: T) -> T { return a }' 'fn ok1() -> i64 { return two(1, 2) }' \
+    'fn bad1() -> i64 { return two(1) }' 'fn ok2() -> i64 { return two(3, 4) }' 'fn bad2() -> i64 { return two(1, 2, 3) }' \
+    'fn ok3() -> i64 { return two(5, 6) + two(7, 8) }' 'fn main() -> i64 { return ok1() + ok2() + ok3() + bad1() + bad2() }' > "$TMP/pp_argc.fsc"
+if "$FICSHC" --check --max-errors=0 "$TMP/pp_argc.fsc" > "$TMP/pp_argc.out" 2>&1; then echo "FAIL: wrong argument counts accepted"; exit 1; fi
+if [ "$(grep -c 'wrong number of arguments in generic function call' "$TMP/pp_argc.out")" -ne 2 ]; then
+    echo "FAIL: expected exactly two wrong-argument-count errors (one per bad caller, with good calls between them)"; cat "$TMP/pp_argc.out"; exit 1
+fi
+echo "  ok: inferred-call parameter patterns are cached per template; unscannable signatures and bad argument counts still report per call"
 
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
