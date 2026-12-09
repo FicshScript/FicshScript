@@ -9,7 +9,8 @@
 # tests/proof_soundness/run_mutation_smoke.sh - Auditor mutation smoke test for the proof-soundness oracles
 #
 # Measures whether the proof-soundness oracles can see an unsound auditor. Each
-# tests/proof_soundness/mutants/*.patch weakens one PRF_* proof-stamp site in compiler/audit/. For every
+# tests/proof_soundness/mutants/*.patch weakens one PRF_* proof-stamp site (m1-m9) or one integer-interval
+# wraparound rule (m10-m16) in compiler/audit/. For every
 # patch this script:
 #   1. copies compiler/ to a temporary directory and applies the patch there (the tree is never touched),
 #   2. builds the mutant ficshc with $FICSHC (about 1 s),
@@ -25,7 +26,7 @@
 # the current compiler/audit/ source.
 # The real compiler is run first and must report 0 audit-on escapes and a clean golden check.
 #
-# Takes about 1-1.5 minutes (9 mutants), so it is not part of tests/run_all.sh. Run it after auditor changes:
+# Takes about 2-3 minutes (16 mutants), so it is not part of tests/run_all.sh. Run it after auditor changes:
 #   ./tests/proof_soundness/run_mutation_smoke.sh                     # all mutants
 #   ./tests/proof_soundness/run_mutation_smoke.sh m1_heap_inbounds    # mutants whose name contains a string
 
