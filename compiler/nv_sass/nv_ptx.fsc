@@ -1,0 +1,981 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Optional NVIDIA PTX 7.0-8.7 Interoperability Backend
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import ir.ir_symtab
+import gpu_ir.state
+import gpu_ir.cfg
+import nv_sass.nv_targets
+import nv_sass.nv_isel
+import nv_sass.nv_driver
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+var g_nv_ptx_blobs: *NvCodeObjBlob
+var g_nv_ptx_blob_cap: i64 = 0
+var g_nv_ptx_blob_cnt: i64 = 0
+
+var g_nv_ptx_kmetas: *NvKernelMeta
+var g_nv_ptx_kmeta_cap: i64 = 0
+var g_nv_ptx_kmeta_cnt: i64 = 0
+
+fn nv_ptx_blob_push(arch_id: i64, qual: i64, bytes: *u8, byte_len: i64) -> i64 {
+    if g_nv_ptx_blob_cnt >= g_nv_ptx_blob_cap {
+        g_nv_ptx_blobs = mmap_grow_buf(g_nv_ptx_blobs as *u8, g_nv_ptx_blob_cap, sizeof(NvCodeObjBlob), g_nv_ptx_blob_cnt + 1, &g_nv_ptx_blob_cap) as *NvCodeObjBlob
+    }
+    let idx = g_nv_ptx_blob_cnt
+    g_nv_ptx_blob_cnt += 1
+    g_nv_ptx_blobs[idx].arch_id  = arch_id
+    g_nv_ptx_blobs[idx].qual     = qual
+    g_nv_ptx_blobs[idx].bytes    = bytes
+    g_nv_ptx_blobs[idx].byte_len = byte_len
+    return idx
+}
+
+fn nv_ptx_kmeta_push(fn_idx: i64, arch_id: i64, qual: i64, abi: *NvKernelAbi, wg_x: i64, wg_y: i64, wg_z: i64, nptr: *const u8, nlen: i64) {
+    if g_nv_ptx_kmeta_cnt >= g_nv_ptx_kmeta_cap {
+        g_nv_ptx_kmetas = mmap_grow_buf(g_nv_ptx_kmetas as *u8, g_nv_ptx_kmeta_cap, sizeof(NvKernelMeta), g_nv_ptx_kmeta_cnt + 1, &g_nv_ptx_kmeta_cap) as *NvKernelMeta
+    }
+    let idx = g_nv_ptx_kmeta_cnt
+    g_nv_ptx_kmeta_cnt += 1
+    let sym = mmap_alloc_buf(nlen + 1, 1)
+    mem_copy(sym, nptr, nlen)
+    sym[nlen] = 0u8
+    g_nv_ptx_kmetas[idx].fn_idx       = fn_idx
+    g_nv_ptx_kmetas[idx].arch_id      = arch_id
+    g_nv_ptx_kmetas[idx].qual         = qual
+    g_nv_ptx_kmetas[idx].kernarg_size = abi.kernarg_size
+    g_nv_ptx_kmetas[idx].trap_off     = abi.trap_off
+    g_nv_ptx_kmetas[idx].implicit_off = abi.implicit_off
+    g_nv_ptx_kmetas[idx].wg_x         = wg_x
+    g_nv_ptx_kmetas[idx].wg_y         = wg_y
+    g_nv_ptx_kmetas[idx].wg_z         = wg_z
+    g_nv_ptx_kmetas[idx].sym_ptr      = sym
+    g_nv_ptx_kmetas[idx].sym_len      = nlen
+}
+
+struct PtxCtx {
+    b: *Buf,
+    fi: i64,
+    sm: i64,
+    vc: i64,
+    scnt: i64,
+    abi: *NvKernelAbi,
+    vreg_tid: *i64,
+    vreg_is64: *u8,
+    vloc_is_local: *u8,
+    vloc_is_lds: *u8,
+    slot_off: *i64,
+    lds_slot_off: *i64,
+    smem_bytes: i64,
+    local_bytes: i64,
+    has_barrier: bool,
+    has_watchdog: bool,
+    aux_lbl: i64,
+}
+
+fn ptx_s(b: *Buf, s: *const u8) {
+    buf_bytes(b, s, cstr_len(s))
+}
+
+fn ptx_u64(b: *Buf, v: u64) {
+    if v == 0u64 { buf_u8(b, '0' as i64); return }
+    var tmp: [24]u8
+    var x = v; var k: i64 = 0
+    while x > 0u64 {
+        tmp[k] = (('0' as u64) + (x % 10u64)) as u8
+        x = x / 10u64
+        k += 1
+    }
+    var i: i64 = 0
+    while i < k { buf_u8(b, tmp[k - 1 - i] as i64); i += 1 }
+}
+
+fn ptx_i64(b: *Buf, v: i64) {
+    if v < 0 {
+        buf_u8(b, '-' as i64)
+        let u = (0u64 - (v as u64))
+        ptx_u64(b, u)
+        return
+    }
+    ptx_u64(b, v as u64)
+}
+
+fn ptx_is64(ctx: *PtxCtx, vr: i64) -> bool {
+    if vr < 0 || vr >= ctx.vc { return false }
+    return ctx.vreg_is64[vr] != 0u8
+}
+
+fn ptx_r(ctx: *PtxCtx, vr: i64) {
+    if ptx_is64(ctx, vr) { ptx_s(ctx.b, "%rd") } else { ptx_s(ctx.b, "%r") }
+    ptx_i64(ctx.b, vr)
+}
+
+fn ptx_type_str(tid: i64) -> *const u8 {
+    let sz = type_sizeof(tid)
+    let is_f = type_is_float(tid)
+    let is_s = type_is_int(tid) && !type_is_unsigned(tid)
+    if is_f {
+        if sz == 8 { return "f64" }
+        return "f32"
+    }
+    if sz == 1 { if is_s { return "s8" }; return "u8" }
+    if sz == 2 { if is_s { return "s16" }; return "u16" }
+    if sz == 4 { if is_s { return "s32" }; return "u32" }
+    if is_s { return "s64" }
+    return "u64"
+}
+
+fn ptx_reg_type_str(tid: i64) -> *const u8 {
+    let is_f = type_is_float(tid)
+    let is_s = type_is_int(tid) && !type_is_unsigned(tid)
+    let is64 = (type_sizeof(tid) > 4 || type_is_ptr(tid))
+    if is_f { if is64 { return "f64" }; return "f32" }
+    if is_s { if is64 { return "s64" }; return "s32" }
+    if is64 { return "u64" }
+    return "u32"
+}
+
+fn ptx_bit_str(tid: i64) -> *const u8 {
+    let sz = type_sizeof(tid)
+    if sz == 1 { return "u8" }
+    if sz == 2 { return "u16" }
+    if sz == 4 { return "b32" }
+    return "b64"
+}
+
+fn ptx_new_lbl(ctx: *PtxCtx) -> i64 {
+    let l = ctx.aux_lbl
+    ctx.aux_lbl += 1
+    return l
+}
+
+fn ptx_emit_trap_store(ctx: *PtxCtx, code: i64, line: i64) {
+    if ctx.abi.trap_off < 0 { return }
+    let b = ctx.b
+    let l_skip = ptx_new_lbl(ctx)
+    ptx_s(b, "\tld.param.u64 %td0, [__ficsh_trap];\n")
+    ptx_s(b, "\tatom.global.cas.b32 %ts0, [%td0], 0, 1;\n")
+    ptx_s(b, "\tsetp.ne.u32 %tp1, %ts0, 0;\n")
+    ptx_s(b, "\t@%tp1 bra L_AU_")
+    ptx_i64(b, l_skip)
+    ptx_s(b, ";\n\tst.global.u32 [%td0+4], ")
+    ptx_i64(b, code)
+    ptx_s(b, ";\n\tst.global.u32 [%td0+12], ")
+    ptx_i64(b, line)
+    ptx_s(b, ";\nL_AU_")
+    ptx_i64(b, l_skip)
+    ptx_s(b, ":\n\tmembar.sys;\n")
+}
+
+fn ptx_emit_trap_if(ctx: *PtxCtx, pred_name: *const u8, code: i64, line: i64) {
+    let b = ctx.b
+    let l_fail = ptx_new_lbl(ctx)
+    let l_ok   = ptx_new_lbl(ctx)
+    ptx_s(b, "\t@")
+    ptx_s(b, pred_name)
+    ptx_s(b, " bra L_AU_")
+    ptx_i64(b, l_fail)
+    ptx_s(b, ";\n\tbra L_AU_")
+    ptx_i64(b, l_ok)
+    ptx_s(b, ";\nL_AU_")
+    ptx_i64(b, l_fail)
+    ptx_s(b, ":\n")
+    ptx_emit_trap_store(ctx, code, line)
+    if ctx.has_barrier {
+        ptx_s(b, "\tmov.u32 %r_poison, 1;\n")
+        ptx_s(b, "\tbra L_AU_")
+        ptx_i64(b, l_ok)
+        ptx_s(b, ";\n")
+    } else {
+        ptx_s(b, "\texit;\n")
+    }
+    ptx_s(b, "L_AU_")
+    ptx_i64(b, l_ok)
+    ptx_s(b, ":\n")
+}
+
+fn ptx_emit_wid(ctx: *PtxCtx, dst: i64, sub: i64) {
+    let b = ctx.b
+    if sub >= GPU_WID_LOCAL_X && sub <= GPU_WID_LOCAL_Z {
+        let ax = "x\0y\0z"
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %tid."); ptx_s(b, ax + (sub - GPU_WID_LOCAL_X) * 2); ptx_s(b, ";\n")
+    } else if sub >= GPU_WID_WG_X && sub <= GPU_WID_WG_Z {
+        let ax = "x\0y\0z"
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %ctaid."); ptx_s(b, ax + (sub - GPU_WID_WG_X) * 2); ptx_s(b, ";\n")
+    } else if sub >= GPU_WID_WG_SIZE_X && sub <= GPU_WID_WG_SIZE_Z {
+        let ax = "x\0y\0z"
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %ntid."); ptx_s(b, ax + (sub - GPU_WID_WG_SIZE_X) * 2); ptx_s(b, ";\n")
+    } else if sub >= GPU_WID_NUM_WG_X && sub <= GPU_WID_NUM_WG_Z {
+        let ax = "x\0y\0z"
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %nctaid."); ptx_s(b, ax + (sub - GPU_WID_NUM_WG_X) * 2); ptx_s(b, ";\n")
+    } else if sub == GPU_WID_LOCAL_LINEAR {
+        ptx_s(b, "\tmov.u32 %ts0, %tid.x;\n\tmov.u32 %ts1, %tid.y;\n\tmov.u32 %ts2, %ntid.x;\n")
+        ptx_s(b, "\tmad.lo.u32 %ts0, %ts1, %ts2, %ts0;\n\tmov.u32 %ts1, %ntid.y;\n\tmul.lo.u32 %ts2, %ts2, %ts1;\n")
+        ptx_s(b, "\tmov.u32 %ts1, %tid.z;\n\tmad.lo.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %ts1, %ts2, %ts0;\n")
+    } else {
+        let d = sub - GPU_WID_GLOBAL_X
+        let ax = "x\0y\0z"
+        let s = ax + d * 2
+        ptx_s(b, "\tmov.u32 %ts0, %ctaid."); ptx_s(b, s)
+        ptx_s(b, ";\n\tmov.u32 %ts1, %ntid."); ptx_s(b, s)
+        ptx_s(b, ";\n\tmov.u32 %ts2, %tid."); ptx_s(b, s)
+        ptx_s(b, ";\n\tmad.lo.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %ts0, %ts1, %ts2;\n")
+    }
+}
+
+fn ptx_emit_sg_info(ctx: *PtxCtx, dst: i64, sub: i64) {
+    let b = ctx.b
+    if sub == GPU_SG_SIZE {
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", 32;\n")
+    } else if sub == GPU_SG_LANE {
+        ptx_s(b, "\tmov.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %laneid;\n")
+    } else if sub == GPU_SG_ID {
+        ptx_emit_wid(ctx, dst, GPU_WID_LOCAL_LINEAR)
+        ptx_s(b, "\tshr.u32 "); ptx_r(ctx, dst); ptx_s(b, ", "); ptx_r(ctx, dst); ptx_s(b, ", 5;\n")
+    } else {
+        ptx_s(b, "\tmov.u32 %ts0, %ntid.x;\n\tmov.u32 %ts1, %ntid.y;\n\tmul.lo.u32 %ts0, %ts0, %ts1;\n")
+        ptx_s(b, "\tmov.u32 %ts1, %ntid.z;\n\tmad.lo.u32 %ts0, %ts0, %ts1, 31;\n")
+        ptx_s(b, "\tshr.u32 "); ptx_r(ctx, dst); ptx_s(b, ", %ts0, 5;\n")
+    }
+}
+
+fn ptx_emit_sg_ops(ctx: *PtxCtx, inst: *IRInst) -> bool {
+    let op = inst.op
+    let b = ctx.b
+    if op == IROp.GpuSubgroupVote {
+        let sub = inst.imm
+        if sub == GPU_SGV_ELECT {
+            ptx_s(b, "\tmov.u32 %ts0, %lanemask_lt;\n\tvote.sync.ballot.b32 %ts1, 1, 0xffffffff;\n")
+            ptx_s(b, "\tand.b32 %ts0, %ts0, %ts1;\n\tsetp.eq.u32 %tp0, %ts0, 0;\n")
+            ptx_s(b, "\tselp.u32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", 1, 0, %tp0;\n")
+        } else {
+            ptx_s(b, "\tsetp.ne.u32 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 0;\n")
+            if sub == GPU_SGV_BALLOT {
+                ptx_s(b, "\tvote.sync.ballot.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %tp0, 0xffffffff;\n")
+            } else {
+                var vop = "any"; if sub == GPU_SGV_ALL { vop = "all" }
+                ptx_s(b, "\tvote.sync."); ptx_s(b, vop); ptx_s(b, ".pred %tp1, %tp0, 0xffffffff;\n")
+                ptx_s(b, "\tselp.u32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", 1, 0, %tp1;\n")
+            }
+        }
+        return true
+    }
+    if op == IROp.GpuSubgroupShuffle {
+        let sub = inst.imm
+        var mode = "idx"; var c = 31
+        if sub == GPU_SGS_XOR { mode = "bfly" }
+        else if sub == GPU_SGS_UP { mode = "up"; c = 0 }
+        else if sub == GPU_SGS_DOWN { mode = "down" }
+        if sub == GPU_SGS_ROTATE {
+            ptx_s(b, "\tmov.u32 %ts0, %laneid;\n\tadd.u32 %ts0, %ts0, "); ptx_r(ctx, inst.b)
+            ptx_s(b, ";\n\tand.b32 %ts0, %ts0, 31;\n")
+            ptx_s(b, "\tshfl.sync.idx.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", %ts0, 31, 0xffffffff;\n")
+        } else {
+            ptx_s(b, "\tshfl.sync."); ptx_s(b, mode); ptx_s(b, ".b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", ")
+            ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_i64(b, c); ptx_s(b, ", 0xffffffff;\n")
+        }
+        return true
+    }
+    if op == IROp.GpuSubgroupReduce || op == IROp.GpuSubgroupScan {
+        let tid = inst.tid
+        let is_f = type_is_float(tid)
+        let rop = inst.imm
+        var arith = "add"; if op == IROp.GpuSubgroupReduce { if rop == GPU_SGR_MIN { arith = "min" } else if rop == GPU_SGR_MAX { arith = "max" } }
+        var ts = "u32"; if is_f { ts = "f32" } else if type_is_int(tid) && !type_is_unsigned(tid) { ts = "s32" }
+        ptx_s(b, "\tmov.b32 %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        if op == IROp.GpuSubgroupReduce {
+            var m: i64 = 16
+            while m >= 1 {
+                ptx_s(b, "\tshfl.sync.bfly.b32 %ts1, %ts0, "); ptx_i64(b, m); ptx_s(b, ", 31, 0xffffffff;\n")
+                ptx_s(b, "\t"); ptx_s(b, arith); ptx_s(b, "."); ptx_s(b, ts); ptx_s(b, " %ts0, %ts0, %ts1;\n")
+                m = m >> 1
+            }
+            ptx_s(b, "\tmov.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts0;\n")
+        } else {
+            ptx_s(b, "\tmov.u32 %ts3, %laneid;\n")
+            var off: i64 = 1
+            while off <= 16 {
+                ptx_s(b, "\tshfl.sync.up.b32 %ts1, %ts0, "); ptx_i64(b, off); ptx_s(b, ", 0, 0xffffffff;\n")
+                ptx_s(b, "\tsetp.ge.u32 %tp0, %ts3, "); ptx_i64(b, off); ptx_s(b, ";\n")
+                ptx_s(b, "\t@%tp0 add."); ptx_s(b, ts); ptx_s(b, " %ts0, %ts0, %ts1;\n")
+                off = off * 2
+            }
+            if rop == GPU_SGSC_EXC_ADD {
+                ptx_s(b, "\tshfl.sync.up.b32 %ts1, %ts0, 1, 0, 0xffffffff;\n\tsetp.gt.u32 %tp0, %ts3, 0;\n")
+                ptx_s(b, "\tselp.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts1, 0, %tp0;\n")
+            } else {
+                ptx_s(b, "\tmov.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts0;\n")
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn ptx_space_str(ctx: *PtxCtx, v: i64, imm_as: i64) -> *const u8 {
+    if imm_as == AS_SHARED || (v >= 0 && v < ctx.vc && ctx.vloc_is_lds[v] != 0u8) { return "shared" }
+    if v >= 0 && v < ctx.vc && ctx.vloc_is_local[v] != 0u8 { return "local" }
+    return "global"
+}
+
+fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
+    let op = inst.op
+    let b = ctx.b
+    if op == IROp.LeaLocal {
+        ptx_s(b, "\tmov.u64 "); ptx_r(ctx, inst.dst); ptx_s(b, ", __ficsh_loc+"); ptx_i64(b, ctx.slot_off[inst.imm]); ptx_s(b, ";\n")
+        return true
+    }
+    if op == IROp.GpuLeaShared {
+        ptx_s(b, "\tmov.u64 "); ptx_r(ctx, inst.dst); ptx_s(b, ", __ficsh_smem+"); ptx_i64(b, ctx.lds_slot_off[inst.imm]); ptx_s(b, ";\n")
+        return true
+    }
+    if op == IROp.SlotLoad || op == IROp.SlotStore {
+        let si = inst.imm
+        let is_sh = (ctx.lds_slot_off[si] >= 0)
+        var off = ctx.slot_off[si]; var sp = "local"; var sym = "__ficsh_loc"
+        if is_sh { off = ctx.lds_slot_off[si]; sp = "shared"; sym = "__ficsh_smem" }
+        let bs = ptx_bit_str(inst.tid)
+        if op == IROp.SlotLoad {
+            ptx_s(b, "\tld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
+            ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_s(b, sym); ptx_s(b, "+"); ptx_i64(b, off); ptx_s(b, "];\n")
+        } else {
+            ptx_s(b, "\tst."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
+            ptx_s(b, sym); ptx_s(b, "+"); ptx_i64(b, off); ptx_s(b, "], "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        }
+        return true
+    }
+    if op == IROp.Load || op == IROp.GpuLoadAS {
+        var ias = 0; if op == IROp.GpuLoadAS { ias = inst.imm & 15 }
+        let sp = ptx_space_str(ctx, inst.a, ias)
+        var disp: i64 = 0; if op == IROp.Load { disp = inst.imm }
+        ptx_s(b, "\tld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, ptx_bit_str(inst.tid)); ptx_s(b, " ")
+        ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a)
+        if disp != 0 { ptx_s(b, "+"); ptx_i64(b, disp) }
+        ptx_s(b, "];\n")
+        return true
+    }
+    if op == IROp.Store || op == IROp.GpuStoreAS {
+        var ias = 0; if op == IROp.GpuStoreAS { ias = inst.imm & 15 }
+        let sp = ptx_space_str(ctx, inst.a, ias)
+        var disp: i64 = 0; if op == IROp.Store { disp = inst.imm }
+        if ctx.has_barrier && !cstr_eq(sp, "local") {
+            ptx_s(b, "\tsetp.eq.u32 %tp0, %r_poison, 0;\n\t@%tp0 ")
+        } else {
+            ptx_s(b, "\t")
+        }
+        ptx_s(b, "st."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, ptx_bit_str(inst.tid)); ptx_s(b, " [")
+        ptx_r(ctx, inst.a); if disp != 0 { ptx_s(b, "+"); ptx_i64(b, disp) }
+        ptx_s(b, "], "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+        return true
+    }
+    if op == IROp.Memcpy || op == IROp.Memzero {
+        let dsp = ptx_space_str(ctx, inst.a, 0)
+        let ssp = ptx_space_str(ctx, inst.b, 0)
+        var off: i64 = 0
+        while off < inst.imm {
+            var step = 1; var bs = "u8"; if inst.imm - off >= 4 { step = 4; bs = "b32" }
+            if op == IROp.Memzero {
+                ptx_s(b, "\tmov.u32 %ts0, 0;\n")
+            } else {
+                ptx_s(b, "\tld."); ptx_s(b, ssp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " %ts0, [")
+                ptx_r(ctx, inst.b); if off != 0 { ptx_s(b, "+"); ptx_i64(b, off) }; ptx_s(b, "];\n")
+            }
+            ptx_s(b, "\tst."); ptx_s(b, dsp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
+            ptx_r(ctx, inst.a); if off != 0 { ptx_s(b, "+"); ptx_i64(b, off) }; ptx_s(b, "], %ts0;\n")
+            off += step
+        }
+        return true
+    }
+    if op == IROp.GpuBarrier {
+        if (inst.imm & 15) == GPU_SCOPE_WORKGROUP { ptx_s(b, "\tbar.sync 0;\n") }
+        else { ptx_s(b, "\tbar.warp.sync 0xffffffff;\n") }
+        return true
+    }
+    if op == IROp.GpuFence {
+        let sc = inst.imm & 15
+        if sc == GPU_SCOPE_WORKGROUP { ptx_s(b, "\tmembar.cta;\n") }
+        else if sc == GPU_SCOPE_DEVICE { ptx_s(b, "\tmembar.gl;\n") }
+        else { ptx_s(b, "\tmembar.sys;\n") }
+        return true
+    }
+    if op == IROp.GpuAtomicAS {
+        let sub = inst.imm & 0xFF
+        let sp = ptx_space_str(ctx, inst.a, (inst.imm >> 16) & 15)
+        let bs = ptx_bit_str(inst.tid)
+        if sub == GPU_ATM_LOAD {
+            ptx_s(b, "\tmembar.gl;\n\tld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
+            ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a); ptx_s(b, "];\n"); return true
+        }
+        if sub == GPU_ATM_STORE {
+            ptx_s(b, "\tmembar.gl;\n\tst."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
+            ptx_r(ctx, inst.a); ptx_s(b, "], "); ptx_r(ctx, inst.b); ptx_s(b, ";\n"); return true
+        }
+        var aop = "add"; var ats = ptx_type_str(inst.tid); var src_r = inst.b
+        if sub == GPU_ATM_XCHG { aop = "exch"; ats = bs }
+        else if sub == GPU_ATM_CAS { aop = "cas"; ats = bs }
+        else if sub == GPU_ATM_SUB {
+            var nt = "s32"; if ptx_is64(ctx, inst.b) { nt = "s64" }
+            ptx_s(b, "\tneg."); ptx_s(b, nt); ptx_s(b, " "); if ptx_is64(ctx, inst.b) { ptx_s(b, "%td0") } else { ptx_s(b, "%ts0") }
+            ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+            aop = "add"
+        }
+        else if sub == GPU_ATM_MIN { aop = "min" } else if sub == GPU_ATM_MAX { aop = "max" }
+        else if sub == GPU_ATM_AND { aop = "and"; ats = bs } else if sub == GPU_ATM_OR { aop = "or"; ats = bs }
+        else if sub == GPU_ATM_XOR { aop = "xor"; ats = bs }
+
+        ptx_s(b, "\tatom."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, aop); ptx_s(b, "."); ptx_s(b, ats); ptx_s(b, " ")
+        ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a); ptx_s(b, "], ")
+        if sub == GPU_ATM_CAS {
+            ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_r(ctx, inst.aux)
+        } else if sub == GPU_ATM_SUB {
+            if ptx_is64(ctx, src_r) { ptx_s(b, "%td0") } else { ptx_s(b, "%ts0") }
+        } else {
+            ptx_r(ctx, src_r)
+        }
+        ptx_s(b, ";\n")
+        return true
+    }
+    if op == IROp.GpuDp4a {
+        if ctx.sm >= 61 {
+            var dt = "u32"; if inst.imm == GPU_DOT_I8X4 { dt = "s32" }
+            ptx_s(b, "\tdp4a."); ptx_s(b, dt); ptx_s(b, "."); ptx_s(b, dt); ptx_s(b, " ")
+            ptx_r(ctx, inst.dst); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_r(ctx, inst.aux); ptx_s(b, ";\n")
+        } else {
+            var xt = "u32"; var sxt = "u32"; if inst.imm == GPU_DOT_I8X4 { xt = "s8"; sxt = "s32" }
+            ptx_s(b, "\tmov.u32 %ts2, "); ptx_r(ctx, inst.aux); ptx_s(b, ";\n")
+            var k: i64 = 0
+            while k < 4 {
+                ptx_s(b, "\tbfe."); ptx_s(b, sxt); ptx_s(b, " %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_i64(b, k * 8); ptx_s(b, ", 8;\n")
+                ptx_s(b, "\tbfe."); ptx_s(b, sxt); ptx_s(b, " %ts1, "); ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_i64(b, k * 8); ptx_s(b, ", 8;\n")
+                ptx_s(b, "\tmad.lo."); ptx_s(b, sxt); ptx_s(b, " %ts2, %ts0, %ts1, %ts2;\n")
+                k += 1
+            }
+            let _ = xt
+            ptx_s(b, "\tmov.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts2;\n")
+        }
+        return true
+    }
+    if op == IROp.GpuHalfConv {
+        let sub = inst.imm
+        if sub == GPU_HCVT_F32_TO_F16 {
+            ptx_s(b, "\tcvt.rn.f16.f32 %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n\tcvt.u32.u16 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts0;\n")
+        } else if sub == GPU_HCVT_F16_TO_F32 {
+            ptx_s(b, "\tcvt.u16.u32 %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n\tcvt.f32.f16 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %ts0;\n")
+        } else if sub == GPU_HCVT_BF16_TO_F32 {
+            ptx_s(b, "\tshl.b32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", 16;\n")
+        } else {
+            ptx_s(b, "\tshr.u32 "); ptx_r(ctx, inst.dst); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", 16;\n")
+        }
+        return true
+    }
+    return false
+}
+
+fn ptx_emit_alu_inst(ctx: *PtxCtx, inst: *IRInst) {
+    let op = inst.op
+    let b = ctx.b
+    let d = inst.dst
+    let tid = inst.tid
+    let ts = ptx_type_str(tid)
+    let bs = ptx_bit_str(tid)
+    if op == IROp.Cast {
+        let stid = ctx.vreg_tid[inst.a]
+        let ssz = type_sizeof(stid); let dsz = type_sizeof(tid)
+        let sf = type_is_float(stid); let df = type_is_float(tid)
+        if sf && df && ssz == dsz {
+            ptx_s(b, "\tmov."); ptx_s(b, bs); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        } else if !sf && !df && ssz == dsz {
+            ptx_s(b, "\tmov."); ptx_s(b, bs); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        } else {
+            var rnd = ""; if df { rnd = ".rn" } else if sf { rnd = ".rzi" }
+            ptx_s(b, "\tcvt"); ptx_s(b, rnd); ptx_s(b, "."); ptx_s(b, ptx_reg_type_str(tid)); ptx_s(b, "."); ptx_s(b, ptx_reg_type_str(stid))
+            ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        }
+        return
+    }
+    if op == IROp.Select {
+        let st_r = ptx_is64(ctx, d)
+        ptx_s(b, "\tsetp.ne.u32 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 0;\n")
+        ptx_s(b, "\tselp."); if st_r { ptx_s(b, "b64 ") } else { ptx_s(b, "b32 ") }
+        ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_r(ctx, inst.aux); ptx_s(b, ", %tp0;\n")
+        return
+    }
+    if (op >= IROp.Add && op <= IROp.URem) || op == IROp.UMulHi || op == IROp.SMulHi {
+        var mn = "add"; var t = ts
+        if op == IROp.Sub { mn = "sub" }
+        else if op == IROp.Mul { mn = "mul.lo" }
+        else if op == IROp.UMulHi { mn = "mul.hi"; t = "u32"; if ptx_is64(ctx, d) { t = "u64" } }
+        else if op == IROp.SMulHi { mn = "mul.hi"; t = "s32"; if ptx_is64(ctx, d) { t = "s64" } }
+        else if op == IROp.SDiv { mn = "div"; t = "s32"; if ptx_is64(ctx, d) { t = "s64" } }
+        else if op == IROp.UDiv { mn = "div"; t = "u32"; if ptx_is64(ctx, d) { t = "u64" } }
+        else if op == IROp.SRem { mn = "rem"; t = "s32"; if ptx_is64(ctx, d) { t = "s64" } }
+        else if op == IROp.URem { mn = "rem"; t = "u32"; if ptx_is64(ctx, d) { t = "u64" } }
+        ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, "."); ptx_s(b, t); ptx_s(b, " ")
+        ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+        return
+    }
+    if op == IROp.And || op == IROp.Or || op == IROp.Xor {
+        var mn = "xor"; if op == IROp.And { mn = "and" } else if op == IROp.Or { mn = "or" }
+        ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
+        ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+        return
+    }
+    if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar {
+        var mn = "shr"; var st = "u32"; if ptx_is64(ctx, d) { st = "u64" }
+        if op == IROp.Shl { mn = "shl"; st = bs }
+        else if op == IROp.Sar { st = "s32"; if ptx_is64(ctx, d) { st = "s64" } }
+        if ptx_is64(ctx, inst.b) {
+            ptx_s(b, "\tcvt.u32.u64 %ts0, "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+            ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, "."); ptx_s(b, st); ptx_s(b, " ")
+            ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", %ts0;\n")
+        } else {
+            ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, "."); ptx_s(b, st); ptx_s(b, " ")
+            ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+        }
+        return
+    }
+    if op == IROp.Neg || op == IROp.BitNot || op == IROp.FNeg || op == IROp.LNot {
+        if op == IROp.LNot {
+            ptx_s(b, "\tsetp.eq.u32 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 0;\n")
+            ptx_s(b, "\tselp.u32 "); ptx_r(ctx, d); ptx_s(b, ", 1, 0, %tp0;\n")
+        } else if op == IROp.BitNot {
+            ptx_s(b, "\tnot."); ptx_s(b, bs); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        } else {
+            ptx_s(b, "\tneg."); ptx_s(b, ts); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        }
+        return
+    }
+    if (op >= IROp.Eq && op <= IROp.UGe) || (op >= IROp.FEq && op <= IROp.FGe) {
+        var cc = "eq"; var ct = "u32"; let atid = ctx.vreg_tid[inst.a]; let a64 = ptx_is64(ctx, inst.a)
+        if op == IROp.Ne || op == IROp.FNe { cc = "ne"; if op == IROp.FNe { cc = "neu" } }
+        else if op == IROp.SLt || op == IROp.ULt || op == IROp.FLt { cc = "lt" }
+        else if op == IROp.SLe || op == IROp.ULe || op == IROp.FLe { cc = "le" }
+        else if op == IROp.SGt || op == IROp.UGt || op == IROp.FGt { cc = "gt" }
+        else if op == IROp.SGe || op == IROp.UGe || op == IROp.FGe { cc = "ge" }
+        if op >= IROp.FEq { ct = "f32"; if type_sizeof(atid) == 8 { ct = "f64" } }
+        else if op >= IROp.SLt && op <= IROp.SGe { ct = "s32"; if a64 { ct = "s64" } }
+        else { if a64 { ct = "u64" } }
+        ptx_s(b, "\tsetp."); ptx_s(b, cc); ptx_s(b, "."); ptx_s(b, ct); ptx_s(b, " %tp0, ")
+        ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+        ptx_s(b, "\tselp.u32 "); ptx_r(ctx, d); ptx_s(b, ", 1, 0, %tp0;\n")
+        return
+    }
+    if op == IROp.FSqrt {
+        ptx_s(b, "\tsqrt.rn."); ptx_s(b, ts); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        return
+    }
+    if op >= IROp.FAdd && op <= IROp.FMax {
+        var mn = "add.rn"; if op == IROp.FSub { mn = "sub.rn" } else if op == IROp.FMul { mn = "mul.rn" }
+        else if op == IROp.FDiv { mn = "div.rn" } else if op == IROp.FMin { mn = "min" } else if op == IROp.FMax { mn = "max" }
+        ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, "."); ptx_s(b, ts); ptx_s(b, " ")
+        ptx_r(ctx, d); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+    }
+}
+
+fn ptx_emit_inst(ctx: *PtxCtx, inst: *IRInst) {
+    let op = inst.op
+    let b = ctx.b
+    if op == IROp.Label || op == IROp.Nop || op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge ||
+       op == IROp.GpuPhi || op == IROp.GpuAssume || op == IROp.GpuExpect || op == IROp.Jmp ||
+       op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform || op == IROp.Ret {
+        return
+    }
+    if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+        if g_gpu_trap_mode == GPU_TRAP_OFF { return }
+        if op == IROp.BoundsTrap && (inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0 { return }
+        if op == IROp.BoundsTrap {
+            ptx_s(b, "\tsetp.ge.u64 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
+            ptx_emit_trap_if(ctx, "%tp0", 1, inst.line)
+        } else if op == IROp.NullTrap {
+            ptx_s(b, "\tsetp.eq.u64 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 0;\n")
+            ptx_emit_trap_if(ctx, "%tp0", 2, inst.line)
+        } else {
+            ptx_s(b, "\tsetp.ne.u32 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 0;\n")
+            ptx_emit_trap_if(ctx, "%tp0", 3, inst.line)
+        }
+        return
+    }
+    if op == IROp.ConstI || op == IROp.ConstF {
+        ptx_s(b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(b, "b64 ") } else { ptx_s(b, "b32 ") }
+        ptx_r(ctx, inst.dst); ptx_s(b, ", ")
+        if ptx_is64(ctx, inst.dst) { ptx_u64(b, inst.imm as u64) } else { ptx_u64(b, (inst.imm & 0xFFFFFFFF) as u64) }
+        ptx_s(b, ";\n")
+        return
+    }
+    if op == IROp.Mov {
+        ptx_s(b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(b, "b64 ") } else { ptx_s(b, "b32 ") }
+        ptx_r(ctx, inst.dst); ptx_s(b, ", "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+        return
+    }
+    if op == IROp.GpuKernArgLoad {
+        ptx_s(b, "\tld.param."); ptx_s(b, ptx_type_str(inst.tid)); ptx_s(b, " ")
+        ptx_r(ctx, inst.dst); ptx_s(b, ", [__fp"); ptx_i64(b, inst.imm); ptx_s(b, "];\n")
+        return
+    }
+    if op == IROp.GpuWorkitemId  { ptx_emit_wid(ctx, inst.dst, inst.imm); return }
+    if op == IROp.GpuSubgroupInfo { ptx_emit_sg_info(ctx, inst.dst, inst.imm); return }
+    if ptx_emit_sg_ops(ctx, inst) { return }
+    if ptx_emit_mem_sync(ctx, inst) { return }
+    ptx_emit_alu_inst(ctx, inst)
+}
+
+fn ptx_emit_phi_moves_for_edge(ctx: *PtxCtx, pred_bb: i64, tgt_bb: i64) {
+    let pred_lbl = g_gcfg_bb_lbl[pred_bb]
+    let ks = g_gcfg_bb_start[tgt_bb]
+    let ke = g_gcfg_bb_end[tgt_bb]
+    let start = g_funcs[ctx.fi].ir_start
+    var k = ks
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                if pa.pred_lbl == pred_lbl {
+                    ptx_s(ctx.b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(ctx.b, "b64 ") } else { ptx_s(ctx.b, "b32 ") }
+                    ptx_r(ctx, inst.dst); ptx_s(b_ref(ctx), ", "); ptx_r(ctx, pa.val_vreg); ptx_s(ctx.b, ";\n")
+                    break
+                }
+                pi += 1
+            }
+        }
+        k += 1
+    }
+}
+
+fn b_ref(ctx: *PtxCtx) -> *Buf { return ctx.b }
+
+fn ptx_target_has_phis(ctx: *PtxCtx, tgt_bb: i64) -> bool {
+    var k = g_gcfg_bb_start[tgt_bb]
+    let ke = g_gcfg_bb_end[tgt_bb]
+    let start = g_funcs[ctx.fi].ir_start
+    while k < ke {
+        if g_ir[start + k].op == IROp.GpuPhi { return true }
+        k += 1
+    }
+    return false
+}
+
+fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
+    let b = ctx.b
+    let fn_p = &g_funcs[ctx.fi]
+    let vc = fn_p.vreg_count
+    let scnt = fn_p.slot_count
+    let bb_cnt = g_gcfg_bb_cnt
+    let m = &g_gpu_fn_meta[ctx.fi]
+
+    let vc_sz = vc + 16; let sc_sz = scnt + 4
+    let i64_n = 2 * vc_sz + 2 * sc_sz
+    let u8_n = 3 * vc_sz
+    let slab_i = mmap_alloc_buf(i64_n, sizeof(i64)) as *i64
+    let slab_u = mmap_alloc_buf(u8_n, sizeof(u8))
+    ctx.vc = vc; ctx.scnt = scnt
+    ctx.vreg_tid = slab_i; ctx.slot_off = slab_i + vc_sz; ctx.lds_slot_off = slab_i + vc_sz + sc_sz
+    ctx.vreg_is64 = slab_u; ctx.vloc_is_local = slab_u + vc_sz; ctx.vloc_is_lds = slab_u + 2 * vc_sz
+    ctx.smem_bytes = 0; ctx.local_bytes = 0; ctx.has_barrier = false; ctx.aux_lbl = 0
+
+    var v: i64 = 0
+    while v < vc {
+        var vt = TID_I64
+        if v < m.vtid_cnt && g_gpu_vreg_tid != null { vt = g_gpu_vreg_tid[m.vtid_start + v] }
+        ctx.vreg_tid[v] = vt
+        ctx.vreg_is64[v] = (type_sizeof(vt) > 4 || type_is_ptr(vt)) as u8
+        ctx.vloc_is_local[v] = 0u8; ctx.vloc_is_lds[v] = 0u8
+        v += 1
+    }
+    var si: i64 = 0; while si < scnt { ctx.slot_off[si] = -1; ctx.lds_slot_off[si] = -1; si += 1 }
+    let start = fn_p.ir_start; let cnt = fn_p.ir_count
+    var has_loop_or_div = false
+    var k: i64 = 0
+    while k < cnt {
+        let ins = &g_ir[start + k]; let iop = ins.op
+        if iop == IROp.LeaLocal || iop == IROp.SlotLoad || iop == IROp.SlotStore || iop == IROp.GpuLeaShared {
+            let rsi = ins.imm
+            if rsi >= 0 && rsi < scnt {
+                if g_all_slots[fn_p.slot_start + rsi].is_shared != 0 { ctx.lds_slot_off[rsi] = 0 } else { ctx.slot_off[rsi] = 0 }
+            }
+        } else if iop == IROp.GpuBarrier && (ins.imm & 15) == GPU_SCOPE_WORKGROUP { ctx.has_barrier = true }
+        else if iop == IROp.CfgLoopMerge { has_loop_or_div = true }
+        k += 1
+    }
+    ctx.has_watchdog = (g_gpu_watchdog_iters > 0 && has_loop_or_div)
+
+    si = 0
+    while si < scnt {
+        let stid = g_all_slots[fn_p.slot_start + si].type_id
+        var sz = type_sizeof(stid); var al = type_alignof(stid); if al < 4 { al = 4 }; if sz < 4 { sz = 4 }
+        if ctx.lds_slot_off[si] >= 0 { ctx.smem_bytes = align_up(ctx.smem_bytes, al); ctx.lds_slot_off[si] = ctx.smem_bytes; ctx.smem_bytes += sz }
+        else if ctx.slot_off[si] >= 0 { ctx.local_bytes = align_up(ctx.local_bytes, al); ctx.slot_off[si] = ctx.local_bytes; ctx.local_bytes += sz }
+        si += 1
+    }
+    var ppass: i64 = 0
+    while ppass < 4 {
+        k = 0
+        while k < cnt {
+            let ins = &g_ir[start + k]; let d = ins.dst
+            if d >= 0 && d < vc {
+                if ins.op == IROp.LeaLocal { ctx.vloc_is_local[d] = 1u8 }
+                else if ins.op == IROp.GpuLeaShared { ctx.vloc_is_lds[d] = 1u8 }
+                else if (ins.op == IROp.Mov || ins.op == IROp.Cast || ins.op == IROp.Add) && ins.a >= 0 {
+                    if ctx.vloc_is_local[ins.a] != 0u8 { ctx.vloc_is_local[d] = 1u8 }
+                    if ctx.vloc_is_lds[ins.a] != 0u8   { ctx.vloc_is_lds[d] = 1u8 }
+                }
+            }
+            k += 1
+        }
+        ppass += 1
+    }
+
+    // Kernel header & parameters
+    ptx_s(b, ".visible .entry "); buf_bytes(b, kname, klen); ptx_s(b, "(\n")
+    var any_p = false
+    var pi: i64 = 0
+    while pi < ctx.abi.param_cnt {
+        if any_p { ptx_s(b, ",\n") }
+        any_p = true
+        let ptid = g_fn_params[ctx.abi.param_start + pi].type_id
+        if type_is_aggregate(ptid) {
+            var al = type_alignof(ptid); if al < 1 { al = 1 }
+            ptx_s(b, "\t.param .align "); ptx_i64(b, al); ptx_s(b, " .b8 __fp"); ptx_i64(b, pi)
+            ptx_s(b, "["); ptx_i64(b, type_sizeof(ptid)); ptx_s(b, "]")
+        } else {
+            ptx_s(b, "\t.param ."); ptx_s(b, ptx_type_str(ptid)); ptx_s(b, " __fp"); ptx_i64(b, pi)
+        }
+        pi += 1
+    }
+    if ctx.abi.trap_off >= 0 {
+        if any_p { ptx_s(b, ",\n") }; any_p = true
+        ptx_s(b, "\t.param .u64 __ficsh_trap")
+    }
+    if ctx.abi.implicit_off >= 0 {
+        if any_p { ptx_s(b, ",\n") }
+        ptx_s(b, "\t.param .align 4 .b8 __ficsh_impl[24]")
+    }
+    ptx_s(b, "\n)\n")
+    if fn_p.gpu_wg_x > 0 {
+        var wy = fn_p.gpu_wg_y; if wy <= 0 { wy = 1 }
+        var wz = fn_p.gpu_wg_z; if wz <= 0 { wz = 1 }
+        ptx_s(b, ".reqntid "); ptx_i64(b, fn_p.gpu_wg_x); ptx_s(b, ", "); ptx_i64(b, wy); ptx_s(b, ", "); ptx_i64(b, wz); ptx_s(b, "\n")
+    }
+    ptx_s(b, "{\n")
+    if vc > 0 {
+        ptx_s(b, "\t.reg .b32 %r<"); ptx_i64(b, vc); ptx_s(b, ">;\n")
+        ptx_s(b, "\t.reg .b64 %rd<"); ptx_i64(b, vc); ptx_s(b, ">;\n")
+    }
+    ptx_s(b, "\t.reg .b32 %ts<8>, %r_poison, %r_wd;\n\t.reg .b64 %td<4>;\n\t.reg .pred %tp<4>;\n")
+    if ctx.smem_bytes > 0  { ptx_s(b, "\t.shared .align 16 .b8 __ficsh_smem["); ptx_i64(b, ctx.smem_bytes); ptx_s(b, "];\n") }
+    if ctx.local_bytes > 0 { ptx_s(b, "\t.local .align 16 .b8 __ficsh_loc["); ptx_i64(b, ctx.local_bytes); ptx_s(b, "];\n") }
+
+    ptx_s(b, "\tmov.u32 %r_poison, 0;\n")
+    if ctx.has_watchdog { ptx_s(b, "\tmov.u32 %r_wd, "); ptx_i64(b, g_gpu_watchdog_iters); ptx_s(b, ";\n") }
+
+    // Copy used aggregate param LocalSlots to __ficsh_loc
+    si = 0
+    while si < scnt {
+        let sl = &g_all_slots[fn_p.slot_start + si]
+        if sl.is_param != 0 && ctx.slot_off[si] >= 0 {
+            let sz = type_sizeof(sl.type_id); let soff0 = ctx.slot_off[si]
+            var o: i64 = 0
+            while o < sz {
+                var st = "u8"; var step = 1; if o + 4 <= sz { st = "b32"; step = 4 }
+                ptx_s(b, "\tld.param."); ptx_s(b, st); ptx_s(b, " %ts0, [__fp"); ptx_i64(b, sl.param_idx); ptx_s(b, "+"); ptx_i64(b, o)
+                ptx_s(b, "];\n\tst.local."); ptx_s(b, st); ptx_s(b, " [__ficsh_loc+"); ptx_i64(b, soff0 + o); ptx_s(b, "], %ts0;\n")
+                o += step
+            }
+        }
+        si += 1
+    }
+
+    var bi: i64 = 0
+    while bi < bb_cnt {
+        ptx_s(b, "BB_"); ptx_i64(b, bi); ptx_s(b, ":\n")
+        let ks = g_gcfg_bb_start[bi]; let ke = g_gcfg_bb_end[bi]
+        var is_lh = false; var term_k: i64 = -1
+        k = ks
+        while k < ke {
+            let iop = g_ir[start + k].op
+            if iop == IROp.CfgLoopMerge { is_lh = true }
+            else if iop == IROp.Jmp || iop == IROp.BrZ || iop == IROp.BrNZ || iop == IROp.GpuBrUniform || iop == IROp.Ret { term_k = k }
+            k += 1
+        }
+        if is_lh && ctx.has_watchdog {
+            ptx_s(b, "\tsub.s32 %r_wd, %r_wd, 1;\n\tsetp.le.s32 %tp0, %r_wd, 0;\n")
+            ptx_emit_trap_if(ctx, "%tp0", 9, 0)
+        }
+        k = ks
+        while k < ke {
+            if k != term_k { ptx_emit_inst(ctx, &g_ir[start + k]) }
+            k += 1
+        }
+        if term_k >= 0 {
+            let t = &g_ir[start + term_k]; let top = t.op
+            if top == IROp.Ret {
+                ptx_s(b, "\texit;\n")
+            } else if top == IROp.Jmp {
+                let tgt = g_gcfg_lbl_bb[t.imm]
+                ptx_emit_phi_moves_for_edge(ctx, bi, tgt)
+                ptx_s(b, "\tbra BB_"); ptx_i64(b, tgt); ptx_s(b, ";\n")
+            } else {
+                let tgt = g_gcfg_lbl_bb[t.imm]
+                var fall = tgt
+                if g_gcfg_succ_cnt[bi] >= 2 {
+                    fall = g_gcfg_succ_to[g_gcfg_succ_off[bi] + 1]
+                    if fall == tgt { fall = g_gcfg_succ_to[g_gcfg_succ_off[bi]] }
+                }
+                var cc = "ne"; if top == IROp.BrZ { cc = "eq" }
+                ptx_s(b, "\tsetp."); ptx_s(b, cc); ptx_s(b, ".u32 %tp0, "); ptx_r(ctx, t.a); ptx_s(b, ", 0;\n")
+                if !ptx_target_has_phis(ctx, tgt) && !ptx_target_has_phis(ctx, fall) {
+                    ptx_s(b, "\t@%tp0 bra BB_"); ptx_i64(b, tgt); ptx_s(b, ";\n")
+                    ptx_s(b, "\tbra BB_"); ptx_i64(b, fall); ptx_s(b, ";\n")
+                } else {
+                    let lt = ptx_new_lbl(ctx); let lf = ptx_new_lbl(ctx)
+                    ptx_s(b, "\t@%tp0 bra L_AU_"); ptx_i64(b, lt); ptx_s(b, ";\n")
+                    ptx_s(b, "\tbra L_AU_"); ptx_i64(b, lf); ptx_s(b, ";\n")
+                    ptx_s(b, "L_AU_"); ptx_i64(b, lt); ptx_s(b, ":\n")
+                    ptx_emit_phi_moves_for_edge(ctx, bi, tgt)
+                    ptx_s(b, "\tbra BB_"); ptx_i64(b, tgt); ptx_s(b, ";\n")
+                    ptx_s(b, "L_AU_"); ptx_i64(b, lf); ptx_s(b, ":\n")
+                    ptx_emit_phi_moves_for_edge(ctx, bi, fall)
+                    ptx_s(b, "\tbra BB_"); ptx_i64(b, fall); ptx_s(b, ";\n")
+                }
+            }
+        }
+        bi += 1
+    }
+    ptx_s(b, "}\n\n")
+    sys_munmap(slab_i as *u8, align_up(i64_n * sizeof(i64), 4096))
+    sys_munmap(slab_u, align_up(u8_n * sizeof(u8), 4096))
+}
+
+fn nv_write_ptx_file(blob: *NvCodeObjBlob, arch_suffix: *const u8, lead_name: *const u8, lead_len: i64) {
+    var path: [512]u8
+    var nbuf: [256]u8
+    let nlen = nv_sanitize_name(&nbuf[0], 240, lead_name, lead_len)
+    var slen: i64 = 0; if arch_suffix != null { slen = cstr_len(arch_suffix) }
+    if g_gpu_emit_dir != null && cstr_len(g_gpu_emit_dir) > 0 {
+        let dlen = cstr_len(g_gpu_emit_dir)
+        mem_copy(&path[0], g_gpu_emit_dir, dlen); var pos = dlen
+        if g_gpu_emit_dir[dlen - 1] != ('/' as u8) { path[pos] = ('/' as u8); pos += 1 }
+        mem_copy(&path[pos], &nbuf[0], nlen); pos += nlen
+        if slen > 0 { path[pos] = ('.' as u8); pos += 1; mem_copy(&path[pos], arch_suffix, slen); pos += slen }
+        mem_copy(&path[pos], ".ptx", 4); path[pos + 4] = 0u8
+    } else if g_out_path != null && cstr_len(g_out_path) > 0 && !cstr_eq(g_out_path, "a.out") && slen == 0 {
+        mem_copy(&path[0], g_out_path, cstr_len(g_out_path) + 1)
+    } else {
+        mem_copy(&path[0], &nbuf[0], nlen); var pos = nlen
+        if slen > 0 { path[pos] = ('.' as u8); pos += 1; mem_copy(&path[pos], arch_suffix, slen); pos += slen }
+        mem_copy(&path[pos], ".ptx", 4); path[pos + 4] = 0u8
+    }
+    var b: Buf
+    var wlen = blob.byte_len; if wlen > 0 && blob.bytes[wlen - 1] == 0u8 { wlen -= 1 }
+    b.data = blob.bytes; b.len = wlen; b.cap = blob.byte_len
+    write_file_buf(&path[0], &b, MODE_FILE)
+}
+
+fn nv_ptx_emit_program() {
+    g_nv_ptx_blob_cnt = 0
+    g_nv_ptx_kmeta_cnt = 0
+    if g_gpu_fn_cnt <= 0 { return }
+
+    var tgt_arches: [32]i64
+    var tgt_quals:  [32]i64
+    let tgt_cnt = nv_parse_ptx_targets(&tgt_arches[0], &tgt_quals[0])
+    if tgt_cnt == 0 { return }
+
+    var k_cnt: i64 = 0; var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 { k_cnt += 1 }
+        fi += 1
+    }
+    if k_cnt == 0 { return }
+
+    let k_fns = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    let name_bufs = mmap_alloc_buf(k_cnt * 256, 1)
+    let name_lens = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    var ki: i64 = 0; fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            k_fns[ki] = fi; ki += 1
+        }
+        fi += 1
+    }
+    ki = 0
+    while ki < k_cnt {
+        let nptr = name_bufs + ki * 256
+        var nlen = nv_sanitize_name(nptr, 240, g_funcs[k_fns[ki]].name_ptr, g_funcs[k_fns[ki]].name_len)
+        var has_dup = false; var occ: i64 = 0; var kj: i64 = 0
+        while kj < k_cnt {
+            if kj != ki {
+                var tmp_n: [256]u8
+                let lj = nv_sanitize_name(&tmp_n[0], 240, g_funcs[k_fns[kj]].name_ptr, g_funcs[k_fns[kj]].name_len)
+                if nlen == lj && str_eq(nptr, nlen, &tmp_n[0], lj) { has_dup = true; if kj < ki { occ += 1 } }
+            }
+            kj += 1
+        }
+        if has_dup { nptr[nlen] = ('_' as u8); nlen += 1; nlen += nv_fmt_u64(nptr + nlen, occ) }
+        name_lens[ki] = nlen
+        ki += 1
+    }
+
+    var ti: i64 = 0
+    while ti < tgt_cnt {
+        let arch_idx = tgt_arches[ti]; let qual = tgt_quals[ti]
+        let sm = NV_ARCH_TABLE[arch_idx].sm_num
+        var ptx_buf: Buf
+        buf_init(&ptx_buf, 8192)
+        var ptx_ver = "7.0"; if sm >= 100 { ptx_ver = "8.7" } else if sm >= 90 { ptx_ver = "8.0" } else if sm >= 80 { ptx_ver = "7.8" }
+        var tbuf: [32]u8; let _tl = nv_format_target_name(arch_idx, qual, &tbuf[0])
+        ptx_s(&ptx_buf, "// FicshScript PTX\n.version "); ptx_s(&ptx_buf, ptx_ver)
+        ptx_s(&ptx_buf, "\n.target "); ptx_s(&ptx_buf, &tbuf[0]); ptx_s(&ptx_buf, "\n.address_size 64\n\n")
+
+        ki = 0
+        while ki < k_cnt {
+            let kfi = k_fns[ki]
+            var abi: NvKernelAbi
+            nv_abi_init_and_compute(kfi, arch_idx, &abi)
+            gpu_cfg_build(kfi)
+            if g_gcfg_bb_cnt <= 0 { die_msg("PTX backend: failed to build GPU CFG") }
+            var ctx: PtxCtx
+            mem_zero(&ctx as *u8, sizeof(PtxCtx))
+            ctx.b = &ptx_buf; ctx.fi = kfi; ctx.sm = sm; ctx.abi = &abi
+            ptx_emit_kernel(&ctx, name_bufs + ki * 256, name_lens[ki])
+            nv_ptx_kmeta_push(kfi, arch_idx, qual, &abi, g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, name_bufs + ki * 256, name_lens[ki])
+            nv_abi_free(&abi)
+            ki += 1
+        }
+        buf_u8(&ptx_buf, 0) // NUL-terminated for CUDA Driver API cuModuleLoadData(Ex)
+
+        let saved = mmap_alloc_buf(ptx_buf.len, 1)
+        mem_copy(saved, ptx_buf.data, ptx_buf.len)
+        let bidx = nv_ptx_blob_push(arch_idx, qual, saved, ptx_buf.len)
+        if g_gpu_emit_only != 0 {
+            var sfx: *const u8 = null as *const u8; if tgt_cnt > 1 { sfx = &tbuf[0] }
+            nv_write_ptx_file(&g_nv_ptx_blobs[bidx], sfx, g_funcs[k_fns[0]].name_ptr, g_funcs[k_fns[0]].name_len)
+        }
+        sys_munmap(ptx_buf.data, ptx_buf.cap)
+        ti += 1
+    }
+
+    sys_munmap(k_fns as *u8, align_up(k_cnt * sizeof(i64), 4096))
+    sys_munmap(name_bufs, align_up(k_cnt * 256, 4096))
+    sys_munmap(name_lens as *u8, align_up(k_cnt * sizeof(i64), 4096))
+}

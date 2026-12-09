@@ -7,7 +7,7 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// std/gpu.fsc - Zero-SDK Host GPU Runtime (Vulkan 1.0-1.4 & Native AMD ROCr HSA)
+// std/gpu.fsc - Zero-SDK Host GPU Runtime (Vulkan 1.0-1.4, Native AMD ROCr HSA, Native NVIDIA CUDA Driver)
 
 import std.os
 
@@ -18,9 +18,11 @@ const GPU_ERR_LAUNCH      = -3
 const GPU_ERR_UNSUPPORTED = -4
 const GPU_ERR_COPY        = -5
 
-const GPU_BACKEND_NONE   = 0
-const GPU_BACKEND_VULKAN = 1
-const GPU_BACKEND_AMD    = 2
+const GPU_BACKEND_NONE       = 0
+const GPU_BACKEND_VULKAN     = 1
+const GPU_BACKEND_AMD        = 2
+const GPU_BACKEND_NVIDIA     = 3
+const GPU_BACKEND_NVIDIA_PTX = 4
 
 const GPU_CAP_LO_F64                     : u64 = 1u64 << 0
 const GPU_CAP_LO_F16                     : u64 = 1u64 << 1
@@ -141,6 +143,8 @@ const GPU_EXEC_CACHE_CAP = 16
 const GPU_KERN_CACHE_CAP = 64
 const GPU_VK_BUF_CAP     = 512
 const GPU_ASYNC_SLOTS    = 4
+const GPU_CU_MOD_CAP     = 16
+const GPU_CU_FN_CAP      = 64
 const GPU_TIMEOUT_NS: u64 = 15000000000u64
 
 struct GpuVkPipeEntry {
@@ -189,6 +193,20 @@ struct GpuHsaKernEntry {
     group_sz: u32,
     priv_sz: u32,
     _pad: u32,
+}
+
+struct GpuCuModEntry {
+    bundle: *const u8,
+    blob_idx: i64,
+    mod_h: u64,
+}
+
+struct GpuCuFnEntry {
+    bundle: *const u8,
+    kid: i64,
+    fn_h: u64,
+    meta: *const u8,
+    is_ptx: i64,
 }
 
 struct GpuRtState {
@@ -345,6 +363,48 @@ struct GpuRtState {
     hsa_kern_cnt: i64,
     hsa_kerns: [64]GpuHsaKernEntry,
     hsa_tl_val: u64,
+
+    // --- NVIDIA CUDA Driver API state ---
+    cu_lib: *void,
+    cu_dev: i32,
+    cu_cc_major: i32,
+    cu_cc_minor: i32,
+    cu_drv_ver: i32,
+    cu_ctx: u64,
+    cu_stream: u64,
+    cu_trap_dev: u64,
+    cu_ka_ptr: *u8,
+    cu_ka_cap: i64,
+    cu_tl_val: u64,
+
+    cu_Init: *void,
+    cu_DeviceGetCount: *void,
+    cu_DeviceGet: *void,
+    cu_DeviceGetAttribute: *void,
+    cu_DriverGetVersion: *void,
+    cu_DevicePrimaryCtxRetain: *void,
+    cu_DevicePrimaryCtxRelease: *void,
+    cu_CtxSetCurrent: *void,
+    cu_StreamCreate: *void,
+    cu_StreamDestroy: *void,
+    cu_StreamSynchronize: *void,
+    cu_MemAlloc: *void,
+    cu_MemFree: *void,
+    cu_MemsetD8: *void,
+    cu_MemcpyHtoD: *void,
+    cu_MemcpyDtoH: *void,
+    cu_MemcpyHtoDAsync: *void,
+    cu_MemcpyDtoHAsync: *void,
+    cu_ModuleLoadData: *void,
+    cu_ModuleLoadDataEx: *void,
+    cu_ModuleUnload: *void,
+    cu_ModuleGetFunction: *void,
+    cu_LaunchKernel: *void,
+
+    cu_mod_cnt: i64,
+    cu_mods: [16]GpuCuModEntry,
+    cu_fn_cnt: i64,
+    cu_fns: [64]GpuCuFnEntry,
 }
 
 // --- Low-level byte/IO helpers ---
@@ -2443,6 +2503,371 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
 }
 
 // =========================================================================
+// NVIDIA CUDA DRIVER API BACKEND (ZERO-SDK libcuda.so.1 / nvcuda.dll)
+// =========================================================================
+
+@allow(mem_all)
+fn gpu_cuda_open_driver() -> *void {
+    when os == "windows" {
+        return dlopen("nvcuda.dll", 1i32)
+    } else {
+        var lib = dlopen("libcuda.so.1", 1i32)
+        if lib == null { lib = dlopen("/usr/lib/x86_64-linux-gnu/libcuda.so.1", 1i32) }
+        if lib == null { lib = dlopen("/usr/lib64/libcuda.so.1", 1i32) }
+        return lib
+    }
+}
+
+@allow(mem_all)
+fn gpu_cuda_ensure_kernarg(st: *GpuRtState, need: i64) -> i64 {
+    if st.cu_ka_cap >= need && st.cu_ka_ptr != null { return GPU_OK }
+    if st.cu_ka_ptr != null {
+        os_munmap(st.cu_ka_ptr, st.cu_ka_cap)
+        st.cu_ka_ptr = null as *u8
+        st.cu_ka_cap = 0
+    }
+    var ncap = 4096
+    while ncap < need { ncap = ncap * 2 }
+    let p = os_mmap(ncap)
+    if p == null { return GPU_ERR_ALLOC }
+    st.cu_ka_ptr = p
+    st.cu_ka_cap = ncap
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_cuda_init(st: *GpuRtState, dev_idx: i64) -> bool {
+    let lib = gpu_cuda_open_driver()
+    if lib == null { return false }
+
+    st.cu_Init                    = dlsym(lib, "cuInit")
+    st.cu_DeviceGetCount          = dlsym(lib, "cuDeviceGetCount")
+    st.cu_DeviceGet               = dlsym(lib, "cuDeviceGet")
+    st.cu_DeviceGetAttribute      = dlsym(lib, "cuDeviceGetAttribute")
+    st.cu_DriverGetVersion        = dlsym(lib, "cuDriverGetVersion")
+    st.cu_DevicePrimaryCtxRetain  = dlsym(lib, "cuDevicePrimaryCtxRetain")
+    st.cu_DevicePrimaryCtxRelease = dlsym(lib, "cuDevicePrimaryCtxRelease_v2")
+    if st.cu_DevicePrimaryCtxRelease == null { st.cu_DevicePrimaryCtxRelease = dlsym(lib, "cuDevicePrimaryCtxRelease") }
+    st.cu_CtxSetCurrent           = dlsym(lib, "cuCtxSetCurrent")
+    st.cu_StreamCreate            = dlsym(lib, "cuStreamCreate")
+    st.cu_StreamDestroy           = dlsym(lib, "cuStreamDestroy_v2")
+    if st.cu_StreamDestroy == null { st.cu_StreamDestroy = dlsym(lib, "cuStreamDestroy") }
+    st.cu_StreamSynchronize       = dlsym(lib, "cuStreamSynchronize")
+    st.cu_MemAlloc                = dlsym(lib, "cuMemAlloc_v2")
+    if st.cu_MemAlloc == null { st.cu_MemAlloc = dlsym(lib, "cuMemAlloc") }
+    st.cu_MemFree                 = dlsym(lib, "cuMemFree_v2")
+    if st.cu_MemFree == null { st.cu_MemFree = dlsym(lib, "cuMemFree") }
+    st.cu_MemsetD8                = dlsym(lib, "cuMemsetD8_v2")
+    if st.cu_MemsetD8 == null { st.cu_MemsetD8 = dlsym(lib, "cuMemsetD8") }
+    st.cu_MemcpyHtoD              = dlsym(lib, "cuMemcpyHtoD_v2")
+    st.cu_MemcpyDtoH              = dlsym(lib, "cuMemcpyDtoH_v2")
+    st.cu_MemcpyHtoDAsync         = dlsym(lib, "cuMemcpyHtoDAsync_v2")
+    st.cu_MemcpyDtoHAsync         = dlsym(lib, "cuMemcpyDtoHAsync_v2")
+    st.cu_ModuleLoadData          = dlsym(lib, "cuModuleLoadData")
+    st.cu_ModuleLoadDataEx        = dlsym(lib, "cuModuleLoadDataEx")
+    st.cu_ModuleUnload            = dlsym(lib, "cuModuleUnload")
+    st.cu_ModuleGetFunction       = dlsym(lib, "cuModuleGetFunction")
+    st.cu_LaunchKernel            = dlsym(lib, "cuLaunchKernel")
+
+    if st.cu_Init == null || st.cu_DeviceGetCount == null || st.cu_DeviceGet == null ||
+       st.cu_DeviceGetAttribute == null || st.cu_DevicePrimaryCtxRetain == null ||
+       st.cu_CtxSetCurrent == null || st.cu_StreamCreate == null || st.cu_StreamSynchronize == null ||
+       st.cu_MemAlloc == null || st.cu_MemFree == null || st.cu_MemcpyHtoD == null ||
+       st.cu_MemcpyDtoH == null || st.cu_ModuleLoadData == null || st.cu_ModuleGetFunction == null ||
+       st.cu_LaunchKernel == null {
+        dlclose(lib); return false
+    }
+
+    let fn_init = st.cu_Init as extern fn(u32) -> i32
+    if fn_init(0u32) != 0 { dlclose(lib); return false }
+
+    var dcnt: i32 = 0i32
+    let fn_cnt = st.cu_DeviceGetCount as extern fn(*i32) -> i32
+    if fn_cnt(&dcnt) != 0 || dcnt <= 0i32 || dev_idx < 0 || dev_idx >= (dcnt as i64) {
+        dlclose(lib); return false
+    }
+
+    var cu_dev: i32 = 0i32
+    let fn_get = st.cu_DeviceGet as extern fn(*i32, i32) -> i32
+    if fn_get(&cu_dev, dev_idx as i32) != 0 { dlclose(lib); return false }
+
+    let fn_attr = st.cu_DeviceGetAttribute as extern fn(*i32, i32, i32) -> i32
+    var cc_maj: i32 = 0i32
+    var cc_min: i32 = 0i32
+    if fn_attr(&cc_maj, 75i32, cu_dev) != 0 || fn_attr(&cc_min, 76i32, cu_dev) != 0 || cc_maj < 6i32 {
+        dlclose(lib); return false
+    }
+
+    if st.cu_DriverGetVersion != null {
+        let fn_dv = st.cu_DriverGetVersion as extern fn(*i32) -> i32
+        fn_dv(&st.cu_drv_ver)
+    }
+    if st.cu_drv_ver <= 0i32 { st.cu_drv_ver = 12000i32 }
+
+    var cu_ctx: u64 = 0u64
+    let fn_ret = st.cu_DevicePrimaryCtxRetain as extern fn(*u64, i32) -> i32
+    let fn_set = st.cu_CtxSetCurrent as extern fn(u64) -> i32
+    if fn_ret(&cu_ctx, cu_dev) != 0 || cu_ctx == 0u64 || fn_set(cu_ctx) != 0 {
+        dlclose(lib); return false
+    }
+
+    var cu_str: u64 = 0u64
+    let fn_sc = st.cu_StreamCreate as extern fn(*u64, u32) -> i32
+    if fn_sc(&cu_str, 1u32) != 0 {
+        if st.cu_DevicePrimaryCtxRelease != null {
+            let fn_rel = st.cu_DevicePrimaryCtxRelease as extern fn(i32) -> i32
+            fn_rel(cu_dev)
+        }
+        dlclose(lib); return false
+    }
+
+    var trap_d: u64 = 0u64
+    let fn_ma = st.cu_MemAlloc as extern fn(*u64, u64) -> i32
+    if fn_ma(&trap_d, 64u64) != 0 || trap_d == 0u64 {
+        dlclose(lib); return false
+    }
+    if st.cu_MemsetD8 != null {
+        let fn_ms = st.cu_MemsetD8 as extern fn(u64, u8, u64) -> i32
+        fn_ms(trap_d, 0u8, 64u64)
+    }
+
+    st.cu_lib      = lib
+    st.cu_dev      = cu_dev
+    st.cu_cc_major = cc_maj
+    st.cu_cc_minor = cc_min
+    st.cu_ctx      = cu_ctx
+    st.cu_stream   = cu_str
+    st.cu_trap_dev = trap_d
+    st.backend     = GPU_BACKEND_NVIDIA
+    st.valid       = 1
+    return true
+}
+
+@allow(mem_all)
+fn gpu_cuda_find_sass_meta(bundle: *const u8, kid: i64, dev_sm: i64, family_f: bool) -> *const u8 {
+    let k_cnt  = gpu_rd32(bundle, 12) as i64
+    let m_cnt  = gpu_rd32(bundle, 20) as i64
+    let m_base = 32 + k_cnt * 24
+    var best: *const u8 = null as *const u8
+    var best_q: i64 = 99
+    var mi: i64 = 0
+    while mi < m_cnt {
+        let m = bundle + m_base + mi * 64
+        if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_NVIDIA {
+            let m_sm = gpu_rd32(m, 8) as i64
+            let m_q  = gpu_rd32(m, 20) as i64
+            if !family_f {
+                if m_sm == dev_sm && (best == null || m_q < best_q) {
+                    best = m; best_q = m_q
+                }
+            } else if m_q == 2 {
+                let ok_fam = (m_sm == 100 && dev_sm >= 100 && dev_sm < 110) ||
+                             (m_sm == 110 && dev_sm >= 110 && dev_sm < 120) ||
+                             (m_sm == 120 && dev_sm >= 120 && dev_sm < 130)
+                if ok_fam { return m }
+            }
+        }
+        mi += 1
+    }
+    return best
+}
+
+@allow(mem_all)
+fn gpu_cuda_find_ptx_meta(bundle: *const u8, kid: i64, dev_sm: i64) -> *const u8 {
+    let k_cnt  = gpu_rd32(bundle, 12) as i64
+    let m_cnt  = gpu_rd32(bundle, 20) as i64
+    let m_base = 32 + k_cnt * 24
+    var best: *const u8 = null as *const u8
+    var best_sm: i64 = -1
+    var mi: i64 = 0
+    while mi < m_cnt {
+        let m = bundle + m_base + mi * 64
+        if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_NVIDIA_PTX {
+            let m_sm = gpu_rd32(m, 8) as i64
+            if m_sm <= dev_sm && m_sm > best_sm {
+                best = m; best_sm = m_sm
+            }
+        }
+        mi += 1
+    }
+    return best
+}
+
+@allow(mem_all)
+fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8, is_ptx: bool, out_mod: *u64) -> i64 {
+    let blob_idx = gpu_rd32(meta, 12) as i64
+    var i: i64 = 0
+    while i < st.cu_mod_cnt {
+        if st.cu_mods[i].bundle == bundle && st.cu_mods[i].blob_idx == blob_idx {
+            *out_mod = st.cu_mods[i].mod_h
+            return GPU_OK
+        }
+        i += 1
+    }
+    let k_cnt    = gpu_rd32(bundle, 12) as i64
+    let m_cnt    = gpu_rd32(bundle, 20) as i64
+    let btbl_off = 32 + k_cnt * 24 + m_cnt * 64
+    let data_off = gpu_rd64(bundle, btbl_off + blob_idx * 16) as i64
+    let img      = bundle + data_off
+
+    var mod_h: u64 = 0u64
+    var rc: i32 = 1i32
+    if is_ptx && st.cu_ModuleLoadDataEx != null {
+        let fn_lde = st.cu_ModuleLoadDataEx as extern fn(*u64, *const u8, u32, *const i32, **void) -> i32
+        rc = fn_lde(&mod_h, img, 0u32, null as *const i32, null as **void)
+    } else {
+        let fn_ld = st.cu_ModuleLoadData as extern fn(*u64, *const u8) -> i32
+        rc = fn_ld(&mod_h, img)
+    }
+    if rc != 0i32 || mod_h == 0u64 { return GPU_ERR_LAUNCH }
+
+    if st.cu_mod_cnt < GPU_CU_MOD_CAP {
+        let ms = st.cu_mod_cnt
+        st.cu_mod_cnt += 1
+        st.cu_mods[ms].bundle   = bundle
+        st.cu_mods[ms].blob_idx = blob_idx
+        st.cu_mods[ms].mod_h    = mod_h
+    }
+    *out_mod = mod_h
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_cuda_select_and_load(st: *GpuRtState, bundle: *const u8, kid: i64, out_fn: *u64, out_meta: **const u8) -> i64 {
+    var fi: i64 = 0
+    while fi < st.cu_fn_cnt {
+        if st.cu_fns[fi].bundle == bundle && st.cu_fns[fi].kid == kid {
+            *out_fn   = st.cu_fns[fi].fn_h
+            *out_meta = st.cu_fns[fi].meta
+            return GPU_OK
+        }
+        fi += 1
+    }
+
+    let dev_sm = (st.cu_cc_major as i64) * 10 + (st.cu_cc_minor as i64)
+    let env_ptx = gpu_getenv("FICSH_GPU_NV_PREFER_PTX")
+    let prefer_ptx = (env_ptx != null && gpu_cstr_eq(env_ptx, "1"))
+    let env_dbg = gpu_getenv("FICSH_GPU_DEBUG")
+    let dbg_nv  = (env_dbg != null && gpu_cstr_eq(env_dbg, "1"))
+
+    var meta: *const u8 = null as *const u8
+    var mod_h: u64 = 0u64
+    var is_ptx = false
+
+    if !prefer_ptx {
+        meta = gpu_cuda_find_sass_meta(bundle, kid, dev_sm, false)
+        if meta == null { meta = gpu_cuda_find_sass_meta(bundle, kid, dev_sm, true) }
+        if meta != null {
+            if gpu_cuda_get_or_load_mod(st, bundle, meta, false, &mod_h) != GPU_OK {
+                if dbg_nv {
+                    gpu_eprint("[ficsh-gpu nvidia] native CUBIN rejected by driver (e.g. Blackwell capmerc); falling back to PTX\n")
+                }
+                meta = null as *const u8
+                mod_h = 0u64
+            }
+        }
+    }
+
+    if meta == null {
+        meta = gpu_cuda_find_ptx_meta(bundle, kid, dev_sm)
+        if meta == null { return GPU_ERR_UNSUPPORTED }
+        is_ptx = true
+        if gpu_cuda_get_or_load_mod(st, bundle, meta, true, &mod_h) != GPU_OK { return GPU_ERR_LAUNCH }
+    }
+
+    let sym_off = gpu_rd32(meta, 44) as i64
+    let fn_gf = st.cu_ModuleGetFunction as extern fn(*u64, u64, *const u8) -> i32
+    var fn_h: u64 = 0u64
+    if fn_gf(&fn_h, mod_h, bundle + sym_off) != 0 || fn_h == 0u64 { return GPU_ERR_LAUNCH }
+
+    if st.cu_fn_cnt < GPU_CU_FN_CAP {
+        let fs = st.cu_fn_cnt
+        st.cu_fn_cnt += 1
+        st.cu_fns[fs].bundle = bundle
+        st.cu_fns[fs].kid    = kid
+        st.cu_fns[fs].fn_h   = fn_h
+        st.cu_fns[fs].meta   = meta
+        st.cu_fns[fs].is_ptx = is_ptx as i64
+    }
+    *out_fn   = fn_h
+    *out_meta = meta
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
+    if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
+    var fn_h: u64 = 0u64
+    var meta: *const u8 = null as *const u8
+    let lrc = gpu_cuda_select_and_load(st, bundle, kid, &fn_h, &meta)
+    if lrc != GPU_OK { return lrc }
+
+    let ka_sz    = gpu_rd32(meta, 16) as i64
+    let trap_off = (gpu_rd32(meta, 24) as i32) as i64
+    let impl_off = (gpu_rd32(meta, 28) as i32) as i64
+    let fixed_wx = gpu_rd32(meta, 32)
+
+    var wg_x = cfg.workgroup.x; var wg_y = cfg.workgroup.y; var wg_z = cfg.workgroup.z
+    if wg_x == 0u32 { wg_x = 64u32 }
+    if wg_y == 0u32 { wg_y = 1u32 }
+    if wg_z == 0u32 { wg_z = 1u32 }
+    if fixed_wx > 0u32 { wg_x = fixed_wx; wg_y = gpu_rd32(meta, 36); wg_z = gpu_rd32(meta, 40) }
+
+    var gx = cfg.grid.x; var gy = cfg.grid.y; var gz = cfg.grid.z
+    if gx == 0u32 { gx = 1u32 }
+    if gy == 0u32 { gy = 1u32 }
+    if gz == 0u32 { gz = 1u32 }
+
+    var ka_need = ka_sz; if ka_need < 16 { ka_need = 16 }
+    if gpu_cuda_ensure_kernarg(st, ka_need) != GPU_OK { return GPU_ERR_ALLOC }
+    gpu_zero(st.cu_ka_ptr, ka_need)
+    if args_len > 0 && args_ptr != null {
+        gpu_memcpy(st.cu_ka_ptr, args_ptr, args_len)
+    }
+    if trap_off >= 0 {
+        if st.cu_MemsetD8 != null {
+            let fn_ms = st.cu_MemsetD8 as extern fn(u64, u8, u64) -> i32
+            fn_ms(st.cu_trap_dev, 0u8, 64u64)
+        }
+        gpu_wr64(st.cu_ka_ptr, trap_off, st.cu_trap_dev)
+    }
+    if impl_off >= 0 {
+        gpu_wr32(st.cu_ka_ptr, impl_off + 0,  wg_x)
+        gpu_wr32(st.cu_ka_ptr, impl_off + 4,  wg_y)
+        gpu_wr32(st.cu_ka_ptr, impl_off + 8,  wg_z)
+        gpu_wr32(st.cu_ka_ptr, impl_off + 12, gx)
+        gpu_wr32(st.cu_ka_ptr, impl_off + 16, gy)
+        gpu_wr32(st.cu_ka_ptr, impl_off + 20, gz)
+    }
+
+    var ka_sz_u64: u64 = ka_sz as u64
+    var extra: [5]*void
+    extra[0] = 1 as *void
+    extra[1] = st.cu_ka_ptr as *void
+    extra[2] = 2 as *void
+    extra[3] = (&ka_sz_u64) as *void
+    extra[4] = null as *void
+
+    let fn_lk = st.cu_LaunchKernel as extern fn(u64, u32, u32, u32, u32, u32, u32, u32, u64, **void, **void) -> i32
+    let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
+    if fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, st.cu_stream, null as **void, &extra[0]) != 0 {
+        return GPU_ERR_LAUNCH
+    }
+    if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
+
+    if trap_off >= 0 {
+        var rec: [64]u8
+        gpu_zero(&rec[0], 64)
+        let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
+        fn_dh(&rec[0], st.cu_trap_dev, 64u64)
+        if gpu_rd32(&rec[0], 0) != 0u32 {
+            gpu_report_trap_and_abort(&rec[0], "nvidia-cuda", false)
+        }
+    }
+    return GPU_OK
+}
+
+// =========================================================================
 // PUBLIC RUNTIME API
 // =========================================================================
 
@@ -2462,12 +2887,18 @@ fn gpu_init(dev_idx: i64) -> GpuDevice {
     var ok = false
     if env_be != null && gpu_cstr_eq(env_be, "amd") {
         ok = gpu_hsa_init(st, dev_idx)
+    } else if env_be != null && gpu_cstr_eq(env_be, "nvidia") {
+        ok = gpu_cuda_init(st, dev_idx)
     } else if env_be != null && gpu_cstr_eq(env_be, "vulkan") {
         ok = gpu_vk_init(st, 0, dev_idx, validate)
     } else if env_be != null && gpu_cstr_eq(env_be, "lavapipe") {
         ok = gpu_vk_init(st, 1, dev_idx, validate)
     } else {
         ok = gpu_hsa_init(st, dev_idx)
+        if !ok {
+            gpu_zero(st as *u8, sizeof(GpuRtState))
+            ok = gpu_cuda_init(st, dev_idx)
+        }
         if !ok {
             gpu_zero(st as *u8, sizeof(GpuRtState))
             ok = gpu_vk_init(st, 0, dev_idx, validate)
@@ -2494,6 +2925,7 @@ fn gpu_backend_name(dev: *const GpuDevice) -> *const u8 {
     if !gpu_is_valid(dev) { return "none" }
     let st = dev.state as *const GpuRtState
     if st.backend == GPU_BACKEND_AMD { return "amd" }
+    if st.backend == GPU_BACKEND_NVIDIA { return "nvidia" }
     if st.backend == GPU_BACKEND_VULKAN {
         if st.vk_is_cpu != 0 { return "lavapipe" }
         return "vulkan"
@@ -2525,6 +2957,9 @@ fn gpu_sync(q: *GpuQueue) -> i64 {
             if fn_qw(st.vk_xfer_q) != 0 { return GPU_ERR_LAUNCH }
         }
         gpu_vk_flush_async_downloads(st, st.vk_tl_val)
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
+        if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
     }
     return GPU_OK
 }
@@ -2593,6 +3028,28 @@ fn gpu_shutdown(dev: *GpuDevice) {
         fn_dd(st.vk_dev, null as *const u8)
         fn_di(st.vk_inst, null as *const u8)
         dlclose(st.vk_lib)
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
+        fn_sy(st.cu_stream)
+        if st.cu_ModuleUnload != null {
+            let fn_mu = st.cu_ModuleUnload as extern fn(u64) -> i32
+            var mi: i64 = 0
+            while mi < st.cu_mod_cnt { fn_mu(st.cu_mods[mi].mod_h); mi += 1 }
+        }
+        if st.cu_trap_dev != 0u64 {
+            let fn_mf = st.cu_MemFree as extern fn(u64) -> i32
+            fn_mf(st.cu_trap_dev)
+        }
+        if st.cu_ka_ptr != null { os_munmap(st.cu_ka_ptr, st.cu_ka_cap) }
+        if st.cu_stream != 0u64 && st.cu_StreamDestroy != null {
+            let fn_sd = st.cu_StreamDestroy as extern fn(u64) -> i32
+            fn_sd(st.cu_stream)
+        }
+        if st.cu_DevicePrimaryCtxRelease != null {
+            let fn_rel = st.cu_DevicePrimaryCtxRelease as extern fn(i32) -> i32
+            fn_rel(st.cu_dev)
+        }
+        dlclose(st.cu_lib)
     } else if st.backend == GPU_BACKEND_AMD {
         let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
         let fn_ed   = st.hsa_executable_destroy as extern fn(u64) -> i32
@@ -2651,6 +3108,11 @@ fn gpu_alloc[T](dev: *GpuDevice, count: i64) -> GpuBuf[T] {
             return b
         }
         b.dev_addr = dptr as u64
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_ma = st.cu_MemAlloc as extern fn(*u64, u64) -> i32
+        var dptr: u64 = 0u64
+        if fn_ma(&dptr, blen as u64) != 0 || dptr == 0u64 { return b }
+        b.dev_addr = dptr
     } else {
         return b
     }
@@ -2680,6 +3142,11 @@ fn gpu_free[T](dev: *GpuDevice, buf: *GpuBuf[T]) {
         if buf.dev_addr != 0u64 {
             let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
             fn_free(buf.dev_addr as *u8)
+        }
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        if buf.dev_addr != 0u64 {
+            let fn_mf = st.cu_MemFree as extern fn(u64) -> i32
+            fn_mf(buf.dev_addr)
         }
     }
     buf.state = null as *u8
@@ -2718,6 +3185,11 @@ fn gpu_upload[T](q: *GpuQueue, dst: *GpuBuf[T], src: []const T) -> i64 {
         if fn_mc(dst.dev_addr as *u8, st.hsa_stg_ptr, bytes as u64) != 0 { return GPU_ERR_COPY }
         return GPU_OK
     }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_hd = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
+        if fn_hd(dst.dev_addr, (&src[0]) as *const u8, bytes as u64) != 0 { return GPU_ERR_COPY }
+        return GPU_OK
+    }
     return GPU_ERR_UNSUPPORTED
 }
 
@@ -2749,6 +3221,11 @@ fn gpu_download[T](q: *GpuQueue, dst: []T, src: *const GpuBuf[T]) -> i64 {
         let fn_mc = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
         if fn_mc(st.hsa_stg_ptr, src.dev_addr as *const u8, bytes as u64) != 0 { return GPU_ERR_COPY }
         gpu_memcpy((&dst[0]) as *u8, st.hsa_stg_ptr, bytes)
+        return GPU_OK
+    }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
+        if fn_dh((&dst[0]) as *u8, src.dev_addr, bytes as u64) != 0 { return GPU_ERR_COPY }
         return GPU_OK
     }
     return GPU_ERR_UNSUPPORTED
@@ -2795,6 +3272,9 @@ fn __ficsh_gpu_launch(
     if st.backend == GPU_BACKEND_AMD {
         return gpu_hsa_launch(st, cfg, bundle, bundle_len, kernel_id, args_ptr, args_len)
     }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        return gpu_cuda_launch(st, cfg, bundle, bundle_len, kernel_id, args_ptr, args_len)
+    }
     return GPU_ERR_UNSUPPORTED
 }
 
@@ -2829,6 +3309,25 @@ fn gpu_device_caps(dev: *GpuDevice, out: *GpuDeviceCaps) -> i64 {
         out.cap_hi      = GPU_CAP_HI_AMD_WMMA_GFX11 | GPU_CAP_HI_COOP_MATRIX_KHR
         return GPU_OK
     }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        out.backend     = GPU_BACKEND_NVIDIA as i32
+        out.api_major   = st.cu_drv_ver / 1000i32
+        out.api_minor   = (st.cu_drv_ver % 1000i32) / 10i32
+        out.sg_size     = 32i32
+        out.min_sg_size = 32i32
+        out.max_sg_size = 32i32
+        var clo = GPU_CAP_LO_F64 | GPU_CAP_LO_F16 | GPU_CAP_LO_I64 | GPU_CAP_LO_I16 | GPU_CAP_LO_I8 |
+                  GPU_CAP_LO_FMA_F32 | GPU_CAP_LO_FMA_F64 | GPU_CAP_LO_BDA_64 | GPU_CAP_LO_ATOMIC_I64_GLOBAL |
+                  GPU_CAP_LO_SUBGROUP_BASIC | GPU_CAP_LO_SUBGROUP_VOTE | GPU_CAP_LO_SUBGROUP_ARITH |
+                  GPU_CAP_LO_SUBGROUP_BALLOT | GPU_CAP_LO_SUBGROUP_SHUFFLE | GPU_CAP_LO_SUBGROUP_SHUFFLE_REL |
+                  GPU_CAP_LO_SUBGROUP_QUAD | GPU_CAP_LO_WAVE32
+        let dev_sm = (st.cu_cc_major as i64) * 10 + (st.cu_cc_minor as i64)
+        if dev_sm >= 61 { clo = clo | GPU_CAP_LO_INT_DOT_4X8 }
+        if dev_sm >= 80 { clo = clo | GPU_CAP_LO_BF16 }
+        out.cap_lo = clo
+        out.cap_hi = 0u64
+        return GPU_OK
+    }
     return GPU_ERR_UNSUPPORTED
 }
 
@@ -2838,6 +3337,11 @@ fn gpu_wait(dev: *GpuDevice, ticket: u64) -> i64 {
     if ticket == 0u64 { return GPU_OK }
     let st = dev.state as *GpuRtState
     if st.backend == GPU_BACKEND_AMD { return GPU_OK }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
+        if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
+        return GPU_OK
+    }
     if st.backend == GPU_BACKEND_VULKAN {
         let rc = gpu_vk_wait_tl(st, ticket)
         if rc != GPU_OK { return rc }
@@ -2984,6 +3488,18 @@ fn gpu_upload_async[T](dev: *GpuDevice, dst: *GpuBuf[T], src: *const u8, nbytes:
         *out_ticket = st.hsa_tl_val
         return GPU_OK
     }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        if st.cu_MemcpyHtoDAsync != null {
+            let fn_hda = st.cu_MemcpyHtoDAsync as extern fn(u64, *const u8, u64, u64) -> i32
+            if fn_hda(dst.dev_addr, src, nbytes as u64, st.cu_stream) != 0 { return GPU_ERR_COPY }
+        } else {
+            let fn_hd = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
+            if fn_hd(dst.dev_addr, src, nbytes as u64) != 0 { return GPU_ERR_COPY }
+        }
+        st.cu_tl_val += 1u64
+        *out_ticket = st.cu_tl_val
+        return GPU_OK
+    }
     if st.backend == GPU_BACKEND_VULKAN {
         let sidx = gpu_vk_acquire_async_slot(dev, st)
         let s = &st.vk_async_slots[sidx]
@@ -3023,6 +3539,18 @@ fn gpu_download_async[T](dev: *GpuDevice, dst: *u8, src: *const GpuBuf[T], nbyte
         gpu_memcpy(dst, st.hsa_stg_ptr, nbytes)
         st.hsa_tl_val += 1u64
         *out_ticket = st.hsa_tl_val
+        return GPU_OK
+    }
+    if st.backend == GPU_BACKEND_NVIDIA {
+        if st.cu_MemcpyDtoHAsync != null {
+            let fn_dha = st.cu_MemcpyDtoHAsync as extern fn(*u8, u64, u64, u64) -> i32
+            if fn_dha(dst, src.dev_addr, nbytes as u64, st.cu_stream) != 0 { return GPU_ERR_COPY }
+        } else {
+            let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
+            if fn_dh(dst, src.dev_addr, nbytes as u64) != 0 { return GPU_ERR_COPY }
+        }
+        st.cu_tl_val += 1u64
+        *out_ticket = st.cu_tl_val
         return GPU_OK
     }
     if st.backend == GPU_BACKEND_VULKAN {

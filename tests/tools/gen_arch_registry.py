@@ -47,6 +47,8 @@ TABLES = {
     "g_gen_ptpos": ("g_gen_ptpos_cnt", "i64", 0),
     "g_tbind_hash": ("g_tbind_cnt", "u64", 0),
     "g_tbind_tid": ("g_tbind_cnt", "i64", 0),
+    "g_tbind_kind": ("g_tbind_cnt", "u8", 0),
+    "g_tbind_val": ("g_tbind_cnt", "i64", 0),
     "g_pfield_hash": ("g_pfield_top", "u64", 0),
     "g_pfield_ptr": ("g_pfield_top", "*u8", 0),
     "g_pfield_len": ("g_pfield_top", "i64", 0),

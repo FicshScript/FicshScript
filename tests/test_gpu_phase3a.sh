@@ -162,7 +162,7 @@ neg_check "sm_52 rejected" "nvidia:sm_52" "minimum supported architecture is Pas
 neg_check "sm_75a rejected" "nvidia:sm_75a" "qualifier is only valid on sm_90a" "$TMP/nv_suite.fsc"
 neg_check "sm_89f rejected" "nvidia:sm_89f" "qualifier is only valid on Blackwell" "$TMP/nv_suite.fsc"
 neg_check "sm_90f rejected" "nvidia:sm_90f" "qualifier is only valid on Blackwell" "$TMP/nv_suite.fsc"
-neg_check "nvidia-ptx deferred" "nvidia-ptx:sm_89" "scheduled for Phase 3B" "$TMP/nv_suite.fsc"
+neg_check "nvidia-ptx sm_50 rejected" "nvidia-ptx:sm_50" "minimum supported architecture is Pascal" "$TMP/nv_suite.fsc"
 
 cat > "$TMP/smem_big.fsc" <<'EOF'
 @kernel(workgroup = [64, 1, 1])

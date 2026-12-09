@@ -1249,7 +1249,22 @@ fn unify_type_pattern(gfi: i64, actual_tid: i64, inferred: *i64, err_pos: i64, a
             skip_type_syntax()
             return
         }
-        // Fixed array `[N]Inner` — skip balanced `[...]` after the already-consumed '['
+        // Fixed array `[N]Inner` — check optional `const N` inference, then skip balanced `[...]`
+        if type_is_array(actual_tid) && tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.RBrack {
+            let at = cur_tok()
+            let ah = fnv1a(at.ptr, at.len)
+            let tcnt = g_gen_tmpls[gfi].tparam_cnt
+            var ti: i64 = 0
+            while ti < tcnt {
+                if g_gen_tmpls[gfi].tparam_hash[ti] == ah && g_gen_tmpls[gfi].tparam_is_const[ti] != 0u8 {
+                    let alen = g_types[actual_tid].count
+                    if inferred[ti] < 0 { inferred[ti] = alen }
+                    else if inferred[ti] != alen { tok_die_from(err_pos, "conflicting inferred array sizes for const generic parameter") }
+                    break
+                }
+                ti += 1
+            }
+        }
         var bdepth: i64 = 1
         let bm = tok_match(g_tok_pos - 1)
         if bm >= 0 { g_tok_pos = bm + 1; bdepth = 0 }
@@ -1495,6 +1510,10 @@ fn lower_inferred_gen_call(gfi: i64, call_pos: i64, out: *ExprVal) {
     while ti < tcnt {
         if inferred[ti] < 0 {
             g_igc_top = ibase
+            if g_gen_tmpls[gfi].tparam_is_const[ti] != 0u8 {
+                tok_die_from(call_pos, "cannot infer const generic argument(s); specify explicit '[...]' arguments")
+                return
+            }
             tok_die_from(call_pos, "cannot infer generic type argument(s); specify explicit '[T]' type arguments")
             return
         }
@@ -1678,19 +1697,8 @@ fn lower_gpu_launch(at_pos: i64, name_pos: i64, out: *ExprVal) {
                 tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
                 return
             }
-            tok_adv() // '['
             var atids2: [8]i64
-            var acnt2: i64 = 0
-            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
-                if acnt2 > 0 {
-                    tok_expect(TokKind.Comma, "expected ',' in generic args")
-                    if tok_kind() == TokKind.RBrack { break }
-                }
-                if acnt2 >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
-                atids2[acnt2] = parse_type()
-                acnt2 += 1
-            }
-            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+            let acnt2 = parse_gen_args(gfi, &atids2[0], k_pos)
             kfi = instantiate_gen_fn(gfi, &atids2[0], acnt2, k_pos)
         } else {
             kfi = func_find_mod(mh, kh)
@@ -1728,19 +1736,8 @@ fn lower_gpu_launch(at_pos: i64, name_pos: i64, out: *ExprVal) {
                 tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
                 return
             }
-            tok_adv() // '['
             var atids: [8]i64
-            var acnt_t: i64 = 0
-            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
-                if acnt_t > 0 {
-                    tok_expect(TokKind.Comma, "expected ',' in generic args")
-                    if tok_kind() == TokKind.RBrack { break }
-                }
-                if acnt_t >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
-                atids[acnt_t] = parse_type()
-                acnt_t += 1
-            }
-            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+            let acnt_t = parse_gen_args(gfi, &atids[0], k_pos)
             kfi = instantiate_gen_fn(gfi, &atids[0], acnt_t, k_pos)
         } else if rk_res.kind == DECL_KIND_FN {
             kfi = func_find_mod(mh, kh)
@@ -1812,6 +1809,10 @@ fn lower_gpu_launch(at_pos: i64, name_pos: i64, out: *ExprVal) {
                     let dst_unk = ir_new_vreg(TID_I64)
                     ir_emit(IROp.ConstI, dst_unk, -1, -1, 0, TID_I64)
                     out.vreg = dst_unk; out.tid = TID_I64
+                    return
+                }
+                if g_gen_tmpls[inferred_gfi].tparam_is_const[ti] != 0u8 {
+                    tok_die_from(k_pos, "cannot infer const generic argument(s) for @kernel in @gpu_launch; specify explicit '[...]' arguments")
                     return
                 }
                 tok_die_from(k_pos, "cannot infer generic type argument(s) for @kernel in @gpu_launch; specify explicit '[T]' type arguments")
@@ -2099,6 +2100,21 @@ fn lower_primary(out: *ExprVal) {
         // Lexical scoping: a visible local binding (parameter, let/var, loop binding) shadows every module-level
         // name (fn, extern fn, generic fn, global var, const, struct, enum, module alias), in call position too.
         let si = fn_find_slot(h)
+        // 0. Check active const generic parameter binding (`const N: u32`) before module lookup
+        if si < 0 {
+            var c_tid: i64 = -1
+            var c_val: i64 = 0
+            if tbind_find_const(h, &c_tid, &c_val) {
+                let dst_c = ir_new_vreg(c_tid)
+                ir_emit(IROp.ConstI, dst_c, -1, -1, c_val, c_tid)
+                out.vreg = dst_c
+                out.tid = c_tid
+                out.is_lval = 0
+                out.slot_idx = -1
+                out.is_const = 1
+                return
+            }
+        }
         // Every other name goes through the one resolution rule (frontend/resolve.fsc): the own module, then its
         // direct imports, then every other loaded module; two candidates at one level is an error. The next
         // token says which readings fit (`S {` struct literal, `G[` generic, `E.` enum or module alias).
@@ -2146,19 +2162,15 @@ fn lower_primary(out: *ExprVal) {
             gfi = gen_tmpl_find_mod(1, rv.mh, h)
         }
         if gsi >= 0 || gfi >= 0 {
-            tok_adv() // '['
-            var atids: [8]i64
-            var acnt: i64 = 0
-            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
-                if acnt > 0 {
-                    tok_expect(TokKind.Comma, "expected ',' in generic args")
-                    if tok_kind() == TokKind.RBrack { break }
-                }
-                if acnt >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
-                atids[acnt] = parse_type()
-                acnt += 1
+            var pick_tmpl = gsi
+            if gsi >= 0 && gfi >= 0 {
+                let bm_p = tok_match(g_tok_pos)
+                if bm_p >= 0 && g_toks[bm_p + 1].kind == TokKind.LParen { pick_tmpl = gfi }
+            } else if gsi < 0 {
+                pick_tmpl = gfi
             }
-            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+            var atids: [8]i64
+            let acnt = parse_gen_args(pick_tmpl, &atids[0], name_pos)
             if gsi >= 0 && tok_kind() == TokKind.LBrace {
                 let stid = instantiate_gen_struct(gsi, &atids[0], acnt, name_pos)
                 lower_struct_lit(g_types[stid].count, out)
@@ -2260,19 +2272,15 @@ fn lower_primary(out: *ExprVal) {
                         let gsi2 = gen_tmpl_find_mod(0, mh, mnh)
                         let gfi2 = gen_tmpl_find_mod(1, mh, mnh)
                         if gsi2 >= 0 || gfi2 >= 0 {
-                            tok_adv() // '['
-                            var atids2: [8]i64
-                            var acnt2: i64 = 0
-                            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
-                                if acnt2 > 0 {
-                                    tok_expect(TokKind.Comma, "expected ',' in generic args")
-                                    if tok_kind() == TokKind.RBrack { break }
-                                }
-                                if acnt2 >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
-                                atids2[acnt2] = parse_type()
-                                acnt2 += 1
+                            var pick_tmpl2 = gsi2
+                            if gsi2 >= 0 && gfi2 >= 0 {
+                                let bm_p2 = tok_match(g_tok_pos)
+                                if bm_p2 >= 0 && g_toks[bm_p2 + 1].kind == TokKind.LParen { pick_tmpl2 = gfi2 }
+                            } else if gsi2 < 0 {
+                                pick_tmpl2 = gfi2
                             }
-                            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+                            var atids2: [8]i64
+                            let acnt2 = parse_gen_args(pick_tmpl2, &atids2[0], name_pos)
                             if gsi2 >= 0 && tok_kind() == TokKind.LBrace {
                                 let stid2 = instantiate_gen_struct(gsi2, &atids2[0], acnt2, name_pos)
                                 lower_struct_lit(g_types[stid2].count, out)

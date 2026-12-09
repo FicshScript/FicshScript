@@ -15,6 +15,7 @@ Performs Level 2A..2D static verification with zero external NVIDIA SDK dependen
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -522,13 +523,100 @@ def self_test() -> int:
     ins61 = decode_sm6x_text(buf61, 61, errs)
     assert len(ins61) == 3 and ins61[0]["mnem"] == "S2R" and ins61[1]["mnem"] == "EXIT" and ins61[2]["mnem"] == "NOP", errs
     assert not errs, f"self_test errors: {errs}"
+    # 5. PTX validator self-test
+    sample_ptx = """.version 7.8
+.target sm_89
+.address_size 64
+.visible .entry vec_add(.param .align 8 .b8 __fp0[16], .param .u64 __ficsh_trap)
+{
+\t.reg .b32 %r<4>;
+\t.reg .b64 %rd<4>;
+\t.reg .b32 %ts<8>, %r_poison, %r_wd;
+\t.reg .b64 %td<4>;
+\t.reg .pred %tp<4>;
+\tmov.u32 %r_poison, 0;
+\tmov.u32 %r_wd, 1000;
+BB_0:
+\tsub.s32 %r_wd, %r_wd, 1;
+\tsetp.le.s32 %tp0, %r_wd, 0;
+\t@%tp0 bra L_AU_0;
+\texit;
+L_AU_0:
+\tld.param.u64 %td0, [__ficsh_trap];
+\tatom.global.cas.b32 %ts0, [%td0], 0, 1;
+\tmembar.sys;
+\texit;
+}
+"""
+    p_errs = verify_ptx_text(sample_ptx, expect_sm=89, expect_qual="base", require_watchdog=True)
+    assert not p_errs, f"PTX self-test failed: {p_errs}"
     print("verify_nv_cubin.py: self-test OK")
     return 0
+
+
+def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False):
+    errs = []
+    m_ver = re.search(r"^\s*\.version\s+(\d+\.\d+)", txt, re.M)
+    m_tgt = re.search(r"^\s*\.target\s+(sm_\d+[af]?)", txt, re.M)
+    m_asz = re.search(r"^\s*\.address_size\s+(\d+)", txt, re.M)
+    if not m_ver:
+        errs.append("PTX missing .version directive")
+    if not m_tgt:
+        errs.append("PTX missing .target sm_XX directive")
+    else:
+        tgt_s = m_tgt.group(1)
+        qual = "a" if tgt_s.endswith("a") else ("f" if tgt_s.endswith("f") else "base")
+        sm_num = int(tgt_s[3:-1] if qual != "base" else tgt_s[3:])
+        if sm_num not in EXPECTED_PARAM_BASE:
+            errs.append(f"PTX unsupported SM target {tgt_s}")
+        if expect_sm is not None and sm_num != expect_sm:
+            errs.append(f"PTX .target sm_{sm_num} != expected sm_{expect_sm}")
+        if expect_qual is not None and qual != expect_qual:
+            errs.append(f"PTX qualifier '{qual}' != expected '{expect_qual}'")
+    if not m_asz or m_asz.group(1) != "64":
+        errs.append("PTX missing .address_size 64")
+
+    entries = re.findall(r"\.visible\s+\.entry\s+([A-Za-z0-9_.$]+)\s*\(", txt)
+    if not entries:
+        errs.append("PTX contains no .visible .entry kernels")
+
+    depth = 0
+    for ch in txt:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                errs.append("PTX unmatched '}'")
+                break
+    if depth != 0:
+        errs.append("PTX unclosed '{' block")
+
+    if require_watchdog and ("%r_wd" not in txt or "__ficsh_trap" not in txt):
+        errs.append("PTX --require-watchdog failed: missing %r_wd loop guard or __ficsh_trap store")
+    return errs
+
+
+def verify_ptx_file(path: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        txt = f.read()
+    errs = verify_ptx_text(txt, expect_sm, expect_qual, require_watchdog)
+    if not errs:
+        ptxas = shutil.which("ptxas")
+        if ptxas and expect_sm is not None:
+            m_tgt = re.search(r"^\s*\.target\s+(sm_\d+[af]?)", txt, re.M)
+            if m_tgt:
+                cp = subprocess.run([ptxas, "-arch", m_tgt.group(1), path, "-o", "/dev/null"],
+                                    capture_output=True, text=True)
+                if cp.returncode != 0:
+                    errs.append(f"ptxas validation failed: {cp.stderr.strip()}")
+    return errs
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("cubin", nargs="?")
+    ap.add_argument("--ptx", action="store_true", help="verify input as PTX text instead of CUBIN ELF64")
     ap.add_argument("--expect-sm", type=int, default=None)
     ap.add_argument("--expect-qual", choices=["base", "a", "f"], default=None)
     ap.add_argument("--require-serial", action="store_true")
@@ -539,14 +627,19 @@ def main() -> int:
     if args.self_test:
         return self_test()
     if not args.cubin:
-        ap.error("cubin path required unless --self-test")
+        ap.error("input path required unless --self-test")
 
-    errs = verify_cubin(args.cubin, args.expect_sm, args.expect_qual, args.require_serial, args.require_watchdog)
+    if args.ptx:
+        errs = verify_ptx_file(args.cubin, args.expect_sm, args.expect_qual, args.require_watchdog)
+        label = "PTX_VERIFY"
+    else:
+        errs = verify_cubin(args.cubin, args.expect_sm, args.expect_qual, args.require_serial, args.require_watchdog)
+        label = "CUBIN_VERIFY"
     if errs:
         for e in errs:
-            print(f"CUBIN_VERIFY_FAIL: {e}", file=sys.stderr)
+            print(f"{label}_FAIL: {e}", file=sys.stderr)
         return 1
-    print(f"CUBIN_VERIFY_OK: {args.cubin}")
+    print(f"{label}_OK: {args.cubin}")
     return 0
 
 
