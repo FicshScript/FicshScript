@@ -591,5 +591,18 @@ expect_err_msg esc_chr_hexz  'invalid hex escape' "fn main() -> i64 { let c = '\
 expect_err_msg const_str_num 'cannot use aggregate or string' 'const S = "hi"\nconst X = S + 1\nfn main() -> i64 { return X }'
 echo "  ok: generic inference, local array literals, [..] shorthands, []const T, \\xHH, const strings, and Option-2 diagnostics"
 
+# ---------------------------------------------------------------------------
+# Generic-instance keys stay out of the identifier hash space: template 111 with type id 107 used to hash
+# exactly like "ok", so `if ok {` (here, inside the runtime source) parsed as a struct literal
+# ---------------------------------------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$ROOT/benchmarks/gen_generic_stress.py" --templates 100 --instances 50 -o "$TMP/gen_keys.fsc"
+    if ! "$FICSHC" -O2 -I "$ROOT" "$TMP/gen_keys.fsc" -o "$TMP/gen_keys" > "$TMP/gen_keys.out" 2>&1; then
+        echo "FAIL: a generic-instance key collided with an identifier's name hash"; cat "$TMP/gen_keys.out"; exit 1
+    fi
+    "$TMP/gen_keys" > /dev/null
+    echo "  ok: generic-instance keys do not collide with identifier name hashes (100 templates x 50 instances)"
+fi
+
 rm -rf "$TMP"
 echo "All Compiler Language Fixes & Scaling Limits tests passed."
