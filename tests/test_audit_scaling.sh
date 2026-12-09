@@ -11,6 +11,9 @@
 # per-function budget the flow audit must be skipped soundly (informational note, no proofs, no errors,
 # runtime checks kept) so audit work and memory stay linear. Gates on the deterministic --audit-stats work
 # counters, not on wall time; peak RSS is checked when python3 is available.
+# A function with more than 255 allocation ids (the AidSet capacity) is skipped the same way, whatever its size
+# (section 6); the budget sections therefore keep their allocation ids under 255 (the groups past ALLOCS reuse
+# one shared allocation) so they still reach the state budget.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="${FICSHC:-$ROOT/build/ficshc}"
@@ -23,18 +26,27 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); }
 bad() { echo "FAIL [audit-scaling]: $1"; FAIL=$((FAIL + 1)); }
 
-# gen <N> <file>: same shape as the research repro (audit_scaling_gen.py <N> one)
+# gen <N> <file> [<ALLOCS>]: same shape as the research repro (audit_scaling_gen.py <N> one). With ALLOCS < N only
+# the first ALLOCS groups allocate (and free) their own block; the rest use one shared block `pb`, so the function
+# keeps growing in blocks and pointer slots while needing only ALLOCS + 1 allocation ids.
 gen() {
-    awk -v n="$1" 'BEGIN {
+    awk -v n="$1" -v allocs="${3:-$1}" 'BEGIN {
         print "import std.io"; print "import std.mem"; print ""
         print "fn big(x: i64) -> i64 {"; print "    var acc: i64 = 0"
+        if (allocs < n) print "    let pb = heap_alloc(16) as *i64"
         for (i = 0; i < n; i++) {
             printf "    var v%d: i64 = x + %d\n", i, i
-            printf "    let p%d = heap_alloc(16) as *i64\n", i
-            printf "    if p%d != null { p%d[0] = v%d; acc += p%d[0]; heap_free(p%d as *u8) }\n", i, i, i, i, i
+            if (i < allocs) {
+                printf "    let p%d = heap_alloc(16) as *i64\n", i
+                printf "    if p%d != null { p%d[0] = v%d; acc += p%d[0]; heap_free(p%d as *u8) }\n", i, i, i, i, i
+            } else {
+                printf "    let p%d = pb\n", i
+                printf "    if p%d != null { p%d[0] = v%d; acc += p%d[0] }\n", i, i, i, i
+            }
             printf "    if acc > %d { v%d += 1 }\n", i * 7, i
             printf "    acc += v%d\n", i
         }
+        if (allocs < n) print "    heap_free(pb as *u8)"
         print "    return acc"; print "}"
         print "fn main() -> i32 { io_print_i64(big(3)); return 0 }"
     }' > "$2"
@@ -47,8 +59,8 @@ stat_of() { # stat_of <stats file> <label>
 N=800
 N4=3200
 gen 60 "$TMP/small.fsc"
-gen "$N" "$TMP/n1.fsc"
-gen "$N4" "$TMP/n4.fsc"
+gen "$N" "$TMP/n1.fsc" 200
+gen "$N4" "$TMP/n4.fsc" 200
 
 # 1. Below the budget: the function is audited normally (no note, fixed-point work grows with its size)
 "$FICSHC" --check --audit-stats "$TMP/small.fsc" > "$TMP/small.out" 2>&1 || bad "small case failed: $(cat "$TMP/small.out")"
@@ -60,7 +72,7 @@ if [ -n "$SW" ] && [ "$SW" -gt 10000 ]; then ok; else bad "small function was no
 for t in n1 n4; do
     "$FICSHC" --check --audit-stats "$TMP/$t.fsc" > "$TMP/$t.out" 2>&1 || bad "$t --check failed: $(cat "$TMP/$t.out")"
     if [ "$(stat_of "$TMP/$t.out" "over-budget functions")" = "1" ]; then ok; else bad "$t: expected exactly 1 over-budget function"; fi
-    if grep -q "note \[fn big:.*\[mem_audit_budget\]" "$TMP/$t.out"; then ok; else bad "$t: missing budget note"; fi
+    if grep -q "note \[fn big:.*\[mem_audit_budget\]: function too large" "$TMP/$t.out"; then ok; else bad "$t: missing state-budget note"; fi
 done
 W1=$(stat_of "$TMP/n1.out" "total audit work units")
 W4=$(stat_of "$TMP/n4.out" "total audit work units")
@@ -104,6 +116,30 @@ print(ru.ru_maxrss // 1024 if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0 else 
 ' "$FICSHC" "$TMP/n4.fsc")
     if [ "$RSS" -gt 0 ] && [ "$RSS" -lt 500 ]; then ok; else bad "peak RSS at 4N = ${RSS} MiB (limit 500)"; fi
 fi
+
+# 6. More than 255 allocation ids (the AidSet capacity): the function is skipped however small it is. Without this
+# the set silently forgot every allocation past the 255th, so a use-after-free could be proven live and its check
+# deleted (tests/mem_adversary/06_heap_aliases/bug_13_aidset_overflow_uaf_300_ids.fsc covers that bug end to end).
+gen 255 "$TMP/cap255.fsc"
+gen 256 "$TMP/cap256.fsc"
+"$FICSHC" --check --audit-stats "$TMP/cap255.fsc" > "$TMP/cap255.out" 2>&1 || bad "255 allocation ids failed: $(cat "$TMP/cap255.out")"
+if [ "$(stat_of "$TMP/cap255.out" "flow-audited functions")" -ge 1 ] && [ "$(stat_of "$TMP/cap255.out" "allocation-id-cap fns")" = "0" ] &&
+   ! grep -q "mem_audit_budget" "$TMP/cap255.out"; then ok; else bad "255 allocation ids must still be flow-audited: $(head -n 5 "$TMP/cap255.out")"; fi
+"$FICSHC" --check --audit-stats "$TMP/cap256.fsc" > "$TMP/cap256.out" 2>&1 || bad "256 allocation ids failed: $(cat "$TMP/cap256.out")"
+if [ "$(stat_of "$TMP/cap256.out" "allocation-id-cap fns")" = "1" ] && [ "$(stat_of "$TMP/cap256.out" "over-budget functions")" = "1" ]; then ok; else bad "256 allocation ids must be skipped: $(cat "$TMP/cap256.out")"; fi
+if grep -q "note \[fn big:.*\[mem_audit_budget\]: function has too many allocation sites.*256 allocation ids, at most 255" "$TMP/cap256.out"; then ok; else bad "missing allocation-id-cap note"; fi
+if "$FICSHC" -O2 --mem-warnings-as-errors --mem-report "$TMP/cap256.fsc" -o "$TMP/cap256.bin" > "$TMP/cap256_full.out" 2>&1; then ok; else bad "--mem-warnings-as-errors failed on an allocation-id-cap function: $(cat "$TMP/cap256_full.out")"; fi
+if grep -q "fn big : static audit skipped (256 allocation ids > 255" "$TMP/cap256_full.out"; then ok; else bad "--mem-report does not list the allocation-id-cap function"; fi
+"$FICSHC" -O2 --no-mem-audit "$TMP/cap256.fsc" -o "$TMP/cap256_ref.bin" > /dev/null 2>&1
+if [ -x "$TMP/cap256.bin" ] && [ -x "$TMP/cap256_ref.bin" ] && [ "$("$TMP/cap256.bin")" = "$("$TMP/cap256_ref.bin")" ]; then ok; else bad "allocation-id-cap program produced wrong output"; fi
+if "$FICSHC" --check --mem-strict-static "$TMP/cap256.fsc" > "$TMP/cap256_ss.out" 2>&1; then
+    bad "--mem-strict-static accepted a function the audit could not check"
+elif grep -q "error \[fn big:.*\[mem_audit_budget\]: function has too many allocation sites" "$TMP/cap256_ss.out"; then
+    ok
+else
+    bad "--mem-strict-static failed without the allocation-id-cap error: $(cat "$TMP/cap256_ss.out")"
+fi
+if "$FICSHC" --check --diagnostics=json "$TMP/cap256.fsc" 2>/dev/null | grep -q '"severity":"note","code":"mem_audit_budget"'; then ok; else bad "missing JSON allocation-id-cap note"; fi
 
 rm -rf "$TMP"
 echo "Static Auditor Scaling Suite: $PASS passed, $FAIL failed (N=$N: $W1 units, 4N=$N4: $W4 units)"

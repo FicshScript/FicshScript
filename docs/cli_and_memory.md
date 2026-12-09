@@ -59,6 +59,8 @@ A skipped function is not verified statically, but it is not trusted either:
 - `--mem-report` lists the skipped functions under `static audit skipped` (JSON kind `audit_budget`).
 - Whole-program proofs that need every function audited without warnings (closed-ownership and paired-unique proofs) are turned off for a program that contains a skipped function.
 
+A function with more than 255 allocation sites (allocation ids; `MA_AIDSET_MAX_IDS` in `compiler/audit/state.fsc`) is skipped the same way, however small its state would be. The audit tracks which allocations a pointer may refer to in a fixed 256-bit set, so it cannot represent a 256th allocation; keeping it audited would let it forget that allocation and delete the use-after-free check on it. The note reads `function has too many allocation sites for the static memory audit: 302 allocation ids, at most 255 per function can be tracked` (same `mem_audit_budget` code, `--mem-strict-static` error, `--mem-report` listing and JSON note), and `--audit-stats` counts these functions on its `allocation-id-cap fns` line (they are also included in `over-budget functions`). Functions with up to 255 allocation ids are audited exactly as before. Splitting the function, or moving allocations into helper functions, brings it back under the limit.
+
 `--audit-stats` prints deterministic audit work counters (IR instructions scanned, block visits, CFG edge merges, state cells loaded and merged, per-block state bytes, and the most expensive function). They depend only on the input, so CI can gate on them instead of wall time (see `tests/test_audit_scaling.sh`).
 
 ### Annotating Custom Allocators and Wrappers
