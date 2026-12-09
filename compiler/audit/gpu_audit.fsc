@@ -1,0 +1,345 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Static Barrier-Divergence, Thread-Bounds & Shared-Init Auditor
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import opt.common
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+@inline(always)
+fn gpu_audit_pdom(a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 || a >= g_gcfg_bb_cnt || b >= g_gcfg_bb_cnt { return false }
+    return g_gcfg_ptin[a] > 0 && g_gcfg_ptin[b] > 0 &&
+           g_gcfg_ptin[a] <= g_gcfg_ptin[b] && g_gcfg_ptout[b] <= g_gcfg_ptout[a]
+}
+
+fn gpu_audit_unwrap_cast(v: i64, def_idx: *i64) -> i64 {
+    var cur = v
+    var g: i64 = 0
+    while cur >= 0 && g < 4 {
+        let di = def_idx[cur]
+        if di < 0 { break }
+        if g_ir[di].op == IROp.Cast || g_ir[di].op == IROp.Mov {
+            cur = g_ir[di].a
+            g += 1
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+fn gpu_audit_kernel_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { return }
+
+    let f      = &g_funcs[fi]
+    let m      = &g_gpu_fn_meta[fi]
+    let start  = f.ir_start
+    let cnt    = f.ir_count
+    let vc     = f.vreg_count
+    let scnt   = f.slot_count
+    let sstart = f.slot_start
+    let has_div = (m.div_cnt == vc)
+
+    let bb_div_ctrl = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    let vis_mark    = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    let q_buf       = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    var b: i64 = 0
+    while b < bb_cnt {
+        bb_div_ctrl[b] = 0u8
+        vis_mark[b] = 0u8
+        b += 1
+    }
+
+    // 1. Divergent control-flow propagation for @barrier_workgroup() audit
+    b = 0
+    while b < bb_cnt {
+        let ks = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        if ke > ks {
+            let last = &g_ir[start + ke - 1]
+            let lop = last.op
+            var is_div_br: bool = false
+            if lop == IROp.BrZ || lop == IROp.BrNZ || lop == IROp.Switch {
+                if has_div && last.a >= 0 && last.a < vc {
+                    let dv = g_gpu_vreg_div[m.div_start + last.a] as i64
+                    if dv > DIV_WG_UNIFORM { is_div_br = true }
+                }
+            }
+            if is_div_br {
+                var vi: i64 = 0
+                while vi < bb_cnt { vis_mark[vi] = 0u8; vi += 1 }
+                var qh: i64 = 0
+                var qt: i64 = 0
+                let soff = g_gcfg_succ_off[b]
+                let sc   = g_gcfg_succ_cnt[b]
+                var si0: i64 = 0
+                while si0 < sc {
+                    let s = g_gcfg_succ_to[soff + si0]
+                    if s != b && !gpu_audit_pdom(s, b) && vis_mark[s] == 0u8 {
+                        vis_mark[s] = 1u8
+                        q_buf[qt] = s
+                        qt += 1
+                    }
+                    si0 += 1
+                }
+                while qh < qt {
+                    let u = q_buf[qh]
+                    qh += 1
+                    bb_div_ctrl[u] = 1u8
+                    let usoff = g_gcfg_succ_off[u]
+                    let usc   = g_gcfg_succ_cnt[u]
+                    var usi: i64 = 0
+                    while usi < usc {
+                        let v2 = g_gcfg_succ_to[usoff + usi]
+                        if v2 != b && !gpu_audit_pdom(v2, b) && vis_mark[v2] == 0u8 {
+                            vis_mark[v2] = 1u8
+                            q_buf[qt] = v2
+                            qt += 1
+                        }
+                        usi += 1
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    // 2. Non-negative integer upper bounds (v_hi), constants (v_cval), and def_idx
+    var vc_sz = vc + 1
+    if vc_sz < 1 { vc_sz = 1 }
+    let v_hi    = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    let v_cval  = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    let def_idx = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    var v: i64 = 0
+    while v < vc_sz {
+        v_hi[v] = -1
+        v_cval[v] = -1
+        def_idx[v] = -1
+        v += 1
+    }
+
+    let wg_x = f.gpu_wg_x
+    let wg_y = f.gpu_wg_y
+    let wg_z = f.gpu_wg_z
+
+    // Seed constants, coords, and def_idx in RPO
+    var r: i64 = 0
+    while r < g_gcfg_rpo_cnt {
+        let bb = g_gcfg_rpo[r]
+        var k = g_gcfg_bb_start[bb]
+        let ke = g_gcfg_bb_end[bb]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                let d = inst.dst
+                def_idx[d] = start + k
+                if op == IROp.ConstI && inst.imm >= 0 {
+                    v_cval[d] = inst.imm
+                    v_hi[d]   = inst.imm
+                } else if op == IROp.GpuWorkitemId && wg_x > 0 {
+                    if inst.imm == GPU_WID_LOCAL_X { v_hi[d] = wg_x - 1 }
+                    else if inst.imm == GPU_WID_LOCAL_Y && wg_y > 0 { v_hi[d] = wg_y - 1 }
+                    else if inst.imm == GPU_WID_LOCAL_Z && wg_z > 0 { v_hi[d] = wg_z - 1 }
+                    else if inst.imm == GPU_WID_LOCAL_LINEAR && wg_y > 0 && wg_z > 0 { v_hi[d] = wg_x * wg_y * wg_z - 1 }
+                } else if op == IROp.GpuSubgroupInfo && inst.imm == GPU_SG_LANE {
+                    v_hi[d] = 31
+                } else if op == IROp.Cast || op == IROp.Mov {
+                    if inst.a >= 0 && inst.a < vc && v_hi[inst.a] >= 0 {
+                        v_hi[d]   = v_hi[inst.a]
+                        v_cval[d] = v_cval[inst.a]
+                    }
+                } else if op == IROp.And && inst.a >= 0 && inst.b >= 0 {
+                    if v_cval[inst.b] >= 0 { v_hi[d] = v_cval[inst.b] }
+                    else if v_cval[inst.a] >= 0 { v_hi[d] = v_cval[inst.a] }
+                } else if op == IROp.URem && inst.b >= 0 && v_cval[inst.b] > 0 {
+                    v_hi[d] = v_cval[inst.b] - 1
+                } else if op == IROp.Add && inst.a >= 0 && inst.b >= 0 && v_hi[inst.a] >= 0 && v_hi[inst.b] >= 0 {
+                    if v_hi[inst.a] < 0x3FFFFFFF && v_hi[inst.b] < 0x3FFFFFFF {
+                        v_hi[d] = v_hi[inst.a] + v_hi[inst.b]
+                    }
+                } else if op == IROp.Mul && inst.a >= 0 && inst.b >= 0 && v_hi[inst.a] >= 0 && v_hi[inst.b] >= 0 {
+                    if v_hi[inst.a] < 65536 && v_hi[inst.b] < 65536 {
+                        v_hi[d] = v_hi[inst.a] * v_hi[inst.b]
+                    }
+                }
+            }
+            k += 1
+        }
+        r += 1
+    }
+
+    // Shared memory write-before-read & barrier-safe/bounds-proof pass
+    let sh_wr_cnt = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
+    var si: i64 = 0
+    while si < scnt + 4 { sh_wr_cnt[si] = 0; si += 1 }
+
+    let sh_vslot = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    v = 0
+    while v < vc_sz { sh_vslot[v] = -1; v += 1 }
+
+    // Forward trace @shared address derivation & count writes
+    b = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.GpuLeaShared && inst.dst >= 0 && inst.dst < vc {
+                sh_vslot[inst.dst] = inst.imm
+            } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+                      inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && sh_vslot[inst.a] >= 0 {
+                sh_vslot[inst.dst] = sh_vslot[inst.a]
+            } else if (op == IROp.GpuStoreAS || op == IROp.GpuStoreVecAS || op == IROp.GpuAtomicAS || op == IROp.GpuAsyncCopy) &&
+                      inst.a >= 0 && inst.a < vc && sh_vslot[inst.a] >= 0 && sh_vslot[inst.a] < scnt {
+                sh_wr_cnt[sh_vslot[inst.a]] += 1
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Check @shared reads with zero writes anywhere in kernel
+    var sh_warned = mmap_alloc_buf(scnt + 4, sizeof(u8))
+    si = 0; while si < scnt + 4 { sh_warned[si] = 0u8; si += 1 }
+
+    b = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+
+            if (op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS) &&
+               (inst.imm & 15) == AS_SHARED && inst.a >= 0 && inst.a < vc {
+                let s_i = sh_vslot[inst.a]
+                if s_i >= 0 && s_i < scnt && sh_wr_cnt[s_i] == 0 && sh_warned[s_i] == 0u8 {
+                    sh_warned[s_i] = 1u8
+                    audit_diag(fi, MA_CAT_GPU_SHARED_INIT, false, inst.line,
+                        "@shared variable is read without any write in this kernel (uninitialized LDS)", 0)
+                }
+            }
+
+            if op == IROp.GpuBarrier {
+                let scope = inst.imm & 15
+                if scope == GPU_SCOPE_WORKGROUP {
+                    if bb_div_ctrl[b] != 0u8 {
+                        audit_diag(fi, MA_CAT_GPU_BARRIER, true, inst.line,
+                            "@barrier_workgroup() called under workgroup-divergent control flow (deadlock risk)", 0)
+                    } else {
+                        inst.proof = inst.proof | PRF_GPU_BARRIER_SAFE
+                    }
+                }
+            }
+
+            if op == IROp.BoundsTrap && inst.a >= 0 && inst.b >= 0 && inst.a < vc && inst.b < vc {
+                var proved = false
+                if v_hi[inst.a] >= 0 && v_cval[inst.b] > 0 && v_hi[inst.a] < v_cval[inst.b] {
+                    proved = true
+                } else {
+                    // Check immediate dominating single-pred conditional edge: ult/slt(raw_a, raw_b)
+                    let u_a = gpu_audit_unwrap_cast(inst.a, def_idx)
+                    let u_b = gpu_audit_unwrap_cast(inst.b, def_idx)
+                    var cur_b = b
+                    var hop: i64 = 0
+                    while !proved && hop < 8 {
+                        if g_gcfg_pred_cnt[cur_b] != 1 {
+                            let id = g_gcfg_idom[cur_b]
+                            if id < 0 || id == cur_b { break }
+                            cur_b = id
+                            hop += 1
+                            continue
+                        }
+                        let p = g_gcfg_pred_from[g_gcfg_pred_off[cur_b]]
+                        let pks = g_gcfg_bb_start[p]
+                        let pke = g_gcfg_bb_end[p]
+                        if pke > pks {
+                            let br = &g_ir[start + pke - 1]
+                            if (br.op == IROp.BrZ || br.op == IROp.BrNZ || br.op == IROp.GpuBrUniform) &&
+                               br.a >= 0 && br.a < vc && def_idx[br.a] >= 0 {
+                                let tgt_true = (br.op == IROp.BrNZ) || (br.op == IROp.GpuBrUniform && br.aux == GPU_BRU_NZ)
+                                let is_br_target = (g_gcfg_bb_lbl[cur_b] == br.imm)
+                                if tgt_true == is_br_target {
+                                    let cmp = &g_ir[def_idx[br.a]]
+                                    if cmp.op == IROp.ULt || (cmp.op == IROp.SLt && v_hi[inst.a] >= 0) {
+                                        let ca = gpu_audit_unwrap_cast(cmp.a, def_idx)
+                                        let cb = gpu_audit_unwrap_cast(cmp.b, def_idx)
+                                        if ca == u_a && (cb == u_b || (cb >= 0 && u_b >= 0 && cb < vc && u_b < vc && v_cval[cb] >= 0 && v_cval[cb] == v_cval[u_b])) {
+                                            proved = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cur_b = g_gcfg_idom[cur_b]
+                        if cur_b < 0 || cur_b == p { break }
+                        hop += 1
+                    }
+                }
+                if proved {
+                    inst.proof = inst.proof | PRF_INBOUNDS | PRF_GPU_BOUNDS_THREAD
+                }
+            }
+
+            k += 1
+        }
+        b += 1
+    }
+
+    sys_munmap(sh_warned, align_up(scnt + 4, 4096))
+    sys_munmap(sh_vslot as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(sh_wr_cnt as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
+    sys_munmap(def_idx as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(v_cval as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(v_hi as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(q_buf as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(vis_mark, align_up(bb_cnt + 4, 4096))
+    sys_munmap(bb_div_ctrl, align_up(bb_cnt + 4, 4096))
+}
+
+fn gpu_audit_program() {
+    if g_gpu_fn_cnt <= 0 || g_mem_audit == 0 { return }
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            gpu_audit_kernel_fn(fi)
+        }
+        fi += 1
+    }
+    if g_audit_errors > 0 {
+        if g_diag_json == 0 {
+            eprint_cstr("ficshc: GPU static audit failed with ")
+            eprint_i64(g_audit_errors)
+            eprint_cstr(" error(s) (pass --no-mem-audit or @allow(...) to bypass)\n")
+        }
+        sys_exit(1)
+    }
+}

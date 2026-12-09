@@ -36,6 +36,16 @@ fn atomic_validate_ptr_tid(ptr_tid: i64, allow_ptr_elem: bool, require_mut: bool
         return elem
     }
     let k = g_types[elem].kind
+    if g_cur_exec_domain != 0 {
+        let as_id = type_addr_space(ptr_tid)
+        if as_id != AS_GLOBAL && as_id != AS_SHARED {
+            tok_die_from(arg_pos, "GPU atomic intrinsic requires a '*global T' or '*shared T' pointer")
+        }
+        if k == TypeKind.I32 || k == TypeKind.U32 || k == TypeKind.I64 || k == TypeKind.U64 {
+            return elem
+        }
+        tok_die_from(arg_pos, "GPU atomic intrinsic requires 32-bit or 64-bit integer element (i32, u32, i64, u64)")
+    }
     if k == TypeKind.I8 || k == TypeKind.U8 || k == TypeKind.Bool ||
        k == TypeKind.I16 || k == TypeKind.U16 ||
        k == TypeKind.I32 || k == TypeKind.U32 ||
@@ -50,6 +60,19 @@ fn atomic_validate_ptr_tid(ptr_tid: i64, allow_ptr_elem: bool, require_mut: bool
     }
     tok_die_from(arg_pos, "atomic arithmetic/bitwise fetch operation requires 8/16/32/64-bit integer element")
     return TID_I64
+}
+
+fn gpu_atomic_pack_imm(subop: i64, ord: i64, ptr_tid: i64) -> i64 {
+    let as_id = type_addr_space(ptr_tid)
+    var scope = GPU_SCOPE_DEVICE
+    if as_id == AS_SHARED { scope = GPU_SCOPE_WORKGROUP }
+    return (subop & 255) | ((ord & 15) << 8) | ((scope & 15) << 12) | ((as_id & 15) << 16)
+}
+
+fn gpu_is_sg_val_tid(tid: i64) -> bool {
+    if g_arch_on != 0 && arch_is_flex(tid) { arch_note(tid); return true }
+    return tid == TID_I32 || tid == TID_U32 || tid == TID_F32 ||
+           tid == TID_I64 || tid == TID_U64 || tid == TID_F64
 }
 
 fn parse_atomic_ord_tag() -> i64 {
@@ -561,7 +584,11 @@ fn lower_at_intrinsic(out: *ExprVal) {
         let ord = parse_atomic_ord_tag()
         atomic_check_ord_fence(ord, ord_pos)
         tok_expect(TokKind.RParen, "expected ')' after @atomic_fence")
-        ir_emit(IROp.AtomicFence, -1, -1, -1, ord, TID_VOID)
+        if g_cur_exec_domain != 0 {
+            ir_emit(IROp.GpuFence, -1, -1, -1, ord | (GPU_SCOPE_DEVICE << 8), TID_VOID)
+        } else {
+            ir_emit(IROp.AtomicFence, -1, -1, -1, ord, TID_VOID)
+        }
         out.vreg = -1; out.tid = TID_VOID
         return
     }
@@ -575,7 +602,12 @@ fn lower_at_intrinsic(out: *ExprVal) {
         atomic_check_ord_load(ord, ord_pos)
         tok_expect(TokKind.RParen, "expected ')' after @atomic_load")
         let dst = ir_new_vreg(elem)
-        ir_emit(IROp.AtomicLoad, dst, ep.vreg, -1, ord, elem)
+        if g_cur_exec_domain != 0 {
+            let ai = ir_emit(IROp.GpuAtomicAS, dst, ep.vreg, -1, gpu_atomic_pack_imm(GPU_ATM_LOAD, ord, ep.tid), elem)
+            g_ir[ai].aux = -1
+        } else {
+            ir_emit(IROp.AtomicLoad, dst, ep.vreg, -1, ord, elem)
+        }
         out.vreg = dst; out.tid = elem
         return
     }
@@ -594,7 +626,12 @@ fn lower_at_intrinsic(out: *ExprVal) {
         let ord = parse_atomic_ord_tag()
         atomic_check_ord_store(ord, ord_pos)
         tok_expect(TokKind.RParen, "expected ')' after @atomic_store")
-        ir_emit(IROp.AtomicStore, -1, ep.vreg, vv, ord, elem)
+        if g_cur_exec_domain != 0 {
+            let ai = ir_emit(IROp.GpuAtomicAS, -1, ep.vreg, vv, gpu_atomic_pack_imm(GPU_ATM_STORE, ord, ep.tid), elem)
+            g_ir[ai].aux = -1
+        } else {
+            ir_emit(IROp.AtomicStore, -1, ep.vreg, vv, ord, elem)
+        }
         out.vreg = -1; out.tid = TID_VOID
         return
     }
@@ -623,16 +660,24 @@ fn lower_at_intrinsic(out: *ExprVal) {
         let fail = parse_atomic_ord_tag()
         atomic_check_ord_cas(succ, fail, succ_pos, succ_end, fail_pos)
         tok_expect(TokKind.RParen, "expected ')' after @atomic_cas")
+        let eas = type_addr_space(eexp.tid)
         let exp_v = ir_new_vreg(elem)
-        ir_emit(IROp.Load, exp_v, eexp.vreg, -1, 0, elem)
+        if eas != AS_HOST { ir_emit(IROp.GpuLoadAS, exp_v, eexp.vreg, -1, eas, elem) }
+        else              { ir_emit(IROp.Load, exp_v, eexp.vreg, -1, 0, elem) }
         let old_v = ir_new_vreg(elem)
-        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
-        g_ir[ci].aux = dv
+        if g_cur_exec_domain != 0 {
+            let ci = ir_emit(IROp.GpuAtomicAS, old_v, ep.vreg, exp_v, gpu_atomic_pack_imm(GPU_ATM_CAS, succ, ep.tid), elem)
+            g_ir[ci].aux = dv
+        } else {
+            let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+            g_ir[ci].aux = dv
+        }
         let ok_v = ir_new_vreg(TID_BOOL)
         ir_emit(IROp.Eq, ok_v, old_v, exp_v, 0, TID_BOOL)
         let l_done = ir_new_label()
         ir_emit(IROp.BrNZ, -1, ok_v, -1, l_done, TID_BOOL)
-        ir_emit(IROp.Store, -1, eexp.vreg, old_v, 0, elem)
+        if eas != AS_HOST { ir_emit(IROp.GpuStoreAS, -1, eexp.vreg, old_v, eas, elem) }
+        else              { ir_emit(IROp.Store, -1, eexp.vreg, old_v, 0, elem) }
         ir_emit(IROp.Label, l_done, -1, -1, 0, TID_VOID)
         out.vreg = ok_v; out.tid = TID_BOOL
         return
@@ -663,21 +708,32 @@ fn lower_at_intrinsic(out: *ExprVal) {
         atomic_check_ord_cas(succ, fail, succ_pos, succ_end, fail_pos)
         tok_expect(TokKind.RParen, "expected ')' after @atomic_cas_val")
         let old_v = ir_new_vreg(elem)
-        let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
-        g_ir[ci].aux = dv
+        if g_cur_exec_domain != 0 {
+            let ci = ir_emit(IROp.GpuAtomicAS, old_v, ep.vreg, exp_v, gpu_atomic_pack_imm(GPU_ATM_CAS, succ, ep.tid), elem)
+            g_ir[ci].aux = dv
+        } else {
+            let ci = ir_emit(IROp.AtomicCas, old_v, ep.vreg, exp_v, succ | (fail << 4), elem)
+            g_ir[ci].aux = dv
+        }
         out.vreg = old_v; out.tid = elem
         return
     }
 
     var rop: i64 = -1
+    var gsub: i64 = -1
     var allow_ptr: bool = false
-    if str_eq_cstr(p, l, "atomic_xchg")           { rop = IROp.AtomicXchg; allow_ptr = true }
-    else if str_eq_cstr(p, l, "atomic_fetch_add") { rop = IROp.AtomicFetchAdd }
-    else if str_eq_cstr(p, l, "atomic_fetch_sub") { rop = IROp.AtomicFetchSub }
-    else if str_eq_cstr(p, l, "atomic_fetch_and") { rop = IROp.AtomicFetchAnd }
-    else if str_eq_cstr(p, l, "atomic_fetch_or")  { rop = IROp.AtomicFetchOr }
-    else if str_eq_cstr(p, l, "atomic_fetch_xor") { rop = IROp.AtomicFetchXor }
-    if rop >= 0 {
+    if str_eq_cstr(p, l, "atomic_xchg")            { rop = IROp.AtomicXchg; gsub = GPU_ATM_XCHG; allow_ptr = true }
+    else if str_eq_cstr(p, l, "atomic_fetch_add")  { rop = IROp.AtomicFetchAdd; gsub = GPU_ATM_ADD }
+    else if str_eq_cstr(p, l, "atomic_fetch_sub")  { rop = IROp.AtomicFetchSub; gsub = GPU_ATM_SUB }
+    else if str_eq_cstr(p, l, "atomic_fetch_min")  { gsub = GPU_ATM_MIN }
+    else if str_eq_cstr(p, l, "atomic_fetch_max")  { gsub = GPU_ATM_MAX }
+    else if str_eq_cstr(p, l, "atomic_fetch_and")  { rop = IROp.AtomicFetchAnd; gsub = GPU_ATM_AND }
+    else if str_eq_cstr(p, l, "atomic_fetch_or")   { rop = IROp.AtomicFetchOr;  gsub = GPU_ATM_OR }
+    else if str_eq_cstr(p, l, "atomic_fetch_xor")  { rop = IROp.AtomicFetchXor; gsub = GPU_ATM_XOR }
+    if rop >= 0 || gsub >= 0 {
+        if rop < 0 && g_cur_exec_domain == 0 {
+            tok_die_range(at_pos, name_pos, "@atomic_fetch_min/@atomic_fetch_max is only supported in GPU @kernel/@device functions")
+        }
         let ep_pos = g_tok_pos
         var ep: ExprVal; lower_rval(&ep)
         let elem = atomic_validate_ptr_tid(ep.tid, allow_ptr, true, ep_pos)
@@ -693,7 +749,12 @@ fn lower_at_intrinsic(out: *ExprVal) {
         atomic_check_ord_rmw(ord, ord_pos)
         tok_expect(TokKind.RParen, "expected ')' after atomic RMW intrinsic")
         let dst = ir_new_vreg(elem)
-        ir_emit(rop, dst, ep.vreg, vv, ord, elem)
+        if g_cur_exec_domain != 0 {
+            let ai = ir_emit(IROp.GpuAtomicAS, dst, ep.vreg, vv, gpu_atomic_pack_imm(gsub, ord, ep.tid), elem)
+            g_ir[ai].aux = -1
+        } else {
+            ir_emit(rop, dst, ep.vreg, vv, ord, elem)
+        }
         out.vreg = dst; out.tid = elem
         return
     }
@@ -739,6 +800,103 @@ fn lower_at_intrinsic(out: *ExprVal) {
         let dst = ir_new_vreg(TID_U32)
         ir_emit(IROp.GpuSubgroupInfo, dst, -1, -1, gsg, TID_U32)
         out.vreg = dst; out.tid = TID_U32
+        return
+    }
+
+    // GPU barriers (device-only)
+    var b_imm: i64 = -1
+    if str_eq_cstr(p, l, "barrier_workgroup")          { b_imm = GPU_SCOPE_WORKGROUP | (GPU_MEM_SHARED << 8) }
+    else if str_eq_cstr(p, l, "barrier_workgroup_all") { b_imm = GPU_SCOPE_WORKGROUP | ((GPU_MEM_SHARED | GPU_MEM_GLOBAL) << 8) }
+    else if str_eq_cstr(p, l, "barrier_subgroup")      { b_imm = GPU_SCOPE_SUBGROUP | (GPU_MEM_SUBGROUP << 8) }
+    if b_imm >= 0 {
+        if g_cur_exec_domain == 0 {
+            tok_die_range(at_pos, name_pos, "GPU barrier intrinsic is only valid inside @kernel or @device functions")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after GPU barrier intrinsic")
+        ir_emit(IROp.GpuBarrier, -1, -1, -1, b_imm, TID_VOID)
+        out.vreg = -1; out.tid = TID_VOID
+        return
+    }
+
+    // GPU subgroup vote / ballot
+    if str_eq_cstr(p, l, "subgroup_elect") {
+        if g_cur_exec_domain == 0 { tok_die_range(at_pos, name_pos, "GPU subgroup intrinsic requires @kernel or @device function") }
+        tok_expect(TokKind.RParen, "expected ')' after @subgroup_elect")
+        let dst = ir_new_vreg(TID_BOOL)
+        ir_emit(IROp.GpuSubgroupVote, dst, -1, -1, GPU_SGV_ELECT, TID_BOOL)
+        out.vreg = dst; out.tid = TID_BOOL
+        return
+    }
+    var sgv: i64 = -1
+    if str_eq_cstr(p, l, "subgroup_all")         { sgv = GPU_SGV_ALL }
+    else if str_eq_cstr(p, l, "subgroup_any")    { sgv = GPU_SGV_ANY }
+    else if str_eq_cstr(p, l, "subgroup_ballot") { sgv = GPU_SGV_BALLOT }
+    if sgv >= 0 {
+        if g_cur_exec_domain == 0 { tok_die_range(at_pos, name_pos, "GPU subgroup intrinsic requires @kernel or @device function") }
+        let e_pos = g_tok_pos
+        var ep: ExprVal; lower_rval(&ep)
+        adapt_lit(&ep, TID_BOOL, e_pos)
+        if ep.tid != TID_BOOL && !(g_arch_on != 0 && arch_is_flex(ep.tid)) {
+            tok_die_from(e_pos, "subgroup vote predicate must be 'bool'")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after GPU subgroup vote intrinsic")
+        var rtid = TID_BOOL
+        if sgv == GPU_SGV_BALLOT { rtid = TID_U32 }
+        let dst = ir_new_vreg(rtid)
+        ir_emit(IROp.GpuSubgroupVote, dst, ep.vreg, -1, sgv, rtid)
+        out.vreg = dst; out.tid = rtid
+        return
+    }
+
+    // GPU subgroup shuffle
+    var sgs: i64 = -1
+    if str_eq_cstr(p, l, "subgroup_broadcast")         { sgs = GPU_SGS_BROADCAST }
+    else if str_eq_cstr(p, l, "subgroup_shuffle")      { sgs = GPU_SGS_SHUFFLE }
+    else if str_eq_cstr(p, l, "subgroup_shuffle_xor")  { sgs = GPU_SGS_XOR }
+    else if str_eq_cstr(p, l, "subgroup_shuffle_up")   { sgs = GPU_SGS_UP }
+    else if str_eq_cstr(p, l, "subgroup_shuffle_down") { sgs = GPU_SGS_DOWN }
+    if sgs >= 0 {
+        if g_cur_exec_domain == 0 { tok_die_range(at_pos, name_pos, "GPU subgroup shuffle requires @kernel or @device function") }
+        let v_pos = g_tok_pos
+        var ev: ExprVal; lower_rval(&ev)
+        if !gpu_is_sg_val_tid(ev.tid) {
+            tok_die_from(v_pos, "subgroup shuffle value must be i32, u32, f32, i64, u64, or f64")
+        }
+        tok_expect(TokKind.Comma, "expected ',' before lane/mask argument in subgroup shuffle")
+        let l_pos = g_tok_pos
+        var el: ExprVal; lower_rval(&el)
+        adapt_lit(&el, TID_U32, l_pos)
+        if el.tid != TID_U32 && !(g_arch_on != 0 && arch_is_flex(el.tid)) {
+            tok_die_from(l_pos, "subgroup shuffle lane/mask/delta must be u32")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after subgroup shuffle")
+        let dst = ir_new_vreg(ev.tid)
+        let si = ir_emit(IROp.GpuSubgroupShuffle, dst, ev.vreg, el.vreg, sgs, ev.tid)
+        g_ir[si].aux = -1
+        out.vreg = dst; out.tid = ev.tid
+        return
+    }
+
+    // GPU subgroup reduce & scan
+    var sgr: i64 = -1
+    var sgsc: i64 = -1
+    if str_eq_cstr(p, l, "subgroup_add")                { sgr = GPU_SGR_ADD }
+    else if str_eq_cstr(p, l, "subgroup_min")           { sgr = GPU_SGR_MIN }
+    else if str_eq_cstr(p, l, "subgroup_max")           { sgr = GPU_SGR_MAX }
+    else if str_eq_cstr(p, l, "subgroup_inclusive_add") { sgsc = GPU_SGSC_INC_ADD }
+    else if str_eq_cstr(p, l, "subgroup_exclusive_add") { sgsc = GPU_SGSC_EXC_ADD }
+    if sgr >= 0 || sgsc >= 0 {
+        if g_cur_exec_domain == 0 { tok_die_range(at_pos, name_pos, "GPU subgroup reduction/scan requires @kernel or @device function") }
+        let v_pos = g_tok_pos
+        var ev: ExprVal; lower_rval(&ev)
+        if !gpu_is_sg_val_tid(ev.tid) {
+            tok_die_from(v_pos, "subgroup reduction/scan operand must be i32, u32, f32, i64, u64, or f64")
+        }
+        tok_expect(TokKind.RParen, "expected ')' after subgroup reduction/scan")
+        let dst = ir_new_vreg(ev.tid)
+        if sgr >= 0 { ir_emit(IROp.GpuSubgroupReduce, dst, ev.vreg, -1, sgr, ev.tid) }
+        else        { ir_emit(IROp.GpuSubgroupScan, dst, ev.vreg, -1, sgsc, ev.tid) }
+        out.vreg = dst; out.tid = ev.tid
         return
     }
 

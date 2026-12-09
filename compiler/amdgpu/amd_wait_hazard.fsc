@@ -67,6 +67,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
     while b < f.bb_cnt {
         // Pending in-flight queues per BB (reset/drained cleanly at BB boundaries)
         var km_regs: [16]i64
+        var km_kinds: [16]i64
         var km_w: [16]i64
         var km_cnt: i64 = 0
 
@@ -81,25 +82,47 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
 
         var idx = f.bbs[b].head
         while idx >= 0 {
-            let inst = &f.insts[idx]
-            let op = inst.op
-            let nxt = inst.next
+            var op = f.insts[idx].op
+            let nxt = f.insts[idx].next
             let is_branch_or_end = (op == AmdOp.S_ENDPGM) || (op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ)
 
             // Wait counters already emitted manually by RA spill/trap are preserved and clear queues
             if op == AmdOp.S_WAITCNT {
-                let vm = (inst.imm >> 10) & 63
-                let lgkm = (inst.imm >> 4) & 63
+                let imm_w = f.insts[idx].imm
+                let vm = (imm_w >> 10) & 63
+                let lgkm = (imm_w >> 4) & 63
                 if vm < 63 { if vm == 0 { vm_cnt = 0 } else if vm_cnt > vm { vm_cnt = vm } }
                 if lgkm < 63 { if lgkm == 0 { km_cnt = 0 } else if km_cnt > lgkm { km_cnt = lgkm } }
                 idx = nxt; continue
             }
             if op == AmdOp.S_WAITCNT_VSCNT {
-                if inst.imm == 0 { vs_cnt = 0 } else if vs_cnt > inst.imm { vs_cnt = inst.imm }
+                let vs_imm = f.insts[idx].imm
+                if vs_imm == 0 { vs_cnt = 0 } else if vs_cnt > vs_imm { vs_cnt = vs_imm }
                 idx = nxt; continue
             }
 
-            // 1. Check consumers against pending SMEM/VMEM queues or block exit
+            if op == AmdOp.S_BARRIER {
+                var want_vm = 63
+                var want_km = 63
+                var want_vs = false
+                if km_cnt > 0 || serial { want_km = 0 }
+                if (f.insts[idx].imm & GPU_MEM_GLOBAL) != 0 {
+                    if vm_cnt > 0 || serial { want_vm = 0 }
+                    if vs_cnt > 0 || serial { want_vs = true }
+                } else {
+                    // Always wait for LDS (lgkmcnt(0)) before workgroup barrier
+                    want_km = 0
+                }
+                if want_vs { amd_emit_vscnt_before(f, idx, 0); vs_cnt = 0 }
+                if want_vm < 63 || want_km < 63 {
+                    amd_emit_wait_before(f, idx, want_vm, want_km)
+                    if want_vm == 0 { vm_cnt = 0 }
+                    if want_km == 0 { km_cnt = 0 }
+                }
+                idx = nxt; continue
+            }
+
+            // 1. Check consumers against pending SMEM/LDS/VMEM queues or block exit
             var need_vm: i64 = 63
             var need_km: i64 = 63
             var need_vs: bool = false
@@ -111,20 +134,20 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
             } else {
                 var i: i64 = 0
                 while i < km_cnt {
-                    if amd_inst_reads_phys(inst, GOP_PHYS_S, km_regs[i], km_w[i]) {
+                    if km_regs[i] >= 0 && amd_inst_reads_phys(&f.insts[idx], km_kinds[i], km_regs[i], km_w[i]) {
                         need_km = 0; break
                     }
                     i += 1
                 }
                 i = 0
                 while i < vm_cnt {
-                    if amd_inst_reads_phys(inst, GOP_PHYS_V, vm_regs[i], vm_w[i]) {
+                    if amd_inst_reads_phys(&f.insts[idx], GOP_PHYS_V, vm_regs[i], vm_w[i]) {
                         need_vm = 0; break
                     }
                     i += 1
                 }
                 // If an atomic / store GLC release happens, drain prior vector stores first
-                if (inst.flags & GMIR_F_GLC) != 0 && vs_cnt > 0 { need_vs = true }
+                if (f.insts[idx].flags & GMIR_F_GLC) != 0 && vs_cnt > 0 { need_vs = true }
             }
 
             if need_vm < 63 || need_km < 63 {
@@ -139,7 +162,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
 
             // 2. VALUTransUseHazard (v_sqrt_*, v_rcp_* -> consumer)
             if trans_vreg >= 0 && trans_age < 6 {
-                if amd_inst_reads_phys(inst, GOP_PHYS_V, trans_vreg, 2) {
+                if amd_inst_reads_phys(&f.insts[idx], GOP_PHYS_V, trans_vreg, 2) {
                     amd_emit_delay_trans_before(f, idx)
                     trans_vreg = -1
                 }
@@ -147,34 +170,46 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
 
             // 3. VALUMaskWriteHazard: if a previous VALU wrote sreg < 64 as mask and SALU overwrites it
             let fmt = amd_op_fmt(op)
-            if fmt >= AMD_FMT_SOP2 && fmt <= AMD_FMT_SOPK && inst.dst_kind == GOP_PHYS_S && inst.dst < 64 {
-                let bit = 1u64 << (inst.dst as u64)
+            if fmt >= AMD_FMT_SOP2 && fmt <= AMD_FMT_SOPK && f.insts[idx].dst_kind == GOP_PHYS_S && f.insts[idx].dst < 64 {
+                let d_reg = f.insts[idx].dst
+                let bit = 1u64 << (d_reg as u64)
                 if (valu_sgpr_mask & bit) != 0u64 {
                     amd_emit_depctr_sa_sdst_before(f, idx)
                     valu_sgpr_mask = valu_sgpr_mask & (~bit)
                 }
             }
             // Clear hazard when VALU reads that SGPR or on S_MOV_B32
-            if fmt == AMD_FMT_VOP3_CMP && inst.dst_kind == GOP_PHYS_S && inst.dst < 64 {
-                valu_sgpr_mask = valu_sgpr_mask | (1u64 << (inst.dst as u64))
-            } else if fmt == AMD_FMT_VOP3B && inst.dst2_kind == GOP_PHYS_S && inst.dst2 < 64 {
-                valu_sgpr_mask = valu_sgpr_mask | (1u64 << (inst.dst2 as u64))
+            if fmt == AMD_FMT_VOP3_CMP && f.insts[idx].dst_kind == GOP_PHYS_S && f.insts[idx].dst < 64 {
+                valu_sgpr_mask = valu_sgpr_mask | (1u64 << (f.insts[idx].dst as u64))
+            } else if fmt == AMD_FMT_VOP3B && f.insts[idx].dst2_kind == GOP_PHYS_S && f.insts[idx].dst2 < 64 {
+                valu_sgpr_mask = valu_sgpr_mask | (1u64 << (f.insts[idx].dst2 as u64))
             }
 
-            // 4. Track newly issued async ops
-            if (inst.flags & GMIR_F_IS_SMEM) != 0 {
+            // 4. Track newly issued async ops (always re-index f.insts[idx] since emit helpers may grow f.insts)
+            if (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS)) != 0 {
                 if km_cnt >= 15 { amd_emit_wait_before(f, idx, 63, 0); km_cnt = 0 }
-                km_regs[km_cnt] = inst.dst
-                var w = inst.aux; if w <= 0 { w = 1 }
+                let ci = &f.insts[idx]
+                if (ci.flags & GMIR_F_IS_SMEM) != 0 {
+                    km_kinds[km_cnt] = GOP_PHYS_S
+                    km_regs[km_cnt]  = ci.dst
+                } else if ci.dst_kind == GOP_PHYS_V {
+                    km_kinds[km_cnt] = GOP_PHYS_V
+                    km_regs[km_cnt]  = ci.dst
+                } else {
+                    km_kinds[km_cnt] = GOP_NONE
+                    km_regs[km_cnt]  = -1
+                }
+                var w = ci.aux; if w <= 0 { w = 1 }
                 km_w[km_cnt] = w
                 km_cnt += 1
-            } else if (inst.flags & GMIR_F_IS_MEM_LD) != 0 {
+            } else if (f.insts[idx].flags & GMIR_F_IS_MEM_LD) != 0 {
                 if vm_cnt >= 15 { amd_emit_wait_before(f, idx, 0, 63); vm_cnt = 0 }
-                vm_regs[vm_cnt] = inst.dst
-                var w = inst.aux; if w <= 0 { w = 1 }
+                let ci = &f.insts[idx]
+                vm_regs[vm_cnt] = ci.dst
+                var w = ci.aux; if w <= 0 { w = 1 }
                 vm_w[vm_cnt] = w
                 vm_cnt += 1
-            } else if (inst.flags & GMIR_F_IS_MEM_ST) != 0 {
+            } else if (f.insts[idx].flags & GMIR_F_IS_MEM_ST) != 0 {
                 vs_cnt += 1
                 if serial {
                     let w = gmir_alloc_inst(f)
@@ -185,17 +220,17 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn) {
                 }
             }
 
-            if (inst.flags & GMIR_F_IS_TRANS) != 0 && inst.dst_kind == GOP_PHYS_V {
-                trans_vreg = inst.dst
+            if (f.insts[idx].flags & GMIR_F_IS_TRANS) != 0 && f.insts[idx].dst_kind == GOP_PHYS_V {
+                trans_vreg = f.insts[idx].dst
                 trans_age = 0
             } else if fmt == AMD_FMT_VOP1 || fmt == AMD_FMT_VOP2 || fmt == AMD_FMT_VOP3 || fmt == AMD_FMT_VOP3B {
                 trans_age += 1
             }
 
-            if serial && (inst.flags & (GMIR_F_IS_SMEM | GMIR_F_IS_MEM_LD)) != 0 {
+            if serial && (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)) != 0 {
                 var nvm: i64 = 63
                 var nkm: i64 = 63
-                if (inst.flags & GMIR_F_IS_SMEM) != 0 { nkm = 0; km_cnt = 0 }
+                if (f.insts[idx].flags & (GMIR_F_IS_SMEM | GMIR_F_IS_DS)) != 0 { nkm = 0; km_cnt = 0 }
                 else { nvm = 0; vm_cnt = 0 }
                 let w = gmir_alloc_inst(f)
                 f.insts[w].op = AmdOp.S_WAITCNT

@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+"""Offline CPU-only verifier for FicshScript AMDGPU (.hsaco) code objects.
+
+Uses /opt/rocm/llvm/bin/llvm-objdump + ELF64 AMDHSA descriptors to validate:
+  1. Valid GFX11 ELF header, .rodata kernel descriptors, and zero unknown/invalid opcodes.
+  2. Closed, well-formed basic-block CFG with valid in-kernel branch targets and reachable s_endpgm.
+  3. Greatest-fixpoint must-defined physical register verification (SGPR s0..s105, VGPR v0..v255)
+     rejecting any potentially uninitialized register read (catches bugs like s33 in div_loop).
+  4. With --require-watchdog: verifies every loop SCC has a watchdog counter + s_endpgm abort path.
+"""
+
+import argparse
+import os
+import re
+import struct
+import subprocess
+import sys
+
+LLVM_OBJDUMP = os.environ.get("LLVM_OBJDUMP", "/opt/rocm/llvm/bin/llvm-objdump")
+
+REG_TOKEN_RE = re.compile(r"\b([sv])(?:\[(\d+):(\d+)\]|(\d+)\b)")
+CMT_INST_RE = re.compile(r"^(.*?)//\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{8}\s*)+)(?:<[^>]+>\s*)?$")
+FN_HDR_RE = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:\s*$")
+
+BRANCH_MNEMONICS = {
+    "s_branch",
+    "s_cbranch_scc0",
+    "s_cbranch_scc1",
+    "s_cbranch_vccz",
+    "s_cbranch_vccnz",
+    "s_cbranch_execz",
+    "s_cbranch_execnz",
+}
+
+UNCOND_BRANCH_MNEMONICS = {"s_branch"}
+
+ZERO_DST_MNEMONICS = {
+    "s_nop",
+    "s_waitcnt",
+    "s_waitcnt_vscnt",
+    "s_waitcnt_depctr",
+    "s_delay_alu",
+    "s_barrier",
+    "s_endpgm",
+    "s_code_end",
+    "s_gl1_inv",
+    "s_clause",
+}
+
+MULTI_DST_PREFIXES = (
+    "v_div_scale_",
+    "v_add_co_u32",
+    "v_sub_co_u32",
+    "v_subrev_co_u32",
+    "v_add_co_ci_u32",
+    "v_sub_co_ci_u32",
+    "v_subrev_co_ci_u32",
+    "v_mad_u64_u32",
+    "v_mad_i64_i32",
+)
+
+
+def parse_elf_kernel_abis(data: bytes):
+    """Parse ELF64 symbols + .rodata AMDHSA kernel descriptors for entry ABIs."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        raise ValueError("Not an ELF64 file")
+
+    _e_type, e_machine, _e_ver, _e_entry, _e_phoff, e_shoff, e_flags = struct.unpack_from("<HHIQQQI", data, 16)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_machine != 0xE0:
+        raise ValueError(f"Expected EM_AMDGPU (0xE0), got 0x{e_machine:x}")
+
+    shdrs = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        shdrs.append({
+            "sh_name": sh[0],
+            "sh_type": sh[1],
+            "sh_addr": sh[3],
+            "sh_offset": sh[4],
+            "sh_size": sh[5],
+            "sh_link": sh[6],
+            "sh_entsize": sh[9],
+        })
+
+    def get_cstr(blob: bytes, idx: int) -> str:
+        if idx < 0 or idx >= len(blob):
+            return ""
+        end = blob.find(b"\x00", idx)
+        if end < 0:
+            end = len(blob)
+        return blob[idx:end].decode("utf-8", errors="replace")
+
+    shstr_sec = shdrs[e_shstrndx] if e_shstrndx < len(shdrs) else None
+    shstr_blob = data[shstr_sec["sh_offset"]:shstr_sec["sh_offset"] + shstr_sec["sh_size"]] if shstr_sec else b""
+
+    rodata_secs = []
+    dynsym_sec = None
+    for sh in shdrs:
+        name = get_cstr(shstr_blob, sh["sh_name"])
+        if name == ".rodata":
+            rodata_secs.append(sh)
+        if sh["sh_type"] in (11, 2) and (dynsym_sec is None or sh["sh_type"] == 11):
+            dynsym_sec = sh
+
+    def vaddr_to_offset(vaddr: int):
+        for sh in shdrs:
+            if sh["sh_addr"] <= vaddr < sh["sh_addr"] + sh["sh_size"] and sh["sh_type"] != 8:
+                return sh["sh_offset"] + (vaddr - sh["sh_addr"])
+        return None
+
+    abis = {}
+    if dynsym_sec is not None:
+        str_sec = shdrs[dynsym_sec["sh_link"]]
+        str_blob = data[str_sec["sh_offset"]:str_sec["sh_offset"] + str_sec["sh_size"]]
+        entsz = dynsym_sec["sh_entsize"] or 24
+        cnt = dynsym_sec["sh_size"] // entsz
+        for i in range(cnt):
+            soff = dynsym_sec["sh_offset"] + i * entsz
+            st_name, _st_info, _st_other, _st_shndx, st_value, _st_size = struct.unpack_from("<IBBHQQ", data, soff)
+            sname = get_cstr(str_blob, st_name)
+            if sname.endswith(".kd"):
+                kname = sname[:-3]
+                koff = vaddr_to_offset(st_value)
+                if koff is None or koff + 64 > len(data):
+                    raise ValueError(f"Invalid .kd descriptor address for {sname}")
+                entry_rel = struct.unpack_from("<q", data, koff + 16)[0]
+                rsrc2 = struct.unpack_from("<I", data, koff + 52)[0]
+                user_sgprs = (rsrc2 >> 1) & 0x1F
+                wg_x = (rsrc2 >> 7) & 1
+                wg_y = (rsrc2 >> 8) & 1
+                wg_z = (rsrc2 >> 9) & 1
+                tid_dim = (rsrc2 >> 10) & 3
+                abis[kname] = {
+                    "entry_vaddr": st_value + entry_rel,
+                    "abi_sgprs": user_sgprs + wg_x + wg_y + wg_z,
+                    "abi_vgprs": max(1, tid_dim + 1) if tid_dim in (0, 1, 2) else 1,
+                }
+    return abis, e_flags
+
+
+def split_operands(op_str: str):
+    """Split comma-separated assembly operands respecting bracket ranges."""
+    ops = []
+    cur = []
+    depth = 0
+    for ch in op_str:
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+        if ch == "," and depth == 0:
+            s = "".join(cur).strip()
+            if s:
+                ops.append(s)
+            cur = []
+        else:
+            cur.append(ch)
+    s = "".join(cur).strip()
+    if s:
+        ops.append(s)
+    return ops
+
+
+def extract_regs(operand: str):
+    """Return list of ('s'|'v', reg_num) touched by one operand string."""
+    regs = []
+    for m in REG_TOKEN_RE.finditer(operand):
+        kind = m.group(1)
+        if m.group(2) is not None:
+            lo, hi = int(m.group(2)), int(m.group(3))
+            for r in range(lo, hi + 1):
+                regs.append((kind, r))
+        else:
+            regs.append((kind, int(m.group(4))))
+    return regs
+
+
+def classify_inst_regs(mnemonic: str, tail_text: str):
+    """Return (defs, uses) as lists of ('s'|'v', idx) from decoded disassembly text."""
+    base_mnem = mnemonic.lower()
+    ops_part = tail_text
+    # Separate modifiers after last operand or comments already stripped
+    ops = split_operands(ops_part)
+    # Trim modifiers on last operand (e.g. "glc", "dlc", "offset:0x...")
+    cleaned_ops = []
+    for o in ops:
+        toks = o.split()
+        # Keep register expressions intact; drop trailing offset:/glc/sc0/slc modifiers
+        kept = []
+        for t in toks:
+            tl = t.lower()
+            if tl in ("glc", "slc", "dlc", "sc0", "sc1", "nt", "sve") or tl.startswith("offset:") or tl.startswith("wait_exp:"):
+                continue
+            kept.append(t)
+        if kept:
+            cleaned_ops.append(" ".join(kept))
+
+    if base_mnem in ZERO_DST_MNEMONICS or base_mnem in BRANCH_MNEMONICS or base_mnem.startswith("s_cmp"):
+        uses = []
+        for o in cleaned_ops:
+            uses.extend(extract_regs(o))
+        return [], uses
+
+    if "_store_" in base_mnem or base_mnem.startswith("ds_write"):
+        uses = []
+        for o in cleaned_ops:
+            uses.extend(extract_regs(o))
+        return [], uses
+
+    if base_mnem.startswith("v_cmp") or base_mnem.startswith("v_cmpx"):
+        if len(cleaned_ops) >= 3 or "_e64" in base_mnem:
+            defs = extract_regs(cleaned_ops[0]) if cleaned_ops else []
+            uses = []
+            for o in cleaned_ops[1:]:
+                uses.extend(extract_regs(o))
+            return defs, uses
+        uses = []
+        for o in cleaned_ops:
+            uses.extend(extract_regs(o))
+        return [], uses
+
+    if "atomic" in base_mnem or (base_mnem.startswith("ds_") and "_rtn" in base_mnem):
+        has_rtn = ("_rtn" in base_mnem) or ("glc" in tail_text.lower().split()) or ("sc0" in tail_text.lower().split())
+        if has_rtn and len(cleaned_ops) >= 2:
+            defs = extract_regs(cleaned_ops[0])
+            uses = []
+            for o in cleaned_ops[1:]:
+                uses.extend(extract_regs(o))
+            return defs, uses
+        uses = []
+        for o in cleaned_ops:
+            uses.extend(extract_regs(o))
+        return [], uses
+
+    for pref in MULTI_DST_PREFIXES:
+        if base_mnem.startswith(pref):
+            if len(cleaned_ops) >= 2:
+                defs = extract_regs(cleaned_ops[0]) + extract_regs(cleaned_ops[1])
+                uses = []
+                for o in cleaned_ops[2:]:
+                    uses.extend(extract_regs(o))
+                return defs, uses
+
+    if not cleaned_ops:
+        return [], []
+    defs = extract_regs(cleaned_ops[0])
+    uses = []
+    for o in cleaned_ops[1:]:
+        uses.extend(extract_regs(o))
+    return defs, uses
+
+
+def parse_objdump(hsaco_path: str):
+    """Run llvm-objdump and parse per-function instruction streams + encoding words."""
+    cmd = [LLVM_OBJDUMP, "-d", "--mcpu=gfx1101", hsaco_path]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"llvm-objdump failed on {hsaco_path}: {proc.stderr.strip()}")
+
+    funcs = {}
+    cur_fn = None
+    in_text = False
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("Disassembly of section "):
+            in_text = line.strip().endswith(".text:")
+            cur_fn = None
+            continue
+        if not in_text:
+            continue
+        m_fn = FN_HDR_RE.match(line)
+        if m_fn:
+            cur_fn = m_fn.group(2)
+            funcs[cur_fn] = []
+            continue
+        if cur_fn is None:
+            continue
+        s_line = line.strip()
+        if not s_line or s_line.startswith(".") or s_line.startswith(";") or s_line.endswith(":"):
+            if ".long" in s_line:
+                raise ValueError(f"{cur_fn}: unrecognized data word '{s_line}'")
+            continue
+        m_ins = CMT_INST_RE.match(line)
+        if not m_ins:
+            if "<unknown>" in s_line or "<invalid" in s_line or ".long" in s_line:
+                raise ValueError(f"{cur_fn}: unrecognized instruction '{s_line}'")
+            continue
+        asm_strip = m_ins.group(1).strip()
+        addr = int(m_ins.group(2), 16)
+        hex_seq = m_ins.group(3).strip().split()
+        if not asm_strip or "<unknown>" in asm_strip or ".long" in asm_strip or "<invalid" in asm_strip:
+            raise ValueError(f"{cur_fn} @ 0x{addr:x}: unrecognized instruction '{asm_strip}'")
+
+        parts = asm_strip.split(None, 1)
+        mnem = parts[0]
+        ops_str = parts[1] if len(parts) > 1 else ""
+
+        words = [int(hw, 16) for hw in hex_seq if re.fullmatch(r"[0-9a-fA-F]{8}", hw)]
+        if not words:
+            raise ValueError(f"{cur_fn} @ 0x{addr:x}: missing encoding words in '{line}'")
+
+        size = len(words) * 4
+        defs, uses = classify_inst_regs(mnem, ops_str)
+        target_addr = None
+        if mnem.lower() in BRANCH_MNEMONICS:
+            simm16 = struct.unpack("<h", struct.pack("<H", words[0] & 0xFFFF))[0]
+            target_addr = addr + 4 + simm16 * 4
+
+        funcs[cur_fn].append({
+            "addr": addr,
+            "size": size,
+            "mnem": mnem.lower(),
+            "ops": ops_str,
+            "words": words,
+            "defs": defs,
+            "uses": uses,
+            "target": target_addr,
+        })
+    return funcs
+
+
+def build_cfg(insts):
+    """Partition function instructions into basic blocks and wire CFG edges."""
+    addr_to_idx = {ins["addr"]: i for i, ins in enumerate(insts)}
+    leaders = {0}
+    for i, ins in enumerate(insts):
+        mn = ins["mnem"]
+        if mn in BRANCH_MNEMONICS:
+            tgt = ins["target"]
+            if tgt not in addr_to_idx:
+                raise ValueError(f"branch at 0x{ins['addr']:x} targets invalid address 0x{tgt:x}")
+            leaders.add(addr_to_idx[tgt])
+            if i + 1 < len(insts):
+                leaders.add(i + 1)
+        elif mn == "s_endpgm":
+            if i + 1 < len(insts):
+                leaders.add(i + 1)
+
+    sorted_leaders = sorted(leaders)
+    bbs = []
+    idx_to_bb = {}
+    for bi, start in enumerate(sorted_leaders):
+        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else len(insts)
+        bbs.append({"id": bi, "insts": insts[start:end], "succs": [], "preds": []})
+        idx_to_bb[start] = bi
+
+    for bi, bb in enumerate(bbs):
+        last = bb["insts"][-1]
+        mn = last["mnem"]
+        if mn in ("s_endpgm", "s_code_end"):
+            pass
+        elif mn in UNCOND_BRANCH_MNEMONICS:
+            bb["succs"].append(idx_to_bb[addr_to_idx[last["target"]]])
+        elif mn in BRANCH_MNEMONICS:
+            bb["succs"].append(idx_to_bb[addr_to_idx[last["target"]]])
+            if bi + 1 >= len(bbs):
+                raise ValueError(f"conditional branch at end of function 0x{last['addr']:x} falls off end")
+            bb["succs"].append(bi + 1)
+        else:
+            if bi + 1 >= len(bbs):
+                raise ValueError(f"block ending at 0x{last['addr']:x} ('{mn}') falls off end without s_endpgm")
+            bb["succs"].append(bi + 1)
+
+    for bi, bb in enumerate(bbs):
+        for s in bb["succs"]:
+            bbs[s]["preds"].append(bi)
+    return bbs
+
+
+def tarjan_sccs(bbs, reachable):
+    """Compute nontrivial SCCs (size > 1 or self-loop) within reachable blocks."""
+    idx_counter = [0]
+    indices = {}
+    lowlink = {}
+    stack = []
+    on_stack = set()
+    nontrivial = []
+
+    def strongconnect(v):
+        indices[v] = lowlink[v] = idx_counter[0]
+        idx_counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in bbs[v]["succs"]:
+            if w not in reachable:
+                continue
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            has_self = len(comp) == 1 and v in bbs[v]["succs"]
+            if len(comp) > 1 or has_self:
+                nontrivial.append(set(comp))
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), len(bbs) + 100))
+    for v in sorted(reachable):
+        if v not in indices:
+            strongconnect(v)
+    return nontrivial
+
+
+def verify_kernel(fn_name: str, insts, abi_info, require_watchdog: bool, verbose: bool):
+    if not insts:
+        raise ValueError(f"{fn_name}: empty instruction stream")
+    if abi_info and insts[0]["addr"] != abi_info["entry_vaddr"]:
+        raise ValueError(f"{fn_name}: entry vaddr mismatch (text=0x{insts[0]['addr']:x}, .kd=0x{abi_info['entry_vaddr']:x})")
+
+    bbs = build_cfg(insts)
+    # Reachability from entry BB 0
+    reachable = {0}
+    work = [0]
+    while work:
+        b = work.pop()
+        for s in bbs[b]["succs"]:
+            if s not in reachable:
+                reachable.add(s)
+                work.append(s)
+
+    end_bbs = [b for b in reachable if bbs[b]["insts"][-1]["mnem"] == "s_endpgm"]
+    if not end_bbs:
+        raise ValueError(f"{fn_name}: no reachable s_endpgm")
+    for b in reachable:
+        if not bbs[b]["succs"] and bbs[b]["insts"][-1]["mnem"] != "s_endpgm":
+            last = bbs[b]["insts"][-1]
+            raise ValueError(f"{fn_name}: reachable block {b} ending at 0x{last['addr']:x} ('{last['mnem']}') terminates without s_endpgm")
+
+    abi_s = abi_info["abi_sgprs"] if abi_info else 8
+    abi_v = abi_info["abi_vgprs"] if abi_info else 1
+    seed_regs = {("s", r) for r in range(abi_s)} | {("v", r) for r in range(abi_v)}
+
+    # Greatest-fixpoint must-defined physical registers across reachable CFG
+    all_regs = {("s", r) for r in range(106)} | {("v", r) for r in range(256)}
+    in_set = {0: set(seed_regs)}
+    out_set = {}
+    for b in reachable:
+        if b != 0:
+            in_set[b] = set(all_regs)
+        cur = set(in_set[b])
+        for ins in bbs[b]["insts"]:
+            cur |= set(ins["defs"])
+        out_set[b] = cur
+
+    changed = True
+    while changed:
+        changed = False
+        for b in sorted(reachable):
+            if b != 0:
+                rpreds = [p for p in bbs[b]["preds"] if p in reachable]
+                new_in = set(all_regs) if rpreds else set()
+                for p in rpreds:
+                    new_in &= out_set[p]
+                if new_in != in_set[b]:
+                    in_set[b] = new_in
+                    changed = True
+            cur = set(in_set[b])
+            for ins in bbs[b]["insts"]:
+                cur |= set(ins["defs"])
+            if cur != out_set[b]:
+                out_set[b] = cur
+                changed = True
+
+    uninit_errors = []
+    for b in sorted(reachable):
+        cur = set(in_set[b])
+        for ins in bbs[b]["insts"]:
+            for k, r in ins["uses"]:
+                limit = 106 if k == "s" else 256
+                if 0 <= r < limit and (k, r) not in cur:
+                    uninit_errors.append(
+                        f"{fn_name} @ 0x{ins['addr']:x} (bb={b}): uninitialized {k}{r} in '{ins['mnem']} {ins['ops']}'"
+                    )
+            cur |= set(ins["defs"])
+
+    if uninit_errors:
+        raise ValueError("\n  " + "\n  ".join(uninit_errors[:10]))
+
+    sccs = tarjan_sccs(bbs, reachable)
+    if require_watchdog and sccs:
+        for scc in sccs:
+            # Verify this SCC either contains a watchdog check (s_add_u32 s97 + s_cmp_gt_u32 s97 -> s_endpgm path)
+            # OR reaches s_endpgm via a guarded conditional exit out of the SCC.
+            has_wdog_inc = False
+            has_exit = False
+            for b in scc:
+                for s in bbs[b]["succs"]:
+                    if s not in scc:
+                        has_exit = True
+                for ins in bbs[b]["insts"]:
+                    if ins["mnem"] == "s_add_u32" and ("s97" in [f"{k}{r}" for k, r in ins["defs"]]):
+                        has_wdog_inc = True
+            if not has_exit:
+                raise ValueError(f"{fn_name}: infinite loop SCC {sorted(scc)} has no exit edge")
+            if not has_wdog_inc:
+                raise ValueError(f"{fn_name}: loop SCC {sorted(scc)} missing --gpu-watchdog increment/guard")
+
+    if verbose:
+        print(f"  [OK] {fn_name}: {len(insts)} insts, {len(bbs)} BBs ({len(reachable)} reachable), "
+              f"{len(sccs)} loop SCCs, abi_sgprs={abi_s}, 0 uninit reads")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Offline CPU verifier for FicshScript AMDGPU .hsaco binaries")
+    ap.add_argument("hsaco", help="Path to .hsaco ELF code object")
+    ap.add_argument("--require-watchdog", action="store_true", help="Require every loop SCC to have a watchdog guard")
+    ap.add_argument("--verbose", action="store_true", help="Print per-kernel verification summary")
+    args = ap.parse_args()
+
+    with open(args.hsaco, "rb") as fp:
+        data = fp.read()
+
+    abis, e_flags = parse_elf_kernel_abis(data)
+    funcs = parse_objdump(args.hsaco)
+    if not funcs:
+        raise SystemExit(f"verify_amd_hsaco ERROR: no text kernels disassembled in {args.hsaco}")
+
+    for fn_name, insts in funcs.items():
+        verify_kernel(fn_name, insts, abis.get(fn_name), args.require_watchdog, args.verbose)
+
+    print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{e_flags & 0xFF:x}"
+          + (", watchdog=verified" if args.require_watchdog else "") + ")")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(f"verify_amd_hsaco FAIL: {exc}\n")
+        sys.exit(1)

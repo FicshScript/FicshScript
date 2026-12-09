@@ -232,6 +232,22 @@ def encode_ref_word_bytes(op):
             w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14)
             w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (0 << 8) | vaddr
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
+    if fmt == "DS":
+        name = op["name"]
+        if name.startswith("DS_STORE_"):
+            addr, data0 = reg(args[0]) - 256, reg(args[1]) - 256
+            vdst, data1 = 0, 0
+        elif name.startswith("DS_LOAD_"):
+            vdst, addr = reg(args[0]) - 256, reg(args[1]) - 256
+            data0, data1 = 0, 0
+        elif len(args) == 4:
+            vdst, addr, data0, data1 = reg(args[0]) - 256, reg(args[1]) - 256, reg(args[2]) - 256, reg(args[3]) - 256
+        else:
+            vdst, addr, data0 = reg(args[0]) - 256, reg(args[1]) - 256, reg(args[2]) - 256
+            data1 = 0
+        w0 = (0x36 << 26) | (hw << 18)
+        w1 = (vdst << 24) | (data1 << 16) | (data0 << 8) | addr
+        return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     raise ValueError(f"unknown format {fmt}")
 
 

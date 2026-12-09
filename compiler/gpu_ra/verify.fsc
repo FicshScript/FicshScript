@@ -1,0 +1,571 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Compile-Time GPU MIR Pre-RA & Post-RA Verifier
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.ir_defs
+import gpu_ra.state as gpu_ra_state
+import amdgpu.isa_tables
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn gv_fail(fi: i64, phase: *const u8, bb: i64, inst_idx: i64, msg: *const u8) {
+    eprint_cstr("ficshc GPU MIR verify error [")
+    eprint_cstr(phase)
+    eprint_cstr("] in fn ")
+    if fi >= 0 && fi < g_func_cnt && g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+        eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+    } else {
+        eprint_cstr("<anon>")
+    }
+    eprint_cstr(" (bb=")
+    eprint_i64(bb)
+    eprint_cstr(", inst=")
+    eprint_i64(inst_idx)
+    eprint_cstr("): ")
+    eprint_cstr(msg)
+    eprint_cstr("\n")
+    sys_exit(70)
+}
+
+fn gv_fail_reg(fi: i64, phase: *const u8, bb: i64, inst_idx: i64, op: i64, kind: i64, reg: i64, msg: *const u8) {
+    eprint_cstr("ficshc GPU MIR verify error [")
+    eprint_cstr(phase)
+    eprint_cstr("] in fn ")
+    if fi >= 0 && fi < g_func_cnt && g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+        eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+    } else {
+        eprint_cstr("<anon>")
+    }
+    eprint_cstr(" (bb=")
+    eprint_i64(bb)
+    eprint_cstr(", inst=")
+    eprint_i64(inst_idx)
+    eprint_cstr(", op=")
+    eprint_i64(op)
+    eprint_cstr(", reg=")
+    if kind == GOP_PHYS_S { eprint_cstr("s") } else if kind == GOP_PHYS_V { eprint_cstr("v") } else { eprint_cstr("r") }
+    eprint_i64(reg)
+    eprint_cstr("): ")
+    eprint_cstr(msg)
+    eprint_cstr("\n")
+    sys_exit(70)
+}
+
+@inline(always)
+fn gv_is_branch(op: i64) -> bool {
+    return op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ
+}
+
+@inline(always)
+fn gv_is_pred_edge(f: *const GpuMirFn, pred_bb: i64, bb: i64) -> bool {
+    if pred_bb < 0 || pred_bb >= f.bb_cnt { return false }
+    let pb = &f.bbs[pred_bb]
+    if pb.succ_cnt >= 1 && pb.succ0 == bb { return true }
+    if pb.succ_cnt >= 2 && pb.succ1 == bb { return true }
+    return false
+}
+
+@inline(always)
+fn gv_set_bit(arr: *u64, bit: i64) {
+    let w = bit >> 6
+    let sh = (bit & 63) as u64
+    arr[w] = arr[w] | (1u64 << sh)
+}
+
+@inline(always)
+fn gv_test_bit(arr: *const u64, bit: i64) -> bool {
+    let w = bit >> 6
+    let sh = (bit & 63) as u64
+    return (arr[w] & (1u64 << sh)) != 0u64
+}
+
+fn gv_op_dst_width(op: i64) -> i64 {
+    if op == AmdOp.S_LOAD_B128 || op == AmdOp.GLOBAL_LOAD_B128 { return 4 }
+    if op == AmdOp.S_MOV_B64 || op == AmdOp.S_LOAD_B64 ||
+       op == AmdOp.V_CVT_F64_I32 || op == AmdOp.V_CVT_F64_F32 || op == AmdOp.V_CVT_F64_U32 ||
+       op == AmdOp.V_RCP_F64 || op == AmdOp.V_SQRT_F64 || op == AmdOp.V_FMA_F64 ||
+       op == AmdOp.V_DIV_FIXUP_F64 || op == AmdOp.V_DIV_FMAS_F64 || op == AmdOp.V_DIV_SCALE_F64 ||
+       op == AmdOp.V_ADD_F64 || op == AmdOp.V_MUL_F64 || op == AmdOp.V_MIN_F64 || op == AmdOp.V_MAX_F64 ||
+       op == AmdOp.V_LSHLREV_B64 || op == AmdOp.V_LSHRREV_B64 || op == AmdOp.V_ASHRREV_I64 ||
+       op == AmdOp.GLOBAL_LOAD_B64 || op == AmdOp.GLOBAL_ATOMIC_SWAP_B64 ||
+       op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B64 || op == AmdOp.GLOBAL_ATOMIC_ADD_U64 ||
+       op == AmdOp.DS_ADD_RTN_U64 || op == AmdOp.DS_STOREXCHG_RTN_B64 ||
+       op == AmdOp.DS_CMPSTORE_RTN_B64 || op == AmdOp.DS_LOAD_B64 ||
+       op == AmdOp.SCRATCH_LOAD_B64 {
+        return 2
+    }
+    return 1
+}
+
+fn gv_op_src_width(inst: *const GpuMirInst, slot: i64) -> i64 {
+    let op = inst.op
+    if op == AmdOp.S_LOAD_B32 || op == AmdOp.S_LOAD_B64 || op == AmdOp.S_LOAD_B128 {
+        if slot == 0 { return 2 }
+        return 1
+    }
+    if op == AmdOp.S_MOV_B64 {
+        if slot == 0 { return 2 }
+        return 1
+    }
+    if op == AmdOp.V_CVT_I32_F64 || op == AmdOp.V_CVT_F32_F64 || op == AmdOp.V_CVT_U32_F64 ||
+       op == AmdOp.V_RCP_F64 || op == AmdOp.V_SQRT_F64 {
+        if slot == 0 { return 2 }
+        return 1
+    }
+    if op == AmdOp.V_ADD_F64 || op == AmdOp.V_MUL_F64 || op == AmdOp.V_MIN_F64 || op == AmdOp.V_MAX_F64 ||
+       (op >= AmdOp.V_CMP_LT_F64 && op <= AmdOp.V_CMP_NEQ_F64) ||
+       (op >= AmdOp.V_CMP_LT_I64 && op <= AmdOp.V_CMP_GE_U64) {
+        if slot == 0 || slot == 1 { return 2 }
+        return 1
+    }
+    if op == AmdOp.V_FMA_F64 || op == AmdOp.V_DIV_FIXUP_F64 || op == AmdOp.V_DIV_FMAS_F64 || op == AmdOp.V_DIV_SCALE_F64 {
+        return 2
+    }
+    if op == AmdOp.V_LSHLREV_B64 || op == AmdOp.V_LSHRREV_B64 || op == AmdOp.V_ASHRREV_I64 {
+        if slot == 1 { return 2 }
+        return 1
+    }
+    if op >= AmdOp.GLOBAL_LOAD_U8 && op <= AmdOp.GLOBAL_LOAD_B128 {
+        if slot == 0 {
+            if inst.sk1 == GOP_PHYS_S { return 1 }
+            return 2
+        }
+        if slot == 1 && inst.sk1 == GOP_PHYS_S { return 2 }
+        return 1
+    }
+    if op >= AmdOp.GLOBAL_STORE_B8 && op <= AmdOp.GLOBAL_STORE_B128 {
+        if slot == 0 {
+            if op == AmdOp.GLOBAL_STORE_B64 { return 2 }
+            if op == AmdOp.GLOBAL_STORE_B128 { return 4 }
+            return 1
+        }
+        if slot == 1 {
+            if inst.sk2 == GOP_PHYS_S { return 1 }
+            return 2
+        }
+        if slot == 2 && inst.sk2 == GOP_PHYS_S { return 2 }
+        return 1
+    }
+    if op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B32 ||
+       (op >= AmdOp.GLOBAL_ATOMIC_SWAP_B32 && op <= AmdOp.GLOBAL_ATOMIC_ADD_U64) {
+        if slot == 0 {
+            if inst.sk2 == GOP_PHYS_S { return 1 }
+            return 2
+        }
+        if slot == 1 {
+            if op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B32 || op == AmdOp.GLOBAL_ATOMIC_SWAP_B64 || op == AmdOp.GLOBAL_ATOMIC_ADD_U64 { return 2 }
+            if op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B64 { return 4 }
+            return 1
+        }
+        if slot == 2 && inst.sk2 == GOP_PHYS_S { return 2 }
+        return 1
+    }
+    if op >= AmdOp.DS_STORE_B32 && op <= AmdOp.DS_BPERMUTE_B32 {
+        if slot == 1 {
+            if op == AmdOp.DS_STORE_B64 || op == AmdOp.DS_ADD_RTN_U64 ||
+               op == AmdOp.DS_STOREXCHG_RTN_B64 || op == AmdOp.DS_CMPSTORE_RTN_B64 {
+                return 2
+            }
+        }
+        if slot == 2 && op == AmdOp.DS_CMPSTORE_RTN_B64 { return 2 }
+        return 1
+    }
+    if op == AmdOp.SCRATCH_STORE_B64 && slot == 0 {
+        return 2
+    }
+    return 1
+}
+
+fn gv_check_vreg(fi: i64, phase: *const u8, bb: i64, idx: i64, kind: i64, val: i64, vc: i64) {
+    if kind == GOP_VREG && (val < 0 || val >= vc) {
+        gv_fail(fi, phase, bb, idx, "virtual register index out of range")
+    }
+}
+
+fn gv_is_special_sgpr(reg: i64) -> bool {
+    return reg == 106 || reg == 124 || reg == 126
+}
+
+fn gv_check_phys_use(fi: i64, phase: *const u8, bb: i64, idx: i64, inst: *const GpuMirInst,
+                      slot: i64, kind: i64, reg: i64, def_s: *const u64, def_v: *const u64) {
+    if kind == GOP_NONE || kind == GOP_IMM || kind == GOP_LABEL { return }
+    if kind == GOP_VREG {
+        gv_fail(fi, phase, bb, idx, "unallocated GOP_VREG remains after RA")
+    }
+    let w = gv_op_src_width(inst, slot)
+    if kind == GOP_PHYS_S {
+        if gv_is_special_sgpr(reg) { return }
+        var j: i64 = 0
+        while j < w {
+            let r = reg + j
+            if r < 0 || r >= 106 {
+                gv_fail_reg(fi, phase, bb, idx, inst.op, kind, r, "physical SGPR operand out of valid range 0..105")
+            }
+            if !gv_test_bit(def_s, r) {
+                gv_fail_reg(fi, phase, bb, idx, inst.op, kind, r, "use of potentially uninitialized physical SGPR")
+            }
+            j += 1
+        }
+    } else if kind == GOP_PHYS_V {
+        var j: i64 = 0
+        while j < w {
+            let r = reg + j
+            if r < 0 || r >= 256 {
+                gv_fail_reg(fi, phase, bb, idx, inst.op, kind, r, "physical VGPR operand out of valid range 0..255")
+            }
+            if !gv_test_bit(def_v, r) {
+                gv_fail_reg(fi, phase, bb, idx, inst.op, kind, r, "use of potentially uninitialized physical VGPR")
+            }
+            j += 1
+        }
+    }
+}
+
+fn gv_mark_phys_def(fi: i64, phase: *const u8, bb: i64, idx: i64, op: i64,
+                    kind: i64, reg: i64, w: i64, def_s: *u64, def_v: *u64) {
+    if kind == GOP_NONE || kind == GOP_IMM || kind == GOP_LABEL { return }
+    if kind == GOP_VREG {
+        gv_fail(fi, phase, bb, idx, "unallocated GOP_VREG destination remains after RA")
+    }
+    if kind == GOP_PHYS_S {
+        if gv_is_special_sgpr(reg) { return }
+        var j: i64 = 0
+        while j < w {
+            let r = reg + j
+            if r < 0 || r >= 106 {
+                gv_fail_reg(fi, phase, bb, idx, op, kind, r, "physical SGPR destination out of range 0..105")
+            }
+            gv_set_bit(def_s, r)
+            j += 1
+        }
+    } else if kind == GOP_PHYS_V {
+        var j: i64 = 0
+        while j < w {
+            let r = reg + j
+            if r < 0 || r >= 256 {
+                gv_fail_reg(fi, phase, bb, idx, op, kind, r, "physical VGPR destination out of range 0..255")
+            }
+            gv_set_bit(def_v, r)
+            j += 1
+        }
+    }
+}
+
+fn gv_compute_reachable(fi: i64, phase: *const u8, f: *const GpuMirFn, reach: *u8) {
+    let bc = f.bb_cnt
+    if bc <= 0 { gv_fail(fi, phase, 0, -1, "function has zero basic blocks") }
+    let queue = mmap_alloc_buf(bc, sizeof(i64)) as *i64
+    var qh: i64 = 0
+    var qt: i64 = 0
+    reach[0] = 1u8
+    queue[qt] = 0
+    qt += 1
+    while qh < qt {
+        let b = queue[qh]
+        qh += 1
+        let bb = &f.bbs[b]
+        if bb.succ_cnt < 0 || bb.succ_cnt > 2 {
+            gv_fail(fi, phase, b, -1, "invalid basic block succ_cnt")
+        }
+        var si: i64 = 0
+        while si < bb.succ_cnt {
+            var s = bb.succ0
+            if si == 1 { s = bb.succ1 }
+            if s < 0 || s >= bc {
+                gv_fail(fi, phase, b, -1, "basic block successor index out of range")
+            }
+            if reach[s] == 0u8 {
+                reach[s] = 1u8
+                queue[qt] = s
+                qt += 1
+            }
+            si += 1
+        }
+    }
+    sys_munmap(queue as *u8, align_up(bc * sizeof(i64), 4096))
+}
+
+fn gpu_mir_verify_pre_ra(fi: i64, f: *const GpuMirFn) {
+    let bc = f.bb_cnt
+    let vc = f.vreg_cnt
+    let reach = mmap_alloc_buf(bc + 1, 1)
+    gv_compute_reachable(fi, "pre-RA", f, reach)
+
+    var has_endpgm: bool = false
+    var b: i64 = 0
+    while b < bc {
+        if reach[b] != 0u8 {
+            let bb = &f.bbs[b]
+            var prev_idx: i64 = -1
+            var seen_non_phi: bool = false
+            var idx = bb.head
+            var steps: i64 = 0
+            while idx >= 0 {
+                steps += 1
+                if steps > f.inst_cnt + 4 {
+                    gv_fail(fi, "pre-RA", b, idx, "cycle detected in BB instruction linked list")
+                }
+                let inst = &f.insts[idx]
+                if inst.bb != b { gv_fail(fi, "pre-RA", b, idx, "instruction bb back-pointer mismatch") }
+                if inst.prev != prev_idx { gv_fail(fi, "pre-RA", b, idx, "instruction prev link mismatch") }
+
+                gv_check_vreg(fi, "pre-RA", b, idx, inst.dst_kind, inst.dst, vc)
+                gv_check_vreg(fi, "pre-RA", b, idx, inst.dst2_kind, inst.dst2, vc)
+                gv_check_vreg(fi, "pre-RA", b, idx, inst.sk0, inst.s0, vc)
+                gv_check_vreg(fi, "pre-RA", b, idx, inst.sk1, inst.s1, vc)
+                gv_check_vreg(fi, "pre-RA", b, idx, inst.sk2, inst.s2, vc)
+
+                if inst.op == GMIR_PHI {
+                    if seen_non_phi {
+                        gv_fail(fi, "pre-RA", b, idx, "GMIR_PHI appears after non-PHI instruction")
+                    }
+                    if inst.imm < 0 || inst.aux < 0 || inst.imm + inst.aux > f.phi_cnt {
+                        gv_fail(fi, "pre-RA", b, idx, "GMIR_PHI arg slice out of bounds")
+                    }
+                    var k: i64 = 0
+                    while k < inst.aux {
+                        let pa = &f.phi_args[inst.imm + k]
+                        if !gv_is_pred_edge(f, pa.pred_bb, b) {
+                            gv_fail(fi, "pre-RA", b, idx, "GMIR_PHI pred_bb is not a CFG predecessor of this BB")
+                        }
+                        gv_check_vreg(fi, "pre-RA", b, idx, pa.val_kind, pa.val, vc)
+                        k += 1
+                    }
+                } else {
+                    seen_non_phi = true
+                    if gv_is_branch(inst.op) {
+                        let tb = inst.imm
+                        if tb < 0 || tb >= bc {
+                            gv_fail(fi, "pre-RA", b, idx, "branch target BB out of range")
+                        }
+                        if !gv_is_pred_edge(f, b, tb) {
+                            gv_fail(fi, "pre-RA", b, idx, "branch target BB is not in current block's CFG successors")
+                        }
+                    }
+                }
+                if inst.op == AmdOp.S_ENDPGM {
+                    has_endpgm = true
+                }
+                prev_idx = idx
+                idx = inst.next
+            }
+            if prev_idx != bb.tail {
+                gv_fail(fi, "pre-RA", b, -1, "BB tail mismatch after forward walk")
+            }
+            if bb.succ_cnt == 0 {
+                if bb.tail < 0 || f.insts[bb.tail].op != AmdOp.S_ENDPGM {
+                    gv_fail(fi, "pre-RA", b, bb.tail, "zero-successor reachable block does not end with S_ENDPGM")
+                }
+            }
+        }
+        b += 1
+    }
+
+    sys_munmap(reach, align_up(bc + 1, 4096))
+    if !has_endpgm {
+        gv_fail(fi, "pre-RA", 0, -1, "kernel has no reachable S_ENDPGM exit")
+    }
+}
+
+fn gpu_mir_verify_post_ra(fi: i64, f: *GpuMirFn) {
+    let bc = f.bb_cnt
+    gmir_rebuild_preds(f)
+
+    let reach = mmap_alloc_buf(bc + 1, 1)
+    gv_compute_reachable(fi, "post-RA", f, reach)
+
+    // Must-defined bitsets per BB: SGPRs (2 x u64 = 128 bits), VGPRs (4 x u64 = 256 bits)
+    let in_s  = mmap_alloc_buf(bc * 2, sizeof(u64)) as *u64
+    let out_s = mmap_alloc_buf(bc * 2, sizeof(u64)) as *u64
+    let in_v  = mmap_alloc_buf(bc * 4, sizeof(u64)) as *u64
+    let out_v = mmap_alloc_buf(bc * 4, sizeof(u64)) as *u64
+
+    // Entry BB 0 seeds ABI SGPRs (user + sys) and special regs (vcc=106, null=124, exec=126) + abi VGPRs
+    var s0_seed0: u64 = 0u64
+    var s0_seed1: u64 = 0u64
+    let abi_sc = f.user_sgprs + f.sys_sgprs
+    var r: i64 = 0
+    while r < abi_sc && r < 106 {
+        if r < 64 { s0_seed0 = s0_seed0 | (1u64 << (r as u64)) } else { s0_seed1 = s0_seed1 | (1u64 << ((r - 64) as u64)) }
+        r += 1
+    }
+    var v0_seed0: u64 = 0u64
+    r = 0
+    while r < f.abi_vgprs && r < 64 {
+        v0_seed0 = v0_seed0 | (1u64 << (r as u64))
+        r += 1
+    }
+
+    in_s[0] = s0_seed0; in_s[1] = s0_seed1
+    in_v[0] = v0_seed0; in_v[1] = 0u64; in_v[2] = 0u64; in_v[3] = 0u64
+
+    var b: i64 = 1
+    while b < bc {
+        let sr = b * 2
+        let vr = b * 4
+        if reach[b] != 0u8 {
+            in_s[sr] = ~0u64; in_s[sr + 1] = ~0u64
+            in_v[vr] = ~0u64; in_v[vr + 1] = ~0u64; in_v[vr + 2] = ~0u64; in_v[vr + 3] = ~0u64
+        }
+        b += 1
+    }
+    b = 0
+    while b < bc {
+        let sr = b * 2
+        let vr = b * 4
+        out_s[sr] = in_s[sr]; out_s[sr + 1] = in_s[sr + 1]
+        out_v[vr] = in_v[vr]; out_v[vr + 1] = in_v[vr + 1]; out_v[vr + 2] = in_v[vr + 2]; out_v[vr + 3] = in_v[vr + 3]
+        b += 1
+    }
+
+    // Greatest-fixpoint must-defined forward dataflow analysis
+    var changed: bool = true
+    var iter: i64 = 0
+    while changed && iter < bc * 8 + 64 {
+        changed = false
+        iter += 1
+        b = 0
+        while b < bc {
+            if reach[b] != 0u8 {
+                let sr = b * 2
+                let vr = b * 4
+                var cur_s0: u64 = in_s[sr]
+                var cur_s1: u64 = in_s[sr + 1]
+                var cur_v0: u64 = in_v[vr]
+                var cur_v1: u64 = in_v[vr + 1]
+                var cur_v2: u64 = in_v[vr + 2]
+                var cur_v3: u64 = in_v[vr + 3]
+
+                if b > 0 {
+                    cur_s0 = ~0u64; cur_s1 = ~0u64
+                    cur_v0 = ~0u64; cur_v1 = ~0u64; cur_v2 = ~0u64; cur_v3 = ~0u64
+                    var has_rp: bool = false
+                    var pi: i64 = 0
+                    while pi < f.bbs[b].pred_cnt {
+                        let pb = f.preds[f.bbs[b].pred_start + pi]
+                        if reach[pb] != 0u8 {
+                            has_rp = true
+                            cur_s0 = cur_s0 & out_s[pb * 2]
+                            cur_s1 = cur_s1 & out_s[pb * 2 + 1]
+                            cur_v0 = cur_v0 & out_v[pb * 4]
+                            cur_v1 = cur_v1 & out_v[pb * 4 + 1]
+                            cur_v2 = cur_v2 & out_v[pb * 4 + 2]
+                            cur_v3 = cur_v3 & out_v[pb * 4 + 3]
+                        }
+                        pi += 1
+                    }
+                    if !has_rp {
+                        cur_s0 = 0u64; cur_s1 = 0u64
+                        cur_v0 = 0u64; cur_v1 = 0u64; cur_v2 = 0u64; cur_v3 = 0u64
+                    }
+                    if cur_s0 != in_s[sr] || cur_s1 != in_s[sr + 1] ||
+                       cur_v0 != in_v[vr] || cur_v1 != in_v[vr + 1] ||
+                       cur_v2 != in_v[vr + 2] || cur_v3 != in_v[vr + 3] {
+                        in_s[sr] = cur_s0; in_s[sr + 1] = cur_s1
+                        in_v[vr] = cur_v0; in_v[vr + 1] = cur_v1; in_v[vr + 2] = cur_v2; in_v[vr + 3] = cur_v3
+                        changed = true
+                    }
+                }
+
+                var ws: [2]u64
+                ws[0] = cur_s0; ws[1] = cur_s1
+                var wv: [4]u64
+                wv[0] = cur_v0; wv[1] = cur_v1; wv[2] = cur_v2; wv[3] = cur_v3
+                var idx = f.bbs[b].head
+                while idx >= 0 {
+                    let inst = &f.insts[idx]
+                    let dw = gv_op_dst_width(inst.op)
+                    if inst.dst_kind == GOP_PHYS_S && !gv_is_special_sgpr(inst.dst) {
+                        var j: i64 = 0
+                        while j < dw {
+                            let dr = inst.dst + j
+                            if dr >= 0 && dr < 106 { gv_set_bit(&ws[0], dr) }
+                            j += 1
+                        }
+                    } else if inst.dst_kind == GOP_PHYS_V {
+                        var j: i64 = 0
+                        while j < dw {
+                            let dr = inst.dst + j
+                            if dr >= 0 && dr < 256 { gv_set_bit(&wv[0], dr) }
+                            j += 1
+                        }
+                    }
+                    if inst.dst2_kind == GOP_PHYS_S && !gv_is_special_sgpr(inst.dst2) {
+                        if inst.dst2 >= 0 && inst.dst2 < 106 { gv_set_bit(&ws[0], inst.dst2) }
+                    } else if inst.dst2_kind == GOP_PHYS_V {
+                        if inst.dst2 >= 0 && inst.dst2 < 256 { gv_set_bit(&wv[0], inst.dst2) }
+                    }
+                    idx = inst.next
+                }
+                if ws[0] != out_s[sr] || ws[1] != out_s[sr + 1] ||
+                   wv[0] != out_v[vr] || wv[1] != out_v[vr + 1] ||
+                   wv[2] != out_v[vr + 2] || wv[3] != out_v[vr + 3] {
+                    out_s[sr] = ws[0]; out_s[sr + 1] = ws[1]
+                    out_v[vr] = wv[0]; out_v[vr + 1] = wv[1]; out_v[vr + 2] = wv[2]; out_v[vr + 3] = wv[3]
+                    changed = true
+                }
+            }
+            b += 1
+        }
+    }
+
+    // Final verification pass over every reachable BB using converged must-defined sets
+    var has_endpgm: bool = false
+    b = 0
+    while b < bc {
+        if reach[b] != 0u8 {
+            var ws: [2]u64
+            ws[0] = in_s[b * 2]; ws[1] = in_s[b * 2 + 1]
+            var wv: [4]u64
+            wv[0] = in_v[b * 4]; wv[1] = in_v[b * 4 + 1]; wv[2] = in_v[b * 4 + 2]; wv[3] = in_v[b * 4 + 3]
+            var idx = f.bbs[b].head
+            while idx >= 0 {
+                let inst = &f.insts[idx]
+                if inst.op < 0 {
+                    gv_fail(fi, "post-RA", b, idx, "pseudo GMIR instruction remains after RA")
+                }
+                if inst.op == AmdOp.S_ENDPGM { has_endpgm = true }
+                if gv_is_branch(inst.op) && !gv_is_pred_edge(f, b, inst.imm) {
+                    gv_fail(fi, "post-RA", b, idx, "post-RA branch target not in BB successors")
+                }
+                gv_check_phys_use(fi, "post-RA", b, idx, inst, 0, inst.sk0, inst.s0, &ws[0], &wv[0])
+                gv_check_phys_use(fi, "post-RA", b, idx, inst, 1, inst.sk1, inst.s1, &ws[0], &wv[0])
+                gv_check_phys_use(fi, "post-RA", b, idx, inst, 2, inst.sk2, inst.s2, &ws[0], &wv[0])
+
+                let dw = gv_op_dst_width(inst.op)
+                gv_mark_phys_def(fi, "post-RA", b, idx, inst.op, inst.dst_kind, inst.dst, dw, &ws[0], &wv[0])
+                gv_mark_phys_def(fi, "post-RA", b, idx, inst.op, inst.dst2_kind, inst.dst2, 1, &ws[0], &wv[0])
+                idx = inst.next
+            }
+            if f.bbs[b].succ_cnt == 0 && (f.bbs[b].tail < 0 || f.insts[f.bbs[b].tail].op != AmdOp.S_ENDPGM) {
+                gv_fail(fi, "post-RA", b, f.bbs[b].tail, "zero-successor post-RA block missing S_ENDPGM")
+            }
+        }
+        b += 1
+    }
+
+    sys_munmap(reach, align_up(bc + 1, 4096))
+    sys_munmap(in_s as *u8, align_up(bc * 2 * sizeof(u64), 4096))
+    sys_munmap(out_s as *u8, align_up(bc * 2 * sizeof(u64), 4096))
+    sys_munmap(in_v as *u8, align_up(bc * 4 * sizeof(u64), 4096))
+    sys_munmap(out_v as *u8, align_up(bc * 4 * sizeof(u64), 4096))
+    if !has_endpgm {
+        gv_fail(fi, "post-RA", 0, -1, "post-RA kernel has no reachable S_ENDPGM exit")
+    }
+}
