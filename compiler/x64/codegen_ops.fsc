@@ -840,6 +840,100 @@ fn x64_emit_asm_op(inst: *IRInst) {
 
 }
 
+// Uninit append tokens (strict mode with the uninit sanitizer; see the token notes in
+// mem_rt_emit_strict_tables). A write site whose inline MRU check fails, typically because the write lands
+// just past the initialized prefix cached in the slot (the MRU size of an object with uninitialized bytes is
+// its prefix), first tries this block in the cold section. It mirrors __ficsh_rt_tok_write: when the slot is
+// bound to a record, a write [t, te) at offset t of the record
+//   - with t == prefix end and te < prefix limit extends the prefix (and the slot size);
+//   - with t == prefix end, te >= prefix limit (the run start) and a pending run merges prefix and run into
+//     the prefix [0, max(te, run end)) when that stays below the run limit (the record size);
+//   - with t == run end and te < run limit extends the run;
+//   - with no run, t > prefix end and te < prefix limit (the record size) starts the run [t, te).
+// Everything else, an unbound slot or zero limits included, jumps to fails[] and the usual slow stub, which
+// reaches the same update through the record paths. The limits never exceed the record size, so a taken
+// update is in bounds; the binding guarantees mru_base[slot] == record base, so RAX is the offset into the
+// record; a ProvCheck's hot path already placed its base pointer in the cached prefix.
+// In: RAX = p - mb (the derived pointer for a ProvCheck), RDX = slot * 2, and for tk 3 with a variable length
+// (len_reg >= 0) len in R11; len is the immediate a_imm otherwise. tk 1: MemCheck or single-pointer
+// ProvCheck, tk 2: base + derived ProvCheck, tk 3: MemCheckRange write. Clobbers RAX, RCX, RDX, R11.
+// Returns the fail jump count.
+fn x64_emit_tok_cold(tk: i64, a_imm: i64, len_reg: i64, res: i64, fails: *i64) -> i64 {
+    var nf: i64 = 0
+    if len_reg >= 0 {
+        enc_alu_rr(0x85, REG_R11, REG_R11)
+        fails[nf] = enc_jcc_rel32(14); nf += 1       // jle: len <= 0
+        enc_mov_rr(REG_RCX, REG_R11)                 // rcx = len
+    }
+    let p_t = enc_lea_rip(REG_R11)
+    add_reloc(RelocKind.GlobalBss, p_t, g_globals[g_rt_gl_mru_tok].bss_off)
+    enc_load64_sib(REG_R11, REG_R11, REG_RDX, 8, 0)  // r11 = record bound to the slot
+    enc_alu_rr(0x85, REG_R11, REG_R11)
+    fails[nf] = enc_jcc_rel32(4); nf += 1            // jz: unbound
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_pref)
+    let j_run = enc_jcc_rel32(5)                     // jne .run: not at the prefix end
+    // .prefix: rax = te
+    if len_reg >= 0 { enc_alu_rr(0x01, REG_RAX, REG_RCX) } else { enc_alu_ri(0, REG_RAX, a_imm) }
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_lim)
+    let j_merge = enc_jcc_rel32(3)                   // jae .merge: te >= prefix limit (0: none)
+    let p_store = g_code.len
+    enc_store64(REG_R11, g_rt_ent_off_pref, REG_RAX)
+    let p_mb = enc_lea_rip(REG_RCX)
+    add_reloc(RelocKind.GlobalBss, p_mb, g_globals[g_rt_gl_mru_base].bss_off)
+    enc_store64_sib(REG_RCX, REG_RDX, 8, 8, REG_RAX) // MRU size = new prefix
+    let j_r1 = enc_jmp_rel32()
+    buf_patch32(&g_code, j_r1, res - (j_r1 + 4))
+    // .merge: rax = max(te, run end) must stay below the run limit (0 without a run: always fails)
+    buf_patch32(&g_code, j_merge, g_code.len - (j_merge + 4))
+    enc_load64(REG_RCX, REG_R11, g_rt_ent_off_rh)
+    enc_alu_rr(0x39, REG_RAX, REG_RCX)
+    enc_cmovcc(2, REG_RAX, REG_RCX)                  // cmovb: rax = max(te, run end)
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_rlim)
+    fails[nf] = enc_jcc_rel32(3); nf += 1            // jae: no run, or the merged prefix reaches the end
+    enc_load64(REG_RCX, REG_R11, g_rt_ent_off_rlim)
+    enc_store64(REG_R11, g_rt_ent_off_lim, REG_RCX)  // prefix limit = record size
+    enc_alu_rr(0x31, REG_RCX, REG_RCX)
+    enc_store64(REG_R11, g_rt_ent_off_rlim, REG_RCX)
+    enc_store64(REG_R11, g_rt_ent_off_rl, REG_RCX)
+    enc_store64(REG_R11, g_rt_ent_off_rh, REG_RCX)   // no run
+    let j_st = enc_jmp_rel32()
+    buf_patch32(&g_code, j_st, p_store - (j_st + 4))
+    // .run
+    buf_patch32(&g_code, j_run, g_code.len - (j_run + 4))
+    enc_alu_mi(7, REG_R11, g_rt_ent_off_rlim, 0)
+    let j_start = enc_jcc_rel32(4)                   // je .start: no pending run
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_rh)
+    fails[nf] = enc_jcc_rel32(5); nf += 1            // jne: not at the run end
+    if len_reg >= 0 { enc_alu_rr(0x01, REG_RAX, REG_RCX) } else { enc_alu_ri(0, REG_RAX, a_imm) }
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_rlim)
+    fails[nf] = enc_jcc_rel32(3); nf += 1            // jae: new run end >= run limit
+    enc_store64(REG_R11, g_rt_ent_off_rh, REG_RAX)
+    let j_r2 = enc_jmp_rel32()
+    buf_patch32(&g_code, j_r2, res - (j_r2 + 4))
+    // .start: no run, t > prefix end, te < prefix limit (the record size): run [t, te)
+    buf_patch32(&g_code, j_start, g_code.len - (j_start + 4))
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_pref)
+    fails[nf] = enc_jcc_rel32(2); nf += 1            // jb: starts inside the prefix
+    enc_cmp_r64_mem(REG_RAX, REG_R11, g_rt_ent_off_lim)
+    fails[nf] = enc_jcc_rel32(3); nf += 1            // jae: starts outside the record (p below the base wraps)
+    if len_reg >= 0 { enc_lea_sib(REG_RDX, REG_RAX, REG_RCX, 1, 0) } else { enc_lea_disp(REG_RDX, REG_RAX, a_imm) }
+    enc_cmp_r64_mem(REG_RDX, REG_R11, g_rt_ent_off_lim)
+    fails[nf] = enc_jcc_rel32(3); nf += 1            // jae: te >= record size (or no limits)
+    enc_load64(REG_RCX, REG_R11, g_rt_ent_off_lim)
+    enc_store64(REG_R11, g_rt_ent_off_rlim, REG_RCX) // run limit = record size
+    enc_store64(REG_R11, g_rt_ent_off_lim, REG_RAX)  // prefix limit = run start
+    enc_store64(REG_R11, g_rt_ent_off_rl, REG_RAX)
+    enc_store64(REG_R11, g_rt_ent_off_rh, REG_RDX)
+    let j_r3 = enc_jmp_rel32()
+    buf_patch32(&g_code, j_r3, res - (j_r3 + 4))
+    return nf
+}
+
+// Whether write sites get an append-token block (see x64_emit_tok_cold).
+fn x64_tok_kind_ok() -> bool {
+    return g_rt_tok_ok != 0 && g_rt_gl_mru_tok >= 0 && g_rt_gl_mru_base >= 0 && !g_x64_r11_allocated
+}
+
 fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64) -> i64 {
     var i = i_in
     // --- Runtime Memory Verification Traps & Checks (fast / strict / provenance) ---
@@ -895,8 +989,12 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
             enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp rax, rcx
             let j_hi = enc_jcc_rel32(7)            // ja .cold_mc
             var cold_asz = asz
-            if ((inst.aux >> 30) & 1) != 0 { cold_asz = -asz }
-            ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 0, inst.a, -1, cold_asz, inst.aux & 536870911, g_ra_ir_live_fp[i])
+            var mc_k: i64 = 0
+            if ((inst.aux >> 30) & 1) != 0 {
+                cold_asz = -asz
+                if asz <= 1073741824 && x64_tok_kind_ok() { mc_k = 256 }
+            }
+            ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, mc_k, inst.a, -1, cold_asz, inst.aux & 536870911, g_ra_ir_live_fp[i])
         }
         i += 1
         return i
@@ -912,6 +1010,7 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
             let is_stk = ((inst.aux >> 29) & 1) != 0
             var pc_mck: i64 = 1
             if (g_san_flags & SAN_PROVENANCE) == 0 && !is_stk && (((inst.aux >> 31) & 1) != 0 || (inst.proof & PRF_PB_HINT) != 0) { pc_mck = 8 }
+            let pc_tok = cold_asz < 0 && asz > 0 && asz <= 1073741824 && !is_stk && x64_tok_kind_ok()
             if inst.a == inst.b && asz > 0 && !is_stk {
                 // Single-pointer MRU fast path (11 insns), branching to ProvCheck cold stub (preserves trap kind 7!)
                 load_gpr_into(inst.a, REG_RAX)
@@ -933,7 +1032,9 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
                 let j_lo = enc_jcc_rel32(2)
                 enc_alu_rr(0x39, REG_RAX, REG_RCX)
                 let j_hi = enc_jcc_rel32(7)
-                ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, pc_mck, inst.a, inst.b, cold_asz, pc_line, g_ra_ir_live_fp[i])
+                var pk = pc_mck
+                if pc_tok { pk = pc_mck + 256 }
+                ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, pk, inst.a, inst.b, cold_asz, pc_line, g_ra_ir_live_fp[i])
             } else {
                 load_gpr_into(inst.a, REG_RAX)         // bp
                 enc_mov_rr(REG_RDX, REG_RAX)
@@ -948,8 +1049,12 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
                 enc_alu_rr(0x29, REG_RAX, REG_R11)     // bp - mru_base[slot]
                 enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp (bp - base), size
                 let j_bp = enc_jcc_rel32(3)            // jae .cold_mc (also catches size == 0)
-                load_gpr_into(inst.b, REG_RDX)         // dp
-                enc_alu_rr(0x29, REG_RDX, REG_R11)     // dp - mru_base[slot]
+                // Write sites with an append-token block keep slot * 2 in RDX and take dp - base in RAX, the
+                // register state x64_emit_tok_cold expects (same instructions otherwise).
+                var r_dp = REG_RDX
+                if pc_tok && asz > 0 { r_dp = REG_RAX }
+                load_gpr_into(inst.b, r_dp)            // dp
+                enc_alu_rr(0x29, r_dp, REG_R11)        // dp - mru_base[slot]
                 var j_sz: i64 = -1
                 if asz > 0 {
                     if asz <= 2147483647 {
@@ -960,9 +1065,11 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
                     }
                     j_sz = enc_jcc_rel32(2)            // jb .cold_mc
                 }
-                enc_alu_rr(0x39, REG_RDX, REG_RCX)     // cmp (dp - base), size - asz
+                enc_alu_rr(0x39, r_dp, REG_RCX)        // cmp (dp - base), size - asz
                 let j_dp = enc_jcc_rel32(7)            // ja .cold_mc
-                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, pc_mck, inst.a, inst.b, cold_asz, pc_line, g_ra_ir_live_fp[i])
+                var pk = pc_mck
+                if pc_tok && asz > 0 { pk = pc_mck + 512 }
+                ra_push_mc_cold(j_bp, j_sz, j_dp, g_code.len, pk, inst.a, inst.b, cold_asz, pc_line, g_ra_ir_live_fp[i])
             }
         }
         i += 1
@@ -1072,7 +1179,9 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
             let j_lo = enc_jcc_rel32(2)            // jb .cold_mc
             enc_alu_rr(0x39, REG_RAX, REG_RCX)     // cmp (p - base), (size - len)
             let j_hi = enc_jcc_rel32(7)            // ja .cold_mc
-            ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, 2, inst.a, inst.b, inst.imm, inst.aux, g_ra_ir_live_fp[i])
+            var rk: i64 = 2
+            if (inst.imm & 15) == 1 && x64_tok_kind_ok() && (inst.b >= 0 || ((inst.imm >> 4) > 0 && (inst.imm >> 4) <= 1073741824)) { rk = 2 + 768 }
+            ra_push_mc_cold(j_lo, j_hi, -1, g_code.len, rk, inst.a, inst.b, inst.imm, inst.aux, g_ra_ir_live_fp[i])
         } else if g_rt_fn_check_range >= 0 {
             let jp = enc_jmp_rel32()
             ra_push_mc_cold(jp, -1, -1, g_code.len, 2, inst.a, inst.b, inst.imm, inst.aux, g_ra_ir_live_fp[i])
@@ -1350,16 +1459,44 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
     }
     let abi_matches_target = (is_win == (g_target_os == OS_WINDOWS))
     var mi: i64 = 0
+    var tok_fails: [12]i64
     while mi < g_mc_cold_cnt {
+        // Append-token block first (write sites, see x64_emit_tok_cold): the size/offset jumps go to it, its
+        // misses and the remaining jumps to the slow stub.
+        let tk = g_mc_cold_prov[mi] >> 8
+        var ntf: i64 = 0
+        if tk != 0 {
+            let tblk = g_code.len
+            if tk == 2 {
+                if g_mc_cold_p1[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p1[mi], tblk - (g_mc_cold_p1[mi] + 4)) }
+                buf_patch32(&g_code, g_mc_cold_p2[mi], tblk - (g_mc_cold_p2[mi] + 4))
+            } else {
+                buf_patch32(&g_code, g_mc_cold_p0[mi], tblk - (g_mc_cold_p0[mi] + 4))
+                buf_patch32(&g_code, g_mc_cold_p1[mi], tblk - (g_mc_cold_p1[mi] + 4))
+            }
+            var t_len: i64 = -g_mc_cold_sz[mi]
+            var t_reg: i64 = -1
+            if tk == 3 {
+                t_len = g_mc_cold_sz[mi] >> 4
+                if g_mc_cold_vb[mi] >= 0 { t_reg = REG_R11 }
+            }
+            ntf = x64_emit_tok_cold(tk, t_len, t_reg, g_mc_cold_res[mi], &tok_fails[0])
+        }
         let mstub = g_code.len
-        buf_patch32(&g_code, g_mc_cold_p0[mi], mstub - (g_mc_cold_p0[mi] + 4))
-        if g_mc_cold_p1[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p1[mi], mstub - (g_mc_cold_p1[mi] + 4)) }
-        if g_mc_cold_p2[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p2[mi], mstub - (g_mc_cold_p2[mi] + 4)) }
+        if tk == 0 {
+            buf_patch32(&g_code, g_mc_cold_p0[mi], mstub - (g_mc_cold_p0[mi] + 4))
+            if g_mc_cold_p1[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p1[mi], mstub - (g_mc_cold_p1[mi] + 4)) }
+            if g_mc_cold_p2[mi] >= 0 { buf_patch32(&g_code, g_mc_cold_p2[mi], mstub - (g_mc_cold_p2[mi] + 4)) }
+        } else if tk == 2 {
+            buf_patch32(&g_code, g_mc_cold_p0[mi], mstub - (g_mc_cold_p0[mi] + 4))
+        }
+        var tfi: i64 = 0
+        while tfi < ntf { buf_patch32(&g_code, tok_fails[tfi], mstub - (tok_fails[tfi] + 4)); tfi += 1 }
 
         // W4.4 per-site live-FP filter + AVX2/SSE2 trampoline split (eliminates --cpu=native AVX-SSE transition stall!)
         let site_fp  = (fn_uses_fp && g_mc_cold_live_fp[mi] != 0)
         let site_avx = (site_fp && g_fn_uses_avx2 != 0 && cpu_has(CPU_FEAT_AVX))
-        let raw_mck = g_mc_cold_prov[mi]
+        let raw_mck = g_mc_cold_prov[mi] & 255
         let is_sp_cold = (raw_mck == 10 || raw_mck == 11)
         var mck = raw_mck
         if raw_mck == 10 { mck = 0 }
