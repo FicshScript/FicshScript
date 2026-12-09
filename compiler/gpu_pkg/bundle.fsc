@@ -1,0 +1,549 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - .ficsh.gpu Fat Binary Packager & Host @gpu_launch Lowering
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import lex.lexer
+import ir.ir_defs
+import ir.ir_builder
+import ir.ir_symtab
+import spirv.spv_defs
+import amdgpu.amd_driver
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const GPU_PKG_BACKEND_VULKAN = 1
+const GPU_PKG_BACKEND_AMD    = 2
+const GPU_PKG_PRF_TRUSTED    = PRF_INBOUNDS | PRF_LIVE | PRF_NONNULL | PRF_INIT | PRF_SAME_OBJ | PRF_EXACT_BASE
+
+fn gpu_pkg_sanitize_name(dst: *u8, cap: i64, src: *const u8, slen: i64) -> i64 {
+    var i: i64 = 0
+    var out: i64 = 0
+    while i < slen && out + 1 < cap {
+        let c = src[i]
+        let ok = (c >= ('a' as u8) && c <= ('z' as u8)) ||
+                 (c >= ('A' as u8) && c <= ('Z' as u8)) ||
+                 (c >= ('0' as u8) && c <= ('9' as u8)) ||
+                 c == ('_' as u8) || c == ('-' as u8) || c == ('.' as u8)
+        if ok { dst[out] = c } else { dst[out] = ('_' as u8) }
+        out += 1
+        i += 1
+    }
+    dst[out] = 0u8
+    return out
+}
+
+fn gpu_pkg_fmt_u64(dst: *u8, v: i64) -> i64 {
+    if v == 0 { dst[0] = ('0' as u8); dst[1] = 0u8; return 1 }
+    var tmp: [24]u8
+    var x = v
+    var k: i64 = 0
+    while x > 0 {
+        tmp[k] = (('0' as i64) + (x % 10)) as u8
+        x = x / 10
+        k += 1
+    }
+    var i: i64 = 0
+    while i < k {
+        dst[i] = tmp[k - 1 - i]
+        i += 1
+    }
+    dst[k] = 0u8
+    return k
+}
+
+fn gpu_pkg_kernel_arg_bytes(kfi: i64) -> i64 {
+    let pstart = g_funcs[kfi].param_start
+    let pcnt   = g_funcs[kfi].param_cnt
+    var off: i64 = 0
+    var pi: i64 = 0
+    while pi < pcnt {
+        let ptid = g_fn_params[pstart + pi].type_id
+        var al = type_alignof(ptid)
+        if al < 1 { al = 1 }
+        off = align_up(off, al)
+        off += type_sizeof(ptid)
+        pi += 1
+    }
+    return off
+}
+
+fn gpu_pkg_add_str(strtab: *Buf, s: *const u8, slen: i64) -> i64 {
+    let off = strtab.len
+    buf_bytes(strtab, s, slen)
+    buf_u8(strtab, 0)
+    return off
+}
+
+fn gpu_pkg_build_bundle(out: *Buf, k_fns: *i64, fn_to_kid: *i64, k_cnt: i64) {
+    // 1. Deduplicated kernel names (matching spv_driver / amd_driver naming)
+    let knames = mmap_alloc_buf(k_cnt * 256, 1)
+    let klens  = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    var ki: i64 = 0
+    while ki < k_cnt {
+        let kfi = k_fns[ki]
+        let nptr = knames + ki * 256
+        var nlen = gpu_pkg_sanitize_name(nptr, 240, g_funcs[kfi].name_ptr, g_funcs[kfi].name_len)
+        var has_dup: bool = false
+        var occ: i64 = 0
+        var kj: i64 = 0
+        while kj < k_cnt {
+            if kj != ki {
+                var tmp_n: [256]u8
+                let kfj = k_fns[kj]
+                let lj = gpu_pkg_sanitize_name(&tmp_n[0], 240, g_funcs[kfj].name_ptr, g_funcs[kfj].name_len)
+                if nlen == lj && str_eq(nptr, nlen, &tmp_n[0], lj) {
+                    has_dup = true
+                    if kj < ki { occ += 1 }
+                }
+            }
+            kj += 1
+        }
+        if has_dup {
+            nptr[nlen] = ('_' as u8)
+            nlen += 1
+            nlen += gpu_pkg_fmt_u64(nptr + nlen, occ)
+        }
+        klens[ki] = nlen
+        ki += 1
+    }
+
+    // 2. Counts: blobs = spv blobs + amd blobs; metas = spv blobs + amd kernel metas
+    let blob_cnt = g_spv_blob_cnt + g_amd_blob_cnt
+    let meta_cnt = g_spv_blob_cnt + g_amd_kmeta_cnt
+
+    var strtab: Buf
+    buf_init(&strtab, 256 + k_cnt * 64 + g_amd_kmeta_cnt * 64)
+    let main_rel = gpu_pkg_add_str(&strtab, "main", 4)
+    let kname_rel = mmap_alloc_buf(k_cnt + 1, sizeof(i64)) as *i64
+    ki = 0
+    while ki < k_cnt {
+        kname_rel[ki] = gpu_pkg_add_str(&strtab, knames + ki * 256, klens[ki])
+        ki += 1
+    }
+    let amdsym_rel = mmap_alloc_buf(g_amd_kmeta_cnt + 1, sizeof(i64)) as *i64
+    var ami: i64 = 0
+    while ami < g_amd_kmeta_cnt {
+        amdsym_rel[ami] = gpu_pkg_add_str(&strtab, g_amd_kmetas[ami].kd_sym_ptr, g_amd_kmetas[ami].kd_sym_len)
+        ami += 1
+    }
+
+    let hdr_sz    = 32
+    let ktbl_sz   = k_cnt * 24
+    let mtbl_sz   = meta_cnt * 64
+    let btbl_sz   = blob_cnt * 16
+    let str_base  = hdr_sz + ktbl_sz + mtbl_sz + btbl_sz
+    let blobs_off = align_up(str_base + strtab.len, 64)
+
+    let blob_offs = mmap_alloc_buf(blob_cnt + 1, sizeof(i64)) as *i64
+    var cur_off = blobs_off
+    var bi: i64 = 0
+    while bi < g_spv_blob_cnt {
+        blob_offs[bi] = cur_off
+        cur_off = align_up(cur_off + g_spv_blobs[bi].byte_len, 64)
+        bi += 1
+    }
+    var ai: i64 = 0
+    while ai < g_amd_blob_cnt {
+        blob_offs[g_spv_blob_cnt + ai] = cur_off
+        cur_off = align_up(cur_off + g_amd_blobs[ai].byte_len, 64)
+        ai += 1
+    }
+    let total_bytes = cur_off
+
+    buf_init(out, total_bytes)
+
+    // Header (32B)
+    buf_bytes(out, "FICSHGPU", 8)
+    buf_u32(out, 1)
+    buf_u32(out, k_cnt)
+    buf_u32(out, blob_cnt)
+    buf_u32(out, meta_cnt)
+    buf_u64(out, total_bytes)
+
+    // Kernel Table (K * 24B)
+    ki = 0
+    while ki < k_cnt {
+        let kfi = k_fns[ki]
+        let arg_bytes = gpu_pkg_kernel_arg_bytes(kfi)
+        buf_u32(out, arg_bytes)
+        buf_u32(out, g_funcs[kfi].gpu_wg_x)
+        buf_u32(out, g_funcs[kfi].gpu_wg_y)
+        buf_u32(out, g_funcs[kfi].gpu_wg_z)
+        buf_u32(out, str_base + kname_rel[ki])
+        buf_u32(out, klens[ki])
+        ki += 1
+    }
+
+    // Meta Table (M * 64B): Vulkan SPIR-V entries, then AMD COv5 entries
+    bi = 0
+    while bi < g_spv_blob_cnt {
+        let sb = &g_spv_blobs[bi]
+        let kid = fn_to_kid[sb.fn_idx]
+        var fl: i64 = 0
+        if sb.pc_spilled != 0 { fl = 1 }
+        buf_u32(out, kid)
+        buf_u32(out, GPU_PKG_BACKEND_VULKAN)
+        buf_u32(out, sb.vk_ver)
+        buf_u32(out, bi)
+        buf_u32(out, sb.pc_size)
+        buf_u32(out, fl)
+        buf_u32(out, sb.trap_off)
+        buf_u32(out, -1) // implicit_off
+        buf_u32(out, sb.wg_x)
+        buf_u32(out, sb.wg_y)
+        buf_u32(out, sb.wg_z)
+        buf_u32(out, str_base + main_rel)
+        buf_u32(out, 4)
+        buf_u32(out, 0)
+        buf_u64(out, sb.cap_lo as i64)
+        bi += 1
+    }
+    ami = 0
+    while ami < g_amd_kmeta_cnt {
+        let am = &g_amd_kmetas[ami]
+        let kid = fn_to_kid[am.fn_idx]
+        var match_bi: i64 = g_spv_blob_cnt
+        ai = 0
+        while ai < g_amd_blob_cnt {
+            if g_amd_blobs[ai].arch_id == am.arch_id {
+                match_bi = g_spv_blob_cnt + ai
+                break
+            }
+            ai += 1
+        }
+        var sub = am.arch_id
+        if sub == 0 { sub = 1101 }
+        buf_u32(out, kid)
+        buf_u32(out, GPU_PKG_BACKEND_AMD)
+        buf_u32(out, sub)
+        buf_u32(out, match_bi)
+        buf_u32(out, am.kernarg_size)
+        buf_u32(out, 0)
+        buf_u32(out, am.trap_off)
+        buf_u32(out, am.implicit_off)
+        buf_u32(out, am.wg_x)
+        buf_u32(out, am.wg_y)
+        buf_u32(out, am.wg_z)
+        buf_u32(out, str_base + amdsym_rel[ami])
+        buf_u32(out, am.kd_sym_len)
+        buf_u32(out, 0)
+        buf_u64(out, 0)
+        ami += 1
+    }
+
+    // Blob Table (B * 16B)
+    bi = 0
+    while bi < g_spv_blob_cnt {
+        buf_u64(out, blob_offs[bi])
+        buf_u64(out, g_spv_blobs[bi].byte_len)
+        bi += 1
+    }
+    ai = 0
+    while ai < g_amd_blob_cnt {
+        buf_u64(out, blob_offs[g_spv_blob_cnt + ai])
+        buf_u64(out, g_amd_blobs[ai].byte_len)
+        ai += 1
+    }
+
+    // String Table + padding
+    buf_bytes(out, strtab.data, strtab.len)
+    buf_align(out, 64)
+
+    // Raw Blobs
+    bi = 0
+    while bi < g_spv_blob_cnt {
+        buf_bytes(out, g_spv_blobs[bi].bytes, g_spv_blobs[bi].byte_len)
+        buf_align(out, 64)
+        bi += 1
+    }
+    ai = 0
+    while ai < g_amd_blob_cnt {
+        buf_bytes(out, g_amd_blobs[ai].bytes, g_amd_blobs[ai].byte_len)
+        buf_align(out, 64)
+        ai += 1
+    }
+
+    sys_munmap(strtab.data, strtab.cap)
+    sys_munmap(knames, align_up(k_cnt * 256, 4096))
+    sys_munmap(klens as *u8, align_up(k_cnt * sizeof(i64), 4096))
+    sys_munmap(kname_rel as *u8, align_up((k_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(amdsym_rel as *u8, align_up((g_amd_kmeta_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(blob_offs as *u8, align_up((blob_cnt + 1) * sizeof(i64), 4096))
+}
+
+fn gpu_pkg_emit_l(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64, line: i64) -> i64 {
+    let idx = ir_emit(op, dst, a, b, imm, tid)
+    g_ir[idx].line = line
+    return idx
+}
+
+fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: i64, bundle_len: i64) {
+    let old_start = g_funcs[fi].ir_start
+    let old_cnt   = g_funcs[fi].ir_count
+    var vc        = g_funcs[fi].vreg_count
+    var sstart    = g_funcs[fi].slot_start
+    var scnt      = g_funcs[fi].slot_count
+
+    let pend_v = mmap_alloc_buf(256, sizeof(i64)) as *i64
+    let pend_t = mmap_alloc_buf(256, sizeof(i64)) as *i64
+    var pend_cnt: i64 = 0
+
+    let lpstart = g_funcs[launch_fi].param_start
+    let new_start = g_ir_cnt
+
+    var i: i64 = 0
+    while i < old_cnt {
+        let inst = &g_ir[old_start + i]
+        let op = inst.op
+
+        if op == IROp.Arg {
+            if pend_cnt < 256 {
+                pend_v[pend_cnt] = inst.a
+                pend_t[pend_cnt] = inst.tid
+                pend_cnt += 1
+            } else {
+                var p: i64 = 0
+                while p < pend_cnt {
+                    gpu_pkg_emit_l(IROp.Arg, -1, pend_v[p], -1, p, pend_t[p], inst.line)
+                    p += 1
+                }
+                pend_cnt = 0
+                ir_emit_copy(inst)
+            }
+            i += 1
+            continue
+        }
+
+        if op == IROp.GpuLaunch {
+            let line   = inst.line
+            let q_vreg = inst.a
+            let cfg_v  = inst.b
+            let kfi    = inst.imm
+            let dst_v  = inst.dst
+            let kid    = fn_to_kid[kfi]
+            if kid < 0 { die_msg("internal error: unresolved kernel id in @gpu_launch") }
+
+            let acnt = pend_cnt
+            pend_cnt = 0
+
+            let arg_bytes = gpu_pkg_kernel_arg_bytes(kfi)
+            var v_args: i64 = 0
+            if arg_bytes > 0 {
+                var nq = (arg_bytes + 7) / 8
+                if nq < 1 { nq = 1 }
+                let pack_tid = type_make_array(TID_U64, nq)
+
+                // Append new pack slot to fi's contiguous g_all_slots range
+                all_slots_ensure_cap(g_all_slot_cnt + scnt + 2)
+                if sstart + scnt != g_all_slot_cnt {
+                    let nsbase = g_all_slot_cnt
+                    var si: i64 = 0
+                    while si < scnt {
+                        g_all_slots[nsbase + si] = g_all_slots[sstart + si]
+                        si += 1
+                    }
+                    sstart = nsbase
+                    g_all_slot_cnt = nsbase + scnt
+                }
+                let pack_local_idx = scnt
+                let gidx = g_all_slot_cnt
+                g_all_slot_cnt += 1
+                scnt += 1
+                g_all_slots[gidx].name_hash  = 0u64
+                g_all_slots[gidx].type_id    = pack_tid
+                g_all_slots[gidx].stack_off  = 0
+                g_all_slots[gidx].addr_taken = 1
+                g_all_slots[gidx].home_vreg  = -1
+                g_all_slots[gidx].is_param   = 0
+                g_all_slots[gidx].param_idx  = 0
+                g_all_slots[gidx].is_const   = 0
+                g_all_slots[gidx].is_named   = 0
+
+                let ptr_tid = type_make_ptr(pack_tid, 0)
+                v_args = vc; vc += 1
+                gpu_pkg_emit_l(IROp.LeaLocal, v_args, -1, -1, pack_local_idx, ptr_tid, line)
+
+                let kpstart = g_funcs[kfi].param_start
+                var off: i64 = 0
+                var ai: i64 = 0
+                while ai < acnt {
+                    let ptid = g_fn_params[kpstart + ai].type_id
+                    var al = type_alignof(ptid)
+                    if al < 1 { al = 1 }
+                    off = align_up(off, al)
+                    let psz = type_sizeof(ptid)
+
+                    if type_is_aggregate(ptid) {
+                        var dst_p = v_args
+                        if off > 0 {
+                            let v_off = vc; vc += 1
+                            gpu_pkg_emit_l(IROp.ConstI, v_off, -1, -1, off, TID_I64, line)
+                            dst_p = vc; vc += 1
+                            gpu_pkg_emit_l(IROp.Add, dst_p, v_args, v_off, 0, TID_U64, line)
+                        }
+                        let mi = gpu_pkg_emit_l(IROp.Memcpy, -1, dst_p, pend_v[ai], psz, ptid, line)
+                        g_ir[mi].proof = GPU_PKG_PRF_TRUSTED
+                    } else {
+                        let si = gpu_pkg_emit_l(IROp.Store, -1, v_args, pend_v[ai], off, ptid, line)
+                        g_ir[si].proof = GPU_PKG_PRF_TRUSTED
+                    }
+                    off += psz
+                    ai += 1
+                }
+            } else {
+                v_args = vc; vc += 1
+                gpu_pkg_emit_l(IROp.ConstI, v_args, -1, -1, 0, TID_U64, line)
+            }
+
+            let v_bnd = vc; vc += 1
+            gpu_pkg_emit_l(IROp.LeaRodata, v_bnd, -1, -1, bundle_ro, type_make_ptr(TID_U8, 1), line)
+            let v_blen = vc; vc += 1
+            gpu_pkg_emit_l(IROp.ConstI, v_blen, -1, -1, bundle_len, TID_I64, line)
+            let v_kid = vc; vc += 1
+            gpu_pkg_emit_l(IROp.ConstI, v_kid, -1, -1, kid, TID_I64, line)
+            let v_alen = vc; vc += 1
+            gpu_pkg_emit_l(IROp.ConstI, v_alen, -1, -1, arg_bytes, TID_I64, line)
+
+            // 7 args: (queue, cfg, bundle_ptr, bundle_len, kernel_id, args_ptr, args_len)
+            gpu_pkg_emit_l(IROp.Arg, -1, q_vreg, -1, 0, g_fn_params[lpstart + 0].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, cfg_v,  -1, 1, g_fn_params[lpstart + 1].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, v_bnd,  -1, 2, g_fn_params[lpstart + 2].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, v_blen, -1, 3, g_fn_params[lpstart + 3].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, v_kid,  -1, 4, g_fn_params[lpstart + 4].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, v_args, -1, 5, g_fn_params[lpstart + 5].type_id, line)
+            gpu_pkg_emit_l(IROp.Arg, -1, v_alen, -1, 6, g_fn_params[lpstart + 6].type_id, line)
+
+            let ci = gpu_pkg_emit_l(IROp.Call, dst_v, -1, -1, launch_fi, TID_I64, line)
+            g_ir[ci].aux = 7
+            i += 1
+            continue
+        }
+
+        if pend_cnt > 0 {
+            var p: i64 = 0
+            while p < pend_cnt {
+                gpu_pkg_emit_l(IROp.Arg, -1, pend_v[p], -1, p, pend_t[p], inst.line)
+                p += 1
+            }
+            pend_cnt = 0
+        }
+        ir_emit_copy(inst)
+        i += 1
+    }
+
+    if pend_cnt > 0 {
+        var p: i64 = 0
+        while p < pend_cnt {
+            gpu_pkg_emit_l(IROp.Arg, -1, pend_v[p], -1, p, pend_t[p], 0)
+            p += 1
+        }
+    }
+
+    g_funcs[fi].ir_start   = new_start
+    g_funcs[fi].ir_count   = g_ir_cnt - new_start
+    g_funcs[fi].slot_start = sstart
+    g_funcs[fi].slot_count = scnt
+    g_funcs[fi].vreg_count = vc
+
+    sys_munmap(pend_v as *u8, align_up(256 * sizeof(i64), 4096))
+    sys_munmap(pend_t as *u8, align_up(256 * sizeof(i64), 4096))
+}
+
+fn gpu_pkg_lower_program() {
+    if g_gpu_fn_cnt <= 0 { return }
+    if g_spv_blob_cnt + g_amd_blob_cnt <= 0 {
+        die_msg("GPU codegen backends are not yet implemented for requested target (Phase 1A.4 supports vulkan:1.2..1.4 and amd:gfx1101)")
+    }
+
+    var k_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            k_cnt += 1
+        }
+        fi += 1
+    }
+    if k_cnt <= 0 { return }
+
+    let fn_to_kid = mmap_alloc_buf(g_func_cnt + 1, sizeof(i64)) as *i64
+    fi = 0
+    while fi <= g_func_cnt { fn_to_kid[fi] = -1; fi += 1 }
+    let k_fns = mmap_alloc_buf(k_cnt + 1, sizeof(i64)) as *i64
+    var ki: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 {
+            k_fns[ki] = fi
+            fn_to_kid[fi] = ki
+            ki += 1
+        }
+        fi += 1
+    }
+
+    // Check which host functions contain @gpu_launch
+    let host_has_launch = mmap_alloc_buf(g_func_cnt + 1, sizeof(u8))
+    var launch_fn_cnt: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        host_has_launch[fi] = 0u8
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == 0 && g_funcs[fi].ir_count > 0 {
+            let st = g_funcs[fi].ir_start
+            let cn = g_funcs[fi].ir_count
+            var j: i64 = 0
+            while j < cn {
+                if g_ir[st + j].op == IROp.GpuLaunch {
+                    host_has_launch[fi] = 1u8
+                    launch_fn_cnt += 1
+                    break
+                }
+                j += 1
+            }
+        }
+        fi += 1
+    }
+
+    if launch_fn_cnt > 0 {
+        let launch_fi = func_find(fnv1a_cstr("__ficsh_gpu_launch"))
+        if launch_fi < 0 {
+            die_msg("'@gpu_launch' requires 'import std.gpu'")
+        }
+
+        var bnd: Buf
+        gpu_pkg_build_bundle(&bnd, k_fns, fn_to_kid, k_cnt)
+        buf_align(&g_rodata, 64)
+        let ro_off = g_rodata.len
+        let ro_len = bnd.len
+        buf_bytes(&g_rodata, bnd.data, bnd.len)
+        sys_munmap(bnd.data, bnd.cap)
+
+        let orig_func_cnt = g_func_cnt
+        fi = 0
+        while fi < orig_func_cnt {
+            if host_has_launch[fi] != 0u8 {
+                gpu_pkg_rewrite_host_fn(fi, fn_to_kid, launch_fi, ro_off, ro_len)
+            }
+            fi += 1
+        }
+    }
+
+    sys_munmap(host_has_launch, align_up(g_func_cnt + 1, 4096))
+    sys_munmap(k_fns as *u8, align_up((k_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(fn_to_kid as *u8, align_up((g_func_cnt + 1) * sizeof(i64), 4096))
+}

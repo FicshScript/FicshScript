@@ -105,11 +105,13 @@ fi
 if "$FICSHC" --check --debug-gpu=bogus "$TMP/pos_gpu.fsc" 2>/dev/null; then
     echo "FAIL: invalid --debug-gpu accepted"; exit 1
 fi
-if "$FICSHC" "$TMP/pos_gpu.fsc" -o "$TMP/should_fail" 2>"$TMP/p0_err.txt"; then
-    echo "FAIL: non---check compilation of @kernel succeeded in Phase 0"; exit 1
+"$FICSHC" "$TMP/pos_gpu.fsc" -o "$TMP/pos_gpu_bin"
+test -x "$TMP/pos_gpu_bin"
+if "$FICSHC" --gpu=nvidia:sm_89 "$TMP/pos_gpu.fsc" -o "$TMP/should_fail" 2>"$TMP/p0_err.txt"; then
+    echo "FAIL: unimplemented target --gpu=nvidia:sm_89 succeeded"; exit 1
 fi
 grep -q "GPU codegen backends are not yet implemented" "$TMP/p0_err.txt"
-echo "  ok: CLI validation & clean Phase 0 backend gate"
+echo "  ok: CLI validation & unimplemented GPU target gate"
 
 # 5. Negative compile-time error suite
 check_fail() {
