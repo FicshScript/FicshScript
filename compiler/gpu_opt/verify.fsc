@@ -1,0 +1,324 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Internal GPU IR / SSA / CFG / Divergence Verifier (--debug-gpu=verify)
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn gpu_verify_fail(fi: i64, msg: *const u8) {
+    eprint_cstr("ficshc GPU IR verify error in fn ")
+    if fi >= 0 && fi < g_func_cnt && g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0 {
+        eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+    } else {
+        eprint_cstr("<anon>")
+    }
+    eprint_cstr(": ")
+    eprint_cstr(msg)
+    eprint_cstr("\n")
+    sys_exit(70)
+}
+
+fn gpu_verify_is_forbidden_op(op: i64) -> bool {
+    if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd ||
+       op == IROp.Syscall || op == IROp.LeaGlobal || op == IROp.LeaFn ||
+       op == IROp.Asm || op == IROp.GpuLaunch {
+        return true
+    }
+    if op == IROp.MemCheck || op == IROp.ProvCheck || op == IROp.CfiCheck ||
+       op == IROp.MemCheckRange || (op >= IROp.ProvExpose && op <= IROp.FetchBoundsBase) {
+        return true
+    }
+    return false
+}
+
+fn gpu_verify_check_use_dom(fi: i64, use_v: i64, use_bb: i64, use_pos: i64, vc: i64, def_cnt: *i64, def_bb: *i64, def_pos: *i64) {
+    if use_v < 0 { return }
+    if use_v >= vc { gpu_verify_fail(fi, "operand vreg out of range") }
+    if def_cnt[use_v] != 1 { gpu_verify_fail(fi, "SSA use references vreg without unique definition") }
+    let db = def_bb[use_v]
+    if db < 0 { gpu_verify_fail(fi, "SSA use references undefined vreg") }
+    if db == use_bb {
+        if def_pos[use_v] >= use_pos {
+            gpu_verify_fail(fi, "SSA intra-block use precedes definition")
+        }
+    } else if !gpu_cfg_dom(db, use_bb) {
+        gpu_verify_fail(fi, "SSA definition does not strictly dominate use")
+    }
+}
+
+fn gpu_verify_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    let f = &g_funcs[fi]
+    let m = &g_gpu_fn_meta[fi]
+    let start  = f.ir_start
+    let cnt    = f.ir_count
+    let vc     = f.vreg_count
+    let lc     = f.label_count
+    let sstart = f.slot_start
+    let scnt   = f.slot_count
+    if cnt <= 0 { gpu_verify_fail(fi, "empty GPU kernel IR") }
+
+    // Duplicate label check & instruction validity pre-pass
+    let lbl_seen = mmap_alloc_buf(lc + 4, sizeof(u8))
+    var li: i64 = 0
+    while li < lc + 4 { lbl_seen[li] = 0u8; li += 1 }
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        if gpu_verify_is_forbidden_op(op) {
+            gpu_verify_fail(fi, "forbidden host or CPU-runtime opcode in GPU IR")
+        }
+        if op == IROp.SlotLoad || op == IROp.SlotStore {
+            if inst.imm < 0 || inst.imm >= scnt {
+                gpu_verify_fail(fi, "SlotLoad/SlotStore out-of-range slot index")
+            }
+            let sl = &g_all_slots[sstart + inst.imm]
+            if sl.addr_taken == 0 && !type_is_aggregate(sl.type_id) {
+                gpu_verify_fail(fi, "unpromoted non-addr-taken scalar SlotLoad/SlotStore in GPU IR")
+            }
+        }
+        if op == IROp.Label {
+            if inst.dst < 0 || inst.dst >= lc { gpu_verify_fail(fi, "label id out of range") }
+            if lbl_seen[inst.dst] != 0u8 { gpu_verify_fail(fi, "duplicate Label definition") }
+            lbl_seen[inst.dst] = 1u8
+        }
+        k += 1
+    }
+    sys_munmap(lbl_seen, align_up((lc + 4) * sizeof(u8), 4096))
+
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { gpu_verify_fail(fi, "missing basic blocks in GPU IR") }
+    if g_ir[start].op != IROp.Label { gpu_verify_fail(fi, "entry basic block does not start with Label") }
+
+    // Check uniformity table sizing & bounds
+    if m.div_cnt != vc { gpu_verify_fail(fi, "div_cnt != vreg_count") }
+    var vi: i64 = 0
+    while vi < vc {
+        let dv = g_gpu_vreg_div[m.div_start + vi] as i64
+        if dv < DIV_CONST || dv > DIV_DIVERGENT { gpu_verify_fail(fi, "invalid divergence lattice value") }
+        vi += 1
+    }
+
+    let def_cnt = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let def_bb  = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let def_pos = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    vi = 0
+    while vi <= vc { def_cnt[vi] = 0; def_bb[vi] = -1; def_pos[vi] = -1; vi += 1 }
+
+    let merge_used = mmap_alloc_buf(lc + 4, sizeof(u8))
+    li = 0
+    while li < lc + 4 { merge_used[li] = 0u8; li += 1 }
+
+    // Pass 1: BB layout, merge placement, single-def SSA & branch targets
+    var b: i64 = 0
+    while b < bb_cnt {
+        let bs = g_gcfg_bb_start[b]
+        let be = g_gcfg_bb_end[b]
+        if bs >= be { gpu_verify_fail(fi, "empty basic block") }
+        if g_ir[start + bs].op != IROp.Label { gpu_verify_fail(fi, "basic block does not begin with Label") }
+        let term = &g_ir[start + be - 1]
+        if !gpu_is_terminator(term.op) { gpu_verify_fail(fi, "basic block does not end with terminator") }
+
+        var in_phi_zone: bool = true
+        k = bs + 1
+        while k < be {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { gpu_verify_fail(fi, "unexpected Nop after GPU middle-end") }
+            if op == IROp.Label { gpu_verify_fail(fi, "Label inside basic block body") }
+            if op == IROp.GpuPhi {
+                if !in_phi_zone { gpu_verify_fail(fi, "GpuPhi appears after non-phi instruction in basic block") }
+            } else {
+                in_phi_zone = false
+            }
+            if op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge {
+                if k != be - 2 { gpu_verify_fail(fi, "CfgSelMerge/CfgLoopMerge must appear immediately before terminator") }
+            }
+            if k < be - 1 && gpu_is_terminator(op) {
+                gpu_verify_fail(fi, "terminator inside basic block body")
+            }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                if inst.dst >= vc { gpu_verify_fail(fi, "dst vreg >= vreg_count") }
+                def_cnt[inst.dst] += 1
+                if def_cnt[inst.dst] > 1 { gpu_verify_fail(fi, "SSA single-definition violated") }
+                def_bb[inst.dst]  = b
+                def_pos[inst.dst] = k
+            }
+            k += 1
+        }
+
+        // Branch target checks
+        let top = term.op
+        if top == IROp.Jmp || top == IROp.BrZ || top == IROp.BrNZ || top == IROp.GpuBrUniform {
+            if term.imm < 0 || term.imm >= lc || g_gcfg_lbl_bb[term.imm] < 0 {
+                gpu_verify_fail(fi, "branch target references invalid label")
+            }
+            if top == IROp.GpuBrUniform {
+                if term.aux != GPU_BRU_Z && term.aux != GPU_BRU_NZ {
+                    gpu_verify_fail(fi, "invalid GpuBrUniform polarity in aux")
+                }
+                if term.a >= 0 && (g_gpu_vreg_div[m.div_start + term.a] as i64) > DIV_SG_UNIFORM {
+                    gpu_verify_fail(fi, "GpuBrUniform condition is divergent")
+                }
+            }
+        } else if top == IROp.Switch {
+            if term.imm < 0 || term.imm >= g_sw_tbl_cnt { gpu_verify_fail(fi, "invalid Switch table index") }
+            let sw = &g_sw_tbls[term.imm]
+            if sw.def_lbl < 0 || sw.def_lbl >= lc || g_gcfg_lbl_bb[sw.def_lbl] < 0 {
+                gpu_verify_fail(fi, "Switch default target references invalid label")
+            }
+            var sk: i64 = 0
+            while sk < sw.span {
+                let sl = g_sw_lbls[sw.entry_start + sk]
+                if sl < 0 || sl >= lc || g_gcfg_lbl_bb[sl] < 0 {
+                    gpu_verify_fail(fi, "Switch case target references invalid label")
+                }
+                sk += 1
+            }
+        }
+
+        // Structurization merge checks (when CFG is reducible)
+        if g_gcfg_has_irreducible == 0 && g_gcfg_rpo_pos[b] >= 0 {
+            if m.is_structurized == 0 { gpu_verify_fail(fi, "reducible CFG not marked structurized") }
+            var merge_inst: *IRInst = null
+            if be - 2 >= bs + 1 {
+                let cand = &g_ir[start + be - 2]
+                if cand.op == IROp.CfgSelMerge || cand.op == IROp.CfgLoopMerge {
+                    merge_inst = cand
+                }
+            }
+            if g_gcfg_loop_is_hdr[b] != 0u8 {
+                if merge_inst == null || merge_inst.op != IROp.CfgLoopMerge {
+                    gpu_verify_fail(fi, "loop header missing CfgLoopMerge before terminator")
+                }
+                if merge_inst.imm < 0 || merge_inst.imm >= lc || g_gcfg_lbl_bb[merge_inst.imm] < 0 {
+                    gpu_verify_fail(fi, "CfgLoopMerge merge label invalid")
+                }
+                if merge_inst.aux < 0 || merge_inst.aux >= lc || g_gcfg_lbl_bb[merge_inst.aux] < 0 {
+                    gpu_verify_fail(fi, "CfgLoopMerge continue label invalid")
+                }
+                if merge_used[merge_inst.imm] != 0u8 {
+                    gpu_verify_fail(fi, "multiple structured constructs share same merge block")
+                }
+                merge_used[merge_inst.imm] = 1u8
+            } else if g_gcfg_succ_cnt[b] >= 2 {
+                if merge_inst == null || merge_inst.op != IROp.CfgSelMerge {
+                    gpu_verify_fail(fi, "conditional/switch branch missing CfgSelMerge before terminator")
+                }
+                if merge_inst.imm < 0 || merge_inst.imm >= lc || g_gcfg_lbl_bb[merge_inst.imm] < 0 {
+                    gpu_verify_fail(fi, "CfgSelMerge merge label invalid")
+                }
+                if merge_used[merge_inst.imm] != 0u8 {
+                    gpu_verify_fail(fi, "multiple structured constructs share same merge block")
+                }
+                merge_used[merge_inst.imm] = 1u8
+            } else if merge_inst != null {
+                gpu_verify_fail(fi, "unexpected CfgSelMerge/CfgLoopMerge on unconditional single-succ block")
+            }
+        }
+        b += 1
+    }
+
+    // Pass 2: SSA dominance of every use & GpuPhi predecessor verification + WorkitemId divergence check
+    b = 0
+    while b < bb_cnt {
+        if g_gcfg_rpo_pos[b] < 0 { b += 1; continue }
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        let pc = g_gcfg_pred_cnt[b]
+        let poff = g_gcfg_pred_off[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Label { k += 1; continue }
+            if op == IROp.GpuPhi {
+                if inst.aux != pc {
+                    gpu_verify_fail(fi, "GpuPhi operand count does not match CFG predecessor count")
+                }
+                var pi: i64 = 0
+                while pi < inst.aux {
+                    let pa = &g_gpu_phi_args[inst.imm + pi]
+                    if pa.pred_lbl < 0 || pa.pred_lbl >= lc {
+                        gpu_verify_fail(fi, "GpuPhi predecessor label out of range")
+                    }
+                    let pbb = g_gcfg_lbl_bb[pa.pred_lbl]
+                    if pbb < 0 { gpu_verify_fail(fi, "GpuPhi predecessor label not in CFG") }
+                    var is_real_pred: bool = false
+                    var ri: i64 = 0
+                    while ri < pc {
+                        if g_gcfg_pred_from[poff + ri] == pbb { is_real_pred = true; break }
+                        ri += 1
+                    }
+                    if !is_real_pred { gpu_verify_fail(fi, "GpuPhi references non-predecessor block") }
+                    var dj: i64 = 0
+                    while dj < pi {
+                        if g_gpu_phi_args[inst.imm + dj].pred_lbl == pa.pred_lbl {
+                            gpu_verify_fail(fi, "duplicate predecessor label in GpuPhi")
+                        }
+                        dj += 1
+                    }
+                    if pa.val_vreg < 0 || pa.val_vreg >= vc {
+                        gpu_verify_fail(fi, "GpuPhi incoming vreg out of range")
+                    }
+                    if def_cnt[pa.val_vreg] != 1 || def_bb[pa.val_vreg] < 0 {
+                        gpu_verify_fail(fi, "GpuPhi incoming vreg missing unique definition")
+                    }
+                    if !gpu_cfg_dom(def_bb[pa.val_vreg], pbb) {
+                        gpu_verify_fail(fi, "GpuPhi incoming vreg does not dominate predecessor edge")
+                    }
+                    pi += 1
+                }
+                k += 1
+                continue
+            }
+
+            if op == IROp.GpuWorkitemId && inst.dst >= 0 && inst.dst < vc {
+                let dv = g_gpu_vreg_div[m.div_start + inst.dst] as i64
+                if inst.imm < GPU_WID_WG_X && dv != DIV_DIVERGENT {
+                    gpu_verify_fail(fi, "thread-varying GpuWorkitemId not marked divergent")
+                }
+                if inst.imm >= GPU_WID_WG_X && dv < DIV_WG_UNIFORM {
+                    gpu_verify_fail(fi, "workgroup coordinate invalid uniformity")
+                }
+            }
+
+            gpu_verify_check_use_dom(fi, inst.a, b, k, vc, def_cnt, def_bb, def_pos)
+            gpu_verify_check_use_dom(fi, inst.b, b, k, vc, def_cnt, def_bb, def_pos)
+            gpu_verify_check_use_dom(fi, inst.sret, b, k, vc, def_cnt, def_bb, def_pos)
+            if inst_uses_aux_vreg(inst) {
+                gpu_verify_check_use_dom(fi, inst.aux, b, k, vc, def_cnt, def_bb, def_pos)
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    sys_munmap(merge_used, align_up((lc + 4) * sizeof(u8), 4096))
+    sys_munmap(def_cnt as *u8, align_up((vc + 1) * sizeof(i64), 4096))
+    sys_munmap(def_bb as *u8, align_up((vc + 1) * sizeof(i64), 4096))
+    sys_munmap(def_pos as *u8, align_up((vc + 1) * sizeof(i64), 4096))
+}

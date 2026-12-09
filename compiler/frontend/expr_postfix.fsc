@@ -1573,6 +1573,314 @@ fn lower_inferred_gen_call(gfi: i64, call_pos: i64, out: *ExprVal) {
     out.slot_idx = -1
 }
 
+fn is_gpu_dim3_tid(tid: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt || g_types[tid].kind != TypeKind.Struct { return false }
+    if type_sizeof(tid) != 12 { return false }
+    let sidx = g_types[tid].count
+    if sidx < 0 || sidx >= g_struct_cnt { return false }
+    if g_structs[sidx].field_count != 3 { return false }
+    let fs = g_structs[sidx].field_start
+    return g_fields[fs].type_id == TID_U32 &&
+           g_fields[fs + 1].type_id == TID_U32 &&
+           g_fields[fs + 2].type_id == TID_U32
+}
+
+fn is_gpu_launch_cfg_tid(tid: i64) -> bool {
+    if g_arch_on != 0 && arch_is_flex(tid) {
+        arch_note(tid)
+        return true
+    }
+    if tid < 0 || tid >= g_type_cnt || g_types[tid].kind != TypeKind.Struct { return false }
+    if type_sizeof(tid) != 28 { return false }
+    let sidx = g_types[tid].count
+    if sidx < 0 || sidx >= g_struct_cnt { return false }
+    let fc = g_structs[sidx].field_count
+    let fs = g_structs[sidx].field_start
+    if fc == 3 {
+        return is_gpu_dim3_tid(g_fields[fs].type_id) &&
+               is_gpu_dim3_tid(g_fields[fs + 1].type_id) &&
+               g_fields[fs + 2].type_id == TID_U32
+    }
+    if fc == 7 {
+        var i: i64 = 0
+        while i < 7 {
+            if g_fields[fs + i].type_id != TID_U32 { return false }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+fn lower_gpu_launch(at_pos: i64, name_pos: i64, out: *ExprVal) {
+    if g_cur_exec_domain != 0 {
+        tok_die_range(at_pos, name_pos, "'@gpu_launch' can only be called from host code")
+        return
+    }
+    // Arg 0: mutable queue pointer (*GpuQueue)
+    let q_pos = g_tok_pos
+    var eq: ExprVal
+    lower_rval(&eq)
+    if g_arch_on != 0 && arch_is_flex(eq.tid) {
+        arch_note(eq.tid)
+    } else if !type_is_ptr(eq.tid) || (g_types[eq.tid].flags & 1) != 0 || type_addr_space(eq.tid) != AS_HOST {
+        tok_die_from(q_pos, "@gpu_launch first argument must be a mutable host queue pointer (*GpuQueue)")
+    }
+    tok_expect(TokKind.Comma, "expected ',' after queue in @gpu_launch")
+
+    // Arg 1: GpuLaunchCfg struct
+    let cfg_pos = g_tok_pos
+    var ecfg: ExprVal
+    lower_rval(&ecfg)
+    if !is_gpu_launch_cfg_tid(ecfg.tid) {
+        tok_die_from(cfg_pos, "@gpu_launch second argument must be a GpuLaunchCfg struct ({ grid: Dim3, workgroup: Dim3, shared_bytes: u32 })")
+    }
+    tok_expect(TokKind.Comma, "expected ',' after launch configuration in @gpu_launch")
+
+    // Arg 2: static @kernel reference (`k`, `k[T]`, `mod.k`, `mod.k[T]`)
+    let k_pos = g_tok_pos
+    if tok_kind() != TokKind.Ident {
+        tok_die_from(k_pos, "expected @kernel function name as third argument to @gpu_launch")
+        return
+    }
+    let kt = cur_tok()
+    var kh = fnv1a(kt.ptr, kt.len)
+    let cmh = tok_mod_hash(k_pos)
+    tok_adv()
+
+    var kfi: i64 = -1
+    var inferred_gfi: i64 = -1
+
+    if tok_kind() == TokKind.Dot {
+        var rmod: ResName
+        if !res_value(cmh, kh, k_pos, &rmod) || rmod.kind != DECL_KIND_MODULE_ALIAS {
+            tok_die_from(k_pos, "expected module alias before '.' in @gpu_launch")
+            return
+        }
+        var mh = mod_alias_target(cmh, kh)
+        if mh == 0 { mh = mod_alias_find(kh) }
+        tok_adv() // '.'
+        let k2_pos = g_tok_pos
+        if tok_kind() != TokKind.Ident {
+            tok_die_from(k2_pos, "expected @kernel function name after '.' in @gpu_launch")
+            return
+        }
+        let k2t = cur_tok()
+        kh = fnv1a(k2t.ptr, k2t.len)
+        tok_adv()
+        if tok_kind() == TokKind.LBrack {
+            let gfi = gen_tmpl_find_mod(1, mh, kh)
+            if gfi < 0 {
+                tok_die_from(k_pos, "unknown generic @kernel in @gpu_launch")
+                return
+            }
+            if g_gen_tmpls[gfi].gpu_stage != GPU_STAGE_COMPUTE {
+                tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                return
+            }
+            tok_adv() // '['
+            var atids2: [8]i64
+            var acnt2: i64 = 0
+            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                if acnt2 > 0 {
+                    tok_expect(TokKind.Comma, "expected ',' in generic args")
+                    if tok_kind() == TokKind.RBrack { break }
+                }
+                if acnt2 >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
+                atids2[acnt2] = parse_type()
+                acnt2 += 1
+            }
+            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+            kfi = instantiate_gen_fn(gfi, &atids2[0], acnt2, k_pos)
+        } else {
+            kfi = func_find_mod(mh, kh)
+            if kfi >= 0 {
+                if g_funcs[kfi].gpu_stage != GPU_STAGE_COMPUTE {
+                    tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                    return
+                }
+            } else {
+                inferred_gfi = gen_tmpl_find_mod(1, mh, kh)
+                if inferred_gfi < 0 {
+                    tok_die_from(k_pos, "unknown @kernel function in @gpu_launch")
+                    return
+                }
+                if g_gen_tmpls[inferred_gfi].gpu_stage != GPU_STAGE_COMPUTE {
+                    tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                    return
+                }
+            }
+        }
+    } else {
+        var rk_res: ResName
+        if !res_value(cmh, kh, k_pos, &rk_res) {
+            tok_die_from(k_pos, "unknown @kernel function in @gpu_launch")
+            return
+        }
+        let mh = rk_res.mh
+        if tok_kind() == TokKind.LBrack {
+            if rk_res.kind != DECL_KIND_GENERIC_FN {
+                tok_die_from(k_pos, "expected generic @kernel function before '[' in @gpu_launch")
+                return
+            }
+            let gfi = gen_tmpl_find_mod(1, mh, kh)
+            if gfi < 0 || g_gen_tmpls[gfi].gpu_stage != GPU_STAGE_COMPUTE {
+                tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                return
+            }
+            tok_adv() // '['
+            var atids: [8]i64
+            var acnt_t: i64 = 0
+            while tok_kind() != TokKind.RBrack && tok_kind() != TokKind.Eof {
+                if acnt_t > 0 {
+                    tok_expect(TokKind.Comma, "expected ',' in generic args")
+                    if tok_kind() == TokKind.RBrack { break }
+                }
+                if acnt_t >= MAX_GEN_TPARAMS { fe_fatal(); tok_die("too many generic type arguments (maximum 8)") }
+                atids[acnt_t] = parse_type()
+                acnt_t += 1
+            }
+            tok_expect(TokKind.RBrack, "expected ']' closing generic args")
+            kfi = instantiate_gen_fn(gfi, &atids[0], acnt_t, k_pos)
+        } else if rk_res.kind == DECL_KIND_FN {
+            kfi = func_find_mod(mh, kh)
+            if kfi < 0 || g_funcs[kfi].gpu_stage != GPU_STAGE_COMPUTE {
+                tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                return
+            }
+        } else if rk_res.kind == DECL_KIND_GENERIC_FN {
+            inferred_gfi = gen_tmpl_find_mod(1, mh, kh)
+            if inferred_gfi < 0 || g_gen_tmpls[inferred_gfi].gpu_stage != GPU_STAGE_COMPUTE {
+                tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+                return
+            }
+        } else {
+            tok_die_from(k_pos, "third argument to @gpu_launch must be a @kernel function")
+            return
+        }
+    }
+
+    // Args 3..N: kernel arguments
+    let ibase = g_igc_top
+    var acnt: i64 = 0
+    while tok_kind() == TokKind.Comma {
+        tok_adv()
+        if tok_kind() == TokKind.RParen { break }
+        var ae: ExprVal
+        let arg_pos = g_tok_pos
+        lower_rval_expect(&ae, -1)
+        igc_push(&ae, arg_pos)
+        acnt += 1
+    }
+    tok_expect(TokKind.RParen, "expected ')' after @gpu_launch arguments")
+
+    if inferred_gfi >= 0 {
+        let saved_pos = g_tok_pos
+        var param_tpos: [64]i64
+        let pcnt_g = gen_tmpl_param_tpos(inferred_gfi, k_pos, ibase, &param_tpos[0])
+        if acnt != pcnt_g {
+            g_igc_top = ibase
+            tok_die_from(k_pos, "wrong number of kernel arguments in @gpu_launch")
+            return
+        }
+        let tcnt = g_gen_tmpls[inferred_gfi].tparam_cnt
+        var inferred: [8]i64
+        var ti: i64 = 0
+        while ti < MAX_GEN_TPARAMS { inferred[ti] = -1; ti += 1 }
+        var pi: i64 = 0
+        while pi < pcnt_g {
+            let ae = &g_igc_e[ibase + pi]
+            if ae.is_lit != 1 && ae.is_lit != 2 {
+                unify_param_pattern(inferred_gfi, param_tpos[pi], ae.tid, &inferred[0], g_igc_pos[ibase + pi], ae.is_lit, 0)
+            }
+            pi += 1
+        }
+        pi = 0
+        while pi < pcnt_g {
+            let ae = &g_igc_e[ibase + pi]
+            if ae.is_lit == 1 || ae.is_lit == 2 {
+                unify_param_pattern(inferred_gfi, param_tpos[pi], ae.tid, &inferred[0], g_igc_pos[ibase + pi], ae.is_lit, ae.lit_hi64)
+            }
+            pi += 1
+        }
+        tok_goto(saved_pos)
+        ti = 0
+        while ti < tcnt {
+            if inferred[ti] < 0 {
+                g_igc_top = ibase
+                if g_arch_on != 0 {
+                    let dst_unk = ir_new_vreg(TID_I64)
+                    ir_emit(IROp.ConstI, dst_unk, -1, -1, 0, TID_I64)
+                    out.vreg = dst_unk; out.tid = TID_I64
+                    return
+                }
+                tok_die_from(k_pos, "cannot infer generic type argument(s) for @kernel in @gpu_launch; specify explicit '[T]' type arguments")
+                return
+            }
+            ti += 1
+        }
+        kfi = instantiate_gen_fn(inferred_gfi, &inferred[0], tcnt, k_pos)
+    }
+
+    let pstart = g_funcs[kfi].param_start
+    let pcnt = g_funcs[kfi].param_cnt
+    if acnt != pcnt {
+        g_igc_top = ibase
+        tok_die_from(k_pos, "wrong number of kernel arguments in @gpu_launch")
+        return
+    }
+
+    let arg_base = g_call_arg_top
+    var ai: i64 = 0
+    while ai < acnt {
+        let ae = &g_igc_e[ibase + ai]
+        let arg_pos = g_igc_pos[ibase + ai]
+        let want = g_fn_params[pstart + ai].type_id
+        adapt_lit(ae, want, arg_pos)
+        var av = ae.vreg
+        var at = ae.tid
+        if !type_assign_compat(want, at) {
+            g_call_arg_top = arg_base
+            g_igc_top = ibase
+            tok_die_from(arg_pos, "kernel argument type mismatch in @gpu_launch")
+            return
+        }
+        if type_is_float(want) && at != want {
+            av = emit_cast_if_needed(av, at, want)
+            at = want
+        } else if type_is_aggregate(want) {
+            if ae.tmp_slot_p1 == 0 || at != want {
+                let tmp_s = fn_add_slot(0u64, want, 0, 0)
+                g_all_slots[g_cur_slot_base + tmp_s].addr_taken = 1
+                let ta = ir_new_vreg(type_make_ptr(want, 0))
+                ir_emit(IROp.LeaLocal, ta, -1, -1, tmp_s, type_make_ptr(want, 0))
+                ir_emit(IROp.Memcpy, -1, ta, av, type_sizeof(want), want)
+                av = ta
+                at = want
+            }
+        }
+        call_arg_push(av, at)
+        ai += 1
+    }
+    g_igc_top = ibase
+
+    ai = 0
+    while ai < acnt {
+        ir_emit(IROp.Arg, -1, g_call_arg_v[arg_base + ai], -1, ai, g_call_arg_t[arg_base + ai])
+        ai += 1
+    }
+    g_call_arg_top = arg_base
+
+    let dst = ir_new_vreg(TID_I64)
+    let lidx = ir_emit(IROp.GpuLaunch, dst, eq.vreg, ecfg.vreg, kfi, TID_I64)
+    g_ir[lidx].aux = acnt
+    out.vreg = dst
+    out.tid = TID_I64
+    out.is_lval = 0
+    out.slot_idx = -1
+    out.tmp_slot_p1 = 0
+}
+
 fn lower_primary(out: *ExprVal) {
     out.vreg = -1
     out.tid = TID_I64
@@ -1741,6 +2049,18 @@ fn lower_primary(out: *ExprVal) {
         return
     }
     if k == TokKind.At {
+        if g_tok_pos + 2 < g_tok_cnt &&
+           g_toks[g_tok_pos + 1].kind == TokKind.Ident &&
+           str_eq_cstr(g_toks[g_tok_pos + 1].ptr, g_toks[g_tok_pos + 1].len, "gpu_launch") &&
+           g_toks[g_tok_pos + 2].kind == TokKind.LParen {
+            let at_pos = g_tok_pos
+            tok_adv() // '@'
+            let name_pos = g_tok_pos
+            tok_adv() // 'gpu_launch'
+            tok_adv() // '('
+            lower_gpu_launch(at_pos, name_pos, out)
+            return
+        }
         lower_at_intrinsic(out)
         return
     }

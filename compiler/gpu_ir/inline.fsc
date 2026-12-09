@@ -1,0 +1,516 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Phase G0: Device Reachability, Inliner, SROA/Mem2Reg & KernArgLoad
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import opt.sroa_mem2reg
+import gpu_ir.state as gpu_ir_state
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const GPU_MAX_INLINED_INSTS = 65536
+
+fn gpu_is_host_only_op(op: i64) -> bool {
+    return op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+           op == IROp.LeaGlobal || op == IROp.LeaFn || op == IROp.Asm ||
+           op == IROp.GpuLaunch
+}
+
+// Inline one sweep of all IROp.Call sites in `fi`. Returns true if any call was inlined.
+fn gpu_inline_calls_pass(fi: i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var has_call: bool = false
+    var k: i64 = 0
+    while k < cnt {
+        if g_ir[start + k].op == IROp.Call { has_call = true; break }
+        k += 1
+    }
+    if !has_call { return false }
+
+    let new_start = g_ir_cnt
+    var vc = g_funcs[fi].vreg_count
+    var lc = g_funcs[fi].label_count
+    var cur_sstart = g_funcs[fi].slot_start
+    var cur_scnt   = g_funcs[fi].slot_count
+    var slots_relocated: bool = false
+
+    var smap_cap: i64 = 64
+    var slot_map = mmap_alloc_buf(smap_cap, sizeof(i64)) as *i64
+    var sw_cap: i64 = 64
+    var sw_buf = mmap_alloc_buf(sw_cap, sizeof(i64)) as *i64
+
+    var pending_cnt: i64 = 0
+    var i: i64 = 0
+    while i < cnt {
+        if g_ir_cnt - new_start > GPU_MAX_INLINED_INSTS {
+            die_msg("inlined GPU kernel exceeds maximum instruction limit")
+        }
+        var inst = g_ir[start + i]
+        if inst.op == IROp.Nop {
+            i += 1
+            continue
+        }
+        if inst.op == IROp.Arg {
+            pass_arg_reserve(pending_cnt + 1)
+            g_pass_arg_a[pending_cnt] = start + i
+            pending_cnt += 1
+            i += 1
+            continue
+        }
+        if inst.op == IROp.Call {
+            let callee = inst.imm
+            if callee == fi || callee < 0 || callee >= g_func_cnt || g_funcs[callee].defined == 0 {
+                die_msg("invalid call target inside GPU @kernel/@device function")
+            }
+            let cvc = g_funcs[callee].vreg_count
+            let clc = g_funcs[callee].label_count
+            let vbase = vc
+            vc += cvc
+            let lbase = lc
+            let exit_lbl = lbase + clc
+            lc = exit_lbl + 1
+
+            let csstart = g_funcs[callee].slot_start
+            let cscnt   = g_funcs[callee].slot_count
+            let cpcnt   = g_funcs[callee].param_cnt
+            let ret_tid = g_funcs[callee].ret_tid
+            let ret_is_agg = type_is_aggregate(ret_tid)
+            let need_ret_slot = (!ret_is_agg && ret_tid != TID_VOID && inst.dst >= 0)
+
+            var need_slots = cscnt
+            if need_ret_slot { need_slots += 1 }
+
+            if need_slots > 0 {
+                if !slots_relocated {
+                    all_slots_ensure_cap(g_all_slot_cnt + cur_scnt + need_slots + 16)
+                    let nsbase = g_all_slot_cnt
+                    var rj: i64 = 0
+                    while rj < cur_scnt {
+                        g_all_slots[nsbase + rj] = g_all_slots[cur_sstart + rj]
+                        rj += 1
+                    }
+                    cur_sstart = nsbase
+                    g_all_slot_cnt = nsbase + cur_scnt
+                    slots_relocated = true
+                } else {
+                    all_slots_ensure_cap(g_all_slot_cnt + need_slots + 16)
+                }
+            }
+
+            if cscnt > smap_cap {
+                slot_map = mmap_grow_buf(slot_map as *u8, smap_cap, sizeof(i64), cscnt, &smap_cap) as *i64
+            }
+
+            var si: i64 = 0
+            while si < cscnt {
+                let csl = &g_all_slots[csstart + si]
+                let gidx = g_all_slot_cnt
+                g_all_slot_cnt += 1
+                g_all_slots[gidx].name_hash = 0u64
+                g_all_slots[gidx].type_id   = csl.type_id
+                g_all_slots[gidx].stack_off = 0
+                if si < cpcnt && type_is_aggregate(csl.type_id) {
+                    g_all_slots[gidx].addr_taken = 1
+                    g_all_slots[gidx].is_const   = 0
+                } else {
+                    g_all_slots[gidx].addr_taken = csl.addr_taken
+                    g_all_slots[gidx].is_const   = csl.is_const
+                }
+                // GPU inlining runs before Mem2Reg; ensure fresh slot promotion in caller
+                g_all_slots[gidx].home_vreg = -1
+                g_all_slots[gidx].is_param  = 0
+                g_all_slots[gidx].param_idx = 0
+                g_all_slots[gidx].is_named  = 0
+                slot_map[si] = cur_scnt
+                cur_scnt += 1
+                si += 1
+            }
+
+            var ret_slot: i64 = -1
+            if need_ret_slot {
+                let ridx = g_all_slot_cnt
+                g_all_slot_cnt += 1
+                g_all_slots[ridx].name_hash  = 0u64
+                g_all_slots[ridx].type_id    = ret_tid
+                g_all_slots[ridx].stack_off  = 0
+                g_all_slots[ridx].addr_taken = 0
+                g_all_slots[ridx].home_vreg  = -1
+                g_all_slots[ridx].is_param   = 0
+                g_all_slots[ridx].param_idx  = 0
+                g_all_slots[ridx].is_const   = 0
+                g_all_slots[ridx].is_named   = 0
+                ret_slot = cur_scnt
+                cur_scnt += 1
+            }
+
+            // Bind incoming Arg values into cloned callee parameter slots
+            var ai: i64 = 0
+            while ai < pending_cnt && ai < cpcnt {
+                let ainst = g_ir[g_pass_arg_a[ai]]
+                let arg_a   = ainst.a
+                let arg_tid = ainst.tid
+                let ptid    = g_all_slots[csstart + ai].type_id
+                let cslot   = slot_map[ai]
+                if type_is_aggregate(ptid) {
+                    let tmp_v = vc; vc += 1
+                    let ptr_t = type_make_ptr(ptid, 0)
+                    ir_emit(IROp.LeaLocal, tmp_v, -1, -1, cslot, ptr_t)
+                    ir_emit(IROp.Memcpy, -1, tmp_v, arg_a, type_sizeof(ptid), ptid)
+                } else {
+                    var val_v = arg_a
+                    if ptid != arg_tid && type_is_int(ptid) && ptid != TID_BOOL && type_sizeof(ptid) < 8 {
+                        val_v = vc; vc += 1
+                        ir_emit(IROp.Cast, val_v, arg_a, -1, arg_tid, ptid)
+                    }
+                    ir_emit(IROp.SlotStore, -1, val_v, -1, cslot, ptid)
+                }
+                ai += 1
+            }
+            pending_cnt = 0
+
+            // Emit remapped callee body
+            let cstart = g_funcs[callee].ir_start
+            let ccnt   = g_funcs[callee].ir_count
+            var j: i64 = 0
+            while j < ccnt {
+                if g_ir_cnt - new_start > GPU_MAX_INLINED_INSTS {
+                    die_msg("inlined GPU kernel exceeds maximum instruction limit")
+                }
+                var ci = g_ir[cstart + j]
+                let cop = ci.op
+                if cop == IROp.Nop { j += 1; continue }
+                if cop == IROp.Label {
+                    ir_emit(IROp.Label, lbase + ci.dst, -1, -1, 0, TID_VOID)
+                    j += 1
+                    continue
+                }
+                if cop == IROp.Jmp || cop == IROp.BrZ || cop == IROp.BrNZ || cop == IROp.GpuBrUniform {
+                    var na = ci.a
+                    if na >= 0 { na += vbase }
+                    let ni = ir_emit(cop, -1, na, -1, lbase + ci.imm, ci.tid)
+                    g_ir[ni].aux = ci.aux
+                    g_ir[ni].line = ci.line
+                    j += 1
+                    continue
+                }
+                if cop == IROp.Switch {
+                    let old_sw = g_sw_tbls[ci.imm]
+                    if old_sw.span > sw_cap {
+                        sw_buf = mmap_grow_buf(sw_buf as *u8, sw_cap, sizeof(i64), old_sw.span, &sw_cap) as *i64
+                    }
+                    var sk: i64 = 0
+                    while sk < old_sw.span {
+                        sw_buf[sk] = g_sw_lbls[old_sw.entry_start + sk] + lbase
+                        sk += 1
+                    }
+                    let new_sw_idx = sw_tbl_add(old_sw.min_val, old_sw.span, old_sw.def_lbl + lbase, sw_buf)
+                    var na = ci.a
+                    if na >= 0 { na += vbase }
+                    let ni = ir_emit(IROp.Switch, -1, na, -1, new_sw_idx, ci.tid)
+                    g_ir[ni].line = ci.line
+                    j += 1
+                    continue
+                }
+                if cop == IROp.Ret {
+                    if ret_is_agg {
+                        if ci.a >= 0 && inst.sret >= 0 {
+                            ir_emit(IROp.Memcpy, -1, inst.sret, vbase + ci.a, type_sizeof(ret_tid), ret_tid)
+                        }
+                    } else if ret_slot >= 0 && ci.a >= 0 {
+                        ir_emit(IROp.SlotStore, -1, vbase + ci.a, -1, ret_slot, ret_tid)
+                    }
+                    ir_emit(IROp.Jmp, -1, -1, -1, exit_lbl, TID_VOID)
+                    j += 1
+                    continue
+                }
+                if cop == IROp.LeaLocal || cop == IROp.SlotLoad {
+                    let nd = vbase + ci.dst
+                    let ni = ir_emit(cop, nd, -1, -1, slot_map[ci.imm], ci.tid)
+                    g_ir[ni].line = ci.line
+                    g_ir[ni].proof = ci.proof
+                    j += 1
+                    continue
+                }
+                if cop == IROp.SlotStore {
+                    var na = ci.a
+                    if na >= 0 { na += vbase }
+                    let ni = ir_emit(IROp.SlotStore, -1, na, -1, slot_map[ci.imm], ci.tid)
+                    g_ir[ni].line = ci.line
+                    g_ir[ni].proof = ci.proof
+                    j += 1
+                    continue
+                }
+                var nd = ci.dst
+                var na = ci.a
+                var nb = ci.b
+                var naux = ci.aux
+                var nsret = ci.sret
+                if inst_has_vreg_dst(cop) && nd >= 0 { nd += vbase }
+                if na >= 0 { na += vbase }
+                if nb >= 0 { nb += vbase }
+                if nsret >= 0 { nsret += vbase }
+                if inst_uses_aux_vreg(&ci) && naux >= 0 { naux += vbase }
+                let ni = ir_emit(cop, nd, na, nb, ci.imm, ci.tid)
+                g_ir[ni].aux = naux
+                g_ir[ni].sret = nsret
+                g_ir[ni].line = ci.line
+                g_ir[ni].proof = ci.proof
+                j += 1
+            }
+
+            ir_emit(IROp.Label, exit_lbl, -1, -1, 0, TID_VOID)
+            if ret_slot >= 0 {
+                ir_emit(IROp.SlotLoad, inst.dst, -1, -1, ret_slot, ret_tid)
+            }
+            i += 1
+            continue
+        }
+
+        // Flush any stale Arg buffer (should not happen in valid GPU IR, kept defensive)
+        pending_cnt = 0
+        ir_emit_copy(&inst)
+        i += 1
+    }
+
+    sys_munmap(slot_map as *u8, align_up(smap_cap * sizeof(i64), 4096))
+    sys_munmap(sw_buf as *u8, align_up(sw_cap * sizeof(i64), 4096))
+
+    g_funcs[fi].vreg_count  = vc
+    g_funcs[fi].label_count = lc
+    g_funcs[fi].slot_start  = cur_sstart
+    g_funcs[fi].slot_count  = cur_scnt
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+    return true
+}
+
+fn gpu_inline_calls_fn(fi: i64) {
+    var iter: i64 = 0
+    while iter < 64 {
+        if !gpu_inline_calls_pass(fi) { break }
+        iter += 1
+    }
+    if iter >= 64 {
+        die_msg("excessive call nesting depth inside GPU @kernel/@device function")
+    }
+}
+
+// Materialize explicit IROp.GpuKernArgLoad instructions at kernel entry for scalar parameters.
+fn gpu_materialize_kernargs_fn(fi: i64) {
+    let pcnt   = g_funcs[fi].param_cnt
+    if pcnt <= 0 { return }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var vc     = g_funcs[fi].vreg_count
+    var has_scalar_param: bool = false
+    var pi: i64 = 0
+    while pi < pcnt && pi < scnt {
+        if !type_is_aggregate(g_all_slots[sstart + pi].type_id) {
+            has_scalar_param = true
+            break
+        }
+        pi += 1
+    }
+    if !has_scalar_param { return }
+
+    let old_start = g_funcs[fi].ir_start
+    let old_cnt   = g_funcs[fi].ir_count
+    let new_start = g_ir_cnt
+
+    var k: i64 = 0
+    while k < old_cnt && g_ir[old_start + k].op == IROp.Nop { k += 1 }
+    if k < old_cnt && g_ir[old_start + k].op == IROp.Label {
+        var lbl_inst = g_ir[old_start + k]
+        ir_emit_copy(&lbl_inst)
+        k += 1
+    } else {
+        let entry_l = g_funcs[fi].label_count
+        g_funcs[fi].label_count = entry_l + 1
+        ir_emit(IROp.Label, entry_l, -1, -1, 0, TID_VOID)
+    }
+
+    pi = 0
+    while pi < pcnt && pi < scnt {
+        let sl = &g_all_slots[sstart + pi]
+        let ptid = sl.type_id
+        if !type_is_aggregate(ptid) {
+            if sl.home_vreg >= 0 {
+                ir_emit(IROp.GpuKernArgLoad, sl.home_vreg, -1, -1, pi, ptid)
+            } else {
+                let tmp = vc
+                vc += 1
+                ir_emit(IROp.GpuKernArgLoad, tmp, -1, -1, pi, ptid)
+                ir_emit(IROp.SlotStore, -1, tmp, -1, pi, ptid)
+            }
+        }
+        pi += 1
+    }
+
+    while k < old_cnt {
+        var inst = g_ir[old_start + k]
+        ir_emit_copy(&inst)
+        k += 1
+    }
+
+    g_funcs[fi].vreg_count = vc
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+}
+
+// Phase G0 driver:
+//  1. Find all device-reachable functions from @kernel/@device roots.
+//  2. Reject host-only ops/calls and recursion across the full device-reachable subgraph.
+//  3. Inline calls bottom-up into @device and @kernel functions (portable helpers left intact for host).
+//  4. Run SROA + Mem2Reg and emit GpuKernArgLoad on every defined @kernel.
+fn gpu_g0_program() {
+    if g_func_cnt <= 0 { return }
+    let reach = mmap_alloc_buf(g_func_cnt, sizeof(u8))
+    let color = mmap_alloc_buf(g_func_cnt, sizeof(u8))
+    let topo  = mmap_alloc_buf(g_func_cnt, sizeof(i64)) as *i64
+    let workq = mmap_alloc_buf(g_func_cnt, sizeof(i64)) as *i64
+    let dfs_f = mmap_alloc_buf(g_func_cnt + 4, sizeof(i64)) as *i64
+    let dfs_k = mmap_alloc_buf(g_func_cnt + 4, sizeof(i64)) as *i64
+
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        reach[fi] = 0u8
+        color[fi] = 0u8
+        fi += 1
+    }
+
+    var qh: i64 = 0
+    var qt: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage != GPU_STAGE_NONE {
+            reach[fi] = 1u8
+            workq[qt] = fi
+            qt += 1
+        }
+        fi += 1
+    }
+
+    while qh < qt {
+        let u = workq[qh]
+        qh += 1
+        let st = g_funcs[u].ir_start
+        let cn = g_funcs[u].ir_count
+        var k: i64 = 0
+        while k < cn {
+            let op = g_ir[st + k].op
+            if gpu_is_host_only_op(op) {
+                die_msg("host-only operation is not allowed in GPU @kernel/@device or GPU-called helper function")
+            }
+            if op == IROp.Call {
+                let cal = g_ir[st + k].imm
+                if cal >= 0 && cal < g_func_cnt && g_funcs[cal].defined != 0 {
+                    if g_funcs[cal].gpu_host_only != 0 {
+                        die_msg("cannot call @host function from GPU @kernel/@device code")
+                    }
+                    if g_funcs[cal].gpu_stage != GPU_STAGE_NONE && g_funcs[cal].gpu_stage != GPU_STAGE_DEVICE {
+                        die_msg("cannot call @kernel directly from GPU code")
+                    }
+                    if reach[cal] == 0u8 {
+                        reach[cal] = 1u8
+                        workq[qt] = cal
+                        qt += 1
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+
+    // 3-color iterative DFS for cycle rejection and bottom-up topological postorder
+    var topo_cnt: i64 = 0
+    var qi: i64 = 0
+    while qi < qt {
+        let root = workq[qi]
+        if color[root] == 0u8 {
+            var top: i64 = 0
+            color[root] = 1u8
+            dfs_f[0] = root
+            dfs_k[0] = 0
+            while top >= 0 {
+                let u = dfs_f[top]
+                let k = dfs_k[top]
+                let cn = g_funcs[u].ir_count
+                if k < cn {
+                    dfs_k[top] = k + 1
+                    let inst = &g_ir[g_funcs[u].ir_start + k]
+                    if inst.op == IROp.Call {
+                        let cal = inst.imm
+                        if cal >= 0 && cal < g_func_cnt && reach[cal] != 0u8 {
+                            if color[cal] == 1u8 {
+                                die_msg("recursion is not allowed in GPU @kernel/@device code")
+                            }
+                            if color[cal] == 0u8 {
+                                color[cal] = 1u8
+                                top += 1
+                                dfs_f[top] = cal
+                                dfs_k[top] = 0
+                            }
+                        }
+                    }
+                } else {
+                    color[u] = 2u8
+                    topo[topo_cnt] = u
+                    topo_cnt += 1
+                    top -= 1
+                }
+            }
+        }
+        qi += 1
+    }
+
+    // Bottom-up inlining into @device and @kernel functions (portable host helpers stay untouched)
+    var ti: i64 = 0
+    while ti < topo_cnt {
+        let u = topo[ti]
+        if g_funcs[u].defined != 0 && g_funcs[u].gpu_stage != GPU_STAGE_NONE {
+            gpu_inline_calls_fn(u)
+        }
+        ti += 1
+    }
+
+    // SROA + Mem2Reg + explicit GpuKernArgLoad on every defined @kernel
+    fi = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE {
+            if g_opt_level >= 2 {
+                if opt_sroa_fn(fi) > 0 { ir_maybe_compact(true) }
+            }
+            opt_mem2reg_fn(fi)
+            gpu_materialize_kernargs_fn(fi)
+            ir_maybe_compact(false)
+        }
+        fi += 1
+    }
+
+    sys_munmap(reach, align_up(g_func_cnt * sizeof(u8), 4096))
+    sys_munmap(color, align_up(g_func_cnt * sizeof(u8), 4096))
+    sys_munmap(topo as *u8, align_up(g_func_cnt * sizeof(i64), 4096))
+    sys_munmap(workq as *u8, align_up(g_func_cnt * sizeof(i64), 4096))
+    sys_munmap(dfs_f as *u8, align_up((g_func_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(dfs_k as *u8, align_up((g_func_cnt + 4) * sizeof(i64), 4096))
+}

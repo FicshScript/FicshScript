@@ -1,0 +1,657 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Post-Opt CFG Structurization (CfgSelMerge / CfgLoopMerge)
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_opt.divergence
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct TrampPhi {
+    dst: i64,
+    arg_start: i64,
+    arg_cnt: i64,
+    tid: i64,
+}
+
+fn gpu_str_rewrite_term_target(inst: *IRInst, old_lbl: i64, new_lbl: i64, sw_buf: **i64, sw_cap: *i64) {
+    let op = inst.op
+    if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform {
+        if inst.imm == old_lbl { inst.imm = new_lbl }
+        return
+    }
+    if op == IROp.Switch && inst.imm >= 0 && inst.imm < g_sw_tbl_cnt {
+        let old_sw = g_sw_tbls[inst.imm]
+        var touches: bool = (old_sw.def_lbl == old_lbl)
+        var sk: i64 = 0
+        while sk < old_sw.span && !touches {
+            if g_sw_lbls[old_sw.entry_start + sk] == old_lbl { touches = true }
+            sk += 1
+        }
+        if !touches { return }
+        if old_sw.span > sw_cap[0] {
+            sw_buf[0] = mmap_grow_buf(sw_buf[0] as *u8, sw_cap[0], sizeof(i64), old_sw.span, sw_cap) as *i64
+        }
+        let buf = sw_buf[0]
+        sk = 0
+        while sk < old_sw.span {
+            var t = g_sw_lbls[old_sw.entry_start + sk]
+            if t == old_lbl { t = new_lbl }
+            buf[sk] = t
+            sk += 1
+        }
+        var def_l = old_sw.def_lbl
+        if def_l == old_lbl { def_l = new_lbl }
+        inst.imm = sw_tbl_add(old_sw.min_val, old_sw.span, def_l, buf)
+    }
+}
+
+fn gpu_str_lbl_in_set(lbl: i64, set_lbls: *i64, set_cnt: i64) -> bool {
+    var i: i64 = 0
+    while i < set_cnt {
+        if set_lbls[i] == lbl { return true }
+        i += 1
+    }
+    return false
+}
+
+// Redirect incoming edges from `pred_bbs[0..pred_cnt)` targeting `target_bb` through a fresh
+// trampoline block `tramp_lbl -> bb_lbl[target_bb]`, splitting `target_bb`'s GpuPhi nodes safely.
+fn gpu_str_split_edges(
+    fi: i64,
+    target_bb: i64,
+    pred_bbs: *i64,
+    pred_cnt: i64,
+    cur_div_p: **i64,
+    cur_vtid_p: **i64,
+    vc_cap_p: *i64,
+    next_vreg_p: *i64,
+    sw_buf_p: **i64,
+    sw_cap_p: *i64
+) -> i64 {
+    let bb_cnt = g_gcfg_bb_cnt
+    let target_lbl = g_gcfg_bb_lbl[target_bb]
+    let tramp_lbl = g_funcs[fi].label_count
+    g_funcs[fi].label_count = tramp_lbl + 1
+
+    let pred_flag = mmap_alloc_buf(bb_cnt, sizeof(u8))
+    let moved_lbls = mmap_alloc_buf(pred_cnt + 1, sizeof(i64)) as *i64
+    var i: i64 = 0
+    while i < bb_cnt { pred_flag[i] = 0u8; i += 1 }
+    i = 0
+    while i < pred_cnt {
+        let pb = pred_bbs[i]
+        pred_flag[pb] = 1u8
+        moved_lbls[i] = g_gcfg_bb_lbl[pb]
+        i += 1
+    }
+
+    // Collect & split GpuPhis in target_bb
+    var tphi_cap: i64 = 16
+    var tphi_cnt: i64 = 0
+    var tphis = mmap_alloc_buf(tphi_cap, sizeof(TrampPhi)) as *TrampPhi
+
+    let start = g_funcs[fi].ir_start
+    var k = g_gcfg_bb_start[target_bb]
+    let ke = g_gcfg_bb_end[target_bb]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.Label || inst.op == IROp.Nop { k += 1; continue }
+        if inst.op != IROp.GpuPhi { break }
+
+        let old_as = inst.imm
+        let old_ac = inst.aux
+        var moved_c: i64 = 0
+        var kept_c: i64 = 0
+        var pi: i64 = 0
+        while pi < old_ac {
+            if gpu_str_lbl_in_set(g_gpu_phi_args[old_as + pi].pred_lbl, moved_lbls, pred_cnt) {
+                moved_c += 1
+            } else {
+                kept_c += 1
+            }
+            pi += 1
+        }
+        if moved_c == 1 && kept_c == 0 {
+            // Single predecessor moved: just rename its pred_lbl to tramp_lbl
+            g_gpu_phi_args[old_as].pred_lbl = tramp_lbl
+        } else if moved_c == 1 {
+            // Single moved predecessor among others: replace its pred_lbl in target phi directly
+            pi = 0
+            while pi < old_ac {
+                if gpu_str_lbl_in_set(g_gpu_phi_args[old_as + pi].pred_lbl, moved_lbls, pred_cnt) {
+                    g_gpu_phi_args[old_as + pi].pred_lbl = tramp_lbl
+                    break
+                }
+                pi += 1
+            }
+        } else if moved_c >= 2 {
+            // Multiple predecessors merged into tramp_lbl: split into a trampoline GpuPhi + collapsed entry
+            let pa_tr = gpu_phi_arg_alloc(moved_c)
+            let pa_tg = gpu_phi_arg_alloc(kept_c + 1)
+            let phi_t = next_vreg_p[0]
+            next_vreg_p[0] = phi_t + 1
+            if phi_t >= vc_cap_p[0] {
+                let old_vc_c = vc_cap_p[0]
+                var nc_v = old_vc_c
+                cur_div_p[0]  = mmap_grow_buf(cur_div_p[0] as *u8, old_vc_c, sizeof(i64), phi_t + 1, &nc_v) as *i64
+                cur_vtid_p[0] = mmap_grow_buf(cur_vtid_p[0] as *u8, old_vc_c, sizeof(i64), phi_t + 1, vc_cap_p) as *i64
+            }
+            var j_div = DIV_CONST
+            var mi: i64 = 0
+            var ki: i64 = 0
+            pi = 0
+            while pi < old_ac {
+                let pa = g_gpu_phi_args[old_as + pi]
+                if gpu_str_lbl_in_set(pa.pred_lbl, moved_lbls, pred_cnt) {
+                    g_gpu_phi_args[pa_tr + mi] = pa
+                    if pa.val_vreg >= 0 && pa.val_vreg < phi_t {
+                        j_div = gpu_div_join(j_div, (cur_div_p[0])[pa.val_vreg])
+                    }
+                    mi += 1
+                } else {
+                    g_gpu_phi_args[pa_tg + ki] = pa
+                    ki += 1
+                }
+                pi += 1
+            }
+            // Clamp trampoline phi divergence by target phi's known divergence (which already includes SyncDep)
+            if inst.dst >= 0 && inst.dst < phi_t {
+                j_div = gpu_div_join(j_div, (cur_div_p[0])[inst.dst])
+            }
+            (cur_div_p[0])[phi_t]  = j_div
+            (cur_vtid_p[0])[phi_t] = inst.tid
+
+            g_gpu_phi_args[pa_tg + kept_c].pred_lbl = tramp_lbl
+            g_gpu_phi_args[pa_tg + kept_c].val_vreg = phi_t
+            inst.imm = pa_tg
+            inst.aux = kept_c + 1
+
+            if tphi_cnt >= tphi_cap {
+                tphis = mmap_grow_buf(tphis as *u8, tphi_cap, sizeof(TrampPhi), tphi_cnt + 1, &tphi_cap) as *TrampPhi
+            }
+            tphis[tphi_cnt].dst = phi_t
+            tphis[tphi_cnt].arg_start = pa_tr
+            tphis[tphi_cnt].arg_cnt = moved_c
+            tphis[tphi_cnt].tid = inst.tid
+            tphi_cnt += 1
+        }
+        k += 1
+    }
+
+    // Rewrite explicit outgoing branch/jump/switch targets on moved predecessors
+    var b: i64 = 0
+    while b < bb_cnt {
+        if pred_flag[b] != 0u8 {
+            let eidx = g_gcfg_bb_end[b] - 1
+            if eidx >= g_gcfg_bb_start[b] {
+                var term = g_ir[start + eidx]
+                gpu_str_rewrite_term_target(&term, target_lbl, tramp_lbl, sw_buf_p, sw_cap_p)
+                g_ir[start + eidx] = term
+            }
+        }
+        b += 1
+    }
+
+    // Place L_tramp immediately before `target_bb` if `target_bb - 1` was moved (preserving fallthrough),
+    // otherwise at the end of the function (preserving `(target_bb - 1)`'s unchanged fallthrough to target_bb).
+    let place_before_target = (target_bb > 0 && pred_flag[target_bb - 1] != 0u8)
+    let new_start = g_ir_cnt
+    let old_start = g_funcs[fi].ir_start
+
+    b = 0
+    while b < bb_cnt {
+        if place_before_target && b == target_bb {
+            ir_emit(IROp.Label, tramp_lbl, -1, -1, 0, TID_VOID)
+            var tp_i: i64 = 0
+            while tp_i < tphi_cnt {
+                let p_ir = ir_emit(IROp.GpuPhi, tphis[tp_i].dst, -1, -1, tphis[tp_i].arg_start, tphis[tp_i].tid)
+                g_ir[p_ir].aux = tphis[tp_i].arg_cnt
+                tp_i += 1
+            }
+            ir_emit(IROp.Jmp, -1, -1, -1, target_lbl, TID_VOID)
+        }
+        var p = g_gcfg_bb_start[b]
+        let pe = g_gcfg_bb_end[b]
+        while p < pe {
+            var inst = g_ir[old_start + p]
+            ir_emit_copy(&inst)
+            p += 1
+        }
+        b += 1
+    }
+    if !place_before_target {
+        ir_emit(IROp.Label, tramp_lbl, -1, -1, 0, TID_VOID)
+        var tp_i: i64 = 0
+        while tp_i < tphi_cnt {
+            let p_ir = ir_emit(IROp.GpuPhi, tphis[tp_i].dst, -1, -1, tphis[tp_i].arg_start, tphis[tp_i].tid)
+            g_ir[p_ir].aux = tphis[tp_i].arg_cnt
+            tp_i += 1
+        }
+        ir_emit(IROp.Jmp, -1, -1, -1, target_lbl, TID_VOID)
+    }
+
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+
+    sys_munmap(tphis as *u8, align_up(tphi_cap * sizeof(TrampPhi), 4096))
+    sys_munmap(pred_flag, align_up(bb_cnt * sizeof(u8), 4096))
+    sys_munmap(moved_lbls as *u8, align_up((pred_cnt + 1) * sizeof(i64), 4096))
+    return tramp_lbl
+}
+
+fn gpu_str_normalize_single_exit(fi: i64) {
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    let start  = g_funcs[fi].ir_start
+    var ret_cnt: i64 = 0
+    var b: i64 = 0
+    while b < bb_cnt {
+        if g_gcfg_rpo_pos[b] >= 0 && g_gcfg_loop_depth[b] == 0 {
+            let eidx = g_gcfg_bb_end[b] - 1
+            if eidx >= g_gcfg_bb_start[b] && g_ir[start + eidx].op == IROp.Ret {
+                ret_cnt += 1
+            }
+        }
+        b += 1
+    }
+    if ret_cnt <= 1 { return }
+
+    let ret_lbl = g_funcs[fi].label_count
+    g_funcs[fi].label_count = ret_lbl + 1
+    let new_start = g_ir_cnt
+    b = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            var inst = g_ir[start + k]
+            if k == ke - 1 && inst.op == IROp.Ret && g_gcfg_rpo_pos[b] >= 0 && g_gcfg_loop_depth[b] == 0 {
+                let ji = ir_emit(IROp.Jmp, -1, -1, -1, ret_lbl, TID_VOID)
+                g_ir[ji].line = inst.line
+            } else {
+                ir_emit_copy(&inst)
+            }
+            k += 1
+        }
+        b += 1
+    }
+    ir_emit(IROp.Label, ret_lbl, -1, -1, 0, TID_VOID)
+    ir_emit(IROp.Ret, -1, -1, -1, 0, g_funcs[fi].ret_tid)
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+}
+
+fn gpu_str_find_loop_merge(hdr: i64, out_cont: *i64) -> i64 {
+    let bb_cnt = g_gcfg_bb_cnt
+    // Unique backedge tail (normalized in Phase 2)
+    var cont_bb: i64 = -1
+    let poff = g_gcfg_pred_off[hdr]
+    let pc   = g_gcfg_pred_cnt[hdr]
+    var pi: i64 = 0
+    while pi < pc {
+        let p = g_gcfg_pred_from[poff + pi]
+        if g_gcfg_rpo_pos[p] >= 0 && gpu_cfg_dom(hdr, p) {
+            cont_bb = p
+            break
+        }
+        pi += 1
+    }
+    out_cont[0] = cont_bb
+
+    // Check loop header's own out-of-loop successor first (canonical loop exit)
+    var exit_bb: i64 = -1
+    let hsoff = g_gcfg_succ_off[hdr]
+    let hsc   = g_gcfg_succ_cnt[hdr]
+    var si: i64 = 0
+    while si < hsc {
+        let s = g_gcfg_succ_to[hsoff + si]
+        if !gpu_bb_in_loop(s, hdr) {
+            exit_bb = s
+            break
+        }
+        si += 1
+    }
+    if exit_bb >= 0 { return exit_bb }
+
+    // Else check any exit edge from inside the loop
+    var b: i64 = 0
+    while b < bb_cnt {
+        if g_gcfg_rpo_pos[b] >= 0 && gpu_bb_in_loop(b, hdr) {
+            let soff = g_gcfg_succ_off[b]
+            let sc   = g_gcfg_succ_cnt[b]
+            si = 0
+            while si < sc {
+                let s = g_gcfg_succ_to[soff + si]
+                if !gpu_bb_in_loop(s, hdr) {
+                    return s
+                }
+                si += 1
+            }
+        }
+        b += 1
+    }
+    return -1
+}
+
+fn gpu_str_find_sel_merge(bb: i64) -> i64 {
+    let bb_cnt = g_gcfg_bb_cnt
+    let pd = g_gcfg_pdom[bb]
+    let bhdr = g_gcfg_loop_hdr[bb]
+    if pd >= 0 && pd < bb_cnt {
+        if bhdr < 0 || (gpu_bb_in_loop(pd, bhdr) && g_gcfg_loop_hdr[pd] == bhdr) {
+            return pd
+        }
+    }
+    // Fallback for `if c { break/return }` where pdom leaves the enclosing loop:
+    // choose successor staying in the same loop (non-header) if available.
+    let soff = g_gcfg_succ_off[bb]
+    let sc   = g_gcfg_succ_cnt[bb]
+    var si: i64 = 0
+    while si < sc {
+        let s = g_gcfg_succ_to[soff + si]
+        if bhdr >= 0 {
+            if g_gcfg_loop_hdr[s] == bhdr && s != bhdr { return s }
+        } else {
+            if g_gcfg_loop_hdr[s] < 0 { return s }
+        }
+        si += 1
+    }
+    return -1
+}
+
+fn gpu_structurize_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_build(fi)
+    if g_gcfg_bb_cnt <= 0 { return }
+    if g_gcfg_has_irreducible != 0 {
+        g_gpu_fn_meta[fi].is_structurized = 0
+        g_gpu_fn_meta[fi].has_irreducible = 1
+        return
+    }
+
+    // Working copies of div & vtid so trampoline phis stay synchronized with verify.fsc
+    let m = &g_gpu_fn_meta[fi]
+    let orig_vc = g_funcs[fi].vreg_count
+    var next_vreg = orig_vc
+    var vc_cap = orig_vc * 2 + 32
+    var cur_div  = mmap_alloc_buf(vc_cap, sizeof(i64)) as *i64
+    var cur_vtid = mmap_alloc_buf(vc_cap, sizeof(i64)) as *i64
+    var vi: i64 = 0
+    while vi < orig_vc {
+        if m.div_cnt == orig_vc { cur_div[vi] = g_gpu_vreg_div[m.div_start + vi] as i64 } else { cur_div[vi] = DIV_DIVERGENT }
+        if m.vtid_cnt == orig_vc { cur_vtid[vi] = g_gpu_vreg_tid[m.vtid_start + vi] } else { cur_vtid[vi] = TID_I64 }
+        vi += 1
+    }
+
+    var sw_cap: i64 = 64
+    var sw_buf = mmap_alloc_buf(sw_cap, sizeof(i64)) as *i64
+
+    // Step 1: Collapse multiple top-level returns into a single exit block
+    gpu_str_normalize_single_exit(fi)
+
+    // Step 2: Normalize multi-backedge or self-loop headers with dedicated L_cont blocks
+    var norm_iter: i64 = 0
+    while norm_iter < 256 {
+        gpu_cfg_build(fi)
+        let bb_cnt = g_gcfg_bb_cnt
+        var found_hdr: i64 = -1
+        var be_preds = mmap_alloc_buf(bb_cnt + 1, sizeof(i64)) as *i64
+        var be_cnt: i64 = 0
+        var r = g_gcfg_rpo_cnt - 1
+        while r >= 0 {
+            let h = g_gcfg_rpo[r]
+            if g_gcfg_loop_is_hdr[h] != 0u8 {
+                be_cnt = 0
+                let poff = g_gcfg_pred_off[h]
+                let pc   = g_gcfg_pred_cnt[h]
+                var pi: i64 = 0
+                while pi < pc {
+                    let p = g_gcfg_pred_from[poff + pi]
+                    if g_gcfg_rpo_pos[p] >= 0 && gpu_cfg_dom(h, p) {
+                        be_preds[be_cnt] = p
+                        be_cnt += 1
+                    }
+                    pi += 1
+                }
+                if be_cnt > 1 || (be_cnt == 1 && be_preds[0] == h) {
+                    found_hdr = h
+                    break
+                }
+            }
+            r -= 1
+        }
+        if found_hdr >= 0 {
+            gpu_str_split_edges(fi, found_hdr, be_preds, be_cnt, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap)
+            sys_munmap(be_preds as *u8, align_up((bb_cnt + 1) * sizeof(i64), 4096))
+            norm_iter += 1
+            continue
+        }
+        sys_munmap(be_preds as *u8, align_up((bb_cnt + 1) * sizeof(i64), 4096))
+        break
+    }
+
+    // Step 3: Assign disjoint merge blocks in RPO order (outermost-first), splitting shared merges with trampolines
+    var split_iter: i64 = 0
+    var max_splits: i64 = g_funcs[fi].label_count * 2 + 32
+    var mr_cap: i64 = g_funcs[fi].label_count + 32
+    var used_merge = mmap_alloc_buf(mr_cap, sizeof(u8))
+    var hdr_mlbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
+    var hdr_clbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
+    var sel_mlbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
+
+    while split_iter < max_splits {
+        gpu_cfg_build(fi)
+        let bb_cnt = g_gcfg_bb_cnt
+        if bb_cnt + 8 > mr_cap {
+            let old_mc = mr_cap
+            var nc_m = old_mc
+            used_merge = mmap_grow_buf(used_merge, old_mc, sizeof(u8), bb_cnt + 8, &nc_m)
+            nc_m = old_mc; hdr_mlbl = mmap_grow_buf(hdr_mlbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &nc_m) as *i64
+            nc_m = old_mc; hdr_clbl = mmap_grow_buf(hdr_clbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &nc_m) as *i64
+            sel_mlbl   = mmap_grow_buf(sel_mlbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &mr_cap) as *i64
+        }
+        var bi: i64 = 0
+        while bi < bb_cnt {
+            used_merge[bi] = 0u8
+            hdr_mlbl[bi] = -1
+            hdr_clbl[bi] = -1
+            sel_mlbl[bi] = -1
+            bi += 1
+        }
+
+        var did_split: bool = false
+        var r: i64 = 0
+        while r < g_gcfg_rpo_cnt {
+            let b = g_gcfg_rpo[r]
+            if g_gcfg_loop_is_hdr[b] != 0u8 {
+                var cont_bb: i64 = -1
+                let m_bb = gpu_str_find_loop_merge(b, &cont_bb)
+                if cont_bb < 0 { r += 1; continue }
+                if m_bb < 0 {
+                    hdr_mlbl[b] = -2
+                    hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+                    r += 1
+                    continue
+                }
+                if used_merge[m_bb] != 0u8 {
+                    let mpreds = mmap_alloc_buf(g_gcfg_pred_cnt[m_bb] + 1, sizeof(i64)) as *i64
+                    var mpc: i64 = 0
+                    let mpoff = g_gcfg_pred_off[m_bb]
+                    var pi: i64 = 0
+                    while pi < g_gcfg_pred_cnt[m_bb] {
+                        let p = g_gcfg_pred_from[mpoff + pi]
+                        if g_gcfg_rpo_pos[p] >= 0 && gpu_bb_in_loop(p, b) {
+                            mpreds[mpc] = p
+                            mpc += 1
+                        }
+                        pi += 1
+                    }
+                    if mpc > 0 {
+                        gpu_str_split_edges(fi, m_bb, mpreds, mpc, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap)
+                        sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
+                        did_split = true
+                        break
+                    }
+                    sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
+                    hdr_mlbl[b] = -2
+                    hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+                    r += 1
+                    continue
+                }
+                used_merge[m_bb] = 1u8
+                hdr_mlbl[b] = g_gcfg_bb_lbl[m_bb]
+                hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+            } else if g_gcfg_succ_cnt[b] >= 2 {
+                let m_bb = gpu_str_find_sel_merge(b)
+                if m_bb < 0 {
+                    // Two branches that neither converge internally: defer unreachable merge block
+                    sel_mlbl[b] = -2
+                    r += 1
+                    continue
+                }
+                if used_merge[m_bb] != 0u8 {
+                    let mpreds = mmap_alloc_buf(g_gcfg_pred_cnt[m_bb] + 1, sizeof(i64)) as *i64
+                    var mpc: i64 = 0
+                    let mpoff = g_gcfg_pred_off[m_bb]
+                    var pi: i64 = 0
+                    while pi < g_gcfg_pred_cnt[m_bb] {
+                        let p = g_gcfg_pred_from[mpoff + pi]
+                        if g_gcfg_rpo_pos[p] >= 0 && gpu_cfg_dom(b, p) {
+                            mpreds[mpc] = p
+                            mpc += 1
+                        }
+                        pi += 1
+                    }
+                    if mpc > 0 {
+                        gpu_str_split_edges(fi, m_bb, mpreds, mpc, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap)
+                        sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
+                        did_split = true
+                        break
+                    }
+                    sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
+                    sel_mlbl[b] = -2
+                    r += 1
+                    continue
+                }
+                used_merge[m_bb] = 1u8
+                sel_mlbl[b] = g_gcfg_bb_lbl[m_bb]
+            }
+            r += 1
+        }
+        if !did_split { break }
+        split_iter += 1
+    }
+
+    // Materialize unique unreachable merge blocks for any deferred -2 construct
+    gpu_cfg_build(fi)
+    var f_bb_cnt  = g_gcfg_bb_cnt
+    var d_cnt: i64 = 0
+    var di_b: i64 = 0
+    while di_b < f_bb_cnt {
+        if hdr_mlbl[di_b] == -2 || sel_mlbl[di_b] == -2 { d_cnt += 1 }
+        di_b += 1
+    }
+    var dead_lbls: *i64 = null
+    if d_cnt > 0 {
+        dead_lbls = mmap_alloc_buf(d_cnt, sizeof(i64)) as *i64
+        var d_i: i64 = 0
+        di_b = 0
+        while di_b < f_bb_cnt {
+            if hdr_mlbl[di_b] == -2 {
+                let nl = g_funcs[fi].label_count
+                g_funcs[fi].label_count = nl + 1
+                hdr_mlbl[di_b] = nl
+                dead_lbls[d_i] = nl
+                d_i += 1
+            } else if sel_mlbl[di_b] == -2 {
+                let nl = g_funcs[fi].label_count
+                g_funcs[fi].label_count = nl + 1
+                sel_mlbl[di_b] = nl
+                dead_lbls[d_i] = nl
+                d_i += 1
+            }
+            di_b += 1
+        }
+    }
+
+    // Final IR pass: insert CfgLoopMerge / CfgSelMerge right before each construct terminator
+    let old_start = g_funcs[fi].ir_start
+    let new_start = g_ir_cnt
+    var b: i64 = 0
+    while b < f_bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            if k == ke - 1 {
+                if g_gcfg_loop_is_hdr[b] != 0u8 && hdr_mlbl[b] >= 0 && hdr_clbl[b] >= 0 {
+                    let lm = ir_emit(IROp.CfgLoopMerge, -1, -1, -1, hdr_mlbl[b], TID_VOID)
+                    g_ir[lm].aux = hdr_clbl[b]
+                } else if g_gcfg_loop_is_hdr[b] == 0u8 && g_gcfg_succ_cnt[b] >= 2 && sel_mlbl[b] >= 0 {
+                    ir_emit(IROp.CfgSelMerge, -1, -1, -1, sel_mlbl[b], TID_VOID)
+                }
+            }
+            var inst = g_ir[old_start + k]
+            ir_emit_copy(&inst)
+            k += 1
+        }
+        b += 1
+    }
+    if d_cnt > 0 && dead_lbls != null {
+        var d_j: i64 = 0
+        while d_j < d_cnt {
+            ir_emit(IROp.Label, dead_lbls[d_j], -1, -1, 0, TID_VOID)
+            ir_emit(IROp.Ret, -1, -1, -1, 0, g_funcs[fi].ret_tid)
+            d_j += 1
+        }
+        sys_munmap(dead_lbls as *u8, align_up(d_cnt * sizeof(i64), 4096))
+    }
+    g_funcs[fi].vreg_count = next_vreg
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+
+    // Persist expanded div / vtid arrays if new trampoline phi vregs were created
+    if next_vreg > orig_vc {
+        let ds = gpu_vreg_div_alloc(next_vreg)
+        let vs = gpu_vreg_tid_alloc(next_vreg)
+        vi = 0
+        while vi < next_vreg {
+            g_gpu_vreg_div[ds + vi] = cur_div[vi] as u8
+            g_gpu_vreg_tid[vs + vi] = cur_vtid[vi]
+            vi += 1
+        }
+        g_gpu_fn_meta[fi].div_start  = ds
+        g_gpu_fn_meta[fi].div_cnt    = next_vreg
+        g_gpu_fn_meta[fi].vtid_start = vs
+        g_gpu_fn_meta[fi].vtid_cnt   = next_vreg
+    }
+    g_gpu_fn_meta[fi].is_structurized = 1
+
+    sys_munmap(used_merge, align_up(mr_cap * sizeof(u8), 4096))
+    sys_munmap(hdr_mlbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
+    sys_munmap(hdr_clbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
+    sys_munmap(sel_mlbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
+    sys_munmap(sw_buf as *u8, align_up(sw_cap * sizeof(i64), 4096))
+    sys_munmap(cur_div as *u8, align_up(vc_cap * sizeof(i64), 4096))
+    sys_munmap(cur_vtid as *u8, align_up(vc_cap * sizeof(i64), 4096))
+}

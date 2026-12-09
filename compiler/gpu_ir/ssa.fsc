@@ -1,0 +1,809 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Phase G1: Pruned SSA Construction, Copy-Prop & IR Dumper
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import ir.ir_symtab
+import opt.common
+import opt.ifconv_switch
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct SsaPhiRec {
+    bb: i64,
+    ci: i64,
+    dst: i64,
+    arg_start: i64,
+    arg_cnt: i64,
+    next_in_bb: i64,
+}
+
+fn ssa_set_bit(arr: *u64, stride: i64, row: i64, bit: i64) {
+    let w = bit >> 6
+    let m = 1u64 << ((bit & 63) as u64)
+    arr[row * stride + w] = arr[row * stride + w] | m
+}
+
+fn ssa_has_bit(arr: *u64, stride: i64, row: i64, bit: i64) -> bool {
+    let w = bit >> 6
+    let m = 1u64 << ((bit & 63) as u64)
+    return (arr[row * stride + w] & m) != 0u64
+}
+
+fn ssa_get_or_make_zero(ci: i64, cand_zero_v: *i64, next_vreg_p: *i64, orig_tid: i64, vtid_p: **i64, vtid_cap_p: *i64) -> i64 {
+    if cand_zero_v[ci] >= 0 { return cand_zero_v[ci] }
+    let nv = next_vreg_p[0]
+    next_vreg_p[0] = nv + 1
+    if nv >= vtid_cap_p[0] {
+        vtid_p[0] = mmap_grow_buf(vtid_p[0] as *u8, vtid_cap_p[0], sizeof(i64), nv + 1, vtid_cap_p) as *i64
+    }
+    (vtid_p[0])[nv] = orig_tid
+    cand_zero_v[ci] = nv
+    return nv
+}
+
+fn gpu_ssa_copy_prop_fn(fi: i64, vtid: *i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return }
+
+    let def_cnt  = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let copy_src = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let root     = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    var v: i64 = 0
+    while v < vc {
+        def_cnt[v] = 0
+        copy_src[v] = -1
+        root[v] = v
+        v += 1
+    }
+
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+            let d = inst.dst
+            def_cnt[d] += 1
+            if op == IROp.Mov && inst.a >= 0 && inst.a < vc && inst.a != d && vtid[d] == vtid[inst.a] {
+                copy_src[d] = inst.a
+            } else {
+                copy_src[d] = -1
+            }
+        }
+        k += 1
+    }
+
+    // Resolve single-def copy chains
+    v = 0
+    while v < vc {
+        if def_cnt[v] == 1 && copy_src[v] >= 0 {
+            var r = copy_src[v]
+            var steps: i64 = 0
+            while steps < vc && r >= 0 && r < vc && def_cnt[r] == 1 && copy_src[r] >= 0 && copy_src[r] != r {
+                r = copy_src[r]
+                steps += 1
+            }
+            if r >= 0 && r < vc && def_cnt[r] == 1 {
+                root[v] = r
+            }
+        }
+        v += 1
+    }
+
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        if op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                if pa.val_vreg >= 0 && pa.val_vreg < vc {
+                    pa.val_vreg = root[pa.val_vreg]
+                }
+                pi += 1
+            }
+            k += 1
+            continue
+        }
+        if inst.a >= 0 && inst.a < vc { inst.a = root[inst.a] }
+        if inst.b >= 0 && inst.b < vc { inst.b = root[inst.b] }
+        if inst.sret >= 0 && inst.sret < vc { inst.sret = root[inst.sret] }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+            inst.aux = root[inst.aux]
+        }
+        if op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && def_cnt[inst.dst] == 1 && root[inst.dst] != inst.dst {
+            inst.op = IROp.Nop
+            inst.dst = -1
+            inst.a = -1
+            inst.b = -1
+            inst.proof = 0
+        }
+        k += 1
+    }
+
+    // In-place Nop compaction (always preserve ir_start)
+    let irb = &g_ir[start]
+    var w: i64 = 0
+    k = 0
+    while k < cnt {
+        if irb[k].op != IROp.Nop {
+            if w != k {
+                ir_copy_inst(&irb[w], &irb[k])
+            }
+            w += 1
+        }
+        k += 1
+    }
+    g_funcs[fi].ir_count = w
+
+    sys_munmap(def_cnt as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(copy_src as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(root as *u8, align_up(vc * sizeof(i64), 4096))
+}
+
+fn gpu_ssa_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_canonicalize_fn(fi)
+    gpu_cfg_build(fi)
+
+    let vc = g_funcs[fi].vreg_count
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { return }
+
+    if vc <= 0 {
+        g_gpu_fn_meta[fi].has_ssa = 1
+        g_gpu_fn_meta[fi].vtid_start = 0
+        g_gpu_fn_meta[fi].vtid_cnt = 0
+        return
+    }
+
+    var vtid_cap = vc * 2 + 16
+    var vtid = mmap_alloc_buf(vtid_cap, sizeof(i64)) as *i64
+    let def_cnt = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_bb  = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_pos = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let non_dom = mmap_alloc_buf(vc, sizeof(u8))
+    let cand_idx = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+
+    var v: i64 = 0
+    while v < vc {
+        vtid[v] = TID_I64
+        def_cnt[v] = 0
+        def_bb[v] = -1
+        def_pos[v] = -1
+        non_dom[v] = 0u8
+        cand_idx[v] = -1
+        v += 1
+    }
+    var vt_z = vc
+    while vt_z < vtid_cap { vtid[vt_z] = TID_I64; vt_z += 1 }
+
+    let start = g_funcs[fi].ir_start
+    var b: i64 = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op != IROp.Nop && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                let d = inst.dst
+                def_cnt[d] += 1
+                if def_cnt[d] == 1 {
+                    def_bb[d] = b
+                    def_pos[d] = k
+                }
+                let rtid = gpu_inst_result_tid(inst)
+                if rtid >= 0 { vtid[d] = rtid }
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Detect uses with 0 defs or non-dominating single def
+    b = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.Nop { k += 1; continue }
+            var u_arr: [4]i64
+            u_arr[0] = inst.a
+            u_arr[1] = inst.b
+            u_arr[2] = inst.sret
+            u_arr[3] = -1
+            if inst_uses_aux_vreg(inst) { u_arr[3] = inst.aux }
+            var ui: i64 = 0
+            while ui < 4 {
+                let uv = u_arr[ui]
+                if uv >= 0 && uv < vc {
+                    if def_cnt[uv] == 0 {
+                        non_dom[uv] = 1u8
+                    } else if def_cnt[uv] == 1 {
+                        let db = def_bb[uv]
+                        if db != b {
+                            if !gpu_cfg_dom(db, b) { non_dom[uv] = 1u8 }
+                        } else if k <= def_pos[uv] {
+                            non_dom[uv] = 1u8
+                        }
+                    }
+                }
+                ui += 1
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Collect candidate multi-def / non-dominated vregs needing SSA renaming
+    let cand_v = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    var cand_cnt: i64 = 0
+    v = 0
+    while v < vc {
+        if def_cnt[v] > 1 || non_dom[v] != 0u8 {
+            cand_idx[v] = cand_cnt
+            cand_v[cand_cnt] = v
+            cand_cnt += 1
+        }
+        v += 1
+    }
+
+    if cand_cnt > 0 {
+        // Compute dominance frontiers DF[0..bb_cnt-1] using sparse deduplicated edge list
+        let df_head = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+        let df_mark = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+        b = 0
+        while b < bb_cnt { df_head[b] = -1; df_mark[b] = -1; b += 1 }
+        var df_cap: i64 = bb_cnt * 4 + 32
+        var df_cnt: i64 = 0
+        var df_to   = mmap_alloc_buf(df_cap, sizeof(i64)) as *i64
+        var df_next = mmap_alloc_buf(df_cap, sizeof(i64)) as *i64
+
+        b = 0
+        while b < bb_cnt {
+            if g_gcfg_rpo_pos[b] >= 0 && g_gcfg_pred_cnt[b] >= 2 {
+                let poff = g_gcfg_pred_off[b]
+                let pc   = g_gcfg_pred_cnt[b]
+                var pi: i64 = 0
+                while pi < pc {
+                    let p = g_gcfg_pred_from[poff + pi]
+                    if g_gcfg_rpo_pos[p] >= 0 {
+                        var runner = p
+                        while runner >= 0 && runner != g_gcfg_idom[b] {
+                            if df_mark[runner] != b {
+                                df_mark[runner] = b
+                                if df_cnt >= df_cap {
+                                    let old_dc = df_cap
+                                    var nc_df = old_dc
+                                    df_to   = mmap_grow_buf(df_to as *u8, old_dc, sizeof(i64), df_cnt + 1, &nc_df) as *i64
+                                    df_next = mmap_grow_buf(df_next as *u8, old_dc, sizeof(i64), df_cnt + 1, &df_cap) as *i64
+                                }
+                                df_to[df_cnt] = b
+                                df_next[df_cnt] = df_head[runner]
+                                df_head[runner] = df_cnt
+                                df_cnt += 1
+                            }
+                            if runner == g_gcfg_idom[runner] { break }
+                            runner = g_gcfg_idom[runner]
+                        }
+                    }
+                    pi += 1
+                }
+            }
+            b += 1
+        }
+
+        // Bitset liveness (use_in, def_in, live_in, live_out) over 0..cand_cnt-1
+        let words = (cand_cnt + 63) / 64
+        let mat_elems = bb_cnt * words
+        let use_bs  = mmap_alloc_buf(mat_elems, sizeof(u64)) as *u64
+        let def_bs  = mmap_alloc_buf(mat_elems, sizeof(u64)) as *u64
+        let lin_bs  = mmap_alloc_buf(mat_elems, sizeof(u64)) as *u64
+        let lout_bs = mmap_alloc_buf(mat_elems, sizeof(u64)) as *u64
+        var wi: i64 = 0
+        while wi < mat_elems {
+            use_bs[wi] = 0u64
+            def_bs[wi] = 0u64
+            lin_bs[wi] = 0u64
+            lout_bs[wi] = 0u64
+            wi += 1
+        }
+
+        b = 0
+        while b < bb_cnt {
+            var k = g_gcfg_bb_start[b]
+            let ke = g_gcfg_bb_end[b]
+            while k < ke {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Nop { k += 1; continue }
+                var u_arr: [4]i64
+                u_arr[0] = inst.a
+                u_arr[1] = inst.b
+                u_arr[2] = inst.sret
+                u_arr[3] = -1
+                if inst_uses_aux_vreg(inst) { u_arr[3] = inst.aux }
+                var ui: i64 = 0
+                while ui < 4 {
+                    let uv = u_arr[ui]
+                    if uv >= 0 && uv < vc {
+                        let ci = cand_idx[uv]
+                        if ci >= 0 && !ssa_has_bit(def_bs, words, b, ci) {
+                            ssa_set_bit(use_bs, words, b, ci)
+                        }
+                    }
+                    ui += 1
+                }
+                if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                    let ci_d = cand_idx[inst.dst]
+                    if ci_d >= 0 {
+                        ssa_set_bit(def_bs, words, b, ci_d)
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+
+        // Fixed-point backward dataflow in reverse RPO
+        var live_changed: i64 = 1
+        while live_changed != 0 {
+            live_changed = 0
+            var r = g_gcfg_rpo_cnt - 1
+            while r >= 0 {
+                let nb = g_gcfg_rpo[r]
+                let soff = g_gcfg_succ_off[nb]
+                let sc   = g_gcfg_succ_cnt[nb]
+                var wj: i64 = 0
+                while wj < words {
+                    var out_w: u64 = 0u64
+                    var si: i64 = 0
+                    while si < sc {
+                        let s = g_gcfg_succ_to[soff + si]
+                        out_w = out_w | lin_bs[s * words + wj]
+                        si += 1
+                    }
+                    let new_in = use_bs[nb * words + wj] | (out_w & (def_bs[nb * words + wj] ^ 0xFFFFFFFFFFFFFFFFu64))
+                    let idx_w = nb * words + wj
+                    lout_bs[idx_w] = out_w
+                    if lin_bs[idx_w] != new_in {
+                        lin_bs[idx_w] = new_in
+                        live_changed = 1
+                    }
+                    wj += 1
+                }
+                r -= 1
+            }
+        }
+
+        // Pruned IDF Phi placement
+        var next_vreg = vc
+        let bb_phi_head = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+        let has_phi     = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+        let in_wl       = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+        b = 0
+        while b < bb_cnt {
+            bb_phi_head[b] = -1
+            has_phi[b] = -1
+            in_wl[b] = -1
+            b += 1
+        }
+        var phi_cap: i64 = cand_cnt * 2 + 16
+        var phi_cnt: i64 = 0
+        var phis = mmap_alloc_buf(phi_cap, sizeof(SsaPhiRec)) as *SsaPhiRec
+
+        var ci: i64 = 0
+        while ci < cand_cnt {
+            var wq_cnt: i64 = 0
+            var r: i64 = 0
+            while r < g_gcfg_rpo_cnt {
+                let nb = g_gcfg_rpo[r]
+                if ssa_has_bit(def_bs, words, nb, ci) {
+                    in_wl[nb] = ci
+                    g_gcfg_workq[wq_cnt] = nb
+                    wq_cnt += 1
+                }
+                r += 1
+            }
+            var qk: i64 = 0
+            while qk < wq_cnt {
+                let x = g_gcfg_workq[qk]
+                qk += 1
+                var e = df_head[x]
+                while e >= 0 {
+                    let y = df_to[e]
+                    if has_phi[y] != ci {
+                        has_phi[y] = ci
+                        if ssa_has_bit(lin_bs, words, y, ci) && g_gcfg_pred_cnt[y] >= 2 {
+                            let pc_y = g_gcfg_pred_cnt[y]
+                            let poff_y = g_gcfg_pred_off[y]
+                            let phi_dst = next_vreg
+                            next_vreg += 1
+                            if phi_dst >= vtid_cap {
+                                vtid = mmap_grow_buf(vtid as *u8, vtid_cap, sizeof(i64), phi_dst + 1, &vtid_cap) as *i64
+                            }
+                            vtid[phi_dst] = vtid[cand_v[ci]]
+                            let pa_start = gpu_phi_arg_alloc(pc_y)
+                            var ppi: i64 = 0
+                            while ppi < pc_y {
+                                let pbb = g_gcfg_pred_from[poff_y + ppi]
+                                g_gpu_phi_args[pa_start + ppi].pred_lbl = g_gcfg_bb_lbl[pbb]
+                                g_gpu_phi_args[pa_start + ppi].val_vreg = -1
+                                ppi += 1
+                            }
+                            if phi_cnt >= phi_cap {
+                                phis = mmap_grow_buf(phis as *u8, phi_cap, sizeof(SsaPhiRec), phi_cnt + 1, &phi_cap) as *SsaPhiRec
+                            }
+                            phis[phi_cnt].bb = y
+                            phis[phi_cnt].ci = ci
+                            phis[phi_cnt].dst = phi_dst
+                            phis[phi_cnt].arg_start = pa_start
+                            phis[phi_cnt].arg_cnt = pc_y
+                            phis[phi_cnt].next_in_bb = bb_phi_head[y]
+                            bb_phi_head[y] = phi_cnt
+                            phi_cnt += 1
+                        }
+                        if in_wl[y] != ci {
+                            in_wl[y] = ci
+                            g_gcfg_workq[wq_cnt] = y
+                            wq_cnt += 1
+                        }
+                    }
+                    e = df_next[e]
+                }
+            }
+            ci += 1
+        }
+
+        // Iterative DomTree Pre/Post-Order SSA Renaming
+        let cur_top = mmap_alloc_buf(cand_cnt, sizeof(i64)) as *i64
+        let cand_zero_v = mmap_alloc_buf(cand_cnt, sizeof(i64)) as *i64
+        ci = 0
+        while ci < cand_cnt {
+            cur_top[ci] = -1
+            cand_zero_v[ci] = -1
+            ci += 1
+        }
+        var undo_cap: i64 = cand_cnt * 4 + g_funcs[fi].ir_count + 64
+        var undo_top: i64 = 0
+        var undo_ci   = mmap_alloc_buf(undo_cap, sizeof(i64)) as *i64
+        var undo_prev = mmap_alloc_buf(undo_cap, sizeof(i64)) as *i64
+        let saved_undo = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+
+        gcfg_ensure_stk_cap(bb_cnt * 2 + 8)
+        var dtop: i64 = 0
+        g_gcfg_dfs_stk[0] = 0
+        g_gcfg_dfs_state[0] = -2 // -2 = first entry into node
+
+        while dtop >= 0 {
+            let ub = g_gcfg_dfs_stk[dtop]
+            let dst_st = g_gcfg_dfs_state[dtop]
+            if dst_st == -2 {
+                saved_undo[ub] = undo_top
+                // 1. Push Phi dst definitions onto candidate stacks
+                var pnode = bb_phi_head[ub]
+                while pnode >= 0 {
+                    let pci = phis[pnode].ci
+                    if undo_top >= undo_cap {
+                        let old_uc = undo_cap
+                        var nc_u = old_uc
+                        undo_ci   = mmap_grow_buf(undo_ci as *u8, old_uc, sizeof(i64), undo_top + 1, &nc_u) as *i64
+                        undo_prev = mmap_grow_buf(undo_prev as *u8, old_uc, sizeof(i64), undo_top + 1, &undo_cap) as *i64
+                    }
+                    undo_ci[undo_top] = pci
+                    undo_prev[undo_top] = cur_top[pci]
+                    undo_top += 1
+                    cur_top[pci] = phis[pnode].dst
+                    pnode = phis[pnode].next_in_bb
+                }
+
+                // 2. Rename instruction uses & defs sequentially
+                var k = g_gcfg_bb_start[ub]
+                let ke = g_gcfg_bb_end[ub]
+                while k < ke {
+                    let inst = &g_ir[start + k]
+                    let op = inst.op
+                    if op == IROp.Nop || op == IROp.Label { k += 1; continue }
+                    if inst.a >= 0 && inst.a < vc {
+                        let ci_a = cand_idx[inst.a]
+                        if ci_a >= 0 {
+                            var val_a = cur_top[ci_a]
+                            if val_a < 0 {
+                                val_a = ssa_get_or_make_zero(ci_a, cand_zero_v, &next_vreg, vtid[cand_v[ci_a]], &vtid, &vtid_cap)
+                            }
+                            inst.a = val_a
+                        }
+                    }
+                    if inst.b >= 0 && inst.b < vc {
+                        let ci_b = cand_idx[inst.b]
+                        if ci_b >= 0 {
+                            var val_b = cur_top[ci_b]
+                            if val_b < 0 {
+                                val_b = ssa_get_or_make_zero(ci_b, cand_zero_v, &next_vreg, vtid[cand_v[ci_b]], &vtid, &vtid_cap)
+                            }
+                            inst.b = val_b
+                        }
+                    }
+                    if inst.sret >= 0 && inst.sret < vc {
+                        let ci_s = cand_idx[inst.sret]
+                        if ci_s >= 0 {
+                            var val_s = cur_top[ci_s]
+                            if val_s < 0 {
+                                val_s = ssa_get_or_make_zero(ci_s, cand_zero_v, &next_vreg, vtid[cand_v[ci_s]], &vtid, &vtid_cap)
+                            }
+                            inst.sret = val_s
+                        }
+                    }
+                    if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                        let ci_x = cand_idx[inst.aux]
+                        if ci_x >= 0 {
+                            var val_x = cur_top[ci_x]
+                            if val_x < 0 {
+                                val_x = ssa_get_or_make_zero(ci_x, cand_zero_v, &next_vreg, vtid[cand_v[ci_x]], &vtid, &vtid_cap)
+                            }
+                            inst.aux = val_x
+                        }
+                    }
+                    if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                        let ci_d = cand_idx[inst.dst]
+                        if ci_d >= 0 {
+                            let fresh = next_vreg
+                            next_vreg += 1
+                            if fresh >= vtid_cap {
+                                vtid = mmap_grow_buf(vtid as *u8, vtid_cap, sizeof(i64), fresh + 1, &vtid_cap) as *i64
+                            }
+                            vtid[fresh] = vtid[cand_v[ci_d]]
+                            inst.dst = fresh
+                            if undo_top >= undo_cap {
+                                let old_uc2 = undo_cap
+                                var nc_u2 = old_uc2
+                                undo_ci   = mmap_grow_buf(undo_ci as *u8, old_uc2, sizeof(i64), undo_top + 1, &nc_u2) as *i64
+                                undo_prev = mmap_grow_buf(undo_prev as *u8, old_uc2, sizeof(i64), undo_top + 1, &undo_cap) as *i64
+                            }
+                            undo_ci[undo_top] = ci_d
+                            undo_prev[undo_top] = cur_top[ci_d]
+                            undo_top += 1
+                            cur_top[ci_d] = fresh
+                        }
+                    }
+                    k += 1
+                }
+
+                // 3. Fill successor Phi incoming arguments keyed by pred_lbl
+                let ub_lbl = g_gcfg_bb_lbl[ub]
+                let soff = g_gcfg_succ_off[ub]
+                let sc   = g_gcfg_succ_cnt[ub]
+                var si: i64 = 0
+                while si < sc {
+                    let succ = g_gcfg_succ_to[soff + si]
+                    var sphi = bb_phi_head[succ]
+                    while sphi >= 0 {
+                        let pci = phis[sphi].ci
+                        var val_p = cur_top[pci]
+                        if val_p < 0 {
+                            val_p = ssa_get_or_make_zero(pci, cand_zero_v, &next_vreg, vtid[cand_v[pci]], &vtid, &vtid_cap)
+                        }
+                        let pa_s = phis[sphi].arg_start
+                        let pa_c = phis[sphi].arg_cnt
+                        var pk: i64 = 0
+                        while pk < pa_c {
+                            if g_gpu_phi_args[pa_s + pk].pred_lbl == ub_lbl {
+                                g_gpu_phi_args[pa_s + pk].val_vreg = val_p
+                                break
+                            }
+                            pk += 1
+                        }
+                        sphi = phis[sphi].next_in_bb
+                    }
+                    si += 1
+                }
+
+                g_gcfg_dfs_state[dtop] = g_gcfg_dom_head[ub]
+            } else if dst_st >= 0 {
+                g_gcfg_dfs_state[dtop] = g_gcfg_dom_next[dst_st]
+                dtop += 1
+                g_gcfg_dfs_stk[dtop] = dst_st
+                g_gcfg_dfs_state[dtop] = -2
+            } else {
+                // Pop undo stack back to entry height
+                let target_u = saved_undo[ub]
+                while undo_top > target_u {
+                    undo_top -= 1
+                    cur_top[undo_ci[undo_top]] = undo_prev[undo_top]
+                }
+                dtop -= 1
+            }
+        }
+
+        // Rebuild IR with entry zero constants & GpuPhi nodes placed right after each BB Label
+        let new_start = g_ir_cnt
+        let old_start = g_funcs[fi].ir_start
+        b = 0
+        while b < bb_cnt {
+            var k = g_gcfg_bb_start[b]
+            let ke = g_gcfg_bb_end[b]
+            if k < ke {
+                var lbl_i = g_ir[old_start + k]
+                ir_emit_copy(&lbl_i)
+                k += 1
+            }
+            if b == 0 {
+                ci = 0
+                while ci < cand_cnt {
+                    let zv = cand_zero_v[ci]
+                    if zv >= 0 {
+                        let zt = vtid[zv]
+                        if type_is_float(zt) {
+                            ir_emit(IROp.ConstF, zv, -1, -1, 0, zt)
+                        } else {
+                            ir_emit(IROp.ConstI, zv, -1, -1, 0, zt)
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            var pnode = bb_phi_head[b]
+            while pnode >= 0 {
+                let p_tid = vtid[phis[pnode].dst]
+                let pi_ir = ir_emit(IROp.GpuPhi, phis[pnode].dst, -1, -1, phis[pnode].arg_start, p_tid)
+                g_ir[pi_ir].aux = phis[pnode].arg_cnt
+                pnode = phis[pnode].next_in_bb
+            }
+            while k < ke {
+                var inst = g_ir[old_start + k]
+                if inst.op != IROp.Nop {
+                    ir_emit_copy(&inst)
+                }
+                k += 1
+            }
+            b += 1
+        }
+        g_funcs[fi].vreg_count = next_vreg
+        ir_install_rebuilt(fi, new_start)
+        ir_reclaim_old()
+
+        sys_munmap(undo_ci as *u8, align_up(undo_cap * sizeof(i64), 4096))
+        sys_munmap(undo_prev as *u8, align_up(undo_cap * sizeof(i64), 4096))
+        sys_munmap(saved_undo as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(cur_top as *u8, align_up(cand_cnt * sizeof(i64), 4096))
+        sys_munmap(cand_zero_v as *u8, align_up(cand_cnt * sizeof(i64), 4096))
+        sys_munmap(phis as *u8, align_up(phi_cap * sizeof(SsaPhiRec), 4096))
+        sys_munmap(bb_phi_head as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(has_phi as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(in_wl as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(use_bs as *u8, align_up(mat_elems * sizeof(u64), 4096))
+        sys_munmap(def_bs as *u8, align_up(mat_elems * sizeof(u64), 4096))
+        sys_munmap(lin_bs as *u8, align_up(mat_elems * sizeof(u64), 4096))
+        sys_munmap(lout_bs as *u8, align_up(mat_elems * sizeof(u64), 4096))
+        sys_munmap(df_head as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(df_mark as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+        sys_munmap(df_to as *u8, align_up(df_cap * sizeof(i64), 4096))
+        sys_munmap(df_next as *u8, align_up(df_cap * sizeof(i64), 4096))
+    }
+
+    gpu_ssa_copy_prop_fn(fi, vtid)
+
+    let final_vc = g_funcs[fi].vreg_count
+    let vt_start = gpu_vreg_tid_alloc(final_vc)
+    var vi: i64 = 0
+    while vi < final_vc {
+        g_gpu_vreg_tid[vt_start + vi] = vtid[vi]
+        vi += 1
+    }
+    g_gpu_fn_meta[fi].vtid_start = vt_start
+    g_gpu_fn_meta[fi].vtid_cnt   = final_vc
+    g_gpu_fn_meta[fi].has_ssa    = 1
+
+    sys_munmap(cand_v as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(vtid as *u8, align_up(vtid_cap * sizeof(i64), 4096))
+    sys_munmap(def_cnt as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_pos as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(non_dom, align_up(vc * sizeof(u8), 4096))
+    sys_munmap(cand_idx as *u8, align_up(vc * sizeof(i64), 4096))
+}
+
+fn gpu_dump_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    let f = &g_funcs[fi]
+    let m = &g_gpu_fn_meta[fi]
+    eprint_cstr("@kernel fn ")
+    if f.name_ptr != null && f.name_len > 0 {
+        eprint_str(f.name_ptr, f.name_len)
+    } else {
+        eprint_cstr("<anon>")
+    }
+    eprint_cstr(" (wg="); eprint_i64(f.gpu_wg_x)
+    eprint_cstr("x"); eprint_i64(f.gpu_wg_y)
+    eprint_cstr("x"); eprint_i64(f.gpu_wg_z)
+    eprint_cstr(", vregs="); eprint_i64(f.vreg_count)
+    eprint_cstr(", labels="); eprint_i64(f.label_count)
+    eprint_cstr(", struct="); eprint_i64(m.is_structurized)
+    eprint_cstr(", irred="); eprint_i64(m.has_irreducible)
+    eprint_cstr("):\n")
+
+    let start = f.ir_start
+    let cnt   = f.ir_count
+    let has_div = (m.div_cnt == f.vreg_count)
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop { k += 1; continue }
+        if op == IROp.Label {
+            eprint_cstr("  L"); eprint_i64(inst.dst); eprint_cstr(":\n")
+            k += 1
+            continue
+        }
+        eprint_cstr("    ")
+        if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            eprint_cstr("v"); eprint_i64(inst.dst); eprint_cstr(" = ")
+        }
+        eprint_cstr(ir_op_name(op))
+        if op == IROp.GpuPhi {
+            eprint_cstr(" [")
+            var pi: i64 = 0
+            while pi < inst.aux {
+                if pi > 0 { eprint_cstr(", ") }
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                eprint_cstr("L"); eprint_i64(pa.pred_lbl); eprint_cstr(": v"); eprint_i64(pa.val_vreg)
+                pi += 1
+            }
+            eprint_cstr("]")
+        } else if op == IROp.CfgSelMerge {
+            eprint_cstr(" merge=L"); eprint_i64(inst.imm)
+        } else if op == IROp.CfgLoopMerge {
+            eprint_cstr(" merge=L"); eprint_i64(inst.imm)
+            eprint_cstr(" cont=L"); eprint_i64(inst.aux)
+        } else if op == IROp.GpuBrUniform {
+            if inst.aux == GPU_BRU_NZ { eprint_cstr(" nz v") } else { eprint_cstr(" z v") }
+            eprint_i64(inst.a); eprint_cstr(", L"); eprint_i64(inst.imm)
+        } else if op == IROp.Jmp {
+            eprint_cstr(" L"); eprint_i64(inst.imm)
+        } else if op == IROp.BrZ || op == IROp.BrNZ {
+            eprint_cstr(" v"); eprint_i64(inst.a); eprint_cstr(", L"); eprint_i64(inst.imm)
+        } else {
+            if inst.a >= 0 { eprint_cstr(" v"); eprint_i64(inst.a) }
+            if inst.b >= 0 { eprint_cstr(" v"); eprint_i64(inst.b) }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 { eprint_cstr(" v"); eprint_i64(inst.aux) }
+            if inst.sret >= 0 { eprint_cstr(" sret=v"); eprint_i64(inst.sret) }
+            if inst.imm != 0 || op == IROp.ConstI || op == IROp.GpuWorkitemId ||
+               op == IROp.GpuSubgroupInfo || op == IROp.GpuKernArgLoad ||
+               op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
+                eprint_cstr(" #"); eprint_i64(inst.imm)
+            }
+        }
+        if has_div && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < m.div_cnt {
+            let dv = g_gpu_vreg_div[m.div_start + inst.dst] as i64
+            eprint_cstr(" ["); eprint_cstr(gpu_div_name(dv)); eprint_cstr("]")
+        }
+        eprint_cstr("\n")
+        k += 1
+    }
+}

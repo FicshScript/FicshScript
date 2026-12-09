@@ -11,7 +11,7 @@
 #   - --memory=fast and --memory=strict vs --memory=off compute overhead <= 8.0% (matmul, hash, simd)
 #   - --memory=fast vs --memory=off churn+scan overhead <= 5.0% (bench_mem_modes.fsc)
 #   - --memory=strict vs --memory=off churn+scan overhead <= 15.0% (bench_mem_modes.fsc, ~35us cold-start)
-#   - Self-host 21-file compile time (--time-passes) <= 800 ms (best of 3)
+#   - Self-host compile time (--time-passes) <= 950 ms (best of 3; includes GPU middle-end modules)
 
 set -euo pipefail
 
@@ -30,7 +30,7 @@ if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-55.0}"
     S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-65.0}"
 else
-    S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-800.0}"
+    S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-950.0}"
     S6_COMPUTE_GATE_PCT="${S6_COMPUTE_GATE_PCT:-8.0}"
     S6_FAST_MEM_GATE_PCT="${S6_FAST_MEM_GATE_PCT:-5.0}"
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-15.0}"

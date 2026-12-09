@@ -1,0 +1,431 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Phase G2: Uniformity & Moll-Hack Divergence Analysis
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+@inline(always)
+fn gpu_bb_in_loop(bb: i64, hdr: i64) -> bool {
+    if bb < 0 || bb >= g_gcfg_bb_cnt || hdr < 0 { return false }
+    var cur = g_gcfg_loop_hdr[bb]
+    while cur >= 0 {
+        if cur == hdr { return true }
+        cur = g_gcfg_loop_parent[cur]
+    }
+    return false
+}
+
+fn gpu_div_branch_cond_vreg(inst: *IRInst) -> i64 {
+    let op = inst.op
+    if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform || op == IROp.Switch {
+        return inst.a
+    }
+    return -1
+}
+
+fn gpu_divergence_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_build(fi)
+
+    let vc     = g_funcs[fi].vreg_count
+    let bb_cnt = g_gcfg_bb_cnt
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+
+    if vc <= 0 || bb_cnt <= 0 {
+        g_gpu_fn_meta[fi].div_start = 0
+        g_gpu_fn_meta[fi].div_cnt = 0
+        g_gpu_fn_meta[fi].has_irreducible = g_gcfg_has_irreducible
+        return
+    }
+
+    let div     = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let def_bb  = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    let is_join = mmap_alloc_buf(bb_cnt, sizeof(u8))
+    let col     = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+
+    var v: i64 = 0
+    while v < vc {
+        div[v] = DIV_CONST
+        def_bb[v] = -1
+        v += 1
+    }
+
+    // Track read-only parameter slots (safe if never SlotStored or mutated through LeaLocal)
+    let param_ro = mmap_alloc_buf(scnt + 1, sizeof(u8))
+    let ptr_slot = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    v = 0
+    while v < vc { ptr_slot[v] = -1; v += 1 }
+    var si: i64 = 0
+    while si < scnt {
+        if g_all_slots[sstart + si].is_param != 0 { param_ro[si] = 1u8 } else { param_ro[si] = 0u8 }
+        si += 1
+    }
+    var pass_p: i64 = 0
+    while pass_p < 3 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.LeaLocal && inst.dst >= 0 && inst.dst < vc {
+                ptr_slot[inst.dst] = inst.imm
+            } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+                      inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && ptr_slot[inst.a] >= 0 {
+                ptr_slot[inst.dst] = ptr_slot[inst.a]
+            } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt {
+                param_ro[inst.imm] = 0u8
+            } else if (op == IROp.Store || op == IROp.StoreIdx || op == IROp.GpuStoreAS ||
+                       op == IROp.GpuStoreVecAS || op == IROp.Memcpy || op == IROp.Memzero ||
+                       (op >= IROp.AtomicStore && op <= IROp.AtomicFetchXor) ||
+                       op == IROp.GpuAtomicAS) && inst.a >= 0 && inst.a < vc {
+                let sl_a = ptr_slot[inst.a]
+                if sl_a >= 0 && sl_a < scnt { param_ro[sl_a] = 0u8 }
+            }
+            k += 1
+        }
+        pass_p += 1
+    }
+
+    let m = &g_gpu_fn_meta[fi]
+    let has_vtid = (m.vtid_cnt == vc)
+
+    // Initial uniformity seeds + record def_bb
+    var b: i64 = 0
+    while b < bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.Nop { k += 1; continue }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                let d = inst.dst
+                def_bb[d] = b
+                var seed: i64 = DIV_CONST
+                if op == IROp.GpuKernArgLoad {
+                    seed = DIV_WG_UNIFORM
+                } else if op == IROp.GpuWorkitemId {
+                    if inst.imm >= GPU_WID_WG_X { seed = DIV_WG_UNIFORM }
+                    else { seed = DIV_DIVERGENT }
+                } else if op == IROp.GpuSubgroupInfo {
+                    if inst.imm == GPU_SG_SIZE || inst.imm == GPU_SG_COUNT { seed = DIV_WG_UNIFORM }
+                    else if inst.imm == GPU_SG_ID { seed = DIV_SG_UNIFORM }
+                    else { seed = DIV_DIVERGENT }
+                } else if op == IROp.LeaLocal || op == IROp.SlotLoad {
+                    if inst.imm >= 0 && inst.imm < scnt && param_ro[inst.imm] != 0u8 {
+                        seed = DIV_WG_UNIFORM
+                    } else {
+                        seed = DIV_DIVERGENT
+                    }
+                } else if op == IROp.GpuAtomicAS || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+                    seed = DIV_DIVERGENT
+                } else if op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS {
+                    let asid = inst.imm & 15
+                    if asid == AS_PRIVATE { seed = DIV_DIVERGENT }
+                    else if asid == AS_CONSTANT { seed = DIV_CONST }
+                    else { seed = DIV_WG_UNIFORM }
+                } else if op == IROp.Load || op == IROp.LoadIdx {
+                    if has_vtid && inst.a >= 0 && inst.a < vc {
+                        let ptid = g_gpu_vreg_tid[m.vtid_start + inst.a]
+                        if type_is_ptr(ptid) && type_addr_space(ptid) == AS_PRIVATE {
+                            seed = DIV_DIVERGENT
+                        } else {
+                            seed = DIV_WG_UNIFORM
+                        }
+                    } else {
+                        seed = DIV_WG_UNIFORM
+                    }
+                } else if op == IROp.GpuSubgroupVote {
+                    if inst.imm == 0 { seed = DIV_DIVERGENT } else { seed = DIV_SG_UNIFORM }
+                } else if op == IROp.GpuSubgroupReduce {
+                    seed = DIV_SG_UNIFORM
+                } else if op == IROp.GpuSubgroupScan || op == IROp.GpuSubgroupShuffle {
+                    seed = DIV_DIVERGENT
+                }
+                div[d] = gpu_div_join(div[d], seed)
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Monotone divergence fixpoint (data dependence + SyncDep + temporal loop exits)
+    var changed: i64 = 1
+    while changed != 0 {
+        changed = 0
+
+        // 1. Data-dependence propagation across SSA def-use and GpuPhi arguments
+        b = 0
+        while b < bb_cnt {
+            var k = g_gcfg_bb_start[b]
+            let ke = g_gcfg_bb_end[b]
+            while k < ke {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op != IROp.Nop && inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc {
+                    let d = inst.dst
+                    var nd = div[d]
+                    if op == IROp.GpuPhi {
+                        var pi: i64 = 0
+                        while pi < inst.aux {
+                            let pa = &g_gpu_phi_args[inst.imm + pi]
+                            if pa.val_vreg >= 0 && pa.val_vreg < vc {
+                                nd = gpu_div_join(nd, div[pa.val_vreg])
+                            }
+                            pi += 1
+                        }
+                    } else {
+                        if inst.a >= 0 && inst.a < vc { nd = gpu_div_join(nd, div[inst.a]) }
+                        if inst.b >= 0 && inst.b < vc { nd = gpu_div_join(nd, div[inst.b]) }
+                        if inst.sret >= 0 && inst.sret < vc { nd = gpu_div_join(nd, div[inst.sret]) }
+                        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc {
+                            nd = gpu_div_join(nd, div[inst.aux])
+                        }
+                    }
+                    if nd != div[d] {
+                        div[d] = nd
+                        changed = 1
+                    }
+                }
+                k += 1
+            }
+            b += 1
+        }
+
+        // 2. Irreducible CFG conservative fallback on GpuPhis
+        if g_gcfg_has_irreducible != 0 {
+            b = 0
+            while b < bb_cnt {
+                var k = g_gcfg_bb_start[b]
+                let ke = g_gcfg_bb_end[b]
+                while k < ke {
+                    let inst = &g_ir[start + k]
+                    if inst.op == IROp.GpuPhi && inst.dst >= 0 && inst.dst < vc {
+                        if div[inst.dst] != DIV_DIVERGENT {
+                            div[inst.dst] = DIV_DIVERGENT
+                            changed = 1
+                        }
+                    }
+                    k += 1
+                }
+                b += 1
+            }
+        }
+
+        // 3. Moll-Hack SyncDep(B): join-block RPO edge-coloring on acyclicized CFG
+        b = 0
+        while b < bb_cnt {
+            if g_gcfg_rpo_pos[b] >= 0 && g_gcfg_succ_cnt[b] >= 2 {
+                let eidx = g_gcfg_bb_end[b] - 1
+                let c_v = gpu_div_branch_cond_vreg(&g_ir[start + eidx])
+                var bdiv = DIV_CONST
+                if c_v >= 0 && c_v < vc { bdiv = div[c_v] }
+                if bdiv >= DIV_WG_UNIFORM {
+                    var i: i64 = 0
+                    while i < bb_cnt {
+                        col[i] = 0
+                        is_join[i] = 0u8
+                        i += 1
+                    }
+                    let b_soff = g_gcfg_succ_off[b]
+                    let b_sc   = g_gcfg_succ_cnt[b]
+                    var r = g_gcfg_rpo_pos[b] + 1
+                    while r < g_gcfg_rpo_cnt {
+                        let u = g_gcfg_rpo[r]
+                        let poff = g_gcfg_pred_off[u]
+                        let pc   = g_gcfg_pred_cnt[u]
+                        var col_u: i64 = 0
+                        var pi: i64 = 0
+                        while pi < pc {
+                            let p = g_gcfg_pred_from[poff + pi]
+                            if g_gcfg_rpo_pos[p] >= 0 && !gpu_cfg_dom(u, p) {
+                                var in_c: i64 = 0
+                                if p == b {
+                                    var bsi: i64 = 0
+                                    while bsi < b_sc {
+                                        if g_gcfg_succ_to[b_soff + bsi] == u {
+                                            in_c = bsi + 1
+                                            break
+                                        }
+                                        bsi += 1
+                                    }
+                                } else {
+                                    in_c = col[p]
+                                }
+                                if in_c != 0 {
+                                    if col_u == 0 { col_u = in_c }
+                                    else if col_u != in_c { col_u = -1 }
+                                }
+                            }
+                            pi += 1
+                        }
+                        if col_u == -1 { is_join[u] = 1u8 }
+                        col[u] = col_u
+                        r += 1
+                    }
+
+                    // Promote GpuPhis in every join block of B
+                    i = 0
+                    while i < bb_cnt {
+                        if is_join[i] != 0u8 {
+                            var k = g_gcfg_bb_start[i]
+                            let ke = g_gcfg_bb_end[i]
+                            while k < ke {
+                                let inst = &g_ir[start + k]
+                                if inst.op == IROp.GpuPhi && inst.dst >= 0 && inst.dst < vc {
+                                    let nd = gpu_div_join(div[inst.dst], bdiv)
+                                    if nd != div[inst.dst] {
+                                        div[inst.dst] = nd
+                                        changed = 1
+                                    }
+                                } else if inst.op != IROp.Label && inst.op != IROp.Nop {
+                                    break
+                                }
+                                k += 1
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            }
+            b += 1
+        }
+
+        // 4. Moll-Hack Temporal Loop-Exit Divergence:
+        //    If a non-wg-uniform branch inside loop H does not post-dominate-converge inside H,
+        //    any value defined inside H and used outside H (or exiting into a post-loop phi) becomes temporally divergent.
+        var hdr: i64 = 0
+        while hdr < bb_cnt {
+            if g_gcfg_loop_is_hdr[hdr] != 0u8 {
+                var exit_bdiv = DIV_CONST
+                b = 0
+                while b < bb_cnt {
+                    if g_gcfg_succ_cnt[b] >= 2 && gpu_bb_in_loop(b, hdr) {
+                        let pd = g_gcfg_pdom[b]
+                        if !gpu_bb_in_loop(pd, hdr) {
+                            let eidx = g_gcfg_bb_end[b] - 1
+                            let c_v = gpu_div_branch_cond_vreg(&g_ir[start + eidx])
+                            if c_v >= 0 && c_v < vc {
+                                exit_bdiv = gpu_div_join(exit_bdiv, div[c_v])
+                            }
+                        }
+                    }
+                    b += 1
+                }
+                if exit_bdiv >= DIV_SG_UNIFORM {
+                    b = 0
+                    while b < bb_cnt {
+                        if !gpu_bb_in_loop(b, hdr) {
+                            var k = g_gcfg_bb_start[b]
+                            let ke = g_gcfg_bb_end[b]
+                            while k < ke {
+                                let inst = &g_ir[start + k]
+                                let op = inst.op
+                                if op == IROp.GpuPhi && inst.dst >= 0 && inst.dst < vc {
+                                    var pi: i64 = 0
+                                    while pi < inst.aux {
+                                        let uv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                                        if uv >= 0 && uv < vc && def_bb[uv] >= 0 && gpu_bb_in_loop(def_bb[uv], hdr) {
+                                            let nd_p = gpu_div_join(div[inst.dst], exit_bdiv)
+                                            if nd_p != div[inst.dst] {
+                                                div[inst.dst] = nd_p
+                                                changed = 1
+                                            }
+                                            let nd_u = gpu_div_join(div[uv], exit_bdiv)
+                                            if nd_u != div[uv] {
+                                                div[uv] = nd_u
+                                                changed = 1
+                                            }
+                                        }
+                                        pi += 1
+                                    }
+                                } else if op != IROp.Nop && op != IROp.Label {
+                                    var u_arr: [4]i64
+                                    u_arr[0] = inst.a
+                                    u_arr[1] = inst.b
+                                    u_arr[2] = inst.sret
+                                    u_arr[3] = -1
+                                    if inst_uses_aux_vreg(inst) { u_arr[3] = inst.aux }
+                                    var ui: i64 = 0
+                                    while ui < 4 {
+                                        let uv = u_arr[ui]
+                                        if uv >= 0 && uv < vc && def_bb[uv] >= 0 && gpu_bb_in_loop(def_bb[uv], hdr) {
+                                            let nd_u = gpu_div_join(div[uv], exit_bdiv)
+                                            if nd_u != div[uv] {
+                                                div[uv] = nd_u
+                                                changed = 1
+                                            }
+                                        }
+                                        ui += 1
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                        b += 1
+                    }
+                }
+            }
+            hdr += 1
+        }
+    }
+
+    // Lower uniform conditional branches (div <= DIV_SG_UNIFORM) to IROp.GpuBrUniform
+    b = 0
+    while b < bb_cnt {
+        let eidx = g_gcfg_bb_end[b] - 1
+        if eidx >= g_gcfg_bb_start[b] {
+            let inst = &g_ir[start + eidx]
+            if (inst.op == IROp.BrZ || inst.op == IROp.BrNZ) && inst.a >= 0 && inst.a < vc {
+                if div[inst.a] <= DIV_SG_UNIFORM {
+                    var pol = GPU_BRU_Z
+                    if inst.op == IROp.BrNZ { pol = GPU_BRU_NZ }
+                    inst.op = IROp.GpuBrUniform
+                    inst.aux = pol
+                }
+            }
+        }
+        b += 1
+    }
+
+    // Persist uniformity classification into g_gpu_vreg_div
+    let d_start = gpu_vreg_div_alloc(vc)
+    v = 0
+    while v < vc {
+        g_gpu_vreg_div[d_start + v] = div[v] as u8
+        v += 1
+    }
+    g_gpu_fn_meta[fi].div_start = d_start
+    g_gpu_fn_meta[fi].div_cnt   = vc
+    g_gpu_fn_meta[fi].has_irreducible = g_gcfg_has_irreducible
+
+    sys_munmap(div as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(def_bb as *u8, align_up(vc * sizeof(i64), 4096))
+    sys_munmap(is_join, align_up(bb_cnt * sizeof(u8), 4096))
+    sys_munmap(col as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+    sys_munmap(param_ro, align_up((scnt + 1) * sizeof(u8), 4096))
+    sys_munmap(ptr_slot as *u8, align_up(vc * sizeof(i64), 4096))
+}

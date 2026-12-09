@@ -1,0 +1,788 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Growable GPU CFG, Canonicalizer, Dom/PostDom & Natural Loops
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import gpu_ir.state as gpu_ir_state
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn gpu_cfg_add_unique_edge(buf: *i64, cnt_ptr: *i64, cap: i64, tgt: i64) {
+    if tgt < 0 { return }
+    let c = cnt_ptr[0]
+    var i: i64 = 0
+    while i < c {
+        if buf[i] == tgt { return }
+        i += 1
+    }
+    if c < cap {
+        buf[c] = tgt
+        cnt_ptr[0] = c + 1
+    }
+}
+
+// Canonicalize IR of `fi` so every basic block starts with a unique Label and ends with a terminator,
+// dead instructions after unconditional terminators are dropped, and unreachable BBs are pruned.
+fn gpu_cfg_canonicalize_fn(fi: i64) {
+    let old_start = g_funcs[fi].ir_start
+    let old_cnt   = g_funcs[fi].ir_count
+    var lc        = g_funcs[fi].label_count
+
+    let new_start = g_ir_cnt
+    var prev_emitted_op: i64 = -1
+    var in_dead: i64 = 0
+    var k: i64 = 0
+
+    // Pre-scan first non-Nop instruction to ensure BB 0 starts with Label
+    while k < old_cnt && g_ir[old_start + k].op == IROp.Nop {
+        k += 1
+    }
+    if k >= old_cnt || g_ir[old_start + k].op != IROp.Label {
+        let entry_l = lc
+        lc += 1
+        ir_emit(IROp.Label, entry_l, -1, -1, 0, TID_VOID)
+        prev_emitted_op = IROp.Label
+    }
+
+    while k < old_cnt {
+        var inst = g_ir[old_start + k]
+        let op = inst.op
+        if op == IROp.Nop {
+            k += 1
+            continue
+        }
+        if op == IROp.Label {
+            if prev_emitted_op >= 0 && !gpu_is_terminator(prev_emitted_op) {
+                // Close previous fallthrough block (including empty `Label L1; Label L2`) with explicit Jmp
+                ir_emit(IROp.Jmp, -1, -1, -1, inst.dst, TID_VOID)
+            }
+            ir_emit_copy(&inst)
+            prev_emitted_op = IROp.Label
+            in_dead = 0
+            k += 1
+            continue
+        }
+        if in_dead != 0 {
+            k += 1
+            continue
+        }
+        // Collapse degenerate conditional branch whose taken target is the immediately following Label
+        if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform {
+            var nxt = k + 1
+            while nxt < old_cnt && g_ir[old_start + nxt].op == IROp.Nop { nxt += 1 }
+            if nxt < old_cnt && g_ir[old_start + nxt].op == IROp.Label && g_ir[old_start + nxt].dst == inst.imm {
+                let ji = ir_emit(IROp.Jmp, -1, -1, -1, inst.imm, TID_VOID)
+                g_ir[ji].line = inst.line
+                prev_emitted_op = IROp.Jmp
+                in_dead = 1
+                k += 1
+                continue
+            }
+            ir_emit_copy(&inst)
+            if nxt >= old_cnt || g_ir[old_start + nxt].op != IROp.Label {
+                let fall_l = lc
+                lc += 1
+                ir_emit(IROp.Label, fall_l, -1, -1, 0, TID_VOID)
+                prev_emitted_op = IROp.Label
+            } else {
+                prev_emitted_op = op
+            }
+            in_dead = 0
+            k += 1
+            continue
+        }
+        ir_emit_copy(&inst)
+        prev_emitted_op = op
+        if op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch || op == IROp.GpuTrap {
+            in_dead = 1
+        }
+        k += 1
+    }
+
+    if prev_emitted_op < 0 || !gpu_is_terminator(prev_emitted_op) {
+        ir_emit(IROp.Ret, -1, -1, -1, 0, g_funcs[fi].ret_tid)
+    }
+    g_funcs[fi].label_count = lc
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+
+    // Pass 2: Prune unreachable basic blocks (e.g. dead blocks after early returns)
+    let c_start = g_funcs[fi].ir_start
+    let c_cnt   = g_funcs[fi].ir_count
+    var bb_cnt: i64 = 0
+    var i: i64 = 0
+    while i < c_cnt {
+        if g_ir[c_start + i].op == IROp.Label { bb_cnt += 1 }
+        i += 1
+    }
+    if bb_cnt <= 1 { return }
+
+    gcfg_ensure_bb_cap(bb_cnt)
+    gcfg_ensure_lbl_cap(lc + 4)
+    i = 0
+    while i < lc { g_gcfg_lbl_bb[i] = -1; i += 1 }
+
+    var b: i64 = -1
+    i = 0
+    while i < c_cnt {
+        let iop = g_ir[c_start + i].op
+        if iop == IROp.Label {
+            if b >= 0 { g_gcfg_bb_end[b] = i }
+            b += 1
+            g_gcfg_bb_start[b] = i
+            let lid = g_ir[c_start + i].dst
+            g_gcfg_bb_lbl[b] = lid
+            if lid >= 0 && lid < lc { g_gcfg_lbl_bb[lid] = b }
+        }
+        i += 1
+    }
+    if b >= 0 { g_gcfg_bb_end[b] = c_cnt }
+
+    i = 0
+    while i < bb_cnt { g_gcfg_vis[i] = 0u8; i += 1 }
+    g_gcfg_vis[0] = 1u8
+    g_gcfg_workq[0] = 0
+    var qh: i64 = 0
+    var qt: i64 = 1
+    while qh < qt {
+        let cur = g_gcfg_workq[qh]
+        qh += 1
+        let eidx = g_gcfg_bb_end[cur] - 1
+        if eidx < g_gcfg_bb_start[cur] { continue }
+        let ti = &g_ir[c_start + eidx]
+        let top = ti.op
+        if top == IROp.Jmp {
+            let t = g_gcfg_lbl_bb[ti.imm]
+            if t >= 0 && g_gcfg_vis[t] == 0u8 { g_gcfg_vis[t] = 1u8; g_gcfg_workq[qt] = t; qt += 1 }
+        } else if top == IROp.BrZ || top == IROp.BrNZ || top == IROp.GpuBrUniform {
+            let t = g_gcfg_lbl_bb[ti.imm]
+            if t >= 0 && g_gcfg_vis[t] == 0u8 { g_gcfg_vis[t] = 1u8; g_gcfg_workq[qt] = t; qt += 1 }
+            if cur + 1 < bb_cnt && g_gcfg_vis[cur + 1] == 0u8 {
+                g_gcfg_vis[cur + 1] = 1u8; g_gcfg_workq[qt] = cur + 1; qt += 1
+            }
+        } else if top == IROp.Switch && ti.imm >= 0 && ti.imm < g_sw_tbl_cnt {
+            let sw = &g_sw_tbls[ti.imm]
+            var sk: i64 = -1
+            while sk < sw.span {
+                var tl = sw.def_lbl
+                if sk >= 0 { tl = g_sw_lbls[sw.entry_start + sk] }
+                if tl >= 0 && tl < lc {
+                    let t = g_gcfg_lbl_bb[tl]
+                    if t >= 0 && g_gcfg_vis[t] == 0u8 { g_gcfg_vis[t] = 1u8; g_gcfg_workq[qt] = t; qt += 1 }
+                }
+                sk += 1
+            }
+        }
+    }
+
+    if qt == bb_cnt { return }
+
+    let p2_start = g_ir_cnt
+    b = 0
+    while b < bb_cnt {
+        if g_gcfg_vis[b] != 0u8 {
+            var p = g_gcfg_bb_start[b]
+            let pe = g_gcfg_bb_end[b]
+            while p < pe {
+                var inst2 = g_ir[c_start + p]
+                ir_emit_copy(&inst2)
+                p += 1
+            }
+        }
+        b += 1
+    }
+    ir_install_rebuilt(fi, p2_start)
+    ir_reclaim_old()
+}
+
+fn gpu_cfg_intersect_dom(b1: i64, b2: i64, idom: *i64, rpos: *i64) -> i64 {
+    var f1 = b1
+    var f2 = b2
+    while f1 != f2 {
+        while rpos[f1] > rpos[f2] { f1 = idom[f1] }
+        while rpos[f2] > rpos[f1] { f2 = idom[f2] }
+    }
+    return f1
+}
+
+fn gpu_cfg_build(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let lc    = g_funcs[fi].label_count
+    var i: i64 = 0
+    var bb_cnt: i64 = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.Label { bb_cnt += 1 }
+        i += 1
+    }
+    if bb_cnt <= 0 {
+        g_gcfg_bb_cnt = 0
+        g_gcfg_rpo_cnt = 0
+        g_gcfg_prpo_cnt = 0
+        g_gcfg_has_irreducible = 0
+        return
+    }
+    g_gcfg_bb_cnt = bb_cnt
+    gcfg_ensure_bb_cap(bb_cnt)
+    gcfg_ensure_lbl_cap(lc + 4)
+    gcfg_ensure_stk_cap(bb_cnt * 4 + 16)
+
+    i = 0
+    while i < lc { g_gcfg_lbl_bb[i] = -1; i += 1 }
+
+    var b: i64 = -1
+    i = 0
+    while i < cnt {
+        let op = g_ir[start + i].op
+        if op == IROp.Label {
+            if b >= 0 { g_gcfg_bb_end[b] = i }
+            b += 1
+            g_gcfg_bb_start[b] = i
+            let lid = g_ir[start + i].dst
+            g_gcfg_bb_lbl[b] = lid
+            if lid >= 0 && lid < lc { g_gcfg_lbl_bb[lid] = b }
+        }
+        i += 1
+    }
+    if b >= 0 { g_gcfg_bb_end[b] = cnt }
+
+    // Pass 1 edge count (with per-BB scratch dedup for accurate succ_cnt & pred_cnt)
+    var total_edges: i64 = 0
+    var tmp_cap: i64 = 16
+    var tmp_edges = mmap_alloc_buf(tmp_cap, sizeof(i64)) as *i64
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_succ_cnt[b] = 0
+        g_gcfg_pred_cnt[b] = 0
+        b += 1
+    }
+
+    b = 0
+    while b < bb_cnt {
+        var ecnt: i64 = 0
+        let eidx = g_gcfg_bb_end[b] - 1
+        if eidx >= g_gcfg_bb_start[b] {
+            let inst = &g_ir[start + eidx]
+            let op = inst.op
+            if op == IROp.Jmp {
+                if inst.imm >= 0 && inst.imm < lc {
+                    let t = g_gcfg_lbl_bb[inst.imm]
+                    if t >= 0 { gpu_cfg_add_unique_edge(tmp_edges, &ecnt, tmp_cap, t) }
+                }
+            } else if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform {
+                if inst.imm >= 0 && inst.imm < lc {
+                    let t = g_gcfg_lbl_bb[inst.imm]
+                    if t >= 0 { gpu_cfg_add_unique_edge(tmp_edges, &ecnt, tmp_cap, t) }
+                }
+                if b + 1 < bb_cnt { gpu_cfg_add_unique_edge(tmp_edges, &ecnt, tmp_cap, b + 1) }
+            } else if op == IROp.Switch && inst.imm >= 0 && inst.imm < g_sw_tbl_cnt {
+                let sw = &g_sw_tbls[inst.imm]
+                let need_e = sw.span + 2
+                if need_e > tmp_cap {
+                    tmp_edges = mmap_grow_buf(tmp_edges as *u8, tmp_cap, sizeof(i64), need_e, &tmp_cap) as *i64
+                }
+                var sk: i64 = -1
+                while sk < sw.span {
+                    var tl = sw.def_lbl
+                    if sk >= 0 { tl = g_sw_lbls[sw.entry_start + sk] }
+                    if tl >= 0 && tl < lc {
+                        let t = g_gcfg_lbl_bb[tl]
+                        if t >= 0 { gpu_cfg_add_unique_edge(tmp_edges, &ecnt, tmp_cap, t) }
+                    }
+                    sk += 1
+                }
+            }
+        }
+        g_gcfg_succ_off[b] = total_edges
+        g_gcfg_succ_cnt[b] = ecnt
+        if total_edges + ecnt > g_gcfg_edge_cap {
+            gcfg_ensure_edge_cap(total_edges + ecnt)
+        }
+        var ei: i64 = 0
+        while ei < ecnt {
+            let dst = tmp_edges[ei]
+            g_gcfg_succ_to[total_edges + ei] = dst
+            g_gcfg_pred_cnt[dst] += 1
+            ei += 1
+        }
+        total_edges += ecnt
+        b += 1
+    }
+    sys_munmap(tmp_edges as *u8, align_up(tmp_cap * sizeof(i64), 4096))
+    g_gcfg_succ_total = total_edges
+    g_gcfg_pred_total = total_edges
+
+    // Build reverse CSR predecessors
+    var p_off: i64 = 0
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_pred_off[b] = p_off
+        p_off += g_gcfg_pred_cnt[b]
+        g_gcfg_workq[b] = 0 // running fill cursor
+        b += 1
+    }
+    b = 0
+    while b < bb_cnt {
+        let soff = g_gcfg_succ_off[b]
+        let sc   = g_gcfg_succ_cnt[b]
+        var si: i64 = 0
+        while si < sc {
+            let dst = g_gcfg_succ_to[soff + si]
+            let pos = g_gcfg_pred_off[dst] + g_gcfg_workq[dst]
+            g_gcfg_pred_from[pos] = b
+            g_gcfg_workq[dst] += 1
+            si += 1
+        }
+        b += 1
+    }
+
+    // Iterative forward DFS -> RPO
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_vis[b] = 0u8
+        g_gcfg_rpo_pos[b] = -1
+        b += 1
+    }
+    var po_cnt: i64 = 0
+    var top: i64 = 0
+    g_gcfg_vis[0] = 1u8
+    g_gcfg_dfs_stk[0] = 0
+    g_gcfg_dfs_state[0] = 0
+    while top >= 0 {
+        let u = g_gcfg_dfs_stk[top]
+        let st = g_gcfg_dfs_state[top]
+        let sc = g_gcfg_succ_cnt[u]
+        if st < sc {
+            g_gcfg_dfs_state[top] = st + 1
+            let v = g_gcfg_succ_to[g_gcfg_succ_off[u] + st]
+            if g_gcfg_vis[v] == 0u8 {
+                g_gcfg_vis[v] = 1u8
+                top += 1
+                g_gcfg_dfs_stk[top] = v
+                g_gcfg_dfs_state[top] = 0
+            }
+        } else {
+            g_gcfg_workq[po_cnt] = u
+            po_cnt += 1
+            top -= 1
+        }
+    }
+    g_gcfg_rpo_cnt = po_cnt
+    var r: i64 = 0
+    while r < po_cnt {
+        let nb = g_gcfg_workq[po_cnt - 1 - r]
+        g_gcfg_rpo[r] = nb
+        g_gcfg_rpo_pos[nb] = r
+        r += 1
+    }
+
+    // Converged Cooper-Harvey-Kennedy forward dominators (no fixed iter cap)
+    b = 0
+    while b < bb_cnt { g_gcfg_idom[b] = -1; b += 1 }
+    g_gcfg_idom[0] = 0
+    var dom_changed: i64 = 1
+    while dom_changed != 0 {
+        dom_changed = 0
+        r = 1
+        while r < po_cnt {
+            let nb = g_gcfg_rpo[r]
+            let poff = g_gcfg_pred_off[nb]
+            let pc   = g_gcfg_pred_cnt[nb]
+            var new_idom: i64 = -1
+            var pi: i64 = 0
+            while pi < pc {
+                let p = g_gcfg_pred_from[poff + pi]
+                if g_gcfg_idom[p] >= 0 {
+                    if new_idom < 0 { new_idom = p }
+                    else { new_idom = gpu_cfg_intersect_dom(p, new_idom, g_gcfg_idom, g_gcfg_rpo_pos) }
+                }
+                pi += 1
+            }
+            if new_idom >= 0 && g_gcfg_idom[nb] != new_idom {
+                g_gcfg_idom[nb] = new_idom
+                dom_changed = 1
+            }
+            r += 1
+        }
+    }
+
+    // Build dominator tree + iterative Euler tour (tin / tout)
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_dom_head[b] = -1
+        g_gcfg_dom_next[b] = -1
+        g_gcfg_tin[b] = 0
+        g_gcfg_tout[b] = 0
+        b += 1
+    }
+    b = 1
+    while b < bb_cnt {
+        let id = g_gcfg_idom[b]
+        if id >= 0 {
+            g_gcfg_dom_next[b] = g_gcfg_dom_head[id]
+            g_gcfg_dom_head[id] = b
+        }
+        b += 1
+    }
+    var timer: i64 = 0
+    top = 0
+    g_gcfg_dfs_stk[0] = 0
+    g_gcfg_dfs_state[0] = g_gcfg_dom_head[0]
+    timer += 1
+    g_gcfg_tin[0] = timer
+    while top >= 0 {
+        let u = g_gcfg_dfs_stk[top]
+        let ch = g_gcfg_dfs_state[top]
+        if ch >= 0 {
+            g_gcfg_dfs_state[top] = g_gcfg_dom_next[ch]
+            top += 1
+            g_gcfg_dfs_stk[top] = ch
+            g_gcfg_dfs_state[top] = g_gcfg_dom_head[ch]
+            timer += 1
+            g_gcfg_tin[ch] = timer
+        } else {
+            timer += 1
+            g_gcfg_tout[u] = timer
+            top -= 1
+        }
+    }
+
+    // Reverse CFG & Converged Post-Dominators rooted at vexit = bb_cnt
+    let vexit = bb_cnt
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_vis[b] = 0u8
+        if g_gcfg_rpo_pos[b] >= 0 && g_gcfg_succ_cnt[b] == 0 {
+            g_gcfg_color[b] = 1 // connected directly to virtual exit
+        } else {
+            g_gcfg_color[b] = 0
+        }
+        g_gcfg_prpo_pos[b] = -1
+        g_gcfg_pdom[b] = -1
+        b += 1
+    }
+    g_gcfg_vis[vexit] = 0u8
+    g_gcfg_prpo_pos[vexit] = -1
+    g_gcfg_pdom[vexit] = vexit
+
+    var ppo_cnt: i64 = 0
+    // Seed reverse DFS from every true exit block (and connect unreached infinite-loop tails)
+    var pass_inf: i64 = 0
+    while pass_inf < 2 {
+        var rev_seed = bb_cnt - 1
+        if pass_inf == 0 {
+            b = bb_cnt - 1
+            while b >= 0 {
+                if g_gcfg_color[b] != 0 && g_gcfg_vis[b] == 0u8 {
+                    top = 0
+                    g_gcfg_vis[b] = 1u8
+                    g_gcfg_dfs_stk[0] = b
+                    g_gcfg_dfs_state[0] = 0
+                    while top >= 0 {
+                        let u = g_gcfg_dfs_stk[top]
+                        let st = g_gcfg_dfs_state[top]
+                        let pc = g_gcfg_pred_cnt[u]
+                        if st < pc {
+                            g_gcfg_dfs_state[top] = st + 1
+                            let p = g_gcfg_pred_from[g_gcfg_pred_off[u] + st]
+                            if g_gcfg_rpo_pos[p] >= 0 && g_gcfg_vis[p] == 0u8 {
+                                g_gcfg_vis[p] = 1u8
+                                top += 1
+                                g_gcfg_dfs_stk[top] = p
+                                g_gcfg_dfs_state[top] = 0
+                            }
+                        } else {
+                            g_gcfg_workq[ppo_cnt] = u
+                            ppo_cnt += 1
+                            top -= 1
+                        }
+                    }
+                }
+                b -= 1
+            }
+        } else {
+            // Handle blocks trapped in infinite loops with no path to Ret
+            r = po_cnt - 1
+            while r >= 0 {
+                let lb = g_gcfg_rpo[r]
+                if g_gcfg_vis[lb] == 0u8 {
+                    g_gcfg_color[lb] = 1
+                    top = 0
+                    g_gcfg_vis[lb] = 1u8
+                    g_gcfg_dfs_stk[0] = lb
+                    g_gcfg_dfs_state[0] = 0
+                    while top >= 0 {
+                        let u = g_gcfg_dfs_stk[top]
+                        let st = g_gcfg_dfs_state[top]
+                        let pc = g_gcfg_pred_cnt[u]
+                        if st < pc {
+                            g_gcfg_dfs_state[top] = st + 1
+                            let p = g_gcfg_pred_from[g_gcfg_pred_off[u] + st]
+                            if g_gcfg_rpo_pos[p] >= 0 && g_gcfg_vis[p] == 0u8 {
+                                g_gcfg_vis[p] = 1u8
+                                top += 1
+                                g_gcfg_dfs_stk[top] = p
+                                g_gcfg_dfs_state[top] = 0
+                            }
+                        } else {
+                            g_gcfg_workq[ppo_cnt] = u
+                            ppo_cnt += 1
+                            top -= 1
+                        }
+                    }
+                }
+                r -= 1
+            }
+        }
+        pass_inf += 1
+    }
+    g_gcfg_vis[vexit] = 1u8
+    g_gcfg_workq[ppo_cnt] = vexit
+    ppo_cnt += 1
+    g_gcfg_prpo_cnt = ppo_cnt
+    r = 0
+    while r < ppo_cnt {
+        let nb = g_gcfg_workq[ppo_cnt - 1 - r]
+        g_gcfg_prpo[r] = nb
+        g_gcfg_prpo_pos[nb] = r
+        r += 1
+    }
+
+    var pdom_changed: i64 = 1
+    while pdom_changed != 0 {
+        pdom_changed = 0
+        r = 1
+        while r < ppo_cnt {
+            let nb = g_gcfg_prpo[r]
+            var new_pdom: i64 = -1
+            if g_gcfg_color[nb] != 0 {
+                new_pdom = vexit
+            }
+            let soff = g_gcfg_succ_off[nb]
+            let sc   = g_gcfg_succ_cnt[nb]
+            var si: i64 = 0
+            while si < sc {
+                let s = g_gcfg_succ_to[soff + si]
+                if g_gcfg_pdom[s] >= 0 {
+                    if new_pdom < 0 { new_pdom = s }
+                    else { new_pdom = gpu_cfg_intersect_dom(s, new_pdom, g_gcfg_pdom, g_gcfg_prpo_pos) }
+                }
+                si += 1
+            }
+            if new_pdom >= 0 && g_gcfg_pdom[nb] != new_pdom {
+                g_gcfg_pdom[nb] = new_pdom
+                pdom_changed = 1
+            }
+            r += 1
+        }
+    }
+
+    // Build post-dominator tree + iterative Euler tour (ptin / ptout)
+    b = 0
+    while b <= bb_cnt {
+        g_gcfg_pdom_head[b] = -1
+        g_gcfg_pdom_next[b] = -1
+        g_gcfg_ptin[b] = 0
+        g_gcfg_ptout[b] = 0
+        b += 1
+    }
+    b = 0
+    while b < bb_cnt {
+        let pd = g_gcfg_pdom[b]
+        if pd >= 0 {
+            g_gcfg_pdom_next[b] = g_gcfg_pdom_head[pd]
+            g_gcfg_pdom_head[pd] = b
+        }
+        b += 1
+    }
+    timer = 0
+    top = 0
+    g_gcfg_dfs_stk[0] = vexit
+    g_gcfg_dfs_state[0] = g_gcfg_pdom_head[vexit]
+    timer += 1
+    g_gcfg_ptin[vexit] = timer
+    while top >= 0 {
+        let u = g_gcfg_dfs_stk[top]
+        let ch = g_gcfg_dfs_state[top]
+        if ch >= 0 {
+            g_gcfg_dfs_state[top] = g_gcfg_pdom_next[ch]
+            top += 1
+            g_gcfg_dfs_stk[top] = ch
+            g_gcfg_dfs_state[top] = g_gcfg_pdom_head[ch]
+            timer += 1
+            g_gcfg_ptin[ch] = timer
+        } else {
+            timer += 1
+            g_gcfg_ptout[u] = timer
+            top -= 1
+        }
+    }
+
+    // Natural loop detection + irreducible CFG detection
+    g_gcfg_has_irreducible = 0
+    b = 0
+    while b < bb_cnt {
+        g_gcfg_loop_hdr[b] = -1
+        g_gcfg_loop_parent[b] = -1
+        g_gcfg_loop_depth[b] = 0
+        g_gcfg_loop_is_hdr[b] = 0u8
+        g_gcfg_color[b] = 0 // stores loop size for candidate headers
+        b += 1
+    }
+
+    let hdr_list = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
+    var hdr_cnt: i64 = 0
+    var h: i64 = 0
+    while h < bb_cnt {
+        if g_gcfg_rpo_pos[h] < 0 { h += 1; continue }
+        let poff = g_gcfg_pred_off[h]
+        let pc   = g_gcfg_pred_cnt[h]
+        var has_be: bool = false
+        var pi: i64 = 0
+        while pi < pc {
+            let p = g_gcfg_pred_from[poff + pi]
+            if g_gcfg_rpo_pos[p] >= 0 {
+                if gpu_cfg_dom(h, p) {
+                    has_be = true
+                } else if g_gcfg_rpo_pos[p] >= g_gcfg_rpo_pos[h] {
+                    // Backward in RPO without dominance -> non-natural cycle (irreducible)
+                    g_gcfg_has_irreducible = 1
+                }
+            }
+            pi += 1
+        }
+        if has_be {
+            g_gcfg_loop_is_hdr[h] = 1u8
+            var m: i64 = 0
+            while m < bb_cnt { g_gcfg_vis[m] = 0u8; m += 1 }
+            g_gcfg_vis[h] = 1u8
+            var wq_cnt: i64 = 0
+            var mem_cnt: i64 = 1
+            pi = 0
+            while pi < pc {
+                let p = g_gcfg_pred_from[poff + pi]
+                if g_gcfg_rpo_pos[p] >= 0 && gpu_cfg_dom(h, p) && g_gcfg_vis[p] == 0u8 {
+                    g_gcfg_vis[p] = 1u8
+                    g_gcfg_workq[wq_cnt] = p
+                    wq_cnt += 1
+                    mem_cnt += 1
+                }
+                pi += 1
+            }
+            var wi: i64 = 0
+            while wi < wq_cnt {
+                let cur = g_gcfg_workq[wi]
+                wi += 1
+                let cpoff = g_gcfg_pred_off[cur]
+                let cpc   = g_gcfg_pred_cnt[cur]
+                var cpi: i64 = 0
+                while cpi < cpc {
+                    let cp = g_gcfg_pred_from[cpoff + cpi]
+                    if g_gcfg_rpo_pos[cp] >= 0 && g_gcfg_vis[cp] == 0u8 {
+                        if !gpu_cfg_dom(h, cp) {
+                            g_gcfg_has_irreducible = 1
+                        } else {
+                            g_gcfg_vis[cp] = 1u8
+                            g_gcfg_workq[wq_cnt] = cp
+                            wq_cnt += 1
+                            mem_cnt += 1
+                        }
+                    }
+                    cpi += 1
+                }
+            }
+            g_gcfg_color[h] = mem_cnt
+            hdr_list[hdr_cnt] = h
+            hdr_cnt += 1
+        }
+        h += 1
+    }
+
+    // Sort loop headers outermost-first (descending loop size; tie-break by tin ascending)
+    var hi: i64 = 1
+    while hi < hdr_cnt {
+        let key = hdr_list[hi]
+        let ksz = g_gcfg_color[key]
+        let ktin = g_gcfg_tin[key]
+        var hj = hi - 1
+        while hj >= 0 {
+            let cur = hdr_list[hj]
+            if g_gcfg_color[cur] < ksz || (g_gcfg_color[cur] == ksz && g_gcfg_tin[cur] > ktin) {
+                hdr_list[hj + 1] = cur
+                hj -= 1
+            } else {
+                break
+            }
+        }
+        hdr_list[hj + 1] = key
+        hi += 1
+    }
+
+    // Populate loop_parent, loop_hdr (innermost header), and loop_depth
+    hi = 0
+    while hi < hdr_cnt {
+        let lh = hdr_list[hi]
+        g_gcfg_loop_parent[lh] = g_gcfg_loop_hdr[lh]
+        var m: i64 = 0
+        while m < bb_cnt { g_gcfg_vis[m] = 0u8; m += 1 }
+        g_gcfg_vis[lh] = 1u8
+        var wq_cnt: i64 = 0
+        let poff = g_gcfg_pred_off[lh]
+        let pc   = g_gcfg_pred_cnt[lh]
+        var pi: i64 = 0
+        while pi < pc {
+            let p = g_gcfg_pred_from[poff + pi]
+            if g_gcfg_rpo_pos[p] >= 0 && gpu_cfg_dom(lh, p) && g_gcfg_vis[p] == 0u8 {
+                g_gcfg_vis[p] = 1u8
+                g_gcfg_workq[wq_cnt] = p
+                wq_cnt += 1
+            }
+            pi += 1
+        }
+        var wi: i64 = 0
+        while wi < wq_cnt {
+            let cur = g_gcfg_workq[wi]
+            wi += 1
+            let cpoff = g_gcfg_pred_off[cur]
+            let cpc   = g_gcfg_pred_cnt[cur]
+            var cpi: i64 = 0
+            while cpi < cpc {
+                let cp = g_gcfg_pred_from[cpoff + cpi]
+                if g_gcfg_rpo_pos[cp] >= 0 && g_gcfg_vis[cp] == 0u8 && gpu_cfg_dom(lh, cp) {
+                    g_gcfg_vis[cp] = 1u8
+                    g_gcfg_workq[wq_cnt] = cp
+                    wq_cnt += 1
+                }
+                cpi += 1
+            }
+        }
+        g_gcfg_loop_hdr[lh] = lh
+        g_gcfg_loop_depth[lh] += 1
+        wi = 0
+        while wi < wq_cnt {
+            let m2 = g_gcfg_workq[wi]
+            g_gcfg_loop_hdr[m2] = lh
+            g_gcfg_loop_depth[m2] += 1
+            wi += 1
+        }
+        hi += 1
+    }
+    sys_munmap(hdr_list as *u8, align_up(bb_cnt * sizeof(i64), 4096))
+}

@@ -108,7 +108,7 @@ fi
 if "$FICSHC" "$TMP/pos_gpu.fsc" -o "$TMP/should_fail" 2>"$TMP/p0_err.txt"; then
     echo "FAIL: non---check compilation of @kernel succeeded in Phase 0"; exit 1
 fi
-grep -q "Phase 0 supports --check validation only" "$TMP/p0_err.txt"
+grep -q "GPU codegen backends are not yet implemented" "$TMP/p0_err.txt"
 echo "  ok: CLI validation & clean Phase 0 backend gate"
 
 # 5. Negative compile-time error suite
