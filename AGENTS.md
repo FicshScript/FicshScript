@@ -6,7 +6,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (95 `.fsc` files across 13 subsystem directories; 91 active per host build via `when`-selected OS/CPU shims).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (97 `.fsc` files across 13 subsystem directories; 93 active per host build via `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
 - `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
@@ -44,7 +44,7 @@ compiler/core/            # config, mem_io, diag, diag_sink, sha256
 compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cpu_x64, cpu_arm64
 compiler/lex/             # float_parse, lexer
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
-compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt
+compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt, archetype, arch_registry (generated)
 compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
 compiler/opt/             # Architecture-independent IR optimizer passes & driver (21 files)
@@ -56,6 +56,10 @@ compiler/driver/          # CLI driver & reporting (main.fsc)
 ```
 
 Every file under `compiler/` imports the modules whose names it uses (`import core.mem_io`, ...; same-basename modules use the root's aliases, e.g. `import audit.state as audit_state`). A file that calls OS or CPU shim functions repeats the root's `when` chain of `import host.os_*` / `import host.cpu_*`. A new file or a new cross-module use needs its import line: `ficshc` reports a name declared only in a module the file does not import as `'x' is declared in module 'm', which this file does not import; add 'import m'`.
+
+## Generic Template Check
+
+`compiler/frontend/archetype.fsc` lowers every generic template once with opaque placeholder types as soon as the program has been lowered (before the memory audit, also under `--check`), reports the errors that do not depend on `T`, and rolls back every frontend table. `compiler/frontend/arch_registry.fsc` is **generated** (`python3 tests/tools/gen_arch_registry.py`) from every mutable `g_` global in the import closure of `frontend/`; run the generator whenever you add, remove, or retype such a global (a new table needs an entry in the generator's tables first; it refuses to guess), or `tests/archetype/run_archetype.sh` fails. A global missing from the registry is not rolled back and not checked by `--debug-archetype-state`. `tests/archetype/` holds the cases, the state-hash sweep and the fault-injection test.
 
 ## Invariants to Preserve
 
