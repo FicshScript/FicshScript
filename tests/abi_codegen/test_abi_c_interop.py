@@ -213,9 +213,9 @@ int main(int argc, char **argv) {
     if (r24.a != 10 || r24.b != 18 || r24.c != 28) { fprintf(stderr, "bad s24\n"); return 4; }
     S16Mix rm = m16_fn((S16Mix){ 100, 2.5 });
     if (rm.a != 107 || rm.b != 4.0) { fprintf(stderr, "bad mix16\n"); return 5; }
-    // Live red-team XFAIL M-13: SysV psABI MEMORY class for @packed struct with unaligned fields
+    // psABI MEMORY class for a @packed struct with unaligned fields (was XFAIL M-13)
     int64_t (*p7_fn)(void) = (int64_t (*)(void))dlsym(h, "fsc_check_packed7_abi");
-    if (p7_fn && p7_fn() == 0) { fprintf(stderr, "XPASS [M-13]: packed unaligned struct SysV ABI now passes!\n"); return 6; }
+    if (!p7_fn || p7_fn() != 0) { fprintf(stderr, "bad packed7 ABI\n"); return 6; }
     dlclose(h);
     return 0;
 }
@@ -305,6 +305,24 @@ MATRIX = [
         [("x[0]", "int64_t", 1), ("x[3]", "int64_t", 2), ("x[7]", "int64_t", 3)], [("x[0]", "int64_t", 1), ("x[3]", "int64_t", 2), ("x[7]", "int64_t", 3)]),
     ("B72", "struct B72 { int64_t x[9]; };", "struct B72 { x: [9]i64 }",
         [("x[0]", "int64_t", 1), ("x[8]", "int64_t", 2)], [("x[0]", "int64_t", 1), ("x[8]", "int64_t", 2)]),
+    # @packed layouts: an unaligned field makes the whole aggregate MEMORY class whatever its size; aligned ones keep
+    # their eightbyte classes
+    ("PK7", "struct __attribute__((packed)) PK7 { uint8_t t; uint32_t v; uint16_t k; };", "@packed struct PK7 { t: u8, v: u32, k: u16 }",
+        [("t", "uint8_t", 1), ("v", "uint32_t", 2), ("k", "uint16_t", 3)], [("t", "uint8_t", 1), ("v", "uint32_t", 2), ("k", "uint16_t", 3)]),
+    ("PK9", "struct __attribute__((packed)) PK9 { uint8_t t; double d; };", "@packed struct PK9 { t: u8, d: f64 }",
+        [("t", "uint8_t", 1), ("d", "double", 2)], [("t", "uint8_t", 1), ("d", "double", 2)]),
+    ("PK13", "struct __attribute__((packed)) PK13 { uint8_t t; float a, b, c; };", "@packed struct PK13 { t: u8, a: f32, b: f32, c: f32 }",
+        [("t", "uint8_t", 1), ("a", "float", 2), ("b", "float", 3), ("c", "float", 4)], [("t", "uint8_t", 1), ("a", "float", 2), ("b", "float", 3), ("c", "float", 4)]),
+    ("PK8", "struct __attribute__((packed)) PK8 { uint32_t a; uint32_t b; };", "@packed struct PK8 { a: u32, b: u32 }",
+        [("a", "uint32_t", 1), ("b", "uint32_t", 2)], [("a", "uint32_t", 1), ("b", "uint32_t", 2)]),
+    ("PK5", "struct __attribute__((packed)) PK5 { float f; uint8_t t; };", "@packed struct PK5 { f: f32, t: u8 }",
+        [("f", "float", 1), ("t", "uint8_t", 2)], [("f", "float", 1), ("t", "uint8_t", 2)]),
+    ("PKN", "struct __attribute__((packed)) PKNI { uint8_t t; uint32_t v; }; struct PKN { int64_t x; struct PKNI p; };",
+        "@packed struct PKNI { t: u8, v: u32 }\nstruct PKN { x: i64, p: PKNI }",
+        [("x", "int64_t", 1), ("p.t", "uint8_t", 2), ("p.v", "uint32_t", 3)], [("x", "int64_t", 1), ("p.t", "uint8_t", 2), ("p.v", "uint32_t", 3)]),
+    ("PKA", "struct __attribute__((packed)) PKAI { uint8_t t; uint32_t v; }; struct PKA { struct PKAI p; uint8_t u; };",
+        "@packed struct PKAI { t: u8, v: u32 }\nstruct PKA { p: PKAI, u: u8 }",
+        [("p.t", "uint8_t", 1), ("p.v", "uint32_t", 2), ("u", "uint8_t", 3)], [("p.t", "uint8_t", 1), ("p.v", "uint32_t", 2), ("u", "uint8_t", 3)]),
 ]
 
 
