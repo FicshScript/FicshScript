@@ -684,6 +684,32 @@ set -e
 [ "$(grep -c '^note: ' "$TMP/err")" -eq 2 ] || fail "inst_multi text: expected exactly 2 notes"
 sed -n 4p "$TMP/err" | grep -q '^note: in instantiation of wrap\[i64\] requested at .*inst_multi.fsc:3$' || fail "inst_multi text: notes must follow the instance error"
 
+# A `defer` body is replayed inside the instance at every exit: an error in it carries the instance's chain, once
+# however many exits replay it, and an instance requested from a replayed defer body is parented by the instance
+# whose body the defer sits in.
+cat > "$TMP/inst_defer.fsc" << 'EOF'
+fn inner[T](x: T) -> T {
+    defer { let bad: i64 = undef_in_defer }
+    if x == x { return x }
+    return x
+}
+fn outer[T](x: T) -> T {
+    defer { let r = inner(x) }
+    return x
+}
+fn main() -> i64 {
+    let a: i32 = outer(1i32)
+    return a as i64
+}
+EOF
+run_check_json 1 "$TMP/inst_defer.fsc"
+assert_json "inst_defer" '
+assert len(diags) == 1, diags
+d = diags[0]
+assert d["line"] == 2 and span_text(d) == "undef_in_defer", (d, span_text(d))
+assert [(i["name"], i["line"]) for i in d["instantiations"]] == [("inner[i32]", 7), ("outer[i32]", 11)], d
+'
+
 # 16. Generic instantiation depth limit (64): polymorphic recursion is a compile error that names the chain,
 #     quickly, for fns and for structs; a never-instantiated polymorphically recursive template still compiles.
 cat > "$TMP/polyrec_fn.fsc" << 'EOF'
