@@ -13,8 +13,10 @@
 // first / last / page / 2 MiB-boundary bytes, partial words, random-order fills, realloc (grow,
 // shrink, BiBOP <-> large moves), mem_copy / mem_move from partly initialized sources, mem_set
 // edges, reuse after free, OS reads, atomics, MT writers on adjacent bytes and chunks, loops
-// whose write marks could be hoisted (zero / negative trip counts, early exits, read-ahead), and
-// byte-by-byte sequential writes (the runtime's single-threaded append fast path).
+// whose write marks could be hoisted (zero / negative trip counts, early exits, read-ahead),
+// byte-by-byte sequential writes (the runtime's single-threaded append fast path), and writes past
+// a hole (the pending run next to the init prefix: merges, edges, second holes, realloc, reuse,
+// interior base pointers, range writes, threads started after an append token was bound).
 
 import std.io
 import std.mem
@@ -533,6 +535,231 @@ fn trap_append(which: i64) -> i64 {
     return 0
 }
 
+// Writes p[off .. off + n) one byte at a time through a moving pointer (single-pointer checks), the
+// complement of cursor_fill's base + index writes
+@inline(never)
+fn ptr_fill(p: *u8, off: i64, n: i64) {
+    var q = p + dyn_i(off)
+    var k: i64 = 0
+    while k < n { q[0] = 3u8; q = q + 1; k += 1 }
+}
+
+// The header-reserve pattern: a 1-byte header is skipped at the init prefix, a payload of 1..9 bytes is
+// written past it (a pending run past a one-byte hole), then the header is filled (prefix and run merge).
+// Returns the end offset and stores the last header's offset in *last_h; with last_open the last header
+// stays unwritten.
+@inline(never)
+fn hdr_fill(p: *u8, groups: i64, last_open: bool, last_h: *i64) -> i64 {
+    var pos: i64 = 0
+    var st: u64 = 6364136223846793005u64
+    for g in 0..groups {
+        let h = pos
+        last_h[0] = h
+        pos += 1
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let n = 1 + ((st % 9u64) as i64)
+        var k: i64 = 0
+        while k < n { p[pos] = 2u8; pos += 1; k += 1 }
+        if !last_open || g + 1 < groups { p[h] = 1u8 }
+    }
+    return pos
+}
+
+@inline(never)
+fn sum_range(p: *u8, lo: i64, hi: i64) -> i64 {
+    var s: i64 = 0
+    var i = dyn_i(lo)
+    while i < hi { s += p[i] as i64; i += 1 }
+    return s
+}
+
+// Prefix plus pending run (writes past a hole), and their merges, through every write shape
+@inline(never)
+fn clean_runs() -> i64 {
+    // Header-reserve pattern over a large buffer, then everything written is read back
+    let p = heap_alloc(2 * MIB)
+    if p == null { return 1 }
+    var lh: i64 = 0
+    let end = hdr_fill(p, 60000, false, &lh)
+    if sum_range(p, 0, end) != 60000 + 2 * (end - 60000) { heap_free(p); return 2 }
+    heap_free(p)
+    // The hole filled from the prefix side exactly up to the run (merge), and past it
+    let a = heap_alloc(MIB)
+    if a == null { return 3 }
+    cursor_fill(a, 0, 100)
+    cursor_fill(a, 200, 100)
+    cursor_fill(a, 100, 100)
+    cursor_fill(a, 300, 50)
+    if sum_range(a, 0, 350) != 350 { heap_free(a); return 4 }
+    // A run grown downwards (a write that ends at the run start) and upwards
+    cursor_fill(a, 1000, 100)
+    cursor_fill(a, 900, 100)
+    cursor_fill(a, 1100, 10)
+    cursor_fill(a, 350, 550)
+    if sum_range(a, 0, 1110) != 1110 { heap_free(a); return 5 }
+    heap_free(a)
+    // Single-pointer writes and base + index writes interleaved on one object (two MRU slots bound to it)
+    let b = heap_alloc(MIB)
+    if b == null { return 6 }
+    var pos: i64 = 0
+    for r in 0..2000 {
+        cursor_fill(b, pos, 7)
+        ptr_fill(b, pos + 7, 5)
+        pos += 12
+    }
+    ptr_fill(b, pos + 1, 40)
+    cursor_fill(b, pos, 1)
+    if sum_range(b, 0, pos + 41) != 2000 * (7 + 15) + 1 + 120 { heap_free(b); return 7 }
+    heap_free(b)
+    // Two objects appended in alternation (their MRU slots may collide)
+    let c = heap_alloc(MIB)
+    if c == null { return 8 }
+    let d = heap_alloc(MIB + 4096)
+    if d == null { heap_free(c); return 8 }
+    for r in 0..3000 {
+        cursor_fill(c, r * 3, 3)
+        cursor_fill(d, r * 5 + 1, 5)
+    }
+    cursor_fill(d, 0, 1)
+    if sum_range(c, 0, 9000) != 9000 || sum_range(d, 0, 15001) != 15001 { heap_free(c); heap_free(d); return 9 }
+    heap_free(c)
+    heap_free(d)
+    // A pending run survives a realloc that moves the object
+    var e = heap_alloc(300000)
+    if e == null { return 10 }
+    cursor_fill(e, 0, 1000)
+    cursor_fill(e, 5000, 2000)
+    e = heap_realloc(e, 3 * MIB)
+    if sum_range(e, 0, 1000) + sum_range(e, 5000, 7000) != 3000 { heap_free(e); return 11 }
+    cursor_fill(e, 1000, 4000)
+    if sum_range(e, 0, 7000) != 7000 { heap_free(e); return 12 }
+    heap_free(e)
+    // A range write (mem_set) that starts the run, then appends through it
+    let f = heap_alloc(MIB)
+    if f == null { return 13 }
+    cursor_fill(f, 0, 64)
+    mem_set_bytes(f + dyn_i(4096), 1u8, dyn_i(1000))
+    cursor_fill(f, 5096, 100)
+    if sum_range(f, 4096, 5196) != 1100 || sum_range(f, 0, 64) != 64 { heap_free(f); return 14 }
+    heap_free(f)
+    return 0
+}
+
+fn run_mt_noop(c: *MtCtx) { c.skip = 1 }
+
+@inline(never)
+fn rd16(p: *u8, off: i64) -> i64 { return ((p + dyn_i(off)) as *u16)[0] as i64 }
+
+// Holes next to a pending run, and runs carried through copies, reuse, shrink and threads
+@inline(never)
+fn trap_run(which: i64) -> i64 {
+    let p = heap_alloc(MIB)
+    if p == null { return 1 }
+    cursor_fill(p, 0, 100)
+    cursor_fill(p, 200, 100)
+    sink(rd(p, 250))
+    if which == 0 {
+        // The hole between prefix and run
+        sink(rd(p, 150))
+    } else if which == 1 {
+        // A read straddling the run start
+        sink(rd16(p, 199))
+    } else if which == 2 {
+        // A read straddling the run end
+        sink(rd16(p, 299))
+    } else if which == 3 {
+        // The prefix grows towards the run without reaching it
+        cursor_fill(p, 100, 50)
+        sink(rd(p, 149))
+        sink(rd(p, 175))
+    } else if which == 4 {
+        // A second hole (the state moves to the shadow tree)
+        cursor_fill(p, 400, 10)
+        sink(rd(p, 405))
+        sink(rd(p, 350))
+    } else if which == 5 {
+        // A realloc that moves the object copies the run, not the hole
+        let q = heap_realloc(p, 3 * MIB)
+        sink(rd(q, 250))
+        sink(rd(q, 150))
+        heap_free(q)
+        return 0
+    } else if which == 6 {
+        // The header-reserve pattern with its last header left open
+        let h = heap_alloc(MIB)
+        if h == null { heap_free(p); return 2 }
+        var lh: i64 = 0
+        let end = hdr_fill(h, 5000, true, &lh)
+        sink(rd(h, end - 1))
+        sink(rd(h, lh + 1))
+        sink(rd(h, lh - 1))
+        sink(rd(h, lh))
+        heap_free(h)
+    } else if which == 7 {
+        // A new object at the address of a freed one with a run starts uninitialized
+        heap_free(p)
+        let q = heap_alloc(MIB)
+        if q == null { return 2 }
+        cursor_fill(q, 0, 10)
+        sink(rd(q, 250))
+        heap_free(q)
+        return 0
+    } else if which == 8 {
+        // A run written through an interior base pointer, the hole read through the object base
+        let h = heap_alloc(MIB)
+        if h == null { heap_free(p); return 2 }
+        cursor_fill(h, 0, 100)
+        let qi = h + dyn_i(8192)
+        cursor_fill(qi, 0, 300)
+        ptr_fill(qi, 300, 300)
+        sink(rd(qi, 599))
+        sink(rd(h, 99))
+        sink(rd(h, 8191))
+        heap_free(h)
+    } else if which == 9 {
+        // A shrink that cuts the run, then a grow: the cut-off part is uninitialized again
+        var q = heap_realloc(p, 250)
+        q = heap_realloc(q, MIB)
+        sink(rd(q, 249))
+        sink(rd(q, 260))
+        heap_free(q)
+        return 0
+    } else if which == 10 {
+        // A range write starts the run; the bytes before it stay uninitialized
+        let h = heap_alloc(MIB)
+        if h == null { heap_free(p); return 2 }
+        cursor_fill(h, 0, 64)
+        mem_set_bytes(h + dyn_i(5000), 1u8, dyn_i(1000))
+        sink(rd(h, 5500))
+        sink(rd(h, 63))
+        sink(rd(h, 4999))
+        heap_free(h)
+    } else if which == 12 {
+        // A write loop whose guard range crosses the end of an object with a bound append token is still
+        // bounds-checked (the guard shortcut needs the whole range inside the object)
+        let h = heap_alloc(300000)
+        if h == null { heap_free(p); return 2 }
+        cursor_fill(h, 0, 100)
+        cursor_fill(h, 200, 1000)
+        cursor_fill(h, 1200, dyn_i(298816))
+        heap_free(h)
+    } else {
+        // Threads start after the slot was bound: the next writes take the locked paths
+        var ctx: MtCtx
+        ctx.buf = p
+        ctx.tid = 0
+        ctx.skip = 0
+        var th = thread_spawn[MtCtx](run_mt_noop, &ctx)
+        let _ = thread_join(&th)
+        cursor_fill(p, 300, 10)
+        cursor_fill(p, 600, 10)
+        sink(rd(p, 605))
+        sink(rd(p, 500))
+    }
+    heap_free(p)
+    return 0
+}
+
 @inline(never)
 fn clean_hoist() -> i64 {
     let p = heap_alloc(MIB)
@@ -805,6 +1032,19 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if str_equal(c, "append-hole")     { return trap_append(3) }
         if str_equal(c, "append-realloc")  { return trap_append(4) }
         if str_equal(c, "append-stale")    { return trap_append(5) }
+        if str_equal(c, "run-hole")        { return trap_run(0) }
+        if str_equal(c, "run-edge-lo")     { return trap_run(1) }
+        if str_equal(c, "run-edge-hi")     { return trap_run(2) }
+        if str_equal(c, "run-merge-short") { return trap_run(3) }
+        if str_equal(c, "run-second-hole") { return trap_run(4) }
+        if str_equal(c, "run-realloc-hole"){ return trap_run(5) }
+        if str_equal(c, "run-header-open") { return trap_run(6) }
+        if str_equal(c, "run-reuse")       { return trap_run(7) }
+        if str_equal(c, "run-interior")    { return trap_run(8) }
+        if str_equal(c, "run-shrink-grow") { return trap_run(9) }
+        if str_equal(c, "run-range-start") { return trap_run(10) }
+        if str_equal(c, "run-mt")          { return trap_run(11) }
+        if str_equal(c, "run-guard-oob")   { return trap_run(12) }
         io_println("unknown scenario")
         return 99
     }
@@ -819,6 +1059,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if rc == 0 { rc = clean_mt(); if rc != 0 { rc += 80000 } }
     if rc == 0 { rc = clean_hoist(); if rc != 0 { rc += 90000 } }
     if rc == 0 { rc = clean_append(); if rc != 0 { rc += 100000 } }
+    if rc == 0 { rc = clean_runs(); if rc != 0 { rc += 110000 } }
     if rc != 0 {
         io_print("FAIL clean scenario code ")
         io_print_i64(rc)

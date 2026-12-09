@@ -91,7 +91,9 @@ UL_TRAPS="hole-64 hole-4097 hole-262144 hole-262145 hole-300000 hole-2m-first ho
   realloc-tail realloc-64m-hole realloc-b2l-hole realloc-l2b-hole realloc-shrink-hole memcpy-src-none
   memmove-edge memset-before memset-after reuse-full reuse-sparse os-read-short atomic-load atomic-rmw
   mt-adjacent-hole hoist-zero-trip hoist-neg-trip hoist-break hoist-read-ahead hoist-stride
-  append-read-ahead append-reuse append-hole append-realloc append-stale"
+  append-read-ahead append-reuse append-hole append-realloc append-stale
+  run-hole run-edge-lo run-edge-hi run-merge-short run-second-hole run-realloc-hole run-header-open
+  run-reuse run-interior run-shrink-grow run-range-start run-mt"
 for mode in off fast verified strict provenance tsan full; do
     for opt in -O0 -O2; do
         for aud in on off; do
@@ -123,13 +125,15 @@ for mode in off fast verified strict provenance tsan full; do
                 fi
             done
             # The overflowing write goes through a derived pointer: provenance modes name it a pointer escape
-            out=$(timeout 30 "$BIN" append-oob 2>&1)
-            rc=$?
-            if [ "$rc" -eq 134 ] && echo "$out" | grep -qE "buffer overflow|out-of-bounds pointer escape"; then
-                record_pass
-            else
-                record_fail "UNINIT-TRAP $mode $opt audit=$aud append-oob" "expected rc=134 + out-of-bounds write, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
-            fi
+            for sub in append-oob run-guard-oob; do
+                out=$(timeout 30 "$BIN" "$sub" 2>&1)
+                rc=$?
+                if [ "$rc" -eq 134 ] && echo "$out" | grep -qE "buffer overflow|out-of-bounds pointer escape"; then
+                    record_pass
+                else
+                    record_fail "UNINIT-TRAP $mode $opt audit=$aud $sub" "expected rc=134 + out-of-bounds write, got rc=$rc: $(echo "$out" | head -n 2 | tr '\n' ' ')"
+                fi
+            done
         done
     done
 done
