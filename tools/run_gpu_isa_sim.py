@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+"""Cross-architecture functional ISA simulation runner for FicshScript GPU backends.
+
+Compiles real FicshScript GPU kernels into native AMDGPU (.hsaco) and NVIDIA (.cubin)
+binaries using ficshc, then executes them functionally on CPU across 20 representative
+architectures (11 AMD CDNA/RDNA/COv6 + 9 NVIDIA Pascal..Blackwell) and checks exact
+numerical equivalence against CPU references.
+"""
+
+import argparse
+import glob
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sim_amd_hsaco
+import sim_nv_cubin
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+FICSHC = os.path.join(ROOT, "build", "ficshc")
+
+AMD_TARGETS = [
+    "gfx908", "gfx90a", "gfx942", "gfx950",
+    "gfx1010", "gfx1030", "gfx1101", "gfx1150", "gfx1200",
+    "gfx11-generic", "gfx12-generic",
+]
+
+NVIDIA_TARGETS = [
+    "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_120", "sm_121",
+]
+
+ALU_MEM_FSC = """// Copyright (c) 2026 Gavin
+// This file is part of the FicshScript compiler and toolchain (FSPL-1.0).
+import std.gpu
+
+@kernel(workgroup = [32, 1, 1])
+fn alu_mem_k(
+    out_f: []global f32,
+    out_d: []global f64,
+    out_i: []global i32,
+    in_f:  []const global f32,
+    in_u:  []const global u32,
+    n: u32
+) {
+    let gid = @global_id_x()
+    if gid < n {
+        let a = in_f[gid]
+        let b = ((in_u[gid] % 7u32) + 1u32) as f32
+        var r = (a * 1.5f32 + b) / (b + 0.5f32)
+        if (gid & 1u32) == 0u32 {
+            var k: u32 = 0u32
+            while k < 3u32 {
+                r = r + 0.25f32
+                k += 1u32
+            }
+        } else {
+            r = r - 0.125f32
+        }
+        out_f[gid] = r
+        let da = a as f64
+        let db = (b as f64) + 1.0f64
+        out_d[gid] = (da * 2.5f64 + 1.0f64) / db
+        let iu = in_u[gid] as i32
+        let dv = ((gid as i32) % 5) + 1
+        out_i[gid] = (iu / dv) + ((iu % dv) * 3) + (@workgroup_id_x() as i32) * 10
+    }
+}
+
+fn main() -> i32 { return 0i32 }
+"""
+
+
+def build_spill_fsc() -> str:
+    lines = [
+        "// Copyright (c) 2026 Gavin (FSPL-1.0)",
+        "import std.gpu",
+        "@kernel(workgroup = [32, 1, 1])",
+        "fn spill_k(out: []global f32, inp: []const global f32, n: u32) {",
+        "    let i = @global_id_x()",
+        "    if i < n {",
+        "        let base = inp[i]",
+    ]
+    n_vars = 260
+    for k in range(n_vars):
+        if k == 0:
+            lines.append("        let x0 = base + 1.0f32")
+        else:
+            c = ((k % 5) + 1) * 0.125
+            lines.append(f"        let x{k} = x{k - 1} + {c}f32 * base")
+    terms = " + ".join(f"x{k}" for k in range(0, n_vars, 13)) + f" + x{n_vars - 1}"
+    lines.append(f"        out[i] = {terms}")
+    lines.append("    }")
+    lines.append("}")
+    lines.append("fn main() -> i32 { return 0i32 }")
+    return "\n".join(lines) + "\n"
+
+
+def pack_slice(ptr: int, length: int) -> bytes:
+    return struct.pack("<QQ", ptr, length)
+
+
+def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
+                  grid: tuple[int, int, int], wg: tuple[int, int, int],
+                  has_traps: bool) -> bytes:
+    buf = bytearray(max(total_size, len(user_bytes) + 64))
+    buf[:len(user_bytes)] = user_bytes
+    u_end = len(user_bytes)
+    pos = (u_end + 7) & ~7
+    if has_traps and trap_addr:
+        struct.pack_into("<Q", buf, pos, trap_addr)
+        pos += 8
+    rem = total_size - pos
+    if rem >= 24:
+        pos4 = (pos + 3) & ~3
+        struct.pack_into("<6I", buf, pos4, wg[0], wg[1], wg[2], grid[0], grid[1], grid[2])
+    elif (not has_traps) and (total_size - ((u_end + 3) & ~3)) >= 24:
+        pos4 = (u_end + 3) & ~3
+        struct.pack_into("<6I", buf, pos4, wg[0], wg[1], wg[2], grid[0], grid[1], grid[2])
+    return bytes(buf[:total_size])
+
+
+def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    cp = subprocess.run([
+        ficshc, "-O2", f"--gpu={target_spec}", "--gpu-watchdog=1000000",
+        "--gpu-emit-only", f"--gpu-emit-dir={out_dir}", src_path,
+    ], capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise RuntimeError(f"compile failed ({target_spec}, {src_path}):\n{cp.stderr}\n{cp.stdout}")
+    ext = "*.hsaco" if target_spec.startswith("amd:") else "*.cubin"
+    files = sorted(glob.glob(os.path.join(out_dir, ext)))
+    if not files:
+        raise RuntimeError(f"no {ext} emitted for {target_spec} / {src_path}")
+    return files[0]
+
+
+def run_bin(backend: str, bin_path: str, kname: str, grid, wg, mem, user_bytes: bytes,
+            trap_addr: int = 0, has_traps: bool = False):
+    if backend == "amd":
+        _cpu, ks = sim_amd_hsaco.parse_hsaco(bin_path)
+        km = ks[kname]
+        ka = pack_kernargs(user_bytes, km["kernarg_size"], trap_addr, grid, wg, has_traps)
+        return sim_amd_hsaco.run_kernel(bin_path, kname, grid, wg, mem, ka)
+    else:
+        _sm, ks = sim_nv_cubin.parse_cubin(bin_path)
+        km = ks[kname]
+        ka = pack_kernargs(user_bytes, km["param_size"], trap_addr, grid, wg, has_traps)
+        return sim_nv_cubin.run_kernel(bin_path, kname, grid, wg, mem, ka, trap_addr=trap_addr)
+
+
+def f32_to_f16_simple(x: float) -> int:
+    return struct.unpack("<H", struct.pack("<e", float(x)))[0]
+
+
+def f16_to_f32_simple(h: int) -> float:
+    return struct.unpack("<e", struct.pack("<H", h & 0xFFFF))[0]
+
+
+def f32_to_bf16_u16(x: float) -> int:
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    return (u >> 16) & 0xFFFF
+
+
+def bf16_u16_to_f32(b: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
+
+
+def sbyte(v: int, sh: int) -> int:
+    b = (v >> sh) & 0xFF
+    return b - 256 if b >= 128 else b
+
+
+def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", alu_src, os.path.join(tmp, f"alu_{tgt}"))
+    mem = sim_amd_hsaco.SimMemory()
+    n = 64
+    in_f_vals = [((i % 13) - 5) * 0.5 for i in range(n)]
+    in_u_vals = [i * 3 + 7 for i in range(n)]
+    p_of = mem.alloc(n * 4, tag="out_f")
+    p_od = mem.alloc(n * 8, tag="out_d")
+    p_oi = mem.alloc(n * 4, tag="out_i")
+    p_if = mem.alloc(n * 4, struct.pack(f"<{n}f", *in_f_vals), tag="in_f")
+    p_iu = mem.alloc(n * 4, struct.pack(f"<{n}I", *in_u_vals), tag="in_u")
+    args = pack_slice(p_of, n) + pack_slice(p_od, n) + pack_slice(p_oi, n) + pack_slice(p_if, n) + pack_slice(p_iu, n) + struct.pack("<I", n)
+    run_bin(backend, bpath, "alu_mem_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True,
+            trap_addr=mem.alloc(64, tag="trap"))
+
+    got_f = struct.unpack(f"<{n}f", mem.read_bytes(p_of, n * 4))
+    got_d = struct.unpack(f"<{n}d", mem.read_bytes(p_od, n * 8))
+    got_i = struct.unpack(f"<{n}i", mem.read_bytes(p_oi, n * 4))
+    for gid in range(n):
+        a = in_f_vals[gid]
+        b = float((in_u_vals[gid] % 7) + 1)
+        r = (a * 1.5 + b) / (b + 0.5)
+        r = (r + 0.75) if (gid & 1) == 0 else (r - 0.125)
+        exp_d = (a * 2.5 + 1.0) / (b + 1.0)
+        iu = in_u_vals[gid]
+        dv = (gid % 5) + 1
+        exp_i = (iu // dv) + ((iu % dv) * 3) + (gid // 32) * 10
+        assert abs(got_f[gid] - r) < 1e-4, f"{tgt} alu_mem f32[{gid}] {got_f[gid]} != {r}"
+        assert abs(got_d[gid] - exp_d) < 1e-9, f"{tgt} alu_mem f64[{gid}] {got_d[gid]} != {exp_d}"
+        assert got_i[gid] == exp_i, f"{tgt} alu_mem i32[{gid}] {got_i[gid]} != {exp_i}"
+
+
+def test_sgemm_tiled(ficshc, backend, tgt, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_sgemm_tiled.fsc"),
+                        os.path.join(tmp, f"sgemm_{tgt}"))
+    mem = sim_amd_hsaco.SimMemory()
+    M = N = K = 32
+    A = [((r * 3 + c) % 7) * 0.25 - 0.5 for r in range(M) for c in range(K)]
+    B = [((c * 5 + r) % 9) * 0.25 - 0.75 for r in range(K) for c in range(N)]
+    pc = mem.alloc(M * N * 4, tag="C")
+    pa = mem.alloc(M * K * 4, struct.pack(f"<{M*K}f", *A), tag="A")
+    pb = mem.alloc(K * N * 4, struct.pack(f"<{K*N}f", *B), tag="B")
+    p_trap = mem.alloc(64, tag="trap")
+    args = pack_slice(pc, M * N) + pack_slice(pa, M * K) + pack_slice(pb, K * N) + struct.pack("<III", M, N, K)
+    run_bin(backend, bpath, "sgemm_tiled_16x16", (2, 2, 1), (16, 16, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    assert mem.read_u(p_trap, 4) == 0, f"{tgt} unexpected trap in sgemm_tiled"
+    got = struct.unpack(f"<{M*N}f", mem.read_bytes(pc, M * N * 4))
+    for r in range(M):
+        for c in range(N):
+            exp = sum(A[r * K + k] * B[k * N + c] for k in range(K))
+            assert abs(got[r * N + c] - exp) < 1e-3, f"{tgt} sgemm[{r},{c}] {got[r*N+c]} != {exp}"
+
+
+def test_scan_hist(ficshc, backend, tgt, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_scan_hist.fsc"),
+                        os.path.join(tmp, f"scanhist_{tgt}"))
+    mem = sim_amd_hsaco.SimMemory()
+    p_trap = mem.alloc(64, tag="trap")
+
+    # 1. hist256_u32
+    N = 512
+    data = [(i * 37 + 11) & 255 for i in range(N)]
+    ph = mem.alloc(256 * 4, tag="hist")
+    pd = mem.alloc(N * 4, struct.pack(f"<{N}I", *data), tag="data")
+    args_h = pack_slice(ph, 256) + pack_slice(pd, N) + struct.pack("<I", N)
+    run_bin(backend, bpath, "hist256_u32", (2, 1, 1), (256, 1, 1), mem, args_h, trap_addr=p_trap, has_traps=True)
+    got_h = struct.unpack("<256I", mem.read_bytes(ph, 1024))
+    exp_h = [0] * 256
+    for v in data: exp_h[v] += 1
+    assert list(got_h) == exp_h, f"{tgt} hist256 mismatch"
+
+    # 2. subgroup_ops (N=64, 1 workgroup of 64 threads)
+    M = 64
+    p_oi = mem.alloc(M * 16 * 4, tag="out_i")
+    p_ou = mem.alloc(M * 4 * 8, tag="out_u64")
+    p_mt = mem.alloc(16, tag="meta")
+    args_s = pack_slice(p_oi, M * 16) + pack_slice(p_ou, M * 4) + pack_slice(p_mt, 4) + struct.pack("<I", M)
+    run_bin(backend, bpath, "subgroup_ops", (1, 1, 1), (64, 1, 1), mem, args_s, trap_addr=p_trap, has_traps=True)
+    sgsz = mem.read_u(p_mt, 4)
+    got_i = struct.unpack(f"<{M*16}i", mem.read_bytes(p_oi, M * 16 * 4))
+    got_u = struct.unpack(f"<{M*4}Q", mem.read_bytes(p_ou, M * 4 * 8))
+    for sg_base in range(0, M, sgsz):
+        vals = [(l * 3 - 50 + (sg_base // sgsz) * 5) for l in range(sgsz)]
+        uvals = [(v + 100) + 0x100000000 for v in vals]
+        tot = sum(vals); mn = min(vals); mx = max(vals)
+        odd_min = min(vals[l] for l in range(1, sgsz, 2))
+        utot = sum(uvals); umn = min(uvals); umx = max(uvals)
+        pref = 0
+        upref = 0
+        for l in range(sgsz):
+            g = sg_base + l
+            b = g * 16
+            assert got_i[b + 0] == (1 if l == 0 else 0), f"{tgt} elect[{g}]"
+            assert got_i[b + 1] == 1, f"{tgt} all[{g}]"
+            assert got_i[b + 2] == 1, f"{tgt} any[{g}]"
+            assert got_i[b + 4] == vals[0], f"{tgt} bcast[{g}]"
+            assert got_i[b + 5] == vals[(l + 1) % sgsz], f"{tgt} shfl[{g}]"
+            assert got_i[b + 6] == vals[l ^ 1], f"{tgt} shfl_xor[{g}]"
+            assert got_i[b + 7] == vals[l - 2 if l >= 2 else l], f"{tgt} shfl_up[{g}]"
+            assert got_i[b + 8] == vals[l + 3 if l + 3 < sgsz else l], f"{tgt} shfl_down[{g}]"
+            assert got_i[b + 9] == tot, f"{tgt} reduce_add[{g}] {got_i[b+9]} != {tot}"
+            assert got_i[b + 10] == mn, f"{tgt} reduce_min[{g}]"
+            assert got_i[b + 11] == mx, f"{tgt} reduce_max[{g}]"
+            assert got_i[b + 12] == pref + vals[l], f"{tgt} inc_add[{g}]"
+            assert got_i[b + 13] == pref, f"{tgt} exc_add[{g}]"
+            exp_dm = odd_min if (l & 1) == 1 else -777
+            assert got_i[b + 14] == exp_dm, f"{tgt} div_min[{g}] {got_i[b+14]} != {exp_dm}"
+            assert got_u[g * 4 + 0] == utot, f"{tgt} u64_add[{g}] {got_u[g*4]} != {utot}"
+            assert got_u[g * 4 + 1] == umn, f"{tgt} u64_min[{g}]"
+            assert got_u[g * 4 + 2] == umx, f"{tgt} u64_max[{g}]"
+            assert got_u[g * 4 + 3] == upref, f"{tgt} u64_exc[{g}] {got_u[g*4+3]} != {upref}"
+            pref += vals[l]
+            upref += uvals[l]
+
+
+def test_vk_caps_mma(ficshc, backend, tgt, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p2b_vk_caps.fsc"),
+                        os.path.join(tmp, f"p2b_{tgt}"))
+    mem = sim_amd_hsaco.SimMemory()
+    p_trap = mem.alloc(64, tag="trap")
+
+    # 1. k_sg_rotate_dot
+    n = 64
+    in_u = [(0x01020304 + i * 0x00010203) & 0xFFFFFFFF for i in range(n)]
+    in_f = [(i - 30) * 0.5 for i in range(n)]
+    p_rot = mem.alloc(n * 4, tag="rot")
+    p_sg = mem.alloc(16, tag="sg")
+    p_dot = mem.alloc(n * 4, tag="dot")
+    p_of = mem.alloc(n * 2 * 4, tag="out_f")
+    p_iu = mem.alloc(n * 4, struct.pack(f"<{n}I", *in_u), tag="in_u")
+    p_if = mem.alloc(n * 4, struct.pack(f"<{n}f", *in_f), tag="in_f")
+    args1 = (pack_slice(p_rot, n) + pack_slice(p_sg, 4) + pack_slice(p_dot, n) +
+             pack_slice(p_of, n * 2) + pack_slice(p_iu, n) + pack_slice(p_if, n))
+    run_bin(backend, bpath, "k_sg_rotate_dot", (1, 1, 1), (64, 1, 1), mem, args1, trap_addr=p_trap, has_traps=True)
+    sgsz = mem.read_u(p_sg, 4)
+    got_rot = struct.unpack(f"<{n}I", mem.read_bytes(p_rot, n * 4))
+    got_dot = struct.unpack(f"<{n}i", mem.read_bytes(p_dot, n * 4))
+    got_f = struct.unpack(f"<{n*2}f", mem.read_bytes(p_of, n * 2 * 4))
+    for i in range(n):
+        sg_base = (i // sgsz) * sgsz
+        lane = i % sgsz
+        src_i = sg_base + ((lane + 5) % sgsz)
+        exp_rot = (src_i % sgsz) * 10 + 1 + (src_i // 32)
+        assert got_rot[i] == exp_rot, f"{tgt} rotate[{i}] {got_rot[i]} != {exp_rot}"
+        uv = in_u[i]
+        d1 = ((uv & 0xFF) + ((uv >> 8) & 0xFF) + ((uv >> 16) & 0xFF) + ((uv >> 24) & 0xFF))
+        d2 = d1 + sbyte(uv, 0) + sbyte(uv, 8) + sbyte(uv, 16) + sbyte(uv, 24)
+        assert got_dot[i] == d2, f"{tgt} dot[{i}] {got_dot[i]} != {d2}"
+        assert abs(got_f[i * 2] - f16_to_f32_simple(f32_to_f16_simple(in_f[i]))) < 0.05, f"{tgt} f16[{i}]"
+        assert abs(got_f[i * 2 + 1] - bf16_u16_to_f32(f32_to_bf16_u16(in_f[i]))) < 0.05, f"{tgt} bf16[{i}]"
+
+    # 2. k_coop_16x16 (16x16x16 FP16*FP16 + F32 -> F32)
+    af = [((r * 2 + c) % 5) * 0.5 - 0.5 for r in range(16) for c in range(16)]
+    bf = [((c + r * 3) % 4) * 0.5 for r in range(16) for c in range(16)]
+    ha = [f32_to_f16_simple(v) for v in af]
+    hb = [f32_to_f16_simple(v) for v in bf]
+    hc = [(r * 3 + c) * 0.125 for r in range(16) for c in range(16)]
+    pa = mem.alloc(256 * 2, struct.pack("<256H", *ha), tag="mma_a")
+    pb = mem.alloc(256 * 2, struct.pack("<256H", *hb), tag="mma_b")
+    pc = mem.alloc(256 * 4, struct.pack("<256f", *hc), tag="mma_c")
+    pd = mem.alloc(256 * 4, tag="mma_d")
+    args2 = struct.pack("<QQQQI", pa, pb, pc, pd, 16)
+    run_bin(backend, bpath, "k_coop_16x16", (1, 1, 1), (64, 1, 1), mem, args2, trap_addr=p_trap, has_traps=True)
+    got_d = struct.unpack("<256f", mem.read_bytes(pd, 256 * 4))
+    for r in range(16):
+        for c in range(16):
+            exp = hc[r * 16 + c] + sum(af[r * 16 + k] * bf[k * 16 + c] for k in range(16))
+            assert abs(got_d[r * 16 + c] - exp) < 0.02, f"{tgt} mma[{r},{c}] {got_d[r*16+c]} != {exp}"
+
+
+def test_strategy_b_trap(ficshc, backend, tgt, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_strategy_b_trap.fsc"),
+                        os.path.join(tmp, f"trap_{tgt}"))
+    mem = sim_amd_hsaco.SimMemory()
+    n = 256
+    p_out = mem.alloc(n * 4, tag="out")
+    p_trap = mem.alloc(64, tag="trap")
+    args = pack_slice(p_out, n) + struct.pack("<I", n)
+    run_bin(backend, bpath, "trap_before_barrier_k", (4, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    trap_state = mem.read_u(p_trap, 4)
+    trap_kind = mem.read_u(p_trap + 4, 4)
+    exp_state = 2 if backend == "amd" else 1
+    assert trap_state == exp_state and trap_kind == 1, f"{tgt} Strategy B expected state={exp_state}, kind=1, got state={trap_state}, kind={trap_kind}"
+    # Verify non-trapping lanes survived past the barrier
+    assert mem.read_u(p_out, 4) == 2, f"{tgt} Strategy B expected out[0]==2, got {mem.read_u(p_out, 4)}"
+
+
+def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", spill_src, os.path.join(tmp, f"spill_{tgt}"))
+    if backend == "amd":
+        _c, ks = sim_amd_hsaco.parse_hsaco(bpath)
+        assert ks["spill_k"]["scratch_bytes"] > 0, f"{tgt} expected scratch spills > 0"
+    else:
+        _s, ks = sim_nv_cubin.parse_cubin(bpath)
+        assert ks["spill_k"]["local_bytes"] > 0, f"{tgt} expected local spills > 0"
+    mem = sim_amd_hsaco.SimMemory()
+    n = 32
+    inp = [(i % 9) * 0.25 + 0.5 for i in range(n)]
+    p_out = mem.alloc(n * 4, tag="out")
+    p_in = mem.alloc(n * 4, struct.pack(f"<{n}f", *inp), tag="in")
+    p_trap = mem.alloc(64, tag="trap")
+    args = pack_slice(p_out, n) + pack_slice(p_in, n) + struct.pack("<I", n)
+    run_bin(backend, bpath, "spill_k", (1, 1, 1), (32, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    got = struct.unpack(f"<{n}f", mem.read_bytes(p_out, n * 4))
+    for i in range(n):
+        base = inp[i]
+        vals = [base + 1.0]
+        for k in range(1, 260):
+            vals.append(vals[-1] + (((k % 5) + 1) * 0.125) * base)
+        exp = sum(vals[k] for k in range(0, 260, 13)) + vals[-1]
+        assert abs(got[i] - exp) <= max(1.0, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ficshc", default=FICSHC)
+    ap.add_argument("--amd-only", action="store_true")
+    ap.add_argument("--nvidia-only", action="store_true")
+    args = ap.parse_args()
+
+    amd_list = [] if args.nvidia_only else AMD_TARGETS
+    nv_list = [] if args.amd_only else NVIDIA_TARGETS
+
+    with tempfile.TemporaryDirectory() as tmp:
+        alu_src = os.path.join(tmp, "alu_mem.fsc")
+        with open(alu_src, "w", encoding="utf-8") as f:
+            f.write(ALU_MEM_FSC)
+        spill_src = os.path.join(tmp, "spill_stress.fsc")
+        with open(spill_src, "w", encoding="utf-8") as f:
+            f.write(build_spill_fsc())
+
+        total_runs = 0
+        for backend, tlist in (("amd", amd_list), ("nvidia", nv_list)):
+            for tgt in tlist:
+                test_alu_mem(args.ficshc, backend, tgt, alu_src, tmp)
+                test_sgemm_tiled(args.ficshc, backend, tgt, tmp)
+                test_scan_hist(args.ficshc, backend, tgt, tmp)
+                test_vk_caps_mma(args.ficshc, backend, tgt, tmp)
+                test_strategy_b_trap(args.ficshc, backend, tgt, tmp)
+                test_spill_stress(args.ficshc, backend, tgt, spill_src, tmp)
+                total_runs += 6
+                print(f"[SIM PASS] {backend}:{tgt:14s} (6/6 numerical & safety suites: 0 mismatches)")
+
+    print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

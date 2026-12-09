@@ -250,6 +250,16 @@ fn nv_op_src_width(op: i64, subop: i64, slot: i64) -> i64 {
         }
         if slot == 2 { return 4 }
     }
+    if op == NvOp.Stg || op == NvOp.Sts || op == NvOp.Stl {
+        if slot == 1 {
+            let mt = subop & 7
+            if mt == NVMEM_B128 { return 4 }
+            if mt >= NVMEM_B64 { return 2 }
+        }
+    }
+    if (op == NvOp.AtomG || op == NvOp.AtomS) && ((subop >> 4) & 7) == 2 {
+        if slot == 1 || slot == 2 { return 2 }
+    }
     if slot == 0 && nv_op_needs_64_s0(op) { return 2 }
     if slot == 1 && nv_op_needs_64_s1(op) { return 2 }
     return 1
@@ -302,26 +312,72 @@ fn st_set_subop(p: *NvMirInst, w: i64) {
     if w == 4 { p.subop = NVMEM_B128 } else if w == 2 { p.subop = NVMEM_B64 } else { p.subop = NVMEM_B32 }
 }
 
+fn nv_vreg_words(rc: i64) -> i64 {
+    if rc == NVRC_GPR2 { return 2 }
+    if rc == NVRC_GPR4 { return 4 }
+    return 1
+}
+
+fn nv_bs_mark_use(f: *NvMirFn, vc: i64, pos: i64, kind: i64, val: i64, use_row: *u64, def_row: *u64) {
+    if kind != NVOP_VREG || val < 0 || val >= vc { return }
+    nv_vreg_touch(f, kind, val, pos, false)
+    let w = val >> 6
+    let bit = 1u64 << (val & 63)
+    if (def_row[w] & bit) == 0u64 { use_row[w] = use_row[w] | bit }
+}
+
+fn nv_bs_mark_def(f: *NvMirFn, vc: i64, pos: i64, kind: i64, val: i64, whole_kill: bool, def_row: *u64) {
+    if kind != NVOP_VREG || val < 0 || val >= vc { return }
+    nv_vreg_touch(f, kind, val, pos, true)
+    if whole_kill {
+        let w = val >> 6
+        let bit = 1u64 << (val & 63)
+        def_row[w] = def_row[w] | bit
+    }
+}
+
 fn nv_ra_compute_intervals(f: *NvMirFn) {
     let vc = f.vreg_cnt
     let bb_cnt = f.bb_cnt
+    if vc <= 0 || bb_cnt <= 0 { return }
+    var vi: i64 = 0
+    while vi < vc {
+        f.vregs[vi].def_pos = -1
+        f.vregs[vi].last_use = -1
+        vi += 1
+    }
     let bb_stride = bb_cnt + 4
     let bb_pos = mmap_alloc_buf(2 * bb_stride, sizeof(i64)) as *i64
     let bb_first_pos = bb_pos
     let bb_last_pos  = bb_pos + bb_stride
+    let words = (vc + 63) / 64
+    let bs_stride = bb_cnt * words
+    let bs = mmap_alloc_buf(4 * bs_stride, sizeof(u64)) as *u64
+    let bs_use = bs
+    let bs_def = bs + bs_stride
+    let bs_in  = bs + 2 * bs_stride
+    let bs_out = bs + 3 * bs_stride
+
     var pos: i64 = 0
     var bi: i64 = 0
     while bi < bb_cnt {
         bb_first_pos[bi] = pos
+        let u_row = bs_use + bi * words
+        let d_row = bs_def + bi * words
         var cur = f.bbs[bi].first_inst
         while cur >= 0 {
             let ip = &f.insts[cur]
-            nv_vreg_touch(f, ip.s0_kind, ip.s0, pos, false)
-            nv_vreg_touch(f, ip.s1_kind, ip.s1, pos, false)
-            nv_vreg_touch(f, ip.s2_kind, ip.s2, pos, false)
-            nv_vreg_touch(f, ip.pred_kind, ip.pred, pos, false)
-            nv_vreg_touch(f, ip.dst_kind, ip.dst, pos, true)
-            nv_vreg_touch(f, ip.dst_p_kind, ip.dst_p, pos, true)
+            nv_bs_mark_use(f, vc, pos, ip.s0_kind, ip.s0, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, ip.s1_kind, ip.s1, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, ip.s2_kind, ip.s2, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, ip.pred_kind, ip.pred, u_row, d_row)
+            let uncond = (ip.pred_kind == NVOP_NONE)
+            var d_kill = false
+            if uncond && ip.dst_kind == NVOP_VREG && ip.dst >= 0 && ip.dst < vc {
+                d_kill = (ip.dst_sub == 0 && nv_op_dst_width(ip.op, ip.subop) >= nv_vreg_words(f.vregs[ip.dst].rc))
+            }
+            nv_bs_mark_def(f, vc, pos, ip.dst_kind, ip.dst, d_kill, d_row)
+            nv_bs_mark_def(f, vc, pos, ip.dst_p_kind, ip.dst_p, uncond, d_row)
             pos += 1
             cur = ip.next
         }
@@ -329,31 +385,68 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
         bi += 1
     }
 
-    var pass_b: i64 = 0
-    while pass_b < 2 {
-        bi = 0
-        while bi < bb_cnt {
+    var idx: i64 = 0
+    while idx < bs_stride { bs_in[idx] = bs_use[idx]; idx += 1 }
+
+    var changed = true
+    while changed {
+        changed = false
+        bi = bb_cnt - 1
+        while bi >= 0 {
+            let out_row = bs_out + bi * words
+            let in_row  = bs_in + bi * words
+            let use_row = bs_use + bi * words
+            let def_row = bs_def + bi * words
             var s: i64 = 0
             while s < f.bbs[bi].succ_cnt {
                 var succ = f.bbs[bi].succ1
                 if s == 0 { succ = f.bbs[bi].succ0 }
-                if succ >= 0 && bb_first_pos[succ] <= bb_first_pos[bi] {
-                    let hdr_p = bb_first_pos[succ]
-                    let end_p = bb_last_pos[bi]
-                    var vi: i64 = 0
-                    while vi < vc {
-                        if f.vregs[vi].def_pos >= 0 && f.vregs[vi].def_pos <= hdr_p && f.vregs[vi].last_use >= hdr_p {
-                            if end_p > f.vregs[vi].last_use { f.vregs[vi].last_use = end_p }
-                        }
-                        vi += 1
-                    }
+                if succ >= 0 && succ < bb_cnt {
+                    let s_in = bs_in + succ * words
+                    var w: i64 = 0
+                    while w < words { out_row[w] = out_row[w] | s_in[w]; w += 1 }
                 }
                 s += 1
             }
-            bi += 1
+            var w: i64 = 0
+            while w < words {
+                let nw = use_row[w] | (out_row[w] & ~def_row[w])
+                if nw != in_row[w] { in_row[w] = nw; changed = true }
+                w += 1
+            }
+            bi -= 1
         }
-        pass_b += 1
     }
+
+    bi = 0
+    while bi < bb_cnt {
+        let fp = bb_first_pos[bi]
+        let lp = bb_last_pos[bi]
+        if lp >= fp {
+            let in_row  = bs_in + bi * words
+            let out_row = bs_out + bi * words
+            var w: i64 = 0
+            while w < words {
+                let m_in = in_row[w]
+                let m_out = out_row[w]
+                let comb = m_in | m_out
+                if comb != 0u64 {
+                    let vbase = w * 64
+                    var b: i64 = 0
+                    while b < 64 && vbase + b < vc {
+                        let bit = 1u64 << b
+                        if (m_in & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, fp, false) }
+                        if (m_out & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, lp, false) }
+                        b += 1
+                    }
+                }
+                w += 1
+            }
+        }
+        bi += 1
+    }
+
+    sys_munmap(bs as *u8, align_up(4 * bs_stride * sizeof(u64), 4096))
     sys_munmap(bb_pos as *u8, align_up(2 * bb_stride * sizeof(i64), 4096))
 }
 
