@@ -22,6 +22,8 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
 
     // Direct parallel-copy call path: skips [rsp + g_call_stage_off] round-trips for ALL register-arg
     // Call / CallExtern / CallInd (even with arbitrary reg permutations/cycles!) and SysV <= 16B reg-return.
+    // System V aggregate arguments that travel in registers (<= 16 B) are loaded
+    // straight from where they live into their eightbyte registers, after the scalar moves.
     if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd {
         var abi_h: i64 = AbiKind.Default
         var is_var: i64 = 0
@@ -54,11 +56,41 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
             var f_svreg: [8]i64
             var f_v256: [8]i64
             var f_cnt: i64 = 0
+            // Aggregate eightbytes read from memory: owning argument, offset in the aggregate, byte count, SSE class and
+            // destination register (an XMM index when SSE)
+            var m_arg: [16]i64
+            var m_off: [16]i64
+            var m_rem: [16]i64
+            var m_sse: [16]i64
+            var m_dst: [16]i64
+            var m_cnt: i64 = 0
+            var gi: i64 = 0
+            var xi: i64 = 0
             var fi: i64 = 0
             while fi < acnt {
                 let at = arg_t[fi]
-                if type_is_aggregate(at) || type_is_avx2(at) { can_direct = false; break }
-                if fast_win {
+                if type_is_avx2(at) { can_direct = false; break }
+                if type_is_aggregate(at) {
+                    // Win64 aggregates are by-pointer or 1/2/4/8-byte GPR values, CallInd keeps R11 for its target
+                    if fast_win || op == IROp.CallInd || is_var != 0 { can_direct = false; break }
+                    var cls: [8]i64
+                    let nb = x64_agg_reg_plan(at, gi, xi, &cls[0])
+                    if nb == 0 { can_direct = false; break }
+                    let asz = type_sizeof(at)
+                    var kk: i64 = 0
+                    while kk < nb {
+                        var rem = asz - kk * 8
+                        if rem > 8 { rem = 8 }
+                        m_arg[m_cnt] = fi
+                        m_off[m_cnt] = kk * 8
+                        m_rem[m_cnt] = rem
+                        m_sse[m_cnt] = cls[kk]
+                        if cls[kk] != 0 { m_dst[m_cnt] = xi; xi += 1 }
+                        else            { m_dst[m_cnt] = dregs[gi]; gi += 1 }
+                        m_cnt += 1
+                        kk += 1
+                    }
+                } else if fast_win {
                     if fi >= 4 { can_direct = false; break }
                     if type_is_xmm(at) {
                         if is_var != 0 { can_direct = false; break }
@@ -75,21 +107,55 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                     }
                 } else {
                     if type_is_xmm(at) {
-                        if f_cnt >= 8 { can_direct = false; break }
-                        f_dst[f_cnt]   = f_cnt
+                        if xi >= 8 { can_direct = false; break }
+                        f_dst[f_cnt]   = xi
                         f_sreg[f_cnt]  = g_ra_reg[arg_v[fi]]
                         f_svreg[f_cnt] = arg_v[fi]
                         f_v256[f_cnt]  = 0
                         f_cnt += 1
+                        xi += 1
                     } else {
-                        if g_cnt >= 6 { can_direct = false; break }
-                        g_dst[g_cnt]   = dregs[g_cnt]
+                        if gi >= 6 { can_direct = false; break }
+                        g_dst[g_cnt]   = dregs[gi]
                         g_sreg[g_cnt]  = g_ra_reg[arg_v[fi]]
                         g_svreg[g_cnt] = arg_v[fi]
                         g_cnt += 1
+                        gi += 1
                     }
                 }
                 fi += 1
+            }
+            // An aggregate whose address lives in an integer register that the moves overwrite, or in R10 while some
+            // eightbyte merges partial loads in R10, is read from a copy in R11 made before any move. Only one
+            // aggregate can use R11 that way; a second one sends the call down the staged path.
+            var hz_arg: i64 = -1
+            var hz_reg: i64 = -1
+            if can_direct && m_cnt > 0 {
+                var uses_r10: bool = false
+                var ri: i64 = 0
+                while ri < m_cnt {
+                    if x64_eightbyte_needs_tmp(arg_t[m_arg[ri]], m_off[ri], m_rem[ri], m_sse[ri] != 0) { uses_r10 = true }
+                    ri += 1
+                }
+                var dmask: i64 = 0
+                var di: i64 = 0
+                while di < gi {
+                    dmask = dmask | (1 << dregs[di])
+                    di += 1
+                }
+                var mi: i64 = 0
+                while mi < m_cnt {
+                    let ma = m_arg[mi]
+                    if mi == 0 || m_arg[mi - 1] != ma {
+                        let hr = g_ra_reg[arg_v[ma]]
+                        if hr >= 0 && ((dmask & (1 << hr)) != 0 || (hr == REG_R10 && uses_r10)) {
+                            if hz_arg >= 0 { can_direct = false }
+                            hz_arg = ma
+                            hz_reg = hr
+                        }
+                    }
+                    mi += 1
+                }
             }
             if can_direct {
                 if op == IROp.CallInd {
@@ -98,8 +164,51 @@ fn emit_call_or_syscall(call_inst: *IRInst, arg_v: *i64, arg_t: *i64, acnt: i64)
                     g_svreg[g_cnt] = call_inst.a
                     g_cnt += 1
                 }
+                if hz_arg >= 0 { enc_mov_rr(REG_R11, hz_reg) }
                 x64_emit_parallel_copy_gpr(&g_dst[0], &g_sreg[0], &g_svreg[0], g_cnt, REG_RAX)
                 x64_emit_parallel_copy_fp(&f_dst[0], &f_sreg[0], &f_svreg[0], &f_v256[0], f_cnt)
+                if m_cnt > 0 {
+                    // The hazard aggregate goes first: R11 holds its address only until its loads are done
+                    var pass: i64 = 0
+                    while pass < 2 {
+                        var mi: i64 = 0
+                        while mi < m_cnt {
+                            let ma = m_arg[mi]
+                            let first = (mi == 0 || m_arg[mi - 1] != ma)
+                            if first && ((pass == 0) == (ma == hz_arg)) {
+                                let av = arg_v[ma]
+                                let at = arg_t[ma]
+                                var base: i64 = REG_R11
+                                var disp: i64 = 0
+                                if ma == hz_arg {
+                                    base = REG_R11
+                                } else if g_ra_reg[av] >= 0 {
+                                    base = g_ra_reg[av]
+                                } else if g_ra_remat_kind[av] == 2 {
+                                    base = REG_RBP
+                                    disp = g_ra_remat_val[av]
+                                } else {
+                                    base = load_gpr(av, REG_R11)
+                                }
+                                g_stlf_src = stlf_frame_off(av)
+                                g_agg_disp = disp
+                                var mj: i64 = mi
+                                while mj < m_cnt && m_arg[mj] == ma {
+                                    if m_sse[mj] != 0 {
+                                        emit_load_sse_eightbyte(m_dst[mj], base, m_off[mj], m_rem[mj], at, REG_RAX)
+                                    } else {
+                                        emit_load_agg_eightbyte(m_dst[mj], base, m_off[mj], m_rem[mj], at)
+                                    }
+                                    mj += 1
+                                }
+                                g_agg_disp = 0
+                                g_stlf_src = STLF_NONE
+                            }
+                            mi += 1
+                        }
+                        pass += 1
+                    }
+                }
                 if !fast_win && is_var != 0 {
                     enc_mov_ri64(REG_RAX, f_cnt)
                 }
