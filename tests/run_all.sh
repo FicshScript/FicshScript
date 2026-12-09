@@ -334,11 +334,12 @@ echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
 
 echo ""
-echo "[12/13] Running 14-blindspot adversarial memory-safety suite (274 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes & tier-refinement oracle..."
+echo "[12/13] Running 14-blindspot adversarial memory-safety suite (274 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
 ./tests/mem_adversary/run_adversary.sh
 python3 ./tests/proof_soundness/check_elision_golden.py
 python3 ./tests/proof_soundness/run_proof_probes.py
 python3 ./tests/proof_soundness/tier_refinement.py --full --bench --opts=-O0,-O2,-O3
+python3 ./tests/proof_soundness/fuzz_audit_wrap.py --seeds 600 --seed-offset 1 --jobs 4
 
 echo ""
 echo "[13/13] Running S1-S6 compiler/runtime stress, differential fuzzer, and overhead gates..."
