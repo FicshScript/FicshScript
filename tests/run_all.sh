@@ -155,7 +155,8 @@ for mode in off fast strict; do
 done
 rm -f build/opt_interleave_levels
 python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_interleave
-echo "  ok: loop interleaving (forced x2 and x4 against the oracles, remainders, bail cases, first-fault trap order, interleave counts) passed across -O0..-Oz and off/fast/strict"
+python3 tests/diff/fuzz_interleave.py --ficshc ./build/ficshc --seeds 60 --jobs 4
+echo "  ok: loop interleaving (forced x2 and x4 against the oracles, remainders, bail cases, first-fault trap order, interleave counts, 60 random nests against -O0) passed across -O0..-Oz and off/fast/strict"
 for mode in strict provenance; do
     ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_opt_range_version_pat_a_fail.fsc -o "build/test_opt_rv_pata_${mode}"
     "./build/test_opt_rv_pata_${mode}"

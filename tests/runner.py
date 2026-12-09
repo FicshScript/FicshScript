@@ -625,6 +625,13 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
         ["--ficshc", ficshc, "--seeds", emi_seeds, "--jobs", str(jobs)] + (["--nightly"] if is_nightly else []),
         400,
     )
+    add_if_exists(
+        "fuzz_interleave",
+        "diff",
+        "tests/diff/fuzz_interleave.py",
+        ["--ficshc", ficshc, "--seeds", "300" if is_nightly else "60", "--jobs", str(min(jobs, 8))],
+        400,
+    )
 
     # Pillar: fuzz (ficshc_strict crash & JSON chaos)
     chaos_args = ["--ficshc", ficshc, "--mutations", crash_muts, "--jobs", str(jobs)]
