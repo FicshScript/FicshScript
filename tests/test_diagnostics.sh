@@ -14,6 +14,8 @@
 #   5. Modules found via -I report an openable file path relative to cwd (or absolute)
 #   6. Duplicate declarations emit JSON with both locations (relatedFile and relatedLine)
 #   7. Missing source files and paths/messages containing quotes or backslashes emit valid JSON
+#   8. Errors inside generic instances name the instantiation chain (text notes / JSON "instantiations");
+#      the instantiation-depth limit (64) rejects polymorphic recursion for fns and structs, naming the chain
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -458,5 +460,142 @@ for sf in "$ROOT"/std/*.fsc; do
     run_check_json 0 -I "$ROOT" "$sf"
 done
 
+# 14. Errors inside generic instances name the instantiations that led there (innermost first), as `note:`
+#     lines in text mode and as an "instantiations" array in JSON mode; the error itself is unchanged.
+cat > "$TMP/inst_notes.fsc" << 'EOF'
+struct Pt { x: i64 }
+fn inner[T](x: T) -> T {
+    return x.nofield
+}
+fn outer[T](x: T) -> T {
+    return inner(x)
+}
+fn main() -> i64 {
+    var p: Pt
+    p.x = 1
+    let q = outer[Pt](p)
+    return 0
+}
+EOF
+run_check_json 1 "$TMP/inst_notes.fsc"
+assert_json "inst_notes_json" '
+assert len(diags) == 1
+d = diags[0]
+assert d["line"] == 3 and span_text(d) == "nofield", (d, span_text(d))
+assert d["message"] == "unknown struct field", d
+ins = d["instantiations"]
+assert [(i["name"], i["line"]) for i in ins] == [("inner[Pt]", 6), ("outer[Pt]", 11)], ins
+assert all(i["file"].endswith("inst_notes.fsc") for i in ins), ins
+'
+set +e
+"$FICSHC" --check "$TMP/inst_notes.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "inst_notes text: expected exit 1, got $rc"
+[ "$(wc -l < "$TMP/err")" -eq 3 ] || fail "inst_notes text: expected 3 stderr lines"
+sed -n 1p "$TMP/err" | grep -q 'inst_notes.fsc:3:14\]: unknown struct field (near .nofield.)$' || fail "inst_notes text: error line changed"
+sed -n 2p "$TMP/err" | grep -q '^note: in instantiation of inner\[Pt\] requested at .*inst_notes.fsc:6$' || fail "inst_notes text: first note"
+sed -n 3p "$TMP/err" | grep -q '^note: in instantiation of outer\[Pt\] requested at .*inst_notes.fsc:11$' || fail "inst_notes text: second note"
+
+# Errors outside any instance carry no notes and no "instantiations" field.
+run_check_json 1 "$TMP/undef_ident.fsc"
+assert_json "no_inst_field" '
+assert "instantiations" not in diags[0], diags[0]
+'
+
+# An error in a generic struct body names that instance too.
+cat > "$TMP/inst_struct_body.fsc" << 'EOF'
+struct Bad[T] { v: T, w: NoSuch }
+fn main() -> i64 {
+    var b: Bad[i64]
+    return 0
+}
+EOF
+run_check_json 1 "$TMP/inst_struct_body.fsc"
+assert_json "inst_struct_body" '
+d = diags[0]
+assert d["line"] == 1 and span_text(d) == "NoSuch", (d, span_text(d))
+assert [(i["name"], i["line"]) for i in d["instantiations"]] == [("Bad[i64]", 3)], d
+'
+
+# ... and so does an error in a generic fn signature.
+cat > "$TMP/inst_fn_sig.fsc" << 'EOF'
+fn sigbad[T](x: T) -> Nope[T] { return x }
+fn main() -> i64 {
+    return sigbad(1)
+}
+EOF
+run_check_json 1 "$TMP/inst_fn_sig.fsc"
+assert_json "inst_fn_sig" '
+d = diags[0]
+assert d["line"] == 1 and span_text(d) == "Nope", (d, span_text(d))
+assert [(i["name"], i["line"]) for i in d["instantiations"]] == [("sigbad[i64]", 3)], d
+'
+
+# 15. Generic instantiation depth limit (64): polymorphic recursion is a compile error that names the chain,
+#     quickly, for fns and for structs; a never-instantiated polymorphically recursive template still compiles.
+cat > "$TMP/polyrec_fn.fsc" << 'EOF'
+fn deep[T](x: T, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    var y = x
+    return deep(&y, n - 1)
+}
+fn main() -> i64 { return deep(1, 3) }
+EOF
+cat > "$TMP/polyrec_struct.fsc" << 'EOF'
+struct Box[T] { v: T }
+struct W[T] { p: *W[Box[T]] }
+fn main() -> i64 {
+    var w: W[i64]
+    return 0
+}
+EOF
+cat > "$TMP/polyrec_unused.fsc" << 'EOF'
+struct Box[T] { v: T }
+struct W[T] { p: *W[Box[T]] }
+fn deep[T](x: T, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    var y = x
+    return deep(&y, n - 1)
+}
+fn main() -> i64 { return 0 }
+EOF
+for f in polyrec_fn polyrec_struct; do
+    set +e
+    timeout 10 "$FICSHC" --check "$TMP/$f.fsc" > "$TMP/out" 2> "$TMP/err"
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || fail "$f: expected exit 1 (depth error), got $rc"
+    grep -q 'generic instantiation depth limit (64) exceeded: ' "$TMP/err" || fail "$f: depth error message"
+    [ "$(grep -c "^note: in instantiation of .* requested at .*$f.fsc:[0-9]*\$" "$TMP/err")" -ge 6 ] || fail "$f: notes with file:line"
+done
+set +e
+timeout 10 "$FICSHC" --check "$TMP/polyrec_fn.fsc" 2> "$TMP/err" > "$TMP/out"
+set -e
+grep -q 'exceeded: deep\[i64\] -> deep\[\*i64\] -> deep\[\*\*i64\] -> \.\.\. ' "$TMP/err" || fail "polyrec_fn: chain should start deep[i64] -> deep[*i64] -> deep[**i64]"
+run_check_json 0 "$TMP/polyrec_unused.fsc"
+
+# Depth counts nested instances: a chain of 64 distinct generic fns compiles, 65 does not.
+for n in 64 65; do
+    python3 - "$n" > "$TMP/chain$n.fsc" << 'PY'
+import sys
+n = int(sys.argv[1])
+for i in range(1, n):
+    print(f"fn f{i}[T](x: T) -> T {{ return f{i+1}(x) }}")
+print(f"fn f{n}[T](x: T) -> T {{ return x }}")
+print("fn main() -> i64 { return f1(7) }")
+PY
+done
+run_check_json 0 "$TMP/chain64.fsc"
+run_check_json 1 "$TMP/chain65.fsc"
+assert_json "chain65_depth" '
+d = diags[0]
+assert d["message"].startswith("generic instantiation depth limit (64) exceeded: f1[i64] -> f2[i64] -> f3[i64] -> ... "), d["message"]
+assert d["message"].endswith("f63[i64] -> f64[i64] -> f65[i64]"), d["message"]
+assert len(d["instantiations"]) == 64, len(d["instantiations"])
+assert d["instantiations"][0]["name"] == "f64[i64]" and d["instantiations"][-1]["name"] == "f1[i64]"
+assert d["instantiations"][0]["line"] == 63 and d["instantiations"][-1]["line"] == 66, d["instantiations"][::63]
+'
+
 rm -rf "$TMP"
-echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, and std/ checks"
+echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, std/ checks, instantiation notes and depth limit"
