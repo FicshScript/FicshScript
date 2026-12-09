@@ -107,7 +107,9 @@ if "$FICSHC" -O2 --memory=strict --no-mem-audit --dump-ir "$SRC" -o "$TMP/cc_ir.
         { line[++n] = $0 }
         END { flush() }
     ' "$TMP/cc_ir.txt" > "$TMP/cc_loops.txt"
-    for f in cc_gf_car cc_gf_mul cc_lag_sum cc_chain_ok cc_sym_ok; do
+    # cc_sym_plus1: the checks of p[i] and p[i + 1] combine into one 16-byte check per iteration, which LICM
+    # hoists as a check of [p, p + 8n + 8): it covers p[n], so the sym-plus1 run above must still trap.
+    for f in cc_gf_car cc_gf_mul cc_lag_sum cc_chain_ok cc_sym_ok cc_sym_plus1; do
         cnt=$(awk -v f="$f" '$1 == f { print $2 }' "$TMP/cc_loops.txt")
         if [ "$cnt" = "0" ]; then PASS=$((PASS + 1)); else fail "ir $f" "expected no runtime check inside a loop, found '$cnt'"; fi
     done
@@ -120,7 +122,7 @@ if "$FICSHC" -O2 --memory=strict --no-mem-audit --dump-ir "$SRC" -o "$TMP/cc_ir.
     else
         fail "ir cc_xor_off" "expected a 0-check fast loop, found min=$xor_min loops=$xor_nl"
     fi
-    for f in cc_chain_plus2 cc_chain_else cc_chain_minus2 cc_sym_plus1; do
+    for f in cc_chain_plus2 cc_chain_else cc_chain_minus2; do
         cnt=$(awk -v f="$f" '$1 == f { print $2 }' "$TMP/cc_loops.txt")
         if [ -n "$cnt" ] && [ "$cnt" -ge 1 ]; then PASS=$((PASS + 1)); else fail "ir $f" "expected the out-of-range access to stay checked inside the loop, found '$cnt'"; fi
     done
