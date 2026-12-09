@@ -7,7 +7,7 @@
 # repository.
 #
 # tests/mem_adversary/run_adversary.sh - Five-Dimensional Adversarial Suite
-# Runs all 14 blind-spot categories (256 purposeful bugs + 96 tricky clean controls = 352 cases):
+# Runs all 14 blind-spot categories (258 purposeful bugs + 97 tricky clean controls = 355 cases):
 #   1. Static Oracle: default / --mem-warnings-as-errors / --mem-strict-static category match
 #   2. Proof-Elided Runtime Oracle: --no-mem-audit across specified --memory=* modes (must exit 134)
 #   3. Defense-in-Depth Oracle: --no-mem-audit --no-proof-elision (must exit 134)
