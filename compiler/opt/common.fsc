@@ -613,6 +613,234 @@ fn opt_has_nested_brnz_loop(fi: i64) -> bool {
     return false
 }
 
+// --- Counted loops: the one matcher every loop transform asks, and its trip-count proof ---
+//
+// A bottom-tested loop `Label L (at h) ... c = SLt/SLe(iv, bound); BrNZ c, L (at be)`, entered only by falling into
+// h, runs its body once before it tests anything. It runs ceil((bound - start) / step) times only when its entry
+// value start is < bound (<= bound for SLe); otherwise it runs exactly once. Loop inversion leaves such a loop behind
+// a 0-trip guard `start < bound`, but a do-while (`loop { ...; i += 1; if !(i < n) { break } }`) has the same shape
+// and no guard. A transform that takes the loop as counted (unrolling or vectorizing with a remainder loop behind
+// `iv < bound`, hoisting a check over the iv's range, removing a check that `iv < bound` proves) needs that proof.
+
+// At the branch `p`: is `v` a copy of `x`? The nearest def of either in the straight-line code before p is `v = x`.
+fn opt_cl_is_copy_at(start: i64, p: i64, v: i64, x: i64) -> bool {
+    var q = p - 1
+    var st: i64 = 0
+    while q >= 0 && st < 32 {
+        let qi = &g_ir[start + q]
+        let qop = qi.op
+        if qop != IROp.Nop {
+            if qop == IROp.Label || qop == IROp.Jmp || qop == IROp.Ret || qop == IROp.Switch { return false }
+            if inst_has_vreg_dst(qop) {
+                if qi.dst == v { return qop == IROp.Mov && qi.a == x }
+                if qi.dst == x { return false }
+            }
+            st += 1
+        }
+        q -= 1
+    }
+    return false
+}
+
+// At the branch `p`: do `x` and `y` hold the same value (the same vreg, or one copied from the other)?
+fn opt_cl_same_at(start: i64, p: i64, x: i64, y: i64) -> bool {
+    if x == y { return true }
+    return opt_cl_is_copy_at(start, p, x, y) || opt_cl_is_copy_at(start, p, y, x)
+}
+
+// Does falling through the branch at `p` prove the iv's entry value < bound (<= bound for SLe)?
+// iv_moved / bd_moved: the iv / the bound is defined between p and the loop. iv_known: the entry value is iv_c.
+// iv_alias / bd_alias: a vreg the iv / the bound is copied from between p and the loop, neither redefined since.
+fn opt_cl_branch_proves(start: i64, p: i64, iv_v: i64, bound_v: i64, is_sle: bool, iv_moved: bool, bd_moved: bool,
+                        iv_known: bool, iv_c: i64, iv_alias: i64, bd_alias: i64) -> bool {
+    let br = &g_ir[start + p]
+    let cv = br.a
+    if cv < 0 { return false }
+    // The compare, in the straight-line code before the branch
+    var cj: i64 = -1
+    var q = p - 1
+    var st: i64 = 0
+    while q >= 0 && st < 16 {
+        let qi = &g_ir[start + q]
+        let qop = qi.op
+        if qop != IROp.Nop {
+            if qop == IROp.Label || qop == IROp.Jmp || qop == IROp.Ret || qop == IROp.Switch { break }
+            if inst_has_vreg_dst(qop) && qi.dst == cv { cj = q; break }
+            st += 1
+        }
+        q -= 1
+    }
+    if cj < 0 { return false }
+    let c = &g_ir[start + cj]
+    let o = c.op
+    if c.a < 0 || c.b < 0 { return false }
+    // What holds past the branch, as lhs < rhs (strict) or lhs <= rhs: BrZ falls through when c holds, BrNZ when not
+    var lhs: i64 = -1
+    var rhs: i64 = -1
+    var strict: bool = false
+    if br.op == IROp.BrZ {
+        if o == IROp.SLt { lhs = c.a; rhs = c.b; strict = true }
+        else if o == IROp.SLe { lhs = c.a; rhs = c.b }
+        else if o == IROp.SGt { lhs = c.b; rhs = c.a; strict = true }
+        else if o == IROp.SGe { lhs = c.b; rhs = c.a }
+        else { return false }
+    } else {
+        if o == IROp.SGe { lhs = c.a; rhs = c.b; strict = true }
+        else if o == IROp.SGt { lhs = c.a; rhs = c.b }
+        else if o == IROp.SLe { lhs = c.b; rhs = c.a; strict = true }
+        else if o == IROp.SLt { lhs = c.b; rhs = c.a }
+        else { return false }
+    }
+    // Both operands keep, at the branch, the values the compare read
+    q = cj + 1
+    while q < p {
+        let qi = &g_ir[start + q]
+        if qi.op != IROp.Nop && inst_has_vreg_dst(qi.op) && (qi.dst == lhs || qi.dst == rhs) { return false }
+        q += 1
+    }
+    let lhs_c = (g_opt_def_cnt[lhs] == 1 && g_opt_is_const[lhs] != 0)
+    let rhs_c = (g_opt_def_cnt[rhs] == 1 && g_opt_is_const[rhs] != 0)
+    let bd_c = (g_opt_def_cnt[bound_v] == 1 && g_opt_is_const[bound_v] != 0)
+    let rhs_bd = (!bd_moved && opt_cl_same_at(start, p, rhs, bound_v)) || (bd_alias >= 0 && rhs == bd_alias) ||
+                 (bd_c && rhs_c && g_opt_cval[rhs] == g_opt_cval[bound_v])
+    if !rhs_bd { return false }
+    let lhs_iv = (!iv_moved && opt_cl_same_at(start, p, lhs, iv_v)) || (iv_alias >= 0 && lhs == iv_alias) ||
+                 (iv_known && lhs_c && g_opt_cval[lhs] == iv_c)
+    if lhs_iv { return strict || is_sle }
+    // A constant k with k < bound (k <= bound) and a known entry value at most k (below k)
+    if iv_known && lhs_c {
+        let kc = g_opt_cval[lhs]
+        if strict || is_sle { return iv_c <= kc }
+        return iv_c < kc
+    }
+    return false
+}
+
+// Does every entry into the loop whose label is at h prove the iv's entry value < bound (<= bound for SLe)?
+// Proofs: a guard on the same bound that every entry falls through (the one loop inversion leaves, a hand-written
+// `if i < n`, or a stronger `n > k` test), or a constant entry value below a constant bound (the guard that constant
+// folding removed). Walks back from h over the preheader: straight-line code, and labels reached only by forward
+// branches from inside it (the skip around a guarded hoist). Needs opt_build_lbl_info and count_defs_and_uses.
+fn opt_loop_entry_proves_lt(fi: i64, h: i64, iv_v: i64, bound_v: i64, is_sle: bool) -> bool {
+    if iv_v < 0 || bound_v < 0 || iv_v == bound_v { return false }
+    let start = g_funcs[fi].ir_start
+    let lc = g_funcs[fi].label_count
+    let bd_c = (g_opt_def_cnt[bound_v] == 1 && g_opt_is_const[bound_v] != 0)
+    var need_min = h          // every label passed so far is reached only from branches at or after need_min
+    var iv_moved: bool = false
+    var bd_moved: bool = false
+    var iv_known: bool = false
+    var iv_c: i64 = 0
+    var iv_alias: i64 = -1
+    var bd_alias: i64 = -1
+    var p = h - 1
+    var steps: i64 = 0
+    while p >= 0 && steps < 256 {
+        let inst = &g_ir[start + p]
+        let op = inst.op
+        if op == IROp.Nop { p -= 1; continue }
+        steps += 1
+        if op == IROp.Label {
+            let lid = inst.dst
+            if lid < 0 || lid >= lc { return false }
+            if g_lp_refs[lid] > 0 {
+                if g_lp_maxj[lid] > p { return false }     // reached from below: not a preheader
+                if g_lp_minj[lid] < need_min { need_min = g_lp_minj[lid] }
+            }
+            p -= 1
+            continue
+        }
+        if op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch { return false }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            // Only a branch that every path into h passes can be the guard
+            if p < need_min &&
+               opt_cl_branch_proves(start, p, iv_v, bound_v, is_sle, iv_moved, bd_moved, iv_known, iv_c, iv_alias, bd_alias) {
+                return true
+            }
+        } else if inst_has_vreg_dst(op) && inst.dst >= 0 {
+            if inst.dst == iv_alias { iv_alias = -1 }
+            if inst.dst == bd_alias { bd_alias = -1 }
+            if inst.dst == iv_v && !iv_moved {
+                iv_moved = true
+                // The def nearest h, when no branch skips it, sets the entry value
+                if p < need_min {
+                    if op == IROp.ConstI {
+                        iv_known = true
+                        iv_c = inst.imm
+                    } else if op == IROp.Mov && inst.a >= 0 {
+                        if g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0 {
+                            iv_known = true
+                            iv_c = g_opt_cval[inst.a]
+                        } else if inst.a != bound_v {
+                            iv_alias = inst.a
+                        }
+                    }
+                    if iv_known && bd_c {
+                        let bc = g_opt_cval[bound_v]
+                        if iv_c < bc || (is_sle && iv_c == bc) { return true }
+                    }
+                }
+            }
+            if inst.dst == bound_v && !bd_moved {
+                bd_moved = true
+                if p < need_min && op == IROp.Mov && inst.a >= 0 && inst.a != iv_v { bd_alias = inst.a }
+            }
+        }
+        p -= 1
+    }
+    return false
+}
+
+// The counted loop at h: the back edge at `be` is `BrNZ c` with c = SLt/SLe(iv, bound) its only def; the iv has one
+// def in [h .. be], `iv = iv + step` with a constant 1 <= step <= 64, before that compare; the bound has none; and
+// opt_loop_entry_proves_lt holds. The body then runs exactly for iv = start, start + step, ... while iv < bound
+// (iv <= bound for SLe), start being the iv's entry value. Writes iv, bound, step, SLe-ness, and the positions of the
+// compare and of the update.
+fn opt_counted_loop_match(fi: i64, h: i64, be: i64, out_iv: *i64, out_bound: *i64, out_step: *i64,
+                          out_sle: *bool, out_cdi: *i64, out_upd: *i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    if be <= h + 1 || g_ir[start + be].op != IROp.BrNZ { return false }
+    let cond_v = g_ir[start + be].a
+    if cond_v < 0 || g_opt_def_cnt[cond_v] != 1 { return false }
+    let cdi = g_opt_def_idx[cond_v]
+    if cdi <= h || cdi >= be { return false }
+    let cop = g_ir[start + cdi].op
+    if cop != IROp.SLt && cop != IROp.SLe { return false }
+    let iv_v = g_ir[start + cdi].a
+    let bound_v = g_ir[start + cdi].b
+    if iv_v < 0 || bound_v < 0 || iv_v == bound_v { return false }
+    var n_defs: i64 = 0
+    var upd: i64 = -1
+    var step: i64 = 0
+    var k = h
+    while k <= be {
+        let inst = &g_ir[start + k]
+        if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) {
+            if inst.dst == bound_v { return false }
+            if inst.dst == iv_v {
+                n_defs += 1
+                upd = k
+                step = 0
+                if inst.op == IROp.Add && inst.a == iv_v && inst.b >= 0 &&
+                   g_opt_def_cnt[inst.b] == 1 && g_opt_is_const[inst.b] != 0 {
+                    step = g_opt_cval[inst.b]
+                }
+            }
+        }
+        k += 1
+    }
+    if n_defs != 1 || step < 1 || step > 64 || upd >= cdi { return false }
+    let is_sle = (cop == IROp.SLe)
+    if !opt_loop_entry_proves_lt(fi, h, iv_v, bound_v, is_sle) { return false }
+    *out_iv = iv_v
+    *out_bound = bound_v
+    *out_step = step
+    *out_sle = is_sle
+    *out_cdi = cdi
+    *out_upd = upd
+    return true
+}
+
 @inline(always)
 fn inst_has_vreg_dst(op: i64) -> bool {
     return g_op_has_dst[op & 255] != 0
