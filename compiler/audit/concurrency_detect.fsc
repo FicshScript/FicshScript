@@ -570,6 +570,170 @@ fn audit_concurrency_phase_a() {
     }
 }
 
+// --- Escaped-global-address scan -------------------------------------------------------------------
+// A global is thread-shared if a worker-reachable function takes its address (gl_shared). That misses a
+// global whose address is taken only in a non-worker function (typically `main`) and handed to a worker:
+// the worker then reaches it through a pointer parameter, so the owner's own accesses would be stamped
+// thread-local and lose their race check. So a global is also marked in gl_esc if the result of a
+// LeaGlobal of it escapes in any non-worker function: it reaches a call argument, a call's sret address,
+// an indirect callee, a store's value, a return, or a non-pointer cast (and, conservatively, any operand
+// of an op that is not known to leave the address behind).
+//
+// Per function, flow-insensitive, to a fixpoint: tv[v] / ts[slot] hold the global a vreg / local slot may
+// carry (-1 none, >= 0 one global, -2 several). A -2 value that escapes marks every global the function
+// takes the address of.
+
+fn ma_gesc_merge(tbl: *i64, idx: i64, sv: i64) -> i64 {
+    if sv == -1 { return 0 }
+    let cur = tbl[idx]
+    if cur == -2 || cur == sv { return 0 }
+    if cur == -1 { tbl[idx] = sv; return 1 }
+    tbl[idx] = -2
+    return 1
+}
+
+fn ma_gesc_mark_fn_globals(gl_esc: *i64, s: i64, c: i64) {
+    var k: i64 = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        if inst.op == IROp.LeaGlobal && inst.imm >= 0 && inst.imm < g_global_cnt { gl_esc[inst.imm] = 1 }
+        k += 1
+    }
+}
+
+// The value carried by vreg `v` (tag sv) escapes: mark its global(s) in gl_esc.
+fn ma_gesc_escape_tag(gl_esc: *i64, sv: i64, s: i64, c: i64) {
+    if sv == -1 { return }
+    if sv >= 0 {
+        if sv < g_global_cnt { gl_esc[sv] = 1 }
+        return
+    }
+    ma_gesc_mark_fn_globals(gl_esc, s, c)
+}
+
+fn ma_gesc_escape_vreg(gl_esc: *i64, tv: *i64, v: i64, vc: i64, s: i64, c: i64) {
+    if v < 0 || v >= vc { return }
+    ma_gesc_escape_tag(gl_esc, tv[v], s, c)
+}
+
+fn ma_gesc_flow(tv: *i64, dst: i64, src: i64, vc: i64) -> i64 {
+    if dst < 0 || dst >= vc || src < 0 || src >= vc { return 0 }
+    return ma_gesc_merge(tv, dst, tv[src])
+}
+
+// Ops whose address operand `a` (and, for Memcpy, `b`) is only dereferenced, compared or checked: the
+// address value itself is not kept anywhere.
+fn ma_gesc_op_reads_addr_only(op: i64) -> bool {
+    if op == IROp.Load || op == IROp.LoadIdx || op == IROp.Memcpy || op == IROp.Memzero { return true }
+    if op >= IROp.Eq && op <= IROp.UGe { return true }
+    if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.NullTrap || op == IROp.MemCheck || op == IROp.MemCheckRange { return true }
+    if op == IROp.ProvCheck || op == IROp.ProvExpose || op == IROp.ProvFromInt { return true }
+    if op == IROp.StackObjPush || op == IROp.StackObjPop || op == IROp.RaceCheck { return true }
+    if op == IROp.SpatialCheck || op == IROp.FetchBounds || op == IROp.FetchBoundsBase || op == IROp.CfiCheck { return true }
+    if op == IROp.AtomicLoad { return true }
+    return false
+}
+
+fn ma_scan_escaped_globals(in_worker: *i64, gl_esc: *i64) {
+    let n = g_func_cnt
+    var maxv: i64 = 0
+    var maxs: i64 = 0
+    var fi: i64 = 0
+    while fi < n {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 && !ma_is_sync_stdlib(fi) && in_worker[fi] == 0 {
+            if g_funcs[fi].vreg_count > maxv { maxv = g_funcs[fi].vreg_count }
+            if g_funcs[fi].slot_count > maxs { maxs = g_funcs[fi].slot_count }
+        }
+        fi += 1
+    }
+    let tv = mmap_alloc_buf(maxv + 1, sizeof(i64)) as *i64
+    let ts = mmap_alloc_buf(maxs + 1, sizeof(i64)) as *i64
+    fi = 0
+    while fi < n {
+        // A worker-reachable function already marks every global it takes the address of in gl_shared.
+        if g_funcs[fi].defined == 0 || g_funcs[fi].is_runtime_fn != 0 || ma_is_sync_stdlib(fi) || in_worker[fi] != 0 {
+            fi += 1; continue
+        }
+        let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
+        let vc = g_funcs[fi].vreg_count; let sc = g_funcs[fi].slot_count
+        if c <= 0 { fi += 1; continue }
+        var i: i64 = 0
+        while i < vc { tv[i] = -1; i += 1 }
+        i = 0
+        while i < sc { ts[i] = -1; i += 1 }
+        var pass: i64 = 0
+        var converged: bool = false
+        while pass < 64 {
+            var chg: i64 = 0
+            var k: i64 = 0
+            while k < c {
+                let inst = &g_ir[s + k]
+                let op = inst.op
+                if op == IROp.LeaGlobal {
+                    if inst.dst >= 0 && inst.dst < vc && inst.imm >= 0 && inst.imm < g_global_cnt {
+                        chg += ma_gesc_merge(tv, inst.dst, inst.imm)
+                    }
+                } else if op == IROp.Mov {
+                    chg += ma_gesc_flow(tv, inst.dst, inst.a, vc)
+                } else if op == IROp.Cast {
+                    if type_is_ptr(inst.tid) {
+                        chg += ma_gesc_flow(tv, inst.dst, inst.a, vc)
+                    } else {
+                        ma_gesc_escape_vreg(gl_esc, tv, inst.a, vc, s, c)   // pointer cast to an integer
+                    }
+                } else if op == IROp.Add || op == IROp.Sub {
+                    chg += ma_gesc_flow(tv, inst.dst, inst.a, vc)
+                    chg += ma_gesc_flow(tv, inst.dst, inst.b, vc)
+                } else if op == IROp.Select {
+                    chg += ma_gesc_flow(tv, inst.dst, inst.b, vc)
+                    chg += ma_gesc_flow(tv, inst.dst, inst.aux, vc)
+                } else if op == IROp.SlotLoad {
+                    if inst.dst >= 0 && inst.dst < vc && inst.imm >= 0 && inst.imm < sc {
+                        chg += ma_gesc_merge(tv, inst.dst, ts[inst.imm])
+                    }
+                } else if op == IROp.SlotStore {
+                    if inst.a >= 0 && inst.a < vc && inst.imm >= 0 && inst.imm < sc {
+                        chg += ma_gesc_merge(ts, inst.imm, tv[inst.a])
+                    }
+                } else if op == IROp.LeaLocal {
+                    // An address-taken slot can be read through a pointer: whatever it holds escapes.
+                    if inst.imm >= 0 && inst.imm < sc { ma_gesc_escape_tag(gl_esc, ts[inst.imm], s, c) }
+                } else if op == IROp.Store {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c)       // stored value
+                } else if op == IROp.StoreIdx {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c)       // index
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.sret, vc, s, c)    // stored value
+                } else if op == IROp.AtomicStore || (op >= IROp.AtomicXchg && op <= IROp.AtomicFetchXor) {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c)       // stored / operand value
+                } else if op == IROp.AtomicCas {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c)
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.aux, vc, s, c)
+                } else if op == IROp.Arg || op == IROp.Ret {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.a, vc, s, c)       // call argument / returned value
+                } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.sret, vc, s, c)    // aggregate return destination
+                    if op == IROp.CallInd { ma_gesc_escape_vreg(gl_esc, tv, inst.a, vc, s, c) }
+                } else if ma_gesc_op_reads_addr_only(op) {
+                    // address operands are only dereferenced, compared or checked
+                    if op == IROp.LoadIdx { ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c) }
+                } else {
+                    // Any other op that reads a global-derived value (integer arithmetic on it, Asm, Switch...)
+                    // may turn it into something untracked: treat it as an escape.
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.a, vc, s, c)
+                    ma_gesc_escape_vreg(gl_esc, tv, inst.b, vc, s, c)
+                }
+                k += 1
+            }
+            if chg == 0 { converged = true; break }
+            pass += 1
+        }
+        if !converged { ma_gesc_mark_fn_globals(gl_esc, s, c) }
+        fi += 1
+    }
+    sys_munmap(tv as *u8, (maxv + 1) * sizeof(i64))
+    sys_munmap(ts as *u8, (maxs + 1) * sizeof(i64))
+}
+
 fn audit_concurrency() {
     g_ma_prog_mt = 0
     g_ma_tsan_elide_hb = 0
@@ -619,6 +783,7 @@ fn audit_concurrency() {
     while g0 < 128 { grp_sh[g0] = 0; g0 += 1 }
     var gl_cap = g_global_cnt + 1
     let gl_shared = mmap_alloc_buf(gl_cap, sizeof(i64)) as *i64
+    let gl_esc = mmap_alloc_buf(gl_cap, sizeof(i64)) as *i64   // address escapes from a non-worker function (see ma_scan_escaped_globals)
 
     // Per-worker-group & global relaxed-publication tracking (up to 128 objects)
     var pub_obj_k: [128]i64
@@ -843,6 +1008,12 @@ fn audit_concurrency() {
         fi += 1
     }
 
+    // 3b. Globals whose address escapes from a non-worker function (e.g. `main` passes `&g_x` to thread_spawn)
+    //     are reachable from workers through pointers: they lose PRF_THREAD_LOCAL like gl_shared ones. They are
+    //     kept out of gl_shared on purpose: gl_shared also feeds the static RacerD report (okind=1 below), and
+    //     this only makes the thread-local stamp more conservative.
+    ma_scan_escaped_globals(in_worker, gl_esc)
+
     // 4. Shared access log for RacerD cross-thread comparison (up to 1024 entries)
     let MA_MAX_CACC: i64 = 1024
     let acc_kind   = mmap_alloc_buf(MA_MAX_CACC, sizeof(i64)) as *i64 // 1=GLOBAL, 2=CTX
@@ -949,7 +1120,7 @@ fn audit_concurrency() {
                 if inst.imm >= 0 && inst.imm < scnt { g_ma_vreg_loc[inst.dst] = g_ma_cur_sloc[inst.imm] }
             } else if op == IROp.LeaGlobal && inst.dst >= 0 {
                 g_ma_vreg_sslot[inst.dst] = inst.imm; g_ma_vreg_is_lea[inst.dst] = 2
-                if inst.imm >= 0 && inst.imm < g_global_cnt { g_ma_vreg_loc[inst.dst] = gl_shared[inst.imm] }
+                if inst.imm >= 0 && inst.imm < g_global_cnt { if gl_shared[inst.imm] != 0 || gl_esc[inst.imm] != 0 { g_ma_vreg_loc[inst.dst] = 1 } else { g_ma_vreg_loc[inst.dst] = 0 } }
             } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
                 g_ma_vreg_loc[inst.dst] = g_ma_cur_sloc[inst.imm]
                 g_ma_vreg_is_lea[inst.dst] = g_ma_cur_sst[inst.imm]
@@ -1124,7 +1295,7 @@ fn audit_concurrency() {
             } else if op == IROp.LeaGlobal && inst.dst >= 0 {
                 g_ma_vreg_is_lea[inst.dst] = 2; g_ma_vreg_sslot[inst.dst] = inst.imm
                 g_ma_vreg_off_val[inst.dst] = 0; g_ma_vreg_off_st[inst.dst] = MA_OFF_ZERO
-                if inst.imm >= 0 && inst.imm < g_global_cnt { g_ma_vreg_loc[inst.dst] = gl_shared[inst.imm] }
+                if inst.imm >= 0 && inst.imm < g_global_cnt { if gl_shared[inst.imm] != 0 || gl_esc[inst.imm] != 0 { g_ma_vreg_loc[inst.dst] = 1 } else { g_ma_vreg_loc[inst.dst] = 0 } }
             } else if op == IROp.LeaRodata && inst.dst >= 0 {
                 g_ma_vreg_loc[inst.dst] = 0
             } else if op == IROp.SlotLoad && inst.dst >= 0 && inst.imm >= 0 && inst.imm < scnt {
@@ -1644,6 +1815,7 @@ fn audit_concurrency() {
     sys_munmap(worker_ctx_sh as *u8, n * sizeof(i64))
     sys_munmap(worker_is_pf as *u8, n * sizeof(i64))
     sys_munmap(gl_shared as *u8, gl_cap * sizeof(i64))
+    sys_munmap(gl_esc as *u8, gl_cap * sizeof(i64))
     sys_munmap(bfs_q as *u8, (n + 1) * sizeof(i64))
     sys_munmap(acc_kind as *u8, MA_MAX_CACC * sizeof(i64))
     sys_munmap(acc_id as *u8, MA_MAX_CACC * sizeof(i64))
