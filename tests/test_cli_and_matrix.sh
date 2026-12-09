@@ -643,6 +643,20 @@ else
     record_fail "OPT-REPORT-PROOF-ELIDE" "expected non-zero proof elisions in: $(echo "$OPT_RPT" | grep -i proof | tr '\n' ' ')"
 fi
 
+# --opt-report store-forwarding hazard counter: always printed; zero for a program that copies no aggregate
+if echo "$OPT_RPT" | grep -qE "STLF hazards \(x86-64\) +: [0-9]+"; then
+    record_pass
+else
+    record_fail "OPT-REPORT-STLF-LINE" "missing 'STLF hazards (x86-64)' line in: $(echo "$OPT_RPT" | tail -n 4 | tr '\n' ' ')"
+fi
+printf 'fn main() -> i64 { return 0 }\n' > "$WORK/stlf_none.fsc"
+STLF_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$WORK/stlf_none.fsc" -o "$WORK/stlf_none.bin" 2>&1)
+if echo "$STLF_RPT" | grep -qE "STLF hazards \(x86-64\) +: 0$"; then
+    record_pass
+else
+    record_fail "OPT-REPORT-STLF-ZERO" "expected 0 hazards for an empty main in: $(echo "$STLF_RPT" | grep -i stlf | tr '\n' ' ')"
+fi
+
 # --mem-strict-static audit on self-contained provably safe code
 cat > "$WORK/strict_st.fsc" << 'EOF'
 fn sum_local(n: i64) -> i64 {
@@ -749,7 +763,7 @@ done
 # 6. Pairwise (opt, mode) matrix on core tests
 # =========================================================================
 PAIRS="-O0:strict -O0:tsan -O1:provenance -O2:full -O3:strict -O3:provenance -Os:fast -Os:strict -Oz:strict -Oz:off"
-CORE_TESTS="test_core.fsc test_full_lang.fsc test_abi_generics.fsc test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_mt_litmus.fsc"
+CORE_TESTS="test_core.fsc test_full_lang.fsc test_abi_generics.fsc test_ir_opts.fsc test_struct_copy_layouts.fsc test_ra_pressure.fsc test_std_extended.fsc test_mt_litmus.fsc"
 for tc in $CORE_TESTS; do
     for pair in $PAIRS; do
         opt="${pair%%:*}"
@@ -761,7 +775,7 @@ done
 # =========================================================================
 # 7. Cross-target compile + AArch64 disassembly/errata audit + Win64 Wine execution
 # =========================================================================
-ARM_TESTS="test_ir_opts.fsc test_autovec.fsc test_lang_codegen_edges.fsc test_ra_pressure.fsc test_std_extended.fsc"
+ARM_TESTS="test_ir_opts.fsc test_autovec.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc test_ra_pressure.fsc test_std_extended.fsc"
 for tc in $ARM_TESTS; do
     for cpu in baseline lse; do
         for mode in fast strict provenance; do
@@ -793,7 +807,7 @@ done
 
 # Wine Win64 execution of expanded suites + deep-stack TID test
 if command -v wine >/dev/null 2>&1; then
-    for tc in test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_net_win64.fsc test_lang_codegen_edges.fsc; do
+    for tc in test_ir_opts.fsc test_ra_pressure.fsc test_std_extended.fsc test_net_win64.fsc test_lang_codegen_edges.fsc test_struct_copy_layouts.fsc; do
         exe="$WORK/${tc%.fsc}.exe"
         if "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --memory=fast "$ROOT/tests/$tc" -o "$exe" 2>"$WORK/w64.log"; then
             WINEDEBUG=-all timeout 25 wine "$exe" >/dev/null 2>&1

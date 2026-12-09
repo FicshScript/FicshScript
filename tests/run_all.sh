@@ -112,6 +112,14 @@ for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
     ./build/test_ir_opts_$ol >/dev/null
 done
 echo "  ok: constant division, unrolling, and 0-trip tests passed across -O0..-Oz"
+for mode in off fast strict full; do
+    for ol in -O0 -O2 -O3 -Oz; do
+        ./build/ficshc $ol --memory=$mode tests/test_struct_copy_layouts.fsc -o build/test_struct_copy_layouts
+        ./build/test_struct_copy_layouts >/dev/null
+    done
+done
+rm -f build/test_struct_copy_layouts
+echo "  ok: struct copy and literal layouts (padding, packed, union, nested, by-value args/returns) passed across -O0..-Oz and 4 memory modes"
 for mode in fast strict; do
     for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
         for tsrc in \

@@ -39,6 +39,7 @@ done
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_ir_opts.fsc -o "$OUT/test_ir_opts_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_ra_pressure.fsc -o "$OUT/test_ra_pressure_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_lang_codegen_edges.fsc -o "$OUT/test_lang_codegen_edges_arm64"
+./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_struct_copy_layouts.fsc -o "$OUT/test_struct_copy_layouts_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/lang/test_26_2_uncovered_features.fsc -o "$OUT/test_26_2_uncovered_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/abi_codegen/test_ra_torture.fsc -o "$OUT/test_ra_torture_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_net_win64.fsc -o "$OUT/test_net_arm64"
