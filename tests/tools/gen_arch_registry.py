@@ -250,7 +250,8 @@ def classify(mods, names):
             ents.append(("scalar", m, name, SCALAR_SIZES[ty]))
         elif ty.startswith("*"):
             # A pointer that is not a table: a plain pointer value (a path, a cached file name, ...).
-            if name in ("g_soname", "g_sign_id", "g_out_path", "g_argv", "g_cur_mh_file", "g_legacy_ext_first"):
+            if name in ("g_soname", "g_sign_id", "g_out_path", "g_argv", "g_cur_mh_file", "g_legacy_ext_first",
+                        "g_gpu_targets", "g_gpu_emit_dir", "g_cur_gpu_arch"):
                 ents.append(("scalar", m, name, 8))
             else:
                 problems.append("%s (%s: %s): pointer with no entry in TABLES, HTABS or EXCLUDE" % (name, m, ty))

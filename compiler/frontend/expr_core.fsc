@@ -7,6 +7,7 @@
 
 // FicshScript Compiler (ficshc) - Frontend Part 2: Expressions, Stmts & Lowering
 
+import core.config
 import core.mem_io
 import ir.types
 import lex.float_parse
@@ -34,6 +35,7 @@ struct ExprVal {
     lit_neg: i64,     // 1 if negated via unary '-' or '~' on unsuffixed int literal
     lit_hi64: i64,    // 1 if non-negated int literal >= 2^63 (bit 63 set)
     lit_neg_min: i64, // 1 if explicit signed suffixed literal equals |MIN| (valid only under unary '-')
+    addr_space: i64,  // GPU address space of indirect lval (AS_HOST=0, AS_GLOBAL=1, AS_SHARED=2, AS_PRIVATE=3, AS_CONSTANT=4)
 }
 
 // Per-function lowering state
@@ -321,10 +323,14 @@ fn expr_materialize_addr(e: *ExprVal) -> i64 {
     }
     if e.slot_idx >= 0 {
         g_all_slots[g_cur_slot_base + e.slot_idx].addr_taken = 1
-        let av = ir_new_vreg(type_make_ptr(e.tid, 0))
-        ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, type_make_ptr(e.tid, 0))
+        var as_id = AS_HOST
+        if g_cur_exec_domain != 0 { as_id = AS_PRIVATE }
+        let ptid = type_make_ptr_as(e.tid, 0, as_id)
+        let av = ir_new_vreg(ptid)
+        ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, ptid)
         e.vreg = av
         e.slot_idx = -1
+        e.addr_space = as_id
         return av
     }
     return e.vreg
@@ -335,17 +341,22 @@ fn expr_to_rval(e: *ExprVal) -> i64 {
     if g_arch_on != 0 { arch_note(e.tid) }
     if e.is_lval == 0 {
         e.is_const = 0
+        e.addr_space = AS_HOST
         return e.vreg
     }
     e.is_lval = 0
     e.is_const = 0
     if type_is_aggregate(e.tid) {
         if e.slot_idx >= 0 {
-            let av = ir_new_vreg(type_make_ptr(e.tid, 0))
+            var as_id = AS_HOST
+            if g_cur_exec_domain != 0 { as_id = AS_PRIVATE }
+            let ptid = type_make_ptr_as(e.tid, 0, as_id)
+            let av = ir_new_vreg(ptid)
             g_all_slots[g_cur_slot_base + e.slot_idx].addr_taken = 1
-            ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, type_make_ptr(e.tid, 0))
+            ir_emit(IROp.LeaLocal, av, -1, -1, e.slot_idx, ptid)
             e.vreg = av
             e.slot_idx = -1
+            e.addr_space = as_id
         }
         return e.vreg
     }
@@ -354,10 +365,16 @@ fn expr_to_rval(e: *ExprVal) -> i64 {
         ir_emit(IROp.SlotLoad, v, -1, -1, e.slot_idx, e.tid)
         e.vreg = v
         e.slot_idx = -1
+        e.addr_space = AS_HOST
         return v
     }
     let v = ir_new_vreg(e.tid)
-    ir_emit(IROp.Load, v, e.vreg, -1, 0, e.tid)
+    if e.addr_space != AS_HOST {
+        ir_emit(IROp.GpuLoadAS, v, e.vreg, -1, e.addr_space, e.tid)
+    } else {
+        ir_emit(IROp.Load, v, e.vreg, -1, 0, e.tid)
+    }
+    e.addr_space = AS_HOST
     e.vreg = v
     return v
 }
@@ -814,6 +831,9 @@ fn lower_add(out: *ExprVal) {
             let elem_tid = g_types[out.tid].inner
             let esz = type_sizeof(elem_tid)
             if k == TokKind.Minus && (type_is_ptr(rhs.tid) || type_is_array(rhs.tid)) {
+                if type_addr_space(out.tid) != type_addr_space(rhs.tid) {
+                    tok_die_at(op_pos, "cannot subtract pointers from different address spaces")
+                }
                 let relem = g_types[rhs.tid].inner
                 if elem_tid != relem && elem_tid != TID_VOID && relem != TID_VOID {
                     if !(g_arch_on != 0 && (arch_type_compat(elem_tid, relem, 0) || arch_type_compat(relem, elem_tid, 0))) {
@@ -846,7 +866,7 @@ fn lower_add(out: *ExprVal) {
                     continue
                 }
                 var pflags_a: i64 = 0
-                if type_is_ptr(out.tid) { pflags_a = g_types[out.tid].flags & 1 }
+                if type_is_ptr(out.tid) { pflags_a = g_types[out.tid].flags & TYPE_PROP_MASK }
                 else if out.is_const != 0 { pflags_a = 1 }
                 let res_tid_a = type_make_ptr(elem_tid, pflags_a)
                 let dst_a = ir_new_vreg(res_tid_a)
@@ -863,7 +883,9 @@ fn lower_add(out: *ExprVal) {
             }
             var off_v = rhs.vreg
             if type_sizeof(rhs.tid) < 8 {
-                off_v = emit_cast_if_needed(off_v, rhs.tid, TID_I64)
+                var ct = TID_I64
+                if type_is_unsigned(rhs.tid) { ct = TID_U64 }
+                off_v = emit_cast_if_needed(off_v, rhs.tid, ct)
             }
             if esz > 1 {
                 let csz = emit_const_i(esz, TID_I64)
@@ -873,7 +895,7 @@ fn lower_add(out: *ExprVal) {
             }
             var pflags: i64 = 0
             if type_is_ptr(out.tid) {
-                pflags = g_types[out.tid].flags & 1
+                pflags = g_types[out.tid].flags & TYPE_PROP_MASK
             } else if out.is_const != 0 {
                 pflags = 1
             }
@@ -1004,10 +1026,29 @@ fn lower_cast(out: *ExprVal) {
             }
             tok_die_from(cast_pos, "cannot cast string literal to mutable '[]u8'; use '[]const u8' with '[..]' or copy into a mutable buffer")
         }
+        if (type_is_ptr(out.tid) && type_is_ptr(dst_tid)) ||
+           (type_is_slice(out.tid) && type_is_slice(dst_tid)) {
+            if type_addr_space(out.tid) != type_addr_space(dst_tid) {
+                tok_die_from(cast_pos, "cannot cast between distinct GPU address spaces")
+            }
+        }
+        if type_is_ptr(out.tid) && type_is_int(dst_tid) {
+            let src_as = type_addr_space(out.tid)
+            if src_as != AS_HOST && src_as != AS_GLOBAL {
+                tok_die_from(cast_pos, "cannot cast *shared, *private, or *constant pointer to integer")
+            }
+        }
+        if type_is_int(out.tid) && type_is_ptr(dst_tid) {
+            let dst_as = type_addr_space(dst_tid)
+            if dst_as != AS_HOST && dst_as != AS_GLOBAL {
+                tok_die_from(cast_pos, "cannot cast integer to *shared, *private, or *constant pointer")
+            }
+        }
         if type_is_slice(out.tid) && type_is_slice(dst_tid) && g_types[out.tid].inner == g_types[dst_tid].inner {
             out.tid = dst_tid
             out.is_lval = 0
             out.slot_idx = -1
+            out.addr_space = AS_HOST
             clear_lit(out)
             g_expect_tid = prev_exp
             continue
@@ -1017,6 +1058,7 @@ fn lower_cast(out: *ExprVal) {
         out.is_lval = 0
         out.slot_idx = -1
         out.tmp_slot_p1 = 0
+        out.addr_space = AS_HOST
         clear_lit(out)
         g_expect_tid = prev_exp
     }
@@ -1149,18 +1191,23 @@ fn lower_unary(out: *ExprVal) {
         if out.is_lval == 0 {
             tok_die_from(amp_pos, "expression is not addressable / assignable")
         }
+        var as_id = out.addr_space
+        if out.slot_idx >= 0 {
+            if g_cur_exec_domain != 0 { as_id = AS_PRIVATE } else { as_id = AS_HOST }
+        }
         let av = expr_materialize_addr(out)
         let pflags = out.is_const
         out.vreg = av
         if type_is_array(out.tid) {
-            out.tid = type_make_ptr(g_types[out.tid].inner, pflags)
+            out.tid = type_make_ptr_as(g_types[out.tid].inner, pflags, as_id)
         } else {
-            out.tid = type_make_ptr(out.tid, pflags)
+            out.tid = type_make_ptr_as(out.tid, pflags, as_id)
         }
         out.is_lval = 0
         out.slot_idx = -1
         out.is_const = 0
         out.tmp_slot_p1 = 0
+        out.addr_space = AS_HOST
         return
     }
     if k == TokKind.Star {
@@ -1178,17 +1225,20 @@ fn lower_unary(out: *ExprVal) {
                 out.slot_idx = -1
                 out.is_const = 0
                 out.tmp_slot_p1 = 0
+                out.addr_space = AS_HOST
                 clear_lit(out)
                 return
             }
             tok_die_from(star_pos, "cannot dereference non-pointer type")
         }
         let was_const = g_types[out.tid].flags & 1
+        let p_as = type_addr_space(out.tid)
         out.tid = g_types[out.tid].inner
         out.is_lval = 1
         out.slot_idx = -1
         out.is_const = was_const
         out.tmp_slot_p1 = 0
+        out.addr_space = p_as
         return
     }
     lower_postfix(out)
