@@ -1,0 +1,1162 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Interleaving of independent latency-bound loop iterations (unroll-and-jam) ---
+// A loop nest of the form
+//
+//     while outer {            // counted: iv = iv + step; continue while iv < bound
+//         P                    // straight-line, pure (no memory, no checks, no calls)
+//         while inner { L }    // one basic block, pure, same trip count in every outer iteration
+//         E                    // straight-line: stores, loads, checks (anything but calls and control flow)
+//     }
+//
+// is latency-bound when the inner loop is one long dependence chain (a hash, a cipher round, a PRNG step):
+// the core idles because iteration i+1 of the outer loop has not started. This pass runs U outer iterations
+// at once. P and L of the U copies are interleaved instruction by instruction in one jammed inner loop, so the
+// U chains overlap; the E parts then run one after another in the original order.
+//
+// Why this is exact, including when runtime checks are present:
+//   * P and L are pure: they read and write only registers and cannot trap. Moving them ahead of the E part
+//     of the previous iteration changes nothing a program can observe.
+//   * Every instruction with an effect (stores, loads, bounds/null/memory checks, overflow traps) is in E,
+//     and the U copies of E keep the original order, so the first faulting access is the same access as before.
+//   * A register that carries a value from one outer iteration to the next is handled one of two ways. If only
+//     E reads it (a counter used while storing), the copies of E simply update it in order. If P or L read it,
+//     its start value for copy u is rebuilt before P by replaying the pure instructions that compute it
+//     (at most 16 of them, never from L or from a load), so the iterations stay independent.
+//   * An inner-loop guard (a compare of the inner counter's constant start value with a bound that the body
+//     does not change, then a branch past the loop) tests the same values in every outer iteration. It is
+//     checked once before the jammed loop; when it fails the original loop runs.
+//   * The remainder (fewer than U iterations left) runs the original loop. A constant trip count that U divides
+//     needs no remainder and no guard.
+// U is 2 or 4. It is chosen from the loop's dependence-chain latency against the issue-width bound of its
+// instructions, then capped by the register budget (13 XMM / 11 GPR at x86-64, 28 / 20 at AArch64).
+// The pass bails out on anything it cannot prove: loads or checks in P or L, branches or calls in E, a value
+// that leaves the loop other than through the carried registers, a trip count that depends on the data.
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import opt.sroa_mem2reg
+import opt.multidef
+
+const IL_SEEN   = 1      // referenced inside the outer loop body
+const IL_UFIRST = 2      // first reference in the body is a use (the value comes from the previous iteration)
+const IL_DEF    = 4      // defined inside the body
+const IL_RP     = 8      // referenced in P
+const IL_RL     = 16     // referenced in L
+const IL_RE     = 32     // referenced in E
+const IL_OUT    = 64     // referenced outside the body (anywhere else in the function)
+const IL_LSEEN  = 128    // referenced in L
+const IL_LUF    = 256    // the first reference in L is a use (carried around the inner loop)
+const IL_LDEF   = 512    // defined in L
+const IL_LOUT   = 1024   // defined in L and live after L (referenced in E, or outside the body)
+
+const ILK_PRIV   = 0     // a fresh vreg in every copy but the first
+const ILK_CONST  = 1     // single-definition constant: one vreg, defined by the first copy only
+const ILK_CHAIN  = 2     // carried value only E reads: one vreg, updated by every copy in order
+const ILK_EARLY  = 3     // carried value P or L read: a start value per copy, rebuilt by replaying its slice
+const ILK_INNER  = 4     // inner induction variable and its compare: one vreg, defined once per jammed iteration
+
+var g_il_vcap: i64 = 0
+var g_il_fl: *i64              // vreg -> IL_* flags
+var g_il_dc: *i64              // vreg -> number of definitions inside the body
+var g_il_idx: *i64             // vreg -> compact index among the body-defined vregs (-1 otherwise)
+var g_il_tm: *i64              // vreg -> scratch time for the latency model
+
+var g_il_bcap: i64 = 0
+var g_il_bd: *i64              // compact index -> vreg
+var g_il_bk: *i64              // compact index -> ILK_*
+var g_il_lm: *i64              // compact index -> replay-local vreg (-1 none)
+var g_il_mcap: i64 = 0
+var g_il_map: *i64             // copy * nbd + compact index -> vreg used by that copy
+
+var g_il_dcap: i64 = 0
+var g_il_dn: *i64              // label -> 1 when this pass already tried the loop (private: the shared g_lp_done belongs to the unrollers)
+
+var g_il_ce: [8]i64            // carried vregs whose start value must be replayed
+var g_il_sl: [32]i64           // slice instruction positions
+var g_il_stk: [32]i64
+var g_il_iv_vr: [160]i64       // vregs referenced in L, for the register estimate
+var g_il_iv_lv: [160]i64       // ... and whether each is live at the current point of the backward walk
+
+fn il_ensure_v(need: i64) {
+    if need <= g_il_vcap { return }
+    let oc = g_il_vcap
+    var nc: i64 = oc
+    g_il_fl  = mmap_grow_buf(g_il_fl as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_il_dc  = mmap_grow_buf(g_il_dc as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_il_idx = mmap_grow_buf(g_il_idx as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_il_tm  = mmap_grow_buf(g_il_tm as *u8, oc, sizeof(i64), need, &g_il_vcap) as *i64
+}
+
+fn il_ensure_b(need: i64) {
+    if need <= g_il_bcap { return }
+    let oc = g_il_bcap
+    var nc: i64 = oc
+    g_il_bd = mmap_grow_buf(g_il_bd as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_il_bk = mmap_grow_buf(g_il_bk as *u8, oc, sizeof(i64), need, &nc) as *i64
+    g_il_lm = mmap_grow_buf(g_il_lm as *u8, oc, sizeof(i64), need, &g_il_bcap) as *i64
+}
+
+fn il_ensure_d(need: i64) {
+    if need <= g_il_dcap { return }
+    g_il_dn = mmap_grow_buf(g_il_dn as *u8, g_il_dcap, sizeof(i64), need, &g_il_dcap) as *i64
+}
+
+fn il_ensure_m(need: i64) {
+    if need <= g_il_mcap { return }
+    g_il_map = mmap_grow_buf(g_il_map as *u8, g_il_mcap, sizeof(i64), need, &g_il_mcap) as *i64
+}
+
+// Instructions that may sit in P or L: pure register operations that cannot trap.
+fn il_pure_ok(inst: *IRInst) -> bool {
+    let op = inst.op
+    if !inst_is_pure(op) { return false }
+    if op == IROp.Cast {
+        // float -> integer conversions are left out: a conversion that traps must stay in program order
+        let src = inst.imm
+        if src >= 0 && src < g_type_cnt && type_is_float(src) {
+            let dt = inst.tid
+            if dt >= 0 && dt < g_type_cnt && !type_is_float(dt) { return false }
+        }
+    }
+    return true
+}
+
+// Instructions that may sit in E: pure ones, plain memory accesses and verification checks, in a single block.
+fn il_e_ok(inst: *IRInst) -> bool {
+    let op = inst.op
+    if op == IROp.Nop { return true }
+    if il_pure_ok(inst) { return true }
+    if op == IROp.Load || op == IROp.Store || op == IROp.LoadIdx || op == IROp.StoreIdx ||
+       op == IROp.SlotLoad || op == IROp.SlotStore || op == IROp.Memcpy || op == IROp.Memzero {
+        return true
+    }
+    if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.MemCheck || op == IROp.ProvCheck ||
+       op == IROp.MemCheckRange || op == IROp.ProvExpose || op == IROp.ProvFromInt ||
+       op == IROp.RaceCheck || op == IROp.SpatialCheck || op == IROp.FetchBounds || op == IROp.FetchBoundsBase ||
+       op == IROp.StackObjPush || op == IROp.StackObjPop {
+        return true
+    }
+    if op >= IROp.AddOvfTrap && op <= IROp.ShlOvfTrap { return true }
+    if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem { return true }
+    return false
+}
+
+// True when every instruction strictly between the loop header and its back edge is allowed in L.
+fn il_body_pure(start: i64, hi: i64, be: i64) -> bool {
+    var k = hi + 1
+    var n: i64 = 0
+    while k < be {
+        let inst = &g_ir[start + k]
+        if inst.op != IROp.Nop {
+            if !il_pure_ok(inst) { return false }
+            n += 1
+        }
+        k += 1
+    }
+    return n >= 4
+}
+
+// Latency (cycles) of one instruction on a typical out-of-order core.
+fn il_lat(op: i64, tid: i64, imm: i64) -> i64 {
+    if op == IROp.Mul || op == IROp.UMulHi || op == IROp.SMulHi { return 3 }
+    if op >= IROp.FAdd && op <= IROp.FMax {
+        if op == IROp.FDiv { return 13 }
+        if op == IROp.FSqrt { return 14 }
+        if op == IROp.FNeg { return 1 }
+        return 4
+    }
+    if op == IROp.VAdd || op == IROp.VSub {
+        if tid == TID_F32X4 || tid == TID_F64X2 || tid == TID_F32X8 { return 4 }
+        return 1
+    }
+    if op == IROp.VMul {
+        if tid == TID_F32X4 || tid == TID_F64X2 || tid == TID_F32X8 { return 4 }
+        return 6
+    }
+    if op == IROp.VDiv { return 13 }
+    if op == IROp.VSqrt { return 14 }
+    if op == IROp.VFma { return 4 }
+    if op == IROp.VRolI { return 2 }
+    if op == IROp.VExtract || op == IROp.VInsert || op == IROp.VSplat { return 2 }
+    if op == IROp.VHAdd { return 6 }
+    if op == IROp.VEqMask { return 3 }
+    if op == IROp.Cast {
+        if tid == TID_F32 || tid == TID_F64 { return 4 }
+        return 1
+    }
+    if op == IROp.Select { return 2 }
+    return 1
+}
+
+// Issue slots (machine instructions) of one instruction at baseline ISA.
+fn il_uops(op: i64, tid: i64, imm: i64) -> i64 {
+    if op == IROp.VRolI {
+        if g_target_arch == ARCH_AARCH64 { return 2 }
+        if (imm & 31) == 16 { return 2 }
+        return 4
+    }
+    if op == IROp.FDiv || op == IROp.VDiv { return 4 }
+    if op == IROp.FSqrt || op == IROp.VSqrt { return 5 }
+    if op == IROp.VMul {
+        if tid == TID_F32X4 || tid == TID_F64X2 || tid == TID_F32X8 { return 1 }
+        return 4
+    }
+    if op == IROp.VHAdd { return 5 }
+    if op == IROp.VExtract || op == IROp.VInsert || op == IROp.VSplat || op == IROp.Select { return 2 }
+    if op == IROp.VEqMask { return 3 }
+    return 1
+}
+
+// Register class of a vreg for the pressure estimate: true when it lives in an XMM / vector register.
+fn il_vreg_xmm(fi: i64, v: i64) -> bool {
+    if g_opt_def_cnt[v] >= 1 && g_opt_def_idx[v] >= 0 {
+        let inst = &g_ir[g_funcs[fi].ir_start + g_opt_def_idx[v]]
+        return inst_dst_is_xmm(inst)
+    }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    var si: i64 = 0
+    while si < scnt {
+        if g_all_slots[sstart + si].home_vreg == v {
+            let tid = g_all_slots[sstart + si].type_id
+            return tid >= 0 && type_is_xmm(tid)
+        }
+        si += 1
+    }
+    return false
+}
+
+@inline(always)
+fn il_rn(u: i64, nbd: i64, v: i64, vc0: i64) -> i64 {
+    if v < 0 || v >= vc0 { return v }
+    let k = g_il_idx[v]
+    if k < 0 { return v }
+    return g_il_map[u * nbd + k]
+}
+
+// Emit a copy of the old instruction at index k with every vreg renamed through the map of copy u.
+fn il_emit_copy(start: i64, k: i64, u: i64, nbd: i64, vc0: i64) {
+    let op = g_ir[start + k].op
+    let d0 = g_ir[start + k].dst
+    let a0 = g_ir[start + k].a
+    let b0 = g_ir[start + k].b
+    let im0 = g_ir[start + k].imm
+    let t0 = g_ir[start + k].tid
+    let ax0 = g_ir[start + k].aux
+    let sr0 = g_ir[start + k].sret
+    let ln0 = g_ir[start + k].line
+    let pr0 = g_ir[start + k].proof
+    let has_aux = inst_uses_aux_vreg(&g_ir[start + k])
+    var nd = d0
+    if inst_has_vreg_dst(op) && d0 >= 0 { nd = il_rn(u, nbd, d0, vc0) }
+    let na = il_rn(u, nbd, a0, vc0)
+    let nb = il_rn(u, nbd, b0, vc0)
+    let ns = il_rn(u, nbd, sr0, vc0)
+    var nx = ax0
+    if has_aux && ax0 >= 0 { nx = il_rn(u, nbd, ax0, vc0) }
+    let ni = ir_emit(op, nd, na, nb, im0, t0)
+    g_ir[ni].aux = nx
+    g_ir[ni].sret = ns
+    g_ir[ni].line = ln0
+    g_ir[ni].proof = pr0
+}
+
+// Emit an unrenamed copy of the old instruction at index k.
+fn il_emit_plain(start: i64, k: i64) {
+    let op = g_ir[start + k].op
+    let d0 = g_ir[start + k].dst
+    let a0 = g_ir[start + k].a
+    let b0 = g_ir[start + k].b
+    let im0 = g_ir[start + k].imm
+    let t0 = g_ir[start + k].tid
+    let ax0 = g_ir[start + k].aux
+    let sr0 = g_ir[start + k].sret
+    let ln0 = g_ir[start + k].line
+    let pr0 = g_ir[start + k].proof
+    let ni = ir_emit(op, d0, a0, b0, im0, t0)
+    g_ir[ni].aux = ax0
+    g_ir[ni].sret = sr0
+    g_ir[ni].line = ln0
+    g_ir[ni].proof = pr0
+}
+
+// Replay slice instruction k with the carried start values of copy `from`, defining fresh vregs (recorded in g_il_lm).
+fn il_emit_replay(start: i64, k: i64, from: i64, nbd: i64, vc0: i64, vcp: *i64) {
+    let op = g_ir[start + k].op
+    let d0 = g_ir[start + k].dst
+    let a0 = g_ir[start + k].a
+    let b0 = g_ir[start + k].b
+    let im0 = g_ir[start + k].imm
+    let t0 = g_ir[start + k].tid
+    let ax0 = g_ir[start + k].aux
+    let sr0 = g_ir[start + k].sret
+    let ln0 = g_ir[start + k].line
+    let pr0 = g_ir[start + k].proof
+    let has_aux = inst_uses_aux_vreg(&g_ir[start + k])
+    var na = a0
+    var nb = b0
+    var ns = sr0
+    var nx = ax0
+    if a0 >= 0 && a0 < vc0 && g_il_idx[a0] >= 0 {
+        let c = g_il_idx[a0]
+        if g_il_lm[c] >= 0 { na = g_il_lm[c] } else { na = g_il_map[from * nbd + c] }
+    }
+    if b0 >= 0 && b0 < vc0 && g_il_idx[b0] >= 0 {
+        let c = g_il_idx[b0]
+        if g_il_lm[c] >= 0 { nb = g_il_lm[c] } else { nb = g_il_map[from * nbd + c] }
+    }
+    if sr0 >= 0 && sr0 < vc0 && g_il_idx[sr0] >= 0 {
+        let c = g_il_idx[sr0]
+        if g_il_lm[c] >= 0 { ns = g_il_lm[c] } else { ns = g_il_map[from * nbd + c] }
+    }
+    if has_aux && ax0 >= 0 && ax0 < vc0 && g_il_idx[ax0] >= 0 {
+        let c = g_il_idx[ax0]
+        if g_il_lm[c] >= 0 { nx = g_il_lm[c] } else { nx = g_il_map[from * nbd + c] }
+    }
+    var nd = d0
+    if inst_has_vreg_dst(op) && d0 >= 0 {
+        nd = *vcp
+        *vcp += 1
+        if d0 < vc0 && g_il_idx[d0] >= 0 { g_il_lm[g_il_idx[d0]] = nd }
+    }
+    let ni = ir_emit(op, nd, na, nb, im0, t0)
+    g_ir[ni].aux = nx
+    g_ir[ni].sret = ns
+    g_ir[ni].line = ln0
+    g_ir[ni].proof = pr0
+}
+
+// Nearest definition of vreg r strictly before position q inside (ho, q); -1 when none.
+fn il_prev_def(start: i64, ho: i64, q: i64, r: i64) -> i64 {
+    var p = q - 1
+    while p > ho {
+        let inst = &g_ir[start + p]
+        if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == r { return p }
+        p -= 1
+    }
+    return -1
+}
+
+// Walk the operands of one slice instruction: returns false when the slice cannot be replayed.
+fn il_slice_closure(start: i64, ho: i64, hi: i64, be: i64, vc0: i64, root: i64, nsl: *i64) -> bool {
+    var sp: i64 = 0
+    g_il_stk[0] = root
+    sp = 1
+    g_il_sl[*nsl] = root
+    *nsl += 1
+    while sp > 0 {
+        sp -= 1
+        let q = g_il_stk[sp]
+        let inst = &g_ir[start + q]
+        if !il_pure_ok(inst) { return false }
+        var ops: [4]i64
+        ops[0] = inst.a
+        ops[1] = inst.b
+        ops[2] = inst.sret
+        ops[3] = -1
+        if inst_uses_aux_vreg(inst) { ops[3] = inst.aux }
+        var oi: i64 = 0
+        while oi < 4 {
+            let r = ops[oi]
+            oi += 1
+            if r < 0 || r >= vc0 { continue }
+            if (g_il_fl[r] & IL_DEF) == 0 { continue }
+            let p = il_prev_def(start, ho, q, r)
+            if p < 0 {
+                if (g_il_fl[r] & IL_UFIRST) == 0 { return false }
+                if g_il_bk[g_il_idx[r]] != ILK_EARLY { return false }
+                continue
+            }
+            if p >= hi && p <= be { return false }
+            var seen: bool = false
+            var si: i64 = 0
+            while si < *nsl { if g_il_sl[si] == p { seen = true }; si += 1 }
+            if seen { continue }
+            if *nsl >= 16 { return false }
+            g_il_sl[*nsl] = p
+            *nsl += 1
+            g_il_stk[sp] = p
+            sp += 1
+        }
+    }
+    return true
+}
+
+// Evaluate a signed or unsigned integer comparison of two known values.
+fn il_cmp_eval(op: i64, x: i64, y: i64) -> bool {
+    let mn: i64 = -9223372036854775807 - 1
+    let sx = x ^ mn
+    let sy = y ^ mn
+    if op == IROp.Eq { return x == y }
+    if op == IROp.Ne { return x != y }
+    if op == IROp.SLt { return x < y }
+    if op == IROp.SLe { return x <= y }
+    if op == IROp.SGt { return x > y }
+    if op == IROp.SGe { return x >= y }
+    if op == IROp.ULt { return sx < sy }
+    if op == IROp.ULe { return sx <= sy }
+    if op == IROp.UGt { return sx > sy }
+    return sx >= sy
+}
+
+// Each reject path returns through here with its own number, which names the reason in the source.
+@inline(always)
+fn il_fail(code: i64) -> i64 {
+    return 0
+}
+
+// Try to interleave the loop nest (outer loop label lo, inner loop label li). Returns 1 when the function was rewritten.
+@inline(never)
+fn il_try(fi: i64, lo: i64, li: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc0   = g_funcs[fi].vreg_count
+    let lc0   = g_funcs[fi].label_count
+    let ho = g_lp_pos[lo]
+    let bo = g_lp_maxj[lo]
+    let hi = g_lp_pos[li]
+    let be = g_lp_maxj[li]
+    if ho < 0 || hi <= ho || be <= hi || bo <= be { return il_fail(1) }
+    var pv = ho - 1
+    while pv >= 0 && g_ir[start + pv].op == IROp.Nop { pv -= 1 }
+    if pv < 0 { return il_fail(2) }
+    if g_ir[start + pv].op == IROp.Jmp || g_ir[start + pv].op == IROp.Ret { return il_fail(3) }
+
+    // --- A. Shape: P pure, L pure and one block, E a single block of ordered operations ---
+    var cdo = bo - 1
+    while cdo > be && g_ir[start + cdo].op == IROp.Nop { cdo -= 1 }
+    var cdi = be - 1
+    while cdi > hi && g_ir[start + cdi].op == IROp.Nop { cdi -= 1 }
+    if cdo <= be || cdi <= hi { return il_fail(4) }
+    // A guard `g = cmp(j, bound_j); brz g, Lskip` right before the inner loop, with Lskip directly after the inner
+    // latch, tests the same values in every outer iteration (j starts at a constant, bound_j does not change in the
+    // body). The jammed loop is entered only when it holds; otherwise the original loop runs.
+    var gbr: i64 = -1
+    var gsk: i64 = -1
+    var gb = hi - 1
+    while gb > ho && g_ir[start + gb].op == IROp.Nop { gb -= 1 }
+    if gb > ho && g_ir[start + gb].op == IROp.BrZ {
+        let gl = g_ir[start + gb].imm
+        if gl >= 0 && gl < lc0 && g_lp_refs[gl] == 1 {
+            let gp = g_lp_pos[gl]
+            if gp > be && gp < bo {
+                var gq = be + 1
+                while gq < gp && g_ir[start + gq].op == IROp.Nop { gq += 1 }
+                if gq == gp { gbr = gb; gsk = gp }
+            }
+        }
+    }
+    var nP: i64 = 0
+    var nL: i64 = 0
+    var nE: i64 = 0
+    var k: i64 = ho + 1
+    while k < bo {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop || k == hi || k == be || k == gbr || k == gsk { k += 1; continue }
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Switch || op == IROp.Ret { return il_fail(5) }
+        if k < hi {
+            nP += 1
+            if !il_pure_ok(inst) { return il_fail(6) }
+        } else if k < be {
+            nL += 1
+            if !il_pure_ok(inst) { return il_fail(7) }
+        } else {
+            nE += 1
+            if !il_e_ok(inst) { return il_fail(8) }
+        }
+        k += 1
+    }
+    if nL < 4 || nL > 150 || nP > 120 || nE > 400 || nE < 1 { return il_fail(9) }
+
+    count_defs_and_uses(fi)
+    il_ensure_v(vc0 + 16)
+
+    // --- B. Classify every vreg that the body touches ---
+    var v: i64 = 0
+    while v < vc0 { g_il_fl[v] = 0; g_il_dc[v] = 0; g_il_idx[v] = -1; v += 1 }
+    k = ho + 1
+    while k < bo {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Nop || k == hi { k += 1; continue }
+        var seg: i64 = IL_RE
+        if k < hi { seg = IL_RP } else if k <= be { seg = IL_RL }
+        var ops: [4]i64
+        ops[0] = inst.a
+        ops[1] = inst.b
+        ops[2] = inst.sret
+        ops[3] = -1
+        if inst_uses_aux_vreg(inst) { ops[3] = inst.aux }
+        var oi: i64 = 0
+        while oi < 4 {
+            let r = ops[oi]
+            oi += 1
+            if r < 0 || r >= vc0 { continue }
+            if (g_il_fl[r] & IL_SEEN) == 0 { g_il_fl[r] = g_il_fl[r] | IL_SEEN | IL_UFIRST }
+            g_il_fl[r] = g_il_fl[r] | seg
+            if seg == IL_RL {
+                if (g_il_fl[r] & IL_LSEEN) == 0 { g_il_fl[r] = g_il_fl[r] | IL_LSEEN | IL_LUF }
+            }
+        }
+        if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc0 {
+            let d = inst.dst
+            if (g_il_fl[d] & IL_SEEN) == 0 { g_il_fl[d] = g_il_fl[d] | IL_SEEN }
+            g_il_fl[d] = g_il_fl[d] | IL_DEF | seg
+            if seg == IL_RL {
+                if (g_il_fl[d] & IL_LSEEN) == 0 { g_il_fl[d] = g_il_fl[d] | IL_LSEEN }
+                g_il_fl[d] = g_il_fl[d] | IL_LDEF
+            }
+            g_il_dc[d] += 1
+        }
+        k += 1
+    }
+    // References outside the body (before the header, after the latch)
+    k = 0
+    while k < cnt {
+        if k == ho + 1 { k = bo + 1; continue }
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop {
+            if inst.a >= 0 && inst.a < vc0 { g_il_fl[inst.a] = g_il_fl[inst.a] | IL_OUT }
+            if inst.b >= 0 && inst.b < vc0 { g_il_fl[inst.b] = g_il_fl[inst.b] | IL_OUT }
+            if inst.sret >= 0 && inst.sret < vc0 { g_il_fl[inst.sret] = g_il_fl[inst.sret] | IL_OUT }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc0 { g_il_fl[inst.aux] = g_il_fl[inst.aux] | IL_OUT }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc0 { g_il_fl[inst.dst] = g_il_fl[inst.dst] | IL_OUT }
+        }
+        k += 1
+    }
+
+    // --- C. The outer counted loop: iv = iv + step (once, in E); continue while iv < bound ---
+    // The update is either `iv = iv + c` or, when the incremented value is also used by an earlier check or address,
+    // `t = iv + c ... iv = mov t` with the loop test on t.
+    let condo = g_ir[start + bo].a
+    if g_ir[start + cdo].op != IROp.SLt || g_ir[start + cdo].dst != condo { return il_fail(10) }
+    if condo < 0 || condo >= vc0 || g_opt_def_cnt[condo] != 1 || g_opt_use_cnt[condo] != 1 { return il_fail(11) }
+    var iv    = g_ir[start + cdo].a
+    let bound = g_ir[start + cdo].b
+    if iv < 0 || bound < 0 || iv >= vc0 || bound >= vc0 || iv == bound { return il_fail(12) }
+    if (g_il_fl[bound] & IL_DEF) != 0 { return il_fail(13) }
+    var updo: i64 = -1
+    var cstep: i64 = -1
+    if (g_il_fl[iv] & IL_DEF) != 0 && (g_il_fl[iv] & IL_UFIRST) == 0 && g_il_dc[iv] == 1 && g_opt_def_cnt[iv] == 1 {
+        // the test is on a temporary t = ivx + c: find the add and the copy back into ivx
+        let t = iv
+        var kt: i64 = -1
+        k = be + 1
+        while k < cdo {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == t { kt = k }
+            k += 1
+        }
+        if kt < 0 || g_ir[start + kt].op != IROp.Add || g_ir[start + kt].tid != TID_I64 { return il_fail(15) }
+        let ivx = g_ir[start + kt].a
+        cstep = g_ir[start + kt].b
+        if ivx < 0 || ivx >= vc0 || ivx == t || ivx == bound { return il_fail(15) }
+        k = kt + 1
+        while k < cdo {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.Mov && inst.dst == ivx && inst.a == t { updo = k }
+            k += 1
+        }
+        if updo < 0 { return il_fail(15) }
+        iv = ivx
+        if (g_il_fl[iv] & IL_DEF) == 0 || g_il_dc[iv] != 1 || (g_il_fl[iv] & IL_UFIRST) == 0 { return il_fail(14) }
+    } else {
+        if (g_il_fl[iv] & IL_DEF) == 0 || g_il_dc[iv] != 1 || (g_il_fl[iv] & IL_UFIRST) == 0 { return il_fail(14) }
+        k = be + 1
+        while k < cdo {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == iv { updo = k }
+            k += 1
+        }
+        if updo < 0 { return il_fail(15) }
+        if g_ir[start + updo].op != IROp.Add || g_ir[start + updo].a != iv || g_ir[start + updo].tid != TID_I64 { return il_fail(16) }
+        cstep = g_ir[start + updo].b
+    }
+    if cstep < 0 || cstep >= vc0 || g_opt_def_cnt[cstep] != 1 || g_opt_is_const[cstep] == 0 { return il_fail(17) }
+    let step = g_opt_cval[cstep]
+    if step < 1 || step > 16 { return il_fail(18) }
+
+    // --- D. The inner counted loop: j = const; j = j + cj; continue while j cmp bound_j ---
+    let condi = g_ir[start + be].a
+    let cop = g_ir[start + cdi].op
+    if !(cop >= IROp.Eq && cop <= IROp.UGe) || g_ir[start + cdi].dst != condi { return il_fail(19) }
+    if condi < 0 || condi >= vc0 || g_opt_def_cnt[condi] != 1 || g_opt_use_cnt[condi] != 1 { return il_fail(20) }
+    let ca = g_ir[start + cdi].a
+    let cb = g_ir[start + cdi].b
+    if ca < 0 || cb < 0 || ca >= vc0 || cb >= vc0 || ca == cb { return il_fail(21) }
+    var j: i64 = -1
+    var bound_j: i64 = -1
+    if (g_il_fl[ca] & IL_DEF) != 0 && (g_il_fl[cb] & IL_DEF) == 0 { j = ca; bound_j = cb }
+    else if (g_il_fl[cb] & IL_DEF) != 0 && (g_il_fl[ca] & IL_DEF) == 0 { j = cb; bound_j = ca }
+    else { return il_fail(22) }
+    if g_il_dc[j] != 2 || (g_il_fl[j] & IL_UFIRST) != 0 || (g_il_fl[j] & IL_OUT) != 0 { return il_fail(23) }
+    var pj: i64 = -1
+    var uj: i64 = -1
+    k = ho + 1
+    while k < be {
+        let inst = &g_ir[start + k]
+        if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == j {
+            if k < hi { pj = k } else { uj = k }
+        }
+        k += 1
+    }
+    if pj < 0 || uj < 0 || g_ir[start + pj].op != IROp.ConstI { return il_fail(24) }
+    if g_ir[start + uj].op != IROp.Add || g_ir[start + uj].a != j { return il_fail(25) }
+    let cj = g_ir[start + uj].b
+    if cj < 0 || cj >= vc0 || cj == j { return il_fail(26) }
+    // cj and bound_j are the same in every outer iteration: defined outside the body, or by one constant
+    if (g_il_fl[cj] & IL_DEF) != 0 && (g_il_dc[cj] != 1 || g_opt_is_const[cj] == 0 || g_opt_def_cnt[cj] != 1) { return il_fail(27) }
+
+    // the guard: a single compare of j (still its constant start) or of values defined outside the body
+    var gcmp: i64 = -1
+    var gop: i64 = 0
+    var gx: i64 = -1
+    var gy: i64 = -1
+    if gbr >= 0 {
+        let gc = g_ir[start + gbr].a
+        if gc < 0 || gc >= vc0 || g_il_dc[gc] != 1 || g_opt_def_cnt[gc] != 1 || g_opt_use_cnt[gc] != 1 { return il_fail(40) }
+        k = gbr - 1
+        while k > ho {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == gc { gcmp = k; break }
+            k -= 1
+        }
+        if gcmp < 0 || gcmp < pj { return il_fail(41) }
+        gop = g_ir[start + gcmp].op
+        gx = g_ir[start + gcmp].a
+        gy = g_ir[start + gcmp].b
+        if !(gop >= IROp.Eq && gop <= IROp.UGe) || gx < 0 || gy < 0 || gx >= vc0 || gy >= vc0 { return il_fail(42) }
+        if gx != j && (g_il_fl[gx] & IL_DEF) != 0 { return il_fail(43) }
+        if gy != j && (g_il_fl[gy] & IL_DEF) != 0 { return il_fail(43) }
+    }
+
+    // --- E. Kinds, compact indices ---
+    var nbd: i64 = 0
+    v = 0
+    while v < vc0 {
+        if (g_il_fl[v] & IL_DEF) != 0 { g_il_idx[v] = nbd; nbd += 1 }
+        v += 1
+    }
+    if nbd < 2 || nbd > 700 { return il_fail(28) }
+    il_ensure_b(nbd + 8)
+    var nce: i64 = 0
+    v = 0
+    while v < vc0 {
+        let c = g_il_idx[v]
+        if c >= 0 {
+            let f = g_il_fl[v]
+            g_il_bd[c] = v
+            g_il_lm[c] = -1
+            var kind: i64 = ILK_PRIV
+            if v == j || v == condi {
+                kind = ILK_INNER
+            } else if (f & IL_UFIRST) != 0 {
+                if (f & (IL_RP | IL_RL)) == 0 {
+                    kind = ILK_CHAIN
+                } else {
+                    kind = ILK_EARLY
+                    if nce >= 8 { return il_fail(29) }
+                    g_il_ce[nce] = v
+                    nce += 1
+                }
+            } else if g_il_dc[v] == 1 && g_opt_def_cnt[v] == 1 && g_opt_is_const[v] != 0 {
+                kind = ILK_CONST
+            } else if (f & IL_OUT) != 0 {
+                return il_fail(30)
+            }
+            g_il_bk[c] = kind
+            if kind == ILK_PRIV && (f & IL_LDEF) != 0 && (f & IL_RE) != 0 { g_il_fl[v] = g_il_fl[v] | IL_LOUT }
+        }
+        v += 1
+    }
+    // an early carried value must not be defined inside L (that would be a dependence through the inner loop)
+    var ei: i64 = 0
+    while ei < nce {
+        if (g_il_fl[g_il_ce[ei]] & IL_LDEF) != 0 { return il_fail(31) }
+        ei += 1
+    }
+
+    // --- F. Replay slice for the early carried values ---
+    var nsl: i64 = 0
+    ei = 0
+    while ei < nce {
+        let x = g_il_ce[ei]
+        var pl: i64 = -1
+        k = ho + 1
+        while k < bo {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == x { pl = k }
+            k += 1
+        }
+        if pl < 0 || (pl >= hi && pl <= be) { return il_fail(32) }
+        var already: bool = false
+        var si: i64 = 0
+        while si < nsl { if g_il_sl[si] == pl { already = true }; si += 1 }
+        if !already {
+            if nsl >= 16 { return il_fail(33) }
+            if !il_slice_closure(start, ho, hi, be, vc0, pl, &nsl) { return il_fail(34) }
+        }
+        ei += 1
+    }
+    // sort the slice by position (insertion sort)
+    var si2: i64 = 1
+    while si2 < nsl {
+        let key = g_il_sl[si2]
+        var sj = si2 - 1
+        while sj >= 0 && g_il_sl[sj] > key { g_il_sl[sj + 1] = g_il_sl[sj]; sj -= 1 }
+        g_il_sl[sj + 1] = key
+        si2 += 1
+    }
+
+    // --- G. Cost model: dependence-chain latency of L against its issue-width bound ---
+    var uops: i64 = 0
+    k = hi + 1
+    while k < be {
+        let inst = &g_ir[start + k]
+        if inst.op != IROp.Nop {
+            if inst.a >= 0 && inst.a < vc0 { g_il_tm[inst.a] = 0 }
+            if inst.b >= 0 && inst.b < vc0 { g_il_tm[inst.b] = 0 }
+            if inst.sret >= 0 && inst.sret < vc0 { g_il_tm[inst.sret] = 0 }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc0 { g_il_tm[inst.aux] = 0 }
+            if inst_has_vreg_dst(inst.op) && inst.dst >= 0 && inst.dst < vc0 { g_il_tm[inst.dst] = 0 }
+        }
+        k += 1
+    }
+    k = hi + 1
+    while k < be {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop {
+            var t_in: i64 = 0
+            if inst.a >= 0 && inst.a < vc0 && g_il_tm[inst.a] > t_in { t_in = g_il_tm[inst.a] }
+            if inst.b >= 0 && inst.b < vc0 && g_il_tm[inst.b] > t_in { t_in = g_il_tm[inst.b] }
+            if inst.sret >= 0 && inst.sret < vc0 && g_il_tm[inst.sret] > t_in { t_in = g_il_tm[inst.sret] }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && inst.aux < vc0 && g_il_tm[inst.aux] > t_in { t_in = g_il_tm[inst.aux] }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc0 {
+                g_il_tm[inst.dst] = t_in + il_lat(op, inst.tid, inst.imm)
+            }
+            if k != uj && k != cdi { uops += il_uops(op, inst.tid, inst.imm) }
+        }
+        k += 1
+    }
+    // the recurrence: the finish time of the values that go around the inner loop
+    var rec: i64 = 0
+    v = 0
+    while v < vc0 {
+        if (g_il_fl[v] & (IL_LDEF | IL_LUF)) == (IL_LDEF | IL_LUF) && v != j {
+            if g_il_tm[v] > rec { rec = g_il_tm[v] }
+        }
+        v += 1
+    }
+    if g_il_force == 0 && rec < 4 { return il_fail(35) }
+    var width: i64 = 4
+    if g_target_arch == ARCH_AARCH64 { width = 3 }
+    if uops < 1 { uops = 1 }
+    let ratio100 = rec * width * 100 / uops
+    var uf: i64 = 0
+    if g_il_force == 2 || g_il_force == 4 {
+        uf = g_il_force
+    } else if ratio100 >= 260 {
+        uf = 4
+    } else if ratio100 >= 140 {
+        uf = 2
+    }
+    if uf < 2 { return il_fail(36) }
+
+    // --- H. Register budget: shared values once, per-copy values uf times ---
+    // Exact liveness over the one-block loop L, walking back from the back edge. The values live around the
+    // back edge are those L reads before it writes them; values only P or E touch can be spilled at no cost in L.
+    var gpr_budget: i64 = 11
+    var xmm_budget: i64 = 13
+    if g_target_arch == ARCH_AARCH64 { gpr_budget = 20; xmm_budget = 28 }
+    var niv: i64 = 0
+    v = 0
+    while v < vc0 {
+        let f = g_il_fl[v]
+        if (f & IL_RL) != 0 && niv < 160 {
+            let c = g_il_idx[v]
+            if c < 0 || g_il_bk[c] != ILK_CONST {
+                g_il_iv_vr[niv] = v
+                var lv: i64 = 0
+                if (f & IL_LDEF) == 0 || (f & IL_LUF) != 0 || (f & IL_LOUT) != 0 || (f & IL_OUT) != 0 { lv = 1 }
+                g_il_iv_lv[niv] = lv
+                g_il_tm[v] = niv        // vreg -> interval slot
+                niv += 1
+            } else {
+                g_il_tm[v] = -1
+            }
+        } else if v < vc0 {
+            g_il_tm[v] = -1
+        }
+        v += 1
+    }
+    var peak_g: i64 = 0
+    var peak_x: i64 = 0
+    var peak_sh_g: i64 = 0
+    var peak_sh_x: i64 = 0
+    var p = be - 1
+    while p > hi {
+        let qi = &g_ir[start + p]
+        if qi.op != IROp.Nop {
+            // live after p
+            var ii: i64 = 0
+            var pass: i64 = 0
+            while pass < 2 {
+                var live_g: i64 = 0
+                var live_x: i64 = 0
+                var sh_g: i64 = 0
+                var sh_x: i64 = 0
+                ii = 0
+                while ii < niv {
+                    if g_il_iv_lv[ii] != 0 {
+                        let vv = g_il_iv_vr[ii]
+                        let c = g_il_idx[vv]
+                        let isx = il_vreg_xmm(fi, vv)
+                        var sh: bool = c < 0
+                        if c >= 0 && (g_il_bk[c] == ILK_CHAIN || g_il_bk[c] == ILK_INNER) { sh = true }
+                        if isx { live_x += 1; if sh { sh_x += 1 } } else { live_g += 1; if sh { sh_g += 1 } }
+                    }
+                    ii += 1
+                }
+                if live_g > peak_g { peak_g = live_g; peak_sh_g = sh_g }
+                if live_x > peak_x { peak_x = live_x; peak_sh_x = sh_x }
+                if pass == 0 {
+                    // step over p: kill its definition, then make its operands live
+                    if inst_has_vreg_dst(qi.op) && qi.dst >= 0 && qi.dst < vc0 && g_il_tm[qi.dst] >= 0 { g_il_iv_lv[g_il_tm[qi.dst]] = 0 }
+                    if qi.a >= 0 && qi.a < vc0 && g_il_tm[qi.a] >= 0 { g_il_iv_lv[g_il_tm[qi.a]] = 1 }
+                    if qi.b >= 0 && qi.b < vc0 && g_il_tm[qi.b] >= 0 { g_il_iv_lv[g_il_tm[qi.b]] = 1 }
+                    if qi.sret >= 0 && qi.sret < vc0 && g_il_tm[qi.sret] >= 0 { g_il_iv_lv[g_il_tm[qi.sret]] = 1 }
+                    if inst_uses_aux_vreg(qi) && qi.aux >= 0 && qi.aux < vc0 && g_il_tm[qi.aux] >= 0 { g_il_iv_lv[g_il_tm[qi.aux]] = 1 }
+                }
+                pass += 1
+            }
+        }
+        p -= 1
+    }
+    var press_ok: bool = false
+    while uf >= 2 && !press_ok {
+        // shared values are held once, everything else once per copy
+        let need_g = peak_sh_g + uf * (peak_g - peak_sh_g)
+        let need_x = peak_sh_x + uf * (peak_x - peak_sh_x)
+        if need_g <= gpr_budget && need_x <= xmm_budget { press_ok = true } else if g_il_force == 2 || g_il_force == 4 { press_ok = true } else { uf = uf / 2 }
+    }
+    if !press_ok || uf < 2 { return il_fail(37) }
+    let U = uf
+
+    // --- I. Trip count: a constant count that U divides needs no guard and no remainder ---
+    var mode: i64 = 0          // 0 runtime guards + remainder, 1 exact constant, 2 constant with remainder
+    var iv0: i64 = 0
+    var iv0_known: bool = false
+    var pi = ho - 1
+    while pi >= 0 && g_ir[start + pi].op == IROp.Nop { pi -= 1 }
+    if pi >= 0 && g_ir[start + pi].op == IROp.ConstI && g_ir[start + pi].dst == iv { iv0 = g_ir[start + pi].imm; iv0_known = true }
+    var bound_c: i64 = 0
+    var bound_known: bool = false
+    if g_opt_def_cnt[bound] == 1 && g_opt_is_const[bound] != 0 { bound_c = g_opt_cval[bound]; bound_known = true }
+    var lim_c: i64 = 0
+    var guard_true: bool = gbr < 0
+    if gbr >= 0 {
+        // statically true when both operands are known: j starts at the constant pj, the other is a single-def constant
+        var xv: i64 = 0
+        var yv: i64 = 0
+        var kx: bool = false
+        var ky: bool = false
+        if gx == j { xv = g_ir[start + pj].imm; kx = true } else if g_opt_def_cnt[gx] == 1 && g_opt_is_const[gx] != 0 { xv = g_opt_cval[gx]; kx = true }
+        if gy == j { yv = g_ir[start + pj].imm; ky = true } else if g_opt_def_cnt[gy] == 1 && g_opt_is_const[gy] != 0 { yv = g_opt_cval[gy]; ky = true }
+        if kx && ky { guard_true = il_cmp_eval(gop, xv, yv) }
+    }
+    if iv0_known && bound_known && guard_true {
+        let lim_ok = iv0 > -4611686018427387904 && iv0 < 4611686018427387904 && bound_c > -4611686018427387904 && bound_c < 4611686018427387904
+        if lim_ok {
+            var n: i64 = 1
+            if bound_c > iv0 { n = (bound_c - iv0 + step - 1) / step }
+            if n < U { return il_fail(38) }
+            lim_c = bound_c - (U - 1) * step
+            if n % U == 0 { mode = 1 } else { mode = 2 }
+        }
+    }
+
+    // --- J. Emit ---
+    var vc = vc0
+    var lc = lc0
+    let l_jam   = lc; lc += 1
+    let l_in    = lc; lc += 1
+    let l_after = lc; lc += 1
+    opt_ensure_lbl_cap(lc + 8)
+    opt_ensure_vreg_cap(vc0 + U * nbd + 96)
+    il_ensure_m(U * nbd + 8)
+    var u: i64 = 0
+    while u < U {
+        var c: i64 = 0
+        while c < nbd {
+            let kd = g_il_bk[c]
+            if u == 0 || kd == ILK_CONST || kd == ILK_CHAIN || kd == ILK_INNER {
+                g_il_map[u * nbd + c] = g_il_bd[c]
+            } else if kd == ILK_EARLY {
+                g_il_map[u * nbd + c] = -1
+            } else {
+                g_il_map[u * nbd + c] = vc
+                vc += 1
+            }
+            c += 1
+        }
+        u += 1
+    }
+    // the loops this rewrite leaves are not for the unrollers or for this pass to take again
+    il_ensure_d(lc + 8)
+    g_il_dn[lo] = 1; g_il_dn[li] = 1; g_il_dn[l_jam] = 1; g_il_dn[l_in] = 1; g_il_dn[l_after] = 1
+    g_lp_done[lo] = 1
+    g_lp_done[li] = 1
+    g_lp_done[l_jam] = 1
+    g_lp_done[l_in] = 1
+    g_lp_done[l_after] = 1
+
+    let new_start = g_ir_cnt
+    // prefix
+    k = 0
+    while k < ho {
+        if g_ir[start + k].op != IROp.Nop { il_emit_plain(start, k) }
+        k += 1
+    }
+    // preheader
+    let lim = vc; vc += 1
+    if mode == 0 {
+        let c_mn = vc; vc += 1
+        ir_emit(IROp.ConstI, c_mn, -1, -1, -4611686018427387904, TID_I64)
+        let c_ok = vc; vc += 1
+        ir_emit(IROp.SGe, c_ok, bound, c_mn, 0, TID_BOOL)
+        ir_emit(IROp.BrZ, -1, c_ok, -1, lo, TID_BOOL)
+        let c_um = vc; vc += 1
+        ir_emit(IROp.ConstI, c_um, -1, -1, (U - 1) * step, TID_I64)
+        ir_emit(IROp.Sub, lim, bound, c_um, 0, TID_I64)
+        let c_g = vc; vc += 1
+        ir_emit(IROp.SLt, c_g, iv, lim, 0, TID_BOOL)
+        ir_emit(IROp.BrZ, -1, c_g, -1, lo, TID_BOOL)
+        if gbr >= 0 {
+            // the inner-loop guard, evaluated once with j at its start value: when it fails the original loop runs
+            let t_j = vc; vc += 1
+            ir_emit(IROp.ConstI, t_j, -1, -1, g_ir[start + pj].imm, g_ir[start + pj].tid)
+            var ex = gx
+            var ey = gy
+            if ex == j { ex = t_j }
+            if ey == j { ey = t_j }
+            let t_g = vc; vc += 1
+            ir_emit(gop, t_g, ex, ey, 0, g_ir[start + gcmp].tid)
+            ir_emit(IROp.BrZ, -1, t_g, -1, lo, TID_BOOL)
+        }
+    } else {
+        ir_emit(IROp.ConstI, lim, -1, -1, lim_c, TID_I64)
+    }
+    ir_emit(IROp.Label, l_jam, -1, -1, 0, TID_VOID)
+
+    // copy 0 reads the live values; rebuild the start value of every early carried vreg for copies 1..U-1
+    ei = 0
+    while ei < nce {
+        let c = g_il_idx[g_il_ce[ei]]
+        g_il_map[c] = g_il_ce[ei]
+        ei += 1
+    }
+    u = 1
+    while u < U {
+        var c: i64 = 0
+        while c < nbd { g_il_lm[c] = -1; c += 1 }
+        var si: i64 = 0
+        while si < nsl {
+            il_emit_replay(start, g_il_sl[si], u - 1, nbd, vc0, &vc)
+            si += 1
+        }
+        ei = 0
+        while ei < nce {
+            let cx = g_il_idx[g_il_ce[ei]]
+            g_il_map[u * nbd + cx] = g_il_lm[cx]
+            ei += 1
+        }
+        u += 1
+    }
+    // P of every copy
+    u = 0
+    while u < U {
+        k = ho + 1
+        while k < hi {
+            let op = g_ir[start + k].op
+            if op != IROp.Nop && k != gbr {
+                var skip: bool = false
+                if u > 0 && inst_has_vreg_dst(op) && g_ir[start + k].dst >= 0 {
+                    let c = g_il_idx[g_ir[start + k].dst]
+                    if c >= 0 && (g_il_bk[c] == ILK_CONST || g_il_bk[c] == ILK_INNER) { skip = true }
+                }
+                if !skip { il_emit_copy(start, k, u, nbd, vc0) }
+            }
+            k += 1
+        }
+        u += 1
+    }
+    // the jammed inner loop: the copies advance in lockstep
+    ir_emit(IROp.Label, l_in, -1, -1, 0, TID_VOID)
+    k = hi + 1
+    while k < be {
+        let op = g_ir[start + k].op
+        if op == IROp.Nop || k == cdi { k += 1; continue }
+        if k == uj {
+            il_emit_plain(start, k)
+            k += 1
+            continue
+        }
+        u = 0
+        while u < U {
+            var skip: bool = false
+            if u > 0 && inst_has_vreg_dst(op) && g_ir[start + k].dst >= 0 {
+                let c = g_il_idx[g_ir[start + k].dst]
+                if c >= 0 && g_il_bk[c] == ILK_CONST { skip = true }
+            }
+            if !skip { il_emit_copy(start, k, u, nbd, vc0) }
+            u += 1
+        }
+        k += 1
+    }
+    il_emit_plain(start, cdi)
+    ir_emit(IROp.BrNZ, -1, condi, -1, l_in, TID_BOOL)
+    // E of every copy, in the original order
+    u = 0
+    while u < U {
+        k = be + 1
+        while k < bo {
+            let op = g_ir[start + k].op
+            if op != IROp.Nop && k != cdo && k != gsk {
+                var skip: bool = false
+                if u > 0 && inst_has_vreg_dst(op) && g_ir[start + k].dst >= 0 {
+                    let c = g_il_idx[g_ir[start + k].dst]
+                    if c >= 0 && g_il_bk[c] == ILK_CONST { skip = true }
+                }
+                if !skip { il_emit_copy(start, k, u, nbd, vc0) }
+            }
+            k += 1
+        }
+        u += 1
+    }
+    // the last copy holds the carried values for the next jammed iteration
+    ei = 0
+    while ei < nce {
+        let x = g_il_ce[ei]
+        let cx = g_il_idx[x]
+        var pl: i64 = -1
+        k = ho + 1
+        while k < bo {
+            let inst = &g_ir[start + k]
+            if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && inst.dst == x { pl = k }
+            k += 1
+        }
+        let dt = md_def_dt(&g_ir[start + pl])
+        ir_emit(IROp.Mov, x, g_il_map[(U - 1) * nbd + cx], -1, 0, dt)
+        ei += 1
+    }
+    let c_l = vc; vc += 1
+    ir_emit(IROp.SLt, c_l, iv, lim, 0, TID_BOOL)
+    ir_emit(IROp.BrNZ, -1, c_l, -1, l_jam, TID_BOOL)
+    // remainder
+    if mode == 0 {
+        let c_r = vc; vc += 1
+        ir_emit(IROp.SLt, c_r, iv, bound, 0, TID_BOOL)
+        ir_emit(IROp.BrZ, -1, c_r, -1, l_after, TID_BOOL)
+    }
+    if mode != 1 {
+        k = ho
+        while k <= bo {
+            if g_ir[start + k].op != IROp.Nop { il_emit_plain(start, k) }
+            k += 1
+        }
+    }
+    if mode == 0 { ir_emit(IROp.Label, l_after, -1, -1, 0, TID_VOID) }
+    // suffix
+    k = bo + 1
+    while k < cnt {
+        if g_ir[start + k].op != IROp.Nop { il_emit_plain(start, k) }
+        k += 1
+    }
+    g_funcs[fi].ir_start = new_start
+    g_funcs[fi].ir_count = g_ir_cnt - new_start
+    g_funcs[fi].vreg_count = vc
+    g_funcs[fi].label_count = lc
+    g_stat_il_loops += 1
+    if U == 2 { g_stat_il_u2 += 1 } else { g_stat_il_u4 += 1 }
+    return 1
+}
+
+// One rewrite per call: find the first loop nest that qualifies.
+@inline(never)
+fn il_once(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let lc    = g_funcs[fi].label_count
+    if opt_build_lbl_info(fi) == 0 { return 0 }
+    var li: i64 = 0
+    while li < lc {
+        if g_lp_refs[li] == 1 && g_il_dn[li] == 0 {
+            let hi = g_lp_pos[li]
+            let be = g_lp_maxj[li]
+            if hi >= 0 && be > hi + 5 && be - hi <= 170 && g_ir[start + be].op == IROp.BrNZ && g_ir[start + be].imm == li {
+                if il_body_pure(start, hi, be) {
+                    var lo: i64 = -1
+                    var best: i64 = 999999999
+                    var l2: i64 = 0
+                    while l2 < lc {
+                        if l2 != li && g_lp_refs[l2] == 1 && g_il_dn[l2] == 0 {
+                            let h2 = g_lp_pos[l2]
+                            let b2 = g_lp_maxj[l2]
+                            if h2 >= 0 && h2 < hi && b2 > be && g_ir[start + b2].op == IROp.BrNZ && g_ir[start + b2].imm == l2 {
+                                if b2 - h2 < best { best = b2 - h2; lo = l2 }
+                            }
+                        }
+                        l2 += 1
+                    }
+                    if lo >= 0 {
+                        g_il_dn[li] = 1
+                        g_il_dn[lo] = 1
+                        let r = il_try(fi, lo, li)
+                        if r > 0 { return r }
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    return 0
+}
+
+// Entry point: interleave independent iterations of the loop nests of `fi`. Returns the number of loops rewritten.
+fn opt_interleave_fn(fi: i64) -> i64 {
+    if g_il_force == 1 { return 0 }
+    if g_opt_level < 2 || g_opt_size != 0 { return 0 }
+    if g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let cnt = g_funcs[fi].ir_count
+    let lc  = g_funcs[fi].label_count
+    if cnt < 24 || lc < 2 || cnt > 8000 { return 0 }
+    opt_ensure_lbl_cap(lc + 16)
+    let du_prev = g_du_valid_fi
+    var z: i64 = 0
+    il_ensure_d(lc + 16)
+    while z < lc + 16 { g_il_dn[z] = 0; z += 1 }
+    var done: i64 = 0
+    var it: i64 = 0
+    while it < 3 {
+        let r = il_once(fi)
+        if r == 0 { break }
+        ir_reclaim_old()
+        done += r
+        it += 1
+    }
+    // The def/use counts were recomputed for the unchanged IR: leave the caller's validity state as it was
+    if done == 0 { g_du_valid_fi = du_prev }
+    return done
+}
