@@ -903,6 +903,20 @@ fn ma_scan_fnptr_concurrent(in_ind: *i64, has_spawn_f: *i64, in_prove: *i64) {
     sys_munmap(seen as *u8, n * sizeof(i64))
 }
 
+// Heap allocation `a` of this function is now reachable from another thread. So is every allocation whose address
+// was stored into it earlier (hid_edge[a] bit j = allocation j was stored into allocation a).
+fn ma_hid_publish(hid_esc: *i64, hid_edge: *u64, a: i64) {
+    if a < 0 || a >= 64 { return }
+    if hid_esc[a] != 0 { return }
+    hid_esc[a] = 1
+    let m = hid_edge[a]
+    var j: i64 = 0
+    while j < 64 {
+        if (m & (1u64 << (j as u64))) != 0 { ma_hid_publish(hid_esc, hid_edge, j) }
+        j += 1
+    }
+}
+
 fn audit_concurrency() {
     g_ma_prog_mt = 0
     g_ma_tsan_elide_hb = 0
@@ -1418,8 +1432,9 @@ fn audit_concurrency() {
 
         var active_thr_live: i64 = 0
         var hid_esc: [64]i64
+        var hid_edge: [64]u64
         var h0: i64 = 0
-        while h0 < 64 { hid_esc[h0] = 0; h0 += 1 }
+        while h0 < 64 { hid_esc[h0] = 0; hid_edge[h0] = 0u64; h0 += 1 }
         var next_hid: i64 = 0
 
         v = 0
@@ -1576,10 +1591,19 @@ fn audit_concurrency() {
                         if g_ma_vreg_aid[inst.b] >= 0 { g_ma_cur_rlo[dst_sl] = g_ma_vreg_aid[inst.b] }
                         if g_ma_vreg_is_lea[inst.b] == 1 && g_ma_vreg_sslot[inst.b] >= 0 { g_ma_cur_rhi[dst_sl] = g_ma_vreg_sslot[inst.b] }
                     } else if g_ma_vreg_loc[inst.a] != 0 && g_ma_vreg_aid[inst.b] >= 0 && g_ma_vreg_aid[inst.b] < 64 {
-                        hid_esc[g_ma_vreg_aid[inst.b]] = 1
+                        ma_hid_publish(&hid_esc[0], &hid_edge[0], g_ma_vreg_aid[inst.b])
+                    }
+                    // Address of allocation b stored into allocation a: if a is (or later becomes) shared, so is b
+                    let sa = g_ma_vreg_aid[inst.a]; let sb = g_ma_vreg_aid[inst.b]
+                    if sa >= 0 && sa < 64 && sb >= 0 && sb < 64 {
+                        hid_edge[sa] = hid_edge[sa] | (1u64 << (sb as u64))
+                        if hid_esc[sa] != 0 { ma_hid_publish(&hid_esc[0], &hid_edge[0], sb) }
                     }
                 }
                 if (op == IROp.Load || op == IROp.LoadIdx) && inst.dst >= 0 && inst.a >= 0 {
+                    // A pointer read from memory has lost its allocation identity: in a program that runs threads it may
+                    // name an object some thread can reach (stored there before the object was handed to a thread).
+                    if g_ma_vreg_loc[inst.a] == 0 && type_is_ptr(inst.tid) { g_ma_vreg_loc[inst.dst] = 1 }
                     if g_ma_vreg_loc[inst.a] != 0 && type_is_ptr(inst.tid) {
                         g_ma_vreg_loc[inst.dst] = 1
                         // Track *T field loaded from param struct (e.g. c.mtx, c.scnt) as distinct pointee object (tag=4)
@@ -1748,7 +1772,7 @@ fn audit_concurrency() {
                             if ctx_hid < 0 { ctx_hid = g_ma_cur_rlo[ctx_lsl] }
                             if g_ma_cur_rhi[ctx_lsl] >= 0 { ctx_lsl = g_ma_cur_rhi[ctx_lsl] }
                         }
-                        if ctx_hid >= 0 && ctx_hid < 64 { hid_esc[ctx_hid] = 1 }
+                        ma_hid_publish(&hid_esc[0], &hid_edge[0], ctx_hid)
                     }
                     if sk == 1 && st_cnt < 32 {
                         var tsl: i64 = -1
@@ -1836,7 +1860,7 @@ fn audit_concurrency() {
                         shid = g_ma_cur_rlo[g_ma_vreg_sslot[vv]]
                     }
                     if shid >= 0 {
-                        if shid < 64 { hid_esc[shid] = 1 }
+                        ma_hid_publish(&hid_esc[0], &hid_edge[0], shid)
                         if !is_checked_send && chan_sent_cnt < 32 {
                             chan_sent_hid[chan_sent_cnt] = shid
                             chan_sent_line[chan_sent_cnt] = inst.line
@@ -1880,8 +1904,14 @@ fn audit_concurrency() {
                 acnt = 0
                 if (role == AllocRole.Alloc || role == AllocRole.Realloc) && inst.dst >= 0 {
                     let nh = next_hid; next_hid += 1
-                    g_ma_vreg_aid[inst.dst] = nh
-                    g_ma_vreg_loc[inst.dst] = 0
+                    if nh < 64 {
+                        g_ma_vreg_aid[inst.dst] = nh
+                        g_ma_vreg_loc[inst.dst] = 0
+                    } else {
+                        // Past the tracking table: nothing records whether this allocation is handed to a thread
+                        g_ma_vreg_aid[inst.dst] = -1
+                        g_ma_vreg_loc[inst.dst] = 1
+                    }
                 } else if inst.dst >= 0 {
                     g_ma_vreg_aid[inst.dst] = -1
                     if type_is_ptr(inst.tid) { g_ma_vreg_loc[inst.dst] = 1 } else { g_ma_vreg_loc[inst.dst] = 0 }
