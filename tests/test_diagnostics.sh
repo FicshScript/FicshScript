@@ -818,6 +818,61 @@ fn main() -> i64 {
     return (f(4) + t + g) & 127
 }
 EOF
+# Loop headers that hold a struct literal (its `{` is not the loop body) or a bracketed index. The rule is decided
+# by the loop stack while the deferred body is lowered, not by looking at the tokens, so these are accepted ...
+cat > "$TMP/u8_hdr_ok.fsc" << 'EOF'
+struct Cfg { n: i64 }
+var g: i64 = 0
+fn f(n: i64) -> i64 {
+    let tab: [4]i64 = [1, 2, 3, 4]
+    defer {
+        var t: i64 = 0
+        while t < Cfg { n: 5 }.n {
+            t += 1
+            if t == 3 { break }
+        }
+        for i in 0..Cfg { n: 4 }.n {
+            if i == 1 { continue }
+            g += i
+        }
+        for j in 0..tab[Cfg { n: 2 }.n] {
+            if j == 2 { break }
+            g += 100
+        }
+        g += t
+    }
+    return n
+}
+fn main() -> i64 {
+    let r = f(0)
+    return (r + g) & 127
+}
+EOF
+# ... and a `break` after such loops, with no loop around it inside the body, is still the one error, on its own line.
+cat > "$TMP/u8_hdr_bad.fsc" << 'EOF'
+struct Cfg { n: i64 }
+fn f(n: i64) -> i64 {
+    var g: i64 = 0
+    while g < n {
+        defer {
+            var t: i64 = 0
+            while t < Cfg { n: 5 }.n { t += 1 }
+            for i in 0..Cfg { n: 2 }.n { g += i }
+            if t > 1 { continue }
+        }
+        g += 1
+    }
+    return g
+}
+fn main() -> i64 { return f(2) }
+EOF
+run_check_json 0 "$TMP/u8_hdr_ok.fsc"
+run_check_json 1 "$TMP/u8_hdr_bad.fsc"
+assert_json "u8_hdr_bad" '
+assert len(diags) == 1, diags
+d = diags[0]
+assert d["line"] == 9 and span_text(d) == "continue" and "must target a loop inside the defer body" in d["message"], d
+'
 for f in u8_return u8_break u8_continue_after_loop u8_return_in_inner_loop u8_single_stmt; do
     run_check_json 1 "$TMP/$f.fsc"
     assert_json "$f" '
@@ -852,6 +907,12 @@ for m in off fast verified strict full; do
     rc=$?
     set -e
     [ "$rc" -eq 51 ] || fail "u8_ok --memory=$m: expected exit 51, got $rc"
+    "$FICSHC" -O2 --memory=$m -o "$TMP/u8_hdr_$m" "$TMP/u8_hdr_ok.fsc" > "$TMP/out" 2> "$TMP/err" || fail "u8_hdr_ok --memory=$m: compile"
+    set +e
+    "$TMP/u8_hdr_$m"
+    rc=$?
+    set -e
+    [ "$rc" -eq 80 ] || fail "u8_hdr_ok --memory=$m: expected exit 80, got $rc"
 done
 # Two violations in two functions are both reported (recovery continues after the first).
 cat > "$TMP/u8_two.fsc" << 'EOF'
