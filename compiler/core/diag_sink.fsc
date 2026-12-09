@@ -1,0 +1,297 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Frontend diagnostic sink and virtual-EOF recovery state.
+//
+// Every lexer and frontend error (`die_span`) is recorded here. Inside a function body the first error is
+// recorded, the token cursor is moved to end-of-tokens so every parser loop unwinds through its normal returns
+// (virtual EOF), and later errors in the same body are suppressed; `lower_from` then skips the body by brace
+// matching and lowers the next function (see stmt.fsc). Errors anywhere else stay fatal: they are flushed
+// together with everything recorded so far, and the compiler exits.
+//
+// Recorded diagnostics are flushed no later than the end of the function that raised them (in practice at the
+// first error), so a crash in a later function cannot swallow them. Each flush sorts its batch with a stable
+// merge sort on a host-independent key (canonical file path, line, column, message, end position) and folds
+// duplicates on a fingerprint over the same fields, including the column: two distinct errors on one line do not
+// fold, one error reported once per generic instantiation does. The fold also covers everything printed by
+// earlier flushes. `--max-errors=N` (default 20; 0 = unlimited) caps the number of printed errors; `N = 1` keeps
+// the original behaviour exactly (no recovery, the first error is printed and the compiler exits).
+
+struct SinkDiag {
+    file: *const u8,
+    rpath: *const u8,    // canonical file path (src_path_real(file)), "" when there is no file
+    line: i64,
+    col: i64,
+    eline: i64,
+    ecol: i64,
+    msg: *const u8,      // msg and txt are not copied (msg may point into g_ib): sink_report flushes before
+    txt: *const u8,      // the reporting code can reuse either buffer
+    tlen: i64,
+    inst: i64,           // generic instance being lowered when it was reported (g_cur_inst), for its notes
+    hash: u64,           // fingerprint over (rpath, line, col, eline, ecol, msg)
+}
+
+var g_fe_max_errors: i64 = 20   // --max-errors=N; 0 = unlimited, 1 = first error is fatal (no recovery)
+var g_fe_in_fn: i64 = 0         // 1 while lowering a function body that can recover
+var g_fe_poison: i64 = 0        // 1 after the first error in the current body (cursor is at end-of-tokens)
+var g_fe_poison_hits: i64 = 0   // errors suppressed in the current body (runaway guard)
+
+var g_sink: *SinkDiag           // pending (not yet printed) diagnostics
+var g_sink_cap: i64 = 0
+var g_sink_cnt: i64 = 0
+
+var g_sink_done: *SinkDiag      // printed diagnostics (fold history)
+var g_sink_done_cap: i64 = 0
+var g_sink_done_cnt: i64 = 0
+var g_sink_ht: *i64             // open-addressing table of (index + 1) into g_sink_done
+var g_sink_ht_mask: i64 = 0
+
+var g_sink_printed: i64 = 0     // unique errors printed
+var g_sink_capped: i64 = 0      // 1 once the --max-errors limit was reached
+
+fn sink_cstr_cmp(a: *const u8, b: *const u8) -> i64 {
+    var i: i64 = 0
+    loop {
+        let ca = a[i] as i64
+        let cb = b[i] as i64
+        if ca != cb { return ca - cb }
+        if ca == 0 { return 0 }
+        i += 1
+    }
+    return 0
+}
+
+fn sink_fp_mix(h: u64, v: i64) -> u64 {
+    return (h ^ (v as u64)) * 0x100000001b3u64
+}
+
+// Fingerprint over the host-independent fields; the column and end position are part of it.
+fn sink_fingerprint(d: *SinkDiag) -> u64 {
+    var h = fnv1a(d.rpath, cstr_len(d.rpath))
+    h = sink_fp_mix(h, d.line)
+    h = sink_fp_mix(h, d.col)
+    h = sink_fp_mix(h, d.eline)
+    h = sink_fp_mix(h, d.ecol)
+    h = sink_fp_mix(h, fnv1a(d.msg, cstr_len(d.msg)) as i64)
+    return h
+}
+
+fn sink_same(a: *SinkDiag, b: *SinkDiag) -> bool {
+    if a.hash != b.hash { return false }
+    if a.line != b.line || a.col != b.col || a.eline != b.eline || a.ecol != b.ecol { return false }
+    if sink_cstr_cmp(a.rpath, b.rpath) != 0 { return false }
+    return sink_cstr_cmp(a.msg, b.msg) == 0
+}
+
+// Total order: canonical file path, line, column, message, then the end position.
+fn sink_cmp(a: *SinkDiag, b: *SinkDiag) -> i64 {
+    let c = sink_cstr_cmp(a.rpath, b.rpath)
+    if c != 0 { return c }
+    if a.line != b.line { return a.line - b.line }
+    if a.col != b.col { return a.col - b.col }
+    let m = sink_cstr_cmp(a.msg, b.msg)
+    if m != 0 { return m }
+    if a.eline != b.eline { return a.eline - b.eline }
+    return a.ecol - b.ecol
+}
+
+fn sink_reserve(n: i64) {
+    if n > g_sink_cap {
+        g_sink = mmap_grow_buf(g_sink as *u8, g_sink_cap, sizeof(SinkDiag), n, &g_sink_cap) as *SinkDiag
+    }
+}
+
+// Stable bottom-up merge sort of a[0..n): O(n log n), no recursion.
+fn sink_sort(a: *SinkDiag, n: i64) {
+    if n < 2 { return }
+    let tmp = mmap_alloc_buf(n, sizeof(SinkDiag)) as *SinkDiag
+    var src = a
+    var dst = tmp
+    var width: i64 = 1
+    while width < n {
+        var lo: i64 = 0
+        while lo < n {
+            var mid = lo + width
+            if mid > n { mid = n }
+            var hi = lo + 2 * width
+            if hi > n { hi = n }
+            var i = lo
+            var j = mid
+            var k = lo
+            while i < mid && j < hi {
+                if sink_cmp(&src[j], &src[i]) < 0 {
+                    dst[k] = src[j]
+                    j += 1
+                } else {
+                    dst[k] = src[i]
+                    i += 1
+                }
+                k += 1
+            }
+            while i < mid { dst[k] = src[i]; i += 1; k += 1 }
+            while j < hi { dst[k] = src[j]; j += 1; k += 1 }
+            lo += 2 * width
+        }
+        let t = src
+        src = dst
+        dst = t
+        width *= 2
+    }
+    if src != a {
+        var q: i64 = 0
+        while q < n { a[q] = src[q]; q += 1 }
+    }
+    sys_munmap(tmp as *u8, align_up(n * sizeof(SinkDiag), 4096))
+}
+
+fn sink_ht_rebuild(new_len: i64) {
+    g_sink_ht = mmap_alloc_buf(new_len, sizeof(i64)) as *i64
+    g_sink_ht_mask = new_len - 1
+    var i: i64 = 0
+    while i < g_sink_done_cnt {
+        var s = (g_sink_done[i].hash as i64) & g_sink_ht_mask
+        while g_sink_ht[s] != 0 { s = (s + 1) & g_sink_ht_mask }
+        g_sink_ht[s] = i + 1
+        i += 1
+    }
+}
+
+// True if an identical diagnostic (same fingerprint) was already printed.
+fn sink_seen(d: *SinkDiag) -> bool {
+    if g_sink_ht == null { return false }
+    var s = (d.hash as i64) & g_sink_ht_mask
+    while g_sink_ht[s] != 0 {
+        if sink_same(&g_sink_done[g_sink_ht[s] - 1], d) { return true }
+        s = (s + 1) & g_sink_ht_mask
+    }
+    return false
+}
+
+fn sink_remember(d: *SinkDiag) {
+    if g_sink_done_cnt >= g_sink_done_cap {
+        g_sink_done = mmap_grow_buf(g_sink_done as *u8, g_sink_done_cap, sizeof(SinkDiag), g_sink_done_cnt + 1, &g_sink_done_cap) as *SinkDiag
+    }
+    g_sink_done[g_sink_done_cnt] = d[0]
+    g_sink_done_cnt += 1
+    if g_sink_ht == null || g_sink_done_cnt * 2 > g_sink_ht_mask + 1 {
+        var nl: i64 = 256
+        if g_sink_ht != null { nl = (g_sink_ht_mask + 1) * 2 }
+        let old = g_sink_ht
+        let old_len = g_sink_ht_mask + 1
+        sink_ht_rebuild(nl)
+        if old != null { sys_munmap(old as *u8, align_up(old_len * sizeof(i64), 4096)) }
+        return
+    }
+    var s = (d.hash as i64) & g_sink_ht_mask
+    while g_sink_ht[s] != 0 { s = (s + 1) & g_sink_ht_mask }
+    g_sink_ht[s] = g_sink_done_cnt
+}
+
+fn sink_push(file: *const u8, line: i64, col: i64, eline: i64, ecol: i64, msg: *const u8, txt: *const u8, tlen: i64) {
+    sink_reserve(g_sink_cnt + 1)
+    let d = &g_sink[g_sink_cnt]
+    d.file = file
+    d.rpath = ""
+    if file != null { d.rpath = src_path_real(file) }
+    d.line = line
+    d.col = col
+    d.eline = eline
+    d.ecol = ecol
+    d.msg = msg
+    d.txt = txt
+    d.tlen = tlen
+    d.inst = g_cur_inst
+    d.hash = sink_fingerprint(d)
+    g_sink_cnt += 1
+}
+
+// Sort, fold and print the pending diagnostics, up to the --max-errors limit. Never exits.
+fn sink_flush() {
+    if g_sink_cnt == 0 { return }
+    sink_sort(g_sink, g_sink_cnt)
+    var i: i64 = 0
+    while i < g_sink_cnt {
+        let d = &g_sink[i]
+        if !sink_seen(d) {
+            if g_fe_max_errors != 0 && g_sink_printed >= g_fe_max_errors {
+                g_sink_capped = 1
+                break
+            }
+            let saved_inst = g_cur_inst
+            g_cur_inst = d.inst
+            die_span_print(d.file, d.line, d.col, d.eline, d.ecol, d.msg, d.txt, d.tlen)
+            g_cur_inst = saved_inst
+            sink_remember(d)
+            g_sink_printed += 1
+            if g_fe_max_errors != 0 && g_sink_printed >= g_fe_max_errors { g_sink_capped = 1 }
+        }
+        i += 1
+    }
+    g_sink_cnt = 0
+}
+
+// Flush and exit with status 1. Prints the "N error(s)" summary when more than one error was reported (a single
+// error prints exactly the one diagnostic line), and a limit note when --max-errors stopped the run.
+fn sink_exit() {
+    sink_flush()
+    if g_sink_printed >= 2 {
+        if g_diag_json != 0 {
+            if g_sink_capped != 0 {
+                diag_json("note", "too_many_errors", null as *const u8, 0, 0, 0, 0, "stopped at the --max-errors limit")
+                print_cstr("}\n")
+            }
+        } else {
+            eprint_cstr("ficshc: ")
+            eprint_i64(g_sink_printed)
+            eprint_cstr(" error(s)")
+            if g_sink_capped != 0 { eprint_cstr(" (stopped at the --max-errors limit)") }
+            eprint_cstr("\n")
+        }
+    }
+    sys_exit(1)
+}
+
+// Flush at a function boundary; stop the compile once the --max-errors limit is reached.
+fn sink_checkpoint() {
+    sink_flush()
+    if g_sink_capped != 0 { sink_exit() }
+}
+
+// Called for every lexer and frontend error.
+fn sink_report(file: *const u8, line: i64, col: i64, eline: i64, ecol: i64, msg: *const u8, txt: *const u8, tlen: i64) {
+    if g_fe_poison != 0 {
+        // A later error in a body that already failed: suppress it and keep the cursor at end-of-tokens.
+        g_tok_pos = g_tok_cnt
+        g_fe_poison_hits += 1
+        if g_fe_poison_hits > 100000 { sink_exit() }
+        return
+    }
+    sink_push(file, line, col, eline, ecol, msg, txt, tlen)
+    if g_fe_in_fn != 0 && g_fe_max_errors != 1 {
+        g_fe_poison = 1
+        g_fe_poison_hits = 0
+        g_tok_pos = g_tok_cnt
+        sink_checkpoint()
+        return
+    }
+    sink_exit()
+}
+
+// Call right before a die whose continuation would touch invalid state (an out-of-bounds table index or array
+// store after a limit check): that error is reported, then the compiler stops as it did before recovery existed.
+fn fe_fatal() {
+    g_fe_in_fn = 0
+}
+
+// Abandon the current body without a new diagnostic (it used something whose error was already reported).
+fn sink_poison_silently() {
+    if g_fe_in_fn != 0 && g_fe_poison == 0 && g_fe_max_errors != 1 {
+        g_fe_poison = 1
+        g_fe_poison_hits = 0
+        g_tok_pos = g_tok_cnt
+    }
+}
