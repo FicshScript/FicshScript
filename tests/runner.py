@@ -280,6 +280,8 @@ def run_declarative_test(
     expect_ir = dirs.get("EXPECT_IR", "")
     forbid_ir = dirs.get("FORBID_IR", "")
     expect_opt_rpt = dirs.get("EXPECT_OPT_REPORT", "")
+    # EXPECT_OPT_REPORT_<MODE> (e.g. EXPECT_OPT_REPORT_STRICT) replaces EXPECT_OPT_REPORT for that memory mode only
+    expect_opt_rpt_mode = {k[len("EXPECT_OPT_REPORT_"):].lower(): v for k, v in dirs.items() if k.startswith("EXPECT_OPT_REPORT_")}
     use_strict_comp = dirs.get("USE_STRICT_COMPILER", "0") == "1"
     max_rss = 0
 
@@ -403,7 +405,7 @@ def run_declarative_test(
                             if kind == "ir_check":
                                 if expect_ir or forbid_ir:
                                     c.append("--dump-ir=post")
-                                if expect_opt_rpt:
+                                if expect_opt_rpt or mode in expect_opt_rpt_mode:
                                     c.append("--opt-report")
                             c.extend(extra_flags)
                             c.extend([src_path, "-o", binp])
@@ -418,8 +420,9 @@ def run_declarative_test(
                                 return finish(False, f"IR_CHECK [{opt} {mode}] missing {expect_ir}", " ".join(c))
                             if forbid_ir and match_spec(comp_out, forbid_ir):
                                 return finish(False, f"IR_CHECK [{opt} {mode}] forbidden pattern matched: {forbid_ir}", " ".join(c))
-                            if expect_opt_rpt and not match_spec(comp_out, expect_opt_rpt):
-                                return finish(False, f"OPT_REPORT [{opt} {mode}] missing {expect_opt_rpt}", " ".join(c))
+                            opt_rpt_spec = expect_opt_rpt_mode.get(mode, expect_opt_rpt)
+                            if opt_rpt_spec and not match_spec(comp_out, opt_rpt_spec):
+                                return finish(False, f"OPT_REPORT [{opt} {mode}] missing {opt_rpt_spec}", " ".join(c))
 
                             if audit_isa:
                                 audit_cmd = [sys.executable, os.path.join(ROOT, "tests", "tools", "audit_binaries.py")]
