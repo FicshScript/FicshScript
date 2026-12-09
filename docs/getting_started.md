@@ -25,13 +25,13 @@ cd FicshScript
 
 If you already have a local previous `ficshc` binary, pass it directly (`./build.sh /path/to/ficshc`). The compiled binary lands at `./build/ficshc`.
 
-To run the full regression suite locally (takes ~20-30 seconds):
+To run the full 13-step regression, adversarial, proof-soundness, and stress suite locally on Linux (takes several minutes; on macOS, use `./build.sh --fetch` and `./tests/build_macos_suite.sh`):
 
 ```bash
 ./tests/run_all.sh
 ```
 
-Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fsc` file, the directory containing the `ficshc` executable, and its parent directory (so `import std.io` works without extra flags in both release bundles and repository checkouts).
+Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fsc` file, the directory containing the `ficshc` executable, its parent directory, and `<parent>/share/ficshscript` (so `import std.io` works without extra flags in release bundles, repository checkouts, and system installs).
 
 Note on file extensions: FicshScript source files use `.fsc`. The legacy `.fs` extension (which clashes with F#) is still accepted for existing code, both for files on the command line and for imported modules, but each build that loads one prints a single warning such as `ficshc warning: 12 source files use the legacy .fs extension (first: src/main.fs); rename to .fsc, the recommended extension`. When `m.fsc` and `m.fs` sit in the same directory, `import m` loads `m.fsc`.
 
@@ -172,7 +172,7 @@ fn main() -> i64 {
 }
 ```
 
-Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. Enums evaluate to `i64` constants. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
+Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. `return e` evaluates `e` (copying aggregate return values) before pending defers run, and `return` or an outer `break`/`continue` inside a `defer` body is a compile error. Enums evaluate to `i64` constants. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
 
 ## 5. Structs, Unions, Slices, and Function Pointers
 
@@ -235,7 +235,7 @@ fn main() -> i64 {
 
 ## 6. Generics and Qualified Imports
 
-Structs and functions support monomorphized type parameters with `[T]`. Generic function calls infer `[T]` automatically from their arguments whenever every type parameter appears in the parameter list; explicit `[T]` remains accepted and is required on generic struct types/literals (`Pair[A, B]`) and return-only generic calls.
+Structs and functions support monomorphized type parameters with `[T]`. Generic function calls infer `[T]` automatically from their arguments whenever every type parameter appears in the parameter list; explicit `[T]` remains accepted and is required on generic struct types/literals (`Pair[A, B]`) and return-only generic calls. Generic templates are also checked once with placeholder types where they are written, even when uninstantiated. Imports are not transitive: each file must `import` every module whose names it uses directly.
 
 ```ficsh
 import std.io as io
@@ -446,7 +446,7 @@ fn main() -> i64 {
 }
 ```
 
-Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@rdtsc()`, `@stack_ptr()`, `@umulhi(a, b)`, `@trap()`, `@bswap32(x)`, `@bswap64(x)`, `@popcnt(x)` (`x86-64-v2+` or baseline AArch64), `@lzcnt(x)` and `@tzcnt(x)` (`x86-64-v3+` or baseline AArch64), `@sqrt(x)`, `@fma(a, b, c)`. x86-64-only: `@cpuid`, `@xgetbv`, `@bsr`, `@bsf`, `asm { db ... }`. AArch64-only: `asm { dw ... }`.
+Portable intrinsics across x86-64 and AArch64: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@rdtsc()`, `@stack_ptr()`, `@umulhi(a, b)`, `@trap()`, `@bswap32(x)`, `@bswap64(x)`, `@popcnt(x)` (`x86-64-v2+` or baseline AArch64), `@lzcnt(x)` and `@tzcnt(x)` (`x86-64-v3+` or baseline AArch64), `@sqrt(x)`, `@fma(a, b, c)`. x86-64-only: `@cpuid`, `@xgetbv`, `@bsr`, `@bsf`, `@rep_movsb`, `@rep_stosb`, `asm { db ... }`. AArch64-only: `asm { dw ... }`.
 
 ## 11. Multithreading
 

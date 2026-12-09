@@ -9,7 +9,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 - `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (99 `.fsc` files across 13 subsystem directories; 95 active per host build via `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
-- `benchmarks/`: Benchmark suite (`run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
+- `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
 - `scripts/package_release.sh`: Release archive packager for all 5 native host platforms.
 - `PREV_RELEASE`: Previous versioned `ficshc` release used by `./build.sh --fetch`.
 

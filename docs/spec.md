@@ -29,7 +29,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
 | Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
 | Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
-| Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params) | instantiated per concrete type tuple |
+| Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params, max nesting depth 64) | instantiated per concrete type tuple; templates also checked once with placeholder types |
 | Function pointers | `fn(T1, T2) -> Ret` (structural type checking; inline `@alloc`/`@free`/`@consume`/`@realloc` ownership effects) | `8/8` |
 | Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked) | `8/8` |
 
@@ -48,14 +48,14 @@ Pointer, slice, and conversion rules:
 
 - Top-level declarations: `import`, `const`, `var` (explicit `: Type` required, initializer strictly type-checked), `type`, `enum`, `struct`, `union`, `extern "<lib>" fn ...` (named parameters required), `fn`, and `when` blocks.
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
-- Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level value of the same name (`fn`, `extern fn`, generic `fn`, `const`, global `var`) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; types and qualified `mod.name` are unaffected).
+- Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression position (`fn`, `extern fn`, generic `fn`, `const`, global `var`, struct/union literal head, enum name, or module alias) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; type annotations and qualified `mod.name` where `mod` is not shadowed are unaffected).
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
 - Statements: `let` (initializer required), `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through).
 - `defer` statements run last-in first-out when their scope ends, at a `break` / `continue` that leaves their scope, and at `return`. Two rules fix what a `return` and a deferred statement can see of each other:
   - **U6, the return value is captured first.** `return e` evaluates `e` before any pending `defer` runs. For a scalar that is its value. For an aggregate (struct, union, array or slice) it is a copy of the whole value, taken at the `return`. A deferred statement can therefore neither change the returned value nor invalidate it: after `defer heap_free(p); return *p` the caller gets the contents `*p` had when `return` ran. The pointee of an aggregate return is read (a use-after-free or out-of-bounds read there is an error like any other read), and only the pointers stored inside the value leave with it.
   - **U8, no control flow out of a defer body.** `return` is a compile error anywhere inside a `defer`. `break` and `continue` are compile errors unless they target a loop that starts inside the same `defer` body. The message is `control flow cannot leave a defer body: ...`. This is a static rejection in every tier, including `--memory=off`.
-- Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`).
+- Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`). Generic instantiations may nest at most 64 deep (`generic instantiation depth limit (64) exceeded`), and errors inside generic instances include `note: in instantiation of ...` chains. Every generic template is also checked once with opaque placeholder types after lowering (including under `--check`) to catch `T`-independent errors even when uninstantiated.
 
 ### Attributes & Inline Contracts
 
@@ -95,7 +95,7 @@ Untaken `when` branches are lexically skipped: imports inside them are not loade
 
 ### Intrinsics (`@name(...)`) and Raw `asm`
 
-- Hardware & system intrinsics: `@rdtsc()`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@pause()`, `@nop()`, `@trap()`, `@mfence()`, `@lfence()`, `@sfence()`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`, `@popcnt(x: u64) -> u64`, `@lzcnt(x: u64) -> u64`, `@tzcnt(x: u64) -> u64`, `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out) -> i64`, `@xgetbv(xcr) -> u64`, `@syscall(num, ...) -> i64`, `@sqrt(x)`, `@fma(a, b, c)`.
+- Hardware & system intrinsics: `@rdtsc()`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@pause()`, `@nop()`, `@trap()`, `@mfence()`, `@lfence()`, `@sfence()`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`, `@popcnt(x: u64) -> u64`, `@lzcnt(x: u64) -> u64`, `@tzcnt(x: u64) -> u64`, `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out) -> i64`, `@xgetbv(xcr) -> u64`, `@rep_movsb(dst: *u8, src: *const u8, len: u64)` and `@rep_stosb(dst: *u8, val: u8, len: u64)` (x86-64 only, runtime-checked in checked modes), `@syscall(num, ...) -> i64`, `@sqrt(x)`, `@fma(a, b, c)`.
 - Polymorphic atomics (11 intrinsics with explicit contextual ordering tags `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`): `@atomic_load`, `@atomic_store`, `@atomic_xchg`, `@atomic_cas`, `@atomic_cas_val`, `@atomic_fetch_add`, `@atomic_fetch_sub`, `@atomic_fetch_and`, `@atomic_fetch_or`, `@atomic_fetch_xor`, `@atomic_fence`.
 - Raw machine-code escape hatch: `asm { db 0x90, ... }` (x86-64 bytes) and `asm { dw 0xD503201F, ... }` (AArch64 32-bit instruction words).
 
@@ -131,7 +131,7 @@ Calling convention details:
 - Unions on SysV AMD64 follow the same rule: every member sits at offset 0, an eightbyte is SSE only when every member overlapping it is SSE, so a union of `f32`/`f64` members travels in `xmm` registers and any integer member makes the eightbyte integer.
 - Internal functions (not marked `@export`, never named by a function pointer, no `@abi` override, not `main`) use a compiler-owned convention for aggregate parameters when every call to them is direct: on x86-64 Linux and macOS, aggregates of up to 64 bytes whose last eightbyte is 1, 2, 4 or 8 bytes are passed in `rdi/rsi/rdx/rcx/r8/r9` and `xmm0..xmm7` by eightbyte class instead of in memory. Extern functions, function pointers, `@export` functions and `--shared` entry points keep the C ABI exactly.
 - Microsoft x64: first 4 positional slots in `rcx/rdx/r8/r9` or `xmm0..xmm3`, mandatory 32-byte shadow space, callee-saved `xmm6..xmm15` (low 128 bits). Aggregates of 1, 2, 4, or 8 bytes pass/return in GPR; all other sizes pass by hidden pointer copy and return via hidden `sret` in `rcx`.
-- AAPCS64 and DarwinARM64: integers in `x0..x7`, FP/NEON in `v0..v7`, hidden `sret` in `x8`, `x18` strictly reserved (never allocated or touched). Homogeneous float/vector aggregates (1..4 elements) pass/return in `v0..v7`; non-HFA <= 16 bytes pass in GPRs; larger pass by pointer. On DarwinARM64, variadic arguments are passed on the stack (8-byte aligned, `f32` promoted to `f64`) and spilled fixed stack arguments are naturally packed.
+- AAPCS64 and DarwinARM64: integers in `x0..x7`, FP/NEON in `v0..v7`, hidden `sret` in `x8`, `x18` strictly reserved (never allocated or touched). Homogeneous float/vector aggregates (1..4 elements; unions classified by their largest member) pass/return in `v0..v7`; non-HFA <= 16 bytes pass in GPRs; larger pass by pointer. On DarwinARM64, variadic arguments are passed on the stack (8-byte aligned, `f32` promoted to `f64`) and spilled fixed stack arguments are naturally packed.
 
 ## 5. CPU Profiles (`--cpu=*`)
 
@@ -172,10 +172,10 @@ Optimization levels are independent of `--memory=*` and `--cpu=*`. Runtime check
 | Flag | Intended Use | Passes Enabled |
 |---|---|---|
 | `-O0` | Fast compile, direct debugging | No IR optimization passes, no register allocation. |
-| `-O1` | Lightweight optimization | `mem2reg`, constant folding, copy propagation, DCE, CSE, local check elimination, linear-scan RA. |
-| `-O2` (default) | General performance | `-O1` plus SROA, Phase 1.5 and Phase 2 cost-aware inlining, dominator-tree GVN, load forwarding, self tail-recursion elimination, IPCP, SIB folding, branchless if-conversion (`Select`), 1-LEA dense `match` jump tables, loop inversion, guarded-preheader LICM and invariant/spatial check hoisting, speculative range versioning, exact 64-bit constant div/mod lowering, loop auto-vectorization + 4-lane SLP vectorization (SSE2, AVX2, or NEON with runtime alias guards and scalar remainder), bounded unrolling & unroll-and-jam, call-graph DCE with demand runtime synthesis, loop-weighted RA with coalescing, loop alignment, and out-of-line cold trap stubs. |
+| `-O1` | Lightweight optimization | `mem2reg`, constant folding, copy propagation, DCE, CFG cleanup, SIB address folding, local check elimination, linear-scan RA. |
+| `-O2` (default) | General performance | `-O1` plus SROA, Phase 1.5 and Phase 2 cost-aware inlining, CSE & dominator-tree GVN, load forwarding, self tail-recursion elimination, IPCP, branchless if-conversion (`Select`), 1-LEA dense `match` jump tables, loop inversion, guarded-preheader LICM and invariant/spatial check hoisting, speculative range versioning, exact 64-bit constant div/mod lowering, loop auto-vectorization + `f64x2` and 4-lane SLP vectorization (SSE2, AVX2, or NEON with runtime alias guards and scalar remainder), bounded unrolling, unroll-and-jam, outer-iteration loop interleaving (`--interleave`), multi-def cleanup, call-graph DCE with demand runtime synthesis, loop-weighted RA with coalescing, loop alignment, and out-of-line cold trap stubs. |
 | `-O3` | Higher throughput | `-O2` plus larger inlining budget and bounded 4x loop unrolling. |
-| `-Os` | Balanced binary size | `-O1` plus SROA, DomTree GVN, small-callee inlining, branchless if-conversion, 1-LEA jump tables, and SIB folding; skips code-expanding loop inversion, div lowering, unrolling, auto-vectorization, and loop padding. |
+| `-Os` | Balanced binary size | `-O1` plus SROA, CSE & DomTree GVN, small-callee inlining, branchless if-conversion, and 1-LEA jump tables; skips IPCP, code-expanding loop inversion, LICM/speculative versioning, div lowering, unrolling, auto-vectorization, SLP, interleaving, and loop padding. |
 | `-Oz` | Minimum binary size | Minimal size-preserving passes (`@inline(always)` only), 1-byte function packing, and stripped `.symtab`/COFF symbols (Android keeps section headers as required by Bionic). |
 
 Floating-point optimizations preserve strict IEEE-754 rounding by default. FMA contraction and relaxed FP rewrites require `--fast-math` (and hardware FMA support on the target profile).
@@ -194,7 +194,8 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --cpu=baseline                x86-64: SSE/SSE2/SSE3 (2008+); aarch64: ARMv8.0-A
   --cpu=x86-64-v2               x86-64 + SSSE3, SSE4.1, SSE4.2, POPCNT, CMPXCHG16B
   --cpu=x86-64-v3               x86-64 + AVX, AVX2, FMA, BMI1/BMI2, LZCNT, F16C
-  --cpu=lse                     aarch64 + ARMv8.1-A LSE atomics (aliases: armv8.1-a, apple-m1)
+  --cpu=lse                     aarch64 + ARMv8.1-A LSE atomics (alias: armv8.1-a)
+  --cpu=apple-m1                aarch64 + ARMv8.1-A LSE + `isb` pause hint
   --cpu=native                  Detect host CPU capabilities
   -O0 / -O1 / -O2 / -O3         Optimization level (default: -O2)
   -Os / -Oz                     Optimize for executable size
@@ -215,12 +216,13 @@ ficshc [options] file1.fsc [file2.fsc ...]
   -Wmem-unchecked-alloc         Warn when dereferencing @alloc/@realloc without null check
   --dump-ir[=pre|post|all]      Dump architecture-independent IR to stderr
   --dump-asm                    Dump per-function machine code bytes and sizes
-  --check                       Check syntax, types, and memory audit without codegen
+  --check                       Check syntax, types, generic templates, and memory audit without codegen
   --diagnostics=json            Emit diagnostics as JSON lines to stdout
   --max-errors=N                Report up to N frontend errors (default 20; 0 = unlimited; 1 = stop at the first)
   --time-passes                 Print per-pass compilation timings
   --opt-report                  Print optimization and register-allocation counts
   --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
+  --audit-stats                 Print deterministic static memory audit work & cap counters
   -I <dir>                      Add module import search directory
   --version / -V / -h / --help  Print version or usage
 ```

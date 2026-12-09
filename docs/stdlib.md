@@ -27,7 +27,7 @@ import std.mem as mem
 
 ## `std.os`
 
-Low-level OS primitives backed by direct syscalls on Linux/Android, `libSystem.B.dylib` on macOS, and `kernel32.dll` on Windows.
+Low-level OS primitives backed by direct syscalls on Linux (and Android, where `os_page_size` calls Bionic `libc.so` `getpagesize`), `libSystem.B.dylib` on macOS, and `kernel32.dll` on Windows.
 
 ### Constants
 
@@ -84,7 +84,7 @@ Fields: `data: *u8`, `len: i64`, `cap: i64`.
 |---|---|
 | `strbuf_init(sb: *StrBuf, initial_cap: i64)` | Allocates backing storage (minimum 32 bytes) and NUL-terminates it. |
 | `strbuf_free(sb: *StrBuf)` | Frees backing storage and resets fields. |
-| `strbuf_reserve(sb: *StrBuf, extra: i64)` | Grows capacity geometrically to fit at least `extra` additional bytes plus NUL. |
+| `strbuf_reserve(sb: *StrBuf, extra: i64)` | Grows capacity geometrically to fit at least `extra` additional bytes plus NUL (traps with allocation-size overflow in checked modes if the size overflows). |
 | `strbuf_push_byte(sb: *StrBuf, b: u8)` | Appends one byte and preserves NUL termination. |
 | `strbuf_push_cstr(sb: *StrBuf, s: *const u8)` | Appends a NUL-terminated string. |
 | `strbuf_push_i64(sb: *StrBuf, v: i64)` | Formats and appends signed decimal `v`. |
@@ -122,10 +122,10 @@ Thread-safe PageMap slab heap allocator with OS-TLS `ThreadHeap` owner-only recl
 
 | Signature | Behavior |
 |---|---|
-| `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (returns `null` on OS allocation failure; sizes `< 16` round up to 16-byte class; unproven allocations are deterministically zeroed in `--memory=fast` and non-`uninit` checked modes). |
-| `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8` | Allocates `size` zero-initialized bytes (marked initialized for `--sanitize=uninit` / `--memory=strict` checks). |
+| `heap_alloc(size: i64) -> @alloc("heap", size) *u8` | Allocates `size` bytes (traps with allocation-size overflow if `size < 0` or `size > 2^48` in checked modes; returns `null` under `--memory=off` or on OS allocation failure; sizes `< 16` round up to 16-byte class; unproven allocations are deterministically zeroed in `--memory=fast` and non-`uninit` checked modes). |
+| `heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8` | Allocates `size` zero-initialized bytes (same size-overflow trap rules as `heap_alloc`; marked initialized for `--sanitize=uninit` / `--memory=strict` checks). |
 | `heap_free(@free("heap") ptr: *u8)` | Frees a block from `heap_alloc`/`heap_alloc_zeroed`/`heap_realloc` (`null` is a no-op). Cross-thread frees are supported via owner-only slab reclamation. |
-| `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Resizes `ptr` to `new_size` (in-place/mremap fast paths when valid, otherwise allocates, copies `min(old_req, new_size)` bytes, and frees `ptr`). If `ptr == null`, acts as `heap_alloc`. |
+| `heap_realloc(ptr: *u8, new_size: i64) -> @realloc("heap", ptr, new_size) *u8` | Resizes `ptr` to `new_size` (traps on `new_size < 0` or `> 2^48` in checked modes; uses in-place/`mremap` fast paths in `off`/`fast` or when proven unaliased, and moves to a fresh block in `verified`/`strict`/`provenance`/`tsan`/`full`, copying `min(old_req, new_size)` bytes and freeing `ptr`). If `ptr == null`, acts as `heap_alloc`. |
 | `mem_enable_mt()` | Enables allocator and runtime-verifier MT synchronization. Called automatically by `thread_spawn*` and pre-enabled in `--shared` libraries. Call once before external C/FFI threads invoke FicshScript code. |
 | `mem_is_mt() -> bool` | Reports whether multithreaded mode is active (always `false` under `--single-threaded`). |
 | `checked_mul_i64(a: i64, b: i64) -> i64` / `checked_add_i64(a: i64, b: i64) -> i64` | Non-negative overflow-checked size math (traps with allocation-size overflow in checked modes, or returns `-1` under `--memory=off`). |
@@ -136,10 +136,10 @@ Fields: `base: *u8`, `pos: i64`, `cap: i64`.
 
 | Signature | Behavior |
 |---|---|
-| `arena_init(@region_init a: *Arena, cap: i64)` | Maps a backing buffer of `cap` bytes via `os_mmap`. |
+| `arena_init(@region_init a: *Arena, cap: i64)` | Maps a backing buffer of `cap` bytes via `os_mmap` (traps with allocation-size overflow if `cap < 0` or `> 2^48` in checked modes). |
 | `arena_destroy(@region_destroy a: *Arena)` | Unmaps the backing buffer and clears fields. |
 | `arena_reset(@region_reset a: *Arena)` | Resets `pos = 0` in O(1) without releasing the buffer. |
-| `arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8` | Bumps `pos` to `align` and returns `size` bytes, or `null` if out of space. |
+| `arena_push(a: *Arena, size: i64, align: i64) -> @region_alloc(a, size) *u8` | Bumps `pos` to `align` and returns `size` bytes (traps on `size < 0` or `> 2^48` in checked modes; returns `null` if `align > 2^30` or out of space). |
 
 ### Generational Pool (`struct Pool[T]`, `struct Handle[T]`)
 
@@ -149,7 +149,7 @@ O(1) intrusive-freelist generational handle pool with parity generations (odd = 
 
 | Signature | Behavior |
 |---|---|
-| `pool_init[T](p: *Pool[T], cap: i64)` | Allocates a fixed-capacity pool of `cap` slots. |
+| `pool_init[T](p: *Pool[T], cap: i64)` | Allocates a fixed-capacity pool of `cap` slots (traps with allocation-size overflow in checked modes if `cap < 0`, `cap > 2^31 - 1`, or backing byte size overflows; leaves `cap == 0` on `cap == 0` or allocation failure). |
 | `pool_destroy[T](p: *Pool[T])` | Frees backing arrays and resets `cap`/`count`. |
 | `pool_insert[T](p: *Pool[T], val: T) -> Handle[T]` | Inserts `val` into the first free slot; returns `{ idx: 0, gen: 0 }` if full. |
 | `pool_get[T](p: *Pool[T], h: Handle[T]) -> *T` | Returns `*T` if `h` is live and matches the slot generation, else `null`. |
@@ -173,7 +173,7 @@ Generic value containers backed by `std.mem`. Generic type parameters are inferr
 
 ### Empty Containers and Allocation Failure
 
-- **Failed `*_init` allocation (every mode, including `--memory=off`):** `vec_init`, `ring_init`, and `map_init` leave an empty container with `cap == 0`. Check `cap == 0` to detect the failure. `vec_push` tries to grow such a `Vec` again. `ring_push`/`ring_pop` and `map_put`/`map_get` return `false` without touching memory. Calling the `*_free` function is still required and safe.
+- **Failed `*_init` allocation (every mode, including `--memory=off`):** `vec_init`, `ring_init`, and `map_init` leave an empty container with `cap == 0` on OS allocation failure (note: in checked modes, overflowing `cap * sizeof(T)` or `cap_pow2 > 2^40` traps with allocation-size overflow, exit `134`, via `checked_mul_i64`; under `--memory=off`, those also leave `cap == 0`). Check `cap == 0` to detect failure. `vec_push` tries to grow such a `Vec` again. `ring_push`/`ring_pop` and `map_put`/`map_get` return `false` without touching memory. Calling the `*_free` function is still required and safe.
 - **Fatal errors:** a `vec_push` that cannot grow the buffer (every mode) and `vec_pop` on an empty `Vec` (checked modes) print `ficsh runtime trap [std.collections]: <reason>` to stderr and exit with code `134`, the same status as runtime memory traps. They never return, so a failed check cannot fall through to an out-of-bounds read or write. The reasons are `vec_push: out of memory growing Vec` and `vec_pop on empty Vec`.
 
 `--memory=off` has no `vec_pop` check, like every other runtime check in that mode: the caller must guarantee `v.len > 0`. Popping an empty `Vec` there sets `len` to `-1`, and the next `vec_push` writes `v.data[-1]`, in front of the buffer, where `--memory=off` keeps the allocator's inline block header. The out-of-memory abort is not a check on the caller's code: it replaces the old silent return when the allocator reports failure. It sits in the out-of-line growth path, so the `vec_push` fast path is unchanged.
@@ -224,7 +224,7 @@ Constants: `MATH_PI: f64`, `MATH_TAU: f64`, `MATH_HALF_PI: f64`, `MATH_INV_TAU: 
 | `abs_i64(x: i64) -> i64`, `abs_f64(x: f64) -> f64`, `abs_f32(x: f32) -> f32` | Absolute value. |
 | `clamp_f64(x: f64, lo: f64, hi: f64) -> f64`, `clamp_f32(x: f32, lo: f32, hi: f32) -> f32` | Clamps `x` to `[lo, hi]`. |
 | `floor_f64(x: f64) -> f64` | Largest integral `f64` <= `x`. Returns `x` unchanged when `abs(x) >= 2^52`, `+/-inf` or NaN. |
-| `sin_f64(x_in: f64) -> f64`, `cos_f64(x: f64) -> f64` | 11th-order Taylor sine and cosine (absolute error < 6e-8) with exact Payne-Hanek range reduction for `abs(x) >= 2^20`; NaN for `+/-inf` and NaN. |
+| `sin_f64(x_in: f64) -> f64`, `cos_f64(x_in: f64) -> f64` | Range-reduced sine and cosine: 3-part Cody-Waite reduction (119-bit `pi/2`) + Estrin minimax polynomial for `abs(x) < 2^19`, and exact Payne-Hanek range reduction for `abs(x) >= 2^19`; NaN for `+/-inf` and NaN. |
 | `dot_f32x4(a: f32x4, b: f32x4) -> f32` | 4-lane SIMD dot product (`f32x4.hadd(a * b)`). |
 | `struct Rng64 { state: u64 }` | PRNG state struct. |
 | `rng_init(r: *Rng64, seed: u64)` | Seeds xorshift64* (replaces seed `0` with a non-zero default). |
@@ -276,11 +276,11 @@ Atomics, OS threads, locks, channels, thread pool, and `parallel_for` across Lin
 
 ### Bounded Generic `Channel[T]`
 
-Fixed-capacity Vyukov MPMC ring-buffer channel with no per-message allocations.
+Cache-line-aligned (`@align(64)`) adaptive spin-mutex bounded ring-buffer channel with exact capacity `cap >= 1` in a single contiguous `buf: *T` and no per-message allocations.
 
 | Signature | Behavior |
 |---|---|
-| `chan_init[T](ch: *Channel[T], cap: i64) -> bool` | Allocates ring buffer of `cap` elements. |
+| `chan_init[T](ch: *Channel[T], cap: i64) -> bool` | Allocates ring buffer of `cap` elements (`1 <= cap <= 1073741824`; traps with allocation-size overflow in checked modes if `cap * sizeof(T)` overflows; returns `false` on invalid `ch`/`cap` or allocation failure). |
 | `chan_free[T](ch: *Channel[T])` | Frees buffer after all threads are done with the channel. |
 | `chan_close[T](ch: *Channel[T])` | Marks closed and wakes all waiting senders and receivers. |
 | `chan_send[T](ch: *Channel[T], val: T) -> bool` | Blocking send; returns `false` if closed. |

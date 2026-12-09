@@ -17,7 +17,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **No closures, lambdas, nested functions, tuples, destructuring, tagged unions, exceptions, `goto`, `do-while`, `switch`, `++`, `--`, `::`, `..=`, or ternary `?:`.**
 - **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms. Every `match` arm requires `{ ... }`.
 - **No mutating `let` bindings or dropping `const`.** `let` always requires `= expr` and is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
-- **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"`, and aggregate `.rodata` tables); use `let` inside functions.
+- **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"` and string constant aliases `const S2 = S`, and aggregate `.rodata` tables); use `let` inside functions.
 
 ## 2. Syntax, Precedence, and Quirks
 
@@ -27,7 +27,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 ### Comments and Separators
 - `// line comment` and non-nesting `/* block comment */`.
 - Semicolons `;` are optional statement separators (use `;` for multiple statements on one line).
-- Commas `,` are required between `struct`/`union`/`enum` fields/variants and struct literal fields. Optional trailing commas are accepted in `struct`/`union`/`enum` definitions, struct literals, parameter lists, call arguments, and generic type lists.
+- Commas `,` are required between `struct`/`union`/`enum` fields/variants, struct literal fields, and array literal elements. Optional trailing commas are accepted in `struct`/`union`/`enum` definitions, struct literals, array literals, parameter lists, call arguments, and generic type lists.
 - **Newline rules to respect:**
   1. Never start a wrapped expression line with binary `*` (`foo()\n*p = 1` splits into two statements). Put `*` at the end of the previous line.
   2. Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; use `defer { ... }` for multi-statement defers.
@@ -79,14 +79,14 @@ fn add(a: i64, b: i64) -> i64 { return a + b }
 fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
 ```
 
-- Local `var x: T` without initializer is **always zero-initialized**. `let` always requires `= expr`.
+- Local `var x: T` without initializer is **always zero-initialized**. `let` always requires `= expr`. A local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression and call position until the end of its block (a shadowing local in a constant expression is a compile error; type annotations are unaffected).
 - `if cond { ... } else if cond2 { ... } else { ... }` (braces required; parens around `cond` optional).
 - `while cond { ... }` and `loop { ... }` (infinite loop; does not fall through without `break`).
 - `for` loops:
   - Range: `for i in lo..hi [by step] [rev] { ... }` (`i: i64`, half-open `[lo, hi)`, positive `step`, `rev` visits the exact reverse sequence).
   - Collection (`[]T`, `[]const T`, or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On `[]const T` or immutable `let`/`const`/temporary arrays, `&x` binds `*const T`. To iterate a string literal, slice it explicitly: `for ch in "hi"[..] { ... }`.
 - `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: scalar integer equality only, constant patterns (`eval_const_expr`), braces required on every arm, evaluated top-to-bottom, no fallthrough, put `_` last.
-- `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
+- `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, union, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers
@@ -104,11 +104,11 @@ Attach directly above a top-level declaration:
 
 | Attribute | Applies To | Effect |
 |---|---|---|
-| `@packed` | `struct`, `union` | 1-byte field alignment, no tail padding |
-| `@align(N)` | `struct`, `union`, global `var` | Minimum alignment `N` |
+| `@packed` | `struct`, `union` (including generic) | 1-byte field alignment, no tail padding |
+| `@align(N)` | `struct`, `union` (including generic), global `var` | Minimum alignment `N` |
 | `@inline(always)`, `@inline(never)` | `fn`, generic `fn` | Controls inlining |
 | `@hot`, `@cold` | `fn` (non-generic) | Hints inliner budget |
-| `@abi("c" \| "sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Calling convention override |
+| `@abi("c" \| "sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, generic `fn`, `extern fn` | Calling convention override |
 | `@link_name("c_sym")` | `extern fn` only | Foreign symbol name |
 | `@export` | `fn` (non-generic) | Exports symbol in `.so` / `.dylib` (`--shared`) |
 | `@no_bounds_check` | `fn`, generic `fn` | Disables runtime slice/array bounds-check codegen in the function body |
@@ -152,7 +152,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 - Hardware ops:
   - Portable: `@nop()`, `@pause()`, `@mfence()`, `@lfence()`, `@sfence()`, `@trap()`, `@rdtsc() -> u64`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`.
   - Feature-gated on x86-64 (baseline on AArch64): `@popcnt(x: u64) -> u64` (`x86-64-v2+`), `@lzcnt(x: u64) -> u64` (`x86-64-v3+`), `@tzcnt(x: u64) -> u64` (`x86-64-v3+`).
-  - x86-64 only: `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out_u32_4) -> i64`, `@xgetbv(xcr) -> u64`.
+  - x86-64 only: `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out_u32_4) -> i64`, `@xgetbv(xcr) -> u64`, `@rep_movsb(dst: *u8, src: *const u8, len: u64)`, `@rep_stosb(dst: *u8, val: u8, len: u64)`.
 - Runtime verifier MT hook: `@rt_enable_mt()` (prefer `mem_enable_mt()` from `std.mem`, which enables both allocator and verifier).
 
 ### SIMD
@@ -160,7 +160,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 - Opt-in 256-bit (`--cpu=x86-64-v3` / AVX2 native only; compile error on baseline/v2/AArch64): `f32x8`, `i32x8`.
 - Construction: `T(e0, e1, ...)`, `T.splat(x)`, `T.load(ptr)` (unaligned-safe).
 - Store: `T.store(ptr, vec)`.
-- Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64), `u8x16.eq_mask(a, b) -> u32` (16-bit lane-equality bitmask, baseline SSE2/NEON).
+- Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64), `u8x16.min(a, b) -> u8x16`, `u8x16.eq_mask(a, b) -> u32` (16-bit lane-equality bitmask, baseline SSE2/NEON), `u8x16.eq_mask4(a, b) -> u64`.
 - Lane read: `v[const_idx]` (constant index only, read-only rvalue).
 
 ### Raw Machine Code (`asm { ... }`, statement only)
@@ -216,9 +216,10 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - Bytes/Strings: `mem_copy_bytes(dst: *u8, src: *const u8, len: i64)` (non-overlapping ranges only), `mem_move_bytes(dst: *u8, src: *const u8, len: i64)` (overlap-safe), `mem_set_bytes(dst: *u8, val: u8, len: i64)`, `mem_cmp_bytes(a: *const u8, b: *const u8, len: i64) -> i64`, `str_len(s: *const u8) -> i64`, `str_equal(a: *const u8, b: *const u8) -> bool`, `hash_fnv1a(p: *const u8, len: i64) -> u64`
 
 ### `std.collections`
-- `struct Vec[T] { data: *T, len: i64, cap: i64 }`: `vec_init[T](v, cap)`, `vec_free[T](v)`, `vec_push[T](v, item)`, `vec_pop[T](v) -> T`, `vec_slice[T](v) -> []T`
+- `struct Vec[T] { data: *T, len: i64, cap: i64 }`: `vec_init[T](v, cap)`, `vec_free[T](v)`, `vec_push[T](v, item)` (traps exit `134` on OOM), `vec_pop[T](v) -> T` (traps exit `134` if empty in checked modes), `vec_slice[T](v) -> []T`
 - `struct RingBuf[T] { data: *T, cap: i64, head: i64, tail: i64, len: i64 }`: `ring_init[T](r, cap)`, `ring_free[T](r)`, `ring_push[T](r, item) -> bool`, `ring_pop[T](r, out: *T) -> bool`
 - `struct MapKV[V] { key: i64, val: V }`, `struct MapI64[V] { kv: *MapKV[V], used: *u8, cap: i64, len: i64 }` (`used[i] == 0` empty, `0x80 | h2` non-zero occupied control tag for 16-way SIMD probing): `map_init[V](m, cap_pow2)`, `map_free[V](m)`, `map_put[V](m, key: i64, val: V) -> bool`, `map_get[V](m, key: i64, out: *V) -> bool`
+- Overflow note: in checked modes, overflowing backing sizes in `vec_init`, `ring_init`, `map_init`, `pool_init`, `arena_init`, `arena_push`, `heap_alloc*`/`heap_realloc`, or `chan_init` trap with allocation-size overflow (exit `134`).
 
 ### `std.math`
 - Constants: `MATH_PI`, `MATH_TAU`, `MATH_HALF_PI`, `MATH_INV_TAU`
@@ -241,6 +242,7 @@ Do not invent stdlib function names. Every public symbol in `std/` is listed bel
 - Pool: `tpool_init(tp, num_workers, queue_cap) -> bool`, `tpool_submit(tp, func: fn(*void), arg: *void) -> bool`, `tpool_try_submit(tp, func, arg) -> bool`, `tpool_wait_idle(tp)`, `tpool_destroy(tp)`, `parallel_for(tp, count, chunk, work: fn(i64, i64, *void), ctx: *void)`
 
 ### `std.net`
+- Constants & struct: `AF_INET`, `SOCK_STREAM`, `SOCK_DGRAM`, `SOL_SOCKET`, `SO_REUSEADDR`; `struct SockAddrIn` (platform-adjusted IPv4 address struct)
 - `net_init()`, `net_htons(v: u16) -> u16`, `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32`, `net_make_addr(ip: u32, port: u16) -> SockAddrIn`
 - `net_tcp_socket() -> i64`, `net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64`, `net_tcp_accept(listen_fd: i64) -> i64`, `net_tcp_connect(ip: u32, port: u16) -> i64`
 - `net_send(fd: i64, buf: *const u8, len: i64) -> i64`, `net_recv(fd: i64, buf: *u8, len: i64) -> i64`, `net_close(fd: i64)`
@@ -261,7 +263,7 @@ FicshScript is a **memory-verified** language (not fully memory-safe): raw point
    The static auditor understands `if p == null { return ... }` and `defer`, so early returns won't leak or warn.
 2. **Ownership-taking helpers need inline `@consume`:** Unannotated calls `helper(p)` are treated as non-consuming borrows. If `helper` frees `p` or takes ownership, annotate the parameter with `@consume` (`fn helper(@consume p: *u8)`) — do NOT use `@free` on wrappers that call `heap_free` internally, or `--memory=fast` will double-hook the free.
 3. **Custom low-level allocators need inline `@alloc` / `@free` / `@realloc`:** `fn my_alloc(n: i64) -> @alloc("dom", n) *u8`, `fn my_free(@free("dom") p: *u8)`, `fn my_realloc(p: *u8, n: i64) -> @realloc("dom", p, n) *u8`.
-4. **Lock wrappers need inline `@acquire("mutex")` / `@release("mutex")`:** `fn my_lock(@acquire("mutex") m: *MyMtx)`. Helpers that allocate into an out-parameter and return success or failure need no annotation.
+4. **Lock wrappers need inline `@acquire` / `@try_acquire` / `@release`:** `fn my_lock(@acquire("mutex") m: *MyMtx)` (kinds: `"mutex"`, `"spinlock"`, `"rwlock_rd"`, `"rwlock_wr"`). Helpers that allocate into an out-parameter and return success or failure need no annotation.
 5. **Never leave heap allocations unfreed at exit.** Under `--memory=fast`, even a clean `return 0` becomes exit code `134` with a leak report if any `heap_alloc` block is still live at process exit.
 6. **Pointer casts on `heap_alloc`:** `let arr = heap_alloc(n * sizeof(i64)) as *i64` -> free with `heap_free(arr as *u8)`.
 7. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
@@ -292,19 +294,20 @@ ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac
 ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64
 ficshc --target=aarch64-android --shared --soname libjni.so -O2 lib.fsc -o libjni.so
 
-# Check syntax, types, and memory audit without emitting a binary or needing main()
+# Check syntax, types, generic templates, and memory audit without emitting a binary or needing main()
 ficshc --check app.fsc
-ficshc --check --diagnostics=json app.fsc
+ficshc --check --diagnostics=json --max-errors=50 app.fsc
 
-# Inspect optimizer decisions, surviving memory checks, or IR when tuning
-ficshc -O2 --opt-report --time-passes app.fsc -o app
+# Inspect optimizer decisions, surviving memory checks, audit stats, or IR when tuning
+ficshc -O2 --opt-report --time-passes --audit-stats app.fsc -o app
+ficshc -O2 --interleave=auto --opt-report app.fsc -o app
 ficshc -O2 --memory=verified --mem-report=missed app.fsc -o app
 ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 
 Exit codes:
 - `ficshc` returns `0` on success, `1` on compile/CLI error.
-- Compiled binaries return `134` on any runtime memory trap (bounds, null deref, double/invalid free, exit leak, strict UAF/OOB, provenance escape) with the failure reason printed to stderr.
+- Compiled binaries return `134` on any runtime trap (bounds, null deref, allocation-size overflow, double/invalid free, exit leak, strict UAF/OOB, provenance escape, `vec_pop` on empty `Vec`, or `vec_push` OOM) with the failure reason printed to stderr.
 
 ## 8. Canonical Idioms
 

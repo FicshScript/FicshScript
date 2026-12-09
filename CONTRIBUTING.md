@@ -43,10 +43,12 @@ Pull requests targeting `main` must preserve these properties:
 
 ## 3. Local Verification
 
-Run the regression suite before opening a PR:
+Run the regression, red-team PR, and boundary suites before opening a PR:
 
 ```bash
 ./tests/run_all.sh
+./tests/run_tests.sh --tier=pr
+./tests/test_mem_boundaries.sh
 ```
 
 To rebuild from the pinned previous release:
