@@ -14,31 +14,38 @@
 //   2. the module the use is in (every kind of one namespace together; a module alias is a declaration of
 //      the importing module);
 //   3. the modules it imports directly;
-//   4. every other loaded module (the "third level"; --warn-unimported reports each use that needs it).
+//   4. the implicit runtime level: declarations of the compiler-provided sources <ficsh_rt> and <ficsh_rt_decls>
+//      (the __ficsh_rt_* names the generated checks and std call). They are not modules a file can import, so
+//      every file sees them without an import.
 //
-// A name found at a level stops the search there. Two candidates at the same level are an error at the use,
-// naming both declarations. Enum variants resolve only inside the enum the rule picked. A generic body is
-// resolved where its template is written, because the module of a name is the module of its token.
+// A name found at a level stops the search there. Two candidates at one level are an error at the use, naming
+// both declarations. A name that is declared only in a loaded module the file does not import is an error too
+// (code "unimported" in JSON mode) that names the module to import: a module sees only what it imports, so adding
+// a declaration to another module can never change what a name in this file means. Enum variants resolve only
+// inside the enum the rule picked. A generic body is resolved where its template is written, because the module
+// of a name is the module of its token.
 //
 // The index is prescan.fsc's g_decl_seen (module, name, namespace) table: one probe for the own module, one
-// per direct import, one aggregate probe for the third level. Nothing here iterates a hash table, so the
-// outcome and the diagnostics cannot depend on probe or load order; import order never reaches the output.
+// aggregate probe that says how many modules declare the name and which one is first, and a direct-import
+// search only when more than one module declares it. Nothing here iterates a hash table, so the outcome and the
+// diagnostics cannot depend on probe or load order; import order never reaches the output.
 
 import core.mem_io
 import core.diag
+import core.diag_sink
 import lex.lexer
+import frontend.modules
 import frontend.prescan
 
 const RES_NONE: i64 = 0
 const RES_OWN: i64 = 1
 const RES_IMPORT: i64 = 2
-const RES_OTHER: i64 = 3
-
-const DECL_NS_WARNED: i64 = 32   // or-ed into a namespace: marker entry "this (module, name) was already reported"
+const RES_IMPLICIT: i64 = 3     // declared by <ficsh_rt> / <ficsh_rt_decls>
+const RES_UNIMPORTED: i64 = 4   // declared only in loaded modules this file does not import: an error at the use
 
 // A probe result: the closest level at which a name is declared and the candidates there.
 struct ResName {
-    level: i64,   // RES_NONE / RES_OWN / RES_IMPORT / RES_OTHER
+    level: i64,   // RES_NONE / RES_OWN / RES_IMPORT / RES_IMPLICIT / RES_UNIMPORTED
     mh: u64,      // module of the first candidate (by file name, then line)
     kind: i64,    // its DECL_KIND_*
     pos: i64,     // token index of its name
@@ -46,8 +53,6 @@ struct ResName {
     kind2: i64,   // the second candidate (cnt >= 2)
     pos2: i64,
 }
-
-var g_warn_unimported: i64 = 0   // --warn-unimported
 
 // --- Diagnostic message builder (one reused arena buffer) ---
 const RM_CAP: i64 = 1024
@@ -111,8 +116,10 @@ fn rm_module_of(pos: i64) {
     } else if n >= 3 && f[n - 3] == '.' && f[n - 2] == 'f' && f[n - 1] == 's' {
         n -= 3
     }
+    var skip: i64 = 0
+    while n - skip >= 2 && f[skip] == '.' && (f[skip + 1] == '/' || f[skip + 1] == '\\') { skip += 2 }
     let start = g_rm_len
-    rm_put(f, n)
+    rm_put(f + skip, n - skip)
     var i = start
     while i < g_rm_len {
         if g_rm_buf[i] == '/' || g_rm_buf[i] == '\\' { g_rm_buf[i] = '.' as u8 }
@@ -200,8 +207,32 @@ fn res_add_cand(out: *ResName, mh: u64, kind: i64, pos: i64) {
     out.cnt += 1
 }
 
+// Is `m` one of the modules the module cached in g_impc imports directly?
+fn imp_cache_has(m: u64) -> bool {
+    var i: i64 = 0
+    while i < g_impc_cnt {
+        if g_impc[i] == m { return true }
+        i += 1
+    }
+    return false
+}
+
+// The module of the compiler-provided runtime sources (<ficsh_rt>, <ficsh_rt_decls>), the implicit level.
+var g_rt_mh: u64 = 0
+
+fn res_rt_module() -> u64 {
+    if g_rt_mh == 0u64 { g_rt_mh = mod_hash_from_file("<ficsh_rt>") }
+    return g_rt_mh
+}
+
 // Closest level at which `nh` is declared in namespace `ns`, seen from module `cmh`. Returns the level and
 // fills `out`; touches nothing else (no diagnostics), so callers can compare readings of one name.
+//   own module            -> RES_OWN
+//   a direct import       -> RES_IMPORT (cnt >= 2: two imported modules declare it)
+//   <ficsh_rt*>           -> RES_IMPLICIT
+//   only other modules    -> RES_UNIMPORTED (the first two candidates are in `out`)
+// The aggregate entry says how many modules declare the name; when it is one, the answer needs a single look at
+// the import list instead of one probe per import.
 fn res_probe(cmh: u64, nh: u64, ns: i64, out: *ResName) -> i64 {
     res_clear(out)
     if g_decl_seen == null { return RES_NONE }
@@ -216,7 +247,26 @@ fn res_probe(cmh: u64, nh: u64, ns: i64, out: *ResName) -> i64 {
         return RES_OWN
     }
 
+    let s2 = decl_seen_slot(0u64, nh, ns | DECL_NS_ANY)
+    if g_decl_seen[s2].ns == 0 { return RES_NONE }
+    let agg = &g_decl_seen[s2]
+
     imp_cache_load(cmh)
+    if agg.count == 1 {
+        if imp_cache_has(agg.mod1) {
+            out.level = RES_IMPORT
+        } else if agg.mod1 == res_rt_module() {
+            out.level = RES_IMPLICIT
+        } else {
+            out.level = RES_UNIMPORTED
+        }
+        out.mh = agg.mod1
+        out.kind = agg.kind
+        out.pos = agg.tok_pos
+        out.cnt = 1
+        return out.level
+    }
+
     var i: i64 = 0
     while i < g_impc_cnt {
         let m = g_impc[i]
@@ -231,18 +281,25 @@ fn res_probe(cmh: u64, nh: u64, ns: i64, out: *ResName) -> i64 {
         return RES_IMPORT
     }
 
-    let s2 = decl_seen_slot(0u64, nh, ns | DECL_NS_ANY)
-    if g_decl_seen[s2].ns != 0 {
-        out.level = RES_OTHER
-        out.mh = g_decl_seen[s2].mod1
-        out.kind = g_decl_seen[s2].kind
-        out.pos = g_decl_seen[s2].tok_pos
-        out.cnt = g_decl_seen[s2].count
-        out.kind2 = g_decl_seen[s2].kind2
-        out.pos2 = g_decl_seen[s2].pos2
-        return RES_OTHER
+    let rt = res_rt_module()
+    let s3 = decl_seen_slot(rt, nh, ns)
+    if g_decl_seen[s3].ns != 0 {
+        out.level = RES_IMPLICIT
+        out.mh = rt
+        out.kind = g_decl_seen[s3].kind
+        out.pos = g_decl_seen[s3].tok_pos
+        out.cnt = 1
+        return RES_IMPLICIT
     }
-    return RES_NONE
+
+    out.level = RES_UNIMPORTED
+    out.mh = agg.mod1
+    out.kind = agg.kind
+    out.pos = agg.tok_pos
+    out.cnt = agg.count
+    out.kind2 = agg.kind2
+    out.pos2 = agg.pos2
+    return RES_UNIMPORTED
 }
 
 // --- Diagnostics ---
@@ -251,11 +308,7 @@ fn res_die_ambiguous(use_pos: i64, r: *ResName) {
     rm_begin()
     rm_cstr("ambiguous name '")
     rm_put(ut.ptr, ut.len)
-    if r.level == RES_IMPORT {
-        rm_cstr("': declared by more than one imported module: ")
-    } else {
-        rm_cstr("': declared by more than one loaded module: ")
-    }
+    rm_cstr("': declared by more than one imported module: ")
     rm_cstr(decl_kind_name(r.kind))
     rm_cstr(" at ")
     rm_loc(r.pos)
@@ -264,11 +317,37 @@ fn res_die_ambiguous(use_pos: i64, r: *ResName) {
     rm_cstr(" at ")
     rm_loc(r.pos2)
     if r.cnt > 2 { rm_cstr(" (and others)") }
-    if r.level == RES_IMPORT {
-        rm_cstr("; qualify the name with a module alias or drop one import")
+    rm_cstr("; qualify the name with a module alias or drop one import")
+    tok_die_from(use_pos, g_rm_buf)
+}
+
+// The name is declared only in modules this file does not import. One candidate: "'helper' is declared in module
+// 'mc', which this file does not import; add 'import mc'". Several: both of the first two declarations are named, in
+// source order. JSON diagnostics carry the stable code "unimported".
+fn res_die_unimported(use_pos: i64, r: *ResName) {
+    let ut = &g_toks[use_pos]
+    rm_begin()
+    rm_cstr("'")
+    rm_put(ut.ptr, ut.len)
+    if r.cnt < 2 {
+        rm_cstr("' is declared in module '")
+        rm_module_of(r.pos)
+        rm_cstr("', which this file does not import; add 'import ")
+        rm_module_of(r.pos)
+        rm_cstr("'")
     } else {
-        rm_cstr("; import the module you mean, or qualify the name with a module alias")
+        rm_cstr("' is declared in more than one module, none of which this file imports: ")
+        rm_cstr(decl_kind_name(r.kind))
+        rm_cstr(" at ")
+        rm_loc(r.pos)
+        rm_cstr(" and ")
+        rm_cstr(decl_kind_name(r.kind2))
+        rm_cstr(" at ")
+        rm_loc(r.pos2)
+        if r.cnt > 2 { rm_cstr(" (and others)") }
+        rm_cstr("; import the one you mean, or qualify the name with a module alias")
     }
+    g_sink_code = "unimported"
     tok_die_from(use_pos, g_rm_buf)
 }
 
@@ -294,52 +373,10 @@ fn res_die_dup_alias(pos: i64, prev_pos: i64) {
     tok_die_at(pos, g_rm_buf)
 }
 
-// --warn-unimported: the use at `use_pos` resolved at the third level, through a module this file does not import.
-// Reported once per (file, name).
-fn res_warn_unimported(cmh: u64, nh: u64, ns: i64, use_pos: i64, r: *ResName) {
-    // Compiler-provided sources (<ficsh_rt>, <ficsh_rt_decls>) are not modules a file can import.
-    let df = g_toks[r.pos].file
-    if df == null || df[0] == '<' { return }
-    if (g_decl_seen_cnt + 2) * 2 > g_decl_seen_mask + 1 { decl_seen_grow() }
-    let slot = decl_seen_slot(cmh, nh, ns | DECL_NS_WARNED)
-    if g_decl_seen[slot].ns != 0 { return }
-    g_decl_seen[slot].mod_hash = cmh
-    g_decl_seen[slot].name_hash = nh
-    g_decl_seen[slot].ns = ns | DECL_NS_WARNED
-    g_decl_seen[slot].kind = 0
-    g_decl_seen[slot].tok_pos = use_pos
-    g_decl_seen_cnt += 1
-
-    let ut = &g_toks[use_pos]
-    rm_begin()
-    rm_cstr("'")
-    rm_put(ut.ptr, ut.len)
-    rm_cstr("' resolves through module '")
-    rm_module_of(r.pos)
-    rm_cstr("', which this file does not import; add 'import ")
-    rm_module_of(r.pos)
-    rm_cstr("'")
-    if g_diag_json != 0 {
-        diag_json("warning", "unimported", ut.file, ut.line, ut.col, ut.line, ut.col + ut.len, g_rm_buf)
-        print_cstr("}\n")
-        return
-    }
-    eprint_cstr("ficshc warning [")
-    if ut.file != null { eprint_cstr(ut.file) } else { eprint_cstr("<input>") }
-    eprint_cstr(":")
-    eprint_i64(ut.line)
-    if ut.col > 0 { eprint_cstr(":"); eprint_i64(ut.col) }
-    eprint_cstr("]: ")
-    eprint_cstr(g_rm_buf)
-    eprint_cstr("\n")
-}
-
-// Final step for a chosen reading: reject an ambiguity, report a third-level resolution when asked to.
+// Final step for a chosen reading: reject an ambiguity between imports, or a name no import provides.
 fn res_commit(cmh: u64, nh: u64, ns: i64, use_pos: i64, r: *ResName) {
-    if r.cnt >= 2 { res_die_ambiguous(use_pos, r) }
-    if r.level == RES_OTHER && g_warn_unimported != 0 && r.kind != DECL_KIND_MODULE_ALIAS {
-        res_warn_unimported(cmh, nh, ns, use_pos, r)
-    }
+    if r.level == RES_UNIMPORTED { res_die_unimported(use_pos, r) }
+    else if r.cnt >= 2 { res_die_ambiguous(use_pos, r) }
 }
 
 // --- Entry points ---
@@ -369,7 +406,7 @@ fn res_type_reading_fits(kind: i64, nk: i64) -> bool {
 // A name in expression position, not a local, followed by a token of kind `nk`. The value namespace is always a
 // reading; the type namespace is one when the next token fits it (`S {`, `G[`, `Enum.`). The closer level wins;
 // at the same level the type reading wins, as `S {` and `Enum.V` always have. Returns DECL_NS_VALUE or
-// DECL_NS_TYPE for the chosen reading (committed: ambiguity and third-level warning applied), or 0 if the name is
+// DECL_NS_TYPE for the chosen reading (committed: ambiguity and unimported errors applied), or 0 if the name is
 // declared nowhere. `rv`/`rt` hold both probes (level 0 = no such reading) so a caller can inspect the other one.
 fn res_ident(cmh: u64, nh: u64, nk: i64, use_pos: i64, rv: *ResName, rt: *ResName) -> i64 {
     let lv = res_probe(cmh, nh, DECL_NS_VALUE, rv)
