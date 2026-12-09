@@ -134,6 +134,125 @@ fn ma_rng_sub(a: i64, b: i64) -> i64 {
     return ma_clamp_rng(a - b)
 }
 
+// --- Wraparound-aware interval arithmetic (owner decision D1) ---
+// Integer overflow is a violation, yet `--memory=fast` does not trap it, so the wrapped result of an `iN`/`uN`
+// operation is a possible runtime value at every tier. Intervals are signed-i64 ranges; a bound clamped to
+// MA_INF_LO/HI is a bound the analysis does not know. Every arithmetic transfer function must either prove that
+// its result cannot wrap or widen to the full range of the result type. `u64` shares the i64 bit pattern, so
+// its wrap analysis is the 64-bit one; narrower types hold their normalized value, so they wrap at the type range.
+
+// Wrap class of an arithmetic result type: 0 = 64-bit (i64, u64, pointers); -1 = not a fixed-width integer, so no
+// range may be assumed; otherwise the TypeKind (Bool..U32) of a narrow integer.
+@inline(always)
+fn ma_wk(tid: i64) -> i64 {
+    if tid < 0 || tid >= g_type_cnt { return -1 }
+    let k = g_types[tid].kind
+    if k == TypeKind.I64 || k == TypeKind.U64 || k == TypeKind.Ptr || k == TypeKind.FnPtr { return 0 }
+    if k >= TypeKind.Bool && k <= TypeKind.U32 { return k }
+    return -1
+}
+
+// Range of a narrow integer type (`k` is the TypeKind from ma_wk)
+@inline(always)
+fn ma_wk_lo(k: i64) -> i64 {
+    if k == TypeKind.I8  { return -128 }
+    if k == TypeKind.I16 { return -32768 }
+    if k == TypeKind.I32 { return -2147483648 }
+    return 0
+}
+
+@inline(always)
+fn ma_wk_hi(k: i64) -> i64 {
+    if k == TypeKind.I8  { return 127 }
+    if k == TypeKind.I16 { return 32767 }
+    if k == TypeKind.I32 { return 2147483647 }
+    if k == TypeKind.U8 || k == TypeKind.Bool { return 255 }
+    if k == TypeKind.U16 { return 65535 }
+    return 4294967295
+}
+
+// Width in bits of the type a wrap class stands for
+@inline(always)
+fn ma_wk_bits(k: i64) -> i64 {
+    if k <= 0 { return 64 }
+    if k == TypeKind.I8  || k == TypeKind.U8  || k == TypeKind.Bool { return 8 }
+    if k == TypeKind.I16 || k == TypeKind.U16 { return 16 }
+    return 32
+}
+
+// The value a constant takes once stored in a narrow integer register (what codegen's normalization produces)
+fn ma_wk_norm(v: i64, k: i64) -> i64 {
+    if k == TypeKind.U8  || k == TypeKind.Bool { return v & 255 }
+    if k == TypeKind.U16 { return v & 65535 }
+    if k == TypeKind.U32 { return v & 4294967295 }
+    if k == TypeKind.I8  { let l = v & 255; if l >= 128 { return l - 256 }; return l }
+    if k == TypeKind.I16 { let l = v & 65535; if l >= 32768 { return l - 65536 }; return l }
+    if k == TypeKind.I32 { let l = v & 4294967295; if l >= 2147483648 { return l - 4294967296 }; return l }
+    return v
+}
+
+// Lower/upper bound of a sum or difference. A bound clamped at its own infinity (a lower bound <= MA_INF_LO or an
+// upper bound >= MA_INF_HI) says nothing, and that wins over a clamped bound on the other side.
+@inline(always)
+fn ma_lo_add(a: i64, b: i64) -> i64 {
+    if a <= MA_INF_LO || b <= MA_INF_LO { return MA_INF_LO }
+    if a >= MA_INF_HI && b >= MA_INF_HI { return MA_INF_HI }
+    return ma_clamp_rng(a + b)
+}
+
+@inline(always)
+fn ma_hi_add(a: i64, b: i64) -> i64 {
+    if a >= MA_INF_HI || b >= MA_INF_HI { return MA_INF_HI }
+    if a <= MA_INF_LO && b <= MA_INF_LO { return MA_INF_LO }
+    return ma_clamp_rng(a + b)
+}
+
+// la - hb
+@inline(always)
+fn ma_lo_sub(a: i64, b: i64) -> i64 {
+    if a <= MA_INF_LO || b >= MA_INF_HI { return MA_INF_LO }
+    if a >= MA_INF_HI && b <= MA_INF_LO { return MA_INF_HI }
+    return ma_clamp_rng(a - b)
+}
+
+// ha - lb
+@inline(always)
+fn ma_hi_sub(a: i64, b: i64) -> i64 {
+    if a >= MA_INF_HI || b <= MA_INF_LO { return MA_INF_HI }
+    if a <= MA_INF_LO && b >= MA_INF_HI { return MA_INF_LO }
+    return ma_clamp_rng(a - b)
+}
+
+// A relation offset (`v == slot*sc + a`, `v < slot*sc + o`) only carries over an add/sub of a constant while both
+// stay small, so the arithmetic on the offsets is exact and the branch refinements cannot overflow on them.
+@inline(always)
+fn ma_off_ok(a: i64, c: i64) -> bool {
+    return a > -1125899906842624 && a < 1125899906842624 && c > -1125899906842624 && c < 1125899906842624
+}
+
+// Can `a + b` wrap past the i64 range, for a in [la, ha] and b in [lb, hb]? A finite bound is within +-2^62, so
+// two of them never wrap; only an unknown bound can.
+@inline(always)
+fn ma_add_up_wraps(ha: i64, hb: i64) -> bool {
+    return (ha >= MA_INF_HI && hb > 0) || (hb >= MA_INF_HI && ha > 0)
+}
+
+@inline(always)
+fn ma_add_down_wraps(la: i64, lb: i64) -> bool {
+    return (la <= MA_INF_LO && lb < 0) || (lb <= MA_INF_LO && la < 0)
+}
+
+// `a - b`
+@inline(always)
+fn ma_sub_up_wraps(ha: i64, lb: i64) -> bool {
+    return (ha >= MA_INF_HI && lb < 0) || (lb <= MA_INF_LO && ha >= 0)
+}
+
+@inline(always)
+fn ma_sub_down_wraps(la: i64, hb: i64) -> bool {
+    return (la <= MA_INF_LO && hb > 0) || (hb >= MA_INF_HI && la < -1)
+}
+
 fn ma_byte_mask(off: i64, w: i64) -> u64 {
     if off < 0 || w <= 0 || off >= 64 { return 0 }
     var cnt = w
