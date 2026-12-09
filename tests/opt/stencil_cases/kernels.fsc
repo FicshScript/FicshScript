@@ -1,0 +1,148 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Loops that read at a constant offset from their counter (`src[c - 1]`, `src[c + 1]`), for the tests of the
+// counted-loop optimizations:
+//   - local CSE keeps the counter update `c = c + 1` even though the body computed `c + 1` first;
+//   - LICM moves the bounds checks on `c + d` out of the loop (Kind 3) and, in the checked tiers, the range
+//     check of an access wider than the stride (`src[c]` and `src[c + 1]` combined into one 8-byte check);
+//   - autovec vectorizes the loop, keeping each offset in its vector load, behind a runtime alias guard widened
+//     by the offsets.
+// The checksum drivers also run every kernel on overlapping and identical source and destination slices, where
+// the alias guard must fall back to the scalar loop.
+
+import std.mem
+
+const K_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+@inline(never)
+fn sc_center(src: []const f32, dst: []f32, n: i64) {
+    for c in 1..(n - 1) { dst[c] = (src[c] + 1.0f32) * 0.5f32 }
+}
+
+@inline(never)
+fn sc_minus(src: []const f32, dst: []f32, n: i64) {
+    for c in 1..(n - 1) { dst[c] = src[c - 1] * 0.5f32 + 0.25f32 }
+}
+
+@inline(never)
+fn sc_plus(src: []const f32, dst: []f32, n: i64) {
+    for c in 1..(n - 1) { dst[c] = src[c + 1] * 0.5f32 - 0.25f32 }
+}
+
+@inline(never)
+fn sc_full(src: []const f32, dst: []f32, n: i64) {
+    for c in 1..(n - 1) { dst[c] = (src[c - 1] + src[c] + src[c + 1]) * 0.25f32 }
+}
+
+// 5-point Jacobi step over row subslices
+@inline(never)
+fn sc_2d(src: []const f32, dst: []f32, w: i64, h: i64) {
+    for r in 1..(h - 1) {
+        let prev_row = src[(r - 1) * w .. r * w]
+        let cur_row = src[r * w .. (r + 1) * w]
+        let next_row = src[(r + 1) * w .. (r + 2) * w]
+        let out_row = dst[r * w .. (r + 1) * w]
+        for c in 1..(w - 1) {
+            out_row[c] = (cur_row[c] + prev_row[c] + next_row[c] + cur_row[c - 1] + cur_row[c + 1]) * 0.2f32
+        }
+    }
+}
+
+// FIR taps at larger offsets on i32 (src needs n + 4 elements)
+@inline(never)
+fn sc_fir(src: []const i32, dst: []i32, n: i64) {
+    for c in 0..n { dst[c] = src[c] * 3 + src[c + 2] * 5 - src[c + 4] }
+}
+
+// Backward taps on f64: the first read is src[c - 6] (src needs n elements, c starts at 6)
+@inline(never)
+fn sc_back(src: []const f64, dst: []f64, n: i64) {
+    for c in 6..n { dst[c] = src[c - 6] * 0.5 + src[c - 1] }
+}
+
+// Recurrences through the store's own base: dst[c] depends on dst[c - 1] (a true dependence) or on dst[c + 1]
+// (an anti dependence); neither may run as a vector of lanes loaded at once
+@inline(never)
+fn sc_self_rec(a: []f32, n: i64) {
+    for c in 1..n { a[c] = a[c - 1] * 0.5f32 + a[c] }
+}
+
+@inline(never)
+fn sc_self_anti(a: []i32, n: i64) {
+    for c in 0..n { a[c] = a[c + 1] - a[c] }
+}
+
+fn sc_mix(h: u64, v: u64) -> u64 {
+    var x = (h ^ v) * 0x100000001B3u64
+    return x ^ (x >> 29)
+}
+
+fn sc_hash_f32(h0: u64, p: *f32, n: i64) -> u64 {
+    var h = h0
+    for i in 0..n { h = sc_mix(h, ((p[i] * 64.0f32) as i64) as u64) }
+    return h
+}
+
+fn sc_hash_i32(h0: u64, p: *i32, n: i64) -> u64 {
+    var h = h0
+    for i in 0..n { h = sc_mix(h, (p[i] as i64) as u64) }
+    return h
+}
+
+fn sc_hash_f64(h0: u64, p: *f64, n: i64) -> u64 {
+    var h = h0
+    for i in 0..n { h = sc_mix(h, ((p[i] * 64.0) as i64) as u64) }
+    return h
+}
+
+fn sc_fill(fp: *f32, ip: *i32, dp: *f64, cnt: i64, salt: i64) {
+    for j in 0..cnt {
+        fp[j] = (((j * 7 + salt) % 13) - 6) as f32 * 0.5f32
+        ip[j] = ((j * 5 + salt) % 17 - 8) as i32
+        dp[j] = (((j * 11 + salt) % 19) - 9) as f64 * 0.25
+    }
+}
+
+// Runs every kernel on disjoint heap buffers of n elements (w x h for the 2-D step), then on overlapping and
+// identical slices of one buffer; returns a hash of all results.
+fn stencil_checksum(n: i64, w: i64, h: i64) -> u64 {
+    var cnt = 2 * n + 16
+    if 2 * w * h + 16 > cnt { cnt = 2 * w * h + 16 }
+    let fp = heap_alloc_zeroed(cnt * 4) as *f32
+    let ip = heap_alloc_zeroed(cnt * 4) as *i32
+    let dp = heap_alloc_zeroed(cnt * 8) as *f64
+    var hs: u64 = K_SEED
+    var round: i64 = 0
+    while round < 14 {
+        sc_fill(fp, ip, dp, cnt, round)
+        let o = 8 + (round & 3)
+        if round == 0 { sc_center(fp[0..n], fp[n..2 * n], n) }
+        if round == 1 { sc_minus(fp[0..n], fp[n..2 * n], n) }
+        if round == 2 { sc_plus(fp[0..n], fp[n..2 * n], n) }
+        if round == 3 { sc_full(fp[0..n], fp[n..2 * n], n) }
+        if round == 4 { sc_2d(fp[0..w * h], fp[w * h..2 * w * h], w, h) }
+        if round == 5 { sc_fir(ip[0..n + 4], ip[n + 4..2 * n + 4], n) }
+        if round == 6 { sc_back(dp[0..n], dp[n..2 * n], n) }
+        // Overlaps: the destination is the source itself, or the source shifted by one or two elements either way
+        if round == 7 { sc_full(fp[0..n], fp[0..n], n) }
+        if round == 8 { sc_full(fp[0..n], fp[1..n + 1], n) }
+        if round == 9 { sc_full(fp[2..n + 2], fp[0..n], n) }
+        if round == 10 { sc_2d(fp[0..w * h], fp[1..w * h + 1], w, h); sc_minus(fp[1..n + 1], fp[0..n], n) }
+        if round == 11 { sc_fir(ip[0..n + 4], ip[3..n + 3], n); sc_back(dp[0..n], dp[2..n + 2], n) }
+        if round == 12 { sc_plus(fp[o..n + o], fp[o - 1..n + o - 1], n); sc_minus(fp[0..n], fp[0..n], n) }
+        if round == 13 { sc_self_rec(fp[0..n], n); sc_self_anti(ip[0..n + 1], n) }
+        hs = sc_hash_f32(hs, fp, cnt)
+        hs = sc_hash_i32(hs, ip, cnt)
+        hs = sc_hash_f64(hs, dp, cnt)
+        round += 1
+    }
+    heap_free(fp as *u8)
+    heap_free(ip as *u8)
+    heap_free(dp as *u8)
+    return hs
+}

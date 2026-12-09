@@ -163,7 +163,7 @@ echo "  ok: do-while loops (no 0-trip guard: exit at the bottom by !(i < n), i >
 python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_licm_post_update
 echo "  ok: counted-loop checks that read the counter after its update (slice, heap i64, heap struct) still trap at the last write across -O0..-Oz and fast/verified/strict"
 python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_stencil_
-echo "  ok: hoisted bounds checks on the counter plus a constant (last-iteration, first-iteration, sign-crossing and wrapping reads trap on their line; 0 trips, negative ranges, mutated and post-update counters stay in range) passed across -O0..-Oz and off/fast/verified/strict"
+echo "  ok: stencil loops (loads at c - 6 .. c + 4 vectorized with their offsets in off/fast/verified, overlapping and in-place buffers, every remainder; hoisted checks on the counter plus a constant trap on their line at the last and first iteration and on wrap; 0 trips, negative ranges, mutated and post-update counters stay in range) passed across -O0..-Oz, off/fast/verified/strict and baseline/x86-64-v3"
 for mode in strict provenance; do
     ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_opt_range_version_pat_a_fail.fsc -o "build/test_opt_rv_pata_${mode}"
     "./build/test_opt_rv_pata_${mode}"
