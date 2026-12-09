@@ -13,6 +13,12 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [ "$(uname -s)" = "Darwin" ]; then
+    echo "error: tests/run_all.sh is the Linux regression suite (relies on Linux @syscall, sha256sum, x86-64 objdump, and /proc/cpuinfo)." >&2
+    echo "On macOS, build ficshc with './build.sh --fetch' and build the macOS verification bundle with './tests/build_macos_suite.sh'." >&2
+    exit 1
+fi
+
 PREV_VER="$(tr -d ' \t\r\n' < PREV_RELEASE)"
 EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]"."v["FICSHC_VER_MAJOR"]"."v["FICSHC_VER_MINOR"]"."v["FICSHC_VER_PATCH"]}' compiler/core/config.fsc)"
 
