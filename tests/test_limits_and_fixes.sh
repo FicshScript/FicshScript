@@ -15,6 +15,7 @@
 #   6. Large per-function mem_audit (>64 allocs, >1024 blocks, >256 slots) & >256 returns
 #   7. Duplicate top-level declarations are rejected per module & namespace (no hang),
 #      and one file reached through two path spellings is loaded once
+#   8. Expected types stop at array-literal / parenthesized postfix bases
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -602,6 +603,45 @@ if command -v python3 >/dev/null 2>&1; then
     fi
     "$TMP/gen_keys" > /dev/null
     echo "  ok: generic-instance keys do not collide with identifier name hashes (100 templates x 50 instances)"
+fi
+
+# ---------------------------------------------------------------------------
+# Expected types and postfix bases: an annotation's type belongs to the whole expression, so it must not reach an
+# array literal (or parenthesized group) that is only the base of a postfix: `let c: [2]i64 = [[1, 2], [3, 4]][1]`
+# ---------------------------------------------------------------------------
+for t in test_expect_postfix; do
+    for mode in fast strict off; do
+        $TIMEOUT "$FICSHC" -O2 --memory=$mode --mem-warnings-as-errors "tests/lang/$t.fsc" -o "$TMP/$t.$mode"
+        "$TMP/$t.$mode"
+    done
+done
+
+# Real errors stay errors: only the expectation for a postfix base is withheld, not the checks on the result
+expect_err_msg epf_len       'type mismatch' 'fn main() -> i64 { let c: [3]i64 = [[1, 2], [3, 4]][1]; return 0 }'
+expect_err_msg epf_inner_len 'type mismatch' 'fn main() -> i64 { let c: [2]i64 = [[1, 2, 3], [4, 5, 6]][1]; return 0 }'
+expect_err_msg epf_elem_ty   'type mismatch' 'fn main() -> i64 { let c: [2]i32 = [[1, 2], [3, 4]][1]; return 0 }'
+expect_err_msg epf_paren_ty  'type mismatch' 'fn main() -> i64 { let c: [2]i32 = ([[1, 2], [3, 4]])[1]; return 0 }'
+expect_err_msg epf_plain_len 'length does not match' 'fn main() -> i64 { let c: [3]i64 = [1, 2]; return 0 }'
+expect_err_msg epf_paren_len 'length does not match' 'fn main() -> i64 { let c: [2]i64 = ([1, 2, 3]); return 0 }'
+
+# Generated cross product of producers (literals, calls, struct literals, casts, generic calls, postfix nests) and
+# contexts (let, var, assignment, return, call argument, struct field, array element, ...): every case must compile
+# and produce the right array
+if command -v python3 >/dev/null 2>&1; then
+    for elem in i64 u8; do
+        python3 "$ROOT/tests/tools/gen_expect_leaks.py" --elem $elem --random 40 --seed 1 -o "$TMP/expect_$elem.fsc"
+        python3 "$ROOT/tests/tools/gen_expect_leaks.py" --elem $elem --random 40 --seed 1 --control -o "$TMP/expectc_$elem.fsc"
+        for mode in fast off; do
+            for v in expect expectc; do
+                if ! "$FICSHC" -O2 --memory=$mode --max-errors=0 "$TMP/${v}_$elem.fsc" -o "$TMP/${v}_$elem.$mode" > "$TMP/${v}_$elem.out" 2>&1; then
+                    echo "FAIL: an expected type leaked into the base of a postfix ($v, elem $elem, --memory=$mode)"
+                    head -5 "$TMP/${v}_$elem.out"; echo "  ($(grep -c 'ficshc error' "$TMP/${v}_$elem.out") cases failed)"; exit 1
+                fi
+                if ! "$TMP/${v}_$elem.$mode"; then echo "FAIL: wrong array value in a generated case ($v, elem $elem, --memory=$mode)"; exit 1; fi
+            done
+        done
+    done
+    echo "  ok: expected types stop at postfix bases (readable cases, error checks, generated producers x contexts for i64 and u8)"
 fi
 
 rm -rf "$TMP"
