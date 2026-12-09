@@ -34,6 +34,7 @@ python3 "$ROOT/tests/tools/gen_arch_registry.py" --check
 echo "  ok: compiler/frontend/arch_registry.fsc matches the globals of the frontend"
 
 python3 "$HERE/check_cases.py" "$FICSHC" "$ROOT" "$HERE/cases"
+python3 "$HERE/gen_t_dependent.py" "$FICSHC" --seed 20261209 --count 40 --jobs 4 --layouts
 
 # 3. The state hash over std, every program under tests/ and benchmarks/, and the compiler itself.
 ( ls std/*.fsc; find tests benchmarks -name '*.fsc' -type f; echo compiler/ficshc.fsc ) | LC_ALL=C sort > "$WORK/list.txt"
