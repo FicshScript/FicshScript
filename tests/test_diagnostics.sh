@@ -20,6 +20,9 @@
 #      the instantiation-depth limit (64) rejects polymorphic recursion for fns and structs, naming the chain
 #  10. Control flow that leaves a defer body (`return`, or `break` / `continue` aimed at a loop outside it) is rejected
 #      in every memory tier; loops inside a defer body keep their own `break` / `continue`
+#  11. A generic template nothing instantiates is checked where it is written: its errors carry a note (text) / a
+#      "placeholder" instantiation entry (JSON) saying it was checked with placeholder types; errors reached through
+#      other templates carry the whole chain; T-dependent code is not reported
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -751,7 +754,16 @@ set +e
 timeout 10 "$FICSHC" --check "$TMP/polyrec_fn.fsc" 2> "$TMP/err" > "$TMP/out"
 set -e
 grep -q 'exceeded: deep\[i64\] -> deep\[\*i64\] -> deep\[\*\*i64\] -> \.\.\. ' "$TMP/err" || fail "polyrec_fn: chain should start deep[i64] -> deep[*i64] -> deep[**i64]"
-run_check_json 0 "$TMP/polyrec_unused.fsc"
+# Templates nothing instantiates are checked with placeholder types, so the same recursion is found there, once
+# per template, still quickly.
+set +e
+timeout 5 "$FICSHC" --check "$TMP/polyrec_unused.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "polyrec_unused: expected exit 1 (depth errors, no hang), got $rc"
+[ "$(grep -c 'generic instantiation depth limit (64) exceeded: ' "$TMP/err")" -eq 2 ] || fail "polyrec_unused: expected one depth error per template"
+grep -q '^note: in generic template W\[T\], checked with placeholder types, declared at .*polyrec_unused.fsc:2$' "$TMP/err" || fail "polyrec_unused: struct template note"
+grep -q '^note: in generic template deep\[T\], checked with placeholder types, declared at .*polyrec_unused.fsc:3$' "$TMP/err" || fail "polyrec_unused: fn template note"
 
 # Depth counts nested instances: a chain of 64 distinct generic fns compiles, 65 does not.
 for n in 64 65; do
@@ -775,7 +787,97 @@ assert d["instantiations"][0]["name"] == "f64[i64]" and d["instantiations"][-1][
 assert d["instantiations"][0]["line"] == 63 and d["instantiations"][-1]["line"] == 66, d["instantiations"][::63]
 '
 
-# 17. U8: control flow cannot leave a defer body. `return` anywhere in a defer body, and `break` / `continue` whose
+# 17. Generic templates are checked where they are written, with placeholder types, even when nothing instantiates
+#     them. The error is the one the author would get from an instance; the note says it was a placeholder check.
+cat > "$TMP/arch_unused.fsc" << 'EOF'
+fn helper[T](x: T) -> T { return x }
+fn broken[T](x: T) -> T {
+    let y = helper(x)
+    return y + nope_name
+}
+fn main() -> i64 { return 0 }
+EOF
+run_check_json 1 "$TMP/arch_unused.fsc"
+assert_json "arch_unused" '
+assert len(diags) == 1
+d = diags[0]
+assert d["line"] == 4 and span_text(d) == "nope_name", (d, span_text(d))
+assert d["message"] == "undefined identifier", d
+assert d["instantiations"] == [{"name": "broken[T]", "file": d["file"], "line": 2, "placeholder": True}], d
+'
+set +e
+"$FICSHC" --check "$TMP/arch_unused.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "arch_unused text: expected exit 1, got $rc"
+[ "$(wc -l < "$TMP/err")" -eq 2 ] || fail "arch_unused text: expected 2 stderr lines"
+sed -n 1p "$TMP/err" | grep -q 'arch_unused.fsc:4:16\]: undefined identifier (near .nope_name.)$' || fail "arch_unused text: error line"
+sed -n 2p "$TMP/err" | grep -q '^note: in generic template broken\[T\], checked with placeholder types, declared at .*arch_unused.fsc:2$' || fail "arch_unused text: note"
+# No output file when the check fails, in a plain compile.
+rm -f "$TMP/arch_unused.bin"
+set +e
+"$FICSHC" "$TMP/arch_unused.fsc" -o "$TMP/arch_unused.bin" > /dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] && [ ! -e "$TMP/arch_unused.bin" ] || fail "arch_unused: a failed template check must not write the output (exit $rc)"
+
+# A template reached through other templates: the chain runs from the broken one out to the template whose check
+# reached it, and only that outermost entry carries the placeholder flag in JSON.
+cat > "$TMP/arch_chain.fsc" << 'EOF'
+fn top[T](x: T) -> T { return mid(x) }
+fn mid[T](x: T) -> T { return leaf(x) }
+fn leaf[T](x: T) -> T {
+    let z: i64 = undefined_in_leaf
+    return x
+}
+fn main() -> i64 { return 0 }
+EOF
+run_check_json 1 "$TMP/arch_chain.fsc"
+assert_json "arch_chain" '
+assert len(diags) == 1, diags
+d = diags[0]
+assert d["line"] == 4 and span_text(d) == "undefined_in_leaf", (d, span_text(d))
+ins = d["instantiations"]
+assert [(i["name"], i["line"], i.get("placeholder", False)) for i in ins] == [("leaf[T]", 2, False), ("mid[T]", 1, False), ("top[T]", 1, True)], ins
+'
+set +e
+"$FICSHC" --check "$TMP/arch_chain.fsc" > "$TMP/out" 2> "$TMP/err"
+set -e
+sed -n 2p "$TMP/err" | grep -q '^note: in instantiation of leaf\[T\] requested at .*arch_chain.fsc:2$' || fail "arch_chain text: first note"
+sed -n 3p "$TMP/err" | grep -q '^note: in instantiation of mid\[T\] requested at .*arch_chain.fsc:1$' || fail "arch_chain text: second note"
+sed -n 4p "$TMP/err" | grep -q '^note: in generic template top\[T\], checked with placeholder types, declared at .*arch_chain.fsc:1$' || fail "arch_chain text: placeholder note"
+
+# T-dependent code is not an error: arithmetic, a comparison and a field through T in templates that no instance
+# reaches, and the same templates used with types for which they work.
+cat > "$TMP/arch_tdep.fsc" << 'EOF'
+struct Counter { count: i64 }
+fn bigger[T](a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+fn field_of[T](p: *T) -> i64 { return p[0].count }
+fn never[T](a: T) -> T { return a * a - a }
+fn main() -> i64 {
+    var c: Counter
+    c.count = 2
+    return bigger(1, 2) - field_of(&c)
+}
+EOF
+run_check_json 0 "$TMP/arch_tdep.fsc"
+
+# A broken generic struct nothing instantiates, and a body that does not parse.
+cat > "$TMP/arch_struct.fsc" << 'EOF'
+struct Node[T] { v: T, tag: Missing }
+fn never_used[T](x: T) -> T { let = = ; }
+fn main() -> i64 { return 0 }
+EOF
+run_check_json 1 "$TMP/arch_struct.fsc"
+assert_json "arch_struct" '
+got = [(d["line"], d["message"], d["instantiations"][-1]["name"], d["instantiations"][-1]["placeholder"]) for d in diags]
+assert got == [(1, "unknown type name", "Node[T]", True), (2, "expected expression", "never_used[T]", True)], got
+'
+
+# 18. U8: control flow cannot leave a defer body. `return` anywhere in a defer body, and `break` / `continue` whose
 #     loop is not inside the same body, are compile errors in every tier (a static rejection, so `--memory=off`
 #     has no check to run). A loop that starts inside the body keeps its own `break` / `continue`.
 cat > "$TMP/u8_return.fsc" << 'EOF'
@@ -963,4 +1065,4 @@ assert all(d["message"].startswith("control flow cannot leave a defer body: ") f
 '
 
 rm -rf "$TMP"
-echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, multi-error recovery, std/ checks, instantiation notes and depth limit, defer-body control flow"
+echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, multi-error recovery, std/ checks, instantiation notes and depth limit, template checks with placeholder types, defer-body control flow"
