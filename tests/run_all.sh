@@ -126,6 +126,7 @@ for mode in fast strict; do
             tests/test_opt_switch_table_const.fsc \
             tests/test_opt_cfg_threading_const.fsc \
             tests/test_opt_const_skip_audit.fsc \
+            tests/opt/opt_multidef.fsc \
             tests/test_mem_move_overlap.fsc
         do
             tbase=$(basename "$tsrc" .fsc)
@@ -134,8 +135,8 @@ for mode in fast strict; do
         done
     done
 done
-rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_* build/test_mem_move_overlap_*
-echo "  ok: ConstI-skip optimizer & mem_move_bytes overlap regressions passed across -O0..-Oz (fast & strict)"
+rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_* build/opt_multidef_* build/test_mem_move_overlap_*
+echo "  ok: ConstI-skip and multi-def optimizer & mem_move_bytes overlap regressions passed across -O0..-Oz (fast & strict)"
 for mode in strict provenance; do
     ./build/ficshc -O2 --memory=$mode --mem-warnings-as-errors tests/test_opt_range_version_pat_a_fail.fsc -o "build/test_opt_rv_pata_${mode}"
     "./build/test_opt_rv_pata_${mode}"
