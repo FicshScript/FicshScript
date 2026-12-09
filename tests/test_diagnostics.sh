@@ -14,7 +14,9 @@
 #   5. Modules found via -I report an openable file path relative to cwd (or absolute)
 #   6. Duplicate declarations emit JSON with both locations (relatedFile and relatedLine)
 #   7. Missing source files and paths/messages containing quotes or backslashes emit valid JSON
-#   8. Errors inside generic instances name the instantiation chain (text notes / JSON "instantiations");
+#   8. Several errors per compile: one per failing function body (sorted, deduplicated, exit 1, no output file),
+#      the --max-errors cap, --max-errors=1 keeping the single-error behaviour, JSON carrying every error
+#   9. Errors inside generic instances name the instantiation chain (text notes / JSON "instantiations");
 #      the instantiation-depth limit (64) rejects polymorphic recursion for fns and structs, naming the chain
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -455,12 +457,137 @@ assert d["file"].endswith("missing_ret.fsc"), d
 assert d["line"] == 3 and span_text(d) == "}", (d, span_text(d))
 '
 
-# 13. Every std/*.fsc file checks clean on its own.
+# 13. Several errors per compile. Each failing function body reports its first error; the sink sorts and folds them.
+cat > "$TMP/multi.fsc" << 'EOF'
+fn a() -> i64 { return nope1 }
+fn ok() -> i64 { return 1 }
+fn b() -> i64 {
+    var x: *u8 = null
+    x = 42
+    return 0
+}
+fn c() -> i64 { return foo(1) }
+fn main() -> i64 { return ok() }
+EOF
+run_check_json 1 "$TMP/multi.fsc"
+assert_json "multi_error" '
+assert len(diags) == 3, diags
+assert [d["line"] for d in diags] == [1, 5, 8], diags
+assert [span_text(d) for d in diags] == ["nope1", "42", "foo"], diags
+assert all(d["severity"] == "error" and d["code"] == "compile" for d in diags), diags
+'
+grep -q "ficshc: 3 error(s)" "$TMP/err" && fail "multi_error: no summary expected with --diagnostics=json"
+set +e
+"$FICSHC" --check "$TMP/multi.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "multi_error text: expected exit 1, got $rc"
+[ "$(grep -c '^ficshc error \[' "$TMP/err")" -eq 3 ] || fail "multi_error text: expected 3 error lines"
+grep -q '^ficshc: 3 error(s)$' "$TMP/err" || fail "multi_error text: missing '3 error(s)' summary"
+
+# A compile with errors exits 1 and writes no output file.
+rm -f "$TMP/multi.out"
+set +e
+"$FICSHC" "$TMP/multi.fsc" -o "$TMP/multi.out" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "multi_error -o: expected exit 1, got $rc"
+[ ! -e "$TMP/multi.out" ] || fail "multi_error -o: output file written despite errors"
+
+# --max-errors=1 reports exactly the first error (no recovery, no summary line) and it is the one the default run sorts first.
+set +e
+"$FICSHC" --check --max-errors=1 "$TMP/multi.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "max-errors=1: expected exit 1, got $rc"
+[ "$(wc -l < "$TMP/err")" -eq 1 ] || fail "max-errors=1: expected exactly one diagnostic line"
+grep -q 'multi.fsc:1:24\]: undefined identifier (near .nope1.)' "$TMP/err" || fail "max-errors=1: wrong first error"
+run_check_json 1 --max-errors=1 "$TMP/multi.fsc"
+assert_json "max_errors_1" '
+assert len(diags) == 1 and diags[0]["line"] == 1 and span_text(diags[0]) == "nope1", diags
+'
+
+# Two different errors on one line (different columns) do not fold.
+cat > "$TMP/sameline.fsc" << 'EOF'
+fn a() -> i64 { return n1 } fn b() -> i64 { return n2 }
+fn main() -> i64 { return 0 }
+EOF
+run_check_json 1 "$TMP/sameline.fsc"
+assert_json "same_line" '
+assert len(diags) == 2, diags
+assert [d["line"] for d in diags] == [1, 1] and [d["col"] for d in diags] == [24, 52], diags
+assert [span_text(d) for d in diags] == ["n1", "n2"], diags
+'
+
+# One error inside a generic body reported once, however many instantiations hit it.
+cat > "$TMP/gen_err.fsc" << 'EOF'
+fn id[T](x: T) -> T { return x + undefined_name }
+fn f() -> i64 { return id[i64](1) + id[i64](2) }
+fn g() -> i64 { return id[u8](1) as i64 }
+fn main() -> i64 { return f() + g() }
+EOF
+run_check_json 1 "$TMP/gen_err.fsc"
+assert_json "generic_fold" '
+assert len(diags) == 1, diags
+assert diags[0]["line"] == 1 and span_text(diags[0]) == "undefined_name", diags
+'
+
+# The --max-errors cap: 30 failing functions, default limit 20, explicit limits, 0 = unlimited.
+python3 - "$TMP/many.fsc" << 'PY'
+import sys
+lines = ["fn e%d() -> i64 { return bad%d }" % (i, i) for i in range(30)]
+lines.append("fn main() -> i64 { return 0 }")
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+run_check_json 1 "$TMP/many.fsc"
+assert_json "cap_default" '
+errs = [d for d in diags if d["severity"] == "error"]
+notes = [d for d in diags if d["severity"] == "note"]
+assert len(errs) == 20, len(errs)
+assert [d["line"] for d in errs] == list(range(1, 21)), [d["line"] for d in errs]
+assert len(notes) == 1 and notes[0]["code"] == "too_many_errors" and diags[-1] is notes[0], notes
+'
+run_check_json 1 --max-errors=3 "$TMP/many.fsc"
+assert_json "cap_3" '
+errs = [d for d in diags if d["severity"] == "error"]
+assert [d["line"] for d in errs] == [1, 2, 3], errs
+assert diags[-1]["code"] == "too_many_errors", diags
+'
+run_check_json 1 --max-errors=0 "$TMP/many.fsc"
+assert_json "cap_unlimited" '
+assert len(diags) == 30 and all(d["severity"] == "error" for d in diags), len(diags)
+'
+set +e
+"$FICSHC" --check "$TMP/many.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "cap text: expected exit 1, got $rc"
+[ "$(grep -c '^ficshc error \[' "$TMP/err")" -eq 20 ] || fail "cap text: expected 20 error lines"
+grep -q '^ficshc: 20 error(s) (stopped at the --max-errors limit)$' "$TMP/err" || fail "cap text: missing limit summary"
+set +e
+"$FICSHC" --check --max-errors=abc "$TMP/many.fsc" > "$TMP/out" 2> "$TMP/err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "bad --max-errors value: expected exit 1, got $rc"
+grep -q 'invalid --max-errors value' "$TMP/err" || fail "bad --max-errors value: missing message"
+
+# Errors outside function bodies stay fatal: pending diagnostics are flushed first, then the compile stops.
+cat > "$TMP/fatal_decl.fsc" << 'EOF'
+fn a() -> i64 { return nope1 }
+fn b() -> Missing { return 0 }
+fn main() -> i64 { return 0 }
+EOF
+run_check_json 1 "$TMP/fatal_decl.fsc"
+assert_json "fatal_decl" '
+assert len(diags) == 1 and diags[0]["line"] == 2 and span_text(diags[0]) == "Missing", diags
+'
+
+# 14. Every std/*.fsc file checks clean on its own.
 for sf in "$ROOT"/std/*.fsc; do
     run_check_json 0 -I "$ROOT" "$sf"
 done
 
-# 14. Errors inside generic instances name the instantiations that led there (innermost first), as `note:`
+# 15. Errors inside generic instances name the instantiations that led there (innermost first), as `note:`
 #     lines in text mode and as an "instantiations" array in JSON mode; the error itself is unchanged.
 cat > "$TMP/inst_notes.fsc" << 'EOF'
 struct Pt { x: i64 }
@@ -532,7 +659,30 @@ assert d["line"] == 1 and span_text(d) == "Nope", (d, span_text(d))
 assert [(i["name"], i["line"]) for i in d["instantiations"]] == [("sigbad[i64]", 3)], d
 '
 
-# 15. Generic instantiation depth limit (64): polymorphic recursion is a compile error that names the chain,
+# With several errors in one compile, only the error raised inside an instance carries its notes.
+cat > "$TMP/inst_multi.fsc" << 'EOF'
+fn bad_a() -> i64 { return nope_a }
+fn wrap[T](x: T) -> T { return x + nope_t }
+fn outer[T](x: T) -> T { return wrap(x) }
+fn bad_b() -> i64 { return nope_b }
+fn main() -> i64 {
+    let q = outer(3)
+    return bad_a() + bad_b() + q
+}
+EOF
+run_check_json 1 "$TMP/inst_multi.fsc"
+assert_json "inst_multi" '
+assert [d.get("near") for d in diags] == ["nope_a", "nope_b", "nope_t"], diags
+assert "instantiations" not in diags[0] and "instantiations" not in diags[1], diags
+assert [(i["name"], i["line"]) for i in diags[2]["instantiations"]] == [("wrap[i64]", 3), ("outer[i64]", 6)], diags[2]
+'
+set +e
+"$FICSHC" --check "$TMP/inst_multi.fsc" > "$TMP/out" 2> "$TMP/err"
+set -e
+[ "$(grep -c '^note: ' "$TMP/err")" -eq 2 ] || fail "inst_multi text: expected exactly 2 notes"
+sed -n 4p "$TMP/err" | grep -q '^note: in instantiation of wrap\[i64\] requested at .*inst_multi.fsc:3$' || fail "inst_multi text: notes must follow the instance error"
+
+# 16. Generic instantiation depth limit (64): polymorphic recursion is a compile error that names the chain,
 #     quickly, for fns and for structs; a never-instantiated polymorphically recursive template still compiles.
 cat > "$TMP/polyrec_fn.fsc" << 'EOF'
 fn deep[T](x: T, n: i64) -> i64 {
@@ -598,4 +748,4 @@ assert d["instantiations"][0]["line"] == 63 and d["instantiations"][-1]["line"] 
 '
 
 rm -rf "$TMP"
-echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, std/ checks, instantiation notes and depth limit"
+echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, multi-error recovery, std/ checks, instantiation notes and depth limit"
