@@ -209,6 +209,7 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --dump-asm                    Dump per-function machine code bytes and sizes
   --check                       Check syntax, types, and memory audit without codegen
   --diagnostics=json            Emit diagnostics as JSON lines to stdout
+  --max-errors=N                Report up to N frontend errors (default 20; 0 = unlimited; 1 = stop at the first)
   --time-passes                 Print per-pass compilation timings
   --opt-report                  Print optimization and register-allocation counts
   --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
