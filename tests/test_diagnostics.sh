@@ -18,6 +18,8 @@
 #      the --max-errors cap, --max-errors=1 keeping the single-error behaviour, JSON carrying every error
 #   9. Errors inside generic instances name the instantiation chain (text notes / JSON "instantiations");
 #      the instantiation-depth limit (64) rejects polymorphic recursion for fns and structs, naming the chain
+#  10. Control flow that leaves a defer body (`return`, or `break` / `continue` aimed at a loop outside it) is rejected
+#      in every memory tier; loops inside a defer body keep their own `break` / `continue`
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -747,5 +749,131 @@ assert d["instantiations"][0]["name"] == "f64[i64]" and d["instantiations"][-1][
 assert d["instantiations"][0]["line"] == 63 and d["instantiations"][-1]["line"] == 66, d["instantiations"][::63]
 '
 
+# 17. U8: control flow cannot leave a defer body. `return` anywhere in a defer body, and `break` / `continue` whose
+#     loop is not inside the same body, are compile errors in every tier (a static rejection, so `--memory=off`
+#     has no check to run). A loop that starts inside the body keeps its own `break` / `continue`.
+cat > "$TMP/u8_return.fsc" << 'EOF'
+fn f(n: i64) -> i64 {
+    defer { if n > 0 { return 7 } }
+    return 1
+}
+fn main() -> i64 { return f(0) }
+EOF
+cat > "$TMP/u8_break.fsc" << 'EOF'
+fn main() -> i64 {
+    var i: i64 = 0
+    while i < 3 {
+        defer { break }
+        i += 1
+    }
+    return i
+}
+EOF
+cat > "$TMP/u8_continue_after_loop.fsc" << 'EOF'
+fn main() -> i64 {
+    var t: i64 = 0
+    for k in 0..3 {
+        defer {
+            for q in 0..2 { t += q }
+            continue
+        }
+        t += 10
+    }
+    return t
+}
+EOF
+cat > "$TMP/u8_return_in_inner_loop.fsc" << 'EOF'
+fn f(n: i64) -> i64 {
+    defer { while n > 0 { return 1 } }
+    return n
+}
+fn main() -> i64 { return f(0) }
+EOF
+cat > "$TMP/u8_single_stmt.fsc" << 'EOF'
+fn f(n: i64) -> i64 {
+    defer return 7
+    return n
+}
+fn main() -> i64 { return f(0) }
+EOF
+cat > "$TMP/u8_ok.fsc" << 'EOF'
+var g: i64 = 0
+fn f(n: i64) -> i64 {
+    defer {
+        var i: i64 = 0
+        while i < 10 { if i == n { break } i += 1 }
+        for j in 0..(n + 3) { if j == 2 { continue } g += j }
+        loop { g += 1; break }
+        g += i
+    }
+    return n
+}
+fn main() -> i64 {
+    var t: i64 = 0
+    for k in 0..3 {
+        defer { t += 1 }
+        if k == 1 { continue }
+        t += 10
+    }
+    return (f(4) + t + g) & 127
+}
+EOF
+for f in u8_return u8_break u8_continue_after_loop u8_return_in_inner_loop u8_single_stmt; do
+    run_check_json 1 "$TMP/$f.fsc"
+    assert_json "$f" '
+assert len(diags) == 1, diags
+d = diags[0]
+assert d["severity"] == "error" and d["message"].startswith("control flow cannot leave a defer body: "), d["message"]
+'
+done
+run_check_json 1 "$TMP/u8_return.fsc"
+assert_json "u8_return_span" 'assert span_text(diags[0]) == "return" and diags[0]["line"] == 2, (span_text(diags[0]), diags[0]["line"])'
+run_check_json 1 "$TMP/u8_break.fsc"
+assert_json "u8_break_span" 'assert span_text(diags[0]) == "break" and diags[0]["line"] == 4 and "must target a loop inside the defer body" in diags[0]["message"], diags[0]'
+run_check_json 1 "$TMP/u8_continue_after_loop.fsc"
+assert_json "u8_continue_span" 'assert span_text(diags[0]) == "continue" and diags[0]["line"] == 6 and "continue" in diags[0]["message"], diags[0]'
+run_check_json 1 "$TMP/u8_return_in_inner_loop.fsc"
+assert_json "u8_return_loop_span" 'assert span_text(diags[0]) == "return" and diags[0]["line"] == 2, diags[0]'
+run_check_json 0 "$TMP/u8_ok.fsc"
+# The same programs are rejected by a normal compile in every memory tier, and the allowed one runs the same in all of them.
+for m in off fast verified strict full; do
+    for f in u8_return u8_break u8_continue_after_loop u8_return_in_inner_loop u8_single_stmt; do
+        set +e
+        "$FICSHC" --memory=$m -o "$TMP/u8_bin" "$TMP/$f.fsc" > "$TMP/out" 2> "$TMP/err"
+        rc=$?
+        set -e
+        [ "$rc" -eq 1 ] || fail "u8 $f --memory=$m: expected exit 1, got $rc"
+        grep -q 'control flow cannot leave a defer body' "$TMP/err" || fail "u8 $f --memory=$m: message"
+        [ ! -e "$TMP/u8_bin" ] || fail "u8 $f --memory=$m: wrote an output file"
+    done
+    "$FICSHC" -O2 --memory=$m -o "$TMP/u8_ok_$m" "$TMP/u8_ok.fsc" > "$TMP/out" 2> "$TMP/err" || fail "u8_ok --memory=$m: compile"
+    set +e
+    "$TMP/u8_ok_$m"
+    rc=$?
+    set -e
+    [ "$rc" -eq 51 ] || fail "u8_ok --memory=$m: expected exit 51, got $rc"
+done
+# Two violations in two functions are both reported (recovery continues after the first).
+cat > "$TMP/u8_two.fsc" << 'EOF'
+fn a(n: i64) -> i64 {
+    defer { return 1 }
+    return n
+}
+fn b(n: i64) -> i64 {
+    var i: i64 = 0
+    while i < n {
+        defer { continue }
+        i += 1
+    }
+    return i
+}
+fn main() -> i64 { return a(0) + b(1) }
+EOF
+run_check_json 1 "$TMP/u8_two.fsc"
+assert_json "u8_two" '
+assert [d["line"] for d in diags] == [2, 8], [d["line"] for d in diags]
+assert all(d["message"].startswith("control flow cannot leave a defer body: ") for d in diags)
+'
+
 rm -rf "$TMP"
-echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, multi-error recovery, std/ checks, instantiation notes and depth limit"
+echo "  ok: --check and --diagnostics=json spans, mem-audit, -I paths, duplicates, escaping, multi-error recovery, std/ checks, instantiation notes and depth limit, defer-body control flow"
