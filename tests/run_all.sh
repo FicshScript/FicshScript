@@ -327,7 +327,7 @@ echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
 
 echo ""
-echo "[12/13] Running 14-blindspot adversarial memory-safety suite (241 cases, 5 oracles incl. audit-on) & elision goldens..."
+echo "[12/13] Running 14-blindspot adversarial memory-safety suite (245 cases, 5 oracles incl. audit-on) & elision goldens..."
 ./tests/mem_adversary/run_adversary.sh
 python3 ./tests/proof_soundness/check_elision_golden.py
 
