@@ -1,0 +1,433 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native AMDHSA ELF64 Code Object v5 Emitter
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import emit.elf64_common
+import amdgpu.isa_tables
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct AmdElfKernelDesc {
+    name_ptr: *const u8,
+    name_len: i64,
+    code_ptr: *u8,
+    code_len: i64,
+    kernarg_size: i64,
+    kernarg_align: i64,
+    scratch_bytes: i64,
+    sgpr_cnt: i64,
+    vgpr_cnt: i64,
+    need_wg_x: i64,
+    need_wg_y: i64,
+    need_wg_z: i64,
+    need_tid_dim: i64,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    param_start: i64,
+    param_cnt: i64,
+    param_off: *i64,
+    param_sz: *i64,
+}
+
+// --- Minimal Self-Contained MessagePack Writer ---
+fn mp_u16_be(b: *Buf, v: i64) {
+    buf_u8(b, (v >> 8) & 0xFF)
+    buf_u8(b, v & 0xFF)
+}
+
+fn mp_u32_be(b: *Buf, v: i64) {
+    buf_u8(b, (v >> 24) & 0xFF)
+    buf_u8(b, (v >> 16) & 0xFF)
+    buf_u8(b, (v >> 8) & 0xFF)
+    buf_u8(b, v & 0xFF)
+}
+
+fn mp_map(b: *Buf, n: i64) {
+    if n <= 15 { buf_u8(b, 0x80 | n) }
+    else { buf_u8(b, 0xDE); mp_u16_be(b, n) }
+}
+
+fn mp_arr(b: *Buf, n: i64) {
+    if n <= 15 { buf_u8(b, 0x90 | n) }
+    else { buf_u8(b, 0xDC); mp_u16_be(b, n) }
+}
+
+fn mp_str_len(b: *Buf, s: *const u8, slen: i64) {
+    if slen <= 31 {
+        buf_u8(b, 0xA0 | slen)
+    } else {
+        buf_u8(b, 0xD9)
+        buf_u8(b, slen & 0xFF)
+    }
+    if slen > 0 { buf_bytes(b, s, slen) }
+}
+
+fn mp_cstr(b: *Buf, s: *const u8) {
+    mp_str_len(b, s, cstr_len(s))
+}
+
+fn mp_uint(b: *Buf, v: i64) {
+    if v >= 0 && v <= 127 {
+        buf_u8(b, v)
+    } else if v >= 0 && v <= 255 {
+        buf_u8(b, 0xCC); buf_u8(b, v)
+    } else if v >= 0 && v <= 65535 {
+        buf_u8(b, 0xCD); mp_u16_be(b, v)
+    } else {
+        buf_u8(b, 0xCE); mp_u32_be(b, v)
+    }
+}
+
+fn mp_kv_cstr(b: *Buf, k: *const u8, v: *const u8) {
+    mp_cstr(b, k); mp_cstr(b, v)
+}
+
+fn mp_kv_uint(b: *Buf, k: *const u8, v: i64) {
+    mp_cstr(b, k); mp_uint(b, v)
+}
+
+fn amd_build_metadata_msgpack(kerns: *AmdElfKernelDesc, k_cnt: i64, isa_target: *const u8, out_mp: *Buf) {
+    buf_init(out_mp, 1024 + k_cnt * 512)
+    mp_map(out_mp, 3)
+
+    // 1. amdhsa.kernels
+    mp_cstr(out_mp, "amdhsa.kernels")
+    mp_arr(out_mp, k_cnt)
+    var ki: i64 = 0
+    while ki < k_cnt {
+        let kd = &kerns[ki]
+        var kd_sym: [280]u8
+        if kd.name_len + 4 >= 280 { die_msg("AMDHSA kernel symbol name exceeds 280 bytes") }
+        mem_copy(&kd_sym[0], kd.name_ptr, kd.name_len)
+        kd_sym[kd.name_len]     = ('.' as u8)
+        kd_sym[kd.name_len + 1] = ('k' as u8)
+        kd_sym[kd.name_len + 2] = ('d' as u8)
+        kd_sym[kd.name_len + 3] = 0u8
+
+        mp_map(out_mp, 11)
+        mp_cstr(out_mp, ".args")
+        mp_arr(out_mp, kd.param_cnt)
+        var pi: i64 = 0
+        while pi < kd.param_cnt {
+            let ptid = g_fn_params[kd.param_start + pi].type_id
+            if type_is_ptr(ptid) {
+                mp_map(out_mp, 4)
+                mp_kv_cstr(out_mp, ".address_space", "global")
+                mp_kv_uint(out_mp, ".offset", kd.param_off[pi])
+                mp_kv_uint(out_mp, ".size", kd.param_sz[pi])
+                mp_kv_cstr(out_mp, ".value_kind", "global_buffer")
+            } else {
+                mp_map(out_mp, 3)
+                mp_kv_uint(out_mp, ".offset", kd.param_off[pi])
+                mp_kv_uint(out_mp, ".size", kd.param_sz[pi])
+                mp_kv_cstr(out_mp, ".value_kind", "by_value")
+            }
+            pi += 1
+        }
+
+        mp_kv_uint(out_mp, ".group_segment_fixed_size", 0)
+        var ka_al = kd.kernarg_align
+        if ka_al < 8 { ka_al = 8 }
+        mp_kv_uint(out_mp, ".kernarg_segment_align", ka_al)
+        mp_kv_uint(out_mp, ".kernarg_segment_size", kd.kernarg_size)
+        var max_wg = kd.wg_x * kd.wg_y * kd.wg_z
+        if max_wg <= 0 { max_wg = 1024 }
+        mp_kv_uint(out_mp, ".max_flat_workgroup_size", max_wg)
+        mp_cstr(out_mp, ".name"); mp_str_len(out_mp, kd.name_ptr, kd.name_len)
+        mp_kv_uint(out_mp, ".private_segment_fixed_size", kd.scratch_bytes)
+        mp_kv_uint(out_mp, ".sgpr_count", kd.sgpr_cnt)
+        mp_cstr(out_mp, ".symbol"); mp_str_len(out_mp, &kd_sym[0], kd.name_len + 3)
+        mp_kv_uint(out_mp, ".vgpr_count", kd.vgpr_cnt)
+        mp_kv_uint(out_mp, ".wavefront_size", 32)
+        ki += 1
+    }
+
+    // 2. amdhsa.target
+    mp_kv_cstr(out_mp, "amdhsa.target", isa_target)
+
+    // 3. amdhsa.version: [1, 2]
+    mp_cstr(out_mp, "amdhsa.version")
+    mp_arr(out_mp, 2)
+    mp_uint(out_mp, 1)
+    mp_uint(out_mp, 2)
+}
+
+fn amd_emit_dynsym_entry(b: *Buf, name_off: i64, info: i64, other: i64, shndx: i64, val: i64, sz: i64) {
+    buf_u32(b, name_off)
+    buf_u8(b, info & 0xFF)
+    buf_u8(b, other & 0xFF)
+    buf_u16(b, shndx)
+    buf_u64(b, val)
+    buf_u64(b, sz)
+}
+
+fn amd_emit_cov5_elf(kerns: *AmdElfKernelDesc, k_cnt: i64, mach_id: i64, isa_target: *const u8, out: *Buf) {
+    var mp_buf: Buf
+    amd_build_metadata_msgpack(kerns, k_cnt, isa_target, &mp_buf)
+
+    // .note header: n_namesz=7 ("AMDGPU\0"), n_descsz=mp_buf.len, n_type=32
+    var note_buf: Buf
+    buf_init(&note_buf, 64 + mp_buf.len)
+    buf_u32(&note_buf, 7)
+    buf_u32(&note_buf, mp_buf.len)
+    buf_u32(&note_buf, 32)
+    buf_bytes(&note_buf, "AMDGPU", 6)
+    buf_u8(&note_buf, 0)
+    buf_u8(&note_buf, 0) // align desc to 4
+    buf_bytes(&note_buf, mp_buf.data, mp_buf.len)
+    buf_align(&note_buf, 4)
+
+    // .dynstr & .dynsym name offsets
+    var dynstr: Buf
+    buf_init(&dynstr, 256 + k_cnt * 64)
+    buf_u8(&dynstr, 0) // index 0 = ""
+    let fn_str_off = mmap_alloc_buf(k_cnt + 1, sizeof(i64)) as *i64
+    let kd_str_off = mmap_alloc_buf(k_cnt + 1, sizeof(i64)) as *i64
+    var ki: i64 = 0
+    while ki < k_cnt {
+        let kd = &kerns[ki]
+        fn_str_off[ki] = dynstr.len
+        buf_bytes(&dynstr, kd.name_ptr, kd.name_len)
+        buf_u8(&dynstr, 0)
+        kd_str_off[ki] = dynstr.len
+        buf_bytes(&dynstr, kd.name_ptr, kd.name_len)
+        buf_bytes(&dynstr, ".kd", 3)
+        buf_u8(&dynstr, 0)
+        ki += 1
+    }
+
+    // SysV .hash (nbucket = 2*k_cnt + 1, nchain = 1 + 2*k_cnt)
+    let sym_cnt = 1 + 2 * k_cnt
+    let nbucket = 2 * k_cnt + 1
+    var hash_buf: Buf
+    buf_init(&hash_buf, (2 + nbucket + sym_cnt) * 4)
+    buf_u32(&hash_buf, nbucket)
+    buf_u32(&hash_buf, sym_cnt)
+    let buckets = mmap_alloc_buf(nbucket, sizeof(i64)) as *i64
+    let chains  = mmap_alloc_buf(sym_cnt, sizeof(i64)) as *i64
+    var bi: i64 = 0
+    while bi < nbucket { buckets[bi] = 0; bi += 1 }
+    var ci: i64 = 0
+    while ci < sym_cnt { chains[ci] = 0; ci += 1 }
+
+    ki = 0
+    while ki < k_cnt {
+        let s_fn = 1 + 2 * ki
+        let h_fn = elf_sysv_hash(dynstr.data + fn_str_off[ki], kerns[ki].name_len) % nbucket
+        chains[s_fn] = buckets[h_fn]
+        buckets[h_fn] = s_fn
+
+        let s_kd = 1 + 2 * ki + 1
+        let h_kd = elf_sysv_hash(dynstr.data + kd_str_off[ki], kerns[ki].name_len + 3) % nbucket
+        chains[s_kd] = buckets[h_kd]
+        buckets[h_kd] = s_kd
+        ki += 1
+    }
+    bi = 0; while bi < nbucket { buf_u32(&hash_buf, buckets[bi]); bi += 1 }
+    ci = 0; while ci < sym_cnt { buf_u32(&hash_buf, chains[ci]); ci += 1 }
+
+    // Precompute segment and section file/vaddr layout
+    // 6 Phdrs (PT_PHDR, PT_LOAD R, PT_LOAD RE, PT_LOAD RW, PT_DYNAMIC, PT_NOTE)
+    let phnum: i64 = 6
+    let hdr_end = 64 + phnum * 56 // 64 + 336 = 400 (0x190)
+
+    let note_off   = align_up(hdr_end, 4)
+    let hash_off   = align_up(note_off + note_buf.len, 4)
+    let dynsym_off = align_up(hash_off + hash_buf.len, 8)
+    let dynsym_sz  = sym_cnt * 24
+    let dynstr_off = dynsym_off + dynsym_sz
+    let rodata_off = align_up(dynstr_off + dynstr.len, 64)
+    let rodata_sz  = k_cnt * 64
+    let load0_end  = rodata_off + rodata_sz
+
+    // PT_LOAD 1 (RX): .text at next 4096-byte page boundary (so p_offset == p_vaddr & % 4096 == 0!)
+    let text_off = align_up(load0_end, 4096)
+    let k_text_off = mmap_alloc_buf(k_cnt + 1, sizeof(i64)) as *i64
+    var cur_toff: i64 = 0
+    ki = 0
+    while ki < k_cnt {
+        cur_toff = align_up(cur_toff, 256)
+        k_text_off[ki] = cur_toff
+        cur_toff += kerns[ki].code_len
+        ki += 1
+    }
+    let pad_off = cur_toff
+    let text_sz = pad_off + 256 // 256B trailing s_code_end prefetch guard
+
+    // PT_LOAD 2 (RW): .dynamic at next 4096-byte page boundary
+    let dyn_off = align_up(text_off + text_sz, 4096)
+    let dyn_sz  = 7 * 16 // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_FLAGS(0)? -> 6 entries * 16
+
+    // Section headers + .shstrtab
+    var shstr: Buf
+    buf_init(&shstr, 128)
+    buf_u8(&shstr, 0)
+    let shn_note   = shstr.len; buf_cstr(&shstr, ".note")
+    let shn_hash   = shstr.len; buf_cstr(&shstr, ".hash")
+    let shn_dynsym = shstr.len; buf_cstr(&shstr, ".dynsym")
+    let shn_dynstr = shstr.len; buf_cstr(&shstr, ".dynstr")
+    let shn_rodata = shstr.len; buf_cstr(&shstr, ".rodata")
+    let shn_text   = shstr.len; buf_cstr(&shstr, ".text")
+    let shn_dyn    = shstr.len; buf_cstr(&shstr, ".dynamic")
+    let shn_shstr  = shstr.len; buf_cstr(&shstr, ".shstrtab")
+
+    let shstr_off = dyn_off + dyn_sz
+    let shdr_off  = align_up(shstr_off + shstr.len, 8)
+    let shnum: i64 = 9 // NULL, .note(1), .hash(2), .dynsym(3), .dynstr(4), .rodata(5), .text(6), .dynamic(7), .shstrtab(8)
+
+    // Emit final ELF buffer
+    buf_init(out, shdr_off + shnum * 64 + 64)
+    let e_flags = mach_id & 0xFF
+    elf_write_ehdr_ex(out, 3 /*ET_DYN*/, 224 /*EM_AMDGPU*/, 64 /*ELFOSABI_AMDGPU_HSA*/, 3 /*COv5*/, e_flags, 0, phnum)
+
+    // 6 Phdrs
+    elf_write_phdr(out, 6 | (4 << 32), 64, 64, phnum * 56, phnum * 56); elf_phdr_align(out, 8)               // PT_PHDR
+    elf_write_phdr(out, 1 | (4 << 32), 0, 0, load0_end, load0_end); elf_phdr_align(out, 4096)                // PT_LOAD 0 (R)
+    elf_write_phdr(out, 1 | (5 << 32), text_off, text_off, text_sz, text_sz); elf_phdr_align(out, 4096)      // PT_LOAD 1 (RX)
+    elf_write_phdr(out, 1 | (6 << 32), dyn_off, dyn_off, dyn_sz, dyn_sz); elf_phdr_align(out, 4096)          // PT_LOAD 2 (RW)
+    elf_write_phdr(out, 2 | (6 << 32), dyn_off, dyn_off, dyn_sz, dyn_sz); elf_phdr_align(out, 8)             // PT_DYNAMIC
+    elf_write_phdr(out, 4 | (4 << 32), note_off, note_off, note_buf.len, note_buf.len); elf_phdr_align(out, 4) // PT_NOTE
+
+    // .note
+    buf_zeros(out, note_off - out.len)
+    buf_bytes(out, note_buf.data, note_buf.len)
+
+    // .hash
+    buf_zeros(out, hash_off - out.len)
+    buf_bytes(out, hash_buf.data, hash_buf.len)
+
+    // .dynsym (section indices: .rodata = 5, .text = 6)
+    buf_zeros(out, dynsym_off - out.len)
+    amd_emit_dynsym_entry(out, 0, 0, 0, 0, 0, 0)
+    ki = 0
+    while ki < k_cnt {
+        let fn_vaddr = text_off + k_text_off[ki]
+        let kd_vaddr = rodata_off + ki * 64
+        amd_emit_dynsym_entry(out, fn_str_off[ki], 0x12 /*STB_GLOBAL|STT_FUNC*/, 3 /*STV_PROTECTED*/, 6, fn_vaddr, kerns[ki].code_len)
+        amd_emit_dynsym_entry(out, kd_str_off[ki], 0x11 /*STB_GLOBAL|STT_OBJECT*/, 0 /*STV_DEFAULT*/, 5, kd_vaddr, 64)
+        ki += 1
+    }
+
+    // .dynstr
+    buf_bytes(out, dynstr.data, dynstr.len)
+
+    // .rodata (64-byte amdhsa_kernel_descriptor_t records)
+    buf_zeros(out, rodata_off - out.len)
+    ki = 0
+    while ki < k_cnt {
+        let kd = &kerns[ki]
+        let fn_vaddr = text_off + k_text_off[ki]
+        let kd_vaddr = rodata_off + ki * 64
+        let entry_off = fn_vaddr - kd_vaddr
+
+        buf_u32(out, 0)                  // +0 group_segment_fixed_size
+        buf_u32(out, kd.scratch_bytes)   // +4 private_segment_fixed_size
+        buf_u32(out, kd.kernarg_size)    // +8 kernarg_size
+        buf_u32(out, 0)                  // +12 reserved0
+        buf_u64(out, entry_off)          // +16 kernel_code_entry_byte_offset
+        buf_zeros(out, 20)               // +24 reserved1
+        buf_u32(out, 0)                  // +44 compute_pgm_rsrc3
+
+        var gran_v = (kd.vgpr_cnt + 7) / 8 - 1
+        if gran_v < 0 { gran_v = 0 }
+        var denorm = 0x000F0000
+        if g_fast_math != 0 { denorm = 0x00000000 }
+        // WGP_MODE(29) | MEM_ORDERED(30) | FWD_PROGRESS(31) | IEEE(23) | DX10_CLAMP(21) = 0xE0A00000
+        let rsrc1 = (0xE0A00000 as i64) | denorm | (gran_v & 63)
+        buf_u32(out, rsrc1)              // +48 compute_pgm_rsrc1
+
+        var priv_en: i64 = 0
+        if kd.scratch_bytes > 0 { priv_en = 1 }
+        let rsrc2 = priv_en | (2 << 1) | ((kd.need_wg_x & 1) << 7) | ((kd.need_wg_y & 1) << 8) |
+                    ((kd.need_wg_z & 1) << 9) | ((kd.need_tid_dim & 3) << 11)
+        buf_u32(out, rsrc2)              // +52 compute_pgm_rsrc2
+        buf_u16(out, 0x0408)             // +56 kernel_code_properties (KERNARG_PTR + WAVE32)
+        buf_zeros(out, 6)                // +58 kernarg_preload + reserved3
+        ki += 1
+    }
+
+    // .text
+    buf_zeros(out, text_off - out.len)
+    ki = 0
+    while ki < k_cnt {
+        let abs_koff = text_off + k_text_off[ki]
+        buf_zeros(out, abs_koff - out.len)
+        buf_bytes(out, kerns[ki].code_ptr, kerns[ki].code_len)
+        ki += 1
+    }
+    var pi2: i64 = 0
+    while pi2 < 64 {
+        buf_u32(out, 0xBF9F0000) // s_code_end (256B icache prefetch guard)
+        pi2 += 1
+    }
+
+    // .dynamic
+    buf_zeros(out, dyn_off - out.len)
+    buf_u64(out, 4); buf_u64(out, hash_off)     // DT_HASH
+    buf_u64(out, 5); buf_u64(out, dynstr_off)   // DT_STRTAB
+    buf_u64(out, 6); buf_u64(out, dynsym_off)   // DT_SYMTAB
+    buf_u64(out, 10); buf_u64(out, dynstr.len)  // DT_STRSZ
+    buf_u64(out, 11); buf_u64(out, 24)          // DT_SYMENT
+    buf_u64(out, 0); buf_u64(out, 0)            // DT_NULL
+    buf_u64(out, 0); buf_u64(out, 0)
+
+    // .shstrtab + 9 section headers
+    buf_zeros(out, shstr_off - out.len)
+    buf_bytes(out, shstr.data, shstr.len)
+    buf_zeros(out, shdr_off - out.len)
+
+    // [0] NULL
+    elf_write_shdr_a(out, 0, 0, 0, 0, 0); elf_write_shdr_b(out, 0, 0, 0, 0, 0)
+    // [1] .note (SHT_NOTE=7, SHF_ALLOC=2)
+    elf_write_shdr_a(out, shn_note, 7, 2, note_off, note_off); elf_write_shdr_b(out, note_buf.len, 0, 0, 4, 0)
+    // [2] .hash (SHT_HASH=5, SHF_ALLOC=2, link=.dynsym=3)
+    elf_write_shdr_a(out, shn_hash, 5, 2, hash_off, hash_off); elf_write_shdr_b(out, hash_buf.len, 3, 0, 4, 4)
+    // [3] .dynsym (SHT_DYNSYM=11, SHF_ALLOC=2, link=.dynstr=4, info=1)
+    elf_write_shdr_a(out, shn_dynsym, 11, 2, dynsym_off, dynsym_off); elf_write_shdr_b(out, dynsym_sz, 4, 1, 8, 24)
+    // [4] .dynstr (SHT_STRTAB=3, SHF_ALLOC=2)
+    elf_write_shdr_a(out, shn_dynstr, 3, 2, dynstr_off, dynstr_off); elf_write_shdr_b(out, dynstr.len, 0, 0, 1, 0)
+    // [5] .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+    elf_write_shdr_a(out, shn_rodata, 1, 2, rodata_off, rodata_off); elf_write_shdr_b(out, rodata_sz, 0, 0, 64, 0)
+    // [6] .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    elf_write_shdr_a(out, shn_text, 1, 6, text_off, text_off); elf_write_shdr_b(out, text_sz, 0, 0, 256, 0)
+    // [7] .dynamic (SHT_DYNAMIC=6, SHF_WRITE|SHF_ALLOC=3, link=.dynstr=4)
+    elf_write_shdr_a(out, shn_dyn, 6, 3, dyn_off, dyn_off); elf_write_shdr_b(out, dyn_sz, 4, 0, 8, 16)
+    // [8] .shstrtab (SHT_STRTAB=3)
+    elf_write_shdr_a(out, shn_shstr, 3, 0, 0, shstr_off); elf_write_shdr_b(out, shstr.len, 0, 0, 1, 0)
+
+    // Patch e_shoff (+40), e_shentsize (+58), e_shnum (+60), e_shstrndx (+62)
+    buf_patch64(out, 40, shdr_off)
+    buf_patch16(out, 58, 64)
+    buf_patch16(out, 60, shnum)
+    buf_patch16(out, 62, 8)
+
+    if mp_buf.data != null   { sys_munmap(mp_buf.data, mp_buf.cap) }
+    if note_buf.data != null { sys_munmap(note_buf.data, note_buf.cap) }
+    if dynstr.data != null   { sys_munmap(dynstr.data, dynstr.cap) }
+    if hash_buf.data != null { sys_munmap(hash_buf.data, hash_buf.cap) }
+    if shstr.data != null    { sys_munmap(shstr.data, shstr.cap) }
+    sys_munmap(fn_str_off as *u8, align_up((k_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(kd_str_off as *u8, align_up((k_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(buckets as *u8, align_up(nbucket * sizeof(i64), 4096))
+    sys_munmap(chains as *u8, align_up(sym_cnt * sizeof(i64), 4096))
+    sys_munmap(k_text_off as *u8, align_up((k_cnt + 1) * sizeof(i64), 4096))
+}

@@ -1,0 +1,252 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native AMD GFX11 (RDNA 3) Instruction Encoder
+
+import core.config
+import core.mem_io
+import core.diag
+import gpu_ra.state as gpu_ra_state
+import amdgpu.isa_tables
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct AmdBranchPatch {
+    code_off: i64, // byte offset inside fn code buffer of SOPP word
+    target_bb: i64,
+}
+
+@inline(always)
+fn amd_try_inline_const_i32(val: i64) -> i64 {
+    let s32 = ((val & 0xFFFFFFFF) << 32) >> 32
+    if s32 >= 0 && s32 <= 64 { return 128 + s32 }
+    if s32 >= -16 && s32 <= -1 { return 192 + (-s32) }
+    return -1
+}
+
+fn amd_encode_src(kind: i64, val: i64, has_lit: *i64, lit_val: *i64) -> i64 {
+    if kind == GOP_NONE { return 128 }
+    if kind == GOP_PHYS_S { return val & 0x7F }
+    if kind == GOP_PHYS_V { return 256 + (val & 0xFF) }
+    if kind == GOP_IMM {
+        let inl = amd_try_inline_const_i32(val)
+        if inl >= 0 { return inl }
+        if *has_lit != 0 {
+            if (*lit_val & 0xFFFFFFFF) != (val & 0xFFFFFFFF) {
+                die_msg("AMDGPU encoder error: multiple distinct 32-bit literals in one instruction")
+            }
+            return 255
+        }
+        *has_lit = 1
+        *lit_val = val & 0xFFFFFFFF
+        return 255
+    }
+    die_msg("AMDGPU encoder error: unresolved operand kind")
+    return 0
+}
+
+fn amd_encode_inst(inst: *GpuMirInst, b: *Buf, patches: *AmdBranchPatch, patch_cnt: *i64, patch_cap: *i64, base_off: i64) {
+    let op = inst.op
+    let fmt = amd_op_fmt(op)
+    let hw = amd_op_hw(op)
+    var has_lit: i64 = 0
+    var lit_val: i64 = 0
+
+    if fmt == AMD_FMT_SOP2 {
+        let sdst = inst.dst & 0x7F
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let s1 = amd_encode_src(inst.sk1, inst.s1, &has_lit, &lit_val)
+        let w = (2 << 30) | (hw << 23) | (sdst << 16) | (s1 << 8) | s0
+        buf_u32(b, w)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_SOP1 {
+        let sdst = inst.dst & 0x7F
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let w = (0x17D << 23) | (sdst << 16) | (hw << 8) | s0
+        buf_u32(b, w)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_SOPK {
+        var sdst: i64 = 124 // null
+        if inst.dst_kind == GOP_PHYS_S { sdst = inst.dst & 0x7F }
+        let imm16 = inst.imm & 0xFFFF
+        let w = (0x0B << 28) | (hw << 23) | (sdst << 16) | imm16
+        buf_u32(b, w)
+        return
+    }
+    if fmt == AMD_FMT_SOPC {
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let s1 = amd_encode_src(inst.sk1, inst.s1, &has_lit, &lit_val)
+        let w = (0x17E << 23) | (hw << 16) | (s1 << 8) | s0
+        buf_u32(b, w)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_SOPP {
+        var imm16 = inst.imm & 0xFFFF
+        if op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ {
+            if *patch_cnt < *patch_cap {
+                let pi = *patch_cnt
+                *patch_cnt = pi + 1
+                patches[pi].code_off = b.len - base_off
+                patches[pi].target_bb = inst.imm
+            } else {
+                die_msg("AMDGPU branch patch overflow")
+            }
+            imm16 = 0
+        }
+        let w = (0x17F << 23) | (hw << 16) | imm16
+        buf_u32(b, w)
+        return
+    }
+    if fmt == AMD_FMT_SMEM {
+        if op == AmdOp.S_GL1_INV {
+            buf_u32(b, (0x3D << 26) | (hw << 18))
+            buf_u32(b, 0)
+            return
+        }
+        let sdata = inst.dst & 0x7F
+        let sbase = (inst.s0 >> 1) & 0x3F
+        let off21 = inst.imm & 0x1FFFFF
+        let w0 = (0x3D << 26) | (hw << 18) | (sdata << 6) | sbase
+        let w1 = (0x7C << 25) | off21
+        buf_u32(b, w0)
+        buf_u32(b, w1)
+        return
+    }
+    if fmt == AMD_FMT_VOP1 {
+        var vdst: i64 = 0
+        if inst.dst_kind == GOP_PHYS_S { vdst = inst.dst & 0xFF }
+        else { vdst = inst.dst & 0xFF }
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let w = (0x3F << 25) | (vdst << 17) | (hw << 9) | s0
+        buf_u32(b, w)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_VOP2 {
+        let vdst = inst.dst & 0xFF
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let vs1 = inst.s1 & 0xFF
+        let w = (hw << 25) | (vdst << 17) | (vs1 << 9) | s0
+        buf_u32(b, w)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_VOP3 || fmt == AMD_FMT_VOP3B || fmt == AMD_FMT_VOP3_CMP {
+        var vdst = inst.dst & 0xFF
+        var w0 = (0x35 << 26) | (hw << 16) | vdst
+        if fmt == AMD_FMT_VOP3B {
+            let sdst = inst.dst2 & 0x7F
+            w0 = (0x35 << 26) | (hw << 16) | (sdst << 8) | vdst
+        }
+        let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val)
+        let s1 = amd_encode_src(inst.sk1, inst.s1, &has_lit, &lit_val)
+        let s2 = amd_encode_src(inst.sk2, inst.s2, &has_lit, &lit_val)
+        let w1 = (s2 << 18) | (s1 << 9) | s0
+        buf_u32(b, w0)
+        buf_u32(b, w1)
+        if has_lit != 0 { buf_u32(b, lit_val) }
+        return
+    }
+    if fmt == AMD_FMT_GLOBAL || fmt == AMD_FMT_SCRATCH {
+        var seg: i64 = 2
+        if fmt == AMD_FMT_SCRATCH { seg = 1 }
+        var glc: i64 = 0
+        if (inst.flags & GMIR_F_GLC) != 0 { glc = 1 }
+        var slc: i64 = 0
+        if (inst.flags & GMIR_F_SLC) != 0 { slc = 1 }
+        let off13 = inst.imm & 0x1FFF
+        let w0 = (0x37 << 26) | (hw << 18) | (seg << 16) | (glc << 14) | (slc << 13) | off13
+
+        var vdst: i64 = 0
+        if inst.dst_kind == GOP_PHYS_V { vdst = inst.dst & 0xFF }
+        var sve: i64 = 0
+        var saddr: i64 = 0x7C
+        var vaddr: i64 = 0
+        var vdata: i64 = 0
+
+        if op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B32 {
+            // dst=ret, s0=v[addr], s1=v[data] (2 consecutive VGPRs: new, cmp? Note: ISA uses s1=src/cmp pair), s2=optional saddr
+            if inst.sk0 == GOP_PHYS_V { vaddr = inst.s0 & 0xFF }
+            if inst.sk1 == GOP_PHYS_V { vdata = inst.s1 & 0xFF }
+            if inst.sk2 == GOP_PHYS_S { saddr = inst.s2 & 0x7F }
+        } else if (inst.flags & GMIR_F_IS_MEM_ST) != 0 {
+            if fmt == AMD_FMT_SCRATCH {
+                // sk0=vdata, sk1=optional vaddr (off if none)
+                vdata = inst.s0 & 0xFF
+                if inst.sk1 == GOP_PHYS_V { vaddr = inst.s1 & 0xFF; sve = 1 }
+            } else {
+                // sk0=vdata, sk1=vaddr, sk2=optional saddr
+                vdata = inst.s0 & 0xFF
+                if inst.sk1 == GOP_PHYS_V { vaddr = inst.s1 & 0xFF }
+                if inst.sk2 == GOP_PHYS_S { saddr = inst.s2 & 0x7F }
+            }
+        } else {
+            if fmt == AMD_FMT_SCRATCH {
+                if inst.sk0 == GOP_PHYS_V { vaddr = inst.s0 & 0xFF; sve = 1 }
+            } else {
+                if inst.sk0 == GOP_PHYS_V { vaddr = inst.s0 & 0xFF }
+                if inst.sk1 == GOP_PHYS_S { saddr = inst.s1 & 0x7F }
+            }
+        }
+
+        let w1 = (vdst << 24) | (sve << 23) | (saddr << 16) | (vdata << 8) | vaddr
+        buf_u32(b, w0)
+        buf_u32(b, w1)
+        return
+    }
+    die_msg("AMDGPU encoder error: unsupported format")
+}
+
+fn amd_encode_fn(f: *GpuMirFn, out_code: *Buf) {
+    let base_off = out_code.len
+    var patch_cap = f.inst_cnt + 64
+    let patches = mmap_alloc_buf(patch_cap, sizeof(AmdBranchPatch)) as *AmdBranchPatch
+    var patch_cnt: i64 = 0
+
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        f.bbs[b].byte_off = out_code.len - base_off
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            amd_encode_inst(&f.insts[idx], out_code, patches, &patch_cnt, &patch_cap, base_off)
+            idx = f.insts[idx].next
+        }
+        b += 1
+    }
+
+    // Patch all SOPP relative branch targets
+    var pi: i64 = 0
+    while pi < patch_cnt {
+        let p_off = patches[pi].code_off
+        let t_bb = patches[pi].target_bb
+        let t_off = f.bbs[t_bb].byte_off
+        let dwords = (t_off - (p_off + 4)) >> 2
+        if dwords < -32768 || dwords > 32767 {
+            die_msg("AMDGPU branch target out of 16-bit SOPP range")
+        }
+        let abs_off = base_off + p_off
+        let cur_p = (out_code.data + abs_off) as *u32
+        let old_w = cur_p[0] as i64
+        buf_patch32(out_code, abs_off, (old_w & (~0xFFFF)) | (dwords & 0xFFFF))
+        pi += 1
+    }
+
+    sys_munmap(patches as *u8, align_up(patch_cap * sizeof(AmdBranchPatch), 4096))
+}

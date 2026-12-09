@@ -315,10 +315,10 @@ if "$FICSHC" --gpu=vulkan:1.1 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_ad
 fi
 grep -q "Phase 2" "$TMP/neg_vk11.err"
 
-if "$FICSHC" --gpu=amd:gfx1101 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_amd.err"; then
-    echo "FAIL: amd-only --gpu-emit-only succeeded without AMDGPU backend"; exit 1
+if "$FICSHC" --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir="$TMP" "$TMP/vec_add.fsc" 2>"$TMP/neg_nv.err"; then
+    echo "FAIL: nvidia-only --gpu-emit-only succeeded without NVIDIA backend"; exit 1
 fi
-grep -q "GPU codegen backends are not yet implemented" "$TMP/neg_amd.err"
+grep -q "GPU codegen backends are not yet implemented" "$TMP/neg_nv.err"
 echo "  ok: Cat 9 negative CLI diagnostics verified"
 
 echo "PASS: GPU Phase 1A.2 Vulkan SPIR-V suite passed"

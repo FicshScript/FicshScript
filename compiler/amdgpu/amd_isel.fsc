@@ -1,0 +1,2490 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU IR -> Native AMD GFX11 MIR Instruction Selection
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_ra.state as gpu_ra_state
+import amdgpu.isa_tables
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct AmdKernelAbi {
+    param_start: i64,
+    param_cnt: i64,
+    param_off: *i64,
+    param_sz: *i64,
+    trap_off: i64,     // -1 if no trap pointer needed
+    implicit_off: i64, // -1 if no implicit workgroup/grid dims needed
+    kernarg_size: i64,
+    kernarg_align: i64,
+    need_wg_x: i64,
+    need_wg_y: i64,
+    need_wg_z: i64,
+    need_tid_dim: i64, // 0=X only, 1=X+Y, 2=X+Y+Z
+}
+
+struct AmdSelScope {
+    merge_bb: i64,
+    else_hdr_mir: i64,
+    merge_restore_mir: i64,
+    s_second: i64,
+    s_merge_exec: i64,
+    s_then_done: i64,
+    in_else: i64,
+    has_else: i64,
+    hdr_is_div: i64,
+}
+
+struct AmdLoopScope {
+    header_bb: i64,
+    merge_bb: i64,
+    cont_bb: i64,
+    s_exit: i64,
+    s_cont: i64,
+    entry_sel_depth: i64,
+}
+
+struct AmdIselCtx {
+    fi: i64,
+    f: *GpuMirFn,
+    abi: *AmdKernelAbi,
+    vc: i64,
+    scnt: i64,
+    sstart: i64,
+    vtid_start: i64,
+    vtid_cnt: i64,
+
+    vreg_mir: *i64,
+    vreg_is_unif: *u8,
+    vreg_tid: *i64,
+
+    slot_off: *i64,
+    vloc_is_scratch: *u8,
+    vloc_slot: *i64,
+    vloc_off: *i64,
+
+    v_tid_x: i64,
+    v_tid_y: i64,
+    v_tid_z: i64,
+    v_lin_id: i64,
+    v_zero: i64,
+
+    mir_bb_of_ir: *i64,
+    bb_visited: *u8,
+    bb_loop_exit_s: *i64,
+    bb_loop_cont_s: *i64,
+    bb_loop_pre_init: *i64,
+    bb_sel_then_mask: *i64,
+    bb_sel_merge_exec: *i64,
+    bb_sel_was_div: *u8,
+    bb_is_loop_hdr: *u8,
+
+    sel_stack: [32]AmdSelScope,
+    sel_depth: i64,
+    loop_stack: [32]AmdLoopScope,
+    loop_depth: i64,
+}
+
+fn amd_abi_init_and_compute(fi: i64, abi: *AmdKernelAbi) {
+    let fn_p = &g_funcs[fi]
+    abi.param_start = fn_p.param_start
+    abi.param_cnt   = fn_p.param_cnt
+    abi.param_off   = mmap_alloc_buf(abi.param_cnt + 1, sizeof(i64)) as *i64
+    abi.param_sz    = mmap_alloc_buf(abi.param_cnt + 1, sizeof(i64)) as *i64
+
+    var off: i64 = 0
+    var max_al: i64 = 8
+    var pi: i64 = 0
+    while pi < abi.param_cnt {
+        let ptid = g_fn_params[abi.param_start + pi].type_id
+        var sz = type_sizeof(ptid)
+        var al = type_alignof(ptid)
+        if al < 1 { al = 1 }
+        if sz < 1 { sz = 1 }
+        if al > max_al { max_al = al }
+        off = align_up(off, al)
+        abi.param_off[pi] = off
+        abi.param_sz[pi]  = sz
+        off += sz
+        pi += 1
+    }
+
+    var has_traps: bool = false
+    var need_dyn_wg: bool = (fn_p.gpu_wg_x == 0)
+    abi.need_wg_x = 1
+    abi.need_wg_y = 0
+    abi.need_wg_z = 0
+    abi.need_tid_dim = 0
+
+    let s = fn_p.ir_start
+    let c = fn_p.ir_count
+    var k: i64 = 0
+    while k < c {
+        let inst = &g_ir[s + k]
+        let op = inst.op
+        if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+            if g_gpu_trap_mode != GPU_TRAP_OFF { has_traps = true }
+        } else if op == IROp.GpuWorkitemId {
+            let sub = inst.imm
+            if sub == GPU_WID_GLOBAL_Y || sub == GPU_WID_WG_Y { abi.need_wg_y = 1 }
+            if sub == GPU_WID_GLOBAL_Z || sub == GPU_WID_WG_Z { abi.need_wg_z = 1 }
+            if sub == GPU_WID_LOCAL_Y || sub == GPU_WID_GLOBAL_Y || sub == GPU_WID_LOCAL_LINEAR {
+                if abi.need_tid_dim < 1 { abi.need_tid_dim = 1 }
+            }
+            if sub == GPU_WID_LOCAL_Z || sub == GPU_WID_GLOBAL_Z || (sub == GPU_WID_LOCAL_LINEAR && fn_p.gpu_wg_z != 1) {
+                abi.need_tid_dim = 2
+            }
+            if sub >= GPU_WID_WG_SIZE_X && sub <= GPU_WID_WG_SIZE_Z && fn_p.gpu_wg_x == 0 {
+                need_dyn_wg = true
+            }
+            if sub >= GPU_WID_NUM_WG_X && sub <= GPU_WID_NUM_WG_Z {
+                need_dyn_wg = true
+            }
+        } else if op == IROp.GpuSubgroupInfo {
+            let sub = inst.imm
+            if sub == GPU_SG_ID || sub == GPU_SG_COUNT {
+                if fn_p.gpu_wg_x == 0 { need_dyn_wg = true }
+                if abi.need_tid_dim < 2 && (fn_p.gpu_wg_z != 1 || fn_p.gpu_wg_x == 0) { abi.need_tid_dim = 2 }
+                else if abi.need_tid_dim < 1 && fn_p.gpu_wg_y != 1 { abi.need_tid_dim = 1 }
+            }
+        }
+        k += 1
+    }
+    if has_traps {
+        abi.need_wg_y = 1; abi.need_wg_z = 1; abi.need_tid_dim = 2
+        if fn_p.gpu_wg_x == 0 { need_dyn_wg = true }
+    }
+
+    abi.trap_off = -1
+    if has_traps {
+        off = align_up(off, 8)
+        abi.trap_off = off
+        off += 8
+    }
+    abi.implicit_off = -1
+    if need_dyn_wg {
+        off = align_up(off, 4)
+        abi.implicit_off = off
+        off += 24
+    }
+    abi.kernarg_align = max_al
+    abi.kernarg_size  = align_up(off, 8)
+}
+
+fn amd_abi_free(abi: *AmdKernelAbi) {
+    if abi.param_off != null { sys_munmap(abi.param_off as *u8, align_up((abi.param_cnt + 1) * sizeof(i64), 4096)); abi.param_off = null }
+    if abi.param_sz != null  { sys_munmap(abi.param_sz as *u8, align_up((abi.param_cnt + 1) * sizeof(i64), 4096)); abi.param_sz = null }
+}
+
+@inline(always)
+fn isel_is_signed_tid(tid: i64) -> bool {
+    return type_is_int(tid) && !type_is_unsigned(tid)
+}
+
+@inline(always)
+fn isel_tid_dwords(tid: i64) -> i64 {
+    let sz = type_sizeof(tid)
+    if sz <= 4 { return 1 }
+    if sz <= 8 { return 2 }
+    return 4
+}
+
+@inline(always)
+fn isel_tid_rc(tid: i64, is_unif: bool) -> i64 {
+    let sz = type_sizeof(tid)
+    if type_is_simd(tid) {
+        if sz <= 8 { return GRC_VGPR2 }
+        return GRC_VGPR4
+    }
+    if type_is_float(tid) {
+        if sz == 8 { return GRC_VGPR2 }
+        return GRC_VGPR
+    }
+    if is_unif {
+        if sz == 8 { return GRC_SGPR2 }
+        return GRC_SGPR
+    }
+    if sz == 8 { return GRC_VGPR2 }
+    return GRC_VGPR
+}
+
+@inline(always)
+fn isel_emit1(f: *GpuMirFn, bb: i64, op: i64, dk: i64, dst: i64, d_sub: i64, sk0: i64, s0: i64, s0_sub: i64, imm: i64, flags: i64) -> i64 {
+    let i = gmir_alloc_inst(f)
+    f.insts[i].op = op
+    f.insts[i].dst_kind = dk; f.insts[i].dst = dst; f.insts[i].d_sub = d_sub
+    f.insts[i].sk0 = sk0; f.insts[i].s0 = s0; f.insts[i].s0_sub = s0_sub
+    f.insts[i].imm = imm
+    f.insts[i].flags = flags
+    return gmir_append_inst(f, bb, i)
+}
+
+@inline(always)
+fn isel_emit2(f: *GpuMirFn, bb: i64, op: i64, dk: i64, dst: i64, d_sub: i64,
+              sk0: i64, s0: i64, s0_sub: i64, sk1: i64, s1: i64, s1_sub: i64, imm: i64, flags: i64) -> i64 {
+    let i = gmir_alloc_inst(f)
+    f.insts[i].op = op
+    f.insts[i].dst_kind = dk; f.insts[i].dst = dst; f.insts[i].d_sub = d_sub
+    f.insts[i].sk0 = sk0; f.insts[i].s0 = s0; f.insts[i].s0_sub = s0_sub
+    f.insts[i].sk1 = sk1; f.insts[i].s1 = s1; f.insts[i].s1_sub = s1_sub
+    f.insts[i].imm = imm
+    f.insts[i].flags = flags
+    return gmir_append_inst(f, bb, i)
+}
+
+@inline(always)
+fn isel_emit3(f: *GpuMirFn, bb: i64, op: i64, dk: i64, dst: i64, d_sub: i64,
+              sk0: i64, s0: i64, s0_sub: i64, sk1: i64, s1: i64, s1_sub: i64, sk2: i64, s2: i64, s2_sub: i64, flags: i64) -> i64 {
+    let i = gmir_alloc_inst(f)
+    f.insts[i].op = op
+    f.insts[i].dst_kind = dk; f.insts[i].dst = dst; f.insts[i].d_sub = d_sub
+    f.insts[i].sk0 = sk0; f.insts[i].s0 = s0; f.insts[i].s0_sub = s0_sub
+    f.insts[i].sk1 = sk1; f.insts[i].s1 = s1; f.insts[i].s1_sub = s1_sub
+    f.insts[i].sk2 = sk2; f.insts[i].s2 = s2; f.insts[i].s2_sub = s2_sub
+    f.insts[i].flags = flags
+    return gmir_append_inst(f, bb, i)
+}
+
+fn isel_op_is_vgpr(f: *GpuMirFn, kind: i64, val: i64) -> bool {
+    if kind == GOP_PHYS_V { return true }
+    if kind == GOP_VREG { return grc_is_vgpr(f.vregs[val].rc) }
+    return false
+}
+
+fn isel_op_is_sgpr(f: *GpuMirFn, kind: i64, val: i64) -> bool {
+    if kind == GOP_PHYS_S { return true }
+    if kind == GOP_VREG { return !grc_is_vgpr(f.vregs[val].rc) }
+    return false
+}
+
+// Materialize 1-dword operand into a VGPR if it is SGPR or IMM
+fn isel_to_vgpr32(f: *GpuMirFn, bb: i64, kind: i64, val: i64, sub: i64) -> i64 {
+    if kind == GOP_VREG && grc_is_vgpr(f.vregs[val].rc) && sub == 0 && f.vregs[val].rc == GRC_VGPR {
+        return val
+    }
+    let vr = gmir_new_vreg(f, GRC_VGPR)
+    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, vr, 0, kind, val, sub, 0, 0)
+    return vr
+}
+
+// Materialize a 2-dword (64-bit) operand into GRC_VGPR2
+fn isel_to_vgpr64(f: *GpuMirFn, bb: i64, kind: i64, val: i64) -> i64 {
+    if kind == GOP_VREG && f.vregs[val].rc == GRC_VGPR2 { return val }
+    let vr = gmir_new_vreg(f, GRC_VGPR2)
+    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, vr, 0, kind, val, 0, 0, 0)
+    var hi_k = kind
+    var hi_v = val
+    var hi_sub: i64 = 1
+    if kind == GOP_VREG && grc_width(f.vregs[val].rc, 32) < 2 {
+        hi_k = GOP_IMM; hi_v = 0; hi_sub = 0
+    } else if kind == GOP_IMM {
+        hi_v = (val >> 32) & 0xFFFFFFFF; hi_sub = 0
+    }
+    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, vr, 1, hi_k, hi_v, hi_sub, 0, 0)
+    return vr
+}
+
+// Materialize 1-dword operand into GRC_SGPR
+fn isel_to_sgpr32(f: *GpuMirFn, bb: i64, kind: i64, val: i64, sub: i64) -> i64 {
+    if kind == GOP_VREG && !grc_is_vgpr(f.vregs[val].rc) && sub == 0 {
+        return val
+    }
+    let sr = gmir_new_vreg(f, GRC_SGPR)
+    if isel_op_is_vgpr(f, kind, val) {
+        isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, sr, 0, kind, val, sub, 0, 0)
+    } else {
+        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, sr, 0, kind, val, sub, 0, 0)
+    }
+    return sr
+}
+
+// Move SGPR-or-IMM operand into physical/virtual dst (supports 1 or 2 dwords)
+fn isel_copy_ir_vreg(f: *GpuMirFn, bb: i64, dst_vr: i64, src_kind: i64, src_val: i64, src_tid: i64) {
+    let dst_vgpr = grc_is_vgpr(f.vregs[dst_vr].rc)
+    let nw = grc_width(f.vregs[dst_vr].rc, 32)
+    var sw: i64 = 1
+    if src_kind == GOP_VREG { sw = grc_width(f.vregs[src_val].rc, 32) }
+    var j: i64 = 0
+    while j < nw {
+        var sk = src_kind
+        var sv = src_val
+        var ssub = j
+        if src_kind == GOP_IMM {
+            ssub = 0
+            if j == 0 { sv = src_val & 0xFFFFFFFF }
+            else if j == 1 { sv = (src_val >> 32) & 0xFFFFFFFF }
+            else { sv = 0 }
+        } else if j >= sw {
+            sk = GOP_IMM; sv = 0; ssub = 0
+        }
+        if dst_vgpr {
+            isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, dst_vr, j, sk, sv, ssub, 0, 0)
+        } else if isel_op_is_vgpr(f, sk, sv) {
+            isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, dst_vr, j, sk, sv, ssub, 0, 0)
+        } else {
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, dst_vr, j, sk, sv, ssub, 0, 0)
+        }
+        j += 1
+    }
+    let _u = src_tid
+}
+
+// Constant-bus-safe VOP2 emitter: src1 MUST be VGPR. If s1 is SGPR/IMM, either flip commutative op or move s1 -> VGPR.
+fn isel_emit_vop2_safe(f: *GpuMirFn, bb: i64, op: i64, rev_op: i64, dst: i64, d_sub: i64,
+                       sk0: i64, s0: i64, s0_sub: i64, sk1: i64, s1: i64, s1_sub: i64) {
+    var k0 = sk0; var v0 = s0; var sub0 = s0_sub
+    var k1 = sk1; var v1 = s1; var sub1 = s1_sub
+    var use_op = op
+
+    if !isel_op_is_vgpr(f, k1, v1) {
+        if isel_op_is_vgpr(f, k0, v0) && rev_op >= 0 {
+            use_op = rev_op
+            k1 = sk0; v1 = s0; sub1 = s0_sub
+            k0 = sk1; v0 = s1; sub0 = s1_sub
+        } else {
+            v1 = isel_to_vgpr32(f, bb, k1, v1, sub1)
+            k1 = GOP_VREG; sub1 = 0
+        }
+    }
+    isel_emit2(f, bb, use_op, GOP_VREG, dst, d_sub, k0, v0, sub0, k1, v1, sub1, 0, 0)
+}
+
+// Constant-bus-safe VOP3 emitter: at most ONE scalar/imm operand across src0/src1/src2
+fn isel_emit_vop3_safe(f: *GpuMirFn, bb: i64, op: i64, dst: i64, d_sub: i64,
+                       sk0: i64, s0: i64, s0_sub: i64,
+                       sk1: i64, s1: i64, s1_sub: i64,
+                       sk2: i64, s2: i64, s2_sub: i64, flags: i64) -> i64 {
+    var k0 = sk0; var v0 = s0; var u0 = s0_sub
+    var k1 = sk1; var v1 = s1; var u1 = s1_sub
+    var k2 = sk2; var v2 = s2; var u2 = s2_sub
+    var scalar_cnt: i64 = 0
+    if k0 != GOP_NONE && !isel_op_is_vgpr(f, k0, v0) { scalar_cnt += 1 }
+    if k1 != GOP_NONE && !isel_op_is_vgpr(f, k1, v1) {
+        if scalar_cnt >= 1 {
+            v1 = isel_to_vgpr32(f, bb, k1, v1, u1)
+            k1 = GOP_VREG; u1 = 0
+        } else { scalar_cnt += 1 }
+    }
+    if k2 != GOP_NONE && !isel_op_is_vgpr(f, k2, v2) {
+        if scalar_cnt >= 1 {
+            v2 = isel_to_vgpr32(f, bb, k2, v2, u2)
+            k2 = GOP_VREG; u2 = 0
+        } else { scalar_cnt += 1 }
+    }
+    return isel_emit3(f, bb, op, GOP_VREG, dst, d_sub, k0, v0, u0, k1, v1, u1, k2, v2, u2, flags)
+}
+
+// Constant-bus-safe SOP2 emitter: materialize any non-inline IMM? (Wait: SOP2 allows ONE 32-bit literal; if two non-inline IMMs, move one)
+fn isel_emit_sop2_safe(f: *GpuMirFn, bb: i64, op: i64, dst: i64, d_sub: i64,
+                       sk0: i64, s0: i64, s0_sub: i64, sk1: i64, s1: i64, s1_sub: i64) {
+    var k0 = sk0; var v0 = s0; var u0 = s0_sub
+    var k1 = sk1; var v1 = s1; var u1 = s1_sub
+    if k0 == GOP_IMM && k1 == GOP_IMM {
+        v0 = isel_to_sgpr32(f, bb, k0, v0, u0)
+        k0 = GOP_VREG; u0 = 0
+    }
+    isel_emit2(f, bb, op, GOP_VREG, dst, d_sub, k0, v0, u0, k1, v1, u1, 0, 0)
+}
+
+// Load kernarg bytes at byte offset `koff` into MIR dst `dst_vr`
+fn isel_load_kernarg(ctx: *AmdIselCtx, bb: i64, koff: i64, sz: i64, signed: bool, dst_vr: i64) {
+    let f = ctx.f
+    let dst_unif = !grc_is_vgpr(f.vregs[dst_vr].rc)
+    var s_dst = dst_vr
+    if !dst_unif {
+        var rc = GRC_SGPR
+        if sz == 8 { rc = GRC_SGPR2 }
+        else if sz > 8 { rc = GRC_SGPR4 }
+        s_dst = gmir_new_vreg(f, rc)
+    }
+
+    if sz == 16 {
+        // S_LOAD_B128 requires 16-byte aligned offset if possible; if unaligned, two S_LOAD_B64
+        if (koff & 15) == 0 {
+            let i = isel_emit1(f, bb, AmdOp.S_LOAD_B128, GOP_VREG, s_dst, 0, GOP_PHYS_S, 0, 0, koff, GMIR_F_IS_SMEM)
+            f.insts[i].aux = 4
+        } else {
+            let s_lo = gmir_new_vreg(f, GRC_SGPR2)
+            let s_hi = gmir_new_vreg(f, GRC_SGPR2)
+            let i0 = isel_emit1(f, bb, AmdOp.S_LOAD_B64, GOP_VREG, s_lo, 0, GOP_PHYS_S, 0, 0, koff, GMIR_F_IS_SMEM)
+            f.insts[i0].aux = 2
+            let i1 = isel_emit1(f, bb, AmdOp.S_LOAD_B64, GOP_VREG, s_hi, 0, GOP_PHYS_S, 0, 0, koff + 8, GMIR_F_IS_SMEM)
+            f.insts[i1].aux = 2
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, s_dst, 0, GOP_VREG, s_lo, 0, 0, 0)
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, s_dst, 1, GOP_VREG, s_lo, 1, 0, 0)
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, s_dst, 2, GOP_VREG, s_hi, 0, 0, 0)
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, s_dst, 3, GOP_VREG, s_hi, 1, 0, 0)
+        }
+    } else if sz == 8 {
+        if (koff & 7) == 0 {
+            let i = isel_emit1(f, bb, AmdOp.S_LOAD_B64, GOP_VREG, s_dst, 0, GOP_PHYS_S, 0, 0, koff, GMIR_F_IS_SMEM)
+            f.insts[i].aux = 2
+        } else {
+            isel_emit1(f, bb, AmdOp.S_LOAD_B32, GOP_VREG, s_dst, 0, GOP_PHYS_S, 0, 0, koff, GMIR_F_IS_SMEM)
+            isel_emit1(f, bb, AmdOp.S_LOAD_B32, GOP_VREG, s_dst, 1, GOP_PHYS_S, 0, 0, koff + 4, GMIR_F_IS_SMEM)
+        }
+    } else if sz == 4 {
+        let al_off = koff & (~3)
+        isel_emit1(f, bb, AmdOp.S_LOAD_B32, GOP_VREG, s_dst, 0, GOP_PHYS_S, 0, 0, al_off, GMIR_F_IS_SMEM)
+    } else {
+        // 1 or 2 byte kernarg: load aligned dword, shift & mask/sext
+        let al_off = koff & (~3)
+        let sh = (koff & 3) * 8
+        let raw = gmir_new_vreg(f, GRC_SGPR)
+        isel_emit1(f, bb, AmdOp.S_LOAD_B32, GOP_VREG, raw, 0, GOP_PHYS_S, 0, 0, al_off, GMIR_F_IS_SMEM)
+        var shifted = raw
+        if sh != 0 {
+            shifted = gmir_new_vreg(f, GRC_SGPR)
+            isel_emit2(f, bb, AmdOp.S_LSHR_B32, GOP_VREG, shifted, 0, GOP_VREG, raw, 0, GOP_IMM, sh, 0, 0, 0)
+        }
+        var mask: i64 = 0xFFFF
+        if sz == 1 { mask = 0xFF }
+        if !signed {
+            isel_emit2(f, bb, AmdOp.S_AND_B32, GOP_VREG, s_dst, 0, GOP_VREG, shifted, 0, GOP_IMM, mask, 0, 0, 0)
+        } else {
+            let sbit = 32 - sz * 8
+            let tmp = gmir_new_vreg(f, GRC_SGPR)
+            isel_emit2(f, bb, AmdOp.S_LSHL_B32, GOP_VREG, tmp, 0, GOP_VREG, shifted, 0, GOP_IMM, sbit, 0, 0, 0)
+            isel_emit2(f, bb, AmdOp.S_ASHR_I32, GOP_VREG, s_dst, 0, GOP_VREG, tmp, 0, GOP_IMM, sbit, 0, 0, 0)
+        }
+    }
+
+    if !dst_unif {
+        let nw = grc_width(f.vregs[dst_vr].rc, 32)
+        var j: i64 = 0
+        while j < nw {
+            isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, dst_vr, j, GOP_VREG, s_dst, j, 0, 0)
+            j += 1
+        }
+    }
+}
+
+fn isel_emit_load_implicit(ctx: *AmdIselCtx, bb: i64, field_idx: i64, dst_vr: i64) {
+    let off = ctx.abi.implicit_off + field_idx * 4
+    isel_load_kernarg(ctx, bb, off, 4, false, dst_vr)
+}
+
+fn isel_emit_wg_size_dim(ctx: *AmdIselCtx, bb: i64, dim: i64, dst_vr: i64) {
+    let fn_p = &g_funcs[ctx.fi]
+    if fn_p.gpu_wg_x > 0 {
+        var cval = fn_p.gpu_wg_x
+        if dim == 1 { cval = fn_p.gpu_wg_y }
+        else if dim == 2 { cval = fn_p.gpu_wg_z }
+        isel_copy_ir_vreg(ctx.f, bb, dst_vr, GOP_IMM, cval, TID_U32)
+    } else {
+        isel_emit_load_implicit(ctx, bb, 3 + dim, dst_vr)
+    }
+}
+
+fn isel_emit_coord(ctx: *AmdIselCtx, bb: i64, sub: i64, dst_vr: i64) {
+    let f = ctx.f
+    let abi = ctx.abi
+    if sub >= GPU_WID_LOCAL_X && sub <= GPU_WID_LOCAL_Z {
+        var src_tid = ctx.v_tid_x
+        if sub == GPU_WID_LOCAL_Y { src_tid = ctx.v_tid_y }
+        else if sub == GPU_WID_LOCAL_Z { src_tid = ctx.v_tid_z }
+        if grc_is_vgpr(f.vregs[dst_vr].rc) {
+            isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, dst_vr, 0, GOP_VREG, src_tid, 0, 0, 0)
+        } else {
+            isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, dst_vr, 0, GOP_VREG, src_tid, 0, 0, 0)
+        }
+        return
+    }
+    if sub == GPU_WID_LOCAL_LINEAR {
+        if grc_is_vgpr(f.vregs[dst_vr].rc) {
+            isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, dst_vr, 0, GOP_VREG, ctx.v_lin_id, 0, 0, 0)
+        } else {
+            isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, dst_vr, 0, GOP_VREG, ctx.v_lin_id, 0, 0, 0)
+        }
+        return
+    }
+    if sub >= GPU_WID_WG_X && sub <= GPU_WID_WG_Z {
+        var sys_reg: i64 = f.user_sgprs
+        if sub == GPU_WID_WG_Y { sys_reg = f.user_sgprs + abi.need_wg_x }
+        else if sub == GPU_WID_WG_Z { sys_reg = f.user_sgprs + abi.need_wg_x + abi.need_wg_y }
+        if grc_is_vgpr(f.vregs[dst_vr].rc) {
+            isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, dst_vr, 0, GOP_PHYS_S, sys_reg, 0, 0, 0)
+        } else {
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, dst_vr, 0, GOP_PHYS_S, sys_reg, 0, 0, 0)
+        }
+        return
+    }
+    if sub >= GPU_WID_WG_SIZE_X && sub <= GPU_WID_WG_SIZE_Z {
+        isel_emit_wg_size_dim(ctx, bb, sub - GPU_WID_WG_SIZE_X, dst_vr)
+        return
+    }
+    if sub >= GPU_WID_NUM_WG_X && sub <= GPU_WID_NUM_WG_Z {
+        isel_emit_load_implicit(ctx, bb, sub - GPU_WID_NUM_WG_X, dst_vr)
+        return
+    }
+    // GPU_WID_GLOBAL_X/Y/Z = wg_id * wg_size + local_id
+    let dim = sub - GPU_WID_GLOBAL_X
+    var wg_s: i64 = f.user_sgprs
+    var tid_v = ctx.v_tid_x
+    if dim == 1 { wg_s = f.user_sgprs + abi.need_wg_x; tid_v = ctx.v_tid_y }
+    else if dim == 2 { wg_s = f.user_sgprs + abi.need_wg_x + abi.need_wg_y; tid_v = ctx.v_tid_z }
+    let wgs_r = gmir_new_vreg(f, GRC_SGPR)
+    isel_emit_wg_size_dim(ctx, bb, dim, wgs_r)
+    let prod = gmir_new_vreg(f, GRC_VGPR)
+    isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, prod, 0, GOP_PHYS_S, wg_s, 0, GOP_VREG, wgs_r, 0, GOP_NONE, 0, 0, 0)
+    isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, dst_vr, 0, GOP_VREG, prod, 0, GOP_VREG, tid_v, 0)
+}
+
+fn isel_emit_sub32_or_64(f: *GpuMirFn, bb: i64, d: i64, dw: i64, ka: i64, va: i64, kb: i64, vb: i64, is_sgpr: bool) {
+    if is_sgpr {
+        if dw == 1 {
+            isel_emit_sop2_safe(f, bb, AmdOp.S_SUB_U32, d, 0, ka, va, 0, kb, vb, 0)
+        } else {
+            isel_emit_sop2_safe(f, bb, AmdOp.S_SUB_U32, d, 0, ka, va, 0, kb, vb, 0)
+            isel_emit_sop2_safe(f, bb, AmdOp.S_SUBB_U32, d, 1, ka, va, 1, kb, vb, 1)
+        }
+        return
+    }
+    if dw == 1 {
+        if !isel_op_is_vgpr(f, kb, vb) {
+            let av = isel_to_vgpr32(f, bb, ka, va, 0)
+            isel_emit2(f, bb, AmdOp.V_SUBREV_NC_U32, GOP_VREG, d, 0, kb, vb, 0, GOP_VREG, av, 0, 0, 0)
+        } else {
+            isel_emit2(f, bb, AmdOp.V_SUB_NC_U32, GOP_VREG, d, 0, ka, va, 0, kb, vb, 0, 0, 0)
+        }
+    } else {
+        var b0v = vb; var k0 = kb; var u0 = 0
+        if !isel_op_is_vgpr(f, k0, b0v) { b0v = isel_to_vgpr32(f, bb, k0, b0v, 0); k0 = GOP_VREG }
+        let i0 = isel_emit_vop3_safe(f, bb, AmdOp.V_SUB_CO_U32, d, 0, ka, va, 0, k0, b0v, u0, GOP_NONE, 0, 0, GMIR_F_CLOBBER_VCC)
+        f.insts[i0].dst2_kind = GOP_PHYS_S; f.insts[i0].dst2 = 106 // vcc_lo
+        var b1v = vb; var k1 = kb; var u1 = 1
+        if !isel_op_is_vgpr(f, k1, b1v) { b1v = isel_to_vgpr32(f, bb, k1, b1v, 1); k1 = GOP_VREG; u1 = 0 }
+        isel_emit2(f, bb, AmdOp.V_SUB_CO_CI_U32, GOP_VREG, d, 1, ka, va, 1, k1, b1v, u1, 0, GMIR_F_CLOBBER_VCC)
+    }
+}
+
+fn isel_emit_add32_or_64(f: *GpuMirFn, bb: i64, d: i64, dw: i64, ka: i64, va: i64, kb: i64, vb: i64, is_sgpr: bool) {
+    if is_sgpr {
+        if dw == 1 {
+            isel_emit_sop2_safe(f, bb, AmdOp.S_ADD_U32, d, 0, ka, va, 0, kb, vb, 0)
+        } else {
+            isel_emit_sop2_safe(f, bb, AmdOp.S_ADD_U32, d, 0, ka, va, 0, kb, vb, 0)
+            isel_emit_sop2_safe(f, bb, AmdOp.S_ADDC_U32, d, 1, ka, va, 1, kb, vb, 1)
+        }
+        return
+    }
+    if dw == 1 {
+        isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, d, 0, ka, va, 0, kb, vb, 0)
+    } else {
+        var b0v = vb; var k0 = kb; var u0 = 0
+        if !isel_op_is_vgpr(f, k0, b0v) { b0v = isel_to_vgpr32(f, bb, k0, b0v, 0); k0 = GOP_VREG }
+        let i0 = isel_emit_vop3_safe(f, bb, AmdOp.V_ADD_CO_U32, d, 0, ka, va, 0, k0, b0v, u0, GOP_NONE, 0, 0, GMIR_F_CLOBBER_VCC)
+        f.insts[i0].dst2_kind = GOP_PHYS_S; f.insts[i0].dst2 = 106
+        var b1v = vb; var k1 = kb; var u1 = 1
+        if !isel_op_is_vgpr(f, k1, b1v) { b1v = isel_to_vgpr32(f, bb, k1, b1v, 1); k1 = GOP_VREG; u1 = 0 }
+        isel_emit2(f, bb, AmdOp.V_ADD_CO_CI_U32, GOP_VREG, d, 1, ka, va, 1, k1, b1v, u1, 0, GMIR_F_CLOBBER_VCC)
+    }
+}
+
+fn isel_emit_mul64(f: *GpuMirFn, bb: i64, d: i64, ka: i64, va: i64, kb: i64, vb: i64) {
+    let av = isel_to_vgpr64(f, bb, ka, va)
+    let bv = isel_to_vgpr64(f, bb, kb, vb)
+    let lo_p = gmir_new_vreg(f, GRC_VGPR)
+    let hi_0 = gmir_new_vreg(f, GRC_VGPR)
+    let p_a0b1 = gmir_new_vreg(f, GRC_VGPR)
+    let p_a1b0 = gmir_new_vreg(f, GRC_VGPR)
+    let cross = gmir_new_vreg(f, GRC_VGPR)
+    isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, lo_p, 0, GOP_VREG, av, 0, GOP_VREG, bv, 0, GOP_NONE, 0, 0, 0)
+    isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_HI_U32, hi_0, 0, GOP_VREG, av, 0, GOP_VREG, bv, 0, GOP_NONE, 0, 0, 0)
+    isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, p_a0b1, 0, GOP_VREG, av, 0, GOP_VREG, bv, 1, GOP_NONE, 0, 0, 0)
+    isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, p_a1b0, 0, GOP_VREG, av, 1, GOP_VREG, bv, 0, GOP_NONE, 0, 0, 0)
+    isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, cross, 0, GOP_VREG, p_a0b1, 0, GOP_VREG, p_a1b0, 0)
+    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, lo_p, 0, 0, 0)
+    isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, d, 1, GOP_VREG, hi_0, 0, GOP_VREG, cross, 0)
+}
+
+// Inline binary restoring u32/u64 or i32/i64 div/rem loop (handles both uniform and divergent cleanly, zero libc calls)
+fn isel_emit_int_divrem(ctx: *AmdIselCtx, cur_bb_p: *i64, d: i64, dw: i64, is_signed: bool, is_rem: bool, va: i64, vb: i64) {
+    let f = ctx.f
+    let bits = dw * 32
+    var rc = GRC_VGPR
+    if dw == 2 { rc = GRC_VGPR2 }
+
+    let orig_a = isel_to_vgpr32(f, *cur_bb_p, GOP_VREG, va, 0)
+    var ua = orig_a
+    var ub = vb
+    var sign_q: i64 = -1
+    var sign_r: i64 = -1
+    if dw == 2 {
+        ua = isel_to_vgpr64(f, *cur_bb_p, GOP_VREG, va)
+        ub = isel_to_vgpr64(f, *cur_bb_p, GOP_VREG, vb)
+    } else {
+        ub = isel_to_vgpr32(f, *cur_bb_p, GOP_VREG, vb, 0)
+    }
+
+    var abs_a = ua
+    var abs_b = ub
+    if is_signed {
+        let sa_neg = gmir_new_vreg(f, GRC_LANEMASK)
+        let sb_neg = gmir_new_vreg(f, GRC_LANEMASK)
+        if dw == 1 {
+            let ca = isel_emit_vop3_safe(f, *cur_bb_p, AmdOp.V_CMP_LT_I32, sa_neg, 0, GOP_VREG, ua, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            let _ua = ca
+            let cb = isel_emit_vop3_safe(f, *cur_bb_p, AmdOp.V_CMP_LT_I32, sb_neg, 0, GOP_VREG, ub, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            let _ub = cb
+            let na = gmir_new_vreg(f, GRC_VGPR)
+            let nb = gmir_new_vreg(f, GRC_VGPR)
+            isel_emit2(f, *cur_bb_p, AmdOp.V_SUBREV_NC_U32, GOP_VREG, na, 0, GOP_VREG, ua, 0, GOP_VREG, ua, 0, 0, 0)
+            // 0 - ua:
+            let z0 = isel_to_vgpr32(f, *cur_bb_p, GOP_IMM, 0, 0)
+            isel_emit2(f, *cur_bb_p, AmdOp.V_SUB_NC_U32, GOP_VREG, na, 0, GOP_VREG, z0, 0, GOP_VREG, ua, 0, 0, 0)
+            isel_emit2(f, *cur_bb_p, AmdOp.V_SUB_NC_U32, GOP_VREG, nb, 0, GOP_VREG, z0, 0, GOP_VREG, ub, 0, 0, 0)
+            abs_a = gmir_new_vreg(f, GRC_VGPR)
+            abs_b = gmir_new_vreg(f, GRC_VGPR)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_a, 0, GOP_VREG, ua, 0, GOP_VREG, na, 0, GOP_VREG, sa_neg, 0, 0)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_b, 0, GOP_VREG, ub, 0, GOP_VREG, nb, 0, GOP_VREG, sb_neg, 0, 0)
+        } else {
+            let ca = isel_emit_vop3_safe(f, *cur_bb_p, AmdOp.V_CMP_LT_I64, sa_neg, 0, GOP_VREG, ua, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ca].aux = 2
+            let cb = isel_emit_vop3_safe(f, *cur_bb_p, AmdOp.V_CMP_LT_I64, sb_neg, 0, GOP_VREG, ub, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            f.insts[cb].aux = 2
+            let z64 = isel_to_vgpr64(f, *cur_bb_p, GOP_IMM, 0)
+            let na = gmir_new_vreg(f, GRC_VGPR2)
+            let nb = gmir_new_vreg(f, GRC_VGPR2)
+            isel_emit_sub32_or_64(f, *cur_bb_p, na, 2, GOP_VREG, z64, GOP_VREG, ua, false)
+            isel_emit_sub32_or_64(f, *cur_bb_p, nb, 2, GOP_VREG, z64, GOP_VREG, ub, false)
+            abs_a = gmir_new_vreg(f, GRC_VGPR2)
+            abs_b = gmir_new_vreg(f, GRC_VGPR2)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_a, 0, GOP_VREG, ua, 0, GOP_VREG, na, 0, GOP_VREG, sa_neg, 0, 0)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_a, 1, GOP_VREG, ua, 1, GOP_VREG, na, 1, GOP_VREG, sa_neg, 0, 0)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_b, 0, GOP_VREG, ub, 0, GOP_VREG, nb, 0, GOP_VREG, sb_neg, 0, 0)
+            isel_emit3(f, *cur_bb_p, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, abs_b, 1, GOP_VREG, ub, 1, GOP_VREG, nb, 1, GOP_VREG, sb_neg, 0, 0)
+        }
+        sign_q = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit2(f, *cur_bb_p, AmdOp.S_XOR_B32, GOP_VREG, sign_q, 0, GOP_VREG, sa_neg, 0, GOP_VREG, sb_neg, 0, 0, 0)
+        sign_r = sa_neg
+    }
+
+    // Scalar loop i = bits-1 down to 0 over (q, r) in GRC_VGPR / GRC_VGPR2
+    let pre_bb = *cur_bb_p
+    let lp_bb = gmir_new_bb(f)
+    let end_bb = gmir_new_bb(f)
+    gmir_add_succ(f, pre_bb, lp_bb)
+    gmir_add_succ(f, lp_bb, lp_bb)
+    gmir_add_succ(f, lp_bb, end_bb)
+
+    let q_init = gmir_new_vreg(f, rc)
+    let r_init = gmir_new_vreg(f, rc)
+    let i_init = gmir_new_vreg(f, GRC_SGPR)
+    isel_copy_ir_vreg(f, pre_bb, q_init, GOP_IMM, 0, TID_U64)
+    isel_copy_ir_vreg(f, pre_bb, r_init, GOP_IMM, 0, TID_U64)
+    isel_emit1(f, pre_bb, AmdOp.S_MOV_B32, GOP_VREG, i_init, 0, GOP_IMM, bits - 1, 0, 0, 0)
+    isel_emit1(f, pre_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, lp_bb, 0)
+
+    let q_phi = gmir_new_vreg(f, rc)
+    let r_phi = gmir_new_vreg(f, rc)
+    let i_phi = gmir_new_vreg(f, GRC_SGPR)
+    let q_next = gmir_new_vreg(f, rc)
+    let r_next = gmir_new_vreg(f, rc)
+    let i_next = gmir_new_vreg(f, GRC_SGPR)
+
+    let pq = gmir_alloc_inst(f); f.insts[pq].op = GMIR_PHI; f.insts[pq].dst_kind = GOP_VREG; f.insts[pq].dst = q_phi
+    f.insts[pq].imm = gmir_push_phi_arg(f, pre_bb, GOP_VREG, q_init)
+    gmir_push_phi_arg(f, lp_bb, GOP_VREG, q_next); f.insts[pq].aux = 2; gmir_append_inst(f, lp_bb, pq)
+
+    let pr = gmir_alloc_inst(f); f.insts[pr].op = GMIR_PHI; f.insts[pr].dst_kind = GOP_VREG; f.insts[pr].dst = r_phi
+    f.insts[pr].imm = gmir_push_phi_arg(f, pre_bb, GOP_VREG, r_init)
+    gmir_push_phi_arg(f, lp_bb, GOP_VREG, r_next); f.insts[pr].aux = 2; gmir_append_inst(f, lp_bb, pr)
+
+    let pi = gmir_alloc_inst(f); f.insts[pi].op = GMIR_PHI; f.insts[pi].dst_kind = GOP_VREG; f.insts[pi].dst = i_phi
+    f.insts[pi].imm = gmir_push_phi_arg(f, pre_bb, GOP_VREG, i_init)
+    gmir_push_phi_arg(f, lp_bb, GOP_VREG, i_next); f.insts[pi].aux = 2; gmir_append_inst(f, lp_bb, pi)
+
+    // r_sh = (r_phi << 1) | ((abs_a >> i_phi) & 1)
+    let r_sh = gmir_new_vreg(f, rc)
+    let r_with_bit = gmir_new_vreg(f, rc)
+    let r_sub = gmir_new_vreg(f, rc)
+    let ge_mask = gmir_new_vreg(f, GRC_LANEMASK)
+    let one_shifted = gmir_new_vreg(f, rc)
+    let q_with_bit = gmir_new_vreg(f, rc)
+
+    if dw == 1 {
+        let a_shr = gmir_new_vreg(f, GRC_VGPR)
+        let a_bit = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit2(f, lp_bb, AmdOp.V_LSHLREV_B32, GOP_VREG, r_sh, 0, GOP_IMM, 1, 0, GOP_VREG, r_phi, 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_LSHRREV_B32, GOP_VREG, a_shr, 0, GOP_VREG, i_phi, 0, GOP_VREG, abs_a, 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_AND_B32, GOP_VREG, a_bit, 0, GOP_IMM, 1, 0, GOP_VREG, a_shr, 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_OR_B32, GOP_VREG, r_with_bit, 0, GOP_VREG, r_sh, 0, GOP_VREG, a_bit, 0, 0, 0)
+        isel_emit_vop3_safe(f, lp_bb, AmdOp.V_CMP_GE_U32, ge_mask, 0, GOP_VREG, r_with_bit, 0, GOP_VREG, abs_b, 0, GOP_NONE, 0, 0, 0)
+        isel_emit_sub32_or_64(f, lp_bb, r_sub, 1, GOP_VREG, r_with_bit, GOP_VREG, abs_b, false)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, r_next, 0, GOP_VREG, r_with_bit, 0, GOP_VREG, r_sub, 0, GOP_VREG, ge_mask, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_LSHLREV_B32, GOP_VREG, one_shifted, 0, GOP_VREG, i_phi, 0, GOP_VREG, isel_to_vgpr32(f, lp_bb, GOP_IMM, 1, 0), 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_OR_B32, GOP_VREG, q_with_bit, 0, GOP_VREG, q_phi, 0, GOP_VREG, one_shifted, 0, 0, 0)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, q_next, 0, GOP_VREG, q_phi, 0, GOP_VREG, q_with_bit, 0, GOP_VREG, ge_mask, 0, 0)
+    } else {
+        let one_sh = gmir_to_64_const(f, lp_bb, 1)
+        let ir = isel_emit_vop3_safe(f, lp_bb, AmdOp.V_LSHLREV_B64, r_sh, 0, GOP_IMM, 1, 0, GOP_VREG, r_phi, 0, GOP_NONE, 0, 0, 0)
+        f.insts[ir].aux = 2
+        let a_shr = gmir_new_vreg(f, GRC_VGPR2)
+        let ishr = isel_emit_vop3_safe(f, lp_bb, AmdOp.V_LSHRREV_B64, a_shr, 0, GOP_VREG, i_phi, 0, GOP_VREG, abs_a, 0, GOP_NONE, 0, 0, 0)
+        f.insts[ishr].aux = 2
+        let bit0 = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit2(f, lp_bb, AmdOp.V_AND_B32, GOP_VREG, bit0, 0, GOP_IMM, 1, 0, GOP_VREG, a_shr, 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_OR_B32, GOP_VREG, r_with_bit, 0, GOP_VREG, r_sh, 0, GOP_VREG, bit0, 0, 0, 0)
+        isel_emit1(f, lp_bb, AmdOp.V_MOV_B32, GOP_VREG, r_with_bit, 1, GOP_VREG, r_sh, 1, 0, 0)
+        let cmp = isel_emit_vop3_safe(f, lp_bb, AmdOp.V_CMP_GE_U64, ge_mask, 0, GOP_VREG, r_with_bit, 0, GOP_VREG, abs_b, 0, GOP_NONE, 0, 0, 0)
+        f.insts[cmp].aux = 2
+        isel_emit_sub32_or_64(f, lp_bb, r_sub, 2, GOP_VREG, r_with_bit, GOP_VREG, abs_b, false)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, r_next, 0, GOP_VREG, r_with_bit, 0, GOP_VREG, r_sub, 0, GOP_VREG, ge_mask, 0, 0)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, r_next, 1, GOP_VREG, r_with_bit, 1, GOP_VREG, r_sub, 1, GOP_VREG, ge_mask, 0, 0)
+        let iqsh = isel_emit_vop3_safe(f, lp_bb, AmdOp.V_LSHLREV_B64, one_shifted, 0, GOP_VREG, i_phi, 0, GOP_VREG, one_sh, 0, GOP_NONE, 0, 0, 0)
+        f.insts[iqsh].aux = 2
+        isel_emit2(f, lp_bb, AmdOp.V_OR_B32, GOP_VREG, q_with_bit, 0, GOP_VREG, q_phi, 0, GOP_VREG, one_shifted, 0, 0, 0)
+        isel_emit2(f, lp_bb, AmdOp.V_OR_B32, GOP_VREG, q_with_bit, 1, GOP_VREG, q_phi, 1, GOP_VREG, one_shifted, 1, 0, 0)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, q_next, 0, GOP_VREG, q_phi, 0, GOP_VREG, q_with_bit, 0, GOP_VREG, ge_mask, 0, 0)
+        isel_emit3(f, lp_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, q_next, 1, GOP_VREG, q_phi, 1, GOP_VREG, q_with_bit, 1, GOP_VREG, ge_mask, 0, 0)
+    }
+
+    isel_emit2(f, lp_bb, AmdOp.S_SUB_I32, GOP_VREG, i_next, 0, GOP_VREG, i_phi, 0, GOP_IMM, 1, 0, 0, 0)
+    isel_emit2(f, lp_bb, AmdOp.S_CMP_GE_I32, GOP_NONE, -1, 0, GOP_VREG, i_next, 0, GOP_IMM, 0, 0, 0, 0)
+    isel_emit1(f, lp_bb, AmdOp.S_CBRANCH_SCC1, GOP_NONE, -1, 0, GOP_NONE, 0, 0, lp_bb, 0)
+    isel_emit1(f, lp_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, end_bb, 0)
+
+    var res_raw = q_next
+    var s_apply = sign_q
+    if is_rem { res_raw = r_next; s_apply = sign_r }
+    if is_signed {
+        let neg_res = gmir_new_vreg(f, rc)
+        if dw == 1 {
+            let z0 = isel_to_vgpr32(f, end_bb, GOP_IMM, 0, 0)
+            isel_emit2(f, end_bb, AmdOp.V_SUB_NC_U32, GOP_VREG, neg_res, 0, GOP_VREG, z0, 0, GOP_VREG, res_raw, 0, 0, 0)
+            isel_emit3(f, end_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, d, 0, GOP_VREG, res_raw, 0, GOP_VREG, neg_res, 0, GOP_VREG, s_apply, 0, 0)
+        } else {
+            let z64 = isel_to_vgpr64(f, end_bb, GOP_IMM, 0)
+            isel_emit_sub32_or_64(f, end_bb, neg_res, 2, GOP_VREG, z64, GOP_VREG, res_raw, false)
+            isel_emit3(f, end_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, d, 0, GOP_VREG, res_raw, 0, GOP_VREG, neg_res, 0, GOP_VREG, s_apply, 0, 0)
+            isel_emit3(f, end_bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, d, 1, GOP_VREG, res_raw, 1, GOP_VREG, neg_res, 1, GOP_VREG, s_apply, 0, 0)
+        }
+    } else {
+        isel_copy_ir_vreg(f, end_bb, d, GOP_VREG, res_raw, TID_U64)
+    }
+    *cur_bb_p = end_bb
+}
+
+fn gmir_to_64_const(f: *GpuMirFn, bb: i64, imm: i64) -> i64 {
+    return isel_to_vgpr64(f, bb, GOP_IMM, imm)
+}
+
+// IEEE-754 hardware f32 / f64 division sequence via div_scale / rcp / fma / div_fmas / div_fixup
+fn isel_emit_fdiv(f: *GpuMirFn, bb: i64, d: i64, is_f64: bool, va: i64, vb: i64) {
+    let a = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+    let b = isel_to_vgpr32(f, bb, GOP_VREG, vb, 0)
+    if !is_f64 {
+        let num = gmir_new_vreg(f, GRC_VGPR)
+        let den = gmir_new_vreg(f, GRC_VGPR)
+        let y   = gmir_new_vreg(f, GRC_VGPR)
+        let err = gmir_new_vreg(f, GRC_VGPR)
+        let fma1= gmir_new_vreg(f, GRC_VGPR)
+        let q   = gmir_new_vreg(f, GRC_VGPR)
+        let r0  = gmir_new_vreg(f, GRC_VGPR)
+        let q2  = gmir_new_vreg(f, GRC_VGPR)
+        let r1  = gmir_new_vreg(f, GRC_VGPR)
+        let q3  = gmir_new_vreg(f, GRC_VGPR)
+        let fmas= gmir_new_vreg(f, GRC_VGPR)
+        let s_f = gmir_new_vreg(f, GRC_LANEMASK)
+        // div_scale num, s_f, a, b, a
+        let idn = isel_emit3(f, bb, AmdOp.V_DIV_SCALE_F32, GOP_VREG, den, 0, GOP_VREG, b, 0, GOP_VREG, b, 0, GOP_VREG, a, 0, 0)
+        f.insts[idn].dst2_kind = GOP_VREG; f.insts[idn].dst2 = s_f
+        let inu = isel_emit3(f, bb, AmdOp.V_DIV_SCALE_F32, GOP_VREG, num, 0, GOP_VREG, a, 0, GOP_VREG, b, 0, GOP_VREG, a, 0, 0)
+        f.insts[inu].dst2_kind = GOP_VREG; f.insts[inu].dst2 = s_f
+        isel_emit1(f, bb, AmdOp.V_RCP_F32, GOP_VREG, y, 0, GOP_VREG, den, 0, 0, GMIR_F_IS_TRANS)
+        let one = isel_to_vgpr32(f, bb, GOP_IMM, 0x3F800000, 0)
+        let neg_den = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, neg_den, 0, GOP_IMM, 0x80000000, 0, GOP_VREG, den, 0, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, err, 0, GOP_VREG, neg_den, 0, GOP_VREG, y, 0, GOP_VREG, one, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, fma1, 0, GOP_VREG, y, 0, GOP_VREG, err, 0, GOP_VREG, y, 0, 0)
+        isel_emit2(f, bb, AmdOp.V_MUL_F32, GOP_VREG, q, 0, GOP_VREG, num, 0, GOP_VREG, fma1, 0, 0, 0)
+        let neg_num = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, neg_num, 0, GOP_IMM, 0x80000000, 0, GOP_VREG, num, 0, 0, 0)
+        // r0 = -den*q + num
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, r0, 0, GOP_VREG, neg_den, 0, GOP_VREG, q, 0, GOP_VREG, num, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, q2, 0, GOP_VREG, r0, 0, GOP_VREG, fma1, 0, GOP_VREG, q, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, r1, 0, GOP_VREG, neg_den, 0, GOP_VREG, q2, 0, GOP_VREG, num, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_FMA_F32, GOP_VREG, q3, 0, GOP_VREG, r1, 0, GOP_VREG, fma1, 0, GOP_VREG, q2, 0, 0)
+        // move s_f to vcc_lo before v_div_fmas_f32
+        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_PHYS_S, 106, 0, GOP_VREG, s_f, 0, 0, GMIR_F_CLOBBER_VCC)
+        let _u1 = neg_num
+        isel_emit3(f, bb, AmdOp.V_DIV_FMAS_F32, GOP_VREG, fmas, 0, GOP_VREG, q3, 0, GOP_VREG, fma1, 0, GOP_VREG, q3, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_DIV_FIXUP_F32, GOP_VREG, d, 0, GOP_VREG, q3, 0, GOP_VREG, b, 0, GOP_VREG, a, 0, 0)
+        let _u2 = fmas
+        return
+    }
+    let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+    let b64 = isel_to_vgpr64(f, bb, GOP_VREG, vb)
+    let num64 = gmir_new_vreg(f, GRC_VGPR2)
+    let den64 = gmir_new_vreg(f, GRC_VGPR2)
+    let y64   = gmir_new_vreg(f, GRC_VGPR2)
+    let nden  = gmir_new_vreg(f, GRC_VGPR2)
+    let one64 = isel_to_vgpr64(f, bb, GOP_IMM, 0x3FF0000000000000)
+    let err64 = gmir_new_vreg(f, GRC_VGPR2)
+    let y1    = gmir_new_vreg(f, GRC_VGPR2)
+    let err2  = gmir_new_vreg(f, GRC_VGPR2)
+    let y2    = gmir_new_vreg(f, GRC_VGPR2)
+    let q0    = gmir_new_vreg(f, GRC_VGPR2)
+    let r0    = gmir_new_vreg(f, GRC_VGPR2)
+    let q1    = gmir_new_vreg(f, GRC_VGPR2)
+    let r1    = gmir_new_vreg(f, GRC_VGPR2)
+    let q2    = gmir_new_vreg(f, GRC_VGPR2)
+    let fmas64 = gmir_new_vreg(f, GRC_VGPR2)
+    let s_f   = gmir_new_vreg(f, GRC_LANEMASK)
+
+    let idn = isel_emit3(f, bb, AmdOp.V_DIV_SCALE_F64, GOP_VREG, den64, 0, GOP_VREG, b64, 0, GOP_VREG, b64, 0, GOP_VREG, a64, 0, 0)
+    f.insts[idn].dst2_kind = GOP_VREG; f.insts[idn].dst2 = s_f; f.insts[idn].aux = 2
+    let inu = isel_emit3(f, bb, AmdOp.V_DIV_SCALE_F64, GOP_VREG, num64, 0, GOP_VREG, a64, 0, GOP_VREG, b64, 0, GOP_VREG, a64, 0, 0)
+    f.insts[inu].dst2_kind = GOP_VREG; f.insts[inu].dst2 = s_f; f.insts[inu].aux = 2
+    let ircp = isel_emit1(f, bb, AmdOp.V_RCP_F64, GOP_VREG, y64, 0, GOP_VREG, den64, 0, 0, GMIR_F_IS_TRANS)
+    f.insts[ircp].aux = 2
+
+    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, nden, 0, GOP_VREG, den64, 0, 0, 0)
+    isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, nden, 1, GOP_IMM, 0x80000000, 0, GOP_VREG, den64, 1, 0, 0)
+
+    let if0 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, err64, 0, GOP_VREG, nden, 0, GOP_VREG, y64, 0, GOP_VREG, one64, 0, 0); f.insts[if0].aux = 2
+    let if1 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, y1, 0, GOP_VREG, y64, 0, GOP_VREG, err64, 0, GOP_VREG, y64, 0, 0); f.insts[if1].aux = 2
+    let if2 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, err2, 0, GOP_VREG, nden, 0, GOP_VREG, y1, 0, GOP_VREG, one64, 0, 0); f.insts[if2].aux = 2
+    let if3 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, y2, 0, GOP_VREG, y1, 0, GOP_VREG, err2, 0, GOP_VREG, y1, 0, 0); f.insts[if3].aux = 2
+
+    let im0 = isel_emit2(f, bb, AmdOp.V_MUL_F64, GOP_VREG, q0, 0, GOP_VREG, num64, 0, GOP_VREG, y2, 0, 0, 0); f.insts[im0].aux = 2
+    let if4 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, r0, 0, GOP_VREG, nden, 0, GOP_VREG, q0, 0, GOP_VREG, num64, 0, 0); f.insts[if4].aux = 2
+    let if5 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, q1, 0, GOP_VREG, r0, 0, GOP_VREG, y2, 0, GOP_VREG, q0, 0, 0); f.insts[if5].aux = 2
+    let if6 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, r1, 0, GOP_VREG, nden, 0, GOP_VREG, q1, 0, GOP_VREG, num64, 0, 0); f.insts[if6].aux = 2
+    let if7 = isel_emit3(f, bb, AmdOp.V_FMA_F64, GOP_VREG, q2, 0, GOP_VREG, r1, 0, GOP_VREG, y2, 0, GOP_VREG, q1, 0, 0); f.insts[if7].aux = 2
+
+    isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_PHYS_S, 106, 0, GOP_VREG, s_f, 0, 0, GMIR_F_CLOBBER_VCC)
+    let if8 = isel_emit3(f, bb, AmdOp.V_DIV_FMAS_F64, GOP_VREG, fmas64, 0, GOP_VREG, q2, 0, GOP_VREG, y2, 0, GOP_VREG, q2, 0, 0); f.insts[if8].aux = 2
+    let if9 = isel_emit3(f, bb, AmdOp.V_DIV_FIXUP_F64, GOP_VREG, d, 0, GOP_VREG, fmas64, 0, GOP_VREG, b64, 0, GOP_VREG, a64, 0, 0); f.insts[if9].aux = 2
+}
+
+fn isel_emit_global_mem(ctx: *AmdIselCtx, bb: i64, is_store: bool, tid: i64, addr_ir: i64, val_ir: i64, disp: i64, dst_ir: i64) {
+    let f = ctx.f
+    let addr_vr = ctx.vreg_mir[addr_ir]
+    let addr_is_s = !grc_is_vgpr(f.vregs[addr_vr].rc)
+
+    if ctx.vloc_is_scratch[addr_ir] != 0u8 {
+        let sz = type_sizeof(tid)
+        var v_off_reg = isel_to_vgpr32(f, bb, GOP_VREG, addr_vr, 0)
+        var enc_off = disp
+        if disp < -4096 || disp > 4095 {
+            let sum = gmir_new_vreg(f, GRC_VGPR)
+            isel_emit_add32_or_64(f, bb, sum, 1, GOP_VREG, v_off_reg, GOP_IMM, disp, false)
+            v_off_reg = sum
+            enc_off = 0
+        }
+        if is_store {
+            var op = AmdOp.SCRATCH_STORE_B32
+            if sz == 1 { op = AmdOp.SCRATCH_STORE_B8 }
+            else if sz == 2 { op = AmdOp.SCRATCH_STORE_B16 }
+            else if sz >= 8 { op = AmdOp.SCRATCH_STORE_B64 }
+            let vv = ctx.vreg_mir[val_ir]
+            if sz == 8 {
+                let vv64 = isel_to_vgpr64(f, bb, GOP_VREG, vv)
+                let ii = isel_emit2(f, bb, op, GOP_NONE, -1, 0, GOP_VREG, vv64, 0, GOP_VREG, v_off_reg, 0, enc_off, GMIR_F_IS_MEM_ST)
+                f.insts[ii].aux = 2
+            } else {
+                let vv32 = isel_to_vgpr32(f, bb, GOP_VREG, vv, 0)
+                isel_emit2(f, bb, op, GOP_NONE, -1, 0, GOP_VREG, vv32, 0, GOP_VREG, v_off_reg, 0, enc_off, GMIR_F_IS_MEM_ST)
+            }
+        } else {
+            var op = AmdOp.SCRATCH_LOAD_B32
+            if sz == 1 { if isel_is_signed_tid(tid) { op = AmdOp.SCRATCH_LOAD_I8 } else { op = AmdOp.SCRATCH_LOAD_U8 } }
+            else if sz == 2 { if isel_is_signed_tid(tid) { op = AmdOp.SCRATCH_LOAD_I16 } else { op = AmdOp.SCRATCH_LOAD_U16 } }
+            else if sz >= 8 { op = AmdOp.SCRATCH_LOAD_B64 }
+            let dv = ctx.vreg_mir[dst_ir]
+            let dv_unif = !grc_is_vgpr(f.vregs[dv].rc)
+            var vdst = dv
+            if dv_unif {
+                var rc = GRC_VGPR
+                if sz >= 8 { rc = GRC_VGPR2 }
+                vdst = gmir_new_vreg(f, rc)
+            }
+            let ii = isel_emit1(f, bb, op, GOP_VREG, vdst, 0, GOP_VREG, v_off_reg, 0, enc_off, GMIR_F_IS_MEM_LD)
+            if sz >= 8 { f.insts[ii].aux = 2 }
+            if dv_unif { isel_copy_ir_vreg(f, bb, dv, GOP_VREG, vdst, tid) }
+        }
+        return
+    }
+
+    // GLOBAL load / store (always VMEM; handles optional 13-bit disp offset + optional saddr for uniform base)
+    var eff_disp = disp
+    var a_reg = addr_vr
+    var a_is_s = addr_is_s
+    if disp < -4096 || disp > 4095 {
+        let a64 = isel_to_vgpr64(f, bb, GOP_VREG, addr_vr)
+        let d64 = isel_to_vgpr64(f, bb, GOP_IMM, disp)
+        let sum = gmir_new_vreg(f, GRC_VGPR2)
+        isel_emit_add32_or_64(f, bb, sum, 2, GOP_VREG, a64, GOP_VREG, d64, false)
+        a_reg = sum; a_is_s = false; eff_disp = 0
+    }
+
+    var use_v = a_reg
+    if a_is_s {
+        // Use s[base:base+1] as saddr + v_zero (0) as vaddr!
+    } else {
+        use_v = isel_to_vgpr64(f, bb, GOP_VREG, a_reg)
+    }
+
+    let sz = type_sizeof(tid)
+    if is_store {
+        var op = AmdOp.GLOBAL_STORE_B32
+        var nw: i64 = 1
+        if sz == 1 { op = AmdOp.GLOBAL_STORE_B8 }
+        else if sz == 2 { op = AmdOp.GLOBAL_STORE_B16 }
+        else if sz == 8 { op = AmdOp.GLOBAL_STORE_B64; nw = 2 }
+        else if sz == 16 { op = AmdOp.GLOBAL_STORE_B128; nw = 4 }
+        let vv = ctx.vreg_mir[val_ir]
+        var vval = vv
+        if sz <= 4 { vval = isel_to_vgpr32(f, bb, GOP_VREG, vv, 0) }
+        else if sz == 8 { vval = isel_to_vgpr64(f, bb, GOP_VREG, vv) }
+        if a_is_s {
+            let ii = isel_emit3(f, bb, op, GOP_NONE, -1, 0, GOP_VREG, vval, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, a_reg, 0, GMIR_F_IS_MEM_ST)
+            f.insts[ii].imm = eff_disp; f.insts[ii].aux = nw
+        } else {
+            let ii = isel_emit2(f, bb, op, GOP_NONE, -1, 0, GOP_VREG, vval, 0, GOP_VREG, use_v, 0, eff_disp, GMIR_F_IS_MEM_ST)
+            f.insts[ii].aux = nw
+        }
+    } else {
+        var op = AmdOp.GLOBAL_LOAD_B32
+        var nw: i64 = 1
+        if sz == 1 { if isel_is_signed_tid(tid) { op = AmdOp.GLOBAL_LOAD_I8 } else { op = AmdOp.GLOBAL_LOAD_U8 } }
+        else if sz == 2 { if isel_is_signed_tid(tid) { op = AmdOp.GLOBAL_LOAD_I16 } else { op = AmdOp.GLOBAL_LOAD_U16 } }
+        else if sz == 8 { op = AmdOp.GLOBAL_LOAD_B64; nw = 2 }
+        else if sz == 16 { op = AmdOp.GLOBAL_LOAD_B128; nw = 4 }
+        let dv = ctx.vreg_mir[dst_ir]
+        let dv_unif = !grc_is_vgpr(f.vregs[dv].rc)
+        var vdst = dv
+        if dv_unif {
+            var rc = GRC_VGPR
+            if sz == 8 { rc = GRC_VGPR2 } else if sz == 16 { rc = GRC_VGPR4 }
+            vdst = gmir_new_vreg(f, rc)
+        }
+        if a_is_s {
+            let ii = isel_emit2(f, bb, op, GOP_VREG, vdst, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, a_reg, 0, eff_disp, GMIR_F_IS_MEM_LD)
+            f.insts[ii].aux = nw
+        } else {
+            let ii = isel_emit1(f, bb, op, GOP_VREG, vdst, 0, GOP_VREG, use_v, 0, eff_disp, GMIR_F_IS_MEM_LD)
+            f.insts[ii].aux = nw
+        }
+        if dv_unif { isel_copy_ir_vreg(f, bb, dv, GOP_VREG, vdst, tid) }
+    }
+}
+
+// Strategy A trap check splitting current MIR BB into cond -> trap_bb -> ok_bb
+fn isel_emit_trap(ctx: *AmdIselCtx, cur_bb_p: *i64, kind_code: i64, cond_mask: i64, src_line: i64,
+                  bad_k: i64, bad_v: i64, exp_k: i64, exp_v: i64) {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let trap_bb = gmir_new_bb(f)
+    let ok_bb = gmir_new_bb(f)
+    gmir_add_succ(f, bb, trap_bb)
+    gmir_add_succ(f, bb, ok_bb)
+    gmir_add_succ(f, trap_bb, ok_bb)
+
+    let s_saved = gmir_new_vreg(f, GRC_LANEMASK)
+    isel_emit1(f, bb, AmdOp.S_AND_SAVEEXEC_B32, GOP_VREG, s_saved, 0, GOP_VREG, cond_mask, 0, 0, 0)
+    isel_emit1(f, bb, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, ok_bb, 0)
+    isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, trap_bb, 0)
+
+    // Inside trap_bb: claim 64B GpuTrapRecord via global_atomic_cmpswap_b32
+    let skip_lbl_bb = ok_bb
+    if ctx.abi.trap_off >= 0 {
+        let s_tptr = gmir_new_vreg(f, GRC_SGPR2)
+        isel_load_kernarg(ctx, trap_bb, ctx.abi.trap_off, 8, false, s_tptr)
+
+        let v_cas_data = gmir_new_vreg(f, GRC_VGPR2)
+        isel_emit1(f, trap_bb, AmdOp.V_MOV_B32, GOP_VREG, v_cas_data, 0, GOP_IMM, 1, 0, 0, 0) // new = 1
+        isel_emit1(f, trap_bb, AmdOp.V_MOV_B32, GOP_VREG, v_cas_data, 1, GOP_IMM, 0, 0, 0, 0) // cmp = 0
+        let v_old = gmir_new_vreg(f, GRC_VGPR)
+        let i_cas = isel_emit3(f, trap_bb, AmdOp.GLOBAL_ATOMIC_CMPSWAP_B32, GOP_VREG, v_old, 0,
+            GOP_VREG, ctx.v_zero, 0, GOP_VREG, v_cas_data, 0, GOP_VREG, s_tptr, 0, GMIR_F_GLC | GMIR_F_IS_MEM_LD)
+        f.insts[i_cas].aux = 1
+
+        let s_won = gmir_new_vreg(f, GRC_LANEMASK)
+        let s_tsave = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit_vop3_safe(f, trap_bb, AmdOp.V_CMP_EQ_U32, s_won, 0, GOP_VREG, v_old, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+        let wr_bb = gmir_new_bb(f)
+        gmir_add_succ(f, trap_bb, wr_bb)
+        gmir_add_succ(f, wr_bb, skip_lbl_bb)
+        isel_emit1(f, trap_bb, AmdOp.S_AND_SAVEEXEC_B32, GOP_VREG, s_tsave, 0, GOP_VREG, s_won, 0, 0, 0)
+        isel_emit1(f, trap_bb, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, skip_lbl_bb, 0)
+        isel_emit1(f, trap_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, wr_bb, 0)
+
+        // Write GpuTrapRecord fields inside wr_bb
+        let vk = isel_to_vgpr32(f, wr_bb, GOP_IMM, kind_code, 0)
+        let id_kind = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, vk, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[id_kind].imm = 4
+        let vline = isel_to_vgpr32(f, wr_bb, GOP_IMM, src_line, 0)
+        let iln = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, vline, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[iln].imm = 12
+        let gx = gmir_new_vreg(f, GRC_VGPR); isel_emit_coord(ctx, wr_bb, GPU_WID_GLOBAL_X, gx)
+        let igx = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, gx, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[igx].imm = 16
+        let gy = gmir_new_vreg(f, GRC_VGPR); isel_emit_coord(ctx, wr_bb, GPU_WID_GLOBAL_Y, gy)
+        let igy = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, gy, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[igy].imm = 20
+        let gz = gmir_new_vreg(f, GRC_VGPR); isel_emit_coord(ctx, wr_bb, GPU_WID_GLOBAL_Z, gz)
+        let igz = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, gz, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[igz].imm = 24
+        let vlid = isel_to_vgpr32(f, wr_bb, GOP_VREG, ctx.v_lin_id, 0)
+        let ilid = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, vlid, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[ilid].imm = 28
+
+        let vbad = isel_to_vgpr64(f, wr_bb, bad_k, bad_v)
+        let ibad = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B64, GOP_NONE, -1, 0, GOP_VREG, vbad, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[ibad].imm = 32; f.insts[ibad].aux = 2
+        let vexp = isel_to_vgpr64(f, wr_bb, exp_k, exp_v)
+        let iexp = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B64, GOP_NONE, -1, 0, GOP_VREG, vexp, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_IS_MEM_ST)
+        f.insts[iexp].imm = 40; f.insts[iexp].aux = 2
+
+        // Drain vector stores, then publish claimed = 2 with GLC
+        let v2 = isel_to_vgpr32(f, wr_bb, GOP_IMM, 2, 0)
+        let irel = isel_emit3(f, wr_bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, v2, 0, GOP_VREG, ctx.v_zero, 0, GOP_VREG, s_tptr, 0, GMIR_F_GLC | GMIR_F_IS_MEM_ST)
+        f.insts[irel].imm = 0
+        isel_emit1(f, wr_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, skip_lbl_bb, 0)
+    } else {
+        isel_emit1(f, trap_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, skip_lbl_bb, 0)
+    }
+
+    // In ok_bb: mask off trapping lanes (exec_lo = s_saved & ~cond_mask)
+    isel_emit2(f, ok_bb, AmdOp.S_ANDN2_B32, GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, GOP_VREG, cond_mask, 0, 0, 0)
+    *cur_bb_p = ok_bb
+}
+
+fn isel_emit_v_cmp_mask(f: *GpuMirFn, bb: i64, cond_mir_vr: i64) -> i64 {
+    let m = gmir_new_vreg(f, GRC_LANEMASK)
+    if !grc_is_vgpr(f.vregs[cond_mir_vr].rc) {
+        let vc = isel_to_vgpr32(f, bb, GOP_VREG, cond_mir_vr, 0)
+        isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_NE_U32, m, 0, GOP_VREG, vc, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+    } else {
+        isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_NE_U32, m, 0, GOP_VREG, cond_mir_vr, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+    }
+    return m
+}
+
+fn isel_lower_body_inst(ctx: *AmdIselCtx, cur_bb_p: *i64, ir_bb: i64, inst: *IRInst) {
+    let f = ctx.f
+    let bb = *cur_bb_p
+    let op = inst.op
+
+    if op == IROp.Label || op == IROp.Nop || op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge {
+        return
+    }
+    if op == IROp.GpuPhi {
+        // Phis are emitted at block head or selection-merge V_CNDMASK after body lowerer; handled cleanly in region pass
+        return
+    }
+    if op == IROp.GpuAssume { return }
+
+    if op == IROp.ConstI {
+        isel_copy_ir_vreg(f, bb, ctx.vreg_mir[inst.dst], GOP_IMM, inst.imm, inst.tid)
+        return
+    }
+    if op == IROp.ConstF {
+        isel_copy_ir_vreg(f, bb, ctx.vreg_mir[inst.dst], GOP_IMM, inst.imm, inst.tid)
+        return
+    }
+    if op == IROp.Mov {
+        isel_copy_ir_vreg(f, bb, ctx.vreg_mir[inst.dst], GOP_VREG, ctx.vreg_mir[inst.a], inst.tid)
+        return
+    }
+    if op == IROp.GpuKernArgLoad {
+        let p_idx = inst.imm
+        let ptid = g_fn_params[ctx.abi.param_start + p_idx].type_id
+        isel_load_kernarg(ctx, bb, ctx.abi.param_off[p_idx], type_sizeof(ptid), isel_is_signed_tid(ptid), ctx.vreg_mir[inst.dst])
+        return
+    }
+    if op == IROp.GpuWorkitemId {
+        isel_emit_coord(ctx, bb, inst.imm, ctx.vreg_mir[inst.dst])
+        return
+    }
+    if op == IROp.GpuSubgroupInfo {
+        let dv = ctx.vreg_mir[inst.dst]
+        let sub = inst.imm
+        if sub == GPU_SG_SIZE {
+            isel_copy_ir_vreg(f, bb, dv, GOP_IMM, 32, TID_U32)
+        } else if sub == GPU_SG_LANE {
+            let mv = isel_emit3(f, bb, AmdOp.V_MBCNT_LO_U32_B32, GOP_VREG, dv, 0, GOP_IMM, -1, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            let _um = mv
+        } else if sub == GPU_SG_ID {
+            isel_emit2(f, bb, AmdOp.V_LSHRREV_B32, GOP_VREG, dv, 0, GOP_IMM, 5, 0, GOP_VREG, ctx.v_lin_id, 0, 0, 0)
+        } else {
+            // GPU_SG_COUNT = (wg_x * wg_y * wg_z + 31) >> 5
+            let fn_p = &g_funcs[ctx.fi]
+            if fn_p.gpu_wg_x > 0 {
+                let total = fn_p.gpu_wg_x * fn_p.gpu_wg_y * fn_p.gpu_wg_z
+                isel_copy_ir_vreg(f, bb, dv, GOP_IMM, (total + 31) >> 5, TID_U32)
+            } else {
+                let wx = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(ctx, bb, 0, wx)
+                let wy = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(ctx, bb, 1, wy)
+                let wz = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(ctx, bb, 2, wz)
+                let wxy = gmir_new_vreg(f, GRC_SGPR)
+                let wxyz = gmir_new_vreg(f, GRC_SGPR)
+                let w31 = gmir_new_vreg(f, GRC_SGPR)
+                let tmp = gmir_new_vreg(f, GRC_SGPR)
+                isel_emit_sop2_safe(f, bb, AmdOp.S_MUL_I32, wxy, 0, GOP_VREG, wx, 0, GOP_VREG, wy, 0)
+                isel_emit_sop2_safe(f, bb, AmdOp.S_MUL_I32, wxyz, 0, GOP_VREG, wxy, 0, GOP_VREG, wz, 0)
+                isel_emit_sop2_safe(f, bb, AmdOp.S_ADD_U32, w31, 0, GOP_VREG, wxyz, 0, GOP_IMM, 31, 0)
+                isel_emit_sop2_safe(f, bb, AmdOp.S_LSHR_B32, tmp, 0, GOP_VREG, w31, 0, GOP_IMM, 5, 0)
+                isel_copy_ir_vreg(f, bb, dv, GOP_VREG, tmp, TID_U32)
+            }
+        }
+        return
+    }
+
+    if op == IROp.LeaLocal {
+        isel_copy_ir_vreg(f, bb, ctx.vreg_mir[inst.dst], GOP_IMM, ctx.slot_off[inst.imm], inst.tid)
+        return
+    }
+    if op == IROp.SlotLoad {
+        let si = inst.imm
+        let s_tid = g_all_slots[ctx.sstart + si].type_id
+        let sz = type_sizeof(s_tid)
+        let off = ctx.slot_off[si]
+        let dv = ctx.vreg_mir[inst.dst]
+        var sop = AmdOp.SCRATCH_LOAD_B32
+        if sz == 1 { if isel_is_signed_tid(s_tid) { sop = AmdOp.SCRATCH_LOAD_I8 } else { sop = AmdOp.SCRATCH_LOAD_U8 } }
+        else if sz == 2 { if isel_is_signed_tid(s_tid) { sop = AmdOp.SCRATCH_LOAD_I16 } else { sop = AmdOp.SCRATCH_LOAD_U16 } }
+        else if sz >= 8 { sop = AmdOp.SCRATCH_LOAD_B64 }
+        let dv_unif = !grc_is_vgpr(f.vregs[dv].rc)
+        var vdst = dv
+        if dv_unif {
+            var rc = GRC_VGPR; if sz >= 8 { rc = GRC_VGPR2 }
+            vdst = gmir_new_vreg(f, rc)
+        }
+        let ii = isel_emit1(f, bb, sop, GOP_VREG, vdst, 0, GOP_NONE, 0, 0, off, GMIR_F_IS_MEM_LD)
+        if sz >= 8 { f.insts[ii].aux = 2 }
+        if dv_unif { isel_copy_ir_vreg(f, bb, dv, GOP_VREG, vdst, s_tid) }
+        return
+    }
+    if op == IROp.SlotStore {
+        let si = inst.imm
+        let s_tid = g_all_slots[ctx.sstart + si].type_id
+        let sz = type_sizeof(s_tid)
+        let off = ctx.slot_off[si]
+        let vv = ctx.vreg_mir[inst.a]
+        var sop = AmdOp.SCRATCH_STORE_B32
+        if sz == 1 { sop = AmdOp.SCRATCH_STORE_B8 }
+        else if sz == 2 { sop = AmdOp.SCRATCH_STORE_B16 }
+        else if sz >= 8 { sop = AmdOp.SCRATCH_STORE_B64 }
+        if sz >= 8 {
+            let vv64 = isel_to_vgpr64(f, bb, GOP_VREG, vv)
+            let ii = isel_emit1(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv64, 0, off, GMIR_F_IS_MEM_ST)
+            f.insts[ii].aux = 2
+        } else {
+            let vv32 = isel_to_vgpr32(f, bb, GOP_VREG, vv, 0)
+            isel_emit1(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, vv32, 0, off, GMIR_F_IS_MEM_ST)
+        }
+        return
+    }
+    if op == IROp.Load || op == IROp.GpuLoadAS {
+        var disp: i64 = 0
+        if op == IROp.Load { disp = inst.imm }
+        isel_emit_global_mem(ctx, bb, false, inst.tid, inst.a, -1, disp, inst.dst)
+        return
+    }
+    if op == IROp.Store || op == IROp.GpuStoreAS {
+        var disp: i64 = 0
+        if op == IROp.Store { disp = inst.imm }
+        isel_emit_global_mem(ctx, bb, true, inst.tid, inst.a, inst.b, disp, -1)
+        return
+    }
+
+    // Integer Binary Ops (Add..Shr, UMulHi, SMulHi, SDiv/UDiv/SRem/URem)
+    if op >= IROp.Add && op <= IROp.SMulHi {
+        let d = ctx.vreg_mir[inst.dst]
+        let va = ctx.vreg_mir[inst.a]
+        let vb = ctx.vreg_mir[inst.b]
+        let dw = isel_tid_dwords(inst.tid)
+        let is_s = !grc_is_vgpr(f.vregs[d].rc)
+
+        if op == IROp.Add { isel_emit_add32_or_64(f, bb, d, dw, GOP_VREG, va, GOP_VREG, vb, is_s); return }
+        if op == IROp.Sub { isel_emit_sub32_or_64(f, bb, d, dw, GOP_VREG, va, GOP_VREG, vb, is_s); return }
+        if op == IROp.Mul {
+            if dw == 1 {
+                if is_s { isel_emit_sop2_safe(f, bb, AmdOp.S_MUL_I32, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0) }
+                else { isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0, GOP_NONE, 0, 0, 0) }
+            } else {
+                isel_emit_mul64(f, bb, d, GOP_VREG, va, GOP_VREG, vb)
+            }
+            return
+        }
+        if op == IROp.UMulHi { isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_HI_U32, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0, GOP_NONE, 0, 0, 0); return }
+        if op == IROp.SMulHi { isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_HI_I32, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0, GOP_NONE, 0, 0, 0); return }
+        if op == IROp.SDiv || op == IROp.UDiv || op == IROp.SRem || op == IROp.URem {
+            isel_emit_int_divrem(ctx, cur_bb_p, d, dw, (op == IROp.SDiv || op == IROp.SRem), (op == IROp.SRem || op == IROp.URem), va, vb)
+            return
+        }
+        if op == IROp.And || op == IROp.Or || op == IROp.Xor {
+            var sop = AmdOp.S_AND_B32; var vop = AmdOp.V_AND_B32
+            if op == IROp.Or { sop = AmdOp.S_OR_B32; vop = AmdOp.V_OR_B32 }
+            else if op == IROp.Xor { sop = AmdOp.S_XOR_B32; vop = AmdOp.V_XOR_B32 }
+            var j: i64 = 0
+            while j < dw {
+                if is_s { isel_emit_sop2_safe(f, bb, sop, d, j, GOP_VREG, va, j, GOP_VREG, vb, j) }
+                else { isel_emit_vop2_safe(f, bb, vop, vop, d, j, GOP_VREG, va, j, GOP_VREG, vb, j) }
+                j += 1
+            }
+            return
+        }
+        // Shifts: Shl, Sar, Shr (note AMD VALU *_REV takes shift_amount in src0, value in src1!)
+        if dw == 1 {
+            if is_s {
+                var sop = AmdOp.S_LSHL_B32
+                if op == IROp.Sar { sop = AmdOp.S_ASHR_I32 }
+                else if op == IROp.Shr { sop = AmdOp.S_LSHR_B32 }
+                isel_emit_sop2_safe(f, bb, sop, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0)
+            } else {
+                var vop = AmdOp.V_LSHLREV_B32
+                if op == IROp.Sar { vop = AmdOp.V_ASHRREV_I32 }
+                else if op == IROp.Shr { vop = AmdOp.V_LSHRREV_B32 }
+                isel_emit_vop2_safe(f, bb, vop, -1, d, 0, GOP_VREG, vb, 0, GOP_VREG, va, 0)
+            }
+        } else {
+            let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+            var vop = AmdOp.V_LSHLREV_B64
+            if op == IROp.Sar { vop = AmdOp.V_ASHRREV_I64 }
+            else if op == IROp.Shr { vop = AmdOp.V_LSHRREV_B64 }
+            let ish = isel_emit_vop3_safe(f, bb, vop, d, 0, GOP_VREG, vb, 0, GOP_VREG, a64, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ish].aux = 2
+        }
+        return
+    }
+
+    // Integer Unary
+    if op >= IROp.Neg && op <= IROp.Ror {
+        let d = ctx.vreg_mir[inst.dst]
+        let va = ctx.vreg_mir[inst.a]
+        let dw = isel_tid_dwords(inst.tid)
+        let is_s = !grc_is_vgpr(f.vregs[d].rc)
+        if op == IROp.Neg {
+            if is_s {
+                if dw == 1 { isel_emit_sop2_safe(f, bb, AmdOp.S_SUB_I32, d, 0, GOP_IMM, 0, 0, GOP_VREG, va, 0) }
+                else {
+                    isel_emit_sop2_safe(f, bb, AmdOp.S_SUB_U32, d, 0, GOP_IMM, 0, 0, GOP_VREG, va, 0)
+                    isel_emit_sop2_safe(f, bb, AmdOp.S_SUBB_U32, d, 1, GOP_IMM, 0, 0, GOP_VREG, va, 1)
+                }
+            } else {
+                if dw == 1 { isel_emit_sub32_or_64(f, bb, d, 1, GOP_IMM, 0, GOP_VREG, va, false) }
+                else {
+                    let z64 = isel_to_vgpr64(f, bb, GOP_IMM, 0)
+                    isel_emit_sub32_or_64(f, bb, d, 2, GOP_VREG, z64, GOP_VREG, va, false)
+                }
+            }
+            return
+        }
+        if op == IROp.BitNot {
+            var j: i64 = 0
+            while j < dw {
+                if is_s { isel_emit1(f, bb, AmdOp.S_NOT_B32, GOP_VREG, d, j, GOP_VREG, va, j, 0, 0) }
+                else { isel_emit1(f, bb, AmdOp.V_NOT_B32, GOP_VREG, d, j, GOP_VREG, va, j, 0, 0) }
+                j += 1
+            }
+            return
+        }
+        if op == IROp.LNot {
+            let m = gmir_new_vreg(f, GRC_LANEMASK)
+            let av = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+            isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_EQ_U32, m, 0, GOP_VREG, av, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            let zero = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0)
+            let one = isel_to_vgpr32(f, bb, GOP_IMM, 1, 0)
+            let tmp_v = gmir_new_vreg(f, GRC_VGPR)
+            isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tmp_v, 0, GOP_VREG, zero, 0, GOP_VREG, one, 0, GOP_VREG, m, 0, 0)
+            isel_copy_ir_vreg(f, bb, d, GOP_VREG, tmp_v, inst.tid)
+            return
+        }
+        return
+    }
+
+    // Integer Compares (Eq..UGe) -> bool 0/1
+    if op >= IROp.Eq && op <= IROp.UGe {
+        let d = ctx.vreg_mir[inst.dst]
+        let cmp_tid = ctx.vreg_tid[inst.a]
+        let dw = isel_tid_dwords(cmp_tid)
+        var cop = AmdOp.V_CMP_EQ_U32
+        if dw == 1 {
+            if op == IROp.Ne { cop = AmdOp.V_CMP_NE_U32 }
+            else if op == IROp.SLt { cop = AmdOp.V_CMP_LT_I32 }
+            else if op == IROp.SLe { cop = AmdOp.V_CMP_LE_I32 }
+            else if op == IROp.SGt { cop = AmdOp.V_CMP_GT_I32 }
+            else if op == IROp.SGe { cop = AmdOp.V_CMP_GE_I32 }
+            else if op == IROp.ULt { cop = AmdOp.V_CMP_LT_U32 }
+            else if op == IROp.ULe { cop = AmdOp.V_CMP_LE_U32 }
+            else if op == IROp.UGt { cop = AmdOp.V_CMP_GT_U32 }
+            else if op == IROp.UGe { cop = AmdOp.V_CMP_GE_U32 }
+        } else {
+            cop = AmdOp.V_CMP_EQ_U64
+            if op == IROp.Ne { cop = AmdOp.V_CMP_NE_U64 }
+            else if op == IROp.SLt { cop = AmdOp.V_CMP_LT_I64 }
+            else if op == IROp.SLe { cop = AmdOp.V_CMP_LE_I64 }
+            else if op == IROp.SGt { cop = AmdOp.V_CMP_GT_I64 }
+            else if op == IROp.SGe { cop = AmdOp.V_CMP_GE_I64 }
+            else if op == IROp.ULt { cop = AmdOp.V_CMP_LT_U64 }
+            else if op == IROp.ULe { cop = AmdOp.V_CMP_LE_U64 }
+            else if op == IROp.UGt { cop = AmdOp.V_CMP_GT_U64 }
+            else if op == IROp.UGe { cop = AmdOp.V_CMP_GE_U64 }
+        }
+        let va = ctx.vreg_mir[inst.a]; let vb = ctx.vreg_mir[inst.b]
+        let m = gmir_new_vreg(f, GRC_LANEMASK)
+        if dw == 1 {
+            isel_emit_vop3_safe(f, bb, cop, m, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0, GOP_NONE, 0, 0, 0)
+        } else {
+            let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+            let b64 = isel_to_vgpr64(f, bb, GOP_VREG, vb)
+            let ic = isel_emit_vop3_safe(f, bb, cop, m, 0, GOP_VREG, a64, 0, GOP_VREG, b64, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ic].aux = 2
+        }
+        let zero = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0)
+        let one = isel_to_vgpr32(f, bb, GOP_IMM, 1, 0)
+        let tv = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tv, 0, GOP_VREG, zero, 0, GOP_VREG, one, 0, GOP_VREG, m, 0, 0)
+        isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, inst.tid)
+        return
+    }
+
+    // Float ops (f32 / f64)
+    if op >= IROp.FAdd && op <= IROp.FMax {
+        let d = ctx.vreg_mir[inst.dst]
+        var ft = inst.tid
+        if op >= IROp.FEq && op <= IROp.FGe { ft = ctx.vreg_tid[inst.a] }
+        let is_f64 = (ft == TID_F64)
+        let va = ctx.vreg_mir[inst.a]; let vb = ctx.vreg_mir[inst.b]
+
+        if op == IROp.FNeg {
+            if is_f64 {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, 0)
+                isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, d, 1, GOP_IMM, 0x80000000, 0, GOP_VREG, va, 1, 0, 0)
+            } else {
+                isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, d, 0, GOP_IMM, 0x80000000, 0, GOP_VREG, va, 0, 0, 0)
+            }
+            return
+        }
+        if op == IROp.FSqrt {
+            if is_f64 {
+                let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+                let ii = isel_emit1(f, bb, AmdOp.V_SQRT_F64, GOP_VREG, d, 0, GOP_VREG, a64, 0, 0, GMIR_F_IS_TRANS)
+                f.insts[ii].aux = 2
+            } else {
+                isel_emit1(f, bb, AmdOp.V_SQRT_F32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, GMIR_F_IS_TRANS)
+            }
+            return
+        }
+        if op == IROp.FDiv {
+            isel_emit_fdiv(f, bb, d, is_f64, va, vb)
+            return
+        }
+        if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FMin || op == IROp.FMax {
+            if !is_f64 {
+                var vop = AmdOp.V_ADD_F32; var rop = AmdOp.V_ADD_F32
+                if op == IROp.FSub { vop = AmdOp.V_SUB_F32; rop = AmdOp.V_SUBREV_F32 }
+                else if op == IROp.FMul { vop = AmdOp.V_MUL_F32; rop = AmdOp.V_MUL_F32 }
+                else if op == IROp.FMin { vop = AmdOp.V_MIN_F32; rop = AmdOp.V_MIN_F32 }
+                else if op == IROp.FMax { vop = AmdOp.V_MAX_F32; rop = AmdOp.V_MAX_F32 }
+                isel_emit_vop2_safe(f, bb, vop, rop, d, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0)
+            } else {
+                let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+                let b64 = isel_to_vgpr64(f, bb, GOP_VREG, vb)
+                if op == IROp.FSub {
+                    let nb = gmir_new_vreg(f, GRC_VGPR2)
+                    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, nb, 0, GOP_VREG, b64, 0, 0, 0)
+                    isel_emit2(f, bb, AmdOp.V_XOR_B32, GOP_VREG, nb, 1, GOP_IMM, 0x80000000, 0, GOP_VREG, b64, 1, 0, 0)
+                    let ii = isel_emit_vop3_safe(f, bb, AmdOp.V_ADD_F64, d, 0, GOP_VREG, a64, 0, GOP_VREG, nb, 0, GOP_NONE, 0, 0, 0)
+                    f.insts[ii].aux = 2
+                } else {
+                    var vop = AmdOp.V_ADD_F64
+                    if op == IROp.FMul { vop = AmdOp.V_MUL_F64 }
+                    else if op == IROp.FMin { vop = AmdOp.V_MIN_F64 }
+                    else if op == IROp.FMax { vop = AmdOp.V_MAX_F64 }
+                    let ii = isel_emit_vop3_safe(f, bb, vop, d, 0, GOP_VREG, a64, 0, GOP_VREG, b64, 0, GOP_NONE, 0, 0, 0)
+                    f.insts[ii].aux = 2
+                }
+            }
+            return
+        }
+        // Float compares -> bool 0/1
+        let m = gmir_new_vreg(f, GRC_LANEMASK)
+        if !is_f64 {
+            var cop = AmdOp.V_CMP_EQ_F32
+            if op == IROp.FNe { cop = AmdOp.V_CMP_NEQ_F32 }
+            else if op == IROp.FLt { cop = AmdOp.V_CMP_LT_F32 }
+            else if op == IROp.FLe { cop = AmdOp.V_CMP_LE_F32 }
+            else if op == IROp.FGt { cop = AmdOp.V_CMP_GT_F32 }
+            else if op == IROp.FGe { cop = AmdOp.V_CMP_GE_F32 }
+            isel_emit_vop3_safe(f, bb, cop, m, 0, GOP_VREG, va, 0, GOP_VREG, vb, 0, GOP_NONE, 0, 0, 0)
+        } else {
+            var cop = AmdOp.V_CMP_EQ_F64
+            if op == IROp.FNe { cop = AmdOp.V_CMP_NEQ_F64 }
+            else if op == IROp.FLt { cop = AmdOp.V_CMP_LT_F64 }
+            else if op == IROp.FLe { cop = AmdOp.V_CMP_LE_F64 }
+            else if op == IROp.FGt { cop = AmdOp.V_CMP_GT_F64 }
+            else if op == IROp.FGe { cop = AmdOp.V_CMP_GE_F64 }
+            let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+            let b64 = isel_to_vgpr64(f, bb, GOP_VREG, vb)
+            let ic = isel_emit_vop3_safe(f, bb, cop, m, 0, GOP_VREG, a64, 0, GOP_VREG, b64, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ic].aux = 2
+        }
+        let zero = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0)
+        let one = isel_to_vgpr32(f, bb, GOP_IMM, 1, 0)
+        let tv = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tv, 0, GOP_VREG, zero, 0, GOP_VREG, one, 0, GOP_VREG, m, 0, 0)
+        isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, inst.tid)
+        return
+    }
+
+    // First-class 128-bit SIMD ops (lowered across lanes .0..3 on GRC_VGPR4)
+    if op >= IROp.VSplat && op <= IROp.VFma {
+        let d = ctx.vreg_mir[inst.dst]
+        let vtid = inst.tid
+        let va = ctx.vreg_mir[inst.a]
+        let vb = ctx.vreg_mir[inst.b]
+        let is_vf = (vtid == TID_F32X4 || vtid == TID_F64X2)
+        var nlanes: i64 = 4
+        if vtid == TID_F64X2 || vtid == TID_I64X2 { nlanes = 2 }
+
+        if op == IROp.VSplat {
+            if nlanes == 2 {
+                let s64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, s64, 0, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 1, GOP_VREG, s64, 1, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 2, GOP_VREG, s64, 0, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 3, GOP_VREG, s64, 1, 0, 0)
+            } else {
+                var l: i64 = 0
+                while l < 4 {
+                    isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, l, GOP_VREG, va, 0, 0, 0)
+                    l += 1
+                }
+            }
+            return
+        }
+        if op == IROp.VExtract {
+            if nlanes == 2 {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, inst.imm * 2, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 1, GOP_VREG, va, inst.imm * 2 + 1, 0, 0)
+            } else {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, inst.imm, 0, 0)
+            }
+            return
+        }
+        if op == IROp.VInsert {
+            var l: i64 = 0
+            while l < 4 {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, l, GOP_VREG, va, l, 0, 0)
+                l += 1
+            }
+            if nlanes == 2 {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, inst.imm * 2, GOP_VREG, vb, 0, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, inst.imm * 2 + 1, GOP_VREG, vb, 1, 0, 0)
+            } else {
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, inst.imm, GOP_VREG, vb, 0, 0, 0)
+            }
+            return
+        }
+        if nlanes == 4 {
+            var l: i64 = 0
+            while l < 4 {
+                if op == IROp.VAdd {
+                    if is_vf { isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_F32, AmdOp.V_ADD_F32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                    else { isel_emit_vop2_safe(f, bb, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                } else if op == IROp.VSub {
+                    if is_vf { isel_emit_vop2_safe(f, bb, AmdOp.V_SUB_F32, AmdOp.V_SUBREV_F32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                    else { isel_emit_vop2_safe(f, bb, AmdOp.V_SUB_NC_U32, AmdOp.V_SUBREV_NC_U32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                } else if op == IROp.VMul {
+                    if is_vf { isel_emit_vop2_safe(f, bb, AmdOp.V_MUL_F32, AmdOp.V_MUL_F32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                    else { isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l, GOP_NONE, 0, 0, 0) }
+                } else if op == IROp.VSqrt {
+                    isel_emit1(f, bb, AmdOp.V_SQRT_F32, GOP_VREG, d, l, GOP_VREG, va, l, 0, GMIR_F_IS_TRANS)
+                } else if op == IROp.VFma {
+                    let vc = ctx.vreg_mir[inst.aux]
+                    isel_emit_vop3_safe(f, bb, AmdOp.V_FMA_F32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l, GOP_VREG, vc, l, 0)
+                } else if op == IROp.VAnd { isel_emit_vop2_safe(f, bb, AmdOp.V_AND_B32, AmdOp.V_AND_B32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                else if op == IROp.VOr { isel_emit_vop2_safe(f, bb, AmdOp.V_OR_B32, AmdOp.V_OR_B32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                else if op == IROp.VXor { isel_emit_vop2_safe(f, bb, AmdOp.V_XOR_B32, AmdOp.V_XOR_B32, d, l, GOP_VREG, va, l, GOP_VREG, vb, l) }
+                l += 1
+            }
+        }
+        return
+    }
+
+    // Conversions (Cast)
+    if op == IROp.Cast {
+        let d = ctx.vreg_mir[inst.dst]
+        let src_tid = inst.imm
+        let dst_tid = inst.tid
+        let va = ctx.vreg_mir[inst.a]
+        if dst_tid == src_tid {
+            isel_copy_ir_vreg(f, bb, d, GOP_VREG, va, dst_tid)
+            return
+        }
+        let sf = type_is_float(src_tid)
+        let df = type_is_float(dst_tid)
+        if dst_tid == TID_BOOL {
+            let m = isel_emit_v_cmp_mask(f, bb, va)
+            let zero = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0)
+            let one = isel_to_vgpr32(f, bb, GOP_IMM, 1, 0)
+            let tv = gmir_new_vreg(f, GRC_VGPR)
+            isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tv, 0, GOP_VREG, zero, 0, GOP_VREG, one, 0, GOP_VREG, m, 0, 0)
+            isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, dst_tid)
+            return
+        }
+        if sf && df {
+            if src_tid == TID_F32 && dst_tid == TID_F64 {
+                let a32 = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+                let ii = isel_emit1(f, bb, AmdOp.V_CVT_F64_F32, GOP_VREG, d, 0, GOP_VREG, a32, 0, 0, 0)
+                f.insts[ii].aux = 2
+            } else if src_tid == TID_F64 && dst_tid == TID_F32 {
+                let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+                isel_emit1(f, bb, AmdOp.V_CVT_F32_F64, GOP_VREG, d, 0, GOP_VREG, a64, 0, 0, 0)
+            } else {
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, va, dst_tid)
+            }
+            return
+        }
+        if !sf && df {
+            let a32 = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+            let sgn = isel_is_signed_tid(src_tid)
+            if dst_tid == TID_F32 {
+                var cvop = AmdOp.V_CVT_F32_U32; if sgn { cvop = AmdOp.V_CVT_F32_I32 }
+                isel_emit1(f, bb, cvop, GOP_VREG, d, 0, GOP_VREG, a32, 0, 0, 0)
+            } else {
+                var cvop = AmdOp.V_CVT_F64_U32; if sgn { cvop = AmdOp.V_CVT_F64_I32 }
+                let ii = isel_emit1(f, bb, cvop, GOP_VREG, d, 0, GOP_VREG, a32, 0, 0, 0)
+                f.insts[ii].aux = 2
+            }
+            return
+        }
+        if sf && !df {
+            let sgn = isel_is_signed_tid(dst_tid)
+            if src_tid == TID_F32 {
+                var cvop = AmdOp.V_CVT_U32_F32; if sgn { cvop = AmdOp.V_CVT_I32_F32 }
+                let tv = gmir_new_vreg(f, GRC_VGPR)
+                isel_emit1(f, bb, cvop, GOP_VREG, tv, 0, GOP_VREG, va, 0, 0, 0)
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, dst_tid)
+            } else {
+                var cvop = AmdOp.V_CVT_U32_F64; if sgn { cvop = AmdOp.V_CVT_I32_F64 }
+                let a64 = isel_to_vgpr64(f, bb, GOP_VREG, va)
+                let tv = gmir_new_vreg(f, GRC_VGPR)
+                isel_emit1(f, bb, cvop, GOP_VREG, tv, 0, GOP_VREG, a64, 0, 0, 0)
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, dst_tid)
+            }
+            return
+        }
+        // Integer / pointer conversions
+        let ssz = type_sizeof(src_tid)
+        let dsz = type_sizeof(dst_tid)
+        let sgn = isel_is_signed_tid(src_tid)
+        let is_s = !grc_is_vgpr(f.vregs[d].rc)
+        if ssz == 8 && dsz == 8 {
+            isel_copy_ir_vreg(f, bb, d, GOP_VREG, va, dst_tid)
+        } else if dsz == 8 {
+            // 1/2/4 -> 8: extend low 32 bits, set high 32 bits = 0 or sign-fill
+            var lo32 = gmir_new_vreg(f, GRC_VGPR)
+            if is_s { lo32 = gmir_new_vreg(f, GRC_SGPR) }
+            if ssz < 4 {
+                if sgn {
+                    let av = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+                    let ext = gmir_new_vreg(f, GRC_VGPR)
+                    isel_emit3(f, bb, AmdOp.V_BFE_I32, GOP_VREG, ext, 0, GOP_VREG, av, 0, GOP_IMM, 0, 0, GOP_IMM, ssz * 8, 0, 0)
+                    isel_copy_ir_vreg(f, bb, d, GOP_VREG, ext, TID_I64)
+                    if is_s { isel_emit2(f, bb, AmdOp.S_ASHR_I32, GOP_VREG, d, 1, GOP_VREG, d, 0, GOP_IMM, 31, 0, 0, 0) }
+                    else { isel_emit2(f, bb, AmdOp.V_ASHRREV_I32, GOP_VREG, d, 1, GOP_IMM, 31, 0, GOP_VREG, ext, 0, 0, 0) }
+                } else {
+                    var mask: i64 = 0xFFFF; if ssz == 1 { mask = 0xFF }
+                    if is_s {
+                        isel_emit_sop2_safe(f, bb, AmdOp.S_AND_B32, d, 0, GOP_VREG, va, 0, GOP_IMM, mask, 0)
+                        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, d, 1, GOP_IMM, 0, 0, 0, 0)
+                    } else {
+                        isel_emit_vop2_safe(f, bb, AmdOp.V_AND_B32, AmdOp.V_AND_B32, d, 0, GOP_IMM, mask, 0, GOP_VREG, va, 0)
+                        isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 1, GOP_IMM, 0, 0, 0, 0)
+                    }
+                }
+            } else {
+                if sgn {
+                    if is_s {
+                        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, 0)
+                        isel_emit2(f, bb, AmdOp.S_ASHR_I32, GOP_VREG, d, 1, GOP_VREG, va, 0, GOP_IMM, 31, 0, 0, 0)
+                    } else {
+                        isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, 0)
+                        isel_emit2(f, bb, AmdOp.V_ASHRREV_I32, GOP_VREG, d, 1, GOP_IMM, 31, 0, GOP_VREG, va, 0, 0, 0)
+                    }
+                } else {
+                    if is_s {
+                        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, 0)
+                        isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, d, 1, GOP_IMM, 0, 0, 0, 0)
+                    } else {
+                        isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 0, GOP_VREG, va, 0, 0, 0)
+                        isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, 1, GOP_IMM, 0, 0, 0, 0)
+                    }
+                }
+            }
+            let _ul = lo32
+        } else if dsz < 4 {
+            var mask: i64 = 0xFFFF; if dsz == 1 { mask = 0xFF }
+            if isel_is_signed_tid(dst_tid) {
+                let av = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+                let tv = gmir_new_vreg(f, GRC_VGPR)
+                isel_emit3(f, bb, AmdOp.V_BFE_I32, GOP_VREG, tv, 0, GOP_VREG, av, 0, GOP_IMM, 0, 0, GOP_IMM, dsz * 8, 0, 0)
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, dst_tid)
+            } else if is_s {
+                isel_emit_sop2_safe(f, bb, AmdOp.S_AND_B32, d, 0, GOP_VREG, va, 0, GOP_IMM, mask, 0)
+            } else {
+                isel_emit_vop2_safe(f, bb, AmdOp.V_AND_B32, AmdOp.V_AND_B32, d, 0, GOP_IMM, mask, 0, GOP_VREG, va, 0)
+            }
+        } else {
+            // dsz == 4
+            if ssz < 4 && sgn {
+                let av = isel_to_vgpr32(f, bb, GOP_VREG, va, 0)
+                let tv = gmir_new_vreg(f, GRC_VGPR)
+                isel_emit3(f, bb, AmdOp.V_BFE_I32, GOP_VREG, tv, 0, GOP_VREG, av, 0, GOP_IMM, 0, 0, GOP_IMM, ssz * 8, 0, 0)
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, tv, dst_tid)
+            } else {
+                isel_copy_ir_vreg(f, bb, d, GOP_VREG, va, dst_tid)
+            }
+        }
+        return
+    }
+
+    if op == IROp.Select {
+        let d = ctx.vreg_mir[inst.dst]
+        let m = isel_emit_v_cmp_mask(f, bb, ctx.vreg_mir[inst.a])
+        let dw = isel_tid_dwords(inst.tid)
+        let tv = gmir_new_vreg(f, GRC_VGPR)
+        var j: i64 = 0
+        while j < dw {
+            let av = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[inst.aux], j)
+            let bv = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[inst.b], j)
+            if dw == 1 && grc_is_vgpr(f.vregs[d].rc) {
+                isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, d, 0, GOP_VREG, av, 0, GOP_VREG, bv, 0, GOP_VREG, m, 0, 0)
+            } else if grc_is_vgpr(f.vregs[d].rc) {
+                isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tv, 0, GOP_VREG, av, 0, GOP_VREG, bv, 0, GOP_VREG, m, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_MOV_B32, GOP_VREG, d, j, GOP_VREG, tv, 0, 0, 0)
+            } else {
+                isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, tv, 0, GOP_VREG, av, 0, GOP_VREG, bv, 0, GOP_VREG, m, 0, 0)
+                isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, d, j, GOP_VREG, tv, 0, 0, 0)
+            }
+            j += 1
+        }
+        return
+    }
+
+    if op == IROp.Memcpy {
+        let dst_ir = inst.a; let src_ir = inst.b; let nbytes = inst.imm
+        var off: i64 = 0
+        while off < nbytes {
+            var ch: i64 = 8; var ctid = TID_U64
+            if off + 8 > nbytes {
+                if off + 4 <= nbytes { ch = 4; ctid = TID_U32 }
+                else if off + 2 <= nbytes { ch = 2; ctid = TID_U16 }
+                else { ch = 1; ctid = TID_U8 }
+            }
+            var rc = GRC_VGPR; if ch == 8 { rc = GRC_VGPR2 }
+            let tmp = gmir_new_vreg(f, rc)
+            // Load chunk from src_ir + off -> store to dst_ir + off
+            if ctx.vloc_is_scratch[src_ir] != 0u8 {
+                let sv = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[src_ir], 0)
+                var sop = AmdOp.SCRATCH_LOAD_B32
+                if ch == 1 { sop = AmdOp.SCRATCH_LOAD_U8 } else if ch == 2 { sop = AmdOp.SCRATCH_LOAD_U16 } else if ch == 8 { sop = AmdOp.SCRATCH_LOAD_B64 }
+                let i = isel_emit1(f, bb, sop, GOP_VREG, tmp, 0, GOP_VREG, sv, 0, off, GMIR_F_IS_MEM_LD)
+                if ch == 8 { f.insts[i].aux = 2 }
+            } else {
+                let s64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[src_ir])
+                var gop = AmdOp.GLOBAL_LOAD_B32
+                if ch == 1 { gop = AmdOp.GLOBAL_LOAD_U8 } else if ch == 2 { gop = AmdOp.GLOBAL_LOAD_U16 } else if ch == 8 { gop = AmdOp.GLOBAL_LOAD_B64 }
+                let i = isel_emit1(f, bb, gop, GOP_VREG, tmp, 0, GOP_VREG, s64, 0, off, GMIR_F_IS_MEM_LD)
+                if ch == 8 { f.insts[i].aux = 2 }
+            }
+            if ctx.vloc_is_scratch[dst_ir] != 0u8 {
+                let dv_s = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[dst_ir], 0)
+                var sop = AmdOp.SCRATCH_STORE_B32
+                if ch == 1 { sop = AmdOp.SCRATCH_STORE_B8 } else if ch == 2 { sop = AmdOp.SCRATCH_STORE_B16 } else if ch == 8 { sop = AmdOp.SCRATCH_STORE_B64 }
+                let i = isel_emit2(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, tmp, 0, GOP_VREG, dv_s, 0, off, GMIR_F_IS_MEM_ST)
+                if ch == 8 { f.insts[i].aux = 2 }
+            } else {
+                let d64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[dst_ir])
+                var gop = AmdOp.GLOBAL_STORE_B32
+                if ch == 1 { gop = AmdOp.GLOBAL_STORE_B8 } else if ch == 2 { gop = AmdOp.GLOBAL_STORE_B16 } else if ch == 8 { gop = AmdOp.GLOBAL_STORE_B64 }
+                let i = isel_emit2(f, bb, gop, GOP_NONE, -1, 0, GOP_VREG, tmp, 0, GOP_VREG, d64, 0, off, GMIR_F_IS_MEM_ST)
+                if ch == 8 { f.insts[i].aux = 2 }
+            }
+            let _uc = ctid
+            off += ch
+        }
+        return
+    }
+    if op == IROp.Memzero {
+        let dst_ir = inst.a; let nbytes = inst.imm
+        let z64 = isel_to_vgpr64(f, bb, GOP_IMM, 0)
+        var off: i64 = 0
+        while off < nbytes {
+            var ch: i64 = 8
+            if off + 8 > nbytes {
+                if off + 4 <= nbytes { ch = 4 } else if off + 2 <= nbytes { ch = 2 } else { ch = 1 }
+            }
+            if ctx.vloc_is_scratch[dst_ir] != 0u8 {
+                let dv_s = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[dst_ir], 0)
+                var sop = AmdOp.SCRATCH_STORE_B32
+                if ch == 1 { sop = AmdOp.SCRATCH_STORE_B8 } else if ch == 2 { sop = AmdOp.SCRATCH_STORE_B16 } else if ch == 8 { sop = AmdOp.SCRATCH_STORE_B64 }
+                let i = isel_emit2(f, bb, sop, GOP_NONE, -1, 0, GOP_VREG, z64, 0, GOP_VREG, dv_s, 0, off, GMIR_F_IS_MEM_ST)
+                if ch == 8 { f.insts[i].aux = 2 }
+            } else {
+                let d64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[dst_ir])
+                var gop = AmdOp.GLOBAL_STORE_B32
+                if ch == 1 { gop = AmdOp.GLOBAL_STORE_B8 } else if ch == 2 { gop = AmdOp.GLOBAL_STORE_B16 } else if ch == 8 { gop = AmdOp.GLOBAL_STORE_B64 }
+                let i = isel_emit2(f, bb, gop, GOP_NONE, -1, 0, GOP_VREG, z64, 0, GOP_VREG, d64, 0, off, GMIR_F_IS_MEM_ST)
+                if ch == 8 { f.insts[i].aux = 2 }
+            }
+            off += ch
+        }
+        return
+    }
+
+    // Traps
+    if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+        if g_gpu_trap_mode == GPU_TRAP_OFF { return }
+        let m = gmir_new_vreg(f, GRC_LANEMASK)
+        if op == IROp.BoundsTrap {
+            let idx64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[inst.a])
+            let len64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[inst.b])
+            let ic = isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_GE_U64, m, 0, GOP_VREG, idx64, 0, GOP_VREG, len64, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ic].aux = 2
+            isel_emit_trap(ctx, cur_bb_p, 1, m, inst.imm, GOP_VREG, idx64, GOP_VREG, len64)
+        } else if op == IROp.NullTrap {
+            let p64 = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[inst.a])
+            let z64 = isel_to_vgpr64(f, bb, GOP_IMM, 0)
+            let ic = isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_EQ_U64, m, 0, GOP_VREG, p64, 0, GOP_VREG, z64, 0, GOP_NONE, 0, 0, 0)
+            f.insts[ic].aux = 2
+            isel_emit_trap(ctx, cur_bb_p, 2, m, inst.imm, GOP_VREG, p64, GOP_IMM, 0)
+        } else {
+            let cv = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[inst.a], 0)
+            isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_NE_U32, m, 0, GOP_VREG, cv, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+            var tcode: i64 = 3
+            if op == IROp.GpuTrap { tcode = inst.b }
+            isel_emit_trap(ctx, cur_bb_p, tcode, m, inst.imm, GOP_VREG, cv, GOP_IMM, 0)
+        }
+        return
+    }
+
+    let _u_ibb = ir_bb
+}
+
+// Emit V_CNDMASK merge for divergent GpuPhis at a selection-merge or continue-merge block
+fn isel_emit_div_phi_cndmask(ctx: *AmdIselCtx, bb: i64, ir_bb: i64, then_pred_ir: i64, s_then_mask: i64) {
+    let f = ctx.f
+    let fn_p = &g_funcs[ctx.fi]
+    let start = fn_p.ir_start
+    var k = g_gcfg_bb_start[ir_bb]
+    let ke = g_gcfg_bb_end[ir_bb]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.Label || inst.op == IROp.Nop { k += 1; continue }
+        if inst.op != IROp.GpuPhi { break }
+        let d_vr = ctx.vreg_mir[inst.dst]
+        let dw = isel_tid_dwords(inst.tid)
+        var v_then_ir: i64 = -1
+        var v_else_ir: i64 = -1
+        var pi: i64 = 0
+        while pi < inst.aux {
+            let pa = &g_gpu_phi_args[inst.imm + pi]
+            let pbb = g_gcfg_lbl_bb[pa.pred_lbl]
+            if pbb == then_pred_ir { v_then_ir = pa.val_vreg }
+            else { v_else_ir = pa.val_vreg }
+            pi += 1
+        }
+        if v_then_ir >= 0 && v_else_ir >= 0 {
+            let tv = ctx.vreg_mir[v_then_ir]
+            let ev = ctx.vreg_mir[v_else_ir]
+            var j: i64 = 0
+            while j < dw {
+                let t_j = isel_to_vgpr32(f, bb, GOP_VREG, tv, j)
+                let e_j = isel_to_vgpr32(f, bb, GOP_VREG, ev, j)
+                isel_emit3(f, bb, AmdOp.V_CNDMASK_B32_E64, GOP_VREG, d_vr, j, GOP_VREG, e_j, 0, GOP_VREG, t_j, 0, GOP_VREG, s_then_mask, 0, 0)
+                j += 1
+            }
+        }
+        k += 1
+    }
+}
+
+fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir: i64) -> bool {
+    // Returns true if target_ir should be stopped at (not recursed into along this arm).
+    let f = ctx.f
+    // 1. Check top selection scope
+    if ctx.sel_depth > 0 {
+        let sel = &ctx.sel_stack[ctx.sel_depth - 1]
+        if target_ir == sel.merge_bb {
+            if sel.hdr_is_div != 0 {
+                isel_emit_sop2_safe(f, cur_mir_bb, AmdOp.S_OR_B32, sel.s_merge_exec, 0, GOP_VREG, sel.s_merge_exec, 0, GOP_PHYS_S, 126, 0)
+                if sel.in_else == 0 {
+                    isel_emit_sop2_safe(f, cur_mir_bb, AmdOp.S_OR_B32, sel.s_then_done, 0, GOP_VREG, sel.s_then_done, 0, GOP_PHYS_S, 126, 0)
+                }
+            }
+            var hop = sel.merge_restore_mir
+            if sel.in_else == 0 { hop = sel.else_hdr_mir }
+            gmir_add_succ(f, cur_mir_bb, hop)
+            isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
+            return true
+        }
+    }
+
+    // 2. Check enclosing loop scopes (break or continue!)
+    var li = ctx.loop_depth - 1
+    while li >= 0 {
+        let lp = &ctx.loop_stack[li]
+        if target_ir == lp.merge_bb {
+            isel_emit_sop2_safe(f, cur_mir_bb, AmdOp.S_OR_B32, lp.s_exit, 0, GOP_VREG, lp.s_exit, 0, GOP_PHYS_S, 126, 0)
+            isel_emit1(f, cur_mir_bb, AmdOp.S_MOV_B32, GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
+            if ctx.sel_depth > lp.entry_sel_depth {
+                let sel = &ctx.sel_stack[ctx.sel_depth - 1]
+                var hop = sel.merge_restore_mir
+                if sel.in_else == 0 { hop = sel.else_hdr_mir }
+                gmir_add_succ(f, cur_mir_bb, hop)
+                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
+            } else {
+                let m_bb = ctx.mir_bb_of_ir[lp.merge_bb]
+                gmir_add_succ(f, cur_mir_bb, m_bb)
+                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, m_bb, 0)
+            }
+            return true
+        }
+        if target_ir == lp.cont_bb {
+            isel_emit_sop2_safe(f, cur_mir_bb, AmdOp.S_OR_B32, lp.s_cont, 0, GOP_VREG, lp.s_cont, 0, GOP_PHYS_S, 126, 0)
+            if ctx.sel_depth > lp.entry_sel_depth {
+                isel_emit1(f, cur_mir_bb, AmdOp.S_MOV_B32, GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
+                let sel = &ctx.sel_stack[ctx.sel_depth - 1]
+                var hop = sel.merge_restore_mir
+                if sel.in_else == 0 { hop = sel.else_hdr_mir }
+                gmir_add_succ(f, cur_mir_bb, hop)
+                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
+            } else {
+                let c_bb = ctx.mir_bb_of_ir[lp.cont_bb]
+                gmir_add_succ(f, cur_mir_bb, c_bb)
+                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, c_bb, 0)
+            }
+            return true
+        }
+        li -= 1
+    }
+
+    let _u_ir = ir_bb
+    return false
+}
+
+fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
+    if ir_bb < 0 || ir_bb >= g_gcfg_bb_cnt || ir_bb == stop_bb { return }
+    if ctx.bb_visited[ir_bb] != 0u8 { return }
+    ctx.bb_visited[ir_bb] = 1u8
+
+    let f = ctx.f
+    let fn_p = &g_funcs[ctx.fi]
+    let start = fn_p.ir_start
+    var cur_bb = ctx.mir_bb_of_ir[ir_bb]
+
+    // Scan block metadata (CfgSelMerge, CfgLoopMerge, terminator, phis)
+    var sel_merge: i64 = -1
+    var loop_merge: i64 = -1
+    var loop_cont: i64 = -1
+    var term_idx: i64 = -1
+    var k = g_gcfg_bb_start[ir_bb]
+    let ke = g_gcfg_bb_end[ir_bb]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.CfgSelMerge { sel_merge = g_gcfg_lbl_bb[inst.imm] }
+        else if op == IROp.CfgLoopMerge {
+            loop_merge = g_gcfg_lbl_bb[inst.imm]
+            loop_cont = g_gcfg_lbl_bb[inst.aux]
+        } else if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform || op == IROp.Ret {
+            term_idx = k
+        }
+        k += 1
+    }
+
+    // If this block is a loop header, emit standard GMIR_PHIs for loop induction variables (at start of cur_bb)
+    if loop_merge >= 0 && loop_cont >= 0 {
+        k = g_gcfg_bb_start[ir_bb]
+        while k < ke {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.Label || inst.op == IROp.Nop { k += 1; continue }
+            if inst.op != IROp.GpuPhi { break }
+            let d_vr = ctx.vreg_mir[inst.dst]
+            let p_inst = gmir_alloc_inst(f)
+            f.insts[p_inst].op = GMIR_PHI
+            f.insts[p_inst].dst_kind = GOP_VREG; f.insts[p_inst].dst = d_vr
+            var first_pa: i64 = -1
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                let pbb = ctx.mir_bb_of_ir[g_gcfg_lbl_bb[pa.pred_lbl]]
+                let pa_idx = gmir_push_phi_arg(f, pbb, GOP_VREG, ctx.vreg_mir[pa.val_vreg])
+                if first_pa < 0 { first_pa = pa_idx }
+                pi += 1
+            }
+            f.insts[p_inst].imm = first_pa
+            f.insts[p_inst].aux = inst.aux
+            gmir_append_inst(f, cur_bb, p_inst)
+            k += 1
+        }
+    }
+
+    // Emit body instructions up to terminator
+    k = g_gcfg_bb_start[ir_bb]
+    while k < ke {
+        if k == term_idx { break }
+        isel_lower_body_inst(ctx, &cur_bb, ir_bb, &g_ir[start + k])
+        k += 1
+    }
+
+    if term_idx < 0 { return }
+    let term = &g_ir[start + term_idx]
+    let top = term.op
+
+    if top == IROp.Ret {
+        if ctx.sel_depth > 0 {
+            let sel = &ctx.sel_stack[ctx.sel_depth - 1]
+            var hop = sel.merge_restore_mir
+            if sel.in_else == 0 { hop = sel.else_hdr_mir }
+            gmir_add_succ(f, cur_bb, hop)
+            isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
+        } else {
+            isel_emit1(f, cur_bb, AmdOp.S_ENDPGM, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
+        }
+        return
+    }
+
+    if top == IROp.Jmp {
+        let tgt = g_gcfg_lbl_bb[term.imm]
+        if isel_emit_edge_jumps(ctx, cur_bb, ir_bb, tgt) { return }
+        if ctx.bb_is_loop_hdr[tgt] != 0u8 {
+            // Initialize loop exit/cont masks in preheader right before entering loop header!
+            let s_ex = ctx.bb_loop_exit_s[tgt]
+            let s_ct = ctx.bb_loop_cont_s[tgt]
+            isel_emit1(f, cur_bb, AmdOp.S_MOV_B32, GOP_VREG, s_ex, 0, GOP_IMM, 0, 0, 0, 0)
+            isel_emit1(f, cur_bb, AmdOp.S_MOV_B32, GOP_VREG, s_ct, 0, GOP_IMM, 0, 0, 0, 0)
+        }
+        let tgt_mir = ctx.mir_bb_of_ir[tgt]
+        gmir_add_succ(f, cur_bb, tgt_mir)
+        isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, tgt_mir, 0)
+        isel_emit_region(ctx, tgt, stop_bb)
+        return
+    }
+
+    // Conditional branch: Loop header OR Selection header
+    var true_bb: i64 = -1
+    var false_bb: i64 = -1
+    let br_tgt = g_gcfg_lbl_bb[term.imm]
+    var fall_bb: i64 = ir_bb + 1
+    if g_gcfg_succ_cnt[ir_bb] >= 2 {
+        if g_gcfg_succ_to[g_gcfg_succ_off[ir_bb]] == br_tgt {
+            fall_bb = g_gcfg_succ_to[g_gcfg_succ_off[ir_bb] + 1]
+        } else {
+            fall_bb = g_gcfg_succ_to[g_gcfg_succ_off[ir_bb]]
+        }
+    }
+    if top == IROp.BrZ || (top == IROp.GpuBrUniform && term.aux == GPU_BRU_Z) {
+        false_bb = br_tgt; true_bb = fall_bb
+    } else {
+        true_bb = br_tgt; false_bb = fall_bb
+    }
+
+    let cond_vr = ctx.vreg_mir[term.a]
+
+    if loop_merge >= 0 && loop_cont >= 0 {
+        // Loop Header!
+        let s_ex = ctx.bb_loop_exit_s[ir_bb]
+        let s_ct = ctx.bb_loop_cont_s[ir_bb]
+        let li = ctx.loop_depth
+        ctx.loop_stack[li].header_bb = ir_bb
+        ctx.loop_stack[li].merge_bb = loop_merge
+        ctx.loop_stack[li].cont_bb = loop_cont
+        ctx.loop_stack[li].s_exit = s_ex
+        ctx.loop_stack[li].s_cont = s_ct
+        ctx.loop_stack[li].entry_sel_depth = ctx.sel_depth
+        ctx.loop_depth += 1
+
+        var body_bb = true_bb
+        if true_bb == loop_merge { body_bb = false_bb }
+        let stay_if_true = (body_bb == true_bb)
+
+        let body_mir = ctx.mir_bb_of_ir[body_bb]
+        let merge_mir = ctx.mir_bb_of_ir[loop_merge]
+        let cont_mir = ctx.mir_bb_of_ir[loop_cont]
+
+        if top == IROp.GpuBrUniform {
+            let sc = isel_to_sgpr32(f, cur_bb, GOP_VREG, cond_vr, 0)
+            let leave_bb = gmir_new_bb(f)
+            isel_emit2(f, cur_bb, AmdOp.S_CMP_LG_U32, GOP_NONE, -1, 0, GOP_VREG, sc, 0, GOP_IMM, 0, 0, 0, 0)
+            gmir_add_succ(f, cur_bb, body_mir)
+            gmir_add_succ(f, cur_bb, leave_bb)
+            if stay_if_true {
+                isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_SCC1, GOP_NONE, -1, 0, GOP_NONE, 0, 0, body_mir, 0)
+            } else {
+                isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_SCC0, GOP_NONE, -1, 0, GOP_NONE, 0, 0, body_mir, 0)
+            }
+            isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, leave_bb, 0)
+
+            isel_emit_sop2_safe(f, leave_bb, AmdOp.S_OR_B32, s_ex, 0, GOP_VREG, s_ex, 0, GOP_PHYS_S, 126, 0)
+            gmir_add_succ(f, leave_bb, merge_mir)
+            isel_emit1(f, leave_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+        } else {
+            let cm = isel_emit_v_cmp_mask(f, cur_bb, cond_vr)
+            var s_stay = cm
+            if !stay_if_true {
+                s_stay = gmir_new_vreg(f, GRC_LANEMASK)
+                isel_emit1(f, cur_bb, AmdOp.S_NOT_B32, GOP_VREG, s_stay, 0, GOP_VREG, cm, 0, 0, 0)
+            }
+            let s_leav = gmir_new_vreg(f, GRC_LANEMASK)
+            isel_emit_sop2_safe(f, cur_bb, AmdOp.S_ANDN2_B32, s_leav, 0, GOP_PHYS_S, 126, 0, GOP_VREG, s_stay, 0)
+            isel_emit_sop2_safe(f, cur_bb, AmdOp.S_OR_B32, s_ex, 0, GOP_VREG, s_ex, 0, GOP_VREG, s_leav, 0)
+            isel_emit_sop2_safe(f, cur_bb, AmdOp.S_AND_B32, -1, 0, GOP_PHYS_S, 126, 0, GOP_VREG, s_stay, 0)
+            // Patch dst to phys exec_lo (126):
+            f.insts[f.bbs[cur_bb].tail].dst_kind = GOP_PHYS_S; f.insts[f.bbs[cur_bb].tail].dst = 126
+            gmir_add_succ(f, cur_bb, merge_mir)
+            gmir_add_succ(f, cur_bb, body_mir)
+            isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+            isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, body_mir, 0)
+        }
+
+        // Emit loop body stopping at loop_cont / loop_merge
+        isel_emit_region(ctx, body_bb, loop_cont)
+
+        // Emit loop_cont block (`cont_mir`)
+        if ctx.bb_visited[loop_cont] == 0u8 {
+            ctx.bb_visited[loop_cont] = 1u8
+            let saved_cont_copy = gmir_new_vreg(f, GRC_LANEMASK)
+            isel_emit1(f, cont_mir, AmdOp.S_MOV_B32, GOP_VREG, saved_cont_copy, 0, GOP_VREG, s_ct, 0, 0, 0)
+            isel_emit2(f, cont_mir, AmdOp.S_OR_B32, GOP_PHYS_S, 126, 0, GOP_PHYS_S, 126, 0, GOP_VREG, saved_cont_copy, 0, 0, 0)
+            isel_emit1(f, cont_mir, AmdOp.S_MOV_B32, GOP_VREG, s_ct, 0, GOP_IMM, 0, 0, 0, 0)
+            // Find any continue pred inside loop for CNDMASK if GpuPhi exists in loop_cont
+            var ck = g_gcfg_bb_start[loop_cont]
+            let cke = g_gcfg_bb_end[loop_cont]
+            var div_cont_pred: i64 = -1
+            while ck < cke {
+                let ci = &g_ir[start + ck]
+                if ci.op == IROp.GpuPhi && ci.aux >= 2 {
+                    let p0 = g_gcfg_lbl_bb[g_gpu_phi_args[ci.imm].pred_lbl]
+                    div_cont_pred = p0
+                    break
+                }
+                ck += 1
+            }
+            if div_cont_pred >= 0 {
+                isel_emit_div_phi_cndmask(ctx, cont_mir, loop_cont, div_cont_pred, saved_cont_copy)
+            }
+            var cur_c = cont_mir
+            ck = g_gcfg_bb_start[loop_cont]
+            while ck < cke {
+                let ci = &g_ir[start + ck]
+                if ci.op != IROp.Jmp && ci.op != IROp.Ret {
+                    isel_lower_body_inst(ctx, &cur_c, loop_cont, ci)
+                }
+                ck += 1
+            }
+            let hdr_mir = ctx.mir_bb_of_ir[ir_bb]
+            gmir_add_succ(f, cur_c, merge_mir)
+            gmir_add_succ(f, cur_c, hdr_mir)
+            isel_emit1(f, cur_c, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+            isel_emit1(f, cur_c, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hdr_mir, 0)
+        }
+
+        ctx.loop_depth -= 1
+
+        // Emit loop_merge prologue restoring all exited lanes, then continue region at loop_merge
+        isel_emit1(f, merge_mir, AmdOp.S_MOV_B32, GOP_PHYS_S, 126, 0, GOP_VREG, s_ex, 0, 0, 0)
+        isel_emit_region(ctx, loop_merge, stop_bb)
+        return
+    }
+
+    // Selection Region (`sel_merge` or single-target divergent split)
+    var m_bb = sel_merge
+    if m_bb < 0 { m_bb = false_bb }
+
+    var first_bb = true_bb
+    var second_bb = false_bb
+    var flip_first: bool = false
+    if first_bb == m_bb && second_bb != m_bb {
+        first_bb = false_bb
+        second_bb = true_bb
+        flip_first = true
+    }
+    let has_else = (second_bb != m_bb && second_bb >= 0)
+    let is_div = (top != IROp.GpuBrUniform)
+
+    let else_hdr_mir = gmir_new_bb(f)
+    let merge_mir = ctx.mir_bb_of_ir[m_bb]
+
+    let si = ctx.sel_depth
+    let s_sec = gmir_new_vreg(f, GRC_LANEMASK)
+    let s_mrg = gmir_new_vreg(f, GRC_LANEMASK)
+    let s_thn = gmir_new_vreg(f, GRC_LANEMASK)
+
+    ctx.sel_stack[si].merge_bb = m_bb
+    ctx.sel_stack[si].else_hdr_mir = else_hdr_mir
+    ctx.sel_stack[si].merge_restore_mir = merge_mir
+    ctx.sel_stack[si].s_second = s_sec
+    ctx.sel_stack[si].s_merge_exec = s_mrg
+    ctx.sel_stack[si].s_then_done = s_thn
+    ctx.sel_stack[si].in_else = 0
+    ctx.sel_stack[si].has_else = 0; if has_else { ctx.sel_stack[si].has_else = 1 }
+    ctx.sel_stack[si].hdr_is_div = 0; if is_div { ctx.sel_stack[si].hdr_is_div = 1 }
+    ctx.sel_depth += 1
+
+    let first_mir = ctx.mir_bb_of_ir[first_bb]
+    if !is_div {
+        // Uniform selection: simple SCC branch, no EXEC saving needed unless inside a divergent arm (both paths preserve active lanes)
+        let sc = isel_to_sgpr32(f, cur_bb, GOP_VREG, cond_vr, 0)
+        isel_emit2(f, cur_bb, AmdOp.S_CMP_LG_U32, GOP_NONE, -1, 0, GOP_VREG, sc, 0, GOP_IMM, 0, 0, 0, 0)
+        gmir_add_succ(f, cur_bb, first_mir)
+        gmir_add_succ(f, cur_bb, else_hdr_mir)
+        if !flip_first {
+            isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_SCC1, GOP_NONE, -1, 0, GOP_NONE, 0, 0, first_mir, 0)
+        } else {
+            isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_SCC0, GOP_NONE, -1, 0, GOP_NONE, 0, 0, first_mir, 0)
+        }
+        isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, else_hdr_mir, 0)
+    } else {
+        let cm = isel_emit_v_cmp_mask(f, cur_bb, cond_vr)
+        var s_first_m = cm
+        if flip_first {
+            s_first_m = gmir_new_vreg(f, GRC_LANEMASK)
+            isel_emit1(f, cur_bb, AmdOp.S_NOT_B32, GOP_VREG, s_first_m, 0, GOP_VREG, cm, 0, 0, 0)
+        }
+        let s_saved = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit1(f, cur_bb, AmdOp.S_MOV_B32, GOP_VREG, s_mrg, 0, GOP_IMM, 0, 0, 0, 0)
+        isel_emit1(f, cur_bb, AmdOp.S_MOV_B32, GOP_VREG, s_thn, 0, GOP_IMM, 0, 0, 0, 0)
+        isel_emit1(f, cur_bb, AmdOp.S_AND_SAVEEXEC_B32, GOP_VREG, s_saved, 0, GOP_VREG, s_first_m, 0, 0, 0)
+        isel_emit_sop2_safe(f, cur_bb, AmdOp.S_ANDN2_B32, s_sec, 0, GOP_VREG, s_saved, 0, GOP_VREG, s_first_m, 0)
+        gmir_add_succ(f, cur_bb, else_hdr_mir)
+        gmir_add_succ(f, cur_bb, first_mir)
+        isel_emit1(f, cur_bb, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, else_hdr_mir, 0)
+        isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, first_mir, 0)
+    }
+
+    // Emit first arm up to m_bb
+    isel_emit_region(ctx, first_bb, m_bb)
+
+    // Emit else_hdr and optional second arm
+    if has_else {
+        ctx.sel_stack[si].in_else = 1
+        let sec_mir = ctx.mir_bb_of_ir[second_bb]
+        if is_div {
+            isel_emit1(f, else_hdr_mir, AmdOp.S_MOV_B32, GOP_PHYS_S, 126, 0, GOP_VREG, s_sec, 0, 0, 0)
+            gmir_add_succ(f, else_hdr_mir, merge_mir)
+            gmir_add_succ(f, else_hdr_mir, sec_mir)
+            isel_emit1(f, else_hdr_mir, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+            isel_emit1(f, else_hdr_mir, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, sec_mir, 0)
+        } else {
+            gmir_add_succ(f, else_hdr_mir, sec_mir)
+            isel_emit1(f, else_hdr_mir, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, sec_mir, 0)
+        }
+        isel_emit_region(ctx, second_bb, m_bb)
+    } else {
+        if is_div {
+            isel_emit_sop2_safe(f, else_hdr_mir, AmdOp.S_OR_B32, s_mrg, 0, GOP_VREG, s_mrg, 0, GOP_VREG, s_sec, 0)
+        }
+        gmir_add_succ(f, else_hdr_mir, merge_mir)
+        isel_emit1(f, else_hdr_mir, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+    }
+
+    ctx.sel_depth -= 1
+
+    // At merge block: restore EXEC (if divergent) & evaluate divergent selection GpuPhis via V_CNDMASK
+    if is_div {
+        isel_emit1(f, merge_mir, AmdOp.S_MOV_B32, GOP_PHYS_S, 126, 0, GOP_VREG, s_mrg, 0, 0, 0)
+        // Find which pred belongs to first arm for V_CNDMASK
+        var first_pred_ir = first_bb
+        var pk = g_gcfg_bb_start[m_bb]
+        let pke = g_gcfg_bb_end[m_bb]
+        while pk < pke {
+            let pinst = &g_ir[start + pk]
+            if pinst.op == IROp.GpuPhi && pinst.aux >= 2 {
+                // Find any pred dominated by first_bb (or == first_bb)
+                var ai: i64 = 0
+                while ai < pinst.aux {
+                    let cand = g_gcfg_lbl_bb[g_gpu_phi_args[pinst.imm + ai].pred_lbl]
+                    if cand == first_bb || gpu_cfg_dom(first_bb, cand) {
+                        first_pred_ir = cand; break
+                    }
+                    ai += 1
+                }
+                break
+            }
+            pk += 1
+        }
+        isel_emit_div_phi_cndmask(ctx, merge_mir, m_bb, first_pred_ir, s_thn)
+    } else {
+        // Uniform merge: keep GpuPhi as GMIR_PHI if both paths existed, else simple move
+        var pk = g_gcfg_bb_start[m_bb]
+        let pke = g_gcfg_bb_end[m_bb]
+        while pk < pke {
+            let pinst = &g_ir[start + pk]
+            if pinst.op == IROp.GpuPhi {
+                let d_vr = ctx.vreg_mir[pinst.dst]
+                let ph = gmir_alloc_inst(f)
+                f.insts[ph].op = GMIR_PHI
+                f.insts[ph].dst_kind = GOP_VREG; f.insts[ph].dst = d_vr
+                var first_pa: i64 = -1
+                var ai: i64 = 0
+                while ai < pinst.aux {
+                    let pa = &g_gpu_phi_args[pinst.imm + ai]
+                    var pbb = ctx.mir_bb_of_ir[g_gcfg_lbl_bb[pa.pred_lbl]]
+                    if !has_else && g_gcfg_lbl_bb[pa.pred_lbl] == ir_bb { pbb = else_hdr_mir }
+                    let pai = gmir_push_phi_arg(f, pbb, GOP_VREG, ctx.vreg_mir[pa.val_vreg])
+                    if first_pa < 0 { first_pa = pai }
+                    ai += 1
+                }
+                f.insts[ph].imm = first_pa; f.insts[ph].aux = pinst.aux
+                gmir_append_inst(f, merge_mir, ph)
+            }
+            pk += 1
+        }
+    }
+
+    isel_emit_region(ctx, m_bb, stop_bb)
+}
+
+fn amd_isel_fn(fi: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
+    gpu_cfg_build(fi)
+    let fn_p = &g_funcs[fi]
+    let m = &g_gpu_fn_meta[fi]
+    let start = fn_p.ir_start
+    let cnt = fn_p.ir_count
+    let vc = fn_p.vreg_count
+    let scnt = fn_p.slot_count
+    let bb_cnt = g_gcfg_bb_cnt
+
+    gmir_fn_init(f)
+    amd_abi_init_and_compute(fi, abi)
+
+    f.user_sgprs = 2 // s[0:1] = kernarg_segment_ptr
+    f.sys_sgprs  = abi.need_wg_x + abi.need_wg_y + abi.need_wg_z
+    f.abi_vgprs  = 1 // v0 packed TID (freed after prologue extraction!)
+
+    var ctx: AmdIselCtx
+    ctx.fi = fi; ctx.f = f; ctx.abi = abi
+    ctx.vc = vc; ctx.scnt = scnt; ctx.sstart = fn_p.slot_start
+    ctx.vtid_start = m.vtid_start; ctx.vtid_cnt = m.vtid_cnt
+    ctx.sel_depth = 0; ctx.loop_depth = 0
+
+    let vc_sz = vc + 16
+    ctx.vreg_mir        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vreg_is_unif    = mmap_alloc_buf(vc_sz, sizeof(u8))
+    ctx.vreg_tid        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.slot_off        = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
+    ctx.vloc_is_scratch = mmap_alloc_buf(vc_sz, sizeof(u8))
+    ctx.vloc_slot       = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+    ctx.vloc_off        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
+
+    ctx.mir_bb_of_ir     = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_visited       = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    ctx.bb_loop_exit_s   = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_loop_cont_s   = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_loop_pre_init = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_sel_then_mask = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_sel_merge_exec = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
+    ctx.bb_sel_was_div   = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    ctx.bb_is_loop_hdr   = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+
+    // Allocate one GpuMirVReg per IR vreg & track tid/uniformity
+    var v: i64 = 0
+    while v < vc {
+        ctx.vreg_tid[v] = TID_I64
+        if v < m.vtid_cnt && g_gpu_vreg_tid != null { ctx.vreg_tid[v] = g_gpu_vreg_tid[m.vtid_start + v] }
+        ctx.vreg_is_unif[v] = 0u8
+        if v < m.div_cnt && g_gpu_vreg_div != null && g_gpu_vreg_div[m.div_start + v] <= (DIV_WG_UNIFORM as u8) {
+            ctx.vreg_is_unif[v] = 1u8
+        }
+        ctx.vloc_is_scratch[v] = 0u8
+        ctx.vloc_slot[v] = -1; ctx.vloc_off[v] = 0
+        v += 1
+    }
+
+    // Any vreg written by CNDMASK at divergent merge or VOP3 div/rem result must be VGPR; mark GpuPhi dst uniform only if all args & bb unif
+    v = 0
+    while v < vc {
+        let rc = isel_tid_rc(ctx.vreg_tid[v], ctx.vreg_is_unif[v] != 0u8)
+        ctx.vreg_mir[v] = gmir_new_vreg(f, rc)
+        v += 1
+    }
+
+    // Allocate scratch byte offsets ONLY for LocalSlots actually referenced by LeaLocal / SlotLoad / SlotStore
+    var si: i64 = 0
+    while si < scnt { ctx.slot_off[si] = -1; si += 1 }
+    var ks: i64 = 0
+    while ks < cnt {
+        let si_op = g_ir[start + ks].op
+        if si_op == IROp.LeaLocal || si_op == IROp.SlotLoad || si_op == IROp.SlotStore {
+            let ref_si = g_ir[start + ks].imm
+            if ref_si >= 0 && ref_si < scnt { ctx.slot_off[ref_si] = 0 }
+        }
+        ks += 1
+    }
+    si = 0
+    while si < scnt {
+        if ctx.slot_off[si] >= 0 {
+            let stid = g_all_slots[fn_p.slot_start + si].type_id
+            var sz = type_sizeof(stid); var al = type_alignof(stid)
+            if al < 4 { al = 4 }; if sz < 4 { sz = 4 }
+            f.scratch_bytes = align_up(f.scratch_bytes, al)
+            ctx.slot_off[si] = f.scratch_bytes
+            f.scratch_bytes += sz
+        }
+        si += 1
+    }
+
+    var pass_p: i64 = 0
+    while pass_p < 4 {
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            if d >= 0 && d < vc {
+                if op == IROp.LeaLocal {
+                    ctx.vloc_is_scratch[d] = 1u8
+                    ctx.vloc_slot[d] = inst.imm; ctx.vloc_off[d] = 0
+                } else if (op == IROp.Mov || op == IROp.Cast) && inst.a >= 0 && ctx.vloc_is_scratch[inst.a] != 0u8 {
+                    ctx.vloc_is_scratch[d] = 1u8
+                    ctx.vloc_slot[d] = ctx.vloc_slot[inst.a]; ctx.vloc_off[d] = ctx.vloc_off[inst.a]
+                } else if op == IROp.Add && inst.a >= 0 && ctx.vloc_is_scratch[inst.a] != 0u8 {
+                    ctx.vloc_is_scratch[d] = 1u8
+                    ctx.vloc_slot[d] = ctx.vloc_slot[inst.a]; ctx.vloc_off[d] = ctx.vloc_off[inst.a]
+                }
+            }
+            k += 1
+        }
+        pass_p += 1
+    }
+
+    // Pre-create MIR BBs 0..bb_cnt-1
+    var b: i64 = 0
+    while b < bb_cnt {
+        ctx.mir_bb_of_ir[b] = gmir_new_bb(f)
+        ctx.bb_visited[b] = 0u8
+        ctx.bb_sel_was_div[b] = 0u8
+        ctx.bb_is_loop_hdr[b] = 0u8
+        // Check if b is a CfgLoopMerge header
+        var k = g_gcfg_bb_start[b]
+        let ke = g_gcfg_bb_end[b]
+        while k < ke {
+            if g_ir[start + k].op == IROp.CfgLoopMerge {
+                ctx.bb_is_loop_hdr[b] = 1u8
+                ctx.bb_loop_exit_s[b] = gmir_new_vreg(f, GRC_LANEMASK)
+                ctx.bb_loop_cont_s[b] = gmir_new_vreg(f, GRC_LANEMASK)
+                break
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    // Entry BB 0 Prologue: extract packed v0 TIDs, compute linear id, initialize param LocalSlots into scratch
+    let bb0 = ctx.mir_bb_of_ir[0]
+    ctx.v_zero  = isel_to_vgpr32(f, bb0, GOP_IMM, 0, 0)
+    ctx.v_tid_x = gmir_new_vreg(f, GRC_VGPR)
+    ctx.v_tid_y = gmir_new_vreg(f, GRC_VGPR)
+    ctx.v_tid_z = gmir_new_vreg(f, GRC_VGPR)
+    ctx.v_lin_id = gmir_new_vreg(f, GRC_VGPR)
+
+    if abi.need_tid_dim == 0 {
+        isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_x, 0, GOP_PHYS_V, 0, 0, 0, 0)
+        isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_y, 0, GOP_IMM, 0, 0, 0, 0)
+        isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
+        isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_lin_id, 0, GOP_VREG, ctx.v_tid_x, 0, 0, 0)
+    } else {
+        isel_emit2(f, bb0, AmdOp.V_AND_B32, GOP_VREG, ctx.v_tid_x, 0, GOP_IMM, 0x3FF, 0, GOP_PHYS_V, 0, 0, 0, 0)
+        isel_emit3(f, bb0, AmdOp.V_BFE_U32, GOP_VREG, ctx.v_tid_y, 0, GOP_PHYS_V, 0, 0, GOP_IMM, 10, 0, GOP_IMM, 10, 0, 0)
+        if abi.need_tid_dim >= 2 {
+            isel_emit2(f, bb0, AmdOp.V_LSHRREV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 20, 0, GOP_PHYS_V, 0, 0, 0, 0)
+        } else {
+            isel_emit1(f, bb0, AmdOp.V_MOV_B32, GOP_VREG, ctx.v_tid_z, 0, GOP_IMM, 0, 0, 0, 0)
+        }
+        // lin_id = (tid_z * wg_y + tid_y) * wg_x + tid_x
+        let wx = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(&ctx, bb0, 0, wx)
+        let wy = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(&ctx, bb0, 1, wy)
+        let zy = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit_vop3_safe(f, bb0, AmdOp.V_MUL_LO_U32, zy, 0, GOP_VREG, ctx.v_tid_z, 0, GOP_VREG, wy, 0, GOP_NONE, 0, 0, 0)
+        let zy_y = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit_vop2_safe(f, bb0, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, zy_y, 0, GOP_VREG, zy, 0, GOP_VREG, ctx.v_tid_y, 0)
+        let zyx = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit_vop3_safe(f, bb0, AmdOp.V_MUL_LO_U32, zyx, 0, GOP_VREG, zy_y, 0, GOP_VREG, wx, 0, GOP_NONE, 0, 0, 0)
+        isel_emit_vop2_safe(f, bb0, AmdOp.V_ADD_NC_U32, AmdOp.V_ADD_NC_U32, ctx.v_lin_id, 0, GOP_VREG, zyx, 0, GOP_VREG, ctx.v_tid_x, 0)
+    }
+
+    // Copy any used is_param LocalSlots (e.g., slices, POD structs) from kernarg -> private scratch at prologue
+    si = 0
+    while si < scnt {
+        let sl = &g_all_slots[fn_p.slot_start + si]
+        if sl.is_param != 0 && ctx.slot_off[si] >= 0 {
+            let p_idx = sl.param_idx
+            let sz = type_sizeof(sl.type_id)
+            let koff0 = abi.param_off[p_idx]
+            let soff0 = ctx.slot_off[si]
+            var o: i64 = 0
+            while o < sz {
+                if o + 8 <= sz {
+                    let s2 = gmir_new_vreg(f, GRC_SGPR2)
+                    isel_load_kernarg(&ctx, bb0, koff0 + o, 8, false, s2)
+                    let v2 = isel_to_vgpr64(f, bb0, GOP_VREG, s2)
+                    let is = isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B64, GOP_NONE, -1, 0, GOP_VREG, v2, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    f.insts[is].aux = 2
+                    o += 8
+                } else if o + 4 <= sz {
+                    let s1 = gmir_new_vreg(f, GRC_SGPR)
+                    isel_load_kernarg(&ctx, bb0, koff0 + o, 4, false, s1)
+                    let v1 = isel_to_vgpr32(f, bb0, GOP_VREG, s1, 0)
+                    isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, v1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    o += 4
+                } else {
+                    let s1 = gmir_new_vreg(f, GRC_SGPR)
+                    isel_load_kernarg(&ctx, bb0, koff0 + o, 1, false, s1)
+                    let v1 = isel_to_vgpr32(f, bb0, GOP_VREG, s1, 0)
+                    isel_emit1(f, bb0, AmdOp.SCRATCH_STORE_B8, GOP_NONE, -1, 0, GOP_VREG, v1, 0, soff0 + o, GMIR_F_IS_MEM_ST)
+                    o += 1
+                }
+            }
+        }
+        si += 1
+    }
+
+    // Lower structured CFG recursively starting at IR BB 0
+    isel_emit_region(&ctx, 0, -1)
+
+    sys_munmap(ctx.vreg_mir as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vreg_is_unif, align_up(vc_sz * sizeof(u8), 4096))
+    sys_munmap(ctx.vreg_tid as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.slot_off as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_is_scratch, align_up(vc_sz * sizeof(u8), 4096))
+    sys_munmap(ctx.vloc_slot as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.vloc_off as *u8, align_up(vc_sz * sizeof(i64), 4096))
+    sys_munmap(ctx.mir_bb_of_ir as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_visited, align_up((bb_cnt + 4) * sizeof(u8), 4096))
+    sys_munmap(ctx.bb_loop_exit_s as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_loop_cont_s as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_loop_pre_init as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_sel_then_mask as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_sel_merge_exec as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_sel_was_div, align_up((bb_cnt + 4) * sizeof(u8), 4096))
+    sys_munmap(ctx.bb_is_loop_hdr, align_up((bb_cnt + 4) * sizeof(u8), 4096))
+}

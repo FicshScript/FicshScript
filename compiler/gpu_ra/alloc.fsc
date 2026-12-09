@@ -1,0 +1,1017 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Shared Multi-Class SSA GPU Register Allocator
+
+import core.config
+import core.mem_io
+import core.diag
+import gpu_ra.state as gpu_ra_state
+import amdgpu.isa_tables
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct GraCopyEdge {
+    rc: i64,
+    dst_phys: i64,
+    src_kind: i64,
+    src_val: i64,
+    src_spill: i64,
+    done: i64,
+}
+
+struct GraCtx {
+    f: *GpuMirFn,
+    td: *GpuTargetDesc,
+    words_per_bb: i64,
+    live_in: *u64,
+    live_out: *u64,
+    bb_start_pos: *i64,
+    bb_end_pos: *i64,
+    inst_pos: *i64,
+    // 256-bit free register pools for SGPR (words 0..1) and VGPR (words 0..3)
+    s_busy: [2]u64,
+    v_busy: [4]u64,
+    // Active interval list
+    act_vreg: *i64,
+    act_cnt: i64,
+    // Fixed phys-v0/system SGPR lifetime tracking
+    abi_sgpr_mask: i64,
+    v0_last_pos: i64,
+}
+
+@inline(always)
+fn gra_set_bit(arr: *u64, bit: i64) {
+    let w = bit >> 6
+    let sh = (bit & 63) as u64
+    arr[w] = arr[w] | (1u64 << sh)
+}
+
+@inline(always)
+fn gra_clr_bit(arr: *u64, bit: i64) {
+    let w = bit >> 6
+    let sh = (bit & 63) as u64
+    arr[w] = arr[w] & (~(1u64 << sh))
+}
+
+@inline(always)
+fn gra_test_bit(arr: *u64, bit: i64) -> bool {
+    let w = bit >> 6
+    let sh = (bit & 63) as u64
+    return (arr[w] & (1u64 << sh)) != 0u64
+}
+
+fn gra_mark_reg_busy(pool: *u64, phys: i64, width: i64, busy: bool) {
+    var i: i64 = 0
+    while i < width {
+        let r = phys + i
+        if r >= 0 && r < 256 {
+            if busy { gra_set_bit(pool, r) } else { gra_clr_bit(pool, r) }
+        }
+        i += 1
+    }
+}
+
+fn gra_find_free_reg(pool: *u64, limit: i64, start_min: i64, width: i64, align: i64) -> i64 {
+    var r = align_up(start_min, align)
+    while r + width <= limit {
+        var ok: bool = true
+        var i: i64 = 0
+        while i < width {
+            if gra_test_bit(pool, r + i) {
+                ok = false
+                break
+            }
+            i += 1
+        }
+        if ok { return r }
+        r += align
+    }
+    return -1
+}
+
+// Compute iterative bitset liveness and linear intervals over BB order 0..bb_cnt-1
+fn gra_compute_liveness(ctx: *GraCtx) {
+    let f = ctx.f
+    let vc = f.vreg_cnt
+    let bc = f.bb_cnt
+    let wpb = (vc + 63) / 64 + 1
+    ctx.words_per_bb = wpb
+    ctx.live_in  = mmap_alloc_buf(bc * wpb, sizeof(u64)) as *u64
+    ctx.live_out = mmap_alloc_buf(bc * wpb, sizeof(u64)) as *u64
+    ctx.bb_start_pos = mmap_alloc_buf(bc, sizeof(i64)) as *i64
+    ctx.bb_end_pos   = mmap_alloc_buf(bc, sizeof(i64)) as *i64
+    ctx.inst_pos     = mmap_alloc_buf(f.inst_cap + 8, sizeof(i64)) as *i64
+
+    let use_set = mmap_alloc_buf(bc * wpb, sizeof(u64)) as *u64
+    let def_set = mmap_alloc_buf(bc * wpb, sizeof(u64)) as *u64
+
+    var v: i64 = 0
+    while v < vc {
+        f.vregs[v].live_start = 0x7FFFFFFF
+        f.vregs[v].live_end = -1
+        v += 1
+    }
+
+    var pos: i64 = 0
+    ctx.v0_last_pos = -1
+    var b: i64 = 0
+    while b < bc {
+        ctx.bb_start_pos[b] = pos
+        let u_row = use_set + b * wpb
+        let d_row = def_set + b * wpb
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            ctx.inst_pos[idx] = pos
+            if inst.op != GMIR_PHI {
+                if inst.sk0 == GOP_VREG {
+                    let s = inst.s0
+                    if !gra_test_bit(d_row, s) { gra_set_bit(u_row, s) }
+                } else if inst.sk0 == GOP_PHYS_V && inst.s0 == 0 && pos > ctx.v0_last_pos {
+                    ctx.v0_last_pos = pos
+                }
+                if inst.sk1 == GOP_VREG {
+                    let s = inst.s1
+                    if !gra_test_bit(d_row, s) { gra_set_bit(u_row, s) }
+                } else if inst.sk1 == GOP_PHYS_V && inst.s1 == 0 && pos > ctx.v0_last_pos {
+                    ctx.v0_last_pos = pos
+                }
+                if inst.sk2 == GOP_VREG {
+                    let s = inst.s2
+                    if !gra_test_bit(d_row, s) { gra_set_bit(u_row, s) }
+                } else if inst.sk2 == GOP_PHYS_V && inst.s2 == 0 && pos > ctx.v0_last_pos {
+                    ctx.v0_last_pos = pos
+                }
+            }
+            if inst.dst_kind == GOP_VREG {
+                gra_set_bit(d_row, inst.dst)
+            }
+            if inst.dst2_kind == GOP_VREG {
+                gra_set_bit(d_row, inst.dst2)
+            }
+            pos += 1
+            idx = inst.next
+        }
+        ctx.bb_end_pos[b] = pos
+        pos += 1
+        b += 1
+    }
+
+    // Standard iterative backward dataflow:
+    // live_in[b] = use[b] | (live_out[b] & ~def[b])
+    // live_out[p] = union(live_in[s]) | phi_uses_on_edge(p -> s)
+    var changed: bool = true
+    while changed {
+        changed = false
+        b = bc - 1
+        while b >= 0 {
+            let lo = ctx.live_out + b * wpb
+            let li = ctx.live_in  + b * wpb
+            // Union successors' live_in
+            var si: i64 = 0
+            while si < f.bbs[b].succ_cnt {
+                var sb = f.bbs[b].succ0
+                if si == 1 { sb = f.bbs[b].succ1 }
+                let sli = ctx.live_in + sb * wpb
+                var w: i64 = 0
+                while w < wpb {
+                    let nval = lo[w] | sli[w]
+                    if nval != lo[w] { lo[w] = nval; changed = true }
+                    w += 1
+                }
+                // Also union phi args in sb coming from pred == b
+                var p_idx = f.bbs[sb].head
+                while p_idx >= 0 {
+                    let pi = &f.insts[p_idx]
+                    if pi.op != GMIR_PHI { break }
+                    var k: i64 = 0
+                    while k < pi.aux {
+                        let pa = &f.phi_args[pi.imm + k]
+                        if pa.pred_bb == b && pa.val_kind == GOP_VREG {
+                            if !gra_test_bit(lo, pa.val) {
+                                gra_set_bit(lo, pa.val)
+                                changed = true
+                            }
+                        }
+                        k += 1
+                    }
+                    p_idx = pi.next
+                }
+                si += 1
+            }
+
+            let u_row = use_set + b * wpb
+            let d_row = def_set + b * wpb
+            var w: i64 = 0
+            while w < wpb {
+                let nli = u_row[w] | (lo[w] & (~d_row[w]))
+                if nli != li[w] { li[w] = nli; changed = true }
+                w += 1
+            }
+            b -= 1
+        }
+    }
+
+    // Build contiguous linear intervals [live_start, live_end] covering defs, uses, and live blocks
+    b = 0
+    while b < bc {
+        let bs = ctx.bb_start_pos[b]
+        let be = ctx.bb_end_pos[b]
+        let li = ctx.live_in  + b * wpb
+        let lo = ctx.live_out + b * wpb
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            let ip = ctx.inst_pos[idx]
+            if inst.dst_kind == GOP_VREG {
+                let dv = &f.vregs[inst.dst]
+                if ip < dv.live_start { dv.live_start = ip }
+                if ip > dv.live_end { dv.live_end = ip }
+            }
+            if inst.dst2_kind == GOP_VREG {
+                let dv2 = &f.vregs[inst.dst2]
+                if ip < dv2.live_start { dv2.live_start = ip }
+                if ip > dv2.live_end { dv2.live_end = ip }
+            }
+            if inst.op != GMIR_PHI {
+                if inst.sk0 == GOP_VREG {
+                    let uv = &f.vregs[inst.s0]
+                    if ip < uv.live_start { uv.live_start = ip }
+                    if ip > uv.live_end { uv.live_end = ip }
+                }
+                if inst.sk1 == GOP_VREG {
+                    let uv = &f.vregs[inst.s1]
+                    if ip < uv.live_start { uv.live_start = ip }
+                    if ip > uv.live_end { uv.live_end = ip }
+                }
+                if inst.sk2 == GOP_VREG {
+                    let uv = &f.vregs[inst.s2]
+                    if ip < uv.live_start { uv.live_start = ip }
+                    if ip > uv.live_end { uv.live_end = ip }
+                }
+            } else {
+                // Phi node also keeps phi dst alive until end of phi header block if empty uses
+                var k: i64 = 0
+                while k < inst.aux {
+                    let pa = &f.phi_args[inst.imm + k]
+                    if pa.val_kind == GOP_VREG {
+                        let pend = ctx.bb_end_pos[pa.pred_bb]
+                        let pv = &f.vregs[pa.val]
+                        if pend < pv.live_start { pv.live_start = pend }
+                        if pend > pv.live_end { pv.live_end = pend }
+                    }
+                    k += 1
+                }
+            }
+            idx = inst.next
+        }
+        v = 0
+        while v < vc {
+            if gra_test_bit(li, v) || gra_test_bit(lo, v) {
+                let vr = &f.vregs[v]
+                if gra_test_bit(li, v) && bs < vr.live_start { vr.live_start = bs }
+                if gra_test_bit(lo, v) && be > vr.live_end { vr.live_end = be }
+            }
+            v += 1
+        }
+        b += 1
+    }
+
+    sys_munmap(use_set as *u8, align_up(bc * wpb * sizeof(u64), 4096))
+    sys_munmap(def_set as *u8, align_up(bc * wpb * sizeof(u64), 4096))
+}
+
+fn gra_assign_spill_slot(f: *GpuMirFn, v: i64, wave_size: i64) -> i64 {
+    if f.vregs[v].spill_off >= 0 { return f.vregs[v].spill_off }
+    let w = grc_width(f.vregs[v].rc, wave_size)
+    var al: i64 = 4
+    if w >= 2 { al = 8 }
+    f.scratch_bytes = align_up(f.scratch_bytes, al)
+    let off = f.scratch_bytes
+    f.scratch_bytes += w * 4
+    f.vregs[v].spill_off = off
+    return off
+}
+
+fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
+    let f = ctx.f
+    let td = ctx.td
+    let vc = f.vreg_cnt
+    if vc <= 0 { return }
+
+    let order = mmap_alloc_buf(vc, sizeof(i64)) as *i64
+    var cnt: i64 = 0
+    var v: i64 = 0
+    while v < vc {
+        let vr = &f.vregs[v]
+        if vr.live_end >= vr.live_start && grc_is_vgpr(vr.rc) == alloc_vgpr {
+            if vr.pinned != 0 {
+                // Keep pinned ABI vreg fixed; handled via start range
+            } else {
+                order[cnt] = v
+                cnt += 1
+            }
+        }
+        v += 1
+    }
+
+    // Insertion sort by live_start
+    var i: i64 = 1
+    while i < cnt {
+        let key = order[i]
+        let ks = f.vregs[key].live_start
+        var j = i - 1
+        while j >= 0 && f.vregs[order[j]].live_start > ks {
+            order[j + 1] = order[j]
+            j -= 1
+        }
+        order[j + 1] = key
+        i += 1
+    }
+
+    var pool: *u64 = &ctx.s_busy[0]
+    var limit = td.max_sgprs - 8 // reserve top 8 SGPRs (s98..s105) for scratch/ABI temps
+    var min_start = f.user_sgprs + f.sys_sgprs
+    if alloc_vgpr {
+        pool = &ctx.v_busy[0]
+        limit = td.max_vgprs - 8 // reserve v248..v255 for scratch/cycle temps when needed
+        min_start = 0
+    }
+    pool[0] = 0u64; pool[1] = 0u64
+    if alloc_vgpr { pool[2] = 0u64; pool[3] = 0u64 }
+
+    let act = ctx.act_vreg
+    ctx.act_cnt = 0
+
+    var k: i64 = 0
+    while k < cnt {
+        let cur = order[k]
+        let cur_start = f.vregs[cur].live_start
+        let cur_rc = f.vregs[cur].rc
+        let cur_w = grc_width(cur_rc, td.wave_size)
+        let cur_a = grc_align(cur_rc, td.wave_size)
+
+        // Expire finished intervals
+        var a: i64 = 0
+        while a < ctx.act_cnt {
+            let av = act[a]
+            if f.vregs[av].live_end <= cur_start {
+                let ap = f.vregs[av].phys
+                if ap >= 0 {
+                    gra_mark_reg_busy(pool, ap, grc_width(f.vregs[av].rc, td.wave_size), false)
+                }
+                act[a] = act[ctx.act_cnt - 1]
+                ctx.act_cnt -= 1
+            } else {
+                a += 1
+            }
+        }
+
+        // For VGPRs, v0 is occupied from [0..v0_last_pos] for packed TID
+        var v0_busy_now: bool = false
+        if alloc_vgpr && ctx.v0_last_pos >= cur_start {
+            gra_set_bit(pool, 0)
+            v0_busy_now = true
+        } else if alloc_vgpr {
+            // Re-check if an active vreg owns v0
+            var owned: bool = false
+            a = 0
+            while a < ctx.act_cnt {
+                let av = act[a]
+                let ap = f.vregs[av].phys
+                if ap == 0 { owned = true; break }
+                a += 1
+            }
+            if !owned { gra_clr_bit(pool, 0) }
+        }
+
+        var phys = gra_find_free_reg(pool, limit, min_start, cur_w, cur_a)
+        if phys < 0 {
+            // Spill the active interval with the furthest live_end (if > cur_end)
+            var best_idx: i64 = -1
+            var best_end = f.vregs[cur].live_end
+            a = 0
+            while a < ctx.act_cnt {
+                let av = act[a]
+                if f.vregs[av].rc == cur_rc && f.vregs[av].live_end > best_end {
+                    best_end = f.vregs[av].live_end
+                    best_idx = a
+                }
+                a += 1
+            }
+            if best_idx >= 0 {
+                let victim = act[best_idx]
+                phys = f.vregs[victim].phys
+                f.vregs[victim].phys = -1
+                gra_assign_spill_slot(f, victim, td.wave_size)
+                act[best_idx] = cur
+                f.vregs[cur].phys = phys
+                if alloc_vgpr { f.has_spill_tmp_v = 1 } else { f.has_spill_tmp_s = 1 }
+            } else {
+                gra_assign_spill_slot(f, cur, td.wave_size)
+                if alloc_vgpr { f.has_spill_tmp_v = 1 } else { f.has_spill_tmp_s = 1 }
+            }
+        } else {
+            f.vregs[cur].phys = phys
+            gra_mark_reg_busy(pool, phys, cur_w, true)
+            act[ctx.act_cnt] = cur
+            ctx.act_cnt += 1
+        }
+        let _u_v0 = v0_busy_now
+        k += 1
+    }
+
+    sys_munmap(order as *u8, align_up(vc * sizeof(i64), 4096))
+}
+
+fn gra_emit_phys_copy(f: *GpuMirFn, anchor: i64, rc: i64, dst_phys: i64, src_kind: i64, src_val: i64, is_sgpr: bool) {
+    let td_w = 32
+    let n = grc_width(rc, td_w)
+    var dk = GOP_PHYS_V
+    if is_sgpr { dk = GOP_PHYS_S }
+    if src_kind == GOP_IMM {
+        var c_op = AmdOp.V_MOV_B32
+        if is_sgpr { c_op = AmdOp.S_MOV_B32 }
+        var j: i64 = 0
+        while j < n {
+            let ii = gmir_alloc_inst(f)
+            f.insts[ii].op = c_op
+            f.insts[ii].dst_kind = dk; f.insts[ii].dst = dst_phys + j
+            f.insts[ii].sk0 = GOP_IMM
+            if j == 0 { f.insts[ii].s0 = src_val & 0xFFFFFFFF }
+            else if j == 1 { f.insts[ii].s0 = (src_val >> 32) & 0xFFFFFFFF }
+            else { f.insts[ii].s0 = 0 }
+            gmir_insert_before(f, anchor, ii)
+            j += 1
+        }
+        return
+    }
+
+    var sk = GOP_PHYS_V
+    if is_sgpr { sk = GOP_PHYS_S }
+    else if src_kind == GOP_PHYS_S { sk = GOP_PHYS_S }
+    if sk == dk && src_val == dst_phys { return }
+
+    var m_op = AmdOp.V_MOV_B32
+    if is_sgpr { m_op = AmdOp.S_MOV_B32 }
+    var j: i64 = 0
+    while j < n {
+        let ii = gmir_alloc_inst(f)
+        f.insts[ii].op = m_op
+        f.insts[ii].dst_kind = dk; f.insts[ii].dst = dst_phys + j
+        f.insts[ii].sk0 = sk; f.insts[ii].s0 = src_val + j
+        gmir_insert_before(f, anchor, ii)
+        j += 1
+    }
+}
+
+fn gra_emit_spill_store_at(f: *GpuMirFn, anchor: i64, before: bool, rc: i64, phys: i64, off: i64, is_sgpr: bool, tmp_v: i64) {
+    let w = grc_width(rc, 32)
+    if is_sgpr {
+        // Save EXEC, set EXEC=1, v_mov_b32 tmp_v, sgpr, scratch_store, restore EXEC
+        let s_tmp_exec: i64 = f.spill_tmp_s
+        var j: i64 = 0
+        while j < w {
+            let sv_ex = gmir_alloc_inst(f)
+            f.insts[sv_ex].op = AmdOp.S_MOV_B32
+            f.insts[sv_ex].dst_kind = GOP_PHYS_S; f.insts[sv_ex].dst = s_tmp_exec
+            f.insts[sv_ex].sk0 = GOP_PHYS_S; f.insts[sv_ex].s0 = 126
+
+            let set1 = gmir_alloc_inst(f)
+            f.insts[set1].op = AmdOp.S_MOV_B32
+            f.insts[set1].dst_kind = GOP_PHYS_S; f.insts[set1].dst = 126
+            f.insts[set1].sk0 = GOP_IMM; f.insts[set1].s0 = 1
+
+            let mv = gmir_alloc_inst(f)
+            f.insts[mv].op = AmdOp.V_MOV_B32
+            f.insts[mv].dst_kind = GOP_PHYS_V; f.insts[mv].dst = tmp_v
+            f.insts[mv].sk0 = GOP_PHYS_S; f.insts[mv].s0 = phys + j
+
+            let st = gmir_alloc_inst(f)
+            f.insts[st].op = AmdOp.SCRATCH_STORE_B32
+            f.insts[st].sk0 = GOP_PHYS_V; f.insts[st].s0 = tmp_v
+            f.insts[st].imm = off + j * 4
+            f.insts[st].flags = GMIR_F_IS_MEM_ST
+
+            let dr = gmir_alloc_inst(f)
+            f.insts[dr].op = AmdOp.S_WAITCNT_VSCNT
+            f.insts[dr].imm = 0
+
+            let rs_ex = gmir_alloc_inst(f)
+            f.insts[rs_ex].op = AmdOp.S_MOV_B32
+            f.insts[rs_ex].dst_kind = GOP_PHYS_S; f.insts[rs_ex].dst = 126
+            f.insts[rs_ex].sk0 = GOP_PHYS_S; f.insts[rs_ex].s0 = s_tmp_exec
+
+            if before {
+                gmir_insert_before(f, anchor, sv_ex)
+                gmir_insert_before(f, anchor, set1)
+                gmir_insert_before(f, anchor, mv)
+                gmir_insert_before(f, anchor, st)
+                gmir_insert_before(f, anchor, dr)
+                gmir_insert_before(f, anchor, rs_ex)
+            } else {
+                gmir_insert_after(f, anchor, rs_ex)
+                gmir_insert_after(f, anchor, dr)
+                gmir_insert_after(f, anchor, st)
+                gmir_insert_after(f, anchor, mv)
+                gmir_insert_after(f, anchor, set1)
+                gmir_insert_after(f, anchor, sv_ex)
+                anchor = rs_ex
+            }
+            j += 1
+        }
+        return
+    }
+
+    // VGPR scratch store (note: off fits in 13-bit signed [-4096..4095], clamp in Phase 1A.3)
+    var st_op = AmdOp.SCRATCH_STORE_B32
+    if w == 2 { st_op = AmdOp.SCRATCH_STORE_B64 }
+    var rep: i64 = 1
+    var step: i64 = 1
+    if w == 4 { rep = 2; step = 2; st_op = AmdOp.SCRATCH_STORE_B64 }
+    var j: i64 = 0
+    while j < rep {
+        let st = gmir_alloc_inst(f)
+        f.insts[st].op = st_op
+        f.insts[st].sk0 = GOP_PHYS_V; f.insts[st].s0 = phys + j * step
+        f.insts[st].imm = off + j * step * 4
+        f.insts[st].flags = GMIR_F_IS_MEM_ST
+        if before { gmir_insert_before(f, anchor, st) }
+        else { anchor = gmir_insert_after(f, anchor, st) }
+        j += 1
+    }
+}
+
+fn gra_emit_spill_load_before(f: *GpuMirFn, anchor: i64, rc: i64, dst_phys: i64, off: i64, is_sgpr: bool, tmp_v: i64) {
+    let w = grc_width(rc, 32)
+    if is_sgpr {
+        let s_tmp_exec: i64 = f.spill_tmp_s
+        var j: i64 = 0
+        while j < w {
+            let sv_ex = gmir_alloc_inst(f)
+            f.insts[sv_ex].op = AmdOp.S_MOV_B32
+            f.insts[sv_ex].dst_kind = GOP_PHYS_S; f.insts[sv_ex].dst = s_tmp_exec
+            f.insts[sv_ex].sk0 = GOP_PHYS_S; f.insts[sv_ex].s0 = 126
+
+            let set1 = gmir_alloc_inst(f)
+            f.insts[set1].op = AmdOp.S_MOV_B32
+            f.insts[set1].dst_kind = GOP_PHYS_S; f.insts[set1].dst = 126
+            f.insts[set1].sk0 = GOP_IMM; f.insts[set1].s0 = 1
+
+            let ld = gmir_alloc_inst(f)
+            f.insts[ld].op = AmdOp.SCRATCH_LOAD_B32
+            f.insts[ld].dst_kind = GOP_PHYS_V; f.insts[ld].dst = tmp_v
+            f.insts[ld].imm = off + j * 4
+            f.insts[ld].flags = GMIR_F_IS_MEM_LD
+
+            let dr = gmir_alloc_inst(f)
+            f.insts[dr].op = AmdOp.S_WAITCNT
+            f.insts[dr].imm = 0x03F7 // vmcnt(0)
+
+            let rl = gmir_alloc_inst(f)
+            f.insts[rl].op = AmdOp.V_READFIRSTLANE_B32
+            f.insts[rl].dst_kind = GOP_PHYS_S; f.insts[rl].dst = dst_phys + j
+            f.insts[rl].sk0 = GOP_PHYS_V; f.insts[rl].s0 = tmp_v
+
+            let rs_ex = gmir_alloc_inst(f)
+            f.insts[rs_ex].op = AmdOp.S_MOV_B32
+            f.insts[rs_ex].dst_kind = GOP_PHYS_S; f.insts[rs_ex].dst = 126
+            f.insts[rs_ex].sk0 = GOP_PHYS_S; f.insts[rs_ex].s0 = s_tmp_exec
+
+            gmir_insert_before(f, anchor, sv_ex)
+            gmir_insert_before(f, anchor, set1)
+            gmir_insert_before(f, anchor, ld)
+            gmir_insert_before(f, anchor, dr)
+            gmir_insert_before(f, anchor, rl)
+            gmir_insert_before(f, anchor, rs_ex)
+            j += 1
+        }
+        return
+    }
+
+    var ld_op = AmdOp.SCRATCH_LOAD_B32
+    if w == 2 { ld_op = AmdOp.SCRATCH_LOAD_B64 }
+    var rep: i64 = 1
+    var step: i64 = 1
+    if w == 4 { rep = 2; step = 2; ld_op = AmdOp.SCRATCH_LOAD_B64 }
+    var j: i64 = 0
+    while j < rep {
+        let ld = gmir_alloc_inst(f)
+        f.insts[ld].op = ld_op
+        f.insts[ld].dst_kind = GOP_PHYS_V; f.insts[ld].dst = dst_phys + j * step
+        f.insts[ld].imm = off + j * step * 4
+        f.insts[ld].flags = GMIR_F_IS_MEM_LD
+        gmir_insert_before(f, anchor, ld)
+        j += 1
+    }
+    let dr = gmir_alloc_inst(f)
+    f.insts[dr].op = AmdOp.S_WAITCNT
+    f.insts[dr].imm = 0x03F7
+    gmir_insert_before(f, anchor, dr)
+}
+
+fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc) {
+    let orig_bc = f.bb_cnt
+    var sb: i64 = 0
+    while sb < orig_bc {
+        // Count phis in sb
+        var phi_cnt: i64 = 0
+        var p_idx = f.bbs[sb].head
+        while p_idx >= 0 {
+            if f.insts[p_idx].op != GMIR_PHI { break }
+            phi_cnt += 1
+            p_idx = f.insts[p_idx].next
+        }
+        if phi_cnt == 0 {
+            sb += 1
+            continue
+        }
+
+        // For each predecessor pred_bb of sb, collect copies on pred_bb -> sb
+        var pi: i64 = 0
+        while pi < f.bbs[sb].pred_cnt {
+            let pred_bb = f.preds[f.bbs[sb].pred_start + pi]
+            // Determine insertion point (split critical edge if pred_bb has >1 succ)
+            var target_bb = pred_bb
+            if f.bbs[pred_bb].succ_cnt > 1 {
+                let split_bb = gmir_new_bb(f)
+                // Rewrite branch target in pred_bb from sb -> split_bb
+                var ti = f.bbs[pred_bb].tail
+                while ti >= 0 {
+                    let t = &f.insts[ti]
+                    if t.op >= AmdOp.S_BRANCH && t.op <= AmdOp.S_CBRANCH_EXECNZ && t.imm == sb {
+                        t.imm = split_bb
+                    }
+                    if ti == f.bbs[pred_bb].head { break }
+                    ti = t.prev
+                }
+                if f.bbs[pred_bb].succ0 == sb { f.bbs[pred_bb].succ0 = split_bb }
+                if f.bbs[pred_bb].succ1 == sb { f.bbs[pred_bb].succ1 = split_bb }
+                gmir_add_succ(f, split_bb, sb)
+                let jmp = gmir_alloc_inst(f)
+                f.insts[jmp].op = AmdOp.S_BRANCH
+                f.insts[jmp].imm = sb
+                gmir_append_inst(f, split_bb, jmp)
+                target_bb = split_bb
+            }
+
+            // Find terminator anchor in target_bb (insert copies right before the first branch in tail run)
+            var anchor = f.bbs[target_bb].tail
+            while anchor >= 0 && f.insts[anchor].prev >= 0 {
+                let pv = f.insts[anchor].prev
+                if f.insts[pv].op >= AmdOp.S_BRANCH && f.insts[pv].op <= AmdOp.S_CBRANCH_EXECNZ {
+                    anchor = pv
+                } else {
+                    break
+                }
+            }
+            if anchor < 0 || f.insts[anchor].op < AmdOp.S_BRANCH || f.insts[anchor].op > AmdOp.S_CBRANCH_EXECNZ {
+                // Append dummy anchor if target_bb fell through without explicit jump
+                let jmp = gmir_alloc_inst(f)
+                f.insts[jmp].op = AmdOp.S_BRANCH
+                f.insts[jmp].imm = sb
+                anchor = gmir_append_inst(f, target_bb, jmp)
+            }
+
+            // Gather parallel copy edges for pred_bb -> sb
+            var edges: [256]GraCopyEdge
+            var ecnt: i64 = 0
+            p_idx = f.bbs[sb].head
+            while p_idx >= 0 {
+                let pinst = &f.insts[p_idx]
+                if pinst.op != GMIR_PHI { break }
+                let dv = pinst.dst
+                let dvr = &f.vregs[dv]
+                var k: i64 = 0
+                while k < pinst.aux {
+                    let pa = &f.phi_args[pinst.imm + k]
+                    if pa.pred_bb == pred_bb && ecnt < 256 {
+                        edges[ecnt].rc = dvr.rc
+                        edges[ecnt].dst_phys = dvr.phys
+                        edges[ecnt].done = 0
+                        edges[ecnt].src_spill = -1
+                        if pa.val_kind == GOP_VREG {
+                            let svr = &f.vregs[pa.val]
+                            if svr.phys >= 0 {
+                                edges[ecnt].src_kind = GOP_VREG
+                                edges[ecnt].src_val = svr.phys
+                            } else {
+                                edges[ecnt].src_kind = GOP_VREG
+                                edges[ecnt].src_val = -1
+                                edges[ecnt].src_spill = svr.spill_off
+                            }
+                        } else {
+                            edges[ecnt].src_kind = pa.val_kind
+                            edges[ecnt].src_val = pa.val
+                        }
+                        ecnt += 1
+                    }
+                    k += 1
+                }
+                p_idx = pinst.next
+            }
+
+            // Resolve parallel copy edges separately for SGPRs and VGPRs
+            var pass_is_sgpr: i64 = 0
+            while pass_is_sgpr < 2 {
+                let want_s = (pass_is_sgpr == 1)
+                loop {
+                    var progressed: bool = false
+                    var remaining: i64 = 0
+                    var ei: i64 = 0
+                    while ei < ecnt {
+                        if edges[ei].done == 0 && (!grc_is_vgpr(edges[ei].rc)) == want_s {
+                            remaining += 1
+                            // Self-move check
+                            if edges[ei].dst_phys >= 0 && edges[ei].src_kind == GOP_VREG && edges[ei].src_val == edges[ei].dst_phys {
+                                edges[ei].done = 1
+                                progressed = true
+                                ei += 1; continue
+                            }
+                            // Check if edges[ei].dst_phys collides with any remaining source
+                            var blocked: bool = false
+                            if edges[ei].dst_phys >= 0 {
+                                let dw = grc_width(edges[ei].rc, td.wave_size)
+                                var ej: i64 = 0
+                                while ej < ecnt {
+                                    if ej != ei && edges[ej].done == 0 && edges[ej].src_kind == GOP_VREG && edges[ej].src_val >= 0 {
+                                        let sw = grc_width(edges[ej].rc, td.wave_size)
+                                        let a0 = edges[ei].dst_phys
+                                        let a1 = a0 + dw
+                                        let b0 = edges[ej].src_val
+                                        let b1 = b0 + sw
+                                        if a0 < b1 && b0 < a1 && (!grc_is_vgpr(edges[ej].rc)) == want_s {
+                                            blocked = true; break
+                                        }
+                                    }
+                                    ej += 1
+                                }
+                            }
+                            if !blocked {
+                                // Ready to emit!
+                                let e = &edges[ei]
+                                if e.dst_phys >= 0 {
+                                    if e.src_spill >= 0 {
+                                        gra_emit_spill_load_before(f, anchor, e.rc, e.dst_phys, e.src_spill, want_s, f.spill_tmp_v)
+                                    } else {
+                                        gra_emit_phys_copy(f, anchor, e.rc, e.dst_phys, e.src_kind, e.src_val, want_s)
+                                    }
+                                }
+                                e.done = 1
+                                progressed = true
+                            }
+                        }
+                        ei += 1
+                    }
+                    if remaining == 0 { break }
+                    if !progressed {
+                        // Cycle detected! Break using spill temp
+                        var cyc_i: i64 = 0
+                        while cyc_i < ecnt {
+                            if edges[cyc_i].done == 0 && (!grc_is_vgpr(edges[cyc_i].rc)) == want_s && edges[cyc_i].src_val >= 0 {
+                                let cw = grc_width(edges[cyc_i].rc, td.wave_size)
+                                var tmp_p = f.spill_tmp_v
+                                if want_s { tmp_p = f.spill_tmp_s - cw + 1; if tmp_p < 96 { tmp_p = 96 }; f.has_spill_tmp_s = 1 }
+                                else { tmp_p = f.spill_tmp_v - cw + 1; if tmp_p < 248 { tmp_p = 248 }; f.has_spill_tmp_v = 1 }
+                                gra_emit_phys_copy(f, anchor, edges[cyc_i].rc, tmp_p, GOP_VREG, edges[cyc_i].src_val, want_s)
+                                edges[cyc_i].src_val = tmp_p
+                                break
+                            }
+                            cyc_i += 1
+                        }
+                    }
+                }
+                pass_is_sgpr += 1
+            }
+
+            pi += 1
+        }
+        sb += 1
+    }
+
+    // Remove GMIR_PHI nodes from all BBs
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        while f.bbs[b].head >= 0 && f.insts[f.bbs[b].head].op == GMIR_PHI {
+            let h = f.bbs[b].head
+            let nxt = f.insts[h].next
+            f.bbs[b].head = nxt
+            if nxt >= 0 { f.insts[nxt].prev = -1 } else { f.bbs[b].tail = -1 }
+        }
+        b += 1
+    }
+}
+
+fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
+    // Rewrite every GOP_VREG operand to GOP_PHYS_S/GOP_PHYS_V; materialize scratch reloads/stores for spilled vregs.
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let nxt = f.insts[idx].next
+            let inst = &f.insts[idx]
+
+            // Handle GOP_VREG uses: reload into temp slots (v248..v254 / s98..s104) if spilled
+            var reload_slot_v: i64 = 248
+            var reload_slot_s: i64 = 98
+            var wide_rc: i64 = GRC_SGPR
+            var _wr_tmp: i64 = 0
+
+            // Src0
+            if inst.sk0 == GOP_VREG {
+                let vr = &f.vregs[inst.s0]
+                let is_s = !grc_is_vgpr(vr.rc)
+                if vr.phys >= 0 {
+                    if is_s { inst.sk0 = GOP_PHYS_S } else { inst.sk0 = GOP_PHYS_V }
+                    inst.s0 = vr.phys + inst.s0_sub
+                } else {
+                    wide_rc = vr.rc; _wr_tmp = inst.s0_sub
+                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let lw = grc_width(wide_rc, td.wave_size)
+                    if is_s {
+                        let tp = reload_slot_s; reload_slot_s += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
+                        inst.sk0 = GOP_PHYS_S; inst.s0 = tp + (inst.s0_sub - _wr_tmp)
+                        f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
+                    } else {
+                        let tp = reload_slot_v; reload_slot_v += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
+                        inst.sk0 = GOP_PHYS_V; inst.s0 = tp + (inst.s0_sub - _wr_tmp)
+                        f.has_spill_tmp_v = 1
+                    }
+                }
+            } else if inst.sk0 == GOP_PHYS_S || inst.sk0 == GOP_PHYS_V {
+                inst.s0 = inst.s0 + inst.s0_sub
+            }
+            // Src1
+            if inst.sk1 == GOP_VREG {
+                let vr = &f.vregs[inst.s1]
+                let is_s = !grc_is_vgpr(vr.rc)
+                if vr.phys >= 0 {
+                    if is_s { inst.sk1 = GOP_PHYS_S } else { inst.sk1 = GOP_PHYS_V }
+                    inst.s1 = vr.phys + inst.s1_sub
+                } else {
+                    wide_rc = vr.rc; _wr_tmp = inst.s1_sub
+                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let lw = grc_width(wide_rc, td.wave_size)
+                    if is_s {
+                        let tp = reload_slot_s; reload_slot_s += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
+                        inst.sk1 = GOP_PHYS_S; inst.s1 = tp + (inst.s1_sub - _wr_tmp)
+                        f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
+                    } else {
+                        let tp = reload_slot_v; reload_slot_v += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
+                        inst.sk1 = GOP_PHYS_V; inst.s1 = tp + (inst.s1_sub - _wr_tmp)
+                        f.has_spill_tmp_v = 1
+                    }
+                }
+            } else if inst.sk1 == GOP_PHYS_S || inst.sk1 == GOP_PHYS_V {
+                inst.s1 = inst.s1 + inst.s1_sub
+            }
+            // Src2
+            if inst.sk2 == GOP_VREG {
+                let vr = &f.vregs[inst.s2]
+                let is_s = !grc_is_vgpr(vr.rc)
+                if vr.phys >= 0 {
+                    if is_s { inst.sk2 = GOP_PHYS_S } else { inst.sk2 = GOP_PHYS_V }
+                    inst.s2 = vr.phys + inst.s2_sub
+                } else {
+                    wide_rc = vr.rc; _wr_tmp = inst.s2_sub
+                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    let lw = grc_width(wide_rc, td.wave_size)
+                    if is_s {
+                        let tp = reload_slot_s; reload_slot_s += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
+                        inst.sk2 = GOP_PHYS_S; inst.s2 = tp + (inst.s2_sub - _wr_tmp)
+                        f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
+                    } else {
+                        let tp = reload_slot_v; reload_slot_v += lw
+                        gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
+                        inst.sk2 = GOP_PHYS_V; inst.s2 = tp + (inst.s2_sub - _wr_tmp)
+                        f.has_spill_tmp_v = 1
+                    }
+                }
+            } else if inst.sk2 == GOP_PHYS_S || inst.sk2 == GOP_PHYS_V {
+                inst.s2 = inst.s2 + inst.s2_sub
+            }
+
+            // Dst
+            if inst.dst_kind == GOP_VREG {
+                let vr = &f.vregs[inst.dst]
+                let is_s = !grc_is_vgpr(vr.rc)
+                if vr.phys >= 0 {
+                    if is_s { inst.dst_kind = GOP_PHYS_S } else { inst.dst_kind = GOP_PHYS_V }
+                    inst.dst = vr.phys + inst.d_sub
+                } else {
+                    wide_rc = vr.rc; _wr_tmp = inst.d_sub
+                    if inst.aux < 2 { if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR } } else { _wr_tmp = 0 }
+                    if is_s {
+                        let tp: i64 = 96
+                        inst.dst_kind = GOP_PHYS_S; inst.dst = tp + (inst.d_sub - _wr_tmp)
+                        gra_emit_spill_store_at(f, idx, false, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, 255)
+                        f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
+                    } else {
+                        let tp: i64 = 248
+                        inst.dst_kind = GOP_PHYS_V; inst.dst = tp + (inst.d_sub - _wr_tmp)
+                        gra_emit_spill_store_at(f, idx, false, wide_rc, tp, vr.spill_off + _wr_tmp * 4, false, 255)
+                        f.has_spill_tmp_v = 1
+                    }
+                }
+            } else if inst.dst_kind == GOP_PHYS_S || inst.dst_kind == GOP_PHYS_V {
+                inst.dst = inst.dst + inst.d_sub
+            }
+            // Dst2
+            if inst.dst2_kind == GOP_VREG {
+                let vr = &f.vregs[inst.dst2]
+                let is_s = !grc_is_vgpr(vr.rc)
+                if vr.phys >= 0 {
+                    if is_s { inst.dst2_kind = GOP_PHYS_S } else { inst.dst2_kind = GOP_PHYS_V }
+                    inst.dst2 = vr.phys
+                } else {
+                    let tp: i64 = 100
+                    inst.dst2_kind = GOP_PHYS_S; inst.dst2 = tp
+                    gra_emit_spill_store_at(f, idx, false, vr.rc, tp, vr.spill_off, true, 255)
+                    f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
+                }
+            }
+
+            // Expand GMIR_COPY into S_MOV_B32 / V_MOV_B32
+            if inst.op == GMIR_COPY {
+                let is_s = (inst.dst_kind == GOP_PHYS_S)
+                if is_s { inst.op = AmdOp.S_MOV_B32 } else { inst.op = AmdOp.V_MOV_B32 }
+            }
+
+            idx = nxt
+        }
+        b += 1
+    }
+}
+
+fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc) {
+    gmir_rebuild_preds(f)
+    var ctx: GraCtx
+    ctx.f = f
+    ctx.td = td
+    ctx.act_vreg = mmap_alloc_buf(f.vreg_cnt + 16, sizeof(i64)) as *i64
+
+    gra_compute_liveness(&ctx)
+    gra_run_linear_scan(&ctx, false) // SGPR pass
+    gra_run_linear_scan(&ctx, true)  // VGPR pass
+
+    gra_lower_edge_phis(f, td)
+    gra_rewrite_vregs_and_spills(f, td)
+
+    // Compute exact used SGPR/VGPR counts
+    var max_s: i64 = f.user_sgprs + f.sys_sgprs
+    var max_v: i64 = f.abi_vgprs
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            if inst.dst_kind == GOP_PHYS_S && inst.dst < 106 && inst.dst + 1 > max_s { max_s = inst.dst + 1 }
+            if inst.dst2_kind == GOP_PHYS_S && inst.dst2 < 106 && inst.dst2 + 1 > max_s { max_s = inst.dst2 + 1 }
+            if inst.dst_kind == GOP_PHYS_V && inst.dst + 1 > max_v { max_v = inst.dst + 1 }
+            if inst.sk0 == GOP_PHYS_V && inst.s0 + 1 > max_v { max_v = inst.s0 + 1 }
+            if inst.sk1 == GOP_PHYS_V && inst.s1 + 1 > max_v { max_v = inst.s1 + 1 }
+            if inst.sk2 == GOP_PHYS_V && inst.s2 + 1 > max_v { max_v = inst.s2 + 1 }
+            // Wide ops (B64/B128/F64/MUL64/CMP64/V_LSHLREV_B64)
+            if inst.dst_kind == GOP_PHYS_V && (inst.aux == 2 || inst.aux == 4) && inst.dst + inst.aux > max_v {
+                max_v = inst.dst + inst.aux
+            }
+            if inst.dst_kind == GOP_PHYS_S && (inst.aux == 2 || inst.aux == 4) && inst.dst < 106 && inst.dst + inst.aux > max_s {
+                max_s = inst.dst + inst.aux
+            }
+            idx = inst.next
+        }
+        b += 1
+    }
+    if max_s < 16 { max_s = 16 }
+    max_s = align_up(max_s, 8)
+    if max_s > td.max_sgprs { max_s = td.max_sgprs }
+    max_v = align_up(max_v, td.vgpr_granule)
+    if max_v < td.vgpr_granule { max_v = td.vgpr_granule }
+    f.max_sgpr_used = max_s
+    f.max_vgpr_used = max_v
+
+    sys_munmap(ctx.live_in as *u8, align_up(f.bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
+    sys_munmap(ctx.live_out as *u8, align_up(f.bb_cnt * ctx.words_per_bb * sizeof(u64), 4096))
+    sys_munmap(ctx.bb_start_pos as *u8, align_up(f.bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.bb_end_pos as *u8, align_up(f.bb_cnt * sizeof(i64), 4096))
+    sys_munmap(ctx.inst_pos as *u8, align_up((f.inst_cap + 8) * sizeof(i64), 4096))
+    sys_munmap(ctx.act_vreg as *u8, align_up((f.vreg_cnt + 16) * sizeof(i64), 4096))
+}
