@@ -55,6 +55,7 @@ SUITE=(
     "b1-amd-p0-cdna:$ROOT/tests/gpu/test_b1_amd_p0_cdna_f64.sh $FICSHC"
     "b2-amd-p1-scratch:$ROOT/tests/gpu/test_b2_amd_p1_scratch_off.sh $FICSHC"
     "k7-nv-regbudget:$ROOT/tests/gpu/test_k7_nv_regbudget.sh $FICSHC"
+    "nv-p0-bounds64:$ROOT/tests/gpu/test_nv_p0_bounds64.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
