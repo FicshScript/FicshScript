@@ -1123,10 +1123,18 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                     w.write_lane32(specs[0], l, f32_to_u32(res))
     elif base in ("v_cvt_i32_f32", "v_cvt_u32_f32", "v_cvt_f32_i32", "v_cvt_f32_u32",
                   "v_cvt_f32_f64", "v_cvt_f64_f32", "v_cvt_i32_f64", "v_cvt_f64_i32",
-                  "v_cvt_u32_f64", "v_cvt_f64_u32"):
+                  "v_cvt_u32_f64", "v_cvt_f64_u32", "v_trunc_f64", "v_floor_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                if base == "v_cvt_i32_f32":
+                if base == "v_trunc_f64":
+                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    res = f if (math.isnan(f) or math.isinf(f) or f == 0.0) else math.copysign(float(math.trunc(f)), f)
+                    w.write_lane64(specs[0], l, f64_to_u64(res))
+                elif base == "v_floor_f64":
+                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    res = f if (math.isnan(f) or math.isinf(f) or f == 0.0) else (math.copysign(0.0, f) if math.floor(f) == 0 else float(math.floor(f)))
+                    w.write_lane64(specs[0], l, f64_to_u64(res))
+                elif base == "v_cvt_i32_f32":
                     f = u32_to_f32(w.read_lane32(specs[1], l, True))
                     v = 0 if math.isnan(f) else max(-0x80000000, min(0x7FFFFFFF, int(math.trunc(f))))
                     w.write_lane32(specs[0], l, v & 0xFFFFFFFF)
