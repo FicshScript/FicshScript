@@ -1424,7 +1424,8 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
         is_ld = base.startswith("scratch_load_")
         sz = 1 if ("u8" in base or "i8" in base or "ubyte" in base or "sbyte" in base or "_b8" in base or "_byte" in base) else (
              2 if ("u16" in base or "i16" in base or "ushort" in base or "sshort" in base or "_b16" in base or "_short" in base) else (
-             8 if ("b64" in base or "dwordx2" in base) else 4))
+             8 if ("b64" in base or "dwordx2" in base) else (
+             16 if ("b128" in base or "dwordx4" in base) else 4)))
         is_sgn = ("i8" in base or "i16" in base or "sbyte" in base or "sshort" in base)
         if is_ld:
             dst_sp, vaddr_sp = specs[0], specs[1]
@@ -1441,8 +1442,11 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                         if is_sgn:
                             val = (i8(val) if sz == 1 else i16(val)) & 0xFFFFFFFF
                         w.write_lane32(dst_sp, l, val)
-                    else:
+                    elif sz == 8:
                         w.write_lane64(dst_sp, l, val)
+                    else:
+                        for j in range(sz // 4):
+                            w.vgpr[l][dst_sp[1] + j] = (val >> (32 * j)) & 0xFFFFFFFF
         else:
             vaddr_sp, vdata_sp = specs[0], specs[1]
             saddr_sp = specs[2] if len(specs) >= 3 and specs[2][0] == "s" else None
@@ -1453,7 +1457,10 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                     a = (vo + so + off_imm) & 0xFFFFFFFF
                     if a + sz > len(w.scratch[l]):
                         raise MemoryFault(f"Scratch write OOB at {a}+{sz} (scratch={len(w.scratch[l])})")
-                    val = w.read_lane64(vdata_sp, l) if sz == 8 else w.read_lane32(vdata_sp, l)
+                    if sz == 16:
+                        val = sum(w.vgpr[l][vdata_sp[1] + j] << (32 * j) for j in range(4))
+                    else:
+                        val = w.read_lane64(vdata_sp, l) if sz == 8 else w.read_lane32(vdata_sp, l)
                     w.scratch[l][a:a + sz] = (val & ((1 << (8 * sz)) - 1)).to_bytes(sz, "little")
     else:
         raise SimError(f"unimplemented AMDGPU instruction: '{ins['mnem']} {ins['ops_str']}' @ 0x{ins['addr']:x}")
