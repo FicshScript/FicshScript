@@ -201,14 +201,14 @@ PY
 "$FI_DIR/fi_ficshc" -O2 -I "$ROOT" --gpu=vulkan:1.4 "$SAXPY" -o "$FI_DIR/no_verify_bin"
 rc_v=0
 "$FI_DIR/fi_ficshc" -O2 -I "$ROOT" --gpu=vulkan:1.4 --debug-gpu=verify "$SAXPY" -o "$FI_DIR/v_fail_bin" 2> "$FI_DIR/v_fail.err" || rc_v=$?
-if [ "$rc_v" -ne 70 ] || ! grep -q "reducible CFG not marked structurized" "$FI_DIR/v_fail.err"; then
+if [ "$rc_v" -ne 70 ] || ! grep -q "kernel control flow was not converted to structured form" "$FI_DIR/v_fail.err"; then
     echo "FAIL: fault-injected --debug-gpu=verify expected exit 70, got $rc_v" >&2
     cat "$FI_DIR/v_fail.err" >&2
     exit 1
 fi
 rc_f=0
 "$FI_DIR/fi_ficshc" -O2 -I "$ROOT" --memory=full --gpu=vulkan:1.4 "$SAXPY" -o "$FI_DIR/f_fail_bin" 2> "$FI_DIR/f_fail.err" || rc_f=$?
-if [ "$rc_f" -ne 70 ] || ! grep -q "reducible CFG not marked structurized" "$FI_DIR/f_fail.err"; then
+if [ "$rc_f" -ne 70 ] || ! grep -q "kernel control flow was not converted to structured form" "$FI_DIR/f_fail.err"; then
     echo "FAIL: fault-injected --memory=full expected exit 70, got $rc_f" >&2
     cat "$FI_DIR/f_fail.err" >&2
     exit 1
