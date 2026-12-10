@@ -275,7 +275,7 @@ if gpu_has amd "Cat 6 watchdog abort on native AMD"; then
         exit 1
     fi
     grep -q "kind=6" "$TMP/wdog_err.txt"
-    grep -q "(watchdog)" "$TMP/wdog_err.txt"
+    grep -q "(watchdog: a loop ran more than --gpu-watchdog iterations)" "$TMP/wdog_err.txt"
     echo "  ok: Cat 6 runaway-loop --gpu-watchdog=1000 safe abort (kind=6): $(tr -d '\r' < "$TMP/wdog_err.txt" | head -n1)"
 fi
 

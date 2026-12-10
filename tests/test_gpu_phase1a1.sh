@@ -199,15 +199,15 @@ check_fail "launch_host_ptr_arg" "argument type mismatch" "$LAUNCH_HDR"'
 fn f(q: *GpuQueue, cfg: GpuLaunchCfg, p: *f32) -> i64 { return @gpu_launch(q, cfg, k, p) }
 fn main() -> i64 { return 0 }'
 
-check_fail "kernel_host_ptr_param" "GPU-POD value or global/constant pointer" '
+check_fail "kernel_host_ptr_param" "global/constant pointer or slice" '
 @kernel(workgroup = [1, 1, 1]) fn k(p: *f32) {}
 fn main() -> i64 { return 0 }'
 
-check_fail "kernel_shared_ptr_param" "GPU-POD value or global/constant pointer" '
+check_fail "kernel_shared_ptr_param" "global/constant pointer or slice" '
 @kernel(workgroup = [1, 1, 1]) fn k(p: *shared f32) {}
 fn main() -> i64 { return 0 }'
 
-check_fail "kernel_fnptr_param" "GPU-POD value or global/constant pointer" '
+check_fail "kernel_fnptr_param" "global/constant pointer or slice" '
 @kernel(workgroup = [1, 1, 1]) fn k(cb: fn() -> i64) {}
 fn main() -> i64 { return 0 }'
 
