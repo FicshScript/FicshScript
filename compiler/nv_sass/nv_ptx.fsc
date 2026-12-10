@@ -914,6 +914,25 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
         var wy = fn_p.gpu_wg_y; if wy <= 0 { wy = 1 }
         var wz = fn_p.gpu_wg_z; if wz <= 0 { wz = 1 }
         ptx_s(b, ".reqntid "); ptx_i64(b, fn_p.gpu_wg_x); ptx_s(b, ", "); ptx_i64(b, wy); ptx_s(b, ", "); ptx_i64(b, wz); ptx_s(b, "\n")
+    } else if fn_p.gpu_max_threads > 0 {
+        ptx_s(b, ".maxntid "); ptx_i64(b, fn_p.gpu_max_threads); ptx_s(b, ", 1, 1\n")
+    }
+    let t_bound = gpu_kernel_wg_bound(ctx.fi)
+    if t_bound > 0 && fn_p.gpu_min_blocks > 0 {
+        let a_idx = gpu_lim_nv_idx_for_sm(ctx.sm)
+        let a = &NV_ARCH_TABLE[a_idx]
+        if fn_p.gpu_min_blocks * t_bound <= a.max_threads_sm && fn_p.gpu_min_blocks <= a.max_ctas_sm {
+            ptx_s(b, ".minnctapersm "); ptx_i64(b, fn_p.gpu_min_blocks); ptx_s(b, "\n")
+        } else if fn_p.gpu_min_blocks > 1 {
+            var m: GlMsg
+            gl_init(&m); gl_kernel(&m, ctx.fi)
+            gl_s(&m, "@kernel(min_blocks = "); gl_n(&m, fn_p.gpu_min_blocks); gl_s(&m, ") cannot be met on nvidia-ptx:")
+            gl_s(&m, nv_arch_name(a_idx)); gl_s(&m, "; ignored for this target")
+            gpu_lim_warn(ctx.fi, &m)
+        }
+    }
+    if fn_p.gpu_max_regs > 0 {
+        ptx_s(b, ".maxnreg "); ptx_i64(b, fn_p.gpu_max_regs); ptx_s(b, "\n")
     }
     ptx_s(b, "{\n")
     if vc > 0 {
@@ -1055,6 +1074,8 @@ fn nv_ptx_emit_program() {
         let arch_idx = tgt_arches[ti]; let qual = tgt_quals[ti]
         let sm = NV_ARCH_TABLE[arch_idx].sm_num
         let var_id = gpu_tgt_var(GPU_TK_PTX, arch_idx, qual)
+        var tgt_view: GpuTgtView
+        gpu_view_nv(&tgt_view, arch_idx, qual)
         var ptx_buf: Buf
         buf_init(&ptx_buf, 8192)
         var ptx_ver = "7.0"; if sm >= 100 { ptx_ver = "8.7" } else if sm >= 90 { ptx_ver = "8.0" } else if sm >= 80 { ptx_ver = "7.8" }
@@ -1062,9 +1083,17 @@ fn nv_ptx_emit_program() {
         ptx_s(&ptx_buf, "// FicshScript PTX\n.version "); ptx_s(&ptx_buf, ptx_ver)
         ptx_s(&ptx_buf, "\n.target "); ptx_s(&ptx_buf, &tbuf[0]); ptx_s(&ptx_buf, "\n.address_size 64\n\n")
 
+        var out_ki: i64 = 0
+        var first_name_off: i64 = 0
+        var first_name_len: i64 = 0
         ki = 0
         while ki < k_cnt {
             let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if !gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                ki += 1
+                continue
+            }
+            if out_ki == 0 { first_name_off = ki * 256; first_name_len = name_lens[ki] }
             var abi: NvKernelAbi
             nv_abi_init_and_compute(kfi, arch_idx, &abi)
             gpu_cfg_build(kfi)
@@ -1075,28 +1104,31 @@ fn nv_ptx_emit_program() {
             ptx_emit_kernel(&ctx, name_bufs + ki * 256, name_lens[ki])
             nv_ptx_kmeta_push(kfi, arch_idx, qual, &abi, g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, name_bufs + ki * 256, name_lens[ki])
             g_nv_ptx_kmetas[g_nv_ptx_kmeta_cnt - 1].lds_bytes = ctx.smem_bytes
-            g_nv_ptx_kmetas[g_nv_ptx_kmeta_cnt - 1].max_wg    = 0
+            g_nv_ptx_kmetas[g_nv_ptx_kmeta_cnt - 1].max_wg    = gpu_kernel_wg_bound(kfi)
             g_nv_ptx_kmetas[g_nv_ptx_kmeta_cnt - 1].regs      = 0
             nv_abi_free(&abi)
+            out_ki += 1
             ki += 1
         }
-        if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
-            var asm_b: Buf
-            buf_init(&asm_b, ptx_buf.len + 128)
-            at_cstr(&asm_b, "=== GPU ASM: [nvidia-ptx "); at_cstr(&asm_b, &tbuf[0]); at_cstr(&asm_b, "] PTX ===\n")
-            at_str(&asm_b, ptx_buf.data, ptx_buf.len)
-            var tgt: [64]u8
-            mem_copy(&tgt[0], "nvidia-ptx-", 11)
-            let tl2 = cstr_len(&tbuf[0])
-            if tl2 + 12 <= 64 { mem_copy(&tgt[11], &tbuf[0], tl2 + 1) } else { tgt[11] = 0u8 }
-            at_flush_named(&asm_b, name_bufs, name_lens[0], &tgt[0])
-            sys_munmap(asm_b.data, asm_b.cap)
-        }
-        buf_u8(&ptx_buf, 0) // NUL-terminated for CUDA Driver API cuModuleLoadData(Ex)
+        if out_ki > 0 {
+            if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
+                var asm_b: Buf
+                buf_init(&asm_b, ptx_buf.len + 128)
+                at_cstr(&asm_b, "=== GPU ASM: [nvidia-ptx "); at_cstr(&asm_b, &tbuf[0]); at_cstr(&asm_b, "] PTX ===\n")
+                at_str(&asm_b, ptx_buf.data, ptx_buf.len)
+                var tgt: [64]u8
+                mem_copy(&tgt[0], "nvidia-ptx-", 11)
+                let tl2 = cstr_len(&tbuf[0])
+                if tl2 + 12 <= 64 { mem_copy(&tgt[11], &tbuf[0], tl2 + 1) } else { tgt[11] = 0u8 }
+                at_flush_named(&asm_b, name_bufs + first_name_off, first_name_len, &tgt[0])
+                sys_munmap(asm_b.data, asm_b.cap)
+            }
+            buf_u8(&ptx_buf, 0) // NUL-terminated for CUDA Driver API cuModuleLoadData(Ex)
 
-        let saved = mmap_alloc_buf(ptx_buf.len, 1)
-        mem_copy(saved, ptx_buf.data, ptx_buf.len)
-        let bidx = nv_ptx_blob_push(arch_idx, qual, saved, ptx_buf.len)
+            let saved = mmap_alloc_buf(ptx_buf.len, 1)
+            mem_copy(saved, ptx_buf.data, ptx_buf.len)
+            let bidx = nv_ptx_blob_push(arch_idx, qual, saved, ptx_buf.len)
+        }
         sys_munmap(ptx_buf.data, ptx_buf.cap)
         ti += 1
     }

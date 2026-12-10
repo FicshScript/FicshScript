@@ -7,10 +7,12 @@
 
 // FicshScript Compiler (ficshc) - Native AMD GFX11 Backend Driver
 
+import gpu_ir.state as gpu_ir_state
 import gpu_ir.variants
 import core.config
 import core.mem_io
 import core.diag
+import core.diag_sink
 import ir.ir_defs
 import gpu_ra.state as gpu_ra_state
 import gpu_ra.alloc
@@ -185,6 +187,58 @@ fn amd_format_u64_dec(dst: *u8, v: i64) -> i64 {
     return k
 }
 
+fn amd_waves_for_vgprs(arch_idx: i64, vgprs: i64) -> i64 {
+    let a = &AMD_ARCH_TABLE[arch_idx]
+    let g = a.vgpr_alloc_gran
+    var v = vgprs
+    if v < g { v = g }
+    let w = a.vgpr_file / align_up(v, g)
+    if w > a.max_waves_simd { return a.max_waves_simd }
+    if w < 1 { return 1 }
+    return w
+}
+
+fn amd_kernel_vgpr_cap(kfi: i64, arch_idx: i64) -> i64 {
+    let a = &AMD_ARCH_TABLE[arch_idx]
+    var cap = a.max_vgprs
+    let t = gpu_kernel_wg_bound(kfi)
+    if t > 0 {
+        let waves = (t + a.wave_size - 1) / a.wave_size
+        var b = g_funcs[kfi].gpu_min_blocks
+        if b < 1 { b = 1 }
+        var w = (b * waves + 3) / 4
+        let g = a.vgpr_alloc_gran
+        var budget: i64 = 0
+        if w <= a.max_waves_simd { budget = (a.vgpr_file / w / g) * g }
+        if budget < 32 && b > 1 {
+            var m: GlMsg
+            gl_init(&m); gl_kernel(&m, kfi)
+            gl_s(&m, "@kernel(min_blocks = "); gl_n(&m, b); gl_s(&m, ") cannot be met on amd:")
+            gl_s(&m, amd_arch_name(arch_idx)); gl_s(&m, "; ignored for this target")
+            gpu_lim_warn(kfi, &m)
+            w = (waves + 3) / 4
+            budget = 0
+            if w <= a.max_waves_simd { budget = (a.vgpr_file / w / g) * g }
+        }
+        if budget > 0 && budget < cap { cap = budget }
+    }
+    let mr = g_funcs[kfi].gpu_max_regs
+    if mr > 0 {
+        let eg = a.vgpr_granule
+        let m = (mr / eg) * eg
+        if m < cap { cap = m }
+    }
+    if cap < 32 {
+        var m: GlMsg
+        gl_init(&m); gl_kernel(&m, kfi)
+        gl_s(&m, "register budget from @kernel(max_regs/max_threads/min_blocks) on amd:")
+        gl_s(&m, amd_arch_name(arch_idx)); gl_s(&m, " is below the 32 VGPRs required")
+        gpu_lim_error(kfi, &m)
+        sink_exit()
+    }
+    return cap
+}
+
 fn amd_emit_program() {
     g_amd_blob_cnt = 0
     g_amd_kmeta_cnt = 0
@@ -249,6 +303,8 @@ fn amd_emit_program() {
         let arch_idx = tgt_arches[ti]
         let arch = &AMD_ARCH_TABLE[arch_idx]
         let var_id = gpu_tgt_var(GPU_TK_AMD, arch_idx, 0)
+        var tgt_view: GpuTgtView
+        gpu_view_amd(&tgt_view, arch_idx)
 
         var td: GpuTargetDesc
         td.arch_kind = arch.isa_gen
@@ -265,13 +321,28 @@ fn amd_emit_program() {
         let code_bufs = mmap_alloc_buf(k_cnt, sizeof(Buf)) as *Buf
 
         // Emit each kernel into GpuMirFn -> verify pre-RA -> RA -> waitcnt/hazards -> verify post-RA -> encoded ISA bytes
+        var out_ki: i64 = 0
         ki = 0
         while ki < k_cnt {
             let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if !gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                ki += 1
+                continue
+            }
             var mir: GpuMirFn
-            amd_isel_fn(kfi, arch_idx, &mir, &abis[ki])
+            amd_isel_fn(kfi, arch_idx, &mir, &abis[out_ki])
             gpu_mir_verify_pre_ra(kfi, &mir)
+            let vcap = amd_kernel_vgpr_cap(kfi, arch_idx)
+            td.max_vgprs = vcap
             gpu_ra_alloc(&mir, &td)
+            if mir.max_vgpr_used > vcap {
+                gpu_die_at(kfi, 0, amd_arch_name(arch_idx), "kernel does not fit in VGPR cap from @kernel(workgroup/max_threads/min_blocks/max_regs)")
+            }
+            mir.est_occupancy = amd_waves_for_vgprs(arch_idx, mir.max_vgpr_used)
+            let lim_mw = gpu_lim_note_regs(kfi, GPU_LIM_FAM_AMD, arch_idx, 0, mir.max_vgpr_used)
+            var kmax_wg = gpu_kernel_wg_bound(kfi)
+            if kmax_wg <= 0 { kmax_wg = lim_mw }
+            else if lim_mw > 0 && lim_mw < kmax_wg { kmax_wg = lim_mw }
             if g_opt_level >= 2 && g_gpu_sched_mode == GPU_SCHED_TUNED {
                 amd_schedule_fn(&mir, arch.isa_gen)
             }
@@ -293,65 +364,69 @@ fn amd_emit_program() {
                 eprint_cstr(" spills="); eprint_i64(mir.spill_cnt)
                 eprint_cstr(" coalesced="); eprint_i64(mir.coalesced_copies)
                 eprint_cstr(" est_occ="); eprint_i64(mir.est_occupancy)
+                eprint_cstr(" vgpr_cap="); eprint_i64(vcap)
+                eprint_cstr(" max_wg="); eprint_i64(kmax_wg)
                 eprint_cstr("\n")
             }
 
-            buf_init(&code_bufs[ki], 256)
+            buf_init(&code_bufs[out_ki], 256)
             if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
                 let ioff = mmap_alloc_buf(2 * mir.inst_cnt + 2, sizeof(i64)) as *i64
-                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[ki], ioff)
-                amd_asm_print_fn(name_bufs + ki * 256, name_lens[ki], arch_idx, &mir, code_bufs[ki].data, code_bufs[ki].len, ioff)
+                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[out_ki], ioff)
+                amd_asm_print_fn(name_bufs + ki * 256, name_lens[ki], arch_idx, &mir, code_bufs[out_ki].data, code_bufs[out_ki].len, ioff)
                 sys_munmap(ioff as *u8, align_up((2 * mir.inst_cnt + 2) * sizeof(i64), 4096))
             } else {
-                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[ki], null as *i64)
+                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[out_ki], null as *i64)
             }
 
             let nptr = name_bufs + ki * 256
             let nlen = name_lens[ki]
-            let kd = &kerns[ki]
+            let kd = &kerns[out_ki]
             kd.name_ptr = nptr
             kd.name_len = nlen
-            kd.code_ptr = code_bufs[ki].data
-            kd.code_len = code_bufs[ki].len
-            kd.kernarg_size  = abis[ki].kernarg_size
-            kd.kernarg_align = abis[ki].kernarg_align
+            kd.code_ptr = code_bufs[out_ki].data
+            kd.code_len = code_bufs[out_ki].len
+            kd.kernarg_size  = abis[out_ki].kernarg_size
+            kd.kernarg_align = abis[out_ki].kernarg_align
             kd.scratch_bytes = mir.scratch_bytes
             kd.lds_bytes     = mir.lds_bytes
             kd.sgpr_cnt      = mir.max_sgpr_used
             kd.vgpr_cnt      = mir.max_vgpr_used
-            kd.need_wg_x     = abis[ki].need_wg_x
-            kd.need_wg_y     = abis[ki].need_wg_y
-            kd.need_wg_z     = abis[ki].need_wg_z
-            kd.need_tid_dim  = abis[ki].need_tid_dim
+            kd.need_wg_x     = abis[out_ki].need_wg_x
+            kd.need_wg_y     = abis[out_ki].need_wg_y
+            kd.need_wg_z     = abis[out_ki].need_wg_z
+            kd.need_tid_dim  = abis[out_ki].need_tid_dim
             kd.wg_x          = g_funcs[kfi].gpu_wg_x
             kd.wg_y          = g_funcs[kfi].gpu_wg_y
             kd.wg_z          = g_funcs[kfi].gpu_wg_z
-            let lim_mw = gpu_lim_note_regs(kfi, GPU_LIM_FAM_AMD, arch_idx, 0, mir.max_vgpr_used)
-            kd.max_wg        = lim_mw
-            kd.param_start   = abis[ki].param_start
-            kd.param_cnt     = abis[ki].param_cnt
-            kd.param_off     = abis[ki].param_off
-            kd.param_sz      = abis[ki].param_sz
+            kd.max_wg        = kmax_wg
+            kd.param_start   = abis[out_ki].param_start
+            kd.param_cnt     = abis[out_ki].param_cnt
+            kd.param_off     = abis[out_ki].param_off
+            kd.param_sz      = abis[out_ki].param_sz
 
-            amd_kmeta_push(kfi, arch_idx, &abis[ki], g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, nptr, nlen)
+            amd_kmeta_push(kfi, arch_idx, &abis[out_ki], g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, nptr, nlen)
             g_amd_kmetas[g_amd_kmeta_cnt - 1].lds_bytes = mir.lds_bytes
-            g_amd_kmetas[g_amd_kmeta_cnt - 1].max_wg    = lim_mw
+            g_amd_kmetas[g_amd_kmeta_cnt - 1].max_wg    = kmax_wg
             g_amd_kmetas[g_amd_kmeta_cnt - 1].regs      = mir.max_vgpr_used
 
             gmir_fn_free(&mir)
+            out_ki += 1
             ki += 1
         }
 
-        var elf_buf: Buf
-        amd_emit_cov5_elf(kerns, k_cnt, arch_idx, &elf_buf)
+        if out_ki > 0 {
+            var elf_buf: Buf
+            amd_emit_cov5_elf(kerns, out_ki, arch_idx, &elf_buf)
 
-        let saved = mmap_alloc_buf(elf_buf.len, 1)
-        mem_copy(saved, elf_buf.data, elf_buf.len)
-        let bidx = amd_blob_push(arch_idx, saved, elf_buf.len)
+            let saved = mmap_alloc_buf(elf_buf.len, 1)
+            mem_copy(saved, elf_buf.data, elf_buf.len)
+            let bidx = amd_blob_push(arch_idx, saved, elf_buf.len)
 
-        sys_munmap(elf_buf.data, elf_buf.cap)
+            sys_munmap(elf_buf.data, elf_buf.cap)
+        }
         ki = 0
-        while ki < k_cnt {
+        while ki < out_ki {
             amd_abi_free(&abis[ki])
             sys_munmap(code_bufs[ki].data, code_bufs[ki].cap)
             ki += 1

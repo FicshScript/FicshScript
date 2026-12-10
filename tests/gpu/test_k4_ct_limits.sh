@@ -67,7 +67,7 @@ for o in lim:
 PY
 echo "  ok: --diagnostics=json emits code='gpu_limit' with file and line"
 
-# 4. Register-limit warning on nvidia:sm_62 (compiling succeeds with rc=0 + GPU_ERR_CONFIG warning)
+# 4. Fixed-workgroup occupancy cap on nvidia:sm_62 (K1 caps 512-thread heavy kernel to <=64 regs so it fits 32K regfile)
 cat > "$WORK/reg_warn.fsc" << 'EOF'
 @kernel(workgroup = [512, 1, 1])
 fn heavy(out: []global u64, x: u64) {
@@ -93,10 +93,16 @@ fn heavy(out: []global u64, x: u64) {
 fn main() -> i64 { return 0 }
 EOF
 
-"$FICSHC" -O0 --gpu=nvidia:sm_62 "$WORK/reg_warn.fsc" -o "$WORK/reg_warn.out" > /dev/null 2> "$WORK/reg_warn.err"
-grep -q "allows at most .* work-items per workgroup, but its workgroup has 512; @gpu_launch will return GPU_ERR_CONFIG" "$WORK/reg_warn.err" \
-    || { echo "FAIL: missing sm_62 register warning"; cat "$WORK/reg_warn.err"; exit 1; }
-echo "  ok: nvidia:sm_62 register-budget warning (GPU_ERR_CONFIG) verified"
+"$FICSHC" -O0 --gpu=nvidia:sm_62 --debug-gpu=report "$WORK/reg_warn.fsc" -o "$WORK/reg_warn.out" > /dev/null 2> "$WORK/reg_warn.err"
+python3 - "$WORK/reg_warn.err" << 'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r"\[gpu-nv\] sm_62 kernel=heavy regs=(\d+) reg_cap=(\d+) max_wg=(\d+)", txt)
+assert m, f"missing sm_62 report line in:\n{txt}"
+regs, cap, mwg = int(m.group(1)), int(m.group(2)), int(m.group(3))
+assert cap == 64 and regs <= 64 and mwg == 512, (regs, cap, mwg)
+PY
+echo "  ok: nvidia:sm_62 512-thread heavy kernel capped to <=64 regs (max_wg=512)"
 
 # 5. Per-target F2 `when gpu_arch == "gfx950"` @shared sizing compiles across gfx950 + gfx1101
 cat > "$WORK/f2_lds.fsc" << 'EOF'

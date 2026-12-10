@@ -7,10 +7,12 @@
 
 // FicshScript Compiler (ficshc) - Native NVIDIA SASS Backend Driver
 
+import gpu_ir.state as gpu_ir_state
 import gpu_ir.variants
 import core.config
 import core.mem_io
 import core.diag
+import core.diag_sink
 import ir.ir_defs
 import nv_sass.nv_targets
 import nv_sass.nv_mir
@@ -128,6 +130,47 @@ fn nv_fmt_u64(dst: *u8, v: i64) -> i64 {
     return k
 }
 
+fn nv_kernel_reg_cap(kfi: i64, arch_idx: i64, qual: i64) -> i64 {
+    let a = &NV_ARCH_TABLE[arch_idx]
+    var cap = a.max_regs
+    let t = gpu_kernel_wg_bound(kfi)
+    if t > 0 {
+        let warps = (t + 31) / 32
+        var b = g_funcs[kfi].gpu_min_blocks
+        if b < 1 { b = 1 }
+        let rf = GPU_LIM_NV[arch_idx].reg_file
+        var budget: i64 = 0
+        if b * t <= a.max_threads_sm && b <= a.max_ctas_sm {
+            budget = (rf / (b * warps) / 256) * 8
+        }
+        if budget < 32 && b > 1 {
+            var tb: [32]u8
+            let tl = nv_format_target_name(arch_idx, qual, &tb[0])
+            var m: GlMsg
+            gl_init(&m); gl_kernel(&m, kfi)
+            gl_s(&m, "@kernel(min_blocks = "); gl_n(&m, b); gl_s(&m, ") cannot be met on nvidia:")
+            gl_str(&m, &tb[0], tl); gl_s(&m, "; ignored for this target")
+            gpu_lim_warn(kfi, &m)
+            budget = 0
+            if t <= a.max_threads_sm { budget = (rf / warps / 256) * 8 }
+        }
+        if budget > 0 && budget < cap { cap = budget }
+    }
+    let mr = g_funcs[kfi].gpu_max_regs
+    if mr > 0 && mr < cap { cap = mr }
+    if cap < 32 {
+        var tb: [32]u8
+        let tl = nv_format_target_name(arch_idx, qual, &tb[0])
+        var m: GlMsg
+        gl_init(&m); gl_kernel(&m, kfi)
+        gl_s(&m, "register budget from @kernel(max_regs/max_threads/min_blocks) on nvidia:")
+        gl_str(&m, &tb[0], tl); gl_s(&m, " is below the 32 registers required")
+        gpu_lim_error(kfi, &m)
+        sink_exit()
+    }
+    return cap
+}
+
 fn nv_emit_program() {
     g_nv_blob_cnt = 0
     g_nv_kmeta_cnt = 0
@@ -183,16 +226,25 @@ fn nv_emit_program() {
         let arch_idx = tgt_arches[ti]
         let qual     = tgt_quals[ti]
         let var_id   = gpu_tgt_var(GPU_TK_NV, arch_idx, qual)
+        var tgt_view: GpuTgtView
+        gpu_view_nv(&tgt_view, arch_idx, qual)
         let kerns = mmap_alloc_buf(k_cnt, sizeof(NvElfKernelDesc)) as *NvElfKernelDesc
         let abis  = mmap_alloc_buf(k_cnt, sizeof(NvKernelAbi)) as *NvKernelAbi
         let ress  = mmap_alloc_buf(k_cnt, sizeof(NvEncResult)) as *NvEncResult
 
+        var out_ki: i64 = 0
         ki = 0
         while ki < k_cnt {
             let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if !gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                ki += 1
+                continue
+            }
             var mir: NvMirFn
-            nv_isel_fn(kfi, arch_idx, qual, &mir, &abis[ki])
+            nv_isel_fn(kfi, arch_idx, qual, &mir, &abis[out_ki])
             nv_lower_phis(&mir)
+            let rcap = nv_kernel_reg_cap(kfi, arch_idx, qual)
+            mir.reg_cap = rcap
             nv_reg_alloc(&mir)
             nv_calc_deps(&mir)
             nv_verify_post_ra(&mir, kfi)
@@ -203,60 +255,71 @@ fn nv_emit_program() {
                 eprint_cstr(" nvidia:"); eprint_str(&vbuf[0], vl); eprint_cstr(": MIR ok (post-RA)\n")
             }
 
-            if mir.enc_family == NV_ENC_SM6X { nv_encode_sm6x(&mir, &ress[ki]) }
-            else { nv_encode_sm70(&mir, &ress[ki]) }
+            if mir.enc_family == NV_ENC_SM6X { nv_encode_sm6x(&mir, &ress[out_ki]) }
+            else { nv_encode_sm70(&mir, &ress[out_ki]) }
             if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
-                nv_asm_print_fn(name_bufs + ki * 256, name_lens[ki], arch_idx, qual, &mir, &ress[ki])
+                nv_asm_print_fn(name_bufs + ki * 256, name_lens[ki], arch_idx, qual, &mir, &ress[out_ki])
             }
+
+            let lim_mw = gpu_lim_note_regs(kfi, GPU_LIM_FAM_NV, arch_idx, qual, mir.max_reg)
+            var kmax_wg = gpu_kernel_wg_bound(kfi)
+            if kmax_wg <= 0 { kmax_wg = lim_mw }
+            else if lim_mw > 0 && lim_mw < kmax_wg { kmax_wg = lim_mw }
 
             if (g_gpu_debug_flags & GPU_DBG_REPORT) != 0 {
                 var tbuf: [32]u8
                 let _tl = nv_format_target_name(arch_idx, qual, &tbuf[0])
                 eprint_cstr("[gpu-nv] "); eprint_cstr(&tbuf[0]); eprint_cstr(" kernel="); eprint_str(name_bufs + ki * 256, name_lens[ki])
-                eprint_cstr(" regs="); eprint_i64(mir.max_reg); eprint_cstr(" smem="); eprint_i64(mir.smem_bytes)
-                eprint_cstr(" local="); eprint_i64(mir.local_bytes); eprint_cstr(" code="); eprint_i64(ress[ki].byte_len); eprint_cstr("\n")
+                eprint_cstr(" regs="); eprint_i64(mir.max_reg); eprint_cstr(" reg_cap="); eprint_i64(rcap)
+                eprint_cstr(" max_wg="); eprint_i64(kmax_wg)
+                eprint_cstr(" smem="); eprint_i64(mir.smem_bytes)
+                eprint_cstr(" local="); eprint_i64(mir.local_bytes); eprint_cstr(" code="); eprint_i64(ress[out_ki].byte_len); eprint_cstr("\n")
             }
 
-            let kd = &kerns[ki]
+            let kd = &kerns[out_ki]
             kd.name_ptr     = name_bufs + ki * 256
             kd.name_len     = name_lens[ki]
-            kd.code_ptr     = ress[ki].bytes
-            kd.code_len     = ress[ki].byte_len
-            kd.param_base   = abis[ki].cbank_base
-            kd.kernarg_size = abis[ki].kernarg_size
+            kd.code_ptr     = ress[out_ki].bytes
+            kd.code_len     = ress[out_ki].byte_len
+            kd.param_base   = abis[out_ki].cbank_base
+            kd.kernarg_size = abis[out_ki].kernarg_size
             kd.smem_bytes   = mir.smem_bytes
             kd.local_bytes  = mir.local_bytes
             kd.reg_cnt      = mir.max_reg
+            kd.max_regs     = rcap
             kd.bar_cnt      = mir.max_bar
             kd.crs_depth    = mir.crs_depth
             kd.wg_x         = g_funcs[kfi].gpu_wg_x
             kd.wg_y         = g_funcs[kfi].gpu_wg_y
             kd.wg_z         = g_funcs[kfi].gpu_wg_z
-            kd.param_cnt    = abis[ki].param_cnt
-            kd.param_off    = abis[ki].param_off
-            kd.param_sz     = abis[ki].param_sz
-            kd.exit_offs    = ress[ki].exit_offs
-            kd.exit_cnt     = ress[ki].exit_cnt
-            kd.ctaid_offs   = ress[ki].ctaid_offs
-            kd.ctaid_cnt    = ress[ki].ctaid_cnt
+            kd.max_wg       = kmax_wg
+            kd.param_cnt    = abis[out_ki].param_cnt
+            kd.param_off    = abis[out_ki].param_off
+            kd.param_sz     = abis[out_ki].param_sz
+            kd.exit_offs    = ress[out_ki].exit_offs
+            kd.exit_cnt     = ress[out_ki].exit_cnt
+            kd.ctaid_offs   = ress[out_ki].ctaid_offs
+            kd.ctaid_cnt    = ress[out_ki].ctaid_cnt
 
-            nv_kmeta_push(kfi, arch_idx, qual, &abis[ki], g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, kd.name_ptr, kd.name_len)
+            nv_kmeta_push(kfi, arch_idx, qual, &abis[out_ki], g_funcs[kfi].gpu_wg_x, g_funcs[kfi].gpu_wg_y, g_funcs[kfi].gpu_wg_z, kd.name_ptr, kd.name_len)
             g_nv_kmetas[g_nv_kmeta_cnt - 1].lds_bytes = mir.smem_bytes
             g_nv_kmetas[g_nv_kmeta_cnt - 1].regs      = mir.max_reg
-            g_nv_kmetas[g_nv_kmeta_cnt - 1].max_wg    = gpu_lim_note_regs(kfi, GPU_LIM_FAM_NV, arch_idx, qual, mir.max_reg)
+            g_nv_kmetas[g_nv_kmeta_cnt - 1].max_wg    = kmax_wg
             nvmir_free(&mir)
+            out_ki += 1
             ki += 1
         }
 
-        var elf_buf: Buf
-        nv_emit_cubin_elf(kerns, k_cnt, arch_idx, qual, &elf_buf)
-        let saved = mmap_alloc_buf(elf_buf.len, 1)
-        mem_copy(saved, elf_buf.data, elf_buf.len)
-        let bidx = nv_blob_push(arch_idx, qual, saved, elf_buf.len)
-
-        sys_munmap(elf_buf.data, elf_buf.cap)
+        if out_ki > 0 {
+            var elf_buf: Buf
+            nv_emit_cubin_elf(kerns, out_ki, arch_idx, qual, &elf_buf)
+            let saved = mmap_alloc_buf(elf_buf.len, 1)
+            mem_copy(saved, elf_buf.data, elf_buf.len)
+            let bidx = nv_blob_push(arch_idx, qual, saved, elf_buf.len)
+            sys_munmap(elf_buf.data, elf_buf.cap)
+        }
         ki = 0
-        while ki < k_cnt {
+        while ki < out_ki {
             nv_abi_free(&abis[ki]); nv_enc_res_free(&ress[ki]); ki += 1
         }
         sys_munmap(kerns as *u8, align_up(k_cnt * sizeof(NvElfKernelDesc), 4096))

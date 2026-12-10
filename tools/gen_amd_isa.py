@@ -90,6 +90,10 @@ def render_fsc(data):
         "    supports_xnack: i64,",
         "    wait_model: i64,",
         "    co_version: i64,",
+        "    vgpr_file: i64,",
+        "    vgpr_alloc_gran: i64,",
+        "    max_waves_simd: i64,",
+        "    lds_per_unit: i64,",
         "}",
         "",
         "const AMD_ARCH_TABLE: [AMD_TGT_COUNT]AmdArchDesc = [",
@@ -101,7 +105,9 @@ def render_fsc(data):
             f"wave_size: {t['wave_size']}, vgpr_granule: {t['vgpr_granule']}, max_vgprs: {t['max_vgprs']}, "
             f"max_sgprs: {t['max_sgprs']}, lds_max_bytes: {t['lds_max_bytes']}, packed_tid: {t['packed_tid']}, "
             f"architected_flat_scratch: {t['architected_flat_scratch']}, supports_xnack: {t['supports_xnack']}, "
-            f"wait_model: {t['wait_model']}, co_version: {t['co_version']} }},"
+            f"wait_model: {t['wait_model']}, co_version: {t['co_version']}, "
+            f"vgpr_file: {t['vgpr_file']}, vgpr_alloc_gran: {t['vgpr_alloc_gran']}, "
+            f"max_waves_simd: {t['max_waves_simd']}, lds_per_unit: {t['lds_per_unit']} }},"
         )
     lines.extend([
         "]",

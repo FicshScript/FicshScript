@@ -159,9 +159,10 @@ for mi in range(m_cnt):
 
 # Check LDS sizes, max_wg, regs, cap_hi per backend & kernel
 for kname, want_lds in [("k_dyn", 4096), ("k_fixed", 1024), ("k_heavy_dyn", 0)]:
+    want_wg_bound = 256 if kname == "k_fixed" else 0
     spv = seen[(kname, 1, 14)]
     assert spv["lds"] == want_lds, (kname, spv)
-    assert spv["max_wg"] == 0 and spv["regs"] == 0, (kname, spv)
+    assert spv["max_wg"] == want_wg_bound and spv["regs"] == 0, (kname, spv)
     if kname == "k_dyn":
         assert spv["cap_hi"] != 0, f"expected SPIR-V cap_hi != 0 for f32 FLOAT_CONTROLS2, got {spv}"
 
@@ -187,7 +188,7 @@ for kname, want_lds in [("k_dyn", 4096), ("k_fixed", 1024), ("k_heavy_dyn", 0)]:
 
     ptx = seen[(kname, 4, 80)]
     assert ptx["lds"] == want_lds, (kname, ptx)
-    assert ptx["max_wg"] == 0 and ptx["regs"] == 0 and ptx["cap_hi"] == 0, (kname, ptx)
+    assert ptx["max_wg"] == want_wg_bound and ptx["regs"] == 0 and ptx["cap_hi"] == 0, (kname, ptx)
 
 print(f"  ok: bundle v2 layout (stride=88, all 4 backends): k_heavy_dyn gfx908 max_wg={seen[('k_heavy_dyn', 2, 908)]['max_wg']} regs={seen[('k_heavy_dyn', 2, 908)]['regs']}")
 PY
