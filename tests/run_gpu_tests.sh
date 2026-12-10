@@ -57,6 +57,7 @@ SUITE=(
     "c4-c5-emit-paths:$ROOT/tests/gpu/test_c4_c5_emit_paths.sh $FICSHC"
     "r5-platforms:$ROOT/tests/gpu/test_r5_platforms.sh $FICSHC"
     "r1-r4-r2-runtime:$ROOT/tests/gpu/test_r1_r4_r2_runtime.sh $FICSHC"
+    "r3-gpu-resource:$ROOT/tests/gpu/test_r3_gpu_resource.sh $FICSHC"
     "c6-gpu-off:$ROOT/tests/gpu/test_c6_gpu_off.sh $FICSHC"
     "b1-amd-p0-cdna:$ROOT/tests/gpu/test_b1_amd_p0_cdna_f64.sh $FICSHC"
     "b2-amd-p1-scratch:$ROOT/tests/gpu/test_b2_amd_p1_scratch_off.sh $FICSHC"
