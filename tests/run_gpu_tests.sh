@@ -84,6 +84,7 @@ SUITE=(
     "k8-atomics64:$ROOT/tests/gpu/test_k8_atomics64.sh $FICSHC"
     "k21-long-branch:$ROOT/tests/gpu/test_k21_amd_long_branch.sh $FICSHC"
     "g1b-sgpr-temps:$ROOT/tests/gpu/test_g1b_amd_sgpr_temps.sh $FICSHC"
+    "g1c-priv-v128:$ROOT/tests/gpu/test_g1c_amd_priv_v128.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
