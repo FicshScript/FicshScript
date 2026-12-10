@@ -1,5 +1,37 @@
 # Changelog
 
+## 26.3.1.0 (2026-12-10)
+
+### GPU Compute
+- **Kernels & launches:** added GPU compute kernels: `@kernel(workgroup = [x, y, z])` functions, `global` / `const global` slice address spaces (`[]global T`, `[]const global T`), `@shared` workgroup memory, barriers, atomics, subgroup operations, coordinate intrinsics (`@global_id_x()`, `@local_id_x()`, `@workgroup_id_x()`, ...), and host-side `@gpu_launch(&q, cfg, kernel, args...)`.
+- **Backends (no vendor SDK, assembler, or linker):** Vulkan 1.0–1.4 compute SPIR-V (capability-driven, Synchronization2 async, cooperative matrix); native AMD code objects for RDNA 1–4 (`gfx1010`–`gfx1201`), CDNA Wave64 (`gfx908`, `gfx90a`, `gfx942`, `gfx950`), and COv6 generic targets; native NVIDIA SASS for SM 6.0–12.1 (`sm_60`–`sm_121`) with PTX 7.0–8.7 interop; and matrix/Tensor Core paths (WMMA, MFMA, HMMA). Select targets with `--gpu=<targets|auto|off>` (e.g. `--gpu=amd:gfx1101,nvidia:sm_89,vulkan:1.4`); several targets are bundled into one fat binary.
+- **GPU middle-end:** added an SSA optimizer, a copy-coalescing register allocator, FIFO wait-count insertion, an AMDGPU scheduler (`--gpu-sched=serial|safe|tuned`), and pre-/post-RA machine-IR verification.
+- **Safety & debugging:** out-of-bounds kernel accesses trap with exit `134` (`--gpu-trap=fast|strict|off`); `--gpu-watchdog=N` aborts runaway kernel loops; added `--gpu-emit-only`, `--gpu-emit-dir=<dir>`, and `--debug-gpu=ir,asm,verify,report,no-assume`.
+- **Support levels:** `docs/gpu_support_matrix.json` (attestations in `docs/attestations/`) lists `vulkan:1.3`, `vulkan:1.4`, and `amd:gfx1101` as performance-validated (L4) on an AMD Radeon RX 7800 XT, `vulkan:1.0`–`1.2` and `amd:gfx11-generic` as hardware-verified (L3), and the other 27 AMD and all 16 NVIDIA targets as statically verified (L2, not yet run on hardware). Added offline ISA simulators (`tools/sim_amd_hsaco.py`, `tools/sim_nv_cubin.py`, `tools/run_gpu_isa_sim.py`).
+
+### Language & Frontend
+- **Const generics:** added generic value parameters of integer or `bool` type (`struct VecN[T, const N: u32]`, `fn sum_n[T, const N: u32](...)`), inferable from array argument lengths at call sites; float arguments and values that do not fit the parameter type are compile errors.
+
+### Optimizer, Codegen & ABI
+- **Miscompile fix (M-12):** in 26.3.0.0, a loop that tests its exit at the bottom (`loop { ...; i += 1; if !(i < n) { break } }`) was optimized at `-O2` as if it were `while i < n`, so when the counter started at or past the bound it could silently compute wrong results (or raise a spurious bounds trap in checked modes). Counted-loop transforms now require a proven entry guard. Upgrading is recommended.
+- **Constant function-pointer specialization:** a new pass before the memory audit propagates constant function pointers through parameters and turns indirect calls into direct calls when the target's CFI signature hash matches, and the inliners now accept functions containing indirect calls (`--opt-report`: `fnptr-spec prom/clone`). `36_generic_monomorph`: `off` `72.1 → 60.4 ms`, `verified` `115.2 → 70.6 ms`, `provenance` `170.4 → 71.1 ms`.
+- **Counted loops & stencils:** local CSE no longer turns a loop counter's self-update (`i = i + 1`) into a copy, which had blocked vectorization, unrolling, and hoisting; bounds checks on `iv + c` and on accesses wider than the stride are hoisted out of counted loops; and loads at constant element offsets from the counter vectorize. `30_slice_stencil_2d`: `off` `10.7 → 3.7 ms`, `fast` `15.4 → 3.8 ms`, `verified` `68.8 → 5.1 ms`, `strict` `69.9 → 20.4 ms` (Clang 23.1 `-O3`: `3.44 ms`).
+
+### Memory Audit & Runtime Verification
+- **Soundness fixes:** `-O2` no longer drops the bounds check of a loop that writes through its counter after updating it (`i += 1; a[i] = v`); the auditor's loop matchers (full-init, square-guard, slot-version) reject bottom-tested, post-update, and stale-slot loop shapes, so they can no longer prove such a loop initializes or bounds a whole array; pointer proofs account for `Memcpy`, `Memzero`, and atomic writes and for transitive borrows (V-09); and `mem_copy_bytes` / `mem_move_bytes` copy init state byte-exactly, including clearing destination bytes copied from uninitialized source bytes, with the auditor and optimizer dropping init proofs and cached checks across copies that may clear.
+- **Large heap objects under `strict`:** uninitialized reads from non-zeroed heap objects over 256 KiB, previously undetected, are now tracked per byte (sparse radix shadow, sequential-write prefixes, and append tokens), with `strict` run times within 5% of 26.3.0.0.
+- **Multithreaded range guards:** range-versioned loops keep their fast path after the first `thread_spawn` instead of falling back to per-access checks: `33_mt_parallel_radix` `verified` `938 → 346 ms`, `strict` `1042 → 414 ms`.
+- **Concurrency false positives:** concurrently freeing or reallocating 64 KiB+ blocks no longer false-traps `interior pointer free` or `double-free detected` (records of unmapped ranges are retired before the address range can be reused, and page-map clears are compare-and-clear), and barriers or rwlocks with more than 32 waiters no longer overflow the lock tracker.
+
+### Standard Library
+- **`std.gpu` (new):** zero-SDK Vulkan, ROCr (HSA), and CUDA runtimes: `gpu_init`, `gpu_queue`, `gpu_alloc[T]`, `gpu_upload` / `gpu_download`, `gpu_slice` / `gpu_const_slice`, `gpu_sync` / `gpu_wait`, `gpu_device_caps`, `gpu_free`, and `gpu_shutdown`.
+- **`std.mem`:** in multithreaded `--memory=fast` programs on Linux/Android, `heap_realloc` grows large blocks by allocate-copy-free instead of in-place `mremap` once threads are running; in `verified` and stricter modes, `heap_free_large` and `arena_unmap` retire runtime tracking records before unmapping.
+
+### Benchmarks & Docs
+- Added GPU benchmarks (`benchmarks/gpu/`: SAXPY, SGEMM, WMMA GEMM, reduce + histogram; `benchmarks/run_gpu_benchmarks.py`). On an RX 7800 XT: `vulkan:1.4` SAXPY `805 GB/s`, SGEMM `1.55 TFLOPS`, WMMA GEMM `2.61 TFLOPS`; native `amd:gfx1101` WMMA GEMM `2.24 TFLOPS`.
+- The CPU evolution suite was not re-run for this release (README tables still show 26.3.0.0). The workload timings above are `-O2` medians of 26.3.0.0 against this release on a Ryzen 7 7700X.
+- Updated `docs/cli_and_memory.md` (copies that clear init bytes, multithreaded range-versioned loops) and `docs/benchmark_methodology.md` (adversary case counts).
+
 ## 26.3.0.0 (2026-12-09)
 
 ### Language & Frontend
