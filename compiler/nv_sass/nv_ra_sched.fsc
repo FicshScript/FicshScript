@@ -10,6 +10,7 @@
 import core.config
 import core.mem_io
 import core.diag
+import gpu_ir.state as gpu_ir_state
 import nv_sass.nv_targets
 import nv_sass.nv_mir
 
@@ -227,13 +228,15 @@ fn nv_op_needs_64_s1(op: i64) -> bool {
 
 fn nv_op_needs_64_dst(op: i64, subop: i64) -> bool {
     if op == NvOp.IMad64 || op == NvOp.DAdd || op == NvOp.DMul || op == NvOp.DFma { return true }
-    if op == NvOp.Ldg && (subop & 7) >= NVMEM_B64 { return true }
-    if op == NvOp.AtomG && ((subop >> 4) & 7) == 2 { return true }
+    if (op == NvOp.Ldg || op == NvOp.Lds || op == NvOp.Ldl || op == NvOp.Ldc) && (subop & 7) >= NVMEM_B64 { return true }
+    if (op == NvOp.AtomG || op == NvOp.AtomS) && ((subop >> 4) & 7) == 2 { return true }
+    if (op == NvOp.F2F || op == NvOp.F2I || op == NvOp.I2F) && (subop & 7) == 3 { return true }
     return false
 }
 
 fn nv_op_dst_width(op: i64, subop: i64) -> i64 {
     if op == NvOp.Hmma { return 4 }
+    if (op == NvOp.Ldg || op == NvOp.Lds || op == NvOp.Ldl || op == NvOp.Ldc) && (subop & 7) == NVMEM_B128 { return 4 }
     if nv_op_needs_64_dst(op, subop) { return 2 }
     return 1
 }
@@ -260,6 +263,8 @@ fn nv_op_src_width(op: i64, subop: i64, slot: i64) -> i64 {
     if (op == NvOp.AtomG || op == NvOp.AtomS) && ((subop >> 4) & 7) == 2 {
         if slot == 1 || slot == 2 { return 2 }
     }
+    if slot == 0 && (op == NvOp.F2F || op == NvOp.F2I || op == NvOp.I2F) && ((subop >> 4) & 7) == 3 { return 2 }
+    if slot == 2 && (op == NvOp.DFma || op == NvOp.IMad64) { return 2 }
     if slot == 0 && nv_op_needs_64_s0(op) { return 2 }
     if slot == 1 && nv_op_needs_64_s1(op) { return 2 }
     return 1
@@ -357,6 +362,8 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
     let bs_def = bs + bs_stride
     let bs_in  = bs + 2 * bs_stride
     let bs_out = bs + 3 * bs_stride
+    // Per-block mask of multi-word vreg words written unconditionally so far.
+    let pmask = mmap_alloc_buf(vc + 8, sizeof(u8))
 
     var pos: i64 = 0
     var bi: i64 = 0
@@ -364,6 +371,8 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
         bb_first_pos[bi] = pos
         let u_row = bs_use + bi * words
         let d_row = bs_def + bi * words
+        var zi: i64 = 0
+        while zi < vc { pmask[zi] = 0u8; zi += 1 }
         var cur = f.bbs[bi].first_inst
         while cur >= 0 {
             let ip = &f.insts[cur]
@@ -371,10 +380,20 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
             nv_bs_mark_use(f, vc, pos, ip.s1_kind, ip.s1, u_row, d_row)
             nv_bs_mark_use(f, vc, pos, ip.s2_kind, ip.s2, u_row, d_row)
             nv_bs_mark_use(f, vc, pos, ip.pred_kind, ip.pred, u_row, d_row)
-            let uncond = (ip.pred_kind == NVOP_NONE)
+            let uncond = (ip.pred_kind == NVOP_NONE || (ip.pred_kind == NVOP_PT && ip.pred_inv == 0u8))
             var d_kill = false
             if uncond && ip.dst_kind == NVOP_VREG && ip.dst >= 0 && ip.dst < vc {
-                d_kill = (ip.dst_sub == 0 && nv_op_dst_width(ip.op, ip.subop) >= nv_vreg_words(f.vregs[ip.dst].rc))
+                let vw = nv_vreg_words(f.vregs[ip.dst].rc)
+                var ow = nv_op_dst_width(ip.op, ip.subop)
+                if ip.dst_sub + ow > vw { ow = vw - ip.dst_sub }
+                if ow > 0 {
+                    let wm = ((1 << ow) - 1) << ip.dst_sub
+                    let nm = (pmask[ip.dst] as i64) | wm
+                    pmask[ip.dst] = nm as u8
+                    // Kill once every word is overwritten; earlier reads of unwritten words
+                    // were already recorded as upward-exposed above.
+                    d_kill = (nm == (1 << vw) - 1)
+                }
             }
             nv_bs_mark_def(f, vc, pos, ip.dst_kind, ip.dst, d_kill, d_row)
             nv_bs_mark_def(f, vc, pos, ip.dst_p_kind, ip.dst_p, uncond, d_row)
@@ -384,6 +403,7 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
         bb_last_pos[bi] = pos - 1
         bi += 1
     }
+    sys_munmap(pmask, align_up(vc + 8, 4096))
 
     var idx: i64 = 0
     while idx < bs_stride { bs_in[idx] = bs_use[idx]; idx += 1 }
@@ -728,6 +748,164 @@ fn nv_ra_rewrite_spills(f: *NvMirFn) -> bool {
     return had_spills
 }
 
+fn nv_rv_class(rc: i64) -> i64 {
+    if rc == NVRC_PRED || rc == NVRC_UPRED { return 1 }
+    if rc == NVRC_BAR { return 2 }
+    return 0
+}
+
+fn nv_rv_bit_set(live: *u64, v: i64, w: i64) { let b = v * 4 + w; live[b >> 6] = live[b >> 6] | (1u64 << (b & 63)) }
+fn nv_rv_bit_clr(live: *u64, v: i64, w: i64) { let b = v * 4 + w; live[b >> 6] = live[b >> 6] & ~(1u64 << (b & 63)) }
+fn nv_rv_bit_get(live: *u64, v: i64, w: i64) -> bool { let b = v * 4 + w; return (live[b >> 6] & (1u64 << (b & 63))) != 0u64 }
+
+fn nv_rv_src_w(f: *NvMirFn, ip: *NvMirInst, slot: i64, v: i64, sub: i64) -> i64 {
+    let rc = f.vregs[v].rc
+    if nv_rv_class(rc) != 0 { return 1 }
+    var w = 1
+    if sub == 0 { w = nv_op_src_width(ip.op, ip.subop, slot) }
+    if sub + w > nv_vreg_words(rc) { w = nv_vreg_words(rc) - sub }
+    if w < 1 { w = 1 }
+    return w
+}
+
+fn nv_rv_dst_w(f: *NvMirFn, ip: *NvMirInst, v: i64, is_p: bool) -> i64 {
+    let rc = f.vregs[v].rc
+    if is_p || nv_rv_class(rc) != 0 { return 1 }
+    var w = nv_op_dst_width(ip.op, ip.subop)
+    if ip.dst_sub + w > nv_vreg_words(rc) { w = nv_vreg_words(rc) - ip.dst_sub }
+    if w < 1 { w = 1 }
+    return w
+}
+
+fn nv_rv_use(f: *NvMirFn, ip: *NvMirInst, slot: i64, kind: i64, v: i64, sub: i64, vc: i64, live: *u64) {
+    if kind != NVOP_VREG || v < 0 || v >= vc { return }
+    var sl = slot
+    if slot == 2 && (ip.op == NvOp.Sel || ip.op == NvOp.ISetP) { sl = 3 }
+    let w = nv_rv_src_w(f, ip, sl, v, sub)
+    var j: i64 = 0
+    while j < w { nv_rv_bit_set(live, v, sub + j); j += 1 }
+}
+
+fn nv_rv_def(f: *NvMirFn, ip: *NvMirInst, v: i64, sub: i64, is_p: bool, vc: i64, live: *u64, kill: bool, pos: i64, bi: i64, bad_p: *i64) {
+    if v < 0 || v >= vc { return }
+    let w = nv_rv_dst_w(f, ip, v, is_p)
+    let cl = nv_rv_class(f.vregs[v].rc)
+    let pd = f.vregs[v].phys
+    if pd >= 0 && pos >= 0 {
+        var u: i64 = 0
+        while u < vc {
+            if u != v && nv_rv_class(f.vregs[u].rc) == cl && f.vregs[u].phys >= 0 {
+                var uw: i64 = 0
+                while uw < nv_vreg_words(f.vregs[u].rc) {
+                    if nv_rv_bit_get(live, u, uw) {
+                        let pu = f.vregs[u].phys + uw
+                        if pu >= pd + sub && pu < pd + sub + w {
+                            *bad_p += 1
+                            eprint_cstr("[gpu-verify-nv] interference bb"); eprint_i64(bi); eprint_cstr(" pos="); eprint_i64(pos)
+                            eprint_cstr(" op="); eprint_i64(ip.op); eprint_cstr(" def r"); eprint_i64(v); eprint_cstr(".")
+                            eprint_i64(sub); eprint_cstr(" clobbers live r"); eprint_i64(u); eprint_cstr("."); eprint_i64(uw)
+                            eprint_cstr(" phys="); eprint_i64(pu); eprint_cstr("\n")
+                        }
+                    }
+                    uw += 1
+                }
+            }
+            u += 1
+        }
+    }
+    if kill {
+        var j: i64 = 0
+        while j < w { nv_rv_bit_clr(live, v, sub + j); j += 1 }
+    }
+}
+
+// Independent per-word liveness check of the allocation: no def may overwrite the physical
+// register of another value that is live (per word) after it.
+fn nv_ra_verify_interference(f: *NvMirFn) {
+    let vc = f.vreg_cnt
+    let bb_cnt = f.bb_cnt
+    let words = (vc * 4 + 63) / 64
+    let bs_stride = bb_cnt * words
+    let bs = mmap_alloc_buf(2 * bs_stride + words, sizeof(u64)) as *u64
+    let bs_in  = bs
+    let bs_out = bs + bs_stride
+    let live = bs + 2 * bs_stride
+    var dummy_bad: i64 = 0
+    var changed = true
+    while changed {
+        changed = false
+        var bi = bb_cnt - 1
+        while bi >= 0 {
+            let out_row = bs_out + bi * words
+            var s: i64 = 0
+            while s < f.bbs[bi].succ_cnt {
+                var succ = f.bbs[bi].succ1
+                if s == 0 { succ = f.bbs[bi].succ0 }
+                if succ >= 0 && succ < bb_cnt {
+                    var w: i64 = 0
+                    while w < words { out_row[w] = out_row[w] | bs_in[succ * words + w]; w += 1 }
+                }
+                s += 1
+            }
+            var w: i64 = 0
+            while w < words { live[w] = out_row[w]; w += 1 }
+            var cur = f.bbs[bi].last_inst
+            while cur >= 0 {
+                let ip = &f.insts[cur]
+                let unc = (ip.pred_kind == NVOP_NONE || (ip.pred_kind == NVOP_PT && ip.pred_inv == 0u8))
+                if ip.dst_kind == NVOP_VREG { nv_rv_def(f, ip, ip.dst, ip.dst_sub, false, vc, live, unc, -1, bi, &dummy_bad) }
+                if ip.dst_p_kind == NVOP_VREG { nv_rv_def(f, ip, ip.dst_p, 0, true, vc, live, unc, -1, bi, &dummy_bad) }
+                nv_rv_use(f, ip, 0, ip.s0_kind, ip.s0, ip.s0_sub, vc, live)
+                nv_rv_use(f, ip, 1, ip.s1_kind, ip.s1, ip.s1_sub, vc, live)
+                nv_rv_use(f, ip, 2, ip.s2_kind, ip.s2, ip.s2_sub, vc, live)
+                nv_rv_use(f, ip, 3, ip.pred_kind, ip.pred, 0, vc, live)
+                cur = ip.prev
+            }
+            let in_row = bs_in + bi * words
+            w = 0
+            while w < words {
+                if live[w] != in_row[w] { in_row[w] = live[w]; changed = true }
+                w += 1
+            }
+            bi -= 1
+        }
+    }
+    var bad_cnt: i64 = 0
+    var rb: i64 = 0
+    while rb < bb_cnt {
+        var w: i64 = 0
+        while w < words { live[w] = bs_out[rb * words + w]; w += 1 }
+        var cur = f.bbs[rb].last_inst
+        while cur >= 0 {
+            let ip = &f.insts[cur]
+            let unc = (ip.pred_kind == NVOP_NONE || (ip.pred_kind == NVOP_PT && ip.pred_inv == 0u8))
+            if ip.dst_kind == NVOP_VREG { nv_rv_def(f, ip, ip.dst, ip.dst_sub, false, vc, live, unc, cur, rb, &bad_cnt) }
+            if ip.dst_p_kind == NVOP_VREG { nv_rv_def(f, ip, ip.dst_p, 0, true, vc, live, unc, cur, rb, &bad_cnt) }
+            nv_rv_use(f, ip, 0, ip.s0_kind, ip.s0, ip.s0_sub, vc, live)
+            nv_rv_use(f, ip, 1, ip.s1_kind, ip.s1, ip.s1_sub, vc, live)
+            nv_rv_use(f, ip, 2, ip.s2_kind, ip.s2, ip.s2_sub, vc, live)
+            nv_rv_use(f, ip, 3, ip.pred_kind, ip.pred, 0, vc, live)
+            cur = ip.prev
+        }
+        rb += 1
+    }
+    var ev: i64 = 0
+    while ev < vc {
+        var ew: i64 = 0
+        while ew < nv_vreg_words(f.vregs[ev].rc) {
+            if nv_rv_bit_get(bs_in, ev, ew) {
+                bad_cnt += 1
+                eprint_cstr("[gpu-verify-nv] uninitialized read r"); eprint_i64(ev); eprint_cstr("."); eprint_i64(ew)
+                eprint_cstr(" rc="); eprint_i64(f.vregs[ev].rc); eprint_cstr("\n")
+            }
+            ew += 1
+        }
+        ev += 1
+    }
+    sys_munmap(bs as *u8, align_up((2 * bs_stride + words) * sizeof(u64), 4096))
+    if bad_cnt > 0 { gpu_ice("nv_sass", -1, "register allocation verification failed") }
+}
+
 fn nv_reg_alloc(f: *NvMirFn) {
     let vc = f.vreg_cnt
     if vc == 0 { return }
@@ -757,6 +935,7 @@ fn nv_reg_alloc(f: *NvMirFn) {
     var peak_gpr: i64 = 7
     var peak_bar: i64 = 0
     nv_ra_assign_phys(f, order, n_act, &peak_gpr, &peak_bar)
+    if (g_gpu_debug_flags & GPU_DBG_VERIFY) != 0 || g_mem_mode == 5 { nv_ra_verify_interference(f) }
     sys_munmap(order as *u8, align_up((vc + 4) * sizeof(i64), 4096))
 
     let had_spills = nv_ra_rewrite_spills(f)
@@ -812,13 +991,14 @@ fn nv_calc_deps(f: *NvMirFn) {
     var gpr_sb:   [256]i64
     var gpr_wcyc: [256]i64
     var gpr_rcyc: [256]i64
+    var gpr_rsb:  [256]i64
     var prd_sb:   [8]i64
     var prd_wcyc: [8]i64
 
     var bi: i64 = 0
     while bi < f.bb_cnt {
         var i: i64 = 0
-        while i < 256 { gpr_sb[i] = -1; gpr_wcyc[i] = 0; gpr_rcyc[i] = 0; i += 1 }
+        while i < 256 { gpr_sb[i] = -1; gpr_wcyc[i] = 0; gpr_rcyc[i] = 0; gpr_rsb[i] = -1; i += 1 }
         i = 0
         while i < 8 { prd_sb[i] = -1; prd_wcyc[i] = 0; i += 1 }
 
@@ -857,6 +1037,27 @@ fn nv_calc_deps(f: *NvMirFn) {
                     let nd = prd_wcyc[p.pred] - cur_cyc
                     if nd > st { st = nd }
                 }
+                // WAW/WAR: a register this instruction overwrites must not still have an active
+                // variable-latency write or asynchronous memory-pipeline operand read.
+                if p.dst_kind == NVOP_PHYS && p.dst >= 0 && p.dst < 255 && p.op != NvOp.Bssy {
+                    if p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP {
+                        if p.dst < 7 && prd_sb[p.dst] >= 0 && (active_sbs & (1 << prd_sb[p.dst])) != 0 { wt = wt | (1 << prd_sb[p.dst]) }
+                    } else {
+                        let ddw = nv_op_dst_width(p.op, p.subop)
+                        var dj: i64 = 0
+                        while dj < ddw {
+                            let r = p.dst + dj
+                            if r < 255 {
+                                if gpr_sb[r] >= 0 && (active_sbs & (1 << gpr_sb[r])) != 0 { wt = wt | (1 << gpr_sb[r]) }
+                                if gpr_rsb[r] >= 0 && (active_sbs & (1 << gpr_rsb[r])) != 0 { wt = wt | (1 << gpr_rsb[r]) }
+                            }
+                            dj += 1
+                        }
+                    }
+                }
+                if p.dst_p_kind == NVOP_PHYS && p.dst_p >= 0 && p.dst_p < 7 {
+                    if prd_sb[p.dst_p] >= 0 && (active_sbs & (1 << prd_sb[p.dst_p])) != 0 { wt = wt | (1 << prd_sb[p.dst_p]) }
+                }
                 if nv_is_barrier_drain_op(p.op) {
                     wt = wt | active_sbs
                 }
@@ -884,13 +1085,24 @@ fn nv_calc_deps(f: *NvMirFn) {
                 }
                 active_sbs = active_sbs | (1 << wr_sb_id)
             }
-            if nv_is_store_or_atom(p.op) {
+            if nv_is_store_or_atom(p.op) || p.op == NvOp.Ldg || p.op == NvOp.Lds || p.op == NvOp.Ldl {
                 rd_sb_id = sb_rr
                 sb_rr = (sb_rr + 1) % 6
                 if (active_sbs & (1 << rd_sb_id)) != 0 {
                     p.wt_mask = (p.wt_mask as i64 | (1 << rd_sb_id)) as u8
                 }
                 active_sbs = active_sbs | (1 << rd_sb_id)
+                let rks: [3]i64 = [p.s0_kind, p.s1_kind, p.s2_kind]
+                let rvs: [3]i64 = [p.s0, p.s1, p.s2]
+                var rq: i64 = 0
+                while rq < 3 {
+                    if rks[rq] == NVOP_PHYS && rvs[rq] >= 0 && rvs[rq] < 255 {
+                        let rw = nv_op_src_width(p.op, p.subop, rq)
+                        var rj: i64 = 0
+                        while rj < rw { if rvs[rq] + rj < 255 { gpr_rsb[rvs[rq] + rj] = rd_sb_id }; rj += 1 }
+                    }
+                    rq += 1
+                }
             }
             p.wr_bar = wr_sb_id as i8
             p.rd_bar = rd_sb_id as i8
