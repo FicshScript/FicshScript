@@ -80,6 +80,7 @@ SUITE=(
     "f5-k5p3-bitops:$ROOT/tests/gpu/test_f5_k5p3_host_indep_bitops.sh $FICSHC"
     "f1-infer:$ROOT/tests/gpu/test_f1_infer.sh $FICSHC"
     "k16-std-math:$ROOT/tests/gpu/test_k16_std_math_gpu.sh $FICSHC"
+    "k12-ssbo-ptr:$ROOT/tests/gpu/test_k12_ssbo_ptr.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
