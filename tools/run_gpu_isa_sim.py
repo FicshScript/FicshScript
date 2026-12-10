@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import glob
 import os
+import platform
 import struct
 import subprocess
 import sys
@@ -81,6 +82,43 @@ fn main() -> i32 { return 0i32 }
 """
 
 
+FMA_SCALAR_FSC = """// Copyright (c) 2026 Gavin (FSPL-1.0)
+import std.gpu
+
+@device
+fn madd[T](a: T, b: T, c: T) -> T { return @fma(a, b, c) }
+
+@kernel(workgroup = [32, 1, 1])
+fn fma_k(
+    out_f: []global f32,
+    out_d: []global f64,
+    in_f:  []const global f32,
+    in_d:  []const global f64,
+    n: u32
+) {
+    let gid = @global_id_x()
+    if gid < n {
+        var af = @fma(in_f[0], in_f[0], in_f[1])
+        var ad = @fma(in_d[0], in_d[0], in_d[1])
+        var k: u32 = 0u32
+        while k < 4u32 {
+            af = @fma(af, 1.0f32, (k as f32) * 0.0f32)
+            k += 1u32
+        }
+        if (gid & 1u32) == 0u32 {
+            out_f[gid] = madd[f32](af, 1.0f32, 0.0f32)
+            out_d[gid] = madd[f64](ad, 1.0, 0.0)
+        } else {
+            out_f[gid] = af
+            out_d[gid] = @fma(ad, 1.0, 0.0)
+        }
+    }
+}
+
+fn main() -> i32 { return 0i32 }
+"""
+
+
 def build_spill_fsc() -> str:
     lines = [
         "// Copyright (c) 2026 Gavin (FSPL-1.0)",
@@ -136,11 +174,13 @@ def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
     return bytes(buf[:total_size])
 
 
-def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str) -> str:
+def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str, extra_flags=None) -> str:
     os.makedirs(out_dir, exist_ok=True)
     cmd = [ficshc, "-O2", f"--gpu={target_spec}", "--gpu-watchdog=1000000"]
     if target_spec.startswith("nvidia:"):
         cmd.append("--debug-gpu=verify")
+    if extra_flags:
+        cmd.extend(extra_flags)
     cmd.extend(["--gpu-emit-only", f"--gpu-emit-dir={out_dir}", src_path])
     cp = subprocess.run(cmd, capture_output=True, text=True)
     if cp.returncode != 0:
@@ -444,8 +484,30 @@ def test_subgroup_votes(ficshc, backend, tgt, tmp):
         assert got[base + 7] == exp_hf, f"{tgt} has[{g}]={got[base+7]} != {exp_hf}"
 
 
-def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, tmp: str) -> str:
-    """The seven suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
+def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
+    flags = ["--cpu=x86-64-v3"] if platform.machine() in ("x86_64", "AMD64") else []
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
+    mem = make_mem(backend)
+    n = 64
+    in_f_vals = [1.0 + 2.0 ** -12, -(1.0 + 2.0 ** -11)]
+    in_d_vals = [1.0 + 2.0 ** -27, -(1.0 + 2.0 ** -26)]
+    p_of = mem.alloc(n * 4, tag="out_f")
+    p_od = mem.alloc(n * 8, tag="out_d")
+    p_if = mem.alloc(8, struct.pack("<2f", *in_f_vals), tag="in_f")
+    p_id = mem.alloc(16, struct.pack("<2d", *in_d_vals), tag="in_d")
+    p_trap = mem.alloc(64, tag="trap")
+    args = pack_slice(p_of, n) + pack_slice(p_od, n) + pack_slice(p_if, 2) + pack_slice(p_id, 2) + struct.pack("<I", n)
+    run_bin(backend, bpath, "fma_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True, trap_addr=p_trap)
+    assert mem.read_u(p_trap, 4) == 0, f"{tgt} fma: unexpected trap"
+    got_f = struct.unpack(f"<{n}f", mem.read_bytes(p_of, n * 4))
+    got_d = struct.unpack(f"<{n}d", mem.read_bytes(p_od, n * 8))
+    for i in range(n):
+        assert got_f[i] == 2.0 ** -24, f"{tgt} fma f32[{i}] {got_f[i]!r} != {2.0 ** -24!r}"
+        assert got_d[i] == 2.0 ** -54, f"{tgt} fma f64[{i}] {got_d[i]!r} != {2.0 ** -54!r}"
+
+
+def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
+    """The eight suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
     test_scan_hist(ficshc, backend, tgt, tmp)
@@ -453,7 +515,8 @@ def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str
     test_strategy_b_trap(ficshc, backend, tgt, tmp)
     test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
     test_subgroup_votes(ficshc, backend, tgt, tmp)
-    return f"[SIM PASS] {backend}:{tgt:14s} (7/7 numerical & safety suites: 0 mismatches)"
+    test_fma_scalar(ficshc, backend, tgt, fma_src, tmp)
+    return f"[SIM PASS] {backend}:{tgt:14s} (8/8 numerical & safety suites: 0 mismatches)"
 
 
 def main() -> int:
@@ -474,16 +537,19 @@ def main() -> int:
         spill_src = os.path.join(tmp, "spill_stress.fsc")
         with open(spill_src, "w", encoding="utf-8") as f:
             f.write(build_spill_fsc())
+        fma_src = os.path.join(tmp, "fma_scalar.fsc")
+        with open(fma_src, "w", encoding="utf-8") as f:
+            f.write(FMA_SCALAR_FSC)
 
         work = [(b, t) for b, tl in (("amd", amd_list), ("nvidia", nv_list)) for t in tl]
         total_runs = 0
         if args.jobs <= 1:
             for backend, tgt in work:
-                print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, tmp))
-                total_runs += 7
+                print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
+                total_runs += 8
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
-                futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, tmp) for b, t in work]
+                futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
                 for (b, t), fu in zip(work, futs):
                     try:
                         print(fu.result())
@@ -492,7 +558,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 7
+                    total_runs += 8
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0

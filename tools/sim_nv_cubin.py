@@ -562,7 +562,7 @@ def step_warp(w: WarpState, mem: SimMemory):
                 fa, fb = u32_to_f32(w.rd_gpr(l, s0)), u32_to_f32(w.rd_gpr(l, s1))
                 if mnem == "FADD": r = fa + (-fb if s1_neg else fb)
                 elif mnem == "FMUL": r = fa * fb
-                elif mnem == "FFMA": r = fa * fb + u32_to_f32(w.rd_gpr(l, s2))
+                elif mnem == "FFMA": r = math.fma(fa, fb, u32_to_f32(w.rd_gpr(l, s2)))
                 else: r = fb if math.isnan(fa) else (fa if math.isnan(fb) else (max(fa, fb) if is_max else min(fa, fb)))
                 w.wr_gpr(l, d, f32_to_u32(r))
         elif mnem == "FSETP":
@@ -584,7 +584,7 @@ def step_warp(w: WarpState, mem: SimMemory):
                     r = fa * u64_to_f64(w.rd_gpr64(l, s1))
                 else:
                     fb = u64_to_f64(w.rd_gpr64(l, s1)); fc = u64_to_f64(w.rd_gpr64(l, s2))
-                    r = fa * (-fb if s1_neg else fb) + fc
+                    r = math.fma(fa, -fb if s1_neg else fb, fc)
                 w.wr_gpr64(l, d, f64_to_u64(r))
         elif mnem == "DSETP":
             fcmp = bits(word, 76, 4); pdst = bits(word, 81, 3)
@@ -796,7 +796,7 @@ def step_warp(w: WarpState, mem: SimMemory):
                 fa, fb = u32_to_f32(w.rd_gpr(l, s0)), u32_to_f32(w.rd_gpr(l, s1))
                 if mnem == "FADD": r = fa + (-fb if s1_neg else fb)
                 elif mnem == "FMUL": r = fa * fb
-                elif mnem == "FFMA": r = fa * fb + u32_to_f32(w.rd_gpr(l, s2))
+                elif mnem == "FFMA": r = math.fma(fa, fb, u32_to_f32(w.rd_gpr(l, s2)))
                 else: r = fb if math.isnan(fa) else (fa if math.isnan(fb) else (max(fa, fb) if is_max else min(fa, fb)))
                 w.wr_gpr(l, d, f32_to_u32(r))
         elif mnem == "FSETP":
@@ -811,7 +811,7 @@ def step_warp(w: WarpState, mem: SimMemory):
                 fa, fb = u64_to_f64(w.rd_gpr64(l, s0)), u64_to_f64(w.rd_gpr64(l, s1))
                 if mnem == "DADD": r = fa + (-fb if s1_neg else fb)
                 elif mnem == "DMUL": r = fa * fb
-                else: r = fa * (-fb if s1_neg else fb) + u64_to_f64(w.rd_gpr64(l, s2))
+                else: r = math.fma(fa, -fb if s1_neg else fb, u64_to_f64(w.rd_gpr64(l, s2)))
                 w.wr_gpr64(l, d, f64_to_u64(r))
         elif mnem == "DSETP":
             pdst = bits(w64, 3, 3); fcmp = bits(w64, 48, 4)

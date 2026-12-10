@@ -1029,7 +1029,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 fa = u32_to_f32(w.read_lane32(specs[1], l, True))
                 fb = u32_to_f32(w.read_lane32(specs[2], l, True))
                 fc = u32_to_f32(w.read_lane32(specs[0] if base == "v_fmac_f32" else specs[3], l, True))
-                w.write_lane32(specs[0], l, f32_to_u32(fa * fb + fc))
+                w.write_lane32(specs[0], l, f32_to_u32(math.fma(fa, fb, fc)))
     elif base in ("v_add_f64", "v_mul_f64", "v_min_f64", "v_max_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
@@ -1046,7 +1046,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
                 fb = u64_to_f64(w.read_lane64(specs[2], l, True, True))
                 fc = u64_to_f64(w.read_lane64(specs[3], l, True, True))
-                w.write_lane64(specs[0], l, f64_to_u64(fa * fb + fc))
+                w.write_lane64(specs[0], l, f64_to_u64(math.fma(fa, fb, fc)))
     elif base == "v_rcp_f32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
