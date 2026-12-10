@@ -610,6 +610,302 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
     sys_munmap(pend_t as *u8, align_up(256 * sizeof(i64), 4096))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// --gpu-emit-only: unified artifact writer (C4 + C5)
+//
+// Backends only populate their blob tables; gpu_emit_artifacts() names and writes every artifact once, guarantees
+// case-insensitive distinct paths, enforces single-file `-o` vs directory destinations, and creates missing parent
+// directories for `--gpu-emit-dir=<dir>` and `-o <dir>/`.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const GPU_EMIT_PATH_MAX = 512
+
+fn gpu_emit_fold(c: u8) -> u8 {
+    if c >= ('A' as u8) && c <= ('Z' as u8) { return c + 32u8 }
+    return c
+}
+
+// ASCII case-insensitive equality so generated filenames cannot collide on Windows or macOS.
+fn gpu_emit_name_eq(a: *const u8, alen: i64, b: *const u8, blen: i64) -> bool {
+    if alen != blen { return false }
+    var i: i64 = 0
+    while i < alen {
+        if gpu_emit_fold(a[i]) != gpu_emit_fold(b[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn gpu_emit_lead_kernel() -> i64 {
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if gpu_is_kernel(fi) { return fi }
+        fi += 1
+    }
+    return -1
+}
+
+// Build `[dir/]name[.sfx].ext` into `dst`, checking the 511-byte limit; returns written length.
+fn gpu_emit_join(dst: *u8, dir: *const u8, dir_len: i64, name: *const u8, nlen: i64, sfx: *const u8, slen: i64, ext: *const u8) -> i64 {
+    let elen = cstr_len(ext)
+    var need = dir_len + nlen + elen + 8
+    if slen > 0 { need += slen + 1 }
+    if need >= GPU_EMIT_PATH_MAX {
+        die_msg("output path is too long for the GPU artifact (the limit is 511 bytes); use a shorter --gpu-emit-dir or -o path")
+    }
+    var pos: i64 = 0
+    if dir_len > 0 {
+        mem_copy(dst, dir, dir_len)
+        pos = dir_len
+        let last = dir[dir_len - 1]
+        if last != ('/' as u8) && last != ('\\' as u8) { dst[pos] = ('/' as u8); pos += 1 }
+    }
+    mem_copy(dst + pos, name, nlen); pos += nlen
+    if slen > 0 { dst[pos] = ('.' as u8); pos += 1; mem_copy(dst + pos, sfx, slen); pos += slen }
+    dst[pos] = ('.' as u8); pos += 1
+    mem_copy(dst + pos, ext, elen); pos += elen
+    dst[pos] = 0u8
+    return pos
+}
+
+fn gpu_emit_set_dest(dst: *u8, dir: *const u8, dir_len: i64, one_file: bool, stem: *const u8, slen: i64, sfx: *const u8, xlen: i64, ext: *const u8) -> i64 {
+    if one_file {
+        let olen = cstr_len(g_out_path)
+        if olen >= GPU_EMIT_PATH_MAX {
+            die_msg("output path is too long for the GPU artifact (the limit is 511 bytes); use a shorter --gpu-emit-dir or -o path")
+        }
+        mem_copy(dst, g_out_path, olen + 1)
+        return olen
+    }
+    return gpu_emit_join(dst, dir, dir_len, stem, slen, sfx, xlen, ext)
+}
+
+// Compute unique per-kernel SPIR-V stems, choosing the first free `_<n>` suffix when sanitized stems collide.
+fn gpu_emit_spv_stems(stems: *u8, lens: *i64, kn: *i64, k_cnt: i64) {
+    var ki: i64 = 0
+    while ki < k_cnt {
+        lens[ki] = gpu_pkg_sanitize_name(stems + ki * 256, 232, g_funcs[kn[ki]].name_ptr, g_funcs[kn[ki]].name_len)
+        ki += 1
+    }
+    let shared = mmap_alloc_buf(k_cnt, 1)
+    let done = mmap_alloc_buf(k_cnt, 1)
+    ki = 0
+    while ki < k_cnt {
+        shared[ki] = 0u8
+        done[ki] = 0u8
+        var kj: i64 = 0
+        while kj < k_cnt {
+            if kj != ki && gpu_emit_name_eq(stems + ki * 256, lens[ki], stems + kj * 256, lens[kj]) { shared[ki] = 1u8 }
+            kj += 1
+        }
+        if shared[ki] == 0u8 { done[ki] = 1u8 }
+        ki += 1
+    }
+    ki = 0
+    while ki < k_cnt {
+        if done[ki] == 0u8 {
+            var n: i64 = 0
+            while true {
+                var cand: [256]u8
+                mem_copy(&cand[0], stems + ki * 256, lens[ki])
+                cand[lens[ki]] = ('_' as u8)
+                var cl = lens[ki] + 1
+                cl += gpu_pkg_fmt_u64(&cand[cl], n)
+                var taken: bool = false
+                var kj: i64 = 0
+                while kj < k_cnt {
+                    if done[kj] != 0u8 && gpu_emit_name_eq(&cand[0], cl, stems + kj * 256, lens[kj]) { taken = true; break }
+                    kj += 1
+                }
+                if !taken {
+                    mem_copy(stems + ki * 256, &cand[0], cl + 1)
+                    lens[ki] = cl
+                    break
+                }
+                n += 1
+            }
+            done[ki] = 1u8
+        }
+        ki += 1
+    }
+    sys_munmap(shared, align_up(k_cnt, 4096))
+    sys_munmap(done, align_up(k_cnt, 4096))
+}
+
+fn gpu_emit_write(path: *const u8, data: *u8, len: i64) {
+    var b: Buf
+    b.data = data
+    b.len  = len
+    b.cap  = len
+    write_file_buf(path, &b, MODE_FILE)
+}
+
+fn gpu_emit_artifacts() {
+    let spv_n = g_spv_blob_cnt
+    let amd_n = g_amd_blob_cnt
+    let sass_n = g_nv_blob_cnt
+    let ptx_n = g_nv_ptx_blob_cnt
+    let n = spv_n + amd_n + sass_n + ptx_n
+    if n <= 0 { return }
+
+    var dir: *const u8 = null as *const u8
+    var dir_len: i64 = 0
+    var one_file: bool = false
+    var bad_o: bool = false
+    let has_dir = g_gpu_emit_dir != null && cstr_len(g_gpu_emit_dir) > 0
+    let has_o = g_out_path != null && cstr_len(g_out_path) > 0
+    if has_dir {
+        if has_o { die_msg("-o cannot be combined with --gpu-emit-dir; use --gpu-emit-dir=<dir> alone, or -o <dir>/") }
+        dir = g_gpu_emit_dir
+        dir_len = cstr_len(g_gpu_emit_dir)
+    } else if has_o {
+        let olen = cstr_len(g_out_path)
+        let last = g_out_path[olen - 1]
+        if last == ('/' as u8) || last == ('\\' as u8) {
+            dir = g_out_path
+            dir_len = olen
+        } else if n == 1 {
+            one_file = true
+        } else {
+            bad_o = true
+        }
+    }
+
+    let paths = mmap_alloc_buf(n * GPU_EMIT_PATH_MAX, 1)
+    let plens = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    var out: i64 = 0
+
+    if spv_n > 0 {
+        var v_cnt: i64 = 0
+        var bi: i64 = 0
+        while bi < spv_n {
+            var seen: bool = false
+            var bj: i64 = 0
+            while bj < bi { if g_spv_blobs[bj].vk_ver == g_spv_blobs[bi].vk_ver { seen = true }; bj += 1 }
+            if !seen { v_cnt += 1 }
+            bi += 1
+        }
+        if v_cnt <= 0 || (spv_n % v_cnt) != 0 {
+            gpu_ice("GPU artifact writer", -1, "SPIR-V blob count is not a multiple of Vulkan target count")
+        }
+        let k_cnt = spv_n / v_cnt
+        let kn = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+        bi = 0
+        while bi < k_cnt { kn[bi] = g_spv_blobs[bi].fn_idx; bi += 1 }
+        let stems = mmap_alloc_buf(k_cnt * 256, 1)
+        let slens = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+        gpu_emit_spv_stems(stems, slens, kn, k_cnt)
+        bi = 0
+        while bi < spv_n {
+            let ki = bi % k_cnt
+            var sfx: [8]u8
+            var sl: i64 = 0
+            if v_cnt > 1 {
+                sfx[0] = ('v' as u8); sfx[1] = ('k' as u8)
+                sl = 2 + gpu_pkg_fmt_u64(&sfx[2], g_spv_blobs[bi].vk_ver)
+            }
+            plens[out] = gpu_emit_set_dest(paths + out * GPU_EMIT_PATH_MAX, dir, dir_len, one_file,
+                stems + ki * 256, slens[ki], &sfx[0], sl, "spv")
+            out += 1
+            bi += 1
+        }
+        sys_munmap(kn as *u8, align_up(k_cnt * sizeof(i64), 4096))
+        sys_munmap(stems, align_up(k_cnt * 256, 4096))
+        sys_munmap(slens as *u8, align_up(k_cnt * sizeof(i64), 4096))
+    }
+
+    var lead: [256]u8
+    var lead_len: i64 = 0
+    let lfi = gpu_emit_lead_kernel()
+    if lfi >= 0 { lead_len = gpu_pkg_sanitize_name(&lead[0], 232, g_funcs[lfi].name_ptr, g_funcs[lfi].name_len) }
+
+    var bi: i64 = 0
+    while bi < amd_n {
+        var sfx: *const u8 = null as *const u8
+        var sl: i64 = 0
+        if amd_n > 1 { sfx = amd_arch_name(g_amd_blobs[bi].arch_id); sl = cstr_len(sfx) }
+        plens[out] = gpu_emit_set_dest(paths + out * GPU_EMIT_PATH_MAX, dir, dir_len, one_file,
+            &lead[0], lead_len, sfx, sl, "hsaco")
+        out += 1
+        bi += 1
+    }
+
+    var kind: i64 = 0
+    while kind < 2 {
+        var tn = sass_n
+        if kind == 1 { tn = ptx_n }
+        bi = 0
+        while bi < tn {
+            var tb: [32]u8
+            var arch: i64 = 0
+            var qual: i64 = 0
+            if kind == 0 { arch = g_nv_blobs[bi].arch_id; qual = g_nv_blobs[bi].qual }
+            else { arch = g_nv_ptx_blobs[bi].arch_id; qual = g_nv_ptx_blobs[bi].qual }
+            let tl = nv_format_target_name(arch, qual, &tb[0])
+            var sl: i64 = 0
+            if tn > 1 { sl = tl }
+            var ext = "cubin"
+            if kind == 1 { ext = "ptx" }
+            plens[out] = gpu_emit_set_dest(paths + out * GPU_EMIT_PATH_MAX, dir, dir_len, one_file,
+                &lead[0], lead_len, &tb[0], sl, ext)
+            out += 1
+            bi += 1
+        }
+        kind += 1
+    }
+
+    if bad_o {
+        var msg: [1024]u8
+        var mp = gpu_msg_put(&msg[0], 1024, 0, "-o names one file, but --gpu-emit-only produces ")
+        mp = gpu_msg_put_i64(&msg[0], 1024, mp, n)
+        mp = gpu_msg_put(&msg[0], 1024, mp, " artifacts (")
+        var q: i64 = 0
+        while q < n && q < 4 {
+            if q > 0 { mp = gpu_msg_put(&msg[0], 1024, mp, ", ") }
+            mp = gpu_msg_put(&msg[0], 1024, mp, paths + q * GPU_EMIT_PATH_MAX)
+            q += 1
+        }
+        if n > 4 { mp = gpu_msg_put(&msg[0], 1024, mp, ", ...") }
+        let _mp2 = gpu_msg_put(&msg[0], 1024, mp, "); write them to a directory with -o <dir>/ or --gpu-emit-dir=<dir>")
+        die_msg(&msg[0])
+    }
+
+    var i: i64 = 0
+    while i < n {
+        var j: i64 = 0
+        while j < i {
+            if gpu_emit_name_eq(paths + i * GPU_EMIT_PATH_MAX, plens[i], paths + j * GPU_EMIT_PATH_MAX, plens[j]) {
+                var msg: [1024]u8
+                var mp = gpu_msg_put(&msg[0], 1024, 0, "two GPU artifacts would be written to the same file: ")
+                let _mp2 = gpu_msg_put(&msg[0], 1024, mp, paths + i * GPU_EMIT_PATH_MAX)
+                die_msg(&msg[0])
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if dir_len > 0 { mkdir_p(dir) }
+
+    out = 0
+    bi = 0
+    while bi < spv_n { gpu_emit_write(paths + out * GPU_EMIT_PATH_MAX, g_spv_blobs[bi].bytes, g_spv_blobs[bi].byte_len); out += 1; bi += 1 }
+    bi = 0
+    while bi < amd_n { gpu_emit_write(paths + out * GPU_EMIT_PATH_MAX, g_amd_blobs[bi].bytes, g_amd_blobs[bi].byte_len); out += 1; bi += 1 }
+    bi = 0
+    while bi < sass_n { gpu_emit_write(paths + out * GPU_EMIT_PATH_MAX, g_nv_blobs[bi].bytes, g_nv_blobs[bi].byte_len); out += 1; bi += 1 }
+    bi = 0
+    while bi < ptx_n {
+        var wlen = g_nv_ptx_blobs[bi].byte_len
+        if wlen > 0 && g_nv_ptx_blobs[bi].bytes[wlen - 1] == 0u8 { wlen -= 1 }
+        gpu_emit_write(paths + out * GPU_EMIT_PATH_MAX, g_nv_ptx_blobs[bi].bytes, wlen)
+        out += 1
+        bi += 1
+    }
+    sys_munmap(paths, align_up(n * GPU_EMIT_PATH_MAX, 4096))
+    sys_munmap(plens as *u8, align_up(n * sizeof(i64), 4096))
+}
+
 fn gpu_pkg_lower_program() {
     if g_gpu_fn_cnt <= 0 { return }
     if g_spv_blob_cnt + g_amd_blob_cnt + g_nv_blob_cnt + g_nv_ptx_blob_cnt <= 0 {
