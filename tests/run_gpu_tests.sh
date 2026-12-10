@@ -51,6 +51,7 @@ SUITE=(
     "phase3b:$ROOT/tests/test_gpu_phase3b.sh $FICSHC"
     "phase4:$ROOT/tests/test_gpu_phase4.sh $FICSHC"
     "c3-debug-flags:$ROOT/tests/gpu/test_c3_debug_flags.sh $FICSHC"
+    "f6-diag-lint:$ROOT/tests/gpu/test_f6_diag_lint.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
