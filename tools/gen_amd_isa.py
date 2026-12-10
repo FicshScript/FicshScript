@@ -183,6 +183,54 @@ def render_fsc(data):
         "}",
         "",
     ])
+
+    # Per-generation LLVM mnemonics (first token of asm / asm9 / asm10 / asm12), packed NUL-separated
+    # and deduplicated, for --debug-gpu=asm. Offsets index AMD_OP_MNEM_STR.
+    blob = []
+    offs = {}
+    pos = 0
+
+    def intern(m):
+        nonlocal pos
+        if m not in offs:
+            offs[m] = pos
+            blob.append(m)
+            pos += len(m) + 1
+        return offs[m]
+
+    rows = []
+    for op in ops:
+        g9 = intern(op.get("asm9", op["asm"]).split()[0])
+        g10 = intern(op.get("asm10", op["asm"]).split()[0])
+        g11 = intern(op["asm"].split()[0])
+        g12 = intern(op.get("asm12", op["asm"]).split()[0])
+        rows.append((g9, g10, g11, g12, op["name"]))
+    lines.append("// Per-generation LLVM mnemonics (first token of the overlay's asm/asm9/asm10/asm12), for --debug-gpu=asm")
+    lines.append("const AMD_OP_MNEM_STR = \"" + "".join(m + "\\0" for m in blob) + "\"")
+    lines.append("")
+    lines.append("struct AmdOpMnem {")
+    lines.append("    g9: i64,")
+    lines.append("    g10: i64,")
+    lines.append("    g11: i64,")
+    lines.append("    g12: i64,")
+    lines.append("}")
+    lines.append("")
+    lines.append("const AMD_OP_MNEM: [AMD_OP_COUNT]AmdOpMnem = [")
+    for g9, g10, g11, g12, nm in rows:
+        lines.append(f"    AmdOpMnem {{ g9: {g9}, g10: {g10}, g11: {g11}, g12: {g12} }}, // {nm}")
+    lines.extend([
+        "]",
+        "",
+        "fn amd_op_mnem(op: i64, isa_gen: i64) -> *const u8 {",
+        "    if op < 0 || op >= AMD_OP_COUNT { return \"<pseudo>\" }",
+        "    var off = AMD_OP_MNEM[op].g11",
+        "    if isa_gen == 9 { off = AMD_OP_MNEM[op].g9 }",
+        "    else if isa_gen == 10 { off = AMD_OP_MNEM[op].g10 }",
+        "    else if isa_gen == 12 { off = AMD_OP_MNEM[op].g12 }",
+        "    return AMD_OP_MNEM_STR + off",
+        "}",
+        "",
+    ])
     return "\n".join(lines)
 
 

@@ -1,0 +1,219 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - AMDGPU listing for --debug-gpu=asm
+//
+// Prints the final post-RA, post-waitcnt GpuMirFn the encoder consumed, one line per instruction, in LLVM
+// syntax with per-generation mnemonics from isa_tables.fsc and the exact encoded dwords from the code buffer.
+
+import core.config
+import core.mem_io
+import core.diag
+import gpu_ra.state as gpu_ra_state
+import gpu_ra.verify as gpu_ra_verify
+import amdgpu.isa_tables
+import gpu_ir.asm_text
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn amd_asm_reg(b: *Buf, kind: i64, val: i64, width: i64, isa_gen: i64, wave: i64) {
+    if kind == GOP_NONE { at_cstr(b, "off"); return }
+    if kind == GOP_IMM {
+        let s32 = ((val & 0xFFFFFFFF) << 32) >> 32
+        if s32 >= -16 && s32 <= 64 { at_dec(b, s32) } else { at_hex(b, (val & 0xFFFFFFFF) as u64) }
+        return
+    }
+    if kind == GOP_LABEL { at_cstr(b, "BB"); at_dec(b, val); return }
+    if kind == GOP_PHYS_S {
+        let r = val & 0x7F
+        if r == 124 { at_cstr(b, "null"); return }
+        if r == 106 { if width == 2 || wave == 64 { at_cstr(b, "vcc") } else { at_cstr(b, "vcc_lo") }; return }
+        if r == 126 { if width == 2 || wave == 64 { at_cstr(b, "exec") } else { at_cstr(b, "exec_lo") }; return }
+        if width <= 1 { at_ch(b, 's' as i64); at_dec(b, r); return }
+        at_cstr(b, "s["); at_dec(b, r); at_ch(b, ':' as i64); at_dec(b, r + width - 1); at_ch(b, ']' as i64)
+        return
+    }
+    if kind == GOP_PHYS_V {
+        let r = val & 0xFF
+        if width <= 1 { at_ch(b, 'v' as i64); at_dec(b, r); return }
+        at_cstr(b, "v["); at_dec(b, r); at_ch(b, ':' as i64); at_dec(b, r + width - 1); at_ch(b, ']' as i64)
+        return
+    }
+    at_cstr(b, "<vreg>")
+}
+
+fn amd_asm_src(b: *Buf, inst: *const GpuMirInst, slot: i64, isa_gen: i64, wave: i64) {
+    let w = gv_op_src_width_gen(inst, slot, isa_gen)
+    if slot == 0 { amd_asm_reg(b, inst.sk0, inst.s0, w, isa_gen, wave) }
+    else if slot == 1 { amd_asm_reg(b, inst.sk1, inst.s1, w, isa_gen, wave) }
+    else { amd_asm_reg(b, inst.sk2, inst.s2, w, isa_gen, wave) }
+}
+
+fn amd_asm_dst(b: *Buf, inst: *const GpuMirInst, isa_gen: i64, wave: i64) {
+    amd_asm_reg(b, inst.dst_kind, inst.dst, gv_op_dst_width_gen(inst.op, isa_gen), isa_gen, wave)
+}
+
+fn amd_asm_waitcnt(b: *Buf, imm: i64, isa_gen: i64) {
+    var vm: i64 = 0; var lg: i64 = 0; var ex: i64 = 0
+    var vm_max: i64 = 63; var lg_max: i64 = 63
+    if isa_gen == 9 || isa_gen == 10 {
+        vm = (imm & 15) | (((imm >> 14) & 3) << 4); ex = (imm >> 4) & 7
+        if isa_gen == 9 { lg = (imm >> 8) & 15; lg_max = 15 } else { lg = (imm >> 8) & 63 }
+    } else {
+        vm = (imm >> 10) & 63; lg = (imm >> 4) & 63; ex = imm & 7
+    }
+    var any = false
+    if vm < vm_max { at_cstr(b, "vmcnt("); at_dec(b, vm); at_ch(b, ')' as i64); any = true }
+    if ex < 7 { if any { at_ch(b, ' ' as i64) }; at_cstr(b, "expcnt("); at_dec(b, ex); at_ch(b, ')' as i64); any = true }
+    if lg < lg_max { if any { at_ch(b, ' ' as i64) }; at_cstr(b, "lgkmcnt("); at_dec(b, lg); at_ch(b, ')' as i64); any = true }
+    if !any { at_hex(b, imm as u64) }
+}
+
+fn amd_asm_mem_tail(b: *Buf, inst: *const GpuMirInst) {
+    if inst.imm != 0 { at_cstr(b, " offset:"); at_dec(b, inst.imm) }
+    if (inst.flags & GMIR_F_GLC) != 0 { at_cstr(b, " glc") }
+    if (inst.flags & GMIR_F_SLC) != 0 { at_cstr(b, " slc") }
+}
+
+fn amd_asm_operands(b: *Buf, f: *const GpuMirFn, inst: *const GpuMirInst, isa_gen: i64, wave: i64) {
+    let op = inst.op
+    let fmt = amd_op_fmt(op)
+    if fmt == AMD_FMT_SOP2 || fmt == AMD_FMT_VOP2 || fmt == AMD_FMT_VOP3 || fmt == AMD_FMT_VOP3B ||
+       fmt == AMD_FMT_VOP3_CMP || fmt == AMD_FMT_VOP3P || fmt == AMD_FMT_SOP1 || fmt == AMD_FMT_VOP1 {
+        if op == AmdOp.S_BARRIER_SIGNAL { at_cstr(b, "-1"); return }
+        amd_asm_dst(b, inst, isa_gen, wave)
+        if fmt == AMD_FMT_VOP3B { at_cstr(b, ", "); amd_asm_reg(b, inst.dst2_kind, inst.dst2, 1, isa_gen, wave) }
+        if inst.sk0 != GOP_NONE { at_cstr(b, ", "); amd_asm_src(b, inst, 0, isa_gen, wave) }
+        if inst.sk1 != GOP_NONE { at_cstr(b, ", "); amd_asm_src(b, inst, 1, isa_gen, wave) }
+        if inst.sk2 != GOP_NONE { at_cstr(b, ", "); amd_asm_src(b, inst, 2, isa_gen, wave) }
+        if op == AmdOp.V_CNDMASK_B32 { if wave == 64 { at_cstr(b, ", vcc") } else { at_cstr(b, ", vcc_lo") } }
+        return
+    }
+    if fmt == AMD_FMT_SOPK {
+        if inst.dst_kind == GOP_PHYS_S { amd_asm_dst(b, inst, isa_gen, wave) } else { at_cstr(b, "null") }
+        at_cstr(b, ", "); at_hex(b, (inst.imm & 0xFFFF) as u64)
+        return
+    }
+    if fmt == AMD_FMT_SOPC {
+        amd_asm_src(b, inst, 0, isa_gen, wave); at_cstr(b, ", "); amd_asm_src(b, inst, 1, isa_gen, wave)
+        return
+    }
+    if fmt == AMD_FMT_SOPP {
+        if op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ {
+            let t = inst.imm
+            at_cstr(b, "BB"); at_dec(b, t)
+            if t >= 0 && t < f.bb_cnt { at_cstr(b, " (+"); at_hex(b, f.bbs[t].byte_off as u64); at_ch(b, ')' as i64) }
+            return
+        }
+        if op == AmdOp.S_WAITCNT { amd_asm_waitcnt(b, inst.imm, isa_gen); return }
+        if op == AmdOp.S_ENDPGM || op == AmdOp.S_BARRIER || op == AmdOp.S_BARRIER_WAIT || op == AmdOp.S_CODE_END { return }
+        if op >= AmdOp.S_WAIT_LOADCNT && op <= AmdOp.S_WAIT_KMCNT { at_hex(b, (inst.imm & 0x3F) as u64); return }
+        at_hex(b, (inst.imm & 0xFFFF) as u64)
+        return
+    }
+    if fmt == AMD_FMT_SMEM {
+        if op == AmdOp.S_GL1_INV || op == AmdOp.S_DCACHE_WB { return }
+        amd_asm_dst(b, inst, isa_gen, wave); at_cstr(b, ", ")
+        amd_asm_reg(b, GOP_PHYS_S, inst.s0 & 0x7E, 2, isa_gen, wave); at_cstr(b, ", ")
+        at_hex(b, inst.imm as u64)
+        return
+    }
+    if fmt == AMD_FMT_GLOBAL || fmt == AMD_FMT_SCRATCH {
+        let is_atomic = op == AmdOp.GLOBAL_ATOMIC_CMPSWAP_B32 || (op >= AmdOp.GLOBAL_ATOMIC_SWAP_B32 && op <= AmdOp.GLOBAL_ATOMIC_ADD_U64)
+        let is_store = (inst.flags & GMIR_F_IS_MEM_ST) != 0
+        if is_atomic {
+            if inst.dst_kind == GOP_PHYS_V { amd_asm_dst(b, inst, isa_gen, wave); at_cstr(b, ", ") }
+            amd_asm_src(b, inst, 0, isa_gen, wave); at_cstr(b, ", "); amd_asm_src(b, inst, 1, isa_gen, wave)
+            at_cstr(b, ", "); amd_asm_src(b, inst, 2, isa_gen, wave)
+        } else if is_store {
+            // vaddr, vdata, saddr (scratch: vaddr|off, vdata, off)
+            amd_asm_src(b, inst, 1, isa_gen, wave); at_cstr(b, ", "); amd_asm_src(b, inst, 0, isa_gen, wave)
+            at_cstr(b, ", ")
+            if fmt == AMD_FMT_SCRATCH { at_cstr(b, "off") } else { amd_asm_src(b, inst, 2, isa_gen, wave) }
+        } else {
+            amd_asm_dst(b, inst, isa_gen, wave); at_cstr(b, ", "); amd_asm_src(b, inst, 0, isa_gen, wave)
+            at_cstr(b, ", ")
+            if fmt == AMD_FMT_SCRATCH { at_cstr(b, "off") } else { amd_asm_src(b, inst, 1, isa_gen, wave) }
+        }
+        amd_asm_mem_tail(b, inst)
+        return
+    }
+    if fmt == AMD_FMT_DS {
+        var first = true
+        if inst.dst_kind == GOP_PHYS_V { amd_asm_dst(b, inst, isa_gen, wave); first = false }
+        var s: i64 = 0
+        while s < 3 {
+            var k = inst.sk0
+            if s == 1 { k = inst.sk1 } else if s == 2 { k = inst.sk2 }
+            if k != GOP_NONE {
+                if !first { at_cstr(b, ", ") }
+                amd_asm_src(b, inst, s, isa_gen, wave); first = false
+            }
+            s += 1
+        }
+        let o0 = inst.imm & 0xFF
+        let o1 = (inst.imm >> 8) & 0xFF
+        if inst.imm != 0 { at_cstr(b, " offset:"); at_dec(b, o0 | (o1 << 8)) }
+        return
+    }
+}
+
+// Print one kernel for one AMD target. code/code_len: the final (patched) bytes; inst_off: per-inst offsets.
+fn amd_asm_print_fn(kname: *const u8, klen: i64, arch_idx: i64, f: *GpuMirFn, code: *const u8, code_len: i64, inst_off: *const i64) {
+    let arch = &AMD_ARCH_TABLE[arch_idx]
+    let isa_gen = arch.isa_gen
+    let wave = arch.wave_size
+    var b: Buf
+    buf_init(&b, 8192)
+    at_cstr(&b, "=== GPU ASM: "); at_str(&b, kname, klen); at_cstr(&b, " [amd "); at_cstr(&b, amd_arch_name(arch_idx))
+    at_cstr(&b, "] wave"); at_dec(&b, wave)
+    at_cstr(&b, " vgprs="); at_dec(&b, f.max_vgpr_used); at_cstr(&b, " sgprs="); at_dec(&b, f.max_sgpr_used)
+    at_cstr(&b, " lds="); at_dec(&b, f.lds_bytes); at_cstr(&b, " scratch="); at_dec(&b, f.scratch_bytes)
+    at_cstr(&b, " code="); at_dec(&b, code_len); at_cstr(&b, " bytes ===\n")
+    var bi: i64 = 0
+    while bi < f.bb_cnt {
+        at_cstr(&b, "BB"); at_dec(&b, bi); at_cstr(&b, ":\n")
+        var idx = f.bbs[bi].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            let ls = b.len
+            at_cstr(&b, "    "); at_cstr(&b, amd_op_mnem(inst.op, isa_gen))
+            let ms = b.len
+            at_ch(&b, ' ' as i64)
+            amd_asm_operands(&b, f, inst, isa_gen, wave)
+            if b.len == ms + 1 { b.len = ms }
+            // "// offset: dwords" comment, like llvm-objdump
+            let off = inst_off[2 * idx]
+            let end = inst_off[2 * idx + 1]
+            at_pad(&b, ls, 56); at_cstr(&b, "// "); at_hexw(&b, off as u64, 6, true); at_ch(&b, ':' as i64)
+            var p = off
+            while p + 4 <= end && p + 4 <= code_len {
+                at_ch(&b, ' ' as i64)
+                at_hexw(&b, ((code + p) as *const u32)[0] as u64, 8, true)
+                p += 4
+            }
+            at_ch(&b, '\n' as i64)
+            idx = inst.next
+        }
+        bi += 1
+    }
+    var tgt: [64]u8
+    let aname = amd_arch_name(arch_idx)
+    let alen = cstr_len(aname)
+    mem_copy(&tgt[0], "amd-", 4)
+    if alen + 5 <= 64 { mem_copy(&tgt[4], aname, alen + 1) } else { tgt[4] = 0u8 }
+    at_flush_named(&b, kname, klen, &tgt[0])
+    sys_munmap(b.data, b.cap)
+}
