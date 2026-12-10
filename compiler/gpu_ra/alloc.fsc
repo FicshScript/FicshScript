@@ -10,6 +10,7 @@
 import core.config
 import core.mem_io
 import core.diag
+import gpu_ir.state as gpu_ir_state
 import gpu_ra.state as gpu_ra_state
 import gpu_ra.verify as gpu_ra_verify
 import amdgpu.isa_tables
@@ -37,6 +38,8 @@ struct GraCopyEdge {
 struct GraCtx {
     f: *GpuMirFn,
     td: *GpuTargetDesc,
+    fi: i64,
+    sm: GpuSgprMap,
     words_per_bb: i64,
     live_in: *u64,
     live_out: *u64,
@@ -382,8 +385,7 @@ fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
     }
 
     var pool: *u64 = &ctx.s_busy[0]
-    var limit = td.max_sgprs - 8 // reserve top 8 SGPRs (s98..s105) for scratch/ABI temps
-    if g_gpu_watchdog_iters > 0 && limit > 97 { limit = 97 } // keep s97 exclusive for watchdog counter
+    var limit = ctx.sm.pool_end // GpuSgprMap: the spill/copy temps and the watchdog counter lie above the pool
     var min_start = f.user_sgprs + f.sys_sgprs
     if alloc_vgpr {
         pool = &ctx.v_busy[0]
@@ -500,6 +502,28 @@ fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
     }
 
     sys_munmap(order as *u8, align_up(vc * sizeof(i64), 4096))
+}
+
+// Every SGPR the linear scan assigned must lie inside the pool [ABI SGPRs, pool_end) and off the long-branch pair:
+// the spill/copy temps, EXEC save and watchdog counter above the pool are written without regard to live values.
+fn gra_check_sgpr_pool(ctx: *GraCtx) {
+    let f = ctx.f
+    let lo = f.user_sgprs + f.sys_sgprs
+    let rp = ctx.td.sgpr_resv_p1 - 1
+    var v: i64 = 0
+    while v < f.vreg_cnt {
+        let vr = &f.vregs[v]
+        if !grc_is_vgpr(vr.rc) && vr.phys >= 0 {
+            let w = grc_width(vr.rc, ctx.td.wave_size)
+            if vr.phys < lo || vr.phys + w > ctx.sm.pool_end {
+                gpu_ice("AMD register allocator", ctx.fi, "an SGPR was assigned outside the allocatable pool (it overlaps the ABI SGPRs, the spill temps or the watchdog counter)")
+            }
+            if rp >= 0 && vr.phys < rp + 2 && rp < vr.phys + w {
+                gpu_ice("AMD register allocator", ctx.fi, "an SGPR was assigned to the pair reserved for long branches")
+            }
+        }
+        v += 1
+    }
 }
 
 fn gra_emit_phys_copy(f: *GpuMirFn, anchor: i64, rc: i64, dst_phys: i64, src_kind: i64, src_val: i64, is_sgpr: bool) {
@@ -775,7 +799,7 @@ fn gra_emit_spill_load_before(f: *GpuMirFn, anchor: i64, rc: i64, dst_phys: i64,
     gmir_insert_before(f, anchor, dr)
 }
 
-fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc) {
+fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc, sm: *GpuSgprMap, fi: i64) {
     let orig_bc = f.bb_cnt
     var sb: i64 = 0
     while sb < orig_bc {
@@ -940,7 +964,11 @@ fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc) {
                                 if e.src_spill < 0 && e.src_kind == dst_k && e.src_val >= 0 {
                                     gra_emit_spill_store_at(f, anchor, true, e.rc, e.src_val, e.dst_spill, want_s, f.vtop - 1)
                                 } else {
-                                    var tp: i64 = f.vtop - 8; if want_s { tp = 94 }
+                                    var tp: i64 = f.vtop - 8
+                                    if want_s {
+                                        tp = sm.tmp
+                                        if grc_width(e.rc, td.wave_size) > 2 { gpu_ice("AMD register allocator", fi, "SGPR phi wider than 64 bits copied between spill slots") }
+                                    }
                                     if e.src_spill >= 0 {
                                         gra_emit_spill_load_before(f, anchor, e.rc, tp, e.src_spill, want_s, f.vtop - 1)
                                     } else {
@@ -966,7 +994,11 @@ fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc) {
                             let src_s = !grc_is_vgpr(edges[cyc_i].rc)
                             let cw = grc_width(edges[cyc_i].rc, td.wave_size)
                             var tmp_p = f.spill_tmp_v
-                            if src_s { tmp_p = f.spill_tmp_s - cw + 1; if tmp_p < 96 { tmp_p = 96 }; f.has_spill_tmp_s = 1 }
+                            if src_s {
+                                // GpuSgprMap.tmp2: disjoint from the spill-to-spill copy temp (tmp) and the EXEC save
+                                if cw > 2 { gpu_ice("AMD register allocator", fi, "SGPR phi copy cycle wider than 64 bits") }
+                                tmp_p = sm.tmp2; f.has_spill_tmp_s = 1
+                            }
                             else { tmp_p = f.spill_tmp_v - cw + 1; if tmp_p < f.vtop - 8 { tmp_p = f.vtop - 8 }; f.has_spill_tmp_v = 1 }
                             if edges[cyc_i].src_spill >= 0 {
                                 gra_emit_spill_load_before(f, anchor, edges[cyc_i].rc, tmp_p, edges[cyc_i].src_spill, src_s, f.vtop - 1)
@@ -1002,7 +1034,26 @@ fn gra_lower_edge_phis(f: *GpuMirFn, td: *GpuTargetDesc) {
     }
 }
 
-fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
+@inline(always)
+fn gra_phys_kind(f: *GpuMirFn, kind: i64, val: i64) -> i64 {
+    if kind != GOP_VREG { return kind }
+    if grc_is_vgpr(f.vregs[val].rc) { return GOP_PHYS_V }
+    return GOP_PHYS_S
+}
+
+// Reload temp for one spilled SGPR source of the current instruction: GpuSgprMap [tmp, exec_save), pairs and wider
+// even-aligned (a 64-bit SGPR operand must start on an even SGPR).
+fn gra_sgpr_reload_slot(sm: *GpuSgprMap, next: *i64, lw: i64, fi: i64) -> i64 {
+    var tp = next[0]
+    if lw >= 2 { tp = align_up(tp, 2) }
+    if tp + lw > sm.exec_save {
+        gpu_ice("AMD register allocator", fi, "the spilled SGPR sources of one instruction do not fit in the reload temps")
+    }
+    next[0] = tp + lw
+    return tp
+}
+
+fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc, sm: *GpuSgprMap, fi: i64) {
     // Rewrite every GOP_VREG operand to GOP_PHYS_S/GOP_PHYS_V; materialize scratch reloads/stores for spilled vregs.
     var b: i64 = 0
     while b < f.bb_cnt {
@@ -1010,11 +1061,18 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
         while idx >= 0 {
             let nxt = f.insts[idx].next
 
-            // Handle GOP_VREG uses: reload into temp slots (v[vtop-8..vtop-2] / s94..s99) if spilled
+            // Handle GOP_VREG uses: reload into temp slots (v[vtop-8..vtop-2] / GpuSgprMap [tmp, exec_save)) if spilled
             var reload_slot_v: i64 = f.vtop - 8
-            var reload_slot_s: i64 = 94
+            var reload_slot_s: i64 = sm.tmp
             var wide_rc: i64 = GRC_SGPR
             var _wr_tmp: i64 = 0
+            var dst_s_end: i64 = -1 // end of the SGPR temp a spilled dst was written to
+            // Operand widths as the instruction reads them once its vregs are physical (a 64-bit SGPR operand such as
+            // a wave64 lane mask or a saddr base is only recognized as such through its register kind).
+            var probe = f.insts[idx]
+            probe.sk0 = gra_phys_kind(f, probe.sk0, probe.s0)
+            probe.sk1 = gra_phys_kind(f, probe.sk1, probe.s1)
+            probe.sk2 = gra_phys_kind(f, probe.sk2, probe.s2)
 
             // Src0
             if f.insts[idx].sk0 == GOP_VREG {
@@ -1024,7 +1082,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     if is_s { f.insts[idx].sk0 = GOP_PHYS_S } else { f.insts[idx].sk0 = GOP_PHYS_V }
                     f.insts[idx].s0 = vr.phys + f.insts[idx].s0_sub
                 } else {
-                    let op_w = gv_op_src_width_gen(&f.insts[idx], 0, td.wave_size)
+                    let op_w = gv_op_src_width_gen(&probe, 0, td.wave_size)
                     wide_rc = vr.rc; _wr_tmp = f.insts[idx].s0_sub
                     if f.insts[idx].aux < 2 && op_w < 2 {
                         if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
@@ -1033,7 +1091,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
-                        let tp = reload_slot_s; reload_slot_s += lw
+                        let tp = gra_sgpr_reload_slot(sm, &reload_slot_s, lw, fi)
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, f.vtop - 1)
                         f.insts[idx].sk0 = GOP_PHYS_S; f.insts[idx].s0 = tp + (f.insts[idx].s0_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
@@ -1055,7 +1113,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     if is_s { f.insts[idx].sk1 = GOP_PHYS_S } else { f.insts[idx].sk1 = GOP_PHYS_V }
                     f.insts[idx].s1 = vr.phys + f.insts[idx].s1_sub
                 } else {
-                    let op_w = gv_op_src_width_gen(&f.insts[idx], 1, td.wave_size)
+                    let op_w = gv_op_src_width_gen(&probe, 1, td.wave_size)
                     wide_rc = vr.rc; _wr_tmp = f.insts[idx].s1_sub
                     if f.insts[idx].aux < 2 && op_w < 2 {
                         if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
@@ -1064,7 +1122,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
-                        let tp = reload_slot_s; reload_slot_s += lw
+                        let tp = gra_sgpr_reload_slot(sm, &reload_slot_s, lw, fi)
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, f.vtop - 1)
                         f.insts[idx].sk1 = GOP_PHYS_S; f.insts[idx].s1 = tp + (f.insts[idx].s1_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
@@ -1086,7 +1144,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     if is_s { f.insts[idx].sk2 = GOP_PHYS_S } else { f.insts[idx].sk2 = GOP_PHYS_V }
                     f.insts[idx].s2 = vr.phys + f.insts[idx].s2_sub
                 } else {
-                    let op_w = gv_op_src_width_gen(&f.insts[idx], 2, td.wave_size)
+                    let op_w = gv_op_src_width_gen(&probe, 2, td.wave_size)
                     wide_rc = vr.rc; _wr_tmp = f.insts[idx].s2_sub
                     if f.insts[idx].aux < 2 && op_w < 2 {
                         if is_s { wide_rc = GRC_SGPR } else { wide_rc = GRC_VGPR }
@@ -1095,7 +1153,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     }
                     let lw = grc_width(wide_rc, td.wave_size)
                     if is_s {
-                        let tp = reload_slot_s; reload_slot_s += lw
+                        let tp = gra_sgpr_reload_slot(sm, &reload_slot_s, lw, fi)
                         gra_emit_spill_load_before(f, idx, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, f.vtop - 1)
                         f.insts[idx].sk2 = GOP_PHYS_S; f.insts[idx].s2 = tp + (f.insts[idx].s2_sub - _wr_tmp)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
@@ -1126,7 +1184,11 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                         _wr_tmp = 0
                     }
                     if is_s {
-                        let tp: i64 = 94
+                        let lw_d = grc_width(wide_rc, td.wave_size)
+                        var tp = sm.tmp
+                        if lw_d > 2 { tp = align_up(sm.tmp, 4) } // 128-bit SGPR destinations are 4-aligned
+                        if tp + lw_d > sm.exec_save { gpu_ice("AMD register allocator", fi, "spilled SGPR destination does not fit in the spill temps") }
+                        dst_s_end = tp + lw_d
                         f.insts[idx].dst_kind = GOP_PHYS_S; f.insts[idx].dst = tp + (f.insts[idx].d_sub - _wr_tmp)
                         gra_emit_spill_store_at(f, idx, false, wide_rc, tp, vr.spill_off + _wr_tmp * 4, true, f.vtop - 1)
                         f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
@@ -1148,7 +1210,8 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
                     if is_s { f.insts[idx].dst2_kind = GOP_PHYS_S } else { f.insts[idx].dst2_kind = GOP_PHYS_V }
                     f.insts[idx].dst2 = vr.phys
                 } else {
-                    let tp: i64 = 100
+                    let tp = sm.tmp2
+                    if dst_s_end > tp { gpu_ice("AMD register allocator", fi, "spilled carry/lane-mask destination overlaps the spilled destination's temp") }
                     f.insts[idx].dst2_kind = GOP_PHYS_S; f.insts[idx].dst2 = tp
                     gra_emit_spill_store_at(f, idx, false, vr.rc, tp, vr.spill_off, true, f.vtop - 1)
                     f.has_spill_tmp_s = 1; f.has_spill_tmp_v = 1
@@ -1174,7 +1237,7 @@ fn gra_rewrite_vregs_and_spills(f: *GpuMirFn, td: *GpuTargetDesc) {
     }
 }
 
-fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc) {
+fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc, fi: i64) {
     gmir_rebuild_preds(f)
     f.vtop = td.max_vgprs
     f.spill_tmp_v = f.vtop - 6
@@ -1184,15 +1247,20 @@ fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc) {
     var ctx: GraCtx
     ctx.f = f
     ctx.td = td
+    ctx.fi = fi
+    // The pool shrinks for the watchdog counter whenever --gpu-watchdog is on (also in kernels without loops)
+    gpu_amd_sgpr_map(&ctx.sm, td.max_sgprs, g_gpu_watchdog_iters > 0)
+    f.spill_tmp_s = ctx.sm.exec_save
     ctx.act_vreg = mmap_alloc_buf(init_vreg_cnt + 16, sizeof(i64)) as *i64
 
     gra_compute_liveness(&ctx)
     if g_opt_level >= 1 { gra_collect_copy_hints(f) }
     gra_run_linear_scan(&ctx, false) // SGPR pass
+    gra_check_sgpr_pool(&ctx)
     gra_run_linear_scan(&ctx, true)  // VGPR pass
 
-    gra_lower_edge_phis(f, td)
-    gra_rewrite_vregs_and_spills(f, td)
+    gra_lower_edge_phis(f, td, &ctx.sm, fi)
+    gra_rewrite_vregs_and_spills(f, td, &ctx.sm, fi)
 
     // Compute exact used SGPR/VGPR counts
     var max_s: i64 = f.user_sgprs + f.sys_sgprs

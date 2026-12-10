@@ -504,7 +504,14 @@ def tarjan_sccs(bbs, reachable):
     return nontrivial
 
 
-def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool):
+def watchdog_sgpr(mcpu: str) -> str:
+    """--gpu-watchdog counter: ficshc's per-generation SGPR map puts it 9 below the addressable SGPRs
+    (102 on gfx9, 106 on gfx10+), right above the register allocator's pool: s93 on gfx9, s97 on gfx10+."""
+    return f"s{(102 if mcpu.startswith('gfx9') else 106) - 9}"
+
+
+def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool,
+                  wd_sgpr: str = "s97"):
     if not insts:
         raise ValueError(f"{fn_name}: empty instruction stream")
     if abi_info and insts[0]["addr"] != abi_info["entry_vaddr"]:
@@ -582,7 +589,7 @@ def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_wat
     sccs = tarjan_sccs(bbs, reachable)
     if require_watchdog and sccs:
         for scc in sccs:
-            # Verify this SCC either contains a watchdog check (s_add_u32 s97 + s_cmp_gt_u32 s97 -> s_endpgm path)
+            # Verify this SCC either contains a watchdog check (s_add_u32 wd + s_cmp_gt_u32 wd -> s_endpgm path)
             # OR reaches s_endpgm via a guarded conditional exit out of the SCC.
             has_wdog_inc = False
             has_exit = False
@@ -591,7 +598,7 @@ def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_wat
                     if s not in scc:
                         has_exit = True
                 for ins in bbs[b]["insts"]:
-                    if ins["mnem"] in ("s_add_u32", "s_add_co_u32") and ("s97" in [f"{k}{r}" for k, r in ins["defs"]]):
+                    if ins["mnem"] in ("s_add_u32", "s_add_co_u32") and (wd_sgpr in [f"{k}{r}" for k, r in ins["defs"]]):
                         has_wdog_inc = True
             if not has_exit:
                 raise ValueError(f"{fn_name}: infinite loop SCC {sorted(scc)} has no exit edge")
@@ -629,7 +636,8 @@ def main():
     seen_wmma = False
     seen_mfma = False
     for fn_name, insts in funcs.items():
-        verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose)
+        verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose,
+                      watchdog_sgpr(mcpu))
         for ins in insts:
             if ins["mnem"].startswith("v_wmma_f32_16x16x16_f16"):
                 seen_wmma = True
