@@ -13,6 +13,8 @@ FICSHC="${1:-$ROOT/build/ficshc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+. "$ROOT/tests/gpu/gpu_env.sh"
+
 echo "=== GPU Phase 2C Verification Suite (Middle-End Opt, Copy-Coalescing RA, Waitcnt, Scheduler) ==="
 
 # ----------------------------------------------------------------------------
@@ -85,56 +87,62 @@ mkdir -p "$TMP/dis_gfx1101" "$TMP/dis_gfx1200"
 "$FICSHC" -O2 --gpu=amd:gfx1200 --gpu-watchdog=1000000 --gpu-sched=tuned \
     --gpu-emit-only --gpu-emit-dir="$TMP/dis_gfx1200" "$ROOT/tests/gpu/p2c_opt_suite.fsc"
 
-HSACO_11="$(ls "$TMP/dis_gfx1101"/*.hsaco | head -n 1)"
-HSACO_12="$(ls "$TMP/dis_gfx1200"/*.hsaco | head -n 1)"
+if gpu_tool llvm "Cat 1b llvm-objdump waitcnt checks"; then
+    HSACO_11="$(ls "$TMP/dis_gfx1101"/*.hsaco | head -n 1)"
+    HSACO_12="$(ls "$TMP/dis_gfx1200"/*.hsaco | head -n 1)"
 
-llvm-objdump -d --mcpu=gfx1101 "$HSACO_11" > "$TMP/gfx1101.s"
-grep -qE 's_waitcnt .*((lgkmcnt|vmcnt)\([1-9])' "$TMP/gfx1101.s"
+    "${LLVM_OBJDUMP:-llvm-objdump}" -d --mcpu=gfx1101 "$HSACO_11" > "$TMP/gfx1101.s"
+    grep -qE 's_waitcnt .*((lgkmcnt|vmcnt)\([1-9])' "$TMP/gfx1101.s"
 
-llvm-objdump -d --mcpu=gfx1200 "$HSACO_12" > "$TMP/gfx1200.s"
-grep -q "s_wait_loadcnt" "$TMP/gfx1200.s"
-grep -q "s_wait_dscnt" "$TMP/gfx1200.s"
-grep -q "s_wait_kmcnt" "$TMP/gfx1200.s"
-echo "  ok: Cat 1b gfx1101 non-zero waitcnt and gfx1200 split s_wait_{load,ds,km}cnt verified"
+    "${LLVM_OBJDUMP:-llvm-objdump}" -d --mcpu=gfx1200 "$HSACO_12" > "$TMP/gfx1200.s"
+    grep -q "s_wait_loadcnt" "$TMP/gfx1200.s"
+    grep -q "s_wait_dscnt" "$TMP/gfx1200.s"
+    grep -q "s_wait_kmcnt" "$TMP/gfx1200.s"
+    echo "  ok: Cat 1b gfx1101 non-zero waitcnt and gfx1200 split s_wait_{load,ds,km}cnt verified"
+fi
 
 # ----------------------------------------------------------------------------
 # Cat 2: MANDATORY OFFLINE GATE (spirv-val + verify_amd_hsaco.py --require-watchdog)
 # ----------------------------------------------------------------------------
-for opt in -O0 -O2; do
-    spv_dir="$TMP/spv_${opt#-}"
-    mkdir -p "$spv_dir"
-    "$FICSHC" "$opt" --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
-        --gpu-emit-only --gpu-emit-dir="$spv_dir" "$ROOT/tests/gpu/p2c_opt_suite.fsc"
-    for v in 0 1 2 3 4; do
-        for spv in "$spv_dir"/*.vk1${v}.spv; do
-            spirv-val --target-env "vulkan1.${v}" "$spv"
+if gpu_tool spirv "Cat 2a spirv-val"; then
+    for opt in -O0 -O2; do
+        spv_dir="$TMP/spv_${opt#-}"
+        mkdir -p "$spv_dir"
+        "$FICSHC" "$opt" --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
+            --gpu-emit-only --gpu-emit-dir="$spv_dir" "$ROOT/tests/gpu/p2c_opt_suite.fsc"
+        for v in 0 1 2 3 4; do
+            for spv in "$spv_dir"/*.vk1${v}.spv; do
+                spirv-val --target-env "vulkan1.${v}" "$spv"
+            done
         done
     done
-done
-echo "  ok: Cat 2a spirv-val (vulkan1.0..1.4) passed at -O0 and -O2"
+    echo "  ok: Cat 2a spirv-val (vulkan1.0..1.4) passed at -O0 and -O2"
+fi
 
-for arch in gfx1010 gfx1030 gfx1101 gfx1150 gfx1200; do
-    for mode in "-O0 --gpu-sched=serial" "-O2 --gpu-sched=serial" "-O2 --gpu-sched=safe" "-O2 --gpu-sched=tuned"; do
-        adir="$TMP/hsaco_${arch}_$(echo "$mode" | tr ' =' '__')"
-        mkdir -p "$adir"
-        # shellcheck disable=SC2086
-        "$FICSHC" $mode --gpu="amd:$arch" --gpu-watchdog=1000000 --debug-gpu=verify \
-            --gpu-emit-only --gpu-emit-dir="$adir" "$ROOT/tests/gpu/p2c_opt_suite.fsc"
-        for h in "$adir"/*.hsaco; do
-            python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$h" > /dev/null
-        done
+if gpu_tool llvm "Cat 2b verify_amd_hsaco.py"; then
+    for arch in gfx1010 gfx1030 gfx1101 gfx1150 gfx1200; do
+        for mode in "-O0 --gpu-sched=serial" "-O2 --gpu-sched=serial" "-O2 --gpu-sched=safe" "-O2 --gpu-sched=tuned"; do
+            adir="$TMP/hsaco_${arch}_$(echo "$mode" | tr ' =' '__')"
+            mkdir -p "$adir"
+            # shellcheck disable=SC2086
+            "$FICSHC" $mode --gpu="amd:$arch" --gpu-watchdog=1000000 --debug-gpu=verify \
+                --gpu-emit-only --gpu-emit-dir="$adir" "$ROOT/tests/gpu/p2c_opt_suite.fsc"
+            for h in "$adir"/*.hsaco; do
+                python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$h" > /dev/null
+            done
 
-        sdir="$TMP/sgemm_${arch}_$(echo "$mode" | tr ' =' '__')"
-        mkdir -p "$sdir"
-        # shellcheck disable=SC2086
-        "$FICSHC" $mode --gpu="amd:$arch" --gpu-watchdog=1000000 --debug-gpu=verify \
-            --gpu-emit-only --gpu-emit-dir="$sdir" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc"
-        for h in "$sdir"/*.hsaco; do
-            python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$h" > /dev/null
+            sdir="$TMP/sgemm_${arch}_$(echo "$mode" | tr ' =' '__')"
+            mkdir -p "$sdir"
+            # shellcheck disable=SC2086
+            "$FICSHC" $mode --gpu="amd:$arch" --gpu-watchdog=1000000 --debug-gpu=verify \
+                --gpu-emit-only --gpu-emit-dir="$sdir" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc"
+            for h in "$sdir"/*.hsaco; do
+                python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$h" > /dev/null
+            done
         done
     done
-done
-echo "  ok: Cat 2b offline AMD HSACO verifier (--require-watchdog) passed across 5 arches x 4 modes (40 HSACOs)"
+    echo "  ok: Cat 2b offline AMD HSACO verifier (--require-watchdog) passed across 5 arches x 4 modes (40 HSACOs)"
+fi
 
 # ----------------------------------------------------------------------------
 # Cat 3: Live Differential Execution (-O0 serial vs -O2 safe vs -O2 tuned)
@@ -158,6 +166,11 @@ run_vk_checked() {
     fi
 }
 
+HAVE_LVP=0; HAVE_VK=0; HAVE_AMD=0
+if gpu_has lavapipe "Cat 3 Lavapipe differential execution" validate; then HAVE_LVP=1; fi
+if gpu_has vulkan "Cat 3 RADV differential execution" validate; then HAVE_VK=1; fi
+if gpu_has amd "Cat 3 native AMD differential execution"; then HAVE_AMD=1; fi
+
 declare -A MODE_FLAGS=(
     ["o0_serial"]="-O0 --gpu-sched=serial"
     ["o2_safe"]="-O2 --gpu-sched=safe"
@@ -177,32 +190,39 @@ for tag in o0_serial o2_safe o2_tuned; do
         "$ROOT/tests/gpu/p1b_scan_hist.fsc" -o "$TMP/scanhist_$tag"
 
     # Lavapipe
-    run_vk_checked "$TMP/suite_$tag" "lavapipe" ""
-    run_vk_checked "$TMP/sgemm_$tag" "lavapipe" "1"
-    run_vk_checked "$TMP/scanhist_$tag" "lavapipe" ""
+    if [ "$HAVE_LVP" = 1 ]; then
+        run_vk_checked "$TMP/suite_$tag" "lavapipe" ""
+        run_vk_checked "$TMP/sgemm_$tag" "lavapipe" "1"
+        run_vk_checked "$TMP/scanhist_$tag" "lavapipe" ""
+    fi
 
     # RADV RX 7800 XT
-    run_vk_checked "$TMP/suite_$tag" "vulkan" ""
-    run_vk_checked "$TMP/sgemm_$tag" "vulkan" ""
-    run_vk_checked "$TMP/scanhist_$tag" "vulkan" ""
+    if [ "$HAVE_VK" = 1 ]; then
+        run_vk_checked "$TMP/suite_$tag" "vulkan" ""
+        run_vk_checked "$TMP/sgemm_$tag" "vulkan" ""
+        run_vk_checked "$TMP/scanhist_$tag" "vulkan" ""
+    fi
 
     # Native AMD RX 7800 XT
-    FICSH_GPU_BACKEND=amd "$TMP/suite_$tag" > "$TMP/amd_suite_$tag.txt"
-    FICSH_GPU_BACKEND=amd "$TMP/sgemm_$tag" > "$TMP/amd_sgemm_$tag.txt"
-    FICSH_GPU_BACKEND=amd "$TMP/scanhist_$tag" > "$TMP/amd_scanhist_$tag.txt"
+    if [ "$HAVE_AMD" = 1 ]; then
+        FICSH_GPU_BACKEND=amd "$TMP/suite_$tag" > "$TMP/amd_suite_$tag.txt"
+        FICSH_GPU_BACKEND=amd "$TMP/sgemm_$tag" > "$TMP/amd_sgemm_$tag.txt"
+        FICSH_GPU_BACKEND=amd "$TMP/scanhist_$tag" > "$TMP/amd_scanhist_$tag.txt"
+    fi
 done
-echo "  ok: Cat 3 live differential execution (Lavapipe + RADV + Native AMD) passed across O0/O2 safe/tuned"
+echo "  ok: Cat 3 live differential execution passed across O0/O2 safe/tuned on: lavapipe=$HAVE_LVP vulkan=$HAVE_VK amd=$HAVE_AMD"
 
 # ----------------------------------------------------------------------------
 # Cat 4: Honest RX 7800 XT Wall-Clock Measurement (-O0 serial vs -O2 tuned)
 # ----------------------------------------------------------------------------
-echo "  === Honest RX 7800 XT Native AMD Timings (-O0 serial vs -O2 tuned) ==="
-echo -n "  [p2c_opt_suite 200 iters, -O0 --gpu-sched=serial] "
-FICSH_GPU_BACKEND=amd "$TMP/suite_o0_serial" 200
-echo -n "  [p2c_opt_suite 200 iters, -O2 --gpu-sched=tuned]  "
-FICSH_GPU_BACKEND=amd "$TMP/suite_o2_tuned" 200
+if [ "$HAVE_AMD" = 1 ]; then
+    echo "  === Honest RX 7800 XT Native AMD Timings (-O0 serial vs -O2 tuned) ==="
+    echo -n "  [p2c_opt_suite 200 iters, -O0 --gpu-sched=serial] "
+    FICSH_GPU_BACKEND=amd "$TMP/suite_o0_serial" 200
+    echo -n "  [p2c_opt_suite 200 iters, -O2 --gpu-sched=tuned]  "
+    FICSH_GPU_BACKEND=amd "$TMP/suite_o2_tuned" 200
 
-python3 - "$TMP/sgemm_o0_serial" "$TMP/sgemm_o2_tuned" <<'PY'
+    python3 - "$TMP/sgemm_o0_serial" "$TMP/sgemm_o2_tuned" <<'PY'
 import os, subprocess, sys, time
 for label, binp in [("-O0 --gpu-sched=serial", sys.argv[1]), ("-O2 --gpu-sched=tuned ", sys.argv[2])]:
     times = []
@@ -212,5 +232,7 @@ for label, binp in [("-O0 --gpu-sched=serial", sys.argv[1]), ("-O2 --gpu-sched=t
         times.append((time.monotonic() - t0) * 1000.0)
     print(f"  [p1b_sgemm_tiled 256+131 end-to-end, {label}] min={min(times):.2f} ms (runs: {[round(x,2) for x in times]})")
 PY
+fi
 
+gpu_summary
 echo "PASS: tests/test_gpu_phase2c.sh"

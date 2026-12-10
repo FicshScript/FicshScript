@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+# Runs every GPU test: the offline checks (emit, spirv-val, code-object verifiers, ISA simulators, support
+# matrix, CI bundles) always, and the live steps on every device found. A step whose tool or device is
+# missing prints "skip: <what> (<why>)" and is counted; nothing fails just because there is no GPU.
+#
+#   tests/run_gpu_tests.sh [--offline] [--list] [FICSHC]
+#
+#   --offline                same as FICSH_GPU_LIVE=0: never touch a device
+#   FICSH_GPU_REQUIRE=a,b    fail instead of skipping: tools amd nvidia vulkan lavapipe validation
+#   GPU_SIM_JOBS=N           parallelism of the ISA simulators (default: all cores)
+#   GPU_TESTS_VERBOSE=1      list every skipped step, not just the reasons
+#
+# Exit codes: 0 pass (possibly with skips), 1 a check failed.
+
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+LIST=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --offline) export FICSH_GPU_LIVE=0 ;;
+        --list) LIST=1 ;;
+        -*) echo "usage: $0 [--offline] [--list] [FICSHC]" >&2; exit 2 ;;
+        *) break ;;
+    esac
+    shift
+done
+FICSHC="${1:-$ROOT/build/ficshc}"
+export FICSHC
+
+# name -> command (the phase scripts take the compiler as $1; keep the order: cheap and basic first)
+SUITE=(
+    "support-matrix:python3 $ROOT/tests/tools/check_gpu_support_matrix.py"
+    "phase0:$ROOT/tests/test_gpu_phase0.sh $FICSHC"
+    "phase1a1:$ROOT/tests/test_gpu_phase1a1.sh $FICSHC"
+    "phase1a2:$ROOT/tests/test_gpu_phase1a2.sh $FICSHC"
+    "phase1a3:$ROOT/tests/test_gpu_phase1a3.sh $FICSHC"
+    "phase1a4:$ROOT/tests/test_gpu_phase1a4.sh $FICSHC"
+    "phase1b:$ROOT/tests/test_gpu_phase1b.sh $FICSHC"
+    "phase2a:$ROOT/tests/test_gpu_phase2a.sh $FICSHC"
+    "phase2b:$ROOT/tests/test_gpu_phase2b.sh $FICSHC"
+    "phase2c:$ROOT/tests/test_gpu_phase2c.sh $FICSHC"
+    "phase3a:$ROOT/tests/test_gpu_phase3a.sh $FICSHC"
+    "phase3b:$ROOT/tests/test_gpu_phase3b.sh $FICSHC"
+    "phase4:$ROOT/tests/test_gpu_phase4.sh $FICSHC"
+    "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
+    "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
+)
+if [ "$LIST" = 1 ]; then
+    for e in "${SUITE[@]}"; do echo "${e%%:*}"; done
+    exit 0
+fi
+if [ ! -x "$FICSHC" ]; then
+    echo "FAIL: ficshc not found at $FICSHC (run ./build.sh --fetch first)" >&2
+    exit 1
+fi
+
+echo "GPU environment: $(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" | head -n1)"
+FICSH_GPU_ENV_EVAL="$(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" --shell)"
+export FICSH_GPU_ENV_EVAL
+LOGDIR="$(mktemp -d)"
+trap 'rm -rf "$LOGDIR"' EXIT
+n=${#SUITE[@]}
+i=0
+total_skips=0
+t_all=$(date +%s)
+for e in "${SUITE[@]}"; do
+    i=$((i + 1))
+    name="${e%%:*}"
+    cmd="${e#*:}"
+    t0=$(date +%s)
+    if ! bash -c "$cmd" >"$LOGDIR/$name.log" 2>&1; then
+        echo "  [$i/$n] $name: FAILED"
+        sed -e 's/^/    | /' "$LOGDIR/$name.log" | tail -n 40
+        exit 1
+    fi
+    dt=$(( $(date +%s) - t0 ))
+    skips=$(grep -c '^  skip: ' "$LOGDIR/$name.log" || true)
+    oks=$(grep -c '^  ok: ' "$LOGDIR/$name.log" || true)
+    total_skips=$((total_skips + skips))
+    echo "  [$i/$n] $name: ok (${oks} checks, ${skips} skipped, ${dt}s)"
+    grep '^  skip: ' "$LOGDIR/$name.log" >> "$LOGDIR/all_skips.txt" || true
+    if [ "${GPU_TESTS_VERBOSE:-0}" = 1 ]; then grep '^  skip: ' "$LOGDIR/$name.log" | cut -c1-220; fi
+done
+if [ "$total_skips" -gt 0 ]; then
+    echo "  skipped steps, by reason:"
+    sed -e 's/^.* -- //' "$LOGDIR/all_skips.txt" | sort | uniq -c | sort -rn | sed -e 's/^ *\([0-9]*\) \(.*\)$/    \1 x \2/' | cut -c1-200
+fi
+echo "  ok: GPU tests passed in $(( $(date +%s) - t_all ))s (${total_skips} steps skipped)"

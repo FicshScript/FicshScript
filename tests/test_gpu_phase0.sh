@@ -20,7 +20,7 @@ python3 "$ROOT/tests/tools/check_gpu_support_matrix.py"
 python3 "$ROOT/tests/tools/gen_arch_registry.py" --check
 
 # 2. Frontend import firewall (G4)
-if rg -n "^\s*import\s+(gpu_ir|gpu_opt|gpu_ra|amdgpu|nvgpu|spirv)\." "$ROOT/compiler/frontend/"; then
+if grep -rnE "^[[:space:]]*import[[:space:]]+(gpu_ir|gpu_opt|gpu_ra|amdgpu|nvgpu|spirv)\." "$ROOT/compiler/frontend/"; then
     echo "FAIL: frontend/ violated GPU import firewall"
     exit 1
 fi

@@ -14,7 +14,11 @@ VERIFIER="$ROOT/tools/verify_nv_cubin.py"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+. "$ROOT/tests/gpu/gpu_env.sh"
+
 echo "=== GPU Phase 3A Verification Suite (Independent Native NVIDIA SASS Backend, SM 6.0 .. SM 12.1) ==="
+
+gpu_tool readelf "Phase 3A llvm-readelf cross-checks of the cubin ELF layout" || true
 
 # 0. Self-test the clean-room verifier against NAK reference vectors
 python3 "$VERIFIER" --self-test
@@ -82,7 +86,7 @@ for sm in $ALL_SMS; do
     "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --gpu-emit-only --gpu-watchdog=1000000 \
         "$TMP/nv_suite.fsc" -o "$OUT_C"
     python3 "$VERIFIER" --expect-sm "$sm" --expect-qual base --require-watchdog "$OUT_C" >/dev/null
-    llvm-readelf -h -S -s -l "$OUT_C" >/dev/null
+    if [ "$GPU_TOOL_READELF" = 1 ]; then "$LLVM_READELF" -h -S -s -l "$OUT_C" >/dev/null; fi
 done
 echo "  ok: all 16 concrete SM targets (sm_60..sm_121) compiled, decoded & Level-2D verified"
 
@@ -131,7 +135,7 @@ for sm in 61 89 120; do
     "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --gpu-emit-only --gpu-sched=serial \
         "$TMP/hi_pressure.fsc" -o "$SP_C"
     python3 "$VERIFIER" --expect-sm "$sm" --require-serial "$SP_C" >/dev/null
-    llvm-readelf -S "$SP_C" | grep -q '\.nv\.local\.'
+    if [ "$GPU_TOOL_READELF" = 1 ]; then "$LLVM_READELF" -S "$SP_C" | grep -q '\.nv\.local\.'; fi
 done
 echo "  ok: high-pressure STL/LDL spill (.nv.local.*) & --gpu-sched=serial verified on SM61/SM89/SM120"
 
@@ -176,4 +180,5 @@ EOF
 neg_check "smem overflow sm_110" "nvidia:sm_110" "exceeds SM shared memory limit" "$TMP/smem_big.fsc"
 echo "  ok: negative architecture/qualifier/SMEM diagnostics verified"
 
+gpu_summary
 echo "PASS: test_gpu_phase3a.sh"

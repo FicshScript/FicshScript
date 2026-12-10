@@ -56,6 +56,7 @@ DISCOVERY_PILLARS = [
     "stdlib",
     "toolchain",
     "regressions",
+    "gpu",
 ]
 
 ALL_OPTS = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"]

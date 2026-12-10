@@ -190,6 +190,11 @@ cat > "$OUT/run_amd_ci.sh" << 'EOF'
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Exit 77 (skipped) with a message instead of "gpu_init failed" when this machine has no ROCr GPU.
+if [ ! -c /dev/kfd ] || { [ ! -e /opt/rocm/lib/libhsa-runtime64.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q 'libhsa-runtime64\.so\.1'; }; then
+    echo "SKIP: no AMD GPU runtime on this machine (needs /dev/kfd and libhsa-runtime64.so.1 from ROCm). Nothing was run; no attestation was written."
+    exit 77
+fi
 GPU_ARCH="unknown"
 GPU_MKT="unknown"
 if command -v rocminfo >/dev/null 2>&1; then

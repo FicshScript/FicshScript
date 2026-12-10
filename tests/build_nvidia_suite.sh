@@ -418,6 +418,11 @@ cat > "$OUT/run_nvidia_ci.sh" << 'EOF'
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Exit 77 (skipped) with a message instead of "gpu_init failed" when this machine has no NVIDIA GPU.
+if [ ! -c /dev/nvidiactl ] || ! ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then
+    echo "SKIP: no NVIDIA GPU runtime on this machine (needs /dev/nvidiactl and libcuda.so.1). Nothing was run; no attestation was written."
+    exit 77
+fi
 GPU_NAME="unknown"
 SM_RAW="unknown"
 if command -v nvidia-smi >/dev/null 2>&1; then

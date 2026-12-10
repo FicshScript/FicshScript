@@ -13,10 +13,14 @@ FICSHC="${1:-$ROOT/build/ficshc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-READELF="/opt/rocm/llvm/bin/llvm-readelf"
-OBJDUMP="/opt/rocm/llvm/bin/llvm-objdump"
-if [ ! -x "$READELF" ]; then READELF="llvm-readelf"; fi
-if [ ! -x "$OBJDUMP" ]; then OBJDUMP="llvm-objdump"; fi
+. "$ROOT/tests/gpu/gpu_env.sh"
+
+if ! gpu_tool llvm "Phase 1A.3 (llvm-mc parity, llvm-readelf and llvm-objdump checks)"; then
+    echo "PASS: GPU Phase 1A.3 skipped (no usable LLVM AMDGPU tools)"
+    exit 0
+fi
+READELF="$LLVM_READELF"
+OBJDUMP="$LLVM_OBJDUMP"
 
 echo "=== GPU Phase 1A.3 Native AMD gfx1101 COv5 Verification (ficshc: $FICSHC) ==="
 
@@ -270,7 +274,7 @@ h1="$(sha256sum "$TMP/c8a/vec_add.hsaco" | awk '{print $1}')"
 h2="$(sha256sum "$TMP/c8b/vec_add.hsaco" | awk '{print $1}')"
 [ "$h1" = "$h2" ] || { echo "FAIL: non-deterministic .hsaco output ($h1 vs $h2)"; exit 1; }
 validate_hsaco "$TMP/c8a/vec_add.hsaco" "vec_add"
-if command -v spirv-val >/dev/null 2>&1; then
+if gpu_tool spirv "Cat 8 spirv-val"; then
     spirv-val --target-env vulkan1.4 "$TMP/c8a/vec_add.spv"
 fi
 
@@ -280,4 +284,5 @@ fi
 grep -qi "invalid\|unsupported" "$TMP/neg_900.err"
 echo "  ok: Cat 8 dual-target (.hsaco + .spv), SHA-256 determinism ($h1), & legacy GCN rejection"
 
+gpu_summary
 echo "PASS: GPU Phase 1A.3 Native AMD gfx1101 COv5 suite passed"

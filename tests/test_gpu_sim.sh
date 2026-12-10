@@ -20,11 +20,23 @@ if [ ! -x "$FICSHC" ]; then
     exit 1
 fi
 
+. "$ROOT/tests/gpu/gpu_env.sh"
+
+# The AMD simulator disassembles code objects with llvm-objdump (LLVM 20+ for gfx950); NVIDIA needs nothing but Python.
+SIM_ARGS=()
+if gpu_tool llvm "AMD ISA simulator (sim_amd_hsaco.py)"; then
+    SIM_AMD=1
+else
+    SIM_AMD=0
+    SIM_ARGS+=(--nvidia-only)
+fi
+
 echo "=== [GPU-SIM] Self-tests ==="
-python3 "$ROOT/tools/sim_amd_hsaco.py" --self-test
+if [ "$SIM_AMD" = 1 ]; then python3 "$ROOT/tools/sim_amd_hsaco.py" --self-test; fi
 python3 "$ROOT/tools/sim_nv_cubin.py" --self-test
 
-echo "=== [GPU-SIM] Full 20-target x 6-suite numerical & safety ISA sweep ==="
-python3 "$ROOT/tools/run_gpu_isa_sim.py" --ficshc "$FICSHC"
+echo "=== [GPU-SIM] Full target x 6-suite numerical & safety ISA sweep ==="
+python3 "$ROOT/tools/run_gpu_isa_sim.py" --ficshc "$FICSHC" --jobs "${GPU_SIM_JOBS:-$(nproc 2>/dev/null || echo 1)}" "${SIM_ARGS[@]}"
+gpu_summary
 
-echo "PASS: test_gpu_sim.sh (sim self-tests + 120 target x suite simulation runs OK)"
+echo "PASS: test_gpu_sim.sh (ISA simulator self-tests and target x suite simulation runs OK)"

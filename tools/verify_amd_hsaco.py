@@ -8,7 +8,7 @@
 
 """Offline CPU-only verifier for FicshScript AMDGPU (.hsaco) code objects.
 
-Uses /opt/rocm/llvm/bin/llvm-objdump + ELF64 AMDHSA descriptors to validate:
+Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA descriptors to validate:
   1. Valid GFX11 ELF header, .rodata kernel descriptors, and zero unknown/invalid opcodes.
   2. Closed, well-formed basic-block CFG with valid in-kernel branch targets and reachable s_endpgm.
   3. Greatest-fixpoint must-defined physical register verification (SGPR s0..s105, VGPR v0..v255)
@@ -19,11 +19,14 @@ Uses /opt/rocm/llvm/bin/llvm-objdump + ELF64 AMDHSA descriptors to validate:
 import argparse
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 
 LLVM_OBJDUMP = os.environ.get("LLVM_OBJDUMP", "/opt/rocm/llvm/bin/llvm-objdump")
+if not os.path.exists(LLVM_OBJDUMP):
+    LLVM_OBJDUMP = shutil.which("llvm-objdump") or LLVM_OBJDUMP  # no ROCm install: use the one on PATH
 
 REG_TOKEN_RE = re.compile(r"\b([sv])(?:\[(\d+):(\d+)\]|(\d+)\b)")
 CMT_INST_RE = re.compile(r"^(.*?)//\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{8}\s*)+)(?:<[^>]+>\s*)?$")

@@ -25,7 +25,7 @@ EXPECT_VER="$(awk '/^const FICSHC_VER_/{v[$2]=$4} END{print v["FICSHC_VER_YEAR"]
 echo "FicshScript ${EXPECT_VER} regression suite"
 
 echo ""
-echo "[1/13] Building ficshc from previous release v${PREV_VER} (stage2 == stage3)..."
+echo "[1/14] Building ficshc from previous release v${PREV_VER} (stage2 == stage3)..."
 if [ -n "${PREV_FICSHC:-}" ]; then
     rm -rf build
     ./build.sh "$PREV_FICSHC"
@@ -54,7 +54,7 @@ rm -f build/test_core build/test_full_lang build/test_std build/test_dyn_elf
 echo "  ok: ficshc ${EXPECT_VER} compiled from v${PREV_VER} and passed smoke tests"
 
 echo ""
-echo "[2/13] Checking SHA-256 self-hosting fixpoint (--memory=fast and --memory=off)..."
+echo "[2/14] Checking SHA-256 self-hosting fixpoint (--memory=fast and --memory=off)..."
 sha256sum build/ficshc_s2 build/ficshc_s3
 cmp build/ficshc_s2 build/ficshc_s3
 COMP_SRCS="compiler/ficshc.fsc"
@@ -65,7 +65,7 @@ cmp build/ficshc_off_s2 build/ficshc_off_s3
 echo "  ok: --memory=fast and --memory=off fixpoints match"
 
 echo ""
-echo "[3/13] Auditing baseline x86-64 ISA purity (SSE/SSE2/SSE3 only)..."
+echo "[3/14] Auditing baseline x86-64 ISA purity (SSE/SSE2/SSE3 only)..."
 FORBIDDEN='pmulld|popcnt|lzcnt|tzcnt|vfmadd|vaddps|vpaddd|vmovups|vzeroupper|andn|bextr|blsi|blsr|shlx|shrx|sarx|mulx|rorx'
 if objdump -d build/ficshc | grep -E "[[:space:]]($FORBIDDEN)[[:space:]]"; then
     echo "FAIL: non-baseline instruction detected in build/ficshc"
@@ -79,7 +79,7 @@ fi
 echo "  ok: no post-SSE3 instructions in baseline binaries"
 
 echo ""
-echo "[4/13] Running ABI, generics, CPU profile, IR optimizer, and auto-vectorization tests..."
+echo "[4/14] Running ABI, generics, CPU profile, IR optimizer, and auto-vectorization tests..."
 ./build/ficshc -O2 tests/test_abi_generics.fsc -o build/test_abi_generics
 ./build/test_abi_generics
 rm -rf build/mod_iso_test && mkdir -p build/mod_iso_test/a build/mod_iso_test/b
@@ -192,17 +192,17 @@ echo "  ok: auto-vectorization and runtime alias guard passed across all CPU pro
 ./tests/archetype/run_archetype.sh ./build/ficshc
 
 echo ""
-echo "[5/13] Checking ELF64 debug symbol table (objdump -t)..."
+echo "[5/14] Checking ELF64 debug symbol table (objdump -t)..."
 objdump -t build/test_abi_generics | grep -q " main$"
 echo "  ok: ELF64 .symtab contains expected symbols"
 
 echo ""
-echo "[6/13] Running static CFG memory auditor tests..."
+echo "[6/14] Running static CFG memory auditor tests..."
 ./tests/test_mem_audit.sh
 ./tests/test_audit_scaling.sh
 
 echo ""
-echo "[7/13] Running runtime memory verification tests (all 4 modes)..."
+echo "[7/14] Running runtime memory verification tests (all 4 modes)..."
 ./tests/test_mem_rt.sh
 # 7b. Strict stack-object registry: no stale entries after 1 MiB bucket straddles, >32 arrays per bucket, or
 #     two threads sharing a bucket; a live array's overflow is still caught after another thread's pops.
@@ -261,7 +261,7 @@ echo "  ok: destroyed arena ranges reusable by untracked mappings, still trapped
 ./tests/test_strict_record_table.sh
 
 echo ""
-echo "[8/13] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
+echo "[8/14] Running cross-platform stdlib suite (Linux all 4 modes + Win64 under Wine)..."
 for mode in fast strict provenance off; do
     ./build/ficshc -O2 --memory=$mode tests/test_std_full.fsc -o build/test_std_full_$mode
     ./build/test_std_full_$mode
@@ -289,7 +289,7 @@ else
 fi
 
 echo ""
-echo "[9/13] Running multithreading tests (atomics, litmus, stress, hardening, TSan)..."
+echo "[9/14] Running multithreading tests (atomics, litmus, stress, hardening, TSan)..."
 # 9a. Verify compile-time rejection of invalid atomic memory orderings
 for bad_code in \
     'fn main() -> i64 { var x: i64 = 0; return @atomic_load(&x, release) }' \
@@ -363,16 +363,16 @@ if command -v wine >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "[10/13] Running malformed-input and CLI diagnostic fuzz suite..."
+echo "[10/14] Running malformed-input and CLI diagnostic fuzz suite..."
 ./tests/test_fuzz_errors.sh
 
 echo ""
-echo "[11/13] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
+echo "[11/14] Running cross-target, .so dlopen/dlsym, and Mach-O/ARM64 audit..."
 ./tests/test_cross_targets.sh
 python3 ./tests/abi_codegen/test_abi_c_interop.py --ficshc ./build/ficshc
 
 echo ""
-echo "[12/13] Running 14-blindspot adversarial memory-safety suite (384 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
+echo "[12/14] Running 14-blindspot adversarial memory-safety suite (384 cases, 5 oracles incl. audit-on), elision goldens, per-proof probes, tier-refinement oracle & wraparound-interval fuzzer..."
 ./tests/mem_adversary/run_adversary.sh
 python3 ./tests/proof_soundness/check_elision_golden.py
 python3 ./tests/proof_soundness/run_proof_probes.py
@@ -380,8 +380,14 @@ python3 ./tests/proof_soundness/tier_refinement.py --full --bench --opts=-O0,-O2
 python3 ./tests/proof_soundness/fuzz_audit_wrap.py --seeds 600 --seed-offset 1 --jobs 4 --check-o0
 
 echo ""
-echo "[13/13] Running S1-S6 compiler/runtime stress, differential fuzzer, and overhead gates..."
+echo "[13/14] Running S1-S6 compiler/runtime stress, differential fuzzer, and overhead gates..."
 ./tests/mem_stress/run_stress.sh
+
+echo ""
+echo "[14/14] Running GPU tests (offline: emit, spirv-val, code-object verifiers, ISA simulators; live: every GPU found)..."
+# Steps whose tool or device is missing print "skip: <what> -- <why>"; FICSH_GPU_LIVE=0 never touches a device,
+# FICSH_GPU_REQUIRE=tools,lavapipe,... turns a skip into a failure (see tests/gpu/gpu_env.sh).
+./tests/run_gpu_tests.sh ./build/ficshc
 
 echo ""
 echo "All FicshScript ${EXPECT_VER} regression checks passed."

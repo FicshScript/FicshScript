@@ -22,6 +22,8 @@ VERIFIER="$ROOT/tools/verify_nv_cubin.py"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+. "$ROOT/tests/gpu/gpu_env.sh"
+
 echo "[phase3b] Testing Phase 3B (Const Generics + PTX Interop + CUDA Driver Runtime) with $FICSHC..."
 
 # =========================================================================
@@ -731,8 +733,16 @@ fn main() -> i64 {
 EOF
 "$FICSHC" -O2 --gpu="amd:gfx1101,vulkan:1.3" "$TMP/cg_live.fsc" -o "$TMP/cg_live_bin"
 
-FICSH_GPU_BACKEND=vulkan "$TMP/cg_live_bin"
-FICSH_GPU_BACKEND=amd    "$TMP/cg_live_bin"
+if gpu_has vulkan "Cat 5 const-generic @kernel on RADV Vulkan"; then
+    FICSH_GPU_BACKEND=vulkan "$TMP/cg_live_bin"
+fi
+if gpu_has lavapipe "Cat 5 const-generic @kernel on Lavapipe"; then
+    FICSH_GPU_BACKEND=lavapipe "$TMP/cg_live_bin"
+fi
+if gpu_has amd "Cat 5 const-generic @kernel on native AMD gfx1101"; then
+    FICSH_GPU_BACKEND=amd "$TMP/cg_live_bin"
+fi
 
-echo "  ok: Cat 5 live RX 7800 XT execution (RADV Vulkan & Native AMD gfx1101) verified"
+echo "  ok: Cat 5 const-generic @kernel compiled; ran on every device found (RADV, lavapipe, native AMD)"
+gpu_summary
 echo "PASS: test_gpu_phase3b.sh"

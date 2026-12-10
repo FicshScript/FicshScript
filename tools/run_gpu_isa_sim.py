@@ -15,6 +15,7 @@ numerical equivalence against CPU references.
 """
 
 import argparse
+import concurrent.futures
 import glob
 import os
 import struct
@@ -393,11 +394,23 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
         assert abs(got[i] - exp) <= max(1.0, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
 
 
+def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, tmp: str) -> str:
+    """The six suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
+    test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
+    test_sgemm_tiled(ficshc, backend, tgt, tmp)
+    test_scan_hist(ficshc, backend, tgt, tmp)
+    test_vk_caps_mma(ficshc, backend, tgt, tmp)
+    test_strategy_b_trap(ficshc, backend, tgt, tmp)
+    test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
+    return f"[SIM PASS] {backend}:{tgt:14s} (6/6 numerical & safety suites: 0 mismatches)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ficshc", default=FICSHC)
     ap.add_argument("--amd-only", action="store_true")
     ap.add_argument("--nvidia-only", action="store_true")
+    ap.add_argument("--jobs", type=int, default=1, help="targets simulated in parallel (default 1)")
     args = ap.parse_args()
 
     amd_list = [] if args.nvidia_only else AMD_TARGETS
@@ -411,17 +424,24 @@ def main() -> int:
         with open(spill_src, "w", encoding="utf-8") as f:
             f.write(build_spill_fsc())
 
+        work = [(b, t) for b, tl in (("amd", amd_list), ("nvidia", nv_list)) for t in tl]
         total_runs = 0
-        for backend, tlist in (("amd", amd_list), ("nvidia", nv_list)):
-            for tgt in tlist:
-                test_alu_mem(args.ficshc, backend, tgt, alu_src, tmp)
-                test_sgemm_tiled(args.ficshc, backend, tgt, tmp)
-                test_scan_hist(args.ficshc, backend, tgt, tmp)
-                test_vk_caps_mma(args.ficshc, backend, tgt, tmp)
-                test_strategy_b_trap(args.ficshc, backend, tgt, tmp)
-                test_spill_stress(args.ficshc, backend, tgt, spill_src, tmp)
+        if args.jobs <= 1:
+            for backend, tgt in work:
+                print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, tmp))
                 total_runs += 6
-                print(f"[SIM PASS] {backend}:{tgt:14s} (6/6 numerical & safety suites: 0 mismatches)")
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
+                futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, tmp) for b, t in work]
+                for (b, t), fu in zip(work, futs):
+                    try:
+                        print(fu.result())
+                    except Exception as e:  # report which target failed, then stop
+                        print(f"[SIM FAIL] {b}:{t}: {e}", file=sys.stderr)
+                        for other in futs:
+                            other.cancel()
+                        return 1
+                    total_runs += 6
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0

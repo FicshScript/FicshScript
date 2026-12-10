@@ -13,8 +13,14 @@ FICSHC="${1:-$ROOT/build/ficshc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-READELF="/opt/rocm/llvm/bin/llvm-readelf"
-if [ ! -x "$READELF" ]; then READELF="llvm-readelf"; fi
+# PHASE2A_OFFLINE_ONLY=1 is the old spelling of FICSH_GPU_LIVE=0
+if [ "${PHASE2A_OFFLINE_ONLY:-0}" = "1" ]; then export FICSH_GPU_LIVE=0; fi
+. "$ROOT/tests/gpu/gpu_env.sh"
+if ! gpu_tool llvm "Phase 2A (llvm-readelf and verify_amd_hsaco.py on 25 RDNA targets)"; then
+    echo "PASS: GPU Phase 2A skipped (no usable LLVM AMDGPU tools)"
+    exit 0
+fi
+READELF="$LLVM_READELF"
 
 echo "=== GPU Phase 2A Verification Suite (25 AMD RDNA Targets + Generic COv6) ==="
 
@@ -129,27 +135,27 @@ done
 echo "  ok: Cat 2 multi-target emission ($MULTI_TGTS) deterministic SHA-256 across 6 architectures"
 
 echo "OFFLINE GATE PASSED: 25 RDNA targets x 4 programs (100 HSACOs / 125 kernels) + multi-target COv5/COv6 verified offline"
-if [ "${PHASE2A_OFFLINE_ONLY:-0}" = "1" ]; then
-    exit 0
-fi
 
 # 3. Live RX 7800 XT COv6 (gfx11-generic) probe with mandatory watchdog & offline verification first
-mkdir -p "$TMP/cov6_live"
-"$FICSHC" -O2 --gpu=amd:gfx11-generic --gpu-watchdog=1000000 --gpu-emit-only --gpu-emit-dir="$TMP/cov6_live" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc"
-python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$TMP/cov6_live/sgemm_tiled_16x16.hsaco" >/dev/null
-"$FICSHC" -O2 --gpu=amd:gfx11-generic --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" -o "$TMP/sgemm_cov6"
+if gpu_has amd "Cat 3 live COv6 (amd:gfx11-generic) on ROCr"; then
+    mkdir -p "$TMP/cov6_live"
+    "$FICSHC" -O2 --gpu=amd:gfx11-generic --gpu-watchdog=1000000 --gpu-emit-only --gpu-emit-dir="$TMP/cov6_live" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc"
+    python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$TMP/cov6_live/sgemm_tiled_16x16.hsaco" >/dev/null
+    "$FICSHC" -O2 --gpu=amd:gfx11-generic --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" -o "$TMP/sgemm_cov6"
 
-set +e
-FICSH_GPU_BACKEND=amd timeout 15s "$TMP/sgemm_cov6" >"$TMP/cov6_out.txt" 2>"$TMP/cov6_err.txt"
-cov6_rc=$?
-set -e
+    set +e
+    FICSH_GPU_BACKEND=amd timeout 15s "$TMP/sgemm_cov6" >"$TMP/cov6_out.txt" 2>"$TMP/cov6_err.txt"
+    cov6_rc=$?
+    set -e
 
-if [ "$cov6_rc" -eq 0 ]; then
-    echo "  ok: Cat 3 live RX 7800 XT COv6 (amd:gfx11-generic) PASSED numerically on ROCr"
-    cat "$TMP/cov6_out.txt"
-else
-    echo "  info: live RX 7800 XT COv6 (amd:gfx11-generic) exited rc=$cov6_rc (ROCr does not execute gfx11-generic on concrete gfx1101 or declined cleanly; keeping gfx11-generic at L2)"
-    cat "$TMP/cov6_err.txt" || true
+    if [ "$cov6_rc" -eq 0 ]; then
+        echo "  ok: Cat 3 live RX 7800 XT COv6 (amd:gfx11-generic) PASSED numerically on ROCr"
+        cat "$TMP/cov6_out.txt"
+    else
+        echo "  info: live RX 7800 XT COv6 (amd:gfx11-generic) exited rc=$cov6_rc (ROCr does not execute gfx11-generic on concrete gfx1101 or declined cleanly; keeping gfx11-generic at L2)"
+        cat "$TMP/cov6_err.txt" || true
+    fi
 fi
 
+gpu_summary
 echo "PASS: all Phase 2A GPU checks passed"

@@ -13,11 +13,13 @@ FICSHC="${1:-$ROOT/build/ficshc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+. "$ROOT/tests/gpu/gpu_env.sh"
+
 echo "=== GPU Phase 1A.2 Vulkan SPIR-V Backend Verification (ficshc: $FICSHC) ==="
 
-if ! command -v spirv-val >/dev/null 2>&1 || ! command -v spirv-dis >/dev/null 2>&1; then
-    echo "FAIL: spirv-val and spirv-dis from spirv-tools are required for Phase 1A.2"
-    exit 1
+if ! gpu_tool spirv "Phase 1A.2 (SPIR-V emit, spirv-val and spirv-dis checks)"; then
+    echo "PASS: GPU Phase 1A.2 skipped (no usable SPIRV-Tools)"
+    exit 0
 fi
 
 validate_spv() {
