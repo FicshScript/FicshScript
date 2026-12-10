@@ -83,8 +83,8 @@ EOF
 ALL_SMS="60 61 62 70 72 75 80 86 87 89 90 100 103 110 120 121"
 for sm in $ALL_SMS; do
     OUT_C="$TMP/suite_sm${sm}.cubin"
-    "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --gpu-emit-only --gpu-watchdog=1000000 \
-        "$TMP/nv_suite.fsc" -o "$OUT_C"
+    "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --debug-gpu=verify --gpu-emit-only --gpu-watchdog=1000000 \
+        "$TMP/nv_suite.fsc" -o "$OUT_C" 2>/dev/null
     python3 "$VERIFIER" --expect-sm "$sm" --expect-qual base --require-watchdog "$OUT_C" >/dev/null
     if [ "$GPU_TOOL_READELF" = 1 ]; then "$LLVM_READELF" -h -S -s -l "$OUT_C" >/dev/null; fi
 done
@@ -95,14 +95,14 @@ ACCEL_TARGETS="90a 100a 103a 110a 120a 121a"
 for t in $ACCEL_TARGETS; do
     sm="${t%a}"
     OUT_C="$TMP/suite_sm${t}.cubin"
-    "$FICSHC" -O2 --gpu="nvidia:sm_${t}" --gpu-emit-only "$TMP/nv_suite.fsc" -o "$OUT_C"
+    "$FICSHC" -O2 --gpu="nvidia:sm_${t}" --debug-gpu=verify --gpu-emit-only "$TMP/nv_suite.fsc" -o "$OUT_C" 2>/dev/null
     python3 "$VERIFIER" --expect-sm "$sm" --expect-qual a "$OUT_C" >/dev/null
 done
 FAM_TARGETS="100f 103f 110f 120f 121f"
 for t in $FAM_TARGETS; do
     sm="${t%f}"
     OUT_C="$TMP/suite_sm${t}.cubin"
-    "$FICSHC" -O2 --gpu="nvidia:sm_${t}" --gpu-emit-only "$TMP/nv_suite.fsc" -o "$OUT_C"
+    "$FICSHC" -O2 --gpu="nvidia:sm_${t}" --debug-gpu=verify --gpu-emit-only "$TMP/nv_suite.fsc" -o "$OUT_C" 2>/dev/null
     python3 "$VERIFIER" --expect-sm "$sm" --expect-qual f "$OUT_C" >/dev/null
 done
 echo "  ok: all 'a' and 'f' qualifiers validated (e_flags & .note.nv.family)"
@@ -111,7 +111,7 @@ echo "  ok: all 'a' and 'f' qualifiers validated (e_flags & .note.nv.family)"
 for prog in "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" "$ROOT/tests/gpu/p1b_scan_hist.fsc" "$ROOT/tests/gpu/p1b_strategy_b_trap.fsc"; do
     for sm in 61 75 89 90 100 120; do
         OUT_P="$TMP/$(basename "$prog" .fsc)_sm${sm}.cubin"
-        "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --gpu-emit-only --gpu-watchdog=1000000 "$prog" -o "$OUT_P"
+        "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --debug-gpu=verify --gpu-emit-only --gpu-watchdog=1000000 "$prog" -o "$OUT_P" 2>/dev/null
         python3 "$VERIFIER" --expect-sm "$sm" --require-watchdog "$OUT_P" >/dev/null
     done
 done
@@ -132,8 +132,8 @@ PY
 
 for sm in 61 89 120; do
     SP_C="$TMP/spill_sm${sm}.cubin"
-    "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --gpu-emit-only --gpu-sched=serial \
-        "$TMP/hi_pressure.fsc" -o "$SP_C"
+    "$FICSHC" -O2 --gpu="nvidia:sm_${sm}" --debug-gpu=verify --gpu-emit-only --gpu-sched=serial \
+        "$TMP/hi_pressure.fsc" -o "$SP_C" 2>/dev/null
     python3 "$VERIFIER" --expect-sm "$sm" --require-serial "$SP_C" >/dev/null
     if [ "$GPU_TOOL_READELF" = 1 ]; then "$LLVM_READELF" -S "$SP_C" | grep -q '\.nv\.local\.'; fi
 done
@@ -141,8 +141,8 @@ echo "  ok: high-pressure STL/LDL spill (.nv.local.*) & --gpu-sched=serial verif
 
 # 6. Multi-target emission & bit-for-bit determinism
 mkdir -p "$TMP/m1" "$TMP/m2"
-"$FICSHC" -O2 --gpu="nvidia:sm_61,nvidia:sm_89,nvidia:sm_120" --gpu-emit-only --gpu-emit-dir="$TMP/m1" "$TMP/nv_suite.fsc"
-"$FICSHC" -O2 --gpu="nvidia:sm_61,nvidia:sm_89,nvidia:sm_120" --gpu-emit-only --gpu-emit-dir="$TMP/m2" "$TMP/nv_suite.fsc"
+"$FICSHC" -O2 --gpu="nvidia:sm_61,nvidia:sm_89,nvidia:sm_120" --debug-gpu=verify --gpu-emit-only --gpu-emit-dir="$TMP/m1" "$TMP/nv_suite.fsc" 2>/dev/null
+"$FICSHC" -O2 --gpu="nvidia:sm_61,nvidia:sm_89,nvidia:sm_120" --debug-gpu=verify --gpu-emit-only --gpu-emit-dir="$TMP/m2" "$TMP/nv_suite.fsc" 2>/dev/null
 for sm in 61 89 120; do
     F1="$TMP/m1/vec_and_div.sm_${sm}.cubin"
     F2="$TMP/m2/vec_and_div.sm_${sm}.cubin"

@@ -91,15 +91,17 @@ def build_spill_fsc() -> str:
         "    if i < n {",
         "        let base = inp[i]",
     ]
-    n_vars = 260
+    n_vars = 270
     for k in range(n_vars):
         if k == 0:
             lines.append("        let x0 = base + 1.0f32")
         else:
-            c = ((k % 5) + 1) * 0.125
-            lines.append(f"        let x{k} = x{k - 1} + {c}f32 * base")
-    terms = " + ".join(f"x{k}" for k in range(0, n_vars, 13)) + f" + x{n_vars - 1}"
-    lines.append(f"        out[i] = {terms}")
+            c = ((k % 4) + 1) * 0.25
+            lines.append(f"        let x{k} = x{k - 1} * 0.5f32 + {c}f32 * base")
+    lines.append("        var acc: f32 = 0.0f32")
+    for k in range(n_vars - 1, -1, -1):
+        lines.append(f"        acc = acc * 0.75f32 + x{k}")
+    lines.append("        out[i] = acc")
     lines.append("    }")
     lines.append("}")
     lines.append("fn main() -> i32 { return 0i32 }")
@@ -136,10 +138,11 @@ def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
 
 def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
-    cp = subprocess.run([
-        ficshc, "-O2", f"--gpu={target_spec}", "--gpu-watchdog=1000000",
-        "--gpu-emit-only", f"--gpu-emit-dir={out_dir}", src_path,
-    ], capture_output=True, text=True)
+    cmd = [ficshc, "-O2", f"--gpu={target_spec}", "--gpu-watchdog=1000000"]
+    if target_spec.startswith("nvidia:"):
+        cmd.append("--debug-gpu=verify")
+    cmd.extend(["--gpu-emit-only", f"--gpu-emit-dir={out_dir}", src_path])
+    cp = subprocess.run(cmd, capture_output=True, text=True)
     if cp.returncode != 0:
         raise RuntimeError(f"compile failed ({target_spec}, {src_path}):\n{cp.stderr}\n{cp.stdout}")
     ext = "*.hsaco" if target_spec.startswith("amd:") else "*.cubin"
@@ -186,9 +189,7 @@ def sbyte(v: int, sh: int) -> int:
 
 
 def make_mem(backend: str) -> sim_amd_hsaco.SimMemory:
-    # AMD runs with 47-bit high virtual addresses by default; NVIDIA high VAs are gated by
-    # FICSH_SIM_NV_HIADDR until K7 Phase 1 fixes 64-bit LDL.64 spill widths in nv_ra_sched.fsc.
-    return sim_amd_hsaco.SimMemory(high_addr=(backend == "amd" or os.environ.get("FICSH_SIM_NV_HIADDR", "0") == "1"))
+    return sim_amd_hsaco.SimMemory(high_addr=True)
 
 
 def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
@@ -382,10 +383,10 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", spill_src, os.path.join(tmp, f"spill_{tgt}"))
     if backend == "amd":
         _c, ks = sim_amd_hsaco.parse_hsaco(bpath)
-        assert ks["spill_k"]["scratch_bytes"] > 0, f"{tgt} expected scratch spills > 0"
+        assert ks["spill_k"]["scratch_bytes"] > 64, f"{tgt} expected scratch spills > 64, got {ks['spill_k']['scratch_bytes']}"
     else:
         _s, ks = sim_nv_cubin.parse_cubin(bpath)
-        assert ks["spill_k"]["local_bytes"] > 0, f"{tgt} expected local spills > 0"
+        assert ks["spill_k"]["local_bytes"] > 64, f"{tgt} expected local spills > 64, got {ks['spill_k']['local_bytes']}"
     mem = make_mem(backend)
     n = 32
     inp = [(i % 9) * 0.25 + 0.5 for i in range(n)]
@@ -395,13 +396,18 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
     args = pack_slice(p_out, n) + pack_slice(p_in, n) + struct.pack("<I", n)
     run_bin(backend, bpath, "spill_k", (1, 1, 1), (32, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
     got = struct.unpack(f"<{n}f", mem.read_bytes(p_out, n * 4))
+    def f32(v): return struct.unpack("<f", struct.pack("<f", v))[0]
     for i in range(n):
-        base = inp[i]
-        vals = [base + 1.0]
-        for k in range(1, 260):
-            vals.append(vals[-1] + (((k % 5) + 1) * 0.125) * base)
-        exp = sum(vals[k] for k in range(0, 260, 13)) + vals[-1]
-        assert abs(got[i] - exp) <= max(1.0, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
+        base = f32(inp[i])
+        vals = [f32(base + 1.0)]
+        for k in range(1, 270):
+            c = ((k % 4) + 1) * 0.25
+            vals.append(f32(f32(vals[-1] * 0.5) + f32(c * base)))
+        acc = 0.0
+        for k in range(269, -1, -1):
+            acc = f32(f32(acc * 0.75) + vals[k])
+        exp = acc
+        assert abs(got[i] - exp) <= max(1e-4, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
 
 
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, tmp: str) -> str:

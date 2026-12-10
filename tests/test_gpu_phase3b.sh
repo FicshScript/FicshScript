@@ -571,7 +571,7 @@ fn main() -> i64 {
 }
 EOF
 
-"$FICSHC" -O2 --gpu="nvidia:sm_89,nvidia:sm_120f,nvidia-ptx:sm_80,nvidia-ptx:sm_120" "$TMP/mock_nv_app.fsc" -o "$TMP/mock_nv_app"
+"$FICSHC" -O2 --debug-gpu=verify --gpu="nvidia:sm_89,nvidia:sm_120f,nvidia-ptx:sm_80,nvidia-ptx:sm_120" "$TMP/mock_nv_app.fsc" -o "$TMP/mock_nv_app" 2>/dev/null
 
 # 3a: Native CUBIN selected on simulated sm_89 + async transfers + gpu_device_caps
 LOG3A="$TMP/log3a.txt"

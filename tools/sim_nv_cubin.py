@@ -235,7 +235,7 @@ class WarpState:
         self.ty = ty_list
         self.tz = tz_list
 
-        if os.environ.get("FICSH_SIM_NV_POISON", "0") == "1":
+        if os.environ.get("FICSH_SIM_NV_POISON", "1") == "1":
             self.gpr = [[0xDEADBEEF if r < 255 else 0 for r in range(256)] for _ in range(32)]  # R255 is RZ (=0)
         else:
             self.gpr = [[0] * 256 for _ in range(32)]  # R255 is RZ (=0)
