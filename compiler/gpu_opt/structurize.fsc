@@ -354,30 +354,117 @@ fn gpu_str_find_loop_merge(hdr: i64, out_cont: *i64) -> i64 {
     return -1
 }
 
-fn gpu_str_find_sel_merge(bb: i64) -> i64 {
+fn gpu_str_in_scope(u: i64, bhdr: i64, encl_cont: i64) -> bool {
+    if u < 0 || u >= g_gcfg_bb_cnt || g_gcfg_rpo_pos[u] < 0 { return false }
+    if u == bhdr || u == encl_cont { return false }
+    if bhdr >= 0 { return gpu_bb_in_loop(u, bhdr) }
+    return g_gcfg_loop_hdr[u] < 0
+}
+
+fn gpu_str_find_sel_merge(bb: i64, encl_cont: i64) -> i64 {
     let bb_cnt = g_gcfg_bb_cnt
     let pd = g_gcfg_pdom[bb]
     let bhdr = g_gcfg_loop_hdr[bb]
-    if pd >= 0 && pd < bb_cnt {
+    if pd >= 0 && pd < bb_cnt && pd != encl_cont {
         if bhdr < 0 || (gpu_bb_in_loop(pd, bhdr) && g_gcfg_loop_hdr[pd] == bhdr) {
             return pd
         }
     }
-    // Fallback for `if c { break/return }` where pdom leaves the enclosing loop:
-    // choose successor staying in the same loop (non-header) if available.
+    // K9-S1: Find earliest in-scope block reachable from >=2 arms (skipping encl_cont and bb),
+    // or else a disjoint arm reaching outside bb's dominance subtree within the enclosing scope.
     let soff = g_gcfg_succ_off[bb]
     let sc   = g_gcfg_succ_cnt[bb]
+    if sc <= 0 { return -1 }
+
+    let reach_cnt       = mmap_alloc_buf(bb_cnt + 1, sizeof(i64)) as *i64
+    let vis             = mmap_alloc_buf(bb_cnt + 1, sizeof(u8))
+    let q               = mmap_alloc_buf(bb_cnt + 1, sizeof(i64)) as *i64
+    let reaches_non_dom = mmap_alloc_buf(sc + 1, sizeof(u8))
+    var ui: i64 = 0
+    while ui < bb_cnt { reach_cnt[ui] = 0; ui += 1 }
     var si: i64 = 0
     while si < sc {
+        reaches_non_dom[si] = 0u8
         let s = g_gcfg_succ_to[soff + si]
-        if bhdr >= 0 {
-            if g_gcfg_loop_hdr[s] == bhdr && s != bhdr { return s }
-        } else {
-            if g_gcfg_loop_hdr[s] < 0 { return s }
+        if gpu_str_in_scope(s, bhdr, encl_cont) {
+            ui = 0
+            while ui < bb_cnt { vis[ui] = 0u8; ui += 1 }
+            vis[s] = 1u8
+            q[0] = s
+            var qh: i64 = 0
+            var qt: i64 = 1
+            while qh < qt {
+                let u = q[qh]
+                qh += 1
+                reach_cnt[u] += 1
+                if !gpu_cfg_dom(bb, u) { reaches_non_dom[si] = 1u8 }
+                let usoff = g_gcfg_succ_off[u]
+                let usc   = g_gcfg_succ_cnt[u]
+                var usi: i64 = 0
+                while usi < usc {
+                    let nu = g_gcfg_succ_to[usoff + usi]
+                    if nu != bb && gpu_str_in_scope(nu, bhdr, encl_cont) && vis[nu] == 0u8 {
+                        vis[nu] = 1u8
+                        q[qt] = nu
+                        qt += 1
+                    }
+                    usi += 1
+                }
+            }
         }
         si += 1
     }
-    return -1
+
+    var best_u: i64 = -1
+    var best_rpo: i64 = 999999999
+    ui = 0
+    while ui < bb_cnt {
+        if reach_cnt[ui] >= 2 && g_gcfg_rpo_pos[ui] >= 0 && g_gcfg_rpo_pos[ui] < best_rpo {
+            best_rpo = g_gcfg_rpo_pos[ui]
+            best_u = ui
+        }
+        ui += 1
+    }
+
+    if best_u < 0 {
+        si = 0
+        while si < sc && best_u < 0 {
+            let s = g_gcfg_succ_to[soff + si]
+            if gpu_str_in_scope(s, bhdr, encl_cont) && !gpu_cfg_dom(bb, s) { best_u = s }
+            si += 1
+        }
+    }
+    if best_u < 0 {
+        si = 0
+        while si < sc && best_u < 0 {
+            let s = g_gcfg_succ_to[soff + si]
+            if gpu_str_in_scope(s, bhdr, encl_cont) && reaches_non_dom[si] != 0u8 { best_u = s }
+            si += 1
+        }
+    }
+    if best_u < 0 && pd >= 0 && pd < bb_cnt && pd == encl_cont {
+        if bhdr < 0 || (gpu_bb_in_loop(pd, bhdr) && g_gcfg_loop_hdr[pd] == bhdr) {
+            best_u = pd
+        }
+    }
+    if best_u < 0 {
+        si = 0
+        while si < sc {
+            let s = g_gcfg_succ_to[soff + si]
+            if bhdr >= 0 {
+                if g_gcfg_loop_hdr[s] == bhdr && s != bhdr { best_u = s; break }
+            } else {
+                if g_gcfg_loop_hdr[s] < 0 { best_u = s; break }
+            }
+            si += 1
+        }
+    }
+
+    sys_munmap(reach_cnt as *u8, align_up((bb_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(vis, align_up((bb_cnt + 1) * sizeof(u8), 4096))
+    sys_munmap(q as *u8, align_up((bb_cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(reaches_non_dom, align_up((sc + 1) * sizeof(u8), 4096))
+    return best_u
 }
 
 fn gpu_structurize_fn(fi: i64) {
@@ -458,6 +545,7 @@ fn gpu_structurize_fn(fi: i64) {
     var used_merge = mmap_alloc_buf(mr_cap, sizeof(u8))
     var hdr_mlbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
     var hdr_clbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
+    var hdr_cont_bb = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
     var sel_mlbl   = mmap_alloc_buf(mr_cap, sizeof(i64)) as *i64
 
     while split_iter < max_splits {
@@ -469,6 +557,7 @@ fn gpu_structurize_fn(fi: i64) {
             used_merge = mmap_grow_buf(used_merge, old_mc, sizeof(u8), bb_cnt + 8, &nc_m)
             nc_m = old_mc; hdr_mlbl = mmap_grow_buf(hdr_mlbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &nc_m) as *i64
             nc_m = old_mc; hdr_clbl = mmap_grow_buf(hdr_clbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &nc_m) as *i64
+            nc_m = old_mc; hdr_cont_bb = mmap_grow_buf(hdr_cont_bb as *u8, old_mc, sizeof(i64), bb_cnt + 8, &nc_m) as *i64
             sel_mlbl   = mmap_grow_buf(sel_mlbl as *u8, old_mc, sizeof(i64), bb_cnt + 8, &mr_cap) as *i64
         }
         var bi: i64 = 0
@@ -476,6 +565,7 @@ fn gpu_structurize_fn(fi: i64) {
             used_merge[bi] = 0u8
             hdr_mlbl[bi] = -1
             hdr_clbl[bi] = -1
+            hdr_cont_bb[bi] = -1
             sel_mlbl[bi] = -1
             bi += 1
         }
@@ -491,6 +581,7 @@ fn gpu_structurize_fn(fi: i64) {
                 if m_bb < 0 {
                     hdr_mlbl[b] = -2
                     hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+                    hdr_cont_bb[b] = cont_bb
                     if cont_bb != b { used_merge[cont_bb] = 1u8 }
                     r += 1
                     continue
@@ -502,7 +593,7 @@ fn gpu_structurize_fn(fi: i64) {
                     var pi: i64 = 0
                     while pi < g_gcfg_pred_cnt[m_bb] {
                         let p = g_gcfg_pred_from[mpoff + pi]
-                        if g_gcfg_rpo_pos[p] >= 0 && gpu_bb_in_loop(p, b) {
+                        if g_gcfg_rpo_pos[p] >= 0 && p != m_bb && gpu_cfg_dom(b, p) && !gpu_cfg_dom(m_bb, p) {
                             mpreds[mpc] = p
                             mpc += 1
                         }
@@ -517,6 +608,7 @@ fn gpu_structurize_fn(fi: i64) {
                     sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
                     hdr_mlbl[b] = -2
                     hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+                    hdr_cont_bb[b] = cont_bb
                     r += 1
                     continue
                 }
@@ -524,8 +616,12 @@ fn gpu_structurize_fn(fi: i64) {
                 if cont_bb != b { used_merge[cont_bb] = 1u8 }
                 hdr_mlbl[b] = g_gcfg_bb_lbl[m_bb]
                 hdr_clbl[b] = g_gcfg_bb_lbl[cont_bb]
+                hdr_cont_bb[b] = cont_bb
             } else if g_gcfg_succ_cnt[b] >= 2 {
-                let m_bb = gpu_str_find_sel_merge(b)
+                let bhdr = g_gcfg_loop_hdr[b]
+                var encl_cont: i64 = -1
+                if bhdr >= 0 { encl_cont = hdr_cont_bb[bhdr] }
+                let m_bb = gpu_str_find_sel_merge(b, encl_cont)
                 if m_bb < 0 {
                     // Two branches that neither converge internally: defer unreachable merge block
                     sel_mlbl[b] = -2
@@ -545,7 +641,10 @@ fn gpu_structurize_fn(fi: i64) {
                         }
                         pi += 1
                     }
-                    if mpc > 0 {
+                    let skip_tramp = (mpc == 1 && mpreds[0] != b &&
+                                      g_gcfg_pred_cnt[mpreds[0]] == 1 && g_gcfg_succ_cnt[mpreds[0]] == 1 &&
+                                      (g_gcfg_bb_end[mpreds[0]] - g_gcfg_bb_start[mpreds[0]]) == 2)
+                    if mpc > 0 && !skip_tramp {
                         gpu_str_split_edges(fi, m_bb, mpreds, mpc, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap)
                         sys_munmap(mpreds as *u8, align_up((g_gcfg_pred_cnt[m_bb] + 1) * sizeof(i64), 4096))
                         did_split = true
@@ -652,6 +751,7 @@ fn gpu_structurize_fn(fi: i64) {
     sys_munmap(used_merge, align_up(mr_cap * sizeof(u8), 4096))
     sys_munmap(hdr_mlbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
     sys_munmap(hdr_clbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
+    sys_munmap(hdr_cont_bb as *u8, align_up(mr_cap * sizeof(i64), 4096))
     sys_munmap(sel_mlbl as *u8, align_up(mr_cap * sizeof(i64), 4096))
     sys_munmap(sw_buf as *u8, align_up(sw_cap * sizeof(i64), 4096))
     sys_munmap(cur_div as *u8, align_up(vc_cap * sizeof(i64), 4096))
