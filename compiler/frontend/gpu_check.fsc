@@ -1,0 +1,575 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU code validation with locations and call chains.
+//
+// Runs once at the end of lowering (`lower_from`, before the memory audit), over every function reachable from a
+// @kernel/@device function. Plain helpers are lowered in the host domain, so the frontend cannot reject a host-only
+// operation inside them when it lowers them; this pass finds them in the IR instead. Every problem is reported as an
+// ordinary sink diagnostic (file:line, JSON code gpu_*), followed by the call chain from the kernel.
+//
+// A problem inside a std/ function is attributed to the deepest call in user code that leads to it, so the primary
+// location is a line the user can edit; the chain and the cause (in std/) follow as notes.
+//
+// All message text lives in gc_primary_text / gc_reason_text / gc_cause_text below.
+
+import core.config
+import core.mem_io
+import core.diag
+import core.diag_sink
+import ir.types
+import ir.ir_defs
+import frontend.attrs_types
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const GP_NONE       = 0
+const GP_GLOBAL     = 1    // LeaGlobal: host global variable
+const GP_EXTERN     = 2    // CallExtern: C function
+const GP_SYSCALL    = 3    // Syscall
+const GP_ASM        = 4    // Asm: CPU-specific instruction
+const GP_CALLIND    = 5    // CallInd: call through a function pointer
+const GP_LEAFN      = 6    // LeaFn: takes a function's address
+const GP_RODATA     = 7    // LeaRodata: string literal / host read-only data
+const GP_LAUNCH     = 8    // GpuLaunch
+const GP_HOSTFN     = 9    // call to an @host function
+const GP_KERNELCALL = 10   // call to a @kernel function
+const GP_UNDEF      = 11   // call to a function without a body
+const GP_REC        = 12   // call that closes a cycle
+
+fn gc_is_lib(fi: i64) -> bool {
+    let f = g_funcs[fi].file
+    if f == null { return true }
+    return f[0] == 's' && f[1] == 't' && f[2] == 'd' && (f[3] == '/' || f[3] == '\\')
+}
+
+fn gc_inst_problem(inst: *IRInst) -> i64 {
+    let op = inst.op
+    if op == IROp.LeaGlobal  { return GP_GLOBAL }
+    if op == IROp.CallExtern { return GP_EXTERN }
+    if op == IROp.Syscall    { return GP_SYSCALL }
+    if op == IROp.Asm        { return GP_ASM }
+    if op == IROp.CallInd    { return GP_CALLIND }
+    if op == IROp.LeaFn      { return GP_LEAFN }
+    if op == IROp.LeaRodata  { return GP_RODATA }
+    if op == IROp.GpuLaunch  { return GP_LAUNCH }
+    if op == IROp.Call {
+        let cal = inst.imm
+        if cal < 0 || cal >= g_func_cnt || g_funcs[cal].defined == 0 { return GP_UNDEF }
+        if g_funcs[cal].gpu_host_only != 0 { return GP_HOSTFN }
+        if g_funcs[cal].gpu_stage == GPU_STAGE_COMPUTE { return GP_KERNELCALL }
+    }
+    return GP_NONE
+}
+
+// Name that goes with a problem (global, C function, function), as text and length.
+fn gc_prob_name(prob: i64, inst: *IRInst, out_len: *i64) -> *const u8 {
+    out_len[0] = 0
+    if prob == GP_GLOBAL && inst.imm >= 0 && inst.imm < g_global_cnt {
+        out_len[0] = g_globals[inst.imm].name_len
+        return g_globals[inst.imm].name_ptr
+    }
+    if prob == GP_EXTERN && inst.imm >= 0 && inst.imm < g_ext_fn_cnt {
+        out_len[0] = cstr_len(g_ext_fns[inst.imm].sym_name)
+        return g_ext_fns[inst.imm].sym_name
+    }
+    if (prob == GP_LEAFN || prob == GP_HOSTFN || prob == GP_KERNELCALL || prob == GP_UNDEF || prob == GP_REC) &&
+       inst.imm >= 0 && inst.imm < g_func_cnt {
+        out_len[0] = g_funcs[inst.imm].name_len
+        return g_funcs[inst.imm].name_ptr
+    }
+    return ""
+}
+
+fn gc_q(name: *const u8, len: i64) {
+    ib_cstr("'")
+    ib_put(name, len)
+    ib_cstr("'")
+}
+
+fn gc_fn_q(fi: i64) { gc_q(g_funcs[fi].name_ptr, g_funcs[fi].name_len) }
+
+// Text when the problem is in user code, at the primary location.
+fn gc_primary_text(prob: i64, name: *const u8, nlen: i64, fi: i64, callee: i64) {
+    if prob == GP_GLOBAL { ib_cstr("cannot access host global variable "); gc_q(name, nlen); ib_cstr(" from GPU code") }
+    else if prob == GP_EXTERN { ib_cstr("cannot call host extern fn "); gc_q(name, nlen); ib_cstr(" from GPU code") }
+    else if prob == GP_SYSCALL { ib_cstr("@syscall is not allowed in GPU code") }
+    else if prob == GP_ASM { ib_cstr("CPU-specific instructions (inline asm, @rdtsc, ...) are not allowed in GPU code") }
+    else if prob == GP_CALLIND { ib_cstr("indirect function pointer calls are not supported in GPU code") }
+    else if prob == GP_LEAFN { ib_cstr("taking the address of function "); gc_q(name, nlen); ib_cstr(" is not supported in GPU code") }
+    else if prob == GP_RODATA { ib_cstr("string literals are not supported in GPU code (they live in host memory)") }
+    else if prob == GP_LAUNCH { ib_cstr("'@gpu_launch' can only be called from host code") }
+    else if prob == GP_HOSTFN { ib_cstr("cannot call @host function "); gc_q(name, nlen); ib_cstr(" from GPU code") }
+    else if prob == GP_KERNELCALL { ib_cstr("cannot call @kernel function "); gc_q(name, nlen); ib_cstr(" directly; use @gpu_launch(...)") }
+    else if prob == GP_UNDEF { ib_cstr("call to function "); gc_q(name, nlen); ib_cstr(", which has no body") }
+    else {
+        ib_cstr("recursion is not allowed in GPU code: ")
+        gc_fn_q(fi)
+        if callee == fi { ib_cstr(" calls itself") }
+        else { ib_cstr(" calls "); gc_fn_q(callee); ib_cstr(", which leads back to "); gc_fn_q(fi) }
+    }
+}
+
+// Reason when the problem is in std/ code and the error is reported at the user's call into it.
+fn gc_reason_text(prob: i64, name: *const u8, nlen: i64, fi: i64, callee: i64) {
+    if prob == GP_GLOBAL { ib_cstr("it uses the host global variable "); gc_q(name, nlen) }
+    else if prob == GP_EXTERN { ib_cstr("it calls the C function "); gc_q(name, nlen) }
+    else if prob == GP_SYSCALL { ib_cstr("it makes operating-system calls") }
+    else if prob == GP_ASM { ib_cstr("it uses CPU-specific instructions") }
+    else if prob == GP_CALLIND { ib_cstr("it calls through function pointers") }
+    else if prob == GP_LEAFN { ib_cstr("it takes the address of function "); gc_q(name, nlen) }
+    else if prob == GP_RODATA { ib_cstr("it uses string literals (they live in host memory)") }
+    else if prob == GP_LAUNCH { ib_cstr("it calls @gpu_launch, which is host only") }
+    else if prob == GP_HOSTFN { ib_cstr("it calls the @host function "); gc_q(name, nlen) }
+    else if prob == GP_KERNELCALL { ib_cstr("it calls the @kernel function "); gc_q(name, nlen) }
+    else if prob == GP_UNDEF { ib_cstr("it calls "); gc_q(name, nlen); ib_cstr(", which has no body") }
+    else {
+        ib_cstr("recursion is not allowed (")
+        gc_fn_q(fi)
+        if callee == fi { ib_cstr(" calls itself)") }
+        else { ib_cstr(" calls "); gc_fn_q(callee); ib_cstr(", which leads back to it)") }
+    }
+}
+
+// The cause line of the notes: what the leaf function does.
+fn gc_cause_text(prob: i64, name: *const u8, nlen: i64) {
+    if prob == GP_GLOBAL { ib_cstr("uses host global variable "); gc_q(name, nlen) }
+    else if prob == GP_EXTERN { ib_cstr("calls the C function "); gc_q(name, nlen) }
+    else if prob == GP_SYSCALL { ib_cstr("makes an operating-system call (@syscall)") }
+    else if prob == GP_ASM { ib_cstr("uses a CPU-specific instruction") }
+    else if prob == GP_CALLIND { ib_cstr("calls through a function pointer") }
+    else if prob == GP_LEAFN { ib_cstr("takes the address of function "); gc_q(name, nlen) }
+    else if prob == GP_RODATA { ib_cstr("uses a string literal") }
+    else if prob == GP_LAUNCH { ib_cstr("calls @gpu_launch") }
+    else if prob == GP_HOSTFN { ib_cstr("calls the @host function "); gc_q(name, nlen) }
+    else if prob == GP_KERNELCALL { ib_cstr("calls the @kernel function "); gc_q(name, nlen) }
+    else if prob == GP_UNDEF { ib_cstr("calls "); gc_q(name, nlen); ib_cstr(", which has no body") }
+    else { ib_cstr("calls "); gc_q(name, nlen); ib_cstr(", which leads back to it") }
+}
+
+fn gc_prob_code(prob: i64) -> *const u8 {
+    if prob == GP_REC { return "gpu_recursion" }
+    if prob == GP_HOSTFN || prob == GP_KERNELCALL || prob == GP_UNDEF { return "gpu_call" }
+    return "gpu_host_only"
+}
+
+fn gc_prob_kind_name(prob: i64) -> *const u8 {
+    if prob == GP_GLOBAL { return "host_global" }
+    if prob == GP_EXTERN { return "extern_fn" }
+    if prob == GP_SYSCALL { return "syscall" }
+    if prob == GP_ASM { return "cpu_instruction" }
+    if prob == GP_CALLIND { return "indirect_call" }
+    if prob == GP_LEAFN { return "function_pointer" }
+    if prob == GP_RODATA { return "string_literal" }
+    if prob == GP_LAUNCH { return "gpu_launch" }
+    if prob == GP_HOSTFN { return "host_fn" }
+    if prob == GP_KERNELCALL { return "kernel_call" }
+    if prob == GP_UNDEF { return "no_body" }
+    return "recursion"
+}
+
+// --- Notes (printed after the error by die_span_print) ---
+
+fn gc_eprint_loc(fi: i64, line: i64) {
+    let f = g_funcs[fi].file
+    if f != null { eprint_cstr(f) } else { eprint_cstr("<input>") }
+    eprint_cstr(":")
+    eprint_i64(line)
+}
+
+fn gc_eprint_fn(fi: i64) {
+    eprint_cstr("'")
+    eprint_str(g_funcs[fi].name_ptr, g_funcs[fi].name_len)
+    eprint_cstr("'")
+}
+
+const GC_NOTE_HEAD: i64 = 5
+const GC_NOTE_TAIL: i64 = 4
+
+fn gpu_chain_notes_text() {
+    let ci = g_sink_gchain_cur - 1
+    if ci < 0 || ci >= g_sink_gchain_cnt { return }
+    let c = &g_sink_gchains[ci]
+    let n = c.hop_cnt
+    let elide = n > GC_NOTE_HEAD + GC_NOTE_TAIL + 1
+    var k: i64 = 0
+    while k < n {
+        if elide && k >= GC_NOTE_HEAD && k < n - GC_NOTE_TAIL {
+            if k == GC_NOTE_HEAD {
+                eprint_cstr("note: ... ")
+                eprint_i64(n - GC_NOTE_HEAD - GC_NOTE_TAIL)
+                eprint_cstr(" more calls ...\n")
+            }
+        } else {
+            let h = &g_sink_ghops[c.hop_start + k]
+            eprint_cstr("note: ")
+            if k == 0 && g_funcs[h.caller].gpu_stage == GPU_STAGE_COMPUTE { eprint_cstr("kernel ") }
+            gc_eprint_fn(h.caller)
+            eprint_cstr(" calls ")
+            gc_eprint_fn(h.callee)
+            eprint_cstr(" at ")
+            gc_eprint_loc(h.caller, h.line)
+            eprint_cstr("\n")
+        }
+        k += 1
+    }
+    if c.show_cause != 0 {
+        eprint_cstr("note: ")
+        gc_eprint_fn(c.fn_idx)
+        eprint_cstr(" ")
+        let start = g_ib.len
+        g_ib_limit = IB_UNLIMITED
+        gc_cause_text(c.kind, c.name, c.name_len)
+        eprint_str(g_ib.data + start, g_ib.len - start)
+        g_ib.len = start
+        eprint_cstr(" at ")
+        gc_eprint_loc(c.fn_idx, c.line)
+        eprint_cstr("\n")
+    }
+    if c.hint == 1 {
+        eprint_cstr("note: GPU code cannot allocate or free memory; allocate buffers on the host (gpu_alloc) and pass them to the kernel\n")
+    } else if c.hint == 2 {
+        eprint_cstr("note: std functions that allocate, print, use the operating system, or read tables and string literals cannot run on the GPU\n")
+    }
+}
+
+fn gc_json_file(fi: i64) {
+    let f = g_funcs[fi].file
+    if f != null { print_cstr("\""); let rf = src_path_real(f); json_str_body(rf, cstr_len(rf)); print_cstr("\"") } else { print_cstr("null") }
+}
+
+fn gpu_chain_notes_json() {
+    let ci = g_sink_gchain_cur - 1
+    if ci < 0 || ci >= g_sink_gchain_cnt { return }
+    let c = &g_sink_gchains[ci]
+    print_cstr(",\"callChain\":[")
+    var k: i64 = 0
+    while k < c.hop_cnt {
+        let h = &g_sink_ghops[c.hop_start + k]
+        if k > 0 { print_cstr(",") }
+        print_cstr("{\"caller\":\"")
+        json_str_body(g_funcs[h.caller].name_ptr, g_funcs[h.caller].name_len)
+        print_cstr("\",\"callee\":\"")
+        json_str_body(g_funcs[h.callee].name_ptr, g_funcs[h.callee].name_len)
+        print_cstr("\",\"file\":")
+        gc_json_file(h.caller)
+        json_key_i64("line", h.line)
+        print_cstr("}")
+        k += 1
+    }
+    print_cstr("],\"cause\":{\"kind\":\"")
+    print_cstr(gc_prob_kind_name(c.kind))
+    print_cstr("\",\"function\":\"")
+    json_str_body(g_funcs[c.fn_idx].name_ptr, g_funcs[c.fn_idx].name_len)
+    print_cstr("\",\"file\":")
+    gc_json_file(c.fn_idx)
+    json_key_i64("line", c.line)
+    if c.name_len > 0 {
+        print_cstr(",\"name\":\"")
+        json_str_body(c.name, c.name_len)
+        print_cstr("\"")
+    }
+    print_cstr("}")
+}
+
+// --- The pass ---
+
+fn gc_chain_add(hop_start: i64, hop_cnt: i64, kind: i64, fn_idx: i64, line: i64, name: *const u8, nlen: i64, show_cause: i64, hint: i64) -> i64 {
+    if g_sink_gchain_cnt >= g_sink_gchain_cap {
+        g_sink_gchains = mmap_grow_buf(g_sink_gchains as *u8, g_sink_gchain_cap, sizeof(GpuChain), g_sink_gchain_cnt + 1, &g_sink_gchain_cap) as *GpuChain
+    }
+    let c = &g_sink_gchains[g_sink_gchain_cnt]
+    c.hop_start = hop_start
+    c.hop_cnt = hop_cnt
+    c.kind = kind
+    c.fn_idx = fn_idx
+    c.line = line
+    c.name = name
+    c.name_len = nlen
+    c.show_cause = show_cause
+    c.hint = hint
+    g_sink_gchain_cnt += 1
+    return g_sink_gchain_cnt
+}
+
+fn gc_hop_add(caller: i64, callee: i64, line: i64) {
+    if g_sink_ghop_cnt >= g_sink_ghop_cap {
+        g_sink_ghops = mmap_grow_buf(g_sink_ghops as *u8, g_sink_ghop_cap, sizeof(GpuHop), g_sink_ghop_cnt + 1, &g_sink_ghop_cap) as *GpuHop
+    }
+    g_sink_ghops[g_sink_ghop_cnt].caller = caller
+    g_sink_ghops[g_sink_ghop_cnt].callee = callee
+    g_sink_ghops[g_sink_ghop_cnt].line = line
+    g_sink_ghop_cnt += 1
+}
+
+// Which cause to name when a std/ call leads to several: what the user is most likely to recognise first.
+fn gc_prob_rank(prob: i64) -> i64 {
+    if prob == GP_SYSCALL { return 0 }
+    if prob == GP_EXTERN { return 1 }
+    if prob == GP_GLOBAL { return 2 }
+    if prob == GP_LAUNCH { return 3 }
+    if prob == GP_HOSTFN { return 4 }
+    if prob == GP_KERNELCALL { return 5 }
+    if prob == GP_CALLIND { return 6 }
+    if prob == GP_LEAFN { return 7 }
+    if prob == GP_ASM { return 8 }
+    if prob == GP_REC { return 9 }
+    if prob == GP_UNDEF { return 10 }
+    return 11
+}
+
+// Emits one diagnostic for the problem at IR index `kabs` of function `u`. `b` is the std/ function the user
+// calls (-1 when the problem is reported where it is); `loc_fn` / `loc_cidx` are the function and the IR index of
+// the call (or of the problem itself) that give the primary location.
+fn gc_emit(u: i64, kabs: i64, prob: i64, rec_callee: i64, b: i64, loc_fn: i64, loc_cidx: i64, par: *i64, parc: *i64) {
+    let inst = &g_ir[kabs]
+    var path: [130]i64
+    var depth: i64 = 0
+    var x = u
+    while x >= 0 && depth < 128 {
+        path[depth] = x
+        depth += 1
+        x = par[x]
+    }
+    var lo: i64 = 0
+    var hi: i64 = depth - 1
+    while lo < hi {
+        let t = path[lo]; path[lo] = path[hi]; path[hi] = t
+        lo += 1; hi -= 1
+    }
+
+    var nlen: i64 = 0
+    var name = gc_prob_name(prob, inst, &nlen)
+    if prob == GP_REC { name = g_funcs[rec_callee].name_ptr; nlen = g_funcs[rec_callee].name_len }
+
+    ib_ensure()
+    g_ib.len = 0
+    g_ib_limit = IB_UNLIMITED
+    if b >= 0 {
+        gc_fn_q(b)
+        ib_cstr(" cannot be used in GPU code: ")
+        gc_reason_text(prob, name, nlen, u, rec_callee)
+    } else {
+        gc_primary_text(prob, name, nlen, u, rec_callee)
+    }
+    let msg = str_dup_cstr(g_ib.data, g_ib.len)
+
+    let hs = g_sink_ghop_cnt
+    var i: i64 = 1
+    while i < depth {
+        gc_hop_add(path[i - 1], path[i], g_ir[parc[path[i]]].line)
+        i += 1
+    }
+    var hint: i64 = 0
+    var show_cause: i64 = 0
+    if b >= 0 {
+        show_cause = 1
+        hint = 2
+        if g_funcs[b].alloc_role != 0 { hint = 1 }
+    }
+    let chain = gc_chain_add(hs, depth - 1, prob, u, inst.line, name, nlen, show_cause, hint)
+    if depth - 1 <= 0 && show_cause == 0 { g_sink_gchain = 0 } else { g_sink_gchain = chain }
+    g_sink_code = gc_prob_code(prob)
+    let line = g_ir[loc_cidx].line
+    sink_push(g_funcs[loc_fn].file, line, 0, line, 0, msg, null as *const u8, 0)
+}
+
+fn gpu_check_program() {
+    if g_gpu_fn_cnt <= 0 || g_sink_printed != 0 { return }
+    let n = g_func_cnt
+    if n <= 0 { return }
+    let par   = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let parc  = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let order = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let seen  = mmap_alloc_buf(n, sizeof(u8))
+    let color = mmap_alloc_buf(n, sizeof(u8))
+    let rec_k = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let rec_to = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let dfs_f = mmap_alloc_buf(n + 4, sizeof(i64)) as *i64
+    let dfs_k = mmap_alloc_buf(n + 4, sizeof(i64)) as *i64
+    // std/ reports, one per (calling function, call): at most one per reachable function
+    let s_fn   = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_cidx = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_b    = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_u    = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_k    = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_prob = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let s_rc   = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    var site_cnt: i64 = 0
+
+    var fi: i64 = 0
+    while fi < n { par[fi] = -1; rec_k[fi] = -1; fi += 1 }
+
+    // 1. Reachability, breadth first: @kernel roots first, then @device functions no kernel reached.
+    var qt: i64 = 0
+    var qh: i64 = 0
+    var pass: i64 = 0
+    while pass < 2 {
+        fi = 0
+        while fi < n {
+            if g_funcs[fi].defined != 0 && seen[fi] == 0u8 {
+                var root = false
+                if pass == 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE { root = true }
+                if pass == 1 && g_funcs[fi].gpu_stage != GPU_STAGE_NONE { root = true }
+                if root { seen[fi] = 1u8; order[qt] = fi; qt += 1 }
+            }
+            fi += 1
+        }
+        while qh < qt {
+            let u = order[qh]
+            qh += 1
+            let st = g_funcs[u].ir_start
+            var k: i64 = 0
+            while k < g_funcs[u].ir_count {
+                if g_ir[st + k].op == IROp.Call {
+                    let cal = g_ir[st + k].imm
+                    // @host and @kernel callees are reported at the call, not entered
+                    if cal >= 0 && cal < n && g_funcs[cal].defined != 0 && seen[cal] == 0u8 &&
+                       g_funcs[cal].gpu_host_only == 0 && g_funcs[cal].gpu_stage != GPU_STAGE_COMPUTE {
+                        seen[cal] = 1u8
+                        par[cal] = u
+                        parc[cal] = st + k
+                        order[qt] = cal
+                        qt += 1
+                    }
+                }
+                k += 1
+            }
+        }
+        pass += 1
+    }
+
+    // 2. Cycles: depth first with three colors; the call that closes a cycle is recorded on its caller.
+    var oi: i64 = 0
+    while oi < qt {
+        let root = order[oi]
+        if color[root] == 0u8 {
+            var top: i64 = 0
+            color[root] = 1u8
+            dfs_f[0] = root
+            dfs_k[0] = 0
+            while top >= 0 {
+                let u = dfs_f[top]
+                let k = dfs_k[top]
+                if k < g_funcs[u].ir_count {
+                    dfs_k[top] = k + 1
+                    let ci = g_funcs[u].ir_start + k
+                    if g_ir[ci].op == IROp.Call {
+                        let cal = g_ir[ci].imm
+                        if cal >= 0 && cal < n && seen[cal] != 0u8 {
+                            if color[cal] == 1u8 {
+                                if rec_k[u] < 0 { rec_k[u] = ci; rec_to[u] = cal }
+                            } else if color[cal] == 0u8 {
+                                color[cal] = 1u8
+                                top += 1
+                                dfs_f[top] = cal
+                                dfs_k[top] = 0
+                            }
+                        }
+                    }
+                } else {
+                    color[u] = 2u8
+                    top -= 1
+                }
+            }
+        }
+        oi += 1
+    }
+
+    // 3. Problems, in breadth-first order. User code: every problem, at most one per line, reported where it is.
+    //    std/ code: attributed to the deepest call in user code that leads into it; one report per such call,
+    //    naming the cause that ranks first.
+    oi = 0
+    while oi < qt {
+        let u = order[oi]
+        let st = g_funcs[u].ir_start
+        let lib = gc_is_lib(u)
+        var b: i64 = -1
+        var loc_fn: i64 = u
+        var loc_cidx: i64 = -1
+        if lib {
+            var x = u
+            while par[x] >= 0 && gc_is_lib(par[x]) { x = par[x] }
+            if par[x] >= 0 { b = x; loc_fn = par[x]; loc_cidx = parc[x] }
+        }
+        // user code: one report per line, naming the problem that ranks first on it
+        var pend_line: i64 = -1
+        var pend_ci: i64 = -1
+        var pend_prob: i64 = 0
+        var pend_rc: i64 = -1
+        var k: i64 = 0
+        while k < g_funcs[u].ir_count {
+            let ci = st + k
+            var prob = gc_inst_problem(&g_ir[ci])
+            var rc: i64 = -1
+            if prob == GP_NONE && rec_k[u] == ci { prob = GP_REC; rc = rec_to[u] }
+            if prob != GP_NONE {
+                if b >= 0 {
+                    var s: i64 = 0
+                    while s < site_cnt && !(s_fn[s] == loc_fn && s_cidx[s] == loc_cidx) { s += 1 }
+                    if s == site_cnt {
+                        s_fn[s] = loc_fn; s_cidx[s] = loc_cidx; s_b[s] = b
+                        s_u[s] = u; s_k[s] = ci; s_prob[s] = prob; s_rc[s] = rc
+                        site_cnt += 1
+                    } else if gc_prob_rank(prob) < gc_prob_rank(s_prob[s]) {
+                        s_u[s] = u; s_k[s] = ci; s_prob[s] = prob; s_rc[s] = rc
+                    }
+                } else if g_ir[ci].line == pend_line {
+                    if gc_prob_rank(prob) < gc_prob_rank(pend_prob) { pend_ci = ci; pend_prob = prob; pend_rc = rc }
+                } else {
+                    if pend_ci >= 0 { gc_emit(u, pend_ci, pend_prob, pend_rc, -1, u, pend_ci, par, parc) }
+                    pend_line = g_ir[ci].line; pend_ci = ci; pend_prob = prob; pend_rc = rc
+                }
+            }
+            k += 1
+        }
+        if pend_ci >= 0 { gc_emit(u, pend_ci, pend_prob, pend_rc, -1, u, pend_ci, par, parc) }
+        oi += 1
+    }
+    var si: i64 = 0
+    while si < site_cnt {
+        gc_emit(s_u[si], s_k[si], s_prob[si], s_rc[si], s_b[si], s_fn[si], s_cidx[si], par, parc)
+        si += 1
+    }
+}
+
+// Inlining limits of gpu_ir/inline.fsc, reported at the function that hit them. `callee` is the call being inlined
+// (-1 if none), `line` its line (0: use the function's first line), `max_insts` the instruction limit, or 0 for the
+// nesting limit.
+fn gpu_die_limit(fi: i64, callee: i64, line: i64, max_insts: i64) {
+    var ln = line
+    if ln <= 0 {
+        var k: i64 = 0
+        while k < g_funcs[fi].ir_count && ln <= 0 {
+            ln = g_ir[g_funcs[fi].ir_start + k].line
+            k += 1
+        }
+    }
+    ib_ensure()
+    g_ib.len = 0
+    g_ib_limit = IB_UNLIMITED
+    if max_insts > 0 {
+        ib_cstr("GPU function "); gc_fn_q(fi)
+        ib_cstr(" is too large after inlining its calls (more than "); ib_uint(max_insts)
+        ib_cstr(" IR instructions)")
+        if callee >= 0 { ib_cstr("; it was inlining "); gc_fn_q(callee) }
+    } else {
+        ib_cstr("calls inside GPU function "); gc_fn_q(fi); ib_cstr(" are nested more than 64 levels deep")
+    }
+    let msg = str_dup_cstr(g_ib.data, g_ib.len)
+    g_sink_code = "gpu_limit"
+    sink_push(g_funcs[fi].file, ln, 0, ln, 0, msg, null as *const u8, 0)
+    sink_exit()
+}

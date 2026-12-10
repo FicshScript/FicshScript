@@ -68,7 +68,8 @@ for backend, tgt in (("amd", "gfx1101"), ("amd", "gfx942"), ("nvidia", "sm_61"),
 print("  ok: rounding-discriminating f32/f64 @fma passed on gfx1101, gfx942, sm_61, sm_89")
 PY
 
-# 4. Fail-loud gpu_ice (exit 70) on unhandled IR op (e.g., lea_rodata across AMD, SASS, PTX)
+# 4. Closed LeaRodata hole: string literal in @kernel fails cleanly with located compile error (exit 1)
+# across AMD, SASS, and PTX (the backend gpu_ice default remains as a defensive compiler backstop).
 cat > "$WORK/unhandled_op.fsc" << 'EOF'
 @kernel(workgroup = [32, 1, 1])
 fn bad_rodata(out: []global u64) {
@@ -82,13 +83,13 @@ for tgt in amd:gfx1101 nvidia:sm_89 nvidia-ptx:sm_89; do
     "$FICSHC" -O2 --gpu="$tgt" --gpu-emit-only --gpu-emit-dir="$WORK/bad_${tgt//:/_}" "$WORK/unhandled_op.fsc" 2>"$WORK/bad.err"
     RC=$?
     set -e
-    if [ "$RC" -ne 70 ]; then
-        echo "FAIL: expected exit 70 gpu_ice on unhandled IR op for $tgt, got rc=$RC" >&2
+    if [ "$RC" -ne 1 ]; then
+        echo "FAIL: expected exit 1 compile error for string literal on $tgt, got rc=$RC" >&2
         cat "$WORK/bad.err" >&2
         exit 1
     fi
-    grep -q "ficshc internal error" "$WORK/bad.err"
+    grep -q "string literals are not supported in GPU code" "$WORK/bad.err"
 done
-echo "  ok: unhandled IR op fails loud with gpu_ice (exit 70) across AMD, SASS, and PTX"
+echo "  ok: string literal in @kernel fails cleanly with located compile error across AMD, SASS, and PTX"
 
 gpu_summary

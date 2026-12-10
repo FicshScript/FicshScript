@@ -211,13 +211,13 @@ check_fail "kernel_fnptr_param" "GPU-POD value or global/constant pointer" '
 @kernel(workgroup = [1, 1, 1]) fn k(cb: fn() -> i64) {}
 fn main() -> i64 { return 0 }'
 
-check_fail "portable_helper_extern" "host-only operation is not allowed" '
+check_fail "portable_helper_extern" "host extern fn" '
 extern "libc.so.6" fn puts(s: *const u8) -> i32
 fn portable_bad() -> i32 { return puts("hi") }
 @kernel(workgroup = [1, 1, 1]) fn k() { let _ = portable_bad() }
 fn main() -> i64 { return 0 }'
 
-check_fail "portable_helper_host_global" "host-only operation is not allowed" '
+check_fail "portable_helper_host_global" "host global variable" '
 var g_val: i64 = 7
 fn portable_read_g() -> i64 { return g_val }
 @kernel(workgroup = [1, 1, 1]) fn k(out: *global i64) { out[0] = portable_read_g() }
