@@ -67,6 +67,7 @@ SUITE=(
     "f4-gpu-diag:$ROOT/tests/gpu/test_f4_gpu_diag.sh $FICSHC"
     "c4-plain-helper-dev:$ROOT/tests/gpu/test_c4_plain_helper_dev.sh $FICSHC"
     "f5-k5p3-bitops:$ROOT/tests/gpu/test_f5_k5p3_host_indep_bitops.sh $FICSHC"
+    "f1-infer:$ROOT/tests/gpu/test_f1_infer.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
