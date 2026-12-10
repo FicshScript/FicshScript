@@ -177,7 +177,7 @@ fn too_big(out: []global u32) {
 }
 fn main() -> i64 { return 0 }
 EOF
-neg_check "smem overflow sm_110" "nvidia:sm_110" "per-workgroup limit" "$TMP/smem_big.fsc"
+neg_check "smem overflow sm_110" "nvidia:sm_110" "allows at most" "$TMP/smem_big.fsc"
 echo "  ok: negative architecture/qualifier/SMEM diagnostics verified"
 
 gpu_summary

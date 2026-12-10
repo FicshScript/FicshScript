@@ -1,0 +1,393 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU Per-Target Launch Limits (workgroup, @shared, register-limited workgroup) & Checks
+//
+// The only place that holds per-target launch limits. Backends call gpu_lim_check_lds() after their LDS layout and
+// gpu_lim_note_regs() after register allocation; gpu_limits_check_program() checks every kernel against every
+// requested target before code generation (and under --check).
+
+import core.config
+import core.mem_io
+import core.diag
+import core.diag_sink
+import lex.lexer
+import ir.types
+import ir.ir_defs
+import frontend.modules
+import gpu_ir.variants
+import amdgpu.isa_tables
+import nv_sass.nv_targets
+
+const GPU_LIM_FAM_VULKAN = 0
+const GPU_LIM_FAM_AMD    = 1
+const GPU_LIM_FAM_NV     = 2
+const GPU_LIM_FAM_NV_PTX = 3
+
+struct GpuLimits {
+    max_wg: i64,        // work-items per workgroup
+    max_wg_x: i64,
+    max_wg_y: i64,
+    max_wg_z: i64,
+    lds_bytes: i64,     // @shared bytes per workgroup (NVIDIA: static .shared limit)
+    reg_file: i64,      // AMD: VGPRs per SIMD lane; NVIDIA: 32-bit registers per block; 0 = driver allocates
+    reg_gran: i64,      // register allocation granule (AMD VGPRs, NVIDIA registers per thread)
+    simds: i64,         // AMD: SIMDs one workgroup spans (WGP mode / CDNA CU); NVIDIA: 1
+    wave: i64,          // wave / warp size
+}
+
+// Vulkan targets name an API, not a device: the ceiling is the largest value any known implementation reports
+// (RADV/AMDVLK/ANV 1024 and 64 KiB; NVIDIA 1024x1024x64 and 48 KiB; MoltenVK, Mali, Adreno, lavapipe 32 KiB).
+// Anything below the ceiling compiles and is checked against the real device at @gpu_launch.
+const GPU_LIM_VULKAN: GpuLimits = GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536, reg_file: 0, reg_gran: 1, simds: 1, wave: 1 }
+
+// Indexed by AMD_TGT_*. RDNA runs wave32 in WGP mode (a workgroup spans 4 SIMDs); CDNA runs wave64 on one CU (4 SIMDs).
+// reg_file: 1536 on gfx1100/1101/1151/gfx12, 1024 on the other RDNA parts and the gfx10/gfx11 generics, 512 unified
+// VGPR+AGPR on gfx90a/942/950, 256 arch VGPRs on gfx908 (checked against LLVM's caps at workgroup 1024).
+const GPU_LIM_AMD: [AMD_TGT_COUNT]GpuLimits = [
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1010
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1011
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1012
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1013
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1030
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1031
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1032
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1033
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1034
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1035
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1036
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx1100
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx1101
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1102
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1103
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1150
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx1151
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1152
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx1153
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx1200
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx1201
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx10-1-generic
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx10-3-generic
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1024, reg_gran: 8, simds: 4, wave: 32 }, // gfx11-generic
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 1536, reg_gran: 8, simds: 4, wave: 32 }, // gfx12-generic
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 256,  reg_gran: 4, simds: 4, wave: 64 }, // gfx908
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 512,  reg_gran: 8, simds: 4, wave: 64 }, // gfx90a
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 65536,  reg_file: 512,  reg_gran: 8, simds: 4, wave: 64 }, // gfx942
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 1024, lds_bytes: 163840, reg_file: 512,  reg_gran: 8, simds: 4, wave: 64 }, // gfx950
+]
+
+// Indexed by NV_TGT_*. Shared memory is emitted as static .shared, whose per-block limit is 48 KiB on every SM
+// (more needs dynamic shared memory plus cuFuncSetAttribute opt-in). 64K registers per block (32K on sm_62).
+const GPU_LIM_NV: [NV_TGT_COUNT]GpuLimits = [
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_60
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_61
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 32768, reg_gran: 8, simds: 1, wave: 32 }, // sm_62
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_70
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_72
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_75
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_80
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_86
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_87
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_89
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_90
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_100
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_103
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_110
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_120
+    GpuLimits { max_wg: 1024, max_wg_x: 1024, max_wg_y: 1024, max_wg_z: 64, lds_bytes: 49152, reg_file: 65536, reg_gran: 8, simds: 1, wave: 32 }, // sm_121
+]
+
+fn gpu_lim_get(fam: i64, arch_idx: i64, out: *GpuLimits) {
+    if fam == GPU_LIM_FAM_AMD { *out = GPU_LIM_AMD[arch_idx]; return }
+    if fam == GPU_LIM_FAM_NV { *out = GPU_LIM_NV[arch_idx]; return }
+    if fam == GPU_LIM_FAM_NV_PTX {
+        // The driver's PTX compiler fits registers to .reqntid, so no register limit applies at compile time
+        *out = GPU_LIM_NV[arch_idx]
+        out.reg_file = 0
+        return
+    }
+    *out = GPU_LIM_VULKAN
+}
+
+// Largest workgroup a kernel that uses `regs` registers per work-item can launch with (0 regs = unknown).
+fn gpu_lim_max_wg_for_regs(l: *GpuLimits, regs: i64) -> i64 {
+    if l.reg_file <= 0 || regs <= 0 { return l.max_wg }
+    let r = align_up(regs, l.reg_gran)
+    var mx: i64 = 0
+    if l.simds > 1 || l.wave == 64 {
+        // AMD: waves per SIMD that fit, times the SIMDs the workgroup spans, times the wave size
+        mx = (l.reg_file / r) * l.simds * l.wave
+    } else {
+        // NVIDIA: whole warps whose registers fit in the per-block register file
+        mx = (l.reg_file / (r * l.wave)) * l.wave
+    }
+    if mx > l.max_wg { mx = l.max_wg }
+    return mx
+}
+
+// --- Arena-backed message builder (the sink retains the pointer) ---
+struct GlMsg {
+    p: *u8,
+    n: i64,
+}
+
+fn gl_init(m: *GlMsg) { m.p = arena_alloc(512); m.n = 0; m.p[0] = 0u8 }
+fn gl_str(m: *GlMsg, s: *const u8, len: i64) {
+    var i: i64 = 0
+    while i < len && m.n < 510 { m.p[m.n] = s[i]; m.n += 1; i += 1 }
+    m.p[m.n] = 0u8
+}
+fn gl_s(m: *GlMsg, s: *const u8) { gl_str(m, s, cstr_len(s)) }
+fn gl_n(m: *GlMsg, v: i64) {
+    var tmp: [24]u8
+    var x = v
+    var neg = false
+    if x < 0 { neg = true; x = 0 - x }
+    var k: i64 = 0
+    if x == 0 { tmp[0] = ('0' as u8); k = 1 }
+    while x > 0 { tmp[k] = (('0' as i64) + (x % 10)) as u8; x = x / 10; k += 1 }
+    if neg { gl_s(m, "-") }
+    while k > 0 { k -= 1; gl_str(m, &tmp[k], 1) }
+}
+
+fn gl_target(m: *GlMsg, fam: i64, arch_idx: i64, qual: i64, vk_ver: i64) {
+    if fam == GPU_LIM_FAM_AMD { gl_s(m, "amd:"); gl_s(m, amd_arch_name(arch_idx)); return }
+    if fam == GPU_LIM_FAM_NV || fam == GPU_LIM_FAM_NV_PTX {
+        if fam == GPU_LIM_FAM_NV { gl_s(m, "nvidia:") } else { gl_s(m, "nvidia-ptx:") }
+        var tb: [32]u8
+        let tl = nv_format_target_name(arch_idx, qual, &tb[0])
+        gl_str(m, &tb[0], tl)
+        return
+    }
+    gl_s(m, "vulkan:"); gl_n(m, vk_ver / 10); gl_s(m, "."); gl_n(m, vk_ver % 10)
+}
+
+fn gl_kernel(m: *GlMsg, kfi: i64) {
+    let orig = gpu_var_orig(kfi)
+    gl_s(m, "kernel '"); gl_str(m, g_funcs[orig].name_ptr, g_funcs[orig].name_len); gl_s(m, "': ")
+}
+
+fn gpu_lim_loc(kfi: i64, out_file: **const u8, out_line: *i64, out_col: *i64) {
+    let orig = gpu_var_orig(kfi)
+    *out_file = g_funcs[orig].file
+    *out_line = 0
+    *out_col = 0
+    let tp = g_funcs[orig].gpu_attr_tok
+    if tp > 0 && tp < g_tok_cnt {
+        *out_file = g_toks[tp].file
+        *out_line = g_toks[tp].line
+        *out_col = g_toks[tp].col
+    }
+}
+
+fn gpu_lim_error(kfi: i64, m: *GlMsg) {
+    var file: *const u8 = null as *const u8
+    var line: i64 = 0
+    var col: i64 = 0
+    gpu_lim_loc(kfi, &file, &line, &col)
+    let orig = gpu_var_orig(kfi)
+    let saved_inst = g_cur_inst
+    if g_funcs[orig].gen_inst_p1 > 0 { g_cur_inst = g_funcs[orig].gen_inst_p1 - 1 }
+    else { g_cur_inst = -1 }
+    g_sink_code = "gpu_limit"
+    sink_push(file, line, col, line, col, m.p, null as *const u8, 0)
+    g_cur_inst = saved_inst
+}
+
+fn gpu_lim_warn(kfi: i64, m: *GlMsg) {
+    var file: *const u8 = null as *const u8
+    var line: i64 = 0
+    var col: i64 = 0
+    gpu_lim_loc(kfi, &file, &line, &col)
+    if g_diag_json != 0 {
+        diag_json("warning", "gpu_limit", file, line, col, line, col, m.p)
+        print_cstr("}\n")
+        return
+    }
+    eprint_cstr("ficshc warning [")
+    if file != null { eprint_cstr(file) } else { eprint_cstr("<input>") }
+    eprint_cstr(":"); eprint_i64(line)
+    if col > 0 { eprint_cstr(":"); eprint_i64(col) }
+    eprint_cstr("]: "); eprint_cstr(m.p); eprint_cstr("\n")
+}
+
+// @shared bytes the kernel declares (4-byte aligned, as the SPIR-V pool lays them out).
+fn gpu_lim_declared_lds(kfi: i64) -> i64 {
+    let f = &g_funcs[kfi]
+    var b: i64 = 0
+    var si: i64 = 0
+    while si < f.slot_count {
+        let sl = &g_all_slots[f.slot_start + si]
+        if sl.is_shared != 0 {
+            var al = type_alignof(sl.type_id)
+            if al < 4 { al = 4 }
+            b = align_up(b, al)
+            b = align_up(b + type_sizeof(sl.type_id), 4)
+        }
+        si += 1
+    }
+    return b
+}
+
+// Workgroup shape and max_threads against one target. Returns the number of errors reported.
+fn gpu_lim_check_geometry(kfi: i64, fam: i64, arch_idx: i64, qual: i64, vk_ver: i64) -> i64 {
+    var l: GpuLimits
+    gpu_lim_get(fam, arch_idx, &l)
+    let f = &g_funcs[kfi]
+    var errs: i64 = 0
+    if f.gpu_wg_x > 0 {
+        let wx = f.gpu_wg_x
+        let wy = f.gpu_wg_y
+        let wz = f.gpu_wg_z
+        let tot = wx * wy * wz
+        var bad_dim: i64 = -1
+        var dim_v: i64 = 0
+        var dim_l: i64 = 0
+        if wx > l.max_wg_x { bad_dim = 0; dim_v = wx; dim_l = l.max_wg_x }
+        else if wy > l.max_wg_y { bad_dim = 1; dim_v = wy; dim_l = l.max_wg_y }
+        else if wz > l.max_wg_z { bad_dim = 2; dim_v = wz; dim_l = l.max_wg_z }
+        if tot > l.max_wg || bad_dim >= 0 {
+            var m: GlMsg
+            gl_init(&m)
+            gl_kernel(&m, kfi)
+            gl_s(&m, "@kernel(workgroup = ["); gl_n(&m, wx); gl_s(&m, ", "); gl_n(&m, wy); gl_s(&m, ", "); gl_n(&m, wz); gl_s(&m, "])")
+            if tot > l.max_wg {
+                gl_s(&m, " has "); gl_n(&m, tot); gl_s(&m, " work-items; ")
+                gl_target(&m, fam, arch_idx, qual, vk_ver)
+                gl_s(&m, " allows at most "); gl_n(&m, l.max_wg); gl_s(&m, " per workgroup")
+            } else {
+                if bad_dim == 0 { gl_s(&m, ": X = ") } else if bad_dim == 1 { gl_s(&m, ": Y = ") } else { gl_s(&m, ": Z = ") }
+                gl_n(&m, dim_v); gl_s(&m, " exceeds the ")
+                gl_target(&m, fam, arch_idx, qual, vk_ver)
+                gl_s(&m, " limit of "); gl_n(&m, dim_l)
+            }
+            gpu_lim_error(kfi, &m)
+            errs += 1
+        }
+    }
+    if f.gpu_max_threads > l.max_wg {
+        var m: GlMsg
+        gl_init(&m)
+        gl_kernel(&m, kfi)
+        gl_s(&m, "@kernel(max_threads = "); gl_n(&m, f.gpu_max_threads); gl_s(&m, ") exceeds the ")
+        gl_target(&m, fam, arch_idx, qual, vk_ver)
+        gl_s(&m, " limit of "); gl_n(&m, l.max_wg); gl_s(&m, " work-items per workgroup")
+        gpu_lim_error(kfi, &m)
+        errs += 1
+    }
+    return errs
+}
+
+// Final @shared layout from a backend. user_bytes is what the kernel declares; the rest was added by the compiler.
+// Reports (and stops the compile) when it does not fit. Returns true when it fits.
+fn gpu_lim_check_lds(kfi: i64, fam: i64, arch_idx: i64, qual: i64, vk_ver: i64, total_bytes: i64) -> bool {
+    var l: GpuLimits
+    gpu_lim_get(fam, arch_idx, &l)
+    if total_bytes <= l.lds_bytes { return true }
+    let user = gpu_lim_declared_lds(kfi)
+    var m: GlMsg
+    gl_init(&m)
+    gl_kernel(&m, kfi)
+    gl_s(&m, "@shared memory is "); gl_n(&m, user); gl_s(&m, " bytes")
+    if total_bytes > user {
+        gl_s(&m, " plus "); gl_n(&m, total_bytes - user); gl_s(&m, " bytes added by the compiler ("); gl_n(&m, total_bytes); gl_s(&m, " in total)")
+    }
+    gl_s(&m, "; ")
+    gl_target(&m, fam, arch_idx, qual, vk_ver)
+    gl_s(&m, " allows at most "); gl_n(&m, l.lds_bytes); gl_s(&m, " bytes per workgroup; make the @shared arrays smaller")
+    gpu_lim_error(kfi, &m)
+    sink_exit()
+    return false
+}
+
+// After register allocation: the largest workgroup this code object can launch with. Warns when a fixed workgroup is
+// larger (the launch would fail with GPU_ERR_CONFIG on this target).
+fn gpu_lim_note_regs(kfi: i64, fam: i64, arch_idx: i64, qual: i64, regs: i64) -> i64 {
+    var l: GpuLimits
+    gpu_lim_get(fam, arch_idx, &l)
+    let mx = gpu_lim_max_wg_for_regs(&l, regs)
+    let f = &g_funcs[kfi]
+    if f.gpu_wg_x > 0 {
+        let tot = f.gpu_wg_x * f.gpu_wg_y * f.gpu_wg_z
+        if tot > mx && tot <= l.max_wg {
+            var m: GlMsg
+            gl_init(&m)
+            gl_kernel(&m, kfi)
+            gl_s(&m, "on ")
+            gl_target(&m, fam, arch_idx, qual, 0)
+            gl_s(&m, " it uses "); gl_n(&m, regs)
+            if fam == GPU_LIM_FAM_AMD { gl_s(&m, " VGPRs") } else { gl_s(&m, " registers") }
+            gl_s(&m, " per work-item, which allows at most "); gl_n(&m, mx)
+            gl_s(&m, " work-items per workgroup, but its workgroup has "); gl_n(&m, tot)
+            gl_s(&m, "; @gpu_launch will return GPU_ERR_CONFIG on this target")
+            gpu_lim_warn(kfi, &m)
+        }
+    }
+    return mx
+}
+
+fn gpu_lim_lds_err(kfi: i64, fam: i64, arch_idx: i64, qual: i64, vk_ver: i64, lds: i64, lim: i64) -> i64 {
+    var m: GlMsg
+    gl_init(&m)
+    gl_kernel(&m, kfi)
+    gl_s(&m, "@shared memory is "); gl_n(&m, lds); gl_s(&m, " bytes; ")
+    gl_target(&m, fam, arch_idx, qual, vk_ver)
+    gl_s(&m, " allows at most "); gl_n(&m, lim); gl_s(&m, " bytes per workgroup; make the @shared arrays smaller")
+    gpu_lim_error(kfi, &m)
+    return 1
+}
+
+// Before code generation (also under --check): every kernel against every requested target (using F2 per-target variants).
+fn gpu_limits_check_program() {
+    if g_gpu_fn_cnt <= 0 || g_gpu_tgt_cnt <= 0 || g_gpu_tgts == null { return }
+    var errs: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if gpu_is_kernel(fi) {
+            var kerr: i64 = 0
+            var lerr: i64 = 0
+            var ti: i64 = 0
+            while ti < g_gpu_tgt_cnt && (kerr == 0 || lerr == 0) {
+                let t = &g_gpu_tgts[ti]
+                let vfi = gpu_var_fn(fi, t.var_id)
+                var fam = GPU_LIM_FAM_VULKAN
+                var arch_idx: i64 = 0
+                var qual: i64 = 0
+                var vk_ver: i64 = 0
+                if t.kind == GPU_TK_SPV { vk_ver = t.idx }
+                else if t.kind == GPU_TK_AMD { fam = GPU_LIM_FAM_AMD; arch_idx = t.idx }
+                else if t.kind == GPU_TK_NV  { fam = GPU_LIM_FAM_NV; arch_idx = t.idx; qual = t.qual }
+                else if t.kind == GPU_TK_PTX { fam = GPU_LIM_FAM_NV_PTX; arch_idx = t.idx; qual = t.qual }
+
+                if kerr == 0 {
+                    kerr += gpu_lim_check_geometry(vfi, fam, arch_idx, qual, vk_ver)
+                }
+                if lerr == 0 {
+                    let lds = gpu_lim_declared_lds(vfi)
+                    var l: GpuLimits
+                    gpu_lim_get(fam, arch_idx, &l)
+                    if lds > l.lds_bytes {
+                        lerr += gpu_lim_lds_err(vfi, fam, arch_idx, qual, vk_ver, lds, l.lds_bytes)
+                    }
+                }
+                ti += 1
+            }
+            errs += kerr + lerr
+        }
+        fi += 1
+    }
+    if errs > 0 { sink_exit() }
+}
+
+fn gpu_lim_nv_idx_for_sm(sm: i64) -> i64 {
+    var i: i64 = 0
+    while i < NV_TGT_COUNT {
+        if NV_ARCH_TABLE[i].sm_num == sm { return i }
+        i += 1
+    }
+    return 0
+}
