@@ -59,6 +59,7 @@ SUITE=(
     "r1-r4-r2-runtime:$ROOT/tests/gpu/test_r1_r4_r2_runtime.sh $FICSHC"
     "r3-gpu-resource:$ROOT/tests/gpu/test_r3_gpu_resource.sh $FICSHC"
     "r6-r8-vk-tables:$ROOT/tests/gpu/test_r6_r8_vk_tables.sh $FICSHC"
+    "k3-workgroup:$ROOT/tests/gpu/test_k3_workgroup.sh $FICSHC"
     "c6-gpu-off:$ROOT/tests/gpu/test_c6_gpu_off.sh $FICSHC"
     "b1-amd-p0-cdna:$ROOT/tests/gpu/test_b1_amd_p0_cdna_f64.sh $FICSHC"
     "b2-amd-p1-scratch:$ROOT/tests/gpu/test_b2_amd_p1_scratch_off.sh $FICSHC"

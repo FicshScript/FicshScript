@@ -436,6 +436,35 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
     return 0i32
 }
 
+@allow(mem_all)
+fn mc_append_u32(buf: *u8, pos: i64, val: u32) -> i64 {
+    var i = pos
+    if val == 0u32 {
+        buf[i] = ('0' as u8); return i + 1
+    }
+    var tmp: [16]u8; var k: i64 = 0; var x = val
+    while x > 0u32 { tmp[k] = (('0' as u32) + (x % 10u32)) as u8; k += 1; x = x / 10u32 }
+    while k > 0 { k -= 1; buf[i] = tmp[k]; i += 1 }
+    return i
+}
+
+@allow(mem_all)
+fn mc_log_geom(gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32) {
+    var buf: [128]u8
+    let pfx = "LAUNCH_GEOM="
+    var l = mc_cstr_len(pfx)
+    var i: i64 = 0
+    while i < l { buf[i] = pfx[i]; i += 1 }
+    i = mc_append_u32(&buf[0], i, gx); buf[i] = (',' as u8); i += 1
+    i = mc_append_u32(&buf[0], i, gy); buf[i] = (',' as u8); i += 1
+    i = mc_append_u32(&buf[0], i, gz); buf[i] = (',' as u8); i += 1
+    i = mc_append_u32(&buf[0], i, wx); buf[i] = (',' as u8); i += 1
+    i = mc_append_u32(&buf[0], i, wy); buf[i] = (',' as u8); i += 1
+    i = mc_append_u32(&buf[0], i, wz); buf[i] = ('\n' as u8); i += 1
+    buf[i] = 0u8
+    mc_log(&buf[0])
+}
+
 @export @allow(mem_all) fn cuLaunchKernel(
     fn_h: u64,
     gx: u32, gy: u32, gz: u32,
@@ -449,6 +478,7 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
     let ka_sz  = ((extra[3] as *const u64)[0]) as i64
     if ka_ptr == null || ka_sz < 16 { return 1i32 }
     mc_log_u32("LAUNCH_KA_SZ=", ka_sz as u32)
+    mc_log_geom(gx, gy, gz, wx, wy, wz)
 
     let trap_line = mc_env_i64("MOCK_CU_TRAP_LINE", 0)
     if trap_line > 0 {
@@ -614,7 +644,54 @@ if [ "$TRAP_RC" -ne 134 ]; then
 fi
 echo "$TRAP_OUT" | grep -q '\[ficsh-gpu trap\] backend=nvidia-cuda kind=1.*line=21'
 
-echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134) verified"
+# 3f: K3 launch geometry under mock libcuda.so.1 (dynamic cfg=96 logged; fixed mismatch -> GPU_ERR_CONFIG without cuLaunchKernel)
+cat > "$TMP/mock_nv_k3.fsc" << 'EOF'
+import std.gpu
+
+@kernel
+fn mock_dyn_k(out: []global u32, n: u32) {
+    let i = @global_id_x()
+    if i < n { out[i] = @workgroup_size_x() }
+}
+
+@kernel(workgroup = [64, 1, 1])
+fn mock_fixed_k(out: []global u32, n: u32) {
+    let i = @global_id_x()
+    if i < n { out[i] = @workgroup_size_x() }
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { return 1 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var d = gpu_alloc[u32](&dev, 256)
+    defer gpu_free(&dev, &d)
+
+    let cfg_dyn = GpuLaunchCfg {
+        grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: 96u32, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    if @gpu_launch(&q, cfg_dyn, mock_dyn_k, gpu_slice[u32](&d), 192u32) != GPU_OK { return 2 }
+
+    let cfg_bad = GpuLaunchCfg {
+        grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: 128u32, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    if @gpu_launch(&q, cfg_bad, mock_fixed_k, gpu_slice[u32](&d), 128u32) != GPU_ERR_CONFIG { return 3 }
+    return 0
+}
+EOF
+"$FICSHC" -O2 --debug-gpu=verify --gpu="nvidia:sm_89,nvidia-ptx:sm_80" "$TMP/mock_nv_k3.fsc" -o "$TMP/mock_nv_k3" 2>/dev/null
+LOG3F="$TMP/log3f.txt"
+LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_LOG_FILE="$LOG3F" "$TMP/mock_nv_k3" 2>"$TMP/err3f.txt"
+grep -qx "LAUNCH_GEOM=2,1,1,96,1,1" "$LOG3F"
+[ "$(grep -c '^LAUNCH_GEOM=' "$LOG3F")" = 1 ]
+grep -q "has cfg.workgroup 128x1x1 but the kernel fixes @kernel(workgroup = \[64, 1, 1\])" "$TMP/err3f.txt"
+
+echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134, K3 geom) verified"
 
 # =========================================================================
 # Cat 4: Portable NVIDIA CI bundle generator
