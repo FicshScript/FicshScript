@@ -104,6 +104,7 @@ struct AmdIselCtx {
     bb_sel_merge_exec: *i64,
     bb_sel_was_div: *u8,
     bb_is_loop_hdr: *u8,
+    bb_phis_done: *u8,      // K9: GpuPhis of this IR block already lowered by its construct
 
     sel_stack: [32]AmdSelScope,
     sel_depth: i64,
@@ -2417,7 +2418,9 @@ fn isel_lower_body_inst(ctx: *AmdIselCtx, cur_bb_p: *i64, ir_bb: i64, inst: *IRI
         return
     }
     if op == IROp.GpuPhi {
-        // Phis are emitted at block head or selection-merge V_CNDMASK after body lowerer; handled cleanly in region pass
+        // Phis are lowered by the construct that owns the block (header GMIR_PHI, merge V_CNDMASK or
+        // GMIR_PHI, loop-exit/continue edge copies). K9: never drop one silently.
+        if ctx.bb_phis_done[ir_bb] == 0u8 { isel_die_unlowered_phi(ctx, inst) }
         return
     }
     if op == IROp.GpuAssume { return }
@@ -3269,6 +3272,47 @@ fn isel_ensure_def_on_entry(ctx: *AmdIselCtx, ir_vr: i64, use_ir_bb: i64, dw: i6
     }
 }
 
+// K9: the one vreg every incoming value of a GpuPhi carries, or -1 when the values differ.
+fn isel_phi_single_src(inst: *const IRInst) -> i64 {
+    if inst.aux <= 0 { return -1 }
+    let v0 = g_gpu_phi_args[inst.imm].val_vreg
+    var pi: i64 = 1
+    while pi < inst.aux {
+        if g_gpu_phi_args[inst.imm + pi].val_vreg != v0 { return -1 }
+        pi += 1
+    }
+    return v0
+}
+
+fn isel_die_unlowered_phi(ctx: *AmdIselCtx, inst: *const IRInst) {
+    let _u_inst = inst
+    gpu_ice("amdgpu", ctx.fi, "unlowered GpuPhi in AMD isel")
+}
+
+// K9: lower the GpuPhis of a loop-exit or loop-continue block `merge_ir` for the edge from `pred_ir`:
+// copy the incoming value into the phi's vreg while the lanes taking that edge are still active.
+// VGPR writes are EXEC-masked, so each lane keeps the value from the edge it actually took.
+fn isel_emit_edge_phi_copies(ctx: *AmdIselCtx, bb: i64, merge_ir: i64, pred_ir: i64) {
+    let f = ctx.f
+    let start = g_funcs[ctx.fi].ir_start
+    var k = g_gcfg_bb_start[merge_ir]
+    let ke = g_gcfg_bb_end[merge_ir]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.Label || inst.op == IROp.Nop { k += 1; continue }
+        if inst.op != IROp.GpuPhi { break }
+        var pi: i64 = 0
+        while pi < inst.aux {
+            let pa = &g_gpu_phi_args[inst.imm + pi]
+            if g_gcfg_lbl_bb[pa.pred_lbl] == pred_ir {
+                isel_copy_ir_vreg(f, bb, ctx.vreg_mir[inst.dst], GOP_VREG, ctx.vreg_mir[pa.val_vreg], inst.tid)
+            }
+            pi += 1
+        }
+        k += 1
+    }
+}
+
 fn isel_emit_div_phi_cndmask(ctx: *AmdIselCtx, bb: i64, ir_bb: i64, then_pred_ir: i64, s_then_mask: i64) {
     let f = ctx.f
     let fn_p = &g_funcs[ctx.fi]
@@ -3281,15 +3325,28 @@ fn isel_emit_div_phi_cndmask(ctx: *AmdIselCtx, bb: i64, ir_bb: i64, then_pred_ir
         if inst.op != IROp.GpuPhi { break }
         let d_vr = ctx.vreg_mir[inst.dst]
         let dw = isel_tid_dwords(inst.tid)
+        // K9: a phi whose incoming values are all one vreg (e.g. the single-arg phi a structurizer
+        // trampoline leaves in a loop-continue block) is a plain copy, not a lane select.
+        let one_src = isel_phi_single_src(inst)
+        if one_src >= 0 {
+            isel_copy_ir_vreg(f, bb, d_vr, GOP_VREG, ctx.vreg_mir[one_src], inst.tid)
+            k += 1
+            continue
+        }
         var v_then_ir: i64 = -1
         var v_else_ir: i64 = -1
+        var n_then: i64 = 0
+        var n_else: i64 = 0
         var pi: i64 = 0
         while pi < inst.aux {
             let pa = &g_gpu_phi_args[inst.imm + pi]
             let pbb = g_gcfg_lbl_bb[pa.pred_lbl]
-            if pbb == then_pred_ir { v_then_ir = pa.val_vreg }
-            else { v_else_ir = pa.val_vreg }
+            if pbb == then_pred_ir { v_then_ir = pa.val_vreg; n_then += 1 }
+            else { v_else_ir = pa.val_vreg; n_else += 1 }
             pi += 1
+        }
+        if n_then != 1 || n_else != 1 {
+            isel_die_unlowered_phi(ctx, inst)
         }
         if v_then_ir >= 0 && v_else_ir >= 0 {
             isel_ensure_def_on_entry(ctx, v_then_ir, ir_bb, dw)
@@ -3341,6 +3398,7 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
     while li >= 0 {
         let lp = &ctx.loop_stack[li]
         if target_ir == lp.merge_bb {
+            isel_emit_edge_phi_copies(ctx, cur_mir_bb, lp.merge_bb, ir_bb)
             isel_emit_sop2_safe(f, cur_mir_bb, isel_op_s_or_mask(f), lp.s_exit, 0, GOP_VREG, lp.s_exit, 0, GOP_PHYS_S, 126, 0)
             isel_emit1(f, cur_mir_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
             if ctx.sel_depth > lp.entry_sel_depth {
@@ -3357,6 +3415,7 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
             return true
         }
         if target_ir == lp.cont_bb {
+            isel_emit_edge_phi_copies(ctx, cur_mir_bb, lp.cont_bb, ir_bb)
             isel_emit_sop2_safe(f, cur_mir_bb, isel_op_s_or_mask(f), lp.s_cont, 0, GOP_VREG, lp.s_cont, 0, GOP_PHYS_S, 126, 0)
             if ctx.sel_depth > lp.entry_sel_depth {
                 isel_emit1(f, cur_mir_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
@@ -3411,6 +3470,9 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
 
     // If this block is a loop header, emit standard GMIR_PHIs for loop induction variables (at start of cur_bb)
     if loop_merge >= 0 && loop_cont >= 0 {
+        ctx.bb_phis_done[ir_bb] = 1u8
+        ctx.bb_phis_done[loop_merge] = 1u8
+        ctx.bb_phis_done[loop_cont] = 1u8
         k = g_gcfg_bb_start[ir_bb]
         while k < ke {
             let inst = &g_ir[start + k]
@@ -3522,6 +3584,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
         let body_mir = ctx.mir_bb_of_ir[body_bb]
         let merge_mir = ctx.mir_bb_of_ir[loop_merge]
         let cont_mir = ctx.mir_bb_of_ir[loop_cont]
+        isel_emit_edge_phi_copies(ctx, cur_bb, loop_merge, ir_bb)
 
         if top == IROp.GpuBrUniform {
             let sc = isel_to_sgpr32(f, cur_bb, GOP_VREG, cond_vr, 0)
@@ -3568,24 +3631,11 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
             isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, saved_cont_copy, 0, GOP_VREG, s_ct, 0, 0, 0)
             isel_emit2(f, cont_mir, isel_op_s_or_mask(f), GOP_PHYS_S, 126, 0, GOP_PHYS_S, 126, 0, GOP_VREG, saved_cont_copy, 0, 0, 0)
             isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, s_ct, 0, GOP_IMM, 0, 0, 0, 0)
-            // Find any continue pred inside loop for CNDMASK if GpuPhi exists in loop_cont
+            // K9: the cont block's GpuPhis were lowered as EXEC-masked copies on every incoming
+            // edge (isel_emit_edge_jumps); nothing to select here.
+            var cur_c = cont_mir
             var ck = g_gcfg_bb_start[loop_cont]
             let cke = g_gcfg_bb_end[loop_cont]
-            var div_cont_pred: i64 = -1
-            while ck < cke {
-                let ci = &g_ir[start + ck]
-                if ci.op == IROp.GpuPhi && ci.aux >= 2 {
-                    let p0 = g_gcfg_lbl_bb[g_gpu_phi_args[ci.imm].pred_lbl]
-                    div_cont_pred = p0
-                    break
-                }
-                ck += 1
-            }
-            if div_cont_pred >= 0 {
-                isel_emit_div_phi_cndmask(ctx, cont_mir, loop_cont, div_cont_pred, saved_cont_copy)
-            }
-            var cur_c = cont_mir
-            ck = g_gcfg_bb_start[loop_cont]
             while ck < cke {
                 let ci = &g_ir[start + ck]
                 if ci.op != IROp.Jmp && ci.op != IROp.Ret {
@@ -3703,6 +3753,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     ctx.sel_depth -= 1
 
     // At merge block: restore EXEC (if divergent) & evaluate divergent selection GpuPhis via V_CNDMASK
+    ctx.bb_phis_done[m_bb] = 1u8
     if is_div {
         isel_emit1(f, merge_mir, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_mrg, 0, 0, 0)
         // Find which pred belongs to first arm for V_CNDMASK
@@ -3883,6 +3934,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     ctx.bb_sel_merge_exec = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
     ctx.bb_sel_was_div   = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
     ctx.bb_is_loop_hdr   = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    ctx.bb_phis_done     = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
 
     // Allocate one GpuMirVReg per IR vreg & track tid/uniformity
     var v: i64 = 0
@@ -4191,4 +4243,5 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     sys_munmap(ctx.bb_sel_merge_exec as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
     sys_munmap(ctx.bb_sel_was_div, align_up((bb_cnt + 4) * sizeof(u8), 4096))
     sys_munmap(ctx.bb_is_loop_hdr, align_up((bb_cnt + 4) * sizeof(u8), 4096))
+    sys_munmap(ctx.bb_phis_done, align_up((bb_cnt + 4) * sizeof(u8), 4096))
 }
