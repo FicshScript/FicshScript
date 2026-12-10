@@ -18,9 +18,8 @@ FICSHC="$(cd "$(dirname "$FICSHC_ARG")" && pwd)/$(basename "$FICSHC_ARG")"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# 1. Check PTX emits fma.rn.f32 and fma.rn.f64 (BASE drops VFma silently)
+# 1. Check PTX emits fma.rn.f32 and fma.rn.f64 (BASE drops VFma silently; works under default --cpu=baseline)
 CPU_FLAG=""
-case "$(uname -m)" in x86_64|amd64) CPU_FLAG="--cpu=x86-64-v3" ;; esac
 
 cat > "$WORK/fma_ptx.fsc" << 'EOF'
 import std.gpu

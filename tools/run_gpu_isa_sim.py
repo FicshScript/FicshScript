@@ -485,7 +485,7 @@ def test_subgroup_votes(ficshc, backend, tgt, tmp):
 
 
 def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
-    flags = ["--cpu=x86-64-v3"] if platform.machine() in ("x86_64", "AMD64") else []
+    flags = []
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
     mem = make_mem(backend)
     n = 64

@@ -16,6 +16,7 @@ import ir.ir_defs
 import ir.ir_builder
 import ir.ir_symtab
 import frontend.const_eval
+import frontend.resolve
 import frontend.expr_core
 import frontend.archetype
 
@@ -131,6 +132,33 @@ fn atomic_check_ord_fence(ord: i64, ord_pos: i64) {
     }
 }
 
+// Host-only intrinsics in GPU code. A @kernel/@device body never depends on the host CPU, so these are rejected
+// by name before any --target / --cpu feature check runs. 0 = allowed (@popcnt/@lzcnt/@tzcnt/@bswap*/@fma),
+// 1 = host CPU operation, 2 = fence, 4 = compiler runtime hook.
+fn gpu_host_only_intrinsic_class(p: *const u8, l: i64) -> i64 {
+    if str_eq_cstr(p, l, "mfence") || str_eq_cstr(p, l, "lfence") || str_eq_cstr(p, l, "sfence") { return 2 }
+    if l > 3 && p[0] == 114u8 && p[1] == 116u8 && p[2] == 95u8 { return 4 } // "rt_"
+    if str_eq_cstr(p, l, "rdtsc") || str_eq_cstr(p, l, "stack_ptr") || str_eq_cstr(p, l, "pause") ||
+       str_eq_cstr(p, l, "nop") || str_eq_cstr(p, l, "trap") || str_eq_cstr(p, l, "bsr") ||
+       str_eq_cstr(p, l, "bsf") || str_eq_cstr(p, l, "cpuid") || str_eq_cstr(p, l, "xgetbv") ||
+       str_eq_cstr(p, l, "rep_movsb") || str_eq_cstr(p, l, "rep_stosb") { return 1 }
+    return 0
+}
+
+fn gpu_die_host_intrinsic(at_pos: i64, name_pos: i64, p: *const u8, l: i64, cls: i64) {
+    rm_begin()
+    rm_cstr("@")
+    rm_put(p, l)
+    if cls == 2 {
+        rm_cstr(" is a host memory fence and is not allowed in GPU @kernel/@device code; use @atomic_fence(...) or @barrier_workgroup()")
+    } else if cls == 4 {
+        rm_cstr(" is a compiler runtime hook and is not allowed in GPU @kernel/@device code")
+    } else {
+        rm_cstr(" is a host CPU operation and is not allowed in GPU @kernel/@device code")
+    }
+    tok_die_range(at_pos, name_pos, g_rm_buf)
+}
+
 fn lower_at_intrinsic(out: *ExprVal) {
     let at_pos = g_tok_pos
     tok_adv() // '@'
@@ -143,6 +171,11 @@ fn lower_at_intrinsic(out: *ExprVal) {
     let l = nt.len
     tok_adv()
     tok_expect(TokKind.LParen, "expected '(' after @intrinsic name")
+
+    if g_cur_exec_domain != 0 {
+        let hc = gpu_host_only_intrinsic_class(p, l)
+        if hc != 0 { gpu_die_host_intrinsic(at_pos, name_pos, p, l, hc) }
+    }
 
     // Zero-arg hardware intrinsics
     if str_eq_cstr(p, l, "rdtsc") {
@@ -205,18 +238,18 @@ fn lower_at_intrinsic(out: *ExprVal) {
             aop = AsmOp.Bswap32
             req_tid = TID_U32
         } else if str_eq_cstr(p, l, "popcnt") {
-            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_POPCNT) {
-                tok_die_range(at_pos, name_pos, "@popcnt requires POPCNT (--cpu=x86-64-v2 or higher; not in --cpu=baseline)")
+            if g_cur_exec_domain == 0 && g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_POPCNT) {
+                fe_check_or_defer_host_cpu(at_pos, name_pos, 2, "@popcnt requires POPCNT (--cpu=x86-64-v2 or higher; not in --cpu=baseline)")
             }
             aop = AsmOp.Popcnt
         } else if str_eq_cstr(p, l, "lzcnt") {
-            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_LZCNT) {
-                tok_die_range(at_pos, name_pos, "@lzcnt requires LZCNT (--cpu=x86-64-v3 or higher; use @bsr on --cpu=baseline)")
+            if g_cur_exec_domain == 0 && g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_LZCNT) {
+                fe_check_or_defer_host_cpu(at_pos, name_pos, 3, "@lzcnt requires LZCNT (--cpu=x86-64-v3 or higher; use @bsr on --cpu=baseline)")
             }
             aop = AsmOp.Lzcnt
         } else if str_eq_cstr(p, l, "tzcnt") {
-            if g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_BMI1) {
-                tok_die_range(at_pos, name_pos, "@tzcnt requires BMI1 (--cpu=x86-64-v3 or higher; use @bsf on --cpu=baseline)")
+            if g_cur_exec_domain == 0 && g_target_arch == ARCH_X86_64 && !cpu_has(CPU_FEAT_BMI1) {
+                fe_check_or_defer_host_cpu(at_pos, name_pos, 4, "@tzcnt requires BMI1 (--cpu=x86-64-v3 or higher; use @bsf on --cpu=baseline)")
             }
             aop = AsmOp.Tzcnt
         } else if str_eq_cstr(p, l, "bsr") {
@@ -380,8 +413,9 @@ fn lower_at_intrinsic(out: *ExprVal) {
         return
     }
     if str_eq_cstr(p, l, "fma") {
-        if !target_has_fma() {
-            tok_die_range(at_pos, name_pos, "@fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
+        // Host code needs hardware FMA; a GPU body never depends on the host CPU (the device backends always fuse).
+        if g_cur_exec_domain == 0 && !target_has_fma() {
+            fe_check_or_defer_host_cpu(at_pos, name_pos, 1, "@fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
         }
         let pa = g_tok_pos
         var ea: ExprVal; lower_rval(&ea)
@@ -1034,6 +1068,9 @@ fn lower_at_intrinsic(out: *ExprVal) {
 //   asm { db 0x90, 0x90 }    // raw x86-64 bytes
 //   asm { dw 0xD503201F }    // raw AArch64 32-bit instruction words
 fn lower_asm_stmt() {
+    if g_cur_exec_domain != 0 {
+        tok_die("asm { ... } is not allowed in GPU @kernel/@device code")
+    }
     tok_adv() // 'asm'
     tok_expect(TokKind.LBrace, "expected '{' after asm")
     var dir_cnt: i64 = 0

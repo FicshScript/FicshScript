@@ -1067,6 +1067,22 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             if (w.exec_mask >> l) & 1:
                 fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
                 w.write_lane64(specs[0], l, f64_to_u64(math.nan if fa < 0 else math.sqrt(fa)))
+    elif base == "v_bcnt_u32_b32":
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                va = w.read_lane32(specs[1], l) & 0xFFFFFFFF
+                vb = w.read_lane32(specs[2], l) & 0xFFFFFFFF
+                w.write_lane32(specs[0], l, (va.bit_count() + vb) & 0xFFFFFFFF)
+    elif base in ("v_ffbh_u32", "v_clz_i32_u32"):
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                va = w.read_lane32(specs[1], l) & 0xFFFFFFFF
+                w.write_lane32(specs[0], l, 0xFFFFFFFF if va == 0 else (32 - va.bit_length()))
+    elif base in ("v_ffbl_b32", "v_ctz_i32_b32"):
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                va = w.read_lane32(specs[1], l) & 0xFFFFFFFF
+                w.write_lane32(specs[0], l, 0xFFFFFFFF if va == 0 else ((va & -va).bit_length() - 1))
     elif base in ("v_div_scale_f32", "v_div_scale_f64"):
         # Compute scaled numerator/denominator without premature exponent overflow
         is64 = base.endswith("_f64")
