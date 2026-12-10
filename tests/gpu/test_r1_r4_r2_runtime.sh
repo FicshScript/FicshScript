@@ -92,7 +92,7 @@ fn hide_sub(src: *const u8, dst: *u8, target: *const u8) {
     let m_cnt = gpu_rd32(dst, 20) as i64
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = dst + 32 + k_cnt * 24 + mi * 64
+        let m = dst + 32 + k_cnt * 24 + mi * 88
         if gpu_rd32(m, 4) as i64 == GPU_BACKEND_AMD {
             let nm = gpu_amd_sub_name(gpu_rd32(m, 8) as i64)
             if gpu_cstr_eq(nm, target) { gpu_wr32(m, 4, 0u32) }

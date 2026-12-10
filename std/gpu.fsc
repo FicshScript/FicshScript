@@ -239,6 +239,8 @@ const GPU_ASYNC_SLOTS    = 4
 const GPU_CU_MOD_CAP     = 16
 const GPU_CU_FN_CAP      = 64
 const GPU_TIMEOUT_NS: u64 = 15000000000u64
+const GPU_BUNDLE_VERSION: u32 = 2u32
+const GPU_BUNDLE_META_STRIDE  = 88
 
 struct GpuVkPipeEntry {
     bundle: *const u8,
@@ -316,12 +318,22 @@ struct GpuCuFnEntry {
     fn_h: u64,
     meta: *const u8,
     is_ptx: i64,
+    max_threads: u32,
+    static_smem: u32,
 }
 
 struct GpuRtState {
     backend: i64,
     valid: i64,
     info: GpuDeviceCaps,
+
+    // Private launch-limit fields (not exposed in GpuDeviceCaps)
+    lim_grid_x: u32,
+    lim_grid_y: u32,
+    lim_grid_z: u32,
+    lim_wg_sg: u32,
+    cu_max_optin_smem: u32,
+    hsa_queue_err: i32,
 
     // --- Vulkan 1.0 - 1.4 state ---
     vk_lib: *void,
@@ -518,6 +530,8 @@ struct GpuRtState {
     cu_ModuleLoadDataEx: *void,
     cu_ModuleUnload: *void,
     cu_ModuleGetFunction: *void,
+    cu_FuncGetAttribute: *void,
+    cu_FuncSetAttribute: *void,
     cu_LaunchKernel: *void,
 
     cu_mod_cnt: i64,
@@ -703,7 +717,7 @@ fn gpu_report_trap_and_abort(rec: *const u8, backend_tag: *const u8, is_vk: bool
     os_exit(134)
 }
 
-// --- .ficsh.gpu v1 bundle lookup ---
+// --- .ficsh.gpu v2 bundle lookup ---
 @allow(mem_all)
 fn gpu_bundle_valid(bundle: *const u8, blen: i64) -> bool {
     if bundle == null || blen < 32 { return false }
@@ -711,7 +725,7 @@ fn gpu_bundle_valid(bundle: *const u8, blen: i64) -> bool {
        bundle[4] != ('H' as u8) || bundle[5] != ('G' as u8) || bundle[6] != ('P' as u8) || bundle[7] != ('U' as u8) {
         return false
     }
-    if gpu_rd32(bundle, 8) != 1u32 { return false }
+    if gpu_rd32(bundle, 8) != GPU_BUNDLE_VERSION { return false }
     let tot = gpu_rd64(bundle, 24) as i64
     if tot > blen { return false }
     return true
@@ -726,7 +740,7 @@ fn gpu_bundle_find_meta_caps(bundle: *const u8, kid: i64, backend_kind: i64, max
     var best_sub: i64 = -1
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = bundle + m_base + mi * 64
+        let m = bundle + m_base + mi * GPU_BUNDLE_META_STRIDE
         let m_kid = gpu_rd32(m, 0) as i64
         let m_bk  = gpu_rd32(m, 4) as i64
         let m_sub = gpu_rd32(m, 8) as i64
@@ -773,10 +787,103 @@ struct GpuGeom {
 
 @allow(mem_all)
 fn gpu_eprint_kernel_name(bundle: *const u8, kid: i64) {
+    let k_cnt = gpu_rd32(bundle, 12) as i64
+    if kid < 0 || kid >= k_cnt { gpu_eprint("?"); return }
     let ent = 32 + kid * 24
     let noff = gpu_rd32(bundle, ent + 16) as i64
     let nlen = gpu_rd32(bundle, ent + 20) as i64
     os_write(OS_STDERR, bundle + noff, nlen)
+}
+
+@allow(mem_all)
+fn gpu_rt_eprint_dim3(x: u32, y: u32, z: u32) {
+    gpu_eprint_u64(x as u64); gpu_eprint("x"); gpu_eprint_u64(y as u64); gpu_eprint("x"); gpu_eprint_u64(z as u64)
+}
+
+@allow(mem_all)
+fn gpu_rt_backend_tag(st: *GpuRtState) -> *const u8 {
+    if st.backend == GPU_BACKEND_AMD { return "amd" }
+    if st.backend == GPU_BACKEND_NVIDIA { return "nvidia" }
+    if st.vk_is_cpu != 0 { return "lavapipe" }
+    return "vulkan"
+}
+
+@allow(mem_all)
+fn gpu_rt_limit_fail(st: *GpuRtState, bundle: *const u8, kid: i64, g: *const GpuGeom, what: *const u8, have: u64, lim_what: *const u8, lim: u64) -> i64 {
+    gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
+    gpu_eprint_kernel_name(bundle, kid)
+    gpu_eprint("' workgroup ")
+    gpu_rt_eprint_dim3(g.wx, g.wy, g.wz)
+    gpu_eprint(" grid ")
+    gpu_rt_eprint_dim3(g.gx, g.gy, g.gz)
+    gpu_eprint(": ")
+    gpu_eprint(what); gpu_eprint(" "); gpu_eprint_u64(have)
+    gpu_eprint(" exceeds "); gpu_eprint(lim_what); gpu_eprint(" "); gpu_eprint_u64(lim)
+    gpu_eprint(" (backend="); gpu_eprint(gpu_rt_backend_tag(st)); gpu_eprint("); returning GPU_ERR_CONFIG\n")
+    return GPU_ERR_CONFIG
+}
+
+@allow(mem_all)
+fn gpu_rt_check_limits(
+    st: *GpuRtState, bundle: *const u8, kid: i64, meta: *const u8, g: *const GpuGeom,
+    static_lds: u64, extra_lds: u64, req_sg: u32, cu_max_wg: u64
+) -> i64 {
+    if st.info.max_wg_x > 0i32 && g.wx > (st.info.max_wg_x as u32) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup X", g.wx as u64, "the device limit", st.info.max_wg_x as u64)
+    }
+    if st.info.max_wg_y > 0i32 && g.wy > (st.info.max_wg_y as u32) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup Y", g.wy as u64, "the device limit", st.info.max_wg_y as u64)
+    }
+    if st.info.max_wg_z > 0i32 && g.wz > (st.info.max_wg_z as u32) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup Z", g.wz as u64, "the device limit", st.info.max_wg_z as u64)
+    }
+    if st.backend == GPU_BACKEND_AMD {
+        // AQL packet workgroup_size_x/y/z fields are u16; guard unconditionally even if agent query failed.
+        if g.wx > 0xFFFFu32 { return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup X", g.wx as u64, "the AQL packet limit", 0xFFFFu64) }
+        if g.wy > 0xFFFFu32 { return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup Y", g.wy as u64, "the AQL packet limit", 0xFFFFu64) }
+        if g.wz > 0xFFFFu32 { return gpu_rt_limit_fail(st, bundle, kid, g, "workgroup Z", g.wz as u64, "the AQL packet limit", 0xFFFFu64) }
+    }
+    let p_xy = (g.wx as u64) * (g.wy as u64)
+    if p_xy > 0xFFFFFFFFu64 || p_xy > (0xFFFFFFFFFFFFFFFFu64 / (g.wz as u64)) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "work-items per workgroup", 0xFFFFFFFFu64, "the device limit", st.info.max_wg_invocations as u64)
+    }
+    let inv = p_xy * (g.wz as u64)
+    if st.info.max_wg_invocations > 0i32 && inv > (st.info.max_wg_invocations as u64) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "work-items per workgroup", inv, "the device limit", st.info.max_wg_invocations as u64)
+    }
+    let k_max = gpu_rd32(meta, 68) as u64
+    if k_max != 0u64 && inv > k_max {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "work-items per workgroup", inv, "what the code object's register use allows,", k_max)
+    }
+    if cu_max_wg != 0u64 && inv > cu_max_wg {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "work-items per workgroup", inv, "the kernel's device thread limit", cu_max_wg)
+    }
+    if req_sg != 0u32 && st.lim_wg_sg != 0u32 && inv > (req_sg as u64) * (st.lim_wg_sg as u64) {
+        return gpu_rt_limit_fail(st, bundle, kid, g, "work-items per workgroup", inv, "the required subgroup size times maxComputeWorkgroupSubgroups,", (req_sg as u64) * (st.lim_wg_sg as u64))
+    }
+    let need = static_lds + extra_lds
+    if st.info.lds_bytes > 0i32 {
+        var lim_lds = st.info.lds_bytes as u64
+        if st.backend == GPU_BACKEND_NVIDIA && extra_lds > 0u64 &&
+           st.cu_max_optin_smem > (st.info.lds_bytes as u32) && st.cu_FuncSetAttribute != null {
+            lim_lds = st.cu_max_optin_smem as u64
+        }
+        if need > lim_lds {
+            return gpu_rt_limit_fail(st, bundle, kid, g, "@shared bytes (kernel + cfg.shared_bytes)", need, "the device limit", lim_lds)
+        }
+    }
+    if st.backend == GPU_BACKEND_AMD {
+        // AQL grid_size_x/y/z are u32 work-item counts: a larger product wraps silently.
+        let lim32: u64 = 0xFFFFFFFFu64
+        if (g.gx as u64) * (g.wx as u64) > lim32 { return gpu_rt_limit_fail(st, bundle, kid, g, "work-items in X", (g.gx as u64) * (g.wx as u64), "the AQL packet limit", lim32) }
+        if (g.gy as u64) * (g.wy as u64) > lim32 { return gpu_rt_limit_fail(st, bundle, kid, g, "work-items in Y", (g.gy as u64) * (g.wy as u64), "the AQL packet limit", lim32) }
+        if (g.gz as u64) * (g.wz as u64) > lim32 { return gpu_rt_limit_fail(st, bundle, kid, g, "work-items in Z", (g.gz as u64) * (g.wz as u64), "the AQL packet limit", lim32) }
+    } else {
+        if st.lim_grid_x != 0u32 && g.gx > st.lim_grid_x { return gpu_rt_limit_fail(st, bundle, kid, g, "grid X", g.gx as u64, "the device limit", st.lim_grid_x as u64) }
+        if st.lim_grid_y != 0u32 && g.gy > st.lim_grid_y { return gpu_rt_limit_fail(st, bundle, kid, g, "grid Y", g.gy as u64, "the device limit", st.lim_grid_y as u64) }
+        if st.lim_grid_z != 0u32 && g.gz > st.lim_grid_z { return gpu_rt_limit_fail(st, bundle, kid, g, "grid Z", g.gz as u64, "the device limit", st.lim_grid_z as u64) }
+    }
+    return GPU_OK
 }
 
 @allow(mem_all)
@@ -940,7 +1047,7 @@ fn gpu_amd_meta_eflags(bundle: *const u8, meta: *const u8) -> u32 {
     let tot   = gpu_rd64(bundle, 24) as i64
     let bi    = gpu_rd32(meta, 12) as i64
     if bi < 0 || bi >= b_cnt { return 0u32 }
-    let btbl  = 32 + k_cnt * 24 + m_cnt * 64
+    let btbl  = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
     let off   = gpu_rd64(bundle, btbl + bi * 16) as i64
     let len   = gpu_rd64(bundle, btbl + bi * 16 + 8) as i64
     if len < 64 || off < 0 || off + len > tot { return 0u32 }
@@ -975,7 +1082,7 @@ fn gpu_amd_find_sub(bundle: *const u8, kid: i64, sub: i64) -> *const u8 {
     let m_cnt = gpu_rd32(bundle, 20) as i64
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = bundle + 32 + k_cnt * 24 + mi * 64
+        let m = bundle + 32 + k_cnt * 24 + mi * GPU_BUNDLE_META_STRIDE
         if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_AMD && gpu_rd32(m, 8) as i64 == sub {
             return m
         }
@@ -1070,7 +1177,7 @@ fn gpu_bundle_has_backend(bundle: *const u8, be: i64) -> bool {
     let m_base = 32 + k_cnt * 24
     var mi: i64 = 0
     while mi < m_cnt {
-        let m_bk = gpu_rd32(bundle + m_base + mi * 64, 4) as i64
+        let m_bk = gpu_rd32(bundle + m_base + mi * GPU_BUNDLE_META_STRIDE, 4) as i64
         if m_bk == be { return true }
         if be == GPU_BACKEND_NVIDIA && m_bk == GPU_BACKEND_NVIDIA_PTX { return true }
         mi += 1
@@ -1976,6 +2083,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
     var sg_size: u32 = 0u32
     var min_sg_size: u32 = 0u32
     var max_sg_size: u32 = 0u32
+    var lim_wg_sg: u32 = 0u32
     var vk_cus: i32 = 0i32
 
     var e_f10: [220]u8; gpu_zero(&e_f10[0], 220)
@@ -2049,6 +2157,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
             if chosen_api >= 13 || has_ext_sg_ctrl {
                 let mn = gpu_rd32(&q_sgcp[0], 16)
                 let mx = gpu_rd32(&q_sgcp[0], 20)
+                lim_wg_sg = gpu_rd32(&q_sgcp[0], 24)
                 if mn > 0u32 && mx >= mn { min_sg_size = mn; max_sg_size = mx }
             }
         }
@@ -2310,6 +2419,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
     st.vk_sg_size = sg_size
     st.vk_min_sg_size = min_sg_size
     st.vk_max_sg_size = max_sg_size
+    st.lim_wg_sg = lim_wg_sg
     st.vk_caps_lo = caps_lo
     st.vk_caps_hi = caps_hi
 
@@ -2325,6 +2435,9 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
     vinf.max_wg_x = gpu_rd32(&cprops[0], 532) as i32
     vinf.max_wg_y = gpu_rd32(&cprops[0], 536) as i32
     vinf.max_wg_z = gpu_rd32(&cprops[0], 540) as i32
+    st.lim_grid_x = gpu_rd32(&cprops[0], 516)
+    st.lim_grid_y = gpu_rd32(&cprops[0], 520)
+    st.lim_grid_z = gpu_rd32(&cprops[0], 524)
     var ni: i64 = 0
     while ni < 63 && cprops[20 + ni] != 0u8 { vinf.name[ni] = cprops[20 + ni]; ni += 1 }
     gpu_memcpy(&vinf.arch[0], "spirv", 6)
@@ -2626,7 +2739,7 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
 
     let k_cnt       = gpu_rd32(bundle, 12) as i64
     let m_cnt       = gpu_rd32(bundle, 20) as i64
-    let btbl_off    = 32 + k_cnt * 24 + m_cnt * 64
+    let btbl_off    = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
     let blob_idx    = gpu_rd32(meta, 12) as i64
     let data_off    = gpu_rd64(bundle, btbl_off + blob_idx * 16) as i64
     let data_len    = gpu_rd64(bundle, btbl_off + blob_idx * 16 + 8) as i64
@@ -2794,6 +2907,13 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
     var geom: GpuGeom
     let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
     if grc != GPU_OK { return grc }
+
+    let flags0  = gpu_rd32(meta, 20)
+    let pick_sg = gpu_vk_pick_sg_size(gpu_rd32(meta, 52), (flags0 & 8u32) != 0u32, st.vk_sg_size,
+                                      st.vk_min_sg_size, st.vk_max_sg_size, st.vk_has_sg_ctrl != 0)
+    if pick_sg < 0 { return GPU_ERR_UNSUPPORTED }
+    let lim_rc = gpu_rt_check_limits(st, bundle, kid, meta, &geom, gpu_rd32(meta, 64) as u64, 0u64, pick_sg as u32, 0u64)
+    if lim_rc != GPU_OK { return lim_rc }
 
     var pl_h: u64 = 0u64
     var pipe_h: u64 = 0u64
@@ -3329,6 +3449,15 @@ fn gpu_hsa_fail_state(st: *GpuRtState) {
 }
 
 @allow(mem_all)
+fn gpu_hsa_queue_err_cb(status: i32, queue: *u8, data: *u8) {
+    let _ = queue
+    if data != null && status != 0i32 {
+        let st = data as *GpuRtState
+        @atomic_store(&st.hsa_queue_err, status, release)
+    }
+}
+
+@allow(mem_all)
 fn gpu_hsa_init(
     st: *GpuRtState, dev_idx: i64, bundle: *const u8,
     min_cov: i64, dbg: bool, out_max_cov: *i64
@@ -3437,7 +3566,7 @@ fn gpu_hsa_init(
     if q_sz < 16u32 { q_sz = 16u32 }
 
     let fn_qc = st.hsa_queue_create as extern fn(u64, u32, i32, *void, *void, u32, u32, **u8) -> i32
-    if fn_qc(st.hsa_gpu_agent, q_sz, 0i32, null as *void, null as *void, 0u32 - 1u32, 0u32 - 1u32, &st.hsa_queue) != 0 {
+    if fn_qc(st.hsa_gpu_agent, q_sz, 0i32, gpu_hsa_queue_err_cb as *void, st as *void, 0u32 - 1u32, 0u32 - 1u32, &st.hsa_queue) != 0 {
         return gpu_hsa_fail(p_shut)
     }
 
@@ -3523,7 +3652,7 @@ fn gpu_hsa_cached_kernel(st: *GpuRtState, bundle: *const u8, kid: i64, out_meta:
 fn gpu_hsa_get_kernel(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, out_kobj: *u64, out_grp: *u32, out_priv: *u32) -> i64 {
     let k_cnt    = gpu_rd32(bundle, 12) as i64
     let m_cnt    = gpu_rd32(bundle, 20) as i64
-    let btbl_off = 32 + k_cnt * 24 + m_cnt * 64
+    let btbl_off = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
     let blob_idx = gpu_rd32(meta, 12) as i64
 
     var exec_h: u64 = 0u64
@@ -3649,7 +3778,7 @@ fn gpu_hsa_report_nomatch(st: *GpuRtState, bundle: *const u8, kid: i64, tried: i
     var n_amd: i64 = 0
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = bundle + 32 + k_cnt * 24 + mi * 64
+        let m = bundle + 32 + k_cnt * 24 + mi * GPU_BUNDLE_META_STRIDE
         if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_AMD {
             if n_amd > 0 { gpu_eprint(", ") }
             gpu_eprint(gpu_amd_sub_name(gpu_rd32(m, 8) as i64))
@@ -3674,6 +3803,7 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
         gpu_hsa_report_nomatch(st, bundle, kid, tried)
         return krc
     }
+    if @atomic_load(&st.hsa_queue_err, acquire) != 0i32 { return GPU_ERR_LAUNCH }
 
     let ka_sz    = gpu_rd32(meta, 16) as i64
     let trap_off = (gpu_rd32(meta, 24) as i32) as i64
@@ -3682,6 +3812,8 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
     var geom: GpuGeom
     let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
     if grc != GPU_OK { return grc }
+    let lim_rc = gpu_rt_check_limits(st, bundle, kid, meta, &geom, gsz as u64, cfg.shared_bytes as u64, 0u32, 0u64)
+    if lim_rc != GPU_OK { return lim_rc }
     let wg_x = geom.wx; let wg_y = geom.wy; let wg_z = geom.wz
     let gx = geom.gx; let gy = geom.gy; let gz = geom.gz
 
@@ -3740,7 +3872,7 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
 
     // Wait up to 15s (HSA_SIGNAL_CONDITION_EQ = 0, HSA_WAIT_STATE_BLOCKED = 0)
     let got = fn_wait(st.hsa_signal, 0i32, 0, GPU_TIMEOUT_NS, 0i32)
-    if got != 0 { return GPU_ERR_LAUNCH }
+    if got != 0 || @atomic_load(&st.hsa_queue_err, acquire) != 0i32 { return GPU_ERR_LAUNCH }
 
     if trap_off >= 0 {
         if gpu_rd32(st.hsa_trap_ptr, 0) != 0u32 {
@@ -3828,6 +3960,8 @@ fn gpu_cuda_init(
     st.cu_ModuleLoadDataEx        = dlsym(lib, "cuModuleLoadDataEx")
     st.cu_ModuleUnload            = dlsym(lib, "cuModuleUnload")
     st.cu_ModuleGetFunction       = dlsym(lib, "cuModuleGetFunction")
+    st.cu_FuncGetAttribute        = dlsym(lib, "cuFuncGetAttribute")
+    st.cu_FuncSetAttribute        = dlsym(lib, "cuFuncSetAttribute")
     st.cu_LaunchKernel            = dlsym(lib, "cuLaunchKernel")
 
     if st.cu_Init == null || st.cu_DeviceGetCount == null || st.cu_DeviceGet == null ||
@@ -3937,7 +4071,11 @@ fn gpu_cuda_init(
     if fn_attr(&av, 2i32, cu_dev) == 0  { cinf.max_wg_x = av }
     if fn_attr(&av, 3i32, cu_dev) == 0  { cinf.max_wg_y = av }
     if fn_attr(&av, 4i32, cu_dev) == 0  { cinf.max_wg_z = av }
+    if fn_attr(&av, 5i32, cu_dev) == 0 && av > 0i32  { st.lim_grid_x = av as u32 }
+    if fn_attr(&av, 6i32, cu_dev) == 0 && av > 0i32  { st.lim_grid_y = av as u32 }
+    if fn_attr(&av, 7i32, cu_dev) == 0 && av > 0i32  { st.lim_grid_z = av as u32 }
     if fn_attr(&av, 8i32, cu_dev) == 0  { cinf.lds_bytes = av }
+    if fn_attr(&av, 97i32, cu_dev) == 0 && av > 0i32 { st.cu_max_optin_smem = av as u32 }
     if fn_attr(&av, 13i32, cu_dev) == 0 { cinf.clock_mhz = av / 1000i32 }
     if st.cu_DeviceTotalMem != null {
         let fn_tm = st.cu_DeviceTotalMem as extern fn(*u64, i32) -> i32
@@ -3982,7 +4120,7 @@ fn gpu_cuda_find_sass_meta(bundle: *const u8, kid: i64, dev_sm: i64, family_f: b
     var best_q: i64 = 99
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = bundle + m_base + mi * 64
+        let m = bundle + m_base + mi * GPU_BUNDLE_META_STRIDE
         if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_NVIDIA {
             let m_sm = gpu_rd32(m, 8) as i64
             let m_q  = gpu_rd32(m, 20) as i64
@@ -4011,7 +4149,7 @@ fn gpu_cuda_find_ptx_meta(bundle: *const u8, kid: i64, dev_sm: i64) -> *const u8
     var best_sm: i64 = -1
     var mi: i64 = 0
     while mi < m_cnt {
-        let m = bundle + m_base + mi * 64
+        let m = bundle + m_base + mi * GPU_BUNDLE_META_STRIDE
         if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_NVIDIA_PTX {
             let m_sm = gpu_rd32(m, 8) as i64
             if m_sm <= dev_sm && m_sm > best_sm {
@@ -4036,7 +4174,7 @@ fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8,
     }
     let k_cnt    = gpu_rd32(bundle, 12) as i64
     let m_cnt    = gpu_rd32(bundle, 20) as i64
-    let btbl_off = 32 + k_cnt * 24 + m_cnt * 64
+    let btbl_off = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
     let data_off = gpu_rd64(bundle, btbl_off + blob_idx * 16) as i64
     let img      = bundle + data_off
 
@@ -4063,12 +4201,17 @@ fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8,
 }
 
 @allow(mem_all)
-fn gpu_cuda_select_and_load(st: *GpuRtState, bundle: *const u8, kid: i64, out_fn: *u64, out_meta: **const u8) -> i64 {
+fn gpu_cuda_select_and_load(
+    st: *GpuRtState, bundle: *const u8, kid: i64,
+    out_fn: *u64, out_meta: **const u8, out_max_wg: *u64, out_static_smem: *u64
+) -> i64 {
     var fi: i64 = 0
     while fi < st.cu_fn_cnt {
         if st.cu_fns[fi].bundle == bundle && st.cu_fns[fi].kid == kid {
-            *out_fn   = st.cu_fns[fi].fn_h
-            *out_meta = st.cu_fns[fi].meta
+            *out_fn          = st.cu_fns[fi].fn_h
+            *out_meta        = st.cu_fns[fi].meta
+            *out_max_wg      = st.cu_fns[fi].max_threads as u64
+            *out_static_smem = st.cu_fns[fi].static_smem as u64
             return GPU_OK
         }
         fi += 1
@@ -4110,17 +4253,33 @@ fn gpu_cuda_select_and_load(st: *GpuRtState, bundle: *const u8, kid: i64, out_fn
     var fn_h: u64 = 0u64
     if fn_gf(&fn_h, mod_h, bundle + sym_off) != 0 || fn_h == 0u64 { return GPU_ERR_LAUNCH }
 
+    var f_max_threads: u32 = 0u32
+    var f_static_smem: u32 = gpu_rd32(meta, 64)
+    if st.cu_FuncGetAttribute != null {
+        let fn_fga = st.cu_FuncGetAttribute as extern fn(*i32, i32, u64) -> i32
+        var mt: i32 = 0i32
+        if fn_fga(&mt, 0i32, fn_h) == 0 && mt > 0i32 { f_max_threads = mt as u32 }
+        var ss: i32 = 0i32
+        if fn_fga(&ss, 1i32, fn_h) == 0 && ss > 0i32 && (ss as u32) > f_static_smem {
+            f_static_smem = ss as u32
+        }
+    }
+
     if st.cu_fn_cnt < GPU_CU_FN_CAP {
         let fs = st.cu_fn_cnt
         st.cu_fn_cnt += 1
-        st.cu_fns[fs].bundle = bundle
-        st.cu_fns[fs].kid    = kid
-        st.cu_fns[fs].fn_h   = fn_h
-        st.cu_fns[fs].meta   = meta
-        st.cu_fns[fs].is_ptx = is_ptx as i64
+        st.cu_fns[fs].bundle      = bundle
+        st.cu_fns[fs].kid         = kid
+        st.cu_fns[fs].fn_h        = fn_h
+        st.cu_fns[fs].meta        = meta
+        st.cu_fns[fs].is_ptx      = is_ptx as i64
+        st.cu_fns[fs].max_threads = f_max_threads
+        st.cu_fns[fs].static_smem = f_static_smem
     }
-    *out_fn   = fn_h
-    *out_meta = meta
+    *out_fn          = fn_h
+    *out_meta        = meta
+    *out_max_wg      = f_max_threads as u64
+    *out_static_smem = f_static_smem as u64
     return GPU_OK
 }
 
@@ -4129,7 +4288,9 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
     var fn_h: u64 = 0u64
     var meta: *const u8 = null as *const u8
-    let lrc = gpu_cuda_select_and_load(st, bundle, kid, &fn_h, &meta)
+    var cu_max_wg: u64 = 0u64
+    var cu_static_smem: u64 = 0u64
+    let lrc = gpu_cuda_select_and_load(st, bundle, kid, &fn_h, &meta, &cu_max_wg, &cu_static_smem)
     if lrc != GPU_OK { return lrc }
 
     let ka_sz    = gpu_rd32(meta, 16) as i64
@@ -4139,6 +4300,13 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
     var geom: GpuGeom
     let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
     if grc != GPU_OK { return grc }
+    let lim_rc = gpu_rt_check_limits(st, bundle, kid, meta, &geom, cu_static_smem, cfg.shared_bytes as u64, 0u32, cu_max_wg)
+    if lim_rc != GPU_OK { return lim_rc }
+    if cfg.shared_bytes > 0u32 && st.info.lds_bytes > 0i32 &&
+       cu_static_smem + (cfg.shared_bytes as u64) > (st.info.lds_bytes as u64) && st.cu_FuncSetAttribute != null {
+        let fn_fsa = st.cu_FuncSetAttribute as extern fn(u64, i32, i32) -> i32
+        if fn_fsa(fn_h, 8i32, cfg.shared_bytes as i32) != 0 { return GPU_ERR_CONFIG }
+    }
     let wg_x = geom.wx; let wg_y = geom.wy; let wg_z = geom.wz
     let gx = geom.gx; let gy = geom.gy; let gz = geom.gz
 
@@ -4174,7 +4342,18 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
 
     let fn_lk = st.cu_LaunchKernel as extern fn(u64, u32, u32, u32, u32, u32, u32, u32, u64, **void, **void) -> i32
     let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
-    if fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, st.cu_stream, null as **void, &extra[0]) != 0 {
+    let lk_rc = fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, st.cu_stream, null as **void, &extra[0])
+    if lk_rc != 0 {
+        if lk_rc == 701i32 {
+            gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
+            gpu_eprint_kernel_name(bundle, kid)
+            gpu_eprint("' workgroup ")
+            gpu_rt_eprint_dim3(wg_x, wg_y, wg_z)
+            gpu_eprint(" grid ")
+            gpu_rt_eprint_dim3(gx, gy, gz)
+            gpu_eprint(": CUDA driver returned out-of-resources (701); returning GPU_ERR_CONFIG\n")
+            return GPU_ERR_CONFIG
+        }
         return GPU_ERR_LAUNCH
     }
     if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }

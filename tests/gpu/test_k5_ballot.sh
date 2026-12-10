@@ -125,7 +125,7 @@ for ki in range(k_cnt):
 flags_by_k = {}
 mbase = pos + 32 + k_cnt * 24
 for mi in range(m_cnt):
-    kid, backend, _ver, _bi, _pcsz, fl = struct.unpack_from("<6I", data, mbase + mi * 64)
+    kid, backend, _ver, _bi, _pcsz, fl = struct.unpack_from("<6I", data, mbase + mi * 88)
     if backend == 1: # Vulkan
         flags_by_k[knames[kid]] = fl
 assert (flags_by_k["with_ballot"] & 8) != 0, f"with_ballot missing flag bit 3: {flags_by_k}"
