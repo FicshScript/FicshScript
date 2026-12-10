@@ -1,0 +1,494 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Per-Target GPU Variants of `when gpu_*` Code
+//
+// `when gpu_backend/gpu_arch/gpu_feature/vulkan_version` inside a GPU body is evaluated for each GPU target. The
+// frontend lowers every GPU body once, for the first target, and records on each body which keys it evaluated
+// (FuncInfo.gpu_keys). Here every other target either shares an existing variant (it agrees with it on every key that
+// variant's bodies evaluated) or gets a new one: a per-target copy of each kernel, @device function and plain helper
+// that depends on a key, directly or through a call, lowered again from its tokens under that target's view. Plain
+// helpers are lowered for the host (no GPU target), so the GPU always calls a per-target copy of one that depends on a
+// key. The backends compile `gpu_var_fn(kernel, variant)` for each target. A program whose GPU code evaluates no key
+// gets no copies and the same output as before.
+
+import core.config
+import core.mem_io
+import core.diag
+import core.diag_sink
+import ir.ir_defs
+import ir.ir_builder
+import gpu_ir.state as gpu_ir_state
+import frontend.modules
+import frontend.expr_core
+import frontend.stmt
+import spirv.spv_driver
+import amdgpu.isa_tables
+import amdgpu.amd_driver
+import nv_sass.nv_targets
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const GPU_TK_SPV = 0
+const GPU_TK_AMD = 1
+const GPU_TK_NV  = 2
+const GPU_TK_PTX = 3
+
+struct GpuTgtView {
+    backend: i64,
+    arch: *const u8,
+    cap_lo: u64,
+    cap_hi: u64,
+    vk_ver: i64,
+}
+
+// One `--gpu` target, in the order the backends emit them (SPIR-V versions, AMD, NVIDIA SASS, NVIDIA PTX).
+struct GpuTgt {
+    kind: i64,     // GPU_TK_*
+    idx: i64,      // Vulkan version 10..14, or the AMD / NVIDIA arch table index
+    qual: i64,     // NVIDIA qualifier
+    var_id: i64,   // the variant its kernels are compiled from
+    view: GpuTgtView,
+}
+
+struct GpuVariant {
+    view: GpuTgtView,
+    keys: u64,     // GPU_KEY_* bits evaluated by the bodies of this variant
+}
+
+var g_gpu_tgts: *GpuTgt
+var g_gpu_tgt_cap: i64 = 0
+var g_gpu_tgt_cnt: i64 = 0
+var g_gpu_vars: *GpuVariant
+var g_gpu_var_cap: i64 = 0
+var g_gpu_var_cnt: i64 = 0
+var g_gpu_var_copies: i64 = 0      // per-target copies made (0: every target compiles the original bodies)
+var g_gpu_reach: *u8               // 0 unknown, 1 independent of the target, 2 depends on a key, 3 visiting
+var g_gpu_reach_cap: i64 = 0
+
+// --- The compile-time view of each target: one table for `when gpu_feature` (R4 keeps std/gpu.fsc in step) ---
+
+fn gpu_view_none(v: *GpuTgtView) {
+    v.backend = GPU_BACKEND_NONE
+    v.arch = null as *const u8
+    v.cap_lo = 0u64
+    v.cap_hi = 0u64
+    v.vk_ver = 0
+}
+
+fn gpu_view_vulkan(v: *GpuTgtView, vver: i64) {
+    gpu_view_none(v)
+    v.backend = GPU_BACKEND_VULKAN
+    v.arch = "spirv"
+    v.vk_ver = vver
+    if vver >= 11 {
+        // A key means "the builtin compiles and runs here": before 1.4, @subgroup_rotate lowers to a shuffle.
+        v.cap_lo = v.cap_lo | GPU_CAP_LO_SUBGROUP_BASIC | GPU_CAP_LO_SUBGROUP_VOTE | GPU_CAP_LO_SUBGROUP_ARITH |
+                   GPU_CAP_LO_SUBGROUP_BALLOT | GPU_CAP_LO_SUBGROUP_SHUFFLE | GPU_CAP_LO_SUBGROUP_ROTATE
+    }
+    if vver >= 12 {
+        v.cap_lo = v.cap_lo | GPU_CAP_LO_BDA_64 | GPU_CAP_LO_VULKAN_MEM_MODEL | GPU_CAP_LO_VMM_DEVICE_SCOPE |
+                   GPU_CAP_LO_SCALAR_BLOCK_LAYOUT | GPU_CAP_LO_F16 | GPU_CAP_LO_I64 | GPU_CAP_LO_ATOMIC_I64_GLOBAL |
+                   GPU_CAP_LO_ATOMIC_I64_SHARED
+        v.cap_hi = v.cap_hi | GPU_CAP_HI_FLOAT_CONTROLS1
+    }
+    if vver >= 13 {
+        v.cap_lo = v.cap_lo | GPU_CAP_LO_INT_DOT_4X8 | GPU_CAP_LO_SUBGROUP_SIZE_CTRL
+    }
+    if vver >= 14 {
+        // 1.4 modules lower @coop_mma to VK_KHR_cooperative_matrix (the runtime loads such a module only on a device
+        // that has it).
+        v.cap_hi = v.cap_hi | GPU_CAP_HI_FLOAT_CONTROLS2 | GPU_CAP_HI_EXPECT_ASSUME | GPU_CAP_HI_COOP_MATRIX_KHR
+    }
+}
+
+fn gpu_view_amd(v: *GpuTgtView, idx: i64) {
+    gpu_view_none(v)
+    let a = &AMD_ARCH_TABLE[idx]
+    v.backend = GPU_BACKEND_AMD
+    v.arch = amd_arch_name(idx)
+    v.cap_lo = GPU_CAP_LO_F64 | GPU_CAP_LO_F16 | GPU_CAP_LO_BF16 | GPU_CAP_LO_I64 | GPU_CAP_LO_BDA_64 |
+               GPU_CAP_LO_INT_DOT_4X8 | GPU_CAP_LO_MAXIMAL_RECONVERGENCE | GPU_CAP_LO_SUBGROUP_BASIC |
+               GPU_CAP_LO_SUBGROUP_VOTE | GPU_CAP_LO_SUBGROUP_ARITH | GPU_CAP_LO_SUBGROUP_BALLOT |
+               GPU_CAP_LO_SUBGROUP_SHUFFLE | GPU_CAP_LO_SUBGROUP_ROTATE
+    if a.wave_size == 64 { v.cap_lo = v.cap_lo | GPU_CAP_LO_WAVE64 } else { v.cap_lo = v.cap_lo | GPU_CAP_LO_WAVE32 }
+    // global_atomic_add_f32: no-return form on gfx908, both forms on gfx90a/gfx942/gfx950 and RDNA3/4. RDNA1/2 have none.
+    if a.isa_gen == 9 {
+        v.cap_lo = v.cap_lo | GPU_CAP_LO_ATOMIC_F32_GLOBAL_NORTN
+        if a.arch_num != 908 { v.cap_lo = v.cap_lo | GPU_CAP_LO_ATOMIC_F32_GLOBAL_RTN }
+    } else if a.isa_gen >= 11 {
+        v.cap_lo = v.cap_lo | GPU_CAP_LO_ATOMIC_F32_GLOBAL_NORTN | GPU_CAP_LO_ATOMIC_F32_GLOBAL_RTN
+    }
+    // The matrix unit @coop_mma_16x16x16_f16_f32 uses (amd_isel.fsc isel_emit_coop_mma); gfx908 and gfx10 use a loop.
+    if a.isa_gen == 11 {
+        v.cap_hi = GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX11
+    } else if a.isa_gen == 12 {
+        v.cap_hi = GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX12
+    } else if a.isa_gen == 9 && a.arch_num != 908 {
+        v.cap_hi = GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_MFMA_CDNA
+    }
+}
+
+fn gpu_view_nv(v: *GpuTgtView, idx: i64, qual: i64) {
+    gpu_view_none(v)
+    v.backend = GPU_BACKEND_NVIDIA
+    let nb = arena_alloc(16)
+    let _nl = nv_format_target_name(idx, qual, nb)
+    v.arch = nb as *const u8
+    v.cap_lo = GPU_CAP_LO_F64 | GPU_CAP_LO_F16 | GPU_CAP_LO_BF16 | GPU_CAP_LO_I64 | GPU_CAP_LO_BDA_64 |
+               GPU_CAP_LO_INT_DOT_4X8 | GPU_CAP_LO_MAXIMAL_RECONVERGENCE | GPU_CAP_LO_SUBGROUP_BASIC |
+               GPU_CAP_LO_SUBGROUP_VOTE | GPU_CAP_LO_SUBGROUP_ARITH | GPU_CAP_LO_SUBGROUP_BALLOT |
+               GPU_CAP_LO_SUBGROUP_SHUFFLE | GPU_CAP_LO_SUBGROUP_ROTATE | GPU_CAP_LO_WAVE32 | GPU_CAP_LO_ATOMIC_F32_GLOBAL_RTN |
+               GPU_CAP_LO_ATOMIC_SCOPE_SYSTEM | GPU_CAP_LO_ATOMIC_SEQ_CST
+    // HMMA (SASS) / mma.sync (PTX) for @coop_mma_16x16x16_f16_f32 from sm_75 on; older targets use a loop.
+    if NV_ARCH_TABLE[idx].sm_num >= 75 { v.cap_hi = GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_NV_HMMA_SM75 }
+}
+
+fn gpu_view_apply(v: *GpuTgtView) {
+    g_cur_gpu_backend = v.backend
+    g_cur_gpu_arch = v.arch
+    g_cur_gpu_cap_lo = v.cap_lo
+    g_cur_gpu_cap_hi = v.cap_hi
+    g_cur_vulkan_ver = v.vk_ver
+}
+
+fn gpu_tgt_push(kind: i64, idx: i64, qual: i64) {
+    if g_gpu_tgt_cnt >= g_gpu_tgt_cap {
+        g_gpu_tgts = mmap_grow_buf(g_gpu_tgts as *u8, g_gpu_tgt_cap, sizeof(GpuTgt), g_gpu_tgt_cnt + 16, &g_gpu_tgt_cap) as *GpuTgt
+    }
+    let t = &g_gpu_tgts[g_gpu_tgt_cnt]
+    t.kind = kind
+    t.idx = idx
+    t.qual = qual
+    t.var_id = 0
+    if kind == GPU_TK_SPV { gpu_view_vulkan(&t.view, idx) }
+    else if kind == GPU_TK_AMD { gpu_view_amd(&t.view, idx) }
+    else { gpu_view_nv(&t.view, idx, qual) }
+    g_gpu_tgt_cnt += 1
+}
+
+// Build the target list (the same parsers the backends use) and install the first target's view, which the frontend
+// lowers GPU bodies under. Called after prescan, before lowering, only when the program has GPU functions.
+fn gpu_targets_init() {
+    g_gpu_tgt_cnt = 0
+    g_gpu_var_cnt = 0
+    g_gpu_var_copies = 0
+    var vers: [8]i64
+    let vc = spv_parse_vk_vers(&vers[0])
+    var i: i64 = 0
+    while i < vc { gpu_tgt_push(GPU_TK_SPV, vers[i], 0); i += 1 }
+    var aa: [32]i64
+    let ac = amd_parse_targets(&aa[0])
+    i = 0
+    while i < ac { gpu_tgt_push(GPU_TK_AMD, aa[i], 0); i += 1 }
+    var na: [32]i64
+    var nq: [32]i64
+    let nc = nv_parse_targets(&na[0], &nq[0])
+    i = 0
+    while i < nc { gpu_tgt_push(GPU_TK_NV, na[i], nq[i]); i += 1 }
+    let pc = nv_parse_ptx_targets(&na[0], &nq[0])
+    i = 0
+    while i < pc { gpu_tgt_push(GPU_TK_PTX, na[i], nq[i]); i += 1 }
+    if g_gpu_tgt_cnt > 0 {
+        gpu_view_apply(&g_gpu_tgts[0].view)
+    } else {
+        var none: GpuTgtView
+        gpu_view_none(&none)
+        gpu_view_apply(&none)
+    }
+}
+
+// Whether views `a` and `b` give the same answer to every key in `keys`.
+fn gpu_view_same(a: *GpuTgtView, b: *GpuTgtView, keys: u64) -> bool {
+    if (keys & GPU_KEY_BACKEND) != 0 && a.backend != b.backend { return false }
+    if (keys & GPU_KEY_VKVER) != 0 && a.vk_ver != b.vk_ver { return false }
+    if (keys & GPU_KEY_ARCH) != 0 {
+        if (a.arch == null) != (b.arch == null) { return false }
+        if a.arch != null && !cstr_eq(a.arch, b.arch) { return false }
+    }
+    var fx: i64 = 0
+    while fx < CFG_GPU_FEATURE_CNT {
+        if (keys & (GPU_KEY_FEAT0 << (fx as u64))) != 0 &&
+           cfg_gpu_feature_has(fx, a.cap_lo, a.cap_hi) != cfg_gpu_feature_has(fx, b.cap_lo, b.cap_hi) {
+            return false
+        }
+        fx += 1
+    }
+    return true
+}
+
+// --- Which bodies need a per-target copy ---
+
+fn gpu_reach_ensure() {
+    if g_func_cnt <= g_gpu_reach_cap { return }
+    let old = g_gpu_reach_cap
+    g_gpu_reach = mmap_grow_buf(g_gpu_reach, old, sizeof(u8), g_func_cnt, &g_gpu_reach_cap)
+    var i = old
+    while i < g_gpu_reach_cap { g_gpu_reach[i] = 0u8; i += 1 }
+}
+
+// True when the body of `fi` evaluated a per-target key, or calls (through bodies that did not) one that did. A body
+// that evaluated no key calls the same functions for every target, so its own IR answers this for every target.
+fn gpu_needs_copy(fi: i64) -> bool {
+    if fi < 0 || fi >= g_func_cnt || g_funcs[fi].defined == 0 { return false }
+    gpu_reach_ensure()
+    let st = g_gpu_reach[fi]
+    if st == 1u8 || st == 3u8 { return false }
+    if st == 2u8 { return true }
+    if g_funcs[fi].gpu_keys != 0u64 { g_gpu_reach[fi] = 2u8; return true }
+    g_gpu_reach[fi] = 3u8
+    var dep = false
+    let s = g_funcs[fi].ir_start
+    let n = g_funcs[fi].ir_count
+    var k: i64 = 0
+    while k < n && !dep {
+        if g_ir[s + k].op == IROp.Call && gpu_needs_copy(g_ir[s + k].imm) { dep = true }
+        k += 1
+    }
+    if dep { g_gpu_reach[fi] = 2u8 } else { g_gpu_reach[fi] = 1u8 }
+    return dep
+}
+
+// The body of `fi` compiled for variant `v`: `fi` itself when it does not depend on the target or was lowered for
+// `v`, else its copy for `v` (-1 if none was made yet).
+fn gpu_var_lookup(fi: i64, v: i64) -> i64 {
+    if g_gpu_var_copies == 0 || !gpu_needs_copy(fi) { return fi }
+    var c = fi
+    while c >= 0 {
+        if g_funcs[c].gpu_var_p1 == v + 1 { return c }
+        c = g_funcs[c].gpu_var_next_p1 - 1
+    }
+    return -1
+}
+
+fn gpu_var_fn(fi: i64, v: i64) -> i64 {
+    let c = gpu_var_lookup(fi, v)
+    if c < 0 { gpu_ice("gpu_ir", fi, "missing per-target GPU body") }
+    return c
+}
+
+// The function a per-target copy was made from (itself for an original).
+fn gpu_var_orig(fi: i64) -> i64 {
+    if fi >= 0 && fi < g_func_cnt && g_funcs[fi].gpu_var_orig_p1 > 0 { return g_funcs[fi].gpu_var_orig_p1 - 1 }
+    return fi
+}
+
+// A kernel of the program (not a per-target copy of one).
+fn gpu_is_kernel(fi: i64) -> bool {
+    return g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage == GPU_STAGE_COMPUTE && g_funcs[fi].ir_count > 0 &&
+           g_funcs[fi].gpu_var_orig_p1 == 0
+}
+
+// The variant a backend target compiles.
+fn gpu_tgt_var(kind: i64, idx: i64, qual: i64) -> i64 {
+    var t: i64 = 0
+    while t < g_gpu_tgt_cnt {
+        let g = &g_gpu_tgts[t]
+        if g.kind == kind && g.idx == idx && g.qual == qual { return g.var_id }
+        t += 1
+    }
+    return 0
+}
+
+// Copy `fi` and lower its body again under the current view, for variant `v`.
+fn gpu_var_copy(fi: i64, v: i64) -> i64 {
+    funcs_ensure_cap(g_func_cnt + 1)
+    let c = g_func_cnt
+    g_func_cnt += 1
+    g_funcs[c] = g_funcs[fi]
+    g_funcs[c].ir_start = 0
+    g_funcs[c].ir_count = 0
+    g_funcs[c].is_exported = 0
+    g_funcs[c].is_live = 0
+    g_funcs[c].addr_taken = 0
+    g_funcs[c].thunk_fn_p1 = 0
+    g_funcs[c].gpu_var_orig_p1 = fi + 1
+    g_funcs[c].gpu_var_p1 = v + 1
+    g_funcs[c].gpu_var_next_p1 = g_funcs[fi].gpu_var_next_p1
+    g_funcs[fi].gpu_var_next_p1 = c + 1
+    g_gpu_var_copies += 1
+    let plain = g_funcs[c].gpu_stage == GPU_STAGE_NONE
+    fe_relower_fn(fi, c)
+    // A plain helper's copy is GPU-only: keep it out of the host passes like a @device function.
+    if plain { g_funcs[c].gpu_stage = GPU_STAGE_DEVICE }
+    gpu_reach_ensure()
+    g_gpu_reach[c] = 2u8
+    return c
+}
+
+// Make variant `v` (its view is installed): a body for every function that needs one, reached from the kernels, then
+// point each call in those bodies at the callee's body for `v`. Returns the keys the variant's bodies evaluated.
+fn gpu_var_build(v: i64) -> u64 {
+    var keys: u64 = 0u64
+    let n_before = g_func_cnt
+    var wl_cap: i64 = 64
+    var wl = mmap_alloc_buf(wl_cap, sizeof(i64)) as *i64
+    var wl_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < n_before {
+        if gpu_is_kernel(fi) && gpu_needs_copy(fi) {
+            wl[wl_cnt] = fi
+            wl_cnt += 1
+            if wl_cnt >= wl_cap { wl = mmap_grow_buf(wl as *u8, wl_cap, sizeof(i64), wl_cnt + 1, &wl_cap) as *i64 }
+        }
+        fi += 1
+    }
+    let printed0 = g_sink_printed
+    var scan_from = n_before
+    var wi: i64 = 0
+    while wi < wl_cnt && g_sink_printed == printed0 {
+        let f = wl[wi]
+        wi += 1
+        var b = gpu_var_lookup(f, v)
+        if b < 0 { b = gpu_var_copy(f, v) }
+        if g_sink_printed != printed0 { break }
+        keys = keys | g_funcs[b].gpu_keys
+        // GPU bodies of generic instances that this lowering created were lowered for `v`.
+        while scan_from < g_func_cnt {
+            if g_funcs[scan_from].gpu_var_p1 == 0 && g_funcs[scan_from].gpu_var_orig_p1 == 0 &&
+               g_funcs[scan_from].gpu_stage != GPU_STAGE_NONE {
+                g_funcs[scan_from].gpu_var_p1 = v + 1
+            }
+            scan_from += 1
+        }
+        let s = g_funcs[b].ir_start
+        let n = g_funcs[b].ir_count
+        var k: i64 = 0
+        while k < n {
+            if g_ir[s + k].op == IROp.Call {
+                let cal = g_ir[s + k].imm
+                if gpu_needs_copy(cal) {
+                    var seen = false
+                    var j: i64 = 0
+                    while j < wl_cnt { if wl[j] == cal { seen = true; break }; j += 1 }
+                    if !seen {
+                        wl[wl_cnt] = cal
+                        wl_cnt += 1
+                        if wl_cnt >= wl_cap { wl = mmap_grow_buf(wl as *u8, wl_cap, sizeof(i64), wl_cnt + 1, &wl_cap) as *i64 }
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    // Calls in the variant's bodies go to the callees' bodies for `v`.
+    if g_sink_printed != printed0 { wl_cnt = 0 }
+    wi = 0
+    while wi < wl_cnt {
+        let b = gpu_var_fn(wl[wi], v)
+        let s = g_funcs[b].ir_start
+        let n = g_funcs[b].ir_count
+        var k: i64 = 0
+        while k < n {
+            if g_ir[s + k].op == IROp.Call { g_ir[s + k].imm = gpu_var_fn(g_ir[s + k].imm, v) }
+            k += 1
+        }
+        wi += 1
+    }
+    sys_munmap(wl as *u8, align_up(wl_cap * sizeof(i64), 4096))
+    return keys
+}
+
+fn gpu_eprint_hex64(v: u64) {
+    let hex = "0123456789abcdef"
+    var buf: [16]u8
+    var started = false
+    var shift: i64 = 60
+    while shift >= 0 {
+        let d = ((v >> (shift as u64)) & 15u64) as i64
+        if d != 0 || started || shift == 0 {
+            started = true
+            eprint_str(&hex[d], 1)
+        }
+        shift -= 4
+    }
+    let _u = &buf[0]
+}
+
+fn gpu_report_variants() {
+    if (g_gpu_debug_flags & GPU_DBG_REPORT) == 0 { return }
+    var t: i64 = 0
+    while t < g_gpu_tgt_cnt {
+        let g = &g_gpu_tgts[t]
+        eprint_cstr("[gpu-target] ")
+        if g.view.backend == GPU_BACKEND_VULKAN { eprint_cstr("vulkan:1."); eprint_i64(g.view.vk_ver - 10) }
+        else if g.view.backend == GPU_BACKEND_AMD { eprint_cstr("amd:"); if g.view.arch != null { eprint_cstr(g.view.arch) } }
+        else if g.view.backend == GPU_BACKEND_NVIDIA { eprint_cstr("nvidia:"); if g.view.arch != null { eprint_cstr(g.view.arch) } }
+        else { eprint_cstr("none") }
+        eprint_cstr(" var="); eprint_i64(g.var_id)
+        eprint_cstr(" cap_lo=0x"); gpu_eprint_hex64(g.view.cap_lo)
+        eprint_cstr(" cap_hi=0x"); gpu_eprint_hex64(g.view.cap_hi)
+        eprint_cstr("\n")
+        t += 1
+    }
+}
+
+// After lowering: give every target a variant. GPU bodies were lowered for target 0 (variant 0); plain helpers were
+// lowered for the host, so even variant 0 needs copies of those that depend on a key.
+fn gpu_lower_variants() {
+    if g_gpu_fn_cnt <= 0 || g_gpu_tgt_cnt <= 0 { return }
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].gpu_stage != GPU_STAGE_NONE { g_funcs[fi].gpu_var_p1 = 1 }
+        fi += 1
+    }
+    var any = false
+    fi = 0
+    while fi < g_func_cnt {
+        if gpu_is_kernel(fi) && gpu_needs_copy(fi) { any = true; break }
+        fi += 1
+    }
+    if !any {
+        gpu_report_variants()
+        return   // no GPU body depends on the target: every target compiles the original bodies
+    }
+    if g_gpu_tgt_cnt + 1 > g_gpu_var_cap {
+        g_gpu_vars = mmap_grow_buf(g_gpu_vars as *u8, g_gpu_var_cap, sizeof(GpuVariant), g_gpu_tgt_cnt + 8, &g_gpu_var_cap) as *GpuVariant
+    }
+    let printed0 = g_sink_printed
+    let saved_inst = g_cur_inst
+    g_gpu_var_copies = 1   // enable lookups while building
+    g_gpu_vars[0].view = g_gpu_tgts[0].view
+    g_gpu_vars[0].keys = gpu_var_build(0)
+    g_gpu_var_cnt = 1
+    var t: i64 = 1
+    while t < g_gpu_tgt_cnt && g_sink_printed == printed0 {
+        let tv = &g_gpu_tgts[t].view
+        var found: i64 = -1
+        var v: i64 = 0
+        while v < g_gpu_var_cnt {
+            if gpu_view_same(tv, &g_gpu_vars[v].view, g_gpu_vars[v].keys) { found = v; break }
+            v += 1
+        }
+        if found < 0 {
+            found = g_gpu_var_cnt
+            g_gpu_var_cnt += 1
+            g_gpu_vars[found].view = g_gpu_tgts[t].view
+            gpu_view_apply(tv)
+            g_gpu_vars[found].keys = gpu_var_build(found)
+        }
+        g_gpu_tgts[t].var_id = found
+        t += 1
+    }
+    gpu_view_apply(&g_gpu_tgts[0].view)
+    g_cur_inst = saved_inst
+    if g_sink_printed != printed0 {
+        sink_flush()
+        let tt = &g_gpu_tgts[t - 1]
+        gpu_print_target_note(tt.view.backend, tt.view.arch, tt.view.vk_ver)
+        sink_exit()
+    }
+    gpu_report_variants()
+}
