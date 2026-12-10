@@ -1,0 +1,1392 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// --- Constant Function-Pointer Specialization & CallInd -> Call Promotion (B1 / B1b) ---
+// Runs before static memory audit and again after inlining rounds to turn constant
+// indirect calls into direct calls while preserving every CFI and bounds invariant.
+
+import core.config
+import core.diag
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import audit.concurrency_detect
+import mem_rt.hooks
+import opt.common
+import opt.cfg_dom
+import opt.sroa_mem2reg
+
+// host OS shim (for sys_munmap across all targets)
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const FNPTR_MAX_PARAMS     = 16
+const FNPTR_MAX_CLONE_PER  = 4
+const FNPTR_MAX_CLONE_IR   = 1500
+const FNPTR_MAX_CLONES_TOT = 256
+const FNPTR_MIN_PROG_BUDG  = 512
+
+// Exact non-Cast function pointer type equality (guards against cross-signature casts like std/sync.fsc)
+fn fnptr_types_exact_eq(t1: i64, t2: i64) -> bool {
+    if t1 < 0 || t1 >= g_type_cnt || t2 < 0 || t2 >= g_type_cnt { return false }
+    if g_types[t1].kind != TypeKind.FnPtr || g_types[t2].kind != TypeKind.FnPtr { return false }
+    if g_types[t1].flags != g_types[t2].flags { return false }
+    return type_assign_compat(t1, t2) && type_assign_compat(t2, t1)
+}
+
+fn fnptr_type_has_agg(tid: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt || g_types[tid].kind != TypeKind.FnPtr { return true }
+    if type_is_aggregate(g_types[tid].inner) { return true }
+    let ps = g_types[tid].param_start
+    let pc = g_types[tid].count
+    var i: i64 = 0
+    while i < pc {
+        if type_is_aggregate(g_fnptr_params[ps + i]) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Guards required before promoting CallInd(LeaFn kfi) -> Call kfi
+fn fnptr_target_ok(kfi: i64, call_inst: *IRInst) -> bool {
+    if kfi < 0 || kfi >= g_func_cnt { return false }
+    let kf = &g_funcs[kfi]
+    if kf.defined == 0 || kf.is_runtime_fn != 0 || kf.gpu_stage != GPU_STAGE_NONE { return false }
+    if ma_is_sync_stdlib(kfi) || mem_rt_is_alloc_impl(kfi) { return false }
+    if kf.abi != AbiKind.Default { return false }
+    if kf.alloc_role != AllocRole.None || kf.alloc_flags != 0 || kf.res_kind != 0 || kf.contract_cnt != 0 {
+        return false
+    }
+    if ((call_inst.proof >> 24) & FNPTR_EXTERN) != 0 { return false }
+    if call_inst.imm == 0 || cfi_sig_hash_fn(kfi) != call_inst.imm { return false }
+    if call_inst.aux != kf.param_cnt { return false }
+    if call_inst.sret >= 0 || type_is_aggregate(call_inst.tid) || type_is_aggregate(kf.ret_tid) { return false }
+    if call_inst.tid != kf.ret_tid {
+        if !(type_assign_compat(call_inst.tid, kf.ret_tid) && type_assign_compat(kf.ret_tid, call_inst.tid)) {
+            return false
+        }
+    }
+    let ps = kf.param_start
+    var i: i64 = 0
+    while i < kf.param_cnt {
+        if type_is_aggregate(g_fn_params[ps + i].type_id) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Checks that concrete callee kfi is type-, ABI-, and contract-compatible with FnPtr slot type ftid
+fn fnptr_fn_sig_matches_tid(kfi: i64, ftid: i64) -> bool {
+    if kfi < 0 || kfi >= g_func_cnt || ftid < 0 || ftid >= g_type_cnt { return false }
+    if g_types[ftid].kind != TypeKind.FnPtr || (g_types[ftid].flags & FNPTR_EXTERN) != 0 { return false }
+    if fnptr_type_has_agg(ftid) { return false }
+    let kf = &g_funcs[kfi]
+    if kf.defined == 0 || kf.is_runtime_fn != 0 || kf.gpu_stage != GPU_STAGE_NONE { return false }
+    if ma_is_sync_stdlib(kfi) || mem_rt_is_alloc_impl(kfi) { return false }
+    if kf.abi != AbiKind.Default { return false }
+    if kf.alloc_role != AllocRole.None || kf.alloc_flags != 0 || kf.res_kind != 0 || kf.contract_cnt != 0 {
+        return false
+    }
+    let pc = g_types[ftid].count
+    if kf.param_cnt != pc { return false }
+    let sig_t = cfi_sig_hash_fnptr(ftid)
+    if sig_t == 0 || cfi_sig_hash_fn(kfi) != sig_t { return false }
+    let f_ret = g_types[ftid].inner
+    if f_ret != kf.ret_tid {
+        if !(type_assign_compat(f_ret, kf.ret_tid) && type_assign_compat(kf.ret_tid, f_ret)) {
+            return false
+        }
+    }
+    let fp_s = g_types[ftid].param_start
+    let kp_s = kf.param_start
+    var i: i64 = 0
+    while i < pc {
+        let pt1 = g_fnptr_params[fp_s + i]
+        let pt2 = g_fn_params[kp_s + i].type_id
+        if type_is_aggregate(pt2) { return false }
+        if pt1 != pt2 && !(type_assign_compat(pt1, pt2) && type_assign_compat(pt2, pt1)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Conservative check that constant target K can later be inlined when deciding whether to clone (F, p, K)
+fn fnptr_is_k_inlinable(kfi: i64) -> bool {
+    if kfi < 0 || kfi >= g_func_cnt { return false }
+    let kf = &g_funcs[kfi]
+    if kf.defined == 0 || kf.is_runtime_fn != 0 || kf.gpu_stage != GPU_STAGE_NONE { return false }
+    if kf.inline_hint == InlineHint.Never || kf.is_cold != 0 { return false }
+    if kf.label_count >= 64 || kf.slot_count > 64 { return false }
+    let st = kf.ir_start
+    let cn = kf.ir_count
+    if cn <= 0 { return false }
+    var live_cnt: i64 = 0
+    var i: i64 = 0
+    while i < cn {
+        let inst = &g_ir[st + i]
+        let op = inst.op
+        if op == IROp.Nop { i += 1; continue }
+        if op == IROp.CallExtern || op == IROp.Syscall || op == IROp.Switch ||
+           op == IROp.StackObjPush || op == IROp.StackObjPop {
+            return false
+        }
+        if op == IROp.Call && inst.imm == kfi { return false }
+        if op != IROp.Label && op != IROp.ConstI && !opt_is_verify_op(op) {
+            if !(op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_funcs[inst.imm].is_runtime_fn != 0) {
+                live_cnt += 1
+            }
+        }
+        i += 1
+    }
+    var max_live: i64 = 96
+    if kf.inline_hint == InlineHint.Always { max_live = 128 }
+    return live_cnt > 0 && live_cnt <= max_live
+}
+
+// Clean up dead LeaFn / Mov / Cast chains left behind after CallInd promotion
+fn fnptr_cleanup_dead_leafns(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var pass: i64 = 0
+    while pass < 3 {
+        count_defs_and_uses(fi)
+        var killed: i64 = 0
+        var k: i64 = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if (op == IROp.LeaFn || op == IROp.Mov || op == IROp.Cast) &&
+               inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 && g_opt_use_cnt[inst.dst] == 0 {
+                inst.op = IROp.Nop
+                inst.dst = -1
+                inst.a = -1
+                inst.b = -1
+                inst.proof = 0
+                killed += 1
+            }
+            k += 1
+        }
+        if killed == 0 { break }
+        pass += 1
+    }
+}
+
+// Intra-function constant CallInd -> Call promoter (also called after inline rounds for B1b)
+fn opt_fnptr_promote_fn(fi: i64) -> i64 {
+    if fi < 0 || fi >= g_func_cnt || g_funcs[fi].defined == 0 || g_funcs[fi].gpu_stage != GPU_STAGE_NONE {
+        return 0
+    }
+    if ma_is_sync_stdlib(fi) || mem_rt_is_alloc_impl(fi) { return 0 }
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    if cnt <= 0 || vc <= 0 { return 0 }
+
+    var has_ci: bool = false
+    var has_sl_ld: bool = false
+    var scan_k: i64 = 0
+    while scan_k < cnt {
+        let sop = g_ir[start + scan_k].op
+        if sop == IROp.CallInd { has_ci = true }
+        else if sop == IROp.SlotLoad { has_sl_ld = true }
+        scan_k += 1
+    }
+    if !has_ci { return 0 }
+
+    opt_ensure_vreg_cap(vc + 8)
+    count_defs_and_uses(fi)
+
+    let scnt   = g_funcs[fi].slot_count
+    let sstart = g_funcs[fi].slot_start
+    let v_leafn = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    opt_fill_i64(v_leafn, vc + 1, -1)
+
+    var slot_cap: i64 = scnt + 1
+    let slot_ok     = mmap_alloc_buf(slot_cap, sizeof(i64)) as *i64
+    let slot_st_cnt = mmap_alloc_buf(slot_cap, sizeof(i64)) as *i64
+    let slot_st_idx = mmap_alloc_buf(slot_cap, sizeof(i64)) as *i64
+    let slot_st_val = mmap_alloc_buf(slot_cap, sizeof(i64)) as *i64
+    let inst_bb     = mmap_alloc_buf(cnt + 1, sizeof(i64)) as *i64
+    opt_fill_i64(slot_ok, slot_cap, 0)
+    opt_fill_i64(slot_st_cnt, slot_cap, 0)
+    opt_fill_i64(slot_st_idx, slot_cap, -1)
+    opt_fill_i64(slot_st_val, slot_cap, -1)
+    opt_fill_i64(inst_bb, cnt + 1, -1)
+
+    var have_single_store_cand: bool = false
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param == 0 && sl.addr_taken == 0 && !type_is_aggregate(sl.type_id) {
+            slot_ok[si] = 1
+        }
+        si += 1
+    }
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < scnt {
+            slot_ok[inst.imm] = 0
+        } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt {
+            let s = inst.imm
+            slot_st_cnt[s] += 1
+            slot_st_idx[s] = k
+            slot_st_val[s] = inst.a
+        }
+        k += 1
+    }
+    if has_sl_ld {
+        si = 0
+        while si < scnt {
+            if slot_ok[si] != 0 && slot_st_cnt[si] == 1 && slot_st_val[si] >= 0 {
+                have_single_store_cand = true
+                break
+            }
+            si += 1
+        }
+    }
+
+    var have_dom: bool = false
+    if have_single_store_cand {
+        if opt_cfg_build(fi, false) != 0 && g_cfg_bb_cnt > 0 {
+            have_dom = true
+            var b: i64 = 0
+            while b < g_cfg_bb_cnt {
+                var bi = g_cfg_bb_start[b]
+                let be = g_cfg_bb_end[b]
+                while bi < be && bi < cnt {
+                    inst_bb[bi] = b
+                    bi += 1
+                }
+                b += 1
+            }
+        } else {
+            // Simple linear basic-block fallback when CFG exceeds domtree limit
+            var cur_bb: i64 = 0
+            k = 0
+            while k < cnt {
+                let op = g_ir[start + k].op
+                if op == IROp.Label { cur_bb += 1 }
+                inst_bb[k] = cur_bb
+                if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret { cur_bb += 1 }
+                k += 1
+            }
+        }
+    }
+
+    // Seed direct LeaFn definitions and propagate across Mov / exact-type Cast / dominated single-store local SlotLoad
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.LeaFn && inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 {
+            v_leafn[inst.dst] = inst.imm
+        }
+        k += 1
+    }
+    var ppass: i64 = 0
+    while ppass < 8 {
+        var chg: i64 = 0
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 &&
+               g_opt_def_cnt[inst.dst] == 1 && v_leafn[inst.a] >= 0 && v_leafn[inst.dst] < 0 {
+                var ok_copy: bool = (op == IROp.Mov)
+                if op == IROp.Cast {
+                    ok_copy = fnptr_types_exact_eq(inst.imm, inst.tid)
+                }
+                if ok_copy {
+                    v_leafn[inst.dst] = v_leafn[inst.a]
+                    chg = 1
+                }
+            } else if have_single_store_cand && op == IROp.SlotLoad && inst.dst >= 0 &&
+                      g_opt_def_cnt[inst.dst] == 1 && v_leafn[inst.dst] < 0 &&
+                      inst.imm >= 0 && inst.imm < scnt {
+                let s = inst.imm
+                if slot_ok[s] != 0 && slot_st_cnt[s] == 1 && slot_st_val[s] >= 0 &&
+                   v_leafn[slot_st_val[s]] >= 0 {
+                    let st_i = slot_st_idx[s]
+                    let b_st = inst_bb[st_i]
+                    let b_ld = inst_bb[k]
+                    var dom_ok: bool = false
+                    if b_st >= 0 && b_ld >= 0 {
+                        if b_st == b_ld { dom_ok = (st_i < k) }
+                        else if have_dom { dom_ok = opt_dom_dominates(b_st, b_ld) }
+                    }
+                    if dom_ok {
+                        v_leafn[inst.dst] = v_leafn[slot_st_val[s]]
+                        chg = 1
+                    }
+                }
+            }
+            k += 1
+        }
+        if chg == 0 { break }
+        ppass += 1
+    }
+
+    var promoted: i64 = 0
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.CallInd && inst.a >= 0 && inst.a < vc {
+            let kfi = v_leafn[inst.a]
+            if kfi >= 0 && fnptr_target_ok(kfi, inst) {
+                inst.op = IROp.Call
+                inst.a = -1
+                inst.b = -1
+                inst.imm = kfi
+                inst.proof = 0
+                promoted += 1
+                g_stat_fnptr_prom += 1
+            }
+        }
+        k += 1
+    }
+
+    if promoted > 0 {
+        // Drop CfiCheck/NullTrap that guarded now-promoted constant LeaFn values
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.CfiCheck && inst.a >= 0 && inst.a < vc && v_leafn[inst.a] >= 0 {
+                let kfi = v_leafn[inst.a]
+                if inst.imm != 0 && kfi < g_func_cnt && cfi_sig_hash_fn(kfi) == inst.imm {
+                    inst.op = IROp.Nop
+                    inst.a = -1
+                    inst.proof = 0
+                }
+            } else if inst.op == IROp.NullTrap && inst.a >= 0 && inst.a < vc && v_leafn[inst.a] >= 0 {
+                inst.op = IROp.Nop
+                inst.a = -1
+                inst.proof = 0
+            }
+            k += 1
+        }
+        fnptr_cleanup_dead_leafns(fi)
+    }
+
+    sys_munmap(inst_bb as *u8, align_up((cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(slot_st_val as *u8, align_up(slot_cap * sizeof(i64), 4096))
+    sys_munmap(slot_st_idx as *u8, align_up(slot_cap * sizeof(i64), 4096))
+    sys_munmap(slot_st_cnt as *u8, align_up(slot_cap * sizeof(i64), 4096))
+    sys_munmap(slot_ok as *u8, align_up(slot_cap * sizeof(i64), 4096))
+    sys_munmap(v_leafn as *u8, align_up((vc + 1) * sizeof(i64), 4096))
+    return promoted
+}
+
+// Compute immutable FnPtr parameter slot indices into `out_pslot[0..16)` (-1 if ineligible)
+fn fnptr_collect_eligible_params(fi: i64, out_pslot: *i64) {
+    var p: i64 = 0
+    while p < FNPTR_MAX_PARAMS { out_pslot[p] = -1; p += 1 }
+    let f = &g_funcs[fi]
+    let sstart = f.slot_start
+    let scnt   = f.slot_count
+    let pcnt   = f.param_cnt
+    if pcnt <= 0 || scnt <= 0 { return }
+    var sl_bad: [16]i64
+    p = 0
+    while p < FNPTR_MAX_PARAMS { sl_bad[p] = 0; p += 1 }
+
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param != 0 && sl.param_idx >= 0 && sl.param_idx < pcnt && sl.param_idx < FNPTR_MAX_PARAMS {
+            let pid = sl.param_idx
+            let ptid = sl.type_id
+            let is_thr = ((f.alloc_flags & MF_THREAD_SPAWN) != 0 && pid == f.alloc_arg)
+            if sl.addr_taken == 0 && !is_thr &&
+               ptid >= 0 && ptid < g_type_cnt && g_types[ptid].kind == TypeKind.FnPtr &&
+               (g_types[ptid].flags & FNPTR_EXTERN) == 0 && !fnptr_type_has_agg(ptid) {
+                out_pslot[pid] = si
+            }
+        }
+        si += 1
+    }
+
+    let start = f.ir_start
+    let cnt   = f.ir_count
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if (op == IROp.SlotStore || op == IROp.LeaLocal) && inst.imm >= 0 && inst.imm < scnt {
+            p = 0
+            while p < FNPTR_MAX_PARAMS {
+                if out_pslot[p] == inst.imm { sl_bad[p] = 1 }
+                p += 1
+            }
+        }
+        k += 1
+    }
+    p = 0
+    while p < FNPTR_MAX_PARAMS {
+        if sl_bad[p] != 0 { out_pslot[p] = -1 }
+        p += 1
+    }
+}
+
+// Trace origins inside `fi` into `v_orig[0..vc)`:
+//   0      = overdefined / unknown
+//   > 0    = 1 + K   (LeaFn K)
+//   < 0    = -(p+1)  (immutable candidate param p of fi)
+fn fnptr_trace_origins(fi: i64, pslot: *i64, orig_fcnt: i64, v_orig: *i64, vc: i64) {
+    opt_fill_i64(v_orig, vc, 0)
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let scnt   = g_funcs[fi].slot_count
+    let sstart = g_funcs[fi].slot_start
+    opt_ensure_vreg_cap(vc + 8)
+    count_defs_and_uses(fi)
+
+    // Map slot -> param_idx if eligible (-1 otherwise), and identify single-store locals in same BB
+    var slot_ok_cap = scnt + 1
+    let loc_st_cnt = mmap_alloc_buf(slot_ok_cap, sizeof(i64)) as *i64
+    let loc_st_idx = mmap_alloc_buf(slot_ok_cap, sizeof(i64)) as *i64
+    let loc_st_val = mmap_alloc_buf(slot_ok_cap, sizeof(i64)) as *i64
+    let loc_bad    = mmap_alloc_buf(slot_ok_cap, sizeof(i64)) as *i64
+    let inst_bb    = mmap_alloc_buf(cnt + 1, sizeof(i64)) as *i64
+    opt_fill_i64(loc_st_cnt, slot_ok_cap, 0)
+    opt_fill_i64(loc_st_idx, slot_ok_cap, -1)
+    opt_fill_i64(loc_st_val, slot_ok_cap, -1)
+    opt_fill_i64(loc_bad, slot_ok_cap, 0)
+
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[sstart + si]
+        if sl.is_param != 0 || sl.addr_taken != 0 || type_is_aggregate(sl.type_id) {
+            loc_bad[si] = 1
+        }
+        si += 1
+    }
+
+    var first_lbl: i64 = cnt
+    var cur_bb: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Label {
+            if first_lbl == cnt { first_lbl = k }
+            cur_bb += 1
+        }
+        inst_bb[k] = cur_bb
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret { cur_bb += 1 }
+
+        if op == IROp.LeaFn && inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 {
+            if inst.imm >= 0 && inst.imm < orig_fcnt {
+                v_orig[inst.dst] = inst.imm + 1
+            }
+        } else if op == IROp.SlotLoad && inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 {
+            var p: i64 = 0
+            while p < FNPTR_MAX_PARAMS {
+                if pslot[p] >= 0 && inst.imm == pslot[p] {
+                    v_orig[inst.dst] = -(p + 1)
+                    break
+                }
+                p += 1
+            }
+        } else if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < scnt {
+            loc_bad[inst.imm] = 1
+        } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt {
+            let s = inst.imm
+            loc_st_cnt[s] += 1
+            loc_st_idx[s] = k
+            loc_st_val[s] = inst.a
+        }
+        k += 1
+    }
+
+    var pass: i64 = 0
+    while pass < 6 {
+        var chg: i64 = 0
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if (op == IROp.Mov || op == IROp.Cast) && inst.dst >= 0 && inst.a >= 0 &&
+               g_opt_def_cnt[inst.dst] == 1 && v_orig[inst.dst] == 0 && v_orig[inst.a] != 0 {
+                var ok_copy: bool = (op == IROp.Mov)
+                if op == IROp.Cast {
+                    ok_copy = fnptr_types_exact_eq(inst.imm, inst.tid)
+                }
+                if ok_copy {
+                    v_orig[inst.dst] = v_orig[inst.a]
+                    chg = 1
+                }
+            } else if op == IROp.SlotLoad && inst.dst >= 0 && g_opt_def_cnt[inst.dst] == 1 &&
+                      v_orig[inst.dst] == 0 && inst.imm >= 0 && inst.imm < scnt {
+                let s = inst.imm
+                if loc_bad[s] == 0 && loc_st_cnt[s] == 1 && loc_st_val[s] >= 0 {
+                    let st_i = loc_st_idx[s]
+                    if ((inst_bb[st_i] == inst_bb[k] && st_i < k) || (st_i < first_lbl && st_i < k)) &&
+                       v_orig[loc_st_val[s]] != 0 {
+                        v_orig[inst.dst] = v_orig[loc_st_val[s]]
+                        chg = 1
+                    }
+                }
+            }
+            k += 1
+        }
+        if chg == 0 { break }
+        pass += 1
+    }
+
+    sys_munmap(inst_bb as *u8, align_up((cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(loc_bad as *u8, align_up(slot_ok_cap * sizeof(i64), 4096))
+    sys_munmap(loc_st_val as *u8, align_up(slot_ok_cap * sizeof(i64), 4096))
+    sys_munmap(loc_st_idx as *u8, align_up(slot_ok_cap * sizeof(i64), 4096))
+    sys_munmap(loc_st_cnt as *u8, align_up(slot_ok_cap * sizeof(i64), 4096))
+}
+
+// Replace every `SlotLoad pslot[p]` in `fi` with `LeaFn imm=K` (preserving dst/tid/line).
+// Returns number of rewritten SlotLoads.
+fn fnptr_rewrite_param_to_leafn(fi: i64, p_slot: i64, kfi: i64, ftid: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var rewritten: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.SlotLoad && inst.imm == p_slot {
+            inst.op = IROp.LeaFn
+            inst.a = -1
+            inst.b = -1
+            inst.imm = kfi
+            if inst.tid <= 0 { inst.tid = ftid }
+            inst.proof = 0
+            rewritten += 1
+        }
+        k += 1
+    }
+    return rewritten
+}
+
+fn fnptr_param_has_remaining_reads(fi: i64, p_slot: i64) -> bool {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if (inst.op == IROp.SlotLoad || inst.op == IROp.LeaLocal || inst.op == IROp.SlotStore) && inst.imm == p_slot {
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+// Make a clean synthetic clone name in the permanent arena
+fn fnptr_make_clone_name(orig_ptr: *const u8, orig_len: i64, serial: i64, out_len: *i64) -> *const u8 {
+    var dlen: i64 = 1
+    var tmp = serial
+    while tmp >= 10 { dlen += 1; tmp = tmp / 10 }
+    let tot = orig_len + 5 + dlen
+    let buf = arena_alloc(tot + 1)
+    if orig_len > 0 && orig_ptr != null {
+        mem_copy(buf as *u8, orig_ptr as *const u8, orig_len)
+    }
+    buf[orig_len + 0] = '$' as u8
+    buf[orig_len + 1] = 'f' as u8
+    buf[orig_len + 2] = 'n' as u8
+    buf[orig_len + 3] = 'p' as u8
+    buf[orig_len + 4] = '_' as u8
+    var pos = tot - 1
+    tmp = serial
+    while pos >= orig_len + 5 {
+        buf[pos] = (('0' as i64) + (tmp % 10)) as u8
+        tmp = tmp / 10
+        pos -= 1
+    }
+    buf[tot] = 0u8
+    *out_len = tot
+    return buf as *const u8
+}
+
+// Create a deep copy of `src_fi` with parameter `p_idx` specialized to `LeaFn kfi`.
+// Returns the new `clone_fi`, or -1 if invalid.
+fn fnptr_create_clone(src_fi: i64, p_idx: i64, p_slot: i64, kfi: i64, serial: i64) -> i64 {
+    funcs_ensure_cap(g_func_cnt + 1)
+    let clone_fi = g_func_cnt
+    g_func_cnt += 1
+
+    // Copy metadata before allocating slots / IR (prevents stale pointers across reallocs)
+    g_funcs[clone_fi] = g_funcs[src_fi]
+    g_funcs[clone_fi].name_hash   = g_funcs[src_fi].name_hash ^ (((clone_fi + 1) as u64) * 2654435761u64)
+    g_funcs[clone_fi].addr_taken  = 0
+    g_funcs[clone_fi].is_exported = 0
+    g_funcs[clone_fi].thunk_fn_p1 = 0
+    g_funcs[clone_fi].is_live     = 1
+    var nlen: i64 = 0
+    let np = fnptr_make_clone_name(g_funcs[src_fi].name_ptr, g_funcs[src_fi].name_len, serial, &nlen)
+    g_funcs[clone_fi].name_ptr = np
+    g_funcs[clone_fi].name_len = nlen
+
+    let old_ss = g_funcs[src_fi].slot_start
+    let scnt   = g_funcs[src_fi].slot_count
+    all_slots_ensure_cap(g_all_slot_cnt + scnt + 1)
+    let new_ss = g_all_slot_cnt
+    var si: i64 = 0
+    while si < scnt {
+        g_all_slots[new_ss + si] = g_all_slots[old_ss + si]
+        si += 1
+    }
+    g_all_slot_cnt += scnt
+    g_funcs[clone_fi].slot_start = new_ss
+
+    let ftid = g_all_slots[new_ss + p_slot].type_id
+    let old_is = g_funcs[src_fi].ir_start
+    let cnt    = g_funcs[src_fi].ir_count
+    let new_is = g_ir_cnt
+    var k: i64 = 0
+    while k < cnt {
+        var src_inst = g_ir[old_is + k]
+        ir_emit_copy(&src_inst)
+        k += 1
+    }
+    g_funcs[clone_fi].ir_start = new_is
+    g_funcs[clone_fi].ir_count = g_ir_cnt - new_is
+
+    fnptr_rewrite_param_to_leafn(clone_fi, p_slot, kfi, ftid)
+    opt_fnptr_promote_fn(clone_fi)
+    return clone_fi
+}
+
+// Pre-audit whole-program constant fnptr propagation, in-place specialization, and budgeted cloning
+fn opt_fnptr_specialize_program() {
+    if g_fe_callind_cnt == 0 || g_opt_level < 2 || g_check_only != 0 || g_func_cnt <= 0 {
+        return
+    }
+    let orig_fcnt = g_func_cnt
+    let fn_cap    = orig_fcnt + FNPTR_MAX_CLONES_TOT + 16
+    let fp_cap    = fn_cap * FNPTR_MAX_PARAMS
+
+    let fn_addr_taken = mmap_alloc_buf(orig_fcnt + 1, sizeof(i64)) as *i64
+    let fn_internal   = mmap_alloc_buf(fn_cap, sizeof(i64)) as *i64
+    let fn_cloneable  = mmap_alloc_buf(fn_cap, sizeof(i64)) as *i64
+    let orig_of       = mmap_alloc_buf(fn_cap, sizeof(i64)) as *i64
+    opt_fill_i64(fn_addr_taken, orig_fcnt + 1, 0)
+    opt_fill_i64(fn_internal, fn_cap, 0)
+    opt_fill_i64(fn_cloneable, fn_cap, 0)
+    var fi: i64 = 0
+    while fi < fn_cap { orig_of[fi] = fi; fi += 1 }
+
+    // Step 0: Identify static LeaFn targets & program size before specialization
+    var orig_prog_ir: i64 = 0
+    fi = 0
+    while fi < orig_fcnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.is_live != 0 && f.gpu_stage == GPU_STAGE_NONE {
+            orig_prog_ir += f.ir_count
+            let st = f.ir_start
+            let cn = f.ir_count
+            var k: i64 = 0
+            while k < cn {
+                let inst = &g_ir[st + k]
+                if inst.op == IROp.LeaFn && inst.imm >= 0 && inst.imm < orig_fcnt {
+                    fn_addr_taken[inst.imm] = 1
+                }
+                k += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Step 1: Promote any intra-procedural constant CallInds first
+    fi = 0
+    while fi < orig_fcnt {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_live != 0 &&
+           g_funcs[fi].is_runtime_fn == 0 && g_funcs[fi].gpu_stage == GPU_STAGE_NONE {
+            opt_fnptr_promote_fn(fi)
+        }
+        fi += 1
+    }
+
+    // Classify eligibility (`internal` vs `cloneable`)
+    fi = 0
+    while fi < orig_fcnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.is_live != 0 && f.is_runtime_fn == 0 && f.gpu_stage == GPU_STAGE_NONE &&
+           !ma_is_sync_stdlib(fi) && !mem_rt_is_alloc_impl(fi) &&
+           f.abi == AbiKind.Default && f.alloc_role == AllocRole.None && f.alloc_flags == 0 &&
+           f.res_kind == 0 && f.contract_cnt == 0 && f.is_exported == 0 && fi != g_main_fn_idx &&
+           f.param_cnt > 0 && f.param_cnt <= FNPTR_MAX_PARAMS && f.ir_count > 0 {
+            fn_cloneable[fi] = 1
+            if fn_addr_taken[fi] == 0 {
+                fn_internal[fi] = 1
+            }
+        }
+        fi += 1
+    }
+
+    // Per-(func, param) analysis & lattice arrays
+    let pslot      = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let cand       = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let hot_use    = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let has_ovdef  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let lat_st     = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let lat_val    = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let spec_done  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let spec_inplc = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let spec_kval  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let clone_cnt  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let direct_ci  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+    let dir_ci_lp  = mmap_alloc_buf(fp_cap, sizeof(i64)) as *i64
+
+    opt_fill_i64(pslot, fp_cap, -1)
+    opt_fill_i64(cand, fp_cap, 0)
+    opt_fill_i64(hot_use, fp_cap, 0)
+    opt_fill_i64(has_ovdef, fp_cap, 0)
+    opt_fill_i64(lat_st, fp_cap, 0)
+    opt_fill_i64(lat_val, fp_cap, 0)
+    opt_fill_i64(spec_done, fp_cap, 0)
+    opt_fill_i64(spec_inplc, fp_cap, 0)
+    opt_fill_i64(spec_kval, fp_cap, -1)
+    opt_fill_i64(clone_cnt, fp_cap, 0)
+    opt_fill_i64(direct_ci, fp_cap, 0)
+    opt_fill_i64(dir_ci_lp, fp_cap, 0)
+
+    fi = 0
+    while fi < orig_fcnt {
+        if fn_cloneable[fi] != 0 {
+            fnptr_collect_eligible_params(fi, &pslot[fi * FNPTR_MAX_PARAMS])
+        }
+        fi += 1
+    }
+
+    // Dynamic pass-through and constant call-edge tables
+    var pt_cap: i64 = 512
+    var pt_cnt: i64 = 0
+    var pt_src = mmap_alloc_buf(pt_cap, sizeof(i64)) as *i64
+    var pt_dst = mmap_alloc_buf(pt_cap, sizeof(i64)) as *i64
+    var pt_lp  = mmap_alloc_buf(pt_cap, sizeof(i64)) as *i64
+
+    var ce_cap: i64 = 512
+    var ce_cnt: i64 = 0
+    var ce_dst = mmap_alloc_buf(ce_cap, sizeof(i64)) as *i64
+    var ce_k   = mmap_alloc_buf(ce_cap, sizeof(i64)) as *i64
+
+    // Step 2: Scan all live non-GPU functions for CallInd uses and Call argument origins
+    var v_orig_cap: i64 = 256
+    var v_orig = mmap_alloc_buf(v_orig_cap, sizeof(i64)) as *i64
+    var lpos_cap: i64 = 256
+    var lpos = mmap_alloc_buf(lpos_cap, sizeof(i64)) as *i64
+    var lmax_cap: i64 = 256
+    var lmax = mmap_alloc_buf(lmax_cap, sizeof(i64)) as *i64
+
+    fi = 0
+    while fi < orig_fcnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.is_live != 0 && f.gpu_stage == GPU_STAGE_NONE && f.ir_count > 0 {
+            let start = f.ir_start
+            let cnt   = f.ir_count
+            let vc    = f.vreg_count
+            let lc    = f.label_count
+            if vc + 1 > v_orig_cap {
+                v_orig = mmap_grow_buf(v_orig as *u8, v_orig_cap, sizeof(i64), vc + 1, &v_orig_cap) as *i64
+            }
+            fnptr_trace_origins(fi, &pslot[fi * FNPTR_MAX_PARAMS], orig_fcnt, v_orig, vc)
+
+            // Detect backward-branch loop spans
+            if lc + 1 > lpos_cap {
+                var lc2 = lpos_cap
+                lpos = mmap_grow_buf(lpos as *u8, lpos_cap, sizeof(i64), lc + 1, &lc2) as *i64
+                lmax = mmap_grow_buf(lmax as *u8, lmax_cap, sizeof(i64), lc + 1, &lmax_cap) as *i64
+                lpos_cap = lc2
+            }
+            opt_fill_i64(lpos, lc + 1, -1)
+            opt_fill_i64(lmax, lc + 1, -1)
+            var lp_lo: [32]i64
+            var lp_hi: [32]i64
+            var lp_cnt: i64 = 0
+            var k: i64 = 0
+            while k < cnt {
+                let inst = &g_ir[start + k]
+                if inst.op == IROp.Label && inst.dst >= 0 && inst.dst < lc {
+                    lpos[inst.dst] = k
+                } else if (inst.op == IROp.Jmp || inst.op == IROp.BrZ || inst.op == IROp.BrNZ) &&
+                          inst.imm >= 0 && inst.imm < lc && lpos[inst.imm] >= 0 && lp_cnt < 32 {
+                    lp_lo[lp_cnt] = lpos[inst.imm]
+                    lp_hi[lp_cnt] = k
+                    lp_cnt += 1
+                }
+                k += 1
+            }
+
+            var parg_v: [16]i64
+            var pi0: i64 = 0
+            while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; pi0 += 1 }
+            var parg_ovf: bool = false
+
+            k = 0
+            while k < cnt {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Nop { k += 1; continue }
+                if op == IROp.Arg {
+                    if inst.imm >= 0 && inst.imm < FNPTR_MAX_PARAMS {
+                        parg_v[inst.imm] = inst.a
+                    } else {
+                        parg_ovf = true
+                    }
+                    k += 1; continue
+                }
+
+                var k_in_lp: i64 = 0
+                if lp_cnt > 0 && (op == IROp.CallInd || op == IROp.Call) {
+                    var li: i64 = 0
+                    while li < lp_cnt {
+                        if k >= lp_lo[li] && k <= lp_hi[li] { k_in_lp = 1; break }
+                        li += 1
+                    }
+                }
+
+                if op == IROp.CallInd && inst.a >= 0 && inst.a < vc {
+                    let ov = v_orig[inst.a]
+                    if ov < 0 {
+                        let cp = -ov - 1
+                        let fp = fi * FNPTR_MAX_PARAMS + cp
+                        direct_ci[fp] = 1
+                        cand[fp] = 1
+                        if k_in_lp != 0 {
+                            dir_ci_lp[fp] = 1
+                            hot_use[fp] = 1
+                        }
+                    }
+                } else if op == IROp.Call {
+                    let callee = inst.imm
+                    if callee >= 0 && callee < orig_fcnt && fn_cloneable[callee] != 0 {
+                        let pcnt = g_funcs[callee].param_cnt
+                        let cbase = callee * FNPTR_MAX_PARAMS
+                        let css = g_funcs[callee].slot_start
+                        if parg_ovf || inst.aux != pcnt {
+                            var q: i64 = 0
+                            while q < pcnt && q < FNPTR_MAX_PARAMS {
+                                has_ovdef[cbase + q] = 1
+                                q += 1
+                            }
+                        } else {
+                            var q: i64 = 0
+                            while q < pcnt && q < FNPTR_MAX_PARAMS {
+                                if pslot[cbase + q] >= 0 {
+                                    let av = parg_v[q]
+                                    var ov: i64 = 0
+                                    if av >= 0 && av < vc { ov = v_orig[av] }
+                                    if ov > 0 {
+                                        let kfi = ov - 1
+                                        let qtid = g_all_slots[css + pslot[cbase + q]].type_id
+                                        if fnptr_fn_sig_matches_tid(kfi, qtid) {
+                                            if ce_cnt >= ce_cap {
+                                                var ncap1 = ce_cap
+                                                ce_dst = mmap_grow_buf(ce_dst as *u8, ce_cap, sizeof(i64), ce_cnt + 1, &ncap1) as *i64
+                                                ce_k   = mmap_grow_buf(ce_k as *u8, ce_cap, sizeof(i64), ce_cnt + 1, &ce_cap) as *i64
+                                            }
+                                            ce_dst[ce_cnt] = cbase + q
+                                            ce_k[ce_cnt] = kfi
+                                            ce_cnt += 1
+                                        } else {
+                                            has_ovdef[cbase + q] = 1
+                                        }
+                                    } else if ov < 0 {
+                                        let cp = -ov - 1
+                                        let ft1 = g_all_slots[f.slot_start + pslot[fi * FNPTR_MAX_PARAMS + cp]].type_id
+                                        let ft2 = g_all_slots[css + pslot[cbase + q]].type_id
+                                        if fnptr_types_exact_eq(ft1, ft2) {
+                                            if pt_cnt >= pt_cap {
+                                                var ncap2 = pt_cap
+                                                var ncap3 = pt_cap
+                                                pt_src = mmap_grow_buf(pt_src as *u8, pt_cap, sizeof(i64), pt_cnt + 1, &ncap2) as *i64
+                                                pt_dst = mmap_grow_buf(pt_dst as *u8, pt_cap, sizeof(i64), pt_cnt + 1, &ncap3) as *i64
+                                                pt_lp  = mmap_grow_buf(pt_lp as *u8, pt_cap, sizeof(i64), pt_cnt + 1, &pt_cap) as *i64
+                                            }
+                                            pt_src[pt_cnt] = fi * FNPTR_MAX_PARAMS + cp
+                                            pt_dst[pt_cnt] = cbase + q
+                                            pt_lp[pt_cnt]  = k_in_lp
+                                            pt_cnt += 1
+                                        } else {
+                                            has_ovdef[cbase + q] = 1
+                                        }
+                                    } else {
+                                        has_ovdef[cbase + q] = 1
+                                    }
+                                }
+                                q += 1
+                            }
+                        }
+                    }
+                    pi0 = 0
+                    while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; pi0 += 1 }
+                    parg_ovf = false
+                } else if op == IROp.CallExtern || op == IROp.Syscall || op == IROp.Asm ||
+                          op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ ||
+                          op == IROp.Switch || op == IROp.Ret {
+                    pi0 = 0
+                    while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; pi0 += 1 }
+                    parg_ovf = false
+                }
+                if op == IROp.CallInd {
+                    pi0 = 0
+                    while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; pi0 += 1 }
+                    parg_ovf = false
+                }
+                k += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Back-propagate `cand` across pass-through edges `(caller, cp) -> (callee, cq)`
+    var iter: i64 = 0
+    while iter < 16 {
+        var chg: i64 = 0
+        var e: i64 = 0
+        while e < pt_cnt {
+            if cand[pt_dst[e]] != 0 && cand[pt_src[e]] == 0 {
+                cand[pt_src[e]] = 1
+                chg = 1
+            }
+            if (hot_use[pt_dst[e]] != 0 || (pt_lp[e] != 0 && cand[pt_dst[e]] != 0)) && hot_use[pt_src[e]] == 0 {
+                hot_use[pt_src[e]] = 1
+                chg = 1
+            }
+            e += 1
+        }
+        if chg == 0 { break }
+        iter += 1
+    }
+
+    // Mark recursive SCC pass-through cycles as `hot_use` when they reach a CallInd
+    let fp_orig = orig_fcnt * FNPTR_MAX_PARAMS
+    let pt_vis  = mmap_alloc_buf(fp_orig + 1, sizeof(i64)) as *i64
+    var src_fp: i64 = 0
+    while src_fp < fp_orig {
+        if cand[src_fp] != 0 && hot_use[src_fp] == 0 {
+            opt_fill_i64(pt_vis, fp_orig + 1, 0)
+            // Seed direct successors of src_fp, then BFS to see if src_fp is reachable from itself
+            var e: i64 = 0
+            while e < pt_cnt {
+                if pt_src[e] == src_fp { pt_vis[pt_dst[e]] = 1 }
+                e += 1
+            }
+            var bfs: i64 = 0
+            while bfs < 16 {
+                var bchg: i64 = 0
+                e = 0
+                while e < pt_cnt {
+                    if pt_vis[pt_src[e]] != 0 && pt_vis[pt_dst[e]] == 0 {
+                        pt_vis[pt_dst[e]] = 1
+                        bchg = 1
+                    }
+                    e += 1
+                }
+                if pt_vis[src_fp] != 0 { hot_use[src_fp] = 1; break }
+                if bchg == 0 { break }
+                bfs += 1
+            }
+        }
+        src_fp += 1
+    }
+    // Re-propagate `hot_use` backward after SCC cycle marking
+    iter = 0
+    while iter < 16 {
+        var chg: i64 = 0
+        var e: i64 = 0
+        while e < pt_cnt {
+            if hot_use[pt_dst[e]] != 0 && hot_use[pt_src[e]] == 0 {
+                hot_use[pt_src[e]] = 1
+                chg = 1
+            }
+            e += 1
+        }
+        if chg == 0 { break }
+        iter += 1
+    }
+    sys_munmap(pt_vis as *u8, align_up((fp_orig + 1) * sizeof(i64), 4096))
+
+    // Step 3: Interprocedural lattice solve for in-place specialization
+    src_fp = 0
+    while src_fp < fp_orig {
+        let f_i = src_fp / FNPTR_MAX_PARAMS
+        if fn_internal[f_i] == 0 || has_ovdef[src_fp] != 0 || cand[src_fp] == 0 || pslot[src_fp] < 0 {
+            lat_st[src_fp] = 2
+        }
+        src_fp += 1
+    }
+    var ei: i64 = 0
+    while ei < ce_cnt {
+        let d = ce_dst[ei]
+        let kval = ce_k[ei]
+        if lat_st[d] == 0 {
+            lat_st[d] = 1
+            lat_val[d] = kval
+        } else if lat_st[d] == 1 && lat_val[d] != kval {
+            lat_st[d] = 2
+        }
+        ei += 1
+    }
+    iter = 0
+    while iter < 32 {
+        var chg: i64 = 0
+        var e: i64 = 0
+        while e < pt_cnt {
+            let s = pt_src[e]
+            let d = pt_dst[e]
+            if s != d && lat_st[d] != 2 && lat_st[s] != 0 {
+                if lat_st[s] == 2 {
+                    lat_st[d] = 2
+                    chg = 1
+                } else {
+                    if lat_st[d] == 0 {
+                        lat_st[d] = 1
+                        lat_val[d] = lat_val[s]
+                        chg = 1
+                    } else if lat_val[d] != lat_val[s] {
+                        lat_st[d] = 2
+                        chg = 1
+                    }
+                }
+            }
+            e += 1
+        }
+        if chg == 0 { break }
+        iter += 1
+    }
+
+    // Apply in-place specializations for internal functions where every call site agrees
+    var any_inplace: bool = false
+    fi = 0
+    while fi < orig_fcnt {
+        if fn_internal[fi] != 0 {
+            var did_fn: bool = false
+            var p: i64 = 0
+            while p < FNPTR_MAX_PARAMS {
+                let fp = fi * FNPTR_MAX_PARAMS + p
+                if lat_st[fp] == 1 && pslot[fp] >= 0 && cand[fp] != 0 {
+                    let kfi = lat_val[fp]
+                    let ftid = g_all_slots[g_funcs[fi].slot_start + pslot[fp]].type_id
+                    if fnptr_fn_sig_matches_tid(kfi, ftid) {
+                        fnptr_rewrite_param_to_leafn(fi, pslot[fp], kfi, ftid)
+                        spec_done[fp] = 1
+                        spec_kval[fp] = kfi
+                        if !fnptr_param_has_remaining_reads(fi, pslot[fp]) {
+                            spec_inplc[fp] = 1
+                        }
+                        did_fn = true
+                        any_inplace = true
+                    }
+                }
+                p += 1
+            }
+            if did_fn {
+                opt_fnptr_promote_fn(fi)
+            }
+        }
+        fi += 1
+    }
+
+    // Drop dead LeaFn args passed into now-dead in-place specialized parameters
+    if any_inplace {
+        fi = 0
+        while fi < orig_fcnt {
+            let f = &g_funcs[fi]
+            if f.defined != 0 && f.is_live != 0 && f.gpu_stage == GPU_STAGE_NONE && f.ir_count > 0 {
+                let st = f.ir_start
+                let cn = f.ir_count
+                var need_zero: bool = false
+                var parg_k: [16]i64
+                var pi0: i64 = 0
+                while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                var k: i64 = 0
+                while k < cn {
+                    let op = g_ir[st + k].op
+                    if op == IROp.Arg && g_ir[st + k].imm >= 0 && g_ir[st + k].imm < FNPTR_MAX_PARAMS {
+                        parg_k[g_ir[st + k].imm] = k
+                    } else if op == IROp.Call {
+                        let callee = g_ir[st + k].imm
+                        if callee >= 0 && callee < orig_fcnt && g_ir[st + k].aux == g_funcs[callee].param_cnt {
+                            let cbase = callee * FNPTR_MAX_PARAMS
+                            var p: i64 = 0
+                            while p < g_funcs[callee].param_cnt && p < FNPTR_MAX_PARAMS {
+                                if spec_inplc[cbase + p] != 0 && parg_k[p] >= 0 {
+                                    need_zero = true
+                                    break
+                                }
+                                p += 1
+                            }
+                        }
+                        if need_zero { break }
+                        pi0 = 0
+                        while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                    } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                              op == IROp.Asm || op == IROp.Label || op == IROp.Jmp ||
+                              op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Switch || op == IROp.Ret {
+                        pi0 = 0
+                        while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                    }
+                    k += 1
+                }
+                if need_zero {
+                    var vc = g_funcs[fi].vreg_count
+                    let zero_v = vc; vc += 1
+                    opt_ensure_vreg_cap(vc + 8)
+                    let new_start = g_ir_cnt
+                    ir_emit(IROp.ConstI, zero_v, -1, -1, 0, TID_PTR_U8)
+                    pi0 = 0
+                    while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                    k = 0
+                    while k < cn {
+                        var sinst = g_ir[st + k]
+                        if sinst.op == IROp.Nop { k += 1; continue }
+                        let ni = ir_emit_copy(&sinst)
+                        if sinst.op == IROp.Arg && sinst.imm >= 0 && sinst.imm < FNPTR_MAX_PARAMS {
+                            parg_k[sinst.imm] = ni
+                        } else if sinst.op == IROp.Call {
+                            let callee = sinst.imm
+                            if callee >= 0 && callee < orig_fcnt && sinst.aux == g_funcs[callee].param_cnt {
+                                let cbase = callee * FNPTR_MAX_PARAMS
+                                var p: i64 = 0
+                                while p < g_funcs[callee].param_cnt && p < FNPTR_MAX_PARAMS {
+                                    if spec_inplc[cbase + p] != 0 && parg_k[p] >= 0 {
+                                        g_ir[parg_k[p]].a = zero_v
+                                    }
+                                    p += 1
+                                }
+                            }
+                            pi0 = 0
+                            while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                        } else if sinst.op == IROp.CallExtern || sinst.op == IROp.CallInd || sinst.op == IROp.Syscall ||
+                                  sinst.op == IROp.Asm || sinst.op == IROp.Label || sinst.op == IROp.Jmp ||
+                                  sinst.op == IROp.BrZ || sinst.op == IROp.BrNZ || sinst.op == IROp.Switch || sinst.op == IROp.Ret {
+                            pi0 = 0
+                            while pi0 < FNPTR_MAX_PARAMS { parg_k[pi0] = -1; pi0 += 1 }
+                        }
+                        k += 1
+                    }
+                    g_funcs[fi].ir_start = new_start
+                    g_funcs[fi].ir_count = g_ir_cnt - new_start
+                    g_funcs[fi].vreg_count = vc
+                    ir_reclaim_old()
+                    fnptr_cleanup_dead_leafns(fi)
+                }
+            }
+            fi += 1
+        }
+    }
+
+    // Step 4: Budgeted specialization by cloning when call sites disagree (non-size modes)
+    if g_opt_size == 0 && orig_fcnt < fn_cap {
+        var max_clone_ir = orig_prog_ir / 10
+        if max_clone_ir < FNPTR_MIN_PROG_BUDG { max_clone_ir = FNPTR_MIN_PROG_BUDG }
+        var used_clone_ir: i64 = 0
+
+        let cl_src  = mmap_alloc_buf(FNPTR_MAX_CLONES_TOT, sizeof(i64)) as *i64
+        let cl_p    = mmap_alloc_buf(FNPTR_MAX_CLONES_TOT, sizeof(i64)) as *i64
+        let cl_k    = mmap_alloc_buf(FNPTR_MAX_CLONES_TOT, sizeof(i64)) as *i64
+        let cl_fi   = mmap_alloc_buf(FNPTR_MAX_CLONES_TOT, sizeof(i64)) as *i64
+        var cl_cnt: i64 = 0
+
+        var crnd: i64 = 0
+        while crnd < 6 {
+            var did_round: bool = false
+            let lim_fi = g_func_cnt
+            fi = 0
+            while fi < lim_fi {
+                let f = &g_funcs[fi]
+                if f.defined != 0 && f.is_live != 0 && f.is_runtime_fn == 0 && f.gpu_stage == GPU_STAGE_NONE && f.ir_count > 0 {
+                    let st = g_funcs[fi].ir_start
+                    let cn = g_funcs[fi].ir_count
+                    var vc = g_funcs[fi].vreg_count
+                    if vc + 1 > v_orig_cap {
+                        v_orig = mmap_grow_buf(v_orig as *u8, v_orig_cap, sizeof(i64), vc + 1, &v_orig_cap) as *i64
+                    }
+                    var empty_ps: [16]i64
+                    var ep: i64 = 0
+                    while ep < FNPTR_MAX_PARAMS { empty_ps[ep] = -1; ep += 1 }
+                    fnptr_trace_origins(fi, &empty_ps[0], orig_fcnt, v_orig, vc)
+
+                    var parg_v: [16]i64
+                    var parg_idx: [16]i64
+                    var pi0: i64 = 0
+                    while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; parg_idx[pi0] = -1; pi0 += 1 }
+                    var parg_ovf: bool = false
+                    var zero_v: i64 = -1
+                    var need_insert_zero: bool = false
+                    var k: i64 = 0
+                    while k < cn {
+                        let op = g_ir[st + k].op
+                        if op == IROp.Nop { k += 1; continue }
+                        if op == IROp.Arg {
+                            let aimm = g_ir[st + k].imm
+                            if aimm >= 0 && aimm < FNPTR_MAX_PARAMS {
+                                parg_v[aimm] = g_ir[st + k].a
+                                parg_idx[aimm] = st + k
+                            } else {
+                                parg_ovf = true
+                            }
+                            k += 1; continue
+                        }
+                        if op == IROp.Call {
+                            let callee = g_ir[st + k].imm
+                            if !parg_ovf && callee >= 0 && callee < g_func_cnt && callee < fn_cap &&
+                               fn_cloneable[callee] != 0 && g_ir[st + k].aux == g_funcs[callee].param_cnt &&
+                               g_funcs[callee].ir_count <= FNPTR_MAX_CLONE_IR {
+                                let o_cal = orig_of[callee]
+                                let cbase = callee * FNPTR_MAX_PARAMS
+                                var best_p: i64 = -1
+                                var best_k: i64 = -1
+                                var p: i64 = 0
+                                while p < g_funcs[callee].param_cnt && p < FNPTR_MAX_PARAMS {
+                                    let fp = cbase + p
+                                    if pslot[fp] >= 0 && spec_done[fp] == 0 && cand[fp] != 0 && hot_use[fp] != 0 {
+                                        let av = parg_v[p]
+                                        if av >= 0 && av < vc && v_orig[av] > 0 {
+                                            let kfi = v_orig[av] - 1
+                                            let ftid = g_all_slots[g_funcs[callee].slot_start + pslot[fp]].type_id
+                                            if fnptr_fn_sig_matches_tid(kfi, ftid) && fnptr_is_k_inlinable(kfi) {
+                                                best_p = p; best_k = kfi; break
+                                            }
+                                        }
+                                    }
+                                    p += 1
+                                }
+                                if best_p >= 0 {
+                                    var target_clone: i64 = -1
+                                    var ci: i64 = 0
+                                    while ci < cl_cnt {
+                                        if cl_src[ci] == callee && cl_p[ci] == best_p && cl_k[ci] == best_k {
+                                            target_clone = cl_fi[ci]; break
+                                        }
+                                        ci += 1
+                                    }
+                                    if target_clone < 0 && g_func_cnt < fn_cap && cl_cnt < FNPTR_MAX_CLONES_TOT {
+                                        let ofp = o_cal * FNPTR_MAX_PARAMS + best_p
+                                        let c_ir_sz = g_funcs[callee].ir_count
+                                        if clone_cnt[ofp] < FNPTR_MAX_CLONE_PER &&
+                                           used_clone_ir + c_ir_sz <= max_clone_ir &&
+                                           c_ir_sz <= FNPTR_MAX_CLONE_IR {
+                                            target_clone = fnptr_create_clone(callee, best_p, pslot[cbase + best_p], best_k, cl_cnt + 1)
+                                            ir_reclaim_old()
+                                            cl_src[cl_cnt] = callee
+                                            cl_p[cl_cnt] = best_p
+                                            cl_k[cl_cnt] = best_k
+                                            cl_fi[cl_cnt] = target_clone
+                                            cl_cnt += 1
+                                            clone_cnt[ofp] += 1
+                                            used_clone_ir += c_ir_sz
+                                            g_stat_fnptr_clone += 1
+
+                                            // Copy metadata so subsequent rounds can specialize remaining params / nested calls
+                                            orig_of[target_clone] = o_cal
+                                            fn_cloneable[target_clone] = 1
+                                            let nbase = target_clone * FNPTR_MAX_PARAMS
+                                            var rp: i64 = 0
+                                            while rp < FNPTR_MAX_PARAMS {
+                                                pslot[nbase + rp]     = pslot[cbase + rp]
+                                                cand[nbase + rp]      = cand[cbase + rp]
+                                                hot_use[nbase + rp]   = hot_use[cbase + rp]
+                                                spec_done[nbase + rp] = spec_done[cbase + rp]
+                                                spec_inplc[nbase + rp] = spec_inplc[cbase + rp]
+                                                rp += 1
+                                            }
+                                            spec_done[nbase + best_p] = 1
+                                            if !fnptr_param_has_remaining_reads(target_clone, pslot[nbase + best_p]) {
+                                                spec_inplc[nbase + best_p] = 1
+                                            }
+                                        }
+                                    }
+                                    if target_clone >= 0 {
+                                        g_ir[st + k].imm = target_clone
+                                        if !fnptr_param_has_remaining_reads(target_clone, pslot[target_clone * FNPTR_MAX_PARAMS + best_p]) &&
+                                           parg_idx[best_p] >= 0 {
+                                            if zero_v < 0 {
+                                                zero_v = vc; vc += 1
+                                                opt_ensure_vreg_cap(vc + 8)
+                                            }
+                                            g_ir[parg_idx[best_p]].a = zero_v
+                                            need_insert_zero = true
+                                        }
+                                        did_round = true
+                                    }
+                                }
+                            }
+                            pi0 = 0
+                            while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; parg_idx[pi0] = -1; pi0 += 1 }
+                            parg_ovf = false
+                        } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                                  op == IROp.Asm || op == IROp.Label || op == IROp.Jmp ||
+                                  op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Switch || op == IROp.Ret {
+                            pi0 = 0
+                            while pi0 < FNPTR_MAX_PARAMS { parg_v[pi0] = -1; parg_idx[pi0] = -1; pi0 += 1 }
+                            parg_ovf = false
+                        }
+                        k += 1
+                    }
+                    if need_insert_zero {
+                        let new_start = g_ir_cnt
+                        ir_emit(IROp.ConstI, zero_v, -1, -1, 0, TID_PTR_U8)
+                        var kk: i64 = 0
+                        while kk < cn {
+                            var sinst = g_ir[st + kk]
+                            if sinst.op != IROp.Nop { ir_emit_copy(&sinst) }
+                            kk += 1
+                        }
+                        g_funcs[fi].ir_start = new_start
+                        g_funcs[fi].ir_count = g_ir_cnt - new_start
+                        g_funcs[fi].vreg_count = vc
+                        ir_reclaim_old()
+                        fnptr_cleanup_dead_leafns(fi)
+                    }
+                }
+                fi += 1
+            }
+            if !did_round { break }
+            crnd += 1
+        }
+
+        sys_munmap(cl_fi as *u8, align_up(FNPTR_MAX_CLONES_TOT * sizeof(i64), 4096))
+        sys_munmap(cl_k as *u8, align_up(FNPTR_MAX_CLONES_TOT * sizeof(i64), 4096))
+        sys_munmap(cl_p as *u8, align_up(FNPTR_MAX_CLONES_TOT * sizeof(i64), 4096))
+        sys_munmap(cl_src as *u8, align_up(FNPTR_MAX_CLONES_TOT * sizeof(i64), 4096))
+    }
+
+    sys_munmap(lmax as *u8, align_up(lmax_cap * sizeof(i64), 4096))
+    sys_munmap(lpos as *u8, align_up(lpos_cap * sizeof(i64), 4096))
+    sys_munmap(v_orig as *u8, align_up(v_orig_cap * sizeof(i64), 4096))
+    sys_munmap(ce_k as *u8, align_up(ce_cap * sizeof(i64), 4096))
+    sys_munmap(ce_dst as *u8, align_up(ce_cap * sizeof(i64), 4096))
+    sys_munmap(pt_lp as *u8, align_up(pt_cap * sizeof(i64), 4096))
+    sys_munmap(pt_dst as *u8, align_up(pt_cap * sizeof(i64), 4096))
+    sys_munmap(pt_src as *u8, align_up(pt_cap * sizeof(i64), 4096))
+    sys_munmap(dir_ci_lp as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(direct_ci as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(clone_cnt as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(spec_kval as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(spec_inplc as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(spec_done as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(lat_val as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(lat_st as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(has_ovdef as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(hot_use as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(cand as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(pslot as *u8, align_up(fp_cap * sizeof(i64), 4096))
+    sys_munmap(orig_of as *u8, align_up(fn_cap * sizeof(i64), 4096))
+    sys_munmap(fn_cloneable as *u8, align_up(fn_cap * sizeof(i64), 4096))
+    sys_munmap(fn_internal as *u8, align_up(fn_cap * sizeof(i64), 4096))
+    sys_munmap(fn_addr_taken as *u8, align_up((orig_fcnt + 1) * sizeof(i64), 4096))
+}
