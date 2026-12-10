@@ -852,7 +852,7 @@ def step_warp(w: WarpState, mem: SimMemory):
                     if a + nb > len(buf): raise MemoryFault(f"{mnem} OOB {a}+{nb}")
                     buf[a:a + nb] = (val & ((1 << (8 * nb)) - 1)).to_bytes(nb, "little")
         elif mnem in ("ATOMG", "ATOM.CAS", "ATOMS"):
-            is_cas = (mnem == "ATOM.CAS"); is_g = (mnem != "ATOMS")
+            is_cas = (mnem == "ATOM.CAS"); is_g = (mnem == "ATOMG") or (is_cas and bits(w64, 52, 4) == 15)
             off = 0 if (is_cas and bits(w64, 52, 4) != 15) else (sbits(w64, 28, 20) if is_g else (sbits(w64, 30, 22) << 2))
             if is_cas and not is_g:
                 atype = 2 if bits(w64, 52, 4) == 5 else 0
