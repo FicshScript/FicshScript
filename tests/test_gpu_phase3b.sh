@@ -326,9 +326,33 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
 }
 
 @export @allow(mem_all) fn cuDeviceGetAttribute(pi: *i32, attr: i32, dev: i32) -> i32 {
+    let _ = dev
+    if attr == 1i32 { *pi = mc_env_i64("MOCK_CU_MAX_THREADS", 1024) as i32; return 0i32 }
+    if attr == 2i32 || attr == 3i32 { *pi = 1024i32; return 0i32 }
+    if attr == 4i32 { *pi = 64i32; return 0i32 }
+    if attr == 5i32 { *pi = 2147483647i32; return 0i32 }
+    if attr == 6i32 || attr == 7i32 { *pi = 65535i32; return 0i32 }
+    if attr == 8i32 { *pi = mc_env_i64("MOCK_CU_SMEM", 49152) as i32; return 0i32 }
+    if attr == 13i32 { *pi = 1500000i32; return 0i32 }
+    if attr == 16i32 { *pi = 64i32; return 0i32 }
     if attr == 75i32 { *pi = mc_env_i64("MOCK_CU_MAJOR", 8) as i32; return 0i32 }
     if attr == 76i32 { *pi = mc_env_i64("MOCK_CU_MINOR", 9) as i32; return 0i32 }
+    if attr == 97i32 { *pi = mc_env_i64("MOCK_CU_OPTIN_SMEM", 102400) as i32; return 0i32 }
     *pi = 1024i32
+    return 0i32
+}
+
+@export @allow(mem_all) fn cuFuncGetAttribute(pi: *i32, attr: i32, fn_h: u64) -> i32 {
+    let _ = fn_h
+    if attr == 0i32 { *pi = mc_env_i64("MOCK_CU_FN_MAX_THREADS", 1024) as i32; return 0i32 }
+    if attr == 1i32 { *pi = mc_env_i64("MOCK_CU_FN_STATIC_SMEM", 0) as i32; return 0i32 }
+    *pi = 0i32
+    return 0i32
+}
+
+@export @allow(mem_all) fn cuFuncSetAttribute(fn_h: u64, attr: i32, val: i32) -> i32 {
+    let _ = fn_h
+    if attr == 8i32 { mc_log_u32("FUNC_SET_OPTIN_SMEM=", val as u32) }
     return 0i32
 }
 
@@ -691,7 +715,67 @@ grep -qx "LAUNCH_GEOM=2,1,1,96,1,1" "$LOG3F"
 [ "$(grep -c '^LAUNCH_GEOM=' "$LOG3F")" = 1 ]
 grep -q "has cfg.workgroup 128x1x1 but the kernel fixes @kernel(workgroup = \[64, 1, 1\])" "$TMP/err3f.txt"
 
-echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134, K3 geom) verified"
+# 3g: K4-rt launch limits & opt-in dynamic shared memory under mock libcuda.so.1
+cat > "$TMP/mock_nv_k4.fsc" << 'EOF'
+import std.os
+import std.gpu
+
+@kernel(workgroup = [64, 1, 1])
+fn mock_k4_fixed(out: []global u32, n: u32) {
+    let i = @global_id_x()
+    if i < n { out[i] = i }
+}
+
+@kernel
+fn mock_k4_dyn(out: []global u32, n: u32) {
+    let i = @global_id_x()
+    if i < n { out[i] = i }
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { return 1 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var d = gpu_alloc[u32](&dev, 64)
+    defer gpu_free[u32](&dev, &d)
+
+    let mode = gpu_getenv("MOCK_NV_K4_MODE")
+    if mode != null && gpu_cstr_eq(mode, "smem") {
+        let cfg_optin = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 65536u32 }
+        if @gpu_launch(&q, cfg_optin, mock_k4_dyn, gpu_slice[u32](&d), 64u32) != GPU_OK { return 2 }
+        let cfg_too_big = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 131072u32 }
+        if @gpu_launch(&q, cfg_too_big, mock_k4_dyn, gpu_slice[u32](&d), 64u32) != GPU_ERR_CONFIG { return 3 }
+        return 0
+    }
+
+    let cfg64 = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    if @gpu_launch(&q, cfg64, mock_k4_fixed, gpu_slice[u32](&d), 64u32) != GPU_ERR_CONFIG { return 4 }
+    return 0
+}
+EOF
+"$FICSHC" -O2 --debug-gpu=verify --gpu="nvidia:sm_89,nvidia-ptx:sm_80" "$TMP/mock_nv_k4.fsc" -o "$TMP/mock_nv_k4" 2>/dev/null
+
+# MOCK_CU_MAX_THREADS=32 rejects 64-wide launch with GPU_ERR_CONFIG (-6) before cuLaunchKernel
+LOG3G1="$TMP/log3g1.txt"
+LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_MAX_THREADS=32 MOCK_CU_LOG_FILE="$LOG3G1" "$TMP/mock_nv_k4" 2>"$TMP/err3g1.txt"
+grep -q "work-items per workgroup 64 exceeds the device limit 32 (backend=nvidia); returning GPU_ERR_CONFIG" "$TMP/err3g1.txt"
+[ "$(grep -c '^LAUNCH_GEOM=' "$LOG3G1")" = 0 ]
+
+# MOCK_CU_FN_MAX_THREADS=48 rejects 64-wide launch via cached cuFuncGetAttribute(0)
+LOG3G2="$TMP/log3g2.txt"
+LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_FN_MAX_THREADS=48 MOCK_CU_LOG_FILE="$LOG3G2" "$TMP/mock_nv_k4" 2>"$TMP/err3g2.txt"
+grep -q "work-items per workgroup 64 exceeds the kernel's device thread limit 48 (backend=nvidia); returning GPU_ERR_CONFIG" "$TMP/err3g2.txt"
+[ "$(grep -c '^LAUNCH_GEOM=' "$LOG3G2")" = 0 ]
+
+# Dynamic shared opt-in (65536 <= 102400 passes via cuFuncSetAttribute) vs 131072 -> GPU_ERR_CONFIG
+LOG3G3="$TMP/log3g3.txt"
+LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_SMEM=49152 MOCK_CU_OPTIN_SMEM=102400 MOCK_NV_K4_MODE=smem MOCK_CU_LOG_FILE="$LOG3G3" "$TMP/mock_nv_k4" 2>"$TMP/err3g3.txt"
+grep -qx "FUNC_SET_OPTIN_SMEM=65536" "$LOG3G3"
+[ "$(grep -c '^LAUNCH_GEOM=' "$LOG3G3")" = 1 ]
+grep -q "@shared bytes (kernel + cfg.shared_bytes) 131072 exceeds the device limit 102400 (backend=nvidia); returning GPU_ERR_CONFIG" "$TMP/err3g3.txt"
+
+echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134, K3 geom, K4-rt limits/opt-in) verified"
 
 # =========================================================================
 # Cat 4: Portable NVIDIA CI bundle generator

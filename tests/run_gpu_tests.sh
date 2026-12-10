@@ -54,6 +54,7 @@ SUITE=(
     "f6-diag-lint:$ROOT/tests/gpu/test_f6_diag_lint.sh $FICSHC"
     "c2-gpu-trap-modes:$ROOT/tests/gpu/test_c2_gpu_trap_modes.sh $FICSHC"
     "k4-ct-limits:$ROOT/tests/gpu/test_k4_ct_limits.sh $FICSHC"
+    "k4-rt-limits:$ROOT/tests/gpu/test_k4_rt_limits.sh $FICSHC"
     "c4-c5-emit-paths:$ROOT/tests/gpu/test_c4_c5_emit_paths.sh $FICSHC"
     "r5-platforms:$ROOT/tests/gpu/test_r5_platforms.sh $FICSHC"
     "r1-r4-r2-runtime:$ROOT/tests/gpu/test_r1_r4_r2_runtime.sh $FICSHC"
