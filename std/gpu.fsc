@@ -228,10 +228,12 @@ fn gpu_dbg_on() -> bool {
     return e != null && gpu_cstr_eq(e, "1")
 }
 
-const GPU_PIPE_CACHE_CAP = 64
-const GPU_EXEC_CACHE_CAP = 16
-const GPU_KERN_CACHE_CAP = 64
-const GPU_VK_BUF_CAP     = 512
+const GPU_VK_PIPE_INIT_CAP = 64
+const GPU_VK_PIPE_MAX_CAP  = 65536
+const GPU_EXEC_CACHE_CAP   = 16
+const GPU_KERN_CACHE_CAP   = 64
+const GPU_VK_BUF_INIT_CAP  = 512      // entries; 512 * 24 B = 3 pages
+const GPU_VK_BUF_MAX_CAP   = 16777216 // entries (384 MiB of table); gpu_alloc fails beyond this
 const GPU_ASYNC_SLOTS    = 4
 const GPU_CU_MOD_CAP     = 16
 const GPU_CU_FN_CAP      = 64
@@ -420,9 +422,11 @@ struct GpuRtState {
     vk_QueueWaitIdle: *void,
 
     vk_pipe_cnt: i64,
-    vk_pipes: [64]GpuVkPipeEntry,
+    vk_pipe_cap: i64,
+    vk_pipes: *GpuVkPipeEntry,
     vk_buf_cnt: i64,
-    vk_bufs: [512]GpuVkBufEntry,
+    vk_buf_cap: i64,
+    vk_bufs: *GpuVkBufEntry,
     vk_async_slots: [4]GpuVkAsyncSlot,
 
     // --- AMD ROCr HSA state ---
@@ -1163,52 +1167,79 @@ fn gpu_vk_has_ext(exts: *const u8, ext_cnt: i64, name: *const u8) -> bool {
     return false
 }
 
+// Live gpu_alloc buffers, sorted by device address (no overlaps), so a launch
+// can map a kernel argument back to its VkBuffer with a binary search.
+// Tokens handed out without BDA only ever grow, so registration there is an append.
 @allow(mem_all)
-fn gpu_vk_buf_register(st: *GpuRtState, addr: u64, vk_buf: u64, blen: i64) {
-    if st.vk_buf_cnt < GPU_VK_BUF_CAP {
-        let i = st.vk_buf_cnt
-        st.vk_buf_cnt += 1
-        st.vk_bufs[i].addr = addr
-        st.vk_bufs[i].vk_buf = vk_buf
-        st.vk_bufs[i].byte_len = blen
-        return
+fn gpu_vk_buf_upper(st: *const GpuRtState, a: u64) -> i64 {
+    var lo: i64 = 0
+    var hi: i64 = st.vk_buf_cnt
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if st.vk_bufs[mid].addr <= a { lo = mid + 1 } else { hi = mid }
     }
-    var i: i64 = 0
-    while i < GPU_VK_BUF_CAP {
-        if st.vk_bufs[i].vk_buf == 0u64 {
-            st.vk_bufs[i].addr = addr
-            st.vk_bufs[i].vk_buf = vk_buf
-            st.vk_bufs[i].byte_len = blen
-            return
-        }
-        i += 1
-    }
+    return lo
 }
 
 @allow(mem_all)
-fn gpu_vk_buf_unregister(st: *GpuRtState, vk_buf: u64) {
-    var i: i64 = 0
-    while i < st.vk_buf_cnt {
-        if st.vk_bufs[i].vk_buf == vk_buf {
-            st.vk_bufs[i].addr = 0u64
-            st.vk_bufs[i].vk_buf = 0u64
-            st.vk_bufs[i].byte_len = 0
-            return
-        }
-        i += 1
+fn gpu_vk_buf_grow(st: *GpuRtState) -> i64 {
+    var ncap = st.vk_buf_cap * 2
+    if ncap < GPU_VK_BUF_INIT_CAP { ncap = GPU_VK_BUF_INIT_CAP }
+    if ncap > GPU_VK_BUF_MAX_CAP { return GPU_ERR_ALLOC }
+    let nb = os_mmap_aligned(ncap * sizeof(GpuVkBufEntry), 4096, null as **u8)
+    if nb == null { return GPU_ERR_ALLOC }
+    if st.vk_bufs != null {
+        gpu_memcpy(nb, st.vk_bufs as *const u8, st.vk_buf_cnt * sizeof(GpuVkBufEntry))
+        os_munmap_aligned(st.vk_bufs as *u8, st.vk_buf_cap * sizeof(GpuVkBufEntry), null as *u8)
     }
+    st.vk_bufs = nb as *GpuVkBufEntry
+    st.vk_buf_cap = ncap
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_vk_buf_register(st: *GpuRtState, addr: u64, vk_buf: u64, blen: i64) -> i64 {
+    if st.vk_buf_cnt >= st.vk_buf_cap {
+        if gpu_vk_buf_grow(st) != GPU_OK { return GPU_ERR_ALLOC }
+    }
+    var pos = st.vk_buf_cnt
+    if pos > 0 && st.vk_bufs[pos - 1].addr >= addr {
+        pos = gpu_vk_buf_upper(st, addr)
+        if pos > 0 && st.vk_bufs[pos - 1].addr == addr {
+            st.vk_bufs[pos - 1].vk_buf = vk_buf
+            st.vk_bufs[pos - 1].byte_len = blen
+            return GPU_OK
+        }
+    }
+    var j = st.vk_buf_cnt
+    while j > pos {
+        st.vk_bufs[j] = st.vk_bufs[j - 1]
+        j -= 1
+    }
+    st.vk_bufs[pos].addr = addr
+    st.vk_bufs[pos].vk_buf = vk_buf
+    st.vk_bufs[pos].byte_len = blen
+    st.vk_buf_cnt += 1
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_vk_buf_unregister(st: *GpuRtState, addr: u64, vk_buf: u64) {
+    let pos = gpu_vk_buf_upper(st, addr) - 1
+    if pos < 0 || st.vk_bufs[pos].addr != addr || st.vk_bufs[pos].vk_buf != vk_buf { return }
+    let tail = st.vk_buf_cnt - pos - 1
+    if tail > 0 {
+        gpu_memcpy((&st.vk_bufs[pos]) as *u8, (&st.vk_bufs[pos + 1]) as *const u8, tail * sizeof(GpuVkBufEntry))
+    }
+    st.vk_buf_cnt -= 1
 }
 
 @allow(mem_all)
 fn gpu_vk_buf_lookup(st: *const GpuRtState, addr: u64) -> u64 {
-    var i: i64 = 0
-    while i < st.vk_buf_cnt {
-        let e = &st.vk_bufs[i]
-        if e.vk_buf != 0u64 && addr >= e.addr && addr < e.addr + (e.byte_len as u64) {
-            return e.vk_buf
-        }
-        i += 1
-    }
+    let pos = gpu_vk_buf_upper(st, addr) - 1
+    if pos < 0 { return 0u64 }
+    let e = &st.vk_bufs[pos]
+    if addr - e.addr < (e.byte_len as u64) { return e.vk_buf }
     return 0u64
 }
 
@@ -1590,6 +1621,18 @@ fn gpu_vk_teardown(st: *GpuRtState) {
         dlclose(st.vk_lib)
         st.vk_lib = null as *void
     }
+    if st.vk_pipes != null {
+        os_munmap_aligned(st.vk_pipes as *u8, st.vk_pipe_cap * sizeof(GpuVkPipeEntry), null as *u8)
+        st.vk_pipes = null as *GpuVkPipeEntry
+    }
+    st.vk_pipe_cap = 0
+    st.vk_pipe_cnt = 0
+    if st.vk_bufs != null {
+        os_munmap_aligned(st.vk_bufs as *u8, st.vk_buf_cap * sizeof(GpuVkBufEntry), null as *u8)
+        st.vk_bufs = null as *GpuVkBufEntry
+    }
+    st.vk_buf_cap = 0
+    st.vk_buf_cnt = 0
 }
 
 @allow(mem_all)
@@ -2487,7 +2530,23 @@ fn gpu_vk_pick_sg_size(req: u32, needs_le64: bool, dflt: u32, mn: u32, mx: u32, 
 }
 
 @allow(mem_all)
-fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, out_pl: *u64, out_pipe: *u64) -> i64 {
+fn gpu_vk_pipe_grow(st: *GpuRtState) -> bool {
+    var ncap = st.vk_pipe_cap * 2
+    if ncap < GPU_VK_PIPE_INIT_CAP { ncap = GPU_VK_PIPE_INIT_CAP }
+    if ncap > GPU_VK_PIPE_MAX_CAP { return false }
+    let np = os_mmap_aligned(ncap * sizeof(GpuVkPipeEntry), 4096, null as **u8)
+    if np == null { return false }
+    if st.vk_pipes != null {
+        gpu_memcpy(np, st.vk_pipes as *const u8, st.vk_pipe_cnt * sizeof(GpuVkPipeEntry))
+        os_munmap_aligned(st.vk_pipes as *u8, st.vk_pipe_cap * sizeof(GpuVkPipeEntry), null as *u8)
+    }
+    st.vk_pipes = np as *GpuVkPipeEntry
+    st.vk_pipe_cap = ncap
+    return true
+}
+
+@allow(mem_all)
+fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
     let fixed_wx = gpu_rd32(meta, 32)
     var key_wy = wg_y
     var key_wz = wg_z
@@ -2505,6 +2564,7 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
            (fixed_wx > 0u32 || (e.wg_x == use_wx && e.wg_y == key_wy && e.wg_z == key_wz)) {
             *out_pl = e.pl_h
             *out_pipe = e.pipe_h
+            *out_dsl = e.dsl_h
             return GPU_OK
         }
         pi += 1
@@ -2641,21 +2701,33 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
         return GPU_ERR_LAUNCH
     }
 
-    if st.vk_pipe_cnt < GPU_PIPE_CACHE_CAP {
-        let slot = st.vk_pipe_cnt
-        st.vk_pipe_cnt += 1
-        st.vk_pipes[slot].bundle = bundle
-        st.vk_pipes[slot].kid = kid
-        st.vk_pipes[slot].wg_x = use_wx
-        st.vk_pipes[slot].wg_y = key_wy
-        st.vk_pipes[slot].wg_z = key_wz
-        st.vk_pipes[slot].mod_h = sm_h
-        st.vk_pipes[slot].dsl_h = dsl_h
-        st.vk_pipes[slot].pl_h = pl_h
-        st.vk_pipes[slot].pipe_h = pipe_h
+    if st.vk_pipe_cnt >= st.vk_pipe_cap {
+        if !gpu_vk_pipe_grow(st) {
+            let fn_dp   = st.vk_DestroyPipeline as extern fn(u64, u64, *const u8)
+            let fn_dpl  = st.vk_DestroyPipelineLayout as extern fn(u64, u64, *const u8)
+            let fn_ddsl = st.vk_DestroyDescriptorSetLayout as extern fn(u64, u64, *const u8)
+            let fn_dsm  = st.vk_DestroyShaderModule as extern fn(u64, u64, *const u8)
+            fn_dp(st.vk_dev, pipe_h, null as *const u8)
+            fn_dpl(st.vk_dev, pl_h, null as *const u8)
+            if dsl_h != 0u64 { fn_ddsl(st.vk_dev, dsl_h, null as *const u8) }
+            fn_dsm(st.vk_dev, sm_h, null as *const u8)
+            return GPU_ERR_ALLOC
+        }
     }
+    let slot = st.vk_pipe_cnt
+    st.vk_pipe_cnt += 1
+    st.vk_pipes[slot].bundle = bundle
+    st.vk_pipes[slot].kid = kid
+    st.vk_pipes[slot].wg_x = use_wx
+    st.vk_pipes[slot].wg_y = key_wy
+    st.vk_pipes[slot].wg_z = key_wz
+    st.vk_pipes[slot].mod_h = sm_h
+    st.vk_pipes[slot].dsl_h = dsl_h
+    st.vk_pipes[slot].pl_h = pl_h
+    st.vk_pipes[slot].pipe_h = pipe_h
     *out_pl = pl_h
     *out_pipe = pipe_h
+    *out_dsl = dsl_h
     return GPU_OK
 }
 
@@ -2680,15 +2752,9 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
 
     var pl_h: u64 = 0u64
     var pipe_h: u64 = 0u64
-    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, use_wx, use_wy, use_wz, &pl_h, &pipe_h)
-    if prc != GPU_OK { return prc }
-
     var dsl_h: u64 = 0u64
-    var pi_d: i64 = 0
-    while pi_d < st.vk_pipe_cnt {
-        if st.vk_pipes[pi_d].pipe_h == pipe_h { dsl_h = st.vk_pipes[pi_d].dsl_h; break }
-        pi_d += 1
-    }
+    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, use_wx, use_wy, use_wz, &pl_h, &pipe_h, &dsl_h)
+    if prc != GPU_OK { return prc }
 
     let pc_size  = gpu_rd32(meta, 16) as i64
     let flags    = gpu_rd32(meta, 20)
@@ -2720,6 +2786,34 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
             if trap_off >= 0 && trap_off + 8 <= 128 && !is_ssbo {
                 gpu_wr64(&pc_buf[0], trap_off, st.vk_trap_bda)
             }
+        }
+    }
+
+    // SSBO mode: resolve every buffer argument before recording anything, so an
+    // address that is not a live gpu_alloc buffer fails the launch with no side effects.
+    var vbufs: [32]u64
+    if is_ssbo && ssbo_cnt > 0 && imp_off >= 0 && ssbo_cnt <= 32 {
+        var si1: i64 = 0
+        while si1 < ssbo_cnt {
+            let a_off1 = ((bundle + imp_off + si1 * 2) as *const i16)[0] as i64
+            vbufs[si1] = 0u64
+            if a_off1 < 0 {
+                vbufs[si1] = st.vk_trap_buf
+            } else if args_ptr != null && a_off1 + 8 <= args_len {
+                let addr1 = gpu_rd64(args_ptr, a_off1)
+                vbufs[si1] = gpu_vk_buf_lookup(st, addr1)
+                if vbufs[si1] == 0u64 {
+                    if gpu_dbg_on() {
+                        gpu_eprint("[ficsh-gpu vulkan] launch failed: buffer argument at byte offset ")
+                        gpu_eprint_u64(a_off1 as u64)
+                        gpu_eprint(" is not a live gpu_alloc buffer (freed, never allocated, or a host pointer)\n")
+                    }
+                    return GPU_ERR_LAUNCH
+                }
+            } else {
+                return GPU_ERR_LAUNCH
+            }
+            si1 += 1
         }
     }
 
@@ -2758,17 +2852,8 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
         var si0: i64 = 0
         while si0 < ssbo_cnt {
             let a_off = ((bundle + imp_off + si0 * 2) as *const i16)[0] as i64
-            var vbuf: u64 = 0u64
-            if a_off < 0 {
-                vbuf = st.vk_trap_buf
-                trap_in_ssbo = true
-            } else if args_ptr != null && a_off + 8 <= args_len {
-                let addr = gpu_rd64(args_ptr, a_off)
-                vbuf = gpu_vk_buf_lookup(st, addr)
-                if vbuf == 0u64 { return GPU_ERR_LAUNCH }
-            } else {
-                return GPU_ERR_LAUNCH
-            }
+            let vbuf = vbufs[si0]
+            if a_off < 0 { trap_in_ssbo = true }
             gpu_wr64(&binfos[0], si0 * 24 + 0, vbuf)
             gpu_wr64(&binfos[0], si0 * 24 + 8, 0u64)
             gpu_wr64(&binfos[0], si0 * 24 + 16, ~0u64)
@@ -4291,7 +4376,16 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> GpuBuf[T]
             return b
         }
         b.dev_addr = bda
-        gpu_vk_buf_register(st, b.dev_addr, b.vk_buf, blen)
+        if gpu_vk_buf_register(st, b.dev_addr, b.vk_buf, blen) != GPU_OK {
+            let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
+            let fn_fm = st.vk_FreeMemory as extern fn(u64, u64, *const u8)
+            fn_db(st.vk_dev, b.vk_buf, null as *const u8)
+            fn_fm(st.vk_dev, b.vk_mem, null as *const u8)
+            b.vk_buf = 0u64
+            b.vk_mem = 0u64
+            b.dev_addr = 0u64
+            return b
+        }
     } else if st.backend == GPU_BACKEND_AMD {
         let fn_alloc = st.hsa_amd_memory_pool_allocate as extern fn(u64, u64, u32, **u8) -> i32
         var dptr: *u8 = null as *u8
@@ -4321,7 +4415,7 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, buf: *GpuBuf[T]) {
     let st = buf.state as *GpuRtState
     if st.backend == GPU_BACKEND_VULKAN {
         if buf.vk_buf != 0u64 {
-            gpu_vk_buf_unregister(st, buf.vk_buf)
+            gpu_vk_buf_unregister(st, buf.dev_addr, buf.vk_buf)
             let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
             fn_db(st.vk_dev, buf.vk_buf, null as *const u8)
         }
