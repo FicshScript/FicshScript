@@ -64,6 +64,7 @@ SUITE=(
     "b9-struct-nvbrk:$ROOT/tests/gpu/test_b9_struct_nvbrk.sh $FICSHC"
     "k13-params33:$ROOT/tests/gpu/test_k13_params33.sh $FICSHC"
     "f2-when-targets:$ROOT/tests/gpu/test_f2_when_targets.sh $FICSHC"
+    "f4-gpu-diag:$ROOT/tests/gpu/test_f4_gpu_diag.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
