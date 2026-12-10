@@ -6,8 +6,8 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0 -> 26.2.1.0 -> 26.2.1.3 -> 26.3.0.0) and
-6-toolchain (FicshScript, GCC, Clang, Rust, Go, V) 24-workload benchmark suite.
+"""Unified cross-version (26.1.0.1 -> 26.1.2.2 -> 26.1.3.2 -> 26.2.0.0 -> 26.2.1.0 -> 26.2.1.3 -> 26.3.0.0 -> 26.3.1.0) and
+6-toolchain (FicshScript, GCC, Clang, Rust, Go, V) 36-workload benchmark suite.
 """
 
 import argparse
@@ -34,8 +34,10 @@ SUITE_DIR = ROOT / "benchmarks" / "suite"
 MANIFEST_PATH = SUITE_DIR / "manifest.json"
 LEGACY_GIT_REV = "afd68ac"
 
-DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0", "26.2.1.0", "26.2.1.3", "26.3.0.0"]
+DEFAULT_VERSIONS = ["26.1.0.1", "26.1.2.2", "26.1.3.2", "26.2.0.0", "26.2.1.0", "26.2.1.3", "26.3.0.0", "26.3.1.0"]
 LEGACY_VERSIONS = {"26.1.0.1", "26.1.2.2"}
+PRE_26_3_VERSIONS = {"26.1.3.2", "26.2.0.0", "26.2.1.0", "26.2.1.3"}
+ORIG_24_MAX = 24
 
 
 def detect_cpu_info():
@@ -126,19 +128,67 @@ def detect_compilers(version_bins: dict):
     return out
 
 
-def prepare_legacy_sources(manifest: dict, leg_dir: Path):
+def syntax_pre263(src: str) -> str:
+    """Purely syntactic adaptation of 26.3+ source features for 26.1.3.2..26.2.1.3."""
+    out = src.replace("[]const ", "[]")
+    out = out.replace(
+        "let codes: [8]i64 = [200, 200, 200, 201, 204, 400, 404, 500]",
+        "var codes: [8]i64\n"
+        "    codes[0] = 200; codes[1] = 200; codes[2] = 200; codes[3] = 201\n"
+        "    codes[4] = 204; codes[5] = 400; codes[6] = 404; codes[7] = 500",
+    )
+    return out
+
+
+def syntax_pre262(src: str) -> str:
+    """Purely syntactic adaptation of 26.2+ typed literals for 26.1.0.1 / 26.1.2.2."""
+    out = syntax_pre263(src)
+    out = re.sub(r"(?<![A-Za-z0-9_])(\d+\.\d+)(f32|f64)\b", r"(\1 as \2)", out)
+    out = re.sub(
+        r"(?<![A-Za-z0-9_.])(0x[0-9a-fA-F]+|\d+)(u8|u16|u32|u64|i8|i16|i32|i64)\b",
+        r"(\1 as \2)",
+        out,
+    )
+    return out
+
+
+def prepare_legacy_sources(manifest: dict, work_root: Path):
+    leg_dir = work_root / "legacy_src"
+    pre263_dir = work_root / "compat_pre263"
+    leg_new_dir = work_root / "compat_legacy"
     leg_dir.mkdir(parents=True, exist_ok=True)
+    pre263_dir.mkdir(parents=True, exist_ok=True)
+    leg_new_dir.mkdir(parents=True, exist_ok=True)
     for wl in manifest["workloads"]:
         wid = wl["id"]
-        p = subprocess.run(
-            ["git", "show", f"{LEGACY_GIT_REV}:benchmarks/suite/{wid}/bench.fsc"],
-            cwd=str(ROOT), capture_output=True, text=True, check=True,
-        )
-        (leg_dir / f"{wid}.fs").write_text(p.stdout)
-        if wid == "23_mt_rwlock_atomic":
-            # 26.1.0.1 did not yet support `as` casts inside top-level const expressions
-            s01 = re.sub(r"^(const\s+\w+):\s*u64\s*=\s*(\d+)\s+as\s+u64$", r"\1 = \2", p.stdout, flags=re.M)
-            (leg_dir / f"{wid}_26_1_0_1.fs").write_text(s01)
+        idx_num = int(wid.split("_", 1)[0])
+        if idx_num <= ORIG_24_MAX:
+            p = subprocess.run(
+                ["git", "show", f"{LEGACY_GIT_REV}:benchmarks/suite/{wid}/bench.fsc"],
+                cwd=str(ROOT), capture_output=True, text=True, check=True,
+            )
+            (leg_dir / f"{wid}.fs").write_text(p.stdout)
+            if wid == "23_mt_rwlock_atomic":
+                # 26.1.0.1 did not yet support `as` casts inside top-level const expressions
+                s01 = re.sub(r"^(const\s+\w+):\s*u64\s*=\s*(\d+)\s+as\s+u64$", r"\1 = \2", p.stdout, flags=re.M)
+                (leg_dir / f"{wid}_26_1_0_1.fs").write_text(s01)
+        else:
+            wl_dir = SUITE_DIR / wid
+            p263_w = pre263_dir / wid
+            p262_w = leg_new_dir / wid
+            p263_w.mkdir(parents=True, exist_ok=True)
+            p262_w.mkdir(parents=True, exist_ok=True)
+            src_txt = (wl_dir / "bench.fsc").read_text()
+            (p263_w / "bench.fsc").write_text(syntax_pre263(src_txt))
+            (p262_w / "bench.fs").write_text(syntax_pre262(src_txt))
+            mods_dir = wl_dir / "mods"
+            if mods_dir.is_dir():
+                (p263_w / "mods").mkdir(parents=True, exist_ok=True)
+                (p262_w / "mods").mkdir(parents=True, exist_ok=True)
+                for mf in mods_dir.glob("*.fsc"):
+                    mtxt = mf.read_text()
+                    (p263_w / "mods" / mf.name).write_text(syntax_pre263(mtxt))
+                    (p262_w / "mods" / (mf.stem + ".fs")).write_text(syntax_pre262(mtxt))
 
 
 def ver_slug(ver: str) -> str:
@@ -213,14 +263,23 @@ def build_configs(arch: str, versions: list, version_bins: dict, work_root: Path
     return cfgs
 
 
-def src_for_cfg(wl_dir: Path, wid: str, cfg: dict, leg_dir: Path) -> Path:
+def src_for_cfg(wl_dir: Path, wid: str, cfg: dict, work_root: Path) -> Path:
+    idx_num = int(wid.split("_", 1)[0])
     if cfg["lang"] == "ficsh":
         ver = cfg["fs_ver"]
-        if ver == "26.1.0.1" and wid == "23_mt_rwlock_atomic":
-            return leg_dir / f"{wid}_26_1_0_1.fs"
-        if ver in LEGACY_VERSIONS:
-            return leg_dir / f"{wid}.fs"
-        return wl_dir / "bench.fsc"
+        if idx_num <= ORIG_24_MAX:
+            leg_dir = work_root / "legacy_src"
+            if ver == "26.1.0.1" and wid == "23_mt_rwlock_atomic":
+                return leg_dir / f"{wid}_26_1_0_1.fs"
+            if ver in LEGACY_VERSIONS:
+                return leg_dir / f"{wid}.fs"
+            return wl_dir / "bench.fsc"
+        else:
+            if ver in LEGACY_VERSIONS:
+                return work_root / "compat_legacy" / wid / "bench.fs"
+            if ver in PRE_26_3_VERSIONS:
+                return work_root / "compat_pre263" / wid / "bench.fsc"
+            return wl_dir / "bench.fsc"
     ext = {"c": "c", "rust": "rs", "go": "go", "v": "v"}[cfg["lang"]]
     return wl_dir / f"bench.{ext}"
 
@@ -232,7 +291,10 @@ def measure_compile(cmd, cwd, extra_env, reps):
     times = []
     for _ in range(reps):
         t0 = time.perf_counter_ns()
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None, "compile timed out (>60s)"
         t1 = time.perf_counter_ns()
         if p.returncode != 0:
             return None, f"compile failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
@@ -385,10 +447,10 @@ def compute_geomeans(results_wls, categories, all_cfg_ids, allowed_wids=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Run unified FicshScript evolution + 6-language 24-workload suite")
+    ap = argparse.ArgumentParser(description="Run unified FicshScript evolution + 6-language 36-workload suite")
     ap.add_argument("--versions", default=",".join(DEFAULT_VERSIONS))
     ap.add_argument("--local-version", action="append", default=[],
-                    help="Map a version to a local ficshc binary as VER=PATH (e.g. 26.3.0.0=./build/ficshc)")
+                    help="Map a version to a local ficshc binary as VER=PATH (e.g. 26.3.1.0=./build/ficshc)")
     ap.add_argument("--merge-from", default="",
                     help="Preserve existing workload/compiler records from a prior evolution JSON")
     ap.add_argument("--only-versions", default="",
@@ -398,7 +460,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=25.0)
     ap.add_argument("--workloads", default="")
     ap.add_argument("--retime-json", default="", help="Reuse already-compiled binaries and compile stats from an existing JSON")
-    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.3.0.0_ryzen7700x_evolution"))
+    ap.add_argument("--out-prefix", default=str(ROOT / "benchmarks" / "results" / "26.3.1.0_ryzen7700x_evolution"))
     args = ap.parse_args()
 
     prev_compile_map = {}
@@ -441,8 +503,8 @@ def main():
             dest = fetch_release(ver, rel_dir)
             version_bins[ver] = dest / "ficshc"
 
-    if any(v in LEGACY_VERSIONS for v in active_versions):
-        prepare_legacy_sources(manifest, leg_dir)
+    if any(v in LEGACY_VERSIONS or v in PRE_26_3_VERSIONS for v in active_versions):
+        prepare_legacy_sources(manifest, work_root)
 
     if merge_data and only_versions is not None:
         comp_info = dict(merge_data.get("compilers", {}))
@@ -494,15 +556,32 @@ def main():
                     print(f"  [WARN missing] {cid:20s}: not found in --merge-from", flush=True)
                 continue
 
-            src = src_for_cfg(wl_dir, wid, cfg, leg_dir)
+            src = src_for_cfg(wl_dir, wid, cfg, work_root)
             bin_path = out_dir / cid
             prev_rec = prev_compile_map.get(wid, {}).get(cid)
             if prev_rec and "compile" in prev_rec and bin_path.is_file():
                 comp_stats = prev_rec["compile"]
                 err = None
+            elif prev_rec and "error" in prev_rec and str(prev_rec["error"]).startswith("compile "):
+                print(f"  [SKIP/COMPILE] {cid:20s}: {prev_rec['error']} (cached)", flush=True)
+                cfg_records[cid] = prev_rec
+                continue
             else:
                 cmd = cfg["cmd_fn"](src, bin_path)
                 cwd = str(wl_dir) if cfg.get("cwd_src") else cfg["cwd"]
+                if wl.get("multi_module", False):
+                    if cfg["lang"] == "c":
+                        c_srcs = ["-I", str(wl_dir), str(wl_dir / "bench.c")] + sorted(
+                            str(p) for p in (wl_dir / "c_mods").glob("*.c")
+                        )
+                        idx = cmd.index(str(src))
+                        cmd = cmd[:idx] + c_srcs + cmd[idx + 1:]
+                    elif cfg["lang"] == "go":
+                        cmd = ["go", "build", "-o", str(bin_path), "./go_app"]
+                        cwd = str(wl_dir)
+                    elif cfg["lang"] == "v":
+                        idx = cmd.index(str(src))
+                        cmd = cmd[:idx] + [str(wl_dir / "v_app")] + cmd[idx + 1:]
                 comp_stats, err = measure_compile(cmd, cwd, cfg["env"], args.compile_reps)
             if err:
                 print(f"  [FAIL compile] {cid:20s}: {err}", flush=True)
@@ -623,19 +702,22 @@ def main():
 
     cat_summary, grand_summary = compute_geomeans(results_wls, manifest["categories"], all_cfg_ids)
 
-    # Common subsets for apples-to-apples strict & provenance comparisons across all versions
-    strict_ids = [f"{ver_slug(v)}_strict" for v in versions]
-    prov_ids = [f"{ver_slug(v)}_prov" for v in versions]
-    common_strict_wids = {
-        w["id"] for w in results_wls
-        if all(any(r["id"] == cid and "runtime" in r for r in w["results"]) for cid in strict_ids)
-    }
-    common_prov_wids = {
-        w["id"] for w in results_wls
-        if all(any(r["id"] == cid and "runtime" in r for r in w["results"]) for cid in prov_ids)
-    }
-    _, grand_common_strict = compute_geomeans(results_wls, manifest["categories"], all_cfg_ids, common_strict_wids)
-    _, grand_common_prov = compute_geomeans(results_wls, manifest["categories"], all_cfg_ids, common_prov_wids)
+    # Common subsets for apples-to-apples comparisons across all versions
+    common_sets = {}
+    common_gms = {}
+    for mode in ("fast", "off", "strict", "prov"):
+        m_ids = [f"{ver_slug(v)}_{mode}" for v in versions]
+        cwids = {
+            w["id"] for w in results_wls
+            if all(any(r["id"] == cid and "runtime" in r for r in w["results"]) for cid in m_ids)
+        }
+        common_sets[mode] = sorted(cwids)
+        _, gm = compute_geomeans(results_wls, manifest["categories"], all_cfg_ids, cwids)
+        common_gms[mode] = gm
+    common_strict_wids = common_sets["strict"]
+    common_prov_wids = common_sets["prov"]
+    grand_common_strict = common_gms["strict"]
+    grand_common_prov = common_gms["prov"]
 
     cfg_stats = {}
     for cid in all_cfg_ids:
@@ -674,6 +756,10 @@ def main():
         "workloads": results_wls,
         "category_geomean_vs_clang_o3": cat_summary,
         "grand_geomean_vs_clang_o3": grand_summary,
+        "common_fast_workloads": common_sets["fast"],
+        "grand_common_fast_vs_clang_o3": common_gms["fast"],
+        "common_off_workloads": common_sets["off"],
+        "grand_common_off_vs_clang_o3": common_gms["off"],
         "common_strict_workloads": sorted(common_strict_wids),
         "grand_common_strict_vs_clang_o3": grand_common_strict,
         "common_prov_workloads": sorted(common_prov_wids),

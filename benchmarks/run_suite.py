@@ -133,7 +133,10 @@ def measure_compile(cmd, cwd, extra_env, reps):
     times = []
     for _ in range(reps):
         t0 = time.perf_counter_ns()
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None, "compile timed out (>60s)"
         t1 = time.perf_counter_ns()
         if p.returncode != 0:
             return None, f"compile failed (rc={p.returncode}): {p.stderr.strip() or p.stdout.strip()}"
@@ -294,6 +297,19 @@ def main():
             bin_path = out_dir / cid
             cmd = cfg["cmd_fn"](args.ficshc, src, bin_path)
             cwd = str(wl_dir) if cfg.get("cwd_src") else cfg["cwd"]
+            if wl.get("multi_module", False):
+                if cfg["lang"] == "c":
+                    c_srcs = ["-I", str(wl_dir), str(wl_dir / "bench.c")] + sorted(
+                        str(p) for p in (wl_dir / "c_mods").glob("*.c")
+                    )
+                    idx = cmd.index(str(src))
+                    cmd = cmd[:idx] + c_srcs + cmd[idx + 1:]
+                elif cfg["lang"] == "go":
+                    cmd = ["go", "build", "-o", str(bin_path), "./go_app"]
+                    cwd = str(wl_dir)
+                elif cfg["lang"] == "v":
+                    idx = cmd.index(str(src))
+                    cmd = cmd[:idx] + [str(wl_dir / "v_app")] + cmd[idx + 1:]
 
             comp_stats, err = measure_compile(cmd, cwd, cfg["env"], comp_reps)
             if err:

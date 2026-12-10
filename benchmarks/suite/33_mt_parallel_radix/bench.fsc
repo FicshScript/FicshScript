@@ -1,0 +1,214 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.os
+import std.mem
+import std.sync
+import std.io
+
+const RADIX_N: i64 = 8388608
+const RADIX_THREADS: i64 = 8
+const RADIX_CHUNK: i64 = 1048576
+const RADIX_ROUNDS: i64 = 2
+
+struct SharedRadix {
+    orig: *u64,
+    src: *u64,
+    dst: *u64,
+    hist: *u64,
+    offsets: *u64,
+    bar: Barrier,
+}
+
+struct WorkerArg {
+    sh: *SharedRadix,
+    tid: i64,
+}
+
+fn radix_body(sh: *SharedRadix, tid: i64) {
+    let start = tid * RADIX_CHUNK
+    let end = start + RADIX_CHUNK
+    let orig = sh.orig
+    let hist = sh.hist
+    let offsets = sh.offsets
+    let hbase = tid * 256
+
+    var local_hist: [256]u64
+    var local_off: [256]u64
+
+    var round: i64 = 0
+    while round < RADIX_ROUNDS {
+        var i: i64 = start
+        while i < end {
+            sh.src[i] = orig[i]
+            i += 1
+        }
+        barrier_wait(&sh.bar)
+
+        var cur_src = sh.src
+        var cur_dst = sh.dst
+        var pass: i64 = 0
+        while pass < 8 {
+            let shift = (pass * 8) as u64
+            var b: i64 = 0
+            while b < 256 {
+                local_hist[b] = 0u64
+                b += 1
+            }
+
+            i = start
+            while i < end {
+                let v = cur_src[i]
+                let bucket = ((v >> shift) & 0xFFu64) as i64
+                local_hist[bucket] += 1u64
+                i += 1
+            }
+
+            b = 0
+            while b < 256 {
+                hist[hbase + b] = local_hist[b]
+                b += 1
+            }
+
+            barrier_wait(&sh.bar)
+
+            if tid == 0 {
+                var pos: u64 = 0u64
+                b = 0
+                while b < 256 {
+                    var t: i64 = 0
+                    while t < RADIX_THREADS {
+                        let idx = t * 256 + b
+                        let c = hist[idx]
+                        offsets[idx] = pos
+                        pos += c
+                        t += 1
+                    }
+                    b += 1
+                }
+            }
+
+            barrier_wait(&sh.bar)
+
+            b = 0
+            while b < 256 {
+                local_off[b] = offsets[hbase + b]
+                b += 1
+            }
+
+            i = start
+            while i < end {
+                let v = cur_src[i]
+                let bucket = ((v >> shift) & 0xFFu64) as i64
+                let dst_idx = local_off[bucket]
+                local_off[bucket] = dst_idx + 1u64
+                cur_dst[dst_idx as i64] = v
+                i += 1
+            }
+
+            let tmp = cur_src
+            cur_src = cur_dst
+            cur_dst = tmp
+
+            barrier_wait(&sh.bar)
+            pass += 1
+        }
+        round += 1
+    }
+}
+
+fn radix_worker(arg: *WorkerArg) {
+    let sh = arg.sh
+    let tid = arg.tid
+    barrier_wait(&sh.bar)
+    radix_body(sh, tid)
+}
+
+fn main() -> i64 {
+    let bytes = RADIX_N * sizeof(u64)
+    let orig = heap_alloc(bytes) as *u64
+    let src = heap_alloc_zeroed(bytes) as *u64
+    let dst = heap_alloc_zeroed(bytes) as *u64
+    let hist = heap_alloc_zeroed(RADIX_THREADS * 256 * sizeof(u64)) as *u64
+    let offsets = heap_alloc_zeroed(RADIX_THREADS * 256 * sizeof(u64)) as *u64
+    if orig == null || src == null || dst == null || hist == null || offsets == null {
+        if orig != null { heap_free(orig as *u8) }
+        if src != null { heap_free(src as *u8) }
+        if dst != null { heap_free(dst as *u8) }
+        if hist != null { heap_free(hist as *u8) }
+        if offsets != null { heap_free(offsets as *u8) }
+        return 1
+    }
+    defer {
+        heap_free(orig as *u8)
+        heap_free(src as *u8)
+        heap_free(dst as *u8)
+        heap_free(hist as *u8)
+        heap_free(offsets as *u8)
+    }
+
+    var state: u64 = 0x123456789ABCDEF0u64
+    for i in 0..RADIX_N {
+        state = state + 0x9E3779B97F4A7C15u64
+        var z: u64 = state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+        orig[i] = z ^ (z >> 31)
+    }
+
+    var sh = SharedRadix {
+        orig: orig,
+        src: src,
+        dst: dst,
+        hist: hist,
+        offsets: offsets,
+    }
+    barrier_init(&sh.bar, RADIX_THREADS)
+
+    var args: [8]WorkerArg
+    var ths: [7]Thread
+    for t in 1..RADIX_THREADS {
+        args[t].sh = &sh
+        args[t].tid = t
+        ths[t - 1] = thread_spawn[WorkerArg](radix_worker, &args[t])
+        if !thread_valid(ths[t - 1]) {
+            return 1
+        }
+    }
+
+    let t0 = os_clock_ns()
+    barrier_wait(&sh.bar)
+    radix_body(&sh, 0)
+    let dt_ns = os_clock_ns() - t0
+
+    for t in 0..7 {
+        thread_join(&ths[t])
+    }
+
+    var violations: u64 = 0u64
+    for i in 1..RADIX_N {
+        if src[i] < src[i - 1] {
+            violations += 1u64
+        }
+    }
+
+    var acc: u64 = violations * 0x9E3779B97F4A7C15u64
+    for k in 0..7 {
+        let idx = (k * RADIX_N) / 7
+        acc = acc ^ (src[idx] * ((k + 1) as u64))
+        acc = (acc << 7) | (acc >> 57)
+    }
+    acc = acc ^ (src[RADIX_N - 1] * 8u64)
+    let chk = (acc & 0x7FFFFFFFFFFFFFFFu64) as i64
+
+    io_print("time_ms=")
+    io_print_f64((dt_ns as f64) / 1000000.0, 3)
+    io_print(" checksum=")
+    io_print_i64(chk)
+    io_println("")
+    return 0
+}

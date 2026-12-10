@@ -53,8 +53,8 @@ def ver_slug(v: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser(description="Generate Markdown report from evolution benchmark JSON")
-    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.3.0.0_ryzen7700x_evolution.json"))
-    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.3.0.0_ryzen7700x_report.md"))
+    ap.add_argument("--input", default=str(ROOT / "benchmarks" / "results" / "26.3.1.0_ryzen7700x_evolution.json"))
+    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "results" / "26.3.1.0_ryzen7700x_report.md"))
     args = ap.parse_args()
 
     data = json.loads(Path(args.input).read_text())

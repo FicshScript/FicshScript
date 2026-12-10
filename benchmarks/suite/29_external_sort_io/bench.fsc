@@ -1,0 +1,311 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.os
+import std.mem
+import std.io
+
+const K_RUNS = 16
+const RUN_RECS = 131072
+const TOTAL_RECS = 2097152
+const WRITE_CHUNK_RECS = 4096
+const READ_BUF_RECS = 2048
+const REC_BYTES = 16
+
+struct Rec {
+    key: u64,
+    val: u64,
+}
+
+struct HeapItem {
+    key: u64,
+    val: u64,
+    run_idx: i64,
+}
+
+@inline(always)
+fn splitmix64(state: *u64) -> u64 {
+    state[0] = state[0] + 0x9E3779B97F4A7C15u64
+    var z = state[0]
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    return z ^ (z >> 31)
+}
+
+@inline(always)
+fn rec_lt(a: Rec, b: Rec) -> bool {
+    return a.key < b.key || (a.key == b.key && a.val < b.val)
+}
+
+@inline(always)
+fn heap_lt(a: HeapItem, b: HeapItem) -> bool {
+    return a.key < b.key || (a.key == b.key && a.val < b.val)
+}
+
+fn sort_recs(arr: *Rec, lo: i64, hi: i64) {
+    var l = lo
+    var r = hi
+    while l < r {
+        let pivot = arr[(l + r) >> 1]
+        var i = l
+        var j = r
+        while i <= j {
+            while rec_lt(arr[i], pivot) { i += 1 }
+            while rec_lt(pivot, arr[j]) { j -= 1 }
+            if i <= j {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if (j - l) < (r - i) {
+            if l < j { sort_recs(arr, l, j) }
+            l = i
+        } else {
+            if i < r { sort_recs(arr, i, r) }
+            r = j
+        }
+    }
+}
+
+fn sift_down(heap: *HeapItem, n: i64, idx: i64) {
+    var i = idx
+    let item = heap[i]
+    loop {
+        let left = (i << 1) + 1
+        if left >= n { break }
+        var best = left
+        let right = left + 1
+        if right < n && heap_lt(heap[right], heap[left]) {
+            best = right
+        }
+        if !heap_lt(heap[best], item) { break }
+        heap[i] = heap[best]
+        i = best
+    }
+    heap[i] = item
+}
+
+fn write_all_fd(fd: i64, buf: *const u8, total_bytes: i64) -> bool {
+    var off: i64 = 0
+    while off < total_bytes {
+        let n = os_write(fd, buf + off, total_bytes - off)
+        if n <= 0 { return false }
+        off += n
+    }
+    return true
+}
+
+fn read_full_chunk(fd: i64, buf: *u8, cap_bytes: i64) -> i64 {
+    var off: i64 = 0
+    while off < cap_bytes {
+        let n = os_read(fd, buf + off, cap_bytes - off)
+        if n < 0 { return -1 }
+        if n == 0 { break }
+        off += n
+    }
+    return off
+}
+
+fn make_run_path(out: *u8, run: i64) {
+    let prefix = "/tmp/fsbench_extsort_r"
+    for i in 0..22 {
+        out[i] = prefix[i]
+    }
+    out[22] = ('0' as u8) + ((run / 10) as u8)
+    out[23] = ('0' as u8) + ((run % 10) as u8)
+    out[24] = '.' as u8
+    out[25] = 'b' as u8
+    out[26] = 'i' as u8
+    out[27] = 'n' as u8
+    out[28] = 0u8
+}
+
+fn unlink_path(path: *const u8) {
+    when os == "linux" && arch == "x86_64" {
+        let _ = @syscall(87, path)
+    } else when (os == "linux" || os == "android") && arch == "aarch64" {
+        let _ = @syscall(35, -100, path, 0)
+    }
+}
+
+fn main() -> i64 {
+    let run_buf = heap_alloc(RUN_RECS * REC_BYTES) as *Rec
+    let read_bufs = heap_alloc(K_RUNS * READ_BUF_RECS * REC_BYTES) as *Rec
+    let out_buf = heap_alloc(WRITE_CHUNK_RECS * REC_BYTES) as *Rec
+    if run_buf == null || read_bufs == null || out_buf == null {
+        if run_buf != null { heap_free(run_buf as *u8) }
+        if read_bufs != null { heap_free(read_bufs as *u8) }
+        if out_buf != null { heap_free(out_buf as *u8) }
+        return 1
+    }
+    defer {
+        heap_free(run_buf as *u8)
+        heap_free(read_bufs as *u8)
+        heap_free(out_buf as *u8)
+    }
+
+    let out_path = "/tmp/fsbench_extsort_out.bin"
+    var path: [64]u8
+    var rng: u64 = 0x123456789ABCDEF0u64
+
+    let t0 = os_clock_ns()
+
+    // Phase 1: generate, sort, and write 16 runs in 64 KB chunks
+    for r in 0..K_RUNS {
+        for i in 0..RUN_RECS {
+            run_buf[i].key = splitmix64(&rng)
+            run_buf[i].val = splitmix64(&rng)
+        }
+        sort_recs(run_buf, 0, RUN_RECS - 1)
+        make_run_path(&path[0], r)
+        let fd = os_open(&path[0], OS_O_WRONLY_CREAT_TRUNC, 420)
+        if fd < 0 { return 2 }
+        var off: i64 = 0
+        while off < RUN_RECS {
+            if !write_all_fd(fd, (run_buf + off) as *const u8, WRITE_CHUNK_RECS * REC_BYTES) {
+                let _ = os_close(fd)
+                return 3
+            }
+            off += WRITE_CHUNK_RECS
+        }
+        let _ = os_close(fd)
+    }
+
+    // Phase 2: 16-way binary min-heap merge with 32 KB read buffers and 64 KB write chunks
+    var fds: [16]i64
+    var rpos: [16]i64
+    var rlen: [16]i64
+    for r in 0..K_RUNS {
+        fds[r] = -1
+        rpos[r] = 0
+        rlen[r] = 0
+    }
+
+    var heap: [16]HeapItem
+    var heap_sz: i64 = 0
+
+    for r in 0..K_RUNS {
+        make_run_path(&path[0], r)
+        let fd = os_open(&path[0], OS_O_RDONLY, 0)
+        if fd < 0 {
+            for k in 0..r { let _ = os_close(fds[k]) }
+            return 4
+        }
+        fds[r] = fd
+        let got_bytes = read_full_chunk(fd, (read_bufs + r * READ_BUF_RECS) as *u8, READ_BUF_RECS * REC_BYTES)
+        if got_bytes < 0 {
+            for k in 0..(r + 1) { let _ = os_close(fds[k]) }
+            return 5
+        }
+        rlen[r] = got_bytes / REC_BYTES
+        if rlen[r] > 0 {
+            let first = read_bufs[r * READ_BUF_RECS]
+            heap[heap_sz] = HeapItem { key: first.key, val: first.val, run_idx: r }
+            heap_sz += 1
+        }
+    }
+    var hi = (heap_sz >> 1) - 1
+    while hi >= 0 {
+        sift_down(&heap[0], heap_sz, hi)
+        hi -= 1
+    }
+
+    let out_fd = os_open(out_path, OS_O_WRONLY_CREAT_TRUNC, 420)
+    if out_fd < 0 {
+        for r in 0..K_RUNS { let _ = os_close(fds[r]) }
+        return 6
+    }
+
+    var out_len: i64 = 0
+    var merged_cnt: i64 = 0
+    var prev_key: u64 = 0
+    var has_prev = false
+    var chk: u64 = 0
+
+    while heap_sz > 0 {
+        let top = heap[0]
+        if has_prev && top.key < prev_key {
+            let _ = os_close(out_fd)
+            for r in 0..K_RUNS { let _ = os_close(fds[r]) }
+            return 7
+        }
+        prev_key = top.key
+        has_prev = true
+        chk = chk * 31u64 + (top.key ^ top.val)
+
+        out_buf[out_len] = Rec { key: top.key, val: top.val }
+        out_len += 1
+        merged_cnt += 1
+
+        if out_len == WRITE_CHUNK_RECS {
+            if !write_all_fd(out_fd, out_buf as *const u8, WRITE_CHUNK_RECS * REC_BYTES) {
+                let _ = os_close(out_fd)
+                for r in 0..K_RUNS { let _ = os_close(fds[r]) }
+                return 8
+            }
+            out_len = 0
+        }
+
+        let r = top.run_idx
+        rpos[r] = rpos[r] + 1
+        if rpos[r] == rlen[r] {
+            let got_bytes = read_full_chunk(fds[r], (read_bufs + r * READ_BUF_RECS) as *u8, READ_BUF_RECS * REC_BYTES)
+            if got_bytes < 0 {
+                let _ = os_close(out_fd)
+                for k in 0..K_RUNS { let _ = os_close(fds[k]) }
+                return 9
+            }
+            rlen[r] = got_bytes / REC_BYTES
+            rpos[r] = 0
+        }
+        if rpos[r] < rlen[r] {
+            let nxt = read_bufs[r * READ_BUF_RECS + rpos[r]]
+            heap[0] = HeapItem { key: nxt.key, val: nxt.val, run_idx: r }
+            sift_down(&heap[0], heap_sz, 0)
+        } else {
+            heap_sz -= 1
+            if heap_sz > 0 {
+                heap[0] = heap[heap_sz]
+                sift_down(&heap[0], heap_sz, 0)
+            }
+        }
+    }
+
+    if out_len > 0 {
+        if !write_all_fd(out_fd, out_buf as *const u8, out_len * REC_BYTES) {
+            let _ = os_close(out_fd)
+            for r in 0..K_RUNS { let _ = os_close(fds[r]) }
+            return 10
+        }
+    }
+
+    let _ = os_close(out_fd)
+    for r in 0..K_RUNS {
+        let _ = os_close(fds[r])
+    }
+
+    let dt_ns = os_clock_ns() - t0
+
+    for r in 0..K_RUNS {
+        make_run_path(&path[0], r)
+        unlink_path(&path[0])
+    }
+    unlink_path(out_path)
+
+    if merged_cnt != TOTAL_RECS { return 11 }
+
+    let chk_i = (chk & 0x7FFFFFFFFFFFFFFFu64) as i64
+    io_print("time_ms=")
+    io_print_f64((dt_ns as f64) / 1000000.0, 3)
+    io_print(" checksum=")
+    io_print_i64(chk_i)
+    io_println("")
+    return 0
+}

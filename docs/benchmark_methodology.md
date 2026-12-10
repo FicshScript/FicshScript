@@ -1,15 +1,15 @@
 # Benchmark Methodology, Evolution Results, and Verification Matrix
 
-This document covers how the FicshScript benchmark suite is structured and run, the unified cross-version (`v26.1.0.1` → `v26.1.2.2` → `v26.1.3.2` → `v26.2.0.0` → `v26.2.1.0` → `v26.2.1.3` → `v26.3.0.0`) and 6-language measurements on the x86-64 reference machine, trial dispersion statistics, extended toolchain/TSan/scaling/startup benchmarks, measurement caveats, and the cross-platform CI verification matrix.
+This document covers how the FicshScript benchmark suite is structured and run, the unified cross-version (`v26.1.0.1` → `v26.1.2.2` → `v26.1.3.2` → `v26.2.0.0` → `v26.2.1.0` → `v26.2.1.3` → `v26.3.0.0` → `v26.3.1.0`) and 6-language measurements on the x86-64 reference machine, trial dispersion statistics, extended toolchain/TSan/scaling/startup benchmarks, measurement caveats, and the cross-platform CI verification matrix.
 
-Raw measurements (all 936 workload/configuration cells across 24 workloads, 7 FicshScript releases, and 5 reference toolchains, with per-trial timings, interquartile ranges, standard deviations, compile times, binary sizes, peak RSS, tail latencies, and verified output checksums) are checked into the repository:
+Raw measurements (all 1,428 completed workload/configuration cells across 36 workloads, 8 FicshScript releases, and 5 reference toolchains, with per-trial timings, interquartile ranges, standard deviations, compile times, binary sizes, peak RSS, tail latencies, and verified output checksums) are checked into the repository:
 
-- Unified 7-version evolution & 6-language suite (`26.3.0.0`): [26.3.0.0_ryzen7700x_evolution.json](../benchmarks/results/26.3.0.0_ryzen7700x_evolution.json) | [26.3.0.0_ryzen7700x_evolution.csv](../benchmarks/results/26.3.0.0_ryzen7700x_evolution.csv) | [26.3.0.0_ryzen7700x_report.md](../benchmarks/results/26.3.0.0_ryzen7700x_report.md)
+- Unified 8-version evolution & 6-language suite (`26.3.1.0`): [26.3.1.0_ryzen7700x_evolution.json](../benchmarks/results/26.3.1.0_ryzen7700x_evolution.json) | [26.3.1.0_ryzen7700x_evolution.csv](../benchmarks/results/26.3.1.0_ryzen7700x_evolution.csv) | [26.3.1.0_ryzen7700x_report.md](../benchmarks/results/26.3.1.0_ryzen7700x_report.md)
 - Extended toolchain, scaling, size-frontier, TSan, ablation, and cold-startup suite (`26.3.0.0`): [26.3.0.0_ryzen7700x_toolchain.json](../benchmarks/results/26.3.0.0_ryzen7700x_toolchain.json) | [26.3.0.0_ryzen7700x_toolchain_report.md](../benchmarks/results/26.3.0.0_ryzen7700x_toolchain_report.md)
 
-## Compiler Evolution & Multi-Language Chart (`v26.1.0.1` → `v26.3.0.0`)
+## Compiler Evolution & Multi-Language Chart (`v26.1.0.1` → `v26.3.1.0`)
 
-![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.3.0.0)](../assets/benchmark_26_3_0_0_evolution.png)
+![FicshScript Compiler Evolution & Multi-Language Benchmarks (v26.1.0.1 to v26.3.1.0)](../assets/benchmark_26_3_1_0_evolution.png)
 
 ## 1. Environment and Reproducibility
 
@@ -19,34 +19,34 @@ Reference machine used for all runs:
 - OS: `Linux 7.3.7-2-cachyos-eac` (`x86_64`)
 - Core pinning: single-threaded workloads pinned to `taskset -c 0`; multithreaded workloads pinned 1:1 across physical cores `taskset -c 0,1,2,3,4,5,6,7`
 - Toolchains:
-  - `ficshc`: SHA-256-verified GitHub Release binaries for `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, and `26.2.1.3`, plus `26.3.0.0` (`./build/ficshc`, native `x86_64-linux`, each compiling against its own bundled `std/`)
+  - `ficshc`: SHA-256-verified GitHub Release binaries for `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, `26.3.0.0`, and `26.3.1.0` (native `x86_64-linux`, each compiling against its own bundled `std/`)
   - `gcc`: `gcc (GCC) 16.2.1 20261122`
   - `clang`: `clang version 23.1.5`
   - `rustc`: `rustc 1.100.1 (20ddd0171 2026-11-25)`
   - `go`: `go1.27.4` (`linux/amd64`)
   - `v`: `V 0.5.2`
 
-To reproduce the unified 7-version + 6-language evolution suite (or incrementally benchmark only the latest FicshScript build merged onto saved baselines), Markdown report, chart, and extended toolchain benchmarks:
+To reproduce the unified 8-version + 6-language evolution suite (or incrementally benchmark only the latest FicshScript build merged onto saved baselines), Markdown report, chart, and extended toolchain benchmarks:
 
 ```bash
-# Full run: fetch SHA-256-verified releases, compile all configs x 24 workloads, validate checksums
+# Full run: fetch SHA-256-verified releases, compile all configs x 36 workloads, validate checksums
 python3 benchmarks/run_evolution_suite.py \
     --trials 5 --compile-reps 3 --timeout 20 \
     --out-prefix build/bench_out/phase1
 
 # Or FicshScript-only incremental update merged onto existing baselines:
 python3 benchmarks/run_evolution_suite.py \
-    --local-version 26.3.0.0=./build/ficshc \
-    --merge-from benchmarks/results/26.3.0.0_ryzen7700x_evolution.json \
-    --only-versions 26.3.0.0 \
+    --local-version 26.3.1.0=./build/ficshc \
+    --merge-from benchmarks/results/26.3.1.0_ryzen7700x_evolution.json \
+    --only-versions 26.3.1.0 \
     --trials 1 --compile-reps 3 --timeout 20 \
     --out-prefix build/bench_out/phase1
 
 # Phase 2: compile-free 7-trial interleaved execution pass over the compiled binaries
 python3 benchmarks/run_evolution_suite.py \
-    --local-version 26.3.0.0=./build/ficshc \
-    --merge-from benchmarks/results/26.3.0.0_ryzen7700x_evolution.json \
-    --only-versions 26.3.0.0 \
+    --local-version 26.3.1.0=./build/ficshc \
+    --merge-from benchmarks/results/26.3.1.0_ryzen7700x_evolution.json \
+    --only-versions 26.3.1.0 \
     --trials 7 --compile-reps 3 --timeout 20 \
     --retime-json build/bench_out/phase1.json \
     --out-prefix build/bench_out/evolution
@@ -77,41 +77,53 @@ python3 benchmarks/run_suite.py --ficshc ./build/ficshc --trials 5 --out-prefix 
 
 ### Workloads (`benchmarks/suite/manifest.json`)
 
-The suite spans 24 workloads grouped into 6 categories (5 in Numeric, 4 each in Integer/Control, Data Structures, Allocator/Dispatch, and Concurrency/Net I/O, and 3 in Strings/Bulk Mem):
+The suite spans 36 workloads grouped into 6 categories (8 in Numeric, 5 in Integer/Control, 5 in Data Structures, 8 in Strings/Bulk Mem, 5 in Allocator/Dispatch, and 5 in Concurrency/Net I/O):
 
 | Category | ID | Workload | ISA Profile | Threads |
-|---|---|---|---|---|
-| Numeric, FP & SIMD | `01_simd_f32x4` | SIMD `f32x4` vector transform (SSE2, 409.6M ops) | `baseline` | 1 |
-| Numeric, FP & SIMD | `02_simd_f32x8` | SIMD `f32x8` vector transform (AVX2+FMA, 819.2M ops) | `x86-64-v3` | 1 |
-| Numeric, FP & SIMD | `03_matmul_f32` | `512x512` `f32` matrix multiply x4 (`ikj`, auto-vectorized) | `baseline` | 1 |
-| Numeric, FP & SIMD | `04_nbody_f64` | 5-body orbital integrator (2M steps, scalar `f64` + `sqrt`) | `baseline` | 1 |
-| Numeric, FP & SIMD | `20_bvh_raytracer` | BVH sphere raytracer (`640x480`, 256 spheres, `std.math` trig) | `baseline` | 1 |
-| Integer, Branching & Control | `05_sieve_qsort` | Sieve of Eratosthenes (4M) + Quicksort (500K `i64`) | `baseline` | 1 |
-| Integer, Branching & Control | `06_bytecode_vm` | 19-opcode stack bytecode VM (3M loop iterations) | `baseline` | 1 |
-| Integer, Branching & Control | `07_lz77_codec` | LZ77 compress + decompress (4 MB x2 structured text) | `baseline` | 1 |
-| Integer, Branching & Control | `19_chacha20_stream` | ChaCha20 stream cipher (64 MB, 16x `u32` ARX + rotates) | `baseline` | 1 |
-| Data Structures & Graphs | `08_binary_trees` | Binary trees heap alloc + traversal (depths 4..16) | `baseline` | 1 |
-| Data Structures & Graphs | `09_graph_dijkstra` | Dijkstra shortest paths (65K vertices, 393K edges, x4) | `baseline` | 1 |
-| Data Structures & Graphs | `10_hashmap_i64` | HashMap `i64` (500K inserts + 2M lookups x3) | `baseline` | 1 |
-| Data Structures & Graphs | `11_ecs_pool` | Generational handle pool ECS simulation (40K entities, 80 ticks) | `baseline` | 1 |
-| Strings, Parsing & Bulk Mem | `12_json_lex_parse` | JSON lex/parse + string-builder summary (120K records x3) | `baseline` | 1 |
-| Strings, Parsing & Bulk Mem | `13_mem_bulk_ops` | Bulk `memcpy`/`memset`/`memcmp`/`strlen` (64 B..1 MB) | `baseline` | 1 |
-| Strings, Parsing & Bulk Mem | `14_hash_crc32` | FNV-1a + table-driven IEEE CRC32 (128 MB) | `baseline` | 1 |
-| Allocator & Indirect Dispatch | `15_alloc_mixed_churn` | Mixed-size alloc churn (500K, 24 B..4 KB) + `Vec[Rec]` scan (16.4M) | `baseline` | 1 |
-| Allocator & Indirect Dispatch | `16_indirect_dispatch` | Indirect function-pointer dispatch (19.66M calls) | `baseline` | 1 |
-| Allocator & Indirect Dispatch | `21_arena_ast_eval` | Arena bump allocator + recursive-descent AST evaluation | `baseline` | 1 |
-| Allocator & Indirect Dispatch | `22_realloc_large_churn` | Large buffer alloc + `heap_realloc` growth/shrink churn (2 KB..128 KB) | `baseline` | 1 |
-| Concurrency, Sync & Net I/O | `17_mt_parallel_compute` | 8-thread parallel SplitMix64 compute (512K x 200 x3) | `baseline` | 8 |
-| Concurrency, Sync & Net I/O | `18_mt_channel_pipeline` | 4P1C bounded channel pipeline (1M `u64` messages, cap=256) | `baseline` | 5 |
-| Concurrency, Sync & Net I/O | `23_mt_rwlock_atomic` | 8T contended `RWLock` (90R/10W) + 4P4C lock-free MPMC ring | `baseline` | 8 |
-| Concurrency, Sync & Net I/O | `24_tcp_echo_latency` | Loopback TCP request/response micro-server (8K RTTs + p50/p99/p99.9) | `baseline` | 2 |
+|---|---|---|---|---:|
+| Numeric, FP & SIMD | `01_simd_f32x4` | SIMD f32x4 Vector Transform (SSE2, 409.6M ops) | `baseline` | 1 |
+| Numeric, FP & SIMD | `02_simd_f32x8` | SIMD f32x8 Vector Transform (AVX2+FMA, 819.2M ops) | `x86-64-v3` | 1 |
+| Numeric, FP & SIMD | `03_matmul_f32` | 512x512 f32 Matrix Multiply x4 (ikj, auto-vectorized) | `baseline` | 1 |
+| Numeric, FP & SIMD | `04_nbody_f64` | 5-Body Orbital Integrator (2M steps, scalar f64 + sqrt) | `baseline` | 1 |
+| Numeric, FP & SIMD | `20_bvh_raytracer` | BVH Sphere Raytracer (640x480, 256 Spheres, std.math trig) | `baseline` | 1 |
+| Numeric, FP & SIMD | `26_fft_radix2_f64` | Radix-2 Cooley-Tukey FFT (N=262144 f64, 3x fwd+inv + fwd) | `baseline` | 1 |
+| Numeric, FP & SIMD | `27_spmv_csr_f64` | CSR Sparse Matrix-Vector Multiply (131K rows, 2.1M nnz, 25 iters) | `baseline` | 1 |
+| Numeric, FP & SIMD | `30_slice_stencil_2d` | Idiomatic Slice 2D 5-Point Stencil Blur (1024x1024 f32, 20 iters) | `baseline` | 1 |
+| Numeric, FP & SIMD | `35_cholesky_lu_f64` | Dense SPD Cholesky Decomposition & Solve (1024x1024 f64 x2) | `baseline` | 1 |
+| Integer, Branching & Control | `05_sieve_qsort` | Sieve of Eratosthenes (4M) + Quicksort (500K i64) | `baseline` | 1 |
+| Integer, Branching & Control | `06_bytecode_vm` | 19-Opcode Stack Bytecode VM (3M loop iterations) | `baseline` | 1 |
+| Integer, Branching & Control | `07_lz77_codec` | LZ77 Compress + Decompress (4 MB x2 structured text) | `baseline` | 1 |
+| Integer, Branching & Control | `19_chacha20_stream` | ChaCha20 Stream Cipher (64 MB, 16x u32 ARX + Rotates) | `baseline` | 1 |
+| Integer, Branching & Control | `34_columnar_bitpack` | Columnar LEB128/ZigZag + Bit-Packed Filter & Aggregate (8.39M rows x3) | `baseline` | 1 |
+| Data Structures & Graphs | `08_binary_trees` | Binary Trees Heap Alloc + Traversal (depths 4..16) | `baseline` | 1 |
+| Data Structures & Graphs | `09_graph_dijkstra` | Dijkstra Shortest Paths (65K vertices, 393K edges, x4) | `baseline` | 1 |
+| Data Structures & Graphs | `10_hashmap_i64` | HashMap i64 (500K inserts + 2M lookups x3) | `baseline` | 1 |
+| Data Structures & Graphs | `11_ecs_pool` | Generational Handle Pool ECS Sim (40K entities, 80 ticks) | `baseline` | 1 |
+| Data Structures & Graphs | `31_btree_steady_churn` | Steady-State Order-16 B-Tree Churn (150K init + 600K mixed ops) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `12_json_lex_parse` | JSON Lex/Parse + StrBuf Summary (120K records x3) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `13_mem_bulk_ops` | Bulk Memory (memcpy/memset/memcmp/strlen, 64B..1MB) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `14_hash_crc32` | FNV-1a + Table-Driven IEEE CRC32 (128 MB) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `25_multimod_analytics` | 6-Module Log Analytics Engine (120K lines x3, Lex/Intern/Filter/Agg/Report) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `28_unicode_utf8_proc` | UTF-8 Validate, Decode, Case-Fold & Word Count (16 MB x3) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `29_external_sort_io` | 16-Way External Merge Sort (2.1M 16B records, 32 MB buffered file I/O) | `baseline` | 1 |
+| Strings, Parsing & Bulk Mem | `32_regex_dfa_strmap` | Table-Driven DFA Tokenizer + String-Keyed Frequency Map (12 MB) | `baseline` | 1 |
+| Allocator & Indirect Dispatch | `15_alloc_mixed_churn` | Mixed-Size Alloc Churn (500K) + Vec[Rec] Scan (16.4M) | `baseline` | 1 |
+| Allocator & Indirect Dispatch | `16_indirect_dispatch` | Indirect Function-Pointer Dispatch (19.66M calls) | `baseline` | 1 |
+| Allocator & Indirect Dispatch | `21_arena_ast_eval` | Arena Bump Allocator + Recursive-Descent AST Eval | `baseline` | 1 |
+| Allocator & Indirect Dispatch | `22_realloc_large_churn` | Large Buffer Alloc + heap_realloc Growth/Shrink Churn (2KB..128KB) | `baseline` | 1 |
+| Allocator & Indirect Dispatch | `36_generic_monomorph` | Generic Container, Min-Heap, Sort & Fold (4 types x 131K elems x2) | `baseline` | 1 |
+| Concurrency, Sync & Net I/O | `17_mt_parallel_compute` | 8-Thread Parallel SplitMix64 Compute (512K x 200 x3) | `baseline` | 8 |
+| Concurrency, Sync & Net I/O | `18_mt_channel_pipeline` | 4P1C Bounded Channel Pipeline (1M u64 msgs, cap=256) | `baseline` | 5 |
+| Concurrency, Sync & Net I/O | `23_mt_rwlock_atomic` | 8T Contended RWLock (90R/10W) + 4P4C Lock-Free MPMC Ring | `baseline` | 8 |
+| Concurrency, Sync & Net I/O | `24_tcp_echo_latency` | Loopback TCP Request/Response Micro-Server (8K RTTs + Tail Latency) | `baseline` | 2 |
+| Concurrency, Sync & Net I/O | `33_mt_parallel_radix` | 8-Thread Parallel 8-Pass LSB Radix Sort (8.39M u64 keys x2) | `baseline` | 8 |
 
 ### Configurations and Compiler Flags
 
-Every workload is built across 39 configurations (where `ARCH` is `baseline` / `x86-64` / `v1`, except `02_simd_f32x8` which uses `x86-64-v3` / `v3`):
+Every workload is built across 43 configurations (where `ARCH` is `baseline` / `x86-64` / `v1`, except `02_simd_f32x8` which uses `x86-64-v3` / `v3`):
 
-- FicshScript `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3` (`4` modes each): `-O2 --cpu=ARCH --memory={off,fast,strict,provenance}`.
-- FicshScript `26.3.0.0` (`6` configs): `-O2 --cpu=ARCH --memory={off,fast,verified,strict,provenance}` and `-O3 --cpu=ARCH --memory=fast`.
+- FicshScript `26.1.0.1`, `26.1.2.2`, `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, `26.3.0.0` (`4` modes each): `-O2 --cpu=ARCH --memory={off,fast,strict,provenance}`.
+- FicshScript `26.3.1.0` (`6` configs): `-O2 --cpu=ARCH --memory={off,fast,verified,strict,provenance}` and `-O3 --cpu=ARCH --memory=fast`.
 - GCC 16.2 (`3`): `-O2`, `-O3`, and `-O2 -fsanitize=address,undefined` with `-march=ARCH -lm -pthread`.
 - Clang 23.1 (`3`): `-O2`, `-O3`, and `-O2 -fsanitize=address,undefined` with `-march=ARCH -lm -pthread`.
 - Rust 1.100 (`1`): `rustc --edition 2021 -C opt-level=3 -C panic=abort -C target-cpu=ARCH`.
@@ -120,105 +132,121 @@ Every workload is built across 39 configurations (where `ARCH` is `baseline` / `
 
 ### Parity, Timing, and Historical-Release Rules
 
-1. **Identical algorithms across FicshScript releases**: `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, and `26.3.0.0` compile the exact same `26.2` `.fsc` sources directly with default static memory auditing enabled. Pre-`26.2` releases (`26.1.0.1` and `26.1.2.2`, which predate `.fsc` and the `26.2` syntax overhaul) compile the identical-algorithm pre-migration sources from commit `afd68ac` as `.fs` files (stripping `as u64` on 3 top-level `const` lines in `23_mt_rwlock_atomic.fs` for `26.1.0.1`, and passing `--no-mem-audit` solely to bypass static-auditor false positives in those older releases without altering any runtime `--memory=*` instrumentation). Each release resolves its own bundled `std/`.
+1. **Identical algorithms across FicshScript releases**: `26.3.0.0` and `26.3.1.0` compile all `36` `.fsc` sources unmodified with default static memory auditing enabled. Pre-`26.3` releases (`26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`) compile identical-algorithm sources for `01`–`24` unmodified and use purely syntactic shims for `25`–`36` (`[]const` → `[]` and explicit array element stores in `25_multimod_analytics`), reaching `34/36` (`26.1.3.2`–`26.2.1.0`) and `35/36` (`26.2.1.3`, where `32_regex_dfa_strmap` requires `26.3.0.0`'s top-level `const` string literals). Pre-`26.2` releases (`26.1.0.1` and `26.1.2.2`) compile commit `afd68ac` `.fs` sources on `01`–`24` (passing `--no-mem-audit` solely to bypass static-auditor false positives without altering runtime `--memory=*` instrumentation) plus syntactic pre-`26.2` conversions on `25`–`36` (`25/36` on `26.1.0.1`, `26/36` on `26.1.2.2` where newer workloads rely on post-`26.1.2.2` syntax/intrinsics such as `loop`, `@consume`, `@sqrt`, `when memory`, or `for ... by`). Each release resolves its own bundled `std/`.
 2. **Standard library only**: No external crates, packages, or third-party C libraries are used in any language. Safe Rust implementations contain zero `unsafe` blocks except the explicit x86 SSE2/AVX2 intrinsics in `01_simd_f32x4` and `02_simd_f32x8`. Go and V use portable scalar loops in `01`/`02` (noted in Section 5).
 3. **Separate compile & execution phases**: Compile latency is measured in Phase 1 (median wall-clock time of 3 clean builds per configuration; binary size is the exact ELF64 byte size). Phase 2 runs an untimed warmup followed by `n = 7` timed interleaved alternating rounds across the already-compiled binaries so compilation heat does not perturb CPU boost clocks during execution trials.
-4. **Timeout guard for legacy pre-BiBOP verifiers**: Individual binary runs enforce a 20-second process-group timeout. All 7 FicshScript releases complete `24/24` workloads in `off` and `fast`; `26.1.3.2`, `26.2.0.0`, `26.2.1.0`, `26.2.1.3`, and `26.3.0.0` complete `24/24` in all modes, while legacy pre-BiBOP verifiers exceeded 20 seconds on `08_binary_trees` (`26.1.0.1` & `26.1.2.2` `strict`) and `11_ecs_pool` (`26.1.0.1` `strict` & `provenance`). Both full-available and strict common-subset (`22/24` strict, `23/24` provenance) geomeans are reported.
-5. **Timing, peak RSS (`benchmarks/fsprof.fsc`), and checksums**: Execution is wrapped out-of-process with `fsprof` (`CLOCK_MONOTONIC` wall clock and `wait4` `ru_maxrss`), and every binary's output checksum is verified against `clang -O3` (exact integer equality on all 19 integer/memory/MT/net workloads; bounded floating-point tolerance on `01`..`04` and `20`).
+4. **Timeout guard for legacy pre-BiBOP verifiers**: Individual binary runs enforce a 20-second process-group timeout. `26.3.0.0`, `26.3.1.0`, and all 5 reference toolchains complete `36/36` in every mode, while legacy pre-BiBOP verifiers exceeded 20 seconds on `08_binary_trees` (`26.1.0.1` & `26.1.2.2` `strict`), `11_ecs_pool` (`26.1.0.1` `strict` & `provenance`), and `33_mt_parallel_radix` (`26.1.2.2` `strict` & `provenance`). Both full-available and apples-to-apples common-subset speedups (`25/36` `fast`/`off`, `23/36` `strict`/`provenance`) are reported.
+5. **Timing, peak RSS (`benchmarks/fsprof.fsc`), and checksums**: Execution is wrapped out-of-process with `fsprof` (`CLOCK_MONOTONIC` wall clock and `wait4` `ru_maxrss`), and every binary's output checksum is verified against `clang -O3` (exact integer equality on integer/memory/MT/net workloads; bounded floating-point tolerance on FP workloads).
 
 ## 3. Statistical Methodology and Dispersion
 
-Point estimates use the **median** of the 7 timed trials; multi-workload aggregates use the **geometric mean** of ratios normalized to `clang 23.1 -O3 = 1.00x`. The headline grand geometric mean weights all **6 categories equally** (`1/6` per domain); unweighted 24-workload geometric means are listed alongside it:
+Point estimates use the **median** of the 7 timed trials; multi-workload aggregates use the **geometric mean** of ratios normalized to `clang 23.1 -O3 = 1.00x`. The headline grand geometric mean weights all **6 categories equally** (`1/6` per domain); unweighted geometric means across completed workloads are listed alongside it:
 
 | Configuration | Completed | Cat-Weighted Geomean | Unweighted Geomean | Mean Compile (ms) | Median / Peak RSS |
 |---|---:|---:|---:|---:|---:|
-| `ficshc 26.1.0.1` `-O2 off` | 24/24 | 2.584x | 2.482x | 7.8 | 2.4 / 36.0 MB |
-| `ficshc 26.1.0.1` `-O2 fast` | 24/24 | 2.749x | 2.641x | 11.3 | 2.5 / 36.0 MB |
-| `ficshc 26.1.0.1` `-O2 strict` | 22/24 | 12.591x | 13.080x | 12.3 | 2.1 / 36.0 MB |
-| `ficshc 26.1.0.1` `-O2 prov` | 23/24 | 19.136x | 20.065x | 12.0 | 2.1 / 36.0 MB |
-| `ficshc 26.1.2.2` `-O2 off` | 24/24 | 1.711x | 1.687x | 10.2 | 2.2 / 36.0 MB |
-| `ficshc 26.1.2.2` `-O2 fast` | 24/24 | 2.185x | 2.159x | 17.0 | 2.3 / 36.0 MB |
-| `ficshc 26.1.2.2` `-O2 strict` | 23/24 | 8.379x | 8.089x | 33.0 | 2.3 / 74.1 MB |
-| `ficshc 26.1.2.2` `-O2 prov` | 24/24 | 6.826x | 6.876x | 33.4 | 2.7 / 74.1 MB |
-| `ficshc 26.1.3.2` `-O2 off` | 24/24 | 1.037x | 1.042x | 14.7 | 2.3 / 36.3 MB |
-| `ficshc 26.1.3.2` `-O2 fast` | 24/24 | 1.078x | 1.083x | 23.3 | 2.4 / 36.3 MB |
-| `ficshc 26.1.3.2` `-O2 strict` | 24/24 | 1.787x | 1.793x | 43.8 | 2.5 / 64.5 MB |
-| `ficshc 26.1.3.2` `-O2 prov` | 24/24 | 1.847x | 1.856x | 44.7 | 2.5 / 64.5 MB |
-| `ficshc 26.2.0.0` `-O2 off` | 24/24 | 1.036x | 1.042x | 14.9 | 2.4 / 36.3 MB |
-| `ficshc 26.2.0.0` `-O2 fast` | 24/24 | 1.081x | 1.087x | 22.4 | 2.4 / 36.3 MB |
-| `ficshc 26.2.0.0` `-O2 strict` | 24/24 | 1.784x | 1.790x | 43.5 | 2.5 / 64.5 MB |
-| `ficshc 26.2.0.0` `-O2 prov` | 24/24 | 1.873x | 1.882x | 43.6 | 2.5 / 64.5 MB |
-| `ficshc 26.2.1.0` `-O2 off` | 24/24 | 0.905x | 0.907x | 11.4 | 2.3 / 36.3 MB |
-| `ficshc 26.2.1.0` `-O2 fast` | 24/24 | 0.900x | 0.902x | 17.9 | 2.4 / 36.3 MB |
-| `ficshc 26.2.1.0` `-O2 strict` | 24/24 | 1.016x | 1.016x | 33.9 | 2.6 / 38.4 MB |
-| `ficshc 26.2.1.0` `-O2 prov` | 24/24 | 1.044x | 1.046x | 33.9 | 2.6 / 38.4 MB |
-| `ficshc 26.2.1.3` `-O2 off` | 24/24 | 0.810x | 0.809x | 11.8 | 2.3 / 36.3 MB |
-| `ficshc 26.2.1.3` `-O2 fast` | 24/24 | 0.798x | 0.797x | 18.6 | 2.4 / 36.3 MB |
-| `ficshc 26.2.1.3` `-O2 strict` | 24/24 | 1.028x | 1.025x | 33.8 | 2.6 / 38.4 MB |
-| `ficshc 26.2.1.3` `-O2 prov` | 24/24 | 1.058x | 1.056x | 33.8 | 2.6 / 38.4 MB |
-| **`ficshc 26.3.0.0` `-O2 fast` (default)** | **24/24** | **0.772x** | **0.772x** | **17.6** | **2.4 / 36.3 MB** |
-| **`ficshc 26.3.0.0` `-O3 fast`** | **24/24** | **0.769x** | **0.769x** | **17.5** | **2.4 / 36.3 MB** |
-| **`ficshc 26.3.0.0` `-O2 off`** | **24/24** | **0.783x** | **0.783x** | **11.3** | **2.4 / 36.3 MB** |
-| **`ficshc 26.3.0.0` `-O2 verified`** | **24/24** | **0.955x** | **0.955x** | **28.0** | **2.5 / 36.4 MB** |
-| **`ficshc 26.3.0.0` `-O2 strict`** | **24/24** | **1.001x** | **0.998x** | **31.9** | **2.6 / 38.4 MB** |
-| **`ficshc 26.3.0.0` `-O2 prov`** | **24/24** | **1.031x** | **1.030x** | **32.0** | **2.6 / 38.4 MB** |
-| `Clang 23.1 -O3` / `-O2` | 24/24 | 1.000x / 1.012x | 1.000x / 1.018x | 59.5 / 57.4 | 4.4 / 38.0 MB |
-| `GCC 16.2 -O3` / `-O2` | 24/24 | 1.032x / 1.085x | 1.039x / 1.105x | 80.9 / 75.6 | 4.4 / 38.0 MB |
-| `Rust 1.100 -O3` (safe) | 24/24 | 1.090x | 1.078x | 105.6 | 4.8 / 38.6 MB |
-| `Go 1.27` | 24/24 | 1.432x | 1.495x | 23.5 | 7.5 / 58.1 MB |
-| `V 0.5.2 -prod` | 24/24 | 2.340x | 2.438x | 2,814.9 | 5.8 / 86.8 MB |
-| `GCC 16.2 -O2` ASan+UBSan | 24/24 | 2.503x | 2.647x | 126.7 | 19.7 / 506.2 MB |
-| `Clang 23.1 -O2` ASan+UBSan | 24/24 | 2.793x | 2.975x | 142.0 | 17.8 / 507.1 MB |
+| `ficshc 26.1.0.1` `-O2 off` | 25/36 | 2.473x | 2.430x | 6.8 | 2.4 / 36.0 MB |
+| `ficshc 26.1.0.1` `-O2 fast` | 25/36 | 2.609x | 2.558x | 9.9 | 2.5 / 36.0 MB |
+| `ficshc 26.1.0.1` `-O2 strict` | 23/36 | 12.602x | 13.766x | 10.8 | 2.1 / 36.1 MB |
+| `ficshc 26.1.0.1` `-O2 prov` | 23/36 | 15.802x | 18.421x | 11.0 | 3.0 / 36.0 MB |
+| `ficshc 26.1.2.2` `-O2 off` | 26/36 | 1.665x | 1.635x | 9.0 | 2.7 / 193.7 MB |
+| `ficshc 26.1.2.2` `-O2 fast` | 26/36 | 2.003x | 1.999x | 15.0 | 2.9 / 193.7 MB |
+| `ficshc 26.1.2.2` `-O2 strict` | 24/36 | 7.734x | 7.283x | 29.6 | 2.4 / 74.1 MB |
+| `ficshc 26.1.2.2` `-O2 prov` | 24/36 | 5.891x | 5.989x | 29.8 | 3.0 / 74.1 MB |
+| `ficshc 26.1.3.2` `-O2 off` | 34/36 | 1.088x | 1.108x | 14.1 | 5.4 / 193.6 MB |
+| `ficshc 26.1.3.2` `-O2 fast` | 34/36 | 1.126x | 1.145x | 21.9 | 5.5 / 193.8 MB |
+| `ficshc 26.1.3.2` `-O2 strict` | 34/36 | 2.101x | 2.089x | 40.9 | 5.5 / 194.0 MB |
+| `ficshc 26.1.3.2` `-O2 prov` | 34/36 | 2.167x | 2.158x | 41.1 | 5.5 / 194.1 MB |
+| `ficshc 26.2.0.0` `-O2 off` | 34/36 | 1.086x | 1.107x | 13.6 | 5.4 / 193.8 MB |
+| `ficshc 26.2.0.0` `-O2 fast` | 34/36 | 1.127x | 1.146x | 21.3 | 5.5 / 193.8 MB |
+| `ficshc 26.2.0.0` `-O2 strict` | 34/36 | 2.104x | 2.092x | 39.5 | 5.4 / 194.0 MB |
+| `ficshc 26.2.0.0` `-O2 prov` | 34/36 | 2.166x | 2.156x | 39.5 | 5.4 / 194.1 MB |
+| `ficshc 26.2.1.0` `-O2 off` | 34/36 | 1.015x | 1.041x | 11.8 | 5.5 / 193.7 MB |
+| `ficshc 26.2.1.0` `-O2 fast` | 34/36 | 1.009x | 1.041x | 18.4 | 4.4 / 193.8 MB |
+| `ficshc 26.2.1.0` `-O2 strict` | 34/36 | 1.329x | 1.384x | 35.3 | 4.5 / 194.1 MB |
+| `ficshc 26.2.1.0` `-O2 prov` | 34/36 | 1.375x | 1.429x | 35.1 | 4.5 / 194.1 MB |
+| `ficshc 26.2.1.3` `-O2 off` | 35/36 | 0.919x | 0.943x | 11.6 | 5.9 / 193.8 MB |
+| `ficshc 26.2.1.3` `-O2 fast` | 35/36 | 0.910x | 0.938x | 18.1 | 4.9 / 193.7 MB |
+| `ficshc 26.2.1.3` `-O2 strict` | 35/36 | 1.352x | 1.380x | 34.2 | 4.9 / 194.1 MB |
+| `ficshc 26.2.1.3` `-O2 prov` | 35/36 | 1.397x | 1.422x | 34.1 | 4.9 / 194.1 MB |
+| `ficshc 26.3.0.0` `-O2 off` | 36/36 | 0.882x | 0.912x | 11.0 | 6.3 / 193.7 MB |
+| `ficshc 26.3.0.0` `-O2 fast` | 36/36 | 0.877x | 0.910x | 17.1 | 5.4 / 193.7 MB |
+| `ficshc 26.3.0.0` `-O2 strict` | 36/36 | 1.302x | 1.336x | 32.2 | 5.5 / 194.2 MB |
+| `ficshc 26.3.0.0` `-O2 prov` | 36/36 | 1.352x | 1.381x | 32.1 | 5.5 / 194.2 MB |
+| **`ficshc 26.3.1.0` `-O2 fast (default)`** | **36/36** | **0.854x** | **0.876x** | **23.2** | **5.4 / 193.7 MB** |
+| **`ficshc 26.3.1.0` `-O3 fast`** | **36/36** | **0.853x** | **0.874x** | **23.1** | **5.4 / 193.8 MB** |
+| **`ficshc 26.3.1.0` `-O2 off`** | **36/36** | **0.859x** | **0.880x** | **15.8** | **6.5 / 193.6 MB** |
+| **`ficshc 26.3.1.0` `-O2 verified`** | **36/36** | **1.135x** | **1.147x** | **35.4** | **5.5 / 194.2 MB** |
+| **`ficshc 26.3.1.0` `-O2 strict`** | **36/36** | **1.195x** | **1.220x** | **41.1** | **5.5 / 194.2 MB** |
+| **`ficshc 26.3.1.0` `-O2 prov`** | **36/36** | **1.255x** | **1.273x** | **41.1** | **5.5 / 194.3 MB** |
+| `Clang 23.1 -O3` / `-O2` | 36/36 | 1.000x / 1.009x | 1.000x / 1.014x | 59.7 / 57.5 | 6.4 / 193.9 MB |
+| `GCC 16.2 -O3` / `-O2` | 36/36 | 1.026x / 1.063x | 1.028x / 1.076x | 86.0 / 74.6 | 6.4 / 194.0 MB |
+| `Rust 1.100 -O3` (safe) | 36/36 | 1.042x | 1.055x | 102.6 | 6.8 / 194.4 MB |
+| `Go 1.27` | 36/36 | 1.347x | 1.447x | 20.3 | 10.0 / 198.1 MB |
+| `V 0.5.2 -prod` | 36/36 | 2.071x | 2.228x | 2,542.6 | 9.7 / 195.1 MB |
+| `GCC 16.2 -O2` ASan+UBSan | 36/36 | 2.291x | 2.424x | 142.6 | 23.5 / 506.2 MB |
+| `Clang 23.1 -O2` ASan+UBSan | 36/36 | 2.506x | 2.665x | 142.6 | 21.2 / 505.7 MB |
 
-### Trial-to-Trial Dispersion (`n = 7`, All 932 Completed Cells)
+### Trial-to-Trial Dispersion (`n = 7`, All 1,428 Completed Cells)
 
-- Relative interquartile range (`IQR / median`): median `2.51%`, 90th percentile `17.67%`; `395/932` cells (`42.4%`) are below `2%` and `653/932` (`70.1%`) are below `5%`.
-- Coefficient of variation (`stddev / median`): median `2.01%`, 90th percentile `14.35%`.
-- `ficshc 26.3.0.0` cells only (`144` cells): median `IQR / median = 2.63%`, 90th percentile `14.44%`, median `CV = 1.89%`.
+- Relative interquartile range (`IQR / median`): median `0.70%`, 90th percentile `3.61%`; `1,133/1,428` cells (`79.3%`) are below `2%` and `1,350/1,428` (`94.5%`) are below `5%`.
+- Coefficient of variation (`stddev / median`): median `0.54%`, 90th percentile `2.58%`.
+- `ficshc 26.3.1.0` cells only (`216` cells): median `IQR / median = 0.73%`, 90th percentile `3.98%`, median `CV = 0.57%`.
 
-## 4. Evolution & Multi-Language Results (`v26.1.0.1` → `v26.3.0.0`)
+## 4. Evolution & Multi-Language Results (`v26.1.0.1` → `v26.3.1.0`)
 
-### Per-Workload Evolution (`--memory=fast` Default Across All 7 Releases + `26.3.0.0` `off`/`strict` vs Clang & Rust, Median ms)
+### Per-Workload Evolution (`--memory=fast` Default Across All 8 Releases + `26.3.1.0` `off`/`strict` vs Clang & Rust, Median ms)
 
-| Workload | `26.1.0.1` fast | `26.1.2.2` fast | `26.1.3.2` fast | `26.2.0.0` fast | `26.2.1.0` fast | `26.2.1.3` fast | **`26.3.0.0` fast (vs `26.1.0.1`)** | `26.3.0.0` off | `26.3.0.0` strict | `Clang -O3` | `Rust -O3` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SIMD f32x4` | 20.41 | 20.42 | 20.77 | 20.64 | 20.00 | 20.29 | **20.16** (1.01x) | 20.87 | 20.11 | 20.16 | 21.16 |
-| `SIMD f32x8 (AVX2)` | 31.39 | 31.60 | 20.76 | 20.88 | 20.06 | 20.45 | **20.43** (1.54x) | 20.44 | 20.25 | 20.42 | 29.65 |
-| `MatMul 512 f32` | 31.94 | 31.20 | 31.43 | 31.53 | 25.28 | 26.12 | **24.91** (1.28x) | 25.05 | 26.03 | 30.74 | 31.16 |
-| `N-Body f64` | 89.90 | 90.33 | 75.11 | 75.64 | 62.49 | 54.87 | **54.54** (1.65x) | 54.73 | 54.36 | 60.11 | 70.77 |
-| `BVH Raytracer` | 94.48 | 94.35 | 47.44 | 48.61 | 32.90 | 24.76 | **24.94** (3.79x) | 23.92 | 35.12 | 26.20 | 24.14 |
-| `Sieve + Quicksort` | 27.92 | 26.84 | 26.94 | 27.03 | 26.48 | 26.97 | **26.57** (1.05x) | 26.50 | 29.18 | 26.64 | 26.72 |
-| `Bytecode VM` | 401.3 | 282.1 | 90.77 | 89.42 | 90.71 | 89.24 | **87.96** (4.56x) | 91.95 | 101.2 | 101.5 | 129.5 |
-| `LZ77 Codec` | 27.52 | 23.42 | 19.53 | 19.40 | 18.81 | 17.70 | **17.85** (1.54x) | 17.83 | 30.34 | 17.17 | 20.64 |
-| `ChaCha20 64MB` | 332.9 | 449.5 | 142.5 | 145.7 | 77.07 | 77.25 | **44.35** (7.51x) | 44.00 | 44.52 | 80.33 | 82.29 |
-| `Binary Trees` | 273.0 | 243.1 | 163.3 | 163.7 | 66.03 | 67.64 | **67.99** (4.02x) | 103.7 | 66.80 | 225.9 | 258.3 |
-| `Graph Dijkstra` | 104.3 | 56.77 | 37.14 | 38.53 | 32.64 | 31.57 | **30.51** (3.42x) | 31.47 | 44.89 | 28.26 | 30.34 |
-| `HashMap i64` | 87.82 | 85.33 | 62.36 | 65.30 | 37.47 | 42.05 | **46.21** (1.90x) | 42.09 | 53.84 | 59.04 | 101.0 |
-| `ECS Pool[T]` | 10452.7 | 72.60 | 37.98 | 37.47 | 31.34 | 30.16 | **24.26** (430.92x) | 23.84 | 28.75 | 26.63 | 27.18 |
-| `JSON Parse+Fmt` | 51.27 | 48.14 | 14.68 | 14.86 | 11.64 | 12.93 | **11.67** (4.39x) | 11.72 | 13.41 | 14.87 | 16.86 |
-| `Bulk Mem/Strlen` | 248.8 | 34.71 | 15.90 | 15.96 | 15.17 | 13.37 | **13.64** (18.24x) | 13.25 | 17.28 | 13.14 | 34.29 |
-| `FNV-1a + CRC32` | 194.9 | 194.8 | 196.7 | 196.8 | 194.8 | 195.1 | **195.5** (1.00x) | 195.4 | 195.0 | 196.6 | 193.8 |
-| `Mixed Alloc+Vec` | 27.66 | 35.53 | 24.69 | 24.70 | 15.19 | 11.40 | **11.47** (2.41x) | 12.42 | 11.61 | 13.93 | 19.66 |
-| `Indirect Calls` | 101.6 | 101.8 | 101.3 | 101.2 | 99.64 | 99.95 | **100.4** (1.01x) | 97.13 | 117.2 | 97.16 | 97.50 |
-| `Arena AST Eval` | 13.47 | 11.88 | 18.20 | 17.40 | 17.63 | 10.00 | **9.88** (1.36x) | 8.80 | 15.25 | 13.63 | 15.29 |
-| `Realloc >4KB` | 313.8 | 241.1 | 14.44 | 13.97 | 10.36 | 9.48 | **9.77** (32.13x) | 8.92 | 15.01 | 13.60 | 14.18 |
-| `MT Parallel For` | 87.30 | 84.92 | 84.85 | 85.35 | 84.83 | 27.14 | **27.45** (3.18x) | 27.68 | 88.81 | 84.77 | 100.5 |
-| `MT Channel 4P1C` | 1129.5 | 2477.1 | 66.35 | 68.70 | 79.81 | 48.06 | **48.54** (23.27x) | 49.45 | 123.5 | 64.01 | 42.74 |
-| `MT RWLock+MPMC` | 39.87 | 513.9 | 34.47 | 34.40 | 30.20 | 29.32 | **29.74** (1.34x) | 31.79 | 66.63 | 109.7 | 30.34 |
-| `TCP Echo RTT` | 139.9 | 140.7 | 139.6 | 138.7 | 132.8 | 135.7 | **140.6** (1.00x) | 145.8 | 142.4 | 133.2 | 135.9 |
+| Workload | `26.1.0.1` fast | `26.1.2.2` fast | `26.1.3.2` fast | `26.2.0.0` fast | `26.2.1.0` fast | `26.2.1.3` fast | `26.3.0.0` fast | **`26.3.1.0` fast** | `26.3.1.0` off | `26.3.1.0` strict | `Clang -O3` | `Rust -O3` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SIMD f32x4` | 19.66 | 19.75 | 19.97 | 19.98 | 20.00 | 20.02 | 19.80 | **19.77** (0.99x) | 20.51 | 19.77 | 19.47 | 19.53 |
+| `SIMD f32x8 (AVX2)` | 30.98 | 31.02 | 20.16 | 20.18 | 19.98 | 20.09 | 20.00 | **19.97** (1.55x) | 20.18 | 20.09 | 19.93 | 29.09 |
+| `MatMul 512 f32` | 29.40 | 29.35 | 28.94 | 29.18 | 25.25 | 25.28 | 25.33 | **25.52** (1.15x) | 25.52 | 25.43 | 28.96 | 29.01 |
+| `N-Body f64` | 87.77 | 87.80 | 61.05 | 60.97 | 62.21 | 54.05 | 54.06 | **54.06** (1.62x) | 54.05 | 54.05 | 48.73 | 57.17 |
+| `BVH Raytracer` | 83.31 | 82.06 | 42.46 | 43.16 | 32.99 | 24.00 | 24.02 | **24.07** (3.46x) | 23.42 | 33.48 | 23.38 | 21.51 |
+| `FFT 256K f64` | N/A | N/A | 60.56 | 59.96 | 60.70 | 59.95 | 59.88 | **59.59** | 59.39 | 72.01 | 60.17 | 61.08 |
+| `SpMV CSR f64` | N/A | N/A | 25.18 | 25.24 | 25.03 | 24.99 | 25.06 | **25.10** | 25.14 | 58.86 | 23.82 | 31.87 |
+| `Slice Stencil 2D` | N/A | N/A | 13.58 | 13.57 | 11.63 | 11.59 | 11.61 | **3.22** | 3.22 | 14.41 | 3.42 | 3.33 |
+| `Cholesky 1024 f64` | N/A | N/A | 187.7 | 188.0 | 188.1 | 188.6 | 187.8 | **188.1** | 188.7 | 189.3 | 190.0 | 187.4 |
+| `Sieve + Quicksort` | 27.19 | 26.17 | 26.48 | 26.50 | 26.50 | 26.51 | 26.45 | **26.44** (1.03x) | 26.30 | 28.80 | 25.89 | 26.57 |
+| `Bytecode VM` | 388.4 | 274.6 | 90.02 | 89.91 | 92.14 | 83.31 | 82.51 | **81.62** (4.76x) | 87.43 | 100.00 | 98.76 | 126.5 |
+| `LZ77 Codec` | 26.90 | 22.64 | 18.83 | 18.86 | 18.55 | 17.42 | 17.56 | **17.40** (1.55x) | 17.55 | 29.17 | 16.77 | 20.50 |
+| `ChaCha20 64MB` | 302.4 | 410.9 | 131.3 | 131.3 | 76.84 | 76.38 | 41.02 | **41.03** (7.37x) | 41.01 | 41.00 | 74.57 | 74.32 |
+| `Columnar Bitpack` | N/A | N/A | 180.2 | 180.2 | 175.7 | 164.9 | 161.9 | **161.9** | 162.0 | 184.8 | 121.5 | 136.1 |
+| `Binary Trees` | 249.3 | 231.1 | 156.4 | 156.3 | 65.93 | 67.11 | 66.78 | **67.38** (3.70x) | 101.4 | 66.17 | 216.9 | 251.5 |
+| `Graph Dijkstra` | 86.11 | 46.89 | 33.38 | 33.33 | 32.14 | 30.52 | 28.59 | **28.64** (3.01x) | 28.71 | 37.28 | 25.30 | 27.18 |
+| `HashMap i64` | 72.77 | 72.40 | 56.02 | 57.15 | 34.96 | 35.32 | 34.89 | **35.65** (2.04x) | 34.10 | 39.35 | 53.90 | 67.78 |
+| `ECS Pool[T]` | 9730 | 69.51 | 35.98 | 36.06 | 31.29 | 29.60 | 23.99 | **24.03** (404.92x) | 23.21 | 28.44 | 24.97 | 25.53 |
+| `B-Tree Churn` | N/A | N/A | N/A | N/A | N/A | 63.32 | 63.09 | **63.24** | 63.22 | 105.4 | 58.66 | 59.50 |
+| `JSON Parse+Fmt` | 48.71 | 45.26 | 13.29 | 13.22 | 11.52 | 11.45 | 11.37 | **11.35** (4.29x) | 11.38 | 12.71 | 13.84 | 17.07 |
+| `Bulk Mem/Strlen` | 241.6 | 33.86 | 15.48 | 15.49 | 15.20 | 13.13 | 13.14 | **13.15** (18.38x) | 13.10 | 14.71 | 12.80 | 33.45 |
+| `FNV-1a + CRC32` | 192.6 | 192.6 | 194.7 | 194.9 | 194.7 | 194.8 | 194.7 | **194.8** (0.99x) | 194.7 | 194.6 | 194.6 | 191.7 |
+| `Multi-Mod Engine` | N/A | N/A | 15.48 | 15.43 | 15.29 | 14.64 | 14.64 | **14.65** | 14.67 | 30.61 | 15.13 | 14.54 |
+| `Unicode UTF-8` | 365.4 | 322.2 | 264.2 | 264.2 | 261.4 | 261.8 | 258.2 | **256.9** (1.42x) | 257.3 | 284.7 | 217.7 | 243.3 |
+| `External Sort` | N/A | N/A | 169.5 | 169.3 | 154.5 | 150.2 | 150.6 | **150.3** | 149.6 | 274.6 | 135.7 | 140.4 |
+| `DFA + StrMap` | N/A | N/A | N/A | N/A | N/A | N/A | 31.40 | **31.46** | 30.71 | 43.63 | 37.92 | 38.57 |
+| `Mixed Alloc+Vec` | 27.17 | 34.78 | 24.00 | 23.88 | 15.18 | 11.17 | 11.21 | **11.22** (2.42x) | 12.07 | 11.24 | 13.56 | 19.26 |
+| `Indirect Calls` | 100.6 | 100.5 | 100.2 | 100.2 | 99.61 | 99.60 | 99.60 | **99.60** (1.01x) | 96.23 | 116.2 | 96.17 | 99.70 |
+| `Arena AST Eval` | 10.67 | 10.39 | 15.79 | 15.76 | 17.94 | 9.41 | 9.61 | **9.57** (1.12x) | 8.44 | 14.27 | 10.21 | 10.37 |
+| `Realloc >4KB` | 260.0 | 160.2 | 10.33 | 10.19 | 10.30 | 9.08 | 9.12 | **9.11** (28.54x) | 8.37 | 14.44 | 10.17 | 10.33 |
+| `Generic Monomorph` | N/A | N/A | 82.28 | 82.44 | 74.54 | 72.45 | 72.72 | **62.24** | 59.33 | 70.47 | 51.39 | 53.00 |
+| `MT Parallel For` | 84.41 | 84.23 | 83.57 | 83.76 | 84.16 | 26.79 | 26.69 | **26.67** (3.17x) | 26.81 | 84.33 | 83.78 | 94.01 |
+| `MT Channel 4P1C` | 995.4 | 1957 | 68.56 | 69.16 | 78.10 | 51.01 | 50.88 | **51.46** (19.34x) | 52.22 | 105.1 | 60.44 | 43.74 |
+| `MT RWLock+MPMC` | 30.81 | 213.3 | 31.07 | 30.78 | 29.79 | 29.43 | 28.35 | **29.17** (1.06x) | 28.69 | 64.93 | 118.0 | 28.71 |
+| `TCP Echo RTT` | 121.8 | 122.1 | 121.1 | 122.1 | 121.3 | 122.0 | 121.5 | **122.7** (0.99x) | 123.3 | 123.8 | 117.4 | 119.5 |
+| `MT Parallel Radix` | N/A | 106.8 | 84.20 | 84.67 | 84.58 | 83.63 | 84.48 | **84.36** | 83.89 | 309.1 | 84.00 | 84.10 |
 
-### Aggregate Speedup Summary (`v26.1.0.1` → `v26.3.0.0`)
+### Aggregate Speedup Summary (`v26.1.0.1` → `v26.3.1.0`)
 
-- **Equal-category-weighted grand geomean speedups (`v26.1.0.1` → `v26.3.0.0`)**:
-  - `--memory=off` (`24/24`): `2.58x → 0.78x` (**3.30× faster**)
-  - `--memory=fast` (`24/24`, default): `2.75x → 0.77x` (**3.56× faster**; `-O3 fast`: `0.77x`)
-  - `--memory=strict` (`22/24` common subset): `12.59x → 1.07x` (**11.82× faster**, while finishing `24/24` at `1.00x`)
-  - `--memory=provenance` (`23/24` common subset): `19.14x → 1.01x` (**18.87× faster**, finishing `24/24` at `1.03x`)
-- **Runtime verification overhead in `26.3.0.0` relative to `26.3.0.0 --memory=off` (24 workloads)**:
-  - `--memory=fast`: `0.987x` geomean, `1.00x` median (max `1.12x` on `21_arena_ast_eval`)
-  - `--memory=verified`: `1.220x` geomean, `1.10x` median (max `3.19x` on `17_mt_parallel_compute`, where `off`/`fast` apply 4-way scalar unroll-and-jam)
-  - `--memory=strict`: `1.275x` geomean, `1.18x` median (max `3.21x` on `17_mt_parallel_compute`)
-  - `--memory=provenance`: `1.316x` geomean, `1.20x` median (max `4.09x` on `18_mt_channel_pipeline`)
+- **Equal-category-weighted common-subset speedups (`v26.1.0.1` → `v26.3.1.0`)**:
+  - `--memory=off` (`25/36` common subset): `3.04× faster` (`26.3.1.0` `36/36`: `0.859x`)
+  - `--memory=fast` (`25/36` common subset, default): `3.24× faster` (`26.3.1.0` `36/36`: `0.854x`; `-O3 fast`: `0.853x`)
+  - `--memory=strict` (`23/36` common subset): `11.82× faster` (`26.3.1.0` `36/36`: `1.195x`)
+  - `--memory=provenance` (`23/36` common subset): `14.38× faster` (`26.3.1.0` `36/36`: `1.255x`)
+- **Runtime verification overhead in `26.3.1.0` relative to `26.3.1.0 --memory=off` (36 workloads)**:
+  - `--memory=fast`: `0.995x` geomean, `1.00x` median (max `1.13x` on `21_arena_ast_eval`)
+  - `--memory=verified`: `1.303x` geomean, `1.19x` median (max `3.26x` on `33_mt_parallel_radix`)
+  - `--memory=strict`: `1.387x` geomean, `1.20x` median (max `4.47x` on `30_slice_stencil_2d`)
+  - `--memory=provenance`: `1.447x` geomean, `1.20x` median (max `4.46x` on `30_slice_stencil_2d`)
 
 ### Extended Toolchain, Scaling, Data-Race (`--memory=tsan`), and Startup Highlights (`26.3.0.0`)
 
@@ -242,6 +270,7 @@ Full tables are in [26.3.0.0_ryzen7700x_toolchain_report.md](../benchmarks/resul
 4. **`v26.2.0.0` → `v26.2.1.0`**: Added Phase 1.5/P2 inliners, SROA, DomTree GVN, self-TRE, unroll-and-jam, 4-lane SLP, x86-64/AArch64 SIMD lowering, 1-LEA jump tables, sparse Pentagon proofs, concurrency SCC analysis, closed-world CFI, demand runtime synthesis + call-graph DCE, PageMap slab allocator with OS-TLS `ThreadHeap`, SIMD SwissTable `MapI64`, 8-byte `Mutex`/`RWLock`, Vyukov MPMC `Channel`, `--memory=verified`, and modular compiler architecture (`compiler/ficshc.fsc`) — driving `fast` to `0.90x`, `off` to `0.91x`, `verified` to `0.99x`, `strict` to `1.02x` (with peak RSS down from `64.5 MB` to `38.4 MB`), `provenance` to `1.04x`, mean compile time down `20–24%`, cold startup down to `110–124 µs` (`4–11 KB` binaries), and self-hosting throughput up to `110.6K LOC/s` (`325.3K LOC/s` `--check`).
 5. **`v26.2.1.0` → `v26.2.1.3`**: Added scalar unroll-and-jam, multi-use & leaf-reuse `f64x2` SLP with `unpckhpd`/`trn2` lane folding, loop-site single-caller inlining, Kind-11 LICM base-offset reassociation, Form-C switch-leaf shrink-wrapping, spilled load rematerialization, commutative spill-fold operand swap, adjacent-instruction XMM0 spill caching, `u8` `cmpb` load folding, 32-bit `BypassSlowDivision`, `u8x16.min` `str_len` + CPUID-gated ERMS `@rep_movsb`/`@rep_stosb`, and adaptive spin-mutex `Channel[T]` — bringing **every single category below `1.00x` Clang 23.1 `-O3`** (`0.80x` `fast`, `0.81x` `off`, `0.99x` `verified`, `1.03x` `strict`, `1.06x` `provenance`) and cutting `MT & Net` to `0.51x` (surpassing Go 1.27's `0.59x`).
 6. **`v26.2.1.3` → `v26.3.0.0`**: Added SLF-friendly field-by-field aggregate copies and partial struct-literal zeroing, multi-def IR cleanup (dead definition removal, loop-entry vector hoisting, back-edge copy coalescing), independent outer-loop interleaving (`--interleave`), internal register aggregate passing (up to 64 bytes), long-NOP loop-header alignment, indexed-token/first-byte lexing, hash-indexed generic instances, archetype generic checking, single-base-pointer IR/RA passes, and stack-object/pointer-join/wrap-aware audit soundness hardening — driving `fast` to **`0.77x`** (`0.77x` `-O3 fast`), `off` to **`0.78x`**, `verified` to **`0.95x`**, `strict` to **`1.00x`**, and `provenance` to **`1.03x`**, cutting `19_chacha20_stream` by `42.6%` (`77.25 → 44.35 ms`, ahead of GCC `-O3`), `11_ecs_pool` by `19.6%` (`30.16 → 24.26 ms`, ahead of Clang and Rust), and `12_json_lex_parse` by `9.7%` (`12.93 → 11.67 ms`), while raising self-hosting throughput to `113.0K LOC/s` across 95 active compiler files (`93.0K` LOC) and lowering mean benchmark compile times across every tier.
+7. **`v26.3.0.0` → `v26.3.1.0`**: Added constant function-pointer specialization (`fnptr-spec`), counted-loop counter preservation in local CSE + bounds-check hoisting (`iv + c` and stride-wide checks) + offset-load vectorization, multithreaded range-versioned loop retention after `thread_spawn`, byte-exact large-heap `strict` uninit tracking, and `M-12` bottom-tested loop soundness fix — improving 36-workload `-O2 --memory=fast` from `0.88x` to **`0.85x`** (`0.85x` `-O3 fast`), `strict` from `1.30x` to **`1.20x`**, and `provenance` from `1.35x` to **`1.25x`** while keeping all 6 domains `<= 1.00x` (`30_slice_stencil_2d` `-72.3%` `11.61 → 3.22 ms`, `33_mt_parallel_radix` `strict` `-61.7%` `807.15 → 309.15 ms`, `36_generic_monomorph` `-14.4%` `72.72 → 62.24 ms` / `strict` `-39.0%` `115.50 → 70.47 ms`).
 
 ## 5. Limitations, Threat-Model Differences, and Known Weaknesses
 
