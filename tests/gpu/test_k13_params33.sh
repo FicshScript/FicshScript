@@ -45,9 +45,11 @@ fn sum35(
 fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 0 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     let n: i64 = 64
     var d_out = gpu_alloc[u32](&dev, n)
+    defer gpu_free[u32](&dev, &d_out)
     var h_out: [64]u32
     let cfg = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
     let rc = @gpu_launch(&q, cfg, sum35, gpu_slice[u32](&d_out),
@@ -64,8 +66,6 @@ fn main() -> i64 {
         if h_out[t] != ((t as u32) + 595u32) { return 2 }
         t += 1
     }
-    gpu_free[u32](&dev, &d_out)
-    gpu_shutdown(&dev)
     return 0
 }
 EOF

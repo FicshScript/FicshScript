@@ -513,8 +513,8 @@ fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 1 }
     var caps: GpuDeviceCaps
-    if gpu_device_caps(&dev, &caps) != GPU_OK { return 2 }
-    if caps.backend != GPU_BACKEND_NVIDIA || caps.api_major != 12i32 || caps.api_minor != 8i32 { return 3 }
+    if gpu_device_caps(&dev, &caps) != GPU_OK { gpu_shutdown(&dev); return 2 }
+    if caps.backend != GPU_BACKEND_NVIDIA || caps.api_major != 12i32 || caps.api_minor != 8i32 { gpu_shutdown(&dev); return 3 }
     var q = gpu_queue(&dev)
 
     let pa = heap_alloc(n * sizeof(f32))

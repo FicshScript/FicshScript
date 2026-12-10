@@ -570,9 +570,9 @@ fn main() -> i64 {
     ws(" name="); ws(&caps.name[0])
     ws("\n")
     if caps.backend == GPU_BACKEND_AMD as i32 {
-        if caps.api_major != 1i32 || caps.api_minor != 15i32 { return 4 }
-        if caps.lds_bytes != 65536i32 || caps.mem_bytes != 17179869184u64 { return 5 }
-        if caps.max_wg_invocations != 1024i32 || caps.clock_mhz != 2430i32 { return 6 }
+        if caps.api_major != 1i32 || caps.api_minor != 15i32 { gpu_shutdown(&dev); return 4 }
+        if caps.lds_bytes != 65536i32 || caps.mem_bytes != 17179869184u64 { gpu_shutdown(&dev); return 5 }
+        if caps.max_wg_invocations != 1024i32 || caps.clock_mhz != 2430i32 { gpu_shutdown(&dev); return 6 }
     }
     var idx: u32 = 0u32
     let tr = gpu_getenv("MOCK_TRAP")
@@ -806,14 +806,14 @@ fn test_run() -> i64 {
         var dx = gpu_alloc[f32](&dev, n)
         var dy = gpu_alloc[f32](&dev, n)
         var q = gpu_queue(&dev)
-        if gpu_upload[f32](&q, &dx, hx[0..n]) != GPU_OK { return 8 }
-        if gpu_upload[f32](&q, &dy, hy[0..n]) != GPU_OK { return 9 }
+        if gpu_upload[f32](&q, &dx, hx[0..n]) != GPU_OK { gpu_free[f32](&dev, &dx); gpu_free[f32](&dev, &dy); gpu_shutdown(&dev); return 8 }
+        if gpu_upload[f32](&q, &dy, hy[0..n]) != GPU_OK { gpu_free[f32](&dev, &dx); gpu_free[f32](&dev, &dy); gpu_shutdown(&dev); return 9 }
         let cfg = GpuLaunchCfg { grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
-        if @gpu_launch(&q, cfg, saxpy_k, gpu_slice[f32](&dy), gpu_const_slice[f32](&dx), 3.0f32, n as u32) != GPU_OK { return 10 }
-        if gpu_download[f32](&q, hy[0..n], &dy) != GPU_OK { return 11 }
+        if @gpu_launch(&q, cfg, saxpy_k, gpu_slice[f32](&dy), gpu_const_slice[f32](&dx), 3.0f32, n as u32) != GPU_OK { gpu_free[f32](&dev, &dx); gpu_free[f32](&dev, &dy); gpu_shutdown(&dev); return 10 }
+        if gpu_download[f32](&q, hy[0..n], &dy) != GPU_OK { gpu_free[f32](&dev, &dx); gpu_free[f32](&dev, &dy); gpu_shutdown(&dev); return 11 }
         k = 0
         while k < n {
-            if hy[k] != 3.0f32 * hx[k] + 1.0f32 { return 12 }
+            if hy[k] != 3.0f32 * hx[k] + 1.0f32 { gpu_free[f32](&dev, &dx); gpu_free[f32](&dev, &dy); gpu_shutdown(&dev); return 12 }
             k += 1
         }
         if it == 0 { ws("PASS backend="); ws(gpu_backend_name(&dev)); ws(" arch="); ws(&caps.arch[0]); ws("\n") }

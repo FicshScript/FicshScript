@@ -127,9 +127,11 @@ fn check_out(code: i64, got: []const u32, exp: []const u32) -> i64 {
 fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 0 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     let n: i64 = 128
     var d_out = gpu_alloc[u32](&dev, n)
+    defer gpu_free[u32](&dev, &d_out)
     var h_out: [128]u32
     var h_exp: [128]u32
     let cfg = GpuLaunchCfg { grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
@@ -194,8 +196,6 @@ fn main() -> i64 {
     fails = check_out(105, h_out[..], h_exp[..])
     if fails != 0 { return fails }
 
-    gpu_free[u32](&dev, &d_out)
-    gpu_shutdown(&dev)
     return 0
 }
 EOF

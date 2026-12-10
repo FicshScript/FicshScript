@@ -56,10 +56,13 @@ fn saxpy(y: []global f32, x: []const global f32, a: f32, n: u32, do_oob: u32) {
 fn run_mode(oob: u32) -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 11 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     let n: i64 = 128
     var bx = gpu_alloc[f32](&dev, n)
+    defer gpu_free[f32](&dev, &bx)
     var by = gpu_alloc[f32](&dev, n)
+    defer gpu_free[f32](&dev, &by)
     var hx: [128]f32
     var hy: [128]f32
     var i: i64 = 0
@@ -83,9 +86,6 @@ fn run_mode(oob: u32) -> i64 {
         if hy[i] != 2.0f32 * hx[i] + 1.0f32 { return 16 }
         i += 1
     }
-    gpu_free[f32](&dev, &bx)
-    gpu_free[f32](&dev, &by)
-    gpu_shutdown(&dev)
     return 0
 }
 

@@ -264,10 +264,13 @@ fn check_out(code: i64, got: []const u32, exp: []const u32) -> i64 {
 fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 0 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     let n: i64 = 128
     var d_out = gpu_alloc[u32](&dev, n)
+    defer gpu_free[u32](&dev, &d_out)
     var d_a   = gpu_alloc[f32](&dev, 64)
+    defer gpu_free[f32](&dev, &d_a)
     var h_out: [128]u32
     var h_exp: [128]u32
     var h_a: [64]f32
@@ -383,9 +386,6 @@ fn main() -> i64 {
     fails = check_out(127, h_out[..], h_exp[..])
     if fails != 0 { return fails }
 
-    gpu_free[u32](&dev, &d_out)
-    gpu_free[f32](&dev, &d_a)
-    gpu_shutdown(&dev)
     if fails != 0 { return 1 }
     return 0
 }

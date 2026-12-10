@@ -289,7 +289,7 @@ fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 1 }
     var caps: GpuDeviceCaps
-    if gpu_device_caps(&dev, &caps) != GPU_OK { return 2 }
+    if gpu_device_caps(&dev, &caps) != GPU_OK { gpu_shutdown(&dev); return 2 }
     var q = gpu_queue(&dev)
 
     let pi = heap_alloc(n * sizeof(u32))

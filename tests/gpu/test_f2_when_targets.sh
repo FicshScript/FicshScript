@@ -72,8 +72,10 @@ fn main() -> i64 {
 
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 0 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     var d = gpu_alloc[u32](&dev, 64)
+    defer gpu_free[u32](&dev, &d)
     var h: [64]u32
     for i in 0..64 { h[i] = 0u32 }
     if gpu_upload[u32](&q, &d, h[0..64]) != GPU_OK { return 13 }
@@ -87,8 +89,6 @@ fn main() -> i64 {
     } else if bk == GPU_BACKEND_VULKAN {
         if h[0] != 103u32 || h[1] != 1103u32 || h[3] != 9u32 || h[4] != 55u32 { return 22 }
     }
-    gpu_free[u32](&dev, &d)
-    gpu_shutdown(&dev)
     return 0
 }
 EOF
@@ -122,8 +122,10 @@ fn main() -> i64 {
     when gpu_backend != "none" { return 1 }
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 0 }
+    defer gpu_shutdown(&dev)
     var q = gpu_queue(&dev)
     var d = gpu_alloc[u32](&dev, 64)
+    defer gpu_free[u32](&dev, &d)
     var h: [64]u32
     for i in 0..64 { h[i] = 0u32 }
     if gpu_upload[u32](&q, &d, h[0..64]) != GPU_OK { return 2 }
@@ -137,8 +139,6 @@ fn main() -> i64 {
         if h[0] != 3u32 || h[1] != 7u32 { return 6 }
         if h[2] != 14u32 && h[2] != 12u32 { return 7 }
     }
-    gpu_free[u32](&dev, &d)
-    gpu_shutdown(&dev)
     return 0
 }
 EOF
