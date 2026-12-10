@@ -57,6 +57,7 @@ SUITE=(
     "k7-nv-regbudget:$ROOT/tests/gpu/test_k7_nv_regbudget.sh $FICSHC"
     "nv-p0-bounds64:$ROOT/tests/gpu/test_nv_p0_bounds64.sh $FICSHC"
     "nv-p3-sm6x-temps:$ROOT/tests/gpu/test_nv_p3_sm6x_temps.sh $FICSHC"
+    "nv-p1-pred-spill:$ROOT/tests/gpu/test_nv_p1_pred_spill.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
