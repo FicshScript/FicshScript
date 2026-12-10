@@ -112,7 +112,7 @@ def pack_slice(ptr: int, length: int) -> bytes:
 
 def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
                   grid: tuple[int, int, int], wg: tuple[int, int, int],
-                  has_traps: bool) -> bytes:
+                  has_traps: bool, backend: str = "nvidia") -> bytes:
     buf = bytearray(max(total_size, len(user_bytes) + 64))
     buf[:len(user_bytes)] = user_bytes
     u_end = len(user_bytes)
@@ -120,13 +120,17 @@ def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
     if has_traps and trap_addr:
         struct.pack_into("<Q", buf, pos, trap_addr)
         pos += 8
+    d0, d1, d2, d3, d4, d5 = (
+        (grid[0], grid[1], grid[2], wg[0], wg[1], wg[2]) if backend == "amd"
+        else (wg[0], wg[1], wg[2], grid[0], grid[1], grid[2])
+    )
     rem = total_size - pos
     if rem >= 24:
         pos4 = (pos + 3) & ~3
-        struct.pack_into("<6I", buf, pos4, wg[0], wg[1], wg[2], grid[0], grid[1], grid[2])
+        struct.pack_into("<6I", buf, pos4, d0, d1, d2, d3, d4, d5)
     elif (not has_traps) and (total_size - ((u_end + 3) & ~3)) >= 24:
         pos4 = (u_end + 3) & ~3
-        struct.pack_into("<6I", buf, pos4, wg[0], wg[1], wg[2], grid[0], grid[1], grid[2])
+        struct.pack_into("<6I", buf, pos4, d0, d1, d2, d3, d4, d5)
     return bytes(buf[:total_size])
 
 
@@ -150,12 +154,12 @@ def run_bin(backend: str, bin_path: str, kname: str, grid, wg, mem, user_bytes: 
     if backend == "amd":
         _cpu, ks = sim_amd_hsaco.parse_hsaco(bin_path)
         km = ks[kname]
-        ka = pack_kernargs(user_bytes, km["kernarg_size"], trap_addr, grid, wg, has_traps)
+        ka = pack_kernargs(user_bytes, km["kernarg_size"], trap_addr, grid, wg, has_traps, backend="amd")
         return sim_amd_hsaco.run_kernel(bin_path, kname, grid, wg, mem, ka)
     else:
         _sm, ks = sim_nv_cubin.parse_cubin(bin_path)
         km = ks[kname]
-        ka = pack_kernargs(user_bytes, km["param_size"], trap_addr, grid, wg, has_traps)
+        ka = pack_kernargs(user_bytes, km["param_size"], trap_addr, grid, wg, has_traps, backend="nvidia")
         return sim_nv_cubin.run_kernel(bin_path, kname, grid, wg, mem, ka, trap_addr=trap_addr)
 
 
@@ -181,9 +185,15 @@ def sbyte(v: int, sh: int) -> int:
     return b - 256 if b >= 128 else b
 
 
+def make_mem(backend: str) -> sim_amd_hsaco.SimMemory:
+    # AMD runs with 47-bit high virtual addresses by default; NVIDIA high VAs are gated by
+    # FICSH_SIM_NV_HIADDR until K7 Phase 1 fixes 64-bit LDL.64 spill widths in nv_ra_sched.fsc.
+    return sim_amd_hsaco.SimMemory(high_addr=(backend == "amd" or os.environ.get("FICSH_SIM_NV_HIADDR", "0") == "1"))
+
+
 def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", alu_src, os.path.join(tmp, f"alu_{tgt}"))
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     n = 64
     in_f_vals = [((i % 13) - 5) * 0.5 for i in range(n)]
     in_u_vals = [i * 3 + 7 for i in range(n)]
@@ -216,7 +226,7 @@ def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
 def test_sgemm_tiled(ficshc, backend, tgt, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_sgemm_tiled.fsc"),
                         os.path.join(tmp, f"sgemm_{tgt}"))
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     M = N = K = 32
     A = [((r * 3 + c) % 7) * 0.25 - 0.5 for r in range(M) for c in range(K)]
     B = [((c * 5 + r) % 9) * 0.25 - 0.75 for r in range(K) for c in range(N)]
@@ -237,7 +247,7 @@ def test_sgemm_tiled(ficshc, backend, tgt, tmp):
 def test_scan_hist(ficshc, backend, tgt, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_scan_hist.fsc"),
                         os.path.join(tmp, f"scanhist_{tgt}"))
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     p_trap = mem.alloc(64, tag="trap")
 
     # 1. hist256_u32
@@ -299,7 +309,7 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
 def test_vk_caps_mma(ficshc, backend, tgt, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p2b_vk_caps.fsc"),
                         os.path.join(tmp, f"p2b_{tgt}"))
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     p_trap = mem.alloc(64, tag="trap")
 
     # 1. k_sg_rotate_dot
@@ -354,7 +364,7 @@ def test_vk_caps_mma(ficshc, backend, tgt, tmp):
 def test_strategy_b_trap(ficshc, backend, tgt, tmp):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_strategy_b_trap.fsc"),
                         os.path.join(tmp, f"trap_{tgt}"))
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     n = 256
     p_out = mem.alloc(n * 4, tag="out")
     p_trap = mem.alloc(64, tag="trap")
@@ -376,7 +386,7 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
     else:
         _s, ks = sim_nv_cubin.parse_cubin(bpath)
         assert ks["spill_k"]["local_bytes"] > 0, f"{tgt} expected local spills > 0"
-    mem = sim_amd_hsaco.SimMemory()
+    mem = make_mem(backend)
     n = 32
     inp = [(i % 9) * 0.25 + 0.5 for i in range(n)]
     p_out = mem.alloc(n * 4, tag="out")

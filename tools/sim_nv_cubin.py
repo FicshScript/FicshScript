@@ -17,6 +17,7 @@ memory, VOTE/SHFL, IDP4, f32/f64 math, and HMMA.1688.F32 / HMMA.16816.F32 Tensor
 
 import argparse
 import math
+import os
 import struct
 import sys
 
@@ -234,7 +235,10 @@ class WarpState:
         self.ty = ty_list
         self.tz = tz_list
 
-        self.gpr = [[0] * 256 for _ in range(32)]  # R255 is RZ (=0)
+        if os.environ.get("FICSH_SIM_NV_POISON", "0") == "1":
+            self.gpr = [[0xDEADBEEF if r < 255 else 0 for r in range(256)] for _ in range(32)]  # R255 is RZ (=0)
+        else:
+            self.gpr = [[0] * 256 for _ in range(32)]  # R255 is RZ (=0)
         self.pred = [[False] * 8 for _ in range(32)]
         for l in range(32):
             self.pred[l][7] = True
@@ -242,6 +246,7 @@ class WarpState:
         first_pc = kmeta["insts"][0]["pc"]
         self.lane_pc = [first_pc if ((active_mask >> l) & 1) else -1 for l in range(32)]
         self.lane_done = [((active_mask >> l) & 1) == 0 for l in range(32)]
+        self.launched = active_mask
         self.lane_cta_bar = [False] * 32
         self.lane_bar_wait = [-1] * 32  # BSYNC barrier ID (SM70+) or stack depth (SM6x)
         self.bar_expected = {}  # bar_id -> bitmask
@@ -1024,7 +1029,7 @@ def run_kernel(cubin_path: str, kernel_name: str, grid: tuple[int, int, int],
                     if all(all(w.lane_done) for w in warps):
                         break
                     if all(all(w.lane_done[l] or w.lane_cta_bar[l] for l in range(32)) for w in warps):
-                        any_done_early = any(any(w.lane_done) for w in warps)
+                        any_done_early = any(any(w.lane_done[l] and ((w.launched >> l) & 1) for l in range(32)) for w in warps)
                         any_bar = any(any(w.lane_cta_bar) for w in warps)
                         if any_done_early and any_bar:
                             raise SimError(f"BAR.SYNC deadlock in {kernel_name} (sm_{sm})")

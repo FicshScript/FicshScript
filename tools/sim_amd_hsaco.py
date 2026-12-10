@@ -113,9 +113,9 @@ def i8(u: int) -> int:
 class SimMemory:
     """Flat 64-bit byte-addressable region manager with strict bounds checks."""
 
-    def __init__(self):
+    def __init__(self, high_addr: bool = True):
         self.regions = []  # list of [base, end, bytearray, tag]
-        self.next_addr = 0x10000000
+        self.next_addr = 0x7ff000000000 if high_addr else 0x10000000
 
     def alloc(self, size: int, initial: bytes | None = None, align: int = 256, tag: str = "buf") -> int:
         sz = max(1, int(size))
@@ -408,7 +408,7 @@ class WaveState:
         self.steps = 0
 
         self.sgpr = [0] * 112
-        self.vgpr = [[0] * 256 for _ in range(wave_size)]
+        self.vgpr = [[0xFFFF0000 | ((r * 7 + l) & 0xFFFF) for r in range(256)] for l in range(wave_size)]
         self.lds = lds
         self.scratch = scratch_mem
         self.kmeta = kmeta
@@ -428,6 +428,11 @@ class WaveState:
 
         # Initial VGPR layout
         for l in range(wave_size):
+            launched = (active_mask >> l) & 1
+            if launched:
+                self.vgpr[l][0] = 0
+                self.vgpr[l][1] = 0
+                self.vgpr[l][2] = 0
             lx, ly, lz = lx_list[l], ly_list[l], lz_list[l]
             if kmeta["unpacked_tid"]:
                 self.vgpr[l][0] = lx
