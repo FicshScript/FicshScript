@@ -221,6 +221,7 @@ run_trap_b_check() {
     grep -q "\[ficsh-gpu trap\]" "$TMP/tb_err.txt"
     grep -q "idx=256" "$TMP/tb_err.txt"
     grep -q "len=256" "$TMP/tb_err.txt"
+    grep -q "(index out of bounds)" "$TMP/tb_err.txt"
     echo "  ok: [$label] Strategy B trap-134 (0 barrier deadlock): $(tr -d '\r' < "$TMP/tb_err.txt" | head -n1)"
 }
 
