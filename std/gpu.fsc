@@ -114,9 +114,10 @@ when os == "linux" {
     @link_name("getenv")
     extern "libc.so.6" fn gpu_getenv(@reads_cstr name: *const u8) -> *const u8
 } else when os == "android" {
-    extern "libc.so" fn dlopen(@reads_cstr filename: *const u8, flags: i32) -> *void
-    extern "libc.so" fn dlsym(handle: *void, @reads_cstr sym: *const u8) -> *void
-    extern "libc.so" fn dlclose(handle: *void) -> i32
+    // Bionic exports dlopen/dlsym/dlclose from libdl.so (the NDK's -ldl), not libc.so
+    extern "libdl.so" fn dlopen(@reads_cstr filename: *const u8, flags: i32) -> *void
+    extern "libdl.so" fn dlsym(handle: *void, @reads_cstr sym: *const u8) -> *void
+    extern "libdl.so" fn dlclose(handle: *void) -> i32
     @link_name("getenv")
     extern "libc.so" fn gpu_getenv(@reads_cstr name: *const u8) -> *const u8
 } else when os == "macos" {
@@ -132,10 +133,76 @@ when os == "linux" {
     extern "kernel32.dll" fn win_GetProcAddress(h: *void, @reads_cstr sym: *const u8) -> *void
     @link_name("FreeLibrary")
     extern "kernel32.dll" fn win_FreeLibrary(h: *void) -> i32
+    @link_name("LoadLibraryExA")
+    extern "kernel32.dll" fn win_LoadLibraryExA(@reads_cstr name: *const u8, file: *void, flags: u32) -> *void
+    @link_name("GetEnvironmentStringsA")
+    extern "kernel32.dll" fn win_GetEnvironmentStringsA() -> *u8
     fn dlopen(filename: *const u8, flags: i32) -> *void { let _ = flags; return win_LoadLibraryA(filename) }
     fn dlsym(handle: *void, sym: *const u8) -> *void { return win_GetProcAddress(handle, sym) }
     fn dlclose(handle: *void) -> i32 { return win_FreeLibrary(handle) }
-    fn gpu_getenv(name: *const u8) -> *const u8 { let _ = name; return null as *const u8 }
+    fn gpu_getenv(name: *const u8) -> *const u8 { return gpu_win_getenv(name) }
+}
+
+// Windows: process-lifetime snapshot of the environment block (never freed), so returned pointers
+// stay valid like POSIX getenv results. Variable names compare case-insensitively.
+var g_gpu_win_env: *u8 = null as *u8
+
+@allow(mem_all)
+fn gpu_win_getenv(name: *const u8) -> *const u8 {
+    when os == "windows" {
+        if g_gpu_win_env == null { g_gpu_win_env = win_GetEnvironmentStringsA() }
+    }
+    let blk = g_gpu_win_env
+    if blk == null || name == null || name[0] == 0u8 { return null as *const u8 }
+    let nl = gpu_cstr_len(name)
+    var p: i64 = 0
+    while blk[p] != 0u8 {
+        var k: i64 = 0
+        while k < nl {
+            var a = blk[p + k]
+            var b = name[k]
+            if a >= ('a' as u8) && a <= ('z' as u8) { a = a - 32u8 }
+            if b >= ('a' as u8) && b <= ('z' as u8) { b = b - 32u8 }
+            if a != b { break }
+            k += 1
+        }
+        if k == nl && blk[p + nl] == ('=' as u8) { return (blk + p + nl + 1) as *const u8 }
+        while blk[p] != 0u8 { p += 1 }
+        p += 1
+    }
+    return null as *const u8
+}
+
+// Open the system Vulkan loader under its per-OS name.
+@allow(mem_all)
+fn gpu_vk_open_loader() -> *void {
+    when os == "windows" {
+        var lib = win_LoadLibraryExA("vulkan-1.dll", null as *void, 0x800u32) // LOAD_LIBRARY_SEARCH_SYSTEM32
+        if lib == null { lib = dlopen("vulkan-1.dll", 1i32) }
+        return lib
+    } else when os == "android" {
+        return dlopen("libvulkan.so", 1i32)
+    } else when os == "macos" {
+        var lib = dlopen("libvulkan.1.dylib", 1i32)
+        if lib == null { lib = dlopen("@executable_path/libvulkan.1.dylib", 1i32) }
+        if lib == null { lib = dlopen("@executable_path/../Frameworks/libvulkan.1.dylib", 1i32) }
+        if lib == null { lib = dlopen("/usr/local/lib/libvulkan.1.dylib", 1i32) }
+        if lib == null { lib = dlopen("/opt/homebrew/lib/libvulkan.1.dylib", 1i32) }
+        if lib == null { lib = dlopen("libMoltenVK.dylib", 1i32) }
+        if lib == null { lib = dlopen("/usr/local/lib/libMoltenVK.dylib", 1i32) }
+        if lib == null { lib = dlopen("/opt/homebrew/lib/libMoltenVK.dylib", 1i32) }
+        return lib
+    } else {
+        var lib = dlopen("libvulkan.so.1", 1i32)
+        if lib == null { lib = dlopen("libvulkan.so", 1i32) }
+        return lib
+    }
+}
+
+@allow(mem_all)
+fn gpu_dbg_on() -> bool {
+    let e = gpu_getenv("FICSH_GPU_DEBUG")
+    return e != null && gpu_cstr_eq(e, "1")
 }
 
 const GPU_PIPE_CACHE_CAP = 64
@@ -1003,8 +1070,12 @@ fn gpu_vk_cmd_submit_wait(st: *GpuRtState) -> i64 {
 
 @allow(mem_all)
 fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> bool {
-    let lib = dlopen("libvulkan.so.1", 1i32)
-    if lib == null { return false }
+    let dbg = gpu_dbg_on()
+    let lib = gpu_vk_open_loader()
+    if lib == null {
+        if dbg { gpu_eprint("[ficsh-gpu vulkan] Vulkan loader library not found\n") }
+        return false
+    }
     let p_gipa = dlsym(lib, "vkGetInstanceProcAddr")
     let p_ci   = dlsym(lib, "vkCreateInstance")
     if p_gipa == null || p_ci == null { dlclose(lib); return false }
@@ -1056,6 +1127,33 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
         gpu_wr32(&ici[0], 32, 1u32)
         gpu_wr64(&ici[0], 40, (&val_layer_arr[0]) as u64)
     }
+    // macOS: MoltenVK is a portability driver; loaders >= 1.3.216 hide it unless the instance
+    // enables VK_KHR_portability_enumeration and sets ENUMERATE_PORTABILITY (flags bit 0).
+    var inst_exts: [1]*const u8
+    inst_exts[0] = "VK_KHR_portability_enumeration"
+    var use_port_enum = false
+    when os == "macos" {
+        let p_eiep = fn_gipa0(0u64, "vkEnumerateInstanceExtensionProperties")
+        if p_eiep != null {
+            let fn_eiep = p_eiep as extern fn(*const u8, *u32, *u8) -> i32
+            var ie_cnt: u32 = 0u32
+            if fn_eiep(null as *const u8, &ie_cnt, null as *u8) == 0 && ie_cnt > 0u32 {
+                let ie_sz = (ie_cnt as i64) * 260
+                let ie_buf = os_mmap(ie_sz)
+                if ie_buf != null {
+                    if fn_eiep(null as *const u8, &ie_cnt, ie_buf) == 0 {
+                        use_port_enum = gpu_vk_has_ext(ie_buf, ie_cnt as i64, inst_exts[0])
+                    }
+                    os_munmap(ie_buf, ie_sz)
+                }
+            }
+        }
+    }
+    if use_port_enum {
+        gpu_wr32(&ici[0], 16, 1u32) // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+        gpu_wr32(&ici[0], 48, 1u32)
+        gpu_wr64(&ici[0], 56, (&inst_exts[0]) as u64)
+    }
 
     var inst: u64 = 0u64
     var ci_res = fn_ci(&ici[0], null as *const u8, &inst)
@@ -1064,7 +1162,15 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
         gpu_wr32(&app_info[0], 44, 4206592u32)
         ci_res = fn_ci(&ici[0], null as *const u8, &inst)
     }
-    if ci_res != 0 || inst == 0u64 { dlclose(lib); return false }
+    if ci_res != 0 || inst == 0u64 {
+        if dbg {
+            gpu_eprint("[ficsh-gpu vulkan] vkCreateInstance failed, VkResult -")
+            gpu_eprint_u64((0 - (ci_res as i64)) as u64)
+            gpu_eprint("\n")
+        }
+        dlclose(lib); return false
+    }
+    if dbg && use_port_enum { gpu_eprint("[ficsh-gpu vulkan] instance enumerates portability drivers\n") }
 
     let fn_gipa = p_gipa as extern fn(u64, *const u8) -> *void
     let fn_di   = fn_gipa(inst, "vkDestroyInstance") as extern fn(u64, *const u8)
@@ -1081,6 +1187,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
 
     var pcnt: u32 = 0u32
     if fn_epd(inst, &pcnt, null as *u64) != 0 || pcnt == 0u32 {
+        if dbg { gpu_eprint("[ficsh-gpu vulkan] no physical devices\n") }
         fn_di(inst, null as *const u8); dlclose(lib); return false
     }
     var pdevs: [16]u64
@@ -1164,6 +1271,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
     }
 
     if chosen_phys == 0u64 {
+        if dbg { gpu_eprint("[ficsh-gpu vulkan] no usable device of the requested kind (GPU vs CPU) and version\n") }
         fn_di(inst, null as *const u8); dlclose(lib); return false
     }
 
@@ -1190,6 +1298,8 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
     let has_ext_sync2     = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_synchronization2")
     let has_ext_coop_mat  = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_cooperative_matrix")
     let has_ext_sg_ctrl   = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_subgroup_size_control")
+    // A device listing VK_KHR_portability_subset (MoltenVK) must enable it (VUID-VkDeviceCreateInfo-pProperties-04451).
+    let has_ext_port_sub  = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_portability_subset")
     if exts_buf != null { os_munmap(exts_buf, exts_mmap_sz) }
 
     // Memory type indices
@@ -1207,6 +1317,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
     // Discover & enable features/capabilities based on chosen Vulkan API version & extensions
     var en_exts: [12]*const u8
     var en_ext_cnt: u32 = 0u32
+    if has_ext_port_sub { en_exts[en_ext_cnt] = "VK_KHR_portability_subset"; en_ext_cnt += 1u32 }
 
     var caps_lo: u64 = GPU_CAP_LO_FMA_F32
     var caps_hi: u64 = 0u64
@@ -1241,6 +1352,19 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
         if gpu_rd32(&q_f10[0], 164) != 0u32 { gpu_wr32(&e_f10[0], 164, 1u32); caps_lo = caps_lo | GPU_CAP_LO_I16 }
     } else {
         use_f2_chain = true
+        // The 1.2+ (BDA) path needs bufferDeviceAddress, vulkanMemoryModel(+DeviceScope) and scalarBlockLayout.
+        // Fall back to the 1.1 descriptor path on 1.2+ devices lacking them unless FICSH_GPU_VK_VERSION forced >= 1.2.
+        if chosen_api >= 12 && req_ver < 12 {
+            var p_f2:  [240]u8; gpu_zero(&p_f2[0], 240);  gpu_wr32(&p_f2[0], 0, 1000059000u32)
+            var p_f12: [208]u8; gpu_zero(&p_f12[0], 208); gpu_wr32(&p_f12[0], 0, 51u32)
+            gpu_wr64(&p_f2[0], 8, (&p_f12[0]) as u64)
+            fn_gf2(chosen_phys, &p_f2[0])
+            if gpu_rd32(&p_f12[0], 168) == 0u32 || gpu_rd32(&p_f12[0], 180) == 0u32 ||
+               gpu_rd32(&p_f12[0], 184) == 0u32 || gpu_rd32(&p_f12[0], 140) == 0u32 {
+                if dbg { gpu_eprint("[ficsh-gpu vulkan] device lacks BDA/memory model/scalar layout; using the Vulkan 1.1 path\n") }
+                chosen_api = 11
+            }
+        }
         // Query SubgroupProperties (+ SubgroupSizeControlProperties if >= 13)
         if fn_gp2 != null {
             var q_p2:   [840]u8; gpu_zero(&q_p2[0], 840);   gpu_wr32(&q_p2[0], 0, 1000059001u32)
@@ -1708,6 +1832,19 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool) -> 
         return false
     }
     gpu_zero(st.vk_trap_rb_ptr, 64)
+
+    if dbg {
+        var dp: [824]u8
+        gpu_zero(&dp[0], 824)
+        fn_gpd(chosen_phys, &dp[0])
+        dp[275] = 0u8
+        gpu_eprint("[ficsh-gpu vulkan] device: ")
+        gpu_eprint(&dp[20])
+        gpu_eprint(", module level 1.")
+        gpu_eprint_u64((chosen_api - 10) as u64)
+        if has_ext_port_sub { gpu_eprint(", portability subset") }
+        gpu_eprint("\n")
+    }
 
     st.backend = GPU_BACKEND_VULKAN
     st.valid = 1
@@ -2238,8 +2375,11 @@ fn gpu_hsa_ensure_staging(st: *GpuRtState, need: i64) -> i64 {
 
 @allow(mem_all)
 fn gpu_hsa_init(st: *GpuRtState, dev_idx: i64) -> bool {
-    var lib = dlopen("/opt/rocm/lib/libhsa-runtime64.so.1", 1i32)
-    if lib == null { lib = dlopen("libhsa-runtime64.so.1", 1i32) }
+    var lib: *void = null as *void
+    when os == "linux" { // ROCr exists only on Linux; soname first so mock/LD_LIBRARY_PATH overrides work
+        lib = dlopen("libhsa-runtime64.so.1", 1i32)
+        if lib == null { lib = dlopen("/opt/rocm/lib/libhsa-runtime64.so.1", 1i32) }
+    }
     if lib == null { return false }
 
     let p_init = dlsym(lib, "hsa_init")
@@ -2536,7 +2676,11 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
 @allow(mem_all)
 fn gpu_cuda_open_driver() -> *void {
     when os == "windows" {
-        return dlopen("nvcuda.dll", 1i32)
+        var wl = win_LoadLibraryExA("nvcuda.dll", null as *void, 0x800u32) // LOAD_LIBRARY_SEARCH_SYSTEM32
+        if wl == null { wl = dlopen("nvcuda.dll", 1i32) }
+        return wl
+    } else when os == "macos" || os == "android" {
+        return null as *void
     } else {
         var lib = dlopen("libcuda.so.1", 1i32)
         if lib == null { lib = dlopen("/usr/lib/x86_64-linux-gnu/libcuda.so.1", 1i32) }
@@ -2933,6 +3077,7 @@ fn gpu_init(dev_idx: i64) -> GpuDevice {
     }
 
     if !ok {
+        if gpu_dbg_on() { gpu_eprint("[ficsh-gpu] gpu_init: no GPU backend could be opened\n") }
         os_munmap(st as *u8, sizeof(GpuRtState))
         return d
     }
