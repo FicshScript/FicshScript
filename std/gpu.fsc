@@ -17,6 +17,7 @@ const GPU_ERR_ALLOC       = -2
 const GPU_ERR_LAUNCH      = -3
 const GPU_ERR_UNSUPPORTED = -4
 const GPU_ERR_COPY        = -5
+const GPU_ERR_CONFIG      = -6
 
 const GPU_BACKEND_NONE       = 0
 const GPU_BACKEND_VULKAN     = 1
@@ -752,6 +753,64 @@ fn gpu_bundle_find_meta_caps(bundle: *const u8, kid: i64, backend_kind: i64, max
 @allow(mem_all)
 fn gpu_bundle_find_meta(bundle: *const u8, kid: i64, backend_kind: i64, max_or_exact_arch: i64) -> *const u8 {
     return gpu_bundle_find_meta_caps(bundle, kid, backend_kind, max_or_exact_arch, ~0u64, ~0u64)
+}
+
+// Launch geometry, resolved once for every backend (gpu_vk_launch, gpu_hsa_launch, gpu_cuda_launch).
+//   * A kernel with @kernel(workgroup = [X, Y, Z]) runs with exactly that workgroup.
+//   * Any other kernel takes cfg.workgroup; a 0 component means "not given": x = 64, y = 1, z = 1.
+//   * cfg.workgroup components that are non-zero must equal the kernel's fixed workgroup (GPU_ERR_CONFIG otherwise).
+//   * cfg.grid components that are 0 mean 1. The grid counts workgroups.
+const GPU_DEFAULT_WG_X: u32 = 64u32
+
+struct GpuGeom {
+    wx: u32,
+    wy: u32,
+    wz: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+}
+
+@allow(mem_all)
+fn gpu_eprint_kernel_name(bundle: *const u8, kid: i64) {
+    let ent = 32 + kid * 24
+    let noff = gpu_rd32(bundle, ent + 16) as i64
+    let nlen = gpu_rd32(bundle, ent + 20) as i64
+    os_write(OS_STDERR, bundle + noff, nlen)
+}
+
+@allow(mem_all)
+fn gpu_rt_resolve_geometry(st: *GpuRtState, bundle: *const u8, kid: i64, meta: *const u8, cfg: *const GpuLaunchCfg, g: *GpuGeom) -> i64 {
+    let _ = st // K4 checks the device's workgroup limits here
+    let fx = gpu_rd32(meta, 32)
+    let cx = cfg.workgroup.x
+    let cy = cfg.workgroup.y
+    let cz = cfg.workgroup.z
+    if fx > 0u32 {
+        let fy = gpu_rd32(meta, 36)
+        let fz = gpu_rd32(meta, 40)
+        if (cx != 0u32 && cx != fx) || (cy != 0u32 && cy != fy) || (cz != 0u32 && cz != fz) {
+            gpu_eprint("std.gpu: launch of kernel '")
+            gpu_eprint_kernel_name(bundle, kid)
+            gpu_eprint("' has cfg.workgroup ")
+            gpu_eprint_u64(cx as u64); gpu_eprint("x"); gpu_eprint_u64(cy as u64); gpu_eprint("x"); gpu_eprint_u64(cz as u64)
+            gpu_eprint(" but the kernel fixes @kernel(workgroup = [")
+            gpu_eprint_u64(fx as u64); gpu_eprint(", "); gpu_eprint_u64(fy as u64); gpu_eprint(", "); gpu_eprint_u64(fz as u64)
+            gpu_eprint("]); pass the same size or 0 to take the kernel's\n")
+            return GPU_ERR_CONFIG
+        }
+        g.wx = fx; g.wy = fy; g.wz = fz
+    } else {
+        g.wx = cx; g.wy = cy; g.wz = cz
+        if g.wx == 0u32 { g.wx = GPU_DEFAULT_WG_X }
+        if g.wy == 0u32 { g.wy = 1u32 }
+        if g.wz == 0u32 { g.wz = 1u32 }
+    }
+    g.gx = cfg.grid.x; g.gy = cfg.grid.y; g.gz = cfg.grid.z
+    if g.gx == 0u32 { g.gx = 1u32 }
+    if g.gy == 0u32 { g.gy = 1u32 }
+    if g.gz == 0u32 { g.gz = 1u32 }
+    return GPU_OK
 }
 
 // --- Native AMD code object selection ---
@@ -2547,21 +2606,16 @@ fn gpu_vk_pipe_grow(st: *GpuRtState) -> bool {
 
 @allow(mem_all)
 fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
+    // wg_x/y/z come from gpu_rt_resolve_geometry: the kernel's fixed workgroup, else cfg.workgroup with defaults.
     let fixed_wx = gpu_rd32(meta, 32)
-    var key_wy = wg_y
-    var key_wz = wg_z
-    var use_wx = wg_x
-    if fixed_wx > 0u32 {
-        use_wx = fixed_wx
-        key_wy = gpu_rd32(meta, 36)
-        key_wz = gpu_rd32(meta, 40)
-    }
+    let key_wy = wg_y
+    let key_wz = wg_z
+    let use_wx = wg_x
 
     var pi: i64 = 0
     while pi < st.vk_pipe_cnt {
         let e = &st.vk_pipes[pi]
-        if e.bundle == bundle && e.kid == kid &&
-           (fixed_wx > 0u32 || (e.wg_x == use_wx && e.wg_y == key_wy && e.wg_z == key_wz)) {
+        if e.bundle == bundle && e.kid == kid && e.wg_x == use_wx && e.wg_y == key_wy && e.wg_z == key_wz {
             *out_pl = e.pl_h
             *out_pipe = e.pipe_h
             *out_dsl = e.dsl_h
@@ -2684,7 +2738,7 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
     gpu_wr32(&cpci[0], 44, 32u32) // stage.stage = VK_SHADER_STAGE_COMPUTE_BIT
     gpu_wr64(&cpci[0], 48, sm_h)
     gpu_wr64(&cpci[0], 56, (bundle + sym_off) as u64)
-    if fixed_wx == 0u32 && st.vk_api_ver >= 13 {
+    if fixed_wx == 0u32 {
         gpu_wr64(&cpci[0], 64, (&spec_info[0]) as u64)
     }
     gpu_wr64(&cpci[0], 72, pl_h)
@@ -2737,23 +2791,14 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
     let meta = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver, st.vk_caps_lo, st.vk_caps_hi)
     if meta == null { return GPU_ERR_UNSUPPORTED }
 
-    let fixed_wx = gpu_rd32(meta, 32)
-    var use_wx = cfg.workgroup.x
-    var use_wy = cfg.workgroup.y
-    var use_wz = cfg.workgroup.z
-    if use_wx == 0u32 { use_wx = 64u32 }
-    if use_wy == 0u32 { use_wy = 1u32 }
-    if use_wz == 0u32 { use_wz = 1u32 }
-    if fixed_wx > 0u32 {
-        use_wx = fixed_wx
-        use_wy = gpu_rd32(meta, 36)
-        use_wz = gpu_rd32(meta, 40)
-    }
+    var geom: GpuGeom
+    let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
+    if grc != GPU_OK { return grc }
 
     var pl_h: u64 = 0u64
     var pipe_h: u64 = 0u64
     var dsl_h: u64 = 0u64
-    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, use_wx, use_wy, use_wz, &pl_h, &pipe_h, &dsl_h)
+    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, geom.wx, geom.wy, geom.wz, &pl_h, &pipe_h, &dsl_h)
     if prc != GPU_OK { return prc }
 
     let pc_size  = gpu_rd32(meta, 16) as i64
@@ -2883,13 +2928,7 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
     }
 
     let fn_disp = st.vk_CmdDispatch as extern fn(u64, u32, u32, u32)
-    var gx = cfg.grid.x
-    var gy = cfg.grid.y
-    var gz = cfg.grid.z
-    if gx == 0u32 { gx = 1u32 }
-    if gy == 0u32 { gy = 1u32 }
-    if gz == 0u32 { gz = 1u32 }
-    fn_disp(st.vk_cmd_buf, gx, gy, gz)
+    fn_disp(st.vk_cmd_buf, geom.gx, geom.gy, geom.gz)
 
     let need_trap_rb = (trap_off >= 0) || trap_in_ssbo
     if need_trap_rb {
@@ -3639,26 +3678,12 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
     let ka_sz    = gpu_rd32(meta, 16) as i64
     let trap_off = (gpu_rd32(meta, 24) as i32) as i64
     let impl_off = (gpu_rd32(meta, 28) as i32) as i64
-    let fixed_wx = gpu_rd32(meta, 32)
 
-    var wg_x = cfg.workgroup.x
-    var wg_y = cfg.workgroup.y
-    var wg_z = cfg.workgroup.z
-    if wg_x == 0u32 { wg_x = 64u32 }
-    if wg_y == 0u32 { wg_y = 1u32 }
-    if wg_z == 0u32 { wg_z = 1u32 }
-    if fixed_wx > 0u32 {
-        wg_x = fixed_wx
-        wg_y = gpu_rd32(meta, 36)
-        wg_z = gpu_rd32(meta, 40)
-    }
-
-    var gx = cfg.grid.x
-    var gy = cfg.grid.y
-    var gz = cfg.grid.z
-    if gx == 0u32 { gx = 1u32 }
-    if gy == 0u32 { gy = 1u32 }
-    if gz == 0u32 { gz = 1u32 }
+    var geom: GpuGeom
+    let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
+    if grc != GPU_OK { return grc }
+    let wg_x = geom.wx; let wg_y = geom.wy; let wg_z = geom.wz
+    let gx = geom.gx; let gy = geom.gy; let gz = geom.gz
 
     var ka_need = ka_sz
     if ka_need < 16 { ka_need = 16 }
@@ -4110,18 +4135,12 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
     let ka_sz    = gpu_rd32(meta, 16) as i64
     let trap_off = (gpu_rd32(meta, 24) as i32) as i64
     let impl_off = (gpu_rd32(meta, 28) as i32) as i64
-    let fixed_wx = gpu_rd32(meta, 32)
 
-    var wg_x = cfg.workgroup.x; var wg_y = cfg.workgroup.y; var wg_z = cfg.workgroup.z
-    if wg_x == 0u32 { wg_x = 64u32 }
-    if wg_y == 0u32 { wg_y = 1u32 }
-    if wg_z == 0u32 { wg_z = 1u32 }
-    if fixed_wx > 0u32 { wg_x = fixed_wx; wg_y = gpu_rd32(meta, 36); wg_z = gpu_rd32(meta, 40) }
-
-    var gx = cfg.grid.x; var gy = cfg.grid.y; var gz = cfg.grid.z
-    if gx == 0u32 { gx = 1u32 }
-    if gy == 0u32 { gy = 1u32 }
-    if gz == 0u32 { gz = 1u32 }
+    var geom: GpuGeom
+    let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
+    if grc != GPU_OK { return grc }
+    let wg_x = geom.wx; let wg_y = geom.wy; let wg_z = geom.wz
+    let gx = geom.gx; let gy = geom.gy; let gz = geom.gz
 
     var ka_need = ka_sz; if ka_need < 16 { ka_need = 16 }
     if gpu_cuda_ensure_kernarg(st, ka_need) != GPU_OK { return GPU_ERR_ALLOC }
