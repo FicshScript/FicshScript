@@ -40,9 +40,16 @@ BRANCH_MNEMONICS = {
     "s_cbranch_vccnz",
     "s_cbranch_execz",
     "s_cbranch_execnz",
+    "s_setpc_b64",
 }
 
-UNCOND_BRANCH_MNEMONICS = {"s_branch"}
+UNCOND_BRANCH_MNEMONICS = {"s_branch", "s_setpc_b64"}
+
+# ficshc relaxes a SOPP branch whose target is beyond the signed 16-bit dword range to LLVM's long-branch form:
+#   s_getpc_b64 s[p:p+1]; [depctr]; s_add_u32 sp, sp, lo; s_addc_u32 sp+1, sp+1, hi; [depctr]; s_setpc_b64 s[p:p+1]
+# resolve_long_branches gives each s_setpc_b64 its target from that sequence (an unconditional CFG edge).
+LONG_BRANCH_MNEMONICS = {"s_setpc_b64"}
+LBR_DEPCTR_MNEMONICS = {"s_waitcnt_depctr", "s_wait_alu"}
 
 ZERO_DST_MNEMONICS = {
     "s_nop",
@@ -339,7 +346,7 @@ def parse_objdump(hsaco_path: str, mcpu: str):
         size = len(words) * 4
         defs, uses = classify_inst_regs(mnem, ops_str)
         target_addr = None
-        if mnem.lower() in BRANCH_MNEMONICS:
+        if mnem.lower() in BRANCH_MNEMONICS and mnem.lower() not in LONG_BRANCH_MNEMONICS:
             simm16 = struct.unpack("<h", struct.pack("<H", words[0] & 0xFFFF))[0]
             target_addr = addr + 4 + simm16 * 4
 
@@ -353,7 +360,54 @@ def parse_objdump(hsaco_path: str, mcpu: str):
             "uses": uses,
             "target": target_addr,
         })
+    for fn_name, insts in funcs.items():
+        resolve_long_branches(fn_name, insts)
     return funcs
+
+
+def _lbr_offset_word(ins):
+    """32-bit offset half of a long-branch s_add_u32/s_addc_u32: its literal, or an inline constant."""
+    if len(ins["words"]) == 2:
+        return ins["words"][1]
+    ops = split_operands(ins["ops"])
+    if len(ops) != 3:
+        raise ValueError(f"0x{ins['addr']:x}: cannot read the offset of '{ins['mnem']} {ins['ops']}'")
+    return int(ops[2].replace("lit(", "").rstrip(")"), 0) & 0xFFFFFFFF
+
+
+def resolve_long_branches(fn_name: str, insts):
+    """Set the target of every s_setpc_b64 from its long-branch sequence; reject any other s_setpc_b64."""
+    for i, ins in enumerate(insts):
+        if ins["mnem"] not in LONG_BRANCH_MNEMONICS:
+            continue
+        err = (f"{fn_name} @ 0x{ins['addr']:x}: s_setpc_b64 is not a long branch "
+               f"(s_getpc_b64; s_add_u32; s_addc_u32; s_setpc_b64 on one SGPR pair)")
+        u = ins["uses"]
+        if len(u) != 2 or u[0][0] != "s" or u[1] != ("s", u[0][1] + 1) or u[0][1] % 2 != 0:
+            raise ValueError(err)
+        p = u[0][1]
+        j = i - 1
+        if j >= 0 and insts[j]["mnem"] in LBR_DEPCTR_MNEMONICS:
+            j -= 1
+        if j < 2:
+            raise ValueError(err)
+        addc, add = insts[j], insts[j - 1]
+        j -= 2
+        if j >= 0 and insts[j]["mnem"] in LBR_DEPCTR_MNEMONICS:
+            j -= 1
+        if j < 0:
+            raise ValueError(err)
+        gp = insts[j]
+        if (gp["mnem"] != "s_getpc_b64" or gp["defs"] != [("s", p), ("s", p + 1)] or
+                add["mnem"] not in ("s_add_u32", "s_add_co_u32") or add["defs"] != [("s", p)] or
+                add["uses"] != [("s", p)] or
+                addc["mnem"] not in ("s_addc_u32", "s_add_co_ci_u32") or addc["defs"] != [("s", p + 1)] or
+                addc["uses"] != [("s", p + 1)]):
+            raise ValueError(err)
+        off = _lbr_offset_word(add) | (_lbr_offset_word(addc) << 32)
+        if off >= 1 << 63:
+            off -= 1 << 64
+        ins["target"] = gp["addr"] + 4 + off
 
 
 def build_cfg(insts):

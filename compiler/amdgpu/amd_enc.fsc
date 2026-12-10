@@ -12,6 +12,7 @@ import core.mem_io
 import core.diag
 import gpu_ir.state as gpu_ir_state
 import gpu_ra.state as gpu_ra_state
+import gpu_ra.verify as gpu_ra_verify
 import amdgpu.isa_tables
 
 when os == "linux" && arch == "x86_64" {
@@ -27,7 +28,14 @@ when os == "linux" && arch == "x86_64" {
 struct AmdBranchPatch {
     code_off: i64, // byte offset inside fn code buffer of SOPP word
     target_bb: i64,
+    op: i64,       // AmdOp.S_BRANCH .. AmdOp.S_CBRANCH_EXECNZ
+    grow: i64,     // bytes added when relaxed to the long s_getpc/s_setpc form (0 = short SOPP branch)
 }
+
+// SGPR pair the driver asks the RA to keep free when a kernel needs long branches and no instruction-free pair
+// exists (re-run). It lies below the RA's hard-coded temp window s94..s101 and the watchdog counter s97 on every
+// generation, and below the 102 (gfx9) / 106 (gfx10+) addressable SGPRs.
+const AMD_LBR_RESV_SGPR = 92
 
 @inline(always)
 fn amd_try_inline_const_i32(val: i64) -> i64 {
@@ -102,6 +110,17 @@ fn amd_encode_inst(inst: *GpuMirInst, fi: i64, arch_idx: i64, isa_gen: i64, has_
             buf_u32(b, w)
             return
         }
+        if op == AmdOp.S_GETPC_B64 {
+            // No source operand: ssrc0 is encoded as 0 (as llvm-mc does)
+            buf_u32(b, (0x17D << 23) | ((inst.dst & 0x7F) << 16) | (hw << 8))
+            return
+        }
+        if op == AmdOp.S_SETPC_B64 {
+            // No destination operand: sdst is encoded as 0
+            let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val, isa_gen, fi)
+            buf_u32(b, (0x17D << 23) | (hw << 8) | s0)
+            return
+        }
         let sdst = inst.dst & 0x7F
         let s0 = amd_encode_src(inst.sk0, inst.s0, &has_lit, &lit_val, isa_gen, fi)
         let w = (0x17D << 23) | (sdst << 16) | (hw << 8) | s0
@@ -141,6 +160,8 @@ fn amd_encode_inst(inst: *GpuMirInst, fi: i64, arch_idx: i64, isa_gen: i64, has_
                 *patch_cnt = pi + 1
                 patches[pi].code_off = b.len - base_off
                 patches[pi].target_bb = inst.imm
+                patches[pi].op = op
+                patches[pi].grow = 0
             } else {
                 gpu_ice("AMD encoder", fi, "branch patch overflow")
             }
@@ -368,9 +389,321 @@ fn amd_encode_inst(inst: *GpuMirInst, fi: i64, arch_idx: i64, isa_gen: i64, has_
     gpu_ice("AMD encoder", fi, "unsupported encoding format")
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Long branches (K21). A SOPP branch reaches -32768..32767 dwords. A branch whose target is further away becomes
+//     s_getpc_b64 s[P:P+1]; s_add_u32 sP, sP, lo32; s_addc_u32 sP+1, sP+1, hi32; s_setpc_b64 s[P:P+1]
+// and a conditional one an inverted short s_cbranch over that sequence: the form LLVM's
+// SIInstrInfo::insertIndirectBranch emits. Both offsets are always 32-bit literals, so the sequence has a fixed size.
+// Like LLVM's branch relaxation this runs after the wait/hazard pass. The sequence is SALU-only, sits where the branch
+// was (the wait pass already drained every counter before a branch), and its SGPR pair is touched by no other
+// instruction, so no VALU ever reads it and no existing hazard mitigation changes.
+
+// LLVM flushes SGPR writes (depctr_sa_sdst(0)) after s_getpc and before s_setpc where the gfx11 wave64
+// VALU-mask-write hazard or the gfx12 VALU-read-SGPR hazard exists.
+@inline(always)
+fn amd_lbr_depctr(isa_gen: i64, wave_size: i64) -> bool {
+    return isa_gen == 12 || (isa_gen == 11 && wave_size > 32)
+}
+
+// Bytes of the unconditional long sequence (s_getpc 4, s_add 8, s_addc 8, s_setpc 4, optional 2 x depctr 4).
+fn amd_lbr_seq_bytes(isa_gen: i64, wave_size: i64) -> i64 {
+    if amd_lbr_depctr(isa_gen, wave_size) { return 32 }
+    return 24
+}
+
+fn amd_lbr_inv_op(op: i64) -> i64 {
+    if op == AmdOp.S_CBRANCH_SCC0 { return AmdOp.S_CBRANCH_SCC1 }
+    if op == AmdOp.S_CBRANCH_SCC1 { return AmdOp.S_CBRANCH_SCC0 }
+    if op == AmdOp.S_CBRANCH_VCCZ { return AmdOp.S_CBRANCH_VCCNZ }
+    if op == AmdOp.S_CBRANCH_VCCNZ { return AmdOp.S_CBRANCH_VCCZ }
+    if op == AmdOp.S_CBRANCH_EXECZ { return AmdOp.S_CBRANCH_EXECNZ }
+    return AmdOp.S_CBRANCH_EXECZ
+}
+
+// getpc_off / tgt_off: kernel-relative byte offsets of the s_getpc_b64 and of the branch target.
+fn amd_lbr_emit_seq(b: *Buf, isa_gen: i64, wave_size: i64, p: i64, getpc_off: i64, tgt_off: i64) {
+    let rel = tgt_off - (getpc_off + 4) // s_getpc_b64 yields the address of the instruction after it
+    let dep = amd_lbr_depctr(isa_gen, wave_size)
+    var dimm: i64 = 0xFF9E
+    if isa_gen == 10 { dimm = 0xFF1E }
+    let depw = (0x17F << 23) | (amd_op_hw_gen(AmdOp.S_WAITCNT_DEPCTR, isa_gen) << 16) | dimm
+    buf_u32(b, (0x17D << 23) | (p << 16) | (amd_op_hw_gen(AmdOp.S_GETPC_B64, isa_gen) << 8))
+    if dep { buf_u32(b, depw) }
+    buf_u32(b, (2 << 30) | (amd_op_hw_gen(AmdOp.S_ADD_U32, isa_gen) << 23) | (p << 16) | (255 << 8) | p)
+    buf_u32(b, rel & 0xFFFFFFFF)
+    buf_u32(b, (2 << 30) | (amd_op_hw_gen(AmdOp.S_ADDC_U32, isa_gen) << 23) | ((p + 1) << 16) | (255 << 8) | (p + 1))
+    buf_u32(b, (rel >> 32) & 0xFFFFFFFF)
+    if dep { buf_u32(b, depw) }
+    buf_u32(b, (0x17D << 23) | (amd_op_hw_gen(AmdOp.S_SETPC_B64, isa_gen) << 8) | p)
+}
+
+fn amd_lbr_mark(used: *u64, top: *i64, kind: i64, reg: i64, width: i64, max_sgprs: i64) {
+    if kind != GOP_PHYS_S || reg < 0 || reg >= max_sgprs { return } // vcc, m0/null, exec, gfx9 flat_scratch/xnack
+    var w = width
+    if w < 1 { w = 1 }
+    var r = reg
+    while r < reg + w && r < 128 {
+        used[r >> 6] = used[r >> 6] | (1u64 << ((r & 63) as u64))
+        r += 1
+    }
+    if reg + w > top[0] { top[0] = reg + w }
+}
+
+@inline(always)
+fn amd_lbr_used(used: *const u64, r: i64) -> bool {
+    return (used[r >> 6] & (1u64 << ((r & 63) as u64))) != 0u64
+}
+
+// First SGPR of a pair that no instruction reads or writes (so it holds no live value at any point, in wave32 and
+// wave64), or -1. The pair is placed above every touched SGPR and the ABI SGPRs, 4-aligned so even a 128-bit
+// operand below it cannot reach it. resv >= 0: the pair the RA kept free on a re-run; it must be untouched.
+fn amd_lbr_pick_sgpr(f: *GpuMirFn, fi: i64, max_sgprs: i64, resv: i64) -> i64 {
+    var used: [2]u64
+    var top: i64 = 0
+    amd_lbr_mark(&used[0], &top, GOP_PHYS_S, 0, f.user_sgprs + f.sys_sgprs, max_sgprs)
+    let ws = f.wave_size
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let inst = &f.insts[idx]
+            var dw = gv_op_dst_width_gen(inst.op, ws)
+            if (inst.aux == 2 || inst.aux == 4) && inst.aux > dw { dw = inst.aux }
+            amd_lbr_mark(&used[0], &top, inst.dst_kind, inst.dst, dw, max_sgprs)
+            amd_lbr_mark(&used[0], &top, inst.dst2_kind, inst.dst2, 2, max_sgprs)
+            amd_lbr_mark(&used[0], &top, inst.sk0, inst.s0, gv_op_src_width_gen(inst, 0, ws), max_sgprs)
+            amd_lbr_mark(&used[0], &top, inst.sk1, inst.s1, gv_op_src_width_gen(inst, 1, ws), max_sgprs)
+            amd_lbr_mark(&used[0], &top, inst.sk2, inst.s2, gv_op_src_width_gen(inst, 2, ws), max_sgprs)
+            idx = inst.next
+        }
+        b += 1
+    }
+    if resv >= 0 {
+        if resv + 2 > max_sgprs || amd_lbr_used(&used[0], resv) || amd_lbr_used(&used[0], resv + 1) {
+            gpu_ice("AMD encoder", fi, "the SGPR pair reserved for long branches is used by another instruction")
+        }
+        return resv
+    }
+    let p = align_up(top, 4)
+    if p + 2 <= max_sgprs { return p }
+    return -1
+}
+
+@inline(always)
+fn amd_lbr_scc_reader(op: i64) -> bool {
+    return op == AmdOp.S_ADDC_U32 || op == AmdOp.S_SUBB_U32 || op == AmdOp.S_CSELECT_B32 ||
+           op == AmdOp.S_CBRANCH_SCC0 || op == AmdOp.S_CBRANCH_SCC1
+}
+
+fn amd_lbr_scc_writer(op: i64) -> bool {
+    if op < 0 || op >= AMD_OP_COUNT { return false }
+    let fmt = amd_op_fmt(op)
+    if fmt == AMD_FMT_SOPC { return true }
+    if fmt == AMD_FMT_SOP2 { return op != AmdOp.S_CSELECT_B32 && op != AmdOp.S_MUL_I32 }
+    return op == AmdOp.S_NOT_B32 || op == AmdOp.S_BCNT1_I32_B64 ||
+           op == AmdOp.S_AND_SAVEEXEC_B32 || op == AmdOp.S_OR_SAVEEXEC_B32 ||
+           op == AmdOp.S_AND_SAVEEXEC_B64 || op == AmdOp.S_OR_SAVEEXEC_B64
+}
+
+// live[b] = 1 when SCC may be read on some path from block b's entry before it is written. Successors follow the
+// encoded layout: every branch in the block, plus the next block unless the block ends in s_branch or s_endpgm.
+fn amd_lbr_scc_live_in(f: *GpuMirFn) -> *u8 {
+    let n = f.bb_cnt
+    let gen  = mmap_alloc_buf(n + 1, 1)
+    let kill = mmap_alloc_buf(n + 1, 1)
+    let live = mmap_alloc_buf(n + 1, 1)
+    var b: i64 = 0
+    while b < n {
+        var idx = f.bbs[b].head
+        while idx >= 0 {
+            let op = f.insts[idx].op
+            if amd_lbr_scc_reader(op) { gen[b] = 1u8; break }
+            if amd_lbr_scc_writer(op) { kill[b] = 1u8; break }
+            idx = f.insts[idx].next
+        }
+        b += 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        b = n - 1
+        while b >= 0 {
+            if live[b] == 0u8 {
+                var lv = gen[b] != 0u8
+                if !lv && kill[b] == 0u8 {
+                    var falls = true
+                    var idx = f.bbs[b].head
+                    while idx >= 0 {
+                        let op = f.insts[idx].op
+                        if op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ {
+                            let t = f.insts[idx].imm
+                            if t >= 0 && t < n && live[t] != 0u8 { lv = true }
+                        }
+                        falls = !(op == AmdOp.S_BRANCH || op == AmdOp.S_ENDPGM)
+                        idx = f.insts[idx].next
+                    }
+                    if falls && b + 1 < n && live[b + 1] != 0u8 { lv = true }
+                }
+                if lv { live[b] = 1u8; changed = true }
+            }
+            b -= 1
+        }
+    }
+    sys_munmap(gen, align_up(n + 1, 4096))
+    sys_munmap(kill, align_up(n + 1, 4096))
+    return live
+}
+
+// Block start offsets after relaxation: each block moves by the growth of every branch encoded before it.
+fn amd_lbr_remap_bbs(old_bb: *const i64, new_bb: *i64, nbb: i64, patches: *const AmdBranchPatch, patch_cnt: i64) {
+    var c: i64 = 0
+    var acc: i64 = 0
+    var b: i64 = 0
+    while b < nbb {
+        let x = old_bb[b]
+        while c < patch_cnt && patches[c].code_off < x { acc += patches[c].grow; c += 1 }
+        new_bb[b] = x + acc
+        b += 1
+    }
+}
+
+// Relaxes the out-of-range branches (all of them under --debug-gpu=long-branch) and rebuilds the kernel's code.
+// Returns false when no free SGPR pair exists (the driver re-runs the kernel with AMD_LBR_RESV_SGPR reserved).
+fn amd_lbr_relax(f: *GpuMirFn, fi: i64, arch_idx: i64, isa_gen: i64, out_code: *Buf, base_off: i64, inst_off: *i64,
+                 patches: *AmdBranchPatch, patch_cnt: i64, force_long: bool, resv_sgpr: i64) -> bool {
+    let seq = amd_lbr_seq_bytes(isa_gen, f.wave_size)
+    let nbb = f.bb_cnt
+    let old_bb = mmap_alloc_buf(nbb + 1, sizeof(i64)) as *i64
+    let new_bb = mmap_alloc_buf(nbb + 1, sizeof(i64)) as *i64
+    var b: i64 = 0
+    while b < nbb { old_bb[b] = f.bbs[b].byte_off; b += 1 }
+
+    // Monotone fixpoint: a branch only goes short -> long, so this ends after at most patch_cnt + 1 rounds. Each
+    // round measures every short branch in the layout of the previous round (grow -1 = turns long this round); the
+    // final round changes nothing, so new_bb matches the final sizes.
+    var changed = true
+    while changed {
+        changed = false
+        amd_lbr_remap_bbs(old_bb, new_bb, nbb, patches, patch_cnt)
+        var acc: i64 = 0
+        var pi: i64 = 0
+        while pi < patch_cnt {
+            if patches[pi].grow == 0 {
+                let np = patches[pi].code_off + acc
+                let dw = (new_bb[patches[pi].target_bb] - (np + 4)) >> 2
+                if force_long || dw < -32768 || dw > 32767 { patches[pi].grow = -1; changed = true }
+            } else {
+                acc += patches[pi].grow
+            }
+            pi += 1
+        }
+        pi = 0
+        while pi < patch_cnt {
+            if patches[pi].grow < 0 {
+                if patches[pi].op == AmdOp.S_BRANCH { patches[pi].grow = seq - 4 } else { patches[pi].grow = seq }
+            }
+            pi += 1
+        }
+    }
+
+    let max_sgprs = AMD_ARCH_TABLE[arch_idx].max_sgprs
+    let p = amd_lbr_pick_sgpr(f, fi, max_sgprs, resv_sgpr)
+    if p < 0 {
+        sys_munmap(old_bb as *u8, align_up((nbb + 1) * sizeof(i64), 4096))
+        sys_munmap(new_bb as *u8, align_up((nbb + 1) * sizeof(i64), 4096))
+        return false
+    }
+
+    // s_add_u32/s_addc_u32 overwrite SCC on the taken path: SCC must be dead at every far target.
+    let live = amd_lbr_scc_live_in(f)
+    var pi: i64 = 0
+    while pi < patch_cnt {
+        if patches[pi].grow > 0 && live[patches[pi].target_bb] != 0u8 {
+            gpu_ice("AMD encoder", fi, "a long branch would overwrite SCC that is live into its target block")
+        }
+        pi += 1
+    }
+    sys_munmap(live, align_up(nbb + 1, 4096))
+
+    // Rebuild the code: copy the bytes between branches, re-emit every branch in its final form.
+    let old_len = out_code.len - base_off
+    let old = mmap_alloc_buf(old_len + 4, 1)
+    mem_copy(old, out_code.data + base_off, old_len)
+    out_code.len = base_off
+    var src: i64 = 0
+    var total_grow: i64 = 0
+    var lcnt: i64 = 0
+    pi = 0
+    while pi < patch_cnt {
+        let co = patches[pi].code_off
+        buf_bytes(out_code, old + src, co - src)
+        let np = out_code.len - base_off
+        if np != co + total_grow { gpu_ice("AMD encoder", fi, "long-branch layout mismatch") }
+        let tgt = new_bb[patches[pi].target_bb]
+        if patches[pi].grow == 0 {
+            let dw = (tgt - (np + 4)) >> 2
+            if dw < -32768 || dw > 32767 { gpu_ice("AMD encoder", fi, "short branch out of range after relaxation") }
+            let old_w = ((old + co) as *const u32)[0] as i64
+            buf_u32(out_code, (old_w & (~0xFFFF)) | (dw & 0xFFFF))
+        } else {
+            var gp = np
+            if patches[pi].op != AmdOp.S_BRANCH {
+                let inv = amd_lbr_inv_op(patches[pi].op)
+                buf_u32(out_code, (0x17F << 23) | (amd_op_hw_gen(inv, isa_gen) << 16) | ((seq >> 2) & 0xFFFF))
+                gp = np + 4
+            }
+            amd_lbr_emit_seq(out_code, isa_gen, f.wave_size, p, gp, tgt)
+            lcnt += 1
+        }
+        total_grow += patches[pi].grow
+        src = co + 4
+        pi += 1
+    }
+    buf_bytes(out_code, old + src, old_len - src)
+    if out_code.len - base_off != old_len + total_grow { gpu_ice("AMD encoder", fi, "long-branch size mismatch") }
+    sys_munmap(old, align_up(old_len + 4, 4096))
+
+    b = 0
+    while b < nbb { f.bbs[b].byte_off = new_bb[b]; b += 1 }
+    if inst_off != null {
+        // [start, end) of each instruction moves by the growth of the branches encoded before that offset
+        var c0: i64 = 0
+        var a0: i64 = 0
+        var c1: i64 = 0
+        var a1: i64 = 0
+        b = 0
+        while b < nbb {
+            var idx = f.bbs[b].head
+            while idx >= 0 {
+                let s = inst_off[2 * idx]
+                let e = inst_off[2 * idx + 1]
+                while c0 < patch_cnt && patches[c0].code_off < s { a0 += patches[c0].grow; c0 += 1 }
+                while c1 < patch_cnt && patches[c1].code_off < e { a1 += patches[c1].grow; c1 += 1 }
+                inst_off[2 * idx] = s + a0
+                inst_off[2 * idx + 1] = e + a1
+                idx = f.insts[idx].next
+            }
+            b += 1
+        }
+    }
+    f.lbr_cnt = lcnt
+    f.lbr_sgpr = p
+    var need_s = align_up(p + 2, 8)
+    if need_s > max_sgprs { need_s = max_sgprs }
+    if need_s > f.max_sgpr_used { f.max_sgpr_used = need_s }
+
+    sys_munmap(old_bb as *u8, align_up((nbb + 1) * sizeof(i64), 4096))
+    sys_munmap(new_bb as *u8, align_up((nbb + 1) * sizeof(i64), 4096))
+    return true
+}
+
 // inst_off (optional, --debug-gpu=asm): receives each MIR instruction's [start, end) byte offsets from the
 // kernel entry at [2*idx] and [2*idx+1].
-fn amd_encode_fn_arch(f: *GpuMirFn, fi: i64, arch_idx: i64, isa_gen: i64, arch_num: i64, out_code: *Buf, inst_off: *i64) {
+// resv_sgpr: -1, or the SGPR pair the RA kept free for long branches (re-run after a false return).
+// Returns false only when the kernel needs long branches and no SGPR pair is free; out_code is then left truncated
+// to its length on entry.
+fn amd_encode_fn_arch(f: *GpuMirFn, fi: i64, arch_idx: i64, isa_gen: i64, arch_num: i64, out_code: *Buf, inst_off: *i64,
+                      resv_sgpr: i64) -> bool {
     let base_off = out_code.len
     var patch_cap = f.inst_cnt + 64
     let patches = mmap_alloc_buf(patch_cap, sizeof(AmdBranchPatch)) as *AmdBranchPatch
@@ -390,25 +723,34 @@ fn amd_encode_fn_arch(f: *GpuMirFn, fi: i64, arch_idx: i64, isa_gen: i64, arch_n
         b += 1
     }
 
-    // Patch all SOPP relative branch targets
+    let force_long = (g_gpu_debug_flags & GPU_DBG_LONG_BRANCH) != 0
+    var need_long = force_long && patch_cnt > 0
     var pi: i64 = 0
-    while pi < patch_cnt {
-        let p_off = patches[pi].code_off
-        let t_bb = patches[pi].target_bb
-        let t_off = f.bbs[t_bb].byte_off
-        let dwords = (t_off - (p_off + 4)) >> 2
-        if dwords < -32768 || dwords > 32767 {
-            var tgt: [64]u8
-            let tn = gpu_msg_put(&tgt[0], 64, 0, "amd:")
-            let _tn2 = gpu_msg_put(&tgt[0], 64, tn, amd_arch_name(arch_idx))
-            gpu_die_at(fi, 0, &tgt[0], "kernel is too large for the AMD branch encoding: a jump would span more than 32768 instruction words; split it into several kernels, or reduce unrolling and inlining")
-        }
-        let abs_off = base_off + p_off
-        let cur_p = (out_code.data + abs_off) as *u32
-        let old_w = cur_p[0] as i64
-        buf_patch32(out_code, abs_off, (old_w & (~0xFFFF)) | (dwords & 0xFFFF))
+    while pi < patch_cnt && !need_long {
+        let dwords = (f.bbs[patches[pi].target_bb].byte_off - (patches[pi].code_off + 4)) >> 2
+        if dwords < -32768 || dwords > 32767 { need_long = true }
         pi += 1
     }
 
+    var ok = true
+    if need_long {
+        ok = amd_lbr_relax(f, fi, arch_idx, isa_gen, out_code, base_off, inst_off, patches, patch_cnt, force_long, resv_sgpr)
+        if !ok { out_code.len = base_off }
+    } else {
+        // Every branch fits a SOPP word: patch in place
+        pi = 0
+        while pi < patch_cnt {
+            let p_off = patches[pi].code_off
+            let t_off = f.bbs[patches[pi].target_bb].byte_off
+            let dwords = (t_off - (p_off + 4)) >> 2
+            let abs_off = base_off + p_off
+            let cur_p = (out_code.data + abs_off) as *u32
+            let old_w = cur_p[0] as i64
+            buf_patch32(out_code, abs_off, (old_w & (~0xFFFF)) | (dwords & 0xFFFF))
+            pi += 1
+        }
+    }
+
     sys_munmap(patches as *u8, align_up(patch_cap * sizeof(AmdBranchPatch), 4096))
+    return ok
 }

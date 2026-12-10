@@ -16,6 +16,7 @@ import core.diag
 import gpu_ra.state as gpu_ra_state
 import gpu_ra.verify as gpu_ra_verify
 import amdgpu.isa_tables
+import amdgpu.amd_enc
 import gpu_ir.asm_text
 
 when os == "linux" && arch == "x86_64" {
@@ -170,6 +171,72 @@ fn amd_asm_operands(b: *Buf, f: *const GpuMirFn, inst: *const GpuMirInst, isa_ge
     }
 }
 
+// Ends a listing line started at ls with the "// offset: dwords" comment, like llvm-objdump.
+fn amd_asm_words(b: *Buf, ls: i64, code: *const u8, code_len: i64, off: i64, end: i64) {
+    at_pad(b, ls, 56); at_cstr(b, "// "); at_hexw(b, off as u64, 6, true); at_ch(b, ':' as i64)
+    var p = off
+    while p + 4 <= end && p + 4 <= code_len {
+        at_ch(b, ' ' as i64)
+        at_hexw(b, ((code + p) as *const u32)[0] as u64, 8, true)
+        p += 4
+    }
+    at_ch(b, '\n' as i64)
+}
+
+// One line per machine instruction of a relaxed branch (amd_lbr_relax): [inverted s_cbranch over the sequence]
+// s_getpc_b64, [depctr], s_add_u32, s_addc_u32, [depctr], s_setpc_b64.
+fn amd_asm_long_branch(b: *Buf, f: *const GpuMirFn, inst: *const GpuMirInst, isa_gen: i64, wave: i64,
+                       code: *const u8, code_len: i64, off: i64) {
+    let p = f.lbr_sgpr
+    let seq = amd_lbr_seq_bytes(isa_gen, f.wave_size) // the encoder's wave size decides the sequence
+    let dep = amd_lbr_depctr(isa_gen, f.wave_size)
+    var o = off
+    var ls = b.len
+    if inst.op != AmdOp.S_BRANCH {
+        at_cstr(b, "    "); at_cstr(b, amd_op_mnem(amd_lbr_inv_op(inst.op), isa_gen))
+        at_cstr(b, " (+"); at_hex(b, (off + 4 + seq) as u64); at_cstr(b, ") ; skips the long branch")
+        amd_asm_words(b, ls, code, code_len, o, o + 4)
+        o += 4
+    }
+    ls = b.len
+    at_cstr(b, "    "); at_cstr(b, amd_op_mnem(AmdOp.S_GETPC_B64, isa_gen)); at_ch(b, ' ' as i64)
+    amd_asm_reg(b, GOP_PHYS_S, p, 2, isa_gen, wave)
+    amd_asm_words(b, ls, code, code_len, o, o + 4)
+    o += 4
+    var k: i64 = 0
+    while k < 2 {
+        if k == 0 && dep {
+            ls = b.len
+            at_cstr(b, "    "); at_cstr(b, amd_op_mnem(AmdOp.S_WAITCNT_DEPCTR, isa_gen)); at_cstr(b, " 0xff9e")
+            amd_asm_words(b, ls, code, code_len, o, o + 4)
+            o += 4
+        }
+        ls = b.len
+        var aop = AmdOp.S_ADD_U32
+        if k == 1 { aop = AmdOp.S_ADDC_U32 }
+        at_cstr(b, "    "); at_cstr(b, amd_op_mnem(aop, isa_gen)); at_ch(b, ' ' as i64)
+        amd_asm_reg(b, GOP_PHYS_S, p + k, 1, isa_gen, wave); at_cstr(b, ", ")
+        amd_asm_reg(b, GOP_PHYS_S, p + k, 1, isa_gen, wave); at_cstr(b, ", ")
+        if o + 8 <= code_len { at_hex(b, ((code + o + 4) as *const u32)[0] as u64) }
+        amd_asm_words(b, ls, code, code_len, o, o + 8)
+        o += 8
+        k += 1
+    }
+    if dep {
+        ls = b.len
+        at_cstr(b, "    "); at_cstr(b, amd_op_mnem(AmdOp.S_WAITCNT_DEPCTR, isa_gen)); at_cstr(b, " 0xff9e")
+        amd_asm_words(b, ls, code, code_len, o, o + 4)
+        o += 4
+    }
+    ls = b.len
+    at_cstr(b, "    "); at_cstr(b, amd_op_mnem(AmdOp.S_SETPC_B64, isa_gen)); at_ch(b, ' ' as i64)
+    amd_asm_reg(b, GOP_PHYS_S, p, 2, isa_gen, wave)
+    let t = inst.imm
+    at_cstr(b, " ; BB"); at_dec(b, t)
+    if t >= 0 && t < f.bb_cnt { at_cstr(b, " (+"); at_hex(b, f.bbs[t].byte_off as u64); at_ch(b, ')' as i64) }
+    amd_asm_words(b, ls, code, code_len, o, o + 4)
+}
+
 // Print one kernel for one AMD target. code/code_len: the final (patched) bytes; inst_off: per-inst offsets.
 fn amd_asm_print_fn(kname: *const u8, klen: i64, arch_idx: i64, f: *GpuMirFn, code: *const u8, code_len: i64, inst_off: *const i64) {
     let arch = &AMD_ARCH_TABLE[arch_idx]
@@ -188,23 +255,19 @@ fn amd_asm_print_fn(kname: *const u8, klen: i64, arch_idx: i64, f: *GpuMirFn, co
         var idx = f.bbs[bi].head
         while idx >= 0 {
             let inst = &f.insts[idx]
-            let ls = b.len
-            at_cstr(&b, "    "); at_cstr(&b, amd_op_mnem(inst.op, isa_gen))
-            let ms = b.len
-            at_ch(&b, ' ' as i64)
-            amd_asm_operands(&b, f, inst, isa_gen, wave)
-            if b.len == ms + 1 { b.len = ms }
-            // "// offset: dwords" comment, like llvm-objdump
             let off = inst_off[2 * idx]
             let end = inst_off[2 * idx + 1]
-            at_pad(&b, ls, 56); at_cstr(&b, "// "); at_hexw(&b, off as u64, 6, true); at_ch(&b, ':' as i64)
-            var p = off
-            while p + 4 <= end && p + 4 <= code_len {
+            if inst.op >= AmdOp.S_BRANCH && inst.op <= AmdOp.S_CBRANCH_EXECNZ && end - off > 4 && f.lbr_sgpr >= 0 {
+                amd_asm_long_branch(&b, f, inst, isa_gen, wave, code, code_len, off)
+            } else {
+                let ls = b.len
+                at_cstr(&b, "    "); at_cstr(&b, amd_op_mnem(inst.op, isa_gen))
+                let ms = b.len
                 at_ch(&b, ' ' as i64)
-                at_hexw(&b, ((code + p) as *const u32)[0] as u64, 8, true)
-                p += 4
+                amd_asm_operands(&b, f, inst, isa_gen, wave)
+                if b.len == ms + 1 { b.len = ms }
+                amd_asm_words(&b, ls, code, code_len, off, end)
             }
-            at_ch(&b, '\n' as i64)
             idx = inst.next
         }
         bi += 1

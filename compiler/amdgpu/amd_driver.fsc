@@ -329,25 +329,50 @@ fn amd_emit_program() {
                 ki += 1
                 continue
             }
+            // A kernel whose long branches find no free SGPR pair is compiled once more with
+            // AMD_LBR_RESV_SGPR kept out of the register allocator (only such kernels pay for a reservation).
             var mir: GpuMirFn
-            amd_isel_fn(kfi, arch_idx, &mir, &abis[out_ki])
-            gpu_mir_verify_pre_ra(kfi, &mir)
-            let vcap = amd_kernel_vgpr_cap(kfi, arch_idx)
-            td.max_vgprs = vcap
-            gpu_ra_alloc(&mir, &td)
-            if mir.max_vgpr_used > vcap {
-                gpu_die_at(kfi, 0, amd_arch_name(arch_idx), "kernel does not fit in VGPR cap from @kernel(workgroup/max_threads/min_blocks/max_regs)")
+            var vcap: i64 = 0
+            var lbr_resv: i64 = -1
+            let want_asm = (g_gpu_debug_flags & GPU_DBG_ASM) != 0
+            var ioff: *i64 = null as *i64
+            var ioff_n: i64 = 0
+            while true {
+                amd_isel_fn(kfi, arch_idx, &mir, &abis[out_ki])
+                gpu_mir_verify_pre_ra(kfi, &mir)
+                if lbr_resv < 0 { vcap = amd_kernel_vgpr_cap(kfi, arch_idx) }
+                td.max_vgprs = vcap
+                td.sgpr_resv_p1 = lbr_resv + 1
+                gpu_ra_alloc(&mir, &td)
+                if mir.max_vgpr_used > vcap {
+                    gpu_die_at(kfi, 0, amd_arch_name(arch_idx), "kernel does not fit in VGPR cap from @kernel(workgroup/max_threads/min_blocks/max_regs)")
+                }
+                mir.est_occupancy = amd_waves_for_vgprs(arch_idx, mir.max_vgpr_used)
+                if g_opt_level >= 2 && g_gpu_sched_mode == GPU_SCHED_TUNED {
+                    amd_schedule_fn(&mir, arch.isa_gen)
+                }
+                amd_insert_waits_and_hazards(&mir, arch.isa_gen)
+                gpu_mir_verify_post_ra(kfi, &mir)
+
+                buf_init(&code_bufs[out_ki], 256)
+                if want_asm {
+                    ioff_n = 2 * mir.inst_cnt + 2
+                    ioff = mmap_alloc_buf(ioff_n, sizeof(i64)) as *i64
+                }
+                if amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[out_ki], ioff, lbr_resv) {
+                    break
+                }
+                if lbr_resv >= 0 { gpu_ice("AMD driver", kfi, "no SGPR pair for long branches after reserving one") }
+                if want_asm { sys_munmap(ioff as *u8, align_up(ioff_n * sizeof(i64), 4096)) }
+                sys_munmap(code_bufs[out_ki].data, code_bufs[out_ki].cap)
+                gmir_fn_free(&mir)
+                amd_abi_free(&abis[out_ki])
+                lbr_resv = AMD_LBR_RESV_SGPR
             }
-            mir.est_occupancy = amd_waves_for_vgprs(arch_idx, mir.max_vgpr_used)
             let lim_mw = gpu_lim_note_regs(kfi, GPU_LIM_FAM_AMD, arch_idx, 0, mir.max_vgpr_used)
             var kmax_wg = gpu_kernel_wg_bound(kfi)
             if kmax_wg <= 0 { kmax_wg = lim_mw }
             else if lim_mw > 0 && lim_mw < kmax_wg { kmax_wg = lim_mw }
-            if g_opt_level >= 2 && g_gpu_sched_mode == GPU_SCHED_TUNED {
-                amd_schedule_fn(&mir, arch.isa_gen)
-            }
-            amd_insert_waits_and_hazards(&mir, arch.isa_gen)
-            gpu_mir_verify_post_ra(kfi, &mir)
             if (g_gpu_debug_flags & GPU_DBG_VERIFY) != 0 {
                 eprint_cstr("[gpu-verify] fn "); eprint_str(g_funcs[kfi].name_ptr, g_funcs[kfi].name_len)
                 eprint_cstr(" amd:"); eprint_cstr(amd_arch_name(arch_idx)); eprint_cstr(": MIR ok (pre-RA, post-RA)\n")
@@ -366,17 +391,18 @@ fn amd_emit_program() {
                 eprint_cstr(" est_occ="); eprint_i64(mir.est_occupancy)
                 eprint_cstr(" vgpr_cap="); eprint_i64(vcap)
                 eprint_cstr(" max_wg="); eprint_i64(kmax_wg)
+                if mir.lbr_cnt > 0 {
+                    eprint_cstr(" long_branches="); eprint_i64(mir.lbr_cnt)
+                    eprint_cstr(" long_branch_sgprs=s["); eprint_i64(mir.lbr_sgpr); eprint_cstr(":"); eprint_i64(mir.lbr_sgpr + 1)
+                    eprint_cstr("]")
+                    if lbr_resv >= 0 { eprint_cstr(" (reserved)") }
+                }
                 eprint_cstr("\n")
             }
 
-            buf_init(&code_bufs[out_ki], 256)
-            if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
-                let ioff = mmap_alloc_buf(2 * mir.inst_cnt + 2, sizeof(i64)) as *i64
-                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[out_ki], ioff)
+            if want_asm {
                 amd_asm_print_fn(name_bufs + ki * 256, name_lens[ki], arch_idx, &mir, code_bufs[out_ki].data, code_bufs[out_ki].len, ioff)
-                sys_munmap(ioff as *u8, align_up((2 * mir.inst_cnt + 2) * sizeof(i64), 4096))
-            } else {
-                amd_encode_fn_arch(&mir, kfi, arch_idx, arch.isa_gen, arch.arch_num, &code_bufs[out_ki], null as *i64)
+                sys_munmap(ioff as *u8, align_up(ioff_n * sizeof(i64), 4096))
             }
 
             let nptr = name_bufs + ki * 256

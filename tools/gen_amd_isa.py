@@ -336,6 +336,10 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
     if fmt == "SOP1":
         if op["name"] == "S_BARRIER_SIGNAL":
             sdst, ssrc0 = 0, 193
+        elif op["name"] == "S_GETPC_B64":
+            sdst, ssrc0 = reg(args[0]), 0  # no source operand: ssrc0 is encoded as 0
+        elif op["name"] == "S_SETPC_B64":
+            sdst, ssrc0 = 0, reg(args[0])  # no destination operand: sdst is encoded as 0
         else:
             sdst, ssrc0 = reg(args[0]), reg(args[1])
         w = (0b101111101 << 23) | (sdst << 16) | (hw << 8) | ssrc0

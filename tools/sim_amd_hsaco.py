@@ -43,6 +43,8 @@ MACH_TO_CPU = {
     0x54: "gfx11-generic", 0x59: "gfx12-generic",
 }
 
+SIM_CODE_VA_SPLIT = 0x7FFF00000000
+
 GENERIC_SIM_FALLBACK = {
     "gfx10-1-generic": "gfx1010",
     "gfx10-3-generic": "gfx1030",
@@ -286,6 +288,10 @@ def parse_hsaco(path: str):
         insts = dis_funcs[kn]
         km["insts"] = insts
         km["addr_to_idx"] = {ins["addr"]: idx for idx, ins in enumerate(insts)}
+        # Simulated load address for s_getpc_b64/s_setpc_b64: the kernel's middle (256-byte aligned) lands on a
+        # 4 GiB boundary, so a long branch across it must carry/borrow through the high half (s_addc_u32).
+        mid = (insts[0]["addr"] + insts[-1]["addr"]) // 2 if insts else 0
+        km["code_va"] = SIM_CODE_VA_SPLIT - (mid & ~0xFF)
 
     return cpu, kernels
 
@@ -776,6 +782,16 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
         return
     if base == "s_branch":
         w.pc = kmeta["addr_to_idx"][ins["target"]]
+        return
+    if base == "s_getpc_b64":
+        w.write_s64(specs[0], kmeta["code_va"] + ins["addr"] + 4)
+        w.pc = next_pc
+        return
+    if base == "s_setpc_b64":
+        tgt = (w.read_s64(specs[0]) - kmeta["code_va"]) & 0xFFFFFFFFFFFFFFFF
+        if tgt not in kmeta["addr_to_idx"]:
+            raise SimError(f"s_setpc_b64 @ 0x{ins['addr']:x}: target 0x{tgt:x} is not an instruction of this kernel")
+        w.pc = kmeta["addr_to_idx"][tgt]
         return
     if base == "s_cbranch_scc0":
         w.pc = kmeta["addr_to_idx"][ins["target"]] if w.scc == 0 else next_pc
