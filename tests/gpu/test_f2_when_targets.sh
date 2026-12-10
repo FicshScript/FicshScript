@@ -231,7 +231,8 @@ sys.path.insert(0, tools)
 import run_gpu_isa_sim as R
 
 AMD_GEN = {"gfx908": 9, "gfx90a": 9, "gfx942": 9, "gfx950": 9, "gfx1010": 10, "gfx1030": 10,
-           "gfx1101": 11, "gfx1150": 11, "gfx1200": 12, "gfx11-generic": 11, "gfx12-generic": 12}
+           "gfx1101": 11, "gfx1150": 11, "gfx1200": 12,
+           "gfx10-1-generic": 10, "gfx10-3-generic": 10, "gfx11-generic": 11, "gfx12-generic": 12}
 
 def expect(backend, tgt):
     if backend == "amd":
