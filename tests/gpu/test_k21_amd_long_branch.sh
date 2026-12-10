@@ -14,9 +14,9 @@
 #      reports long branches, passes verify_amd_hsaco (which resolves every s_setpc_b64 to an instruction of the
 #      kernel), matches llvm-objdump instruction by instruction, and simulates exactly (in-bounds and trapping).
 #   2. --debug-gpu=long-branch relaxes every branch of lb_small: forward/backward, taken across the simulator's
-#      4 GiB code-address split. lb_sgpr (60 live u64 uniforms) leaves no free SGPR pair on gfx9, so it is
-#      recompiled with s[92:93] kept out of the register allocator. (Its gfx10+ code is not run: SGPR spilling
-#      there is miscompiled independently of long branches, see research/gpufix/IMPL_PROGRESS.md.)
+#      4 GiB code-address split. lb_sgpr (60 live u64 uniforms) spills SGPRs, so its spill temps occupy the top
+#      of the SGPR file and no free pair is left: it is recompiled with the top pair of the register allocator's
+#      pool kept free (s[92:93] on gfx9, s[96:97] on gfx10+) and simulated on every generation.
 #   3. Live on gfx1101 via ROCr (skipped without a device).
 
 set -euo pipefail
@@ -178,14 +178,15 @@ for t in $TARGETS; do
 done
 echo "  ok: lb_big (> 128 KiB between branch and target) compiles with long branches for $TARGETS"
 
-# watchdog build: every loop keeps s97, so gfx9 takes the pair above it (s[100:101])
+# watchdog build: the counter (s93 on gfx9, s97 on gfx10+) is the highest SGPR touched, so the pair above it is free
 for t in gfx942 gfx1101; do
     d="$WORK/wd/$t"; mkdir -p "$d"
     "$FICSHC" -O2 --gpu=amd:$t --gpu-watchdog=1000000 --debug-gpu=report --gpu-emit-only --gpu-emit-dir="$d" "$WORK/big.fsc" 2> "$d/err.txt" ||
         fail "$t: lb_big --gpu-watchdog did not compile: $(head -n 3 "$d/err.txt")"
     grep -q "fn lb_big arch=$t .* long_branches=[1-9]" "$d/err.txt" || fail "$t: watchdog lb_big reports no long branches"
 done
-grep -q "long_branch_sgprs=s\[100:101\]" "$WORK/wd/gfx942/err.txt" || fail "gfx942: watchdog lb_big did not use s[100:101]: $(grep gpu-be "$WORK/wd/gfx942/err.txt")"
+grep -q "long_branch_sgprs=s\[96:97\]" "$WORK/wd/gfx942/err.txt" || fail "gfx942: watchdog lb_big did not use s[96:97]: $(grep gpu-be "$WORK/wd/gfx942/err.txt")"
+grep -q "long_branch_sgprs=s\[100:101\]" "$WORK/wd/gfx1101/err.txt" || fail "gfx1101: watchdog lb_big did not use s[100:101]: $(grep gpu-be "$WORK/wd/gfx1101/err.txt")"
 
 # 2. --debug-gpu=long-branch: every branch of lb_small and lb_sgpr in the long form
 for t in $SIM_TARGETS; do
@@ -199,13 +200,13 @@ for t in $TARGETS; do
     "$FICSHC" -O2 --gpu=amd:$t --debug-gpu=report,long-branch --gpu-emit-only --gpu-emit-dir="$d" "$WORK/sgpr.fsc" 2> "$d/err.txt" ||
         fail "$t: sgpr.fsc did not compile with --debug-gpu=long-branch: $(head -n 3 "$d/err.txt")"
     case "$t" in
-        gfx9*) grep -q "fn lb_sgpr arch=$t .* long_branch_sgprs=s\[92:93\] (reserved)" "$d/err.txt" ||
-                   fail "$t: lb_sgpr did not take the reserved pair: $(grep 'fn lb_sgpr' "$d/err.txt")" ;;
-        *)     grep "fn lb_sgpr arch=$t " "$d/err.txt" | grep -q "long_branches=[1-9]" || fail "$t: lb_sgpr has no long branches"
-               if grep -q "fn lb_sgpr arch=$t .*(reserved)" "$d/err.txt"; then fail "$t: lb_sgpr needed a reservation on gfx10+"; fi ;;
+        gfx9*) pair="92:93" ;;
+        *)     pair="96:97" ;;
     esac
+    grep -q "fn lb_sgpr arch=$t .* long_branches=[1-9].* long_branch_sgprs=s\[$pair\] (reserved)" "$d/err.txt" ||
+        fail "$t: lb_sgpr did not take the reserved pair s[$pair]: $(grep 'fn lb_sgpr' "$d/err.txt")"
 done
-echo "  ok: --debug-gpu=long-branch relaxes every branch; gfx9 lb_sgpr recompiled with s[92:93] reserved"
+echo "  ok: --debug-gpu=long-branch relaxes every branch; lb_sgpr recompiled with s[92:93] (gfx9) / s[96:97] (gfx10+) reserved"
 
 if gpu_tool llvm "verify_amd_hsaco / llvm-objdump / simulator long-branch checks"; then
     for t in $TARGETS; do
@@ -356,15 +357,15 @@ for t in targets:
     run(small, "lb_small", lambda i, n, reps: ref_chain(i, n, reps, 3, 2, 2), 100)
     assert len(hits) >= 6, f"{t}: only {len(hits)} long branches of lb_small executed"
 print(f"  ok: lb_big and lb_small simulated exactly (in bounds and trapping) on {' '.join(targets)}")
-for t in ("gfx908", "gfx942"):
+for t in targets:
     hits.clear()
     run(os.path.join(work, "sgpr", t, "lb_sgpr.hsaco"), "lb_sgpr", ref_sgpr, 128)
     assert len(hits) >= 2, f"{t}: only {len(hits)} long branches of lb_sgpr executed"
-print("  ok: lb_sgpr (long branches through the reserved s[92:93]) simulated exactly on gfx908, gfx942")
-for t in ("gfx942",):
+print(f"  ok: lb_sgpr (SGPR spills, long branches through the reserved pair) simulated exactly on {' '.join(targets)}")
+for t in ("gfx942", "gfx1101"):
     hits.clear()
     run(os.path.join(work, "wd", t, "lb_big.hsaco"), "lb_big", lambda i, n, reps: ref_chain(i, n, reps, na, nb, nc), 128)
-print("  ok: watchdog lb_big (long branches through s[100:101]) simulated exactly on gfx942")
+print("  ok: watchdog lb_big (long branches through s[96:97] on gfx942, s[100:101] on gfx1101) simulated exactly")
 PY
 fi
 
