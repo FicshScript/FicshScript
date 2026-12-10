@@ -287,6 +287,7 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
             assert got_i[b + 0] == (1 if l == 0 else 0), f"{tgt} elect[{g}]"
             assert got_i[b + 1] == 1, f"{tgt} all[{g}]"
             assert got_i[b + 2] == 1, f"{tgt} any[{g}]"
+            assert (got_i[b + 3] & 0xFFFFFFFF) == 0x55555555, f"{tgt} ballot[{g}] 0x{got_i[b+3]:x}"
             assert got_i[b + 4] == vals[0], f"{tgt} bcast[{g}]"
             assert got_i[b + 5] == vals[(l + 1) % sgsz], f"{tgt} shfl[{g}]"
             assert got_i[b + 6] == vals[l ^ 1], f"{tgt} shfl_xor[{g}]"
@@ -410,15 +411,49 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
         assert abs(got[i] - exp) <= max(1e-4, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
 
 
+def test_subgroup_votes(ficshc, backend, tgt, tmp):
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/k5_ballot64.fsc"),
+                        os.path.join(tmp, f"k5_ballot_{tgt}"))
+    mem = make_mem(backend)
+    p_trap = mem.alloc(64, tag="trap")
+    n = 64
+    p_out = mem.alloc(n * 8 * 8, tag="ballot_out")
+    args = pack_slice(p_out, n * 8) + struct.pack("<I", n)
+    run_bin(backend, bpath, "k5_ballot_kernel", (1, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    got = struct.unpack(f"<{n * 8}Q", mem.read_bytes(p_out, n * 8 * 8))
+    exp_sgsz = 64 if (backend == "amd" and tgt.startswith("gfx9")) else 32
+    exp_b = 0
+    for k in range(exp_sgsz):
+        if (k & 1) == 0 or k == 40:
+            exp_b |= (1 << k)
+    exp_cnt = bin(exp_b).count("1")
+    exp_fst = 37 if exp_sgsz > 37 else 64
+    exp_lst = max(k for k in range(exp_sgsz) if (exp_b >> k) & 1)
+    exp_hf = (2 if exp_sgsz > 40 else 0) | (1 if exp_sgsz > 42 else 0)
+    for g in range(n):
+        base = g * 8
+        lane = g % exp_sgsz
+        exp_rnk = bin(exp_b & ((1 << lane) - 1)).count("1")
+        assert got[base + 0] == exp_sgsz, f"{tgt} sgsz[{g}]={got[base+0]} != {exp_sgsz}"
+        assert got[base + 1] == lane, f"{tgt} lane[{g}]={got[base+1]} != {lane}"
+        assert got[base + 2] == exp_b, f"{tgt} ballot[{g}]=0x{got[base+2]:016x} != 0x{exp_b:016x}"
+        assert got[base + 3] == exp_cnt, f"{tgt} count[{g}]={got[base+3]} != {exp_cnt}"
+        assert got[base + 4] == exp_rnk, f"{tgt} rank[{g}]={got[base+4]} != {exp_rnk}"
+        assert got[base + 5] == exp_fst, f"{tgt} first[{g}]={got[base+5]} != {exp_fst}"
+        assert got[base + 6] == exp_lst, f"{tgt} last[{g}]={got[base+6]} != {exp_lst}"
+        assert got[base + 7] == exp_hf, f"{tgt} has[{g}]={got[base+7]} != {exp_hf}"
+
+
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, tmp: str) -> str:
-    """The six suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
+    """The seven suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
     test_scan_hist(ficshc, backend, tgt, tmp)
     test_vk_caps_mma(ficshc, backend, tgt, tmp)
     test_strategy_b_trap(ficshc, backend, tgt, tmp)
     test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
-    return f"[SIM PASS] {backend}:{tgt:14s} (6/6 numerical & safety suites: 0 mismatches)"
+    test_subgroup_votes(ficshc, backend, tgt, tmp)
+    return f"[SIM PASS] {backend}:{tgt:14s} (7/7 numerical & safety suites: 0 mismatches)"
 
 
 def main() -> int:
@@ -445,7 +480,7 @@ def main() -> int:
         if args.jobs <= 1:
             for backend, tgt in work:
                 print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, tmp))
-                total_runs += 6
+                total_runs += 7
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, tmp) for b, t in work]
@@ -457,7 +492,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 6
+                    total_runs += 7
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0
