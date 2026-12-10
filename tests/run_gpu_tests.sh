@@ -82,6 +82,7 @@ SUITE=(
     "k16-std-math:$ROOT/tests/gpu/test_k16_std_math_gpu.sh $FICSHC"
     "k12-ssbo-ptr:$ROOT/tests/gpu/test_k12_ssbo_ptr.sh $FICSHC"
     "k8-atomics64:$ROOT/tests/gpu/test_k8_atomics64.sh $FICSHC"
+    "k21-long-branch:$ROOT/tests/gpu/test_k21_amd_long_branch.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
