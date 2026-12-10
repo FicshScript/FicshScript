@@ -82,9 +82,15 @@ def probe_tools():
     return t, why, {"LLVM_MC": mc or "", "LLVM_OBJDUMP": od or "", "LLVM_READELF": re_ or ""}
 
 
-# gfx_target_version values (major*10000 + minor*100 + stepping) the native AMD runtime accepts today
-# (std/gpu.fsc: gfx1101 only; extend with the R1 fix).
-AMD_SUPPORTED_GFX_VERSIONS = {110001}
+# gfx_target_version values (major*10000 + minor*100 + stepping) the native AMD runtime accepts.
+AMD_SUPPORTED_GFX_VERSIONS = {
+    90008, 90010, 90402, 90500,
+    100100, 100101, 100102, 100103,
+    100300, 100301, 100302, 100303, 100304, 100305, 100306,
+    110000, 110001, 110002, 110003,
+    110500, 110501, 110502, 110503,
+    120000, 120001,
+}
 
 
 def amd_expected():

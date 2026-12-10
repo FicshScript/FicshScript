@@ -34,7 +34,7 @@ FICSHC = os.path.join(ROOT, "build", "ficshc")
 AMD_TARGETS = [
     "gfx908", "gfx90a", "gfx942", "gfx950",
     "gfx1010", "gfx1030", "gfx1101", "gfx1150", "gfx1200",
-    "gfx11-generic", "gfx12-generic",
+    "gfx10-1-generic", "gfx10-3-generic", "gfx11-generic", "gfx12-generic",
 ]
 
 NVIDIA_TARGETS = [

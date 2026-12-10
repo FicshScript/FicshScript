@@ -28,7 +28,7 @@ if [ ! -x "$FICSHC" ]; then
     exit 1
 fi
 
-AMD_TARGETS="amd:gfx1010,amd:gfx1030,amd:gfx1101,amd:gfx1150,amd:gfx1200,amd:gfx11-generic,amd:gfx12-generic,amd:gfx908,amd:gfx90a,amd:gfx942,amd:gfx950"
+AMD_TARGETS="amd:gfx1010,amd:gfx1030,amd:gfx1101,amd:gfx1150,amd:gfx1200,amd:gfx10-1-generic,amd:gfx10-3-generic,amd:gfx11-generic,amd:gfx12-generic,amd:gfx908,amd:gfx90a,amd:gfx942,amd:gfx950"
 
 mkdir -p "$OUT/src" "$OUT/artifacts"
 cp "$VERIFIER" "$OUT/verify_amd_hsaco.py"
