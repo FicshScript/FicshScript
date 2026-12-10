@@ -62,6 +62,7 @@ SUITE=(
     "b7-fma-backend:$ROOT/tests/gpu/test_b7_fma_backend.sh $FICSHC"
     "k9-loop-phi:$ROOT/tests/gpu/test_k9_loop_phi.sh $FICSHC"
     "b9-struct-nvbrk:$ROOT/tests/gpu/test_b9_struct_nvbrk.sh $FICSHC"
+    "k13-params33:$ROOT/tests/gpu/test_k13_params33.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
