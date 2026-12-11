@@ -2241,16 +2241,41 @@ fn spv_ssbo_dword_ptr(ctx: *SpvEmitCtx, bind: i64, off32: i64) -> i64 {
     return pid
 }
 
+// 128-bit vectors that SPIR-V holds as a 4 x 32-bit or 2 x 64-bit vector (u8x16 has no SPIR-V representation)
+fn spv_simd128_words_ok(tid: i64) -> bool {
+    return tid == TID_F32X4 || tid == TID_I32X4 || tid == TID_U32X4 || tid == TID_F64X2
+}
+
 fn spv_load_shared(ctx: *SpvEmitCtx, addr_v: i64, val_tid: i64) -> i64 {
     let m = ctx.m
     let tc = ctx.tc
     let u32_t = spv_ty_u32(tc)
     let u64_t = spv_ty_u64(tc)
     let addr_id = ctx.vreg_spv[addr_v]
+    let sz = type_sizeof(val_tid)
+    if sz == 16 && spv_simd128_words_ok(val_tid) {
+        // 128-bit vector: four words, rebuilt as a uvec4 and reinterpreted (vec4, ivec4, dvec2)
+        let u4 = spv_ty(tc, TID_U32X4, 0)
+        var w: [4]i64
+        var j: i64 = 0
+        while j < 4 {
+            w[j] = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u32_t, w[j], spv_shared_word_ptr(ctx, addr_id, j))
+            j += 1
+        }
+        var uv = spv_alloc_id(m)
+        spv_op(&m.sec_fndef, SPV_OP_COMPOSITE_CONSTRUCT, 7)
+        spv_u32(&m.sec_fndef, u4); spv_u32(&m.sec_fndef, uv)
+        spv_u32(&m.sec_fndef, w[0]); spv_u32(&m.sec_fndef, w[1]); spv_u32(&m.sec_fndef, w[2]); spv_u32(&m.sec_fndef, w[3])
+        if val_tid != TID_U32X4 {
+            let r = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, spv_ty(tc, val_tid, 0), r, uv)
+            uv = r
+        }
+        return uv
+    }
     let p0 = spv_shared_word_ptr(ctx, addr_id, 0)
     let w0 = spv_alloc_id(m)
     spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u32_t, w0, p0)
-    let sz = type_sizeof(val_tid)
     if sz == 8 {
         let p1 = spv_shared_word_ptr(ctx, addr_id, 1)
         let w1 = spv_alloc_id(m)
@@ -2296,6 +2321,21 @@ fn spv_store_shared(ctx: *SpvEmitCtx, addr_v: i64, val_v: i64, val_tid: i64) {
     let addr_id = ctx.vreg_spv[addr_v]
     var v_id = ctx.vreg_spv[val_v]
     let sz = type_sizeof(val_tid)
+    if sz == 16 && spv_simd128_words_ok(val_tid) {
+        let u4 = spv_ty(tc, TID_U32X4, 0)
+        var uv = v_id
+        if val_tid != TID_U32X4 {
+            uv = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, u4, uv, v_id)
+        }
+        var j: i64 = 0
+        while j < 4 {
+            let wj = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, u32_t, wj, uv, j)
+            spv_emit_op2(&m.sec_fndef, SPV_OP_STORE, spv_shared_word_ptr(ctx, addr_id, j), wj)
+            j += 1
+        }
+        return
+    }
     if sz == 8 {
         var u64v = v_id
         if val_tid == TID_F64 {
@@ -2461,6 +2501,7 @@ fn spv_zero_const(tc: *SpvTypes, tid: i64) -> i64 {
     if tid == TID_BOOL { return spv_const_bool(tc, 0) }
     if tid == TID_F32  { return spv_const_f32(tc, 0) }
     if tid == TID_F64  { return spv_const_f64(tc, 0) }
+    if type_is_simd(tid) { return spv_const_null(tc, spv_ty(tc, tid, 0)) }
     return spv_const_int_for_tid(tc, tid, 0)
 }
 
@@ -4348,21 +4389,38 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 } else if op == IROp.VExtract {
                     spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, d_id, a_id, inst.imm)
                 } else if op == IROp.VInsert {
-                    spv_emit_op5(&mod.sec_fndef, SPV_OP_COMPOSITE_INSERT, vty, d_id, ctx.vreg_spv[inst.b], a_id, inst.imm)
+                    if type_is_simd(ctx.vreg_tid[inst.a]) {
+                        spv_emit_op5(&mod.sec_fndef, SPV_OP_COMPOSITE_INSERT, vty, d_id, ctx.vreg_spv[inst.b], a_id, inst.imm)
+                    } else if nlanes == 2 && inst.imm == 1 {
+                        // f64x2(x, y): operand a is the scalar x
+                        spv_op(&mod.sec_fndef, SPV_OP_COMPOSITE_CONSTRUCT, 5)
+                        spv_u32(&mod.sec_fndef, vty); spv_u32(&mod.sec_fndef, d_id)
+                        spv_u32(&mod.sec_fndef, a_id); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.b])
+                    } else {
+                        gpu_ice("SPIR-V backend", ctx.fi, "unsupported SIMD lane insert")
+                    }
                 } else if op == IROp.VHAdd {
+                    // Host order: (x0 + x2) + (x1 + x3) for 4 lanes
                     let e0 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e0, a_id, 0)
-                    let e1 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e1, a_id, 1)
                     var add_op = SPV_OP_I_ADD
                     if is_vf { add_op = SPV_OP_F_ADD }
+                    let nc = is_vf && g_fast_math == 0 && mod.vk_ver < 14
                     if nlanes == 2 {
+                        let e1 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e1, a_id, 1)
                         spv_emit_op4(&mod.sec_fndef, add_op, ety, d_id, e0, e1)
                     } else {
                         let e2 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e2, a_id, 2)
+                        let e1 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e1, a_id, 1)
                         let e3 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, ety, e3, a_id, 3)
-                        let s01 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s01, e0, e1)
-                        let s23 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s23, e2, e3)
-                        spv_emit_op4(&mod.sec_fndef, add_op, ety, d_id, s01, s23)
+                        let s02 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s02, e0, e2)
+                        let s13 = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, add_op, ety, s13, e1, e3)
+                        spv_emit_op4(&mod.sec_fndef, add_op, ety, d_id, s02, s13)
+                        if nc {
+                            spv_decorate0(&mod, s02, SPV_DEC_NO_CONTRACTION)
+                            spv_decorate0(&mod, s13, SPV_DEC_NO_CONTRACTION)
+                        }
                     }
+                    if nc { spv_decorate0(&mod, d_id, SPV_DEC_NO_CONTRACTION) }
                 } else if op == IROp.VSqrt {
                     spv_emit_op5(&mod.sec_fndef, SPV_OP_EXT_INST, vty, d_id, glsl_id, GLSL_SQRT, a_id)
                 } else if op == IROp.VFma {
@@ -4370,6 +4428,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                     spv_u32(&mod.sec_fndef, vty); spv_u32(&mod.sec_fndef, d_id)
                     spv_u32(&mod.sec_fndef, glsl_id); spv_u32(&mod.sec_fndef, GLSL_FMA)
                     spv_u32(&mod.sec_fndef, a_id); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.b]); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.aux])
+                    if g_fast_math == 0 && mod.vk_ver < 14 { spv_decorate0(&mod, d_id, SPV_DEC_NO_CONTRACTION) }
                 } else {
                     var vop = SPV_OP_I_ADD
                     if op == IROp.VAdd { if is_vf { vop = SPV_OP_F_ADD } else { vop = SPV_OP_I_ADD } }
@@ -4379,7 +4438,20 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                     else if op == IROp.VAnd { vop = SPV_OP_BITWISE_AND }
                     else if op == IROp.VOr  { vop = SPV_OP_BITWISE_OR }
                     else if op == IROp.VXor { vop = SPV_OP_BITWISE_XOR }
-                    spv_emit_op4(&mod.sec_fndef, vop, vty, d_id, a_id, ctx.vreg_spv[inst.b])
+                    let is_bit = (op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor)
+                    if is_bit && is_vf {
+                        // Bitwise operations take integer vectors: operate on the bits as a uvec4 (f64x2 too)
+                        let uty = spv_ty(&tc, TID_U32X4, 0)
+                        let ua = spv_alloc_id(&mod); spv_emit_op3(&mod.sec_fndef, SPV_OP_BITCAST, uty, ua, a_id)
+                        let ub = spv_alloc_id(&mod); spv_emit_op3(&mod.sec_fndef, SPV_OP_BITCAST, uty, ub, ctx.vreg_spv[inst.b])
+                        let ur = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, vop, uty, ur, ua, ub)
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_BITCAST, vty, d_id, ur)
+                    } else {
+                        spv_emit_op4(&mod.sec_fndef, vop, vty, d_id, a_id, ctx.vreg_spv[inst.b])
+                        if is_vf && g_fast_math == 0 && mod.vk_ver < 14 && (op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul) {
+                            spv_decorate0(&mod, d_id, SPV_DEC_NO_CONTRACTION)
+                        }
+                    }
                 }
                 let _unused_lanes = lanes
                 k += 1
