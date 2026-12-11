@@ -12,6 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FICSHC="${1:-$ROOT/build/ficshc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# for gpu_nv_verify_install: every NVIDIA compile below runs with --debug-gpu=verify
+. "$ROOT/tests/gpu/gpu_env.sh"
 
 echo "=== GPU Phase 0 Verification Suite (ficshc: $FICSHC) ==="
 

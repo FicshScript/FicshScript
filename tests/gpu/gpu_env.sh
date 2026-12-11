@@ -13,6 +13,7 @@
 #   FICSH_GPU_LIVE=0            never run a live (device) step, even when a GPU is present
 #   FICSH_GPU_REQUIRE=a,b,...   turn a skip into a failure; entries: tools amd nvidia vulkan lavapipe validation
 #                               (a CI job that installed lavapipe sets lavapipe so a broken install cannot pass silently)
+#   FICSH_GPU_NV_VERIFY=0       do not add --debug-gpu=verify to NVIDIA compiles (gpu_nv_verify_install below)
 
 GPU_SKIPPED=0
 # tests/run_gpu_tests.sh detects once and passes the answer down in FICSH_GPU_ENV_EVAL (saves ~0.25 s per script)
@@ -20,6 +21,30 @@ if [ -z "${FICSH_GPU_ENV_EVAL:-}" ]; then
     FICSH_GPU_ENV_EVAL="$(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" --shell)"
 fi
 eval "$FICSH_GPU_ENV_EVAL"
+
+# gpu_nv_verify_install (run below, when this file is sourced): every NVIDIA compile in the GPU tests runs the
+# backend's MIR verifier. FICSHC becomes tests/gpu/ficshc_nv_verify.sh, which adds --debug-gpu=verify to each call
+# with an nvidia:/nvidia-ptx: target that does not ask for it and drops only the "[gpu-verify] ... ok" lines it
+# caused; FICSHC_REAL is the compiler itself (for a step that copies or hashes it, or checks output built without any
+# debug flag). Both are exported, so the Python helpers a script starts see them; when FICSHC already is the wrapper
+# (tests/run_gpu_tests.sh installs it for every script), FICSHC_REAL is kept.
+gpu_nv_verify_install() {
+    [ "${FICSH_GPU_NV_VERIFY:-1}" = "0" ] && return 0
+    local w="$ROOT/tests/gpu/ficshc_nv_verify.sh"
+    if [ "$FICSHC" -ef "$w" ]; then
+        [ -n "${FICSHC_REAL:-}" ] || { echo "FAIL: FICSHC is $w but FICSHC_REAL is not set" >&2; exit 1; }
+        export FICSHC_REAL
+        return 0
+    fi
+    case "$FICSHC" in
+        /*) FICSHC_REAL="$FICSHC" ;;
+        */*) FICSHC_REAL="$(cd "$(dirname "$FICSHC")" && pwd)/$(basename "$FICSHC")" ;;
+        *) FICSHC_REAL="$(command -v "$FICSHC" || printf '%s' "$FICSHC")" ;;
+    esac
+    FICSHC="$w"
+    export FICSHC FICSHC_REAL
+}
+gpu_nv_verify_install
 
 gpu_required() {
     case ",${FICSH_GPU_REQUIRE:-}," in *",$1,"*) return 0 ;; esac

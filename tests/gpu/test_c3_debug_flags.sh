@@ -150,18 +150,20 @@ grep -q "=== GPU ASM: saxpy \[vulkan 1.4\]" "$S_DIR/saxpy.vulkan-1.4.s"
 grep -q "=== GPU ASM: \[nvidia-ptx sm_89\]" "$S_DIR/saxpy.nvidia-ptx-sm_89.s"
 echo "  ok: .s listing files written to --gpu-emit-dir for all 4 backends"
 
-# 7. Byte identity with/without --debug-gpu=asm,verify,report,ir at -O0 and -O2
+# 7. Byte identity with/without --debug-gpu=asm,verify,report,ir at -O0 and -O2 (the reference side runs the compiler
+# itself: FICSHC adds --debug-gpu=verify to NVIDIA compiles, gpu_nv_verify_install in gpu_env.sh)
+FC_PLAIN="${FICSHC_REAL:-$FICSHC}"
 for opt in -O0 -O2; do
     D_REF="$WORK/cmp_ref_$opt"
     D_DBG="$WORK/cmp_dbg_$opt"
     mkdir -p "$D_REF" "$D_DBG"
-    "$FICSHC" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,nvidia-ptx:sm_89,vulkan:1.4 --gpu-emit-only --gpu-emit-dir="$D_REF" "$SAXPY"
+    "$FC_PLAIN" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,nvidia-ptx:sm_89,vulkan:1.4 --gpu-emit-only --gpu-emit-dir="$D_REF" "$SAXPY"
     "$FICSHC" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,nvidia-ptx:sm_89,vulkan:1.4 --debug-gpu=asm,verify,report,ir --gpu-emit-only --gpu-emit-dir="$D_DBG" "$SAXPY" 2>/dev/null
     for f in "$D_REF"/*.hsaco "$D_REF"/*.cubin "$D_REF"/*.ptx "$D_REF"/*.spv; do
         bn="$(basename "$f")"
         cmp "$f" "$D_DBG/$bn"
     done
-    "$FICSHC" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,vulkan:1.4 "$SAXPY" -o "$D_REF/bin"
+    "$FC_PLAIN" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,vulkan:1.4 "$SAXPY" -o "$D_REF/bin"
     "$FICSHC" "$opt" --gpu=amd:gfx1101,nvidia:sm_89,vulkan:1.4 --debug-gpu=asm,verify,report,ir "$SAXPY" -o "$D_DBG/bin" 2>/dev/null
     cmp "$D_REF/bin" "$D_DBG/bin"
 done

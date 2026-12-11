@@ -47,6 +47,20 @@ DEFAULT_FICSHC = os.environ.get("FICSHC", os.path.join(ROOT, "build", "ficshc"))
 
 COMPILER_SRCS = ["compiler/ficshc.fsc"]
 
+# Every NVIDIA compile in the GPU tests runs the backend's MIR verifier: a declarative case whose FLAGS name an NVIDIA
+# target is compiled through this wrapper, which adds --debug-gpu=verify and drops the "[gpu-verify] ... ok" lines it
+# caused (tests/gpu/gpu_env.sh installs the same wrapper for the scripts; FICSH_GPU_NV_VERIFY=0 turns both off).
+NV_VERIFY_WRAPPER = os.path.join(ROOT, "tests", "gpu", "ficshc_nv_verify.sh")
+
+
+def names_nvidia_target(flags: List[str]) -> bool:
+    for i, f in enumerate(flags):
+        if f.startswith("--gpu=") and "nvidia" in f:
+            return True
+        if f == "--gpu" and i + 1 < len(flags) and "nvidia" in flags[i + 1]:
+            return True
+    return False
+
 DISCOVERY_PILLARS = [
     "lang",
     "opt",
@@ -287,6 +301,9 @@ def run_declarative_test(
     max_rss = 0
 
     compiler = strict_ficshc if (use_strict_comp and strict_ficshc) else ficshc
+    if (compiler == ficshc and os.environ.get("FICSH_GPU_NV_VERIFY", "1") != "0" and os.environ.get("FICSHC_REAL")
+            and names_nvidia_target(extra_flags)):
+        compiler = NV_VERIFY_WRAPPER
     case_dir = tempfile.mkdtemp(prefix="case_", dir=work_root)
 
     def finish(ok: bool, detail: str = "", repro: str = "", skipped: bool = False) -> CaseOutcome:
@@ -704,6 +721,8 @@ def main() -> int:
     if not os.path.isfile(args.ficshc):
         print(f"error: ficshc not found at {args.ficshc}", file=sys.stderr)
         return 1
+    if os.environ.get("FICSH_GPU_NV_VERIFY", "1") != "0" and not os.path.samefile(args.ficshc, NV_VERIFY_WRAPPER):
+        os.environ["FICSHC_REAL"] = os.path.abspath(args.ficshc)
 
     if args.require_tools:
         missing = check_required_tools(args.require_tools)

@@ -34,6 +34,18 @@ while [ $# -gt 0 ]; do
 done
 FICSHC="${1:-$ROOT/build/ficshc}"
 export FICSHC
+if [ "$LIST" != 1 ]; then
+    if [ ! -x "$FICSHC" ]; then
+        echo "FAIL: ficshc not found at $FICSHC (run ./build.sh --fetch first)" >&2
+        exit 1
+    fi
+    echo "GPU environment: $(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" | head -n1)"
+    FICSH_GPU_ENV_EVAL="$(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" --shell)"
+    export FICSH_GPU_ENV_EVAL
+    # gpu_nv_verify_install: every step gets tests/gpu/ficshc_nv_verify.sh as its compiler (FICSHC_REAL is the one
+    # given here), so every NVIDIA compile in the suite runs with --debug-gpu=verify
+    . "$ROOT/tests/gpu/gpu_env.sh"
+fi
 
 # name -> command (the phase scripts take the compiler as $1; keep the order: cheap and basic first)
 SUITE=(
@@ -119,14 +131,6 @@ if [ "$LIST" = 1 ]; then
     for e in "${SUITE[@]}"; do echo "${e%%:*}"; done
     exit 0
 fi
-if [ ! -x "$FICSHC" ]; then
-    echo "FAIL: ficshc not found at $FICSHC (run ./build.sh --fetch first)" >&2
-    exit 1
-fi
-
-echo "GPU environment: $(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" | head -n1)"
-FICSH_GPU_ENV_EVAL="$(python3 "$ROOT/tests/gpu/gpu_env.py" --ficshc "$FICSHC" --shell)"
-export FICSH_GPU_ENV_EVAL
 LOGDIR="$(mktemp -d)"
 trap 'rm -rf "$LOGDIR"' EXIT
 n=${#SUITE[@]}
