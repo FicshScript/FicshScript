@@ -102,6 +102,64 @@ def i64(u: int) -> int:
     return u - 0x10000000000000000 if (u & 0x8000000000000000) else u
 
 
+# Integer atomics, decoded exactly from the mnemonic. gfx9/gfx10 global names carry no suffix (32-bit) or `_x2`
+# (64-bit) and spell min/max as smin/umin/smax/umax; gfx11+ global names and every DS name carry the type suffix
+# (`_u64`, `_i64`, `_b64`, ...), so min/max take their signedness from it. The DS compare-and-store changed name and
+# operand order: gfx9/gfx10 `ds_cmpst_rtn` takes the compare value in data0 and the new value in data1, gfx11+
+# `ds_cmpstore_rtn` the new value in data0 and the compare value in data1. Global cmpswap packs {new, cmp} in data.
+_AMO_SUFFIX = {"": (4, ""), "x2": (8, ""), "b32": (4, ""), "u32": (4, "u"), "i32": (4, "s"),
+               "b64": (8, ""), "u64": (8, "u"), "i64": (8, "s")}
+_AMO_NAME = {"swap": "swap", "wrxchg": "swap", "storexchg": "swap", "cmpswap": "cas", "cmpst": "cas_cmp_new",
+             "cmpstore": "cas_new_cmp", "add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor",
+             "smin": "smin", "umin": "umin", "smax": "smax", "umax": "umax", "min": "min", "max": "max"}
+_AMO_DS_ONLY = {"wrxchg", "storexchg", "cmpst", "cmpstore"}
+_AMO_GLOBAL_ONLY = {"swap", "cmpswap", "smin", "umin", "smax", "umax"}
+_AMO_GLOBAL_RE = re.compile(r"global_atomic_([a-z]+?)(?:_(x2|[biu]32|[biu]64))?")
+_AMO_DS_RE = re.compile(r"ds_([a-z]+)_rtn_([biu]32|[biu]64)")
+
+
+def amd_atomic_kind(base: str):
+    """(kind, nbytes) for an integer global_atomic_* / ds_*_rtn_* mnemonic, else None. kind is one of swap, cas
+    (global {new, cmp}), cas_cmp_new / cas_new_cmp (DS data0/data1 order), add, sub, smin, umin, smax, umax, and,
+    or, xor."""
+    m = _AMO_GLOBAL_RE.fullmatch(base) or _AMO_DS_RE.fullmatch(base)
+    if not m:
+        return None
+    name, sfx = m.group(1), m.group(2) or ""
+    if name not in _AMO_NAME or sfx not in _AMO_SUFFIX:
+        return None
+    is_ds = base.startswith("ds_")
+    if name in (_AMO_GLOBAL_ONLY if is_ds else _AMO_DS_ONLY):
+        return None
+    nb, sign = _AMO_SUFFIX[sfx]
+    kind = _AMO_NAME[name]
+    if kind in ("min", "max"):
+        if not sign:
+            return None
+        kind = sign + kind
+    elif kind in ("smin", "umin", "smax", "umax") and sfx not in ("", "x2"):
+        return None
+    return kind, nb
+
+
+def amd_atomic_apply(kind: str, nb: int, old: int, src: int) -> int:
+    """New memory value of a non-compare integer atomic; old and src are unsigned nb-byte values."""
+    mask = (1 << (8 * nb)) - 1
+    sx = i32 if nb == 4 else i64
+    if kind == "swap": res = src
+    elif kind == "add": res = old + src
+    elif kind == "sub": res = old - src
+    elif kind == "smin": res = min(sx(old), sx(src))
+    elif kind == "smax": res = max(sx(old), sx(src))
+    elif kind == "umin": res = min(old, src)
+    elif kind == "umax": res = max(old, src)
+    elif kind == "and": res = old & src
+    elif kind == "or": res = old | src
+    elif kind == "xor": res = old ^ src
+    else: raise SimError(f"amd_atomic_apply: unsupported kind {kind}")
+    return res & mask
+
+
 def i16(u: int) -> int:
     u &= 0xFFFF
     return u - 0x10000 if (u & 0x8000) else u
@@ -1310,44 +1368,31 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                     for j in range(sz // 4):
                         mem.write_u(addr + j * 4, 4, w.vgpr[l][vdata_sp[1] + j])
     elif base.startswith("global_atomic_"):
-        has_ret = "glc" in mods or "sc0" in mods or (len(specs) >= 3 and specs[0][0] == "v" and (
-            (len(specs) == 4 and specs[3][0] in ("s", "null")) or (len(specs) == 3 and "cmpswap" not in base)))
-        # Canonical check: if op writes dst, specs[0]=dst, specs[1]=vaddr, specs[2]=vdata, [specs[3]=saddr]
-        #Wait llvm-objdump always shows vdst first when rtn/glc/sc0 is active, else vaddr first
-        # Inspect width: if ret, dst is first spec only when operand count includes dst:
-        # Without saddr: no-ret has 2 ops (vaddr, vdata), ret has 3 (vdst, vaddr, vdata).
-        # With saddr: no-ret has 3 (vaddr, vdata, saddr), ret has 4 (vdst, vaddr, vdata, saddr).
-        s_has_ret = ("glc" in mods or "sc0" in mods or "th:th_atomic_return" in mods)
-        if s_has_ret:
+        # llvm-objdump prints vdst first only for the returning form (glc / sc0 / th:TH_ATOMIC_RETURN):
+        # returning: vdst, vaddr, vdata[, saddr]; non-returning: vaddr, vdata[, saddr].
+        amo = amd_atomic_kind(base)
+        if amo is None:
+            raise SimError(f"unsupported global_atomic {mnem}")
+        kind, nb = amo
+        is64 = nb == 8
+        if "glc" in mods or "sc0" in mods or "th:th_atomic_return" in mods:
             dst_sp, vaddr_sp, vdata_sp = specs[0], specs[1], specs[2]
             saddr_sp = specs[3] if len(specs) >= 4 and specs[3][0] != "null" else None
         else:
             dst_sp = None
             vaddr_sp, vdata_sp = specs[0], specs[1]
             saddr_sp = specs[2] if len(specs) >= 3 and specs[2][0] != "null" else None
-        is64 = ("_b64" in base or "_u64" in base or "_x2" in base)
-        nb = 8 if is64 else 4
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
                 addr = (w.read_s64(saddr_sp) + w.read_lane32(vaddr_sp, l) + off_imm) if saddr_sp else (w.read_lane64(vaddr_sp, l) + off_imm)
                 old = mem.read_u(addr, nb)
-                if "cmpswap" in base:
+                if kind == "cas":
                     new_v = w.vgpr[l][vdata_sp[1]] | ((w.vgpr[l][vdata_sp[1] + 1] << 32) if is64 else 0)
                     cmp_v = (w.vgpr[l][vdata_sp[1] + 2] | (w.vgpr[l][vdata_sp[1] + 3] << 32)) if is64 else w.vgpr[l][vdata_sp[1] + 1]
                     res = new_v if old == cmp_v else old
                 else:
                     src_v = w.read_lane64(vdata_sp, l) if is64 else w.read_lane32(vdata_sp, l)
-                    if "swap" in base: res = src_v
-                    elif "add" in base: res = old + src_v
-                    elif "sub" in base: res = old - src_v
-                    elif "min_i32" in base or "smin" in base: res = min(i32(old), i32(src_v))
-                    elif "max_i32" in base or "smax" in base: res = max(i32(old), i32(src_v))
-                    elif "min_u32" in base or "umin" in base: res = min(old, src_v)
-                    elif "max_u32" in base or "umax" in base: res = max(old, src_v)
-                    elif "and" in base: res = old & src_v
-                    elif "or" in base: res = old | src_v
-                    elif "xor" in base: res = old ^ src_v
-                    else: raise SimError(f"unsupported global_atomic {mnem}")
+                    res = amd_atomic_apply(kind, nb, old, src_v)
                 mem.write_u(addr, nb, res)
                 if dst_sp is not None:
                     if is64:
@@ -1358,8 +1403,9 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     # 6. LDS (DS) instructions
     elif base.startswith("ds_"):
         lds_sz = len(w.lds)
-        is_load = ("load_" in base or "read_" in base)
-        is_store = ("store_" in base or "write_" in base)
+        amo = amd_atomic_kind(base)
+        is_load = amo is None and ("load_" in base or "read_" in base)
+        is_store = amo is None and ("store_" in base or "write_" in base)
         if is_load:
             dst_sp, addr_sp = specs[0], specs[1]
             sz = 1 if ("_i8" in base or "_u8" in base) else (2 if ("_i16" in base or "_u16" in base) else (8 if ("b64" in base or "b64" in mnem) else 4))
@@ -1388,9 +1434,11 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                     w.lds[a:a + sz] = (val & ((1 << (8 * sz)) - 1)).to_bytes(sz, "little")
         else:
             # DS atomic rtn ops: dst, vaddr, vdata[, vdata2]
+            if amo is None:
+                raise SimError(f"unsupported ds op {mnem}")
+            kind, nb = amo
+            is64 = nb == 8
             dst_sp, addr_sp, d0_sp = specs[0], specs[1], specs[2]
-            is64 = ("_b64" in base or "_u64" in base)
-            nb = 8 if is64 else 4
             for l in range(w.wave_size):
                 if (w.exec_mask >> l) & 1:
                     a = (w.read_lane32(addr_sp, l) + off_imm) & 0xFFFFFFFF
@@ -1398,22 +1446,13 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                         raise MemoryFault(f"LDS atomic OOB at {a}+{nb} (lds={lds_sz})")
                     old = int.from_bytes(w.lds[a:a + nb], "little")
                     s0v = w.read_lane64(d0_sp, l) if is64 else w.read_lane32(d0_sp, l)
-                    if "cmpstore" in base:
-                        cmp_v = s0v
-                        new_v = w.read_lane64(specs[3], l) if is64 else w.read_lane32(specs[3], l)
+                    if kind in ("cas_cmp_new", "cas_new_cmp"):
+                        s1v = w.read_lane64(specs[3], l) if is64 else w.read_lane32(specs[3], l)
+                        cmp_v, new_v = (s0v, s1v) if kind == "cas_cmp_new" else (s1v, s0v)
                         res = new_v if old == cmp_v else old
-                    elif "storexchg" in base: res = s0v
-                    elif "add" in base: res = old + s0v
-                    elif "sub" in base: res = old - s0v
-                    elif "min_i32" in base: res = min(i32(old), i32(s0v))
-                    elif "max_i32" in base: res = max(i32(old), i32(s0v))
-                    elif "min_u32" in base: res = min(old, s0v)
-                    elif "max_u32" in base: res = max(old, s0v)
-                    elif "and" in base: res = old & s0v
-                    elif "or" in base: res = old | s0v
-                    elif "xor" in base: res = old ^ s0v
-                    else: raise SimError(f"unsupported ds op {mnem}")
-                    w.lds[a:a + nb] = (res & ((1 << (8 * nb)) - 1)).to_bytes(nb, "little")
+                    else:
+                        res = amd_atomic_apply(kind, nb, old, s0v)
+                    w.lds[a:a + nb] = res.to_bytes(nb, "little")
                     if is64:
                         w.write_lane64(dst_sp, l, old)
                     else:
@@ -1547,6 +1586,42 @@ def self_test() -> int:
     except MemoryFault:
         pass
     assert abs(f16_bits_to_f32(f32_to_f16_bits(-1.25)) + 1.25) < 1e-3
+    # Atomic mnemonics of every generation decode exactly (xor is not or, 64-bit min/max keep their signedness).
+    want = {
+        "global_atomic_add": ("add", 4), "global_atomic_or": ("or", 4), "global_atomic_xor": ("xor", 4),
+        "global_atomic_smin": ("smin", 4), "global_atomic_umax": ("umax", 4), "global_atomic_cmpswap": ("cas", 4),
+        "global_atomic_swap_x2": ("swap", 8), "global_atomic_cmpswap_x2": ("cas", 8), "global_atomic_sub_x2": ("sub", 8),
+        "global_atomic_smin_x2": ("smin", 8), "global_atomic_umin_x2": ("umin", 8), "global_atomic_smax_x2": ("smax", 8),
+        "global_atomic_umax_x2": ("umax", 8), "global_atomic_and_x2": ("and", 8), "global_atomic_or_x2": ("or", 8),
+        "global_atomic_xor_x2": ("xor", 8), "global_atomic_add_u32": ("add", 4), "global_atomic_min_i32": ("smin", 4),
+        "global_atomic_max_u32": ("umax", 4), "global_atomic_xor_b32": ("xor", 4), "global_atomic_cmpswap_b32": ("cas", 4),
+        "global_atomic_add_u64": ("add", 8), "global_atomic_sub_u64": ("sub", 8), "global_atomic_min_i64": ("smin", 8),
+        "global_atomic_min_u64": ("umin", 8), "global_atomic_max_i64": ("smax", 8), "global_atomic_max_u64": ("umax", 8),
+        "global_atomic_and_b64": ("and", 8), "global_atomic_or_b64": ("or", 8), "global_atomic_xor_b64": ("xor", 8),
+        "global_atomic_swap_b64": ("swap", 8), "global_atomic_cmpswap_b64": ("cas", 8),
+        "ds_add_rtn_u32": ("add", 4), "ds_min_rtn_i32": ("smin", 4), "ds_max_rtn_u32": ("umax", 4),
+        "ds_xor_rtn_b32": ("xor", 4), "ds_wrxchg_rtn_b32": ("swap", 4), "ds_storexchg_rtn_b32": ("swap", 4),
+        "ds_cmpst_rtn_b32": ("cas_cmp_new", 4), "ds_cmpstore_rtn_b32": ("cas_new_cmp", 4),
+        "ds_add_rtn_u64": ("add", 8), "ds_sub_rtn_u64": ("sub", 8), "ds_min_rtn_i64": ("smin", 8),
+        "ds_min_rtn_u64": ("umin", 8), "ds_max_rtn_i64": ("smax", 8), "ds_max_rtn_u64": ("umax", 8),
+        "ds_and_rtn_b64": ("and", 8), "ds_or_rtn_b64": ("or", 8), "ds_xor_rtn_b64": ("xor", 8),
+        "ds_wrxchg_rtn_b64": ("swap", 8), "ds_storexchg_rtn_b64": ("swap", 8),
+        "ds_cmpst_rtn_b64": ("cas_cmp_new", 8), "ds_cmpstore_rtn_b64": ("cas_new_cmp", 8),
+    }
+    for mn, kn in want.items():
+        assert amd_atomic_kind(mn) == kn, f"{mn}: {amd_atomic_kind(mn)} != {kn}"
+    for mn in ("global_atomic_add_f32", "global_atomic_inc", "global_atomic_min_b64", "global_atomic_smin_i64",
+               "ds_cmpswap_rtn_b32", "ds_min_rtn_b64", "ds_swap_rtn_b32", "global_atomic_cmpst", "ds_add_u64",
+               "global_load_b64", "ds_store_b64", "ds_read_b64"):
+        assert amd_atomic_kind(mn) is None, f"{mn} decoded as {amd_atomic_kind(mn)}"
+    M64 = 0xFFFFFFFFFFFFFFFF
+    assert amd_atomic_apply("xor", 8, 0xF0F0F0F0F0F0F0F0, 0xFF00FF00FF00FF00) == 0x0FF00FF00FF00FF0
+    assert amd_atomic_apply("smin", 8, 1, M64) == M64                       # -1 < 1
+    assert amd_atomic_apply("umin", 8, 1, M64) == 1
+    assert amd_atomic_apply("smax", 8, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000) == 0x7FFFFFFFFFFFFFFF
+    assert amd_atomic_apply("smax", 8, 0xFFFFFFFF, 0x100000000) == 0x100000000   # no 32-bit truncation
+    assert amd_atomic_apply("smin", 4, 1, 0xFFFFFFFF) == 0xFFFFFFFF
+    assert amd_atomic_apply("sub", 8, 0, 1) == M64
     print("sim_amd_hsaco.py: self-test OK")
     return 0
 
