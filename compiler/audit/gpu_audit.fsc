@@ -84,6 +84,213 @@ fn gpu_audit_unwrap_cast(v: i64, def_idx: *i64) -> i64 {
     return cur
 }
 
+// @coop_mma arguments: the codegen divergence (gpu_opt/divergence.fsc) takes every load from private memory as
+// divergent, so the pointer of a slice parameter, and whatever is loaded through it, count as different in each
+// work-item there. GpuAuditUni proves more values the same in the whole workgroup, for this check only: a value
+// computed by pure operations from such values in a block that every work-item runs once (outside loops and divergent
+// branches, or in the block of the call), or loaded
+//   - from private memory through a kernel parameter that nothing in the kernel writes or lets its address escape
+//     (every work-item holds the same argument), or
+//   - from global or constant memory at such an address when no instruction that writes memory or synchronizes with
+//     other work-items can run before the load: in a race-free program every work-item then reads what the memory
+//     held when the dispatch started.
+struct GpuAuditUni {
+    start: i64,
+    cnt: i64,
+    vc: i64,
+    scnt: i64,
+    sstart: i64,
+    div_start: i64,
+    def_idx: *i64,
+    bb_div_ctrl: *u8,
+    ready: bool,
+    inst_bb: *i64,   // block of each instruction (-1 = unreachable)
+    ro: *u8,         // per slot: 1 = a kernel parameter nothing writes or lets its address escape
+    wr_in: *u8,      // per block: 1 = a writing or synchronizing instruction can run before the block starts
+    p_slot: *i64,    // per vreg: the slot a pointer points into (-1 = none)
+}
+
+// Instructions that neither write memory nor synchronize with other work-items: pure operations, plain loads, control
+// flow, work-item coordinates, and checks that only stop the work-item.
+fn gpu_audit_quiet_op(op: i64) -> bool {
+    if g_op_is_pure[op & 255] != 0u8 { return true }
+    return op == IROp.Nop || op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ ||
+           op == IROp.Switch || op == IROp.GpuBrUniform || op == IROp.Ret || op == IROp.SlotLoad ||
+           op == IROp.Load || op == IROp.LoadIdx || op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS ||
+           op == IROp.GpuKernArgLoad || op == IROp.GpuWorkitemId || op == IROp.GpuSubgroupInfo ||
+           op == IROp.GpuLeaShared || op == IROp.GpuPhi || op == IROp.BoundsTrap || op == IROp.NullTrap ||
+           op == IROp.GpuAssume || op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge
+}
+
+// A use of a pointer into slot s that is not a load through it or a pointer derived from it: the slot may change.
+fn gpu_audit_uni_use(u: *GpuAuditUni, inst: *IRInst, v: i64, field: i64) {
+    if v < 0 || v >= u.vc { return }
+    let s = u.p_slot[v]
+    if s < 0 || s >= u.scnt { return }
+    let op = inst.op
+    if field == 0 && (op == IROp.Load || op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS) { return }
+    if field == 0 && (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+       inst.dst >= 0 && inst.dst < u.vc && u.p_slot[inst.dst] == s { return }
+    u.ro[s] = 0u8
+}
+
+fn gpu_audit_uni_setup(u: *GpuAuditUni) {
+    u.ready = true
+    let start = u.start
+    let cnt = u.cnt
+    let vc = u.vc
+    let bb_cnt = g_gcfg_bb_cnt
+    u.inst_bb = mmap_alloc_buf(cnt + 1, sizeof(i64)) as *i64
+    u.ro      = mmap_alloc_buf(u.scnt + 1, sizeof(u8))
+    u.wr_in   = mmap_alloc_buf(bb_cnt + 1, sizeof(u8))
+    u.p_slot  = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    let q     = mmap_alloc_buf(bb_cnt + 1, sizeof(i64)) as *i64
+    var k: i64 = 0
+    while k < cnt { u.inst_bb[k] = -1; k += 1 }
+    var b: i64 = 0
+    while b < bb_cnt {
+        u.wr_in[b] = 0u8
+        k = g_gcfg_bb_start[b]
+        while k < g_gcfg_bb_end[b] { u.inst_bb[k] = b; k += 1 }
+        b += 1
+    }
+    // wr_in: the blocks a block with a writing or synchronizing instruction reaches through one edge or more
+    var qt: i64 = 0
+    b = 0
+    while b < bb_cnt {
+        var w = false
+        k = g_gcfg_bb_start[b]
+        while k < g_gcfg_bb_end[b] {
+            if !gpu_audit_quiet_op(g_ir[start + k].op) { w = true }
+            k += 1
+        }
+        if w {
+            var si: i64 = 0
+            while si < g_gcfg_succ_cnt[b] {
+                let s = g_gcfg_succ_to[g_gcfg_succ_off[b] + si]
+                if u.wr_in[s] == 0u8 { u.wr_in[s] = 1u8; q[qt] = s; qt += 1 }
+                si += 1
+            }
+        }
+        b += 1
+    }
+    var qh: i64 = 0
+    while qh < qt {
+        let x = q[qh]
+        qh += 1
+        var si: i64 = 0
+        while si < g_gcfg_succ_cnt[x] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[x] + si]
+            if u.wr_in[s] == 0u8 { u.wr_in[s] = 1u8; q[qt] = s; qt += 1 }
+            si += 1
+        }
+    }
+    sys_munmap(q as *u8, align_up((bb_cnt + 1) * sizeof(i64), 4096))
+    // p_slot: pointers into a slot (LeaLocal, then Mov, Cast, Add or Sub of such a pointer), to a fixpoint
+    var v: i64 = 0
+    while v < vc { u.p_slot[v] = -1; v += 1 }
+    var changed = true
+    while changed {
+        changed = false
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if inst_has_vreg_dst(op) && inst.dst >= 0 && inst.dst < vc && u.p_slot[inst.dst] < 0 {
+                var ps: i64 = -1
+                if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < u.scnt {
+                    ps = inst.imm
+                } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
+                          inst.a >= 0 && inst.a < vc {
+                    ps = u.p_slot[inst.a]
+                }
+                if ps >= 0 { u.p_slot[inst.dst] = ps; changed = true }
+            }
+            k += 1
+        }
+    }
+    // ro: parameter slots that no SlotStore writes and whose pointers are only loaded through or offset
+    var s: i64 = 0
+    while s < u.scnt {
+        if g_all_slots[u.sstart + s].is_param != 0 { u.ro[s] = 1u8 } else { u.ro[s] = 0u8 }
+        s += 1
+    }
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.SlotStore && inst.imm >= 0 && inst.imm < u.scnt { u.ro[inst.imm] = 0u8 }
+        gpu_audit_uni_use(u, inst, inst.a, 0)
+        gpu_audit_uni_use(u, inst, inst.b, 1)
+        // aux is an operand only where ir_defs.fsc says so (elsewhere it is a count, a label or 0)
+        if g_op_has_aux[inst.op & 255] != 0u8 || inst.op == IROp.GpuSubgroupShuffle {
+            gpu_audit_uni_use(u, inst, inst.aux, 2)
+        }
+        gpu_audit_uni_use(u, inst, inst.sret, 3)
+        if inst.op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                if pv >= 0 && pv < vc && u.p_slot[pv] >= 0 && u.p_slot[pv] < u.scnt { u.ro[u.p_slot[pv]] = 0u8 }
+                pi += 1
+            }
+        }
+        k += 1
+    }
+}
+
+// true when vreg v holds the same value in every work-item of the workgroup at the @coop_mma in block use_bb
+fn gpu_audit_uni(u: *GpuAuditUni, v: i64, use_bb: i64, depth: i64) -> bool {
+    if v < 0 || v >= u.vc { return true }
+    if (g_gpu_vreg_div[u.div_start + v] as i64) <= DIV_WG_UNIFORM { return true }
+    if depth > 24 { return false }
+    let di = u.def_idx[v]
+    if di < u.start || di >= u.start + u.cnt { return false }
+    if !u.ready { gpu_audit_uni_setup(u) }
+    let db = u.inst_bb[di - u.start]
+    if db < 0 { return false }
+    if db != use_bb && (g_gcfg_loop_hdr[db] >= 0 || u.bb_div_ctrl[db] != 0u8) { return false }
+    let inst = &g_ir[di]
+    let op = inst.op
+    if op == IROp.LeaLocal { return inst.imm >= 0 && inst.imm < u.scnt && u.ro[inst.imm] != 0u8 }
+    if op == IROp.ConstI || op == IROp.ConstF { return true }
+    if op == IROp.Mov || op == IROp.Cast || op == IROp.Select ||
+       (g_op_is_pure[op & 255] != 0u8 && ((op >= IROp.Add && op <= IROp.UGe) || (op >= IROp.FAdd && op <= IROp.VEqMask))) {
+        if !gpu_audit_uni(u, inst.a, use_bb, depth + 1) || !gpu_audit_uni(u, inst.b, use_bb, depth + 1) { return false }
+        if g_op_has_aux[op & 255] != 0u8 && !gpu_audit_uni(u, inst.aux, use_bb, depth + 1) { return false }
+        return true
+    }
+    if op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS || op == IROp.Load {
+        if inst.a < 0 || inst.a >= u.vc { return false }
+        let ps = u.p_slot[inst.a]
+        var asid = inst.imm & 15
+        if op == IROp.Load {
+            if ps < 0 { return false }
+            asid = AS_PRIVATE
+        }
+        if asid == AS_PRIVATE {
+            return ps >= 0 && ps < u.scnt && u.ro[ps] != 0u8 && gpu_audit_uni(u, inst.a, use_bb, depth + 1)
+        }
+        if asid != AS_GLOBAL && asid != AS_CONSTANT { return false }
+        if u.wr_in[db] != 0u8 { return false }
+        var k = g_gcfg_bb_start[db]
+        while u.start + k < di {
+            if !gpu_audit_quiet_op(g_ir[u.start + k].op) { return false }
+            k += 1
+        }
+        return gpu_audit_uni(u, inst.a, use_bb, depth + 1)
+    }
+    return false
+}
+
+fn gpu_audit_uni_free(u: *GpuAuditUni) {
+    if !u.ready { return }
+    sys_munmap(u.inst_bb as *u8, align_up((u.cnt + 1) * sizeof(i64), 4096))
+    sys_munmap(u.ro, align_up(u.scnt + 1, 4096))
+    sys_munmap(u.wr_in, align_up(g_gcfg_bb_cnt + 1, 4096))
+    sys_munmap(u.p_slot as *u8, align_up((u.vc + 1) * sizeof(i64), 4096))
+    u.ready = false
+}
+
 fn gpu_audit_kernel_fn(fi: i64) {
     gpu_fn_meta_ensure(fi + 1)
     gpu_cfg_build(fi)
@@ -259,6 +466,10 @@ fn gpu_audit_kernel_fn(fi: i64) {
         b += 1
     }
 
+    var ua = GpuAuditUni { start: start, cnt: cnt, vc: vc, scnt: scnt, sstart: sstart, div_start: m.div_start,
+                           def_idx: def_idx, bb_div_ctrl: bb_div_ctrl, ready: false, inst_bb: null, ro: null,
+                           wr_in: null, p_slot: null }
+
     // Check @shared reads with zero writes anywhere in kernel
     var sh_warned = mmap_alloc_buf(scnt + 4, sizeof(u8))
     si = 0; while si < scnt + 4 { sh_warned[si] = 0u8; si += 1 }
@@ -300,13 +511,13 @@ fn gpu_audit_kernel_fn(fi: i64) {
                     gpu_audit_diag_once(fi, MA_CAT_GPU_BARRIER, true, inst.line,
                         "@coop_mma_16x16x16_f16_f32 is inside a branch that work-items of one workgroup can take differently, but every work-item of the workgroup must call it (subgroup 0 computes D for all of them); move it out of the if/loop, or add @allow(gpu_barrier_div) on the kernel if every work-item really calls it", 0)
                 } else if has_div {
-                    var nonuni = gpu_audit_vdiv(m, vc, inst.a) > DIV_WG_UNIFORM || gpu_audit_vdiv(m, vc, inst.b) > DIV_WG_UNIFORM ||
-                                 gpu_audit_vdiv(m, vc, inst.aux) > DIV_WG_UNIFORM
+                    var nonuni = !gpu_audit_uni(&ua, inst.a, b, 0) || !gpu_audit_uni(&ua, inst.b, b, 0) ||
+                                 !gpu_audit_uni(&ua, inst.aux, b, 0)
                     var j = k - 1
                     while j >= g_gcfg_bb_start[b] && g_ir[start + j].op != IROp.GpuCoopMmaArgs && g_ir[start + j].op != IROp.GpuCoopMma { j -= 1 }
                     if j >= g_gcfg_bb_start[b] && g_ir[start + j].op == IROp.GpuCoopMmaArgs {
                         let pa = &g_ir[start + j]
-                        if gpu_audit_vdiv(m, vc, pa.a) > DIV_WG_UNIFORM || gpu_audit_vdiv(m, vc, pa.b) > DIV_WG_UNIFORM { nonuni = true }
+                        if !gpu_audit_uni(&ua, pa.a, b, 0) || !gpu_audit_uni(&ua, pa.b, b, 0) { nonuni = true }
                     }
                     if nonuni {
                         gpu_audit_diag_once(fi, MA_CAT_GPU_BARRIER, true, inst.line,
@@ -369,6 +580,7 @@ fn gpu_audit_kernel_fn(fi: i64) {
         b += 1
     }
 
+    gpu_audit_uni_free(&ua)
     sys_munmap(sh_warned, align_up(scnt + 4, 4096))
     sys_munmap(sh_vslot as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(sh_wr_cnt as *u8, align_up((scnt + 4) * sizeof(i64), 4096))
