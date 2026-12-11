@@ -22,8 +22,10 @@ f32 inputs avoid subnormals (gfx9 and gfx12 kernels flush f32 subnormals) and ke
 Reference: f32 + - * / sqrt are computed in f64 and rounded once to f32 (exact for these operations); f32 fma rounds
 the exact result (round-to-odd in f64, then to f32); f64 uses Python floats (math.fma for fma). f32x4.hadd adds
 (x0 + x2) + (x1 + x3), the order of both host backends; integer lanes wrap; u8x16.hadd is the byte sum mod 256.
-A NaN result must be a NaN (any payload); every other result must match bit for bit. On hardware, .sqrt lanes get the
-tolerance of the scalar @sqrt (one f32 ulp; f64: K18, 2^-22 relative) unless exact=True.
+A NaN result must be a NaN (any payload); every other result must match bit for bit (check mode "exact", the AMD
+simulator). On AMD hardware (mode "hw") .sqrt lanes get the tolerance of the scalar @sqrt (one f32 ulp; f64: K18,
+2^-22 relative). On Vulkan (mode "vulkan") division and sqrt follow the SPIR-V precision rules and subnormal operands
+or results may be flushed; everything else (hadd order, fma fused, bit moves) is still exact.
 """
 
 import math
@@ -32,6 +34,7 @@ from fractions import Fraction
 
 NL = 128                      # lanes: 2 workgroups x 64
 TYPES = ["f32x4", "i32x4", "u32x4", "f64x2", "u8x16"]
+VK_TYPES = ["f32x4", "i32x4", "u32x4", "f64x2"]   # u8x16 has no SPIR-V representation yet
 INFO = {
     "f32x4": ("f32", 4, 32, "f"),
     "i32x4": ("i32", 4, 32, "i"),
@@ -394,25 +397,63 @@ def param_bits(t):
 
 
 # ---------------------------------------------------------------------------------------------------- checking
-def _lane_ok(t, op, got, want, exact):
+# Operations whose results are bit moves (no rounding): exact on every backend.
+MOVES = {"and", "or", "xor", "splat_uniform", "splat_lane", "ctor", "compound_bits", "shared", "private",
+         "lane0", "lane_last", "lane_mid", "lane_uniform"}
+DIVS = {"div", "div_uniform", "compound"}
+
+
+def is_sub_bits(u, bits):
+    """A nonzero subnormal."""
+    if bits == 32:
+        return (u & 0x7F800000) == 0 and (u & 0x007FFFFF) != 0
+    return (u & 0x7FF0000000000000) == 0 and (u & 0x000FFFFFFFFFFFFF) != 0
+
+
+def _finite(u, bits):
+    return (u & (0x7F800000 if bits == 32 else 0x7FF0000000000000)) != (0x7F800000 if bits == 32 else 0x7FF0000000000000)
+
+
+def _ulps(got, want, bits):
+    sb = bits - 1
+    if (got >> sb) != (want >> sb):
+        return 1 << 64
+    return abs(got - want)
+
+
+def _lane_ok(t, op, got, want, mode, ins):
+    """mode "exact": bit for bit (NaN: any NaN). "hw": .sqrt within the scalar @sqrt tolerance of the hardware (one
+    f32 ulp; f64 2^-22 relative, K18). "vulkan": SPIR-V precision rules: division and sqrt within 3 ulp (f64 sqrt
+    2^-22 relative) for finite, nonzero (sqrt: positive) operands and unchecked otherwise; subnormal operands or
+    results may be flushed (unchecked)."""
     elem, n, bits, kind = INFO[t]
     if kind != "f":
         return got == want
+    if mode == "vulkan" and op not in MOVES:
+        if any(is_sub_bits(v, bits) for v in ins + [want]):
+            return True
+        if (op in DIVS or op == "sqrt") and any(not _finite(v, bits) or (v << 1) & ((1 << bits) - 1) == 0 for v in ins):
+            return True
+        if op == "sqrt" and (ins[0] >> (bits - 1)) != 0:  # sqrt of a negative value: undefined in SPIR-V
+            return True
     if is_nan_bits(want, bits):
         return is_nan_bits(got, bits)
     if got == want:
         return True
-    if exact or op != "sqrt" or is_nan_bits(got, bits):
+    if mode == "exact" or is_nan_bits(got, bits):
         return False
-    # hardware square root (same as the scalar @sqrt): one f32 ulp, f64 2^-22 relative (K18)
-    if bits == 32:
-        return abs(got - want) <= 1 and (got >> 31) == (want >> 31)
-    g, w = f64(got), f64(want)
-    return math.isfinite(g) and math.isfinite(w) and abs(g - w) <= abs(w) * 2.0 ** -22
+    if op == "sqrt" and bits == 64:
+        g, w = f64(got), f64(want)
+        return math.isfinite(g) and math.isfinite(w) and abs(g - w) <= abs(w) * 2.0 ** -22
+    if op == "sqrt":
+        return _ulps(got, want, bits) <= (1 if mode == "hw" else 3)
+    if mode == "vulkan" and op in DIVS:
+        return _ulps(got, want, bits) <= 3
+    return False
 
 
-def check(t, r, s, m=b"", q=b"", exact=True):
-    """Check one kernel's output buffers (bytes). exact=False allows the hardware sqrt tolerance."""
+def check(t, r, s, m=b"", q=b"", mode="exact"):
+    """Check one kernel's output buffers (bytes); mode as for _lane_ok."""
     elem, n, bits, kind = INFO[t]
     a, b, c = inputs()[t]
     u = [NPARAM[t] & ((1 << bits) - 1)] * n
@@ -427,7 +468,8 @@ def check(t, r, s, m=b"", q=b"", exact=True):
             got = lanes_of(t, r[off:off + 16])
             want = ref(a[i], b[i], c[i], u, i, p)
             for l in range(n):
-                if not _lane_ok(t, name, got[l], want[l], exact):
+                ins = [a[i][l], b[i][l], c[i][l], u[l]]
+                if not _lane_ok(t, name, got[l], want[l], mode, ins):
                     errs.append(f"{t} {name} lane {i} element {l}: got {got[l]:#x}, expected {want[l]:#x} "
                                 f"(x={a[i][l]:#x} y={b[i][l]:#x} z={c[i][l]:#x})")
         ss = 8 if bits == 64 else 4
@@ -437,7 +479,8 @@ def check(t, r, s, m=b"", q=b"", exact=True):
             want = ref(a[i], b[i], c[i], u, i)
             if kind == "i" and bits == 32:
                 want &= 0xFFFFFFFF
-            if not _lane_ok(t, name, got, want, exact):
+            ins = a[i] + b[i] + c[i] + u
+            if not _lane_ok(t, name, got, want, mode, ins):
                 errs.append(f"{t} {name} lane {i}: got {got:#x}, expected {want:#x}")
         if t == "u8x16":
             for k, (name, expr, ref) in enumerate(MASK_OPS):

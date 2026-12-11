@@ -20,6 +20,13 @@
 #   4. Live on gfx1101 via ROCr, same reference (.sqrt lanes within the scalar @sqrt tolerance; skipped without a
 #      device).
 #   5. The f32x4.hadd kernel of the F4 report (proto/F4/repro/y1_simd.fsc) compiles for every AMD target.
+#   6. SPIR-V: the f32x4/i32x4/u32x4/f64x2 kernels pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2). Before, '&|^' on float
+#      vectors and the f64x2 constructor were invalid SPIR-V, a vector merged with a guarded load was an invalid OpPhi,
+#      and a 16-byte @shared store was refused.
+#   7. The same kernels give the same results on RADV (FICSH_GPU_BACKEND=vulkan) and lavapipe, Vulkan 1.0/1.2/1.4,
+#      -O0/-O2, under the SPIR-V precision rules (division and sqrt within 3 ulp, subnormals may be flushed; hadd order,
+#      fused fma and everything else exact). Before, f32x4.hadd added in another order than the hosts and AMD, and
+#      RADV split .fma into a multiply and an add on Vulkan 1.0-1.3 (no NoContraction).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -35,6 +42,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import k17_simd_lib as L
 open(f"{sys.argv[2]}/k17.fsc", "w").write(L.program())
+open(f"{sys.argv[2]}/k17vk.fsc", "w").write(L.program(types=L.VK_TYPES))
 open(f"{sys.argv[2]}/k17.in", "wb").write(L.input_bytes())
 PY
 
@@ -158,13 +166,71 @@ import k17_simd_lib as L
 res = L.parse_live(open(sys.argv[2]).read())
 for t in L.TYPES:
     try:
-        L.check(t, res[f"{t} r"], res[f"{t} s"], res.get(f"{t} m", b""), res.get(f"{t} q", b""), exact=False)
+        L.check(t, res[f"{t} r"], res[f"{t} s"], res.get(f"{t} m", b""), res.get(f"{t} q", b""), mode="hw")
     except (AssertionError, KeyError) as e:
         print(f"FAIL: -{sys.argv[3]} live gfx1101 k_{t}: {e}", file=sys.stderr)
         sys.exit(1)
 PY
     done
     echo "  ok: live gfx1101 (ROCr): k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16 match the reference (-O0/-O2)"
+fi
+
+# 6. SPIR-V validation
+VKS="1.0 1.1 1.2 1.3 1.4"
+if gpu_tool spirv "spirv-val of the K17 Vulkan kernels"; then
+    for o in O0 O2; do
+        d="$WORK/vk$o"
+        mkdir -p "$d"
+        "$FICSHC" -$o -I "$ROOT" --gpu="$(for v in $VKS; do printf 'vulkan:%s,' "$v"; done | sed 's/,$//')" --gpu-emit-only \
+            --gpu-emit-dir="$d" "$WORK/k17vk.fsc" 2> "$d/err.txt" || fail "k17vk.fsc did not compile for Vulkan (-$o): $(head -n 3 "$d/err.txt")"
+        for v in $VKS; do
+            for t in f32x4 i32x4 u32x4 f64x2; do
+                spirv-val --target-env "vulkan$v" "$d/k_$t.vk${v/./}.spv" > "$d/val.txt" 2>&1 ||
+                    fail "-$o vulkan:$v k_$t: spirv-val: $(head -n 3 "$d/val.txt")"
+            done
+        done
+    done
+    echo "  ok: k_f32x4/k_i32x4/k_u32x4/k_f64x2 pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2)"
+fi
+
+# 7. live RADV and lavapipe, same reference under the SPIR-V precision rules
+vk_live() { # vk_live <backend> <validate 0|1>
+    local be="$1" val="$2" o v out
+    for o in O0 O2; do
+        [ -x "$WORK/k17vk_$o" ] || "$FICSHC" -$o -I "$ROOT" --gpu=vulkan:1.0,vulkan:1.2,vulkan:1.4 "$WORK/k17vk.fsc" \
+            -o "$WORK/k17vk_$o" || fail "build k17vk_$o"
+        for v in 1.0 1.2 1.4; do
+            out="$WORK/k17vk_${be}_${o}_$v"
+            set +e
+            FICSH_GPU_BACKEND=$be FICSH_GPU_VK_VERSION=$v FICSH_GPU_VK_VALIDATE=$val timeout 60 "$WORK/k17vk_$o" \
+                < "$WORK/k17.in" > "$out.out" 2> "$out.err"
+            rc=$?
+            set -e
+            [ "$rc" = 0 ] || fail "k17vk_$o on $be Vulkan $v exited $rc: $(head -c 400 "$out.err")"
+            ! grep -qE "VUID-|validation error" "$out.err" || fail "k17vk_$o on $be Vulkan $v: validation messages: $(head -c 400 "$out.err")"
+            python3 -I - "$ROOT/tests/gpu" "$out.out" "-$o $be Vulkan $v" << 'PY' || fail "k17vk_$o: wrong results on $be Vulkan $v"
+import sys
+sys.path.insert(0, sys.argv[1])
+import k17_simd_lib as L
+res = L.parse_live(open(sys.argv[2]).read())
+for t in L.VK_TYPES:
+    try:
+        L.check(t, res[f"{t} r"], res[f"{t} s"], mode="vulkan")
+    except (AssertionError, KeyError) as e:
+        print(f"FAIL: {sys.argv[3]} k_{t}: {e}", file=sys.stderr)
+        sys.exit(1)
+PY
+        done
+    done
+    echo "  ok: live $be: k_f32x4/k_i32x4/k_u32x4/k_f64x2 match the reference on Vulkan 1.0/1.2/1.4 (-O0/-O2)"
+}
+if gpu_has vulkan "K17 live RADV/hardware Vulkan SIMD kernels"; then
+    VAL=0
+    gpu_has vulkan "K17 Vulkan validation layer" validate && VAL=1
+    vk_live vulkan "$VAL"
+fi
+if gpu_has lavapipe "K17 live lavapipe SIMD kernels"; then
+    vk_live lavapipe 0
 fi
 
 gpu_summary
