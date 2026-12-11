@@ -17,9 +17,9 @@ subnormal or near the smallest normal, so a kernel that flushes subnormals (oper
 Nothing is contractible, so --fast-math gives the same results.
 
 Kernel g5b_h16: lane i writes h[i] = @f32_to_f16(w[i]) and g[i] = @f16_to_f32(k[i]) for f16 subnormal results and
-inputs. From Vulkan 1.2 these are OpFConvert to and from the SPIR-V f16 type (DenormPreserve 16); on 1.0/1.1 they are
-GLSL PackHalf2x16 / UnpackHalf2x16, whose f32 -> f16 rounding the GLSL spec leaves to the implementation
-(check_h=False there).
+inputs. Since G5c these are integer sequences on every Vulkan version (no f16 type, so no DenormPreserve 16), exact
+whatever the device does with float subnormals: mismatches() compares them with the exact reference only, also with
+allow_flush (tests/gpu/test_g5c_vk_half.sh checks every f16 value and 1.5 million f32 inputs).
 
 A zero result is compared without its sign (the sign of a zero is not what this test is about).
 
@@ -310,7 +310,8 @@ def expected():
 
 
 def flush_variants():
-    """Every combination of per-format subnormal handling for the f32/f64 results, and for the f16 conversions."""
+    """Every combination of per-format subnormal handling for the f32/f64 results (and the f16 conversions, which
+    mismatches() checks against the exact reference only)."""
     out = []
     for m32 in MODES:
         for m64 in MODES:
@@ -351,7 +352,7 @@ def _any_same(alts, got, signbit):
     return any(_same(w, got, signbit) for w in alts)
 
 
-def mismatches(out, check_h=True, allow_flush=False):
+def mismatches(out, allow_flush=False):
     """Every result of `out` (parse_live_output) that differs from the exact reference (with allow_flush: from the
     exact reference and from every flush_variants() model)."""
     r, d, f, h, g = out
@@ -370,10 +371,10 @@ def mismatches(out, check_h=True, allow_flush=False):
     for i in range(N):
         if f[i] not in [m[2][i] for m in models]:
             bad.append(f"lane {i} flags (a={xs[i]:#010x} b={ys[i]:#010x} p={us[i]:#018x} q={vs[i]:#018x}): {f[i]:#x}, expected {wf[i]:#x}")
-    for i in range(N):
-        if check_h and not _any_same([m[3][i] for m in models], h[i], 1 << 15):
+    for i in range(N):  # integer sequences: exact on every device
+        if not _same(wh[i], h[i], 1 << 15):
             bad.append(f"lane {i} f32_to_f16(w={ws[i]:#010x}): {h[i]:#06x}, expected {wh[i]:#06x}")
-        if not _any_same([m[4][i] for m in models], g[i], 1 << 31):
+        if not _same(wg[i], g[i], 1 << 31):
             bad.append(f"lane {i} f16_to_f32(k={ks[i]:#06x}): {g[i]:#010x}, expected {wg[i]:#010x}")
     return bad
 

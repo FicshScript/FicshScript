@@ -92,8 +92,7 @@ if gpu_tool spirv "G5b spirv-val of DenormPreserve"; then
                 spirv-dis "$s" > "$a" 2>&1 || fail "$c vulkan:$v $k: spirv-dis"
                 case "$k:$v" in
                     g5b_dn:*) want="32 64" ;;
-                    g5b_h16:1.0 | g5b_h16:1.1) want="32" ;;  # PackHalf2x16 / UnpackHalf2x16: no f16 type
-                    g5b_h16:*) want="16 32" ;;
+                    g5b_h16:*) want="32" ;;  # integer f16 conversions (G5c): no f16 type
                     g5b_int:*) want="" ;;
                 esac
                 got="$(modes "$a")"
@@ -133,19 +132,19 @@ vk_live() { # vk_live <backend> <validate 0|1>
             [ "$rc" = 0 ] || fail "$c $be Vulkan $v: exited $rc: $(head -c 600 "$out.err")"
             kept="$(sed -n 's/^\[ficsh-gpu vulkan\] subnormals kept in kernels: //p' "$out.err")"
             [ -n "$kept" ] || fail "$c $be Vulkan $v: no 'subnormals kept in kernels' debug line: $(head -c 600 "$out.err")"
-            case "$v" in 1.0 | 1.1) need="f32 f64"; checkh=0 ;; *) need="f16 f32 f64"; checkh=1 ;; esac
+            need="f32 f64"
             local missing=""
             for w in $need; do case ", $kept, " in *", $w, "*) ;; *) missing="$missing $w" ;; esac; done
             nnote="$(grep -c "^\[ficsh-gpu\] note: Vulkan device '.*' cannot keep .* subnormals in kernels; kernel 'g5b_dn' and later ones run with the device's own subnormal handling, which may flush them to zero$" "$out.err" || true)"
             if [ -z "$missing" ]; then
                 [ "$nnote" = 0 ] || fail "$c $be Vulkan $v: keeps $kept, but printed the note: $(grep 'note' "$out.err" | head -n 2)"
-                python3 -I - "$ROOT/tests/gpu" "$out.out" "$checkh" "$c $be Vulkan $v" << 'PY' || fail "$c $be Vulkan $v: subnormal results are not exact"
+                python3 -I - "$ROOT/tests/gpu" "$out.out" "$c $be Vulkan $v" << 'PY' || fail "$c $be Vulkan $v: subnormal results are not exact"
 import sys
 sys.path.insert(0, sys.argv[1])
 import g5b_denorm_lib as L
-bad = L.mismatches(L.parse_live_output(open(sys.argv[2], "rb").read()), check_h=sys.argv[3] == "1")
+bad = L.mismatches(L.parse_live_output(open(sys.argv[2], "rb").read()))
 for b in bad[:12]:
-    print(f"  {sys.argv[4]}: {b}", file=sys.stderr)
+    print(f"  {sys.argv[3]}: {b}", file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
                 exact_runs=$((exact_runs + 1))
@@ -154,14 +153,14 @@ PY
                 for w in $missing; do
                     grep -q "^\[ficsh-gpu\] note: .*cannot keep .*$w" "$out.err" || fail "$c $be Vulkan $v: the note does not name $w"
                 done
-                n="$(python3 -I - "$ROOT/tests/gpu" "$out.out" "$checkh" "$c $be Vulkan $v" << 'PY'
+                n="$(python3 -I - "$ROOT/tests/gpu" "$out.out" "$c $be Vulkan $v" << 'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import g5b_denorm_lib as L
 out = L.parse_live_output(open(sys.argv[2], "rb").read())
-bad = L.mismatches(out, check_h=sys.argv[3] == "1", allow_flush=True)
+bad = L.mismatches(out, allow_flush=True)
 for b in bad[:12]:
-    print(f"  {sys.argv[4]}: {b}", file=sys.stderr)
+    print(f"  {sys.argv[3]}: {b}", file=sys.stderr)
 print(L.count_flushed(out))
 sys.exit(1 if bad else 0)
 PY
@@ -173,7 +172,7 @@ PY
     done
     local vtxt="without the validation layer"
     [ "$val" = 1 ] && vtxt="validation layer on, no message on stdout or stderr"
-    [ "$exact_runs" -gt 0 ] && echo "  ok: live $be: f32/f64 subnormal arithmetic exact on Vulkan 1.0-1.4, f16 conversions on 1.2+ ($exact_runs runs, -O0/-O2/-O2 --fast-math; $vtxt)"
+    [ "$exact_runs" -gt 0 ] && echo "  ok: live $be: f32/f64 subnormal arithmetic and f16 conversions exact on Vulkan 1.0-1.4 ($exact_runs runs, -O0/-O2/-O2 --fast-math; $vtxt)"
     [ "$flush_runs" -gt 0 ] && echo "  ok: live $be: subnormals kept: $kept; one note, kernels run, results exact or flushed ($flushed of them flushed) on Vulkan 1.0-1.4 ($flush_runs runs; $vtxt)"
     return 0
 }
