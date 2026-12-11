@@ -426,8 +426,8 @@ def test_strategy_b_trap(ficshc, backend, tgt, tmp):
     run_bin(backend, bpath, "trap_before_barrier_k", (4, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
     trap_state = mem.read_u(p_trap, 4)
     trap_kind = mem.read_u(p_trap + 4, 4)
-    exp_state = 2 if backend == "amd" else 1
-    assert trap_state == exp_state and trap_kind == 1, f"{tgt} Strategy B expected state={exp_state}, kind=1, got state={trap_state}, kind={trap_kind}"
+    # Every backend publishes a complete record as state 2 (K11)
+    assert trap_state == 2 and trap_kind == 1, f"{tgt} Strategy B expected state=2, kind=1, got state={trap_state}, kind={trap_kind}"
     # Verify non-trapping lanes survived past the barrier
     assert mem.read_u(p_out, 4) == 2, f"{tgt} Strategy B expected out[0]==2, got {mem.read_u(p_out, 4)}"
 

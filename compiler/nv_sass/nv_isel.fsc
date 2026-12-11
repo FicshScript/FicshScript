@@ -438,7 +438,61 @@ fn nv_pred_on(f: *NvMirFn, i: i64, p: i64) {
     if p >= 0 { f.insts[i].pred_kind = NVOP_VREG; f.insts[i].pred = p }
 }
 
-fn nv_emit_trap_store(ctx: *NvIselCtx, bb: i64, code: i64, line: i64) {
+// What a trap writes into the record after claiming it: the kind (GPU_TRAP_KIND_*), the source line, and the two 64-bit
+// operand words (idx at +32, len at +40), each a vreg of dw words or, when the vreg is -1, the constant imm.
+struct NvTrapRec {
+    kind: i64,
+    line: i64,
+    bad_v: i64,
+    bad_dw: i64,
+    bad_imm: i64,
+    exp_v: i64,
+    exp_dw: i64,
+    exp_imm: i64,
+}
+
+fn nv_trap_rec_init(tr: *NvTrapRec, kind: i64, line: i64) {
+    tr.kind = kind; tr.line = line
+    tr.bad_v = -1; tr.bad_dw = 1; tr.bad_imm = 0
+    tr.exp_v = -1; tr.exp_dw = 1; tr.exp_imm = 0
+}
+
+// The lane's global id along dim: workgroup id * workgroup size + local id.
+fn nv_emit_global_id(ctx: *NvIselCtx, bb: i64, dim: i64) -> i64 {
+    let f = ctx.f
+    let cta = nv_emit_sysval_u32(f, bb, NV_SR_CTAID_X + dim)
+    let tid = nv_emit_sysval_u32(f, bb, NV_SR_TID_X + dim)
+    let wg  = nv_emit_wg_dim(ctx, bb, dim)
+    let r = nvmir_new_vreg(f, NVRC_GPR)
+    let _im = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, r, 0,
+                         NVOP_VREG, cta, 0, NVOP_VREG, wg, 0, NVOP_VREG, tid, 0, 0, 0)
+    return r
+}
+
+// A 64-bit operand word of the trap record as a two-word vreg: a one-word vreg is zero-extended, v < 0 gives imm.
+fn nv_trap_u64(f: *NvMirFn, bb: i64, v: i64, dw: i64, imm: i64) -> i64 {
+    if v >= 0 && dw > 1 { return v }
+    let r = nvmir_new_vreg(f, NVRC_GPR2)
+    if v >= 0 {
+        nv_emit_mov(f, bb, r, 0, NVOP_VREG, v, 0); nv_emit_imm32(f, bb, r, 1, 0)
+    } else {
+        nv_emit_imm32(f, bb, r, 0, imm & 0xFFFFFFFF); nv_emit_imm32(f, bb, r, 1, (imm >> 32) & 0xFFFFFFFF)
+    }
+    return r
+}
+
+// A store to the trap record (system scope), only in the lane whose CAS claimed it.
+fn nv_trap_stg(f: *NvMirFn, bb: i64, ptr: i64, v: i64, off: i64, width: i64, p_win: i64) {
+    let st = nvmir_emit(f, bb, NvOp.Stg, NVOP_NONE, -1, 0,
+                        NVOP_VREG, ptr, 0, NVOP_VREG, v, 0, NVOP_NONE, 0, 0, off, width | (NVSCOPE_SYS << 4))
+    nv_pred_on(f, st, p_win)
+}
+
+// The trap record (64 bytes; the layout AMD writes, read by gpu_report_trap_and_abort): a CAS 0 -> 1 on [0] claims it,
+// and the lane that won writes the kind [4] (first), the line [12], its global id x/y/z [16, 20, 24], its local linear
+// id [28], idx [32] and len [40] (u64), then, after a MEMBAR.SYS, publishes state 2 at [0]. The values are computed in
+// every lane of the block, only the stores are predicated (a predicated def would stretch a live range to the entry).
+fn nv_emit_trap_store(ctx: *NvIselCtx, bb: i64, tr: *NvTrapRec) {
     let abi = ctx.abi
     if abi.trap_off < 0 { return }
     let f = ctx.f
@@ -455,19 +509,22 @@ fn nv_emit_trap_store(ctx: *NvIselCtx, bb: i64, code: i64, line: i64) {
     let p_win = nvmir_new_vreg(f, NVRC_PRED)
     let _eq = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_win, 0,
                          NVOP_VREG, old, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
-    let c_vr = nv_to_imm_or_reg(f, bb, code)
-    let l_vr = nv_to_imm_or_reg(f, bb, line)
-    let s1 = nvmir_emit(f, bb, NvOp.Stg, NVOP_NONE, -1, 0,
-                        NVOP_VREG, ptr, 0, NVOP_VREG, c_vr, 0, NVOP_NONE, 0, 0, 4, NVMEM_B32 | (NVSCOPE_SYS << 4))
-    f.insts[s1].pred_kind = NVOP_VREG; f.insts[s1].pred = p_win
-    let s2 = nvmir_emit(f, bb, NvOp.Stg, NVOP_NONE, -1, 0,
-                        NVOP_VREG, ptr, 0, NVOP_VREG, l_vr, 0, NVOP_NONE, 0, 0, 12, NVMEM_B32 | (NVSCOPE_SYS << 4))
-    f.insts[s2].pred_kind = NVOP_VREG; f.insts[s2].pred = p_win
+    nv_trap_stg(f, bb, ptr, nv_to_imm_or_reg(f, bb, tr.kind), 4, NVMEM_B32, p_win)
+    nv_trap_stg(f, bb, ptr, nv_to_imm_or_reg(f, bb, tr.line), 12, NVMEM_B32, p_win)
+    var d: i64 = 0
+    while d < 3 {
+        nv_trap_stg(f, bb, ptr, nv_emit_global_id(ctx, bb, d), 16 + d * 4, NVMEM_B32, p_win)
+        d += 1
+    }
+    nv_trap_stg(f, bb, ptr, nv_emit_local_linear(ctx, bb), 28, NVMEM_B32, p_win)
+    nv_trap_stg(f, bb, ptr, nv_trap_u64(f, bb, tr.bad_v, tr.bad_dw, tr.bad_imm), 32, NVMEM_B64, p_win)
+    nv_trap_stg(f, bb, ptr, nv_trap_u64(f, bb, tr.exp_v, tr.exp_dw, tr.exp_imm), 40, NVMEM_B64, p_win)
     let _mb = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0,
                          NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVSCOPE_SYS)
+    nv_trap_stg(f, bb, ptr, nv_to_imm_or_reg(f, bb, 2), 0, NVMEM_B32, p_win)
 }
 
-fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, code: i64, line: i64) {
+fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, tr: *NvTrapRec) {
     let f = ctx.f
     let bb = *cur_bb_p
     let ok_bb = nvmir_new_bb(f)
@@ -478,7 +535,7 @@ fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, code: i64, l
         let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
         let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
-        nv_emit_trap_store(ctx, fail_bb, code, line)
+        nv_emit_trap_store(ctx, fail_bb, tr)
         let _ex = nvmir_emit(f, fail_bb, NvOp.Exit, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         *cur_bb_p = ok_bb
         return
@@ -493,7 +550,7 @@ fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, code: i64, l
         let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
         let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
-        nv_emit_trap_store(ctx, fail_bb, code, line)
+        nv_emit_trap_store(ctx, fail_bb, tr)
         nv_emit_imm32(f, fail_bb, pv, 0, 1)
         nvmir_add_succ(f, fail_bb, ok_bb)
         let _jf = nvmir_emit(f, fail_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
@@ -504,7 +561,7 @@ fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, code: i64, l
         let br = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, fail_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         f.insts[br].pred_kind = NVOP_VREG; f.insts[br].pred = fail_p
         let _j = nvmir_emit(f, bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
-        nv_emit_trap_store(ctx, fail_bb, code, line)
+        nv_emit_trap_store(ctx, fail_bb, tr)
         nv_emit_imm32(f, fail_bb, pv, 0, 1)
         nvmir_add_succ(f, fail_bb, ok_bb)
         let _jf = nvmir_emit(f, fail_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, ok_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
@@ -1823,6 +1880,8 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
         if !nv_ir_trap_active(inst) { return }
         let p_fail = nvmir_new_vreg(f, NVRC_PRED)
+        var tr: NvTrapRec
+        nv_trap_rec_init(&tr, gpu_trap_kind(inst), gpu_trap_line(inst))
         if op == IROp.BoundsTrap {
             // Full-width unsigned compare: idx and len are 64-bit vregs; low-dword compare misses idx >= 2^32.
             var va = ctx.vreg_mir[inst.a]
@@ -1842,19 +1901,20 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
                 vb = wb
             }
             nv_emit_icmp_to_pred(f, bb, p_fail, NVCMP_GE, false, cdw, va, vb)
-            var bkind: i64 = 1
-            if inst.aux > 0 { bkind = inst.aux }
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, bkind, inst.line)
+            tr.bad_v = va; tr.bad_dw = cdw; tr.exp_v = vb; tr.exp_dw = cdw
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
         } else if op == IROp.NullTrap {
             let zero64 = nvmir_new_vreg(f, NVRC_GPR2)
             nv_emit_imm32(f, bb, zero64, 0, 0); nv_emit_imm32(f, bb, zero64, 1, 0)
             nv_emit_icmp_to_pred(f, bb, p_fail, NVCMP_EQ, false, 2, ctx.vreg_mir[inst.a], zero64)
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, 2, inst.line)
+            tr.bad_v = ctx.vreg_mir[inst.a]; tr.bad_dw = 2
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
         } else {
             let zero = nv_to_imm_or_reg(f, bb, 0)
             let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_fail, 0,
                                 NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, 3, inst.line)
+            tr.bad_v = ctx.vreg_mir[inst.a]; tr.bad_dw = 1
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
         }
         return
     }
@@ -1904,13 +1964,7 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
         } else if sub == GPU_WID_LOCAL_LINEAR {
             r = nv_emit_local_linear(ctx, bb)
         } else {
-            let dim = sub - GPU_WID_GLOBAL_X
-            let cta = nv_emit_sysval_u32(f, bb, NV_SR_CTAID_X + dim)
-            let tid = nv_emit_sysval_u32(f, bb, NV_SR_TID_X + dim)
-            let wg  = nv_emit_wg_dim(ctx, bb, dim)
-            r = nvmir_new_vreg(f, NVRC_GPR)
-            let _im = nvmir_emit(f, bb, NvOp.IMad, NVOP_VREG, r, 0,
-                                 NVOP_VREG, cta, 0, NVOP_VREG, wg, 0, NVOP_VREG, tid, 0, 0, 0)
+            r = nv_emit_global_id(ctx, bb, sub - GPU_WID_GLOBAL_X)
         }
         nv_emit_mov(f, bb, dv, 0, NVOP_VREG, r, 0)
         return
@@ -1953,7 +2007,10 @@ fn nv_emit_loop_watchdog(ctx: *NvIselCtx, cur_bb_p: *i64) {
     f.insts[isub].s1_neg = 1u8
     let p_exp = nvmir_new_vreg(f, NVRC_PRED)
     let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_exp, 0, NVOP_VREG, ctx.v_wd_ctr, 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_LE)
-    nv_emit_trap_check(ctx, cur_bb_p, p_exp, 9, 0)
+    var tr: NvTrapRec
+    nv_trap_rec_init(&tr, GPU_TRAP_KIND_WATCHDOG, 0)
+    tr.bad_imm = g_gpu_watchdog_iters; tr.exp_imm = g_gpu_watchdog_iters
+    nv_emit_trap_check(ctx, cur_bb_p, p_exp, &tr)
 }
 
 fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {

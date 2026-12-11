@@ -353,7 +353,7 @@ def run_case(backend, obj, tgt, kname, build):
     probs = r.problems()
     want_line = src_line(kname, dict((c[0], c[2]) for c in CASES)[kname])
     state, kind, line = mem.read_u(pt, 4), mem.read_u(pt + 4, 4), mem.read_u(pt + 12, 4)
-    want_state = 2 if backend == "amd" else 1
+    want_state = 2  # a complete record on every backend (K11)
     if (state, kind, line) != (want_state, 1, want_line):
         probs.append(f"trap record (state, kind, line) = {(state, kind, line)}, expected {(want_state, 1, want_line)}")
     return probs
