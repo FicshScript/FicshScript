@@ -2424,15 +2424,18 @@ fn isel_emit_dp4a(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
     isel_copy_ir_vreg(f, bb, dv, GOP_VREG, acc, inst.tid)
 }
 
-fn isel_emit_coop_mma_hw(ctx: *AmdIselCtx, cur_bb_p: *i64, a_ptr: i64, b_ptr: i64, c_ptr: i64, d_ptr: i64, v_stride: i64, ps: i64) {
+// The matrix-unit tile op for the wave in `*cur_bb_p`, which runs it with EXEC = all lanes (isel_emit_coop_mma_wave0):
+// every operand it reads is made inside that region, `v_lane` the lane id included, so lanes without a work-item (a
+// workgroup smaller than the wave) load and store their part of the fragments too.
+fn isel_emit_coop_mma_hw(ctx: *AmdIselCtx, cur_bb_p: *i64, a_ptr: i64, b_ptr: i64, c_ptr: i64, d_ptr: i64, v_stride: i64, v_lane: i64) {
     let f = ctx.f
     let bb = *cur_bb_p
     let gen = ctx.isa_gen
 
     let rc = gmir_new_vreg(f, GRC_VGPR)
-    isel_emit2(f, bb, AmdOp.V_AND_B32, GOP_VREG, rc, 0, GOP_IMM, 15, 0, GOP_VREG, ctx.v_lane_id, 0, 0, 0)
+    isel_emit2(f, bb, AmdOp.V_AND_B32, GOP_VREG, rc, 0, GOP_IMM, 15, 0, GOP_VREG, v_lane, 0, 0, 0)
     let grp = gmir_new_vreg(f, GRC_VGPR)
-    isel_emit2(f, bb, AmdOp.V_LSHRREV_B32, GOP_VREG, grp, 0, GOP_IMM, 4, 0, GOP_VREG, ctx.v_lane_id, 0, 0, 0)
+    isel_emit2(f, bb, AmdOp.V_LSHRREV_B32, GOP_VREG, grp, 0, GOP_IMM, 4, 0, GOP_VREG, v_lane, 0, 0, 0)
     let rc_str = gmir_new_vreg(f, GRC_VGPR)
     isel_emit_vop3_safe(f, bb, AmdOp.V_MUL_LO_U32, rc_str, 0, GOP_VREG, rc, 0, GOP_VREG, v_stride, 0, GOP_NONE, 0, 0, 0)
 
@@ -2447,7 +2450,8 @@ fn isel_emit_coop_mma_hw(ctx: *AmdIselCtx, cur_bb_p: *i64, a_ptr: i64, b_ptr: i6
     var acc_rc = GRC_VGPR8
     var acc_words: i64 = 8
     if w64 { acc_rc = GRC_VGPR4; acc_words = 4 }
-    var k_start = ctx.v_zero
+    var k_start: i64 = -1
+    if gen == 11 { k_start = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0) }
     if gen == 12 {
         var k_sh: i64 = 3
         frag_rc = GRC_VGPR4; frag_words = 4
@@ -2566,12 +2570,108 @@ fn isel_emit_coop_mma_hw(ctx: *AmdIselCtx, cur_bb_p: *i64, a_ptr: i64, b_ptr: i6
         isel_emit2(f, bb, AmdOp.GLOBAL_STORE_B32, GOP_NONE, -1, 0, GOP_VREG, vd, ci, GOP_VREG, d_addr, 0, 0, GMIR_F_IS_MEM_ST)
         ci += 1
     }
-    isel_poison_exit(f, bb, ps)
+}
+
+// A 64-bit operand that is the same in every work-item (a @coop_mma pointer) as an SGPR pair: the first active lane's
+// copy when it lives in VGPRs.
+fn isel_uniform_s64(f: *GpuMirFn, bb: i64, vr: i64) -> i64 {
+    let rc = f.vregs[vr].rc
+    if rc == GRC_SGPR2 { return vr }
+    let td_w = f.wave_size
+    let sr = gmir_new_vreg(f, GRC_SGPR2)
+    var j: i64 = 0
+    while j < 2 {
+        if j >= grc_width(rc, td_w) {
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, sr, j, GOP_IMM, 0, 0, 0, 0)
+        } else if grc_is_vgpr(rc) {
+            isel_emit1(f, bb, AmdOp.V_READFIRSTLANE_B32, GOP_VREG, sr, j, GOP_VREG, vr, j, 0, 0)
+        } else {
+            isel_emit1(f, bb, AmdOp.S_MOV_B32, GOP_VREG, sr, j, GOP_VREG, vr, j, 0, 0)
+        }
+        j += 1
+    }
+    return sr
+}
+
+// K6: @coop_mma is collective across the workgroup: every work-item calls it, with the same a, b, c, d and stride, and
+// D is visible to the workgroup after @barrier_workgroup(). The matrix unit needs one whole wave, so subgroup 0 runs it
+// and the other waves skip it: they cannot race on an in-place accumulator (c == d), and a workgroup smaller than the
+// wave (a partial wave) still feeds every fragment lane. Waves hold work-items in local linear id order, so subgroup 0
+// is the wave whose first active lane has a linear id below the wave size. Inside, EXEC = all lanes (a whole-wave
+// region): the lane id, the pointers and the stride are made there again from SGPRs, as lanes without a work-item hold
+// nothing in per-lane registers. When the kernel can trap (Strategy B poison), a lane of subgroup 0 that already trapped
+// skips the op for the whole wave; the launch reports the trap.
+fn isel_emit_coop_mma_wave0(ctx: *AmdIselCtx, cur_bb_p: *i64, inst: *IRInst) {
+    let f = ctx.f
+    let pre_bb = *cur_bb_p
+    let s_a = isel_uniform_s64(f, pre_bb, ctx.vreg_mir[inst.a])
+    let s_b = isel_uniform_s64(f, pre_bb, ctx.vreg_mir[inst.b])
+    let s_c = isel_uniform_s64(f, pre_bb, ctx.vreg_mir[inst.aux])
+    let s_d = isel_uniform_s64(f, pre_bb, ctx.coop_d_ptr_vr)
+    let s_str = isel_to_sgpr32(f, pre_bb, GOP_VREG, ctx.coop_stride_vr, 0)
+    let s_lin0 = isel_to_sgpr32(f, pre_bb, GOP_VREG, ctx.v_lin_id, 0)
+    let mma_bb  = gmir_new_bb(f)
+    let done_bb = gmir_new_bb(f)
+    gmir_add_succ(f, pre_bb, done_bb)
+    gmir_add_succ(f, pre_bb, mma_bb)
+    isel_emit2(f, pre_bb, AmdOp.S_CMP_LT_U32, GOP_NONE, -1, 0, GOP_VREG, s_lin0, 0, GOP_IMM, f.wave_size, 0, 0, 0)
+    isel_emit1(f, pre_bb, AmdOp.S_CBRANCH_SCC0, GOP_NONE, -1, 0, GOP_NONE, 0, 0, done_bb, 0)
+    isel_emit1(f, pre_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, mma_bb, 0)
+
+    var bb = mma_bb
+    if ctx.v_poison >= 0 {
+        let m_bad = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_NE_U32, m_bad, 0, GOP_VREG, ctx.v_poison, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+        let go_bb = gmir_new_bb(f)
+        gmir_add_succ(f, bb, done_bb)
+        gmir_add_succ(f, bb, go_bb)
+        isel_emit2(f, bb, isel_op_s_cmp_lg_mask(f), GOP_NONE, -1, 0, GOP_VREG, m_bad, 0, GOP_IMM, 0, 0, 0, 0)
+        isel_emit1(f, bb, AmdOp.S_CBRANCH_SCC1, GOP_NONE, -1, 0, GOP_NONE, 0, 0, done_bb, 0)
+        isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, go_bb, 0)
+        bb = go_bb
+    }
+
+    let s_saved = gmir_new_vreg(f, GRC_LANEMASK)
+    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_VREG, s_saved, 0, GOP_PHYS_S, 126, 0, 0, 0)
+    let w_on = isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    ctx.in_wwm = true
+    let v_lane = gmir_new_vreg(f, GRC_VGPR)
+    if gmir_wave64(f) {
+        let v_lo = gmir_new_vreg(f, GRC_VGPR)
+        isel_emit3(f, bb, AmdOp.V_MBCNT_LO_U32_B32, GOP_VREG, v_lo, 0, GOP_IMM, -1, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+        isel_emit3(f, bb, AmdOp.V_MBCNT_HI_U32_B32, GOP_VREG, v_lane, 0, GOP_IMM, -1, 0, GOP_VREG, v_lo, 0, GOP_NONE, 0, 0, 0)
+    } else {
+        isel_emit3(f, bb, AmdOp.V_MBCNT_LO_U32_B32, GOP_VREG, v_lane, 0, GOP_IMM, -1, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+    }
+    let a_ptr = isel_to_vgpr64(f, bb, GOP_VREG, s_a)
+    let b_ptr = isel_to_vgpr64(f, bb, GOP_VREG, s_b)
+    let c_ptr = isel_to_vgpr64(f, bb, GOP_VREG, s_c)
+    let d_ptr = isel_to_vgpr64(f, bb, GOP_VREG, s_d)
+    let v_stride = isel_to_vgpr32(f, bb, GOP_VREG, s_str, 0)
+    var cur = bb
+    isel_emit_coop_mma_hw(ctx, &cur, a_ptr, b_ptr, c_ptr, d_ptr, v_stride, v_lane)
+    let w_off = isel_emit1(f, cur, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, 0, 0)
+    ctx.in_wwm = false
+    isel_wwm_mark(ctx, w_on, w_off)
+    gmir_add_succ(f, cur, done_bb)
+    isel_emit1(f, cur, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, done_bb, 0)
+    *cur_bb_p = done_bb
+}
+
+// The targets whose @coop_mma uses the matrix unit (gfx11/gfx12 WMMA, gfx90a and later CDNA MFMA); gfx908 and gfx10 run
+// the per-element loop below, which every work-item of the workgroup shares.
+fn isel_coop_mma_hw_target(ctx: *AmdIselCtx) -> bool {
+    let arch_num = AMD_ARCH_TABLE[ctx.arch_idx].arch_num
+    return ctx.isa_gen == 11 || ctx.isa_gen == 12 || (ctx.isa_gen == 9 && arch_num != 908)
 }
 
 fn isel_emit_coop_mma(ctx: *AmdIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     let f = ctx.f
     let pre_bb = *cur_bb_p
+    if isel_coop_mma_hw_target(ctx) {
+        isel_emit_coop_mma_wave0(ctx, cur_bb_p, inst)
+        return
+    }
     let ps = isel_poison_enter(ctx, pre_bb)
 
     let a_ptr = isel_to_vgpr64(f, pre_bb, GOP_VREG, ctx.vreg_mir[inst.a])
@@ -2579,12 +2679,6 @@ fn isel_emit_coop_mma(ctx: *AmdIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     let c_ptr = isel_to_vgpr64(f, pre_bb, GOP_VREG, ctx.vreg_mir[inst.aux])
     let d_ptr = isel_to_vgpr64(f, pre_bb, GOP_VREG, ctx.coop_d_ptr_vr)
     let v_stride = isel_to_vgpr32(f, pre_bb, GOP_VREG, ctx.coop_stride_vr, 0)
-
-    let arch_num = AMD_ARCH_TABLE[ctx.arch_idx].arch_num
-    if ctx.isa_gen == 11 || ctx.isa_gen == 12 || (ctx.isa_gen == 9 && arch_num != 908) {
-        isel_emit_coop_mma_hw(ctx, cur_bb_p, a_ptr, b_ptr, c_ptr, d_ptr, v_stride, ps)
-        return
-    }
 
     // Total workgroup thread count
     let wx = gmir_new_vreg(f, GRC_SGPR); isel_emit_wg_size_dim(ctx, pre_bb, 0, wx)
@@ -5089,7 +5183,6 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
             has_wg_barrier = true
         } else if si_op == IROp.CfgLoopMerge || si_op == IROp.SDiv || si_op == IROp.UDiv || si_op == IROp.SRem || si_op == IROp.URem || si_op == IROp.GpuCoopMma {
             has_loop_or_div = true
-            if si_op == IROp.GpuCoopMma { need_lane_id = true }
         } else if si_op == IROp.BoundsTrap {
             if g_gpu_trap_mode != GPU_TRAP_OFF && !((si_inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0) {
                 has_active_trap = true
