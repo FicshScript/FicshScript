@@ -15,8 +15,10 @@
 #      at -O0/-O2 for all 29 AMD targets. Decoding every s_waitcnt from its code word with the generation's layout
 #      (independent of ficshc's listing text): no wait names a count ficshc never needs (vmcnt/lgkmcnt above 14 below
 #      their maximum, or any expcnt: compute kernels export nothing).
-#   2. In g5_lds_order, the first wait or memory access after the acquire LDS load is a wait for LDS results
+#   2. In g5_lds_order, the first counter wait or memory access after the acquire LDS load is a wait for LDS results
 #      (lgkmcnt(0), or s_wait_dscnt 0 on gfx12) that does not wait for VMEM: the global load after it is ordered.
+#      Hazard waits (s_waitcnt_depctr, s_wait_alu) wait for no memory result and are skipped: on gfx1010-gfx1013 the
+#      EXEC write right after the load needs depctr vm_vsrc(0) first (G6a, VMEM-to-scalar-write).
 #   3. verify_amd_hsaco --listing passes every code object of g5_lds_order.
 
 set -euo pipefail
@@ -106,7 +108,8 @@ for o in ("O0", "O2"):
                 errs.append(f"-{o} {t}: expected one LDS load in g5_lds_order, found {len(loads)}")
                 continue
             nacq += 1
-            nxt = [x for x in insts[loads[0] + 1:] if x[0].startswith(("s_wait", "global_", "buffer_", "flat_", "scratch_"))]
+            nxt = [x for x in insts[loads[0] + 1:] if x[0].startswith(("s_wait", "global_", "buffer_", "flat_", "scratch_"))
+                   and x[0] not in ("s_waitcnt_depctr", "s_wait_alu")]
             mn, ops, w = nxt[0] if nxt else ("(none)", "", [0])
             if t.startswith("gfx12"):
                 ok = mn == "s_wait_dscnt" and (w[0] & 0xFFFF) == 0
@@ -114,7 +117,7 @@ for o in ("O0", "O2"):
                 (vm, lg, ex), mx = decode(t, w[0] & 0xFFFF)
                 ok = mn == "s_waitcnt" and lg == 0 and vm == mx[0]
             if not ok:
-                errs.append(f"-{o} {t}: the first wait or memory access after the acquire LDS load is '{mn} {ops}', "
+                errs.append(f"-{o} {t}: the first counter wait or memory access after the acquire LDS load is '{mn} {ops}', "
                             f"not a wait for LDS alone")
 if nacq != 2 * 29:
     errs.append(f"checked {nacq} acquire loads, expected {2 * 29}")
