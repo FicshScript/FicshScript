@@ -20,13 +20,16 @@
 #   4. Live on gfx1101 via ROCr, same reference, bit for bit (.sqrt is correctly rounded since K18; skipped without
 #      a device).
 #   5. The f32x4.hadd kernel of the F4 report (proto/F4/repro/y1_simd.fsc) compiles for every AMD target.
-#   6. SPIR-V: the f32x4/i32x4/u32x4/f64x2 kernels pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2). Before, '&|^' on float
-#      vectors and the f64x2 constructor were invalid SPIR-V, a vector merged with a guarded load was an invalid OpPhi,
-#      and a 16-byte @shared store was refused.
+#   6. SPIR-V: every kernel (also k_u8x16 and k_u8x16w, u8x16 without u8 scalars) passes spirv-val for Vulkan 1.0-1.4
+#      (-O0/-O2). Before, '&|^' on float vectors and the f64x2 constructor were invalid SPIR-V, a vector merged with a
+#      guarded load was an invalid OpPhi, a 16-byte @shared store was refused, and u8x16 (G4) was a 64-bit integer:
+#      splat, lane reads and hadd were invalid SPIR-V, .min/.eq_mask/.eq_mask4 an internal error.
 #   7. The same kernels give the same results on RADV (FICSH_GPU_BACKEND=vulkan) and lavapipe, Vulkan 1.0/1.2/1.4,
 #      -O0/-O2, under the SPIR-V precision rules (division and sqrt within 3 ulp, subnormals may be flushed; hadd order,
-#      fused fma and everything else exact). Before, f32x4.hadd added in another order than the hosts and AMD, and
-#      RADV split .fma into a multiply and an add on Vulkan 1.0-1.3 (no NoContraction).
+#      fused fma, u8x16 and everything else exact). Before, f32x4.hadd added in another order than the hosts and AMD,
+#      and RADV split .fma into a multiply and an add on Vulkan 1.0-1.3 (no NoContraction). k_u8x16 uses u8 scalars
+#      (Int8), which the runtime's Vulkan 1.0 path does not enable: there its launch must be refused with
+#      GPU_ERR_UNSUPPORTED naming i8; k_u8x16w runs on every version.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -41,8 +44,8 @@ python3 -I - "$ROOT/tests/gpu" "$WORK" << 'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import k17_simd_lib as L
-open(f"{sys.argv[2]}/k17.fsc", "w").write(L.program())
-open(f"{sys.argv[2]}/k17vk.fsc", "w").write(L.program(types=L.VK_TYPES))
+open(f"{sys.argv[2]}/k17.fsc", "w").write(L.program(u8w=True))
+open(f"{sys.argv[2]}/k17vk.fsc", "w").write(L.program(types=L.VK_TYPES, may_refuse=L.VK_I8_TYPES, u8w=True))
 open(f"{sys.argv[2]}/k17.in", "wb").write(L.input_bytes())
 PY
 
@@ -132,7 +135,27 @@ for o in ("O0", "O2"):
                         mem.read_bytes(pq, nq) if ty == "u8x16" else b"")
             except AssertionError as e:
                 raise AssertionError(f"-{o} {t}: {e}") from None
-print(f"  ok: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16 exact in the simulator on {' '.join(targets)} (-O0/-O2)")
+        # k_u8x16w (no u8 scalars; the kernel Vulkan 1.0 runs too)
+        mem = S.SimMemory(high_addr=True)
+        a, b, c = L.input_raw("u8x16")
+        nr, nq = L.NL * L.U8W_NR * 16, L.NL * L.U8W_NQ * 8
+        pa = mem.alloc(len(a), a, tag="a")
+        pb = mem.alloc(len(b), b, tag="b")
+        pc = mem.alloc(len(c), c, tag="c")
+        pr = mem.alloc(nr, b"\xEE" * nr, tag="r")
+        pq = mem.alloc(nq, b"\xEE" * nq, tag="q")
+        sti = L.u8w_st_input()
+        pst = mem.alloc(len(sti), sti, tag="st")
+        p_trap = mem.alloc(64, b"\0" * 64, tag="trap")
+        args = (R.pack_slice(pa, L.NL) + R.pack_slice(pb, L.NL) + R.pack_slice(pc, L.NL) +
+                R.pack_slice(pr, nr // 16) + R.pack_slice(pq, nq // 8) +
+                bytes(L.U8W_P) + R.pack_slice(pst, L.NL))
+        R.run_bin("amd", h, "k_u8x16w", (2, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+        try:
+            L.check_u8w(mem.read_bytes(pr, nr), mem.read_bytes(pq, nq), mem.read_bytes(pst, len(sti)))
+        except AssertionError as e:
+            raise AssertionError(f"-{o} {t}: {e}") from None
+print(f"  ok: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w exact in the simulator on {' '.join(targets)} (-O0/-O2)")
 PY
     # 3. verifier + llvm-objdump
     for o in O0 O2; do
@@ -170,9 +193,14 @@ for t in L.TYPES:
     except (AssertionError, KeyError) as e:
         print(f"FAIL: -{sys.argv[3]} live gfx1101 k_{t}: {e}", file=sys.stderr)
         sys.exit(1)
+try:
+    L.check_u8w(res["u8x16w r"], res["u8x16w q"], res["u8x16w st"])
+except (AssertionError, KeyError) as e:
+    print(f"FAIL: -{sys.argv[3]} live gfx1101 k_u8x16w: {e}", file=sys.stderr)
+    sys.exit(1)
 PY
     done
-    echo "  ok: live gfx1101 (ROCr): k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16 match the reference (-O0/-O2)"
+    echo "  ok: live gfx1101 (ROCr): k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w match the reference (-O0/-O2)"
 fi
 
 # 6. SPIR-V validation
@@ -184,13 +212,13 @@ if gpu_tool spirv "spirv-val of the K17 Vulkan kernels"; then
         "$FICSHC" -$o -I "$ROOT" --gpu="$(for v in $VKS; do printf 'vulkan:%s,' "$v"; done | sed 's/,$//')" --gpu-emit-only \
             --gpu-emit-dir="$d" "$WORK/k17vk.fsc" 2> "$d/err.txt" || fail "k17vk.fsc did not compile for Vulkan (-$o): $(head -n 3 "$d/err.txt")"
         for v in $VKS; do
-            for t in f32x4 i32x4 u32x4 f64x2; do
+            for t in f32x4 i32x4 u32x4 f64x2 u8x16 u8x16w; do
                 spirv-val --target-env "vulkan$v" "$d/k_$t.vk${v/./}.spv" > "$d/val.txt" 2>&1 ||
                     fail "-$o vulkan:$v k_$t: spirv-val: $(head -n 3 "$d/val.txt")"
             done
         done
     done
-    echo "  ok: k_f32x4/k_i32x4/k_u32x4/k_f64x2 pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2)"
+    echo "  ok: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2)"
 fi
 
 # 7. live RADV and lavapipe, same reference under the SPIR-V precision rules
@@ -208,21 +236,37 @@ vk_live() { # vk_live <backend> <validate 0|1>
             set -e
             [ "$rc" = 0 ] || fail "k17vk_$o on $be Vulkan $v exited $rc: $(head -c 400 "$out.err")"
             ! grep -qE "VUID-|validation error" "$out.err" || fail "k17vk_$o on $be Vulkan $v: validation messages: $(head -c 400 "$out.err")"
-            python3 -I - "$ROOT/tests/gpu" "$out.out" "-$o $be Vulkan $v" << 'PY' || fail "k17vk_$o: wrong results on $be Vulkan $v"
+            python3 -I - "$ROOT/tests/gpu" "$out.out" "-$o $be Vulkan $v" "$v" "$out.err" << 'PY' || fail "k17vk_$o: wrong results on $be Vulkan $v"
 import sys
 sys.path.insert(0, sys.argv[1])
 import k17_simd_lib as L
-res = L.parse_live(open(sys.argv[2]).read())
+text = open(sys.argv[2]).read()
+res = L.parse_live(text)
+refused = {ln[4:].strip() for ln in text.splitlines() if ln.startswith("U k_")}
 for t in L.VK_TYPES:
+    if t in L.VK_I8_TYPES and sys.argv[4] == "1.0":
+        # u8 scalars need Int8, which the runtime's Vulkan 1.0 path does not enable: refused, explicitly
+        if t not in refused or "requires capability i8" not in open(sys.argv[5]).read():
+            print(f"FAIL: {sys.argv[3]} k_{t}: expected the launch to be refused for the i8 capability", file=sys.stderr)
+            sys.exit(1)
+        continue
+    if t in refused:
+        print(f"FAIL: {sys.argv[3]} k_{t}: launch refused", file=sys.stderr)
+        sys.exit(1)
     try:
-        L.check(t, res[f"{t} r"], res[f"{t} s"], mode="vulkan")
+        L.check(t, res[f"{t} r"], res[f"{t} s"], res.get(f"{t} m", b""), res.get(f"{t} q", b""), mode="vulkan")
     except (AssertionError, KeyError) as e:
         print(f"FAIL: {sys.argv[3]} k_{t}: {e}", file=sys.stderr)
         sys.exit(1)
+try:
+    L.check_u8w(res["u8x16w r"], res["u8x16w q"], res["u8x16w st"])
+except (AssertionError, KeyError) as e:
+    print(f"FAIL: {sys.argv[3]} k_u8x16w: {e}", file=sys.stderr)
+    sys.exit(1)
 PY
         done
     done
-    echo "  ok: live $be: k_f32x4/k_i32x4/k_u32x4/k_f64x2 match the reference on Vulkan 1.0/1.2/1.4 (-O0/-O2)"
+    echo "  ok: live $be: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w match the reference on Vulkan 1.0/1.2/1.4 (-O0/-O2; k_u8x16 refused for i8 on 1.0)"
 }
 if gpu_has vulkan "K17 live RADV/hardware Vulkan SIMD kernels"; then
     VAL=0

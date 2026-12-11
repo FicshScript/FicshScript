@@ -34,7 +34,11 @@ from fractions import Fraction
 
 NL = 128                      # lanes: 2 workgroups x 64
 TYPES = ["f32x4", "i32x4", "u32x4", "f64x2", "u8x16"]
-VK_TYPES = ["f32x4", "i32x4", "u32x4", "f64x2"]   # u8x16 has no SPIR-V representation yet
+VK_TYPES = TYPES   # u8x16 is a uvec4 on Vulkan (G4)
+# k_u8x16 uses u8 scalars (splat of `n as u8`, lane reads, hadd), so it needs the Int8 capability; the runtime's
+# Vulkan 1.0 path enables no Int8 support and refuses it at launch (GPU_ERR_UNSUPPORTED, "requires capability i8").
+# k_u8x16w (below) uses no u8 scalar and runs on every Vulkan version.
+VK_I8_TYPES = ["u8x16"]
 INFO = {
     "f32x4": ("f32", 4, 32, "f"),
     "i32x4": ("i32", 4, 32, "i"),
@@ -536,7 +540,7 @@ fn main() -> i64 {{
 """
 
 
-def _host_block(t, in_off):
+def _host_block(t, in_off, may_refuse=False):
     elem, n, bits, kind = INFO[t]
     nr, ns, nm, nq = sizes(t)
     nv = NL
@@ -573,6 +577,9 @@ def _host_block(t, in_off):
     else:
         lines.append(f"        let rc = @gpu_launch(&q, cfg, k_{t}, gpu_slice(&da), gpu_slice(&db), gpu_slice(&dc), "
                      f"gpu_slice(&dr), gpu_slice(&ds), {param})")
+    if may_refuse:
+        # Vulkan 1.0: the launch may be refused for a missing capability; say so and go on with the next kernel
+        lines.append(f'        if rc == GPU_ERR_UNSUPPORTED {{ io_println("U k_{t}") }} else {{')
     lines.append(f'        if rc != GPU_OK {{ io_eprint("launch k_{t} rc="); io_print_i64(rc); io_println(""); return 3 }}')
     lines.append("        if gpu_download(&q, hr, &dr) != GPU_OK { return 4 }")
     lines.append("        if gpu_download(&q, hs, &ds) != GPU_OK { return 4 }")
@@ -583,20 +590,164 @@ def _host_block(t, in_off):
         lines.append(f"        if gpu_download(&q, (pq as *u64)[0..{nq // 8}], &dq) != GPU_OK {{ return 4 }}")
         lines.append(f'        dump_words("{t} m", pm as *u8, {nm})')
         lines.append(f'        dump_words("{t} q", pq as *u8, {nq})')
+    if may_refuse:
+        lines.append("        }")
     lines.append("    }")
     return "\n".join(lines)
 
 
-def program(types=TYPES):
+def program(types=TYPES, may_refuse=(), u8w=False):
+    """Kernels of `types` and a host program that runs each on the input; a kernel in may_refuse whose launch is
+    refused (GPU_ERR_UNSUPPORTED) prints "U k_<t>" instead of its results. u8w adds k_u8x16w."""
     off = 0
     blocks = []
     for t in TYPES:
         if t in types:
-            blocks.append(_host_block(t, off))
+            blocks.append(_host_block(t, off, t in may_refuse))
+        if t == "u8x16" and u8w:
+            blocks.append(_u8w_host_block(off))
         off += 3 * NL * 16
     host = HOST_TMPL.format(nin=off, body="\n".join(blocks))
     ks = "\n\n".join(kernel(t) for t in TYPES if t in types)
+    if u8w:
+        ks += "\n\n" + U8W_KERNEL
     return "import std.io\nimport std.os\nimport std.mem\nimport std.gpu\n\n" + ks + "\n" + host
+
+
+# k_u8x16w: u8x16 without any u8 scalar (no splat of a scalar, lane read or hadd), so no Int8 capability on Vulkan;
+# also a u8x16 kernel parameter (push constant on Vulkan), a @device function taking and returning u8x16 and a struct
+# with a u8x16 field in a buffer (read and written).
+U8W_NR = 10                   # result vectors per lane
+U8W_P = [(k * 71 + 130) & 255 for k in range(16)]   # the u8x16 parameter p
+U8W_NQ = 4                    # eq_mask (as u64) and eq_mask4 results per lane
+U8W_KERNEL = """struct U8wPair { tag: u32, v: u8x16 }
+
+@device
+fn u8w_mix(a: u8x16, b: u8x16) -> u8x16 {
+    return u8x16.min(a + b, a ^ b)
+}
+
+@kernel(workgroup = [64, 1, 1])
+fn k_u8x16w(a: []global u8x16, b: []global u8x16, c: []global u8x16, r: []global u8x16, q: []global u64, p: u8x16,
+            st: []global U8wPair) {
+    @shared var sh: [64]u8x16
+    let i = @global_id_x()
+    let lx = @local_id_x()
+    let x = a[i]
+    let y = b[i]
+    let z = c[i]
+    r[i * 10u32] = x + y
+    r[i * 10u32 + 1u32] = x - z
+    r[i * 10u32 + 2u32] = x * y
+    r[i * 10u32 + 3u32] = u8x16.min(y, z)
+    r[i * 10u32 + 4u32] = (x & y) | (z ^ x)
+    var w = x
+    var j: u32 = 0u32
+    while j < 3u32 {
+        w = w * y + z
+        j += 1u32
+    }
+    r[i * 10u32 + 5u32] = w
+    sh[lx] = x ^ z
+    @barrier_workgroup()
+    r[i * 10u32 + 6u32] = sh[63u32 - lx]
+    var pv: [4]u8x16
+    pv[0] = x
+    pv[1] = y
+    pv[2] = z
+    pv[3] = x - y
+    r[i * 10u32 + 7u32] = pv[(i >> 1u32) & 3u32]
+    var v = x
+    if (i & 1u32) == 0u32 { v = y * z }
+    r[i * 10u32 + 8u32] = v
+    let e = st[i]
+    var o = u8w_mix(p, e.v)
+    if (i & 3u32) == 1u32 { o = o * p }
+    r[i * 10u32 + 9u32] = o
+    st[i] = U8wPair { tag: u8x16.eq_mask(o, p) + e.tag, v: o - x }
+    q[i * 4u32] = u8x16.eq_mask(x, y) as u64
+    q[i * 4u32 + 1u32] = u8x16.eq_mask(x, x | y) as u64
+    q[i * 4u32 + 2u32] = u8x16.eq_mask4(x, z)
+    q[i * 4u32 + 3u32] = u8x16.eq_mask4(x & z, z)
+}"""
+
+
+def _u8w_host_block(in_off):
+    nv = NL
+    lines = ["    // k_u8x16w", "    {"]
+    for j, nm_ in enumerate(("a", "b", "c")):
+        lines.append(f"        var d{nm_} = gpu_alloc[u8x16](&dev, {nv}); defer gpu_free(&dev, &d{nm_})")
+        lines.append(f"        let h{nm_} = (&hin[{in_off + j * nv * 16}] as *u8x16)[0..{nv}]")
+        lines.append(f"        if gpu_upload(&q, &d{nm_}, h{nm_}) != GPU_OK {{ return 2 }}")
+    for nm_, ty, cnt in (("r", "u8x16", NL * U8W_NR), ("q", "u64", NL * U8W_NQ)):
+        nb = cnt * {"u8x16": 16, "u32": 4, "u64": 8}[ty]
+        lines.append(f"        var d{nm_} = gpu_alloc[{ty}](&dev, {cnt}); defer gpu_free(&dev, &d{nm_})")
+        lines.append(f"        let p{nm_} = heap_alloc({nb}); defer heap_free(p{nm_})")
+        lines.append(f"        for k in 0..{nb // 4} {{ (p{nm_} as *u32)[k] = 0xEEEEEEEEu32 }}")
+        lines.append(f"        if gpu_upload(&q, &d{nm_}, (p{nm_} as *{ty})[0..{cnt}]) != GPU_OK {{ return 2 }}")
+    lines.append(f"        var hst: [{NL}]U8wPair")
+    lines.append(f"        for k in 0..{NL} {{ hst[k].tag = (k as u32) << 16u32; hst[k].v = hc[k] }}")
+    lines.append(f"        var dst = gpu_alloc[U8wPair](&dev, {NL}); defer gpu_free(&dev, &dst)")
+    lines.append("        if gpu_upload(&q, &dst, hst[..]) != GPU_OK { return 2 }")
+    lines.append("        var pb: [16]u8")
+    lines.append("        for k in 0..16 { pb[k] = ((k * 71 + 130) & 255) as u8 }")
+    lines.append("        let pv = (&pb[0] as *u8x16)[0]")
+    lines.append("        let rc = @gpu_launch(&q, cfg, k_u8x16w, gpu_slice(&da), gpu_slice(&db), gpu_slice(&dc), "
+                 "gpu_slice(&dr), gpu_slice(&dq), pv, gpu_slice(&dst))")
+    lines.append('        if rc != GPU_OK { io_eprint("launch k_u8x16w rc="); io_print_i64(rc); io_println(""); return 3 }')
+    for nm_, ty, cnt in (("r", "u8x16", NL * U8W_NR), ("q", "u64", NL * U8W_NQ)):
+        nb = cnt * {"u8x16": 16, "u32": 4, "u64": 8}[ty]
+        lines.append(f"        if gpu_download(&q, (p{nm_} as *{ty})[0..{cnt}], &d{nm_}) != GPU_OK {{ return 4 }}")
+        lines.append(f'        dump_words("u8x16w {nm_}", p{nm_} as *u8, {nb})')
+    lines.append("        if gpu_download(&q, hst[..], &dst) != GPU_OK { return 4 }")
+    lines.append(f'        dump_words("u8x16w st", (&hst[0]) as *u8, {NL * 32})')
+    lines.append("    }")
+    return "\n".join(lines)
+
+
+def u8w_st_input():
+    """The st buffer k_u8x16w gets: lane i {tag: i << 16, v: c[i]} (32 bytes each)."""
+    c = inputs()["u8x16"][2]
+    return b"".join(struct.pack("<I12x", i << 16) + raw_of("u8x16", c[i]) for i in range(NL))
+
+
+def check_u8w(r, q, st):
+    """Check k_u8x16w's output buffers (bytes), exactly."""
+    t = "u8x16"
+    a, b, c = inputs()[t]
+    lw = lambda op, *vs: lanewise(t, op, *vs)
+    eqm = lambda u, v, sh: sum(1 << (sh * k) for k in range(16) if u[k] == v[k])
+    errs = []
+    if len(r) != NL * U8W_NR * 16 or len(q) != NL * U8W_NQ * 8 or len(st) != NL * 32:
+        raise AssertionError(f"k_u8x16w output sizes {len(r)}/{len(q)}/{len(st)}")
+    P = U8W_P
+    for i in range(NL):
+        x, y, z = a[i], b[i], c[i]
+        pi = (i // 64) * 64 + 63 - (i % 64)
+        w = x
+        for _ in range(3):
+            w = lw("add", lw("mul", w, y), z)
+        o = lw("min", lw("add", P, z), lw("xor", P, z))
+        if (i & 3) == 1:
+            o = lw("mul", o, P)
+        want = [lw("add", x, y), lw("sub", x, z), lw("mul", x, y), lw("min", y, z), lw("or", lw("and", x, y), lw("xor", z, x)),
+                w, lw("xor", a[pi], c[pi]), [x, y, z, lw("sub", x, y)][(i >> 1) & 3], lw("mul", y, z) if i % 2 == 0 else x,
+                o]
+        tag = int.from_bytes(st[i * 32:i * 32 + 4], "little")
+        sv = lanes_of(t, st[i * 32 + 16:i * 32 + 32])
+        if tag != (i << 16) + eqm(o, P, 1) or sv != lw("sub", o, x):
+            errs.append(f"k_u8x16w st lane {i}: got tag {tag:#x} v {raw_of(t, sv).hex()}, expected tag "
+                        f"{(i << 16) + eqm(o, P, 1):#x} v {raw_of(t, lw('sub', o, x)).hex()}")
+        for k, wv in enumerate(want):
+            got = lanes_of(t, r[(i * U8W_NR + k) * 16:(i * U8W_NR + k + 1) * 16])
+            if got != wv:
+                errs.append(f"k_u8x16w r[{k}] lane {i}: got {raw_of(t, got).hex()}, expected {raw_of(t, wv).hex()}")
+        for k, wv in enumerate((eqm(x, y, 1), eqm(x, lw("or", x, y), 1), eqm(x, z, 4), eqm(lw("and", x, z), z, 4))):
+            got = int.from_bytes(q[(i * U8W_NQ + k) * 8:(i * U8W_NQ + k + 1) * 8], "little")
+            if got != wv:
+                errs.append(f"k_u8x16w {'eq_mask4' if k > 1 else 'eq_mask'} {k} lane {i}: got {got:#x}, expected {wv:#x}")
+    if errs:
+        raise AssertionError(f"{len(errs)} wrong results; first: " + "; ".join(errs[:4]))
 
 
 def input_bytes():
