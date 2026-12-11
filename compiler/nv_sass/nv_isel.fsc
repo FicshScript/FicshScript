@@ -524,11 +524,14 @@ fn nv_emit_trap_store(ctx: *NvIselCtx, bb: i64, tr: *NvTrapRec) {
     nv_trap_stg(f, bb, ptr, nv_to_imm_or_reg(f, bb, 2), 0, NVMEM_B32, p_win)
 }
 
-fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, tr: *NvTrapRec) {
+// A check: in a lane where fail_p holds, write the trap record, then end the lane (Strategy A: a kernel without a
+// workgroup barrier, or ends, the loop watchdog) or poison it and go on (Strategy B). A lane that ends does not hold
+// back a barrier the other lanes wait at (PTX ISA, exit), as a wave AMD ends does not (isel_emit_watchdog_check).
+fn nv_emit_trap_check(ctx: *NvIselCtx, cur_bb_p: *i64, fail_p: i64, tr: *NvTrapRec, ends: bool) {
     let f = ctx.f
     let bb = *cur_bb_p
     let ok_bb = nvmir_new_bb(f)
-    if f.has_barrier == 0 {
+    if f.has_barrier == 0 || ends {
         let fail_bb = nvmir_new_bb(f)
         nvmir_add_succ(f, bb, fail_bb)
         nvmir_add_succ(f, bb, ok_bb)
@@ -1349,6 +1352,12 @@ fn nv_emit_coop_mma(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     f.insts[br_w].pred_kind = NVOP_VREG; f.insts[br_w].pred = p_w0
     let _jj = nvmir_emit(f, hw_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, join_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
     var go_bb = mma_bb
+    if ctx.has_watchdog {
+        // not every loop shape gets a convergence barrier at its exit, so lanes that leave a loop early can reach the
+        // matrix op apart from the lanes still in it: WARPSYNC first waits for every lane of warp 0 that has not
+        // exited (CUDA __syncwarp), so the votes below see the whole warp, less only the lanes the watchdog ended
+        let _ws = nvmir_emit(f, mma_bb, NvOp.WarpSync, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    }
     if ctx.poison_on && nv_access_poison_guarded(inst, false) {
         // Strategy B: when any lane of warp 0 is poisoned, the whole warp skips the matrix op (AMD:
         // isel_emit_coop_mma_wave0); the vote and the branch are uniform in warp 0
@@ -1362,6 +1371,21 @@ fn nv_emit_coop_mma(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
         let br_p = nvmir_emit(f, mma_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, join_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         f.insts[br_p].pred_kind = NVOP_VREG; f.insts[br_p].pred = p_any
         let _jg = nvmir_emit(f, mma_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, go_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    }
+    if ctx.has_watchdog {
+        // A lane the watchdog ended leaves warp 0 partial, and HMMA needs all 32 lanes: the warp skips the matrix op,
+        // as AMD skips it when the watchdog ended wave 0. The ballot and the branch are uniform in warp 0.
+        let act = nvmir_new_vreg(f, NVRC_GPR)
+        let _v = nvmir_emit(f, go_bb, NvOp.Vote, NVOP_VREG, act, 0, NVOP_PT, 7, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVVOTE_BALLOT)
+        let full = nv_to_imm_or_reg(f, go_bb, 0xFFFFFFFF)
+        let p_part = nvmir_new_vreg(f, NVRC_PRED)
+        let _pc = nvmir_emit(f, go_bb, NvOp.ISetP, NVOP_VREG, p_part, 0, NVOP_VREG, act, 0, NVOP_VREG, full, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
+        let all_bb = nvmir_new_bb(f)
+        nvmir_add_succ(f, go_bb, join_bb); nvmir_add_succ(f, go_bb, all_bb)
+        let br_a = nvmir_emit(f, go_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, join_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        f.insts[br_a].pred_kind = NVOP_VREG; f.insts[br_a].pred = p_part
+        let _ja = nvmir_emit(f, go_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, all_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+        go_bb = all_bb
     }
     nv_emit_coop_mma_hmma(ctx, go_bb, a_ptr, b_ptr, c_ptr, d_ptr, v_str)
     nvmir_add_succ(f, go_bb, join_bb)
@@ -1902,19 +1926,19 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
             }
             nv_emit_icmp_to_pred(f, bb, p_fail, NVCMP_GE, false, cdw, va, vb)
             tr.bad_v = va; tr.bad_dw = cdw; tr.exp_v = vb; tr.exp_dw = cdw
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr, false)
         } else if op == IROp.NullTrap {
             let zero64 = nvmir_new_vreg(f, NVRC_GPR2)
             nv_emit_imm32(f, bb, zero64, 0, 0); nv_emit_imm32(f, bb, zero64, 1, 0)
             nv_emit_icmp_to_pred(f, bb, p_fail, NVCMP_EQ, false, 2, ctx.vreg_mir[inst.a], zero64)
             tr.bad_v = ctx.vreg_mir[inst.a]; tr.bad_dw = 2
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr, false)
         } else {
             let zero = nv_to_imm_or_reg(f, bb, 0)
             let _c = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_fail, 0,
                                 NVOP_VREG, ctx.vreg_mir[inst.a], 0, NVOP_VREG, zero, 0, NVOP_NONE, 0, 0, 0, NVCMP_NE)
             tr.bad_v = ctx.vreg_mir[inst.a]; tr.bad_dw = 1
-            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr)
+            nv_emit_trap_check(ctx, cur_bb_p, p_fail, &tr, false)
         }
         return
     }
@@ -2010,7 +2034,8 @@ fn nv_emit_loop_watchdog(ctx: *NvIselCtx, cur_bb_p: *i64) {
     var tr: NvTrapRec
     nv_trap_rec_init(&tr, GPU_TRAP_KIND_WATCHDOG, 0)
     tr.bad_imm = g_gpu_watchdog_iters; tr.exp_imm = g_gpu_watchdog_iters
-    nv_emit_trap_check(ctx, cur_bb_p, p_exp, &tr)
+    // The lane ends, also in a kernel with barriers: a poisoned lane would go on looping
+    nv_emit_trap_check(ctx, cur_bb_p, p_exp, &tr, true)
 }
 
 fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
@@ -2338,9 +2363,9 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     }
 
     ctx.has_watchdog = (g_gpu_watchdog_iters > 0 && has_loop_or_div)
-    // Strategy B (nv_emit_trap_check): a lane that traps keeps running to the barriers, so every later access it
-    // reaches is guarded (nv_poison_guard)
-    ctx.poison_on = f.has_barrier != 0 && (has_trap || ctx.has_watchdog)
+    // Strategy B (nv_emit_trap_check): a lane that fails a check keeps running to the barriers, so every later access
+    // it reaches is guarded (nv_poison_guard); the watchdog ends the lane instead
+    ctx.poison_on = f.has_barrier != 0 && has_trap
     if ctx.has_watchdog {
         ctx.v_wd_ctr = nvmir_new_vreg(f, NVRC_GPR)
         nv_emit_imm32(f, ctx.mir_bb_of_ir[0], ctx.v_wd_ctr, 0, g_gpu_watchdog_iters)
