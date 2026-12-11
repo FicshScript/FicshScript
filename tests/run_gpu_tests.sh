@@ -111,6 +111,7 @@ SUITE=(
     "g7-coop-collective:$ROOT/tests/gpu/test_g7_coop_collective.sh $FICSHC"
     "g8-amd-memmodel:$ROOT/tests/gpu/test_g8_amd_memmodel.sh $FICSHC"
     "g8-spv-atomics:$ROOT/tests/gpu/test_g8_spv_atomics.sh $FICSHC"
+    "f3-spv-phi-split:$ROOT/tests/gpu/test_f3_spv_phi_split.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
