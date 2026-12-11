@@ -187,29 +187,33 @@ fn amd_format_u64_dec(dst: *u8, v: i64) -> i64 {
     return k
 }
 
-fn amd_waves_for_vgprs(arch_idx: i64, vgprs: i64) -> i64 {
+// Waves of `wave` lanes per SIMD that `vgprs` VGPRs per lane allow (LLVM getNumWavesPerEUWithNumVGPRs).
+fn amd_waves_for_vgprs(arch_idx: i64, wave: i64, vgprs: i64) -> i64 {
     let a = &AMD_ARCH_TABLE[arch_idx]
-    let g = a.vgpr_alloc_gran
+    let g = amd_vgpr_alloc_gran_w(arch_idx, wave)
     var v = vgprs
     if v < g { v = g }
-    let w = a.vgpr_file / align_up(v, g)
+    let w = amd_vgpr_file_w(arch_idx, wave) / align_up(v, g)
     if w > a.max_waves_simd { return a.max_waves_simd }
     if w < 1 { return 1 }
     return w
 }
 
-fn amd_kernel_vgpr_cap(kfi: i64, arch_idx: i64) -> i64 {
+// VGPR budget of kernel kfi on arch_idx when it runs with `wave` lanes: the workgroup bound's waves (times min_blocks)
+// spread over the 4 SIMDs a workgroup spans must fit the SIMD's VGPR file for that wave size.
+fn amd_kernel_vgpr_cap(kfi: i64, arch_idx: i64, wave: i64) -> i64 {
     let a = &AMD_ARCH_TABLE[arch_idx]
     var cap = a.max_vgprs
     let t = gpu_kernel_wg_bound(kfi)
+    let vfile = amd_vgpr_file_w(arch_idx, wave)
     if t > 0 {
-        let waves = (t + a.wave_size - 1) / a.wave_size
+        let waves = (t + wave - 1) / wave
         var b = g_funcs[kfi].gpu_min_blocks
         if b < 1 { b = 1 }
         var w = (b * waves + 3) / 4
-        let g = a.vgpr_alloc_gran
+        let g = amd_vgpr_alloc_gran_w(arch_idx, wave)
         var budget: i64 = 0
-        if w <= a.max_waves_simd { budget = (a.vgpr_file / w / g) * g }
+        if w <= a.max_waves_simd { budget = (vfile / w / g) * g }
         if budget < 32 && b > 1 {
             var m: GlMsg
             gl_init(&m); gl_kernel(&m, kfi)
@@ -218,13 +222,13 @@ fn amd_kernel_vgpr_cap(kfi: i64, arch_idx: i64) -> i64 {
             gpu_lim_warn(kfi, &m)
             w = (waves + 3) / 4
             budget = 0
-            if w <= a.max_waves_simd { budget = (a.vgpr_file / w / g) * g }
+            if w <= a.max_waves_simd { budget = (vfile / w / g) * g }
         }
         if budget > 0 && budget < cap { cap = budget }
     }
     let mr = g_funcs[kfi].gpu_max_regs
     if mr > 0 {
-        let eg = a.vgpr_granule
+        let eg = amd_vgpr_enc_gran_w(arch_idx, wave)
         let m = (mr / eg) * eg
         if m < cap { cap = m }
     }
@@ -337,17 +341,19 @@ fn amd_emit_program() {
             let want_asm = (g_gpu_debug_flags & GPU_DBG_ASM) != 0
             var ioff: *i64 = null as *i64
             var ioff_n: i64 = 0
+            let kwave = amd_kernel_wave_size(kfi, arch_idx)
+            td.wave_size = kwave
             while true {
                 amd_isel_fn(kfi, arch_idx, &mir, &abis[out_ki])
                 gpu_mir_verify_pre_ra(kfi, &mir)
-                if lbr_resv < 0 { vcap = amd_kernel_vgpr_cap(kfi, arch_idx) }
+                if lbr_resv < 0 { vcap = amd_kernel_vgpr_cap(kfi, arch_idx, kwave) }
                 td.max_vgprs = vcap
                 td.sgpr_resv_p1 = lbr_resv + 1
                 gpu_ra_alloc(&mir, &td, kfi)
                 if mir.max_vgpr_used > vcap {
                     gpu_die_at(kfi, 0, amd_arch_name(arch_idx), "kernel does not fit in VGPR cap from @kernel(workgroup/max_threads/min_blocks/max_regs)")
                 }
-                mir.est_occupancy = amd_waves_for_vgprs(arch_idx, mir.max_vgpr_used)
+                mir.est_occupancy = amd_waves_for_vgprs(arch_idx, kwave, mir.max_vgpr_used)
                 if g_opt_level >= 2 && g_gpu_sched_mode == GPU_SCHED_TUNED {
                     amd_schedule_fn(&mir, arch.isa_gen)
                 }
@@ -371,7 +377,7 @@ fn amd_emit_program() {
                 gpu_amd_sgpr_map(&sm, td.max_sgprs, g_gpu_watchdog_iters > 0)
                 lbr_resv = sm.lbr_resv
             }
-            let lim_mw = gpu_lim_note_regs(kfi, GPU_LIM_FAM_AMD, arch_idx, 0, mir.max_vgpr_used)
+            let lim_mw = gpu_lim_note_regs_amd(kfi, arch_idx, kwave, mir.max_vgpr_used)
             var kmax_wg = gpu_kernel_wg_bound(kfi)
             if kmax_wg <= 0 { kmax_wg = lim_mw }
             else if lim_mw > 0 && lim_mw < kmax_wg { kmax_wg = lim_mw }
@@ -393,6 +399,7 @@ fn amd_emit_program() {
                 eprint_cstr(" est_occ="); eprint_i64(mir.est_occupancy)
                 eprint_cstr(" vgpr_cap="); eprint_i64(vcap)
                 eprint_cstr(" max_wg="); eprint_i64(kmax_wg)
+                if mir.wave_size != arch.wave_size { eprint_cstr(" wave="); eprint_i64(mir.wave_size) }
                 if mir.lbr_cnt > 0 {
                     eprint_cstr(" long_branches="); eprint_i64(mir.lbr_cnt)
                     eprint_cstr(" long_branch_sgprs=s["); eprint_i64(mir.lbr_sgpr); eprint_cstr(":"); eprint_i64(mir.lbr_sgpr + 1)
@@ -420,6 +427,7 @@ fn amd_emit_program() {
             kd.lds_bytes     = mir.lds_bytes
             kd.sgpr_cnt      = mir.max_sgpr_used
             kd.vgpr_cnt      = mir.max_vgpr_used
+            kd.wave_size     = mir.wave_size
             kd.need_wg_x     = abis[out_ki].need_wg_x
             kd.need_wg_y     = abis[out_ki].need_wg_y
             kd.need_wg_z     = abis[out_ki].need_wg_z

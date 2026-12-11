@@ -21,9 +21,8 @@
 // second path, so this never pads less than LLVM. Where the wait an MFMA or DOT result needs depends on the writer,
 // the nearest writer on each path is taken. Rules for an instruction or mode this backend never emits (SI, MIMG,
 // DPP/SDWA, v_readlane/v_writelane EXEC, v_cmpx, s_getreg/s_setreg, LDS DMA, DGEMM, gfx1250) are not ported.
-// fixVALUPartialForwardingHazard and fixVALUMaskWriteHazard apply to wave64 on gfx11 only, which no target emits yet:
-// K2 adds them at the two marked places in amd_hz_fix. tools/verify_amd_hsaco.py check 9 re-derives every rule here
-// from the code object.
+// fixVALUPartialForwardingHazard and fixVALUMaskWriteHazard apply to wave64 kernels on gfx11 (@kernel(subgroup_size =
+// 64)). tools/verify_amd_hsaco.py check 9 re-derives every rule here from the code object.
 
 import core.config
 import core.mem_io
@@ -44,6 +43,8 @@ when os == "linux" && arch == "x86_64" {
 const AMD_HZ_INF = 1073741824
 const AMD_HZ_WS_SLOTS = 20  // wait-state counts a memoised search can stop at (every limit is at most 19)
 const AMD_HZ_TU_STATES = 21 // fixVALUTransUseHazard states: VALUs 0..6 x TRANS 0..2
+const AMD_HZ_PF_STATES = 100000 // fixVALUPartialForwardingHazard states: DefPos of 3 sources, ExecPos (each unset or
+                                // 0..8) x VALUs 0..9
 
 // Instruction classes (LLVM's isSALU is AMD_HZ_SALU or AMD_HZ_SOPP; isVMEM is a FLAT global / scratch access)
 const AMD_HZ_OTHER = 0
@@ -104,6 +105,7 @@ struct AmdHz {
     g950: bool,
     g101x: bool,            // gfx1010-gfx1013, gfx10-1-generic
     g110x: bool,            // gfx1100-gfx1103, gfx11-generic (VALUTransUseHazard)
+    g11w64: bool,           // a wave64 kernel on gfx11 (VALUPartialForwardingHazard, VALUMaskWriteHazard)
     lds_branch: bool,       // RunLdsBranchVmemWARHazardFixup: the kernel has LDS and VMEM accesses
     has_mfma: bool,
     has_dot: bool,
@@ -137,6 +139,12 @@ struct AmdHz {
     q_type: i64,
     q_ops: AmdHzOps,        // the instruction a search starts from
     c_ops: AmdHzOps,        // the candidate a predicate looks at
+    pf_key: *i64,           // fixVALUPartialForwardingHazard: (block, state) pairs queued, open addressing,
+    pf_qid: *i64,           // stamped with the query
+    pf_cap: i64,
+    pf_n: i64,
+    pf_work: *i64,          // its worklist of (block, state)
+    pf_wcap: i64,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1040,6 +1048,313 @@ fn amd_hz_fix_trans_use(hz: *AmdHz, mi: i64, cls: i64) {
     if found { amd_hz_new_before(f, mi, AmdOp.S_WAITCNT_DEPCTR, 0x0F9F) }
 }
 
+// Queue (block, state) for fixVALUPartialForwardingHazard unless this query already did (hasHazard's Worklist).
+fn amd_hz_pf_push(hz: *AmdHz, b: i64, st: i64, wn: *i64) {
+    let key = b * AMD_HZ_PF_STATES + st
+    if (hz.pf_n + 1) * 2 > hz.pf_cap {
+        // rehash this query's entries into a table twice the size
+        var ncap = hz.pf_cap * 2
+        if ncap < 1024 { ncap = 1024 }
+        let nk = mmap_alloc_buf(ncap, 8) as *i64
+        let nq = mmap_alloc_buf(ncap, 8) as *i64
+        var j: i64 = 0
+        while j < hz.pf_cap {
+            if hz.pf_qid[j] == hz.qid {
+                var h = (hz.pf_key[j] * 40503) & (ncap - 1)
+                while nq[h] == hz.qid { h = (h + 1) & (ncap - 1) }
+                nk[h] = hz.pf_key[j]
+                nq[h] = hz.qid
+            }
+            j += 1
+        }
+        if hz.pf_cap > 0 {
+            sys_munmap(hz.pf_key as *u8, align_up(hz.pf_cap * 8, 4096))
+            sys_munmap(hz.pf_qid as *u8, align_up(hz.pf_cap * 8, 4096))
+        }
+        hz.pf_key = nk
+        hz.pf_qid = nq
+        hz.pf_cap = ncap
+    }
+    var h = (key * 40503) & (hz.pf_cap - 1)
+    while hz.pf_qid[h] == hz.qid {
+        if hz.pf_key[h] == key { return }
+        h = (h + 1) & (hz.pf_cap - 1)
+    }
+    hz.pf_key[h] = key
+    hz.pf_qid[h] = hz.qid
+    hz.pf_n += 1
+    if wn[0] >= hz.pf_wcap {
+        hz.pf_work = mmap_grow_buf(hz.pf_work as *u8, hz.pf_wcap, 8, wn[0] + 1, &hz.pf_wcap) as *i64
+    }
+    hz.pf_work[wn[0]] = key
+    wn[0] += 1
+}
+
+// fixVALUPartialForwardingHazard (gfx11, wave64): a VALU with two or more distinct explicit VGPR sources, Va written
+// by a VALU before an SALU EXEC write and Vb by a VALU after it, with at most 2 VALUs between Va's write and Vb's (the
+// EXEC write aside) and at most 4 VALUs after Vb's, and no VMEM, LDS access or depctr va_vdst(0) between ->
+// s_waitcnt_depctr va_vdst(0). hasHazard over (block, state), state = the VALU count back to each source's nearest
+// write (DefPos), to the EXEC write (ExecPos) and back from mi (VALUs).
+fn amd_hz_fix_partial_fwd(hz: *AmdHz, mi: i64, cls: i64) {
+    let f = hz.f
+    if cls != AMD_HZ_VALU { return }
+    amd_hz_ops(f, mi, &hz.q_ops)
+    var sr: [3]i64
+    var sw: [3]i64
+    var ns: i64 = 0
+    var k: i64 = 0
+    while k < hz.q_ops.n {
+        if hz.q_ops.def[k] == 0 && hz.q_ops.imp[k] == 0 && hz.q_ops.kind[k] == GOP_PHYS_V {
+            var dup = false
+            var j: i64 = 0
+            while j < ns {
+                if sr[j] == hz.q_ops.reg[k] && sw[j] == hz.q_ops.w[k] { dup = true }
+                j += 1
+            }
+            if !dup && ns < 3 {
+                sr[ns] = hz.q_ops.reg[k]
+                sw[ns] = hz.q_ops.w[k]
+                ns += 1
+            }
+        }
+        k += 1
+    }
+    if ns <= 1 { return }
+    hz.qid += 1
+    hz.pf_n = 0
+    var wn: i64 = 0
+    var wi: i64 = 0
+    var b = f.insts[mi].bb
+    var i = f.insts[mi].prev
+    var dp: [3]i64
+    dp[0] = -1; dp[1] = -1; dp[2] = -1
+    var ex: i64 = -1
+    var valus: i64 = 0
+    var found = false
+    loop {
+        var expired = false
+        while i >= 0 {
+            if valus > 8 { expired = true; break }
+            let op = f.insts[i].op
+            let c = amd_hz_class(hz.gen, op)
+            if c == AMD_HZ_VMEM || c == AMD_HZ_DS ||
+               (op == AmdOp.S_WAITCNT_DEPCTR && ((f.insts[i].imm >> 12) & 15) == 0) {
+                expired = true
+                break
+            }
+            var changed = false
+            var any_def = dp[0] >= 0 || dp[1] >= 0 || dp[2] >= 0
+            if c == AMD_HZ_VALU {
+                amd_hz_ops(f, i, &hz.c_ops)
+                var s: i64 = 0
+                while s < ns {
+                    if dp[s] < 0 && amd_hz_ops_hit(&hz.c_ops, 1, GOP_PHYS_V, sr[s], sw[s]) {
+                        dp[s] = valus
+                        changed = true
+                    }
+                    s += 1
+                }
+            } else if c == AMD_HZ_SALU || c == AMD_HZ_SOPP {
+                if ex < 0 && any_def {
+                    amd_hz_ops(f, i, &hz.c_ops)
+                    if amd_hz_ops_hit(&hz.c_ops, 1, GOP_PHYS_S, AMD_HZ_EXEC, hz.lm) {
+                        ex = valus
+                        changed = true
+                    }
+                }
+            }
+            any_def = dp[0] >= 0 || dp[1] >= 0 || dp[2] >= 0
+            if valus > 4 && !any_def { expired = true; break }
+            if changed && ex >= 0 {
+                var pre = AMD_HZ_INF
+                var post = AMD_HZ_INF
+                var s: i64 = 0
+                while s < ns {
+                    if dp[s] >= 0 {
+                        if dp[s] >= ex {
+                            if dp[s] < pre { pre = dp[s] }
+                        } else if dp[s] < post {
+                            post = dp[s]
+                        }
+                    }
+                    s += 1
+                }
+                if post != AMD_HZ_INF {
+                    if post > 4 { expired = true; break }
+                    let intv2 = (ex - post) - 1
+                    if intv2 > 2 { expired = true; break }
+                    if pre != AMD_HZ_INF {
+                        let intv1 = pre - ex
+                        if intv1 > 2 || intv1 + intv2 > 2 { expired = true; break }
+                        found = true
+                        break
+                    }
+                }
+            }
+            if c == AMD_HZ_VALU { valus += 1 }
+            i = f.insts[i].prev
+        }
+        if found { break }
+        // A state with more than 8 VALUs expires at the first instruction of any block, so it is not queued.
+        if !expired && valus <= 8 {
+            let st = ((((dp[0] + 1) * 10 + dp[1] + 1) * 10 + dp[2] + 1) * 10 + ex + 1) * 10 + valus
+            var pi: i64 = 0
+            while pi < f.bbs[b].pred_cnt {
+                let p = f.preds[f.bbs[b].pred_start + pi]
+                if hz.reach[p] != 0 { amd_hz_pf_push(hz, p, st, &wn) }
+                pi += 1
+            }
+        }
+        if wi == wn { break }
+        let key = hz.pf_work[wi]
+        wi += 1
+        b = key / AMD_HZ_PF_STATES
+        var st = key % AMD_HZ_PF_STATES
+        valus = st % 10; st = st / 10
+        ex = (st % 10) - 1; st = st / 10
+        dp[2] = (st % 10) - 1; st = st / 10
+        dp[1] = (st % 10) - 1; st = st / 10
+        dp[0] = st - 1
+        i = f.bbs[b].tail
+    }
+    if found { amd_hz_new_before(f, mi, AmdOp.S_WAITCNT_DEPCTR, 0x0F9F) }
+}
+
+// fixVALUMaskWriteHazard's SGPR operands: EXEC, M0, null (and SCC, not modelled) are ignored; VCC counts also when
+// implicit, any other SGPR only when explicit.
+fn amd_hz_mw_sgpr(o: *AmdHzOps, k: i64) -> bool {
+    if o.kind[k] != GOP_PHYS_S { return false }
+    let r = o.reg[k]
+    if r == AMD_HZ_EXEC || r == AMD_HZ_EXEC + 1 || r == AMD_HZ_NULL || r == AMD_HZ_NULL + 1 { return false }
+    if r == AMD_HZ_VCC || r == AMD_HZ_VCC + 1 { return true }
+    return o.imp[k] == 0
+}
+
+// s_waitcnt_depctr fields fixVALUMaskWriteHazard merges (gfx11): sa_sdst [0], va_vcc [1], va_sdst [11:9], field-wise
+// minimum; the other fields keep `a`'s value.
+fn amd_hz_mw_merge(a: i64, b: i64) -> i64 {
+    var r = a
+    if (b & 1) < (r & 1) { r = r & ~1 }
+    if (b & 2) < (r & 2) { r = r & ~2 }
+    if (b & 0xE00) < (r & 0xE00) { r = (r & ~0xE00) | (b & 0xE00) }
+    return r
+}
+
+// fixVALUMaskWriteHazard (gfx11, wave64): an SALU or VALU writes an SGPR (or VCC) that an earlier VALU reads as its
+// lane mask (v_cndmask_b32 / v_add_co_ci_u32 / v_sub_co_ci_u32 / v_div_fmas implicitly VCC, v_cndmask_b32_e64 src2),
+// with no write of all those SGPRs between -> s_waitcnt_depctr after it: sa_sdst(0) after an SALU, va_vcc(0) after a
+// VALU writing VCC, va_sdst(0) after any other VALU. Earlier depctr in its block that wait for nothing else and have
+// no SGPR read after them are merged into it and removed. hasHazard over (block, the SGPRs not yet rewritten).
+fn amd_hz_fix_mask_write(hz: *AmdHz, mi: i64, cls: i64) {
+    let f = hz.f
+    let is_valu = cls == AMD_HZ_VALU
+    if !is_valu && cls != AMD_HZ_SALU && cls != AMD_HZ_SOPP { return }
+    amd_hz_ops(f, mi, &hz.q_ops)
+    var hreg: i64 = -1
+    var hw: i64 = 0
+    var has_read = false
+    var k: i64 = 0
+    while k < hz.q_ops.n {
+        if amd_hz_mw_sgpr(&hz.q_ops, k) {
+            if hz.q_ops.def[k] == 0 {
+                has_read = true
+            } else if hreg < 0 {
+                hreg = hz.q_ops.reg[k]
+                hw = hz.q_ops.w[k]
+            }
+        }
+        k += 1
+    }
+    if hreg < 0 { return }
+    let is_vcc = hreg == AMD_HZ_VCC || hreg == AMD_HZ_VCC + 1
+    var waits: [32]i64
+    var nwait: i64 = 0
+    hz.qid += 1
+    let q = hz.qid
+    var wn: i64 = 0
+    var b = f.insts[mi].bb
+    var i = f.insts[mi].prev
+    var st: i64 = 1                 // bit j: SGPR hreg + j not yet rewritten
+    if hw >= 2 { st = 3 }
+    let first_b = b
+    var first = true
+    var found = false
+    loop {
+        var expired = false
+        while i >= 0 {
+            if st == 0 { expired = true; break }
+            let op = f.insts[i].op
+            if op == AmdOp.V_CNDMASK_B32 || op == AmdOp.V_ADD_CO_CI_U32 || op == AmdOp.V_SUB_CO_CI_U32 ||
+               op == AmdOp.V_DIV_FMAS_F32 || op == AmdOp.V_DIV_FMAS_F64 {
+                if is_vcc { found = true; break }
+            } else if op == AmdOp.V_CNDMASK_B32_E64 {
+                if f.insts[i].sk2 == GOP_PHYS_S &&
+                   amd_hz_ovl(GOP_PHYS_S, f.insts[i].s2, gv_op_src_width_gen(&f.insts[i], 2, f.wave_size), GOP_PHYS_S, hreg, hw) {
+                    found = true
+                    break
+                }
+            }
+            if op == AmdOp.S_WAITCNT_DEPCTR {
+                if first && b == first_b && !has_read && (f.insts[i].imm & 0xF19C) == 0xF19C && nwait < 32 {
+                    waits[nwait] = i
+                    nwait += 1
+                }
+            } else {
+                amd_hz_ops(f, i, &hz.c_ops)
+                var j: i64 = 0
+                while j < hz.c_ops.n {
+                    if amd_hz_mw_sgpr(&hz.c_ops, j) {
+                        if hz.c_ops.def[j] == 0 {
+                            has_read = true
+                        } else {
+                            if (st & 1) != 0 && amd_hz_ovl(GOP_PHYS_S, hz.c_ops.reg[j], hz.c_ops.w[j], GOP_PHYS_S, hreg, 1) { st = st & 2 }
+                            if (st & 2) != 0 && amd_hz_ovl(GOP_PHYS_S, hz.c_ops.reg[j], hz.c_ops.w[j], GOP_PHYS_S, hreg + 1, 1) { st = st & 1 }
+                        }
+                    }
+                    j += 1
+                }
+            }
+            i = f.insts[i].prev
+        }
+        if found { break }
+        first = false
+        if !expired {
+            var pi: i64 = 0
+            while pi < f.bbs[b].pred_cnt {
+                let p = f.preds[f.bbs[b].pred_start + pi]
+                let key = p * AMD_HZ_TU_STATES + st
+                if hz.reach[p] != 0 && hz.seen_h[key] != q {
+                    hz.seen_h[key] = q
+                    hz.work_h[2 * wn] = p
+                    hz.work_h[2 * wn + 1] = st
+                    wn += 1
+                }
+                pi += 1
+            }
+        }
+        if wn == 0 { break }
+        wn -= 1
+        b = hz.work_h[2 * wn]
+        st = hz.work_h[2 * wn + 1]
+        i = f.bbs[b].tail
+    }
+    if !found { return }
+    var dc: i64 = 0xFF9E                            // sa_sdst(0)
+    if is_valu {
+        if is_vcc { dc = 0xFF9D } else { dc = 0xF19F } // va_vcc(0), va_sdst(0)
+    }
+    var w: i64 = 0
+    while w < nwait {
+        dc = amd_hz_mw_merge(dc, f.insts[waits[w]].imm)
+        gmir_unlink_inst(f, waits[w])
+        w += 1
+    }
+    let n = gmir_alloc_inst(f)
+    f.insts[n].op = AmdOp.S_WAITCNT_DEPCTR
+    f.insts[n].imm = dc
+    gmir_insert_after(f, mi, n)
+}
+
 // fixWMMAHazards (gfx11, gfx12): src0 or src1 overlaps the result of the previous WMMA with no VALU between -> v_nop
 fn amd_hz_fix_wmma(hz: *AmdHz, mi: i64) {
     let f = hz.f
@@ -1126,11 +1441,11 @@ fn amd_hz_fix(hz: *AmdHz, mi: i64) {
         amd_hz_fix_smem_vector(hz, mi, cls)
         if hz.lds_branch { amd_hz_fix_lds_branch(hz, mi) }
     }
-    // K2 (wave64 on gfx11): fixVALUPartialForwardingHazard goes here.
+    if hz.g11w64 { amd_hz_fix_partial_fwd(hz, mi, cls) }
     if hz.g110x { amd_hz_fix_trans_use(hz, mi, cls) }
     if op == AmdOp.V_WMMA_F32_16X16X16_F16 { amd_hz_fix_wmma(hz, mi) }
     if hz.g90a { amd_hz_fix_shift64(hz, mi) }
-    // K2 (wave64 on gfx11): fixVALUMaskWriteHazard goes here.
+    if hz.g11w64 { amd_hz_fix_mask_write(hz, mi, cls) }
 }
 
 // SIInstrInfo::insertNoops: s_nop chunks of at most 16 wait states (128 on gfx12) right before mi
@@ -1443,7 +1758,14 @@ fn amd_hz_run(f: *GpuMirFn) {
     hz.g950 = an == 950
     hz.g101x = gen == 10 && an < 1030
     hz.g110x = gen == 11 && (an < 1150 || an == 1199)
+    hz.g11w64 = gen == 11 && f.wave_size > 32
     hz.track_em = hz.xnack && gen <= 10
+    hz.pf_cap = 0
+    hz.pf_n = 0
+    hz.pf_wcap = 0
+    hz.pf_key = null as *i64
+    hz.pf_qid = null as *i64
+    hz.pf_work = null as *i64
     var has_wmma = false
     var has_ds = false
     var has_vmem = false
@@ -1470,7 +1792,7 @@ fn amd_hz_run(f: *GpuMirFn) {
         b += 1
     }
     hz.lds_branch = hz.g101x && has_ds && has_vmem
-    let pass1 = gen == 9 || hz.track_em || hz.g101x || hz.g110x || has_wmma
+    let pass1 = gen == 9 || hz.track_em || hz.g101x || hz.g110x || hz.g11w64 || has_wmma
     let pass2 = gen == 12
     if !pass1 && !pass2 { return }
     if hz.g90a && has_shift64 {
@@ -1554,4 +1876,9 @@ fn amd_hz_run(f: *GpuMirFn) {
     }
     if pass2 { amd_hz_sgpr_hazards(&hz) }
     sys_munmap(buf as *u8, bytes)
+    if hz.pf_cap > 0 {
+        sys_munmap(hz.pf_key as *u8, align_up(hz.pf_cap * 8, 4096))
+        sys_munmap(hz.pf_qid as *u8, align_up(hz.pf_cap * 8, 4096))
+    }
+    if hz.pf_wcap > 0 { sys_munmap(hz.pf_work as *u8, align_up(hz.pf_wcap * 8, 4096)) }
 }
