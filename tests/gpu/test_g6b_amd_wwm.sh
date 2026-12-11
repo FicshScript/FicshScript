@@ -11,7 +11,10 @@
 # left a loop by `break`, or reads a loop body's value after the loop) may still need a value in a register that the
 # liveness calls free there, and the whole-wave write destroyed it. Whole-wave VGPRs now get their own block of
 # registers (GpuVgprMap [wwm, wwm_end), allocated first, never given to a per-lane value), and the post-RA MIR check
-# rejects a VGPR written with EXEC widened outside that block, or a per-lane write into it.
+# rejects a VGPR written with EXEC widened outside that block, or a per-lane write into it. On gfx10 (no
+# v_permlane64_b32) the wave64 reduction and scan exchange the two halves through LDS with EXEC = all lanes: lanes of a
+# partial wave that have no work-item stored at their (unset) linear id, inside other lanes' slots; they now address the
+# wave's slot by lane 0's linear id and their lane id.
 #
 #   1. tests/gpu/g6b_wwm.fsc compiles for gfx908/942/1030/1101/1200 at -O0 and -O2, with and without --gpu-watchdog.
 #   2. In every listing, the VGPRs written between `s_mov exec, -1` and the next EXEC write (a whole-wave region) are
@@ -21,7 +24,8 @@
 #   4. Simulator: every kernel exact on each target and build. Before (b2513a0), 44 of the 60 kernel runs without the
 #      watchdog were wrong (ww_hdr 112/128 lanes on every target; ww_shuf64 96/128 on gfx1101/gfx1200). BASE
 #      (26.3.1.0) stops at step 1 on every target: its post-RA check rejects ww_hdr ("use of potentially uninitialized
-#      physical VGPR").
+#      physical VGPR"). ww_part48 (48 work-items per 64-lane wave): before e31ecad, 94/96 lanes wrong on gfx1030 (and
+#      gfx1010), with and without the watchdog; gfx9 and gfx11+ were right.
 #   5. Live on gfx1101 via ROCr (-O0 and -O2) and on RADV (Vulkan 1.2, validation): every kernel matches the host
 #      (skipped without a device).
 
@@ -111,7 +115,7 @@ n = 0
 for t in targets:
     for b in ("O0-wd", "O0-nowd", "O2-wd", "O2-nowd"):
         ks = kernels(f"{work}/{b}/{t}/err.txt")
-        assert len(ks) == 6, f"{b} {t}: {sorted(ks)}"
+        assert len(ks) == 7, f"{b} {t}: {sorted(ks)}"
         for k, (ww, pl) in ks.items():
             if k != "ww_shuf64" or t in RDNA11:
                 assert ww, f"{b} {t} {k}: no whole-wave region in the listing"
@@ -160,7 +164,7 @@ live() { # live <what> <binary> <env...>
     local rc=$?
     set -e
     [ "$rc" = 0 ] || fail "$what exited $rc: $(head -c 600 "$WORK/live.out" "$WORK/live.err")"
-    grep -q "^PASS g6b_wwm backend=.* ran=6$" "$WORK/live.out" || fail "$what: $(head -c 600 "$WORK/live.out" "$WORK/live.err")"
+    grep -q "^PASS g6b_wwm backend=.* ran=7$" "$WORK/live.out" || fail "$what: $(head -c 600 "$WORK/live.out" "$WORK/live.err")"
 }
 if gpu_has amd "G6b live ROCr gfx1101"; then
     for o in O0 O2; do
@@ -168,14 +172,14 @@ if gpu_has amd "G6b live ROCr gfx1101"; then
             fail "g6b_wwm live build (-$o): $(head -n 3 "$WORK/build.err")"
         live "g6b_wwm on amd (-$o)" "$WORK/g6b_amd_$o" FICSH_GPU_BACKEND=amd
     done
-    echo "  ok: live gfx1101 (ROCr, -O0 and -O2): all 6 kernels match the host"
+    echo "  ok: live gfx1101 (ROCr, -O0 and -O2): all 7 kernels match the host"
 fi
 if gpu_has vulkan "G6b live RADV with validation" validate; then
     "$FICSHC" -O2 --gpu=vulkan:1.2 "$SRC" -o "$WORK/g6b_vk" 2> "$WORK/build.err" ||
         fail "g6b_wwm Vulkan build: $(head -n 3 "$WORK/build.err")"
     live "g6b_wwm on vulkan 1.2" "$WORK/g6b_vk" FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.2 FICSH_GPU_VK_VALIDATE=1
     gpu_vk_val_clean "g6b_wwm on vulkan 1.2" "$WORK/live.out" "$WORK/live.err" || exit 1
-    echo "  ok: live Vulkan 1.2 (RADV): all 6 kernels match the host; validation clean"
+    echo "  ok: live Vulkan 1.2 (RADV): all 7 kernels match the host; validation clean"
 fi
 
 gpu_summary

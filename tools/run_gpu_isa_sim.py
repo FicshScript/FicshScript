@@ -638,7 +638,7 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
         assert got_x[i] == want, f"{tgt} w64_mma_cap out[{i}] 0x{got_x[i]:x} != 0x{want:x}"
 
 
-G6B_KERNELS = ("ww_hdr", "ww_hdr64", "ww_body", "ww_body64", "ww_scan64", "ww_shuf64")
+G6B_KERNELS = ("ww_hdr", "ww_hdr64", "ww_body", "ww_body64", "ww_scan64", "ww_shuf64", "ww_part48")
 
 
 def g6b_ref(kn, d, i):
@@ -657,6 +657,9 @@ def g6b_ref(kn, d, i):
         return (d[i] * 3 + lv) & m
     if kn == "ww_body64":
         return (d[i] * 3 + lv + 0x1234) & m
+    if kn == "ww_part48":  # one 48-lane subgroup per workgroup
+        g = i - i % 48
+        return (sum(d[g:g + 48]) + 3 * sum(x >> 3 for x in d[g:i + 1])) & m
     c = sum(1 for j in range(i - i % 64, i + 1) if (j & 7) >= lv)  # ww_scan64
     return (d[i] * 3 + c * (lv + 1)) & m
 
@@ -675,14 +678,15 @@ def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdo
         p_trap = mem.alloc(64, tag="trap")
         p_o = mem.alloc(n * 4, tag="out")
         p_d = mem.alloc(n * 4, struct.pack(f"<{n}I", *d), tag="data")
-        run_bin(backend, bpath, kn, (2, 1, 1), (64, 1, 1), mem, pack_slice(p_o, n) + pack_slice(p_d, n),
+        wg = 48 if kn == "ww_part48" else 64
+        run_bin(backend, bpath, kn, (2, 1, 1), (wg, 1, 1), mem, pack_slice(p_o, n) + pack_slice(p_d, n),
                 trap_addr=p_trap, has_traps=watchdog)
         got = struct.unpack(f"<{n}I", mem.read_bytes(p_o, n * 4))
-        wrong = [i for i in range(n) if got[i] != g6b_ref(kn, d, i)]
+        wrong = [i for i in range(2 * wg) if got[i] != g6b_ref(kn, d, i)]
         w0 = wrong[0] if wrong else -1
         out[kn] = (len(wrong), w0, got[w0] if wrong else 0, g6b_ref(kn, d, w0) if wrong else 0)
         if check:
-            assert not wrong, f"{tgt} {kn}: {len(wrong)}/{n} lanes wrong, e.g. lane {w0}: {got[w0]:#x} != {g6b_ref(kn, d, w0):#x}"
+            assert not wrong, f"{tgt} {kn}: {len(wrong)}/{2 * wg} lanes wrong, e.g. lane {w0}: {got[w0]:#x} != {g6b_ref(kn, d, w0):#x}"
     return out
 
 
