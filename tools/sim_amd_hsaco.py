@@ -18,6 +18,7 @@ Supports Wave32 (RDNA 1/2/3/3.5/4, GFX10..GFX12) and Wave64 (CDNA GFX908..950):
 
 import argparse
 import math
+from fractions import Fraction
 import os
 import re
 import struct
@@ -81,6 +82,43 @@ def f64_to_u64(x: float) -> int:
 
 def u64_to_f64(u: int) -> float:
     return struct.unpack("<d", struct.pack("<Q", u & 0xFFFFFFFFFFFFFFFF))[0]
+
+
+def fma_ieee(a: float, b: float, c: float) -> float:
+    """IEEE fma in f64: inf * 0 and inf - inf give NaN, an overflowing result a signed infinity."""
+    try:
+        return math.fma(a, b, c)
+    except ValueError:
+        return math.nan
+    except OverflowError:
+        return a * b + c
+
+
+def fma_f32_ieee(a: float, b: float, c: float) -> float:
+    """fma of f32 operands, correctly rounded once f32_to_u32 rounds it: the f64 fma is rounded to odd first, so the
+    second rounding cannot double-round (53 >= 24 + 2 bits)."""
+    s = fma_ieee(a, b, c)
+    if math.isfinite(s) and math.isfinite(a) and math.isfinite(b) and math.isfinite(c):
+        err = Fraction(a) * Fraction(b) + Fraction(c) - Fraction(s)
+        if err != 0 and (f64_to_u64(s) & 1) == 0:
+            s = math.nextafter(s, math.inf if err > 0 else -math.inf)
+    return s
+
+
+def div_fixup(q: float, den: float, num: float) -> float:
+    """V_DIV_FIXUP_F32/F64 (S0 = quotient, S1 = denominator, S2 = numerator): the special cases of IEEE division,
+    else the quotient with the sign of num / den. Exponent over/underflow of finite quotients is not modeled (the
+    simulated V_DIV_SCALE does not scale)."""
+    neg = (math.copysign(1.0, den) < 0) != (math.copysign(1.0, num) < 0)
+    if math.isnan(num) or math.isnan(den):
+        return math.nan
+    if (den == 0.0 and num == 0.0) or (math.isinf(den) and math.isinf(num)):
+        return math.nan
+    if den == 0.0 or math.isinf(num):
+        return -math.inf if neg else math.inf
+    if math.isinf(den) or num == 0.0:
+        return -0.0 if neg else 0.0
+    return -abs(q) if neg else abs(q)
 
 
 def f16_bits_to_f32(h: int) -> float:
@@ -1103,7 +1141,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 fa = u32_to_f32(w.read_lane32(specs[1], l, True))
                 fb = u32_to_f32(w.read_lane32(specs[2], l, True))
                 fc = u32_to_f32(w.read_lane32(specs[0] if base == "v_fmac_f32" else specs[3], l, True))
-                w.write_lane32(specs[0], l, f32_to_u32(math.fma(fa, fb, fc)))
+                w.write_lane32(specs[0], l, f32_to_u32(fma_f32_ieee(fa, fb, fc)))
     elif base in ("v_add_f64", "v_mul_f64", "v_min_f64", "v_max_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
@@ -1120,7 +1158,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
                 fb = u64_to_f64(w.read_lane64(specs[2], l, True, True))
                 fc = u64_to_f64(w.read_lane64(specs[3], l, True, True))
-                w.write_lane64(specs[0], l, f64_to_u64(math.fma(fa, fb, fc)))
+                w.write_lane64(specs[0], l, f64_to_u64(fma_ieee(fa, fb, fc)))
     elif base == "v_rcp_f32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
@@ -1175,10 +1213,10 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             if (w.exec_mask >> l) & 1:
                 if is64:
                     a, b, c = (u64_to_f64(w.read_lane64(specs[i], l, True, True)) for i in (1, 2, 3))
-                    w.write_lane64(specs[0], l, f64_to_u64(a * b + c))
+                    w.write_lane64(specs[0], l, f64_to_u64(fma_ieee(a, b, c)))
                 else:
                     a, b, c = (u32_to_f32(w.read_lane32(specs[i], l, True)) for i in (1, 2, 3))
-                    w.write_lane32(specs[0], l, f32_to_u32(a * b + c))
+                    w.write_lane32(specs[0], l, f32_to_u32(fma_f32_ieee(a, b, c)))
     elif base in ("v_div_fixup_f32", "v_div_fixup_f64"):
         is64 = base.endswith("_f64")
         for l in range(w.wave_size):
@@ -1187,14 +1225,12 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                     q = u64_to_f64(w.read_lane64(specs[1], l, True, True))
                     b = u64_to_f64(w.read_lane64(specs[2], l, True, True))
                     a = u64_to_f64(w.read_lane64(specs[3], l, True, True))
-                    res = (math.copysign(math.inf, a * b) if b == 0.0 and a != 0.0 else (math.nan if b == 0.0 and a == 0.0 else q))
-                    w.write_lane64(specs[0], l, f64_to_u64(res))
+                    w.write_lane64(specs[0], l, f64_to_u64(div_fixup(q, b, a)))
                 else:
                     q = u32_to_f32(w.read_lane32(specs[1], l, True))
                     b = u32_to_f32(w.read_lane32(specs[2], l, True))
                     a = u32_to_f32(w.read_lane32(specs[3], l, True))
-                    res = (math.copysign(math.inf, a * b) if b == 0.0 and a != 0.0 else (math.nan if b == 0.0 and a == 0.0 else q))
-                    w.write_lane32(specs[0], l, f32_to_u32(res))
+                    w.write_lane32(specs[0], l, f32_to_u32(div_fixup(q, b, a)))
     elif base in ("v_cvt_i32_f32", "v_cvt_u32_f32", "v_cvt_f32_i32", "v_cvt_f32_u32",
                   "v_cvt_f32_f64", "v_cvt_f64_f32", "v_cvt_i32_f64", "v_cvt_f64_i32",
                   "v_cvt_u32_f64", "v_cvt_f64_u32", "v_trunc_f64", "v_floor_f64"):
