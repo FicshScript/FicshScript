@@ -17,7 +17,7 @@ vector carried by a loop, an @shared round trip, a private array with a dynamic 
 
 Inputs mix edge values (NaN, +-0, +-inf, the largest finite value, 1.0; 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF; bytes 0,
 0x7F, 0x80, 0xFF) with pseudo-random ones, so every integer lane operation wraps and every special float case is hit.
-f32 inputs avoid subnormals (gfx9 and gfx12 kernels flush f32 subnormals) and keep quotients in range.
+f32 inputs avoid subnormals (Vulkan devices may flush them) and keep quotients in range.
 
 Reference: f32 + - * / sqrt are computed in f64 and rounded once to f32 (exact for these operations); f32 fma rounds
 the exact result (round-to-odd in f64, then to f32); f64 uses Python floats (math.fma for fma). f32x4.hadd adds

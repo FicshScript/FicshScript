@@ -231,6 +231,29 @@ def sim_fp_class(bits: int, is64: bool, mask: int) -> bool:
     return ((mask >> c) & 1) != 0
 
 
+def div_scale_exp_f32(num: float, den: float) -> int:
+    """The power of two V_DIV_SCALE_F32 multiplies both of its results by in the cases that scale numerator and
+    denominator alike (the quotient is unchanged, VCC stays clear), in the ISA's order: a subnormal denominator (64), a
+    denominator whose reciprocal is subnormal (-64), a tiny numerator (biased exponent <= 23: 64). The cases that set
+    VCC and scale one operand only (a quotient near the largest finite value or subnormal; V_DIV_FMAS undoes it) are
+    not modeled: 0, VCC clear, the sequence runs unscaled."""
+    if num == 0.0 or den == 0.0 or not math.isfinite(num) or not math.isfinite(den):
+        return 0
+    en = (f32_to_u32(num) >> 23) & 0xFF
+    ed = (f32_to_u32(den) >> 23) & 0xFF
+    tiny = Fraction(1, 1 << 126)
+    q_sub = abs(Fraction(num) / Fraction(den)) < tiny
+    if en - ed >= 96:
+        return 0
+    if ed == 0:
+        return 64
+    if abs(Fraction(1) / Fraction(den)) < tiny:
+        return 0 if q_sub else -64
+    if q_sub:
+        return 0
+    return 64 if en <= 23 else 0
+
+
 def div_fixup(q: float, den: float, num: float) -> float:
     """V_DIV_FIXUP_F32/F64 (S0 = quotient, S1 = denominator, S2 = numerator): the special cases of IEEE division,
     else the quotient with the sign of num / den. Exponent over/underflow of finite quotients is not modeled (the
@@ -466,6 +489,8 @@ def parse_hsaco(path: str):
                 "enable_wg_z": (rsrc2 >> 9) & 1,
                 "tid_dim": (rsrc2 >> 11) & 3,
                 "unpacked_tid": isa_gen in (9, 10),
+                "denorm32": (rsrc1 >> 16) & 3,
+                "denorm16_64": (rsrc1 >> 18) & 3,
             }
 
     dis_cpu = GENERIC_SIM_FALLBACK.get(cpu, cpu)
@@ -640,6 +665,10 @@ class WaveState:
         self.lds = lds
         self.scratch = scratch_mem
         self.kmeta = kmeta
+        # FLOAT_DENORM_MODE_32 / FLOAT_DENORM_MODE_16_64 of the kernel descriptor (compute_pgm_rsrc1 bits 17:16 /
+        # 19:18): bit 0 clear flushes subnormal operands, bit 1 clear subnormal results, to a zero of the same sign
+        self.dn32 = kmeta.get("denorm32", 3)
+        self.dn64 = kmeta.get("denorm16_64", 3)
 
         # AMDHSA initial SGPR layout
         self.sgpr[0] = kernarg_addr & 0xFFFFFFFF
@@ -668,6 +697,30 @@ class WaveState:
                 self.vgpr[l][2] = lz
             else:
                 self.vgpr[l][0] = (lx & 0x3FF) | ((ly & 0x3FF) << 10) | ((lz & 0x3FF) << 20)
+
+    def rf32(self, spec, l: int) -> float:
+        """An f32 operand of a VALU float op, flushed if it is subnormal and the f32 mode flushes inputs."""
+        u = self.read_lane32(spec, l, True) & 0xFFFFFFFF
+        if (self.dn32 & 1) == 0 and (u & 0x7F800000) == 0:
+            u &= 0x80000000
+        return u32_to_f32(u)
+
+    def fo32(self, u: int) -> int:
+        """The f32 result bits u of a VALU float op, flushed if subnormal and the f32 mode flushes results."""
+        if (self.dn32 & 2) == 0 and (u & 0x7F800000) == 0:
+            u &= 0x80000000
+        return u
+
+    def rf64(self, spec, l: int) -> float:
+        u = self.read_lane64(spec, l, True, True) & 0xFFFFFFFFFFFFFFFF
+        if (self.dn64 & 1) == 0 and (u & 0x7FF0000000000000) == 0:
+            u &= 0x8000000000000000
+        return u64_to_f64(u)
+
+    def fo64(self, u: int) -> int:
+        if (self.dn64 & 2) == 0 and (u & 0x7FF0000000000000) == 0:
+            u &= 0x8000000000000000
+        return u
 
     def read_s32(self, spec) -> int:
         kind, base, _w, neg, _av, iv = spec
@@ -1233,11 +1286,9 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             if (w.exec_mask >> l) & 1:
                 if is_f:
                     if is_64:
-                        ok = eval_cmp_float(base, u64_to_f64(w.read_lane64(s0_sp, l, True, True)),
-                                            u64_to_f64(w.read_lane64(s1_sp, l, True, True)))
+                        ok = eval_cmp_float(base, w.rf64(s0_sp, l), w.rf64(s1_sp, l))
                     else:
-                        ok = eval_cmp_float(base, u32_to_f32(w.read_lane32(s0_sp, l, True)),
-                                            u32_to_f32(w.read_lane32(s1_sp, l, True)))
+                        ok = eval_cmp_float(base, w.rf32(s0_sp, l), w.rf32(s1_sp, l))
                 else:
                     if is_64:
                         ok = eval_cmp_int(base, w.read_lane64(s0_sp, l), w.read_lane64(s1_sp, l))
@@ -1265,64 +1316,64 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     elif base in ("v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_min_f32", "v_max_f32"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u32_to_f32(w.read_lane32(specs[1], l, True))
-                fb = u32_to_f32(w.read_lane32(specs[2], l, True))
+                fa = w.rf32(specs[1], l)
+                fb = w.rf32(specs[2], l)
                 if base == "v_add_f32": r = fa + fb
                 elif base == "v_sub_f32": r = fa - fb
                 elif base == "v_subrev_f32": r = fb - fa
                 elif base == "v_mul_f32": r = fa * fb
                 elif base == "v_min_f32": r = fb if math.isnan(fa) else (fa if math.isnan(fb) else min(fa, fb))
                 else: r = fb if math.isnan(fa) else (fa if math.isnan(fb) else max(fa, fb))
-                w.write_lane32(specs[0], l, f32_to_u32(r))
+                w.write_lane32(specs[0], l, w.fo32(f32_to_u32(r)))
     elif base in ("v_fma_f32", "v_fmac_f32"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u32_to_f32(w.read_lane32(specs[1], l, True))
-                fb = u32_to_f32(w.read_lane32(specs[2], l, True))
-                fc = u32_to_f32(w.read_lane32(specs[0] if base == "v_fmac_f32" else specs[3], l, True))
-                w.write_lane32(specs[0], l, f32_to_u32(fma_f32_ieee(fa, fb, fc)))
+                fa = w.rf32(specs[1], l)
+                fb = w.rf32(specs[2], l)
+                fc = w.rf32(specs[0] if base == "v_fmac_f32" else specs[3], l)
+                w.write_lane32(specs[0], l, w.fo32(f32_to_u32(fma_f32_ieee(fa, fb, fc))))
     elif base in ("v_add_f64", "v_mul_f64", "v_min_f64", "v_max_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
-                fb = u64_to_f64(w.read_lane64(specs[2], l, True, True))
+                fa = w.rf64(specs[1], l)
+                fb = w.rf64(specs[2], l)
                 if base == "v_add_f64": r = fa + fb
                 elif base == "v_mul_f64": r = fa * fb
                 elif base == "v_min_f64": r = fb if math.isnan(fa) else (fa if math.isnan(fb) else min(fa, fb))
                 else: r = fb if math.isnan(fa) else (fa if math.isnan(fb) else max(fa, fb))
-                w.write_lane64(specs[0], l, f64_to_u64(r))
+                w.write_lane64(specs[0], l, w.fo64(f64_to_u64(r)))
     elif base == "v_fma_f64":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
-                fb = u64_to_f64(w.read_lane64(specs[2], l, True, True))
-                fc = u64_to_f64(w.read_lane64(specs[3], l, True, True))
-                w.write_lane64(specs[0], l, f64_to_u64(fma_ieee(fa, fb, fc)))
+                fa = w.rf64(specs[1], l)
+                fb = w.rf64(specs[2], l)
+                fc = w.rf64(specs[3], l)
+                w.write_lane64(specs[0], l, w.fo64(f64_to_u64(fma_ieee(fa, fb, fc))))
     elif base == "v_rcp_f32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u32_to_f32(w.read_lane32(specs[1], l, True))
-                w.write_lane32(specs[0], l, f32_to_u32(math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa))
+                fa = w.rf32(specs[1], l)
+                w.write_lane32(specs[0], l, w.fo32(f32_to_u32(math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa)))
     elif base == "v_rcp_f64":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
-                w.write_lane64(specs[0], l, f64_to_u64(math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa))
+                fa = w.rf64(specs[1], l)
+                w.write_lane64(specs[0], l, w.fo64(f64_to_u64(math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa)))
     elif base in ("v_sqrt_f32", "v_rsq_f32"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                xb = f32_to_u32(u32_to_f32(w.read_lane32(specs[1], l, True)))
-                w.write_lane32(specs[0], l, sim_trans_f32(xb, base == "v_rsq_f32"))
+                xb = f32_to_u32(w.rf32(specs[1], l))
+                w.write_lane32(specs[0], l, w.fo32(sim_trans_f32(xb, base == "v_rsq_f32")))
     elif base in ("v_sqrt_f64", "v_rsq_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                xb = f64_to_u64(u64_to_f64(w.read_lane64(specs[1], l, True, True)))
-                w.write_lane64(specs[0], l, sim_trans_f64(xb, base == "v_rsq_f64"))
+                xb = f64_to_u64(w.rf64(specs[1], l))
+                w.write_lane64(specs[0], l, w.fo64(sim_trans_f64(xb, base == "v_rsq_f64")))
     elif base == "v_ldexp_f64":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                xb = f64_to_u64(u64_to_f64(w.read_lane64(specs[1], l, True, True)))
-                w.write_lane64(specs[0], l, sim_ldexp_f64(xb, i32(w.read_lane32(specs[2], l))))
+                xb = f64_to_u64(w.rf64(specs[1], l))
+                w.write_lane64(specs[0], l, w.fo64(sim_ldexp_f64(xb, i32(w.read_lane32(specs[2], l)))))
     elif base == "v_bcnt_u32_b32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
@@ -1340,60 +1391,58 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 va = w.read_lane32(specs[1], l) & 0xFFFFFFFF
                 w.write_lane32(specs[0], l, 0xFFFFFFFF if va == 0 else ((va & -va).bit_length() - 1))
     elif base in ("v_div_scale_f32", "v_div_scale_f64"):
-        # Compute scaled numerator/denominator without premature exponent overflow
+        # S0 = the value to scale, S1 = denominator, S2 = numerator; f32: div_scale_exp_f32; f64 is not scaled
         is64 = base.endswith("_f64")
         cout = 0
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                s0v = u64_to_f64(w.read_lane64(specs[2], l, True, True)) if is64 else u32_to_f32(w.read_lane32(specs[2], l, True))
+                s0v = w.rf64(specs[2], l) if is64 else w.rf32(specs[2], l)
+                if not is64 and len(specs) >= 5:
+                    s0v *= 2.0 ** div_scale_exp_f32(w.rf32(specs[4], l), w.rf32(specs[3], l))
                 if is64:
-                    w.write_lane64(specs[0], l, f64_to_u64(s0v))
+                    w.write_lane64(specs[0], l, w.fo64(f64_to_u64(s0v)))
                 else:
-                    w.write_lane32(specs[0], l, f32_to_u32(s0v))
+                    w.write_lane32(specs[0], l, w.fo32(f32_to_u32(s0v)))
         w.write_mask(specs[1], cout)
     elif base in ("v_div_fmas_f32", "v_div_fmas_f64"):
         is64 = base.endswith("_f64")
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
                 if is64:
-                    a, b, c = (u64_to_f64(w.read_lane64(specs[i], l, True, True)) for i in (1, 2, 3))
-                    w.write_lane64(specs[0], l, f64_to_u64(fma_ieee(a, b, c)))
+                    a, b, c = (w.rf64(specs[i], l) for i in (1, 2, 3))
+                    w.write_lane64(specs[0], l, w.fo64(f64_to_u64(fma_ieee(a, b, c))))
                 else:
-                    a, b, c = (u32_to_f32(w.read_lane32(specs[i], l, True)) for i in (1, 2, 3))
-                    w.write_lane32(specs[0], l, f32_to_u32(fma_f32_ieee(a, b, c)))
+                    a, b, c = (w.rf32(specs[i], l) for i in (1, 2, 3))
+                    w.write_lane32(specs[0], l, w.fo32(f32_to_u32(fma_f32_ieee(a, b, c))))
     elif base in ("v_div_fixup_f32", "v_div_fixup_f64"):
         is64 = base.endswith("_f64")
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
                 if is64:
-                    q = u64_to_f64(w.read_lane64(specs[1], l, True, True))
-                    b = u64_to_f64(w.read_lane64(specs[2], l, True, True))
-                    a = u64_to_f64(w.read_lane64(specs[3], l, True, True))
-                    w.write_lane64(specs[0], l, f64_to_u64(div_fixup(q, b, a)))
+                    q, b, a = (w.rf64(specs[i], l) for i in (1, 2, 3))
+                    w.write_lane64(specs[0], l, w.fo64(f64_to_u64(div_fixup(q, b, a))))
                 else:
-                    q = u32_to_f32(w.read_lane32(specs[1], l, True))
-                    b = u32_to_f32(w.read_lane32(specs[2], l, True))
-                    a = u32_to_f32(w.read_lane32(specs[3], l, True))
-                    w.write_lane32(specs[0], l, f32_to_u32(div_fixup(q, b, a)))
+                    q, b, a = (w.rf32(specs[i], l) for i in (1, 2, 3))
+                    w.write_lane32(specs[0], l, w.fo32(f32_to_u32(div_fixup(q, b, a))))
     elif base in ("v_cvt_i32_f32", "v_cvt_u32_f32", "v_cvt_f32_i32", "v_cvt_f32_u32",
                   "v_cvt_f32_f64", "v_cvt_f64_f32", "v_cvt_i32_f64", "v_cvt_f64_i32",
                   "v_cvt_u32_f64", "v_cvt_f64_u32", "v_trunc_f64", "v_floor_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
                 if base == "v_trunc_f64":
-                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    f = w.rf64(specs[1], l)
                     res = f if (math.isnan(f) or math.isinf(f) or f == 0.0) else math.copysign(float(math.trunc(f)), f)
                     w.write_lane64(specs[0], l, f64_to_u64(res))
                 elif base == "v_floor_f64":
-                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    f = w.rf64(specs[1], l)
                     res = f if (math.isnan(f) or math.isinf(f) or f == 0.0) else (math.copysign(0.0, f) if math.floor(f) == 0 else float(math.floor(f)))
                     w.write_lane64(specs[0], l, f64_to_u64(res))
                 elif base == "v_cvt_i32_f32":
-                    f = u32_to_f32(w.read_lane32(specs[1], l, True))
+                    f = w.rf32(specs[1], l)
                     v = 0 if math.isnan(f) else max(-0x80000000, min(0x7FFFFFFF, int(math.trunc(f))))
                     w.write_lane32(specs[0], l, v & 0xFFFFFFFF)
                 elif base == "v_cvt_u32_f32":
-                    f = u32_to_f32(w.read_lane32(specs[1], l, True))
+                    f = w.rf32(specs[1], l)
                     v = 0 if (math.isnan(f) or f < 0) else min(0xFFFFFFFF, int(math.trunc(f)))
                     w.write_lane32(specs[0], l, v)
                 elif base == "v_cvt_f32_i32":
@@ -1401,15 +1450,15 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
                 elif base == "v_cvt_f32_u32":
                     w.write_lane32(specs[0], l, f32_to_u32(float(w.read_lane32(specs[1], l))))
                 elif base == "v_cvt_f32_f64":
-                    w.write_lane32(specs[0], l, f32_to_u32(u64_to_f64(w.read_lane64(specs[1], l, True, True))))
+                    w.write_lane32(specs[0], l, w.fo32(f32_to_u32(w.rf64(specs[1], l))))
                 elif base == "v_cvt_f64_f32":
-                    w.write_lane64(specs[0], l, f64_to_u64(float(u32_to_f32(w.read_lane32(specs[1], l, True)))))
+                    w.write_lane64(specs[0], l, w.fo64(f64_to_u64(float(w.rf32(specs[1], l)))))
                 elif base == "v_cvt_i32_f64":
-                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    f = w.rf64(specs[1], l)
                     v = 0 if math.isnan(f) else max(-0x80000000, min(0x7FFFFFFF, int(math.trunc(f))))
                     w.write_lane32(specs[0], l, v & 0xFFFFFFFF)
                 elif base == "v_cvt_u32_f64":
-                    f = u64_to_f64(w.read_lane64(specs[1], l, True, True))
+                    f = w.rf64(specs[1], l)
                     v = 0 if (math.isnan(f) or f < 0) else min(0xFFFFFFFF, int(math.trunc(f)))
                     w.write_lane32(specs[0], l, v)
                 elif base == "v_cvt_f64_i32":

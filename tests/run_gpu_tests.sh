@@ -94,6 +94,7 @@ SUITE=(
     "g4-loop-cond:$ROOT/tests/gpu/test_g4_loop_cond.sh $FICSHC"
     "g4-verify-listing:$ROOT/tests/gpu/test_g4_verify_listing.sh $FICSHC"
     "g5-kernarg:$ROOT/tests/gpu/test_g5_amd_kernarg.sh $FICSHC"
+    "g5-f32-subnormals:$ROOT/tests/gpu/test_g5_amd_f32_subnormals.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )

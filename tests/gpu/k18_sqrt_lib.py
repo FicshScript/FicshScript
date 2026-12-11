@@ -19,9 +19,8 @@ the hardest cases to round), then pseudo-random values with a uniform exponent o
 included, one in eight negative): RAND_N of each format.
 
 Reference: math.sqrt for f64 (correctly rounded); f32 through f64 then rounded once to f32 (correctly rounded: 53 >=
-2 * 24 + 2). A NaN result must be a NaN (any payload); everything else must match bit for bit. With --fast-math
-(mode "ftz") AMD kernels flush f32 and f64 subnormal operands, so the reference is the square root of the input with
-a subnormal replaced by a zero of its sign.
+2 * 24 + 2). A NaN result must be a NaN (any payload); everything else must match bit for bit, also with --fast-math
+(AMD kernels keep subnormals in every mode since G5).
 """
 
 import math
@@ -153,30 +152,21 @@ def inputs(bits, n_rand=RAND_N, mult=4 * WG):
     return v
 
 
-def ftz_bits(bits, u):
+def ref_bits(bits, u):
     width, mb, emax, cv, cb = FMT[bits]
-    if (u >> mb) & emax == 0:
-        return u & (1 << (width - 1))
-    return u
-
-
-def ref_bits(bits, u, ftz=False):
-    width, mb, emax, cv, cb = FMT[bits]
-    if ftz:
-        u = ftz_bits(bits, u)
     x = cv(u)
     if math.isnan(x) or x < 0.0:
         return None                                                 # any NaN
     return cb(math.sqrt(x))                                         # f32: f64 sqrt rounded to f32
 
 
-def check(bits, xs, rs, what, ftz=False, limit=4):
+def check(bits, xs, rs, what, limit=4):
     """Compare result bit patterns rs with the reference of xs; raise AssertionError naming the first mismatches."""
     width, mb, emax, cv, cb = FMT[bits]
     nan_mask = (emax << mb)
     bad = []
     for x, r in zip(xs, rs):
-        want = ref_bits(bits, x, ftz)
+        want = ref_bits(bits, x)
         if want is None:
             ok = (r & nan_mask) == nan_mask and (r & ((1 << mb) - 1)) != 0
         else:
@@ -326,9 +316,9 @@ def parse_live_output(data, n64, n32):
     return out
 
 
-def check_all(x64, x32, res, where, ftz=False):
+def check_all(x64, x32, res, where):
     for k, (bits, _per) in KERNELS.items():
-        check(bits, x64 if bits == 64 else x32, res[k], f"{where} {k}", ftz)
+        check(bits, x64 if bits == 64 else x32, res[k], f"{where} {k}")
 
 
 def sim_run(sim, runner, hsaco, kname, xs):

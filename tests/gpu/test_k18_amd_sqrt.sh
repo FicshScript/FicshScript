@@ -9,21 +9,20 @@
 # K18 on AMD: @sqrt, f32x4.sqrt and f64x2.sqrt are correctly rounded. Before, they were one v_sqrt_f64 / v_sqrt_f32,
 # which the hardware computes to 2^29 ulp (f64; up to 2.4e-8 relative error measured on gfx1101) and 1 ulp (f32;
 # subnormal inputs read as zero). Now they are LLVM's expansion (lowerFSQRTF64 / lowerFSQRTF32 without afn): scaling,
-# v_rsq, Goldschmidt and Newton steps with fma, and a class fixup; f32 uses v_sqrt_f32 plus a neighbour test where
-# the kernel keeps f32 subnormals (gfx10/gfx11) and the v_rsq_f32 form where it flushes them (gfx9/gfx12,
-# --fast-math).
+# v_rsq, Goldschmidt and Newton steps with fma, and a class fixup; f32 uses v_sqrt_f32 plus a neighbour test (every
+# AMD kernel keeps f32 subnormals since G5, also with --fast-math).
 #
 #   1. k_s64/k_s32/k_v64/k_v32 from tests/gpu/k18_sqrt_lib.py compile at -O0/-O2 for every AMD target; no listing
 #      contains a bare v_sqrt_f64, the f64 kernels use v_rsq_f64/v_ldexp_f64/v_cmp_class_f64, the f32 ones v_sqrt_f32
-#      (gfx10/gfx11) or v_rsq_f32 (gfx9/gfx12) and v_cmp_class_f32.
+#      and v_cmp_class_f32 (and no v_rsq_f32) on every target.
 #   2. Bit-exact in the simulator (its default "hw" model returns v_sqrt/v_rsq results with the hardware's documented
 #      error, so an uncorrected square root fails) against the correctly rounded Python reference, on
 #      gfx908/90a/942/950/1030/1101/1200: at -O2 the scalar kernels get the edge set and 1e5 pseudo-random values of
 #      each format over the whole exponent range, the vector kernels the edge set and 2e4 random values; at -O0 every
 #      kernel gets the edge set and 1e4 random values.
 #   3. verify_amd_hsaco passes every code object; the --debug-gpu=asm listing matches llvm-objdump.
-#   4. Live on gfx1101 via ROCr: every value of every kernel bit-exact (-O0/-O2), and with --fast-math (f32 and f64
-#      subnormals flushed by the kernel's float mode) equal to the square root of the flushed input.
+#   4. Live on gfx1101 via ROCr: every value of every kernel bit-exact (-O0/-O2, and -O2 --fast-math: it does not
+#      relax @sqrt or flush subnormals).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -63,14 +62,14 @@ for o in O0 O2; do
     "$FICSHC" -$o -I "$ROOT" --gpu="${gpus%,}" --debug-gpu=asm --gpu-emit-only --gpu-emit-dir="$d" "$WORK/k18.fsc" \
         2> "$d/err.txt" || fail "k18.fsc did not compile for every AMD target (-$o): $(head -n 3 "$d/err.txt")"
     for t in $ALL_AMD; do
-        case "$t" in gfx9*|gfx12*) f32op=v_rsq_f32 ;; *) f32op=v_sqrt_f32 ;; esac
         for k in k_s64 k_v64 k_s32 k_v32; do
             s="$d/$k.amd-$t.s"
             [ -f "$s" ] || fail "-$o $t: no listing $k"
             ! grep -q 'v_sqrt_f64' "$s" || fail "-$o $t $k: bare v_sqrt_f64 (2^29 ulp)"
             case "$k" in
                 *64) want="v_rsq_f64 v_ldexp_f64 v_fma_f64 v_cmp_class_f64" ;;
-                *32) want="$f32op v_fma_f32 v_cmp_class_f32" ;;
+                *32) want="v_sqrt_f32 v_fma_f32 v_cmp_class_f32"
+                     ! grep -q 'v_rsq_f32' "$s" || fail "-$o $t $k: v_rsq_f32 (the form for kernels that flush f32 subnormals)" ;;
             esac
             for m in $want; do
                 grep -q "$m" "$s" || fail "-$o $t $k: no $m in the listing"
@@ -149,8 +148,7 @@ if gpu_has amd "K18 live AMD square root"; then
     read -r N64 N32 < "$WORK/k18.n"
     for cfg in O0 O2 O2-fast; do
         flags="-${cfg%%-*}"
-        ftz=0
-        [ "$cfg" = O2-fast ] && { flags="$flags --fast-math"; ftz=1; }
+        [ "$cfg" = O2-fast ] && flags="$flags --fast-math"
         # shellcheck disable=SC2086
         "$FICSHC" $flags -I "$ROOT" --gpu=amd:gfx1101 "$WORK/k18.fsc" -o "$WORK/k18_live_$cfg" || fail "build k18_live_$cfg"
         set +e
@@ -158,20 +156,20 @@ if gpu_has amd "K18 live AMD square root"; then
         rc=$?
         set -e
         [ "$rc" = 0 ] || fail "k18_live_$cfg on amd exited $rc: $(head -c 400 "$WORK/k18_live_$cfg.err")"
-        python3 -I - "$ROOT/tests/gpu" "$WORK/k18_live_$cfg.out" "$cfg" "$N64" "$N32" "$ftz" << 'PY' || fail "k18_live_$cfg: wrong results on gfx1101"
+        python3 -I - "$ROOT/tests/gpu" "$WORK/k18_live_$cfg.out" "$cfg" "$N64" "$N32" << 'PY' || fail "k18_live_$cfg: wrong results on gfx1101"
 import sys
 sys.path.insert(0, sys.argv[1])
 import k18_sqrt_lib as L
-cfg, n64, n32, ftz = sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == "1"
+cfg, n64, n32 = sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 try:
     res = L.parse_live_output(open(sys.argv[2], "rb").read(), n64, n32)
-    L.check_all(L.inputs(64), L.inputs(32), res, f"{cfg} live gfx1101", ftz)
+    L.check_all(L.inputs(64), L.inputs(32), res, f"{cfg} live gfx1101")
 except AssertionError as e:
     print(f"FAIL: {e}", file=sys.stderr)
     sys.exit(1)
 PY
     done
-    echo "  ok: live gfx1101 (ROCr): every k_s64/k_v64/k_s32/k_v32 result bit-exact (-O0/-O2; --fast-math: sqrt of the flushed input)"
+    echo "  ok: live gfx1101 (ROCr): every k_s64/k_v64/k_s32/k_v32 result bit-exact (-O0/-O2, -O2 --fast-math)"
 fi
 
 gpu_summary

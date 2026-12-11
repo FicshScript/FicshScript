@@ -24,6 +24,9 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
      SALU or SMEM result goes to SGPRs); and the code object encodes the registers the listing names (same file and
      number). The code object alone cannot show a register-file slip: an SGPR number written into a VGPR destination
      field is a valid instruction on another register (G3: `v_mov_b32 s7, v10` encoded as `v_mov_b32 v7, v10`).
+  8. Every kernel descriptor keeps f16, f32 and f64 subnormals: FLOAT_DENORM_MODE_32 and FLOAT_DENORM_MODE_16_64
+     (compute_pgm_rsrc1 bits 17:16 and 19:18) are 3 on every generation, also with --fast-math. The f32 square
+     root and division sequences ficshc emits are correct only in that mode.
 """
 
 import argparse
@@ -175,7 +178,7 @@ def parse_elf_kernel_abis(data: bytes):
                 if koff is None or koff + 64 > len(data):
                     raise ValueError(f"Invalid .kd descriptor address for {sname}")
                 entry_rel = struct.unpack_from("<q", data, koff + 16)[0]
-                rsrc2 = struct.unpack_from("<I", data, koff + 52)[0]
+                rsrc1, rsrc2 = struct.unpack_from("<II", data, koff + 48)
                 user_sgprs = (rsrc2 >> 1) & 0x1F
                 wg_x = (rsrc2 >> 7) & 1
                 wg_y = (rsrc2 >> 8) & 1
@@ -185,6 +188,8 @@ def parse_elf_kernel_abis(data: bytes):
                     "entry_vaddr": st_value + entry_rel,
                     "abi_sgprs": user_sgprs + wg_x + wg_y + wg_z,
                     "tid_dim": tid_dim,
+                    "denorm32": (rsrc1 >> 16) & 3,
+                    "denorm16_64": (rsrc1 >> 18) & 3,
                 }
     return abis, e_flags
 
@@ -828,6 +833,11 @@ def main():
         for fn_name in funcs:
             if fn_name not in listing:
                 raise SystemExit(f"verify_amd_hsaco FAIL: {args.listing} has no {target} listing of kernel {fn_name}")
+
+    for kname, abi in abis.items():
+        if abi["denorm32"] != 3 or abi["denorm16_64"] != 3:
+            raise SystemExit(f"verify_amd_hsaco FAIL: {kname}: kernel descriptor FLOAT_DENORM_MODE_32={abi['denorm32']} "
+                             f"FLOAT_DENORM_MODE_16_64={abi['denorm16_64']} (expected 3 and 3: subnormals kept)")
 
     unpacked_tid = mcpu.startswith("gfx10") or mcpu.startswith("gfx9")
     seen_wmma = False
