@@ -2241,9 +2241,9 @@ fn spv_ssbo_dword_ptr(ctx: *SpvEmitCtx, bind: i64, off32: i64) -> i64 {
     return pid
 }
 
-// 128-bit vectors that SPIR-V holds as a 4 x 32-bit or 2 x 64-bit vector (u8x16 has no SPIR-V representation)
+// 128-bit vectors that SPIR-V holds as a 4 x 32-bit or 2 x 64-bit vector (u8x16 as a uvec4)
 fn spv_simd128_words_ok(tid: i64) -> bool {
-    return tid == TID_F32X4 || tid == TID_I32X4 || tid == TID_U32X4 || tid == TID_F64X2
+    return tid == TID_F32X4 || tid == TID_I32X4 || tid == TID_U32X4 || tid == TID_F64X2 || tid == TID_U8X16
 }
 
 fn spv_load_shared(ctx: *SpvEmitCtx, addr_v: i64, val_tid: i64) -> i64 {
@@ -2701,6 +2701,191 @@ fn spv_emit_dp4a(ctx: *SpvEmitCtx, inst: *IRInst) {
         bi += 1
     }
     spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, dty, d_id, acc)
+}
+
+// u8x16 (G4): a uvec4, byte l in bits 8(l % 4).. of word l / 4 (the memory layout and AMD's 4-VGPR tuple), so every
+// memory path that moves a uvec4 moves it unchanged and no capability is needed (u8 scalars that enter or leave the
+// vector follow the u8 rule). + - * and .min handle the four byte positions of all four words at once: extract byte
+// k of every word (OpBitFieldUExtract on the uvec4), operate on 32-bit lanes, insert the low 8 bits back
+// (OpBitFieldInsert), so each byte wraps mod 256 as on AMD and the hosts. .hadd, .eq_mask and .eq_mask4 are AMD's
+// per-word formulas (isel_emit_simd).
+fn spv_u8x16_word(ctx: *SpvEmitCtx, v_id: i64, w: i64) -> i64 {
+    let r = spv_alloc_id(ctx.m)
+    spv_emit_op4(&ctx.m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, spv_ty_u32(ctx.tc), r, v_id, w)
+    return r
+}
+
+fn spv_u8x16_w2(ctx: *SpvEmitCtx, opc: i64, a_id: i64, b_id: i64) -> i64 {
+    let r = spv_alloc_id(ctx.m)
+    spv_emit_op4(&ctx.m.sec_fndef, opc, spv_ty_u32(ctx.tc), r, a_id, b_id)
+    return r
+}
+
+fn spv_u8x16_wi(ctx: *SpvEmitCtx, opc: i64, a_id: i64, imm: i64) -> i64 {
+    return spv_u8x16_w2(ctx, opc, a_id, spv_const_u32(ctx.tc, imm))
+}
+
+// Word w of a and b -> bit 8k set iff byte k of the two words is equal
+fn spv_u8x16_eqz(ctx: *SpvEmitCtx, a_id: i64, b_id: i64, w: i64) -> i64 {
+    let x = spv_u8x16_w2(ctx, SPV_OP_BITWISE_XOR, spv_u8x16_word(ctx, a_id, w), spv_u8x16_word(ctx, b_id, w))
+    let xl = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, x, 0x7F7F7F7F)
+    let sm = spv_u8x16_wi(ctx, SPV_OP_I_ADD, xl, 0x7F7F7F7F)
+    let nz = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, sm, x)
+    let z0 = spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, nz, 7)
+    let z1 = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, z0, 0x01010101)
+    return spv_u8x16_wi(ctx, SPV_OP_BITWISE_XOR, z1, 0x01010101)
+}
+
+// d = the u32 value v32 as the scalar type dst_tid (u8: its low 8 bits)
+fn spv_u8x16_put_scalar(ctx: *SpvEmitCtx, d_id: i64, dst_tid: i64, v32: i64) {
+    let m = ctx.m
+    if type_sizeof(dst_tid) == 4 {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, spv_ty(ctx.tc, dst_tid, 0), d_id, v32)
+    } else {
+        spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, spv_ty(ctx.tc, dst_tid, 0), d_id, v32)
+    }
+}
+
+fn spv_emit_u8x16(ctx: *SpvEmitCtx, inst: *IRInst, glsl_id: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u32_t = spv_ty_u32(tc)
+    let u4 = spv_ty_v4u32(tc)
+    let op = inst.op
+    let d_id = ctx.vreg_spv[inst.dst]
+    let a_id = ctx.vreg_spv[inst.a]
+    var b_id: i64 = -1
+    if inst.b >= 0 { b_id = ctx.vreg_spv[inst.b] }
+    let dst_tid = spv_vreg_tid_of(ctx, inst.dst)
+
+    if op == IROp.VEqMask {
+        if spv_vreg_tid_of(ctx, inst.a) != TID_U8X16 || spv_vreg_tid_of(ctx, inst.b) != TID_U8X16 {
+            gpu_ice("SPIR-V backend", ctx.fi, "unsupported vector equality mask")
+        }
+        if inst.imm == 0 {
+            // eq_mask: bit k per equal byte k (u32). Per word, one multiply gathers the bit-8k flags into bits 24..27.
+            var acc: i64 = -1
+            var w: i64 = 0
+            while w < 4 {
+                let g = spv_u8x16_wi(ctx, SPV_OP_I_MUL, spv_u8x16_eqz(ctx, a_id, b_id, w), 0x01020408)
+                var n = spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, g, 24)
+                if w > 0 { n = spv_u8x16_wi(ctx, SPV_OP_SHIFT_LEFT_LOGICAL, n, 4 * w) }
+                if w == 0 { acc = n } else { acc = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, acc, n) }
+                w += 1
+            }
+            spv_u8x16_put_scalar(ctx, d_id, dst_tid, acc)
+            return
+        }
+        // eq_mask4: bit 4k per equal byte k (u64); each word's bits 0/8/16/24 move to 0/4/8/12
+        var q: [4]i64
+        var w: i64 = 0
+        while w < 4 {
+            let z = spv_u8x16_eqz(ctx, a_id, b_id, w)
+            let u0 = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, z, spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, z, 4))
+            let u = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, u0, 0x00110011)
+            let q0 = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, u, spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, u, 8))
+            q[w] = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, q0, 0x1111)
+            w += 1
+        }
+        let lo = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, q[0], spv_u8x16_wi(ctx, SPV_OP_SHIFT_LEFT_LOGICAL, q[1], 16))
+        let hi = spv_u8x16_w2(ctx, SPV_OP_BITWISE_OR, q[2], spv_u8x16_wi(ctx, SPV_OP_SHIFT_LEFT_LOGICAL, q[3], 16))
+        let u64_t = spv_ty_u64(tc)
+        let lo64 = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u64_t, lo64, lo)
+        let hi64 = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u64_t, hi64, hi)
+        let hs = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u64_t, hs, hi64, spv_const_u64(tc, 32))
+        spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, spv_ty(tc, dst_tid, 0), d_id, lo64, hs)
+        return
+    }
+
+    if op == IROp.VSplat {
+        // (b & 0xFF) * 0x01010101: the byte in all four positions of every word
+        let b32 = spv_to_u32(ctx, a_id, spv_vreg_tid_of(ctx, inst.a))
+        let rep = spv_u8x16_wi(ctx, SPV_OP_I_MUL, spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, b32, 0xFF), 0x01010101)
+        spv_op(&m.sec_fndef, SPV_OP_COMPOSITE_CONSTRUCT, 7)
+        spv_u32(&m.sec_fndef, u4); spv_u32(&m.sec_fndef, d_id)
+        spv_u32(&m.sec_fndef, rep); spv_u32(&m.sec_fndef, rep); spv_u32(&m.sec_fndef, rep); spv_u32(&m.sec_fndef, rep)
+        return
+    }
+    if op == IROp.VExtract || op == IROp.VInsert {
+        let lane = inst.imm
+        if lane < 0 || lane > 15 { gpu_ice("SPIR-V backend", ctx.fi, "SIMD lane index out of range") }
+        if op == IROp.VInsert && !type_is_simd(spv_vreg_tid_of(ctx, inst.a)) {
+            gpu_ice("SPIR-V backend", ctx.fi, "unsupported SIMD lane insert")
+        }
+        let wd = spv_u8x16_word(ctx, a_id, lane >> 2)
+        if op == IROp.VInsert {
+            let b32 = spv_to_u32(ctx, b_id, spv_vreg_tid_of(ctx, inst.b))
+            let nw = spv_alloc_id(m)
+            spv_op(&m.sec_fndef, SPV_OP_BIT_FIELD_INSERT, 7)
+            spv_u32(&m.sec_fndef, u32_t); spv_u32(&m.sec_fndef, nw); spv_u32(&m.sec_fndef, wd); spv_u32(&m.sec_fndef, b32)
+            spv_u32(&m.sec_fndef, spv_const_u32(tc, 8 * (lane & 3))); spv_u32(&m.sec_fndef, spv_const_u32(tc, 8))
+            spv_emit_op5(&m.sec_fndef, SPV_OP_COMPOSITE_INSERT, u4, d_id, nw, a_id, lane >> 2)
+            return
+        }
+        var v = wd
+        if (lane & 3) != 0 { v = spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, wd, 8 * (lane & 3)) }
+        if type_sizeof(dst_tid) != 1 { v = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, v, 0xFF) }
+        spv_u8x16_put_scalar(ctx, d_id, dst_tid, v)
+        return
+    }
+    if op == IROp.VHAdd {
+        // byte sum mod 256: per word the two 16-bit sums of byte pairs, add the words, fold the halves, low 8 bits
+        var sum: i64 = -1
+        var w: i64 = 0
+        while w < 4 {
+            let wd = spv_u8x16_word(ctx, a_id, w)
+            let ev = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, wd, 0x00FF00FF)
+            let od = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, wd, 8), 0x00FF00FF)
+            let p = spv_u8x16_w2(ctx, SPV_OP_I_ADD, ev, od)
+            if w == 0 { sum = p } else { sum = spv_u8x16_w2(ctx, SPV_OP_I_ADD, sum, p) }
+            w += 1
+        }
+        let lo = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, sum, 0xFFFF)
+        var r = spv_u8x16_w2(ctx, SPV_OP_I_ADD, lo, spv_u8x16_wi(ctx, SPV_OP_SHIFT_RIGHT_LOGICAL, sum, 16))
+        if type_sizeof(dst_tid) != 1 { r = spv_u8x16_wi(ctx, SPV_OP_BITWISE_AND, r, 0xFF) }
+        spv_u8x16_put_scalar(ctx, d_id, dst_tid, r)
+        return
+    }
+    if op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor {
+        var bop = SPV_OP_BITWISE_AND
+        if op == IROp.VOr { bop = SPV_OP_BITWISE_OR } else if op == IROp.VXor { bop = SPV_OP_BITWISE_XOR }
+        spv_emit_op4(&m.sec_fndef, bop, u4, d_id, a_id, b_id)
+        return
+    }
+    if op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul || op == IROp.VMinU8 {
+        let c8 = spv_const_u32(tc, 8)
+        var acc: i64 = -1
+        var k: i64 = 0
+        while k < 4 {
+            let off = spv_const_u32(tc, 8 * k)
+            let ak = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_BIT_FIELD_U_EXTRACT, u4, ak, a_id, off, c8)
+            let bk = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_BIT_FIELD_U_EXTRACT, u4, bk, b_id, off, c8)
+            let rk = spv_alloc_id(m)
+            if op == IROp.VMinU8 {
+                spv_op(&m.sec_fndef, SPV_OP_EXT_INST, 7)
+                spv_u32(&m.sec_fndef, u4); spv_u32(&m.sec_fndef, rk); spv_u32(&m.sec_fndef, glsl_id)
+                spv_u32(&m.sec_fndef, GLSL_UMIN); spv_u32(&m.sec_fndef, ak); spv_u32(&m.sec_fndef, bk)
+            } else {
+                var aop = SPV_OP_I_ADD
+                if op == IROp.VSub { aop = SPV_OP_I_SUB } else if op == IROp.VMul { aop = SPV_OP_I_MUL }
+                spv_emit_op4(&m.sec_fndef, aop, u4, rk, ak, bk)
+            }
+            if k == 0 {
+                acc = rk
+            } else {
+                // bits 8k..8k+7 of every word := the low 8 bits of rk (byte 0 keeps rk's upper bits until here)
+                var nacc = d_id
+                if k < 3 { nacc = spv_alloc_id(m) }
+                spv_op(&m.sec_fndef, SPV_OP_BIT_FIELD_INSERT, 7)
+                spv_u32(&m.sec_fndef, u4); spv_u32(&m.sec_fndef, nacc); spv_u32(&m.sec_fndef, acc); spv_u32(&m.sec_fndef, rk)
+                spv_u32(&m.sec_fndef, off); spv_u32(&m.sec_fndef, c8)
+                acc = nacc
+            }
+            k += 1
+        }
+        return
+    }
+    gpu_ice("SPIR-V backend", ctx.fi, "unsupported u8x16 operation")
 }
 
 fn spv_coop_load_elem(ctx: *SpvEmitCtx, ptr_v_ir: i64, elem_idx_u32: i64, val_tid: i64) -> i64 {
@@ -4366,6 +4551,11 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 continue
             }
 
+            if op == IROp.VMinU8 || op == IROp.VEqMask || (op >= IROp.VSplat && op <= IROp.VFma && inst.tid == TID_U8X16) {
+                spv_emit_u8x16(&ctx, inst, glsl_id)
+                k += 1
+                continue
+            }
             if op >= IROp.VSplat && op <= IROp.VFma {
                 let d_id = ctx.vreg_spv[inst.dst]
                 let vtid = inst.tid
