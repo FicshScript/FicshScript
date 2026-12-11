@@ -105,6 +105,7 @@ SUITE=(
     "g5c-vk-float-controls:$ROOT/tests/gpu/test_g5c_vk_float_controls.sh $FICSHC"
     "g6a-amd-hazards:$ROOT/tests/gpu/test_g6a_amd_hazards.sh $FICSHC"
     "k2-wave64:$ROOT/tests/gpu/test_k2_wave64.sh $FICSHC"
+    "g6b-amd-wwm:$ROOT/tests/gpu/test_g6b_amd_wwm.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )

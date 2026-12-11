@@ -1,0 +1,199 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.io
+import std.mem
+import std.gpu
+
+// G6b: AMD subgroup reductions, scans and the gfx11+ wave64 cross-half shuffle run with EXEC = all lanes. Each kernel
+// below keeps a value in lanes that are off at that point (they left the loop) in a register the per-wave liveness
+// calls free there: the loop-merge value of a `break` (ww_hdr*) or a loop body's value used after the loop (the
+// others). tools/run_gpu_isa_sim.py (test_g6b_wwm) and tests/gpu/test_g6b_amd_wwm.sh check every output against the
+// same reference as main() below. All lanes that are on at a subgroup operation have the same k, and a cross-half
+// shuffle's source lane (lane ^ 32) leaves the loop with its reader, so every result is defined.
+
+// The subgroup max in the loop header (the condition) runs while lanes that left by `break` hold x
+@kernel(workgroup = [64, 1, 1])
+fn ww_hdr(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = data[i]
+    var k: u32 = 0u32
+    while @subgroup_max(k) < 3u32 + (i & 7u32) {
+        let y = x * 3u32 + k
+        if (y & 7u32) == 5u32 { x = y ^ 0x55u32; break }
+        x = y
+        k += 1u32
+    }
+    out[i] = x
+}
+
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn ww_hdr64(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = data[i]
+    var k: u32 = 0u32
+    while @subgroup_max(k) < 3u32 + (i & 7u32) {
+        let y = x * 3u32 + k
+        if (y & 7u32) == 5u32 { x = y ^ 0x55u32; break }
+        x = y
+        k += 1u32
+    }
+    out[i] = x
+}
+
+// The subgroup max in the body runs while lanes that left hold x, which is used only after the loop
+@kernel(workgroup = [64, 1, 1])
+fn ww_body(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = 0u32
+    var k: u32 = 0u32
+    loop {
+        let s = @subgroup_max(k)
+        x = data[i] * 3u32 + s
+        if s >= (i & 7u32) { break }
+        k += 1u32
+    }
+    out[i] = x
+}
+
+// The same with a 64-bit reduction on 64 lanes
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn ww_body64(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = 0u32
+    var k: u32 = 0u32
+    loop {
+        let s = @subgroup_max(((k as u64) << 33u64) | 0x1234u64)
+        x = data[i] * 3u32 + ((s >> 33u64) as u32) + (s as u32)
+        if (s >> 33u64) as u32 >= (i & 7u32) { break }
+        k += 1u32
+    }
+    out[i] = x
+}
+
+// An inclusive scan in the body: lane l adds (k + 1) for each lane j <= l still in the loop
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn ww_scan64(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = 0u32
+    var k: u32 = 0u32
+    loop {
+        let s = @subgroup_inclusive_add(k + 1u32)
+        x = data[i] * 3u32 + s
+        if k >= (i & 7u32) { break }
+        k += 1u32
+    }
+    out[i] = x
+}
+
+// A cross-half shuffle in the loop header (gfx11+ wave64: v_permlane64_b32 and ds_bpermute_b32 with EXEC = all) while
+// lanes that left by `break` hold x. Lanes l and l ^ 32 leave together, so the source lane is always in the loop.
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn ww_shuf64(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    var x: u32 = data[i]
+    var k: u32 = 0u32
+    while @subgroup_shuffle_xor(k, 32u32) < 3u32 + (i & 7u32) {
+        let y = x * 3u32 + k
+        if ((k + i) & 7u32) == 5u32 { x = y ^ 0x55u32; break }
+        x = y
+        k += 1u32
+    }
+    out[i] = x
+}
+
+const N: i64 = 128 // two workgroups
+
+// ww_hdr/ww_hdr64 (shuf = false) and ww_shuf64 (shuf = true)
+fn ref_hdr(d: []u32, i: i64, shuf: bool) -> u32 {
+    var x = d[i]
+    var k: u32 = 0u32
+    while k < 3u32 + ((i as u32) & 7u32) {
+        let y = x * 3u32 + k
+        var leave = (y & 7u32) == 5u32
+        if shuf { leave = ((k + (i as u32)) & 7u32) == 5u32 }
+        if leave { return y ^ 0x55u32 }
+        x = y
+        k += 1u32
+    }
+    return x
+}
+
+fn ref_one(kern: i64, d: []u32, i: i64) -> u32 {
+    let l = (i as u32) & 7u32 // the k at which lane i leaves the loop
+    if kern == 0 || kern == 1 { return ref_hdr(d, i, false) }
+    if kern == 2 { return d[i] * 3u32 + l }
+    if kern == 3 { return d[i] * 3u32 + l + 0x1234u32 }
+    if kern == 4 {
+        var c: u32 = 0u32
+        var j = i - (i % 64)
+        while j <= i { if ((j as u32) & 7u32) >= l { c += 1u32 }; j += 1 }
+        return d[i] * 3u32 + c * (l + 1u32)
+    }
+    return ref_hdr(d, i, true)
+}
+
+fn main() -> i32 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) {
+        io_println("SKIP g6b_wwm: no GPU device")
+        return 0i32
+    }
+    var q = gpu_queue(&dev)
+    let p_d = heap_alloc_zeroed(N * 4)
+    let p_o = heap_alloc_zeroed(N * 4)
+    let d = (p_d as *u32)[0..N]
+    let o = (p_o as *u32)[0..N]
+    var i: i64 = 0
+    while i < N { d[i] = ((i * 2654435761 + 12345) & 0xFFFFFFFF) as u32; i += 1 }
+    var d_d = gpu_alloc[u32](&dev, N)
+    var d_o = gpu_alloc[u32](&dev, N)
+    var err: i64 = 0
+    var bad_lane: i64 = -1
+    var got: u32 = 0u32
+    var want: u32 = 0u32
+    if gpu_upload[u32](&q, &d_d, d) != GPU_OK { err = 1 }
+    let cfg = GpuLaunchCfg { grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    var ran: i64 = 0
+    var kern: i64 = 0
+    while err == 0 && kern < 6 {
+        var rc: i64 = GPU_OK
+        let od = gpu_slice[u32](&d_o)
+        let dd = gpu_const_slice[u32](&d_d)
+        if kern == 0 { rc = @gpu_launch(&q, cfg, ww_hdr, od, dd) }
+        else if kern == 1 { rc = @gpu_launch(&q, cfg, ww_hdr64, od, dd) }
+        else if kern == 2 { rc = @gpu_launch(&q, cfg, ww_body, od, dd) }
+        else if kern == 3 { rc = @gpu_launch(&q, cfg, ww_body64, od, dd) }
+        else if kern == 4 { rc = @gpu_launch(&q, cfg, ww_scan64, od, dd) }
+        else { rc = @gpu_launch(&q, cfg, ww_shuf64, od, dd) }
+        if rc != GPU_OK { err = 10 + kern * 10 + 1 }
+        if err == 0 && gpu_download[u32](&q, o, &d_o) != GPU_OK { err = 10 + kern * 10 + 2 }
+        i = 0
+        while err == 0 && i < N {
+            if o[i] != ref_one(kern, d, i) { err = 10 + kern * 10 + 3; bad_lane = i; got = o[i]; want = ref_one(kern, d, i) }
+            i += 1
+        }
+        if err == 0 { ran += 1 }
+        kern += 1
+    }
+    gpu_sync(&q)
+    gpu_free[u32](&dev, &d_d); gpu_free[u32](&dev, &d_o)
+    heap_free(p_d); heap_free(p_o)
+    if err == 0 {
+        io_print("PASS g6b_wwm backend="); io_print(gpu_backend_name(&dev)); io_print(" ran="); io_print_i64(ran); io_println("")
+    } else {
+        io_print("FAIL g6b_wwm backend="); io_print(gpu_backend_name(&dev)); io_print(" err="); io_print_i64(err)
+        if bad_lane >= 0 {
+            io_print(" lane="); io_print_i64(bad_lane); io_print(" got="); io_print_hex(got as u64); io_print(" want=")
+            io_print_hex(want as u64)
+        }
+        io_println("")
+    }
+    gpu_shutdown(&dev)
+    if err != 0 { return 1i32 }
+    return 0i32
+}

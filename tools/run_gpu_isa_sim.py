@@ -174,9 +174,11 @@ def pack_kernargs(user_bytes: bytes, total_size: int, trap_addr: int,
     return bytes(buf[:total_size])
 
 
-def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str, extra_flags=None) -> str:
+def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str, extra_flags=None, watchdog=True) -> str:
     os.makedirs(out_dir, exist_ok=True)
-    cmd = [ficshc, "-O2", f"--gpu={target_spec}", "--gpu-watchdog=1000000"]
+    cmd = [ficshc, "-O2", f"--gpu={target_spec}"]
+    if watchdog:
+        cmd.append("--gpu-watchdog=1000000")
     if target_spec.startswith("nvidia:"):
         cmd.append("--debug-gpu=verify")
     if extra_flags:
@@ -636,6 +638,54 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
         assert got_x[i] == want, f"{tgt} w64_mma_cap out[{i}] 0x{got_x[i]:x} != 0x{want:x}"
 
 
+G6B_KERNELS = ("ww_hdr", "ww_hdr64", "ww_body", "ww_body64", "ww_scan64", "ww_shuf64")
+
+
+def g6b_ref(kn, d, i):
+    """Expected output of lane i of a tests/gpu/g6b_wwm.fsc kernel (the same reference as its main())."""
+    m = 0xFFFFFFFF
+    lv = i & 7  # the k at which lane i leaves the loop (ww_body*, ww_scan64)
+    if kn in ("ww_hdr", "ww_hdr64", "ww_shuf64"):
+        x, k = d[i], 0
+        while k < 3 + lv:
+            y = (x * 3 + k) & m
+            if (((k + i) & 7) if kn == "ww_shuf64" else (y & 7)) == 5:
+                return y ^ 0x55
+            x, k = y, k + 1
+        return x
+    if kn == "ww_body":
+        return (d[i] * 3 + lv) & m
+    if kn == "ww_body64":
+        return (d[i] * 3 + lv + 0x1234) & m
+    c = sum(1 for j in range(i - i % 64, i + 1) if (j & 7) >= lv)  # ww_scan64
+    return (d[i] * 3 + c * (lv + 1)) & m
+
+
+def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdog=True, check=True):
+    """tests/gpu/g6b_wwm.fsc: subgroup reductions, scans and the gfx11+ wave64 cross-half shuffle (EXEC = all lanes)
+    inside loops whose exited lanes still hold a value. AMD only. Returns {kernel: (wrong lanes, first wrong lane, got,
+    want)}; with check, fails on the first kernel with a wrong lane."""
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/g6b_wwm.fsc"),
+                        os.path.join(tmp, f"{tag}_{tgt}"), extra_flags, watchdog)
+    n = 128
+    d = [(i * 2654435761 + 12345) & 0xFFFFFFFF for i in range(n)]
+    out = {}
+    for kn in G6B_KERNELS:
+        mem = make_mem(backend)
+        p_trap = mem.alloc(64, tag="trap")
+        p_o = mem.alloc(n * 4, tag="out")
+        p_d = mem.alloc(n * 4, struct.pack(f"<{n}I", *d), tag="data")
+        run_bin(backend, bpath, kn, (2, 1, 1), (64, 1, 1), mem, pack_slice(p_o, n) + pack_slice(p_d, n),
+                trap_addr=p_trap, has_traps=watchdog)
+        got = struct.unpack(f"<{n}I", mem.read_bytes(p_o, n * 4))
+        wrong = [i for i in range(n) if got[i] != g6b_ref(kn, d, i)]
+        w0 = wrong[0] if wrong else -1
+        out[kn] = (len(wrong), w0, got[w0] if wrong else 0, g6b_ref(kn, d, w0) if wrong else 0)
+        if check:
+            assert not wrong, f"{tgt} {kn}: {len(wrong)}/{n} lanes wrong, e.g. lane {w0}: {got[w0]:#x} != {g6b_ref(kn, d, w0):#x}"
+    return out
+
+
 def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
     flags = []
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
@@ -659,7 +709,7 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
 
 
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
-    """The eight suites for one target (nine on AMD). Each target compiles into its own subdirectories, so targets run
+    """The eight suites for one target (ten on AMD). Each target compiles into its own subdirectories, so targets run
     in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
@@ -671,7 +721,8 @@ def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str
     test_fma_scalar(ficshc, backend, tgt, fma_src, tmp)
     if backend == "amd":
         test_wave64(ficshc, backend, tgt, tmp)
-        return f"[SIM PASS] {backend}:{tgt:14s} (9/9 numerical & safety suites: 0 mismatches)"
+        test_g6b_wwm(ficshc, backend, tgt, tmp, watchdog=False)
+        return f"[SIM PASS] {backend}:{tgt:14s} (10/10 numerical & safety suites: 0 mismatches)"
     return f"[SIM PASS] {backend}:{tgt:14s} (8/8 numerical & safety suites: 0 mismatches)"
 
 
@@ -702,7 +753,7 @@ def main() -> int:
         if args.jobs <= 1:
             for backend, tgt in work:
                 print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
-                total_runs += 9 if backend == "amd" else 8
+                total_runs += 10 if backend == "amd" else 8
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
@@ -714,7 +765,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 9 if b == "amd" else 8
+                    total_runs += 10 if b == "amd" else 8
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0
