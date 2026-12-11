@@ -690,6 +690,62 @@ def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdo
     return out
 
 
+# tests/gpu/k6_coop_wg.fsc: (kernel, workgroup x, workgroup y); cwdyn has no fixed workgroup and runs at 80.
+COOP_WG_KERNELS = (("cw16", 16, 1), ("cw32", 32, 1), ("cw48", 48, 1), ("cw64", 64, 1), ("cw96", 96, 1),
+                   ("cw128", 128, 1), ("cw16x6", 16, 6), ("cw4x4", 4, 4), ("cwdyn", 80, 1))
+
+
+def coop_wg_wave64_src(tmp, tag):
+    """tests/gpu/k6_coop_wg.fsc with every kernel requiring 64-lane subgroups (wave64 on RDNA)."""
+    src = os.path.join(ROOT, "tests/gpu/k6_coop_wg.fsc")
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    n = text.count("])\nfn cw") + text.count("@kernel\nfn cwdyn")
+    assert n == len(COOP_WG_KERNELS), f"{src}: {n} kernel attributes, expected {len(COOP_WG_KERNELS)}"
+    text = text.replace("])\nfn cw", "], subgroup_size = 64)\nfn cw").replace("@kernel\nfn cwdyn", "@kernel(subgroup_size = 64)\nfn cwdyn")
+    out = os.path.join(tmp, f"k6_coop_wg_{tag}.fsc")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(text)
+    return out
+
+
+def test_coop_wg(ficshc, backend, tgt, tmp, extra_flags=None, tag="cw", check=True, src=None):
+    """tests/gpu/k6_coop_wg.fsc: @coop_mma is collective across the workgroup, so workgroups smaller than a subgroup,
+    not a multiple of it, or several subgroups all get the exact D = A * B + C (C == D after the first k step), and every
+    invocation sees it after the barrier. Returns {kernel: (wrong elements, first wrong index, got d, got out, want)};
+    with check, fails on the first kernel with a wrong element."""
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", src or os.path.join(ROOT, "tests/gpu/k6_coop_wg.fsc"),
+                        os.path.join(tmp, f"{tag}_{tgt}"), extra_flags)
+    nt = 2
+    ld = nt * 16
+    nn = ld * ld
+    av = [((r * 2 + c) % 5) * 0.5 - 0.5 for r in range(ld) for c in range(ld)]
+    bv = [((c + r * 3) % 4) * 0.5 for r in range(ld) for c in range(ld)]
+    cv = [(i % 17) * 0.125 for i in range(nn)]
+    ref = [cv[r * ld + c] + sum(av[r * ld + p] * bv[p * ld + c] for p in range(ld)) for r in range(ld) for c in range(ld)]
+    out = {}
+    for kn, wx, wy in COOP_WG_KERNELS:
+        mem = make_mem(backend)
+        p_trap = mem.alloc(64, tag="trap")
+        pa = mem.alloc(nn * 2, struct.pack(f"<{nn}H", *[f32_to_f16_simple(v) for v in av]), tag="a")
+        pb = mem.alloc(nn * 2, struct.pack(f"<{nn}H", *[f32_to_f16_simple(v) for v in bv]), tag="b")
+        pc = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *cv), tag="c")
+        pd = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-12345.0] * nn)), tag="d")
+        po = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-777.0] * nn)), tag="out")
+        run_bin(backend, bpath, kn, (nt, nt, 1), (wx, wy, 1), mem, struct.pack("<QQQQQI", pa, pb, pc, pd, po, nt),
+                trap_addr=p_trap, has_traps=True)
+        assert mem.read_u(p_trap, 4) == 0, f"{tgt} {kn}: unexpected trap"
+        gd = struct.unpack(f"<{nn}f", mem.read_bytes(pd, nn * 4))
+        go = struct.unpack(f"<{nn}f", mem.read_bytes(po, nn * 4))
+        wrong = [i for i in range(nn) if gd[i] != ref[i] or go[i] != ref[i]]
+        w0 = wrong[0] if wrong else -1
+        out[kn] = (len(wrong), w0, gd[w0] if wrong else 0.0, go[w0] if wrong else 0.0, ref[w0] if wrong else 0.0)
+        if check:
+            assert not wrong, (f"{tgt} {kn} (workgroup {wx}x{wy}): {len(wrong)}/{nn} elements wrong, e.g. [{w0}]: "
+                               f"d {gd[w0]} out {go[w0]} != {ref[w0]}")
+    return out
+
+
 def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
     flags = []
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
@@ -713,7 +769,7 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
 
 
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
-    """The eight suites for one target (ten on AMD). Each target compiles into its own subdirectories, so targets run
+    """The eight suites for one target (eleven on AMD). Each target compiles into its own subdirectories, so targets run
     in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
@@ -726,7 +782,8 @@ def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str
     if backend == "amd":
         test_wave64(ficshc, backend, tgt, tmp)
         test_g6b_wwm(ficshc, backend, tgt, tmp, watchdog=False)
-        return f"[SIM PASS] {backend}:{tgt:14s} (10/10 numerical & safety suites: 0 mismatches)"
+        test_coop_wg(ficshc, backend, tgt, tmp)
+        return f"[SIM PASS] {backend}:{tgt:14s} (11/11 numerical & safety suites: 0 mismatches)"
     return f"[SIM PASS] {backend}:{tgt:14s} (8/8 numerical & safety suites: 0 mismatches)"
 
 
@@ -757,7 +814,7 @@ def main() -> int:
         if args.jobs <= 1:
             for backend, tgt in work:
                 print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
-                total_runs += 10 if backend == "amd" else 8
+                total_runs += 11 if backend == "amd" else 8
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
@@ -769,7 +826,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 10 if b == "amd" else 8
+                    total_runs += 11 if b == "amd" else 8
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0
