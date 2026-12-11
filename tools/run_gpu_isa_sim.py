@@ -355,10 +355,11 @@ def test_vk_caps_mma(ficshc, backend, tgt, tmp):
         # kernel. Simulate the kernel with the one subgroup size CDNA has.
         with open(src, encoding="utf-8") as f:
             text = f.read()
-        assert text.count("subgroup_size = 32") == 1
+        attr = "@kernel(workgroup = [64, 1, 1], subgroup_size = 32)"
+        assert text.count(attr) == 1, f"{src}: expected one '{attr}'"
         src = os.path.join(tmp, f"p2b_vk_caps_{tgt}_sg64.fsc")
         with open(src, "w", encoding="utf-8") as f:
-            f.write(text.replace("subgroup_size = 32", "subgroup_size = 64"))
+            f.write(text.replace(attr, attr.replace("subgroup_size = 32", "subgroup_size = 64")))
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", src, os.path.join(tmp, f"p2b_{tgt}"))
     mem = make_mem(backend)
     p_trap = mem.alloc(64, tag="trap")
