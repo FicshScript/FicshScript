@@ -125,6 +125,7 @@ SUITE=(
     "g8-spv-atomics:$ROOT/tests/gpu/test_g8_spv_atomics.sh $FICSHC"
     "f3-spv-phi-split:$ROOT/tests/gpu/test_f3_spv_phi_split.sh $FICSHC"
     "h1-nv-poison-guard:$ROOT/tests/gpu/test_h1_nv_poison_guard.sh $FICSHC"
+    "h2-trap-record:$ROOT/tests/gpu/test_h2_trap_record.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )

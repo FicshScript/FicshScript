@@ -505,7 +505,8 @@ fn mc_log_geom(gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32) {
     mc_log_geom(gx, gy, gz, wx, wy, wz)
 
     let trap_line = mc_env_i64("MOCK_CU_TRAP_LINE", 0)
-    if trap_line > 0 {
+    let trap_kind = mc_env_i64("MOCK_CU_TRAP_KIND", 0)
+    if trap_line > 0 || trap_kind > 0 {
         if g_trap_dev == 0u64 { return 1i32 }
         // Confirm std/gpu.fsc wrote cu_trap_dev into the kernarg buffer
         var found_trap = false
@@ -518,11 +519,23 @@ fn mc_log_geom(gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32) {
             off += 4
         }
         if !found_trap { return 1i32 }
+        // The record an NVIDIA kernel writes (nv_emit_trap_store, AMD's layout): state 2 (published), kind, line,
+        // global id x/y/z, local linear id, idx and len (u64): here one lane of a 2x2x2 grid of 4x4x2 workgroups
+        var kind = trap_kind
+        if kind == 0 { kind = 1 }
         let rec = g_trap_dev as *u32
-        rec[0] = 1u32
-        rec[1] = 1u32
+        rec[0] = 2u32
+        rec[1] = kind as u32
         rec[2] = 0u32
         rec[3] = trap_line as u32
+        rec[4] = 5u32
+        rec[5] = 6u32
+        rec[6] = 3u32
+        rec[7] = 25u32
+        rec[8] = 1245u32
+        rec[9] = 0u32
+        rec[10] = 256u32
+        rec[11] = 0u32
         return 0i32
     }
 
@@ -666,7 +679,25 @@ if [ "$TRAP_RC" -ne 134 ]; then
     echo "$TRAP_OUT"
     exit 1
 fi
-echo "$TRAP_OUT" | grep -q '\[ficsh-gpu trap\] backend=nvidia-cuda kind=1.*line=21'
+echo "$TRAP_OUT" | grep -qxF '[ficsh-gpu trap] backend=nvidia-cuda kind=1 line=21 gid=(5,6,3) lid=25 idx=1245 len=256 (index out of bounds)'
+
+# 3e2 (K11): every field of the record is read back, and each kind prints its text (one numbering on every backend:
+# 3 a trap the kernel requested, 6 the loop watchdog); a kind the runtime does not know still gets one
+mock_trap_kind() { # mock_trap_kind <kind> <line> <text>
+    local out rc
+    set +e
+    out="$(LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_TRAP_KIND="$1" MOCK_CU_TRAP_LINE="$2" "$TMP/mock_nv_app" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 134 ]; then echo "FAIL: 3e2 kind $1: expected exit 134, got $rc"; echo "$out"; exit 1; fi
+    local want="[ficsh-gpu trap] backend=nvidia-cuda kind=$1 line=$2 gid=(5,6,3) lid=25 idx=1245 len=256 ($3)"
+    if ! printf '%s\n' "$out" | grep -qxF "$want"; then
+        echo "FAIL: 3e2 kind $1: expected the report line"; echo "  $want"; echo "got:"; echo "$out"; exit 1
+    fi
+}
+mock_trap_kind 3 9 "trap requested by the kernel"
+mock_trap_kind 6 0 "watchdog: a loop ran more than --gpu-watchdog iterations"
+mock_trap_kind 63 7 "unknown trap kind"
 
 # 3f: K3 launch geometry under mock libcuda.so.1 (dynamic cfg=96 logged; fixed mismatch -> GPU_ERR_CONFIG without cuLaunchKernel)
 cat > "$TMP/mock_nv_k3.fsc" << 'EOF'
