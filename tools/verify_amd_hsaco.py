@@ -14,6 +14,7 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
   3. Greatest-fixpoint must-defined physical register verification (SGPR s0..s105, VGPR v0..v255)
      rejecting any potentially uninitialized register read (catches bugs like s33 in div_loop).
   4. With --require-watchdog: verifies every loop SCC has a watchdog counter + s_endpgm abort path.
+  5. No operand llvm-objdump marks as an invalid register for the target (odd-aligned VGPR tuples on gfx90a+).
 """
 
 import argparse
@@ -334,6 +335,10 @@ def parse_objdump(hsaco_path: str, mcpu: str):
         hex_seq = m_ins.group(3).strip().split()
         if not asm_strip or "<unknown>" in asm_strip or ".long" in asm_strip or "<invalid" in asm_strip:
             raise ValueError(f"{cur_fn} @ 0x{addr:x}: unrecognized instruction '{asm_strip}'")
+        # llvm-objdump annotates an operand the target cannot take, e.g. an odd-aligned VGPR tuple on gfx90a/gfx942/
+        # gfx950: v[25:26]/*Invalid register, operand has 'AV_64_Align2' register class*/
+        if "Invalid register" in asm_strip:
+            raise ValueError(f"{cur_fn} @ 0x{addr:x}: invalid register operand for {mcpu} in '{asm_strip}'")
 
         parts = asm_strip.split(None, 1)
         mnem = parts[0]
