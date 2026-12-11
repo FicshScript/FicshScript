@@ -92,6 +92,7 @@ struct PtxCtx {
     local_bytes: i64,
     has_barrier: bool,
     has_watchdog: bool,
+    poison_on: bool,
     aux_lbl: i64,
     coop_d_ptr: i64,
     coop_stride: i64,
@@ -189,6 +190,25 @@ fn ptx_emit_trap_store(ctx: *PtxCtx, code: i64, line: i64) {
     ptx_s(b, ";\nL_AU_")
     ptx_i64(b, l_skip)
     ptx_s(b, ":\n\tmembar.sys;\n")
+}
+
+// The poison guard on a load, atomic or copy (K7 Phase 2; nv_poison_guard has the SASS form): in a kernel whose
+// poisoned lanes keep running to the barriers (ptx_emit_trap_if), zeroes the destination (dst: an IR vreg, or -1) so a
+// poisoned lane reads 0, sets %tp0 to "this lane is not poisoned" and returns true; false when the access needs no guard.
+fn ptx_poison_guard(ctx: *PtxCtx, inst: *IRInst, is_loc: bool, dst: i64) -> bool {
+    if !ctx.poison_on || !nv_access_poison_guarded(inst, is_loc) { return false }
+    let b = ctx.b
+    if dst >= 0 {
+        if ptx_is64(ctx, dst) { ptx_s(b, "\tmov.b64 ") } else { ptx_s(b, "\tmov.b32 ") }
+        ptx_r(ctx, dst); ptx_s(b, ", 0;\n")
+    }
+    ptx_s(b, "\tsetp.eq.u32 %tp0, %r_poison, 0;\n")
+    return true
+}
+
+// The start of an instruction line: predicated on %tp0 when ptx_poison_guard set it for this access.
+fn ptx_guard_pfx(b: *Buf, g: bool) {
+    if g { ptx_s(b, "\t@%tp0 ") } else { ptx_s(b, "\t") }
 }
 
 fn ptx_emit_trap_if(ctx: *PtxCtx, pred_name: *const u8, code: i64, line: i64) {
@@ -422,6 +442,10 @@ fn ptx_emit_coop_mma_sw(ctx: *PtxCtx, inst: *IRInst, d_ptr: i64, st_r: i64) {
     ctx.aux_lbl += 4
     ptx_s(b, "\tmov.u32 %m_t0, %ntid.x;\n\tmov.u32 %m_t1, %ntid.y;\n\tmul.lo.u32 %m_t0, %m_t0, %m_t1;\n\tmov.u32 %m_t1, %ntid.z;\n\tmul.lo.u32 %m_c1, %m_t0, %m_t1;\n")
     ptx_s(b, "\tmov.u32 %m_t0, %tid.z;\n\tmov.u32 %m_t1, %ntid.y;\n\tmad.lo.u32 %m_t0, %m_t0, %m_t1, %tid.y;\n\tmov.u32 %m_t1, %ntid.x;\n\tmad.lo.u32 %m_off, %m_t0, %m_t1, %tid.x;\n")
+    if ptx_poison_guard(ctx, inst, false, -1) {
+        // Strategy B: a poisoned lane starts past the last element, so it computes none (as on SASS)
+        ptx_s(b, "\tselp.u32 %m_off, %m_off, 256, %tp0;\n")
+    }
     ptx_s(b, "L_AU_"); ptx_i64(b, l_chk); ptx_s(b, ":\n\tsetp.ge.u32 %tp0, %m_off, 256;\n\t@%tp0 bra L_AU_"); ptx_i64(b, l_end); ptx_s(b, ";\n")
     ptx_s(b, "\tshr.u32 %m_grp, %m_off, 4;\n\tand.b32 %m_bc, %m_off, 15;\n")
     ptx_s(b, "\tmad.lo.u32 %m_t0, %m_grp, "); ptx_r(ctx, st_r); ptx_s(b, ", %m_bc;\n\tmul.wide.u32 %m_ptr, %m_t0, 4;\n\tadd.u64 %m_ptr, %m_ptr, "); ptx_r(ctx, inst.aux); ptx_s(b, ";\n")
@@ -468,6 +492,11 @@ fn ptx_emit_coop_mma(ctx: *PtxCtx, inst: *IRInst) {
         ptx_s(b, "\tsetp.lt.u32 %tp0, %m_c1, 32;\n\t@%tp0 bra L_AU_"); ptx_i64(b, l_sw); ptx_s(b, ";\n")
     }
     ptx_s(b, "\tsetp.ge.u32 %tp0, %m_off, 32;\n\t@%tp0 bra L_AU_"); ptx_i64(b, l_end); ptx_s(b, ";\n")
+    if ctx.poison_on && nv_access_poison_guarded(inst, false) {
+        // Strategy B: when any lane of warp 0 is poisoned, the whole warp skips mma.sync (as on SASS)
+        ptx_s(b, "\tsetp.ne.u32 %tp0, %r_poison, 0;\n\tactivemask.b32 %ts4;\n\tvote.sync.any.pred %tp0, %tp0, %ts4;\n")
+        ptx_s(b, "\t@%tp0 bra L_AU_"); ptx_i64(b, l_end); ptx_s(b, ";\n")
+    }
     ptx_emit_coop_mma_hw(ctx, inst, d_ptr, st_r)
     if fixed_tot == 0 {
         ptx_s(b, "\tbra L_AU_"); ptx_i64(b, l_end); ptx_s(b, ";\nL_AU_"); ptx_i64(b, l_sw); ptx_s(b, ":\n")
@@ -506,7 +535,8 @@ fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
         var ias = 0; if op == IROp.GpuLoadAS { ias = inst.imm & 15 }
         let sp = ptx_space_str(ctx, inst.a, ias)
         var disp: i64 = 0; if op == IROp.Load { disp = inst.imm }
-        ptx_s(b, "\tld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, ptx_bit_str(inst.tid)); ptx_s(b, " ")
+        let g = ptx_poison_guard(ctx, inst, cstr_eq(sp, "local"), inst.dst)
+        ptx_guard_pfx(b, g); ptx_s(b, "ld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, ptx_bit_str(inst.tid)); ptx_s(b, " ")
         ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a)
         if disp != 0 { ptx_s(b, "+"); ptx_i64(b, disp) }
         ptx_s(b, "];\n")
@@ -529,16 +559,25 @@ fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
     if op == IROp.Memcpy || op == IROp.Memzero {
         let dsp = ptx_space_str(ctx, inst.a, 0)
         let ssp = ptx_space_str(ctx, inst.b, 0)
+        // One guard for the whole copy (as on SASS): each side not in the lane's local memory runs only in unpoisoned
+        // lanes, and a guarded source chunk reads 0 in a poisoned lane.
+        let d_loc = cstr_eq(dsp, "local")
+        var s_loc = true
+        if op == IROp.Memcpy { s_loc = cstr_eq(ssp, "local") }
+        let g = ptx_poison_guard(ctx, inst, d_loc && s_loc, -1)
+        let s_g = g && nv_access_poison_guarded(inst, s_loc)
+        let d_g = g && nv_access_poison_guarded(inst, d_loc)
         var off: i64 = 0
         while off < inst.imm {
             var step = 1; var bs = "u8"; if inst.imm - off >= 4 { step = 4; bs = "b32" }
             if op == IROp.Memzero {
                 ptx_s(b, "\tmov.u32 %ts0, 0;\n")
             } else {
-                ptx_s(b, "\tld."); ptx_s(b, ssp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " %ts0, [")
+                if s_g { ptx_s(b, "\tmov.b32 %ts0, 0;\n") }
+                ptx_guard_pfx(b, s_g); ptx_s(b, "ld."); ptx_s(b, ssp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " %ts0, [")
                 ptx_r(ctx, inst.b); if off != 0 { ptx_s(b, "+"); ptx_i64(b, off) }; ptx_s(b, "];\n")
             }
-            ptx_s(b, "\tst."); ptx_s(b, dsp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
+            ptx_guard_pfx(b, d_g); ptx_s(b, "st."); ptx_s(b, dsp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
             ptx_r(ctx, inst.a); if off != 0 { ptx_s(b, "+"); ptx_i64(b, off) }; ptx_s(b, "], %ts0;\n")
             off += step
         }
@@ -561,11 +600,15 @@ fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
         let sp = ptx_space_str(ctx, inst.a, (inst.imm >> 16) & 15)
         let bs = ptx_bit_str(inst.tid)
         if sub == GPU_ATM_LOAD {
-            ptx_s(b, "\tmembar.gl;\n\tld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
+            ptx_s(b, "\tmembar.gl;\n")
+            let g = ptx_poison_guard(ctx, inst, false, inst.dst)
+            ptx_guard_pfx(b, g); ptx_s(b, "ld."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
             ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a); ptx_s(b, "];\n"); return true
         }
         if sub == GPU_ATM_STORE {
-            ptx_s(b, "\tmembar.gl;\n\tst."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
+            ptx_s(b, "\tmembar.gl;\n")
+            let g = ptx_poison_guard(ctx, inst, false, -1)
+            ptx_guard_pfx(b, g); ptx_s(b, "st."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " [")
             ptx_r(ctx, inst.a); ptx_s(b, "], "); ptx_r(ctx, inst.b); ptx_s(b, ";\n"); return true
         }
         var aop = "add"; var ats = ptx_type_str(inst.tid); var src_r = inst.b
@@ -581,7 +624,8 @@ fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
         else if sub == GPU_ATM_AND { aop = "and"; ats = bs } else if sub == GPU_ATM_OR { aop = "or"; ats = bs }
         else if sub == GPU_ATM_XOR { aop = "xor"; ats = bs }
 
-        ptx_s(b, "\tatom."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, aop); ptx_s(b, "."); ptx_s(b, ats); ptx_s(b, " ")
+        let g = ptx_poison_guard(ctx, inst, false, inst.dst)
+        ptx_guard_pfx(b, g); ptx_s(b, "atom."); ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, aop); ptx_s(b, "."); ptx_s(b, ats); ptx_s(b, " ")
         ptx_r(ctx, inst.dst); ptx_s(b, ", ["); ptx_r(ctx, inst.a); ptx_s(b, "], ")
         if sub == GPU_ATM_CAS {
             ptx_r(ctx, inst.b); ptx_s(b, ", "); ptx_r(ctx, inst.aux)
@@ -785,8 +829,7 @@ fn ptx_emit_inst(ctx: *PtxCtx, inst: *IRInst) {
         return
     }
     if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
-        if g_gpu_trap_mode == GPU_TRAP_OFF { return }
-        if op == IROp.BoundsTrap && (inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0 { return }
+        if !nv_ir_trap_active(inst) { return }
         if op == IROp.BoundsTrap {
             ptx_s(b, "\tsetp.ge.u64 %tp0, "); ptx_r(ctx, inst.a); ptx_s(b, ", "); ptx_r(ctx, inst.b); ptx_s(b, ";\n")
             ptx_emit_trap_if(ctx, "%tp0", 1, inst.line)
@@ -890,6 +933,7 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
     var si: i64 = 0; while si < scnt { ctx.slot_off[si] = -1; ctx.lds_slot_off[si] = -1; si += 1 }
     let start = fn_p.ir_start; let cnt = fn_p.ir_count
     var has_loop_or_div = false
+    var has_trap = false
     var k: i64 = 0
     while k < cnt {
         let ins = &g_ir[start + k]; let iop = ins.op
@@ -900,9 +944,14 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
             }
         } else if iop == IROp.GpuBarrier && (ins.imm & 15) == GPU_SCOPE_WORKGROUP { ctx.has_barrier = true }
         else if iop == IROp.CfgLoopMerge { has_loop_or_div = true }
+        else if iop == IROp.BoundsTrap || iop == IROp.NullTrap || iop == IROp.GpuTrap {
+            if nv_ir_trap_active(ins) { has_trap = true }
+        }
         k += 1
     }
     ctx.has_watchdog = (g_gpu_watchdog_iters > 0 && has_loop_or_div)
+    // Strategy B (ptx_emit_trap_if): a lane that traps keeps running to the barriers, so its later accesses are guarded
+    ctx.poison_on = ctx.has_barrier && (has_trap || ctx.has_watchdog)
 
     si = 0
     while si < scnt {
