@@ -35,8 +35,9 @@ from fractions import Fraction
 NL = 128                      # lanes: 2 workgroups x 64
 TYPES = ["f32x4", "i32x4", "u32x4", "f64x2", "u8x16"]
 VK_TYPES = TYPES   # u8x16 is a uvec4 on Vulkan (G4)
-# k_u8x16 uses u8 scalars (splat of `n as u8`, lane reads, hadd), so it needs the Int8 capability; the runtime's
-# Vulkan 1.0 path enables no Int8 support and refuses it at launch (GPU_ERR_UNSUPPORTED, "requires capability i8").
+# k_u8x16 uses u8 scalars (splat of `n as u8`, lane reads, hadd), so it needs the Int8 capability; on Vulkan 1.0 the
+# runtime enables it through VK_KHR_shader_float16_int8 where the device offers shaderInt8 (G5) and otherwise refuses
+# the launch (GPU_ERR_UNSUPPORTED, "requires capability i8").
 # k_u8x16w (below) uses no u8 scalar and runs on every Vulkan version.
 VK_I8_TYPES = ["u8x16"]
 INFO = {

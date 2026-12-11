@@ -29,8 +29,9 @@
 #      -O0/-O2, under the SPIR-V precision rules (division and sqrt within 3 ulp, subnormals may be flushed; hadd order,
 #      fused fma, u8x16 and everything else exact). Before, f32x4.hadd added in another order than the hosts and AMD,
 #      and RADV split .fma into a multiply and an add on Vulkan 1.0-1.3 (no NoContraction). k_u8x16 uses u8 scalars
-#      (Int8), which the runtime's Vulkan 1.0 path does not enable: there its launch must be refused with
-#      GPU_ERR_UNSUPPORTED naming i8; k_u8x16w runs on every version.
+#      (Int8): on Vulkan 1.0 it runs where the runtime enabled shaderInt8 (G5, VK_KHR_shader_float16_int8; RADV and
+#      lavapipe) and must otherwise be refused with GPU_ERR_UNSUPPORTED naming i8; k_u8x16w runs on every version.
+#      No validation message on either stream (the validation layer writes to stdout).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -232,12 +233,14 @@ vk_live() { # vk_live <backend> <validate 0|1>
         for v in 1.0 1.2 1.4; do
             out="$WORK/k17vk_${be}_${o}_$v"
             set +e
-            FICSH_GPU_BACKEND=$be FICSH_GPU_VK_VERSION=$v FICSH_GPU_VK_VALIDATE=$val timeout 60 "$WORK/k17vk_$o" \
-                < "$WORK/k17.in" > "$out.out" 2> "$out.err"
+            FICSH_GPU_BACKEND=$be FICSH_GPU_VK_VERSION=$v FICSH_GPU_VK_VALIDATE=$val FICSH_GPU_DEBUG=1 timeout 60 \
+                "$WORK/k17vk_$o" < "$WORK/k17.in" > "$out.out" 2> "$out.err"
             rc=$?
             set -e
             [ "$rc" = 0 ] || fail "k17vk_$o on $be Vulkan $v exited $rc: $(head -c 400 "$out.err")"
-            ! grep -qE "VUID-|validation error" "$out.err" || fail "k17vk_$o on $be Vulkan $v: validation messages: $(head -c 400 "$out.err")"
+            # the validation layer writes its messages to stdout
+            ! grep -aqiE "VUID-|validation error" "$out.out" "$out.err" ||
+                fail "k17vk_$o on $be Vulkan $v: validation messages: $(grep -ahiE -m 2 "VUID-|validation error" "$out.out" "$out.err" | head -c 400)"
             python3 -I - "$ROOT/tests/gpu" "$out.out" "-$o $be Vulkan $v" "$v" "$out.err" << 'PY' || fail "k17vk_$o: wrong results on $be Vulkan $v"
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -246,8 +249,8 @@ text = open(sys.argv[2]).read()
 res = L.parse_live(text)
 refused = {ln[4:].strip() for ln in text.splitlines() if ln.startswith("U k_")}
 for t in L.VK_TYPES:
-    if t in L.VK_I8_TYPES and sys.argv[4] == "1.0":
-        # u8 scalars need Int8, which the runtime's Vulkan 1.0 path does not enable: refused, explicitly
+    if t in L.VK_I8_TYPES and sys.argv[4] == "1.0" and "Vulkan 1.0: no shaderInt8" in open(sys.argv[5]).read():
+        # u8 scalars need Int8, which a Vulkan 1.0 device without VK_KHR_shader_float16_int8 lacks: refused, explicitly
         if t not in refused or "requires capability i8" not in open(sys.argv[5]).read():
             print(f"FAIL: {sys.argv[3]} k_{t}: expected the launch to be refused for the i8 capability", file=sys.stderr)
             sys.exit(1)
@@ -268,7 +271,7 @@ except (AssertionError, KeyError) as e:
 PY
         done
     done
-    echo "  ok: live $be: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w match the reference on Vulkan 1.0/1.2/1.4 (-O0/-O2; k_u8x16 refused for i8 on 1.0)"
+    echo "  ok: live $be: k_f32x4/k_i32x4/k_u32x4/k_f64x2/k_u8x16/k_u8x16w match the reference on Vulkan 1.0/1.2/1.4 (-O0/-O2; k_u8x16 on 1.0 runs with shaderInt8, else refused for i8)"
 }
 if gpu_has vulkan "K17 live RADV/hardware Vulkan SIMD kernels"; then
     VAL=0
