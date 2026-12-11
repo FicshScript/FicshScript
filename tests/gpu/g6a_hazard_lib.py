@@ -47,7 +47,7 @@ def decode(V, hsaco):
     mcpu = V.MACH_TO_CPU[e_flags & 0xFF]
     xnack = (e_flags & 0x300) in (0x100, 0x300)
     out = []
-    for fn, insts in V.parse_objdump(hsaco, mcpu).items():
+    for fn, insts in V.disassemble(hsaco, mcpu, abis).items():
         insts = [i for i in insts if i["mnem"] != "s_code_end"]
         bbs = V.build_cfg(insts)
         reach = {0}
@@ -58,8 +58,7 @@ def decode(V, hsaco):
                 if s not in reach:
                     reach.add(s)
                     work.append(s)
-        abi = abis.get(fn)
-        wave64 = mcpu.startswith("gfx9") or not (abi and abi["wave32"])
+        wave64 = V.kernel_wave64(mcpu, abis.get(fn))
         out.append((fn, insts, bbs, reach, mcpu, xnack, wave64))
     return out
 
@@ -275,6 +274,12 @@ CASES = [
     ("mask_write_vcc", "valu-mask-write", ["gfx1100"], W64,
      [f"$vgpr4 = V_DIV_FMAS_F32_e64 0, $vgpr5, 0, $vgpr6, 0, $vgpr7, 0, 0, implicit $vcc{EX}, implicit $mode",
       f"$vgpr0, $vcc = V_ADD_CO_U32_e64 $vgpr1, $vgpr2, 0{EX}"]),
+    # LLVM folds the va_vcc(0) after the VCC write into the sa_sdst(0) after the s5 write (nothing between reads an
+    # SGPR): the VCC write is not directly followed by its wait
+    ("mask_write_merge", "valu-mask-write", ["gfx1100"], W64,
+     [CND4, f"$vgpr3 = V_CNDMASK_B32_e32 $vgpr0, $vgpr1, implicit $vcc{EX}",
+      f"$vgpr0, $vcc = V_ADD_CO_U32_e64 $vgpr1, $vgpr2, 0{EX}", "$sgpr5 = S_MOV_B32 0",
+      f"$vgpr6 = V_ADDC_U32_e32 $vgpr4, $vgpr5, implicit-def $vcc, implicit $vcc{EX}"]),
     ("sgpr_valu_valu", "sgpr-read-hazard", ["gfx1200", "gfx1201", "gfx12-generic"], "",
      [f"$vgpr2 = V_CNDMASK_B32_e64 0, $vgpr0, 0, $vgpr1, $sgpr4{EX}", f"$sgpr4 = V_CMP_EQ_U32_e64 $vgpr0, $vgpr1{EX}",
       f"$vgpr3 = V_CNDMASK_B32_e64 0, $vgpr0, 0, $vgpr1, $sgpr4{EX}"]),
