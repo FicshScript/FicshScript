@@ -17,8 +17,8 @@
 #      at -O0/-O2 for every AMD target.
 #   2. Exact in the simulator against the Python reference on gfx908/90a/942/950/1030/1101/1200 (-O0/-O2).
 #   3. verify_amd_hsaco passes every code object; the --debug-gpu=asm listing matches llvm-objdump.
-#   4. Live on gfx1101 via ROCr, same reference (.sqrt lanes within the scalar @sqrt tolerance; skipped without a
-#      device).
+#   4. Live on gfx1101 via ROCr, same reference, bit for bit (.sqrt is correctly rounded since K18; skipped without
+#      a device).
 #   5. The f32x4.hadd kernel of the F4 report (proto/F4/repro/y1_simd.fsc) compiles for every AMD target.
 #   6. SPIR-V: the f32x4/i32x4/u32x4/f64x2 kernels pass spirv-val for Vulkan 1.0-1.4 (-O0/-O2). Before, '&|^' on float
 #      vectors and the f64x2 constructor were invalid SPIR-V, a vector merged with a guarded load was an invalid OpPhi,
@@ -166,7 +166,7 @@ import k17_simd_lib as L
 res = L.parse_live(open(sys.argv[2]).read())
 for t in L.TYPES:
     try:
-        L.check(t, res[f"{t} r"], res[f"{t} s"], res.get(f"{t} m", b""), res.get(f"{t} q", b""), mode="hw")
+        L.check(t, res[f"{t} r"], res[f"{t} s"], res.get(f"{t} m", b""), res.get(f"{t} q", b""), mode="exact")
     except (AssertionError, KeyError) as e:
         print(f"FAIL: -{sys.argv[3]} live gfx1101 k_{t}: {e}", file=sys.stderr)
         sys.exit(1)

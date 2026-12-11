@@ -22,10 +22,10 @@ f32 inputs avoid subnormals (gfx9 and gfx12 kernels flush f32 subnormals) and ke
 Reference: f32 + - * / sqrt are computed in f64 and rounded once to f32 (exact for these operations); f32 fma rounds
 the exact result (round-to-odd in f64, then to f32); f64 uses Python floats (math.fma for fma). f32x4.hadd adds
 (x0 + x2) + (x1 + x3), the order of both host backends; integer lanes wrap; u8x16.hadd is the byte sum mod 256.
-A NaN result must be a NaN (any payload); every other result must match bit for bit (check mode "exact", the AMD
-simulator). On AMD hardware (mode "hw") .sqrt lanes get the tolerance of the scalar @sqrt (one f32 ulp; f64: K18,
-2^-22 relative). On Vulkan (mode "vulkan") division and sqrt follow the SPIR-V precision rules and subnormal operands
-or results may be flushed; everything else (hadd order, fma fused, bit moves) is still exact.
+A NaN result must be a NaN (any payload); every other result must match bit for bit (check mode "exact": the AMD
+simulator and AMD hardware, where .sqrt is correctly rounded like the scalar @sqrt since K18). On Vulkan (mode
+"vulkan") division and sqrt follow the SPIR-V precision rules and subnormal operands or results may be flushed;
+everything else (hadd order, fma fused, bit moves) is still exact.
 """
 
 import math
@@ -422,10 +422,9 @@ def _ulps(got, want, bits):
 
 
 def _lane_ok(t, op, got, want, mode, ins):
-    """mode "exact": bit for bit (NaN: any NaN). "hw": .sqrt within the scalar @sqrt tolerance of the hardware (one
-    f32 ulp; f64 2^-22 relative, K18). "vulkan": SPIR-V precision rules: division and sqrt within 3 ulp (f64 sqrt
-    2^-22 relative) for finite, nonzero (sqrt: positive) operands and unchecked otherwise; subnormal operands or
-    results may be flushed (unchecked)."""
+    """mode "exact": bit for bit (NaN: any NaN). "vulkan": SPIR-V precision rules: division and sqrt within 3 ulp
+    (f64 sqrt 2^-22 relative) for finite, nonzero (sqrt: positive) operands and unchecked otherwise; subnormal
+    operands or results may be flushed (unchecked)."""
     elem, n, bits, kind = INFO[t]
     if kind != "f":
         return got == want
@@ -446,7 +445,7 @@ def _lane_ok(t, op, got, want, mode, ins):
         g, w = f64(got), f64(want)
         return math.isfinite(g) and math.isfinite(w) and abs(g - w) <= abs(w) * 2.0 ** -22
     if op == "sqrt":
-        return _ulps(got, want, bits) <= (1 if mode == "hw" else 3)
+        return _ulps(got, want, bits) <= 3
     if mode == "vulkan" and op in DIVS:
         return _ulps(got, want, bits) <= 3
     return False
