@@ -109,6 +109,7 @@ SUITE=(
     "g6b-skip-msg:$ROOT/tests/gpu/test_g6b_skip_msg.sh $FICSHC"
     "g6b-vk-sgext:$ROOT/tests/gpu/test_g6b_vk_sgext.sh $FICSHC"
     "g7-coop-collective:$ROOT/tests/gpu/test_g7_coop_collective.sh $FICSHC"
+    "g8-amd-memmodel:$ROOT/tests/gpu/test_g8_amd_memmodel.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )

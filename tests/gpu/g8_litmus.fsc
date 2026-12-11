@@ -1,0 +1,239 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// G8: message-passing litmus kernels for the AMD memory model (tests/gpu/test_g8_amd_memmodel.sh). Each kernel
+// passes 64 messages per pair of workgroups (or per pair of waves in one workgroup): the producer writes data and
+// then publishes a flag, the consumer first reads the data (so its caches hold the old line), waits for the flag
+// (a bounded spin), and reads the data again. A consumer that sees the flag must see the data: res = 0 ok, 1 stale
+// data, 2 the flag never came (the spin gave up). Run with a new seq each time, so no buffer needs clearing.
+
+import std.io
+import std.mem
+import std.gpu
+
+const SPIN: u32 = 200000u32
+
+// release store / acquire load, global (agent scope), workgroup 2p produces, 2p + 1 consumes
+@kernel(workgroup = [64, 1, 1])
+fn mp_st_ld(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    let wg = @workgroup_id_x()
+    let slot = (wg >> 1u32) * 64u32 + @local_id_x()
+    if (wg & 1u32) == 0u32 {
+        data[slot] = seq
+        @atomic_store(&flag[slot], seq, release)
+    } else {
+        warm[slot] = data[slot]
+        var n: u32 = 0u32
+        var f = @atomic_load(&flag[slot], acquire)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&flag[slot], acquire)
+            n += 1u32
+        }
+        let d = data[slot]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[slot] = r
+    }
+}
+
+// acq_rel read-modify-writes: the producer publishes with an exchange, the consumer polls with a fetch-add of 0
+@kernel(workgroup = [64, 1, 1])
+fn mp_rmw(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    let wg = @workgroup_id_x()
+    let slot = (wg >> 1u32) * 64u32 + @local_id_x()
+    if (wg & 1u32) == 0u32 {
+        data[slot] = seq
+        let _ = @atomic_xchg(&flag[slot], seq, acq_rel)
+    } else {
+        warm[slot] = data[slot]
+        var n: u32 = 0u32
+        var f = @atomic_fetch_add(&flag[slot], 0u32, acq_rel)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_fetch_add(&flag[slot], 0u32, acq_rel)
+            n += 1u32
+        }
+        let d = data[slot]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[slot] = r
+    }
+}
+
+// fences: relaxed flag accesses ordered by @atomic_fence(release) / @atomic_fence(acquire)
+@kernel(workgroup = [64, 1, 1])
+fn mp_fence(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    let wg = @workgroup_id_x()
+    let slot = (wg >> 1u32) * 64u32 + @local_id_x()
+    if (wg & 1u32) == 0u32 {
+        data[slot] = seq
+        @atomic_fence(release)
+        @atomic_store(&flag[slot], seq, relaxed)
+    } else {
+        warm[slot] = data[slot]
+        var n: u32 = 0u32
+        var f = @atomic_load(&flag[slot], relaxed)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&flag[slot], relaxed)
+            n += 1u32
+        }
+        @atomic_fence(acquire)
+        let d = data[slot]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[slot] = r
+    }
+}
+
+// the same as mp_st_ld with 64-lane subgroups (wave64 also on RDNA)
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn mp_st_ld_w64(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    let wg = @workgroup_id_x()
+    let slot = (wg >> 1u32) * 64u32 + @local_id_x()
+    if (wg & 1u32) == 0u32 {
+        data[slot] = seq
+        @atomic_store(&flag[slot], seq, release)
+    } else {
+        warm[slot] = data[slot]
+        var n: u32 = 0u32
+        var f = @atomic_load(&flag[slot], acquire)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&flag[slot], acquire)
+            n += 1u32
+        }
+        let d = data[slot]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[slot] = r
+    }
+}
+
+// @shared flags inside one workgroup of 256: lanes 0..63 produce global data and publish through an LDS flag
+// (release store, workgroup scope), lanes 128..191 consume (acquire load). In WGP mode the two waves can run on the
+// two CUs of a WGP, whose L0 caches are separate.
+@kernel(workgroup = [256, 1, 1])
+fn mp_lds(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    @shared var sf: [64]u32
+    let lx = @local_id_x()
+    let base = @workgroup_id_x() * 64u32
+    if lx < 64u32 { sf[lx] = 0u32 }
+    @barrier_workgroup()
+    if lx < 64u32 {
+        data[base + lx] = seq
+        @atomic_store(&sf[lx], seq, release)
+    } else if lx >= 128u32 && lx < 192u32 {
+        let k = lx - 128u32
+        warm[base + k] = data[base + k]
+        var n: u32 = 0u32
+        var f = @atomic_load(&sf[k], acquire)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&sf[k], acquire)
+            n += 1u32
+        }
+        let d = data[base + k]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[base + k] = r
+    }
+}
+
+// @barrier_workgroup_all(): every wave reads the line another wave writes next, then all write, barrier, and read the
+// other wave's data again (a stale L0 line would survive without the invalidate after the barrier)
+@kernel(workgroup = [256, 1, 1])
+fn mp_bar(data: []global u32, flag: []global u32, warm: []global u32, res: []global u32, seq: u32) {
+    let lx = @local_id_x()
+    let base = @workgroup_id_x() * 256u32
+    let other = base + ((lx + 128u32) & 255u32)
+    warm[base + lx] = data[other]
+    @barrier_workgroup_all()
+    data[base + lx] = seq
+    @barrier_workgroup_all()
+    let d = data[other]
+    var r: u32 = 0u32
+    if d != seq { r = 1u32 }
+    res[base + lx] = r
+}
+
+fn run(q: *GpuQueue, name: *const u8, which: i64, wgs: u32, wg: u32, nslots: i64, rounds: i64,
+       dd: *GpuBuf[u32], df: *GpuBuf[u32], dw: *GpuBuf[u32], dr: *GpuBuf[u32], hr: []u32, seq0: u32) -> i64 {
+    let cfg = GpuLaunchCfg {
+        grid: Dim3 { x: wgs, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: wg, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    var stale: i64 = 0
+    var tout: i64 = 0
+    var fails: i64 = 0
+    var r: i64 = 0
+    while r < rounds {
+        let seq = seq0 + (r as u32)
+        var rc: i64 = 0
+        if which == 0 { rc = @gpu_launch(q, cfg, mp_st_ld, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if which == 1 { rc = @gpu_launch(q, cfg, mp_rmw, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if which == 2 { rc = @gpu_launch(q, cfg, mp_fence, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if which == 3 { rc = @gpu_launch(q, cfg, mp_st_ld_w64, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if which == 4 { rc = @gpu_launch(q, cfg, mp_lds, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if which == 5 { rc = @gpu_launch(q, cfg, mp_bar, gpu_slice(dd), gpu_slice(df), gpu_slice(dw), gpu_slice(dr), seq) }
+        if rc == GPU_ERR_UNSUPPORTED { io_print(name); io_println(": skipped: the device cannot run this kernel"); return 0 }
+        if rc != GPU_OK { io_print("launch failed rc="); io_print_i64(rc); io_println(""); return -1 }
+        if gpu_download(q, hr, dr) != GPU_OK { return -1 }
+        var bad_round = false
+        for i in 0..nslots {
+            if hr[i] == 1u32 { stale += 1; bad_round = true }
+            if hr[i] == 2u32 { tout += 1; bad_round = true }
+        }
+        if bad_round { fails += 1 }
+        r += 1
+    }
+    io_print(name); io_print(": rounds="); io_print_i64(rounds); io_print(" messages="); io_print_i64(rounds * nslots)
+    io_print(" stale="); io_print_i64(stale); io_print(" timeout="); io_print_i64(tout)
+    io_print(" failing_rounds="); io_print_i64(fails); io_println("")
+    // Stale data is a memory-model failure. A flag that never comes is one only when most messages miss it (a deleted
+    // or never-flushed store): a few lost to a spin that gave up are a scheduling delay, since nothing guarantees that a
+    // producer workgroup runs while its consumer spins.
+    if tout * 2 >= rounds * nslots { return stale + tout }
+    if tout > 0 { io_print("  note: "); io_print_i64(tout); io_println(" spins gave up before the producer ran") }
+    return stale
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { io_eprintln("SKIP: no GPU device"); return 77 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    io_print("backend="); io_println(gpu_backend_name(&dev))
+    let rounds: i64 = 64
+    let pairs: u32 = 40u32
+    let n: i64 = 256 * 64
+    let pz = heap_alloc(n * 4); defer heap_free(pz)
+    let hz = (pz as *u32)[0..n]
+    for i in 0..n { hz[i] = 0u32 }
+    var dd = gpu_alloc[u32](&dev, n); defer gpu_free(&dev, &dd)
+    var df = gpu_alloc[u32](&dev, n); defer gpu_free(&dev, &df)
+    var dw = gpu_alloc[u32](&dev, n); defer gpu_free(&dev, &dw)
+    var dr = gpu_alloc[u32](&dev, n); defer gpu_free(&dev, &dr)
+    if gpu_upload(&q, &dd, hz) != GPU_OK || gpu_upload(&q, &df, hz) != GPU_OK || gpu_upload(&q, &dw, hz) != GPU_OK ||
+       gpu_upload(&q, &dr, hz) != GPU_OK { return 2 }
+    let np = (pairs as i64) * 64
+    var bad: i64 = 0
+    let a = run(&q, "mp_st_ld", 0, pairs * 2u32, 64u32, np, rounds, &dd, &df, &dw, &dr, hz[0..np], 1u32)
+    let b = run(&q, "mp_rmw", 1, pairs * 2u32, 64u32, np, rounds, &dd, &df, &dw, &dr, hz[0..np], 1001u32)
+    let c = run(&q, "mp_fence", 2, pairs * 2u32, 64u32, np, rounds, &dd, &df, &dw, &dr, hz[0..np], 2001u32)
+    let d = run(&q, "mp_st_ld_w64", 3, pairs * 2u32, 64u32, np, rounds, &dd, &df, &dw, &dr, hz[0..np], 3001u32)
+    let e = run(&q, "mp_lds", 4, pairs, 256u32, np, rounds, &dd, &df, &dw, &dr, hz[0..np], 4001u32)
+    let f = run(&q, "mp_bar", 5, pairs, 256u32, (pairs as i64) * 256, rounds, &dd, &df, &dw, &dr,
+                hz[0..(pairs as i64) * 256], 5001u32)
+    if a < 0 || b < 0 || c < 0 || d < 0 || e < 0 || f < 0 { return 3 }
+    bad = a + b + c + d + e + f
+    if bad != 0 { io_print("FAIL: "); io_print_i64(bad); io_println(" messages lost or stale"); return 1 }
+    io_println("OK: every message seen with its data")
+    return 0
+}
