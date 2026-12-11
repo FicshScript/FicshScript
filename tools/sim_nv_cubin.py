@@ -969,7 +969,10 @@ def step_warp(w: WarpState, mem: SimMemory):
 def run_kernel(cubin_path: str, kernel_name: str, grid: tuple[int, int, int],
                workgroup: tuple[int, int, int], mem: SimMemory, kernarg_bytes: bytes,
                trap_addr: int = 0, implicit_wg_args: bytes | None = None,
-               max_steps_per_warp: int = 2_000_000):
+               max_steps_per_warp: int = 2_000_000, exit_releases_barrier: bool = False):
+    """exit_releases_barrier: a lane that has exited does not hold back BAR.SYNC (the PTX ISA rule for exit, which a
+    lane the loop watchdog ends relies on); by default a lane that exits while others wait at the barrier is an error,
+    the stricter check for a kernel whose lanes must all reach its barriers (Strategy B traps)."""
     sm, kernels = parse_cubin(cubin_path)
     if kernel_name not in kernels:
         raise SimError(f"kernel '{kernel_name}' not in {cubin_path} (found {list(kernels.keys())})")
@@ -1031,7 +1034,7 @@ def run_kernel(cubin_path: str, kernel_name: str, grid: tuple[int, int, int],
                     if all(all(w.lane_done[l] or w.lane_cta_bar[l] for l in range(32)) for w in warps):
                         any_done_early = any(any(w.lane_done[l] and ((w.launched >> l) & 1) for l in range(32)) for w in warps)
                         any_bar = any(any(w.lane_cta_bar) for w in warps)
-                        if any_done_early and any_bar:
+                        if any_done_early and any_bar and not exit_releases_barrier:
                             raise SimError(f"BAR.SYNC deadlock in {kernel_name} (sm_{sm})")
                         for w in warps:
                             w.lane_cta_bar = [False] * 32

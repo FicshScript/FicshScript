@@ -1813,7 +1813,10 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
 
 def run_kernel(hsaco_path: str, kernel_name: str, grid: tuple[int, int, int],
                workgroup: tuple[int, int, int], mem: SimMemory, kernarg_bytes: bytes,
-               max_steps_per_wave: int = 2_000_000):
+               max_steps_per_wave: int = 2_000_000, exit_releases_barrier: bool = False):
+    """exit_releases_barrier: a wave that has ended does not hold back s_barrier (RDNA ISA, S_BARRIER: "waves that
+    have ended do not prevent barriers from being satisfied"; the loop watchdog ends a wave); by default a wave that
+    ends while others wait at the barrier is an error, the stricter check for Strategy B kernels."""
     cpu, kernels = parse_hsaco(hsaco_path)
     if kernel_name not in kernels:
         raise SimError(f"kernel '{kernel_name}' not in {hsaco_path} (found {list(kernels.keys())})")
@@ -1864,7 +1867,8 @@ def run_kernel(hsaco_path: str, kernel_name: str, grid: tuple[int, int, int],
                             step_wave(w, mem, km)
                     if all(w.done for w in waves):
                         break
-                    if all(w.at_barrier for w in waves):
+                    if all(w.at_barrier for w in waves) or exit_releases_barrier:
+                        # every wave is at the barrier, or (exit_releases_barrier) every wave that has not ended
                         for w in waves:
                             w.at_barrier = False
                             w.barrier_signaled = False

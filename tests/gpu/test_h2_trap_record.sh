@@ -15,10 +15,13 @@
 #   2. tests/gpu/h2_trap.fsc (tests/gpu/h2_trap_lib.py) on sm_61/70/75/80/86/89/90/120 (sim_nv_cubin.py) and PTX
 #      sm_70/89 (sim_nv_ptx.py) at -O0/-O2 and AMD gfx1101/gfx942 at -O2 (sim_amd_hsaco.py): one failing lane per
 #      kernel (out of bounds in a 3D launch with a fixed and a launch-time workgroup, out of bounds before a barrier,
-#      a loop the watchdog ends): the 64-byte record is the same on every backend, word for word (state 2, kind,
-#      line, global id, local linear id, idx, len), outputs exact, --debug-gpu=verify and verify_nv_cubin.py clean.
+#      a loop the watchdog ends, also before a workgroup barrier and before @coop_mma): the 64-byte record is the same
+#      on every backend, word for word (state 2, kind, line, global id, local linear id, idx, len), outputs exact,
+#      --debug-gpu=verify and verify_nv_cubin.py clean. The watchdog ends the lane (AMD: its wave), so the barrier
+#      lets the other lanes through (the simulators' exit_releases_barrier rule) and warp 0 skips @coop_mma when it is
+#      no longer whole; before, NVIDIA poisoned the lane and kept it looping, so such a launch never ended.
 #   3. Live (exit 77 per step when the device is absent): the out-of-bounds launch on ROCr, RADV and lavapipe and the
-#      watchdog launch on ROCr exit 134 with the whole report line.
+#      watchdog launches (without and with a barrier) on ROCr exit 134 with the whole report line.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -86,9 +89,14 @@ fn main() -> i64 {
     return rc
 }
 EOF
+# the same loop before a workgroup barrier: the watchdog ends the wave, and the other wave passes the barrier
+sed -e 's/fn h2_live_wd(/fn h2_live_wd_bar(/' -e 's/^    out\[i\] = x$/    @barrier_workgroup()\n    out[i] = x/' \
+    -e 's/cfg, h2_live_wd,/cfg, h2_live_wd_bar,/' "$WORK/h2_live_wd.fsc" > "$WORK/h2_live_wd_bar.fsc"
+grep -q '@barrier_workgroup()' "$WORK/h2_live_wd_bar.fsc"
 OOB_LINE="$(grep -n 'out\[j\] = i' "$WORK/h2_live_oob.fsc" | cut -d: -f1)"
 "$FICSHC" -O2 --gpu=amd:gfx1101,vulkan:1.2 "$WORK/h2_live_oob.fsc" -o "$WORK/live_oob"
 "$FICSHC" -O2 --gpu=amd:gfx1101 --gpu-watchdog=50 "$WORK/h2_live_wd.fsc" -o "$WORK/live_wd"
+"$FICSHC" -O2 --gpu=amd:gfx1101 --gpu-watchdog=50 "$WORK/h2_live_wd_bar.fsc" -o "$WORK/live_wd_bar"
 
 live_trap() { # live_trap <label> <binary> <expected report line> <env...>
     local label="$1" bin="$2" want="$3" rc
@@ -113,6 +121,11 @@ if gpu_has amd "live ROCr gfx1101 out-of-bounds report"; then
 fi
 if gpu_has amd "live ROCr gfx1101 watchdog report"; then
     live_trap rocr_wd "$WORK/live_wd" \
+        "[ficsh-gpu trap] backend=amd-gfx1101 kind=6 line=0 gid=(64,0,0) lid=0 idx=50 len=50 (watchdog: a loop ran more than --gpu-watchdog iterations)" \
+        FICSH_GPU_BACKEND=amd
+fi
+if gpu_has amd "live ROCr gfx1101 watchdog report with a barrier"; then
+    live_trap rocr_wd_bar "$WORK/live_wd_bar" \
         "[ficsh-gpu trap] backend=amd-gfx1101 kind=6 line=0 gid=(64,0,0) lid=0 idx=50 len=50 (watchdog: a loop ran more than --gpu-watchdog iterations)" \
         FICSH_GPU_BACKEND=amd
 fi

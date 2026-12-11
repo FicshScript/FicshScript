@@ -14,6 +14,11 @@ In every kernel exactly one lane fails (an out-of-bounds index, or a loop the wa
            len (the watchdog: both the --gpu-watchdog limit), and zeros elsewhere: the same words on every backend;
   memory   every other lane's output is exact; the failing lane's (and, for the watchdog on AMD, the rest of its
            wave's: AMD ends the whole wave) is untouched;
+  barrier  a lane (AMD: a wave) the watchdog ends does not hold back the workgroup barrier: the other lanes finish (the
+           simulators run these kernels with exit_releases_barrier, the ISA rule; the bounds cases keep the default,
+           under which a lane that exits before a barrier is an error) and a launch never hangs;
+  coop     when the watchdog ended a lane of warp 0, @coop_mma's matrix unit path (HMMA, mma.sync: all 32 lanes) is
+           skipped, D keeps its value; the per-element path (sm < 75) computes every element but the ended lane's;
   verify   every NVIDIA kernel passes the backend's MIR verifier (--debug-gpu=verify) and tools/verify_nv_cubin.py.
 
 --kinds checks that every GPU_TRAP_KIND_* of compiler/core/config.fsc has its own text in the runtime's
@@ -69,8 +74,9 @@ class Case:
     def __init__(self, kernel, grid, wg):
         self.kernel, self.grid, self.wg = kernel, grid, wg
         self.args = b""
-        self.bufs = []     # (address, expected u32 words or a function of (backend, tgt) giving them, what)
+        self.bufs = []     # (address, expected u32 words, what)
         self.rec = None
+        self.ends = False  # a lane ends while others may wait at a barrier (the watchdog)
 
     def slice_u32(self, mem, init, want=None, what="out"):
         p = mem.alloc(len(init) * 4, struct.pack(f"<{len(init)}I", *init))
@@ -125,11 +131,50 @@ def case_wd(mem, be, tgt):
     return c
 
 
+def case_wd_bar(mem, be, tgt):
+    c = Case("h2_wd_bar", (2, 1, 1), (64, 1, 1))
+    c.ends = True
+    sel = 64
+    gone = ended(be, tgt, sel)
+    c.slice_u32(mem, [SENT] * 128, [SENT if i in gone else i + 1 for i in range(128)])
+    c.u32(sel)
+    c.rec = record(KIND_WATCHDOG, 0, (sel, 0, 0), sel % 64, WD, WD)
+    return c
+
+
+def f32u(v):
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+def case_wd_coop(mem, be, tgt):
+    # one workgroup; A = 1.0, B = 0.5 (f16), C = 0.25 * (r + c), D = -1.0: a full op gives D = C + 8
+    c = Case("h2_wd_coop", (1, 1, 1), (64, 1, 1))
+    c.ends = True
+    sel = 0
+    gone = ended(be, tgt, sel)
+    cv = [0.25 * ((e >> 4) + (e & 15)) for e in range(256)]
+    for h in (0x3C00, 0x3800):                             # A: 256 f16 1.0, B: 256 f16 0.5
+        c.args += R.pack_slice(mem.alloc(512, struct.pack("<256H", *[h] * 256)), 256)
+    c.slice_u32(mem, [f32u(v) for v in cv])
+    sm = int(tgt.split("_")[1]) if tgt.startswith("sm_") else 0
+    if be == "amd" or sm >= 75:
+        dwant = [f32u(-1.0)] * 256      # warp 0 (AMD: wave 0) lost lane 0: nobody runs the matrix op
+    else:
+        dwant = [f32u(-1.0) if e % 64 == sel else f32u(cv[e] + 8.0) for e in range(256)]   # lane l: l, l + 64, ...
+    c.slice_u32(mem, [f32u(-1.0)] * 256, dwant, "d")
+    c.slice_u32(mem, [SENT] * 64, [SENT if i in gone else i + 1 for i in range(64)])
+    c.u32(sel)
+    c.rec = record(KIND_WATCHDOG, 0, (sel, 0, 0), sel, WD, WD)
+    return c
+
+
 CASES = [
     ("h2_oob", case_oob("h2_oob")),
     ("h2_oob_dyn", case_oob("h2_oob_dyn")),
     ("h2_oob_bar", case_oob_bar),
     ("h2_wd", case_wd),
+    ("h2_wd_bar", case_wd_bar),
+    ("h2_wd_coop", case_wd_coop),
 ]
 
 
@@ -184,9 +229,14 @@ def run_case(backend, obj, tgt, build):
     try:
         if backend == "nvidia-ptx":
             text = open(obj).read()
-            P.run_kernel(text, c.kernel, c.grid, c.wg, mem, ptx_params(text, c.kernel, c.args, pt, c.grid, c.wg))
+            # a loop that never ends fails in seconds: the longest exact run takes under 80,000 steps in all (PTX)
+            # and under 5,000 per warp or wave (SASS, AMD); with the simulators' own limits a never-ending loop takes
+            # minutes, on sm_6x hours (each iteration pushes an SSY entry the simulator scans at every step)
+            P.run_kernel(text, c.kernel, c.grid, c.wg, mem, ptx_params(text, c.kernel, c.args, pt, c.grid, c.wg),
+                         max_steps=2_000_000)
         else:
-            R.run_bin(backend, obj, c.kernel, c.grid, c.wg, mem, c.args, trap_addr=pt, has_traps=True)
+            R.run_bin(backend, obj, c.kernel, c.grid, c.wg, mem, c.args, trap_addr=pt, has_traps=True,
+                      exit_releases_barrier=c.ends, max_steps=20_000)
     except Exception as e:  # a hang (step limit), a fault or a deadlock in the simulator
         return [f"{type(e).__name__}: {str(e)[:300]}"]
     probs = []

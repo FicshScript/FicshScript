@@ -195,17 +195,21 @@ def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str, extr
 
 
 def run_bin(backend: str, bin_path: str, kname: str, grid, wg, mem, user_bytes: bytes,
-            trap_addr: int = 0, has_traps: bool = False):
+            trap_addr: int = 0, has_traps: bool = False, exit_releases_barrier: bool = False, max_steps: int = 0):
+    """max_steps: the step limit per AMD wave / NVIDIA warp (0: the simulator's default)."""
+    lim = {"max_steps_per_wave" if backend == "amd" else "max_steps_per_warp": max_steps} if max_steps else {}
     if backend == "amd":
         _cpu, ks = sim_amd_hsaco.parse_hsaco(bin_path)
         km = ks[kname]
         ka = pack_kernargs(user_bytes, km["kernarg_size"], trap_addr, grid, wg, has_traps, backend="amd")
-        return sim_amd_hsaco.run_kernel(bin_path, kname, grid, wg, mem, ka)
+        return sim_amd_hsaco.run_kernel(bin_path, kname, grid, wg, mem, ka, exit_releases_barrier=exit_releases_barrier,
+                                        **lim)
     else:
         _sm, ks = sim_nv_cubin.parse_cubin(bin_path)
         km = ks[kname]
         ka = pack_kernargs(user_bytes, km["param_size"], trap_addr, grid, wg, has_traps, backend="nvidia")
-        return sim_nv_cubin.run_kernel(bin_path, kname, grid, wg, mem, ka, trap_addr=trap_addr)
+        return sim_nv_cubin.run_kernel(bin_path, kname, grid, wg, mem, ka, trap_addr=trap_addr,
+                                       exit_releases_barrier=exit_releases_barrier, **lim)
 
 
 def f32_to_f16_simple(x: float) -> int:
