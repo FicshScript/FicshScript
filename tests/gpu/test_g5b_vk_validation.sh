@@ -21,8 +21,9 @@
 #      Vulkan 1.0-1.4 at -O0/-O2 and passes spirv-val; the 1.0 module declares SPV_KHR_16bit_storage and
 #      SPV_KHR_8bit_storage, the 1.1 module SPV_KHR_8bit_storage, 1.2+ neither (core).
 #   3. Live RADV and lavapipe on Vulkan 1.0, 1.1, 1.2 and 1.4 with the validation layer: exact results for both bool
-#      values and no validation message on either stream; on 1.0 the runtime enables the 16/8-bit storage extensions
-#      (or refuses the kernel: exit 4, "requires capability storage_16bit"/"storage_8bit").
+#      values and no validation message on either stream; on 1.0 the runtime enables the 16/8-bit storage extensions.
+#      A device without 16/8-bit push constants refuses the kernel on every version (exit 4, "requires capability
+#      push_constant_16bit"/"push_constant_8bit"; G5c, tests/gpu/test_g5c_vk_push_const.sh).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -191,10 +192,10 @@ vk_live() { # vk_live <backend> <validate 0|1>
             rc=$?
             set -e
             gpu_vk_val_clean "-$o $be Vulkan $v" "$out.out" "$out.err" || exit 1
-            if [ "$v" = 1.0 ] && grep -q "Vulkan 1.0: no .*push constants" "$out.err"; then
-                [ "$rc" = 4 ] && grep -qE "'g5b_pc' requires capability .*storage_(16|8)bit" "$out.err" ||
-                    fail "-$o $be Vulkan 1.0 without 16/8-bit push constants: expected exit 4 and 'requires capability storage_16bit/8bit', got exit $rc: $(head -c 400 "$out.err")"
-                notes=" (Vulkan 1.0 refused: no 16/8-bit push constants)"
+            if grep -qE "^\[ficsh-gpu vulkan\] (Vulkan 1.0: )?no .*push constants" "$out.err"; then
+                [ "$rc" = 4 ] && grep -qE "'g5b_pc' requires capability .*push_constant_(16|8)bit" "$out.err" ||
+                    fail "-$o $be Vulkan $v without 16/8-bit push constants: expected exit 4 and 'requires capability push_constant_16bit/8bit', got exit $rc: $(head -c 400 "$out.err")"
+                notes="$notes (Vulkan $v refused: no 16/8-bit push constants)"
                 continue
             fi
             if [ "$v" = 1.0 ] && ! grep -q "Vulkan 1.0: 16- and 8-bit push constants enabled" "$out.err"; then

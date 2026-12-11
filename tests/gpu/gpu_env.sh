@@ -106,6 +106,35 @@ gpu_vk_val_clean() {
     return 0
 }
 
+# gpu_vk_hide_layer <dir>: builds the test layer tests/gpu/vk_hide_layer.fsc (Linux) into <dir> with its manifest and
+# sets GPU_VK_HIDE_ENV to the variables that enable it, below the validation layer when that is usable (so the
+# validation layer checks the application against what the layer hides). Run a program with
+#   env $GPU_VK_HIDE_ENV FICSH_TEST_VK_HIDE=pc16,sz64,... <program>
+# Returns 1 (after printing FAIL) when the layer does not build.
+gpu_vk_hide_layer() {
+    local dir="$1"
+    mkdir -p "$dir"
+    "$FICSHC" --shared --memory=off -O2 "$ROOT/tests/gpu/vk_hide_layer.fsc" -o "$dir/libficsh_vk_hide.so" \
+        2> "$dir/build.err" || { echo "FAIL: vk_hide_layer.fsc does not build: $(head -c 400 "$dir/build.err")" >&2; return 1; }
+    cat > "$dir/ficsh_vk_hide.json" << EOF
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_FICSH_test_hide",
+    "type": "GLOBAL",
+    "library_path": "$dir/libficsh_vk_hide.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "FicshScript test layer: hides device features and properties (tests/gpu/vk_hide_layer.fsc)"
+  }
+}
+EOF
+    local layers="VK_LAYER_FICSH_test_hide"
+    [ "${GPU_HAVE_VK_VALIDATE:-0}" = "1" ] && layers="VK_LAYER_KHRONOS_validation:$layers"
+    GPU_VK_HIDE_ENV="VK_ADD_LAYER_PATH=$dir VK_INSTANCE_LAYERS=$layers"
+    return 0
+}
+
 gpu_summary() { # print at the end of a script
     if [ "$GPU_SKIPPED" -gt 0 ]; then echo "  note: $GPU_SKIPPED step(s) skipped (see 'skip:' lines above)"; fi
 }

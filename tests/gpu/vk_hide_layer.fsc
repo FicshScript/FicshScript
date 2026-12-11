@@ -1,0 +1,265 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// A Vulkan layer for the GPU tests (Linux): it hides device features and properties, so the runtime's paths for a
+// device without them run on a device that has them. Build it with `ficshc --shared` and enable it with a manifest
+// (tests/gpu/gpu_env.sh: gpu_vk_hide_layer). Put the validation layer above it (VK_INSTANCE_LAYERS lists
+// VK_LAYER_KHRONOS_validation first) so the layer checks the application against the hidden values.
+//
+// FICSH_TEST_VK_HIDE is a comma-separated list of what the device reports as false:
+//   pc16, pc8        storagePushConstant16 / storagePushConstant8 (VkPhysicalDevice16/8BitStorageFeatures,
+//                    VkPhysicalDeviceVulkan11/12Features)
+//   sz16, sz32, sz64 shaderSignedZeroInfNanPreserveFloat16/32/64
+//   rte16, rte32, rte64  shaderRoundingModeRTEFloat16/32/64
+//   dn16, dn32, dn64 shaderDenormPreserveFloat16/32/64
+// (the float-control properties of VkPhysicalDeviceFloatControlsProperties and VkPhysicalDeviceVulkan12Properties).
+// FICSH_TEST_VK_HIDE_LOG=1 prints one line to stderr for each structure above that a query returns (masked or not).
+
+@link_name("getenv")
+extern "libc.so.6" fn hide_getenv(@reads_cstr name: *const u8) -> *const u8
+@link_name("write")
+extern "libc.so.6" fn hide_write(fd: i32, buf: *const u8, n: u64) -> i64
+
+const HIDE_PC16  : u32 = 1u32 << 0
+const HIDE_PC8   : u32 = 1u32 << 1
+const HIDE_SZ16  : u32 = 1u32 << 2
+const HIDE_SZ32  : u32 = 1u32 << 3
+const HIDE_SZ64  : u32 = 1u32 << 4
+const HIDE_RTE16 : u32 = 1u32 << 5
+const HIDE_RTE32 : u32 = 1u32 << 6
+const HIDE_RTE64 : u32 = 1u32 << 7
+const HIDE_DN16  : u32 = 1u32 << 8
+const HIDE_DN32  : u32 = 1u32 << 9
+const HIDE_DN64  : u32 = 1u32 << 10
+
+var g_hide_mask: u32 = 0u32
+var g_hide_parsed: bool = false
+var g_hide_log: bool = false
+var g_inst: u64 = 0u64
+var g_next_gipa: *void = null as *void
+var g_next_gdpa: *void = null as *void
+var g_next_gpdp2: *void = null as *void
+var g_next_gpdp2k: *void = null as *void
+var g_next_gpdf2: *void = null as *void
+var g_next_gpdf2k: *void = null as *void
+
+fn hide_cstr_eq(a: *const u8, b: *const u8) -> bool {
+    if a == null { return false }
+    var i: i64 = 0
+    while a[i] == b[i] {
+        if a[i] == 0u8 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hide_log(s: *const u8) {
+    if !g_hide_log { return }
+    var n: i64 = 0
+    while s[n] != 0u8 { n += 1 }
+    let _ = hide_write(2i32, s, n as u64)
+}
+
+// "a,b,c": is `w` one of the entries
+fn hide_has(list: *const u8, w: *const u8) -> bool {
+    var i: i64 = 0
+    loop {
+        var j: i64 = 0
+        while w[j] != 0u8 && list[i + j] == w[j] { j += 1 }
+        if w[j] == 0u8 && (list[i + j] == (',' as u8) || list[i + j] == 0u8) { return true }
+        while list[i] != 0u8 && list[i] != (',' as u8) { i += 1 }
+        if list[i] == 0u8 { return false }
+        i += 1
+    }
+    return false
+}
+
+fn hide_mask() -> u32 {
+    if g_hide_parsed { return g_hide_mask }
+    g_hide_parsed = true
+    let lg = hide_getenv("FICSH_TEST_VK_HIDE_LOG")
+    g_hide_log = lg != null && lg[0] == ('1' as u8)
+    let s = hide_getenv("FICSH_TEST_VK_HIDE")
+    if s == null { return 0u32 }
+    var m: u32 = 0u32
+    if hide_has(s, "pc16")  { m = m | HIDE_PC16 }
+    if hide_has(s, "pc8")   { m = m | HIDE_PC8 }
+    if hide_has(s, "sz16")  { m = m | HIDE_SZ16 }
+    if hide_has(s, "sz32")  { m = m | HIDE_SZ32 }
+    if hide_has(s, "sz64")  { m = m | HIDE_SZ64 }
+    if hide_has(s, "rte16") { m = m | HIDE_RTE16 }
+    if hide_has(s, "rte32") { m = m | HIDE_RTE32 }
+    if hide_has(s, "rte64") { m = m | HIDE_RTE64 }
+    if hide_has(s, "dn16")  { m = m | HIDE_DN16 }
+    if hide_has(s, "dn32")  { m = m | HIDE_DN32 }
+    if hide_has(s, "dn64")  { m = m | HIDE_DN64 }
+    g_hide_mask = m
+    return m
+}
+
+fn hide_rd32(p: *u8, off: i64) -> u32 { return ((p + off) as *u32)[0] }
+fn hide_wr32(p: *u8, off: i64, v: u32) { ((p + off) as *u32)[0] = v }
+fn hide_rd64(p: *u8, off: i64) -> u64 { return ((p + off) as *u64)[0] }
+fn hide_wr64(p: *u8, off: i64, v: u64) { ((p + off) as *u64)[0] = v }
+
+fn hide_clear(p: *u8, off: i64, bit: u32, m: u32) {
+    if (m & bit) != 0u32 { hide_wr32(p, off, 0u32) }
+}
+
+// The float-control block (denormBehaviorIndependence onwards) of VkPhysicalDeviceFloatControlsProperties (at 16)
+// or VkPhysicalDeviceVulkan12Properties (at 536).
+fn hide_float_controls(p: *u8, base: i64, m: u32) {
+    hide_clear(p, base + 8, HIDE_SZ16, m)
+    hide_clear(p, base + 12, HIDE_SZ32, m)
+    hide_clear(p, base + 16, HIDE_SZ64, m)
+    hide_clear(p, base + 20, HIDE_DN16, m)
+    hide_clear(p, base + 24, HIDE_DN32, m)
+    hide_clear(p, base + 28, HIDE_DN64, m)
+    hide_clear(p, base + 44, HIDE_RTE16, m)
+    hide_clear(p, base + 48, HIDE_RTE32, m)
+    hide_clear(p, base + 52, HIDE_RTE64, m)
+}
+
+fn hide_props_chain(props: *u8) {
+    let m = hide_mask()
+    var p = hide_rd64(props, 8) as *u8
+    while p != null {
+        let st = hide_rd32(p, 0)
+        if st == 1000197000u32 { hide_float_controls(p, 16, m); hide_log("[vk-hide] VkPhysicalDeviceFloatControlsProperties\n") }
+        if st == 52u32 { hide_float_controls(p, 536, m); hide_log("[vk-hide] VkPhysicalDeviceVulkan12Properties\n") }
+        p = hide_rd64(p, 8) as *u8
+    }
+}
+
+fn hide_feats_chain(feats: *u8) {
+    let m = hide_mask()
+    var p = hide_rd64(feats, 8) as *u8
+    while p != null {
+        let st = hide_rd32(p, 0)
+        if st == 1000083000u32 { hide_clear(p, 24, HIDE_PC16, m); hide_log("[vk-hide] VkPhysicalDevice16BitStorageFeatures\n") }
+        if st == 49u32 { hide_clear(p, 24, HIDE_PC16, m); hide_log("[vk-hide] VkPhysicalDeviceVulkan11Features\n") }
+        if st == 1000177000u32 { hide_clear(p, 24, HIDE_PC8, m); hide_log("[vk-hide] VkPhysicalDevice8BitStorageFeatures\n") }
+        if st == 51u32 { hide_clear(p, 32, HIDE_PC8, m); hide_log("[vk-hide] VkPhysicalDeviceVulkan12Features\n") }
+        p = hide_rd64(p, 8) as *u8
+    }
+}
+
+fn hide_gpdp2(phys: u64, props: *u8) {
+    if g_next_gpdp2 == null { return }
+    (g_next_gpdp2 as extern fn(u64, *u8))(phys, props)
+    hide_props_chain(props)
+}
+
+fn hide_gpdp2k(phys: u64, props: *u8) {
+    if g_next_gpdp2k == null { return }
+    (g_next_gpdp2k as extern fn(u64, *u8))(phys, props)
+    hide_props_chain(props)
+}
+
+fn hide_gpdf2(phys: u64, feats: *u8) {
+    if g_next_gpdf2 == null { return }
+    (g_next_gpdf2 as extern fn(u64, *u8))(phys, feats)
+    hide_feats_chain(feats)
+}
+
+fn hide_gpdf2k(phys: u64, feats: *u8) {
+    if g_next_gpdf2k == null { return }
+    (g_next_gpdf2k as extern fn(u64, *u8))(phys, feats)
+    hide_feats_chain(feats)
+}
+
+// The loader's VkLayerInstanceCreateInfo / VkLayerDeviceCreateInfo (sType 47 / 48) with function VK_LAYER_LINK_INFO.
+fn hide_find_link(info: *u8, stype: u32) -> *u8 {
+    var p = hide_rd64(info, 8) as *u8
+    while p != null {
+        if hide_rd32(p, 0) == stype && hide_rd32(p, 16) == 0u32 { return p }
+        p = hide_rd64(p, 8) as *u8
+    }
+    return null as *u8
+}
+
+fn hide_gipa_next(name: *const u8) -> *void {
+    return (g_next_gipa as extern fn(u64, *const u8) -> *void)(g_inst, name)
+}
+
+fn hide_create_instance(info: *u8, alloc: *u8, out_inst: *u64) -> i32 {
+    let chain = hide_find_link(info, 47u32)
+    if chain == null { return -3i32 } // VK_ERROR_INITIALIZATION_FAILED
+    let link = hide_rd64(chain, 24) as *u8
+    g_next_gipa = hide_rd64(link, 8) as *void
+    hide_wr64(chain, 24, hide_rd64(link, 0)) // advance to the next layer
+    let create = (g_next_gipa as extern fn(u64, *const u8) -> *void)(0u64, "vkCreateInstance")
+    if create == null { return -3i32 }
+    let rc = (create as extern fn(*u8, *u8, *u64) -> i32)(info, alloc, out_inst)
+    if rc != 0i32 { return rc }
+    g_inst = out_inst[0]
+    g_next_gpdp2 = hide_gipa_next("vkGetPhysicalDeviceProperties2")
+    g_next_gpdp2k = hide_gipa_next("vkGetPhysicalDeviceProperties2KHR")
+    g_next_gpdf2 = hide_gipa_next("vkGetPhysicalDeviceFeatures2")
+    g_next_gpdf2k = hide_gipa_next("vkGetPhysicalDeviceFeatures2KHR")
+    return 0i32
+}
+
+fn hide_create_device(phys: u64, info: *u8, alloc: *u8, out_dev: *u64) -> i32 {
+    let chain = hide_find_link(info, 48u32)
+    if chain == null { return -3i32 }
+    let link = hide_rd64(chain, 24) as *u8
+    let next_gipa = hide_rd64(link, 8) as *void
+    g_next_gdpa = hide_rd64(link, 16) as *void
+    hide_wr64(chain, 24, hide_rd64(link, 0))
+    let create = (next_gipa as extern fn(u64, *const u8) -> *void)(g_inst, "vkCreateDevice")
+    if create == null { return -3i32 }
+    return (create as extern fn(u64, *u8, *u8, *u64) -> i32)(phys, info, alloc, out_dev)
+}
+
+@export
+fn vkGetDeviceProcAddr(dev: u64, name: *const u8) -> *void {
+    if hide_cstr_eq(name, "vkGetDeviceProcAddr") {
+        let p: extern fn(u64, *const u8) -> *void = vkGetDeviceProcAddr
+        return p as *void
+    }
+    if g_next_gdpa == null { return null as *void }
+    return (g_next_gdpa as extern fn(u64, *const u8) -> *void)(dev, name)
+}
+
+@export
+fn vkGetInstanceProcAddr(inst: u64, name: *const u8) -> *void {
+    if hide_cstr_eq(name, "vkGetInstanceProcAddr") {
+        let p: extern fn(u64, *const u8) -> *void = vkGetInstanceProcAddr
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkGetDeviceProcAddr") {
+        let p: extern fn(u64, *const u8) -> *void = vkGetDeviceProcAddr
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkCreateInstance") {
+        let p: extern fn(*u8, *u8, *u64) -> i32 = hide_create_instance
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkCreateDevice") {
+        let p: extern fn(u64, *u8, *u8, *u64) -> i32 = hide_create_device
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkGetPhysicalDeviceProperties2") {
+        let p: extern fn(u64, *u8) = hide_gpdp2
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkGetPhysicalDeviceProperties2KHR") {
+        let p: extern fn(u64, *u8) = hide_gpdp2k
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkGetPhysicalDeviceFeatures2") {
+        let p: extern fn(u64, *u8) = hide_gpdf2
+        return p as *void
+    }
+    if hide_cstr_eq(name, "vkGetPhysicalDeviceFeatures2KHR") {
+        let p: extern fn(u64, *u8) = hide_gpdf2k
+        return p as *void
+    }
+    if g_next_gipa == null { return null as *void }
+    return (g_next_gipa as extern fn(u64, *const u8) -> *void)(inst, name)
+}

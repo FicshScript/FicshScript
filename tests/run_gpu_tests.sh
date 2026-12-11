@@ -100,6 +100,7 @@ SUITE=(
  "g5-waitcnt-layout:$ROOT/tests/gpu/test_g5_amd_waitcnt_layout.sh $FICSHC"
     "g5b-vk-validation:$ROOT/tests/gpu/test_g5b_vk_validation.sh $FICSHC"
     "g5b-vk-denorm:$ROOT/tests/gpu/test_g5b_vk_denorm.sh $FICSHC"
+    "g5c-vk-push-const:$ROOT/tests/gpu/test_g5c_vk_push_const.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
