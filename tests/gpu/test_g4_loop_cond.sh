@@ -15,7 +15,7 @@
 #   1. Every kernel compiles with --debug-gpu=verify at -O0/-O2 for every AMD target, NVIDIA sm_61..sm_90 and
 #      Vulkan 1.0-1.4; spirv-val passes (Vulkan 1.0-1.4, -O0..-O3).
 #   2. Exact in the AMD simulator (gfx908/90a/942/950/1030/1101/1200) and the NVIDIA simulator (sm_61/70/75/80/89/90)
-#      against a Python reference, -O0/-O2; verify_amd_hsaco and the llvm-objdump cross-check pass.
+#      against a Python reference, -O0/-O2; verify_amd_hsaco (also with --listing) and the llvm-objdump cross-check pass.
 #   3. Live on gfx1101 (ROCr), hardware Vulkan (under the validation layer when present) and lavapipe (Vulkan
 #      1.0/1.2/1.4), -O0/-O2, same reference.
 
@@ -338,10 +338,12 @@ PY
         d="$WORK/x$t"
         mkdir -p "$d"
         "$FICSHC" -O2 --gpu=amd:$t --debug-gpu=asm --gpu-emit-only --gpu-emit-dir="$d" "$WORK/kern.fsc" 2> "$d/err.txt" || fail "asm $t"
+        python3 -I "$ROOT/tools/verify_amd_hsaco.py" --listing "$d/err.txt" "$d/lc_and_uni.hsaco" > /dev/null ||
+            fail "$t: verify_amd_hsaco --listing"
         python3 -I "$ROOT/tests/tools/gpu_asm_xcheck.py" amd --objdump "$LLVM_OBJDUMP" --listing "$d/err.txt" \
             "$d/lc_and_uni.hsaco" > "$d/xcheck.txt" || fail "$t: listing differs from llvm-objdump: $(tail -n 3 "$d/xcheck.txt")"
     done
-    echo "  ok: verify_amd_hsaco passes every code object; --debug-gpu=asm matches llvm-objdump"
+    echo "  ok: verify_amd_hsaco passes every code object (with --listing on gfx908/1101/1200); --debug-gpu=asm matches llvm-objdump"
 fi
 
 # 3. live

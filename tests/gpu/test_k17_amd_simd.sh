@@ -16,7 +16,8 @@
 #      @shared and private vectors; divergent and loop merges; uniform operands and uniform scalar results) compile
 #      at -O0/-O2 for every AMD target.
 #   2. Exact in the simulator against the Python reference on gfx908/90a/942/950/1030/1101/1200 (-O0/-O2).
-#   3. verify_amd_hsaco passes every code object; the --debug-gpu=asm listing matches llvm-objdump.
+#   3. verify_amd_hsaco passes every code object (with --listing, the code object encodes what the listing names);
+#      the --debug-gpu=asm listing matches llvm-objdump.
 #   4. Live on gfx1101 via ROCr, same reference, bit for bit (.sqrt is correctly rounded since K18; skipped without
 #      a device).
 #   5. The f32x4.hadd kernel of the F4 report (proto/F4/repro/y1_simd.fsc) compiles for every AMD target.
@@ -160,7 +161,8 @@ PY
     # 3. verifier + llvm-objdump
     for o in O0 O2; do
         for t in $SIM_TARGETS; do
-            python3 -I "$ROOT/tools/verify_amd_hsaco.py" --mcpu "$t" "$WORK/$o/$t/k_f32x4.hsaco" > /dev/null || fail "-$o $t: verify_amd_hsaco"
+            python3 -I "$ROOT/tools/verify_amd_hsaco.py" --mcpu "$t" --listing "$WORK/$o/$t/err.txt" "$WORK/$o/$t/k_f32x4.hsaco" \
+                > /dev/null || fail "-$o $t: verify_amd_hsaco --listing"
             python3 -I "$ROOT/tests/tools/gpu_asm_xcheck.py" amd --objdump "$LLVM_OBJDUMP" --listing "$WORK/$o/$t/err.txt" \
                 "$WORK/$o/$t/k_f32x4.hsaco" > "$WORK/$o/$t/xcheck.txt" ||
                 fail "-$o $t: listing differs from llvm-objdump: $(tail -n 3 "$WORK/$o/$t/xcheck.txt")"
@@ -170,7 +172,7 @@ PY
             python3 -I "$ROOT/tools/verify_amd_hsaco.py" "$WORK/y1$o/k.$t.hsaco" > /dev/null || fail "-$o $t: verify_amd_hsaco (y1)"
         done
     done
-    echo "  ok: verify_amd_hsaco passes every code object; --debug-gpu=asm matches llvm-objdump"
+    echo "  ok: verify_amd_hsaco passes every code object (with --listing on $SIM_TARGETS); --debug-gpu=asm matches llvm-objdump"
 fi
 
 # 4. live gfx1101 via ROCr

@@ -17,6 +17,13 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
   5. No operand llvm-objdump marks as an invalid register for the target (odd-aligned VGPR tuples on gfx90a+).
   6. GFX9 store-data hazard: no VALU writes the data VGPRs of a preceding >64-bit FLAT/global/scratch store or
      atomic within the wait states the target needs (1 on gfx908/gfx90a, 2 on gfx940+).
+  7. With --listing (ficshc --debug-gpu=asm output for this code object): every listed instruction is in the code
+     object with the same encoding words and every code-object instruction is listed; each listed instruction writes
+     the register file its encoding has (a VALU result or a memory load goes to VGPRs, except the SGPR-destination
+     forms v_readfirstlane/v_readlane/v_cmp and the carry-out operand of v_add_co/v_sub_co/v_div_scale/v_mad_u64; an
+     SALU or SMEM result goes to SGPRs); and the code object encodes the registers the listing names (same file and
+     number). The code object alone cannot show a register-file slip: an SGPR number written into a VGPR destination
+     field is a valid instruction on another register (G3: `v_mov_b32 s7, v10` encoded as `v_mov_b32 v7, v10`).
 """
 
 import argparse
@@ -517,6 +524,107 @@ def watchdog_sgpr(mcpu: str) -> str:
     return f"s{(102 if mcpu.startswith('gfx9') else 106) - 9}"
 
 
+LISTING_HDR_RE = re.compile(r"^=== GPU ASM: (\S+) \[amd (\S+)\]")
+LISTING_INST_RE = re.compile(r"^\s+(\S+)(.*?)//\s*([0-9A-Fa-f]{6}):((?:\s+[0-9A-Fa-f]{8})+)\s*$")
+SGPR_DST_VALU = ("v_readfirstlane_b32", "v_readlane_b32")
+VMEM_PREFIXES = ("global_", "flat_", "scratch_", "buffer_", "ds_")
+SDST_CARRY_PREFIXES = ("v_add_co_u32", "v_sub_co_u32", "v_subrev_co_u32", "v_add_co_ci_u32", "v_sub_co_ci_u32",
+                       "v_subrev_co_ci_u32", "v_div_scale_", "v_mad_u64_u32", "v_mad_i64_i32")
+
+
+def parse_listing(path: str, target: str):
+    """ficshc --debug-gpu=asm listing -> {kernel: [(offset, mnemonic, operands, words)]} for the blocks of target."""
+    res = {}
+    cur = None
+    with open(path, errors="replace") as fp:
+        for line in fp:
+            line = line.rstrip("\n")
+            m = LISTING_HDR_RE.match(line)
+            if m:
+                cur = m.group(1) if m.group(2) == target else None
+                if cur is not None:
+                    res[cur] = []
+                continue
+            if line.startswith("=== "):
+                cur = None
+                continue
+            if cur is None:
+                continue
+            m = LISTING_INST_RE.match(line)
+            if m:
+                res[cur].append((int(m.group(3), 16), m.group(1).lower(), m.group(2).strip(),
+                                 [int(w, 16) for w in m.group(4).split()]))
+    return res
+
+
+def reg_tokens(ops: str):
+    """[(file, first, last)] of every register an operand string names, in order."""
+    out = []
+    for m in REG_TOKEN_RE.finditer(ops):
+        if m.group(2) is not None:
+            out.append((m.group(1), int(m.group(2)), int(m.group(3))))
+        else:
+            out.append((m.group(1), int(m.group(4)), int(m.group(4))))
+    return out
+
+
+def dst_file_error(mnem: str, ops: str):
+    """Why the destination register file of a listed instruction cannot be encoded, or None."""
+    m = mnem.lower()
+    vop2 = m.endswith("_e32")  # carry forms in VOP2: the carry is VCC, implicit (not listed)
+    for suf in ("_e32", "_e64", "_sdwa", "_dpp"):
+        if m.endswith(suf):
+            m = m[: -len(suf)]
+    parts = split_operands(ops)
+    if not parts or m.startswith("v_cmp"):
+        return None  # v_cmp/v_cmpx: an SGPR, VCC or EXEC destination (or none)
+    d0 = {k for k, _lo, _hi in reg_tokens(parts[0])}
+    if m in SGPR_DST_VALU:
+        return "VALU with an SGPR-destination field writes a VGPR" if "v" in d0 else None
+    if m.startswith(SDST_CARRY_PREFIXES):
+        if "s" in d0:
+            return "VALU writes an SGPR (its destination field holds a VGPR)"
+        if not vop2 and len(parts) >= 4 and "v" in {k for k, _lo, _hi in reg_tokens(parts[1])}:
+            return "VALU carry-out (an SGPR-destination field) is a VGPR"
+        return None
+    if m.startswith("v_"):
+        return "VALU writes an SGPR (its destination field holds a VGPR)" if "s" in d0 else None
+    if m.startswith(VMEM_PREFIXES):
+        defs, _uses = classify_inst_regs(m, ops)
+        return "memory load writes an SGPR (its destination field holds a VGPR)" if any(k == "s" for k, _ in defs) else None
+    if m.startswith("s_"):
+        defs, _uses = classify_inst_regs(m, ops)
+        return "SALU/SMEM writes a VGPR (its destination field holds an SGPR)" if any(k == "v" for k, _ in defs) else None
+    return None
+
+
+def check_listing(fn_name: str, insts, listed, code_bytes: int):
+    """Check 7 for one kernel; listed = parse_listing()[fn_name], code_bytes its listed code size."""
+    base = insts[0]["addr"]
+    by_off = {ins["addr"] - base: ins for ins in insts}
+    errs = []
+    for off, mnem, ops, words in listed:
+        ins = by_off.get(off)
+        if ins is None or ins["words"] != words:
+            got = f"'{ins['mnem']} {ins['ops']}'" if ins else "no instruction"
+            errs.append(f"{fn_name} +0x{off:x}: listed '{mnem} {ops}' is not in the code object ({got} there)")
+            continue
+        why = dst_file_error(mnem, ops)
+        if why:
+            errs.append(f"{fn_name} +0x{off:x}: {why}: listed '{mnem} {ops}', encoded '{ins['mnem']} {ins['ops']}'")
+            continue
+        lt, ot = reg_tokens(ops), reg_tokens(ins["ops"])
+        if lt != ot:
+            errs.append(f"{fn_name} +0x{off:x}: the code object encodes other registers than the listing names: "
+                        f"listed '{mnem} {ops}', encoded '{ins['mnem']} {ins['ops']}'")
+    listed_offs = {off for off, _m, _o, _w in listed}
+    for off, ins in by_off.items():
+        if off < code_bytes and off not in listed_offs:
+            errs.append(f"{fn_name} +0x{off:x}: '{ins['mnem']} {ins['ops']}' is not in the listing")
+    if errs:
+        raise ValueError("\n  " + "\n  ".join(errs[:10]))
+
+
 # GFX9 store-data hazard, as LLVM's GCNHazardRecognizer (createsVALUHazard / checkVALUHazardsHelper): a FLAT, global
 # or scratch store or atomic whose data operand is wider than 64 bits still reads that data after it issues, so a VALU
 # that writes any of those VGPRs needs this many wait states after the store (s_nop N = N + 1, any other instruction
@@ -691,6 +799,8 @@ def main():
     ap.add_argument("--require-wmma", action="store_true", help="Require hardware v_wmma_f32_16x16x16_f16 instruction")
     ap.add_argument("--require-mfma", action="store_true", help="Require hardware v_mfma_f32_16x16x16*f16 instruction")
     ap.add_argument("--verbose", action="store_true", help="Print per-kernel verification summary")
+    ap.add_argument("--listing", default=None,
+                    help="ficshc --debug-gpu=asm output that produced this code object: check 7 (register files)")
     args = ap.parse_args()
 
     with open(args.hsaco, "rb") as fp:
@@ -705,12 +815,28 @@ def main():
     if not funcs:
         raise SystemExit(f"verify_amd_hsaco ERROR: no text kernels disassembled in {args.hsaco}")
 
+    listing = None
+    if args.listing:
+        target = MACH_TO_CPU.get(mach_id, mcpu)
+        listing = parse_listing(args.listing, target)
+        sizes = {}
+        with open(args.listing, errors="replace") as fp:
+            for line in fp:
+                mh = re.match(r"^=== GPU ASM: (\S+) \[amd (\S+)\].* code=(\d+) bytes", line)
+                if mh and mh.group(2) == target:
+                    sizes[mh.group(1)] = int(mh.group(3))
+        for fn_name in funcs:
+            if fn_name not in listing:
+                raise SystemExit(f"verify_amd_hsaco FAIL: {args.listing} has no {target} listing of kernel {fn_name}")
+
     unpacked_tid = mcpu.startswith("gfx10") or mcpu.startswith("gfx9")
     seen_wmma = False
     seen_mfma = False
     for fn_name, insts in funcs.items():
         verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose,
                       watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
+        if listing is not None:
+            check_listing(fn_name, insts, listing[fn_name], sizes.get(fn_name, 0))
         for ins in insts:
             if ins["mnem"].startswith("v_wmma_f32_16x16x16_f16"):
                 seen_wmma = True
@@ -723,6 +849,7 @@ def main():
         raise SystemExit(f"verify_amd_hsaco FAIL: --require-mfma set, but no v_mfma_f32_16x16x16*f16 found in {args.hsaco}")
 
     print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{e_flags & 0xFF:x}"
+          + (", listing=verified" if listing is not None else "")
           + (", watchdog=verified" if args.require_watchdog else "")
           + (", wmma=verified" if args.require_wmma else "")
           + (", mfma=verified" if args.require_mfma else "") + ")")
