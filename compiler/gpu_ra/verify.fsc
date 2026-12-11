@@ -473,6 +473,144 @@ fn gpu_mir_verify_pre_ra(fi: i64, f: *const GpuMirFn) {
     }
 }
 
+// G6b: an instruction that writes EXEC (126; wave64 also 127), explicitly or as s_*_saveexec does
+fn gv_writes_exec(inst: *const GpuMirInst) -> bool {
+    let op = inst.op
+    if op == AmdOp.S_AND_SAVEEXEC_B32 || op == AmdOp.S_OR_SAVEEXEC_B32 ||
+       op == AmdOp.S_AND_SAVEEXEC_B64 || op == AmdOp.S_OR_SAVEEXEC_B64 {
+        return true
+    }
+    return inst.dst_kind == GOP_PHYS_S && (inst.dst == 126 || inst.dst == 127)
+}
+
+// G6b: a VGPR destination [reg, reg + w) against the whole-wave rules of the mode it is written in (see below)
+fn gv_check_ww_def(fi: i64, f: *const GpuMirFn, b: i64, idx: i64, mode: i64, wave_end: bool, reg: i64, w: i64) {
+    let in_wwm = reg < f.vm.wwm_end && f.vm.wwm < reg + w
+    if mode == 1 {
+        if !in_wwm && reg < f.vm.tmp {
+            gv_fail_reg(fi, "post-RA", b, idx, f.insts[idx].op, GOP_PHYS_V, reg,
+                "VGPR written with EXEC = all lanes is not a whole-wave register; lanes that are off may hold values in it")
+        }
+        if in_wwm && (reg < f.vm.wwm || reg + w > f.vm.wwm_end) {
+            gv_fail_reg(fi, "post-RA", b, idx, f.insts[idx].op, GOP_PHYS_V, reg,
+                "VGPR written with EXEC = all lanes is only partly inside the whole-wave block")
+        }
+    } else if mode == 2 && !wave_end {
+        if reg != f.vm.sdata && reg != f.vm.soff {
+            gv_fail_reg(fi, "post-RA", b, idx, f.insts[idx].op, GOP_PHYS_V, reg,
+                "VGPR written with EXEC = lane 0 is not the SGPR spill data or address VGPR")
+        }
+    } else if in_wwm {
+        gv_fail_reg(fi, "post-RA", b, idx, f.insts[idx].op, GOP_PHYS_V, reg,
+            "per-lane VGPR write to a register of the whole-wave block")
+    }
+}
+
+// G6b: VGPR writes with EXEC widened past the lanes that are on. The register allocator's liveness is per wave, so a
+// lane that is off (it left a loop, or waits for the other arm of a branch) may hold a value it reads later in a
+// register that liveness calls free; a write there with EXEC widened would destroy it. Per block, in order:
+//   mode 1  after EXEC = all of a whole-wave region (GMIR_F_WWM) until EXEC is written again: every VGPR written is
+//           in the whole-wave block GpuVgprMap [wwm, wwm_end), which no per-lane value uses, or a spill/copy temp at
+//           or above GpuVgprMap.tmp, which holds a value only within one instruction's spill or copy sequence;
+//   mode 2  after EXEC = lane 0 (SGPR spill and reload; restored from the spill EXEC save): only GpuVgprMap.sdata and
+//           .soff, which lie above the pool; or, after a GMIR_F_WAVE_END write (the --gpu-watchdog trip), anything, as
+//           long as every path from there ends the wave (checked below);
+//   mode 0  anywhere else: no VGPR in the whole-wave block.
+// EXEC = all outside a whole-wave region is an error, except GMIR_F_EXEC_ENTRY in the entry block before any other
+// EXEC write (no lane is off holding a value before the first one). A whole-wave region ends in its block.
+fn gv_check_whole_wave(fi: i64, f: *const GpuMirFn, reach: *const u8) {
+    let bc = f.bb_cnt
+    // Blocks of the wave-ending paths: reachable from a GMIR_F_WAVE_END write, entered only through its block
+    let sink = mmap_alloc_buf(bc + 1, 1)
+    let queue = mmap_alloc_buf(bc + 1, sizeof(i64)) as *i64
+    var b: i64 = 0
+    while b < bc {
+        var idx = f.bbs[b].head
+        while idx >= 0 && reach[b] != 0u8 {
+            if (f.insts[idx].flags & GMIR_F_WAVE_END) != 0 && sink[b] == 0u8 {
+                var qh: i64 = 0
+                var qt: i64 = 1
+                queue[0] = b
+                sink[b] = 1u8
+                while qh < qt {
+                    let q = queue[qh]
+                    qh += 1
+                    var si: i64 = 0
+                    while si < f.bbs[q].succ_cnt {
+                        var sb = f.bbs[q].succ0
+                        if si == 1 { sb = f.bbs[q].succ1 }
+                        if sink[sb] == 0u8 { sink[sb] = 1u8; queue[qt] = sb; qt += 1 }
+                        si += 1
+                    }
+                }
+                var k: i64 = 1
+                while k < qt {
+                    let q = queue[k]
+                    var pi: i64 = 0
+                    while pi < f.bbs[q].pred_cnt {
+                        let pb = f.preds[f.bbs[q].pred_start + pi]
+                        if reach[pb] != 0u8 && sink[pb] == 0u8 {
+                            gv_fail(fi, "post-RA", q, -1, "a path that writes VGPRs with EXEC = lane 0 to end the wave rejoins the kernel")
+                        }
+                        pi += 1
+                    }
+                    k += 1
+                }
+            }
+            idx = f.insts[idx].next
+        }
+        b += 1
+    }
+
+    var first_exec = true
+    b = 0
+    while b < bc {
+        if reach[b] != 0u8 {
+            var mode: i64 = 0
+            var mode_before_lane0: i64 = 0
+            var wave_end = false
+            var idx = f.bbs[b].head
+            while idx >= 0 {
+                let inst = &f.insts[idx]
+                if gv_writes_exec(inst) {
+                    let is_mov = inst.op == AmdOp.S_MOV_B32 || inst.op == AmdOp.S_MOV_B64
+                    if is_mov && inst.sk0 == GOP_IMM && inst.s0 == -1 {
+                        if (inst.flags & GMIR_F_WWM) != 0 {
+                            mode = 1
+                        } else if (inst.flags & GMIR_F_EXEC_ENTRY) != 0 && b == 0 && first_exec {
+                            mode = 0
+                        } else {
+                            gv_fail(fi, "post-RA", b, idx, "EXEC set to all lanes outside a whole-wave region")
+                        }
+                    } else if is_mov && inst.sk0 == GOP_IMM && inst.s0 == 1 {
+                        if mode != 2 { mode_before_lane0 = mode }
+                        mode = 2
+                        if (inst.flags & GMIR_F_WAVE_END) != 0 { wave_end = true }
+                    } else if mode == 2 && is_mov && inst.sk0 == GOP_PHYS_S && inst.s0 == f.spill_tmp_s {
+                        mode = mode_before_lane0 // the SGPR spill code restores the EXEC it saved
+                    } else {
+                        mode = 0
+                    }
+                    first_exec = false
+                }
+                if inst.dst_kind == GOP_PHYS_V {
+                    gv_check_ww_def(fi, f, b, idx, mode, wave_end && sink[b] != 0u8, inst.dst, gv_op_dst_width_gen(inst.op, f.wave_size))
+                }
+                if inst.dst2_kind == GOP_PHYS_V {
+                    gv_check_ww_def(fi, f, b, idx, mode, wave_end && sink[b] != 0u8, inst.dst2, 1)
+                }
+                idx = inst.next
+            }
+            if mode == 1 {
+                gv_fail(fi, "post-RA", b, f.bbs[b].tail, "a whole-wave region (EXEC = all lanes) does not end in its block")
+            }
+        }
+        b += 1
+    }
+    sys_munmap(sink, align_up(bc + 1, 4096))
+    sys_munmap(queue as *u8, align_up((bc + 1) * sizeof(i64), 4096))
+}
+
 fn gpu_mir_verify_post_ra(fi: i64, f: *GpuMirFn) {
     let bc = f.bb_cnt
     gmir_rebuild_preds(f)
@@ -659,6 +797,8 @@ fn gpu_mir_verify_post_ra(fi: i64, f: *GpuMirFn) {
         }
         b += 1
     }
+
+    gv_check_whole_wave(fi, f, reach)
 
     sys_munmap(reach, align_up(bc + 1, 4096))
     sys_munmap(in_s as *u8, align_up(bc * 2 * sizeof(u64), 4096))

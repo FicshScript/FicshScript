@@ -133,6 +133,7 @@ struct AmdIselCtx {
     coop_d_ptr_vr: i64,
     coop_stride_vr: i64,
     xh_lds_off: i64,        // gfx10 wave64: LDS byte offset of the per-wave 64-lane exchange slots (-1: none)
+    in_wwm: bool,           // G6b: inside a whole-wave region (EXEC = all lanes, see isel_wwm_mark)
 }
 
 @inline(always) fn isel_op_s_mov_mask(f: *GpuMirFn) -> i64 { if gmir_wave64(f) { return AmdOp.S_MOV_B64 }; return AmdOp.S_MOV_B32 }
@@ -1450,6 +1451,25 @@ fn isel_emit_gpu_atomic(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
     isel_poison_exit(f, bb, ps)
 }
 
+// G6b: the instructions from `first` (the EXEC = all write) to `last` (the EXEC restore) form a whole-wave region. A
+// lane that is off there may still hold values it reads later (it left a loop, or waits for the other arm of a
+// branch) in registers the per-wave liveness of the register allocator calls free, so every VGPR the region writes is
+// a whole-wave vreg: the allocator places those in a block of their own that no per-lane value ever uses (GpuVgprMap
+// [wwm, wwm_end), gra_run_vgpr_scan), and gv_check_whole_wave checks the result after allocation.
+fn isel_wwm_mark(ctx: *AmdIselCtx, first: i64, last: i64) {
+    let f = ctx.f
+    var i = first
+    while i >= 0 {
+        let p = &f.insts[i]
+        p.flags = p.flags | GMIR_F_WWM
+        if p.dst_kind == GOP_VREG && grc_is_vgpr(f.vregs[p.dst].rc) { f.vregs[p.dst].wwm = 1 }
+        if p.dst2_kind == GOP_VREG && grc_is_vgpr(f.vregs[p.dst2].rc) { f.vregs[p.dst2].wwm = 1 }
+        if i == last { return }
+        i = p.next
+    }
+    gpu_ice("AMD instruction selection", ctx.fi, "a whole-wave region does not end in its block")
+}
+
 // v_val of lane v_src_lane, for every active lane. same_half: the caller guarantees v_src_lane is in the lane's own
 // 32-lane half (lane ^ stride, stride < 32).
 fn isel_bpermute32(ctx: *AmdIselCtx, bb: i64, v_src_lane: i64, v_val: i64, same_half: bool) -> i64 {
@@ -1466,16 +1486,24 @@ fn isel_bpermute32(ctx: *AmdIselCtx, bb: i64, v_src_lane: i64, v_val: i64, same_
     if !rdna64 || same_half { return v_res }
     // RDNA wave64 (gfx11+): ds_bpermute_b32 permutes within each 32-lane half only. A value from the other half is
     // first swapped onto the partner lane (lane ^ 32) with v_permlane64_b32 and permuted from there; each lane then
-    // takes the result for its source's half. Both run with EXEC = all lanes, as the partner lane may be inactive.
-    let s_sv = gmir_new_vreg(f, GRC_LANEMASK)
-    isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_VREG, s_sv, 0, GOP_PHYS_S, 126, 0, 0, 0)
-    isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    // takes the result for its source's half. Both run with EXEC = all lanes, as the partner lane may be inactive:
+    // a whole-wave region of their own, or the caller's (subgroup reduce and scan already run with EXEC = all).
+    var s_sv: i64 = -1
+    var w_on: i64 = -1
+    if !ctx.in_wwm {
+        s_sv = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_VREG, s_sv, 0, GOP_PHYS_S, 126, 0, 0, 0)
+        w_on = isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    }
     let v_sw = gmir_new_vreg(f, GRC_VGPR)
     isel_emit1(f, bb, AmdOp.V_PERMLANE64_B32, GOP_VREG, v_sw, 0, GOP_VREG, v_val, 0, 0, 0)
     let v_res2 = gmir_new_vreg(f, GRC_VGPR)
     let i2 = isel_emit2(f, bb, AmdOp.DS_BPERMUTE_B32, GOP_VREG, v_res2, 0, GOP_VREG, v_addr, 0, GOP_VREG, v_sw, 0, 0, GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)
     f.insts[i2].aux = 1
-    isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_PHYS_S, 126, 0, GOP_VREG, s_sv, 0, 0, 0)
+    if !ctx.in_wwm {
+        let w_off = isel_emit1(f, bb, AmdOp.S_MOV_B64, GOP_PHYS_S, 126, 0, GOP_VREG, s_sv, 0, 0, 0)
+        isel_wwm_mark(ctx, w_on, w_off)
+    }
     let v_x = gmir_new_vreg(f, GRC_VGPR)
     isel_emit_vop2_safe(f, bb, AmdOp.V_XOR_B32, AmdOp.V_XOR_B32, v_x, 0, GOP_VREG, v_src_lane, 0, GOP_VREG, ctx.v_lane_id, 0)
     let v_h = gmir_new_vreg(f, GRC_VGPR)
@@ -1689,7 +1717,8 @@ fn isel_emit_sg_reduce(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
 
     let s_saved = gmir_new_vreg(f, GRC_LANEMASK)
     isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_VREG, s_saved, 0, GOP_PHYS_S, 126, 0, 0, 0)
-    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    let w_on = isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    ctx.in_wwm = true
 
     var v_acc = gmir_new_vreg(f, rc)
     var j: i64 = 0
@@ -1711,7 +1740,9 @@ fn isel_emit_sg_reduce(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
         stride *= 2
     }
 
-    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, 0, 0)
+    let w_off = isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, 0, 0)
+    ctx.in_wwm = false
+    isel_wwm_mark(ctx, w_on, w_off)
     isel_copy_ir_vreg(f, bb, dv, GOP_VREG, v_acc, tid)
 }
 
@@ -1735,7 +1766,8 @@ fn isel_emit_sg_scan(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
 
     let s_saved = gmir_new_vreg(f, GRC_LANEMASK)
     isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_VREG, s_saved, 0, GOP_PHYS_S, 126, 0, 0, 0)
-    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    let w_on = isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+    ctx.in_wwm = true
 
     var v_acc = gmir_new_vreg(f, rc)
     let v_zero = isel_to_vgpr32(f, bb, GOP_IMM, 0, 0)
@@ -1787,7 +1819,9 @@ fn isel_emit_sg_scan(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
         v_acc = v_exc
     }
 
-    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, 0, 0)
+    let w_off = isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_saved, 0, 0, 0)
+    ctx.in_wwm = false
+    isel_wwm_mark(ctx, w_on, w_off)
     isel_copy_ir_vreg(f, bb, dv, GOP_VREG, v_acc, tid)
 }
 
@@ -2036,7 +2070,8 @@ fn isel_emit_watchdog_check(ctx: *AmdIselCtx, cur_bb_p: *i64, src_line: i64) {
     isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, trip_bb, 0)
 
     if ctx.abi.trap_off >= 0 {
-        isel_emit1(f, trip_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 1, 0, 0, 0)
+        // EXEC = lane 0 to write the trap record; lane 0 may have been off, but every path from here ends the wave
+        isel_emit1(f, trip_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 1, 0, 0, GMIR_F_WAVE_END)
         let s_tptr = gmir_new_vreg(f, GRC_SGPR2)
         isel_load_kernarg(ctx, trip_bb, ctx.abi.trap_off, 8, false, s_tptr)
 
@@ -5067,6 +5102,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     }
     // gfx10 wave64 lane exchange (isel_xhalf_lds32): one 64-dword slot per wave of the largest workgroup
     ctx.xh_lds_off = -1
+    ctx.in_wwm = false
     if need_xhalf && gmir_wave64(f) && isa_gen == 10 {
         var wg_max = gpu_kernel_wg_bound(fi)
         if wg_max <= 0 || wg_max > 1024 { wg_max = 1024 }
@@ -5221,8 +5257,10 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     if need_lane_id {
         ctx.v_lane_id = gmir_new_vreg(f, GRC_VGPR)
         let s_lsave = gmir_new_vreg(f, GRC_LANEMASK)
+        // The lane id in every lane (whole-wave code reads it in lanes that are off). At entry the lanes that are off
+        // are lanes without a work-item, which never run, so no value can be lost: per-lane registers are fine here.
         isel_emit1(f, bb0, isel_op_s_mov_mask(f), GOP_VREG, s_lsave, 0, GOP_PHYS_S, 126, 0, 0, 0)
-        isel_emit1(f, bb0, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, 0)
+        isel_emit1(f, bb0, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, -1, 0, 0, GMIR_F_EXEC_ENTRY)
         if gmir_wave64(f) {
             let v_lo = gmir_new_vreg(f, GRC_VGPR)
             isel_emit3(f, bb0, AmdOp.V_MBCNT_LO_U32_B32, GOP_VREG, v_lo, 0, GOP_IMM, -1, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)

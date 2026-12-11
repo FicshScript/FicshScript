@@ -348,7 +348,10 @@ fn gra_collect_copy_hints(f: *GpuMirFn) {
     }
 }
 
-fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
+// One linear scan over the SGPR vregs (alloc_vgpr false), the whole-wave VGPR vregs (wwm 1) or the per-lane VGPR vregs
+// (wwm 0), lowest free register first. Whole-wave vregs take registers from abi_vgprs up; the per-lane pass then keeps
+// the whole-wave block GpuVgprMap [wwm, wwm_end) busy throughout.
+fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool, wwm: i64) {
     let f = ctx.f
     let td = ctx.td
     let vc = f.vreg_cnt
@@ -359,7 +362,7 @@ fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
     var v: i64 = 0
     while v < vc {
         let vr = &f.vregs[v]
-        if vr.live_end >= vr.live_start && grc_is_vgpr(vr.rc) == alloc_vgpr {
+        if vr.live_end >= vr.live_start && grc_is_vgpr(vr.rc) == alloc_vgpr && vr.wwm == wwm {
             if vr.pinned != 0 {
                 // Keep pinned ABI vreg fixed; handled via start range
             } else {
@@ -391,9 +394,14 @@ fn gra_run_linear_scan(ctx: *GraCtx, alloc_vgpr: bool) {
         pool = &ctx.v_busy[0]
         limit = f.vm.pool_end // GpuVgprMap: the spill/copy temps lie above the pool
         min_start = 0
+        if wwm != 0 { min_start = f.abi_vgprs }
     }
     pool[0] = 0u64; pool[1] = 0u64
     if alloc_vgpr { pool[2] = 0u64; pool[3] = 0u64 }
+    if alloc_vgpr && wwm == 0 && f.vm.wwm_end > f.vm.wwm {
+        // The whole-wave block: busy for the whole function, never expired
+        gra_mark_reg_busy(pool, f.vm.wwm, f.vm.wwm_end - f.vm.wwm, true)
+    }
     if !alloc_vgpr && td.sgpr_resv_p1 > 0 {
         // Pair kept free for the AMD encoder's long branches: busy for the whole function, never expired
         gra_set_bit(pool, td.sgpr_resv_p1 - 1)
@@ -545,8 +553,29 @@ fn gra_check_vgpr_pool(ctx: *GraCtx) {
             if w >= 2 && (vr.phys % f.vm.align) != 0 {
                 gpu_ice("AMD register allocator", ctx.fi, "a VGPR tuple was assigned to an odd VGPR on a target that requires even-aligned tuples")
             }
+            let in_wwm = vr.phys < f.vm.wwm_end && f.vm.wwm < vr.phys + w
+            if vr.wwm != 0 && (vr.phys < f.vm.wwm || vr.phys + w > f.vm.wwm_end) {
+                gpu_ice("AMD register allocator", ctx.fi, "a whole-wave VGPR was assigned outside the whole-wave block")
+            }
+            if vr.wwm == 0 && in_wwm {
+                gpu_ice("AMD register allocator", ctx.fi, "a per-lane VGPR was assigned a register of the whole-wave block")
+            }
+        }
+        if grc_is_vgpr(vr.rc) && vr.wwm != 0 && vr.live_end >= vr.live_start {
+            // Whole-wave vregs are allocated by their per-wave intervals, which is exact only inside one block: no
+            // lane can be switched off or on between their definition and their last use.
+            var b: i64 = 0
+            var inside = false
+            while b < f.bb_cnt && !inside {
+                inside = ctx.bb_start_pos[b] <= vr.live_start && vr.live_end <= ctx.bb_end_pos[b]
+                b += 1
+            }
+            if !inside { gpu_ice("AMD register allocator", ctx.fi, "a whole-wave VGPR is live across a block boundary") }
         }
         v += 1
+    }
+    if f.vm.wwm_end > f.vm.wwm && f.vm.wwm < f.abi_vgprs {
+        gpu_ice("AMD register allocator", ctx.fi, "the whole-wave block overlaps the entry VGPRs")
     }
 }
 
@@ -1484,8 +1513,34 @@ fn gra_run_vgpr_scan(ctx: *GraCtx) {
     let s_scratch = f.scratch_bytes
     let s_spills = f.spill_cnt
     let s_coal = f.coalesced_copies
+    var has_wwm = false
+    var v0: i64 = 0
+    while v0 < f.vreg_cnt && !has_wwm {
+        has_wwm = f.vregs[v0].wwm != 0 && grc_is_vgpr(f.vregs[v0].rc)
+        v0 += 1
+    }
     loop {
-        gra_run_linear_scan(ctx, true)
+        f.vm.wwm = 0
+        f.vm.wwm_end = 0
+        if has_wwm {
+            // G6b: whole-wave vregs first (as LLVM allocates WWM registers before the per-thread VGPRs), then their
+            // registers become the whole-wave block that the per-lane pass never uses
+            gra_run_linear_scan(ctx, true, 1)
+            var lo: i64 = 256
+            var hi: i64 = 0
+            var v: i64 = 0
+            while v < f.vreg_cnt {
+                let vr = &f.vregs[v]
+                if vr.wwm != 0 && grc_is_vgpr(vr.rc) && vr.phys >= 0 {
+                    let w = grc_width(vr.rc, ctx.td.wave_size)
+                    if vr.phys < lo { lo = vr.phys }
+                    if vr.phys + w > hi { hi = vr.phys + w }
+                }
+                v += 1
+            }
+            if hi > lo { f.vm.wwm = lo; f.vm.wwm_end = hi }
+        }
+        gra_run_linear_scan(ctx, true, 0)
         let need = gra_vgpr_window_need(f, ctx.td)
         if need <= f.vm.soff - f.vm.tmp { return }
         gpu_amd_vgpr_map(&f.vm, f.vm.top, align_up(need, 2), f.vm.align)
@@ -1523,7 +1578,7 @@ fn gpu_ra_alloc(f: *GpuMirFn, td: *GpuTargetDesc, fi: i64) {
 
     gra_compute_liveness(&ctx)
     if g_opt_level >= 1 { gra_collect_copy_hints(f) }
-    gra_run_linear_scan(&ctx, false) // SGPR pass
+    gra_run_linear_scan(&ctx, false, 0) // SGPR pass
     gra_check_sgpr_pool(&ctx)
     gra_run_vgpr_scan(&ctx)          // VGPR pass
     gra_check_vgpr_pool(&ctx)
