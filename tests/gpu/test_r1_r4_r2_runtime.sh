@@ -166,11 +166,12 @@ fn main() -> i64 {
     let base = GPU_CAP_LO_F64 | GPU_CAP_LO_F16 | GPU_CAP_LO_I64 | GPU_CAP_LO_BDA_64 | GPU_CAP_LO_ATOMIC_I64_GLOBAL
     let w32 = GPU_CAP_LO_WAVE32
     let w64 = GPU_CAP_LO_WAVE64
-    check_caps("gfx1010", 32, base | w32, w64 | any_f32 | any_f64, 0u64)
-    check_caps("gfx1030", 32, base | w32, w64 | any_f32 | any_f64, 0u64)
-    check_caps("gfx1101", 32, base | w32 | any_f32, w64 | any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX11)
-    check_caps("gfx1150", 32, base | w32 | any_f32, w64 | any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX11)
-    check_caps("gfx1200", 32, base | w32 | any_f32, w64 | any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX12)
+    // RDNA runs 32-lane waves by default and 64-lane ones for @kernel(subgroup_size = 64): both caps
+    check_caps("gfx1010", 32, base | w32 | w64, any_f32 | any_f64, 0u64)
+    check_caps("gfx1030", 32, base | w32 | w64, any_f32 | any_f64, 0u64)
+    check_caps("gfx1101", 32, base | w32 | w64 | any_f32, any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX11)
+    check_caps("gfx1150", 32, base | w32 | w64 | any_f32, any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX11)
+    check_caps("gfx1200", 32, base | w32 | w64 | any_f32, any_f64, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_WMMA_GFX12)
     check_caps("gfx908", 64, base | w64 | GPU_CAP_LO_ATOMIC_F32_GLOBAL_NORTN, w32 | GPU_CAP_LO_ATOMIC_F32_GLOBAL_RTN | any_f64, 0u64)
     check_caps("gfx90a", 64, base | w64 | any_f32 | any_f64, w32, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_MFMA_CDNA)
     check_caps("gfx942", 64, base | w64 | any_f32 | any_f64, w32, GPU_CAP_HI_COOP_MATRIX_KHR | GPU_CAP_HI_AMD_MFMA_CDNA)
@@ -795,7 +796,10 @@ fn test_run() -> i64 {
         if caps.backend == GPU_BACKEND_AMD as i32 {
             let n = gpu_amd_arch_num(&caps.arch[0])
             if n == 0 || caps.cap_hi != gpu_amd_caps_hi(n) || caps.clock_mhz <= 0i32 { gpu_shutdown(&dev); return 6 }
-            if caps.compute_units <= 0i32 || caps.min_sg_size != caps.max_sg_size { gpu_shutdown(&dev); return 7 }
+            // subgroup sizes: 32..64 on RDNA (wave32, or wave64 for @kernel(subgroup_size = 64)), 64 on CDNA
+            var min_sg: i32 = 64i32
+            if gpu_amd_gen(n) >= 10 { min_sg = 32i32 }
+            if caps.compute_units <= 0i32 || caps.min_sg_size != min_sg || caps.max_sg_size != 64i32 { gpu_shutdown(&dev); return 7 }
         }
 
         let n: i64 = 128
