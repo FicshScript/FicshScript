@@ -96,6 +96,7 @@ SUITE=(
     "g5-kernarg:$ROOT/tests/gpu/test_g5_amd_kernarg.sh $FICSHC"
     "g5-f32-subnormals:$ROOT/tests/gpu/test_g5_amd_f32_subnormals.sh $FICSHC"
  "g5-vk10-int8:$ROOT/tests/gpu/test_g5_vk10_int8.sh $FICSHC"
+ "g5-reload-wait:$ROOT/tests/gpu/test_g5_amd_reload_wait.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
