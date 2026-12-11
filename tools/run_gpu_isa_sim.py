@@ -769,7 +769,7 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
 
 
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
-    """The eight suites for one target (eleven on AMD). Each target compiles into its own subdirectories, so targets run
+    """The nine suites for one target (eleven on AMD). Each target compiles into its own subdirectories, so targets run
     in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
@@ -779,12 +779,12 @@ def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str
     test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
     test_subgroup_votes(ficshc, backend, tgt, tmp)
     test_fma_scalar(ficshc, backend, tgt, fma_src, tmp)
+    test_coop_wg(ficshc, backend, tgt, tmp)
     if backend == "amd":
         test_wave64(ficshc, backend, tgt, tmp)
         test_g6b_wwm(ficshc, backend, tgt, tmp, watchdog=False)
-        test_coop_wg(ficshc, backend, tgt, tmp)
         return f"[SIM PASS] {backend}:{tgt:14s} (11/11 numerical & safety suites: 0 mismatches)"
-    return f"[SIM PASS] {backend}:{tgt:14s} (8/8 numerical & safety suites: 0 mismatches)"
+    return f"[SIM PASS] {backend}:{tgt:14s} (9/9 numerical & safety suites: 0 mismatches)"
 
 
 def main() -> int:
@@ -814,7 +814,7 @@ def main() -> int:
         if args.jobs <= 1:
             for backend, tgt in work:
                 print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
-                total_runs += 11 if backend == "amd" else 8
+                total_runs += 11 if backend == "amd" else 9
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
@@ -826,7 +826,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 11 if b == "amd" else 8
+                    total_runs += 11 if b == "amd" else 9
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0

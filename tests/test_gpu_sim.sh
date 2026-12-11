@@ -7,7 +7,7 @@
 # repository.
 #
 # Standalone Functional ISA Simulator regression suite for FicshScript GPUs:
-# runs self-tests for both clean-room ISA simulators (AMD HSACO + NVIDIA CUBIN)
+# runs self-tests for the clean-room ISA simulators (AMD HSACO, NVIDIA CUBIN, NVIDIA PTX)
 # and executes compiled kernels across all 20 supported target architectures.
 
 set -euo pipefail
@@ -34,6 +34,7 @@ fi
 echo "=== [GPU-SIM] Self-tests ==="
 if [ "$SIM_AMD" = 1 ]; then python3 "$ROOT/tools/sim_amd_hsaco.py" --self-test; fi
 python3 "$ROOT/tools/sim_nv_cubin.py" --self-test
+python3 "$ROOT/tools/sim_nv_ptx.py" --self-test
 
 echo "=== [GPU-SIM] Full target x 8-suite numerical & safety ISA sweep ==="
 python3 "$ROOT/tools/run_gpu_isa_sim.py" --ficshc "$FICSHC" --jobs "${GPU_SIM_JOBS:-$(nproc 2>/dev/null || echo 1)}" "${SIM_ARGS[@]}"

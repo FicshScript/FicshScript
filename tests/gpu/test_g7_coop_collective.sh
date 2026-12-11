@@ -11,7 +11,8 @@
 # (gfx90a/942/950 MFMA, gfx11/gfx12 WMMA in wave32 and wave64) ran the instruction in every wave with the lanes that had
 # a work-item: a workgroup smaller than the wave fed garbage fragment lanes and lost rows of D, and several waves
 # raced on an in-place accumulator (c == d), each adding A * B again. Subgroup 0 now runs it alone, with EXEC = all
-# lanes (a whole-wave region); the other waves skip it.
+# lanes (a whole-wave region); the other waves skip it. NVIDIA (SASS and PTX) had the same race and ran HMMA /
+# mma.sync with partial warps; warp 0 now runs it, and a workgroup without a full warp uses the per-element loop.
 #
 #   1. tests/gpu/k6_coop_wg.fsc and its wave64 form (every kernel subgroup_size = 64) compile for
 #      gfx908/90a/942/950/1030/1101/1200 at -O0 and -O2, with and without --gpu-watchdog; verify_amd_hsaco --listing
@@ -25,6 +26,12 @@
 #   4. Simulator: a lane of subgroup 0 that trapped before the call (Strategy B): the launch reports the trap.
 #   5. Live gfx1101 via ROCr (wave32 and wave64, -O0 and -O2): every kernel matches the host. Before (7e8596e) the
 #      wave32 build got cw16 and cw4x4 wrong (512 elements each), the wave64 build cw16, cw32, cw48 and cw4x4.
+#   6. NVIDIA SASS simulator (sm_61/70/75/80/89/90/100/120, -O0/-O2): every kernel exact. HMMA (sm_75+) runs in warp 0;
+#      cw16 and cw4x4 (under 32 work-items) use the per-element loop; cwdyn chooses by its launch size. Before
+#      (7e8596e), -O2: 8 of the 9 kernels wrong on sm_75/80/90/120 (all but cw32).
+#   7. PTX (sm_70/75/80/90): mma.sync only in kernels with a full warp 0, and tools/sim_nv_ptx.py (a PTX interpreter;
+#      there is no ptxas here) gets every kernel exact. Before (7e8596e), sm_80: a partial warp reaches mma.sync in
+#      cw16, cw48, cw4x4 and cwdyn (undefined on hardware), and cw64/96/128/16x6 are wrong (warps race on c == d).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -237,6 +244,83 @@ if gpu_has amd "G7 live ROCr gfx1101"; then
     done
     echo "  ok: live gfx1101 (ROCr; wave32 and wave64; -O0 and -O2): all 9 kernels match the host"
 fi
+
+# 6. NVIDIA SASS simulator
+python3 -I - "$ROOT/tools" "$FICSHC" "$WORK/nv" << 'PY'
+import os, sys
+tools, ficshc, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, tools)
+import run_gpu_isa_sim as R
+os.makedirs(tmp, exist_ok=True)
+sms = ["sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_120"]
+for sm in sms:
+    for fl in ("-O0", "-O2"):
+        try:
+            R.test_coop_wg(ficshc, "nvidia", sm, tmp, [fl, "-I", os.path.dirname(tools)], f"cw{fl}")
+        except AssertionError as e:
+            sys.exit(f"FAIL: NVIDIA simulator {sm} {fl}: {e}")
+print(f"  ok: NVIDIA simulator: {len(R.COOP_WG_KERNELS)} kernels exact on {' '.join(sms)} (-O0/-O2)")
+PY
+
+# 7. PTX: the mma.sync sits in warp 0 only, and the interpreter gets the exact D
+for sm in 70 75 80 90; do
+    d="$WORK/ptx$sm"
+    mkdir -p "$d"
+    "$FICSHC" -O2 -I "$ROOT" --gpu=nvidia-ptx:sm_$sm --gpu-emit-only --gpu-emit-dir="$d" "$SRC" 2> "$d/err.txt" > /dev/null ||
+        fail "k6_coop_wg.fsc does not compile for nvidia-ptx:sm_$sm: $(head -n 3 "$d/err.txt")"
+done
+python3 -I - "$ROOT/tools" "$WORK" << 'PY'
+import glob, os, re, struct, sys
+tools, work = sys.argv[1], sys.argv[2]
+sys.path.insert(0, tools)
+import run_gpu_isa_sim as R
+import sim_nv_ptx as P
+nt, ld = 2, 32
+nn = ld * ld
+av = [((r * 2 + c) % 5) * 0.5 - 0.5 for r in range(ld) for c in range(ld)]
+bv = [((c + r * 3) % 4) * 0.5 for r in range(ld) for c in range(ld)]
+cv = [(i % 17) * 0.125 for i in range(nn)]
+ref = [cv[r * ld + c] + sum(av[r * ld + p] * bv[p * ld + c] for p in range(ld)) for r in range(ld) for c in range(ld)]
+for sm in (70, 75, 80, 90):
+    files = glob.glob(os.path.join(work, f"ptx{sm}", "*.ptx"))
+    assert len(files) == 1, f"sm_{sm}: {files}"
+    text = open(files[0], encoding="utf-8").read()
+    ks = P.parse_ptx(text)
+    for kn, wx, wy in R.COOP_WG_KERNELS:
+        body = text.split(f".entry {kn}(", 1)[1].split(".entry ", 1)[0]
+        n_mma = len(re.findall(r"\bmma\.sync\.aligned\.", body))
+        # sm_70 has no mma.sync for f16 -> f32 at this shape; a workgroup of under 32 work-items has no full warp
+        want = 0 if sm < 75 or wx * wy < 32 else (4 if sm == 75 else 2)
+        assert n_mma == want, f"sm_{sm} {kn}: {n_mma} mma.sync, want {want}"
+        k = ks[kn]
+        mem = R.make_mem("nvidia")
+        pt = mem.alloc(64)
+        pa = mem.alloc(nn * 2, struct.pack(f"<{nn}H", *[R.f32_to_f16_simple(v) for v in av]))
+        pb = mem.alloc(nn * 2, struct.pack(f"<{nn}H", *[R.f32_to_f16_simple(v) for v in bv]))
+        pc = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *cv))
+        pd = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-12345.0] * nn)))
+        po = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-777.0] * nn)))
+        user = struct.pack("<QQQQQI", pa, pb, pc, pd, po, nt)
+        buf = bytearray(k.param_size)
+        for name, off, sz in k.params:
+            if name.startswith("__fp"):
+                uoff = int(name[4:]) * 8
+                buf[off:off + sz] = user[uoff:uoff + sz]
+            elif name == "__ficsh_trap":
+                struct.pack_into("<Q", buf, off, pt)
+            elif name == "__ficsh_impl":
+                struct.pack_into("<6I", buf, off, wx, wy, 1, nt, nt, 1)
+        try:
+            P.run_kernel(text, kn, (nt, nt, 1), (wx, wy, 1), mem, bytes(buf))
+        except P.PtxError as e:
+            sys.exit(f"FAIL: PTX sm_{sm} {kn}: {e}")
+        assert mem.read_u(pt, 4) == 0, f"sm_{sm} {kn}: unexpected trap"
+        gd = struct.unpack(f"<{nn}f", mem.read_bytes(pd, nn * 4))
+        go = struct.unpack(f"<{nn}f", mem.read_bytes(po, nn * 4))
+        bad = [i for i in range(nn) if gd[i] != ref[i] or go[i] != ref[i]]
+        assert not bad, f"PTX sm_{sm} {kn} ({wx}x{wy}): {len(bad)} wrong, e.g. [{bad[0]}] d {gd[bad[0]]} out {go[bad[0]]} != {ref[bad[0]]}"
+print(f"  ok: PTX sm_70/75/80/90: mma.sync only where a full warp 0 exists; {len(R.COOP_WG_KERNELS)} kernels exact in tools/sim_nv_ptx.py")
+PY
 
 gpu_summary
 echo "PASS: test_g7_coop_collective.sh (G7)"
