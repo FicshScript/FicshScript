@@ -35,6 +35,10 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
      VMEM-to-scalar-write, SMEM-to-vector-write and LDS-branch-VMEM WAR (gfx1010-gfx1013); VALU trans use
      (gfx1100-gfx1103); WMMA source overlap (gfx11+); partial forwarding and mask write (gfx11 wave64); and the SGPR
      read hazards s_wait_alu resolves (gfx12).
+ 10. Wave size: an RDNA kernel whose descriptor clears ENABLE_WAVEFRONT_SIZE32 runs wave64 and is disassembled (and its
+     lane masks, VCC and EXEC decoded as SGPR pairs) in that mode; every kernel's descriptor grants at least the VGPRs
+     its code uses (GRANULATED_WORKITEM_VGPR_COUNT counts 4 VGPRs per granule in RDNA wave64 and on gfx908, 8 in RDNA
+     wave32 and on gfx90a+).
 """
 
 import argparse
@@ -200,6 +204,7 @@ def parse_elf_kernel_abis(data: bytes):
                     "denorm32": (rsrc1 >> 16) & 3,
                     "denorm16_64": (rsrc1 >> 18) & 3,
                     "wave32": bool((kcode_props >> 10) & 1),
+                    "vgpr_gran_field": rsrc1 & 63,
                 }
     return abis, e_flags
 
@@ -319,9 +324,11 @@ def classify_inst_regs(mnemonic: str, tail_text: str):
     return defs, uses
 
 
-def parse_objdump(hsaco_path: str, mcpu: str):
-    """Run llvm-objdump and parse per-function instruction streams + encoding words."""
+def parse_objdump(hsaco_path: str, mcpu: str, wave64: bool = False):
+    """Run llvm-objdump and parse per-function instruction streams + encoding words (RDNA wave64 decoding if wave64)."""
     cmd = [LLVM_OBJDUMP, "-d", f"--mcpu={mcpu}", hsaco_path]
+    if wave64:
+        cmd.insert(2, "--mattr=+wavefrontsize64")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"llvm-objdump failed on {hsaco_path}: {proc.stderr.strip()}")
@@ -1291,9 +1298,20 @@ class HzKernel:
             self.report("valu-partial-forwarding", ins, "reads VGPRs written on both sides of an EXEC change with no "
                                                         "depctr va_vdst(0) between")
 
+    def reads_sgpr(self, I) -> bool:
+        """An SGPR read as fixVALUMaskWriteHazard counts one: an explicit SGPR operand other than EXEC, M0 and NULL, or
+        VCC (also implicit)."""
+        d = self.D(I)
+        ign = frozenset(HZ_EXEC + (HZ_M0, HZ_NULL))
+        if any(r < HZ_VBASE and r not in ign for t in d["uses"] for r in t):
+            return True
+        return any(t and frozenset(t) <= frozenset(HZ_VCC) for t in d["iuses"])
+
     def mask_write(self, ins):
         """fixVALUMaskWriteHazard (gfx11 wave64): the SGPR write after a VALU read it as a lane mask is followed by a
-        depctr sa_sdst(0) (SALU write), va_sdst(0) or va_vcc(0) (VALU write)."""
+        depctr sa_sdst(0) (SALU write), va_sdst(0) or va_vcc(0) (VALU write) in its block before any instruction reads
+        an SGPR. LLVM puts the wait right after the write, then folds it into the wait of a later write in the block
+        when nothing in between (that later write included) reads an SGPR (the WaitInstrs merge)."""
         d = self.D(ins)
         if d["cls"] not in ("VALU", "SALU", "SOPP"):
             return
@@ -1328,11 +1346,16 @@ class HzKernel:
         if not self.has_hazard(ins, frozenset(hdef), step):
             return
         b, p = self.loc[id(ins)]
-        nxt = self.bbs[b]["insts"][p + 1] if p + 1 < len(self.bbs[b]["insts"]) else None
         field = ("va_vcc" if is_vcc else "va_sdst") if d["cls"] == "VALU" else "sa_sdst"
-        if nxt is None or hz_depctr_field(nxt, field) != 0:
-            self.report("valu-mask-write", ins, f"writes an SGPR a VALU read as a lane mask and is not followed by "
-                                                f"depctr {field}(0)")
+        for J in self.bbs[b]["insts"][p + 1:]:
+            if J["mnem"] in ("s_waitcnt_depctr", "s_wait_alu"):
+                if hz_depctr_field(J, field) == 0:
+                    return
+                continue
+            if self.reads_sgpr(J):
+                break
+        self.report("valu-mask-write", ins, f"writes an SGPR a VALU read as a lane mask and is not followed by "
+                                            f"depctr {field}(0) before the next SGPR read")
 
     def sgpr_hazards(self):
         """AMDGPUWaitSGPRHazards (gfx12): the fixed point over the final code needs no further s_wait_alu."""
@@ -1589,6 +1612,42 @@ def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_wat
     return bbs, reachable
 
 
+def kernel_wave64(mcpu: str, abi) -> bool:
+    return mcpu.startswith("gfx9") or not (abi and abi["wave32"])
+
+
+def disassemble(hsaco_path: str, mcpu: str, abis) -> dict:
+    """parse_objdump for every kernel, each in its wave size (check 10): RDNA wave64 kernels decoded in wave64 mode."""
+    funcs = parse_objdump(hsaco_path, mcpu)
+    if not mcpu.startswith("gfx9") and any(not a["wave32"] for a in abis.values()):
+        funcs64 = parse_objdump(hsaco_path, mcpu, wave64=True)
+        for k, a in abis.items():
+            if not a["wave32"] and k in funcs64:
+                funcs[k] = funcs64[k]
+    return funcs
+
+
+VGPR_TOP_RE = re.compile(r"\bv\[(\d+):(\d+)\]|\bv(\d+)\b")
+
+
+def check_vgpr_budget(fn_name: str, insts, abi, mcpu: str):
+    """Check 10: the descriptor's granulated VGPR count covers the highest VGPR the code uses."""
+    if not abi:
+        return
+    if mcpu.startswith("gfx9"):
+        gran = 8 if mcpu in ("gfx90a", "gfx942", "gfx950") else 4
+    else:
+        gran = 8 if abi["wave32"] else 4
+    budget = (abi["vgpr_gran_field"] + 1) * gran
+    top = -1
+    for ins in insts:
+        for m in VGPR_TOP_RE.finditer(ins["ops"]):
+            top = max(top, int(m.group(2)) if m.group(2) else int(m.group(3)))
+    if top >= budget:
+        raise ValueError(f"{fn_name}: uses v{top} but its kernel descriptor grants {budget} VGPRs "
+                         f"({'wave64' if kernel_wave64(mcpu, abi) else 'wave32'}, {gran} per granule)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Offline CPU verifier for FicshScript AMDGPU .hsaco binaries")
     ap.add_argument("hsaco", help="Path to .hsaco ELF code object")
@@ -1609,7 +1668,7 @@ def main():
     mcpu = args.mcpu or MACH_TO_CPU.get(mach_id)
     if not mcpu:
         raise SystemExit(f"verify_amd_hsaco ERROR: unknown AMDGPU e_flags mach 0x{mach_id:02x} in {args.hsaco}")
-    funcs = parse_objdump(args.hsaco, mcpu)
+    funcs = disassemble(args.hsaco, mcpu, abis)
     if not funcs:
         raise SystemExit(f"verify_amd_hsaco ERROR: no text kernels disassembled in {args.hsaco}")
 
@@ -1641,7 +1700,8 @@ def main():
         bbs, reachable = verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog,
                                        args.verbose, watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
         abi = abis.get(fn_name)
-        wave64 = mcpu.startswith("gfx9") or not (abi and abi["wave32"])
+        wave64 = kernel_wave64(mcpu, abi)
+        check_vgpr_budget(fn_name, insts, abi, mcpu)
         hazards += check_gcn_hazards(fn_name, insts, bbs, reachable, mcpu, xnack, wave64)
         if listing is not None:
             check_listing(fn_name, insts, listing[fn_name], sizes.get(fn_name, 0))

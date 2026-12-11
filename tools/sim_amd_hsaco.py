@@ -494,7 +494,34 @@ def parse_hsaco(path: str):
             }
 
     dis_cpu = GENERIC_SIM_FALLBACK.get(cpu, cpu)
-    res = subprocess.run([LLVM_OBJDUMP, "-d", f"--mcpu={dis_cpu}", path], capture_output=True, text=True)
+    dis_funcs = _disassemble(path, dis_cpu, False)
+    # An RDNA kernel runs wave64 when its descriptor clears ENABLE_WAVEFRONT_SIZE32: llvm-objdump must be told, or it
+    # prints its SGPR-pair lane masks (vcc, s[n:n+1]) as single SGPRs.
+    if any(km["wave_size"] == 64 and km["isa_gen"] != 9 for km in kernels.values()):
+        dis64 = _disassemble(path, dis_cpu, True)
+        for kn, km in kernels.items():
+            if km["wave_size"] == 64 and km["isa_gen"] != 9 and kn in dis64:
+                dis_funcs[kn] = dis64[kn]
+
+    for kn, km in kernels.items():
+        if kn not in dis_funcs:
+            raise SimError(f"kernel '{kn}' missing in disassembled .text")
+        insts = dis_funcs[kn]
+        km["insts"] = insts
+        km["addr_to_idx"] = {ins["addr"]: idx for idx, ins in enumerate(insts)}
+        # Simulated load address for s_getpc_b64/s_setpc_b64: the kernel's middle (256-byte aligned) lands on a
+        # 4 GiB boundary, so a long branch across it must carry/borrow through the high half (s_addc_u32).
+        mid = (insts[0]["addr"] + insts[-1]["addr"]) // 2 if insts else 0
+        km["code_va"] = SIM_CODE_VA_SPLIT - (mid & ~0xFF)
+
+    return cpu, kernels
+
+
+def _disassemble(path: str, dis_cpu: str, wave64: bool) -> dict:
+    cmd = [LLVM_OBJDUMP, "-d", f"--mcpu={dis_cpu}", path]
+    if wave64:
+        cmd.insert(2, "--mattr=+wavefrontsize64")
+    res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise SimError(f"llvm-objdump failed on {path} (--mcpu={dis_cpu}): {res.stderr}")
 
@@ -528,19 +555,7 @@ def parse_hsaco(path: str):
             "addr": addr, "mnem": mnem, "ops_str": ops_str,
             "ops": split_operands(ops_str), "words": words, "target": target,
         })
-
-    for kn, km in kernels.items():
-        if kn not in dis_funcs:
-            raise SimError(f"kernel '{kn}' missing in disassembled .text")
-        insts = dis_funcs[kn]
-        km["insts"] = insts
-        km["addr_to_idx"] = {ins["addr"]: idx for idx, ins in enumerate(insts)}
-        # Simulated load address for s_getpc_b64/s_setpc_b64: the kernel's middle (256-byte aligned) lands on a
-        # 4 GiB boundary, so a long branch across it must carry/borrow through the high half (s_addc_u32).
-        mid = (insts[0]["addr"] + insts[-1]["addr"]) // 2 if insts else 0
-        km["code_va"] = SIM_CODE_VA_SPLIT - (mid & ~0xFF)
-
-    return cpu, kernels
+    return dis_funcs
 
 
 INLINE_FLOATS = {
@@ -992,6 +1007,48 @@ def exec_wmma_rdna4(w: WaveState, dst_s, s0_s, s1_s, s2_s):
             w.vgpr[l][db + ci] = f32_to_u32(acc)
 
 
+def exec_wmma_wave64(w: WaveState, dst_s, s0_s, s1_s, s2_s, gen: int):
+    """v_wmma_f32_16x16x16_f16 in an RDNA wave64 wave; lane l is column/row l & 15 of 16-lane group g = l >> 4.
+    gfx11 (measured on gfx1101 with HIP): A and B hold all 16 k in 8 VGPRs, replicated in every group (the copies must
+    agree); C and D hold row 4 * i + g in VGPR i (4 VGPRs).
+    gfx12 (the wave32 layout spread over 4 groups; not measured): A and B hold k = 4 * g .. 4 * g + 3 in 2 VGPRs; C and D
+    hold row 4 * g + i in VGPR i (4 VGPRs)."""
+    db, ab, bb, cb = dst_s[1], s0_s[1], s1_s[1], s2_s[1]
+    A = [[None] * 16 for _ in range(16)]
+    B = [[None] * 16 for _ in range(16)]
+    C = [[0.0] * 16 for _ in range(16)]
+    nab = 8 if gen == 11 else 2
+
+    def put(M, r, c, v, what):
+        if M[r][c] is not None and M[r][c] != v and not (math.isnan(M[r][c]) and math.isnan(v)):
+            raise SimError(f"v_wmma (wave64): {what} copies differ between 16-lane groups at [{r}][{c}]")
+        M[r][c] = v
+
+    for l in range(64):
+        rc = l & 15
+        g = l >> 4
+        k0 = 0 if gen == 11 else g * 4
+        for wi in range(nab):
+            va = w.vgpr[l][ab + wi]
+            put(A, rc, k0 + 2 * wi, f16_bits_to_f32(va & 0xFFFF), "A")
+            put(A, rc, k0 + 2 * wi + 1, f16_bits_to_f32((va >> 16) & 0xFFFF), "A")
+            vb = w.vgpr[l][bb + wi]
+            put(B, k0 + 2 * wi, rc, f16_bits_to_f32(vb & 0xFFFF), "B")
+            put(B, k0 + 2 * wi + 1, rc, f16_bits_to_f32((vb >> 16) & 0xFFFF), "B")
+        for ci in range(4):
+            r = 4 * ci + g if gen == 11 else 4 * g + ci
+            C[r][rc] = u32_to_f32(w.vgpr[l][cb + ci])
+    for l in range(64):
+        rc = l & 15
+        g = l >> 4
+        for ci in range(4):
+            r = 4 * ci + g if gen == 11 else 4 * g + ci
+            acc = C[r][rc]
+            for kk in range(16):
+                acc += A[r][kk] * B[kk][rc]
+            w.vgpr[l][db + ci] = f32_to_u32(acc)
+
+
 def exec_mfma_cdna(w: WaveState, dst_s, s0_s, s1_s, s2_s):
     db, ab, bb, cb = dst_s[1], s0_s[1], s1_s[1], s2_s[1]
     A = [[0.0] * 16 for _ in range(16)]
@@ -1129,7 +1186,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     elif base in ("s_ctz_i32_b32", "s_ff1_i32_b32"):
         x = w.read_s32(specs[1])
         w.write_s32(specs[0], (x & -x).bit_length() - 1 if x else 0xFFFFFFFF)
-    elif base == "s_ff1_i32_b64":
+    elif base in ("s_ff1_i32_b64", "s_ctz_i32_b64"):
         x = w.read_s64(specs[1])
         w.write_s32(specs[0], (x & -x).bit_length() - 1 if x else 0xFFFFFFFF)
     elif base == "s_bcnt1_i32_b32":
@@ -1251,10 +1308,21 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             if (w.exec_mask >> l) & 1:
                 byte_addr = w.read_lane32(specs[1], l) + off_imm
                 src_l = (byte_addr >> 2) & (w.wave_size - 1)
+                if w.wave_size == 64 and w.kmeta["isa_gen"] != 9:
+                    # RDNA wave64: the LDS crossbar permutes within each 32-lane half (measured on gfx1101 with HIP)
+                    src_l = (l & 32) | ((byte_addr >> 2) & 31)
                 w.write_lane32(specs[0], l, snap[src_l])
+    elif base == "v_permlane64_b32":
+        # gfx11+: lane l reads lane l ^ 32 (wave64); in wave32 it is a move
+        snap = [w.read_lane32(specs[1], l) for l in range(w.wave_size)]
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                w.write_lane32(specs[0], l, snap[l ^ 32] if w.wave_size == 64 else snap[l])
     elif base in ("v_wmma_f32_16x16x16_f16", "v_mfma_f32_16x16x16f16", "v_mfma_f32_16x16x16_f16"):
         if base.startswith("v_mfma_"):
             exec_mfma_cdna(w, specs[0], specs[1], specs[2], specs[3])
+        elif w.wave_size == 64:
+            exec_wmma_wave64(w, specs[0], specs[1], specs[2], specs[3], w.kmeta["isa_gen"])
         elif w.kmeta["isa_gen"] == 12:
             exec_wmma_rdna4(w, specs[0], specs[1], specs[2], specs[3])
         else:
