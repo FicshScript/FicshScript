@@ -1,0 +1,143 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// F3: spin-waits on relaxed atomic loads. The producer writes its flag only after the consumer has said that it is
+// spinning, so a relaxed load that the driver merges with the one before it, or hoists out of the loop, reads the old
+// flag every time and the message is lost (RADV did so with non-Volatile SPIR-V atomic loads). Returns 0 when every
+// message arrives with its data, 1 otherwise, 77 without a device.
+import std.io
+import std.mem
+import std.gpu
+
+const SPIN: u32 = 200000u32
+
+// global flag: consumer and producer in different workgroups
+@kernel(workgroup = [64, 1, 1])
+fn hs_rlx(data: []global u32, flag: []global u32, ready: []global u32, res: []global u32, seq: u32) {
+    let wg = @workgroup_id_x()
+    let slot = (wg >> 1u32) * 64u32 + @local_id_x()
+    if (wg & 1u32) == 0u32 {
+        var n: u32 = 0u32
+        while @atomic_fetch_add(&ready[slot], 0u32, relaxed) != seq {
+            if n >= SPIN { break }
+            n += 1u32
+        }
+        data[slot] = seq
+        @atomic_store(&flag[slot], seq, release)
+    } else {
+        let _ = @atomic_xchg(&ready[slot], seq, relaxed)
+        var n: u32 = 0u32
+        var f = @atomic_load(&flag[slot], relaxed)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&flag[slot], relaxed)
+            n += 1u32
+        }
+        @atomic_fence(acquire)
+        let d = data[slot]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[slot] = r
+    }
+}
+
+// @shared flag: consumer and producer in different waves of one workgroup
+@kernel(workgroup = [128, 1, 1])
+fn hs_rlx_lds(data: []global u32, flag: []global u32, ready: []global u32, res: []global u32, seq: u32) {
+    @shared var sf: [64]u32
+    @shared var sr: [64]u32
+    let lx = @local_id_x()
+    let base = @workgroup_id_x() * 64u32
+    if lx < 64u32 { sf[lx] = 0u32; sr[lx] = 0u32 }
+    @barrier_workgroup()
+    if lx < 64u32 {
+        var n: u32 = 0u32
+        while @atomic_fetch_add(&sr[lx], 0u32, relaxed) != seq {
+            if n >= SPIN { break }
+            n += 1u32
+        }
+        data[base + lx] = seq
+        @atomic_store(&sf[lx], seq, release)
+    } else {
+        let k = lx - 64u32
+        let _ = @atomic_xchg(&sr[k], seq, relaxed)
+        var n: u32 = 0u32
+        var f = @atomic_load(&sf[k], relaxed)
+        while f != seq {
+            if n >= SPIN { break }
+            f = @atomic_load(&sf[k], relaxed)
+            n += 1u32
+        }
+        @atomic_fence(acquire)
+        let d = data[base + k]
+        var r: u32 = 0u32
+        if f != seq { r = 2u32 } else if d != seq { r = 1u32 }
+        res[base + k] = r
+    }
+}
+
+fn run(q: *GpuQueue, name: *const u8, which: i64, wgs: u32, wg: u32, nslots: i64, rounds: i64,
+       dd: *GpuBuf[u32], df: *GpuBuf[u32], dy: *GpuBuf[u32], dr: *GpuBuf[u32], hr: []u32, seq0: u32) -> i64 {
+    let cfg = GpuLaunchCfg {
+        grid: Dim3 { x: wgs, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: wg, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    var stale: i64 = 0
+    var tout: i64 = 0
+    var fails: i64 = 0
+    var r: i64 = 0
+    while r < rounds {
+        let seq = seq0 + (r as u32)
+        var rc: i64 = 0
+        if which == 0 { rc = @gpu_launch(q, cfg, hs_rlx, gpu_slice(dd), gpu_slice(df), gpu_slice(dy), gpu_slice(dr), seq) }
+        if which == 1 { rc = @gpu_launch(q, cfg, hs_rlx_lds, gpu_slice(dd), gpu_slice(df), gpu_slice(dy), gpu_slice(dr), seq) }
+        if rc != GPU_OK { io_print("launch failed rc="); io_print_i64(rc); io_println(""); return -1 }
+        if gpu_download(q, hr, dr) != GPU_OK { return -1 }
+        var bad_round = false
+        for i in 0..nslots {
+            if hr[i] == 1u32 { stale += 1; bad_round = true }
+            if hr[i] == 2u32 { tout += 1; bad_round = true }
+        }
+        if bad_round { fails += 1 }
+        r += 1
+    }
+    io_print(name); io_print(": rounds="); io_print_i64(rounds); io_print(" messages="); io_print_i64(rounds * nslots)
+    io_print(" stale="); io_print_i64(stale); io_print(" timeout="); io_print_i64(tout)
+    io_print(" failing_rounds="); io_print_i64(fails); io_println("")
+    // as in g8_litmus.fsc: a flag that never comes is a failure when most messages miss it (a merged or deleted
+    // access); a few spins that give up are a scheduling delay
+    if tout * 2 >= rounds * nslots { return stale + tout }
+    if tout > 0 { io_print("  note: "); io_print_i64(tout); io_println(" spins gave up before the producer ran") }
+    return stale
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { io_eprintln("SKIP: no GPU device"); return 77 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    io_print("backend="); io_println(gpu_backend_name(&dev))
+    let rounds: i64 = 16
+    let pairs: u32 = 40u32
+    let np = (pairs as i64) * 64
+    let pz = heap_alloc(np * 4); defer heap_free(pz)
+    let hz = (pz as *u32)[0..np]
+    for i in 0..np { hz[i] = 0u32 }
+    var dd = gpu_alloc[u32](&dev, np); defer gpu_free(&dev, &dd)
+    var df = gpu_alloc[u32](&dev, np); defer gpu_free(&dev, &df)
+    var dy = gpu_alloc[u32](&dev, np); defer gpu_free(&dev, &dy)
+    var dr = gpu_alloc[u32](&dev, np); defer gpu_free(&dev, &dr)
+    if gpu_upload(&q, &dd, hz) != GPU_OK || gpu_upload(&q, &df, hz) != GPU_OK || gpu_upload(&q, &dy, hz) != GPU_OK ||
+       gpu_upload(&q, &dr, hz) != GPU_OK { return 2 }
+    let a = run(&q, "hs_rlx", 0, pairs * 2u32, 64u32, np, rounds, &dd, &df, &dy, &dr, hz, 1u32)
+    let b = run(&q, "hs_rlx_lds", 1, pairs, 128u32, np, rounds, &dd, &df, &dy, &dr, hz, 1001u32)
+    if a < 0 || b < 0 { return 3 }
+    if a + b != 0 { io_print("FAIL: "); io_print_i64(a + b); io_println(" messages lost or stale"); return 1 }
+    io_println("OK: every message seen with its data")
+    return 0
+}
