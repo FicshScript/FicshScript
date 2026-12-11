@@ -39,6 +39,14 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
      lane masks, VCC and EXEC decoded as SGPR pairs) in that mode; every kernel's descriptor grants at least the VGPRs
      its code uses (GRANULATED_WORKITEM_VGPR_COUNT counts 4 VGPRs per granule in RDNA wave64 and on gfx908, 8 in RDNA
      wave32 and on gfx90a+).
+ 11. With --listing: the memory model of LLVM 23.1.5's SIMemoryLegalizer (and the waits SIInsertWaitcnts adds for it)
+     for every atomic, @atomic_fence and workgroup barrier the listing tags (`// mm:` lines), in the modes the kernel
+     descriptor selects (WGP_MODE on gfx10+, TG_SPLIT on gfx90a+): the cache policy of the atomic access; a release
+     completes (and on gfx942/gfx950 at agent scope writes back) every earlier memory operation before the access, the
+     next access after a fence, or the s_barrier; an acquire completes the access it pairs with and then issues the
+     invalidates of its scope, outer cache first, before the next global access, on every CFG path; a seq_cst load
+     waits for every earlier operation; an L1/GL0/GL1 invalidate issues with no global load outstanding; on gfx908 (no
+     back-off barrier) s_barrier waits for every counter; every s_barrier is a tagged workgroup barrier.
 """
 
 import argparse
@@ -97,7 +105,16 @@ ZERO_DST_MNEMONICS = {
     "s_dcache_wb",
     "global_inv",
     "s_clause",
+    # memory-model cache control (G8): no destination register
+    "buffer_wbinvl1_vol",
+    "buffer_wbl2",
+    "buffer_inv",
+    "buffer_gl0_inv",
+    "buffer_gl1_inv",
 }
+
+# Cache invalidate / writeback instructions of the memory model: VMEM without register operands (MUBUF ones read EXEC).
+MM_CACHE_MNEMONICS = {"buffer_wbinvl1_vol", "buffer_wbl2", "buffer_inv", "buffer_gl0_inv", "buffer_gl1_inv", "global_inv"}
 
 MACH_TO_CPU = {
     0x30: "gfx908", 0x3F: "gfx90a", 0x4C: "gfx942", 0x4F: "gfx950",
@@ -197,6 +214,7 @@ def parse_elf_kernel_abis(data: bytes):
                 wg_z = (rsrc2 >> 9) & 1
                 tid_dim = (rsrc2 >> 11) & 3
                 kcode_props = struct.unpack_from("<H", data, koff + 56)[0]
+                rsrc3 = struct.unpack_from("<I", data, koff + 44)[0]
                 abis[kname] = {
                     "entry_vaddr": st_value + entry_rel,
                     "abi_sgprs": user_sgprs + wg_x + wg_y + wg_z,
@@ -205,6 +223,8 @@ def parse_elf_kernel_abis(data: bytes):
                     "denorm16_64": (rsrc1 >> 18) & 3,
                     "wave32": bool((kcode_props >> 10) & 1),
                     "vgpr_gran_field": rsrc1 & 63,
+                    "wgp_mode": (rsrc1 >> 29) & 1,
+                    "tg_split": (rsrc3 >> 16) & 1,
                 }
     return abis, e_flags
 
@@ -807,7 +827,9 @@ def hz_decode(ins, wave64: bool):
         returns = "_rtn" in mn or "glc" in toks or "sc0" in toks or "th:th_atomic_return" in ins["ops"].lower()
         store = "_store" in mn or mn.startswith("ds_write") or (atomic and d["cls"] == "VMEM")
         d["store"] = store
-        if mn == "global_inv" or (store and not (atomic and returns)) or (atomic and not returns):
+        if mn in MM_CACHE_MNEMONICS:
+            d["store"] = False
+        elif mn == "global_inv" or (store and not (atomic and returns)) or (atomic and not returns):
             d["uses"] = regs
         else:
             d["defs"], d["uses"] = regs[:1], regs[1:]
@@ -1508,6 +1530,478 @@ def check_gcn_hazards(fn_name, insts, bbs, reachable, cpu, xnack, wave64):
     return k.violations
 
 
+# Check 11: the AMD memory model, as LLVM 23.1.5's SIMemoryLegalizer and SIInsertWaitcnts give it (AMDGPUUsage,
+# "Memory Model GFX90A, GFX942", "GFX10-GFX11", "GFX12"). The listing tags every language atomic, @atomic_fence and
+# workgroup barrier with a line `// mm: <class> <ordering> <scope> <address spaces>` before the instruction the
+# operation starts at; the check re-derives from each tag what the target and the kernel descriptor's modes need and
+# checks the code object for it. Outstanding memory operations are tracked per class over the CFG (on every path; only
+# a wait for 0 on a counter completes the classes it counts):
+#   GL  global/flat/scratch loads and returning atomics       GS  stores and non-returning atomics
+#   LDS DS (and flat) accesses   SMEM scalar loads   WB buffer_wbl2   INV gfx12 global_inv (in loadcnt)
+#   DIRTY  a global store or atomic not yet followed by a buffer_wbl2 sc1 (gfx942/gfx950)
+MM_TAG_RE = re.compile(r"^\s*// mm: (load|store|rmw|fence|barrier) (relaxed|acquire|release|acq_rel|seq_cst) "
+                       r"(agent|workgroup) (global|lds|all)\s*$")
+MM_ORDS = {"relaxed": 0, "acquire": 1, "release": 2, "acq_rel": 3, "seq_cst": 4}
+MM_GFX940 = ("gfx940", "gfx941", "gfx942", "gfx950", "gfx9-4-generic")
+MM_GFX90A_PLUS = ("gfx90a",) + MM_GFX940
+MM_COUNTERS = {
+    9: {"vm": {"GL", "GS", "WB"}, "lgkm": {"LDS", "SMEM"}},
+    10: {"vm": {"GL"}, "vs": {"GS"}, "lgkm": {"LDS", "SMEM"}},
+    11: {"vm": {"GL"}, "vs": {"GS"}, "lgkm": {"LDS", "SMEM"}},
+    12: {"load": {"GL", "INV"}, "store": {"GS"}, "ds": {"LDS"}, "km": {"SMEM"}},
+}
+MM_GFX12_WAITS = {"s_wait_loadcnt": "load", "s_wait_storecnt": "store", "s_wait_dscnt": "ds", "s_wait_kmcnt": "km"}
+MM_SMEM_PREFIXES = ("s_load", "s_buffer_load", "s_scratch_load", "s_dcache", "s_gl1_inv", "s_atc_probe", "s_memtime",
+                    "s_memrealtime")
+MM_GFX12_SCOPES = {"scope:scope_cu": 0, "scope:scope_se": 1, "scope:scope_dev": 2, "scope:scope_sys": 3}
+
+
+def parse_listing_mm_tags(path: str, target: str):
+    """{kernel: {offset: [(class, ordering, scope, address spaces)]}}: the `// mm:` tags of the listing for target."""
+    res = {}
+    cur = None
+    pending = []
+    with open(path, errors="replace") as fp:
+        for line in fp:
+            line = line.rstrip("\n")
+            m = LISTING_HDR_RE.match(line)
+            if m:
+                cur = m.group(1) if m.group(2) == target else None
+                if cur is not None:
+                    res[cur] = {}
+                pending = []
+                continue
+            if line.startswith("=== "):
+                cur = None
+                continue
+            if cur is None:
+                continue
+            mt = MM_TAG_RE.match(line)
+            if mt:
+                pending.append((mt.group(1), MM_ORDS[mt.group(2)], mt.group(3), mt.group(4)))
+                continue
+            if "// mm:" in line:
+                raise ValueError(f"{path}: malformed memory-model tag '{line.strip()}'")
+            mi = LISTING_INST_RE.match(line)
+            if mi and pending:
+                res[cur].setdefault(int(mi.group(3), 16), []).extend(pending)
+                pending = []
+    return res
+
+
+def mm_gen(cpu: str) -> int:
+    return 9 if cpu.startswith("gfx9") else int(cpu[3:5])
+
+
+def mm_tokens(ins):
+    return set(ins["ops"].lower().replace(",", " ").split())
+
+
+def mm_is_access(ins) -> bool:
+    return ins["mnem"].startswith(("ds_", "global_", "flat_", "buffer_", "scratch_")) and \
+        ins["mnem"] not in MM_CACHE_MNEMONICS
+
+
+def mm_is_global_access(ins) -> bool:
+    return mm_is_access(ins) and ins["mnem"].startswith(("global_", "flat_", "buffer_"))
+
+
+def mm_atomic_returns(ins, cpu: str) -> bool:
+    toks = mm_tokens(ins)
+    gen = mm_gen(cpu)
+    if gen == 12:
+        return "th:th_atomic_return" in toks
+    if cpu in MM_GFX940:
+        return "sc0" in toks
+    return "glc" in toks
+
+
+def mm_events(ins, cpu: str):
+    """(classes the instruction makes outstanding, classes it clears without a counter: buffer_wbl2 sc1 -> DIRTY)."""
+    mn = ins["mnem"]
+    if mn in MM_CACHE_MNEMONICS:
+        if mn == "buffer_wbl2":
+            return {"WB"}, ({"DIRTY"} if "sc1" in mm_tokens(ins) else set())
+        if mn == "global_inv":
+            return {"INV"}, set()
+        return set(), set()
+    if mn.startswith("ds_"):
+        return {"LDS"}, set()
+    if mn.startswith(("global_", "flat_", "buffer_", "scratch_")):
+        priv = mn.startswith("scratch_")
+        if "_atomic" in mn:
+            ev = {"GL" if mm_atomic_returns(ins, cpu) else "GS"}
+            if not priv:
+                ev.add("DIRTY")
+        elif "_load" in mn:
+            ev = {"GL"}
+        elif "_store" in mn:
+            ev = {"GS"} if priv else {"GS", "DIRTY"}
+        else:
+            raise ValueError(f"0x{ins['addr']:x}: memory model does not know '{mn}'")
+        if mn.startswith("flat_"):
+            ev.add("LDS")
+        return ev, set()
+    if mn.startswith(MM_SMEM_PREFIXES):
+        return {"SMEM"}, set()
+    return set(), set()
+
+
+def mm_waited(ins, gen: int):
+    """Classes a wait instruction completes (each counter it waits to 0)."""
+    mn = ins["mnem"]
+    imm = ins["words"][0] & 0xFFFF
+    zero = set()
+    if mn == "s_waitcnt":
+        if gen in (9, 10):
+            vm = (imm & 0xF) | (((imm >> 14) & 3) << 4)
+            lg = (imm >> 8) & (0xF if gen == 9 else 0x3F)
+        else:
+            vm = (imm >> 10) & 0x3F
+            lg = (imm >> 4) & 0x3F
+        if vm == 0:
+            zero.add("vm")
+        if lg == 0:
+            zero.add("lgkm")
+    elif mn == "s_waitcnt_vscnt" and gen in (10, 11):
+        if ins["ops"].strip().lower().startswith("null") and imm == 0:
+            zero.add("vs")
+    elif mn in MM_GFX12_WAITS and gen == 12:
+        if imm == 0:
+            zero.add(MM_GFX12_WAITS[mn])
+    elif mn in ("s_wait_loadcnt_dscnt", "s_wait_storecnt_dscnt") and gen == 12:
+        if (imm >> 8) & 0x3F == 0:
+            zero.add("load" if mn == "s_wait_loadcnt_dscnt" else "store")
+        if imm & 0x3F == 0:
+            zero.add("ds")
+    out = set()
+    for c in zero:
+        out |= MM_COUNTERS[gen][c]
+    return out
+
+
+def mm_step(state, ins, cpu: str, gen: int):
+    done = mm_waited(ins, gen)
+    ev, clr = mm_events(ins, cpu)
+    return frozenset(((set(state) - done) - clr) | ev)
+
+
+class MmModes:
+    def __init__(self, cpu: str, abi):
+        self.cpu = cpu
+        self.gen = mm_gen(cpu)
+        self.gfx940 = cpu in MM_GFX940
+        self.wgp = self.gen >= 10 and bool(abi and abi.get("wgp_mode"))
+        self.tgsplit = cpu in MM_GFX90A_PLUS and bool(abi and abi.get("tg_split"))
+
+    def wait_need(self, scope: str, as_: str, ops: str, ordering: int):
+        """Classes that must be complete (SIxCacheControl::insertWait; cross-address-space ordering)."""
+        need = set()
+        rel = ordering in (2, 3, 4)
+        if as_ in ("global", "all"):
+            sc = scope
+            if self.gen == 9:
+                if self.tgsplit and sc == "workgroup":
+                    sc = "agent"
+                hit = sc == "agent"
+            else:
+                hit = sc == "agent" or (sc == "workgroup" and (self.wgp or rel))
+            if hit:
+                if "L" in ops:
+                    need.add("GL")
+                if "S" in ops:
+                    need.add("GS")
+        if as_ in ("lds", "all") and not self.tgsplit:
+            need.add("LDS")
+        return need
+
+    def invalidates(self, scope: str, as_: str):
+        """[(mnemonic, cache-policy predicate, text)] the acquire issues, in order (insertAcquire)."""
+        if as_ == "lds":
+            return []
+        if self.gen == 9:
+            if scope == "agent":
+                if self.gfx940:
+                    return [("buffer_inv", lambda t: "sc1" in t, "buffer_inv sc1")]
+                return [("buffer_wbinvl1_vol", lambda t: True, "buffer_wbinvl1_vol")]
+            if self.tgsplit:
+                if self.gfx940:
+                    return [("buffer_inv", lambda t: "sc0" in t or "sc1" in t, "buffer_inv sc0")]
+                return [("buffer_wbinvl1_vol", lambda t: True, "buffer_wbinvl1_vol")]
+            return []
+        if self.gen in (10, 11):
+            if scope == "agent":
+                return [("buffer_gl1_inv", lambda t: True, "buffer_gl1_inv"),
+                        ("buffer_gl0_inv", lambda t: True, "buffer_gl0_inv")]
+            return [("buffer_gl0_inv", lambda t: True, "buffer_gl0_inv")] if self.wgp else []
+        if scope == "agent":
+            return [("global_inv", lambda t: mm_gfx12_scope(t) >= 2, "global_inv scope:SCOPE_DEV")]
+        if self.wgp:
+            return [("global_inv", lambda t: mm_gfx12_scope(t) >= 1, "global_inv scope:SCOPE_SE")]
+        return []
+
+    def writeback(self, scope: str, as_: str) -> bool:
+        """insertWriteback: buffer_wbl2 sc1 needed (gfx942/gfx950 at agent scope)."""
+        return self.gfx940 and scope == "agent" and as_ in ("global", "all")
+
+    def cpol_need(self, cls: str, scope: str, ins):
+        """What the tagged global access misses of its cache policy (enable{Load,Store,RMW}CacheBypass), or None."""
+        toks = mm_tokens(ins)
+        if self.gen == 12:
+            if mm_gfx12_scope(toks) < (2 if scope == "agent" else 1):
+                return "scope:SCOPE_DEV" if scope == "agent" else "scope:SCOPE_SE"
+            return None
+        if cls == "load":
+            if self.gen == 9:
+                if scope == "agent" or self.tgsplit:
+                    if self.gfx940:
+                        want = {"sc1"} if scope == "agent" else {"sc0"}
+                    else:
+                        want = {"glc"}
+                elif self.gfx940:
+                    want = {"sc0"}
+                else:
+                    want = set()
+            elif self.gen == 10:
+                want = {"glc", "dlc"} if scope == "agent" else ({"glc"} if self.wgp else set())
+            else:
+                want = {"glc"} if scope == "agent" or self.wgp else set()
+        elif cls == "store":
+            want = ({"sc1"} if scope == "agent" else {"sc0"}) if self.gfx940 else set()
+        else:
+            want = set()
+        miss = want - toks
+        return " ".join(sorted(miss)) if miss else None
+
+
+def mm_gfx12_scope(toks) -> int:
+    for t in toks:
+        if t in MM_GFX12_SCOPES:
+            return MM_GFX12_SCOPES[t]
+    return 0
+
+
+def check_memory_model(fn_name, insts, bbs, reachable, cpu, abi, tags):
+    """Check 11 for one kernel; tags = parse_listing_mm_tags()[fn_name]. Returns [(rule, message)]."""
+    md = MmModes(cpu, abi)
+    gen = md.gen
+    base = insts[0]["addr"]
+    viol = []
+
+    def at(ins):
+        return f"{fn_name} +0x{ins['addr'] - base:x} '{ins['mnem']} {ins['ops']}'"
+
+    # Outstanding classes before every instruction, on any path from the entry.
+    pos = {}
+    for b, bb in enumerate(bbs):
+        for i, ins in enumerate(bb["insts"]):
+            pos[ins["addr"]] = (b, i)
+    entry = {b: frozenset() for b in reachable}
+    changed = True
+    while changed:
+        changed = False
+        for b in sorted(reachable):
+            st = entry[b]
+            for ins in bbs[b]["insts"]:
+                st = mm_step(st, ins, cpu, gen)
+            for s in bbs[b]["succs"]:
+                if s in entry and not st <= entry[s]:
+                    entry[s] = entry[s] | st
+                    changed = True
+    before = {}
+    for b in reachable:
+        st = entry[b]
+        for ins in bbs[b]["insts"]:
+            before[ins["addr"]] = st
+            st = mm_step(st, ins, cpu, gen)
+
+    def after(ins):
+        return mm_step(before[ins["addr"]], ins, cpu, gen)
+
+    def successors(b, i):
+        """(block, index) of the instructions that can run right after bbs[b]['insts'][i]."""
+        if i + 1 < len(bbs[b]["insts"]):
+            return [(b, i + 1)]
+        return [(s, 0) for s in bbs[b]["succs"]]
+
+    def release_ok(st, scope, as_, ordering):
+        need = md.wait_need(scope, as_, "LS", ordering)
+        miss = sorted(st & need)
+        wb = md.writeback(scope, as_)
+        if wb:
+            miss += sorted(st & {"WB", "DIRTY"})
+        return miss
+
+    def release_at(ins, st, scope, as_, ordering, what):
+        miss = release_ok(st, scope, as_, ordering)
+        if miss:
+            viol.append(("mm-release", f"{at(ins)}: {what}: release at {scope} scope with {', '.join(miss)} "
+                                       f"outstanding (needs the earlier operations complete"
+                                       f"{' and written back by buffer_wbl2 sc1' if 'DIRTY' in miss else ''})"))
+
+    def release_walk(b, i, st, scope, as_, ordering, what):
+        """A release fence starting at bbs[b]['insts'][i]: complete before the next memory access or barrier."""
+        seen = set()
+        work = [(b, i, st)]
+        while work:
+            cb, ci, cst = work.pop()
+            if (cb, ci, cst) in seen:
+                continue
+            seen.add((cb, ci, cst))
+            ins = bbs[cb]["insts"][ci]
+            if mm_is_access(ins) or ins["mnem"] in ("s_barrier", "s_barrier_signal"):
+                release_at(ins, cst, scope, as_, ordering, what)
+                continue
+            if ins["mnem"] in ("s_endpgm", "s_code_end"):
+                continue
+            nst = mm_step(cst, ins, cpu, gen)
+            for nb, ni in successors(cb, ci):
+                if nb in reachable:
+                    work.append((nb, ni, nst))
+
+    def acquire_walk(b, i, pending, scope, as_, what, origin):
+        """From bbs[b]['insts'][i] on: pending completes, then the invalidates, before the next global access."""
+        invs = md.invalidates(scope, as_)
+        seen = set()
+        work = [(b, i, frozenset(pending), 0)]
+        reported = set()
+        while work:
+            cb, ci, pend, k = work.pop()
+            if (cb, ci, pend, k) in seen:
+                continue
+            seen.add((cb, ci, pend, k))
+            ins = bbs[cb]["insts"][ci]
+            mn = ins["mnem"]
+            if mm_is_access(ins):
+                if pend and ("p", ins["addr"]) not in reported:
+                    reported.add(("p", ins["addr"]))
+                    viol.append(("mm-acquire", f"{at(ins)}: {what} at {origin}: acquire at {scope} scope reaches this "
+                                               f"access with {', '.join(sorted(pend))} outstanding"))
+                if mm_is_global_access(ins):
+                    if k < len(invs) and ("i", ins["addr"]) not in reported:
+                        reported.add(("i", ins["addr"]))
+                        viol.append(("mm-acquire", f"{at(ins)}: {what} at {origin}: acquire at {scope} scope reaches "
+                                                   f"this global access without {'; '.join(t for _m, _p, t in invs[k:])}"))
+                    continue
+            if mn in ("s_endpgm", "s_code_end"):
+                continue
+            npend = pend - mm_waited(ins, gen)
+            nk = k
+            if k < len(invs) and mn == invs[k][0] and invs[k][1](mm_tokens(ins)):
+                if npend:
+                    if ("e", ins["addr"]) not in reported:
+                        reported.add(("e", ins["addr"]))
+                        viol.append(("mm-acquire", f"{at(ins)}: {what} at {origin}: invalidate issued while "
+                                                   f"{', '.join(sorted(npend))} is outstanding"))
+                else:
+                    nk = k + 1
+            for nb, ni in successors(cb, ci):
+                if nb in reachable:
+                    work.append((nb, ni, npend, nk))
+
+    tagged_barriers = set()
+    for off, tlist in sorted(tags.items()):
+        ins = None
+        addr = base + off
+        if addr in pos and pos[addr][0] in reachable:
+            ins = bbs[pos[addr][0]]["insts"][pos[addr][1]]
+        if ins is None:
+            viol.append(("mm-tag", f"{fn_name} +0x{off:x}: memory-model tag on no reachable instruction"))
+            continue
+        b, i = pos[addr]
+        mn = ins["mnem"]
+        for cls, ordering, scope, as_ in tlist:
+            what = f"{cls} {[k for k, v in MM_ORDS.items() if v == ordering][0]} {scope} {as_}"
+            if cls in ("load", "store", "rmw"):
+                lds = as_ == "lds"
+                if lds:
+                    ok = mn.startswith("ds_") and (
+                        (cls == "load" and mn.startswith(("ds_load", "ds_read"))) or
+                        (cls == "store" and mn.startswith(("ds_store", "ds_write"))) or
+                        (cls == "rmw" and "_rtn" in mn))
+                    ok = ok and scope == "workgroup"
+                else:
+                    ok = mn.startswith(("global_", "flat_")) and mn not in MM_CACHE_MNEMONICS and (
+                        (cls == "load" and "_load" in mn) or (cls == "store" and "_store" in mn) or
+                        (cls == "rmw" and "_atomic" in mn))
+                    ok = ok and scope == "agent" and as_ == "global"
+                if not ok:
+                    viol.append(("mm-tag", f"{at(ins)}: tag '{what}' does not match the instruction"))
+                    continue
+                if not lds:
+                    miss = md.cpol_need(cls, scope, ins)
+                    if miss:
+                        viol.append(("mm-cpol", f"{at(ins)}: {what}: cache policy lacks {miss}"))
+                if cls == "load" and ordering == 4:
+                    need = md.wait_need(scope, "all", "LS", ordering)
+                    miss = sorted(before[addr] & need)
+                    if miss:
+                        viol.append(("mm-seqcst", f"{at(ins)}: {what}: {', '.join(miss)} outstanding before the "
+                                                  f"seq_cst load"))
+                if cls in ("store", "rmw") and ordering in (2, 3, 4):
+                    release_at(ins, before[addr], scope, "all", ordering, what)
+                if (cls == "load" and ordering in (1, 4)) or (cls == "rmw" and ordering in (1, 3, 4)):
+                    if lds:
+                        op_cls = {"LDS"}
+                        ops = "L"
+                    else:
+                        returns = cls == "load" or mm_atomic_returns(ins, cpu)
+                        op_cls = {"GL"} if returns else {"GS"}
+                        ops = "L" if returns else "S"
+                    need = md.wait_need(scope, as_, ops, ordering)
+                    pend = after(ins) & need & op_cls
+                    for nb, ni in successors(b, i):
+                        if nb in reachable:
+                            acquire_walk(nb, ni, pend, scope, "all", what, f"+0x{off:x}")
+            elif cls == "fence":
+                if scope != "agent" or as_ != "all":
+                    viol.append(("mm-tag", f"{at(ins)}: tag '{what}' is not an agent-scope fence"))
+                    continue
+                if ordering in (2, 3, 4):
+                    release_walk(b, i, before[addr], scope, as_, ordering, what)
+                if ordering in (1, 3, 4):
+                    pend = before[addr] & md.wait_need(scope, as_, "LS", ordering)
+                    acquire_walk(b, i, pend, scope, as_, what, f"+0x{off:x}")
+            else:
+                sig = "s_barrier_signal" if gen == 12 else "s_barrier"
+                if mn != sig or scope != "workgroup" or ordering != 3:
+                    viol.append(("mm-tag", f"{at(ins)}: tag '{what}' is not on a workgroup {sig}"))
+                    continue
+                tagged_barriers.add(addr)
+                release_at(ins, before[addr], scope, as_, 2, what)
+                wb, wi = b, i
+                if gen == 12:
+                    nxt = successors(b, i)
+                    if len(nxt) != 1 or bbs[nxt[0][0]]["insts"][nxt[0][1]]["mnem"] != "s_barrier_wait":
+                        viol.append(("mm-tag", f"{at(ins)}: s_barrier_signal not followed by s_barrier_wait"))
+                        continue
+                    wb, wi = nxt[0]
+                wins = bbs[wb]["insts"][wi]
+                pend = after(wins) & md.wait_need(scope, as_, "LS", 1)
+                for nb, ni in successors(wb, wi):
+                    if nb in reachable:
+                        acquire_walk(nb, ni, pend, scope, as_, what, f"+0x{off:x}")
+
+    has_lds = False
+    for b in sorted(reachable):
+        for ins in bbs[b]["insts"]:
+            mn = ins["mnem"]
+            st = before[ins["addr"]]
+            has_lds |= mn.startswith(("ds_", "flat_"))
+            if mn in ("s_barrier", "s_barrier_signal"):
+                if ins["addr"] not in tagged_barriers:
+                    viol.append(("mm-tag", f"{at(ins)}: barrier without a memory-model tag"))
+                if cpu == "gfx908" and st & {"GL", "GS", "WB", "LDS", "SMEM"}:
+                    viol.append(("mm-barrier", f"{at(ins)}: gfx908 has no back-off barrier: "
+                                               f"{', '.join(sorted(st & {'GL', 'GS', 'WB', 'LDS', 'SMEM'}))} "
+                                               f"outstanding at s_barrier"))
+            if mn in ("buffer_wbinvl1_vol", "buffer_gl0_inv", "buffer_gl1_inv") and "GL" in st:
+                viol.append(("mm-inv", f"{at(ins)}: cache invalidate with a global load outstanding"))
+    if md.tgsplit and (has_lds or tagged_barriers):
+        viol.append(("mm-mode", f"{fn_name}: kernel descriptor sets TG_SPLIT, but the kernel uses LDS or s_barrier"))
+    return viol
+
+
 def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool,
                   wd_sgpr: str = "s97", store_hazard_waits: int = 0):
     if not insts:
@@ -1676,6 +2170,7 @@ def main():
     if args.listing:
         target = MACH_TO_CPU.get(mach_id, mcpu)
         listing = parse_listing(args.listing, target)
+        mm_tags = parse_listing_mm_tags(args.listing, target)
         sizes = {}
         with open(args.listing, errors="replace") as fp:
             for line in fp:
@@ -1696,6 +2191,7 @@ def main():
     seen_mfma = False
     xnack = (e_flags & 0x300) in (0x100, 0x300)  # EF_AMDGPU_FEATURE_XNACK_ANY_V4 / _ON_V4
     hazards = []
+    mm_viol = []
     for fn_name, insts in funcs.items():
         bbs, reachable = verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog,
                                        args.verbose, watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
@@ -1705,6 +2201,7 @@ def main():
         hazards += check_gcn_hazards(fn_name, insts, bbs, reachable, mcpu, xnack, wave64)
         if listing is not None:
             check_listing(fn_name, insts, listing[fn_name], sizes.get(fn_name, 0))
+            mm_viol += check_memory_model(fn_name, insts, bbs, reachable, mcpu, abi, mm_tags.get(fn_name, {}))
         for ins in insts:
             if ins["mnem"].startswith("v_wmma_f32_16x16x16_f16"):
                 seen_wmma = True
@@ -1714,6 +2211,10 @@ def main():
     if hazards:
         raise SystemExit(f"verify_amd_hsaco FAIL: {len(hazards)} unresolved hazard(s) in {args.hsaco}:\n  "
                          + "\n  ".join(m for _, m in hazards[:20]))
+
+    if mm_viol:
+        raise SystemExit(f"verify_amd_hsaco FAIL: {len(mm_viol)} memory-model violation(s) in {args.hsaco}:\n  "
+                         + "\n  ".join(f"[{r}] {m}" for r, m in mm_viol[:20]))
 
     if args.require_wmma and not seen_wmma:
         raise SystemExit(f"verify_amd_hsaco FAIL: --require-wmma set, but no v_wmma_f32_16x16x16_f16 found in {args.hsaco}")

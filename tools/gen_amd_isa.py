@@ -369,15 +369,22 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
                 imm16 = int(a, 0) & 0xFFFF
         w = (0b101111111 << 23) | (hw << 16) | imm16
         return w.to_bytes(4, "little")
+    if fmt == "CACHE":
+        # Cache-control ops without register operands (G8 memory model): MUBUF on gfx9-gfx11 (gfx940 sc0/sc1 are
+        # bits 14/15), VGLOBAL on gfx12 (scope in word 1 bits 19:18).
+        toks = asm.split()[1:]
+        if gen == 12:
+            scope = {"scope:SCOPE_CU": 0, "scope:SCOPE_SE": 1, "scope:SCOPE_DEV": 2, "scope:SCOPE_SYS": 3}
+            sc = 0
+            for t in toks:
+                sc = scope[t]
+            w0 = (0x3B << 26) | (2 << 24) | (hw << 14) | 0x7C
+            return w0.to_bytes(4, "little") + (sc << 18).to_bytes(4, "little") + (0).to_bytes(4, "little")
+        sc0 = 1 if "sc0" in toks else 0
+        sc1 = 1 if "sc1" in toks else 0
+        w0 = (0x38 << 26) | (hw << 18) | (sc1 << 15) | (sc0 << 14)
+        return w0.to_bytes(4, "little") + (0).to_bytes(4, "little")
     if fmt == "SMEM":
-        if op["name"] in ("S_GL1_INV", "S_DCACHE_WB"):
-            if gen == 12:
-                return (0xEE0AC07C).to_bytes(4, "little") + (0x00080000).to_bytes(4, "little") + (0).to_bytes(4, "little")
-            if gen == 9:
-                return ((0x30 << 26) | (hw << 18)).to_bytes(4, "little") + (0).to_bytes(4, "little")
-            w0 = (0x3D << 26) | (hw << 18)
-            w1 = 0
-            return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
         sdata, sbase, off = reg(args[0]), reg(args[1]) // 2, int(args[2], 0)
         if gen == 9:
             w0 = (0x30 << 26) | (hw << 18) | (1 << 17) | (sdata << 6) | sbase
@@ -516,6 +523,8 @@ def verify_cpu_gen(data, cpu, gen):
             continue
         if gen == 9 and cpu == "gfx908" and op["name"] == "V_MFMA_F32_16X16X16F16":
             continue
+        if "cpus" in op and cpu not in op["cpus"]:
+            continue  # an op only some CPUs of the generation have (the compiler emits it only there)
         if gen == 9:
             asm = op.get("asm9", op["asm"])
             if cpu in ("gfx942", "gfx950"):

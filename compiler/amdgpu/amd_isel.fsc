@@ -18,6 +18,7 @@ import gpu_ir.state as gpu_ir_state
 import gpu_ir.cfg as gpu_cfg
 import gpu_ra.state as gpu_ra_state
 import amdgpu.isa_tables
+import amdgpu.amd_memmodel
 import gpu_ir.variants
 import gpu_ir.limits as gpu_limits
 
@@ -1167,45 +1168,22 @@ fn isel_emit_mask_not(f: *GpuMirFn, bb: i64, dst_vr: i64, src_vr: i64) {
     }
 }
 
-// lgkmcnt(0) alone. gfx9/gfx10 layout: vmcnt[3:0] + vmcnt_hi[15:14] (63 = no wait), expcnt[6:4], lgkmcnt[11:8]
-// (gfx10: [13:8]); gfx11: vmcnt[15:10], lgkmcnt[9:4], expcnt[2:0].
-fn isel_emit_wait_lgkm0(f: *GpuMirFn, bb: i64) {
-    if f.isa_gen == 12 {
-        isel_emit1(f, bb, AmdOp.S_WAIT_DSCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-        isel_emit1(f, bb, AmdOp.S_WAIT_KMCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    } else if f.isa_gen == 9 || f.isa_gen == 10 {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0xC07F, 0)
-    } else {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0xFC07, 0)
+// The one memory instruction (FLAT/DS load, store or atomic) isel emitted into bb after instruction `mark` (-1: from
+// the block's head): the access a memory-model expansion tags and orders (amd_memmodel.fsc).
+fn isel_mm_mem_inst(ctx: *AmdIselCtx, bb: i64, mark: i64) -> i64 {
+    let f = ctx.f
+    var i = f.bbs[bb].head
+    if mark >= 0 { i = f.insts[mark].next }
+    var found: i64 = -1
+    while i >= 0 {
+        if (f.insts[i].flags & (GMIR_F_IS_MEM_LD | GMIR_F_IS_MEM_ST)) != 0 {
+            if found >= 0 { gpu_ice("AMD backend", ctx.fi, "atomic access lowered to more than one memory instruction") }
+            found = i
+        }
+        i = f.insts[i].next
     }
-}
-
-fn isel_emit_wait_vm0(f: *GpuMirFn, bb: i64) {
-    if f.isa_gen == 12 {
-        isel_emit1(f, bb, AmdOp.S_WAIT_LOADCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    } else if f.isa_gen == 9 {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0x0F70, 0)
-    } else {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    }
-}
-
-fn isel_emit_wait_vscnt0(f: *GpuMirFn, bb: i64) {
-    if f.isa_gen == 12 {
-        isel_emit1(f, bb, AmdOp.S_WAIT_STORECNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    } else if f.isa_gen == 9 {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0x0F70, 0)
-    } else {
-        isel_emit1(f, bb, AmdOp.S_WAITCNT_VSCNT, GOP_PHYS_S, 124, 0, GOP_NONE, 0, 0, 0, 0)
-    }
-}
-
-fn isel_emit_global_inv_wb(f: *GpuMirFn, bb: i64) {
-    if f.isa_gen == 9 {
-        isel_emit1(f, bb, AmdOp.S_DCACHE_WB, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    } else {
-        isel_emit1(f, bb, AmdOp.S_GL1_INV, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
-    }
+    if found < 0 { gpu_ice("AMD backend", ctx.fi, "atomic access lowered to no memory instruction") }
+    return found
 }
 
 fn isel_emit_ds_mem(ctx: *AmdIselCtx, bb: i64, is_store: bool, tid: i64, addr_ir: i64, val_ir: i64, disp: i64, dst_ir: i64) {
@@ -1299,25 +1277,26 @@ fn isel_emit_gpu_atomic(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
     let is_sgn = isel_is_signed_tid(tid)
     let is_lds = (as_ == AS_SHARED) || (ctx.vloc_is_lds[inst.a] != 0u8)
 
+    // The memory model (amd_memmodel.fsc, LLVM SIMemoryLegalizer) adds the access's cache policy and the waits and
+    // cache invalidates/writebacks of its ordering around it.
     if sub == GPU_ATM_LOAD {
+        let mark = f.bbs[bb].tail
         if is_lds {
             isel_emit_ds_mem(ctx, bb, false, tid, inst.a, -1, 0, inst.dst)
-            if ord != 0 { isel_emit_wait_lgkm0(f, bb) }
         } else {
-            if ord != 0 { isel_emit_global_inv_wb(f, bb) }
             isel_emit_global_mem(ctx, bb, false, tid, inst.a, -1, 0, inst.dst)
-            if ord != 0 { isel_emit_wait_vm0(f, bb) }
         }
+        amd_mm_expand_load(f, isel_mm_mem_inst(ctx, bb, mark), ord, is_lds)
         return
     }
     if sub == GPU_ATM_STORE {
+        let mark = f.bbs[bb].tail
         if is_lds {
             isel_emit_ds_mem(ctx, bb, true, tid, inst.a, inst.b, 0, -1)
-            if ord != 0 { isel_emit_wait_lgkm0(f, bb) }
         } else {
             isel_emit_global_mem(ctx, bb, true, tid, inst.a, inst.b, 0, -1)
-            if ord >= 2 { isel_emit_wait_vscnt0(f, bb) }
         }
+        amd_mm_expand_store(f, isel_mm_mem_inst(ctx, bb, mark), ord, is_lds)
         return
     }
 
@@ -1379,15 +1358,18 @@ fn isel_emit_gpu_atomic(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
             if f.isa_gen >= 11 { vd0 = vnew; vd1 = vcmp }
             let ii = isel_emit3(f, bb, dop, GOP_VREG, vdst, 0, GOP_VREG, vaddr, 0, GOP_VREG, vd0, 0, GOP_VREG, vd1, 0, GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)
             f.insts[ii].aux = dw
+            amd_mm_expand_rmw(f, ii, ord, true)
         } else {
             if dw == 2 {
                 let vval = isel_to_vgpr64(f, bb, GOP_VREG, ctx.vreg_mir[inst.b])
                 let ii = isel_emit2(f, bb, dop, GOP_VREG, vdst, 0, GOP_VREG, vaddr, 0, GOP_VREG, vval, 0, 0, GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)
                 f.insts[ii].aux = 2
+                amd_mm_expand_rmw(f, ii, ord, true)
             } else {
                 let vval = isel_to_vgpr32(f, bb, GOP_VREG, ctx.vreg_mir[inst.b], 0)
                 let ii = isel_emit2(f, bb, dop, GOP_VREG, vdst, 0, GOP_VREG, vaddr, 0, GOP_VREG, vval, 0, 0, GMIR_F_IS_DS | GMIR_F_IS_MEM_LD)
                 f.insts[ii].aux = 1
+                amd_mm_expand_rmw(f, ii, ord, true)
             }
         }
     } else {
@@ -1439,9 +1421,11 @@ fn isel_emit_gpu_atomic(ctx: *AmdIselCtx, bb: i64, inst: *IRInst) {
         if addr_is_s {
             let ii = isel_emit3(f, bb, gop, GOP_VREG, vdst, 0, GOP_VREG, vaddr, 0, GOP_VREG, vdata, 0, GOP_VREG, ptr_vr, 0, GMIR_F_GLC | GMIR_F_IS_MEM_LD)
             f.insts[ii].aux = dw
+            amd_mm_expand_rmw(f, ii, ord, false)
         } else {
             let ii = isel_emit2(f, bb, gop, GOP_VREG, vdst, 0, GOP_VREG, vaddr, 0, GOP_VREG, vdata, 0, 0, GMIR_F_GLC | GMIR_F_IS_MEM_LD)
             f.insts[ii].aux = dw
+            amd_mm_expand_rmw(f, ii, ord, false)
         }
         let _u_sz = sz
     }
@@ -3389,23 +3373,19 @@ fn isel_lower_body_inst(ctx: *AmdIselCtx, cur_bb_p: *i64, ir_bb: i64, inst: *IRI
         return
     }
     if op == IROp.GpuBarrier {
+        // amd_memmodel.fsc: @barrier_workgroup() = workgroup release/acquire fences on LDS around s_barrier,
+        // @barrier_workgroup_all() = the same on every address space; @barrier_subgroup() = wavefront fences and
+        // wave_barrier, which put no instruction (a wave's LDS and global accesses stay in order, and the scheduler
+        // moves no memory access across a store).
         let scope = inst.imm & 15
         let mf = inst.imm >> 8
         if scope == GPU_SCOPE_WORKGROUP {
-            isel_emit1(f, bb, AmdOp.S_BARRIER, GOP_NONE, -1, 0, GOP_NONE, 0, 0, mf, 0)
-        } else if mf != 0 {
-            if (mf & GPU_MEM_GLOBAL) != 0 {
-                isel_emit_wait_vm0(f, bb)
-            }
-            isel_emit_wait_lgkm0(f, bb)
+            amd_mm_expand_barrier(f, bb, (mf & GPU_MEM_GLOBAL) == 0, mf)
         }
         return
     }
     if op == IROp.GpuFence {
-        isel_emit_wait_vm0(f, bb)
-        isel_emit_wait_lgkm0(f, bb)
-        isel_emit_wait_vscnt0(f, bb)
-        isel_emit_global_inv_wb(f, bb)
+        amd_mm_expand_fence(f, bb, inst.imm & 15)
         return
     }
     if op == IROp.GpuAtomicAS { isel_emit_gpu_atomic(ctx, bb, inst); return }

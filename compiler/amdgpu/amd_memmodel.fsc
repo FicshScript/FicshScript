@@ -1,0 +1,370 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - AMD memory model
+//
+// A port of LLVM 23.1.5's SIMemoryLegalizer (SIGfx6CacheControl for gfx908/gfx90a/gfx942/gfx950,
+// SIGfx10CacheControl for gfx10/gfx11, SIGfx12CacheControl for gfx12) for the language's atomics, fences and barriers:
+//   - a global atomic is LLVM's syncscope("agent") on addrspace(1), a @shared atomic syncscope("workgroup") on
+//     addrspace(3); both order every address space (no MMRA) across address spaces;
+//   - @atomic_fence(o) is `fence syncscope("agent") o`;
+//   - @barrier_workgroup() is OpenCL's local barrier: workgroup release fence on LDS only (MMRA
+//     amdgpu-synchronize-as = local), s_barrier, workgroup acquire fence on LDS only;
+//   - @barrier_workgroup_all() is HIP's __syncthreads(): the same fences on every address space;
+//   - @barrier_subgroup() is wavefront fences + wave_barrier, which emit no instruction on AMD.
+// The kernel descriptor runs gfx10-gfx12 in WGP mode (COMPUTE_PGM_RSRC1.WGP_MODE = 1) and gfx90a+ without threadgroup
+// split (TG_SPLIT = 0), LLVM's defaults (no cumode, no tgsplit); the rules below are LLVM's for those modes.
+// tools/verify_amd_hsaco.py check 11 re-derives the requirements from the listing tags and checks both modes.
+//
+// Waits are LLVM's soft waits (GMIR_F_SOFT): amd_insert_waits_and_hazards drops each counter that has nothing
+// outstanding, as SIInsertWaitcnts does. A writeback (buffer_wbl2) counts in vmcnt, so the release wait after it stays.
+
+import core.config
+import gpu_ir.state as gpu_ir_state
+import gpu_ra.state as gpu_ra_state
+import amdgpu.isa_tables
+
+// Memory-model tag (GpuMirInst.flags >> GMIR_MM_SHIFT): slot A (bits 0..15) is the tagged instruction's own operation
+// (an atomic access or the s_barrier of a workgroup barrier); slot B (bits 16..31) is a fence whose sequence starts at
+// this instruction (its first instruction, or the instruction after it when the wait pass dropped every instruction of
+// the sequence). Fields: bit 0 valid, bits 1..3 class, bits 4..6 ordering (ATOMIC_*), bit 7 @shared (LDS) access or
+// LDS-only barrier.
+const AMD_MM_LOAD    = 1
+const AMD_MM_STORE   = 2
+const AMD_MM_RMW     = 3
+const AMD_MM_FENCE   = 4
+const AMD_MM_BARRIER = 5
+
+// SIAtomicScope (the reachable ones) and SIAtomicAddrSpace (the reachable bits)
+const AMD_MM_SC_WAVE  = 1
+const AMD_MM_SC_WG    = 2
+const AMD_MM_SC_AGENT = 3
+const AMD_MM_AS_GLOBAL = 1
+const AMD_MM_AS_LDS    = 2
+const AMD_MM_AS_ALL    = 3
+
+// gfx12 cache-control scope immediates (CPol::SCOPE_*)
+const AMD_MM_SCOPE_SE  = 1
+const AMD_MM_SCOPE_DEV = 2
+
+@inline(always)
+fn amd_mm_tag(cls: i64, ord: i64, lds: bool) -> i64 {
+    var t = 1 | (cls << 1) | ((ord & 7) << 4)
+    if lds { t = t | (1 << 7) }
+    return t
+}
+
+@inline(always)
+fn amd_mm_tag_a(flags: i64) -> i64 {
+    return (flags >> GMIR_MM_SHIFT) & 0xFFFF
+}
+
+@inline(always)
+fn amd_mm_tag_b(flags: i64) -> i64 {
+    return (flags >> (GMIR_MM_SHIFT + 16)) & 0xFFFF
+}
+
+@inline(always)
+fn amd_mm_tag_cls(t: i64) -> i64 {
+    return (t >> 1) & 7
+}
+
+@inline(always)
+fn amd_mm_tag_ord(t: i64) -> i64 {
+    return (t >> 4) & 7
+}
+
+@inline(always)
+fn amd_mm_tag_lds(t: i64) -> bool {
+    return ((t >> 7) & 1) != 0
+}
+
+// gfx9/gfx10 layout: vmcnt[3:0] + vmcnt_hi[15:14] (63 = no wait), expcnt[6:4], lgkmcnt[11:8] (gfx10: [13:8]);
+// gfx11: vmcnt[15:10], lgkmcnt[9:4], expcnt[2:0].
+@inline(always)
+fn amd_make_waitcnt(vm: i64, lgkm: i64, exp: i64, isa_gen: i64) -> i64 {
+    if isa_gen == 9 {
+        var lg = lgkm; if lg >= 15 { lg = 15 }
+        return (vm & 15) | ((exp & 7) << 4) | ((lg & 15) << 8) | (((vm >> 4) & 3) << 14)
+    }
+    if isa_gen == 10 {
+        return (vm & 15) | ((exp & 7) << 4) | ((lgkm & 63) << 8) | (((vm >> 4) & 3) << 14)
+    }
+    return ((vm & 63) << 10) | ((lgkm & 63) << 4) | (exp & 7)
+}
+
+// ST.hasGFX940Insts(): gfx942, gfx950
+@inline(always)
+fn amd_mm_gfx940(f: *const GpuMirFn) -> bool {
+    return f.isa_gen == 9 && (f.arch_num == 942 || f.arch_num == 950)
+}
+
+// Where the memory model puts its instructions: appended to a block (fences, barriers: isel emits them in program
+// order), or before / after an instruction already emitted (atomics: Position::BEFORE / Position::AFTER).
+struct AmdMMCursor {
+    f: *GpuMirFn,
+    mode: i64,    // 0 = append to bb, 1 = before anchor, 2 = after anchor (anchor moves to each new instruction)
+    bb: i64,
+    anchor: i64,
+    first: i64,   // first instruction put (-1 = none)
+}
+
+fn amd_mm_put(c: *AmdMMCursor, op: i64, imm: i64, flags: i64) -> i64 {
+    let f = c.f
+    let i = gmir_alloc_inst(f)
+    f.insts[i].op = op
+    f.insts[i].imm = imm
+    f.insts[i].flags = flags
+    if op == AmdOp.S_WAITCNT_VSCNT { f.insts[i].dst_kind = GOP_PHYS_S; f.insts[i].dst = 124 }
+    if c.mode == 0 {
+        gmir_append_inst(f, c.bb, i)
+    } else if c.mode == 1 {
+        gmir_insert_before(f, c.anchor, i)
+    } else {
+        gmir_insert_after(f, c.anchor, i)
+        c.anchor = i
+    }
+    if c.first < 0 { c.first = i }
+    return i
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SICacheControl
+// ---------------------------------------------------------------------------------------------------------------------
+
+// enableLoadCacheBypass (as = the ordering address space). The FLAT cache-policy flags for the load; a DS load has no
+// cache-policy operand, so the caller applies them to global loads only.
+fn amd_mm_load_cpol(f: *const GpuMirFn, scope: i64, as_: i64) -> i64 {
+    if (as_ & AMD_MM_AS_GLOBAL) == 0 { return 0 }
+    let gen = f.isa_gen
+    if gen == 9 {
+        if scope == AMD_MM_SC_AGENT {
+            if amd_mm_gfx940(f) { return GMIR_F_SC1 }
+            return GMIR_F_GLC                                   // L1 MISS_EVICT
+        }
+        if scope == AMD_MM_SC_WG {
+            if amd_mm_gfx940(f) { return GMIR_F_GLC }           // SC0: workgroup scope
+            return 0                                            // gfx90a: GLC only with tgsplit
+        }
+        return 0
+    }
+    if gen == 10 || gen == 11 {
+        if scope == AMD_MM_SC_AGENT {
+            if gen == 10 { return GMIR_F_GLC | GMIR_F_DLC }
+            return GMIR_F_GLC
+        }
+        if scope == AMD_MM_SC_WG { return GMIR_F_GLC }          // WGP mode
+        return 0
+    }
+    // gfx12 setAtomicScope: the encoder writes GLC as scope:SCOPE_DEV
+    if scope == AMD_MM_SC_AGENT { return GMIR_F_GLC }
+    if scope == AMD_MM_SC_WG { gpu_ice("AMD memory model", -1, "gfx12 workgroup-scope global load (SCOPE_SE) is not reachable") }
+    return 0
+}
+
+// enableStoreCacheBypass
+fn amd_mm_store_cpol(f: *const GpuMirFn, scope: i64, as_: i64) -> i64 {
+    if (as_ & AMD_MM_AS_GLOBAL) == 0 { return 0 }
+    if f.isa_gen == 9 {
+        if !amd_mm_gfx940(f) { return 0 }                       // L1 is write-through
+        if scope == AMD_MM_SC_AGENT { return GMIR_F_SC1 }
+        if scope == AMD_MM_SC_WG { return GMIR_F_GLC }          // SC0
+        return 0
+    }
+    if f.isa_gen == 12 {
+        if scope == AMD_MM_SC_AGENT { return GMIR_F_GLC }       // scope:SCOPE_DEV
+        if scope == AMD_MM_SC_WG { gpu_ice("AMD memory model", -1, "gfx12 workgroup-scope global store (SCOPE_SE) is not reachable") }
+    }
+    return 0
+}
+
+// enableRMWCacheBypass (as = the instruction's address space): gfx940 sets SC1 only at system scope, gfx12 sets the
+// scope (the encoder writes GLC as scope:SCOPE_DEV and, on an atomic, th:TH_ATOMIC_RETURN), every other target leaves
+// the cache policy to the returning form (GLC), which isel already sets.
+fn amd_mm_rmw_cpol(f: *const GpuMirFn, scope: i64, as_: i64) -> i64 {
+    if (as_ & AMD_MM_AS_GLOBAL) == 0 { return 0 }
+    if f.isa_gen == 12 && scope == AMD_MM_SC_WG {
+        gpu_ice("AMD memory model", -1, "gfx12 workgroup-scope global atomic (SCOPE_SE) is not reachable")
+    }
+    return 0
+}
+
+// insertWait: soft waits for the counters of the memory operations of kind op (1 = LOAD, 2 = STORE) in address space
+// as_ before the cursor, for ordering at scope.
+fn amd_mm_insert_wait(c: *AmdMMCursor, scope: i64, as_: i64, op: i64, cross: bool) {
+    let f = c.f
+    let gen = f.isa_gen
+    var vm = false
+    var vs = false
+    var lgkm = false
+    if (as_ & AMD_MM_AS_GLOBAL) != 0 {
+        if gen == 9 {
+            if scope == AMD_MM_SC_AGENT { vm = true }           // workgroup: only with tgsplit
+        } else if scope == AMD_MM_SC_AGENT || scope == AMD_MM_SC_WG {
+            // workgroup scope waits in WGP mode (!isCuModeEnabled) for every ordering
+            if (op & 1) != 0 { vm = true }
+            if (op & 2) != 0 { vs = true }
+        }
+    }
+    if (as_ & AMD_MM_AS_LDS) != 0 {
+        if scope == AMD_MM_SC_AGENT || scope == AMD_MM_SC_WG { lgkm = cross }
+    }
+    if gen == 12 {
+        if vm { amd_mm_put(c, AmdOp.S_WAIT_LOADCNT, 0, GMIR_F_SOFT) }
+        if vs { amd_mm_put(c, AmdOp.S_WAIT_STORECNT, 0, GMIR_F_SOFT) }
+        if lgkm { amd_mm_put(c, AmdOp.S_WAIT_DSCNT, 0, GMIR_F_SOFT) }
+        return
+    }
+    if vm || lgkm {
+        var wv: i64 = 63
+        var wl: i64 = 63
+        if vm { wv = 0 }
+        if lgkm { wl = 0 }
+        amd_mm_put(c, AmdOp.S_WAITCNT, amd_make_waitcnt(wv, wl, 7, gen), GMIR_F_SOFT)
+    }
+    if vs { amd_mm_put(c, AmdOp.S_WAITCNT_VSCNT, 0, GMIR_F_SOFT) }
+}
+
+// insertAcquire (as = the ordering address space)
+fn amd_mm_insert_acquire(c: *AmdMMCursor, scope: i64, as_: i64) {
+    if (as_ & AMD_MM_AS_GLOBAL) == 0 { return }
+    let f = c.f
+    let gen = f.isa_gen
+    if gen == 9 {
+        if scope == AMD_MM_SC_AGENT {
+            if amd_mm_gfx940(f) { amd_mm_put(c, AmdOp.BUFFER_INV, 2, 0) }   // sc1
+            else { amd_mm_put(c, AmdOp.BUFFER_WBINVL1_VOL, 0, 0) }
+        }
+        return                                                  // workgroup: only with tgsplit
+    }
+    if gen == 10 || gen == 11 {
+        if scope == AMD_MM_SC_AGENT {
+            amd_mm_put(c, AmdOp.BUFFER_GL1_INV, 0, 0)
+            amd_mm_put(c, AmdOp.BUFFER_GL0_INV, 0, 0)
+        } else if scope == AMD_MM_SC_WG {
+            amd_mm_put(c, AmdOp.BUFFER_GL0_INV, 0, 0)           // WGP mode
+        }
+        return
+    }
+    if scope == AMD_MM_SC_AGENT { amd_mm_put(c, AmdOp.GLOBAL_INV, AMD_MM_SCOPE_DEV, 0) }
+    else if scope == AMD_MM_SC_WG { amd_mm_put(c, AmdOp.GLOBAL_INV, AMD_MM_SCOPE_SE, 0) }
+}
+
+// insertWriteback: gfx90a writes back only at system scope, gfx12.0 only at system scope; gfx940 at agent scope.
+fn amd_mm_insert_writeback(c: *AmdMMCursor, scope: i64, as_: i64) {
+    if (as_ & AMD_MM_AS_GLOBAL) == 0 { return }
+    if amd_mm_gfx940(c.f) && scope == AMD_MM_SC_AGENT { amd_mm_put(c, AmdOp.BUFFER_WBL2, 2, 0) }   // sc1
+}
+
+// insertRelease: writeback, then wait for every earlier load and store
+fn amd_mm_insert_release(c: *AmdMMCursor, scope: i64, as_: i64, cross: bool) {
+    amd_mm_insert_writeback(c, scope, as_)
+    amd_mm_insert_wait(c, scope, as_, 3, cross)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SIMemoryLegalizer::expand*
+// ---------------------------------------------------------------------------------------------------------------------
+
+@inline(always)
+fn amd_mm_scope_of(lds: bool) -> i64 {
+    if lds { return AMD_MM_SC_WG }                              // LDS atomics are clamped to workgroup scope
+    return AMD_MM_SC_AGENT
+}
+
+@inline(always)
+fn amd_mm_instr_as(lds: bool) -> i64 {
+    if lds { return AMD_MM_AS_LDS }
+    return AMD_MM_AS_GLOBAL
+}
+
+fn amd_mm_set_tag_a(f: *GpuMirFn, mi: i64, t: i64) {
+    f.insts[mi].flags = f.insts[mi].flags | (t << GMIR_MM_SHIFT)
+}
+
+fn amd_mm_set_tag_b(f: *GpuMirFn, mi: i64, t: i64) {
+    f.insts[mi].flags = f.insts[mi].flags | (t << (GMIR_MM_SHIFT + 16))
+}
+
+// expandLoad: mi is the emitted atomic load (FLAT or DS); ord is relaxed, acquire or seq_cst.
+fn amd_mm_expand_load(f: *GpuMirFn, mi: i64, ord: i64, lds: bool) {
+    let scope = amd_mm_scope_of(lds)
+    amd_mm_set_tag_a(f, mi, amd_mm_tag(AMD_MM_LOAD, ord, lds))
+    if !lds { f.insts[mi].flags = f.insts[mi].flags | amd_mm_load_cpol(f, scope, AMD_MM_AS_ALL) }
+    if ord == ATOMIC_SEQ_CST {
+        var cb = AmdMMCursor { f: f, mode: 1, bb: -1, anchor: mi, first: -1 }
+        amd_mm_insert_wait(&cb, scope, AMD_MM_AS_ALL, 3, true)
+    }
+    if ord == ATOMIC_ACQUIRE || ord == ATOMIC_SEQ_CST {
+        var ca = AmdMMCursor { f: f, mode: 2, bb: -1, anchor: mi, first: -1 }
+        amd_mm_insert_wait(&ca, scope, amd_mm_instr_as(lds), 1, true)
+        amd_mm_insert_acquire(&ca, scope, AMD_MM_AS_ALL)
+    }
+}
+
+// expandStore: ord is relaxed, release or seq_cst.
+fn amd_mm_expand_store(f: *GpuMirFn, mi: i64, ord: i64, lds: bool) {
+    let scope = amd_mm_scope_of(lds)
+    amd_mm_set_tag_a(f, mi, amd_mm_tag(AMD_MM_STORE, ord, lds))
+    if !lds { f.insts[mi].flags = f.insts[mi].flags | amd_mm_store_cpol(f, scope, AMD_MM_AS_ALL) }
+    if ord == ATOMIC_RELEASE || ord == ATOMIC_SEQ_CST {
+        var cb = AmdMMCursor { f: f, mode: 1, bb: -1, anchor: mi, first: -1 }
+        amd_mm_insert_release(&cb, scope, AMD_MM_AS_ALL, true)
+    }
+}
+
+// expandAtomicCmpxchgOrRmw: every language RMW and CAS returns its old value; a CAS carries its success ordering (the
+// frontend keeps the failure ordering no stronger, so it adds nothing here).
+fn amd_mm_expand_rmw(f: *GpuMirFn, mi: i64, ord: i64, lds: bool) {
+    let scope = amd_mm_scope_of(lds)
+    amd_mm_set_tag_a(f, mi, amd_mm_tag(AMD_MM_RMW, ord, lds))
+    if !lds { f.insts[mi].flags = f.insts[mi].flags | amd_mm_rmw_cpol(f, scope, AMD_MM_AS_GLOBAL) }
+    if ord == ATOMIC_RELEASE || ord == ATOMIC_ACQ_REL || ord == ATOMIC_SEQ_CST {
+        var cb = AmdMMCursor { f: f, mode: 1, bb: -1, anchor: mi, first: -1 }
+        amd_mm_insert_release(&cb, scope, AMD_MM_AS_ALL, true)
+    }
+    if ord == ATOMIC_ACQUIRE || ord == ATOMIC_ACQ_REL || ord == ATOMIC_SEQ_CST {
+        var ca = AmdMMCursor { f: f, mode: 2, bb: -1, anchor: mi, first: -1 }
+        amd_mm_insert_wait(&ca, scope, amd_mm_instr_as(lds), 1, true)   // returning: LOAD
+        amd_mm_insert_acquire(&ca, scope, AMD_MM_AS_ALL)
+    }
+}
+
+// expandAtomicFence for @atomic_fence(ord): agent scope, every address space. Appended to bb; the fence tag goes on
+// the first instruction (an agent-scope fence always puts at least one: a soft wait or a writeback, then the
+// invalidate of an acquire).
+fn amd_mm_expand_fence(f: *GpuMirFn, bb: i64, ord: i64) {
+    var c = AmdMMCursor { f: f, mode: 0, bb: bb, anchor: -1, first: -1 }
+    let scope = AMD_MM_SC_AGENT
+    if ord == ATOMIC_ACQUIRE {
+        amd_mm_insert_wait(&c, scope, AMD_MM_AS_ALL, 3, true)
+    }
+    if ord == ATOMIC_RELEASE || ord == ATOMIC_ACQ_REL || ord == ATOMIC_SEQ_CST {
+        amd_mm_insert_release(&c, scope, AMD_MM_AS_ALL, true)
+    }
+    if ord == ATOMIC_ACQUIRE || ord == ATOMIC_ACQ_REL || ord == ATOMIC_SEQ_CST {
+        amd_mm_insert_acquire(&c, scope, AMD_MM_AS_ALL)
+    }
+    if c.first < 0 { gpu_ice("AMD memory model", -1, "agent-scope fence produced no instruction") }
+    amd_mm_set_tag_b(f, c.first, amd_mm_tag(AMD_MM_FENCE, ord, false))
+}
+
+// A workgroup barrier: `fence syncscope("workgroup") release` (LDS only for @barrier_workgroup()), s_barrier, `fence
+// syncscope("workgroup") acquire`. The fences order across address spaces (their instruction address space is every
+// address space). Returns the s_barrier, which carries the tag (the wait pass splits it on gfx12).
+fn amd_mm_expand_barrier(f: *GpuMirFn, bb: i64, lds_only: bool, mem_flags: i64) -> i64 {
+    var c = AmdMMCursor { f: f, mode: 0, bb: bb, anchor: -1, first: -1 }
+    var as_ = AMD_MM_AS_ALL
+    if lds_only { as_ = AMD_MM_AS_LDS }
+    let scope = AMD_MM_SC_WG
+    amd_mm_insert_release(&c, scope, as_, true)
+    let bi = amd_mm_put(&c, AmdOp.S_BARRIER, mem_flags, 0)
+    amd_mm_set_tag_a(f, bi, amd_mm_tag(AMD_MM_BARRIER, ATOMIC_ACQ_REL, lds_only))
+    amd_mm_insert_wait(&c, scope, as_, 3, true)
+    amd_mm_insert_acquire(&c, scope, as_)
+    return bi
+}

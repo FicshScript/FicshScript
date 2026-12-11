@@ -1094,7 +1094,8 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     # 0. Control, waitcnt, barriers
     if base in ("s_nop", "v_nop", "s_delay_alu", "s_waitcnt", "s_waitcnt_vscnt", "s_waitcnt_depctr",
                 "s_wait_loadcnt", "s_wait_storecnt", "s_wait_dscnt", "s_wait_kmcnt",
-                "s_wait_alu", "s_gl1_inv", "s_dcache_inv", "s_dcache_wb", "global_inv", "s_clause"):
+                "s_wait_alu", "s_gl1_inv", "s_dcache_inv", "s_dcache_wb", "global_inv", "s_clause",
+                "buffer_wbinvl1_vol", "buffer_wbl2", "buffer_inv", "buffer_gl0_inv", "buffer_gl1_inv"):
         w.pc = next_pc
         return
     if base == "s_endpgm" or base == "s_code_end":

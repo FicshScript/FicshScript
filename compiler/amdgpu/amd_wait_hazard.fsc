@@ -13,17 +13,15 @@ import gpu_ra.state as gpu_ra_state
 import gpu_ra.verify as gpu_ra_verify
 import amdgpu.isa_tables
 import amdgpu.amd_hazard
-
-@inline(always)
-fn amd_make_waitcnt(vm: i64, lgkm: i64, exp: i64, isa_gen: i64) -> i64 {
-    if isa_gen == 9 {
-        var lg = lgkm; if lg >= 15 { lg = 15 }
-        return (vm & 15) | ((exp & 7) << 4) | ((lg & 15) << 8) | (((vm >> 4) & 3) << 14)
-    }
-    if isa_gen == 10 {
-        return (vm & 15) | ((exp & 7) << 4) | ((lgkm & 63) << 8) | (((vm >> 4) & 3) << 14)
-    }
-    return ((vm & 63) << 10) | ((lgkm & 63) << 4) | (exp & 7)
+import amdgpu.amd_memmodel
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
 }
 
 fn amd_emit_wait_before(f: *GpuMirFn, anchor: i64, vm: i64, lgkm: i64, ds_only: bool, isa_gen: i64) {
@@ -160,8 +158,67 @@ fn amd_emit_gfx12_wait_before(f: *GpuMirFn, anchor: i64, vm: i64, sm: i64, ds: i
     }
 }
 
+// A block's queues start empty only when every block that can flow into it ended in a branch or s_endpgm, which drain
+// every counter (below). A block entered by falling out of a block without one keeps its soft waits whole.
+fn amd_wait_entry_unknown(f: *GpuMirFn) -> *u8 {
+    let unk = mmap_alloc_buf(f.bb_cnt + 1, sizeof(u8))
+    var b: i64 = 0
+    while b < f.bb_cnt {
+        let t = f.bbs[b].tail
+        var drained = false
+        if t >= 0 {
+            let op = f.insts[t].op
+            drained = (op == AmdOp.S_ENDPGM) || (op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ)
+        }
+        if !drained {
+            if f.bbs[b].succ_cnt >= 1 { unk[f.bbs[b].succ0] = 1u8 }
+            if f.bbs[b].succ_cnt >= 2 { unk[f.bbs[b].succ1] = 1u8 }
+            if b + 1 < f.bb_cnt { unk[b + 1] = 1u8 }
+        }
+        b += 1
+    }
+    return unk
+}
+
+// The memory model's soft wait at idx (amd_memmodel.fsc; LLVM S_WAITCNT_soft and the gfx12 S_WAIT_*_soft, simplified
+// by SIInsertWaitcnts): keep only the counters with something outstanding. Returns false when nothing is left; the
+// caller then removes the wait. gfx9 counts stores in vmcnt too.
+fn amd_soft_wait_relax(f: *GpuMirFn, idx: i64, isa_gen: i64, vm_cnt: i64, vs_cnt: i64, km_cnt: i64, ds_cnt: i64,
+                       inv_pending: bool) -> bool {
+    let op = f.insts[idx].op
+    if op == AmdOp.S_WAITCNT {
+        let imm_w = f.insts[idx].imm
+        var want_vm = false
+        var want_lgkm = false
+        if isa_gen == 9 || isa_gen == 10 {
+            want_vm = ((imm_w & 15) | (((imm_w >> 14) & 3) << 4)) == 0
+            want_lgkm = ((imm_w >> 8) & 15) == 0
+        } else {
+            want_vm = ((imm_w >> 10) & 63) == 0
+            want_lgkm = ((imm_w >> 4) & 63) == 0
+        }
+        var vm_out = vm_cnt > 0
+        if isa_gen == 9 { vm_out = vm_cnt > 0 || vs_cnt > 0 }
+        let keep_vm = want_vm && vm_out
+        let keep_lgkm = want_lgkm && km_cnt > 0
+        if !keep_vm && !keep_lgkm { return false }
+        var wv: i64 = 63
+        var wl: i64 = 63
+        if keep_vm { wv = 0 }
+        if keep_lgkm { wl = 0 }
+        f.insts[idx].imm = amd_make_waitcnt(wv, wl, 7, isa_gen)
+        return true
+    }
+    if op == AmdOp.S_WAITCNT_VSCNT || op == AmdOp.S_WAIT_STORECNT { return vs_cnt > 0 }
+    if op == AmdOp.S_WAIT_LOADCNT { return vm_cnt > 0 || inv_pending }
+    if op == AmdOp.S_WAIT_DSCNT { return ds_cnt > 0 }
+    if op == AmdOp.S_WAIT_KMCNT { return km_cnt > 0 }
+    return true
+}
+
 fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
     let serial = (g_gpu_sched_mode == GPU_SCHED_SERIAL)
+    let entry_unk = amd_wait_entry_unknown(f)
 
     var b: i64 = 0
     while b < f.bb_cnt {
@@ -182,6 +239,8 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
         var vm_cnt:   i64 = 0
 
         var vs_cnt: i64 = 0
+        var inv_pending = false     // gfx12 global_inv outstanding (loadcnt, writes no VGPR)
+        let soft_ok = !serial && entry_unk[b] == 0u8
         var trans_vreg: i64 = -1
         var trans_age: i64 = 99
         var valu_sgpr_mask: u64 = 0u64
@@ -200,6 +259,22 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
             }
 
             let is_branch_or_end = (op == AmdOp.S_ENDPGM) || (op >= AmdOp.S_BRANCH && op <= AmdOp.S_CBRANCH_EXECNZ)
+
+            // Memory-model soft waits: drop the counters with nothing outstanding (SIInsertWaitcnts). A dropped wait
+            // that starts a fence's sequence hands the fence tag to the next instruction.
+            if (f.insts[idx].flags & GMIR_F_SOFT) != 0 {
+                f.insts[idx].flags = f.insts[idx].flags & (~GMIR_F_SOFT)
+                if soft_ok && !amd_soft_wait_relax(f, idx, isa_gen, vm_cnt, vs_cnt, km_cnt, ds_cnt, inv_pending) {
+                    let tb = amd_mm_tag_b(f.insts[idx].flags)
+                    if tb == 0 || (nxt >= 0 && amd_mm_tag_b(f.insts[nxt].flags) == 0) {
+                        if tb != 0 { amd_mm_set_tag_b(f, nxt, tb) }
+                        gmir_unlink_inst(f, idx)
+                        idx = nxt; continue
+                    }
+                    // a second fence tag right behind: keep this one's (now needless) wait as written
+                }
+                if isa_gen == 9 && op == AmdOp.S_WAITCNT && (f.insts[idx].imm & 0xC00F) == 0 { vs_cnt = 0 }
+            }
 
             // Wait counters already emitted manually by RA spill/trap are preserved and shrink queues
             if op == AmdOp.S_WAITCNT {
@@ -228,6 +303,7 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
             }
             if op == AmdOp.S_WAIT_LOADCNT {
                 amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, f.insts[idx].imm)
+                if f.insts[idx].imm == 0 { inv_pending = false }
                 idx = nxt; continue
             }
             if op == AmdOp.S_WAIT_KMCNT {
@@ -240,29 +316,19 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
             }
 
             if op == AmdOp.S_BARRIER {
-                var want_vm = 63
-                var want_km = 63
-                var want_ds = 63
-                var want_vs = false
-                if (f.insts[idx].imm & GPU_MEM_GLOBAL) != 0 {
-                    if vm_cnt > 0 || serial { want_vm = 0 }
-                    if vs_cnt > 0 || serial { want_vs = true }
-                    if km_cnt > 0 || serial { want_km = 0 }
-                    if ds_cnt > 0 || serial { want_ds = 0 }
-                } else {
-                    if isa_gen == 12 { want_ds = 0 }
-                    else { want_km = 0 }
-                }
-                if want_vs { amd_emit_vscnt_before(f, idx, 0, isa_gen); vs_cnt = 0 }
-                if isa_gen == 12 {
-                    amd_emit_gfx12_wait_before(f, idx, want_vm, want_km, want_ds)
-                    if want_vm < 63 { amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, want_vm) }
-                    if want_km < 63 { amd_queue_shrink(&km_regs[0], &km_kinds[0], &km_w[0], &km_cnt, want_km) }
-                    if want_ds < 63 { amd_queue_shrink(&ds_regs[0], &ds_kinds[0], &ds_w[0], &ds_cnt, want_ds) }
-                } else if want_vm < 63 || want_km < 63 {
-                    amd_emit_wait_before(f, idx, want_vm, want_km, (f.insts[idx].imm & GPU_MEM_GLOBAL) == 0, isa_gen)
-                    if want_vm < 63 { amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, want_vm) }
-                    if want_km < 63 { amd_queue_shrink(&km_regs[0], &km_kinds[0], &km_w[0], &km_cnt, want_km) }
+                // The memory model put the barrier's release waits before it (amd_mm_expand_barrier). SIInsertWaitcnts
+                // adds a full drain on a target without FeatureBackOffBarrier (gfx908 here): an exception while the
+                // wave waits at the barrier must not find memory operations outstanding.
+                if f.arch_num == 908 {
+                    var want_vm: i64 = 63
+                    var want_km: i64 = 63
+                    if vm_cnt > 0 || vs_cnt > 0 { want_vm = 0 }
+                    if km_cnt > 0 { want_km = 0 }
+                    if want_vm < 63 || want_km < 63 {
+                        amd_emit_wait_before(f, idx, want_vm, want_km, false, isa_gen)
+                        if want_vm < 63 { amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, 0); vs_cnt = 0 }
+                        if want_km < 63 { amd_queue_shrink(&km_regs[0], &km_kinds[0], &km_w[0], &km_cnt, 0) }
+                    }
                 }
                 if isa_gen == 12 {
                     f.insts[idx].op = AmdOp.S_BARRIER_SIGNAL
@@ -274,6 +340,34 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
                 }
                 idx = nxt; continue
             }
+
+            // Cache-control ops of the memory model. buffer_wbl2 counts in vmcnt (its release wait must see it finish);
+            // gfx12 global_inv counts in loadcnt but writes no VGPR; SIInsertWaitcnts puts vmcnt(0) before the L1/GL0/GL1
+            // invalidates when loads are outstanding.
+            if op == AmdOp.BUFFER_WBL2 {
+                if vm_cnt >= 15 {
+                    amd_emit_wait_before(f, idx, 13, 63, false, isa_gen)
+                    amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, 13)
+                }
+                vm_kinds[vm_cnt] = GOP_NONE; vm_regs[vm_cnt] = -1; vm_w[vm_cnt] = 0
+                vm_cnt += 1
+                idx = nxt; continue
+            }
+            if op == AmdOp.GLOBAL_INV {
+                inv_pending = true
+                idx = nxt; continue
+            }
+            if op == AmdOp.BUFFER_WBINVL1_VOL || op == AmdOp.BUFFER_GL0_INV || op == AmdOp.BUFFER_GL1_INV {
+                var ld_out = vm_cnt > 0
+                if isa_gen == 9 { ld_out = vm_cnt > 0 || vs_cnt > 0 }
+                if ld_out {
+                    amd_emit_wait_before(f, idx, 0, 63, false, isa_gen)
+                    amd_queue_shrink(&vm_regs[0], &vm_kinds[0], &vm_w[0], &vm_cnt, 0)
+                    if isa_gen == 9 { vs_cnt = 0 }
+                }
+                idx = nxt; continue
+            }
+            if op == AmdOp.BUFFER_INV { idx = nxt; continue }
 
             // 1. Precise FIFO waitcnt check against pending queues or BB exit
             var need_vm: i64 = 63
@@ -292,7 +386,9 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
                     need_ds = amd_queue_hit_wait(&ds_regs[0], &ds_kinds[0], &ds_w[0], ds_cnt, &f.insts[idx], f.wave_size)
                 }
                 need_vm = amd_queue_hit_wait(&vm_regs[0], &vm_kinds[0], &vm_w[0], vm_cnt, &f.insts[idx], f.wave_size)
-                if (f.insts[idx].flags & GMIR_F_GLC) != 0 && vs_cnt > 0 { need_vs = true }
+                // a GLC access outside the memory model (the trap record's claim and publish) drains the stores
+                // before it; a language atomic's ordering is the memory model's
+                if (f.insts[idx].flags & GMIR_F_GLC) != 0 && vs_cnt > 0 && amd_mm_tag_a(f.insts[idx].flags) == 0 { need_vs = true }
             }
 
             if isa_gen == 12 {
@@ -439,5 +535,6 @@ fn amd_insert_waits_and_hazards(f: *GpuMirFn, isa_gen: i64) {
         }
         b += 1
     }
+    sys_munmap(entry_unk, align_up(f.bb_cnt + 1, 4096))
     amd_hz_run(f)
 }
