@@ -17,7 +17,7 @@
 #      bits (no 64-bit @shared atomics on Vulkan 1.1), fences and barriers compile for Vulkan 1.1 and 1.3, and
 #      spirv-val accepts every module.
 #   2. A seq_cst load is Acquire, a seq_cst store Release, a failing release compare-exchange Relaxed; under the Vulkan
-#      memory model (Vulkan 1.2+) every @shared atomic is Volatile, and nothing else is.
+#      memory model (Vulkan 1.2+) every @shared atomic and every atomic load is Volatile, and nothing else is.
 #   3. Live RADV, Vulkan 1.2, 1.3 and 1.4 with the validation layer, and lavapipe, Vulkan 1.3: the litmus kernels of
 #      g8_litmus.fsc pass every message (a few spins that give up before the producer runs are only noted).
 
@@ -133,7 +133,7 @@ for ver in ("1.3", "1.1"):
                 sem.append(consts[args[4]])
             n += 1
             ordb = sem[0] & (ACQ | REL | ACQREL)
-            want_vol = ver != "1.1" and name.startswith("s")
+            want_vol = ver != "1.1" and (name.startswith("s") or kind == "ld")
             if any(bool(s & VOL) != want_vol for s in sem):
                 errs.append(f"Vulkan {ver} {name}: Volatile {'missing' if want_vol else 'set'} ({[hex(s) for s in sem]})")
             if name.endswith("_ld_seq_cst") and ordb != ACQ:
@@ -145,7 +145,7 @@ for ver in ("1.3", "1.1"):
 if errs:
     sys.exit("FAIL: SPIR-V atomic semantics:\n  " + "\n  ".join(errs[:20]))
 print(f"  ok: {n} atomics: seq_cst loads Acquire, seq_cst stores Release, failing release compare-exchanges Relaxed; "
-      f"@shared atomics Volatile under the Vulkan memory model, nothing else Volatile")
+      f"@shared atomics and atomic loads Volatile under the Vulkan memory model, nothing else Volatile")
 PY
 fi
 
