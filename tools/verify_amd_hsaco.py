@@ -15,6 +15,8 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
      rejecting any potentially uninitialized register read (catches bugs like s33 in div_loop).
   4. With --require-watchdog: verifies every loop SCC has a watchdog counter + s_endpgm abort path.
   5. No operand llvm-objdump marks as an invalid register for the target (odd-aligned VGPR tuples on gfx90a+).
+  6. GFX9 store-data hazard: no VALU writes the data VGPRs of a preceding >64-bit FLAT/global/scratch store or
+     atomic within the wait states the target needs (1 on gfx908/gfx90a, 2 on gfx940+).
 """
 
 import argparse
@@ -515,8 +517,71 @@ def watchdog_sgpr(mcpu: str) -> str:
     return f"s{(102 if mcpu.startswith('gfx9') else 106) - 9}"
 
 
+# GFX9 store-data hazard, as LLVM's GCNHazardRecognizer (createsVALUHazard / checkVALUHazardsHelper): a FLAT, global
+# or scratch store or atomic whose data operand is wider than 64 bits still reads that data after it issues, so a VALU
+# that writes any of those VGPRs needs this many wait states after the store (s_nop N = N + 1, any other instruction
+# 1). gfx10+ has no such hazard. ficshc emits no MUBUF/MTBUF/MIMG stores.
+STORE_DATA_HAZARD_WAITS = {"gfx908": 1, "gfx90a": 1, "gfx940": 2, "gfx941": 2, "gfx942": 2, "gfx950": 2}
+VTUPLE_RE = re.compile(r"^v\[(\d+):(\d+)\]")
+
+
+def store_data_vgprs(ins):
+    """VGPRs of the >64-bit data operand of a FLAT/global/scratch store or atomic (empty if none)."""
+    mn = ins["mnem"]
+    if not mn.startswith(("global_", "scratch_", "flat_")) or ("_store_" not in mn and "_atomic_" not in mn):
+        return set()
+    # vaddr and an atomic's return value are at most 64 bits; the data operand is the only wider tuple
+    for o in split_operands(ins["ops"]):
+        m = VTUPLE_RE.match(o.strip())
+        if m and int(m.group(2)) - int(m.group(1)) >= 2:
+            return set(range(int(m.group(1)), int(m.group(2)) + 1))
+    return set()
+
+
+def inst_wait_states(ins):
+    if ins["mnem"] == "s_nop":
+        ops = split_operands(ins["ops"])
+        return (int(ops[0], 0) if ops else 0) + 1
+    return 1
+
+
+def check_store_data_hazards(fn_name: str, bbs, reachable, need: int):
+    """Every path from a hazard store to a VALU writing its data VGPRs has at least `need` wait states."""
+    def since(b, pos, vregs, ws):
+        # wait states from the nearest hazard store overlapping vregs before position pos of block b (every path)
+        insts = bbs[b]["insts"]
+        i = pos - 1
+        while i >= 0:
+            if store_data_vgprs(insts[i]) & vregs:
+                return ws
+            ws += inst_wait_states(insts[i])
+            if ws >= need:
+                return need
+            i -= 1
+        best = need
+        for p in bbs[b]["preds"]:
+            if p in reachable:
+                best = min(best, since(p, len(bbs[p]["insts"]), vregs, ws))
+        return best
+
+    errors = []
+    for b in sorted(reachable):
+        for pos, ins in enumerate(bbs[b]["insts"]):
+            if not ins["mnem"].startswith("v_"):
+                continue
+            vdefs = {r for k, r in ins["defs"] if k == "v"}
+            if not vdefs:
+                continue
+            ws = since(b, pos, vdefs, 0)
+            if ws < need:
+                errors.append(f"{fn_name} @ 0x{ins['addr']:x}: '{ins['mnem']} {ins['ops']}' overwrites the data of a "
+                              f">64-bit store {ws} wait state(s) after it (needs {need})")
+    if errors:
+        raise ValueError("store-data hazard:\n  " + "\n  ".join(errors[:10]))
+
+
 def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool,
-                  wd_sgpr: str = "s97"):
+                  wd_sgpr: str = "s97", store_hazard_waits: int = 0):
     if not insts:
         raise ValueError(f"{fn_name}: empty instruction stream")
     if abi_info and insts[0]["addr"] != abi_info["entry_vaddr"]:
@@ -591,6 +656,9 @@ def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_wat
     if uninit_errors:
         raise ValueError("\n  " + "\n  ".join(uninit_errors[:10]))
 
+    if store_hazard_waits > 0:
+        check_store_data_hazards(fn_name, bbs, reachable, store_hazard_waits)
+
     sccs = tarjan_sccs(bbs, reachable)
     if require_watchdog and sccs:
         for scc in sccs:
@@ -642,7 +710,7 @@ def main():
     seen_mfma = False
     for fn_name, insts in funcs.items():
         verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose,
-                      watchdog_sgpr(mcpu))
+                      watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
         for ins in insts:
             if ins["mnem"].startswith("v_wmma_f32_16x16x16_f16"):
                 seen_wmma = True
