@@ -12,7 +12,9 @@
 # a work-item: a workgroup smaller than the wave fed garbage fragment lanes and lost rows of D, and several waves
 # raced on an in-place accumulator (c == d), each adding A * B again. Subgroup 0 now runs it alone, with EXEC = all
 # lanes (a whole-wave region); the other waves skip it. NVIDIA (SASS and PTX) had the same race and ran HMMA /
-# mma.sync with partial warps; warp 0 now runs it, and a workgroup without a full warp uses the per-element loop.
+# mma.sync with partial warps; warp 0 now runs it, and a workgroup without a full warp uses the per-element loop. On
+# Vulkan 1.4 subgroup 0 runs the cooperative-matrix ops, and the runtime launches such a module only with a workgroup X
+# that is a multiple of the subgroup size.
 #
 #   1. tests/gpu/k6_coop_wg.fsc and its wave64 form (every kernel subgroup_size = 64) compile for
 #      gfx908/90a/942/950/1030/1101/1200 at -O0 and -O2, with and without --gpu-watchdog; verify_amd_hsaco --listing
@@ -32,6 +34,16 @@
 #   7. PTX (sm_70/75/80/90): mma.sync only in kernels with a full warp 0, and tools/sim_nv_ptx.py (a PTX interpreter;
 #      there is no ptxas here) gets every kernel exact. Before (7e8596e), sm_80: a partial warp reaches mma.sync in
 #      cw16, cw48, cw4x4 and cwdyn (undefined on hardware), and cw64/96/128/16x6 are wrong (warps race on c == d).
+#   8. SPIR-V: the vulkan1.3 and vulkan1.4 modules pass spirv-val; in each Vulkan 1.4 module the one cooperative-matrix
+#      multiply sits in the block entered on SubgroupId == 0; the 1.3 modules use no cooperative matrix.
+#   9. Live Vulkan with the validation layer (hardware, then lavapipe). A Vulkan 1.4 cooperative-matrix module needs a
+#      workgroup X that is a multiple of the subgroup size (VUID-VkPipelineShaderStageCreateInfo-module-08987); for an X
+#      that is not, the runtime (1) asks for a subgroup size that divides X, else (2) runs the bundle's Vulkan 1.3
+#      module, else (3) returns GPU_ERR_CONFIG (-6) with a message; FICSH_GPU_DEBUG=1 notes (1) and (2). The path each
+#      kernel must take follows from the device's subgroup sizes (the "k6 caps" line); checked for vulkan:1.3,1.4 and
+#      vulkan:1.4-only builds, with @kernel(subgroup_size = 32), with subgroup size control hidden
+#      (FICSH_TEST_VK_HIDE=sgctrl) and at Vulkan 1.3; validation clean. Before (7e8596e), RADV 1.4: 08987 for 7 kernels
+#      and cw16, cw48 and cw4x4 wrong.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -321,6 +333,149 @@ for sm in (70, 75, 80, 90):
         assert not bad, f"PTX sm_{sm} {kn} ({wx}x{wy}): {len(bad)} wrong, e.g. [{bad[0]}] d {gd[bad[0]]} out {go[bad[0]]} != {ref[bad[0]]}"
 print(f"  ok: PTX sm_70/75/80/90: mma.sync only where a full warp 0 exists; {len(R.COOP_WG_KERNELS)} kernels exact in tools/sim_nv_ptx.py")
 PY
+
+# 8. SPIR-V: valid; on Vulkan 1.4 the cooperative-matrix multiply runs under SubgroupId == 0
+if gpu_tool spirv "G7 spirv-val / spirv-dis"; then
+    for v in 1.3 1.4; do
+        d="$WORK/spv$v"
+        mkdir -p "$d"
+        "$FICSHC" -O2 -I "$ROOT" --gpu=vulkan:$v --gpu-emit-only --gpu-emit-dir="$d" "$SRC" 2> "$d/err.txt" > /dev/null ||
+            fail "k6_coop_wg.fsc does not compile for vulkan:$v: $(head -n 3 "$d/err.txt")"
+        for f in "$d"/*.spv; do
+            spirv-val --target-env vulkan$v "$f" > "$d/val.txt" 2>&1 || fail "spirv-val vulkan$v $(basename "$f"): $(head -c 600 "$d/val.txt")"
+            spirv-dis "$f" -o "${f%.spv}.dis"
+        done
+    done
+    python3 -I - "$WORK" << 'PY'
+import glob, os, re, sys
+work = sys.argv[1]
+n = 0
+for f in sorted(glob.glob(os.path.join(work, "spv1.3", "*.dis"))):
+    assert "OpCooperativeMatrix" not in open(f).read(), f"{f}: Vulkan 1.3 module uses cooperative matrices"
+for f in sorted(glob.glob(os.path.join(work, "spv1.4", "*.dis"))):
+    lines = [l.strip() for l in open(f)]
+    m = [re.match(r"OpDecorate (%\S+) BuiltIn SubgroupId$", l) for l in lines]
+    sg_var = next(x.group(1) for x in m if x)
+    loads = {l.split()[0] for l in lines if re.match(rf"%\S+ = OpLoad %\S+ {re.escape(sg_var)}$", l)}
+    is0 = {l.split()[0] for l in lines
+           if re.match(r"%\S+ = OpIEqual %\S+ (%\S+) %uint_0$", l) and l.split()[4] in loads}
+    mul = [i for i, l in enumerate(lines) if "OpCooperativeMatrixMulAddKHR" in l]
+    assert len(mul) == 1, f"{f}: {len(mul)} cooperative-matrix multiplies"
+    lab = next(lines[j].split()[0] for j in range(mul[0], -1, -1) if lines[j].endswith("= OpLabel"))
+    br = [l for l in lines if l.startswith("OpBranchConditional ") and l.split()[2] == lab]
+    assert len(br) == 1 and br[0].split()[1] in is0, f"{f}: the multiply's block {lab} is not entered on SubgroupId == 0: {br}"
+    for j in range(mul[0], len(lines)):  # the block ends without leaving subgroup 0's branch early
+        if lines[j].startswith(("OpBranch ", "OpReturn", "OpKill", "OpUnreachable", "OpBranchConditional")):
+            assert lines[j].startswith("OpBranch "), f"{f}: {lines[j]}"
+            break
+    n += 1
+print(f"  ok: spirv-val (vulkan1.3, vulkan1.4); {n} Vulkan 1.4 kernels multiply only under SubgroupId == 0")
+PY
+fi
+
+# 9. live Vulkan: the subgroup size, Vulkan 1.3 fallback and GPU_ERR_CONFIG order for workgroups whose X is not a
+#    multiple of the subgroup size, with the validation layer on (and with subgroup size control hidden)
+python3 -I - "$SRC" "$WORK/k6_sg32.fsc" << 'PY'
+import sys
+s = open(sys.argv[1]).read()
+n1, n2 = s.count("])\nfn cw"), s.count("@kernel\nfn cwdyn")
+assert n1 == 8 and n2 == 1, (n1, n2)
+s = s.replace("])\nfn cw", "], subgroup_size = 32)\nfn cw").replace("@kernel\nfn cwdyn", "@kernel(subgroup_size = 32)\nfn cwdyn")
+open(sys.argv[2], "w").write(s)
+PY
+vk_check() { # vk_check <what> <out> <err> <has 1.3 module: 0|1> <required subgroup size: 0 or N>
+    python3 -I - "$@" << 'PY'
+import re, sys
+what, out, err, has13, req = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", int(sys.argv[5])
+o = open(out, errors="replace").read()
+e = open(err, errors="replace").read()
+X = {"cw16": 16, "cw32": 32, "cw48": 48, "cw64": 64, "cw96": 96, "cw128": 128, "cw16x6": 16, "cw4x4": 4, "cwdyn": 80}
+m = re.search(r"^k6 caps api=1\.(\d+) sg=(\d+) min=(\d+) max=(\d+) sgctrl=(\d) coop=(\d)$", o, re.M)
+assert m, f"{what}: no caps line: {o[:400]}"
+api, sg, mn, mx, ctrl, coop = (int(x) for x in m.groups())
+res = {k: (int(rc), int(bad)) for k, rc, bad in re.findall(r"^k6 (\w+) wg=\S+ rc=(-?\d+) bad=(\d+)", o, re.M)}
+assert set(res) == set(X), f"{what}: kernels {sorted(res)}"
+size_note = dict(re.findall(r"note: kernel '(\w+)' workgroup X \d+ .*running it with (\d+)-lane subgroups", e))
+old_note = set(re.findall(r"note: kernel '(\w+)' workgroup X \d+ .*running its Vulkan 1\.3 module", e))
+rejected = set(re.findall(r"@gpu_launch rejected: kernel '(\w+)' workgroup \S+ grid \S+: workgroup X \d+ is not a multiple", e))
+
+def plan(x):
+    """What the runtime must do with a Vulkan 1.4 cooperative-matrix module (std/gpu.fsc gpu_vk_coop_x_fit)."""
+    if req:
+        if not ((ctrl and mn <= req <= mx) or mn == req == mx):
+            return ("unsupported", 0)
+        eff = req
+    else:
+        eff = mx if ctrl and mx > sg else sg
+    if x % eff == 0:
+        return ("direct", 0)
+    if not req and ctrl:
+        s = mx
+        while s >= mn and s > 0:
+            if x % s == 0:
+                return ("size", s)
+            s //= 2
+    return ("older", 0)
+
+seen = {}
+for k, x in X.items():
+    rc, bad = res[k]
+    p, s = plan(x) if (coop and api >= 4) else ("older" if has13 else "none", 0)
+    tag = {"direct": "cooperative matrices", "size": "another subgroup size", "older": "Vulkan 1.3 module",
+           "unsupported": "GPU_ERR_UNSUPPORTED", "none": "GPU_ERR_UNSUPPORTED"}[p]
+    if p == "older" and not has13:
+        tag = "GPU_ERR_CONFIG"
+    seen[tag] = seen.get(tag, 0) + 1
+    if p == "unsupported" or p == "none":
+        assert rc == -4, f"{what} {k}: rc {rc}, want GPU_ERR_UNSUPPORTED"
+        continue
+    if p == "older" and not has13:
+        assert rc == -6 and k in rejected, f"{what} {k} (X {x}): rc {rc}, want GPU_ERR_CONFIG with its message"
+        continue
+    assert rc == 0 and bad == 0, f"{what} {k} (X {x}, {p}): rc {rc} bad {bad}"
+    assert k not in rejected
+    if p == "size":
+        assert size_note.get(k) == str(s), f"{what} {k}: want the {s}-lane note, got {size_note.get(k)}"
+    else:
+        assert k not in size_note, f"{what} {k}: unexpected size note"
+    if p == "older" and coop and api >= 4:
+        assert k in old_note, f"{what} {k}: no Vulkan 1.3 module note"
+    else:
+        assert k not in old_note, f"{what} {k}: unexpected Vulkan 1.3 module note"
+print(f"  ok: {what}: subgroup {sg} ({mn}..{mx}, size control {ctrl}, cooperative matrix {coop}): " +
+      ", ".join(f"{v} {k}" for k, v in sorted(seen.items())))
+PY
+}
+vk_run() { # vk_run <what> <binary> <has13> <req> <env...>
+    local what="$1" bin="$2" has13="$3" req="$4"
+    shift 4
+    set +e
+    env "$@" FICSH_GPU_VK_VALIDATE=1 FICSH_GPU_DEBUG=1 timeout 120 "$bin" > "$WORK/vk.out" 2> "$WORK/vk.err"
+    set -e
+    gpu_vk_val_clean "$what" "$WORK/vk.out" "$WORK/vk.err" || exit 1
+    vk_check "$what" "$WORK/vk.out" "$WORK/vk.err" "$has13" "$req" || fail "$what: $(head -c 900 "$WORK/vk.out")"
+}
+if gpu_has vulkan "G7 live hardware Vulkan with validation" validate; then
+    for s in k6:"$SRC":0 k6_sg32:"$WORK/k6_sg32.fsc":32; do
+        n="${s%%:*}"; r="${s##*:}"; f="${s#*:}"; f="${f%:*}"
+        "$FICSHC" -O2 -I "$ROOT" --gpu=vulkan:1.3,vulkan:1.4 "$f" -o "$WORK/${n}_b" 2> "$WORK/build.err" ||
+            fail "$n vulkan:1.3,vulkan:1.4 build: $(head -n 3 "$WORK/build.err")"
+        "$FICSHC" -O2 -I "$ROOT" --gpu=vulkan:1.4 "$f" -o "$WORK/${n}_a" 2> "$WORK/build.err" ||
+            fail "$n vulkan:1.4 build: $(head -n 3 "$WORK/build.err")"
+        vk_run "$n vulkan:1.3+1.4 on Vulkan 1.4" "$WORK/${n}_b" 1 "$r" FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.4
+        vk_run "$n vulkan:1.4 only on Vulkan 1.4" "$WORK/${n}_a" 0 "$r" FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.4
+    done
+    gpu_vk_hide_layer "$WORK/layer" || exit 1
+    vk_run "k6 vulkan:1.3+1.4, size control hidden" "$WORK/k6_b" 1 0 $GPU_VK_HIDE_ENV FICSH_TEST_VK_HIDE=sgctrl \
+        FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.4
+    vk_run "k6 vulkan:1.4 only, size control hidden" "$WORK/k6_a" 0 0 $GPU_VK_HIDE_ENV FICSH_TEST_VK_HIDE=sgctrl \
+        FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.4
+    vk_run "k6 vulkan:1.3+1.4 on Vulkan 1.3" "$WORK/k6_b" 1 0 FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VERSION=1.3
+fi
+if gpu_has lavapipe "G7 live lavapipe with validation" validate; then
+    [ -x "$WORK/k6_b" ] || "$FICSHC" -O2 -I "$ROOT" --gpu=vulkan:1.3,vulkan:1.4 "$SRC" -o "$WORK/k6_b"
+    vk_run "k6 vulkan:1.3+1.4 on lavapipe" "$WORK/k6_b" 1 0 FICSH_GPU_BACKEND=lavapipe FICSH_GPU_VK_VERSION=1.4
+fi
 
 gpu_summary
 echo "PASS: test_g7_coop_collective.sh (G7)"
