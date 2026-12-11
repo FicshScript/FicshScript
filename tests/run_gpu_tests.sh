@@ -106,6 +106,7 @@ SUITE=(
     "g6a-amd-hazards:$ROOT/tests/gpu/test_g6a_amd_hazards.sh $FICSHC"
     "k2-wave64:$ROOT/tests/gpu/test_k2_wave64.sh $FICSHC"
     "g6b-amd-wwm:$ROOT/tests/gpu/test_g6b_amd_wwm.sh $FICSHC"
+    "g6b-skip-msg:$ROOT/tests/gpu/test_g6b_skip_msg.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
