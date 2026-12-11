@@ -3325,8 +3325,11 @@ fn gpu_vk_note_sz(st: *GpuRtState, bundle: *const u8, kid: i64) {
 }
 
 @allow(mem_all)
-fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
+fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, pick_sg: i64, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
     // wg_x/y/z come from gpu_rt_resolve_geometry: the kernel's fixed workgroup, else cfg.workgroup with defaults.
+    // pick_sg is the subgroup size gpu_vk_launch chose (gpu_vk_pick_sg_size, or gpu_vk_coop_x_fit): 0 keeps the
+    // driver's default. The choice depends only on the kernel, its workgroup X and the device, so the cache key
+    // (bundle, kernel, workgroup) still names one pipeline.
     let fixed_wx = gpu_rd32(meta, 32)
     let key_wy = wg_y
     let key_wz = wg_z
@@ -3354,9 +3357,6 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
     let flags       = gpu_rd32(meta, 20)
     let is_ssbo     = (flags & 2u32) != 0u32
     let ssbo_cnt    = ((flags >> 8u32) & 0xFFu32) as i64
-    let pick_sg     = gpu_vk_pick_sg_size(gpu_rd32(meta, 52), (flags & 8u32) != 0u32, st.vk_sg_size,
-                                          st.vk_min_sg_size, st.vk_max_sg_size, st.vk_has_sg_ctrl != 0,
-                                          gpu_rd32(meta, 8) <= 12u32)
     if pick_sg < 0 { return GPU_ERR_UNSUPPORTED }
     let req_sg_size = pick_sg as u32
 
@@ -3757,10 +3757,109 @@ fn gpu_vk_report_missing_caps(st: *GpuRtState, bundle: *const u8, kid: i64) {
     }
 }
 
+// Why gpu_vk_coop_x_fit cannot pick another subgroup size for a cooperative-matrix module (`req`: its meta +52).
+fn gpu_vk_coop_x_why(st: *GpuRtState, req: u32) {
+    if req > 0u32 {
+        gpu_eprint("the kernel requires that size with @kernel(subgroup_size)")
+    } else if st.vk_has_sg_ctrl != 0 {
+        gpu_eprint("no subgroup size the device can be asked for divides it")
+    } else {
+        gpu_eprint("the device has no subgroup size control")
+    }
+}
+
+// K6: a module whose @coop_mma uses cooperative matrices (meta flag 4, Vulkan 1.4) runs only with a workgroup X that is
+// a multiple of the subgroup size (VUID-VkPipelineShaderStageCreateInfo-module-08987); subgroup 0 then is a full
+// subgroup. For a launch whose X is not, in this order: (1) a subgroup size the device can be asked for that divides X
+// (not when the kernel requires its own @kernel(subgroup_size = N)); (2) the kernel's module for an older Vulkan
+// version in the bundle, whose @coop_mma is a per-element loop (*meta_p becomes it); (3) GPU_ERR_CONFIG with a message.
+// (1) and (2) print a note under FICSH_GPU_DEBUG=1. Returns the subgroup size to request (0: the driver's default),
+// -1 for GPU_ERR_CONFIG, -2 for GPU_ERR_UNSUPPORTED (the older module's own subgroup needs cannot be met).
+@allow(mem_all)
+fn gpu_vk_coop_x_fit(st: *GpuRtState, bundle: *const u8, kid: i64, meta_p: **const u8, g: *const GpuGeom, pick_sg: i64) -> i64 {
+    let meta = *meta_p
+    let req = gpu_rd32(meta, 52)
+    let le64 = (gpu_rd32(meta, 20) & 8u32) != 0u32
+    var eff = st.vk_sg_size
+    if pick_sg > 0 { eff = pick_sg as u32 }
+    else if req > 0u32 { eff = req }
+    else if st.vk_has_sg_ctrl != 0 && gpu_rd32(meta, 8) > 12u32 && st.vk_max_sg_size > eff {
+        // A SPIR-V 1.6 module without a requested size may run with any size the device allows: X must suit the largest.
+        eff = st.vk_max_sg_size
+        if le64 && eff > 64u32 { eff = 64u32 }
+    }
+    if eff == 0u32 || g.wx % eff == 0u32 { return pick_sg }
+    if req == 0u32 && st.vk_has_sg_ctrl != 0 {
+        var sz = st.vk_max_sg_size
+        if le64 && sz > 64u32 { sz = 64u32 }
+        while sz >= st.vk_min_sg_size && sz > 0u32 {
+            if g.wx % sz == 0u32 {
+                if gpu_dbg_on() {
+                    gpu_eprint("[ficsh-gpu vulkan] note: kernel '")
+                    gpu_eprint_kernel_name(bundle, kid)
+                    gpu_eprint("' workgroup X ")
+                    gpu_eprint_u64(g.wx as u64)
+                    gpu_eprint(" is not a multiple of the ")
+                    gpu_eprint_u64(eff as u64)
+                    gpu_eprint("-lane subgroup its cooperative matrices would run on; running it with ")
+                    gpu_eprint_u64(sz as u64)
+                    gpu_eprint("-lane subgroups\n")
+                }
+                return sz as i64
+            }
+            sz = sz / 2u32
+        }
+    }
+    let alt = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver, st.vk_caps_lo,
+                                        st.vk_caps_hi & ~GPU_CAP_HI_COOP_MATRIX_KHR)
+    if alt != null && (gpu_rd32(alt, 20) & 4u32) == 0u32 {
+        let alt_sg = gpu_vk_pick_sg_size(gpu_rd32(alt, 52), (gpu_rd32(alt, 20) & 8u32) != 0u32, st.vk_sg_size,
+                                         st.vk_min_sg_size, st.vk_max_sg_size, st.vk_has_sg_ctrl != 0,
+                                         gpu_rd32(alt, 8) <= 12u32)
+        if alt_sg < 0 {
+            gpu_vk_report_sg_size(st, bundle, kid, gpu_rd32(alt, 52))
+            return -2
+        }
+        if gpu_dbg_on() {
+            gpu_eprint("[ficsh-gpu vulkan] note: kernel '")
+            gpu_eprint_kernel_name(bundle, kid)
+            gpu_eprint("' workgroup X ")
+            gpu_eprint_u64(g.wx as u64)
+            gpu_eprint(" is not a multiple of the ")
+            gpu_eprint_u64(eff as u64)
+            gpu_eprint("-lane subgroup its cooperative matrices need, and ")
+            gpu_vk_coop_x_why(st, req)
+            gpu_eprint("; running its Vulkan 1.")
+            gpu_eprint_u64((gpu_rd32(alt, 8) % 10u32) as u64)
+            gpu_eprint(" module, whose @coop_mma does not use cooperative matrices\n")
+        }
+        *meta_p = alt
+        return alt_sg
+    }
+    gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
+    gpu_eprint_kernel_name(bundle, kid)
+    gpu_eprint("' workgroup ")
+    gpu_rt_eprint_dim3(g.wx, g.wy, g.wz)
+    gpu_eprint(" grid ")
+    gpu_rt_eprint_dim3(g.gx, g.gy, g.gz)
+    gpu_eprint(": workgroup X ")
+    gpu_eprint_u64(g.wx as u64)
+    gpu_eprint(" is not a multiple of the ")
+    gpu_eprint_u64(eff as u64)
+    gpu_eprint("-lane subgroup that @coop_mma's cooperative matrices need on Vulkan 1.4 (")
+    gpu_vk_coop_x_why(st, req)
+    gpu_eprint("), and the bundle has no module for an older Vulkan version (build with --gpu=vulkan:1.3 as well, or use a workgroup X that is a multiple of ")
+    gpu_eprint_u64(eff as u64)
+    gpu_eprint(") (backend=")
+    gpu_eprint(gpu_rt_backend_tag(st))
+    gpu_eprint("); returning GPU_ERR_CONFIG\n")
+    return -1
+}
+
 @allow(mem_all)
 fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
-    let meta = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver, st.vk_caps_lo, st.vk_caps_hi)
+    var meta = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver, st.vk_caps_lo, st.vk_caps_hi)
     if meta == null {
         gpu_vk_report_missing_caps(st, bundle, kid)
         return GPU_ERR_UNSUPPORTED
@@ -3771,12 +3870,18 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
     if grc != GPU_OK { return grc }
 
     let flags0  = gpu_rd32(meta, 20)
-    let pick_sg = gpu_vk_pick_sg_size(gpu_rd32(meta, 52), (flags0 & 8u32) != 0u32, st.vk_sg_size,
+    var pick_sg = gpu_vk_pick_sg_size(gpu_rd32(meta, 52), (flags0 & 8u32) != 0u32, st.vk_sg_size,
                                       st.vk_min_sg_size, st.vk_max_sg_size, st.vk_has_sg_ctrl != 0,
                                       gpu_rd32(meta, 8) <= 12u32)
     if pick_sg < 0 {
         gpu_vk_report_sg_size(st, bundle, kid, gpu_rd32(meta, 52))
         return GPU_ERR_UNSUPPORTED
+    }
+    if (flags0 & 4u32) != 0u32 {
+        let fit = gpu_vk_coop_x_fit(st, bundle, kid, &meta, &geom, pick_sg)
+        if fit == -2 { return GPU_ERR_UNSUPPORTED }
+        if fit < 0 { return GPU_ERR_CONFIG }
+        pick_sg = fit
     }
     let lim_rc = gpu_rt_check_limits(st, bundle, kid, meta, &geom, gpu_rd32(meta, 64) as u64, 0u64, pick_sg as u32, 0u64)
     if lim_rc != GPU_OK { return lim_rc }
@@ -3784,7 +3889,7 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
     var pl_h: u64 = 0u64
     var pipe_h: u64 = 0u64
     var dsl_h: u64 = 0u64
-    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, geom.wx, geom.wy, geom.wz, &pl_h, &pipe_h, &dsl_h)
+    let prc = gpu_vk_get_pipeline(st, bundle, meta, kid, geom.wx, geom.wy, geom.wz, pick_sg, &pl_h, &pipe_h, &dsl_h)
     if prc != GPU_OK { return prc }
 
     let pc_size  = gpu_rd32(meta, 16) as i64
