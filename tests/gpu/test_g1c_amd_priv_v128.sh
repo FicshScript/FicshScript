@@ -8,7 +8,8 @@
 
 # G1c: 16-byte private (scratch) loads and stores on AMD. A u32x4/f32x4 value in private memory (a union, an array
 # of vectors, a vector local whose address is taken) is loaded with one scratch_load_b128 (dwordx4 on gfx9/gfx10)
-# and stored as two 8-byte halves. Before, every access of more than 8 bytes used the 8-byte opcodes: loads left
+# and stored with one scratch_store_b128 (two 8-byte halves until G1d modelled the GFX9 store-data hazard; see
+# test_g1d_amd_store_hazard.sh). Before, every access of more than 8 bytes used the 8-byte opcodes: loads left
 # the upper two VGPRs undefined (the post-RA machine-code check failed with an internal error, e.g. for
 # F6_spv_union_unaligned on every amd:* target) and stores wrote 8 bytes or fewer (silent wrong code, e.g. arr_v).
 #
