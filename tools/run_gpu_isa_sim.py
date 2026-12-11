@@ -349,8 +349,17 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
 
 
 def test_vk_caps_mma(ficshc, backend, tgt, tmp):
-    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p2b_vk_caps.fsc"),
-                        os.path.join(tmp, f"p2b_{tgt}"))
+    src = os.path.join(ROOT, "tests/gpu/p2b_vk_caps.fsc")
+    if backend == "amd" and tgt.startswith("gfx9"):
+        # k_sg_rotate_dot requires subgroup_size = 32, which CDNA (64-lane waves only) cannot run: its build skips the
+        # kernel. Simulate the kernel with the one subgroup size CDNA has.
+        with open(src, encoding="utf-8") as f:
+            text = f.read()
+        assert text.count("subgroup_size = 32") == 1
+        src = os.path.join(tmp, f"p2b_vk_caps_{tgt}_sg64.fsc")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(text.replace("subgroup_size = 32", "subgroup_size = 64"))
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", src, os.path.join(tmp, f"p2b_{tgt}"))
     mem = make_mem(backend)
     p_trap = mem.alloc(64, tag="trap")
 
@@ -484,6 +493,148 @@ def test_subgroup_votes(ficshc, backend, tgt, tmp):
         assert got[base + 7] == exp_hf, f"{tgt} has[{g}]={got[base+7]} != {exp_hf}"
 
 
+def wave64_ref_ops():
+    """Expected w64_ops outputs (tests/gpu/k2_wave64.fsc): 24 i32 slots and 4 u64 slots per thread, 2 subgroups of 64."""
+    want_i, want_u = [], []
+    for g in range(128):
+        sb, l = (g // 64) * 64, g % 64
+        val = lambda k: (k % 64) * 3 - 50 + (k // 64) * 5
+        vals = [val(sb + k) for k in range(64)]
+        uv = [v + 100 + (1 << 32) for v in vals]
+        v = vals[l]
+        row = [1 if l == 0 else 0, 1, 1, 0x55555555, 0x55555555, vals[0], vals[45], vals[(l + 1) % 64],
+               vals[(l + 33) % 64], vals[l ^ 1], vals[l ^ 32], vals[l - 2 if l >= 2 else l],
+               vals[l + 3 if l + 3 < 64 else l], vals[l + 40 if l + 40 < 64 else l], vals[(l + 37) % 64],
+               sum(vals), min(vals), max(vals), sum(vals[:l + 1]), sum(vals[:l]),
+               min(vals[1::2]) if l & 1 else -777, sum(vals[32:]) if l >= 32 else -777,
+               sum(vals[k] for k in range(0, l + 1, 3)) if l % 3 == 0 else -777, v]
+        want_i += row
+        want_u += [sum(uv), min(uv), max(uv), sum(uv[:l])]
+    return want_i, want_u
+
+
+def wave64_ref_div(data):
+    out, c0, c1 = [], 0, 0
+    for i in range(128):
+        lane = i & 63
+        acc = data[i & 255]
+        k = 0
+        while k < (lane % 7) + (lane >> 5) * 3:
+            acc = (acc * 3 + k) & 0xFFFFFFFF if (acc & 1) == 0 else acc ^ (k << 4)
+            if lane >= 48 and k == 2:
+                break
+            k += 1
+        if lane >= 32:
+            c0 = (c0 + (acc & 0xFF)) & 0xFFFFFFFF
+            if (lane & 3) == 1:
+                c1 = max(c1, acc)
+        out.append((acc + 64 * 0x10000) & 0xFFFFFFFF)
+    return out, [c0, c1, 64, 0xFFFFFFFF]
+
+
+def wave64_ref_mask(i, n, reps, data):
+    x = 0
+    for k in range(60):
+        x ^= (n * (2 * k + 3) + 0xF000000000000000 + (k << 40) + 7 * k + 1) & 0xFFFFFFFFFFFFFFFF
+    acc = i
+    for r in range(reps + (i & 3) + ((i >> 5) & 1) * 2):
+        acc = (acc * 3 + data[(i + r) & 1023]) & 0xFFFFFFFF
+        if (acc & 1) == 0:
+            acc ^= 0x5555
+    return (acc + ((x ^ (x >> 32)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+W64_KERNELS = ("w64_ops", "w64_ballot", "w64_div", "w64_mask", "w64_mma", "w64_mma_cap")
+
+
+def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
+    """tests/gpu/k2_wave64.fsc (@kernel(subgroup_size = 64)): AMD only (NVIDIA builds skip every kernel). RDNA runs
+    the kernels wave64 (half-wave LDS permutes joined by v_permlane64_b32 on gfx11+, by an LDS exchange on gfx10)."""
+    bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/k2_wave64.fsc"),
+                        os.path.join(tmp, f"{tag}_{tgt}"), extra_flags)
+    _cpu, ks = sim_amd_hsaco.parse_hsaco(bpath)
+    for kn in W64_KERNELS:
+        assert ks[kn]["wave_size"] == 64, f"{tgt} {kn}: kernel descriptor says wave{ks[kn]['wave_size']}"
+    mem = make_mem(backend)
+    p_trap = mem.alloc(64, tag="trap")
+
+    p_oi = mem.alloc(128 * 24 * 4, tag="out_i")
+    p_ou = mem.alloc(128 * 4 * 8, tag="out_u")
+    p_mt = mem.alloc(16, tag="meta")
+    run_bin(backend, bpath, "w64_ops", (1, 1, 1), (128, 1, 1), mem,
+            pack_slice(p_oi, 128 * 24) + pack_slice(p_ou, 128 * 4) + pack_slice(p_mt, 4), trap_addr=p_trap, has_traps=True)
+    meta = struct.unpack("<3I", mem.read_bytes(p_mt, 12))
+    assert meta == (64, 2, 2), f"{tgt} w64_ops: subgroup size / counts {meta} != (64, 2, 2)"
+    got_i = struct.unpack(f"<{128 * 24}i", mem.read_bytes(p_oi, 128 * 24 * 4))
+    got_u = struct.unpack(f"<{128 * 4}Q", mem.read_bytes(p_ou, 128 * 4 * 8))
+    want_i, want_u = wave64_ref_ops()
+    for k in range(128 * 24):
+        assert got_i[k] == (want_i[k] if want_i[k] < 0x80000000 else want_i[k] - (1 << 32)), \
+            f"{tgt} w64_ops thread {k // 24} slot {k % 24}: {got_i[k]} != {want_i[k]}"
+    for k in range(128 * 4):
+        assert got_u[k] == want_u[k], f"{tgt} w64_ops thread {k // 4} u64 slot {k % 4}: {got_u[k]} != {want_u[k]}"
+
+    p_b = mem.alloc(64 * 8 * 8, tag="ballot")
+    run_bin(backend, bpath, "w64_ballot", (1, 1, 1), (64, 1, 1), mem, pack_slice(p_b, 512), trap_addr=p_trap, has_traps=True)
+    got_b = struct.unpack("<512Q", mem.read_bytes(p_b, 512 * 8))
+    eb = sum(1 << k for k in range(64) if (k & 1) == 0 or k == 41)
+    for g in range(64):
+        want = [64, g, eb, 33, bin(eb & ((1 << g) - 1)).count("1"), 37, 62, 2]
+        assert list(got_b[g * 8:g * 8 + 8]) == want, f"{tgt} w64_ballot thread {g}: {got_b[g * 8:g * 8 + 8]} != {want}"
+
+    data = [(i * 2654435761) & 0xFFFFFFFF for i in range(1024)]
+    p_data = mem.alloc(1024 * 4, struct.pack("<1024I", *data), tag="data")
+    p_dv = mem.alloc(128 * 4, tag="div")
+    p_ct = mem.alloc(16, struct.pack("<4I", 0, 0, 0, 0), tag="ctr")
+    run_bin(backend, bpath, "w64_div", (1, 1, 1), (128, 1, 1), mem,
+            pack_slice(p_dv, 128) + pack_slice(p_ct, 4) + pack_slice(p_data, 1024), trap_addr=p_trap, has_traps=True)
+    want_dv, want_ct = wave64_ref_div(data)
+    assert list(struct.unpack("<128I", mem.read_bytes(p_dv, 512))) == want_dv, f"{tgt} w64_div outputs"
+    assert list(struct.unpack("<4I", mem.read_bytes(p_ct, 16))) == want_ct, f"{tgt} w64_div atomics"
+
+    p_mk = mem.alloc(64 * 4, tag="mask")
+    run_bin(backend, bpath, "w64_mask", (1, 1, 1), (64, 1, 1), mem,
+            pack_slice(p_mk, 64) + pack_slice(p_data, 1024) + struct.pack("<II", 7, 5), trap_addr=p_trap, has_traps=True)
+    got_mk = struct.unpack("<64I", mem.read_bytes(p_mk, 256))
+    for i in range(64):
+        assert got_mk[i] == wave64_ref_mask(i, 7, 5, data), f"{tgt} w64_mask[{i}]"
+
+    af = [((r * 2 + c) % 5) * 0.5 - 0.5 for r in range(16) for c in range(16)]
+    bf = [((c + r * 3) % 4) * 0.5 for r in range(16) for c in range(16)]
+    hc = [(r * 3 + c) * 0.125 for r in range(16) for c in range(16)]
+    pa = mem.alloc(512, struct.pack("<256H", *[f32_to_f16_simple(v) for v in af]), tag="mma_a")
+    pb = mem.alloc(512, struct.pack("<256H", *[f32_to_f16_simple(v) for v in bf]), tag="mma_b")
+    pc = mem.alloc(1024, struct.pack("<256f", *hc), tag="mma_c")
+    pd = mem.alloc(1024, tag="mma_d")
+    run_bin(backend, bpath, "w64_mma", (1, 1, 1), (64, 1, 1), mem, struct.pack("<QQQQ", pa, pb, pc, pd),
+            trap_addr=p_trap, has_traps=True)
+    want_d = [hc[r * 16 + c] + sum(af[r * 16 + k] * bf[k * 16 + c] for k in range(16)) for r in range(16) for c in range(16)]
+    got_d = struct.unpack("<256f", mem.read_bytes(pd, 1024))
+    for k in range(256):
+        assert abs(got_d[k] - want_d[k]) < 0.02, f"{tgt} w64_mma[{k // 16},{k % 16}] {got_d[k]} != {want_d[k]}"
+
+    # w64_mma_cap: the same under max_regs = 32, with 10 live u64 values rotated around it 5 times
+    m64 = 0xFFFFFFFFFFFFFFFF
+    d64 = [((k * 0x9E3779B97F4A7C15) ^ (k << 17) ^ 0xDEADBEEF) & m64 for k in range(256)]
+    p_d64 = mem.alloc(256 * 8, struct.pack("<256Q", *d64), tag="cap_data")
+    p_x = mem.alloc(64 * 8, tag="cap_out")
+    pd2 = mem.alloc(1024, tag="cap_d")
+    run_bin(backend, bpath, "w64_mma_cap", (1, 1, 1), (64, 1, 1), mem,
+            struct.pack("<QQQQ", pa, pb, pc, pd2) + pack_slice(p_x, 64) + pack_slice(p_d64, 256) + struct.pack("<I", 5),
+            trap_addr=p_trap, has_traps=True)
+    got_d = struct.unpack("<256f", mem.read_bytes(pd2, 1024))
+    for k in range(256):
+        assert abs(got_d[k] - want_d[k]) < 0.02, f"{tgt} w64_mma_cap[{k // 16},{k % 16}] {got_d[k]} != {want_d[k]}"
+    got_x = struct.unpack("<64Q", mem.read_bytes(p_x, 512))
+    for i in range(64):
+        x = [d64[(i + k) & 255] for k in range(10)]
+        for _ in range(5):
+            t = x[0]
+            x = [(x[1] * 3 + x[9]) & m64, x[2], x[3] ^ x[8], x[4], (x[5] + x[7]) & m64, x[6], x[7], x[8], x[9], t ^ x[6]]
+        want = (x[0] + x[1] * 3 + (x[2] ^ x[3]) + x[4] * 5 + x[5] + (x[6] ^ x[7]) + x[8] * 7 + x[9]) & m64
+        assert got_x[i] == want, f"{tgt} w64_mma_cap out[{i}] 0x{got_x[i]:x} != 0x{want:x}"
+
+
 def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
     flags = []
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
@@ -507,7 +658,8 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
 
 
 def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
-    """The eight suites for one target. Each target compiles into its own subdirectories, so targets run in parallel."""
+    """The eight suites for one target (nine on AMD). Each target compiles into its own subdirectories, so targets run
+    in parallel."""
     test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
     test_sgemm_tiled(ficshc, backend, tgt, tmp)
     test_scan_hist(ficshc, backend, tgt, tmp)
@@ -516,6 +668,9 @@ def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str
     test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
     test_subgroup_votes(ficshc, backend, tgt, tmp)
     test_fma_scalar(ficshc, backend, tgt, fma_src, tmp)
+    if backend == "amd":
+        test_wave64(ficshc, backend, tgt, tmp)
+        return f"[SIM PASS] {backend}:{tgt:14s} (9/9 numerical & safety suites: 0 mismatches)"
     return f"[SIM PASS] {backend}:{tgt:14s} (8/8 numerical & safety suites: 0 mismatches)"
 
 
@@ -546,7 +701,7 @@ def main() -> int:
         if args.jobs <= 1:
             for backend, tgt in work:
                 print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
-                total_runs += 8
+                total_runs += 9 if backend == "amd" else 8
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
@@ -558,7 +713,7 @@ def main() -> int:
                         for other in futs:
                             other.cancel()
                         return 1
-                    total_runs += 8
+                    total_runs += 9 if b == "amd" else 8
 
     print(f"ALL_ISA_SIM_OK: {total_runs} target x suite runs passed with 0 mismatches")
     return 0

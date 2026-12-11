@@ -142,7 +142,7 @@ fn sgswap(out: []global u64, data: []const global u64, n: u32) {{
     out[i] = ({sg_x}) + acc + a * 7u64 + b * 3u64 + c + d * 11u64 + e + data[i & 255u32]
 }}
 
-@kernel(workgroup = [64, 1, 1], subgroup_size = 32, max_regs = 32)
+@kernel(workgroup = [64, 1, 1], max_regs = 32)
 fn mma_cap(a: *const global u16, b: *const global u16, c: *const global f32, d: *global f32, out: []global u64,
            data: []const global u64, n: u32) {{
     let i = @global_id_x()

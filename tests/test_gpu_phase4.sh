@@ -23,11 +23,15 @@ if gpu_tool llvm "Cat 1-2 gen_amd_isa.py --verify-llvm-mc and CDNA verification"
     python3 "$ROOT/tools/gen_amd_isa.py" --check --verify-llvm-mc
     echo "  ok: Cat 1 gen_amd_isa.py --check --verify-llvm-mc passed"
 
-    # 2. All 4 AMD CDNA targets (gfx908, gfx90a, gfx942, gfx950) + MFMA + offset folding + watchdog
+    # 2. All 4 AMD CDNA targets (gfx908, gfx90a, gfx942, gfx950) + MFMA + offset folding + watchdog.
+    # k_sg_rotate_dot requires subgroup_size = 32, which CDNA (64-lane waves only) cannot run: build it with the one
+    # subgroup size CDNA has.
+    sed 's/subgroup_size = 32/subgroup_size = 64/' "$ROOT/tests/gpu/p2b_vk_caps.fsc" > "$TMP/p2b_vk_caps_sg64.fsc"
+    grep -q "subgroup_size = 64" "$TMP/p2b_vk_caps_sg64.fsc"
     for t in gfx908 gfx90a gfx942 gfx950; do
         sub="$TMP/cdna_$t"
         mkdir -p "$sub" "$sub/sg" "$sub/tr"
-        "$FICSHC" -O2 --gpu="amd:$t" --gpu-watchdog=1000000 --gpu-emit-only --gpu-emit-dir="$sub" "$ROOT/tests/gpu/p2b_vk_caps.fsc"
+        "$FICSHC" -O2 --gpu="amd:$t" --gpu-watchdog=1000000 --gpu-emit-only --gpu-emit-dir="$sub" "$TMP/p2b_vk_caps_sg64.fsc"
         extra="--require-watchdog"
         if [ "$t" != "gfx908" ]; then extra="$extra --require-mfma"; fi
         python3 "$ROOT/tools/verify_amd_hsaco.py" $extra "$sub/k_sg_rotate_dot.hsaco" >/dev/null

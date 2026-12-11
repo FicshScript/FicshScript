@@ -14,18 +14,21 @@
 # joining a soft clause that overwrites its own address (gfx9 XNACK), an SGPR/EXEC write while a VMEM or LDS access
 # still reads it and an LDS access after a branch that follows a VMEM access or the reverse (gfx1010-gfx1013), a VALU
 # reading a TRANS result (gfx1100-gfx1103), and SGPRs read by a VALU after an uncommitted SALU or VALU write (gfx12).
+# hz_w64 requires 64-lane subgroups (K2: wave64 on RDNA); on gfx11 its divergent loop reads VGPRs written on both sides
+# of an EXEC change (VALU partial forwarding) and rewrites SGPR pairs a VALU read as a lane mask (VALU mask write).
 #
-#   1. The kernels compile at -O0/-O2 for gfx908/90a/942/950/1010/1030/1100/1101/1151/1200; verify_amd_hsaco --listing
-#      passes every code object (check 9 finds no hazard).
+#   1. The kernels compile at -O0/-O2 for gfx908/90a/942/950/1010/1030/1100/1101/1151/1200 (hz_w64 as wave64 on every
+#      target); verify_amd_hsaco --listing passes every code object (check 9 finds no hazard).
 #   2. Taking each hazard instruction out (or shortening an s_nop by one wait state) makes check 9 report each rule
 #      the kernels expose on each target; each instruction only the port inserts is needed where it is.
 #   3. verify_amd_hsaco rejects code objects with one such instruction patched out, naming the rule.
 #   4. With llc 23.1.x: for every ported rule (also those no kernel here reaches: vmem-sgpr, div_fmas, trans forwarding,
 #      DOT write-after-write, MFMA-MFMA, the 64-bit shift bug, SMEM-to-vector write, WMMA, gfx11 wave64 partial
-#      forwarding and mask write), check 9 agrees with what llc inserts.
-#   5. hz_lds, hz_rl, hz_dot and hz_trans run exactly in the simulator on gfx908/942/1010/1101/1200 (-O0/-O2); the
-#      simulator has no timing, so it shows the inserted instructions change no result, not the hazards themselves.
-#   6. Live gfx1101 (ROCr): hz_trans and hz_lds match the host.
+#      forwarding and mask write, also a mask-write wait LLVM merges into a later SGPR write's wait), check 9 agrees
+#      with what llc inserts.
+#   5. hz_lds, hz_rl, hz_dot, hz_trans and hz_w64 run exactly in the simulator on gfx908/942/1010/1101/1200 (-O0/-O2);
+#      the simulator has no timing, so it shows the inserted instructions change no result, not the hazards themselves.
+#   6. Live gfx1101 (ROCr): hz_trans, hz_lds and hz_w64 (wave64) match the host.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -164,6 +167,36 @@ fn hz_clause(a: *global u32, b: *global u32, c: *global u32, pa: PtrArgs, sa: SA
     dst_ip[i] = ip
 }
 
+// 64-lane subgroups: divergent loops and branches (EXEC changes between VALU writes and reads), 64-bit lane masks in
+// SGPR pairs rewritten right after a VALU reads them, a cross-half shuffle and a reduction after reconvergence
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn hz_w64(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    let lane = @subgroup_lane()
+    var acc: u32 = data[i & 255u32]
+    var k: u32 = 0u32
+    let trips = (lane % 7u32) + (lane >> 5u32) * 3u32
+    while k < trips {
+        if (acc & 1u32) == 0u32 { acc = acc * 3u32 + k } else { acc = acc ^ (k << 4u32) }
+        if lane >= 48u32 && k == 2u32 { break }
+        k += 1u32
+    }
+    let b = @subgroup_ballot((acc & 2u32) != 0u32)
+    out[i] = acc + @subgroup_shuffle_xor(acc, 32u32) * 7u32 + (b >> 32u64) as u32 + @subgroup_add(1u32) * 0x10000u32
+}
+
+fn w64_acc(lane: u32, d: u32) -> u32 {
+    var acc = d
+    var k: u32 = 0u32
+    let trips = (lane % 7u32) + (lane >> 5u32) * 3u32
+    while k < trips {
+        if (acc & 1u32) == 0u32 { acc = acc * 3u32 + k } else { acc = acc ^ (k << 4u32) }
+        if lane >= 48u32 && k == 2u32 { break }
+        k += 1u32
+    }
+    return acc
+}
+
 fn fbits(k: u32, salt: u32) -> u32 {
     // the bits of a positive normal f32 value over a wide exponent range
     let e = 97u32 + ((k * 7u32 + salt) % 60u32)
@@ -239,6 +272,29 @@ fn main() -> i64 {
             bad += 1
         }
     }
+    let pd = heap_alloc(256 * 4); defer heap_free(pd)
+    let hd = (pd as *u32)[0..256]
+    for k in 0..256 { hd[k] = ((k * 2654435761) & 0xFFFFFFFF) as u32 }
+    var dd = gpu_alloc[u32](&dev, 256); defer gpu_free(&dev, &dd)
+    if gpu_upload(&q, &dd, hd) != GPU_OK { return 2 }
+    let rc3 = @gpu_launch(&q, cfg, hz_w64, gpu_slice(&dl), gpu_const_slice(&dd))
+    if rc3 != GPU_OK { io_print("hz_w64 launch rc="); io_print_i64(rc3); io_println(""); return 3 }
+    if gpu_download(&q, hl, &dl) != GPU_OK { return 4 }
+    for g in 0..2 {
+        var ball: u64 = 0u64
+        for l in 0..64 {
+            if (w64_acc(l as u32, hd[(g * 64 + l) & 255]) & 2u32) != 0u32 { ball = ball | (1u64 << (l as u64)) }
+        }
+        for l in 0..64 {
+            let a = w64_acc(l as u32, hd[(g * 64 + l) & 255])
+            let x = w64_acc((l ^ 32) as u32, hd[(g * 64 + (l ^ 32)) & 255])
+            let want = a + x * 7u32 + (ball >> 32u64) as u32 + 64u32 * 0x10000u32
+            if hl[g * 64 + l] != want {
+                if bad < 4 { io_print("hz_w64 lane "); io_print_i64(g * 64 + l); io_print(": "); io_print_i64(hl[g * 64 + l] as i64); io_println("") }
+                bad += 1
+            }
+        }
+    }
     if bad != 0 { return 1 }
     io_println("ok")
     return 0
@@ -258,7 +314,7 @@ for o in O0 O2; do
             fail "g6a.fsc did not compile (-$o, $t): $(grep -v '^===\|^BB\|^    ' "$d/err.txt" | head -n 3)"
     done
 done
-echo "  ok: 7 kernels compile for $TARGETS (-O0/-O2)"
+echo "  ok: 8 kernels compile for $TARGETS (-O0/-O2)"
 
 if gpu_tool llvm "verify_amd_hsaco / check 9 / simulator G6a checks"; then
     for o in O0 O2; do
@@ -276,6 +332,9 @@ if gpu_tool llvm "verify_amd_hsaco / check 9 / simulator G6a checks"; then
     done
     EXPECT="$EXPECT,gfx1010:vmem-to-scalar-write,gfx1010:lds-branch-vmem-war,gfx1100:valu-trans-use"
     EXPECT="$EXPECT,gfx1101:valu-trans-use,gfx1200:sgpr-read-hazard"
+    for t in gfx1100 gfx1101 gfx1151; do
+        EXPECT="$EXPECT,$t:valu-partial-forwarding,$t:valu-mask-write"
+    done
     python3 -I "$ROOT/tests/gpu/g6a_hazard_lib.py" mutate "$ROOT/tools" "$EXPECT" \
         "$WORK"/O2/*/hz_lds.hsaco "$WORK"/O0/*/hz_lds.hsaco
 
@@ -289,6 +348,9 @@ if gpu_tool llvm "verify_amd_hsaco / check 9 / simulator G6a checks"; then
     p gfx1010 hz_lds lds-branch-vmem-war 's_waitcnt_vscnt null, 0x0' 's_and_saveexec_b32 .*'
     p gfx1101 hz_trans valu-trans-use 's_waitcnt_depctr 0xf9f'
     p gfx1200 hz_lds sgpr-read-hazard 's_wait_alu 0xf19f'
+    p gfx1101 hz_w64 valu-partial-forwarding 's_waitcnt_depctr 0xf9f'
+    p gfx1101 hz_w64 valu-mask-write 's_waitcnt_depctr 0xf19f' 'v_cmp_ne_u32_e64 .*'
+    p gfx1101 hz_w64 valu-mask-write 's_waitcnt_depctr 0xff9e' 's_mov_b32 s[0-9]+, .*'
 
     # 5. simulator
     python3 -I - "$ROOT/tools" "$ROOT/tests/gpu" "$WORK" "$SIM_TARGETS" << 'PY'
@@ -325,6 +387,20 @@ want_d = []
 for k in range(N):
     d0 = dot4(dx[k], dy[k], k)
     want_d.append((dot4(d0, dy[k], dx[k]) + d0 * 3) & 0xFFFFFFFF)
+hd = [(k * 2654435761) & 0xFFFFFFFF for k in range(256)]
+def w64_acc(lane, acc):
+    trips, k = (lane % 7) + (lane >> 5) * 3, 0
+    while k < trips:
+        acc = (acc * 3 + k) & 0xFFFFFFFF if (acc & 1) == 0 else acc ^ (k << 4)
+        if lane >= 48 and k == 2:
+            break
+        k += 1
+    return acc
+want_w = []
+for g in range(2):
+    accs = [w64_acc(l, hd[(g * 64 + l) & 255]) for l in range(64)]
+    ball = sum(1 << l for l in range(64) if accs[l] & 2)
+    want_w += [(accs[l] + accs[l ^ 32] * 7 + (ball >> 32) + 64 * 0x10000) & 0xFFFFFFFF for l in range(64)]
 a0 = [(k * 0x9E3779B97F4A7C15) & M64 for k in range(N)]
 b0 = [(k * 0xC2B2AE3D27D4EB4F + 5) & M64 for k in range(N)]
 
@@ -364,6 +440,14 @@ for o in ("O0", "O2"):
         if got != want_d:
             i = [k for k in range(N) if got[k] != want_d[k]][0]
             errs.append(f"-{o} {t} hz_dot: out[{i}] = 0x{got[i]:08x}, want 0x{want_d[i]:08x}")
+        mem = S.SimMemory(high_addr=True)
+        pd = mem.alloc(4 * 256, struct.pack("<256I", *hd), tag="data")
+        po = mem.alloc(4 * N, b"\xEE" * (4 * N), tag="out")
+        run(h, "hz_w64", [R.pack_slice(po, N), R.pack_slice(pd, 256)], mem, md)
+        got = list(struct.unpack(f"<{N}I", mem.read_bytes(po, 4 * N)))
+        if got != want_w:
+            i = [k for k in range(N) if got[k] != want_w[k]][0]
+            errs.append(f"-{o} {t} hz_w64: out[{i}] = 0x{got[i]:08x}, want 0x{want_w[i]:08x}")
         for sel in (0, 1):
             mem = S.SimMemory(high_addr=True)
             pa = mem.alloc(8 * N, struct.pack(f"<{N}Q", *a0), tag="a")
@@ -378,7 +462,7 @@ for o in ("O0", "O2"):
 if errs:
     print("FAIL: " + "\n      ".join(errs[:8]), file=sys.stderr)
     sys.exit(1)
-print(f"  ok: hz_trans, hz_lds, hz_dot and hz_rl exact in the simulator on {' '.join(targets)} (-O0/-O2)")
+print(f"  ok: hz_trans, hz_lds, hz_dot, hz_rl and hz_w64 (wave64) exact in the simulator on {' '.join(targets)} (-O0/-O2)")
 PY
 fi
 
@@ -400,7 +484,7 @@ if gpu_has amd "G6a live AMD hazards"; then
     set -e
     [ "$rc" = 0 ] || fail "g6a_live on amd exited $rc: $(cat "$WORK/live.out")"
     grep -qx "ok" "$WORK/live.out" || fail "g6a_live on amd: $(cat "$WORK/live.out")"
-    echo "  ok: live gfx1101 (ROCr): hz_trans (division, square root) and hz_lds match the host bit for bit"
+    echo "  ok: live gfx1101 (ROCr): hz_trans (division, square root), hz_lds and hz_w64 (wave64) match the host bit for bit"
 fi
 
 gpu_summary

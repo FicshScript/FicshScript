@@ -1,0 +1,578 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.io
+import std.mem
+import std.gpu
+
+// Kernels that require 64-lane subgroups (@kernel(subgroup_size = 64)): on RDNA they run wave64 (gfx10 crosses the
+// two 32-lane halves through LDS, gfx11+ with v_permlane64_b32), on CDNA natively, on Vulkan through subgroup size
+// control; NVIDIA builds skip them. tools/run_gpu_isa_sim.py (test_wave64) and tests/gpu/test_k2_wave64.sh check
+// every output against the same reference as main() below.
+
+// Subgroup operations whose lanes cross the 32-lane halves; two subgroups per workgroup.
+@kernel(workgroup = [128, 1, 1], subgroup_size = 64)
+fn w64_ops(out_i: []global i32, out_u64: []global u64, meta: []global u32) {
+    let gid = @global_id_x()
+    let lane = @subgroup_lane()
+    let sgsz = @subgroup_size()
+    if gid == 0u32 { meta[0] = sgsz }
+    if lane == 0u32 { meta[1u32 + @subgroup_id()] = @subgroup_count() }
+
+    let base = gid * 24u32
+    let val: i32 = (lane as i32) * 3 - 50 + ((gid / sgsz) as i32) * 5
+    let ball = @subgroup_ballot((lane & 1u32) == 0u32)
+    out_i[base + 0u32] = @subgroup_elect() as i32
+    out_i[base + 1u32] = @subgroup_all(val > -100) as i32
+    out_i[base + 2u32] = @subgroup_any(lane == 40u32) as i32
+    out_i[base + 3u32] = (ball & 0xFFFFFFFFu64) as i32
+    out_i[base + 4u32] = (ball >> 32u64) as i32
+    out_i[base + 5u32] = @subgroup_broadcast(val, 0u32)
+    out_i[base + 6u32] = @subgroup_broadcast(val, 45u32)
+    out_i[base + 7u32] = @subgroup_shuffle(val, (lane + 1u32) % sgsz)
+    out_i[base + 8u32] = @subgroup_shuffle(val, (lane + 33u32) % sgsz)
+    out_i[base + 9u32] = @subgroup_shuffle_xor(val, 1u32)
+    out_i[base + 10u32] = @subgroup_shuffle_xor(val, 32u32)
+    out_i[base + 11u32] = @subgroup_shuffle_up(val, 2u32)
+    out_i[base + 12u32] = @subgroup_shuffle_down(val, 3u32)
+    out_i[base + 13u32] = @subgroup_shuffle_down(val, 40u32)
+    out_i[base + 14u32] = @subgroup_rotate(val, 37u32)
+    out_i[base + 15u32] = @subgroup_add(val)
+    out_i[base + 16u32] = @subgroup_min(val)
+    out_i[base + 17u32] = @subgroup_max(val)
+    out_i[base + 18u32] = @subgroup_inclusive_add(val)
+    out_i[base + 19u32] = @subgroup_exclusive_add(val)
+    var div_min: i32 = -777
+    if (lane & 1u32) == 1u32 { div_min = @subgroup_min(val) }
+    out_i[base + 20u32] = div_min
+    var div_hi: i32 = -777
+    if lane >= 32u32 { div_hi = @subgroup_add(val) }
+    out_i[base + 21u32] = div_hi
+    var div_scan: i32 = -777
+    if (lane % 3u32) == 0u32 { div_scan = @subgroup_inclusive_add(val) }
+    out_i[base + 22u32] = div_scan
+    out_i[base + 23u32] = val
+
+    let uval: u64 = ((val + 100) as u64) + 0x100000000u64
+    out_u64[gid * 4u32 + 0u32] = @subgroup_add(uval)
+    out_u64[gid * 4u32 + 1u32] = @subgroup_min(uval)
+    out_u64[gid * 4u32 + 2u32] = @subgroup_max(uval)
+    out_u64[gid * 4u32 + 3u32] = @subgroup_exclusive_add(uval)
+}
+
+// The 64-bit ballot and the std.gpu helpers on it
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn w64_ballot(out: []global u64) {
+    let gid = @global_id_x()
+    let lane = @subgroup_lane()
+    let b = @subgroup_ballot((lane & 1u32) == 0u32 || lane == 41u32)
+    let ge37 = @subgroup_ballot(lane >= 37u32)
+    var has41: u64 = 0u64
+    if gpu_ballot_has(b, 41u32) { has41 = 1u64 }
+    var has43: u64 = 0u64
+    if gpu_ballot_has(b, 43u32) { has43 = 1u64 }
+    let base = gid * 8u32
+    out[base + 0u32] = @subgroup_size() as u64
+    out[base + 1u32] = lane as u64
+    out[base + 2u32] = b
+    out[base + 3u32] = gpu_ballot_count(b) as u64
+    out[base + 4u32] = gpu_ballot_rank(b, lane) as u64
+    out[base + 5u32] = gpu_ballot_first(ge37) as u64
+    out[base + 6u32] = gpu_ballot_last(b) as u64
+    out[base + 7u32] = (has41 << 1u64) | has43
+}
+
+// Divergent loops and branches that split the halves, atomics in both arms, a reduction after they reconverge
+@kernel(workgroup = [128, 1, 1], subgroup_size = 64)
+fn w64_div(out: []global u32, ctr: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    let lane = @subgroup_lane()
+    var acc: u32 = data[i & 255u32]
+    var k: u32 = 0u32
+    let trips = (lane % 7u32) + (lane >> 5u32) * 3u32
+    while k < trips {
+        if (acc & 1u32) == 0u32 { acc = acc * 3u32 + k } else { acc = acc ^ (k << 4u32) }
+        if lane >= 48u32 && k == 2u32 { break }
+        k += 1u32
+    }
+    if lane >= 32u32 {
+        let _ = @atomic_fetch_add(&ctr[0], acc & 0xFFu32, relaxed)
+        if (lane & 3u32) == 1u32 { let _ = @atomic_fetch_max(&ctr[1], acc, relaxed) }
+    } else {
+        let _ = @atomic_fetch_add(&ctr[2], 1u32, relaxed)
+        let _ = @atomic_fetch_or(&ctr[3], 1u32 << (lane & 31u32), relaxed)
+    }
+    out[i] = acc + @subgroup_add(1u32) * 0x10000u32
+}
+
+// A divergent loop whose 64-bit lane masks the 60 live u64 uniforms push out of the SGPRs (spilled and reloaded)
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn w64_mask(out: []global u32, data: []const global u32, n: u32, reps: u32) {
+    let i = @global_id_x()
+    let a0 = (n as u64) * 3u64 + 17293822569102704641u64
+    let a1 = (n as u64) * 5u64 + 17293823668614332424u64
+    let a2 = (n as u64) * 7u64 + 17293824768125960207u64
+    let a3 = (n as u64) * 9u64 + 17293825867637587990u64
+    let a4 = (n as u64) * 11u64 + 17293826967149215773u64
+    let a5 = (n as u64) * 13u64 + 17293828066660843556u64
+    let a6 = (n as u64) * 15u64 + 17293829166172471339u64
+    let a7 = (n as u64) * 17u64 + 17293830265684099122u64
+    let a8 = (n as u64) * 19u64 + 17293831365195726905u64
+    let a9 = (n as u64) * 21u64 + 17293832464707354688u64
+    let a10 = (n as u64) * 23u64 + 17293833564218982471u64
+    let a11 = (n as u64) * 25u64 + 17293834663730610254u64
+    let a12 = (n as u64) * 27u64 + 17293835763242238037u64
+    let a13 = (n as u64) * 29u64 + 17293836862753865820u64
+    let a14 = (n as u64) * 31u64 + 17293837962265493603u64
+    let a15 = (n as u64) * 33u64 + 17293839061777121386u64
+    let a16 = (n as u64) * 35u64 + 17293840161288749169u64
+    let a17 = (n as u64) * 37u64 + 17293841260800376952u64
+    let a18 = (n as u64) * 39u64 + 17293842360312004735u64
+    let a19 = (n as u64) * 41u64 + 17293843459823632518u64
+    let a20 = (n as u64) * 43u64 + 17293844559335260301u64
+    let a21 = (n as u64) * 45u64 + 17293845658846888084u64
+    let a22 = (n as u64) * 47u64 + 17293846758358515867u64
+    let a23 = (n as u64) * 49u64 + 17293847857870143650u64
+    let a24 = (n as u64) * 51u64 + 17293848957381771433u64
+    let a25 = (n as u64) * 53u64 + 17293850056893399216u64
+    let a26 = (n as u64) * 55u64 + 17293851156405026999u64
+    let a27 = (n as u64) * 57u64 + 17293852255916654782u64
+    let a28 = (n as u64) * 59u64 + 17293853355428282565u64
+    let a29 = (n as u64) * 61u64 + 17293854454939910348u64
+    let a30 = (n as u64) * 63u64 + 17293855554451538131u64
+    let a31 = (n as u64) * 65u64 + 17293856653963165914u64
+    let a32 = (n as u64) * 67u64 + 17293857753474793697u64
+    let a33 = (n as u64) * 69u64 + 17293858852986421480u64
+    let a34 = (n as u64) * 71u64 + 17293859952498049263u64
+    let a35 = (n as u64) * 73u64 + 17293861052009677046u64
+    let a36 = (n as u64) * 75u64 + 17293862151521304829u64
+    let a37 = (n as u64) * 77u64 + 17293863251032932612u64
+    let a38 = (n as u64) * 79u64 + 17293864350544560395u64
+    let a39 = (n as u64) * 81u64 + 17293865450056188178u64
+    let a40 = (n as u64) * 83u64 + 17293866549567815961u64
+    let a41 = (n as u64) * 85u64 + 17293867649079443744u64
+    let a42 = (n as u64) * 87u64 + 17293868748591071527u64
+    let a43 = (n as u64) * 89u64 + 17293869848102699310u64
+    let a44 = (n as u64) * 91u64 + 17293870947614327093u64
+    let a45 = (n as u64) * 93u64 + 17293872047125954876u64
+    let a46 = (n as u64) * 95u64 + 17293873146637582659u64
+    let a47 = (n as u64) * 97u64 + 17293874246149210442u64
+    let a48 = (n as u64) * 99u64 + 17293875345660838225u64
+    let a49 = (n as u64) * 101u64 + 17293876445172466008u64
+    let a50 = (n as u64) * 103u64 + 17293877544684093791u64
+    let a51 = (n as u64) * 105u64 + 17293878644195721574u64
+    let a52 = (n as u64) * 107u64 + 17293879743707349357u64
+    let a53 = (n as u64) * 109u64 + 17293880843218977140u64
+    let a54 = (n as u64) * 111u64 + 17293881942730604923u64
+    let a55 = (n as u64) * 113u64 + 17293883042242232706u64
+    let a56 = (n as u64) * 115u64 + 17293884141753860489u64
+    let a57 = (n as u64) * 117u64 + 17293885241265488272u64
+    let a58 = (n as u64) * 119u64 + 17293886340777116055u64
+    let a59 = (n as u64) * 121u64 + 17293887440288743838u64
+    var acc: u32 = i
+    var r: u32 = 0u32
+    while r < reps + (i & 3u32) + ((i >> 5u32) & 1u32) * 2u32 {
+        acc = acc * 3u32 + data[(i + r) & 1023u32]
+        if (acc & 1u32) == 0u32 {
+            acc = acc ^ 0x5555u32
+        }
+        r += 1u32
+    }
+    let x = a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7 ^ a8 ^ a9 ^ a10 ^ a11 ^
+            a12 ^ a13 ^ a14 ^ a15 ^ a16 ^ a17 ^ a18 ^ a19 ^ a20 ^ a21 ^ a22 ^ a23 ^
+            a24 ^ a25 ^ a26 ^ a27 ^ a28 ^ a29 ^ a30 ^ a31 ^ a32 ^ a33 ^ a34 ^ a35 ^
+            a36 ^ a37 ^ a38 ^ a39 ^ a40 ^ a41 ^ a42 ^ a43 ^ a44 ^ a45 ^ a46 ^ a47 ^
+            a48 ^ a49 ^ a50 ^ a51 ^ a52 ^ a53 ^ a54 ^ a55 ^ a56 ^ a57 ^ a58 ^ a59
+    out[i] = acc + ((x ^ (x >> 32u64)) & 0xFFFFFFFFu64) as u32
+}
+
+// 16x16x16 f16 x f16 + f32 on one 64-lane subgroup (WMMA on gfx11/gfx12, MFMA on CDNA, a loop elsewhere)
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64)
+fn w64_mma(a: *const global u16, b: *const global u16, c: *const global f32, d: *global f32) {
+    @coop_mma_16x16x16_f16_f32(a, b, c, d, 16u32)
+}
+
+// The same under max_regs = 32: the matrix fragments and the live u64 values are spilled around the instruction
+@kernel(workgroup = [64, 1, 1], subgroup_size = 64, max_regs = 32)
+fn w64_mma_cap(a: *const global u16, b: *const global u16, c: *const global f32, d: *global f32, out: []global u64,
+               data: []const global u64, n: u32) {
+    let i = @global_id_x()
+    var x0 = data[i & 255u32]
+    var x1 = data[(i + 1u32) & 255u32]
+    var x2 = data[(i + 2u32) & 255u32]
+    var x3 = data[(i + 3u32) & 255u32]
+    var x4 = data[(i + 4u32) & 255u32]
+    var x5 = data[(i + 5u32) & 255u32]
+    var x6 = data[(i + 6u32) & 255u32]
+    var x7 = data[(i + 7u32) & 255u32]
+    var x8 = data[(i + 8u32) & 255u32]
+    var x9 = data[(i + 9u32) & 255u32]
+    var r: u32 = 0u32
+    while r < n {
+        @coop_mma_16x16x16_f16_f32(a, b, c, d, 16u32)
+        let t = x0
+        x0 = x1 * 3u64 + x9
+        x1 = x2
+        x2 = x3 ^ x8
+        x3 = x4
+        x4 = x5 + x7
+        x5 = x6
+        x6 = x7
+        x7 = x8
+        x8 = x9
+        x9 = t ^ x5
+        r += 1u32
+    }
+    out[i] = x0 + x1 * 3u64 + (x2 ^ x3) + x4 * 5u64 + x5 + (x6 ^ x7) + x8 * 7u64 + x9
+}
+
+// ---- host reference and live run ----
+
+const NOPS: i64 = 128
+const NMASK: i64 = 64
+
+fn val_of(g: i64) -> i64 { return (g % 64) * 3 - 50 + (g / 64) * 5 }
+
+fn check_ops(oi: []i32, ou: []u64, meta: []u32) -> i64 {
+    if meta[0] != 64u32 || meta[1] != 2u32 || meta[2] != 2u32 { return 1 }
+    var g: i64 = 0
+    while g < NOPS {
+        let sb = (g / 64) * 64
+        let l = g % 64
+        let b = g * 24
+        var tot: i64 = 0; var mn: i64 = 1000000; var mx: i64 = -1000000; var omn: i64 = 1000000
+        var hi: i64 = 0; var pref: i64 = 0; var dsc: i64 = 0
+        var ut: u64 = 0u64; var umn: u64 = 0xFFFFFFFFFFFFFFFFu64; var umx: u64 = 0u64; var upref: u64 = 0u64
+        var k: i64 = 0
+        while k < 64 {
+            let v = val_of(sb + k)
+            let uv = ((v + 100) as u64) + 0x100000000u64
+            tot += v; ut = ut + uv
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+            if uv < umn { umn = uv }
+            if uv > umx { umx = uv }
+            if (k & 1) == 1 && v < omn { omn = v }
+            if k >= 32 { hi += v }
+            if k < l { pref += v; upref = upref + uv }
+            if k <= l && (k % 3) == 0 { dsc += v }
+            k += 1
+        }
+        let v = val_of(g)
+        var up = l; if l >= 2 { up = l - 2 }
+        var dn3 = l; if l + 3 < 64 { dn3 = l + 3 }
+        var dn40 = l; if l + 40 < 64 { dn40 = l + 40 }
+        var want: [24]i64
+        want[0] = 0; if l == 0 { want[0] = 1 }
+        want[1] = 1; want[2] = 1
+        want[3] = 0x55555555; want[4] = 0x55555555
+        want[5] = val_of(sb); want[6] = val_of(sb + 45)
+        want[7] = val_of(sb + (l + 1) % 64); want[8] = val_of(sb + (l + 33) % 64)
+        want[9] = val_of(sb + (l ^ 1)); want[10] = val_of(sb + (l ^ 32))
+        want[11] = val_of(sb + up); want[12] = val_of(sb + dn3); want[13] = val_of(sb + dn40)
+        want[14] = val_of(sb + (l + 37) % 64)
+        want[15] = tot; want[16] = mn; want[17] = mx; want[18] = pref + v; want[19] = pref
+        want[20] = -777; if (l & 1) == 1 { want[20] = omn }
+        want[21] = -777; if l >= 32 { want[21] = hi }
+        want[22] = -777; if (l % 3) == 0 { want[22] = dsc }
+        want[23] = v
+        var s: i64 = 0
+        while s < 24 {
+            // a shuffle up/down from outside the subgroup is undefined (Vulkan); AMD keeps the lane's own value
+            let undef = (s == 11 && l < 2) || (s == 12 && l + 3 >= 64) || (s == 13 && l + 40 >= 64)
+            if !undef && (oi[b + s] as i64) != want[s] {
+                io_print("w64_ops: thread "); io_print_i64(g); io_print(" slot "); io_print_i64(s)
+                io_print(" got "); io_print_i64(oi[b + s] as i64); io_print(" want "); io_print_i64(want[s]); io_println("")
+                return 2
+            }
+            s += 1
+        }
+        if ou[g * 4] != ut || ou[g * 4 + 1] != umn || ou[g * 4 + 2] != umx || ou[g * 4 + 3] != upref { return 3 }
+        g += 1
+    }
+    return 0
+}
+
+fn check_ballot(o: []u64) -> i64 {
+    var eb: u64 = 0u64
+    var k: u64 = 0u64
+    while k < 64u64 {
+        if (k & 1u64) == 0u64 || k == 41u64 { eb = eb | (1u64 << k) }
+        k += 1u64
+    }
+    var g: i64 = 0
+    while g < 64 {
+        let b = g * 8
+        let lane = g as u32
+        if o[b] != 64u64 || o[b + 1] != g as u64 || o[b + 2] != eb { return 1 }
+        if o[b + 3] != 33u64 || o[b + 4] != gpu_ballot_rank(eb, lane) as u64 { return 2 }
+        if o[b + 5] != 37u64 || o[b + 6] != 62u64 || o[b + 7] != 2u64 { return 3 }
+        g += 1
+    }
+    return 0
+}
+
+fn div_ref(i: u32, lane: u32, d: u32) -> u32 {
+    var acc = d
+    var k: u32 = 0u32
+    let trips = (lane % 7u32) + (lane >> 5u32) * 3u32
+    while k < trips {
+        if (acc & 1u32) == 0u32 { acc = acc * 3u32 + k } else { acc = acc ^ (k << 4u32) }
+        if lane >= 48u32 && k == 2u32 { break }
+        k += 1u32
+    }
+    return acc
+}
+
+fn check_div(o: []u32, ctr: []u32, data: []u32) -> i64 {
+    var c0: u32 = 0u32
+    var c1: u32 = 0u32
+    var i: u32 = 0u32
+    while i < 128u32 {
+        let lane = i & 63u32
+        let acc = div_ref(i, lane, data[(i & 255u32) as i64])
+        if lane >= 32u32 {
+            c0 = c0 + (acc & 0xFFu32)
+            if (lane & 3u32) == 1u32 && acc > c1 { c1 = acc }
+        }
+        if o[i as i64] != acc + 64u32 * 0x10000u32 { return 1 }
+        i += 1u32
+    }
+    if ctr[0] != c0 || ctr[1] != c1 || ctr[2] != 64u32 || ctr[3] != 0xFFFFFFFFu32 { return 2 }
+    return 0
+}
+
+fn mask_ref(i: u32, n: u32, reps: u32, data: []u32) -> u32 {
+    var x: u64 = 0u64
+    var k: u64 = 0u64
+    while k < 60u64 {
+        x = x ^ ((n as u64) * (2u64 * k + 3u64) + 0xF000000000000000u64 + (k << 40u64) + 7u64 * k + 1u64)
+        k += 1u64
+    }
+    var acc: u32 = i
+    var r: u32 = 0u32
+    while r < reps + (i & 3u32) + ((i >> 5u32) & 1u32) * 2u32 {
+        acc = acc * 3u32 + data[((i + r) & 1023u32) as i64]
+        if (acc & 1u32) == 0u32 { acc = acc ^ 0x5555u32 }
+        r += 1u32
+    }
+    return acc + ((x ^ (x >> 32u64)) & 0xFFFFFFFFu64) as u32
+}
+
+// f32 to f16 bits for the values the matrices use (exact in f16)
+fn mma_cap_ref(i: u64, n: u32, d: []u64) -> u64 {
+    var x: [10]u64
+    var k: u64 = 0u64
+    while k < 10u64 { x[k as i64] = d[((i + k) & 255u64) as i64]; k += 1u64 }
+    var r: u32 = 0u32
+    while r < n {
+        let t = x[0]
+        let x0 = x[1] * 3u64 + x[9]
+        let x2 = x[3] ^ x[8]
+        let x4 = x[5] + x[7]
+        x[0] = x0; x[1] = x[2]; x[2] = x2; x[3] = x[4]; x[4] = x4
+        x[5] = x[6]; x[6] = x[7]; x[7] = x[8]; x[8] = x[9]; x[9] = t ^ x[5]
+        r += 1u32
+    }
+    return x[0] + x[1] * 3u64 + (x[2] ^ x[3]) + x[4] * 5u64 + x[5] + (x[6] ^ x[7]) + x[8] * 7u64 + x[9]
+}
+
+fn mma_check(hd: []f32, hc: []f32, af: []f32, bf: []f32) -> bool {
+    var r: i64 = 0
+    while r < 256 {
+        var acc = hc[r]
+        var kk: i64 = 0
+        while kk < 16 { acc = acc + af[(r / 16) * 16 + kk] * bf[kk * 16 + r % 16]; kk += 1 }
+        if abs_f32(hd[r] - acc) > 0.02f32 { return false }
+        r += 1
+    }
+    return true
+}
+
+fn f16_bits(x: f32) -> u16 {
+    if x == 0.0f32 { return 0u16 }
+    var v = x
+    var sign: u32 = 0u32
+    if v < 0.0f32 { sign = 0x8000u32; v = -v }
+    let bits = *((&v) as *const u32)
+    let exp = ((bits >> 23u32) & 0xFFu32) as i32 - 127
+    let mant = bits & 0x7FFFFFu32
+    if exp < -14 { return sign as u16 }
+    return (sign | (((exp + 15) as u32) << 10u32) | (mant >> 13u32)) as u16
+}
+fn abs_f32(x: f32) -> f32 { if x < 0.0f32 { return -x }; return x }
+
+fn main() -> i32 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) {
+        io_println("SKIP k2_wave64: no GPU device")
+        return 0i32
+    }
+    var caps: GpuDeviceCaps
+    let _crc = gpu_device_caps(&dev, &caps)
+    // The device can run 64-lane subgroups when asked (size control) or always does
+    let can64 = ((caps.cap_lo & GPU_CAP_LO_SUBGROUP_SIZE_CTRL) != 0u64 && caps.min_sg_size <= 64i32 &&
+                 caps.max_sg_size >= 64i32) || (caps.min_sg_size == 64i32 && caps.max_sg_size == 64i32) ||
+                ((caps.cap_lo & GPU_CAP_LO_WAVE64) != 0u64 && gpu_backend_name(&dev)[0] == ('a' as u8))
+    var q = gpu_queue(&dev)
+    var err: i64 = 0
+    var ran: i64 = 0
+    var refused: i64 = 0
+
+    // w64_ops
+    let p_oi = heap_alloc_zeroed(NOPS * 24 * 4)
+    let p_ou = heap_alloc_zeroed(NOPS * 4 * 8)
+    let p_mt = heap_alloc_zeroed(16)
+    let oi = (p_oi as *i32)[0..NOPS * 24]
+    let ou = (p_ou as *u64)[0..NOPS * 4]
+    let mt = (p_mt as *u32)[0..4]
+    var d_oi = gpu_alloc[i32](&dev, NOPS * 24)
+    var d_ou = gpu_alloc[u64](&dev, NOPS * 4)
+    var d_mt = gpu_alloc[u32](&dev, 4)
+    let cfg128 = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 128u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    let cfg64 = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
+    var rc = @gpu_launch(&q, cfg128, w64_ops, gpu_slice[i32](&d_oi), gpu_slice[u64](&d_ou), gpu_slice[u32](&d_mt))
+    if rc == GPU_OK {
+        ran += 1
+        if gpu_download[i32](&q, oi, &d_oi) != GPU_OK || gpu_download[u64](&q, ou, &d_ou) != GPU_OK ||
+           gpu_download[u32](&q, mt, &d_mt) != GPU_OK { err = 10 }
+        if err == 0 { let e = check_ops(oi, ou, mt); if e != 0 { err = 10 + e } }
+    } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 19 }
+
+    // w64_ballot
+    let p_b = heap_alloc_zeroed(64 * 8 * 8)
+    let ob = (p_b as *u64)[0..512]
+    var d_b = gpu_alloc[u64](&dev, 512)
+    if err == 0 {
+        rc = @gpu_launch(&q, cfg64, w64_ballot, gpu_slice[u64](&d_b))
+        if rc == GPU_OK {
+            ran += 1
+            if gpu_download[u64](&q, ob, &d_b) != GPU_OK { err = 20 }
+            if err == 0 { let e = check_ballot(ob); if e != 0 { err = 20 + e } }
+        } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 29 }
+    }
+
+    // w64_div
+    let p_data = heap_alloc_zeroed(1024 * 4)
+    let data = (p_data as *u32)[0..1024]
+    var i: i64 = 0
+    while i < 1024 { data[i] = ((i * 2654435761) & 0xFFFFFFFF) as u32; i += 1 }
+    let p_dv = heap_alloc_zeroed(128 * 4)
+    let p_ct = heap_alloc_zeroed(16)
+    let dv = (p_dv as *u32)[0..128]
+    let ct = (p_ct as *u32)[0..4]
+    var d_data = gpu_alloc[u32](&dev, 1024)
+    var d_dv = gpu_alloc[u32](&dev, 128)
+    var d_ct = gpu_alloc[u32](&dev, 4)
+    if err == 0 && (gpu_upload[u32](&q, &d_data, data) != GPU_OK || gpu_upload[u32](&q, &d_ct, ct) != GPU_OK) { err = 30 }
+    if err == 0 {
+        rc = @gpu_launch(&q, cfg128, w64_div, gpu_slice[u32](&d_dv), gpu_slice[u32](&d_ct), gpu_const_slice[u32](&d_data))
+        if rc == GPU_OK {
+            ran += 1
+            if gpu_download[u32](&q, dv, &d_dv) != GPU_OK || gpu_download[u32](&q, ct, &d_ct) != GPU_OK { err = 30 }
+            if err == 0 { let e = check_div(dv, ct, data); if e != 0 { err = 30 + e } }
+        } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 39 }
+    }
+
+    // w64_mask
+    let p_mk = heap_alloc_zeroed(NMASK * 4)
+    let mk = (p_mk as *u32)[0..NMASK]
+    var d_mk = gpu_alloc[u32](&dev, NMASK)
+    if err == 0 {
+        rc = @gpu_launch(&q, cfg64, w64_mask, gpu_slice[u32](&d_mk), gpu_const_slice[u32](&d_data), 7u32, 5u32)
+        if rc == GPU_OK {
+            ran += 1
+            if gpu_download[u32](&q, mk, &d_mk) != GPU_OK { err = 40 }
+            i = 0
+            while err == 0 && i < NMASK {
+                if mk[i] != mask_ref(i as u32, 7u32, 5u32, data) { err = 41 }
+                i += 1
+            }
+        } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 49 }
+    }
+
+    // w64_mma
+    let p_a = heap_alloc_zeroed(256 * 2); let p_bb = heap_alloc_zeroed(256 * 2)
+    let p_c = heap_alloc_zeroed(256 * 4); let p_d = heap_alloc_zeroed(256 * 4)
+    let p_af = heap_alloc_zeroed(256 * 4); let p_bf = heap_alloc_zeroed(256 * 4)
+    let ha = (p_a as *u16)[0..256]; let hb = (p_bb as *u16)[0..256]
+    let hc = (p_c as *f32)[0..256]; let hd = (p_d as *f32)[0..256]
+    let af = (p_af as *f32)[0..256]; let bf = (p_bf as *f32)[0..256]
+    var r: i64 = 0
+    while r < 16 {
+        var c: i64 = 0
+        while c < 16 {
+            let idx = r * 16 + c
+            af[idx] = (((r * 2 + c) % 5) as f32) * 0.5f32 - 0.5f32
+            bf[idx] = (((c + r * 3) % 4) as f32) * 0.5f32
+            ha[idx] = f16_bits(af[idx]); hb[idx] = f16_bits(bf[idx])
+            hc[idx] = ((r * 3 + c) as f32) * 0.125f32
+            c += 1
+        }
+        r += 1
+    }
+    var da = gpu_alloc[u16](&dev, 256); var db = gpu_alloc[u16](&dev, 256)
+    var dc = gpu_alloc[f32](&dev, 256); var dd = gpu_alloc[f32](&dev, 256)
+    if err == 0 && (gpu_upload[u16](&q, &da, ha) != GPU_OK || gpu_upload[u16](&q, &db, hb) != GPU_OK ||
+                    gpu_upload[f32](&q, &dc, hc) != GPU_OK) { err = 50 }
+    if err == 0 {
+        rc = @gpu_launch(&q, cfg64, w64_mma, gpu_const_ptr[u16](&da), gpu_const_ptr[u16](&db), gpu_const_ptr[f32](&dc),
+                         gpu_ptr[f32](&dd))
+        if rc == GPU_OK {
+            ran += 1
+            if gpu_download[f32](&q, hd, &dd) != GPU_OK { err = 50 }
+            if err == 0 && !mma_check(hd, hc, af, bf) { err = 51 }
+        } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 59 }
+    }
+
+    // w64_mma_cap
+    let p_d64 = heap_alloc_zeroed(256 * 8)
+    let p_x = heap_alloc_zeroed(64 * 8)
+    let d64 = (p_d64 as *u64)[0..256]
+    let hx = (p_x as *u64)[0..64]
+    var kq: u64 = 0u64
+    while kq < 256u64 { d64[kq as i64] = (kq * 0x9E3779B97F4A7C15u64) ^ (kq << 17u64) ^ 0xDEADBEEFu64; kq += 1u64 }
+    var dd64 = gpu_alloc[u64](&dev, 256)
+    var dx = gpu_alloc[u64](&dev, 64)
+    var dd2 = gpu_alloc[f32](&dev, 256)
+    if err == 0 && gpu_upload[u64](&q, &dd64, d64) != GPU_OK { err = 70 }
+    if err == 0 {
+        rc = @gpu_launch(&q, cfg64, w64_mma_cap, gpu_const_ptr[u16](&da), gpu_const_ptr[u16](&db),
+                         gpu_const_ptr[f32](&dc), gpu_ptr[f32](&dd2), gpu_slice[u64](&dx), gpu_const_slice[u64](&dd64), 5u32)
+        if rc == GPU_OK {
+            ran += 1
+            if gpu_download[f32](&q, hd, &dd2) != GPU_OK || gpu_download[u64](&q, hx, &dx) != GPU_OK { err = 70 }
+            if err == 0 && !mma_check(hd, hc, af, bf) { err = 71 }
+            i = 0
+            while err == 0 && i < 64 {
+                if hx[i] != mma_cap_ref(i as u64, 5u32, d64) { err = 72 }
+                i += 1
+            }
+        } else if rc == GPU_ERR_UNSUPPORTED && !can64 { refused += 1 } else { err = 79 }
+    }
+
+    gpu_sync(&q)
+    gpu_free[i32](&dev, &d_oi); gpu_free[u64](&dev, &d_ou); gpu_free[u32](&dev, &d_mt); gpu_free[u64](&dev, &d_b)
+    gpu_free[u32](&dev, &d_data); gpu_free[u32](&dev, &d_dv); gpu_free[u32](&dev, &d_ct); gpu_free[u32](&dev, &d_mk)
+    gpu_free[u16](&dev, &da); gpu_free[u16](&dev, &db); gpu_free[f32](&dev, &dc); gpu_free[f32](&dev, &dd)
+    gpu_free[u64](&dev, &dd64); gpu_free[u64](&dev, &dx); gpu_free[f32](&dev, &dd2)
+    heap_free(p_d64); heap_free(p_x)
+    heap_free(p_oi); heap_free(p_ou); heap_free(p_mt); heap_free(p_b); heap_free(p_data); heap_free(p_dv)
+    heap_free(p_ct); heap_free(p_mk); heap_free(p_a); heap_free(p_bb); heap_free(p_c); heap_free(p_d)
+    heap_free(p_af); heap_free(p_bf)
+    if err == 0 && ran > 0 && refused > 0 { err = 60 } // one subgroup size: all run or all are refused
+    if err == 0 {
+        io_print("PASS k2_wave64 backend="); io_print(gpu_backend_name(&dev))
+        io_print(" ran="); io_print_i64(ran); io_print(" refused="); io_print_i64(refused); io_println("")
+    } else {
+        io_print("FAIL k2_wave64 backend="); io_print(gpu_backend_name(&dev)); io_print(" err="); io_print_i64(err)
+        io_println("")
+    }
+    gpu_shutdown(&dev)
+    if err != 0 { return 1i32 }
+    return 0i32
+}
