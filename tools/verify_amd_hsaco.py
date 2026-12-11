@@ -27,6 +27,14 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
   8. Every kernel descriptor keeps f16, f32 and f64 subnormals: FLOAT_DENORM_MODE_32 and FLOAT_DENORM_MODE_16_64
      (compute_pgm_rsrc1 bits 17:16 and 19:18) are 3 on every generation, also with --fast-math. The f32 square
      root and division sequences ficshc emits are correct only in that mode.
+  9. The hazard rules of LLVM 23.1.5's GCNHazardRecognizer and AMDGPUWaitSGPRHazards for the target, re-derived from
+     the code object, wait states counted as LLVM counts them and taken as the minimum over every CFG path: soft clauses
+     (XNACK targets), a VALU-written SGPR read by VMEM and v_div_fmas reading VCC (gfx9); trans forwarding, a
+     VALU-written SGPR or VCC read by a VALU and v_readlane/v_readfirstlane reading a VALU result (gfx942/gfx950);
+     MFMA/DOT result reads and writes, srcC overwrites and the 64-bit shift amount register bug (gfx90a+);
+     VMEM-to-scalar-write, SMEM-to-vector-write and LDS-branch-VMEM WAR (gfx1010-gfx1013); VALU trans use
+     (gfx1100-gfx1103); WMMA source overlap (gfx11+); partial forwarding and mask write (gfx11 wave64); and the SGPR
+     read hazards s_wait_alu resolves (gfx12).
 """
 
 import argparse
@@ -184,12 +192,14 @@ def parse_elf_kernel_abis(data: bytes):
                 wg_y = (rsrc2 >> 8) & 1
                 wg_z = (rsrc2 >> 9) & 1
                 tid_dim = (rsrc2 >> 11) & 3
+                kcode_props = struct.unpack_from("<H", data, koff + 56)[0]
                 abis[kname] = {
                     "entry_vaddr": st_value + entry_rel,
                     "abi_sgprs": user_sgprs + wg_x + wg_y + wg_z,
                     "tid_dim": tid_dim,
                     "denorm32": (rsrc1 >> 16) & 3,
                     "denorm16_64": (rsrc1 >> 18) & 3,
+                    "wave32": bool((kcode_props >> 10) & 1),
                 }
     return abis, e_flags
 
@@ -693,6 +703,788 @@ def check_store_data_hazards(fn_name: str, bbs, reachable, need: int):
         raise ValueError("store-data hazard:\n  " + "\n  ".join(errors[:10]))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Check 9: the hazard rules of LLVM 23.1.5 (GCNHazardRecognizer.cpp, AMDGPUWaitSGPRHazards.cpp), re-derived from the
+# final code object. Each rule below names the LLVM function it re-states. Wait states are counted as LLVM counts them
+# (s_nop N = N+1, any other instruction 1) and taken as the minimum over every CFG path, so a shorter second path is
+# never missed. A rule whose fix is an instruction (s_waitcnt_depctr, s_mov_b32 null, s_waitcnt_vscnt, v_nop) is
+# checked by asking whether the hazard pattern still reaches the instruction with no expiring instruction between.
+# ---------------------------------------------------------------------------------------------------------------------
+
+HZ_INF = 1 << 30
+HZ_VBASE = 256  # register ids: s0..s127 = 0..127 (vcc 106/107, m0 124, null 125, exec 126/127), v0..v255 = 256..511
+HZ_VCC = (106, 107)
+HZ_M0, HZ_NULL = 124, 125
+HZ_EXEC = (126, 127)
+HZ_REG_RE = re.compile(r"(?<![\w])(?:([sv])\[(\d+):(\d+)\]|([sv])(\d+)|(vcc_lo|vcc_hi|vcc|exec_lo|exec_hi|exec|m0|null))"
+                       r"(?![\w])")
+HZ_NAMED = {"vcc_lo": (106,), "vcc_hi": (107,), "vcc": HZ_VCC, "exec_lo": (126,), "exec_hi": (127,), "exec": HZ_EXEC,
+            "m0": (HZ_M0,), "null": (HZ_NULL,)}
+HZ_MODKV_RE = re.compile(r"^[A-Za-z_]+:")
+HZ_MODIFIERS = ("glc", "slc", "dlc", "sc0", "sc1", "nt", "sve", "off")
+HZ_SOPP = {"s_nop", "s_endpgm", "s_code_end", "s_branch", "s_waitcnt", "s_waitcnt_depctr", "s_wait_alu", "s_delay_alu",
+           "s_barrier", "s_barrier_wait", "s_sleep", "s_setprio", "s_clause", "s_sendmsg", "s_trap", "s_icache_inv",
+           "s_wait_idle", "s_wait_loadcnt", "s_wait_storecnt", "s_wait_dscnt", "s_wait_kmcnt", "s_wait_samplecnt",
+           "s_wait_bvhcnt", "s_wait_expcnt"}
+HZ_TRANS = {"v_exp_f32", "v_exp_f16", "v_log_f32", "v_log_f16", "v_rcp_f32", "v_rcp_f16", "v_rcp_f64", "v_rcp_iflag_f32",
+            "v_rsq_f32", "v_rsq_f16", "v_rsq_f64", "v_sqrt_f32", "v_sqrt_f16", "v_sqrt_f64", "v_sin_f32", "v_sin_f16",
+            "v_cos_f32", "v_cos_f16", "v_exp_legacy_f32", "v_log_legacy_f32"}
+HZ_TWO_DST = ("v_add_co_u32", "v_sub_co_u32", "v_subrev_co_u32", "v_addc_co_u32", "v_subb_co_u32", "v_subbrev_co_u32",
+              "v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32", "v_div_scale_", "v_mad_u64_u32",
+              "v_mad_i64_i32")
+HZ_SHIFT64 = {"v_lshlrev_b64", "v_lshrrev_b64", "v_ashrrev_i64"}
+# VALUs that read VCC as their lane mask without naming it as src2 (VALUMaskWrite) and those whose src2 is the mask
+HZ_VCC_MASK_READERS = ("v_cndmask_b32_e32", "v_cndmask_b16_e32", "v_addc_co_u32_e32", "v_add_co_ci_u32_e32",
+                       "v_subb_co_u32_e32", "v_sub_co_ci_u32_e32", "v_subbrev_co_u32_e32", "v_subrev_co_ci_u32_e32",
+                       "v_div_fmas_f32", "v_div_fmas_f64")
+HZ_SRC2_MASK_READERS = ("v_cndmask_b32_e64", "v_cndmask_b16_e64", "v_addc_co_u32_e64", "v_add_co_ci_u32_e64",
+                        "v_subb_co_u32_e64", "v_sub_co_ci_u32_e64", "v_subbrev_co_u32_e64", "v_subrev_co_ci_u32_e64")
+GFX101X = {"gfx1010", "gfx1011", "gfx1012", "gfx1013", "gfx10-1-generic"}
+VALU_TRANS_USE_CPUS = {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx11-generic"}
+
+
+def hz_regs(text: str):
+    out = []
+    for m in HZ_REG_RE.finditer(text):
+        if m.group(1):
+            base = HZ_VBASE if m.group(1) == "v" else 0
+            out.extend(base + r for r in range(int(m.group(2)), int(m.group(3)) + 1))
+        elif m.group(4):
+            out.append((HZ_VBASE if m.group(4) == "v" else 0) + int(m.group(5)))
+        else:
+            out.extend(HZ_NAMED[m.group(6)])
+    return tuple(out)
+
+
+def hz_base(mn: str) -> str:
+    for suf in ("_e32", "_e64", "_e64_dpp", "_dpp", "_sdwa"):
+        if mn.endswith(suf):
+            return mn[: -len(suf)]
+    return mn
+
+
+def hz_decode(ins, wave64: bool):
+    """Operand roles LLVM gives this instruction: explicit defs and uses per operand, implicit defs and uses."""
+    mn = ins["mnem"]
+    ops = []
+    for o in split_operands(ins["ops"]):
+        kept = [t for t in o.split() if t.lower() not in HZ_MODIFIERS and not HZ_MODKV_RE.match(t)]
+        if kept:
+            ops.append(" ".join(kept))
+    regs = [hz_regs(o) for o in ops]
+    exec_regs = HZ_EXEC if wave64 else HZ_EXEC[:1]
+    vcc_regs = HZ_VCC if wave64 else HZ_VCC[:1]
+    d = {"cls": "OTHER", "defs": [], "uses": [], "idefs": [], "iuses": [], "store": False}
+    if mn.startswith("v_"):
+        d["cls"] = "VALU"
+        d["iuses"] = [exec_regs]
+        if mn == "v_nop":
+            pass
+        elif mn == "v_swap_b32":
+            d["defs"], d["uses"] = regs[:2], regs[:2]
+        elif mn.startswith(HZ_TWO_DST):
+            d["defs"], d["uses"] = regs[:2], regs[2:]
+        elif mn.startswith("v_cmp") and not mn.startswith("v_cmpx") or mn.startswith("v_readfirstlane"):
+            d["defs"], d["uses"] = regs[:1], regs[1:]
+        elif mn.startswith("v_cmpx"):
+            raise ValueError(f"0x{ins['addr']:x}: hazard model has no v_cmpx (EXEC write by a VALU): '{mn}'")
+        else:
+            d["defs"], d["uses"] = regs[:1], regs[1:]
+        if mn.startswith("v_div_fmas"):
+            d["iuses"] = [exec_regs, vcc_regs]
+    elif mn.startswith(("global_", "scratch_", "flat_", "buffer_")) or mn.startswith("ds_"):
+        d["cls"] = "DS" if mn.startswith("ds_") else "VMEM"
+        d["iuses"] = [exec_regs] if mn != "global_inv" else []
+        atomic = "_atomic" in mn or (mn.startswith("ds_") and ("_rtn" in mn or mn.startswith(("ds_add", "ds_sub", "ds_and", "ds_or", "ds_xor", "ds_min", "ds_max", "ds_cmp", "ds_wrxchg", "ds_storexchg"))))
+        toks = ins["ops"].lower().split()
+        returns = "_rtn" in mn or "glc" in toks or "sc0" in toks or "th:th_atomic_return" in ins["ops"].lower()
+        store = "_store" in mn or mn.startswith("ds_write") or (atomic and d["cls"] == "VMEM")
+        d["store"] = store
+        if mn == "global_inv" or (store and not (atomic and returns)) or (atomic and not returns):
+            d["uses"] = regs
+        else:
+            d["defs"], d["uses"] = regs[:1], regs[1:]
+    elif mn.startswith(("s_load", "s_buffer_load", "s_dcache", "s_gl1_inv", "s_scratch_load")):
+        d["cls"] = "SMEM"
+        if mn.startswith(("s_load", "s_buffer_load", "s_scratch_load")):
+            d["defs"], d["uses"] = regs[:1], regs[1:]
+    elif mn.startswith("s_"):
+        if mn in HZ_SOPP or mn.startswith("s_cbranch_"):
+            d["cls"] = "SOPP"
+            d["uses"] = regs
+            if mn.startswith("s_cbranch_vcc"):
+                d["iuses"] = [vcc_regs]
+            elif mn.startswith("s_cbranch_exec"):
+                d["iuses"] = [exec_regs]
+        else:
+            d["cls"] = "SALU"
+            if mn.startswith(("s_cmp", "s_bitcmp", "s_setpc", "s_waitcnt_", "s_barrier_signal")):
+                d["uses"] = regs
+            else:
+                d["defs"], d["uses"] = regs[:1], regs[1:]
+            if "_saveexec_" in mn:
+                d["idefs"], d["iuses"] = [exec_regs], [exec_regs]
+    else:
+        raise ValueError(f"0x{ins['addr']:x}: hazard model does not know '{mn}'")
+    base = hz_base(mn)
+    d["trans"] = base in HZ_TRANS
+    d["mfma"] = mn.startswith("v_mfma")
+    d["wmma"] = mn.startswith(("v_wmma", "v_swmmac"))
+    d["dot"] = mn.startswith("v_dot")
+    d["all_defs"] = frozenset(r for t in d["defs"] + d["idefs"] for r in t)
+    d["all_uses"] = frozenset(r for t in d["uses"] + d["iuses"] for r in t)
+    d["exp_uses"] = frozenset(r for t in d["uses"] for r in t)
+    return d
+
+
+def hz_ws(ins) -> int:
+    return inst_wait_states(ins)
+
+
+def hz_imm16(ins) -> int:
+    return ins["words"][0] & 0xFFFF
+
+
+def hz_depctr_field(ins, field: str):
+    """Value of one s_waitcnt_depctr field (None if ins is not s_waitcnt_depctr / s_wait_alu)."""
+    if ins["mnem"] not in ("s_waitcnt_depctr", "s_wait_alu"):
+        return None
+    imm = hz_imm16(ins)
+    lo, width = {"sa_sdst": (0, 1), "va_vcc": (1, 1), "vm_vsrc": (2, 3), "va_sdst": (9, 3), "va_vdst": (12, 4)}[field]
+    return (imm >> lo) & ((1 << width) - 1)
+
+
+class HzKernel:
+    """One kernel's CFG with decoded operand roles and the path searches the rules share."""
+
+    def __init__(self, fn_name, insts, bbs, reachable, cpu, xnack, wave64):
+        self.fn, self.insts, self.bbs, self.reach = fn_name, insts, bbs, reachable
+        self.cpu, self.xnack, self.wave64 = cpu, xnack, wave64
+        self.gen = 9 if cpu.startswith("gfx9") else int(cpu[3:5])
+        self.gfx90a = cpu in ("gfx90a", "gfx942", "gfx950")
+        self.gfx940 = cpu in ("gfx942", "gfx950")
+        self.gfx950 = cpu == "gfx950"
+        self.d = {id(i): hz_decode(i, wave64) for i in insts}
+        self.loc = {}
+        for b, bb in enumerate(bbs):
+            for p, i in enumerate(bb["insts"]):
+                self.loc[id(i)] = (b, p)
+        self.violations = []
+
+    def D(self, ins):
+        return self.d[id(ins)]
+
+    def report(self, rule, ins, text):
+        self.violations.append((rule, f"{self.fn} @ 0x{ins['addr']:x}: [{rule}] '{ins['mnem']} {ins['ops'].strip()}' "
+                                      f"{text}"))
+
+    def since(self, ins, is_hazard, limit, count=hz_ws):
+        """LLVM getWaitStatesSince: wait states from the nearest is_hazard instruction to ins over every path
+        (minimum), or HZ_INF when none is within limit."""
+        b0, p0 = self.loc[id(ins)]
+        memo = {}
+
+        def walk(b, i, ws):
+            insts = self.bbs[b]["insts"]
+            while i >= 0:
+                if is_hazard(insts[i]):
+                    return ws
+                ws += count(insts[i])
+                if ws >= limit:
+                    return HZ_INF
+                i -= 1
+            key = (b, ws)
+            if key in memo:
+                return memo[key]
+            memo[key] = HZ_INF
+            best = HZ_INF
+            for p in self.bbs[b]["preds"]:
+                if p in self.reach:
+                    best = min(best, walk(p, len(self.bbs[p]["insts"]) - 1, ws))
+            memo[key] = best
+            return best
+
+        return walk(b0, p0 - 1, 0)
+
+    def reaches(self, ins, is_hazard, is_expired, start=None):
+        """LLVM getWaitStatesSince with an IsExpired that ignores the count: True when a path back from ins meets an
+        is_hazard instruction before an is_expired one."""
+        b0, p0 = self.loc[id(start if start is not None else ins)]
+        seen = set()
+        work = [(b0, p0 - 1)]
+        while work:
+            b, i = work.pop()
+            insts = self.bbs[b]["insts"]
+            stopped = False
+            while i >= 0:
+                if is_hazard(insts[i]):
+                    return True
+                if is_expired(insts[i]):
+                    stopped = True
+                    break
+                i -= 1
+            if not stopped:
+                for p in self.bbs[b]["preds"]:
+                    if p in self.reach and p not in seen:
+                        seen.add(p)
+                        work.append((p, len(self.bbs[p]["insts"]) - 1))
+        return False
+
+    def has_hazard(self, ins, state, step):
+        """LLVM hasHazard<StateT>: step(state, I) -> ('found'|'expired'|None, new_state); states are hashable."""
+        b0, p0 = self.loc[id(ins)]
+        seen = set()
+        work = [(b0, p0 - 1, state)]
+        while work:
+            b, i, st = work.pop()
+            insts = self.bbs[b]["insts"]
+            expired = False
+            while i >= 0:
+                res, st = step(st, insts[i])
+                if res == "found":
+                    return True
+                if res == "expired":
+                    expired = True
+                    break
+                i -= 1
+            if not expired:
+                for p in self.bbs[b]["preds"]:
+                    if p in self.reach and (p, st) not in seen:
+                        seen.add((p, st))
+                        work.append((p, len(self.bbs[p]["insts"]) - 1, st))
+        return False
+
+    def def_since(self, ins, regs, pred, limit):
+        regs = frozenset(regs)
+        return self.since(ins, lambda I: pred(I) and bool(self.D(I)["all_defs"] & regs), limit)
+
+    # ---- rules ----------------------------------------------------------------------------------------------------
+
+    def is_valu(self, I):
+        return self.D(I)["cls"] == "VALU"
+
+    def soft_clause(self):
+        """checkSoftClauseHazards (XNACK on/any): SMEM on gfx9 and gfx10, VMEM on gfx9; the clause is the run of up to
+        5 immediately preceding SMEM (VMEM) instructions in layout order."""
+        for k, ins in enumerate(self.insts):
+            cls = self.D(ins)["cls"]
+            if cls != "SMEM" and not (cls == "VMEM" and self.gen == 9):
+                continue
+            cdefs, cuses = set(), set()
+            j = k - 1
+            while j >= 0 and k - j <= 5 and self.D(self.insts[j])["cls"] == cls:
+                cdefs |= self.D(self.insts[j])["all_defs"]
+                cuses |= self.D(self.insts[j])["all_uses"]
+                j -= 1
+            if not cdefs:
+                continue
+            if self.D(ins)["store"]:
+                self.report("soft-clause", ins, "stores in a soft clause of loads (needs 1 wait state, has 0)")
+                continue
+            cdefs |= self.D(ins)["all_defs"]
+            cuses |= self.D(ins)["all_uses"]
+            if cdefs & cuses:
+                self.report("soft-clause", ins, "joins a soft clause that writes a register the clause reads "
+                                                "(needs 1 wait state, has 0)")
+
+    def gfx9_rules(self, ins):
+        d = self.D(ins)
+        if d["cls"] == "VMEM":  # checkVMEMHazards: VALU SGPR write -> VMEM SGPR read
+            for r in sorted(r for r in d["all_uses"] if r < HZ_VBASE):
+                ws = self.def_since(ins, (r,), self.is_valu, 5)
+                if ws < 5:
+                    self.report("vmem-sgpr", ins, f"reads s{r} {ws} wait state(s) after a VALU wrote it (needs 5)")
+                    break
+        if d["cls"] == "VALU" and ins["mnem"].startswith("v_div_fmas"):  # checkDivFMasHazards
+            ws = self.def_since(ins, HZ_VCC, self.is_valu, 4)
+            if ws < 4:
+                self.report("div-fmas", ins, f"reads VCC {ws} wait state(s) after a VALU wrote it (needs 4)")
+
+    def gfx940_valu(self, ins):
+        d = self.D(ins)
+        if d["cls"] != "VALU":
+            return
+        uses = d["exp_uses"]
+        if not d["trans"]:  # checkVALUHazards: TransDefWaitstates
+            def trans_def(I):
+                dI = self.D(I)
+                return dI["trans"] and bool(frozenset(dI["defs"][0]) & uses)
+            ws = self.since(ins, trans_def, 1)
+            if ws < 1:
+                self.report("trans-forward", ins, "reads the result of the transcendental VALU before it (needs 1)")
+        sg = sorted(r for r in d["all_uses"] if r < HZ_VBASE and (r in uses or r in HZ_VCC))
+        for r in sg:  # VALUWriteSGPRVALUReadWaitstates (explicit SGPR uses and any VCC read)
+            if r in HZ_EXEC:
+                continue
+            ws = self.def_since(ins, (r,), self.is_valu, 2)
+            if ws < 2:
+                self.report("valu-sgpr-valu", ins, f"reads s{r} {ws} wait state(s) after a VALU wrote it (needs 2)")
+                break
+        if ins["mnem"].startswith(("v_readfirstlane", "v_readlane")):  # VALUWriteVGPRReadlaneRead
+            ws = self.def_since(ins, d["uses"][0], self.is_valu, 1)
+            if ws < 1:
+                self.report("readlane-vgpr", ins, "reads a VGPR the VALU right before it wrote (needs 1)")
+
+    def nearest(self, ins, match, limit):
+        """[(ws, I)]: the nearest match on every path back from ins with fewer than limit wait states between."""
+        b0, p0 = self.loc[id(ins)]
+        memo = {}
+        byid = {}
+
+        def walk(b, i, ws):
+            insts = self.bbs[b]["insts"]
+            while i >= 0:
+                if match(insts[i]):
+                    byid[id(insts[i])] = insts[i]
+                    return frozenset([(ws, id(insts[i]))])
+                ws += hz_ws(insts[i])
+                if ws >= limit:
+                    return frozenset()
+                i -= 1
+            key = (b, ws)
+            if key in memo:
+                return memo[key]
+            memo[key] = frozenset()
+            res = frozenset()
+            for p in self.bbs[b]["preds"]:
+                if p in self.reach:
+                    res |= walk(p, len(self.bbs[p]["insts"]) - 1, ws)
+            memo[key] = res
+            return res
+
+        return [(ws, byid[i]) for ws, i in sorted(walk(b0, p0 - 1, 0))]
+
+    def mfma_info(self, I):
+        if I["mnem"] not in ("v_mfma_f32_16x16x16f16", "v_mfma_f32_16x16x16_f16"):
+            raise ValueError(f"0x{I['addr']:x}: hazard model has no pass count for '{I['mnem']}'")
+        return (4, True) if self.gfx940 else (8, False)  # (passes, XDL)
+
+    def mfma_write_read_need(self, mfma):
+        """MFMA result -> VALU, VMEM or DS read, and the VALU / VMEM WAW (same tables in checkMAIVALUHazards)."""
+        passes, xdl = self.mfma_info(mfma)
+        if self.gfx940:
+            return passes + 3 + (1 if self.gfx950 and passes != 2 else 0) if xdl else passes + 2
+        return {2: 5, 8: 11, 16: 19}[passes]
+
+    def writes(self, I, regs, pred):
+        dI = self.D(I)
+        return pred(dI) and bool(dI["defs"]) and bool(frozenset(dI["defs"][0]) & regs)
+
+    def mai_rules(self, ins):
+        """checkMAIHazards90A (MFMA) and checkMAIVALUHazards (VALU / VMEM / DS) for gfx90a, gfx942, gfx950."""
+        d = self.D(ins)
+        if d["mfma"]:
+            for slot, use in enumerate(d["uses"][:3]):
+                regs = frozenset(use)
+                if not regs:
+                    continue
+                ws = self.def_since(ins, regs, lambda I: self.is_valu(I) and not self.D(I)["mfma"] and
+                                    not self.D(I)["dot"], 19)
+                if ws < 2:
+                    self.report("mai-valu-write", ins, f"reads src{slot} {ws} wait state(s) after a VALU wrote it "
+                                                       "(needs 2)")
+                for ws, mi1 in self.nearest(ins, lambda I: self.writes(I, regs, lambda x: x["mfma"]), 19):
+                    passes, xdl = self.mfma_info(mi1)
+                    if slot == 2:
+                        if tuple(self.D(mi1)["defs"][0]) == tuple(use):
+                            need = 2 if self.gfx940 and passes == 2 else 0
+                        elif self.gfx940:
+                            need = passes + 1 + (1 if self.gfx950 else 0) if xdl else passes
+                        else:
+                            need = {2: 2, 8: 8, 16: 16}[passes]
+                    elif self.gfx940:
+                        need = passes + 3 + (1 if self.gfx950 and passes != 2 else 0) if xdl else passes + 2
+                    else:
+                        need = {2: 5, 8: 11, 16: 19}[passes]
+                    if ws < need:
+                        self.report("mfma-mfma", ins, f"reads src{slot} {ws} wait state(s) after an MFMA wrote it "
+                                                      f"(needs {need})")
+            return
+        if d["cls"] not in ("VALU", "VMEM", "DS"):
+            return
+        mem = d["cls"] != "VALU"
+        for slot, use in enumerate(d["uses"]):
+            regs = frozenset(use)
+            if not regs:
+                continue
+            for ws, dot in self.nearest(ins, lambda I: self.writes(I, regs, lambda x: x["dot"]), 19):
+                need = (0 if slot == 2 else 3) if dot["mnem"] == ins["mnem"] else 3
+                if ws < need:
+                    self.report("dot-read", ins, f"reads a DOT result {ws} wait state(s) after it (needs {need})")
+            for ws, mfma in self.nearest(ins, lambda I: self.writes(I, regs, lambda x: x["mfma"]), 19):
+                need = self.mfma_write_read_need(mfma)
+                if ws < need:
+                    self.report("mfma-read", ins, f"{'VMEM/DS' if mem else 'VALU'} reads an MFMA result {ws} wait "
+                                                  f"state(s) after it (needs {need})")
+        for dfn in d["defs"]:
+            regs = frozenset(dfn)
+            if not any(r >= HZ_VBASE for r in regs):
+                continue
+            for ws, dot in self.nearest(ins, lambda I: self.writes(I, regs, lambda x: x["dot"]), 19):
+                if dot["mnem"] != ins["mnem"] and ws < 3:
+                    self.report("dot-waw", ins, f"overwrites a DOT result {ws} wait state(s) after it (needs 3)")
+            for ws, mfma in self.nearest(ins, lambda I: self.writes(I, regs, lambda x: x["mfma"]), 19):
+                need = self.mfma_write_read_need(mfma)
+                if ws < need:
+                    self.report("mfma-waw", ins, f"overwrites an MFMA result {ws} wait state(s) after it "
+                                                 f"(needs {need})")
+
+            def srcc_read(I):
+                dI = self.D(I)
+                return (dI["mfma"] and len(dI["uses"]) > 2 and bool(frozenset(dI["uses"][2]) & regs) and
+                        (not self.gfx940 or self.mfma_info(I)[1]))
+            for ws, mfma in self.nearest(ins, srcc_read, 15):
+                need = {2: 1, 4: 3, 8: 7}.get(self.mfma_info(mfma)[0], 15)
+                if ws < need:
+                    self.report("mfma-srcc-war", ins, f"overwrites an MFMA srcC {ws} wait state(s) after the MFMA "
+                                                      f"read it (needs {need})")
+
+    def shift64(self, ins, used_vgprs):
+        """fixShift64HighRegBug (gfx90a+): a 64-bit shift whose amount is the last VGPR of an 8-register block and the
+        next VGPR is unused in the kernel."""
+        d = self.D(ins)
+        if hz_base(ins["mnem"]) not in HZ_SHIFT64 or not d["uses"] or len(d["uses"][0]) != 1:
+            return
+        amt = d["uses"][0][0]
+        if amt < HZ_VBASE or (amt - HZ_VBASE) & 7 != 7:
+            return
+        if amt - HZ_VBASE != 255 and (amt + 1) in used_vgprs:
+            return
+        self.report("shift64-high-reg", ins, f"takes its shift amount from v{amt - HZ_VBASE}, the last VGPR of its "
+                                             "allocation block")
+
+    def gfx101x_rules(self, ins, has_lds_and_vmem):
+        d = self.D(ins)
+        is_vm_ds = lambda I: self.D(I)["cls"] in ("VMEM", "DS")
+        if d["cls"] in ("SALU", "SMEM") and d["defs"]:  # fixVMEMtoScalarWriteHazards
+            regs = frozenset(r for t in d["defs"] for r in t)
+
+            def vm_reads(I):
+                return is_vm_ds(I) and bool(self.D(I)["all_uses"] & regs)
+
+            def expired(I):
+                return (self.is_valu(I) or (I["mnem"] == "s_waitcnt" and hz_imm16(I) == 0) or
+                        hz_depctr_field(I, "vm_vsrc") == 0)
+            if self.reaches(ins, vm_reads, expired):
+                self.report("vmem-to-scalar-write", ins, "overwrites an SGPR a VMEM/DS before it reads with no VALU, "
+                                                         "s_waitcnt 0 or depctr vm_vsrc(0) between")
+        if d["cls"] == "VALU":  # fixSMEMtoVectorWriteHazards
+            sdst = None
+            if ins["mnem"].startswith(("v_readfirstlane", "v_readlane")) or (ins["mnem"].startswith("v_cmp")):
+                sdst = d["defs"][0]
+            elif ins["mnem"].startswith(HZ_TWO_DST) and len(d["defs"]) > 1:
+                sdst = d["defs"][1]
+            if sdst is not None and all(r < HZ_VBASE for r in sdst):
+                regs = frozenset(sdst)
+
+                def smem_reads(I):
+                    return self.D(I)["cls"] == "SMEM" and bool(self.D(I)["all_uses"] & regs)
+
+                def expired(I):
+                    dI = self.D(I)
+                    mn = I["mnem"]
+                    if dI["cls"] not in ("SALU", "SOPP"):
+                        return False
+                    if mn in ("s_waitcnt_vscnt", "s_waitcnt_vmcnt", "s_waitcnt_expcnt"):
+                        return False
+                    if mn == "s_waitcnt_lgkmcnt":
+                        return hz_imm16(I) == 0 and HZ_NULL in dI["all_uses"]
+                    if mn == "s_waitcnt":
+                        return (hz_imm16(I) >> 8) & 0x3F == 0
+                    return dI["cls"] == "SALU"
+                if self.reaches(ins, smem_reads, expired):
+                    self.report("smem-to-vector-write", ins, "writes an SGPR an SMEM before it reads with no SALU or "
+                                                             "lgkmcnt(0) between")
+        if has_lds_and_vmem and d["cls"] in ("VMEM", "DS"):  # fixLdsBranchVmemWARHazard
+            kind = d["cls"]
+            vscnt0 = lambda I: I["mnem"] == "s_waitcnt_vscnt" and HZ_NULL in self.D(I)["all_uses"] and \
+                hz_imm16(I) == 0
+
+            def branch_after_other(I):
+                if I["mnem"] not in BRANCH_MNEMONICS:
+                    return False
+                return self.reaches(None, lambda J: is_vm_ds(J) and self.D(J)["cls"] != kind,
+                                    lambda J: self.D(J)["cls"] == kind or vscnt0(J), start=I)
+            if self.reaches(ins, branch_after_other, lambda I: is_vm_ds(I) or vscnt0(I)):
+                self.report("lds-branch-vmem-war", ins, "follows a branch after an LDS/VMEM access of the other kind "
+                                                        "with no s_waitcnt_vscnt null, 0 between")
+
+    def valu_trans_use(self, ins):
+        """fixVALUTransUseHazard (gfx1100-gfx1103, gfx11-generic)."""
+        d = self.D(ins)
+        if d["cls"] != "VALU":
+            return
+        srcs = frozenset(r for r in d["exp_uses"] if r >= HZ_VBASE)
+        if not srcs:
+            return
+
+        def step(st, I):
+            valus, trans = st
+            if valus > 5 or trans > 1:
+                return "expired", st
+            dI = self.D(I)
+            if dI["cls"] in ("VMEM", "DS") or hz_depctr_field(I, "va_vdst") == 0:
+                return "expired", st
+            if dI["trans"] and dI["all_defs"] & srcs:
+                return "found", st
+            return None, (valus + (dI["cls"] == "VALU"), trans + dI["trans"])
+        if self.has_hazard(ins, (0, 0), step):
+            self.report("valu-trans-use", ins, "reads a transcendental result within 5 VALUs with no depctr "
+                                               "va_vdst(0) between")
+
+    def wmma(self, ins):
+        """fixWMMAHazards (gfx11, gfx12): src0/src1 overlap the previous WMMA's result with no VALU between."""
+        d = self.D(ins)
+        if not d["wmma"]:
+            return
+        ab = frozenset(d["uses"][0]) | frozenset(d["uses"][1])
+        if self.reaches(ins, lambda I: self.D(I)["wmma"] and bool(frozenset(self.D(I)["defs"][0]) & ab),
+                        self.is_valu):
+            self.report("wmma-wmma", ins, "reads the previous WMMA's result as src0/src1 with no VALU between")
+
+    def partial_forwarding(self, ins):
+        """fixVALUPartialForwardingHazard (gfx11 wave64)."""
+        d = self.D(ins)
+        if d["cls"] != "VALU":
+            return
+        srcs = []
+        for t in d["uses"]:
+            if t and all(r >= HZ_VBASE for r in t) and t not in srcs:
+                srcs.append(t)
+        if len(srcs) <= 1:
+            return
+
+        def step(st, I):
+            defpos, execpos, valus = st
+            if valus > 8:
+                return "expired", st
+            dI = self.D(I)
+            if dI["cls"] in ("VMEM", "DS") or hz_depctr_field(I, "va_vdst") == 0:
+                return "expired", st
+            dp = dict(defpos)
+            changed = False
+            if dI["cls"] == "VALU":
+                for s in srcs:
+                    if s not in dp and dI["all_defs"] & frozenset(s):
+                        dp[s] = valus
+                        changed = True
+            elif dI["cls"] in ("SALU", "SOPP") and execpos >= HZ_INF and dp and dI["all_defs"] & frozenset(HZ_EXEC):
+                execpos = valus
+                changed = True
+            nst = (tuple(sorted(dp.items())), execpos, valus)
+            res = None
+            if valus > 4 and not dp:
+                res = "expired"
+            elif changed and execpos < HZ_INF:
+                pre = min((v for v in dp.values() if v >= execpos), default=HZ_INF)
+                post = min((v for v in dp.values() if v < execpos), default=HZ_INF)
+                if post < HZ_INF:
+                    if post > 4 or (execpos - post) - 1 > 2:
+                        res = "expired"
+                    elif pre < HZ_INF:
+                        i1, i2 = pre - execpos, (execpos - post) - 1
+                        res = "expired" if i1 > 2 or i1 + i2 > 2 else "found"
+            if res is None:
+                nst = (nst[0], nst[1], valus + (dI["cls"] == "VALU"))
+            return res, nst
+        if self.has_hazard(ins, ((), HZ_INF, 0), step):
+            self.report("valu-partial-forwarding", ins, "reads VGPRs written on both sides of an EXEC change with no "
+                                                        "depctr va_vdst(0) between")
+
+    def mask_write(self, ins):
+        """fixVALUMaskWriteHazard (gfx11 wave64): the SGPR write after a VALU read it as a lane mask is followed by a
+        depctr sa_sdst(0) (SALU write), va_sdst(0) or va_vcc(0) (VALU write)."""
+        d = self.D(ins)
+        if d["cls"] not in ("VALU", "SALU", "SOPP"):
+            return
+        ign = frozenset(HZ_EXEC + (HZ_M0, HZ_NULL))
+        hdef = None
+        for t in d["defs"]:
+            if t and all(r < HZ_VBASE for r in t) and not (frozenset(t) & ign):
+                hdef = t
+                break
+        if hdef is None:
+            for t in d["idefs"]:
+                if t and frozenset(t) <= frozenset(HZ_VCC):
+                    hdef = t
+                    break
+        if hdef is None:
+            return
+        is_vcc = frozenset(hdef) <= frozenset(HZ_VCC)
+
+        def step(st, I):
+            if not st:
+                return "expired", st
+            mn = I["mnem"]
+            if mn in HZ_VCC_MASK_READERS:
+                if is_vcc:
+                    return "found", st
+            elif mn in HZ_SRC2_MASK_READERS:
+                if frozenset(self.D(I)["uses"][2]) & frozenset(hdef):
+                    return "found", st
+            if mn not in ("s_waitcnt_depctr", "s_wait_alu"):
+                st = frozenset(r for r in st if r not in self.D(I)["all_defs"])
+            return None, st
+        if not self.has_hazard(ins, frozenset(hdef), step):
+            return
+        b, p = self.loc[id(ins)]
+        nxt = self.bbs[b]["insts"][p + 1] if p + 1 < len(self.bbs[b]["insts"]) else None
+        field = ("va_vcc" if is_vcc else "va_sdst") if d["cls"] == "VALU" else "sa_sdst"
+        if nxt is None or hz_depctr_field(nxt, field) != 0:
+            self.report("valu-mask-write", ins, f"writes an SGPR a VALU read as a lane mask and is not followed by "
+                                                f"depctr {field}(0)")
+
+    def sgpr_hazards(self):
+        """AMDGPUWaitSGPRHazards (gfx12): the fixed point over the final code needs no further s_wait_alu."""
+        empty = (frozenset(), frozenset(), frozenset(), 0)  # tracked pairs, SALU-written, VALU-written, VCC source
+
+        def num(r):
+            return None if r in (HZ_M0, HZ_NULL) + HZ_EXEC or r > 127 else r
+
+        def run(b, st, emit):
+            tracked, salu, valu, vcc = (set(st[0]), set(st[1]), set(st[2]), st[3])
+            for I in self.bbs[b]["insts"]:
+                dI = self.D(I)
+                if dI["cls"] == "SMEM":
+                    salu, valu, vcc = set(), set(), 0
+                    continue
+                if I["mnem"] in ("s_waitcnt_depctr", "s_wait_alu"):
+                    if hz_depctr_field(I, "va_vcc") == 0:
+                        vcc &= ~2
+                    if hz_depctr_field(I, "sa_sdst") == 0:
+                        salu = set()
+                        vcc &= ~1
+                    if hz_depctr_field(I, "va_sdst") == 0:
+                        valu = set()
+                    continue
+                is_valu = dI["cls"] == "VALU"
+                if not is_valu and dI["cls"] not in ("SALU", "SOPP"):
+                    continue
+                wait = 0
+                seen = set()
+                for imp, t in [(False, t) for t in dI["uses"]] + [(True, t) for t in dI["iuses"]]:
+                    rs = [r for r in t if r < HZ_VBASE]
+                    vcc_op = bool(rs) and frozenset(rs) <= frozenset(HZ_VCC)
+                    if not rs or (imp and not vcc_op) or tuple(rs) in seen:
+                        continue
+                    seen.add(tuple(rs))
+                    if num(rs[0]) is None:
+                        continue
+                    pair = (rs[0] >> 1) & 0x3F
+                    if pair not in tracked:
+                        if is_valu:
+                            tracked.add(pair)
+                        continue
+                    if not is_valu:
+                        if vcc_op:
+                            if vcc & 2:
+                                vcc = 0
+                        else:
+                            valu = set()
+                    for r in rs:
+                        if r in salu:
+                            wait |= 2
+                        if is_valu and r in valu:
+                            wait |= 1
+                    if vcc_op and vcc:
+                        if vcc & 1:
+                            wait |= 2
+                        if vcc & 2:
+                            wait |= 4
+                if wait:
+                    if emit:
+                        need = "|".join(n for bit, n in ((4, "va_vcc"), (2, "sa_sdst"), (1, "va_sdst")) if wait & bit)
+                        self.report("sgpr-read-hazard", I, f"reads an SGPR with an uncommitted write and no "
+                                                           f"s_wait_alu {need}(0) before it")
+                    if wait & 4:
+                        vcc &= ~2
+                    if wait & 2:
+                        salu = set()
+                        vcc &= ~1
+                    if wait & 1:
+                        valu = set()
+                seen = set()
+                for imp, t in [(False, t) for t in dI["defs"]] + [(True, t) for t in dI["idefs"]]:
+                    rs = [r for r in t if r < HZ_VBASE]
+                    vcc_op = bool(rs) and frozenset(rs) <= frozenset(HZ_VCC)
+                    if not rs or (imp and not vcc_op) or tuple(rs) in seen:
+                        continue
+                    seen.add(tuple(rs))
+                    if num(rs[0]) is None:
+                        continue
+                    if ((rs[0] >> 1) & 0x3F) not in tracked:
+                        continue
+                    if vcc_op:
+                        vcc = 2 if is_valu else 1
+                    else:
+                        (valu if is_valu else salu).update(rs)
+            return (frozenset(tracked), frozenset(salu), frozenset(valu), vcc)
+
+        order = sorted(self.reach)
+        state_in = {b: empty for b in order}
+        state_out = {b: empty for b in order}
+        npreds = {b: len([p for p in self.bbs[b]["preds"] if p in self.reach]) for b in order}
+        work = list(reversed(order))
+        inwork = set(work)
+        while work:
+            b = work.pop()
+            inwork.discard(b)
+            out = run(b, state_in[b], False)
+            if out == state_out[b]:
+                continue
+            state_out[b] = out
+            for s in self.bbs[b]["succs"]:
+                if s not in self.reach:
+                    continue
+                cur = state_in[s]
+                if npreds[s] == 1 and s != 0:
+                    new = out
+                else:
+                    new = (cur[0] | out[0], cur[1] | out[1], cur[2] | out[2], cur[3] | out[3])
+                if new != cur:
+                    state_in[s] = new
+                    if s not in inwork:
+                        work.append(s)
+                        inwork.add(s)
+        for b in order:
+            run(b, state_in[b], True)
+
+
+def check_gcn_hazards(fn_name, insts, bbs, reachable, cpu, xnack, wave64):
+    """Check 9: return [(rule, message)] for every hazard the final code leaves unresolved."""
+    k = HzKernel(fn_name, insts, bbs, reachable, cpu, xnack, wave64)
+    used_vgprs = set()
+    has_lds = has_vmem = False
+    for ins in insts:
+        dd = k.D(ins)
+        used_vgprs |= {r for r in dd["all_defs"] | dd["all_uses"] if r >= HZ_VBASE}
+        has_lds |= dd["cls"] == "DS"
+        has_vmem |= dd["cls"] == "VMEM"
+    if xnack and k.gen <= 10:
+        k.soft_clause()
+    for b in sorted(reachable):
+        for ins in bbs[b]["insts"]:
+            if k.gen == 9:
+                k.gfx9_rules(ins)
+                if k.gfx940:
+                    k.gfx940_valu(ins)
+                if k.gfx90a:
+                    k.mai_rules(ins)
+                    k.shift64(ins, used_vgprs)
+            if cpu in GFX101X:
+                k.gfx101x_rules(ins, has_lds and has_vmem)
+            if cpu in VALU_TRANS_USE_CPUS:
+                k.valu_trans_use(ins)
+            if k.gen >= 11:
+                k.wmma(ins)
+            if k.gen == 11 and wave64:
+                k.partial_forwarding(ins)
+                k.mask_write(ins)
+    if k.gen == 12:
+        k.sgpr_hazards()
+    return k.violations
+
+
 def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_watchdog: bool, verbose: bool,
                   wd_sgpr: str = "s97", store_hazard_waits: int = 0):
     if not insts:
@@ -794,6 +1586,7 @@ def verify_kernel(fn_name: str, insts, abi_info, unpacked_tid: bool, require_wat
     if verbose:
         print(f"  [OK] {fn_name}: {len(insts)} insts, {len(bbs)} BBs ({len(reachable)} reachable), "
               f"{len(sccs)} loop SCCs, abi_sgprs={abi_s}, 0 uninit reads")
+    return bbs, reachable
 
 
 def main():
@@ -842,9 +1635,14 @@ def main():
     unpacked_tid = mcpu.startswith("gfx10") or mcpu.startswith("gfx9")
     seen_wmma = False
     seen_mfma = False
+    xnack = (e_flags & 0x300) in (0x100, 0x300)  # EF_AMDGPU_FEATURE_XNACK_ANY_V4 / _ON_V4
+    hazards = []
     for fn_name, insts in funcs.items():
-        verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog, args.verbose,
-                      watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
+        bbs, reachable = verify_kernel(fn_name, insts, abis.get(fn_name), unpacked_tid, args.require_watchdog,
+                                       args.verbose, watchdog_sgpr(mcpu), STORE_DATA_HAZARD_WAITS.get(mcpu, 0))
+        abi = abis.get(fn_name)
+        wave64 = mcpu.startswith("gfx9") or not (abi and abi["wave32"])
+        hazards += check_gcn_hazards(fn_name, insts, bbs, reachable, mcpu, xnack, wave64)
         if listing is not None:
             check_listing(fn_name, insts, listing[fn_name], sizes.get(fn_name, 0))
         for ins in insts:
@@ -852,6 +1650,10 @@ def main():
                 seen_wmma = True
             if ins["mnem"].startswith("v_mfma_f32_16x16x16"):
                 seen_mfma = True
+
+    if hazards:
+        raise SystemExit(f"verify_amd_hsaco FAIL: {len(hazards)} unresolved hazard(s) in {args.hsaco}:\n  "
+                         + "\n  ".join(m for _, m in hazards[:20]))
 
     if args.require_wmma and not seen_wmma:
         raise SystemExit(f"verify_amd_hsaco FAIL: --require-wmma set, but no v_wmma_f32_16x16x16_f16 found in {args.hsaco}")

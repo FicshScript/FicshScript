@@ -391,10 +391,13 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
             w1 = (soff << 25) | (off & 0x1FFFFF)
         return w0.to_bytes(4, "little") + w1.to_bytes(4, "little")
     if fmt == "VOP1":
-        vdst = reg(args[0])
-        if vdst >= 256:
-            vdst -= 256
-        ssrc0 = reg(args[1])
+        if op["name"] == "V_NOP":
+            vdst, ssrc0 = 0, 0  # no operands: vdst and src0 are encoded as 0
+        else:
+            vdst = reg(args[0])
+            if vdst >= 256:
+                vdst -= 256
+            ssrc0 = reg(args[1])
         w = (0b0111111 << 25) | (vdst << 17) | (hw << 9) | ssrc0
         return w.to_bytes(4, "little")
     if fmt == "VOP2":

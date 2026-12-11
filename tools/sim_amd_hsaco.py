@@ -1035,7 +1035,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     next_pc = w.pc + 1
 
     # 0. Control, waitcnt, barriers
-    if base in ("s_nop", "s_delay_alu", "s_waitcnt", "s_waitcnt_vscnt", "s_waitcnt_depctr",
+    if base in ("s_nop", "v_nop", "s_delay_alu", "s_waitcnt", "s_waitcnt_vscnt", "s_waitcnt_depctr",
                 "s_wait_loadcnt", "s_wait_storecnt", "s_wait_dscnt", "s_wait_kmcnt",
                 "s_wait_alu", "s_gl1_inv", "s_dcache_inv", "s_dcache_wb", "global_inv", "s_clause"):
         w.pc = next_pc
@@ -1303,6 +1303,12 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
                 w.write_lane32(specs[0], l, w.read_lane32(specs[1], l))
+    elif base == "v_swap_b32":
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                a, b = w.read_lane32(specs[0], l), w.read_lane32(specs[1], l)
+                w.write_lane32(specs[0], l, b)
+                w.write_lane32(specs[1], l, a)
     elif base == "v_not_b32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
