@@ -74,6 +74,163 @@ fn amd_encode_src(kind: i64, val: i64, has_lit: *i64, lit_val: *i64, isa_gen: i6
     return 0
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Register files of the operands against the fields that encode them. A field holds a register number only: an
+// SGPR number in a VGPR field (or the reverse) is a valid instruction on another register, which no check of the code
+// object can tell from intended code (the G3 `v_mov_b32 s5, v18` that the hardware runs as `v_mov_b32 v5, v18`). So
+// every operand kind is checked here, before any byte is written: VALU results and memory data/addresses are VGPRs,
+// except the SGPR results of v_readfirstlane/v_readlane/v_cmp and the VOP3b carry/scale flag (an even SGPR pair in
+// wave64); SALU/SMEM results, SALU sources, SMEM bases and global saddr are SGPRs; VALU sources are VGPRs, SGPRs or
+// constants, except the VGPR-only vsrc1 of VOP2 and the operands of v_readfirstlane/v_readlane/v_writelane.
+const AMD_RF_NONE = 1  // 1 << GOP_NONE
+const AMD_RF_S    = 4  // 1 << GOP_PHYS_S
+const AMD_RF_V    = 8  // 1 << GOP_PHYS_V
+const AMD_RF_I    = 16 // 1 << GOP_IMM
+const AMD_RF_SSRC = AMD_RF_S | AMD_RF_I // SALU source: SGPR or constant
+const AMD_RF_VSRC = AMD_RF_NONE | AMD_RF_S | AMD_RF_V | AMD_RF_I // VALU source (no operand: inline constant 0)
+
+fn amd_enc_rf_fail(fi: i64, op: i64, isa_gen: i64, field: *const u8, want: *const u8, kind: i64, val: i64) {
+    var ibuf: [256]u8
+    var n = gpu_msg_put(&ibuf[0], 256, 0, "operand in the wrong register file: ")
+    n = gpu_msg_put(&ibuf[0], 256, n, amd_op_mnem(op, isa_gen))
+    n = gpu_msg_put(&ibuf[0], 256, n, " ")
+    n = gpu_msg_put(&ibuf[0], 256, n, field)
+    n = gpu_msg_put(&ibuf[0], 256, n, " (")
+    n = gpu_msg_put(&ibuf[0], 256, n, want)
+    n = gpu_msg_put(&ibuf[0], 256, n, ") holds ")
+    if kind == GOP_PHYS_S { n = gpu_msg_put(&ibuf[0], 256, n, "s"); n = gpu_msg_put_i64(&ibuf[0], 256, n, val) }
+    else if kind == GOP_PHYS_V { n = gpu_msg_put(&ibuf[0], 256, n, "v"); n = gpu_msg_put_i64(&ibuf[0], 256, n, val) }
+    else if kind == GOP_IMM { n = gpu_msg_put(&ibuf[0], 256, n, "a constant") }
+    else if kind == GOP_NONE { n = gpu_msg_put(&ibuf[0], 256, n, "no operand") }
+    else if kind == GOP_VREG { n = gpu_msg_put(&ibuf[0], 256, n, "an unallocated virtual register") }
+    else { n = gpu_msg_put(&ibuf[0], 256, n, "operand kind "); n = gpu_msg_put_i64(&ibuf[0], 256, n, kind) }
+    ibuf[n] = 0u8
+    gpu_ice("AMD encoder", fi, &ibuf[0])
+}
+
+@inline(always)
+fn amd_enc_rf(fi: i64, op: i64, isa_gen: i64, field: *const u8, want: *const u8, mask: i64, kind: i64, val: i64) {
+    var ok = kind >= 0 && kind < 6 && ((1 << kind) & mask) != 0
+    if kind == GOP_PHYS_S && (val < 0 || val > 127) { ok = false }
+    if kind == GOP_PHYS_V && (val < 0 || val > 255) { ok = false }
+    if !ok { amd_enc_rf_fail(fi, op, isa_gen, field, want, kind, val) }
+}
+
+// An SGPR-pair field (wave64 lane mask): an even SGPR (VCC and EXEC are even too).
+@inline(always)
+fn amd_enc_rf_pair(fi: i64, op: i64, isa_gen: i64, field: *const u8, kind: i64, val: i64, wave64: bool) {
+    amd_enc_rf(fi, op, isa_gen, field, "an SGPR field", AMD_RF_S, kind, val)
+    if wave64 && (val & 1) != 0 { amd_enc_rf_fail(fi, op, isa_gen, field, "an even SGPR pair in wave64", kind, val) }
+}
+
+fn amd_enc_check_regfiles(inst: *const GpuMirInst, fi: i64, isa_gen: i64, wave64: bool) {
+    let op = inst.op
+    let fmt = amd_op_fmt(op)
+    if fmt == AMD_FMT_SOPP { return }
+    if fmt == AMD_FMT_SOP2 {
+        amd_enc_rf(fi, op, isa_gen, "sdst", "an SGPR field", AMD_RF_S, inst.dst_kind, inst.dst)
+        amd_enc_rf(fi, op, isa_gen, "ssrc0", "an SGPR or constant field", AMD_RF_SSRC, inst.sk0, inst.s0)
+        amd_enc_rf(fi, op, isa_gen, "ssrc1", "an SGPR or constant field", AMD_RF_SSRC, inst.sk1, inst.s1)
+        return
+    }
+    if fmt == AMD_FMT_SOP1 {
+        if op == AmdOp.S_BARRIER_SIGNAL { return }
+        if op != AmdOp.S_SETPC_B64 { amd_enc_rf(fi, op, isa_gen, "sdst", "an SGPR field", AMD_RF_S, inst.dst_kind, inst.dst) }
+        if op == AmdOp.S_GETPC_B64 { return }
+        var m = AMD_RF_SSRC
+        if op == AmdOp.S_SETPC_B64 { m = AMD_RF_S }
+        amd_enc_rf(fi, op, isa_gen, "ssrc0", "an SGPR or constant field", m, inst.sk0, inst.s0)
+        return
+    }
+    if fmt == AMD_FMT_SOPK {
+        amd_enc_rf(fi, op, isa_gen, "sdst", "an SGPR field", AMD_RF_S | AMD_RF_NONE, inst.dst_kind, inst.dst)
+        return
+    }
+    if fmt == AMD_FMT_SOPC {
+        amd_enc_rf(fi, op, isa_gen, "ssrc0", "an SGPR or constant field", AMD_RF_SSRC, inst.sk0, inst.s0)
+        amd_enc_rf(fi, op, isa_gen, "ssrc1", "an SGPR or constant field", AMD_RF_SSRC, inst.sk1, inst.s1)
+        return
+    }
+    if fmt == AMD_FMT_SMEM {
+        if op == AmdOp.S_GL1_INV || op == AmdOp.S_DCACHE_WB { return }
+        amd_enc_rf(fi, op, isa_gen, "sdata", "an SGPR field", AMD_RF_S, inst.dst_kind, inst.dst)
+        amd_enc_rf(fi, op, isa_gen, "sbase", "an SGPR-pair field", AMD_RF_S, inst.sk0, inst.s0)
+        return
+    }
+    if fmt == AMD_FMT_VOP1 {
+        if op == AmdOp.V_READFIRSTLANE_B32 {
+            amd_enc_rf(fi, op, isa_gen, "sdst", "an SGPR field", AMD_RF_S, inst.dst_kind, inst.dst)
+            amd_enc_rf(fi, op, isa_gen, "src0", "a VGPR operand", AMD_RF_V, inst.sk0, inst.s0)
+            return
+        }
+        amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V, inst.dst_kind, inst.dst)
+        amd_enc_rf(fi, op, isa_gen, "src0", "a VALU source field", AMD_RF_VSRC, inst.sk0, inst.s0)
+        return
+    }
+    if fmt == AMD_FMT_VOP2 {
+        amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V, inst.dst_kind, inst.dst)
+        amd_enc_rf(fi, op, isa_gen, "src0", "a VALU source field", AMD_RF_VSRC, inst.sk0, inst.s0)
+        amd_enc_rf(fi, op, isa_gen, "vsrc1", "a VGPR field", AMD_RF_V, inst.sk1, inst.s1)
+        return
+    }
+    if fmt == AMD_FMT_VOP3 || fmt == AMD_FMT_VOP3B || fmt == AMD_FMT_VOP3_CMP || fmt == AMD_FMT_VOP3P {
+        if op == AmdOp.V_READLANE_B32 {
+            amd_enc_rf(fi, op, isa_gen, "sdst", "an SGPR field", AMD_RF_S, inst.dst_kind, inst.dst)
+            amd_enc_rf(fi, op, isa_gen, "src0", "a VGPR operand", AMD_RF_V, inst.sk0, inst.s0)
+            amd_enc_rf(fi, op, isa_gen, "src1", "an SGPR or constant lane select", AMD_RF_SSRC, inst.sk1, inst.s1)
+            return
+        }
+        if op == AmdOp.V_WRITELANE_B32 {
+            amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V, inst.dst_kind, inst.dst)
+            amd_enc_rf(fi, op, isa_gen, "src0", "an SGPR or constant operand", AMD_RF_SSRC, inst.sk0, inst.s0)
+            amd_enc_rf(fi, op, isa_gen, "src1", "an SGPR or constant lane select", AMD_RF_SSRC, inst.sk1, inst.s1)
+            return
+        }
+        if fmt == AMD_FMT_VOP3_CMP {
+            amd_enc_rf_pair(fi, op, isa_gen, "sdst", inst.dst_kind, inst.dst, wave64)
+        } else {
+            amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V, inst.dst_kind, inst.dst)
+        }
+        if fmt == AMD_FMT_VOP3B { amd_enc_rf_pair(fi, op, isa_gen, "sdst", inst.dst2_kind, inst.dst2, wave64) }
+        amd_enc_rf(fi, op, isa_gen, "src0", "a VALU source field", AMD_RF_VSRC, inst.sk0, inst.s0)
+        amd_enc_rf(fi, op, isa_gen, "src1", "a VALU source field", AMD_RF_VSRC, inst.sk1, inst.s1)
+        amd_enc_rf(fi, op, isa_gen, "src2", "a VALU source field", AMD_RF_VSRC, inst.sk2, inst.s2)
+        return
+    }
+    if fmt == AMD_FMT_GLOBAL || fmt == AMD_FMT_SCRATCH {
+        if amd_op_is_global_atomic(op) {
+            amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.dst_kind, inst.dst)
+            amd_enc_rf(fi, op, isa_gen, "vaddr", "a VGPR field", AMD_RF_V, inst.sk0, inst.s0)
+            amd_enc_rf(fi, op, isa_gen, "vdata", "a VGPR field", AMD_RF_V, inst.sk1, inst.s1)
+            amd_enc_rf(fi, op, isa_gen, "saddr", "an SGPR-pair field", AMD_RF_S | AMD_RF_NONE, inst.sk2, inst.s2)
+        } else if (inst.flags & GMIR_F_IS_MEM_ST) != 0 {
+            amd_enc_rf(fi, op, isa_gen, "vdst", "no result", AMD_RF_NONE, inst.dst_kind, inst.dst)
+            amd_enc_rf(fi, op, isa_gen, "vdata", "a VGPR field", AMD_RF_V, inst.sk0, inst.s0)
+            if fmt == AMD_FMT_SCRATCH {
+                amd_enc_rf(fi, op, isa_gen, "vaddr", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.sk1, inst.s1)
+            } else {
+                amd_enc_rf(fi, op, isa_gen, "vaddr", "a VGPR field", AMD_RF_V, inst.sk1, inst.s1)
+                amd_enc_rf(fi, op, isa_gen, "saddr", "an SGPR-pair field", AMD_RF_S | AMD_RF_NONE, inst.sk2, inst.s2)
+            }
+        } else {
+            amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V, inst.dst_kind, inst.dst)
+            if fmt == AMD_FMT_SCRATCH {
+                amd_enc_rf(fi, op, isa_gen, "vaddr", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.sk0, inst.s0)
+            } else {
+                amd_enc_rf(fi, op, isa_gen, "vaddr", "a VGPR field", AMD_RF_V, inst.sk0, inst.s0)
+                amd_enc_rf(fi, op, isa_gen, "saddr", "an SGPR-pair field", AMD_RF_S | AMD_RF_NONE, inst.sk1, inst.s1)
+            }
+        }
+        return
+    }
+    if fmt == AMD_FMT_DS {
+        amd_enc_rf(fi, op, isa_gen, "vdst", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.dst_kind, inst.dst)
+        amd_enc_rf(fi, op, isa_gen, "addr", "a VGPR field", AMD_RF_V, inst.sk0, inst.s0)
+        amd_enc_rf(fi, op, isa_gen, "data0", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.sk1, inst.s1)
+        amd_enc_rf(fi, op, isa_gen, "data1", "a VGPR field", AMD_RF_V | AMD_RF_NONE, inst.sk2, inst.s2)
+    }
+}
+
 fn amd_encode_inst(inst: *GpuMirInst, fi: i64, arch_idx: i64, isa_gen: i64, has_sve13: bool, b: *Buf, patches: *AmdBranchPatch, patch_cnt: *i64, patch_cap: *i64, base_off: i64) {
     let op = inst.op
     let fmt = amd_op_fmt(op)
@@ -703,12 +860,14 @@ fn amd_encode_fn_arch(f: *GpuMirFn, fi: i64, arch_idx: i64, isa_gen: i64, arch_n
     let patches = mmap_alloc_buf(patch_cap, sizeof(AmdBranchPatch)) as *AmdBranchPatch
     var patch_cnt: i64 = 0
     let has_sve13 = (isa_gen == 9 && (arch_num == 942 || arch_num == 950))
+    let wave64 = f.wave_size > 32
 
     var b: i64 = 0
     while b < f.bb_cnt {
         f.bbs[b].byte_off = out_code.len - base_off
         var idx = f.bbs[b].head
         while idx >= 0 {
+            amd_enc_check_regfiles(&f.insts[idx], fi, isa_gen, wave64)
             if inst_off != null { inst_off[2 * idx] = out_code.len - base_off }
             amd_encode_inst(&f.insts[idx], fi, arch_idx, isa_gen, has_sve13, out_code, patches, &patch_cnt, &patch_cap, base_off)
             if inst_off != null { inst_off[2 * idx + 1] = out_code.len - base_off }
