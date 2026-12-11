@@ -91,6 +91,7 @@ SUITE=(
     "g2-ds-cas:$ROOT/tests/gpu/test_g2_amd_ds_cas.sh $FICSHC"
     "k17-amd-simd:$ROOT/tests/gpu/test_k17_amd_simd.sh $FICSHC"
     "k18-amd-sqrt:$ROOT/tests/gpu/test_k18_amd_sqrt.sh $FICSHC"
+    "g4-loop-cond:$ROOT/tests/gpu/test_g4_loop_cond.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
