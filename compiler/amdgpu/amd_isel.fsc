@@ -4128,6 +4128,92 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
     return false
 }
 
+// G4: give every GpuPhi of loop merge `merge_ir` a value (0) in the header of a loop that ends in `jmp`, the way the
+// exit-edge copies of a conditional header do: lanes write their incoming value when they leave (EXEC-masked copies
+// on the break edges), so the register must hold a value on every path that reaches the merge (also when no lane
+// left on an edge) and stay allocated across the loop.
+fn isel_emit_merge_phi_init(ctx: *AmdIselCtx, bb: i64, merge_ir: i64) {
+    let start = g_funcs[ctx.fi].ir_start
+    var k = g_gcfg_bb_start[merge_ir]
+    let ke = g_gcfg_bb_end[merge_ir]
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.Label || inst.op == IROp.Nop { k += 1; continue }
+        if inst.op != IROp.GpuPhi { break }
+        isel_copy_ir_vreg(ctx.f, bb, ctx.vreg_mir[inst.dst], GOP_IMM, 0, inst.tid)
+        k += 1
+    }
+}
+
+// G4: whether IR block `bb` is the merge or continue block of a loop being lowered (a break / continue target).
+fn isel_is_loop_edge_target(ctx: *AmdIselCtx, bb: i64) -> bool {
+    var li = ctx.loop_depth - 1
+    while li >= 0 {
+        if ctx.loop_stack[li].merge_bb == bb || ctx.loop_stack[li].cont_bb == bb { return true }
+        li -= 1
+    }
+    return false
+}
+
+// Open the loop of header `ir_bb` on the loop stack (its exit / continue lane masks, the selection depth at entry).
+fn isel_push_loop(ctx: *AmdIselCtx, ir_bb: i64, loop_merge: i64, loop_cont: i64) {
+    let li = ctx.loop_depth
+    ctx.loop_stack[li].header_bb = ir_bb
+    ctx.loop_stack[li].merge_bb = loop_merge
+    ctx.loop_stack[li].cont_bb = loop_cont
+    ctx.loop_stack[li].s_exit = ctx.bb_loop_exit_s[ir_bb]
+    ctx.loop_stack[li].s_cont = ctx.bb_loop_cont_s[ir_bb]
+    ctx.loop_stack[li].entry_sel_depth = ctx.sel_depth
+    ctx.loop_depth += 1
+}
+
+// After the header of loop `ir_bb` branched to `body_bb`: the body up to the continue block, the continue block (lanes
+// that continued rejoin, back to the header while any lane is active), then close the loop and go on at the merge
+// with every lane that left the loop.
+fn isel_emit_loop_rest(ctx: *AmdIselCtx, ir_bb: i64, body_bb: i64, loop_merge: i64, loop_cont: i64, stop_bb: i64) {
+    let f = ctx.f
+    let start = g_funcs[ctx.fi].ir_start
+    let s_ex = ctx.bb_loop_exit_s[ir_bb]
+    let s_ct = ctx.bb_loop_cont_s[ir_bb]
+    let merge_mir = ctx.mir_bb_of_ir[loop_merge]
+    let cont_mir = ctx.mir_bb_of_ir[loop_cont]
+    // Emit loop body stopping at loop_cont / loop_merge
+    isel_emit_region(ctx, body_bb, loop_cont)
+
+    // Emit loop_cont block (`cont_mir`)
+    if ctx.bb_visited[loop_cont] == 0u8 {
+        ctx.bb_visited[loop_cont] = 1u8
+        let saved_cont_copy = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, saved_cont_copy, 0, GOP_VREG, s_ct, 0, 0, 0)
+        isel_emit2(f, cont_mir, isel_op_s_or_mask(f), GOP_PHYS_S, 126, 0, GOP_PHYS_S, 126, 0, GOP_VREG, saved_cont_copy, 0, 0, 0)
+        isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, s_ct, 0, GOP_IMM, 0, 0, 0, 0)
+        // K9: the cont block's GpuPhis were lowered as EXEC-masked copies on every incoming
+        // edge (isel_emit_edge_jumps); nothing to select here.
+        var cur_c = cont_mir
+        var ck = g_gcfg_bb_start[loop_cont]
+        let cke = g_gcfg_bb_end[loop_cont]
+        while ck < cke {
+            let ci = &g_ir[start + ck]
+            if ci.op != IROp.Jmp && ci.op != IROp.Ret {
+                isel_lower_body_inst(ctx, &cur_c, loop_cont, ci)
+            }
+            ck += 1
+        }
+        ctx.bb_exit_mir[loop_cont] = cur_c
+        let hdr_mir = ctx.mir_bb_of_ir[ir_bb]
+        gmir_add_succ(f, cur_c, merge_mir)
+        gmir_add_succ(f, cur_c, hdr_mir)
+        isel_emit1(f, cur_c, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
+        isel_emit1(f, cur_c, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hdr_mir, 0)
+    }
+
+    ctx.loop_depth -= 1
+
+    // Emit loop_merge prologue restoring all exited lanes, then continue region at loop_merge
+    isel_emit1(f, merge_mir, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_ex, 0, 0, 0)
+    isel_emit_region(ctx, loop_merge, stop_bb)
+}
+
 fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     if ir_bb < 0 || ir_bb >= g_gcfg_bb_cnt || ir_bb == stop_bb { return }
     if ctx.bb_visited[ir_bb] != 0u8 { return }
@@ -4217,6 +4303,19 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
         return
     }
 
+    if top == IROp.Jmp && loop_merge >= 0 && loop_cont >= 0 {
+        // G4: a loop header that ends in `jmp` (no lane leaves at the header; it leaves through break edges only)
+        let body_bb = g_gcfg_lbl_bb[term.imm]
+        isel_push_loop(ctx, ir_bb, loop_merge, loop_cont)
+        isel_emit_merge_phi_init(ctx, cur_bb, loop_merge)
+        if !isel_emit_edge_jumps(ctx, cur_bb, ir_bb, body_bb) {
+            let body_mir = ctx.mir_bb_of_ir[body_bb]
+            gmir_add_succ(f, cur_bb, body_mir)
+            isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, body_mir, 0)
+        }
+        isel_emit_loop_rest(ctx, ir_bb, body_bb, loop_merge, loop_cont, stop_bb)
+        return
+    }
     if top == IROp.Jmp {
         let tgt = g_gcfg_lbl_bb[term.imm]
         if isel_emit_edge_jumps(ctx, cur_bb, ir_bb, tgt) { return }
@@ -4257,23 +4356,19 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     if loop_merge >= 0 && loop_cont >= 0 {
         // Loop Header!
         let s_ex = ctx.bb_loop_exit_s[ir_bb]
-        let s_ct = ctx.bb_loop_cont_s[ir_bb]
-        let li = ctx.loop_depth
-        ctx.loop_stack[li].header_bb = ir_bb
-        ctx.loop_stack[li].merge_bb = loop_merge
-        ctx.loop_stack[li].cont_bb = loop_cont
-        ctx.loop_stack[li].s_exit = s_ex
-        ctx.loop_stack[li].s_cont = s_ct
-        ctx.loop_stack[li].entry_sel_depth = ctx.sel_depth
-        ctx.loop_depth += 1
+        isel_push_loop(ctx, ir_bb, loop_merge, loop_cont)
 
+        // The header's branch is the loop test: one target is the loop merge (G4: the structurizer ends a header
+        // whose branch stays in the loop with `jmp`, isel_emit_region's Jmp case).
+        if true_bb != loop_merge && false_bb != loop_merge {
+            gpu_ice("amdgpu", ctx.fi, "loop header branch does not leave the loop")
+        }
         var body_bb = true_bb
         if true_bb == loop_merge { body_bb = false_bb }
         let stay_if_true = (body_bb == true_bb)
 
         let body_mir = ctx.mir_bb_of_ir[body_bb]
         let merge_mir = ctx.mir_bb_of_ir[loop_merge]
-        let cont_mir = ctx.mir_bb_of_ir[loop_cont]
         isel_emit_edge_phi_copies(ctx, cur_bb, loop_merge, ir_bb)
 
         if top == IROp.GpuBrUniform {
@@ -4311,41 +4406,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
             isel_emit1(f, cur_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, body_mir, 0)
         }
 
-        // Emit loop body stopping at loop_cont / loop_merge
-        isel_emit_region(ctx, body_bb, loop_cont)
-
-        // Emit loop_cont block (`cont_mir`)
-        if ctx.bb_visited[loop_cont] == 0u8 {
-            ctx.bb_visited[loop_cont] = 1u8
-            let saved_cont_copy = gmir_new_vreg(f, GRC_LANEMASK)
-            isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, saved_cont_copy, 0, GOP_VREG, s_ct, 0, 0, 0)
-            isel_emit2(f, cont_mir, isel_op_s_or_mask(f), GOP_PHYS_S, 126, 0, GOP_PHYS_S, 126, 0, GOP_VREG, saved_cont_copy, 0, 0, 0)
-            isel_emit1(f, cont_mir, isel_op_s_mov_mask(f), GOP_VREG, s_ct, 0, GOP_IMM, 0, 0, 0, 0)
-            // K9: the cont block's GpuPhis were lowered as EXEC-masked copies on every incoming
-            // edge (isel_emit_edge_jumps); nothing to select here.
-            var cur_c = cont_mir
-            var ck = g_gcfg_bb_start[loop_cont]
-            let cke = g_gcfg_bb_end[loop_cont]
-            while ck < cke {
-                let ci = &g_ir[start + ck]
-                if ci.op != IROp.Jmp && ci.op != IROp.Ret {
-                    isel_lower_body_inst(ctx, &cur_c, loop_cont, ci)
-                }
-                ck += 1
-            }
-            ctx.bb_exit_mir[loop_cont] = cur_c
-            let hdr_mir = ctx.mir_bb_of_ir[ir_bb]
-            gmir_add_succ(f, cur_c, merge_mir)
-            gmir_add_succ(f, cur_c, hdr_mir)
-            isel_emit1(f, cur_c, AmdOp.S_CBRANCH_EXECZ, GOP_NONE, -1, 0, GOP_NONE, 0, 0, merge_mir, 0)
-            isel_emit1(f, cur_c, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hdr_mir, 0)
-        }
-
-        ctx.loop_depth -= 1
-
-        // Emit loop_merge prologue restoring all exited lanes, then continue region at loop_merge
-        isel_emit1(f, merge_mir, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_ex, 0, 0, 0)
-        isel_emit_region(ctx, loop_merge, stop_bb)
+        isel_emit_loop_rest(ctx, ir_bb, body_bb, loop_merge, loop_cont, stop_bb)
         return
     }
 
@@ -4383,7 +4444,12 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     ctx.sel_stack[si].hdr_is_div = 0; if is_div { ctx.sel_stack[si].hdr_is_div = 1 }
     ctx.sel_depth += 1
 
-    let first_mir = ctx.mir_bb_of_ir[first_bb]
+    // G4: an arm that is a conditional break or continue edge (an enclosing loop's merge or continue block) gets a
+    // block of its own holding the edge's lane-mask updates and phi copies (isel_emit_edge_jumps).
+    let first_edge = first_bb != m_bb && isel_is_loop_edge_target(ctx, first_bb)
+    let second_edge = has_else && isel_is_loop_edge_target(ctx, second_bb)
+    var first_mir = ctx.mir_bb_of_ir[first_bb]
+    if first_edge { first_mir = gmir_new_bb(f) }
     if !is_div {
         // Uniform selection: simple SCC branch, no EXEC saving needed unless inside a divergent arm (both paths preserve active lanes)
         let sc = isel_to_sgpr32(f, cur_bb, GOP_VREG, cond_vr, 0)
@@ -4415,12 +4481,17 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     }
 
     // Emit first arm up to m_bb
-    isel_emit_region(ctx, first_bb, m_bb)
+    if first_edge {
+        isel_emit_edge_jumps(ctx, first_mir, ir_bb, first_bb)
+    } else {
+        isel_emit_region(ctx, first_bb, m_bb)
+    }
 
     // Emit else_hdr and optional second arm
     if has_else {
         ctx.sel_stack[si].in_else = 1
-        let sec_mir = ctx.mir_bb_of_ir[second_bb]
+        var sec_mir = ctx.mir_bb_of_ir[second_bb]
+        if second_edge { sec_mir = gmir_new_bb(f) }
         if is_div {
             isel_emit1(f, else_hdr_mir, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_VREG, s_sec, 0, 0, 0)
             gmir_add_succ(f, else_hdr_mir, merge_mir)
@@ -4431,7 +4502,11 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
             gmir_add_succ(f, else_hdr_mir, sec_mir)
             isel_emit1(f, else_hdr_mir, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, sec_mir, 0)
         }
-        isel_emit_region(ctx, second_bb, m_bb)
+        if second_edge {
+            isel_emit_edge_jumps(ctx, sec_mir, ir_bb, second_bb)
+        } else {
+            isel_emit_region(ctx, second_bb, m_bb)
+        }
     } else {
         if is_div {
             isel_emit_sop2_safe(f, else_hdr_mir, isel_op_s_or_mask(f), s_mrg, 0, GOP_VREG, s_mrg, 0, GOP_VREG, s_sec, 0)
