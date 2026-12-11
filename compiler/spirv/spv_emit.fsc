@@ -2545,25 +2545,82 @@ fn spv_emit_half_cvt(ctx: *SpvEmitCtx, dst_id: i64, src_id: i64, sub: i64, glsl_
     let f32_t = spv_ty_f32(tc)
     let bt    = spv_ty_bool(tc)
 
+    // @f32_to_f16 / @f16_to_f32 give the host's bits on every Vulkan version (IEEE 754 round to nearest even,
+    // subnormals kept, NaN quieted with its payload kept: x86 F16C, AArch64 FCVT, the AMD and NVIDIA backends), so
+    // they are integer sequences: PackHalf2x16 leaves the rounding to the implementation (RADV truncates), and
+    // OpFConvert neither quiets a signaling NaN on RADV nor keeps a NaN payload on lavapipe.
     if sub == GPU_HCVT_F32_TO_F16 {
-        if m.vk_ver >= 12 {
-            let f16_t = spv_ty_f16(tc)
-            let h = spv_alloc_id(m)
-            spv_emit_op3(&m.sec_fndef, SPV_OP_F_CONVERT, f16_t, h, src_id)
-            spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, u16_t, dst_id, h)
-        } else {
-            let v2f_t = spv_ty_v2f32(tc)
-            let vec = spv_alloc_id(m)
-            spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_CONSTRUCT, v2f_t, vec, src_id, spv_const_f32(tc, 0))
-            let pk = spv_alloc_id(m)
-            spv_emit_op5(&m.sec_fndef, SPV_OP_EXT_INST, u32_t, pk, glsl_id, GLSL_PACK_HALF_2X16, vec)
-            spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u16_t, dst_id, pk)
-        }
+        let xu = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, u32_t, xu, src_id)
+        let sh16 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, sh16, xu, spv_const_u32(tc, 16))
+        let sgn = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, sgn, sh16, spv_const_u32(tc, 0x8000))
+        let a = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, a, xu, spv_const_u32(tc, 0x7FFFFFFF))
+        // NaN: quiet, top 9 payload bits kept
+        let a13 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, a13, a, spv_const_u32(tc, 13))
+        let pay = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, pay, a13, spv_const_u32(tc, 0x1FF))
+        let qnan = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, qnan, pay, spv_const_u32(tc, 0x7E00))
+        // normal result: rebias, round to nearest even on the 13 dropped bits (a carry may reach the exponent)
+        let t = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_SUB, u32_t, t, a, spv_const_u32(tc, 0x38000000))
+        let lsb = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, lsb, a13, spv_const_u32(tc, 1))
+        let rb = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, rb, lsb, spv_const_u32(tc, 0xFFF))
+        let tr = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, tr, t, rb)
+        let nrm = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, nrm, tr, spv_const_u32(tc, 13))
+        // subnormal or zero result: (m + 2^(s-1) - 1 + lsb) >> s with m the significand and s = 126 - exponent
+        // (at most 25, which rounds everything below 2^-25, and f32 subnormal inputs, to zero)
+        let mnt = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, mnt, a, spv_const_u32(tc, 0x7FFFFF))
+        let sig = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, sig, mnt, spv_const_u32(tc, 0x800000))
+        let ex = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, ex, a, spv_const_u32(tc, 23))
+        let sh0 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_SUB, u32_t, sh0, spv_const_u32(tc, 126), ex)
+        let big = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN, bt, big, sh0, spv_const_u32(tc, 25))
+        let sh = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, sh, big, spv_const_u32(tc, 25), sh0)
+        let q0 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, q0, sig, sh)
+        let qlsb = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, qlsb, q0, spv_const_u32(tc, 1))
+        let shm1 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_SUB, u32_t, shm1, sh, spv_const_u32(tc, 1))
+        let half = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u32_t, half, spv_const_u32(tc, 1), shm1)
+        let hb = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_SUB, u32_t, hb, half, spv_const_u32(tc, 1))
+        let hbl = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, hbl, hb, qlsb)
+        let sr = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, sr, sig, hbl)
+        let sub_r = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, sub_r, sr, sh)
+        let is_nrm = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN_EQUAL, bt, is_nrm, a, spv_const_u32(tc, 0x38800000))
+        let r1 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r1, is_nrm, nrm, sub_r)
+        // 65520 and up (to infinity) round to infinity
+        let is_inf = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN_EQUAL, bt, is_inf, a, spv_const_u32(tc, 0x477FF000))
+        let r2 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r2, is_inf, spv_const_u32(tc, 0x7C00), r1)
+        let is_nan = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN, bt, is_nan, a, spv_const_u32(tc, 0x7F800000))
+        let r3 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r3, is_nan, qnan, r2)
+        let hv = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, hv, r3, sgn)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u16_t, dst_id, hv)
         return
     }
     if sub == GPU_HCVT_F16_TO_F32 {
-        let r = spv_f16_to_f32_val(ctx, src_id, true, glsl_id)
-        spv_emit_op3(&m.sec_fndef, SPV_OP_COPY_OBJECT, f32_t, dst_id, r)
+        let u = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u32_t, u, src_id)
+        let s15 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, s15, u, spv_const_u32(tc, 0x8000))
+        let sgn = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u32_t, sgn, s15, spv_const_u32(tc, 16))
+        let em = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, em, u, spv_const_u32(tc, 0x7FFF))
+        let em13 = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u32_t, em13, em, spv_const_u32(tc, 13))
+        // normal: rebias the exponent (15 -> 127)
+        let nrm = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, nrm, em13, spv_const_u32(tc, 0x38000000))
+        // infinity / NaN: exponent 255, payload kept, NaN quieted
+        let inf = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, inf, em13, spv_const_u32(tc, 0x7F800000))
+        let is_nan = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN, bt, is_nan, em, spv_const_u32(tc, 0x7C00))
+        let qb = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, qb, is_nan, spv_const_u32(tc, 0x400000), spv_const_u32(tc, 0))
+        let infq = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, infq, inf, qb)
+        // subnormal: normalize at the leading one k (0..9) of the significand: 2^(k-24) * 1.f
+        let k = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_EXT_INST, u32_t, k, glsl_id, GLSL_FIND_U_MSB, em)
+        let kx = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, kx, k, spv_const_u32(tc, 103))
+        let ke = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u32_t, ke, kx, spv_const_u32(tc, 23))
+        let ks = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_SUB, u32_t, ks, spv_const_u32(tc, 23), k)
+        let ksc = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, ksc, ks, spv_const_u32(tc, 31))
+        let fm = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_LEFT_LOGICAL, u32_t, fm, em, ksc)
+        let fmm = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, fmm, fm, spv_const_u32(tc, 0x7FFFFF))
+        let sub_r = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, sub_r, ke, fmm)
+        let is_z = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_EQUAL, bt, is_z, em, spv_const_u32(tc, 0))
+        let r0 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r0, is_z, spv_const_u32(tc, 0), sub_r)
+        let is_sub = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_LESS_THAN, bt, is_sub, em, spv_const_u32(tc, 0x400))
+        let r1 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r1, is_sub, r0, nrm)
+        let is_inf = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_GREATER_THAN_EQUAL, bt, is_inf, em, spv_const_u32(tc, 0x7C00))
+        let r2 = spv_alloc_id(m); spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, r2, is_inf, infq, r1)
+        let fv = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_OR, u32_t, fv, r2, sgn)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, f32_t, dst_id, fv)
         return
     }
     if sub == GPU_HCVT_BF16_TO_F32 {
