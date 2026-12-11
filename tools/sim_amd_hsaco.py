@@ -105,6 +105,132 @@ def fma_f32_ieee(a: float, b: float, c: float) -> float:
     return s
 
 
+# Precision of the hardware square-root instructions (FICSH_SIM_AMD_TRANS). "hw" (the default) is no better than what
+# the hardware guarantees, so a kernel is exact in the simulator only if its square-root code corrects the results:
+#   v_sqrt_f32 / v_rsq_f32: a faithful rounding (one of the two f32 values around the exact result, picked from the
+#     input bits), and a subnormal input reads as a zero of its sign. The ISA manuals give 1 ULP; on gfx1101 (2^20
+#     inputs each, kernel with IEEE f32 denormals) |err| < 0.9 ulp, v_sqrt_f32(subnormal) = 0, v_rsq_f32 = inf.
+#   v_sqrt_f64 / v_rsq_f64: the correctly rounded result moved by up to 2^29 ulp (the manuals' "(2**29)ULP
+#     accuracy"; gfx1101 measured up to 2^27.7 ulp, subnormal inputs supported): +2^29 ulp for a quarter of the inputs,
+#     -2^29 ulp for another quarter, a uniform offset in between for the rest, picked from the input bits.
+# "exact": correctly rounded results (the model before K18). v_rcp_f32/f64 are exact in both modes.
+SIM_TRANS_MODE = os.environ.get("FICSH_SIM_AMD_TRANS", "hw")
+TRANS_F64_ULPS = 1 << 29
+
+
+def _trans_hash(bits: int, salt: int) -> int:
+    """splitmix64 of the input bits: the simulated hardware error depends only on the instruction and its input."""
+    z = (bits + (salt + 1) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return z ^ (z >> 31)
+
+
+def _trans_special(x: float, rsq: bool):
+    """IEEE results of sqrt / rsq for NaN, negative, zero and infinite inputs (None for positive finite x)."""
+    if math.isnan(x) or x < 0.0:
+        return math.nan
+    if x == 0.0:
+        return math.copysign(math.inf, x) if rsq else x
+    if math.isinf(x):
+        return 0.0 if rsq else x
+    return None
+
+
+def _trans_round(x: float, rsq: bool, c: int, to_f):
+    """Bracket the exact sqrt(x) or 1/sqrt(x) (x positive finite) between adjacent positive float bit patterns,
+    starting from an estimate c within a few ulp. Returns (lo, hi, rn): lo <= exact <= hi, rn correctly rounded."""
+    fx = Fraction(x)
+
+    def side(v: Fraction) -> int:           # sign of v - exact
+        d = v * v * fx - 1 if rsq else v * v - fx
+        return (d > 0) - (d < 0)
+
+    s = side(Fraction(to_f(c)))
+    if s == 0:
+        return c, c, c
+    if s > 0:
+        while side(Fraction(to_f(c - 1))) > 0:
+            c -= 1
+        lo, hi = c - 1, c
+    else:
+        while side(Fraction(to_f(c + 1))) < 0:
+            c += 1
+        lo, hi = c, c + 1
+    if side(Fraction(to_f(lo))) == 0:
+        return lo, lo, lo
+    mid = (Fraction(to_f(lo)) + Fraction(to_f(hi))) / 2
+    return lo, hi, (lo if side(mid) > 0 else hi)   # never a tie: an irrational result is never a midpoint
+
+
+def sim_trans_f32(x_bits: int, rsq: bool) -> int:
+    """v_sqrt_f32 / v_rsq_f32 of the f32 bits x_bits as the hardware may return them; returns f32 bits."""
+    x_bits &= 0xFFFFFFFF
+    if (x_bits & 0x7F800000) == 0:          # a subnormal input reads as a zero of its sign
+        x_bits &= 0x80000000
+    x = u32_to_f32(x_bits)
+    sp = _trans_special(x, rsq)
+    if sp is not None:
+        return f32_to_u32(sp)
+    lo, hi, rn = _trans_round(x, rsq, f32_to_u32(1.0 / math.sqrt(x) if rsq else math.sqrt(x)), u32_to_f32)
+    if SIM_TRANS_MODE == "exact" or lo == hi:
+        return rn
+    return hi if (_trans_hash(x_bits, 3 if rsq else 1) & 1) else lo
+
+
+def sim_trans_f64(x_bits: int, rsq: bool) -> int:
+    """v_sqrt_f64 / v_rsq_f64 of the f64 bits x_bits as the hardware may return them; returns f64 bits."""
+    x_bits &= 0xFFFFFFFFFFFFFFFF
+    x = u64_to_f64(x_bits)
+    sp = _trans_special(x, rsq)
+    if sp is not None:
+        return f64_to_u64(sp)
+    if rsq:
+        _, _, c = _trans_round(x, True, f64_to_u64(1.0 / math.sqrt(x)), u64_to_f64)
+    else:
+        c = f64_to_u64(math.sqrt(x))           # correctly rounded
+    if SIM_TRANS_MODE == "exact":
+        return c
+    h = _trans_hash(x_bits, 7 if rsq else 5)
+    if h & 3 == 0:
+        k = TRANS_F64_ULPS
+    elif h & 3 == 1:
+        k = -TRANS_F64_ULPS
+    else:
+        k = (h >> 2) % (2 * TRANS_F64_ULPS + 1) - TRANS_F64_ULPS
+    return c + k                               # stays positive, finite and nonzero for every finite x > 0
+
+
+def sim_ldexp_f64(x_bits: int, e: int) -> int:
+    """v_ldexp_f64: x * 2^e rounded once (subnormal results included); e is a signed 32-bit integer."""
+    x = u64_to_f64(x_bits)
+    if math.isnan(x) or math.isinf(x) or x == 0.0:
+        return x_bits & 0xFFFFFFFFFFFFFFFF
+    e = max(-2200, min(2200, e))
+    try:
+        return f64_to_u64(float(Fraction(x) * Fraction(2) ** e))
+    except OverflowError:
+        return f64_to_u64(math.copysign(math.inf, x))
+
+
+def sim_fp_class(bits: int, is64: bool, mask: int) -> bool:
+    """v_cmp_class_f32/f64: mask bit 0 sNaN, 1 qNaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0, 7 +subnormal,
+    8 +normal, 9 +inf."""
+    if is64:
+        bits &= 0xFFFFFFFFFFFFFFFF
+        neg, ex, man, emax, qbit = bits >> 63, (bits >> 52) & 0x7FF, bits & ((1 << 52) - 1), 0x7FF, 1 << 51
+    else:
+        bits &= 0xFFFFFFFF
+        neg, ex, man, emax, qbit = bits >> 31, (bits >> 23) & 0xFF, bits & ((1 << 23) - 1), 0xFF, 1 << 22
+    if ex == emax:
+        c = (2 if neg else 9) if man == 0 else (1 if man & qbit else 0)
+    elif ex == 0:
+        c = (5 if neg else 6) if man == 0 else (4 if neg else 7)
+    else:
+        c = 3 if neg else 8
+    return ((mask >> c) & 1) != 0
+
+
 def div_fixup(q: float, den: float, num: float) -> float:
     """V_DIV_FIXUP_F32/F64 (S0 = quotient, S1 = denominator, S2 = numerator): the special cases of IEEE division,
     else the quotient with the sign of num / den. Exponent over/underflow of finite quotients is not modeled (the
@@ -1082,6 +1208,19 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             exec_wmma_rdna3(w, specs[0], specs[1], specs[2], specs[3])
 
     # 3. Vector compare -> lanemask
+    elif base in ("v_cmp_class_f32", "v_cmp_class_f64"):
+        # v_cmp_class_X_e32 (vcc) or _e64 dst, src0 (value), src1 (class mask)
+        has_explicit_dst = len(specs) == 3
+        dst_sp = specs[0] if has_explicit_dst else ("vcc", 0, 2 if w.wave_size == 64 else 1, False, False, 0)
+        s0_sp, s1_sp = (specs[1], specs[2]) if has_explicit_dst else (specs[0], specs[1])
+        is64 = base.endswith("_f64")
+        mask_out = 0
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                vb = w.read_lane64(s0_sp, l) if is64 else w.read_lane32(s0_sp, l)
+                if sim_fp_class(vb, is64, w.read_lane32(s1_sp, l)):
+                    mask_out |= (1 << l)
+        w.write_mask(dst_sp, mask_out)
     elif base.startswith("v_cmp_"):
         # Note: v_cmp_X_e32 dst_implicit(vcc) or v_cmp_X_e64 dst, s0, s1
         has_explicit_dst = len(specs) == 3
@@ -1169,16 +1308,21 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             if (w.exec_mask >> l) & 1:
                 fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
                 w.write_lane64(specs[0], l, f64_to_u64(math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa))
-    elif base == "v_sqrt_f32":
+    elif base in ("v_sqrt_f32", "v_rsq_f32"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u32_to_f32(w.read_lane32(specs[1], l, True))
-                w.write_lane32(specs[0], l, f32_to_u32(math.nan if fa < 0 else math.sqrt(fa)))
-    elif base == "v_sqrt_f64":
+                xb = f32_to_u32(u32_to_f32(w.read_lane32(specs[1], l, True)))
+                w.write_lane32(specs[0], l, sim_trans_f32(xb, base == "v_rsq_f32"))
+    elif base in ("v_sqrt_f64", "v_rsq_f64"):
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
-                fa = u64_to_f64(w.read_lane64(specs[1], l, True, True))
-                w.write_lane64(specs[0], l, f64_to_u64(math.nan if fa < 0 else math.sqrt(fa)))
+                xb = f64_to_u64(u64_to_f64(w.read_lane64(specs[1], l, True, True)))
+                w.write_lane64(specs[0], l, sim_trans_f64(xb, base == "v_rsq_f64"))
+    elif base == "v_ldexp_f64":
+        for l in range(w.wave_size):
+            if (w.exec_mask >> l) & 1:
+                xb = f64_to_u64(u64_to_f64(w.read_lane64(specs[1], l, True, True)))
+                w.write_lane64(specs[0], l, sim_ldexp_f64(xb, i32(w.read_lane32(specs[2], l))))
     elif base == "v_bcnt_u32_b32":
         for l in range(w.wave_size):
             if (w.exec_mask >> l) & 1:
@@ -1658,6 +1802,30 @@ def self_test() -> int:
     assert amd_atomic_apply("smax", 8, 0xFFFFFFFF, 0x100000000) == 0x100000000   # no 32-bit truncation
     assert amd_atomic_apply("smin", 4, 1, 0xFFFFFFFF) == 0xFFFFFFFF
     assert amd_atomic_apply("sub", 8, 0, 1) == M64
+    # Square-root instructions: the "hw" model stays within the documented error, "exact" is correctly rounded.
+    for xb in (0x3F800000, 0x40000000, 0x00800000, 0x7F7FFFFF, 0x3F800001, 0x4B000001, 0x00000001):
+        for rsq in (False, True):
+            x = u32_to_f32(xb if xb >= 0x800000 else 0)
+            got = sim_trans_f32(xb, rsq)
+            if x == 0.0:
+                assert got == (0x7F800000 if rsq else 0), (hex(xb), rsq, hex(got))
+                continue
+            g = Fraction(u32_to_f32(got))
+            d = g * g * Fraction(x) - 1 if rsq else g * g - Fraction(x)
+            nb = got - 1 if d > 0 else got + 1      # the neighbour on the other side must be across the exact value
+            n = Fraction(u32_to_f32(nb))
+            dn = n * n * Fraction(x) - 1 if rsq else n * n - Fraction(x)
+            assert d == 0 or (d > 0) != (dn > 0), (hex(xb), rsq, hex(got))
+    for xb in (0x3FF0000000000001, 0x0000000000000001, 0x7FEFFFFFFFFFFFFF, 0x400921FB54442D18):
+        x = u64_to_f64(xb)
+        for rsq in (False, True):
+            got = u64_to_f64(sim_trans_f64(xb, rsq))
+            want = 1.0 / math.sqrt(x) if rsq else math.sqrt(x)
+            assert abs(got - want) <= abs(want) * 2.0 ** -22, (hex(xb), rsq, got, want)
+    assert u64_to_f64(sim_ldexp_f64(f64_to_u64(1.5), -1074)) == 5e-324 * 2 and sim_ldexp_f64(f64_to_u64(3.0), 2) == f64_to_u64(12.0)
+    assert sim_fp_class(0x80000000, False, 0x260) and sim_fp_class(0x7FF0000000000000, True, 0x260)
+    assert not sim_fp_class(0xFFF0000000000000, True, 0x260) and not sim_fp_class(0x7FC00000, False, 0x260)
+    assert sim_fp_class(0x7FC00000, False, 2) and sim_fp_class(0x00000001, False, 1 << 7)
     print("sim_amd_hsaco.py: self-test OK")
     return 0
 
