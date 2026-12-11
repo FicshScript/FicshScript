@@ -402,11 +402,7 @@ run_r6() {
         cat "$TMP/r6_out.txt" "$TMP/r6_err.txt" >&2
         exit 1
     fi
-    if grep -qiE "validation error|VUID-" "$TMP/r6_err.txt"; then
-        echo "FAIL: R6 validation errors for backend=$be ver=${ver:-default}" >&2
-        cat "$TMP/r6_err.txt" >&2
-        exit 1
-    fi
+    gpu_vk_val_clean "R6 $(basename "$bin") backend=$be ver=${ver:-default}" "$TMP/r6_out.txt" "$TMP/r6_err.txt" || exit 1
     if [ "$dbg" = "1" ] && [ "$ssbo" = "1" ]; then
         grep -qF "is not a live gpu_alloc buffer" "$TMP/r6_err.txt" || \
             fail "R6 missing FICSH_GPU_DEBUG=1 stale-buffer message on $be: $(cat "$TMP/r6_err.txt")"
@@ -576,11 +572,7 @@ for be in lavapipe vulkan; do
             cat "$TMP/r8_val_${be}_${ver}.out" "$TMP/r8_val_${be}_${ver}.err" >&2
             exit 1
         fi
-        if grep -qiE "validation error|VUID-" "$TMP/r8_val_${be}_${ver}.err"; then
-            echo "FAIL: R8 validation errors on $be ver=$ver" >&2
-            cat "$TMP/r8_val_${be}_${ver}.err" >&2
-            exit 1
-        fi
+        gpu_vk_val_clean "R8 on $be ver=$ver" "$TMP/r8_val_${be}_${ver}.out" "$TMP/r8_val_${be}_${ver}.err" || exit 1
     done
     echo "  ok: R8 70-kernel BDA (1.4) + SSBO (1.1) bounded-RSS and validation checks passed on $be"
 done

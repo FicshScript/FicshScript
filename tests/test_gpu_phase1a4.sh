@@ -41,11 +41,7 @@ fi
 if gpu_has vulkan "Cat 2b RADV + validation layers" validate; then
     FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VALIDATE=1 "$TMP/triple_oracle" 1000003 >"$TMP/vk_val_out.txt" 2>"$TMP/vk_val_err.txt"
     grep -q "PASS backend=vulkan" "$TMP/vk_val_out.txt"
-    if grep -qiE "validation error|VUID-" "$TMP/vk_val_err.txt"; then
-        echo "FAIL: Khronos Validation Layers reported errors on RADV:"
-        cat "$TMP/vk_val_err.txt"
-        exit 1
-    fi
+    gpu_vk_val_clean "Cat 2b RADV" "$TMP/vk_val_out.txt" "$TMP/vk_val_err.txt" || exit 1
     echo "  ok: Cat 2b RADV + VK_LAYER_KHRONOS_validation passed (0 validation errors)"
 fi
 
@@ -53,11 +49,7 @@ fi
 if gpu_has lavapipe "Cat 2c Lavapipe + validation layers" validate; then
     FICSH_GPU_BACKEND=lavapipe FICSH_GPU_VK_VALIDATE=1 "$TMP/triple_oracle" 4099 >"$TMP/lvp_out.txt" 2>"$TMP/lvp_err.txt"
     grep -q "PASS backend=lavapipe" "$TMP/lvp_out.txt"
-    if grep -qiE "validation error|VUID-" "$TMP/lvp_err.txt"; then
-        echo "FAIL: Khronos Validation Layers reported errors on Lavapipe:"
-        cat "$TMP/lvp_err.txt"
-        exit 1
-    fi
+    gpu_vk_val_clean "Cat 2c Lavapipe" "$TMP/lvp_out.txt" "$TMP/lvp_err.txt" || exit 1
     echo "  ok: Cat 2c Lavapipe + VK_LAYER_KHRONOS_validation passed (N=4,099, 0 validation errors)"
 fi
 
@@ -89,6 +81,7 @@ run_trap_check() {
     grep -q "\[ficsh-gpu trap\]" "$TMP/trap_err.txt"
     grep -q "len=256" "$TMP/trap_err.txt"
     grep -q "idx=256" "$TMP/trap_err.txt"
+    gpu_vk_val_clean "[$label] trap_oob" "$TMP/trap_out.txt" "$TMP/trap_err.txt" || exit 1
     echo "  ok: [$label] live GPU trap-134: $(tr -d '\r' < "$TMP/trap_err.txt" | head -n1)"
 }
 

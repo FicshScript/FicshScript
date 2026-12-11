@@ -865,10 +865,7 @@ run_live_vk() {
         cat "$TMP/out.txt" "$TMP/err.txt" >&2
         fail "live_f1 failed on $be vk=$ver -O$opt"
     fi
-    if grep -qiE "validation error|VUID-" "$TMP/err.txt"; then
-        cat "$TMP/err.txt" >&2
-        fail "Vulkan validation error on $be vk=$ver -O$opt"
-    fi
+    gpu_vk_val_clean "live_f1 on $be vk=$ver -O$opt" "$TMP/out.txt" "$TMP/err.txt" || exit 1
     set +e
     FICSH_GPU_BACKEND="$be" FICSH_GPU_VK_VERSION="$ver" FICSH_GPU_VK_VALIDATE=1 "$trap_bin" >"$TMP/tout.txt" 2>"$TMP/terr.txt"
     rc=$?
@@ -876,10 +873,7 @@ run_live_vk() {
     [ "$rc" = "134" ] || fail "expected trap exit 134 on $be vk=$ver -O$opt, got $rc: $(cat "$TMP/terr.txt")"
     grep -qF "kind=1 " "$TMP/terr.txt" || fail "missing 'kind=1' on $be vk=$ver -O$opt: $(cat "$TMP/terr.txt")"
     grep -qF "idx=8 len=8" "$TMP/terr.txt" || fail "missing 'idx=8 len=8' on $be vk=$ver -O$opt: $(cat "$TMP/terr.txt")"
-    if grep -qiE "validation error|VUID-" "$TMP/terr.txt"; then
-        cat "$TMP/terr.txt" >&2
-        fail "Vulkan validation error on trap binary $be vk=$ver -O$opt"
-    fi
+    gpu_vk_val_clean "trap binary on $be vk=$ver -O$opt" "$TMP/tout.txt" "$TMP/terr.txt" || exit 1
 }
 
 for be in lavapipe vulkan; do

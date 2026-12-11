@@ -176,11 +176,7 @@ if gpu_has vulkan "Cat 4b RADV + validation layers" validate; then
     grep -q "PASS sgemm_tiled backend=vulkan" "$TMP/rval1.out"
     FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VALIDATE=1 "$TMP/scanhist_host" >"$TMP/rval2.out" 2>"$TMP/rval2.err"
     grep -q "PASS scan_hist backend=vulkan" "$TMP/rval2.out"
-    if grep -qiE "validation error|VUID-" "$TMP/rval1.err" "$TMP/rval2.err"; then
-        echo "FAIL: Khronos Validation Layers reported errors on RADV:"
-        cat "$TMP/rval1.err" "$TMP/rval2.err"
-        exit 1
-    fi
+    gpu_vk_val_clean "Cat 4b RADV" "$TMP/rval1.out" "$TMP/rval1.err" "$TMP/rval2.out" "$TMP/rval2.err" || exit 1
     echo "  ok: Cat 4b RADV + VK_LAYER_KHRONOS_validation passed (0 validation errors)"
 fi
 
@@ -190,11 +186,7 @@ if gpu_has lavapipe "Cat 4c Lavapipe + validation layers" validate; then
     grep -q "PASS sgemm_tiled backend=lavapipe" "$TMP/lval1.out"
     FICSH_GPU_BACKEND=lavapipe FICSH_GPU_VK_VALIDATE=1 "$TMP/scanhist_host" 8192 >"$TMP/lval2.out" 2>"$TMP/lval2.err"
     grep -q "PASS scan_hist backend=lavapipe" "$TMP/lval2.out"
-    if grep -qiE "validation error|VUID-" "$TMP/lval1.err" "$TMP/lval2.err"; then
-        echo "FAIL: Khronos Validation Layers reported errors on Lavapipe:"
-        cat "$TMP/lval1.err" "$TMP/lval2.err"
-        exit 1
-    fi
+    gpu_vk_val_clean "Cat 4c Lavapipe" "$TMP/lval1.out" "$TMP/lval1.err" "$TMP/lval2.out" "$TMP/lval2.err" || exit 1
     echo "  ok: Cat 4c Lavapipe + VK_LAYER_KHRONOS_validation passed (0 validation errors)"
 fi
 
@@ -222,6 +214,7 @@ run_trap_b_check() {
     grep -q "idx=256" "$TMP/tb_err.txt"
     grep -q "len=256" "$TMP/tb_err.txt"
     grep -q "(index out of bounds)" "$TMP/tb_err.txt"
+    gpu_vk_val_clean "[$label] trap_before_barrier" "$TMP/tb_out.txt" "$TMP/tb_err.txt" || exit 1
     echo "  ok: [$label] Strategy B trap-134 (0 barrier deadlock): $(tr -d '\r' < "$TMP/tb_err.txt" | head -n1)"
 }
 

@@ -83,7 +83,7 @@ run_live() { # run_live <label> <backend> <vk_instance_version|-> <vulkan-versio
     [ "$iv" != "-" ] && env+=(FICSH_GPU_VK_VERSION="$iv")
     env "${env[@]}" FICSH_GPU_VK_VALIDATE="${VAL:-0}" "$bin" > "$TMP/live_$label.out" 2> "$TMP/live_$label.err"
     diff -u "$HERE/k3_wg_golden.txt" <(grep -v '^std.gpu:' "$TMP/live_$label.out") || { echo "FAIL: $label differs from golden"; exit 1; }
-    ! grep -qE "VUID-|validation error" "$TMP/live_$label.err" || { echo "FAIL: $label validation messages"; cat "$TMP/live_$label.err"; exit 1; }
+    gpu_vk_val_clean "Cat 5 $label" "$TMP/live_$label.out" "$TMP/live_$label.err" || exit 1
     grep -c "^std.gpu: launch of kernel 'fixed_probe'" "$TMP/live_$label.err" | grep -qx 2   # both mismatches reported
     echo "  ok: Cat 5 $label"
 }

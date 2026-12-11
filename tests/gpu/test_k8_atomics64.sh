@@ -186,8 +186,10 @@ echo "  ok: when gpu_feature atomic_i64_global / atomic_i64_shared"
 for be in vulkan lavapipe; do
     gpu_has $be "K8 live $be" validate || continue
     for v in 1.4 1.3 1.2 1.1 1.0; do
-        out="$(FICSH_GPU_BACKEND=$be FICSH_GPU_VK_VERSION=$v FICSH_GPU_VK_VALIDATE=1 timeout 60 "$TMP/k8" 2>&1)" || { echo "$out"; echo "FAIL: K8 live $be $v"; exit 1; }
-        if grep -q "Validation Error" <<<"$out"; then echo "$out"; echo "FAIL: validation errors ($be $v)"; exit 1; fi
+        FICSH_GPU_BACKEND=$be FICSH_GPU_VK_VERSION=$v FICSH_GPU_VK_VALIDATE=1 timeout 60 "$TMP/k8" > "$TMP/live.out" 2> "$TMP/live.err" ||
+            { cat "$TMP/live.out" "$TMP/live.err"; echo "FAIL: K8 live $be $v"; exit 1; }
+        gpu_vk_val_clean "K8 live $be $v" "$TMP/live.out" "$TMP/live.err" || exit 1
+        out="$(cat "$TMP/live.out" "$TMP/live.err")"
         want="want_g=0 want_s=0"; case $v in 1.0|1.1) want="want_g=0 want_s=-4" ;; esac
         if [ "${K8_ALLOW_PARTIAL:-0}" != 1 ] && ! grep -q "$want" <<<"$out"; then
             echo "$out"; echo "FAIL: $be $v does not enable every 64-bit atomic feature ($want expected)"; exit 1

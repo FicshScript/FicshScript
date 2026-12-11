@@ -70,8 +70,7 @@ vk_live() { # vk_live <backend> <validate 0|1>
                 "$WORK/i8_$o" > "$out.out" 2> "$out.err"
             rc=$?
             set -e
-            ! grep -aqiE "VUID-|validation error" "$out.out" "$out.err" ||
-                fail "-$o $be Vulkan $v: validation messages: $(grep -ahiE -m 2 "VUID-|validation error" "$out.out" "$out.err" | head -c 400)"
+            gpu_vk_val_clean "-$o $be Vulkan $v" "$out.out" "$out.err" || exit 1
             if [ "$v" = 1.0 ] && grep -q "Vulkan 1.0: no shaderInt8" "$out.err"; then
                 [ "$rc" = 4 ] && grep -q "'g5_int8' requires capability i8 " "$out.err" ||
                     fail "-$o $be Vulkan 1.0 without shaderInt8: expected the launch refused (exit 4, 'requires capability i8'), got exit $rc: $(head -c 400 "$out.err")"

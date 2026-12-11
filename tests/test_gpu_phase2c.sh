@@ -159,11 +159,7 @@ run_vk_checked() {
         cat "$outlog" "$errlog"
         exit 1
     fi
-    if grep -qiE "validation error|VUID-" "$errlog"; then
-        echo "FAIL: Vulkan validation layer reported errors for backend=$be:"
-        cat "$errlog"
-        exit 1
-    fi
+    gpu_vk_val_clean "$bin backend=$be" "$outlog" "$errlog" || exit 1
 }
 
 HAVE_LVP=0; HAVE_VK=0; HAVE_AMD=0

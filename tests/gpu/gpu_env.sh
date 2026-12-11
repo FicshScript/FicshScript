@@ -80,6 +80,32 @@ gpu_tool() {
     return 0
 }
 
+# Messages of the Khronos validation layer (FICSH_GPU_VK_VALIDATE=1). The runtime installs no debug messenger,
+# so the layer prints them with its default log callback, to stdout; a layer configured otherwise
+# (vk_layer_settings.txt, VK_LAYER_* variables) may print them to stderr. Each message starts with
+# "Validation Error:", "Validation Warning:", "Validation Performance Warning:" or "Validation Information:"
+# and names its ID (VUID-..., UNASSIGNED-..., SYNC-HAZARD-..., WARNING-...) and "MessageID = 0x...";
+# the layer's own failures print "Validation Layer Error:" or "Validation Cache ... Error".
+GPU_VK_VAL_RE='validation (error|warning|performance warning|information|layer error|cache)|VUID-|UNASSIGNED-|SYNC-HAZARD-|MessageID = 0x'
+
+# gpu_vk_val_clean <what> <file>...: 0 when no file (a live run's stdout and stderr: pass both) holds a
+# validation layer message; otherwise prints "FAIL: <what>: ..." and the first matching lines to stderr
+# and returns 1 (callers: `gpu_vk_val_clean "$what" "$out" "$err" || exit 1`).
+gpu_vk_val_clean() {
+    local what="$1" f
+    shift
+    if [ $# -eq 0 ]; then echo "FAIL: $what: gpu_vk_val_clean needs the run's output files" >&2; return 1; fi
+    for f in "$@"; do
+        [ -f "$f" ] || { echo "FAIL: $what: gpu_vk_val_clean: no output file '$f'" >&2; return 1; }
+    done
+    if grep -aqiE "$GPU_VK_VAL_RE" "$@"; then
+        echo "FAIL: $what: Vulkan validation layer messages:" >&2
+        grep -aiE -H -m 4 "$GPU_VK_VAL_RE" "$@" | head -n 8 | cut -c 1-400 >&2
+        return 1
+    fi
+    return 0
+}
+
 gpu_summary() { # print at the end of a script
     if [ "$GPU_SKIPPED" -gt 0 ]; then echo "  note: $GPU_SKIPPED step(s) skipped (see 'skip:' lines above)"; fi
 }

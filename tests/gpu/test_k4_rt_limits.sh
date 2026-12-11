@@ -415,8 +415,7 @@ run_live_backend() {
     else
         grep -q "\[ficsh-gpu\] @gpu_launch rejected: kernel .*grid_k.*grid Y 70000 exceeds the device limit.*(backend=${be}); returning GPU_ERR_CONFIG" "$TMP/live_${be}.err" \
             || { echo "FAIL: missing $be grid_y stderr diagnostic"; cat "$TMP/live_${be}.err"; exit 1; }
-        ! grep -qiE "VUID-|validation error" "$TMP/live_${be}.err" \
-            || { echo "FAIL: $be validation error"; cat "$TMP/live_${be}.err"; exit 1; }
+        gpu_vk_val_clean "live K4-rt limits on $be" "$TMP/live_${be}.out" "$TMP/live_${be}.err" || exit 1
     fi
     echo "  ok: live K4-rt limits + positive twins passed on $be"
 }

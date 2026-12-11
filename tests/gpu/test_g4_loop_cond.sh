@@ -355,7 +355,7 @@ live() { # live <backend> <binary> <what> [env...]
     rc=$?
     set -e
     [ "$rc" = 0 ] || fail "$what exited $rc: $(head -c 400 "$WORK/live.err")"
-    ! grep -qE "VUID-|validation error" "$WORK/live.err" || fail "$what: validation messages: $(head -c 400 "$WORK/live.err")"
+    gpu_vk_val_clean "$what" "$WORK/live.out" "$WORK/live.err" || exit 1
     check_live "$WORK/live.out" "$what" || fail "$what: wrong results"
 }
 need_live=0

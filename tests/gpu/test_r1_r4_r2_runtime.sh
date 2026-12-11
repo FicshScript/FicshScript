@@ -904,7 +904,9 @@ PYEOF
 fi
 
 if gpu_has vk_validate "R2 live Vulkan validation teardown loop"; then
-    LIVE_ITERS=5 FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VALIDATE=1 "$TMP/live_fat" | grep -q "PASS backend=vulkan"
+    LIVE_ITERS=5 FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VALIDATE=1 "$TMP/live_fat" > "$TMP/live_val.out" 2> "$TMP/live_val.err"
+    grep -q "PASS backend=vulkan" "$TMP/live_val.out"
+    gpu_vk_val_clean "R2 live Vulkan validation teardown loop" "$TMP/live_val.out" "$TMP/live_val.err" || exit 1
     echo "  ok: live Vulkan + VK_LAYER_KHRONOS_validation 5x loop passed"
 fi
 

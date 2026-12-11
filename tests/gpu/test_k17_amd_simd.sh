@@ -238,9 +238,7 @@ vk_live() { # vk_live <backend> <validate 0|1>
             rc=$?
             set -e
             [ "$rc" = 0 ] || fail "k17vk_$o on $be Vulkan $v exited $rc: $(head -c 400 "$out.err")"
-            # the validation layer writes its messages to stdout
-            ! grep -aqiE "VUID-|validation error" "$out.out" "$out.err" ||
-                fail "k17vk_$o on $be Vulkan $v: validation messages: $(grep -ahiE -m 2 "VUID-|validation error" "$out.out" "$out.err" | head -c 400)"
+            gpu_vk_val_clean "k17vk_$o on $be Vulkan $v" "$out.out" "$out.err" || exit 1
             python3 -I - "$ROOT/tests/gpu" "$out.out" "-$o $be Vulkan $v" "$v" "$out.err" << 'PY' || fail "k17vk_$o: wrong results on $be Vulkan $v"
 import sys
 sys.path.insert(0, sys.argv[1])
