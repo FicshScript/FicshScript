@@ -38,6 +38,7 @@ const GPU_PKG_BACKEND_VULKAN     = 1
 const GPU_PKG_BACKEND_AMD        = 2
 const GPU_PKG_BACKEND_NVIDIA     = 3
 const GPU_PKG_BACKEND_NVIDIA_PTX = 4
+const GPU_PKG_BACKEND_SKIPPED    = 5 // no code: a skip record (gpu_pkg_skip_meta)
 const GPU_PKG_PRF_TRUSTED    = PRF_INBOUNDS | PRF_LIVE | PRF_NONNULL | PRF_INIT | PRF_SAME_OBJ | PRF_EXACT_BASE
 
 fn gpu_pkg_sanitize_name(dst: *u8, cap: i64, src: *const u8, slen: i64) -> i64 {
@@ -111,6 +112,50 @@ fn gpu_pkg_meta_tail(out: *Buf, lds_bytes: i64, max_wg: i64, regs: i64, cap_hi: 
     buf_u64(out, cap_hi as i64)
 }
 
+// Kernels the compiler skipped for a target (@kernel(requires = [...]) or @kernel(subgroup_size = N) that the target
+// cannot satisfy; gpu_limits_check_program warned): one skip record each, so that the runtime can name the reason
+// when a launch finds no code for its device.
+fn gpu_pkg_skip_cnt(k_fns: *i64, k_cnt: i64) -> i64 {
+    var n: i64 = 0
+    var ti: i64 = 0
+    while ti < g_gpu_tgt_cnt {
+        let t = &g_gpu_tgts[ti]
+        var ki: i64 = 0
+        while ki < k_cnt {
+            if !gpu_req_resolve(gpu_var_fn(k_fns[ki], t.var_id), &t.view, null as *u64, null as *u64) { n += 1 }
+            ki += 1
+        }
+        ti += 1
+    }
+    return n
+}
+
+// A skip record: a meta with backend GPU_PKG_BACKEND_SKIPPED and no blob. +8 the target as the other metas give it
+// (Vulkan version, AMD processor number, NVIDIA SM), +16 its backend (GPU_PKG_BACKEND_*), +20 the NVIDIA qualifier,
+// +52 the subgroup size the target cannot run (0: not the reason), +56 / +80 the `requires` capabilities it lacks.
+fn gpu_pkg_skip_meta(out: *Buf, kid: i64, t: *const GpuTgt, kfi: i64) {
+    var miss_lo: u64 = 0u64
+    var miss_hi: u64 = 0u64
+    var sg: i64 = 0
+    if gpu_req_missing(kfi, &t.view, &miss_lo, &miss_hi) { sg = g_funcs[kfi].gpu_subgroup_size }
+    var be: i64 = GPU_PKG_BACKEND_VULKAN
+    var sub: i64 = t.idx
+    if t.kind == GPU_TK_AMD { be = GPU_PKG_BACKEND_AMD; sub = AMD_ARCH_TABLE[t.idx].arch_num }
+    else if t.kind == GPU_TK_NV { be = GPU_PKG_BACKEND_NVIDIA; sub = NV_ARCH_TABLE[t.idx].sm_num }
+    else if t.kind == GPU_TK_PTX { be = GPU_PKG_BACKEND_NVIDIA_PTX; sub = NV_ARCH_TABLE[t.idx].sm_num }
+    buf_u32(out, kid)
+    buf_u32(out, GPU_PKG_BACKEND_SKIPPED)
+    buf_u32(out, sub)
+    buf_u32(out, -1)
+    buf_u32(out, be)
+    buf_u32(out, t.qual)
+    var z: i64 = 0
+    while z < 7 { buf_u32(out, 0); z += 1 }
+    buf_u32(out, sg)
+    buf_u64(out, miss_lo as i64)
+    gpu_pkg_meta_tail(out, 0, 0, 0, miss_hi)
+}
+
 fn gpu_pkg_build_bundle(out: *Buf, k_fns: *i64, fn_to_kid: *i64, k_cnt: i64) {
     // 1. Deduplicated kernel names (matching spv_driver / amd_driver naming)
     let knames = mmap_alloc_buf(k_cnt * 256, 1)
@@ -144,9 +189,9 @@ fn gpu_pkg_build_bundle(out: *Buf, k_fns: *i64, fn_to_kid: *i64, k_cnt: i64) {
         ki += 1
     }
 
-    // 2. Counts: blobs = spv + amd + nv + nv_ptx; metas = spv + amd + nv + nv_ptx kernel metas
+    // 2. Counts: blobs = spv + amd + nv + nv_ptx; metas = spv + amd + nv + nv_ptx kernel metas + skip records
     let blob_cnt = g_spv_blob_cnt + g_amd_blob_cnt + g_nv_blob_cnt + g_nv_ptx_blob_cnt
-    let meta_cnt = g_spv_blob_cnt + g_amd_kmeta_cnt + g_nv_kmeta_cnt + g_nv_ptx_kmeta_cnt
+    let meta_cnt = g_spv_blob_cnt + g_amd_kmeta_cnt + g_nv_kmeta_cnt + g_nv_ptx_kmeta_cnt + gpu_pkg_skip_cnt(k_fns, k_cnt)
 
     var strtab: Buf
     buf_init(&strtab, 256 + k_cnt * 64 + g_amd_kmeta_cnt * 64 + g_nv_kmeta_cnt * 64 + g_nv_ptx_kmeta_cnt * 64)
@@ -252,7 +297,7 @@ fn gpu_pkg_build_bundle(out: *Buf, k_fns: *i64, fn_to_kid: *i64, k_cnt: i64) {
         ki += 1
     }
 
-    // Meta Table (M * GPU_PKG_META_STRIDE B): Vulkan SPIR-V, AMD COv5, NV SASS, NV PTX entries
+    // Meta Table (M * GPU_PKG_META_STRIDE B): Vulkan SPIR-V, AMD COv5, NV SASS, NV PTX entries, then skip records
     bi = 0
     while bi < g_spv_blob_cnt {
         let sb = &g_spv_blobs[bi]
@@ -378,6 +423,17 @@ fn gpu_pkg_build_bundle(out: *Buf, k_fns: *i64, fn_to_kid: *i64, k_cnt: i64) {
         buf_u64(out, 0)
         gpu_pkg_meta_tail(out, pm.lds_bytes, pm.max_wg, pm.regs, 0u64)
         pmi += 1
+    }
+    var sti: i64 = 0
+    while sti < g_gpu_tgt_cnt {
+        let t = &g_gpu_tgts[sti]
+        ki = 0
+        while ki < k_cnt {
+            let vfi = gpu_var_fn(k_fns[ki], t.var_id)
+            if !gpu_req_resolve(vfi, &t.view, null as *u64, null as *u64) { gpu_pkg_skip_meta(out, ki, t, vfi) }
+            ki += 1
+        }
+        sti += 1
     }
 
     // Blob Table (B * 16B)

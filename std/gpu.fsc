@@ -24,6 +24,7 @@ const GPU_BACKEND_VULKAN     = 1
 const GPU_BACKEND_AMD        = 2
 const GPU_BACKEND_NVIDIA     = 3
 const GPU_BACKEND_NVIDIA_PTX = 4
+const GPU_BACKEND_SKIPPED    = 5 // bundle meta only: a skip record (gpu_bundle_find_skip), no code
 
 const GPU_CAP_LO_F64                     : u64 = 1u64 << 0
 const GPU_CAP_LO_F16                     : u64 = 1u64 << 1
@@ -784,6 +785,43 @@ fn gpu_bundle_find_meta(bundle: *const u8, kid: i64, backend_kind: i64, max_or_e
     return gpu_bundle_find_meta_caps(bundle, kid, backend_kind, max_or_exact_arch, ~0u64, ~0u64)
 }
 
+// Whether a family-specific NVIDIA target (sm_100f, sm_110f, sm_120f) covers a device of SM `dev_sm`.
+fn gpu_cuda_family_ok(m_sm: i64, dev_sm: i64) -> bool {
+    return (m_sm == 100 && dev_sm >= 100 && dev_sm < 110) ||
+           (m_sm == 110 && dev_sm >= 110 && dev_sm < 120) ||
+           (m_sm == 120 && dev_sm >= 120 && dev_sm < 130)
+}
+
+// The skip record of kernel `kid` for a target of backend `tbe` (GPU_BACKEND_VULKAN, _AMD, _NVIDIA or _NVIDIA_PTX): the
+// compiler skipped the kernel there (@kernel(requires = [...]) or @kernel(subgroup_size = N) the target cannot
+// satisfy) and wrote a GPU_BACKEND_SKIPPED meta: +8 the target (as other metas), +16 its backend, +20 the NVIDIA
+// qualifier, +52 the subgroup size it cannot run (0: not the reason), +56 / +80 the capabilities it lacks. AMD and
+// NVIDIA SASS match `sub` exactly (SASS also through a family target); Vulkan and PTX take the highest at or below it.
+@allow(mem_all)
+fn gpu_bundle_find_skip(bundle: *const u8, kid: i64, tbe: i64, sub: i64) -> *const u8 {
+    let k_cnt = gpu_rd32(bundle, 12) as i64
+    let m_cnt = gpu_rd32(bundle, 20) as i64
+    let m_base = 32 + k_cnt * 24
+    var best: *const u8 = null as *const u8
+    var best_sub: i64 = -1
+    var mi: i64 = 0
+    while mi < m_cnt {
+        let m = bundle + m_base + mi * GPU_BUNDLE_META_STRIDE
+        if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_SKIPPED && gpu_rd32(m, 16) as i64 == tbe {
+            let m_sub = gpu_rd32(m, 8) as i64
+            if tbe == GPU_BACKEND_AMD || tbe == GPU_BACKEND_NVIDIA {
+                if m_sub == sub { return m }
+                if tbe == GPU_BACKEND_NVIDIA && gpu_rd32(m, 20) == 2u32 && gpu_cuda_family_ok(m_sub, sub) { return m }
+            } else if m_sub <= sub && m_sub > best_sub {
+                best = m
+                best_sub = m_sub
+            }
+        }
+        mi += 1
+    }
+    return best
+}
+
 // Launch geometry, resolved once for every backend (gpu_vk_launch, gpu_hsa_launch, gpu_cuda_launch).
 //   * A kernel with @kernel(workgroup = [X, Y, Z]) runs with exactly that workgroup.
 //   * Any other kernel takes cfg.workgroup; a 0 component means "not given": x = 64, y = 1, z = 1.
@@ -1142,6 +1180,33 @@ fn gpu_amd_pick_meta(bundle: *const u8, kid: i64, isas: *const GpuAmdIsa, isa_cn
                         rem -= 1
                     }
                 }
+            }
+            ii += 1
+        }
+        pass += 1
+    }
+    return null as *const u8
+}
+
+// The skip record of kernel `kid` for the agent that reported `isas`, in gpu_amd_pick_meta's order (exact processor,
+// reported generic ISA, table generic family).
+@allow(mem_all)
+fn gpu_amd_find_skip(bundle: *const u8, kid: i64, isas: *const GpuAmdIsa, isa_cnt: i64) -> *const u8 {
+    var pass: i64 = 0
+    while pass < 3 {
+        var ii: i64 = 0
+        while ii < isa_cnt {
+            let isa = &isas[ii]
+            var sub: i64 = -1
+            if pass == 0 && isa.sub >= 0 && isa.is_generic == 0 { sub = isa.sub }
+            if pass == 1 && isa.sub >= 0 && isa.is_generic != 0 { sub = isa.sub }
+            if pass == 2 && isa.sub >= 0 && isa.is_generic == 0 {
+                let ti = gpu_amd_sub_index(isa.sub)
+                if ti >= 0 && GPU_AMD_TGT_GEN[ti] > 0 { sub = GPU_AMD_TGT_GEN[ti] }
+            }
+            if sub >= 0 {
+                let sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_AMD, sub)
+                if sk != null { return sk }
             }
             ii += 1
         }
@@ -3524,6 +3589,60 @@ fn gpu_vk_miss_record(st: *GpuRtState, bundle: *const u8, kid: i64) {
     }
 }
 
+// A launch of a kernel the compiler skipped for the target this device runs (`sk`, gpu_bundle_find_skip), on every
+// backend: names the requirement the target lacks, once per kernel (the record above serves every backend).
+@allow(mem_all)
+fn gpu_rt_report_skipped(st: *GpuRtState, bundle: *const u8, kid: i64, sk: *const u8) {
+    if gpu_vk_miss_reported(st, bundle, kid) { return }
+    gpu_vk_miss_record(st, bundle, kid)
+    let sg = gpu_rd32(sk, 52)
+    let miss_lo = gpu_rd64(sk, 56)
+    let miss_hi = gpu_rd64(sk, 80)
+    let tbe = gpu_rd32(sk, 16) as i64
+    let sub = gpu_rd32(sk, 8) as i64
+    gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
+    gpu_eprint_kernel_name(bundle, kid)
+    gpu_eprint("' requires ")
+    if sg != 0u32 {
+        gpu_eprint("@kernel(subgroup_size = ")
+        gpu_eprint_u64(sg as u64)
+        gpu_eprint(")")
+        if miss_lo != 0u64 || miss_hi != 0u64 { gpu_eprint(" and ") }
+    }
+    if sg == 0u32 || miss_lo != 0u64 || miss_hi != 0u64 {
+        gpu_eprint("capability ")
+        gpu_vk_eprint_caps(miss_lo, miss_hi)
+    }
+    gpu_eprint(", which ")
+    if tbe == GPU_BACKEND_AMD {
+        gpu_eprint("amd:")
+        gpu_eprint(gpu_amd_sub_name(sub))
+    } else if tbe == GPU_BACKEND_VULKAN {
+        gpu_eprint("vulkan:1.")
+        gpu_eprint_u64((sub - 10) as u64)
+    } else {
+        if tbe == GPU_BACKEND_NVIDIA { gpu_eprint("nvidia:sm_") } else { gpu_eprint("nvidia-ptx:sm_") }
+        gpu_eprint_u64(sub as u64)
+        let q = gpu_rd32(sk, 20)
+        if q == 1u32 { gpu_eprint("a") } else if q == 2u32 { gpu_eprint("f") }
+    }
+    gpu_eprint(" does not support, so the binary has no code for it on this ")
+    if st.backend == GPU_BACKEND_AMD {
+        gpu_eprint("AMD GPU (")
+        gpu_eprint(&st.hsa_isas[0].name[19])
+        gpu_eprint(")")
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        gpu_eprint("NVIDIA GPU (sm_")
+        gpu_eprint_u64(((st.cu_cc_major as i64) * 10 + (st.cu_cc_minor as i64)) as u64)
+        gpu_eprint(")")
+    } else {
+        gpu_eprint("Vulkan device (api=1.")
+        gpu_eprint_u64((st.vk_api_ver - 10) as u64)
+        gpu_eprint(")")
+    }
+    gpu_eprint("; returning GPU_ERR_UNSUPPORTED\n")
+}
+
 // A kernel whose subgroup size (`req`, from @kernel(subgroup_size = N); 0: @subgroup_ballot's at most 64 lanes) this
 // device cannot provide.
 @allow(mem_all)
@@ -3592,7 +3711,14 @@ fn gpu_vk_report_missing_caps(st: *GpuRtState, bundle: *const u8, kid: i64) {
         }
         mi += 1
     }
-    if best == null { best = min_over }
+    if best == null {
+        let sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver)
+        if sk != null {
+            gpu_rt_report_skipped(st, bundle, kid, sk)
+            return
+        }
+        best = min_over
+    }
     if best == null { return }
     gpu_vk_miss_record(st, bundle, kid)
     let m_fl = gpu_rd32(best, 20)
@@ -4553,7 +4679,13 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
     var tried: i64 = 0
     let krc = gpu_hsa_load_kernel(st, bundle, kid, &meta, &kobj, &gsz, &psz, gpu_dbg_on(), &tried)
     if krc != GPU_OK {
-        gpu_hsa_report_nomatch(st, bundle, kid, tried)
+        var sk: *const u8 = null as *const u8
+        if tried == 0 { sk = gpu_amd_find_skip(bundle, kid, &st.hsa_isas[0], st.hsa_isa_cnt) }
+        if sk != null {
+            gpu_rt_report_skipped(st, bundle, kid, sk)
+        } else {
+            gpu_hsa_report_nomatch(st, bundle, kid, tried)
+        }
         return krc
     }
     if @atomic_load(&st.hsa_queue_err, acquire) != 0i32 { return GPU_ERR_LAUNCH }
@@ -4882,10 +5014,7 @@ fn gpu_cuda_find_sass_meta(bundle: *const u8, kid: i64, dev_sm: i64, family_f: b
                     best = m; best_q = m_q
                 }
             } else if m_q == 2 {
-                let ok_fam = (m_sm == 100 && dev_sm >= 100 && dev_sm < 110) ||
-                             (m_sm == 110 && dev_sm >= 110 && dev_sm < 120) ||
-                             (m_sm == 120 && dev_sm >= 120 && dev_sm < 130)
-                if ok_fam { return m }
+                if gpu_cuda_family_ok(m_sm, dev_sm) { return m }
             }
         }
         mi += 1
@@ -4996,7 +5125,12 @@ fn gpu_cuda_select_and_load(
 
     if meta == null {
         meta = gpu_cuda_find_ptx_meta(bundle, kid, dev_sm)
-        if meta == null { return GPU_ERR_UNSUPPORTED }
+        if meta == null {
+            var sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA, dev_sm)
+            if sk == null { sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA_PTX, dev_sm) }
+            if sk != null { gpu_rt_report_skipped(st, bundle, kid, sk) }
+            return GPU_ERR_UNSUPPORTED
+        }
         is_ptx = true
         if gpu_cuda_get_or_load_mod(st, bundle, meta, true, &mod_h) != GPU_OK { return GPU_ERR_LAUNCH }
     }
