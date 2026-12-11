@@ -18,7 +18,7 @@
 #     result either way.
 #   SignedZeroInfNanPreserve (1.4: FPFastMathDefault without NotNaN | NotInf | NSZ): dropped (1.4: the flags gain
 #     NotNaN | NotInf | NSZ) with one note per device: only signed-zero, infinite and NaN values may change.
-# tests/gpu/vk_hide_layer.fsc hides the properties below the validation layer.
+# tests/gpu/vk_layer/vk_hide_layer.fsc hides the properties below the validation layer.
 #
 #   1. The reference (tests/gpu/g5c_fc_lib.py) is exact.
 #   2. Offline, a host tool runs the runtime's module scan and rewrite (std/gpu.fsc gpu_spv_fc_scan /

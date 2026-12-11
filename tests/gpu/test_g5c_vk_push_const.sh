@@ -19,9 +19,9 @@
 #      Vulkan 1.0-1.4 at -O0/-O2: bundle cap bits push_constant_16bit/8bit exactly where the parameters need them,
 #      storage_16bit/8bit (buffer access) not set by parameters, and every module passes spirv-val.
 #   2. Live RADV and lavapipe on Vulkan 1.0, 1.1, 1.2 and 1.4 with the validation layer: every kernel exact.
-#   3. The same under tests/gpu/vk_hide_layer.fsc hiding storagePushConstant16, storagePushConstant8 or both (below the
-#      validation layer): the kernels that need a hidden feature are refused with one line each (also when launched
-#      again), the others stay exact, and the validation layer reports nothing.
+#   3. The same under tests/gpu/vk_layer/vk_hide_layer.fsc hiding storagePushConstant16, storagePushConstant8 or both
+#      (below the validation layer): the kernels that need a hidden feature are refused with one line each (also when
+#      launched again), the others stay exact, and the validation layer reports nothing.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
