@@ -159,6 +159,7 @@ def check_cubin_war_waw(path):
 # Check every tests/gpu/*.fsc with --debug-gpu=verify
 files = sorted(glob.glob(os.path.join(root, "tests/gpu/*.fsc")))
 checked = 0
+no_nv = 0
 for f in files:
     if os.path.basename(f) == "gpu_probe.fsc":
         continue
@@ -166,12 +167,18 @@ for f in files:
     os.makedirs(d, exist_ok=True)
     cp = subprocess.run([ficshc, "-O2", "--gpu=nvidia:sm_89", "--debug-gpu=verify", "--gpu-emit-only", f"--gpu-emit-dir={d}", f],
                         capture_output=True, text=True)
+    errs = [l for l in cp.stderr.splitlines() if l.startswith("ficshc error")]
+    if cp.returncode == 1 and errs and all("no requested --gpu target satisfies @kernel(subgroup_size = 64)" in l
+                                           for l in errs):
+        no_nv += 1   # every kernel requires 64-lane subgroups: NVIDIA (32-lane warps) cannot run them
+        continue
     assert cp.returncode == 0, f"--debug-gpu=verify failed on {f}:\n{cp.stderr}"
     for cubin in sorted(glob.glob(os.path.join(d, "*.cubin"))):
         for kname, rc in read_cubin_regs(cubin).items():
             assert rc < 253, f"unexpected high reg count {rc} in {os.path.basename(f)}:{kname}"
     checked += 1
-print(f"  ok: {checked} tests/gpu/*.fsc files passed --debug-gpu=verify on sm_89 with regs < 253")
+print(f"  ok: {checked} tests/gpu/*.fsc files passed --debug-gpu=verify on sm_89 with regs < 253 "
+      f"({no_nv} whose kernels all require 64-lane subgroups correctly refused)")
 
 # Check SAXPY and SGEMM budgets & WAR/WAW scoreboards on sm_61/70/89/90
 for sm in ("sm_61", "sm_70", "sm_89", "sm_90"):
