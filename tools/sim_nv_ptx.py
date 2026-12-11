@@ -15,6 +15,14 @@ instruction, then computes the whole warp's tile with the fragment layouts of th
 f16 inputs, f32 accumulators). An `mma.sync.aligned` that a partial warp, or a warp whose threads are at different
 instructions, reaches is an error, as it is undefined on hardware. Only the instruction subset ficshc emits for the
 kernels the tests run is implemented; anything else stops with "unsupported PTX".
+
+Warp collectives (`activemask`, `shfl.sync`, `vote.sync`, `bar.warp.sync`) wait until no thread of the warp can run;
+the threads waiting at the same instruction then execute it together: `activemask` gives exactly those threads, and a
+`.sync` instruction needs every lane its member mask names to be there (a named lane that exited, or a shuffle that
+reads a lane outside the mask, is an error: undefined on hardware). `.shared` (per CTA) and `.local` (per thread)
+variables start filled with 0xA5 bytes, as memory nobody wrote holds garbage on hardware, and an access outside them
+is a fault, like a global access outside every allocation (`SimMemory`). Atomics and loads/stores run one thread at a
+time, so `membar`/`fence` have nothing to order.
 """
 
 import argparse
@@ -24,7 +32,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim_amd_hsaco import SimError, SimMemory, f16_bits_to_f32, f32_to_f16_bits, f32_to_u32, u32_to_f32  # noqa: E402
+from sim_amd_hsaco import MemoryFault, SimError, SimMemory, f16_bits_to_f32, f32_to_f16_bits, f32_to_u32, u32_to_f32  # noqa: E402
 
 M32 = 0xFFFFFFFF
 M64 = 0xFFFFFFFFFFFFFFFF
@@ -61,6 +69,7 @@ class Kernel:
         self.param_size = 0
         self.insts = []   # (pred, negate, opcode parts, operands, line)
         self.labels = {}
+        self.vars = {}    # .shared/.local variable name -> (space, bytes)
 
 
 def parse_ptx(text):
@@ -108,7 +117,11 @@ def parse_ptx(text):
                 k.labels[lm.group(1)] = len(k.insts)
                 continue
             if ln.startswith(".shared") or ln.startswith(".local"):
-                raise PtxError(f"{k.name}: unsupported PTX declaration '{ln}'")
+                vm = re.match(r"^\.(shared|local)\s+(?:\.align\s+\d+\s+)?\.b8\s+(\w+)\[(\d+)\];$", ln)
+                if not vm:
+                    raise PtxError(f"{k.name}: unsupported PTX declaration '{ln}'")
+                k.vars[vm.group(2)] = (vm.group(1), int(vm.group(3)))
+                continue
             if not ln.endswith(";"):
                 raise PtxError(f"{k.name}: cannot parse '{ln}'")
             body = ln[:-1].strip()
@@ -131,7 +144,8 @@ class Thread:
         self.warp = lin // 32
         self.regs = {}
         self.pc = 0
-        self.state = "run"  # run, bar, mma, exit
+        self.state = "run"  # run, bar, mma, warp (at a warp collective), exit
+        self.lmem = None
 
 
 def to_f32(bits):
@@ -156,6 +170,10 @@ class Cta:
             for y in range(by):
                 for x in range(bx):
                     self.threads.append(Thread((x, y, z), x + y * bx + z * bx * by))
+        self.smem = bytearray(b"\xa5" * sum(sz for sp, sz in k.vars.values() if sp == "shared"))
+        lsz = sum(sz for sp, sz in k.vars.values() if sp == "local")
+        for t in self.threads:
+            t.lmem = bytearray(b"\xa5" * lsz)
 
     def err(self, t, msg):
         ins = self.k.insts[t.pc][4] if t.pc < len(self.k.insts) else "<end>"
@@ -171,7 +189,23 @@ class Cta:
             return t.lane
         if name == "%warpid":
             return t.warp
+        lm = re.match(r"%lanemask_(lt|le|eq|ge|gt)$", name)
+        if lm:
+            below = (1 << t.lane) - 1
+            return {"lt": below, "le": below | (1 << t.lane), "eq": 1 << t.lane,
+                    "ge": M32 & ~below, "gt": M32 & ~(below | (1 << t.lane))}[lm.group(1)]
         return None
+
+    def var_off(self, name):
+        """Offset of a .shared/.local variable in its space (variables of one space are laid out in order)."""
+        sp = self.k.vars[name][0]
+        off = 0
+        for vn, (vsp, vsz) in self.k.vars.items():
+            if vn == name:
+                return off
+            if vsp == sp:
+                off += vsz
+        return off
 
     def val(self, t, op, bits):
         if op.startswith("%"):
@@ -185,6 +219,9 @@ class Cta:
             return int(op[2:], 16)
         if re.match(r"^0[dD][0-9a-fA-F]{16}$", op):
             return int(op[2:], 16)
+        vm = re.match(r"^(\w+)(?:\+(\d+))?$", op)
+        if vm and vm.group(1) in self.k.vars:
+            return self.var_off(vm.group(1)) + int(vm.group(2) or 0)
         try:
             return int(op, 0) & ((1 << bits) - 1)
         except ValueError:
@@ -198,6 +235,8 @@ class Cta:
         base = m.group(1)
         if base.startswith("%"):
             return ("reg", (self.val(t, base, 64) + off) & M64)
+        if base in self.k.vars:
+            return ("var", self.var_off(base) + off)
         for name, poff, _sz in self.k.params:
             if name == base:
                 return ("param", poff + off)
@@ -205,6 +244,62 @@ class Cta:
 
     def put(self, t, reg, v, bits):
         t.regs[reg] = v & ((1 << bits) - 1) if bits > 1 else (1 if v else 0)
+
+    def space_buf(self, t, space, kind, a, nb):
+        """(bytearray, offset) of an nb-byte access to .shared/.local; outside the space's variables is a fault."""
+        if kind not in ("reg", "var"):
+            self.err(t, f"{space} access through a parameter address")
+        buf = self.smem if space == "shared" else t.lmem
+        if a < 0 or a + nb > len(buf):
+            raise MemoryFault(f"{self.k.name} cta {self.ctaid} thread {t.tid}: out-of-bounds {space} memory access at "
+                              f"0x{a:x} (size={nb}, {len(buf)} bytes declared) at '{self.k.insts[t.pc][4]}'")
+        return buf, a
+
+    def mem_read(self, t, space, op, nb):
+        kind, a = self.addr(t, op)
+        if space == "global":
+            if kind != "reg":
+                self.err(t, "ld.global from a parameter")
+            return self.mem.read_u(a, nb)
+        buf, o = self.space_buf(t, space, kind, a, nb)
+        return int.from_bytes(buf[o:o + nb], "little")
+
+    def mem_write(self, t, space, op, nb, v):
+        kind, a = self.addr(t, op)
+        if space == "global":
+            if kind != "reg":
+                self.err(t, "st.global to a parameter")
+            self.mem.write_u(a, nb, v & ((1 << (8 * nb)) - 1))
+            return
+        buf, o = self.space_buf(t, space, kind, a, nb)
+        buf[o:o + nb] = (v & ((1 << (8 * nb)) - 1)).to_bytes(nb, "little")
+
+    def atom(self, t, opc, ops):
+        """atom.{global,shared}.<op>.<type> d, [a], b (, c for cas): returns the old value."""
+        space, aop, ty = opc[1], opc[2], opc[-1]
+        if space not in ("global", "shared") or len(opc) != 4:
+            self.err(t, f"unsupported atomic '{'.'.join(opc)}'")
+        bits = TYPE_BITS[ty]
+        nb = bits // 8
+        old = self.mem_read(t, space, ops[1], nb)
+        b = self.val(t, ops[2], bits)
+        if aop == "add" and ty == "f32":
+            new = from_f32(to_f32(old) + to_f32(b))
+        elif aop == "add":
+            new = old + b
+        elif aop == "exch":
+            new = b
+        elif aop == "cas":
+            new = self.val(t, ops[3], bits) if old == b else old
+        elif aop in ("min", "max") and ty[0] in "us":
+            x, y = (sext(old, bits), sext(b, bits)) if ty[0] == "s" else (old, b)
+            new = (min if aop == "min" else max)(x, y)
+        elif aop in ("and", "or", "xor") and ty[0] == "b":
+            new = old & b if aop == "and" else (old | b if aop == "or" else old ^ b)
+        else:
+            self.err(t, f"unsupported atomic '{'.'.join(opc)}'")
+        self.mem_write(t, space, ops[1], nb, new)
+        self.put(t, ops[0], old, bits)
 
     def step(self, t):
         """Run one instruction of thread t (state 'run')."""
@@ -228,13 +323,19 @@ class Cta:
                 self.err(t, f"unknown label {ops[0]}")
             t.pc = self.k.labels[ops[0]]
             return
-        if base == "bar":
+        if base == "bar" and opc[1:] != ["warp", "sync"]:
             if opc[1:] not in (["sync"],) or ops not in (["0"],):
                 self.err(t, "unsupported barrier form")
             t.state = "bar"
             return
         if base == "mma":
             t.state = "mma"
+            return
+        if base in ("activemask", "shfl", "vote") or (base == "bar" and opc[1:] == ["warp", "sync"]):
+            t.state = "warp"
+            return
+        if base in ("membar", "fence"):
+            t.pc = nxt
             return
         if base == "mov":
             self.put(t, ops[0], self.val(t, ops[1], bits), bits)
@@ -264,6 +365,26 @@ class Cta:
             self.put(t, ops[0], a & b if base == "and" else (a | b if base == "or" else a ^ b), bits)
         elif base == "not":
             self.put(t, ops[0], ~self.val(t, ops[1], bits), bits)
+        elif base == "neg" and ty in ("s32", "s64"):
+            self.put(t, ops[0], -self.val(t, ops[1], bits), bits)
+        elif base in ("div", "rem") and ty in ("u32", "s32", "u64", "s64"):
+            a, b = self.val(t, ops[1], bits), self.val(t, ops[2], bits)
+            if b == 0:
+                self.err(t, "integer division by zero")
+            if ty[0] == "s":
+                a, b = sext(a, bits), sext(b, bits)
+                q = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+                r = q if base == "div" else a - q * b
+            else:
+                r = a // b if base == "div" else a % b
+            self.put(t, ops[0], r, bits)
+        elif base in ("min", "max") and ty in ("u32", "s32", "u64", "s64"):
+            a, b = self.val(t, ops[1], bits), self.val(t, ops[2], bits)
+            if ty[0] == "s":
+                a, b = sext(a, bits), sext(b, bits)
+            self.put(t, ops[0], min(a, b) if base == "min" else max(a, b), bits)
+        elif base == "atom":
+            self.atom(t, opc, ops)
         elif base == "setp":
             cmp = opc[1]
             if len(opc) != 3:
@@ -305,25 +426,24 @@ class Cta:
         elif base in ("add", "mul") and opc[1:] == ["rn", "f32"] or (base in ("add", "mul") and opc[1:] == ["f32"]):
             a, b = to_f32(self.val(t, ops[1], 32)), to_f32(self.val(t, ops[2], 32))
             self.put(t, ops[0], from_f32(a + b if base == "add" else a * b), 32)
-        elif base == "ld" and opc[1] in ("param", "global"):
-            kind, a = self.addr(t, ops[1])
+        elif base == "ld" and opc[1] in ("param", "global", "shared", "local") and len(opc) == 3:
             nb = max(1, bits // 8)
             if opc[1] == "param":
+                kind, a = self.addr(t, ops[1])
                 if kind != "param":
                     self.err(t, "ld.param from a register address")
                 raw = int.from_bytes(self.params[a:a + nb], "little")
             else:
-                if kind != "reg":
-                    self.err(t, "ld.global from a parameter")
-                raw = self.mem.read_u(a, nb)
-            if ty[0] == "s" and bits < 32:
-                raw = sext(raw, bits) & M32
-            self.put(t, ops[0], raw, max(bits, 16 if ty == "f16" else bits))
-        elif base == "st" and opc[1] == "global":
-            kind, a = self.addr(t, ops[0])
-            if kind != "reg":
-                self.err(t, "st.global to a parameter")
-            self.mem.write_u(a, max(1, bits // 8), self.val(t, ops[1], bits))
+                raw = self.mem_read(t, opc[1], ops[1], nb)
+            if bits < 32:
+                # an 8/16-bit load fills the whole 32-bit register (sign-extended for .s8/.s16)
+                if ty[0] == "s":
+                    raw = sext(raw, bits) & M32
+                self.put(t, ops[0], raw, 32)
+            else:
+                self.put(t, ops[0], raw, bits)
+        elif base == "st" and opc[1] in ("global", "shared", "local") and len(opc) == 3:
+            self.mem_write(t, opc[1], ops[0], max(1, bits // 8), self.val(t, ops[1], bits))
         else:
             self.err(t, f"unsupported PTX '{'.'.join(opc)}'")
         t.pc = nxt
@@ -379,6 +499,84 @@ class Cta:
         self.run_mma(sorted(at, key=lambda x: x.lane))
         return True
 
+    def warp_sync(self, w):
+        """Run the warp collectives warp w's threads wait at (see the module docstring); False when none can run."""
+        full = [t for t in self.threads if t.warp == w]
+        waiting = [t for t in full if t.state == "warp"]
+        progress = False
+        for pc in sorted({t.pc for t in waiting}):
+            grp = sorted((t for t in waiting if t.pc == pc), key=lambda x: x.lane)
+            _pred, _neg, opc, ops, _ln = self.k.insts[pc]
+            here = {t.lane for t in grp}
+            gmask = sum(1 << ln for ln in here)
+            if opc[0] == "activemask":
+                for t in grp:
+                    self.put(t, ops[0], gmask, 32)
+            else:
+                mop = ops[0] if opc[0] == "bar" else ops[-1]
+                masks = {self.val(t, mop, 32) for t in grp}
+                if len(masks) != 1:
+                    self.err(grp[0], f"threads at one {'.'.join(opc)} pass different member masks {sorted(masks)}")
+                mask = masks.pop()
+                named = {ln for ln in range(32) if mask >> ln & 1}
+                if here - named:
+                    self.err(grp[0], f"{'.'.join(opc)}: lanes {sorted(here - named)} are not in the member mask {mask:#x}")
+                gone = [t.lane for t in full if t.lane in named and t.state == "exit"]
+                if gone or len(full) <= max(named | {0}):
+                    self.err(grp[0], f"{'.'.join(opc)}: member mask {mask:#x} names lanes that exited or do not exist")
+                if named - here:
+                    continue  # named lanes are still at another collective of this warp
+                if opc[0] == "vote":
+                    pv = {}
+                    for t in grp:
+                        p = ops[1]
+                        inv = p.startswith("!")
+                        pv[t.lane] = (self.val(t, p.lstrip("!"), 1) != 0) != inv
+                    ballot = sum(1 << ln for ln, v in pv.items() if v)
+                    for t in grp:
+                        if opc[2] == "ballot":
+                            self.put(t, ops[0], ballot, 32)
+                        elif opc[2] in ("any", "all"):
+                            self.put(t, ops[0], ballot != 0 if opc[2] == "any" else ballot == mask, 1)
+                        else:
+                            self.err(t, f"unsupported vote '{'.'.join(opc)}'")
+                elif opc[0] == "shfl":
+                    mode = opc[2]
+                    if opc[1:] != ["sync", mode, "b32"] or mode not in ("up", "down", "bfly", "idx") or "|" in ops[0]:
+                        self.err(grp[0], f"unsupported shuffle '{'.'.join(opc)}'")
+                    src = {t.lane: self.val(t, ops[1], 32) for t in grp}
+                    res = {}
+                    for t in grp:
+                        b = self.val(t, ops[2], 32)
+                        c = self.val(t, ops[3], 32)
+                        clamp, seg = c & 31, (c >> 8) & 31
+                        max_l = (t.lane & seg) | (clamp & ~seg)
+                        min_l = t.lane & seg
+                        if mode == "up":
+                            j = t.lane - b
+                            ok = j >= max_l
+                        elif mode == "down":
+                            j = t.lane + b
+                            ok = j <= max_l
+                        elif mode == "bfly":
+                            j = t.lane ^ b
+                            ok = j <= max_l
+                        else:
+                            j = min_l | (b & 31 & ~seg)
+                            ok = j <= max_l
+                        if not ok:
+                            j = t.lane
+                        if j not in src:
+                            self.err(t, f"shfl.sync reads lane {j}, which is not in the member mask {mask:#x}")
+                        res[t.lane] = src[j]
+                    for t in grp:
+                        self.put(t, ops[0], res[t.lane], 32)
+            for t in grp:
+                t.pc += 1
+                t.state = "run"
+            progress = True
+        return progress
+
     def run(self, max_steps):
         """Warps run one after another, each until every thread waits at bar.sync or has exited, so a warp sees all
         memory writes of the warps before it (an order hardware may pick)."""
@@ -394,7 +592,7 @@ class Cta:
                             steps += 1
                             if steps > max_steps:
                                 self.err(t, f"more than {max_steps} steps (endless loop?)")
-                    if not self.warp_mma(w):
+                    if not (self.warp_mma(w) or self.warp_sync(w)):
                         break
             live = [t for t in self.threads if t.state != "exit"]
             if not live:
@@ -461,6 +659,69 @@ DONE:
 """
 
 
+SELF_TEST_PTX2 = """
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry t2(
+	.param .u64 __fp0
+)
+{
+	.reg .b32 %r<16>;
+	.reg .b64 %rd<8>;
+	.reg .pred %p<4>;
+	.shared .align 16 .b8 __ficsh_smem[256];
+	.local .align 16 .b8 __ficsh_loc[16];
+	ld.param.u64 %rd0, [__fp0];
+	mov.u32 %r0, %tid.x;
+	mov.u64 %rd1, __ficsh_smem+0;
+	mul.wide.u32 %rd2, %r0, 4;
+	add.u64 %rd3, %rd1, %rd2;
+	st.shared.b32 [%rd3], %r0;
+	mov.u64 %rd4, __ficsh_loc+4;
+	st.local.b32 [%rd4], %r0;
+	ld.local.b32 %r1, [__ficsh_loc+4];
+	bar.sync 0;
+	mov.u32 %r2, 1;
+	atom.shared.add.u32 %r3, [%rd1+252], %r2;
+	activemask.b32 %r4;
+	shfl.sync.bfly.b32 %r5, %r1, 1, 31, %r4;
+	setp.lt.u32 %p0, %r0, 10;
+	vote.sync.ballot.b32 %r6, %p0, %r4;
+	vote.sync.any.pred %p1, %p0, %r4;
+	selp.u32 %r7, 1, 0, %p1;
+	div.u32 %r8, %r0, 3;
+	neg.s32 %r9, %r0;
+	mul.wide.u32 %rd5, %r0, 32;
+	add.u64 %rd6, %rd0, %rd5;
+	st.global.b32 [%rd6], %r1;
+	st.global.b32 [%rd6+4], %r3;
+	st.global.b32 [%rd6+8], %r4;
+	st.global.b32 [%rd6+12], %r5;
+	st.global.b32 [%rd6+16], %r6;
+	st.global.b32 [%rd6+20], %r7;
+	st.global.b32 [%rd6+24], %r8;
+	st.global.b32 [%rd6+28], %r9;
+	bar.sync 0;
+	setp.ne.u32 %p2, %r0, 0;
+	@%p2 bra DONE;
+	ld.shared.b32 %r10, [__ficsh_smem+252];
+	st.global.b32 [%rd0+2048], %r10;
+DONE:
+	exit;
+}
+.visible .entry t3(
+	.param .u64 __fp0
+)
+{
+	.reg .b32 %r<2>;
+	.shared .align 16 .b8 __ficsh_smem[256];
+	ld.shared.b32 %r0, [__ficsh_smem+256];
+	exit;
+}
+"""
+
+
 def self_test() -> int:
     # A = 2.0, B = 0.5, C = 1.0: every element of D = 1 + 16 * (2 * 0.5) = 17; warp 1 skips the mma
     mem = SimMemory()
@@ -476,6 +737,22 @@ def self_test() -> int:
         assert "has 16 threads" in str(e), e
     else:
         raise AssertionError("mma.sync.aligned in a 16-thread warp was not rejected")
+    # @shared/local memory, a contended @shared atomic, activemask, shuffle, votes, div/neg (64 threads, 2 warps)
+    p = mem.alloc(2052)
+    run_kernel(SELF_TEST_PTX2, "t2", (1, 1, 1), (64, 1, 1), mem, struct.pack("<Q", p))
+    rows = [struct.unpack("<8I", mem.read_bytes(p + 32 * i, 32)) for i in range(64)]
+    for i, row in enumerate(rows):
+        want = (i, None, M32, i ^ 1, 0x3FF if i < 32 else 0, 1 if i < 32 else 0, i // 3, -i & M32)
+        assert all(w is None or g == w for g, w in zip(row, want)), (i, row, want)
+    assert sorted(r[1] for r in rows) == list(range(63, 127)), "atomic add did not return each old value once"
+    assert mem.read_u(p + 2048, 4) == 127
+    # @shared memory outside the kernel's variables faults
+    try:
+        run_kernel(SELF_TEST_PTX2, "t3", (1, 1, 1), (32, 1, 1), mem, struct.pack("<Q", p))
+    except MemoryFault as e:
+        assert "out-of-bounds shared" in str(e), e
+    else:
+        raise AssertionError("an out-of-bounds ld.shared did not fault")
     print("sim_nv_ptx.py: self-test OK")
     return 0
 

@@ -1,0 +1,188 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.gpu
+
+// H1 (K7 Phase 2): Strategy B poison guards. Every kernel has a workgroup barrier and a bounds check that fails in some
+// lanes, so a failing lane records the trap, is poisoned and keeps running to the barriers; every later access it
+// reaches to global or @shared memory must not run (a load or atomic reads 0), and the out-of-bounds access itself
+// must not touch memory. Without the guards the accesses fault (an address outside every allocation) or change memory
+// next to the buffer. tests/gpu/h1_poison_lib.py has the inputs and the exact expected memory; the kernels run on 2
+// workgroups of 64 lanes in the ISA simulators and the PTX interpreter (tests/gpu/test_h1_nv_poison_guard.sh).
+
+struct Trip { a: u32, b: u32, c: u32 }
+
+// global load out of bounds in odd lanes; the poisoned lanes' values (0) feed every lane's subgroup sum
+@kernel(workgroup = [64, 1, 1])
+fn h1_ld_g(out: []global u32, a: []const global u32, n: u32) {
+    let i = @global_id_x()
+    let l = @local_id_x()
+    let k = i + (l & 1u32) * 0x01000000u32
+    let v = a[k]
+    let s = @subgroup_add(v)
+    @barrier_workgroup()
+    out[i] = s + 1u32
+}
+
+// 64-bit global load out of bounds in odd lanes: both halves of the destination read 0
+@kernel(workgroup = [64, 1, 1])
+fn h1_ld_g64(out: []global u64, a: []const global u64, n: u32) {
+    let i = @global_id_x()
+    let l = @local_id_x()
+    let k = i + (l & 1u32) * 0x01000000u32
+    let v = a[k]
+    let lo = @subgroup_add(v as u32)
+    let hi = @subgroup_add((v >> 32u64) as u32)
+    @barrier_workgroup()
+    out[i] = ((hi as u64) << 32u64) | (lo as u64)
+}
+
+// @shared load out of bounds in odd lanes
+@kernel(workgroup = [64, 1, 1])
+fn h1_ld_s(out: []global u32, n: u32) {
+    @shared var t: [64]u32
+    let i = @global_id_x()
+    let l = @local_id_x()
+    t[l] = l * 3u32 + 1u32
+    @barrier_workgroup()
+    let k = l + (l & 1u32) * 0x00100000u32
+    let v = t[k]
+    let s = @subgroup_add(v)
+    @barrier_workgroup()
+    out[i] = s
+}
+
+// global atomic one past the slice in the last lane: inside the allocation, so unguarded it changes the word after it
+@kernel(workgroup = [64, 1, 1])
+fn h1_atom_g(cnt: []global u32, out: []global u32, n: u32) {
+    let i = @global_id_x()
+    let old = @atomic_fetch_add(&cnt[i + 1u32], 1u32, relaxed)
+    @barrier_workgroup()
+    out[i] = old + 7u32
+}
+
+// @shared atomic out of bounds (into the next @shared array) in the lanes whose bin is >= 16
+@kernel(workgroup = [64, 1, 1])
+fn h1_atom_s(out: []global u32, n: u32) {
+    @shared var h: [16]u32
+    @shared var g: [16]u32
+    let i = @global_id_x()
+    let l = @local_id_x()
+    if l < 16u32 {
+        h[l] = 0u32
+        g[l] = 100u32
+    }
+    @barrier_workgroup()
+    let old = @atomic_fetch_add(&h[l / 3u32], 1u32, relaxed)
+    @barrier_workgroup()
+    if l < 16u32 {
+        out[i] = h[l] + g[l] * 1000u32
+    } else {
+        out[i] = old
+    }
+}
+
+// atomic load, atomic store and compare-exchange out of bounds in odd lanes
+@kernel(workgroup = [64, 1, 1])
+fn h1_atom_ls(c: []global u32, out: []global u32, n: u32) {
+    let i = @global_id_x()
+    let k = i + (i & 1u32) * 0x01000000u32
+    let v = @atomic_load(&c[k], acquire)
+    @atomic_store(&c[n - 1u32 + (i & 1u32) * 0x01000000u32], 5u32, release)
+    let w = @atomic_cas_val(&c[k], 0u32, 9u32, acq_rel, acquire)
+    @barrier_workgroup()
+    out[i] = v * 100u32 + w
+}
+
+// struct copy from global out of bounds in odd lanes (a memcpy into the lane's local memory)
+@kernel(workgroup = [64, 1, 1])
+fn h1_struct(out: []global u32, a: []const global Trip, n: u32) {
+    let i = @global_id_x()
+    let k = i + (i & 1u32) * 0x01000000u32
+    let t = a[k]
+    @barrier_workgroup()
+    out[i] = t.a + t.b * 10u32 + t.c * 100u32
+}
+
+// struct copy to global out of bounds in odd lanes (a memcpy out of the lane's local memory)
+@kernel(workgroup = [64, 1, 1])
+fn h1_struct_st(o: []global Trip, n: u32) {
+    let i = @global_id_x()
+    let k = i + (i & 1u32) * 0x01000000u32
+    var t: Trip
+    t.a = i
+    t.b = i + 1u32
+    t.c = i + 2u32
+    o[k] = t
+    @barrier_workgroup()
+}
+
+// an atomic the backend lowers before the first check: lanes >= 44 fail at k = 1 and must not count at k = 2
+@kernel(workgroup = [64, 1, 1])
+fn h1_order(out: []global u32, a: []const global u32, n: u32) {
+    @shared var cnt: [1]u32
+    let i = @global_id_x()
+    let l = @local_id_x()
+    if l == 0u32 { cnt[0] = 0u32 }
+    @barrier_workgroup()
+    var acc: u32 = 0u32
+    var k: u32 = 0u32
+    while k < 3u32 {
+        let _ = @atomic_fetch_add(&cnt[0], 1u32, relaxed)
+        @barrier_workgroup()
+        acc = acc + a[l + k * 20u32]
+        k += 1u32
+    }
+    @barrier_workgroup()
+    out[i] = cnt[0] * 1000u32 + acc
+}
+
+// a store the backend lowers before the first check (blocks are lowered depth first, the branch target first: the
+// else block before the check in the then block): lanes >= 32 fail at k = 1 and must not store at k = 2 (the Phase 1
+// store guard missed it, as the poison register did not exist yet when the store was lowered)
+@kernel(workgroup = [64, 1, 1])
+fn h1_order_st(out: []global u32, o: []global u32, n: u32) {
+    @shared var t: [64]u32
+    let i = @global_id_x()
+    let l = @local_id_x()
+    t[l] = 0u32
+    @barrier_workgroup()
+    var k: u32 = 0u32
+    while k < 3u32 {
+        if k == 1u32 {
+            o[l + (l & 32u32)] = k
+        } else {
+            t[l] = t[l] + 1u32
+        }
+        @barrier_workgroup()
+        if k == 2u32 && l < 32u32 {
+            out[i] = t[l + 32u32]
+        }
+        k += 1u32
+    }
+}
+
+// @coop_mma with an A tile past the end of a (k = 5): every lane fails the check, so no lane may run the matrix op
+@kernel(workgroup = [64, 1, 1])
+fn h1_coop(a: []const global u16, b: []const global u16, c: []const global f32, d: []global f32, k: u32) {
+    @coop_mma_16x16x16_f16_f32(&a[k * 256u32], &b[0], &c[0], &d[0], 16u32)
+    @barrier_workgroup()
+}
+
+// lanes >= 20 fail a check before an in-bounds @coop_mma: a subgroup with a poisoned lane skips the matrix op (HMMA /
+// mma.sync in warp 0), and in the per-element loop (sm < 75) a poisoned lane computes no element
+@kernel(workgroup = [64, 1, 1])
+fn h1_coop_part(a: []const global u16, b: []const global u16, c: []const global f32, d: []global f32,
+                g: []const global u32, out: []global u32) {
+    let l = @local_id_x()
+    let x = g[l]
+    @coop_mma_16x16x16_f16_f32(&a[0], &b[0], &c[0], &d[0], 16u32)
+    @barrier_workgroup()
+    out[@global_id_x()] = x
+}
+
+fn main() -> i32 { return 0i32 }
