@@ -106,6 +106,7 @@ SUITE=(
     "k18-amd-sqrt:$ROOT/tests/gpu/test_k18_amd_sqrt.sh $FICSHC"
     "g4-loop-cond:$ROOT/tests/gpu/test_g4_loop_cond.sh $FICSHC"
     "h4e-amd-loop-entry:$ROOT/tests/gpu/test_h4e_amd_loop_entry.sh $FICSHC"
+    "h4f-amd-loop-return:$ROOT/tests/gpu/test_h4f_amd_loop_return.sh $FICSHC"
     "g4-verify-listing:$ROOT/tests/gpu/test_g4_verify_listing.sh $FICSHC"
     "g5-kernarg:$ROOT/tests/gpu/test_g5_amd_kernarg.sh $FICSHC"
     "g5-f32-subnormals:$ROOT/tests/gpu/test_g5_amd_f32_subnormals.sh $FICSHC"
