@@ -41,6 +41,20 @@ fn readers(out: *global u32, a: *global u32, b: *global u32) {
     b[0] = x
     out[1] = a[1] ^ a[2] ^ b[1]
 }
+@kernel(workgroup = [32, 1, 1])
+fn cas(out: *global u32, a: *global u32) {
+    let x = a[0]
+    let y = a[1]
+    let r = @atomic_cas_val(out, x, y, relaxed, relaxed)
+    let s = @atomic_cas_val(out, y, x, relaxed, relaxed)
+    out[2] = r ^ s
+}
+@kernel(workgroup = [32, 1, 1])
+fn product(out: *global u64, a: *global u64) {
+    let x = a[0]
+    let y = a[1]
+    out[2] = x * y
+}
 fn main() -> i64 { return 0 }
 EOF
 
@@ -143,6 +157,47 @@ def readers(insts, sm):
     raise AssertionError("missing reused store operand")
 
 
+def pascal_hazards(insts):
+    # These two kernels consume global loads in expanded instructions.
+    # Follow each barrier through its wait, including the scratch words
+    # read asynchronously by CAS until its read barrier completes.
+    writes = {}
+    reads = {}
+    for ins in insts:
+        for pending in (reads, writes):
+            for r in pending:
+                pending[r] &= ~ins["wait"]
+        op = ins["mnem"]
+        if op == "LDG":
+            assert ins["wr"] < 6
+            writes[ins["dst"]] = 1 << ins["wr"]
+        elif op == "MOV":
+            if writes.get(ins["s1"]):
+                yield "CAS input", ins["pc"]
+            if reads.get(ins["dst"]):
+                yield "CAS scratch", ins["pc"]
+        elif op == "IMUL":
+            if writes.get(ins["s0"]) or writes.get(ins["s1"]):
+                yield "IMUL input", ins["pc"]
+        elif "CAS" in op:
+            assert ins["rd"] < 6 and ins["wr"] < 6
+            for r in (ins["s1"], ins["s1"] + 1):
+                reads[r] = 1 << ins["rd"]
+
+
+def check_pascal(code, sm, expected):
+    insts = decode(code, sm)
+    hazards = list(pascal_hazards(insts))
+    assert not hazards, (sm, hazards)
+    if expected:
+        seen = set()
+        for ins in insts:
+            if ins["wait"] and ins["mnem"] in ("MOV", "IMUL"):
+                bad = mutate(code, ins, 63 << 11)
+                seen.update(kind for kind, _ in pascal_hazards(decode(bad, sm)))
+        assert expected <= seen, (sm, expected, seen)
+
+
 for sm in (61, 89, 70, 75, 80, 90, 100, 120):
     for serial in (False, True):
         path = Path(work) / "deps.cubin"
@@ -151,6 +206,9 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
             cmd.append("--gpu-sched=serial")
         subprocess.run(cmd + [work + "/deps.fsc", "-o", str(path)], check=True)
         text = dict(kernels(path.read_bytes()))
+        if sm < 70:
+            check_pascal(text["cas"], sm, set() if serial else {"CAS input", "CAS scratch"})
+            check_pascal(text["product"], sm, set() if serial else {"IMUL input"})
         check_gaps(text["chain"], sm, {"FADD", "FMUL"})
         check_gaps(text["checks"], sm, {"VOTE", "BRA", "SEL"})
         if not serial:
@@ -160,5 +218,6 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
             bad = mutate(code, ins, 63 << 11)
             _, missing = readers(decode(bad, sm), sm)
             assert bin(missing).count("1") == 2, (sm, hex(missing))
+print("  ok: Pascal CAS and IMUL expansion waits and mutations")
 print("  ok: 8 SMs, serial and default issue gaps, predicate users, overlapping readers and mutations")
 PYTHON
