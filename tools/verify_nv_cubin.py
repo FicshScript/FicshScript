@@ -163,6 +163,9 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
             errors.append(f"SM{sm} @{pc}: unrecognized opcode 0x{op12:03x} (op9=0x{op9:03x}, form={form})")
             mnem = f"UNK_{op12:03x}"
 
+        if sm in (70, 72, 80, 90, 100) and mnem in ("DADD", "DMUL", "DFMA") and stall < 10:
+            errors.append(f"SM{sm} @{pc}: insufficient FP64 {mnem} stall")
+
         target_pc = None
         sr_id = None
         bar_dst = None
