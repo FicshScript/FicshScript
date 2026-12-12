@@ -28,6 +28,14 @@ fn chain(out: []global f32, a: []const global f32, b: []const global f32) {
     out[i] = m + w
 }
 @kernel(workgroup = [32, 1, 1])
+fn saxpy(out: []global f64, inbuf: []const global f64, scale: f64) {
+    let i = @global_id_x()
+    let x = inbuf[i]
+    let y = out[i]
+    let z = x * scale + y
+    out[i] = @subgroup_add(@fma(z, scale, x))
+}
+@kernel(workgroup = [32, 1, 1])
 fn checks(out: *global u32, a: *global u32) {
     let x = a[0]
     let y = a[1]
@@ -109,6 +117,39 @@ def mutate(code, ins, mask, replacement=0):
     changed = (word & ~(mask << ins["shift"])) | (replacement << ins["shift"])
     struct.pack_into("<Q", bad, ins["offset"], changed)
     return bad
+
+
+def check_fp64(code, sm, mode):
+    from verify_nv_cubin import decode_sm70_text
+    # V100 consumed stale FP64 data both in SAXPY and in MOV after
+    # a shuffle-pair DADD. Read the emitted controls, then restore the
+    # old six-cycle delay to ensure the verifier rejects it.
+    errors = []
+    decode_sm70_text(code, sm, errors)
+    assert not errors, errors
+    expected = {"DMUL", "DADD", "DFMA"}
+    seen = set()
+    for ins in decode(code, sm):
+        op = ins["mnem"]
+        if op not in expected:
+            continue
+        assert ins["stall"] >= (15 if mode == "serial" else 10), (sm, op, ins)
+        assert ins["wr"] < 6, (sm, op, ins)
+        if op not in seen:
+            errors = []
+            decode_sm70_text(mutate(code, ins, 31, 0x16), sm, errors)
+            assert any(f"insufficient FP64 {op} stall" in e for e in errors), errors
+            seen.add(op)
+    assert seen == expected, (sm, seen)
+
+
+for sm in (70, 72, 80, 90, 100):
+    for mode in ("safe", "tuned", "serial"):
+        path = Path(work) / "fp64.cubin"
+        subprocess.run([cc, "-O2", "--gpu-emit-only", "--gpu-trap=off", f"--gpu=nvidia:sm_{sm}",
+                        f"--gpu-sched={mode}", work + "/deps.fsc", "-o", str(path)], check=True)
+        check_fp64(dict(kernels(path.read_bytes()))["saxpy"], sm, mode)
+print("  ok: FP64 arithmetic and subgroup stalls on SM70/72/80/90/100")
 
 
 def gaps(insts, sm):
