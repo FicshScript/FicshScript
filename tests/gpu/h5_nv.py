@@ -19,12 +19,12 @@ CC, WORK = sys.argv[1], Path(sys.argv[2])
 SMS = (61, 70, 75, 80, 89, 90, 100, 120)
 
 
-def build(name, src, sm, backend='nvidia', opt='-O2'):
+def build(name, src, sm, backend='nvidia', opt='-O2', traps=False):
     out = WORK / f'{name}-{backend}-{sm}-{opt}'
     out.mkdir(exist_ok=True)
     source = WORK / (name + '.fsc')
     source.write_text(src + '\nfn main() -> i64 { return 0 }\n')
-    cmd = [CC, opt, '--debug-gpu=verify', '--gpu-trap=off', '--gpu-emit-only',
+    cmd = [CC, opt, '--debug-gpu=verify', '--gpu-trap=fast' if traps else '--gpu-trap=off', '--gpu-emit-only',
            f'--gpu={backend}:sm_{sm}', f'--gpu-emit-dir={out}', str(source)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode:
@@ -69,3 +69,88 @@ def check_cas(sm):
 for target in SMS:
     check_cas(target)
 print('H5: 64-bit shared and global CAS success and high-word mismatch passed')
+
+# Reuse the cross-backend oracle. The shared test has 64 lanes per word,
+# including lanes whose first CAS guess is wrong and which must retry.
+sys.path.insert(0, str(ROOT / 'tests/gpu'))
+import k14_atomics64_lib as L
+
+
+def check_rmw(sm):
+    obj = build('rmw', L.kernels(), sm)
+    ks = S.parse_cubin(obj)[1]
+    # NVIDIA's global atom type field is 5 for S64, 2 for U64. Shared
+    # EXCH and CAS are the only native 64-bit integer operations used.
+    seen = set()
+    for i in ks['gret']['insts']:
+        if i['mnem'] == 'ATOMG':
+            word = i['w'] if sm < 70 else i['word']
+            op = (word >> (52 if sm < 70 else 87)) & 15
+            ty = (word >> (49 if sm < 70 else 73)) & 7
+            if op in (1, 2):
+                seen.add((op, ty))
+    assert seen == {(1, 2), (1, 5), (2, 2), (2, 5)}, (sm, seen)
+    for i in ks['lret']['insts']:
+        if i['mnem'] == 'ATOMS':
+            op = i['w'] >> 52 & 15 if sm < 70 else i['word'] >> 87 & 15
+            assert op == 8, (sm, op)
+    assert any(i['mnem'] in ('ATOM.CAS', 'ATOMS.CAS') for i in ks['lret']['insts'])
+    src, srci, m, mi = L.inputs()
+    for kernel in ('gret', 'lret'):
+        mem = R.make_mem('nvidia')
+        bufs = [m, mi, [0] * L.NR, [0] * L.NRI, src, srci]
+        if kernel == 'lret':
+            bufs = [[0] * L.NM, [0] * L.NMI, *bufs[2:], m, mi]
+        addrs = [mem.alloc(8 * len(v), struct.pack(f'<{len(v)}Q', *v)) for v in bufs]
+        args = b''.join(R.pack_slice(a, len(v)) for a, v in zip(addrs, bufs))
+        args += struct.pack('<Qq', L.N_PARAM, L.NI_PARAM)
+        R.run_bin('nvidia', obj, kernel, (2, 1, 1), (64, 1, 1), mem, args, max_steps=50000)
+        L.check(kernel, *(list(struct.unpack(f'<{len(v)}Q', mem.read_bytes(a, 8 * len(v))))
+                          for a, v in zip(addrs[:4], bufs)))
+
+
+
+POISON = """
+@kernel(workgroup = [32, 1, 1])
+fn poison(buf: []global u64) {
+    @shared var ctr: [1]u64
+    let i = @local_id_x()
+    if i == 0u32 { ctr[0] = 1u64 }
+    @barrier_workgroup()
+    let k = (i & 1u32) * 0x01000000u32
+    let old = @atomic_fetch_add(&ctr[k], 0x100000001u64, acq_rel)
+    @barrier_workgroup()
+    buf[i] = old
+    if i == 0u32 { buf[32] = ctr[0] }
+}
+"""
+
+
+def check_poison(sm):
+    obj = build('poison', POISON, sm, traps=True)
+    mem = R.make_mem('nvidia')
+    p = mem.alloc(33 * 8, bytes(33 * 8))
+    trap = mem.alloc(64, bytes(64))
+    R.run_bin('nvidia', obj, 'poison', (1, 1, 1), (32, 1, 1), mem, R.pack_slice(p, 33),
+              trap_addr=trap, has_traps=True, max_steps=5000)
+    assert mem.read_u(trap, 4) == 2
+    got = struct.unpack('<33Q', mem.read_bytes(p, 33 * 8))
+    assert sorted(got[:32:2]) + [got[32]] == [1 + i * 0x100000001 for i in range(17)], (sm, got)
+    assert not any(got[1::2]), (sm, got)
+
+
+SIGNED = """
+@kernel fn signed_ops(a: []global i64, v: i64) {
+    @shared var s: [1]i64
+    a[1] = @atomic_fetch_add(&a[0], v, relaxed)
+    a[2] = @atomic_fetch_sub(&s[0], v, relaxed)
+}
+"""
+for target in (60, 89):
+    ptx = Path(build('signed', SIGNED, target, 'nvidia-ptx')).read_text()
+    assert ptx.count('.add.u64 ') == 2 and '.add.s64 ' not in ptx, ptx
+
+for target in (61, 89):
+    check_rmw(target)
+    check_poison(target)
+print('H5: contended and per-lane signed and unsigned 64-bit RMW passed')
