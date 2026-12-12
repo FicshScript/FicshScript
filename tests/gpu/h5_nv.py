@@ -247,3 +247,51 @@ for target in SMS:
 for target in (60, 70, 89):
     check_ptx_order(target, source, cases)
 print('H5: SASS and PTX ordering matrix and subgroup barriers passed')
+
+
+def check_collectives(sm):
+    import sim_nv_ptx as P
+    from h2_trap_lib import ptx_params
+    ops = ['add', 'min', 'max', 'inclusive_add', 'exclusive_add', 'shuffle', 'shuffle_up',
+           'shuffle_down', 'shuffle_xor', 'rotate']
+    src = ''
+    for kind in ('u64', 'i64', 'f64'):
+        src += f'@kernel fn sg_{kind}(buf: []global {kind}) {{\nlet i = @local_id_x()\nlet x = buf[i]\n'
+        for j, op in enumerate(ops, 1):
+            arg = '' if j <= 5 else ', 3u32'
+            src += f'buf[{32 * j}u32 + i] = @subgroup_{op}(x{arg})\n'
+        src += '}\n'
+        src += f'@kernel fn partial_{kind}(buf: []global {kind}) {{\nlet i = @local_id_x()\nlet x = buf[i]\n'
+        for j, op in enumerate(ops[:5], 1):
+            src += f'buf[{32 * j}u32 + i] = @subgroup_{op}(x)\n'
+        src += '}\n'
+    text = Path(build('sg', src, sm, 'nvidia-ptx')).read_text()
+    for prefix, n in [('sg', 32), ('partial', 17)]:
+        for kind, fmt in [('u64', 'Q'), ('i64', 'q'), ('f64', 'd')]:
+            name = f'{prefix}_{kind}'
+            vals = [i * 0x100000001 + 0xfffffff0 for i in range(n)]
+            if fmt == 'q':
+                vals[1::2] = [-x for x in vals[1::2]]
+            if fmt == 'Q':
+                vals[0] += 1 << 63
+            if fmt == 'd':
+                vals = [(i - 7) * 0.25 for i in range(n)]
+            expected = [[sum(vals)] * n, [min(vals)] * n, [max(vals)] * n,
+                        [sum(vals[:i+1]) for i in range(n)], [sum(vals[:i]) for i in range(n)]]
+            if n == 32:
+                expected.extend([[vals[3]] * n, vals[:3] + vals[:-3], vals[3:] + vals[-3:],
+                                 [vals[i ^ 3] for i in range(n)], vals[3:] + vals[:3]])
+            mem = R.make_mem('nvidia')
+            data = struct.pack(f'<{n}{fmt}', *vals).ljust(352 * 8, b'\0')
+            addr = mem.alloc(len(data), data)
+            wg, grid = (n, 1, 1), (1, 1, 1)
+            params = ptx_params(text, name, R.pack_slice(addr, 352), 0, grid, wg)
+            P.run_kernel(text, name, grid, wg, mem, params, max_steps=200000)
+            for j, want in enumerate(expected, 1):
+                got = list(struct.unpack(f'<{n}{fmt}', mem.read_bytes(addr + 256 * j, n * 8)))
+                assert got == want, (sm, name, ops[j-1], got[0], want[0])
+
+
+for target in (60, 89):
+    check_collectives(target)
+print('H5: u64/i64/f64 PTX shuffle, reductions and scans passed')
