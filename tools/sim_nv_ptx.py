@@ -347,7 +347,27 @@ class Cta:
         if base in ("membar", "fence"):
             t.pc = nxt
             return
-        if base == "mov":
+        if opc == ["mov", "b64"] and ops[0].startswith("{"):
+            lo, hi = parse_operands(ops[0].strip("{}"))
+            x = self.val(t, ops[1], 64)
+            self.put(t, lo, x & M32, 32)
+            self.put(t, hi, x >> 32, 32)
+        elif opc == ["mov", "b64"] and ops[1].startswith("{"):
+            lo, hi = parse_operands(ops[1].strip("{}"))
+            self.put(t, ops[0], self.val(t, lo, 32) | self.val(t, hi, 32) << 32, 64)
+        elif opc == ["bfind", "u32"]:
+            self.put(t, ops[0], self.val(t, ops[1], 32).bit_length() - 1, 32)
+        elif base in ("min", "max") and opc[1:] == ["f64"]:
+            a, b = (u64_to_f64(self.val(t, op, 64)) for op in ops[1:])
+            if a != a or b != b:
+                val = b if a != a else a
+            elif a == b == 0:
+                x, y = (self.val(t, op, 64) for op in ops[1:])
+                val = u64_to_f64(x | y if base == "min" else x & y)
+            else:
+                val = min(a, b) if base == "min" else max(a, b)
+            self.put(t, ops[0], f64_to_u64(val), 64)
+        elif base == "mov":
             self.put(t, ops[0], self.val(t, ops[1], bits), bits)
         elif base in ("add", "sub") and ty in ("u32", "s32", "u64", "s64", "b32", "b64"):
             a, b = self.val(t, ops[1], bits), self.val(t, ops[2], bits)

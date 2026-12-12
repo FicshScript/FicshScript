@@ -313,6 +313,64 @@ fn ptx_emit_sg_info(ctx: *PtxCtx, dst: i64, sub: i64) {
     }
 }
 
+// PTX shfl operates on one b32. Keep the mask and lane identical for
+// both halves and reconstruct the 64-bit operand before arithmetic.
+// %td0 -> %td1, lane: immediate, -1 for %ts2 or -2 for inst.b.
+fn ptx_sg_peer64(ctx: *PtxCtx, inst: *IRInst, mode: *const u8, lane: i64, clamp: i64) {
+    let b = ctx.b
+    ptx_s(b, "\tmov.b64 {%ts0, %ts1}, %td0;\n")
+    for i in 0..2 {
+        ptx_s(b, "\tshfl.sync."); ptx_s(b, mode); ptx_s(b, ".b32 %ts"); ptx_i64(b, i)
+        ptx_s(b, ", %ts"); ptx_i64(b, i); ptx_s(b, ", ")
+        if lane == -2 { ptx_r(ctx, inst.b) } else if lane == -1 { ptx_s(b, "%ts2") } else { ptx_i64(b, lane) }
+        ptx_s(b, ", "); ptx_i64(b, clamp); ptx_s(b, ", %ts4;\n")
+    }
+    ptx_s(b, "\tmov.b64 %td1, {%ts0, %ts1};\n")
+}
+
+fn ptx_sg_fold64(ctx: *PtxCtx, inst: *IRInst, arith: *const u8) {
+    let b = ctx.b
+    let reduce = inst.op == IROp.GpuSubgroupReduce
+    let exclusive = !reduce && inst.imm == GPU_SGSC_EXC_ADD
+    let ts = ptx_type_str(inst.tid)
+    let l = ptx_new_lbl(ctx)
+    ptx_s(b, "\tmov.b64 %td0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+    ptx_s(b, "\tmov.u32 %ts3, %laneid;\n\tsetp.eq.u32 %tp0, %ts4, 0xffffffff;\n\t@%tp0 bra FULL")
+    ptx_i64(b, l); ptx_s(b, ";\n")
+    // A partial warp can have holes after divergence or exit. Never read a
+    // missing shuffle source. Visit the set bits and include each value once.
+    if reduce && inst.imm != GPU_SGR_ADD { ptx_s(b, "\tmov.b64 %td2, %td0;\n") }
+    else { ptx_s(b, "\tmov.b64 %td2, 0;\n") }
+    ptx_s(b, "\tmov.b32 %ts5, %ts4;\nPART"); ptx_i64(b, l); ptx_s(b, ":\n")
+    ptx_s(b, "\tbfind.u32 %ts2, %ts5;\n\tshl.b32 %ts6, 1, %ts2;\n\txor.b32 %ts5, %ts5, %ts6;\n")
+    ptx_sg_peer64(ctx, inst, "idx", -1, 31)
+    if !reduce {
+        if exclusive { ptx_s(b, "\tsetp.gt.u32 %tp0, %ts3, %ts2;\n") }
+        else { ptx_s(b, "\tsetp.ge.u32 %tp0, %ts3, %ts2;\n") }
+        ptx_s(b, "\t@%tp0 ")
+    } else { ptx_s(b, "\t") }
+    ptx_s(b, arith); ptx_s(b, "."); ptx_s(b, ts); ptx_s(b, " %td2, %td2, %td1;\n")
+    ptx_s(b, "\tsetp.ne.u32 %tp0, %ts5, 0;\n\t@%tp0 bra PART"); ptx_i64(b, l)
+    ptx_s(b, ";\n\tmov.b64 %td0, %td2;\n\tbra SGEND"); ptx_i64(b, l)
+    ptx_s(b, ";\nFULL"); ptx_i64(b, l); ptx_s(b, ":\n")
+    // Full warp: the same five stages as the 32-bit variant.
+    for i in 0..5 {
+        if reduce {
+            ptx_sg_peer64(ctx, inst, "bfly", 16 >> i, 31)
+            ptx_s(b, "\t")
+        } else {
+            ptx_sg_peer64(ctx, inst, "up", 1 << i, 0)
+            ptx_s(b, "\tsetp.ge.u32 %tp0, %ts3, "); ptx_i64(b, 1 << i); ptx_s(b, ";\n\t@%tp0 ")
+        }
+        ptx_s(b, arith); ptx_s(b, "."); ptx_s(b, ts); ptx_s(b, " %td0, %td0, %td1;\n")
+    }
+    if exclusive {
+        ptx_sg_peer64(ctx, inst, "up", 1, 0)
+        ptx_s(b, "\tsetp.gt.u32 %tp0, %ts3, 0;\n\tselp.b64 %td0, %td1, 0, %tp0;\n")
+    }
+    ptx_s(b, "SGEND"); ptx_i64(b, l); ptx_s(b, ":\n\tmov.b64 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %td0;\n")
+}
+
 fn ptx_emit_sg_ops(ctx: *PtxCtx, inst: *IRInst) -> bool {
     let op = inst.op
     let b = ctx.b
@@ -343,6 +401,18 @@ fn ptx_emit_sg_ops(ctx: *PtxCtx, inst: *IRInst) -> bool {
         else if sub == GPU_SGS_UP { mode = "up"; c = 0 }
         else if sub == GPU_SGS_DOWN { mode = "down" }
         ptx_s(b, "\tactivemask.b32 %ts4;\n")
+        if type_sizeof(inst.tid) == 8 {
+            ptx_s(b, "\tmov.b64 %td0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
+            var lane = -2
+            if sub == GPU_SGS_ROTATE {
+                ptx_s(b, "\tmov.u32 %ts2, %laneid;\n\tadd.u32 %ts2, %ts2, "); ptx_r(ctx, inst.b)
+                ptx_s(b, ";\n\tand.b32 %ts2, %ts2, 31;\n")
+                lane = -1
+            }
+            ptx_sg_peer64(ctx, inst, mode, lane, c)
+            ptx_s(b, "\tmov.b64 "); ptx_r(ctx, inst.dst); ptx_s(b, ", %td1;\n")
+            return true
+        }
         if sub == GPU_SGS_ROTATE {
             ptx_s(b, "\tmov.u32 %ts0, %laneid;\n\tadd.u32 %ts0, %ts0, "); ptx_r(ctx, inst.b)
             ptx_s(b, ";\n\tand.b32 %ts0, %ts0, 31;\n")
@@ -360,6 +430,7 @@ fn ptx_emit_sg_ops(ctx: *PtxCtx, inst: *IRInst) -> bool {
         var arith = "add"; if op == IROp.GpuSubgroupReduce { if rop == GPU_SGR_MIN { arith = "min" } else if rop == GPU_SGR_MAX { arith = "max" } }
         var ts = "u32"; if is_f { ts = "f32" } else if type_is_int(tid) && !type_is_unsigned(tid) { ts = "s32" }
         ptx_s(b, "\tactivemask.b32 %ts4;\n")
+        if type_sizeof(tid) == 8 { ptx_sg_fold64(ctx, inst, arith); return true }
         ptx_s(b, "\tmov.b32 %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ";\n")
         if op == IROp.GpuSubgroupReduce {
             var m: i64 = 16
