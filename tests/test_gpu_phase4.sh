@@ -87,6 +87,27 @@ for sm in 61 75 80 89 90 100 120; do
     if [ "$sm" -ge 75 ]; then extra="--require-hmma"; fi
     python3 "$ROOT/tools/verify_nv_cubin.py" --expect-sm "$sm" $extra "$sub/"*.cubin >/dev/null
     python3 "$ROOT/tools/verify_nv_cubin.py" --ptx --expect-sm "$sm" $extra "$sub/"*.ptx >/dev/null
+    # Check executable sections independently of the simulator and verifier.
+    # ptxas 12.8 (sm_75) and 13.1 (sm_80+) use 0x23c for both tile shapes.
+    # The previous 0x73c was illegal and bare 0x23c accumulated in F16.
+    if [ "$sm" -ge 75 ]; then
+        python3 -I - "$sm" "$sub/"*.cubin <<'PY'
+import struct, sys
+from pathlib import Path
+sm, data = int(sys.argv[1]), Path(sys.argv[2]).read_bytes()
+shoff, = struct.unpack_from("<Q", data, 40)
+entsize, count = struct.unpack_from("<HH", data, 58)
+forms = []
+for i in range(count):
+    flags, _, off, size = struct.unpack_from("<QQQQ", data, shoff + i * entsize + 8)
+    if flags & 4:  # SHF_EXECINSTR
+        for lo, hi in struct.iter_unpack("<QQ", data[off:off + size]):
+            if (lo & 0xfff) in (0x23c, 0x73c):
+                forms.append((lo & 0xfff, (hi >> 8) & 0xff))
+expected = [(0x23c, 0x10)] * 4 if sm == 75 else [(0x23c, 0x18)] * 2
+assert forms == expected, f"sm_{sm} wrong HMMA opcodes and modes: {forms}"
+PY
+    fi
 done
 echo "  ok: Cat 4 NVIDIA CUBIN HMMA + PTX mma.sync verified across sm_61..sm_120"
 
