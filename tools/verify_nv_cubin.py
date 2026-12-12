@@ -178,6 +178,9 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
         if target_pc is not None and (target_pc < 0 or target_pc >= len(code) or (target_pc % 16) != 0):
             errors.append(f"SM{sm} @{pc}: {mnem} target 0x{target_pc:x} out of .text bounds [0..0x{len(code):x})")
 
+        if sm >= 75 and mnem == "LDG" and bits(word, 64, 3):
+            errors.append(f"SM{sm} @{pc}: LDG has an unexpected predicate operand")
+
         # Validate URZ encoding on memory instructions for SM >= 75
         if mnem in ("LDG", "STG", "LDS", "STS", "LDL", "STL", "ATOMG", "ATOMS") and sm >= 75:
             ur_pos = 32 if mnem in ("LDG", "LDS", "LDL") else 64

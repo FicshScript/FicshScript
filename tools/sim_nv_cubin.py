@@ -158,6 +158,8 @@ def decode_cubin_insts(code: bytes, sm: int):
                 mnem = SM70_ALU_NAMES.get(op9)
             if mnem is None:
                 raise SimError(f"SM{sm} @0x{pc:x}: unrecognized op12=0x{op12:03x}")
+            if sm >= 75 and mnem == "LDG" and bits(word, 64, 3):
+                raise SimError(f"SM{sm} @0x{pc:x}: LDG has an unexpected predicate operand")
             insts.append({
                 "pc": pc, "size": 16, "mnem": mnem, "word": word, "op12": op12, "form": form,
                 "pred": bits(word, 12, 3), "pred_inv": bits(word, 15, 1),
