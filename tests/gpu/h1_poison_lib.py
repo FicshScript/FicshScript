@@ -400,6 +400,39 @@ def _one(a):
         return (be, tgt, opt, [f"{be}:{tgt} {opt}: {type(e).__name__}: {str(e)[:600]}"], {})
 
 
+def check_amd_uniform(cc, work):
+    """The low 16 or 32 lanes trap. A uniform guarded result still differs by lane."""
+    src = os.path.join(ROOT, "tests", "gpu", "h1_amd_uniform.fsc")
+    line = next(i for i, s in enumerate(open(src), 1) if "let v = a[" in s)
+    runs = 0
+    for target, wave in (("gfx1101", 32), ("gfx942", 64)):
+        for mode in ("fast", "strict"):
+            for opt in ("-O0", "-O2"):
+                dest = os.path.join(work, "uniform_" + target + opt + mode)
+                os.makedirs(dest, exist_ok=True)
+                subprocess.run([cc, opt, "--gpu=amd:" + target, "--gpu-trap=" + mode,
+                                "--gpu-emit-only", "--gpu-emit-dir=" + dest, src], check=True)
+                obj, = glob.glob(os.path.join(dest, "*.hsaco"))
+                for bad in (16, 32, 0):
+                    mem = R.make_mem("amd")
+                    trap = mem.alloc(64, tag="trap")
+                    r = Run(mem)
+                    want = [SENT] * bad
+                    for i in range(bad, WG):
+                        healthy = wave - max(0, bad - (i // wave) * wave)
+                        want.append((15 * healthy << 16) | (7 * healthy + 7))
+                    r.slice_u32([SENT] * WG, want, "out")
+                    r.slice_u32([7] * (WG - bad))
+                    # A fully poisoned wave can end at the uniform branch.
+                    R.run_bin("amd", obj, "h1_uniform", (1, 1, 1), (WG, 1, 1), mem, r.args,
+                              trap_addr=trap, has_traps=True, exit_releases_barrier=bad == wave)
+                    rec = tuple(mem.read_u(trap + off, 4) for off in (0, 4, 12))
+                    expected = (2, 1, line) if bad else (0, 0, 0)
+                    assert rec == expected and not r.problems(), (target, mode, opt, bad, rec, r.problems())
+                    runs += 1
+    print(f"  ok: {runs} AMD uniform-load runs, exact sums, branches and trap records")
+
+
 def main():
     import argparse
     import concurrent.futures
@@ -416,6 +449,7 @@ def main():
         os.makedirs(a.work, exist_ok=True)
         src = os.path.join(os.path.abspath(a.work), os.path.basename(SRC))
         shutil.copyfile(SRC, src)
+    check_amd_uniform(a.ficshc, a.work)
     todo = [(a.ficshc, be, t, o, a.work, inc, src) for be, t, o in jobs()]
     probs, regs = [], {}
     with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, a.jobs)) as ex:
