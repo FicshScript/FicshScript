@@ -8,7 +8,7 @@
 #
 # Phase 3B GPU Test Suite:
 #   Cat 1: Const generic value parameters [const N: u32] (CPU, GPU archetype, negative checks)
-#   Cat 2: PTX 7.0-8.7 interop backend across SM 60..SM 121 + a/f + --ptx verifier
+#   Cat 2: PTX 7.0-9.0 interop backend across SM 60..SM 121 + a/f + --ptx verifier
 #   Cat 3: Pure-FicshScript --shared mock libcuda.so.1 E2E runtime test (SASS, Blackwell f-family,
 #          capmerc -> PTX fallback, FICSH_GPU_NV_PREFER_PTX=1, async/caps, Strategy-B trap exit 134)
 #   Cat 4: Portable NVIDIA CI bundle generator (tests/build_nvidia_suite.sh)
@@ -130,7 +130,7 @@ test -s "$TMP/cg_neg3.err"
 echo "  ok: Cat 1 const generic [const N: u32] CPU/GPU/archetype/diagnostics verified"
 
 # =========================================================================
-# Cat 2: PTX 7.0-8.7 interop backend across SM 60..SM 121 + a/f + watchdog
+# Cat 2: PTX 7.0-9.0 interop backend across SM 60..SM 121 + a/f + watchdog
 # =========================================================================
 cat > "$TMP/ptx_suite.fsc" << 'EOF'
 @kernel(workgroup = [64, 1, 1])

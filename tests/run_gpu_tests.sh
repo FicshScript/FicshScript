@@ -130,6 +130,7 @@ SUITE=(
     "k17-nv-simd:$ROOT/tests/gpu/test_k17_nv_simd.sh $FICSHC"
     "k18-nv-sqrt:$ROOT/tests/gpu/test_k18_nv_sqrt.sh $FICSHC"
     "h3b-half:$ROOT/tests/gpu/test_h3b_half.sh $FICSHC"
+    "h3c-ptx-versions:$ROOT/tests/gpu/test_h3c_ptx_versions.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
