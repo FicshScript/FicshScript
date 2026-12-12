@@ -386,6 +386,8 @@ fn mh_has_str(hay: *const u8, ndl: *const u8) -> bool {
     if attr == 17i32 { (out as *u32)[0] = (agent == 2u64) as u32; return 0i32 }
     if attr == 4i32  { (out as *u32)[0] = 0u32; return 0i32 }
     if attr == 14i32 { (out as *u32)[0] = 128u32; return 0i32 }
+    if attr == 0xA00Fi32 { (out as *u32)[0] = 0u32; return 0i32 }
+    if attr == 0xA006i32 { (out as *u32)[0] = 0x300u32; return 0i32 }
     let s = &g_isas[0]
     let is_90a = mh_has_str(s, "gfx90a")
     if attr == 0i32 {
@@ -670,6 +672,15 @@ import std.os
 @export fn cuInit(fl: u32) -> i32 { return 0i32 }
 @export fn cuDeviceGetCount(cnt: *i32) -> i32 { *cnt = 1i32; return 0i32 }
 @export fn cuDeviceGet(d: *i32, ord: i32) -> i32 { if ord != 0i32 { return 101i32 }; *d = 0i32; return 0i32 }
+@export @allow(mem_all) fn cuDeviceGetPCIBusId(out: *u8, len: i32, dev: i32) -> i32 {
+    let _ = dev
+    var addr: [32]u8
+    if !mc_env("MOCK_CU_PCI", &addr[0], 32) { return 1i32 }
+    var i: i64 = 0
+    while i < (len as i64) - 1 && i < 31 && addr[i] != 0u8 { out[i] = addr[i]; i += 1 }
+    out[i] = 0u8
+    return 0i32
+}
 @export @allow(mem_all) fn cuDeviceGetAttribute(pi: *i32, attr: i32, dev: i32) -> i32 {
     if attr == 75i32 { *pi = mc_i64("MOCK_CU_MAJOR", 8) as i32; return 0i32 }
     if attr == 76i32 { *pi = mc_i64("MOCK_CU_MINOR", 9) as i32; return 0i32 }
@@ -753,6 +764,45 @@ for sm in "6 0 sm_60" "7 5 sm_75" "8 9 sm_89" "12 0 sm_120"; do
     set -- $sm
     LD_LIBRARY_PATH="$TMP/mock_cuda" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR="$1" MOCK_CU_MINOR="$2" EXP_ARCH="$3" "$TMP/nv_caps_check"
 done
+
+# Unified enumeration across two mocked backends, including an unknown identity.
+cat > "$TMP/device_count.fsc" << 'EOF'
+import std.gpu
+
+fn main() -> i64 {
+    let expected = gpu_getenv("MOCK_COUNT")
+    let order = gpu_getenv("FICSH_GPU_BACKEND")
+    if expected == null || order == null { return 1 }
+    let count = (expected[0] - ('0' as u8)) as i64
+    if gpu_device_count() != count { return 2 }
+    for idx in 0..count {
+        var dev = gpu_init(idx)
+        if !gpu_is_valid(&dev) { return 3 }
+        defer gpu_shutdown(&dev)
+        let name = gpu_backend_name(&dev)
+        var amd_first = order[0] == ('a' as u8)
+        if idx == 1 { amd_first = !amd_first }
+        if amd_first && !gpu_cstr_eq(name, "amd") { return 4 }
+        if !amd_first && !gpu_cstr_eq(name, "nvidia") { return 5 }
+        if gpu_device_count() != count { return 6 }
+    }
+    var missing = gpu_init(count)
+    if gpu_is_valid(&missing) { gpu_shutdown(&missing); return 7 }
+    var negative = gpu_init(-1)
+    if gpu_is_valid(&negative) { gpu_shutdown(&negative); return 8 }
+    return 0
+}
+EOF
+"$FICSHC" -O2 "$TMP/device_count.fsc" -o "$TMP/device_count"
+"$FICSHC" -O2 --gpu=off "$TMP/device_count.fsc" -o "$TMP/device_count_off"
+MOCK_DRIVER_PATH="$TMP/mock_hsa:$TMP/mock_cuda"
+for order in amd,nvidia nvidia,amd; do
+    LD_LIBRARY_PATH="$MOCK_DRIVER_PATH" FICSH_GPU_BACKEND="$order" MOCK_COUNT=1 MOCK_CU_PCI=0000:03:00.0 "$TMP/device_count"
+    LD_LIBRARY_PATH="$MOCK_DRIVER_PATH" FICSH_GPU_BACKEND="$order" MOCK_COUNT=2 MOCK_CU_PCI=0001:03:00.0 "$TMP/device_count"
+    LD_LIBRARY_PATH="$MOCK_DRIVER_PATH" FICSH_GPU_BACKEND="$order" MOCK_COUNT=2 MOCK_CU_PCI=unknown "$TMP/device_count"
+    LD_LIBRARY_PATH="$MOCK_DRIVER_PATH" FICSH_GPU_BACKEND="$order" MOCK_COUNT=0 "$TMP/device_count_off"
+done
+echo "  ok: unified device ordinals, PCI identity, and device count passed with mock ROCr and CUDA"
 
 # Coverage mismatch on CUDA: built for sm_89 only, simulated sm_70 -> Pass D opens dev, @gpu_launch returns -4 (rc == 14)
 "$FICSHC" -O2 --gpu="nvidia:sm_89" "$TMP/nv_caps_check.fsc" -o "$TMP/nv_sm89_only"
