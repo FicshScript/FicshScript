@@ -1150,183 +1150,150 @@ fn nv_is_store_or_atom(op: i64) -> bool {
     return op == NvOp.Stg || op == NvOp.Sts || op == NvOp.Stl || op == NvOp.AtomG || op == NvOp.AtomS
 }
 
-fn nv_wait_src(kind: i64, reg: i64, w: i64, wr_sb: *i64, wr_cyc: *i64, rd_cyc: *i64, cur_cyc: i64, wt_mask: *i64, max_st: *i64, active_sbs: *i64) {
-    if kind != NVOP_PHYS || reg < 0 || reg >= 255 { return }
+// One bit per physical register word. The fifth word holds predicates.
+// Keep one set per outstanding scoreboard, since two instructions can still
+// be reading the same word when a later instruction wants to overwrite it.
+struct NvDeps {
+    reads: [5]u64,
+    writes: [5]u64,
+    issue: i64,
+}
+
+fn nv_dep_words(d: *NvDeps, ready: *i64, reg: i64, width: i64, pred: bool, write: bool) {
+    var limit = 255; var base = 0
+    if pred { limit = 7; base = 256 }
     var j: i64 = 0
-    while j < w {
-        let r = reg + j
-        if r >= 0 && r < 255 {
-            let sb = wr_sb[r]
-            if sb >= 0 && (*active_sbs & (1 << sb)) != 0 {
-                *wt_mask = *wt_mask | (1 << sb)
-            }
-            let need = wr_cyc[r] - cur_cyc
-            if need > *max_st { *max_st = need }
-            if cur_cyc > rd_cyc[r] { rd_cyc[r] = cur_cyc }
-        }
+    while j < width && reg + j < limit {
+        let r = base + reg + j
+        let bit = 1u64 << (r & 63)
+        if write { d.writes[r >> 6] |= bit } else { d.reads[r >> 6] |= bit }
+        // Keep WAW ordered as well as RAW, even on predicated writes.
+        if ready[r] > d.issue { d.issue = ready[r] }
         j += 1
     }
 }
 
-fn nv_calc_deps(f: *NvMirFn) {
-    let serial = (g_gpu_sched_mode == GPU_SCHED_SERIAL)
-    var gpr_sb:   [256]i64
-    var gpr_wcyc: [256]i64
-    var gpr_rcyc: [256]i64
-    var gpr_rsb:  [256]i64
-    var prd_sb:   [8]i64
-    var prd_wcyc: [8]i64
+fn nv_dep_operands(p: *NvMirInst, d: *NvDeps, ready: *i64) {
+    let op = p.op
+    if p.s0_kind == NVOP_PHYS && op != NvOp.BSync {
+        nv_dep_words(d, ready, p.s0, nv_op_src_width(op, p.subop, 0), op == NvOp.Vote, false)
+    }
+    if p.s1_kind == NVOP_PHYS { nv_dep_words(d, ready, p.s1, nv_op_src_width(op, p.subop, 1), false, false) }
+    if p.s2_kind == NVOP_PHYS {
+        nv_dep_words(d, ready, p.s2, nv_op_src_width(op, p.subop, 2), op == NvOp.Sel || op == NvOp.ISetP, false)
+    }
+    if p.pred_kind == NVOP_PHYS { nv_dep_words(d, ready, p.pred, 1, true, false) }
+    if p.dst_kind == NVOP_PHYS && op != NvOp.Bssy {
+        let pred = op == NvOp.ISetP || op == NvOp.FSetP || op == NvOp.DSetP
+        nv_dep_words(d, ready, p.dst, nv_op_dst_width(op, p.subop), pred, true)
+    }
+    if p.dst_p_kind == NVOP_PHYS { nv_dep_words(d, ready, p.dst_p, 1, true, true) }
+}
 
+fn nv_dep_stall(p: *NvMirInst, sm: i64, st: i64) {
+    p.stall = st as u8
+    // Volta and later reserve controls 0x1c..0x1f. Blackwell reserves bit 109.
+    if sm < 120 && (sm < 70 || st < 12) && (st >= 6 || p.wt_mask != 0u8) {
+        p.yield_bit = 1u8
+    } else { p.yield_bit = 0u8 }
+}
+
+fn nv_calc_deps(f: *NvMirFn) {
+    let serial = g_gpu_sched_mode == GPU_SCHED_SERIAL
+    var ready: [264]i64
+    var sb: [6]NvDeps
+    var active: i64 = 0
+    var rr: i64 = 0
+    var cycle: i64 = 0
+    var complete: i64 = 0
+    var prev: i64 = -1
+    // Keep state across fallthrough, including empty blocks. Taken edges
+    // always leave with both fixed and scoreboard dependencies drained.
     var bi: i64 = 0
     while bi < f.bb_cnt {
-        var i: i64 = 0
-        while i < 256 { gpr_sb[i] = -1; gpr_wcyc[i] = 0; gpr_rcyc[i] = 0; gpr_rsb[i] = -1; i += 1 }
-        i = 0
-        while i < 8 { prd_sb[i] = -1; prd_wcyc[i] = 0; i += 1 }
-
-        var cur_cyc: i64 = 16
-        var active_sbs: i64 = 0
-        var sb_rr: i64 = 0
-
         var cur = f.bbs[bi].first_inst
         while cur >= 0 {
             let p = &f.insts[cur]
-            if p.op == NvOp.Nop {
-                p.stall = 1u8; p.wr_bar = -1 as i8; p.rd_bar = -1 as i8; p.wt_mask = 0u8
-                cur = p.next; continue
-            }
+            p.wr_bar = -1i8; p.rd_bar = -1i8; p.wt_mask = 0u8; p.stall = 1u8
+            if p.op == NvOp.Nop { cur = p.next; continue }
 
-            var wt: i64 = 0
-            var st: i64 = 1
-            if serial {
-                wt = active_sbs
-                active_sbs = 0
-                st = 15
-            } else {
-                nv_wait_src(p.s0_kind, p.s0, nv_op_src_width(p.op, p.subop, 0), &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
-                nv_wait_src(p.s1_kind, p.s1, nv_op_src_width(p.op, p.subop, 1), &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
-                if p.op == NvOp.Sel || p.op == NvOp.ISetP {
-                    if p.s2_kind == NVOP_PHYS && p.s2 < 7 {
-                        if prd_sb[p.s2] >= 0 && (active_sbs & (1 << prd_sb[p.s2])) != 0 { wt = wt | (1 << prd_sb[p.s2]) }
-                        let nd = prd_wcyc[p.s2] - cur_cyc
-                        if nd > st { st = nd }
-                    }
-                } else {
-                    nv_wait_src(p.s2_kind, p.s2, nv_op_src_width(p.op, p.subop, 2), &gpr_sb[0], &gpr_wcyc[0], &gpr_rcyc[0], cur_cyc, &wt, &st, &active_sbs)
-                }
-                if p.pred_kind == NVOP_PHYS && p.pred < 7 {
-                    if prd_sb[p.pred] >= 0 && (active_sbs & (1 << prd_sb[p.pred])) != 0 { wt = wt | (1 << prd_sb[p.pred]) }
-                    let nd = prd_wcyc[p.pred] - cur_cyc
-                    if nd > st { st = nd }
-                }
-                // WAW/WAR: a register this instruction overwrites must not still have an active
-                // variable-latency write or asynchronous memory-pipeline operand read.
-                if p.dst_kind == NVOP_PHYS && p.dst >= 0 && p.dst < 255 && p.op != NvOp.Bssy {
-                    if p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP {
-                        if p.dst < 7 && prd_sb[p.dst] >= 0 && (active_sbs & (1 << prd_sb[p.dst])) != 0 { wt = wt | (1 << prd_sb[p.dst]) }
-                    } else {
-                        let ddw = nv_op_dst_width(p.op, p.subop)
-                        var dj: i64 = 0
-                        while dj < ddw {
-                            let r = p.dst + dj
-                            if r < 255 {
-                                if gpr_sb[r] >= 0 && (active_sbs & (1 << gpr_sb[r])) != 0 { wt = wt | (1 << gpr_sb[r]) }
-                                if gpr_rsb[r] >= 0 && (active_sbs & (1 << gpr_rsb[r])) != 0 { wt = wt | (1 << gpr_rsb[r]) }
-                            }
-                            dj += 1
-                        }
-                    }
-                }
-                if p.dst_p_kind == NVOP_PHYS && p.dst_p >= 0 && p.dst_p < 7 {
-                    if prd_sb[p.dst_p] >= 0 && (active_sbs & (1 << prd_sb[p.dst_p])) != 0 { wt = wt | (1 << prd_sb[p.dst_p]) }
-                }
-                if nv_is_barrier_drain_op(p.op) {
-                    wt = wt | active_sbs
-                }
-                if st < 1 { st = 1 }
-                if st > 15 { st = 15 }
-                active_sbs = active_sbs & (~wt)
-            }
-
-            // Pascal VOTE is fixed latency. It cannot set a write scoreboard.
-            // Drain pending writes (including the predicate input) and leave a
-            // full issue gap both before the vote and before using its results.
+            var d: NvDeps
+            nv_dep_operands(p, &d, &ready[0])
             let fixed_vote = f.sm_num < 70 && p.op == NvOp.Vote
-            if fixed_vote {
-                wt = wt | active_sbs
-                active_sbs = 0
-                st = 15
-                var prev = p.prev
-                while prev >= 0 && f.insts[prev].op == NvOp.Nop { prev = f.insts[prev].prev }
-                if prev >= 0 { f.insts[prev].stall = 15u8 }
+            let drain = serial || fixed_vote || nv_is_barrier_drain_op(p.op)
+            if drain && complete > d.issue { d.issue = complete }
+            // The stall field delays issue of the NEXT instruction. Complete
+            // the preceding instruction only once this issue time is known.
+            if prev >= 0 {
+                var gap = f.insts[prev].stall as i64
+                if fixed_vote { gap = 15 }
+                if d.issue - cycle > gap { gap = d.issue - cycle }
+                nv_dep_stall(&f.insts[prev], f.sm_num, gap)
+                cycle += gap
             }
-            p.wt_mask = wt as u8
-            p.stall   = st as u8
-            // From Volta, bits 105..109 form one control code. 0x1c..0x1f
-            // are reserved. Keep the requested delay and clear only bit 109.
-            if f.sm_num < 120 && (f.sm_num < 70 || st < 12) && (st >= 6 || wt != 0) { p.yield_bit = 1u8 } else { p.yield_bit = 0u8 }
 
-            cur_cyc += st
-            var wr_sb_id: i64 = -1
-            var rd_sb_id: i64 = -1
-            let is_var = !fixed_vote && nv_is_var_latency_op(p.op)
-            var lat = 6
-            if !is_var && (p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP) { lat = 13 }
-
-            if is_var && (p.dst_kind == NVOP_PHYS || p.dst_p_kind == NVOP_PHYS) {
-                wr_sb_id = sb_rr
-                sb_rr = (sb_rr + 1) % 6
-                if (active_sbs & (1 << wr_sb_id)) != 0 {
-                    p.wt_mask = (p.wt_mask as i64 | (1 << wr_sb_id)) as u8
+            var wait: i64 = 0
+            if drain { wait = active }
+            var b: i64 = 0
+            while b < 6 && wait != active {
+                if (active & (1 << b)) != 0 {
+                    var w: i64 = 0
+                    while w < 5 {
+                        if (sb[b].writes[w] & (d.reads[w] | d.writes[w])) != 0u64 ||
+                           (sb[b].reads[w] & d.writes[w]) != 0u64 {
+                            wait |= 1 << b
+                            break
+                        }
+                        w += 1
+                    }
                 }
-                active_sbs = active_sbs | (1 << wr_sb_id)
+                b += 1
+            }
+
+            // Reusing a scoreboard waits for its previous owner before
+            // assigning the new one. For non-memory variable-latency ops
+            // the write completion also bounds any pending operand reads.
+            var wr = -1; var rd = -1
+            if !fixed_vote && nv_is_var_latency_op(p.op) && (p.dst_kind == NVOP_PHYS || p.dst_p_kind == NVOP_PHYS) {
+                wr = rr; rr = (rr + 1) % 6; p.wr_bar = wr as i8
             }
             if nv_is_store_or_atom(p.op) || p.op == NvOp.Ldg || p.op == NvOp.Lds || p.op == NvOp.Ldl {
-                rd_sb_id = sb_rr
-                sb_rr = (sb_rr + 1) % 6
-                if (active_sbs & (1 << rd_sb_id)) != 0 {
-                    p.wt_mask = (p.wt_mask as i64 | (1 << rd_sb_id)) as u8
-                }
-                active_sbs = active_sbs | (1 << rd_sb_id)
-                let rks: [3]i64 = [p.s0_kind, p.s1_kind, p.s2_kind]
-                let rvs: [3]i64 = [p.s0, p.s1, p.s2]
-                var rq: i64 = 0
-                while rq < 3 {
-                    if rks[rq] == NVOP_PHYS && rvs[rq] >= 0 && rvs[rq] < 255 {
-                        let rw = nv_op_src_width(p.op, p.subop, rq)
-                        var rj: i64 = 0
-                        while rj < rw { if rvs[rq] + rj < 255 { gpr_rsb[rvs[rq] + rj] = rd_sb_id }; rj += 1 }
-                    }
-                    rq += 1
-                }
+                rd = rr; rr = (rr + 1) % 6; p.rd_bar = rd as i8
             }
-            p.wr_bar = wr_sb_id as i8
-            p.rd_bar = rd_sb_id as i8
+            var allocated: i64 = 0
+            if wr >= 0 { allocated |= 1 << wr }
+            if rd >= 0 { allocated |= 1 << rd }
+            wait |= active & allocated
+            p.wt_mask = wait as u8
+            active = (active & ~wait) | allocated
 
-            if p.dst_kind == NVOP_PHYS && p.dst >= 0 && p.dst < 255 {
-                if p.op == NvOp.ISetP || p.op == NvOp.FSetP || p.op == NvOp.DSetP {
-                    if p.dst < 7 { prd_sb[p.dst] = wr_sb_id; prd_wcyc[p.dst] = cur_cyc + 13 }
-                } else if p.op != NvOp.Bssy {
-                    let dw = nv_op_dst_width(p.op, p.subop)
-                    var j: i64 = 0
-                    while j < dw {
-                        if p.dst + j < 255 {
-                            gpr_sb[p.dst + j] = wr_sb_id; gpr_wcyc[p.dst + j] = cur_cyc + lat
-                        }
-                        j += 1
+            var w: i64 = 0
+            while w < 5 {
+                if wr >= 0 {
+                    sb[wr].writes[w] = d.writes[w]
+                    sb[wr].reads[w] = 0u64
+                    if rd < 0 { sb[wr].reads[w] = d.reads[w] }
+                }
+                if rd >= 0 { sb[rd].reads[w] = d.reads[w]; sb[rd].writes[w] = 0u64 }
+                var mask = d.writes[w]
+                var r = w * 64
+                var end = cycle + 6
+                if w == 4 { end = cycle + 13 }
+                while mask != 0u64 {
+                    if (mask & 1u64) != 0u64 {
+                        ready[r] = end
+                        if end > complete { complete = end }
                     }
+                    mask >>= 1; r += 1
                 }
+                w += 1
             }
-            if p.dst_p_kind == NVOP_PHYS && p.dst_p >= 0 && p.dst_p < 7 {
-                prd_sb[p.dst_p] = wr_sb_id; prd_wcyc[p.dst_p] = cur_cyc + 13
-            }
-
-            if serial && p.next == -1 {
-                // Ensure final instruction at BB boundary drains cleanly if serial
-                if (p.op != NvOp.Exit && p.op != NvOp.Trap && p.op != NvOp.Bra) {
-                    p.wt_mask = (p.wt_mask as i64 | active_sbs) as u8
-                }
-            }
+            var st = 1
+            // Leave at least two cycles for a newly assigned scoreboard.
+            if allocated != 0 { st = 2 }
+            if serial || fixed_vote { st = 15 }
+            nv_dep_stall(p, f.sm_num, st)
+            prev = cur
             cur = p.next
         }
         bi += 1
