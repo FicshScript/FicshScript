@@ -2178,7 +2178,16 @@ def main():
     ap.add_argument("--listing", default=None,
                     help="ficshc --debug-gpu=asm output that produced this code object: check 7 (register files)")
     args = ap.parse_args()
+    mach_id, funcs, listing = verify_hsaco(args)
+    print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{mach_id:x}"
+          + (", listing=verified" if listing is not None else "")
+          + (", watchdog=verified" if args.require_watchdog else "")
+          + (", wmma=verified" if args.require_wmma else "")
+          + (", mfma=verified" if args.require_mfma else "") + ")")
 
+
+def verify_hsaco(args):
+    """Return the ELF machine ID, decoded kernels and optional listing after all requested checks."""
     with open(args.hsaco, "rb") as fp:
         data = fp.read()
 
@@ -2246,11 +2255,7 @@ def main():
     if args.require_mfma and not seen_mfma:
         raise SystemExit(f"verify_amd_hsaco FAIL: --require-mfma set, but no v_mfma_f32_16x16x16*f16 found in {args.hsaco}")
 
-    print(f"verify_amd_hsaco PASS: {args.hsaco} ({len(funcs)} kernel(s), mach=0x{e_flags & 0xFF:x}"
-          + (", listing=verified" if listing is not None else "")
-          + (", watchdog=verified" if args.require_watchdog else "")
-          + (", wmma=verified" if args.require_wmma else "")
-          + (", mfma=verified" if args.require_mfma else "") + ")")
+    return mach_id, funcs, listing
 
 
 if __name__ == "__main__":
