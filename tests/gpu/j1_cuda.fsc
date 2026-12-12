@@ -1,0 +1,136 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Concatenated with phase3b's CUDA lookup, logging and allocation helpers.
+// Enqueue snapshots the kernarg pack. Only queries progress the stream.
+struct Work {
+    kind: i64,
+    a: u64,
+    b: u64,
+    n: u64,
+    trap: u64,
+}
+
+struct Stream {
+    items: [256]Work,
+    head: i64,
+    tail: i64,
+}
+struct Event { stream: u64, target: i64, queried: bool }
+var streams: [9]Stream
+var events: [64]Event
+var next_stream: u64
+var next_event: u64
+var blocked: bool  // Set by the generated cuInit for the timeout test.
+
+@export fn cuStreamCreate(p: *u64, flags: u32) -> i32 {
+    if flags != 1u32 { return 1i32 }
+    next_stream += 1u64
+    *p = next_stream
+    return 0i32
+}
+@export fn cuStreamDestroy_v2(h: u64) -> i32 { return 0i32 }
+@export fn cuStreamSynchronize(h: u64) -> i32 { return 1i32 }
+@export fn cuStreamQuery(h: u64) -> i32 {
+    if streams[h].head < streams[h].tail { return 600i32 }
+    return 0i32
+}
+@export fn cuEventCreate(p: *u64, flags: u32) -> i32 {
+    next_event += 1u64
+    *p = next_event
+    return 0i32
+}
+@export fn cuEventDestroy_v2(h: u64) -> i32 { return 0i32 }
+@export fn cuEventRecord(e: u64, h: u64) -> i32 {
+    events[e] = Event { stream: h, target: streams[h].tail }
+    return 0i32
+}
+@allow(mem_all)
+fn enqueue(h: u64, job: Work) -> i32 {
+    if h == 0u64 { return 1i32 }
+    let stream = &streams[h]
+    stream.items[stream.tail] = job
+    stream.tail += 1
+    return 0i32
+}
+@export @allow(mem_all)
+fn cuEventQuery(e: u64) -> i32 {
+    let ev = &events[e]
+    if !ev.queried {
+        ev.queried = true
+        return 600i32
+    }
+    if blocked { return 600i32 }
+    let stream = &streams[ev.stream]
+    while stream.head < ev.target {
+        let job = &stream.items[stream.head]
+        if job.kind == 1 {
+            let dst = job.a as *u8
+            let src = job.b as *const u8
+            for i in 0..job.n as i64 { dst[i] = src[i] }
+        } else if job.kind == 2 {
+            let p = job.a as *u8
+            for i in 0..job.n as i64 { p[i] = 0u8 }
+        } else {
+            let p = job.a as *u32
+            // The watchdog fixture submits 64 lanes with a budget of 50.
+            if job.n == 64u64 && job.b as u32 == 128u32 {
+                let rec = job.trap as *u32
+                rec[0] = 2u32; rec[1] = 6u32
+                rec[8] = 50u32; rec[10] = 50u32
+            } else if job.n == 0u64 {
+                let rec = job.trap as *u32
+                rec[0] = 2u32; rec[1] = 1u32; rec[3] = 87u32
+            } else {
+                p[0] += job.b as u32
+            }
+        }
+        stream.head += 1
+    }
+    return 0i32
+}
+@export fn cuMemcpyHtoDAsync_v2(d: u64, p: *const u8, n: u64, h: u64) -> i32 {
+    return enqueue(h, Work { kind: 1, a: d, b: p as u64, n: n })
+}
+@export fn cuMemcpyDtoHAsync_v2(p: *u8, d: u64, n: u64, h: u64) -> i32 {
+    return enqueue(h, Work { kind: 1, a: p as u64, b: d, n: n })
+}
+@export fn cuMemsetD8Async(d: u64, value: u8, n: u64, h: u64) -> i32 {
+    if value != 0u8 { return 1i32 }
+    return enqueue(h, Work { kind: 2, a: d, n: n })
+}
+// Any unordered NULL-stream access is a failure. Never progress earlier work here.
+@export @allow(mem_all) fn cuMemcpyHtoD_v2(d: u64, p: *const u8, n: u64) -> i32 {
+    if streams[1].tail != streams[1].head { return 1i32 }
+    for i in 0..n as i64 { (d as *u8)[i] = p[i] }
+    return 0i32
+}
+@export @allow(mem_all) fn cuMemcpyDtoH_v2(p: *u8, d: u64, n: u64) -> i32 {
+    if streams[1].tail != streams[1].head { return 1i32 }
+    for i in 0..n as i64 { p[i] = (d as *const u8)[i] }
+    return 0i32
+}
+@export @allow(mem_all)
+fn cuLaunchKernel(fn_h: u64, gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32,
+                  smem: u32, h: u64, params: **void, extra: **void) -> i32 {
+    let arg = extra[1] as *const u64
+    let stream = &streams[h]
+    if stream.tail < 1 { return 1i32 }
+    let clear = &stream.items[stream.tail - 1]
+    if clear.kind != 2 || clear.a != arg[3] { return 1i32 }
+    return enqueue(h, Work { kind: 3, a: arg[0], n: arg[1], b: arg[2], trap: arg[3] })
+}
+
+// Also build the stream mock on its own for the standalone GPU source sweep.
+fn main() -> i64 {
+    var stream: u64
+    var event: u64
+    if cuStreamCreate(&stream, 1u32) != 0i32 || cuEventCreate(&event, 0u32) != 0i32 { return 1 }
+    if cuEventRecord(event, stream) != 0i32 { return 2 }
+    if cuEventQuery(event) != 600i32 || cuEventQuery(event) != 0i32 { return 3 }
+    return 0
+}
