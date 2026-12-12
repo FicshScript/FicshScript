@@ -83,6 +83,7 @@ SUITE=(
     "k7-nv-regbudget:$ROOT/tests/gpu/test_k7_nv_regbudget.sh $FICSHC"
     "nv-p0-bounds64:$ROOT/tests/gpu/test_nv_p0_bounds64.sh $FICSHC"
     "nv-p3-sm6x-temps:$ROOT/tests/gpu/test_nv_p3_sm6x_temps.sh $FICSHC"
+    "nv7-pascal:$ROOT/tests/gpu/test_nv7_pascal.sh $FICSHC"
     "nv-p1-pred-spill:$ROOT/tests/gpu/test_nv_p1_pred_spill.sh $FICSHC"
     "k5-ballot:$ROOT/tests/gpu/test_k5_ballot.sh $FICSHC"
     "b7-fma-backend:$ROOT/tests/gpu/test_b7_fma_backend.sh $FICSHC"
