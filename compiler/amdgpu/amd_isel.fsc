@@ -4253,6 +4253,58 @@ fn isel_emit_div_phi_cndmask(ctx: *AmdIselCtx, bb: i64, ir_bb: i64, then_pred_ir
     }
 }
 
+// gpu_str_normalize_single_exit redirects early returns to a shared Label + Ret.
+fn isel_shared_return(ctx: *AmdIselCtx, bb: i64) -> bool {
+    if g_gcfg_pred_cnt[bb] < 2 { return false }
+    let k = g_gcfg_bb_start[bb]
+    let start = g_funcs[ctx.fi].ir_start
+    return g_gcfg_bb_end[bb] == k + 2 && g_ir[start + k].op == IROp.Label &&
+           g_ir[start + k + 1].op == IROp.Ret
+}
+
+// The shared return can postdominate a selection containing a loop even
+// though its surviving arms meet earlier. Their first join is immediately
+// dominated by the selection, with forward edges from both sides.
+fn isel_surviving_join(hdr: i64, ret: i64) -> i64 {
+    var saw_loop = false
+    var r = g_gcfg_rpo_pos[hdr] + 1
+    while r < g_gcfg_rpo_pos[ret] {
+        let b = g_gcfg_rpo[r]
+        if g_gcfg_loop_is_hdr[b] != 0u8 {
+            if gpu_cfg_dom(hdr, b) { saw_loop = true }
+        } else if g_gcfg_idom[b] == hdr && g_gcfg_pred_cnt[b] >= 2 &&
+                  g_gcfg_loop_hdr[b] == g_gcfg_loop_hdr[hdr] {
+            if saw_loop { return b }
+            return ret
+        }
+        r += 1
+    }
+    return ret
+}
+
+// A loop can have lanes waiting at its latch or exit even if every currently
+// active lane returns. Retire EXEC without contributing to either mask. Resume
+// the nearest divergent selection inside this loop, or drain the latch if none
+// is pending. An enclosing selection outside this loop must wait for its exit.
+fn isel_emit_loop_return(ctx: *AmdIselCtx, bb: i64) {
+    let f = ctx.f
+    let lp = &ctx.loop_stack[ctx.loop_depth - 1]
+    var hop = ctx.mir_bb_of_ir[lp.cont_bb]
+    var si = ctx.sel_depth - 1
+    while si >= lp.entry_sel_depth {
+        let sel = &ctx.sel_stack[si]
+        if sel.hdr_is_div != 0 {
+            hop = sel.merge_restore_mir
+            if sel.in_else == 0 { hop = sel.else_hdr_mir }
+            break
+        }
+        si -= 1
+    }
+    isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
+    gmir_add_succ(f, bb, hop)
+    isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
+}
+
 fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir: i64) -> bool {
     // Returns true if target_ir should be stopped at (not recursed into along this arm).
     let f = ctx.f
@@ -4315,7 +4367,11 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
         li -= 1
     }
 
-    let _u_ir = ir_bb
+    // Leave the shared return block for the normal path after the loop.
+    if ctx.loop_depth > 0 && isel_shared_return(ctx, target_ir) {
+        isel_emit_loop_return(ctx, cur_mir_bb)
+        return true
+    }
     return false
 }
 
@@ -4509,7 +4565,9 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     let top = term.op
 
     if top == IROp.Ret {
-        if ctx.sel_depth > 0 {
+        if ctx.loop_depth > 0 {
+            isel_emit_loop_return(ctx, cur_bb)
+        } else if ctx.sel_depth > 0 {
             let sel = &ctx.sel_stack[ctx.sel_depth - 1]
             var hop = sel.merge_restore_mir
             if sel.hdr_is_div != 0 && sel.in_else == 0 { hop = sel.else_hdr_mir }
@@ -4626,6 +4684,15 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     var m_bb = sel_merge
     if m_bb < 0 { m_bb = false_bb }
 
+    var local_return = false
+    if isel_shared_return(ctx, m_bb) {
+        m_bb = isel_surviving_join(ir_bb, m_bb)
+        // A selection such as "if ... { return } else { break }" can
+        // merge at the shared return too. Give its returning lanes a local
+        // copy so the post-loop path still owns the real kernel exit.
+        local_return = ctx.loop_depth > 0 && m_bb == sel_merge
+    }
+
     var first_bb = true_bb
     var second_bb = false_bb
     var flip_first: bool = false
@@ -4638,7 +4705,8 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     let is_div = (top != IROp.GpuBrUniform)
 
     let else_hdr_mir = gmir_new_bb(f)
-    let merge_mir = ctx.mir_bb_of_ir[m_bb]
+    var merge_mir = ctx.mir_bb_of_ir[m_bb]
+    if local_return { merge_mir = gmir_new_bb(f) }
 
     let si = ctx.sel_depth
     let s_sec = gmir_new_vreg(f, GRC_LANEMASK)
@@ -4784,7 +4852,11 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
         }
     }
 
-    isel_emit_region(ctx, m_bb, stop_bb)
+    if local_return {
+        isel_emit_loop_return(ctx, merge_mir)
+    } else {
+        isel_emit_region(ctx, m_bb, stop_bb)
+    }
 }
 
 // Wave size kernel fi runs with on target arch_idx: CDNA runs wave64 only; RDNA runs wave32 (the native default, as
