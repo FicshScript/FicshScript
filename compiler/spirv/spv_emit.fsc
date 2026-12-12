@@ -1181,9 +1181,14 @@ fn spv_ssbo_emit_switch(ctx: *SpvEmitCtx, addr_id: i64, nc: i64, binds: *i64, lb
     spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u64_t, sh32, addr_id, spv_const_u64(tc, 32))
     let tag32 = spv_alloc_id(m)
     spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u32_t, tag32, sh32)
+    var binding = tag32
+    if g_gpu_fn_meta[ctx.fi].strict_user_pcnt > 0 {
+        binding = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, binding, tag32, spv_const_u32(tc, 63))
+    }
     spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, done_lbl, 0)
     spv_op(&m.sec_fndef, SPV_OP_SWITCH, 3 + (nc - 1) * 2)
-    spv_u32(&m.sec_fndef, tag32)
+    spv_u32(&m.sec_fndef, binding)
     spv_u32(&m.sec_fndef, lbls[nc - 1])
     var ci: i64 = 0
     while ci < nc - 1 {
@@ -2137,7 +2142,7 @@ fn spv_is_active_trap(inst: *IRInst) -> bool {
 
 @inline(always)
 fn spv_needs_poison_guard(has_poison: bool, inst: *IRInst) -> bool {
-    if !has_poison { return false }
+    if !has_poison || (inst.proof & PRF_GPU_NO_POISON) != 0 { return false }
     let op = inst.op
     if op == IROp.GpuAtomicAS { return true }
     if op == IROp.GpuLoadAS || op == IROp.GpuStoreAS {
@@ -3061,9 +3066,18 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
         spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u32_t, sg_id, spv_get_bi_sg_id(tc))
         let is_sg0 = spv_alloc_id(m)
         spv_emit_op4(&m.sec_fndef, SPV_OP_I_EQUAL, bt, is_sg0, sg_id, c0)
+        var run = is_sg0
+        if ctx.trap_poison_var != 0 {
+            // Cooperative matrices require a uniform decision across the subgroup.
+            m.need_caps = m.need_caps | SPV_NEED_GROUP_NON_UNIFORM | SPV_NEED_GNU_VOTE
+            let all = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_GROUP_NON_UNIFORM_ALL, bt, all, spv_const_u32(tc, SPV_SCOPE_SUBGROUP), spv_is_clean(ctx))
+            run = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_LOGICAL_AND, bt, run, is_sg0, all)
+        }
         let l_mma = spv_alloc_id(m)
         spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, done_lbl, 0)
-        spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, is_sg0, l_mma, done_lbl)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, run, l_mma, done_lbl)
         spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_mma)
         let ma_p = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, p_f16, ma_p, ctx.vreg_spv[inst.a])
         let mb_p = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_CONVERT_U_TO_PTR, p_f16, mb_p, ctx.vreg_spv[inst.b])
@@ -3112,6 +3126,11 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
 
     let lin_id = spv_alloc_id(m)
     spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, u32_t, lin_id, spv_get_bi_local_linear(tc))
+    var initial = lin_id
+    if ctx.trap_poison_var != 0 {
+        initial = spv_alloc_id(m)
+        spv_emit_op5(&m.sec_fndef, SPV_OP_SELECT, u32_t, initial, spv_is_clean(ctx), lin_id, spv_const_u32(tc, 256))
+    }
     let entry_lbl = ctx.cur_spv_lbl
     let l_hdr  = spv_alloc_id(m)
     let l_body = spv_alloc_id(m)
@@ -3128,7 +3147,7 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
     let idx_next = spv_alloc_id(m)
     spv_op(&m.sec_fndef, SPV_OP_PHI, 7)
     spv_u32(&m.sec_fndef, u32_t); spv_u32(&m.sec_fndef, idx_phi)
-    spv_u32(&m.sec_fndef, lin_id); spv_u32(&m.sec_fndef, entry_lbl)
+    spv_u32(&m.sec_fndef, initial); spv_u32(&m.sec_fndef, entry_lbl)
     spv_u32(&m.sec_fndef, idx_next); spv_u32(&m.sec_fndef, l_next)
     let c_go = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_LESS_THAN, bt, c_go, idx_phi, spv_const_u32(tc, 256))
     spv_emit_op3(&m.sec_fndef, SPV_OP_LOOP_MERGE, done_lbl, l_next, 0)
@@ -3619,9 +3638,25 @@ fn spv_inst_orders_global(inst: *IRInst) -> bool {
     return false
 }
 
+fn spv_copy_guard(ctx: *SpvEmitCtx, has_poison: bool, inst: *IRInst) -> bool {
+    if !has_poison || (inst.op != IROp.Memcpy && inst.op != IROp.Memzero) || inst.imm <= 0 { return false }
+    if ctx.vloc_is_local[inst.a] == 0u8 && ctx.vloc_is_priv[inst.a] == 0u8 { return true }
+    return inst.op == IROp.Memcpy && ctx.vloc_is_local[inst.b] == 0u8 && ctx.vloc_is_priv[inst.b] == 0u8
+}
+
+fn spv_is_clean(ctx: *SpvEmitCtx) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let pv = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_LOAD, spv_ty_u32(tc), pv, ctx.trap_poison_var)
+    let ok = spv_alloc_id(m)
+    spv_emit_op4(&m.sec_fndef, SPV_OP_I_EQUAL, spv_ty_bool(tc), ok, pv, spv_const_u32(tc, 0))
+    return ok
+}
+
 fn spv_ssbo_inst_splits(ctx: *SpvEmitCtx, has_poison: bool, inst: *IRInst) -> i64 {
     if ctx.has_traps != 0 && spv_is_active_trap(inst) { return 1 }
-    if spv_needs_poison_guard(has_poison, inst) { return 1 }
+    if spv_needs_poison_guard(has_poison, inst) || spv_copy_guard(ctx, has_poison, inst) { return 1 }
     if inst.op == IROp.GpuCoopMma { return 1 }
     if ctx.m.is_ssbo == 0 { return 0 }
     let op = inst.op
@@ -3684,6 +3719,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
     var has_wg_barrier: i64 = 0
     var lds_need64: i64 = 0
     var orders_global: i64 = 0
+    var user_ballot: i64 = 0
     var tk: i64 = 0
     while tk < cnt {
         let ti = &g_ir[start + tk]
@@ -3807,7 +3843,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
     sys_munmap(slot_holds_priv, align_up((scnt + 4) * sizeof(u8), 4096))
     sys_munmap(c_known, align_up(vc_sz * sizeof(u8), 4096))
     sys_munmap(c_val as *u8, align_up(vc_sz * sizeof(i64), 4096))
-    if mod.is_ssbo != 0 { spv_ssbo_analyze(&ctx, &abi, start, cnt, pcnt, pstart) }
+    if mod.is_ssbo != 0 { spv_ssbo_analyze(&ctx, &abi, start, cnt, abi.param_cnt, pstart) }
 
     // Pre-Pass B: allocate BB labels & trap continuation labels
     ctx.bb_entry_lbl = mmap_alloc_buf(bb_cnt, sizeof(i64)) as *i64
@@ -4158,7 +4194,33 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 let d = inst.dst
                 let dtid = spv_vreg_tid_of(&ctx, d)
                 var loaded_id: i64 = 0
-                if abi.pc_spilled != 0 {
+                if mod.is_ssbo != 0 && inst.imm >= abi.param_cnt {
+                    // Hidden allocation parameters do not occupy push constants on Vulkan 1.0/1.1.
+                    // aux identifies the user parameter whose actual tag (including aliases) is the base.
+                    let pi = inst.aux
+                    let tag = spv_load_pc_member(&ctx, pi, g_fn_params[pstart + pi].type_id)
+                    let base = spv_alloc_id(&mod)
+                    let u64_t = spv_ty_u64(&tc)
+                    spv_emit_op4(&mod.sec_fndef, SPV_OP_BITWISE_AND, u64_t, base, tag, spv_const_u64(&tc, -4294967296))
+                    loaded_id = base
+                    if ((inst.imm - abi.param_cnt) & 1) != 0 {
+                        let words = spv_alloc_id(&mod)
+                        let wide = spv_alloc_id(&mod)
+                        let span = spv_alloc_id(&mod)
+                        let valid = spv_alloc_id(&mod)
+                        let zero = spv_const_u64(&tc, 0)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_ARRAY_LENGTH, spv_ty_u32(&tc), words, abi.ssbo_vars[abi.param_ssbo_bind[pi]], 0)
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_U_CONVERT, u64_t, wide, words)
+                        let padded = spv_alloc_id(&mod)
+                        let padding = spv_alloc_id(&mod)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_I_MUL, u64_t, padded, wide, spv_const_u64(&tc, 4))
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u64_t, padding, base, spv_const_u64(&tc, 38))
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_I_SUB, u64_t, span, padded, padding)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_I_NOT_EQUAL, spv_ty_bool(&tc), valid, base, zero)
+                        loaded_id = spv_alloc_id(&mod)
+                        spv_emit_op5(&mod.sec_fndef, SPV_OP_SELECT, u64_t, loaded_id, valid, span, zero)
+                    }
+                } else if abi.pc_spilled != 0 {
                     loaded_id = spv_load_explicit_u64_offset(&ctx, ctx.args_base_u64, abi.param_off[inst.imm], dtid)
                 } else {
                     loaded_id = spv_load_pc_member(&ctx, inst.imm, dtid)
@@ -4325,6 +4387,24 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
             }
 
             if op == IROp.GpuSubgroupVote {
+                // Internal participation checks can count all 128 bits without constraining the subgroup width.
+                if inst.imm == GPU_SGV_BALLOT && inst.aux == BT_AUX_GPU_ONLY {
+                    let u64_t = spv_ty_u64(&tc)
+                    if mod.vk_ver < 11 {
+                        // Vulkan 1.0 has no subgroup operations.
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_COPY_OBJECT, u64_t, ctx.vreg_spv[inst.dst], spv_const_u64(&tc, 0))
+                    } else {
+                        mod.need_caps = mod.need_caps | SPV_NEED_GROUP_NON_UNIFORM | SPV_NEED_GNU_BALLOT
+                        let sg = spv_const_u32(&tc, SPV_SCOPE_SUBGROUP)
+                        let bits = spv_alloc_id(&mod)
+                        let count = spv_alloc_id(&mod)
+                        spv_emit_op4(&mod.sec_fndef, SPV_OP_GROUP_NON_UNIFORM_BALLOT, spv_ty_v4u32(&tc), bits, sg, ctx.vreg_spv[inst.a])
+                        spv_emit_op5(&mod.sec_fndef, SPV_OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT, spv_ty_u32(&tc), count, sg, SPV_GROUP_OP_REDUCE, bits)
+                        spv_emit_op3(&mod.sec_fndef, SPV_OP_U_CONVERT, u64_t, ctx.vreg_spv[inst.dst], count)
+                    }
+                    k += 1
+                    continue
+                }
                 if mod.vk_ver < 11 { spv_die(&ctx, "subgroup operations (@subgroup_*, @barrier_subgroup) need Vulkan 1.1 or newer; build with --gpu=vulkan:1.1 or newer, or remove vulkan:1.0 from --gpu") }
                 mod.need_caps = mod.need_caps | SPV_NEED_GROUP_NON_UNIFORM
                 let sub = inst.imm
@@ -4333,6 +4413,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                     mod.need_caps = mod.need_caps | SPV_NEED_GNU_VOTE
                     spv_emit_op3(&mod.sec_fndef, SPV_OP_GROUP_NON_UNIFORM_ELECT, spv_ty_bool(&tc), ctx.vreg_spv[inst.dst], sg)
                 } else if sub == GPU_SGV_BALLOT {
+                    user_ballot = 1
                     mod.need_caps = mod.need_caps | SPV_NEED_GNU_BALLOT
                     let tmp = spv_alloc_id(&mod)
                     spv_emit_op4(&mod.sec_fndef, SPV_OP_GROUP_NON_UNIFORM_BALLOT, spv_ty_v4u32(&tc), tmp, sg, ctx.vreg_spv[inst.a])
@@ -4426,7 +4507,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
             }
 
             if op == IROp.GpuAtomicAS {
-                let guard = (ctx.trap_poison_var != 0)
+                let guard = spv_needs_poison_guard(has_poison, inst)
                 if guard {
                     let l_chk = spv_alloc_id(&mod); let l_go = spv_alloc_id(&mod)
                     let l_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
@@ -4476,7 +4557,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 var disp: i64 = 0
                 if op == IROp.Load { disp = inst.imm }
                 let is_sh = (op == IROp.GpuLoadAS && (inst.imm & 15) == AS_SHARED)
-                let need_guard = (ctx.trap_poison_var != 0) && (is_sh || (op == IROp.GpuLoadAS && (inst.imm & 15) == AS_GLOBAL))
+                let need_guard = spv_needs_poison_guard(has_poison, inst)
                 if need_guard {
                     let l_chk = spv_alloc_id(&mod); let l_go = spv_alloc_id(&mod)
                     let l_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
@@ -4526,7 +4607,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 var disp: i64 = 0
                 if op == IROp.Store { disp = inst.imm }
                 let is_sh = (op == IROp.GpuStoreAS && (inst.imm & 15) == AS_SHARED)
-                let need_guard = (ctx.trap_poison_var != 0) && (is_sh || (op == IROp.GpuStoreAS && (inst.imm & 15) == AS_GLOBAL))
+                let need_guard = spv_needs_poison_guard(has_poison, inst)
                 if need_guard {
                     let l_chk = spv_alloc_id(&mod); let l_go = spv_alloc_id(&mod)
                     let l_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
@@ -4558,23 +4639,39 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 continue
             }
 
-            if op == IROp.Memcpy {
-                var sw_done: i64 = 0
+            if op == IROp.Memcpy || op == IROp.Memzero {
+                var done: i64 = 0
                 if spv_ssbo_inst_splits(&ctx, has_poison, inst) != 0 {
-                    sw_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
+                    done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
                     trap_cursor += 1
                 }
-                spv_emit_memcpy(&ctx, inst.a, inst.b, inst.tid, inst.imm, sw_done)
-                k += 1
-                continue
-            }
-            if op == IROp.Memzero {
-                var sw_done: i64 = 0
-                if spv_ssbo_inst_splits(&ctx, has_poison, inst) != 0 {
-                    sw_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
-                    trap_cursor += 1
+                let guard = spv_copy_guard(&ctx, has_poison, inst)
+                var sw_done = done
+                var skip = done
+                if guard {
+                    // Nested tag switches need their own merge. The next IR block sees only the outer merge.
+                    sw_done = 0
+                    if ctx.vloc_is_local[inst.a] != 0u8 || ctx.vloc_is_priv[inst.a] != 0u8 { skip = spv_alloc_id(&mod) }
+                    let go = spv_alloc_id(&mod)
+                    let ok = spv_is_clean(&ctx)
+                    spv_emit_op2(&mod.sec_fndef, SPV_OP_SELECTION_MERGE, done, 0)
+                    spv_emit_op3(&mod.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, ok, go, skip)
+                    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, go)
+                    ctx.cur_spv_lbl = go
                 }
-                spv_emit_memzero(&ctx, inst.a, inst.imm, sw_done)
+                if op == IROp.Memcpy { spv_emit_memcpy(&ctx, inst.a, inst.b, inst.tid, inst.imm, sw_done) }
+                else { spv_emit_memzero(&ctx, inst.a, inst.imm, sw_done) }
+                if guard {
+                    spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, done)
+                    if skip != done {
+                        spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, skip)
+                        ctx.cur_spv_lbl = skip
+                        spv_emit_memzero(&ctx, inst.a, inst.imm, 0)
+                        spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, done)
+                    }
+                    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, done)
+                    ctx.cur_spv_lbl = done
+                }
                 k += 1
                 continue
             }
@@ -5244,7 +5341,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
     }
     blob.req_sg_size   = g_funcs[fi].gpu_subgroup_size
     blob.uses_coop_mat = (ctx.uses_coop_mat != 0 || (g_funcs[fi].gpu_req_cap_hi & GPU_CAP_HI_COOP_MATRIX_KHR) != 0u64) as i64
-    blob.uses_ballot   = ((mod.need_caps & SPV_NEED_GNU_BALLOT) != 0) as i64
+    blob.uses_ballot   = user_ballot
     blob.lds_bytes     = lds_bytes
     blob.byte_len      = out_buf.len
     blob.bytes         = mmap_alloc_buf(out_buf.len, 1)

@@ -1513,15 +1513,42 @@ fn gpu_vk_buf_unregister(st: *GpuRtState, addr: u64, vk_buf: u64) {
 }
 
 @allow(mem_all)
-fn gpu_vk_buf_lookup_entry(st: *const GpuRtState, addr: u64, out_base: *u64) -> u64 {
-    let pos = gpu_vk_buf_upper(st, addr) - 1
-    if pos < 0 { return 0u64 }
-    let e = &st.vk_bufs[pos]
-    if addr - e.addr < (e.byte_len as u64) {
-        if out_base != null { out_base[0] = e.addr }
-        return e.vk_buf
+// The original Vulkan registry now covers every device. Native entries have vk_buf = 0.
+// Indices are valid only until the next allocation or free.
+fn gpu_buf_teardown(st: *GpuRtState) {
+    if st.vk_bufs != null {
+        os_munmap_aligned(st.vk_bufs as *u8, st.vk_buf_cap * sizeof(GpuVkBufEntry), null as *u8)
+        st.vk_bufs = null as *GpuVkBufEntry
     }
-    return 0u64
+    st.vk_buf_cap = 0
+    st.vk_buf_cnt = 0
+}
+
+@allow(mem_all)
+fn gpu_buf_index(st: *const GpuRtState, addr: u64) -> i64 {
+    let pos = gpu_vk_buf_upper(st, addr) - 1
+    if pos < 0 || addr - st.vk_bufs[pos].addr >= (st.vk_bufs[pos].byte_len as u64) { return -1 }
+    return pos
+}
+
+@allow(mem_all)
+fn __ficsh_gpu_ptr_extent(q: *GpuQueue, p: u64, out: *u64) {
+    out[0] = 0u64
+    out[1] = 0u64
+    if q == null || q.state == null || p == 0u64 { return }
+    let st = q.state as *const GpuRtState
+    let pos = gpu_buf_index(st, p)
+    if pos < 0 { return }
+    out[0] = st.vk_bufs[pos].addr
+    out[1] = st.vk_bufs[pos].byte_len as u64
+}
+
+@allow(mem_all)
+fn gpu_vk_buf_lookup_entry(st: *const GpuRtState, addr: u64, out_base: *u64) -> u64 {
+    let pos = gpu_buf_index(st, addr)
+    if pos < 0 { return 0u64 }
+    if out_base != null { out_base[0] = st.vk_bufs[pos].addr }
+    return st.vk_bufs[pos].vk_buf
 }
 
 @allow(mem_all)
@@ -1917,12 +1944,7 @@ fn gpu_vk_teardown(st: *GpuRtState) {
     }
     st.vk_pipe_cap = 0
     st.vk_pipe_cnt = 0
-    if st.vk_bufs != null {
-        os_munmap_aligned(st.vk_bufs as *u8, st.vk_buf_cap * sizeof(GpuVkBufEntry), null as *u8)
-        st.vk_bufs = null as *GpuVkBufEntry
-    }
-    st.vk_buf_cap = 0
-    st.vk_buf_cnt = 0
+    gpu_buf_teardown(st)
 }
 
 @allow(mem_all)
@@ -3919,8 +3941,11 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
             }
             gpu_wr64(&pc_buf[0], 0, st.vk_stg_bda)
         } else {
-            if args_len > 0 && args_len <= 128 && args_ptr != null {
-                gpu_memcpy(&pc_buf[0], args_ptr, args_len)
+            // SSBO shaders derive strict extents from the descriptors and consume only the user prefix.
+            var copy_len = args_len
+            if is_ssbo && copy_len > pc_size { copy_len = pc_size }
+            if copy_len > 0 && copy_len <= 128 && args_ptr != null {
+                gpu_memcpy(&pc_buf[0], args_ptr, copy_len)
             }
             if trap_off >= 0 && trap_off + 8 <= 128 && !is_ssbo {
                 gpu_wr64(&pc_buf[0], trap_off, st.vk_trap_bda)
@@ -3968,6 +3993,13 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
                         sj += 1
                     }
                     if a_off1 + 8 <= 128 {
+                        // Strict SSBO shaders use OpArrayLength in words. Bits 6..7 of the
+                        // opaque tag carry the 0..3 padding bytes to subtract from the span.
+                        if (flags & 16u32) != 0u32 {
+                            let pos = gpu_buf_index(st, addr1)
+                            if pos < 0 { return GPU_ERR_LAUNCH }
+                            tag = tag | (((-st.vk_bufs[pos].byte_len) & 3) as u64) << 6u64
+                        }
                         gpu_wr64(&pc_buf[0], a_off1, (tag << 32u64) | (addr1 - vbases[si1]))
                     }
                 }
@@ -5553,6 +5585,7 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         fn_shut()
     }
 
+    if st.backend != GPU_BACKEND_VULKAN { gpu_buf_teardown(st) }
     os_munmap_aligned(st as *u8, sizeof(GpuRtState), null as *u8)
     dev.state = null as *u8
     dev.backend = GPU_BACKEND_NONE
@@ -5571,6 +5604,7 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> GpuBuf[T]
 
     if !gpu_is_valid(dev) || count <= 0 { return b }
     let esz = sizeof(T)
+    if esz <= 0 || count > (0x7ffffffffffffffc / esz) { return b }
     var blen = count * esz
     if blen <= 0 { return b }
     let st = dev.state as *GpuRtState
@@ -5578,7 +5612,8 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> GpuBuf[T]
     if st.backend == GPU_BACKEND_VULKAN {
         let usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
         var bda: u64 = 0u64
-        if gpu_vk_create_bda_buf(st, blen, usage, st.vk_dev_mem_idx, &b.vk_buf, &b.vk_mem, &bda) != GPU_OK {
+        // Vulkan 1.0/1.1 reads the buffer in whole words, including a subword tail.
+        if gpu_vk_create_bda_buf(st, (blen + 3) & ~3, usage, st.vk_dev_mem_idx, &b.vk_buf, &b.vk_mem, &bda) != GPU_OK {
             return b
         }
         b.dev_addr = bda
@@ -5608,6 +5643,17 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> GpuBuf[T]
         return b
     }
 
+    if st.backend != GPU_BACKEND_VULKAN && gpu_vk_buf_register(st, b.dev_addr, 0u64, blen) != GPU_OK {
+        if st.backend == GPU_BACKEND_AMD {
+            let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
+            fn_free(b.dev_addr as *u8)
+        } else {
+            let fn_mf = st.cu_MemFree as extern fn(u64) -> i32
+            fn_mf(b.dev_addr)
+        }
+        b.dev_addr = 0u64
+        return b
+    }
     b.state = dev.state
     b.count = count
     b.byte_len = blen
@@ -5619,9 +5665,9 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, buf: *GpuBuf[T]) {
     let _ = dev
     if buf == null || buf.state == null { return }
     let st = buf.state as *GpuRtState
+    gpu_vk_buf_unregister(st, buf.dev_addr, buf.vk_buf)
     if st.backend == GPU_BACKEND_VULKAN {
         if buf.vk_buf != 0u64 {
-            gpu_vk_buf_unregister(st, buf.dev_addr, buf.vk_buf)
             let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
             fn_db(st.vk_dev, buf.vk_buf, null as *const u8)
         }

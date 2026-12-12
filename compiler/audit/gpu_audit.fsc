@@ -112,22 +112,13 @@ fn gpu_audit_uni(u: *GpuUniformity, v: i64, use_bb: i64, depth: i64) -> bool {
     return false
 }
 
-fn gpu_audit_kernel_fn(fi: i64) {
-    gpu_fn_meta_ensure(fi + 1)
-    gpu_cfg_build(fi)
-    let bb_cnt = g_gcfg_bb_cnt
-    if bb_cnt <= 0 { return }
-
-    let f      = &g_funcs[fi]
-    let m      = &g_gpu_fn_meta[fi]
-    let start  = f.ir_start
-    let cnt    = f.ir_count
-    let vc     = f.vreg_count
-    let scnt   = f.slot_count
-    let sstart = f.slot_start
+// Also used before strict instrumentation, including with disabled diagnostics.
+fn gpu_divergent_control(fi: i64, bb_div_ctrl: *u8) {
+    let m = &g_gpu_fn_meta[fi]
+    let start = g_funcs[fi].ir_start
+    let vc = g_funcs[fi].vreg_count
     let has_div = (m.div_cnt == vc)
-
-    let bb_div_ctrl = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    let bb_cnt = g_gcfg_bb_cnt
     let vis_mark    = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
     let q_buf       = mmap_alloc_buf(bb_cnt + 4, sizeof(i64)) as *i64
     var b: i64 = 0
@@ -190,6 +181,29 @@ fn gpu_audit_kernel_fn(fi: i64) {
         }
         b += 1
     }
+
+    sys_munmap(q_buf as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
+    sys_munmap(vis_mark, align_up(bb_cnt + 4, 4096))
+}
+
+fn gpu_audit_kernel_fn(fi: i64) {
+    gpu_fn_meta_ensure(fi + 1)
+    gpu_cfg_build(fi)
+    let bb_cnt = g_gcfg_bb_cnt
+    if bb_cnt <= 0 { return }
+
+    let f      = &g_funcs[fi]
+    let m      = &g_gpu_fn_meta[fi]
+    let start  = f.ir_start
+    let cnt    = f.ir_count
+    let vc     = f.vreg_count
+    let scnt   = f.slot_count
+    let sstart = f.slot_start
+    let has_div = (m.div_cnt == vc)
+
+    let bb_div_ctrl = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
+    gpu_divergent_control(fi, bb_div_ctrl)
+    var b: i64 = 0
 
     // 2. Non-negative integer upper bounds (v_hi), constants (v_cval), and def_idx
     var vc_sz = vc + 1
@@ -347,7 +361,7 @@ fn gpu_audit_kernel_fn(fi: i64) {
                 }
             }
 
-            if op == IROp.BoundsTrap && inst.a >= 0 && inst.b >= 0 && inst.a < vc && inst.b < vc {
+            if op == IROp.BoundsTrap && gpu_trap_kind(inst) == GPU_TRAP_KIND_OOB && inst.a >= 0 && inst.b >= 0 && inst.a < vc && inst.b < vc {
                 var proved = false
                 if v_hi[inst.a] >= 0 && v_cval[inst.b] > 0 && v_hi[inst.a] < v_cval[inst.b] {
                     proved = true
@@ -401,6 +415,7 @@ fn gpu_audit_kernel_fn(fi: i64) {
         b += 1
     }
 
+    if g_mem_no_proof_elision == 0 && g_gpu_trap_mode != GPU_TRAP_OFF { gpu_prove_clean_loads(start, bb_cnt) }
     gpu_uniform_free(&ua)
     sys_munmap(sh_warned, align_up(scnt + 4, 4096))
     sys_munmap(sh_vslot as *u8, align_up(vc_sz * sizeof(i64), 4096))
@@ -408,8 +423,6 @@ fn gpu_audit_kernel_fn(fi: i64) {
     sys_munmap(def_idx as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(v_cval as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(v_hi as *u8, align_up(vc_sz * sizeof(i64), 4096))
-    sys_munmap(q_buf as *u8, align_up((bb_cnt + 4) * sizeof(i64), 4096))
-    sys_munmap(vis_mark, align_up(bb_cnt + 4, 4096))
     sys_munmap(bb_div_ctrl, align_up(bb_cnt + 4, 4096))
 }
 
@@ -430,4 +443,60 @@ fn gpu_audit_program() {
         }
         sys_exit(1)
     }
+}
+
+// A bound on the address alone does not suffice: poisoned reads must
+// contribute zero to later subgroup operations. Only elide read guards
+// if no active check reaches the load, including over a loop backedge.
+// Keep all guards on stores, read-modify-writes and collective operations.
+fn gpu_prove_clean_loads(start: i64, blocks: i64) {
+    let dirty = mmap_alloc_buf(blocks, 1)
+    let queue = mmap_alloc_buf(blocks, 8) as *i64
+    var tail: i64 = 0
+    var b: i64 = 0
+    while b < blocks {
+        var i = g_gcfg_bb_start[b]
+        while i < g_gcfg_bb_end[b] {
+            let t = &g_ir[start + i]
+            if t.op == IROp.NullTrap || t.op == IROp.GpuTrap ||
+               (t.op == IROp.BoundsTrap && (t.proof & PRF_GPU_BOUNDS_THREAD) == 0) {
+                dirty[b] = 1u8
+                queue[tail] = b
+                tail += 1
+                break
+            }
+            i += 1
+        }
+        b += 1
+    }
+    var head: i64 = 0
+    while head < tail {
+        b = queue[head]
+        head += 1
+        var j: i64 = 0
+        while j < g_gcfg_succ_cnt[b] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[b] + j]
+            if dirty[s] == 0u8 { queue[tail] = s; tail += 1 }
+            dirty[s] = 2u8
+            j += 1
+        }
+    }
+    b = 0
+    while b < blocks {
+        if dirty[b] != 2u8 {
+            var i = g_gcfg_bb_start[b]
+            while i < g_gcfg_bb_end[b] {
+                let t = &g_ir[start + i]
+                if t.op == IROp.NullTrap || t.op == IROp.GpuTrap ||
+                   (t.op == IROp.BoundsTrap && (t.proof & PRF_GPU_BOUNDS_THREAD) == 0) { break }
+                if t.op == IROp.GpuLoadAS || (t.op == IROp.GpuAtomicAS && (t.imm & 255) == GPU_ATM_LOAD) {
+                    t.proof = t.proof | PRF_GPU_NO_POISON
+                }
+                i += 1
+            }
+        }
+        b += 1
+    }
+    sys_munmap(dirty, align_up(blocks, 4096))
+    sys_munmap(queue as *u8, align_up(blocks * 8, 4096))
 }

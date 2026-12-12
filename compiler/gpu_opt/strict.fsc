@@ -1,0 +1,882 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - GPU --gpu-trap=strict instrumentation (allocation bounds)
+//
+// Adds an extent check before every global/shared memory access whose address is not already covered by a
+// dominating index BoundsTrap (the --gpu-trap=fast checks). The extent comes from the access's provenance root:
+//   *global T kernel parameter -> hidden (lo, span) kernel arguments filled by the host at launch
+//   @shared variable          -> [lea, lea + sizeof(var))
+//   []global slice             -> [ptr, ptr + len * esz)
+// Each range check is a BoundsTrap(off, lim) with kind 7 under BT_AUX_GPU_ONLY.
+// The second pass checks subgroup participation and reads of uninitialized @shared bytes.
+
+import core.config
+import core.mem_io
+import core.diag
+import core.diag_sink
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg as gpu_cfg
+import gpu_opt.opt_ssa
+import audit.gpu_audit
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const GSTR_R_UNKNOWN = 0
+const GSTR_R_PARAM   = 1
+const GSTR_R_SHARED  = 2
+const GSTR_R_SLICE   = 3
+const GSTR_R_NULL    = 4
+const GSTR_R_PHI     = 5
+
+
+fn gstr_vtid(fi: i64, v: i64) -> i64 {
+    let m = &g_gpu_fn_meta[fi]
+    if v >= 0 && v < m.vtid_cnt { return g_gpu_vreg_tid[m.vtid_start + v] }
+    return TID_I64
+}
+
+fn gstr_unwrap(v: i64, def_idx: *i64, vc: i64) -> i64 {
+    var cur = v
+    var g: i64 = 0
+    while cur >= 0 && cur < vc && g < 8 {
+        let di = def_idx[cur]
+        if di < 0 { break }
+        let op = g_ir[di].op
+        if op == IROp.Mov { cur = g_ir[di].a; g += 1 } else { break }
+    }
+    return cur
+}
+
+fn gstr_const(v: i64, def_idx: *i64, vc: i64, out: *i64) -> bool {
+    let u = gstr_unwrap(v, def_idx, vc)
+    if u < 0 || u >= vc || def_idx[u] < 0 { return false }
+    if g_ir[def_idx[u]].op != IROp.ConstI { return false }
+    *out = g_ir[def_idx[u]].imm
+    return true
+}
+
+// Provenance root of a pointer vreg. Returns the root kind; *base = root pointer vreg; *id = param index / slot / slice slot addr.
+fn gstr_root(fi: i64, v: i64, def_idx: *i64, vc: i64, base: *i64, id: *i64) -> i64 {
+    var cur = v
+    var steps: i64 = 0
+    while steps < 64 {
+        if cur < 0 || cur >= vc { return GSTR_R_UNKNOWN }
+        let di = def_idx[cur]
+        if di < 0 { return GSTR_R_UNKNOWN }
+        let inst = &g_ir[di]
+        let op = inst.op
+        if op == IROp.ConstI && inst.imm == 0 { *base = cur; return GSTR_R_NULL }
+        if op == IROp.GpuKernArgLoad {
+            if type_is_ptr(inst.tid) && type_addr_space(inst.tid) == AS_GLOBAL { *base = cur; *id = inst.imm; return GSTR_R_PARAM }
+            return GSTR_R_UNKNOWN
+        }
+        if op == IROp.GpuPhi { *base = cur; *id = g_funcs[fi].param_cnt + cur; return GSTR_R_PHI }
+        if op == IROp.GpuLeaShared { *base = cur; *id = inst.imm; return GSTR_R_SHARED }
+        if op == IROp.GpuLoadAS {
+            // Slice base: ptr field loaded from a private slot holding a []global / []shared slice
+            if (inst.imm & 15) == AS_PRIVATE && type_is_ptr(inst.tid) && inst.a >= 0 && inst.a < vc && def_idx[inst.a] >= 0 &&
+               g_ir[def_idx[inst.a]].op == IROp.LeaLocal {
+                let slot = g_ir[def_idx[inst.a]].imm
+                let stid = g_all_slots[g_funcs[fi].slot_start + slot].type_id
+                if type_is_slice(stid) { *base = cur; *id = inst.a; return GSTR_R_SLICE }
+            }
+            return GSTR_R_UNKNOWN
+        }
+        if op == IROp.Mov { cur = inst.a; steps += 1; continue }
+        if op == IROp.Cast {
+            if inst.a >= 0 && inst.a < vc && type_sizeof(gstr_vtid(fi, inst.a)) == 8 &&
+               type_sizeof(inst.tid) == 8 { cur = inst.a; steps += 1; continue }
+            return GSTR_R_UNKNOWN
+        }
+        if op == IROp.Add || op == IROp.Sub {
+            if inst.a >= 0 && inst.a < vc && type_is_ptr(gstr_vtid(fi, inst.a)) { cur = inst.a; steps += 1; continue }
+            if op == IROp.Add && inst.b >= 0 && inst.b < vc && type_is_ptr(gstr_vtid(fi, inst.b)) { cur = inst.b; steps += 1; continue }
+            // A byte displacement through a lossless pointer-to-u64 cast.
+            if inst.a >= 0 && inst.a < vc && type_sizeof(gstr_vtid(fi, inst.a)) == 8 { cur = inst.a; steps += 1; continue }
+            return GSTR_R_UNKNOWN
+        }
+        return GSTR_R_UNKNOWN
+    }
+    return GSTR_R_UNKNOWN
+}
+
+// Does a BoundsTrap(idx, len) dominating access (abb, apos) cover `addr` for `need` bytes?
+// addr = [Add(X, field_off) of] Add(B, scale(I)) with BoundsTrap(I, L) and L being B's element count.
+fn gstr_covered(fi: i64, addr: i64, need: i64, abb: i64, apos: i64, def_idx: *i64, vc: i64,
+                tr_k: *i64, tr_bb: *i64, tr_cnt: i64, depth: i64) -> bool {
+    if depth > 4 { return false }
+    let start = g_funcs[fi].ir_start
+    var a = gstr_unwrap(addr, def_idx, vc)
+    if a < 0 || a >= vc || def_idx[a] < 0 { return false }
+    var foff: i64 = 0
+    var d = &g_ir[def_idx[a]]
+    if d.op == IROp.Add {
+        var c: i64 = 0
+        if type_is_ptr(gstr_vtid(fi, d.a)) && gstr_const(d.b, def_idx, vc, &c) && c >= 0 {
+            // Field offset on top of an element address; keep it only if the base is itself an element address
+            let x = gstr_unwrap(d.a, def_idx, vc)
+            if x >= 0 && x < vc && def_idx[x] >= 0 && g_ir[def_idx[x]].op == IROp.Add {
+                foff = c
+                a = x
+                d = &g_ir[def_idx[a]]
+            }
+        }
+    }
+    if d.op != IROp.Add { return false }
+    var b_v = d.a
+    var o_v = d.b
+    if !type_is_ptr(gstr_vtid(fi, b_v)) { b_v = d.b; o_v = d.a }
+    if !type_is_ptr(gstr_vtid(fi, b_v)) { return false }
+    var esz: i64 = 1
+    var i_v = gstr_unwrap(o_v, def_idx, vc)
+    if i_v >= 0 && i_v < vc && def_idx[i_v] >= 0 {
+        let od = &g_ir[def_idx[i_v]]
+        var c: i64 = 0
+        if od.op == IROp.Shl && gstr_const(od.b, def_idx, vc, &c) && c >= 0 && c < 16 { esz = 1 << c; i_v = gstr_unwrap(od.a, def_idx, vc) }
+        else if od.op == IROp.Mul && gstr_const(od.b, def_idx, vc, &c) && c > 0 { esz = c; i_v = gstr_unwrap(od.a, def_idx, vc) }
+    }
+    if need <= 0 || need > esz || foff > esz - need { return false }
+    var i_c: i64 = 0
+    let i_is_c = gstr_const(i_v, def_idx, vc, &i_c)
+
+    var t: i64 = 0
+    while t < tr_cnt {
+        let tk = tr_k[t]
+        let tbb = tr_bb[t]
+        var dom = false
+        if tbb == abb { dom = tk < apos } else { dom = gpu_cfg_dom(tbb, abb) }
+        if dom {
+            let tr = &g_ir[start + tk]
+            let ta = gstr_unwrap(tr.a, def_idx, vc)
+            var t_c: i64 = 0
+            var same_idx = (ta == i_v)
+            if !same_idx && i_is_c && gstr_const(ta, def_idx, vc, &t_c) && t_c == i_c { same_idx = true }
+            if same_idx {
+                // The trap's len must be B's element count
+                var bb_ = gstr_unwrap(b_v, def_idx, vc)
+                if bb_ >= 0 && bb_ < vc && def_idx[bb_] >= 0 {
+                    let bd = &g_ir[def_idx[bb_]]
+                    var n: i64 = 0
+                    if gstr_const(tr.b, def_idx, vc, &n) && n > 0 && n <= 0x7fffffffffffffff / esz {
+                        if bd.op == IROp.GpuLeaShared {
+                            let stid = g_all_slots[g_funcs[fi].slot_start + bd.imm].type_id
+                            if n * esz <= type_sizeof(stid) { return true }
+                        } else if bd.op == IROp.Add {
+                            if gstr_covered(fi, bb_, n * esz, abb, apos, def_idx, vc, tr_k, tr_bb, tr_cnt, depth + 1) { return true }
+                        }
+                    } else if bd.op == IROp.GpuLoadAS && (bd.imm & 15) == AS_PRIVATE &&
+                              type_is_ptr(bd.tid) && type_sizeof(g_types[bd.tid].inner) == esz {
+                        // Slice: len = GpuLoadAS(Add(S, 8)) of the same slot address S
+                        let lu = gstr_unwrap(tr.b, def_idx, vc)
+                        if lu >= 0 && lu < vc && def_idx[lu] >= 0 {
+                            let ld = &g_ir[def_idx[lu]]
+                            if ld.op == IROp.GpuLoadAS && (ld.imm & 15) == AS_PRIVATE && ld.a >= 0 && ld.a < vc && def_idx[ld.a] >= 0 {
+                                let la = &g_ir[def_idx[ld.a]]
+                                var c8: i64 = 0
+                                if la.op == IROp.Add && la.a == bd.a && gstr_const(la.b, def_idx, vc, &c8) && c8 == 8 { return true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t += 1
+    }
+    return false
+}
+
+fn gstr_access(inst: *IRInst, out_as: *i64, out_sz: *i64) -> bool {
+    let op = inst.op
+    var as_: i64 = -1
+    var vt: i64 = inst.tid
+    if op == IROp.GpuLoadAS || op == IROp.GpuStoreAS || op == IROp.GpuLoadVecAS || op == IROp.GpuStoreVecAS { as_ = inst.imm & 15 }
+    else if op == IROp.GpuAtomicAS { as_ = (inst.imm >> 16) & 15 }
+    else { return false }
+    if as_ != AS_GLOBAL && as_ != AS_SHARED { return false }
+
+    var sz = type_sizeof(vt)
+    if sz < 1 { sz = 1 }
+    *out_as = as_
+    *out_sz = sz
+    return true
+}
+
+// Append hidden (lo, span) u64 kernel parameters after the user parameters, one pair per *global T parameter.
+fn gstr_add_hidden_params(fi: i64) -> i64 {
+    let pstart = g_funcs[fi].param_start
+    let pcnt   = g_funcs[fi].param_cnt
+    var nptr: i64 = 0
+    var pi: i64 = 0
+    while pi < pcnt {
+        let t = g_fn_params[pstart + pi].type_id
+        if type_is_ptr(t) && type_addr_space(t) == AS_GLOBAL { nptr += 1 }
+        pi += 1
+    }
+    if nptr == 0 { return 0 }
+    let nstart = g_fn_param_cnt
+    pi = 0
+    while pi < pcnt {
+        fn_param_push(g_fn_params[pstart + pi].name_hash, g_fn_params[pstart + pi].type_id)
+        pi += 1
+    }
+    var h: i64 = 0
+    while h < nptr * 2 {
+        fn_param_push(0u64, TID_U64)
+        h += 1
+    }
+    g_funcs[fi].param_start = nstart
+    g_funcs[fi].param_cnt = pcnt + nptr * 2
+    g_gpu_fn_meta[fi].strict_user_pcnt = pcnt
+    return nptr
+}
+
+fn gstr_emit(op: i64, dst: i64, a: i64, b: i64, imm: i64, tid: i64, line: i64, cur_vtid: *i64) -> i64 {
+    let i = ir_emit(op, dst, a, b, imm, tid)
+    g_ir[i].line = line
+    if dst >= 0 { cur_vtid[dst] = tid }
+    return i
+}
+
+// A copy has up to two external sides. A cooperative multiply has four
+// matrices with the same stride in elements (two f16 and two f32).
+struct GstrRange {
+    addr: i64,
+    root: i64,
+    id: i64,
+    kind: i64,
+    size: i64,
+    stride: i64,
+}
+
+fn gstr_unknown(fi: i64, line: i64) {
+    let file = g_funcs[fi].file
+    let msg = "--gpu-trap=strict cannot check this access through a pointer of unknown origin; derive the pointer from a kernel parameter or an @shared variable"
+    if g_diag_json != 0 {
+        diag_json("warning", "gpu_pointer_origin", file, line, 0, line, 0, msg)
+        print_cstr("}\n")
+    } else {
+        eprint_cstr("ficshc warning ["); eprint_cstr(file); eprint_cstr(":")
+        eprint_i64(line); eprint_cstr("]: "); eprint_cstr(msg); eprint_cstr("\n")
+    }
+}
+
+fn gstr_u64(c: *GstrBuilder, n: i64) -> i64 {
+    return gstr_value(c, IROp.ConstI, TID_U64, -1, -1, n)
+}
+
+// Subtract in unsigned bytes, so an address below lo fails too. Never
+// underflow the exclusive upper bound for an allocation shorter than size.
+fn gstr_range(c: *GstrBuilder, fi: i64, r: *GstrRange, lo: *i64, span: *i64, lengths: *i64) {
+    var base = r.root
+    var bytes: i64 = -1
+    if r.kind == GSTR_R_PARAM || r.kind == GSTR_R_PHI {
+        base = lo[r.id]
+        bytes = span[r.id]
+    } else if r.kind == GSTR_R_SLICE {
+        bytes = lengths[r.root]
+    } else if r.kind == GSTR_R_NULL {
+        base = gstr_u64(c, 0)
+        bytes = base
+    }
+    let off = gstr_value(c, IROp.Sub, TID_U64, r.addr, base, 0)
+    var limit: i64 = -1
+    if r.kind == GSTR_R_SHARED && r.stride < 0 {
+        let extent = type_sizeof(g_all_slots[g_funcs[fi].slot_start + r.id].type_id)
+        var bound = extent - r.size + 1
+        if bound < 0 { bound = 0 }
+        limit = gstr_u64(c, bound)
+    } else {
+        var tail: i64 = -1
+        if r.stride >= 0 {
+            // Last element is at (15 * stride + 15), inclusive.
+            let stride = gstr_value(c, IROp.Cast, TID_U64, r.stride, -1, TID_U32)
+            let rows = gstr_value(c, IROp.Mul, TID_U64, stride, gstr_u64(c, 15 * r.size), 0)
+            tail = gstr_value(c, IROp.Add, TID_U64, rows, gstr_u64(c, 16 * r.size - 1), 0)
+        } else {
+            tail = gstr_u64(c, r.size - 1)
+        }
+        if r.kind == GSTR_R_SHARED { bytes = gstr_u64(c, type_sizeof(g_all_slots[g_funcs[fi].slot_start + r.id].type_id)) }
+        let diff = gstr_value(c, IROp.Sub, TID_U64, bytes, tail, 0)
+        let fits = gstr_value(c, IROp.UGe, TID_BOOL, bytes, tail, 0)
+        let zero = gstr_u64(c, 0)
+        limit = gstr_value(c, IROp.Select, TID_U64, fits, diff, 0)
+        g_ir[g_ir_cnt - 1].aux = zero
+    }
+    let i = ir_emit(IROp.BoundsTrap, -1, off, limit, c.line, TID_VOID)
+    g_ir[i].line = c.line
+    g_ir[i].aux = GPU_TRAP_KIND_PTR_RANGE | BT_AUX_GPU_ONLY
+}
+
+fn gstr_slice_span(c: *GstrBuilder, cp: *IRInst) -> i64 {
+    let width = type_sizeof(g_types[cp.tid].inner)
+    let la = gstr_value(c, IROp.Add, c.types[cp.a], cp.a, gstr_u64(c, 8), 0)
+    let len = gstr_value(c, IROp.GpuLoadAS, TID_U64, la, -1, AS_PRIVATE)
+    let bytes = gstr_value(c, IROp.Mul, TID_U64, len, gstr_u64(c, width), 0)
+    let zero = gstr_u64(c, 0)
+    let nonnull = gstr_value(c, IROp.Ne, TID_BOOL, cp.dst, zero, 0)
+    let span = gstr_value(c, IROp.Select, TID_U64, nonnull, bytes, 0)
+    g_ir[g_ir_cnt - 1].aux = zero
+    return span
+}
+
+// Preserve provenance when a pointer is selected by control flow. Only
+// parameter- or slice-rooted phis are eligible. Parallel phis for both extent words
+// take the exact same incoming edges, before any pointer arithmetic.
+fn gstr_phi_params(fi: i64, v: i64, defs: *i64, vc: i64, seen: *u8, lengths: *i64, depth: i64) -> bool {
+    if seen[v] != 0u8 { return seen[v] == 2u8 }
+    if depth >= 64 { return false }
+    seen[v] = 1u8
+    let phi = &g_ir[defs[v]]
+    var j: i64 = 0
+    while j < phi.aux {
+        var root: i64 = -1
+        var id: i64 = -1
+        let kind = gstr_root(fi, g_gpu_phi_args[phi.imm + j].val_vreg, defs, vc, &root, &id)
+        if kind == GSTR_R_SLICE { lengths[root] = -2 }
+        else if kind != GSTR_R_PARAM && (kind != GSTR_R_PHI || !gstr_phi_params(fi, root, defs, vc, seen, lengths, depth + 1)) { return false }
+        j += 1
+    }
+    seen[v] = 2u8
+    return true
+}
+
+fn gstr_extent_phi(c: *GstrBuilder, fi: i64, phi: *IRInst, defs: *i64, vc: i64, values: *i64) {
+    let args = gpu_phi_arg_alloc(phi.aux)
+    var j: i64 = 0
+    while j < phi.aux {
+        var root: i64 = -1
+        var id: i64 = -1
+        let pa = &g_gpu_phi_args[phi.imm + j]
+        let kind = gstr_root(fi, pa.val_vreg, defs, vc, &root, &id)
+        if kind == GSTR_R_SLICE { id = g_funcs[fi].param_cnt + root }
+        g_gpu_phi_args[args + j] = GpuPhiArg { pred_lbl: pa.pred_lbl, val_vreg: values[id] }
+        j += 1
+    }
+    let v = values[g_funcs[fi].param_cnt + phi.dst]
+    let idx = gstr_emit(IROp.GpuPhi, v, -1, -1, args, TID_U64, c.line, c.types)
+    g_ir[idx].aux = phi.aux
+}
+
+fn gpu_strict_fn(fi: i64) -> bool {
+    if g_funcs[fi].no_bounds != 0 { return false }
+    gpu_cfg_build(fi)
+    if g_gcfg_bb_cnt <= 0 { return false }
+    let start = g_funcs[fi].ir_start
+    let cnt = g_funcs[fi].ir_count
+    let vc = g_funcs[fi].vreg_count
+    let pc = g_funcs[fi].param_cnt
+    // Every target-specific variant has to agree on the host argument layout.
+    let hidden = gstr_add_hidden_params(fi)
+    let slots = g_funcs[fi].param_cnt + vc + 1
+    let phis = mmap_alloc_buf(vc + 1, 1)
+    let defs = mmap_alloc_buf(vc + 1, 8) as *i64
+    let traps = mmap_alloc_buf(cnt + 1, 8) as *i64
+    let tr_bb = mmap_alloc_buf(cnt + 1, 8) as *i64
+    let ranges = mmap_alloc_buf(cnt * 4 + 1, sizeof(GstrRange)) as *GstrRange
+    let lengths = mmap_alloc_buf(vc + 1, 8) as *i64
+    var v: i64 = 0
+    while v < vc { defs[v] = -1; lengths[v] = -1; v += 1 }
+    var b: i64 = 0
+    var nt: i64 = 0
+    while b < g_gcfg_bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        while k < g_gcfg_bb_end[b] {
+            let inst = &g_ir[start + k]
+            if inst_has_vreg_dst(inst.op) && inst.dst >= 0 && inst.dst < vc { defs[inst.dst] = start + k }
+            if inst.op == IROp.BoundsTrap { traps[nt] = k; tr_bb[nt] = b; nt += 1 }
+            k += 1
+        }
+        b += 1
+    }
+    var changed = false
+    b = 0
+    while b < g_gcfg_bb_cnt {
+        var k = g_gcfg_bb_start[b]
+        var matrix: i64 = -1
+        while k < g_gcfg_bb_end[b] {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.GpuCoopMmaArgs { matrix = start + k }
+            if (inst.proof & PRF_GPU_NO_BOUNDS) != 0 { k += 1; continue }
+            var sides: i64 = 0
+            var size: i64 = 0
+            var space: i64 = 0
+            if gstr_access(inst, &space, &size) { sides = 1 }
+            else if inst.op == IROp.Memcpy || inst.op == IROp.Memzero {
+                size = inst.imm
+                if size > 0 { sides = 1; if inst.op == IROp.Memcpy { sides = 2 } }
+            } else if inst.op == IROp.GpuCoopMma && matrix >= 0 { sides = 4 }
+            var j: i64 = 0
+            while j < sides {
+                let r = &ranges[k * 4 + j]
+                r.addr = inst.a
+                if j == 1 { r.addr = inst.b }
+                r.size = size
+                r.stride = -1
+                if sides == 4 {
+                    r.stride = g_ir[matrix].b
+                    r.size = 2
+                    if j >= 2 { r.size = 4 }
+                    if j == 2 { r.addr = inst.aux }
+                    if j == 3 { r.addr = g_ir[matrix].a }
+                }
+                j += 1
+                if r.addr < 0 || r.addr >= vc { continue }
+                if space == 0 && sides != 4 {
+                    let tid = gstr_vtid(fi, r.addr)
+                    if !type_is_ptr(tid) || (type_addr_space(tid) != AS_GLOBAL && type_addr_space(tid) != AS_SHARED) { continue }
+                }
+                if r.stride < 0 && gstr_covered(fi, r.addr, size, b, k, defs, vc, traps, tr_bb, nt, 0) { continue }
+                r.kind = gstr_root(fi, r.addr, defs, vc, &r.root, &r.id)
+                if r.kind == GSTR_R_PHI && !gstr_phi_params(fi, r.root, defs, vc, phis, lengths, 0) { r.kind = GSTR_R_UNKNOWN }
+                if r.kind == GSTR_R_UNKNOWN { gstr_unknown(fi, inst.line); continue }
+                if r.kind == GSTR_R_SLICE { lengths[r.root] = -2 }
+                changed = true
+            }
+            k += 1
+        }
+        b += 1
+    }
+
+    if changed {
+        var c: GstrBuilder
+        c.vc = vc
+        c.cap = 3 * vc + 64
+        c.types = mmap_alloc_buf(c.cap, 8) as *i64
+        v = 0
+        while v < vc { c.types[v] = gstr_vtid(fi, v); v += 1 }
+        let lo = mmap_alloc_buf(slots, 8) as *i64
+        let span = mmap_alloc_buf(slots, 8) as *i64
+        let ns = g_ir_cnt
+        var k: i64 = 0
+        // Reserve phi results first: predecessors can appear later in layout.
+        v = 0
+        while v < vc {
+            if lengths[v] == -2 {
+                lo[g_funcs[fi].param_cnt + v] = v
+                span[g_funcs[fi].param_cnt + v] = c.vc
+                lengths[v] = c.vc
+                c.vc += 1
+            }
+            if phis[v] == 2u8 {
+                lo[g_funcs[fi].param_cnt + v] = c.vc
+                span[g_funcs[fi].param_cnt + v] = c.vc + 1
+                c.vc += 2
+            }
+            v += 1
+        }
+        var entry = true
+        while k < cnt {
+            var inst = g_ir[start + k]
+            c.line = inst.line
+            var j: i64 = 0
+            while j < 4 {
+                let r = &ranges[k * 4 + j]
+                if r.kind != GSTR_R_UNKNOWN { gstr_range(&c, fi, r, lo, span, lengths) }
+                j += 1
+            }
+            ir_emit_copy(&inst)
+            if inst.op == IROp.GpuPhi && phis[inst.dst] == 2u8 {
+                gstr_extent_phi(&c, fi, &inst, defs, vc, lo)
+                gstr_extent_phi(&c, fi, &inst, defs, vc, span)
+            }
+            if entry && inst.op == IROp.Label {
+                entry = false
+                var pi: i64 = 0
+                var hi = pc
+                while hidden > 0 && pi < pc {
+                    let tid = g_fn_params[g_funcs[fi].param_start + pi].type_id
+                    if type_is_ptr(tid) && type_addr_space(tid) == AS_GLOBAL {
+                        lo[pi] = gstr_value(&c, IROp.GpuKernArgLoad, TID_U64, -1, -1, hi)
+                        g_ir[g_ir_cnt - 1].aux = pi
+                        span[pi] = gstr_value(&c, IROp.GpuKernArgLoad, TID_U64, -1, -1, hi + 1)
+                        g_ir[g_ir_cnt - 1].aux = pi
+                        hi += 2
+                    }
+                    pi += 1
+                }
+            }
+            if inst.op == IROp.GpuLoadAS && inst.dst >= 0 && lengths[inst.dst] >= 0 {
+                let len = gstr_slice_span(&c, &inst)
+                gstr_emit(IROp.Mov, lengths[inst.dst], len, -1, 0, TID_U64, c.line, c.types)
+            }
+            k += 1
+        }
+        g_funcs[fi].vreg_count = c.vc
+        ir_install_rebuilt(fi, ns)
+        ir_reclaim_old()
+        gopt_append_vreg_tid(fi, c.vc, c.types)
+        sys_munmap(c.types as *u8, align_up(c.cap * 8, 4096))
+        sys_munmap(lo as *u8, align_up(slots * 8, 4096))
+        sys_munmap(span as *u8, align_up(slots * 8, 4096))
+    }
+    sys_munmap(defs as *u8, align_up((vc + 1) * 8, 4096))
+    sys_munmap(traps as *u8, align_up((cnt + 1) * 8, 4096))
+    sys_munmap(tr_bb as *u8, align_up((cnt + 1) * 8, 4096))
+    sys_munmap(ranges as *u8, align_up((cnt * 4 + 1) * sizeof(GstrRange), 4096))
+    sys_munmap(phis, align_up(vc + 1, 4096))
+    sys_munmap(lengths as *u8, align_up((vc + 1) * 8, 4096))
+    return changed
+}
+
+// P2 and P3 run on the same SSA as the pointer checks. Build the shadow access
+// *after* a range trap, so poison also suppresses an out-of-bounds shadow access.
+struct GstrBuilder {
+    vc: i64,
+    cap: i64,
+    types: *i64,
+    line: i64,
+    ptr: i64,
+    shadow: i64,
+}
+
+fn gstr_value(c: *GstrBuilder, op: i64, tid: i64, a: i64, b: i64, imm: i64) -> i64 {
+    let v = c.vc
+    if v >= c.cap {
+        c.types = mmap_grow_buf(c.types as *u8, c.cap, sizeof(i64), v + 1, &c.cap) as *i64
+    }
+    c.vc += 1
+    gstr_emit(op, v, a, b, imm, tid, c.line, c.types)
+    return v
+}
+
+fn gstr_u32(c: *GstrBuilder, n: i64) -> i64 {
+    return gstr_value(c, IROp.ConstI, TID_U32, -1, -1, n)
+}
+
+fn gstr_binary(c: *GstrBuilder, op: i64, a: i64, b: i64) -> i64 {
+    return gstr_value(c, op, TID_U32, a, b, 0)
+}
+
+fn gstr_check(c: *GstrBuilder, bad: i64, kind: i64) {
+    let one = gstr_value(c, IROp.ConstI, c.types[bad], -1, -1, 1)
+    let i = ir_emit(IROp.BoundsTrap, -1, bad, one, c.line, TID_VOID)
+    g_ir[i].line = c.line
+    g_ir[i].aux = kind | BT_AUX_GPU_ONLY
+}
+
+fn gstr_ballot(c: *GstrBuilder) -> i64 {
+    let yes = gstr_value(c, IROp.ConstI, TID_BOOL, -1, -1, 1)
+    let mask = gstr_value(c, IROp.GpuSubgroupVote, TID_U64, yes, -1, GPU_SGV_BALLOT)
+    g_ir[g_ir_cnt - 1].aux = BT_AUX_GPU_ONLY
+    return mask
+}
+
+// The shadow is an ordinary shared u32 array as far as all four backends are concerned.
+// is_shared = 2 distinguishes compiler storage for the K4 limit diagnostic.
+fn gstr_shadow_slot(fi: i64, words: i64) -> i64 {
+    let f = &g_funcs[fi]
+    let n = f.slot_count
+    let start = g_all_slot_cnt
+    all_slots_ensure_cap(start + n + 1)
+    var i: i64 = 0
+    while i < n {
+        g_all_slots[start + i] = g_all_slots[f.slot_start + i]
+        i += 1
+    }
+    var slot: LocalSlot
+    slot.type_id = type_make_array(TID_U32, words)
+    slot.addr_taken = 1
+    slot.home_vreg = -1
+    slot.is_shared = 2
+    g_all_slots[start + n] = slot
+    g_all_slot_cnt += n + 1
+    f.slot_start = start
+    f.slot_count = n + 1
+    return n
+}
+
+fn gstr_word(c: *GstrBuilder, word: i64) -> i64 {
+    let bytes = gstr_binary(c, IROp.Shl, word, gstr_u32(c, 2))
+    let off = gstr_value(c, IROp.Cast, TID_U64, bytes, -1, TID_U32)
+    return gstr_value(c, IROp.Add, c.ptr, c.shadow, off, 0)
+}
+
+// Cooperative clear: each word has exactly one writer. Split the entry before
+// the original first label so all original predecessor labels remain valid.
+fn gstr_clear(c: *GstrBuilder, fi: i64, words: i64) {
+    let first = g_funcs[fi].label_count
+    let head = first + 1
+    let body = first + 2
+    let done = first + 3
+    g_funcs[fi].label_count += 4
+    ir_emit(IROp.Label, first, -1, -1, 0, TID_VOID)
+    c.ptr = type_make_ptr_as(TID_U32, 0, AS_SHARED)
+    c.shadow = gstr_value(c, IROp.GpuLeaShared, c.ptr, -1, -1, gstr_shadow_slot(fi, words))
+    let lid = gstr_value(c, IROp.GpuWorkitemId, TID_U32, -1, -1, GPU_WID_LOCAL_LINEAR)
+    var stride = g_funcs[fi].gpu_wg_x * g_funcs[fi].gpu_wg_y * g_funcs[fi].gpu_wg_z
+    var step: i64 = -1
+    if stride > 0 {
+        step = gstr_u32(c, stride)
+    } else {
+        let x = gstr_value(c, IROp.GpuWorkitemId, TID_U32, -1, -1, GPU_WID_WG_SIZE_X)
+        let y = gstr_value(c, IROp.GpuWorkitemId, TID_U32, -1, -1, GPU_WID_WG_SIZE_Y)
+        let z = gstr_value(c, IROp.GpuWorkitemId, TID_U32, -1, -1, GPU_WID_WG_SIZE_Z)
+        step = gstr_binary(c, IROp.Mul, gstr_binary(c, IROp.Mul, x, y), z)
+    }
+    let end = gstr_u32(c, words)
+    let zero = gstr_u32(c, 0)
+    ir_emit(IROp.Jmp, -1, -1, -1, head, TID_VOID)
+    ir_emit(IROp.Label, head, -1, -1, 0, TID_VOID)
+    let pa = gpu_phi_arg_alloc(2)
+    let ix = gstr_value(c, IROp.GpuPhi, TID_U32, -1, -1, pa)
+    g_ir[g_ir_cnt - 1].aux = 2
+    let more = gstr_value(c, IROp.ULt, TID_BOOL, ix, end, 0)
+    ir_emit(IROp.BrZ, -1, more, -1, done, TID_VOID)
+    ir_emit(IROp.Label, body, -1, -1, 0, TID_VOID)
+    let p = gstr_word(c, ix)
+    let clear = ir_emit(IROp.GpuStoreAS, -1, p, zero, AS_SHARED, TID_U32)
+    g_ir[clear].proof = PRF_GPU_SHADOW
+    let next = gstr_binary(c, IROp.Add, ix, step)
+    g_gpu_phi_args[pa] = GpuPhiArg { pred_lbl: first, val_vreg: lid }
+    g_gpu_phi_args[pa + 1] = GpuPhiArg { pred_lbl: body, val_vreg: next }
+    ir_emit(IROp.Jmp, -1, -1, -1, head, TID_VOID)
+    ir_emit(IROp.Label, done, -1, -1, 0, TID_VOID)
+    let sync = ir_emit(IROp.GpuBarrier, -1, -1, -1, GPU_SCOPE_WORKGROUP | (GPU_MEM_SHARED << 8), TID_VOID)
+    g_ir[sync].proof = PRF_GPU_SHADOW
+    ir_emit(IROp.Jmp, -1, -1, -1, g_gcfg_bb_lbl[0], TID_VOID)
+}
+
+fn gstr_bits(c: *GstrBuilder, word: i64, mask: i64, write: bool) -> i64 {
+    let p = gstr_word(c, word)
+    var sub = GPU_ATM_LOAD
+    var arg: i64 = -1
+    if write { sub = GPU_ATM_OR; arg = mask }
+    let imm = sub | (GPU_SCOPE_WORKGROUP << 12) | (AS_SHARED << 16)
+    let old = gstr_value(c, IROp.GpuAtomicAS, TID_U32, p, arg, imm)
+    g_ir[g_ir_cnt - 1].aux = -1
+    g_ir[g_ir_cnt - 1].proof = PRF_GPU_SHADOW
+    if write { return -1 }
+    return gstr_binary(c, IROp.Xor, gstr_binary(c, IROp.And, old, mask), mask)
+}
+
+// One bit per byte. The bit range can straddle words, even for a narrow
+// access through a cast. The high word equals the low word when no carry
+// occurred, so the zero high mask never causes an out-of-range load.
+fn gstr_shadow_access(c: *GstrBuilder, addr: i64, base: i64, first: i64, size: i64, write: bool) {
+    let delta = gstr_value(c, IROp.Sub, TID_U64, addr, base, 0)
+    let off = gstr_value(c, IROp.Cast, TID_U32, delta, -1, TID_U64)
+    var k: i64 = 0
+    while k < size {
+        var n = size - k
+        if n > 32 { n = 32 }
+        let start = gstr_binary(c, IROp.Add, off, gstr_u32(c, first * 32 + k))
+        let shift = gstr_binary(c, IROp.And, start, gstr_u32(c, 31))
+        let bits = gstr_value(c, IROp.ConstI, TID_U64, -1, -1, (1 << n) - 1)
+        let range = gstr_value(c, IROp.Shl, TID_U64, bits, shift, 0)
+        let lo = gstr_value(c, IROp.Cast, TID_U32, range, -1, TID_U64)
+        let w0 = gstr_binary(c, IROp.Shr, start, gstr_u32(c, 5))
+        var missing = gstr_bits(c, w0, lo, write)
+        if n > 1 {
+            let upper = gstr_value(c, IROp.Shr, TID_U64, range, gstr_u32(c, 32), 0)
+            let hi = gstr_value(c, IROp.Cast, TID_U32, upper, -1, TID_U64)
+            let last = gstr_binary(c, IROp.Add, start, gstr_u32(c, n - 1))
+            let w1 = gstr_binary(c, IROp.Shr, last, gstr_u32(c, 5))
+            let m1 = gstr_bits(c, w1, hi, write)
+            if !write { missing = gstr_binary(c, IROp.Or, missing, m1) }
+        }
+        if !write { gstr_check(c, missing, GPU_TRAP_KIND_UNINIT) }
+        k += n
+    }
+}
+
+// A fixed workgroup writes every byte by the unconditional pattern
+// shared[local_linear_id] = ... . Restrict the proof to one straight-line
+// entry region ending in a workgroup barrier. Every other case uses bits.
+fn gstr_full_store(fi: i64, addr: i64, root: i64, size: i64, extent: i64, defs: *i64, vc: i64) -> bool {
+    let f = &g_funcs[fi]
+    let lanes = f.gpu_wg_x * f.gpu_wg_y * f.gpu_wg_z
+    if lanes < 1 || lanes * size != extent { return false }
+    let d = &g_ir[defs[addr]]
+    if d.op != IROp.Add || d.a != root || d.b < 0 || defs[d.b] < 0 { return false }
+    var v = d.b
+    if size > 1 {
+        let scaled = &g_ir[defs[v]]
+        var stride: i64 = 0
+        if scaled.op != IROp.Mul || !gstr_const(scaled.b, defs, vc, &stride) || stride != size { return false }
+        v = scaled.a
+    }
+    if v < 0 || defs[v] < 0 { return false }
+    let index = &g_ir[defs[v]]
+    if index.op == IROp.Cast && index.imm == TID_U32 && type_sizeof(index.tid) == 8 { v = index.a }
+    if v < 0 || defs[v] < 0 { return false }
+    let id = &g_ir[defs[v]]
+    return id.op == IROp.GpuWorkitemId && (id.imm == GPU_WID_LOCAL_LINEAR || (id.imm == GPU_WID_LOCAL_X && lanes == f.gpu_wg_x))
+}
+
+struct GstrShared {
+    root: i64,
+    slot: i64,
+    size: i64,
+    check: bool,
+    write: bool,
+    barrier: bool,
+}
+
+fn gpu_strict_shared_fn(fi: i64) -> bool {
+    gpu_cfg_build(fi)
+    let f = &g_funcs[fi]
+    let blocks = g_gcfg_bb_cnt
+    if blocks <= 0 { return false }
+    let start = f.ir_start
+    let count = f.ir_count
+    let sc = f.slot_count
+    let vc = f.vreg_count
+    let div = mmap_alloc_buf(blocks + 4, 1)
+    gpu_divergent_control(fi, div)
+    let defs = mmap_alloc_buf(vc + 1, 8) as *i64
+    let full = mmap_alloc_buf(sc + 1, 1)
+    let first = mmap_alloc_buf(sc + 1, 8) as *i64
+    let info = mmap_alloc_buf(count + 1, sizeof(GstrShared)) as *GstrShared
+    var i: i64 = 0
+    while i < vc { defs[i] = -1; i += 1 }
+    i = 0
+    while i < sc { first[i] = -1; i += 1 }
+    i = 0
+    while i < count {
+        let inst = &g_ir[start + i]
+        if inst_has_vreg_dst(inst.op) && inst.dst >= 0 && inst.dst < vc { defs[inst.dst] = start + i }
+        i += 1
+    }
+    var words: i64 = 0
+    var vote = false
+    var b: i64 = 0
+    while b < blocks {
+        i = g_gcfg_bb_start[b]
+        while i < g_gcfg_bb_end[b] {
+            let inst = &g_ir[start + i]
+            let t = &info[i]
+            var space: i64 = 0
+            if inst.op == IROp.GpuBarrier && (inst.imm & 15) == GPU_SCOPE_WORKGROUP {
+                if div[b] != 0u8 { vote = true; t.barrier = true }
+                if b == 0 {
+                    var s: i64 = 0
+                    while s < sc {
+                        if full[s] == 1u8 { full[s] = 2u8 }
+                        s += 1
+                    }
+                }
+            } else if gstr_access(inst, &space, &t.size) && space == AS_SHARED &&
+                      gstr_root(fi, inst.a, defs, vc, &t.root, &t.slot) == GSTR_R_SHARED {
+                let s = t.slot
+                let extent = type_sizeof(g_all_slots[f.slot_start + s].type_id)
+                let sub = inst.imm & 255
+                t.write = inst.op == IROp.GpuStoreAS || inst.op == IROp.GpuStoreVecAS ||
+                          (inst.op == IROp.GpuAtomicAS && sub == GPU_ATM_STORE)
+                if t.write {
+                    if b == 0 && g_mem_no_proof_elision == 0 && full[s] == 0u8 &&
+                       gstr_full_store(fi, inst.a, t.root, t.size, extent, defs, vc) { full[s] = 1u8 }
+                } else if full[s] == 2u8 {
+                    inst.proof = inst.proof | PRF_GPU_SHARED_INIT
+                } else {
+                    // A read-modify-write reads the old value; the bits must already be set.
+                    t.check = true
+                    if first[s] < 0 {
+                        first[s] = words
+                        words += (extent + 31) / 32
+                    }
+                }
+            }
+            i += 1
+        }
+        b += 1
+    }
+
+    if vote || words > 0 {
+        var c: GstrBuilder
+        c.vc = vc
+        c.cap = vc + 64
+        c.types = mmap_alloc_buf(c.cap, 8) as *i64
+        i = 0
+        while i < vc { c.types[i] = gstr_vtid(fi, i); i += 1 }
+        let ns = g_ir_cnt
+        if words > 0 { gstr_clear(&c, fi, words) }
+        var entry: i64 = -1
+        let old_labels = f.label_count
+        let last = mmap_alloc_buf(old_labels + 1, 8) as *i64
+        var label: i64 = -1
+        i = 0
+        while i < count {
+            var inst = g_ir[start + i]
+            let t = &info[i]
+            c.line = inst.line
+            if inst.op == IROp.Label { label = inst.dst }
+            if vote && entry < 0 && inst.op == IROp.Label {
+                ir_emit_copy(&inst)
+                entry = gstr_ballot(&c)
+                i += 1
+                continue
+            }
+            if t.barrier {
+                let now = gstr_ballot(&c)
+                let diff = gstr_value(&c, IROp.Xor, TID_U64, entry, now, 0)
+                gstr_check(&c, diff, GPU_TRAP_KIND_BARRIER)
+                // A partial subgroup must not wait for lanes which took the other path.
+                // This cannot detect a whole absent subgroup.
+                let run = f.label_count
+                let join = run + 1
+                f.label_count += 2
+                let zero = gstr_value(&c, IROp.ConstI, TID_U64, -1, -1, 0)
+                let all = gstr_value(&c, IROp.Eq, TID_BOOL, diff, zero, 0)
+                ir_emit(IROp.BrZ, -1, all, -1, join, TID_VOID)
+                ir_emit(IROp.Label, run, -1, -1, 0, TID_VOID)
+                ir_emit_copy(&inst)
+                ir_emit(IROp.Jmp, -1, -1, -1, join, TID_VOID)
+                ir_emit(IROp.Label, join, -1, -1, 0, TID_VOID)
+                last[label] = join
+                i += 1
+                continue
+            }
+            if t.check || (t.write && first[t.slot] >= 0) {
+                gstr_shadow_access(&c, inst.a, t.root, first[t.slot], t.size, t.write)
+            }
+            ir_emit_copy(&inst)
+            i += 1
+        }
+        // Splitting a block moves its outgoing edges to the last join.
+        if vote {
+            i = ns
+            while i < g_ir_cnt {
+                let phi = &g_ir[i]
+                if phi.op == IROp.GpuPhi {
+                    var j: i64 = 0
+                    while j < phi.aux {
+                        let arg = &g_gpu_phi_args[phi.imm + j]
+                        let pred = arg.pred_lbl
+                        if pred >= 0 && pred < old_labels && last[pred] != 0 { arg.pred_lbl = last[pred] }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        sys_munmap(last as *u8, align_up((old_labels + 1) * 8, 4096))
+        f.vreg_count = c.vc
+        ir_install_rebuilt(fi, ns)
+        ir_reclaim_old()
+        gopt_append_vreg_tid(fi, c.vc, c.types)
+        sys_munmap(c.types as *u8, align_up(c.cap * 8, 4096))
+    }
+    sys_munmap(div, align_up(blocks + 4, 4096))
+    sys_munmap(defs as *u8, align_up((vc + 1) * 8, 4096))
+    sys_munmap(full, align_up(sc + 1, 4096))
+    sys_munmap(first as *u8, align_up((sc + 1) * 8, 4096))
+    sys_munmap(info as *u8, align_up((count + 1) * sizeof(GstrShared), 4096))
+    return vote || words > 0
+}
