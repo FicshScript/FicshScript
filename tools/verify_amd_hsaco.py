@@ -34,7 +34,8 @@ Uses llvm-objdump ($LLVM_OBJDUMP, /opt/rocm/llvm/bin, or PATH) + ELF64 AMDHSA de
      MFMA/DOT result reads and writes, srcC overwrites and the 64-bit shift amount register bug (gfx90a+);
      VMEM-to-scalar-write, SMEM-to-vector-write and LDS-branch-VMEM WAR (gfx1010-gfx1013); VALU trans use
      (gfx1100-gfx1103); WMMA source overlap (gfx11+); partial forwarding and mask write (gfx11 wave64); and the SGPR
-     read hazards s_wait_alu resolves (gfx12).
+     read hazards s_wait_alu resolves (gfx12). Also check that no instruction reads or overwrites an outstanding
+     scalar load destination before lgkmcnt(0) or (gfx12) kmcnt(0).
  10. Wave size: an RDNA kernel whose descriptor clears ENABLE_WAVEFRONT_SIZE32 runs wave64 and is disassembled (and its
      lane masks, VCC and EXEC decoded as SGPR pairs) in that mode; every kernel's descriptor grants at least the VGPRs
      its code uses (GRANULATED_WORKITEM_VGPR_COUNT counts 4 VGPRs per granule in RDNA wave64 and on gfx908, 8 in RDNA
@@ -992,6 +993,29 @@ class HzKernel:
     def is_valu(self, I):
         return self.D(I)["cls"] == "VALU"
 
+    def scalar_load_waits(self):
+        """SMEM can complete out of order. Propagate possibly outstanding SGPRs along every CFG edge."""
+        incoming = {b: set() for b in self.reach}
+        work = set(self.reach)
+        while work:
+            b = work.pop()
+            pending = incoming[b].copy()
+            for ins in self.bbs[b]["insts"]:
+                d = self.D(ins)
+                if pending:
+                    if ins["mnem"].startswith("s_wait") and "SMEM" in mm_waited(ins, self.gen):
+                        pending.clear()
+                    hit = pending & (d["all_uses"] | d["all_defs"])
+                    if hit:
+                        self.report("smem-wait", ins, f"touches s{min(hit)} before the scalar load completes")
+                        return
+                if d["cls"] == "SMEM":
+                    pending.update(d["all_defs"])
+            for succ in self.bbs[b]["succs"]:
+                if not pending <= incoming[succ]:
+                    incoming[succ].update(pending)
+                    work.add(succ)
+
     def soft_clause(self):
         """checkSoftClauseHazards (XNACK on/any): SMEM on gfx9 and gfx10, VMEM on gfx9; the clause is the run of up to
         5 immediately preceding SMEM (VMEM) instructions in layout order."""
@@ -1505,6 +1529,7 @@ def check_gcn_hazards(fn_name, insts, bbs, reachable, cpu, xnack, wave64):
         used_vgprs |= {r for r in dd["all_defs"] | dd["all_uses"] if r >= HZ_VBASE}
         has_lds |= dd["cls"] == "DS"
         has_vmem |= dd["cls"] == "VMEM"
+    k.scalar_load_waits()
     if xnack and k.gen <= 10:
         k.soft_clause()
     for b in sorted(reachable):

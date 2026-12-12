@@ -92,7 +92,26 @@ if gpu_tool llvm "Cat 1b llvm-objdump waitcnt checks"; then
     HSACO_12="$(ls "$TMP/dis_gfx1200"/*.hsaco | head -n 1)"
 
     "${LLVM_OBJDUMP:-llvm-objdump}" -d --mcpu=gfx1101 "$HSACO_11" > "$TMP/gfx1101.s"
-    grep -qE 's_waitcnt .*((lgkmcnt|vmcnt)\([1-9])' "$TMP/gfx1101.s"
+    grep -qF 'lgkmcnt(0)' "$TMP/gfx1101.s"
+
+    # Scalar loads may finish out of order. Exercise a nonzero FIFO wait on independent VMEM loads.
+    cat > "$TMP/fifo.fsc" <<'FSC'
+@kernel(workgroup = [64, 1, 1])
+fn fifo(out: *global u32, inp: *const global u32) {
+    let i = @local_id_x()
+    let a = inp[i]
+    let b = inp[i + 64]
+    let c = inp[i + 128]
+    let d = inp[i + 192]
+    out[i] = (a + b) ^ (c + d)
+}
+fn main() -> i64 { return 0 }
+FSC
+    "$FICSHC" -O2 --gpu=amd:gfx1101 --gpu-watchdog=1000000 --gpu-sched=tuned \
+        --gpu-emit-only --gpu-emit-dir="$TMP/fifo" "$TMP/fifo.fsc"
+    "${LLVM_OBJDUMP:-llvm-objdump}" -d --mcpu=gfx1101 "$TMP/fifo/fifo.hsaco" > "$TMP/fifo.s"
+    grep -qE 's_waitcnt .*vmcnt\([1-9]' "$TMP/fifo.s"
+    grep -qF 'vmcnt(0)' "$TMP/fifo.s"
 
     "${LLVM_OBJDUMP:-llvm-objdump}" -d --mcpu=gfx1200 "$HSACO_12" > "$TMP/gfx1200.s"
     grep -q "s_wait_loadcnt" "$TMP/gfx1200.s"
