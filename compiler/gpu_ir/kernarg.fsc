@@ -1,0 +1,279 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Native GPU parameter-slot analysis
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+// K10: an aggregate kernel parameter (a slice, a struct) lives in its is_param LocalSlot, which the frontend
+// reads through LeaLocal plus constant offsets. Such a slot is read straight from the kernarg segment (no
+// scratch copy) when nothing writes it and every address derived from it reaches only loads at a constant offset
+// inside it that the backend can load directly. Any other use keeps the prologue copy into scratch, as before.
+
+struct GpuKargSlots {
+    vc: i64,
+    scnt: i64,
+    sstart: i64,
+    param_cnt: i64,
+    nv: bool,
+    slot_karg: *u8,   // one entry per local slot: reads directly from the kernel arguments
+    vk_slot: *i64,    // vreg -> slot, -1 unknown, -2 constant used only for direct address calculation
+    vk_off: *i64,     // byte offset in the slot
+}
+
+fn gpu_karg_free(ctx: *GpuKargSlots) {
+    sys_munmap(ctx.slot_karg, align_up(ctx.scnt + 1, 4096))
+    sys_munmap(ctx.vk_slot as *u8, align_up((ctx.vc + 1) * sizeof(i64), 4096))
+    sys_munmap(ctx.vk_off as *u8, align_up((ctx.vc + 1) * sizeof(i64), 4096))
+}
+
+fn gpu_karg_elided(ctx: *GpuKargSlots, inst: *IRInst) -> bool {
+    return inst_has_vreg_dst(inst.op) && inst.dst >= 0 && inst.dst < ctx.vc && ctx.vk_slot[inst.dst] != -1
+}
+
+// For a direct load, return the parameter number and offset in it.
+fn gpu_karg_load(ctx: *GpuKargSlots, inst: *IRInst, offset: *i64) -> i64 {
+    if inst.op != IROp.Load && inst.op != IROp.GpuLoadAS { return -1 }
+    let v = inst.a
+    if v < 0 || v >= ctx.vc || ctx.vk_slot[v] < 0 { return -1 }
+    *offset = ctx.vk_off[v]
+    if inst.op == IROp.Load { *offset += inst.imm }
+    return g_all_slots[ctx.sstart + ctx.vk_slot[v]].param_idx
+}
+
+// One s_load serves the access: inside the slot, and 1/2 bytes within one dword or 4/8/16 bytes dword-aligned
+fn gpu_karg_load_fits(off: i64, sz: i64, slot_sz: i64) -> bool {
+    if off < 0 || off > slot_sz - sz { return false }
+    if sz == 1 || sz == 2 { return (off & 3) + sz <= 4 }
+    if sz == 4 || sz == 8 || sz == 16 { return (off & 3) == 0 }
+    return false
+}
+
+// The constant a vreg holds when its only definition is a ConstI of a small value (kdef: see below)
+fn gpu_karg_const(start: i64, kdef: *i64, v: i64, out_c: *i64) -> bool {
+    let k = kdef[v]
+    if k < 0 { return false }
+    let di = &g_ir[start + k]
+    if di.op != IROp.ConstI || di.imm < -0x40000000 || di.imm > 0x40000000 { return false }
+    *out_c = di.imm
+    return true
+}
+
+// The kernarg-read slot whose address `inst` defines (offset in *out_off), or -1
+fn gpu_karg_addr_def(ctx: *GpuKargSlots, start: i64, kdef: *i64, inst: *IRInst, out_off: *i64) -> i64 {
+    let op = inst.op
+    let vc = ctx.vc
+    if op == IROp.LeaLocal {
+        if inst.imm >= 0 && inst.imm < ctx.scnt && ctx.slot_karg[inst.imm] != 0u8 { *out_off = 0; return inst.imm }
+        return -1
+    }
+    if op != IROp.Mov && op != IROp.Cast && op != IROp.Add && op != IROp.Sub { return -1 }
+    if type_sizeof(inst.tid) != 8 || type_is_float(inst.tid) || type_is_simd(inst.tid) { return -1 }
+    let a = inst.a
+    let b = inst.b
+    if op == IROp.Mov || op == IROp.Cast {
+        if a >= 0 && a < vc && ctx.vk_slot[a] >= 0 { *out_off = ctx.vk_off[a]; return ctx.vk_slot[a] }
+        return -1
+    }
+    if a < 0 || a >= vc || b < 0 || b >= vc { return -1 }
+    var c: i64 = 0
+    if ctx.vk_slot[a] >= 0 && gpu_karg_const(start, kdef, b, &c) {
+        if op == IROp.Add { *out_off = ctx.vk_off[a] + c } else { *out_off = ctx.vk_off[a] - c }
+        return ctx.vk_slot[a]
+    }
+    if op == IROp.Add && ctx.vk_slot[b] >= 0 && gpu_karg_const(start, kdef, a, &c) {
+        *out_off = ctx.vk_off[b] + c
+        return ctx.vk_slot[b]
+    }
+    return -1
+}
+
+// True when operand `u` of `inst` (pos 0 = a, 1 = b, 2 = any other) is a use a kernarg-read slot allows: the
+// address operand of a derivation tracked above, or of a load that the backend can load directly
+fn gpu_karg_use_ok(ctx: *GpuKargSlots, kdef: *i64, inst: *IRInst, u: i64, pos: i64) -> bool {
+    let op = inst.op
+    let s = ctx.vk_slot[u]
+    let d = inst.dst
+    if d < 0 || d >= ctx.vc { return false }
+    if op == IROp.Add || op == IROp.Sub || op == IROp.Mov || op == IROp.Cast {
+        return ctx.vk_slot[d] == s && (pos == 0 || (pos == 1 && op == IROp.Add))
+    }
+    if pos != 0 || kdef[d] < 0 { return false }
+    if !((op == IROp.GpuLoadAS && (inst.imm & 15) == AS_PRIVATE) || op == IROp.Load) { return false }
+    let tid = inst.tid
+    if type_is_aggregate(tid) { return false }
+    let sz = type_sizeof(tid)
+    if sz == 16 && !type_is_simd(tid) { return false }
+    var disp: i64 = 0
+    if op == IROp.Load { disp = inst.imm }
+    let off = ctx.vk_off[u] + disp
+    let st = g_all_slots[ctx.sstart + s].type_id
+    // LDC and ld.param require natural alignment. In particular a packed struct can itself be unaligned.
+    if sz <= 0 { return false }
+    if ctx.nv && (off % sz != 0 || type_alignof(st) < sz) { return false }
+    return gpu_karg_load_fits(off, sz, type_sizeof(st))
+}
+
+fn gpu_karg_drop(ctx: *GpuKargSlots, s: i64) -> bool {
+    if s >= 0 && s < ctx.scnt && ctx.slot_karg[s] != 0u8 {
+        ctx.slot_karg[s] = 0u8
+        return true
+    }
+    return false
+}
+
+fn gpu_karg_find(ctx: *GpuKargSlots, fi: i64, nv: bool) {
+    let fn_p = &g_funcs[fi]
+    let start = fn_p.ir_start
+    let cnt = fn_p.ir_count
+    ctx.vc = fn_p.vreg_count
+    ctx.scnt = fn_p.slot_count
+    ctx.sstart = fn_p.slot_start
+    ctx.param_cnt = fn_p.param_cnt
+    ctx.nv = nv
+    ctx.slot_karg = mmap_alloc_buf(ctx.scnt + 1, sizeof(u8))
+    ctx.vk_slot = mmap_alloc_buf(ctx.vc + 1, sizeof(i64)) as *i64
+    ctx.vk_off = mmap_alloc_buf(ctx.vc + 1, sizeof(i64)) as *i64
+    let vc = ctx.vc
+    let scnt = ctx.scnt
+    var any = false
+    var si: i64 = 0
+    while si < scnt {
+        let sl = &g_all_slots[ctx.sstart + si]
+        ctx.slot_karg[si] = 0u8
+        if sl.is_param != 0 && sl.is_shared == 0 && sl.param_idx >= 0 && sl.param_idx < ctx.param_cnt {
+            ctx.slot_karg[si] = 1u8
+            any = true
+        }
+        si += 1
+    }
+    var v: i64 = 0
+    while v < vc { ctx.vk_slot[v] = -1; ctx.vk_off[v] = 0; v += 1 }
+    if !any { return }
+    // kdef[v]: the index of v's only definition, -1 none, -2 several (ctx.vreg_def_cnt also counts the unused dst
+    // field of stores and the like, so it cannot tell)
+    let kdef = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64
+    v = 0
+    while v < vc { kdef[v] = -1; v += 1 }
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let d = inst.dst
+        if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && d >= 0 && d < vc {
+            if kdef[d] == -1 { kdef[d] = k } else { kdef[d] = -2 }
+        }
+        k += 1
+    }
+    // Dropping a slot only removes candidates, so this terminates; the last round recomputes the addresses of the
+    // slots that remain and finds every use allowed.
+    var dropped = true
+    while dropped {
+        dropped = false
+        v = 0
+        while v < vc { ctx.vk_slot[v] = -1; ctx.vk_off[v] = 0; v += 1 }
+        var grew = true
+        while grew {
+            grew = false
+            k = 0
+            while k < cnt {
+                let inst = &g_ir[start + k]
+                let d = inst.dst
+                if inst.op != IROp.Nop && inst_has_vreg_dst(inst.op) && d >= 0 && d < vc && ctx.vk_slot[d] < 0 && kdef[d] == k {
+                    var o: i64 = 0
+                    let s = gpu_karg_addr_def(ctx, start, kdef, inst, &o)
+                    if s >= 0 { ctx.vk_slot[d] = s; ctx.vk_off[d] = o; grew = true }
+                }
+                k += 1
+            }
+        }
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            if op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore || op == IROp.GpuLeaShared {
+                let s = inst.imm
+                if s >= 0 && s < scnt && ctx.slot_karg[s] != 0u8 &&
+                   (op != IROp.LeaLocal || inst.dst < 0 || inst.dst >= vc || ctx.vk_slot[inst.dst] != s) {
+                    if gpu_karg_drop(ctx, s) { dropped = true }
+                }
+            }
+            if op == IROp.GpuPhi {
+                var pi: i64 = 0
+                while pi < inst.aux {
+                    let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                    if pv >= 0 && pv < vc && ctx.vk_slot[pv] >= 0 {
+                        if gpu_karg_drop(ctx, ctx.vk_slot[pv]) { dropped = true }
+                    }
+                    pi += 1
+                }
+            } else if op != IROp.Nop {
+                let a = inst.a
+                let b = inst.b
+                let r = inst.sret
+                if a >= 0 && a < vc && ctx.vk_slot[a] >= 0 && !gpu_karg_use_ok(ctx, kdef, inst, a, 0) {
+                    if gpu_karg_drop(ctx, ctx.vk_slot[a]) { dropped = true }
+                }
+                if b >= 0 && b < vc && ctx.vk_slot[b] >= 0 && !gpu_karg_use_ok(ctx, kdef, inst, b, 1) {
+                    if gpu_karg_drop(ctx, ctx.vk_slot[b]) { dropped = true }
+                }
+                if r >= 0 && r < vc && ctx.vk_slot[r] >= 0 {
+                    if gpu_karg_drop(ctx, ctx.vk_slot[r]) { dropped = true }
+                }
+                if (inst_uses_aux_vreg(inst) || op == IROp.GpuSubgroupShuffle) && inst.aux >= 0 && inst.aux < vc && ctx.vk_slot[inst.aux] >= 0 {
+                    if gpu_karg_drop(ctx, ctx.vk_slot[inst.aux]) { dropped = true }
+                }
+            }
+            k += 1
+        }
+    }
+    // An offset constant that only these address chains use emits nothing either (vk_slot = -2)
+    var c: i64 = 0
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        if (inst.op == IROp.Add || inst.op == IROp.Sub) && inst.dst >= 0 && inst.dst < vc && ctx.vk_slot[inst.dst] >= 0 {
+            if inst.a >= 0 && inst.a < vc && ctx.vk_slot[inst.a] == -1 && gpu_karg_const(start, kdef, inst.a, &c) { ctx.vk_slot[inst.a] = -2 }
+            if inst.b >= 0 && inst.b < vc && ctx.vk_slot[inst.b] == -1 && gpu_karg_const(start, kdef, inst.b, &c) { ctx.vk_slot[inst.b] = -2 }
+        }
+        k += 1
+    }
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                if pv >= 0 && pv < vc && ctx.vk_slot[pv] == -2 { ctx.vk_slot[pv] = -1 }
+                pi += 1
+            }
+        } else if op != IROp.Nop && !((op == IROp.Add || op == IROp.Sub) && inst.dst >= 0 && inst.dst < vc && ctx.vk_slot[inst.dst] >= 0) {
+            if inst.a >= 0 && inst.a < vc && ctx.vk_slot[inst.a] == -2 { ctx.vk_slot[inst.a] = -1 }
+            if inst.b >= 0 && inst.b < vc && ctx.vk_slot[inst.b] == -2 { ctx.vk_slot[inst.b] = -1 }
+            if inst.sret >= 0 && inst.sret < vc && ctx.vk_slot[inst.sret] == -2 { ctx.vk_slot[inst.sret] = -1 }
+            if (inst_uses_aux_vreg(inst) || op == IROp.GpuSubgroupShuffle) && inst.aux >= 0 && inst.aux < vc && ctx.vk_slot[inst.aux] == -2 { ctx.vk_slot[inst.aux] = -1 }
+        }
+        k += 1
+    }
+    sys_munmap(kdef as *u8, align_up((vc + 1) * sizeof(i64), 4096))
+}
