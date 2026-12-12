@@ -8,7 +8,7 @@
 #
 # Standalone Functional ISA Simulator regression suite for FicshScript GPUs:
 # runs self-tests for the clean-room ISA simulators (AMD HSACO, NVIDIA CUBIN, NVIDIA PTX)
-# and executes compiled kernels across all 20 supported target architectures.
+# and executes compiled kernels across representative AMD and NVIDIA architectures.
 
 set -euo pipefail
 
@@ -32,13 +32,17 @@ else
 fi
 
 echo "=== [GPU-SIM] Self-tests ==="
-if [ "$SIM_AMD" = 1 ]; then python3 "$ROOT/tools/sim_amd_hsaco.py" --self-test; fi
+if [ "$SIM_AMD" = 1 ]; then
+    python3 "$ROOT/tools/sim_amd_hsaco.py" --self-test
+    python3 -I "$ROOT/tests/gpu/test_rdna_waits.py" --ficshc "$FICSHC"
+    python3 -I "$ROOT/tests/gpu/rdna_differential.py" --ficshc "$FICSHC" --target gfx1101
+fi
 python3 "$ROOT/tools/sim_nv_cubin.py" --self-test
 python3 "$ROOT/tools/sim_nv_ptx.py" --self-test
 python3 -I "$ROOT/tests/gpu/nv10_umulhi.py" "$FICSHC"
 python3 -I "$ROOT/tests/gpu/nv11_atomic_types.py" "$FICSHC"
 
-echo "=== [GPU-SIM] Full target x 8-suite numerical & safety ISA sweep ==="
+echo "=== [GPU-SIM] Representative numerical & safety ISA sweep ==="
 python3 "$ROOT/tools/run_gpu_isa_sim.py" --ficshc "$FICSHC" --jobs "${GPU_SIM_JOBS:-$(nproc 2>/dev/null || echo 1)}" "${SIM_ARGS[@]}"
 gpu_summary
 

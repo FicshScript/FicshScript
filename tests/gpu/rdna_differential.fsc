@@ -1,0 +1,89 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.gpu
+import std.os
+import std.io
+
+// rdna_differential.py supplies 256 random words and checks eight planes of
+// per-lane results plus 16 weighted histogram bins shared by both workgroups.
+@kernel(workgroup = [64, 1, 1], subgroup_size = 32)
+fn mix32(out: []global u32, data: []const global u32) {
+    let i = @global_id_x()
+    let a = data[i]
+    let b = data[a & 255u32]
+    var x = a
+    var k = 0u32
+    while k <= (b & 7u32) {
+        let shift = (x >> 27u32) | 1u32
+        let rot = (x << shift) | (x >> (32u32 - shift))
+        if (x as i32) < 0i32 {
+            x = rot ^ (b + k)
+        } else {
+            x = rot * 0x9e3779b9u32 + i
+        }
+        k += 1u32
+    }
+    out[i] = x
+    let wide = (x as u64) * (b as u64) + ((a as u64) << 31u32)
+    out[256u32 + i] = wide as u32
+    out[512u32 + i] = (wide >> 32u32) as u32
+
+    // Small exact dyadics, so FMA contraction cannot change the result.
+    let f = ((a & 65535u32) as f32) * 0.25f32 - 8192.0f32
+    let g = ((b >> 25u32) as f32) * 0.5f32
+    out[768u32 + i] = ((f * g + 0.75f32) as i32) as u32
+}
+
+@kernel(workgroup = [128, 1, 1], subgroup_size = 64)
+fn exchange64(out: []global u32, data: []const global u32) {
+    @shared var tile: [128]u32
+    let i = @global_id_x()
+    let lane = @local_id_x()
+    tile[lane] = data[i]
+    @barrier_workgroup()
+    let v = tile[(lane * 37u32 + 71u32) & 127u32]
+    let mask = @subgroup_ballot((v & 1u32) != 0u32)
+    out[1024u32 + i] = @subgroup_shuffle_xor(v, 32u32)
+    out[1280u32 + i] = @subgroup_inclusive_add(v)
+    out[1536u32 + i] = mask as u32
+    out[1792u32 + i] = (mask >> 32u32) as u32
+    @atomic_fetch_add(&out[2048u32 + (v & 15u32)], v >> 4u32, relaxed)
+}
+
+// Optional native driver. The offline test only emits the kernels.
+fn main() -> i32 {
+    var data: [256]u32
+    var out: [2064]u32
+    var pos: i64 = 0
+    while pos < 1024 {
+        let n = os_read(OS_STDIN, (&data as *u8) + pos, 1024 - pos)
+        if n <= 0 { return 2i32 }
+        pos += n
+    }
+    for i in 0..2048 { out[i] = 0xdeadbeefu32 }
+
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { return 77i32 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var src = gpu_alloc[u32](&dev, 256)
+    defer gpu_free[u32](&dev, &src)
+    var dst = gpu_alloc[u32](&dev, 2064)
+    defer gpu_free[u32](&dev, &dst)
+    if gpu_upload[u32](&q, &src, data[..]) != GPU_OK { return 3i32 }
+    if gpu_upload[u32](&q, &dst, out[..]) != GPU_OK { return 4i32 }
+    let input = gpu_const_slice[u32](&src)
+    let output = gpu_slice[u32](&dst)
+    let cfg32 = GpuLaunchCfg { grid: Dim3 { x: 4u32, y: 1u32, z: 1u32 } }
+    let cfg64 = GpuLaunchCfg { grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 } }
+    if @gpu_launch(&q, cfg32, mix32, output, input) != GPU_OK { return 5i32 }
+    if @gpu_launch(&q, cfg64, exchange64, output, input) != GPU_OK { return 6i32 }
+    if gpu_download[u32](&q, out[..], &dst) != GPU_OK { return 7i32 }
+    io_write_all(OS_STDOUT, &out as *const u8, 2064 * 4)
+    return 0i32
+}
