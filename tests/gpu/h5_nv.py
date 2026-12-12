@@ -154,3 +154,96 @@ for target in (61, 89):
     check_rmw(target)
     check_poison(target)
 print('H5: contended and per-lane signed and unsigned 64-bit RMW passed')
+
+# The simulators serialize memory. Check the actual machine fields and PTX
+# order independently of their numerical results, including no extra fence
+# for relaxed accesses. The final ordinary store retains every load.
+def order_cases():
+    src, cases = [], {}
+    orders = ('relaxed', 'acquire', 'release', 'acq_rel', 'seq_cst')
+    for order in orders[1:]:
+        name = f'f_{order}'
+        src.append(f'@kernel fn {name}() {{ @atomic_fence({order}) }}')
+        cases[name] = ('global', ['fence'])
+    src.append('@kernel fn warp() { @barrier_subgroup() }')
+    for space, ptr in [('global', '&buf[0]'), ('shared', '&a[0]')]:
+        for op, fmt in [('ld', '@atomic_load({}, {})'), ('st', '@atomic_store({}, v, {})'),
+                        ('add', '@atomic_fetch_add({}, v, {})'), ('cas', '@atomic_cas_val({}, 0u32, v, {}, relaxed)')]:
+            for order in orders:
+                if op == 'ld' and order in ('release', 'acq_rel') or op == 'st' and order in ('acquire', 'acq_rel'):
+                    continue
+                name = f'{space}_{op}_{order}'
+                code = fmt.format(ptr, order)
+                if op != 'st':
+                    code = 'buf[1] = ' + code
+                shared = '@shared var a: [1]u32' if space == 'shared' else ''
+                src.append(f'@kernel fn {name}(buf: []global u32, v: u32) {{ {shared}\n{code} }}')
+                ops = ['fence'] if order in ('release', 'acq_rel', 'seq_cst') else []
+                ops.append(op)
+                if order in ('acquire', 'acq_rel', 'seq_cst') and op != 'st':
+                    ops.append('fence')
+                cases[name] = (space, ops)
+    return '\n'.join(src), cases
+
+
+def check_sass_order(sm, src, cases):
+    obj = build('order', src, sm)
+    ks = S.parse_cubin(obj)[1]
+    for name, (space, ops) in cases.items():
+        shared = space == 'shared'
+        fence = ['MEMBAR']
+        if not shared and sm >= 70:
+            fence += ['ERRBAR'] + (['CGAERRBAR'] if sm >= 90 else []) + ['CCTL.IVALL']
+        atomic = 'ATOMS' if shared else 'ATOMG'
+        names = {'ld': ['LDS' if shared else 'LDG'], 'st': ['STS' if shared else 'STG'],
+                 'cas': [atomic + '.CAS' if sm >= 70 else 'ATOM.CAS'], 'add': [atomic], 'fence': fence}
+        want = [m for op in ops for m in names[op]]
+        if any(op in ops for op in ('ld', 'add', 'cas')):
+            want.append('STG')
+        got = []
+        for ins in ks[name]['insts']:
+            m = ins['mnem']
+            if m == 'MEMBAR':
+                if sm < 70:
+                    assert (ins['w'] & 0x3ff) == (0 if shared else 0x101), (sm, name)
+                else:
+                    assert (ins['word'] >> 76 & 7) == (0 if shared else 2), (sm, name)
+            if m.startswith('ATOM') or m in ('MEMBAR', 'ERRBAR', 'CGAERRBAR', 'CCTL.IVALL', 'LDG', 'LDS', 'STG', 'STS'):
+                got.append(m)
+            if m in ('LDG', 'STG') and not shared and (m == 'LDG' or 'st' in ops):
+                if sm < 70:
+                    assert (ins['w'] >> 46 & 3) == 3, (sm, name)
+                else:
+                    assert (ins['word'] >> 77 & 15) == (10 if sm < 80 else 7), (sm, name)
+        assert got == want, (sm, name, got, want)
+    warp = ks['warp']['insts']
+    assert any((i['mnem'] == 'WARPSYNC' and (i['word'] >> 32 & 0xffffffff) == 0xffffffff) if sm >= 70
+               else (i['mnem'] == 'MEMBAR' and (i['w'] & 0x3ff) == 0) for i in warp), sm
+
+
+def check_ptx_order(sm, src, cases):
+    import sim_nv_ptx as P
+    text = Path(build('order', src, sm, 'nvidia-ptx')).read_text()
+    ks = P.parse_ptx(text)
+    for name, (space, ops) in cases.items():
+        shared = space == 'shared'
+        scope = 'cta' if shared else 'gpu'
+        sem = f'relaxed.{scope}.' if sm >= 70 else 'volatile.'
+        atom = f'atom.{sem if sm >= 70 else ""}{space}.'
+        names = {'ld': f'ld.{sem}{space}.b32', 'st': f'st.{sem}{space}.b32', 'cas': atom + 'cas.b32',
+                 'add': atom + 'add.u32', 'fence': 'membar.cta' if shared else 'membar.gl'}
+        want = [names[op] for op in ops]
+        got = ['.'.join(op) for _, _, op, _, _ in ks[name].insts if op[0] in ('membar', 'atom')
+               or op[0] in ('ld', 'st') and op[1] in ('relaxed', 'volatile')]
+        assert got == want, (sm, name, got, want)
+    mask = 'match.any.sync.b32' if sm >= 70 else 'activemask.b32'
+    assert mask in text and 'bar.warp.sync %ts4;' in text
+    P.run_kernel(text, 'warp', (1, 1, 1), (17, 1, 1), R.make_mem('nvidia'), bytes(ks['warp'].param_size))
+
+
+source, cases = order_cases()
+for target in SMS:
+    check_sass_order(target, source, cases)
+for target in (60, 70, 89):
+    check_ptx_order(target, source, cases)
+print('H5: SASS and PTX ordering matrix and subgroup barriers passed')
