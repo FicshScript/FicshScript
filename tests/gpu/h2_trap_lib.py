@@ -146,9 +146,9 @@ def f32u(v):
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
-def case_wd_coop(mem, be, tgt):
+def case_wd_coop(mem, be, tgt, kernel="h2_wd_coop"):
     # one workgroup; A = 1.0, B = 0.5 (f16), C = 0.25 * (r + c), D = -1.0: a full op gives D = C + 8
-    c = Case("h2_wd_coop", (1, 1, 1), (64, 1, 1))
+    c = Case(kernel, (1, 1, 1), (64, 1, 1))
     c.ends = True
     sel = 0
     gone = ended(be, tgt, sel)
@@ -175,6 +175,7 @@ CASES = [
     ("h2_wd", case_wd),
     ("h2_wd_bar", case_wd_bar),
     ("h2_wd_coop", case_wd_coop),
+    ("h2_wd_coop_sc", lambda mem, be, tgt: case_wd_coop(mem, be, tgt, "h2_wd_coop_sc")),
 ]
 
 
@@ -231,7 +232,7 @@ def run_case(backend, obj, tgt, build):
             text = open(obj).read()
             # a loop that never ends fails in seconds: the longest exact run takes under 80,000 steps in all (PTX)
             # and under 5,000 per warp or wave (SASS, AMD); with the simulators' own limits a never-ending loop takes
-            # minutes, on sm_6x hours (each iteration pushes an SSY entry the simulator scans at every step)
+            # minutes
             P.run_kernel(text, c.kernel, c.grid, c.wg, mem, ptx_params(text, c.kernel, c.args, pt, c.grid, c.wg),
                          max_steps=2_000_000)
         else:

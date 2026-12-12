@@ -1054,6 +1054,42 @@ def self_test() -> int:
     for l in range(32):
         for r in range(4):
             assert abs(u32_to_f32(w.rd_gpr(l, 12 + r)) - 17.0) < 1e-4
+    try:
+        exec_hmma(w, list(range(31)), False, 12, 0, 4, 8)
+    except SimError:
+        pass
+    else:
+        raise AssertionError("accepted a partial-warp HMMA")
+
+    # Two lanes wait at different BSYNC PCs on B0. Each resumes at its own successor,
+    # and the final participant can satisfy the wait by exiting.
+    def op(pc, mnem):
+        return dict(pc=pc, size=16, mnem=mnem, word=0, form=0, pred=7, pred_inv=0, dst=0, s0=0, s1=0, s2=0)
+
+    meta = {"insts": [op(0, "BSSY"), op(16, "BSYNC"), op(48, "BSYNC"), op(80, "EXIT")],
+            "pc_to_idx": {0: 0, 16: 1, 48: 2, 80: 3}}
+    w = WarpState(0, 80, 7, meta, b"", (0, 0, 0), bytearray(4), [bytearray(4) for _ in range(32)],
+                  [0] * 32, [0] * 32, [0] * 32)
+    mem = SimMemory()
+    step_warp(w, mem)
+    try:
+        begin_convergence(w, 0, [1])
+    except SimError:
+        pass
+    else:
+        raise AssertionError("accepted a live barrier re-entry")
+    w.lane_pc[1:3] = [48, 80]
+    step_warp(w, mem)
+    step_warp(w, mem)
+    assert w.lane_bar_wait[:3] == [0, 0, -1]
+    step_warp(w, mem)
+    assert w.lane_pc[:2] == [32, 64] and w.lane_done[2] and w.lane_bar_wait[:3] == [-1] * 3
+    try:
+        wait_convergence(w, 0, [0])
+    except SimError:
+        pass
+    else:
+        raise AssertionError("accepted BSYNC without a matching BSSY")
     print("sim_nv_cubin.py: self-test OK")
     return 0
 
