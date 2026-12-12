@@ -77,8 +77,16 @@ for tgt in "${ALL_TARGETS[@]}"; do
             ;;
     esac
 
+    # Read the machine name independently of the compiler's overlay. Previously the
+    # overlay and verifier both assigned gfx1034/35/36 the same wrong ELF numbers.
+    if ! grep -Eq "Flags:.*[, ]${tgt}(,|[[:space:]]|$)" "$sub/sgemm_elf.txt"; then
+        echo "FAIL: llvm-readelf did not identify the emitted ELF as $tgt"
+        grep 'Flags:' "$sub/sgemm_elf.txt" || true
+        exit 1
+    fi
+
     # Validate ELF flags match amd_isa_overlay.json exactly
-    python3 - "$ROOT/tools/amd_isa_overlay.json" "$tgt" "$sub/sgemm_tiled_16x16.hsaco" << 'PYEOF'
+    python3 -I - "$ROOT/tools/amd_isa_overlay.json" "$tgt" "$sub/sgemm_tiled_16x16.hsaco" << 'PYEOF'
 import json, struct, sys
 
 overlay_path, tgt, hsaco_path = sys.argv[1], sys.argv[2], sys.argv[3]
