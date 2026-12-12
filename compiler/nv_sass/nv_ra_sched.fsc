@@ -624,9 +624,11 @@ fn nv_ra_assign_phys(f: *NvMirFn, order: *i64, n_act: i64, peak_gpr_p: *i64, pea
                 }
             }
         } else if rc == NVRC_BAR {
-            var got: i64 = 0
+            var got: i64 = -1
             k = 0
             while k < NV_ALLOC_BARS { if bar_owner[k] < 0 { got = k; break }; k += 1 }
+            // A wide interval is not proof of exhaustion. Leave this ID for the CFG retry below.
+            if got < 0 { *peak_bar_p = NV_ALLOC_BARS + 1; i += 1; continue }
             vr.phys = got; bar_owner[got] = vr_id
             if got + 1 > *peak_bar_p { *peak_bar_p = got + 1 }
         } else if rc == NVRC_GPR4 {
@@ -937,9 +939,66 @@ fn nv_ra_verify_interference(f: *NvMirFn) {
     if bad_cnt > 0 { gpu_ice("nv_sass", -1, "register allocation verification failed") }
 }
 
-fn nv_reg_alloc(f: *NvMirFn) {
+// BSSY and BSYNC encode a four-bit ID. If linear scan runs out, recover the actual
+// nesting from the CFG. A push dominates its join, and structured paths into a block
+// have the same open regions. A loop backedge therefore arrives with the header's
+// original mask. EXIT has no successor and leaves no obligation for surviving lanes.
+fn nv_retry_barriers(f: *NvMirFn) -> i64 {
+    let count = f.bb_cnt
+    let buf = mmap_alloc_buf(2 * count, sizeof(i64)) as *i64
+    defer sys_munmap(buf as *u8, align_up(2 * count * sizeof(i64), 4096))
+    let pending = buf + count
+    var b: i64 = 0
+    while b < count { buf[b] = -1; b += 1 }
+    buf[0] = 0
+    pending[0] = 0
+    var n: i64 = 1
+    var peak: i64 = 0
+    while n > 0 {
+        n -= 1
+        let bb = pending[n]
+        var mask = buf[bb]
+        var cur = f.bbs[bb].first_inst
+        while cur >= 0 {
+            let ip = &f.insts[cur]
+            if ip.op == NvOp.Bssy {
+                // Prefer the interval assignment to keep sibling branches independent.
+                var id = f.vregs[ip.dst].phys
+                if id < 0 || (mask & (1 << id)) != 0 {
+                    id = 0
+                    while id < NV_ALLOC_BARS && (mask & (1 << id)) != 0 { id += 1 }
+                    if id == NV_ALLOC_BARS { return -1 }
+                    f.vregs[ip.dst].phys = id
+                }
+                mask = mask | (1 << id)
+                if id + 1 > peak { peak = id + 1 }
+            } else if ip.op == NvOp.BSync {
+                let id = f.vregs[ip.s0].phys
+                if id < 0 || (mask & (1 << id)) == 0 { gpu_ice("nv_sass", -1, "unmatched convergence join") }
+                mask = mask & ~(1 << id)
+            }
+            cur = ip.next
+        }
+        var i: i64 = 0
+        while i < f.bbs[bb].succ_cnt {
+            var succ = f.bbs[bb].succ0
+            if i == 1 { succ = f.bbs[bb].succ1 }
+            if buf[succ] < 0 {
+                buf[succ] = mask
+                pending[n] = succ
+                n += 1
+            } else if buf[succ] != mask && !nvmir_direct_exit(f, succ) {
+                gpu_ice("nv_sass", -1, "inconsistent convergence regions at control-flow join")
+            }
+            i += 1
+        }
+    }
+    return peak
+}
+
+fn nv_reg_alloc(f: *NvMirFn) -> bool {
     let vc = f.vreg_cnt
-    if vc == 0 { return }
+    if vc == 0 { return true }
 
     nv_ra_compute_intervals(f)
 
@@ -1003,7 +1062,7 @@ fn nv_reg_alloc(f: *NvMirFn) {
     var need_pass2 = false
     vi = 0
     while vi < vc {
-        if f.vregs[vi].def_pos >= 0 && f.vregs[vi].phys < 0 { need_pass2 = true; break }
+        if f.vregs[vi].def_pos >= 0 && f.vregs[vi].phys < 0 && f.vregs[vi].rc != NVRC_BAR { need_pass2 = true; break }
         vi += 1
     }
     if !need_pass2 && sm6x_need > 0 {
@@ -1021,8 +1080,12 @@ fn nv_reg_alloc(f: *NvMirFn) {
         nv_ra_assign_phys(f, order, n_act, &peak_gpr, &peak_bar)
     }
 
-    if (g_gpu_debug_flags & GPU_DBG_VERIFY) != 0 || g_mem_mode == 5 { nv_ra_verify_interference(f) }
     sys_munmap(order as *u8, align_up((vc + 4) * sizeof(i64), 4096))
+    if peak_bar > NV_ALLOC_BARS {
+        peak_bar = nv_retry_barriers(f)
+        if peak_bar < 0 { return false }
+    }
+    if (g_gpu_debug_flags & GPU_DBG_VERIFY) != 0 || g_mem_mode == 5 { nv_ra_verify_interference(f) }
 
     let had_spills = nv_ra_rewrite_spills(f)
 
@@ -1065,6 +1128,7 @@ fn nv_reg_alloc(f: *NvMirFn) {
     if reg_cnt > cap { reg_cnt = cap }
     f.max_reg = reg_cnt
     f.max_bar = peak_bar
+    return true
 }
 
 fn nv_is_var_latency_op(op: i64) -> bool {
