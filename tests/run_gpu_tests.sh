@@ -116,6 +116,7 @@ SUITE=(
     "g5c-vk-half:$ROOT/tests/gpu/test_g5c_vk_half.sh $FICSHC"
     "g5c-vk-float-controls:$ROOT/tests/gpu/test_g5c_vk_float_controls.sh $FICSHC"
     "g6a-amd-hazards:$ROOT/tests/gpu/test_g6a_amd_hazards.sh $FICSHC"
+    "h4g-amd-smem:$ROOT/tests/gpu/test_h4g_amd_smem.sh $FICSHC"
     "k2-wave64:$ROOT/tests/gpu/test_k2_wave64.sh $FICSHC"
     "g6b-amd-wwm:$ROOT/tests/gpu/test_g6b_amd_wwm.sh $FICSHC"
     "g6b-skip-msg:$ROOT/tests/gpu/test_g6b_skip_msg.sh $FICSHC"
