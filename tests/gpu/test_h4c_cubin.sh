@@ -107,13 +107,13 @@ for sm in reversed(sms):
     suffixes = ("", "a", "f") if sm >= 100 else ("", "a") if sm == 90 else ("",)
     for suffix in suffixes:
         path, data = build(f"{sm}{suffix}")
-        # Golden bytes from CUDA 12.8 ptxas. Keep the older ABI for sm_90a.
+        # Legacy CUDA ELF through sm_90a, then SASS-only CUDA ELF v2.
         if sm < 100:
             abi = bytes((0x33, 7))
             flags = bytes((sm, 0x0d if suffix else 5, sm, 0))
         else:
             abi = bytes((0x41, 8))
-            flags = bytes((10 if suffix == "a" else 2, sm, 0, 6))
+            flags = bytes((12 if suffix == "a" else 4, sm, 0, 6))
         assert data[7:9] == abi and data[48:52] == flags, (sm, suffix, data[7:9], data[48:52])
         assert (".note.nv.family" in sections(data)) == (suffix == "f")
         errors = verify.verify_cubin(path, sm, suffix or "base", False, False)

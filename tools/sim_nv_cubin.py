@@ -189,7 +189,7 @@ def parse_cubin(path: str):
         raise SimError(f"{path}: not CUBIN ELF64")
     if ei_osabi == 0x41 and data[8] == 8:
         sm = (e_flags >> 8) & 0xFF
-        if sm < 100 or (e_flags & ~8) != (0x06000002 | (sm << 8)):
+        if sm < 100 or (e_flags & ~8) != (0x06000004 | (sm << 8)):
             raise SimError(f"{path}: invalid Blackwell architecture flags 0x{e_flags:x}")
     elif ei_osabi == 0x33 and data[8] == 7 and (e_flags & 0xFF) < 100:
         sm = e_flags & 0xFF

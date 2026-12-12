@@ -448,7 +448,7 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
     if sm >= 100:
         if ei_osabi != 0x41 or ei_abiver != 8:
             errors.append(f"Blackwell sm_{sm} expects OSABI=0x41/ABIVERSION=8, got {ei_osabi:#x}/{ei_abiver}")
-        if (e_flags & ~0x8) != (0x06000002 | (sm << 8)):
+        if (e_flags & ~0x8) != (0x06000004 | (sm << 8)):
             errors.append(f"sm_{sm} invalid CUDA v2 flags 0x{e_flags:08x}")
         if expect_qual == "a" and (e_flags & 0x8) == 0:
             errors.append(f"sm_{sm}a missing EF_CUDA_ACCELERATORS (0x8)")
