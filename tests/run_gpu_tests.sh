@@ -127,6 +127,7 @@ SUITE=(
     "h1-nv-poison-guard:$ROOT/tests/gpu/test_h1_nv_poison_guard.sh $FICSHC"
     "h2-trap-record:$ROOT/tests/gpu/test_h2_trap_record.sh $FICSHC"
     "h2b-nv-spill:$ROOT/tests/gpu/test_h2b_nv_spill.sh $FICSHC"
+    "k17-nv-simd:$ROOT/tests/gpu/test_k17_nv_simd.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
