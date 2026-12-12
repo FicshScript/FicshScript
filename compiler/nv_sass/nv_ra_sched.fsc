@@ -210,12 +210,15 @@ fn nv_lower_phis(f: *NvMirFn) {
     sys_munmap(cp_done,        align_up(cp_cap * sizeof(u8), 4096))
 }
 
-fn nv_vreg_touch(f: *NvMirFn, kind: i64, val: i64, pos: i64, is_def: bool) {
+fn nv_vreg_touch(f: *NvMirFn, kind: i64, val: i64, data_pos: i64, bar_pos: i64) {
     if kind != NVOP_VREG || val < 0 || val >= f.vreg_cnt { return }
     let vr = &f.vregs[val]
+    // BSSY state is warp-wide. Divergent siblings can simultaneously wait at different trap continuations,
+    // even where their per-lane data intervals do not overlap. Keep the original block order for barriers.
+    var pos = data_pos
+    if vr.rc == NVRC_BAR { pos = bar_pos }
     if vr.def_pos < 0 || pos < vr.def_pos { vr.def_pos = pos }
     if pos > vr.last_use { vr.last_use = pos }
-    let _d = is_def
 }
 
 fn nv_op_needs_64_s0(op: i64) -> bool {
@@ -329,17 +332,17 @@ fn nv_vreg_words(rc: i64) -> i64 {
     return 1
 }
 
-fn nv_bs_mark_use(f: *NvMirFn, vc: i64, pos: i64, kind: i64, val: i64, use_row: *u64, def_row: *u64) {
+fn nv_bs_mark_use(f: *NvMirFn, vc: i64, pos: i64, bar_pos: i64, kind: i64, val: i64, use_row: *u64, def_row: *u64) {
     if kind != NVOP_VREG || val < 0 || val >= vc { return }
-    nv_vreg_touch(f, kind, val, pos, false)
+    nv_vreg_touch(f, kind, val, pos, bar_pos)
     let w = val >> 6
     let bit = 1u64 << (val & 63)
     if (def_row[w] & bit) == 0u64 { use_row[w] = use_row[w] | bit }
 }
 
-fn nv_bs_mark_def(f: *NvMirFn, vc: i64, pos: i64, kind: i64, val: i64, whole_kill: bool, def_row: *u64) {
+fn nv_bs_mark_def(f: *NvMirFn, vc: i64, pos: i64, bar_pos: i64, kind: i64, val: i64, whole_kill: bool, def_row: *u64) {
     if kind != NVOP_VREG || val < 0 || val >= vc { return }
-    nv_vreg_touch(f, kind, val, pos, true)
+    nv_vreg_touch(f, kind, val, pos, bar_pos)
     if whole_kill {
         let w = val >> 6
         let bit = 1u64 << (val & 63)
@@ -373,8 +376,15 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
 
     var pos: i64 = 0
     var bi: i64 = 0
+    // Number each trap split as check, writer, continuation, including consecutive checks. This changes
+    // only the linear scan's positions. Liveness still follows both CFG edges (including backedges), and
+    // the encoder and scheduler still visit blocks in index order.
+    while bi < bb_cnt { bb_first_pos[bi] = -1; bi += 1 }
+    var root: i64 = 0
+    bi = 0
     while bi < bb_cnt {
         bb_first_pos[bi] = pos
+        var bar_pos = bi * (f.inst_cnt + 1)
         let u_row = bs_use + bi * words
         let d_row = bs_def + bi * words
         var zi: i64 = 0
@@ -382,10 +392,10 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
         var cur = f.bbs[bi].first_inst
         while cur >= 0 {
             let ip = &f.insts[cur]
-            nv_bs_mark_use(f, vc, pos, ip.s0_kind, ip.s0, u_row, d_row)
-            nv_bs_mark_use(f, vc, pos, ip.s1_kind, ip.s1, u_row, d_row)
-            nv_bs_mark_use(f, vc, pos, ip.s2_kind, ip.s2, u_row, d_row)
-            nv_bs_mark_use(f, vc, pos, ip.pred_kind, ip.pred, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, bar_pos, ip.s0_kind, ip.s0, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, bar_pos, ip.s1_kind, ip.s1, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, bar_pos, ip.s2_kind, ip.s2, u_row, d_row)
+            nv_bs_mark_use(f, vc, pos, bar_pos, ip.pred_kind, ip.pred, u_row, d_row)
             let uncond = (ip.pred_kind == NVOP_NONE || (ip.pred_kind == NVOP_PT && ip.pred_inv == 0u8))
             var d_kill = false
             if uncond && ip.dst_kind == NVOP_VREG && ip.dst >= 0 && ip.dst < vc {
@@ -401,13 +411,19 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
                     d_kill = (nm == (1 << vw) - 1)
                 }
             }
-            nv_bs_mark_def(f, vc, pos, ip.dst_kind, ip.dst, d_kill, d_row)
-            nv_bs_mark_def(f, vc, pos, ip.dst_p_kind, ip.dst_p, uncond, d_row)
+            nv_bs_mark_def(f, vc, pos, bar_pos, ip.dst_kind, ip.dst, d_kill, d_row)
+            nv_bs_mark_def(f, vc, pos, bar_pos, ip.dst_p_kind, ip.dst_p, uncond, d_row)
             pos += 1
+            bar_pos += 1
             cur = ip.next
         }
         bb_last_pos[bi] = pos - 1
-        bi += 1
+        bi = f.bbs[bi].ra_next
+        if bi < 0 {
+            root += 1
+            while root < bb_cnt && bb_first_pos[root] >= 0 { root += 1 }
+            bi = root
+        }
     }
     sys_munmap(pmask, align_up(vc + 8, 4096))
 
@@ -448,6 +464,7 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
     while bi < bb_cnt {
         let fp = bb_first_pos[bi]
         let lp = bb_last_pos[bi]
+        let bar_fp = bi * (f.inst_cnt + 1)
         if lp >= fp {
             let in_row  = bs_in + bi * words
             let out_row = bs_out + bi * words
@@ -461,8 +478,8 @@ fn nv_ra_compute_intervals(f: *NvMirFn) {
                     var b: i64 = 0
                     while b < 64 && vbase + b < vc {
                         let bit = 1u64 << b
-                        if (m_in & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, fp, false) }
-                        if (m_out & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, lp, false) }
+                        if (m_in & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, fp, bar_fp) }
+                        if (m_out & bit) != 0u64 { nv_vreg_touch(f, NVOP_VREG, vbase + b, lp, bar_fp + (lp - fp)) }
                         b += 1
                     }
                 }
