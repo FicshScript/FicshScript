@@ -71,6 +71,35 @@ def check(obj, kind, fmt, n, mask):
             assert got == want, (obj, kind, n, hex(mask), i, OPS[j-1], got, want)
 
 
+def check_join(cc, work):
+    # SM75 failed the u64 sum at lane 0 after the odd-only min.
+    # A 64-thread launch avoids any intentionally out-of-mask raw shuffles.
+    out = work / "join"
+    out.mkdir(exist_ok=True)
+    subprocess.run([cc, "-O2", "--debug-gpu=verify", "--gpu-emit-only",
+                    "--gpu=nvidia-ptx:sm_75", f"--gpu-emit-dir={out}",
+                    str(ROOT / "tests/gpu/p1b_scan_hist.fsc")], check=True)
+    obj, = out.glob("*.ptx")
+    text = obj.read_text()
+    n = 64
+    mem = R.make_mem("nvidia")
+    oi, ou, meta, trap = mem.alloc(n*64), mem.alloc(n*32), mem.alloc(16), mem.alloc(64)
+    args = (R.pack_slice(oi, n*16) + R.pack_slice(ou, n*4) +
+            R.pack_slice(meta, 4) + struct.pack("<I", n))
+    grid, wg = (1, 1, 1), (n, 1, 1)
+    params = ptx_params(text, "subgroup_ops", args, trap, grid, wg)
+    P.run_kernel(text, "subgroup_ops", grid, wg, mem, params, max_steps=500000)
+    assert mem.read_u(trap, 4) == 0
+    for i in range(n):
+        vals = [3*l - 50 + 5*(i//32) for l in range(32)]
+        odd, = struct.unpack("<i", mem.read_bytes(oi + i*64 + 14*4, 4))
+        assert odd == (min(vals[1::2]) if i & 1 else -777), (i, odd)
+        got = mem.read_u(ou + i*32, 8)
+        want = sum((1 << 32) + v + 100 for v in vals)
+        assert got == want, (i, got, want)
+    print("  ok: nvidia-ptx sm_75 -O2: odd-lane min followed by full-warp u64 sum")
+
+
 def main(cc, work):
     src = work / "fold.fsc"
     src.write_text("\n".join(map(kernel, TYPES)) + "\nfn main() -> i64 { return 0 }\n")
@@ -85,6 +114,7 @@ def main(cc, work):
                 for n, mask in CASES:
                     check(obj, kind, fmt, n, mask)
             print(f"  ok: {backend} sm_{sm} {opt}: active-lane reductions and scans")
+    check_join(cc, work)
 
 
 if __name__ == "__main__":
