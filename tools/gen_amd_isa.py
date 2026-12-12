@@ -19,6 +19,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rdna_targets import rdna_targets
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OVERLAY_PATH = os.path.join(ROOT, "tools", "amd_isa_overlay.json")
 OUT_PATH = os.path.join(ROOT, "compiler", "amdgpu", "isa_tables.fsc")
@@ -360,7 +363,7 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
             if a == "instid0(TRANS32_DEP_1)":
                 imm16 = 0x0005
             elif a == "depctr_sa_sdst(0)":
-                imm16 = 0xFF1E if (gen == 10 and cpu.startswith("gfx101")) else 0xFF9E
+                imm16 = 0xFF1E if cpu.startswith("gfx101") or cpu == "gfx10-1-generic" else 0xFF9E
             elif a == "vmcnt(0)":
                 imm16 = 0x0F70 if gen == 9 else (0x3F70 if gen == 10 else 0x03F7)
             elif op["name"] == "S_BARRIER_WAIT":
@@ -510,10 +513,13 @@ def encode_ref_word_bytes(op, gen=11, cpu="gfx1101"):
     raise ValueError(f"unknown format {fmt}")
 
 
+def llvm_mc_path():
+    rocm = "/opt/rocm/llvm/bin/llvm-mc"
+    return os.environ.get("LLVM_MC") or (rocm if os.path.exists(rocm) else "llvm-mc")
+
+
 def verify_cpu_gen(data, cpu, gen):
-    llvm_mc = "/opt/rocm/llvm/bin/llvm-mc"
-    if not os.path.exists(llvm_mc):
-        llvm_mc = "llvm-mc"
+    llvm_mc = llvm_mc_path()
 
     active_ops = []
     asm_lines = []
@@ -545,8 +551,12 @@ def verify_cpu_gen(data, cpu, gen):
         input="\n".join(asm_lines) + "\n",
         text=True,
         capture_output=True,
-        check=True,
     )
+    if proc.returncode:
+        raise RuntimeError(f"[{cpu}] llvm-mc failed with exit {proc.returncode}: {proc.stderr.strip()}")
+    target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', proc.stdout, re.MULTILINE)
+    if not target or not target.group(1).endswith(f"-{cpu}"):
+        raise RuntimeError(f"[{cpu}] llvm-mc did not select the requested CPU: {proc.stderr.strip()}")
     encodings = []
     for line in proc.stdout.splitlines():
         m = re.search(r"; encoding:\s*\[([^\]]+)\]", line)
@@ -566,17 +576,18 @@ def verify_cpu_gen(data, cpu, gen):
     return len(active_ops)
 
 
-def verify_llvm_mc(data):
+def verify_llvm_mc(data, cpus=None):
     total = 0
-    cpus = [
+    default_cpus = [
         ("gfx908", 9), ("gfx90a", 9), ("gfx942", 9), ("gfx950", 9),
         ("gfx1010", 10), ("gfx1030", 10), ("gfx1101", 11), ("gfx1150", 11), ("gfx1200", 12),
     ]
-    for cpu, gen in cpus:
+    for cpu, gen in (default_cpus if cpus is None else cpus):
         cnt = verify_cpu_gen(data, cpu, gen)
         total += cnt
         print(f"gen_amd_isa OK [{cpu} gen{gen}]: {cnt}/{cnt} opcodes match llvm-mc byte-for-byte")
-    print(f"gen_amd_isa summary OK: {total} checks passed across CDNA (GFX9) + RDNA (GFX10.1/10.3/11/11.5/12)")
+    scope = "CDNA (GFX9) + RDNA (GFX10.1/10.3/11/11.5/12)" if cpus is None else "all RDNA targets"
+    print(f"gen_amd_isa summary OK: {total} checks passed across {scope}")
 
 
 def main():
@@ -584,7 +595,11 @@ def main():
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--verify-llvm-mc", action="store_true")
+    ap.add_argument("--all-rdna", action="store_true",
+                    help="verify every documented RDNA target, including generic profiles")
     args = ap.parse_args()
+    if args.all_rdna and not args.verify_llvm_mc:
+        ap.error("--all-rdna requires --verify-llvm-mc")
 
     with open(OVERLAY_PATH, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -627,7 +642,11 @@ def main():
             sys.exit(1)
         print(f"gen_amd_isa check OK ({len(data['targets'])} targets, {len(data['ops'])} ops)")
     if args.verify_llvm_mc:
-        verify_llvm_mc(data)
+        try:
+            cpus = [(t["name"], t["isa_gen"]) for t in rdna_targets(data)] if args.all_rdna else None
+            verify_llvm_mc(data, cpus)
+        except (OSError, ValueError, RuntimeError) as exc:
+            ap.exit(1, f"gen_amd_isa FAIL: {exc}\n")
 
 
 if __name__ == "__main__":
