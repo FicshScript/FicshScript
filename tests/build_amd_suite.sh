@@ -28,7 +28,17 @@ if [ ! -x "$FICSHC" ]; then
     exit 1
 fi
 
-AMD_TARGETS="amd:gfx1010,amd:gfx1030,amd:gfx1101,amd:gfx1150,amd:gfx1200,amd:gfx10-1-generic,amd:gfx10-3-generic,amd:gfx11-generic,amd:gfx12-generic,amd:gfx908,amd:gfx90a,amd:gfx942,amd:gfx950"
+# Ship a concrete image for every target, including GPUs whose ROCr cannot
+# load the generic COv6 fallback. Keep the generic and CDNA images as well.
+AMD_TARGETS="$(python3 -I - "$ROOT/tools/amd_isa_overlay.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fp:
+    targets = [entry["name"] for entry in json.load(fp)["targets"]]
+if not targets or len(set(targets)) != len(targets):
+    sys.exit("invalid or duplicate AMD targets")
+print(",".join("amd:" + name for name in targets))
+PYEOF
+)"
 
 mkdir -p "$OUT/src" "$OUT/artifacts"
 cp "$VERIFIER" "$OUT/verify_amd_hsaco.py"
@@ -163,7 +173,7 @@ fn main() -> i64 {
 }
 EOF
 
-# Compile fat x86_64-linux binaries (11 AMD HSACO targets)
+# Compile fat x86_64-linux binaries for all supported AMD targets
 "$FICSHC" -O2 --target=x86_64-linux --gpu="$AMD_TARGETS" "$OUT/src/amd_vec_add.fsc" -o "$OUT/amd_vec_add"
 "$FICSHC" -O2 --target=x86_64-linux --gpu="$AMD_TARGETS" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" -o "$OUT/amd_sgemm_tiled"
 "$FICSHC" -O2 --target=x86_64-linux --gpu="$AMD_TARGETS" "$ROOT/tests/gpu/p1b_scan_hist.fsc" -o "$OUT/amd_scan_hist"
@@ -176,11 +186,18 @@ EOF
 "$FICSHC" -O2 --gpu="$AMD_TARGETS" --gpu-emit-only --gpu-emit-dir="$OUT/artifacts" "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc"
 "$FICSHC" -O2 --gpu="$AMD_TARGETS" --gpu-watchdog=1000 --gpu-emit-only --gpu-emit-dir="$OUT/artifacts" "$OUT/src/amd_watchdog_abort.fsc"
 
+IFS=, read -ra targets <<< "$AMD_TARGETS"
+for target in "${targets[@]}"; do
+    for kernel in vec_add_k sgemm_tiled_16x16 spin_forever_k; do
+        file="$OUT/artifacts/$kernel.${target#amd:}.hsaco"
+        if [[ ! -s "$file" ]]; then echo "FAIL: missing $file" >&2; exit 1; fi
+    done
+done
 for f in "$OUT"/artifacts/*.hsaco; do
     base="$(basename "$f")"
     case "$base" in
-        spin_forever_k*) python3 "$VERIFIER" --require-watchdog "$f" >/dev/null ;;
-        *)               python3 "$VERIFIER" "$f" >/dev/null ;;
+        spin_forever_k*) python3 -I "$VERIFIER" --require-watchdog "$f" >/dev/null ;;
+        *)               python3 -I "$VERIFIER" "$f" >/dev/null ;;
     esac
 done
 
