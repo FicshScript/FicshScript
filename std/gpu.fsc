@@ -311,6 +311,7 @@ struct GpuSubmission {
     hsa_ka_ptr: *u8,
     hsa_ka_cap: i64,
     event: u64,
+    cu_meta: *const u8,
     recorded: bool,
     whole: bool,
     default_stream: bool,
@@ -5228,14 +5229,43 @@ fn gpu_cuda_find_ptx_meta(bundle: *const u8, kid: i64, dev_sm: i64) -> *const u8
     return best
 }
 
+// Report the selected image, which can target a different SM than the device.
+// Transfer-only submissions have no image.
 @allow(mem_all)
-fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8, is_ptx: bool, out_mod: *u64) -> i64 {
+fn gpu_cuda_image(bundle: *const u8, meta: *const u8) {
+    if meta == null { return }
+    if gpu_rd32(meta, 4) as i64 == GPU_BACKEND_NVIDIA {
+        gpu_eprint(" format=cubin target=sm_")
+    } else {
+        gpu_eprint(" format=PTX target=sm_")
+    }
+    gpu_eprint_u64(gpu_rd32(meta, 8) as u64)
+    let q = gpu_rd32(meta, 20)
+    if q == 1u32 { gpu_eprint("a") } else if q == 2u32 { gpu_eprint("f") }
+    gpu_eprint(" kernel=")
+    gpu_eprint_kernel_name(bundle, gpu_rd32(meta, 0) as i64)
+}
+
+// Report before cleanup can encounter another failure or trap on live buffers.
+@allow(mem_all)
+fn gpu_cuda_error(api: *const u8, rc: i32, bundle: *const u8, meta: *const u8) {
+    gpu_eprint("[ficsh-gpu nvidia] ")
+    gpu_eprint(api)
+    gpu_eprint(" failed CUDA status=")
+    gpu_eprint_u64(rc as u64)
+    if rc == 0i32 { gpu_eprint(" (null handle)") }
+    gpu_cuda_image(bundle, meta)
+    gpu_eprint("\n")
+}
+
+@allow(mem_all)
+fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8, is_ptx: bool, out_mod: *u64) -> i32 {
     let blob_idx = gpu_rd32(meta, 12) as i64
     var i: i64 = 0
     while i < st.cu_mod_cnt {
         if st.cu_mods[i].bundle == bundle && st.cu_mods[i].blob_idx == blob_idx {
             *out_mod = st.cu_mods[i].mod_h
-            return GPU_OK
+            return 0i32
         }
         i += 1
     }
@@ -5254,7 +5284,7 @@ fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8,
         let fn_ld = st.cu_ModuleLoadData as extern fn(*u64, *const u8) -> i32
         rc = fn_ld(&mod_h, img)
     }
-    if rc != 0i32 || mod_h == 0u64 { return GPU_ERR_LAUNCH }
+    if rc != 0i32 || mod_h == 0u64 { return rc }
 
     if st.cu_mod_cnt < GPU_CU_MOD_CAP {
         let ms = st.cu_mod_cnt
@@ -5264,7 +5294,7 @@ fn gpu_cuda_get_or_load_mod(st: *GpuRtState, bundle: *const u8, meta: *const u8,
         st.cu_mods[ms].mod_h    = mod_h
     }
     *out_mod = mod_h
-    return GPU_OK
+    return 0i32
 }
 
 @allow(mem_all)
@@ -5292,38 +5322,55 @@ fn gpu_cuda_select_and_load(
 
     var meta: *const u8 = null as *const u8
     var mod_h: u64 = 0u64
-    var is_ptx = false
-
+    var rejected: *const u8 = null as *const u8
+    var native_rc = 0i32
     if !prefer_ptx {
         meta = gpu_cuda_find_sass_meta(bundle, kid, dev_sm, false)
         if meta == null { meta = gpu_cuda_find_sass_meta(bundle, kid, dev_sm, true) }
         if meta != null {
-            if gpu_cuda_get_or_load_mod(st, bundle, meta, false, &mod_h) != GPU_OK {
-                if dbg_nv {
-                    gpu_eprint("[ficsh-gpu nvidia] the driver rejected the native cubin for this GPU; using the PTX version (slower first launch)\n")
-                }
+            native_rc = gpu_cuda_get_or_load_mod(st, bundle, meta, false, &mod_h)
+            if native_rc != 0i32 || mod_h == 0u64 {
+                rejected = meta
                 meta = null as *const u8
-                mod_h = 0u64
             }
         }
     }
 
+    let is_ptx = meta == null
+    if is_ptx { meta = gpu_cuda_find_ptx_meta(bundle, kid, dev_sm) }
     if meta == null {
-        meta = gpu_cuda_find_ptx_meta(bundle, kid, dev_sm)
-        if meta == null {
-            var sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA, dev_sm)
-            if sk == null { sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA_PTX, dev_sm) }
-            if sk != null { gpu_rt_report_skipped(st, bundle, kid, sk) }
-            return GPU_ERR_UNSUPPORTED
-        }
-        is_ptx = true
-        if gpu_cuda_get_or_load_mod(st, bundle, meta, true, &mod_h) != GPU_OK { return GPU_ERR_LAUNCH }
+        if rejected != null { gpu_cuda_error("cuModuleLoadData", native_rc, bundle, rejected) }
+        var sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA, dev_sm)
+        if sk == null { sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_NVIDIA_PTX, dev_sm) }
+        if sk != null { gpu_rt_report_skipped(st, bundle, kid, sk) }
+        return GPU_ERR_UNSUPPORTED
     }
 
-    let sym_off = gpu_rd32(meta, 44) as i64
-    let fn_gf = st.cu_ModuleGetFunction as extern fn(*u64, u64, *const u8) -> i32
+    var rc = 0i32
+    var api = "cuModuleGetFunction"
     var fn_h: u64 = 0u64
-    if fn_gf(&fn_h, mod_h, bundle + sym_off) != 0 || fn_h == 0u64 { return GPU_ERR_LAUNCH }
+    if is_ptx { rc = gpu_cuda_get_or_load_mod(st, bundle, meta, true, &mod_h) }
+    if rc != 0i32 || mod_h == 0u64 {
+        api = "cuModuleLoadData"
+        if st.cu_ModuleLoadDataEx != null { api = "cuModuleLoadDataEx" }
+    } else {
+        let sym_off = gpu_rd32(meta, 44) as i64
+        let fn_gf = st.cu_ModuleGetFunction as extern fn(*u64, u64, *const u8) -> i32
+        rc = fn_gf(&fn_h, mod_h, bundle + sym_off)
+    }
+    let failed = rc != 0i32 || fn_h == 0u64
+    if rejected != null && (dbg_nv || failed) {
+        gpu_cuda_error("cuModuleLoadData", native_rc, bundle, rejected)
+    }
+    if failed {
+        gpu_cuda_error(api, rc, bundle, meta)
+        return GPU_ERR_LAUNCH
+    }
+    if rejected != null && dbg_nv {
+        gpu_eprint("[ficsh-gpu nvidia] using PTX fallback")
+        gpu_cuda_image(bundle, meta)
+        gpu_eprint("\n")
+    }
 
     var f_max_threads: u32 = 0u32
     var f_static_smem: u32 = gpu_rd32(meta, 64)
@@ -5358,21 +5405,40 @@ fn gpu_cuda_select_and_load(
 // A stream query also covers an accepted launch whose event recording failed.
 // Drivers without event/query support use the synchronous compatibility path.
 @allow(mem_all)
-fn gpu_cuda_wait_stream(st: *GpuRtState, stream: u64, poll: bool) -> i64 {
+fn gpu_cuda_wait_stream(st: *GpuRtState, s: *GpuSubmission, stream: u64, poll: bool) -> i64 {
     if st.cu_StreamQuery == null {
         if poll { return GPU_PENDING }
         let sync = st.cu_StreamSynchronize as extern fn(u64) -> i32
-        if sync(stream) != 0 { return GPU_ERR_LAUNCH }
+        let rc = sync(stream)
+        if rc != 0 {
+            gpu_cuda_error("cuStreamSynchronize", rc, s.bundle, s.cu_meta)
+            return GPU_ERR_LAUNCH
+        }
         return GPU_OK
     }
-    let query = st.cu_StreamQuery as extern fn(u64) -> i32
+    return gpu_cuda_query(s, st.cu_StreamQuery, stream, poll, "cuStreamQuery")
+}
+
+@allow(mem_all)
+fn gpu_cuda_query(s: *GpuSubmission, func: *void, handle: u64, poll: bool, api: *const u8) -> i64 {
+    let query = func as extern fn(u64) -> i32
     let start = os_clock_ns()
     loop {
-        let rc = query(stream)
+        let rc = query(handle)
         if rc == 0i32 { return GPU_OK }
-        if rc != 600i32 { return GPU_ERR_LAUNCH }
+        if rc != 600i32 { // CUDA_ERROR_NOT_READY
+            gpu_cuda_error(api, rc, s.bundle, s.cu_meta)
+            return GPU_ERR_LAUNCH
+        }
         if poll { return GPU_PENDING }
-        if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
+        if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS {
+            gpu_eprint("[ficsh-gpu nvidia] host wait timed out in ")
+            gpu_eprint(api)
+            gpu_eprint(" CUDA status=600 (not ready)")
+            gpu_cuda_image(s.bundle, s.cu_meta)
+            gpu_eprint("\n")
+            return GPU_ERR_LAUNCH
+        }
         @pause()
     }
 }
@@ -5381,10 +5447,9 @@ fn gpu_cuda_wait_stream(st: *GpuRtState, stream: u64, poll: bool) -> i64 {
 // failed NULL-stream wait keep both ends alive until the next successful drain.
 @allow(mem_all)
 fn gpu_cuda_null_barrier(st: *GpuRtState, s: *GpuSubmission, addr: u64) -> i64 {
-    let rc = gpu_cuda_wait_stream(st, 0u64, false)
+    let rc = gpu_cuda_wait_stream(st, s, 0u64, false)
     if rc != GPU_OK {
         s.default_stream = true
-        s.bundle = null as *const u8
         gpu_publish(st, s)
         if addr != 0u64 { gpu_mark(st, addr, s) }
     }
@@ -5397,7 +5462,11 @@ fn gpu_cuda_prepare(st: *GpuRtState, s: *GpuSubmission, bytes: i64) -> i64 {
        st.cu_EventRecord != null && st.cu_EventQuery != null {
         let create = st.cu_EventCreate as extern fn(*u64, u32) -> i32
         var event: u64
-        if create(&event, 2u32) != 0 { return GPU_ERR_ALLOC }
+        let rc = create(&event, 2u32)
+        if rc != 0 {
+            gpu_cuda_error("cuEventCreate", rc, s.bundle, s.cu_meta)
+            return GPU_ERR_ALLOC
+        }
         s.event = event
     }
     if bytes <= s.stg_cap { return GPU_OK }
@@ -5426,16 +5495,22 @@ fn gpu_cuda_prepare(st: *GpuRtState, s: *GpuSubmission, bytes: i64) -> i64 {
 fn gpu_cuda_record(st: *GpuRtState, s: *GpuSubmission) {
     if s.event != 0u64 {
         let record = st.cu_EventRecord as extern fn(u64, u64) -> i32
-        if record(s.event, st.streams[s.stream].native) == 0 { s.recorded = true; return }
+        let rc = record(s.event, st.streams[s.stream].native)
+        if rc == 0 { s.recorded = true; return }
+        gpu_cuda_error("cuEventRecord", rc, s.bundle, s.cu_meta)
     }
-    if st.cu_StreamQuery == null && gpu_cuda_wait_stream(st, st.streams[s.stream].native, false) == GPU_OK { return }
+    if st.cu_StreamQuery == null && gpu_cuda_wait_stream(st, s, st.streams[s.stream].native, false) == GPU_OK { return }
     s.whole = true
 }
 
 @allow(mem_all)
 fn gpu_cuda_read_trap(st: *GpuRtState, s: *GpuSubmission) -> i64 {
     let copy = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
-    if copy(&s.cu_rec[0], st.cu_trap_dev + s.offset as u64, 64u64) != 0 { return GPU_ERR_LAUNCH }
+    let rc = copy(&s.cu_rec[0], st.cu_trap_dev + s.offset as u64, 64u64)
+    if rc != 0 {
+        gpu_cuda_error("cuMemcpyDtoH", rc, s.bundle, s.cu_meta)
+        return GPU_ERR_LAUNCH
+    }
     s.trap = &s.cu_rec[0]
     s.readback = false
     return GPU_OK
@@ -5450,6 +5525,7 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
     var cu_static_smem: u64 = 0u64
     let lrc = gpu_cuda_select_and_load(st, bundle, kid, &fn_h, &meta, &cu_max_wg, &cu_static_smem)
     if lrc != GPU_OK { return lrc }
+    s.cu_meta = meta
 
     let ka_sz    = gpu_rd32(meta, 16) as i64
     let trap_off = (gpu_rd32(meta, 24) as i32) as i64
@@ -5463,7 +5539,11 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
     if cfg.shared_bytes > 0u32 && st.info.lds_bytes > 0i32 &&
        cu_static_smem + (cfg.shared_bytes as u64) > (st.info.lds_bytes as u64) && st.cu_FuncSetAttribute != null {
         let fn_fsa = st.cu_FuncSetAttribute as extern fn(u64, i32, i32) -> i32
-        if fn_fsa(fn_h, 8i32, cfg.shared_bytes as i32) != 0 { return GPU_ERR_CONFIG }
+        let rc = fn_fsa(fn_h, 8i32, cfg.shared_bytes as i32)
+        if rc != 0 {
+            gpu_cuda_error("cuFuncSetAttribute", rc, s.bundle, s.cu_meta)
+            return GPU_ERR_CONFIG
+        }
     }
     let wg_x = geom.wx; let wg_y = geom.wy; let wg_z = geom.wz
     let gx = geom.gx; let gy = geom.gy; let gz = geom.gz
@@ -5495,12 +5575,20 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
     if trap_off >= 0 {
         if st.cu_MemsetD8Async != null {
             let clear = st.cu_MemsetD8Async as extern fn(u64, u8, u64, u64) -> i32
-            if clear(trap, 0u8, 64u64, stream) != 0 { return GPU_ERR_LAUNCH }
+            let rc = clear(trap, 0u8, 64u64, stream)
+            if rc != 0 {
+                gpu_cuda_error("cuMemsetD8Async", rc, s.bundle, s.cu_meta)
+                return GPU_ERR_LAUNCH
+            }
         } else {
-            if gpu_cuda_wait_stream(st, stream, false) != GPU_OK { return GPU_ERR_LAUNCH }
+            if gpu_cuda_wait_stream(st, s, stream, false) != GPU_OK { return GPU_ERR_LAUNCH }
             gpu_zero(s.stg_ptr, 64)
             let copy = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
-            if copy(trap, s.stg_ptr, 64u64) != 0 { return GPU_ERR_LAUNCH }
+            let rc = copy(trap, s.stg_ptr, 64u64)
+            if rc != 0 {
+                gpu_cuda_error("cuMemcpyHtoD", rc, s.bundle, s.cu_meta)
+                return GPU_ERR_LAUNCH
+            }
             if gpu_cuda_null_barrier(st, s, 0u64) != GPU_OK { return GPU_ERR_LAUNCH }
         }
         gpu_wr64(st.cu_ka_ptr, trap_off, trap)
@@ -5525,10 +5613,10 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
     let fn_lk = st.cu_LaunchKernel as extern fn(u64, u32, u32, u32, u32, u32, u32, u32, u64, **void, **void) -> i32
     let lk_rc = fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, stream, null as **void, &extra[0])
     if lk_rc != 0 {
+        gpu_cuda_error("cuLaunchKernel", lk_rc, bundle, meta)
         // A failed launch can leave a trap clear in flight on another stream.
         // Retain its slot even though the caller receives no launch ticket.
         if trap_off >= 0 && st.cu_MemsetD8Async != null {
-            s.bundle = null as *const u8
             gpu_cuda_record(st, s)
             gpu_publish(st, s)
         }
@@ -5550,9 +5638,12 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
         s.readback = true
         if !s.pageable && st.cu_MemcpyDtoHAsync != null {
             let copy = st.cu_MemcpyDtoHAsync as extern fn(*u8, u64, u64, u64) -> i32
-            if copy(s.stg_ptr, trap, 64u64, stream) == 0 {
+            let rc = copy(s.stg_ptr, trap, 64u64, stream)
+            if rc == 0 {
                 s.readback = false
                 s.trap = s.stg_ptr
+            } else {
+                gpu_cuda_error("cuMemcpyDtoHAsync", rc, s.bundle, s.cu_meta)
             }
         }
     }
@@ -5756,13 +5847,10 @@ fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
                 if wait(s.hsa_signal, 0i32, 0, 0u64, 1i32) == 0 { return GPU_OK }
             }
         } else {
-            if s.default_stream { return gpu_cuda_wait_stream(st, 0u64, poll) }
-            if s.whole { return gpu_cuda_wait_stream(st, st.streams[s.stream].native, poll) }
+            if s.default_stream { return gpu_cuda_wait_stream(st, s, 0u64, poll) }
+            if s.whole { return gpu_cuda_wait_stream(st, s, st.streams[s.stream].native, poll) }
             if !s.recorded { return GPU_OK }
-            let query = st.cu_EventQuery as extern fn(u64) -> i32
-            let rc = query(s.event)
-            if rc == 0i32 { return GPU_OK }
-            if rc != 600i32 { return GPU_ERR_LAUNCH } // CUDA_ERROR_NOT_READY
+            return gpu_cuda_query(s, st.cu_EventQuery, s.event, poll, "cuEventQuery")
         }
         if poll { return GPU_PENDING }
         if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
@@ -5879,6 +5967,7 @@ fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) ->
     s.host_dst = null as *u8
     s.trap = null as *u8
     s.bundle = null as *const u8
+    s.cu_meta = null as *const u8
     s.recorded = false
     s.whole = false
     s.default_stream = false
@@ -6233,7 +6322,7 @@ fn gpu_submit_copy(st: *GpuRtState, s: *GpuSubmission, addr: u64, vk_buf: u64,
             gpu_cuda_record(st, s)
         } else {
             // Legacy driver: order both sides of the NULL-stream transfer.
-            if gpu_cuda_wait_stream(st, h, false) != GPU_OK { return GPU_ERR_LAUNCH }
+            if gpu_cuda_wait_stream(st, s, h, false) != GPU_OK { return GPU_ERR_LAUNCH }
             if download {
                 let copy = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
                 if copy(s.stg_ptr, addr, n as u64) != 0 { return GPU_ERR_COPY }
