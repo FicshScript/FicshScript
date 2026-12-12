@@ -310,8 +310,8 @@ fn grid_k(out: []global u32) {
 
 fn check_wg(q: *GpuQueue, dev: *GpuDevice) -> i64 {
     var b = gpu_alloc[u32](dev, 1024)
-    if b.state == null { return 1 }
     defer gpu_free[u32](dev, &b)
+    if b.state == null { return 1 }
 
     let cfg_bad = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 2048u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
     if @gpu_launch(q, cfg_bad, wg_dyn_k, gpu_slice[u32](&b), 1024u32) != GPU_ERR_CONFIG { return 2 }
@@ -327,8 +327,8 @@ fn check_wg(q: *GpuQueue, dev: *GpuDevice) -> i64 {
 
 fn check_amd_lds(q: *GpuQueue, dev: *GpuDevice) -> i64 {
     var b = gpu_alloc[u32](dev, 4)
-    if b.state == null { return 10 }
     defer gpu_free[u32](dev, &b)
+    if b.state == null { return 10 }
 
     let cfg_bad = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 32768u32 }
     if @gpu_launch(q, cfg_bad, sh48k_k, gpu_slice[u32](&b)) != GPU_ERR_CONFIG { return 11 }
@@ -344,8 +344,8 @@ fn check_amd_lds(q: *GpuQueue, dev: *GpuDevice) -> i64 {
 
 fn check_amd_grid_wrap(q: *GpuQueue, dev: *GpuDevice) -> i64 {
     var b = gpu_alloc[u32](dev, 4)
-    if b.state == null { return 20 }
     defer gpu_free[u32](dev, &b)
+    if b.state == null { return 20 }
 
     // 4194305 * 1024 = 4294968320 > 0xFFFFFFFF (would wrap u32 AQL grid_size_x)
     let cfg_bad = GpuLaunchCfg { grid: Dim3 { x: 4194305u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 1024u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
@@ -362,8 +362,8 @@ fn check_amd_grid_wrap(q: *GpuQueue, dev: *GpuDevice) -> i64 {
 
 fn check_vk_grid_y(q: *GpuQueue, dev: *GpuDevice) -> i64 {
     var b = gpu_alloc[u32](dev, 4)
-    if b.state == null { return 30 }
     defer gpu_free[u32](dev, &b)
+    if b.state == null { return 30 }
 
     // RADV & lavapipe maxComputeWorkGroupCount[1] == 65535; 70000 exceeds it
     let cfg_bad = GpuLaunchCfg { grid: Dim3 { x: 1u32, y: 70000u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }

@@ -48,6 +48,10 @@ fn mem_rt_instrument_fn(fi: i64) {
                                            MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL |
                                            MF_THREAD_SPAWN | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 ||
                              str_eq_cstr(fn_p, fn_l, "cond_wait")
+    var contracts: [33]MemContract
+    var deferred_res_ptr: [32]i64
+    var deferred_res_handle: [32]i64
+    var deferred_res_kind: [32]i64
     var vc = g_funcs[fi].vreg_count
     let orig_scnt = g_funcs[fi].slot_count
     let orig_sstart = g_funcs[fi].slot_start
@@ -769,7 +773,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             let cfl = ma_call_flags(inst)
             let rarg_idx = ma_call_res_arg(inst)
             let rkind32 = mem_rt_dom32(ma_call_res_kind(inst))
-            let rfail = ma_call_res_fail(inst)
+            let rfail = ma_call_acq_fail(inst)
             let elide_res = use_prf && (inst.proof & PRF_RES_BALANCED) != 0
             let do_alloc_hooks = !skip_internal_alloc_hooks
             let do_res_hooks = !skip_res_lck_hooks && !elide_res
@@ -1157,58 +1161,79 @@ fn mem_rt_instrument_fn(fi: i64) {
                 }
             }
 
-            // Pre-call resource release/use, thread join/detach, and lock protocol hooks (elided if PRF_RES_BALANCED)
-            if do_res_hooks && res_arg_v >= 0 {
-                if (cfl & (MF_RES_RELEASE | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 && g_rt_fn_res_rel >= 0 {
-                    var ekind = rkind32
-                    if (cfl & (MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 {
-                        ekind = mem_rt_dom32(fnv1a_cstr("thread")) | (1 << 32)
-                    } else if rarg_idx >= 0 && rarg_idx < pend_cnt && type_is_ptr(g_ir[g_pass_arg_a[rarg_idx]].tid) {
-                        // handle passed as a pointer to the struct that holds it (gpu_shutdown(&dev)): read it through the pointer
-                        ekind = rkind32 | (2 << 32)
-                    }
-                    let kv = vc; vc += 1
-                    let lv = vc; vc += 1
-                    mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, kv, -1, -1, ekind, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
-                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
-                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
-                    ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
-                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_rel, TID_VOID)
-                    g_ir[hc].aux = 3
-                } else if (cfl & MF_RES_USE) != 0 && g_rt_fn_res_use >= 0 &&
-                          !(rarg_idx >= 0 && rarg_idx < pend_cnt && type_is_ptr(g_ir[g_pass_arg_a[rarg_idx]].tid)) {
-                    // (a handle passed as a pointer to its struct, as in gpu_queue(&dev), is checked statically only)
-                    let kv = vc; vc += 1
-                    let lv = vc; vc += 1
-                    mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, kv, -1, -1, rkind32, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
-                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
-                    ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
-                    ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
-                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_use, TID_VOID)
-                    g_ir[hc].aux = 3
-                } else if (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && g_rt_fn_lck_op >= 0 {
-                    var lmode: i64 = 1
-                    if (cfl & MF_RWLOCK_RD) != 0 { lmode = 2 }
-                    var lop: i64 = 0
-                    if (cfl & MF_LOCK_REL) != 0 { lop = 2 }
-                    let omv = vc; vc += 1
-                    let okv = vc; vc += 1
-                    let lv = vc; vc += 1
-                    mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | lop, TID_I64)
-                    ir_emit(IROp.ConstI, okv, -1, -1, 1, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
-                    ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
-                    ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
-                    ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
-                    ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
-                    let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_lck_op, TID_VOID)
-                    g_ir[hc].aux = 4
+            var deferred_res_count: i64 = 0
+            // Pre-call resource hooks. Uses observe the incoming state, before releases.
+            if do_res_hooks && (cfl & (MF_RES_USE | MF_RES_RELEASE | MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 {
+                var nct = ma_call_resource_params(inst, cfl, &contracts[0])
+                let is_thread = (cfl & (MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0
+                if is_thread {
+                    contracts[nct] = MemContract { kind: MC_RES_RELEASE, ptr_arg: rarg_idx, len_arg: fnv1a_cstr("thread") as i64 }
+                    nct += 1
                 }
+                for pass in 0..2 {
+                    for ri in 0..nct {
+                        let ct = &contracts[ri]
+                        let rel = ct.kind == MC_RES_RELEASE
+                        if rel != (pass == 1) || ct.ptr_arg < 0 || ct.ptr_arg >= pend_cnt { continue }
+                        let arg = &g_ir[g_pass_arg_a[ct.ptr_arg]]
+                        let ptr = type_is_ptr(arg.tid)
+                        var hook = g_rt_fn_res_use
+                        if rel { hook = g_rt_fn_res_rel }
+                        // Borrowed struct handles are only checked statically.
+                        if hook < 0 || (!rel && ptr) { continue }
+                        var kind = mem_rt_dom32(ct.len_arg as u64)
+                        if is_thread && ri == nct - 1 { kind = kind | (1 << 32) }
+                        else if ptr { kind = kind | (2 << 32) }
+                        let hash = ct.len_arg as u64
+                        if rel && ptr && (hash == fnv1a_cstr("gpu_device") || hash == fnv1a_cstr("gpu_buffer")) {
+                            // gpu_free/gpu_shutdown clear their handle on success.
+                            // Capture the previous handle without reading through null.
+                            let handle = vc; vc += 1
+                            mem_rt_ensure_vreg_cap(vc + 64)
+                            let skip = g_funcs[fi].label_count
+                            g_funcs[fi].label_count += 1
+                            ir_emit(IROp.ConstI, handle, -1, -1, 0, TID_U64)
+                            ir_emit(IROp.BrZ, -1, arg.a, -1, skip, TID_U64)
+                            ir_emit(IROp.Load, handle, arg.a, -1, 0, TID_U64)
+                            ir_emit(IROp.Label, skip, -1, -1, 0, TID_VOID)
+                            deferred_res_ptr[deferred_res_count] = arg.a
+                            deferred_res_handle[deferred_res_count] = handle
+                            deferred_res_kind[deferred_res_count] = mem_rt_dom32(hash)
+                            deferred_res_count += 1
+                            continue
+                        }
+
+                        let kv = vc; vc += 1
+                        let lv = vc; vc += 1
+                        mem_rt_ensure_vreg_cap(vc + 64)
+                        ir_emit(IROp.ConstI, kv, -1, -1, kind, TID_I64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.Arg, -1, arg.a, -1, 0, TID_I64)
+                        ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
+                        ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
+                        let hc = ir_emit(IROp.Call, -1, -1, -1, hook, TID_VOID)
+                        g_ir[hc].aux = 3
+                    }
+                }
+            }
+            if do_res_hooks && res_arg_v >= 0 && (cfl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && g_rt_fn_lck_op >= 0 {
+                var lmode: i64 = 1
+                if (cfl & MF_RWLOCK_RD) != 0 { lmode = 2 }
+                var lop: i64 = 0
+                if (cfl & MF_LOCK_REL) != 0 { lop = 2 }
+                let omv = vc; vc += 1
+                let okv = vc; vc += 1
+                let lv = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | lop, TID_I64)
+                ir_emit(IROp.ConstI, okv, -1, -1, 1, TID_I64)
+                ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
+                ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
+                ir_emit(IROp.Arg, -1, lv, -1, 3, TID_I64)
+                let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_lck_op, TID_VOID)
+                g_ir[hc].aux = 4
             }
 
             // A raw `syscall(SYS_read, fd, buf, len)` fills `buf` with as many bytes as it returns
@@ -1293,6 +1318,27 @@ fn mem_rt_instrument_fn(fi: i64) {
             g_ir[orig].sret = inst.sret
             g_ir[orig].line = inst.line
             g_ir[orig].proof = inst.proof
+
+            for i in 0..deferred_res_count {
+                let skip = g_funcs[fi].label_count
+                g_funcs[fi].label_count += 1
+                let current = vc; vc += 1
+                let kind = vc; vc += 1
+                let line = vc; vc += 1
+                mem_rt_ensure_vreg_cap(vc + 64)
+                let handle = deferred_res_handle[i]
+                ir_emit(IROp.BrZ, -1, handle, -1, skip, TID_U64)
+                ir_emit(IROp.Load, current, deferred_res_ptr[i], -1, 0, TID_U64)
+                ir_emit(IROp.BrNZ, -1, current, -1, skip, TID_U64)
+                ir_emit(IROp.ConstI, kind, -1, -1, deferred_res_kind[i], TID_I64)
+                ir_emit(IROp.ConstI, line, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.Arg, -1, handle, -1, 0, TID_I64)
+                ir_emit(IROp.Arg, -1, kind, -1, 1, TID_I64)
+                ir_emit(IROp.Arg, -1, line, -1, 2, TID_I64)
+                let hc = ir_emit(IROp.Call, -1, -1, -1, g_rt_fn_res_rel, TID_VOID)
+                g_ir[hc].aux = 3
+                ir_emit(IROp.Label, skip, -1, -1, 0, TID_VOID)
+            }
 
             // Post-call hook for @alloc or @realloc (registers pointer, size, source line & domain)
             if role == AllocRole.Alloc && inst.dst >= 0 && g_rt_fn_on_alloc >= 0 && do_alloc_hooks {
@@ -1423,7 +1469,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     let fv = vc; vc += 1
                     let lv = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, kv, -1, -1, rkind32, TID_I64)
+                    ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(ma_call_acq_kind(inst)), TID_I64)
                     ir_emit(IROp.ConstI, fv, -1, -1, rfail, TID_I64)
                     ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
                     ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_I64)
@@ -1438,7 +1484,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     var tfm: i64 = 3
                     if th_v < 0 && inst.dst >= 0 { th_v = inst.dst; tfm = 0 }
                     var acq_kind = mem_rt_dom32(fnv1a_cstr("thread"))
-                    if (cfl & MF_THREAD_SPAWN) == 0 { acq_kind = rkind32 }
+                    if (cfl & MF_THREAD_SPAWN) == 0 { acq_kind = mem_rt_dom32(ma_call_acq_kind(inst)) }
                     if th_v >= 0 {
                         let kv = vc; vc += 1
                         let fv = vc; vc += 1

@@ -173,6 +173,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         if gpu_download(&q, data[..], &b) != 0 || data[31] != 123u32 { return 11 }
     } else if mode == 2u32 {
         var z = gpu_alloc[u32](&dev, 0)
+        defer gpu_free(&dev, &z)
         return @gpu_launch(&q, cfg, raw, gpu_ptr(&z), 0u32)
     } else if mode == 3u32 {
         return @gpu_launch(&q, cfg, tile, gpu_slice(&b), 31u32)
