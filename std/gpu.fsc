@@ -122,6 +122,7 @@ struct GpuDevice {
 struct GpuQueue {
     state: *u8,
     backend: i64,
+    stream: i64,
 }
 
 struct GpuBuf[T] {
@@ -237,9 +238,8 @@ const GPU_VK_PIPE_INIT_CAP = 64
 const GPU_VK_PIPE_MAX_CAP  = 65536
 const GPU_EXEC_CACHE_CAP   = 16
 const GPU_KERN_CACHE_CAP   = 64
-const GPU_VK_BUF_INIT_CAP  = 512      // entries; 512 * 24 B = 3 pages
-const GPU_VK_BUF_MAX_CAP   = 16777216 // entries (384 MiB of table); gpu_alloc fails beyond this
-const GPU_ASYNC_SLOTS    = 4
+const GPU_VK_BUF_INIT_CAP  = 512      // entries
+const GPU_VK_BUF_MAX_CAP   = 16777216 // entries; gpu_alloc fails beyond this
 const GPU_CU_MOD_CAP     = 16
 const GPU_CU_FN_CAP      = 64
 const GPU_TIMEOUT_NS: u64 = 15000000000u64
@@ -259,23 +259,63 @@ struct GpuVkPipeEntry {
     pipe_h: u64,
 }
 
+const GPU_STREAMS = 8
+
 struct GpuVkBufEntry {
+    last: [GPU_STREAMS]u64, // most recent use per stream, moves with the sorted entry
     addr: u64,
     vk_buf: u64,
     byte_len: i64,
 }
 
-struct GpuVkAsyncSlot {
-    active: i64,
-    is_dl: i64,
+// A queue borrows the device. Its native resources live until gpu_shutdown.
+// The top byte of a ticket is the stream index. Sequence 0 is reserved.
+const GPU_ASYNC_SLOTS = 32
+const GPU_PENDING = 1
+const GPU_SEQ_MASK: u64 = 0x00FFFFFFFFFFFFFFu64
+const GPU_TRAP_STRIDE = 256 // also satisfies minStorageBufferOffsetAlignment
+const GPU_TRAP_BYTES = GPU_TRAP_STRIDE * GPU_ASYNC_SLOTS
+
+struct GpuStream {
+    issued: u64,
+    observed: u64,
+    native: u64, // VkQueue, hsa_queue_t* or CUstream
+    hsa_write: u64,
+    sem: u64,
+}
+
+// Resources below the ticket fields are reusable only after retirement.
+// Slots live in separate pages, so probe-only devices need no dispatch storage.
+struct GpuSubmission {
     ticket: u64,
-    nbytes: i64,
+    order: u64,
+    stream: i64,
+    offset: i64,
+    bundle: *const u8,
+    kid: i64,
+    line: i64,
+    trap: *u8,
     host_dst: *u8,
+    nbytes: i64,
     cmd_buf: u64,
+    xfer_buf: u64,
+    fence: u64,
+    desc_pool: u64,
     stg_buf: u64,
     stg_mem: u64,
     stg_ptr: *u8,
     stg_cap: i64,
+    stg_bda: u64,
+    hsa_signal: u64,
+    hsa_ka_ptr: *u8,
+    hsa_ka_cap: i64,
+    event: u64,
+    recorded: bool,
+    whole: bool,
+    default_stream: bool,
+    pageable: bool,
+    readback: bool,
+    cu_rec: [64]u8,
 }
 
 struct GpuHsaExecEntry {
@@ -364,19 +404,8 @@ struct GpuRtState {
     vk_dev_mem_idx: i64,
     vk_stage_mem_idx: i64,
     vk_cmd_pool: u64,
-    vk_cmd_buf: u64,
     vk_xfer_pool: u64,
-    vk_fence: u64,
-    vk_tl_sem: u64,
-    vk_tl_val: u64,
-    vk_desc_pool: u64,
     vk_next_tok: u64,
-
-    vk_stg_buf: u64,
-    vk_stg_mem: u64,
-    vk_stg_ptr: *u8,
-    vk_stg_bda: u64,
-    vk_stg_cap: i64,
 
     vk_trap_buf: u64,
     vk_trap_mem: u64,
@@ -455,7 +484,11 @@ struct GpuRtState {
     vk_buf_cnt: i64,
     vk_buf_cap: i64,
     vk_bufs: *GpuVkBufEntry,
-    vk_async_slots: [4]GpuVkAsyncSlot,
+    stream_count: i64,
+    streams: [GPU_STREAMS]GpuStream,
+    submit_count: u64,
+    slots: *GpuSubmission,
+    vk_queue_count: u32,
 
     // --- AMD ROCr HSA state ---
     hsa_lib: *void,
@@ -468,12 +501,8 @@ struct GpuRtState {
     hsa_kernarg_pool: u64,
     hsa_fine_pool: u64,
     hsa_queue: *u8,
-    hsa_signal: u64,
+    hsa_signal_load_scacquire: *void,
     hsa_trap_ptr: *u8,
-    hsa_stg_ptr: *u8,
-    hsa_stg_cap: i64,
-    hsa_ka_ptr: *u8,
-    hsa_ka_cap: i64,
     hsa_isa_cnt: i64,
     hsa_isas: [4]GpuAmdIsa,
     hsa_tag: [40]u8,
@@ -506,7 +535,6 @@ struct GpuRtState {
     hsa_execs: [16]GpuHsaExecEntry,
     hsa_kern_cnt: i64,
     hsa_kerns: [64]GpuHsaKernEntry,
-    hsa_tl_val: u64,
 
     // --- NVIDIA CUDA Driver API state ---
     cu_lib: *void,
@@ -519,8 +547,15 @@ struct GpuRtState {
     cu_trap_dev: u64,
     cu_ka_ptr: *u8,
     cu_ka_cap: i64,
-    cu_tl_val: u64,
 
+    cu_StreamQuery: *void,
+    cu_EventCreate: *void,
+    cu_EventRecord: *void,
+    cu_EventQuery: *void,
+    cu_EventDestroy: *void,
+    cu_MemsetD8Async: *void,
+    cu_MemAllocHost: *void,
+    cu_MemFreeHost: *void,
     cu_Init: *void,
     cu_DeviceGetCount: *void,
     cu_DeviceGet: *void,
@@ -536,7 +571,6 @@ struct GpuRtState {
     cu_StreamSynchronize: *void,
     cu_MemAlloc: *void,
     cu_MemFree: *void,
-    cu_MemsetD8: *void,
     cu_MemcpyHtoD: *void,
     cu_MemcpyDtoH: *void,
     cu_MemcpyHtoDAsync: *void,
@@ -690,7 +724,7 @@ fn gpu_trap_kind_text(kind: u64) -> *const u8 {
 }
 
 @allow(mem_all)
-fn gpu_report_trap_and_abort(rec: *const u8, backend_tag: *const u8, is_vk: bool) {
+fn gpu_print_trap_fields(rec: *const u8, backend_tag: *const u8, is_vk: bool) {
     let kind = gpu_rd32(rec, 4) as u64
     let line = gpu_rd32(rec, 12) as u64
     let a0   = gpu_rd32(rec, 16) as u64
@@ -731,8 +765,6 @@ fn gpu_report_trap_and_abort(rec: *const u8, backend_tag: *const u8, is_vk: bool
     gpu_eprint(" len=")
     gpu_eprint_u64(lim)
     gpu_eprint(gpu_trap_kind_text(kind))
-    gpu_eprint("\n")
-    os_exit(134)
 }
 
 // --- .ficsh.gpu v2 bundle lookup ---
@@ -1494,6 +1526,7 @@ fn gpu_vk_buf_register(st: *GpuRtState, addr: u64, vk_buf: u64, blen: i64) -> i6
         st.vk_bufs[j] = st.vk_bufs[j - 1]
         j -= 1
     }
+    for i in 0..GPU_STREAMS { st.vk_bufs[pos].last[i] = 0u64 }
     st.vk_bufs[pos].addr = addr
     st.vk_bufs[pos].vk_buf = vk_buf
     st.vk_bufs[pos].byte_len = blen
@@ -1667,20 +1700,20 @@ fn gpu_vk_create_bda_buf(st: *GpuRtState, sz: i64, usage: u32, mem_idx: i64, out
 }
 
 @allow(mem_all)
-fn gpu_vk_ensure_staging(st: *GpuRtState, need: i64) -> i64 {
-    if st.vk_stg_cap >= need && st.vk_stg_buf != 0u64 { return GPU_OK }
-    if st.vk_stg_buf != 0u64 {
+fn gpu_vk_ensure_staging(st: *GpuRtState, s: *GpuSubmission, need: i64) -> i64 {
+    if s.stg_cap >= need && s.stg_buf != 0u64 { return GPU_OK }
+    if s.stg_buf != 0u64 {
         let fn_um = st.vk_UnmapMemory as extern fn(u64, u64)
         let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
         let fn_fm = st.vk_FreeMemory as extern fn(u64, u64, *const u8)
-        if st.vk_stg_ptr != null { fn_um(st.vk_dev, st.vk_stg_mem) }
-        fn_db(st.vk_dev, st.vk_stg_buf, null as *const u8)
-        fn_fm(st.vk_dev, st.vk_stg_mem, null as *const u8)
-        st.vk_stg_buf = 0u64
-        st.vk_stg_mem = 0u64
-        st.vk_stg_ptr = null as *u8
-        st.vk_stg_bda = 0u64
-        st.vk_stg_cap = 0
+        if s.stg_ptr != null { fn_um(st.vk_dev, s.stg_mem) }
+        fn_db(st.vk_dev, s.stg_buf, null as *const u8)
+        fn_fm(st.vk_dev, s.stg_mem, null as *const u8)
+        s.stg_buf = 0u64
+        s.stg_mem = 0u64
+        s.stg_ptr = null as *u8
+        s.stg_bda = 0u64
+        s.stg_cap = 0
     }
     var ncap = 65536
     while ncap < need { ncap = ncap * 2 }
@@ -1700,11 +1733,11 @@ fn gpu_vk_ensure_staging(st: *GpuRtState, need: i64) -> i64 {
         fn_fm(st.vk_dev, nm, null as *const u8)
         return GPU_ERR_ALLOC
     }
-    st.vk_stg_buf = nb
-    st.vk_stg_mem = nm
-    st.vk_stg_ptr = mp
-    st.vk_stg_bda = nbda
-    st.vk_stg_cap = ncap
+    s.stg_buf = nb
+    s.stg_mem = nm
+    s.stg_ptr = mp
+    s.stg_bda = nbda
+    s.stg_cap = ncap
     return GPU_OK
 }
 
@@ -1719,11 +1752,6 @@ fn gpu_vk_cmd_begin_buf(st: *GpuRtState, cb: u64) -> i64 {
     gpu_wr32(&cbbi[0], 16, 1u32) // VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     if fn_bc(cb, &cbbi[0]) != 0 { return GPU_ERR_LAUNCH }
     return GPU_OK
-}
-
-@allow(mem_all)
-fn gpu_vk_cmd_begin(st: *GpuRtState) -> i64 {
-    return gpu_vk_cmd_begin_buf(st, st.vk_cmd_buf)
 }
 
 @allow(mem_all)
@@ -1756,110 +1784,121 @@ fn gpu_vk_barrier_cb(st: *GpuRtState, cb: u64, src_stage: u32, dst_stage: u32, s
 }
 
 @allow(mem_all)
-fn gpu_vk_barrier(st: *GpuRtState, src_stage: u32, dst_stage: u32, src_acc: u32, dst_acc: u32) {
-    gpu_vk_barrier_cb(st, st.vk_cmd_buf, src_stage, dst_stage, src_acc, dst_acc)
+fn gpu_vk_stream_sem(st: *GpuRtState, stream: *GpuStream) -> bool {
+    var stci: [32]u8
+    gpu_wr32(&stci[0], 0, 1000207002u32) // VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
+    gpu_wr32(&stci[0], 16, 1u32)         // VK_SEMAPHORE_TYPE_TIMELINE
+    var sci: [24]u8
+    gpu_wr32(&sci[0], 0, 9u32)
+    gpu_wr64(&sci[0], 8, (&stci[0]) as u64)
+    let create = st.vk_CreateSemaphore as extern fn(u64, *const u8, *const u8, *u64) -> i32
+    var sem: u64
+    if create(st.vk_dev, &sci[0], null as *const u8, &sem) != 0 { return false }
+    stream.sem = sem
+    return true
 }
 
 @allow(mem_all)
-fn gpu_vk_wait_tl(st: *GpuRtState, target: u64) -> i64 {
-    if st.vk_has_timeline == 0 || st.vk_tl_sem == 0u64 || st.vk_WaitSemaphores == null {
-        return GPU_OK
+fn gpu_vk_record_begin(st: *GpuRtState, s: *GpuSubmission, transfer: bool, want_desc: bool) -> i64 {
+    let timeline = st.streams[s.stream].sem != 0u64
+    var pool = st.vk_cmd_pool
+    var cb = &s.cmd_buf
+    if transfer && timeline { pool = st.vk_xfer_pool; cb = &s.xfer_buf }
+    if cb[0] == 0u64 {
+        var info: [32]u8
+        gpu_wr32(&info[0], 0, 40u32)
+        gpu_wr64(&info[0], 16, pool)
+        gpu_wr32(&info[0], 28, 1u32)
+        let alloc = st.vk_AllocateCommandBuffers as extern fn(u64, *const u8, *u64) -> i32
+        if alloc(st.vk_dev, &info[0], cb) != 0 { return GPU_ERR_ALLOC }
     }
-    var sem = st.vk_tl_sem
-    var val = target
-    var wi: [40]u8
-    gpu_zero(&wi[0], 40)
-    gpu_wr32(&wi[0], 0, 1000207004u32) // VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO
-    gpu_wr32(&wi[0], 20, 1u32)
-    gpu_wr64(&wi[0], 24, (&sem) as u64)
-    gpu_wr64(&wi[0], 32, (&val) as u64)
-    let fn_ws = st.vk_WaitSemaphores as extern fn(u64, *const u8, u64) -> i32
-    if fn_ws(st.vk_dev, &wi[0], GPU_TIMEOUT_NS) != 0 { return GPU_ERR_LAUNCH }
+    if !timeline && s.fence == 0u64 {
+        var info: [24]u8
+        gpu_wr32(&info[0], 0, 8u32)
+        let create = st.vk_CreateFence as extern fn(u64, *const u8, *const u8, *u64) -> i32
+        var fence: u64
+        if create(st.vk_dev, &info[0], null as *const u8, &fence) != 0 { return GPU_ERR_ALLOC }
+        s.fence = fence
+    }
+    if want_desc && st.vk_has_push_desc == 0 && s.desc_pool == 0u64 {
+        var dps: [8]u8
+        gpu_wr32(&dps[0], 0, 7u32)
+        gpu_wr32(&dps[0], 4, 32u32)
+        var info: [40]u8
+        gpu_wr32(&info[0], 0, 33u32)
+        gpu_wr32(&info[0], 20, 1u32)
+        gpu_wr32(&info[0], 24, 1u32)
+        gpu_wr64(&info[0], 32, (&dps[0]) as u64)
+        let create = st.vk_CreateDescriptorPool as extern fn(u64, *const u8, *const u8, *u64) -> i32
+        var layout_pool: u64
+        if create(st.vk_dev, &info[0], null as *const u8, &layout_pool) != 0 { return GPU_ERR_ALLOC }
+        s.desc_pool = layout_pool
+    }
+    if gpu_vk_cmd_begin_buf(st, cb[0]) != GPU_OK { return GPU_ERR_LAUNCH }
+    if !timeline {
+        // Without timelines all logical streams share one compute queue. Include
+        // previous copies and dispatches even if no host observation intervened.
+        gpu_vk_barrier_cb(st, cb[0], 65536u32, 65536u32, 65536u32, 98304u32)
+    }
     return GPU_OK
 }
 
 @allow(mem_all)
-fn gpu_vk_flush_async_downloads(st: *GpuRtState, up_to_ticket: u64) {
-    var i: i64 = 0
-    while i < GPU_ASYNC_SLOTS {
-        let s = &st.vk_async_slots[i]
-        if s.active != 0 && s.ticket <= up_to_ticket {
-            if s.is_dl != 0 && s.host_dst != null && s.nbytes > 0 {
-                gpu_memcpy(s.host_dst, s.stg_ptr, s.nbytes)
-            }
-            s.active = 0
-            s.is_dl = 0
-            s.host_dst = null as *u8
-        }
-        i += 1
-    }
+fn gpu_vk_sem_info(dst: *u8, sem: u64, val: u64) {
+    gpu_wr32(dst, 0, 1000314005u32)
+    gpu_wr64(dst, 16, sem)
+    gpu_wr64(dst, 24, val)
+    gpu_wr64(dst, 32, 65536u64) // ALL_COMMANDS
 }
 
+// gpu_publish advances issued only after this returns success. Failed submits
+// leave no holes, including on the dedicated transfer queue.
 @allow(mem_all)
-fn gpu_vk_cmd_submit_wait(st: *GpuRtState) -> i64 {
-    let fn_ec = st.vk_EndCommandBuffer as extern fn(u64) -> i32
-    if fn_ec(st.vk_cmd_buf) != 0 { return GPU_ERR_LAUNCH }
-
-    if st.vk_has_sync2 != 0 && st.vk_has_timeline != 0 && st.vk_QueueSubmit2 != null && st.vk_tl_sem != 0u64 {
-        let prev_val = st.vk_tl_val
-        st.vk_tl_val += 1u64
-        let sig_val = st.vk_tl_val
-
-        var wait_si: [48]u8
-        gpu_zero(&wait_si[0], 48)
-        gpu_wr32(&wait_si[0], 0, 1000314005u32) // VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO
-        gpu_wr64(&wait_si[0], 16, st.vk_tl_sem)
-        gpu_wr64(&wait_si[0], 24, prev_val)
-        gpu_wr64(&wait_si[0], 32, 0x10000u64) // VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
-
-        var cbsi: [32]u8
-        gpu_zero(&cbsi[0], 32)
-        gpu_wr32(&cbsi[0], 0, 1000314006u32) // VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO
-        gpu_wr64(&cbsi[0], 16, st.vk_cmd_buf)
-
-        var sig_si: [48]u8
-        gpu_zero(&sig_si[0], 48)
-        gpu_wr32(&sig_si[0], 0, 1000314005u32)
-        gpu_wr64(&sig_si[0], 16, st.vk_tl_sem)
-        gpu_wr64(&sig_si[0], 24, sig_val)
-        gpu_wr64(&sig_si[0], 32, 0x10000u64)
-
-        var si2: [64]u8
-        gpu_zero(&si2[0], 64)
-        gpu_wr32(&si2[0], 0, 1000314004u32) // VK_STRUCTURE_TYPE_SUBMIT_INFO_2
-        if prev_val > 0u64 {
-            gpu_wr32(&si2[0], 20, 1u32)
-            gpu_wr64(&si2[0], 24, (&wait_si[0]) as u64)
+fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
+    let stream = &st.streams[s.stream]
+    var cb = s.cmd_buf
+    var queue = stream.native
+    if transfer && stream.sem != 0u64 { cb = s.xfer_buf; queue = st.vk_xfer_q }
+    let finish = st.vk_EndCommandBuffer as extern fn(u64) -> i32
+    if finish(cb) != 0 { return GPU_ERR_LAUNCH }
+    if stream.sem != 0u64 {
+        var waits: [GPU_STREAMS * 48]u8
+        var n: i64 = 0
+        // In-order on this stream. Import all host-observed dependencies
+        // across native queues without waiting for unobserved work there.
+        for i in 0..st.stream_count {
+            var val = st.streams[i].observed
+            if i == s.stream { val = stream.issued }
+            if val != 0u64 {
+                gpu_vk_sem_info(&waits[n * 48], st.streams[i].sem, val)
+                n += 1
+            }
         }
-        gpu_wr32(&si2[0], 32, 1u32)
-        gpu_wr64(&si2[0], 40, (&cbsi[0]) as u64)
-        gpu_wr32(&si2[0], 48, 1u32)
-        gpu_wr64(&si2[0], 56, (&sig_si[0]) as u64)
-
-        let fn_qs2 = st.vk_QueueSubmit2 as extern fn(u64, u32, *const u8, u64) -> i32
-        if fn_qs2(st.vk_q, 1u32, &si2[0], 0u64) != 0 { return GPU_ERR_LAUNCH }
-        let wrc = gpu_vk_wait_tl(st, sig_val)
-        if wrc != GPU_OK { return wrc }
-        gpu_vk_flush_async_downloads(st, sig_val)
-        return GPU_OK
+        var sig: [48]u8
+        gpu_vk_sem_info(&sig[0], stream.sem, stream.issued + 1u64)
+        var cmd: [32]u8
+        gpu_wr32(&cmd[0], 0, 1000314006u32)
+        gpu_wr64(&cmd[0], 16, cb)
+        var si: [64]u8
+        gpu_wr32(&si[0], 0, 1000314004u32)
+        gpu_wr32(&si[0], 20, n as u32)
+        gpu_wr64(&si[0], 24, (&waits[0]) as u64)
+        gpu_wr32(&si[0], 32, 1u32)
+        gpu_wr64(&si[0], 40, (&cmd[0]) as u64)
+        gpu_wr32(&si[0], 48, 1u32)
+        gpu_wr64(&si[0], 56, (&sig[0]) as u64)
+        let submit = st.vk_QueueSubmit2 as extern fn(u64, u32, *const u8, u64) -> i32
+        if submit(queue, 1u32, &si[0], 0u64) != 0 { return GPU_ERR_LAUNCH }
+    } else {
+        let reset = st.vk_ResetFences as extern fn(u64, u32, *const u64) -> i32
+        let submit = st.vk_QueueSubmit as extern fn(u64, u32, *const u8, u64) -> i32
+        if reset(st.vk_dev, 1u32, &s.fence) != 0 { return GPU_ERR_LAUNCH }
+        var si: [72]u8
+        gpu_wr32(&si[0], 0, 4u32)
+        gpu_wr32(&si[0], 40, 1u32)
+        gpu_wr64(&si[0], 48, (&cb) as u64)
+        if submit(queue, 1u32, &si[0], s.fence) != 0 { return GPU_ERR_LAUNCH }
     }
-
-    let fn_rf = st.vk_ResetFences as extern fn(u64, u32, *const u64) -> i32
-    let fn_qs = st.vk_QueueSubmit as extern fn(u64, u32, *const u8, u64) -> i32
-    let fn_wf = st.vk_WaitForFences as extern fn(u64, u32, *const u64, u32, u64) -> i32
-
-    var f = st.vk_fence
-    if fn_rf(st.vk_dev, 1u32, &f) != 0 { return GPU_ERR_LAUNCH }
-
-    var cb = st.vk_cmd_buf
-    var si: [72]u8
-    gpu_zero(&si[0], 72)
-    gpu_wr32(&si[0], 0, 4u32) // VK_STRUCTURE_TYPE_SUBMIT_INFO
-    gpu_wr32(&si[0], 40, 1u32)
-    gpu_wr64(&si[0], 48, (&cb) as u64)
-
-    if fn_qs(st.vk_q, 1u32, &si[0], st.vk_fence) != 0 { return GPU_ERR_LAUNCH }
-    if fn_wf(st.vk_dev, 1u32, &f, 1u32, GPU_TIMEOUT_NS) != 0 { return GPU_ERR_LAUNCH }
     return GPU_OK
 }
 
@@ -1892,19 +1931,16 @@ fn gpu_vk_teardown(st: *GpuRtState) {
             pi += 1
         }
         var ai0: i64 = 0
-        while ai0 < GPU_ASYNC_SLOTS {
-            let s = &st.vk_async_slots[ai0]
+        while st.slots != null && ai0 < GPU_ASYNC_SLOTS {
+            let s = &st.slots[ai0]
+            if s.desc_pool != 0u64 { fn_ddp(st.vk_dev, s.desc_pool, null as *const u8) }
+            if s.fence != 0u64 { fn_df(st.vk_dev, s.fence, null as *const u8) }
             if s.stg_buf != 0u64 {
                 if s.stg_ptr != null && (fn_um as *void) != null { fn_um(st.vk_dev, s.stg_mem) }
                 if (fn_db as *void) != null { fn_db(st.vk_dev, s.stg_buf, null as *const u8) }
                 if s.stg_mem != 0u64 && (fn_fm as *void) != null { fn_fm(st.vk_dev, s.stg_mem, null as *const u8) }
             }
             ai0 += 1
-        }
-        if st.vk_stg_buf != 0u64 {
-            if st.vk_stg_ptr != null && (fn_um as *void) != null { fn_um(st.vk_dev, st.vk_stg_mem) }
-            if (fn_db as *void) != null { fn_db(st.vk_dev, st.vk_stg_buf, null as *const u8) }
-            if st.vk_stg_mem != 0u64 && (fn_fm as *void) != null { fn_fm(st.vk_dev, st.vk_stg_mem, null as *const u8) }
         }
         if st.vk_trap_rb_buf != 0u64 {
             if st.vk_trap_rb_ptr != null && (fn_um as *void) != null { fn_um(st.vk_dev, st.vk_trap_rb_mem) }
@@ -1919,9 +1955,9 @@ fn gpu_vk_teardown(st: *GpuRtState) {
             if (fn_db as *void) != null { fn_db(st.vk_dev, st.vk_null_buf, null as *const u8) }
             if st.vk_null_mem != 0u64 && (fn_fm as *void) != null { fn_fm(st.vk_dev, st.vk_null_mem, null as *const u8) }
         }
-        if st.vk_desc_pool != 0u64 && (fn_ddp as *void) != null { fn_ddp(st.vk_dev, st.vk_desc_pool, null as *const u8) }
-        if st.vk_tl_sem != 0u64 && (fn_ds as *void) != null { fn_ds(st.vk_dev, st.vk_tl_sem, null as *const u8) }
-        if st.vk_fence != 0u64 && (fn_df as *void) != null { fn_df(st.vk_dev, st.vk_fence, null as *const u8) }
+        for i in 0..GPU_STREAMS {
+            if st.streams[i].sem != 0u64 { fn_ds(st.vk_dev, st.streams[i].sem, null as *const u8) }
+        }
         if st.vk_xfer_pool != 0u64 && st.vk_xfer_pool != st.vk_cmd_pool && (fn_dcp as *void) != null {
             fn_dcp(st.vk_dev, st.vk_xfer_pool, null as *const u8)
         }
@@ -2077,6 +2113,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
     var cand_api:  [16]i64
     var cand_cpu:  [16]i64
     var cand_mpc:  [16]u32
+    var cand_queues: [16]u32
     var cand_qf:   [16]u32
     var cand_xf:   [16]u32
     var cand_sc:   [16]i64
@@ -2138,6 +2175,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
             cand_api[pos]  = cand_api[pos - 1]
             cand_cpu[pos]  = cand_cpu[pos - 1]
             cand_mpc[pos]  = cand_mpc[pos - 1]
+            cand_queues[pos] = cand_queues[pos - 1]
             cand_qf[pos]   = cand_qf[pos - 1]
             cand_xf[pos]   = cand_xf[pos - 1]
             cand_sc[pos]   = cand_sc[pos - 1]
@@ -2147,6 +2185,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
         cand_api[pos]  = dev_api
         if dtype == 4 { cand_cpu[pos] = 1 } else { cand_cpu[pos] = 0 }
         cand_mpc[pos]  = gpu_rd32(&props[0], 328)
+        cand_queues[pos] = gpu_rd32(&qf_buf[0], qf_found * 24 + 4)
         cand_qf[pos]   = qf_found as u32
         cand_xf[pos]   = xf_found as u32
         cand_sc[pos]   = score
@@ -2724,12 +2763,16 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
         }
     }
 
-    var prio: f32 = 1.0f32
+    var prio: [GPU_STREAMS]f32
+    for i in 0..GPU_STREAMS { prio[i] = 1.0f32 }
+    st.vk_queue_count = cand_queues[dev_idx]
+    if st.vk_queue_count > GPU_STREAMS as u32 { st.vk_queue_count = GPU_STREAMS as u32 }
+    if has_timeline == 0 || has_sync2 == 0 { st.vk_queue_count = 1u32 }
     var dqci: [80]u8 // up to 2 VkDeviceQueueCreateInfo (40B each)
     gpu_zero(&dqci[0], 80)
     gpu_wr32(&dqci[0], 0, 2u32) // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
     gpu_wr32(&dqci[0], 20, chosen_qfam)
-    gpu_wr32(&dqci[0], 24, 1u32)
+    gpu_wr32(&dqci[0], 24, st.vk_queue_count)
     gpu_wr64(&dqci[0], 32, (&prio) as u64)
     var qci_cnt: u32 = 1u32
     if chosen_xfam != chosen_qfam {
@@ -2911,7 +2954,7 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
         st.vk_xfer_q = st.vk_q
     }
 
-    // Command pool + primary command buffer + fence (+ transfer command pool/async buffers)
+    // Command pools. Individual command buffers and fences are allocated on first use.
     var cpci: [24]u8
     gpu_zero(&cpci[0], 24)
     gpu_wr32(&cpci[0], 0, 39u32) // VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
@@ -2927,77 +2970,28 @@ fn gpu_vk_init(st: *GpuRtState, want_cpu: i64, dev_idx: i64, validate: bool, out
         st.vk_xfer_pool = st.vk_cmd_pool
     }
 
-    var cbai: [32]u8
-    gpu_zero(&cbai[0], 32)
-    gpu_wr32(&cbai[0], 0, 40u32) // VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
-    gpu_wr64(&cbai[0], 16, st.vk_cmd_pool)
-    gpu_wr32(&cbai[0], 24, 0u32) // PRIMARY
-    gpu_wr32(&cbai[0], 28, 1u32)
-    let fn_acb = st.vk_AllocateCommandBuffers as extern fn(u64, *const u8, *u64) -> i32
-    if fn_acb(dev, &cbai[0], &st.vk_cmd_buf) != 0 { gpu_vk_teardown(st); return false }
-
-    var async_cbs: [4]u64
-    gpu_wr64(&cbai[0], 16, st.vk_xfer_pool)
-    gpu_wr32(&cbai[0], 28, 4u32)
-    if fn_acb(dev, &cbai[0], &async_cbs[0]) != 0 { gpu_vk_teardown(st); return false }
-    var ai0: i64 = 0
-    while ai0 < GPU_ASYNC_SLOTS {
-        st.vk_async_slots[ai0].cmd_buf = async_cbs[ai0]
-        ai0 += 1
+    if st.vk_has_sync2 != 0 && st.vk_has_timeline != 0 && st.vk_CreateSemaphore != null &&
+       st.vk_QueueSubmit2 != null && st.vk_WaitSemaphores != null {
+        if !gpu_vk_stream_sem(st, &st.streams[0]) { st.vk_has_timeline = 0 }
     }
 
-    var fci: [24]u8
-    gpu_zero(&fci[0], 24)
-    gpu_wr32(&fci[0], 0, 8u32) // VK_STRUCTURE_TYPE_FENCE_CREATE_INFO
-    let fn_cf = st.vk_CreateFence as extern fn(u64, *const u8, *const u8, *u64) -> i32
-    if fn_cf(dev, &fci[0], null as *const u8, &st.vk_fence) != 0 { gpu_vk_teardown(st); return false }
-
-    if has_timeline != 0 && st.vk_CreateSemaphore != null {
-        var stci: [32]u8
-        gpu_zero(&stci[0], 32)
-        gpu_wr32(&stci[0], 0, 1000207002u32) // VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
-        gpu_wr32(&stci[0], 16, 1u32)         // VK_SEMAPHORE_TYPE_TIMELINE
-        var sci: [24]u8
-        gpu_zero(&sci[0], 24)
-        gpu_wr32(&sci[0], 0, 9u32) // VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
-        gpu_wr64(&sci[0], 8, (&stci[0]) as u64)
-        let fn_cs = st.vk_CreateSemaphore as extern fn(u64, *const u8, *const u8, *u64) -> i32
-        if fn_cs(dev, &sci[0], null as *const u8, &st.vk_tl_sem) != 0 {
-            st.vk_tl_sem = 0u64
-            st.vk_has_timeline = 0
-        }
-    }
-
-    // Shared descriptor pool fallback for Logical SSBO kernels when push descriptor is unavailable
-    var dps: [8]u8
-    gpu_wr32(&dps[0], 0, 7u32)   // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-    gpu_wr32(&dps[0], 4, 256u32)
-    var dpci: [40]u8
-    gpu_zero(&dpci[0], 40)
-    gpu_wr32(&dpci[0], 0, 33u32) // VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    gpu_wr32(&dpci[0], 20, 64u32)
-    gpu_wr32(&dpci[0], 24, 1u32)
-    gpu_wr64(&dpci[0], 32, (&dps[0]) as u64)
-    let fn_cdp = st.vk_CreateDescriptorPool as extern fn(u64, *const u8, *const u8, *u64) -> i32
-    if fn_cdp(dev, &dpci[0], null as *const u8, &st.vk_desc_pool) != 0 { gpu_vk_teardown(st); return false }
-
-    // 64B DEVICE_LOCAL trap buffer + 64B host-visible trap readback buffer
+    // Each slot has an aligned record on both sides of the readback.
     let trap_usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
-    if gpu_vk_create_bda_buf(st, 64, trap_usage, st.vk_dev_mem_idx, &st.vk_trap_buf, &st.vk_trap_mem, &st.vk_trap_bda) != GPU_OK {
+    if gpu_vk_create_bda_buf(st, GPU_TRAP_BYTES, trap_usage, st.vk_dev_mem_idx, &st.vk_trap_buf, &st.vk_trap_mem, &st.vk_trap_bda) != GPU_OK {
         gpu_vk_teardown(st); return false
     }
     var dummy_bda: u64 = 0u64
     if gpu_vk_create_bda_buf(st, 64, 32u32, st.vk_dev_mem_idx, &st.vk_null_buf, &st.vk_null_mem, &dummy_bda) != GPU_OK {
         gpu_vk_teardown(st); return false
     }
-    if gpu_vk_create_bda_buf(st, 64, 1u32 | 2u32, st.vk_stage_mem_idx, &st.vk_trap_rb_buf, &st.vk_trap_rb_mem, &dummy_bda) != GPU_OK {
+    if gpu_vk_create_bda_buf(st, GPU_TRAP_BYTES, 1u32 | 2u32, st.vk_stage_mem_idx, &st.vk_trap_rb_buf, &st.vk_trap_rb_mem, &dummy_bda) != GPU_OK {
         gpu_vk_teardown(st); return false
     }
     let fn_mm = st.vk_MapMemory as extern fn(u64, u64, u64, u64, u32, **u8) -> i32
-    if fn_mm(dev, st.vk_trap_rb_mem, 0u64, 64u64, 0u32, &st.vk_trap_rb_ptr) != 0 {
+    if fn_mm(dev, st.vk_trap_rb_mem, 0u64, GPU_TRAP_BYTES as u64, 0u32, &st.vk_trap_rb_ptr) != 0 {
         gpu_vk_teardown(st); return false
     }
-    gpu_zero(st.vk_trap_rb_ptr, 64)
+    gpu_zero(st.vk_trap_rb_ptr, GPU_TRAP_BYTES)
 
     if dbg {
         var dp: [824]u8
@@ -3882,7 +3876,7 @@ fn gpu_vk_coop_x_fit(st: *GpuRtState, bundle: *const u8, kid: i64, meta_p: **con
 }
 
 @allow(mem_all)
-fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
+fn gpu_vk_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
     var meta = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, st.vk_api_ver, st.vk_caps_lo, st.vk_caps_hi)
     if meta == null {
@@ -3932,14 +3926,14 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
             var need = args_len
             if trap_off >= 0 && trap_off + 8 > need { need = trap_off + 8 }
             if need < 16 { need = 16 }
-            if gpu_vk_ensure_staging(st, need) != GPU_OK { return GPU_ERR_ALLOC }
+            if gpu_vk_ensure_staging(st, s, need) != GPU_OK { return GPU_ERR_ALLOC }
             if args_len > 0 && args_ptr != null {
-                gpu_memcpy(st.vk_stg_ptr, args_ptr, args_len)
+                gpu_memcpy(s.stg_ptr, args_ptr, args_len)
             }
             if trap_off >= 0 {
-                gpu_wr64(st.vk_stg_ptr, trap_off, st.vk_trap_bda)
+                gpu_wr64(s.stg_ptr, trap_off, st.vk_trap_bda + s.offset as u64)
             }
-            gpu_wr64(&pc_buf[0], 0, st.vk_stg_bda)
+            gpu_wr64(&pc_buf[0], 0, s.stg_bda)
         } else {
             // SSBO shaders derive strict extents from the descriptors and consume only the user prefix.
             var copy_len = args_len
@@ -3948,7 +3942,7 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
                 gpu_memcpy(&pc_buf[0], args_ptr, copy_len)
             }
             if trap_off >= 0 && trap_off + 8 <= 128 && !is_ssbo {
-                gpu_wr64(&pc_buf[0], trap_off, st.vk_trap_bda)
+                gpu_wr64(&pc_buf[0], trap_off, st.vk_trap_bda + s.offset as u64)
             }
         }
     }
@@ -4010,18 +4004,18 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
         }
     }
 
-    if gpu_vk_cmd_begin(st) != GPU_OK { return GPU_ERR_LAUNCH }
+    if gpu_vk_record_begin(st, s, false, is_ssbo) != GPU_OK { return GPU_ERR_LAUNCH }
 
     if trap_off >= 0 || (is_ssbo && ssbo_cnt > 0 && imp_off >= 0) {
         if trap_off >= 0 || (is_ssbo && st.vk_trap_buf != 0u64) {
             let fn_fb = st.vk_CmdFillBuffer as extern fn(u64, u64, u64, u64, u32)
-            fn_fb(st.vk_cmd_buf, st.vk_trap_buf, 0u64, 64u64, 0u32)
-            gpu_vk_barrier(st, 4096u32, 2048u32, 4096u32, 32u32 | 64u32)
+            fn_fb(s.cmd_buf, st.vk_trap_buf, s.offset as u64, 64u64, 0u32)
+            gpu_vk_barrier_cb(st, s.cmd_buf, 4096u32, 2048u32, 4096u32, 32u32 | 64u32)
         }
     }
 
     let fn_bp = st.vk_CmdBindPipeline as extern fn(u64, u32, u64)
-    fn_bp(st.vk_cmd_buf, 1u32, pipe_h)
+    fn_bp(s.cmd_buf, 1u32, pipe_h)
 
     var trap_in_ssbo = false
     if is_ssbo && ssbo_cnt > 0 && imp_off >= 0 && ssbo_cnt <= 32 {
@@ -4033,11 +4027,11 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
         if st.vk_has_push_desc == 0 {
             let fn_rdp = st.vk_ResetDescriptorPool as extern fn(u64, u64, u32) -> i32
             let fn_ads = st.vk_AllocateDescriptorSets as extern fn(u64, *const u8, *u64) -> i32
-            if fn_rdp(st.vk_dev, st.vk_desc_pool, 0u32) != 0 { return GPU_ERR_LAUNCH }
+            if fn_rdp(st.vk_dev, s.desc_pool, 0u32) != 0 { return GPU_ERR_LAUNCH }
             var dsai: [40]u8
             gpu_zero(&dsai[0], 40)
             gpu_wr32(&dsai[0], 0, 34u32) // VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
-            gpu_wr64(&dsai[0], 16, st.vk_desc_pool)
+            gpu_wr64(&dsai[0], 16, s.desc_pool)
             gpu_wr32(&dsai[0], 24, 1u32)
             gpu_wr64(&dsai[0], 32, (&dsl_h) as u64)
             if fn_ads(st.vk_dev, &dsai[0], &dset_h) != 0 { return GPU_ERR_LAUNCH }
@@ -4050,6 +4044,10 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
             gpu_wr64(&binfos[0], si0 * 24 + 0, vbuf)
             gpu_wr64(&binfos[0], si0 * 24 + 8, 0u64)
             gpu_wr64(&binfos[0], si0 * 24 + 16, ~0u64)
+            if a_off < 0 {
+                gpu_wr64(&binfos[0], si0 * 24 + 8, s.offset as u64)
+                gpu_wr64(&binfos[0], si0 * 24 + 16, 64u64)
+            }
 
             gpu_wr32(&writes[0], si0 * 64 + 0, 35u32) // VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
             gpu_wr64(&writes[0], si0 * 64 + 16, dset_h)
@@ -4061,47 +4059,40 @@ fn gpu_vk_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, b
         }
         if st.vk_has_push_desc != 0 && st.vk_CmdPushDescriptorSet != null {
             let fn_pds = st.vk_CmdPushDescriptorSet as extern fn(u64, u32, u64, u32, u32, *const u8)
-            fn_pds(st.vk_cmd_buf, 1u32, pl_h, 0u32, ssbo_cnt as u32, &writes[0])
+            fn_pds(s.cmd_buf, 1u32, pl_h, 0u32, ssbo_cnt as u32, &writes[0])
         } else {
             let fn_uds = st.vk_UpdateDescriptorSets as extern fn(u64, u32, *const u8, u32, *const u8)
             let fn_bds = st.vk_CmdBindDescriptorSets as extern fn(u64, u32, u64, u32, u32, *const u64, u32, *const u32)
             fn_uds(st.vk_dev, ssbo_cnt as u32, &writes[0], 0u32, null as *const u8)
-            fn_bds(st.vk_cmd_buf, 1u32, pl_h, 0u32, 1u32, &dset_h, 0u32, null as *const u32)
+            fn_bds(s.cmd_buf, 1u32, pl_h, 0u32, 1u32, &dset_h, 0u32, null as *const u32)
         }
     }
 
     if pc_size > 0 {
         let fn_pc = st.vk_CmdPushConstants as extern fn(u64, u64, u32, u32, u32, *const u8)
-        fn_pc(st.vk_cmd_buf, pl_h, 32u32, 0u32, pc_size as u32, &pc_buf[0])
+        fn_pc(s.cmd_buf, pl_h, 32u32, 0u32, pc_size as u32, &pc_buf[0])
     }
 
     let fn_disp = st.vk_CmdDispatch as extern fn(u64, u32, u32, u32)
-    fn_disp(st.vk_cmd_buf, geom.gx, geom.gy, geom.gz)
+    fn_disp(s.cmd_buf, geom.gx, geom.gy, geom.gz)
 
     let need_trap_rb = (trap_off >= 0) || trap_in_ssbo
     if need_trap_rb {
-        gpu_vk_barrier(st, 2048u32, 4096u32, 64u32, 2048u32)
+        gpu_vk_barrier_cb(st, s.cmd_buf, 2048u32, 4096u32, 64u32, 2048u32)
         var reg: [24]u8
         gpu_zero(&reg[0], 24)
+        gpu_wr64(&reg[0], 0, s.offset as u64)
+        gpu_wr64(&reg[0], 8, s.offset as u64)
         gpu_wr64(&reg[0], 16, 64u64)
         let fn_cb = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
-        fn_cb(st.vk_cmd_buf, st.vk_trap_buf, st.vk_trap_rb_buf, 1u32, &reg[0])
-        gpu_vk_barrier(st, 4096u32, 16384u32, 4096u32, 8192u32)
+        fn_cb(s.cmd_buf, st.vk_trap_buf, st.vk_trap_rb_buf, 1u32, &reg[0])
+        gpu_vk_barrier_cb(st, s.cmd_buf, 4096u32, 16384u32, 4096u32, 8192u32)
     } else {
-        gpu_vk_barrier(st, 2048u32, 2048u32 | 4096u32 | 16384u32, 64u32, 32u32 | 64u32 | 2048u32 | 8192u32)
+        gpu_vk_barrier_cb(st, s.cmd_buf, 2048u32, 2048u32 | 4096u32 | 16384u32, 64u32, 32u32 | 64u32 | 2048u32 | 8192u32)
     }
 
-    let wrc = gpu_vk_cmd_submit_wait(st)
-    if wrc != GPU_OK { return wrc }
-
-    if need_trap_rb {
-        if gpu_rd32(st.vk_trap_rb_ptr, 0) != 0u32 {
-            var tag: *const u8 = "vulkan"
-            if st.vk_is_cpu != 0 { tag = "lavapipe" }
-            gpu_report_trap_and_abort(st.vk_trap_rb_ptr, tag, true)
-        }
-    }
-    return GPU_OK
+    if need_trap_rb { s.trap = st.vk_trap_rb_ptr + s.offset }
+    return gpu_vk_submit(st, s, false)
 }
 
 // =========================================================================
@@ -4236,15 +4227,15 @@ fn gpu_hsa_agent_cb(agent: u64, data: *u8) -> i32 {
 }
 
 @allow(mem_all)
-fn gpu_hsa_ensure_kernarg(st: *GpuRtState, need: i64) -> i64 {
-    if st.hsa_ka_cap >= need && st.hsa_ka_ptr != null { return GPU_OK }
+fn gpu_hsa_ensure_kernarg(st: *GpuRtState, s: *GpuSubmission, need: i64) -> i64 {
+    if s.hsa_ka_cap >= need && s.hsa_ka_ptr != null { return GPU_OK }
     let fn_alloc = st.hsa_amd_memory_pool_allocate as extern fn(u64, u64, u32, **u8) -> i32
     let fn_free  = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
     let fn_allow = st.hsa_amd_agents_allow_access as extern fn(u32, *const u64, *const u32, *const u8) -> i32
-    if st.hsa_ka_ptr != null {
-        fn_free(st.hsa_ka_ptr)
-        st.hsa_ka_ptr = null as *u8
-        st.hsa_ka_cap = 0
+    if s.hsa_ka_ptr != null {
+        fn_free(s.hsa_ka_ptr)
+        s.hsa_ka_ptr = null as *u8
+        s.hsa_ka_cap = 0
     }
     var ncap = 4096
     while ncap < need { ncap = ncap * 2 }
@@ -4257,21 +4248,21 @@ fn gpu_hsa_ensure_kernarg(st: *GpuRtState, need: i64) -> i64 {
         fn_free(p)
         return GPU_ERR_ALLOC
     }
-    st.hsa_ka_ptr = p
-    st.hsa_ka_cap = ncap
+    s.hsa_ka_ptr = p
+    s.hsa_ka_cap = ncap
     return GPU_OK
 }
 
 @allow(mem_all)
-fn gpu_hsa_ensure_staging(st: *GpuRtState, need: i64) -> i64 {
-    if st.hsa_stg_cap >= need && st.hsa_stg_ptr != null { return GPU_OK }
+fn gpu_hsa_ensure_staging(st: *GpuRtState, s: *GpuSubmission, need: i64) -> i64 {
+    if s.stg_cap >= need && s.stg_ptr != null { return GPU_OK }
     let fn_alloc = st.hsa_amd_memory_pool_allocate as extern fn(u64, u64, u32, **u8) -> i32
     let fn_free  = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
     let fn_allow = st.hsa_amd_agents_allow_access as extern fn(u32, *const u64, *const u32, *const u8) -> i32
-    if st.hsa_stg_ptr != null {
-        fn_free(st.hsa_stg_ptr)
-        st.hsa_stg_ptr = null as *u8
-        st.hsa_stg_cap = 0
+    if s.stg_ptr != null {
+        fn_free(s.stg_ptr)
+        s.stg_ptr = null as *u8
+        s.stg_cap = 0
     }
     var ncap = 65536
     while ncap < need { ncap = ncap * 2 }
@@ -4284,8 +4275,8 @@ fn gpu_hsa_ensure_staging(st: *GpuRtState, need: i64) -> i64 {
         fn_free(p)
         return GPU_ERR_ALLOC
     }
-    st.hsa_stg_ptr = p
-    st.hsa_stg_cap = ncap
+    s.stg_ptr = p
+    s.stg_cap = ncap
     return GPU_OK
 }
 
@@ -4464,7 +4455,6 @@ fn gpu_hsa_fail_state(st: *GpuRtState) {
     let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
     let fn_ed   = st.hsa_executable_destroy as extern fn(u64) -> i32
     let fn_qd   = st.hsa_queue_destroy as extern fn(*u8) -> i32
-    let fn_sd   = st.hsa_signal_destroy as extern fn(u64) -> i32
     let fn_shut = st.hsa_shut_down as extern fn() -> i32
 
     var ei: i64 = 0
@@ -4472,10 +4462,7 @@ fn gpu_hsa_fail_state(st: *GpuRtState) {
         if st.hsa_execs[ei].exec_h != 0u64 && (fn_ed as *void) != null { fn_ed(st.hsa_execs[ei].exec_h) }
         ei += 1
     }
-    if st.hsa_ka_ptr != null && (fn_free as *void) != null { fn_free(st.hsa_ka_ptr) }
-    if st.hsa_stg_ptr != null && (fn_free as *void) != null { fn_free(st.hsa_stg_ptr) }
     if st.hsa_trap_ptr != null && (fn_free as *void) != null { fn_free(st.hsa_trap_ptr) }
-    if st.hsa_signal != 0u64 && (fn_sd as *void) != null { fn_sd(st.hsa_signal) }
     if st.hsa_queue != null && (fn_qd as *void) != null { fn_qd(st.hsa_queue) }
     if (fn_shut as *void) != null { fn_shut() }
 }
@@ -4565,6 +4552,7 @@ fn gpu_hsa_init(
     st.hsa_queue_destroy                       = dlsym(lib, "hsa_queue_destroy")
     st.hsa_queue_load_read_index_scacquire     = dlsym(lib, "hsa_queue_load_read_index_scacquire")
     st.hsa_queue_add_write_index_scacq_screl   = dlsym(lib, "hsa_queue_add_write_index_scacq_screl")
+    st.hsa_signal_load_scacquire               = dlsym(lib, "hsa_signal_load_scacquire")
     st.hsa_signal_create                       = dlsym(lib, "hsa_signal_create")
     st.hsa_signal_destroy                      = dlsym(lib, "hsa_signal_destroy")
     st.hsa_signal_store_screlease              = dlsym(lib, "hsa_signal_store_screlease")
@@ -4602,22 +4590,15 @@ fn gpu_hsa_init(
         return gpu_hsa_fail(p_shut)
     }
 
-    let fn_sc = st.hsa_signal_create as extern fn(i64, u32, *const u64, *u64) -> i32
-    if fn_sc(0, 0u32, null as *const u64, &st.hsa_signal) != 0 {
-        gpu_hsa_fail_state(st); return GPU_SEL_NONE
-    }
-
-    // 64B fine-grain trap buffer accessible from CPU & GPU
     let fn_alloc = st.hsa_amd_memory_pool_allocate as extern fn(u64, u64, u32, **u8) -> i32
     let fn_allow = st.hsa_amd_agents_allow_access as extern fn(u32, *const u64, *const u32, *const u8) -> i32
-    if fn_alloc(st.hsa_fine_pool, 64u64, 0u32, &st.hsa_trap_ptr) != 0 || st.hsa_trap_ptr == null {
+    if fn_alloc(st.hsa_fine_pool, GPU_TRAP_BYTES as u64, 0u32, &st.hsa_trap_ptr) != 0 || st.hsa_trap_ptr == null {
         gpu_hsa_fail_state(st); return GPU_SEL_NONE
     }
     var ag = st.hsa_gpu_agent
     if fn_allow(1u32, &ag, null as *const u32, st.hsa_trap_ptr) != 0 {
         gpu_hsa_fail_state(st); return GPU_SEL_NONE
     }
-    gpu_zero(st.hsa_trap_ptr, 64)
 
     // Trap tag "amd-<processor>" from the agent's first ISA name.
     gpu_zero(&st.hsa_tag[0], 40)
@@ -4823,7 +4804,7 @@ fn gpu_hsa_report_nomatch(st: *GpuRtState, bundle: *const u8, kid: i64, tried: i
 }
 
 @allow(mem_all)
-fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
+fn gpu_hsa_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
     var meta: *const u8 = null as *const u8
     var kobj: u64 = 0u64
@@ -4857,34 +4838,54 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
 
     var ka_need = ka_sz
     if ka_need < 16 { ka_need = 16 }
-    if gpu_hsa_ensure_kernarg(st, ka_need) != GPU_OK { return GPU_ERR_ALLOC }
-    gpu_zero(st.hsa_ka_ptr, ka_need)
+    if s.hsa_signal == 0u64 {
+        let create = st.hsa_signal_create as extern fn(i64, u32, *const u64, *u64) -> i32
+        var signal: u64
+        if create(0, 0u32, null as *const u64, &signal) != 0 { return GPU_ERR_ALLOC }
+        s.hsa_signal = signal
+    }
+    if gpu_hsa_ensure_kernarg(st, s, ka_need) != GPU_OK { return GPU_ERR_ALLOC }
+    gpu_zero(s.hsa_ka_ptr, ka_need)
     if args_len > 0 && args_ptr != null {
-        gpu_memcpy(st.hsa_ka_ptr, args_ptr, args_len)
+        gpu_memcpy(s.hsa_ka_ptr, args_ptr, args_len)
     }
     if trap_off >= 0 {
-        gpu_zero(st.hsa_trap_ptr, 64)
-        gpu_wr64(st.hsa_ka_ptr, trap_off, st.hsa_trap_ptr as u64)
+        s.trap = st.hsa_trap_ptr + s.offset
+        gpu_zero(s.trap, 64)
+        gpu_wr64(s.hsa_ka_ptr, trap_off, s.trap as u64)
     }
     if impl_off >= 0 {
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 0,  gx)
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 4,  gy)
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 8,  gz)
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 12, wg_x)
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 16, wg_y)
-        gpu_wr32(st.hsa_ka_ptr, impl_off + 20, wg_z)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 0,  gx)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 4,  gy)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 8,  gz)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 12, wg_x)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 16, wg_y)
+        gpu_wr32(s.hsa_ka_ptr, impl_off + 20, wg_z)
     }
 
     let fn_store = st.hsa_signal_store_screlease as extern fn(u64, i64)
-    let fn_wait  = st.hsa_signal_wait_scacquire as extern fn(u64, i32, i64, u64, i32) -> i64
+    let queue = st.streams[s.stream].native as *u8
     let fn_addwi = st.hsa_queue_add_write_index_scacq_screl as extern fn(*u8, u64) -> u64
 
-    fn_store(st.hsa_signal, 1)
+    fn_store(s.hsa_signal, 1)
 
-    let q_size = gpu_rd32(st.hsa_queue, 24) as u64
-    let q_base = gpu_rd64(st.hsa_queue, 8) as *u8
-    let q_door = gpu_rd64(st.hsa_queue, 16)
-    let w_idx  = fn_addwi(st.hsa_queue, 1u64)
+    let q_size = gpu_rd32(queue, 24) as u64
+    let q_base = gpu_rd64(queue, 8) as *u8
+    let q_door = gpu_rd64(queue, 16)
+    // One host producer. Do not reserve a packet until there is space:
+    // an abandoned reservation would permanently block the HSA consumer.
+    let stream = &st.streams[s.stream]
+    if stream.hsa_write >= q_size {
+        let read = st.hsa_queue_load_read_index_scacquire as extern fn(*u8) -> u64
+        let start = os_clock_ns()
+        while stream.hsa_write - read(queue) >= q_size {
+            if @atomic_load(&st.hsa_queue_err, acquire) != 0i32 ||
+               (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
+            @pause()
+        }
+    }
+    let w_idx  = fn_addwi(queue, 1u64)
+    stream.hsa_write = w_idx + 1u64
     let slot   = w_idx & (q_size - 1u64)
     let pkt    = q_base + (slot * 64u64)
 
@@ -4899,24 +4900,15 @@ fn gpu_hsa_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, 
     gpu_wr32(pkt, 24, psz)
     gpu_wr32(pkt, 28, gsz + cfg.shared_bytes)
     gpu_wr64(pkt, 32, kobj)
-    gpu_wr64(pkt, 40, st.hsa_ka_ptr as u64)
+    gpu_wr64(pkt, 40, s.hsa_ka_ptr as u64)
     gpu_wr64(pkt, 48, 0u64)
-    gpu_wr64(pkt, 56, st.hsa_signal)
+    gpu_wr64(pkt, 56, s.hsa_signal)
 
     // header = TYPE=2 | BARRIER(1<<8) | ACQ=SYSTEM(2<<9) | REL=SYSTEM(2<<11) = 0x1502; setup = 3
     let hdr_setup: u32 = 0x1502u32 | (3u32 << 16u32)
     @atomic_store(pkt as *u32, hdr_setup, release)
     fn_store(q_door, w_idx as i64)
 
-    // Wait up to 15s (HSA_SIGNAL_CONDITION_EQ = 0, HSA_WAIT_STATE_BLOCKED = 0)
-    let got = fn_wait(st.hsa_signal, 0i32, 0, GPU_TIMEOUT_NS, 0i32)
-    if got != 0 || @atomic_load(&st.hsa_queue_err, acquire) != 0i32 { return GPU_ERR_LAUNCH }
-
-    if trap_off >= 0 {
-        if gpu_rd32(st.hsa_trap_ptr, 0) != 0u32 {
-            gpu_report_trap_and_abort(st.hsa_trap_ptr, &st.hsa_tag[0], false)
-        }
-    }
     return GPU_OK
 }
 
@@ -4983,13 +4975,19 @@ fn gpu_cuda_init(
     st.cu_StreamCreate            = dlsym(lib, "cuStreamCreate")
     st.cu_StreamDestroy           = dlsym(lib, "cuStreamDestroy_v2")
     if st.cu_StreamDestroy == null { st.cu_StreamDestroy = dlsym(lib, "cuStreamDestroy") }
+    st.cu_StreamQuery             = dlsym(lib, "cuStreamQuery")
+    st.cu_EventCreate             = dlsym(lib, "cuEventCreate")
+    st.cu_EventRecord             = dlsym(lib, "cuEventRecord")
+    st.cu_EventQuery              = dlsym(lib, "cuEventQuery")
+    st.cu_EventDestroy            = dlsym(lib, "cuEventDestroy_v2")
+    st.cu_MemsetD8Async           = dlsym(lib, "cuMemsetD8Async")
+    st.cu_MemAllocHost            = dlsym(lib, "cuMemAllocHost_v2")
+    st.cu_MemFreeHost             = dlsym(lib, "cuMemFreeHost")
     st.cu_StreamSynchronize       = dlsym(lib, "cuStreamSynchronize")
     st.cu_MemAlloc                = dlsym(lib, "cuMemAlloc_v2")
     if st.cu_MemAlloc == null { st.cu_MemAlloc = dlsym(lib, "cuMemAlloc") }
     st.cu_MemFree                 = dlsym(lib, "cuMemFree_v2")
     if st.cu_MemFree == null { st.cu_MemFree = dlsym(lib, "cuMemFree") }
-    st.cu_MemsetD8                = dlsym(lib, "cuMemsetD8_v2")
-    if st.cu_MemsetD8 == null { st.cu_MemsetD8 = dlsym(lib, "cuMemsetD8") }
     st.cu_MemcpyHtoD              = dlsym(lib, "cuMemcpyHtoD_v2")
     st.cu_MemcpyDtoH              = dlsym(lib, "cuMemcpyDtoH_v2")
     st.cu_MemcpyHtoDAsync         = dlsym(lib, "cuMemcpyHtoDAsync_v2")
@@ -5085,7 +5083,7 @@ fn gpu_cuda_init(
 
     var trap_d: u64 = 0u64
     let fn_ma = st.cu_MemAlloc as extern fn(*u64, u64) -> i32
-    if fn_ma(&trap_d, 64u64) != 0 || trap_d == 0u64 {
+    if fn_ma(&trap_d, GPU_TRAP_BYTES as u64) != 0 || trap_d == 0u64 {
         if cu_str != 0u64 && st.cu_StreamDestroy != null {
             let fn_sd = st.cu_StreamDestroy as extern fn(u64) -> i32
             fn_sd(cu_str)
@@ -5096,11 +5094,6 @@ fn gpu_cuda_init(
         }
         return GPU_SEL_NONE
     }
-    if st.cu_MemsetD8 != null {
-        let fn_ms = st.cu_MemsetD8 as extern fn(u64, u8, u64) -> i32
-        fn_ms(trap_d, 0u8, 64u64)
-    }
-
     let cinf = &st.info
     cinf.backend = GPU_BACKEND_NVIDIA as i32
     var av: i32 = 0i32
@@ -5323,8 +5316,94 @@ fn gpu_cuda_select_and_load(
     return GPU_OK
 }
 
+// A stream query also covers an accepted launch whose event recording failed.
+// Drivers without event/query support use the synchronous compatibility path.
 @allow(mem_all)
-fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
+fn gpu_cuda_wait_stream(st: *GpuRtState, stream: u64, poll: bool) -> i64 {
+    if st.cu_StreamQuery == null {
+        if poll { return GPU_PENDING }
+        let sync = st.cu_StreamSynchronize as extern fn(u64) -> i32
+        if sync(stream) != 0 { return GPU_ERR_LAUNCH }
+        return GPU_OK
+    }
+    let query = st.cu_StreamQuery as extern fn(u64) -> i32
+    let start = os_clock_ns()
+    loop {
+        let rc = query(stream)
+        if rc == 0i32 { return GPU_OK }
+        if rc != 600i32 { return GPU_ERR_LAUNCH }
+        if poll { return GPU_PENDING }
+        if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
+        @pause()
+    }
+}
+
+// The synchronous CUDA HtoD API can return after staging alone. On a
+// failed NULL-stream wait keep both ends alive until the next successful drain.
+@allow(mem_all)
+fn gpu_cuda_null_barrier(st: *GpuRtState, s: *GpuSubmission, addr: u64) -> i64 {
+    let rc = gpu_cuda_wait_stream(st, 0u64, false)
+    if rc != GPU_OK {
+        s.default_stream = true
+        s.bundle = null as *const u8
+        gpu_publish(st, s)
+        if addr != 0u64 { gpu_mark(st, addr, s) }
+    }
+    return rc
+}
+
+@allow(mem_all)
+fn gpu_cuda_prepare(st: *GpuRtState, s: *GpuSubmission, bytes: i64) -> i64 {
+    if s.event == 0u64 && st.cu_EventCreate != null && st.cu_EventDestroy != null &&
+       st.cu_EventRecord != null && st.cu_EventQuery != null {
+        let create = st.cu_EventCreate as extern fn(*u64, u32) -> i32
+        var event: u64
+        if create(&event, 2u32) != 0 { return GPU_ERR_ALLOC }
+        s.event = event
+    }
+    if bytes <= s.stg_cap { return GPU_OK }
+    if st.cu_MemAllocHost == null || st.cu_MemFreeHost == null {
+        let ptr = os_mmap_aligned(bytes, 4096, null as **u8)
+        if ptr == null { return GPU_ERR_ALLOC }
+        if s.stg_ptr != null { os_munmap_aligned(s.stg_ptr, s.stg_cap, null as *u8) }
+        s.stg_ptr = ptr
+        s.stg_cap = bytes
+        s.pageable = true
+        return GPU_OK
+    }
+    let alloc = st.cu_MemAllocHost as extern fn(**u8, u64) -> i32
+    var p: *u8
+    if alloc(&p, bytes as u64) != 0 || p == null { return GPU_ERR_ALLOC }
+    if s.stg_ptr != null {
+        let release = st.cu_MemFreeHost as extern fn(*u8) -> i32
+        release(s.stg_ptr)
+    }
+    s.stg_ptr = p
+    s.stg_cap = bytes
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_cuda_record(st: *GpuRtState, s: *GpuSubmission) {
+    if s.event != 0u64 {
+        let record = st.cu_EventRecord as extern fn(u64, u64) -> i32
+        if record(s.event, st.streams[s.stream].native) == 0 { s.recorded = true; return }
+    }
+    if st.cu_StreamQuery == null && gpu_cuda_wait_stream(st, st.streams[s.stream].native, false) == GPU_OK { return }
+    s.whole = true
+}
+
+@allow(mem_all)
+fn gpu_cuda_read_trap(st: *GpuRtState, s: *GpuSubmission) -> i64 {
+    let copy = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
+    if copy(&s.cu_rec[0], st.cu_trap_dev + s.offset as u64, 64u64) != 0 { return GPU_ERR_LAUNCH }
+    s.trap = &s.cu_rec[0]
+    s.readback = false
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg, bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64) -> i64 {
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
     var fn_h: u64 = 0u64
     var meta: *const u8 = null as *const u8
@@ -5356,12 +5435,23 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
     if args_len > 0 && args_ptr != null {
         gpu_memcpy(st.cu_ka_ptr, args_ptr, args_len)
     }
+    let stream = st.streams[s.stream].native
+    let trap = st.cu_trap_dev + s.offset as u64
+    var rb_bytes: i64 = 0
+    if trap_off >= 0 { rb_bytes = 64 }
+    if gpu_cuda_prepare(st, s, rb_bytes) != GPU_OK { return GPU_ERR_ALLOC }
     if trap_off >= 0 {
-        if st.cu_MemsetD8 != null {
-            let fn_ms = st.cu_MemsetD8 as extern fn(u64, u8, u64) -> i32
-            fn_ms(st.cu_trap_dev, 0u8, 64u64)
+        if st.cu_MemsetD8Async != null {
+            let clear = st.cu_MemsetD8Async as extern fn(u64, u8, u64, u64) -> i32
+            if clear(trap, 0u8, 64u64, stream) != 0 { return GPU_ERR_LAUNCH }
+        } else {
+            if gpu_cuda_wait_stream(st, stream, false) != GPU_OK { return GPU_ERR_LAUNCH }
+            gpu_zero(s.stg_ptr, 64)
+            let copy = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
+            if copy(trap, s.stg_ptr, 64u64) != 0 { return GPU_ERR_LAUNCH }
+            if gpu_cuda_null_barrier(st, s, 0u64) != GPU_OK { return GPU_ERR_LAUNCH }
         }
-        gpu_wr64(st.cu_ka_ptr, trap_off, st.cu_trap_dev)
+        gpu_wr64(st.cu_ka_ptr, trap_off, trap)
     }
     if impl_off >= 0 {
         gpu_wr32(st.cu_ka_ptr, impl_off + 0,  wg_x)
@@ -5381,9 +5471,15 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
     extra[4] = null as *void
 
     let fn_lk = st.cu_LaunchKernel as extern fn(u64, u32, u32, u32, u32, u32, u32, u32, u64, **void, **void) -> i32
-    let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
-    let lk_rc = fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, st.cu_stream, null as **void, &extra[0])
+    let lk_rc = fn_lk(fn_h, gx, gy, gz, wg_x, wg_y, wg_z, cfg.shared_bytes, stream, null as **void, &extra[0])
     if lk_rc != 0 {
+        // A failed launch can leave a trap clear in flight on another stream.
+        // Retain its slot even though the caller receives no launch ticket.
+        if trap_off >= 0 && st.cu_MemsetD8Async != null {
+            s.bundle = null as *const u8
+            gpu_cuda_record(st, s)
+            gpu_publish(st, s)
+        }
         if lk_rc == 701i32 {
             gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
             gpu_eprint_kernel_name(bundle, kid)
@@ -5396,17 +5492,19 @@ fn gpu_cuda_launch(st: *GpuRtState, cfg: *const GpuLaunchCfg, bundle: *const u8,
         }
         return GPU_ERR_LAUNCH
     }
-    if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
-
+    // From here on the kernel is live. A failed readback enqueue or event
+    // record must still retain its storage and deliver its trap on observation.
     if trap_off >= 0 {
-        var rec: [64]u8
-        gpu_zero(&rec[0], 64)
-        let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
-        fn_dh(&rec[0], st.cu_trap_dev, 64u64)
-        if gpu_rd32(&rec[0], 0) != 0u32 {
-            gpu_report_trap_and_abort(&rec[0], "nvidia-cuda", false)
+        s.readback = true
+        if !s.pageable && st.cu_MemcpyDtoHAsync != null {
+            let copy = st.cu_MemcpyDtoHAsync as extern fn(*u8, u64, u64, u64) -> i32
+            if copy(s.stg_ptr, trap, 64u64, stream) == 0 {
+                s.readback = false
+                s.trap = s.stg_ptr
+            }
         }
     }
+    gpu_cuda_record(st, s)
     return GPU_OK
 }
 
@@ -5473,6 +5571,10 @@ fn gpu_init(dev_idx: i64) -> @acquire_res("gpu_device", fail=false) GpuDevice {
         }
         if best_cov[be] == -2 || max_cov < best_cov[be] { best_cov[be] = max_cov }
         if rc == GPU_SEL_OPEN {
+            st.stream_count = 1
+            if st.backend == GPU_BACKEND_AMD { st.streams[0].native = st.hsa_queue as u64 }
+            if st.backend == GPU_BACKEND_NVIDIA { st.streams[0].native = st.cu_stream }
+            if st.backend == GPU_BACKEND_VULKAN { st.streams[0].native = st.vk_q }
             d.state = st as *u8
             d.backend = st.backend
             return d
@@ -5520,33 +5622,317 @@ fn gpu_queue(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
     return q
 }
 
+// A hardware wait alone never publishes a host download or observes a trap.
+// This also applies to hardware that only supports synchronous copies.
+@allow(mem_all)
+fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
+    if st.backend == GPU_BACKEND_VULKAN {
+        var budget = GPU_TIMEOUT_NS
+        if poll { budget = 0u64 }
+        var rc: i32
+        if st.streams[s.stream].sem != 0u64 {
+            var val = s.ticket & GPU_SEQ_MASK
+            var wi: [40]u8
+            gpu_wr32(&wi[0], 0, 1000207004u32)
+            gpu_wr32(&wi[0], 20, 1u32)
+            gpu_wr64(&wi[0], 24, (&st.streams[s.stream].sem) as u64)
+            gpu_wr64(&wi[0], 32, (&val) as u64)
+            let wait = st.vk_WaitSemaphores as extern fn(u64, *const u8, u64) -> i32
+            rc = wait(st.vk_dev, &wi[0], budget)
+        } else {
+            let wait = st.vk_WaitForFences as extern fn(u64, u32, *const u64, u32, u64) -> i32
+            rc = wait(st.vk_dev, 1u32, &s.fence, 1u32, budget)
+        }
+        if rc == 0i32 { return GPU_OK }
+        if poll && rc == 2i32 { return GPU_PENDING }
+        return GPU_ERR_LAUNCH
+    }
+    let start = os_clock_ns()
+    loop {
+        if st.backend == GPU_BACKEND_AMD {
+            if @atomic_load(&st.hsa_queue_err, acquire) != 0i32 { return GPU_ERR_LAUNCH }
+            if s.bundle == null { return GPU_OK }
+            if st.hsa_signal_load_scacquire != null {
+                let load = st.hsa_signal_load_scacquire as extern fn(u64) -> i64
+                if load(s.hsa_signal) == 0 { return GPU_OK }
+            } else {
+                let wait = st.hsa_signal_wait_scacquire as extern fn(u64, i32, i64, u64, i32) -> i64
+                if wait(s.hsa_signal, 0i32, 0, 0u64, 1i32) == 0 { return GPU_OK }
+            }
+        } else {
+            if s.default_stream { return gpu_cuda_wait_stream(st, 0u64, poll) }
+            if s.whole { return gpu_cuda_wait_stream(st, st.streams[s.stream].native, poll) }
+            if !s.recorded { return GPU_OK }
+            let query = st.cu_EventQuery as extern fn(u64) -> i32
+            let rc = query(s.event)
+            if rc == 0i32 { return GPU_OK }
+            if rc != 600i32 { return GPU_ERR_LAUNCH } // CUDA_ERROR_NOT_READY
+        }
+        if poll { return GPU_PENDING }
+        if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
+        @pause()
+    }
+}
+
+@allow(mem_all)
+fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *const u8) -> i64 {
+    let rc = gpu_hw_wait(st, s, poll)
+    if rc != GPU_OK { return rc }
+    if s.readback && gpu_cuda_read_trap(st, s) != GPU_OK { return GPU_ERR_LAUNCH }
+    if s.trap != null && gpu_rd32(s.trap, 0) != 0u32 {
+        var tag = gpu_rt_backend_tag(st)
+        if st.backend == GPU_BACKEND_AMD { tag = &st.hsa_tag[0] }
+        if st.backend == GPU_BACKEND_NVIDIA { tag = "nvidia-cuda" }
+        gpu_print_trap_fields(s.trap, tag, st.backend == GPU_BACKEND_VULKAN)
+        if s.line > 0 {
+            gpu_eprint(" kernel="); gpu_eprint_kernel_name(s.bundle, s.kid)
+            gpu_eprint(" launch-line="); gpu_eprint_u64(s.line as u64)
+            gpu_eprint(" ticket="); gpu_eprint_u64(s.ticket)
+            gpu_eprint(" (async; found by "); gpu_eprint(by); gpu_eprint(")")
+        }
+        gpu_eprint("\n")
+        os_exit(134)
+    }
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_release_submission(st: *GpuRtState, s: *GpuSubmission) {
+    if s.host_dst != null { gpu_memcpy(s.host_dst, s.stg_ptr, s.nbytes) }
+    st.streams[s.stream].observed = s.ticket & GPU_SEQ_MASK
+    s.ticket = 0u64
+}
+
+@allow(mem_all)
+fn gpu_retire(st: *GpuRtState, s: *GpuSubmission, by: *const u8) -> i64 {
+    let rc = gpu_check_submission(st, s, false, by)
+    if rc == GPU_OK { gpu_release_submission(st, s) }
+    return rc
+}
+
+// Collect the covered prefixes in submission order. Check every trap before
+// publishing any host download. In particular a pending poll cannot partially
+// retire a prefix, which would make a subsequent gpu_free timing-dependent.
+@allow(mem_all)
+fn gpu_complete(st: *GpuRtState, limits: *const u64, poll: bool, by: *const u8) -> i64 {
+    if st.slots == null { return GPU_OK }
+    var batch: [GPU_ASYNC_SLOTS]*GpuSubmission
+    var n: i64 = 0
+    for i in 0..GPU_ASYNC_SLOTS {
+        let s = &st.slots[i]
+        if s.ticket == 0u64 || (limits != null && (s.ticket & GPU_SEQ_MASK) > limits[s.stream]) { continue }
+        var j = n
+        while j > 0 && batch[j - 1].order > s.order {
+            batch[j] = batch[j - 1]
+            j -= 1
+        }
+        batch[j] = s
+        n += 1
+    }
+    for i in 0..n {
+        let rc = gpu_check_submission(st, batch[i], poll, by)
+        if rc != GPU_OK { return rc }
+    }
+    for i in 0..n { gpu_release_submission(st, batch[i]) }
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_observe(st: *GpuRtState, ticket: u64, poll: bool, by: *const u8) -> i64 {
+    if ticket == 0u64 { return GPU_OK }
+    let id = (ticket >> 56) as i64
+    let seq = ticket & GPU_SEQ_MASK
+    if id >= st.stream_count || seq == 0u64 || seq > st.streams[id].issued { return GPU_ERR_LAUNCH }
+    if seq <= st.streams[id].observed { return GPU_OK }
+    var limits: [GPU_STREAMS]u64
+    limits[id] = seq
+    return gpu_complete(st, &limits[0], poll, by)
+}
+
+@allow(mem_all)
+fn gpu_drain(st: *GpuRtState, id: i64, by: *const u8) -> i64 {
+    if id < 0 || id >= st.stream_count { return GPU_ERR_INIT }
+    let seq = st.streams[id].issued
+    if seq == st.streams[id].observed { return GPU_OK }
+    return gpu_observe(st, (id as u64 << 56) | seq, false, by)
+}
+
+@allow(mem_all)
+fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) -> i64 {
+    if id < 0 || id >= st.stream_count || st.streams[id].issued == GPU_SEQ_MASK { return GPU_ERR_LAUNCH }
+    if st.slots == null {
+        let sz = GPU_ASYNC_SLOTS * sizeof(GpuSubmission)
+        st.slots = os_mmap_aligned(sz, 4096, null as **u8) as *GpuSubmission
+        if st.slots == null { return GPU_ERR_ALLOC }
+        gpu_zero(st.slots as *u8, sz)
+        for i in 0..GPU_ASYNC_SLOTS { st.slots[i].offset = i * GPU_TRAP_STRIDE }
+    }
+    var s: *GpuSubmission
+    for i in 0..GPU_ASYNC_SLOTS {
+        if st.slots[i].ticket == 0u64 { s = &st.slots[i]; break }
+    }
+    if s == null {
+        s = &st.slots[0]
+        for i in 1..GPU_ASYNC_SLOTS {
+            if st.slots[i].order < s.order { s = &st.slots[i] }
+        }
+        let rc = gpu_retire(st, s, by)
+        if rc != GPU_OK { return rc }
+    }
+    s.stream = id
+    s.host_dst = null as *u8
+    s.trap = null as *u8
+    s.bundle = null as *const u8
+    s.recorded = false
+    s.whole = false
+    s.default_stream = false
+    s.readback = false
+    *out = s
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_publish(st: *GpuRtState, s: *GpuSubmission) {
+    st.submit_count += 1u64
+    s.order = st.submit_count
+    st.streams[s.stream].issued += 1u64
+    s.ticket = (s.stream as u64 << 56) | st.streams[s.stream].issued
+}
+
+@allow(mem_all)
+fn gpu_mark(st: *GpuRtState, addr: u64, s: *GpuSubmission) {
+    let i = gpu_buf_index(st, addr)
+    if i >= 0 { st.vk_bufs[i].last[s.stream] = s.ticket & GPU_SEQ_MASK }
+}
+
+@allow(mem_all)
+fn gpu_finish_uses(st: *GpuRtState, addr: u64) -> bool {
+    let idx = gpu_buf_index(st, addr)
+    if idx < 0 { return true }
+    let b = &st.vk_bufs[idx]
+    var busy = false
+    for i in 0..st.stream_count {
+        if b.last[i] > st.streams[i].observed { busy = true }
+    }
+    if !busy { return true }
+    let ok = gpu_complete(st, &b.last[0], false, "gpu_free") == GPU_OK
+    when memory != "off" {
+        gpu_eprint("[ficsh-gpu] gpu_free: buffer is still in flight; call gpu_wait or gpu_sync before freeing it\n")
+        os_exit(134)
+    }
+    return ok
+}
+
+// Extra queues are device-owned, just like the queue returned by gpu_queue.
+// A null state means the driver or queue limit prevented creation.
+@allow(mem_all)
+fn gpu_queue_create(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
+    var q: GpuQueue
+    if !gpu_is_valid(dev) { return q }
+    let st = dev.state as *GpuRtState
+    let id = st.stream_count
+    if id >= GPU_STREAMS { return q }
+    let stream = &st.streams[id]
+    if st.backend == GPU_BACKEND_NVIDIA {
+        let create = st.cu_StreamCreate as extern fn(*u64, u32) -> i32
+        if create(&stream.native, 1u32) != 0 { return q }
+    } else if st.backend == GPU_BACKEND_AMD {
+        let create = st.hsa_queue_create as extern fn(u64, u32, i32, *void, *void, u32, u32, **u8) -> i32
+        var h: *u8
+        if create(st.hsa_gpu_agent, gpu_rd32(st.hsa_queue, 24), 0i32, gpu_hsa_queue_err_cb as *void,
+                  st as *void, ~0u32, ~0u32, &h) != 0 { return q }
+        stream.native = h as u64
+    } else {
+        stream.native = st.vk_q
+        if st.streams[0].sem != 0u64 {
+            if !gpu_vk_stream_sem(st, stream) { return q }
+            let get = st.vk_GetDeviceQueue as extern fn(u64, u32, u32, *u64)
+            get(st.vk_dev, st.vk_q_fam, id as u32 % st.vk_queue_count, &stream.native)
+        }
+    }
+    st.stream_count += 1
+    q.state = dev.state
+    q.backend = dev.backend
+    q.stream = id
+    return q
+}
+
+@allow(mem_all)
+fn gpu_wait(@use_res("gpu_device") dev: *GpuDevice, ticket: u64) -> i64 {
+    if !gpu_is_valid(dev) { return GPU_ERR_INIT }
+    return gpu_observe(dev.state as *GpuRtState, ticket, false, "gpu_wait")
+}
+
+@allow(mem_all)
+fn gpu_poll(@use_res("gpu_device") dev: *GpuDevice, ticket: u64) -> i64 {
+    if !gpu_is_valid(dev) { return GPU_ERR_INIT }
+    return gpu_observe(dev.state as *GpuRtState, ticket, true, "gpu_poll")
+}
+
+// Host wait creates a dependency for subsequent submissions on q, including
+// cross-stream waits. Do not drain unrelated work already submitted to q.
+@allow(mem_all)
+fn gpu_queue_wait(q: *GpuQueue, ticket: u64) -> i64 {
+    if q == null || q.state == null { return GPU_ERR_INIT }
+    return gpu_observe(q.state as *GpuRtState, ticket, false, "gpu_queue_wait")
+}
+
 @allow(mem_all)
 fn gpu_sync(q: *GpuQueue) -> i64 {
     if q == null || q.state == null { return GPU_ERR_INIT }
-    let st = q.state as *GpuRtState
-    if st.backend == GPU_BACKEND_VULKAN {
-        let fn_qw = st.vk_QueueWaitIdle as extern fn(u64) -> i32
-        if fn_qw(st.vk_q) != 0 { return GPU_ERR_LAUNCH }
-        if st.vk_xfer_q != 0u64 && st.vk_xfer_q != st.vk_q {
-            if fn_qw(st.vk_xfer_q) != 0 { return GPU_ERR_LAUNCH }
-        }
-        gpu_vk_flush_async_downloads(st, st.vk_tl_val)
-    } else if st.backend == GPU_BACKEND_NVIDIA {
-        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
-        if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
-    }
-    return GPU_OK
+    return gpu_drain(q.state as *GpuRtState, q.stream, "gpu_sync")
 }
 
 @allow(mem_all)
 fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
     if dev == null || dev.state == null { return }
     let st = dev.state as *GpuRtState
+    if gpu_complete(st, null as *const u64, false, "gpu_shutdown") != GPU_OK {
+        gpu_eprint("[ficsh-gpu] gpu_shutdown: pending work did not complete; retaining device resources\n")
+        return
+    }
+    if st.slots != null {
+        for i in 0..GPU_ASYNC_SLOTS {
+            let s = &st.slots[i]
+            if st.backend == GPU_BACKEND_NVIDIA {
+                if s.event != 0u64 {
+                    let destroy = st.cu_EventDestroy as extern fn(u64) -> i32
+                    destroy(s.event)
+                }
+                if s.pageable {
+                    os_munmap_aligned(s.stg_ptr, s.stg_cap, null as *u8)
+                } else if s.stg_ptr != null {
+                    let release = st.cu_MemFreeHost as extern fn(*u8) -> i32
+                    release(s.stg_ptr)
+                }
+            } else if st.backend == GPU_BACKEND_AMD {
+                if s.stg_ptr != null {
+                    let release = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
+                    release(s.stg_ptr)
+                }
+                if s.hsa_ka_ptr != null {
+                    let release = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
+                    release(s.hsa_ka_ptr)
+                }
+                if s.hsa_signal != 0u64 {
+                    let destroy = st.hsa_signal_destroy as extern fn(u64) -> i32
+                    destroy(s.hsa_signal)
+                }
+            }
+        }
+    }
+    for i in 1..st.stream_count {
+        if st.backend == GPU_BACKEND_NVIDIA && st.cu_StreamDestroy != null {
+            let destroy = st.cu_StreamDestroy as extern fn(u64) -> i32
+            destroy(st.streams[i].native)
+        } else if st.backend == GPU_BACKEND_AMD {
+            let destroy = st.hsa_queue_destroy as extern fn(*u8) -> i32
+            destroy(st.streams[i].native as *u8)
+        }
+    }
     if st.backend == GPU_BACKEND_VULKAN {
         gpu_vk_teardown(st)
     } else if st.backend == GPU_BACKEND_NVIDIA {
-        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
-        fn_sy(st.cu_stream)
         if st.cu_ModuleUnload != null {
             let fn_mu = st.cu_ModuleUnload as extern fn(u64) -> i32
             var mi: i64 = 0
@@ -5569,7 +5955,6 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
         let fn_ed   = st.hsa_executable_destroy as extern fn(u64) -> i32
         let fn_qd   = st.hsa_queue_destroy as extern fn(*u8) -> i32
-        let fn_sd   = st.hsa_signal_destroy as extern fn(u64) -> i32
         let fn_shut = st.hsa_shut_down as extern fn() -> i32
 
         var ei: i64 = 0
@@ -5577,14 +5962,12 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
             fn_ed(st.hsa_execs[ei].exec_h)
             ei += 1
         }
-        if st.hsa_ka_ptr != null { fn_free(st.hsa_ka_ptr) }
-        if st.hsa_stg_ptr != null { fn_free(st.hsa_stg_ptr) }
         if st.hsa_trap_ptr != null { fn_free(st.hsa_trap_ptr) }
-        if st.hsa_signal != 0u64 { fn_sd(st.hsa_signal) }
         if st.hsa_queue != null { fn_qd(st.hsa_queue) }
         fn_shut()
     }
 
+    if st.slots != null { os_munmap_aligned(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission), null as *u8) }
     if st.backend != GPU_BACKEND_VULKAN { gpu_buf_teardown(st) }
     os_munmap_aligned(st as *u8, sizeof(GpuRtState), null as *u8)
     dev.state = null as *u8
@@ -5665,6 +6048,7 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, buf: *GpuBuf[T]) {
     let _ = dev
     if buf == null || buf.state == null { return }
     let st = buf.state as *GpuRtState
+    if !gpu_finish_uses(st, buf.dev_addr) { return }
     gpu_vk_buf_unregister(st, buf.dev_addr, buf.vk_buf)
     if st.backend == GPU_BACKEND_VULKAN {
         if buf.vk_buf != 0u64 {
@@ -5695,77 +6079,142 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, buf: *GpuBuf[T]) {
 }
 
 @allow(mem_all)
-fn gpu_upload[T](q: *GpuQueue, dst: *GpuBuf[T], src: []const T) -> i64 {
-    if q == null || q.state == null || dst == null || dst.state == null { return GPU_ERR_COPY }
-    let st = q.state as *GpuRtState
-    let cnt = src.len
-    if cnt <= 0 { return GPU_OK }
-    if cnt > dst.count { return GPU_ERR_COPY }
-    let bytes = cnt * dst.elem_size
-
+fn gpu_submit_copy(st: *GpuRtState, s: *GpuSubmission, addr: u64, vk_buf: u64,
+                   src: *const u8, dst: *u8, n: i64) -> i64 {
+    let download = dst != null
     if st.backend == GPU_BACKEND_VULKAN {
-        if gpu_vk_ensure_staging(st, bytes) != GPU_OK { return GPU_ERR_ALLOC }
-        gpu_memcpy(st.vk_stg_ptr, (&src[0]) as *const u8, bytes)
-        if gpu_vk_cmd_begin(st) != GPU_OK { return GPU_ERR_COPY }
+        if gpu_vk_ensure_staging(st, s, n) != GPU_OK { return GPU_ERR_ALLOC }
+        if gpu_vk_record_begin(st, s, true, false) != GPU_OK { return GPU_ERR_COPY }
+        var cb = s.cmd_buf
+        if st.streams[s.stream].sem != 0u64 { cb = s.xfer_buf }
         var reg: [24]u8
-        gpu_zero(&reg[0], 24)
-        gpu_wr64(&reg[0], 16, bytes as u64)
-        let fn_cb = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
-        fn_cb(st.vk_cmd_buf, st.vk_stg_buf, dst.vk_buf, 1u32, &reg[0])
-        gpu_vk_barrier(st, 4096u32, 2048u32, 4096u32, 32u32 | 64u32)
-        return gpu_vk_cmd_submit_wait(st)
+        gpu_wr64(&reg[0], 16, n as u64)
+        let copy = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
+        if download {
+            copy(cb, vk_buf, s.stg_buf, 1u32, &reg[0])
+            gpu_vk_barrier_cb(st, cb, 4096u32, 16384u32, 4096u32, 8192u32)
+        } else {
+            gpu_memcpy(s.stg_ptr, src, n)
+            copy(cb, s.stg_buf, vk_buf, 1u32, &reg[0])
+        }
+        if gpu_vk_submit(st, s, true) != GPU_OK { return GPU_ERR_COPY }
+    } else if st.backend == GPU_BACKEND_AMD {
+        // hsa_memory_copy does not participate in AQL ordering.
+        let stream = &st.streams[s.stream]
+        for seq in (stream.observed + 1u64) as i64..(stream.issued + 1u64) as i64 {
+            for i in 0..GPU_ASYNC_SLOTS {
+                let p = &st.slots[i]
+                if p.stream == s.stream && (p.ticket & GPU_SEQ_MASK) == seq as u64 {
+                    if gpu_hw_wait(st, p, false) != GPU_OK { return GPU_ERR_LAUNCH }
+                    break
+                }
+            }
+        }
+        if gpu_hsa_ensure_staging(st, s, n) != GPU_OK { return GPU_ERR_ALLOC }
+        let copy = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
+        if download {
+            if copy(s.stg_ptr, addr as *const u8, n as u64) != 0 { return GPU_ERR_COPY }
+        } else {
+            gpu_memcpy(s.stg_ptr, src, n)
+            if copy(addr as *u8, s.stg_ptr, n as u64) != 0 { return GPU_ERR_COPY }
+        }
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        let h = st.streams[s.stream].native
+        if gpu_cuda_prepare(st, s, n) != GPU_OK { return GPU_ERR_ALLOC }
+        if !s.pageable && st.cu_MemcpyDtoHAsync != null && st.cu_MemcpyHtoDAsync != null {
+            if download {
+                let copy = st.cu_MemcpyDtoHAsync as extern fn(*u8, u64, u64, u64) -> i32
+                if copy(s.stg_ptr, addr, n as u64, h) != 0 { return GPU_ERR_COPY }
+            } else {
+                gpu_memcpy(s.stg_ptr, src, n)
+                let copy = st.cu_MemcpyHtoDAsync as extern fn(u64, *const u8, u64, u64) -> i32
+                if copy(addr, s.stg_ptr, n as u64, h) != 0 { return GPU_ERR_COPY }
+            }
+            gpu_cuda_record(st, s)
+        } else {
+            // Legacy driver: order both sides of the NULL-stream transfer.
+            if gpu_cuda_wait_stream(st, h, false) != GPU_OK { return GPU_ERR_LAUNCH }
+            if download {
+                let copy = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
+                if copy(s.stg_ptr, addr, n as u64) != 0 { return GPU_ERR_COPY }
+            } else {
+                let copy = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
+                gpu_memcpy(s.stg_ptr, src, n)
+                if copy(addr, s.stg_ptr, n as u64) != 0 { return GPU_ERR_COPY }
+            }
+            if gpu_cuda_null_barrier(st, s, addr) != GPU_OK { return GPU_ERR_LAUNCH }
+        }
+    } else { return GPU_ERR_UNSUPPORTED }
+    s.host_dst = dst
+    s.nbytes = n
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_copy(q: *GpuQueue, addr: u64, vk_buf: u64, src: *const u8, dst: *u8, n: i64,
+            out: *u64, by: *const u8) -> i64 {
+    let st = q.state as *GpuRtState
+    if out == null {
+        let rc = gpu_drain(st, q.stream, by)
+        if rc != GPU_OK { return rc }
     }
-    if st.backend == GPU_BACKEND_AMD {
-        if gpu_hsa_ensure_staging(st, bytes) != GPU_OK { return GPU_ERR_ALLOC }
-        gpu_memcpy(st.hsa_stg_ptr, (&src[0]) as *const u8, bytes)
-        let fn_mc = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
-        if fn_mc(dst.dev_addr as *u8, st.hsa_stg_ptr, bytes as u64) != 0 { return GPU_ERR_COPY }
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        let fn_hd = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
-        if fn_hd(dst.dev_addr, (&src[0]) as *const u8, bytes as u64) != 0 { return GPU_ERR_COPY }
-        return GPU_OK
-    }
-    return GPU_ERR_UNSUPPORTED
+    if n <= 0 { return GPU_OK }
+    var s: *GpuSubmission
+    let rc = gpu_reserve(st, q.stream, by, &s)
+    if rc != GPU_OK { return rc }
+    let cr = gpu_submit_copy(st, s, addr, vk_buf, src, dst, n)
+    if cr != GPU_OK { return cr }
+    gpu_publish(st, s)
+    gpu_mark(st, addr, s)
+    if out != null { *out = s.ticket; return GPU_OK }
+    let wr = gpu_retire(st, s, by)
+    // A timed-out synchronous caller may drop the destination immediately.
+    if wr != GPU_OK { s.host_dst = null as *u8 }
+    return wr
+}
+
+@allow(mem_all)
+fn gpu_upload[T](q: *GpuQueue, dst: *GpuBuf[T], src: []const T) -> i64 {
+    if q == null || q.state == null || dst == null || dst.state != q.state || src.len > dst.count { return GPU_ERR_COPY }
+    return gpu_copy(q, dst.dev_addr, dst.vk_buf, src.ptr as *const u8, null as *u8,
+                    src.len * dst.elem_size, null as *u64, "gpu_upload")
 }
 
 @allow(mem_all)
 fn gpu_download[T](q: *GpuQueue, dst: []T, src: *const GpuBuf[T]) -> i64 {
-    if q == null || q.state == null || src == null || src.state == null { return GPU_ERR_COPY }
-    let st = q.state as *GpuRtState
-    let cnt = dst.len
-    if cnt <= 0 { return GPU_OK }
-    if cnt > src.count { return GPU_ERR_COPY }
-    let bytes = cnt * src.elem_size
+    if q == null || q.state == null || src == null || src.state != q.state || dst.len > src.count { return GPU_ERR_COPY }
+    return gpu_copy(q, src.dev_addr, src.vk_buf, null as *const u8, dst.ptr as *u8,
+                    dst.len * src.elem_size, null as *u64, "gpu_download")
+}
 
-    if st.backend == GPU_BACKEND_VULKAN {
-        if gpu_vk_ensure_staging(st, bytes) != GPU_OK { return GPU_ERR_ALLOC }
-        if gpu_vk_cmd_begin(st) != GPU_OK { return GPU_ERR_COPY }
-        var reg: [24]u8
-        gpu_zero(&reg[0], 24)
-        gpu_wr64(&reg[0], 16, bytes as u64)
-        let fn_cb = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
-        fn_cb(st.vk_cmd_buf, src.vk_buf, st.vk_stg_buf, 1u32, &reg[0])
-        gpu_vk_barrier(st, 4096u32, 16384u32, 4096u32, 8192u32)
-        let rc = gpu_vk_cmd_submit_wait(st)
-        if rc != GPU_OK { return rc }
-        gpu_memcpy((&dst[0]) as *u8, st.vk_stg_ptr, bytes)
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_AMD {
-        if gpu_hsa_ensure_staging(st, bytes) != GPU_OK { return GPU_ERR_ALLOC }
-        let fn_mc = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
-        if fn_mc(st.hsa_stg_ptr, src.dev_addr as *const u8, bytes as u64) != 0 { return GPU_ERR_COPY }
-        gpu_memcpy((&dst[0]) as *u8, st.hsa_stg_ptr, bytes)
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
-        if fn_dh((&dst[0]) as *u8, src.dev_addr, bytes as u64) != 0 { return GPU_ERR_COPY }
-        return GPU_OK
-    }
-    return GPU_ERR_UNSUPPORTED
+@allow(mem_all)
+fn gpu_queue_upload_async[T](q: *GpuQueue, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64 {
+    if out_ticket == null { return GPU_ERR_COPY }
+    *out_ticket = 0u64
+    if q == null || q.state == null || dst == null || dst.state != q.state ||
+       nbytes > dst.byte_len || (nbytes > 0 && src == null) { return GPU_ERR_COPY }
+    return gpu_copy(q, dst.dev_addr, dst.vk_buf, src, null as *u8, nbytes, out_ticket, "gpu_upload_async")
+}
+
+@allow(mem_all)
+fn gpu_queue_download_async[T](q: *GpuQueue, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64 {
+    if out_ticket == null { return GPU_ERR_COPY }
+    *out_ticket = 0u64
+    if q == null || q.state == null || src == null || src.state != q.state ||
+       nbytes > src.byte_len || (nbytes > 0 && dst == null) { return GPU_ERR_COPY }
+    return gpu_copy(q, src.dev_addr, src.vk_buf, null as *const u8, dst, nbytes, out_ticket, "gpu_download_async")
+}
+
+@allow(mem_all)
+fn gpu_upload_async[T](@use_res("gpu_device") dev: *GpuDevice, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64 {
+    var q = gpu_queue(dev)
+    return gpu_queue_upload_async(&q, dst, src, nbytes, out_ticket)
+}
+
+@allow(mem_all)
+fn gpu_download_async[T](@use_res("gpu_device") dev: *GpuDevice, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64 {
+    var q = gpu_queue(dev)
+    return gpu_queue_download_async(&q, dst, src, nbytes, out_ticket)
 }
 
 @allow(mem_all)
@@ -5791,28 +6240,64 @@ fn gpu_const_slice[T](buf: *const GpuBuf[T]) -> []const global T {
 }
 
 @allow(mem_all)
-fn __ficsh_gpu_launch(
-    q: *GpuQueue,
-    cfg: *const GpuLaunchCfg,
-    bundle: *const u8,
-    bundle_len: i64,
-    kernel_id: i64,
-    args_ptr: *const u8,
-    args_len: i64
-) -> i64 {
+fn gpu_launch_impl(q: *GpuQueue, cfg: *const GpuLaunchCfg, bundle: *const u8, blen: i64,
+                   kid: i64, args: *const u8, alen: i64, offsets: *const i64, line: i64, out: *u64) -> i64 {
     if q == null || q.state == null || cfg == null { return GPU_ERR_LAUNCH }
     let st = q.state as *GpuRtState
     if st.valid == 0 { return GPU_ERR_INIT }
+    var by: *const u8 = "@gpu_launch_async"
+    if out == null {
+        by = "@gpu_launch"
+        let rc = gpu_drain(st, q.stream, by)
+        if rc != GPU_OK { return rc }
+    }
+    var s: *GpuSubmission
+    let r = gpu_reserve(st, q.stream, by, &s)
+    if r != GPU_OK { return r }
+    s.bundle = bundle
+    s.kid = kid
+    s.line = line
+    var rc: i64 = GPU_ERR_UNSUPPORTED
     if st.backend == GPU_BACKEND_VULKAN {
-        return gpu_vk_launch(st, cfg, bundle, bundle_len, kernel_id, args_ptr, args_len)
+        rc = gpu_vk_launch(st, s, cfg, bundle, blen, kid, args, alen)
+    } else if st.backend == GPU_BACKEND_AMD {
+        rc = gpu_hsa_launch(st, s, cfg, bundle, blen, kid, args, alen)
+    } else if st.backend == GPU_BACKEND_NVIDIA {
+        rc = gpu_cuda_launch(st, s, cfg, bundle, blen, kid, args, alen)
     }
-    if st.backend == GPU_BACKEND_AMD {
-        return gpu_hsa_launch(st, cfg, bundle, bundle_len, kernel_id, args_ptr, args_len)
+    if rc != GPU_OK { return rc }
+    gpu_publish(st, s)
+    if out == null {
+        let wr = gpu_retire(st, s, by)
+        if wr != GPU_OK {
+            // The synchronous ABI has no pointer map. On timeout retain every
+            // allocation until a successful drain, never release live memory.
+            for i in 0..st.vk_buf_cnt { st.vk_bufs[i].last[s.stream] = s.ticket & GPU_SEQ_MASK }
+        }
+        return wr
     }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        return gpu_cuda_launch(st, cfg, bundle, bundle_len, kernel_id, args_ptr, args_len)
+    var i: i64 = 0
+    while offsets[i] >= 0 {
+        gpu_mark(st, gpu_rd64(args, offsets[i]), s)
+        i += 1
     }
-    return GPU_ERR_UNSUPPORTED
+    *out = s.ticket
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn __ficsh_gpu_launch(q: *GpuQueue, cfg: *const GpuLaunchCfg, bundle: *const u8, blen: i64,
+                      kid: i64, args: *const u8, alen: i64) -> i64 {
+    return gpu_launch_impl(q, cfg, bundle, blen, kid, args, alen, null as *const i64, 0, null as *u64)
+}
+
+@allow(mem_all)
+fn __ficsh_gpu_launch_async(q: *GpuQueue, cfg: *const GpuLaunchCfg, bundle: *const u8, blen: i64,
+                            kid: i64, args: *const u8, alen: i64, offsets: *const i64, line: i64, out: *u64) -> i64 {
+    if out == null { return GPU_ERR_LAUNCH }
+    *out = 0u64
+    if blen < 0 { return GPU_ERR_UNSUPPORTED }
+    return gpu_launch_impl(q, cfg, bundle, blen, kid, args, alen, offsets, line, out)
 }
 
 @allow(mem_all)
@@ -5859,254 +6344,6 @@ fn gpu_device_caps(@use_res("gpu_device") dev: *GpuDevice, out: *GpuDeviceCaps) 
         return GPU_OK
     }
     gpu_zero(out as *u8, sizeof(GpuDeviceCaps))
-    return GPU_ERR_UNSUPPORTED
-}
-
-@allow(mem_all)
-fn gpu_wait(@use_res("gpu_device") dev: *GpuDevice, ticket: u64) -> i64 {
-    if !gpu_is_valid(dev) { return GPU_ERR_INIT }
-    if ticket == 0u64 { return GPU_OK }
-    let st = dev.state as *GpuRtState
-    if st.backend == GPU_BACKEND_AMD { return GPU_OK }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        let fn_sy = st.cu_StreamSynchronize as extern fn(u64) -> i32
-        if fn_sy(st.cu_stream) != 0 { return GPU_ERR_LAUNCH }
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_VULKAN {
-        let rc = gpu_vk_wait_tl(st, ticket)
-        if rc != GPU_OK { return rc }
-        gpu_vk_flush_async_downloads(st, ticket)
-        return GPU_OK
-    }
-    return GPU_ERR_UNSUPPORTED
-}
-
-@allow(mem_all)
-fn gpu_vk_slot_ensure_staging(st: *GpuRtState, slot: *GpuVkAsyncSlot, need: i64) -> i64 {
-    if slot.stg_cap >= need && slot.stg_buf != 0u64 { return GPU_OK }
-    if slot.stg_buf != 0u64 {
-        let fn_um = st.vk_UnmapMemory as extern fn(u64, u64)
-        let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
-        let fn_fm = st.vk_FreeMemory as extern fn(u64, u64, *const u8)
-        if slot.stg_ptr != null { fn_um(st.vk_dev, slot.stg_mem) }
-        fn_db(st.vk_dev, slot.stg_buf, null as *const u8)
-        fn_fm(st.vk_dev, slot.stg_mem, null as *const u8)
-        slot.stg_buf = 0u64; slot.stg_mem = 0u64; slot.stg_ptr = null as *u8; slot.stg_cap = 0
-    }
-    var ncap = 65536
-    while ncap < need { ncap = ncap * 2 }
-    var nb: u64 = 0u64; var nm: u64 = 0u64; var dummy: u64 = 0u64
-    if gpu_vk_create_bda_buf(st, ncap, 1u32 | 2u32, st.vk_stage_mem_idx, &nb, &nm, &dummy) != GPU_OK {
-        return GPU_ERR_ALLOC
-    }
-    let fn_mm = st.vk_MapMemory as extern fn(u64, u64, u64, u64, u32, **u8) -> i32
-    var mp: *u8 = null as *u8
-    if fn_mm(st.vk_dev, nm, 0u64, ncap as u64, 0u32, &mp) != 0 {
-        let fn_db = st.vk_DestroyBuffer as extern fn(u64, u64, *const u8)
-        let fn_fm = st.vk_FreeMemory as extern fn(u64, u64, *const u8)
-        fn_db(st.vk_dev, nb, null as *const u8)
-        fn_fm(st.vk_dev, nm, null as *const u8)
-        return GPU_ERR_ALLOC
-    }
-    slot.stg_buf = nb; slot.stg_mem = nm; slot.stg_ptr = mp; slot.stg_cap = ncap
-    return GPU_OK
-}
-
-@allow(mem_all)
-fn gpu_vk_acquire_async_slot(dev: *GpuDevice, st: *GpuRtState) -> i64 {
-    var i: i64 = 0
-    while i < GPU_ASYNC_SLOTS {
-        if st.vk_async_slots[i].active == 0 { return i }
-        i += 1
-    }
-    var oldest: i64 = 0
-    var min_t = st.vk_async_slots[0].ticket
-    i = 1
-    while i < GPU_ASYNC_SLOTS {
-        if st.vk_async_slots[i].ticket < min_t {
-            min_t = st.vk_async_slots[i].ticket
-            oldest = i
-        }
-        i += 1
-    }
-    let _ = gpu_wait(dev, min_t)
-    return oldest
-}
-
-@allow(mem_all)
-fn gpu_vk_xfer_submit(st: *GpuRtState, cb: u64, wait_now: bool, out_ticket: *u64) -> i64 {
-    let fn_ec = st.vk_EndCommandBuffer as extern fn(u64) -> i32
-    if fn_ec(cb) != 0 { return GPU_ERR_COPY }
-
-    if st.vk_has_sync2 != 0 && st.vk_has_timeline != 0 && st.vk_QueueSubmit2 != null && st.vk_tl_sem != 0u64 {
-        let prev_val = st.vk_tl_val
-        st.vk_tl_val += 1u64
-        let sig_val = st.vk_tl_val
-
-        var wait_si: [48]u8
-        gpu_zero(&wait_si[0], 48)
-        gpu_wr32(&wait_si[0], 0, 1000314005u32)
-        gpu_wr64(&wait_si[0], 16, st.vk_tl_sem)
-        gpu_wr64(&wait_si[0], 24, prev_val)
-        gpu_wr64(&wait_si[0], 32, 0x100000000u64) // VK_PIPELINE_STAGE_2_COPY_BIT
-
-        var cbsi: [32]u8
-        gpu_zero(&cbsi[0], 32)
-        gpu_wr32(&cbsi[0], 0, 1000314006u32)
-        gpu_wr64(&cbsi[0], 16, cb)
-
-        var sig_si: [48]u8
-        gpu_zero(&sig_si[0], 48)
-        gpu_wr32(&sig_si[0], 0, 1000314005u32)
-        gpu_wr64(&sig_si[0], 16, st.vk_tl_sem)
-        gpu_wr64(&sig_si[0], 24, sig_val)
-        gpu_wr64(&sig_si[0], 32, 0x100000000u64)
-
-        var si2: [64]u8
-        gpu_zero(&si2[0], 64)
-        gpu_wr32(&si2[0], 0, 1000314004u32)
-        if prev_val > 0u64 {
-            gpu_wr32(&si2[0], 20, 1u32)
-            gpu_wr64(&si2[0], 24, (&wait_si[0]) as u64)
-        }
-        gpu_wr32(&si2[0], 32, 1u32)
-        gpu_wr64(&si2[0], 40, (&cbsi[0]) as u64)
-        gpu_wr32(&si2[0], 48, 1u32)
-        gpu_wr64(&si2[0], 56, (&sig_si[0]) as u64)
-
-        let fn_qs2 = st.vk_QueueSubmit2 as extern fn(u64, u32, *const u8, u64) -> i32
-        if fn_qs2(st.vk_xfer_q, 1u32, &si2[0], 0u64) != 0 { return GPU_ERR_COPY }
-        if wait_now {
-            let wrc = gpu_vk_wait_tl(st, sig_val)
-            if wrc != GPU_OK { return wrc }
-        }
-        *out_ticket = sig_val
-        return GPU_OK
-    }
-
-    let fn_rf = st.vk_ResetFences as extern fn(u64, u32, *const u64) -> i32
-    let fn_qs = st.vk_QueueSubmit as extern fn(u64, u32, *const u8, u64) -> i32
-    let fn_wf = st.vk_WaitForFences as extern fn(u64, u32, *const u64, u32, u64) -> i32
-    var f = st.vk_fence
-    if fn_rf(st.vk_dev, 1u32, &f) != 0 { return GPU_ERR_COPY }
-    var si: [72]u8
-    gpu_zero(&si[0], 72)
-    gpu_wr32(&si[0], 0, 4u32)
-    gpu_wr32(&si[0], 40, 1u32)
-    gpu_wr64(&si[0], 48, (&cb) as u64)
-    if fn_qs(st.vk_xfer_q, 1u32, &si[0], st.vk_fence) != 0 { return GPU_ERR_COPY }
-    if fn_wf(st.vk_dev, 1u32, &f, 1u32, GPU_TIMEOUT_NS) != 0 { return GPU_ERR_COPY }
-    st.vk_tl_val += 1u64
-    *out_ticket = st.vk_tl_val
-    return GPU_OK
-}
-
-@allow(mem_all)
-fn gpu_upload_async[T](@use_res("gpu_device") dev: *GpuDevice, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64 {
-    if !gpu_is_valid(dev) || dst == null || dst.state == null || out_ticket == null { return GPU_ERR_COPY }
-    *out_ticket = 0u64
-    if nbytes <= 0 { return GPU_OK }
-    if nbytes > dst.byte_len || src == null { return GPU_ERR_COPY }
-    let st = dev.state as *GpuRtState
-
-    if st.backend == GPU_BACKEND_AMD {
-        if gpu_hsa_ensure_staging(st, nbytes) != GPU_OK { return GPU_ERR_ALLOC }
-        gpu_memcpy(st.hsa_stg_ptr, src, nbytes)
-        let fn_mc = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
-        if fn_mc(dst.dev_addr as *u8, st.hsa_stg_ptr, nbytes as u64) != 0 { return GPU_ERR_COPY }
-        st.hsa_tl_val += 1u64
-        *out_ticket = st.hsa_tl_val
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        if st.cu_MemcpyHtoDAsync != null {
-            let fn_hda = st.cu_MemcpyHtoDAsync as extern fn(u64, *const u8, u64, u64) -> i32
-            if fn_hda(dst.dev_addr, src, nbytes as u64, st.cu_stream) != 0 { return GPU_ERR_COPY }
-        } else {
-            let fn_hd = st.cu_MemcpyHtoD as extern fn(u64, *const u8, u64) -> i32
-            if fn_hd(dst.dev_addr, src, nbytes as u64) != 0 { return GPU_ERR_COPY }
-        }
-        st.cu_tl_val += 1u64
-        *out_ticket = st.cu_tl_val
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_VULKAN {
-        let sidx = gpu_vk_acquire_async_slot(dev, st)
-        let s = &st.vk_async_slots[sidx]
-        if gpu_vk_slot_ensure_staging(st, s, nbytes) != GPU_OK { return GPU_ERR_ALLOC }
-        gpu_memcpy(s.stg_ptr, src, nbytes)
-        if gpu_vk_cmd_begin_buf(st, s.cmd_buf) != GPU_OK { return GPU_ERR_COPY }
-        var reg: [24]u8
-        gpu_zero(&reg[0], 24)
-        gpu_wr64(&reg[0], 16, nbytes as u64)
-        let fn_cb = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
-        fn_cb(s.cmd_buf, s.stg_buf, dst.vk_buf, 1u32, &reg[0])
-        var tk: u64 = 0u64
-        let is_async = (st.vk_has_sync2 != 0 && st.vk_has_timeline != 0 && st.vk_QueueSubmit2 != null && st.vk_tl_sem != 0u64)
-        let rc = gpu_vk_xfer_submit(st, s.cmd_buf, !is_async, &tk)
-        if rc != GPU_OK { return rc }
-        *out_ticket = tk
-        if is_async {
-            s.active = 1; s.is_dl = 0; s.ticket = tk; s.nbytes = 0; s.host_dst = null as *u8
-        }
-        return GPU_OK
-    }
-    return GPU_ERR_UNSUPPORTED
-}
-
-@allow(mem_all)
-fn gpu_download_async[T](@use_res("gpu_device") dev: *GpuDevice, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64 {
-    if !gpu_is_valid(dev) || src == null || src.state == null || out_ticket == null { return GPU_ERR_COPY }
-    *out_ticket = 0u64
-    if nbytes <= 0 { return GPU_OK }
-    if nbytes > src.byte_len || dst == null { return GPU_ERR_COPY }
-    let st = dev.state as *GpuRtState
-
-    if st.backend == GPU_BACKEND_AMD {
-        if gpu_hsa_ensure_staging(st, nbytes) != GPU_OK { return GPU_ERR_ALLOC }
-        let fn_mc = st.hsa_memory_copy as extern fn(*u8, *const u8, u64) -> i32
-        if fn_mc(st.hsa_stg_ptr, src.dev_addr as *const u8, nbytes as u64) != 0 { return GPU_ERR_COPY }
-        gpu_memcpy(dst, st.hsa_stg_ptr, nbytes)
-        st.hsa_tl_val += 1u64
-        *out_ticket = st.hsa_tl_val
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_NVIDIA {
-        if st.cu_MemcpyDtoHAsync != null {
-            let fn_dha = st.cu_MemcpyDtoHAsync as extern fn(*u8, u64, u64, u64) -> i32
-            if fn_dha(dst, src.dev_addr, nbytes as u64, st.cu_stream) != 0 { return GPU_ERR_COPY }
-        } else {
-            let fn_dh = st.cu_MemcpyDtoH as extern fn(*u8, u64, u64) -> i32
-            if fn_dh(dst, src.dev_addr, nbytes as u64) != 0 { return GPU_ERR_COPY }
-        }
-        st.cu_tl_val += 1u64
-        *out_ticket = st.cu_tl_val
-        return GPU_OK
-    }
-    if st.backend == GPU_BACKEND_VULKAN {
-        let sidx = gpu_vk_acquire_async_slot(dev, st)
-        let s = &st.vk_async_slots[sidx]
-        if gpu_vk_slot_ensure_staging(st, s, nbytes) != GPU_OK { return GPU_ERR_ALLOC }
-        if gpu_vk_cmd_begin_buf(st, s.cmd_buf) != GPU_OK { return GPU_ERR_COPY }
-        var reg: [24]u8
-        gpu_zero(&reg[0], 24)
-        gpu_wr64(&reg[0], 16, nbytes as u64)
-        let fn_cb = st.vk_CmdCopyBuffer as extern fn(u64, u64, u64, u32, *const u8)
-        fn_cb(s.cmd_buf, src.vk_buf, s.stg_buf, 1u32, &reg[0])
-        gpu_vk_barrier_cb(st, s.cmd_buf, 4096u32, 16384u32, 4096u32, 8192u32)
-        var tk: u64 = 0u64
-        let is_async = (st.vk_has_sync2 != 0 && st.vk_has_timeline != 0 && st.vk_QueueSubmit2 != null && st.vk_tl_sem != 0u64)
-        let rc = gpu_vk_xfer_submit(st, s.cmd_buf, !is_async, &tk)
-        if rc != GPU_OK { return rc }
-        *out_ticket = tk
-        if is_async {
-            s.active = 1; s.is_dl = 1; s.ticket = tk; s.nbytes = nbytes; s.host_dst = dst
-        } else {
-            gpu_memcpy(dst, s.stg_ptr, nbytes)
-        }
-        return GPU_OK
-    }
     return GPU_ERR_UNSUPPORTED
 }
 

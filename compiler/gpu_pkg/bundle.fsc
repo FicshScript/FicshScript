@@ -517,16 +517,37 @@ fn gpu_pkg_targets_off() -> bool {
     return g_gpu_targets != null && cstr_eq(g_gpu_targets, "off")
 }
 
-// bundle_len < 0 means "--gpu=off": there is no bundle and no runtime call.
-fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: i64, bundle_len: i64) {
+// Async launches also need to clear the output ticket for --gpu=off.
+// Emit an exact, -1 terminated list of device address offsets for the host.
+// Walk the actual ABI layout, including packed fields and arrays of slices.
+fn gpu_pkg_ptr_offsets(tid: i64, off: i64) {
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr || k == TypeKind.Slice {
+        if type_addr_space(tid) == AS_GLOBAL { buf_u64(&g_rodata, off) }
+    } else if k == TypeKind.Array {
+        let et = g_types[tid].inner
+        for i in 0..g_types[tid].count {
+            gpu_pkg_ptr_offsets(et, off + i * type_sizeof(et))
+        }
+    } else if k == TypeKind.Struct || k == TypeKind.Union {
+        let s = &g_structs[g_types[tid].count]
+        for i in 0..s.field_count {
+            let f = &g_fields[s.field_start + i]
+            gpu_pkg_ptr_offsets(f.type_id, off + f.offset)
+        }
+    }
+}
+
+fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, async_fi: i64, bundle_ro: i64, bundle_len: i64) {
     let old_start = g_funcs[fi].ir_start
     let old_cnt   = g_funcs[fi].ir_count
     var vc        = g_funcs[fi].vreg_count
     var sstart    = g_funcs[fi].slot_start
     var scnt      = g_funcs[fi].slot_count
 
-    let pend_v = mmap_alloc_buf(256, sizeof(i64)) as *i64
-    let pend_t = mmap_alloc_buf(256, sizeof(i64)) as *i64
+    // Reserve a trailing ticket slot in addition to the 256 argument words.
+    let pend_v = mmap_alloc_buf(257, sizeof(i64)) as *i64
+    let pend_t = mmap_alloc_buf(257, sizeof(i64)) as *i64
     var pend_cnt: i64 = 0
 
     let lpstart = g_funcs[launch_fi].param_start
@@ -538,7 +559,7 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
         let op = inst.op
 
         if op == IROp.Arg {
-            if pend_cnt < 256 {
+            if pend_cnt < 257 {
                 pend_v[pend_cnt] = inst.a
                 pend_t[pend_cnt] = inst.tid
                 pend_cnt += 1
@@ -564,10 +585,15 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
             let kid    = fn_to_kid[kfi]
             if kid < 0 { gpu_ice("GPU launch lowering", kfi, "unresolved kernel id in @gpu_launch") }
 
-            let acnt = pend_cnt
+            let is_async = (inst.aux & GPU_LAUNCH_F_ASYNC) != 0
+            var acnt = pend_cnt
+            if is_async {
+                if acnt < 1 { gpu_ice("GPU launch lowering", kfi, "missing ticket pointer") }
+                acnt -= 1
+            }
             pend_cnt = 0
 
-            if bundle_len < 0 {
+            if bundle_len < 0 && !is_async {
                 if dst_v >= 0 {
                     gpu_pkg_emit_l(IROp.ConstI, dst_v, -1, -1, GPU_PKG_ERR_UNSUPPORTED, TID_I64, line)
                 }
@@ -575,6 +601,11 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
                 continue
             }
 
+            var offsets: i64 = 0
+            if is_async {
+                buf_align(&g_rodata, 8)
+                offsets = g_rodata.len
+            }
             let arg_bytes = gpu_pkg_kernel_arg_bytes(kfi)
             var v_args: i64 = 0
             if arg_bytes > 0 {
@@ -622,6 +653,7 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
                     if al < 1 { al = 1 }
                     off = align_up(off, al)
                     let psz = type_sizeof(ptid)
+                    if is_async { gpu_pkg_ptr_offsets(ptid, off) }
 
                     if type_is_aggregate(ptid) {
                         var dst_p = v_args
@@ -679,7 +711,16 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
             let v_alen = vc; vc += 1
             gpu_pkg_emit_l(IROp.ConstI, v_alen, -1, -1, arg_bytes, TID_I64, line)
 
-            // 7 args: (queue, cfg, bundle_ptr, bundle_len, kernel_id, args_ptr, args_len)
+            // Both entry points share the first seven arguments.
+            var v_offs: i64 = -1
+            var v_line: i64 = -1
+            if is_async {
+                buf_u64(&g_rodata, -1)
+                v_offs = vc; vc += 1
+                v_line = vc; vc += 1
+                gpu_pkg_emit_l(IROp.LeaRodata, v_offs, -1, -1, offsets, type_make_ptr(TID_I64, 1), line)
+                gpu_pkg_emit_l(IROp.ConstI, v_line, -1, -1, line, TID_I64, line)
+            }
             gpu_pkg_emit_l(IROp.Arg, -1, q_vreg, -1, 0, g_fn_params[lpstart + 0].type_id, line)
             gpu_pkg_emit_l(IROp.Arg, -1, cfg_v,  -1, 1, g_fn_params[lpstart + 1].type_id, line)
             gpu_pkg_emit_l(IROp.Arg, -1, v_bnd,  -1, 2, g_fn_params[lpstart + 2].type_id, line)
@@ -688,8 +729,17 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
             gpu_pkg_emit_l(IROp.Arg, -1, v_args, -1, 5, g_fn_params[lpstart + 5].type_id, line)
             gpu_pkg_emit_l(IROp.Arg, -1, v_alen, -1, 6, g_fn_params[lpstart + 6].type_id, line)
 
-            let ci = gpu_pkg_emit_l(IROp.Call, dst_v, -1, -1, launch_fi, TID_I64, line)
-            g_ir[ci].aux = 7
+            if is_async {
+                let ap = g_funcs[async_fi].param_start
+                gpu_pkg_emit_l(IROp.Arg, -1, v_offs, -1, 7, g_fn_params[ap + 7].type_id, line)
+                gpu_pkg_emit_l(IROp.Arg, -1, v_line, -1, 8, TID_I64, line)
+                gpu_pkg_emit_l(IROp.Arg, -1, pend_v[acnt], -1, 9, pend_t[acnt], line)
+                let ci = gpu_pkg_emit_l(IROp.Call, dst_v, -1, -1, async_fi, TID_I64, line)
+                g_ir[ci].aux = 10
+            } else {
+                let ci = gpu_pkg_emit_l(IROp.Call, dst_v, -1, -1, launch_fi, TID_I64, line)
+                g_ir[ci].aux = 7
+            }
             i += 1
             continue
         }
@@ -720,8 +770,8 @@ fn gpu_pkg_rewrite_host_fn(fi: i64, fn_to_kid: *i64, launch_fi: i64, bundle_ro: 
     g_funcs[fi].slot_count = scnt
     g_funcs[fi].vreg_count = vc
 
-    sys_munmap(pend_v as *u8, align_up(256 * sizeof(i64), 4096))
-    sys_munmap(pend_t as *u8, align_up(256 * sizeof(i64), 4096))
+    sys_munmap(pend_v as *u8, align_up(257 * sizeof(i64), 4096))
+    sys_munmap(pend_t as *u8, align_up(257 * sizeof(i64), 4096))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1105,24 +1155,29 @@ fn gpu_pkg_lower_program() {
 
     if launch_fn_cnt > 0 {
         let launch_fi = func_find(fnv1a_cstr("__ficsh_gpu_launch"))
-        if launch_fi < 0 {
+        let async_fi = func_find(fnv1a_cstr("__ficsh_gpu_launch_async"))
+        if launch_fi < 0 || async_fi < 0 {
             var bad_hi: i64 = -1
             var bad_line: i64 = 0
             fi = 0
             while fi < g_func_cnt && bad_hi < 0 {
                 if host_has_launch[fi] != 0u8 {
-                    bad_hi = fi
                     let st = g_funcs[fi].ir_start
                     let cn = g_funcs[fi].ir_count
                     var j: i64 = 0
                     while j < cn {
-                        if g_ir[st + j].op == IROp.GpuLaunch { bad_line = g_ir[st + j].line; break }
+                        if g_ir[st + j].op == IROp.GpuLaunch {
+                            if (g_ir[st + j].aux & GPU_LAUNCH_F_ASYNC) != 0 {
+                                gpu_die_at(fi, g_ir[st + j].line, "", "'@gpu_launch_async' requires 'import std.gpu'; add the import to this file")
+                            }
+                            if launch_fi < 0 { bad_hi = fi; bad_line = g_ir[st + j].line; break }
+                        }
                         j += 1
                     }
                 }
                 fi += 1
             }
-            gpu_die_at(bad_hi, bad_line, "", "'@gpu_launch' requires 'import std.gpu'; add the import to this file")
+            if bad_hi >= 0 { gpu_die_at(bad_hi, bad_line, "", "'@gpu_launch' requires 'import std.gpu'; add the import to this file") }
         }
 
         var ro_off: i64 = 0
@@ -1141,7 +1196,7 @@ fn gpu_pkg_lower_program() {
         fi = 0
         while fi < orig_func_cnt {
             if host_has_launch[fi] != 0u8 {
-                gpu_pkg_rewrite_host_fn(fi, fn_to_kid, launch_fi, ro_off, ro_len)
+                gpu_pkg_rewrite_host_fn(fi, fn_to_kid, launch_fi, async_fi, ro_off, ro_len)
             }
             fi += 1
         }

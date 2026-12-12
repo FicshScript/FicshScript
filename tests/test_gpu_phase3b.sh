@@ -369,7 +369,7 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
     if asz <= 0 { asz = 64 }
     let p = os_mmap(asz)
     if p == null { return 2i32 }
-    if g_trap_dev == 0u64 && sz == 64u64 {
+    if g_trap_dev == 0u64 && sz == 8192u64 {
         g_trap_dev = p as u64
     }
     if g_alloc_cnt < 256 {
@@ -380,6 +380,14 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
     *dptr = p as u64
     return 0i32
 }
+
+@export @allow(mem_all) fn cuMemAllocHost_v2(p: **u8, n: u64) -> i32 {
+    var handle: u64
+    let rc = cuMemAlloc_v2(&handle, n)
+    *p = handle as *u8
+    return rc
+}
+@export fn cuMemFreeHost(p: *u8) -> i32 { return cuMemFree_v2(p as u64) }
 
 @export @allow(mem_all) fn cuMemFree_v2(dptr: u64) -> i32 {
     if dptr == 0u64 { return 0i32 }
