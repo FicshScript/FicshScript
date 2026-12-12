@@ -33,7 +33,8 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim_amd_hsaco import MemoryFault, SimError, SimMemory, f16_bits_to_f32, f32_to_f16_bits, f32_to_u32, u32_to_f32  # noqa: E402
+from sim_nv_cubin import eval_f2x  # noqa: E402
+from sim_amd_hsaco import MemoryFault, SimError, SimMemory, f16_bits_to_f32, f32_to_u32, u32_to_f32  # noqa: E402
 
 from sim_amd_hsaco import f64_to_u64, u64_to_f64, fma_ieee, fma_f32_ieee  # noqa: E402
 
@@ -417,9 +418,9 @@ class Cta:
             elif dty[0] in "sub" and sty[0] == "s":
                 r = sext(v, TYPE_BITS[sty])
             elif dty == "f32" and sty == "f16":
-                r = f32_to_u32(f16_bits_to_f32(v))
+                r, _ = eval_f2x("F2F", 2, 1, 0, v)
             elif dty == "f16" and sty == "f32" and mods == ["rn"]:
-                r = f32_to_f16_bits(to_f32(v))
+                r, _ = eval_f2x("F2F", 1, 2, 0, v)
             else:
                 self.err(t, f"unsupported conversion cvt.{'.'.join(opc[1:])}")
             self.put(t, ops[0], r, db)

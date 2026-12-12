@@ -346,7 +346,13 @@ def eval_f2x(mnem: str, dl: int, sl: int, sgn: int, raw_lo: int, raw_hi: int = 0
         if sl == 1: val = f16_bits_to_f32(raw_lo & 0xFFFF)
         elif sl == 2: val = u32_to_f32(raw_lo)
         else: val = u64_to_f64(raw_lo | (raw_hi << 32))
-        if dl == 1: return f32_to_f16_bits(val), 0
+        # Exercise code that must preserve payloads even on implementations
+        # that canonicalize NaNs. Python struct.pack("e") raises on overflow.
+        if dl == 1:
+            if math.isnan(val): return 0x7FFF, 0
+            if abs(val) >= 65520.0: return (0xFC00 if val < 0 else 0x7C00), 0
+            return f32_to_f16_bits(val), 0
+        if sl == 1 and dl == 2 and math.isnan(val): return 0x7FFFFFFF, 0
         if dl == 2: return f32_to_u32(val), 0
         u = f64_to_u64(val)
         return u & 0xFFFFFFFF, (u >> 32) & 0xFFFFFFFF
