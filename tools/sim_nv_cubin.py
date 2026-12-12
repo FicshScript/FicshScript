@@ -101,7 +101,6 @@ SM70_FULL_NAMES = {
     0xB1D: "BAR.SYNC", 0x992: "MEMBAR", 0x806: "VOTE",
     0x389: "SHFL", 0x589: "SHFL", 0x989: "SHFL", 0xF89: "SHFL",
     0x945: "BSSY", 0x941: "BSYNC", 0x947: "BRA", 0x94D: "EXIT",
-    0x23C: "HMMA.1688.F32", 0x73C: "HMMA.16816.F32",
 }
 
 SM50_PATTERNS = [
@@ -155,6 +154,12 @@ def decode_cubin_insts(code: bytes, sm: int):
             op9 = bits(word, 0, 9)
             form = bits(word, 9, 3)
             mnem = SM70_FULL_NAMES.get(op12)
+            if op12 == 0x23C:
+                mode = bits(word, 72, 8)
+                if mode == 0x10 and sm >= 75:
+                    mnem = "HMMA.1688.F32"
+                elif mode == 0x18 and sm >= 80:
+                    mnem = "HMMA.16816.F32"
             if mnem is None and form in (1, 2, 3, 4, 5, 6, 7):
                 mnem = SM70_ALU_NAMES.get(op9)
             if mnem is None:

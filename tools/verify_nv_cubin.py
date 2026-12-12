@@ -116,7 +116,6 @@ SM70_FULL_OPS = {
     0xB1D: "BAR.SYNC", 0x992: "MEMBAR", 0x806: "VOTE",
     0x389: "SHFL", 0x589: "SHFL", 0x989: "SHFL", 0xF89: "SHFL",
     0x945: "BSSY", 0x941: "BSYNC", 0x947: "BRA", 0x94D: "EXIT",
-    0x23C: "HMMA.1688.F32", 0x73C: "HMMA.16816.F32",
 }
 
 
@@ -152,6 +151,12 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
             errors.append(f"SM{sm} @{pc}: invalid stall {stall} (expected 1..15)")
 
         mnem = SM70_FULL_OPS.get(op12)
+        if op12 == 0x23C:
+            mode = bits(word, 72, 8)
+            if mode == 0x10 and sm >= 75:
+                mnem = "HMMA.1688.F32"
+            elif mode == 0x18 and sm >= 80:
+                mnem = "HMMA.16816.F32"
         if mnem is None and form in (1, 2, 3, 4, 5, 6, 7):
             mnem = SM70_ALU_OPS.get(op9)
         if mnem is None:
@@ -645,8 +650,8 @@ def self_test() -> int:
     assert len(ins61) == 3 and ins61[0]["mnem"] == "S2R" and ins61[1]["mnem"] == "EXIT" and ins61[2]["mnem"] == "NOP", errs
     assert not errs, f"self_test errors: {errs}"
     # 5. HMMA Tensor Core encoding self-test (SM75 HMMA.1688.F32 & SM80 HMMA.16816.F32)
-    h80 = 0x73C | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
-    h75 = 0x23C | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
+    h80 = 0x23C | (0x18 << 72) | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
+    h75 = 0x23C | (0x10 << 72) | (7 << 12) | (4 << 16) | (8 << 24) | (12 << 32) | (4 << 64) | (1 << 105) | (0 << 110) | (7 << 113)
     insh = decode_sm70_text(struct.pack("<QQ", h80 & ((1 << 64) - 1), h80 >> 64), 80, errs)
     assert len(insh) == 1 and insh[0]["mnem"] == "HMMA.16816.F32", insh
     insh75 = decode_sm70_text(struct.pack("<QQ", h75 & ((1 << 64) - 1), h75 >> 64), 75, errs)
