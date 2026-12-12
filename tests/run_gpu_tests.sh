@@ -73,6 +73,7 @@ SUITE=(
     "r1-r4-r2-runtime:$ROOT/tests/gpu/test_r1_r4_r2_runtime.sh $FICSHC"
     "r3-gpu-resource:$ROOT/tests/gpu/test_r3_gpu_resource.sh $FICSHC"
     "j2-resource-contracts:$ROOT/tests/gpu/test_j2_resource_contracts.sh $FICSHC"
+    "j2-leak-sites:$ROOT/tests/gpu/test_j2_leak_sites.sh $FICSHC"
     "r6-r8-vk-tables:$ROOT/tests/gpu/test_r6_r8_vk_tables.sh $FICSHC"
     "j1-async:$ROOT/tests/gpu/test_j1_async.sh $FICSHC"
     "k3-workgroup:$ROOT/tests/gpu/test_k3_workgroup.sh $FICSHC"
