@@ -263,6 +263,8 @@ def decode_sm6x_text(code: bytes, sm: int, errors: list[str]):
                 mnem = f"UNK_{op16:04x}"
             target_pc = None
             sr_id = None
+            if sm == 60 and mnem in ("DADD", "DMUL", "DFMA") and (stall < 14 or yld):
+                errors.append(f"SM{sm} @{pc}: unsafe GP100 {mnem} control")
             if mnem in ("ISETP", "FSETP", "DSETP") and (stall < 13 or yld):
                 errors.append(f"SM{sm} @{pc}: unsafe Pascal {mnem} predicate control")
             if mnem in ("BRA", "SYNC", "EXIT") and stall < 13:
