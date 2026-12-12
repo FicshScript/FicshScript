@@ -575,7 +575,7 @@ L_AU_0:
 def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog: bool = False,
                     require_hmma: bool = False):
     errs = []
-    m_ver = re.search(r"^\s*\.version\s+(\d+\.\d+)", txt, re.M)
+    m_ver = re.search(r"^\s*\.version\s+(\d+)\.(\d+)\b", txt, re.M)
     m_tgt = re.search(r"^\s*\.target\s+(sm_\d+[af]?)", txt, re.M)
     m_asz = re.search(r"^\s*\.address_size\s+(\d+)", txt, re.M)
     if not m_ver:
@@ -588,6 +588,15 @@ def verify_ptx_text(txt: str, expect_sm=None, expect_qual=None, require_watchdog
         sm_num = int(tgt_s[3:-1] if qual != "base" else tgt_s[3:])
         if sm_num not in EXPECTED_PARAM_BASE:
             errs.append(f"PTX unsupported SM target {tgt_s}")
+        if m_ver and sm_num in (100, 103, 110, 120, 121):
+            min_ver = (8, 6) if sm_num == 100 else (8, 7)
+            if sm_num == 110:
+                min_ver = (9, 0)
+            elif sm_num in (103, 121) or qual == "f":
+                min_ver = (8, 8)
+            version = tuple(map(int, m_ver.groups()))
+            if version < min_ver:
+                errs.append(f"PTX .target {tgt_s} requires .version {min_ver[0]}.{min_ver[1]} or newer")
         if expect_sm is not None and sm_num != expect_sm:
             errs.append(f"PTX .target sm_{sm_num} != expected sm_{expect_sm}")
         if expect_qual is not None and qual != expect_qual:
