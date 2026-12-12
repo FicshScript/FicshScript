@@ -145,6 +145,7 @@ SUITE=(
     "h4b-loop:$ROOT/tests/gpu/test_h4b_loop.sh $FICSHC"
     "h4c-cubin:$ROOT/tests/gpu/test_h4c_cubin.sh $FICSHC"
     "nv1-cubin:$ROOT/tests/gpu/test_nv1_cubin.sh $FICSHC"
+    "nv15-sass-only:$ROOT/tests/gpu/test_nv15_sass_only.sh $FICSHC"
     "h4d-deps:$ROOT/tests/gpu/test_h4d_deps.sh $FICSHC"
     "h5-nv:$ROOT/tests/gpu/test_h5_nv.sh $FICSHC"
     "nv2-subgroups:$ROOT/tests/gpu/test_nv2_subgroups.sh $FICSHC"
