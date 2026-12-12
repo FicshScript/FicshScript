@@ -981,7 +981,62 @@ fn nv_emit_cast(f: *NvMirFn, bb: i64, dst: i64, src: i64, src_tid: i64, dst_tid:
     }
 }
 
-fn nv_emit_atomic_as(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+// ptxas 12.8 uses CAS loops for 64-bit shared integer arithmetic and logic
+// even on sm_120. Only exchange and CAS have native 64-bit ATOMS forms.
+// Start with expected = 0 so the very first access is itself atomic. Failure
+// supplies the next expected value. A poisoned lane observes zero on the
+// first iteration, does no access and leaves with a zero result.
+fn nv_shared_rmw64(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst, aop: i64, data: i64) {
+    let f = ctx.f
+    let pre = *cur_bb_p
+    let retry = nvmir_new_bb(f)
+    let done = nvmir_new_bb(f)
+    let expected = nvmir_new_vreg(f, NVRC_GPR2)
+    let desired = nvmir_new_vreg(f, NVRC_GPR2)
+    let old = ctx.vreg_mir[inst.dst]
+    nv_emit_imm32(f, pre, expected, 0, 0)
+    nv_emit_imm32(f, pre, expected, 1, 0)
+    // A warp may lose a different set of lanes on each iteration. Reconverge
+    // before the next instruction (which could be a warp collective).
+    let bar = nv_convergence_join(f, done)
+    nv_convergence_push(f, pre, -1, done, bar)
+    nvmir_add_succ(f, pre, retry)
+    let _enter = nvmir_emit(f, pre, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, retry, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    if aop == NVATOM_ADD {
+        nv_emit_add64(f, retry, desired, expected, data, false)
+    } else if aop == NVATOM_MIN || aop == NVATOM_MAX {
+        let keep = nvmir_new_vreg(f, NVRC_PRED)
+        var cmp = NVCMP_LT; if aop == NVATOM_MAX { cmp = NVCMP_GT }
+        nv_emit_icmp_to_pred(f, retry, keep, cmp, nv_is_signed_tid(inst.tid), 2, expected, data)
+        for w in 0..2 {
+            let _sel = nvmir_emit(f, retry, NvOp.Sel, NVOP_VREG, desired, w, NVOP_VREG, expected, w,
+                                  NVOP_VREG, data, w, NVOP_VREG, keep, 0, 0, 0)
+        }
+    } else {
+        var lut = NVLOP3_XOR
+        if aop == NVATOM_AND { lut = NVLOP3_AND } else if aop == NVATOM_OR { lut = NVLOP3_OR }
+        for w in 0..2 {
+            let _op = nvmir_emit(f, retry, NvOp.Lop3, NVOP_VREG, desired, w, NVOP_VREG, expected, w,
+                                 NVOP_VREG, data, w, NVOP_ZERO, 0, 0, lut, 0)
+        }
+    }
+    let ok = nv_poison_guard(ctx, retry, inst, false, old)
+    let cas = nvmir_emit(f, retry, NvOp.AtomS, NVOP_VREG, old, 0, NVOP_VREG, ctx.vreg_mir[inst.a], 0,
+                         NVOP_VREG, desired, 0, NVOP_VREG, expected, 0, 0, NVATOM_CAS | (2 << 4))
+    nv_pred_on(f, cas, ok)
+    let failed = nvmir_new_vreg(f, NVRC_PRED)
+    nv_emit_icmp_to_pred(f, retry, failed, NVCMP_NE, false, 2, old, expected)
+    nv_copy_val(f, retry, expected, old, 2)
+    nvmir_add_succ(f, retry, retry)
+    nvmir_add_succ(f, retry, done)
+    let br = nvmir_emit(f, retry, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, retry, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    nv_pred_on(f, br, failed)
+    let _exit = nvmir_emit(f, retry, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, done, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
+    *cur_bb_p = done
+}
+
+fn nv_emit_atomic_as(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
+    let bb = *cur_bb_p
     let f = ctx.f
     let sub = inst.imm & 0xFF
     let as_ = (inst.imm >> 16) & 15
@@ -1030,7 +1085,14 @@ fn nv_emit_atomic_as(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
 
     var atype: i64 = 0
     if type_is_float(tid) { atype = 3 }
-    else if type_sizeof(tid) == 8 { atype = 2 }
+    else if type_sizeof(tid) == 8 {
+        if is_sh && aop != NVATOM_CAS && aop != NVATOM_EXCH {
+            nv_shared_rmw64(ctx, cur_bb_p, inst, aop, data_r)
+            return
+        }
+        atype = 2
+        if (aop == NVATOM_MIN || aop == NVATOM_MAX) && nv_is_signed_tid(tid) { atype = 5 }
+    }
     else if nv_is_signed_tid(tid) { atype = 1 }
 
     var amop = NvOp.AtomG; if is_sh { amop = NvOp.AtomS }
@@ -1596,7 +1658,7 @@ fn nv_lower_mem_sync(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
         let _m = nvmir_emit(f, bb, NvOp.MemBar, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, nvs)
         return true
     }
-    if op == IROp.GpuAtomicAS       { nv_emit_atomic_as(ctx, bb, inst); return true }
+    if op == IROp.GpuAtomicAS       { nv_emit_atomic_as(ctx, cur_bb_p, inst); return true }
     if op == IROp.GpuSubgroupVote   { nv_emit_sg_vote(ctx, bb, inst); return true }
     if op == IROp.GpuSubgroupShuffle { nv_emit_sg_shuffle(ctx, bb, inst); return true }
     if op == IROp.GpuSubgroupReduce { nv_emit_sg_reduce(ctx, bb, inst); return true }

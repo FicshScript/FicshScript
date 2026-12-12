@@ -675,7 +675,9 @@ def step_warp(w: WarpState, mem: SimMemory):
             off = sbits(word, 40, 23 if (is_g and not is_cas and sm >= 100) else 24)
             aop = 9 if is_cas else bits(word, 87, 4)
             atype = bits(word, 73, 4 if (is_g and sm >= 90) else 3)
-            nb = 8 if atype == 2 else 4
+            nb = 8 if atype in (2, 5) else 4
+            if not is_g and nb == 8 and aop not in (8, 9):
+                raise SimError("shared 64-bit arithmetic requires a CAS loop")
             for l in lanes:
                 if is_cas:
                     cmpr_v = w.rd_gpr64(l, bits(word, 32, 8)) if nb == 8 else w.rd_gpr(l, bits(word, 32, 8))
@@ -691,8 +693,8 @@ def step_warp(w: WarpState, mem: SimMemory):
                     old = int.from_bytes(w.shared[a:a + nb], "little")
                 if is_cas: res = src_v if old == cmpr_v else old
                 elif aop == 0: res = old + src_v
-                elif aop == 1: res = min(i32(old), i32(src_v)) if atype == 1 else min(old, src_v)
-                elif aop == 2: res = max(i32(old), i32(src_v)) if atype == 1 else max(old, src_v)
+                elif aop == 1: res = min(old, src_v, key=lambda x: sbits(x, 0, nb * 8)) if atype in (1, 5) else min(old, src_v)
+                elif aop == 2: res = max(old, src_v, key=lambda x: sbits(x, 0, nb * 8)) if atype in (1, 5) else max(old, src_v)
                 elif aop == 5: res = old & src_v
                 elif aop == 6: res = old | src_v
                 elif aop == 7: res = old ^ src_v
@@ -895,7 +897,9 @@ def step_warp(w: WarpState, mem: SimMemory):
             else:
                 aop = bits(w64, 52, 4)
                 atype = bits(w64, 49, 3) if is_g else bits(w64, 28, 2)
-            nb = 8 if atype == 2 else 4
+            nb = 8 if atype in (2, 5) else 4
+            if not is_g and nb == 8 and aop not in (8, 9):
+                raise SimError("shared 64-bit arithmetic requires a CAS loop")
             for l in lanes:
                 if is_cas:
                     if nb == 8:
@@ -913,8 +917,8 @@ def step_warp(w: WarpState, mem: SimMemory):
                     old = int.from_bytes(w.shared[a:a + nb], "little")
                 if is_cas: res = src_v if old == cmpr_v else old
                 elif aop == 0: res = old + src_v
-                elif aop == 1: res = min(i32(old), i32(src_v)) if atype == 1 else min(old, src_v)
-                elif aop == 2: res = max(i32(old), i32(src_v)) if atype == 1 else max(old, src_v)
+                elif aop == 1: res = min(old, src_v, key=lambda x: sbits(x, 0, nb * 8)) if atype in (1, 5) else min(old, src_v)
+                elif aop == 2: res = max(old, src_v, key=lambda x: sbits(x, 0, nb * 8)) if atype in (1, 5) else max(old, src_v)
                 elif aop == 5: res = old & src_v
                 elif aop == 6: res = old | src_v
                 elif aop == 7: res = old ^ src_v
