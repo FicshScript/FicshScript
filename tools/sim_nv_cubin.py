@@ -500,7 +500,7 @@ def step_warp(w: WarpState, mem: SimMemory):
         elif mnem == "BSYNC":
             wait_convergence(w, bits(word, 16, 4), lanes)
         elif mnem == "BRA":
-            rel_w = (bits(word, 16, 8) | (sbits(word, 34, 48) << 8)) if sm >= 100 else sbits(word, 34, 48)
+            rel_w = (bits(word, 16, 8) | (sbits(word, 34, 48) << 8)) if sm >= 90 else sbits(word, 34, 48)
             tgt = cur_pc + 16 + (rel_w << 2)
             for l in at_pc:
                 w.lane_pc[l] = tgt if l in lanes else nxt_pc

@@ -163,7 +163,7 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
         bar_dst = None
         bar_src = None
         if mnem == "BRA":
-            if sm >= 100:
+            if sm >= 90:
                 rel_w = bits(word, 16, 8) | (sbits(word, 34, 48) << 8)
             else:
                 rel_w = sbits(word, 34, 48)
