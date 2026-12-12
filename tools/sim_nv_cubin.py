@@ -248,11 +248,9 @@ class WarpState:
         self.lane_done = [((active_mask >> l) & 1) == 0 for l in range(32)]
         self.launched = active_mask
         self.lane_cta_bar = [False] * 32
-        self.lane_bar_wait = [-1] * 32  # BSYNC barrier ID (SM70+) or stack depth (SM6x)
-        self.bar_expected = {}  # bar_id -> bitmask
-        self.bar_target = {}    # bar_id -> target_pc
-        self.bar_next = {}      # bar_id / sync_pc -> resume_pc
-        self.ssy_stack = []     # SM6x convergence targets: list of (target_pc, mask)
+        # BSYNC uses IDs 0..15, WARPSYNC uses 16 + its PC, Pascal SYNC uses the SSY target PC.
+        self.lane_bar_wait = [-1] * 32
+        self.bar_expected = {}  # convergence ID -> participating lanes
         self.steps = 0
 
     def rd_gpr(self, l: int, r: int) -> int:
@@ -376,6 +374,8 @@ def eval_f2x(mnem: str, dl: int, sl: int, sgn: int, raw_lo: int, raw_hi: int = 0
 
 
 def exec_hmma(w: WarpState, active_lanes: list[int], is_1688: bool, d: int, s0: int, s1: int, s2: int):
+    if len(active_lanes) != 32:
+        raise SimError(f"HMMA requires a full warp, got {len(active_lanes)} lanes")
     k_dim = 8 if is_1688 else 16
     A = [[0.0] * k_dim for _ in range(16)]
     B = [[0.0] * 8 for _ in range(k_dim)]
@@ -428,6 +428,23 @@ def read_s2r(w: WarpState, l: int, sr: int) -> int:
     raise SimError(f"unsupported S2R sr=0x{sr:02x}")
 
 
+def begin_convergence(w, bid, lanes):
+    mask = sum(1 << l for l in lanes)
+    if mask:
+        participating = w.bar_expected.get(bid, 0)
+        if mask & participating:
+            raise SimError(f"convergence barrier {bid} re-entered before release")
+        w.bar_expected[bid] = participating | mask
+
+
+def wait_convergence(w, bid, lanes):
+    # step_warp advances lane_pc normally. Each blocked lane keeps the PC after its own wait.
+    for l in lanes:
+        if not (w.bar_expected.get(bid, 0) & (1 << l)):
+            raise SimError(f"lane {l} reached convergence barrier {bid} without a matching push")
+        w.lane_bar_wait[l] = bid
+
+
 def step_warp(w: WarpState, mem: SimMemory):
     runnable = [l for l in range(32) if not w.lane_done[l] and not w.lane_cta_bar[l] and w.lane_bar_wait[l] < 0]
     if not runnable:
@@ -450,8 +467,12 @@ def step_warp(w: WarpState, mem: SimMemory):
     if sm >= 70:
         word = ins["word"]
         form = ins["form"]
-        if mnem == "NOP" or mnem == "MEMBAR" or mnem == "WARPSYNC":
+        if mnem == "NOP" or mnem == "MEMBAR":
             pass
+        elif mnem == "WARPSYNC":
+            bid = 16 + cur_pc
+            w.bar_expected[bid] = bits(word, 32, 32)
+            wait_convergence(w, bid, lanes)
         elif mnem == "EXIT":
             for l in lanes:
                 w.lane_done[l] = True
@@ -465,19 +486,9 @@ def step_warp(w: WarpState, mem: SimMemory):
                 w.lane_pc[l] = nxt_pc
             advance_all = False
         elif mnem == "BSSY":
-            rel_w = sbits(word, 34, 30)
-            tgt = cur_pc + 16 + (rel_w << 2)
-            bar_id = bits(word, 16, 4)
-            w.bar_expected[bar_id] = w.bar_expected.get(bar_id, 0)
-            for l in lanes:
-                w.bar_expected[bar_id] |= (1 << l)
-            w.bar_target[bar_id] = tgt
+            begin_convergence(w, bits(word, 16, 4), lanes)
         elif mnem == "BSYNC":
-            bar_id = bits(word, 16, 4)
-            w.bar_next[bar_id] = nxt_pc
-            for l in at_pc:
-                w.lane_bar_wait[l] = bar_id
-            advance_all = False
+            wait_convergence(w, bits(word, 16, 4), lanes)
         elif mnem == "BRA":
             rel_w = (bits(word, 16, 8) | (sbits(word, 34, 48) << 8)) if sm >= 100 else sbits(word, 34, 48)
             tgt = cur_pc + 16 + (rel_w << 2)
@@ -725,14 +736,9 @@ def step_warp(w: WarpState, mem: SimMemory):
             advance_all = False
         elif mnem == "SSY":
             tgt = cur_pc + 8 + sbits(w64, 20, 24)
-            m = 0
-            for l in lanes: m |= (1 << l)
-            w.ssy_stack.append([tgt, m])
+            begin_convergence(w, tgt, lanes)
         elif mnem == "SYNC":
-            w.bar_next[cur_pc] = nxt_pc
-            for l in at_pc:
-                w.lane_bar_wait[l] = cur_pc
-            advance_all = False
+            wait_convergence(w, nxt_pc, lanes)
         elif mnem == "BRA":
             tgt = cur_pc + 8 + sbits(w64, 20, 24)
             for l in at_pc:
@@ -938,48 +944,14 @@ def step_warp(w: WarpState, mem: SimMemory):
         for l in at_pc:
             w.lane_pc[l] = nxt_pc
 
-    # Release any BSYNC / SYNC waiters whose converged lanes have all arrived
-    if w.sm >= 70:
-        for bid in list(w.bar_expected.keys()):
-            exp_m = w.bar_expected[bid]
-            waiting = [k for k in range(32) if w.lane_bar_wait[k] == bid]
-            if waiting and all(w.lane_done[k] or w.lane_bar_wait[k] == bid for k in range(32) if (exp_m >> k) & 1):
-                res_pc = w.bar_next.get(bid, w.bar_target.get(bid, 0) + 16)
-                for k in waiting:
-                    w.lane_bar_wait[k] = -1
-                    w.lane_pc[k] = res_pc
+    # EXIT can release a wait too, including one whose entire participating mask has ended.
+    if mnem in ("EXIT", "BSYNC", "SYNC", "WARPSYNC"):
+        for bid, mask in list(w.bar_expected.items()):
+            if all(w.lane_done[l] or w.lane_bar_wait[l] == bid for l in range(32) if (mask >> l) & 1):
+                for l in range(32):
+                    if w.lane_bar_wait[l] == bid:
+                        w.lane_bar_wait[l] = -1
                 del w.bar_expected[bid]
-    else:
-        for si in range(len(w.ssy_stack) - 1, -1, -1):
-            tgt_pc, mask = w.ssy_stack[si]
-            waiting = [k for k in range(32) if w.lane_bar_wait[k] == tgt_pc]
-            if waiting and all(w.lane_done[k] or w.lane_bar_wait[k] == tgt_pc for k in range(32) if (mask >> k) & 1):
-                res_pc = w.bar_next[tgt_pc]
-                for k in waiting:
-                    w.lane_bar_wait[k] = -1
-                    w.lane_pc[k] = res_pc
-                w.ssy_stack.pop(si)
-                break
-    # Fallback release if a SYNC/BSYNC had no matching SSY/BSSY record
-    for l in range(32):
-        bid = w.lane_bar_wait[l]
-        if bid >= 0:
-            if w.sm >= 70 and bid in w.bar_expected:
-                continue
-            if w.sm < 70 and any(t == bid for t, _m in w.ssy_stack):
-                continue
-            wait_pc = w.lane_pc[l]
-            has_other = any(
-                (not w.lane_done[k] and not w.lane_cta_bar[k] and w.lane_bar_wait[k] < 0)
-                for k in range(32)
-            )
-            if not has_other:
-                res_pc = w.bar_next.get(bid, wait_pc + (16 if w.sm >= 70 else (16 if ((wait_pc + 8) & 31) == 0 else 8)))
-                for k in range(32):
-                    if w.lane_bar_wait[k] == bid:
-                        w.lane_bar_wait[k] = -1
-                        w.lane_pc[k] = res_pc
-                break
     return True
 
 

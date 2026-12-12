@@ -46,12 +46,6 @@ struct NvKernelAbi {
     need_wg_z: i64,
 }
 
-struct NvLoopScope {
-    header_bb: i64,
-    merge_bb: i64,
-    cont_bb: i64,
-}
-
 struct NvIselCtx {
     karg: GpuKargSlots,
     fi: i64,
@@ -73,6 +67,8 @@ struct NvIselCtx {
     mir_bb_of_ir: *i64,
     bb_exit_mir: *i64,
     bb_visited: *u8,
+    loop_merge: *i64,
+    loop_div: *u8,
 
     trap_bb: i64,
     v_poison: i64,
@@ -81,8 +77,6 @@ struct NvIselCtx {
     poison_on: bool,
     has_packed: bool,
 
-    loop_stack: [32]NvLoopScope,
-    loop_depth: i64,
     coop_d_ptr_vr: i64,
     coop_stride_vr: i64,
 }
@@ -1361,9 +1355,7 @@ fn nv_emit_coop_mma(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     let _jj = nvmir_emit(f, hw_bb, NvOp.Bra, NVOP_NONE, -1, 0, NVOP_BB, join_bb, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
     var go_bb = mma_bb
     if ctx.has_watchdog {
-        // not every loop shape gets a convergence barrier at its exit, so lanes that leave a loop early can reach the
-        // matrix op apart from the lanes still in it: WARPSYNC first waits for every lane of warp 0 that has not
-        // exited (CUDA __syncwarp), so the votes below see the whole warp, less only the lanes the watchdog ended
+        // Wait for every surviving lane of warp 0 before testing whether the watchdog left it whole.
         let _ws = nvmir_emit(f, mma_bb, NvOp.WarpSync, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
     }
     if ctx.poison_on && nv_access_poison_guarded(inst, false) {
@@ -2521,6 +2513,85 @@ fn nv_emit_loop_watchdog(ctx: *NvIselCtx, cur_bb_p: *i64) {
     nv_emit_trap_check(ctx, cur_bb_p, p_exp, &tr, true)
 }
 
+// The join goes first. Phi copies execute on incoming edges, even if the merge was lowered already.
+fn nv_convergence_join(f: *NvMirFn, merge: i64) -> i64 {
+    let sy = nvmir_alloc_inst(f)
+    var bar: i64 = -1
+    if f.sm_num >= 70 {
+        bar = nvmir_new_vreg(f, NVRC_BAR)
+        f.insts[sy].op = NvOp.BSync
+        f.insts[sy].s0_kind = NVOP_VREG
+        f.insts[sy].s0 = bar
+    } else {
+        f.crs_depth += 16
+        f.insts[sy].op = NvOp.Sync
+    }
+    nvmir_prepend(f, merge, sy)
+    return bar
+}
+
+fn nv_convergence_push(f: *NvMirFn, bb: i64, anchor: i64, merge: i64, bar: i64) {
+    let idx = nvmir_alloc_inst(f)
+    let ip = &f.insts[idx]
+    ip.s0_kind = NVOP_BB
+    ip.s0 = merge
+    if bar >= 0 {
+        ip.op = NvOp.Bssy
+        ip.dst_kind = NVOP_VREG
+        ip.dst = bar
+    } else { ip.op = NvOp.SSy }
+    nvmir_insert_before(f, bb, anchor, idx)
+}
+
+// Push on entry, never on a backedge. Reuse a preheader when possible. If the predecessor can
+// skip the loop, split only the entering edge and move its phi copies there before phi lowering.
+fn nv_loop_convergence(ctx: *NvIselCtx, hdr: i64, exit_ir: i64) {
+    if !gpu_cfg_dom(hdr, exit_ir) { return }
+    let f = ctx.f
+    if !gpu_cfg_pdom(exit_ir, hdr) {
+        // Returns need not arrive at the merge. Prove every other escape ends the lane.
+        var b: i64 = 0
+        while b < g_gcfg_bb_cnt {
+            if gpu_bb_in_loop(b, hdr) {
+                var i: i64 = 0
+                while i < g_gcfg_succ_cnt[b] {
+                    let succ = g_gcfg_succ_to[g_gcfg_succ_off[b] + i]
+                    if succ != exit_ir && !gpu_bb_in_loop(succ, hdr) &&
+                       !nvmir_direct_exit(f, ctx.mir_bb_of_ir[succ]) { return }
+                    i += 1
+                }
+            }
+            b += 1
+        }
+    }
+    let header = ctx.mir_bb_of_ir[hdr]
+    let merge = ctx.mir_bb_of_ir[exit_ir]
+    let bar = nv_convergence_join(f, merge)
+    var pi: i64 = 0
+    while pi < g_gcfg_pred_cnt[hdr] {
+        let pred = g_gcfg_pred_from[g_gcfg_pred_off[hdr] + pi]
+        pi += 1
+        if ctx.bb_visited[pred] == 0u8 || gpu_cfg_dom(hdr, pred) { continue }
+        let from = ctx.bb_exit_mir[pred]
+        var edge = from
+        if f.bbs[from].succ_cnt > 1 {
+            edge = nvmir_split_edge(f, from, header)
+            var cur = f.bbs[header].first_inst
+            while cur >= 0 {
+                if f.insts[cur].op == NvOp.Phi {
+                    var pa = f.insts[cur].imm
+                    while pa >= 0 {
+                        if f.phi_args[pa].pred_bb == from { f.phi_args[pa].pred_bb = edge }
+                        pa = f.phi_args[pa].next
+                    }
+                }
+                cur = f.insts[cur].next
+            }
+        }
+        nv_convergence_push(f, edge, f.bbs[edge].last_inst, merge, bar)
+    }
+}
+
 fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
     if ir_bb < 0 || ir_bb >= g_gcfg_bb_cnt { return }
     if ctx.bb_visited[ir_bb] != 0u8 { return }
@@ -2563,12 +2634,8 @@ fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
         k += 1
     }
 
-    var is_loop_hdr = (loop_merge >= 0 && loop_cont >= 0)
-    if is_loop_hdr && ctx.loop_depth < 32 {
-        ctx.loop_stack[ctx.loop_depth].header_bb = ir_bb
-        ctx.loop_stack[ctx.loop_depth].merge_bb  = loop_merge
-        ctx.loop_stack[ctx.loop_depth].cont_bb   = loop_cont
-        ctx.loop_depth += 1
+    if loop_merge >= 0 && loop_cont >= 0 {
+        ctx.loop_merge[ir_bb] = loop_merge
         nv_emit_loop_watchdog(ctx, &cur_bb)
     }
 
@@ -2606,28 +2673,20 @@ fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
             }
             let tgt_mir  = ctx.mir_bb_of_ir[tgt_ir]
             let fall_mir = ctx.mir_bb_of_ir[fall_ir]
-            // Push divergence convergence before divergent conditional branches
-            // only when merge_ir strictly sits at the post-dominating reconvergence point.
-            var merge_ir = loop_merge; if sel_merge >= 0 { merge_ir = sel_merge }
-            if top != IROp.GpuBrUniform && merge_ir >= 0 && gpu_cfg_dom(ir_bb, merge_ir) && gpu_cfg_pdom(merge_ir, ir_bb) {
-                let merge_mir = ctx.mir_bb_of_ir[merge_ir]
-                if f.sm_num >= 70 {
-                    let conv_bar = nvmir_new_vreg(f, NVRC_BAR)
-                    let _bs = nvmir_emit(f, cur_bb, NvOp.Bssy, NVOP_VREG, conv_bar, 0, NVOP_BB, merge_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
-                    let sy = nvmir_alloc_inst(f)
-                    f.insts[sy].op = NvOp.BSync; f.insts[sy].s0_kind = NVOP_VREG; f.insts[sy].s0 = conv_bar
-                    var anchor = f.bbs[merge_mir].first_inst
-                    while anchor >= 0 && f.insts[anchor].op == NvOp.Phi { anchor = f.insts[anchor].next }
-                    nvmir_insert_before(f, merge_mir, anchor, sy)
-                } else {
-                    let _ss = nvmir_emit(f, cur_bb, NvOp.SSy, NVOP_NONE, -1, 0, NVOP_BB, merge_mir, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
-                    f.crs_depth += 16
-                    let sy = nvmir_alloc_inst(f)
-                    f.insts[sy].op = NvOp.Sync
-                    var anchor = f.bbs[merge_mir].first_inst
-                    while anchor >= 0 && f.insts[anchor].op == NvOp.Phi { anchor = f.insts[anchor].next }
-                    nvmir_insert_before(f, merge_mir, anchor, sy)
+            // Short-circuit conditions and divergent breaks can split the loop outside its header.
+            if top != IROp.GpuBrUniform {
+                var hdr = g_gcfg_loop_hdr[ir_bb]
+                while hdr >= 0 {
+                    if gpu_bb_in_loop(tgt_ir, hdr) && gpu_bb_in_loop(fall_ir, hdr) { break }
+                    ctx.loop_div[hdr] = 1u8
+                    hdr = g_gcfg_loop_parent[hdr]
                 }
+            }
+            // A break or continue must never wait for lanes that bypass its selection merge.
+            if top != IROp.GpuBrUniform && sel_merge >= 0 && gpu_cfg_dom(ir_bb, sel_merge) && gpu_cfg_pdom(sel_merge, ir_bb) {
+                let merge = ctx.mir_bb_of_ir[sel_merge]
+                let bar = nv_convergence_join(f, merge)
+                nv_convergence_push(f, cur_bb, -1, merge, bar)
             }
             nvmir_add_succ(f, cur_bb, tgt_mir)
             nvmir_add_succ(f, cur_bb, fall_mir)
@@ -2648,8 +2707,6 @@ fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
         let _ex = nvmir_emit(f, cur_bb, NvOp.Exit, NVOP_NONE, -1, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 0)
         ctx.bb_exit_mir[ir_bb] = cur_bb
     }
-
-    if is_loop_hdr && ctx.loop_depth > 0 { ctx.loop_depth -= 1 }
 }
 
 fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi) {
@@ -2674,8 +2731,8 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     let vc_sz = vc + 16
     let sc_sz = scnt + 4
     let bb_sz = bb_cnt + 4
-    let i64_n = 4 * vc_sz + 2 * sc_sz + 2 * bb_sz
-    let u8_n  = 2 * vc_sz + bb_sz
+    let i64_n = 4 * vc_sz + 2 * sc_sz + 3 * bb_sz
+    let u8_n  = 2 * vc_sz + 2 * bb_sz
     let slab_i64 = mmap_alloc_buf(i64_n, sizeof(i64)) as *i64
     let slab_u8  = mmap_alloc_buf(u8_n, sizeof(u8))
     ctx.vreg_mir      = slab_i64
@@ -2686,9 +2743,11 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     ctx.lds_slot_off  = slab_i64 + 4 * vc_sz + sc_sz
     ctx.mir_bb_of_ir  = slab_i64 + 4 * vc_sz + 2 * sc_sz
     ctx.bb_exit_mir   = slab_i64 + 4 * vc_sz + 2 * sc_sz + bb_sz
+    ctx.loop_merge    = ctx.bb_exit_mir + bb_sz
     ctx.vloc_is_local = slab_u8
     ctx.vloc_is_lds   = slab_u8 + vc_sz
     ctx.bb_visited    = slab_u8 + 2 * vc_sz
+    ctx.loop_div      = ctx.bb_visited + bb_sz
 
     var v: i64 = 0
     while v < vc {
@@ -2844,6 +2903,8 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
         ctx.mir_bb_of_ir[b] = nvmir_new_bb(f)
         ctx.bb_exit_mir[b]  = ctx.mir_bb_of_ir[b]
         ctx.bb_visited[b]   = 0u8
+        ctx.loop_merge[b]   = -1
+        ctx.loop_div[b]     = 0u8
         b += 1
     }
 
@@ -2891,6 +2952,15 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
             }
         }
         ii += 1
+    }
+
+    // All predecessors (including split watchdog and trap continuations) now have final MIR IDs.
+    b = 0
+    while b < bb_cnt {
+        if ctx.loop_div[b] != 0u8 && ctx.loop_merge[b] >= 0 {
+            nv_loop_convergence(&ctx, b, ctx.loop_merge[b])
+        }
+        b += 1
     }
 
     gpu_karg_free(&ctx.karg)

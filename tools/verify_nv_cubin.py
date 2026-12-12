@@ -269,6 +269,7 @@ def check_level_2d(kname: str, insts: list[dict], sm: int, require_serial: bool,
         return
     # Collect control-flow targets and convergence balance
     cf_targets = {i["target_pc"] for i in insts if i["target_pc"] is not None}
+    before_target = {b["pc"]: a for a, b in zip(insts, insts[1:])}
     active_sbs = 0
     bssy_bars = set()
     ssy_cnt = 0
@@ -293,6 +294,11 @@ def check_level_2d(kname: str, insts: list[dict], sm: int, require_serial: bool,
         if ins["rd_bar"] < 6:
             active_sbs |= (1 << ins["rd_bar"])
 
+        if mnem in ("SSY", "BSSY"):
+            join = before_target.get(ins["target_pc"])
+            expected = "BSYNC" if mnem == "BSSY" else "SYNC"
+            if not join or join["mnem"] != expected or join["bar_src"] != ins["bar_dst"]:
+                errors.append(f"{kname} @{pc}: {mnem} must target the instruction after its matching {expected}")
         if mnem == "BSSY":
             bssy_bars.add(ins["bar_dst"])
         elif mnem == "BSYNC":
