@@ -788,6 +788,15 @@ DONE:
 
 
 def self_test() -> int:
+    # The interpreter used to accept both forms even though ptxas rejects them.
+    for bad, reason in (("mad.lo.u32 %r1, %r0, %r0, %tid.x;", "special register in mad"),
+                        ("ld.global.f16 %r1, [%rd0];", "invalid f16 load")):
+        try:
+            parse_ptx(SELF_TEST_PTX.replace("mov.u32 %r1, %tid.x;", bad))
+        except PtxError as e:
+            assert reason in str(e), e
+        else:
+            raise AssertionError(f"accepted invalid PTX: {bad}")
     # A = 2.0, B = 0.5, C = 1.0: every element of D = 1 + 16 * (2 * 0.5) = 17; warp 1 skips the mma
     mem = SimMemory()
     p = mem.alloc(128)

@@ -298,11 +298,14 @@ for sm in (70, 75, 80, 90):
     assert len(files) == 1, f"sm_{sm}: {files}"
     text = open(files[0], encoding="utf-8").read()
     ks = P.parse_ptx(text)
-    for kn, wx, wy in R.COOP_WG_KERNELS:
+    # Exercise both dynamic paths with nonzero Y and Z thread indices.
+    shapes = [(kn, wx, wy, 1) for kn, wx, wy in R.COOP_WG_KERNELS]
+    shapes.extend([("cwdyn", 4, 2, 2), ("cwdyn", 4, 4, 4)])
+    for kn, wx, wy, wz in shapes:
         body = text.split(f".entry {kn}(", 1)[1].split(".entry ", 1)[0]
         n_mma = len(re.findall(r"\bmma\.sync\.aligned\.", body))
         # sm_70 has no mma.sync for f16 -> f32 at this shape; a workgroup of under 32 work-items has no full warp
-        want = 0 if sm < 75 or wx * wy < 32 else (4 if sm == 75 else 2)
+        want = 0 if sm < 75 or (kn != "cwdyn" and wx * wy * wz < 32) else (4 if sm == 75 else 2)
         assert n_mma == want, f"sm_{sm} {kn}: {n_mma} mma.sync, want {want}"
         k = ks[kn]
         mem = R.make_mem("nvidia")
@@ -321,17 +324,17 @@ for sm in (70, 75, 80, 90):
             elif name == "__ficsh_trap":
                 struct.pack_into("<Q", buf, off, pt)
             elif name == "__ficsh_impl":
-                struct.pack_into("<6I", buf, off, wx, wy, 1, nt, nt, 1)
+                struct.pack_into("<6I", buf, off, wx, wy, wz, nt, nt, 1)
         try:
-            P.run_kernel(text, kn, (nt, nt, 1), (wx, wy, 1), mem, bytes(buf))
+            P.run_kernel(text, kn, (nt, nt, 1), (wx, wy, wz), mem, bytes(buf))
         except P.PtxError as e:
             sys.exit(f"FAIL: PTX sm_{sm} {kn}: {e}")
         assert mem.read_u(pt, 4) == 0, f"sm_{sm} {kn}: unexpected trap"
         gd = struct.unpack(f"<{nn}f", mem.read_bytes(pd, nn * 4))
         go = struct.unpack(f"<{nn}f", mem.read_bytes(po, nn * 4))
         bad = [i for i in range(nn) if gd[i] != ref[i] or go[i] != ref[i]]
-        assert not bad, f"PTX sm_{sm} {kn} ({wx}x{wy}): {len(bad)} wrong, e.g. [{bad[0]}] d {gd[bad[0]]} out {go[bad[0]]} != {ref[bad[0]]}"
-print(f"  ok: PTX sm_70/75/80/90: mma.sync only where a full warp 0 exists; {len(R.COOP_WG_KERNELS)} kernels exact in tools/sim_nv_ptx.py")
+        assert not bad, f"PTX sm_{sm} {kn} ({wx}x{wy}x{wz}): {len(bad)} wrong, e.g. [{bad[0]}] d {gd[bad[0]]} out {go[bad[0]]} != {ref[bad[0]]}"
+print(f"  ok: PTX sm_70/75/80/90: mma.sync only where a full warp 0 exists; {len(shapes)} launches exact in tools/sim_nv_ptx.py")
 PY
 
 # 8. SPIR-V: valid; on Vulkan 1.4 the cooperative-matrix multiply runs under SubgroupId == 0
