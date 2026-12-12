@@ -40,6 +40,25 @@ def nested(t):
 
 cases = {"plain": int, "early": int, "short_circuit": lambda t: min(t, 11), "nested": nested, "split": lambda t: min(t, 25)}
 src = os.path.join(root, "tests", "gpu", "h4b_loop.fsc")
+# NV8: check the Hopper encoding independently of the verifier and simulator.
+# In ptxas SM90 BRA, bits 16..23 hold the low byte of the signed displacement
+# in words (e.g. 0x10 means 4 instructions forward when bits 34..81 are zero).
+for target in ("sm_90", "sm_90a"):
+    obj = R.compile_gpu(compiler, "nvidia:" + target, src, os.path.join(work, target), watchdog=False)
+    sm, kernels = N.parse_cubin(obj)
+    assert sm == 90
+    ops = kernels["plain"]["insts"]
+    offsets = []
+    for op in ops:
+        if op["mnem"] != "BRA":
+            continue
+        word = op["word"]
+        delta = N.bits(word, 16, 8) | (N.sbits(word, 34, 48) << 8)
+        dest = op["pc"] + 16 + 4 * delta
+        assert dest % 16 == 0 and 0 <= dest < len(ops) * 16, (target, op["pc"], dest)
+        offsets.append(delta)
+    assert min(offsets) < 0 < max(offsets), (target, offsets)
+
 runs = 0
 for target in [*R.NVIDIA_TARGETS, "sm_86"]:
     for opt in ("-O0", "-O2"):
