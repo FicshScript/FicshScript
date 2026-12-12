@@ -6,7 +6,7 @@ Independent Clean-Room NVIDIA CUBIN ELF64 + SASS (SM 6.0 .. SM 12.1) Verifier.
 
 Performs Level 2A..2D static verification with zero external NVIDIA SDK dependencies
 (optionally cross-checking with `nvdisasm`/`cuobjdump` when present on $PATH):
-  - ELF64 / EM_CUDA / ABI v1 vs v2 / e_flags / .note.nv.family validation
+  - ELF64 / EM_CUDA / ABI v1 vs v2 / e_flags / family, tool, CU and compatibility metadata
   - .symtab / STO_CUDA_ENTRY / .nv.constant0 size & param_base ABI verification
   - Full TLV parser for .nv.info & .nv.info.<k> (EXIT, S2RCTAID, KPARAM_INFO, REGCOUNT)
   - Clean-room SM6x (256-bit bundle + 64-bit ISA) & SM70..121 (128-bit ISA) disassembler
@@ -331,6 +331,74 @@ def check_level_2d(kname: str, insts: list[dict], sm: int, require_serial: bool,
         errors.append(f"{kname}: --require-watchdog active with loop back-edge but no watchdog trap exit path found")
 
 
+def check_cuda_notes(data, by_name, sm, flags, errors):
+    """Validate ficshc's CUDA ELF v2 profile and return its per-entry API level."""
+    tool_name, compat_name = ".note.nv.tkinfo", ".nv.compat"
+    old, new = ".note.nv.cuver", ".note.nv.cuinfo"
+    if sm < 100:
+        if by_name.keys() & {tool_name, compat_name, old, new}:
+            errors.append("unexpected CUDA v2 metadata on pre-Blackwell SM")
+        return 120
+
+    suffix = "a" if flags & 8 else "f" if ".note.nv.family" in by_name else ""
+    target = f"sm_{sm}{suffix}"
+    cuver = sm in (100, 120) and suffix != "f"
+    api = 128 if cuver else 131
+    cu_name = old if cuver else new
+    if (new if cuver else old) in by_name:
+        errors.append(f"{target}: unexpected CUDA note, expected {cu_name}")
+    for name in (tool_name, compat_name, cu_name):
+        if name not in by_name:
+            errors.append(f"{target}: missing {name}")
+            return api
+
+    def section(name, kind, flags, link=0, info=0):
+        sec = by_name[name]
+        start, size = sec["sh_offset"], sec["sh_size"]
+        if (sec["sh_type"] != kind or sec["sh_flags"] != flags or sec["sh_align"] != 4
+                or sec["sh_link"] != link or sec["sh_info"] != info or sec["sh_entsize"]
+                or start % 4 or size % 4 or start + size > len(data)):
+            errors.append(f"{target}: invalid {name} section header")
+        return data[start:start + size]
+
+    def note(name, raw, kind):
+        if len(raw) < 24 or raw[:24] != struct.pack("<III12s", 12, len(raw) - 24, kind, b"NVIDIA Corp"):
+            errors.append(f"{target}: invalid {name} note header")
+        return raw[24:]
+
+    tk = note(tool_name, section(tool_name, 7, 0x02000000), 2000)
+    cu = note(cu_name, section(cu_name, 7, 0x01000040,
+                               by_name[tool_name]["idx"], by_name[compat_name]["idx"]), 1000)
+    compat = section(compat_name, 0x70000086, 0)
+
+    # The producer version is independent of the CUDA API. Check the string
+    # offsets and padding too, without tying this tool to one ficshc release.
+    strings = tk[24:]
+    version = re.match(rb"\x00ficshc\x00(\d+\.\d+\.\d+\.\d+)\x00", strings)
+    version_ok = False
+    if version:
+        build = b"FicshScript native SASS\x00"
+        expected = strings[:version.end()] + build + f"--gpu=nvidia:{target}\0".encode()
+        version_ok = (tk[:24] == struct.pack("<6I", 128 if cuver else 2, 0, 1, 8,
+                                              version.end(), version.end() + len(build))
+                      and strings == expected + bytes(-len(expected) % 4))
+    if not version_ok:
+        errors.append(f"{target}: malformed {tool_name} producer or target")
+
+    if cuver:
+        expected_cu = struct.pack("<HHII", 1, sm, 1, 1)
+        attrs = [(2, 2, 1), (5, 2, 5), (3, 2, 0), (6, 2, 1)]
+    else:
+        expected_cu = struct.pack("<HHI", 2, sm, api)
+        mask = {100: 9, 120: 0x50}.get(sm, 0)
+        attrs = [(9, 2, int(suffix == "a")), (2, 2, 1), (7, 3, 0x101), (3, 2, 0), (11, 4, [mask, 0])]
+    if cu != expected_cu:
+        errors.append(f"{target}: invalid {cu_name} payload")
+    if parse_nvinfo(compat, errors, compat_name) != attrs:
+        errors.append(f"{target}: invalid .nv.compat attributes")
+    return api
+
+
 def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
                  require_serial: bool, require_watchdog: bool, require_hmma: bool = False) -> list[str]:
     errors: list[str] = []
@@ -383,6 +451,8 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
             "sh_addr": sh[3], "sh_offset": sh[4], "sh_size": sh[5],
             "sh_link": sh[6], "sh_info": sh[7], "sh_align": sh[8], "sh_entsize": sh[9],
         })
+    if e_shstrndx >= len(shdrs):
+        return errors + ["invalid section name table index"]
     shstr_sec = shdrs[e_shstrndx]
     shstr = data[shstr_sec["sh_offset"]:shstr_sec["sh_offset"] + shstr_sec["sh_size"]]
     for s in shdrs:
@@ -398,6 +468,10 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
         if (sm < 100 or expect_qual in ("a", "base") or (e_flags & 8)
                 or family["sh_type"] != 7 or note != struct.pack("<III8sI", 7, 4, 1, b"NVIDIA", sm)):
             errors.append(f"sm_{sm} unexpected or malformed .note.nv.family")
+
+    if len(by_name) != len(shdrs):
+        errors.append("duplicate section names")
+    api = check_cuda_notes(data, by_name, sm, e_flags, errors)
 
     strtab_sec = by_name.get(".strtab")
     symtab_sec = by_name.get(".symtab")
@@ -417,14 +491,11 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
         return errors + ["missing module .nv.info (SHT_CUDA_INFO)"]
     mod_attrs = parse_nvinfo(data[mod_info_sec["sh_offset"]:mod_info_sec["sh_offset"] + mod_info_sec["sh_size"]], errors, ".nv.info")
     regcount_by_sym = {}
-    has_api_ver = False
     for attr, _fmt, val in mod_attrs:
         if attr == EIATTR_CUDA_API_VERSION:
-            has_api_ver = True
+            errors.append(".nv.info: EIATTR_CUDA_API_VERSION belongs on each kernel")
         elif attr == EIATTR_REGCOUNT:
             regcount_by_sym[val[0]] = val[1]
-    if not has_api_ver:
-        errors.append(".nv.info missing EIATTR_CUDA_API_VERSION")
 
     text_secs = [s for s in shdrs if s["name"].startswith(".text.")]
     if not text_secs:
@@ -455,6 +526,12 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
             errors.append(f"{kname}: missing .nv.constant0 or .nv.info section")
             continue
         kattrs = parse_nvinfo(data[kinfo["sh_offset"]:kinfo["sh_offset"] + kinfo["sh_size"]], errors, f".nv.info.{kname}")
+        if (kinfo["sh_type"] != SHT_CUDA_INFO or kinfo["sh_link"] != symtab_sec["idx"]
+                or kinfo["sh_info"] != tsec["idx"]):
+            errors.append(f"{kname}: invalid .nv.info section binding")
+        versions = [(fmt, val) for attr, fmt, val in kattrs if attr == EIATTR_CUDA_API_VERSION]
+        if versions != [(EIFMT_SVAL, [api])]:
+            errors.append(f"{kname}: expected one EIATTR_CUDA_API_VERSION SVAL of {api}")
         p_cbank = None
         cb_sz = None
         kparams = []

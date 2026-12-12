@@ -12,6 +12,7 @@ import core.mem_io
 import core.diag
 import emit.elf64_common
 import nv_sass.nv_targets
+import gpu_ir.asm_text
 
 when os == "linux" && arch == "x86_64" {
     import host.os_linux_x64
@@ -78,12 +79,88 @@ fn nv_add_prefixed(st: *Buf, pfx: *const u8, kname: *const u8, klen: i64) -> i64
     return off
 }
 
-fn nv_cubin_build_per_kern_info(kerns: *NvElfKernelDesc, k_cnt: i64, k_ibufs: *Buf, sm: i64) {
+// CUDA API level describes the ABI we emit, independently of the producer.
+// The original Blackwell targets use the 12.8 CUVER layout. Newer SMs
+// and family targets use the 13.1 CUINFO layout.
+fn nv_cubin_api(sm: i64, qual: i64) -> i64 {
+    if sm < 100 { return 120 }
+    if (sm == 100 || sm == 120) && qual != NV_QUAL_FAMILY_F { return 128 }
+    return 131
+}
+
+fn nv_note_header(b: *Buf, kind: i64, size: i64) {
+    buf_u32(b, 12); buf_u32(b, size); buf_u32(b, kind)
+    buf_cstr(b, "NVIDIA Corp") // ELF note namespace
+}
+
+fn nv_tool_note(b: *Buf, arch_idx: i64, qual: i64, api: i64) {
+    nv_note_header(b, 2000, 0)
+    if api == 128 { buf_u32(b, api) } else { buf_u32(b, 2) }
+    buf_u32(b, 0)
+    // Four byte offsets relative to the start of the string table.
+    let offsets = b.len
+    buf_zeros(b, 16)
+    let strings = b.len
+    buf_u8(b, 0)
+    buf_patch32(b, offsets, b.len - strings)
+    buf_cstr(b, "ficshc")
+    buf_patch32(b, offsets + 4, b.len - strings)
+    at_dec(b, FICSHC_VER_YEAR); at_cstr(b, "."); at_dec(b, FICSHC_VER_MAJOR)
+    at_cstr(b, "."); at_dec(b, FICSHC_VER_MINOR); at_cstr(b, "."); at_dec(b, FICSHC_VER_PATCH)
+    buf_u8(b, 0)
+    buf_patch32(b, offsets + 8, b.len - strings)
+    buf_cstr(b, "FicshScript native SASS")
+    buf_patch32(b, offsets + 12, b.len - strings)
+    var target: [16]u8
+    nv_format_target_name(arch_idx, qual, &target)
+    at_cstr(b, "--gpu=nvidia:"); buf_cstr(b, &target)
+    buf_align(b, 4)
+    buf_patch32(b, 4, b.len - 24)
+}
+
+fn nv_compat_bval(b: *Buf, attr: i64, value: i64) {
+    buf_u8(b, 2); buf_u8(b, attr); buf_u8(b, value); buf_u8(b, 0)
+}
+
+// Append CU descriptor followed by the compatibility TLVs for this SM.
+// These profiles follow the corresponding CUDA ELF v2 layouts, including
+// the extra compatibility mask for the 10.0 and 12.0 families in CUINFO.
+fn nv_cu_metadata(b: *Buf, sm: i64, qual: i64, api: i64) -> i64 {
+    if api == 128 {
+        nv_note_header(b, 1000, 12)
+        buf_u16(b, 1); buf_u16(b, sm); buf_u32(b, 1); buf_u32(b, 1)
+        let start = b.len
+        nv_compat_bval(b, 2, 1)
+        nv_compat_bval(b, 5, 5)
+        nv_compat_bval(b, 3, 0)
+        nv_compat_bval(b, 6, 1)
+        return start
+    }
+    nv_note_header(b, 1000, 8)
+    buf_u16(b, 2); buf_u16(b, sm); buf_u32(b, api)
+    let start = b.len
+    var accel = 0
+    if qual == NV_QUAL_ACCEL_A { accel = 1 }
+    nv_compat_bval(b, 9, accel)
+    nv_compat_bval(b, 2, 1)
+    nv_info_hval(b, 7, 0x101)
+    nv_compat_bval(b, 3, 0)
+    nv_info_sval_hdr(b, 11, 8)
+    var mask = 0
+    if sm == 100 { mask = 0x09 }
+    if sm == 120 { mask = 0x50 }
+    buf_u64(b, mask)
+    return start
+}
+
+fn nv_cubin_build_per_kern_info(kerns: *NvElfKernelDesc, k_cnt: i64, k_ibufs: *Buf, sm: i64, api: i64) {
     var ki: i64 = 0
     while ki < k_cnt {
         let kp = &kerns[ki]
         let b = &k_ibufs[ki]
         buf_init(b, 128 + kp.param_cnt * 16 + kp.exit_cnt * 4 + kp.ctaid_cnt * 4)
+        nv_info_sval_hdr(b, 0x37 /*EIATTR_CUDA_API_VERSION*/, 4)
+        buf_u32(b, api)
         let c0_sym = 1 + 2 * ki
         nv_info_sval_hdr(b, 0x0A /*EIATTR_PARAM_CBANK*/, 8)
         buf_u32(b, c0_sym); buf_u16(b, kp.param_base); buf_u16(b, kp.kernarg_size)
@@ -133,6 +210,7 @@ fn nv_cubin_build_per_kern_info(kerns: *NvElfKernelDesc, k_cnt: i64, k_ibufs: *B
 
 fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i64, out: *Buf) {
     let sm = NV_ARCH_TABLE[arch_idx].sm_num
+    let api = nv_cubin_api(sm, qual)
     let has_fam = (qual == NV_QUAL_FAMILY_F)
 
     var shstr: Buf; var strtab: Buf; var symtab: Buf; var mod_info: Buf; var fam_note: Buf
@@ -199,6 +277,22 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
         k_c0_stro[ki] = nv_add_prefixed(&strtab, ".nv.constant0.", kp.name_ptr, kp.name_len)
         ki += 1
     }
+    // Keep the v2 notes and compatibility table outside PT_LOAD.
+    let tk_idx = next_sh
+    var meta: Buf
+    var shn_tool = 0; var shn_cu = 0; var shn_compat = 0
+    var cu_off = 0; var compat_off = 0
+    if sm >= 100 {
+        next_sh += 3
+        shn_tool = shstr.len; buf_cstr(&shstr, ".note.nv.tkinfo")
+        shn_cu = shstr.len
+        if api == 128 { buf_cstr(&shstr, ".note.nv.cuver") } else { buf_cstr(&shstr, ".note.nv.cuinfo") }
+        shn_compat = shstr.len; buf_cstr(&shstr, ".nv.compat")
+        buf_init(&meta, 256)
+        nv_tool_note(&meta, arch_idx, qual, api)
+        cu_off = meta.len
+        compat_off = nv_cu_metadata(&meta, sm, qual, api)
+    }
     let shnum = next_sh
 
     // Populate .symtab: NULL(0), local section syms (c0 + text per kernel), then global kernel FUNC syms
@@ -218,8 +312,6 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
     }
 
     // Module .nv.info
-    nv_info_sval_hdr(&mod_info, 0x37 /*EIATTR_CUDA_API_VERSION*/, 4)
-    if sm >= 100 { buf_u32(&mod_info, 130) } else { buf_u32(&mod_info, 120) }
     ki = 0
     while ki < k_cnt {
         let sym_i = first_global + ki
@@ -234,7 +326,7 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
 
     // Per-kernel .nv.info.<k> buffers
     let k_ibufs = mmap_alloc_buf(k_cnt + 1, sizeof(Buf)) as *Buf
-    nv_cubin_build_per_kern_info(kerns, k_cnt, k_ibufs, sm)
+    nv_cubin_build_per_kern_info(kerns, k_cnt, k_ibufs, sm, api)
 
     // Compute file layout: 2 Phdrs (PT_PHDR, PT_LOAD covering alloc sections)
     let phnum: i64 = 2
@@ -249,6 +341,7 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
     var off_fnote: i64 = 0
     if has_fam { cur_off = align_up(cur_off, 4); off_fnote = cur_off; cur_off += fam_note.len }
 
+    let off_meta = cur_off; cur_off += meta.len
     var alloc_start: i64 = -1
     var alloc_end: i64 = 0
     ki = 0
@@ -291,6 +384,7 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
     buf_zeros(out, off_sym - out.len);   buf_bytes(out, symtab.data, symtab.len)
     buf_zeros(out, off_minfo - out.len); buf_bytes(out, mod_info.data, mod_info.len)
     if has_fam { buf_zeros(out, off_fnote - out.len); buf_bytes(out, fam_note.data, fam_note.len) }
+    if sm >= 100 { buf_bytes(out, meta.data, meta.len) }
     ki = 0
     while ki < k_cnt {
         buf_zeros(out, k_off_info[ki] - out.len); buf_bytes(out, k_ibufs[ki].data, k_ibufs[ki].len)
@@ -334,6 +428,17 @@ fn nv_emit_cubin_elf(kerns: *NvElfKernelDesc, k_cnt: i64, arch_idx: i64, qual: i
             elf_write_shdr_b(out, kp.local_bytes, 0, k_sh_text[ki], 16, 0)
         }
         ki += 1
+    }
+
+    if sm >= 100 {
+        elf_write_shdr_a(out, shn_tool, 7, 0x02000000, 0, off_meta)
+        elf_write_shdr_b(out, cu_off, 0, 0, 4, 0)
+        // SHF_INFO_LINK: sh_link selects TKINFO and sh_info selects COMPAT.
+        elf_write_shdr_a(out, shn_cu, 7, 0x01000040, 0, off_meta + cu_off)
+        elf_write_shdr_b(out, compat_off - cu_off, tk_idx, tk_idx + 2, 4, 0)
+        elf_write_shdr_a(out, shn_compat, 0x70000086, 0, 0, off_meta + compat_off)
+        elf_write_shdr_b(out, meta.len - compat_off, 0, 0, 4, 0)
+        buf_free_raw(&meta)
     }
 
     buf_patch64(out, 40, off_shdr)
