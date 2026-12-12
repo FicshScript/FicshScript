@@ -182,7 +182,7 @@ print(f"  ok: {checked} tests/gpu/*.fsc files passed --debug-gpu=verify on sm_89
 
 # Check SAXPY and SGEMM budgets & WAR/WAW scoreboards on sm_61/70/89/90
 for sm in ("sm_61", "sm_70", "sm_89", "sm_90"):
-    for name in ("p1a4_triple_oracle.fsc", "p1b_sgemm_tiled.fsc"):
+    for name in ("p1a4_triple_oracle.fsc", "p1b_sgemm_tiled.fsc", "f3_litmus.fsc", "cases/K12_ssbo_resolvable.fsc"):
         d = os.path.join(work, "budget", sm, name[:-4])
         os.makedirs(d, exist_ok=True)
         cp = subprocess.run([ficshc, "-O2", f"--gpu=nvidia:{sm}", "--debug-gpu=verify", "--gpu-emit-only", f"--gpu-emit-dir={d}",
@@ -193,11 +193,17 @@ for sm in ("sm_61", "sm_70", "sm_89", "sm_90"):
             _sm_num, ks = N.parse_cubin(cubin)
             check_cubin_war_waw(cubin)
             for kname, km in ks.items():
+                # H4: the trap records consume idx and len in each failure block. The intervals formerly
+                # covered unrelated blocks across diamonds and loops (hs_rlx 50, k_all 56 at -O2).
+                if kname in ("hs_rlx", "k_all"):
+                    assert rm[kname] <= 40, f"{kname} trap register budget exceeded on {sm}: {rm[kname]}"
+                if kname == "hs_rlx":
+                    assert km["local_bytes"] == 0, f"{kname} spilled on {sm}"
                 if kname.startswith("saxpy"):
                     assert rm[kname] <= 24 and km["local_bytes"] <= 32, f"saxpy budget exceeded on {sm}: regs={rm[kname]} local={km['local_bytes']}"
                 if kname == "sgemm_tiled_16x16":
                     assert rm[kname] <= 64 and km["local_bytes"] <= 48, f"sgemm budget exceeded on {sm}: regs={rm[kname]} local={km['local_bytes']}"
-print("  ok: SAXPY (<=24 regs, <=32B local), SGEMM (<=64 regs, <=48B local), and 0 WAR/WAW verified on sm_61..sm_90")
+print("  ok: SAXPY (<=24 regs, <=32B local), SGEMM (<=64 regs, <=48B local), trap intervals (<=40 regs), and 0 WAR/WAW verified on sm_61..sm_90")
 
 # Genuine >240-live-var spill + vote8 simulation under default high-VA + poison
 spill_src = os.path.join(work, "spill_vote8.fsc")
