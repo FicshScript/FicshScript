@@ -22,6 +22,13 @@ fn ballot(out: []global u32, a: []const global u32) {
     let x = a[i]
     out[i] = x ^ (@subgroup_ballot((x & 1u32) != 0u32) as u32)
 }
+@kernel(workgroup = [32, 1, 1])
+fn guarded(out: []global u32, a: []const global u32) {
+    let i = @global_id_x()
+    let x = a[i]
+    @barrier_workgroup()
+    out[i] = x
+}
 fn main() -> i64 { return 0 }
 EOF
 
@@ -68,6 +75,24 @@ def reject(bad, reason):
     errors = verify.verify_cubin(str(path), None, None, False, False)
     assert any(reason in e for e in errors), (reason, errors)
 
+
+for sm in sms:
+    if sm < 75:
+        continue
+    _, data = build(sm)
+    bad = bytearray(data)
+    for kernel in ("ballot", "guarded"):
+        _, off, size = sections(data)[".text." + kernel]
+        loads = []
+        for i in range(off, off + size, 16):
+            word = int.from_bytes(data[i:i+16], "little")
+            if word & 0xfff == 0x981:
+                assert word >> 64 & 7 == 0, (sm, kernel, hex(word))
+                loads.append(word >> 12 & 15)
+                bad[i + 8] |= 7
+        assert loads and any((p == 7) == (kernel == "ballot") for p in loads), (sm, kernel, loads)
+    reject(bad, "unexpected predicate operand")
+print("  ok: LDG has no extra predicate on ordinary or guarded loads")
 
 for serial in (False, True):
     for sm in sms:
