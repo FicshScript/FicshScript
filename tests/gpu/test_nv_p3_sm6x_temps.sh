@@ -73,6 +73,8 @@ tools, ficshc, src, work = sys.argv[1:5]
 sys.path.insert(0, tools)
 import run_gpu_isa_sim as R
 import sim_nv_cubin as N
+import verify_nv_cubin as V
+from pathlib import Path
 
 def read_cubin_regs(path):
     with open(path, "rb") as f:
@@ -88,6 +90,63 @@ def read_cubin_regs(path):
         if name.startswith(".text."):
             out[name[6:]] = (sh_info >> 24) & 0xFF
     return out
+
+
+# NV12: without traps these kernels previously put the CAS.64 tuple at
+# R10 (global) and R14 (shared). Both must start on a four-word boundary.
+probe = Path(work) / "tuple.fsc"
+probe.write_text("""
+@kernel(workgroup = [1, 1, 1])
+fn gc(buf: []global u64) {
+    let x = buf[0]
+    let y = buf[1]
+    buf[1] = @atomic_cas_val(&buf[0], x, y, relaxed, relaxed)
+}
+
+@kernel(workgroup = [1, 1, 1])
+fn sc(buf: []global u64) {
+    @shared var sh: [1]u64
+    let x = buf[0]
+    let y = buf[1]
+    sh[0] = x
+    buf[1] = @atomic_cas_val(&sh[0], x, y, relaxed, relaxed)
+    buf[0] = sh[0]
+}
+fn main() -> i64 { return 0 }
+""")
+
+def check_tuple(sm, sched):
+    obj = R.compile_gpu(ficshc, f"nvidia:sm_{sm}", str(probe), os.path.join(work, f"cas{sm}-{sched}"),
+                        ["--gpu-trap=off", f"--gpu-sched={sched}"], watchdog=False)
+    regs = read_cubin_regs(obj)
+    _, kernels = N.parse_cubin(obj)
+    for name, op in (("gc", 0xeef3), ("sc", 0xee50)):
+        ins, = [i for i in kernels[name]["insts"] if i["mnem"] == "ATOM.CAS"]
+        base = ins["s1"]
+        assert ins["w"] >> 48 == op and base % 4 == 0 and base + 4 <= regs[name], (name, ins, regs)
+        mem = R.make_mem("nvidia")
+        x, y = 0x100000001, 0x200000003
+        addr = mem.alloc(16, struct.pack("<QQ", x, y))
+        R.run_bin("nvidia", obj, name, (1, 1, 1), (1, 1, 1), mem, R.pack_slice(addr, 2))
+        assert mem.read_bytes(addr, 16) == struct.pack("<QQ", y, x)
+
+        # Keep pair alignment but break quad alignment, as on the failing SM61.
+        bad = Path(work) / "bad.cubin"
+        word = ins["w"]
+        bad.write_bytes(Path(obj).read_bytes().replace(struct.pack("<Q", word), struct.pack("<Q", word ^ (2 << 20)), 1))
+        errors = V.verify_cubin(str(bad), sm, None, False, False)
+        assert any("misaligned Pascal CAS" in err for err in errors), errors
+        try:
+            N.parse_cubin(str(bad))
+        except N.SimError as err:
+            assert "misaligned Pascal CAS" in str(err), err
+        else:
+            raise AssertionError(f"SM{sm} {name} accepted a misaligned CAS tuple")
+
+for sm in (61, 60, 62):
+    for sched in ("safe", "serial"):
+        check_tuple(sm, sched)
+print("  ok: Pascal global and shared CAS.64 source quads are aligned and in range")
 
 cubin = R.compile_gpu(ficshc, "nvidia:sm_61", src, os.path.join(work, "sm_61"))
 _sm, ks = N.parse_cubin(cubin)
