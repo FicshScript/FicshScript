@@ -131,6 +131,7 @@ SUITE=(
     "f3-spv-phi-split:$ROOT/tests/gpu/test_f3_spv_phi_split.sh $FICSHC"
     "h1-nv-poison-guard:$ROOT/tests/gpu/test_h1_nv_poison_guard.sh $FICSHC"
     "h2-trap-record:$ROOT/tests/gpu/test_h2_trap_record.sh $FICSHC"
+    "i1-strict:$ROOT/tests/gpu/test_i1_strict.sh $FICSHC"
     "h2b-nv-spill:$ROOT/tests/gpu/test_h2b_nv_spill.sh $FICSHC"
     "k17-nv-simd:$ROOT/tests/gpu/test_k17_nv_simd.sh $FICSHC"
     "k18-nv-sqrt:$ROOT/tests/gpu/test_k18_nv_sqrt.sh $FICSHC"
