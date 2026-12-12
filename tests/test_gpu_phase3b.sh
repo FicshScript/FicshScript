@@ -362,7 +362,9 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
 @export fn cuCtxSetCurrent(ctx: u64) -> i32 { return 0i32 }
 @export fn cuStreamCreate(pstr: *u64, flags: u32) -> i32 { *pstr = 0x202u64; return 0i32 }
 @export fn cuStreamDestroy_v2(str: u64) -> i32 { return 0i32 }
-@export fn cuStreamSynchronize(str: u64) -> i32 { return 0i32 }
+var g_sync_rc: i32 = 0i32
+var g_query_rc: i32 = 0i32
+@export fn cuStreamSynchronize(str: u64) -> i32 { return g_sync_rc }
 
 @export @allow(mem_all) fn cuMemAlloc_v2(dptr: *u64, sz: u64) -> i32 {
     var asz: i64 = sz as i64
@@ -449,6 +451,7 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
         return 0i32
     }
     mc_log("LOAD_PTX\n")
+    if mc_env_i64("MOCK_CU_REJECT_PTX", 0) != 0 { return 218i32 }
     *pmod = 0x3002u64
     return 0i32
 }
@@ -464,6 +467,7 @@ fn mc_log_u32(pfx: *const u8, val: u32) {
     mc_log("GET_FN=")
     mc_log(name)
     mc_log("\n")
+    if mc_env_i64("MOCK_CU_NO_FUNCTION", 0) != 0 { return 500i32 }
     *pfn = 0x4001u64
     return 0i32
 }
@@ -504,6 +508,11 @@ fn mc_log_geom(gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32) {
     smem: u32, stream: u64,
     kparams: **void, extra: **void
 ) -> i32 {
+    let launch_rc = mc_env_i64("MOCK_CU_LAUNCH", 0)
+    if launch_rc != 0 { return launch_rc as i32 }
+    // Arm failures after launch so a pre-launch trap clear still succeeds.
+    g_sync_rc = mc_env_i64("MOCK_CU_SYNC", 0) as i32
+    g_query_rc = mc_env_i64("MOCK_CU_STREAM", 0) as i32
     if extra == null { return 1i32 }
     if (extra[0] as i64) != 1 || (extra[2] as i64) != 2 || extra[4] != null { return 1i32 }
     let ka_ptr = extra[1] as *const u8
@@ -892,6 +901,68 @@ for be in nvidia-ptx nvidia; do
     if [ "$rc" != 0 ]; then echo "FAIL: $be mock_nv_args exited $rc" >&2; exit 1; fi
 done
 echo "  ok: exact CUDA argument bytes (PTX and SASS, padded host pack, small scalars, trap and geometry)"
+
+# NV6: report the failed driver call before a later gpu_free trap. Keep the
+# original mock above on the legacy synchronous path, then add query support.
+"$FICSHC" -O2 --gpu=nvidia:sm_89 "$ROOT/tests/gpu/j1_wd.fsc" -o "$TMP/mock_nv_wait"
+nv_diag() {
+    local want=$1 app=$2 rc=0
+    shift 2
+    env LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia FICSH_GPU_DEBUG=1 FICSH_GPU_NV_PREFER_PTX=0 \
+        MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 MOCK_CU_LOG_FILE="$TMP/log_diag" "$@" "$TMP/$app" >"$TMP/diag" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ]; then cat "$TMP/diag"; echo "FAIL: $app exited $rc, expected $want"; exit 1; fi
+}
+nv_no_fallback() {
+    if grep -i 'using.*PTX' "$TMP/diag"; then echo "FAIL: spurious PTX fallback"; exit 1; fi
+}
+nv_diag 2 mock_nv_wait MOCK_CU_REJECT_ELF=1
+nv_no_fallback
+grep -Fq 'cuModuleLoadData failed CUDA status=200 format=cubin target=sm_89 kernel=runaway' "$TMP/diag"
+nv_diag 0 mock_nv_app MOCK_CU_REJECT_ELF=1 MOCK_CU_MAJOR=12 MOCK_CU_MINOR=1
+grep -Fq 'cuModuleLoadData failed CUDA status=200 format=cubin target=sm_120f kernel=mock_vec_add_k' "$TMP/diag"
+grep -Fq 'using PTX fallback format=PTX target=sm_120 kernel=mock_vec_add_k' "$TMP/diag"
+nv_diag 7 mock_nv_app MOCK_CU_REJECT_ELF=1 MOCK_CU_REJECT_PTX=1
+nv_no_fallback
+grep -Fq 'cuModuleLoadData failed CUDA status=200 format=cubin target=sm_89 kernel=mock_vec_add_k' "$TMP/diag"
+grep -Fq 'cuModuleLoadDataEx failed CUDA status=218 format=PTX target=sm_80 kernel=mock_vec_add_k' "$TMP/diag"
+nv_diag 7 mock_nv_app MOCK_CU_REJECT_ELF=1 MOCK_CU_NO_FUNCTION=1
+nv_no_fallback
+grep -Fq 'cuModuleGetFunction failed CUDA status=500 format=PTX target=sm_80 kernel=mock_vec_add_k' "$TMP/diag"
+nv_diag 7 mock_nv_app MOCK_CU_LAUNCH=719 FICSH_GPU_NV_PREFER_PTX=1
+nv_no_fallback
+grep -Fq "cuLaunchKernel failed CUDA status=719 format=PTX target=sm_80 kernel=mock_vec_add_k" "$TMP/diag"
+nv_diag 2 mock_nv_wait MOCK_CU_LAUNCH=719
+grep -Fq 'cuLaunchKernel failed CUDA status=719 format=cubin target=sm_89 kernel=runaway' "$TMP/diag"
+nv_diag 2 mock_nv_wait MOCK_CU_LAUNCH=701
+grep -Fq 'cuLaunchKernel failed CUDA status=701 format=cubin target=sm_89 kernel=runaway' "$TMP/diag"
+grep -Fq 'launch rc=-6' "$TMP/diag"
+
+nv_wait_failure() {
+    local api=$1
+    shift
+    nv_diag 134 mock_nv_wait FICSH_GPU_DEBUG=0 "$@"
+    grep -Fq 'launch rc=0' "$TMP/diag"
+    grep -Fq 'wait rc=-3' "$TMP/diag"
+    grep -Fq 'gpu_free: buffer is still in flight' "$TMP/diag"
+    sed '/wait rc=-3/,$d' "$TMP/diag" | grep -Fq "$api failed CUDA status=700 format=cubin target=sm_89 kernel=runaway"
+}
+nv_wait_failure cuStreamSynchronize MOCK_CU_SYNC=700
+cat >> "$TMP/mock_cuda.fsc" << 'EOF'
+@export fn cuStreamQuery(stream: u64) -> i32 { return g_query_rc }
+@export fn cuEventCreate(event: *u64, flags: u32) -> i32 { *event = 101u64; return 0i32 }
+@export fn cuEventDestroy_v2(event: u64) -> i32 { return 0i32 }
+@export @allow(mem_all) fn cuEventRecord(event: u64, stream: u64) -> i32 {
+    return mc_env_i64("MOCK_CU_RECORD", 0) as i32
+}
+@export @allow(mem_all) fn cuEventQuery(event: u64) -> i32 {
+    return mc_env_i64("MOCK_CU_EVENT", 0) as i32
+}
+EOF
+"$FICSHC" -O2 --shared --soname libcuda.so.1 "$TMP/mock_cuda.fsc" -o "$TMP/libcuda.so.1"
+nv_wait_failure cuEventQuery MOCK_CU_EVENT=700
+nv_wait_failure cuStreamQuery MOCK_CU_RECORD=400 MOCK_CU_STREAM=700
+grep -Fq 'cuEventRecord failed CUDA status=400 format=cubin target=sm_89 kernel=runaway' "$TMP/diag"
+echo "  ok: CUDA module selection, launch and asynchronous failure reporting"
 
 echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134, K3 geom, K4-rt limits/opt-in) verified"
 
