@@ -26,6 +26,7 @@ import glob, os, struct, subprocess, sys
 root, ficshc, work = sys.argv[1:4]
 sys.path.insert(0, os.path.join(root, "tools"))
 import sim_nv_cubin as N
+import verify_nv_cubin as V
 import run_gpu_isa_sim as R
 
 def read_cubin_regs(path):
@@ -36,11 +37,24 @@ def read_cubin_regs(path):
     str_off, str_sz = struct.unpack_from("<QQ", data, e_shoff + e_shstrndx * e_shentsize + 24)
     strtab = data[str_off:str_off + str_sz]
     out = {}
+    counts = {}
+    symbol = {}
     for i in range(e_shnum):
-        sh_name, _, _, _, _, _, _, sh_info = struct.unpack_from("<IIQQQQII", data, e_shoff + i * e_shentsize)
+        sh_name, _, _, _, off, size, _, sh_info = struct.unpack_from("<IIQQQQII", data, e_shoff + i * e_shentsize)
         name = strtab[sh_name:strtab.find(b"\x00", sh_name)].decode("ascii", "replace")
         if name.startswith(".text."):
-            out[name[6:]] = (sh_info >> 24) & 0xFF
+            symbol[name[6:]] = sh_info & 0xffffff
+            out[name[6:]] = sh_info >> 24
+        elif name == ".nv.info":
+            errors = []
+            for attr, _, val in V.parse_nvinfo(data[off:off+size], errors, name):
+                if attr == V.EIATTR_REGCOUNT:
+                    counts[val[0]] = val[1]
+            assert not errors, errors
+    sm = data[49] if data[7] == 0x41 else data[48]
+    for name, sym in symbol.items():
+        assert 1 <= counts[sym] <= 255 and out[name] == (counts[sym] if sm < 90 else 0)
+        out[name] = counts[sym]
     return out
 
 def check_cubin_war_waw(path):

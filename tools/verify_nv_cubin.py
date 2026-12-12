@@ -46,6 +46,7 @@ EIATTR_EXIT_INSTR_OFFSETS = 0x1C
 EIATTR_S2RCTAID_INSTR_OFFSETS = 0x1D
 EIATTR_CRS_STACK_SIZE = 0x1E
 EIATTR_REGCOUNT = 0x2F
+EIATTR_NUM_BARRIERS = 0x4C
 EIATTR_CUDA_API_VERSION = 0x37
 EIATTR_PARAM_CBANK = 0x0A
 
@@ -439,9 +440,12 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
             continue
         if (ksym["other"] & STO_CUDA_ENTRY) == 0:
             errors.append(f"{kname}: symbol missing STO_CUDA_ENTRY (0x10)")
-        sh_regs = (tsec["sh_info"] >> 24) & 0xFF
-        if regcount_by_sym.get(ksym["idx"]) != sh_regs:
-            errors.append(f"{kname}: .text sh_info>>24 ({sh_regs}) != EIATTR_REGCOUNT ({regcount_by_sym.get(ksym['idx'])})")
+        regs = regcount_by_sym.get(ksym["idx"], 0)
+        if not 1 <= regs <= 255:
+            errors.append(f"{kname}: missing or invalid EIATTR_REGCOUNT ({regs})")
+        expected_info = ksym["idx"] | ((regs << 24) if sm < 90 else 0)
+        if tsec["sh_info"] != expected_info:
+            errors.append(f"{kname}: .text sh_info {tsec['sh_info']:#x} != expected {expected_info:#x}")
 
         # Validate .nv.constant0.<k> and .nv.info.<k>
         c0 = by_name.get(f".nv.constant0.{kname}")
@@ -491,6 +495,13 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
 
         code = data[tsec["sh_offset"]:tsec["sh_offset"] + tsec["sh_size"]]
         insts = decode_sm6x_text(code, sm, errors) if sm < 70 else decode_sm70_text(code, sm, errors)
+        # The backend emits only BAR.SYNC 0, so multiple uses share one resource.
+        count = int(any(i["mnem"] == "BAR.SYNC" for i in insts))
+        bars = [(fmt, val) for attr, fmt, val in kattrs if attr == EIATTR_NUM_BARRIERS]
+        if bits(tsec["sh_flags"], 20, 5) != (count if sm < 100 else 0):
+            errors.append(f"{kname}: SHF_BARRIERS does not match CTA barriers")
+        if bars != ([(EIFMT_BVAL, count)] if sm >= 100 and count else []):
+            errors.append(f"{kname}: EIATTR_NUM_BARRIERS does not match CTA barriers")
         dec_exits = {i["pc"] for i in insts if i["mnem"] == "EXIT"}
         dec_ctaids = {i["pc"] for i in insts if i["mnem"] == "S2R" and i["sr_id"] in (0x25, 0x26, 0x27)}
 
