@@ -55,6 +55,16 @@ fn product(out: *global u64, a: *global u64) {
     let y = a[1]
     out[2] = x * y
 }
+@kernel(workgroup = [32, 1, 1])
+fn doubles(buf: []global f64) {
+    let i = @local_id_x()
+    let a = buf[i]
+    let b = buf[32u32 + i]
+    let x = a + b
+    let y = x * b
+    let z = @fma(y, b, a)
+    buf[i] = @subgroup_add(z + y)
+}
 fn main() -> i64 { return 0 }
 EOF
 
@@ -68,6 +78,7 @@ from pathlib import Path
 root, cc, work = sys.argv[1:]
 sys.path.insert(0, root + "/tools")
 from sim_nv_cubin import decode_cubin_insts
+from verify_nv_cubin import decode_sm6x_text
 
 
 def kernels(data):
@@ -198,7 +209,30 @@ def check_pascal(code, sm, expected):
         assert expected <= seen, (sm, expected, seen)
 
 
-for sm in (61, 89, 70, 75, 80, 90, 100, 120):
+def check_gp100(code, serial):
+    # The P100 read stale sums at the MOV following a shuffle-pair DADD.
+    # Check the arithmetic chain too, preserving the write scoreboards.
+    expected = {"DADD", "DMUL", "DFMA"}
+    seen = set()
+    for ins in decode(code, 60):
+        op = ins["mnem"]
+        if op not in expected:
+            continue
+        assert ins["stall"] >= (15 if serial else 14), (op, hex(ins["pc"]), ins["stall"])
+        assert ins["wr"] < 6, (op, ins["wr"])
+        if op not in seen:
+            for control in (0x16, 0x1e):
+                errors = []
+                decode_sm6x_text(mutate(code, ins, 31, control), 60, errors)
+                assert any(f"unsafe GP100 {op} control" in e for e in errors), errors
+            seen.add(op)
+    assert seen == expected, seen
+    errors = []
+    decode_sm6x_text(code, 60, errors)
+    assert not errors, errors
+
+
+for sm in (60, 61, 89, 70, 75, 80, 90, 100, 120):
     for serial in (False, True):
         path = Path(work) / "deps.cubin"
         cmd = [cc, "-O2", "--gpu-emit-only", "--gpu-trap=off", f"--gpu=nvidia:sm_{sm}"]
@@ -206,6 +240,8 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
             cmd.append("--gpu-sched=serial")
         subprocess.run(cmd + [work + "/deps.fsc", "-o", str(path)], check=True)
         text = dict(kernels(path.read_bytes()))
+        if sm == 60:
+            check_gp100(text["doubles"], serial)
         if sm < 70:
             check_pascal(text["cas"], sm, set() if serial else {"CAS input", "CAS scratch"})
             check_pascal(text["product"], sm, set() if serial else {"XMAD input"})
@@ -219,5 +255,5 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
             _, missing = readers(decode(bad, sm), sm)
             assert bin(missing).count("1") == 2, (sm, hex(missing))
 print("  ok: Pascal CAS and XMAD expansion waits and mutations")
-print("  ok: 8 SMs, serial and default issue gaps, predicate users, overlapping readers and mutations")
+print("  ok: 9 SMs, serial and default issue gaps, predicate users, overlapping readers and mutations")
 PYTHON
