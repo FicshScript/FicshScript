@@ -323,8 +323,19 @@ def eval_mufu(subop: int, fa: float) -> float:
     if subop == 2: return 2.0 ** fa
     if subop == 3: return math.log2(fa) if fa > 0 else math.nan
     if subop == 4: return math.copysign(math.inf, fa) if fa == 0.0 else 1.0 / fa
-    if subop == 5: return math.inf if fa == 0.0 else (math.nan if fa < 0 else 1.0 / math.sqrt(fa))
-    if subop == 8: return math.nan if fa < 0 else math.sqrt(fa)
+    if subop in (5, 8):
+        if fa < 0 or math.isnan(fa):
+            return math.nan
+        if fa == 0:
+            return math.copysign(math.inf, fa) if subop == 5 else fa
+        exact = 1.0 / math.sqrt(fa) if subop == 5 else math.sqrt(fa)
+        # Stress the correction steps with the other bracketing f32 (up to
+        # one ulp error). This models an estimate, not a specific SM's table.
+        u = f32_to_u32(exact)
+        rounded = u32_to_f32(u)
+        if rounded == exact or os.getenv("FICSH_SIM_NV_TRANS") == "exact":
+            return rounded
+        return u32_to_f32(u + (1 if rounded < exact else -1))
     raise SimError(f"unsupported MUFU subop {subop}")
 
 
