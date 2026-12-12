@@ -20,8 +20,8 @@ Every kernel runs on 2 workgroups of 64 lanes, with a bounds check that fails in
   verify   every NVIDIA kernel passes the backend's MIR verifier (--debug-gpu=verify) and tools/verify_nv_cubin.py.
 
 An unguarded access faults in the simulators (an address outside every allocation, @shared/local memory outside the
-kernel's variables) or changes memory next to the buffer. The AMD runs (sim_amd_hsaco.py) cover the cases whose
-result does not depend on the value a poisoned load gives: AMD masks the access off and keeps the register's old value.
+kernel's variables) or changes memory next to the buffer. AMD gfx1101 also runs the three wave32 subgroup
+sums so a skipped global or shared load that leaks a stale register value changes the output.
 """
 
 import glob
@@ -43,13 +43,14 @@ SENT64 = 0xEEEEEEEEEEEEEEEE
 GUARD = 0x5A5A5A5A
 NL = 128   # 2 workgroups x 64 lanes
 WG = 64
-SG = 32    # NVIDIA warp; AMD runs below use wave32 targets only for the subgroup-free cases
+SG = 32    # NVIDIA warp and gfx1101 wave32 for subgroup sums
 NGUARD = 32
 
 NV_TARGETS = ["sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90", "sm_120"]
 PTX_TARGETS = ["sm_70", "sm_89"]
 AMD_TARGETS = ["gfx1101", "gfx942"]
 AMD_CASES = ("h1_atom_g", "h1_atom_s", "h1_atom_ls", "h1_struct", "h1_struct_st", "h1_order", "h1_order_st", "h1_coop")
+AMD_WAVE32 = ("h1_ld_g", "h1_ld_g64", "h1_ld_s")
 COOP = ("h1_coop", "h1_coop_part")
 
 
@@ -364,6 +365,8 @@ def check_target(ficshc, backend, tgt, opt, work, inc, src):
     probs = []
     obj, listings, regs = compile_all(ficshc, backend, tgt, opt, os.path.join(work, f"{backend}_{tgt}{opt}"), inc, src)
     names = [c[0] for c in CASES] if backend != "amd" else list(AMD_CASES)
+    if backend == "amd" and tgt == "gfx1101":
+        names.extend(AMD_WAVE32)
     for kn, build, _s in CASES:
         if kn not in names:
             continue
@@ -425,7 +428,8 @@ def main():
                 print(f"regs {key[0]}:{key[1]} {key[2]} " + " ".join(f"{k}={v}" for k, v in sorted(regs[key].items())))
     for p in probs:
         print("FAIL: " + p, file=sys.stderr)
-    nk = sum(len(AMD_CASES) if be == "amd" else len(CASES) for be, _t, _o in jobs())
+    nk = sum(len(AMD_CASES) + (len(AMD_WAVE32) if t == "gfx1101" else 0) if be == "amd"
+             else len(CASES) for be, t, _o in jobs())
     if probs:
         print(f"FAIL: {len(probs)} problem(s) in {nk} kernel runs", file=sys.stderr)
         return 1

@@ -15,7 +15,7 @@
 #   1. tools/sim_nv_ptx.py --self-test (the PTX interpreter: @shared/local memory, atomics, warp collectives).
 #   2. tests/gpu/h1_poison.fsc (12 kernels, tests/gpu/h1_poison_lib.py has the inputs and the exact memory) on
 #      sm_61/70/75/80/86/89/90/120 (sim_nv_cubin.py: registers start poisoned, buffers at high addresses) and PTX
-#      sm_70/89 (sim_nv_ptx.py) at -O0/-O2, and the cases that do not depend on the value of a poisoned load on AMD
+#      sm_70/89 (sim_nv_ptx.py) at -O0/-O2, and AMD (including the wave32 subgroup sums on gfx1101)
 #      gfx1101/gfx942 (sim_amd_hsaco.py): output memory and the guard words after it exact, trap record exact, every
 #      global/@shared access predicated (SASS listing, PTX), --debug-gpu=verify and verify_nv_cubin.py clean.
 
