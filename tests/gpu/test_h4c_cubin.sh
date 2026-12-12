@@ -76,6 +76,33 @@ def reject(bad, reason):
     assert any(reason in e for e in errors), (reason, errors)
 
 
+for sm in sms:
+    _, data = build(sm)
+    hdrs = sections(data)
+    _, syms, sym_size = hdrs[".symtab"]
+    for kernel, count in (("guarded", 1), ("ballot", 0)):
+        head, _, _ = hdrs[".text." + kernel]
+        flags, = struct.unpack_from("<Q", data, head + 8)
+        info, = struct.unpack_from("<I", data, head + 44)
+        assert flags == 6 | ((count << 20) if sm < 100 else 0), (sm, kernel, hex(flags))
+        sym = info & 0xffffff
+        assert 0 < sym < sym_size // 24, (sm, kernel, hex(info))
+        assert data[syms + sym * 24 + 4] == 0x12
+        assert (info >> 24 > 0) == (sm < 90)
+        bad = bytearray(data)
+        bad[head + 44] ^= 1
+        reject(bad, ".text sh_info")
+        bad = bytearray(data)
+        if sm >= 100 and count:
+            _, off, size = hdrs[".nv.info." + kernel]
+            pos = data.index(bytes((2, 0x4c, 1, 0)), off, off + size)
+            bad[pos + 2] = 2
+            reject(bad, "EIATTR_NUM_BARRIERS")
+        else:
+            bad[head + 10] ^= 16
+            reject(bad, "SHF_BARRIERS")
+print("  ok: kernel symbol indices, CTA barriers and register metadata")
+
 for sm in reversed(sms):
     suffixes = ("", "a", "f") if sm >= 100 else ("", "a") if sm == 90 else ("",)
     for suffix in suffixes:
