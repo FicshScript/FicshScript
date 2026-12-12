@@ -69,6 +69,12 @@ struct AmdLoopScope {
     entry_sel_depth: i64,
 }
 
+// Register requirements only grow. Guarded results can differ even for a
+// uniform IR value, so a scalar branch must consult the healthy lanes.
+const AMD_VAL_SCALAR = 0u8
+const AMD_VAL_VECTOR = 1u8
+const AMD_VAL_GUARDED = 2u8
+
 struct AmdIselCtx {
     fi: i64,
     f: *GpuMirFn,
@@ -80,7 +86,8 @@ struct AmdIselCtx {
     vtid_cnt: i64,
 
     vreg_mir: *i64,
-    vreg_is_unif: *u8,
+    vreg_class: *u8,
+    s_entry_exec: i64,
     vreg_tid: *i64,
 
     slot_off: *i64,
@@ -1148,7 +1155,7 @@ fn isel_poison_zero(ctx: *AmdIselCtx, bb: i64, save: i64, dst: i64, tid: i64) {
     if save < 0 || dst < 0 { return }
     let f = ctx.f
     let dv = ctx.vreg_mir[dst]
-    if !grc_is_vgpr(f.vregs[dv].rc) { return }
+    if !grc_is_vgpr(f.vregs[dv].rc) { gpu_ice("AMD backend", ctx.fi, "guarded memory result needs a per-lane register") }
     let ok = gmir_new_vreg(f, GRC_LANEMASK)
     isel_emit_vop3_safe(f, bb, AmdOp.V_CMP_EQ_U32, ok, 0, GOP_VREG, ctx.v_poison, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
     var w: i64 = 0
@@ -4503,6 +4510,39 @@ fn isel_arm_entry(ctx: *AmdIselCtx, tgt: i64) -> i64 {
     return pre
 }
 
+// Only the healthy lanes of a guarded uniform condition must agree. Test
+// their votes without narrowing EXEC: the other lanes still reach barriers.
+// With no healthy work-item left in the wave, end it as for the watchdog.
+// Compare with the entry mask so an all-poisoned divergent arm cannot retire
+// its healthy siblings, and so a partial final wave can still retire.
+fn isel_guarded_uniform_cond(ctx: *AmdIselCtx, bb_p: *i64, cond: i64, leave_if_true: bool) -> i64 {
+    let f = ctx.f
+    let bb = *bb_p
+    let bad = isel_emit_v_cmp_mask(f, bb, ctx.v_poison)
+    let done = gmir_new_bb(f)
+    let cont = gmir_new_bb(f)
+    gmir_add_succ(f, bb, done)
+    gmir_add_succ(f, bb, cont)
+    isel_emit2(f, bb, isel_op_s_cmp_eq_mask(f), GOP_NONE, -1, 0, GOP_VREG, bad, 0, GOP_VREG, ctx.s_entry_exec, 0, 0, 0)
+    isel_emit1(f, bb, AmdOp.S_CBRANCH_SCC1, GOP_NONE, -1, 0, GOP_NONE, 0, 0, done, 0)
+    isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, cont, 0)
+    isel_emit1(f, done, AmdOp.S_ENDPGM, GOP_NONE, -1, 0, GOP_NONE, 0, 0, 0, 0)
+    *bb_p = cont
+
+    // If only the current arm is poisoned, a loop must choose its exit.
+    var cmp = AmdOp.V_CMP_NE_U32
+    var test = isel_op_s_cmp_lg_mask(f)
+    if leave_if_true { cmp = AmdOp.V_CMP_EQ_U32; test = isel_op_s_cmp_eq_mask(f) }
+    let votes = gmir_new_vreg(f, GRC_LANEMASK)
+    isel_emit_vop3_safe(f, cont, cmp, votes, 0, GOP_VREG, cond, 0, GOP_IMM, 0, 0, GOP_NONE, 0, 0, 0)
+    let good = gmir_new_vreg(f, GRC_LANEMASK)
+    isel_emit_sop2_safe(f, cont, isel_op_s_andn2_mask(f), good, 0, GOP_VREG, votes, 0, GOP_VREG, bad, 0)
+    let result = gmir_new_vreg(f, GRC_SGPR)
+    isel_emit2(f, cont, test, GOP_NONE, -1, 0, GOP_VREG, good, 0, GOP_IMM, 0, 0, 0, 0)
+    isel_emit2(f, cont, AmdOp.S_CSELECT_B32, GOP_VREG, result, 0, GOP_IMM, 1, 0, GOP_IMM, 0, 0, 0, 0)
+    return result
+}
+
 fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     if ir_bb < 0 || ir_bb >= g_gcfg_bb_cnt || ir_bb == stop_bb { return }
     if ctx.bb_visited[ir_bb] != 0u8 { return }
@@ -4640,7 +4680,11 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
         true_bb = br_tgt; false_bb = fall_bb
     }
 
-    let cond_vr = ctx.vreg_mir[term.a]
+    var cond_vr = ctx.vreg_mir[term.a]
+    if top == IROp.GpuBrUniform && ctx.vreg_class[term.a] == AMD_VAL_GUARDED {
+        cond_vr = isel_guarded_uniform_cond(ctx, &cur_bb, cond_vr, true_bb == loop_merge)
+        ctx.bb_exit_mir[ir_bb] = cur_bb
+    }
 
     if loop_merge >= 0 && loop_cont >= 0 {
         // Loop Header!
@@ -4918,7 +4962,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
 
     let vc_sz = vc + 16
     ctx.vreg_mir        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
-    ctx.vreg_is_unif    = mmap_alloc_buf(vc_sz, sizeof(u8))
+    ctx.vreg_class    = mmap_alloc_buf(vc_sz, sizeof(u8))
     ctx.vreg_tid        = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
     ctx.vreg_def_bb     = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
     ctx.vreg_def_cnt    = mmap_alloc_buf(vc_sz, sizeof(i64)) as *i64
@@ -5016,14 +5060,14 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     ctx.bb_is_loop_hdr   = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
     ctx.bb_phis_done     = mmap_alloc_buf(bb_cnt + 4, sizeof(u8))
 
-    // Allocate one GpuMirVReg per IR vreg & track tid/uniformity
+    // Start from the IR uniformity proof. Register selection also needs the access guards below.
     var v: i64 = 0
     while v < vc {
         ctx.vreg_tid[v] = TID_I64
         if v < m.vtid_cnt && g_gpu_vreg_tid != null { ctx.vreg_tid[v] = g_gpu_vreg_tid[m.vtid_start + v] }
-        ctx.vreg_is_unif[v] = 0u8
+        ctx.vreg_class[v] = AMD_VAL_VECTOR
         if v < m.div_cnt && g_gpu_vreg_div != null && g_gpu_vreg_div[m.div_start + v] <= (DIV_WG_UNIFORM as u8) {
-            ctx.vreg_is_unif[v] = 1u8
+            ctx.vreg_class[v] = AMD_VAL_SCALAR
         }
         ctx.vloc_is_scratch[v] = 0u8
         ctx.vloc_is_lds[v] = 0u8
@@ -5031,42 +5075,6 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
         v += 1
     }
     gpu_karg_find(&ctx.karg, fi, false)
-    // Retain G5's VGPR destinations for aggregate fields and their consumers. Promoting these
-    // to SGPRs raises gfx9 scratch pressure and breaks uniform SIMD splats on gfx1101.
-    // Branch and barrier analysis still use the full divergence proof.
-    var changed = true
-    while changed {
-        changed = false
-        var k: i64 = 0
-        while k < cnt {
-            let ins = &g_ir[start + k]
-            let d = ins.dst
-            k += 1
-            if d < 0 || d >= vc || ctx.vreg_is_unif[d] == 0u8 || !inst_has_vreg_dst(ins.op) { continue }
-            var off: i64 = 0
-            var vec = gpu_karg_load(&ctx.karg, ins, &off) >= 0
-            if ins.op == IROp.GpuPhi {
-                for pi in 0..ins.aux {
-                    let pv = g_gpu_phi_args[ins.imm + pi].val_vreg
-                    if pv >= 0 && pv < vc && ctx.vreg_is_unif[pv] == 0u8 { vec = true }
-                }
-            } else {
-                if ins.a >= 0 && ins.a < vc && ctx.vreg_is_unif[ins.a] == 0u8 { vec = true }
-                if ins.b >= 0 && ins.b < vc && ctx.vreg_is_unif[ins.b] == 0u8 { vec = true }
-                if inst_uses_aux_vreg(ins) && ins.aux >= 0 && ins.aux < vc && ctx.vreg_is_unif[ins.aux] == 0u8 { vec = true }
-            }
-            if vec { ctx.vreg_is_unif[d] = 0u8; changed = true }
-        }
-    }
-
-    // Any vreg written by CNDMASK at divergent merge or VOP3 div/rem result must be VGPR; mark GpuPhi dst uniform only if all args & bb unif
-    v = 0
-    while v < vc {
-        let rc = isel_tid_rc(ctx.vreg_tid[v], ctx.vreg_is_unif[v] != 0u8)
-        ctx.vreg_mir[v] = gmir_new_vreg(f, rc)
-        v += 1
-    }
-
     // Scan IR for barriers, active traps, loops/div, and subgroup lane usage; split LocalSlot layout into LDS vs scratch
     var has_wg_barrier: bool = false
     var has_active_trap: bool = false
@@ -5236,6 +5244,55 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     sys_munmap(slot_is_scr, align_up((scnt + 4) * sizeof(u8), 4096))
     sys_munmap(slot_is_lds, align_up((scnt + 4) * sizeof(u8), 4096))
 
+    // Retain G5's VGPR destinations for aggregate fields and their consumers. Promoting these
+    // to SGPRs raises gfx9 scratch pressure and breaks uniform SIMD splats on gfx1101.
+    // Branch and barrier analysis still use the full divergence proof.
+    // A guarded load can read a uniform address yet yield zero only in poisoned lanes.
+    // Keep its result and dependent values in VGPRs, including loop-carried phis.
+    let poison = has_wg_barrier && has_active_trap
+    var need_entry_exec = false
+    var changed = true
+    while changed {
+        changed = false
+        var k: i64 = 0
+        while k < cnt {
+            let ins = &g_ir[start + k]
+            let d = ins.dst
+            k += 1
+            if ins.op == IROp.GpuBrUniform && ctx.vreg_class[ins.a] == AMD_VAL_GUARDED { need_entry_exec = true }
+            if d < 0 || d >= vc || !inst_has_vreg_dst(ins.op) { continue }
+            var rc = ctx.vreg_class[d]
+            if rc == AMD_VAL_GUARDED || (!poison && rc == AMD_VAL_VECTOR) { continue }
+            var off: i64 = 0
+            if gpu_karg_load(&ctx.karg, ins, &off) >= 0 {
+                rc = AMD_VAL_VECTOR
+            } else if poison &&
+                      (ins.op == IROp.Load || ins.op == IROp.GpuLoadAS || ins.op == IROp.GpuAtomicAS) &&
+                      ctx.vloc_is_scratch[ins.a] == 0u8 {
+                rc = AMD_VAL_GUARDED
+            }
+            if ins.op == IROp.GpuPhi {
+                for pi in 0..ins.aux {
+                    let pv = g_gpu_phi_args[ins.imm + pi].val_vreg
+                    if pv >= 0 && pv < vc && ctx.vreg_class[pv] > rc { rc = ctx.vreg_class[pv] }
+                }
+            } else {
+                if ins.a >= 0 && ins.a < vc && ctx.vreg_class[ins.a] > rc { rc = ctx.vreg_class[ins.a] }
+                if ins.b >= 0 && ins.b < vc && ctx.vreg_class[ins.b] > rc { rc = ctx.vreg_class[ins.b] }
+                if inst_uses_aux_vreg(ins) && ins.aux >= 0 && ins.aux < vc && ctx.vreg_class[ins.aux] > rc { rc = ctx.vreg_class[ins.aux] }
+            }
+            if rc != ctx.vreg_class[d] { ctx.vreg_class[d] = rc; changed = true }
+        }
+    }
+
+    // Any vreg written by CNDMASK at divergent merge or VOP3 div/rem result must be VGPR; mark GpuPhi dst uniform only if all args & bb unif
+    v = 0
+    while v < vc {
+        let rc = isel_tid_rc(ctx.vreg_tid[v], ctx.vreg_class[v] == AMD_VAL_SCALAR)
+        ctx.vreg_mir[v] = gmir_new_vreg(f, rc)
+        v += 1
+    }
+
     // Pre-create MIR BBs 0..bb_cnt-1
     var b: i64 = 0
     while b < bb_cnt {
@@ -5271,8 +5328,12 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     }
     ctx.v_zero    = isel_to_vgpr32(f, bb0, GOP_IMM, 0, 0)
     ctx.v_poison  = -1
-    if has_wg_barrier && has_active_trap {
+    if poison {
         ctx.v_poison = isel_to_vgpr32(f, bb0, GOP_IMM, 0, 0)
+    }
+    if need_entry_exec {
+        ctx.s_entry_exec = gmir_new_vreg(f, GRC_LANEMASK)
+        isel_emit1(f, bb0, isel_op_s_mov_mask(f), GOP_VREG, ctx.s_entry_exec, 0, GOP_PHYS_S, 126, 0, 0, 0)
     }
     ctx.v_lane_id = -1
     if need_lane_id {
@@ -5415,7 +5476,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     sys_munmap(entry_to_exit as *u8, align_up((f.bb_cnt + 4) * sizeof(i64), 4096))
 
     sys_munmap(ctx.vreg_mir as *u8, align_up(vc_sz * sizeof(i64), 4096))
-    sys_munmap(ctx.vreg_is_unif, align_up(vc_sz * sizeof(u8), 4096))
+    sys_munmap(ctx.vreg_class, align_up(vc_sz * sizeof(u8), 4096))
     sys_munmap(ctx.vreg_tid as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(ctx.vreg_def_bb as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(ctx.vreg_def_cnt as *u8, align_up(vc_sz * sizeof(i64), 4096))
