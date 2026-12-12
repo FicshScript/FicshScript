@@ -25,6 +25,12 @@ def check_small(be, obj):
     args = struct.pack("<QHhBbBBH", p, *want)
     grid = wg = (1, 1, 1)
     if be == "nvidia":
+        size = H.R.sim_nv_cubin.parse_cubin(str(obj))[1]["h4_small"]["param_size"]
+    else:
+        size = H.P.parse_ptx(obj.read_text())["h4_small"].param_size
+    if size != len(args):
+        raise AssertionError(f"{obj} h4_small: declared {size} parameter bytes, expected {len(args)}")
+    if be == "nvidia":
         H.R.run_bin(be, str(obj), "h4_small", grid, wg, mem, args)
     else:
         H.P.run_kernel(obj.read_text(), "h4_small", grid, wg, mem, args)

@@ -508,9 +508,27 @@ fn mc_log_geom(gx: u32, gy: u32, gz: u32, wx: u32, wy: u32, wz: u32) {
     if (extra[0] as i64) != 1 || (extra[2] as i64) != 2 || extra[4] != null { return 1i32 }
     let ka_ptr = extra[1] as *const u8
     let ka_sz  = ((extra[3] as *const u64)[0]) as i64
-    if ka_ptr == null || ka_sz < 16 { return 1i32 }
+    if ka_ptr == null { return 1i32 }
     mc_log_u32("LAUNCH_KA_SZ=", ka_sz as u32)
     mc_log_geom(gx, gy, gz, wx, wy, wz)
+
+    if mc_env_i64("MOCK_CU_ARGS", 0) != 0 {
+        if (ka_ptr as u64 & 7u64) != 0u64 { return 1i32 }
+        if ka_sz == 1 && ka_ptr[0] != 73u8 { return 1i32 }
+        if ka_sz == 18 && ((ka_ptr + 16) as *const u16)[0] != 501u16 { return 1i32 }
+        if (ka_sz == 44 || ka_sz == 68) && ((ka_ptr + 40) as *const u32)[0] != 6u32 { return 1i32 }
+        if ka_sz == 56 {
+            let trap = ((ka_ptr + 24) as *const u64)[0]
+            if g_trap_dev == 0u64 || trap < g_trap_dev || trap >= g_trap_dev + 8192u64 { return 1i32 }
+        }
+        if ka_sz == 56 || ka_sz == 68 {
+            let dims = (ka_ptr + ka_sz - 24) as *const u32
+            if dims[0] != wx || dims[1] != wy || dims[2] != wz ||
+               dims[3] != gx || dims[4] != gy || dims[5] != gz { return 1i32 }
+        }
+        return 0i32
+    }
+    if ka_sz < 16 { return 1i32 }
 
     let trap_line = mc_env_i64("MOCK_CU_TRAP_LINE", 0)
     let trap_kind = mc_env_i64("MOCK_CU_TRAP_KIND", 0)
@@ -813,6 +831,67 @@ LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 
 grep -qx "FUNC_SET_OPTIN_SMEM=65536" "$LOG3G3"
 [ "$(grep -c '^LAUNCH_GEOM=' "$LOG3G3")" = 1 ]
 grep -q "@shared bytes (kernel + cfg.shared_bytes) 131072 exceeds the device limit 102400 (backend=nvidia); returning GPU_ERR_CONFIG" "$TMP/err3g3.txt"
+
+# 3h: CUDA's extra buffer length ends at the last parameter, even when the
+# caller pack has spare capacity. The first two layouts reproduce k6_coop_wg.
+cat > "$TMP/mock_nv_args.fsc" <<'EOF'
+// Copyright (c) 2026 Gavin
+// SPDX-License-Identifier: FSPL-1.0
+import std.gpu
+
+@kernel(workgroup = [8, 1, 1])
+fn fixed(a: u64, b: u64, c: u64, d: u64, e: u64, n: u32) {}
+@kernel
+fn dynamic(a: u64, b: u64, c: u64, d: u64, e: u64, n: u32) {}
+@kernel(workgroup = [8, 1, 1])
+fn empty() {}
+@kernel(workgroup = [8, 1, 1])
+fn tiny(x: u8) {}
+@kernel(workgroup = [8, 1, 1])
+fn mixed(x: u8, y: u64, z: u16) {}
+@kernel
+fn checked(dst: []global u32, i: u32) { dst[i] = 9u32 }
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { return 1 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var d = gpu_alloc[u32](&dev, 16)
+    defer gpu_free(&dev, &d)
+    let cfg = GpuLaunchCfg {
+        grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 },
+        workgroup: Dim3 { x: 8u32, y: 1u32, z: 1u32 },
+        shared_bytes: 0u32,
+    }
+    if @gpu_launch(&q, cfg, fixed, 1u64, 2u64, 3u64, 4u64, 5u64, 6u32) != GPU_OK { return 2 }
+    if @gpu_launch(&q, cfg, dynamic, 1u64, 2u64, 3u64, 4u64, 5u64, 6u32) != GPU_OK { return 3 }
+    if @gpu_launch(&q, cfg, empty) != GPU_OK { return 4 }
+    if @gpu_launch(&q, cfg, tiny, 73u8) != GPU_OK { return 5 }
+    if @gpu_launch(&q, cfg, mixed, 7u8, 11u64, 501u16) != GPU_OK { return 6 }
+    if @gpu_launch(&q, cfg, checked, gpu_slice[u32](&d), 5u32) != GPU_OK { return 7 }
+
+    // Supply the full, padded host slot for fixed. Its tail must stay in the caller.
+    var pack: [12]u32
+    pack[10] = 6u32
+    pack[11] = 99u32
+    let blob = __ficsh_gpu_bundle()
+    if __ficsh_gpu_launch(&q, &cfg, blob, gpu_rd64(blob, 24) as i64, 0, (&pack[0]) as *const u8, 48) != GPU_OK { return 8 }
+    let st = q.state as *GpuRtState
+    if st.cu_ka_cap < 48 || gpu_rd32(st.cu_ka_ptr, 44) != 0u32 { return 9 }
+    return 0
+}
+EOF
+for be in nvidia-ptx nvidia; do
+    "$FICSHC" -O2 --gpu="$be:sm_89" "$TMP/mock_nv_args.fsc" -o "$TMP/mock_nv_args"
+    log="$TMP/$be.args"
+    rc=0
+    LD_LIBRARY_PATH="$TMP" FICSH_GPU_BACKEND=nvidia MOCK_CU_MAJOR=8 MOCK_CU_MINOR=9 \
+        MOCK_CU_LOG_FILE="$log" MOCK_CU_ARGS=1 "$TMP/mock_nv_args" || rc=$?
+    diff -u <(printf '%s\n' 44 68 0 1 18 56 44) <(sed -n 's/^LAUNCH_KA_SZ=//p' "$log")
+    if [ "$rc" != 0 ]; then echo "FAIL: $be mock_nv_args exited $rc" >&2; exit 1; fi
+done
+echo "  ok: exact CUDA argument bytes (PTX and SASS, padded host pack, small scalars, trap and geometry)"
 
 echo "  ok: Cat 3 mock libcuda.so.1 E2E (SASS, sm_120f, capmerc->PTX, PREFER_PTX=1, async/caps, trap 134, K3 geom, K4-rt limits/opt-in) verified"
 
