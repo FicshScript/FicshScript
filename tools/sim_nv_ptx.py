@@ -417,6 +417,9 @@ class Cta:
                 r = v
             elif dty[0] in "sub" and sty[0] == "s":
                 r = sext(v, TYPE_BITS[sty])
+            elif dty == "u32" and sty == "f32" and mods == ["rzi"]:
+                value = to_f32(v)
+                r = 0 if not value > 0 else int(min(value, M32))
             elif dty == "f32" and sty == "f16":
                 r, _ = eval_f2x("F2F", 2, 1, 0, v)
             elif dty == "f16" and sty == "f32" and mods == ["rn"]:
