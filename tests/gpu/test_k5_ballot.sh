@@ -7,7 +7,7 @@
 # repository.
 
 # K5 + NV-P2 regression test: 64-bit @subgroup_ballot (u64), gpu_ballot_* helpers,
-# gpu_vk_pick_sg_size + Vulkan bundle flag bit 3 (<=64 lanes), PTX activemask.b32,
+# gpu_vk_pick_sg_size + Vulkan bundle flag bit 3 (<=64 lanes), PTX subgroup masks,
 # CDNA 64-lane ballot simulation, and live Vulkan/lavapipe/AMD execution.
 
 set -euo pipefail
@@ -47,7 +47,7 @@ for vk in 1.1 1.2 1.3 1.4; do
 done
 echo "  ok: SPIR-V u64 ballot emitted for vulkan:1.1..1.4"
 
-# 3. Offline PTX: activemask.b32 %ts4 + cvt.u64.u32, 0 hardcoded 0xffffffff in vote.sync/shfl.sync, verify_nv_cubin --ptx
+# 3. Offline PTX: surviving lanes after early return, u64 ballot and dynamic sync operands
 cat > "$WORK/ptx_sg.fsc" << 'EOF'
 import std.gpu
 @kernel(workgroup = [32, 1, 1])
@@ -74,15 +74,43 @@ for sm in sm_80 sm_89; do
     "$FICSHC" -O2 "--gpu=nvidia-ptx:$sm" --gpu-emit-only "--gpu-emit-dir=$WORK/ptx_$sm" "$WORK/ptx_sg.fsc"
     ptx="$(echo "$WORK/ptx_$sm"/*.ptx | awk '{print $1}')"
     test -f "$ptx"
-    grep -q "activemask.b32" "$ptx"
-    grep -q "cvt.u64.u32" "$ptx"
-    if grep -E "vote\.sync|shfl\.sync|bar\.warp\.sync" "$ptx" | grep -q "0xffffffff"; then
-        echo "FAIL: $sm PTX still contains hardcoded 0xffffffff mask" >&2
-        exit 1
-    fi
+    python3 -I - "$ptx" <<'PYTEST'
+import re, sys
+from pathlib import Path
+
+lines = [line.strip() for line in Path(sys.argv[1]).read_text().splitlines()]
+# Only the entry split can name the entire warp for these seven collectives.
+# The separate H5 barrier rendezvous names all non-exited lanes. Reduction
+# and scan may compare their computed masks to all ones for the fast path.
+entry = "match.any.sync.b32 %sg0, %ts4, 0xffffffff;"
+barrier = "match.any.sync.b32 %ts4, 0, 0xffffffff;"
+full = "setp.eq.u32 %tp0, %ts4, 0xffffffff;"
+assert [s for s in lines if "0xffffffff" in s.lower()] == [entry, full, full, barrier]
+assert lines[lines.index(entry) - 1] == "selp.u32 %ts4, 1, 0, %tp0;"
+assert lines[lines.index(barrier) + 1] == "bar.warp.sync %ts4;"
+assert not any("activemask." in s for s in lines)
+
+active = "match.any.sync.b32 %ts4, 0, %sg0;"
+uses = []
+for s in lines:
+    if s == active:
+        uses.append([])
+    elif s.startswith(("vote.sync.", "shfl.sync.")):
+        assert uses and s.endswith(", %ts4;"), s
+        uses[-1].append(s.split()[0])
+    elif s.startswith("bar.warp.sync"):
+        assert s == "bar.warp.sync %ts4;", s
+assert uses == [
+    ["vote.sync.ballot.b32"], ["vote.sync.ballot.b32"],
+    ["vote.sync.any.pred"], ["vote.sync.all.pred"], ["shfl.sync.idx.b32"],
+    ["shfl.sync.idx.b32"] + ["shfl.sync.bfly.b32"] * 5,
+    ["shfl.sync.idx.b32"] + ["shfl.sync.up.b32"] * 5,
+], uses
+assert any(re.fullmatch(r"cvt\.u64\.u32 %rd\d+, %ts1;", s) for s in lines)
+PYTEST
     python3 "$ROOT/tools/verify_nv_cubin.py" --ptx --expect-sm "${sm#sm_}" "$ptx" >/dev/null
 done
-echo "  ok: PTX activemask.b32 + cvt.u64.u32 verified across sm_80/sm_89"
+echo "  ok: PTX branch masks, sync operands and u64 ballot verified across sm_80/sm_89"
 
 # 4. Bundle flag bit 3 (8) set for @subgroup_ballot kernel and clear for non-ballot kernel
 cat > "$WORK/bundle_flags.fsc" << 'EOF'
