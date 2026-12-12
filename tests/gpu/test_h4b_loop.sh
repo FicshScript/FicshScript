@@ -76,4 +76,25 @@ for target in [*R.NVIDIA_TARGETS, "sm_86"]:
                 assert v == want, f"{label} lane {t} got {v:#x}, expected {want:#x}"
             runs += 1
 print(f"  ok: {runs} loop convergence runs, all lanes and ballots exact")
+
+# The 16th live ID is representable. An apparently overflowing sequence of checked stores
+# still runs, with each lane writing once. Pascal uses a stack and accepts a 17th nested if.
+cases_dir = os.path.join(root, "tests", "gpu", "cases")
+for target in ("sm_61", "sm_70", "sm_89", "sm_120"):
+    src = os.path.join(cases_dir, "H4b_barriers_ok.fsc")
+    obj = R.compile_gpu(compiler, "nvidia:" + target, src, os.path.join(work, target), ["-O0"], watchdog=False)
+    sm, kernels = N.parse_cubin(obj)
+    if sm >= 70:
+        ids = [N.bits(op["word"], 16, 4) for op in kernels["nested"]["insts"] if op["mnem"] == "BSSY"]
+        assert sorted(ids) == list(range(16)), (target, ids)
+    mem = R.make_mem("nvidia")
+    pt = mem.alloc(64, tag="trap")
+    out = mem.alloc(128, b"\xff" * 128)
+    R.run_bin("nvidia", obj, "sequential", (1, 1, 1), (32, 1, 1), mem, R.pack_slice(out, 32),
+              trap_addr=pt, has_traps=True, max_steps=10000)
+    assert mem.read_bytes(pt, 64) == bytes(64), target
+    assert list(struct.unpack("<32I", mem.read_bytes(out, 128))) == list(range(17)) + [0xffffffff] * 15, target
+src = os.path.join(cases_dir, "H4b_barriers_overflow.fsc")
+R.compile_gpu(compiler, "nvidia:sm_61", src, os.path.join(work, "stack"), watchdog=False)
+print("  ok: 16 live barriers, sequential checked stores and deeper Pascal stack")
 PY
