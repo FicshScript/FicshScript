@@ -345,15 +345,17 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
     if e_type != ET_EXEC or e_machine != EM_CUDA:
         errors.append(f"expected ET_EXEC(2)/EM_CUDA(190), got {e_type}/{e_machine}")
 
-    sm = ((e_flags >> 8) & 0xFF) if ei_osabi == 41 else (e_flags & 0xFF)
+    sm = ((e_flags >> 8) & 0xFF) if ei_osabi == 0x41 else (e_flags & 0xFF)
     if sm not in EXPECTED_PARAM_BASE:
         errors.append(f"unsupported/unknown SM {sm} in e_flags=0x{e_flags:08x}")
     if expect_sm is not None and sm != expect_sm:
         errors.append(f"SM mismatch: expected {expect_sm}, got {sm}")
 
     if sm >= 100:
-        if ei_osabi != 41 or ei_abiver != 8:
-            errors.append(f"Blackwell sm_{sm} expects OSABI=41/ABIVERSION=8, got {ei_osabi}/{ei_abiver}")
+        if ei_osabi != 0x41 or ei_abiver != 8:
+            errors.append(f"Blackwell sm_{sm} expects OSABI=0x41/ABIVERSION=8, got {ei_osabi:#x}/{ei_abiver}")
+        if (e_flags & ~0x8) != (0x06000002 | (sm << 8)):
+            errors.append(f"sm_{sm} invalid CUDA v2 flags 0x{e_flags:08x}")
         if expect_qual == "a" and (e_flags & 0x8) == 0:
             errors.append(f"sm_{sm}a missing EF_CUDA_ACCELERATORS (0x8)")
         if expect_qual in ("base", "f") and (e_flags & 0x8) != 0:
@@ -387,6 +389,13 @@ def verify_cubin(path: str, expect_sm: int | None, expect_qual: str | None,
     by_name = {s["name"]: s for s in shdrs}
     if expect_qual == "f" and ".note.nv.family" not in by_name:
         errors.append(f"sm_{sm}f missing .note.nv.family section")
+
+    family = by_name.get(".note.nv.family")
+    if family:
+        note = data[family["sh_offset"]:family["sh_offset"] + family["sh_size"]]
+        if (sm < 100 or expect_qual in ("a", "base") or (e_flags & 8)
+                or family["sh_type"] != 7 or note != struct.pack("<III8sI", 7, 4, 1, b"NVIDIA", sm)):
+            errors.append(f"sm_{sm} unexpected or malformed .note.nv.family")
 
     strtab_sec = by_name.get(".strtab")
     symtab_sec = by_name.get(".symtab")
