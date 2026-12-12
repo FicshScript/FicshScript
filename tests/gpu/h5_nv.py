@@ -79,17 +79,18 @@ import k14_atomics64_lib as L
 def check_rmw(sm):
     obj = build('rmw', L.kernels(), sm)
     ks = S.parse_cubin(obj)[1]
-    # NVIDIA's global atom type field is 5 for S64, 2 for U64. Shared
+    # Hopper changed the global S64 type from 5 to 3. U64 stays 2. Shared
     # EXCH and CAS are the only native 64-bit integer operations used.
     seen = set()
     for i in ks['gret']['insts']:
         if i['mnem'] == 'ATOMG':
             word = i['w'] if sm < 70 else i['word']
             op = (word >> (52 if sm < 70 else 87)) & 15
-            ty = (word >> (49 if sm < 70 else 73)) & 7
+            ty = (word >> (49 if sm < 70 else 73)) & (15 if sm >= 90 else 7)
             if op in (1, 2):
                 seen.add((op, ty))
-    assert seen == {(1, 2), (1, 5), (2, 2), (2, 5)}, (sm, seen)
+    signed = 3 if sm >= 90 else 5
+    assert seen == {(1, 2), (1, signed), (2, 2), (2, signed)}, (sm, seen)
     for i in ks['lret']['insts']:
         if i['mnem'] == 'ATOMS':
             op = i['w'] >> 52 & 15 if sm < 70 else i['word'] >> 87 & 15
@@ -150,7 +151,7 @@ for target in (60, 89):
     ptx = Path(build('signed', SIGNED, target, 'nvidia-ptx')).read_text()
     assert ptx.count('.add.u64 ') == 2 and '.add.s64 ' not in ptx, ptx
 
-for target in (61, 89):
+for target in (61, 89, 90, 120):
     check_rmw(target)
     check_poison(target)
 print('H5: contended and per-lane signed and unsigned 64-bit RMW passed')
