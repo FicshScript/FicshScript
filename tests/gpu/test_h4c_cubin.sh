@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Gavin
+#
+# This file is part of the FicshScript compiler and toolchain and is
+# licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+# A copy of the License is in the LICENSE.md file at the root of this
+# repository.
+
+# Inspect the fields independently of the compiler and mutate them to test
+# the offline verifier. Running these tests does not require the CUDA SDK.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+FICSHC="${1:-$ROOT/build/ficshc}"
+. "$ROOT/tests/gpu/gpu_env.sh"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+cat > "$WORK/fields.fsc" <<'EOF'
+@kernel(workgroup = [32, 1, 1])
+fn ballot(out: []global u32, a: []const global u32) {
+    let i = @global_id_x()
+    let x = a[i]
+    out[i] = x ^ (@subgroup_ballot((x & 1u32) != 0u32) as u32)
+}
+fn main() -> i64 { return 0 }
+EOF
+
+python3 -I - "$ROOT" "$FICSHC" "$WORK" <<'PYTHON'
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+root, cc, temp = sys.argv[1:]
+sys.path.insert(0, root + "/tools")
+import run_gpu_isa_sim as sim
+import verify_nv_cubin as verify
+
+work = Path(temp)
+sms = (60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 103, 110, 120, 121)
+
+
+def sections(data):
+    shoff, = struct.unpack_from("<Q", data, 40)
+    count, strings = struct.unpack_from("<HH", data, 60)
+    names, = struct.unpack_from("<Q", data, shoff + 64 * strings + 24)
+    result = {}
+    for index in range(count):
+        pos = shoff + 64 * index
+        name, _, _, _, off, size = struct.unpack_from("<IIQQQQ", data, pos)
+        start = names + name
+        result[data[start:data.index(0, start)].decode()] = (pos, off, size)
+    return result
+
+
+def build(target, serial=False):
+    path = str(work / "test.cubin")
+    cmd = [cc, "-O2", f"--gpu=nvidia:sm_{target}", "--gpu-emit-only"]
+    if serial:
+        cmd.append("--gpu-sched=serial")
+    subprocess.run(cmd + [str(work / "fields.fsc"), "-o", path], check=True)
+    return path, Path(path).read_bytes()
+
+
+def reject(bad, reason):
+    path = work / "bad.cubin"
+    path.write_bytes(bad)
+    errors = verify.verify_cubin(str(path), None, None, False, False)
+    assert any(reason in e for e in errors), (reason, errors)
+
+
+for serial in (False, True):
+    for sm in sms:
+        path, data = build(sm, serial)
+        _, off, size = sections(data)[".text.ballot"]
+        bad = bytearray(data)
+        if sm >= 70:
+            controls = [data[i + 13] >> 1 & 31 for i in range(off, off + size, 16)]
+            assert all(1 <= c <= 15 or 17 <= c <= 27 for c in controls), (sm, serial, controls)
+            if serial:
+                assert 15 in controls, (sm, controls)
+            bad[off + 13] |= 31 << 1
+            reject(bad, "reserved scheduling control")
+        else:
+            votes = 0
+            for i in range(off, off + size, 32):
+                sched, *words = struct.unpack_from("<4Q", data, i)
+                for slot, word in enumerate(words):
+                    if word >> 50 == 0x50d8 >> 2:
+                        ctrl = sched >> (21 * slot)
+                        assert ctrl >> 5 & 63 == 63 and ctrl & 15 == 15, (sm, hex(ctrl))
+                        sched &= ~(7 << (21 * slot + 5))
+                        struct.pack_into("<Q", bad, i, sched)
+                        votes += 1
+            assert votes, sm
+            reject(bad, "Pascal VOTE cannot set a scoreboard")
+            mem = sim.make_mem("nvidia")
+            out = mem.alloc(128, tag="out")
+            src = mem.alloc(128, struct.pack("<32I", *range(32)), tag="src")
+            sim.run_bin("nvidia", path, "ballot", (1, 1, 1), (32, 1, 1), mem,
+                        sim.pack_slice(out, 32) + sim.pack_slice(src, 32),
+                        trap_addr=mem.alloc(64, tag="trap"), has_traps=True)
+            assert struct.unpack("<32I", mem.read_bytes(out, 128)) == tuple(i ^ 0xaaaaaaaa for i in range(32))
+        errors = verify.verify_cubin(path, sm, "base", serial, False)
+        assert not errors, (sm, errors)
+print("  ok: default and serial controls on 16 SMs, mixed-lane Pascal ballots")
+PYTHON

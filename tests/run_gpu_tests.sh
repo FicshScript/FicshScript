@@ -135,6 +135,7 @@ SUITE=(
     "h3c-ptx-versions:$ROOT/tests/gpu/test_h3c_ptx_versions.sh $FICSHC"
     "h4-params:$ROOT/tests/gpu/test_h4_params.sh $FICSHC"
     "h4b-loop:$ROOT/tests/gpu/test_h4b_loop.sh $FICSHC"
+    "h4c-cubin:$ROOT/tests/gpu/test_h4c_cubin.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
