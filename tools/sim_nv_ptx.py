@@ -382,11 +382,14 @@ class Cta:
             self.put(t, ops[0], a + b if base == "add" else a - b, bits)
         elif base == "mul" and opc[1] == "lo":
             self.put(t, ops[0], self.val(t, ops[1], bits) * self.val(t, ops[2], bits), bits)
-        elif base == "mul" and opc[1] == "wide":
+        elif base == "mul" and (opc[1] == "wide" or (opc[1:] == ["hi", ty] and ty in ("u32", "u64", "s32", "s64"))):
             a, b = self.val(t, ops[1], bits), self.val(t, ops[2], bits)
             if ty[0] == "s":
                 a, b = sext(a, bits), sext(b, bits)
-            self.put(t, ops[0], a * b, bits * 2)
+            if opc[1] == "hi":
+                self.put(t, ops[0], (a * b) >> bits, bits)
+            else:
+                self.put(t, ops[0], a * b, bits * 2)
         elif base == "mad" and opc[1] == "lo":
             self.put(t, ops[0], self.val(t, ops[1], bits) * self.val(t, ops[2], bits) + self.val(t, ops[3], bits), bits)
         elif base in ("shl", "shr"):
