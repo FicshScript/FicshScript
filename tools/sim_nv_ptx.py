@@ -135,7 +135,14 @@ def parse_ptx(text):
                 neg, pred, body = pm.group(1) == "!", pm.group(2), pm.group(3)
             parts = body.split(None, 1)
             ops = parse_operands(parts[1]) if len(parts) > 1 else []
-            k.insts.append((pred, neg, parts[0].split("."), ops, ln))
+            opcode = parts[0].split(".")
+            # Reject invalid operands even on paths skipped by this launch.
+            if opcode[0] == "mad" and any(
+                    re.fullmatch(r"%(?:n?tid|n?ctaid)\.[xyz]|%laneid|%warpid|%lanemask_\w+", op) for op in ops):
+                raise PtxError(f"{k.name}: special register in mad: '{ln}'")
+            if opcode[0] == "ld" and opcode[-1] == "f16":
+                raise PtxError(f"{k.name}: invalid f16 load: '{ln}'")
+            k.insts.append((pred, neg, opcode, ops, ln))
         kernels[k.name] = k
     return kernels
 
