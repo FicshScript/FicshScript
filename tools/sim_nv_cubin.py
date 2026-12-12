@@ -97,6 +97,7 @@ SM70_FULL_NAMES = {
     0xB82: "LDC", 0x919: "S2R", 0x918: "NOP",
     0x3A8: "ATOMG", 0x9A8: "ATOMG", 0x3A9: "ATOMG.CAS",
     0x38C: "ATOMS", 0x98C: "ATOMS", 0x38D: "ATOMS.CAS",
+    0x9AB: "ERRBAR", 0x5AB: "CGAERRBAR", 0x98F: "CCTL.IVALL",
     0xB1D: "BAR.SYNC", 0x992: "MEMBAR", 0x806: "VOTE",
     0x389: "SHFL", 0x589: "SHFL", 0x989: "SHFL", 0xF89: "SHFL",
     0x945: "BSSY", 0x941: "BSYNC", 0x947: "BRA", 0x94D: "EXIT",
@@ -476,7 +477,7 @@ def step_warp(w: WarpState, mem: SimMemory):
     if sm >= 70:
         word = ins["word"]
         form = ins["form"]
-        if mnem == "NOP" or mnem == "MEMBAR":
+        if mnem in ("NOP", "MEMBAR", "ERRBAR", "CGAERRBAR", "CCTL.IVALL"):
             pass
         elif mnem == "WARPSYNC":
             bid = 16 + cur_pc

@@ -316,6 +316,12 @@ class Cta:
                 t.pc += 1
                 return
         base = opc[0]
+        # This simulator executes one access at a time. The order and scope
+        # themselves are checked against the emitted instructions in H5.
+        if base in ("ld", "st", "atom") and opc[1:4] in (["relaxed", "gpu", "global"], ["relaxed", "cta", "shared"]):
+            opc = [base, *opc[3:]]
+        elif base in ("ld", "st") and opc[1:3] in (["volatile", "global"], ["volatile", "shared"]):
+            opc = [base, *opc[2:]]
         ty = opc[-1]
         bits = TYPE_BITS.get(ty, 32)
         nxt = t.pc + 1
@@ -335,7 +341,7 @@ class Cta:
         if base == "mma":
             t.state = "mma"
             return
-        if base in ("activemask", "shfl", "vote") or (base == "bar" and opc[1:] == ["warp", "sync"]):
+        if opc == ["match", "any", "sync", "b32"] or base in ("activemask", "shfl", "vote") or (base == "bar" and opc[1:] == ["warp", "sync"]):
             t.state = "warp"
             return
         if base in ("membar", "fence"):
@@ -544,6 +550,9 @@ class Cta:
                     self.err(grp[0], f"threads at one {'.'.join(opc)} pass different member masks {sorted(masks)}")
                 mask = masks.pop()
                 named = {ln for ln in range(32) if mask >> ln & 1}
+                if opc[0] == "match":
+                    # match.sync explicitly names non-exited threads.
+                    named &= {t.lane for t in full if t.state != "exit"}
                 if here - named:
                     self.err(grp[0], f"{'.'.join(opc)}: lanes {sorted(here - named)} are not in the member mask {mask:#x}")
                 gone = [t.lane for t in full if t.lane in named and t.state == "exit"]
@@ -551,7 +560,11 @@ class Cta:
                     self.err(grp[0], f"{'.'.join(opc)}: member mask {mask:#x} names lanes that exited or do not exist")
                 if named - here:
                     continue  # named lanes are still at another collective of this warp
-                if opc[0] == "vote":
+                if opc[0] == "match":
+                    values = {t.lane: self.val(t, ops[1], 32) for t in grp}
+                    for t in grp:
+                        self.put(t, ops[0], sum(1 << l for l, v in values.items() if v == values[t.lane]), 32)
+                elif opc[0] == "vote":
                     pv = {}
                     for t in grp:
                         p = ops[1]
