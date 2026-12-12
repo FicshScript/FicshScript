@@ -10,6 +10,7 @@
 
 import core.config
 import core.mem_io
+import core.diag
 import ir.types
 import ir.ir_defs
 import ir.ir_builder
@@ -19,6 +20,28 @@ import audit.concurrency_detect
 import mem_rt.state as mem_rt_state
 import mem_rt.hooks
 import mem_rt.instrument_prep
+
+// Emit the acquisition line, recording only constants that need a source ID.
+fn mem_rt_emit_site(fi: i64, inst: *IRInst, fn_start: i64, dst: i64, flags: i64) {
+    let line = inst.line
+    let source_fn = ((inst.proof & PRF_RT_SITE_FN_MASK) as u64 >> (PRF_RT_SITE_FN_SHIFT as u64)) as i64
+    var file = g_funcs[fi].file
+    if source_fn > 0 { file = g_funcs[source_fn - 1].file }
+    let site_inst = ir_emit(IROp.ConstI, dst, -1, -1, line | flags, TID_I64)
+    if file == null || line <= 0 { return }
+    if g_rt_site_refs.cap == 0 { buf_init(&g_rt_site_refs, 4096) }
+    if g_rt_site_file != file {
+        let path = src_path_real(file)
+        g_rt_site_file = file
+        g_rt_site_file_off = g_rodata.len
+        buf_bytes(&g_rodata, path, cstr_len(path) + 1)
+    }
+    buf_reserve(&g_rt_site_refs, sizeof(RtSiteRef))
+    let ref = (g_rt_site_refs.data + g_rt_site_refs.len) as *RtSiteRef
+    *ref = RtSiteRef { file: file, path: g_rt_site_file_off, line: line,
+                      flags: flags, fn_idx: fi, inst_off: site_inst - fn_start }
+    g_rt_site_refs.len += sizeof(RtSiteRef)
+}
 
 fn mem_rt_instrument_fn(fi: i64) {
     if g_funcs[fi].gpu_stage != GPU_STAGE_NONE { return }
@@ -1250,17 +1273,17 @@ fn mem_rt_instrument_fn(fi: i64) {
                 fuse_line_v = vc; vc += 1
                 fuse_dom_v = vc; vc += 1
                 mem_rt_ensure_vreg_cap(vc + 64)
-                ir_emit(IROp.ConstI, fuse_line_v, -1, -1, inst.line, TID_I64)
+                if fuse_realloc { mem_rt_emit_site(fi, inst, new_start, fuse_line_v, 0) }
+                else { ir_emit(IROp.ConstI, fuse_line_v, -1, -1, inst.line, TID_I64) }
                 ir_emit(IROp.ConstI, fuse_dom_v, -1, -1, dom_free32, TID_I64)
             } else if fuse_alloc != 0 {
                 let pre_init_f = !want_uninit || (use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0) ||
                                  ma_is_zeroed_alloc(inst) || !ma_is_raw_uninit_alloc(inst) || (fuse_alloc == 2)
-                var enc_line_f = inst.line
-                if g_mem_mode >= 2 && pre_init_f { enc_line_f = enc_line_f | 1073741824 }
+                let init_flag = ((g_mem_mode >= 2 && pre_init_f) as i64) << 30
                 fuse_line_v = vc; vc += 1
                 fuse_dom_v = vc; vc += 1
                 mem_rt_ensure_vreg_cap(vc + 64)
-                ir_emit(IROp.ConstI, fuse_line_v, -1, -1, enc_line_f, TID_I64)
+                mem_rt_emit_site(fi, inst, new_start, fuse_line_v, init_flag)
                 ir_emit(IROp.ConstI, fuse_dom_v, -1, -1, dom_alloc32, TID_I64)
             }
 
@@ -1317,7 +1340,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             g_ir[orig].aux = call_aux
             g_ir[orig].sret = inst.sret
             g_ir[orig].line = inst.line
-            g_ir[orig].proof = inst.proof
+            g_ir[orig].proof = inst.proof & ~PRF_RT_SITE_FN_MASK
 
             for i in 0..deferred_res_count {
                 let skip = g_funcs[fi].label_count
@@ -1359,12 +1382,11 @@ fn mem_rt_instrument_fn(fi: i64) {
                         mem_rt_ensure_vreg_cap(vc + 64)
                         ir_emit(IROp.ConstI, sz_v, -1, -1, 0, TID_I64)
                     }
-                    var enc_line = inst.line
-                    if g_mem_mode >= 2 && pre_init { enc_line = enc_line | 1073741824 }
+                    let init_flag = ((g_mem_mode >= 2 && pre_init) as i64) << 30
                     let line_v = vc; vc += 1
                     let dom_v = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, line_v, -1, -1, enc_line, TID_I64)
+                    mem_rt_emit_site(fi, inst, new_start, line_v, init_flag)
                     ir_emit(IROp.ConstI, dom_v, -1, -1, dom_alloc32, TID_I64)
                     ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_PTR_U8)
                     ir_emit(IROp.Arg, -1, sz_v, -1, 1, TID_I64)
@@ -1386,7 +1408,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 let line_v = vc; vc += 1
                 let dom_v = vc; vc += 1
                 mem_rt_ensure_vreg_cap(vc + 64)
-                ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                mem_rt_emit_site(fi, inst, new_start, line_v, 0)
                 ir_emit(IROp.ConstI, dom_v, -1, -1, dom_alloc32, TID_I64)
                 if op == IROp.Call && g_rt_fn_on_alloc >= 0 {
                     // Internal FicshScript @realloc (e.g. heap_realloc) already freed old_ptr via hooked
@@ -1426,7 +1448,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     mem_rt_ensure_vreg_cap(vc + 64)
                     ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(fnv1a_cstr("region")), TID_I64)
                     ir_emit(IROp.ConstI, fv, -1, -1, 0, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    mem_rt_emit_site(fi, inst, new_start, lv, 0)
                     ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
                     ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
                     ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
@@ -1471,7 +1493,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     mem_rt_ensure_vreg_cap(vc + 64)
                     ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(ma_call_acq_kind(inst)), TID_I64)
                     ir_emit(IROp.ConstI, fv, -1, -1, rfail, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    mem_rt_emit_site(fi, inst, new_start, lv, 0)
                     ir_emit(IROp.Arg, -1, inst.dst, -1, 0, TID_I64)
                     ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
                     ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
@@ -1492,7 +1514,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         mem_rt_ensure_vreg_cap(vc + 64)
                         ir_emit(IROp.ConstI, kv, -1, -1, acq_kind, TID_I64)
                         ir_emit(IROp.ConstI, fv, -1, -1, tfm, TID_I64)
-                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        mem_rt_emit_site(fi, inst, new_start, lv, 0)
                         ir_emit(IROp.Arg, -1, th_v, -1, 0, TID_I64)
                         ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
                         ir_emit(IROp.Arg, -1, fv, -1, 2, TID_I64)
@@ -1515,7 +1537,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     let lv = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
                     ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | 1, TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    mem_rt_emit_site(fi, inst, new_start, lv, 0)
                     ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
                     ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
                     ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
