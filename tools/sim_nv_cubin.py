@@ -139,6 +139,10 @@ def decode_cubin_insts(code: bytes, sm: int):
                         break
                 if mnem is None:
                     raise SimError(f"SM{sm} @0x{pc:x}: unrecognized op16=0x{op16:04x}")
+                if mnem == "ATOM.CAS":
+                    words = 4 if (op16 >> 4 == 0xee5 or (op16 >> 4 == 0xeef and op16 & 2)) else 2
+                    if bits(w, 20, 8) % words:
+                        raise SimError(f"SM{sm} @0x{pc:x}: misaligned Pascal CAS source tuple")
                 insts.append({
                     "pc": pc, "size": 8, "mnem": mnem, "w": w,
                     "pred": bits(w, 16, 3), "pred_inv": bits(w, 19, 1),

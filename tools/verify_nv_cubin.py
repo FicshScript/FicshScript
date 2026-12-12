@@ -271,6 +271,11 @@ def decode_sm6x_text(code: bytes, sm: int, errors: list[str]):
                 errors.append(f"SM{sm} @{pc}: insufficient Pascal SSY stall")
             if mnem == "VOTE" and (wr_bar != 7 or rd_bar != 7):
                 errors.append(f"SM{sm} @{pc}: Pascal VOTE cannot set a scoreboard")
+            if mnem == "ATOM.CAS":
+                # Shared .64 uses EE5x, global .64 uses EEFx with bit 49 set.
+                words = 4 if (op16 >> 4 == 0xee5 or (op16 >> 4 == 0xeef and op16 & 2)) else 2
+                if bits(w, 20, 8) % words:
+                    errors.append(f"SM{sm} @{pc}: misaligned Pascal CAS source tuple")
             if mnem in ("BRA", "SSY"):
                 target_pc = pc + 8 + sbits(w, 20, 24)
                 if target_pc not in valid_pcs:
