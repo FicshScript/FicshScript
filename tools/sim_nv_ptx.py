@@ -364,16 +364,17 @@ class Cta:
             self.put(t, ops[0], self.val(t, lo, 32) | self.val(t, hi, 32) << 32, 64)
         elif opc == ["bfind", "u32"]:
             self.put(t, ops[0], self.val(t, ops[1], 32).bit_length() - 1, 32)
-        elif base in ("min", "max") and opc[1:] == ["f64"]:
-            a, b = (u64_to_f64(self.val(t, op, 64)) for op in ops[1:])
+        elif base in ("min", "max") and opc[1:] in (["f32"], ["f64"]):
+            decode, encode = (to_f32, from_f32) if bits == 32 else (u64_to_f64, f64_to_u64)
+            a, b = (decode(self.val(t, op, bits)) for op in ops[1:])
             if a != a or b != b:
                 val = b if a != a else a
             elif a == b == 0:
-                x, y = (self.val(t, op, 64) for op in ops[1:])
-                val = u64_to_f64(x | y if base == "min" else x & y)
+                x, y = (self.val(t, op, bits) for op in ops[1:])
+                val = decode(x | y if base == "min" else x & y)
             else:
                 val = min(a, b) if base == "min" else max(a, b)
-            self.put(t, ops[0], f64_to_u64(val), 64)
+            self.put(t, ops[0], encode(val), bits)
         elif base == "mov":
             self.put(t, ops[0], self.val(t, ops[1], bits), bits)
         elif base in ("add", "sub") and ty in ("u32", "s32", "u64", "s64", "b32", "b64"):

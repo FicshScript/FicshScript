@@ -720,7 +720,7 @@ def step_warp(w: WarpState, mem: SimMemory):
             shop = bits(word, 58, 2); c_val = bits(word, 40, 13)
             lane_imm = (ins["op12"] == 0xF89)
             imm_l = bits(word, 53, 5)
-            snap = {l: w.rd_gpr(l, s0) for l in at_pc}
+            snap = {l: w.rd_gpr(l, s0) for l in lanes}
             cmax = c_val & 0x1F
             for l in lanes:
                 arg = imm_l if lane_imm else (w.rd_gpr(l, bits(word, 32, 8)) & 0x1F)
@@ -728,7 +728,9 @@ def step_warp(w: WarpState, mem: SimMemory):
                 elif shop == 1: src_l = l - arg if (l - arg) >= cmax else l
                 elif shop == 2: src_l = l + arg if (l + arg) <= cmax else l
                 else: src_l = l ^ arg
-                w.wr_gpr(l, d, snap.get(src_l, w.rd_gpr(l, s0)))
+                if src_l not in snap:
+                    raise SimError(f"SHFL lane {l} reads inactive lane {src_l}")
+                w.wr_gpr(l, d, snap[src_l])
         else:
             raise SimError(f"SM{sm} unimplemented op {mnem}")
 
@@ -942,7 +944,7 @@ def step_warp(w: WarpState, mem: SimMemory):
         elif mnem == "SHFL":
             shop = bits(w64, 30, 2); c_val = bits(w64, 34, 13)
             lane_imm = bits(w64, 28, 1); imm_l = bits(w64, 20, 5); reg_l = bits(w64, 20, 8)
-            snap = {l: w.rd_gpr(l, s0) for l in at_pc}
+            snap = {l: w.rd_gpr(l, s0) for l in lanes}
             cmax = c_val & 0x1F
             for l in lanes:
                 arg = imm_l if lane_imm else (w.rd_gpr(l, reg_l) & 0x1F)
@@ -950,7 +952,9 @@ def step_warp(w: WarpState, mem: SimMemory):
                 elif shop == 1: src_l = l - arg if (l - arg) >= cmax else l
                 elif shop == 2: src_l = l + arg if (l + arg) <= cmax else l
                 else: src_l = l ^ arg
-                w.wr_gpr(l, d, snap.get(src_l, w.rd_gpr(l, s0)))
+                if src_l not in snap:
+                    raise SimError(f"SHFL lane {l} reads inactive lane {src_l}")
+                w.wr_gpr(l, d, snap[src_l])
         else:
             raise SimError(f"SM{sm} unimplemented op {mnem}")
 
