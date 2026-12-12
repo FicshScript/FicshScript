@@ -137,6 +137,8 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
         wt_mask = bits(word, 116, 6)
         reuse = bits(word, 122, 4)
 
+        if yld and stall >= 12:
+            errors.append(f"SM{sm} @{pc}: reserved scheduling control 0x{16 + stall:x}")
         if sm >= 120:
             if yld != 0:
                 errors.append(f"SM{sm} @{pc}: bit 109 (yield) must be 0 on sm>=120")
@@ -248,6 +250,8 @@ def decode_sm6x_text(code: bytes, sm: int, errors: list[str]):
                 mnem = f"UNK_{op16:04x}"
             target_pc = None
             sr_id = None
+            if mnem == "VOTE" and (wr_bar != 7 or rd_bar != 7):
+                errors.append(f"SM{sm} @{pc}: Pascal VOTE cannot set a scoreboard")
             if mnem in ("BRA", "SSY"):
                 target_pc = pc + 8 + sbits(w, 20, 24)
                 if target_pc not in valid_pcs:
