@@ -77,6 +77,7 @@ struct NvIselCtx {
     v_wd_ctr: i64,
     has_watchdog: bool,
     poison_on: bool,
+    has_packed: bool,
 
     loop_stack: [32]NvLoopScope,
     loop_depth: i64,
@@ -178,11 +179,13 @@ fn nv_abi_free(abi: *NvKernelAbi) {
 
 fn nv_tid_dwords(tid: i64) -> i64 {
     let sz = type_sizeof(tid)
+    if type_is_simd(tid) { return 4 }
     if sz <= 4 { return 1 }
     return 2
 }
 
 fn nv_tid_rc(tid: i64) -> i64 {
+    if type_is_simd(tid) { return NVRC_GPR4 }
     if type_sizeof(tid) > 4 { return NVRC_GPR2 }
     return NVRC_GPR
 }
@@ -207,8 +210,7 @@ fn nv_emit_mov(f: *NvMirFn, bb: i64, dst: i64, dsub: i64, sk: i64, s: i64, ssub:
 }
 
 fn nv_copy_val(f: *NvMirFn, bb: i64, dst: i64, src: i64, dw: i64) {
-    nv_emit_mov(f, bb, dst, 0, NVOP_VREG, src, 0)
-    if dw > 1 { nv_emit_mov(f, bb, dst, 1, NVOP_VREG, src, 1) }
+    for w in 0..dw { nv_emit_mov(f, bb, dst, w, NVOP_VREG, src, w) }
 }
 
 fn nv_to_imm_or_reg(f: *NvMirFn, bb: i64, imm: i64) -> i64 {
@@ -755,6 +757,7 @@ fn nv_mem_type_from_tid(tid: i64) -> i64 {
     if sz == 1 { if is_s { return NVMEM_S8 }; return NVMEM_U8 }
     if sz == 2 { if is_s { return NVMEM_S16 }; return NVMEM_U16 }
     if sz == 4 { return NVMEM_B32 }
+    if type_is_simd(tid) { return NVMEM_B128 }
     return NVMEM_B64
 }
 
@@ -1393,6 +1396,51 @@ fn nv_emit_coop_mma(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
     *cur_bb_p = join_bb
 }
 
+// A pointer to a field no longer carries the containing record's
+// alignment. If an address can originate in a packed record, conservatively
+// use byte accesses for indirect SIMD operations in this kernel.
+fn nv_packed_ptr(tid: i64) -> bool {
+    if !type_is_ptr(tid) { return false }
+    var t = g_types[tid].inner
+    while g_types[t].kind == TypeKind.Array { t = g_types[t].inner }
+    let kind = g_types[t].kind
+    return (kind == TypeKind.Struct || kind == TypeKind.Union) && g_structs[g_types[t].count].is_packed != 0
+}
+
+fn nv_simd_byte_access(inst: *IRInst, addr_tid: i64, packed: bool) -> bool {
+    if !type_is_simd(inst.tid) { return false }
+    // T.load/T.store (plain Load/Store) explicitly allow unaligned addresses.
+    if inst.op == IROp.Load || inst.op == IROp.Store || packed { return true }
+    return !type_is_ptr(addr_tid) || type_alignof(g_types[addr_tid].inner) < 16
+}
+
+fn nv_simd_bytes(f: *NvMirFn, bb: i64, mop: i64, v: i64, addr: i64, off: i64, guard: i64, load: bool) {
+    var mt = NVMEM_U8
+    if mop == NvOp.Ldg || mop == NvOp.Stg { mt |= NVSCOPE_GPU << 4 }
+    for w in 0..4 {
+        var acc = -1
+        for j in 0..4 {
+            let disp = off + w * 4 + j
+            if load {
+                let x = nvmir_new_vreg(f, NVRC_GPR)
+                if guard >= 0 { nv_emit_imm32(f, bb, x, 0, 0) }
+                let ld = nvmir_emit(f, bb, mop, NVOP_VREG, x, 0, NVOP_VREG, addr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, disp, mt)
+                nv_pred_on(f, ld, guard)
+                if j == 0 { acc = x }
+                else {
+                    let y = nv_sh_u32_imm(f, bb, NvOp.Shl, x, 0, j * 8)
+                    acc = nv_lop3_u32(f, bb, NVLOP3_OR, acc, 0, y, 0)
+                }
+            } else {
+                let x = nv_sh_u32_imm(f, bb, NvOp.Shr, v, w, j * 8)
+                let st = nvmir_emit(f, bb, mop, NVOP_NONE, -1, 0, NVOP_VREG, addr, 0, NVOP_VREG, x, 0, NVOP_NONE, 0, 0, disp, mt)
+                nv_pred_on(f, st, guard)
+            }
+        }
+        if load { nv_emit_mov(f, bb, v, w, NVOP_VREG, acc, 0) }
+    }
+}
+
 fn nv_lower_mem_sync(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
     let f = ctx.f
     let bb = *cur_bb_p
@@ -1431,6 +1479,12 @@ fn nv_lower_mem_sync(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
         let is_sh = (op == IROp.GpuLoadAS && (inst.imm & 15) == AS_SHARED) || (ctx.vloc_is_lds[inst.a] != 0u8)
         let is_loc = !is_sh && (ctx.vloc_is_local[inst.a] != 0u8)
         let mt = nv_mem_type_from_tid(inst.tid)
+        if nv_simd_byte_access(inst, ctx.vreg_tid[inst.a], ctx.has_packed) {
+            let p = nv_poison_guard(ctx, bb, inst, is_loc, -1)
+            var mop = NvOp.Ldg; if is_sh { mop = NvOp.Lds } else if is_loc { mop = NvOp.Ldl }
+            nv_simd_bytes(f, bb, mop, dv, addr, disp, p, true)
+            return true
+        }
         let p_ok = nv_poison_guard(ctx, bb, inst, is_loc, dv)
         if is_sh {
             let i = nvmir_emit(f, bb, NvOp.Lds, NVOP_VREG, dv, 0, NVOP_VREG, addr, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, disp, mt)
@@ -1458,6 +1512,10 @@ fn nv_lower_mem_sync(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
             let _pc = nvmir_emit(f, bb, NvOp.ISetP, NVOP_VREG, p_ok, 0, NVOP_VREG, pv, 0, NVOP_VREG, z, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
         }
         var mop = NvOp.Stg; if is_sh { mop = NvOp.Sts } else if is_loc { mop = NvOp.Stl }
+        if nv_simd_byte_access(inst, ctx.vreg_tid[inst.a], ctx.has_packed) {
+            nv_simd_bytes(f, bb, mop, val, addr, disp, p_ok, false)
+            return true
+        }
         let st = nvmir_emit(f, bb, mop, NVOP_NONE, -1, 0, NVOP_VREG, addr, 0, NVOP_VREG, val, 0, NVOP_NONE, 0, 0, disp, mt | (NVSCOPE_GPU << 4))
         if p_ok >= 0 { f.insts[st].pred_kind = NVOP_VREG; f.insts[st].pred = p_ok }
         return true
@@ -1782,6 +1840,403 @@ fn nv_lower_int_alu(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) -> bool {
     return false
 }
 
+fn nv_fp_const(f: *NvMirFn, bb: i64, dw: i64, hi: i64) -> i64 {
+    if dw == 1 { return nv_to_imm_or_reg(f, bb, hi) }
+    let v = nvmir_new_vreg(f, NVRC_GPR2)
+    nv_emit_imm32(f, bb, v, 0, 0)
+    nv_emit_imm32(f, bb, v, 1, hi)
+    return v
+}
+
+fn nv_fp_select(f: *NvMirFn, bb: i64, dw: i64, d: i64, p: i64, a: i64, b: i64) {
+    for i in 0..dw {
+        let _s = nvmir_emit(f, bb, NvOp.Sel, NVOP_VREG, d, i, NVOP_VREG, a, i, NVOP_VREG, b, i, NVOP_VREG, p, 0, 0, 0)
+    }
+}
+
+fn nv_fp_mad(f: *NvMirFn, bb: i64, dw: i64, a: i64, b: i64, c: i64, neg: bool) -> i64 {
+    var rc = NVRC_GPR; var mul = NvOp.FMul; var mad = NvOp.FFma
+    if dw == 2 { rc = NVRC_GPR2; mul = NvOp.DMul; mad = NvOp.DFma }
+    let d = nvmir_new_vreg(f, rc)
+    if c < 0 {
+        let _m = nvmir_emit(f, bb, mul, NVOP_VREG, d, 0, NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, 0)
+    } else {
+        var rhs = b
+        if neg && dw == 1 { rhs = nv_lop3_u32(f, bb, NVLOP3_XOR, b, 0, nv_to_imm_or_reg(f, bb, 0x80000000), 0) }
+        let i = nvmir_emit(f, bb, mad, NVOP_VREG, d, 0, NVOP_VREG, a, 0, NVOP_VREG, rhs, 0, NVOP_VREG, c, 0, 0, 0)
+        if neg && dw == 2 { f.insts[i].s1_neg = 1u8 }
+    }
+    return d
+}
+
+fn nv_emit_fsqrt(f: *NvMirFn, bb: i64, d: i64, va: i64, dw: i64) {
+    var rc = NVRC_GPR; var cmp = NvOp.FSetP
+    var frac = 23; var bias = 127; var shift = 32
+    if dw == 2 { rc = NVRC_GPR2; cmp = NvOp.DSetP; frac = 20; bias = 1023; shift = 64 }
+
+    // Scale subnormals exactly before extracting the exponent. Fold the
+    // compensation into the result's power of two, which is always normal.
+    let tiny = nvmir_new_vreg(f, NVRC_PRED)
+    let min_norm = nv_fp_const(f, bb, dw, 1 << frac)
+    let _t = nvmir_emit(f, bb, cmp, NVOP_VREG, tiny, 0, NVOP_VREG, va, 0, NVOP_VREG, min_norm, 0, NVOP_NONE, 0, 0, 0, NVCMP_LT)
+    let up = nv_fp_const(f, bb, dw, (bias + shift) << frac)
+    let xs = nv_fp_mad(f, bb, dw, va, up, -1, false)
+    let v = nvmir_new_vreg(f, rc)
+    nv_fp_select(f, bb, dw, v, tiny, xs, va)
+
+    // Keep the exponent parity and replace its upper bits with bias-1:
+    // 0.5 <= x < 2, sqrt(v) = sqrt(x) * 2^(floor(E/2)-(bias-1)/2).
+    let q = nv_sh_u32_imm(f, bb, NvOp.Shr, v, dw-1, frac+1)
+    let e = nv_sh_u32_imm(f, bb, NvOp.Shl, q, 0, frac)
+    let off = ((bias+1) >> 1) << frac
+    let adj = nvmir_new_vreg(f, NVRC_GPR)
+    nv_fp_select(f, bb, 1, adj, tiny, nv_to_imm_or_reg(f, bb, off - ((shift >> 1) << frac)), nv_to_imm_or_reg(f, bb, off))
+    let scale = nvmir_new_vreg(f, rc)
+    if dw == 2 { nv_emit_imm32(f, bb, scale, 0, 0) }
+    let _e = nvmir_emit(f, bb, NvOp.IAdd3, NVOP_VREG, scale, dw-1, NVOP_VREG, e, 0, NVOP_VREG, adj, 0, NVOP_ZERO, 0, 0, 0, 0)
+    let half = nv_fp_const(f, bb, dw, (bias-1) << frac)
+    let mask = nv_to_imm_or_reg(f, bb, 0x80000000 | ((2 << frac)-1))
+    let m = nv_lop3_u32(f, bb, NVLOP3_AND, v, dw-1, mask, 0)
+    let x = nvmir_new_vreg(f, rc)
+    if dw == 2 { nv_emit_mov(f, bb, x, 0, NVOP_VREG, v, 0) }
+    let _x = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, x, dw-1, NVOP_VREG, m, 0, NVOP_VREG, half, dw-1, NVOP_ZERO, 0, 0, NVLOP3_OR, 0)
+
+    var seed = x
+    if dw == 2 {
+        seed = nvmir_new_vreg(f, NVRC_GPR)
+        let _c1 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, seed, 0, NVOP_VREG, x, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 2 | (3 << 4))
+    }
+    let r = nvmir_new_vreg(f, NVRC_GPR)
+    let _rsq = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, r, 0, NVOP_VREG, seed, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_RSQ)
+    var y = r
+    if dw == 2 {
+        y = nvmir_new_vreg(f, NVRC_GPR2)
+        let _c2 = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, y, 0, NVOP_VREG, r, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, 3 | (2 << 4))
+    }
+    // As on AMD, refine both sqrt(x) and 1/(2*sqrt(x)) by Goldschmidt,
+    // then correct the root with fused residuals, including the rounding step.
+    var g = nv_fp_mad(f, bb, dw, x, y, -1, false)
+    var h = nv_fp_mad(f, bb, dw, half, y, -1, false)
+    for i in 0..dw {
+        let err = nv_fp_mad(f, bb, dw, h, g, half, true)
+        g = nv_fp_mad(f, bb, dw, g, err, g, false)
+        h = nv_fp_mad(f, bb, dw, h, err, h, false)
+    }
+    for i in 0..dw {
+        let residual = nv_fp_mad(f, bb, dw, g, g, x, true)
+        g = nv_fp_mad(f, bb, dw, residual, h, g, false)
+    }
+    let result = nv_fp_mad(f, bb, dw, g, scale, -1, false)
+
+    // The reduced argument retains its sign, so all negative nonzeros
+    // (including -inf) give NaN via RSQ. Restore signed zero, +inf and NaNs.
+    let p = nvmir_new_vreg(f, NVRC_PRED)
+    let inf = nv_fp_const(f, bb, dw, (2*bias+1) << frac)
+    let _lt = nvmir_emit(f, bb, cmp, NVOP_VREG, p, 0, NVOP_VREG, va, 0, NVOP_VREG, inf, 0, NVOP_NONE, 0, 0, 0, NVCMP_LT)
+    let tmp = nvmir_new_vreg(f, rc)
+    nv_fp_select(f, bb, dw, tmp, p, result, xs)
+    let z = nvmir_new_vreg(f, NVRC_PRED)
+    let _eq = nvmir_emit(f, bb, cmp, NVOP_VREG, z, 0, NVOP_VREG, va, 0, NVOP_ZERO, 0, 0, NVOP_NONE, 0, 0, 0, NVCMP_EQ)
+    nv_fp_select(f, bb, dw, d, z, va, tmp)
+}
+
+
+// Scalarize each thread's four words. Use separate pairs for double lanes:
+// spill offsets are per word and wide MIR operands start at subregister zero.
+fn nv_vec_lane(f: *NvMirFn, bb: i64, v: i64, lane: i64, dw: i64) -> i64 {
+    var rc = NVRC_GPR
+    if dw == 2 { rc = NVRC_GPR2 }
+    let r = nvmir_new_vreg(f, rc)
+    for w in 0..dw { nv_emit_mov(f, bb, r, w, NVOP_VREG, v, lane * dw + w) }
+    return r
+}
+
+fn nv_vec_int(f: *NvMirFn, bb: i64, op: i64, a: i64, b: i64) -> i64 {
+    var mop = NvOp.IAdd3
+    if op == IROp.VMul { mop = NvOp.IMad }
+    let r = nvmir_new_vreg(f, NVRC_GPR)
+    let i = nvmir_emit(f, bb, mop, NVOP_VREG, r, 0, NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_ZERO, 0, 0, 0, 0)
+    if op == IROp.VSub { f.insts[i].s1_neg = 1u8 }
+    return r
+}
+
+fn nv_vec_byte(f: *NvMirFn, bb: i64, a: i64, i: i64, mask: i64) -> i64 {
+    let v = nv_sh_u32_imm(f, bb, NvOp.Shr, a, i / 4, (i & 3) * 8)
+    return nv_lop3_u32(f, bb, NVLOP3_AND, v, 0, mask, 0)
+}
+
+fn nv_vec_u8(ctx: *NvIselCtx, bb: i64, inst: *IRInst, d: i64, a: i64, b: i64) {
+    let f = ctx.f
+    let op = inst.op
+    let mask = nv_to_imm_or_reg(f, bb, 255)
+    if op == IROp.VExtract {
+        nv_emit_mov(f, bb, d, 0, NVOP_VREG, nv_vec_byte(f, bb, a, inst.imm, mask), 0)
+        return
+    }
+    if op == IROp.VSplat {
+        let v = nv_lop3_u32(f, bb, NVLOP3_AND, a, 0, mask, 0)
+        let x = nv_vec_int(f, bb, IROp.VMul, v, nv_to_imm_or_reg(f, bb, 0x01010101))
+        for w in 0..4 { nv_emit_mov(f, bb, d, w, NVOP_VREG, x, 0) }
+        return
+    }
+    var group = 4; var stride = 8
+    if op == IROp.VEqMask {
+        group = 16; stride = 1
+        if inst.imm != 0 { group = 8; stride = 4 }
+    } else if op == IROp.VHAdd { group = 16 }
+    else if op != IROp.VAdd && op != IROp.VSub && op != IROp.VMul && op != IROp.VMinU8 && op != IROp.VInsert {
+        gpu_ice("nv_sass", ctx.fi, "unsupported packed byte operation")
+    }
+    for w in 0..(16 / group) {
+        var acc = nv_to_imm_or_reg(f, bb, 0)
+        for j in 0..group {
+            let i = w * group + j
+            let x = nv_vec_byte(f, bb, a, i, mask)
+            if op == IROp.VHAdd {
+                acc = nv_vec_int(f, bb, IROp.VAdd, acc, x)
+                continue
+            }
+            var r = x
+            if op == IROp.VInsert {
+                if i == inst.imm { r = nv_lop3_u32(f, bb, NVLOP3_AND, b, 0, mask, 0) }
+            } else {
+                let y = nv_vec_byte(f, bb, b, i, mask)
+                if op == IROp.VMinU8 || op == IROp.VEqMask {
+                    let p = nvmir_new_vreg(f, NVRC_PRED)
+                    var cmp = NVCMP_LT; if op == IROp.VEqMask { cmp = NVCMP_EQ }
+                    nv_emit_icmp_to_pred(f, bb, p, cmp, false, 1, x, y)
+                    r = nvmir_new_vreg(f, NVRC_GPR)
+                    if op == IROp.VEqMask { nv_pred_to_u32(f, bb, r, p) }
+                    else { nv_fp_select(f, bb, 1, r, p, x, y) }
+                } else {
+                    let z = nv_vec_int(f, bb, op, x, y)
+                    r = nv_lop3_u32(f, bb, NVLOP3_AND, z, 0, mask, 0)
+                }
+            }
+            if j > 0 { r = nv_sh_u32_imm(f, bb, NvOp.Shl, r, 0, j * stride) }
+            acc = nv_lop3_u32(f, bb, NVLOP3_OR, acc, 0, r, 0)
+        }
+        if op == IROp.VHAdd { acc = nv_lop3_u32(f, bb, NVLOP3_AND, acc, 0, mask, 0) }
+        nv_emit_mov(f, bb, d, w, NVOP_VREG, acc, 0)
+    }
+}
+
+fn nv_vec_add(f: *NvMirFn, bb: i64, tid: i64, a: i64, b: i64, sub: bool) -> i64 {
+    var mop = NvOp.IAdd3; var rc = NVRC_GPR
+    if tid == TID_F32X4 { mop = NvOp.FAdd }
+    if tid == TID_F64X2 { mop = NvOp.DAdd; rc = NVRC_GPR2 }
+    let r = nvmir_new_vreg(f, rc)
+    let i = nvmir_emit(f, bb, mop, NVOP_VREG, r, 0, NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_ZERO, 0, 0, 0, 0)
+    if sub { f.insts[i].s1_neg = 1u8 }
+    return r
+}
+
+fn nv_is_simd_op(inst: *IRInst) -> bool {
+    let op = inst.op
+    return (op >= IROp.VSplat && op <= IROp.VHAdd) || op == IROp.VEqMask || op == IROp.VMinU8 ||
+           (op == IROp.VFma && type_is_simd(inst.tid))
+}
+
+fn nv_emit_simd(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
+    let f = ctx.f; let op = inst.op; let tid = inst.tid
+    let d = ctx.vreg_mir[inst.dst]; let a = ctx.vreg_mir[inst.a]
+    var b = -1; if inst.b >= 0 { b = ctx.vreg_mir[inst.b] }
+    if op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor {
+        var lut = NVLOP3_XOR
+        if op == IROp.VAnd { lut = NVLOP3_AND } else if op == IROp.VOr { lut = NVLOP3_OR }
+        for w in 0..4 {
+            let _i = nvmir_emit(f, bb, NvOp.Lop3, NVOP_VREG, d, w, NVOP_VREG, a, w, NVOP_VREG, b, w, NVOP_ZERO, 0, 0, lut, 0)
+        }
+        return
+    }
+    if tid == TID_U8X16 || op == IROp.VEqMask { nv_vec_u8(ctx, bb, inst, d, a, b); return }
+    var dw = 1; if tid == TID_F64X2 { dw = 2 }
+    if op == IROp.VExtract {
+        for w in 0..dw { nv_emit_mov(f, bb, d, w, NVOP_VREG, a, inst.imm * dw + w) }
+        return
+    }
+    if op == IROp.VHAdd {
+        let x = nv_vec_lane(f, bb, a, 0, dw)
+        let y = nv_vec_lane(f, bb, a, 1, dw)
+        var l = x; var r = y
+        if dw == 1 {
+            l = nv_vec_add(f, bb, tid, x, nv_vec_lane(f, bb, a, 2, dw), false)
+            r = nv_vec_add(f, bb, tid, y, nv_vec_lane(f, bb, a, 3, dw), false)
+        }
+        nv_copy_val(f, bb, d, nv_vec_add(f, bb, tid, l, r, false), dw)
+        return
+    }
+    for i in 0..(4 / dw) {
+        var r = a
+        if op == IROp.VInsert && i == inst.imm { r = b }
+        else if op != IROp.VSplat {
+            let x = nv_vec_lane(f, bb, a, i, dw)
+            if op == IROp.VInsert { r = x }
+            else if op == IROp.VSqrt {
+                r = nvmir_new_vreg(f, f.vregs[x].rc)
+                nv_emit_fsqrt(f, bb, r, x, dw)
+            } else {
+                let y = nv_vec_lane(f, bb, b, i, dw)
+                if op == IROp.VAdd || op == IROp.VSub { r = nv_vec_add(f, bb, tid, x, y, op == IROp.VSub) }
+                else if op == IROp.VDiv { r = nv_vec_div(f, bb, x, y, dw) }
+                else if op == IROp.VFma { r = nv_fp_mad(f, bb, dw, x, y, nv_vec_lane(f, bb, ctx.vreg_mir[inst.aux], i, dw), false) }
+                else if op == IROp.VMul {
+                    if tid == TID_F32X4 || tid == TID_F64X2 { r = nv_fp_mad(f, bb, dw, x, y, -1, false) }
+                    else { r = nv_vec_int(f, bb, op, x, y) }
+                } else { gpu_ice("nv_sass", ctx.fi, "unsupported SIMD operation") }
+            }
+        }
+        for w in 0..dw { nv_emit_mov(f, bb, d, i * dw + w, NVOP_VREG, r, w) }
+    }
+}
+
+fn nv_vec_cmp(f: *NvMirFn, bb: i64, a: i64, b: i64, cmp: i64) -> i64 {
+    let p = nvmir_new_vreg(f, NVRC_PRED)
+    let _i = nvmir_emit(f, bb, NvOp.DSetP, NVOP_VREG, p, 0, NVOP_VREG, a, 0, NVOP_VREG, b, 0, NVOP_NONE, 0, 0, 0, cmp)
+    return p
+}
+
+fn nv_vec_choose(f: *NvMirFn, bb: i64, p: i64, a: i64, b: i64) -> i64 {
+    let r = nvmir_new_vreg(f, f.vregs[a].rc)
+    var dw = 1; if f.vregs[a].rc == NVRC_GPR2 { dw = 2 }
+    nv_fp_select(f, bb, dw, r, p, a, b)
+    return r
+}
+
+fn nv_vec_f2f(f: *NvMirFn, bb: i64, x: i64, widen: bool) -> i64 {
+    var rc = NVRC_GPR; var cv = 2 | (3 << 4)
+    if widen { rc = NVRC_GPR2; cv = 3 | (2 << 4) }
+    let d = nvmir_new_vreg(f, rc)
+    let _i = nvmir_emit(f, bb, NvOp.F2F, NVOP_VREG, d, 0, NVOP_VREG, x, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, cv)
+    return d
+}
+
+fn nv_vec_pair(f: *NvMirFn, bb: i64, lo: i64, hi: i64) -> i64 {
+    let d = nvmir_new_vreg(f, NVRC_GPR2)
+    nv_emit_mov(f, bb, d, 0, NVOP_VREG, lo, 0)
+    nv_emit_mov(f, bb, d, 1, NVOP_VREG, hi, 0)
+    return d
+}
+
+fn nv_vec_norm(f: *NvMirFn, bb: i64, v: i64, expo: *i64) -> i64 {
+    let tiny = nv_vec_cmp(f, bb, v, nv_fp_const(f, bb, 2, 1 << 20), NVCMP_LT)
+    let up = nv_fp_const(f, bb, 2, 1087 << 20)
+    let t = nv_vec_choose(f, bb, tiny, nv_fp_mad(f, bb, 2, v, up, -1, false), v)
+    let adj = nv_vec_choose(f, bb, tiny, nv_to_imm_or_reg(f, bb, 64), nv_to_imm_or_reg(f, bb, 0))
+    *expo = nv_vec_int(f, bb, IROp.VSub, nv_sh_u32_imm(f, bb, NvOp.Shr, t, 1, 20), adj)
+    let frac = nv_lop3_u32(f, bb, NVLOP3_AND, t, 1, nv_to_imm_or_reg(f, bb, 0xFFFFF), 0)
+    let hi = nv_lop3_u32(f, bb, NVLOP3_OR, frac, 0, nv_to_imm_or_reg(f, bb, 0x3FF00000), 0)
+    return nv_vec_pair(f, bb, t, hi)
+}
+
+// Round a normalized quotient q in [1,2] on the subnormal output grid. For
+// exponent E = -1022-k, adding 2^k then subtracting it rounds to multiples
+// of 2^(k-52). Only an exact midpoint on this grid can double round. At a
+// midpoint use the sign of a-b*q (DFMA) to move q one ulp toward a/b,
+// retaining the ties-to-even result when the residual is zero.
+fn nv_vec_underflow(f: *NvMirFn, bb: i64, q: i64, a: i64, b: i64, e: i64) -> i64 {
+    let zero = nv_fp_const(f, bb, 2, 0)
+    let z = nv_to_imm_or_reg(f, bb, 0)
+    let be = nv_vec_int(f, bb, IROp.VSub, nv_to_imm_or_reg(f, bb, 1), e)
+    let bias = nv_vec_pair(f, bb, z, nv_sh_u32_imm(f, bb, NvOp.Shl, be, 0, 20))
+    let hi = nv_vec_add(f, bb, TID_F64X2, q, bias, false)
+    let rounded = nv_vec_add(f, bb, TID_F64X2, hi, bias, true)
+    let delta = nv_vec_add(f, bb, TID_F64X2, q, rounded, true)
+    let abs_d = nv_vec_pair(f, bb, delta, nv_lop3_u32(f, bb, NVLOP3_AND, delta, 1, nv_to_imm_or_reg(f, bb, 0x7FFFFFFF), 0))
+    let half = nv_fp_mad(f, bb, 2, bias, nv_fp_const(f, bb, 2, 970 << 20), -1, false)
+    let rem = nv_fp_mad(f, bb, 2, b, q, a, true)
+    let ulp = nv_fp_const(f, bb, 2, 971 << 20)
+    let up = nv_vec_add(f, bb, TID_F64X2, q, ulp, false)
+    let down = nv_vec_add(f, bb, TID_F64X2, q, ulp, true)
+    let r = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, rem, zero, NVCMP_LT), down, q)
+    let shifted = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, rem, zero, NVCMP_GT), up, r)
+    let exact = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, abs_d, half, NVCMP_EQ), shifted, q)
+    let t = nv_vec_add(f, bb, TID_F64X2, exact, bias, false)
+    let result = nv_vec_add(f, bb, TID_F64X2, t, bias, true)
+    // Scale the already-rounded multiple by 2^-k, then by 2^-1022.
+    let inv = nv_vec_int(f, bb, IROp.VSub, nv_to_imm_or_reg(f, bb, 2046), be)
+    let factor = nv_vec_pair(f, bb, z, nv_sh_u32_imm(f, bb, NvOp.Shl, inv, 0, 20))
+    let scaled = nv_fp_mad(f, bb, 2, result, factor, -1, false)
+    return nv_fp_mad(f, bb, 2, scaled, nv_fp_const(f, bb, 2, 1 << 20), -1, false)
+}
+
+// The reciprocal seed only sees a normal number in [1,2]. Two fused
+// Newton steps refine it to double precision. Correct the quotient with
+// fused residuals before applying the exponent. For f32 the exact quotient
+// of two 24-bit significands is either a midpoint or farther from it than
+// the f64 rounding error, so conversion rounds once to the required grid.
+fn nv_vec_div(f: *NvMirFn, bb: i64, x: i64, y: i64, dw: i64) -> i64 {
+    var va = x; var vb = y
+    if dw == 1 { va = nv_vec_f2f(f, bb, x, true); vb = nv_vec_f2f(f, bb, y, true) }
+    let sign = nv_lop3_u32(f, bb, NVLOP3_XOR, va, 1, vb, 1)
+    let mask = nv_to_imm_or_reg(f, bb, 0x7FFFFFFF)
+    let ax = nv_vec_pair(f, bb, va, nv_lop3_u32(f, bb, NVLOP3_AND, va, 1, mask, 0))
+    let ay = nv_vec_pair(f, bb, vb, nv_lop3_u32(f, bb, NVLOP3_AND, vb, 1, mask, 0))
+    var ex = 0; var ey = 0
+    let mx = nv_vec_norm(f, bb, ax, &ex)
+    let b = nv_vec_norm(f, bb, ay, &ey)
+    let lt = nv_vec_cmp(f, bb, mx, b, NVCMP_LT)
+    let a = nv_vec_choose(f, bb, lt, nv_vec_add(f, bb, TID_F64X2, mx, mx, false), mx)
+    let adj = nv_vec_choose(f, bb, lt, nv_to_imm_or_reg(f, bb, 1), nv_to_imm_or_reg(f, bb, 0))
+    let e = nv_vec_int(f, bb, IROp.VSub, nv_vec_int(f, bb, IROp.VSub, ex, ey), adj)
+    let seed = nv_vec_f2f(f, bb, b, false)
+    let inv = nvmir_new_vreg(f, NVRC_GPR)
+    let _m = nvmir_emit(f, bb, NvOp.MuFu, NVOP_VREG, inv, 0, NVOP_VREG, seed, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMUFU_RCP)
+    var r = nv_vec_f2f(f, bb, inv, true)
+    let one = nv_fp_const(f, bb, 2, 1023 << 20)
+    for i in 0..2 {
+        let err = nv_fp_mad(f, bb, 2, b, r, one, true)
+        r = nv_fp_mad(f, bb, 2, err, r, r, false)
+    }
+    var q = nv_fp_mad(f, bb, 2, a, r, -1, false)
+    for i in 0..2 {
+        let rem = nv_fp_mad(f, bb, 2, b, q, a, true)
+        q = nv_fp_mad(f, bb, 2, rem, r, q, false)
+    }
+    // The last Newton correction can itself land on a rounding midpoint
+    // (e.g. 1 / nextDown(1)). The candidate is faithful. Compare the
+    // residual to half an ulp times b: an exact midpoint between normal
+    // doubles would need 54 significant bits after cancelling powers of
+    // two, impossible for a quotient of two 53-bit significands.
+    let residual = nv_fp_mad(f, bb, 2, b, q, a, true)
+    let bound = nv_fp_mad(f, bb, 2, b, nv_fp_const(f, bb, 2, 970 << 20), -1, false)
+    let neg_bound = nv_fp_mad(f, bb, 2, b, nv_fp_const(f, bb, 2, (970 << 20) | 0x80000000), -1, false)
+    let step = nv_fp_const(f, bb, 2, 971 << 20)
+    let more = nv_vec_add(f, bb, TID_F64X2, q, step, false)
+    let less = nv_vec_add(f, bb, TID_F64X2, q, step, true)
+    q = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, residual, bound, NVCMP_GT), more, q)
+    q = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, residual, neg_bound, NVCMP_LT), less, q)
+    let zero = nv_fp_const(f, bb, 2, 0)
+    let inf = nv_fp_const(f, bb, 2, 0x7FF00000)
+    let nan = nv_fp_const(f, bb, 2, 0x7FF80000)
+    let biased = nv_vec_int(f, bb, IROp.VAdd, e, nv_to_imm_or_reg(f, bb, 1023))
+    let scale = nv_vec_pair(f, bb, zero, nv_sh_u32_imm(f, bb, NvOp.Shl, biased, 0, 20))
+    var result = nv_fp_mad(f, bb, 2, q, scale, -1, false)
+    if dw == 2 {
+        let small = nv_vec_underflow(f, bb, q, a, b, e)
+        let p = nvmir_new_vreg(f, NVRC_PRED)
+        nv_emit_icmp_to_pred(f, bb, p, NVCMP_LT, true, 1, e, nv_to_imm_or_reg(f, bb, -1022))
+        result = nv_vec_choose(f, bb, p, small, result)
+        nv_emit_icmp_to_pred(f, bb, p, NVCMP_LT, true, 1, e, nv_to_imm_or_reg(f, bb, -1075))
+        result = nv_vec_choose(f, bb, p, zero, result)
+        nv_emit_icmp_to_pred(f, bb, p, NVCMP_GT, true, 1, e, nv_to_imm_or_reg(f, bb, 1023))
+        result = nv_vec_choose(f, bb, p, inf, result)
+    }
+    // Zero/zero and infinity/infinity are invalid. Unordered compares
+    // handle a NaN in either argument independently of the selected result.
+    result = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ax, zero, NVCMP_EQ), zero, result)
+    result = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ax, inf, NVCMP_EQ), inf, result)
+    let div0 = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ax, zero, NVCMP_EQ), nan, inf)
+    let divinf = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ax, inf, NVCMP_EQ), nan, zero)
+    result = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ay, zero, NVCMP_EQ), div0, result)
+    result = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ay, inf, NVCMP_EQ), divinf, result)
+    result = nv_vec_choose(f, bb, nv_vec_cmp(f, bb, ax, ay, 8), nan, result)
+    let s = nv_lop3_u32(f, bb, NVLOP3_AND, sign, 0, nv_to_imm_or_reg(f, bb, 0x80000000), 0)
+    result = nv_vec_pair(f, bb, result, nv_lop3_u32(f, bb, NVLOP3_OR, result, 1, s, 0))
+    if dw == 1 { return nv_vec_f2f(f, bb, result, false) }
+    return result
+}
+
 fn nv_lower_fp_alu(ctx: *NvIselCtx, bb: i64, inst: *IRInst) {
     let f = ctx.f
     let op = inst.op
@@ -1963,9 +2418,8 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
         let pi = inst.imm
         let off = ctx.abi.cbank_base + ctx.abi.param_off[pi]
         let dw = nv_tid_dwords(inst.tid)
-        let _l0 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, dv, 0, NVOP_CBUF, off, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
-        if dw > 1 {
-            let _l1 = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, dv, 1, NVOP_CBUF, off + 4, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
+        for w in 0..dw {
+            let _l = nvmir_emit(f, bb, NvOp.Ldc, NVOP_VREG, dv, w, NVOP_CBUF, off + 4 * w, 0, NVOP_NONE, 0, 0, NVOP_NONE, 0, 0, 0, NVMEM_B32)
         }
         return
     }
@@ -2016,6 +2470,7 @@ fn nv_lower_inst(ctx: *NvIselCtx, cur_bb_p: *i64, inst: *IRInst) {
         }
         return
     }
+    if nv_is_simd_op(inst) { nv_emit_simd(ctx, bb, inst); return }
     if nv_lower_mem_sync(ctx, cur_bb_p, inst) { return }
     if nv_lower_int_alu(ctx, cur_bb_p, inst) { return }
     nv_lower_fp_alu(ctx, bb, inst)
@@ -2211,6 +2666,7 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     while v < vc {
         ctx.vreg_tid[v] = TID_I64
         if v < m.vtid_cnt && g_gpu_vreg_tid != null { ctx.vreg_tid[v] = g_gpu_vreg_tid[m.vtid_start + v] }
+        if nv_packed_ptr(ctx.vreg_tid[v]) { ctx.has_packed = true }
         ctx.vreg_mir[v] = nvmir_new_vreg(f, nv_tid_rc(ctx.vreg_tid[v]))
         ctx.vloc_is_local[v] = 0u8; ctx.vloc_is_lds[v] = 0u8
         ctx.vloc_slot[v] = -1; ctx.vloc_off[v] = 0

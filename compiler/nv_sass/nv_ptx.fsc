@@ -93,6 +93,7 @@ struct PtxCtx {
     has_barrier: bool,
     has_watchdog: bool,
     poison_on: bool,
+    has_packed: bool,
     aux_lbl: i64,
     coop_d_ptr: i64,
     coop_stride: i64,
@@ -536,6 +537,228 @@ fn ptx_emit_coop_mma(ctx: *PtxCtx, inst: *IRInst) {
     ptx_s(b, "L_AU_"); ptx_i64(b, l_end); ptx_s(b, ":\n")
 }
 
+// Vector registers occupy separate banks of b32 words or b64 double
+// lanes. A second bank stages incoming phi values before any overwrite.
+fn ptx_vec_reg(ctx: *PtxCtx, v: i64, lane: i64, temp: bool) {
+    var off = v
+    if temp { off += ctx.vc }
+    if ctx.vreg_tid[v] == TID_F64X2 {
+        ptx_s(ctx.b, "%vd"); ptx_i64(ctx.b, off * 2 + lane)
+    } else {
+        ptx_s(ctx.b, "%v"); ptx_i64(ctx.b, off * 4 + lane)
+    }
+}
+
+fn ptx_vec_count(tid: i64) -> i64 {
+    if tid == TID_F64X2 { return 2 }
+    return 4
+}
+
+fn ptx_vec_bits(tid: i64) -> *const u8 {
+    if tid == TID_F64X2 { return "b64" }
+    return "b32"
+}
+
+fn ptx_vec_copy(ctx: *PtxCtx, d: i64, a: i64, to_tmp: bool, from_tmp: bool) {
+    let b = ctx.b
+    let tid = ctx.vreg_tid[d]
+    for i in 0..ptx_vec_count(tid) {
+        ptx_s(b, "\tmov."); ptx_s(b, ptx_vec_bits(tid)); ptx_s(b, " ")
+        ptx_vec_reg(ctx, d, i, to_tmp); ptx_s(b, ", "); ptx_vec_reg(ctx, a, i, from_tmp); ptx_s(b, ";\n")
+    }
+}
+
+fn ptx_vec_mem(ctx: *PtxCtx, inst: *IRInst) {
+    let b = ctx.b; let op = inst.op; let tid = inst.tid
+    let load = op == IROp.Load || op == IROp.GpuLoadAS || op == IROp.SlotLoad || op == IROp.GpuKernArgLoad
+    var v = inst.dst
+    var off = 0; var sp = "param"; var sym = "__fp"
+    var indirect = false; var guard = false
+    if op == IROp.SlotLoad || op == IROp.SlotStore {
+        if !load { v = inst.a }
+        if ctx.lds_slot_off[inst.imm] >= 0 {
+            off = ctx.lds_slot_off[inst.imm]; sp = "shared"; sym = "__ficsh_smem"
+        } else {
+            off = ctx.slot_off[inst.imm]; sp = "local"; sym = "__ficsh_loc"
+        }
+    } else if op != IROp.GpuKernArgLoad {
+        indirect = true
+        if !load { v = inst.b }
+        var space = 0
+        if op == IROp.Load || op == IROp.Store { off = inst.imm } else { space = inst.imm & 15 }
+        sp = ptx_space_str(ctx, inst.a, space)
+        guard = ptx_poison_guard(ctx, inst, cstr_eq(sp, "local"), -1)
+    }
+    let count = ptx_vec_count(tid)
+    if indirect && nv_simd_byte_access(inst, ctx.vreg_tid[inst.a], ctx.has_packed) {
+        let width = 16 / count
+        for i in 0..count {
+            if load { ptx_s(b, "\tmov.b64 %td0, 0;\n") }
+            else {
+                if width == 8 { ptx_s(b, "\tmov.b64 %td0, ") } else { ptx_s(b, "\tcvt.u64.u32 %td0, ") }
+                ptx_vec_reg(ctx, v, i, false); ptx_s(b, ";\n")
+            }
+            for j in 0..width {
+                if load {
+                    if guard { ptx_s(b, "\tmov.b32 %ts0, 0;\n") }
+                    ptx_guard_pfx(b, guard); ptx_s(b, "ld."); ptx_s(b, sp); ptx_s(b, ".u8 %ts0, [")
+                } else {
+                    ptx_s(b, "\tshr.u64 %td1, %td0, "); ptx_i64(b, 8 * j); ptx_s(b, ";\n\tcvt.u32.u64 %ts0, %td1;\n")
+                    ptx_guard_pfx(b, guard); ptx_s(b, "st."); ptx_s(b, sp); ptx_s(b, ".u8 [")
+                }
+                ptx_r(ctx, inst.a); ptx_s(b, "+"); ptx_i64(b, off + i * width + j)
+                if load {
+                    ptx_s(b, "];\n\tcvt.u64.u32 %td1, %ts0;\n\tshl.b64 %td1, %td1, "); ptx_i64(b, 8 * j)
+                    ptx_s(b, ";\n\tor.b64 %td0, %td0, %td1;\n")
+                } else { ptx_s(b, "], %ts0;\n") }
+            }
+            if load {
+                if width == 8 { ptx_s(b, "\tmov.b64 ") } else { ptx_s(b, "\tcvt.u32.u64 ") }
+                ptx_vec_reg(ctx, v, i, false); ptx_s(b, ", %td0;\n")
+            }
+        }
+        return
+    }
+    for i in 0..count {
+        let bs = ptx_vec_bits(tid)
+        if guard && load {
+            ptx_s(b, "\tmov."); ptx_s(b, bs); ptx_s(b, " "); ptx_vec_reg(ctx, v, i, false); ptx_s(b, ", 0;\n")
+        }
+        ptx_guard_pfx(b, guard)
+        if load { ptx_s(b, "ld.") } else { ptx_s(b, "st.") }
+        ptx_s(b, sp); ptx_s(b, "."); ptx_s(b, bs); ptx_s(b, " ")
+        if load { ptx_vec_reg(ctx, v, i, false); ptx_s(b, ", ") }
+        ptx_s(b, "[")
+        if indirect { ptx_r(ctx, inst.a) }
+        else {
+            ptx_s(b, sym)
+            if op == IROp.GpuKernArgLoad { ptx_i64(b, inst.imm) }
+        }
+        let disp = off + i * (16 / count)
+        if disp != 0 { ptx_s(b, "+"); ptx_i64(b, disp) }
+        ptx_s(b, "]")
+        if !load { ptx_s(b, ", "); ptx_vec_reg(ctx, v, i, false) }
+        ptx_s(b, ";\n")
+    }
+}
+
+fn ptx_vec_byte(ctx: *PtxCtx, v: i64, i: i64, reg: *const u8) {
+    let b = ctx.b
+    ptx_s(b, "\tshr.u32 "); ptx_s(b, reg); ptx_s(b, ", "); ptx_vec_reg(ctx, v, i / 4, false)
+    ptx_s(b, ", "); ptx_i64(b, (i & 3) * 8); ptx_s(b, ";\n\tand.b32 ")
+    ptx_s(b, reg); ptx_s(b, ", "); ptx_s(b, reg); ptx_s(b, ", 255;\n")
+}
+
+fn ptx_vec_u8(ctx: *PtxCtx, inst: *IRInst) {
+    let b = ctx.b; let op = inst.op; let d = inst.dst
+    if op == IROp.VExtract {
+        ptx_vec_byte(ctx, inst.a, inst.imm, "%ts0")
+        ptx_s(b, "\tmov.b32 "); ptx_r(ctx, d); ptx_s(b, ", %ts0;\n")
+        return
+    }
+    if op == IROp.VSplat {
+        ptx_s(b, "\tand.b32 %ts0, "); ptx_r(ctx, inst.a); ptx_s(b, ", 255;\n\tmul.lo.u32 %ts0, %ts0, 16843009;\n")
+        for i in 0..4 { ptx_s(b, "\tmov.b32 "); ptx_vec_reg(ctx, d, i, false); ptx_s(b, ", %ts0;\n") }
+        return
+    }
+    if op == IROp.VHAdd || op == IROp.VEqMask { ptx_s(b, "\tmov.b64 %td0, 0;\n") }
+    for i in 0..16 {
+        ptx_vec_byte(ctx, inst.a, i, "%ts0")
+        if op == IROp.VHAdd {
+            ptx_s(b, "\tcvt.u64.u32 %td1, %ts0;\n\tadd.u64 %td0, %td0, %td1;\n")
+            continue
+        }
+        if op == IROp.VInsert {
+            if i == inst.imm { ptx_s(b, "\tand.b32 %ts0, "); ptx_r(ctx, inst.b); ptx_s(b, ", 255;\n") }
+        } else {
+            ptx_vec_byte(ctx, inst.b, i, "%ts1")
+            if op == IROp.VEqMask {
+                var bit = i; if inst.imm != 0 { bit = 4 * i }
+                ptx_s(b, "\tsetp.eq.u32 %tp0, %ts0, %ts1;\n\t@%tp0 or.b64 %td0, %td0, ")
+                ptx_i64(b, 1 << bit); ptx_s(b, ";\n")
+                continue
+            }
+            if op == IROp.VAdd { ptx_s(b, "\tadd.u32") }
+            else if op == IROp.VSub { ptx_s(b, "\tsub.u32") }
+            else if op == IROp.VMul { ptx_s(b, "\tmul.lo.u32") }
+            else if op == IROp.VMinU8 { ptx_s(b, "\tmin.u32") }
+            else { gpu_ice("nv_ptx", ctx.fi, "unsupported packed byte operation") }
+            ptx_s(b, " %ts0, %ts0, %ts1;\n\tand.b32 %ts0, %ts0, 255;\n")
+        }
+        if (i & 3) == 0 { ptx_s(b, "\tmov.b32 %ts2, %ts0;\n") }
+        else {
+            ptx_s(b, "\tshl.b32 %ts0, %ts0, "); ptx_i64(b, 8 * (i & 3)); ptx_s(b, ";\n\tor.b32 %ts2, %ts2, %ts0;\n")
+            if (i & 3) == 3 { ptx_s(b, "\tmov.b32 "); ptx_vec_reg(ctx, d, i / 4, false); ptx_s(b, ", %ts2;\n") }
+        }
+    }
+    if op == IROp.VHAdd || op == IROp.VEqMask {
+        if op == IROp.VHAdd { ptx_s(b, "\tand.b64 %td0, %td0, 255;\n") }
+        if ptx_is64(ctx, d) { ptx_s(b, "\tmov.b64 ") } else { ptx_s(b, "\tcvt.u32.u64 ") }
+        ptx_r(ctx, d); ptx_s(b, ", %td0;\n")
+    }
+}
+
+fn ptx_emit_simd(ctx: *PtxCtx, inst: *IRInst) {
+    let b = ctx.b; let op = inst.op; let tid = inst.tid
+    let a = inst.a; let d = inst.dst
+    let bitwise = op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor
+    if op == IROp.Mov || op == IROp.GpuExpect { ptx_vec_copy(ctx, d, a, false, false); return }
+    if !bitwise && op != IROp.Select && (op == IROp.VEqMask || tid == TID_U8X16) {
+        ptx_vec_u8(ctx, inst); return
+    }
+    let bs = ptx_vec_bits(tid)
+    var ts = "u32"
+    if tid == TID_F32X4 { ts = "rn.f32" } else if tid == TID_F64X2 { ts = "rn.f64" }
+    if op == IROp.VExtract {
+        ptx_s(b, "\tmov."); ptx_s(b, bs); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", ")
+        ptx_vec_reg(ctx, a, inst.imm, false); ptx_s(b, ";\n")
+        return
+    }
+    if op == IROp.VHAdd {
+        if tid == TID_F64X2 {
+            ptx_s(b, "\tadd.rn.f64 "); ptx_r(ctx, d); ptx_s(b, ", ")
+            ptx_vec_reg(ctx, a, 0, false); ptx_s(b, ", "); ptx_vec_reg(ctx, a, 1, false); ptx_s(b, ";\n")
+        } else {
+            for j in 0..2 {
+                ptx_s(b, "\tadd."); ptx_s(b, ts); ptx_s(b, " %ts"); ptx_i64(b, j); ptx_s(b, ", ")
+                ptx_vec_reg(ctx, a, j, false); ptx_s(b, ", "); ptx_vec_reg(ctx, a, j+2, false); ptx_s(b, ";\n")
+            }
+            ptx_s(b, "\tadd."); ptx_s(b, ts); ptx_s(b, " "); ptx_r(ctx, d); ptx_s(b, ", %ts0, %ts1;\n")
+        }
+        return
+    }
+    var mn = ""
+    if op == IROp.Select {
+        ptx_s(b, "\tsetp.ne.u32 %tp0, "); ptx_r(ctx, a); ptx_s(b, ", 0;\n")
+        mn = "selp."; ts = bs
+    } else if op == IROp.VInsert || op == IROp.VSplat { mn = "mov."; ts = bs }
+    else if op == IROp.VAdd { mn = "add." }
+    else if op == IROp.VSub { mn = "sub." }
+    else if op == IROp.VMul {
+        mn = "mul."
+        if tid == TID_I32X4 || tid == TID_U32X4 { mn = "mul.lo." }
+    } else if op == IROp.VDiv { mn = "div." }
+    else if op == IROp.VSqrt { mn = "sqrt." }
+    else if op == IROp.VFma { mn = "fma." }
+    else if op == IROp.VAnd { mn = "and."; ts = bs }
+    else if op == IROp.VOr { mn = "or."; ts = bs }
+    else if op == IROp.VXor { mn = "xor."; ts = bs }
+    else { gpu_ice("nv_ptx", ctx.fi, "unsupported SIMD operation") }
+    for i in 0..ptx_vec_count(tid) {
+        ptx_s(b, "\t"); ptx_s(b, mn); ptx_s(b, ts); ptx_s(b, " "); ptx_vec_reg(ctx, d, i, false); ptx_s(b, ", ")
+        if op == IROp.Select {
+            ptx_vec_reg(ctx, inst.b, i, false); ptx_s(b, ", "); ptx_vec_reg(ctx, inst.aux, i, false); ptx_s(b, ", %tp0")
+        } else if op == IROp.VInsert && i == inst.imm { ptx_r(ctx, inst.b) }
+        else if op == IROp.VSplat || (op == IROp.VInsert && !type_is_simd(ctx.vreg_tid[a])) { ptx_r(ctx, a) }
+        else {
+            ptx_vec_reg(ctx, a, i, false)
+            if op != IROp.VSqrt && op != IROp.VInsert { ptx_s(b, ", "); ptx_vec_reg(ctx, inst.b, i, false) }
+            if op == IROp.VFma { ptx_s(b, ", "); ptx_vec_reg(ctx, inst.aux, i, false) }
+        }
+        ptx_s(b, ";\n")
+    }
+}
+
 fn ptx_emit_mem_sync(ctx: *PtxCtx, inst: *IRInst) -> bool {
     let op = inst.op
     let b = ctx.b
@@ -875,6 +1098,14 @@ fn ptx_emit_inst(ctx: *PtxCtx, inst: *IRInst) {
         ptx_emit_trap_if(ctx, "%tp0", &tr, false)
         return
     }
+    if nv_is_simd_op(inst) { ptx_emit_simd(ctx, inst); return }
+    if (op == IROp.Mov || op == IROp.GpuExpect || op == IROp.Select) && type_is_simd(inst.tid) {
+        ptx_emit_simd(ctx, inst); return
+    }
+    if (op == IROp.Load || op == IROp.Store || op == IROp.GpuLoadAS || op == IROp.GpuStoreAS ||
+        op == IROp.SlotLoad || op == IROp.SlotStore || op == IROp.GpuKernArgLoad) && type_is_simd(inst.tid) {
+        ptx_vec_mem(ctx, inst); return
+    }
     if op == IROp.ConstI || op == IROp.ConstF {
         ptx_s(b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(b, "b64 ") } else { ptx_s(b, "b32 ") }
         ptx_r(ctx, inst.dst); ptx_s(b, ", ")
@@ -904,6 +1135,7 @@ fn ptx_emit_phi_moves_for_edge(ctx: *PtxCtx, pred_bb: i64, tgt_bb: i64) {
     let ks = g_gcfg_bb_start[tgt_bb]
     let ke = g_gcfg_bb_end[tgt_bb]
     let start = g_funcs[ctx.fi].ir_start
+    var vectors = false
     var k = ks
     while k < ke {
         let inst = &g_ir[start + k]
@@ -912,14 +1144,27 @@ fn ptx_emit_phi_moves_for_edge(ctx: *PtxCtx, pred_bb: i64, tgt_bb: i64) {
             while pi < inst.aux {
                 let pa = &g_gpu_phi_args[inst.imm + pi]
                 if pa.pred_lbl == pred_lbl {
-                    ptx_s(ctx.b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(ctx.b, "b64 ") } else { ptx_s(ctx.b, "b32 ") }
-                    ptx_r(ctx, inst.dst); ptx_s(b_ref(ctx), ", "); ptx_r(ctx, pa.val_vreg); ptx_s(ctx.b, ";\n")
+                    if type_is_simd(inst.tid) {
+                        vectors = true
+                        ptx_vec_copy(ctx, inst.dst, pa.val_vreg, true, false)
+                    } else {
+                        ptx_s(ctx.b, "\tmov."); if ptx_is64(ctx, inst.dst) { ptx_s(ctx.b, "b64 ") } else { ptx_s(ctx.b, "b32 ") }
+                        ptx_r(ctx, inst.dst); ptx_s(b_ref(ctx), ", "); ptx_r(ctx, pa.val_vreg); ptx_s(ctx.b, ";\n")
+                    }
                     break
                 }
                 pi += 1
             }
         }
         k += 1
+    }
+    if vectors {
+        for i in ks..ke {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.GpuPhi && type_is_simd(inst.tid) {
+                ptx_vec_copy(ctx, inst.dst, inst.dst, false, true)
+            }
+        }
     }
 }
 
@@ -954,10 +1199,14 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
     ctx.vreg_is64 = slab_u; ctx.vloc_is_local = slab_u + vc_sz; ctx.vloc_is_lds = slab_u + 2 * vc_sz
     ctx.smem_bytes = 0; ctx.local_bytes = 0; ctx.has_barrier = false; ctx.aux_lbl = 0
 
+    ctx.has_packed = false
+    var has_simd = false
     var v: i64 = 0
     while v < vc {
         var vt = TID_I64
         if v < m.vtid_cnt && g_gpu_vreg_tid != null { vt = g_gpu_vreg_tid[m.vtid_start + v] }
+        if type_is_simd(vt) { has_simd = true }
+        if nv_packed_ptr(vt) { ctx.has_packed = true }
         ctx.vreg_tid[v] = vt
         ctx.vreg_is64[v] = (type_sizeof(vt) > 4 || type_is_ptr(vt)) as u8
         ctx.vloc_is_local[v] = 0u8; ctx.vloc_is_lds[v] = 0u8
@@ -1074,7 +1323,7 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
         if any_p { ptx_s(b, ",\n") }
         any_p = true
         let ptid = g_fn_params[ctx.abi.param_start + pi].type_id
-        if type_is_aggregate(ptid) {
+        if type_is_aggregate(ptid) || type_is_simd(ptid) {
             var al = type_alignof(ptid); if al < 1 { al = 1 }
             ptx_s(b, "\t.param .align "); ptx_i64(b, al); ptx_s(b, " .b8 __fp"); ptx_i64(b, pi)
             ptx_s(b, "["); ptx_i64(b, type_sizeof(ptid)); ptx_s(b, "]")
@@ -1120,6 +1369,10 @@ fn ptx_emit_kernel(ctx: *PtxCtx, kname: *const u8, klen: i64) {
     if vc > 0 {
         ptx_s(b, "\t.reg .b32 %r<"); ptx_i64(b, vc); ptx_s(b, ">;\n")
         ptx_s(b, "\t.reg .b64 %rd<"); ptx_i64(b, vc); ptx_s(b, ">;\n")
+    }
+    if has_simd {
+        ptx_s(b, "\t.reg .b32 %v<"); ptx_i64(b, vc * 8); ptx_s(b, ">;\n")
+        ptx_s(b, "\t.reg .b64 %vd<"); ptx_i64(b, vc * 4); ptx_s(b, ">;\n")
     }
     ptx_s(b, "\t.reg .b32 %ts<8>, %r_poison, %r_wd, %mab<4>, %mbb<2>, %m_grp, %m_k2, %m_r1, %m_k1, %m_k8, %m_k9, %m_c0, %m_c1, %m_bc, %m_off, %m_t0, %m_t1;\n\t.reg .f32 %mcf<4>, %mdf<4>;\n\t.reg .f16 %mh<2>;\n\t.reg .u64 %m_ptr;\n\t.reg .b64 %td<4>;\n\t.reg .pred %tp<4>;\n")
     if ctx.smem_bytes > 0  { ptx_s(b, "\t.shared .align 16 .b8 __ficsh_smem["); ptx_i64(b, ctx.smem_bytes); ptx_s(b, "];\n") }

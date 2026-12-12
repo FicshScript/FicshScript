@@ -26,6 +26,7 @@ time, so `membar`/`fence` have nothing to order.
 """
 
 import argparse
+import math
 import os
 import re
 import struct
@@ -33,6 +34,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim_amd_hsaco import MemoryFault, SimError, SimMemory, f16_bits_to_f32, f32_to_f16_bits, f32_to_u32, u32_to_f32  # noqa: E402
+
+from sim_amd_hsaco import f64_to_u64, u64_to_f64, fma_ieee, fma_f32_ieee  # noqa: E402
 
 M32 = 0xFFFFFFFF
 M64 = 0xFFFFFFFFFFFFFFFF
@@ -409,7 +412,7 @@ class Cta:
             mods = opc[1:-2]
             v = self.val(t, ops[1], TYPE_BITS[sty])
             db = TYPE_BITS[dty]
-            if dty[0] in "ub" and sty[0] in "ub":
+            if dty[0] in "sub" and sty[0] in "ub":
                 r = v
             elif dty[0] in "sub" and sty[0] == "s":
                 r = sext(v, TYPE_BITS[sty])
@@ -420,12 +423,30 @@ class Cta:
             else:
                 self.err(t, f"unsupported conversion cvt.{'.'.join(opc[1:])}")
             self.put(t, ops[0], r, db)
-        elif base == "fma" and opc[1:] == ["rn", "f32"]:
-            r = to_f32(self.val(t, ops[1], 32)) * to_f32(self.val(t, ops[2], 32)) + to_f32(self.val(t, ops[3], 32))
-            self.put(t, ops[0], from_f32(r), 32)
-        elif base in ("add", "mul") and opc[1:] == ["rn", "f32"] or (base in ("add", "mul") and opc[1:] == ["f32"]):
-            a, b = to_f32(self.val(t, ops[1], 32)), to_f32(self.val(t, ops[2], 32))
-            self.put(t, ops[0], from_f32(a + b if base == "add" else a * b), 32)
+        elif ty in ("f32", "f64") and (opc[1:-1] == ["rn"] or (len(opc) == 2 and base in ("add", "mul"))) and \
+                base in ("add", "sub", "mul", "div", "sqrt", "fma"):
+            decode, encode = (to_f32, from_f32) if bits == 32 else (u64_to_f64, f64_to_u64)
+            a = decode(self.val(t, ops[1], bits))
+            if base == "sqrt":
+                r = math.nan if a < 0 else math.sqrt(a)
+            else:
+                b = decode(self.val(t, ops[2], bits))
+                if base == "add":
+                    r = a + b
+                elif base == "sub":
+                    r = a - b
+                elif base == "mul":
+                    r = a * b
+                elif base == "fma":
+                    fused = fma_f32_ieee if bits == 32 else fma_ieee
+                    r = fused(a, b, decode(self.val(t, ops[3], bits)))
+                elif b != 0:
+                    r = a / b
+                elif a == 0 or math.isnan(a):
+                    r = math.nan
+                else:
+                    r = math.copysign(math.inf, a) * math.copysign(1.0, b)
+            self.put(t, ops[0], encode(r), bits)
         elif base == "ld" and opc[1] in ("param", "global", "shared", "local") and len(opc) == 3:
             nb = max(1, bits // 8)
             if opc[1] == "param":
