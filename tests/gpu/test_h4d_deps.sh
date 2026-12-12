@@ -176,9 +176,9 @@ def pascal_hazards(insts):
                 yield "CAS input", ins["pc"]
             if reads.get(ins["dst"]):
                 yield "CAS scratch", ins["pc"]
-        elif op == "IMUL":
+        elif op == "XMAD":
             if writes.get(ins["s0"]) or writes.get(ins["s1"]):
-                yield "IMUL input", ins["pc"]
+                yield "XMAD input", ins["pc"]
         elif "CAS" in op:
             assert ins["rd"] < 6 and ins["wr"] < 6
             for r in (ins["s1"], ins["s1"] + 1):
@@ -192,7 +192,7 @@ def check_pascal(code, sm, expected):
     if expected:
         seen = set()
         for ins in insts:
-            if ins["wait"] and ins["mnem"] in ("MOV", "IMUL"):
+            if ins["wait"] and ins["mnem"] in ("MOV", "XMAD"):
                 bad = mutate(code, ins, 63 << 11)
                 seen.update(kind for kind, _ in pascal_hazards(decode(bad, sm)))
         assert expected <= seen, (sm, expected, seen)
@@ -208,7 +208,7 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
         text = dict(kernels(path.read_bytes()))
         if sm < 70:
             check_pascal(text["cas"], sm, set() if serial else {"CAS input", "CAS scratch"})
-            check_pascal(text["product"], sm, set() if serial else {"IMUL input"})
+            check_pascal(text["product"], sm, set() if serial else {"XMAD input"})
         check_gaps(text["chain"], sm, {"FADD", "FMUL"})
         check_gaps(text["checks"], sm, {"VOTE", "BRA", "SEL"})
         if not serial:
@@ -218,6 +218,6 @@ for sm in (61, 89, 70, 75, 80, 90, 100, 120):
             bad = mutate(code, ins, 63 << 11)
             _, missing = readers(decode(bad, sm), sm)
             assert bin(missing).count("1") == 2, (sm, hex(missing))
-print("  ok: Pascal CAS and IMUL expansion waits and mutations")
+print("  ok: Pascal CAS and XMAD expansion waits and mutations")
 print("  ok: 8 SMs, serial and default issue gaps, predicate users, overlapping readers and mutations")
 PYTHON

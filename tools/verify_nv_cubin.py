@@ -209,9 +209,9 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
 SM50_OPS = [
     (0xFFFF, 0x50B0, "NOP"), (0xFFFF, 0x5C98, "MOV"), (0xFF00, 0x0100, "MOV32I"),
     (0xFFF8, 0xEF90, "LDC"), (0xFFFF, 0xF0C8, "S2R"), (0xFFFE, 0x5C10, "IADD"),
-    (0xFFC0, 0x5A00, "IMAD"), (0xFFFF, 0x5C38, "IMUL"), (0xFFF8, 0x5C40, "LOP"),
-    (0xFFFF, 0x5C48, "SHL"), (0xFFFE, 0x5C28, "SHR"), (0xFFF8, 0x5BF8, "SHF.L"),
-    (0xFFF8, 0x5CF8, "SHF.R"), (0xFFF0, 0x5B60, "ISETP"), (0xFFFF, 0x5CA0, "SEL"),
+    (0xFFD7, 0x5B00, "XMAD"), (0xFFFF, 0x5CC0, "IADD3.RS"), (0xFFF8, 0x5C40, "LOP"),
+    (0xFFFF, 0x5C48, "SHL"), (0xFFFE, 0x5C28, "SHR"), (0xFFFF, 0x5BFC, "SHF.L"),
+    (0xFFFF, 0x5CFC, "SHF.R"), (0xFFF0, 0x5B60, "ISETP"), (0xFFFF, 0x5CA0, "SEL"),
     (0xFFF8, 0x5C58, "FADD"), (0xFFFA, 0x5C68, "FMUL"), (0xFF80, 0x5980, "FFMA"),
     (0xFFFC, 0x5C60, "FMNMX"), (0xFFF0, 0x5BB0, "FSETP"), (0xFFFE, 0x5080, "MUFU"),
     (0xFFFC, 0x5C70, "DADD"), (0xFFFE, 0x5C80, "DMUL"), (0xFFF0, 0x5B70, "DFMA"),
@@ -260,6 +260,12 @@ def decode_sm6x_text(code: bytes, sm: int, errors: list[str]):
                 mnem = f"UNK_{op16:04x}"
             target_pc = None
             sr_id = None
+            if mnem in ("ISETP", "FSETP", "DSETP") and (stall < 13 or yld):
+                errors.append(f"SM{sm} @{pc}: unsafe Pascal {mnem} predicate control")
+            if mnem in ("BRA", "SYNC", "EXIT") and stall < 13:
+                errors.append(f"SM{sm} @{pc}: insufficient Pascal {mnem} stall")
+            if mnem == "SSY" and stall < 2:
+                errors.append(f"SM{sm} @{pc}: insufficient Pascal SSY stall")
             if mnem == "VOTE" and (wr_bar != 7 or rd_bar != 7):
                 errors.append(f"SM{sm} @{pc}: Pascal VOTE cannot set a scoreboard")
             if mnem in ("BRA", "SSY"):
@@ -641,7 +647,7 @@ def self_test() -> int:
     assert ins100[0]["target_pc"] == 32, f"expected SM100 split BRA target=32, got {ins100[0]}"
 
     # 4. SM61 Pascal 256-bit bundle (sched + 3 instrs: S2R, EXIT, NOP)
-    sched61 = (1 | (0 << 5) | (7 << 8)) | ((1 | (7 << 5) | (7 << 8) | (1 << 11)) << 21) | ((1 | (7 << 5) | (7 << 8)) << 42)
+    sched61 = (1 | (0 << 5) | (7 << 8)) | ((13 | (7 << 5) | (7 << 8) | (1 << 11)) << 21) | ((1 | (7 << 5) | (7 << 8)) << 42)
     i0 = (0xF0C8 << 48) | (7 << 16) | (0x21 << 20)
     i1 = (0xE300 << 48) | 0xF | (7 << 16)
     i2 = (0x50B0 << 48) | (0xF << 8) | (7 << 16)

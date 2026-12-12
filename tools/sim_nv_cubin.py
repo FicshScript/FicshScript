@@ -106,9 +106,9 @@ SM70_FULL_NAMES = {
 SM50_PATTERNS = [
     (0xFFFF, 0x50B0, "NOP"), (0xFFFF, 0x5C98, "MOV"), (0xFF00, 0x0100, "MOV32I"),
     (0xFFF8, 0xEF90, "LDC"), (0xFFFF, 0xF0C8, "S2R"), (0xFFFE, 0x5C10, "IADD"),
-    (0xFFC0, 0x5A00, "IMAD"), (0xFFFF, 0x5C38, "IMUL"), (0xFFF8, 0x5C40, "LOP"),
-    (0xFFFF, 0x5C48, "SHL"), (0xFFFE, 0x5C28, "SHR"), (0xFFF8, 0x5BF8, "SHF.L"),
-    (0xFFF8, 0x5CF8, "SHF.R"), (0xFFF0, 0x5B60, "ISETP"), (0xFFFF, 0x5CA0, "SEL"),
+    (0xFFD7, 0x5B00, "XMAD"), (0xFFFF, 0x5CC0, "IADD3.RS"), (0xFFF8, 0x5C40, "LOP"),
+    (0xFFFF, 0x5C48, "SHL"), (0xFFFE, 0x5C28, "SHR"), (0xFFFF, 0x5BFC, "SHF.L"),
+    (0xFFFF, 0x5CFC, "SHF.R"), (0xFFF0, 0x5B60, "ISETP"), (0xFFFF, 0x5CA0, "SEL"),
     (0xFFF8, 0x5C58, "FADD"), (0xFFFA, 0x5C68, "FMUL"), (0xFF80, 0x5980, "FFMA"),
     (0xFFFC, 0x5C60, "FMNMX"), (0xFFF0, 0x5BB0, "FSETP"), (0xFFFE, 0x5080, "MUFU"),
     (0xFFFC, 0x5C70, "DADD"), (0xFFFE, 0x5C80, "DMUL"), (0xFFF0, 0x5B70, "DFMA"),
@@ -786,20 +786,20 @@ def step_warp(w: WarpState, mem: SimMemory):
             for l in lanes:
                 a, b = w.rd_gpr(l, s0), w.rd_gpr(l, s1)
                 w.wr_gpr(l, d, (a - b if sub else a + b) & 0xFFFFFFFF)
-        elif mnem == "IMAD":
-            sgn = bits(w64, 48, 1)
+        elif mnem == "XMAD":
+            a_shift = 16 * bits(w64, 53, 1)
+            b_shift = 16 * bits(w64, 35, 1)
+            c_shift = 16 * bits(w64, 51, 1)
+            prod_shift = 16 * bits(w64, 36, 1)
             for l in lanes:
-                a = i32(w.rd_gpr(l, s0)) if sgn else w.rd_gpr(l, s0)
-                b = i32(w.rd_gpr(l, s1)) if sgn else w.rd_gpr(l, s1)
-                c = i32(w.rd_gpr(l, s2)) if sgn else w.rd_gpr(l, s2)
-                w.wr_gpr(l, d, (a * b + c) & 0xFFFFFFFF)
-        elif mnem == "IMUL":
-            hi_f = bits(w64, 39, 1); sgn = bits(w64, 40, 1)
+                a = (w.rd_gpr(l, s0) >> a_shift) & 0xFFFF
+                b = (w.rd_gpr(l, s1) >> b_shift) & 0xFFFF
+                c = w.rd_gpr(l, s2) >> c_shift
+                w.wr_gpr(l, d, ((a * b << prod_shift) + c) & 0xFFFFFFFF)
+        elif mnem == "IADD3.RS":
             for l in lanes:
-                a = i32(w.rd_gpr(l, s0)) if sgn else w.rd_gpr(l, s0)
-                b = i32(w.rd_gpr(l, s1)) if sgn else w.rd_gpr(l, s1)
-                p = a * b
-                w.wr_gpr(l, d, (p >> 32) & 0xFFFFFFFF if hi_f else p & 0xFFFFFFFF)
+                carry = (w.rd_gpr(l, s0) + w.rd_gpr(l, s1)) >> 16
+                w.wr_gpr(l, d, (carry + w.rd_gpr(l, s2)) & 0xFFFFFFFF)
         elif mnem == "LOP":
             inv_b = bits(w64, 40, 1); lop = bits(w64, 41, 2)
             for l in lanes:
@@ -815,14 +815,11 @@ def step_warp(w: WarpState, mem: SimMemory):
                 a = i32(w.rd_gpr(l, s0)) if is_s else w.rd_gpr(l, s0)
                 w.wr_gpr(l, d, (a >> (w.rd_gpr(l, s1) & 31)) & 0xFFFFFFFF)
         elif mnem in ("SHF.L", "SHF.R"):
-            right = (mnem == "SHF.R"); dt = bits(w64, 37, 2); hi_out = bits(w64, 48, 1)
-            wrap = bits(w64, 50, 1); is_s = dt in (0, 2)
             for l in lanes:
-                sh_v = w.rd_gpr(l, s1)
-                sh = (sh_v & 31) if wrap else min(sh_v, 64)
-                val64 = w.rd_gpr(l, s0) | (w.rd_gpr(l, s2) << 32)
-                r64 = (i64(val64) >> sh if is_s else val64 >> sh) if right else ((val64 << sh) & 0xFFFFFFFFFFFFFFFF)
-                w.wr_gpr(l, d, (r64 >> 32) & 0xFFFFFFFF if hi_out else r64 & 0xFFFFFFFF)
+                sh = w.rd_gpr(l, s1) & 31
+                pair = w.rd_gpr(l, s0) | (w.rd_gpr(l, s2) << 32)
+                result = pair >> sh if mnem == "SHF.R" else (pair << sh) >> 32
+                w.wr_gpr(l, d, result & 0xFFFFFFFF)
         elif mnem == "ISETP":
             pdst = bits(w64, 3, 3); acc_p = bits(w64, 39, 3); acc_inv = bits(w64, 42, 1)
             pset_op = bits(w64, 45, 2); sgn = bits(w64, 48, 1); cmp_op = bits(w64, 49, 3)
