@@ -3585,6 +3585,28 @@ fn spv_analyze_priv_slots(ctx: *SpvEmitCtx, start: i64, cnt: i64, c_known: *u8, 
     return priv_bytes
 }
 
+// A returning arm cannot reach a backedge, so the structurizer can normalize
+// its return to a jump to the common kernel exit. SPIR-V still considers it
+// part of every dominating loop whose merge it has not passed. End that
+// invocation locally instead of jumping across the loop boundary.
+fn spv_loop_return(start: i64, b: i64, dst: i64) -> bool {
+    let end = g_gcfg_bb_end[dst]
+    if end - g_gcfg_bb_start[dst] != 2 || g_ir[start + end - 1].op != IROp.Ret ||
+       g_ir[start + end - 2].op != IROp.Label { return false }
+    var h = b
+    while h > 0 {
+        if g_gcfg_loop_is_hdr[h] != 0u8 {
+            let lm = &g_ir[start + g_gcfg_bb_end[h] - 2]
+            if lm.op == IROp.CfgLoopMerge {
+                let merge = g_gcfg_lbl_bb[lm.imm]
+                if merge != dst && !gpu_cfg_dom(merge, b) { return true }
+            }
+        }
+        h = g_gcfg_idom[h]
+    }
+    return false
+}
+
 // True when inst is a synchronization operation whose semantics include global memory (UniformMemory): an ordered
 // (not relaxed) atomic on global or @shared memory, @atomic_fence, @barrier_workgroup_all() or @barrier_subgroup().
 // The trap record's own atomics are not IR instructions and need nothing: the host reads it after the dispatch.
@@ -4065,6 +4087,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
             spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, ctx.bb_entry_lbl[b])
             ctx.cur_spv_lbl = ctx.bb_entry_lbl[b]
         }
+        var dead_merge: i64 = 0
         var trap_cursor: i64 = 0
         var hdr_split_done: bool = false
         let need_hdr_split = (g_gcfg_loop_is_hdr[b] != 0u8 && ctx.bb_trap_cnt[b] > 0)
@@ -4901,7 +4924,15 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
             }
 
             if op == IROp.CfgSelMerge {
-                spv_emit_op2(&mod.sec_fndef, SPV_OP_SELECTION_MERGE, ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]], 0)
+                let dest = g_gcfg_lbl_bb[inst.imm]
+                var merge = ctx.bb_entry_lbl[dest]
+                // A selection whose arms return or break may also have
+                // named the common exit. Give it a private dead merge.
+                if spv_loop_return(start, b, dest) {
+                    dead_merge = spv_alloc_id(&mod)
+                    merge = dead_merge
+                }
+                spv_emit_op2(&mod.sec_fndef, SPV_OP_SELECTION_MERGE, merge, 0)
                 k += 1
                 continue
             }
@@ -4922,7 +4953,12 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                     spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, tr_id)
                     ctx.cur_spv_lbl = tr_id
                 }
-                spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, ctx.bb_entry_lbl[g_gcfg_lbl_bb[inst.imm]])
+                let dest = g_gcfg_lbl_bb[inst.imm]
+                if spv_loop_return(start, b, dest) {
+                    spv_emit_op0(&mod.sec_fndef, SPV_OP_RETURN)
+                } else {
+                    spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, ctx.bb_entry_lbl[dest])
+                }
                 k += 1
                 continue
             }
@@ -4985,6 +5021,10 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         // split inside the block must end in that pre-allocated label.
         if ctx.cur_spv_lbl != ctx.bb_exit_lbl[b] {
             gpu_ice("SPIR-V backend", fi, "a split block ends in a label other than the one its successors' OpPhi name")
+        }
+        if dead_merge != 0 {
+            spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, dead_merge)
+            spv_emit_op0(&mod.sec_fndef, SPV_OP_UNREACHABLE)
         }
         ord_i += 1
     }
