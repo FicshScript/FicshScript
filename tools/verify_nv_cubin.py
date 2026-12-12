@@ -188,6 +188,9 @@ def decode_sm70_text(code: bytes, sm: int, errors: list[str]):
         if sm >= 75 and mnem == "LDG" and bits(word, 64, 3):
             errors.append(f"SM{sm} @{pc}: LDG has an unexpected predicate operand")
 
+        if sm >= 90 and mnem == "ATOMG" and bits(word, 73, 4) == 5:
+            errors.append(f"SM{sm} @{pc}: invalid ATOMG type 5 (S64 requires 3)")
+
         # Validate URZ encoding on memory instructions for SM >= 75
         if mnem in ("LDG", "STG", "LDS", "STS", "LDL", "STL", "ATOMG", "ATOMS") and sm >= 75:
             ur_pos = 32 if mnem in ("LDG", "LDS", "LDL") else 64

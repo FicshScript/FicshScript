@@ -681,6 +681,11 @@ def step_warp(w: WarpState, mem: SimMemory):
             off = sbits(word, 40, 23 if (is_g and not is_cas and sm >= 100) else 24)
             aop = 9 if is_cas else bits(word, 87, 4)
             atype = bits(word, 73, 4 if (is_g and sm >= 90) else 3)
+            if is_g and sm >= 90:
+                if atype == 5:
+                    raise SimError(f"SM{sm}: invalid ATOMG type 5")
+                if atype == 3:
+                    atype = 5  # normalize Hopper+ S64 to the legacy integer type
             nb = 8 if atype in (2, 5) else 4
             if not is_g and nb == 8 and aop not in (8, 9):
                 raise SimError("shared 64-bit arithmetic requires a CAS loop")
