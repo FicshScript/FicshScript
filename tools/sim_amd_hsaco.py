@@ -658,10 +658,116 @@ def split_asm_modifiers(ops):
     return cleaned, mods, offset_imm
 
 
+def _atomic_returns(mods):
+    return "glc" in mods or "sc0" in mods or "th:th_atomic_return" in mods
+
+
+class WaitHazard(SimError):
+    """An executed instruction depended on an outstanding RDNA memory operation."""
+
+
+class _CheckedRegisters:
+    """Observe actual dword accesses, including tuple halves and direct reads by matrix instructions."""
+
+    def __init__(self, values, waits, lane=None):
+        self.values = values
+        self.waits = waits
+        self.lane = lane
+
+    def __getitem__(self, reg):
+        self.waits.touch(self.lane, reg, False)
+        return self.values[reg]
+
+    def __setitem__(self, reg, value):
+        self.waits.touch(self.lane, reg, True)
+        self.values[reg] = value
+
+
+class _RdnaWaits:
+    """Per-wave scoreboard for the memory instructions emitted by ficshc.
+
+    Values are computed eagerly, but a read or overwrite before guaranteed completion fails.
+    One queue entry per instruction, irrespective of destination width or active lane count.
+    DS stores occupy slots too. Positive waits retire FIFO prefixes of vector loads or pure DS.
+    Scalar loads can return out of order, so a mixed LGKM queue needs a full drain.
+    """
+
+    def __init__(self, wave, cpu, group):
+        self.gen = wave.kmeta["isa_gen"]
+        self.context = f"{wave.kmeta['name']} ({cpu}) workgroup {group} wave {wave.wid}"
+        self.queues = {}
+        self.pending = {}
+        self.current = None
+        wave.sgpr = _CheckedRegisters(wave.sgpr, self)
+        wave.vgpr = [_CheckedRegisters(values, self, lane) for lane, values in enumerate(wave.vgpr)]
+
+    def hazard(self, counter, producer, action):
+        raise WaitHazard(f"{self.context}: 0x{self.ins['addr']:x} {self.ins['mnem']} {action} "
+                         f"before {counter} completed 0x{producer['addr']:x} {producer['mnem']}")
+
+    def touch(self, lane, reg, write):
+        key = (lane, reg)
+        if key in self.pending:
+            name = f"s{reg}" if lane is None else f"v{reg} lane {lane}"
+            self.hazard(*self.pending[key], ("overwrites " if write else "reads ") + name)
+        if write and self.current is not None:
+            self.current.append(key)
+            self.pending[key] = (self.counter, self.ins)
+
+    def wait(self, counter, keep):
+        queue = self.queues.get(counter)
+        if not queue or keep >= len(queue):
+            return
+        if keep and any(ins["mnem"].startswith("s_load_") for ins, _ in queue):
+            return
+        retire = len(queue) - keep
+        for _, keys in queue[:retire]:
+            for key in keys:
+                del self.pending[key]
+        del queue[:retire]
+
+    def begin(self, ins, mods):
+        self.ins = ins
+        self.current = None
+        mn = ins["mnem"]
+        imm = ins["words"][0] & 0xffff
+        if mn == "s_waitcnt":
+            if self.gen == 10:
+                self.wait("vmcnt", (imm & 15) | ((imm >> 14) << 4))
+                self.wait("lgkmcnt", (imm >> 8) & 63)
+            else:
+                self.wait("vmcnt", imm >> 10)
+                self.wait("lgkmcnt", (imm >> 4) & 63)
+        elif mn in ("s_wait_loadcnt", "s_wait_kmcnt", "s_wait_dscnt"):
+            self.wait(mn[len("s_wait_"):], imm)
+        elif mn in ("s_barrier", "s_barrier_signal"):
+            # Both workgroup barrier variants release LDS. Global scope needs listing tags.
+            counter = "dscnt" if self.gen == 12 else "lgkmcnt"
+            for producer, _ in self.queues.get(counter, ()):
+                if producer["mnem"].startswith("ds_"):
+                    self.hazard(counter, producer, "releases LDS")
+        elif mn.startswith("s_load_"):
+            self.issue("kmcnt" if self.gen == 12 else "lgkmcnt")
+        elif mn.startswith("ds_"):
+            self.issue("dscnt" if self.gen == 12 else "lgkmcnt")
+        elif mn.startswith(("global_load_", "scratch_load_")) or (
+                mn.startswith("global_atomic_") and _atomic_returns(mods)):
+            self.issue("loadcnt" if self.gen == 12 else "vmcnt")
+
+    def issue(self, counter):
+        queue = self.queues.setdefault(counter, [])
+        if len(queue) >= 63:
+            raise SimError(f"{self.context}: wait checker exceeded its 63-entry {counter} limit")
+        self.counter = counter
+        self.current = []
+        queue.append((self.ins, self.current))
+
+
 class WaveState:
     def __init__(self, wid: int, wave_size: int, active_mask: int, kmeta: dict,
                  kernarg_addr: int, wg_xyz, lds: bytearray, scratch_mem: list[bytearray],
                  flat_lane_ids: list[int], lx_list: list[int], ly_list: list[int], lz_list: list[int]):
+        self.waits = None
         self.wid = wid
         self.wave_size = wave_size
         self.wave_mask_all = (1 << wave_size) - 1
@@ -1090,6 +1196,9 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
     base = re.sub(r"(_e32|_e64)$", "", mnem)
     w.steps += 1
     next_pc = w.pc + 1
+
+    if w.waits is not None:
+        w.waits.begin(ins, mods)
 
     # 0. Control, waitcnt, barriers
     if base in ("s_nop", "v_nop", "s_delay_alu", "s_waitcnt", "s_waitcnt_vscnt", "s_waitcnt_depctr",
@@ -1679,7 +1788,7 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
             raise SimError(f"unsupported global_atomic {mnem}")
         kind, nb = amo
         is64 = nb == 8
-        if "glc" in mods or "sc0" in mods or "th:th_atomic_return" in mods:
+        if _atomic_returns(mods):
             dst_sp, vaddr_sp, vdata_sp = specs[0], specs[1], specs[2]
             saddr_sp = specs[3] if len(specs) >= 4 and specs[3][0] != "null" else None
         else:
@@ -1813,14 +1922,21 @@ def step_wave(w: WaveState, mem: SimMemory, kmeta: dict):
 
 def run_kernel(hsaco_path: str, kernel_name: str, grid: tuple[int, int, int],
                workgroup: tuple[int, int, int], mem: SimMemory, kernarg_bytes: bytes,
-               max_steps_per_wave: int = 2_000_000, exit_releases_barrier: bool = False):
+               max_steps_per_wave: int = 2_000_000, exit_releases_barrier: bool = False,
+               *, check_waits: bool = False):
     """exit_releases_barrier: a wave that has ended does not hold back s_barrier (RDNA ISA, S_BARRIER: "waves that
     have ended do not prevent barriers from being satisfied"; the loop watchdog ends a wave); by default a wave that
-    ends while others wait at the barrier is an error, the stricter check for Strategy B kernels."""
+    ends while others wait at the barrier is an error, the stricter check for Strategy B kernels.
+
+    check_waits: on RDNA, check executed register dependencies and LDS release at barriers
+    against memory waits. This does not simulate timing, cache coherence, store visibility,
+    ALU hazards or races. Global store/fence ordering still needs the listing verifier."""
     cpu, kernels = parse_hsaco(hsaco_path)
     if kernel_name not in kernels:
         raise SimError(f"kernel '{kernel_name}' not in {hsaco_path} (found {list(kernels.keys())})")
     km = kernels[kernel_name]
+    if check_waits and km["isa_gen"] not in (10, 11, 12):
+        raise SimError(f"check_waits requires RDNA, got {cpu}")
     kernarg_addr = mem.alloc(max(km["kernarg_size"], len(kernarg_bytes), 64), initial=kernarg_bytes, tag="kernarg")
     ws = km["wave_size"]
     gx, gy, gz = grid
@@ -1851,10 +1967,12 @@ def run_kernel(hsaco_path: str, kernel_name: str, grid: tuple[int, int, int],
                             lxs.append(lx); lys.append(ly); lzs.append(lz)
                         else:
                             fids.append(0); lxs.append(0); lys.append(0); lzs.append(0)
-                    waves.append(WaveState(
-                        wid, ws, active_mask, km, kernarg_addr, (wx_id, wy_id, wz_id),
-                        lds, scr, fids, lxs, lys, lzs,
-                    ))
+                    group = (wx_id, wy_id, wz_id)
+                    wave = WaveState(wid, ws, active_mask, km, kernarg_addr, group,
+                                     lds, scr, fids, lxs, lys, lzs)
+                    if check_waits:
+                        wave.waits = _RdnaWaits(wave, cpu, group)
+                    waves.append(wave)
 
                 while True:
                     all_done = all(w.done for w in waves)

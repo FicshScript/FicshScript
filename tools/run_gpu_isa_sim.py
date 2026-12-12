@@ -9,8 +9,8 @@
 """Cross-architecture functional ISA simulation runner for FicshScript GPU backends.
 
 Compiles real FicshScript GPU kernels into native AMDGPU (.hsaco) and NVIDIA (.cubin)
-binaries using ficshc, then executes them functionally on CPU across 20 representative
-architectures (11 AMD CDNA/RDNA/COv6 + 9 NVIDIA Pascal..Blackwell) and checks exact
+binaries using ficshc, then executes them functionally on CPU across 22 representative
+architectures (13 AMD CDNA/RDNA/COv6 + 9 NVIDIA Pascal..Blackwell) by default and checks exact
 numerical equivalence against CPU references.
 """
 
@@ -23,8 +23,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rdna_targets import rdna_targets
 import sim_amd_hsaco
 import sim_nv_cubin
 
@@ -195,15 +197,18 @@ def compile_gpu(ficshc: str, target_spec: str, src_path: str, out_dir: str, extr
 
 
 def run_bin(backend: str, bin_path: str, kname: str, grid, wg, mem, user_bytes: bytes,
-            trap_addr: int = 0, has_traps: bool = False, exit_releases_barrier: bool = False, max_steps: int = 0):
+            trap_addr: int = 0, has_traps: bool = False, exit_releases_barrier: bool = False, max_steps: int = 0, *,
+            check_waits: bool = False, expected_cpu: str | None = None):
     """max_steps: the step limit per AMD wave / NVIDIA warp (0: the simulator's default)."""
     lim = {"max_steps_per_wave" if backend == "amd" else "max_steps_per_warp": max_steps} if max_steps else {}
     if backend == "amd":
-        _cpu, ks = sim_amd_hsaco.parse_hsaco(bin_path)
+        cpu, ks = sim_amd_hsaco.parse_hsaco(bin_path)
+        if expected_cpu is not None and cpu != expected_cpu:
+            raise RuntimeError(f"requested AMD CPU {expected_cpu}, but {bin_path} targets {cpu}")
         km = ks[kname]
         ka = pack_kernargs(user_bytes, km["kernarg_size"], trap_addr, grid, wg, has_traps, backend="amd")
         return sim_amd_hsaco.run_kernel(bin_path, kname, grid, wg, mem, ka, exit_releases_barrier=exit_releases_barrier,
-                                        **lim)
+                                        check_waits=check_waits, **lim)
     else:
         _sm, ks = sim_nv_cubin.parse_cubin(bin_path)
         km = ks[kname]
@@ -238,7 +243,7 @@ def make_mem(backend: str) -> sim_amd_hsaco.SimMemory:
     return sim_amd_hsaco.SimMemory(high_addr=True)
 
 
-def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
+def test_alu_mem(ficshc, backend, tgt, alu_src, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", alu_src, os.path.join(tmp, f"alu_{tgt}"))
     mem = make_mem(backend)
     n = 64
@@ -250,7 +255,7 @@ def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
     p_if = mem.alloc(n * 4, struct.pack(f"<{n}f", *in_f_vals), tag="in_f")
     p_iu = mem.alloc(n * 4, struct.pack(f"<{n}I", *in_u_vals), tag="in_u")
     args = pack_slice(p_of, n) + pack_slice(p_od, n) + pack_slice(p_oi, n) + pack_slice(p_if, n) + pack_slice(p_iu, n) + struct.pack("<I", n)
-    run_bin(backend, bpath, "alu_mem_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True,
+    simulate(backend, bpath, "alu_mem_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True,
             trap_addr=mem.alloc(64, tag="trap"))
 
     got_f = struct.unpack(f"<{n}f", mem.read_bytes(p_of, n * 4))
@@ -270,7 +275,7 @@ def test_alu_mem(ficshc, backend, tgt, alu_src, tmp):
         assert got_i[gid] == exp_i, f"{tgt} alu_mem i32[{gid}] {got_i[gid]} != {exp_i}"
 
 
-def test_sgemm_tiled(ficshc, backend, tgt, tmp):
+def test_sgemm_tiled(ficshc, backend, tgt, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_sgemm_tiled.fsc"),
                         os.path.join(tmp, f"sgemm_{tgt}"))
     mem = make_mem(backend)
@@ -282,7 +287,7 @@ def test_sgemm_tiled(ficshc, backend, tgt, tmp):
     pb = mem.alloc(K * N * 4, struct.pack(f"<{K*N}f", *B), tag="B")
     p_trap = mem.alloc(64, tag="trap")
     args = pack_slice(pc, M * N) + pack_slice(pa, M * K) + pack_slice(pb, K * N) + struct.pack("<III", M, N, K)
-    run_bin(backend, bpath, "sgemm_tiled_16x16", (2, 2, 1), (16, 16, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "sgemm_tiled_16x16", (2, 2, 1), (16, 16, 1), mem, args, trap_addr=p_trap, has_traps=True)
     assert mem.read_u(p_trap, 4) == 0, f"{tgt} unexpected trap in sgemm_tiled"
     got = struct.unpack(f"<{M*N}f", mem.read_bytes(pc, M * N * 4))
     for r in range(M):
@@ -291,7 +296,7 @@ def test_sgemm_tiled(ficshc, backend, tgt, tmp):
             assert abs(got[r * N + c] - exp) < 1e-3, f"{tgt} sgemm[{r},{c}] {got[r*N+c]} != {exp}"
 
 
-def test_scan_hist(ficshc, backend, tgt, tmp):
+def test_scan_hist(ficshc, backend, tgt, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_scan_hist.fsc"),
                         os.path.join(tmp, f"scanhist_{tgt}"))
     mem = make_mem(backend)
@@ -303,7 +308,7 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
     ph = mem.alloc(256 * 4, tag="hist")
     pd = mem.alloc(N * 4, struct.pack(f"<{N}I", *data), tag="data")
     args_h = pack_slice(ph, 256) + pack_slice(pd, N) + struct.pack("<I", N)
-    run_bin(backend, bpath, "hist256_u32", (2, 1, 1), (256, 1, 1), mem, args_h, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "hist256_u32", (2, 1, 1), (256, 1, 1), mem, args_h, trap_addr=p_trap, has_traps=True)
     got_h = struct.unpack("<256I", mem.read_bytes(ph, 1024))
     exp_h = [0] * 256
     for v in data: exp_h[v] += 1
@@ -315,7 +320,7 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
     p_ou = mem.alloc(M * 4 * 8, tag="out_u64")
     p_mt = mem.alloc(16, tag="meta")
     args_s = pack_slice(p_oi, M * 16) + pack_slice(p_ou, M * 4) + pack_slice(p_mt, 4) + struct.pack("<I", M)
-    run_bin(backend, bpath, "subgroup_ops", (1, 1, 1), (64, 1, 1), mem, args_s, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "subgroup_ops", (1, 1, 1), (64, 1, 1), mem, args_s, trap_addr=p_trap, has_traps=True)
     sgsz = mem.read_u(p_mt, 4)
     got_i = struct.unpack(f"<{M*16}i", mem.read_bytes(p_oi, M * 16 * 4))
     got_u = struct.unpack(f"<{M*4}Q", mem.read_bytes(p_ou, M * 4 * 8))
@@ -354,7 +359,7 @@ def test_scan_hist(ficshc, backend, tgt, tmp):
             upref += uvals[l]
 
 
-def test_vk_caps_mma(ficshc, backend, tgt, tmp):
+def test_vk_caps_mma(ficshc, backend, tgt, tmp, *, simulate=run_bin):
     src = os.path.join(ROOT, "tests/gpu/p2b_vk_caps.fsc")
     if backend == "amd" and tgt.startswith("gfx9"):
         # k_sg_rotate_dot requires subgroup_size = 32, which CDNA (64-lane waves only) cannot run: its build skips the
@@ -382,7 +387,7 @@ def test_vk_caps_mma(ficshc, backend, tgt, tmp):
     p_if = mem.alloc(n * 4, struct.pack(f"<{n}f", *in_f), tag="in_f")
     args1 = (pack_slice(p_rot, n) + pack_slice(p_sg, 4) + pack_slice(p_dot, n) +
              pack_slice(p_of, n * 2) + pack_slice(p_iu, n) + pack_slice(p_if, n))
-    run_bin(backend, bpath, "k_sg_rotate_dot", (1, 1, 1), (64, 1, 1), mem, args1, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "k_sg_rotate_dot", (1, 1, 1), (64, 1, 1), mem, args1, trap_addr=p_trap, has_traps=True)
     sgsz = mem.read_u(p_sg, 4)
     got_rot = struct.unpack(f"<{n}I", mem.read_bytes(p_rot, n * 4))
     got_dot = struct.unpack(f"<{n}i", mem.read_bytes(p_dot, n * 4))
@@ -411,7 +416,7 @@ def test_vk_caps_mma(ficshc, backend, tgt, tmp):
     pc = mem.alloc(256 * 4, struct.pack("<256f", *hc), tag="mma_c")
     pd = mem.alloc(256 * 4, tag="mma_d")
     args2 = struct.pack("<QQQQI", pa, pb, pc, pd, 16)
-    run_bin(backend, bpath, "k_coop_16x16", (1, 1, 1), (64, 1, 1), mem, args2, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "k_coop_16x16", (1, 1, 1), (64, 1, 1), mem, args2, trap_addr=p_trap, has_traps=True)
     got_d = struct.unpack("<256f", mem.read_bytes(pd, 256 * 4))
     for r in range(16):
         for c in range(16):
@@ -419,7 +424,7 @@ def test_vk_caps_mma(ficshc, backend, tgt, tmp):
             assert abs(got_d[r * 16 + c] - exp) < 0.02, f"{tgt} mma[{r},{c}] {got_d[r*16+c]} != {exp}"
 
 
-def test_strategy_b_trap(ficshc, backend, tgt, tmp):
+def test_strategy_b_trap(ficshc, backend, tgt, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/p1b_strategy_b_trap.fsc"),
                         os.path.join(tmp, f"trap_{tgt}"))
     mem = make_mem(backend)
@@ -427,7 +432,7 @@ def test_strategy_b_trap(ficshc, backend, tgt, tmp):
     p_out = mem.alloc(n * 4, tag="out")
     p_trap = mem.alloc(64, tag="trap")
     args = pack_slice(p_out, n) + struct.pack("<I", n)
-    run_bin(backend, bpath, "trap_before_barrier_k", (4, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "trap_before_barrier_k", (4, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
     trap_state = mem.read_u(p_trap, 4)
     trap_kind = mem.read_u(p_trap + 4, 4)
     # Every backend publishes a complete record as state 2 (K11)
@@ -436,7 +441,7 @@ def test_strategy_b_trap(ficshc, backend, tgt, tmp):
     assert mem.read_u(p_out, 4) == 2, f"{tgt} Strategy B expected out[0]==2, got {mem.read_u(p_out, 4)}"
 
 
-def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
+def test_spill_stress(ficshc, backend, tgt, spill_src, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", spill_src, os.path.join(tmp, f"spill_{tgt}"))
     if backend == "amd":
         _c, ks = sim_amd_hsaco.parse_hsaco(bpath)
@@ -451,7 +456,7 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
     p_in = mem.alloc(n * 4, struct.pack(f"<{n}f", *inp), tag="in")
     p_trap = mem.alloc(64, tag="trap")
     args = pack_slice(p_out, n) + pack_slice(p_in, n) + struct.pack("<I", n)
-    run_bin(backend, bpath, "spill_k", (1, 1, 1), (32, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "spill_k", (1, 1, 1), (32, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
     got = struct.unpack(f"<{n}f", mem.read_bytes(p_out, n * 4))
     def f32(v): return struct.unpack("<f", struct.pack("<f", v))[0]
     for i in range(n):
@@ -467,7 +472,7 @@ def test_spill_stress(ficshc, backend, tgt, spill_src, tmp):
         assert abs(got[i] - exp) <= max(1e-4, abs(exp) * 1e-4), f"{tgt} spill[{i}] {got[i]} != {exp}"
 
 
-def test_subgroup_votes(ficshc, backend, tgt, tmp):
+def test_subgroup_votes(ficshc, backend, tgt, tmp, *, simulate=run_bin):
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/k5_ballot64.fsc"),
                         os.path.join(tmp, f"k5_ballot_{tgt}"))
     mem = make_mem(backend)
@@ -475,7 +480,7 @@ def test_subgroup_votes(ficshc, backend, tgt, tmp):
     n = 64
     p_out = mem.alloc(n * 8 * 8, tag="ballot_out")
     args = pack_slice(p_out, n * 8) + struct.pack("<I", n)
-    run_bin(backend, bpath, "k5_ballot_kernel", (1, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "k5_ballot_kernel", (1, 1, 1), (64, 1, 1), mem, args, trap_addr=p_trap, has_traps=True)
     got = struct.unpack(f"<{n * 8}Q", mem.read_bytes(p_out, n * 8 * 8))
     exp_sgsz = 64 if (backend == "amd" and tgt.startswith("gfx9")) else 32
     exp_b = 0
@@ -554,7 +559,7 @@ def wave64_ref_mask(i, n, reps, data):
 W64_KERNELS = ("w64_ops", "w64_ballot", "w64_div", "w64_mask", "w64_mma", "w64_mma_cap")
 
 
-def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
+def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64", *, simulate=run_bin):
     """tests/gpu/k2_wave64.fsc (@kernel(subgroup_size = 64)): AMD only (NVIDIA builds skip every kernel). RDNA runs
     the kernels wave64 (half-wave LDS permutes joined by v_permlane64_b32 on gfx11+, by an LDS exchange on gfx10)."""
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", os.path.join(ROOT, "tests/gpu/k2_wave64.fsc"),
@@ -568,7 +573,7 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
     p_oi = mem.alloc(128 * 24 * 4, tag="out_i")
     p_ou = mem.alloc(128 * 4 * 8, tag="out_u")
     p_mt = mem.alloc(16, tag="meta")
-    run_bin(backend, bpath, "w64_ops", (1, 1, 1), (128, 1, 1), mem,
+    simulate(backend, bpath, "w64_ops", (1, 1, 1), (128, 1, 1), mem,
             pack_slice(p_oi, 128 * 24) + pack_slice(p_ou, 128 * 4) + pack_slice(p_mt, 4), trap_addr=p_trap, has_traps=True)
     meta = struct.unpack("<3I", mem.read_bytes(p_mt, 12))
     assert meta == (64, 2, 2), f"{tgt} w64_ops: subgroup size / counts {meta} != (64, 2, 2)"
@@ -582,7 +587,7 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
         assert got_u[k] == want_u[k], f"{tgt} w64_ops thread {k // 4} u64 slot {k % 4}: {got_u[k]} != {want_u[k]}"
 
     p_b = mem.alloc(64 * 8 * 8, tag="ballot")
-    run_bin(backend, bpath, "w64_ballot", (1, 1, 1), (64, 1, 1), mem, pack_slice(p_b, 512), trap_addr=p_trap, has_traps=True)
+    simulate(backend, bpath, "w64_ballot", (1, 1, 1), (64, 1, 1), mem, pack_slice(p_b, 512), trap_addr=p_trap, has_traps=True)
     got_b = struct.unpack("<512Q", mem.read_bytes(p_b, 512 * 8))
     eb = sum(1 << k for k in range(64) if (k & 1) == 0 or k == 41)
     for g in range(64):
@@ -593,14 +598,14 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
     p_data = mem.alloc(1024 * 4, struct.pack("<1024I", *data), tag="data")
     p_dv = mem.alloc(128 * 4, tag="div")
     p_ct = mem.alloc(16, struct.pack("<4I", 0, 0, 0, 0), tag="ctr")
-    run_bin(backend, bpath, "w64_div", (1, 1, 1), (128, 1, 1), mem,
+    simulate(backend, bpath, "w64_div", (1, 1, 1), (128, 1, 1), mem,
             pack_slice(p_dv, 128) + pack_slice(p_ct, 4) + pack_slice(p_data, 1024), trap_addr=p_trap, has_traps=True)
     want_dv, want_ct = wave64_ref_div(data)
     assert list(struct.unpack("<128I", mem.read_bytes(p_dv, 512))) == want_dv, f"{tgt} w64_div outputs"
     assert list(struct.unpack("<4I", mem.read_bytes(p_ct, 16))) == want_ct, f"{tgt} w64_div atomics"
 
     p_mk = mem.alloc(64 * 4, tag="mask")
-    run_bin(backend, bpath, "w64_mask", (1, 1, 1), (64, 1, 1), mem,
+    simulate(backend, bpath, "w64_mask", (1, 1, 1), (64, 1, 1), mem,
             pack_slice(p_mk, 64) + pack_slice(p_data, 1024) + struct.pack("<II", 7, 5), trap_addr=p_trap, has_traps=True)
     got_mk = struct.unpack("<64I", mem.read_bytes(p_mk, 256))
     for i in range(64):
@@ -613,7 +618,7 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
     pb = mem.alloc(512, struct.pack("<256H", *[f32_to_f16_simple(v) for v in bf]), tag="mma_b")
     pc = mem.alloc(1024, struct.pack("<256f", *hc), tag="mma_c")
     pd = mem.alloc(1024, tag="mma_d")
-    run_bin(backend, bpath, "w64_mma", (1, 1, 1), (64, 1, 1), mem, struct.pack("<QQQQ", pa, pb, pc, pd),
+    simulate(backend, bpath, "w64_mma", (1, 1, 1), (64, 1, 1), mem, struct.pack("<QQQQ", pa, pb, pc, pd),
             trap_addr=p_trap, has_traps=True)
     want_d = [hc[r * 16 + c] + sum(af[r * 16 + k] * bf[k * 16 + c] for k in range(16)) for r in range(16) for c in range(16)]
     got_d = struct.unpack("<256f", mem.read_bytes(pd, 1024))
@@ -626,7 +631,7 @@ def test_wave64(ficshc, backend, tgt, tmp, extra_flags=None, tag="w64"):
     p_d64 = mem.alloc(256 * 8, struct.pack("<256Q", *d64), tag="cap_data")
     p_x = mem.alloc(64 * 8, tag="cap_out")
     pd2 = mem.alloc(1024, tag="cap_d")
-    run_bin(backend, bpath, "w64_mma_cap", (1, 1, 1), (64, 1, 1), mem,
+    simulate(backend, bpath, "w64_mma_cap", (1, 1, 1), (64, 1, 1), mem,
             struct.pack("<QQQQ", pa, pb, pc, pd2) + pack_slice(p_x, 64) + pack_slice(p_d64, 256) + struct.pack("<I", 5),
             trap_addr=p_trap, has_traps=True)
     got_d = struct.unpack("<256f", mem.read_bytes(pd2, 1024))
@@ -668,7 +673,7 @@ def g6b_ref(kn, d, i):
     return (d[i] * 3 + c * (lv + 1)) & m
 
 
-def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdog=True, check=True):
+def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdog=True, check=True, *, simulate=run_bin):
     """tests/gpu/g6b_wwm.fsc: subgroup reductions, scans and the gfx11+ wave64 cross-half shuffle (EXEC = all lanes)
     inside loops whose exited lanes still hold a value. AMD only. Returns {kernel: (wrong lanes, first wrong lane, got,
     want)}; with check, fails on the first kernel with a wrong lane."""
@@ -683,7 +688,7 @@ def test_g6b_wwm(ficshc, backend, tgt, tmp, extra_flags=None, tag="g6b", watchdo
         p_o = mem.alloc(n * 4, tag="out")
         p_d = mem.alloc(n * 4, struct.pack(f"<{n}I", *d), tag="data")
         wg = 48 if kn == "ww_part48" else 64
-        run_bin(backend, bpath, kn, (2, 1, 1), (wg, 1, 1), mem, pack_slice(p_o, n) + pack_slice(p_d, n),
+        simulate(backend, bpath, kn, (2, 1, 1), (wg, 1, 1), mem, pack_slice(p_o, n) + pack_slice(p_d, n),
                 trap_addr=p_trap, has_traps=watchdog)
         got = struct.unpack(f"<{n}I", mem.read_bytes(p_o, n * 4))
         wrong = [i for i in range(2 * wg) if got[i] != g6b_ref(kn, d, i)]
@@ -713,7 +718,7 @@ def coop_wg_wave64_src(tmp, tag):
     return out
 
 
-def test_coop_wg(ficshc, backend, tgt, tmp, extra_flags=None, tag="cw", check=True, src=None):
+def test_coop_wg(ficshc, backend, tgt, tmp, extra_flags=None, tag="cw", check=True, src=None, *, simulate=run_bin):
     """tests/gpu/k6_coop_wg.fsc: @coop_mma is collective across the workgroup, so workgroups smaller than a subgroup,
     not a multiple of it, or several subgroups all get the exact D = A * B + C (C == D after the first k step), and every
     invocation sees it after the barrier. Returns {kernel: (wrong elements, first wrong index, got d, got out, want)};
@@ -736,7 +741,7 @@ def test_coop_wg(ficshc, backend, tgt, tmp, extra_flags=None, tag="cw", check=Tr
         pc = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *cv), tag="c")
         pd = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-12345.0] * nn)), tag="d")
         po = mem.alloc(nn * 4, struct.pack(f"<{nn}f", *([-777.0] * nn)), tag="out")
-        run_bin(backend, bpath, kn, (nt, nt, 1), (wx, wy, 1), mem, struct.pack("<QQQQQI", pa, pb, pc, pd, po, nt),
+        simulate(backend, bpath, kn, (nt, nt, 1), (wx, wy, 1), mem, struct.pack("<QQQQQI", pa, pb, pc, pd, po, nt),
                 trap_addr=p_trap, has_traps=True)
         assert mem.read_u(p_trap, 4) == 0, f"{tgt} {kn}: unexpected trap"
         gd = struct.unpack(f"<{nn}f", mem.read_bytes(pd, nn * 4))
@@ -750,7 +755,7 @@ def test_coop_wg(ficshc, backend, tgt, tmp, extra_flags=None, tag="cw", check=Tr
     return out
 
 
-def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
+def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp, *, simulate=run_bin):
     flags = []
     bpath = compile_gpu(ficshc, f"{backend}:{tgt}", fma_src, os.path.join(tmp, f"fma_{tgt}"), extra_flags=flags)
     mem = make_mem(backend)
@@ -763,7 +768,7 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
     p_id = mem.alloc(16, struct.pack("<2d", *in_d_vals), tag="in_d")
     p_trap = mem.alloc(64, tag="trap")
     args = pack_slice(p_of, n) + pack_slice(p_od, n) + pack_slice(p_if, 2) + pack_slice(p_id, 2) + struct.pack("<I", n)
-    run_bin(backend, bpath, "fma_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True, trap_addr=p_trap)
+    simulate(backend, bpath, "fma_k", (2, 1, 1), (32, 1, 1), mem, args, has_traps=True, trap_addr=p_trap)
     assert mem.read_u(p_trap, 4) == 0, f"{tgt} fma: unexpected trap"
     got_f = struct.unpack(f"<{n}f", mem.read_bytes(p_of, n * 4))
     got_d = struct.unpack(f"<{n}d", mem.read_bytes(p_od, n * 8))
@@ -772,21 +777,23 @@ def test_fma_scalar(ficshc, backend, tgt, fma_src, tmp):
         assert got_d[i] == 2.0 ** -54, f"{tgt} fma f64[{i}] {got_d[i]!r} != {2.0 ** -54!r}"
 
 
-def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str) -> str:
+def run_target(ficshc: str, backend: str, tgt: str, alu_src: str, spill_src: str, fma_src: str, tmp: str,
+               *, all_rdna: bool = False, check_waits: bool = False) -> str:
     """The nine suites for one target (eleven on AMD). Each target compiles into its own subdirectories, so targets run
     in parallel."""
-    test_alu_mem(ficshc, backend, tgt, alu_src, tmp)
-    test_sgemm_tiled(ficshc, backend, tgt, tmp)
-    test_scan_hist(ficshc, backend, tgt, tmp)
-    test_vk_caps_mma(ficshc, backend, tgt, tmp)
-    test_strategy_b_trap(ficshc, backend, tgt, tmp)
-    test_spill_stress(ficshc, backend, tgt, spill_src, tmp)
-    test_subgroup_votes(ficshc, backend, tgt, tmp)
-    test_fma_scalar(ficshc, backend, tgt, fma_src, tmp)
-    test_coop_wg(ficshc, backend, tgt, tmp)
+    simulate = partial(run_bin, expected_cpu=tgt if all_rdna else None, check_waits=check_waits)
+    test_alu_mem(ficshc, backend, tgt, alu_src, tmp, simulate=simulate)
+    test_sgemm_tiled(ficshc, backend, tgt, tmp, simulate=simulate)
+    test_scan_hist(ficshc, backend, tgt, tmp, simulate=simulate)
+    test_vk_caps_mma(ficshc, backend, tgt, tmp, simulate=simulate)
+    test_strategy_b_trap(ficshc, backend, tgt, tmp, simulate=simulate)
+    test_spill_stress(ficshc, backend, tgt, spill_src, tmp, simulate=simulate)
+    test_subgroup_votes(ficshc, backend, tgt, tmp, simulate=simulate)
+    test_fma_scalar(ficshc, backend, tgt, fma_src, tmp, simulate=simulate)
+    test_coop_wg(ficshc, backend, tgt, tmp, simulate=simulate)
     if backend == "amd":
-        test_wave64(ficshc, backend, tgt, tmp)
-        test_g6b_wwm(ficshc, backend, tgt, tmp, watchdog=False)
+        test_wave64(ficshc, backend, tgt, tmp, simulate=simulate)
+        test_g6b_wwm(ficshc, backend, tgt, tmp, watchdog=False, simulate=simulate)
         return f"[SIM PASS] {backend}:{tgt:14s} (11/11 numerical & safety suites: 0 mismatches)"
     return f"[SIM PASS] {backend}:{tgt:14s} (9/9 numerical & safety suites: 0 mismatches)"
 
@@ -796,11 +803,25 @@ def main() -> int:
     ap.add_argument("--ficshc", default=FICSHC)
     ap.add_argument("--amd-only", action="store_true")
     ap.add_argument("--nvidia-only", action="store_true")
+    ap.add_argument("--all-rdna", action="store_true",
+                    help="simulate only the documented RDNA targets, including generic profiles")
+    ap.add_argument("--check-waits", action="store_true",
+                    help="check modeled AMD wait dependencies and barriers (requires --all-rdna)")
     ap.add_argument("--jobs", type=int, default=1, help="targets simulated in parallel (default 1)")
     args = ap.parse_args()
 
+    if args.check_waits and not args.all_rdna:
+        ap.error("--check-waits requires --all-rdna")
     amd_list = [] if args.nvidia_only else AMD_TARGETS
     nv_list = [] if args.amd_only else NVIDIA_TARGETS
+    if args.all_rdna:
+        if args.nvidia_only:
+            ap.error("--all-rdna cannot be used with --nvidia-only")
+        try:
+            amd_list = [target["name"] for target in rdna_targets()]
+        except (OSError, ValueError) as exc:
+            ap.exit(1, f"[SIM FAIL] {exc}\n")
+        nv_list = []
 
     with tempfile.TemporaryDirectory() as tmp:
         alu_src = os.path.join(tmp, "alu_mem.fsc")
@@ -817,11 +838,13 @@ def main() -> int:
         total_runs = 0
         if args.jobs <= 1:
             for backend, tgt in work:
-                print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp))
+                print(run_target(args.ficshc, backend, tgt, alu_src, spill_src, fma_src, tmp,
+                                 all_rdna=args.all_rdna, check_waits=args.check_waits))
                 total_runs += 11 if backend == "amd" else 9
         else:
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as ex:
-                futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp) for b, t in work]
+                futs = [ex.submit(run_target, args.ficshc, b, t, alu_src, spill_src, fma_src, tmp,
+                                  all_rdna=args.all_rdna, check_waits=args.check_waits) for b, t in work]
                 for (b, t), fu in zip(work, futs):
                     try:
                         print(fu.result())
