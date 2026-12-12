@@ -584,7 +584,7 @@ fn gpu_str_try_wrap_sel_as_loop(
     return true
 }
 
-fn gpu_str_normalize_single_exit(fi: i64) {
+fn gpu_str_normalize_single_exit(fi: i64) -> i64 {
     gpu_cfg_build(fi)
     let bb_cnt = g_gcfg_bb_cnt
     let start  = g_funcs[fi].ir_start
@@ -599,7 +599,7 @@ fn gpu_str_normalize_single_exit(fi: i64) {
         }
         b += 1
     }
-    if ret_cnt <= 1 { return }
+    if ret_cnt <= 1 { return -1 }
 
     let ret_lbl = g_funcs[fi].label_count
     g_funcs[fi].label_count = ret_lbl + 1
@@ -624,9 +624,10 @@ fn gpu_str_normalize_single_exit(fi: i64) {
     ir_emit(IROp.Ret, -1, -1, -1, 0, g_funcs[fi].ret_tid)
     ir_install_rebuilt(fi, new_start)
     ir_reclaim_old()
+    return ret_lbl
 }
 
-fn gpu_str_find_loop_merge(hdr: i64, out_cont: *i64) -> i64 {
+fn gpu_str_find_loop_merge(hdr: i64, out_cont: *i64, ret_lbl: i64) -> i64 {
     let bb_cnt = g_gcfg_bb_cnt
     // Unique backedge tail (normalized in Phase 2)
     var cont_bb: i64 = -1
@@ -643,39 +644,45 @@ fn gpu_str_find_loop_merge(hdr: i64, out_cont: *i64) -> i64 {
     }
     out_cont[0] = cont_bb
 
-    // Check loop header's own out-of-loop successor first (canonical loop exit)
-    var exit_bb: i64 = -1
-    let hsoff = g_gcfg_succ_off[hdr]
-    let hsc   = g_gcfg_succ_cnt[hdr]
-    var si: i64 = 0
-    while si < hsc {
-        let s = g_gcfg_succ_to[hsoff + si]
-        if !gpu_bb_in_loop(s, hdr) {
-            exit_bb = s
-            break
-        }
-        si += 1
+    // A break arm cannot reach the latch, so it is outside the natural
+    // loop even when other breaks bypass it. Follow the mandatory blocks
+    // to the first one outside the loop, where all those exits meet.
+    // A normalized kernel return also joins early returns that bypass
+    // the loop merge. Keep the ordinary exit in that case.
+    var m = g_gcfg_pdom[hdr]
+    while m >= 0 && m < bb_cnt && gpu_bb_in_loop(m, hdr) {
+        m = g_gcfg_pdom[m]
     }
-    if exit_bb >= 0 { return exit_bb }
+    if m >= 0 && m < bb_cnt && g_gcfg_bb_lbl[m] != ret_lbl { return m }
 
-    // Else check any exit edge from inside the loop
+    // An early return can bypass the normal merge. Look for independent
+    // break arms that jump to the same destination before that return.
+    // Otherwise retain the first exit (the condition of a while loop).
+    var first: i64 = -1
+    var join: i64 = -1
     var b: i64 = 0
     while b < bb_cnt {
         if g_gcfg_rpo_pos[b] >= 0 && gpu_bb_in_loop(b, hdr) {
             let soff = g_gcfg_succ_off[b]
-            let sc   = g_gcfg_succ_cnt[b]
-            si = 0
-            while si < sc {
+            var si: i64 = 0
+            while si < g_gcfg_succ_cnt[b] {
                 let s = g_gcfg_succ_to[soff + si]
                 if !gpu_bb_in_loop(s, hdr) {
-                    return s
+                    if first < 0 || b == hdr { first = s }
+                    if g_gcfg_pred_cnt[s] == 1 && g_gcfg_succ_cnt[s] == 1 {
+                        let dst = g_gcfg_succ_to[g_gcfg_succ_off[s]]
+                        if g_gcfg_bb_lbl[dst] != ret_lbl && g_gcfg_pred_cnt[dst] > 1 && gpu_cfg_dom(hdr, dst) {
+                            if dst == join { return dst }
+                            join = dst
+                        }
+                    }
                 }
                 si += 1
             }
         }
         b += 1
     }
-    return -1
+    return first
 }
 
 fn gpu_str_in_scope(u: i64, bhdr: i64, encl_cont: i64) -> bool {
@@ -838,12 +845,10 @@ fn gpu_str_split_header_branch(fi: i64, h: i64) {
     ir_reclaim_old()
 }
 
-// G4: split the first loop header (fresh gpu_cfg_build) whose 2-way branch has no target outside its loop, so it ends
-// with `jmp` and the branch becomes an ordinary selection inside the loop (a short-circuit `while a && b` evaluates
-// `a` in the header and branches into the loop; the loop is left where `a` and `b` merge, not at the header).
-// False when there is none. The loop's merge stays the target of its first exit edge in layout order
-// (gpu_str_find_loop_merge), which is the condition's: the frontend lays the condition out before the body.
-fn gpu_str_split_header_branch_once(fi: i64) -> bool {
+// A two-way header branch must test the actual loop merge. A short-circuit
+// condition or a branch to one of several break arms belongs in a selection
+// inside the loop instead. Split one such header and rebuild the CFG.
+fn gpu_str_split_header_branch_once(fi: i64, ret_lbl: i64) -> bool {
     let start = g_funcs[fi].ir_start
     var r: i64 = 0
     while r < g_gcfg_rpo_cnt {
@@ -851,11 +856,13 @@ fn gpu_str_split_header_branch_once(fi: i64) -> bool {
         let te = g_gcfg_bb_end[h] - 1
         if g_gcfg_loop_is_hdr[h] != 0u8 && g_gcfg_succ_cnt[h] >= 2 && te >= g_gcfg_bb_start[h] {
             let top = g_ir[start + te].op
+            var cont: i64 = -1
+            let merge = gpu_str_find_loop_merge(h, &cont, ret_lbl)
             var exits: bool = false
             let soff = g_gcfg_succ_off[h]
             var si: i64 = 0
             while si < g_gcfg_succ_cnt[h] {
-                if !gpu_bb_in_loop(g_gcfg_succ_to[soff + si], h) { exits = true }
+                if g_gcfg_succ_to[soff + si] == merge { exits = true }
                 si += 1
             }
             if !exits && (top == IROp.BrZ || top == IROp.BrNZ || top == IROp.GpuBrUniform) {
@@ -896,7 +903,7 @@ fn gpu_structurize_fn(fi: i64) {
     var sw_buf = mmap_alloc_buf(sw_cap, sizeof(i64)) as *i64
 
     // Step 1: Collapse multiple top-level returns into a single exit block
-    gpu_str_normalize_single_exit(fi)
+    let ret_lbl = gpu_str_normalize_single_exit(fi)
 
     // Step 2: Normalize multi-backedge or self-loop headers with dedicated L_cont blocks
     var norm_iter: i64 = 0
@@ -944,7 +951,7 @@ fn gpu_structurize_fn(fi: i64) {
     var lb_iter: i64 = 0
     while lb_iter < lb_max {
         gpu_cfg_build(fi)
-        if !gpu_str_split_header_branch_once(fi) { break }
+        if !gpu_str_split_header_branch_once(fi, ret_lbl) { break }
         lb_iter += 1
     }
 
@@ -989,7 +996,7 @@ fn gpu_structurize_fn(fi: i64) {
             let b = g_gcfg_rpo[r]
             if g_gcfg_loop_is_hdr[b] != 0u8 {
                 var cont_bb: i64 = -1
-                let m_bb = gpu_str_find_loop_merge(b, &cont_bb)
+                let m_bb = gpu_str_find_loop_merge(b, &cont_bb, ret_lbl)
                 if cont_bb < 0 { r += 1; continue }
                 if m_bb < 0 {
                     hdr_mlbl[b] = -2
