@@ -957,12 +957,16 @@ PYEOF
     echo "  ok: live [vulkan] auto bundle-aware selection, comma list, and --shared ctypes passed"
 fi
 
-if gpu_has vk_validate "R2 live Vulkan validation teardown loop"; then
-    LIVE_ITERS=5 FICSH_GPU_BACKEND=vulkan FICSH_GPU_VK_VALIDATE=1 "$TMP/live_fat" > "$TMP/live_val.out" 2> "$TMP/live_val.err"
-    grep -q "PASS backend=vulkan" "$TMP/live_val.out"
-    gpu_vk_val_clean "R2 live Vulkan validation teardown loop" "$TMP/live_val.out" "$TMP/live_val.err" || exit 1
-    echo "  ok: live Vulkan + VK_LAYER_KHRONOS_validation 5x loop passed"
-fi
+for be in vulkan lavapipe; do
+    if ! gpu_has "$be" "R2 live validation teardown loop ($be)" validate; then continue; fi
+    LIVE_ITERS=5 FICSH_GPU_BACKEND="$be" FICSH_GPU_VK_VALIDATE=1 "$TMP/live_fat" > "$TMP/live_val.out" 2> "$TMP/live_val.err" || {
+        cat "$TMP/live_val.out" "$TMP/live_val.err" >&2
+        exit 1
+    }
+    gpu_vk_val_clean "R2 live validation teardown loop ($be)" "$TMP/live_val.out" "$TMP/live_val.err" || exit 1
+    grep -q "PASS backend=$be" "$TMP/live_val.out"
+    echo "  ok: live [$be] + VK_LAYER_KHRONOS_validation 5x loop passed"
+done
 
 gpu_summary
 echo "PASS: test_r1_r4_r2_runtime.sh"
