@@ -625,12 +625,25 @@ set -e
 [ "$NOMATCH_RC" -ne 0 ]
 echo "$NOMATCH_OUT" | grep -q "the ROCm runtime rejected every matching AMD code object"
 
-# Case 2e: Under auto (no FICSH_GPU_BACKEND), when ROCr rejects all AMD COs and lavapipe/vulkan exists in bundle -> skips AMD and picks non-AMD
-AUTO_FB_OUT="$(LD_LIBRARY_PATH="$TMP/mock_hsa" MOCK_HSA_ISAS="amdgcn-amd-amdhsa--gfx1101" \
-    MOCK_HSA_LOADABLE="0x99" "$TMP/mock_amd_app" 2>&1 || true)"
-if echo "$AUTO_FB_OUT" | grep -q "backend=amd"; then
-    echo "FAIL: auto mode stayed on AMD despite ROCr rejecting all COs"
-    exit 1
+# Case 2e: An image in the bundle does not imply a Vulkan device. Without
+# one, auto's final zero-coverage pass opens AMD but cannot dispatch.
+reject_amd=(env -u FICSH_GPU_BACKEND MOCK_HSA_ISAS=amdgcn-amd-amdhsa--gfx1101 MOCK_HSA_LOADABLE=0x99)
+rc=0
+"${reject_amd[@]}" LD_LIBRARY_PATH="$TMP/mock_hsa" MOCK_HSA_LOG_FILE="$TMP/mh_zero.log" \
+    VK_DRIVER_FILES="$TMP/no_icd.json" VK_ICD_FILENAMES="$TMP/no_icd.json" \
+    "$TMP/mock_amd_app" >"$TMP/zero.out" 2>&1 || rc=$?
+[ "$rc" -eq 13 ] # mock_app returns 10 - GPU_ERR_LAUNCH
+grep -q '^CAPS backend=amd ' "$TMP/zero.out"
+grep -q 'the ROCm runtime rejected every matching AMD code object' "$TMP/zero.out"
+grep -q 'LOAD mach=0x46 REJECT' "$TMP/mh_zero.log"
+if grep -q DISPATCH "$TMP/mh_zero.log"; then
+    echo "FAIL: auto dispatched an AMD code object rejected by ROCr"; exit 1
+fi
+
+# A usable Vulkan device must win over zero coverage, including CPU Vulkan.
+if gpu_has vulkan "R2 auto fallback to Vulkan" || gpu_has lavapipe "R2 auto fallback to lavapipe"; then
+    "${reject_amd[@]}" LD_LIBRARY_PATH="$TMP/mock_hsa" "$TMP/mock_amd_app" >"$TMP/auto.out"
+    grep -Eq '^CAPS backend=(vulkan|lavapipe) ' "$TMP/auto.out"
 fi
 
 echo "  ok: mock ROCr R1/R4/R2 multi-ISA selection & fallback passed"
@@ -719,6 +732,14 @@ EOF
 
 mkdir -p "$TMP/mock_cuda"
 "$FICSHC" -O2 --shared --soname libcuda.so.1 "$TMP/mock_cuda_caps.fsc" -o "$TMP/mock_cuda/libcuda.so.1"
+
+# Exercise successful fallback even on hosts without a Vulkan driver.
+"$FICSHC" -O2 --gpu=amd:gfx1101,nvidia:sm_89 "$TMP/mock_app.fsc" -o "$TMP/mock_native_app"
+"${reject_amd[@]}" LD_LIBRARY_PATH="$TMP/mock_hsa:$TMP/mock_cuda" MOCK_HSA_LOG_FILE="$TMP/mh_cuda.log" \
+    "$TMP/mock_native_app" >"$TMP/auto_cuda.out"
+grep -q 'LOAD mach=0x46 REJECT' "$TMP/mh_cuda.log"
+grep -q '^CAPS backend=nvidia arch=sm_89 ' "$TMP/auto_cuda.out"
+echo "  ok: auto falls back from rejected ROCr code to mock CUDA"
 
 cat > "$TMP/nv_caps_check.fsc" << 'EOF'
 import std.gpu
