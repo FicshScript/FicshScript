@@ -577,5 +577,22 @@ for be in lavapipe vulkan; do
     echo "  ok: R8 70-kernel BDA (1.4) + SSBO (1.1) bounded-RSS and validation checks passed on $be"
 done
 
+# The first device open should reuse its instance instead of creating one for discovery and another for the device.
+if [ "$(uname -s)" = Linux ] && gpu_has lavapipe "Vulkan first device open instance count"; then
+    gpu_vk_hide_layer "$TMP/layer"
+    "$FICSHC" -O2 "$ROOT/tests/gpu/gpu_probe.fsc" -o "$TMP/first_vk_open"
+    if ! env VK_LAYER_PATH="$TMP/layer" VK_INSTANCE_LAYERS=VK_LAYER_FICSH_test_hide \
+            FICSH_TEST_VK_LOG_CREATE_INSTANCE=1 FICSH_GPU_BACKEND=lavapipe FICSH_GPU_DEBUG=0 \
+            FICSH_GPU_VK_VERSION=1.0 FICSH_GPU_VK_VALIDATE=0 \
+            "$TMP/first_vk_open" >"$TMP/first_vk_open.out" 2>"$TMP/first_vk_open.err"; then
+        cat "$TMP/first_vk_open.out" "$TMP/first_vk_open.err" >&2
+        fail "opening the first lavapipe device"
+    fi
+    [ "$(cat "$TMP/first_vk_open.out")" = lavapipe ] || fail "expected the lavapipe backend"
+    calls="$(awk '$0 == "[ficsh-vk-layer] vkCreateInstance" { n++ } END { print n + 0 }' "$TMP/first_vk_open.err")"
+    [ "$calls" -eq 1 ] || fail "first Vulkan device open called vkCreateInstance $calls times, expected 1"
+    echo "  ok: first Vulkan device open creates one instance"
+fi
+
 gpu_summary
 echo "PASS: test_r6_r8_vk_tables.sh"
