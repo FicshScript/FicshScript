@@ -18,7 +18,7 @@ trap 'rm -rf "$TMP"' EXIT
 echo "=== GPU Phase 1A.4 Tests (Fat Bundle, Host Runtime, Live Triple-Oracle & Trap-134) ==="
 
 # Compile and verify zero link-time GPU SDK dependencies
-"$FICSHC" -O2 tests/gpu/p1a4_triple_oracle.fsc -o "$TMP/triple_oracle"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 tests/gpu/p1a4_triple_oracle.fsc -o "$TMP/triple_oracle"
 if ldd "$TMP/triple_oracle" | grep -qiE "vulkan|hsa|llvm|hip|cuda"; then
     echo "FAIL: executable links GPU SDK directly instead of runtime dlopen:"
     ldd "$TMP/triple_oracle"
@@ -27,7 +27,7 @@ fi
 echo "  ok: Cat 1 zero link-time GPU SDK deps (zero external compiler invocation)"
 
 # Compile trap-134 OOB binary (default --memory=fast enables --gpu-trap=fast)
-"$FICSHC" -O2 tests/gpu/p1a4_trap_oob.fsc -o "$TMP/trap_oob"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 tests/gpu/p1a4_trap_oob.fsc -o "$TMP/trap_oob"
 
 # 2. Triple-Oracle numerical execution across live backends
 # 2a. Vulkan (RX 7800 XT RADV Vulkan 1.4, N=1,000,003)
@@ -59,9 +59,11 @@ if gpu_has amd "Cat 2d native AMD ROCr Triple-Oracle"; then
     echo "$out_amd" | grep -q "PASS backend=amd"
     echo "  ok: Cat 2d RX 7800 XT Native gfx1101 ROCr HSA Triple-Oracle passed (N=1,000,003)"
 
-    # 2e. Default auto-selection (the auto order tries ROCr first)
+    # 2e. Vulkan wins equal coverage. ROCr remains the fallback without hardware Vulkan.
+    expected=amd
+    if [ "${GPU_HAVE_VULKAN:-0}" = 1 ]; then expected=vulkan; fi
     out_auto=$(env -u FICSH_GPU_BACKEND "$TMP/triple_oracle" 1000003)
-    echo "$out_auto" | grep -q "PASS backend=amd"
+    echo "$out_auto" | grep -q "PASS backend=$expected"
     echo "  ok: Cat 2e Default auto-selection passed ($out_auto)"
 fi
 
@@ -90,7 +92,7 @@ if gpu_has lavapipe "Lavapipe trap-134" validate; then run_trap_check "Lavapipe 
 if gpu_has amd "native AMD trap-134"; then run_trap_check "Native AMD gfx1101 ROCr" FICSH_GPU_BACKEND=amd; fi
 
 # 4. Also verify --memory=verified compiles cleanly with @gpu_launch
-"$FICSHC" -O2 --memory=verified tests/gpu/p1a4_triple_oracle.fsc -o "$TMP/triple_verified"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 --memory=verified tests/gpu/p1a4_triple_oracle.fsc -o "$TMP/triple_verified"
 if gpu_has vulkan "Cat 4 --memory=verified on RADV"; then
     FICSH_GPU_BACKEND=vulkan "$TMP/triple_verified" 4099 | grep -q "PASS backend=vulkan"
 fi

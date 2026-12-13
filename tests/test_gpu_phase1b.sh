@@ -76,9 +76,9 @@ if grep -q "\[gpu_shared_init\]" "$TMP/sgemm_chk.err"; then
     cat "$TMP/sgemm_chk.err"
     exit 1
 fi
-"$FICSHC" -O2 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" -o "$TMP/sgemm_host"
-"$FICSHC" -O2 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_scan_hist.fsc" -o "$TMP/scanhist_host"
-"$FICSHC" -O2 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_strategy_b_trap.fsc" -o "$TMP/trapb_host"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_sgemm_tiled.fsc" -o "$TMP/sgemm_host"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_scan_hist.fsc" -o "$TMP/scanhist_host"
+"$FICSHC" -O2 --gpu=vulkan:1.4,amd:gfx1101 --gpu-watchdog=1000000 "$ROOT/tests/gpu/p1b_strategy_b_trap.fsc" -o "$TMP/trapb_host"
 echo "  ok: Cat 2 compiled Phase 1B host+GPU fat binaries cleanly (--gpu-watchdog=1000000)"
 
 # 3. Static GPU audit negative diagnostics
@@ -257,7 +257,7 @@ mkdir -p "$TMP/wdog_amd"
 if gpu_tool llvm "Cat 6 offline watchdog verifier"; then
     python3 "$ROOT/tools/verify_amd_hsaco.py" --require-watchdog "$TMP/wdog_amd/inf_loop_k.hsaco"
 fi
-"$FICSHC" -O2 --gpu-watchdog=1000 "$TMP/wdog_inf.fsc" -o "$TMP/wdog_host"
+"$FICSHC" -O2 --gpu=amd:gfx1101 --gpu-watchdog=1000 "$TMP/wdog_inf.fsc" -o "$TMP/wdog_host"
 if gpu_has amd "Cat 6 watchdog abort on native AMD"; then
     set +e
     FICSH_GPU_BACKEND=amd timeout 10s "$TMP/wdog_host" >"$TMP/wdog_out.txt" 2>"$TMP/wdog_err.txt"

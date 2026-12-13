@@ -245,8 +245,8 @@ EOF
 "$FICSHC" -O2 --gpu=amd:gfx1101,vulkan:1.4 "$TMP/unit_r2_plan.fsc" -o "$TMP/unit_r2_plan"
 "$TMP/unit_r2_plan" > "$TMP/plan_out.txt"
 cat > "$TMP/plan_exp.txt" << 'EOF'
-<unset> -> amd/2 vulkan/2 amd/1 vulkan/1 lavapipe/1 amd/0 nvidia/0 vulkan/0
-'auto' -> amd/2 vulkan/2 amd/1 vulkan/1 lavapipe/1 amd/0 nvidia/0 vulkan/0
+<unset> -> vulkan/2 amd/2 vulkan/1 amd/1 lavapipe/1 vulkan/0 amd/0
+'auto' -> vulkan/2 amd/2 vulkan/1 amd/1 lavapipe/1 vulkan/0 amd/0
 'vulkan' -> vulkan/2 vulkan/1 vulkan/0
 'vulkan,amd' -> vulkan/2 amd/2 vulkan/1 amd/1 vulkan/0 amd/0
 'amd,nvidia,vulkan' -> amd/2 vulkan/2 amd/1 vulkan/1 amd/0 nvidia/0 vulkan/0
@@ -254,13 +254,13 @@ cat > "$TMP/plan_exp.txt" << 'EOF'
 'cuda' -> error
 'vulkan,,amd' -> error
 'vulkan,vulkan' -> error
-<unset> -> amd/0 nvidia/0 vulkan/0 lavapipe/0
+<unset> -> vulkan/0 amd/0 nvidia/0 lavapipe/0
 EOF
 diff -u "$TMP/plan_exp.txt" "$TMP/plan_out.txt"
 
-# Vulkan-only 1-kernel bundle skips amd/nvidia in Pass A-C and Pass B (k_cnt==1)
+# Auto skips native drivers on every pass for a Vulkan-only bundle.
 "$FICSHC" -O2 --gpu=vulkan:1.4 "$TMP/unit_r2_plan.fsc" -o "$TMP/unit_r2_vkonly"
-"$TMP/unit_r2_vkonly" | grep -q "<unset> -> vulkan/2 vulkan/1 lavapipe/1 amd/0 nvidia/0 vulkan/0"
+"$TMP/unit_r2_vkonly" | grep -Fxq "<unset> -> vulkan/2 vulkan/1 lavapipe/1 vulkan/0"
 echo "  ok: pure R2 gpu_sel_plan matrix passed"
 
 # -------------------------------------------------------------------------

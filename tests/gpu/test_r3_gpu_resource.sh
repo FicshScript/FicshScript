@@ -358,7 +358,7 @@ fn main() -> i64 {
 }
 EOF
 for m in off fast verified strict provenance tsan full; do
-    "$FICSHC" -O2 -I "$ROOT" "--memory=$m" "$TMP/saxpy_clean.fsc" -o "$TMP/saxpy_$m"
+    "$FICSHC" -O2 -I "$ROOT" "--memory=$m" --gpu=vulkan:1.4,amd:gfx1101 "$TMP/saxpy_clean.fsc" -o "$TMP/saxpy_$m"
 done
 
 for LIVE_BE in lavapipe vulkan amd; do
