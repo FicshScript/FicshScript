@@ -29,7 +29,7 @@ Corpus (the default, fast subset takes about a minute):
   tests/mem_clean_corpus/*            idiomatic clean programs
   the programs listed in SUBSET below (tests/ programs that need no input and finish in about a second)
 `--full` adds every other tests/**/*.fsc that is not an error fixture or a deliberate-trap program, and
-`--bench` adds the benchmarks/suite programs (their `time_ms=` figures are dropped before comparing).
+`--bench` adds the benchmarks/suite programs. Timing and throughput measurements are normalized before comparing.
 `--files A B ...` runs exactly those files.
 
 Known divergences are listed in tests/proof_soundness/tier_refinement_xfail.txt (one `path  # reason` per line).
@@ -143,7 +143,12 @@ def full_extra() -> List[str]:
     return files
 
 
-TIME_RE = re.compile(rb"time_ms=[0-9.]+")
+# Two reference timings can round to the same value by chance. Normalize only
+# measured values, retaining the labels, checksums and test results in the digest.
+METRIC_RE = re.compile(
+    rb"(\b(?:time_ms|p50_us|p99_us|p999_us)=|SIMD ops \(4M floats\) completed in |"
+    rb"Soak iterations completed in 1\.5s: )\d+(?:\.\d+)?(?=\s|$)"
+)
 
 
 def bench_entries() -> List[Tuple[str, List[str]]]:
@@ -172,7 +177,7 @@ def run_bin(binp: str, workdir: str, timeout: int) -> Tuple[str, str]:
         return "trap", hashlib.sha256(p.stderr[-400:]).hexdigest()[:8] + ":" + p.stderr[-160:].decode("utf-8", "replace").replace("\n", " | ")
     if rc < 0:
         return f"sig:{-rc}", ""
-    return f"ok:{rc}", hashlib.sha256(TIME_RE.sub(b"time_ms=_", p.stdout)).hexdigest()[:12]
+    return f"ok:{rc}", hashlib.sha256(METRIC_RE.sub(rb"\1_", p.stdout)).hexdigest()[:12]
 
 
 class Result:
