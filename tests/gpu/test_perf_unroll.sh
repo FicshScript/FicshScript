@@ -19,10 +19,11 @@ KERNEL=sgemm_tiled_16x16
 
 emit() {
     local case_name="$1" target="$2" level="$3" src="$4"
+    shift 4
     local dir="$WORK/$case_name"
     mkdir -p "$dir"
     "$FICSHC" "$level" "--gpu=$target" --debug-gpu=asm --debug-gpu=report \
-        --gpu-emit-only "--gpu-emit-dir=$dir" "$src" >"$dir/report" 2>&1 || {
+        --gpu-emit-only "--gpu-emit-dir=$dir" "$@" "$src" >"$dir/report" 2>&1 || {
         cat "$dir/report" >&2
         exit 1
     }
@@ -85,6 +86,34 @@ check_sgemm_lds_addresses() {
     ' "$listing"
 }
 
+check_sgemm_lds_pairs() {
+    local case_name="$1"
+    local listing="$WORK/$case_name/$KERNEL.amd-gfx1101.s"
+    # Count nonoverlapping pairs with no register dependency between loads.
+    awk -v case_name="$case_name" '
+        $1 ~ /^ds_(load|read)_b32$/ {
+            dst = $2
+            sub(/,$/, "", dst)
+            addr = $3
+            if (prev_dst != "" && prev_dst != dst && prev_dst != addr && prev_addr != dst) {
+                pairs++
+                prev_dst = ""
+            } else {
+                prev_dst = dst
+                prev_addr = addr
+            }
+            next
+        }
+        { prev_dst = "" }
+        END {
+            if (pairs < 8) {
+                printf "FAIL: %s: expected at least 8 independent adjacent LDS load pairs, got %d\n", case_name, pairs
+                exit 1
+            }
+        }
+    ' "$listing"
+}
+
 check_rolled() {
     local case_name="$1" kernel="$2"
     if ! grep -Eq "^\[gpu-opt\] fn $kernel .* unrolled=0 " "$WORK/$case_name/report"; then
@@ -101,6 +130,11 @@ check_linear_dot sgemm_o3 "$KERNEL"
 check_sgemm_lds_addresses sgemm
 check_sgemm_lds_addresses sgemm_o3
 echo "  ok: gfx1101 SGEMM folds LDS row offsets within a 64-VGPR budget at -O2/-O3"
+emit sgemm_watchdog amd:gfx1101 -O2 "$SGEMM" --gpu-watchdog=50000000
+check_sgemm_lds_pairs sgemm
+check_sgemm_lds_pairs sgemm_watchdog
+echo "  ok: gfx1101 SGEMM pairs independent LDS loads with the default and 50000000 watchdog limits"
+
 emit correlate amd:gfx1101 -O2 "$CORRELATE"
 check_linear_dot correlate correlate
 echo "  ok: gfx1101 SGEMM (-O2/-O3) and correlation emit 16 straight-line FP32 multiply/add pairs without spills"
