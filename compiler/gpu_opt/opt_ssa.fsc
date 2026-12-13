@@ -787,6 +787,80 @@ fn gpu_opt_cse_fn(fi: i64) {
     sys_munmap(undo_bkt as *u8, align_up(ent_cap * sizeof(i64), 4096))
 }
 
+// Recognize an in-row byte index u64(local_id_x) << 2. Require a fixed
+// workgroup that fits the row, independently of any bounds-check proofs.
+fn gopt_column_index(start: i64, defs: *i64, vc: i64, v: i64, width: i64, stride: i64) -> bool {
+    if width < 1 || width > stride / 4 { return false }
+    let sh = &g_ir[start + defs[v]]
+    if sh.op != IROp.Shl || sh.tid != TID_I64 || sh.a < 0 || sh.a >= vc || defs[sh.a] < 0 ||
+       sh.b < 0 || sh.b >= vc || defs[sh.b] < 0 { return false }
+    let scale = &g_ir[start + defs[sh.b]]
+    let cast = &g_ir[start + defs[sh.a]]
+    if scale.op != IROp.ConstI || scale.tid != TID_I64 || scale.imm != 2 ||
+       cast.op != IROp.Cast || cast.tid != TID_U64 || cast.a < 0 || cast.a >= vc || defs[cast.a] < 0 { return false }
+    let id = &g_ir[start + defs[cast.a]]
+    return id.op == IROp.GpuWorkitemId && id.imm == GPU_WID_LOCAL_X && id.tid == TID_U32
+}
+
+// Expose DS displacements before the second LICM. Reuse the first row's
+// address (base + index) for later (base + row_offset) + index. Require
+// the identical SSA index and the same shared array, with both offsets
+// bounded inside its extent. All pointer arithmetic uses i64 byte offsets.
+// No changes to bounds checks, loads, or floating-point instructions.
+fn gopt_dot_column(fi: i64, start: i64, bb: i64, vc: i64, defs: *i64) {
+    let first = g_gcfg_bb_start[bb]
+    let end = g_gcfg_bb_end[bb]
+    var base = -1
+    var column = -1
+    var index = -1
+    var stride = 0
+    var extent = 0
+    var row_tid = -1
+    var elem_tid = -1
+    for k in first..end {
+        let load = &g_ir[start + k]
+        if load.op != IROp.GpuLoadAS || load.imm != AS_SHARED || load.tid != TID_F32 ||
+           load.a < 0 || load.a >= vc || defs[load.a] < first || defs[load.a] >= k { continue }
+        let addr = &g_ir[start + defs[load.a]]
+        if addr.op != IROp.Add || !type_is_ptr(addr.tid) || type_addr_space(addr.tid) != AS_SHARED ||
+           g_types[addr.tid].inner != TID_F32 || addr.a < 0 || addr.a >= vc ||
+           defs[addr.a] < first || defs[addr.a] >= defs[load.a] ||
+           addr.b < 0 || addr.b >= vc || defs[addr.b] < 0 { continue }
+        let row = &g_ir[start + defs[addr.a]]
+        if row.a < 0 || row.a >= vc || defs[row.a] < 0 || !type_is_ptr(row.tid) ||
+           type_addr_space(row.tid) != AS_SHARED { continue }
+        if column < 0 && row.op == IROp.Mov {
+            let lea = &g_ir[start + defs[row.a]]
+            if lea.op != IROp.GpuLeaShared || !type_is_ptr(lea.tid) || type_addr_space(lea.tid) != AS_SHARED { continue }
+            let matrix = g_types[lea.tid].inner
+            let line = g_types[row.tid].inner
+            if !type_is_array(matrix) || g_types[matrix].inner != line || !type_is_array(line) ||
+               g_types[line].inner != TID_F32 { continue }
+            let size = type_sizeof(matrix)
+            let pitch = type_sizeof(line)
+            if size < 4 || size > 65536 || pitch < 4 || pitch > size ||
+               !gopt_column_index(start, defs, vc, addr.b, g_funcs[fi].gpu_wg_x, pitch) { continue }
+            base = row.a
+            index = addr.b
+            column = addr.dst
+            stride = pitch
+            extent = size
+            row_tid = row.tid
+            elem_tid = addr.tid
+        } else if column >= 0 && row.op == IROp.Add && row.a == base && addr.b == index &&
+                  row.tid == row_tid && addr.tid == elem_tid && defs[load.a] > defs[column] &&
+                  row.b >= 0 && row.b < vc && defs[row.b] >= 0 {
+            let off = &g_ir[start + defs[row.b]]
+            if off.op != IROp.ConstI || off.tid != TID_I64 || off.imm < stride ||
+               off.imm > extent - stride || off.imm % stride != 0 { continue }
+            // The first row's Mov only retags its shared pointer at byte zero.
+            g_ir[start + defs[column]].a = base
+            addr.a = column
+            addr.b = row.b
+        }
+    }
+}
+
 // A nonnegative dot_lbl selects just the newly expanded block in its
 // immediate enclosing loop. Its clones do not have divergence metadata yet.
 // Budget all their address operations as potentially divergent (up to three
@@ -841,6 +915,7 @@ fn gpu_opt_licm_fn(fi: i64, dot_lbl: i64) {
         b += 1
     }
 
+    if dot_bb >= 0 { gopt_dot_column(fi, start, dot_bb, vc, def_k) }
     var total_hoisted: i64 = 0
     var hdr: i64 = 0
     while hdr < bb_cnt {
