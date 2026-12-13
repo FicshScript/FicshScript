@@ -25,11 +25,13 @@ cd FicshScript
 
 If you already have a local previous `ficshc` binary, pass it directly (`./build.sh /path/to/ficshc`). The compiled binary lands at `./build/ficshc`.
 
-To run the full 13-step regression, adversarial, proof-soundness, and stress suite locally on Linux (takes several minutes; on macOS, use `./build.sh --fetch` and `./tests/build_macos_suite.sh`):
+To run the full 14-step regression, adversarial, proof-soundness, stress and GPU suite locally on Linux (on macOS, use `./build.sh --fetch` and `./tests/build_macos_suite.sh`):
 
 ```bash
 ./tests/run_all.sh
 ```
+
+The last step runs offline GPU checks and live tests for available devices. For just the device-independent GPU tests, run `./tests/run_gpu_tests.sh --offline ./build/ficshc`.
 
 Note on module resolution: `ficshc` searches the current directory, any `-I <dir>` flags, the directory of the first input `.fsc` file, the directory containing the `ficshc` executable, its parent directory, and `<parent>/share/ficshscript` (so `import std.io` works without extra flags in release bundles, repository checkouts, and system installs).
 
@@ -79,7 +81,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
 ## 3. Variables, Constants, Types, and Casts
 
 - `let` declares an immutable local binding.
-- `var` declares a mutable local or global variable. Local `var x: T` without an initializer is zero-initialized. Global `var` requires an explicit `: Type`.
+- `var` declares a mutable local or global variable. Ordinary local `var x: T` without an initializer is zero-initialized. GPU `@shared var` storage requires explicit writes. Global `var` requires an explicit `: Type`.
 - `const` declares a top-level compile-time constant (scalars with pure-integer IEEE-754 float folding, string literals `const TAG = "v1"`, and read-only aggregate tables).
 - Conversions between distinct integer widths or signedness, floats and integers, pointers and integers, or different pointer types use explicit `as`. Unsuffixed numeric literals adapt automatically to the expected numeric type in context (with compile-time range checking), while optional suffixes (`0u64`, `255u8`, `-128i8`, `3.5f32`) force an exact type.
 
@@ -263,6 +265,29 @@ fn main() -> i64 {
     let p = make_pair(x, 3.5)
     io.io_print("first="); io.io_print_i64(p.first)
     io.io_print(" second="); io.io_print_f64(p.second, 1); io.io_println("")
+    return 0
+}
+```
+
+A generic parameter list can also carry compile-time values of integer or `bool` type. For example, `const N: u32` declares an unsigned integer you can use as a value or an array length. Give it explicitly (`Buf[i32, 4]`) or let a call infer it from the length of an array argument. The [language specification](spec.md#const-generics) lists the rules and error messages.
+
+```ficsh
+import std.io
+
+struct Buf[T, const N: u32] {
+    data: [N]T,
+}
+
+fn len_of[T, const N: u32](a: [N]T) -> u32 {
+    return N
+}
+
+fn main() -> i64 {
+    var b: Buf[i32, 4]
+    var raw: [7]u8
+    io_print_i64(sizeof(Buf[i32, 4])); io_println("")    // 16
+    io_print_i64(len_of(raw) as i64); io_println("")     // 7
+    io_print_i64(len_of(b.data) as i64); io_println("")  // 4
     return 0
 }
 ```
@@ -487,7 +512,60 @@ fn main() -> i64 {
 }
 ```
 
-## 12. Next Steps
+## 12. Run a GPU kernel
+
+Use the current source build for this walkthrough. The host allocates a buffer, the GPU fills it with squares, and the host downloads the result. Save as `squares.fsc`:
+
+```ficsh
+import std.gpu
+import std.io
+
+@kernel(workgroup = [64, 1, 1])
+fn squares(out: []global u32) {
+    let i = @global_id_x()
+    if i < 100u32 { out[i] = i * i }
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) {
+        io_eprintln("no compatible GPU device")
+        return 1
+    }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var buf = gpu_alloc[u32](&dev, 100)
+    defer gpu_free(&dev, &buf)
+    if buf.count != 100 { return 2 }
+
+    let cfg = GpuLaunchCfg { grid: Dim3 { x: 2, y: 1, z: 1 } }
+    if @gpu_launch(&q, cfg, squares, gpu_slice(&buf)) != GPU_OK { return 3 }
+    var result: [100]u32
+    if gpu_download(&q, result[..], &buf) != GPU_OK { return 4 }
+    io_print_i64(result[99] as i64)
+    io_println("")
+    return 0
+}
+```
+
+The grid counts workgroups. Two groups of 64 launch 128 work-items, so the guard keeps the final 28 from writing past the buffer. `gpu_slice` passes a device view; only `gpu_download` copies the squares to the host. The expected output is `9801`.
+
+```bash
+# Default build: Vulkan 1.4. Run with a compatible driver.
+./build/ficshc squares.fsc -o squares
+./squares
+
+# Or select native code explicitly, substituting your device's architecture:
+./build/ficshc --gpu=amd:gfx1101 squares.fsc -o squares_amd
+./build/ficshc --gpu=nvidia:sm_89 squares.fsc -o squares_nv
+
+# No device required: emit all three kinds of code for inspection.
+./build/ficshc --gpu=vulkan,amd:gfx1101,nvidia:sm_89 --gpu-emit-only --gpu-emit-dir=art squares.fsc
+```
+
+For older Vulkan devices include an older image, e.g. `--gpu=vulkan:1.4,vulkan:1.3`. `FICSH_GPU_DEBUG=1 ./squares` shows driver selection. See the [GPU guide](gpu.md) for device discovery, passing inputs, shared memory, asynchronous work and [hardware coverage](gpu.md#6-hardware-coverage).
+
+## 13. Next Steps
 
 - [Language Specification](spec.md) for types, attributes, ABIs, CPU profiles, and compiler flags.
 - [Standard Library Reference](stdlib.md) for every module and function in `std/`.

@@ -1,6 +1,8 @@
-# FicshScript Concurrency & Multithreading Specification (26.3.1.0)
+# FicshScript Concurrency & Multithreading Specification (main)
 
 FicshScript exposes native OS threads, hardware atomics, and explicit synchronization primitives without a mandatory green-thread scheduler, garbage collector, borrow checker, or hidden background threads.
+
+Sections 1–5 describe host threads. For kernels and asynchronous submissions see [GPU synchronization](#gpu-synchronization).
 
 ## 1. Memory Model and Data Races
 
@@ -126,6 +128,30 @@ See [docs/stdlib.md](stdlib.md#stdsync) for the full `std.sync` API reference.
   - In `--shared` libraries (`.so` / `.dylib`) built without `--single-threaded`, both `g_mem_mt_enabled` and `__ficsh_rt_mt_on` start initialized to `1` in `.data`, so host threads calling exported functions are immediately thread-safe without needing an init constructor.
   - External threads in executables (for example, C FFI callbacks running on an audio or driver thread): call `mem_enable_mt()` once during single-threaded startup before any foreign thread can enter FicshScript code.
 - Single-threaded builds (`--single-threaded`): sets `when threading == "single"` and omits locking instructions from both `std/mem.fsc` and `<ficsh_rt>`.
+
+## GPU synchronization
+
+Device memory ordering and execution synchronization are separate. An atomic or fence does not wait for other work-items to reach it. A barrier synchronizes participating invocations and orders the memory classes shown here:
+
+| Operation | Scope | Memory ordered |
+|---|---|---|
+| Atomics through `*global T` | Device | Global and shared, according to the order |
+| Atomics through `*shared T` | Workgroup | Global and shared, according to the order |
+| `@atomic_fence(ord)` | Device | Global and shared, according to the order |
+| `@barrier_workgroup()` | Workgroup | Shared |
+| `@barrier_workgroup_all()` | Workgroup | Shared and global |
+| `@barrier_subgroup()` | Subgroup | Shared and global |
+
+GPU atomics accept naturally aligned `i32`, `u32`, `i64` and `u64` in the specified spaces, subject to [target capabilities](gpu.md#work-items-barriers-and-atomics). The [ordering combinations](#valid-ordering-combinations) apply; device `@atomic_fetch_min` and `@atomic_fetch_max` use the fetch-operation orders. Relaxed accesses are atomic but do not publish other writes. A release orders earlier memory operations and an acquire orders later ones. Use matching scopes and a release/acquire pair when publishing data through a flag. Implementations may use stronger ordering, including on failed compare-exchange.
+
+All work-items in a workgroup must reach the same workgroup barriers in the same order. A barrier after a conditional write belongs **outside** the condition. `@coop_mma_16x16x16_f16_f32` is also workgroup-collective; pass the same operands in every invocation and synchronize before reusing the result. A subgroup shuffle must read from a participating lane. There is no grid-wide barrier: use separate, ordered kernel launches for a dependency across all workgroups.
+
+### Host and device ordering
+
+- Use one host submitter per device. Queues order their own submissions. Different queues can progress independently; do not assume either overlap or ordering between them.
+- A successful `gpu_wait(&dev, t)` or `gpu_poll(&dev, t) == GPU_OK` observes completion through ticket `t` on its issuing queue, including prior downloads. `GPU_PENDING` is not completion. `gpu_sync(&q)` covers only `q`.
+- To consume work from queue A on queue B, call `gpu_queue_wait(&b, ticket_from_a)` **before** submitting the dependent work to B. This is a host wait. It does not order work already submitted to B.
+- Keep device allocations and host download destinations alive until successful observation. A timeout is not cancellation. See [queue and transfer contracts](stdlib.md#stdgpu). Host TSan does not check races among device work-items.
 
 ## 6. Planned Thread-Local Storage (`@thread_local`)
 

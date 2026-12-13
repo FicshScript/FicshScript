@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### GPU migration from 26.3.1.0
+
+- **Rebuild host programs and device images together** with the current compiler and `std/`. The default and `--gpu=auto` now emit **only Vulkan 1.4**. The implicit `gfx1101` image is gone. For example, use `--gpu=vulkan:1.4,vulkan:1.3,amd:gfx1101,nvidia:sm_89` for four images. Add `nvidia-ptx:sm_…` explicitly for JIT fallback. `--target` still selects the host. `--gpu=off` keeps source checks, reports zero devices and returns `GPU_ERR_UNSUPPORTED` (−4) on launch.
+- **Use `u64` for `@subgroup_ballot`**, including masks and shifts. The new `gpu_ballot_*` helpers cover 64 lanes. `subgroup_size` is enforced when specified: RDNA defaults to 32 and also supports 64, CDNA requires 64, NVIDIA requires 32. Incompatible targets can be skipped; no viable target is a build error. A device unable to meet a requirement returns −4.
+- **Check launch geometry.** Nonzero launch dimensions must match a fixed kernel workgroup. For dynamic sizes, zeros inherit `[64, 1, 1]` component by component, on older Vulkan versions too. Grid zeros mean one group. Invalid launch geometry or resource limits return `GPU_ERR_CONFIG` (−6). Static limits can be diagnosed earlier.
+- **Use transfers for host access.** Host reads and writes through `global` views are compile errors, including in host-reachable helpers. Forming views and reading lengths remain valid. Pair successful `gpu_init` and `gpu_alloc` calls with `gpu_shutdown` and `gpu_free` on all paths. Finish outstanding work before release. The auditor tracks device use and buffer ownership independently; runtime leak diagnostics identify the acquisition site.
+- **Check `when` conditions.** `gpu_backend`, `gpu_arch`, `gpu_feature` and `vulkan_version` are evaluated per target inside functions. Host code sees backend `"none"`. Top-level use and unknown feature names (including `async_copy_lds`) are errors. Use `when gpu == "off"` for host-only builds and `exec_domain` for dual-use helpers.
+
+### GPU language, runtime and tools
+
+- Generic launches infer element types through device pointers and slices. Diagnostics identify missing parameters and show how to provide the full list. Plain helpers get device copies; device math, bit operations and 128-bit SIMD are independent of host CPU features. Device code rejects host-only calls, strings, globals, inline assembly, `cpu`/`feature` tests, AVX2 types and unsupported vector operations.
+- Added [asynchronous launches and transfers](docs/gpu.md#4-queues-and-asynchronous-work), device-owned queues, `gpu_poll` (`GPU_PENDING = 1`) and cross-queue host waits. `gpu_sync` is queue-local. A timeout leaves work pending. Completion reports traps in submission order with the kernel, launch site, ticket and observing operation.
+- `gpu_device_count` and `gpu_init` share discovery order and deduplicate complete PCI identities. Automatic selection considers kernel coverage before backend preference, with Vulkan first within each hardware tier. `FICSH_GPU_BACKEND` accepts an ordered list. Bundles carry per-kernel limits, required capabilities and reasons for skipped targets. See the [runtime API](docs/stdlib.md#stdgpu).
+- `--gpu-trap` explicitly overrides `--memory`, including in device helpers. Strict checks use allocation extents, shared initialization tracking and subgroup participation at barriers. Trapped work-items skip later memory effects when kept alive for barriers; guarded loads and atomics yield zero, including spilled results. The loop watchdog is native-only. Trap kinds and messages are consistent across backends.
+- Added located GPU diagnostics and JSON call chains, `gpu_ice` exit 70 for internal errors, consistent artifact naming, assembly listings, per-target reports, and `--debug-gpu=long-branch`. `--memory=full` enables internal verification. [GPU tests](docs/gpu.md#verification-tools) are step 14 of `tests/run_all.sh`.
+
+### GPU code generation and driver fixes
+
+- **NVIDIA:** Rebuild old cubins. Blackwell SASS-only images use kind 4, CUDA OSABI `0x41`, ABI version 8 and compatibility notes. Corrected driver loading on 620.70.10 (B300 and RTX 5060 Ti), per-entry API metadata, symbols, barriers and exact launch argument sizes. CUDA reports the failing operation and actual image; fallback is reported only after a successful PTX lookup. PTX versions now span 7.0–9.0.
+- **NVIDIA:** Fixed Pascal integer products, shifts, control hazards and CAS alignment; 64-bit `@umulhi`; Hopper and newer branches and signed atomic min/max; active lanes at branch joins; and native HMMA accumulation and PTX matrix operands. Corrected 64-bit shared atomics, memory ordering, narrow arguments, vector copies and 64-bit shuffles and scans. Longer issue delays after double arithmetic fix dependent results on P100 and V100 and can cost throughput.
+- **AMD:** Corrected the ELF machine IDs for `gfx1034`, `gfx1035` and `gfx1036`. Fixed register spills, scalar argument waits, generation-specific hazards, atomic ordering, RDNA 3/4 shared compare-exchange, divergent subgroup operations and wave64 masks. All targets support native global and shared 64-bit integer atomics. Distant branches now use long sequences. Read-only argument loads avoid scratch copies; tuned `gfx1101` builds optimize tiled shared-memory dot products.
+- **Vulkan:** Fixed structured control flow, storage-buffer selection on 1.0/1.1, synchronized buffer visibility, atomic semantics, vector and aggregate accesses, and cached descriptor layouts. Small parameters now check 8/16-bit push-constant features; unsupported builds can widen them to 32 bits. The runtime checks float controls, subgroup capabilities and matrix geometry, and can select an older bundled module for a kernel.
+- **Across backends:** Fixed multiple loop exits, SIMD lane and byte arithmetic, binary16 conversions, and workgroup-wide cooperative multiplication. Native scalar and vector square roots are correctly rounded. The auditor checks collective participation and recognizes more uniform reads. See [precision and matrix limits](docs/gpu.md#arithmetic-vectors-and-matrices).
+
+### Hardware verification
+
+- [Vast.ai NVIDIA retest, 2026-12-12](docs/attestations/nvidia_vast_2026-12-12.json): 12 exact SMs passed **180/180 native-only SASS** and **180/180 separate PTX** cases, plus 186 additional checks. The 360 device modules regenerated at `e614d16` matched the tested hashes. The [support matrix](docs/gpu_support_matrix.json) now lists these targets at L3 for correctness; SM62, SM72, SM87 and SM110 remain L2. No NVIDIA timing claims.
+- RX 7800 XT hardware checks covered `gfx1101` and `gfx11-generic`. The new `tests/test_rdna.sh` independently checks 25 RDNA profiles offline using LLVM, AMD ISA XML and simulation. The portable AMD bundle now includes all 29 AMD targets. See [hardware coverage](docs/gpu.md#6-hardware-coverage) for the scope of each result.
+
 ## 26.3.1.0 (2026-12-10)
 
 ### GPU Compute

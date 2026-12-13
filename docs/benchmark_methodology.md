@@ -310,6 +310,25 @@ In `26.2.1.0`, `std.mem`'s PageMap slab allocator and OS-TLS `ThreadHeap` with o
 
 Cross-thread producer-alloc → `Channel[*u8]` → consumer-free (`100K` transfers/pair): `14.8 / 13.2 Mops/s` at 1 pair (2T), `12.8 / 12.3 Mops/s` at 2 pairs (4T), and `8.6 / 8.6 Mops/s` at 4 pairs (8T) (`off` / `fast`).
 
+## GPU benchmarks
+
+GPU measurements are separate from the 36-workload CPU geomean. On a Radeon RX 7800 XT with ROCr and Vulkan, run:
+
+```bash
+python3 benchmarks/run_gpu_benchmarks.py --ficshc ./build/ficshc --json-out=build/gpu-results.json
+```
+
+The [runner](../benchmarks/run_gpu_benchmarks.py) builds each workload at `-O2 --gpu-watchdog=50000000` for `amd:gfx1101`, `vulkan:1.4` and `vulkan:1.3` separately. `--quick` runs just SAXPY and cooperative matrix GEMM on `gfx1101` and Vulkan 1.4. The watchdog applies only to native code. Each program warms up, times synchronous launches with `os_clock_ns`, then downloads and checks output. Per-iteration time is elapsed host time divided by the timed iteration count. It includes launch and wait overhead, excluding compilation, initialization and the initial and final transfers.
+
+| [Workload](../benchmarks/gpu/) | Input | Warmups / timed launches | Throughput numerator per launch |
+|---|---|---|---|
+| SAXPY | 8,388,608 floats per array | 3 / 20 | 12 bytes per element (two reads, one write) |
+| Tiled SGEMM | 512 × 512 square matrices | 2 / 10 | `2 × M × N × K` floating-point operations |
+| Cooperative matrix GEMM | 512 × 512 square matrices | 2 / 20 | `2 × M × N × K` floating-point operations |
+| Reduction and histogram | 8,388,608 `u32` inputs | 2 / 16 | 4 bytes per input element |
+
+The bandwidth figures count logical data, not physical memory-bus traffic. Record the device, driver, target, compiler revision, dimensions and timing method when comparing runs. The [original L4 results](attestations/rx7800xt_phase4_l4.json) and [later native SGEMM kernel timings](gpu.md#8-inspection-and-performance) use different protocols. The [NVIDIA retest](attestations/nvidia_vast_2026-12-12.json) establishes execution and correctness only.
+
 ## 7. Cross-Platform Verification Matrix
 
 Automated CI (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) runs native verification on `ubuntu-latest` (Linux x86-64), `windows-latest` (Windows Server x86-64), and `macos-latest` (Apple Silicon AArch64):

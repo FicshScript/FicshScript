@@ -7,6 +7,9 @@ This guide covers common `ficshc` build invocations, the static memory auditor a
 | Goal | Command |
 |---|---|
 | Default build (`-O2 --cpu=baseline --memory=fast`) | `./build/ficshc app.fsc -o app` |
+| Bundle Vulkan, native AMD and native NVIDIA kernels | `./build/ficshc --gpu=vulkan:1.4,amd:gfx1101,nvidia:sm_89 app.fsc -o app` |
+| Inspect device code without a GPU | `./build/ficshc --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir=art --debug-gpu=asm,report app.fsc` |
+| Check kernels more strictly, keeping fast host checks | `./build/ficshc --memory=fast --gpu-trap=strict app.fsc -o app` |
 | Unoptimized debug build | `./build/ficshc -O0 app.fsc -o app` |
 | Spatial bounds & live-slot checks without debug sanitizers | `./build/ficshc -O2 --memory=verified app.fsc -o app` |
 | Catch heap/stack overflows, UAF (quarantine), uninit reads, CFI | `./build/ficshc -O2 --memory=strict app.fsc -o app` |
@@ -35,7 +38,7 @@ Every compile runs a CFG and interprocedural memory-auditing pass (`compiler/aud
 ### Errors vs Warnings
 
 Compile errors (definite bugs on all paths):
-- Unconditional leak: allocated pointer or linear resource (`fd`/`socket`) is neither freed/released, consumed, stored to memory, nor returned.
+- Unconditional leak: allocated pointer or linear resource (`fd`, `socket`, `gpu_device`, `gpu_buffer`) is neither freed/released, consumed, stored to memory, nor returned.
 - Definite double-free, interior-pointer free, allocator domain mismatch, or freeing a stack/global address.
 - Definite use-after-free: dereferencing, indexing, or passing a freed pointer (or using a released resource).
 - Stack address escape: returning `&local` (or an aggregate containing `&local`) or storing `&local` into a global.
@@ -141,6 +144,8 @@ Runtime checks apply across all optimization levels (`-O0` through `-O3`, `-Os`,
 
 ### Verification Presets (`--memory=*`)
 
+This table describes host instrumentation. Device checks have a [separate override](#gpu-flags). Runtime leaks of tracked allocations, handles and locks include the original acquisition file and line, including acquisitions through inlined calls.
+
 | Mode | Checks Performed | Typical Overhead (`26.3.0.0`, 24-workload suite vs `off`) | When to Use |
 |---|---|---|---|
 | `--memory=fast` (default) | Slice and fixed-array bounds traps, null-pointer dereference traps, allocation-size overflow traps, PageMap/BiBOP + 64-shard fallback O(1) double/invalid/interior/domain-mismatch free traps, resource/lock protocol checks, deterministic zeroing of unproven `heap_alloc`, and exit leak summary. Redundant checks are statically proof-elided or loop-hoisted (with 0-trip guards). | ~0% median (`0.987x` geomean, `0.77x` Clang `-O3`) | Default for development and releases |
@@ -230,6 +235,35 @@ Other codegen flags:
 - `--single-threaded`: sets `when threading == "single"` and compiles out allocator and runtime-verifier locks. Do not spawn threads or call `mem_enable_mt()` in binaries built with this flag.
 - `--shared`, `--soname <name>`, `--install-name <path>`, `--sign-id <id>`: emit `.so` / `.dylib` libraries exporting `@export` functions and customize ELF SONAME, Mach-O install name, or Mach-O ad-hoc signature identifier.
 
+### GPU flags
+
+These options describe current `main`. `--target` and `--cpu` select the host; `--gpu` selects kernel images. See [GPU compute](gpu.md) for examples and the [target list](gpu.md#target-spellings).
+
+| Flag | Behavior |
+|---|---|
+| `--gpu=<list>` or `--gpu <list>` | Comma-separated `vulkan[:version]`, `amd:gfx…`, `nvidia:sm_…` (native SASS), `nvidia-ptx:sm_…` (driver JIT). Default, `auto` and bare `vulkan` emit **Vulkan 1.4 only**. Explicit lists replace the default. |
+| `--gpu=off` | Host-only build. The frontend and static audit still check kernel source. `when gpu == "off"` matches, device count is zero, launches return −4. Incompatible with `--gpu-emit-only`. |
+| `--gpu-emit-only` | Emit `.spv`, `.hsaco`, `.cubin` or `.ptx` artifacts without linking a host program. Defaults to the working directory; use `-o <file>` for a single artifact or `-o <dir>/` for a directory. |
+| `--gpu-emit-dir=<dir>` | Set the artifact directory, creating missing parents. Do not combine with `-o`. Paths are limited to 511 bytes. Multi-target outputs carry architecture/version suffixes when needed; colliding SPIR-V names get numeric suffixes. |
+| `--gpu-trap=fast\|strict\|off` | Override automatic kernel instrumentation independently of host checks. See below. |
+| `--gpu-watchdog=N` | Native AMD/NVIDIA loop budget, `0` (default) disables it. Counts loop-header visits; include the exit test. Not a Vulkan timeout. |
+| `--gpu-sched=tuned\|safe\|serial` | Default `tuned` enables AMD scheduling at `-O2` and above. `safe` avoids AMD reordering. `serial` uses conservative AMD waits and NVIDIA stalls. No effect on SPIR-V. |
+| `--debug-gpu=<list>` | Comma-separated flags below, e.g. `--debug-gpu=verify,report,asm`. |
+
+**Automatic device checks.** With no explicit `--gpu-trap`, the ordinary `--memory` presets select:
+
+| Preset | Kernel mode | Checks |
+|---|---|---|
+| `off` | `off` | No automatic device checks |
+| `fast`, `verified`, `tsan` | `fast` | Bounds and null checks |
+| `strict`, `provenance`, `full` | `strict` | Also tracked allocation extents, shared initialization and partial subgroup participation at workgroup barriers |
+
+An explicit setting wins in either direction, including `--memory=off --gpu-trap=strict`. Strict mode can add hidden arguments and shared-memory shadow storage. It cannot check every pointer origin or detect an entirely absent subgroup; Vulkan 1.0 lacks the ballot check. `--no-mem-audit` affects the static auditor separately. A successful `gpu_init` or `gpu_alloc` creates a resource obligation in the host program. Release buffers before shutdown and finish pending work before freeing them.
+
+**Debug flags.** `ir` dumps device IR; `asm` lists generated instructions on stderr and writes `.s` listings in the requested emission directory. `verify` runs internal verification (also enabled by `--memory=full`); `report` prints per-target capabilities, optimization counts and backend resource usage. `no-assume` suppresses Vulkan 1.4 assume/expect lowering and warns if that target is absent. `long-branch` forces AMD long branches for testing. See the [annotated report and verifier commands](gpu.md#8-inspection-and-performance).
+
+**Runtime diagnosis.** Set `FICSH_GPU_DEBUG=1` to trace [driver and image selection](gpu.md#environment-variables). `FICSH_GPU_BACKEND=nvidia` chooses the CUDA backend; use a SASS-only build to exclude PTX. A CUDA diagnostic can name the failed API, status, kernel and actual image target. A recovered fallback is traced only after PTX lookup succeeds. For async work check the wait as well as submission: a [device trap](gpu.md#7-safety-and-debugging) exits 134 at observation; an unsupported image (−4) or bad launch geometry (−6) returns a status.
+
 ## 5. Compiler Introspection and Binary Inspection
 
 ### Optimization Reports, Proof Reports, and Pass Timings
@@ -248,6 +282,8 @@ Other codegen flags:
 - `--dump-asm`: prints per-function emitted machine-code sizes and hex bytes to stderr.
 
 ### Check-Only Mode and JSON Diagnostics
+
+GPU checks share the diagnostic sink. `--check` validates target options, source, call domains, static limits and audit rules without producing instructions. Use `--gpu-emit-only` to exercise code generation. With `--diagnostics=json`, look for `gpu_host_only`, `gpu_host_access`, `gpu_recursion`, `gpu_call` and `gpu_limit`; call diagnostics may include `callChain` and `cause`. Source and CLI errors exit 1; an internal `gpu_ice` exits 70. Include the exact target list and flags in a report.
 
 - `--check`: runs lexing, declarations, IR lowering, the generic template check (every template lowered once with placeholder types, continuing past `T`-dependent operations via an absorbing unknown type and falling back to ending a body only on unhandled `T`-dependent failures such as layout-dependent array sizes, so a broken template nothing instantiates is reported where it is written; errors carry `note: in generic template name[T], checked with placeholder types, declared at file:line`, or a final `"placeholder":true` entry in the JSON `instantiations` array), and the static memory auditor, then exits before code generation without writing an output binary or requiring `main()`.
 - `--diagnostics=json`: emits one JSON diagnostic object per line to stdout (`severity`, `code`, `message`, `file`, `line`, `col`, `endLine`, `endCol`, plus optional `near`, `relatedLine`, `relatedFile`, `instantiations`, and `mem_audit_budget` counters), keeping exit code `0` for success or warnings only and `1` for errors.

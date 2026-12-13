@@ -1,6 +1,6 @@
 # FicshScript Standard Library (`std/`)
 
-The standard library is written in FicshScript and supports all six targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency (only `std/sync` imports `libc.so.6` for `pthread_create`/`pthread_join`/`pthread_detach`). On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`).
+The standard library is written in FicshScript and supports all six host targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency. `std.sync` uses `libc.so.6` for pthreads and `std.gpu` uses it for dynamic loading and environment variables. On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`).
 
 Under [FSPL-1.0 Section 5.2](../LICENSE.md), all `std/` files are Runtime Components: binaries compiled from your code may be distributed under any license.
 
@@ -24,6 +24,7 @@ import std.mem as mem
 | [`std.sync`](#stdsync) | Atomics, OS `Thread`, `SpinLock`/`Mutex`/`RWLock`/`CondVar`/`Semaphore`/`Barrier`/`Once`, `Channel[T]`, `ThreadPool`, `parallel_for` |
 | [`std.net`](#stdnet) | Cross-platform IPv4 TCP sockets |
 | [`std.testing`](#stdtesting) | Minimal test assertions and pass/fail exit status |
+| [`std.gpu`](#stdgpu) | GPU devices, capabilities, buffers, transfers, queues, tickets and ballot helpers |
 
 ## `std.os`
 
@@ -330,3 +331,94 @@ Minimal assertion helpers used across FicshScript's test suites.
 | `test_eq_i64(got: i64, want: i64, name: *const u8)` | Asserts `got == want`. |
 | `test_near_f64(got: f64, want: f64, eps: f64, name: *const u8)` | Asserts `abs_f64(got - want) <= eps`. |
 | `test_finish() -> i64` | Prints pass/fail totals to stdout and returns `0` if 0 failures, else `1`. |
+
+## `std.gpu`
+
+`import std.gpu` in the host file that launches kernels. See the [complete example](gpu.md#2-quick-start) and [target and driver selection](gpu.md#5-targets-and-runtime-selection). The runtime loads Vulkan, ROCr or CUDA via the system loader (`libc.so.6` on Linux, `kernel32.dll` on Windows, `libSystem.B.dylib` on macOS, `libdl.so` on Android). The compiler generates the device code.
+
+### Status codes
+
+| `i64` status | Meaning |
+|---|---|
+| `GPU_OK` (0) | Success; for async submission this means accepted, not finished |
+| `GPU_PENDING` (1) | `gpu_poll` has not observed completion |
+| `GPU_ERR_INIT` (−1) | Invalid device or queue state |
+| `GPU_ERR_ALLOC` (−2) | Resource allocation failure, including staging storage |
+| `GPU_ERR_LAUNCH` (−3) | Launch, wait or ticket failure, including timeout |
+| `GPU_ERR_UNSUPPORTED` (−4) | No compatible image or required capability, or GPU code disabled |
+| `GPU_ERR_COPY` (−5) | Invalid transfer or copy failure |
+| `GPU_ERR_CONFIG` (−6) | Inconsistent or excessive workgroup, grid or resource request |
+
+Allocation and initialization return handles, not status codes. A [reported device trap](gpu.md#7-safety-and-debugging) exits 134 instead of returning a status.
+
+### Devices and capabilities
+
+| Signature | Behavior |
+|---|---|
+| `gpu_device_count() -> i64` | Counts candidates in the same discovery order as `gpu_init`. Complete PCI identities are counted once. Zero with `--gpu=off`. |
+| `gpu_init(dev_idx: i64) -> GpuDevice` | Opens a zero-based ordinal. Negative or out-of-range index, open failure or `--gpu=off` returns an invalid handle. |
+| `gpu_is_valid(dev: *const GpuDevice) -> bool` | Check before using a device. |
+| `gpu_backend_name(dev: *const GpuDevice) -> *const u8` | `"amd"`, `"nvidia"`, `"vulkan"`, `"lavapipe"` or `"none"`. Both PTX and SASS report `"nvidia"`. |
+| `gpu_device_caps(dev: *GpuDevice, out: *GpuDeviceCaps) -> i64` | Fills `out` on success. An invalid device or null output gives `GPU_ERR_INIT`. |
+| `gpu_shutdown(dev: *GpuDevice)` | Drains work and releases the device and its queues. On failure to finish, reports the error and retains the resources. |
+
+`GpuDeviceCaps` reports what the runtime knows about an opened device. A zero or empty field may mean the backend has no value to report.
+
+| Fields | Types and interpretation |
+|---|---|
+| `backend`, `api_major`, `api_minor` | `i32`; `GPU_BACKEND_VULKAN`, `GPU_BACKEND_AMD` or `GPU_BACKEND_NVIDIA` and backend version (CUDA driver version, not SM) |
+| `sg_size`, `min_sg_size`, `max_sg_size` | `i32`; default and supported subgroup sizes. Query the actual kernel size with `@subgroup_size()`. |
+| `compute_units`, `max_wg_invocations`, `max_wg_x`, `max_wg_y`, `max_wg_z`, `lds_bytes`, `clock_mhz` | `i32`; compute units, group limits, shared capacity and clock |
+| `mem_bytes`, `arch`, `name` | `u64`, `[32]u8`, `[64]u8` |
+| `cap_lo`, `cap_hi` | `u64` bitsets; test a mask with `(caps.cap_lo & GPU_CAP_LO_ATOMIC_I64_GLOBAL) != 0u64` |
+
+Capability masks are declared in [`std/gpu.fsc`](../std/gpu.fsc). Important groups:
+
+- `GPU_CAP_LO_` arithmetic: `F64`, `F16`, `BF16`, `I64`, `I16`, `I8`, `INT_DOT_4X8`, `FMA_F32`, `FMA_F64`.
+- `GPU_CAP_LO_` storage: `BDA_64`, `STORAGE_BUFFER_SC`, `SCALAR_BLOCK_LAYOUT`, `STORAGE_8BIT`, `STORAGE_16BIT`, `PUSH_CONST_8BIT`, `PUSH_CONST_16BIT`, `VULKAN_MEM_MODEL`, `VMM_DEVICE_SCOPE`, `WG_EXPLICIT_LAYOUT`, `ATOMIC_I64_GLOBAL`, `ATOMIC_I64_SHARED`. Vulkan shared 64-bit atomics require both `ATOMIC_I64_SHARED` and `WG_EXPLICIT_LAYOUT`.
+- `GPU_CAP_LO_` lanes: `WAVE32`, `WAVE64`, `MAXIMAL_RECONVERGENCE` and `SUBGROUP_` flags for `BASIC`, `VOTE`, `ARITH`, `BALLOT`, `SHUFFLE`, `SHUFFLE_REL`, `QUAD`, `ROTATE`, `EXT_TYPES`, `SIZE_CTRL`.
+- `GPU_CAP_HI_` matrices and runtime: `COOP_MATRIX_KHR`, `AMD_WMMA_GFX11`, `AMD_WMMA_GFX12`, `AMD_MFMA_CDNA`, `NV_HMMA_SM75`, `NV_HMMA_SM80`, `FLOAT_CONTROLS1`, `FLOAT_CONTROLS2`, `EXPECT_ASSUME`, `RT_TIMELINE_SEM`, `RT_SYNC2`, `RT_PUSH_DESC`.
+
+### Buffers and views
+
+Treat `GpuDevice`, `GpuQueue` and `GpuBuf[T]` as handles. Copying a handle does not transfer or duplicate ownership. The auditor tracks `gpu_device` and `gpu_buffer` independently, including when one call uses a device and acquires or releases a buffer. Use `defer gpu_shutdown(&dev)` after successful initialization and `defer gpu_free(&dev, &buf)` immediately after allocation. Register waits **after** those defers so waits run first.
+
+| Signature | Behavior |
+|---|---|
+| `gpu_alloc[T](dev: *GpuDevice, count: i64) -> GpuBuf[T]` | Allocates `count` elements. Check `buf.count`; zero means failure, including nonpositive count. `buf.byte_len` is the logical byte size. Initialize contents before reading. |
+| `gpu_free[T](dev: *GpuDevice, buf: *GpuBuf[T])` | Use the owning device. Empty buffers are harmless. Successful release clears the handle. Finish all outstanding uses first. |
+| `gpu_slice[T](buf: *GpuBuf[T]) -> []global T` | Mutable view of all elements |
+| `gpu_const_slice[T](buf: *const GpuBuf[T]) -> []const global T` | Read-only view |
+| `gpu_ptr[T](buf: *GpuBuf[T]) -> *global T` | Mutable device pointer |
+| `gpu_const_ptr[T](buf: *const GpuBuf[T]) -> *const global T` | Read-only device pointer |
+| `gpu_upload[T](q: *GpuQueue, dst: *GpuBuf[T], src: []const T) -> i64` | Copies `src.len` elements to the start of `dst` and waits. |
+| `gpu_download[T](q: *GpuQueue, dst: []T, src: *const GpuBuf[T]) -> i64` | Copies the first `dst.len` elements of `src` to `dst` and waits. |
+
+Views borrow storage; a host read or write through a device view is a compile error. Synchronous transfers reject a buffer belonging to another device or a host slice longer than the buffer. Asynchronous copies below take **bytes** instead.
+
+### Queues, launches and tickets
+
+`Dim3` has `x`, `y`, `z` fields of type `u32`. `GpuLaunchCfg` contains `grid: Dim3` (groups), `workgroup: Dim3` (items per group), `shared_bytes: u32` (extra dynamic shared bytes on native backends; use zero for static `@shared` arrays). Grid zeros become ones. Workgroup zeros inherit fixed kernel dimensions or the corresponding defaults `[64, 1, 1]`; nonzero components must match any fixed size.
+
+| Signature | Behavior |
+|---|---|
+| `gpu_queue(dev: *GpuDevice) -> GpuQueue` | Gets the default device-owned queue. |
+| `gpu_queue_create(dev: *GpuDevice) -> GpuQueue` | Creates another device-owned queue; check `q.state != null`. Up to eight queues including the default. |
+| `@gpu_launch(&q, cfg, kernel, args...) -> i64` | Host intrinsic. Drains prior work on `q`, submits and waits. |
+| `@gpu_launch_async(&q, &ticket, cfg, kernel, args...) -> i64` | Host intrinsic. Pass a mutable `u64`; zero on submission failure. |
+| `gpu_upload_async[T](dev: *GpuDevice, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64` | Default-queue upload; snapshots the source. |
+| `gpu_download_async[T](dev: *GpuDevice, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64` | Default-queue download; keep `dst` valid until observed. |
+| `gpu_queue_upload_async[T](q: *GpuQueue, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64` | Upload on `q`. |
+| `gpu_queue_download_async[T](q: *GpuQueue, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64` | Download on `q`. |
+| `gpu_poll(dev: *GpuDevice, ticket: u64) -> i64` | Observe without blocking: pending, complete or error. |
+| `gpu_wait(dev: *GpuDevice, ticket: u64) -> i64` | Wait through the issuing queue's ticket. Ticket zero and previously observed tickets return `GPU_OK` on a valid device. |
+| `gpu_queue_wait(q: *GpuQueue, ticket: u64) -> i64` | Host wait for a ticket on this device, including one from another queue, before further work on `q`. |
+| `gpu_sync(q: *GpuQueue) -> i64` | Wait for work on this queue only. |
+
+Use a single host submitter. Queues share 32 in-flight slots and submission may wait for space. Pass a non-null ticket pointer and a byte count within the buffer. A zero-byte async copy needs no wait and leaves ticket zero. A pending download cannot be read or released. Waits have a 15-second budget per pending submission. An error or timeout does not imply cancellation. Traps are delivered at the first covering observation, before covered downloads are published. See [async lifetimes and timeout handling](gpu.md#4-queues-and-asynchronous-work).
+
+CUDA errors name the failing driver call and image, including errors observed at completion. If both native loading and PTX fallback fail, read the native error first. With `FICSH_GPU_DEBUG=1`, a successful fallback is reported after PTX function lookup succeeds. A launch failure does not trigger a second launch.
+
+### Ballot helpers
+
+`@subgroup_ballot(predicate)` produces a `u64`. `gpu_ballot_count(mask: u64) -> u32` counts set bits; `gpu_ballot_rank(mask: u64, lane: u32) -> u32` counts bits strictly below `lane`. `gpu_ballot_first(mask: u64) -> u32` and `gpu_ballot_last(mask: u64) -> u32` return the lowest/highest set index, or 64 for an empty mask. `gpu_ballot_has(mask: u64, lane: u32) -> bool` returns false for lanes ≥64.

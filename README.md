@@ -15,6 +15,8 @@
 
 FicshScript is a standalone, self-hosted systems programming language and native compiler (`ficshc`). It generates x86-64 and AArch64 machine code directly to native executables and shared libraries without GCC, Clang, LLVM, an external assembler, or an external linker.
 
+Write [GPU kernels](docs/gpu.md) alongside host code in the same `.fsc` program. `ficshc` emits native **AMD RDNA/CDNA** and **NVIDIA SASS** machine code, Vulkan SPIR-V, and NVIDIA PTX directly. `std.gpu` loads the system driver at runtime.
+
 ## Philosophy
 
 FicshScript is a **memory-verified** systems language, not a **fully memory-safe** language:
@@ -34,7 +36,7 @@ FicshScript is a **memory-verified** systems language, not a **fully memory-safe
 
 ## Targets
 
-Every `ficshc` binary can cross-compile to all six targets out of the box:
+Every `ficshc` binary can cross-compile to all six host targets out of the box:
 
 | Target | Format | Output |
 |---|---|---|
@@ -99,15 +101,31 @@ git checkout v26.1.0.0 && ./bootstrap.sh && cp build/ficshc /tmp/ficshc-prev
 git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 ```
 
+### GPU compute
+
+On [current `main`](CHANGELOG.md#unreleased), `--target` selects the host and `--gpu` selects the device images. The default and `--gpu=auto` include **Vulkan 1.4 only**. Request native code, older Vulkan versions or a PTX fallback explicitly. Try [your first kernel](docs/getting_started.md#12-run-a-gpu-kernel), or use this [two-queue example](tests/gpu/j1_smoke.fsc) from the checkout:
+
+```bash
+# This test checks two invalid workgroup sizes, then prints "async ok" on success.
+./build/ficshc --gpu=vulkan:1.4,vulkan:1.3,amd:gfx1101,nvidia:sm_89 tests/gpu/j1_smoke.fsc -o build/queues
+./build/queues
+
+# Emit a native NVIDIA cubin without needing a GPU or CUDA toolkit.
+./build/ficshc --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir=build/art tests/gpu/j1_smoke.fsc
+```
+
+**Hardware results:** Native AMD and Vulkan ran on a Radeon RX 7800 XT. On Vast.ai, **12 NVIDIA SM targets** from Pascal to Blackwell each passed 15 workloads as native SASS with no PTX in the executable and the same 15 in separate PTX builds. See the [hardware results and limits](docs/gpu.md#6-hardware-coverage) and [per-target support matrix](docs/gpu_support_matrix.json).
+
 ## Documentation
 
 | Document | Contents |
 |---|---|
-| [Getting Started](docs/getting_started.md) | Walkthrough covering installation, syntax, types, generics, memory management, cross-compilation, C FFI, SIMD, inline asm, and threads |
-| [Language Specification](docs/spec.md) | Formal reference for the type system, attributes, ABIs, CPU profiles, optimizer passes, and CLI flags |
-| [Standard Library](docs/stdlib.md) | API reference for `std/os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, and `testing` |
-| [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) | Build recipes, `@alloc`/`@free`/`@consume`/`@realloc`, `--memory=*` debugging, `--cpu=*`, and inspection tools |
-| [Concurrency Specification](docs/concurrency.md) | Memory model, atomic intrinsics and orderings, x86-64/AArch64 lowering, `std.sync`, and thread-safe allocator rules |
+| [Getting Started](docs/getting_started.md) | Installation, syntax, generics, memory, cross-compilation, C FFI, SIMD, inline asm, threads and a first GPU kernel |
+| [GPU Compute](docs/gpu.md) | Complete examples, kernel intrinsics, async queues, target selection, hardware coverage, traps and verification tools |
+| [Language Specification](docs/spec.md) | Type system, const generics, kernel attributes, execution domains, ABIs, CPU profiles, optimizer passes and CLI flags |
+| [Standard Library](docs/stdlib.md) | API reference for `std.os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing` and [`gpu`](docs/stdlib.md#stdgpu) |
+| [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) | Build recipes, ownership contracts, `--memory=*`, `--cpu=*`, `--gpu=*` and inspection tools |
+| [Concurrency Specification](docs/concurrency.md) | Memory model, atomics, thread-safe allocation, GPU barriers and queue ordering |
 | [AI Agent Coding Guide](docs/agent_guide.md) | Compact language, stdlib, and compiler-rule reference designed for AI coding agents writing FicshScript |
 | [Benchmark Methodology](docs/benchmark_methodology.md) | 36-workload / 6-toolchain protocol, extended toolchain/TSan/startup suite, dispersion stats, caveats, and CI matrix |
 
@@ -121,15 +139,16 @@ Language and toolchain highlights:
 - Capability-based CPU profiles: `--cpu=baseline` is the default and stays strictly within x86-64 SSE/SSE2/SSE3 (2008+ CPUs) or ARMv8.0-A (Cortex-A53 errata safe, no LSE, `x18` reserved). Higher tiers (`x86-64-v2`, `x86-64-v3`, `lse`/`apple-m1`, `native`) are explicit opt-in.
 - Static and tiered runtime memory verification on by default: a CFG and interprocedural static auditor checks `@alloc`/`@free`/`@consume`/`@realloc`, resource (`fd`/`socket`), lock, and concurrency flows, generates sparse Pentagon range proofs, and elides provably redundant checks (inspectable via `--mem-report`). At runtime, `--memory=fast` (default), `--memory=verified`, `--memory=strict`, `--memory=provenance`, `--memory=tsan`, `--memory=full`, composable `--sanitize=*` flags, and `--memory=off` let you choose the exact verification tier you need.
 - Explicit OS-thread concurrency: polymorphic `@atomic_*` intrinsics with compile-time ordering validation, native OS threads (`pthread` on Linux/Android/macOS, `CreateThread` on Windows), `SpinLock`, 8-byte `Mutex` and `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`, cache-line-aligned adaptive spin-mutex `Channel[T]`, `ThreadPool`, and `parallel_for`. The PageMap slab allocator with OS-TLS `ThreadHeap` (owner-only reclamation, 64-shard fallback) and runtime verifier are thread-safe by default; `--single-threaded` compiles out their locks.
-- Portable standard library (`std/`): `os`, `io`, `fmt`, `mem` (PageMap slab allocator, `Arena`, O(1) generational `Pool[T]`), `collections` (`Vec[T]`, `RingBuf[T]`, 16-way SIMD SwissTable `MapI64[V]`), `math`, `sync`, `net`, and `testing`, using direct syscalls on Linux and native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, Android `libc.so`) elsewhere.
+- Portable standard library (`std/`): `os`, `io`, `fmt`, `mem` (PageMap slab allocator, `Arena`, O(1) generational `Pool[T]`), `collections` (`Vec[T]`, `RingBuf[T]`, 16-way SIMD SwissTable `MapI64[V]`), `math`, `sync`, `net`, `testing` and `gpu`. On Linux, most modules use direct syscalls; `sync` uses pthreads and `gpu` uses dynamic loading.
 
 ## Repository Layout
 
 ```text
-compiler/     Self-hosted ficshc sources (frontend, IR/optimizer, x86-64 & AArch64 backends, ELF/PE/Mach-O emitters)
-std/          Standard library modules (os, io, fmt, mem, collections, math, sync, net, testing)
-tests/        Regression suite (run_all.sh), memory/fuzz/cross-target tests, Win64 and macOS CI bundle builders
-benchmarks/   36-workload / 6-toolchain & cross-version suite (run_evolution_suite.py, run_suite.py, suite/), toolchain/TSan suite, profiler (fsprof.fsc), MT scaling
+compiler/     Self-hosted ficshc sources (frontend, IR/optimizers, CPU and GPU backends, native emitters)
+std/          Standard library modules including the GPU runtime (gpu.fsc)
+tests/        Regression, memory, fuzz, cross-target and GPU tests; host and GPU CI bundle builders
+benchmarks/   36-workload / 6-toolchain & cross-version suite, toolchain/TSan suite, profiler, MT scaling and GPU workloads
+tools/        GPU object verifiers, instruction simulators and ISA data
 scripts/      Multi-platform release packager (package_release.sh)
 docs/         Guides, formal specs, benchmark methodology, and AI agent coding reference
 assets/       Project logo (SVG, PNGs, favicon) and benchmark charts

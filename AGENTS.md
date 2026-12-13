@@ -2,14 +2,17 @@
 
 For writing FicshScript (`.fsc`; legacy `.fs` still accepted with a warning) programs in general (syntax, types, generics, `std/` signatures, memory verification rules, and pitfalls), read [docs/agent_guide.md](docs/agent_guide.md) first.
 
+For GPU programs, start with [section 9](docs/agent_guide.md#9-gpu-compute), [docs/gpu.md](docs/gpu.md) and the [`std.gpu` API](docs/stdlib.md#stdgpu). Default and `--gpu=auto` builds target **Vulkan 1.4 only**. Name every required native, PTX or older Vulkan image explicitly.
+
 This file covers repository-specific conventions when working on `ficshc`, `std/`, or the test suite.
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (99 `.fsc` files across 13 subsystem directories; 95 active per host build via `when`-selected OS/CPU shims).
-- `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`).
-- `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, and Windows/macOS CI bundle builders.
-- `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (147 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
+- `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`, `gpu`).
+- `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
+- `tools/`: GPU verifiers, simulators and ISA tables. `docs/gpu_support_matrix.json` records evidence levels by target.
+- `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`, `gpu/`, `run_gpu_benchmarks.py`).
 - `scripts/package_release.sh`: Release archive packager for all 5 native host platforms.
 - `PREV_RELEASE`: Previous versioned `ficshc` release used by `./build.sh --fetch`.
 
@@ -22,8 +25,12 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 # Fast iterative rebuild using the current ./build/ficshc
 ./build.sh ./build/ficshc
 
-# Run the full 13-step regression and cross-target audit suite
+# Run the full 14-step suite including GPU tests
 ./tests/run_all.sh
+
+# GPU tests only (omit --offline for live runs on available devices)
+./tests/run_gpu_tests.sh --offline ./build/ficshc
+python3 tests/tools/check_gpu_support_matrix.py
 
 # Cross-compile Windows and macOS CI verification bundles
 ./tests/build_win64_suite.sh build/win64_ci
@@ -44,18 +51,31 @@ compiler/core/            # config, mem_io, diag, diag_sink, sha256
 compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cpu_x64, cpu_arm64
 compiler/lex/             # float_parse, lexer
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
-compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expr_core, expr_postfix, intrinsics, stmt, archetype, arch_registry (generated)
-compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency & closed-ownership auditor (14 files)
+compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expressions, intrinsics, stmt, gpu_check, archetype, arch_registry (generated)
+compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU and closed-ownership auditor (15 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
-compiler/opt/             # Architecture-independent IR optimizer passes & driver (22 files)
+compiler/opt/             # Architecture-independent IR optimizer passes & driver (23 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
 compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (7 files)
 compiler/arm64/           # AArch64 encoder, call ABI, codegen, and runtime trampolines (6 files)
-compiler/emit/            # Native binary emitters (elf64_common, elf64_dynamic, pe64, macho64)
+compiler/gpu_ir/          # Target variants and limits, device CFG, SSA, inlining, kernel arguments and listings
+compiler/gpu_opt/         # Divergence, loops, SSA optimization, structurization, strict checks and verification
+compiler/gpu_ra/          # GPU register allocation and verification
+compiler/spirv/           # Vulkan SPIR-V lowering, emission and listings
+compiler/amdgpu/          # AMD instruction selection, memory model, scheduling, hazards, encoding and ISA tables
+compiler/nv_sass/         # NVIDIA targets, SASS instruction selection, register allocation, scheduling, encoders and PTX
+compiler/gpu_pkg/         # Embedded FICSHGPU bundle and artifact output
+compiler/emit/            # Native emitters (ELF, PE, Mach-O, AMD HSA code objects and NVIDIA cubins)
 compiler/driver/          # CLI driver & reporting (main.fsc)
 ```
 
 Every file under `compiler/` imports the modules whose names it uses (`import core.mem_io`, ...; same-basename modules use the root's aliases, e.g. `import audit.state as audit_state`). A file that calls OS or CPU shim functions repeats the root's `when` chain of `import host.os_*` / `import host.cpu_*`. A new file or a new cross-module use needs its import line: `ficshc` reports a name declared only in a module the file does not import as `'x' is declared in module 'm', which this file does not import; add 'import m'`.
+
+## GPU verification
+
+`--check` stops before device code generation. Use `--gpu-emit-only --gpu-emit-dir=build/art --debug-gpu=verify,report` with the relevant targets for backend changes. Use `tests/gpu/gpu_env.sh` in GPU test scripts. Report skips; set `FICSH_GPU_REQUIRE=tools,lavapipe` (or the actual prerequisites) when a skip should fail. Pass both stdout and stderr to `gpu_vk_val_clean` for Vulkan validation. Keep test-only Vulkan layers under `tests/gpu/vk_layer/` outside the kernel fixture glob.
+
+Distinguish offline verification, simulation, live correctness and timing. A CUDA run with PTX fallback does not establish native SASS execution. Use exact-SM `nvidia:`-only builds for that claim. Link L3/L4 matrix entries to hardware evidence; see [coverage](docs/gpu.md#6-hardware-coverage) and [verification tools](docs/gpu.md#verification-tools).
 
 ## Generic Template Check
 

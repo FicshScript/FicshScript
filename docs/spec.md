@@ -1,4 +1,6 @@
-# FicshScript Language & Toolchain Specification (26.3.1.0)
+# FicshScript Language & Toolchain Specification (main)
+
+This specification includes [changes since 26.3.1.0](../CHANGELOG.md#unreleased). For the released language, use the specification in the corresponding tag.
 
 FicshScript is a low-level native systems programming language compiled by `ficshc` directly to x86-64 and AArch64 machine code (Linux ELF64, Android ARMv8-A ELF64, Windows PE32+, and macOS Mach-O 64) with no external compiler, assembler, or linker.
 
@@ -23,13 +25,15 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | Signed integers | `i8`, `i16`, `i32`, `i64` | `1`, `2`, `4`, `8` |
 | Unsigned integers | `u8`, `u16`, `u32`, `u64` | `1`, `2`, `4`, `8` |
 | Floating-point | `f32` (IEEE-754 single), `f64` (IEEE-754 double) | `4/4`, `8/8` |
-| 128-bit SIMD (baseline) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` | `16/16` |
+| 128-bit SIMD (baseline and [GPU kernels](#gpu-kernels-and-launches)) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` | `16/16` |
 | 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` (opt-in, x86-64 AVX2 only) | `32/32` |
 | Pointers | `*T`, `*const T`, `*noalias T`, `*const noalias T` (`null`) | `8/8` |
 | Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
 | Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
 | Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
 | Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params, max nesting depth 64) | instantiated per concrete type tuple; templates also checked once with placeholder types |
+| Const generics | `struct Name[T, const N: u32]`, `fn func[T, const N: u32](...)`: value parameters of integer or `bool` type (count toward the 8-parameter limit) | instantiated per concrete argument tuple; `N` is usable as a value and in array lengths |
+| GPU pointer and slice qualifiers | `*global T`, `[]const global T`, `*shared T`, `*private T`, `*constant T` | Contextual address spaces, distinct from mutability and from unqualified host pointers |
 | Function pointers | `fn(T1, T2) -> Ret` (structural type checking; inline `@alloc`/`@free`/`@consume`/`@realloc` ownership effects) | `8/8` |
 | Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked) | `8/8` |
 
@@ -50,12 +54,73 @@ Pointer, slice, and conversion rules:
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
 - Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression position (`fn`, `extern fn`, generic `fn`, `const`, global `var`, struct/union literal head, enum name, or module alias) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; type annotations and qualified `mod.name` where `mod` is not shadowed are unaffected).
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
-- Statements: `let` (initializer required), `var` (zero-initialized if no initializer), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
+- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through).
 - `defer` statements run last-in first-out when their scope ends, at a `break` / `continue` that leaves their scope, and at `return`. Two rules fix what a `return` and a deferred statement can see of each other:
   - **U6, the return value is captured first.** `return e` evaluates `e` before any pending `defer` runs. For a scalar that is its value. For an aggregate (struct, union, array or slice) it is a copy of the whole value, taken at the `return`. A deferred statement can therefore neither change the returned value nor invalidate it: after `defer heap_free(p); return *p` the caller gets the contents `*p` had when `return` ran. The pointee of an aggregate return is read (a use-after-free or out-of-bounds read there is an error like any other read), and only the pointers stored inside the value leave with it.
   - **U8, no control flow out of a defer body.** `return` is a compile error anywhere inside a `defer`. `break` and `continue` are compile errors unless they target a loop that starts inside the same `defer` body. The message is `control flow cannot leave a defer body: ...`. This is a static rejection in every tier, including `--memory=off`.
 - Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`). Generic instantiations may nest at most 64 deep (`generic instantiation depth limit (64) exceeded`), and errors inside generic instances include `note: in instantiation of ...` chains. Every generic template is also checked once with opaque placeholder types after lowering (including under `--check`) to catch `T`-independent errors even when uninstantiated.
+
+### Const Generics
+
+A generic parameter list may mix type parameters with value parameters declared as `const NAME: Type`, in any order. The type must be an integer type (`i8`..`u64`) or `bool`; anything else is `const generic parameter must have an integer or bool type`.
+
+```ficsh
+import std.io
+
+struct VecN[T, const N: u32] {
+    data: [N]T,
+}
+
+fn sum_n[T, const N: u32](v: *const VecN[T, N]) -> i64 {
+    var acc: i64 = 0
+    var i: u32 = 0u32
+    while i < N {
+        acc = acc + (v.data[i] as i64)
+        i += 1u32
+    }
+    return acc
+}
+
+fn len_of[T, const N: u32](a: [N]T) -> u32 {
+    return N
+}
+
+fn main() -> i64 {
+    var a: VecN[i32, 4]
+    a.data[0] = 10i32
+    a.data[1] = 20i32
+    a.data[2] = 30i32
+    a.data[3] = 40i32
+
+    io_print_i64(sum_n(&a)); io_println("")           // 100, N = 4 inferred from the struct
+    io_print_i64(sum_n[i32, 4](&a)); io_println("")   // 100, explicit arguments
+
+    var b: [5]u8
+    io_print_i64(len_of(b) as i64); io_println("")    // 5, N inferred from the array length
+    io_print_i64(sizeof(VecN[u64, 3])); io_println("") // 24
+    return 0
+}
+```
+
+- Inside the struct or function, `N` is a compile-time value of its declared type. Use it as an ordinary expression (`while i < N`, `if B { ... }`) or in an array length (`[N]T`, `[N * 2]T`).
+- Explicit arguments are constant expressions in the same bracket list, in declaration order: `VecN[i32, 4]`, `sum_n[i32, 4](&a)`, `VecN[u8, sizeof(i64)]`, `VecN[i32, K]` for a top-level `const K`. Each distinct argument tuple is its own instantiation (`VecN[i32, 4]` and `VecN[i32, 5]` are different types). An explicit list names every parameter (`wrong number of generic type arguments for struct` / `for function` otherwise).
+- A call without an explicit list infers `N` from the length of an array passed by value to `[N]T`, or from a generic struct argument such as `*const VecN[T, N]` (`sum_n(&a)`). Slice lengths are runtime values and `&arr` has type `*T`, so neither supplies `N`. Return-only calls (`mk[i64, 5]()`) and kernels whose tile size is used only in the body need explicit arguments (e.g. [`tile_sum[u32, 256]`](gpu.md#generic-and-const-generic-kernels)).
+- A constant argument must fit the parameter type. A float or a value that is not a constant is rejected, and a typed `const` must have exactly the parameter type.
+
+| Mistake | Compile error |
+|---|---|
+| `const P: f32` or `const P: *u8` | `const generic parameter must have an integer or bool type` |
+| `VecN[i32, 4.0]` | `float constant cannot be used for const generic parameter` |
+| `VecN[i32, 4294967296]`, `VecN[i32, -1]` (parameter `u32`) | `integer constant out of range for target type` |
+| `VecN[i32, K]` with `const K: i64 = 4`, `VecN[i32, true]`, `Flag[1]` (parameter `bool`) | `const generic argument does not fit parameter type` |
+| `VecN[i32, x]` with a local `x` | `local variable is not a compile-time constant` |
+| `VecN[i32, i32]` | `unknown constant identifier` |
+| `f(a, b)` with `a: [3]T`, `b: [4]T` for `[N]T` parameters | `conflicting inferred array sizes for const generic parameter` |
+| `f(5)` for `fn f[T, const N: u32](x: T)` | `cannot infer const generic parameter 'N' of 'f' from its arguments; write all generic arguments explicitly, …` |
+| `VecI[i32, -2]` for `struct VecI[T, const N: i32] { data: [N]T }` | `array size must be a positive integer`, followed by `note: in instantiation of VecI[i32, -2] requested at ...` |
+
+Const arguments are printed as numbers in `note: in instantiation of ...` chains. The placeholder check of generic templates covers templates with const parameters too (its note shows each const parameter as `1`, for example `generic template bad[T, 1]`).
 
 ### Attributes & Inline Contracts
 
@@ -72,6 +137,10 @@ Declaration attributes:
 | `@export` | `fn` | Exports symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O) |
 | `@no_bounds_check` | `fn` | Disables runtime slice/array bounds-check codegen in the function body |
 | `@allow(mem_...)` | `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
+| `@kernel`, `@kernel(...)` | `fn` | GPU entry point, optionally generic; must return void |
+| `@host`, `@device` | `fn` | Restrict a function to one execution domain |
+| `@shared` | Kernel-local `var` | Workgroup storage, no initializer |
+| `@allow(gpu_barrier_div)`, `@allow(gpu_shared_init)`, `@allow(gpu_all)` | Kernel | Suppress the named static GPU findings; `gpu_barrier_uniform` aliases `gpu_barrier_div` |
 
 Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - Parameter contracts (placed before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@writes_all(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
@@ -80,7 +149,7 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 
 ### Conditional Compilation (`when`)
 
-`when cond { ... } [else when cond2 { ... }]* [else { ... }]` works identically at top level (including conditional `import`s) and inside function bodies. Predicates combine `key == "val"`, `key != "val"`, `!`, `&&`, `||`, and parentheses:
+`when cond { ... } [else when cond2 { ... }]* [else { ... }]` works at top level (including conditional `import`s) and inside function bodies, subject to the domain restrictions below. Predicates combine `key == "val"`, `key != "val"`, `!`, `&&`, `||`, and parentheses:
 
 - `os`: `"linux"`, `"windows"`, `"macos"`, `"android"`
 - `arch`: `"x86_64"`, `"aarch64"`
@@ -90,6 +159,17 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - `output`: `"exe"` (default), `"shared"` (`--shared`)
 - `memory`: `"off"`, `"fast"`, `"verified"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"`
 - `sanitize`: `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` (matches active orthogonal sanitizer flags enabled by the `--memory=*` preset or `--sanitize=*`)
+- `gpu`: `"on"` unless compiled with `--gpu=off`, then `"off"`. This is a build setting, not device discovery.
+- `exec_domain`: `"host"` or `"device"`, including the respective copies of a plain function.
+
+These four keys are **function-body only**. Each device target evaluates its own conditions, independent of the order in `--gpu`. In host code only the backend value `"none"` matches; the other three keys have no matching value.
+
+- `gpu_backend`: `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"none"`.
+- `gpu_arch`: the architecture spelling, e.g. `"gfx1101"`, `"sm_89"`, or `"spirv"` for Vulkan.
+- `gpu_feature`: `"fp64"`, `"fp16"`, `"bf16"`, `"bda"`, `"maximal_reconvergence"`, `"dp4a"`, `"fp32_atomic_add_global"`, `"subgroup_rotate"`, `"coop_matrix"`, `"wmma"`, `"expect_assume"`, `"atomic_i64_global"`, `"atomic_i64_shared"`. Unknown names are compile errors. Target support may use emulation and does not query a physical device.
+- `vulkan_version`: `"1.0"`, `"1.1"`, `"1.2"`, `"1.3"`, `"1.4"`.
+
+Device code cannot branch on host `cpu` or `feature`. Use `exec_domain` to isolate host-only logic in shared helpers.
 
 Untaken `when` branches are lexically skipped: imports inside them are not loaded, and declarations/statements inside them are not type-checked.
 
@@ -98,6 +178,43 @@ Untaken `when` branches are lexically skipped: imports inside them are not loade
 - Hardware & system intrinsics: `@rdtsc()`, `@stack_ptr() -> u64`, `@umulhi(a: u64, b: u64) -> u64`, `@pause()`, `@nop()`, `@trap()`, `@mfence()`, `@lfence()`, `@sfence()`, `@bswap64(x: u64) -> u64`, `@bswap32(x: u32) -> u32`, `@popcnt(x: u64) -> u64`, `@lzcnt(x: u64) -> u64`, `@tzcnt(x: u64) -> u64`, `@bsr(x: u64) -> u64`, `@bsf(x: u64) -> u64`, `@cpuid(leaf, subleaf, out) -> i64`, `@xgetbv(xcr) -> u64`, `@rep_movsb(dst: *u8, src: *const u8, len: u64)` and `@rep_stosb(dst: *u8, val: u8, len: u64)` (x86-64 only, runtime-checked in checked modes), `@syscall(num, ...) -> i64`, `@sqrt(x)`, `@fma(a, b, c)`.
 - Polymorphic atomics (11 intrinsics with explicit contextual ordering tags `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`): `@atomic_load`, `@atomic_store`, `@atomic_xchg`, `@atomic_cas`, `@atomic_cas_val`, `@atomic_fetch_add`, `@atomic_fetch_sub`, `@atomic_fetch_and`, `@atomic_fetch_or`, `@atomic_fetch_xor`, `@atomic_fence`.
 - Raw machine-code escape hatch: `asm { db 0x90, ... }` (x86-64 bytes) and `asm { dw 0xD503201F, ... }` (AArch64 32-bit instruction words).
+
+### GPU kernels and launches
+
+The [GPU guide](gpu.md) contains executable examples. The following forms are schematic; brackets in the workgroup and capability lists are literal.
+
+```ficsh
+@kernel(workgroup = [128, 1, 1], max_threads = 128, min_blocks = 2,
+        max_regs = 64, subgroup_size = 32, requires = [fp64])
+fn scale[T](dst: []global T, src: []const global T, factor: T) {
+    let i = @global_id_x()
+    if (i as i64) < dst.len && (i as i64) < src.len {
+        dst[i] = src[i] * factor
+    }
+}
+```
+
+**Declaration and types.** An entry point is a top-level function with `@kernel` and no return value. It cannot be called directly or converted to a function pointer. `@device` functions are device-only and likewise cannot become function pointers. `@host`, `@device` and `@kernel` are mutually exclusive. Neither `@kernel` nor `@device` permits `@export`. Unannotated helpers reachable from both domains have separate bodies. All device-reachable calls must be statically resolvable, nonrecursive and device-compatible; the call depth limit is 64. Host globals, string literals, host allocation and I/O, FFI, inline assembly, system calls and CPU-specific operations are rejected in device code.
+
+Kernel parameter types are checked recursively: scalar values, enums, supported vectors, arrays, structs and unions of permitted values, and `global` or `constant` pointers/slices. Host, `shared`, `private` and function pointers cannot cross the launch boundary. Backend layout restrictions still apply. Address qualifiers are contextual identifiers after `*` or `[]`; `const` is independent (`[]const global T`). A mutable view can supply a matching read-only parameter. Address spaces cannot be interchanged by a cast. Host code may form views, take addresses, inspect metadata and pass arguments, but cannot load or store `global` elements. Transfer through [std.gpu](stdlib.md#stdgpu).
+
+**Kernel attributes.** All settings are optional. A fixed `workgroup` takes one to three positive compile-time dimensions with missing Y/Z equal to one. `max_threads` is a positive upper bound on the product. A positive `min_blocks` requires a fixed size or `max_threads`; `max_regs` must be at least 32. These control native launch bounds and register allocation, not guaranteed throughput. `subgroup_size` (32 or 64) is mandatory **if specified**. `requires` takes identifiers from `fp64`, `fp16`, `bf16`, `bda`, `dp4a`, `coop_matrix`, `maximal_reconvergence`. Incompatible targets can be skipped for a kernel, with a diagnostic; excluding every target is an error. Physical device capabilities are checked at launch.
+
+**Launch expressions.** Import `std.gpu` in the host file. In the forms below `q` is a `GpuQueue`, `cfg` a `GpuLaunchCfg` passed by value, `ticket` a mutable host `u64`, and `kernel` an entry point name, optionally with a complete generic argument list.
+
+| Expression | Result (`i64`) |
+|---|---|
+| `@gpu_launch(&q, cfg, kernel, args...)` | Synchronous completion status |
+| `@gpu_launch_async(&q, &ticket, cfg, kernel, args...)` | Submission status; writes the ticket on success, zero on failure |
+
+Arguments follow the declaration order and use normal literal adaptation. Type inference includes the elements of `[]global T`, `[]const global T`, `*global T` and `*const global T`. A const argument requires a compile-time inference source. Launches are host-only. `grid` counts workgroups; zero components mean 1. Nonzero `cfg.workgroup` components must agree with a fixed kernel size. Otherwise each zero component inherits the fixed size or, for dynamic kernels, the corresponding value of `[64, 1, 1]`. A runtime geometry or resource-limit violation returns `GPU_ERR_CONFIG` (−6); a missing compatible kernel returns `GPU_ERR_UNSUPPORTED` (−4).
+
+**Execution and intrinsics.** Each work-item runs the kernel with private locals. `@shared var tile: [N]T` declares uninitialized storage shared by the workgroup. It requires a value type without pointers, slices or function pointers. All work-items must encounter each workgroup barrier and participate in cooperative matrix operations with identical arguments. See [GPU synchronization](concurrency.md#gpu-synchronization) for scope and ordering.
+
+- IDs, sizes and counts are `u32`. Work-item and [subgroup operations](gpu.md#subgroups) use the participating lanes. `@subgroup_ballot(bool)` returns `u64`, bit *i* corresponding to lane *i*. A shuffle requires a participating source.
+- The device forms of atomics operate on `*global` and `*shared` 32/64-bit integers. Device-only `@atomic_fetch_min` and `@atomic_fetch_max` return the old value.
+- GPU SIMD supports `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16`: constructors, splats, loads/stores, constant lane reads, `+ - *`, `& | ^`, horizontal add, floating division, square root and FMA, plus byte min and equality masks. `u8x16` arithmetic wraps per byte, and `u8x16.hadd` sums modulo 256. `f32x4.hadd` computes `(x0 + x2) + (x1 + x3)`. Integer vector division, vector comparisons, unary negation/complement, casts to/from SIMD and 256-bit host vectors are unsupported. Host FMA and bit-count feature gates do not apply to device code.
+- See the [arithmetic and matrix reference](gpu.md#arithmetic-vectors-and-matrices) for packed dot products, half conversions, `@expect` and the cooperative 16×16×16 multiply-add.
 
 ### Modules and Imports
 
@@ -114,6 +231,8 @@ Each file has a canonical path hash (a leading `./`, the `.fsc` or `.fs` extensi
 **Name resolution.** An unqualified name that is not a local variable resolves to a module-level declaration by level, closest first: (1) the current module (a module alias bound by `import` counts as a declaration of the current module, and types and values are separate namespaces), (2) the modules it imports directly, (3) the compiler-provided runtime sources (`<ficsh_rt>` and `<ficsh_rt_decls>`, which declare the `__ficsh_rt_*` names that the generated checks and `std` call). Those sources are not modules a file can import, so every file sees them (the implicit runtime level). If two declarations of the name sit at the same level, the use is a compile error that names both declarations (`file:line`); the fix is to qualify the name with a module alias or to drop an import. A name that is declared only in a loaded module the file does not import is a compile error that names the module to import: `'helper' is declared in module 'c', which this file does not import; add 'import c'` (JSON diagnostics carry the code `unimported`). Imports are not transitive: a file imports every module it uses a name from, whatever the modules it imports import themselves. Mutual imports (a imports b, b imports a) are allowed. An import names the file it reaches, however that file was found: a file given on the command line as `proj/main.fsc` is the module another file imports as `main` (the first input's directory and each `-I` directory are searched after the working directory), and the `add 'import ...'` text in the error gives that stem, never the path as typed. Files are told apart by their path spelling (a leading `./`, the extension and `\` against `/` aside), so one file reached through two different spellings, say with and without a `..` component, counts as two modules. Because a module sees only what it imports, adding a declaration to another module can never change what a name in this file means. The result does not depend on the order of the `import` lines or on which module loaded first, and the body of a generic function or struct resolves its names in the module where the template is written. Enum variants are looked up only inside the enum the name resolved to. Binding one alias name to two different modules in one file is an error (use `import a.util as au`). The files of `compiler/` use a top-level `when` chain of `import host.os_*` / `import host.cpu_*` to import the host shim that matches `--target`; any file may use conditional imports like that.
 
 ## 4. Targets, ABIs, and Binary Formats
+
+`--target` selects a host ABI. Separately, `--gpu` selects SPIR-V, AMD HSA code objects, NVIDIA SASS cubins or PTX, packaged together with per-kernel selection metadata. The launch ABI includes hidden runtime arguments; it is not a C function-pointer ABI. See [device target spellings and compatibility](gpu.md#5-targets-and-runtime-selection).
 
 `ficshc` emits standalone executables and shared libraries without an external linker:
 
@@ -151,6 +270,8 @@ Target compatibility is defined strictly by ISA capabilities, not manufacturing 
 Using an intrinsic or vector type unavailable in the selected profile is a compile-time error.
 
 ## 6. Memory Verification
+
+The presets below describe **host** memory. GPU resources carry independent acquisition, use and release effects on the same signature: e.g. `gpu_alloc` uses a device and acquires a buffer, `gpu_free` uses a device and releases a buffer. Successful acquisitions require matching cleanup. Wait for outstanding accesses before release; [async work](gpu.md#4-queues-and-asynchronous-work) can surface a device trap at observation. The GPU audit and [kernel checks](cli_and_memory.md#gpu-flags) are distinct from host instrumentation.
 
 FicshScript provides two cooperating verification layers, both enabled by default across all `-O*` levels. Because the language preserves unrestricted raw pointers, manual allocation, C FFI, and raw `asm`, each layer verifies a concrete set of properties rather than providing a sound whole-program memory-safety guarantee (see [docs/cli_and_memory.md](cli_and_memory.md#what-verification-covers-vs-what-it-does-not-guarantee) for full boundaries):
 
@@ -223,6 +344,13 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --opt-report                  Print optimization and register-allocation counts
   --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
   --audit-stats                 Print deterministic static memory audit work & cap counters
+  --gpu=<targets|auto|off>      Default/auto: vulkan:1.4 only; off: host-only. Native AMD, SASS and PTX are explicit.
+  --gpu-emit-only               Device artifacts only (-o file for one, -o dir/ for multiple)
+  --gpu-emit-dir=<dir>          Create output directory if needed; incompatible with -o
+  --gpu-trap=fast|strict|off    Device checks (default follows --memory; explicit setting wins)
+  --gpu-sched=serial|safe|tuned GPU instruction scheduling & hazard mode (default: tuned)
+  --gpu-watchdog=N              AMD/NVIDIA loop watchdog (0 = off)
+  --debug-gpu=<flags>           ir,asm,verify,report,no-assume,long-branch (comma-separated)
   -I <dir>                      Add module import search directory
   --version / -V / -h / --help  Print version or usage
 ```

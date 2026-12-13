@@ -21,15 +21,19 @@ def main() -> int:
         data = json.load(fh)
 
     abi = data.get("abi_constants", {})
-    if abi.get("elfosabi_cuda_v2") != "0x29":
-        sys.stderr.write("error: elfosabi_cuda_v2 must be 0x29\n")
+    if abi.get("elfosabi_cuda_v2") != "0x41":
+        sys.stderr.write("error: elfosabi_cuda_v2 must be 0x41\n")
         return 1
+
+    with open(os.path.join(ROOT, "tools", "amd_isa_overlay.json")) as fh:
+        amd_ids = {"amd:" + t["name"]: t["mach_id"] for t in json.load(fh)["targets"]}
 
     levels = data.get("support_levels", {})
     valid_levels = set(levels.keys()) | {"L3-stale"}
 
     targets = data.get("targets", [])
     seen = set()
+    native_results = {}
     for t in targets:
         tid = t.get("id")
         if not tid or tid in seen:
@@ -42,9 +46,20 @@ def main() -> int:
             return 1
         if lvl in ("L3", "L4"):
             att = t.get("attestation")
-            if not att or not os.path.exists(os.path.join(ROOT, att)):
-                sys.stderr.write(f"error: {tid} claims {lvl} without signed attestation\n")
+            if not att or not os.path.isfile(os.path.join(ROOT, att)):
+                sys.stderr.write(f"error: {tid} claims {lvl} without an attestation file\n")
                 return 1
+            if tid.startswith("nvidia:"):
+                if att not in native_results:
+                    with open(os.path.join(ROOT, att)) as fh:
+                        native_results[att] = json.load(fh).get("targets", {})
+                passes = native_results[att].get(tid, {}).get("sass_pass")
+                if type(passes) is not int or passes <= 0:
+                    sys.stderr.write(f"error: {att} has no native hardware result for {tid}\n")
+                    return 1
+        if tid.startswith("amd:") and (tid not in amd_ids or t.get("ef_amdgpu_mach") != amd_ids[tid]):
+            sys.stderr.write(f"error: {tid} ef_amdgpu_mach disagrees with the AMD ISA overlay\n")
+            return 1
         if tid == "amd:gfx1101" and t.get("ef_amdgpu_mach") != "0x046":
             sys.stderr.write(f"error: amd:gfx1101 ef_amdgpu_mach must be 0x046\n")
             return 1

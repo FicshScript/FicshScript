@@ -1,13 +1,13 @@
-# FicshScript Guide for AI Coding Agents (`ficshc` 26.3.1.0)
+# FicshScript Guide for AI Coding Agents (`ficshc` main)
 
-This is a self-contained reference for AI coding agents writing FicshScript (`.fsc`) programs (the legacy `.fs` extension still compiles but draws a warning; name new files `.fsc`). Every syntax rule, signature, attribute, and quirk below is verified directly against the `ficshc` 26.3.1.0 compiler and `std/` sources.
+Write new programs as `.fsc` (legacy `.fs` draws a warning). This reference describes the compiler and `std/` on `main`, including [GPU features added after 26.3.1.0](../CHANGELOG.md#unreleased). For GPU code start with [section 9](#9-gpu-compute).
 
 ## 1. Hard Rules: Do Not Hallucinate
 
 FicshScript looks superficially like a mix of Rust, Zig, and C, so agents commonly hallucinate features from those languages. Do NOT generate any of the following:
 
 - **No methods, `impl` blocks, `self`, traits, interfaces, or operator overloading.** All operations on structs are free functions (`vec_push(&v, 10)`, never `v.push(10)`). Only built-in SIMD types have static methods (`f32x4.splat(...)`).
-- **Call-site generic type inference works for functions; explicit `[T]` is still required on struct types/literals and return-only calls.** Generic functions infer `[T]` from arguments whenever every type parameter appears in the parameter list (`swap(&a, &b)`, `vec_push(&v, 10)`, `chan_send(&ch, i)`, `thread_spawn(work, &ctx)`). Always write explicit `[T]` on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`empty[i64]()`). Max 8 type parameters per generic declaration. Generic instantiations may nest at most 64 deep (an instance requested from another instance's signature or body, e.g. a generic calling itself with an ever-larger type such as `*T`); beyond that the compiler stops with `generic instantiation depth limit (64) exceeded: ...` naming the chain. An error inside a generic instance is followed by `note: in instantiation of name[Type] requested at file:line` lines, innermost first (`--diagnostics=json` adds an `instantiations` array). A generic template is also checked where it is written, even if nothing instantiates it: the compiler lowers it once with opaque placeholder types and reports what does not depend on `T` (undefined names, argument counts, concrete type mismatches, bodies that do not parse, depth-limit recursion) with `note: in generic template name[T], checked with placeholder types, declared at file:line` (JSON: the last `instantiations` entry has `"placeholder":true`). Code that depends on `T` (arithmetic, bitwise/shift ops, comparisons, literal adaptation, field access, indexing/slicing, dereference, calls through `T`, casts, `for` loops, compound assignments, and atomics) is accepted there with an absorbing unknown result type and checked concretely at each instantiation; no bounds syntax exists or is needed, and checking continues past those statements so later `T`-independent errors are still reported. Only an unhandled `T`-dependent failure (such as a layout-dependent array size like `[8 - sizeof(T)]u8`) falls back to ending the placeholder check of that body early. The check runs only when the rest of the program compiled without errors.
+- **Call-site generic type inference works for functions; explicit `[T]` is still required on struct types/literals and return-only calls.** Generic functions infer `[T]` from arguments whenever every type parameter appears in the parameter list (`swap(&a, &b)`, `vec_push(&v, 10)`, `chan_send(&ch, i)`, `thread_spawn(work, &ctx)`). Always write explicit `[T]` on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`empty[i64]()`). Max 8 generic parameters (type and const parameters together) per declaration. Value parameters (`const N: u32`) are described under *Declarations and Control Flow* in section 2. Generic instantiations may nest at most 64 deep (an instance requested from another instance's signature or body, e.g. a generic calling itself with an ever-larger type such as `*T`); beyond that the compiler stops with `generic instantiation depth limit (64) exceeded: ...` naming the chain. An error inside a generic instance is followed by `note: in instantiation of name[Type] requested at file:line` lines, innermost first (`--diagnostics=json` adds an `instantiations` array). A generic template is also checked where it is written, even if nothing instantiates it: the compiler lowers it once with opaque placeholder types and reports what does not depend on `T` (undefined names, argument counts, concrete type mismatches, bodies that do not parse, depth-limit recursion) with `note: in generic template name[T], checked with placeholder types, declared at file:line` (JSON: the last `instantiations` entry has `"placeholder":true`). Code that depends on `T` (arithmetic, bitwise/shift ops, comparisons, literal adaptation, field access, indexing/slicing, dereference, calls through `T`, casts, `for` loops, compound assignments, and atomics) is accepted there with an absorbing unknown result type and checked concretely at each instantiation; no bounds syntax exists or is needed, and checking continues past those statements so later `T`-independent errors are still reported. Only an unhandled `T`-dependent failure (such as a layout-dependent array size like `[8 - sizeof(T)]u8`) falls back to ending the placeholder check of that body early. The check runs only when the rest of the program compiled without errors.
 - **Local array literals work (`let a = [1, 2, 3]`, `var b: [3]u8 = [1, 2, 3]`), but no slice literals (`&[1, 2, 3]`).** Build slices explicitly with `[..]`, `[lo..]`, `[..hi]`, or `[lo..hi]` (`a[..]`, `b[1..]`, `ptr[0..n]`, `"hello"[..]`). Empty array literals `[]` are not allowed; typed local array literals require exact length.
 - **No built-in `string` / `str` type, and no implicit string-to-slice coercion.** String literals have type `*const u8` (NUL-terminated in `.rodata`) and **never** implicitly coerce to `[]const u8`; slice explicitly with `"hello"[..]` (type `[]const u8`). Use `*const u8` for C-strings, `*u8` for mutable buffers, `[]u8` / `[]const u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
 - **No `\u{...}` or octal escapes, and unknown escapes are a compile error.** Supported escapes in both string and char literals: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, and `\xHH` (exact two hex digits, e.g. `"\x1B[31m"`, `'\x1B'`). Any other `\X` fails to compile.
@@ -74,12 +74,20 @@ enum Mode { Idle = 0, Run, Stop = 10 } // Mode and Mode.Run are both i64
 @align(64) var g_counter: i64 = 0
 union Bits { f: f32, u: u32 }
 struct Pair[A, B] { first: A, second: B }
+struct VecN[T, const N: u32] { data: [N]T }   // const generic: N is a compile-time u32
 
 fn add(a: i64, b: i64) -> i64 { return a + b }
 fn swap[T](a: *T, b: *T) { let t: T = a[0]; a[0] = b[0]; b[0] = t }
+fn len_of[T, const N: u32](a: [N]T) -> u32 { return N }   // N inferred from the array length
 ```
 
-- Local `var x: T` without initializer is **always zero-initialized**. `let` always requires `= expr`. A local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression and call position until the end of its block (a shadowing local in a constant expression is a compile error; type annotations are unaffected).
+- **Const generics (`const N: u32` in a generic list):**
+  - The parameter type must be an integer type or `bool` (floats, pointers, and structs are `const generic parameter must have an integer or bool type`). Const and type parameters mix in any order, share the limit of 8, and an explicit argument list must name all of them in declaration order (`VecN[i32, 4]`, `sum_n[i32, 4](&a)`; `VecN[i32]` is `wrong number of generic type arguments for struct`).
+  - Inside the declaration `N` is a compile-time value of its declared type, usable as an expression (`while i < N`, `if B {`) and in array lengths (`[N]T`, `[N * 2]T`). It has exactly that type: `var i: i64` compared with a `u32` `N` is a type mismatch, and `return N` from an `i64` function needs `N as i64`.
+  - Explicit arguments are constant expressions: literals, `sizeof(...)`, arithmetic, top-level `const` values. They must fit the parameter type (`VecN[i32, -1]` for `u32`: `integer constant out of range for target type`), a typed `const K: i64` does not fit a `u32` parameter (`const generic argument does not fit parameter type`), floats are `float constant cannot be used for const generic parameter`, and a local variable is `local variable is not a compile-time constant`.
+  - Infer `N` from an array passed by value to `[N]T` or a generic struct argument (`fn first[T, const N: u32](v: *const VecN[T, N])` called as `first(&v)` with `v: VecN[i32, 4]`). Slice lengths are runtime values, and `&arr` is `*T` rather than `*[N]T`, so neither supplies `N`. Return-only calls need explicit arguments (`mk[i64, 5]()`); two arrays of different lengths for one `N` conflict.
+  - Every distinct argument tuple is a different type (`VecN[i32, 4]` is not `VecN[i32, 5]`). A negative or zero array length from a const parameter is `array size must be a positive integer`.
+- Ordinary local `var x: T` without initializer is **zero-initialized**. GPU `@shared var` needs explicit writes. `let` always requires `= expr`. A local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression and call position until the end of its block (a shadowing local in a constant expression is a compile error; type annotations are unaffected).
 - `if cond { ... } else if cond2 { ... } else { ... }` (braces required; parens around `cond` optional).
 - `while cond { ... }` and `loop { ... }` (infinite loop; does not fall through without `break`).
 - `for` loops:
@@ -113,6 +121,8 @@ Attach directly above a top-level declaration:
 | `@export` | `fn` (non-generic) | Exports symbol in `.so` / `.dylib` (`--shared`) |
 | `@no_bounds_check` | `fn`, generic `fn` | Disables runtime slice/array bounds-check codegen in the function body |
 | `@allow(mem_...)` | `fn`, generic `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
+| `@kernel`, `@kernel(workgroup = [64, 1, 1])` | `fn`, generic `fn` | Void GPU entry point; launch from the host |
+| `@device`, `@host` | `fn` | Restrict a helper to one execution domain |
 
 (Keep `@no_bounds_check` separate from `@allow(...)`: `@no_bounds_check` changes runtime codegen, while `@allow(...)` only suppresses static memory-auditor diagnostics.)
 
@@ -142,10 +152,20 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 | `output` | `"exe"` (default), `"shared"` (`--shared`) |
 | `memory` | `"off"`, `"fast"`, `"verified"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"` |
 | `sanitize` | `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` |
+| `gpu` | `"on"` or `"off"` (`--gpu=off`); build setting, not hardware detection |
+| `exec_domain` | `"host"`, `"device"` (including plain helper copies) |
+| `gpu_backend` | `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"none"` on host |
+| `gpu_arch` | `"spirv"` or a target spelling like `"gfx1101"` or `"sm_89"` |
+| `gpu_feature` | e.g. `"fp64"`, `"atomic_i64_shared"`, `"coop_matrix"`; [full list](spec.md#conditional-compilation-when) |
+| `vulkan_version` | `"1.0"` through `"1.4"` |
+
+Use the last four keys **inside functions only**. Each device target gets a separate evaluation. Host `cpu` and `feature` predicates are invalid in device code.
 
 ## 4. Intrinsics, SIMD, Raw `asm`, and Atomics
 
 ### Builtins & `@intrinsics`
+The CPU feature gates and system operations here describe **host code**. For device code use [section 9](#9-gpu-compute).
+
 - Layout: `sizeof(T) -> i64`, `alignof(T) -> i64`, `offsetof(S, field) -> i64` (valid in `const` and runtime expressions).
 - Math: `@sqrt(x) -> f32 | f64`, `@fma(a, b, c) -> f32 | f64` (requires AArch64 or x86-64 `--cpu=x86-64-v3`/`native` FMA).
 - System: `@syscall(num [, a1..a6]) -> i64` (max 7 args; Linux/Android kernel ABI).
@@ -162,6 +182,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 - Store: `T.store(ptr, vec)`.
 - Ops: `+`, `-`, `*`, `/` (float vecs only for `/`; `u8x16` supports `+`, `-` on x64), `&`, `|`, `^`, `T.sqrt(v)` (float vecs), `T.fma(a, b, c)` (`f32x4`, `f64x2`, `f32x8` with FMA), `T.hadd(v)` (avoid `u8x16.hadd` on x86-64), `u8x16.min(a, b) -> u8x16`, `u8x16.eq_mask(a, b) -> u32` (16-bit lane-equality bitmask, baseline SSE2/NEON), `u8x16.eq_mask4(a, b) -> u64`.
 - Lane read: `v[const_idx]` (constant index only, read-only rvalue).
+- Kernels on all four GPU paths support the five 128-bit types in arguments and private, shared or global memory. `u8x16` arithmetic wraps per byte; GPU `u8x16.hadd` sums modulo 256. Use `.eq_mask`/`.eq_mask4` for byte comparisons. Integer vector division, integer `.sqrt`, vector `==`/`!=`, unary `-`/`~` and `as` to/from a vector are GPU compile errors.
 
 ### Raw Machine Code (`asm { ... }`, statement only)
 Use `@intrinsics` for named hardware operations; `asm { ... }` is strictly for raw instruction encoding:
@@ -169,7 +190,7 @@ Use `@intrinsics` for named hardware operations; `asm { ... }` is strictly for r
 - AArch64: `asm { dw 0xD503201F }` (raw 32-bit instruction words).
 
 ### Polymorphic `@atomic_*` Intrinsics
-All 11 atomic intrinsics take explicit contextual ordering tags: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`.
+All 11 host atomic intrinsics take explicit contextual ordering tags: `relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`. (`@atomic_fetch_min` and `@atomic_fetch_max` exist only inside GPU kernels; see section 9.)
 - Naturally aligned 8/16/32/64-bit ints, `bool`, and `*T` pointers (`@atomic_load` also accepts `*const T`):
   - `@atomic_load(p, ord) -> T` (`relaxed`, `acquire`, `seq_cst`)
   - `@atomic_store(p, v, ord)` (`relaxed`, `release`, `seq_cst`)
@@ -183,7 +204,7 @@ All 11 atomic intrinsics take explicit contextual ordering tags: `relaxed`, `acq
 
 ## 5. Standard Library Quick Reference (`std/`)
 
-Do not invent stdlib function names. Every public symbol in `std/` is listed below:
+Use these signatures and the [standard library reference](stdlib.md). `std.gpu` is covered in section 9.
 
 ### `std.os`
 - Constants: `OS_STDIN`, `OS_STDOUT`, `OS_STDERR`, `OS_O_RDONLY`, `OS_O_WRONLY`, `OS_O_RDWR`, `OS_O_CREAT`, `OS_O_TRUNC`, `OS_O_APPEND`, `OS_O_WRONLY_CREAT_TRUNC`, `OS_PROT_RW`, `OS_MAP_PRIV_ANON`, `OS_CLOCK_MONOTONIC`
@@ -306,7 +327,7 @@ ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 
 Exit codes:
-- `ficshc` returns `0` on success, `1` on compile/CLI error.
+- `ficshc` returns `0` on success, `1` on compile/CLI error, `70` on an internal GPU compiler error (`gpu_ice`).
 - Compiled binaries return `134` on any runtime trap (bounds, null deref, allocation-size overflow, double/invalid free, exit leak, strict UAF/OOB, provenance escape, `vec_pop` on empty `Vec`, or `vec_push` OOM) with the failure reason printed to stderr.
 
 ## 8. Canonical Idioms
@@ -407,3 +428,69 @@ fn main() -> i64 {
     return 0
 }
 ```
+
+## 9. GPU Compute
+
+Use [GPU compute](gpu.md) for target-specific details, [the spec](spec.md#gpu-kernels-and-launches) for the language rules and [`std.gpu`](stdlib.md#stdgpu) for exact signatures. The syntax below is FicshScript; do not generate CUDA launch syntax, shaders or driver bindings.
+
+### Complete program: upload, launch, download, check
+
+```ficsh
+import std.gpu
+
+@kernel(workgroup = [64, 1, 1])
+fn twice[T](data: []global T, n: u32) {
+    let i = @global_id_x()
+    if i < n { data[i] = data[i] + data[i] }
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { return 1 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    var host: [100]u32
+    for i in 0..100 { host[i] = i as u32 }
+    var buf = gpu_alloc[u32](&dev, 100)
+    defer gpu_free(&dev, &buf)
+    if buf.count != 100 { return 2 }
+    if gpu_upload(&q, &buf, host[..]) != GPU_OK { return 3 }
+
+    let cfg = GpuLaunchCfg { grid: Dim3 { x: 2, y: 1, z: 1 } }
+    if @gpu_launch(&q, cfg, twice, gpu_slice(&buf), 100u32) != GPU_OK { return 4 }
+    if gpu_download(&q, host[..], &buf) != GPU_OK { return 5 }
+    for i in 0..100 {
+        if host[i] != (i * 2) as u32 { return 6 }
+    }
+    return 0
+}
+```
+
+### Kernel rules
+
+1. Import `std.gpu` directly where you launch. `@kernel` returns void. Use `@device` for device-only helpers, `@host` for host-only functions, or a plain function for both. No recursion, heap allocation, host globals, strings, I/O, FFI, indirect calls, `@syscall` or `asm` in device-reachable code.
+2. Use `[]global T` for output and `[]const global T` for input, supplied by `gpu_slice(&buf)` and `gpu_const_slice(&buf)`. For `*global T`/`*const global T` use `gpu_ptr`/`gpu_const_ptr`. Never dereference them on the host (`gpu_host_access`). `gpu_alloc[T]` requires `T`; kernel calls can infer it even through global views. Spell out `kernel[f32, 16]` if a const tile size cannot be inferred.
+3. `cfg` is passed **by value**, `&q` by pointer. `grid` counts groups, not threads. For positive `n: i64`, 64-wide groups need `((n + 63) / 64) as u32` groups. Guard the final partial group. IDs are `u32`; cast typed `i64` arguments explicitly. Leave fixed workgroup components zero or match them exactly. Dynamic zeros default to 64×1×1; zero grid components mean 1.
+4. Declare `@shared var tile: [64]f32` only inside a kernel, without an initializer. Write before reading. Keep `@barrier_workgroup()` outside lane-dependent branches and early returns. Use `@barrier_workgroup_all()` for global visibility in the group. Split grid-wide dependencies into ordered launches. For `@coop_mma_16x16x16_f16_f32` all work-items pass the same arguments.
+5. Use `@global_id_x()`, `@local_id_x()`, `@workgroup_id_x()`, `@workgroup_size_x()`, `@num_workgroups_x()` (also `_y`/`_z`) and `@local_linear_id()`. Query `@subgroup_size()` and `@subgroup_lane()` instead of assuming 32. `@subgroup_ballot(b)` returns **`u64`**. `@subgroup_add(v)` reduces participating lanes; `@subgroup_elect()` chooses one. Do not shuffle from an inactive lane.
+6. Device atomics take `*global` or `*shared` 32/64-bit integers; include ordering tags. Vulkan 64-bit buffer atomics require device support; 64-bit shared atomics also require Vulkan 1.2+ and explicit workgroup layout. Device `@fma`, bit counts and byte swaps don't require host `--cpu` features. Use 128-bit SIMD, never host AVX2 vectors. See the [intrinsic tables](gpu.md#3-kernel-language).
+
+Optional `@kernel(...)` settings: `max_threads` bounds group size, `min_blocks` needs `workgroup` or `max_threads`, `max_regs` is at least 32. `subgroup_size = 32` or `64` is a requirement, not a hint. `requires = [fp64, dp4a]` can exclude targets. See the [full list](gpu.md#dimensions-and-launch-bounds). Check `--gpu` choices if the compiler skips a kernel.
+
+### Lifetime and errors
+
+- Device and buffer handles are audited separately. `gpu_alloc` uses the device and acquires the buffer; `gpu_free` uses the device and releases the buffer. Register `gpu_shutdown` before any `gpu_free` defers. Free buffers even on early returns. For async work, register `defer gpu_sync(&q)` **after** buffer defers and check completion explicitly on the success path.
+- Async form: `var t: u64` then `@gpu_launch_async(&q, &t, cfg, twice, gpu_slice(&buf), 100u32)`. Check submission, then `gpu_wait(&dev, t)` or `gpu_poll(&dev, t)` (`GPU_PENDING = 1`). `gpu_sync` is queue-local. For another queue use `gpu_queue_create(&dev)` and `gpu_queue_wait(&other, t)` before dependent work. Async copies take **byte counts**. Keep download destinations and buffers alive through observation.
+- Submit from one host thread per device. The eight queues (including default) share 32 slots. A timeout (15 seconds per pending submission) is not cancellation; retry completion before cleanup. A checked in-flight `gpu_free` exits 134. Shutdown retains the device if draining fails.
+- Handle `GPU_OK = 0`, `GPU_ERR_INIT = -1`, `GPU_ERR_ALLOC = -2`, `GPU_ERR_LAUNCH = -3`, `GPU_ERR_UNSUPPORTED = -4`, `GPU_ERR_COPY = -5`, `GPU_ERR_CONFIG = -6`. A device trap exits 134, possibly at a later wait. `--gpu-trap=strict` adds allocation, shared initialization and partial barrier checks. It overrides host `--memory`, as do `fast` and `off`.
+
+### Build and verify
+
+```bash
+ficshc --check --diagnostics=json app.fsc
+ficshc app.fsc -o app                    # default/auto: Vulkan 1.4 only
+ficshc --gpu=vulkan:1.4,vulkan:1.3,amd:gfx1101,nvidia:sm_89 app.fsc -o app
+ficshc --gpu=nvidia:sm_89 --gpu-emit-only --gpu-emit-dir=art --debug-gpu=verify,report app.fsc
+```
+
+Use explicit `amd:gfx…` or `nvidia:sm_…` for native code, `nvidia-ptx:sm_…` for driver JIT. To test native NVIDIA execution, omit PTX and other backends. `FICSH_GPU_BACKEND` selects among runtime drivers, not compiler images. `gpu_device_count()` and `gpu_init(i)` share a zero-based order and deduplicate devices with complete PCI identities. Check `gpu_is_valid` after opening and `gpu_device_caps(&dev, &caps)` before relying on optional features. Report exactly which code was compiled, simulated or run on hardware. See [hardware coverage](gpu.md#6-hardware-coverage).
