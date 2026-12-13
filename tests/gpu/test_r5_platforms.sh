@@ -176,13 +176,13 @@ if command -v wine >/dev/null 2>&1; then
         if [ "$w_vk_rc" -eq 0 ]; then
             echo "  ok: Wine Windows PE lavapipe SAXPY passed"
         else
-            gpu_skip live "Wine Windows PE lavapipe SAXPY (no Wine Vulkan ICD)" || true
+            gpu_skip live "Wine Windows PE lavapipe SAXPY" "Wine Vulkan run exited $w_vk_rc" || true
         fi
     else
-        gpu_skip live "Wine Windows PE check (wine init exited ${w_rc:-1})" || true
+        gpu_skip live "Wine Windows PE check" "wine init exited $w_rc" || true
     fi
 else
-    gpu_skip tools "Wine Windows PE execution (wine not installed)" || true
+    gpu_skip tools "Wine Windows PE execution" "wine not installed" || true
 fi
 
 gpu_summary

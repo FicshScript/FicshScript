@@ -574,7 +574,7 @@ Run `python3 benchmarks/run_gpu_benchmarks.py --json-out=results.json` on a comp
 
 ### Verification tools
 
-The checks use optional external tools. For Vulkan 1.4 install SPIRV-Tools 2025.1+; for AMD use LLVM 20+ with `gfx950` and `gfx11-generic` support. Set `LLVM_OBJDUMP` to override the HSACO verifier's ROCm or `PATH` lookup. NVIDIA's offline tools can disassemble cubins or assemble PTX when available; the driver is needed to load or execute an image.
+The ISA simulators use Python 3.13+ (`math.fma`). For Vulkan 1.4 install SPIRV-Tools 2025.1+. For AMD byte-for-byte encoding checks and the hazard and memory-model comparisons, use LLVM and LLD 23.1.x as in CI. LLVM 21 encodes unused RDNA VOP3 operands differently. Set `LLVM_OBJDUMP` to override the HSACO verifier's ROCm or `PATH` lookup. NVIDIA's offline tools can disassemble cubins or assemble PTX when available; the driver is needed to load or execute an image.
 
 * `./tests/run_gpu_tests.sh --offline ./build/ficshc` runs the GPU suite without devices. Drop `--offline` for available live tests (also step 14 of `tests/run_all.sh`). `FICSH_GPU_LIVE=0` disables live checks; `FICSH_GPU_REQUIRE=tools,amd,vulkan` makes missing requested prerequisites fail. Other requirements are `nvidia`, `lavapipe`, `validation`.
 * `./tests/test_gpu_sim.sh ./build/ficshc` runs the AMD, SASS and PTX simulator checks. `./tests/test_rdna.sh ./build/ficshc /path/to/AMD_GPU_MR_ISA_XML_2026_08_06.zip` runs the separate Radeon gate with [AMD's machine-readable ISA](https://gpuopen.com/machine-readable-isa/). Offline tools check selected encodings, behavior and dependencies, not physical timing.
