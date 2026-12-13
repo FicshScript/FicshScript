@@ -50,6 +50,41 @@ check_linear_dot() {
     fi
 }
 
+check_sgemm_lds_addresses() {
+    local case_name="$1"
+    local listing="$WORK/$case_name/$KERNEL.amd-gfx1101.s"
+    awk -v kernel="$KERNEL" '
+        $2 == "fn" && $3 == kernel && $4 == "arch=gfx1101" && $5 ~ /^vgprs=[0-9]+$/ {
+            split($5, field, "=")
+            vgprs = field[2] + 0
+        }
+        END {
+            if (vgprs == 0 || vgprs > 64) {
+                printf "FAIL: %s: expected at most 64 VGPRs, got %d\n", kernel, vgprs
+                exit 1
+            }
+        }
+    ' "$WORK/$case_name/report"
+    # A row of 16 FP32 elements is 64 bytes. Allow instruction selection
+    # changes while requiring substantial progress on folding the column walk.
+    awk '
+        $1 ~ /^ds_(load|read)_b32$/ {
+            for (i = 2; i <= NF && $i != "//"; i++) {
+                if ($i !~ /^offset:[0-9]+$/) continue
+                split($i, field, ":")
+                offset = field[2] + 0
+                if (offset >= 64 && offset <= 960 && offset % 64 == 0) rows[offset] = 1
+            }
+        }
+        END {
+            if (length(rows) < 8) {
+                printf "FAIL: %s: expected at least 8 distinct folded LDS row offsets, got %d\n", FILENAME, length(rows)
+                exit 1
+            }
+        }
+    ' "$listing"
+}
+
 check_rolled() {
     local case_name="$1" kernel="$2"
     if ! grep -Eq "^\[gpu-opt\] fn $kernel .* unrolled=0 " "$WORK/$case_name/report"; then
@@ -63,6 +98,9 @@ emit sgemm amd:gfx1101 -O2 "$SGEMM"
 check_linear_dot sgemm "$KERNEL"
 emit sgemm_o3 amd:gfx1101 -O3 "$SGEMM"
 check_linear_dot sgemm_o3 "$KERNEL"
+check_sgemm_lds_addresses sgemm
+check_sgemm_lds_addresses sgemm_o3
+echo "  ok: gfx1101 SGEMM folds LDS row offsets within a 64-VGPR budget at -O2/-O3"
 emit correlate amd:gfx1101 -O2 "$CORRELATE"
 check_linear_dot correlate correlate
 echo "  ok: gfx1101 SGEMM (-O2/-O3) and correlation emit 16 straight-line FP32 multiply/add pairs without spills"
