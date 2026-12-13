@@ -15,7 +15,8 @@ silently misbehaves, but any two runs that do not trap must print the same outpu
 A divergence means a tier-specific code path (an allocator, a std fallback, a hook that changes what a program
 sees) or a wrong proof elision changed observable behaviour.
 
-For each corpus program this builds -O2 in every tier, runs each binary (stdin closed, 30 s timeout) and checks:
+For each corpus program this builds -O2 in every tier, runs each binary (stdin closed, 30 s timeout,
+300 s for race-instrumented benchmarks) and checks:
 
   * every run that does not trap has the same exit code and the same stdout as the others;
   * a run that traps (exit 134, or SIGABRT) on a program in the clean corpus is reported too: the corpus only
@@ -61,6 +62,9 @@ TIERS = ["off", "fast", "verified", "strict", "provenance", "tsan", "full"]
 REF_TIER = "fast"
 OPT = "-O2"
 RUN_TIMEOUT = 30
+# The eight-thread radix sort alone instruments hundreds of millions of memory
+# accesses. On small runners the workers also contend for CPU time.
+RACE_BENCH_TIMEOUT = 300
 TRAP_RCS = (134, -6)
 
 # Representative tests/ programs that run without input and finish quickly (relative to ROOT).
@@ -159,13 +163,10 @@ def bench_entries() -> List[Tuple[str, List[str]]]:
     return out
 
 
-def run_bin(binp: str, workdir: str) -> Tuple[str, str]:
-    """Run a built binary. Returns (kind, digest): kind is 'ok:<rc>', 'trap', 'timeout' or 'sig:<n>'."""
-    try:
-        p = subprocess.run([binp], cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=RUN_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return "timeout", ""
+def run_bin(binp: str, workdir: str, timeout: int) -> Tuple[str, str]:
+    """Run a built binary. Returns (kind, digest): kind is 'ok:<rc>', 'trap' or 'sig:<n>'."""
+    p = subprocess.run([binp], cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=timeout)
     rc = p.returncode
     if rc in TRAP_RCS:
         return "trap", hashlib.sha256(p.stderr[-400:]).hexdigest()[:8] + ":" + p.stderr[-160:].decode("utf-8", "replace").replace("\n", " | ")
@@ -207,15 +208,21 @@ def check_program(ficshc: str, rel: str, work_root: str, clean: bool, extra: Opt
                 res.status = "FAIL"
                 res.detail.append(f"{key}: compile failed but the reference build compiled: {tail}")
                 continue
-            if not res.tiers:
-                a = run_bin(binp, d); b = run_bin(binp, d)
-                if a != b:
-                    res.status = "SKIP"
-                    res.detail.append(f"nondeterministic in the reference build: {a[0]}/{b[0]}")
-                    return res
-                res.tiers[key] = a
-            else:
-                res.tiers[key] = run_bin(binp, d)
+            race_bench = rel.startswith("benchmarks/suite/") and tier in ("tsan", "full")
+            timeout = RACE_BENCH_TIMEOUT if race_bench else RUN_TIMEOUT
+            try:
+                result = run_bin(binp, d, timeout)
+                if not res.tiers:
+                    repeat = run_bin(binp, d, timeout)
+                    if result != repeat:
+                        res.status = "SKIP"
+                        res.detail.append(f"nondeterministic in the reference build: {result[0]}/{repeat[0]}")
+                        return res
+                res.tiers[key] = result
+            except subprocess.TimeoutExpired:
+                res.status = "FAIL"
+                res.detail.append(f"{key}: run timed out after {timeout}s")
+                return res
         # judge
         live = {t: v for t, v in res.tiers.items() if v[0] != "trap"}
         if clean:
