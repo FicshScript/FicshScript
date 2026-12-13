@@ -74,3 +74,35 @@ for mode in fast strict off; do
     fi
 done
 echo "  ok: multiple contracts, retained handles and resource table growth"
+
+# Opaque handles (e.g. Win32 HANDLE) are pointer values, not addresses of
+# aggregate results. Keep them in globals so the runtime hooks must run.
+cat > "$TMP/opaque.fsc" <<'FSC'
+struct Context { value: u64 }
+var slot: u64
+var context: Context
+var h: *void
+var c: *Context
+fn open_handle() -> @acquire_res("handle", fail=null) *void { return &slot as *void }
+fn close_handle(@release_res("handle") p: *void) { let _ = p }
+fn open_context() -> @acquire_res("ctx", fail=null) *Context { return &context }
+fn close_context(@release_res("ctx") p: *Context) { let _ = p }
+fn main(argc: i64, argv: **u8) -> i64 {
+    let _ = argv
+    h = open_handle()
+    c = open_context()
+    close_handle(h)
+    close_context(c)
+    if argc > 1 { close_handle(h) }
+    return 0
+}
+FSC
+for mode in fast verified strict provenance tsan full; do
+    "$FICSHC" -O2 --memory="$mode" "$TMP/opaque.fsc" -o "$TMP/opaque"
+    "$TMP/opaque"
+    rc=0
+    "$TMP/opaque" twice 2>"$TMP/double" || rc=$?
+    [ "$rc" -eq 134 ]
+    grep -q 'resource or lock protocol misuse' "$TMP/double"
+done
+echo "  ok: opaque pointer handles close by value and trap on double close"
