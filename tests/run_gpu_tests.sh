@@ -88,6 +88,7 @@ SUITE=(
     "k5-ballot:$ROOT/tests/gpu/test_k5_ballot.sh $FICSHC"
     "b7-fma-backend:$ROOT/tests/gpu/test_b7_fma_backend.sh $FICSHC"
     "k9-loop-phi:$ROOT/tests/gpu/test_k9_loop_phi.sh $FICSHC"
+    "perf-unroll:$ROOT/tests/gpu/test_perf_unroll.sh $FICSHC"
     "b9-struct-nvbrk:$ROOT/tests/gpu/test_b9_struct_nvbrk.sh $FICSHC"
     "k13-params33:$ROOT/tests/gpu/test_k13_params33.sh $FICSHC"
     "f2-when-targets:$ROOT/tests/gpu/test_f2_when_targets.sh $FICSHC"
