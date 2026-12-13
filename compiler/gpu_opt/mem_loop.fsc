@@ -15,6 +15,8 @@ import ir.ir_builder
 import opt.common
 import gpu_ir.state as gpu_ir_state
 import gpu_ir.cfg as gpu_cfg
+import gpu_ir.variants
+import amdgpu.isa_tables
 import gpu_opt.divergence
 import gpu_opt.opt_ssa
 
@@ -28,7 +30,119 @@ when os == "linux" && arch == "x86_64" {
     import host.os_macos
 }
 
-fn gpu_opt_try_unroll_one(fi: i64) -> bool {
+// GPU variants may share the same IR. Spend the larger budget only for a
+// single measured native target, and only once per kernel. The initial SSA
+// size is a conservative pressure proxy before physical register allocation.
+fn gpu_opt_dot_budget(vc: i64) -> bool {
+    if g_opt_size != 0 || vc > 384 || g_gpu_tgt_cnt != 1 { return false }
+    let target = &g_gpu_tgts[0]
+    return target.kind == GPU_TK_AMD && AMD_ARCH_TABLE[target.idx].arch_num == 1101
+}
+
+// AMD counts header visits cumulatively, including the final failed test.
+// A single debit before the copies is equivalent only when no earlier
+// iteration can trap. The GPU audit runs later, so prove this directly for
+// the unit induction variable and fixed workgroup coordinates. This proof
+// never removes or annotates any check.
+fn gpu_opt_dot_watchdog(fi: i64, hdr: i64, latch: i64, iv: i64, def_k: *i64) -> bool {
+    if g_gpu_watchdog_iters == 0 { return true }
+    // The counter is u32 and the bulk increment must not wrap.
+    if g_gpu_watchdog_iters < 17 || g_gpu_watchdog_iters > 0xffffffff - 17 ||
+       g_gpu_trap_mode == GPU_TRAP_STRICT { return false }
+    // Avoid consuming an unroll slot that another counted loop would use.
+    var b = 0
+    while b < g_gcfg_bb_cnt {
+        if g_gcfg_loop_is_hdr[b] != 0u8 && b != hdr && b != g_gcfg_loop_parent[hdr] { return false }
+        b += 1
+    }
+    let f = &g_funcs[fi]
+    if f.gpu_wg_x <= 0 || f.gpu_wg_y <= 0 || f.gpu_wg_z <= 0 { return false }
+    let vc = f.vreg_count
+    let start = f.ir_start
+    var k = g_gcfg_bb_start[latch]
+    while k < g_gcfg_bb_end[latch] {
+        let ins = &g_ir[start + k]
+        k += 1
+        if ins.op != IROp.BoundsTrap { continue }
+        if ins.a < 0 || ins.a >= vc || ins.b < 0 || ins.b >= vc ||
+           def_k[ins.a] < 0 || def_k[ins.b] < 0 { return false }
+        let limit = &g_ir[start + def_k[ins.b]]
+        if limit.op != IROp.ConstI || (limit.tid != TID_I64 && limit.tid != TID_U64) { return false }
+        let cast = &g_ir[start + def_k[ins.a]]
+        if cast.op != IROp.Cast || cast.imm != TID_U32 || (cast.tid != TID_I64 && cast.tid != TID_U64) ||
+           cast.a < 0 || cast.a >= vc || def_k[cast.a] < 0 { return false }
+        var extent = 0
+        if cast.a == iv {
+            extent = 16
+        } else {
+            let src = &g_ir[start + def_k[cast.a]]
+            if src.op != IROp.GpuWorkitemId || src.tid != TID_U32 { return false }
+            if src.imm == GPU_WID_LOCAL_X { extent = f.gpu_wg_x }
+            else if src.imm == GPU_WID_LOCAL_Y { extent = f.gpu_wg_y }
+            else if src.imm == GPU_WID_LOCAL_Z { extent = f.gpu_wg_z }
+        }
+        if extent <= 0 || extent > limit.imm { return false }
+    }
+    return true
+}
+
+// Only the final (failed) header test is omitted. Require a pure header,
+// two recurrences and a single straight-line body. Bounds checks stay in
+// program order with their loads. Match SSA edges, including the backedge,
+// so two unrelated reads and a multiply cannot trigger expansion.
+fn gpu_opt_shared_dot(start: i64, hdr: i64, latch: i64, iv: i64, pre_lbl: i64) -> bool {
+    if g_gcfg_loop_parent[hdr] < 0 || g_gcfg_pred_cnt[latch] != 1 { return false }
+    var acc = -1
+    var next_acc = -1
+    var k = g_gcfg_bb_start[hdr]
+    while k < g_gcfg_bb_end[hdr] - 1 {
+        let ins = &g_ir[start + k]
+        let op = ins.op
+        if op == IROp.GpuPhi {
+            if ins.dst != iv {
+                if acc >= 0 || ins.tid != TID_F32 || ins.aux != 2 { return false }
+                acc = ins.dst
+                var init = ins.imm
+                var back = init + 1
+                if g_gpu_phi_args[back].pred_lbl == pre_lbl { init = back; back = ins.imm }
+                if g_gpu_phi_args[init].pred_lbl != pre_lbl ||
+                   g_gpu_phi_args[back].pred_lbl != g_gcfg_bb_lbl[latch] { return false }
+                next_acc = g_gpu_phi_args[back].val_vreg
+            }
+        } else if op != IROp.Nop && op != IROp.Label && op != IROp.ConstI && op != IROp.ULt { return false }
+        k += 1
+    }
+    if acc < 0 || next_acc < 0 { return false }
+
+    k = g_gcfg_bb_start[latch]
+    let last = g_gcfg_bb_end[latch] - 1
+    if last <= k || g_ir[start + last].op != IROp.Jmp || g_ir[start + last].imm != g_gcfg_bb_lbl[hdr] { return false }
+    var x = -1
+    var y = -1
+    var product = -1
+    var reduced = false
+    while k < last {
+        let ins = &g_ir[start + k]
+        let op = ins.op
+        if op == IROp.GpuLoadAS {
+            if ins.imm != AS_SHARED || ins.tid != TID_F32 || y >= 0 { return false }
+            if x < 0 { x = ins.dst } else { y = ins.dst }
+        } else if op == IROp.FMul {
+            if y < 0 || product >= 0 || ins.tid != TID_F32 ||
+               !((ins.a == x && ins.b == y) || (ins.a == y && ins.b == x)) { return false }
+            product = ins.dst
+        } else if op == IROp.FAdd {
+            if product < 0 || reduced || ins.tid != TID_F32 || ins.dst != next_acc ||
+               !((ins.a == acc && ins.b == product) || (ins.a == product && ins.b == acc)) { return false }
+            reduced = true
+        } else if op != IROp.Label && op != IROp.Nop && op != IROp.ConstI && op != IROp.BoundsTrap &&
+                  op != IROp.Add && op != IROp.Cast && op != IROp.Shl { return false }
+        k += 1
+    }
+    return reduced
+}
+
+fn gpu_opt_try_unroll_one(fi: i64, dot_lbl: *i64) -> bool {
     let start  = g_funcs[fi].ir_start
     let cnt    = g_funcs[fi].ir_count
     var vc     = g_funcs[fi].vreg_count
@@ -69,6 +183,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
     }
 
     // Find an eligible innermost constant-trip loop
+    var linear = false
     var pick_hdr: i64 = -1
     var pick_pre: i64 = -1
     var pick_latch: i64 = -1
@@ -117,6 +232,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
         if s1_in { body_bb = s1; exit_bb = s0 }
 
         // Verify all loop blocks have no unsafe ops, no nested exits outside hdr->exit_bb, and <= 32 insts
+        var loop_blocks = 0
         var safe_loop = true
         var loop_insts: i64 = 0
         var hdr_lbl = g_gcfg_bb_lbl[hdr]
@@ -128,6 +244,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
         b = 0
         while b < bb_cnt && safe_loop {
             if b == hdr || gpu_bb_in_loop(b, hdr) {
+                loop_blocks += 1
                 if g_gcfg_bb_lbl[b] < 0 { safe_loop = false; break }
                 if b != hdr {
                     var si: i64 = 0
@@ -204,7 +321,15 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
         }
         var max_trips = 8
         if loop_insts <= 12 { max_trips = 16 }
-        if trips < 2 || trips > max_trips || trips * loop_insts > 192 { hdr += 1; continue }
+        if trips < 2 || trips > max_trips || trips * loop_insts > 192 {
+            if dot_lbl[0] >= 0 || trips != 16 || trips * loop_insts > 512 || loop_blocks != 2 || body_bb != latch ||
+               cmp.op != IROp.ULt || iv_phi.tid != TID_U32 || init_c != 0 || step_c != 1 || bnd_c != 16 ||
+               def_bb[iv_next] != latch || step_inst.tid != TID_U32 || def_k[init_v] < 0 ||
+               def_k[bnd_v] < 0 || def_k[step_inst.b] < 0 || !gpu_opt_dot_budget(vc) ||
+               !gpu_opt_shared_dot(start, hdr, latch, iv, pre_lbl) ||
+               !gpu_opt_dot_watchdog(fi, hdr, latch, iv, def_k) { hdr += 1; continue }
+            linear = true
+        }
 
         // Reject if any exit_bb GpuPhi references a block other than hdr with tricky def outside
         pick_hdr = hdr; pick_pre = pre; pick_latch = latch; pick_exit = exit_bb
@@ -382,7 +507,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
     let hdr_lbls  = mmap_alloc_buf(pick_trips + 2, sizeof(i64)) as *i64
     hdr_lbls[0] = hdr_lbl
     var hi_l: i64 = 1
-    while hi_l < pick_trips {
+    while !linear && hi_l < pick_trips {
         let nl = g_funcs[fi].label_count
         g_funcs[fi].label_count = nl + 1
         hdr_lbls[hi_l] = nl
@@ -399,7 +524,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
                     // Allocate labels for this iteration (using pre-allocated hdr_lbls[it])
                     var lbi: i64 = 0
                     while lbi < loop_cnt {
-                        if lbi == 0 {
+                        if linear { iter_lbls[lbi] = hdr_lbl } else if lbi == 0 {
                             iter_lbls[0] = hdr_lbls[it]
                         } else {
                             let nl = g_funcs[fi].label_count
@@ -448,7 +573,13 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
                         let orig_bb = loop_bbs[lbi]
                         var ok = g_gcfg_bb_start[orig_bb]
                         let oke = g_gcfg_bb_end[orig_bb]
-                        ir_emit(IROp.Label, iter_lbls[lbi], -1, -1, 0, TID_VOID)
+                        if !linear || (it == 0 && lbi == 0) {
+                            // Label.imm carries the original header visit count through
+                            // LICM and structurization on the retained entry block.
+                            var visits = 0
+                            if linear && g_gpu_watchdog_iters > 0 { visits = pick_trips + 1 }
+                            ir_emit(IROp.Label, iter_lbls[lbi], -1, -1, visits, TID_VOID)
+                        }
                         while ok < oke {
                             let oi = &g_ir[start + ok]
                             let oop = oi.op
@@ -480,6 +611,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
                             }
                             // Drop header exit conditional branch; jump cleanly into body_bb
                             if orig_bb == pick_hdr && ok == oke - 1 {
+                                if linear { ok += 1; continue }
                                 let body_lidx = bb_to_lidx[pick_body_succ]
                                 ir_emit(IROp.Jmp, -1, -1, -1, iter_lbls[body_lidx], TID_VOID)
                                 ok += 1; continue
@@ -523,6 +655,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
                                         cp.op = IROp.Jmp
                                         cp.a = -1; cp.b = -1; cp.imm = exit_lbl; cp.tid = TID_VOID
                                     } else {
+                                        if linear { ok += 1; continue }
                                         cp.op = IROp.Jmp
                                         cp.a = -1; cp.b = -1; cp.imm = hdr_lbls[it + 1]; cp.tid = TID_VOID
                                     }
@@ -578,6 +711,7 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
     ir_install_rebuilt(fi, new_start)
     ir_reclaim_old()
     gopt_append_vreg_tid(fi, next_vreg, cur_vtid)
+    if linear { dot_lbl[0] = hdr_lbl }
     g_gpu_opt_stats.unrolled += 1
 
     sys_munmap(hdr_lbls as *u8, align_up((pick_trips + 2) * sizeof(i64), 4096))
@@ -599,12 +733,14 @@ fn gpu_opt_try_unroll_one(fi: i64) -> bool {
     return true
 }
 
-fn gpu_opt_unroll_fn(fi: i64) {
+fn gpu_opt_unroll_fn(fi: i64) -> i64 {
+    var dot_lbl = -1
     var iter: i64 = 0
     while iter < 4 {
-        if !gpu_opt_try_unroll_one(fi) { break }
+        if !gpu_opt_try_unroll_one(fi, &dot_lbl) { break }
         iter += 1
     }
+    return dot_lbl
 }
 
 // Read-only Global Memory Coalescing & Shared Memory 32-Bank Analyzer (for --debug-gpu=report)
