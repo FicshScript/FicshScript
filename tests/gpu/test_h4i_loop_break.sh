@@ -14,18 +14,20 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 src="$ROOT/tests/gpu/cases/H4i_loop_break.fsc"
 
-if gpu_tool spirv "multiple loop breaks"; then
-    for opt in -O0 -O2; do
-        for v in 1.0 1.1 1.2 1.3 1.4; do
-            d="$WORK/$v$opt"
-            mkdir "$d"
-            "$FICSHC" "$opt" --gpu=vulkan:"$v" --gpu-emit-only --gpu-emit-dir="$d" "$src"
-            for k in multibreak carried mixed; do
-                spirv-val --target-env vulkan"$v" "$d/$k.spv"
-            done
+validate=0
+if gpu_tool spirv "multiple loop breaks: spirv-val"; then validate=1; fi
+for opt in -O0 -O2; do
+    for v in 1.0 1.1 1.2 1.3 1.4; do
+        d="$WORK/$v$opt"
+        mkdir "$d"
+        "$FICSHC" "$opt" --gpu=vulkan:"$v" --debug-gpu=verify --gpu-emit-only --gpu-emit-dir="$d" "$src"
+        for k in multibreak carried mixed; do
+            test -s "$d/$k.spv"
+            if [ "$validate" = 1 ]; then spirv-val --target-env vulkan"$v" "$d/$k.spv"; fi
         done
     done
-fi
+done
+echo "  ok: multiple breaks emitted for Vulkan 1.0–1.4 at -O0 and -O2"
 
 targets="nvidia:sm_61 nvidia:sm_89"
 if gpu_tool llvm "AMD multiple loop breaks"; then targets+=" amd:gfx942 amd:gfx1101"; fi
@@ -106,7 +108,8 @@ fn main() -> i32 {
 }
 FSC
 } > "$WORK/live.fsc"
-live=0
+# The offline checks above always run. gpu_has handles optional live skips
+# and fails if a required backend or validation layer is missing.
 for backend in amd vulkan lavapipe; do
     if [ "$backend" = amd ]; then
         gpu_has amd "multiple breaks on ROCr" || continue
@@ -122,7 +125,5 @@ for backend in amd vulkan lavapipe; do
         done
     fi
     echo "  ok: multiple breaks on $backend"
-    live=1
 done
 gpu_summary
-if [ "$live" = 0 ]; then exit 77; fi
