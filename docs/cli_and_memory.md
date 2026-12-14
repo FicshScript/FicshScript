@@ -237,7 +237,7 @@ Other codegen flags:
 
 ### GPU flags
 
-These options describe current `main`. `--target` and `--cpu` select the host; `--gpu` selects kernel images. See [GPU compute](gpu.md) for examples and the [target list](gpu.md#target-spellings).
+`--target` and `--cpu` select the host; `--gpu` selects kernel images. See [GPU compute](gpu.md) for examples and the [target list](gpu.md#target-spellings).
 
 | Flag | Behavior |
 |---|---|

@@ -67,7 +67,7 @@ FicshScript source files use the `.fsc` extension. The older `.fs` extension, wh
 
 ### Building from source
 
-FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.3.1.0`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
+FicshScript uses a 4-part calendar version (`YY.MAJOR.MINOR.PATCH`, currently `26.3.2.0`). Starting with `26.1.0.1`, `ficshc` compiles from the previous versioned release pinned in `PREV_RELEASE` and checks that `stage2` and `stage3` produce identical binaries.
 
 ```bash
 # Fetch the SHA-256-verified previous release and self-host stage2 == stage3
@@ -103,7 +103,7 @@ git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 
 ### GPU compute
 
-On [current `main`](CHANGELOG.md#unreleased), `--target` selects the host and `--gpu` selects the device images. The default and `--gpu=auto` include **Vulkan 1.4 only**. Request native code, older Vulkan versions or a PTX fallback explicitly. Try [your first kernel](docs/getting_started.md#12-run-a-gpu-kernel), or use this [two-queue example](tests/gpu/j1_smoke.fsc) from the checkout:
+`--target` selects the host and `--gpu` selects the device images. [Starting in 26.3.2.0](CHANGELOG.md#gpu-migration-from-26310), the default and `--gpu=auto` include **Vulkan 1.4 only**. Request native code, older Vulkan versions or a PTX fallback explicitly. Try [your first kernel](docs/getting_started.md#12-run-a-gpu-kernel), or use this [two-queue example](tests/gpu/j1_smoke.fsc) from the checkout:
 
 ```bash
 # This test checks two invalid workgroup sizes, then prints "async ok" on success.
