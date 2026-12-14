@@ -160,12 +160,72 @@ emit other_amd amd:gfx942 -O2 "$SGEMM"
 check_rolled other_amd "$KERNEL"
 emit nvidia nvidia:sm_89 -O2 "$SGEMM"
 check_rolled nvidia "$KERNEL"
-emit vulkan vulkan:1.4 -O2 "$SGEMM"
-check_rolled vulkan "$KERNEL"
 emit mixed amd:gfx1101,vulkan:1.4 -O2 "$SGEMM"
 check_rolled mixed "$KERNEL"
-cmp "$WORK/vulkan/$KERNEL.spv" "$WORK/mixed/$KERNEL.spv"
-echo "  ok: -O1/-Os/-Oz, gfx942, NVIDIA, Vulkan and mixed-target builds stay rolled, with identical standalone and mixed SPIR-V"
+emit mixed_vk_first vulkan:1.4,amd:gfx1101 -O2 "$SGEMM"
+check_rolled mixed_vk_first "$KERNEL"
+cmp "$WORK/mixed_vk_first/$KERNEL.spv" "$WORK/mixed/$KERNEL.spv"
+echo "  ok: -O1/-Os/-Oz, gfx942, NVIDIA and mixed-backend builds stay rolled regardless of target order"
+
+emit vulkan vulkan:1.4 -O2 "$SGEMM"
+emit vk_versions vulkan:1.3,vulkan:1.4 -O2 "$SGEMM" --gpu-watchdog=8
+cmp "$WORK/vulkan/$KERNEL.spv" "$WORK/vk_versions/$KERNEL.vk14.spv"
+emit vk_size vulkan:1.4 -Os "$SGEMM"
+check_rolled vk_size "$KERNEL"
+emit vk_checked vulkan:1.4 -O2 "$SGEMM" --no-proof-elision
+check_rolled vk_checked "$KERNEL"
+if gpu_tool spirv "Vulkan guarded dot products"; then
+    emit vk_corr vulkan:1.3 -O3 "$CORRELATE"
+    python3 -I - "$WORK/vulkan/$KERNEL.spv" "$WORK/vk_corr/correlate.spv" "$WORK/vk_checked/$KERNEL.spv" <<'PY'
+import subprocess
+import sys
+
+
+def tile(path):
+    module = subprocess.check_output(["spirv-dis", path], text=True)
+    before, body, after = module.split("OpControlBarrier")
+    assert "OpAtomicCompareExchange" in before and "OpAtomicCompareExchange" in after, path
+    return body
+
+
+for path in sys.argv[1:3]:
+    body = tile(path)
+    assert body.count("OpBranchConditional") == 1 and "OpLoopMerge" not in body, path
+    assert body.count("OpFMul") == body.count("OpFAdd") == 16, path
+    phis = [line for line in body.splitlines() if "OpPhi %float " in line]
+    assert len(phis) == 32 and all("%float_0 " in line for line in phis), path
+assert "OpAtomicCompareExchange" in tile(sys.argv[3]), "lost explicit tile bounds checks"
+print("  ok: Vulkan SGEMM and correlation share one guard across 32 zero-on-fault reads")
+PY
+fi
+
+# An out-of-range A read poisons one lane before the dot. It must still
+# reach both barriers, and the original index and length must be reported.
+sed 's/let na = m \* k$/let na = m * k - 1/' "$SGEMM" >"$WORK/short.fsc"
+for be in vulkan lavapipe; do
+    if gpu_has "$be" "Vulkan guarded SGEMM on $be"; then
+        for src in "$SGEMM" "$WORK/short.fsc"; do
+            bin="$WORK/$(basename "$src" .fsc)"
+            if [ ! -x "$bin" ]; then
+                "$FICSHC" -O2 -I "$ROOT" --gpu=vulkan:1.4,vulkan:1.3,vulkan:1.0 "$src" -o "$bin"
+            fi
+            rc=0
+            FICSH_GPU_BACKEND="$be" FICSH_GPU_VK_VALIDATE="${GPU_HAVE_VK_VALIDATE:-0}" \
+                timeout 30 "$bin" 67 >"$bin.out" 2>"$bin.err" || rc=$?
+            gpu_vk_val_clean "$be guarded dot" "$bin.out" "$bin.err"
+            if [ "$src" = "$SGEMM" ]; then
+                test "$rc" = 0 && grep -q "PASS sgemm_tiled backend=$be" "$bin.out" || {
+                    cat "$bin.out" "$bin.err" >&2; exit 1
+                }
+            else
+                test "$rc" = 134 && grep -q 'kind=1 .*idx=4095 len=4095 ' "$bin.err" || {
+                    cat "$bin.out" "$bin.err" >&2; exit 1
+                }
+            fi
+        done
+        echo "  ok: $be guarded SGEMM, partial tiles and a fault before the first barrier"
+    fi
+done
 
 if gpu_tool llvm "simulate unrolled gfx1101 SGEMM"; then
     python3 -I - "$ROOT/tools" "$WORK/sgemm/$KERNEL.hsaco" "$KERNEL" <<'PY'

@@ -354,7 +354,15 @@ import glob, os, re, sys
 work = sys.argv[1]
 n = 0
 for f in sorted(glob.glob(os.path.join(work, "spv1.3", "*.dis"))):
-    assert "OpCooperativeMatrix" not in open(f).read(), f"{f}: Vulkan 1.3 module uses cooperative matrices"
+    module = open(f).read()
+    assert "OpCooperativeMatrix" not in module, f"{f}: Vulkan 1.3 module uses cooperative matrices"
+    # A batch shares one B operand across independent output rows. An
+    # irregular or dynamic group still needs a per-element tail check.
+    name = os.path.basename(f).split(".")[0]
+    rows = {"cw16": 4, "cw4x4": 4, "cw32": 4, "cw64": 4, "cw128": 2}.get(name, 1)
+    fmas = [line.split()[-3:] for line in module.splitlines() if " Fma " in line]
+    assert len(fmas) == rows and len({b for a, b, c in fmas}) == 1, (name, fmas)
+    assert len({a for a, b, c in fmas}) == len({c for a, b, c in fmas}) == rows, (name, fmas)
 for f in sorted(glob.glob(os.path.join(work, "spv1.4", "*.dis"))):
     lines = [l.strip() for l in open(f)]
     m = [re.match(r"OpDecorate (%\S+) BuiltIn SubgroupId$", l) for l in lines]

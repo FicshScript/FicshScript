@@ -559,6 +559,12 @@ Selected `-O2` report lines for this source at `e614d16`:
 
 Look first for spills, scratch/local storage, strided accesses and shared bank warnings. `est_occ` is a compiler estimate. In AMD listings, `// mm:` annotates ordering, scope and address space; the HSACO verifier's `--listing` option can check the encoded instructions and memory model against the listing. In SASS listings `S` is the gap after issue; `WT` waits before operand access. Conservative double-precision issue spacing on several SMs trades scheduling freedom for correct dependent results.
 
+### Vulkan matrix kernels
+
+At `-O2` and `-O3`, Vulkan-only builds with the default checks can unroll a 16-step FP32 dot product like the one in [tiled SGEMM](../benchmarks/gpu/bench_sgemm.fsc). Look for `unrolled=1` in `--debug-gpu=report`. When the audit proves the tile indices in bounds, the 32 shared reads can use one branch between the barriers. Lanes that failed an earlier check still receive zero for each read. The multiply/add order is preserved. Bundling a native backend keeps the smaller loop in the shared IR.
+
+The Vulkan 1.0–1.3 software implementation of `@coop_mma_16x16x16_f16_f32` can reuse a B value across four output rows per lane for fixed groups of 16, 32 or 64 work-items, and two rows for 128. Dynamic and irregular groups compute one element at a time. Vulkan 1.4 uses cooperative matrix instructions. These optimizations trade larger SPIR-V modules and more live values for fewer branches or loads; measure on the intended driver.
+
 ### Reading native listings
 
 * Read-only, nonescaping slice and struct fields at constant offsets can be read directly from AMD kernel arguments or NVIDIA constant bank 0 / PTX `ld.param`. A write, a dynamic field offset, an unsupported alignment or an escaping address can require a private copy. Look at `scratch=` on AMD and `local=` on NVIDIA.

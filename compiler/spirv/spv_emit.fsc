@@ -3042,6 +3042,9 @@ fn spv_coop_store_f32(ctx: *SpvEmitCtx, ptr_v_ir: i64, elem_idx_u32: i64, val_f3
     spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, p_id, val_f32, SPV_MA_ALIGNED | SPV_MA_NON_PRIVATE, 4)
 }
 
+// Limit live accumulators and code growth when the driver unrolls the k loop.
+const SPV_COOP_MAX_ROWS = 4
+
 fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i64) {
     let m = ctx.m
     let tc = ctx.tc
@@ -3109,15 +3112,26 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
         return
     }
 
-    // Portable Vulkan 1.0..1.3 fallback loop: idx = local_linear_id; while idx < 256 { ...; idx += wg_tot }
+    // Portable Vulkan 1.0..1.3 fallback. When a lane's next output is
+    // in the same column, accumulate several rows with one B load per k.
+    // Only batch complete sets of rows: the loop needs no tail mask and
+    // each lane still owns exactly the same elements (including for C == D).
     let wg_x = g_funcs[ctx.fi].gpu_wg_x
     let wg_y = g_funcs[ctx.fi].gpu_wg_y
     let wg_z = g_funcs[ctx.fi].gpu_wg_z
     var wgt_id: i64 = 0
+    var rows = 1
+    var row_step = 0
     if wg_x > 0 {
         var wy = wg_y; if wy <= 0 { wy = 1 }
         var wz = wg_z; if wz <= 0 { wz = 1 }
-        wgt_id = spv_const_u32(tc, wg_x * wy * wz)
+        let lanes = wg_x * wy * wz
+        if g_opt_level >= 2 && g_opt_size == 0 && lanes % 16 == 0 && 256 % lanes == 0 {
+            rows = 256 / lanes
+            if rows > SPV_COOP_MAX_ROWS { rows = SPV_COOP_MAX_ROWS }
+            row_step = lanes / 16
+        }
+        wgt_id = spv_const_u32(tc, lanes * rows)
     } else {
         spv_ensure_wg_spec_consts(tc)
         let wxy = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_MUL, u32_t, wxy, tc.spec_wg_x, tc.spec_wg_y)
@@ -3157,9 +3171,23 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
     ctx.cur_spv_lbl = l_body
     let row = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, row, idx_phi, spv_const_u32(tc, 4))
     let col = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_BITWISE_AND, u32_t, col, idx_phi, spv_const_u32(tc, 15))
-    let rstride = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_MUL, u32_t, rstride, row, stride_id)
-    let cd_idx = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, cd_idx, rstride, col)
-    let acc_init = spv_coop_load_elem(ctx, inst.aux, cd_idx, TID_F32)
+    var rstride: [SPV_COOP_MAX_ROWS]i64
+    var cd_idx: [SPV_COOP_MAX_ROWS]i64
+    var acc_init: [SPV_COOP_MAX_ROWS]i64
+    var acc_phi: [SPV_COOP_MAX_ROWS]i64
+    var acc_next: [SPV_COOP_MAX_ROWS]i64
+    for r in 0..rows {
+        var row_id = row
+        if r > 0 {
+            row_id = spv_alloc_id(m)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, row_id, row, spv_const_u32(tc, r * row_step))
+        }
+        rstride[r] = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_MUL, u32_t, rstride[r], row_id, stride_id)
+        cd_idx[r] = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, cd_idx[r], rstride[r], col)
+        acc_init[r] = spv_coop_load_elem(ctx, inst.aux, cd_idx[r], TID_F32)
+    }
     // a C buffer picked at run time (Vulkan 1.0/1.1) splits l_body: the k-loop phis name the block that branches
     let body_end = ctx.cur_spv_lbl
     spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, l_khdr)
@@ -3167,32 +3195,37 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
     spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_khdr)
     ctx.cur_spv_lbl = l_khdr
     let k_phi = spv_alloc_id(m); let k_next = spv_alloc_id(m)
-    let acc_phi = spv_alloc_id(m); let acc_next = spv_alloc_id(m)
     spv_op(&m.sec_fndef, SPV_OP_PHI, 7)
     spv_u32(&m.sec_fndef, u32_t); spv_u32(&m.sec_fndef, k_phi)
     spv_u32(&m.sec_fndef, spv_const_u32(tc, 0)); spv_u32(&m.sec_fndef, body_end)
     spv_u32(&m.sec_fndef, k_next); spv_u32(&m.sec_fndef, l_kcnt)
-    spv_op(&m.sec_fndef, SPV_OP_PHI, 7)
-    spv_u32(&m.sec_fndef, f32_t); spv_u32(&m.sec_fndef, acc_phi)
-    spv_u32(&m.sec_fndef, acc_init); spv_u32(&m.sec_fndef, body_end)
-    spv_u32(&m.sec_fndef, acc_next); spv_u32(&m.sec_fndef, l_kcnt)
+    for r in 0..rows {
+        acc_phi[r] = spv_alloc_id(m); acc_next[r] = spv_alloc_id(m)
+        spv_op(&m.sec_fndef, SPV_OP_PHI, 7)
+        spv_u32(&m.sec_fndef, f32_t); spv_u32(&m.sec_fndef, acc_phi[r])
+        spv_u32(&m.sec_fndef, acc_init[r]); spv_u32(&m.sec_fndef, body_end)
+        spv_u32(&m.sec_fndef, acc_next[r]); spv_u32(&m.sec_fndef, l_kcnt)
+    }
     let k_go = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_U_LESS_THAN, bt, k_go, k_phi, spv_const_u32(tc, 16))
     spv_emit_op3(&m.sec_fndef, SPV_OP_LOOP_MERGE, l_stor, l_kcnt, 0)
     spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, k_go, l_kbod, l_stor)
 
     spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_kbod)
     ctx.cur_spv_lbl = l_kbod
-    let a_idx = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, a_idx, rstride, k_phi)
-    let h_a = spv_coop_load_elem(ctx, inst.a, a_idx, TID_U16)
-    let f_a = spv_f16_to_f32_val(ctx, h_a, true, glsl_id)
     let k_str = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_MUL, u32_t, k_str, k_phi, stride_id)
     let b_idx = spv_alloc_id(m); spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, b_idx, k_str, col)
     let h_b = spv_coop_load_elem(ctx, inst.b, b_idx, TID_U16)
     let f_b = spv_f16_to_f32_val(ctx, h_b, true, glsl_id)
-    spv_op(&m.sec_fndef, SPV_OP_EXT_INST, 8)
-    spv_u32(&m.sec_fndef, f32_t); spv_u32(&m.sec_fndef, acc_next)
-    spv_u32(&m.sec_fndef, glsl_id); spv_u32(&m.sec_fndef, GLSL_FMA)
-    spv_u32(&m.sec_fndef, f_a); spv_u32(&m.sec_fndef, f_b); spv_u32(&m.sec_fndef, acc_phi)
+    for r in 0..rows {
+        let a_idx = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_I_ADD, u32_t, a_idx, rstride[r], k_phi)
+        let h_a = spv_coop_load_elem(ctx, inst.a, a_idx, TID_U16)
+        let f_a = spv_f16_to_f32_val(ctx, h_a, true, glsl_id)
+        spv_op(&m.sec_fndef, SPV_OP_EXT_INST, 8)
+        spv_u32(&m.sec_fndef, f32_t); spv_u32(&m.sec_fndef, acc_next[r])
+        spv_u32(&m.sec_fndef, glsl_id); spv_u32(&m.sec_fndef, GLSL_FMA)
+        spv_u32(&m.sec_fndef, f_a); spv_u32(&m.sec_fndef, f_b); spv_u32(&m.sec_fndef, acc_phi[r])
+    }
     spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, l_kcnt)
 
     spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_kcnt)
@@ -3202,7 +3235,9 @@ fn spv_emit_coop_mma(ctx: *SpvEmitCtx, inst: *IRInst, done_lbl: i64, glsl_id: i6
 
     spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_stor)
     ctx.cur_spv_lbl = l_stor
-    spv_coop_store_f32(ctx, ctx.coop_d_ptr_v, cd_idx, acc_phi)
+    for r in 0..rows {
+        spv_coop_store_f32(ctx, ctx.coop_d_ptr_v, cd_idx[r], acc_phi[r])
+    }
     spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, l_next)
 
     spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, l_next)
@@ -3654,6 +3689,68 @@ fn spv_is_clean(ctx: *SpvEmitCtx) -> i64 {
     return ok
 }
 
+// Share a poison test across independent tile reads in one basic block.
+// Only cross constants, elided checks and FP arithmetic: none can produce
+// a shared address or change the poison flag. Leave the arithmetic in place
+// so failed lanes still compute with zero inputs, in the original order.
+const SPV_SHARED_READ_BATCH = 32 // Two operands per step of a 16-wide dot.
+
+fn spv_guarded_load_span(first: *IRInst, remaining: i64) -> i64 {
+    if g_opt_level < 2 || g_opt_size != 0 || first.imm != AS_SHARED || first.tid != TID_F32 { return 1 }
+    var span = 1
+    var count = 1
+    for i in 1..remaining {
+        let ins = &first[i]
+        let op = ins.op
+        if op == IROp.Nop || op == IROp.ConstI || op == IROp.ConstF ||
+           op == IROp.FMul || op == IROp.FAdd || (op == IROp.BoundsTrap && !spv_is_active_trap(ins)) { continue }
+        if op != IROp.GpuLoadAS || ins.imm != AS_SHARED || ins.tid != TID_F32 ||
+           !spv_needs_poison_guard(true, ins) { break }
+        span = i + 1
+        count += 1
+        if count == SPV_SHARED_READ_BATCH { break }
+    }
+    return span
+}
+
+fn spv_emit_guarded_loads(ctx: *SpvEmitCtx, first: *IRInst, span: i64, done: i64) {
+    let m = ctx.m
+    let tc = ctx.tc
+    let check = ctx.cur_spv_lbl
+    let go = spv_alloc_id(m)
+    let ok = spv_is_clean(ctx)
+    spv_emit_op2(&m.sec_fndef, SPV_OP_SELECTION_MERGE, done, 0)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, ok, go, done)
+    spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, go)
+    ctx.cur_spv_lbl = go
+    var loaded: [SPV_SHARED_READ_BATCH]i64
+    var n = 0
+    for i in 0..span {
+        let ins = &first[i]
+        if ins.op != IROp.GpuLoadAS { continue }
+        if (ins.imm & 15) == AS_SHARED { loaded[n] = spv_load_shared(ctx, ins.a, ins.tid) }
+        else { loaded[n] = spv_load_fn_or_psb(ctx, ins.a, 0, ins.tid, 0) }
+        n += 1
+    }
+    // A dynamic SSBO binding (Vulkan 1.0/1.1) splits go; name the actual predecessor.
+    let go_end = ctx.cur_spv_lbl
+    spv_emit_op1(&m.sec_fndef, SPV_OP_BRANCH, done)
+    spv_emit_op1(&m.sec_fndef, SPV_OP_LABEL, done)
+    ctx.cur_spv_lbl = done
+    n = 0
+    for i in 0..span {
+        let ins = &first[i]
+        if ins.op != IROp.GpuLoadAS { continue }
+        let dty = spv_ty(tc, ins.tid, 0)
+        let zv = spv_zero_const(tc, ins.tid)
+        spv_op(&m.sec_fndef, SPV_OP_PHI, 7)
+        spv_u32(&m.sec_fndef, dty); spv_u32(&m.sec_fndef, ctx.vreg_spv[ins.dst])
+        spv_u32(&m.sec_fndef, loaded[n]); spv_u32(&m.sec_fndef, go_end)
+        spv_u32(&m.sec_fndef, zv); spv_u32(&m.sec_fndef, check)
+        n += 1
+    }
+}
+
 fn spv_ssbo_inst_splits(ctx: *SpvEmitCtx, has_poison: bool, inst: *IRInst) -> i64 {
     if ctx.has_traps != 0 && spv_is_active_trap(inst) { return 1 }
     if spv_needs_poison_guard(has_poison, inst) || spv_copy_guard(ctx, has_poison, inst) { return 1 }
@@ -3864,8 +3961,11 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         var k = g_gcfg_bb_start[b]
         let ke = g_gcfg_bb_end[b]
         while k < ke {
-            t_c += spv_ssbo_inst_splits(&ctx, has_poison, &g_ir[start + k])
-            k += 1
+            let ins = &g_ir[start + k]
+            t_c += spv_ssbo_inst_splits(&ctx, has_poison, ins)
+            if ins.op == IROp.GpuLoadAS && spv_needs_poison_guard(has_poison, ins) {
+                k += spv_guarded_load_span(ins, ke - k)
+            } else { k += 1 }
         }
         ctx.bb_trap_off[b] = ctx.trap_ok_total
         ctx.bb_trap_cnt[b] = t_c
@@ -4125,6 +4225,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         }
         var dead_merge: i64 = 0
         var trap_cursor: i64 = 0
+        var loaded_until = 0
         var hdr_split_done: bool = false
         let need_hdr_split = (g_gcfg_loop_is_hdr[b] != 0u8 && ctx.bb_trap_cnt[b] > 0)
 
@@ -4551,6 +4652,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
             }
 
             if op == IROp.Load || op == IROp.GpuLoadAS {
+                if k < loaded_until { k += 1; continue }
                 if op == IROp.GpuLoadAS && (inst.imm & 15) == AS_PRIVATE && ctx.vloc_is_local[inst.a] == 0u8 && ctx.vloc_is_priv[inst.a] == 0u8 {
                     spv_die(&ctx, "cannot resolve this private memory access on Vulkan targets")
                 }
@@ -4559,32 +4661,11 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
                 let is_sh = (op == IROp.GpuLoadAS && (inst.imm & 15) == AS_SHARED)
                 let need_guard = spv_needs_poison_guard(has_poison, inst)
                 if need_guard {
-                    let l_chk = spv_alloc_id(&mod); let l_go = spv_alloc_id(&mod)
                     let l_done = ctx.trap_ok_lbls[ctx.bb_trap_off[b] + trap_cursor]
                     trap_cursor += 1
-                    spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, l_chk)
-                    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, l_chk)
-                    ctx.cur_spv_lbl = l_chk
-                    let pv = spv_alloc_id(&mod); spv_emit_op3(&mod.sec_fndef, SPV_OP_LOAD, spv_ty_u32(&tc), pv, ctx.trap_poison_var)
-                    let ok = spv_alloc_id(&mod); spv_emit_op4(&mod.sec_fndef, SPV_OP_I_EQUAL, spv_ty_bool(&tc), ok, pv, spv_const_u32(&tc, 0))
-                    spv_emit_op2(&mod.sec_fndef, SPV_OP_SELECTION_MERGE, l_done, 0)
-                    spv_emit_op3(&mod.sec_fndef, SPV_OP_BRANCH_CONDITIONAL, ok, l_go, l_done)
-                    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, l_go)
-                    ctx.cur_spv_lbl = l_go
-                    var loaded: i64 = 0
-                    if is_sh { loaded = spv_load_shared(&ctx, inst.a, inst.tid) }
-                    else     { loaded = spv_load_fn_or_psb(&ctx, inst.a, disp, inst.tid, 0) }
-                    // a buffer picked at run time (Vulkan 1.0/1.1) splits l_go: the phi names the block that branches
-                    let go_end = ctx.cur_spv_lbl
-                    spv_emit_op1(&mod.sec_fndef, SPV_OP_BRANCH, l_done)
-                    spv_emit_op1(&mod.sec_fndef, SPV_OP_LABEL, l_done)
-                    ctx.cur_spv_lbl = l_done
-                    let dty = spv_ty(&tc, inst.tid, 0)
-                    let zv  = spv_zero_const(&tc, inst.tid)
-                    spv_op(&mod.sec_fndef, SPV_OP_PHI, 7)
-                    spv_u32(&mod.sec_fndef, dty); spv_u32(&mod.sec_fndef, ctx.vreg_spv[inst.dst])
-                    spv_u32(&mod.sec_fndef, loaded); spv_u32(&mod.sec_fndef, go_end)
-                    spv_u32(&mod.sec_fndef, zv); spv_u32(&mod.sec_fndef, l_chk)
+                    let span = spv_guarded_load_span(inst, ke - k)
+                    spv_emit_guarded_loads(&ctx, inst, span, l_done)
+                    loaded_until = k + span
                 } else {
                     var sw_done: i64 = 0
                     if !is_sh && spv_ssbo_inst_splits(&ctx, has_poison, inst) != 0 {
