@@ -12,6 +12,8 @@ import core.config
 import ir.types
 import ir.ir_defs
 import ir.ir_builder
+import audit.state as audit_state
+import audit.domain
 import mem_rt.state as mem_rt_state
 import opt.common
 import opt.sroa_mem2reg
@@ -239,6 +241,20 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
     let bt_out    = &g_omc_bt_out[0]
     let bt_gen    = &g_omc_bt_gen[0]
     let bt_kill   = &g_omc_bt_kill[0]
+    let mcp_base  = &g_omc_mcp_base[0]
+    let mcp_pbase = &g_omc_mcp_pbase[0]
+    let mcp_off   = &g_omc_mcp_off[0]
+    let mcp_sz    = &g_omc_mcp_sz[0]
+    let mcp_wr    = &g_omc_mcp_wr[0]
+    let mcp_stk   = &g_omc_mcp_stk[0]
+    var mcp_cnt: i64 = 0
+    var use_cfg_mc: bool = false
+    let mcp_in    = &g_omc_mcp_in[0]
+    let mcp_out   = &g_omc_mcp_out[0]
+    let mcp_gen   = &g_omc_mcp_gen[0]
+    let mcp_kill  = &g_omc_mcp_kill[0]
+    let macc_in   = &g_omc_macc_in[0]
+    let no_uninit = ((g_san_flags & SAN_UNINIT) == 0)
     let bb_start  = &g_omc_bb_start[0]
     let bb_end    = &g_omc_bb_end[0]
     let bb_in     = &g_omc_bb_in[0]
@@ -291,10 +307,52 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                     btp_bc[btp_cnt] = nbc
                     btp_cnt += 1
                 }
+            } else if (op == IROp.MemCheck || op == IROp.ProvCheck) && g_mem_mode >= 2 && inst.a >= 0 {
+                let c_stk = (inst.aux >> 29) & 1
+                var c_chk = inst.a
+                var c_pb: i64 = -1
+                if op == IROp.ProvCheck {
+                    if (g_san_flags & SAN_PROVENANCE) == 0 && inst.a == inst.b && inst.imm > 0 && c_stk == 0 {
+                        c_chk = inst.a; c_pb = -1
+                    } else {
+                        c_chk = inst.b; c_pb = inst.a
+                    }
+                }
+                if c_chk >= 0 {
+                    var c_bv = c_chk
+                    var c_ov: i64 = 0
+                    if g_mc_base[c_chk] >= 0 {
+                        let cb0 = g_mc_base[c_chk]
+                        if g_opt_def_cnt[cb0] == 0 || (g_opt_def_cnt[cb0] == 1 && g_opt_def_idx[cb0] < first_lbl) {
+                            c_bv = cb0; c_ov = g_mc_off[c_chk]
+                        }
+                    }
+                    let c_wr = (inst.aux >> 30) & 1
+                    var c_eff_wr = c_wr
+                    if no_uninit { c_eff_wr = 0 }
+                    var seen_m: bool = false
+                    var t: i64 = 0
+                    while t < mcp_cnt {
+                        if mcp_base[t] == c_bv && mcp_pbase[t] == c_pb && mcp_off[t] == c_ov &&
+                           mcp_sz[t] == inst.imm && mcp_wr[t] == c_eff_wr && mcp_stk[t] == c_stk {
+                            seen_m = true; break
+                        }
+                        t += 1
+                    }
+                    if !seen_m && mcp_cnt < 60 {
+                        mcp_base[mcp_cnt] = c_bv
+                        mcp_pbase[mcp_cnt] = c_pb
+                        mcp_off[mcp_cnt] = c_ov
+                        mcp_sz[mcp_cnt] = inst.imm
+                        mcp_wr[mcp_cnt] = c_eff_wr
+                        mcp_stk[mcp_cnt] = c_stk
+                        mcp_cnt += 1
+                    }
+                }
             }
             i += 1
         }
-        if nt_cnt > 0 || btp_cnt > 0 {
+        if nt_cnt > 0 || btp_cnt > 0 || mcp_cnt > 0 {
             var li: i64 = 0
             while li < lcnt { lbl_bb[li] = -1; li += 1 }
             // Split basic blocks at Label and right after Jmp/BrZ/BrNZ/Ret
@@ -351,12 +409,15 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                         t0 += 1
                     }
                 }
+                let all_mmask: i64 = (1 << mcp_cnt) - 1
                 var b: i64 = 0
                 while b < bb_cnt {
                     var gen: i64 = 0
                     var kill: i64 = 0
                     var bgen: i64 = 0
                     var bkill: i64 = 0
+                    var mgen: i64 = 0
+                    var mkill: i64 = 0
                     var last_op: i64 = IROp.Nop
                     var last_imm: i64 = -1
                     var last_a: i64 = -1
@@ -369,6 +430,15 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                             last_op = op
                             last_imm = inst.imm
                             last_a = inst.a
+                            if mcp_cnt > 0 && (op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
+                               op == IROp.Asm || (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+                               (op > IROp.MemCheckRange && op <= IROp.RaceCheck && op != IROp.CfiCheck)) {
+                                if !(op == IROp.Call && g_ma_prog_mt == 0 && g_emit_shared == 0 && g_mem_audit != 0 &&
+                                     g_rt_mt_mru == 0 && !ma_call_may_free(inst) && !ma_call_may_clr(inst)) {
+                                    mgen = 0
+                                    mkill = all_mmask
+                                }
+                            }
                             if (op == IROp.NullTrap || op == IROp.CfiCheck) && inst.a >= 0 && nt_cnt > 0 {
                                 let bit = g_lp_def[inst.a]
                                 if bit != 0 {
@@ -392,6 +462,42 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                                     }
                                     t += 1
                                 }
+                            } else if (op == IROp.MemCheck || op == IROp.ProvCheck) && mcp_cnt > 0 && inst.a >= 0 {
+                                let c_stk = (inst.aux >> 29) & 1
+                                var c_chk = inst.a
+                                var c_pb: i64 = -1
+                                if op == IROp.ProvCheck {
+                                    if (g_san_flags & SAN_PROVENANCE) == 0 && inst.a == inst.b && inst.imm > 0 && c_stk == 0 {
+                                        c_chk = inst.a; c_pb = -1
+                                    } else {
+                                        c_chk = inst.b; c_pb = inst.a
+                                    }
+                                }
+                                if c_chk >= 0 {
+                                    var c_bv = c_chk
+                                    var c_ov: i64 = 0
+                                    if g_mc_base[c_chk] >= 0 {
+                                        let cb0 = g_mc_base[c_chk]
+                                        if g_opt_def_cnt[cb0] == 0 || (g_opt_def_cnt[cb0] == 1 && g_opt_def_idx[cb0] < first_lbl) {
+                                            c_bv = cb0; c_ov = g_mc_off[c_chk]
+                                        }
+                                    }
+                                    let c_wr = (inst.aux >> 30) & 1
+                                    let c_sz = inst.imm
+                                    var t: i64 = 0
+                                    while t < mcp_cnt {
+                                        if mcp_base[t] == c_bv && mcp_stk[t] == c_stk &&
+                                           (mcp_pbase[t] == c_pb || (c_stk == 0 && c_pb == c_bv && mcp_pbase[t] < 0 && mcp_off[t] == 0)) &&
+                                           (no_uninit || c_wr == 0 || mcp_wr[t] == 1) &&
+                                           ((mcp_sz[t] > 0 && mcp_off[t] >= c_ov && (mcp_off[t] + mcp_sz[t]) <= (c_ov + c_sz)) ||
+                                            (mcp_sz[t] == 0 && ((c_sz == 0 && mcp_off[t] == c_ov) || (c_sz > 0 && mcp_off[t] >= c_ov && mcp_off[t] < (c_ov + c_sz))))) {
+                                            let bit: i64 = 1 << t
+                                            mgen = mgen | bit
+                                            mkill = mkill & (bit ^ (-1))
+                                        }
+                                        t += 1
+                                    }
+                                }
                             } else if inst_has_vreg_dst(op) && inst.dst >= 0 {
                                 let dv_k = inst.dst
                                 if nt_cnt > 0 {
@@ -408,6 +514,17 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                                         bkill = bkill | bmask
                                     }
                                 }
+                                if mcp_cnt > 0 {
+                                    var t: i64 = 0
+                                    while t < mcp_cnt {
+                                        if mcp_base[t] == dv_k || mcp_pbase[t] == dv_k {
+                                            let bit: i64 = 1 << t
+                                            mgen = mgen & (bit ^ (-1))
+                                            mkill = mkill | bit
+                                        }
+                                        t += 1
+                                    }
+                                }
                             }
                         }
                         k += 1
@@ -416,6 +533,8 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                     bb_kill[b] = kill
                     bt_gen[b] = bgen
                     bt_kill[b] = bkill
+                    mcp_gen[b] = mgen
+                    mcp_kill[b] = mkill
                     bb_e0_gen[b] = 0
                     bb_e1_gen[b] = 0
                     bb_s0[b] = -1
@@ -481,6 +600,8 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                 bb_out[0] = bb_gen[0]
                 bt_in[0] = 0
                 bt_out[0] = bt_gen[0]
+                mcp_in[0] = 0
+                mcp_out[0] = mcp_gen[0]
                 bb_reach[0] = 1
                 b = 1
                 while b < bb_cnt {
@@ -488,6 +609,8 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                     bb_out[b] = all_mask
                     bt_in[b] = all_bmask
                     bt_out[b] = all_bmask
+                    mcp_in[b] = all_mmask
+                    mcp_out[b] = all_mmask
                     bb_reach[b] = 0
                     b += 1
                 }
@@ -502,6 +625,7 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                     while b < bb_cnt {
                         acc_in[b] = all_mask
                         bacc_in[b] = all_bmask
+                        macc_in[b] = all_mmask
                         has_p[b] = 0u8
                         b += 1
                     }
@@ -512,12 +636,14 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                             if s0 > 0 && s0 < bb_cnt {
                                 acc_in[s0] = acc_in[s0] & (bb_out[p] | bb_e0_gen[p])
                                 bacc_in[s0] = bacc_in[s0] & bt_out[p]
+                                macc_in[s0] = macc_in[s0] & mcp_out[p]
                                 has_p[s0] = 1u8
                             }
                             let s1 = bb_s1[p]
                             if s1 > 0 && s1 < bb_cnt {
                                 acc_in[s1] = acc_in[s1] & (bb_out[p] | bb_e1_gen[p])
                                 bacc_in[s1] = bacc_in[s1] & bt_out[p]
+                                macc_in[s1] = macc_in[s1] & mcp_out[p]
                                 has_p[s1] = 1u8
                             }
                         }
@@ -528,15 +654,20 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                         if has_p[b] != 0u8 {
                             let acc = acc_in[b]
                             let bacc = bacc_in[b]
+                            let macc = macc_in[b]
                             let nout = (acc & (all_mask ^ bb_kill[b])) | bb_gen[b]
                             let nbout = (bacc & (all_bmask ^ bt_kill[b])) | bt_gen[b]
+                            let nmout = (macc & (all_mmask ^ mcp_kill[b])) | mcp_gen[b]
                             if bb_reach[b] == 0 || bb_in[b] != acc || bb_out[b] != nout ||
-                               bt_in[b] != bacc || bt_out[b] != nbout {
+                               bt_in[b] != bacc || bt_out[b] != nbout ||
+                               mcp_in[b] != macc || mcp_out[b] != nmout {
                                 bb_reach[b] = 1
                                 bb_in[b] = acc
                                 bb_out[b] = nout
                                 bt_in[b] = bacc
                                 bt_out[b] = nbout
+                                mcp_in[b] = macc
+                                mcp_out[b] = nmout
                                 df_chg = 1
                             }
                         }
@@ -547,11 +678,12 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                 }
                 b = 0
                 while b < bb_cnt {
-                    if !df_conv || bb_reach[b] == 0 { bb_in[b] = 0; bt_in[b] = 0 }
+                    if !df_conv || bb_reach[b] == 0 { bb_in[b] = 0; bt_in[b] = 0; mcp_in[b] = 0 }
                     b += 1
                 }
                 if nt_cnt > 0 { use_cfg_nn = true }
                 if btp_cnt > 0 { use_cfg_bt = true }
+                if mcp_cnt > 0 { use_cfg_mc = true }
             }
         }
     }
@@ -579,6 +711,7 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
     var cfi_sig: [8]i64
     var cfi_cnt: i64 = 0
     var cur_bt_mask: i64 = 0
+    var cur_mc_mask: i64 = 0
     let mc_idx      = &g_omc_mc_idx[0]
     let mc_base     = &g_omc_mc_base[0]
     let mc_pbase    = &g_omc_mc_pbase[0]  // -1 for MemCheck, prov base vreg for ProvCheck
@@ -610,7 +743,7 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
 
     i = 0
     while i < cnt {
-        if use_cfg_nn || use_cfg_bt {
+        if use_cfg_nn || use_cfg_bt || use_cfg_mc {
             while cur_bb_idx + 1 < bb_cnt && i >= bb_start[cur_bb_idx + 1] {
                 cur_bb_idx += 1
             }
@@ -636,6 +769,9 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                 }
                 if use_cfg_bt {
                     cur_bt_mask = bt_in[cur_bb_idx]
+                }
+                if use_cfg_mc {
+                    cur_mc_mask = mcp_in[cur_bb_idx]
                 }
             }
         }
@@ -681,11 +817,26 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
             continue
         }
         if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
-           (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
+           op == IROp.Asm || (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
            (op > IROp.MemCheckRange && op <= IROp.RaceCheck && op != IROp.CfiCheck) {
-            mc_cnt = 0
-            mr_cnt = 0
-            bba_cnt = 0
+            if op == IROp.Call && g_ma_prog_mt == 0 && g_emit_shared == 0 && g_mem_audit != 0 &&
+               g_rt_mt_mru == 0 && !ma_call_may_free(inst) && !ma_call_may_clr(inst) {
+                // Proven single-threaded non-freeing/non-clearing call: live/inbounds/init facts remain valid
+                // for exact subsumption, while forbidding span widening across the call!
+                var ck_k: i64 = 0
+                while ck_k < mc_cnt {
+                    mc_br[ck_k] = 1
+                    mc_saw_rd[ck_k] = 1
+                    mc_saw_wr[ck_k] = 1
+                    ck_k += 1
+                }
+                bba_cnt = 0
+            } else {
+                mc_cnt = 0
+                mr_cnt = 0
+                bba_cnt = 0
+                cur_mc_mask = 0
+            }
             var bk: i64 = 0
             while bk < bt_cnt { bt_canm[bk] = 0; bk += 1 }
         }
@@ -1215,9 +1366,49 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                 }
                 let sz_v = inst.imm
                 let cur_wr = (inst.aux >> 30) & 1
+                // Local stack-slot constant-bounds tautology elision (post-inlining/SROA):
+                // A LeaLocal(s) slot in `fi` is always live for the entire frame, has exact size slot_sz,
+                // and stack memory carries no runtime uninit tracking. Any MemCheck(LeaLocal(s)+off, sz)
+                // or ProvCheck(LeaLocal(s), LeaLocal(s)+off, sz) with 0 <= off && off+sz <= slot_sz is 100% safe!
+                if g_mem_no_proof_elision == 0 && base_v >= 0 && off_v >= 0 && sz_v >= 0 &&
+                   g_opt_def_cnt[base_v] == 1 && g_opt_def_idx[base_v] >= 0 &&
+                   (op == IROp.MemCheck || (op == IROp.ProvCheck && prov_b == base_v)) {
+                    let bdi_sl = &g_ir[start + g_opt_def_idx[base_v]]
+                    if bdi_sl.op == IROp.LeaLocal && bdi_sl.imm >= 0 && bdi_sl.imm < g_funcs[fi].slot_count {
+                        let sl_sz = type_sizeof(g_all_slots[g_funcs[fi].slot_start + bdi_sl.imm].type_id)
+                        if sl_sz > 0 && off_v + sz_v <= sl_sz {
+                            inst.op = IROp.Nop
+                            inst.a = -1
+                            inst.b = -1
+                            inst.proof = 0
+                            changed += 1
+                            g_stat_memchk_comb += 1
+                            i += 1
+                            continue
+                        }
+                    }
+                }
                 var combined: bool = false
+                // 0. Cross-BB CFG must-dominance subsumption (MemCheck/ProvCheck)
+                if use_cfg_mc && cur_mc_mask != 0 {
+                    var mt: i64 = 0
+                    while mt < mcp_cnt {
+                        if (cur_mc_mask & (1 << mt)) != 0 && mcp_base[mt] == base_v && mcp_stk[mt] == cur_stk &&
+                           (mcp_pbase[mt] == prov_b || (cur_stk == 0 && mcp_pbase[mt] == base_v && prov_b < 0 && off_v == 0)) &&
+                           (no_uninit || mcp_wr[mt] == 0 || cur_wr == 1) {
+                            let eo = mcp_off[mt]
+                            let es = mcp_sz[mt]
+                            if (sz_v > 0 && off_v >= eo && (off_v + sz_v) <= (eo + es)) ||
+                               (sz_v == 0 && ((es == 0 && off_v == eo) || (es > 0 && off_v >= eo && off_v < (eo + es)))) {
+                                combined = true
+                                break
+                            }
+                        }
+                        mt += 1
+                    }
+                }
                 var k: i64 = 0
-                while k < mc_cnt {
+                while !combined && k < mc_cnt {
                     let cur_is_pbh = ((inst.proof & PRF_PB_HINT) != 0 || ((inst.aux >> 31) & 1) != 0)
                     let ex_is_pbh  = ((g_ir[mc_idx[k]].proof & PRF_PB_HINT) != 0 || ((g_ir[mc_idx[k]].aux >> 31) & 1) != 0)
                     let strict_m0_p = (cur_stk == 0 && mc_pbase[k] < 0 && mc_off[k] == 0 && prov_b == base_v && ((g_san_flags & SAN_PROVENANCE) != 0 || cur_is_pbh))
@@ -1226,7 +1417,7 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                         let eo = mc_off[k]
                         let es = mc_sz[k]
                         // 1. Exact subsumption (valid across EBB fallthrough branches too)
-                        if (mc_wr[k] == 0 || cur_wr == 1) &&
+                        if (no_uninit || mc_wr[k] == 0 || cur_wr == 1) &&
                            ((sz_v > 0 && off_v >= eo && (off_v + sz_v) <= (eo + es)) ||
                             (sz_v == 0 && ((es == 0 && off_v == eo) || (es > 0 && off_v >= eo && off_v < (eo + es))))) {
                             if strict_m0_p && (g_san_flags & SAN_PROVENANCE) != 0 {
@@ -1245,7 +1436,7 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                         }
                         // 2. Same-BB span widening (strictly forbidden across branches, read-after-write, or write-after-read!)
                         var wr_ok: bool = true
-                        if cur_wr == 0 {
+                        if !no_uninit && cur_wr == 0 {
                             if mc_saw_wr[k] != 0 {
                                 wr_ok = false
                             } else if mc_wr_bm[k] != 0u64 && off_v >= 0 && off_v < 64 {
@@ -1258,10 +1449,13 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                                 if (mc_wr_bm[k] & cmask) != 0u64 { wr_ok = false }
                             }
                         }
-                        let can_widen = (mc_br[k] == 0 && mc_wr[k] == cur_wr && es > 0 && sz_v > 0 &&
-                                         !(cur_wr == 1 && mc_saw_rd[k] != 0) && wr_ok)
-                        if can_widen && off_v >= eo && off_v <= (eo + es) && (off_v + sz_v) <= (eo + 4096) {
-                            // Forward contiguous same-mode span merge in same basic block (no gap -> preserves exact init bitmap)
+                        let both_init = ((inst.proof & PRF_INIT) != 0 && (g_ir[mc_idx[k]].proof & PRF_INIT) != 0)
+                        let can_widen = (mc_br[k] == 0 && (no_uninit || mc_wr[k] == cur_wr) && es > 0 && sz_v > 0 &&
+                                         (no_uninit || !(cur_wr == 1 && mc_saw_rd[k] != 0)) && wr_ok)
+                        let can_hull  = (can_widen && mc_saw_trap[k] == 0 && (no_uninit || both_init))
+                        if ((can_widen && off_v >= eo && off_v <= (eo + es)) || (can_hull && off_v >= eo)) &&
+                           (off_v + sz_v) <= (eo + 4096) {
+                            // Forward same-mode span merge (contiguous, or convex-hull when !SAN_UNINIT/PRF_INIT & trap-free)
                             let nsz = (off_v + sz_v) - eo
                             mc_sz[k] = nsz
                             g_ir[mc_idx[k]].imm = nsz
@@ -1286,7 +1480,8 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                             combined = true
                             break
                         }
-                        if can_widen && off_v < eo && (off_v + sz_v) >= eo && (eo + es) <= (off_v + 4096) {
+                        if ((can_widen && off_v < eo && (off_v + sz_v) >= eo) || (can_hull && off_v < eo)) &&
+                           (eo + es) <= (off_v + 4096) {
                             if strict_p_m0 && op == IROp.MemCheck && g_ir[mc_idx[k]].op == IROp.ProvCheck {
                                 // Reverse-adjacent ProvCheck(base_v, base_v+eo, es) + MemCheck(base_v, sz_v)
                                 let nsz = (eo + es) - off_v
@@ -1368,6 +1563,19 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
                         mc_saw_trap[mc_cnt] = 0
                         mc_cnt += 1
                     }
+                    if use_cfg_mc {
+                        var mt: i64 = 0
+                        while mt < mcp_cnt {
+                            if mcp_base[mt] == base_v && mcp_stk[mt] == cur_stk &&
+                               (mcp_pbase[mt] == prov_b || (cur_stk == 0 && prov_b == base_v && mcp_pbase[mt] < 0 && mcp_off[mt] == 0)) &&
+                               (no_uninit || cur_wr == 0 || mcp_wr[mt] == 1) &&
+                               ((mcp_sz[mt] > 0 && mcp_off[mt] >= off_v && (mcp_off[mt] + mcp_sz[mt]) <= (off_v + sz_v)) ||
+                                (mcp_sz[mt] == 0 && ((sz_v == 0 && mcp_off[mt] == off_v) || (sz_v > 0 && mcp_off[mt] >= off_v && mcp_off[mt] < (off_v + sz_v))))) {
+                                cur_mc_mask = cur_mc_mask | (1 << mt)
+                            }
+                            mt += 1
+                        }
+                    }
                 }
             }
             if inst.op != IROp.Nop {
@@ -1395,6 +1603,15 @@ fn opt_mem_checks_fn_ex(fi: i64, have_du: bool) -> i64 {
             }
             if use_cfg_bt && cur_bt_mask != 0 && dv < vc {
                 cur_bt_mask = cur_bt_mask & ((g_opt_vpmask[dv] as i64) ^ (-1))
+            }
+            if use_cfg_mc && cur_mc_mask != 0 {
+                var mt: i64 = 0
+                while mt < mcp_cnt {
+                    if mcp_base[mt] == dv || mcp_pbase[mt] == dv {
+                        cur_mc_mask = cur_mc_mask & ((1 << mt) ^ (-1))
+                    }
+                    mt += 1
+                }
             }
             var k: i64 = 0
             while k < bt_cnt {
