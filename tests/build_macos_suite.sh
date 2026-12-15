@@ -36,6 +36,11 @@ for mode in strict provenance tsan full off; do
     ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=$mode tests/test_std_full.fsc -o "$OUT/test_std_arm64_${mode}"
 done
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_std_f64_print.fsc -o "$OUT/test_std_f64_print_arm64"
+for t in test_std_fs test_std_dynlib test_std_env test_std_process; do
+    for mode in fast strict; do
+        ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=$mode --mem-warnings-as-errors tests/${t}.fsc -o "$OUT/${t}_arm64_${mode}"
+    done
+done
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_ir_opts.fsc -o "$OUT/test_ir_opts_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_ra_pressure.fsc -o "$OUT/test_ra_pressure_arm64"
 ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast tests/test_lang_codegen_edges.fsc -o "$OUT/test_lang_codegen_edges_arm64"
@@ -165,6 +170,9 @@ EOF
 ./build/ficshc -O2 --target=x86_64-macos tests/test_std_full.fsc -o "$OUT/test_std_x64"
 ./build/ficshc -O2 --target=x86_64-macos tests/test_std_f64_print.fsc -o "$OUT/test_std_f64_print_x64"
 ./build/ficshc -O2 --target=x86_64-macos tests/test_ir_opts.fsc -o "$OUT/test_ir_opts_x64"
+for t in test_std_fs test_std_dynlib test_std_env test_std_process; do
+    ./build/ficshc -O2 --target=x86_64-macos --memory=fast --mem-warnings-as-errors tests/${t}.fsc -o "$OUT/${t}_x64"
+done
 ./build/ficshc -O2 --target=x86_64-macos --shared "$OUT/tmp_src/lib_mac.fsc" -o "$OUT/libficsh_x64.dylib"
 
 rm -rf "$OUT/tmp_src"

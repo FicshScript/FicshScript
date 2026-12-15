@@ -86,6 +86,11 @@ done
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_net_win64.fsc -o "$OUT/test_net_win64.exe"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_std_f64_print.fsc -o "$OUT/test_std_f64_print.exe"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_std_extended.fsc -o "$OUT/test_std_extended.exe"
+for t in test_std_fs test_std_dynlib test_std_env test_std_process; do
+    for mode in fast strict; do
+        ./build/ficshc -O2 --target=x86_64-windows --memory=$mode --mem-warnings-as-errors tests/${t}.fsc -o "$OUT/${t}_${mode}.exe"
+    done
+done
 
 # 3. Multithreading litmus & atomics/IRIW suite
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast tests/test_mt_litmus.fsc -o "$OUT/test_mt_litmus_fast.exe"

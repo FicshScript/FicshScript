@@ -287,6 +287,7 @@ if command -v wine >/dev/null 2>&1; then
 else
     echo "  (wine not installed; skipping Win64 runtime execution)"
 fi
+./tests/test_std_os_layers.sh ./build/ficshc
 
 echo ""
 echo "[9/14] Running multithreading tests (atomics, litmus, stress, hardening, TSan)..."
