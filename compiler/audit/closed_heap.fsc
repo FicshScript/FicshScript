@@ -723,6 +723,7 @@ fn co_verify_reader(fi: i64, s_tid: i64, si: i64, child_mask: u64, roles: *i64, 
     return ok
 }
 
+
 fn co_verify_owner(fi: i64, s_tid: i64, si: i64, child_mask: u64, roles: *i64, stamp: i64) -> bool {
     let f = &g_funcs[fi]
     let start = f.ir_start; let cnt = f.ir_count
@@ -936,5 +937,683 @@ fn co_verify_owner(fi: i64, s_tid: i64, si: i64, child_mask: u64, roles: *i64, s
         }
     }
     return ok
+}
+
+// --- Whole-Program Decoupled Closed-Type Spatial & Init Proofs (Phase 2B) ---
+// For any laid-out non-union struct S in a closed program (g_emit_shared == 0), proves that every
+// non-null value of type *S / *const S is the exact base (offset 0) of an allocation of size
+// sizeof(S) (from exact-size alloc/alloc_zeroed, LeaLocal(S), or LeaGlobal(S)), with no pointer
+// arithmetic producing *S, no unsafe casts to *S, and no type-punned overwrites of *S fields.
+//
+// Decouples spatial/init soundness from temporal ownership (so mutable, cyclic, or freed structs
+// like B-Tree nodes STILL get PRF_EXACT_BASE | PRF_INBOUNDS | PRF_SAME_OBJ [| PRF_INIT], collapsing
+// all field & bounds-checked embedded-array accesses into 1 temporal liveness check per base pointer!).
+// Furthermore, if S is strictly stack/global-only (zero heap allocs) and its pointer never escapes
+// upward/to memory/to threads, stamps PRF_LIVE as well (zero runtime checks).
+
+fn cs_ptr_struct_si(tid: i64) -> i64 {
+    if tid < 0 || tid >= g_type_cnt { return -1 }
+    if g_types[tid].kind != TypeKind.Ptr { return -1 }
+    let in_t = g_types[tid].inner
+    if in_t < 0 || in_t >= g_type_cnt || g_types[in_t].kind != TypeKind.Struct { return -1 }
+    let si = g_types[in_t].count
+    if si < 0 || si >= g_struct_cnt || g_structs[si].is_union != 0 || g_structs[si].laid_out == 0 { return -1 }
+    return si
+}
+
+fn cs_tid_disqualify_ptr_targets(tid: i64, cand_ok: *i64, depth: i64) {
+    if tid < 0 || tid >= g_type_cnt || depth > 5 { return }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr {
+        let si = cs_ptr_struct_si(tid)
+        if si >= 0 { cand_ok[si] = 0 }
+        cs_tid_disqualify_ptr_targets(g_types[tid].inner, cand_ok, depth + 1)
+    } else if k == TypeKind.Array || k == TypeKind.Slice {
+        cs_tid_disqualify_ptr_targets(g_types[tid].inner, cand_ok, depth + 1)
+    } else if k == TypeKind.Struct || k == TypeKind.Union {
+        let si = g_types[tid].count
+        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 {
+            let fs = g_structs[si].field_start; let fc = g_structs[si].field_count
+            var j: i64 = 0
+            while j < fc {
+                cs_tid_disqualify_ptr_targets(g_fields[fs + j].type_id, cand_ok, depth + 1)
+                j += 1
+            }
+        }
+    }
+}
+
+fn cs_tid_mark_escape(tid: i64, cand_esc: *i64, depth: i64) {
+    if tid < 0 || tid >= g_type_cnt || depth > 5 { return }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr {
+        let si = cs_ptr_struct_si(tid)
+        if si >= 0 { cand_esc[si] = 1 }
+        cs_tid_mark_escape(g_types[tid].inner, cand_esc, depth + 1)
+    } else if k == TypeKind.Array || k == TypeKind.Slice {
+        cs_tid_mark_escape(g_types[tid].inner, cand_esc, depth + 1)
+    } else if k == TypeKind.Struct || k == TypeKind.Union {
+        let si = g_types[tid].count
+        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 {
+            let fs = g_structs[si].field_start; let fc = g_structs[si].field_count
+            var j: i64 = 0
+            while j < fc {
+                cs_tid_mark_escape(g_fields[fs + j].type_id, cand_esc, depth + 1)
+                j += 1
+            }
+        }
+    }
+}
+
+fn cs_find_arr_field_at(si: i64, off: i64, out_len: *i64, out_esz: *i64) -> bool {
+    let fs = g_structs[si].field_start
+    let fc = g_structs[si].field_count
+    var j: i64 = 0
+    while j < fc {
+        if g_fields[fs + j].offset == off {
+            let ft = g_fields[fs + j].type_id
+            if ft >= 0 && ft < g_type_cnt && g_types[ft].kind == TypeKind.Array && g_types[ft].count > 0 {
+                let esz = type_sizeof(g_types[ft].inner)
+                let alen = g_types[ft].count
+                if esz > 0 && off + alen * esz <= g_structs[si].size {
+                    *out_len = alen
+                    *out_esz = esz
+                    return true
+                }
+            }
+        }
+        j += 1
+    }
+    return false
+}
+
+fn audit_closed_spatial_types() {
+    if g_mem_mode < 2 || g_emit_shared != 0 || g_audit_errors != 0 || g_ma_budget_fn_cnt != 0 { return }
+    if g_struct_cnt <= 0 || g_func_cnt <= 0 { return }
+
+    let cand_ok   = mmap_alloc_buf(g_struct_cnt, sizeof(i64)) as *i64
+    let cand_init = mmap_alloc_buf(g_struct_cnt, sizeof(i64)) as *i64
+    let cand_heap = mmap_alloc_buf(g_struct_cnt, sizeof(i64)) as *i64
+    let cand_esc  = mmap_alloc_buf(g_struct_cnt, sizeof(i64)) as *i64
+    if cand_ok == null || cand_init == null || cand_heap == null || cand_esc == null { return }
+
+    var n_cand: i64 = 0
+    var si: i64 = 0
+    while si < g_struct_cnt {
+        let st = &g_structs[si]
+        if st.laid_out != 0 && st.is_union == 0 && st.size > 0 && st.size <= 4096 &&
+           st.field_count > 0 && st.type_id >= 0 && st.type_id < g_type_cnt {
+            cand_ok[si] = 1
+            cand_init[si] = 1
+            cand_heap[si] = 0
+            cand_esc[si] = 0
+            n_cand += 1
+        } else {
+            cand_ok[si] = 0
+            cand_init[si] = 0
+            cand_heap[si] = 0
+            cand_esc[si] = 1
+        }
+        si += 1
+    }
+    if n_cand == 0 { return }
+
+    // Disqualify any *S stored in a Union; mark *S inside structs or globals as escaping (so no stack-only PRF_LIVE)
+    si = 0
+    while si < g_struct_cnt {
+        let st = &g_structs[si]
+        if st.laid_out != 0 {
+            let fs = st.field_start; let fc = st.field_count
+            var j: i64 = 0
+            while j < fc {
+                let ft = g_fields[fs + j].type_id
+                if st.is_union != 0 {
+                    cs_tid_disqualify_ptr_targets(ft, cand_ok, 0)
+                } else {
+                    cs_tid_mark_escape(ft, cand_esc, 0)
+                }
+                j += 1
+            }
+        }
+        si += 1
+    }
+    var gi: i64 = 0
+    while gi < g_global_cnt {
+        let gtid = g_globals[gi].type_id
+        cs_tid_mark_escape(gtid, cand_esc, 0)
+        // If global has non-zero rodata/init bytes containing a *S, disqualify S conservatively
+        if g_globals[gi].has_init != 0 {
+            cs_tid_disqualify_ptr_targets(gtid, cand_ok, 0)
+        }
+        gi += 1
+    }
+
+    // Check function signatures: exported, extern, addr_taken, or mem_suppress functions touching *S
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        let untrusted_sig = (f.defined == 0 || f.is_exported != 0 || f.mem_suppress != 0)
+        let indirect_sig  = (f.addr_taken != 0)
+        let mt_sig        = (g_ma_prog_has_spawn != 0 && (g_ma_fn_in_worker[fi] != 0 || g_ma_fn_has_spawn[fi] != 0))
+        if untrusted_sig || indirect_sig || mt_sig {
+            if untrusted_sig && f.is_runtime_fn == 0 {
+                cs_tid_disqualify_ptr_targets(f.ret_tid, cand_ok, 0)
+            } else {
+                cs_tid_mark_escape(f.ret_tid, cand_esc, 0)
+            }
+            var ps: i64 = 0
+            while ps < f.slot_count {
+                let sl = &g_all_slots[f.slot_start + ps]
+                if sl.is_param != 0 {
+                    if untrusted_sig && f.is_runtime_fn == 0 {
+                        cs_tid_disqualify_ptr_targets(sl.type_id, cand_ok, 0)
+                    } else {
+                        cs_tid_mark_escape(sl.type_id, cand_esc, 0)
+                    }
+                }
+                ps += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Pass 1: Whole-program verification across EVERY defined non-runtime function
+    fi = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined == 0 || f.is_runtime_fn != 0 || f.ir_count <= 0 || f.vreg_count <= 0 {
+            fi += 1; continue
+        }
+        let start = f.ir_start; let cnt = f.ir_count
+        let vc = f.vreg_count; let sstart = f.slot_start; let scnt = f.slot_count
+        let fn_mt = (g_ma_prog_has_spawn != 0 && (g_ma_fn_in_worker[fi] != 0 || g_ma_fn_has_spawn[fi] != 0))
+
+        ma_ensure_aux_cap(vc * 7)
+        let v_dcnt  = g_ma_aux_buf
+        let v_is_c  = g_ma_aux_buf + vc
+        let v_cval  = g_ma_aux_buf + vc * 2
+        let v_asz   = g_ma_aux_buf + vc * 3  // >0 if single-def direct alloc(const_sz)
+        let v_az    = g_ma_aux_buf + vc * 4  // 1 if zeroed alloc
+        let v_tid   = g_ma_aux_buf + vc * 5  // defining instruction's tid
+        let v_raws  = g_ma_aux_buf + vc * 6  // >=0 struct si if cast from *S -> raw ptr
+        var v: i64 = 0
+        while v < vc {
+            v_dcnt[v] = 0; v_is_c[v] = 0; v_cval[v] = 0
+            v_asz[v] = 0; v_az[v] = 0; v_tid[v] = -1; v_raws[v] = -1
+            v += 1
+        }
+
+        // Pre-scan single-def constants, tids, and direct const-size allocs
+        var parg_v: [16]i64
+        var parg_c: i64 = 0
+        var i: i64 = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Arg {
+                if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+            }
+            if inst.dst >= 0 && inst.dst < vc && inst_has_vreg_dst(op) {
+                let d = inst.dst
+                v_dcnt[d] += 1
+                if v_dcnt[d] == 1 {
+                    v_tid[d] = inst.tid
+                    if op == IROp.ConstI {
+                        v_is_c[d] = 1; v_cval[d] = inst.imm
+                    } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                        let cf = &g_funcs[inst.imm]
+                        let is_ha  = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc") ||
+                                     str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc")
+                        let is_haz = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc_zeroed") ||
+                                     str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc_zeroed")
+                        if (is_ha || is_haz) && parg_c >= 1 {
+                            let sv = parg_v[0]
+                            if sv >= 0 && sv < vc && v_dcnt[sv] == 1 && v_is_c[sv] != 0 && v_cval[sv] > 0 {
+                                v_asz[d] = v_cval[sv]
+                                if is_haz { v_az[d] = 1 }
+                            }
+                        }
+                    }
+                } else {
+                    v_is_c[d] = 0; v_asz[d] = 0; v_az[d] = 0
+                    if v_tid[d] != inst.tid { v_tid[d] = -1 }
+                }
+            }
+            if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                parg_c = 0
+            }
+            i += 1
+        }
+
+        // Propagate alloc through single-def Mov
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc &&
+               v_dcnt[inst.dst] == 1 && v_asz[inst.a] > 0 {
+                v_asz[inst.dst] = v_asz[inst.a]
+                v_az[inst.dst]  = v_az[inst.a]
+            }
+            i += 1
+        }
+
+        // Check every slot with addr_taken != 0 containing *S -> mark escape (and disqualify if cast away)
+        var s: i64 = 0
+        while s < scnt {
+            let sl = &g_all_slots[sstart + s]
+            if sl.addr_taken != 0 {
+                cs_tid_mark_escape(sl.type_id, cand_esc, 0)
+            }
+            if fn_mt {
+                cs_tid_mark_escape(sl.type_id, cand_esc, 0)
+            }
+            s += 1
+        }
+
+        // Scan instructions for soundness violations
+        parg_c = 0
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            let dst_si = cs_ptr_struct_si(inst.tid)
+
+            if op == IROp.Arg {
+                if parg_c < 16 { parg_v[parg_c] = inst.a; parg_c += 1 }
+                if fn_mt && inst.a >= 0 && inst.a < vc {
+                    let asi = cs_ptr_struct_si(v_tid[inst.a])
+                    if asi >= 0 { cand_esc[asi] = 1 }
+                }
+                i += 1; continue
+            }
+
+            // Rule 1: Pointer arithmetic producing *S disqualifies S (array / interior pointer)
+            if (op == IROp.Add || op == IROp.Sub) && dst_si >= 0 {
+                cand_ok[dst_si] = 0
+            }
+
+            // Rule 2: Cast producing *S must come ONLY from null, *S, or exact-size alloc/alloc_zeroed
+            if op == IROp.Cast {
+                let src_tid = inst.imm
+                let src_si = cs_ptr_struct_si(src_tid)
+                if dst_si >= 0 {
+                    var cast_ok: bool = false
+                    if src_si == dst_si {
+                        cast_ok = true
+                    } else if inst.a >= 0 && inst.a < vc && v_dcnt[inst.a] == 1 && v_is_c[inst.a] != 0 && v_cval[inst.a] == 0 {
+                        cast_ok = true
+                    } else if inst.a >= 0 && inst.a < vc && v_asz[inst.a] == g_structs[dst_si].size {
+                        cast_ok = true
+                        cand_heap[dst_si] = 1
+                        if v_az[inst.a] == 0 { cand_init[dst_si] = 0 }
+                    }
+                    if !cast_ok { cand_ok[dst_si] = 0 }
+                }
+                // Cast FROM *S to another pointer/int: mark escape; track raw ptr cast to check non-free uses
+                if src_si >= 0 && dst_si != src_si {
+                    cand_esc[src_si] = 1
+                    if type_is_int(inst.tid) {
+                        // Pointer exposed as integer: could overwrite fields via raw ptr if S contains ptrs
+                        cs_tid_disqualify_ptr_targets(g_structs[src_si].type_id, cand_ok, 0)
+                    } else if inst.dst >= 0 && inst.dst < vc && v_dcnt[inst.dst] == 1 {
+                        v_raws[inst.dst] = src_si
+                    } else {
+                        cs_tid_disqualify_ptr_targets(g_structs[src_si].type_id, cand_ok, 0)
+                    }
+                }
+                // Cast FROM pointer-to-(something mentioning *T) to another pointer type (e.g., **S -> *u8)
+                if src_si < 0 && src_tid >= 0 && src_tid < g_type_cnt && g_types[src_tid].kind == TypeKind.Ptr &&
+                   inst.tid != src_tid {
+                    cs_tid_disqualify_ptr_targets(g_types[src_tid].inner, cand_ok, 0)
+                }
+            }
+
+            // Rule 3: LeaLocal / LeaGlobal producing *S must reference exact-type S slot/global
+            if op == IROp.LeaLocal && dst_si >= 0 {
+                if inst.imm < 0 || inst.imm >= scnt || g_all_slots[sstart + inst.imm].type_id != g_structs[dst_si].type_id {
+                    cand_ok[dst_si] = 0
+                }
+            }
+            if op == IROp.LeaGlobal && dst_si >= 0 {
+                if inst.imm < 0 || inst.imm >= g_global_cnt || g_globals[inst.imm].type_id != g_structs[dst_si].type_id {
+                    cand_ok[dst_si] = 0
+                }
+            }
+
+            // Rule 4: Load / LoadIdx producing *S must load from typed **S, *[N]*S, or *Struct whose field at inst.imm is *S
+            if (op == IROp.Load || op == IROp.LoadIdx) && dst_si >= 0 {
+                var ok_ld: bool = false
+                if inst.a >= 0 && inst.a < vc {
+                    let pt = v_tid[inst.a]
+                    if pt >= 0 && pt < g_type_cnt && g_types[pt].kind == TypeKind.Ptr {
+                        let pt_in = g_types[pt].inner
+                        if cs_ptr_struct_si(pt_in) == dst_si { ok_ld = true }
+                        else if pt_in >= 0 && pt_in < g_type_cnt && g_types[pt_in].kind == TypeKind.Array &&
+                                cs_ptr_struct_si(g_types[pt_in].inner) == dst_si { ok_ld = true }
+                        else if op == IROp.Load && pt_in >= 0 && pt_in < g_type_cnt && g_types[pt_in].kind == TypeKind.Struct {
+                            let fsi = g_types[pt_in].count
+                            if fsi >= 0 && fsi < g_struct_cnt && g_structs[fsi].laid_out != 0 && g_structs[fsi].is_union == 0 {
+                                let fidx = co_find_field_at(fsi, inst.imm)
+                                if fidx >= 0 && cs_ptr_struct_si(g_fields[g_structs[fsi].field_start + fidx].type_id) == dst_si {
+                                    ok_ld = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if !ok_ld { cand_ok[dst_si] = 0 }
+            }
+
+            // Rule 5: Store / StoreIdx / Atomic* writing *S must store *S or null, and marks escape
+            if op == IROp.Store {
+                if dst_si >= 0 {
+                    cand_esc[dst_si] = 1
+                    var ok_st: bool = false
+                    if inst.b >= 0 && inst.b < vc {
+                        if cs_ptr_struct_si(v_tid[inst.b]) == dst_si { ok_st = true }
+                        else if v_dcnt[inst.b] == 1 && v_is_c[inst.b] != 0 && v_cval[inst.b] == 0 { ok_st = true }
+                    }
+                    if !ok_st { cand_ok[dst_si] = 0 }
+                }
+                if inst.b >= 0 && inst.b < vc {
+                    let bsi = cs_ptr_struct_si(v_tid[inst.b])
+                    if bsi >= 0 { cand_esc[bsi] = 1 }
+                }
+            }
+            if op == IROp.StoreIdx {
+                if dst_si >= 0 {
+                    cand_esc[dst_si] = 1
+                    var ok_st: bool = false
+                    if inst.sret >= 0 && inst.sret < vc {
+                        if cs_ptr_struct_si(v_tid[inst.sret]) == dst_si { ok_st = true }
+                        else if v_dcnt[inst.sret] == 1 && v_is_c[inst.sret] != 0 && v_cval[inst.sret] == 0 { ok_st = true }
+                    }
+                    if !ok_st { cand_ok[dst_si] = 0 }
+                }
+                if inst.sret >= 0 && inst.sret < vc {
+                    let ssi = cs_ptr_struct_si(v_tid[inst.sret])
+                    if ssi >= 0 { cand_esc[ssi] = 1 }
+                }
+            }
+            if op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor {
+                if dst_si >= 0 { cand_ok[dst_si] = 0 }
+                if inst.b >= 0 && inst.b < vc {
+                    let bsi = cs_ptr_struct_si(v_tid[inst.b])
+                    if bsi >= 0 { cand_esc[bsi] = 1 }
+                }
+            }
+
+            // Rule 6: Memcpy into a destination mentioning *S requires identical source type
+            if op == IROp.Memcpy {
+                if inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+                    if v_tid[inst.a] != v_tid[inst.b] {
+                        cs_tid_disqualify_ptr_targets(v_tid[inst.a], cand_ok, 0)
+                    } else {
+                        cs_tid_mark_escape(v_tid[inst.a], cand_esc, 0)
+                    }
+                } else {
+                    cs_tid_disqualify_ptr_targets(inst.tid, cand_ok, 0)
+                }
+            }
+
+            // Rule 7: Ret of *S marks escape
+            if op == IROp.Ret && inst.a >= 0 && inst.a < vc {
+                let rsi = cs_ptr_struct_si(v_tid[inst.a])
+                if rsi >= 0 { cand_esc[rsi] = 1 }
+            }
+
+            // Rule 8: Call / CallExtern / CallInd / Syscall / Asm
+            if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                let cf = &g_funcs[inst.imm]
+                let is_free = (cf.alloc_role == AllocRole.Free || str_eq_cstr(cf.name_ptr, cf.name_len, "heap_free") ||
+                               str_eq_cstr(cf.name_ptr, cf.name_len, "mem_free"))
+                let is_realloc = (cf.alloc_role == AllocRole.Realloc || str_eq_cstr(cf.name_ptr, cf.name_len, "heap_realloc") ||
+                                  str_eq_cstr(cf.name_ptr, cf.name_len, "mem_realloc"))
+                var ai: i64 = 0
+                while ai < parg_c {
+                    let av = parg_v[ai]
+                    if av >= 0 && av < vc {
+                        if v_raws[av] >= 0 {
+                            if is_realloc {
+                                cand_ok[v_raws[av]] = 0
+                                cs_tid_disqualify_ptr_targets(g_structs[v_raws[av]].type_id, cand_ok, 0)
+                            } else if !is_free {
+                                cs_tid_disqualify_ptr_targets(g_structs[v_raws[av]].type_id, cand_ok, 0)
+                            }
+                        }
+                        let asi = cs_ptr_struct_si(v_tid[av])
+                        if asi >= 0 {
+                            if is_realloc { cand_ok[asi] = 0 }
+                            if cf.defined == 0 || cf.is_exported != 0 || cf.mem_suppress != 0 { cand_esc[asi] = 1 }
+                        }
+                    }
+                    ai += 1
+                }
+                if is_realloc && dst_si >= 0 { cand_ok[dst_si] = 0 }
+                parg_c = 0
+            } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm {
+                if dst_si >= 0 { cand_ok[dst_si] = 0 }
+                var ai: i64 = 0
+                while ai < parg_c {
+                    let av = parg_v[ai]
+                    if av >= 0 && av < vc {
+                        if v_raws[av] >= 0 {
+                            cs_tid_disqualify_ptr_targets(g_structs[v_raws[av]].type_id, cand_ok, 0)
+                        }
+                        cs_tid_mark_escape(v_tid[av], cand_esc, 0)
+                        // Passing **S to extern/asm/indirect could overwrite *S
+                        if v_tid[av] >= 0 && v_tid[av] < g_type_cnt && g_types[v_tid[av]].kind == TypeKind.Ptr &&
+                           cs_ptr_struct_si(v_tid[av]) < 0 {
+                            cs_tid_disqualify_ptr_targets(g_types[v_tid[av]].inner, cand_ok, 0)
+                        }
+                    }
+                    ai += 1
+                }
+                if op == IROp.Asm {
+                    if inst.a >= 0 && inst.a < vc {
+                        if v_raws[inst.a] >= 0 { cs_tid_disqualify_ptr_targets(g_structs[v_raws[inst.a]].type_id, cand_ok, 0) }
+                        cs_tid_mark_escape(v_tid[inst.a], cand_esc, 0)
+                    }
+                    if inst.b >= 0 && inst.b < vc {
+                        if v_raws[inst.b] >= 0 { cs_tid_disqualify_ptr_targets(g_structs[v_raws[inst.b]].type_id, cand_ok, 0) }
+                        cs_tid_mark_escape(v_tid[inst.b], cand_esc, 0)
+                    }
+                }
+                parg_c = 0
+            } else {
+                // Any non-Arg, non-Eq/Ne, non-Cast use of a raw pointer cast from *S could mutate *T fields of S!
+                if op != IROp.Eq && op != IROp.Ne && op != IROp.Cast && op != IROp.NullTrap && op != IROp.BrZ && op != IROp.BrNZ {
+                    if inst.a >= 0 && inst.a < vc && v_raws[inst.a] >= 0 {
+                        cs_tid_disqualify_ptr_targets(g_structs[v_raws[inst.a]].type_id, cand_ok, 0)
+                    }
+                    if inst.b >= 0 && inst.b < vc && v_raws[inst.b] >= 0 {
+                        cs_tid_disqualify_ptr_targets(g_structs[v_raws[inst.b]].type_id, cand_ok, 0)
+                    }
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
+
+    var surv: i64 = 0
+    si = 0
+    while si < g_struct_cnt {
+        if cand_ok[si] != 0 { surv += 1 }
+        si += 1
+    }
+    if surv == 0 { return }
+
+    // Pass 2: Stamp PRF_EXACT_BASE | PRF_INBOUNDS | PRF_SAME_OBJ [| PRF_INIT] [| PRF_LIVE]
+    // on field and bounds-checked embedded-array accesses of verified closed structs!
+    fi = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined == 0 || f.is_runtime_fn != 0 || f.ir_count <= 0 || f.vreg_count <= 0 {
+            fi += 1; continue
+        }
+        let start = f.ir_start; let cnt = f.ir_count
+        let vc = f.vreg_count
+
+        ma_ensure_aux_cap(vc * 8)
+        let v_dcnt  = g_ma_aux_buf
+        let v_is_c  = g_ma_aux_buf + vc
+        let v_cval  = g_ma_aux_buf + vc * 2
+        let v_si    = g_ma_aux_buf + vc * 3  // >=0 closed struct si
+        let v_off   = g_ma_aux_buf + vc * 4  // >=0 exact byte off in S; -1 = bounded embedded array elem
+        let v_inb   = g_ma_aux_buf + vc * 5  // elem_sz when v_off == -1
+        let v_sh_ix = g_ma_aux_buf + vc * 6  // index vreg when scaled (Shl/Mul)
+        let v_sh_st = g_ma_aux_buf + vc * 7  // stride when scaled (Shl/Mul)
+        var v: i64 = 0
+        while v < vc {
+            v_dcnt[v] = 0; v_is_c[v] = 0; v_cval[v] = 0
+            v_si[v] = -1; v_off[v] = -2; v_inb[v] = 0
+            v_sh_ix[v] = -1; v_sh_st[v] = 0
+            v += 1
+        }
+
+        // Pre-scan def counts & constants
+        var i: i64 = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            if inst.dst >= 0 && inst.dst < vc && inst_has_vreg_dst(inst.op) {
+                let d = inst.dst
+                v_dcnt[d] += 1
+                if v_dcnt[d] == 1 && inst.op == IROp.ConstI {
+                    v_is_c[d] = 1; v_cval[d] = inst.imm
+                } else {
+                    v_is_c[d] = 0
+                }
+            }
+            i += 1
+        }
+
+        // Intra-BB BoundsTrap table: tracks BoundsTrap(idx, const_bound) in current BB
+        var bt_idx: [16]i64
+        var bt_bnd: [16]i64
+        var bt_cnt: i64 = 0
+
+        i = 0
+        while i < cnt {
+            let inst = &g_ir[start + i]
+            let op = inst.op
+            if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ ||
+               op == IROp.Switch || op == IROp.Ret {
+                bt_cnt = 0
+                i += 1; continue
+            }
+            if op == IROp.BoundsTrap && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc &&
+               v_is_c[inst.b] != 0 && v_cval[inst.b] > 0 {
+                if bt_cnt < 16 {
+                    bt_idx[bt_cnt] = inst.a
+                    bt_bnd[bt_cnt] = v_cval[inst.b]
+                    bt_cnt += 1
+                }
+                i += 1; continue
+            }
+
+            if inst.dst >= 0 && inst.dst < vc && inst_has_vreg_dst(op) {
+                let d = inst.dst
+                // Invalidate any intra-BB BoundsTrap entry whose idx is redefined
+                var bk: i64 = 0
+                while bk < bt_cnt {
+                    if bt_idx[bk] == d {
+                        bt_cnt -= 1
+                        bt_idx[bk] = bt_idx[bt_cnt]
+                        bt_bnd[bk] = bt_bnd[bt_cnt]
+                    } else {
+                        bk += 1
+                    }
+                }
+                let dsi = cs_ptr_struct_si(inst.tid)
+                if dsi >= 0 && cand_ok[dsi] != 0 && v_dcnt[d] == 1 {
+                    v_si[d] = dsi; v_off[d] = 0; v_inb[d] = g_structs[dsi].size
+                } else if (op == IROp.Mov || op == IROp.Cast) && v_dcnt[d] == 1 && inst.a >= 0 && inst.a < vc && v_si[inst.a] >= 0 {
+                    if op == IROp.Mov || type_is_ptr(inst.tid) {
+                        v_si[d] = v_si[inst.a]; v_off[d] = v_off[inst.a]; v_inb[d] = v_inb[inst.a]
+                    }
+                } else if (op == IROp.Shl || op == IROp.Mul) && v_dcnt[d] == 1 && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc {
+                    if op == IROp.Shl && v_is_c[inst.b] != 0 && v_cval[inst.b] >= 0 && v_cval[inst.b] <= 10 {
+                        v_sh_ix[d] = inst.a; v_sh_st[d] = 1 << v_cval[inst.b]
+                    } else if op == IROp.Mul && v_is_c[inst.b] != 0 && v_cval[inst.b] > 0 && v_cval[inst.b] <= 4096 {
+                        v_sh_ix[d] = inst.a; v_sh_st[d] = v_cval[inst.b]
+                    } else if op == IROp.Mul && v_is_c[inst.a] != 0 && v_cval[inst.a] > 0 && v_cval[inst.a] <= 4096 {
+                        v_sh_ix[d] = inst.b; v_sh_st[d] = v_cval[inst.a]
+                    }
+                } else if op == IROp.Add && v_dcnt[d] == 1 && inst.a >= 0 && inst.a < vc && inst.b >= 0 && inst.b < vc &&
+                          v_si[inst.a] >= 0 && v_off[inst.a] >= 0 {
+                    let bsi = v_si[inst.a]
+                    let boff = v_off[inst.a]
+                    if v_is_c[inst.b] != 0 {
+                        let noff = boff + v_cval[inst.b]
+                        if noff >= 0 && noff < g_structs[bsi].size {
+                            v_si[d] = bsi; v_off[d] = noff; v_inb[d] = g_structs[bsi].size - noff
+                        }
+                    } else {
+                        // Check embedded array field `S.arr[idx]` guarded by const or intra-BB BoundsTrap(idx, N)
+                        var alen: i64 = 0
+                        var esz: i64 = 0
+                        if cs_find_arr_field_at(bsi, boff, &alen, &esz) {
+                            var ix_v: i64 = -1
+                            if esz == 1 && v_sh_st[inst.b] == 0 { ix_v = inst.b }
+                            else if v_sh_st[inst.b] == esz && v_sh_ix[inst.b] >= 0 { ix_v = v_sh_ix[inst.b] }
+                            if ix_v >= 0 && ix_v < vc {
+                                var ix_ok: bool = false
+                                if v_is_c[ix_v] != 0 && v_cval[ix_v] >= 0 && v_cval[ix_v] < alen {
+                                    ix_ok = true
+                                } else {
+                                    var b2: i64 = 0
+                                    while b2 < bt_cnt {
+                                        if bt_idx[b2] == ix_v && bt_bnd[b2] <= alen { ix_ok = true; break }
+                                        b2 += 1
+                                    }
+                                }
+                                if ix_ok {
+                                    v_si[d] = bsi; v_off[d] = -1; v_inb[d] = esz
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stamp Load / Store / Atomic* through verified closed-struct pointer
+            if (op == IROp.Load || op == IROp.Store || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor)) &&
+               inst.a >= 0 && inst.a < vc && v_si[inst.a] >= 0 {
+                let asi = v_si[inst.a]
+                let aoff = v_off[inst.a]
+                let asz = type_sizeof(inst.tid)
+                var disp: i64 = 0
+                if op == IROp.Load || op == IROp.Store { disp = inst.imm }
+                var inb_ok: bool = false
+                if asz > 0 && disp >= 0 {
+                    if aoff >= 0 && aoff + disp + asz <= g_structs[asi].size {
+                        inb_ok = true
+                    } else if aoff == -1 && disp + asz <= v_inb[inst.a] {
+                        inb_ok = true
+                    }
+                }
+                if inb_ok {
+                    var prf: i64 = PRF_EXACT_BASE | PRF_INBOUNDS
+                    // For Store of a non-closed pointer value in provenance mode, omit PRF_SAME_OBJ
+                    // so instrument_ir still checks the stored pointer's own provenance!
+                    var stamp_same: bool = true
+                    if op == IROp.Store && type_is_ptr(inst.tid) {
+                        let vsi = cs_ptr_struct_si(inst.tid)
+                        let val_is_null = (inst.b >= 0 && inst.b < vc && v_is_c[inst.b] != 0 && v_cval[inst.b] == 0)
+                        if !(val_is_null || (vsi >= 0 && cand_ok[vsi] != 0)) {
+                            stamp_same = false
+                        }
+                    }
+                    if stamp_same { prf = prf | PRF_SAME_OBJ }
+                    if cand_init[asi] != 0 { prf = prf | PRF_INIT }
+                    if cand_heap[asi] == 0 && cand_esc[asi] == 0 { prf = prf | PRF_LIVE }
+                    inst.proof = inst.proof | prf
+                }
+            }
+            i += 1
+        }
+        fi += 1
+    }
 }
 
