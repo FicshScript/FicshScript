@@ -9,7 +9,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 ## Repository Layout
 
 - `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (147 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
-- `std/`: Cross-platform standard library (`os`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`, `gpu`).
+- `std/`: Cross-platform standard library (`os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`, `gpu`).
 - `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
 - `tools/`: GPU verifiers, simulators and ISA tables. `docs/gpu_support_matrix.json` records evidence levels by target.
 - `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`, `gpu/`, `run_gpu_benchmarks.py`).

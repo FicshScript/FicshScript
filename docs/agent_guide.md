@@ -11,7 +11,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **Local array literals work (`let a = [1, 2, 3]`, `var b: [3]u8 = [1, 2, 3]`), but no slice literals (`&[1, 2, 3]`).** Build slices explicitly with `[..]`, `[lo..]`, `[..hi]`, or `[lo..hi]` (`a[..]`, `b[1..]`, `ptr[0..n]`, `"hello"[..]`). Empty array literals `[]` are not allowed; typed local array literals require exact length.
 - **No built-in `string` / `str` type, and no implicit string-to-slice coercion.** String literals have type `*const u8` (NUL-terminated in `.rodata`) and **never** implicitly coerce to `[]const u8`; slice explicitly with `"hello"[..]` (type `[]const u8`). Use `*const u8` for C-strings, `*u8` for mutable buffers, `[]u8` / `[]const u8` for byte slices, and `StrBuf` (`std.fmt`) for dynamic string building.
 - **No `\u{...}` or octal escapes, and unknown escapes are a compile error.** Supported escapes in both string and char literals: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, and `\xHH` (exact two hex digits, e.g. `"\x1B[31m"`, `'\x1B'`). Any other `\X` fails to compile.
-- **No octal integer prefix (`0o755`).** Only decimal, hex (`0xFF`), and binary (`0b1010`).
+- **No octal integer prefix (`0o755`) and no C-style literal suffixes (`u`, `U`, `L`, `UL`, `ULL`, `f`).** Only decimal, hex (`0xFF`), and binary (`0b1010`), with explicit bit-width suffixes (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g. `0x7Fu32`, never `0x7Fu`).
 - **No `var p: *T = 0` anywhere (local or global).** Use `null`, `null as *T`, or omit the initializer on `var` (`var p: *T` zero-initializes to `null`).
 - **No `pub`, `static`, `isize`, or `usize`.** Use `i64`/`u64` directly; every top-level symbol is visible to the files that import its module. **Import every module you use a name from:** a name resolves in the file's own module, then in its direct imports, and a name that is declared only in a loaded module the file does not import is a compile error (`'helper' is declared in module 'c', which this file does not import; add 'import c'`). Imports are not transitive (`import std.io` does not give you `std.mem`'s names even though `std.io` imports it); mutual imports are fine.
 - **No closures, lambdas, nested functions, tuples, destructuring, tagged unions, exceptions, `goto`, `do-while`, `switch`, `++`, `--`, `::`, `..=`, or ternary `?:`.**
@@ -216,6 +216,28 @@ Use these signatures and the [standard library reference](stdlib.md). `std.gpu` 
   - `os_mmap(len: i64) -> *u8`, `os_munmap(ptr: *u8, len: i64) -> i64`
   - Low-level untracked VM helpers (allocator/runtime internals): `os_mprotect_none(ptr, len) -> i64`, `os_mprotect_rw(ptr, len) -> i64`, `os_mmap_aligned(size, align, out_raw: **u8) -> *u8`, `os_munmap_aligned(base, size, raw_base) -> i64`, `os_mremap(old_ptr, old_len, new_len) -> *u8` (Linux/Android only)
   - `os_exit(code: i64)`, `os_clock_ns() -> i64`, `os_sleep_ms(ms: i64)`, `os_rdtsc() -> u64`, `os_page_size() -> i64`
+
+### `std.fs`
+- Constants: `FS_SEEK_SET`, `FS_SEEK_CUR`, `FS_SEEK_END`; `FS_KIND_UNKNOWN`, `FS_KIND_FILE`, `FS_KIND_DIR`, `FS_KIND_SYMLINK`, `FS_KIND_OTHER`
+- Structs: `FsStat { size, mode, kind, mtime_ns, atime_ns, ctime_ns, ino, nlink }`, `FsDirEntry { name: [260]u8, name_len, kind, ino }`, opaque `FsDir`
+- Metadata/ops: `fs_stat(path, out) -> i64`, `fs_lstat(path, out) -> i64`, `fs_fstat(fd, out) -> i64`, `fs_exists(path) -> bool`, `fs_lseek(fd, offset, whence) -> i64`, `fs_fsync(fd) -> i64`, `fs_mkdir(path, mode) -> i64`, `fs_mkdir_p(path, mode) -> i64`, `fs_rename(old_path, new_path) -> i64`, `fs_unlink(path) -> i64`, `fs_rmdir(path) -> i64`
+- Directories (`@acquire_res("dir", fail=null)`): `fs_dir_open(path) -> *FsDir`, `fs_dir_next(d, out: *FsDirEntry) -> bool` (skips `.` and `..`), `fs_dir_close(d)`
+- Paths: `fs_cwd(buf: []u8) -> i64`, `fs_set_cwd(path) -> i64`, `fs_exe_path(buf: []u8) -> i64`, `fs_exe_dir(buf: []u8) -> i64`
+
+### `std.dynlib`
+- Constants: `DYNLIB_LAZY`, `DYNLIB_NOW`, `DYNLIB_LOCAL`, `DYNLIB_GLOBAL`, `DYNLIB_SYSTEM_ONLY`
+- Owned (`@acquire_res("dynlib", fail=null)`): `dynlib_open(path, flags) -> *void`, `dynlib_sym(lib, name) -> *void`, `dynlib_close(lib) -> bool`
+- Pinned/self/lookup: `dynlib_open_pinned(path, flags) -> *void`, `dynlib_close_pinned(lib) -> bool`, `dynlib_self() -> *void`, `dynlib_path_of_addr(addr: *const void, buf: []u8) -> i64`
+- Cast resolved function symbols to `extern fn(...)` (not `fn(...)`) so `--memory=strict` CFI and foreign-buffer checks apply cleanly.
+
+### `std.env`
+- `env_get(name, buf: []u8) -> i64` (returns value length excluding NUL, `-1` if unset; if `buf` is too small, returns exact required length so caller can allocate `need + 1` and retry)
+- `env_has(name) -> bool`, `env_set(name, val) -> i64`, `env_unset(name) -> i64`
+
+### `std.process`
+- Constants: `PROC_STDIO_INHERIT`, `PROC_STDIO_NULL`, `PROC_STDIO_PIPE`, `PROC_STDIO_FD`
+- Structs: `ProcEnvPair { key, val }` (`val == null` removes key), `ProcOpts { cwd, env_overrides, clear_env, stdin_mode, stdout_mode, stderr_mode, stdin_fd, stdout_fd, stderr_fd }`, `ProcStatus { exited, exit_code, signal }`, opaque `Process`
+- Functions (`@acquire_res("process", fail=null)`): `proc_spawn(argv: []const *const u8, opts: *const ProcOpts) -> *Process`, `proc_pid(p) -> i64`, `proc_write_stdin(p, buf, len) -> i64`, `proc_read_stdout(p, buf, len) -> i64`, `proc_read_stderr(p, buf, len) -> i64`, `proc_close_stdin(p)`, `proc_try_wait(p, out) -> i64`, `proc_kill(p) -> i64`, `proc_wait(p, out) -> i64`, `proc_close(p)`, `proc_run(argv, opts, out) -> i64`
 
 ### `std.io`
 - `io_write_all(fd: i64, ptr: *const u8, len: i64)`

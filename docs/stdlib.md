@@ -1,6 +1,6 @@
 # FicshScript Standard Library (`std/`)
 
-The standard library is written in FicshScript and supports all six host targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency. `std.sync` uses `libc.so.6` for pthreads and `std.gpu` uses it for dynamic loading and environment variables. On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`).
+The standard library is written in FicshScript and supports all six host targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/fs`, `std/process`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency. `std.sync` uses `libc.so.6` for pthreads, `std.dynlib` uses it for runtime dynamic loading (`libdl.so` on Android), `std.env` uses it for process environment variables, and `std.gpu` builds on `std.dynlib` and `std.env`. On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`/`libdl.so`).
 
 Under [FSPL-1.0 Section 5.2](../LICENSE.md), all `std/` files are Runtime Components: binaries compiled from your code may be distributed under any license.
 
@@ -16,6 +16,10 @@ import std.mem as mem
 | Module | Summary |
 |---|---|
 | [`std.os`](#stdos) | File I/O, virtual memory (`os_mmap`), monotonic clock, sleep, `os_rdtsc`, `os_page_size`, exit |
+| [`std.fs`](#stdfs) | Filesystem metadata (`stat`/`lstat`/`fstat`), `lseek`, `fsync`, `mkdir`/`mkdir_p`, `rename`, `unlink`, `rmdir`, directory iteration, `cwd`, executable path |
+| [`std.dynlib`](#stddynlib) | Runtime shared-library loader (`open`/`sym`/`close`), pinned/self handles, and module path lookup by symbol address |
+| [`std.env`](#stdenv) | Caller-buffer process environment access (`env_get`, `env_has`, `env_set`, `env_unset`) |
+| [`std.process`](#stdprocess) | Child process spawning, stdio redirection/pipes, environment merge, working-directory override, wait/poll/kill |
 | [`std.io`](#stdio) | Stdout/stderr printing for strings, integers, hex, and floats |
 | [`std.fmt`](#stdfmt) | Growable `StrBuf` string builder and decimal `i64` parsing |
 | [`std.mem`](#stdmem) | PageMap slab heap allocator with OS-TLS `ThreadHeap`, `Arena`, O(1) generational `Pool[T]`, byte/string/FNV-1a helpers |
@@ -57,6 +61,106 @@ Low-level untracked virtual-memory helpers (primarily used by `std.mem` / alloca
 - `os_mprotect_none(ptr: *u8, len: i64) -> i64` / `os_mprotect_rw(ptr: *u8, len: i64) -> i64`: toggles page access between no-access (`PROT_NONE` / `PAGE_NOACCESS`) and read-write.
 - `os_mmap_aligned(size: i64, align: i64, out_raw: **u8) -> *u8` / `os_munmap_aligned(base: *u8, size: i64, raw_base: *u8) -> i64`: power-of-two aligned anonymous mapping and release (preserves Windows `VirtualAlloc` reserve base in `out_raw`).
 - `os_mremap(old_ptr: *u8, old_len: i64, new_len: i64) -> *u8`: Linux/Android `mremap(..., MREMAP_MAYMOVE)`; returns `null` on macOS/Windows or failure.
+
+## `std.fs`
+
+Cross-platform filesystem operations backed by direct kernel syscalls on Linux and Android (zero `libc` dependency), `libSystem.B.dylib` (`$INODE64` on `x86_64-macos`) on macOS, and `kernel32.dll` (`*A` ANSI APIs) on Windows.
+
+### Constants and Types
+
+- Seek origins: `FS_SEEK_SET = 0`, `FS_SEEK_CUR = 1`, `FS_SEEK_END = 2`
+- Entry kinds (`i32`): `FS_KIND_UNKNOWN = 0`, `FS_KIND_FILE = 1`, `FS_KIND_DIR = 2`, `FS_KIND_SYMLINK = 3`, `FS_KIND_OTHER = 4`
+- `struct FsStat`: `size: i64`, `mode: u32`, `kind: i32`, `mtime_ns: i64`, `atime_ns: i64`, `ctime_ns: i64`, `ino: u64`, `nlink: u64`
+- `struct FsDirEntry`: `name: [260]u8`, `name_len: i64`, `kind: i32`, `ino: u64`
+- `struct FsDir`: opaque directory stream handle (`*FsDir`), tracked as resource kind `"dir"` (`@acquire_res("dir", fail=null)` / `@use_res("dir")` / `@release_res("dir")`).
+
+### Functions
+
+| Signature | Behavior |
+|---|---|
+| `fs_stat(path: *const u8, out: *FsStat) -> i64` | Queries metadata following symlinks (`0` on success, `< 0` on error). |
+| `fs_lstat(path: *const u8, out: *FsStat) -> i64` | Queries metadata without following the final symlink (`0` on success, `< 0` on error). |
+| `fs_fstat(fd: i64, out: *FsStat) -> i64` | Queries metadata on an open `os_open` descriptor/handle (`@use_res("fd")`). |
+| `fs_exists(path: *const u8) -> bool` | Returns `true` if `fs_stat` succeeds for `path`. |
+| `fs_lseek(fd: i64, offset: i64, whence: i64) -> i64` | Repositions an open descriptor (`@use_res("fd")`); returns new byte offset or `< 0`. |
+| `fs_fsync(fd: i64) -> i64` | Flushes modified file data/metadata to storage (`0` on success, `< 0` on error). |
+| `fs_mkdir(path: *const u8, mode: i64) -> i64` | Creates a single directory (`mode` is ignored on Windows; `0` on success, `< 0` on error). |
+| `fs_mkdir_p(path: *const u8, mode: i64) -> i64` | Creates `path` and missing parent directories; succeeds if `path` is already a directory, fails if it is a non-directory file. |
+| `fs_rename(old_path: *const u8, new_path: *const u8) -> i64` | Renames/moves a file or directory, replacing an existing target file (`MOVEFILE_REPLACE_EXISTING` on Windows). |
+| `fs_unlink(path: *const u8) -> i64` | Removes a file or symlink (`0` on success, `< 0` on error). |
+| `fs_rmdir(path: *const u8) -> i64` | Removes an empty directory (`0` on success, `< 0` on error). |
+| `fs_dir_open(path: *const u8) -> *FsDir` | Opens a directory for iteration (`@acquire_res("dir", fail=null)`). Pair with `defer fs_dir_close(dir)`. |
+| `fs_dir_next(d: *FsDir, out: *FsDirEntry) -> bool` | Writes the next entry into `out` (automatically skipping `"."` and `".."`). Returns `false` at end-of-directory. |
+| `fs_dir_close(d: *FsDir)` | Closes the directory handle (`@release_res("dir")`). |
+| `fs_cwd(buf: []u8) -> i64` | Writes NUL-terminated current working directory into `buf`; returns byte length (excluding NUL) or `< 0`. |
+| `fs_set_cwd(path: *const u8) -> i64` | Changes the process working directory (`0` on success, `< 0` on error). |
+| `fs_exe_path(buf: []u8) -> i64` | Writes NUL-terminated path of the running executable into `buf` (`/proc/self/exe`, `_NSGetExecutablePath`, or `GetModuleFileNameA`). |
+| `fs_exe_dir(buf: []u8) -> i64` | Writes NUL-terminated parent directory of the running executable into `buf`. |
+
+## `std.dynlib`
+
+Cross-platform dynamic library loader backed by `libc.so.6` (`dlopen`/`dlsym`/`dlclose`/`dladdr`) on Linux, `libdl.so` on Android, `libSystem.B.dylib` on macOS, and `kernel32.dll` (`LoadLibraryA`/`LoadLibraryExA`/`GetProcAddress`/`FreeLibrary`/`GetModuleHandle*`) on Windows.
+
+### Constants
+
+- `DYNLIB_LAZY = 1` (POSIX `RTLD_LAZY`, default when `flags == 0`), `DYNLIB_NOW = 2` (`RTLD_NOW`)
+- `DYNLIB_LOCAL = 0` (`RTLD_LOCAL`), `DYNLIB_GLOBAL = 4` (`RTLD_GLOBAL`)
+- `DYNLIB_SYSTEM_ONLY = 8` (Windows `LOAD_LIBRARY_SEARCH_SYSTEM32`; ignored on POSIX)
+
+### Functions
+
+| Signature | Behavior |
+|---|---|
+| `dynlib_open(path: *const u8, flags: i64) -> *void` | Opens a shared library (`@acquire_res("dynlib", fail=null)`). Pair with `defer dynlib_close(lib)`. |
+| `dynlib_open_pinned(path: *const u8, flags: i64) -> *void` | Process-lifetime open without `"dynlib"` leak tracking (for libraries pinned until process exit, such as GPU drivers). |
+| `dynlib_close_pinned(lib: *void) -> bool` | Unloads a handle returned by `dynlib_open_pinned`. |
+| `dynlib_self() -> *void` | Returns a non-owning handle to the current executable/process (`dlopen(null, RTLD_LAZY)` or `GetModuleHandleA(null)`). Do not pass to `dynlib_close`. |
+| `dynlib_sym(lib: *void, name: *const u8) -> *void` | Resolves a symbol address (`@use_res("dynlib")`) or returns `null`. Cast function pointers to `extern fn(...)` (not `fn(...)`) so `--memory=strict` CFI and foreign-buffer checks apply cleanly. |
+| `dynlib_close(lib: *void) -> bool` | Releases an owned library handle (`@release_res("dynlib")`). |
+| `dynlib_path_of_addr(addr: *const void, buf: []u8) -> i64` | Writes the NUL-terminated filesystem path of the module containing `addr` (`dladdr` / `GetModuleHandleExA` + `GetModuleFileNameA`). Returns length or `< 0`. |
+
+**Verification boundary:** OS dynamic loaders (`dlopen` and `LoadLibrary`) reference-count repeated opens of the same library and return the same handle pointer. The runtime resource table tracks distinct handles without reference-counting duplicate opens; if your code intentionally opens the same library multiple times concurrently, use `dynlib_open_pinned` / `dynlib_close_pinned` or deduplicate handles.
+
+## `std.env`
+
+Cross-platform process environment variable access using explicit caller-owned buffers (no hidden heap allocations and no dangling pointers into mutated environment storage). Backed by `libc.so.6` (`getenv`/`setenv`/`unsetenv`) on Linux, Bionic `libc.so` on Android, `libSystem.B.dylib` on macOS, and `kernel32.dll` (`GetEnvironmentVariableA`/`SetEnvironmentVariableA`) on Windows. Programs that do not call `std.env` retain zero `libc` dependency on Linux.
+
+| Signature | Behavior |
+|---|---|
+| `env_get(name: *const u8, buf: []u8) -> i64` | Copies the value of `name` into `buf` with a trailing NUL byte and returns its byte length (excluding NUL), or `-1` if unset/invalid. If `buf.len` is too small (including `0`), returns the exact required byte length (excluding NUL) so the caller can allocate `need + 1` bytes and retry. |
+| `env_has(name: *const u8) -> bool` | Returns `true` if `name` is present in the environment (including when set to the empty string `""`). |
+| `env_set(name: *const u8, val: *const u8) -> i64` | Sets or overwrites `name` (`0` on success, `< 0` if `name` is null, empty, or contains `'='`). |
+| `env_unset(name: *const u8) -> i64` | Removes `name` (`0` on success, including when absent; `< 0` on invalid `name`). |
+
+**Concurrency note:** On POSIX systems (Linux, Android, macOS), `setenv` and `unsetenv` are not thread-safe against concurrent `getenv` calls in other threads. Mutate the process environment during single-threaded initialization, or pass child overrides via `ProcOpts.env_overrides` in `std.process`.
+
+## `std.process`
+
+Cross-platform child process execution backed by direct kernel syscalls on Linux and Android (`clone` + `execve` + `wait4` + `pipe2` + `dup3`, zero `libc` dependency unless `std.env` was used), `posix_spawn`/`posix_spawnp` on macOS, and `CreateProcessA` + `CreatePipe` + `CommandLineToArgvW`-compliant argument quoting on Windows.
+
+### Constants and Types
+
+- Stdio modes (`i32`): `PROC_STDIO_INHERIT = 0`, `PROC_STDIO_NULL = 1`, `PROC_STDIO_PIPE = 2`, `PROC_STDIO_FD = 3`
+- `struct ProcEnvPair`: `key: *const u8`, `val: *const u8` (set `val = null` to remove `key` when merging into the inherited environment)
+- `struct ProcOpts`: `cwd: *const u8`, `env_overrides: []const ProcEnvPair`, `clear_env: bool`, `stdin_mode: i32`, `stdout_mode: i32`, `stderr_mode: i32`, `stdin_fd: i64`, `stdout_fd: i64`, `stderr_fd: i64` (zero-initialized `var opts: ProcOpts` inherits cwd, environment, and all three stdio streams)
+- `struct ProcStatus`: `exited: bool`, `exit_code: i64`, `signal: i64`
+- `struct Process`: opaque child process handle (`*Process`), tracked as resource kind `"process"` (`@acquire_res("process", fail=null)` / `@use_res("process")` / `@release_res("process")`).
+
+### Functions
+
+| Signature | Behavior |
+|---|---|
+| `proc_spawn(argv: []const *const u8, opts: *const ProcOpts) -> *Process` | Spawns a child process directly without a shell (`argv[0]` is resolved via `PATH` when it contains no path separator; `opts` may be `null`). Returns `null` on failure. Pair with `proc_wait` or `proc_close`. |
+| `proc_pid(p: *const Process) -> i64` | Returns the child process ID (`@use_res("process")`). |
+| `proc_write_stdin(p: *Process, buf: *const u8, len: i64) -> i64` | Writes up to `len` bytes to the child's stdin pipe (`PROC_STDIO_PIPE`). Returns bytes written or `< 0`. |
+| `proc_read_stdout(p: *Process, buf: *u8, len: i64) -> i64` | Reads up to `len` bytes from the child's stdout pipe (`0` on EOF, `< 0` on error). |
+| `proc_read_stderr(p: *Process, buf: *u8, len: i64) -> i64` | Reads up to `len` bytes from the child's stderr pipe (`0` on EOF, `< 0` on error). |
+| `proc_close_stdin(p: *Process)` | Closes the parent write end of the child's stdin pipe to deliver EOF. |
+| `proc_try_wait(p: *Process, out: *ProcStatus) -> i64` | Non-blocking poll: returns `0` if still running, `1` if exited (filling `out`), or `< 0` on error. Does not release `p`; still call `proc_wait` or `proc_close`. |
+| `proc_kill(p: *Process) -> i64` | Forcefully terminates the child (`SIGKILL` on POSIX, `TerminateProcess(h, 137)` on Windows). |
+| `proc_wait(p: *Process, out: *ProcStatus) -> i64` | Waits for child exit, fills `out`, closes any pipe handles, and releases `p` (`@release_res("process")`). |
+| `proc_close(p: *Process)` | Detaches without waiting, closes pipe/OS handles, and releases `p` (`@release_res("process")`). |
+| `proc_run(argv: []const *const u8, opts: *const ProcOpts, out: *ProcStatus) -> i64` | Convenience helper that spawns, waits, fills `out`, and releases the process (`0` on spawn+wait success, `< 0` on failure). |
 
 ## `std.io`
 
