@@ -1,0 +1,1407 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// This file is a Runtime Component under Section 5.2 of the License.
+
+// std/process.fsc - Cross-Platform Low-Level Child Process Execution
+// Linux & Android: 100% zero-libc direct kernel syscalls (clone/execve/wait4/pipe2/dup3).
+// macOS: libSystem.B.dylib posix_spawn / posix_spawnp.
+// Windows: kernel32.dll CreateProcessA + CreatePipe + CommandLineToArgvW-compliant quoting.
+
+import std.os
+import std.fs
+when os == "linux" || os == "android" {
+    import std.env
+}
+
+const PROC_STDIO_INHERIT = 0i32
+const PROC_STDIO_NULL    = 1i32
+const PROC_STDIO_PIPE    = 2i32
+const PROC_STDIO_FD      = 3i32
+
+struct ProcEnvPair {
+    key: *const u8,
+    val: *const u8, // null removes key when merging into inherited environment
+}
+
+struct ProcOpts {
+    cwd: *const u8,
+    env_overrides: []const ProcEnvPair,
+    clear_env: bool,
+    stdin_mode: i32,
+    stdout_mode: i32,
+    stderr_mode: i32,
+    stdin_fd: i64,
+    stdout_fd: i64,
+    stderr_fd: i64,
+}
+
+struct ProcStatus {
+    exited: bool,
+    exit_code: i64,
+    signal: i64,
+}
+
+struct Process {
+    pid: i64,
+    win_handle: *void,
+    stdin_fd: i64,
+    stdout_fd: i64,
+    stderr_fd: i64,
+    reaped: i32,
+    status: ProcStatus,
+}
+
+struct _ProcScratch {
+    base: *u8,
+    pos: i64,
+    cap: i64,
+}
+
+when os == "windows" {
+    @link_name("GetStdHandle")
+    extern "kernel32.dll" fn _proc_win_stdh(n: i32) -> *void
+    @link_name("CreateFileA")
+    extern "kernel32.dll" fn _proc_win_create_file(
+        @reads_cstr path: *const u8,
+        access: u32,
+        share: u32,
+        sec: *void,
+        disp: u32,
+        attrs: u32,
+        tmpl: *void
+    ) -> *void
+    @link_name("CreatePipe")
+    extern "kernel32.dll" fn _proc_win_create_pipe(r_out: **void, w_out: **void, sec: *void, sz: u32) -> i32
+    @link_name("SetHandleInformation")
+    extern "kernel32.dll" fn _proc_win_set_handle_info(h: *void, mask: u32, flags: u32) -> i32
+    @link_name("CreateProcessA")
+    extern "kernel32.dll" fn _proc_win_create_process(
+        app: *const u8,
+        cmdline: *u8,
+        proc_sec: *void,
+        thr_sec: *void,
+        inherit: i32,
+        flags: u32,
+        env: *void,
+        cwd: *const u8,
+        si: *u8,
+        pi: *u8
+    ) -> i32
+    @link_name("WaitForSingleObject")
+    extern "kernel32.dll" fn _proc_win_wait(h: *void, ms: u32) -> u32
+    @link_name("GetExitCodeProcess")
+    extern "kernel32.dll" fn _proc_win_exit_code(h: *void, out_code: *u32) -> i32
+    @link_name("TerminateProcess")
+    extern "kernel32.dll" fn _proc_win_terminate(h: *void, code: u32) -> i32
+    @link_name("CloseHandle")
+    extern "kernel32.dll" fn _proc_win_close(h: *void) -> i32
+    @link_name("GetEnvironmentStringsA")
+    extern "kernel32.dll" fn _proc_win_get_env_strs() -> *u8
+    @link_name("FreeEnvironmentStringsA")
+    extern "kernel32.dll" fn _proc_win_free_env_strs(blk: *u8) -> i32
+    @link_name("ReadFile")
+    extern "kernel32.dll" fn _proc_win_read(h: *void, @writes(n) buf: *u8, n: u32, rd: *u32, ov: *void) -> i32
+    @link_name("WriteFile")
+    extern "kernel32.dll" fn _proc_win_write(h: *void, @reads(n) buf: *const u8, n: u32, wr: *u32, ov: *void) -> i32
+} else when os == "macos" {
+    @link_name("posix_spawn")
+    extern "libSystem.B.dylib" fn _proc_mac_spawn(
+        pid_out: *i32,
+        @reads_cstr path: *const u8,
+        actions: *void,
+        attr: *void,
+        argv: **const u8,
+        envp: **const u8
+    ) -> i32
+    @link_name("posix_spawnp")
+    extern "libSystem.B.dylib" fn _proc_mac_spawnp(
+        pid_out: *i32,
+        @reads_cstr file: *const u8,
+        actions: *void,
+        attr: *void,
+        argv: **const u8,
+        envp: **const u8
+    ) -> i32
+    @link_name("posix_spawn_file_actions_init")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_init(actions: *void) -> i32
+    @link_name("posix_spawn_file_actions_destroy")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_destroy(actions: *void) -> i32
+    @link_name("posix_spawn_file_actions_adddup2")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_dup2(actions: *void, fd: i32, newfd: i32) -> i32
+    @link_name("posix_spawn_file_actions_addclose")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_close(actions: *void, fd: i32) -> i32
+    @link_name("posix_spawn_file_actions_addopen")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_open(
+        actions: *void, fd: i32, @reads_cstr path: *const u8, oflag: i32, mode: i32
+    ) -> i32
+    @link_name("posix_spawn_file_actions_addchdir_np")
+    extern "libSystem.B.dylib" fn _proc_mac_fa_chdir(actions: *void, @reads_cstr path: *const u8) -> i32
+    @link_name("pipe")
+    extern "libSystem.B.dylib" fn _proc_mac_pipe(fds: *i32) -> i32
+    @link_name("fcntl")
+    extern "libSystem.B.dylib" fn _proc_mac_fcntl(fd: i32, cmd: i32, ...) -> i32
+    @link_name("close")
+    extern "libSystem.B.dylib" fn _proc_mac_close(fd: i32) -> i32
+    @link_name("read")
+    extern "libSystem.B.dylib" fn _proc_mac_read(fd: i32, @writes(n) buf: *u8, n: u64) -> i64
+    @link_name("write")
+    extern "libSystem.B.dylib" fn _proc_mac_write(fd: i32, @reads(n) buf: *const u8, n: u64) -> i64
+    @link_name("waitpid")
+    extern "libSystem.B.dylib" fn _proc_mac_waitpid(pid: i32, status: *i32, opts: i32) -> i32
+    @link_name("kill")
+    extern "libSystem.B.dylib" fn _proc_mac_kill(pid: i32, sig: i32) -> i32
+    @link_name("_NSGetEnviron")
+    extern "libSystem.B.dylib" fn _proc_mac_ns_environ() -> ***const u8
+}
+
+// --- Untracked scratch bump allocator (zero std.mem / heap-lock dependency) ---
+
+fn _proc_scratch_init(sc: *_ProcScratch, cap: i64) -> bool {
+    var c = cap
+    if c < 65536 { c = 65536 }
+    let p = os_mmap_aligned(c, 4096, null as **u8)
+    if p == null {
+        sc.base = null as *u8
+        sc.pos = 0
+        sc.cap = 0
+        return false
+    }
+    sc.base = p
+    sc.pos = 0
+    sc.cap = c
+    return true
+}
+
+fn _proc_scratch_free(sc: *_ProcScratch) {
+    if sc.base != null {
+        os_munmap_aligned(sc.base, sc.cap, null as *u8)
+        sc.base = null as *u8
+    }
+    sc.pos = 0
+    sc.cap = 0
+}
+
+fn _proc_scratch_alloc(sc: *_ProcScratch, sz: i64, align: i64) -> *u8 {
+    if sc.base == null || sz <= 0 { return null as *u8 }
+    let a = align - 1
+    let p = (sc.pos + a) & (~a)
+    if p + sz > sc.cap { return null as *u8 }
+    sc.pos = p + sz
+    return sc.base + p
+}
+
+fn _proc_cstr_len(s: *const u8) -> i64 {
+    if s == null { return 0 }
+    var n: i64 = 0
+    while s[n] != 0u8 { n += 1 }
+    return n
+}
+
+fn _proc_copy(dst: *u8, src: *const u8, n: i64) {
+    var i: i64 = 0
+    while i < n { dst[i] = src[i]; i += 1 }
+}
+
+fn _proc_env_key_eq_raw(a: *const u8, a_len: i64, b: *const u8, b_len: i64) -> bool {
+    if a_len != b_len { return false }
+    var i: i64 = 0
+    while i < a_len {
+        var ca = a[i]
+        var cb = b[i]
+        when os == "windows" {
+            if ca >= ('a' as u8) && ca <= ('z' as u8) { ca = ca - 32u8 }
+            if cb >= ('a' as u8) && cb <= ('z' as u8) { cb = cb - 32u8 }
+        }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _proc_entry_key_len(entry: *const u8) -> i64 {
+    if entry == null { return 0 }
+    var i: i64 = 0
+    while entry[i] != 0u8 && entry[i] != ('=' as u8) { i += 1 }
+    if entry[i] != ('=' as u8) { return 0 }
+    return i
+}
+
+fn _proc_override_mentions(ov: []const ProcEnvPair, key: *const u8, klen: i64) -> bool {
+    if ov.ptr == null || ov.len <= 0 { return false }
+    var i: i64 = 0
+    while i < ov.len {
+        let k = ov[i].key
+        if k != null {
+            let kl = _proc_cstr_len(k)
+            if _proc_env_key_eq_raw(k, kl, key, klen) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn _proc_override_shadowed(ov: []const ProcEnvPair, idx: i64, key: *const u8, klen: i64) -> bool {
+    var j = idx + 1
+    while j < ov.len {
+        let k = ov[j].key
+        if k != null {
+            let kl = _proc_cstr_len(k)
+            if _proc_env_key_eq_raw(k, kl, key, klen) { return true }
+        }
+        j += 1
+    }
+    return false
+}
+
+fn _proc_raw_close(fd: i64) {
+    if fd < 0 { return }
+    when os == "windows" {
+        _proc_win_close(fd as *void)
+    } else when os == "macos" {
+        _proc_mac_close(fd as i32)
+    } else when arch == "aarch64" {
+        @syscall(57, fd)
+    } else {
+        @syscall(3, fd)
+    }
+}
+
+fn _proc_close_owned_pipes(p: *Process) {
+    if p.stdin_fd >= 0  { _proc_raw_close(p.stdin_fd);  p.stdin_fd  = -1 }
+    if p.stdout_fd >= 0 { _proc_raw_close(p.stdout_fd); p.stdout_fd = -1 }
+    if p.stderr_fd >= 0 { _proc_raw_close(p.stderr_fd); p.stderr_fd = -1 }
+}
+
+// --- Linux / Android direct-syscall child execution (zero libc, zero mem_rt locks) ---
+
+when os == "linux" || os == "android" {
+    struct _ProcLinuxPlan {
+        exec_path: *const u8,
+        argv: **const u8,
+        envp: **const u8,
+        cwd: *const u8,
+        in_mode: i32,
+        out_mode: i32,
+        err_mode: i32,
+        in_fd: i64,
+        out_fd: i64,
+        err_fd: i64,
+        err_pipe_w: i64,
+    }
+
+    // Runs strictly in the post-clone child before execve.
+    // Whitelisted in compiler/mem_rt/hooks.fsc (mem_rt_is_alloc_impl) so zero runtime locks are touched.
+    @inline(never)
+    @no_bounds_check
+    @allow(mem_all)
+    fn proc_linux_exec_child(plan: *_ProcLinuxPlan) {
+        var devnull: i64 = -1
+        if plan.in_mode == PROC_STDIO_NULL || plan.out_mode == PROC_STDIO_NULL || plan.err_mode == PROC_STDIO_NULL {
+            when arch == "aarch64" {
+                devnull = @syscall(56, -100, "/dev/null", 2, 0) // openat(AT_FDCWD, "/dev/null", O_RDWR, 0)
+            } else {
+                devnull = @syscall(257, -100, "/dev/null", 2, 0)
+            }
+            if devnull < 0 {
+                var ecode: i64 = devnull
+                when arch == "aarch64" {
+                    @syscall(64, plan.err_pipe_w, &ecode, 8)
+                    @syscall(94, 127)
+                } else {
+                    @syscall(1, plan.err_pipe_w, &ecode, 8)
+                    @syscall(231, 127)
+                }
+            }
+        }
+
+        // Resolve desired source fds for targets 0, 1, 2.
+        var src: [3]i64
+        var act: [3]i64
+        src[0] = -1; src[1] = -1; src[2] = -1
+        act[0] = 0;  act[1] = 0;  act[2] = 0
+        if plan.in_mode == PROC_STDIO_NULL       { src[0] = devnull;    act[0] = 1 }
+        else if plan.in_mode != PROC_STDIO_INHERIT  { src[0] = plan.in_fd;  act[0] = 1 }
+        if plan.out_mode == PROC_STDIO_NULL      { src[1] = devnull;    act[1] = 1 }
+        else if plan.out_mode != PROC_STDIO_INHERIT { src[1] = plan.out_fd; act[1] = 1 }
+        if plan.err_mode == PROC_STDIO_NULL      { src[2] = devnull;    act[2] = 1 }
+        else if plan.err_mode != PROC_STDIO_INHERIT { src[2] = plan.err_fd; act[2] = 1 }
+
+        // Prevent earlier dup3 into target t from clobbering a later source fd (or err_pipe_w).
+        var err_w = plan.err_pipe_w
+        if err_w >= 0 && err_w <= 2 {
+            when arch == "aarch64" { err_w = @syscall(25, err_w, 1030, 3) } // fcntl(F_DUPFD_CLOEXEC, 3)
+            else                   { err_w = @syscall(72, err_w, 1030, 3) }
+        }
+        var t: i64 = 0
+        while t < 3 {
+            if act[t] != 0 {
+                var j = t + 1
+                while j < 3 {
+                    if act[j] != 0 && src[j] == t {
+                        var nf: i64 = -1
+                        when arch == "aarch64" { nf = @syscall(25, src[j], 1030, 3) }
+                        else                   { nf = @syscall(72, src[j], 1030, 3) }
+                        if nf >= 0 { src[j] = nf }
+                    }
+                    j += 1
+                }
+                if src[t] == t {
+                    // Clear FD_CLOEXEC so the descriptor survives execve.
+                    when arch == "aarch64" { @syscall(25, t, 2, 0) }
+                    else                   { @syscall(72, t, 2, 0) }
+                } else {
+                    when arch == "aarch64" { @syscall(24, src[t], t, 0) }  // dup3(src, target, 0)
+                    else                   { @syscall(292, src[t], t, 0) } // dup3(src, target, 0)
+                }
+            }
+            t += 1
+        }
+        if devnull > 2 {
+            when arch == "aarch64" { @syscall(57, devnull) }
+            else                   { @syscall(3, devnull) }
+        }
+
+        if plan.cwd != null && plan.cwd[0] != 0u8 {
+            var cr: i64 = 0
+            when arch == "aarch64" { cr = @syscall(49, plan.cwd) }
+            else                   { cr = @syscall(80, plan.cwd) }
+            if cr < 0 {
+                var ecode: i64 = cr
+                when arch == "aarch64" {
+                    @syscall(64, err_w, &ecode, 8)
+                    @syscall(94, 127)
+                } else {
+                    @syscall(1, err_w, &ecode, 8)
+                    @syscall(231, 127)
+                }
+            }
+        }
+
+        var er: i64 = -1
+        when arch == "aarch64" {
+            er = @syscall(221, plan.exec_path, plan.argv, plan.envp) // execve
+            @syscall(64, err_w, &er, 8)
+            @syscall(94, 127)
+        } else {
+            er = @syscall(59, plan.exec_path, plan.argv, plan.envp) // execve
+            @syscall(1, err_w, &er, 8)
+            @syscall(231, 127)
+        }
+    }
+
+    // Load /proc/self/environ via direct syscalls (zero-libc fallback when std.env was not used).
+    fn _proc_linux_read_proc_environ(sc: *_ProcScratch, out_cnt: *i64) -> **const u8 {
+        *out_cnt = 0
+        var fd: i64 = -1
+        when arch == "aarch64" {
+            fd = @syscall(56, -100, "/proc/self/environ", 0x80000, 0) // O_RDONLY | O_CLOEXEC
+        } else {
+            fd = @syscall(257, -100, "/proc/self/environ", 0x80000, 0)
+        }
+        if fd < 0 { return null as **const u8 }
+        var cap: i64 = 131072
+        let raw = os_mmap_aligned(cap, 4096, null as **u8)
+        if raw == null { _proc_raw_close(fd); return null as **const u8 }
+        var total: i64 = 0
+        loop {
+            if total >= cap - 1 { break }
+            var n: i64 = 0
+            when arch == "aarch64" { n = @syscall(63, fd, raw + total, cap - 1 - total) }
+            else                   { n = @syscall(0, fd, raw + total, cap - 1 - total) }
+            if n <= 0 { break }
+            total += n
+        }
+        _proc_raw_close(fd)
+        raw[total] = 0u8
+        if total == 0 {
+            os_munmap_aligned(raw, cap, null as *u8)
+            return null as **const u8
+        }
+        // Copy raw into scratch and index NUL-delimited entries.
+        let dst = _proc_scratch_alloc(sc, total + 1, 1)
+        if dst == null {
+            os_munmap_aligned(raw, cap, null as *u8)
+            return null as **const u8
+        }
+        _proc_copy(dst, raw, total + 1)
+        os_munmap_aligned(raw, cap, null as *u8)
+        var cnt: i64 = 0
+        var pos: i64 = 0
+        while pos < total {
+            if dst[pos] != 0u8 { cnt += 1 }
+            while pos < total && dst[pos] != 0u8 { pos += 1 }
+            pos += 1
+        }
+        let arr = _proc_scratch_alloc(sc, (cnt + 1) * 8, 8) as **const u8
+        if arr == null { return null as **const u8 }
+        var idx: i64 = 0
+        pos = 0
+        while pos < total && idx < cnt {
+            if dst[pos] != 0u8 {
+                arr[idx] = (dst + pos) as *const u8
+                idx += 1
+            }
+            while pos < total && dst[pos] != 0u8 { pos += 1 }
+            pos += 1
+        }
+        arr[idx] = null as *const u8
+        *out_cnt = idx
+        return arr
+    }
+
+    fn _proc_linux_find_in_env(base_env: **const u8, base_cnt: i64, key: *const u8) -> *const u8 {
+        if base_env == null { return null as *const u8 }
+        let klen = _proc_cstr_len(key)
+        var i: i64 = 0
+        while i < base_cnt {
+            let e = base_env[i]
+            if e != null {
+                let ekl = _proc_entry_key_len(e)
+                if _proc_env_key_eq_raw(e, ekl, key, klen) {
+                    return e + klen + 1
+                }
+            }
+            i += 1
+        }
+        return null as *const u8
+    }
+
+    fn _proc_linux_resolve_path(sc: *_ProcScratch, prog: *const u8, envp: **const u8, env_cnt: i64) -> *const u8 {
+        if prog == null || prog[0] == 0u8 { return null as *const u8 }
+        let plen = _proc_cstr_len(prog)
+        var has_slash = false
+        var i: i64 = 0
+        while i < plen {
+            if prog[i] == ('/' as u8) { has_slash = true; break }
+            i += 1
+        }
+        if has_slash { return prog }
+        var path_val = _proc_linux_find_in_env(envp, env_cnt, "PATH")
+        if path_val == null || path_val[0] == 0u8 {
+            path_val = "/usr/local/bin:/usr/bin:/bin"
+        }
+        var cand: [4096]u8
+        var st: FsStat
+        var p: i64 = 0
+        loop {
+            var seg_start = p
+            while path_val[p] != 0u8 && path_val[p] != (':' as u8) { p += 1 }
+            let seg_len = p - seg_start
+            var out_len: i64 = 0
+            if seg_len == 0 {
+                cand[0] = '.' as u8
+                cand[1] = '/' as u8
+                out_len = 2
+            } else if seg_len + 1 + plen < 4095 {
+                _proc_copy(&cand[0], path_val + seg_start, seg_len)
+                out_len = seg_len
+                if cand[out_len - 1] != ('/' as u8) {
+                    cand[out_len] = '/' as u8
+                    out_len += 1
+                }
+            }
+            if out_len > 0 && out_len + plen < 4095 {
+                _proc_copy(&cand[out_len], prog, plen)
+                cand[out_len + plen] = 0u8
+                if fs_stat(&cand[0], &st) == 0 && st.kind == FS_KIND_FILE && (st.mode & 0x49u32) != 0u32 {
+                    let res = _proc_scratch_alloc(sc, out_len + plen + 1, 1)
+                    if res == null { return null as *const u8 }
+                    _proc_copy(res, &cand[0], out_len + plen + 1)
+                    return res as *const u8
+                }
+            }
+            if path_val[p] == 0u8 { break }
+            p += 1
+        }
+        return null as *const u8
+    }
+
+    fn _proc_linux_pipe2(fds: *i32) -> i64 {
+        when arch == "aarch64" {
+            return @syscall(59, fds, 0x80000) // pipe2(fds, O_CLOEXEC)
+        } else {
+            return @syscall(293, fds, 0x80000) // pipe2(fds, O_CLOEXEC)
+        }
+    }
+}
+
+// --- Shared POSIX envp builder (Linux / Android / macOS) ---
+
+when os != "windows" {
+    fn _proc_posix_build_envp(
+        sc: *_ProcScratch,
+        base_env: **const u8,
+        base_cnt: i64,
+        ov: []const ProcEnvPair,
+        clear_env: bool,
+        out_cnt: *i64
+    ) -> **const u8 {
+        var max_cnt = ov.len + 1
+        if !clear_env && base_cnt > 0 { max_cnt += base_cnt }
+        let out = _proc_scratch_alloc(sc, max_cnt * 8, 8) as **const u8
+        if out == null { *out_cnt = 0; return null as **const u8 }
+        var n: i64 = 0
+        if !clear_env && base_env != null {
+            var i: i64 = 0
+            while i < base_cnt {
+                let e = base_env[i]
+                if e != null {
+                    let kl = _proc_entry_key_len(e)
+                    if kl > 0 && !_proc_override_mentions(ov, e, kl) {
+                        out[n] = e
+                        n += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        if ov.ptr != null && ov.len > 0 {
+            var i: i64 = 0
+            while i < ov.len {
+                let k = ov[i].key
+                let v = ov[i].val
+                if k != null && k[0] != 0u8 {
+                    let kl = _proc_cstr_len(k)
+                    if !_proc_override_shadowed(ov, i, k, kl) && v != null {
+                        let vl = _proc_cstr_len(v)
+                        let s = _proc_scratch_alloc(sc, kl + 1 + vl + 1, 1)
+                        if s == null { *out_cnt = 0; return null as **const u8 }
+                        _proc_copy(s, k, kl)
+                        s[kl] = '=' as u8
+                        _proc_copy(s + kl + 1, v, vl)
+                        s[kl + 1 + vl] = 0u8
+                        out[n] = s as *const u8
+                        n += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        out[n] = null as *const u8
+        *out_cnt = n
+        return out
+    }
+
+    fn _proc_posix_decode_status(wstatus: i32, out: *ProcStatus) {
+        if out == null { return }
+        let sig = (wstatus & 0x7Fi32) as i64
+        if sig == 0 {
+            out.exited = true
+            out.exit_code = ((wstatus >> 8i32) & 0xFFi32) as i64
+            out.signal = 0
+        } else {
+            out.exited = false
+            out.exit_code = 128 + sig
+            out.signal = sig
+        }
+    }
+}
+
+// --- Windows command-line quoting & merged environment block ---
+
+when os == "windows" {
+    fn _proc_win_needs_quote(s: *const u8, n: i64) -> bool {
+        if n == 0 { return true }
+        var i: i64 = 0
+        while i < n {
+            let c = s[i]
+            if c == (' ' as u8) || c == ('\t' as u8) || c == ('"' as u8) { return true }
+            i += 1
+        }
+        return false
+    }
+
+    fn _proc_win_build_cmdline(sc: *_ProcScratch, argv: []const *const u8) -> *u8 {
+        // Worst-case expansion is ~2x bytes + quotes + spaces + NUL.
+        var est: i64 = 16
+        var i: i64 = 0
+        while i < argv.len {
+            let a = argv[i]
+            if a != null { est += _proc_cstr_len(a) * 2 + 4 }
+            else { est += 4 }
+            i += 1
+        }
+        let buf = _proc_scratch_alloc(sc, est, 1)
+        if buf == null { return null as *u8 }
+        var pos: i64 = 0
+        i = 0
+        while i < argv.len {
+            if i > 0 { buf[pos] = ' ' as u8; pos += 1 }
+            let a = argv[i]
+            let alen = _proc_cstr_len(a)
+            if !_proc_win_needs_quote(a, alen) {
+                _proc_copy(buf + pos, a, alen)
+                pos += alen
+            } else {
+                buf[pos] = '"' as u8; pos += 1
+                var bs: i64 = 0
+                var k: i64 = 0
+                while k < alen {
+                    let c = a[k]
+                    if c == ('\\' as u8) {
+                        bs += 1
+                    } else if c == ('"' as u8) {
+                        var b: i64 = 0
+                        while b < bs * 2 + 1 { buf[pos] = '\\' as u8; pos += 1; b += 1 }
+                        buf[pos] = '"' as u8; pos += 1
+                        bs = 0
+                    } else {
+                        var b: i64 = 0
+                        while b < bs { buf[pos] = '\\' as u8; pos += 1; b += 1 }
+                        buf[pos] = c; pos += 1
+                        bs = 0
+                    }
+                    k += 1
+                }
+                var b: i64 = 0
+                while b < bs * 2 { buf[pos] = '\\' as u8; pos += 1; b += 1 }
+                buf[pos] = '"' as u8; pos += 1
+            }
+            i += 1
+        }
+        buf[pos] = 0u8
+        return buf
+    }
+
+    fn _proc_win_build_env_block(sc: *_ProcScratch, ov: []const ProcEnvPair, clear_env: bool) -> *void {
+        if !clear_env && (ov.ptr == null || ov.len == 0) {
+            return null as *void // CreateProcessA inherits parent environment when lpEnvironment == null
+        }
+        // Estimate size from parent env block + overrides.
+        var raw_blk: *u8 = null as *u8
+        var base_bytes: i64 = 0
+        if !clear_env {
+            raw_blk = _proc_win_get_env_strs()
+            if raw_blk != null {
+                var p: i64 = 0
+                while raw_blk[p] != 0u8 {
+                    while raw_blk[p] != 0u8 { p += 1 }
+                    p += 1
+                }
+                base_bytes = p + 1
+            }
+        }
+        var ov_bytes: i64 = 16
+        if ov.ptr != null {
+            var i: i64 = 0
+            while i < ov.len {
+                if ov[i].key != null && ov[i].val != null {
+                    ov_bytes += _proc_cstr_len(ov[i].key) + _proc_cstr_len(ov[i].val) + 2
+                }
+                i += 1
+            }
+        }
+        let dst = _proc_scratch_alloc(sc, base_bytes + ov_bytes + 4, 1)
+        if dst == null {
+            if raw_blk != null { _proc_win_free_env_strs(raw_blk) }
+            return null as *void
+        }
+        var pos: i64 = 0
+        if raw_blk != null {
+            var p: i64 = 0
+            while raw_blk[p] != 0u8 {
+                let ent = (raw_blk + p) as *const u8
+                let elen = _proc_cstr_len(ent)
+                let kl = _proc_entry_key_len(ent)
+                if kl == 0 || !_proc_override_mentions(ov, ent, kl) {
+                    _proc_copy(dst + pos, ent, elen + 1)
+                    pos += elen + 1
+                }
+                p += elen + 1
+            }
+            _proc_win_free_env_strs(raw_blk)
+        }
+        if ov.ptr != null && ov.len > 0 {
+            var i: i64 = 0
+            while i < ov.len {
+                let k = ov[i].key
+                let v = ov[i].val
+                if k != null && k[0] != 0u8 {
+                    let kl = _proc_cstr_len(k)
+                    if !_proc_override_shadowed(ov, i, k, kl) && v != null {
+                        let vl = _proc_cstr_len(v)
+                        _proc_copy(dst + pos, k, kl)
+                        pos += kl
+                        dst[pos] = '=' as u8; pos += 1
+                        _proc_copy(dst + pos, v, vl)
+                        pos += vl
+                        dst[pos] = 0u8; pos += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        if pos == 0 {
+            dst[0] = 0u8
+            dst[1] = 0u8
+        } else {
+            dst[pos] = 0u8
+        }
+        return dst as *void
+    }
+}
+
+// --- Public Process API ---
+
+@allow(mem_all)
+fn proc_spawn(argv: []const *const u8, opts_in: *const ProcOpts) -> @acquire_res("process", fail=null) *Process {
+    if argv.ptr == null || argv.len <= 0 || argv[0] == null || argv[0][0] == 0u8 {
+        return null as *Process
+    }
+    var def_opts: ProcOpts
+    var opts = opts_in
+    if opts == null { opts = &def_opts }
+
+    let proc = os_mmap_aligned(4096, 4096, null as **u8) as *Process
+    if proc == null { return null as *Process }
+    proc.pid = -1
+    proc.win_handle = null as *void
+    proc.stdin_fd = -1
+    proc.stdout_fd = -1
+    proc.stderr_fd = -1
+    proc.reaped = 0i32
+
+    var sc: _ProcScratch
+    if !_proc_scratch_init(&sc, 262144) {
+        os_munmap_aligned(proc as *u8, 4096, null as *u8)
+        return null as *Process
+    }
+
+    when os == "windows" {
+        let cmdline = _proc_win_build_cmdline(&sc, argv)
+        if cmdline == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        let env_blk = _proc_win_build_env_block(&sc, opts.env_overrides, opts.clear_env)
+
+        // SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSecurityDescriptor=null, bInheritHandle=1
+        var sa: [24]u8
+        ((&sa[0]) as *u32)[0] = 24u32
+        ((&sa[16]) as *i32)[0] = 1i32
+
+        var child_in: *void = null as *void
+        var child_out: *void = null as *void
+        var child_err: *void = null as *void
+        var close_cin = false
+        var close_cout = false
+        var close_cerr = false
+        var custom_stdio = (opts.stdin_mode != PROC_STDIO_INHERIT ||
+                            opts.stdout_mode != PROC_STDIO_INHERIT ||
+                            opts.stderr_mode != PROC_STDIO_INHERIT)
+        var ok_setup = true
+
+        if custom_stdio {
+            if opts.stdin_mode == PROC_STDIO_INHERIT {
+                child_in = _proc_win_stdh(-10i32)
+            } else if opts.stdin_mode == PROC_STDIO_NULL {
+                child_in = _proc_win_create_file("NUL", 0x80000000u32, 3u32, &sa[0] as *void, 3u32, 0x80u32, null as *void)
+                if (child_in as i64) == -1 || child_in == null { ok_setup = false } else { close_cin = true }
+            } else if opts.stdin_mode == PROC_STDIO_PIPE {
+                var r_h: *void = null as *void
+                var w_h: *void = null as *void
+                if _proc_win_create_pipe(&r_h, &w_h, &sa[0] as *void, 0u32) == 0i32 {
+                    ok_setup = false
+                } else {
+                    _proc_win_set_handle_info(w_h, 1u32, 0u32) // parent write end non-inheritable
+                    child_in = r_h
+                    close_cin = true
+                    proc.stdin_fd = w_h as i64
+                }
+            } else if opts.stdin_mode == PROC_STDIO_FD {
+                child_in = opts.stdin_fd as *void
+                _proc_win_set_handle_info(child_in, 1u32, 1u32)
+            }
+
+            if ok_setup {
+                if opts.stdout_mode == PROC_STDIO_INHERIT {
+                    child_out = _proc_win_stdh(-11i32)
+                } else if opts.stdout_mode == PROC_STDIO_NULL {
+                    child_out = _proc_win_create_file("NUL", 0x40000000u32, 3u32, &sa[0] as *void, 3u32, 0x80u32, null as *void)
+                    if (child_out as i64) == -1 || child_out == null { ok_setup = false } else { close_cout = true }
+                } else if opts.stdout_mode == PROC_STDIO_PIPE {
+                    var r_h: *void = null as *void
+                    var w_h: *void = null as *void
+                    if _proc_win_create_pipe(&r_h, &w_h, &sa[0] as *void, 0u32) == 0i32 {
+                        ok_setup = false
+                    } else {
+                        _proc_win_set_handle_info(r_h, 1u32, 0u32) // parent read end non-inheritable
+                        child_out = w_h
+                        close_cout = true
+                        proc.stdout_fd = r_h as i64
+                    }
+                } else if opts.stdout_mode == PROC_STDIO_FD {
+                    child_out = opts.stdout_fd as *void
+                    _proc_win_set_handle_info(child_out, 1u32, 1u32)
+                }
+            }
+
+            if ok_setup {
+                if opts.stderr_mode == PROC_STDIO_INHERIT {
+                    child_err = _proc_win_stdh(-12i32)
+                } else if opts.stderr_mode == PROC_STDIO_NULL {
+                    child_err = _proc_win_create_file("NUL", 0x40000000u32, 3u32, &sa[0] as *void, 3u32, 0x80u32, null as *void)
+                    if (child_err as i64) == -1 || child_err == null { ok_setup = false } else { close_cerr = true }
+                } else if opts.stderr_mode == PROC_STDIO_PIPE {
+                    var r_h: *void = null as *void
+                    var w_h: *void = null as *void
+                    if _proc_win_create_pipe(&r_h, &w_h, &sa[0] as *void, 0u32) == 0i32 {
+                        ok_setup = false
+                    } else {
+                        _proc_win_set_handle_info(r_h, 1u32, 0u32)
+                        child_err = w_h
+                        close_cerr = true
+                        proc.stderr_fd = r_h as i64
+                    }
+                } else if opts.stderr_mode == PROC_STDIO_FD {
+                    child_err = opts.stderr_fd as *void
+                    _proc_win_set_handle_info(child_err, 1u32, 1u32)
+                }
+            }
+        }
+
+        // STARTUPINFOA (104 bytes on x64) and PROCESS_INFORMATION (24 bytes)
+        var si: [104]u8
+        var pi: [24]u8
+        ((&si[0]) as *u32)[0] = 104u32
+        if custom_stdio {
+            ((&si[60]) as *u32)[0] = 0x100u32 // STARTF_USESTDHANDLES
+            ((&si[80]) as **void)[0] = child_in
+            ((&si[88]) as **void)[0] = child_out
+            ((&si[96]) as **void)[0] = child_err
+        }
+
+        var spawned: i32 = 0i32
+        if ok_setup {
+            spawned = _proc_win_create_process(
+                null as *const u8, cmdline, null as *void, null as *void,
+                1i32, 0u32, env_blk, opts.cwd, &si[0], &pi[0]
+            )
+        }
+
+        if close_cin  { _proc_win_close(child_in) }
+        if close_cout { _proc_win_close(child_out) }
+        if close_cerr { _proc_win_close(child_err) }
+        _proc_scratch_free(&sc)
+
+        if spawned == 0i32 {
+            _proc_close_owned_pipes(proc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        let h_proc = ((&pi[0]) as **void)[0]
+        let h_thr  = ((&pi[8]) as **void)[0]
+        let dw_pid = ((&pi[16]) as *u32)[0]
+        if h_thr != null { _proc_win_close(h_thr) }
+        proc.win_handle = h_proc
+        proc.pid = dw_pid as i64
+        return proc
+    } else when os == "macos" {
+        let argv_p = _proc_scratch_alloc(&sc, (argv.len + 1) * 8, 8) as **const u8
+        if argv_p == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        var ai: i64 = 0
+        while ai < argv.len { argv_p[ai] = argv[ai]; ai += 1 }
+        argv_p[argv.len] = null as *const u8
+
+        let raw_ep = _proc_mac_ns_environ()
+        var base_env: **const u8 = null as **const u8
+        var base_cnt: i64 = 0
+        if raw_ep != null {
+            base_env = raw_ep[0]
+            if base_env != null {
+                while base_env[base_cnt] != null { base_cnt += 1 }
+            }
+        }
+        var env_cnt: i64 = 0
+        let envp = _proc_posix_build_envp(&sc, base_env, base_cnt, opts.env_overrides, opts.clear_env, &env_cnt)
+        if envp == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        var actions: *void = null as *void
+        if _proc_mac_fa_init((&actions) as *void) != 0i32 {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        var cin_fd: i32 = -1i32
+        var cout_fd: i32 = -1i32
+        var cerr_fd: i32 = -1i32
+        var ok_fa = true
+
+        if opts.stdin_mode == PROC_STDIO_NULL {
+            if _proc_mac_fa_open((&actions) as *void, 0i32, "/dev/null", 0i32, 0i32) != 0i32 { ok_fa = false }
+        } else if opts.stdin_mode == PROC_STDIO_PIPE {
+            var pfd: [2]i32
+            if _proc_mac_pipe(&pfd[0]) != 0i32 {
+                ok_fa = false
+            } else {
+                _proc_mac_fcntl(pfd[0], 2i32, 1i32)
+                _proc_mac_fcntl(pfd[1], 2i32, 1i32)
+                cin_fd = pfd[0]
+                proc.stdin_fd = pfd[1] as i64
+                if _proc_mac_fa_dup2((&actions) as *void, cin_fd, 0i32) != 0i32 { ok_fa = false }
+                if cin_fd != 0i32 { _proc_mac_fa_close((&actions) as *void, cin_fd) }
+                _proc_mac_fa_close((&actions) as *void, pfd[1])
+            }
+        } else if opts.stdin_mode == PROC_STDIO_FD {
+            if _proc_mac_fa_dup2((&actions) as *void, opts.stdin_fd as i32, 0i32) != 0i32 { ok_fa = false }
+        }
+
+        if ok_fa {
+            if opts.stdout_mode == PROC_STDIO_NULL {
+                if _proc_mac_fa_open((&actions) as *void, 1i32, "/dev/null", 1i32, 0i32) != 0i32 { ok_fa = false }
+            } else if opts.stdout_mode == PROC_STDIO_PIPE {
+                var pfd: [2]i32
+                if _proc_mac_pipe(&pfd[0]) != 0i32 {
+                    ok_fa = false
+                } else {
+                    _proc_mac_fcntl(pfd[0], 2i32, 1i32)
+                    _proc_mac_fcntl(pfd[1], 2i32, 1i32)
+                    proc.stdout_fd = pfd[0] as i64
+                    cout_fd = pfd[1]
+                    if _proc_mac_fa_dup2((&actions) as *void, cout_fd, 1i32) != 0i32 { ok_fa = false }
+                    if cout_fd != 1i32 { _proc_mac_fa_close((&actions) as *void, cout_fd) }
+                    _proc_mac_fa_close((&actions) as *void, pfd[0])
+                }
+            } else if opts.stdout_mode == PROC_STDIO_FD {
+                if _proc_mac_fa_dup2((&actions) as *void, opts.stdout_fd as i32, 1i32) != 0i32 { ok_fa = false }
+            }
+        }
+
+        if ok_fa {
+            if opts.stderr_mode == PROC_STDIO_NULL {
+                if _proc_mac_fa_open((&actions) as *void, 2i32, "/dev/null", 1i32, 0i32) != 0i32 { ok_fa = false }
+            } else if opts.stderr_mode == PROC_STDIO_PIPE {
+                var pfd: [2]i32
+                if _proc_mac_pipe(&pfd[0]) != 0i32 {
+                    ok_fa = false
+                } else {
+                    _proc_mac_fcntl(pfd[0], 2i32, 1i32)
+                    _proc_mac_fcntl(pfd[1], 2i32, 1i32)
+                    proc.stderr_fd = pfd[0] as i64
+                    cerr_fd = pfd[1]
+                    if _proc_mac_fa_dup2((&actions) as *void, cerr_fd, 2i32) != 0i32 { ok_fa = false }
+                    if cerr_fd != 2i32 { _proc_mac_fa_close((&actions) as *void, cerr_fd) }
+                    _proc_mac_fa_close((&actions) as *void, pfd[0])
+                }
+            } else if opts.stderr_mode == PROC_STDIO_FD {
+                if _proc_mac_fa_dup2((&actions) as *void, opts.stderr_fd as i32, 2i32) != 0i32 { ok_fa = false }
+            }
+        }
+
+        if ok_fa && opts.cwd != null && opts.cwd[0] != 0u8 {
+            if _proc_mac_fa_chdir((&actions) as *void, opts.cwd) != 0i32 { ok_fa = false }
+        }
+
+        var cpid: i32 = -1i32
+        var rc: i32 = -1i32
+        if ok_fa {
+            let prog = argv[0]
+            var has_slash = false
+            var pi_c: i64 = 0
+            while prog[pi_c] != 0u8 {
+                if prog[pi_c] == ('/' as u8) { has_slash = true; break }
+                pi_c += 1
+            }
+            if has_slash {
+                rc = _proc_mac_spawn(&cpid, prog, (&actions) as *void, null as *void, argv_p, envp)
+            } else {
+                rc = _proc_mac_spawnp(&cpid, prog, (&actions) as *void, null as *void, argv_p, envp)
+            }
+        }
+
+        _proc_mac_fa_destroy((&actions) as *void)
+        if cin_fd >= 0i32  { _proc_mac_close(cin_fd) }
+        if cout_fd >= 0i32 { _proc_mac_close(cout_fd) }
+        if cerr_fd >= 0i32 { _proc_mac_close(cerr_fd) }
+        _proc_scratch_free(&sc)
+
+        if rc != 0i32 || cpid <= 0i32 {
+            _proc_close_owned_pipes(proc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        proc.pid = cpid as i64
+        return proc
+    } else {
+        // Linux / Android: 100% zero-libc direct kernel syscalls.
+        let argv_p = _proc_scratch_alloc(&sc, (argv.len + 1) * 8, 8) as **const u8
+        if argv_p == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        var ai: i64 = 0
+        while ai < argv.len { argv_p[ai] = argv[ai]; ai += 1 }
+        argv_p[argv.len] = null as *const u8
+
+        var base_cnt: i64 = 0
+        var base_env: **const u8 = null as **const u8
+        let env_sym = @atomic_load(&_env_libc_environ_ptr, acquire)
+        if env_sym != null {
+            base_env = (env_sym as ***const u8)[0]
+        }
+        if base_env != null {
+            while base_env[base_cnt] != null { base_cnt += 1 }
+        } else {
+            base_env = _proc_linux_read_proc_environ(&sc, &base_cnt)
+        }
+
+        var env_cnt: i64 = 0
+        let envp = _proc_posix_build_envp(&sc, base_env, base_cnt, opts.env_overrides, opts.clear_env, &env_cnt)
+        if envp == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        // Resolve executable path BEFORE clone (using merged PATH, falling back to base PATH).
+        var exec_path = _proc_linux_resolve_path(&sc, argv[0], envp, env_cnt)
+        if exec_path == null && opts.clear_env {
+            exec_path = _proc_linux_resolve_path(&sc, argv[0], base_env, base_cnt)
+        }
+        if exec_path == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        var err_pipe: [2]i32
+        err_pipe[0] = -1i32; err_pipe[1] = -1i32
+        if _proc_linux_pipe2(&err_pipe[0]) < 0 {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        var cin_fd: i64 = -1
+        var cout_fd: i64 = -1
+        var cerr_fd: i64 = -1
+        var ok_pipes = true
+
+        if opts.stdin_mode == PROC_STDIO_PIPE {
+            var pfd: [2]i32
+            if _proc_linux_pipe2(&pfd[0]) < 0 { ok_pipes = false }
+            else { cin_fd = pfd[0] as i64; proc.stdin_fd = pfd[1] as i64 }
+        } else if opts.stdin_mode == PROC_STDIO_FD {
+            cin_fd = opts.stdin_fd
+        }
+
+        if ok_pipes {
+            if opts.stdout_mode == PROC_STDIO_PIPE {
+                var pfd: [2]i32
+                if _proc_linux_pipe2(&pfd[0]) < 0 { ok_pipes = false }
+                else { proc.stdout_fd = pfd[0] as i64; cout_fd = pfd[1] as i64 }
+            } else if opts.stdout_mode == PROC_STDIO_FD {
+                cout_fd = opts.stdout_fd
+            }
+        }
+
+        if ok_pipes {
+            if opts.stderr_mode == PROC_STDIO_PIPE {
+                var pfd: [2]i32
+                if _proc_linux_pipe2(&pfd[0]) < 0 { ok_pipes = false }
+                else { proc.stderr_fd = pfd[0] as i64; cerr_fd = pfd[1] as i64 }
+            } else if opts.stderr_mode == PROC_STDIO_FD {
+                cerr_fd = opts.stderr_fd
+            }
+        }
+
+        if !ok_pipes {
+            _proc_raw_close(err_pipe[0] as i64)
+            _proc_raw_close(err_pipe[1] as i64)
+            if opts.stdin_mode == PROC_STDIO_PIPE  && cin_fd >= 0  { _proc_raw_close(cin_fd) }
+            if opts.stdout_mode == PROC_STDIO_PIPE && cout_fd >= 0 { _proc_raw_close(cout_fd) }
+            if opts.stderr_mode == PROC_STDIO_PIPE && cerr_fd >= 0 { _proc_raw_close(cerr_fd) }
+            _proc_close_owned_pipes(proc)
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        let plan = _proc_scratch_alloc(&sc, sizeof(_ProcLinuxPlan), 8) as *_ProcLinuxPlan
+        plan.exec_path  = exec_path
+        plan.argv       = argv_p
+        plan.envp       = envp
+        plan.cwd        = opts.cwd
+        plan.in_mode    = opts.stdin_mode
+        plan.out_mode   = opts.stdout_mode
+        plan.err_mode   = opts.stderr_mode
+        plan.in_fd      = cin_fd
+        plan.out_fd     = cout_fd
+        plan.err_fd     = cerr_fd
+        plan.err_pipe_w = err_pipe[1] as i64
+
+        // clone(SIGCHLD=17, child_stack=0, ptid=0, ctid=0, regs=0) => exact fork semantics on x86-64 & AArch64.
+        var cpid: i64 = -1
+        when arch == "aarch64" {
+            cpid = @syscall(220, 17, 0, 0, 0, 0)
+        } else {
+            cpid = @syscall(56, 17, 0, 0, 0, 0)
+        }
+        if cpid == 0 {
+            proc_linux_exec_child(plan)
+        }
+
+        // Parent path
+        _proc_raw_close(err_pipe[1] as i64)
+        if opts.stdin_mode == PROC_STDIO_PIPE  && cin_fd >= 0  { _proc_raw_close(cin_fd) }
+        if opts.stdout_mode == PROC_STDIO_PIPE && cout_fd >= 0 { _proc_raw_close(cout_fd) }
+        if opts.stderr_mode == PROC_STDIO_PIPE && cerr_fd >= 0 { _proc_raw_close(cerr_fd) }
+
+        var exec_err: i64 = 0
+        var got_err_bytes: i64 = 0
+        if cpid > 0 {
+            loop {
+                var nr: i64 = 0
+                when arch == "aarch64" { nr = @syscall(63, err_pipe[0] as i64, ((&exec_err) as *u8) + got_err_bytes, 8 - got_err_bytes) }
+                else                   { nr = @syscall(0, err_pipe[0] as i64, ((&exec_err) as *u8) + got_err_bytes, 8 - got_err_bytes) }
+                if nr == -4 { continue } // EINTR
+                if nr <= 0 { break }
+                got_err_bytes += nr
+                if got_err_bytes >= 8 { break }
+            }
+        }
+        _proc_raw_close(err_pipe[0] as i64)
+        _proc_scratch_free(&sc)
+
+        if cpid < 0 || got_err_bytes > 0 {
+            if cpid > 0 {
+                var wst: i32 = 0i32
+                loop {
+                    var wr: i64 = 0
+                    when arch == "aarch64" { wr = @syscall(260, cpid, &wst, 0, null) } // wait4
+                    else                   { wr = @syscall(61, cpid, &wst, 0, null) }  // wait4
+                    if wr != -4 { break }
+                }
+            }
+            _proc_close_owned_pipes(proc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+
+        proc.pid = cpid
+        return proc
+    }
+}
+
+fn proc_pid(@use_res("process") p: *const Process) -> i64 {
+    if p == null { return -1 }
+    return p.pid
+}
+
+fn proc_write_stdin(@use_res("process") p: *Process, @reads(len) buf: *const u8, len: i64) -> i64 {
+    if p == null || p.stdin_fd < 0 || buf == null || len <= 0 { return -1 }
+    when os == "windows" {
+        var wr: u32 = 0u32
+        if _proc_win_write(p.stdin_fd as *void, buf, len as u32, &wr, null as *void) == 0i32 { return -1 }
+        return wr as i64
+    } else when os == "macos" {
+        return _proc_mac_write(p.stdin_fd as i32, buf, len as u64)
+    } else when arch == "aarch64" {
+        return @syscall(64, p.stdin_fd, buf, len)
+    } else {
+        return @syscall(1, p.stdin_fd, buf, len)
+    }
+}
+
+fn proc_read_stdout(@use_res("process") p: *Process, @writes(len) buf: *u8, len: i64) -> i64 {
+    if p == null || p.stdout_fd < 0 || buf == null || len <= 0 { return -1 }
+    var n: i64 = 0
+    when os == "windows" {
+        var rd: u32 = 0u32
+        if _proc_win_read(p.stdout_fd as *void, buf, len as u32, &rd, null as *void) == 0i32 { return 0 }
+        n = rd as i64
+    } else when os == "macos" {
+        n = _proc_mac_read(p.stdout_fd as i32, buf, len as u64)
+    } else when arch == "aarch64" {
+        n = @syscall(63, p.stdout_fd, buf, len)
+    } else {
+        n = @syscall(0, p.stdout_fd, buf, len)
+    }
+    when os != "linux" && memory != "off" && memory != "fast" {
+        if n > 0 { @rt_mark_init(buf, n) }
+    }
+    return n
+}
+
+fn proc_read_stderr(@use_res("process") p: *Process, @writes(len) buf: *u8, len: i64) -> i64 {
+    if p == null || p.stderr_fd < 0 || buf == null || len <= 0 { return -1 }
+    var n: i64 = 0
+    when os == "windows" {
+        var rd: u32 = 0u32
+        if _proc_win_read(p.stderr_fd as *void, buf, len as u32, &rd, null as *void) == 0i32 { return 0 }
+        n = rd as i64
+    } else when os == "macos" {
+        n = _proc_mac_read(p.stderr_fd as i32, buf, len as u64)
+    } else when arch == "aarch64" {
+        n = @syscall(63, p.stderr_fd, buf, len)
+    } else {
+        n = @syscall(0, p.stderr_fd, buf, len)
+    }
+    when os != "linux" && memory != "off" && memory != "fast" {
+        if n > 0 { @rt_mark_init(buf, n) }
+    }
+    return n
+}
+
+fn proc_close_stdin(@use_res("process") p: *Process) {
+    if p == null || p.stdin_fd < 0 { return }
+    _proc_raw_close(p.stdin_fd)
+    p.stdin_fd = -1
+}
+
+// Non-blocking wait: returns 1 if child has exited (filling `out` if non-null), 0 if still running, < 0 on error.
+// Caller must still release the handle via proc_wait() or proc_close().
+fn proc_try_wait(@use_res("process") p: *Process, out: *ProcStatus) -> i64 {
+    if p == null { return -1 }
+    if p.reaped != 0i32 {
+        if out != null { *out = p.status }
+        return 1
+    }
+    when os == "windows" {
+        if p.win_handle == null { return -1 }
+        let wr = _proc_win_wait(p.win_handle, 0u32)
+        if wr == 0x102u32 { return 0 } // WAIT_TIMEOUT
+        if wr != 0u32 { return -1 }
+        var code: u32 = 0u32
+        _proc_win_exit_code(p.win_handle, &code)
+        p.status = ProcStatus { exited: true, exit_code: code as i64, signal: 0 }
+        p.reaped = 1i32
+        if out != null { *out = p.status }
+        return 1
+    } else when os == "macos" {
+        var wst: i32 = 0i32
+        let r = _proc_mac_waitpid(p.pid as i32, &wst, 1i32) // WNOHANG = 1
+        if r == 0i32 { return 0 }
+        if r < 0i32  { return -1 }
+        _proc_posix_decode_status(wst, &p.status)
+        p.reaped = 1i32
+        if out != null { *out = p.status }
+        return 1
+    } else {
+        var wst: i32 = 0i32
+        var r: i64 = 0
+        loop {
+            when arch == "aarch64" { r = @syscall(260, p.pid, &wst, 1, null) } // wait4(WNOHANG=1)
+            else                   { r = @syscall(61, p.pid, &wst, 1, null) }
+            if r != -4 { break }
+        }
+        if r == 0 { return 0 }
+        if r < 0  { return -1 }
+        _proc_posix_decode_status(wst, &p.status)
+        p.reaped = 1i32
+        if out != null { *out = p.status }
+        return 1
+    }
+}
+
+fn proc_kill(@use_res("process") p: *Process) -> i64 {
+    if p == null || p.reaped != 0i32 { return -1 }
+    when os == "windows" {
+        if p.win_handle == null { return -1 }
+        if _proc_win_terminate(p.win_handle, 137u32) == 0i32 { return -1 }
+        return 0
+    } else when os == "macos" {
+        if _proc_mac_kill(p.pid as i32, 9i32) != 0i32 { return -1 }
+        return 0
+    } else when arch == "aarch64" {
+        let r = @syscall(129, p.pid, 9) // kill(pid, SIGKILL)
+        if r < 0 { return r }
+        return 0
+    } else {
+        let r = @syscall(62, p.pid, 9) // kill(pid, SIGKILL)
+        if r < 0 { return r }
+        return 0
+    }
+}
+
+// Block until the child exits, close remaining pipes and OS handles, and free the Process.
+fn proc_wait(@release_res("process") p: *Process, out: *ProcStatus) -> i64 {
+    if p == null { return -1 }
+    var rc: i64 = 0
+    if p.reaped == 0i32 {
+        when os == "windows" {
+            if p.win_handle == null {
+                rc = -1
+            } else {
+                let wr = _proc_win_wait(p.win_handle, 0xFFFFFFFFu32) // INFINITE
+                if wr != 0u32 {
+                    rc = -1
+                } else {
+                    var code: u32 = 0u32
+                    _proc_win_exit_code(p.win_handle, &code)
+                    p.status = ProcStatus { exited: true, exit_code: code as i64, signal: 0 }
+                    p.reaped = 1i32
+                }
+            }
+        } else when os == "macos" {
+            var wst: i32 = 0i32
+            let r = _proc_mac_waitpid(p.pid as i32, &wst, 0i32)
+            if r < 0i32 {
+                rc = -1
+            } else {
+                _proc_posix_decode_status(wst, &p.status)
+                p.reaped = 1i32
+            }
+        } else {
+            var wst: i32 = 0i32
+            var r: i64 = 0
+            loop {
+                when arch == "aarch64" { r = @syscall(260, p.pid, &wst, 0, null) }
+                else                   { r = @syscall(61, p.pid, &wst, 0, null) }
+                if r != -4 { break }
+            }
+            if r < 0 {
+                rc = r
+            } else {
+                _proc_posix_decode_status(wst, &p.status)
+                p.reaped = 1i32
+            }
+        }
+    }
+    if rc == 0 && out != null { *out = p.status }
+    _proc_close_owned_pipes(p)
+    when os == "windows" {
+        if p.win_handle != null {
+            _proc_win_close(p.win_handle)
+            p.win_handle = null as *void
+        }
+    }
+    os_munmap_aligned(p as *u8, 4096, null as *u8)
+    return rc
+}
+
+// Release the Process handle and close owned pipes without waiting.
+fn proc_close(@release_res("process") p: *Process) {
+    if p == null { return }
+    _proc_close_owned_pipes(p)
+    when os == "windows" {
+        if p.win_handle != null {
+            _proc_win_close(p.win_handle)
+            p.win_handle = null as *void
+        }
+    }
+    os_munmap_aligned(p as *u8, 4096, null as *u8)
+}
+
+// Convenience wrapper: spawn a process and wait for completion. Returns 0 on success, < 0 on failure.
+fn proc_run(argv: []const *const u8, opts: *const ProcOpts, out: *ProcStatus) -> i64 {
+    let p = proc_spawn(argv, opts)
+    if p == null { return -1 }
+    return proc_wait(p, out)
+}
