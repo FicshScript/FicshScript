@@ -943,23 +943,39 @@ fn a64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
         return i
     }
     if op == IROp.SpatialCheck {
-        // 3-insn register-only fast path on ARM64 (sub; cmp; b.hs .cold_slow)
-        if (inst.aux < 0 && g_rt_fn_check_access >= 0) || (inst.aux >= 0 && g_rt_fn_check_prov >= 0) {
-            let pr = a64_load_gpr(inst.a, A64_S0)
-            let br = a64_load_gpr(inst.b, A64_S1)
-            a64_sub_rr(A64_S0, pr, br)
-            let lr = a64_load_gpr(inst.sret, A64_S1)
-            a64_cmp_rr(A64_S0, lr)
-            let j_miss = a64_b_cond_patch(A64_CC_CS) // b.hs (unsigned >=; limit==0 always misses!)
-            var smck: i64 = 10
-            var sva: i64 = inst.a
-            var svb: i64 = -1
-            if inst.aux >= 0 {
-                smck = 11
-                sva = inst.aux
-                svb = inst.a
+        // Index-space fast path (b <= -2: code = -b - 2, bit0=prov, bits1..3=sh, bits4+=field_off): 2-insn cmp + b.hs!
+        // Pointer-space fast path (b >= 0): 3-insn sub + cmp + b.hs!
+        let is_idx_sp = (inst.b <= -2)
+        var idx_code: i64 = 0
+        if is_idx_sp { idx_code = -inst.b - 2 }
+        let is_prov_sp = (is_idx_sp && (idx_code & 1) != 0) || (!is_idx_sp && inst.aux >= 0)
+        if (!is_prov_sp && g_rt_fn_check_access >= 0) || (is_prov_sp && g_rt_fn_check_prov >= 0) {
+            if is_idx_sp {
+                let ir_r = a64_load_gpr(inst.a, A64_S0)
+                let lr = a64_load_gpr(inst.sret, A64_S1)
+                a64_cmp_rr(ir_r, lr)
+                let j_miss = a64_b_cond_patch(A64_CC_CS)
+                let sp_sh  = (idx_code >> 1) & 7
+                let sp_off = idx_code >> 4
+                let smck = (12 + (idx_code & 1)) | (sp_sh << 12) | (sp_off << 16)
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, inst.aux, inst.a, inst.imm, inst.line, g_ra_ir_live_fp[i])
+            } else {
+                let pr = a64_load_gpr(inst.a, A64_S0)
+                let br = a64_load_gpr(inst.b, A64_S1)
+                a64_sub_rr(A64_S0, pr, br)
+                let lr = a64_load_gpr(inst.sret, A64_S1)
+                a64_cmp_rr(A64_S0, lr)
+                let j_miss = a64_b_cond_patch(A64_CC_CS) // b.hs (unsigned >=; limit==0 always misses!)
+                var smck: i64 = 10
+                var sva: i64 = inst.a
+                var svb: i64 = -1
+                if inst.aux >= 0 {
+                    smck = 11
+                    sva = inst.aux
+                    svb = inst.a
+                }
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line, g_ra_ir_live_fp[i])
             }
-            ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line, g_ra_ir_live_fp[i])
         }
         i += 1
         return i
@@ -1224,11 +1240,14 @@ fn a64_emit_cold_stubs(fi: i64) {
 
         // W4.4 per-site live-FP filter (0-FP sites skip NEON save/restore even inside FP functions!)
         let site_fp = (fn_uses_fp && g_mc_cold_live_fp[mi] != 0)
-        let raw_mck = g_mc_cold_prov[mi]
-        let is_sp_cold = (raw_mck == 10 || raw_mck == 11)
+        let raw_mck = g_mc_cold_prov[mi] & 255
+        let is_idx_sp  = (raw_mck == 12 || raw_mck == 13)
+        let is_sp_cold = (raw_mck >= 10 && raw_mck <= 13)
+        let idx_sp_sh  = (g_mc_cold_prov[mi] >> 12) & 7
+        let idx_sp_off = (g_mc_cold_prov[mi] >> 16) & 255
         var mck = raw_mck
-        if raw_mck == 10 { mck = 0 }
-        else if raw_mck == 11 { mck = 1 }
+        if raw_mck == 10 || raw_mck == 12 { mck = 0 }
+        else if raw_mck == 11 || raw_mck == 13 { mck = 1 }
         var mc_tgt: i64 = g_a64_bibop_mc_off
         if !site_fp && g_a64_bibop_mc_gpr_off >= 0 { mc_tgt = g_a64_bibop_mc_gpr_off }
         if mck == 0 && mc_tgt >= 0 {
@@ -1238,8 +1257,17 @@ fn a64_emit_cold_stubs(fi: i64) {
                 a64_stp64(A64_X0, A64_X1, A64_SP, 0)
                 a64_stp64(A64_X2, A64_X3, A64_SP, 16)
                 a64_stp64(A64_X4, A64_X8, A64_SP, 32)
-                a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
-                a64_mov_rr(A64_X0, A64_S0)
+                if is_idx_sp {
+                    a64_load_gpr_into(g_mc_cold_vb[mi], A64_S1)
+                    if idx_sp_sh > 0 { a64_lsl_imm(A64_S1, A64_S1, idx_sp_sh) }
+                    if idx_sp_off > 0 { a64_add_imm(A64_S1, A64_S1, idx_sp_off) }
+                    a64_mov_rr(A64_X0, A64_S1)
+                    a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
+                    a64_add_rr(A64_X0, A64_S0, A64_X0)
+                } else {
+                    a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
+                    a64_mov_rr(A64_X0, A64_S0)
+                }
             } else {
                 a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
             }
@@ -1272,14 +1300,24 @@ fn a64_emit_cold_stubs(fi: i64) {
                 a64_stp64(A64_X0, A64_X1, A64_SP, 0)
                 a64_stp64(A64_X2, A64_X3, A64_SP, 16)
                 a64_stp64(A64_X4, A64_X8, A64_SP, 32)
-                a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
-                if g_mc_cold_vb[mi] == g_mc_cold_va[mi] {
-                    a64_mov_rr(A64_X0, A64_S0)
-                    a64_mov_rr(A64_X1, A64_S0)
-                } else {
+                if is_idx_sp {
                     a64_load_gpr_into(g_mc_cold_vb[mi], A64_S1)
-                    a64_mov_rr(A64_X0, A64_S0)
+                    if idx_sp_sh > 0 { a64_lsl_imm(A64_S1, A64_S1, idx_sp_sh) }
+                    if idx_sp_off > 0 { a64_add_imm(A64_S1, A64_S1, idx_sp_off) }
                     a64_mov_rr(A64_X1, A64_S1)
+                    a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
+                    a64_mov_rr(A64_X0, A64_S0)
+                    a64_add_rr(A64_X1, A64_X0, A64_X1)
+                } else {
+                    a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
+                    if g_mc_cold_vb[mi] == g_mc_cold_va[mi] {
+                        a64_mov_rr(A64_X0, A64_S0)
+                        a64_mov_rr(A64_X1, A64_S0)
+                    } else {
+                        a64_load_gpr_into(g_mc_cold_vb[mi], A64_S1)
+                        a64_mov_rr(A64_X0, A64_S0)
+                        a64_mov_rr(A64_X1, A64_S1)
+                    }
                 }
             } else {
                 a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
@@ -1353,8 +1391,17 @@ fn a64_emit_cold_stubs(fi: i64) {
         if site_fp { a64_emit_save_all_neon(96) }
 
         if mck == 1 || mck == 8 {
-            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
-            a64_load_gpr_into(g_mc_cold_vb[mi], A64_X1)
+            if is_idx_sp {
+                a64_load_gpr_into(g_mc_cold_vb[mi], A64_S1)
+                if idx_sp_sh > 0 { a64_lsl_imm(A64_S1, A64_S1, idx_sp_sh) }
+                if idx_sp_off > 0 { a64_add_imm(A64_S1, A64_S1, idx_sp_off) }
+                a64_mov_rr(A64_X1, A64_S1)
+                a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+                a64_add_rr(A64_X1, A64_X0, A64_X1)
+            } else {
+                a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+                a64_load_gpr_into(g_mc_cold_vb[mi], A64_X1)
+            }
             a64_mov_ri64(A64_X2, g_mc_cold_sz[mi])
             a64_mov_ri64(A64_X3, g_mc_cold_line[mi])
             let pc = a64_bl_patch()
@@ -1391,7 +1438,16 @@ fn a64_emit_cold_stubs(fi: i64) {
             let pc = a64_bl_patch()
             add_reloc_fmt(RelocKind.FnCall, RelocFmt.Arm64Bl26, pc, g_rt_fn_stack_pop)
         } else {
-            a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            if is_idx_sp {
+                a64_load_gpr_into(g_mc_cold_vb[mi], A64_S1)
+                if idx_sp_sh > 0 { a64_lsl_imm(A64_S1, A64_S1, idx_sp_sh) }
+                if idx_sp_off > 0 { a64_add_imm(A64_S1, A64_S1, idx_sp_off) }
+                a64_mov_rr(A64_X0, A64_S1)
+                a64_load_gpr_into(g_mc_cold_va[mi], A64_S0)
+                a64_add_rr(A64_X0, A64_S0, A64_X0)
+            } else {
+                a64_load_gpr_into(g_mc_cold_va[mi], A64_X0)
+            }
             a64_mov_ri64(A64_X1, g_mc_cold_sz[mi])
             a64_mov_ri64(A64_X2, g_mc_cold_line[mi])
             let pc = a64_bl_patch()

@@ -946,12 +946,59 @@ fn x64_tokq_push(tk: i64, t_len: i64, t_reg: i64, res: i64, ja: i64, jb: i64, ms
     g_tokq_cnt += 1
 }
 
+fn x64_emit_tok_load_loc(dst_reg: i64, loc: i64) {
+    if (loc & 1) != 0 {
+        let r = loc >> 1
+        if r == REG_RDX { enc_load64(dst_reg, REG_RSP, 0) }
+        else if r == REG_RCX { enc_load64(dst_reg, REG_RSP, 8) }
+        else { enc_mov_rr(dst_reg, r) }
+    } else {
+        enc_load64(dst_reg, REG_RBP, loc >> 1)
+    }
+}
+
 // Emit the queued append-token blocks (after the last function) and move their entry jumps onto them.
 fn x64_emit_tok_far() {
     var q: i64 = 0
     var fails: [12]i64
     while q < g_tokq_cnt {
         let e = g_tokq + q * 8
+        if e[0] == 4 {
+            // Pointer-space write SpatialCheck append-token wrapper: preserves RCX/RDX (16B aligned).
+            let res_pop = g_code.len
+            enc_pop(REG_RDX)
+            enc_pop(REG_RCX)
+            let j_res = enc_jmp_rel32()
+            buf_patch32(&g_code, j_res, e[3] - (j_res + 4))
+            let tblk = g_code.len
+            if e[4] >= 0 { buf_patch32(&g_code, e[4], tblk - (e[4] + 4)) }
+            enc_push(REG_RCX)
+            enc_push(REG_RDX)
+            x64_emit_tok_load_loc(REG_RAX, e[2])     // rax = bp
+            enc_mov_rr(REG_RDX, REG_RAX)
+            enc_shift_imm(5, REG_RDX, 12)
+            enc_imul_rri(REG_RDX, REG_RDX, 69905)
+            enc_shift_imm(5, REG_RDX, 15)
+            enc_alu_ri(4, REG_RDX, 510)              // rdx = slot(bp) * 2
+            let p_mb0 = enc_lea_rip(REG_RCX)
+            add_reloc(RelocKind.GlobalBss, p_mb0, g_globals[g_rt_gl_mru_base].bss_off)
+            enc_load64_sib(REG_RCX, REG_RCX, REG_RDX, 8, 0) // rcx = mru_base[slot]
+            enc_alu_rr(0x39, REG_RAX, REG_RCX)       // cmp bp, mru_base[slot]
+            let j_ne = enc_jcc_rel32(5)              // jne .fail_pop
+            x64_emit_tok_load_loc(REG_RAX, e[5])     // rax = dp
+            enc_alu_rr(0x29, REG_RAX, REG_RCX)       // rax = dp - mru_base[slot]
+            let nf = x64_emit_tok_cold(1, e[1], -1, res_pop, &fails[0])
+            let fail_pop = g_code.len
+            buf_patch32(&g_code, j_ne, fail_pop - (j_ne + 4))
+            var k: i64 = 0
+            while k < nf { buf_patch32(&g_code, fails[k], fail_pop - (fails[k] + 4)); k += 1 }
+            enc_pop(REG_RDX)
+            enc_pop(REG_RCX)
+            let j_fail = enc_jmp_rel32()
+            buf_patch32(&g_code, j_fail, e[6] - (j_fail + 4))
+            q += 1
+            continue
+        }
         let tblk = g_code.len
         if e[4] >= 0 { buf_patch32(&g_code, e[4], tblk - (e[4] + 4)) }
         if e[5] >= 0 { buf_patch32(&g_code, e[5], tblk - (e[5] + 4)) }
@@ -1429,32 +1476,56 @@ fn x64_emit_mem_check_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64
         return i
     }
     if op == IROp.SpatialCheck {
-        // 4-insn fast path (spill-folded via RBP or Tier-0 RAX/R11; cold stub uses BiBOP trampoline):
-        //   rax = ptr - v_base; cmp rax, v_limit; jae .cold_slow (limit==0 always misses!)
-        if (inst.aux < 0 && g_rt_fn_check_access >= 0) || (inst.aux >= 0 && g_rt_fn_check_prov >= 0) {
-            load_gpr_into(inst.a, REG_RAX)
-            if g_ra_reg[inst.b] < 0 && g_ra_remat_kind[inst.b] == 0 {
-                enc_alu64_rm(0x2B, REG_RAX, REG_RBP, g_ra_spill[inst.b])
+        // Index-space fast path (b <= -2: code = -b - 2, bit0=prov, bits1..3=sh, bits4+=field_off): 1 macro-fused cmp+jae!
+        // Pointer-space fast path (b >= 0): rax = ptr - v_base; cmp rax, v_limit; jae .cold_slow
+        let is_idx_sp = (inst.b <= -2)
+        var idx_code: i64 = 0
+        if is_idx_sp { idx_code = -inst.b - 2 }
+        let is_prov_sp = (is_idx_sp && (idx_code & 1) != 0) || (!is_idx_sp && inst.aux >= 0)
+        if (!is_prov_sp && g_rt_fn_check_access >= 0) || (is_prov_sp && g_rt_fn_check_prov >= 0) {
+            if is_idx_sp {
+                let ir_r = load_gpr(inst.a, REG_RAX)
+                if g_ra_reg[inst.sret] < 0 && g_ra_remat_kind[inst.sret] == 0 {
+                    enc_alu64_rm(0x3B, ir_r, REG_RBP, g_ra_spill[inst.sret])
+                } else {
+                    let lr = load_gpr(inst.sret, REG_R11)
+                    enc_alu_rr(0x39, ir_r, lr)          // cmp idx, elem_lim
+                }
+                let j_miss = enc_jcc_rel32(3)          // jae .cold_slow
+                let sp_sh  = (idx_code >> 1) & 7
+                let sp_off = idx_code >> 4
+                let smck = (12 + (idx_code & 1)) | (sp_sh << 12) | (sp_off << 16)
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, inst.aux, inst.a, inst.imm, inst.line, g_ra_ir_live_fp[i])
             } else {
-                let br = load_gpr(inst.b, REG_R11)
-                enc_alu_rr(0x29, REG_RAX, br)          // sub rax, v_base
+                load_gpr_into(inst.a, REG_RAX)
+                if g_ra_reg[inst.b] < 0 && g_ra_remat_kind[inst.b] == 0 {
+                    enc_alu64_rm(0x2B, REG_RAX, REG_RBP, g_ra_spill[inst.b])
+                } else {
+                    let br = load_gpr(inst.b, REG_R11)
+                    enc_alu_rr(0x29, REG_RAX, br)          // sub rax, v_base
+                }
+                if g_ra_reg[inst.sret] < 0 && g_ra_remat_kind[inst.sret] == 0 {
+                    enc_alu64_rm(0x3B, REG_RAX, REG_RBP, g_ra_spill[inst.sret])
+                } else {
+                    let lr = load_gpr(inst.sret, REG_R11)
+                    enc_alu_rr(0x39, REG_RAX, lr)          // cmp (ptr - v_base), v_limit
+                }
+                let j_miss = enc_jcc_rel32(3)          // jae .cold_slow
+                var smck: i64 = 10
+                var sva: i64 = inst.a
+                var svb: i64 = -1
+                if inst.aux >= 0 {
+                    smck = 11
+                    sva = inst.aux
+                    svb = inst.a
+                }
+                if inst.imm < 0 && -inst.imm <= 1073741824 && x64_tok_kind_ok() {
+                    let va_ok = (sva >= 0 && (g_ra_reg[sva] >= 0 || g_ra_remat_kind[sva] == 0))
+                    let vb_ok = (svb < 0 || g_ra_reg[svb] >= 0 || g_ra_remat_kind[svb] == 0)
+                    if va_ok && vb_ok { smck = smck | (4 << 8) }
+                }
+                ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line, g_ra_ir_live_fp[i])
             }
-            if g_ra_reg[inst.sret] < 0 && g_ra_remat_kind[inst.sret] == 0 {
-                enc_alu64_rm(0x3B, REG_RAX, REG_RBP, g_ra_spill[inst.sret])
-            } else {
-                let lr = load_gpr(inst.sret, REG_R11)
-                enc_alu_rr(0x39, REG_RAX, lr)          // cmp (ptr - v_base), v_limit
-            }
-            let j_miss = enc_jcc_rel32(3)          // jae .cold_slow
-            var smck: i64 = 10
-            var sva: i64 = inst.a
-            var svb: i64 = -1
-            if inst.aux >= 0 {
-                smck = 11
-                sva = inst.aux
-                svb = inst.a
-            }
-            ra_push_mc_cold(j_miss, -1, -1, g_code.len, smck, sva, svb, inst.imm, inst.line, g_ra_ir_live_fp[i])
         }
         i += 1
         return i
@@ -1669,8 +1740,17 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
         // Write sites with an append-token block (see x64_emit_tok_cold): queue it with the size/offset jumps
         // that enter it; x64_emit_tok_far emits it after every function, so the functions keep the layout
         // they have without token blocks. Until then those jumps go to the slow stub, like every miss.
-        let tk = g_mc_cold_prov[mi] >> 8
-        if tk != 0 {
+        let tk = (g_mc_cold_prov[mi] >> 8) & 15
+        if tk == 4 {
+            let bp_v = g_mc_cold_va[mi]
+            var dp_v = g_mc_cold_vb[mi]
+            if dp_v < 0 { dp_v = bp_v }
+            var bp_loc: i64 = g_ra_spill[bp_v] * 2
+            if g_ra_reg[bp_v] >= 0 { bp_loc = g_ra_reg[bp_v] * 2 + 1 }
+            var dp_loc: i64 = g_ra_spill[dp_v] * 2
+            if g_ra_reg[dp_v] >= 0 { dp_loc = g_ra_reg[dp_v] * 2 + 1 }
+            x64_tokq_push(4, -g_mc_cold_sz[mi], bp_loc, g_mc_cold_res[mi], g_mc_cold_p0[mi], dp_loc, mstub)
+        } else if tk != 0 {
             var t_len: i64 = -g_mc_cold_sz[mi]
             var t_reg: i64 = -1
             if tk == 3 {
@@ -1688,10 +1768,13 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
         let site_fp  = (fn_uses_fp && g_mc_cold_live_fp[mi] != 0)
         let site_avx = (site_fp && g_fn_uses_avx2 != 0 && cpu_has(CPU_FEAT_AVX))
         let raw_mck = g_mc_cold_prov[mi] & 255
-        let is_sp_cold = (raw_mck == 10 || raw_mck == 11)
+        let is_idx_sp  = (raw_mck == 12 || raw_mck == 13)
+        let is_sp_cold = (raw_mck >= 10 && raw_mck <= 13)
+        let idx_sp_sh  = (g_mc_cold_prov[mi] >> 12) & 7
+        let idx_sp_off = (g_mc_cold_prov[mi] >> 16) & 255
         var mck = raw_mck
-        if raw_mck == 10 { mck = 0 }
-        else if raw_mck == 11 { mck = 1 }
+        if raw_mck == 10 || raw_mck == 12 { mck = 0 }
+        else if raw_mck == 11 || raw_mck == 13 { mck = 1 }
         var mc_tgt: i64 = g_x64_bibop_mc_off
         if !site_fp && g_x64_bibop_mc_gpr_off >= 0 { mc_tgt = g_x64_bibop_mc_gpr_off }
         else if site_avx && g_x64_bibop_mc_avx_off >= 0 { mc_tgt = g_x64_bibop_mc_avx_off }
@@ -1700,7 +1783,15 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
             // SpatialCheck preserves RCX/RDX in RA -> push/pop RCX+RDX (16B -> RSP % 16 == 0) in cold stub only!
             if is_sp_cold { enc_push(REG_RCX); enc_push(REG_RDX) }
             if g_x64_r11_allocated { enc_push(REG_R11); enc_push(REG_R11) }
-            load_gpr_into(g_mc_cold_va[mi], REG_RAX)
+            if is_idx_sp {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+                if idx_sp_sh > 0 { enc_shift_imm(4, REG_RAX, idx_sp_sh) }
+                if idx_sp_off > 0 { enc_alu_ri(0, REG_RAX, idx_sp_off) }
+                load_gpr_into(g_mc_cold_va[mi], REG_R11)
+                enc_alu_rr(0x01, REG_RAX, REG_R11)
+            } else {
+                load_gpr_into(g_mc_cold_va[mi], REG_RAX)
+            }
             enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
             enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
             let pc = enc_call_rel32()
@@ -1727,11 +1818,19 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
             // Tiny custom-ABI stub -> shared BiBOP ProvCheck trampoline
             if is_sp_cold { enc_push(REG_RCX); enc_push(REG_RDX) }
             if g_x64_r11_allocated { enc_push(REG_R11); enc_push(REG_R11) }
-            load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
-            if g_mc_cold_va[mi] == g_mc_cold_vb[mi] {
-                enc_mov_rr(REG_R11, REG_RAX)
-            } else {
+            if is_idx_sp {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+                if idx_sp_sh > 0 { enc_shift_imm(4, REG_RAX, idx_sp_sh) }
+                if idx_sp_off > 0 { enc_alu_ri(0, REG_RAX, idx_sp_off) }
                 load_gpr_into(g_mc_cold_va[mi], REG_R11)
+                enc_alu_rr(0x01, REG_RAX, REG_R11)
+            } else {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+                if g_mc_cold_va[mi] == g_mc_cold_vb[mi] {
+                    enc_mov_rr(REG_R11, REG_RAX)
+                } else {
+                    load_gpr_into(g_mc_cold_va[mi], REG_R11)
+                }
             }
             enc_mov_ri64(REG_RCX, g_mc_cold_sz[mi])
             enc_mov_ri64(REG_RDX, g_mc_cold_line[mi])
@@ -1800,7 +1899,10 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
         if mck == 1 || mck == 8 {
             // Load vb -> RAX FIRST then va -> R11 (safe even when R11 is RA-allocated!)
             load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+            if is_idx_sp && idx_sp_sh > 0 { enc_shift_imm(4, REG_RAX, idx_sp_sh) }
+            if is_idx_sp && idx_sp_off > 0 { enc_alu_ri(0, REG_RAX, idx_sp_off) }
             load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if is_idx_sp { enc_alu_rr(0x01, REG_RAX, REG_R11) }
             if is_win {
                 enc_mov_rr(REG_RCX, REG_R11)
                 enc_mov_rr(REG_RDX, REG_RAX)
@@ -1885,7 +1987,15 @@ fn x64_emit_cold_stubs(fi: i64, is_win: bool, is_frameless_leaf: bool) {
             let pc = enc_call_rel32()
             add_reloc(RelocKind.FnCall, pc, g_rt_fn_stack_pop)
         } else {
-            load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            if is_idx_sp {
+                load_gpr_into(g_mc_cold_vb[mi], REG_RAX)
+                if idx_sp_sh > 0 { enc_shift_imm(4, REG_RAX, idx_sp_sh) }
+                if idx_sp_off > 0 { enc_alu_ri(0, REG_RAX, idx_sp_off) }
+                load_gpr_into(g_mc_cold_va[mi], REG_R11)
+                enc_alu_rr(0x01, REG_R11, REG_RAX)
+            } else {
+                load_gpr_into(g_mc_cold_va[mi], REG_R11)
+            }
             if is_win {
                 enc_mov_rr(REG_RCX, REG_R11)
                 enc_mov_ri64(REG_RDX, g_mc_cold_sz[mi])

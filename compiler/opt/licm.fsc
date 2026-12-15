@@ -13,6 +13,8 @@ import core.config
 import ir.types
 import ir.ir_defs
 import ir.ir_builder
+import audit.state as audit_state
+import audit.domain
 import mem_rt.state as mem_rt_state
 import opt.common
 import opt.sroa_mem2reg
@@ -116,6 +118,7 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
         var only_direct_stores: i64 = 1
         var is_single_bb: i64 = 1
         var no_mut_call: i64 = 1
+        var no_fb_kill: i64 = 1
         var has_strict_chk: i64 = 0
         var has_uninit_read: i64 = 0
         var last_lbl_k: i64 = h
@@ -165,6 +168,10 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                    (op >= IROp.AtomicLoad && op <= IROp.AtomicFence) ||
                    (op > IROp.MemCheckRange && op <= IROp.RaceCheck) {
                     no_mut_call = 0
+                    if !(op == IROp.Call && g_ma_prog_mt == 0 && g_emit_shared == 0 && g_mem_audit != 0 &&
+                         g_rt_mt_mru == 0 && !ma_call_may_free(inst) && !ma_call_may_clr(inst)) {
+                        no_fb_kill = 0
+                    }
                 }
                 if op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
                    op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall ||
@@ -461,6 +468,19 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                     if inst.b >= 0 && g_lp_def[inst.b] != 0 { ops_inv = false }
                     if inst_uses_aux_vreg(inst) && inst.aux >= 0 && g_lp_def[inst.aux] != 0 { ops_inv = false }
                     if ops_inv { can_licm = true }
+                } else if op == IROp.FetchBounds && no_fb_kill != 0 && inst.a >= 0 && g_lp_def[inst.a] == 0 &&
+                          (g_opt_def_cnt[inst.a] == 0 || (g_opt_def_cnt[inst.a] == 1 && g_opt_def_idx[inst.a] < h)) &&
+                          k + 1 < be && g_ir[start + k + 1].op == IROp.FetchBoundsBase &&
+                          g_ir[start + k + 1].a == inst.dst &&
+                          g_ir[start + k + 1].dst >= 0 && g_opt_def_cnt[g_ir[start + k + 1].dst] == 1 {
+                    // Non-trapping read-only FetchBounds + FetchBoundsBase pair in a free/alloc/clear-free loop
+                    g_lp_hoist[k] = 1
+                    g_lp_hoist[k + 1] = 1
+                    g_lp_def[inst.dst] = 0
+                    g_lp_def[g_ir[start + k + 1].dst] = 0
+                    meaningful_hoist += 1
+                    k += 2
+                    continue
                 } else if op == IROp.Load && inst.a >= 0 && g_lp_def[inst.a] == 0 {
                     let lsz = type_sizeof(inst.tid)
                     var local_off: i64 = -1
@@ -775,6 +795,7 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
         }
 
         // Kind 9: If a NullTrap(ptr_v) accompanies a Kind 8 linear MemCheckRange(ptr_v, ...), hoist it as NullTrap(base_p)
+        // Kind 12: If a ProvCheck(pb_v, ptr_v, 1) accompanies a Kind 8 linear MemCheckRange(ptr_v, ...), hoist/collapse to ProvCheck(pb_v, base_p, 1)
         if meaningful_hoist > 0 && g_mem_mode >= 2 && has_strict_chk != 0 {
             var nk: i64 = h + 1
             while nk < be {
@@ -787,6 +808,23 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                             g_lp_hoist[nk] = 9 | mgf
                             if mgf != 0 { has_guarded_hoist = 1 }
                             break
+                        }
+                        mk2 += 1
+                    }
+                } else if g_lp_hoist[nk] == 0 && ni_t.op == IROp.ProvCheck && ni_t.imm == 1 &&
+                          ((ni_t.aux >> 29) & 1) == 0 && ni_t.a >= 0 && g_lp_def[ni_t.a] == 0 &&
+                          ni_t.b >= 0 && g_lp_def[ni_t.b] != 0 {
+                    let pc_wr = ((ni_t.aux >> 30) & 1) != 0
+                    var mk2: i64 = h + 1
+                    while mk2 < be {
+                        if (g_lp_hoist[mk2] & 65535) == 8 && g_ir[start + mk2].a == ni_t.b {
+                            let mr_wr = ((g_ir[start + mk2].imm & 15) == 1)
+                            if (g_san_flags & SAN_UNINIT) == 0 || pc_wr == mr_wr {
+                                let mgf = g_lp_hoist[mk2] & 65536
+                                g_lp_hoist[nk] = 12 | mgf
+                                if mgf != 0 { has_guarded_hoist = 1 }
+                                break
+                            }
                         }
                         mk2 += 1
                     }
@@ -947,6 +985,19 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                     let nt = ir_emit(IROp.NullTrap, -1, base_p, -1, h_imm, TID_VOID)
                     g_ir[nt].line = h_line
                     g_stat_null_hoist += 1
+                } else if hk == 12 {
+                    // Accompanied ProvCheck(pb_v, base_p + iv * len_v, 1) -> single outer-preheader ProvCheck(pb_v, base_p, 1)
+                    // (strict 1-byte check guarantees same_obj(pb_v, base_p) without one-past-end ambiguity; Kind 8 MemCheckRange covers the full 2D extent)
+                    let h_a = g_ir[start + k].a
+                    let h_b = g_ir[start + k].b
+                    let h_aux = g_ir[start + k].aux
+                    let h_sret = g_ir[start + k].sret
+                    let h_line = g_ir[start + k].line
+                    let h_proof = g_ir[start + k].proof
+                    let base_p = g_ir[start + g_opt_def_idx[h_b]].a
+                    let p1 = ir_emit(IROp.ProvCheck, -1, h_a, base_p, 1, TID_VOID)
+                    g_ir[p1].aux = h_aux; g_ir[p1].sret = h_sret; g_ir[p1].line = h_line; g_ir[p1].proof = h_proof
+                    g_stat_memchk_comb += 1
                 } else if hk > 100 {
                     // Hoist contiguous counted loop MemCheck/ProvCheck into 0-trip preheader as [first_addr .. last_addr+elem_sz)
                     let stride = hk - 100
@@ -969,7 +1020,7 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                     let is_stk = ((i_aux >> 29) & 1) != 0
                     let is_wr = ((i_aux >> 30) & 1) != 0
                     let is_init = (i_proof & PRF_INIT) != 0
-                    if !is_stk && (is_wr || !is_init) && (i_op == IROp.MemCheck || (i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) == 0)) &&
+                    if !is_stk && (is_wr || !is_init) && (i_op == IROp.MemCheck || i_op == IROp.ProvCheck) &&
                        iv_start_c == 0 && !iv_start_dyn && iv_step == 1 && !iv_is_sle && elem_sz == stride {
                         // Clean exact range [base_p, base_p + bound_v * stride) without redundant (bound-1)*stride+stride
                         var tot_v = bound_v
@@ -988,6 +1039,10 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                                 ir_emit(IROp.ConstI, cs_v, -1, -1, stride, TID_I64)
                                 ir_emit(IROp.Mul, tot_v, bound_v, cs_v, 0, TID_I64)
                             }
+                        }
+                        if i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) != 0 && i_a != base_p {
+                            let p1 = ir_emit(IROp.ProvCheck, -1, i_a, base_p, 1, TID_VOID)
+                            g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
                         }
                         var rflg: i64 = 2
                         if is_wr { rflg = 1 }
@@ -1036,16 +1091,14 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                                 ir_emit(IROp.ConstI, ce_v, -1, -1, elem_sz, TID_I64)
                                 ir_emit(IROp.Add, tot_v, diff_v, ce_v, 0, TID_I64)
                             }
+                            if i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) != 0 && i_a != first_addr {
+                                let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, 1, TID_VOID)
+                                g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
+                            }
                             var rflg: i64 = 2
                             if is_wr { rflg = 1 }
                             let mr = ir_emit(IROp.MemCheckRange, -1, first_addr, tot_v, rflg, TID_VOID)
                             g_ir[mr].aux = i_aux & 536870911; g_ir[mr].line = i_line
-                            if i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) != 0 {
-                                let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, elem_sz, TID_VOID)
-                                g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
-                                let p2 = ir_emit(IROp.ProvCheck, -1, i_a, last_addr, elem_sz, TID_VOID)
-                                g_ir[p2].aux = i_aux; g_ir[p2].sret = i_sret; g_ir[p2].line = i_line; g_ir[p2].proof = i_proof
-                            }
                         } else if i_op == IROp.ProvCheck {
                             let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, elem_sz, TID_VOID)
                             g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
@@ -1097,16 +1150,14 @@ fn opt_licm_and_checks_once_ex(fi: i64, use_done: bool) -> i64 {
                                 ir_emit(IROp.ConstI, cd_v, -1, -1, delta, TID_I64)
                                 ir_emit(IROp.Add, tot_v, last_off, cd_v, 0, TID_I64)
                             }
+                            if i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) != 0 && i_a != first_addr {
+                                let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, 1, TID_VOID)
+                                g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
+                            }
                             var rflg: i64 = 2
                             if is_wr { rflg = 1 }
                             let mr = ir_emit(IROp.MemCheckRange, -1, first_addr, tot_v, rflg, TID_VOID)
                             g_ir[mr].aux = i_aux & 536870911; g_ir[mr].line = i_line
-                            if i_op == IROp.ProvCheck && (g_san_flags & SAN_PROVENANCE) != 0 {
-                                let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, elem_sz, TID_VOID)
-                                g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
-                                let p2 = ir_emit(IROp.ProvCheck, -1, i_a, last_addr, elem_sz, TID_VOID)
-                                g_ir[p2].aux = i_aux; g_ir[p2].sret = i_sret; g_ir[p2].line = i_line; g_ir[p2].proof = i_proof
-                            }
                         } else if i_op == IROp.ProvCheck {
                             let p1 = ir_emit(IROp.ProvCheck, -1, i_a, first_addr, elem_sz, TID_VOID)
                             g_ir[p1].aux = i_aux; g_ir[p1].sret = i_sret; g_ir[p1].line = i_line; g_ir[p1].proof = i_proof
