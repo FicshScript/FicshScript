@@ -10,6 +10,8 @@
 // std/gpu.fsc - Zero-SDK Host GPU Runtime (Vulkan 1.0-1.4, Native AMD ROCr HSA, Native NVIDIA CUDA Driver)
 
 import std.os
+import std.dynlib
+import std.env
 
 const GPU_OK              = 0
 const GPU_ERR_INIT        = -1
@@ -136,79 +138,42 @@ struct GpuBuf[T] {
     vk_mem: u64,
 }
 
-// --- Platform dynamic linker & environment shims ---
-when os == "linux" {
-    extern "libc.so.6" fn dlopen(@reads_cstr filename: *const u8, flags: i32) -> *void
-    extern "libc.so.6" fn dlsym(handle: *void, @reads_cstr sym: *const u8) -> *void
-    extern "libc.so.6" fn dlclose(handle: *void) -> i32
-    @link_name("getenv")
-    extern "libc.so.6" fn gpu_getenv(@reads_cstr name: *const u8) -> *const u8
-} else when os == "android" {
-    // Bionic exports dlopen/dlsym/dlclose from libdl.so (the NDK's -ldl), not libc.so
-    extern "libdl.so" fn dlopen(@reads_cstr filename: *const u8, flags: i32) -> *void
-    extern "libdl.so" fn dlsym(handle: *void, @reads_cstr sym: *const u8) -> *void
-    extern "libdl.so" fn dlclose(handle: *void) -> i32
-    @link_name("getenv")
-    extern "libc.so" fn gpu_getenv(@reads_cstr name: *const u8) -> *const u8
-} else when os == "macos" {
-    extern "libSystem.B.dylib" fn dlopen(@reads_cstr filename: *const u8, flags: i32) -> *void
-    extern "libSystem.B.dylib" fn dlsym(handle: *void, @reads_cstr sym: *const u8) -> *void
-    extern "libSystem.B.dylib" fn dlclose(handle: *void) -> i32
-    @link_name("getenv")
-    extern "libSystem.B.dylib" fn gpu_getenv(@reads_cstr name: *const u8) -> *const u8
-} else {
-    @link_name("LoadLibraryA")
-    extern "kernel32.dll" fn win_LoadLibraryA(@reads_cstr name: *const u8) -> *void
-    @link_name("GetProcAddress")
-    extern "kernel32.dll" fn win_GetProcAddress(h: *void, @reads_cstr sym: *const u8) -> *void
-    @link_name("FreeLibrary")
-    extern "kernel32.dll" fn win_FreeLibrary(h: *void) -> i32
-    @link_name("LoadLibraryExA")
-    extern "kernel32.dll" fn win_LoadLibraryExA(@reads_cstr name: *const u8, file: *void, flags: u32) -> *void
-    @link_name("GetEnvironmentStringsA")
-    extern "kernel32.dll" fn win_GetEnvironmentStringsA() -> *u8
-    fn dlopen(filename: *const u8, flags: i32) -> *void { let _ = flags; return win_LoadLibraryA(filename) }
-    fn dlsym(handle: *void, sym: *const u8) -> *void { return win_GetProcAddress(handle, sym) }
-    fn dlclose(handle: *void) -> i32 { return win_FreeLibrary(handle) }
-    fn gpu_getenv(name: *const u8) -> *const u8 { return gpu_win_getenv(name) }
+// --- Platform dynamic linker & environment shims (delegated to std.dynlib & std.env) ---
+@allow(mem_all)
+fn dlopen(filename: *const u8, flags: i32) -> *void {
+    return dynlib_open_pinned(filename, flags as i64)
 }
 
-// Windows: process-lifetime snapshot of the environment block (never freed), so returned pointers
-// stay valid like POSIX getenv results. Variable names compare case-insensitively.
-var g_gpu_win_env: *u8 = null as *u8
+@allow(mem_all)
+fn dlsym(handle: *void, sym: *const u8) -> *void {
+    return dynlib_sym(handle, sym)
+}
 
 @allow(mem_all)
-fn gpu_win_getenv(name: *const u8) -> *const u8 {
-    when os == "windows" {
-        if g_gpu_win_env == null { g_gpu_win_env = win_GetEnvironmentStringsA() }
-    }
-    let blk = g_gpu_win_env
-    if blk == null || name == null || name[0] == 0u8 { return null as *const u8 }
-    let nl = gpu_cstr_len(name)
-    var p: i64 = 0
-    while blk[p] != 0u8 {
-        var k: i64 = 0
-        while k < nl {
-            var a = blk[p + k]
-            var b = name[k]
-            if a >= ('a' as u8) && a <= ('z' as u8) { a = a - 32u8 }
-            if b >= ('a' as u8) && b <= ('z' as u8) { b = b - 32u8 }
-            if a != b { break }
-            k += 1
-        }
-        if k == nl && blk[p + nl] == ('=' as u8) { return (blk + p + nl + 1) as *const u8 }
-        while blk[p] != 0u8 { p += 1 }
-        p += 1
-    }
-    return null as *const u8
+fn dlclose(handle: *void) -> i32 {
+    if dynlib_close_pinned(handle) { return 0i32 }
+    return -1i32
+}
+
+// Ring of small static buffers so gpu_getenv keeps returning *const u8 across adjacent lookups.
+var g_gpu_env_slots: [8][512]u8
+var g_gpu_env_slot_idx: i64 = 0
+
+@allow(mem_all)
+fn gpu_getenv(name: *const u8) -> *const u8 {
+    let idx = (@atomic_fetch_add(&g_gpu_env_slot_idx, 1, relaxed)) & 7
+    let dst = g_gpu_env_slots[idx][..]
+    let n = env_get(name, dst)
+    if n < 0 { return null as *const u8 }
+    return &g_gpu_env_slots[idx][0]
 }
 
 // Open the system Vulkan loader under its per-OS name.
 @allow(mem_all)
 fn gpu_vk_open_loader() -> *void {
     when os == "windows" {
-        var lib = win_LoadLibraryExA("vulkan-1.dll", null as *void, 0x800u32) // LOAD_LIBRARY_SEARCH_SYSTEM32
-        if lib == null { lib = dlopen("vulkan-1.dll", 1i32) }
+        var lib = dynlib_open_pinned("vulkan-1.dll", DYNLIB_SYSTEM_ONLY)
+        if lib == null { lib = dynlib_open_pinned("vulkan-1.dll", DYNLIB_LAZY) }
         return lib
     } else when os == "android" {
         return dlopen("libvulkan.so", 1i32)
@@ -4968,8 +4933,8 @@ fn gpu_cuda_open_driver() -> *void {
     if g_gpu_cu_lib != null { return g_gpu_cu_lib }
     var lib: *void = null as *void
     when os == "windows" {
-        lib = win_LoadLibraryExA("nvcuda.dll", null as *void, 0x800u32) // LOAD_LIBRARY_SEARCH_SYSTEM32
-        if lib == null { lib = dlopen("nvcuda.dll", 1i32) }
+        lib = dynlib_open_pinned("nvcuda.dll", DYNLIB_SYSTEM_ONLY)
+        if lib == null { lib = dynlib_open_pinned("nvcuda.dll", DYNLIB_LAZY) }
     } else when os == "macos" || os == "android" {
         return null as *void
     } else {

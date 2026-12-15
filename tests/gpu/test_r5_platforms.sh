@@ -117,7 +117,7 @@ def has_str(path, needle):
 
 for mode in ("fast", "off"):
     win = os.path.join(tmp, f"saxpy_x86_64-windows_{mode}")
-    for want in ("vulkan-1.dll", "nvcuda.dll", "GetEnvironmentStringsA", "LoadLibraryExA"):
+    for want in ("vulkan-1.dll", "nvcuda.dll", "GetEnvironmentVariableA", "LoadLibraryExA"):
         assert has_str(win, want), f"{win} missing {want}"
     for ban in ("libhsa-runtime64.so.1", "libvulkan.so.1", "libcuda.so.1"):
         assert not has_str(win, ban), f"{win} unexpectedly contains {ban}"
