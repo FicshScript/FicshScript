@@ -18,6 +18,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **No `if`-expressions or `match`-expressions.** Both `if` and `match` are statements only. Always declare `var out: T` before and assign inside branches/arms. Every `match` arm requires `{ ... }`.
 - **No mutating `let` bindings or dropping `const`.** `let` always requires `= expr` and is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
 - **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"` and string constant aliases `const S2 = S`, and aggregate `.rodata` tables); use `let` inside functions.
+- **Binary assets.** Use top-level `const DATA = @embed_bytes("assets/table.bin")` for a `[]const u8` with compile-time `DATA.len`, or declare `const DATA: [16]u8 = @embed_bytes("header.bin")` to require an exact size. Paths resolve relative to the declaring file, then explicit `-I` directories. No NUL is appended. See [embedding binary files](spec.md#embedding-binary-files).
 
 ## 2. Syntax, Precedence, and Quirks
 

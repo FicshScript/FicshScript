@@ -61,6 +61,23 @@ Pointer, slice, and conversion rules:
   - **U8, no control flow out of a defer body.** `return` is a compile error anywhere inside a `defer`. `break` and `continue` are compile errors unless they target a loop that starts inside the same `defer` body. The message is `control flow cannot leave a defer body: ...`. This is a static rejection in every tier, including `--memory=off`.
 - Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`). Generic instantiations may nest at most 64 deep (`generic instantiation depth limit (64) exceeded`), and errors inside generic instances include `note: in instantiation of ...` chains. Every generic template is also checked once with opaque placeholder types after lowering (including under `--check`) to catch `T`-independent errors even when uninstantiated.
 
+### Embedding binary files
+
+`@embed_bytes("path")` reads a regular file at compile time. It must be the entire initializer of a top-level `const`. The output contains the exact bytes in host read-only storage, with no added terminator or runtime file access.
+
+```ficsh
+const DATA = @embed_bytes("assets/table.bin")
+const VIEW: []const u8 = DATA
+const SIZE = DATA.len
+const HEADER: [16]u8 = @embed_bytes("assets/header.bin")
+```
+
+The default type is `[]const u8`, which can also be written explicitly. Its `.len` is a compile-time `i64`. An empty file yields a non-null pointer and length zero. A slice alias shares the original bytes. A declared `[N]u8` requires exactly `N` bytes and follows ordinary fixed-array rules. Mutable slices, GPU address spaces and other element types are invalid. GPU code can use the constant length but cannot access host bytes.
+
+The argument must be one string literal. After escape decoding, empty paths, embedded NULs, leading slashes or backslashes and drive prefixes are invalid. The compiler searches the declaring source file's directory first, then explicit `-I` directories in order. Only a missing path permits fallback. Ordinary filesystem resolution applies, including parent directories and symlinks. These lookup rules do not confine reads to the project tree.
+
+Untaken `when` branches do not open files. Each embed must fit within the first 256 MiB of read-only data, including previous data and alignment padding. `--check` verifies file access, type and size without reading the payload. Recompile after an asset changes.
+
 ### Const Generics
 
 A generic parameter list may mix type parameters with value parameters declared as `const NAME: Type`, in any order. The type must be an integer type (`i8`..`u64`) or `bool`; anything else is `const generic parameter must have an integer or bool type`.
