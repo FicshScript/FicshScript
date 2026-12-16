@@ -121,6 +121,7 @@ BUFS = ["g_data_buf", "g_rodata", "g_code"]
 # Globals that are not state of the program being compiled, with the reason. Everything else is saved,
 # restored and hashed. Names ending in `*` are prefixes.
 EXCLUDE = {
+    "g_token_dir": "read-only driver option",
     # capacity bookkeeping: tables only ever grow, and a larger buffer is as good as a smaller one
     "*_cap": "capacity of a growable buffer; growing during the check is harmless",
     # diagnostics: the check exists to print these
