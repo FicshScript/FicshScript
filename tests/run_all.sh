@@ -189,6 +189,7 @@ echo "  ok: auto-vectorization and runtime alias guard passed across all CPU pro
 ./tests/test_source_ext.sh
 ./tests/test_diagnostics.sh
 ./tests/name_resolution/run_name_resolution.sh ./build/ficshc
+python3 tests/test_embed_bytes.py ./build/ficshc
 ./tests/archetype/run_archetype.sh ./build/ficshc
 
 echo ""
