@@ -8,9 +8,9 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (147 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (150 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`, `gpu`).
-- `tests/`: Regression suite (`tests/run_all.sh`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
+- `tests/`: Regression suite (`tests/run_all.sh`, including `tests/test_std_os_layers.sh` for `std.fs`/`dynlib`/`env`/`process`, strict `extern fn` and `std.mem` MRU, and `tests/test_embed_bytes.py`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
 - `tools/`: GPU verifiers, simulators and ISA tables. `docs/gpu_support_matrix.json` records evidence levels by target.
 - `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`, `gpu/`, `run_gpu_benchmarks.py`).
 - `scripts/package_release.sh`: Release archive packager for all 5 native host platforms.
@@ -49,10 +49,10 @@ Compiler subsystem layout (`compiler/`):
 compiler/ficshc.fsc       # Single-entry module root (when-selected host shims + pipeline imports)
 compiler/core/            # config, mem_io, diag, diag_sink, sha256
 compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cpu_x64, cpu_arm64
-compiler/lex/             # float_parse, lexer
+compiler/lex/             # float_parse, lexer, token_cache
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
-compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expressions, intrinsics, stmt, gpu_check, archetype, arch_registry (generated)
-compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU and closed-ownership auditor (15 files)
+compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expressions, intrinsics, stmt, gpu_check, source_info, archetype, arch_registry (generated)
+compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU, closed-ownership and closed-type spatial/init auditor (15 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
 compiler/opt/             # Architecture-independent IR optimizer passes & driver (23 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
@@ -65,7 +65,7 @@ compiler/spirv/           # Vulkan SPIR-V lowering, emission and listings
 compiler/amdgpu/          # AMD instruction selection, memory model, scheduling, hazards, encoding and ISA tables
 compiler/nv_sass/         # NVIDIA targets, SASS instruction selection, register allocation, scheduling, encoders and PTX
 compiler/gpu_pkg/         # Embedded FICSHGPU bundle and artifact output
-compiler/emit/            # Native emitters (ELF, PE, Mach-O, AMD HSA code objects and NVIDIA cubins)
+compiler/emit/            # Native emitters (ELF, PE, Mach-O, DWARF, AMD HSA code objects and NVIDIA cubins)
 compiler/driver/          # CLI driver & reporting (main.fsc)
 ```
 
@@ -79,7 +79,11 @@ Distinguish offline verification, simulation, live correctness and timing. A CUD
 
 ## Generic Template Check
 
-`compiler/frontend/archetype.fsc` lowers every generic template once with opaque placeholder types as soon as the program has been lowered (before the memory audit, also under `--check`), reports the errors that do not depend on `T`, and rolls back every frontend table. Operations that depend on `T` (arithmetic, bitwise/shift ops, comparisons, literal adaptation, field access, indexing/slicing, dereference, calls through `T`, `for` ranges/collections, compound assignments, and atomics) succeed during the check using a per-check absorbing unknown type (`g_arch_unk`) so checking continues past them; any unhandled `T`-dependent error (such as a layout-dependent array size `[8 - sizeof(T)]u8`) still falls back to ending the body silently ("partly checked"). `compiler/frontend/arch_registry.fsc` is **generated** (`python3 tests/tools/gen_arch_registry.py`) from every mutable `g_` global in the import closure of `frontend/`; run the generator whenever you add, remove, or retype such a global (a new table needs an entry in the generator's tables first; it refuses to guess), or `tests/archetype/run_archetype.sh` fails. A global missing from the registry is not rolled back and not checked by `--debug-archetype-state`. `tests/archetype/` holds the cases, the differential soundness generator (`gen_t_dependent.py`), the state-hash sweep, and the fault-injection test.
+`compiler/frontend/archetype.fsc` lowers every generic template once with opaque placeholder types as soon as the program has been lowered (before the memory audit, also under `--check`), reports the errors that do not depend on `T`, and rolls back every frontend table. Operations that depend on `T` (arithmetic, bitwise/shift ops, comparisons, literal adaptation, field access, indexing/slicing, dereference, calls through `T`, `for` ranges/collections, compound assignments, and atomics) succeed during the check using a per-check absorbing unknown type (`g_arch_unk`) so checking continues past them; a nonpositive array bound caused by a placeholder leaves the shape unknown and the check continues. Other unhandled `T`-dependent errors can still end the body silently ("partly checked"). `compiler/frontend/arch_registry.fsc` is **generated** (`python3 tests/tools/gen_arch_registry.py`) from every mutable `g_` global in the import closure of `frontend/`; run the generator whenever you add, remove, or retype such a global (a new table needs an entry in the generator's tables first; it refuses to guess), or `tests/archetype/run_archetype.sh` fails. A global missing from the registry is not rolled back and not checked by `--debug-archetype-state`. `tests/archetype/` holds the cases, the differential soundness generator (`gen_t_dependent.py`), the state-hash sweep, and the fault-injection test.
+
+## Source tools
+
+See [Source tools](docs/source_tools.md) for semantic queries, rename, incremental builds and debugging. Run `python3 tests/test_source_tools.py ./build/ficshc` after changes. Keep the default path free of additional per-token or per-IR source metadata. Bump the token cache format prefix when lexical rules or token encodings change.
 
 ## Invariants to Preserve
 

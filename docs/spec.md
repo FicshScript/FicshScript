@@ -357,7 +357,12 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --check                       Check syntax, types, generic templates, and memory audit without codegen
   --diagnostics=json            Emit diagnostics as JSON lines to stdout
   --max-errors=N                Report up to N frontend errors (default 20; 0 = unlimited; 1 = stop at the first)
-  --time-passes                 Print per-pass compilation timings
+  --semantic-index              Check and stream resolved bindings as JSON Lines
+  --overlay PATH COPY           Substitute source bytes while retaining PATH
+  --trace-inputs                Stream input probes as JSON Lines
+  --token-cache DIR             Reuse per-file lexical data in a private directory
+  -g1 / -g / -g2                Emit native DWARF lines / lines and typed locals
+  --time-passes                 Print per-pass timings, including under --check
   --opt-report                  Print optimization and register-allocation counts
   --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
   --audit-stats                 Print deterministic static memory audit work & cap counters

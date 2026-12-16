@@ -125,6 +125,7 @@ git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 | [Language Specification](docs/spec.md) | Type system, const generics, kernel attributes, execution domains, ABIs, CPU profiles, optimizer passes and CLI flags |
 | [Standard Library](docs/stdlib.md) | API reference for `std.os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing` and [`gpu`](docs/stdlib.md#stdgpu) |
 | [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) | Build recipes, ownership contracts, `--memory=*`, `--cpu=*`, `--gpu=*` and inspection tools |
+| [Source tools](docs/source_tools.md) | Semantic queries, checked rename, incremental builds and native source debugging |
 | [Concurrency Specification](docs/concurrency.md) | Memory model, atomics, thread-safe allocation, GPU barriers and queue ordering |
 | [AI Agent Coding Guide](docs/agent_guide.md) | Compact language, stdlib, and compiler-rule reference designed for AI coding agents writing FicshScript |
 | [Benchmark Methodology](docs/benchmark_methodology.md) | 36-workload / 6-toolchain protocol, extended toolchain/TSan/startup suite, dispersion stats, caveats, and CI matrix |
