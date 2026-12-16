@@ -121,6 +121,7 @@ BUFS = ["g_data_buf", "g_rodata", "g_code"]
 # Globals that are not state of the program being compiled, with the reason. Everything else is saved,
 # restored and hashed. Names ending in `*` are prefixes.
 EXCLUDE = {
+    "g_source_*": "optional source metadata indexed by compiler IDs, written before use",
     "g_token_dir": "read-only driver option",
     "g_overlay*": "read-only driver options",
     # capacity bookkeeping: tables only ever grow, and a larger buffer is as good as a smaller one
