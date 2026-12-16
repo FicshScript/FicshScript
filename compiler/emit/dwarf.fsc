@@ -1,0 +1,398 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Native DWARF v4. Rows are collected only on demand, at machine-code
+// offsets after alignment. One line sequence per function keeps padding out.
+import core.config
+import core.mem_io
+import core.diag
+import ir.ir_defs
+import ir.types
+import lex.lexer
+import frontend.source_info
+import frontend.attrs_types
+
+struct DwRow { pc: i64, line: i64, site: i64 }
+struct DwSite { callee: i64, line: i64 }
+struct DwFunction { first: i64, count: i64, file: i64 }
+struct Dwarf { abbrev: Buf, info: Buf, lines: Buf }
+
+var g_dw_fns: *DwFunction
+var g_dw_rows: *DwRow
+var g_dw_count: i64 = 0
+var g_dw_cap: i64 = 0
+var g_dw_sites: *DwSite
+var g_dw_nsite: i64 = 0
+var g_dw_site_cap: i64 = 0
+
+// After instrumentation the upper half of line can carry the late inliner's
+// call site. Keep the innermost origin when a body has been inlined twice.
+fn dw_inline(first: i64, callee: i64, line: i64) {
+    if line <= 0 || g_funcs[callee].file == null || g_funcs[callee].file[0] == 60u8 { return }
+    if g_dw_nsite >= g_dw_site_cap {
+        g_dw_sites = mmap_grow_buf(g_dw_sites as *u8, g_dw_site_cap, sizeof(DwSite), g_dw_nsite + 1, &g_dw_site_cap) as *DwSite
+    }
+    g_dw_sites[g_dw_nsite].callee = callee
+    g_dw_sites[g_dw_nsite].line = line & 0xffffffff
+    g_dw_nsite += 1
+    for i in first..g_ir_cnt {
+        let ln = g_ir[i].line
+        if ln > 0 && ln <= 0xffffffff { g_ir[i].line = ln | (g_dw_nsite << 32) }
+    }
+}
+
+fn dw_row(fi: i64, raw: i64) {
+    if raw <= 0 || g_funcs[fi].file == null || g_funcs[fi].file[0] == 60u8 { return }
+    let f = &g_dw_fns[fi]
+    let line = raw & 0xffffffff
+    let site = raw >> 32
+    if site > g_dw_nsite || line == 0 { return }
+    if f.count > 0 {
+        let last = &g_dw_rows[g_dw_count - 1]
+        if last.pc == g_code.len { last.line = line; last.site = site; return }
+        if last.line == line && last.site == site { return }
+    }
+    if g_dw_count >= g_dw_cap {
+        g_dw_rows = mmap_grow_buf(g_dw_rows as *u8, g_dw_cap, sizeof(DwRow), g_dw_count + 1, &g_dw_cap) as *DwRow
+    }
+    let r = &g_dw_rows[g_dw_count]
+    r.pc = g_code.len
+    r.line = line
+    r.site = site
+    g_dw_count += 1
+    f.count += 1
+}
+
+fn dw_begin(fi: i64) {
+    if g_dw_fns == null { g_dw_fns = mmap_alloc_buf(g_func_cnt, sizeof(DwFunction)) as *DwFunction }
+    g_dw_fns[fi].first = g_dw_count
+    g_dw_fns[fi].count = 0
+    let pos = g_funcs[fi].body_tok_p1 - 1
+    if pos >= 0 && pos < g_tok_cnt { dw_row(fi, g_toks[pos].line) }
+}
+
+fn dw_uleb(b: *Buf, value: i64) {
+    var v = value as u64
+    while v >= 128u64 { buf_u8(b, (v as i64 & 127) | 128); v = v >> 7 }
+    buf_u8(b, v as i64)
+}
+
+fn dw_sleb(b: *Buf, value: i64) {
+    var v = value
+    while v < -64 || v > 63 {
+        buf_u8(b, (v & 127) | 128)
+        if v < 0 { v = ~((~v) >> 7) } else { v = v >> 7 }
+    }
+    buf_u8(b, v & 127)
+}
+
+fn dw_name(b: *Buf, name: *const u8, len: i64) {
+    buf_bytes(b, name, len)
+    buf_u8(b, 0)
+}
+
+fn dw_lines(b: *Buf, base: i64) {
+    buf_u32(b, 0); buf_u16(b, 4); buf_u32(b, 0)
+    buf_u8(b, 1); buf_u8(b, 1); buf_u8(b, 1)
+    buf_u8(b, 251); buf_u8(b, 14); buf_u8(b, 13)
+    // Operand counts for the twelve standard DW_LNS opcodes.
+    for i in 1..13 {
+        if i == 2 || i == 3 || i == 4 || i == 5 || i == 9 || i == 12 { buf_u8(b, 1) }
+        else { buf_u8(b, 0) }
+    }
+    buf_u8(b, 0)
+    let files = mmap_alloc_buf(g_func_cnt + 1, sizeof(*const u8)) as **const u8
+    var n: i64 = 0
+    for fi in 0..g_func_cnt {
+        let file = g_funcs[fi].file
+        if file == null || file[0] == 60u8 { continue }
+        var k: i64 = 0
+        while k < n && files[k] != file { k += 1 }
+        if k == n {
+            files[k] = file
+            n += 1
+            buf_cstr(b, src_path_real(file)); buf_zeros(b, 3)
+        }
+        g_dw_fns[fi].file = k + 1
+    }
+    buf_u8(b, 0)
+    buf_patch32(b, 6, b.len - 10)
+    for fi in 0..g_func_cnt {
+        let f = &g_dw_fns[fi]
+        if f.count == 0 { continue }
+        var pc = g_funcs[fi].code_off
+        let end = pc + g_funcs[fi].code_size
+        var ln: i64 = 1
+        var file: i64 = 1
+        buf_u8(b, 0); buf_u8(b, 9); buf_u8(b, 2); buf_u64(b, base + g_dw_rows[f.first].pc)
+        pc = g_dw_rows[f.first].pc
+        for i in 0..f.count {
+            let r = &g_dw_rows[f.first + i]
+            if r.pc >= end { break }
+            var src = f.file
+            if r.site > 0 { src = g_dw_fns[g_dw_sites[r.site - 1].callee].file }
+            if src != file { buf_u8(b, 4); dw_uleb(b, src); file = src }
+            if r.pc != pc { buf_u8(b, 2); dw_uleb(b, r.pc - pc); pc = r.pc }
+            if ln != r.line { buf_u8(b, 3); dw_sleb(b, r.line - ln); ln = r.line }
+            buf_u8(b, 1)
+        }
+        buf_u8(b, 2); dw_uleb(b, end - pc)
+        buf_u8(b, 0); buf_u8(b, 1); buf_u8(b, 1)
+    }
+    buf_patch32(b, 0, b.len - 4)
+}
+
+// The attributes below and the payloads in dw_info must use the same order.
+fn dw_attr(b: *Buf, attr: i64, form: i64) {
+    dw_uleb(b, attr); dw_uleb(b, form)
+}
+
+fn dw_abbrevs(b: *Buf) {
+    // 1  DW_TAG_compile_unit
+    buf_u8(b, 1); buf_u8(b, 17); buf_u8(b, 1)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x10, 0x17); dw_attr(b, 0x11, 0x1); dw_attr(b, 0x12, 0x1)
+    buf_u16(b, 0)
+    // 2  DW_TAG_subprogram
+    buf_u8(b, 2); buf_u8(b, 46); buf_u8(b, 1)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x11, 0x1); dw_attr(b, 0x12, 0x1); dw_attr(b, 0x40, 0x18); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf)
+    buf_u16(b, 0)
+    // 17  DW_TAG_subprogram (no children)
+    buf_u8(b, 17); buf_u8(b, 46); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x11, 0x1); dw_attr(b, 0x12, 0x1); dw_attr(b, 0x40, 0x18); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf)
+    buf_u16(b, 0)
+    // 18  DW_TAG_lexical_block
+    buf_u8(b, 18); buf_u8(b, 11); buf_u8(b, 1)
+    dw_attr(b, 0x11, 0x1); dw_attr(b, 0x12, 0x1)
+    buf_u16(b, 0)
+    // 3  DW_TAG_base_type
+    buf_u8(b, 3); buf_u8(b, 36); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x3e, 0xb); dw_attr(b, 0xb, 0xf)
+    buf_u16(b, 0)
+    // 4  DW_TAG_pointer_type
+    buf_u8(b, 4); buf_u8(b, 15); buf_u8(b, 0)
+    dw_attr(b, 0x49, 0x13); dw_attr(b, 0xb, 0xf)
+    buf_u16(b, 0)
+    // 5  DW_TAG_structure_type
+    buf_u8(b, 5); buf_u8(b, 19); buf_u8(b, 1)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0xb, 0xf)
+    buf_u16(b, 0)
+    // 6  DW_TAG_union_type
+    buf_u8(b, 6); buf_u8(b, 23); buf_u8(b, 1)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0xb, 0xf)
+    buf_u16(b, 0)
+    // 7  DW_TAG_member
+    buf_u8(b, 7); buf_u8(b, 13); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x49, 0x13); dw_attr(b, 0x38, 0xf)
+    buf_u16(b, 0)
+    // 8  DW_TAG_array_type
+    buf_u8(b, 8); buf_u8(b, 1); buf_u8(b, 1)
+    dw_attr(b, 0x49, 0x13)
+    buf_u16(b, 0)
+    // 9  DW_TAG_subrange_type
+    buf_u8(b, 9); buf_u8(b, 33); buf_u8(b, 0)
+    dw_attr(b, 0x37, 0xf)
+    buf_u16(b, 0)
+    // 10  DW_TAG_formal_parameter
+    buf_u8(b, 10); buf_u8(b, 5); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x49, 0x13); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf); dw_attr(b, 0x2, 0x18)
+    buf_u16(b, 0)
+    // 11  DW_TAG_variable
+    buf_u8(b, 11); buf_u8(b, 52); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x49, 0x13); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf); dw_attr(b, 0x2, 0x18)
+    buf_u16(b, 0)
+    // 12  DW_TAG_formal_parameter
+    buf_u8(b, 12); buf_u8(b, 5); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x49, 0x13); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf)
+    buf_u16(b, 0)
+    // 13  DW_TAG_variable
+    buf_u8(b, 13); buf_u8(b, 52); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x49, 0x13); dw_attr(b, 0x3a, 0xf); dw_attr(b, 0x3b, 0xf)
+    buf_u16(b, 0)
+    // 14  DW_TAG_inlined_subroutine
+    buf_u8(b, 14); buf_u8(b, 29); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8); dw_attr(b, 0x11, 0x1); dw_attr(b, 0x12, 0x1); dw_attr(b, 0x58, 0xf); dw_attr(b, 0x59, 0xf)
+    buf_u16(b, 0)
+    // 15  DW_TAG_unspecified_type
+    buf_u8(b, 15); buf_u8(b, 59); buf_u8(b, 0)
+    dw_attr(b, 0x3, 0x8)
+    buf_u16(b, 0)
+    // 16  DW_TAG_pointer_type
+    buf_u8(b, 16); buf_u8(b, 15); buf_u8(b, 0)
+    dw_attr(b, 0xb, 0xf)
+    buf_u16(b, 0)
+    buf_u8(b, 0)
+}
+
+// Resolve forward and mutually recursive types with a second, same-size
+// serialization. Only offsets change and all references are fixed-size ref4.
+fn dw_types(b: *Buf, offsets: *i64) {
+    for tid in 0..g_type_cnt {
+        offsets[tid] = b.len
+        let t = &g_types[tid]
+        let k = t.kind
+        if k == TypeKind.Void {
+            buf_u8(b, 15); buf_cstr(b, "void")
+        } else if k == TypeKind.Ptr {
+            buf_u8(b, 4); buf_u32(b, offsets[t.inner]); dw_uleb(b, 8)
+        } else if k == TypeKind.Array {
+            buf_u8(b, 8); buf_u32(b, offsets[t.inner])
+            buf_u8(b, 9); dw_uleb(b, t.count); buf_u8(b, 0)
+        } else if k == TypeKind.Struct || k == TypeKind.Union {
+            let s = &g_structs[t.count]
+            if k == TypeKind.Struct { buf_u8(b, 5) } else { buf_u8(b, 6) }
+            dw_name(b, s.name_ptr, s.name_len)
+            dw_uleb(b, s.size)
+            for j in 0..s.field_count {
+                let f = &g_fields[s.field_start + j]
+                buf_u8(b, 7); dw_name(b, f.name_ptr, f.name_len)
+                buf_u32(b, offsets[f.type_id]); dw_uleb(b, f.offset)
+            }
+            buf_u8(b, 0)
+        } else if k == TypeKind.Slice {
+            buf_u8(b, 5); buf_cstr(b, "slice"); dw_uleb(b, 16)
+            buf_u8(b, 7); buf_cstr(b, "ptr"); buf_u32(b, offsets[g_type_cnt]); dw_uleb(b, 0)
+            buf_u8(b, 7); buf_cstr(b, "len"); buf_u32(b, offsets[TID_I64]); dw_uleb(b, 8)
+            buf_u8(b, 0)
+        } else if k == TypeKind.FnPtr {
+            buf_u8(b, 16); dw_uleb(b, 8)
+        } else {
+            buf_u8(b, 3)
+            if k == TypeKind.Enum { buf_cstr(b, "enum") } else { buf_cstr(b, ib_prim_name(k)) }
+            var enc: i64 = 7
+            if k == TypeKind.Bool { enc = 2 }
+            else if k == TypeKind.F32 || k == TypeKind.F64 { enc = 4 }
+            else if k == TypeKind.I8 || k == TypeKind.I16 || k == TypeKind.I32 || k == TypeKind.I64 || k == TypeKind.Enum { enc = 5 }
+            buf_u8(b, enc); dw_uleb(b, t.size)
+        }
+    }
+    offsets[g_type_cnt] = b.len
+    buf_u8(b, 16); dw_uleb(b, 8)
+}
+
+// Use the first row at or after a source line within an unoptimized body.
+fn dw_line_pc(fi: i64, line: i64) -> i64 {
+    let rows = &g_dw_fns[fi]
+    for j in 0..rows.count {
+        let r = &g_dw_rows[rows.first + j]
+        if r.line >= line { return r.pc }
+    }
+    return g_funcs[fi].code_off + g_funcs[fi].code_size
+}
+
+fn dw_locals(b: *Buf, fi: i64, offsets: *i64, base: i64) {
+    let fnc = &g_funcs[fi]
+    // Declaration order is slot order. Nest overlapping lifetimes so a
+    // shadowing name is attached to the innermost lexical block.
+    let ends = arena_alloc((fnc.slot_count + 1) * sizeof(i64)) as *i64
+    var depth: i64 = 0
+    ends[0] = fnc.code_off + fnc.code_size
+    var floor = fnc.code_off
+    for i in 0..fnc.slot_count {
+        let id = fnc.slot_start + i
+        let s = &g_all_slots[id]
+        if s.is_named == 0 { continue }
+        let pos = source_get(&g_source_slots, id)
+        if pos < 0 || pos >= g_tok_cnt { continue }
+        let tid = source_get(&g_source_types, id)
+        if tid < 0 || tid >= g_type_cnt { continue }
+        let t = &g_toks[pos]
+        let end = source_get(&g_source_ends, id)
+        if g_opt_level == 0 && s.is_param == 0 && end > pos && end < g_tok_cnt {
+            var lo = dw_line_pc(fi, t.line)
+            if lo < floor { lo = floor }
+            var hi = dw_line_pc(fi, g_toks[end].line)
+            while depth > 0 && lo >= ends[depth] { buf_u8(b, 0); depth -= 1 }
+            if hi > ends[depth] { hi = ends[depth] }
+            if hi > lo && (lo != floor || hi != ends[depth]) {
+                buf_u8(b, 18); buf_u64(b, base + lo); buf_u64(b, base + hi)
+                depth += 1
+                ends[depth] = hi
+                floor = lo
+            }
+        }
+        // Promoted values can move or disappear. Do not assign an obsolete
+        // frame address to them or to aggregates split by the optimizer.
+        let fixed = s.home_vreg < 0 && g_opt_level == 0
+        var ab: i64 = 11
+        if s.is_param != 0 { ab = 10 }
+        if !fixed { ab += 2 }
+        buf_u8(b, ab); dw_name(b, t.ptr, t.len)
+        buf_u32(b, offsets[tid])
+        dw_uleb(b, g_dw_fns[fi].file); dw_uleb(b, t.line)
+        if fixed {
+            let start = b.len
+            buf_u8(b, 0); buf_u8(b, 0x91) // DW_OP_fbreg
+            dw_sleb(b, s.stack_off)
+            b.data[start] = (b.len - start - 1) as u8
+        }
+    }
+    while depth > 0 { buf_u8(b, 0); depth -= 1 }
+}
+
+fn dw_info(b: *Buf, base: i64) {
+    buf_u32(b, 0); buf_u16(b, 4); buf_u32(b, 0); buf_u8(b, 8)
+    buf_u8(b, 1)
+    if g_tok_cnt > 0 && g_toks[0].file != null { buf_cstr(b, src_path_real(g_toks[0].file)) }
+    else { buf_cstr(b, "FicshScript") }
+    buf_u32(b, 0); buf_u64(b, base); buf_u64(b, base + g_code.len)
+    let offsets = mmap_alloc_buf(g_type_cnt + 1, sizeof(i64)) as *i64
+    if g_debug_level >= 2 {
+        let start = b.len
+        dw_types(b, offsets)
+        b.len = start
+        dw_types(b, offsets)
+    }
+    for fi in 0..g_func_cnt {
+        let f = &g_funcs[fi]
+        let rows = &g_dw_fns[fi]
+        if rows.count == 0 || f.code_size <= 0 { continue }
+        let lo = base + f.code_off
+        let hi = lo + f.code_size
+        let subprogram = b.len
+        buf_u8(b, 2); dw_name(b, f.name_ptr, f.name_len)
+        buf_u64(b, lo); buf_u64(b, hi)
+        buf_u8(b, 1)
+        if g_target_arch == ARCH_AARCH64 { buf_u8(b, 0x6d) } else { buf_u8(b, 0x56) }
+        dw_uleb(b, rows.file)
+        let pos = f.body_tok_p1 - 1
+        if pos >= 0 && pos < g_tok_cnt { dw_uleb(b, g_toks[pos].line) }
+        else { dw_uleb(b, g_dw_rows[rows.first].line) }
+        let children = b.len
+        if g_debug_level >= 2 { dw_locals(b, fi, offsets, base) }
+        var j: i64 = 0
+        while j < rows.count {
+            let r = &g_dw_rows[rows.first + j]
+            j += 1
+            if r.site == 0 || base + r.pc >= hi { continue }
+            while j < rows.count && g_dw_rows[rows.first + j].site == r.site { j += 1 }
+            var end = hi
+            if j < rows.count { end = base + g_dw_rows[rows.first + j].pc }
+            let site = &g_dw_sites[r.site - 1]
+            let callee = &g_funcs[site.callee]
+            buf_u8(b, 14); dw_name(b, callee.name_ptr, callee.name_len)
+            buf_u64(b, base + r.pc); buf_u64(b, end)
+            dw_uleb(b, rows.file); dw_uleb(b, site.line)
+        }
+        if b.len == children { b.data[subprogram] = 17u8 } else { buf_u8(b, 0) }
+    }
+    buf_u8(b, 0)
+    buf_patch32(b, 0, b.len - 4)
+}
+
+fn dw_build(d: *Dwarf, base: i64) {
+    if g_dw_fns == null { g_dw_fns = mmap_alloc_buf(g_func_cnt + 1, sizeof(DwFunction)) as *DwFunction }
+    buf_init(&d.abbrev, 512); buf_init(&d.info, 4096); buf_init(&d.lines, 4096)
+    dw_abbrevs(&d.abbrev)
+    dw_lines(&d.lines, base)
+    dw_info(&d.info, base)
+}
+
+fn dw_append(out: *Buf, d: *Dwarf) {
+    buf_bytes(out, d.abbrev.data, d.abbrev.len)
+    buf_bytes(out, d.info.data, d.info.len)
+    buf_bytes(out, d.lines.data, d.lines.len)
+}
