@@ -8,6 +8,8 @@
 // --- Integer Literal Suffix & Range Helpers ---
 
 import core.mem_io
+import core.config
+import core.diag
 import ir.types
 import lex.float_parse
 import lex.lexer
@@ -504,6 +506,16 @@ fn eval_const_prim() -> i64 {
             var rv: ResName
             var rt: ResName
             let rns = res_ident(cmh, h, TokKind.Dot, id_pos, &rv, &rt)
+            if rns == DECL_NS_VALUE && rv.kind == DECL_KIND_CONST && str_eq_cstr(vt.ptr, vt.len, "len") {
+                let ci = const_find_mod(rv.mh, h)
+                if ci >= 0 {
+                    ensure_const_resolved(ci)
+                    if g_consts[ci].is_rodata == 3 {
+                        g_const_expr_tid = TID_I64
+                        return g_consts[ci].str_len
+                    }
+                }
+            }
             if rns == DECL_NS_TYPE && rt.kind == DECL_KIND_ENUM {
                 // Enum.Variant: the variant is looked up only in the enum the resolution rule picked
                 if enum_var_find_mod(rt.mh, h, vh, &ev) { return ev }
@@ -523,6 +535,13 @@ fn eval_const_prim() -> i64 {
                     let ci2 = const_find_mod(mh, vh)
                     if ci2 >= 0 {
                         ensure_const_resolved(ci2)
+                        if g_consts[ci2].is_rodata == 3 && tok_kind() == TokKind.Dot && peek_kind(1) == TokKind.Ident {
+                            tok_adv()
+                            if !str_eq_cstr(cur_tok().ptr, cur_tok().len, "len") { tok_die("expected .len") }
+                            tok_adv()
+                            g_const_expr_tid = TID_I64
+                            return g_consts[ci2].str_len
+                        }
                         if g_consts[ci2].is_rodata != 0 {
                             tok_die_from(vt_pos, "cannot use aggregate or string constant in scalar constant expression")
                         }
@@ -732,6 +751,10 @@ fn is_const_decl_end(k: i64) -> bool {
 
 fn resolve_const_init(ci: i64, ctid_in: i64) {
     var ctid = ctid_in
+    if at_embed_bytes() {
+        resolve_embed(ci, ctid)
+        return
+    }
     if tok_kind() == TokKind.Str {
         let str_pos = g_tok_pos
         let st = cur_tok()
@@ -775,16 +798,19 @@ fn resolve_const_init(ci: i64, ctid_in: i64) {
         }
         if src_ci >= 0 && src_ci != ci && is_const_decl_end(peek_kind(adv_cnt)) {
             ensure_const_resolved(src_ci)
-            if g_consts[src_ci].is_rodata == 2 {
-                let final_tid = check_const_str_tid(ctid, try_pos)
+            let mode = g_consts[src_ci].is_rodata
+            if mode == 2 || mode == 3 {
+                var final_tid = g_consts[src_ci].type_id
+                if mode == 2 { final_tid = check_const_str_tid(ctid, try_pos) }
+                else if ctid >= 0 && ctid != final_tid { tok_die_at(try_pos, "embedded slice alias requires []const u8") }
                 var k: i64 = 0
                 while k < adv_cnt { tok_adv(); k += 1 }
                 g_consts[ci].type_id = final_tid
                 g_consts[ci].val = g_consts[src_ci].val
                 g_consts[ci].str_len = g_consts[src_ci].str_len
                 g_consts[ci].is_float = 0
-                g_consts[ci].is_rodata = 2
-                g_consts[ci].is_untyped = (ctid < 0) as i64
+                g_consts[ci].is_rodata = mode
+                g_consts[ci].is_untyped = (mode == 2 && ctid < 0) as i64
                 g_consts[ci].is_hi64 = 0
                 return
             }
@@ -862,3 +888,78 @@ fn ensure_const_resolved(ci: i64) {
     g_const_hi64 = saved_hi
 }
 
+fn resolve_embed(ci: i64, declared: i64) {
+    let start = g_tok_pos
+    tok_adv(); tok_adv()
+    tok_expect(TokKind.LParen, "expected '(' after @embed_bytes")
+    let pos = g_tok_pos
+    let st = cur_tok()
+    tok_expect(TokKind.Str, "@embed_bytes requires one string literal")
+    tok_expect(TokKind.RParen, "expected ')' after @embed_bytes path")
+    if !is_const_decl_end(tok_kind()) { tok_die("@embed_bytes must be the whole initializer") }
+
+    var tid = type_make_slice_flags(TID_U8, 1)
+    var mode: i64 = 3
+    if declared >= 0 && declared != tid {
+        if !type_is_array(declared) || g_types[declared].inner != TID_U8 {
+            tok_die_from(start, "@embed_bytes requires host []const u8 or [N]u8")
+        }
+        mode = 1
+        tid = declared
+    }
+
+    var path: Buf
+    path.len = 0
+    path.cap = st.len + 1
+    path.data = arena_alloc(path.cap)
+    decode_string_into(&path, st.ptr, st.len)
+    let rel = path.data
+    let n = path.len - 1
+    if n == 0 || cstr_len(rel) != n || rel[0] == '/' || rel[0] == '\\' || (n >= 2 && rel[1] == ':') {
+        tok_die_at(pos, "@embed_bytes requires a nonempty relative path without NUL")
+    }
+
+    // Preserve the token's file identity for imports found through -I.
+    var dir = src_path_real(st.file)
+    var prefix = cstr_len(dir)
+    while prefix > 0 && dir[prefix - 1] != '/' && dir[prefix - 1] != '\\' { prefix -= 1 }
+    var expected: i64 = -1
+    if mode == 1 { expected = g_types[tid].count }
+    var size: i64 = 0
+    var root: i64 = 0
+    var off: i64 = -1
+    loop {
+        let candidate = arena_alloc(prefix + n + 2)
+        mem_copy(candidate, dir, prefix)
+        if root > 0 && prefix > 0 { candidate[prefix] = '/'; prefix += 1 }
+        mem_copy(candidate + prefix, rel, n + 1)
+        off = read_embed(candidate, &g_rodata, expected, &size)
+        if off != -1 || root >= g_cli_inc_dir_cnt { break }
+        dir = g_inc_dirs[root]
+        prefix = cstr_len(dir)
+        root += 1
+    }
+    if off < 0 {
+        ib_ensure()
+        g_ib.len = 0
+        g_ib_limit = IB_UNLIMITED
+        ib_cstr("@embed_bytes '"); ib_put(rel, n); ib_cstr("': ")
+        if off == -1 { ib_cstr("file not found") }
+        else if off == -2 { ib_cstr("expected a readable regular file") }
+        else if off == -3 { ib_cstr("read error or file size changed") }
+        else if off == -4 { ib_cstr("exceeds 256 MiB rodata budget") }
+        else {
+            ib_cstr("expected "); ib_uint(expected)
+            ib_cstr(" bytes, got "); ib_uint(size)
+        }
+        buf_u8(&g_ib, 0)
+        tok_die_at(pos, g_ib.data)
+    }
+    g_consts[ci].type_id = tid
+    g_consts[ci].val = off
+    g_consts[ci].str_len = size
+    g_consts[ci].is_rodata = mode
+    g_consts[ci].is_float = 0
+    g_consts[ci].is_untyped = 0
+    g_consts[ci].is_hi64 = 0
+}
