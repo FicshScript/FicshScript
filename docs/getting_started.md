@@ -57,7 +57,7 @@ Compile and run:
 ./hello
 ```
 
-On Linux x86-64 and AArch64, programs that only use `std.os` / `std.io` emit standalone ELF64 binaries with no `libc` dependency (defaults are `-O2 --cpu=baseline --memory=fast`).
+On Linux x86-64 and AArch64, programs that only use the direct-syscall modules (`std.os`, `std.fs`, `std.process`, `std.io`, `std.fmt`, `std.mem`, `std.collections`, `std.math`, `std.net`, `std.testing`) emit standalone ELF64 binaries with no `libc` dependency (defaults are `-O2 --cpu=baseline --memory=fast`); `std.sync`, `std.dynlib`, `std.env`, and `std.gpu` load system libraries on demand.
 
 `main` can optionally take `(argc: i64, argv: **u8) -> i64`:
 
@@ -82,7 +82,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
 
 - `let` declares an immutable local binding.
 - `var` declares a mutable local or global variable. Ordinary local `var x: T` without an initializer is zero-initialized. GPU `@shared var` storage requires explicit writes. Global `var` requires an explicit `: Type`.
-- `const` declares a top-level compile-time constant (scalars with pure-integer IEEE-754 float folding, string literals `const TAG = "v1"`, and read-only aggregate tables).
+- `const` declares a top-level compile-time constant (scalars with pure-integer IEEE-754 float folding, string literals `const TAG = "v1"`, read-only aggregate tables, and compile-time binary assets via `const DATA = @embed_bytes("assets/table.bin")`; see [embedding binary files](spec.md#embedding-binary-files)).
 - Conversions between distinct integer widths or signedness, floats and integers, pointers and integers, or different pointer types use explicit `as`. Unsuffixed numeric literals adapt automatically to the expected numeric type in context (with compile-time range checking), while optional suffixes (`0u64`, `255u8`, `-128i8`, `3.5f32`) force an exact type.
 
 ```ficsh
