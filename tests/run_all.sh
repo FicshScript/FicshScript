@@ -145,6 +145,7 @@ for mode in fast strict; do
 done
 rm -f build/test_opt_switch_table_const_* build/test_opt_cfg_threading_const_* build/test_opt_const_skip_audit_* build/opt_multidef_* build/test_mem_move_overlap_*
 echo "  ok: ConstI-skip and multi-def optimizer & mem_move_bytes overlap regressions passed across -O0..-Oz (fast & strict)"
+python3 tests/runner.py --tier pr --pillar opt --only-declarative --filter opt_range_value
 for mode in off fast strict; do
     for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
         for il in off 2 4; do

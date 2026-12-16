@@ -14,6 +14,7 @@ import ir.ir_builder
 import opt.common
 import opt.sroa_mem2reg
 import opt.mem_fwd
+import opt.cfg_cleanup
 
 fn trunc_const_for_tid(val: i64, tid: i64) -> i64 {
     let dk = g_types[tid].kind
@@ -24,6 +25,44 @@ fn trunc_const_for_tid(val: i64, tid: i64) -> i64 {
     if dk == TypeKind.U32 { return val & 0xFFFFFFFF }
     if dk == TypeKind.I32 { return (val << 32) >> 32 }
     return val
+}
+
+// Simplify 64-bit masks without relying on the high bits of narrow arithmetic.
+fn opt_fold_mask(start: i64, i: i64, mask: i64) -> bool {
+    let inst = &g_ir[start + i]
+    if (inst.tid != TID_U64 && inst.tid != TID_I64) || inst.a < 0 || g_opt_def_cnt[inst.a] != 1 { return false }
+    let d = g_opt_def_idx[inst.a]
+    if d < 0 || d >= i { return false }
+    let inner = &g_ir[start + d]
+    if inner.tid != inst.tid || inner.a < 0 || inner.b < 0 ||
+       g_opt_def_cnt[inner.b] != 1 || g_opt_is_const[inner.b] == 0 { return false }
+    let c = g_opt_cval[inner.b]
+    if inner.op == IROp.And {
+        // (x & c) & mask needs only the narrower of two nested masks.
+        if (c & mask) == c {
+            inst.op = IROp.Mov
+            inst.b = -1
+            return true
+        }
+        if (c & mask) == mask && inner.a != inst.a && same_bb_no_clobber(start, d, i, inner.a, inst.a) {
+            inst.a = inner.a
+            return true
+        }
+    } else if inner.op == IROp.Shr && c >= 0 && c < 64 && g_opt_def_cnt[inner.a] == 1 {
+        // A zero-extending load followed by a logical shift has known zero high bits.
+        let ld = g_opt_def_idx[inner.a]
+        if ld < 0 || ld >= d { return false }
+        let src = &g_ir[start + ld]
+        if src.op != IROp.Load && src.op != IROp.LoadIdx { return false }
+        if src.tid != TID_U8 && src.tid != TID_U16 && src.tid != TID_U32 { return false }
+        let possible = ((1u64 << (8 * type_sizeof(src.tid))) - 1u64) >> c
+        if (possible & (~(mask as u64))) == 0 {
+            inst.op = IROp.Mov
+            inst.b = -1
+            return true
+        }
+    }
+    return false
 }
 
 var g_opt_cf_folded_br: i64 = 0
@@ -69,7 +108,12 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         }
         let inst = &irb[i]
         var op = inst.op
-        if op == IROp.Nop { i += 1; continue }
+        // Keep the prior-instruction bookkeeping above for all opcodes.
+        // Only arithmetic, comparisons, casts and conditional branches fold below.
+        if op < IROp.Add || (op > IROp.FSqrt && op != IROp.Cast && op != IROp.BrZ && op != IROp.BrNZ) {
+            i += 1
+            continue
+        }
 
         let a_sconst = (inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0)
         let a_const  = a_sconst || (bb_has_bdg && inst.a >= 0 && g_dce_bdg[inst.a] == cur_gen)
@@ -386,6 +430,13 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             changed += 1
         }
 
+        if op == IROp.And && g_opt_level >= 2 &&
+           ((b_const && opt_fold_mask(start, i, bv)) || (!b_const && opt_fold_range_value(irb, i))) {
+            changed += 1
+            i += 1
+            continue
+        }
+
         // Self-operand identities: x - x -> 0, x ^ x -> 0, x & x -> x, x | x -> x
         if inst.a >= 0 && inst.a == inst.b {
             if op == IROp.Sub || op == IROp.Xor {
@@ -633,33 +684,18 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
                 inst.b = -1
                 inst.imm = 0
                 changed += 1
-            } else if op == IROp.Mul {
+            } else if op == IROp.Mul || op == IROp.UDiv || op == IROp.URem {
                 let sh = exact_pow2_shift(bv)
                 if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
                     let bi = g_opt_def_idx[inst.b]
                     if bi >= 0 && irb[bi].op == IROp.ConstI {
-                        irb[bi].imm = sh
-                        inst.op = IROp.Shl
-                        changed += 1
-                    }
-                }
-            } else if op == IROp.UDiv {
-                let sh = exact_pow2_shift(bv)
-                if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
-                    let bi = g_opt_def_idx[inst.b]
-                    if bi >= 0 && irb[bi].op == IROp.ConstI {
-                        irb[bi].imm = sh
-                        inst.op = IROp.Shr
-                        changed += 1
-                    }
-                }
-            } else if op == IROp.URem {
-                let sh = exact_pow2_shift(bv)
-                if sh > 0 && g_opt_def_cnt[inst.b] == 1 && g_opt_use_cnt[inst.b] == 1 {
-                    let bi = g_opt_def_idx[inst.b]
-                    if bi >= 0 && irb[bi].op == IROp.ConstI {
-                        irb[bi].imm = bv - 1
-                        inst.op = IROp.And
+                        // A later nested mask can read this operand in the same scan.
+                        var rhs = sh
+                        if op == IROp.Mul { inst.op = IROp.Shl }
+                        else if op == IROp.UDiv { inst.op = IROp.Shr }
+                        else { inst.op = IROp.And; rhs = bv - 1 }
+                        irb[bi].imm = rhs
+                        g_opt_cval[inst.b] = rhs
                         changed += 1
                     }
                 }
