@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Language & Frontend
+- Reused generic body positions and bare parameter patterns, continued placeholder checking past nonpositive layout-dependent array bounds, and added bounded recovery between independent statements.
+- Reused simple deferred calls with fresh values at each exit. Preserved call summaries in checked builds and removed redundant call-free fallthrough cleanups after terminators.
+- Added [source tools](docs/source_tools.md) for semantic queries, checked rename, per-file token reuse, dependency-validated build results and native DWARF on all six targets. Split generic and function-pointer timings and added frontend timings under `--check`.
+- **Binary embedding:** added `@embed_bytes("path")` as a top-level `const` initializer producing host `[]const u8` or exact-size `[N]u8` values in read-only storage, with declaring-file then `-I` path lookup, a 256 MiB rodata budget, cross-target builds, and `--check` validation without reading the payload.
+
+### Standard Library
+- **New modules:** added `std.fs` (filesystem metadata, directory iteration, path helpers), `std.dynlib` (runtime shared-library loading and symbol lookup), `std.env` (caller-buffer environment access), and `std.process` (child processes, stdio pipes, environment merge, working-directory override). `std.gpu` now builds on `std.dynlib` and `std.env`; Linux builds of `std.fs` and `std.process` stay zero-`libc`.
+- **Windows argv quoting:** FicshScript and `std.process` argv parsers now follow `CommandLineToArgvW` backslash and quote rules.
+
+### Optimizer, Audit & Runtime Verification
+- **Optimizer:** added cross-basic-block check deduplication, provenance-backed `*noalias` synthesis for closed programs in verified and stricter modes, and generalized index-space `SpatialCheck`/`FetchBounds` loop versioning.
+- **Static auditor:** added decoupled closed-type spatial and init proofs for whole-program non-union structs, plus constant-offset stack-slot bounds proofs during runtime instrumentation.
+- **Runtime verification:** `extern fn(...)` indirect calls now receive the same foreign-buffer redzone check and buffer init marking as direct `extern` calls in `verified`/`strict`/`provenance`/`full`, and the CFI trap message hints `extern fn(...)` for foreign pointers. Multithreaded programs now use a wait-free stack-bounds lookup and a seqlock+epoch MRU cache.
+
+### Tests & Docs
+- Added `tests/test_std_os_layers.sh`, `tests/test_std_{fs,dynlib,env,process}.fsc`, and `tests/test_embed_bytes.py`, covering the new modules across memory modes, strict `extern fn` redzones/CFI, `std.mem` MRU, cross-target bundles, and `@embed_bytes`; `tests/run_all.sh` and CI bundles include these suites.
+- Updated `docs/` (spec, stdlib, agent guide, CLI/memory, concurrency, getting started, benchmark methodology), `README.md`, and `AGENTS.md` for the new modules, `@embed_bytes`, integer literal suffix rules, and verifier/optimizer behavior.
+
 ## 26.3.2.0 (2026-12-13)
 
 ### GPU Migration from 26.3.1.0
