@@ -1,25 +1,32 @@
 # Changelog
 
-## Unreleased
+## 26.3.3.0 (2026-12-16)
+
+### Source Tools & Debugging
+- **Code navigation and rename.** Run `ficshc --semantic-index` to stream resolved bindings as JSON Lines. The Python 3 helper in the source tree, `tools/ficsh.py`, finds definitions, references and callers, shows types and previews renames. It checks that edited references still resolve to the intended declarations before applying a rename.
+- **Opt-in caching.** Use `--token-cache DIR` to reuse tokens for unchanged files. The helper's `--cache-dir` reuses successful checks, indexes and native builds after validating their inputs. Changed dependencies trigger fresh semantic analysis and memory verification. Use a private cache directory because entries can contain source code and executables.
+- **Native debugging.** All six host targets support DWARF line tables with `-g1` and typed locals with `-g` or `-g2`. Start with `-O0 -g` to inspect local values. See the [source tools guide](docs/source_tools.md) for examples and debugger limitations.
 
 ### Language & Frontend
-- Reused generic body positions and bare parameter patterns, continued placeholder checking past nonpositive layout-dependent array bounds, and added bounded recovery between independent statements.
-- Reused simple deferred calls with fresh values at each exit. Preserved call summaries in checked builds and removed redundant call-free fallthrough cleanups after terminators.
-- Added [source tools](docs/source_tools.md) for semantic queries, checked rename, per-file token reuse, dependency-validated build results and native DWARF on all six targets. Split generic and function-pointer timings and added frontend timings under `--check`.
-- **Binary embedding:** added `@embed_bytes("path")` as a top-level `const` initializer producing host `[]const u8` or exact-size `[N]u8` values in read-only storage, with declaring-file then `-I` path lookup, a 256 MiB rodata budget, cross-target builds, and `--check` validation without reading the payload.
+- **Binary embedding.** Initialize a top-level `const` with `@embed_bytes("path")` to store a host `[]const u8` or exact-size `[N]u8` in read-only storage. Lookup starts beside the declaring file and continues through `-I` directories. The compiler enforces a 256 MiB read-only data budget. `--check` validates the file without reading its payload.
+- **Diagnostics.** The compiler can report multiple independent errors in the same function. Generic template checks continue past array bounds that become nonpositive with placeholder types, so later errors remain visible.
+- **Generics and deferred calls.** The frontend reuses generic body positions and simple parameter patterns. Simple deferred calls can reuse lowered instructions while still reading the argument at each exit.
+- **Compiler timings.** `--time-passes` now works with `--check` and reports generic checking and function pointer specialization separately.
 
 ### Standard Library
-- **New modules:** added `std.fs` (filesystem metadata, directory iteration, path helpers), `std.dynlib` (runtime shared-library loading and symbol lookup), `std.env` (caller-buffer environment access), and `std.process` (child processes, stdio pipes, environment merge, working-directory override). `std.gpu` now builds on `std.dynlib` and `std.env`; Linux builds of `std.fs` and `std.process` stay zero-`libc`.
-- **Windows argv quoting:** FicshScript and `std.process` argv parsers now follow `CommandLineToArgvW` backslash and quote rules.
+- **Four new modules.** Use `std.fs` for file metadata, directory iteration and paths, `std.dynlib` for shared libraries and symbol lookup, `std.env` for environment variables and `std.process` for child processes, pipes, environment overrides and working directories. On Linux, `std.fs` and `std.process` work without libc.
+- **Platform integration.** `std.gpu` now uses `std.dynlib` and `std.env`. On Windows, the runtime and `std.process` follow `CommandLineToArgvW` rules for quotes and backslashes.
 
 ### Optimizer, Audit & Runtime Verification
-- **Optimizer:** added cross-basic-block check deduplication, provenance-backed `*noalias` synthesis for closed programs in verified and stricter modes, and generalized index-space `SpatialCheck`/`FetchBounds` loop versioning.
-- **Static auditor:** added decoupled closed-type spatial and init proofs for whole-program non-union structs, plus constant-offset stack-slot bounds proofs during runtime instrumentation.
-- **Runtime verification:** `extern fn(...)` indirect calls now receive the same foreign-buffer redzone check and buffer init marking as direct `extern` calls in `verified`/`strict`/`provenance`/`full`, and the CFI trap message hints `extern fn(...)` for foreign pointers. Multithreaded programs now use a wait-free stack-bounds lookup and a seqlock+epoch MRU cache.
+- **Optimization.** The compiler folds interval comparisons and redundant integer masks, deduplicates checks across basic blocks and extends loop versioning for spatial checks and bounds lookups. In verified and stricter modes, it can infer `*noalias` from provenance in closed programs.
+- **Compiler resources.** Linux builds can grow the token buffer by remapping pages. Concurrency analysis and function pointer specialization reuse scratch buffers. The optimizer skips redundant copy propagation and avoids revisiting unchanged function summaries.
+- **Memory proofs.** The auditor can prove bounds and initialization independently for eligible non-union structs. Instrumentation can prove bounds for constant offsets into stack slots.
+- **Foreign calls.** Indirect `extern fn(...)` calls now get the same buffer redzone checks and initialization tracking as direct foreign calls in verified, strict, provenance and full modes. Control-flow trap messages point to the foreign function pointer syntax.
+- **Multithreading.** The runtime uses wait-free stack bounds lookup and a most-recently-used cache with sequence and epoch checks.
 
-### Tests & Docs
-- Added `tests/test_std_os_layers.sh`, `tests/test_std_{fs,dynlib,env,process}.fsc`, and `tests/test_embed_bytes.py`, covering the new modules across memory modes, strict `extern fn` redzones/CFI, `std.mem` MRU, cross-target bundles, and `@embed_bytes`; `tests/run_all.sh` and CI bundles include these suites.
-- Updated `docs/` (spec, stdlib, agent guide, CLI/memory, concurrency, getting started, benchmark methodology), `README.md`, and `AGENTS.md` for the new modules, `@embed_bytes`, integer literal suffix rules, and verifier/optimizer behavior.
+### Tests & Documentation
+- Added regression coverage for source queries, rename safety, cache invalidation, DWARF, generic bounds, error recovery, deferred calls, the new standard library modules, foreign calls and cross-target binary embedding.
+- Added a [compiler comparison procedure](docs/benchmark_methodology.md#comparing-compiler-time-and-peak-memory) for elapsed time, peak memory and output hashes. Updated the language specification and guides for the new APIs, integer literal suffixes and verifier behavior.
 
 ## 26.3.2.0 (2026-12-13)
 

@@ -2,7 +2,7 @@
 
 Write the kernel and its host code in the same `.fsc` program. `ficshc` generates the device code and embeds it in the host binary. [The `std.gpu` runtime](stdlib.md#stdgpu) loads a system driver, selects an image for each kernel, and manages memory and queues. Building needs neither a GPU nor a vendor SDK, assembler, or linker.
 
-Use **FicshScript 26.3.2.0** and its matching `std/` for these examples. If you used the first GPU release, see the [migration notes](../CHANGELOG.md#gpu-migration-from-26310).
+Use **FicshScript 26.3.3.0** and its matching `std/` for these examples. If you used the first GPU release, see the [migration notes](../CHANGELOG.md#gpu-migration-from-26310).
 
 Start with [SAXPY](#2-quick-start), then try [a histogram](#example-histogram-and-sum), [a generic reduction](#generic-and-const-generic-kernels) or [an async download](#4-queues-and-asynchronous-work). For a failing program, see [device selection](#opening-a-device) and [diagnostics](#7-safety-and-debugging).
 
