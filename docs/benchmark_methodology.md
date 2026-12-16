@@ -361,3 +361,13 @@ Three checkers in `tests/proof_soundness/` run in `run_all.sh` step 12, next to 
 **Tier-refinement oracle (`tier_refinement.py`).** The tiers differ only in which runtime checks run, so a program without a bug must behave the same in all of them: any two runs that do not trap must print the same output and exit with the same code, and a trap in a clean program is a false positive. The script builds every program of the corpus in all seven tiers (`--memory=off|fast|verified|strict|provenance|tsan|full`) at each requested `-O` level, runs them with stdin closed, and reports `TIER-DIVERGENCE` when two non-trapping runs differ. The corpus is the clean controls of `tests/mem_adversary`, `tests/mem_clean_corpus`, the `tests/` programs that need no input (`--full`) and the benchmark suite (`--bench`).
 
 The comparison normalizes elapsed times, TCP latency percentiles and the timed soak's iteration count, retaining checksums and test results. A timeout fails the check (30 seconds per run, 300 seconds for `tsan` and `full` benchmarks). A program whose output still differs between two runs of the reference tier is skipped with a note. Known by-design differences are listed with their reason in `tier_refinement_xfail.txt`. `run_all.sh` uses `--full --bench --opts=-O0,-O2,-O3`; `--opts=-O0,-O1,-O2,-O3,-Os,-Oz` is the exhaustive form.
+
+## Comparing compiler time and peak memory
+
+On Linux x86-64, keep both binaries outside the temporary output directory and use the same checkout for both inputs.
+
+```sh
+python3 benchmarks/compare_frontend.py /path/to/baseline ./build/ficshc --cpu 4 > build/frontend.json 2> build/frontend.log
+```
+
+Choose an available logical CPU or omit `--cpu`. The script alternates compiler order, discards two warmups per compiler and records ten measured rounds by default. It runs a native `-O2` self-build, `--check` of the same compiler source, and compilation of the suite workloads. No result cache, debug data or semantic index is enabled. Suite time is the sum of compiler subprocess wall times in a round. Suite peak memory is the largest individual compiler RSS in that round, measured by `wait4`. The JSON includes samples, medians, binary hashes and any suite outputs that differ in `fast`, `verified` or `off`. Inspect differences separately from the timings. This comparison does not run the generated benchmarks.
