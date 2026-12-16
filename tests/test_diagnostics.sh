@@ -462,7 +462,7 @@ assert d["file"].endswith("missing_ret.fsc"), d
 assert d["line"] == 3 and span_text(d) == "}", (d, span_text(d))
 '
 
-# 13. Several errors per compile. Each failing function body reports its first error; the sink sorts and folds them.
+# 13. Several errors per compile. These functions each have one error. The sink sorts and folds them.
 cat > "$TMP/multi.fsc" << 'EOF'
 fn a() -> i64 { return nope1 }
 fn ok() -> i64 { return 1 }

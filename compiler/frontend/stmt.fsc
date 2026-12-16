@@ -28,7 +28,13 @@ fn lower_block() {
     while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
         skip_semis()
         if tok_kind() == TokKind.RBrace { break }
+        let start = g_tok_pos
+        let slots = g_cur_slot_cnt
         lower_stmt()
+        if g_fe_poison != 0 {
+            fe_diagnose_tail(start, slots)
+            break
+        }
     }
     scope_pop()
     tok_expect(TokKind.RBrace, "expected '}'")
@@ -1328,9 +1334,98 @@ fn fe_fn_begin() {
     g_fe_pfield0 = g_pfield_top
 }
 
+// Recovery runs only on a failed ordinary body. Stick to sibling simple
+// statements with a definite separator. The lexer matches each kind of
+// delimiter independently, so reject crossed/unbalanced groups as well.
+fn fe_simple(k: i64) -> bool {
+    return k == TokKind.KwLet || k == TokKind.KwVar || k == TokKind.Ident || k == TokKind.KwReturn
+}
+
+fn fe_stmt_end(start: i64, stop: i64) -> i64 {
+    var i = start
+    var stack: [64]i64
+    var depth: i64 = 0
+    while i < stop {
+        let k = g_toks[i].kind
+        if depth == 0 && i > start {
+            if k == TokKind.Semi || k == TokKind.RBrace { return i }
+            if g_toks[i].line != g_toks[i - 1].line && fe_simple(k) { return i }
+        }
+        if k == TokKind.LParen || k == TokKind.LBrack || k == TokKind.LBrace {
+            let m = tok_match(i)
+            if depth >= 64 || m < 0 || m >= stop { return -1 }
+            stack[depth] = m
+            depth += 1
+        } else if k == TokKind.RParen || k == TokKind.RBrack || k == TokKind.RBrace {
+            if depth == 0 || stack[depth - 1] != i { return -1 }
+            depth -= 1
+        }
+        i += 1
+    }
+    if depth != 0 { return -1 }
+    return stop
+}
+
+// Never resume code generation for a failed function. Only probe subsequent
+// statements for independent diagnostics, retaining valid bindings. Stop at
+// control flow, a use of a failed binding, or an uncertain token boundary.
+// fe_fn_end discards the whole body's slots and IR, including these probes.
+fn fe_diagnose_tail(first: i64, slots: i64) {
+    if g_arch_on != 0 || g_cur_inst >= 0 || g_defer_in != 0 || g_fe_in_fn == 0 ||
+       g_fe_max_errors == 1 || g_cur_body_lo < 0 || g_cur_exec_domain != 0 || g_fe_taint_cnt != 0 { return }
+    let stop = tok_match(g_cur_body_lo)
+    if first >= stop || !fe_simple(g_toks[first].kind) { return }
+    var bad: [32]u64
+    var n: i64 = 0
+    var at = first
+    var mark = slots
+    while at < stop {
+        let end = fe_stmt_end(at, stop)
+        if end <= at { break }
+        if g_fe_poison != 0 {
+            if g_fe_taint_cnt != 0 || g_tbind_cnt != g_fe_tbind0 || g_pfield_top != g_fe_pfield0 { break }
+            if g_toks[at].kind == TokKind.KwLet || g_toks[at].kind == TokKind.KwVar {
+                if n >= 32 || at + 1 >= end || g_toks[at + 1].kind != TokKind.Ident { break }
+                bad[n] = fnv1a(g_toks[at + 1].ptr, g_toks[at + 1].len)
+                n += 1
+            }
+            g_cur_slot_cnt = mark
+            g_all_slot_cnt = g_cur_slot_base + mark
+            g_expect_tid = -1
+            g_arr_lit_top = 0
+            g_igc_top = 0
+            g_call_arg_top = 0
+            g_const_is_float = 0
+            g_const_expr_tid = -1
+            g_const_hi64 = 0
+        } else if g_tok_pos != end { break }
+        at = end
+        while at < stop && g_toks[at].kind == TokKind.Semi { at += 1 }
+        if at >= stop || !fe_simple(g_toks[at].kind) || (g_defer_cnt > 0 && g_toks[at].kind == TokKind.KwReturn) { break }
+        let next = fe_stmt_end(at, stop)
+        if next <= at { break }
+        var depends = false
+        for j in at..next {
+            if g_toks[j].kind == TokKind.Ident {
+                let h = fnv1a(g_toks[j].ptr, g_toks[j].len)
+                for b in 0..n { if bad[b] == h { depends = true } }
+            }
+        }
+        if depends { break }
+        mark = g_cur_slot_cnt
+        g_tok_pos = at
+        g_fe_poison = 0
+        lower_stmt()
+    }
+    g_tok_pos = g_tok_cnt
+    g_fe_poison = 1
+}
+
 // Brace-match the body starting at the cursor (its '{'); the cursor ends after the matching '}'.
 fn fe_skip_body() {
     if tok_kind() != TokKind.LBrace { return }
+    let end = tok_match(g_tok_pos)
+    if end >= 0 { g_tok_pos = end + 1; return }
     var depth: i64 = 0
     while g_tok_pos < g_tok_cnt {
         let k = g_toks[g_tok_pos].kind
