@@ -82,10 +82,7 @@ TABLES = {
     # Frontend stacks: empty (count 0) between statements, so they hash as just their count.
     "g_scope_slot_mark": ("g_scope_depth", "i64", 0),
     "g_scope_defer_mark": ("g_scope_depth", "i64", 0),
-    "g_defer_tok_pos": ("g_defer_cnt", "i64", 0),
-    "g_defer_slot_mark": ("g_defer_cnt", "i64", 0),
-    "g_dsave_pos": ("g_dsave_top", "i64", 0),
-    "g_dsave_mark": ("g_dsave_top", "i64", 0),
+    "g_defers": ("g_defer_cnt", "DeferEntry", 0),
     "g_dhide_hash": ("g_dhide_top", "u64", 0),
     "g_loop_cont_lbl": ("g_loop_depth", "i64", 0),
     "g_loop_brk_lbl": ("g_loop_depth", "i64", 0),

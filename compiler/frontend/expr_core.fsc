@@ -52,17 +52,15 @@ var g_scope_defer_mark: *i64
 var g_scope_cap: i64 = 0
 var g_scope_depth: i64 = 0
 
-var g_defer_tok_pos: *i64
-var g_defer_slot_mark: *i64  // g_cur_slot_cnt at each `defer`: replay hides names declared after it
+// Only live defers carry a recipe. Keep copies independent of the IR cursor:
+// return-value capture elision can slide the original instructions backwards.
+struct DeferEntry {
+    pos: i64, mark: i64, checked: i64, reusable: i64,
+    load: IRInst, arg: IRInst, call: IRInst,
+}
+var g_defers: *DeferEntry
 var g_defer_cap: i64 = 0
 var g_defer_cnt: i64 = 0
-
-// Defer entries i..top saved while defer i is replayed: the replay truncates the defer stack to i, and a `defer`
-// inside the replayed body pushes onto that truncated stack, over the entries that must survive for the next exit.
-var g_dsave_pos: *i64
-var g_dsave_mark: *i64
-var g_dsave_cap: i64 = 0
-var g_dsave_top: i64 = 0
 
 // Stack of slot name hashes hidden while a deferred statement is replayed (nested-replay safe)
 var g_dhide_hash: *u64
@@ -104,19 +102,13 @@ fn frontend_expr_init() {
     g_scope_defer_mark = mmap_alloc_buf(g_scope_cap, sizeof(i64)) as *i64
     g_scope_depth = 0
 
-    g_defer_cap = 256
-    g_defer_tok_pos = mmap_alloc_buf(g_defer_cap, sizeof(i64)) as *i64
-    g_defer_slot_mark = mmap_alloc_buf(g_defer_cap, sizeof(i64)) as *i64
+    g_defer_cap = 16
+    g_defers = mmap_alloc_buf(g_defer_cap, sizeof(DeferEntry)) as *DeferEntry
     g_defer_cnt = 0
 
     g_dhide_cap = 256
     g_dhide_hash = mmap_alloc_buf(g_dhide_cap, sizeof(u64)) as *u64
     g_dhide_top = 0
-
-    g_dsave_cap = 64
-    g_dsave_pos  = mmap_alloc_buf(g_dsave_cap, sizeof(i64)) as *i64
-    g_dsave_mark = mmap_alloc_buf(g_dsave_cap, sizeof(i64)) as *i64
-    g_dsave_top = 0
 
     g_loop_cap = 128
     g_loop_cont_lbl   = mmap_alloc_buf(g_loop_cap, sizeof(i64)) as *i64
@@ -166,13 +158,12 @@ fn igc_push(e: *ExprVal, pos: i64) {
 
 fn defer_push(pos: i64) {
     if g_defer_cnt >= g_defer_cap {
-        let old_cap = g_defer_cap
-        var ncap = old_cap
-        g_defer_tok_pos   = mmap_grow_buf(g_defer_tok_pos as *u8, old_cap, sizeof(i64), g_defer_cnt + 1, &ncap) as *i64
-        g_defer_slot_mark = mmap_grow_buf(g_defer_slot_mark as *u8, old_cap, sizeof(i64), g_defer_cnt + 1, &g_defer_cap) as *i64
+        g_defers = mmap_grow_buf(g_defers as *u8, g_defer_cap, sizeof(DeferEntry), g_defer_cnt + 1, &g_defer_cap) as *DeferEntry
     }
-    g_defer_tok_pos[g_defer_cnt] = pos
-    g_defer_slot_mark[g_defer_cnt] = g_cur_slot_cnt
+    g_defers[g_defer_cnt].pos = pos
+    g_defers[g_defer_cnt].mark = g_cur_slot_cnt
+    g_defers[g_defer_cnt].checked = 0
+    g_defers[g_defer_cnt].reusable = 0
     g_defer_cnt += 1
 }
 
@@ -241,10 +232,22 @@ fn scope_push() {
 
 fn run_defers_down_to(target_cnt: i64) {
     for i in target_cnt..g_defer_cnt rev {
+        if g_fe_poison != 0 { break }
+        let d = &g_defers[i]
+        if d.reusable != 0 {
+            // Reload at every exit, preserving late evaluation and per-path audit proofs.
+            let v = ir_new_vreg(d.load.tid)
+            let l = ir_emit_copy(&d.load)
+            g_ir[l].dst = v
+            let a = ir_emit_copy(&d.arg)
+            g_ir[a].a = v
+            ir_emit_copy(&d.call)
+            continue
+        }
         let saved_pos = g_tok_pos
         let saved_defer = g_defer_cnt
         // Resolve names as at the `defer` statement: hide locals declared after it (slot indices only grow)
-        let hlo = g_defer_slot_mark[i]
+        let hlo = g_defers[i].mark
         let hhi = g_cur_slot_cnt
         if g_dhide_top + (hhi - hlo) > g_dhide_cap {
             g_dhide_hash = mmap_grow_buf(g_dhide_hash as *u8, g_dhide_cap, sizeof(u64), g_dhide_top + (hhi - hlo), &g_dhide_cap) as *u64
@@ -256,24 +259,9 @@ fn run_defers_down_to(target_cnt: i64) {
             g_dhide_top += 1
             j += 1
         }
-        // The replay runs with the defer stack cut back to entry i (a `return` in the replayed body must not replay
-        // defer i again), so a `defer` inside the body is pushed at index i, over entries i..saved_defer that the
-        // later exits still need: keep them, and put them back once the body (which pops its own defers) is done.
-        let nsave = saved_defer - i
-        if g_dsave_top + nsave > g_dsave_cap {
-            let old_cap = g_dsave_cap
-            var ncap = old_cap
-            g_dsave_pos  = mmap_grow_buf(g_dsave_pos as *u8, old_cap, sizeof(i64), g_dsave_top + nsave, &ncap) as *i64
-            g_dsave_mark = mmap_grow_buf(g_dsave_mark as *u8, old_cap, sizeof(i64), g_dsave_top + nsave, &g_dsave_cap) as *i64
-        }
-        var sv: i64 = 0
-        while sv < nsave {
-            g_dsave_pos[g_dsave_top + sv] = g_defer_tok_pos[i + sv]
-            g_dsave_mark[g_dsave_top + sv] = g_defer_slot_mark[i + sv]
-            sv += 1
-        }
-        g_dsave_top += nsave
-        tok_goto(g_defer_tok_pos[i])
+        // Keep the outer entries in place. Inner blocks and loops take their
+        // own marks above this stack. Escaping the replay is illegal.
+        tok_goto(g_defers[i].pos)
         // The replayed statement is a fresh statement: it must not inherit the expected type of whatever expression
         // was being lowered at the exit (matters once an exit can occur inside an expression), and it must leave the
         // expression stacks as it found them.
@@ -282,8 +270,8 @@ fn run_defers_down_to(target_cnt: i64) {
         let igc0 = g_igc_top
         let carg0 = g_call_arg_top
         g_expect_tid = -1
-        // Lower the deferred statement (temporarily prevent re-running same defers)
-        g_defer_cnt = i
+        let first = g_ir_cnt
+        let v0 = g_cur_vreg_cnt
         let saved_dbase = g_defer_loop_base
         g_defer_loop_base = g_loop_depth
         g_defer_in += 1
@@ -291,12 +279,33 @@ fn run_defers_down_to(target_cnt: i64) {
         g_defer_in -= 1
         g_defer_loop_base = saved_dbase
         g_defer_cnt = saved_defer
-        g_dsave_top -= nsave
-        sv = 0
-        while sv < nsave {
-            g_defer_tok_pos[i + sv] = g_dsave_pos[g_dsave_top + sv]
-            g_defer_slot_mark[i + sv] = g_dsave_mark[g_dsave_top + sv]
-            sv += 1
+        if g_fe_poison == 0 {
+            let entry = &g_defers[i] // a nested block may have grown the stack
+            // Repeated calls affect escape and ownership summaries even in
+            // unreachable blocks. Preserve their audit inputs in checked modes.
+            entry.checked = 1
+            if g_mem_mode != 0 {
+                for k in first..g_ir_cnt {
+                    let op = g_ir[k].op
+                    if op == IROp.Call || op == IROp.CallInd || op == IROp.CallExtern || op == IROp.Syscall {
+                        entry.checked = 2
+                        break
+                    }
+                }
+            }
+            if g_ir_cnt == first + 3 && g_cur_slot_cnt == hhi && g_cur_vreg_cnt == v0 + 1 {
+                let ld = &g_ir[first]
+                let arg = &g_ir[first + 1]
+                let call = &g_ir[first + 2]
+                if (ld.op == IROp.LeaLocal || ld.op == IROp.SlotLoad) && ld.imm >= 0 && ld.imm < hlo &&
+                   ld.dst == v0 && arg.op == IROp.Arg && arg.a == v0 && arg.imm == 0 &&
+                   call.op == IROp.Call && call.aux == 1 && call.tid == TID_VOID && call.sret < 0 {
+                    entry.load = *ld
+                    entry.arg = *arg
+                    entry.call = *call
+                    entry.reusable = 1
+                }
+            }
         }
         g_expect_tid = saved_exp
         // After an error in the replayed statement the stacks are reset by the recovery, so only check clean replays.
@@ -315,7 +324,17 @@ fn run_defers_down_to(target_cnt: i64) {
 fn scope_pop() {
     g_scope_depth -= 1
     let dmark = g_scope_defer_mark[g_scope_depth]
-    run_defers_down_to(dmark)
+    if dmark < g_defer_cnt {
+        // A terminator already emitted all applicable cleanups. A newly
+        // declared unreachable defer still needs its first semantic check.
+        var skip = g_ir_cnt > 0 && (g_ir[g_ir_cnt - 1].op == IROp.Ret || g_ir[g_ir_cnt - 1].op == IROp.Jmp)
+        if skip {
+            for j in dmark..g_defer_cnt {
+                if g_defers[j].checked != 1 { skip = false; break }
+            }
+        }
+        if !skip { run_defers_down_to(dmark) }
+    }
     g_defer_cnt = dmark
     // Hide popped names while keeping every slot index alive for IR & regalloc
     var i = g_scope_slot_mark[g_scope_depth]
