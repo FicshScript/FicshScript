@@ -1,0 +1,605 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+
+fn ms_tier_name() -> *const u8 {
+    if g_mem_mode == 0 { return "off" }
+    if g_mem_mode == 1 { return "fast" }
+    if g_mem_mode == 2 {
+        if g_mem_verified != 0 { return "verified" }
+        return "strict"
+    }
+    if g_mem_mode == 3 { return "provenance" }
+    if g_mem_mode == 4 { return "tsan" }
+    if g_mem_mode == 5 { return "full" }
+    return "unknown"
+}
+
+fn ms_prop_name(prop: i64) -> *const u8 {
+    if prop == 0 { return "nonnull" }
+    if prop == 1 { return "inbounds" }
+    return "no_overflow"
+}
+
+fn ms_prop_fact(prop: i64) -> *const u8 {
+    if prop == 0 { return "PRF_NONNULL" }
+    if prop == 1 { return "PRF_INBOUNDS" }
+    return "PRF_NO_OVERFLOW"
+}
+
+fn ms_prop_bit(prop: i64) -> i64 {
+    if prop == 0 { return PRF_NONNULL }
+    if prop == 1 { return PRF_INBOUNDS }
+    return PRF_NO_OVERFLOW
+}
+
+fn ms_prop_cat(prop: i64) -> i64 {
+    if prop == 0 { return MA_CAT_NULL }
+    if prop == 1 { return MA_CAT_OOB }
+    return MA_CAT_ALLOC_OVF
+}
+
+fn ms_suppress_reason(fi: i64, prop: i64) -> *const u8 {
+    let f = &g_funcs[fi]
+    if prop == 1 && f.no_bounds != 0 { return "@no_bounds_check" }
+    let cat = ms_prop_cat(prop)
+    if (f.mem_suppress & cat) != 0 {
+        if (f.mem_suppress & MA_CAT_ALL) == MA_CAT_ALL { return "@allow(mem_all)" }
+        if prop == 0 { return "@allow(mem_null)" }
+        if prop == 1 { return "@allow(mem_oob)" }
+        return "@allow(mem_alloc_overflow)"
+    }
+    if (g_mem_suppress_mask & cat) != 0 {
+        if (g_mem_suppress_mask & MA_CAT_ALL) == MA_CAT_ALL { return "-Wno-mem-all" }
+        if prop == 0 { return "-Wno-mem-null" }
+        if prop == 1 { return "-Wno-mem-oob" }
+        return "-Wno-mem-alloc-overflow"
+    }
+    return null as *const u8
+}
+
+fn ms_unknown_reason(fi: i64) -> *const u8 {
+    if fi >= 0 && fi < g_ma_sum_cap {
+        if g_ma_fn_aidcap != null && g_ma_fn_aidcap[fi] != 0 { return "allocation_id_cap" }
+        if g_ma_fn_budget != null {
+            let b = g_ma_fn_budget[fi]
+            if b == MA_BUDGET_STATE { return "audit_state_budget" }
+            if b == MA_BUDGET_WORK { return "audit_work_budget" }
+            if b == MA_BUDGET_SWEEPS { return "audit_sweeps_budget" }
+        }
+    }
+    return "no_audit_certificate"
+}
+
+fn ms_classify(inst: *IRInst, fi: i64, prop: i64) -> i64 {
+    if (inst.proof & ms_prop_bit(prop)) != 0 { return 0 }
+    if g_mem_audit == 0 { return 3 }
+    if ms_suppress_reason(fi, prop) != null { return 2 }
+    return 1
+}
+
+fn ms_class_name(c: i64) -> *const u8 {
+    if c == 0 { return "certificate_present" }
+    if c == 1 { return "unknown" }
+    if c == 2 { return "suppressed" }
+    return "trusted"
+}
+
+// Use exactly the audit's allocator roles and size-argument convention.
+fn ms_alloc_role_kind(inst: *IRInst) -> i64 {
+    if inst.op != IROp.Call && inst.op != IROp.CallExtern { return 0 }
+    var arg: i64 = 0
+    let role = audit_call_role(inst, &arg)
+    if role == AllocRole.Alloc { return 1 }
+    if role == AllocRole.Realloc { return 2 }
+    if (ma_call_flags(inst) & MF_REGION_ALLOC) != 0 { return 3 }
+    return 0
+}
+
+fn ms_alloc_role_name(kind: i64) -> *const u8 {
+    if kind == 1 { return "alloc" }
+    if kind == 2 { return "realloc" }
+    return "region_alloc"
+}
+
+fn ms_alloc_size_arg(inst: *IRInst) -> i64 {
+    let kind = ms_alloc_role_kind(inst)
+    if kind == 0 { return -1 }
+    if kind == 2 { return ma_call_size_arg(inst, AllocRole.Realloc) }
+    return ma_call_size_arg(inst, AllocRole.Alloc)
+}
+
+fn ms_find_direct_arg(start: i64, idx: i64, arg_idx: i64, acnt: i64) -> i64 {
+    if arg_idx < 0 || arg_idx >= acnt { return -1 }
+    var j = idx - 1
+    var found: i64 = -1
+    while j >= start {
+        let inst = &g_ir[j]
+        if inst.op != IROp.Arg { break }
+        if inst.imm == arg_idx && found < 0 { found = inst.a }
+        j -= 1
+    }
+    if found >= 0 { return found }
+    return -1
+}
+
+fn ms_site_kind_inst(start: i64, idx: i64, inst: *IRInst) -> i64 {
+    if inst.op == IROp.Load { return 1 }
+    if inst.op == IROp.Store { return 2 }
+    if inst.op == IROp.BoundsTrap { return 3 }
+    if inst.op == IROp.Call || inst.op == IROp.CallExtern {
+        let ai = ms_alloc_size_arg(inst)
+        if ai >= 0 && ms_find_direct_arg(start, start + idx, ai, inst.aux) >= 0 { return 4 }
+    }
+    return 0
+}
+
+fn ms_site_prop(kind: i64) -> i64 {
+    if kind == 3 { return 1 }
+    if kind == 4 { return 2 }
+    return 0
+}
+
+fn ms_site_op_name(kind: i64, op: i64) -> *const u8 {
+    if kind == 1 { return "Load" }
+    if kind == 2 { return "Store" }
+    if kind == 3 { return "BoundsTrap" }
+    if op == IROp.CallExtern { return "CallExtern" }
+    return "Call"
+}
+
+fn ms_site_role_name(kind: i64) -> *const u8 {
+    if kind == 1 { return "read" }
+    if kind == 2 { return "write" }
+    if kind == 3 { return "bounds" }
+    return "allocation"
+}
+
+fn ms_site_ordinal(start: i64, idx: i64, line: i64) -> i64 {
+    var ord: i64 = 1
+    var j: i64 = 0
+    while j < idx {
+        let inst = &g_ir[start + j]
+        if inst.line == line && ms_site_kind_inst(start, j, inst) != 0 { ord += 1 }
+        j += 1
+    }
+    return ord
+}
+
+fn ms_boundary_kind_inst(inst: *IRInst) -> i64 {
+    if inst.op == IROp.CallExtern { return 1 }
+    if inst.op == IROp.Asm { return 2 }
+    if inst.op == IROp.Syscall { return 3 }
+    return 0
+}
+
+fn ms_boundary_name(kind: i64) -> *const u8 {
+    if kind == 1 { return "ffi" }
+    if kind == 2 { return "assembly" }
+    return "syscall"
+}
+
+fn ms_boundary_op_name(kind: i64) -> *const u8 {
+    if kind == 1 { return "CallExtern" }
+    if kind == 2 { return "Asm" }
+    return "Syscall"
+}
+
+fn ms_boundary_ordinal(start: i64, idx: i64, line: i64, bkind: i64) -> i64 {
+    var ord: i64 = 1
+    var j: i64 = 0
+    while j < idx {
+        let inst = &g_ir[start + j]
+        if inst.line == line && ms_boundary_kind_inst(inst) == bkind { ord += 1 }
+        j += 1
+    }
+    return ord
+}
+
+fn ms_file_ptr(fi: i64) -> *const u8 {
+    let f = &g_funcs[fi]
+    if f.file == null { return null as *const u8 }
+    return src_path_real(f.file)
+}
+
+fn ms_print_file_json(fi: i64) {
+    let rf = ms_file_ptr(fi)
+    if rf == null { print_cstr("<input>") }
+    else { json_str_body(rf, cstr_len(rf)) }
+}
+
+fn ms_print_fn_json(fi: i64) {
+    let f = &g_funcs[fi]
+    if f.name_ptr == null || f.name_len <= 0 { print_cstr("<anon>") }
+    else {
+        json_str_body(f.name_ptr, f.name_len)
+        if f.gen_inst_p1 != 0 {
+            print_cstr("$g")
+            print_i64(f.name_hash as i64)
+        }
+    }
+}
+
+fn ms_print_fn_text(fi: i64) {
+    let f = &g_funcs[fi]
+    if f.name_ptr == null || f.name_len <= 0 { eprint_cstr("<anon>") }
+    else {
+        eprint_str(f.name_ptr, f.name_len)
+        if f.gen_inst_p1 != 0 {
+            eprint_cstr("$g")
+            eprint_i64(f.name_hash as i64)
+        }
+    }
+}
+
+fn ms_print_site_id_json(fi: i64, line: i64, prop: i64, ordinal: i64) {
+    ms_print_file_json(fi)
+    print_cstr(":")
+    print_i64(line)
+    print_cstr(":")
+    ms_print_fn_json(fi)
+    print_cstr(":")
+    print_cstr(ms_prop_name(prop))
+    print_cstr(":")
+    print_i64(ordinal)
+}
+
+fn ms_print_site_id_text(fi: i64, line: i64, prop: i64, ordinal: i64) {
+    let rf = ms_file_ptr(fi)
+    if rf == null { eprint_cstr("<input>") }
+    else { eprint_str(rf, cstr_len(rf)) }
+    eprint_cstr(":")
+    eprint_i64(line)
+    eprint_cstr(":")
+    ms_print_fn_text(fi)
+    eprint_cstr(":")
+    eprint_cstr(ms_prop_name(prop))
+    eprint_cstr(":")
+    eprint_i64(ordinal)
+}
+
+fn ms_print_boundary_id_json(fi: i64, line: i64, bname: *const u8, ordinal: i64) {
+    ms_print_file_json(fi)
+    print_cstr(":")
+    print_i64(line)
+    print_cstr(":")
+    ms_print_fn_json(fi)
+    print_cstr(":boundary:")
+    print_cstr(bname)
+    print_cstr(":")
+    print_i64(ordinal)
+}
+
+fn ms_print_boundary_id_text(fi: i64, line: i64, bname: *const u8, ordinal: i64) {
+    let rf = ms_file_ptr(fi)
+    if rf == null { eprint_cstr("<input>") }
+    else { eprint_str(rf, cstr_len(rf)) }
+    eprint_cstr(":")
+    eprint_i64(line)
+    eprint_cstr(":")
+    ms_print_fn_text(fi)
+    eprint_cstr(":boundary:")
+    eprint_cstr(bname)
+    eprint_cstr(":")
+    eprint_i64(ordinal)
+}
+
+fn ms_print_json_string(key: *const u8, val: *const u8) {
+    print_cstr(",\"")
+    print_cstr(key)
+    print_cstr("\":")
+    if val == null { print_cstr("null") }
+    else {
+        print_cstr("\"")
+        json_str_body(val, cstr_len(val))
+        print_cstr("\"")
+    }
+}
+
+fn ms_print_json_file(fi: i64) {
+    print_cstr(",\"file\":")
+    let rf = ms_file_ptr(fi)
+    if rf == null { print_cstr("null") }
+    else {
+        print_cstr("\"")
+        json_str_body(rf, cstr_len(rf))
+        print_cstr("\"")
+    }
+}
+
+fn ms_print_json_fn(fi: i64) {
+    print_cstr(",\"fn\":\"")
+    ms_print_fn_json(fi)
+    print_cstr("\"")
+}
+
+fn ms_print_json_bool(key: *const u8, v: bool) {
+    print_cstr(",\"")
+    print_cstr(key)
+    print_cstr("\":")
+    if v { print_cstr("true") } else { print_cstr("false") }
+}
+
+fn ms_emit_site(fi: i64, line: i64, kind: i64, inst: *IRInst, size_arg: i64, ordinal: i64) {
+    let prop = ms_site_prop(kind)
+    let cls = ms_classify(inst, fi, prop)
+    var fact: *const u8 = null as *const u8
+    var missing: *const u8 = null as *const u8
+    var reason: *const u8 = null as *const u8
+    if cls == 0 {
+        fact = ms_prop_fact(prop)
+    } else if cls == 1 {
+        missing = ms_prop_name(prop)
+        reason = ms_unknown_reason(fi)
+    } else if cls == 2 {
+        missing = ms_prop_name(prop)
+        reason = ms_suppress_reason(fi, prop)
+    } else {
+        missing = ms_prop_name(prop)
+        reason = "--no-mem-audit"
+    }
+    var prec: *const u8 = "line-only"
+    if line <= 0 { prec = "line-missing" }
+    if g_diag_json != 0 {
+        print_cstr("{\"kind\":\"proof_site\",\"site\":\"")
+        ms_print_site_id_json(fi, line, prop, ordinal)
+        print_cstr("\"")
+        ms_print_json_fn(fi)
+        ms_print_json_file(fi)
+        json_key_i64("line", line)
+        ms_print_json_string("operation", ms_site_op_name(kind, inst.op))
+        ms_print_json_string("tier", ms_tier_name())
+        ms_print_json_string("property", ms_prop_name(prop))
+        ms_print_json_string("role", ms_site_role_name(kind))
+        ms_print_json_string("classification", ms_class_name(cls))
+        ms_print_json_bool("certificate", cls == 0)
+        ms_print_json_string("fact", fact)
+        ms_print_json_string("missing", missing)
+        ms_print_json_string("reason", reason)
+        ms_print_json_string("precision", prec)
+        json_key_i64("ordinal", ordinal)
+        if kind == 4 {
+            let rk = ms_alloc_role_kind(inst)
+            ms_print_json_string("alloc_role", ms_alloc_role_name(rk))
+            json_key_i64("size_arg", size_arg)
+        }
+        print_cstr("}\n")
+    } else {
+        eprint_cstr("    [")
+        ms_print_site_id_text(fi, line, prop, ordinal)
+        eprint_cstr("] ")
+        eprint_cstr(ms_site_op_name(kind, inst.op))
+        eprint_cstr(" ")
+        eprint_cstr(ms_prop_name(prop))
+        eprint_cstr(" ")
+        eprint_cstr(ms_class_name(cls))
+        eprint_cstr(" tier=")
+        eprint_cstr(ms_tier_name())
+        eprint_cstr(" precision=")
+        eprint_cstr(prec)
+        if fact != null { eprint_cstr(" fact="); eprint_cstr(fact) }
+        if reason != null { eprint_cstr(" reason="); eprint_cstr(reason) }
+        if kind == 4 {
+            eprint_cstr(" role=")
+            eprint_cstr(ms_alloc_role_name(ms_alloc_role_kind(inst)))
+            eprint_cstr(" size_arg=")
+            eprint_i64(size_arg)
+        }
+        eprint_cstr("\n")
+    }
+}
+
+fn ms_emit_boundary(fi: i64, line: i64, bkind: i64, bname: *const u8, opname: *const u8,
+                    detail: *const u8, ordinal: i64) {
+    var prec: *const u8 = "line-only"
+    if line <= 0 { prec = "line-missing" }
+    if g_diag_json != 0 {
+        print_cstr("{\"kind\":\"proof_boundary\",\"site\":\"")
+        ms_print_boundary_id_json(fi, line, bname, ordinal)
+        print_cstr("\"")
+        ms_print_json_fn(fi)
+        ms_print_json_file(fi)
+        json_key_i64("line", line)
+        ms_print_json_string("boundary", bname)
+        ms_print_json_string("operation", opname)
+        ms_print_json_string("detail", detail)
+        ms_print_json_string("precision", prec)
+        json_key_i64("ordinal", ordinal)
+        print_cstr("}\n")
+    } else {
+        eprint_cstr("    [")
+        ms_print_boundary_id_text(fi, line, bname, ordinal)
+        eprint_cstr("] ")
+        eprint_cstr(bname)
+        eprint_cstr(" ")
+        eprint_cstr(opname)
+        eprint_cstr(" boundary: ")
+        eprint_cstr(detail)
+        eprint_cstr("\n")
+    }
+}
+
+fn ms_print_report() {
+    var tot_fns: i64 = 0
+    var tot_fns_sites: i64 = 0
+    var tot_fns_bounds: i64 = 0
+    var tot_sites: i64 = 0
+    var tot_bounds: i64 = 0
+    var tot_cert: i64 = 0
+    var tot_unknown: i64 = 0
+    var tot_supp: i64 = 0
+    var tot_trusted: i64 = 0
+    var tot_nonnull: i64 = 0
+    var tot_inbounds: i64 = 0
+    var tot_ovf: i64 = 0
+    var tot_missing_line: i64 = 0
+
+    if g_diag_json == 0 {
+        eprint_cstr("=== ficshc memory proof-site report (pre-instrumentation) ===\n")
+        eprint_cstr("  scope: CPU defined non-runtime IR after audit, before instrumentation/phase1.5\n")
+        eprint_cstr("  precision: line-only; IR inventory only, not source proof coverage or runtime guard status\n")
+    }
+
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.is_runtime_fn == 0 && f.gpu_stage == GPU_STAGE_NONE {
+            tot_fns += 1
+            let start = f.ir_start
+            let cnt = f.ir_count
+            var fn_sites: i64 = 0
+            var fn_bounds: i64 = 0
+            var fn_cert: i64 = 0
+            var fn_unknown: i64 = 0
+            var fn_supp: i64 = 0
+            var fn_trusted: i64 = 0
+            var fn_nonnull: i64 = 0
+            var fn_inbounds: i64 = 0
+            var fn_ovf: i64 = 0
+
+            if g_diag_json == 0 { eprint_cstr("  fn "); ms_print_fn_text(fi); eprint_cstr(":\n") }
+
+            var decl_ord: i64 = 0
+            var first_line: i64 = 0
+            var j: i64 = 0
+            while j < cnt {
+                if first_line == 0 && g_ir[start + j].line > 0 { first_line = g_ir[start + j].line }
+                j += 1
+            }
+            if f.no_bounds != 0 {
+                decl_ord += 1
+                fn_bounds += 1
+                tot_bounds += 1
+                ms_emit_boundary(fi, first_line, 0, "unchecked_declaration", "Declaration",
+                                 "@no_bounds_check", decl_ord)
+            }
+            if (f.mem_suppress & MA_CAT_ALL) != 0 {
+                decl_ord += 1
+                fn_bounds += 1
+                tot_bounds += 1
+                ms_emit_boundary(fi, first_line, 0, "unchecked_declaration", "Declaration",
+                                 "@allow(mem_*)", decl_ord)
+            }
+
+            var k: i64 = 0
+            while k < cnt {
+                let idx = start + k
+                let inst = &g_ir[idx]
+                let line = inst.line
+                let sk = ms_site_kind_inst(start, k, inst)
+                if sk != 0 {
+                    let prop = ms_site_prop(sk)
+                    let ordinal = ms_site_ordinal(start, k, line)
+                    let cls = ms_classify(inst, fi, prop)
+                    let size_arg = ms_alloc_size_arg(inst)
+                    ms_emit_site(fi, line, sk, inst, size_arg, ordinal)
+                    fn_sites += 1
+                    tot_sites += 1
+                    if prop == 0 { fn_nonnull += 1; tot_nonnull += 1 }
+                    else if prop == 1 { fn_inbounds += 1; tot_inbounds += 1 }
+                    else { fn_ovf += 1; tot_ovf += 1 }
+                    if cls == 0 { fn_cert += 1; tot_cert += 1 }
+                    else if cls == 1 { fn_unknown += 1; tot_unknown += 1 }
+                    else if cls == 2 { fn_supp += 1; tot_supp += 1 }
+                    else { fn_trusted += 1; tot_trusted += 1 }
+                    if line <= 0 { tot_missing_line += 1 }
+                }
+                let bk = ms_boundary_kind_inst(inst)
+                if bk != 0 {
+                    let bord = ms_boundary_ordinal(start, k, line, bk)
+                    var det: *const u8 = "outside static IR proof"
+                    if bk == 1 { det = "extern call effects are outside static IR proof" }
+                    else if bk == 2 { det = "inline assembly is outside static IR proof" }
+                    else if bk == 3 { det = "raw syscall effects are outside static IR proof" }
+                    ms_emit_boundary(fi, line, bk, ms_boundary_name(bk),
+                                     ms_boundary_op_name(bk), det, bord)
+                    fn_bounds += 1
+                    tot_bounds += 1
+                }
+                k += 1
+            }
+
+            if fn_sites > 0 || fn_bounds > 0 {
+                if fn_sites > 0 { tot_fns_sites += 1 }
+                if fn_bounds > 0 { tot_fns_bounds += 1 }
+                if g_diag_json != 0 {
+                    print_cstr("{\"kind\":\"proof_site_function\"")
+                    ms_print_json_fn(fi)
+                    ms_print_json_file(fi)
+                    json_key_i64("sites", fn_sites)
+                    json_key_i64("boundaries", fn_bounds)
+                    json_key_i64("certificate_present", fn_cert)
+                    json_key_i64("unknown", fn_unknown)
+                    json_key_i64("suppressed", fn_supp)
+                    json_key_i64("trusted", fn_trusted)
+                    json_key_i64("nonnull", fn_nonnull)
+                    json_key_i64("inbounds", fn_inbounds)
+                    json_key_i64("no_overflow", fn_ovf)
+                    ms_print_json_string("precision", "line-only")
+                    print_cstr("}\n")
+                } else {
+                    eprint_cstr("    totals: sites="); eprint_i64(fn_sites)
+                    eprint_cstr(" boundaries="); eprint_i64(fn_bounds)
+                    eprint_cstr(" certificate_present="); eprint_i64(fn_cert)
+                    eprint_cstr(" unknown="); eprint_i64(fn_unknown)
+                    eprint_cstr(" suppressed="); eprint_i64(fn_supp)
+                    eprint_cstr(" trusted="); eprint_i64(fn_trusted)
+                    eprint_cstr("\n")
+                }
+            }
+        }
+        fi += 1
+    }
+
+    if g_diag_json != 0 {
+        print_cstr("{\"kind\":\"proof_site_totals\"")
+        json_key_i64("functions", tot_fns)
+        json_key_i64("functions_with_sites", tot_fns_sites)
+        json_key_i64("functions_with_boundaries", tot_fns_bounds)
+        json_key_i64("sites", tot_sites)
+        json_key_i64("boundaries", tot_bounds)
+        json_key_i64("certificate_present", tot_cert)
+        json_key_i64("unknown", tot_unknown)
+        json_key_i64("suppressed", tot_supp)
+        json_key_i64("trusted", tot_trusted)
+        json_key_i64("nonnull", tot_nonnull)
+        json_key_i64("inbounds", tot_inbounds)
+        json_key_i64("no_overflow", tot_ovf)
+        json_key_i64("missing_line", tot_missing_line)
+        ms_print_json_string("tier", ms_tier_name())
+        ms_print_json_string("precision", "line-only")
+        ms_print_json_bool("pre_instrumentation", true)
+        ms_print_json_bool("audit_enabled", g_mem_audit != 0)
+        ms_print_json_string("scope", "CPU defined non-runtime IR Load/Store nonnull, BoundsTrap inbounds, direct allocator size no_overflow")
+        ms_print_json_string("limits", "IR inventory only; does not establish source proofs or runtime guard presence; specializations, clones and inlined copies are not deduplicated by source origin; spans are line-only with the enclosing function file (inlined or copied instructions can keep a callee line); budget-skipped and missing-certificate sites stay unknown; suppressed declarations and --no-mem-audit are not proofs; FFI, assembly, syscalls and unchecked declarations are boundaries; indirect-call targets, inferred allocator wrappers, LoadIdx/StoreIdx, atomics, memcpy/memzero and other properties are outside this inventory")
+        print_cstr("}\n")
+    } else {
+        eprint_cstr("  totals: functions="); eprint_i64(tot_fns)
+        eprint_cstr(" functions_with_sites="); eprint_i64(tot_fns_sites)
+        eprint_cstr(" sites="); eprint_i64(tot_sites)
+        eprint_cstr(" boundaries="); eprint_i64(tot_bounds)
+        eprint_cstr(" certificate_present="); eprint_i64(tot_cert)
+        eprint_cstr(" unknown="); eprint_i64(tot_unknown)
+        eprint_cstr(" suppressed="); eprint_i64(tot_supp)
+        eprint_cstr(" trusted="); eprint_i64(tot_trusted)
+        eprint_cstr(" nonnull="); eprint_i64(tot_nonnull)
+        eprint_cstr(" inbounds="); eprint_i64(tot_inbounds)
+        eprint_cstr(" no_overflow="); eprint_i64(tot_ovf)
+        eprint_cstr("\n")
+        eprint_cstr("  tier="); eprint_cstr(ms_tier_name())
+        eprint_cstr(" precision=line-only missing_line="); eprint_i64(tot_missing_line)
+        eprint_cstr("\n")
+        eprint_cstr("  limits: IR inventory only; specializations/clones and inlined copies are not deduplicated; spans are line-only; boundaries are not proved by this report\n")
+    }
+}

@@ -274,12 +274,21 @@ An explicit setting wins in either direction, including `--memory=off --gpu-trap
 ```
 
 - `--opt-report`: prints pre/post-optimization IR instruction counts, `mem2reg` promotions, constant folding/CSE, copy-prop/DCE kills, `multi-def dead/hoist/cp` (dead multi-assigned vreg definitions removed / loop-entry values hoisted / back-edge copies coalesced), inlined calls, SIB folds, LICM hoists, constant div lowering, unrolled and auto-vectorized loops (`autovec` counts loop vectorization only), loop nests interleaved by the outer-iteration interleaving pass (`loops interleaved x2/x4`: nests run two / four iterations at a time), SLP packs (`SLP packs f64x2/v4`: f64x2 SLP trees formed by the sqrt- and adjacent-store-seeded passes / 4-lane state groups packed by the loop-carried v4 SLP), `switch-tbl` / `cfg-thr` counts, emitted/eliminated/hoisted `NullTrap` and `BoundsTrap` checks, combined `MemCheck`s, `OvfTrap` counts, static proof-elision counts (`null`/`bounds`/`memchk`/`alloc`/`uninit`/`race`), register assignments/spills, coalesced moves, `STLF hazards (x86-64)` (frame loads whose bytes were last written by two or more different stores, such as a 16-byte copy of a slot filled by 8-byte stores; each one can stall for about 20 cycles on a CPU that forwards stores to loads only from a single store; counted for x86-64 targets only, and 0 on AArch64), and `.text` size.
-- `--mem-report[=summary|missed|all]`: prints static proof elision totals, per-function counts of surviving runtime checks (`null`, `bounds`, `mem`, `prov`, `range`, `spatial`, `cfi`, `race`), and—with `missed` or `all`—each surviving check's source line and missing proof reason. Combines with `--diagnostics=json` to emit machine-readable `proof_summary`, `proof_missed`, and `audit_budget` JSON lines.
 - `--mem-report=summary|missed|all` prints residual IR checks after optimization. Use `--diagnostics=json` for newline-delimited JSON. The default build emits no report.
 - `proof_summary` retains the historical `residual` sum of `null`, `bounds`, `mem`, `prov`, `range`, `spatial`, `cfi` and `race`. The separate `ovf` field counts `AddOvfTrap`, `SubOvfTrap`, `MulOvfTrap` and `ShlOvfTrap`. The `all` mode also includes functions with no checks.
 - Both `missed` and `all` emit `proof_missed` records with the enclosing function, IR line, check and missing fact. Arithmetic traps report `no_overflow`. After inlining, the IR line can belong to a different source file. Both record types carry a numeric `live` flag.
 - `proof_totals` gives `functions`, `zero_residual` and `residual` for all defined non-runtime functions under the historical eight-operation rule. The `live_functions`, `live_zero_residual` and `live_checks` fields use the same live functions as `--dump-ir` and include overflow checks. The record also shows `live_null`, `live_bounds` and `live_overflow`.
 - A zero count can mean a function has no obligations, a tier omits a property or optimization removed a check. These totals alone cannot measure source proof coverage. Runtime helper calls are outside both sums.
+
+### Inspecting the audit before instrumentation
+
+```bash
+./build/ficshc -O3 --check --mem-report=sites --diagnostics=json my_app.fsc
+```
+
+`--mem-report=sites` runs after the first audit and before runtime instrumentation. It also works during a native build. JSON output contains one `proof_site` per CPU IR load or store requiring a non-null base, bounds operation, or identified allocation-size argument. `proof_boundary` records flag foreign calls, assembly, syscalls and unchecked declarations. `proof_site_function` and `proof_site_totals` summarize the same inventory.
+
+The `site` identifier combines the enclosing file, line, function, property and ordinal. Compare runs with the same paths and lowering settings. Source positions have line precision. Specialization can create copies, later passes can merge or remove checks, and a suppressed operation may never reach IR. A `certificate_present` record shows the audit fact available at this point. Neither a missing certificate nor a suppression tells you whether a runtime check survives. Use `--mem-report=all` and `--dump-ir=post` to inspect the emitted checks separately.
 
 ### IR and Machine-Code Dumps
 
