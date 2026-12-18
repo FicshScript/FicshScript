@@ -1,0 +1,249 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// These codes live only in the side table for --mem-report=sites.
+import core.config
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.index_bits
+
+const RF_FORWARD = 1u8
+const RF_CELL = 2u8
+
+fn rf_host(t: i64) -> bool {
+    return t >= 0 && t < g_type_cnt && type_is_ptr(t) && type_addr_space(t) == AS_HOST
+}
+
+// The nearest definition in this basic block must actually take the
+// address. A load of a pointer stored at that address is a different fact.
+fn rf_reason(fi: i64, k: i64, code: u8) -> *const u8 {
+    if code == RF_FORWARD { return "forwarding" }
+    if code == RF_CELL { return "pointer_cell" }
+    let f = &g_funcs[fi]
+    let site = &g_ir[f.ir_start + k]
+    if (site.op == IROp.Load || site.op == IROp.Store) && site.a >= 0 && site.imm == 0 {
+        var q: IndexBits
+        q.f = f
+        q.ir = &g_ir[f.ir_start]
+        if k > 8 { q.start = k - 8 }
+        let j = ib_def(&q, k, site.a)
+        if j < 0 { return null as *const u8 }
+        let d = &q.ir[j]
+        if !rf_host(d.tid) || d.imm < 0 { return null as *const u8 }
+        if d.op == IROp.LeaGlobal && d.imm < g_global_cnt { return "direct_address" }
+        if d.op == IROp.LeaLocal && d.imm < f.slot_count {
+            let sl = &g_all_slots[f.slot_start + d.imm]
+            if sl.is_param == 0 && sl.is_shared == 0 { return "direct_address" }
+        }
+    }
+    return null as *const u8
+}
+
+// Replay one straight-line prefix from the executable entry. A positive
+// root is a global index + 1, a negative root is -(absolute slot + 1).
+// Only main can take a local address. No modeled address can outlive its
+// storage. Never infer anything about heap success or allocation lifetime.
+const RF_LIMIT = 1073741824
+const RF_CELLS = 32
+const RF_REGS = 128
+
+struct RfValue {
+    root: i64,
+    off: i64,
+    loaded: bool,
+    number: bool,
+}
+
+struct RfCell {
+    root: i64,
+    off: i64,
+    value: RfValue,
+}
+
+struct RfState {
+    cells: [RF_CELLS]RfCell,
+    remaining: i64,
+    report: *u8,
+}
+
+fn rf_fits(root: i64, off: i64, width: i64) -> bool {
+    if off < 0 || off >= RF_LIMIT || width <= 0 || width >= RF_LIMIT { return false }
+    if root > 0 && root <= g_global_cnt {
+        return off + width <= type_sizeof(g_globals[root - 1].type_id)
+    }
+    if root < 0 && root >= -g_all_slot_cnt {
+        return off + width <= type_sizeof(g_all_slots[-root - 1].type_id)
+    }
+    return false
+}
+
+// Cells only hold full-width host pointers. A byte write invalidates every
+// intersecting cell. Values already copied into registers remain unchanged.
+fn rf_write(s: *RfState, root: i64, off: i64, width: i64, value: *RfValue) -> bool {
+    if !rf_fits(root, off, width) { return false }
+    var empty: i64 = -1
+    for i in 0..RF_CELLS {
+        let c = &s.cells[i]
+        if c.root == root && c.off < off + width && off < c.off + 8 { c.root = 0 }
+        if c.root == 0 { empty = i }
+    }
+    if width == 8 && value != null && value.root != 0 {
+        if empty < 0 { return false }
+        let c = &s.cells[empty]
+        c.root = root
+        c.off = off
+        c.value = *value
+    }
+    return true
+}
+
+fn rf_read(s: *RfState, root: i64, off: i64, dest: *RfValue) {
+    for i in 0..RF_CELLS {
+        let c = &s.cells[i]
+        if c.root == root && c.off == off {
+            *dest = c.value
+            dest.loaded = true
+            return
+        }
+    }
+}
+
+// Only visit private callees with a single incoming call. This prevents a
+// fact established in one invocation from being reported for other callers.
+// A second entry, control-flow join or opaque effect ends the whole trace.
+@inline(never)
+fn rf_visit(s: *RfState, fi: i64, depth: i64, args: *RfValue, argc: i64) -> bool {
+    if depth > 5 || fi < 0 || fi >= g_func_cnt || fi >= g_ma_sum_cap { return false }
+    let f = &g_funcs[fi]
+    if f.defined == 0 || f.is_exported != 0 || f.addr_taken != 0 || f.is_runtime_fn != 0 ||
+       f.abi != AbiKind.Default || f.gpu_stage != GPU_STAGE_NONE || f.vreg_count > RF_REGS ||
+       f.slot_count > 64 || (f.mem_suppress & MA_CAT_NULL) != 0 ||
+       g_ma_fn_budget[fi] != 0 || g_ma_fn_aidcap[fi] != 0 { return false }
+    if depth > 0 {
+        if fi == g_main_fn_idx || g_ma_cal_expected[fi] != 1 || f.param_cnt != argc { return false }
+        for j in 0..f.slot_count {
+            let sl = &g_all_slots[f.slot_start + j]
+            if sl.is_param == 0 { continue }
+            if sl.param_idx < 0 || sl.param_idx >= argc || !rf_host(sl.type_id) ||
+               !rf_write(s, -1 - f.slot_start - j, 0, 8, &args[sl.param_idx]) { return false }
+        }
+    }
+
+    var reg: [RF_REGS]RfValue
+    var pending: [4]RfValue
+    var count: i64 = 0
+    for i in 0..f.ir_count {
+        if s.remaining <= 0 { return false }
+        s.remaining -= 1
+        let inst = &g_ir[f.ir_start + i]
+        let op = inst.op
+        let imm = inst.imm
+        if op == IROp.Arg {
+            if imm != count || count >= 4 || inst.a < 0 || inst.a >= f.vreg_count ||
+               !rf_host(inst.tid) { return false }
+            pending[count] = reg[inst.a]
+            count += 1
+            continue
+        }
+        if op == IROp.Call {
+            if inst.aux != count || inst.sret >= 0 ||
+               !rf_visit(s, imm, depth + 1, &pending[0], count) { return false }
+            count = 0
+            // A return value has no established provenance.
+            if inst.dst >= 0 {
+                if inst.dst >= f.vreg_count { return false }
+                reg[inst.dst].root = 0
+                reg[inst.dst].number = false
+            }
+            continue
+        }
+        if count != 0 { return false }
+        if op == IROp.Ret { return true }
+        if op == IROp.Nop { continue }
+        if inst.a >= f.vreg_count || inst.b >= f.vreg_count || inst.dst >= f.vreg_count { return false }
+        var value: RfValue
+        if op == IROp.LeaGlobal || op == IROp.LeaLocal {
+            if imm < 0 || !rf_host(inst.tid) { return false }
+            if op == IROp.LeaGlobal {
+                if imm >= g_global_cnt { return false }
+                value.root = imm + 1
+            } else {
+                if depth != 0 || imm >= f.slot_count { return false }
+                let sl = &g_all_slots[f.slot_start + imm]
+                if sl.is_shared != 0 || sl.is_param != 0 { return false }
+                value.root = -1 - f.slot_start - imm
+            }
+            if !rf_fits(value.root, 0, 1) { return false }
+        } else if op == IROp.ConstI {
+            if inst.tid == TID_I64 && imm >= 0 && imm < RF_LIMIT {
+                value.number = true
+                value.off = imm
+            }
+        } else if op == IROp.Add || op == IROp.Mul {
+            if inst.a < 0 || inst.b < 0 { return false }
+            let a = &reg[inst.a]
+            let b = &reg[inst.b]
+            if !b.number { return false }
+            if op == IROp.Add && rf_host(inst.tid) && a.root != 0 {
+                value = *a
+                value.off += b.off
+                if !rf_fits(value.root, value.off, 1) { return false }
+            } else if inst.tid == TID_I64 && a.number {
+                value.number = true
+                value.off = a.off + b.off
+                if op == IROp.Mul { value.off = a.off * b.off }
+                if value.off >= RF_LIMIT { return false }
+            } else { return false }
+        } else if op == IROp.Memzero {
+            if inst.a < 0 { return false }
+            let a = &reg[inst.a]
+            if !rf_write(s, a.root, a.off, imm, null as *RfValue) { return false }
+            continue
+        } else if op == IROp.SlotLoad || op == IROp.SlotStore || op == IROp.Load || op == IROp.Store {
+            let width = type_sizeof(inst.tid)
+            var root: i64 = 0
+            var off: i64 = 0
+            var src = inst.a
+            if op == IROp.SlotLoad || op == IROp.SlotStore {
+                if imm < 0 || imm >= f.slot_count || g_all_slots[f.slot_start + imm].type_id != inst.tid {
+                    return false
+                }
+                root = -1 - f.slot_start - imm
+            } else {
+                if inst.a < 0 || imm < 0 || imm >= RF_LIMIT { return false }
+                let a = &reg[inst.a]
+                root = a.root
+                off = a.off + imm
+                src = inst.b
+                if !rf_fits(root, off, width) { return false }
+                if a.loaded { s.report[f.ir_start + i] = RF_CELL }
+            }
+            if op == IROp.Store || op == IROp.SlotStore {
+                if src < 0 { return false }
+                var ptr: *RfValue = null as *RfValue
+                if rf_host(inst.tid) { ptr = &reg[src] }
+                if !rf_write(s, root, off, width, ptr) { return false }
+                continue
+            }
+            if rf_host(inst.tid) && width == 8 { rf_read(s, root, off, &value) }
+        } else { return false }
+        if inst.dst < 0 { return false }
+        reg[inst.dst] = value
+    }
+    return false
+}
+
+fn rf_main(report: *u8) {
+    if g_emit_shared != 0 || g_ma_prog_has_spawn != 0 || g_ma_prog_mt != 0 ||
+       (g_mem_suppress_mask & MA_CAT_NULL) != 0 || g_main_fn_idx < 0 ||
+       g_main_fn_idx >= g_ma_sum_cap || g_ma_cal_expected[g_main_fn_idx] != 0 { return }
+    var state: RfState
+    state.report = report
+    state.remaining = 192
+    rf_visit(&state, g_main_fn_idx, 0, null as *RfValue, 0)
+}
