@@ -1,0 +1,365 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Per-call access and initialization witnesses. An actual byte extent is different from
+// the minimum size guaranteed across callers. Never turn a short input at
+// one call into a diagnostic or proof about a different call.
+import core.config
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.fn_prep
+import audit.domain
+import audit.pointer_query
+import audit.helpers as audit_helpers
+import audit.size_query
+
+const EQ_INT = 1
+const EQ_DATA = 2
+const EQ_RECORD = 3
+const EQ_NULL = 4
+const EQ_LOCAL = 5
+const EQ_LIMIT = 40
+struct MaExtent {
+    kind: i64,
+    offset: i64,
+    bytes: i64,
+    slot: i64,
+}
+
+fn ma_extent_binary(op: i64, tid: i64, a: *MaExtent, b: *MaExtent, d: *MaExtent) -> bool {
+    if b.kind != EQ_INT || a.kind == 0 || a.kind > EQ_RECORD { return false }
+    if a.kind == EQ_INT {
+        if tid != TID_I64 { return false }
+    } else if !type_is_ptr(tid) || op != IROp.Add { return false }
+    *d = *a
+    return ma_query_eval(op, a.offset, b.offset, &d.offset) == 1
+}
+
+// Replay local construction along a single known path. Scalar addresses
+// may be stored, but an indirect scalar write vetoes the query. A full
+// pointer overwrite replaces the old value. Reject partial overlaps.
+@inline(never)
+fn ma_extent_record(ctx: *AuditFnCtx, k: i64, av: i64, inner: i64, fields: *MaExtent) -> bool {
+    if k > 96 || ctx.scnt > 32 || av < 0 || av >= 96 { return false }
+    let root = g_ma_vreg_sslot[av]
+    if root < 0 || root >= ctx.scnt || g_all_slots[ctx.sstart + root].type_id != inner ||
+       type_sizeof(inner) > 64 { return false }
+    return ma_replay_record(ctx, k, av, root, fields, false)
+}
+
+// A zero-filled local can terminate a pointer chain. Replay only the
+// reached instructions of a small leaf, stopping at an unknown effect.
+// The visit cap also covers self-loops and very large iteration counts.
+fn ma_query_zero_walk(ctx: *AuditFnCtx, n: i64) {
+    let ir = &g_ir[ctx.start]
+    if ctx.scnt > 32 || n < 4 || n > 96 || ctx.blk_cnt < 3 { return }
+    for j in 1..n {
+        if ir[j].op != IROp.Memzero || ir[j-1].op != IROp.LeaLocal || ir[j].a != ir[j-1].dst { continue }
+        let root = ir[j-1].imm
+        if root < 0 || root >= ctx.scnt || ir[j].imm < 8 || ir[j].imm > 64 { return }
+        let tid = g_all_slots[ctx.sstart + root].type_id
+        if g_types[tid].kind != TypeKind.Struct { continue }
+        var fields: [8]MaExtent
+        ma_replay_record(ctx, n, -1, root, &fields[0], true)
+        return
+    }
+}
+
+@inline(never)
+fn ma_replay_record(ctx: *AuditFnCtx, k: i64, av: i64, root: i64, fields: *MaExtent, walk: bool) -> bool {
+    var reg: [97]MaExtent
+    var slots: [32]MaExtent
+    var occupied: u64 = 0u64
+    var i: i64 = 0
+    let ir = &g_ir[ctx.start]
+    var zeroed = false
+    var repeated = false
+    var visits: i64 = 0
+    while i < k {
+        visits += 1
+        if visits > 192 { return false }
+        let p = &ir[i]
+        i += 1
+        let op = p.op
+        if op == IROp.Nop || op == IROp.Label { continue }
+        if p.a < -1 || p.a >= 96 || p.b < -1 || p.b >= 96 || p.dst < -1 || p.dst >= 96 { return false }
+        let a = &reg[p.a + 1]
+        let b = &reg[p.b + 1]
+        let d = &reg[p.dst + 1]
+        if op == IROp.ConstI {
+            d.kind = 0
+            if p.tid == TID_I64 { d.kind = EQ_INT; d.offset = p.imm }
+            else if p.imm == 0 && type_is_ptr(p.tid) { d.kind = EQ_NULL }
+        } else if op == IROp.Cast && a.kind == EQ_NULL && type_is_ptr(p.tid) {
+            d.kind = EQ_NULL
+        } else if op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe ||
+                  op == IROp.Eq || op == IROp.Ne {
+            if !ma_extent_compare(op, a, b, d) { return false }
+        } else if op == IROp.BrZ || op == IROp.BrNZ {
+            if a.kind != EQ_INT { return false }
+            if (op == IROp.BrZ) == (a.offset == 0) {
+                while i < k && (ir[i].op != IROp.Label || ir[i].dst != p.imm) { i += 1 }
+                if i >= k { return false }
+            }
+        } else if walk && op == IROp.Jmp {
+            var dest: i64 = 0
+            while dest < k && (ir[dest].op != IROp.Label || ir[dest].dst != p.imm) { dest += 1 }
+            if dest >= k { return false }
+            if dest < i { repeated = true }
+            i = dest
+        } else if op == IROp.LeaLocal {
+            if p.imm < 0 || p.imm >= ctx.scnt { return false }
+            let sl = &g_all_slots[ctx.sstart + p.imm]
+            if sl.is_param != 0 || sl.is_shared != 0 { return false }
+            if p.imm == root { d.kind = EQ_RECORD }
+            else if g_types[sl.type_id].kind == TypeKind.Array { d.kind = EQ_DATA }
+            else if sl.type_id == TID_I64 { d.kind = EQ_LOCAL }
+            else { return false }
+            d.offset = 0
+            d.bytes = type_sizeof(sl.type_id)
+            d.slot = p.imm
+        } else if op == IROp.Add || op == IROp.Sub || op == IROp.Mul {
+            if !ma_extent_binary(op, p.tid, a, b, d) { return false }
+        } else if op == IROp.SlotStore || op == IROp.SlotLoad {
+            if p.imm < 0 || p.imm >= ctx.scnt || (!type_is_ptr(p.tid) && p.tid != TID_I64) { return false }
+            let sl = &g_all_slots[ctx.sstart + p.imm]
+            if sl.is_shared != 0 || (sl.addr_taken != 0 && p.tid != TID_I64) || sl.is_param != 0 || sl.type_id != p.tid { return false }
+            if op == IROp.SlotStore { slots[p.imm] = *a }
+            else { *d = slots[p.imm] }
+        } else if walk && op == IROp.Load {
+            if repeated && a.kind == EQ_NULL && p.imm == 0 {
+                audit_diag(ctx.fi, MA_CAT_NULL, true, p.line, "loop dereferences a null link from a zero-initialized record", a.offset)
+                return false
+            }
+            if a.kind != EQ_RECORD || !zeroed || p.imm != 0 || a.offset < 0 ||
+               (a.offset & 7) != 0 || a.offset > a.bytes - 8 || type_sizeof(p.tid) != 8 ||
+               (occupied & (255u64 << (a.offset as u64))) != 0u64 { return false }
+            if p.tid == TID_I64 { d.kind = EQ_INT; d.offset = 0 }
+            else if type_is_ptr(p.tid) { d.kind = EQ_NULL; d.offset = p.line }
+            else { return false }
+        } else if op == IROp.Store {
+            if a.kind != EQ_RECORD && a.kind != EQ_DATA { return false }
+            var off: i64 = 0
+            let w = type_sizeof(p.tid)
+            if ma_query_eval(IROp.Add, a.offset, p.imm, &off) != 1 ||
+               off < 0 || w <= 0 || off > a.bytes - w { return false }
+            if a.kind == EQ_RECORD {
+                let mask = (~0u64 >> ((64 - w) as u64)) << (off as u64)
+                let ptr = (b.kind == EQ_DATA || b.kind == EQ_LOCAL || b.kind == EQ_NULL) && type_is_ptr(p.tid)
+                if (mask & occupied) != 0u64 &&
+                   (!ptr || (off & 7) != 0 || w != 8 || fields[off / 8].kind == 0) { return false }
+                occupied = occupied | mask
+                if (off & 7) == 0 && w == 8 && (ptr || (b.kind == EQ_INT && p.tid == TID_I64)) {
+                    fields[off / 8] = *b
+                    if b.kind == EQ_NULL { fields[off / 8].offset = p.line }
+                }
+            }
+        } else if op == IROp.Memzero {
+            if a.offset != 0 || p.imm != a.bytes || (a.kind != EQ_DATA && a.kind != EQ_RECORD) ||
+               (a.kind == EQ_RECORD && occupied != 0u64) { return false }
+            if a.kind == EQ_RECORD { zeroed = true }
+        } else if op == IROp.BoundsTrap {
+            if a.kind != EQ_INT || b.kind != EQ_INT || a.offset < 0 || a.offset >= b.offset { return false }
+        } else if op != IROp.Arg { return false }
+    }
+    return !walk && reg[av + 1].kind == EQ_RECORD && reg[av + 1].offset == 0
+}
+
+fn ma_extent_data(ctx: *AuditFnCtx, av: i64, result: *MaExtent) -> bool {
+    let ost = g_ma_vreg_off_st[av]
+    if ost != MA_OFF_ZERO && (ost != MA_OFF_NONZERO || g_ma_vreg_off_val[av] == 0) { return false }
+    result.kind = EQ_DATA
+    result.offset = 0
+    if ost == MA_OFF_NONZERO { result.offset = g_ma_vreg_off_val[av] }
+    let slot = g_ma_vreg_sslot[av]
+    if g_ma_vreg_is_lea[av] != 0 && slot >= 0 && slot < ctx.scnt {
+        let sl = &g_all_slots[ctx.sstart + slot]
+        if sl.is_param != 0 || sl.is_shared != 0 || g_types[sl.type_id].kind != TypeKind.Array { return false }
+        result.bytes = type_sizeof(sl.type_id)
+        result.slot = slot
+    } else {
+        let id = g_ma_vreg_aid[av]
+        if id < 0 || id >= ctx.aid_cnt || g_ma_aid_from_param[id] >= 0 ||
+           g_ma_aid_escaped[id] != 0 || g_ma_aid_size_kn[id] == 0 || g_ma_vreg_null[av] != MA_NULL_NO ||
+           ma_vreg_eff_st(av, ctx.aid_cnt) != MA_ALIVE ||
+           !ma_mask_is_singleton(g_ma_vreg_mask, av, id, ctx.nw) { return false }
+        let alloc = g_ma_aid_alloc_ir[id]
+        if alloc < 0 || alloc >= g_funcs[ctx.fi].ir_count || g_ma_aid_region[id] != -1 { return false }
+        let site = &g_ir[ctx.start + alloc]
+        if site.op != IROp.Call || site.imm < 0 || site.imm >= g_func_cnt ||
+           g_funcs[site.imm].alloc_role != AllocRole.Alloc { return false }
+        result.bytes = g_ma_aid_size_val[id]
+        result.slot = -1
+    }
+    return result.bytes > 0 && result.offset >= 0 && result.offset <= result.bytes
+}
+
+fn ma_extent_compare(op: i64, a: *MaExtent, b: *MaExtent, d: *MaExtent) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind != EQ_INT {
+        if a.kind != EQ_DATA || a.slot != b.slot || (op != IROp.Eq && op != IROp.Ne) ||
+           a.offset < 0 || a.offset > a.bytes || b.offset < 0 || b.offset > b.bytes { return false }
+    }
+    let x = a.offset
+    let y = b.offset
+    d.kind = EQ_INT
+    d.offset = 0
+    if (op == IROp.Eq && x == y) || (op == IROp.Ne && x != y) ||
+       (op == IROp.SLt && x < y) || (op == IROp.SLe && x <= y) ||
+       (op == IROp.SGt && x > y) || (op == IROp.SGe && x >= y) { d.offset = 1 }
+    return true
+}
+
+// Follow a single path through a small private helper. For a guarded
+// record initializer collect only definite writes, publishing them at
+// a normal return. All other calls stop at the first data access.
+@inline(never)
+fn ma_extent_witness(ctx: *AuditFnCtx, block: i64, k: i64, call: *IRInst, f: *FuncInfo, tid: i64) -> i64 {
+    let av = g_pass_arg_a[0]
+    var args: [2]MaExtent
+    var fields: [8]MaExtent
+    let slice = g_types[tid].kind == TypeKind.Slice
+    let inner = g_types[tid].inner
+    let initializer = f.param_cnt == 2 && g_fn_params[f.param_start + 1].type_id == TID_BOOL
+    var initialized: u64 = 0u64
+    if f.param_cnt == 2 {
+        let idx = g_pass_arg_a[1]
+        if idx < 0 || g_pass_arg_b[1] != g_fn_params[f.param_start + 1].type_id || g_ma_vreg_ckn[idx] == 0 { return 0 }
+        args[1].kind = EQ_INT
+        args[1].offset = g_ma_vreg_cval[idx]
+    }
+    if initializer {
+        // Require a literal flag and a unique non-escaping raw allocation.
+        // Avoid depending on the caller's range solver to select a path.
+        if slice || g_types[inner].kind != TypeKind.Struct || f.ret_tid != TID_VOID ||
+           k - 3 < g_ma_blk_start[block] || g_pass_arg_b[0] != tid || g_ma_vreg_loc[av] != 0 ||
+           !ma_extent_data(ctx, av, &args[0]) || args[0].slot != -1 || args[0].offset != 0 ||
+           args[0].bytes > 64 || args[0].bytes != type_sizeof(inner) ||
+           g_ma_aid_raw_uninit[g_ma_vreg_aid[av]] == 0 { return 0 }
+        let flag = &g_ir[ctx.start + k - 3]
+        if flag.op != IROp.ConstI || flag.tid != TID_BOOL || flag.dst != g_pass_arg_a[1] ||
+           flag[1].op != IROp.Arg || flag[1].a != av || flag[2].op != IROp.Arg ||
+           flag[2].a != flag.dst || (flag.imm != 0 && flag.imm != 1) { return 0 }
+        args[1].offset = flag.imm
+    } else if slice || g_types[inner].kind == TypeKind.Struct {
+        var record = inner
+        if slice { record = tid }
+        if !ma_extent_record(ctx, k, av, record, &fields[0]) { return 0 }
+        args[0].kind = EQ_RECORD
+    } else if !ma_extent_data(ctx, av, &args[0]) { return 0 }
+    var read_field = false
+    var reg: [41]MaExtent
+    let ir = &g_ir[f.ir_start]
+    var i: i64 = 0
+    while i < f.ir_count {
+        let p = &ir[i]
+        i += 1
+        let op = p.op
+        if op == IROp.Nop || op == IROp.Label { continue }
+        if p.a < -1 || p.a >= EQ_LIMIT || p.b < -1 || p.b >= EQ_LIMIT || p.dst < -1 || p.dst >= EQ_LIMIT { return 0 }
+        let a = &reg[p.a + 1]
+        let b = &reg[p.b + 1]
+        let d = &reg[p.dst + 1]
+        if op == IROp.ConstI && (p.tid == TID_I64 || p.tid == TID_BOOL) {
+            d.kind = EQ_INT
+            d.offset = p.imm
+        } else if op == IROp.ConstI && p.imm == 0 && type_is_ptr(p.tid) {
+            d.kind = EQ_NULL
+        } else if op == IROp.Cast && a.kind == EQ_NULL && type_is_ptr(p.tid) {
+            d.kind = EQ_NULL
+        } else if op == IROp.SlotLoad || op == IROp.LeaLocal {
+            if p.imm < 0 || p.imm >= f.slot_count { return 0 }
+            let sl = &g_all_slots[f.slot_start + p.imm]
+            if sl.is_param == 0 || sl.is_shared != 0 || sl.param_idx < 0 || sl.param_idx >= f.param_cnt { return 0 }
+            if (op == IROp.LeaLocal) != (slice && sl.param_idx == 0) { return 0 }
+            *d = args[sl.param_idx]
+        } else if op == IROp.Mov && a.kind == EQ_INT {
+            *d = *a
+        } else if op == IROp.Add || op == IROp.Sub || op == IROp.Mul {
+            if !ma_extent_binary(op, p.tid, a, b, d) { return 0 }
+        } else if op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe ||
+                  op == IROp.Eq || op == IROp.Ne {
+            if !ma_extent_compare(op, a, b, d) { return 0 }
+        } else if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Jmp {
+            if op != IROp.Jmp && a.kind != EQ_INT { return 0 }
+            if op == IROp.Jmp || (op == IROp.BrZ) == (a.offset == 0) {
+                while i < f.ir_count && (ir[i].op != IROp.Label || ir[i].dst != p.imm) { i += 1 }
+            }
+        } else if initializer && op == IROp.Ret {
+            let id = g_ma_vreg_aid[av]
+            g_ma_cur_init_must[id] = g_ma_cur_init_must[id] | initialized
+            return 0
+        } else if op == IROp.BoundsTrap {
+            if a.kind != EQ_INT || b.kind != EQ_INT || b.offset < 0 { return 0 }
+            if a.offset < 0 || a.offset >= b.offset { return p.line }
+        } else if op == IROp.Load || op == IROp.Store {
+            var off: i64 = 0
+            if ma_query_eval(IROp.Add, a.offset, p.imm, &off) != 1 { return 0 }
+            let w = type_sizeof(p.tid)
+            if a.kind == EQ_DATA {
+                if w > 0 && (off < 0 || off > a.bytes - w) { return p.line }
+                if initializer && op == IROp.Store && p.tid == TID_I64 && b.kind == EQ_INT {
+                    initialized = initialized | ma_init_bits_for(a.bytes, off, w)
+                    continue
+                }
+                return 0
+            }
+            // Only propagate a final null store to an immediate reload
+            // of the very same caller object, without an intervening edge.
+            if read_field && a.kind == EQ_RECORD && op == IROp.Store && off == 0 && b.kind == EQ_NULL &&
+               type_is_ptr(p.tid) && !slice && i < f.ir_count && ir[i].op == IROp.Ret &&
+               k + 2 < g_ma_blk_end[block] {
+                let addr = &g_ir[ctx.start + k + 1]
+                let ld = &g_ir[ctx.start + k + 2]
+                if addr.op == IROp.LeaLocal && addr.imm == g_ma_vreg_sslot[av] &&
+                   ld.op == IROp.Load && ld.a == addr.dst && ld.imm == 0 && ld.tid == p.tid {
+                    ma_query_null_use(ctx, block, k + 3, ld.dst, call.line)
+                }
+                return 0
+            }
+            if a.kind != EQ_RECORD || op != IROp.Load || off < 0 || off >= 64 || (off & 7) != 0 || w != 8 { return 0 }
+            read_field = true
+            *d = fields[off / 8]
+            if (d.kind != EQ_DATA && d.kind != EQ_INT) || (d.kind == EQ_DATA && !type_is_ptr(p.tid)) || (d.kind == EQ_INT && p.tid != TID_I64) { return 0 }
+        } else { return 0 }
+    }
+    return 0
+}
+
+fn ma_query_extent(ctx: *AuditFnCtx, block: i64, k: i64, call: *IRInst, argc: i64) {
+    if argc < 1 || argc > 2 || call.aux != argc || call.sret >= 0 || call.imm < 0 || call.imm >= g_func_cnt { return }
+    let f = &g_funcs[call.imm]
+    if f.ir_count < 3 || f.ir_count > EQ_LIMIT || f.vreg_count > EQ_LIMIT || f.param_cnt != argc ||
+       f.defined == 0 || f.is_exported != 0 || f.addr_taken != 0 || f.abi != AbiKind.Default ||
+       f.mem_suppress != 0 || f.is_runtime_fn != 0 || f.alloc_role != AllocRole.None ||
+       f.alloc_flags != 0 || f.contract_cnt != 0 || f.param_start < 0 || g_pass_arg_a[0] < 0 { return }
+    let tid = g_fn_params[f.param_start].type_id
+    if (!type_is_ptr(tid) && g_types[tid].kind != TypeKind.Slice) || type_addr_space(tid) != AS_HOST ||
+       (argc == 2 && g_fn_params[f.param_start + 1].type_id != TID_I64 &&
+        g_fn_params[f.param_start + 1].type_id != TID_BOOL) { return }
+    let line = ma_extent_witness(ctx, block, k, call, f, tid)
+    if line > 0 {
+        audit_diag(ctx.fi, MA_CAT_OOB, true, call.line, "helper access exceeds the supplied buffer extent", line)
+    }
+}
+
+// Query only a direct, first-field reload in a small branching function.
+// Nothing from the replay is exported to the regular flow solver.
+@inline(never)
+fn ma_query_local_reload(ctx: *AuditFnCtx, block: i64, k: i64, ld: *IRInst) {
+    if k == 0 || k > 96 || ld.imm != 0 || ld.a < 0 || ctx.blk_cnt < 2 ||
+       k + 1 >= g_ma_blk_end[block] || g_ma_vreg_is_lea[ld.a] == 0 { return }
+    let addr = &g_ir[ctx.start + k - 1]
+    if addr.op != IROp.LeaLocal || addr.dst != ld.a || addr.imm < 0 || addr.imm >= ctx.scnt { return }
+    let tid = g_all_slots[ctx.sstart + addr.imm].type_id
+    if g_types[tid].kind != TypeKind.Struct { return }
+    var fields: [8]MaExtent
+    if ma_extent_record(ctx, k, ld.a, tid, &fields[0]) && fields[0].kind == EQ_NULL {
+        ma_query_null_use(ctx, block, k + 1, ld.dst, fields[0].offset)
+    }
+}

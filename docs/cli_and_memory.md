@@ -92,7 +92,11 @@ An explicit `@consume` transfers responsibility. The auditor reports a later use
 
 A small private constructor can return a record containing a fresh heap allocation. The auditor can report `mem_leak` if a successful allocation reaches a caller return without release or transfer. The diagnostic follows known branch conditions, including a literal status flag stored in the record. Unknown conditions, calls or copies stop the query. This diagnostic cannot remove a runtime check.
 
+For short private helpers, the auditor can report `mem_oob` when a known index reaches an access beyond the actual buffer at a particular call. It can follow a local cursor field, or a slice with a known length, through a guard. It can also report `mem_null` on immediate use after a definite field reset and `mem_double_free` when the same live allocation is passed to two parameters that the helper unconditionally frees. An ambiguous branch or an unsupported effect stops these diagnostic queries.
+
 In simple counted loops, the compiler can prove a slice element address non-null when every known caller supplies adequate storage at a non-null base and the full access fits. Length alone is insufficient. Lifetime and initialization are checked separately.
+
+For a fresh byte buffer filled by a simple constant-stride loop, the auditor can check whether a particular constant index was written. A proven write establishes initialization for that read only. A skipped byte or an unwritten byte in the new tail of a grown allocation can produce `mem_uninit`. A short private helper can also establish which fields it wrote when a literal boolean selects its path.
 
 ### Per-Function Audit Budget
 
