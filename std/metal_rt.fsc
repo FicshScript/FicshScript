@@ -48,7 +48,9 @@ struct MetalDevice {
     sel_utf8_out: *void,
     sel_name: *void,
     sel_new: *void,
+    sel_retain: *void,
     sel_release: *void,
+    sel_new_q: *void,
     sel_set_fast_math: *void,
     sel_new_lib_src: *void,
     sel_new_fn: *void,
@@ -216,7 +218,9 @@ fn metal_rt_init(out: *MetalDevice) -> i64 {
         out.sel_utf8_out      = metal_rt_sel(out, "UTF8String")
         out.sel_name          = metal_rt_sel(out, "name")
         out.sel_new           = metal_rt_sel(out, "new")
+        out.sel_retain        = metal_rt_sel(out, "retain")
         out.sel_release       = metal_rt_sel(out, "release")
+        out.sel_new_q         = metal_rt_sel(out, "newCommandQueue")
         out.sel_set_fast_math = metal_rt_sel(out, "setFastMathEnabled:")
         out.sel_new_lib_src   = metal_rt_sel(out, "newLibraryWithSource:options:error:")
         out.sel_new_fn        = metal_rt_sel(out, "newFunctionWithName:")
@@ -237,8 +241,7 @@ fn metal_rt_init(out: *MetalDevice) -> i64 {
         out.sel_has_unified   = metal_rt_sel(out, "hasUnifiedMemory")
         out.sel_max_tg_mem    = metal_rt_sel(out, "maxThreadgroupMemoryLength")
 
-        let sel_new_q = metal_rt_sel(out, "newCommandQueue")
-        out.queue = metal_rt_msg0(out, out.device, sel_new_q)
+        out.queue = metal_rt_msg0(out, out.device, out.sel_new_q)
         if out.queue == null { return METAL_RT_ERR_INIT }
 
         let pool = metal_rt_pool_push(out)
@@ -369,9 +372,29 @@ fn metal_rt_compile_msl(d: *MetalDevice, msl_src: *const u8, msl_len: i64, fn_na
 }
 
 @allow(mem_all)
-fn metal_rt_dispatch(d: *MetalDevice, pso: *void, args: *const u8, arg_bytes: u64,
-                     grid: MTLSize, wg: MTLSize, trap_out: *u8) -> i64 {
-    if d == null || d.queue == null || pso == null { return METAL_RT_ERR_DISPATCH }
+fn metal_rt_new_queue(d: *const MetalDevice) -> *void {
+    if d == null || d.device == null { return null as *void }
+    return metal_rt_msg0(d, d.device, d.sel_new_q)
+}
+
+@allow(mem_all)
+fn metal_rt_has_unified_memory(d: *const MetalDevice) -> bool {
+    if d == null || d.device == null { return false }
+    let f = d.fn_msg_send as fn(*void, *void) -> u8
+    return f(d.device, d.sel_has_unified) != 0u8
+}
+
+@allow(mem_all)
+fn metal_rt_submit_async(d: *MetalDevice, queue: *void, pso: *void, args: *const u8, arg_bytes: u64,
+                         grid: MTLSize, wg: MTLSize,
+                         out_cmd: **void, out_args_buf: **void, out_trap_buf: **void) -> i64 {
+    if d == null || queue == null || pso == null ||
+       out_cmd == null || out_args_buf == null || out_trap_buf == null {
+        return METAL_RT_ERR_DISPATCH
+    }
+    *out_cmd = null as *void
+    *out_args_buf = null as *void
+    *out_trap_buf = null as *void
     var asz = arg_bytes
     if asz == 0u64 { asz = 16u64 }
     let f_buf = d.fn_msg_send as fn(*void, *void, u64, u64) -> *void
@@ -390,7 +413,7 @@ fn metal_rt_dispatch(d: *MetalDevice, pso: *void, args: *const u8, arg_bytes: u6
     if tp != null { metal_rt_zero(tp, 64) }
 
     let pool = metal_rt_pool_push(d)
-    let cmd = metal_rt_msg0(d, d.queue, d.sel_cmd_buf)
+    let cmd = metal_rt_msg0(d, queue, d.sel_cmd_buf)
     let enc = metal_rt_msg0(d, cmd, d.sel_enc)
     if cmd == null || enc == null {
         metal_rt_pool_pop(d, pool)
@@ -398,12 +421,13 @@ fn metal_rt_dispatch(d: *MetalDevice, pso: *void, args: *const u8, arg_bytes: u6
         metal_rt_msg_void(d, trap_buf, d.sel_release)
         return METAL_RT_ERR_DISPATCH
     }
+    // Retain cmd across pool_pop so callers can poll asynchronously.
+    let _ = metal_rt_msg0(d, cmd, d.sel_retain)
     metal_rt_msg_set_ptr(d, enc, d.sel_set_pso, pso)
     let f_set_buf = d.fn_msg_send as fn(*void, *void, *void, u64, u64) -> void
     f_set_buf(enc, d.sel_set_buf, args_buf, 0u64, 0u64)
     f_set_buf(enc, d.sel_set_buf, trap_buf, 0u64, 1u64)
     let f_use = d.fn_msg_send as fn(*void, *void, *void, u64) -> void
-    // Declare residency & read/write usage for all tracked buffers accessed via gpuAddress.
     var bi: i64 = 0
     while bi < d.buf_cnt {
         if d.bufs[bi] != null {
@@ -415,19 +439,43 @@ fn metal_rt_dispatch(d: *MetalDevice, pso: *void, args: *const u8, arg_bytes: u6
     f_disp(enc, d.sel_dispatch, grid, wg)
     metal_rt_msg_void(d, enc, d.sel_end_enc)
     metal_rt_msg_void(d, cmd, d.sel_commit)
+    metal_rt_pool_pop(d, pool)
+
+    *out_cmd = cmd
+    *out_args_buf = args_buf
+    *out_trap_buf = trap_buf
+    return METAL_RT_OK
+}
+
+@allow(mem_all)
+fn metal_rt_cmd_status(d: *const MetalDevice, cmd: *void) -> u64 {
+    if d == null || cmd == null { return 5u64 }
+    return metal_rt_msg_u64(d, cmd, d.sel_status)
+}
+
+@allow(mem_all)
+fn metal_rt_dispatch(d: *MetalDevice, pso: *void, args: *const u8, arg_bytes: u64,
+                     grid: MTLSize, wg: MTLSize, trap_out: *u8) -> i64 {
+    if d == null || d.queue == null || pso == null { return METAL_RT_ERR_DISPATCH }
+    var cmd: *void = null as *void
+    var args_buf: *void = null as *void
+    var trap_buf: *void = null as *void
+    let rc = metal_rt_submit_async(d, d.queue, pso, args, arg_bytes, grid, wg, &cmd, &args_buf, &trap_buf)
+    if rc != METAL_RT_OK { return rc }
 
     // Poll MTLCommandBuffer.status (4 = Completed, 5 = Error) without ObjC blocks.
     var st: u64 = 0u64
     var spins: i64 = 0
     while spins < 20000000 {
-        st = metal_rt_msg_u64(d, cmd, d.sel_status)
+        st = metal_rt_cmd_status(d, cmd)
         if st >= 4u64 { break }
         spins += 1
     }
+    let tp = metal_rt_contents(d, trap_buf)
     if trap_out != null && tp != null {
         metal_rt_copy(trap_out, tp, 64)
     }
-    metal_rt_pool_pop(d, pool)
+    metal_rt_msg_void(d, cmd, d.sel_release)
     metal_rt_msg_void(d, args_buf, d.sel_release)
     metal_rt_msg_void(d, trap_buf, d.sel_release)
     if st != 4u64 {

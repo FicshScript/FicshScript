@@ -1,0 +1,781 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Live offscreen Metal graphics / render-pass tests (macOS, zero-SDK via std.metal_rt).
+// Usage: ./live_metal_graphics <dir-containing-msl32-subdirs>
+
+import std.os
+import std.metal_rt
+
+const MTL_FMT_RGBA32F   : u64 = 125u64
+const MTL_FMT_DEPTH32F  : u64 = 252u64
+const MTL_USAGE_READ    : u64 = 1u64
+const MTL_USAGE_WRITE   : u64 = 2u64
+const MTL_USAGE_RT      : u64 = 4u64
+const MTL_LOAD_CLEAR    : u64 = 2u64
+const MTL_STORE_STORE   : u64 = 1u64
+const MTL_PRIM_TRIANGLE : u64 = 3u64
+const MTL_CMP_LESS      : u64 = 1u64
+const MTL_STAGE_VS_FS   : u64 = 3u64
+const MTL_STAGE_ALL_GFX : u64 = 27u64 // vertex(1) | fragment(2) | object(8) | mesh(16)
+
+struct MTLOrigin {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+struct MTLRegion {
+    origin: MTLOrigin,
+    size: MTLSize,
+}
+
+struct MTLClearColor {
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+}
+
+@allow(mem_all)
+fn log_s(fd: i64, s: *const u8) {
+    let _ = os_write(fd, s, metal_rt_cstr_len(s))
+}
+
+@allow(mem_all)
+fn log_ln(fd: i64, s: *const u8) {
+    log_s(fd, s)
+    let _ = os_write(fd, "\n", 1)
+}
+
+@allow(mem_all)
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { return 0.0f32 - x }
+    return x
+}
+
+@allow(mem_all)
+fn read_entire_file(path: *const u8, out_len: *i64) -> *u8 {
+    let fd = os_open(path, 0, 0)
+    if fd < 0 { return null as *u8 }
+    let cap: i64 = 1048576
+    let buf = os_mmap_aligned(cap, 4096, null as **u8)
+    if buf == null { let _ = os_close(fd); return null as *u8 }
+    var off: i64 = 0
+    while off + 1 < cap {
+        let n = os_read(fd, buf + off, cap - off - 1)
+        if n <= 0 { break }
+        off += n
+    }
+    buf[off] = 0u8
+    let _ = os_close(fd)
+    *out_len = off
+    return buf
+}
+
+@allow(mem_all)
+fn join_path(dst: *u8, dir: *const u8, rel: *const u8) {
+    var i: i64 = 0
+    while dir[i] != 0u8 { dst[i] = dir[i]; i += 1 }
+    if i > 0 && dst[i - 1] != ('/' as u8) { dst[i] = ('/' as u8); i += 1 }
+    var j: i64 = 0
+    while rel[j] != 0u8 { dst[i] = rel[j]; i += 1; j += 1 }
+    dst[i] = 0u8
+}
+
+@allow(mem_all)
+fn compile_msl_lib(d: *MetalDevice, base: *const u8, rel: *const u8) -> *void {
+    var path: [512]u8
+    join_path(&path[0], base, rel)
+    var mlen: i64 = 0
+    let src = read_entire_file(&path[0], &mlen)
+    if src == null || mlen <= 0 {
+        log_ln(2, "FAIL: could not read MSL file")
+        return null as *void
+    }
+    defer os_munmap_aligned(src, 1048576, null as *u8)
+
+    let hdr = "#include <metal_stdlib>\nusing namespace metal;\n"
+    let hlen = metal_rt_cstr_len(hdr)
+    let tot = hlen + mlen + 1
+    let full = os_mmap_aligned(tot, 4096, null as **u8)
+    if full == null { return null as *void }
+    defer os_munmap_aligned(full, tot, null as *u8)
+    metal_rt_copy(full, hdr, hlen)
+    metal_rt_copy(full + hlen, src, mlen)
+    full[hlen + mlen] = 0u8
+
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let ns_src = metal_rt_nsstr(d, full)
+    let opts = metal_rt_msg0(d, d.cls_compile_opts, d.sel_new)
+    if opts != null { metal_rt_msg_set_bool(d, opts, d.sel_set_fast_math, 0u8) }
+    var err: *void = null as *void
+    let f_lib = d.fn_msg_send as fn(*void, *void, *void, *void, **void) -> *void
+    let lib = f_lib(d.device, d.sel_new_lib_src, ns_src, opts, &err)
+    if opts != null { metal_rt_msg_void(d, opts, d.sel_release) }
+    if lib == null {
+        metal_rt_print_nserr(d, "[ficsh-metal-gfx] newLibraryWithSource failed: ", err)
+        return null as *void
+    }
+    return lib
+}
+
+@allow(mem_all)
+fn get_fn(d: *MetalDevice, lib: *void, name: *const u8) -> *void {
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let ns_fn = metal_rt_nsstr(d, name)
+    let mfn = metal_rt_msg_ptr(d, lib, d.sel_new_fn, ns_fn)
+    if mfn == null {
+        log_s(2, "FAIL: missing function in MTLLibrary: ")
+        log_ln(2, name)
+    }
+    return mfn
+}
+
+@allow(mem_all)
+fn make_tex2d(d: *MetalDevice, fmt: u64, w: u64, h: u64, usage: u64) -> *void {
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let cls_td = metal_rt_get_class(d, "MTLTextureDescriptor")
+    let sel_td = metal_rt_sel(d, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    let f_td = d.fn_msg_send as fn(*void, *void, u64, u64, u64, u8) -> *void
+    let td = f_td(cls_td, sel_td, fmt, w, h, 0u8)
+    let sel_sm = metal_rt_sel(d, "setStorageMode:")
+    let sel_us = metal_rt_sel(d, "setUsage:")
+    let f_u64 = d.fn_msg_send as fn(*void, *void, u64) -> void
+    f_u64(td, sel_sm, 0u64) // MTLStorageModeShared
+    f_u64(td, sel_us, usage)
+    let sel_nt = metal_rt_sel(d, "newTextureWithDescriptor:")
+    return metal_rt_msg_ptr(d, d.device, sel_nt, td)
+}
+
+@allow(mem_all)
+fn tex_upload_rgba32f(d: *MetalDevice, tex: *void, w: u64, h: u64, data: *const f32) {
+    let sel_rep = metal_rt_sel(d, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    let f_rep = d.fn_msg_send as fn(*void, *void, MTLRegion, u64, *const u8, u64) -> void
+    let reg = MTLRegion { origin: MTLOrigin { x: 0u64, y: 0u64, z: 0u64 }, size: MTLSize { width: w, height: h, depth: 1u64 } }
+    f_rep(tex, sel_rep, reg, 0u64, data as *const u8, w * 16u64)
+}
+
+@allow(mem_all)
+fn tex_read_rgba32f(d: *MetalDevice, tex: *void, w: u64, h: u64, out: *f32) {
+    let sel_get = metal_rt_sel(d, "getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    let f_get = d.fn_msg_send as fn(*void, *void, *u8, u64, MTLRegion, u64) -> void
+    let reg = MTLRegion { origin: MTLOrigin { x: 0u64, y: 0u64, z: 0u64 }, size: MTLSize { width: w, height: h, depth: 1u64 } }
+    f_get(tex, sel_get, out as *u8, w * 16u64, reg, 0u64)
+}
+
+@allow(mem_all)
+fn tex_read_depth32f(d: *MetalDevice, tex: *void, w: u64, h: u64, out: *f32) {
+    let sel_get = metal_rt_sel(d, "getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    let f_get = d.fn_msg_send as fn(*void, *void, *u8, u64, MTLRegion, u64) -> void
+    let reg = MTLRegion { origin: MTLOrigin { x: 0u64, y: 0u64, z: 0u64 }, size: MTLSize { width: w, height: h, depth: 1u64 } }
+    f_get(tex, sel_get, out as *u8, w * 4u64, reg, 0u64)
+}
+
+@allow(mem_all)
+fn make_render_pso(d: *MetalDevice, vs: *void, fs: *void, n_colors: i64, has_depth: bool) -> *void {
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let cls = metal_rt_get_class(d, "MTLRenderPipelineDescriptor")
+    let desc = metal_rt_msg0(d, cls, d.sel_new)
+    metal_rt_msg_set_ptr(d, desc, metal_rt_sel(d, "setVertexFunction:"), vs)
+    metal_rt_msg_set_ptr(d, desc, metal_rt_sel(d, "setFragmentFunction:"), fs)
+    let cas = metal_rt_msg0(d, desc, metal_rt_sel(d, "colorAttachments"))
+    let f_sub = d.fn_msg_send as fn(*void, *void, u64) -> *void
+    let f_u64 = d.fn_msg_send as fn(*void, *void, u64) -> void
+    let sel_sub = metal_rt_sel(d, "objectAtIndexedSubscript:")
+    let sel_pf = metal_rt_sel(d, "setPixelFormat:")
+    var ci: i64 = 0
+    while ci < n_colors {
+        let ca = f_sub(cas, sel_sub, ci as u64)
+        f_u64(ca, sel_pf, MTL_FMT_RGBA32F)
+        ci += 1
+    }
+    if has_depth {
+        f_u64(desc, metal_rt_sel(d, "setDepthAttachmentPixelFormat:"), MTL_FMT_DEPTH32F)
+    }
+    var err: *void = null as *void
+    let f_pso = d.fn_msg_send as fn(*void, *void, *void, **void) -> *void
+    let pso = f_pso(d.device, metal_rt_sel(d, "newRenderPipelineStateWithDescriptor:error:"), desc, &err)
+    metal_rt_msg_void(d, desc, d.sel_release)
+    if pso == null {
+        metal_rt_print_nserr(d, "[ficsh-metal-gfx] newRenderPipelineState failed: ", err)
+    }
+    return pso
+}
+
+@allow(mem_all)
+fn make_depth_state(d: *MetalDevice, cmp: u64, write_en: u8) -> *void {
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let cls = metal_rt_get_class(d, "MTLDepthStencilDescriptor")
+    let desc = metal_rt_msg0(d, cls, d.sel_new)
+    let f_u64 = d.fn_msg_send as fn(*void, *void, u64) -> void
+    f_u64(desc, metal_rt_sel(d, "setDepthCompareFunction:"), cmp)
+    metal_rt_msg_set_bool(d, desc, metal_rt_sel(d, "setDepthWriteEnabled:"), write_en)
+    let dss = metal_rt_msg_ptr(d, d.device, metal_rt_sel(d, "newDepthStencilStateWithDescriptor:"), desc)
+    metal_rt_msg_void(d, desc, d.sel_release)
+    return dss
+}
+
+@allow(mem_all)
+fn make_nearest_sampler(d: *MetalDevice) -> *void {
+    let pool = metal_rt_pool_push(d)
+    defer metal_rt_pool_pop(d, pool)
+    let cls = metal_rt_get_class(d, "MTLSamplerDescriptor")
+    let desc = metal_rt_msg0(d, cls, d.sel_new)
+    let f_u64 = d.fn_msg_send as fn(*void, *void, u64) -> void
+    f_u64(desc, metal_rt_sel(d, "setMinFilter:"), 0u64) // Nearest
+    f_u64(desc, metal_rt_sel(d, "setMagFilter:"), 0u64) // Nearest
+    f_u64(desc, metal_rt_sel(d, "setSAddressMode:"), 0u64) // ClampToEdge
+    f_u64(desc, metal_rt_sel(d, "setTAddressMode:"), 0u64) // ClampToEdge
+    let samp = metal_rt_msg_ptr(d, d.device, metal_rt_sel(d, "newSamplerStateWithDescriptor:"), desc)
+    metal_rt_msg_void(d, desc, d.sel_release)
+    return samp
+}
+
+@allow(mem_all)
+fn make_rpd(d: *MetalDevice, c0: *void, c1: *void, depth: *void) -> *void {
+    let cls = metal_rt_get_class(d, "MTLRenderPassDescriptor")
+    let rpd = metal_rt_msg0(d, cls, metal_rt_sel(d, "renderPassDescriptor"))
+    let cas = metal_rt_msg0(d, rpd, metal_rt_sel(d, "colorAttachments"))
+    let f_sub = d.fn_msg_send as fn(*void, *void, u64) -> *void
+    let f_u64 = d.fn_msg_send as fn(*void, *void, u64) -> void
+    let f_cc  = d.fn_msg_send as fn(*void, *void, MTLClearColor) -> void
+    let sel_sub = metal_rt_sel(d, "objectAtIndexedSubscript:")
+    let sel_tex = metal_rt_sel(d, "setTexture:")
+    let sel_la  = metal_rt_sel(d, "setLoadAction:")
+    let sel_sa  = metal_rt_sel(d, "setStoreAction:")
+    let sel_cc  = metal_rt_sel(d, "setClearColor:")
+    let zero_cc = MTLClearColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+    let a0 = f_sub(cas, sel_sub, 0u64)
+    metal_rt_msg_set_ptr(d, a0, sel_tex, c0)
+    f_u64(a0, sel_la, MTL_LOAD_CLEAR)
+    f_u64(a0, sel_sa, MTL_STORE_STORE)
+    f_cc(a0, sel_cc, zero_cc)
+
+    if c1 != null {
+        let a1 = f_sub(cas, sel_sub, 1u64)
+        metal_rt_msg_set_ptr(d, a1, sel_tex, c1)
+        f_u64(a1, sel_la, MTL_LOAD_CLEAR)
+        f_u64(a1, sel_sa, MTL_STORE_STORE)
+        f_cc(a1, sel_cc, zero_cc)
+    }
+    if depth != null {
+        let da = metal_rt_msg0(d, rpd, metal_rt_sel(d, "depthAttachment"))
+        metal_rt_msg_set_ptr(d, da, sel_tex, depth)
+        f_u64(da, sel_la, MTL_LOAD_CLEAR)
+        f_u64(da, sel_sa, MTL_STORE_STORE)
+        let f_cd = d.fn_msg_send as fn(*void, *void, f64) -> void
+        f_cd(da, metal_rt_sel(d, "setClearDepth:"), 1.0)
+    }
+    return rpd
+}
+
+@allow(mem_all)
+fn wait_cmd(d: *MetalDevice, cmd: *void) -> bool {
+    var st: u64 = 0u64
+    var spins: i64 = 0
+    while spins < 20000000 {
+        st = metal_rt_cmd_status(d, cmd)
+        if st >= 4u64 { break }
+        spins += 1
+    }
+    if st != 4u64 {
+        log_ln(2, "FAIL: render command buffer failed or timed out")
+        return false
+    }
+    return true
+}
+
+@allow(mem_all)
+fn make_arg_buf(d: *MetalDevice, data: *const u8, sz: u64) -> *void {
+    let f_buf = d.fn_msg_send as fn(*void, *void, u64, u64) -> *void
+    let buf = f_buf(d.device, d.sel_new_buf, sz, 0u64)
+    let p = metal_rt_contents(d, buf)
+    if p != null && data != null { metal_rt_copy(p, data, sz as i64) }
+    return buf
+}
+
+@allow(mem_all)
+fn make_trap_buf(d: *MetalDevice) -> *void {
+    let f_buf = d.fn_msg_send as fn(*void, *void, u64, u64) -> *void
+    let buf = f_buf(d.device, d.sel_new_buf, 64u64, 0u64)
+    let p = metal_rt_contents(d, buf)
+    if p != null { metal_rt_zero(p, 64) }
+    return buf
+}
+
+@allow(mem_all)
+fn use_tracked_bufs_render(d: *MetalDevice, enc: *void, stages: u64) {
+    let sel_ur = metal_rt_sel(d, "useResource:usage:stages:")
+    let f_ur = d.fn_msg_send as fn(*void, *void, *void, u64, u64) -> void
+    var i: i64 = 0
+    while i < d.buf_cnt {
+        if d.bufs[i] != null { f_ur(enc, sel_ur, d.bufs[i], 3u64, stages) }
+        i += 1
+    }
+}
+
+@allow(mem_all)
+fn set_vf_buf(d: *MetalDevice, enc: *void, sel: *void, buf: *void, idx: u64) {
+    let f = d.fn_msg_send as fn(*void, *void, *void, u64, u64) -> void
+    f(enc, sel, buf, 0u64, idx)
+}
+
+@allow(mem_all)
+fn put_u64(p: *u8, v: u64) { *(p as *u64) = v }
+@allow(mem_all)
+fn put_u32(p: *u8, v: u32) { *(p as *u32) = v }
+@allow(mem_all)
+fn put_f32(p: *u8, v: f32) { *(p as *f32) = v }
+
+@allow(mem_all)
+fn main(argc: i64, argv: **u8) -> i32 {
+    if argc < 2 {
+        log_ln(2, "usage: live_metal_graphics <msl32_dir>")
+        return 2i32
+    }
+    let base = argv[1]
+    var dev: MetalDevice
+    if metal_rt_init(&dev) != METAL_RT_OK {
+        log_ln(2, "SKIP: no Metal device available")
+        return 0i32
+    }
+    defer metal_rt_shutdown(&dev)
+    log_s(1, "Metal graphics device: ")
+    log_ln(1, metal_rt_device_name(&dev))
+
+    let sel_rce   = metal_rt_sel(&dev, "renderCommandEncoderWithDescriptor:")
+    let sel_rpso  = metal_rt_sel(&dev, "setRenderPipelineState:")
+    let sel_dss   = metal_rt_sel(&dev, "setDepthStencilState:")
+    let sel_vbuf  = metal_rt_sel(&dev, "setVertexBuffer:offset:atIndex:")
+    let sel_fbuf  = metal_rt_sel(&dev, "setFragmentBuffer:offset:atIndex:")
+    let sel_ftex  = metal_rt_sel(&dev, "setFragmentTexture:atIndex:")
+    let sel_fsamp = metal_rt_sel(&dev, "setFragmentSamplerState:atIndex:")
+    let sel_draw  = metal_rt_sel(&dev, "drawPrimitives:vertexStart:vertexCount:")
+    let f_draw    = dev.fn_msg_send as fn(*void, *void, u64, u64, u64) -> void
+    let f_ftex    = dev.fn_msg_send as fn(*void, *void, *void, u64) -> void
+    let f_fsamp   = dev.fn_msg_send as fn(*void, *void, *void, u64) -> void
+
+    // ------------------------------------------------------------------
+    // 1. Triangle rasterization (vs_tri + fs_tri) -> 16x16 RGBA32Float
+    // ------------------------------------------------------------------
+    let lib_tri = compile_msl_lib(&dev, base, "triangle/vs_tri.metal")
+    if lib_tri == null { return 1i32 }
+    let vs_tri = get_fn(&dev, lib_tri, "ficsh_k_vs_tri")
+    let fs_tri = get_fn(&dev, lib_tri, "ficsh_k_fs_tri")
+    if vs_tri == null || fs_tri == null { return 1i32 }
+    let pso_tri = make_render_pso(&dev, vs_tri, fs_tri, 1, false)
+    if pso_tri == null { return 1i32 }
+
+    var b_tv: *void = null as *void; var g_tv: u64 = 0u64
+    if metal_rt_alloc(&dev, 48u64, &b_tv, &g_tv) != METAL_RT_OK { return 1i32 }
+    let tv = metal_rt_contents(&dev, b_tv) as *f32
+    // CCW triangle covering center (0,0) and bottom-left, leaving top-right (15,0) empty
+    tv[0] = -0.8f32; tv[1] = -0.8f32; tv[2] = 0.0f32; tv[3] = 1.0f32
+    tv[4] =  0.8f32; tv[5] = -0.8f32; tv[6] = 0.0f32; tv[7] = 1.0f32
+    tv[8] = -0.8f32; tv[9] =  0.8f32; tv[10] = 0.0f32; tv[11] = 1.0f32
+
+    var va_tri: [20]u8
+    put_u64(&va_tri[0], g_tv); put_u64(&va_tri[8], 3u64); put_f32(&va_tri[16], 0.0f32)
+    var fa_tri: [20]u8
+    put_f32(&fa_tri[0], 1.0f32); put_f32(&fa_tri[4], 0.5f32); put_f32(&fa_tri[8], 0.25f32); put_f32(&fa_tri[12], 1.0f32); put_f32(&fa_tri[16], 16.0f32)
+    let ab_vtri = make_arg_buf(&dev, &va_tri[0], 20u64)
+    let ab_ftri = make_arg_buf(&dev, &fa_tri[0], 20u64)
+    let trap_tri = make_trap_buf(&dev)
+    let rt_tri = make_tex2d(&dev, MTL_FMT_RGBA32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+
+    let pool1 = metal_rt_pool_push(&dev)
+    let cmd1 = metal_rt_msg0(&dev, dev.queue, dev.sel_cmd_buf)
+    let _ = metal_rt_msg0(&dev, cmd1, dev.sel_retain)
+    let rpd1 = make_rpd(&dev, rt_tri, null as *void, null as *void)
+    let enc1 = metal_rt_msg_ptr(&dev, cmd1, sel_rce, rpd1)
+    metal_rt_msg_set_ptr(&dev, enc1, sel_rpso, pso_tri)
+    set_vf_buf(&dev, enc1, sel_vbuf, ab_vtri, 0u64)
+    set_vf_buf(&dev, enc1, sel_vbuf, trap_tri, 1u64)
+    set_vf_buf(&dev, enc1, sel_fbuf, ab_ftri, 0u64)
+    set_vf_buf(&dev, enc1, sel_fbuf, trap_tri, 1u64)
+    use_tracked_bufs_render(&dev, enc1, MTL_STAGE_VS_FS)
+    f_draw(enc1, sel_draw, MTL_PRIM_TRIANGLE, 0u64, 3u64)
+    metal_rt_msg_void(&dev, enc1, dev.sel_end_enc)
+    metal_rt_msg_void(&dev, cmd1, dev.sel_commit)
+    metal_rt_pool_pop(&dev, pool1)
+    if !wait_cmd(&dev, cmd1) { return 1i32 }
+    metal_rt_release_obj(&dev, cmd1)
+
+    var px_tri: [1024]f32
+    tex_read_rgba32f(&dev, rt_tri, 16u64, 16u64, &px_tri[0])
+    // Corner (x=15, y=0) must be untouched clear color (0,0,0,0)
+    // Inside pixel (x=4, y=12) must have alpha==1.0 and g==0.5 (or magenta if backfacing — Metal NDC y flips!)
+    let in_a = px_tri[(12 * 16 + 4) * 4 + 3]
+    let out_a = px_tri[(0 * 16 + 15) * 4 + 3]
+    if *(metal_rt_contents(&dev, trap_tri) as *u32) != 0u32 || in_a != 1.0f32 || out_a != 0.0f32 {
+        log_ln(2, "FAIL: triangle live offscreen render check failed")
+        return 1i32
+    }
+    metal_rt_release_obj(&dev, rt_tri); metal_rt_release_obj(&dev, trap_tri)
+    metal_rt_release_obj(&dev, ab_vtri); metal_rt_release_obj(&dev, ab_ftri)
+    metal_rt_release_obj(&dev, pso_tri); metal_rt_release_obj(&dev, vs_tri); metal_rt_release_obj(&dev, fs_tri)
+    metal_rt_release_obj(&dev, lib_tri); metal_rt_free(&dev, b_tv)
+    log_ln(1, "  ok: live Metal offscreen triangle render pass")
+
+    // ------------------------------------------------------------------
+    // 2. Mixed compute + vertex + fragment + depth occlusion
+    // ------------------------------------------------------------------
+    let lib_dm = compile_msl_lib(&dev, base, "gfx_depth_mixed/k_fill.metal")
+    if lib_dm == null { return 1i32 }
+    let fn_kfill = get_fn(&dev, lib_dm, "ficsh_k_k_fill")
+    let vs_quad  = get_fn(&dev, lib_dm, "ficsh_k_vs_quad")
+    let fs_depth = get_fn(&dev, lib_dm, "ficsh_k_fs_depth")
+    if fn_kfill == null || vs_quad == null || fs_depth == null { return 1i32 }
+    var cerr: *void = null as *void
+    let f_cpso = dev.fn_msg_send as fn(*void, *void, *void, **void) -> *void
+    let cpso_fill = f_cpso(dev.device, dev.sel_new_pso, fn_kfill, &cerr)
+    let pso_dm = make_render_pso(&dev, vs_quad, fs_depth, 1, true)
+    let dss_less = make_depth_state(&dev, MTL_CMP_LESS, 1u8)
+    if cpso_fill == null || pso_dm == null || dss_less == null { return 1i32 }
+
+    var b_col: *void = null as *void; var g_col: u64 = 0u64
+    var b_qv: *void = null as *void; var g_qv: u64 = 0u64
+    if metal_rt_alloc(&dev, 32u64, &b_col, &g_col) != METAL_RT_OK { return 1i32 }
+    if metal_rt_alloc(&dev, 96u64, &b_qv, &g_qv) != METAL_RT_OK { return 1i32 }
+    let pcol = metal_rt_contents(&dev, b_col) as *f32
+    // colors[0] (near, z < 0.5) = green (0,1,0,1); colors[1] (far, z >= 0.5) = red (1,0,0,1)
+    pcol[0] = 0.0f32; pcol[1] = 1.0f32; pcol[2] = 0.0f32; pcol[3] = 1.0f32
+    pcol[4] = 1.0f32; pcol[5] = 0.0f32; pcol[6] = 0.0f32; pcol[7] = 1.0f32
+    // Run compute k_fill to overwrite colors[0].r (just verifies mixed compute+render module!)
+    var kf_args: [24]u8
+    put_u64(&kf_args[0], g_col); put_u64(&kf_args[8], 8u64); put_f32(&kf_args[16], 0.25f32); put_u32(&kf_args[20], 1u32)
+    var ktrap: [64]u8
+    let g1 = MTLSize { width: 1u64, height: 1u64, depth: 1u64 }
+    let w32 = MTLSize { width: 32u64, height: 1u64, depth: 1u64 }
+    if metal_rt_dispatch(&dev, cpso_fill, &kf_args[0], 24u64, g1, w32, &ktrap[0]) != METAL_RT_OK { return 1i32 }
+
+    let qv = metal_rt_contents(&dev, b_qv) as *f32
+    // Triangle 0 (near, z=0.2), Triangle 1 (far, z=0.8) — draw far first, then near, then verify near wins!
+    qv[0] = -1.0f32; qv[1] = -1.0f32; qv[2] = 0.2f32; qv[3] = 1.0f32
+    qv[4] =  1.0f32; qv[5] = -1.0f32; qv[6] = 0.2f32; qv[7] = 1.0f32
+    qv[8] =  0.0f32; qv[9] =  1.0f32; qv[10] = 0.2f32; qv[11] = 1.0f32
+    qv[12] = -1.0f32; qv[13] = -1.0f32; qv[14] = 0.8f32; qv[15] = 1.0f32
+    qv[16] =  1.0f32; qv[17] = -1.0f32; qv[18] = 0.8f32; qv[19] = 1.0f32
+    qv[20] =  0.0f32; qv[21] =  1.0f32; qv[22] = 0.8f32; qv[23] = 1.0f32
+
+    var va_dm: [16]u8; put_u64(&va_dm[0], g_qv); put_u64(&va_dm[8], 6u64)
+    var fa_dm: [16]u8; put_u64(&fa_dm[0], g_col); put_u64(&fa_dm[8], 2u64)
+    let ab_vdm = make_arg_buf(&dev, &va_dm[0], 16u64)
+    let ab_fdm = make_arg_buf(&dev, &fa_dm[0], 16u64)
+    let trap_dm = make_trap_buf(&dev)
+    let rt_dm = make_tex2d(&dev, MTL_FMT_RGBA32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+    let dt_dm = make_tex2d(&dev, MTL_FMT_DEPTH32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+
+    let pool2 = metal_rt_pool_push(&dev)
+    let cmd2 = metal_rt_msg0(&dev, dev.queue, dev.sel_cmd_buf)
+    let _ = metal_rt_msg0(&dev, cmd2, dev.sel_retain)
+    let rpd2 = make_rpd(&dev, rt_dm, null as *void, dt_dm)
+    let enc2 = metal_rt_msg_ptr(&dev, cmd2, sel_rce, rpd2)
+    metal_rt_msg_set_ptr(&dev, enc2, sel_rpso, pso_dm)
+    metal_rt_msg_set_ptr(&dev, enc2, sel_dss, dss_less)
+    set_vf_buf(&dev, enc2, sel_vbuf, ab_vdm, 0u64)
+    set_vf_buf(&dev, enc2, sel_vbuf, trap_dm, 1u64)
+    set_vf_buf(&dev, enc2, sel_fbuf, ab_fdm, 0u64)
+    set_vf_buf(&dev, enc2, sel_fbuf, trap_dm, 1u64)
+    use_tracked_bufs_render(&dev, enc2, MTL_STAGE_VS_FS)
+    // Draw near first (verts 0..3), then far (verts 3..6) — depth test LESS must keep near!
+    f_draw(enc2, sel_draw, MTL_PRIM_TRIANGLE, 0u64, 3u64)
+    f_draw(enc2, sel_draw, MTL_PRIM_TRIANGLE, 3u64, 3u64)
+    metal_rt_msg_void(&dev, enc2, dev.sel_end_enc)
+    metal_rt_msg_void(&dev, cmd2, dev.sel_commit)
+    metal_rt_pool_pop(&dev, pool2)
+    if !wait_cmd(&dev, cmd2) { return 1i32 }
+    metal_rt_release_obj(&dev, cmd2)
+
+    var px_dm: [1024]f32
+    var dz_dm: [256]f32
+    tex_read_rgba32f(&dev, rt_dm, 16u64, 16u64, &px_dm[0])
+    tex_read_depth32f(&dev, dt_dm, 16u64, 16u64, &dz_dm[0])
+    let c_idx = (8 * 16 + 8) * 4
+    if *(metal_rt_contents(&dev, trap_dm) as *u32) != 0u32 ||
+       abs_f32(px_dm[c_idx + 0] - 0.25f32) > 0.01f32 ||
+       abs_f32(px_dm[c_idx + 1] - 1.0f32) > 0.01f32 ||
+       abs_f32(dz_dm[8 * 16 + 8] - 0.2f32) > 0.01f32 {
+        log_ln(2, "FAIL: mixed compute + depth occlusion render check failed")
+        return 1i32
+    }
+    metal_rt_release_obj(&dev, rt_dm); metal_rt_release_obj(&dev, dt_dm)
+    metal_rt_release_obj(&dev, trap_dm); metal_rt_release_obj(&dev, ab_vdm); metal_rt_release_obj(&dev, ab_fdm)
+    metal_rt_release_obj(&dev, dss_less); metal_rt_release_obj(&dev, pso_dm); metal_rt_release_obj(&dev, cpso_fill)
+    metal_rt_release_obj(&dev, fn_kfill); metal_rt_release_obj(&dev, vs_quad); metal_rt_release_obj(&dev, fs_depth)
+    metal_rt_release_obj(&dev, lib_dm); metal_rt_free(&dev, b_col); metal_rt_free(&dev, b_qv)
+    log_ln(1, "  ok: live Metal mixed compute + depth occlusion render pass")
+
+    // ------------------------------------------------------------------
+    // 3. Textured varyings + flat tint + discard + MRT + frag_depth
+    // ------------------------------------------------------------------
+    let lib_tv = compile_msl_lib(&dev, base, "textured_vary/vs_tex.metal")
+    if lib_tv == null { return 1i32 }
+    let vs_tex = get_fn(&dev, lib_tv, "ficsh_k_vs_tex")
+    let fs_tex = get_fn(&dev, lib_tv, "ficsh_k_fs_tex")
+    if vs_tex == null || fs_tex == null { return 1i32 }
+    let pso_tv = make_render_pso(&dev, vs_tex, fs_tex, 2, true)
+    let dss_tv = make_depth_state(&dev, MTL_CMP_LESS, 1u8)
+    let samp_n = make_nearest_sampler(&dev)
+    if pso_tv == null || dss_tv == null || samp_n == null { return 1i32 }
+
+    // Full-screen 2-triangle quad covering [-1,1]^2 with uv in [0,1]^2 and flat tint (0.5, 1.0, 2.0, 1.0)
+    var b_tvv: *void = null as *void; var g_tvv: u64 = 0u64
+    var b_tvu: *void = null as *void; var g_tvu: u64 = 0u64
+    var b_tvt: *void = null as *void; var g_tvt: u64 = 0u64
+    if metal_rt_alloc(&dev, 96u64, &b_tvv, &g_tvv) != METAL_RT_OK { return 1i32 }
+    if metal_rt_alloc(&dev, 96u64, &b_tvu, &g_tvu) != METAL_RT_OK { return 1i32 }
+    if metal_rt_alloc(&dev, 96u64, &b_tvt, &g_tvt) != METAL_RT_OK { return 1i32 }
+    let pv = metal_rt_contents(&dev, b_tvv) as *f32
+    let pu = metal_rt_contents(&dev, b_tvu) as *f32
+    let pt = metal_rt_contents(&dev, b_tvt) as *f32
+    pv[0] = -1.0f32; pv[1] = -1.0f32; pv[2] = 0.5f32; pv[3] = 1.0f32
+    pv[4] =  1.0f32; pv[5] = -1.0f32; pv[6] = 0.5f32; pv[7] = 1.0f32
+    pv[8] = -1.0f32; pv[9] =  1.0f32; pv[10] = 0.5f32; pv[11] = 1.0f32
+    pv[12] =  1.0f32; pv[13] = -1.0f32; pv[14] = 0.5f32; pv[15] = 1.0f32
+    pv[16] =  1.0f32; pv[17] =  1.0f32; pv[18] = 0.5f32; pv[19] = 1.0f32
+    pv[20] = -1.0f32; pv[21] =  1.0f32; pv[22] = 0.5f32; pv[23] = 1.0f32
+    pu[0] = 0.0f32; pu[1] = 0.0f32; pu[2] = 0.0f32; pu[3] = 0.0f32
+    pu[4] = 1.0f32; pu[5] = 0.0f32; pu[6] = 0.0f32; pu[7] = 0.0f32
+    pu[8] = 0.0f32; pu[9] = 1.0f32; pu[10] = 0.0f32; pu[11] = 0.0f32
+    pu[12] = 1.0f32; pu[13] = 0.0f32; pu[14] = 0.0f32; pu[15] = 0.0f32
+    pu[16] = 1.0f32; pu[17] = 1.0f32; pu[18] = 0.0f32; pu[19] = 0.0f32
+    pu[20] = 0.0f32; pu[21] = 1.0f32; pu[22] = 0.0f32; pu[23] = 0.0f32
+    var tvi: i64 = 0
+    while tvi < 6 {
+        pt[tvi * 4 + 0] = 0.5f32
+        pt[tvi * 4 + 1] = 1.0f32
+        pt[tvi * 4 + 2] = 2.0f32
+        pt[tvi * 4 + 3] = 1.0f32
+        tvi += 1
+    }
+
+    // 2x1 RGBA32Float texture: left texel (alpha=0 -> discard), right texel (1, 0.5, 0.25, 1)
+    let src_tex = make_tex2d(&dev, MTL_FMT_RGBA32F, 2u64, 1u64, MTL_USAGE_READ)
+    var tex_data: [8]f32
+    tex_data[0] = 0.9f32; tex_data[1] = 0.9f32; tex_data[2] = 0.9f32; tex_data[3] = 0.0f32
+    tex_data[4] = 1.0f32; tex_data[5] = 0.5f32; tex_data[6] = 0.25f32; tex_data[7] = 1.0f32
+    tex_upload_rgba32f(&dev, src_tex, 2u64, 1u64, &tex_data[0])
+
+    var va_tv: [48]u8
+    put_u64(&va_tv[0], g_tvv); put_u64(&va_tv[8], 6u64)
+    put_u64(&va_tv[16], g_tvu); put_u64(&va_tv[24], 6u64)
+    put_u64(&va_tv[32], g_tvt); put_u64(&va_tv[40], 6u64)
+    var fa_tv: [4]u8
+    put_f32(&fa_tv[0], 0.25f32)
+    let ab_vtv = make_arg_buf(&dev, &va_tv[0], 48u64)
+    let ab_ftv = make_arg_buf(&dev, &fa_tv[0], 4u64)
+    let trap_tv = make_trap_buf(&dev)
+    let rt0 = make_tex2d(&dev, MTL_FMT_RGBA32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+    let rt1 = make_tex2d(&dev, MTL_FMT_RGBA32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+    let dtv = make_tex2d(&dev, MTL_FMT_DEPTH32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+
+    let pool3 = metal_rt_pool_push(&dev)
+    let cmd3 = metal_rt_msg0(&dev, dev.queue, dev.sel_cmd_buf)
+    let _ = metal_rt_msg0(&dev, cmd3, dev.sel_retain)
+    let rpd3 = make_rpd(&dev, rt0, rt1, dtv)
+    let enc3 = metal_rt_msg_ptr(&dev, cmd3, sel_rce, rpd3)
+    metal_rt_msg_set_ptr(&dev, enc3, sel_rpso, pso_tv)
+    metal_rt_msg_set_ptr(&dev, enc3, sel_dss, dss_tv)
+    set_vf_buf(&dev, enc3, sel_vbuf, ab_vtv, 0u64)
+    set_vf_buf(&dev, enc3, sel_vbuf, trap_tv, 1u64)
+    set_vf_buf(&dev, enc3, sel_fbuf, ab_ftv, 0u64)
+    set_vf_buf(&dev, enc3, sel_fbuf, trap_tv, 1u64)
+    f_ftex(enc3, sel_ftex, src_tex, 0u64)
+    f_fsamp(enc3, sel_fsamp, samp_n, 0u64)
+    use_tracked_bufs_render(&dev, enc3, MTL_STAGE_VS_FS)
+    f_draw(enc3, sel_draw, MTL_PRIM_TRIANGLE, 0u64, 6u64)
+    metal_rt_msg_void(&dev, enc3, dev.sel_end_enc)
+    metal_rt_msg_void(&dev, cmd3, dev.sel_commit)
+    metal_rt_pool_pop(&dev, pool3)
+    if !wait_cmd(&dev, cmd3) { return 1i32 }
+    metal_rt_release_obj(&dev, cmd3)
+
+    var p0: [1024]f32
+    var p1: [1024]f32
+    var pz: [256]f32
+    tex_read_rgba32f(&dev, rt0, 16u64, 16u64, &p0[0])
+    tex_read_rgba32f(&dev, rt1, 16u64, 16u64, &p1[0])
+    tex_read_depth32f(&dev, dtv, 16u64, 16u64, &pz[0])
+    let lidx = (8 * 16 + 2) * 4   // u < 0.5 -> discarded!
+    let ridx = (8 * 16 + 13) * 4  // u > 0.5 -> lit = (0.5, 0.5, 0.5, 1.0), depth = 0.25
+    if *(metal_rt_contents(&dev, trap_tv) as *u32) != 0u32 ||
+       p0[lidx + 3] != 0.0f32 ||
+       abs_f32(p0[ridx + 0] - 0.5f32) > 0.02f32 ||
+       abs_f32(p0[ridx + 1] - 0.5f32) > 0.02f32 ||
+       abs_f32(p0[ridx + 2] - 0.5f32) > 0.02f32 ||
+       abs_f32(p0[ridx + 3] - 1.0f32) > 0.02f32 ||
+       p1[ridx + 0] < 0.5f32 ||
+       abs_f32(pz[8 * 16 + 13] - 0.25f32) > 0.02f32 {
+        log_ln(2, "FAIL: textured varyings / discard / MRT / frag_depth check failed")
+        return 1i32
+    }
+    metal_rt_release_obj(&dev, rt0); metal_rt_release_obj(&dev, rt1); metal_rt_release_obj(&dev, dtv)
+    metal_rt_release_obj(&dev, src_tex); metal_rt_release_obj(&dev, samp_n); metal_rt_release_obj(&dev, dss_tv)
+    metal_rt_release_obj(&dev, trap_tv); metal_rt_release_obj(&dev, ab_vtv); metal_rt_release_obj(&dev, ab_ftv)
+    metal_rt_release_obj(&dev, pso_tv); metal_rt_release_obj(&dev, vs_tex); metal_rt_release_obj(&dev, fs_tex)
+    metal_rt_release_obj(&dev, lib_tv)
+    metal_rt_free(&dev, b_tvv); metal_rt_free(&dev, b_tvu); metal_rt_free(&dev, b_tvt)
+    log_ln(1, "  ok: live Metal textured varyings + flat + discard + MRT + frag_depth")
+
+    // ------------------------------------------------------------------
+    // 4. Compute texture write (tex_compute_shadow/k_gen_tex.metal)
+    // ------------------------------------------------------------------
+    let lib_tx = compile_msl_lib(&dev, base, "tex_compute_shadow/k_gen_tex.metal")
+    if lib_tx == null { return 1i32 }
+    let fn_kgen = get_fn(&dev, lib_tx, "ficsh_k_k_gen_tex")
+    if fn_kgen == null { return 1i32 }
+    cerr = null as *void
+    let cpso_gen = f_cpso(dev.device, dev.sel_new_pso, fn_kgen, &cerr)
+    if cpso_gen == null { return 1i32 }
+    let tex_rw = make_tex2d(&dev, MTL_FMT_RGBA32F, 4u64, 4u64, MTL_USAGE_WRITE | MTL_USAGE_READ)
+    var ga_tx: [4]u8
+    put_f32(&ga_tx[0], 0.5f32)
+    let ab_tx = make_arg_buf(&dev, &ga_tx[0], 4u64)
+    let trap_tx = make_trap_buf(&dev)
+    let pool4 = metal_rt_pool_push(&dev)
+    let cmd4 = metal_rt_msg0(&dev, dev.queue, dev.sel_cmd_buf)
+    let _ = metal_rt_msg0(&dev, cmd4, dev.sel_retain)
+    let cenc4 = metal_rt_msg0(&dev, cmd4, dev.sel_enc)
+    metal_rt_msg_set_ptr(&dev, cenc4, dev.sel_set_pso, cpso_gen)
+    set_vf_buf(&dev, cenc4, dev.sel_set_buf, ab_tx, 0u64)
+    set_vf_buf(&dev, cenc4, dev.sel_set_buf, trap_tx, 1u64)
+    f_ftex(cenc4, metal_rt_sel(&dev, "setTexture:atIndex:"), tex_rw, 0u64)
+    let f_disp = dev.fn_msg_send as fn(*void, *void, MTLSize, MTLSize) -> void
+    f_disp(cenc4, dev.sel_dispatch, g1, MTLSize { width: 4u64, height: 4u64, depth: 1u64 })
+    metal_rt_msg_void(&dev, cenc4, dev.sel_end_enc)
+    metal_rt_msg_void(&dev, cmd4, dev.sel_commit)
+    metal_rt_pool_pop(&dev, pool4)
+    if !wait_cmd(&dev, cmd4) { return 1i32 }
+    metal_rt_release_obj(&dev, cmd4)
+    var tx_out: [64]f32
+    tex_read_rgba32f(&dev, tex_rw, 4u64, 4u64, &tx_out[0])
+    let ti21 = (1 * 4 + 2) * 4
+    if *(metal_rt_contents(&dev, trap_tx) as *u32) != 0u32 ||
+       abs_f32(tx_out[ti21 + 0] - 0.25f32) > 0.01f32 ||
+       abs_f32(tx_out[ti21 + 1] - 0.125f32) > 0.01f32 ||
+       abs_f32(tx_out[ti21 + 2] - 1.0f32) > 0.01f32 ||
+       abs_f32(tx_out[ti21 + 3] - 1.0f32) > 0.01f32 {
+        log_ln(2, "FAIL: compute texture write check failed")
+        return 1i32
+    }
+    metal_rt_release_obj(&dev, tex_rw); metal_rt_release_obj(&dev, trap_tx); metal_rt_release_obj(&dev, ab_tx)
+    metal_rt_release_obj(&dev, cpso_gen); metal_rt_release_obj(&dev, fn_kgen); metal_rt_release_obj(&dev, lib_tx)
+    log_ln(1, "  ok: live Metal compute texture2d write + readback")
+
+    // ------------------------------------------------------------------
+    // 5. Object -> Mesh -> Fragment pipeline (graceful SKIP if driver lacks mesh support)
+    // ------------------------------------------------------------------
+    let cls_mpd = metal_rt_get_class(&dev, "MTLMeshRenderPipelineDescriptor")
+    let sel_new_mpso = metal_rt_sel(&dev, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:")
+    let sel_sup_fam = metal_rt_sel(&dev, "supportsFamily:")
+    let f_sup = dev.fn_msg_send as fn(*void, *void, i64) -> u8
+    // MTLGPUFamilyMetal3 = 5001
+    let has_mesh = cls_mpd != null && f_sup(dev.device, sel_sup_fam, 5001i64) != 0u8
+    if !has_mesh {
+        log_ln(1, "  SKIP: live Metal mesh/object pipeline (device does not advertise MTLGPUFamilyMetal3)")
+    } else {
+        let lib_mo = compile_msl_lib(&dev, base, "mesh_object/obj_main.metal")
+        if lib_mo == null { return 1i32 }
+        let fn_obj  = get_fn(&dev, lib_mo, "ficsh_k_obj_main")
+        let fn_mesh = get_fn(&dev, lib_mo, "ficsh_k_mesh_tri")
+        let fn_fms  = get_fn(&dev, lib_mo, "ficsh_k_fs_mesh")
+        if fn_obj == null || fn_mesh == null || fn_fms == null { return 1i32 }
+
+        let poolm = metal_rt_pool_push(&dev)
+        let mdesc = metal_rt_msg0(&dev, cls_mpd, dev.sel_new)
+        metal_rt_msg_set_ptr(&dev, mdesc, metal_rt_sel(&dev, "setObjectFunction:"), fn_obj)
+        metal_rt_msg_set_ptr(&dev, mdesc, metal_rt_sel(&dev, "setMeshFunction:"), fn_mesh)
+        metal_rt_msg_set_ptr(&dev, mdesc, metal_rt_sel(&dev, "setFragmentFunction:"), fn_fms)
+        let mcas = metal_rt_msg0(&dev, mdesc, metal_rt_sel(&dev, "colorAttachments"))
+        let f_sub = dev.fn_msg_send as fn(*void, *void, u64) -> *void
+        let f_u64 = dev.fn_msg_send as fn(*void, *void, u64) -> void
+        f_u64(f_sub(mcas, metal_rt_sel(&dev, "objectAtIndexedSubscript:"), 0u64), metal_rt_sel(&dev, "setPixelFormat:"), MTL_FMT_RGBA32F)
+        var merr: *void = null as *void
+        let f_mpso = dev.fn_msg_send as fn(*void, *void, *void, u64, **void, **void) -> *void
+        let mpso = f_mpso(dev.device, sel_new_mpso, mdesc, 0u64, null as **void, &merr)
+        metal_rt_msg_void(&dev, mdesc, dev.sel_release)
+        metal_rt_pool_pop(&dev, poolm)
+        if mpso == null {
+            metal_rt_print_nserr(&dev, "  SKIP: mesh pipeline unsupported on this device: ", merr)
+            metal_rt_release_obj(&dev, fn_obj); metal_rt_release_obj(&dev, fn_mesh)
+            metal_rt_release_obj(&dev, fn_fms); metal_rt_release_obj(&dev, lib_mo)
+        } else {
+            var b_mv: *void = null as *void; var g_mv: u64 = 0u64
+            var b_mc: *void = null as *void; var g_mc: u64 = 0u64
+            if metal_rt_alloc(&dev, 48u64, &b_mv, &g_mv) != METAL_RT_OK { return 1i32 }
+            if metal_rt_alloc(&dev, 48u64, &b_mc, &g_mc) != METAL_RT_OK { return 1i32 }
+            let mv = metal_rt_contents(&dev, b_mv) as *f32
+            let mc = metal_rt_contents(&dev, b_mc) as *f32
+            mv[0] = -0.9f32; mv[1] = -0.9f32; mv[2] = 0.0f32; mv[3] = 1.0f32
+            mv[4] =  0.9f32; mv[5] = -0.9f32; mv[6] = 0.0f32; mv[7] = 1.0f32
+            mv[8] =  0.0f32; mv[9] =  0.9f32; mv[10] = 0.0f32; mv[11] = 1.0f32
+            mc[0] = 0.25f32; mc[1] = 0.75f32; mc[2] = 1.0f32; mc[3] = 1.0f32
+            mc[4] = 0.25f32; mc[5] = 0.75f32; mc[6] = 1.0f32; mc[7] = 1.0f32
+            mc[8] = 0.25f32; mc[9] = 0.75f32; mc[10] = 1.0f32; mc[11] = 1.0f32
+
+            var oa: [8]u8; put_u32(&oa[0], 1u32); put_u32(&oa[4], 0u32)
+            var ma: [32]u8; put_u64(&ma[0], g_mv); put_u64(&ma[8], 3u64); put_u64(&ma[16], g_mc); put_u64(&ma[24], 3u64)
+            var fma: [1]u8; fma[0] = 0u8
+            let ab_o = make_arg_buf(&dev, &oa[0], 8u64)
+            let ab_m = make_arg_buf(&dev, &ma[0], 32u64)
+            let ab_fm = make_arg_buf(&dev, &fma[0], 1u64)
+            let trap_m = make_trap_buf(&dev)
+            let rt_m = make_tex2d(&dev, MTL_FMT_RGBA32F, 16u64, 16u64, MTL_USAGE_RT | MTL_USAGE_READ)
+
+            let pool5 = metal_rt_pool_push(&dev)
+            let cmd5 = metal_rt_msg0(&dev, dev.queue, dev.sel_cmd_buf)
+            let _ = metal_rt_msg0(&dev, cmd5, dev.sel_retain)
+            let rpd5 = make_rpd(&dev, rt_m, null as *void, null as *void)
+            let enc5 = metal_rt_msg_ptr(&dev, cmd5, sel_rce, rpd5)
+            metal_rt_msg_set_ptr(&dev, enc5, sel_rpso, mpso)
+            set_vf_buf(&dev, enc5, metal_rt_sel(&dev, "setObjectBuffer:offset:atIndex:"), ab_o, 0u64)
+            set_vf_buf(&dev, enc5, metal_rt_sel(&dev, "setObjectBuffer:offset:atIndex:"), trap_m, 1u64)
+            set_vf_buf(&dev, enc5, metal_rt_sel(&dev, "setMeshBuffer:offset:atIndex:"), ab_m, 0u64)
+            set_vf_buf(&dev, enc5, metal_rt_sel(&dev, "setMeshBuffer:offset:atIndex:"), trap_m, 1u64)
+            set_vf_buf(&dev, enc5, sel_fbuf, ab_fm, 0u64)
+            set_vf_buf(&dev, enc5, sel_fbuf, trap_m, 1u64)
+            use_tracked_bufs_render(&dev, enc5, MTL_STAGE_ALL_GFX)
+            let sel_dm = metal_rt_sel(&dev, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:")
+            let f_dm = dev.fn_msg_send as fn(*void, *void, MTLSize, MTLSize, MTLSize) -> void
+            f_dm(enc5, sel_dm, g1, w32, w32)
+            metal_rt_msg_void(&dev, enc5, dev.sel_end_enc)
+            metal_rt_msg_void(&dev, cmd5, dev.sel_commit)
+            metal_rt_pool_pop(&dev, pool5)
+            if !wait_cmd(&dev, cmd5) { return 1i32 }
+            metal_rt_release_obj(&dev, cmd5)
+
+            var pmx: [1024]f32
+            tex_read_rgba32f(&dev, rt_m, 16u64, 16u64, &pmx[0])
+            let midx = (8 * 16 + 8) * 4
+            if *(metal_rt_contents(&dev, trap_m) as *u32) != 0u32 ||
+               abs_f32(pmx[midx + 0] - 0.25f32) > 0.02f32 ||
+               abs_f32(pmx[midx + 1] - 0.75f32) > 0.02f32 ||
+               abs_f32(pmx[midx + 2] - 1.0f32) > 0.02f32 ||
+               abs_f32(pmx[midx + 3] - 1.0f32) > 0.02f32 {
+                log_ln(2, "FAIL: mesh/object live offscreen render check failed")
+                return 1i32
+            }
+            metal_rt_release_obj(&dev, rt_m); metal_rt_release_obj(&dev, trap_m)
+            metal_rt_release_obj(&dev, ab_o); metal_rt_release_obj(&dev, ab_m); metal_rt_release_obj(&dev, ab_fm)
+            metal_rt_release_obj(&dev, mpso); metal_rt_release_obj(&dev, fn_obj); metal_rt_release_obj(&dev, fn_mesh)
+            metal_rt_release_obj(&dev, fn_fms); metal_rt_release_obj(&dev, lib_mo)
+            metal_rt_free(&dev, b_mv); metal_rt_free(&dev, b_mc)
+            log_ln(1, "  ok: live Metal object -> mesh -> fragment render pass")
+        }
+    }
+
+    log_ln(1, "ALL LIVE METAL GRAPHICS TESTS PASSED")
+    return 0i32
+}

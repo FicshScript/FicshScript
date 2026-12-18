@@ -7,11 +7,12 @@
 //
 // This file is a Runtime Component under Section 5.2 of the License.
 
-// std/gpu.fsc - Zero-SDK Host GPU Runtime (Vulkan 1.0-1.4, Native AMD ROCr HSA, Native NVIDIA CUDA Driver)
+// std/gpu.fsc - Zero-SDK Host GPU Runtime (Vulkan 1.0-1.4, Native AMD ROCr HSA, Native NVIDIA CUDA Driver, Native Metal)
 
 import std.os
 import std.dynlib
 import std.env
+import std.metal_rt
 
 const GPU_OK              = 0
 const GPU_ERR_INIT        = -1
@@ -27,6 +28,7 @@ const GPU_BACKEND_AMD        = 2
 const GPU_BACKEND_NVIDIA     = 3
 const GPU_BACKEND_NVIDIA_PTX = 4
 const GPU_BACKEND_SKIPPED    = 5 // bundle meta only: a skip record (gpu_bundle_find_skip), no code
+const GPU_BACKEND_METAL      = 6
 
 const GPU_CAP_LO_F64                     : u64 = 1u64 << 0
 const GPU_CAP_LO_F16                     : u64 = 1u64 << 1
@@ -283,6 +285,9 @@ struct GpuSubmission {
     pageable: bool,
     readback: bool,
     cu_rec: [64]u8,
+    mtl_cmd: *void,
+    mtl_args_buf: *void,
+    mtl_trap_buf: *void,
 }
 
 struct GpuHsaExecEntry {
@@ -331,6 +336,16 @@ struct GpuCuFnEntry {
     is_ptx: i64,
     max_threads: u32,
     static_smem: u32,
+}
+
+const GPU_MTL_FN_CAP = 64
+
+struct GpuMtlFnEntry {
+    bundle: *const u8,
+    kid: i64,
+    lib: *void,
+    pso: *void,
+    meta: *const u8,
 }
 
 struct GpuRtState {
@@ -554,6 +569,11 @@ struct GpuRtState {
     cu_mods: [16]GpuCuModEntry,
     cu_fn_cnt: i64,
     cu_fns: [64]GpuCuFnEntry,
+
+    // --- Native Metal runtime state (macOS) ---
+    mtl: MetalDevice,
+    mtl_fn_cnt: i64,
+    mtl_fns: [64]GpuMtlFnEntry,
 }
 
 // --- Low-level byte/IO helpers ---
@@ -859,6 +879,7 @@ fn gpu_rt_eprint_dim3(x: u32, y: u32, z: u32) {
 fn gpu_rt_backend_tag(st: *GpuRtState) -> *const u8 {
     if st.backend == GPU_BACKEND_AMD { return "amd" }
     if st.backend == GPU_BACKEND_NVIDIA { return "nvidia" }
+    if st.backend == GPU_BACKEND_METAL { return "metal" }
     if st.vk_is_cpu != 0 { return "lavapipe" }
     return "vulkan"
 }
@@ -1244,6 +1265,7 @@ const GPU_SEL_BE_AMD      = 1
 const GPU_SEL_BE_NVIDIA   = 2
 const GPU_SEL_BE_VULKAN   = 3
 const GPU_SEL_BE_LAVAPIPE = 4
+const GPU_SEL_BE_METAL    = 5
 
 struct GpuDeviceProbe {
     count: i64,
@@ -1385,7 +1407,8 @@ fn gpu_sel_parse_order(env_be: *const u8, out: *i64) -> i64 {
             else if gpu_cstr_eq(&tok[0], "nvidia") { be = GPU_SEL_BE_NVIDIA }
             else if gpu_cstr_eq(&tok[0], "vulkan") { be = GPU_SEL_BE_VULKAN }
             else if gpu_cstr_eq(&tok[0], "lavapipe") { be = GPU_SEL_BE_LAVAPIPE }
-            if be == 0 || n >= 4 { return -1 }
+            else if gpu_cstr_eq(&tok[0], "metal") { be = GPU_SEL_BE_METAL }
+            if be == 0 || n >= 5 { return -1 }
             var j: i64 = 0
             while j < n { if out[j] == be { return -1 }; j += 1 }
             out[n] = be
@@ -1406,6 +1429,7 @@ fn gpu_sel_parse_order(env_be: *const u8, out: *i64) -> i64 {
 fn gpu_sel_be_has_code(bundle: *const u8, be: i64) -> bool {
     if be == GPU_SEL_BE_AMD { return gpu_bundle_has_backend(bundle, GPU_BACKEND_AMD) }
     if be == GPU_SEL_BE_NVIDIA { return gpu_bundle_has_backend(bundle, GPU_BACKEND_NVIDIA) }
+    if be == GPU_SEL_BE_METAL { return gpu_bundle_has_backend(bundle, GPU_BACKEND_METAL) }
     return gpu_bundle_has_backend(bundle, GPU_BACKEND_VULKAN)
 }
 
@@ -1413,14 +1437,21 @@ fn gpu_sel_be_has_code(bundle: *const u8, be: i64) -> bool {
 // pass 2 = lavapipe last resort (default order only), pass 3 = 0 coverage fallback.
 @allow(mem_all)
 fn gpu_sel_plan(bundle: *const u8, env_be: *const u8, out_be: *i64, out_cov: *i64) -> i64 {
-    var order: [4]i64
+    var order: [5]i64
     var n_order = gpu_sel_parse_order(env_be, &order[0])
     if n_order < 0 { return -1 }
     let explicit = n_order > 0
     if !explicit {
-        order[0] = GPU_SEL_BE_VULKAN; order[1] = GPU_SEL_BE_AMD
-        order[2] = GPU_SEL_BE_NVIDIA; order[3] = GPU_SEL_BE_LAVAPIPE
-        n_order = 4
+        when os == "macos" {
+            order[0] = GPU_SEL_BE_METAL; order[1] = GPU_SEL_BE_VULKAN
+            order[2] = GPU_SEL_BE_AMD; order[3] = GPU_SEL_BE_NVIDIA
+            order[4] = GPU_SEL_BE_LAVAPIPE
+            n_order = 5
+        } else {
+            order[0] = GPU_SEL_BE_VULKAN; order[1] = GPU_SEL_BE_AMD
+            order[2] = GPU_SEL_BE_NVIDIA; order[3] = GPU_SEL_BE_LAVAPIPE
+            n_order = 4
+        }
     }
     var n: i64 = 0
     if bundle == null {
@@ -3661,6 +3692,9 @@ fn gpu_rt_report_skipped(st: *GpuRtState, bundle: *const u8, kid: i64, sk: *cons
     } else if tbe == GPU_BACKEND_VULKAN {
         gpu_eprint("vulkan:1.")
         gpu_eprint_u64((sub - 10) as u64)
+    } else if tbe == GPU_BACKEND_METAL {
+        gpu_eprint("metal:")
+        if sub == 41 { gpu_eprint("4.1") } else { gpu_eprint("3.2") }
     } else {
         if tbe == GPU_BACKEND_NVIDIA { gpu_eprint("nvidia:sm_") } else { gpu_eprint("nvidia-ptx:sm_") }
         gpu_eprint_u64(sub as u64)
@@ -3675,6 +3709,10 @@ fn gpu_rt_report_skipped(st: *GpuRtState, bundle: *const u8, kid: i64, sk: *cons
     } else if st.backend == GPU_BACKEND_NVIDIA {
         gpu_eprint("NVIDIA GPU (sm_")
         gpu_eprint_u64(((st.cu_cc_major as i64) * 10 + (st.cu_cc_minor as i64)) as u64)
+        gpu_eprint(")")
+    } else if st.backend == GPU_BACKEND_METAL {
+        gpu_eprint("Metal device (")
+        gpu_eprint(metal_rt_device_name(&st.mtl))
         gpu_eprint(")")
     } else {
         gpu_eprint("Vulkan device (api=1.")
@@ -5635,6 +5673,192 @@ fn gpu_cuda_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
 // PUBLIC RUNTIME API
 // =========================================================================
 
+// --- Native Metal backend (macOS, zero-SDK via std.metal_rt) ----------------
+
+@allow(mem_all)
+fn gpu_mtl_find_meta(bundle: *const u8, kid: i64, max_ver: i64) -> *const u8 {
+    if bundle == null { return null as *const u8 }
+    let k_cnt = gpu_rd32(bundle, 12) as i64
+    let m_cnt = gpu_rd32(bundle, 20) as i64
+    let m_base = 32 + k_cnt * 24
+    var best: *const u8 = null as *const u8
+    var best_ver: i64 = -1
+    var mi: i64 = 0
+    while mi < m_cnt {
+        let m = bundle + m_base + mi * GPU_BUNDLE_META_STRIDE
+        if gpu_rd32(m, 0) as i64 == kid && gpu_rd32(m, 4) as i64 == GPU_BACKEND_METAL {
+            let v = gpu_rd32(m, 8) as i64
+            if v <= max_ver && v > best_ver {
+                best = m
+                best_ver = v
+            }
+        }
+        mi += 1
+    }
+    return best
+}
+
+@allow(mem_all)
+fn gpu_mtl_init(st: *GpuRtState, ordinal: i64, bundle: *const u8, dbg: bool, probe: *GpuDeviceProbe) -> i64 {
+    let _ = dbg
+    when os != "macos" {
+        if probe != null { probe.count = 0; probe.coverage = 0; probe.pci = 0u64 }
+        return GPU_SEL_NONE
+    } else {
+        if metal_rt_init(&st.mtl) != METAL_RT_OK {
+            if probe != null { probe.count = 0; probe.coverage = 0; probe.pci = 0u64 }
+            return GPU_SEL_NONE
+        }
+        var cov: i64 = 0
+        if bundle != null {
+            let k_cnt = gpu_bundle_kcnt(bundle)
+            var ki: i64 = 0
+            while ki < k_cnt {
+                if gpu_mtl_find_meta(bundle, ki, 32) != null { cov += 1 }
+                ki += 1
+            }
+        }
+        if probe != null {
+            probe.count = 1
+            probe.coverage = cov
+            probe.pci = 0u64
+            metal_rt_shutdown(&st.mtl)
+            if ordinal != 0 { return GPU_SEL_NONE }
+            return GPU_SEL_OPEN
+        }
+        if ordinal != 0 {
+            metal_rt_shutdown(&st.mtl)
+            return GPU_SEL_NONE
+        }
+        st.backend = GPU_BACKEND_METAL
+        st.valid = 1
+        st.lim_grid_x = 0xFFFFFFFFu32
+        st.lim_grid_y = 0xFFFFFFFFu32
+        st.lim_grid_z = 0xFFFFFFFFu32
+        st.info.backend = GPU_BACKEND_METAL as i32
+        st.info.api_major = 3i32
+        st.info.api_minor = 2i32
+        st.info.sg_size = 32i32
+        st.info.min_sg_size = 32i32
+        st.info.max_sg_size = 32i32
+        st.info.max_wg_x = 1024i32
+        st.info.max_wg_y = 1024i32
+        st.info.max_wg_z = 1024i32
+        st.info.max_wg_invocations = 1024i32
+        var tg_mem = metal_rt_max_threadgroup_mem(&st.mtl)
+        if tg_mem == 0u64 { tg_mem = 32768u64 }
+        if tg_mem > 0x7FFFFFFFu64 { tg_mem = 0x7FFFFFFFu64 }
+        st.info.lds_bytes = tg_mem as i32
+        st.info.cap_lo = GPU_CAP_LO_F16 | GPU_CAP_LO_I64 | GPU_CAP_LO_I16 | GPU_CAP_LO_I8 |
+                          GPU_CAP_LO_INT_DOT_4X8 | GPU_CAP_LO_BDA_64 |
+                          GPU_CAP_LO_ATOMIC_F32_GLOBAL_NORTN | GPU_CAP_LO_ATOMIC_F32_GLOBAL_RTN |
+                          GPU_CAP_LO_SUBGROUP_BASIC | GPU_CAP_LO_SUBGROUP_VOTE |
+                          GPU_CAP_LO_SUBGROUP_ARITH | GPU_CAP_LO_SUBGROUP_BALLOT |
+                          GPU_CAP_LO_SUBGROUP_SHUFFLE | GPU_CAP_LO_SUBGROUP_SHUFFLE_REL |
+                          GPU_CAP_LO_SUBGROUP_QUAD | GPU_CAP_LO_WAVE32
+        st.info.cap_hi = 0u64
+        return GPU_SEL_OPEN
+    }
+}
+
+@allow(mem_all)
+fn gpu_mtl_select_and_load(
+    st: *GpuRtState, bundle: *const u8, kid: i64,
+    out_pso: **void, out_meta: **const u8
+) -> i64 {
+    var fi: i64 = 0
+    while fi < st.mtl_fn_cnt {
+        if st.mtl_fns[fi].bundle == bundle && st.mtl_fns[fi].kid == kid {
+            *out_pso = st.mtl_fns[fi].pso
+            *out_meta = st.mtl_fns[fi].meta
+            return GPU_OK
+        }
+        fi += 1
+    }
+    let meta = gpu_mtl_find_meta(bundle, kid, 32)
+    if meta == null {
+        let sk = gpu_bundle_find_skip(bundle, kid, GPU_BACKEND_METAL, 32)
+        if sk != null { gpu_rt_report_skipped(st, bundle, kid, sk) }
+        return GPU_ERR_UNSUPPORTED
+    }
+    let k_cnt    = gpu_rd32(bundle, 12) as i64
+    let m_cnt    = gpu_rd32(bundle, 20) as i64
+    let btbl_off = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
+    let blob_idx = gpu_rd32(meta, 12) as i64
+    let data_off = gpu_rd64(bundle, btbl_off + blob_idx * 16) as i64
+    var data_len = gpu_rd64(bundle, btbl_off + blob_idx * 16 + 8) as i64
+    if data_len <= 0 { return GPU_ERR_LAUNCH }
+    let src = bundle + data_off
+    if src[data_len - 1] == 0u8 { data_len -= 1 }
+    let sym_off = gpu_rd32(meta, 44) as i64
+    let sym = bundle + sym_off
+
+    var lib: *void = null as *void
+    var pso: *void = null as *void
+    if metal_rt_compile_msl(&st.mtl, src, data_len, sym, &lib, &pso) != METAL_RT_OK {
+        return GPU_ERR_LAUNCH
+    }
+    if st.mtl_fn_cnt < GPU_MTL_FN_CAP {
+        let slot = st.mtl_fn_cnt
+        st.mtl_fn_cnt += 1
+        st.mtl_fns[slot].bundle = bundle
+        st.mtl_fns[slot].kid = kid
+        st.mtl_fns[slot].lib = lib
+        st.mtl_fns[slot].pso = pso
+        st.mtl_fns[slot].meta = meta
+    }
+    *out_pso = pso
+    *out_meta = meta
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_mtl_release_cmd(st: *GpuRtState, s: *GpuSubmission) {
+    if s.mtl_cmd != null {
+        metal_rt_release_obj(&st.mtl, s.mtl_cmd)
+        s.mtl_cmd = null as *void
+    }
+    if s.mtl_args_buf != null {
+        metal_rt_release_obj(&st.mtl, s.mtl_args_buf)
+        s.mtl_args_buf = null as *void
+    }
+    if s.mtl_trap_buf != null {
+        metal_rt_release_obj(&st.mtl, s.mtl_trap_buf)
+        s.mtl_trap_buf = null as *void
+    }
+}
+
+@allow(mem_all)
+fn gpu_mtl_launch(
+    st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg,
+    bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64
+) -> i64 {
+    if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
+    var pso: *void = null as *void
+    var meta: *const u8 = null as *const u8
+    let lrc = gpu_mtl_select_and_load(st, bundle, kid, &pso, &meta)
+    if lrc != GPU_OK { return lrc }
+
+    let arg_bytes = gpu_rd32(meta, 16) as i64
+    let static_lds = gpu_rd32(meta, 64) as u64
+    var geom: GpuGeom
+    let grc = gpu_rt_resolve_geometry(st, bundle, kid, meta, cfg, &geom)
+    if grc != GPU_OK { return grc }
+    let lim_rc = gpu_rt_check_limits(st, bundle, kid, meta, &geom, static_lds, cfg.shared_bytes as u64, gpu_rd32(meta, 52), 0u64)
+    if lim_rc != GPU_OK { return lim_rc }
+
+    var copy_len = arg_bytes
+    if args_len < copy_len { copy_len = args_len }
+    if copy_len < 0 { copy_len = 0 }
+    let q = st.streams[s.stream].native as *void
+    let grid = MTLSize { width: geom.gx as u64, height: geom.gy as u64, depth: geom.gz as u64 }
+    let wg   = MTLSize { width: geom.wx as u64, height: geom.wy as u64, depth: geom.wz as u64 }
+    let rc = metal_rt_submit_async(&st.mtl, q, pso, args_ptr, copy_len as u64, grid, wg,
+                                   &s.mtl_cmd, &s.mtl_args_buf, &s.mtl_trap_buf)
+    if rc != METAL_RT_OK { return GPU_ERR_LAUNCH }
+    return GPU_OK
+}
+
 @allow(mem_all)
 fn gpu_sel_device(
     st: *GpuRtState, backend: i64, ordinal: i64, bundle: *const u8,
@@ -5643,6 +5867,7 @@ fn gpu_sel_device(
     gpu_zero(st as *u8, sizeof(GpuRtState))
     if backend == GPU_SEL_BE_AMD { return gpu_hsa_init(st, ordinal, bundle, min_cov, dbg, probe) == GPU_SEL_OPEN }
     if backend == GPU_SEL_BE_NVIDIA { return gpu_cuda_init(st, ordinal, bundle, dbg, probe) == GPU_SEL_OPEN }
+    if backend == GPU_SEL_BE_METAL { return gpu_mtl_init(st, ordinal, bundle, dbg, probe) == GPU_SEL_OPEN }
     let want_cpu = (backend == GPU_SEL_BE_LAVAPIPE) as i64
     return gpu_vk_init(st, want_cpu, ordinal, validate, bundle, probe)
 }
@@ -5669,13 +5894,13 @@ fn gpu_enumerate(st: *GpuRtState, dev_idx: i64) -> i64 {
     if bundle != null && !gpu_bundle_valid(bundle, gpu_rd64(bundle, 24) as i64) { bundle = null as *const u8 }
 
     let env_be = gpu_getenv("FICSH_GPU_BACKEND")
-    var p_be: [16]i64
-    var p_cov: [16]i64
+    var p_be: [24]i64
+    var p_cov: [24]i64
     let n = gpu_sel_plan(bundle, env_be, &p_be[0], &p_cov[0])
     if n < 0 {
         gpu_eprint("[ficsh-gpu] FICSH_GPU_BACKEND='")
         gpu_eprint(env_be)
-        gpu_eprint("' is not valid: expected auto, or one or more of amd, nvidia, vulkan, lavapipe separated by commas\n")
+        gpu_eprint("' is not valid: expected auto, or one or more of amd, nvidia, vulkan, lavapipe, metal separated by commas\n")
         return 0
     }
 
@@ -5768,6 +5993,7 @@ fn gpu_init(dev_idx: i64) -> @acquire_res("gpu_device", fail=false) GpuDevice {
     if st.backend == GPU_BACKEND_AMD { st.streams[0].native = st.hsa_queue as u64 }
     if st.backend == GPU_BACKEND_NVIDIA { st.streams[0].native = st.cu_stream }
     if st.backend == GPU_BACKEND_VULKAN { st.streams[0].native = st.vk_q }
+    if st.backend == GPU_BACKEND_METAL { st.streams[0].native = st.mtl.queue as u64 }
     d.state = st as *u8
     d.backend = st.backend
     return d
@@ -5784,6 +6010,7 @@ fn gpu_backend_name(@use_res("gpu_device") dev: *const GpuDevice) -> *const u8 {
     let st = dev.state as *const GpuRtState
     if st.backend == GPU_BACKEND_AMD { return "amd" }
     if st.backend == GPU_BACKEND_NVIDIA { return "nvidia" }
+    if st.backend == GPU_BACKEND_METAL { return "metal" }
     if st.backend == GPU_BACKEND_VULKAN {
         if st.vk_is_cpu != 0 { return "lavapipe" }
         return "vulkan"
@@ -5841,6 +6068,22 @@ fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
                 let wait = st.hsa_signal_wait_scacquire as extern fn(u64, i32, i64, u64, i32) -> i64
                 if wait(s.hsa_signal, 0i32, 0, 0u64, 1i32) == 0 { return GPU_OK }
             }
+        } else if st.backend == GPU_BACKEND_METAL {
+            if s.mtl_cmd == null { return GPU_OK }
+            let mst = metal_rt_cmd_status(&st.mtl, s.mtl_cmd)
+            if mst == 4u64 {
+                let tp = metal_rt_contents(&st.mtl, s.mtl_trap_buf)
+                if tp != null {
+                    gpu_memcpy(&s.cu_rec[0], tp, 64)
+                    s.trap = &s.cu_rec[0]
+                }
+                gpu_mtl_release_cmd(st, s)
+                return GPU_OK
+            }
+            if mst >= 5u64 {
+                gpu_mtl_release_cmd(st, s)
+                return GPU_ERR_LAUNCH
+            }
         } else {
             if s.default_stream { return gpu_cuda_wait_stream(st, s, 0u64, poll) }
             if s.whole { return gpu_cuda_wait_stream(st, s, st.streams[s.stream].native, poll) }
@@ -5862,6 +6105,7 @@ fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *con
         var tag = gpu_rt_backend_tag(st)
         if st.backend == GPU_BACKEND_AMD { tag = &st.hsa_tag[0] }
         if st.backend == GPU_BACKEND_NVIDIA { tag = "nvidia-cuda" }
+        if st.backend == GPU_BACKEND_METAL { tag = "metal" }
         gpu_print_trap_fields(s.trap, tag, st.backend == GPU_BACKEND_VULKAN)
         if s.line > 0 {
             gpu_eprint(" kernel="); gpu_eprint_kernel_name(s.bundle, s.kid)
@@ -5967,6 +6211,9 @@ fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) ->
     s.whole = false
     s.default_stream = false
     s.readback = false
+    s.mtl_cmd = null as *void
+    s.mtl_args_buf = null as *void
+    s.mtl_trap_buf = null as *void
     *out = s
     return GPU_OK
 }
@@ -6022,6 +6269,10 @@ fn gpu_queue_create(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
         if create(st.hsa_gpu_agent, gpu_rd32(st.hsa_queue, 24), 0i32, gpu_hsa_queue_err_cb as *void,
                   st as *void, ~0u32, ~0u32, &h) != 0 { return q }
         stream.native = h as u64
+    } else if st.backend == GPU_BACKEND_METAL {
+        let mq = metal_rt_new_queue(&st.mtl)
+        if mq == null { return q }
+        stream.native = mq as u64
     } else {
         stream.native = st.vk_q
         if st.streams[0].sem != 0u64 {
@@ -6098,6 +6349,8 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
                     let destroy = st.hsa_signal_destroy as extern fn(u64) -> i32
                     destroy(s.hsa_signal)
                 }
+            } else if st.backend == GPU_BACKEND_METAL {
+                gpu_mtl_release_cmd(st, s)
             }
         }
     }
@@ -6108,6 +6361,8 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         } else if st.backend == GPU_BACKEND_AMD {
             let destroy = st.hsa_queue_destroy as extern fn(*u8) -> i32
             destroy(st.streams[i].native as *u8)
+        } else if st.backend == GPU_BACKEND_METAL && st.streams[i].native != 0u64 {
+            metal_rt_release_obj(&st.mtl, st.streams[i].native as *void)
         }
     }
     if st.backend == GPU_BACKEND_VULKAN {
@@ -6145,6 +6400,15 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         if st.hsa_trap_ptr != null { fn_free(st.hsa_trap_ptr) }
         if st.hsa_queue != null { fn_qd(st.hsa_queue) }
         fn_shut()
+    } else if st.backend == GPU_BACKEND_METAL {
+        var mi: i64 = 0
+        while mi < st.mtl_fn_cnt {
+            metal_rt_release_obj(&st.mtl, st.mtl_fns[mi].pso)
+            metal_rt_release_obj(&st.mtl, st.mtl_fns[mi].lib)
+            mi += 1
+        }
+        st.mtl_fn_cnt = 0
+        metal_rt_shutdown(&st.mtl)
     }
 
     if st.slots != null { os_munmap_aligned(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission), null as *u8) }
@@ -6204,11 +6468,24 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> @acquire_
         var dptr: u64 = 0u64
         if fn_ma(&dptr, blen as u64) != 0 || dptr == 0u64 { return b }
         b.dev_addr = dptr
+    } else if st.backend == GPU_BACKEND_METAL {
+        var mbuf: *void = null as *void
+        var gaddr: u64 = 0u64
+        if metal_rt_alloc(&st.mtl, blen as u64, &mbuf, &gaddr) != METAL_RT_OK { return b }
+        b.dev_addr = gaddr
+        b.vk_buf = mbuf as u64
+        if gpu_vk_buf_register(st, b.dev_addr, b.vk_buf, blen) != GPU_OK {
+            metal_rt_free(&st.mtl, mbuf)
+            b.vk_buf = 0u64
+            b.dev_addr = 0u64
+            return b
+        }
     } else {
         return b
     }
 
-    if st.backend != GPU_BACKEND_VULKAN && gpu_vk_buf_register(st, b.dev_addr, 0u64, blen) != GPU_OK {
+    if st.backend != GPU_BACKEND_VULKAN && st.backend != GPU_BACKEND_METAL &&
+       gpu_vk_buf_register(st, b.dev_addr, 0u64, blen) != GPU_OK {
         if st.backend == GPU_BACKEND_AMD {
             let fn_free = st.hsa_amd_memory_pool_free as extern fn(*u8) -> i32
             fn_free(b.dev_addr as *u8)
@@ -6251,6 +6528,10 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, @release_res("gpu_buffer"
         if buf.dev_addr != 0u64 {
             let fn_mf = st.cu_MemFree as extern fn(u64) -> i32
             fn_mf(buf.dev_addr)
+        }
+    } else if st.backend == GPU_BACKEND_METAL {
+        if buf.vk_buf != 0u64 {
+            metal_rt_free(&st.mtl, buf.vk_buf as *void)
         }
     }
     buf.handle = 0u64
@@ -6328,6 +6609,27 @@ fn gpu_submit_copy(st: *GpuRtState, s: *GpuSubmission, addr: u64, vk_buf: u64,
             }
             if gpu_cuda_null_barrier(st, s, addr) != GPU_OK { return GPU_ERR_LAUNCH }
         }
+    } else if st.backend == GPU_BACKEND_METAL {
+        let stream = &st.streams[s.stream]
+        for seq in (stream.observed + 1u64) as i64..(stream.issued + 1u64) as i64 {
+            for i in 0..GPU_ASYNC_SLOTS {
+                let p = &st.slots[i]
+                if p.stream == s.stream && (p.ticket & GPU_SEQ_MASK) == seq as u64 {
+                    if gpu_hw_wait(st, p, false) != GPU_OK { return GPU_ERR_LAUNCH }
+                    break
+                }
+            }
+        }
+        let cp = metal_rt_contents(&st.mtl, vk_buf as *void)
+        if cp == null { return GPU_ERR_COPY }
+        if download {
+            gpu_memcpy(dst, cp, n)
+        } else {
+            gpu_memcpy(cp, src, n)
+        }
+        s.host_dst = null as *u8
+        s.nbytes = 0
+        return GPU_OK
     } else { return GPU_ERR_UNSUPPORTED }
     s.host_dst = dst
     s.nbytes = n
@@ -6448,6 +6750,8 @@ fn gpu_launch_impl(q: *GpuQueue, cfg: *const GpuLaunchCfg, bundle: *const u8, bl
         rc = gpu_hsa_launch(st, s, cfg, bundle, blen, kid, args, alen)
     } else if st.backend == GPU_BACKEND_NVIDIA {
         rc = gpu_cuda_launch(st, s, cfg, bundle, blen, kid, args, alen)
+    } else if st.backend == GPU_BACKEND_METAL {
+        rc = gpu_mtl_launch(st, s, cfg, bundle, blen, kid, args, alen)
     }
     if rc != GPU_OK { return rc }
     gpu_publish(st, s)
@@ -6500,7 +6804,7 @@ fn gpu_device_caps(@use_res("gpu_device") dev: *GpuDevice, out: *GpuDeviceCaps) 
         out.cap_hi      = st.vk_caps_hi
         return GPU_OK
     }
-    if st.backend == GPU_BACKEND_AMD {
+    if st.backend == GPU_BACKEND_AMD || st.backend == GPU_BACKEND_METAL {
         return GPU_OK
     }
     if st.backend == GPU_BACKEND_NVIDIA {

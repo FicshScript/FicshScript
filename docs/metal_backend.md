@@ -54,9 +54,12 @@ Each kernel has the shape:
 - `@shared` storage is a `threadgroup uchar[]` array; private slots are one
   `thread uchar[]` array per thread. Shared and private slots use the same
   alignment/size layout the limit checker validates.
-- Control flow is emitted as a structured `while (true) switch (__pc)` state
-  machine with parallel-copy phi temporaries. This avoids `goto`, which MSL does
-  not support, and keeps the source easy for offline tools to parse.
+- Control flow is emitted as structured MSL (`if`/`else`, `while (true)` with
+  `break`/`continue`) derived from `CfgSelMerge` and `CfgLoopMerge`, so SIMT
+  lanes naturally reconverge before barriers and SIMD-group collectives on real
+  GPU hardware. A `while (true) switch (__pc)` state machine with parallel-copy
+  phi temporaries is retained only as an atomic fallback for unexpected CFG
+  shapes.
 - Memory accesses are byte-addressed little-endian helpers inlined as byte
   loads/stores. This handles packed/unaligned layouts without relying on typed
   pointer alignment, and maps directly to the GPU IR's byte-pointer arithmetic.
@@ -118,11 +121,31 @@ Documented exclusions (compile-time diagnostics, or target skip through
   rounding differences, so Metal cannot claim the same IEEE denormal guarantees
   as AMD/NVIDIA.
 
-A host runtime using `MTLDevice`/Objective-C is **not implemented in this
-milestone**; `std.gpu` does not yet select backend 6 at runtime. The bundle and
-ABI are shaped for it (`MTLDevice newLibraryWithSource:options:error:`,
-`MTLCommandBuffer` polling without blocks, staging blits, `gpuAddress` + buffer
-residency declarations).
+On macOS, `std.gpu` integrates `std.metal_rt` as backend `6` (`metal`):
+`--gpu=metal` bundles MSL modules, `std.gpu` prefers Metal over MoltenVK when
+Metal code is explicitly bundled (`FICSH_GPU_BACKEND=metal` also works), and
+`@gpu_launch` / `@gpu_launch_async` / `gpu_queue_create` / `gpu_alloc` /
+`gpu_upload` / `gpu_download` execute via `MTLResourceStorageModeShared`,
+`gpuAddress()`, `useResource:usage:`, `setFastMathEnabled:NO`, and non-block
+`MTLCommandBuffer.status` polling.
+
+## Live verification (L3 — `metal:3.2` compute)
+
+`metal:3.2` is attested at **L3** for compute in
+[docs/attestations/metal_ci_2026-12-18.json](attestations/metal_ci_2026-12-18.json)
+from GitHub Actions run `50387760399` (`f7fba4e`, macOS 26.7.3 / `25G342`,
+`Apple Paravirtual device`):
+
+- All **16/16** `metal:3.2` fixtures (compute, graphics, mesh/object) compiled
+  through `xcrun -sdk macosx metal` → `.air` → `.metallib`.
+- `msl41/ordered/ko.metal` was skipped because `-std=metal4.1` is unavailable in
+  Xcode on that runner; `metal:4.1` remains **L2**.
+- **7/7** live compute kernels passed via zero-SDK `std.metal_rt`
+  (`saxpy`, `histogram`, `shared_reverse`, `subgroup`, `trap_barrier`,
+  `subgroup_wide`, `coop_mma`).
+
+Note that Apple Silicon and Intel discrete hardware, real weak-memory timing,
+and denormal behavior beyond the paravirtualized runner remain unverified.
 
 ## Offline verification (L2)
 
@@ -230,8 +253,11 @@ Remaining items outside offline MSL L2:
    `@mesh` vertex/primitive caps, blending/stencil state descriptors, and ray
    tracing.
 3. **Host runtime & L3 hardware validation**: `std.gpu` Objective-C/Metal HAL
-   (render/compute pipelines, passes, draws, interop) and live testing on macOS.
+   now covers compute (`GPU_BACKEND_METAL = 6` via `std.metal_rt`); render-pass
+   HAL integration and live Apple Silicon / Intel discrete hardware tests remain
+   follow-on.
 4. **Cross-backend graphics**: Vulkan SPIR-V / other backend graphics stage lowering.
 
-This document tracks the offline-verified (L2) compute + graphics MSL backend;
-runtime execution and L3 hardware validation remain pending.
+This document tracks the Metal MSL backend: `metal:3.2` is L3-attested for
+compute (and `.metallib` compile-verified for graphics/mesh/object) via CI on
+`Apple Paravirtual device`; `metal:4.1` remains L2 offline-verified.
