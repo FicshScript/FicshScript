@@ -398,18 +398,17 @@ def test_graphics() -> None:
     tampered_cases = [
         ("missing_pos_attr", tri_msl.replace("float4 position [[position]];", "float4 position;"), "must carry [[position]]"),
         ("wrong_stage_meta", tri_msl.replace("stage=2", "stage=3", 1), "does not match [[vertex]]"),
-        ("fs_barrier", tri_msl.replace("[[fragment]] __ficsh_fs_out ficsh_k_fs_tri(", "[[fragment]] __ficsh_fs_out ficsh_k_fs_tri(").replace(
-            "case 1u: {", "case 1u: { threadgroup_barrier(mem_flags::mem_threadgroup);", 1
-        ), "not available in [[fragment]]"),
     ]
     # Inject barrier into fragment body specifically, not vertex body.
     frag_idx = tri_msl.find("[[fragment]]")
-    frag_case = tri_msl.find("case 1u: {", frag_idx)
-    tampered_cases[2] = (
+    frag_anchor = tri_msl.find("float __f = 0.0f;", frag_idx)
+    assert frag_anchor >= 0, "expected fragment body anchor"
+    frag_ins = frag_anchor + len("float __f = 0.0f;")
+    tampered_cases.append((
         "fs_barrier",
-        tri_msl[:frag_case + len("case 1u: {")] + " threadgroup_barrier(mem_flags::mem_threadgroup);" + tri_msl[frag_case + len("case 1u: {"):],
+        tri_msl[:frag_ins] + " threadgroup_barrier(mem_flags::mem_threadgroup);" + tri_msl[frag_ins:],
         "not available in [[fragment]]",
-    )
+    ))
     for tname, tsrc, needle in tampered_cases:
         tp = WORK / f"{tname}.metal"
         tp.write_text(tsrc)
@@ -598,10 +597,13 @@ def test_graphics_advanced() -> None:
         if p.returncode == 0 or needle not in p.stderr:
             fail(f"negative case {fname} should fail with {needle!r}, got rc={p.returncode}: {p.stderr}")
 
+    vs_anchor = tv_msl.find("float __f = 0.0f;", tv_msl.find("[[vertex]]"))
+    assert vs_anchor >= 0, "expected vertex body anchor"
+    vs_ins = vs_anchor + len("float __f = 0.0f;")
     tamper_adv = [
         ("mismatch_flat", tv_msl.replace("float4 v1 [[user(loc1), flat]];", "float4 v1 [[user(loc1)]];", 1), "interpolation qualifier mismatch"),
         ("missing_vary", tv_msl.replace("    float4 v0 [[user(loc0)]];\n", "", 1), "has no matching output"),
-        ("vs_discard", tv_msl[:tv_msl.find("case 1u: {", tv_msl.find("[[vertex]]")) + len("case 1u: {")] + " discard_fragment();" + tv_msl[tv_msl.find("case 1u: {", tv_msl.find("[[vertex]]")) + len("case 1u: {"):], "discard_fragment() is only valid in [[fragment]]"),
+        ("vs_discard", tv_msl[:vs_ins] + " discard_fragment();" + tv_msl[vs_ins:], "discard_fragment() is only valid in [[fragment]]"),
     ]
     for tname, tsrc, needle in tamper_adv:
         tp = WORK / f"{tname}.metal"
