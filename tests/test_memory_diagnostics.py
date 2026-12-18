@@ -14,6 +14,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = Path(sys.argv.pop(1)).resolve()
+SYNC = "import std.sync\nfn main() -> i64 { return 0 }\n"
+SIZE = """import std.mem
+@inline(never) fn bytes(n: i64) -> i64 { return n * 24 }
+fn main(argc: i64, argv: **u8) -> i64 {
+    let p = heap_alloc(bytes(3))
+    if p == null { return 1 }
+    p[2] = 1u8
+    heap_free(p)
+    return 0
+}
+"""
 DISPATCH = """import std.mem
 fn drop(p: *u8) { heap_free(p) }
 fn keep(p: *u8) {}
@@ -54,6 +65,18 @@ class MemoryDiagnostics(unittest.TestCase):
     }
     apply(p, keep)""")
             self.build(mixed, *flags)
+
+    def test_report(self):
+        ds = self.build(SYNC, "--mem-report=all")
+        totals, = [d for d in ds if d.get("kind") == "proof_totals"]
+        self.assertEqual((totals["live_functions"], totals["live_zero_residual"],
+                          totals["live_checks"]), (1, 1, 0))
+        self.assertGreater(totals["functions"], 1)
+        ds = self.build(SIZE.replace("bytes(3)", "argc * 24"), "--mem-report=all")
+        totals, = [d for d in ds if d.get("kind") == "proof_totals"]
+        self.assertEqual(totals["live_overflow"], 1)
+        self.assertEqual(totals["live_checks"], sum(d["live"] for d in ds if d.get("kind") == "proof_missed"))
+        self.assertIn("MulOvfTrap", [d.get("check") for d in ds])
 
 
 if __name__ == "__main__":
