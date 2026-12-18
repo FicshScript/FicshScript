@@ -1,0 +1,775 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+
+const MA_SR_MAX_BLOCKS = 64
+const MA_SR_MAX_COST = 512
+const MA_SR_U64_I64MAX = 9223372036854775807u64
+const MA_SR_U64_I64MIN = 9223372036854775808u64
+
+fn ma_sr_flip(op: i64) -> i64 {
+    if op == IROp.SLt { return IROp.SGt }
+    if op == IROp.SLe { return IROp.SGe }
+    if op == IROp.SGt { return IROp.SLt }
+    if op == IROp.SGe { return IROp.SLe }
+    return -1
+}
+
+fn ma_sr_neg(op: i64) -> i64 {
+    if op == IROp.SLt { return IROp.SGe }
+    if op == IROp.SLe { return IROp.SGt }
+    if op == IROp.SGt { return IROp.SLe }
+    if op == IROp.SGe { return IROp.SLt }
+    return -1
+}
+
+fn ma_sr_cond_holds(op: i64, x: i64, c: i64) -> bool {
+    if op == IROp.SLt { return x < c }
+    if op == IROp.SLe { return x <= c }
+    if op == IROp.SGt { return x > c }
+    if op == IROp.SGe { return x >= c }
+    return false
+}
+
+fn ma_sr_find_def(bs: i64, be: i64, use_i: i64, base: *IRInst, v: i64, out_idx: *i64) -> i64 {
+    if v < 0 || bs < 0 || be <= bs || use_i <= bs || use_i > be { return 0 }
+    var cnt: i64 = 0
+    var idx: i64 = -1
+    var i = bs
+    while i < be {
+        let ins = &base[i]
+        if ins.op != IROp.Label && ins.op != IROp.Nop && ins.dst == v {
+            cnt += 1
+            idx = i
+        }
+        i += 1
+    }
+    if cnt != 1 || idx < bs || idx >= use_i { return 0 }
+    out_idx[0] = idx
+    return 1
+}
+
+fn ma_sr_const_def(bs: i64, be: i64, use_i: i64, base: *IRInst, v: i64, out_val: *i64) -> i64 {
+    var di: i64 = -1
+    if ma_sr_find_def(bs, be, use_i, base, v, &di) == 0 { return 0 }
+    let ins = &base[di]
+    if ins.op != IROp.ConstI || ins.tid != TID_I64 { return 0 }
+    out_val[0] = ins.imm
+    return 1
+}
+
+fn ma_sr_slot_ok(ctx: *AuditFnCtx, sl: i64) -> i64 {
+    if sl < 0 || sl >= ctx.scnt { return 0 }
+    if ctx.sstart < 0 || ctx.sstart + sl >= g_all_slot_cnt { return 0 }
+    let s = &g_all_slots[ctx.sstart + sl]
+    if s.type_id != TID_I64 { return 0 }
+    if s.is_param != 0 || s.addr_taken != 0 || s.is_shared != 0 { return 0 }
+    return 1
+}
+
+fn ma_sr_lookup(psl: *i64, pval: *i64, cnt: i64, sl: i64, out_val: *i64) -> i64 {
+    var i: i64 = 0
+    while i < cnt {
+        if psl[i] == sl {
+            out_val[0] = pval[i]
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn ma_sr_operand_kind(ctx: *AuditFnCtx, cells: i64, base: *IRInst, bs: i64, be: i64, use_i: i64,
+                      v: i64, s0: i64, s1: i64, psl: *i64, pval: *i64, pcnt: i64,
+                      out_kind: *i64, out_val: *i64, out_idx: *i64) -> i64 {
+    var di: i64 = -1
+    if ma_sr_find_def(bs, be, use_i, base, v, &di) == 0 { return 0 }
+    let ins = &base[di]
+    if ins.op == IROp.ConstI {
+        if ins.tid != TID_I64 { return 0 }
+        out_kind[0] = 2
+        out_val[0] = ins.imm
+        out_idx[0] = di
+        return 1
+    }
+    if ins.op == IROp.SlotLoad {
+        if ins.tid != TID_I64 || ins.imm < 0 || ins.imm >= cells { return 0 }
+        if ins.imm == s0 || ins.imm == s1 {
+            out_kind[0] = 1
+            out_val[0] = ins.imm
+            out_idx[0] = di
+            return 1
+        }
+        if ins.imm < ctx.scnt && ma_sr_slot_ok(ctx, ins.imm) == 0 { return 0 }
+        var bv: i64 = 0
+        if ma_sr_lookup(psl, pval, pcnt, ins.imm, &bv) == 0 { return 0 }
+        out_kind[0] = 2
+        out_val[0] = bv
+        out_idx[0] = di
+        return 1
+    }
+    return 0
+}
+
+// Compute the iteration count with unsigned distances so crossing zero
+// cannot overflow the calculation. Also prove the final induction update
+// fits, including when a non-unit step passes the bound.
+fn ma_sr_trips(op: i64, i0: i64, c: i64, di: i64, out_trips: *i64) -> i64 {
+    if !ma_sr_cond_holds(op, i0, c) {
+        out_trips[0] = 0
+        return 1
+    }
+    let increasing = (op == IROp.SLt || op == IROp.SLe)
+    var step_u: u64 = 0u64
+    if increasing {
+        if di <= 0 { return 0 }
+        step_u = di as u64
+    } else {
+        if di >= 0 { return 0 }
+        step_u = 0u64 - (di as u64)
+    }
+    if step_u == 0u64 { return 0 }
+    var d: u64 = 0u64
+    if increasing {
+        d = (c as u64) - (i0 as u64)
+    } else {
+        d = (i0 as u64) - (c as u64)
+    }
+    var trips_u: u64 = 0u64
+    if op == IROp.SLt || op == IROp.SGt {
+        if d == 0u64 { return 0 }
+        var q: u64 = d / step_u
+        let r: u64 = d % step_u
+        if r != 0u64 {
+            if q >= MA_SR_U64_I64MAX { return 0 }
+            q += 1u64
+        }
+        trips_u = q
+    } else {
+        var q: u64 = d / step_u
+        if q >= MA_SR_U64_I64MAX { return 0 }
+        q += 1u64
+        trips_u = q
+    }
+    if trips_u == 0u64 || trips_u > MA_SR_U64_I64MAX { return 0 }
+    if increasing {
+        let avail: u64 = MA_SR_U64_I64MAX - (i0 as u64)
+        if trips_u > avail / step_u { return 0 }
+    } else {
+        let avail: u64 = (i0 as u64) - MA_SR_U64_I64MIN
+        if trips_u > avail / step_u { return 0 }
+    }
+    out_trips[0] = trips_u as i64
+    return 1
+}
+
+// Recognize a straight-line constant entry, one counted loop with exactly
+// two additive updates and its sole exit. Return 0 for unknown, 1 for an
+// exact size, 2 for a definite arithmetic overflow at the size consumer.
+// With a constant delta the accumulator is monotone. The distance to its
+// signed limit bounds every intermediate update, even for very long loops.
+fn ma_sr_analyze(ctx: *AuditFnCtx, base: *IRInst, cells: i64, b: i64, k: i64, size_v: i64, acnt: i64, out_val: *i64) -> i64 {
+    if b < 3 || ctx.blk_cnt > MA_SR_MAX_BLOCKS || b >= ctx.blk_cnt { return 0 }
+    if acnt < 1 || acnt > 2 { return 0 }
+    let bs = g_ma_blk_start[b]
+    let be = g_ma_blk_end[b]
+    if bs < 0 || be <= bs || k <= bs + acnt || k >= be || size_v < 0 { return 0 }
+    if ctx.fi < 0 || ctx.fi >= g_func_cnt { return 0 }
+
+    if g_funcs[ctx.fi].ir_count > MA_SR_MAX_COST { return 0 }
+
+    var cand: i64 = 1
+    var h: i64 = -1
+    var hcnt: i64 = 0
+    while cand < b - 1 {
+        if g_ma_succ0[cand] == b && g_ma_succ1[cand] == cand + 1 &&
+           g_ma_blk_end[cand] > g_ma_blk_start[cand] {
+            let li = &base[g_ma_blk_end[cand] - 1]
+            if li.op == IROp.BrZ || li.op == IROp.BrNZ {
+                hcnt += 1
+                h = cand
+            }
+        }
+        cand += 1
+    }
+    if hcnt != 1 { return 0 }
+
+    var p: i64 = 0
+    while p < h {
+        if g_ma_blk_start[p] >= g_ma_blk_end[p] { return 0 }
+        if g_ma_succ0[p] != p + 1 || g_ma_succ1[p] != -1 { return 0 }
+        let pli = &base[g_ma_blk_end[p] - 1]
+        if pli.op == IROp.Jmp || pli.op == IROp.BrZ || pli.op == IROp.BrNZ ||
+           pli.op == IROp.Ret || pli.op == IROp.Switch { return 0 }
+        p += 1
+    }
+
+    if h + 1 >= b || b - (h + 1) > 16 { return 0 }
+    var j: i64 = h + 1
+    while j < b {
+        if g_ma_blk_start[j] >= g_ma_blk_end[j] { return 0 }
+        if g_ma_succ1[j] != -1 { return 0 }
+        let li = &base[g_ma_blk_end[j] - 1]
+        if j < b - 1 {
+            if g_ma_succ0[j] != j + 1 { return 0 }
+            if li.op == IROp.Jmp || li.op == IROp.BrZ || li.op == IROp.BrNZ ||
+               li.op == IROp.Ret || li.op == IROp.Switch { return 0 }
+        } else {
+            if g_ma_succ0[j] != h { return 0 }
+            if li.op != IROp.Jmp { return 0 }
+        }
+        j += 1
+    }
+
+    let hbr = &base[g_ma_blk_end[h] - 1]
+    if hbr.op != IROp.BrZ && hbr.op != IROp.BrNZ { return 0 }
+    if hbr.imm < 0 || hbr.imm >= g_funcs[ctx.fi].label_count { return 0 }
+    if g_ma_lbl_blk[hbr.imm] != b { return 0 }
+    if hbr.tid != TID_BOOL { return 0 }
+
+    var j2: i64 = 0
+    while j2 < ctx.blk_cnt {
+        // Switch targets are not exhausted by the two successor slots.
+        if g_ma_blk_end[j2] <= g_ma_blk_start[j2] { return 0 }
+        if base[g_ma_blk_end[j2] - 1].op == IROp.Switch { return 0 }
+        let s0 = g_ma_succ0[j2]
+        let s1 = g_ma_succ1[j2]
+        if s0 >= 0 && s0 <= b {
+            var ok: bool = false
+            if j2 >= 0 && j2 < h && s0 == j2 + 1 { ok = true }
+            else if j2 == h && s0 == b { ok = true }
+            else if j2 > h && j2 < b - 1 && s0 == j2 + 1 { ok = true }
+            else if j2 == b - 1 && s0 == h { ok = true }
+            if !ok { return 0 }
+        }
+        if s1 >= 0 && s1 <= b {
+            var ok2: bool = false
+            if j2 == h && s1 == h + 1 { ok2 = true }
+            if !ok2 { return 0 }
+        }
+        j2 += 1
+    }
+
+    var cost: i64 = 0
+    var psl: [16]i64
+    var pval: [16]i64
+    var pcnt: i64 = 0
+    var s: i64 = 0
+    while s < h {
+        let pbs = g_ma_blk_start[s]
+        let pbe = g_ma_blk_end[s]
+        var i = pbs
+        while i < pbe {
+            cost += 1
+            if cost > MA_SR_MAX_COST { return 0 }
+            let ins = &base[i]
+            if ins.op == IROp.Nop || ins.op == IROp.Label {
+                i += 1
+                continue
+            }
+            if ins.op == IROp.ConstI {
+                if ins.tid != TID_I64 { return 0 }
+                i += 1
+                continue
+            }
+            if ins.op == IROp.SlotStore {
+                if ins.tid != TID_I64 || ins.imm < 0 || ins.imm >= cells { return 0 }
+                var cv: i64 = 0
+                if ma_sr_const_def(pbs, pbe, i, base, ins.a, &cv) == 0 { return 0 }
+                var q: i64 = 0
+                while q < pcnt {
+                    if psl[q] == ins.imm { return 0 }
+                    q += 1
+                }
+                if pcnt >= 16 { return 0 }
+                psl[pcnt] = ins.imm
+                pval[pcnt] = cv
+                pcnt += 1
+                i += 1
+                continue
+            }
+            return 0
+        }
+        s += 1
+    }
+
+    var upd_sl: [2]i64
+    var upd_step: [2]i64
+    var upd_add: [2]i64
+    var upd_load: [2]i64
+    var upd_const: [2]i64
+    var upd_store: [2]i64
+    var ucnt: i64 = 0
+    var bj: i64 = h + 1
+    while bj < b {
+        let bbs = g_ma_blk_start[bj]
+        let bbe = g_ma_blk_end[bj]
+        if bbe <= bbs { return 0 }
+        var i = bbs
+        while i < bbe {
+            cost += 1
+            if cost > MA_SR_MAX_COST { return 0 }
+            let ins = &base[i]
+            let op = ins.op
+            if op == IROp.Nop || op == IROp.Label {
+                i += 1
+                continue
+            }
+            if op == IROp.Jmp {
+                if i != bbe - 1 { return 0 }
+                i += 1
+                continue
+            }
+            if op == IROp.ConstI {
+                if ins.tid != TID_I64 { return 0 }
+                i += 1
+                continue
+            }
+            if op == IROp.SlotLoad {
+                if ins.tid != TID_I64 || ins.imm < 0 || ins.imm >= cells { return 0 }
+                i += 1
+                continue
+            }
+            if op == IROp.Add || op == IROp.Sub {
+                if ins.tid != TID_I64 { return 0 }
+                i += 1
+                continue
+            }
+            if op == IROp.SlotStore {
+                if ins.tid != TID_I64 || ins.imm < 0 || ins.imm >= cells { return 0 }
+                if ucnt >= 2 { return 0 }
+                var addi: i64 = -1
+                if ma_sr_find_def(bbs, bbe, i, base, ins.a, &addi) == 0 { return 0 }
+                let ains = &base[addi]
+                if (ains.op != IROp.Add && ains.op != IROp.Sub) || ains.tid != TID_I64 { return 0 }
+                var step: i64 = 0
+                var loadi: i64 = -1
+                var consti: i64 = -1
+                if ains.op == IROp.Add {
+                    var la: i64 = -1
+                    if ma_sr_find_def(bbs, bbe, addi, base, ains.a, &la) != 0 {
+                        let lins = &base[la]
+                        if lins.op == IROp.SlotLoad && lins.tid == TID_I64 && lins.imm == ins.imm {
+                            var cv: i64 = 0
+                            if ma_sr_const_def(bbs, bbe, addi, base, ains.b, &cv) != 0 {
+                                step = cv
+                                loadi = la
+                            }
+                        }
+                    }
+                    if loadi < 0 {
+                        var lb: i64 = -1
+                        if ma_sr_find_def(bbs, bbe, addi, base, ains.b, &lb) != 0 {
+                            let lins = &base[lb]
+                            if lins.op == IROp.SlotLoad && lins.tid == TID_I64 && lins.imm == ins.imm {
+                                var cv2: i64 = 0
+                                if ma_sr_const_def(bbs, bbe, addi, base, ains.a, &cv2) != 0 {
+                                    step = cv2
+                                    loadi = lb
+                                }
+                            }
+                        }
+                    }
+                    if loadi < 0 { return 0 }
+                    var da: i64 = -1
+                    var db: i64 = -1
+                    if ma_sr_find_def(bbs, bbe, addi, base, ains.a, &da) == 0 { return 0 }
+                    if ma_sr_find_def(bbs, bbe, addi, base, ains.b, &db) == 0 { return 0 }
+                    if da == loadi { consti = db }
+                    else if db == loadi { consti = da }
+                    else { return 0 }
+                    let dcin = &base[consti]
+                    if dcin.op != IROp.ConstI || dcin.tid != TID_I64 { return 0 }
+                } else {
+                    var la2: i64 = -1
+                    var lb2: i64 = -1
+                    if ma_sr_find_def(bbs, bbe, addi, base, ains.a, &la2) == 0 { return 0 }
+                    if ma_sr_find_def(bbs, bbe, addi, base, ains.b, &lb2) == 0 { return 0 }
+                    let lins2 = &base[la2]
+                    let cins2 = &base[lb2]
+                    if lins2.op != IROp.SlotLoad || lins2.tid != TID_I64 || lins2.imm != ins.imm { return 0 }
+                    if cins2.op != IROp.ConstI || cins2.tid != TID_I64 { return 0 }
+                    if cins2.imm == (-9223372036854775807 - 1) { return 0 }
+                    step = 0 - cins2.imm
+                    loadi = la2
+                    consti = lb2
+                }
+                if loadi < 0 || consti < 0 || addi < 0 { return 0 }
+                if ins.imm < ctx.scnt && ma_sr_slot_ok(ctx, ins.imm) == 0 { return 0 }
+                upd_sl[ucnt] = ins.imm
+                upd_step[ucnt] = step
+                upd_add[ucnt] = addi
+                upd_load[ucnt] = loadi
+                upd_const[ucnt] = consti
+                upd_store[ucnt] = i
+                ucnt += 1
+                i += 1
+                continue
+            }
+            return 0
+        }
+        bj += 1
+    }
+    if ucnt != 2 || upd_sl[0] == upd_sl[1] { return 0 }
+    if upd_add[0] == upd_add[1] || upd_load[0] == upd_load[1] { return 0 }
+
+    bj = h + 1
+    while bj < b {
+        let bbs = g_ma_blk_start[bj]
+        let bbe = g_ma_blk_end[bj]
+        var i = bbs
+        while i < bbe {
+            cost += 1
+            if cost > MA_SR_MAX_COST { return 0 }
+            let ins = &base[i]
+            let op = ins.op
+            if op == IROp.Nop || op == IROp.Label || op == IROp.Jmp {
+                i += 1
+                continue
+            }
+            var used: bool = false
+            var u: i64 = 0
+            while u < 2 {
+                if i == upd_add[u] || i == upd_load[u] || i == upd_const[u] || i == upd_store[u] {
+                    used = true
+                }
+                u += 1
+            }
+            if !used { return 0 }
+            i += 1
+        }
+        bj += 1
+    }
+
+    let hs = g_ma_blk_start[h]
+    let he = g_ma_blk_end[h]
+    if he - hs < 2 || he - hs > 32 { return 0 }
+    var cmp_i: i64 = -1
+    var i = hs
+    while i < he - 1 {
+        cost += 1
+        if cost > MA_SR_MAX_COST { return 0 }
+        let ins = &base[i]
+        let op = ins.op
+        if op == IROp.Nop || op == IROp.Label {
+            i += 1
+            continue
+        }
+        if op == IROp.ConstI {
+            if ins.tid != TID_I64 { return 0 }
+            i += 1
+            continue
+        }
+        if op == IROp.SlotLoad {
+            if ins.tid != TID_I64 || ins.imm < 0 || ins.imm >= cells { return 0 }
+            i += 1
+            continue
+        }
+        if op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe {
+            if cmp_i != -1 { return 0 }
+            if ins.dst != hbr.a || ins.tid != TID_BOOL { return 0 }
+            cmp_i = i
+            i += 1
+            continue
+        }
+        return 0
+    }
+    if cmp_i < 0 { return 0 }
+    i = hs
+    while i < he - 1 {
+        let ins = &base[i]
+        if i != cmp_i && ins.dst == hbr.a && ins.op != IROp.Label && ins.op != IROp.Nop {
+            return 0
+        }
+        i += 1
+    }
+    let cmp_ins = &base[cmp_i]
+    var opa_i: i64 = -1
+    var opb_i: i64 = -1
+    if ma_sr_find_def(hs, he, cmp_i, base, cmp_ins.a, &opa_i) == 0 { return 0 }
+    if ma_sr_find_def(hs, he, cmp_i, base, cmp_ins.b, &opb_i) == 0 { return 0 }
+    if opa_i == opb_i { return 0 }
+    var ka: i64 = 0
+    var va: i64 = 0
+    var kb: i64 = 0
+    var vb: i64 = 0
+    if ma_sr_operand_kind(ctx, cells, base, hs, he, cmp_i, cmp_ins.a,
+                          upd_sl[0], upd_sl[1], &psl[0], &pval[0], pcnt,
+                          &ka, &va, &opa_i) == 0 { return 0 }
+    if ma_sr_operand_kind(ctx, cells, base, hs, he, cmp_i, cmp_ins.b,
+                          upd_sl[0], upd_sl[1], &psl[0], &pval[0], pcnt,
+                          &kb, &vb, &opb_i) == 0 { return 0 }
+    if ka == kb { return 0 }
+    var ind_slot: i64 = 0
+    var bound: i64 = 0
+    var a_is_ind: bool = false
+    if ka == 1 && kb == 2 {
+        ind_slot = va
+        bound = vb
+        a_is_ind = true
+    } else if ka == 2 && kb == 1 {
+        ind_slot = vb
+        bound = va
+        a_is_ind = false
+    } else {
+        return 0
+    }
+    i = hs
+    while i < he - 1 {
+        if i != cmp_i && i != opa_i && i != opb_i {
+            let ins = &base[i]
+            if ins.op != IROp.Nop && ins.op != IROp.Label { return 0 }
+        }
+        i += 1
+    }
+    var rel = cmp_ins.op
+    if !a_is_ind { rel = ma_sr_flip(rel) }
+    if hbr.op == IROp.BrNZ { rel = ma_sr_neg(rel) }
+    if rel != IROp.SLt && rel != IROp.SLe && rel != IROp.SGt && rel != IROp.SGe { return 0 }
+
+    var acc_slot: i64 = 0
+    if upd_sl[0] == ind_slot { acc_slot = upd_sl[1] }
+    else if upd_sl[1] == ind_slot { acc_slot = upd_sl[0] }
+    else { return 0 }
+    // Both updated cells were already validated above, including any
+    // virtual slots introduced by the private-field view.
+    var ii: i64 = -1
+    var ai: i64 = -1
+    var u: i64 = 0
+    while u < 2 {
+        if upd_sl[u] == ind_slot { ii = u }
+        if upd_sl[u] == acc_slot { ai = u }
+        u += 1
+    }
+    if ii < 0 || ai < 0 { return 0 }
+    let di = upd_step[ii]
+    let da = upd_step[ai]
+    var i0: i64 = 0
+    var a0: i64 = 0
+    if ma_sr_lookup(&psl[0], &pval[0], pcnt, ind_slot, &i0) == 0 { return 0 }
+    if ma_sr_lookup(&psl[0], &pval[0], pcnt, acc_slot, &a0) == 0 { return 0 }
+
+    let producer_i = k - acnt - 1
+    if producer_i < bs { return 0 }
+    var argc_i: i64 = 0
+    var a = k - acnt
+    while a < k {
+        let ai_ins = &base[a]
+        if ai_ins.op != IROp.Arg { return 0 }
+        if ai_ins.a == size_v {
+            if ai_ins.tid != TID_I64 { return 0 }
+            argc_i += 1
+        }
+        a += 1
+    }
+    if argc_i != 1 { return 0 }
+    let prod = &base[producer_i]
+    if prod.dst != size_v || prod.tid != TID_I64 { return 0 }
+    var fit_footer: i64 = 0
+    var footer_c: i64 = 0
+    var used_l: i64 = -1
+    var used_c: i64 = -1
+    if prod.op == IROp.SlotLoad {
+        if prod.imm != acc_slot { return 0 }
+        used_l = producer_i
+    } else if prod.op == IROp.Add || prod.op == IROp.AddOvfTrap {
+        var da_i: i64 = -1
+        var db_i: i64 = -1
+        if ma_sr_find_def(bs, be, producer_i, base, prod.a, &da_i) == 0 { return 0 }
+        if ma_sr_find_def(bs, be, producer_i, base, prod.b, &db_i) == 0 { return 0 }
+        if da_i == db_i { return 0 }
+        let ia = &base[da_i]
+        let ib = &base[db_i]
+        if ia.op == IROp.SlotLoad && ia.tid == TID_I64 && ia.imm == acc_slot &&
+           ib.op == IROp.ConstI && ib.tid == TID_I64 {
+            used_l = da_i
+            used_c = db_i
+            footer_c = ib.imm
+            fit_footer = 1
+        } else if ib.op == IROp.SlotLoad && ib.tid == TID_I64 && ib.imm == acc_slot &&
+                  ia.op == IROp.ConstI && ia.tid == TID_I64 {
+            used_l = db_i
+            used_c = da_i
+            footer_c = ia.imm
+            fit_footer = 1
+        } else {
+            return 0
+        }
+    } else if prod.op == IROp.Sub || prod.op == IROp.SubOvfTrap {
+        var da_i: i64 = -1
+        var db_i: i64 = -1
+        if ma_sr_find_def(bs, be, producer_i, base, prod.a, &da_i) == 0 { return 0 }
+        if ma_sr_find_def(bs, be, producer_i, base, prod.b, &db_i) == 0 { return 0 }
+        if da_i == db_i { return 0 }
+        let ia = &base[da_i]
+        let ib = &base[db_i]
+        if ia.op != IROp.SlotLoad || ia.tid != TID_I64 || ia.imm != acc_slot { return 0 }
+        if ib.op != IROp.ConstI || ib.tid != TID_I64 { return 0 }
+        used_l = da_i
+        used_c = db_i
+        footer_c = ib.imm
+        fit_footer = 2
+    } else {
+        return 0
+    }
+    i = bs
+    while i < k {
+        cost += 1
+        if cost > MA_SR_MAX_COST { return 0 }
+        let ins = &base[i]
+        if ins.op == IROp.Nop || ins.op == IROp.Label {
+            i += 1
+            continue
+        }
+        if i == producer_i || i == used_l || i == used_c {
+            i += 1
+            continue
+        }
+        if i >= k - acnt && i < k && ins.op == IROp.Arg {
+            i += 1
+            continue
+        }
+        return 0
+    }
+
+    var trips: i64 = 0
+    if ma_sr_trips(rel, i0, bound, di, &trips) == 0 { return 0 }
+    var total: i64 = 0
+    var ovf: i64 = 0
+    if trips <= 0 || da == 0 {
+        total = a0
+    } else if da > 0 {
+        let trips_u: u64 = trips as u64
+        let da_u: u64 = da as u64
+        let avail: u64 = MA_SR_U64_I64MAX - (a0 as u64)
+        if trips_u > avail / da_u {
+            ovf = 1
+        } else {
+            let prod_u: u64 = trips_u * da_u
+            total = ((a0 as u64) + prod_u) as i64
+        }
+    } else {
+        let trips_u: u64 = trips as u64
+        let neg_u: u64 = 0u64 - (da as u64)
+        let avail: u64 = (a0 as u64) - MA_SR_U64_I64MIN
+        if trips_u > avail / neg_u {
+            ovf = 1
+        } else {
+            let prod_u: u64 = trips_u * neg_u
+            total = ((a0 as u64) - prod_u) as i64
+        }
+    }
+    if ovf != 0 { return 2 }
+    if fit_footer == 1 {
+        if ma_add_ovf(total, footer_c) { return 2 }
+        out_val[0] = total + footer_c
+        return 1
+    }
+    if fit_footer == 2 {
+        if ma_sub_ovf(total, footer_c) { return 2 }
+        out_val[0] = total - footer_c
+        return 1
+    }
+    out_val[0] = total
+    return 1
+}
+
+// A temporary view of a small function, never written back to g_ir. Flatten
+// one nonescaping local record of consecutive i64 fields into virtual slots.
+// The same CFG, trip count, overflow and footer rules then apply to both
+// scalar and field accumulators. Only allocate this scratch on a field hit.
+const MA_SR_VIEW_COUNT = 128
+
+@inline(never)
+fn ma_sr_fields(ctx: *AuditFnCtx, b: i64, k: i64, size_v: i64, acnt: i64, out_val: *i64) -> i64 {
+    let f = &g_funcs[ctx.fi]
+    if f.ir_count > MA_SR_VIEW_COUNT || f.vreg_count > MA_SR_VIEW_COUNT { return 0 }
+    let src = &g_ir[ctx.start]
+    var view: [MA_SR_VIEW_COUNT]IRInst
+    var offset: [MA_SR_VIEW_COUNT]i64     // byte displacement plus one, zero = not an address
+    var slot: i64 = -1
+    var fields: i64 = 0
+    mem_copy(&view[0] as *u8, src as *u8, f.ir_count * sizeof(IRInst))
+    // A single forward walk suffices for the permitted straight-line
+    // expressions. Reject reused vregs and all nonlocal address uses.
+    var defined: [MA_SR_VIEW_COUNT]bool
+    for i in 0..f.ir_count {
+        let p = &src[i]
+        let op = p.op
+        if op == IROp.Nop || op == IROp.Label { continue }
+        if p.dst >= 0 {
+            if p.dst >= f.vreg_count || defined[p.dst] { return 0 }
+            defined[p.dst] = true
+        }
+        var a: i64 = 0
+        if p.a >= 0 && p.a < f.vreg_count { a = offset[p.a] }
+        if p.b >= 0 && p.b < f.vreg_count && offset[p.b] != 0 { return 0 }
+        if p.sret >= 0 && p.sret < f.vreg_count && offset[p.sret] != 0 { return 0 }
+        if op == IROp.Asm || op == IROp.Switch { return 0 }
+        if op == IROp.LeaLocal {
+            if i >= k || p.dst < 0 || p.imm < 0 || p.imm >= ctx.scnt { return 0 }
+            if slot < 0 {
+                slot = p.imm
+                let sl = &g_all_slots[ctx.sstart + slot]
+                if sl.is_param != 0 || sl.is_shared != 0 { return 0 }
+                let t = &g_types[sl.type_id]
+                if t.kind != TypeKind.Struct { return 0 }
+                let st = &g_structs[t.count]
+                fields = st.field_count
+                if st.is_union != 0 || fields < 1 || fields > 16 || t.size != fields * 8 { return 0 }
+                for j in 0..fields {
+                    let member = &g_fields[st.field_start + j]
+                    if member.type_id != TID_I64 || member.offset != j * 8 { return 0 }
+                }
+            }
+            if slot != p.imm { return 0 }
+            offset[p.dst] = 1
+            view[i].op = IROp.Nop
+        } else if a != 0 {
+            if i >= k { return 0 }
+            if op == IROp.Add && type_is_ptr(p.tid) && p.dst >= 0 && i > 0 {
+                let c = &src[i - 1]
+                if c.op != IROp.ConstI || c.dst != p.b || c.tid != TID_I64 ||
+                   c.imm < 0 || c.imm > fields * 8 - a || c.imm % 8 != 0 { return 0 }
+                offset[p.dst] = a + c.imm
+                view[i - 1].op = IROp.Nop
+                view[i].op = IROp.Nop
+            } else if (op == IROp.Load || op == IROp.Store) && p.tid == TID_I64 {
+                if p.imm < 0 || p.imm > fields * 8 - a || p.imm % 8 != 0 { return 0 }
+                view[i].imm = ctx.scnt + (a - 1 + p.imm) / 8
+                if op == IROp.Load {
+                    view[i].op = IROp.SlotLoad
+                    view[i].a = -1
+                } else {
+                    view[i].op = IROp.SlotStore
+                    view[i].a = p.b
+                    view[i].b = -1
+                }
+            } else { return 0 }
+        } else if (op == IROp.SlotStore || op == IROp.SlotLoad) &&
+                  (p.imm < 0 || p.imm >= ctx.scnt || p.imm == slot) { return 0 }
+    }
+    if slot < 0 { return 0 }
+    return ma_sr_analyze(ctx, &view[0], ctx.scnt + fields, b, k, size_v, acnt, out_val)
+}
+
+fn ma_exact_size_recurrence(ctx: *AuditFnCtx, b: i64, k: i64, size_v: i64, acnt: i64, out_val: *i64) -> i64 {
+    if b < 3 || b >= ctx.blk_cnt || k <= acnt || g_funcs[ctx.fi].ir_count > MA_SR_MAX_COST { return 0 }
+    let src = &g_ir[ctx.start]
+    let prod = &src[k - acnt - 1]
+    if prod.op != IROp.Load {
+        let result = ma_sr_analyze(ctx, src, ctx.scnt, b, k, size_v, acnt, out_val)
+        if result != 0 || prod.op == IROp.SlotLoad { return result }
+    }
+    return ma_sr_fields(ctx, b, k, size_v, acnt, out_val)
+}

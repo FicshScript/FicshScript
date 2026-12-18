@@ -66,6 +66,8 @@ fn reserve(n: i64) -> *u8 {
 
 The proof applies only at this allocation. The allocator can still fail. Check its result before accessing the buffer. Taking the address of the count, changing it after the guard, or introducing an indirect call can leave the size unproven. An unproven size can produce `mem_alloc_overflow` under `--mem-strict-static`. A definite arithmetic overflow is an error in the default audit too.
 
+For small counted loops the audit also recognizes constant updates to private local records made entirely of signed `i64` fields. The accumulator and counter must be distinct, with one update each. Passing the record by address, taking a field alias, or changing its layout can make the result unknown.
+
 Checked runtime tiers also protect a loop accumulator used directly to compute an allocation size in supported single-exit counted loops. The trap applies to the update itself, including an intermediate overflow that would otherwise wrap back to a small final value. Extra control flow, aliasing or another use of the accumulator can prevent recognition. Ordinary wrapping arithmetic outside the recognized size computation keeps its usual behavior. `--memory=off` requests no runtime instrumentation.
 
 For a simple counted loop with a constant initial value and an invariant signed `i64` step parameter, the compiler can replace repeated additions with checked arithmetic for the final value. This requires that no intermediate value or final loop index is observable. An overflow still traps at the update line. A later adjustment, such as a footer, is checked separately. A checked calculation still costs runtime work.
