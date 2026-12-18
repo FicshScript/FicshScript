@@ -51,6 +51,21 @@ Warnings (branch-ambiguous or uncertain paths, such as freeing only inside one a
 - Suppress per-function diagnostics with `@allow(mem_...)` or per-build with `-Wno-mem-<cat>` / `--no-mem-warnings`.
 - Bypass the static auditor with `--no-mem-audit`.
 
+### Allocation-size arithmetic
+
+The audit can use both bounds of a signed `i64` argument when a private helper computes a size using up to eight additions, subtractions or multiplications by literals. The audit works back from the allocator limit and requires every intermediate result to fit. It also checks a single binary operation on two literal arguments. For example, the following guard proves that the argument of `heap_alloc` is between zero and the heap limit.
+
+```fsc
+import std.mem
+fn bytes(n: i64) -> i64 { return n * 24 }
+fn reserve(n: i64) -> *u8 {
+    if n < 0 || n > HEAP_MAX_ALLOC / 24 { return null }
+    return heap_alloc(bytes(n))
+}
+```
+
+The proof applies only at this allocation. The allocator can still fail. Check its result before accessing the buffer. Taking the address of the count, changing it after the guard, or introducing an indirect call can leave the size unproven. An unproven size can produce `mem_alloc_overflow` under `--mem-strict-static`. A definite arithmetic overflow is an error in the default audit too.
+
 ### Per-Function Audit Budget
 
 The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.

@@ -1,0 +1,297 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Bounded, consumer-local queries over private signed arithmetic helpers.
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+
+const MA_QUERY_MIN = -9223372036854775807 - 1
+const MA_QUERY_MAX = 9223372036854775807
+
+// An expression consisting of one input and up to eight operations with
+// constants. Stored outermost operation first. Reverse subtraction uses
+// the same opcode with the operand order recorded separately.
+struct MaSizeChain {
+    op: [8]i64,
+    rhs: [8]i64,
+    reverse: [8]bool,
+    count: i64,
+}
+
+fn ma_query_param(f: *FuncInfo, load: *IRInst) -> i64 {
+    if load.op != IROp.SlotLoad || load.tid != TID_I64 || load.dst < 0 ||
+       load.imm < 0 || load.imm >= f.slot_count || f.slot_start < 0 ||
+       f.slot_start + load.imm >= g_all_slot_cnt { return -1 }
+    let sl = &g_all_slots[f.slot_start + load.imm]
+    if sl.is_param == 0 || sl.type_id != TID_I64 || sl.is_shared != 0 || sl.addr_taken != 0 { return -1 }
+    return sl.param_idx
+}
+
+fn ma_query_eval(op: i64, x: i64, y: i64, out: *i64) -> i64 {
+    if op == IROp.Add {
+        if ma_add_ovf(x, y) { return 2 }
+        *out = x + y
+    } else if op == IROp.Sub {
+        if ma_sub_ovf(x, y) { return 2 }
+        *out = x - y
+    } else if op == IROp.Mul {
+        if ma_mul_ovf(x, y) { return 2 }
+        *out = x * y
+    } else { return 0 }
+    return 1
+}
+
+// Only accept two adjacent literal arguments and one binary expression.
+// Parameter order in the body can differ from the order at the call.
+fn ma_literal_pair(ctx: *AuditFnCtx, b: i64, k: i64, f: *FuncInfo, lo: *i64, hi: *i64) -> i64 {
+    let st = f.ir_start
+    if f.ir_count != 4 || st < 0 || st + 4 > g_ir_cnt || k < g_ma_blk_start[b] + 4 ||
+       f.param_start < 0 || f.param_start + 2 > g_fn_param_cnt { return 0 }
+    let base = ctx.start + k - 4
+    var args: [2]i64
+    var i: i64 = 0
+    while i < 2 {
+        let c = &g_ir[base + i]
+        let a = &g_ir[base + i + 2]
+        if g_fn_params[f.param_start + i].type_id != TID_I64 ||
+           c.op != IROp.ConstI || c.tid != TID_I64 || c.dst < 0 ||
+           a.op != IROp.Arg || a.tid != TID_I64 || a.a != c.dst || a.imm != i { return 0 }
+        args[i] = c.imm
+        i += 1
+    }
+    if g_ir[base].dst == g_ir[base + 1].dst { return 0 }
+    let a = &g_ir[st]
+    let bval = &g_ir[st + 1]
+    let op = &g_ir[st + 2]
+    let ret = &g_ir[st + 3]
+    let x = ma_query_param(f, a)
+    let y = ma_query_param(f, bval)
+    if x < 0 || x > 1 || y != 1 - x || a.dst == bval.dst ||
+       op.tid != TID_I64 || op.dst < 0 || op.dst == a.dst || op.dst == bval.dst ||
+       op.a != a.dst || op.b != bval.dst || ret.op != IROp.Ret ||
+       ret.tid != TID_I64 || ret.a != op.dst { return 0 }
+    let result = ma_query_eval(op.op, args[x], args[y], lo)
+    if result == 1 { *hi = *lo }
+    return result
+}
+
+// Require dense straight-line definitions and consume every instruction
+// exactly once. A rewrite, dead operation, repeated operand or extra effect
+// invalidates the match. Nothing is cached beyond this query.
+fn ma_size_chain(f: *FuncInfo, chain: *MaSizeChain) -> bool {
+    let st = f.ir_start
+    let n = f.ir_count - 1
+    let ret = &g_ir[st + n]
+    if ret.op != IROp.Ret || ret.tid != TID_I64 || ret.a != n - 1 { return false }
+    var v = ret.a
+    var seen: i64 = 0
+    chain.count = 0
+    while v >= 0 {
+        let p = &g_ir[st + v]
+        if p.dst != v || p.tid != TID_I64 || (seen & (1 << v)) != 0 { return false }
+        seen = seen | (1 << v)
+        if p.op == IROp.SlotLoad {
+            return seen == (1 << n) - 1 && ma_query_param(f, p) == 0
+        }
+        let i = chain.count
+        if i >= 8 || (p.op != IROp.Add && p.op != IROp.Sub && p.op != IROp.Mul) ||
+           p.a < 0 || p.a >= v || p.b < 0 || p.b >= v || p.a == p.b { return false }
+        var c = p.b
+        v = p.a
+        if g_ir[st + c].op != IROp.ConstI { c = p.a; v = p.b }
+        let lit = &g_ir[st + c]
+        if lit.op != IROp.ConstI || lit.tid != TID_I64 || lit.dst != c ||
+           (seen & (1 << c)) != 0 { return false }
+        seen = seen | (1 << c)
+        chain.op[i] = p.op
+        chain.reverse[i] = p.op == IROp.Sub && c == p.a
+        chain.rhs[i] = lit.imm
+        chain.count += 1
+    }
+    return false
+}
+
+// Integer division truncates toward zero. The caller handles 0 and -1
+// separately, including INT64_MIN / -1.
+fn ma_query_div(x: i64, d: i64, ceil: bool) -> i64 {
+    let q = x / d
+    if x % d == 0 { return q }
+    if (x < 0) == (d < 0) {
+        if ceil { return q + 1 }
+    } else if !ceil { return q - 1 }
+    return q
+}
+
+// Work backwards from the allocator's inclusive range. Intersect each
+// preimage with i64. Only clip an endpoint if the overflow extends the
+// interval outwards. A zero multiplier still requires its input to fit.
+fn ma_size_accepts(chain: *MaSizeChain, lo: i64, hi: i64) -> bool {
+    var a: i64 = 0
+    var b = MA_MAX_ALLOC_BYTES
+    var i: i64 = 0
+    while i < chain.count {
+        let op = chain.op[i]
+        var c = chain.rhs[i]
+        if op == IROp.Mul && c == 0 {
+            if a > 0 || b < 0 { return false }
+            a = MA_QUERY_MIN
+            b = MA_QUERY_MAX
+        } else if op == IROp.Mul && c != -1 {
+            if c < 0 { let tmp = a; a = b; b = tmp }
+            a = ma_query_div(a, c, true)
+            b = ma_query_div(b, c, false)
+        } else if chain.reverse[i] || op == IROp.Mul {
+            // c - x, including 0 - x for multiplication by -1.
+            if op == IROp.Mul { c = 0 }
+            let old_a = a
+            if ma_sub_ovf(c, b) {
+                if b < 0 { return false }
+                a = MA_QUERY_MIN
+            } else { a = c - b }
+            if ma_sub_ovf(c, old_a) {
+                if old_a > 0 { return false }
+                b = MA_QUERY_MAX
+            } else { b = c - old_a }
+        } else if op == IROp.Add {
+            if ma_sub_ovf(a, c) {
+                if c < 0 { return false }
+                a = MA_QUERY_MIN
+            } else { a -= c }
+            if ma_sub_ovf(b, c) {
+                if c > 0 { return false }
+                b = MA_QUERY_MAX
+            } else { b -= c }
+        } else {
+            if ma_add_ovf(a, c) {
+                if c > 0 { return false }
+                a = MA_QUERY_MIN
+            } else { a += c }
+            if ma_add_ovf(b, c) {
+                if c < 0 { return false }
+                b = MA_QUERY_MAX
+            } else { b += c }
+        }
+        if a > b { return false }
+        i += 1
+    }
+    return lo >= a && hi <= b
+}
+
+fn ma_chain_eval(chain: *MaSizeChain, arg: i64, out: *i64) -> i64 {
+    var i = chain.count
+    var val = arg
+    while i > 0 {
+        i -= 1
+        var x = val
+        var y = chain.rhs[i]
+        if chain.reverse[i] { x = y; y = val }
+        let result = ma_query_eval(chain.op[i], x, y, &val)
+        if result != 1 { return result }
+    }
+    *out = val
+    return 1
+}
+
+// 0 unknown, 1 exact, 2 definite literal arithmetic overflow, 3 bounded.
+// A dynamic answer never establishes an exact allocation extent. Keep
+// all results at the consumer so ordinary signed arithmetic still wraps.
+fn ma_exact_i64_call(ctx: *AuditFnCtx, b: i64, k: i64, call: *IRInst, argc: i64,
+                     out_lo: *i64, out_hi: *i64) -> i64 {
+    if call.imm < 0 || call.imm >= g_func_cnt || call.sret >= 0 || call.dst < 0 { return 0 }
+    let f = &g_funcs[call.imm]
+    if f.defined == 0 || f.is_runtime_fn != 0 || f.is_exported != 0 || f.abi != AbiKind.Default ||
+       f.ret_tid != TID_I64 || f.param_cnt != argc || f.alloc_role != AllocRole.None ||
+       f.alloc_flags != 0 || f.contract_cnt != 0 || f.res_kind != 0 { return 0 }
+    let st = f.ir_start
+    var value: i64 = 0
+    if argc == 0 && f.ir_count == 2 {
+        if st < 0 || st + 2 > g_ir_cnt { return 0 }
+        let c = &g_ir[st]
+        let ret = &g_ir[st + 1]
+        if c.op != IROp.ConstI || c.tid != TID_I64 || c.dst < 0 ||
+           ret.op != IROp.Ret || ret.a != c.dst || ret.tid != TID_I64 { return 0 }
+        value = c.imm
+        *out_lo = value
+        *out_hi = value
+        return 1
+    }
+    if argc == 2 { return ma_literal_pair(ctx, b, k, f, out_lo, out_hi) }
+    if argc == 1 && f.ir_count >= 4 && f.ir_count <= 18 {
+        if st < 0 || st + f.ir_count > g_ir_cnt || k < g_ma_blk_start[b] + 2 ||
+           ctx.start + k - 2 < 0 || ctx.start + k >= g_ir_cnt { return 0 }
+        if f.param_start < 0 || f.param_start >= g_fn_param_cnt ||
+           g_fn_params[f.param_start].type_id != TID_I64 { return 0 }
+        let actual = &g_ir[ctx.start + k - 2]
+        let arg = &g_ir[ctx.start + k - 1]
+        if actual.dst < 0 || actual.tid != TID_I64 ||
+           arg.op != IROp.Arg || arg.tid != TID_I64 || arg.a != actual.dst || arg.imm != 0 { return 0 }
+        var actual_const: bool = false
+        if actual.op == IROp.ConstI {
+            actual_const = true
+        } else if actual.op == IROp.SlotLoad {
+            if actual.imm < 0 || actual.imm >= ctx.scnt || ctx.sstart < 0 ||
+               ctx.sstart + actual.imm >= g_all_slot_cnt { return 0 }
+            let asl = actual.imm
+            let aslot = &g_all_slots[ctx.sstart + asl]
+            if aslot.type_id != TID_I64 || aslot.addr_taken != 0 || aslot.is_shared != 0 { return 0 }
+            if g_ma_vreg_is_lea[actual.dst] != 0 || g_ma_vreg_sslot[actual.dst] != asl ||
+               g_ma_vreg_req_s[actual.dst] != asl || g_ma_vreg_req_sc[actual.dst] != 1 ||
+               g_ma_vreg_req_a[actual.dst] != 0 || ma_slot_sver(actual.dst, ctx.scnt) != asl { return 0 }
+            if g_ma_vreg_ovf[actual.dst] != MA_OVF_NONE { return 0 }
+        } else { return 0 }
+        var chain: MaSizeChain
+        if !ma_size_chain(f, &chain) { return 0 }
+        if actual_const {
+            let result = ma_chain_eval(&chain, actual.imm, out_lo)
+            if result == 1 { *out_hi = *out_lo }
+            return result
+        }
+        let alo = g_ma_vreg_rlo[actual.dst]
+        let ahi = g_ma_vreg_rhi[actual.dst]
+        if alo > ahi || alo <= MA_INF_LO || ahi >= MA_INF_HI { return 0 }
+        if ma_size_accepts(&chain, alo, ahi) {
+            *out_lo = 0
+            *out_hi = MA_MAX_ALLOC_BYTES
+            return 3
+        }
+        // Retain definite negative / over-limit diagnostics when every
+        // intermediate fits. Each step is monotone on this interval.
+        var x: i64 = 0
+        var y: i64 = 0
+        if ma_chain_eval(&chain, alo, &x) != 1 || ma_chain_eval(&chain, ahi, &y) != 1 { return 0 }
+        if x > y { let tmp = x; x = y; y = tmp }
+        if y >= 0 && x <= MA_MAX_ALLOC_BYTES { return 0 }
+        *out_lo = x
+        *out_hi = y
+        return 3
+    }
+    return 0
+}
+
+// A helper result copied through a local can witness a definite overflow.
+// This query deliberately cannot authorize elision. Keep the existing
+// guard requirement for arithmetic on stored values.
+fn ma_footer_overflows(ctx: *AuditFnCtx, b: i64, k: i64) -> bool {
+    if k < g_ma_blk_start[b] + 4 { return false }
+    let p = &g_ir[ctx.start + k - 4]
+    if (p[4].op != IROp.Add && p[4].op != IROp.Sub && p[4].op != IROp.Mul) ||
+       p[0].op != IROp.Call || p[0].aux != 0 || p[0].tid != TID_I64 ||
+       p[1].op != IROp.SlotStore || p[1].tid != TID_I64 || p[1].a != p[0].dst ||
+       p[2].op != IROp.SlotLoad || p[2].tid != TID_I64 || p[2].imm != p[1].imm ||
+       p[3].op != IROp.ConstI || p[3].tid != TID_I64 || p[2].dst == p[3].dst ||
+       p[4].a != p[2].dst || p[4].b != p[3].dst || p[1].imm < 0 || p[1].imm >= ctx.scnt { return false }
+    let slot = &g_all_slots[ctx.sstart + p[1].imm]
+    if slot.type_id != TID_I64 || slot.is_shared != 0 || slot.addr_taken != 0 { return false }
+    var value: i64 = 0
+    var tmp: i64 = 0
+    return ma_exact_i64_call(ctx, b, k - 4, p, 0, &value, &tmp) == 1 &&
+           ma_query_eval(p[4].op, value, p[3].imm, &tmp) == 2
+}
