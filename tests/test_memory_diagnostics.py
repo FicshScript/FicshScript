@@ -84,6 +84,26 @@ class MemoryDiagnostics(unittest.TestCase):
         self.assertIn(p.returncode, (0,) if ok else (1,), p.stdout + p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
 
+    def test_pool(self):
+        self.build(SYNC, "--check", "--mem-strict-static")
+        for expr in ("HEAP_MAX_ALLOC / sizeof(Thread) + 1, 16",
+                     "1, HEAP_MAX_ALLOC / sizeof(PoolTask) + 1"):
+            src = """import std.sync
+import std.mem
+fn main() -> i64 {
+    var tp: ThreadPool
+    if tpool_init(&tp, ARGS) { return 1 }
+    if tp.workers != null || tp.queue != null { return 2 }
+    return 0
+}
+""".replace("ARGS", expr)
+            self.build(src, "--memory=off")
+            subprocess.run([self.bin], check=True, cwd=self.cwd, timeout=3)
+            self.build(src, "--memory=fast")
+            p = subprocess.run([self.bin], cwd=self.cwd, capture_output=True, timeout=3)
+            self.assertEqual(p.returncode, 134, p.stderr)
+            self.assertIn(b"overflow", p.stderr)
+
     def test_unbounded(self):
         ds = self.build(SIZE.replace("bytes(3)", "argc * 24"), "--check",
                         "--mem-strict-static", ok=False)

@@ -398,7 +398,7 @@ Cache-line-aligned (`@align(64)`) adaptive spin-mutex bounded ring-buffer channe
 
 | Signature | Behavior |
 |---|---|
-| `tpool_init(tp: *ThreadPool, num_workers: i64, queue_cap: i64) -> bool` | Starts `num_workers` threads (defaults to `cpu_count()` if `<= 0`) with a ring queue of at least 16 slots. Rolls back on partial spawn failure. |
+| `tpool_init(tp: *ThreadPool, num_workers: i64, queue_cap: i64) -> bool` | Starts `num_workers` threads (defaults to `cpu_count()` if `<= 0`) with at least 16 queue slots. Each buffer must fit within `HEAP_MAX_ALLOC` bytes. Oversized requests trap with size overflow in checked modes and return `false` with memory checks off. Returns `false` on a null pool, allocation failure or partial spawn failure, releasing any acquired resources. |
 | `tpool_submit(tp: *ThreadPool, func: fn(*void), arg: *void) -> bool` | Blocking task submission. |
 | `tpool_try_submit(tp: *ThreadPool, func: fn(*void), arg: *void) -> bool` | Non-blocking task submission. |
 | `tpool_wait_idle(tp: *ThreadPool)` | Waits until queue is empty and all active tasks finish. |
