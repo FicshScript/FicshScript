@@ -88,6 +88,8 @@ For short private helpers the auditor can follow a known argument through a bran
 
 An explicit `@consume` transfers responsibility. The auditor reports a later use through an alias when it can also establish that every normal return frees the same allocation. A conditional free or an unresolved callback does not establish that fact.
 
+A small private constructor can return a record containing a fresh heap allocation. The auditor can report `mem_leak` if a successful allocation reaches a caller return without release or transfer. The diagnostic follows known branch conditions, including a literal status flag stored in the record. Unknown conditions, calls or copies stop the query. This diagnostic cannot remove a runtime check.
+
 ### Per-Function Audit Budget
 
 The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.

@@ -1,0 +1,198 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Diagnostic only. Follow the successful allocation through a private
+// record constructor and a single feasible caller path. Never attach an
+// allocation id, change the caller's flow state or publish proof bits.
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+
+const AR_LIMIT = 64
+const AR_LITERAL = 1
+const AR_ADDRESS = 2
+const AR_OWNED = 3
+struct MaRecordValue { kind: i64, value: i64 }
+struct MaRecord {
+    fields: [AR_LIMIT]MaRecordValue,
+    types: [AR_LIMIT]i64,
+    args: [8]MaRecordValue,
+    alloc_line: i64,
+}
+
+fn ma_record_offset(a: *MaRecordValue, b: *MaRecordValue, d: *MaRecordValue) -> bool {
+    if a.kind != AR_ADDRESS || b.kind != AR_LITERAL || b.value < 0 || b.value >= AR_LIMIT - a.value { return false }
+    d.kind = AR_ADDRESS
+    d.value = a.value + b.value
+    return true
+}
+
+// Only a straight-line constructor with one allocation, no other calls,
+// no pointer parameters and disjoint constant-offset field stores.
+fn ma_aggret_field(f: *FuncInfo, record: *MaRecord) -> bool {
+    let ir = &g_ir[f.ir_start]
+    let ret = &ir[f.ir_count - 1]
+    if ret.op != IROp.Ret || ret.a < 0 || ret.tid != f.ret_tid { return false }
+    let size = type_sizeof(f.ret_tid)
+    if size <= 0 || size > AR_LIMIT { return false }
+    var reg: [65]MaRecordValue
+    var slots: [AR_LIMIT]MaRecordValue
+    var occupied: u64 = 0u64
+    var result: i64 = -1
+    var owned: bool = false
+    for s in 0..f.slot_count {
+        let sl = &g_all_slots[f.slot_start + s]
+        if sl.is_shared != 0 { return false }
+        if sl.is_param != 0 {
+            if sl.param_idx < 0 || sl.param_idx >= f.param_cnt ||
+               (sl.type_id != TID_BOOL && sl.type_id != TID_I64) { return false }
+            slots[s] = record.args[sl.param_idx]
+        }
+    }
+    for i in 0..f.ir_count {
+        let p = &ir[i]
+        let op = p.op
+        if op == IROp.Nop { continue }
+        if p.a < -1 || p.b < -1 || p.dst < -1 || p.a >= AR_LIMIT || p.b >= AR_LIMIT ||
+           p.dst >= AR_LIMIT || p.sret >= 0 { return false }
+        let a = &reg[p.a + 1]
+        let b = &reg[p.b + 1]
+        let d = &reg[p.dst + 1]
+        if op == IROp.LeaLocal {
+            if result >= 0 || p.imm < 0 || p.imm >= f.slot_count ||
+               g_all_slots[f.slot_start + p.imm].type_id != f.ret_tid { return false }
+            result = p.imm
+            d.kind = AR_ADDRESS
+            d.value = 0
+        } else if op == IROp.ConstI {
+            d.kind = AR_LITERAL
+            d.value = p.imm
+        } else if op == IROp.Add {
+            if !ma_record_offset(a, b, d) { return false }
+        } else if op == IROp.SlotStore || op == IROp.SlotLoad {
+            if p.imm < 0 || p.imm >= f.slot_count || p.imm == result { return false }
+            if op == IROp.SlotStore {
+                if a.kind != AR_OWNED || !type_is_ptr(p.tid) { return false }
+                slots[p.imm] = *a
+            } else { *d = slots[p.imm] }
+        } else if op == IROp.Arg {
+            if a.kind != AR_LITERAL || p.tid != TID_I64 || a.value <= 0 || a.value >= MA_FIN_HI { return false }
+        } else if op == IROp.Call {
+            if record.alloc_line != 0 || p.line <= 0 || i == 0 || ir[i - 1].op != IROp.Arg ||
+               p.aux != 1 || !type_is_ptr(p.tid) || p.imm < 0 || p.imm >= g_func_cnt ||
+               g_funcs[p.imm].alloc_role != AllocRole.Alloc ||
+               (ma_call_flags(p) & (MF_REGION_ALLOC | MF_REGION_INIT)) != 0 ||
+               ma_call_domain(p, -1) != fnv1a_cstr("heap") { return false }
+            d.kind = AR_OWNED
+            record.alloc_line = p.line
+        } else if op == IROp.Store {
+            let width = type_sizeof(p.tid)
+            if a.kind != AR_ADDRESS || p.imm < 0 || p.imm >= size ||
+               b.kind == AR_ADDRESS || b.kind == 0 || width <= 0 || width > size { return false }
+            let off = a.value + p.imm
+            if off > size - width { return false }
+            // One bit per byte. Both shift counts lie in 0..63.
+            let mask = (~0u64 >> ((AR_LIMIT - width) as u64)) << (off as u64)
+            if (occupied & mask) != 0u64 { return false }
+            occupied = occupied | mask
+            if b.kind == AR_OWNED {
+                if owned || !type_is_ptr(p.tid) { return false }
+                owned = true
+            }
+            record.fields[off] = *b
+            record.types[off] = p.tid
+        } else if op == IROp.Ret {
+            return i == f.ir_count - 1 && owned && a.kind == AR_ADDRESS && a.value == 0
+        } else { return false }
+    }
+    return false
+}
+
+@inline(never)
+fn ma_query_aggregate_leak(ctx: *AuditFnCtx, k: i64, call: *IRInst) {
+    if call.imm < 0 || call.imm >= g_func_cnt || k <= 0 || k >= AR_LIMIT { return }
+    let f = &g_funcs[call.imm]
+    if f.defined == 0 || f.is_exported != 0 || f.is_runtime_fn != 0 || f.addr_taken != 0 ||
+       f.abi != AbiKind.Default || f.alloc_role != AllocRole.None || f.alloc_flags != 0 ||
+       f.mem_suppress != 0 || f.label_count != 0 || f.ir_count <= 0 || f.ir_count > AR_LIMIT ||
+       f.slot_count <= 0 || f.slot_count > AR_LIMIT || f.vreg_count > AR_LIMIT ||
+       f.ret_tid != call.tid || g_types[f.ret_tid].kind != TypeKind.Struct ||
+       f.param_cnt != call.aux || f.param_cnt > 8 { return }
+    let ir = &g_ir[ctx.start]
+    let caller = &g_funcs[ctx.fi]
+    if caller.vreg_count > AR_LIMIT || caller.ir_count > AR_LIMIT { return }
+    var record: MaRecord
+    var reg: [65]MaRecordValue
+    var slot: i64 = -1
+    // Require a fresh destination. A prior call, address use or branch
+    // would require a separate alias and reachability analysis.
+    for i in 0..k {
+        let p = &ir[i]
+        if p.op == IROp.LeaLocal && p.dst == call.sret {
+            slot = p.imm
+        } else if p.op == IROp.ConstI {
+            reg[p.dst + 1].kind = AR_LITERAL
+            reg[p.dst + 1].value = p.imm
+        } else if p.op == IROp.Arg && p.imm >= 0 && p.imm < f.param_cnt &&
+                  reg[p.a + 1].kind == AR_LITERAL {
+            record.args[p.imm] = reg[p.a + 1]
+        } else { return }
+    }
+    if slot < 0 || slot >= ctx.scnt { return }
+    let sl = &g_all_slots[ctx.sstart + slot]
+    if sl.is_param != 0 || sl.is_shared != 0 || sl.type_id != call.tid || !ma_aggret_field(f, &record) { return }
+
+    var tested: bool = false
+    var i = k + 1
+    while i < caller.ir_count {
+        let p = &ir[i]
+        i += 1
+        let op = p.op
+        if op == IROp.Label || op == IROp.Nop { continue }
+        if p.a < -1 || p.b < -1 || p.dst < -1 || p.a >= AR_LIMIT || p.b >= AR_LIMIT || p.dst >= AR_LIMIT { return }
+        let a = &reg[p.a + 1]
+        let b = &reg[p.b + 1]
+        let d = &reg[p.dst + 1]
+        if op == IROp.LeaLocal && p.imm == slot {
+            d.kind = AR_ADDRESS
+            d.value = 0
+        } else if op == IROp.ConstI {
+            d.kind = AR_LITERAL
+            d.value = p.imm
+        } else if op == IROp.Add {
+            if !ma_record_offset(a, b, d) { return }
+        } else if op == IROp.Load && a.kind == AR_ADDRESS && p.imm == 0 {
+            if record.types[a.value] != p.tid { return }
+            *d = record.fields[a.value]
+        } else if (op == IROp.Eq || op == IROp.Ne) && a.kind == AR_OWNED && b.kind == AR_LITERAL && b.value == 0 {
+            tested = true
+            d.kind = AR_LITERAL
+            d.value = 0
+            if op == IROp.Ne { d.value = 1 }
+        } else if op == IROp.LNot && a.kind == AR_LITERAL {
+            d.kind = AR_LITERAL
+            d.value = 0
+            if a.value == 0 { d.value = 1 }
+        } else if (op == IROp.BrZ || op == IROp.BrNZ) && a.kind == AR_LITERAL {
+            if (op == IROp.BrZ) == (a.value == 0) {
+                if p.imm < 0 || p.imm >= caller.label_count { return }
+                let dest = g_ma_lbl_blk[p.imm]
+                if dest < 0 || dest >= ctx.blk_cnt || g_ma_blk_start[dest] < i { return }
+                i = g_ma_blk_start[dest]
+            }
+        } else if op == IROp.Ret {
+            if tested && (p.a == -1 || a.kind == AR_LITERAL) {
+                audit_diag(ctx.fi, MA_CAT_LEAK, true, p.line, "return loses an owned allocation in a record field", record.alloc_line)
+            }
+            return
+        } else { return }
+    }
+}
