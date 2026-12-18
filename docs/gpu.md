@@ -1,5 +1,11 @@
 # GPU compute in FicshScript
 
+> **Metal (Apple) targeting:** the compiler now has a Metal Shading Language
+> backend (`--gpu=metal`, `metal:3.2`, `metal:4.1`) with offline verification
+> and a CPU MSL simulator, but no Metal host runtime yet. See
+> [metal_backend.md](metal_backend.md) for the supported subset, verification
+> commands and the graphics-workload follow-on plan.
+
 Write the kernel and its host code in the same `.fsc` program. `ficshc` generates the device code and embeds it in the host binary. [The `std.gpu` runtime](stdlib.md#stdgpu) loads a system driver, selects an image for each kernel, and manages memory and queues. Building needs neither a GPU nor a vendor SDK, assembler, or linker.
 
 Use **FicshScript 26.3.3.1** and its matching `std/` for these examples. If you used the first GPU release, see the [migration notes](../CHANGELOG.md#gpu-migration-from-26310).
@@ -16,6 +22,7 @@ Start with [SAXPY](#2-quick-start), then try [a histogram](#example-histogram-an
 | `--gpu=amd:gfx1101` | Native AMD instructions in an HSA code object (`.hsaco`) | ROCr/HSA |
 | `--gpu=nvidia:sm_89` | Native NVIDIA SASS in a CUDA binary (`.cubin`) | CUDA driver, no PTX fallback in this build |
 | `--gpu=nvidia-ptx:sm_89` | PTX text (`.ptx`) | CUDA driver JIT |
+| `--gpu=metal:3.2` / `metal:4.1` | MSL source (`.metal`) for daily offline verification; no runtime yet | Metal framework (planned) |
 | `--gpu=off` | Host code only | No GPU driver required |
 
 Combine targets with commas, without spaces. Include older Vulkan versions or PTX explicitly if you want those fallback paths. See [runtime selection](#5-targets-and-runtime-selection), [hardware coverage](#6-hardware-coverage), and [inspection commands](#8-inspection-and-performance).

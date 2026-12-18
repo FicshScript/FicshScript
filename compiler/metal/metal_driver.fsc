@@ -1,0 +1,3160 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Metal Shading Language Backend Driver
+//
+// Emits MSL source plus the metadata needed to inspect and simulate it offline.
+// The offline verifier/simulator (tools/verify_metal_msl.py, tools/sim_metal_msl.py)
+// parses this emitted subset; keeping the emitter's output regular is part of the
+// contract between ficshc and those tools.
+
+import gpu_ir.variants
+import core.config
+import core.diag
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import gpu_ir.state
+import gpu_ir.cfg
+import gpu_ir.asm_text
+import metal.metal_targets
+import gpu_ir.limits
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+struct MetalCodeBlob {
+    ver: i64,
+    bytes: *u8,
+    byte_len: i64,
+}
+
+struct MetalKernelMeta {
+    fn_idx: i64,
+    ver: i64,
+    blob_idx: i64,
+    arg_bytes: i64,
+    trap_off: i64,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    sym_ptr: *u8,
+    sym_len: i64,
+    lds_bytes: i64,
+    max_wg: i64,
+    req_sg: i64,
+    trap_used: i64,
+    stage: i64,
+}
+
+var g_metal_blobs: *MetalCodeBlob
+var g_metal_blob_cap: i64 = 0
+var g_metal_blob_cnt: i64 = 0
+
+var g_metal_kmetas: *MetalKernelMeta
+var g_metal_kmeta_cap: i64 = 0
+var g_metal_kmeta_cnt: i64 = 0
+
+fn metal_blob_push(ver: i64, bytes: *u8, byte_len: i64) -> i64 {
+    if g_metal_blob_cnt >= g_metal_blob_cap {
+        g_metal_blobs = mmap_grow_buf(g_metal_blobs as *u8, g_metal_blob_cap, sizeof(MetalCodeBlob), g_metal_blob_cnt + 1, &g_metal_blob_cap) as *MetalCodeBlob
+    }
+    let idx = g_metal_blob_cnt
+    g_metal_blob_cnt += 1
+    g_metal_blobs[idx].ver = ver
+    g_metal_blobs[idx].bytes = bytes
+    g_metal_blobs[idx].byte_len = byte_len
+    return idx
+}
+
+fn metal_kmeta_push(fi: i64, ver: i64, blob_idx: i64, arg_bytes: i64, trap_off: i64, wg_x: i64, wg_y: i64, wg_z: i64, nptr: *const u8, nlen: i64, lds_bytes: i64, max_wg: i64, req_sg: i64, trap_used: i64, stage: i64) {
+    if g_metal_kmeta_cnt >= g_metal_kmeta_cap {
+        g_metal_kmetas = mmap_grow_buf(g_metal_kmetas as *u8, g_metal_kmeta_cap, sizeof(MetalKernelMeta), g_metal_kmeta_cnt + 1, &g_metal_kmeta_cap) as *MetalKernelMeta
+    }
+    let idx = g_metal_kmeta_cnt
+    g_metal_kmeta_cnt += 1
+    let sym = mmap_alloc_buf(nlen + 1, 1)
+    mem_copy(sym, nptr, nlen)
+    sym[nlen] = 0u8
+    g_metal_kmetas[idx].fn_idx = fi
+    g_metal_kmetas[idx].ver = ver
+    g_metal_kmetas[idx].blob_idx = blob_idx
+    g_metal_kmetas[idx].arg_bytes = arg_bytes
+    g_metal_kmetas[idx].trap_off = trap_off
+    g_metal_kmetas[idx].wg_x = wg_x
+    g_metal_kmetas[idx].wg_y = wg_y
+    g_metal_kmetas[idx].wg_z = wg_z
+    g_metal_kmetas[idx].sym_ptr = sym
+    g_metal_kmetas[idx].sym_len = nlen
+    g_metal_kmetas[idx].lds_bytes = lds_bytes
+    g_metal_kmetas[idx].max_wg = max_wg
+    g_metal_kmetas[idx].req_sg = req_sg
+    g_metal_kmetas[idx].trap_used = trap_used
+    g_metal_kmetas[idx].stage = stage
+}
+
+// --- Small text helpers -----------------------------------------------------
+
+fn metal_s(b: *Buf, s: *const u8) {
+    at_cstr(b, s)
+}
+
+fn metal_name(b: *Buf, s: *const u8, n: i64) {
+    at_str(b, s, n)
+}
+
+fn metal_hex_u32(b: *Buf, v: i64) {
+    at_hex(b, (v as u64) & 0xFFFFFFFFu64)
+}
+
+fn metal_hex_u64(b: *Buf, v: i64) {
+    at_hex(b, v as u64)
+}
+
+fn metal_fmt_u64(dst: *u8, x: i64) -> i64 {
+    var tmp: [32]u8
+    var n: i64 = 0
+    var v = x
+    if v == 0 { tmp[0] = ('0' as u8); n = 1 }
+    while v > 0 {
+        tmp[n] = (('0' as i64) + (v % 10)) as u8
+        n += 1
+        v = v / 10
+    }
+    var out: i64 = 0
+    while n > 0 {
+        n -= 1
+        dst[out] = tmp[n]
+        out += 1
+    }
+    dst[out] = 0u8
+    return out
+}
+
+fn metal_kernel_name(dst: *u8, cap: i64, src: *const u8, slen: i64, occ: i64) -> i64 {
+    let prefix = "ficsh_k_"
+    var out: i64 = 0
+    while out < 8 && out + 1 < cap { dst[out] = prefix[out]; out += 1 }
+    var i: i64 = 0
+    while i < slen && out + 1 < cap {
+        let c = src[i]
+        let ok = (c >= ('a' as u8) && c <= ('z' as u8)) ||
+                 (c >= ('A' as u8) && c <= ('Z' as u8)) ||
+                 (c >= ('0' as u8) && c <= ('9' as u8)) || c == ('_' as u8)
+        if ok { dst[out] = c } else { dst[out] = ('_' as u8) }
+        out += 1
+        i += 1
+    }
+    if occ > 0 && out + 1 < cap {
+        dst[out] = ('_' as u8)
+        out += 1
+        out += metal_fmt_u64(dst + out, occ)
+    }
+    dst[out] = 0u8
+    return out
+}
+
+// --- Types ------------------------------------------------------------------
+
+fn metal_as_ptr_name(as_id: i64) -> *const u8 {
+    if as_id == AS_SHARED { return "threadgroup uchar*" }
+    if as_id == AS_PRIVATE { return "thread uchar*" }
+    if as_id == AS_CONSTANT { return "constant uchar*" }
+    return "device uchar*"
+}
+
+fn metal_as_prefix(as_id: i64) -> *const u8 {
+    if as_id == AS_SHARED { return "threadgroup " }
+    if as_id == AS_PRIVATE { return "thread " }
+    if as_id == AS_CONSTANT { return "constant " }
+    return "device "
+}
+
+fn metal_scalar_name(tid: i64) -> *const u8 {
+    let k = g_types[tid].kind
+    if k == TypeKind.Void { return "void" }
+    if k == TypeKind.Bool { return "bool" }
+    if k == TypeKind.I8 { return "char" }
+    if k == TypeKind.U8 { return "uchar" }
+    if k == TypeKind.I16 { return "short" }
+    if k == TypeKind.U16 { return "ushort" }
+    if k == TypeKind.I32 { return "int" }
+    if k == TypeKind.U32 { return "uint" }
+    if k == TypeKind.I64 { return "long" }
+    if k == TypeKind.U64 { return "ulong" }
+    if k == TypeKind.F32 { return "float" }
+    return "uchar"
+}
+
+fn metal_is_f64_tid(tid: i64) -> bool {
+    let k = g_types[tid].kind
+    return k == TypeKind.F64 || k == TypeKind.F64x2
+}
+
+fn metal_vec_kind(tid: i64) -> i64 {
+    let k = g_types[tid].kind
+    if k == TypeKind.F32x4 { return 1 }
+    if k == TypeKind.I32x4 { return 2 }
+    if k == TypeKind.U32x4 { return 3 }
+    if k == TypeKind.U8x16 { return 4 }
+    if k == TypeKind.F32x8 { return 5 }
+    if k == TypeKind.I32x8 { return 6 }
+    if k == TypeKind.I64x2 { return 7 }
+    if k == TypeKind.F64x2 { return 8 }
+    return 0
+}
+
+fn metal_vec_type_name(vk: i64) -> *const u8 {
+    if vk == 1 { return "__ficsh_vf32x4" }
+    if vk == 2 { return "__ficsh_vi32x4" }
+    if vk == 3 { return "__ficsh_vu32x4" }
+    if vk == 4 { return "__ficsh_vu8x16" }
+    if vk == 5 { return "__ficsh_vf32x8" }
+    if vk == 6 { return "__ficsh_vi32x8" }
+    if vk == 7 { return "__ficsh_vi64x2" }
+    return "__ficsh_vf64x2"
+}
+
+fn metal_vec_lanes(vk: i64) -> i64 {
+    if vk == 4 { return 4 }
+    if vk == 5 || vk == 6 { return 8 }
+    if vk == 7 || vk == 8 { return 2 }
+    return 4
+}
+
+fn metal_vec_lane_bytes(vk: i64) -> i64 {
+    if vk == 4 { return 4 }
+    if vk == 7 || vk == 8 { return 8 }
+    return 4
+}
+
+fn metal_vec_lane_type(vk: i64) -> *const u8 {
+    if vk == 1 || vk == 5 { return "float" }
+    if vk == 2 || vk == 6 { return "int" }
+    if vk == 3 { return "uint" }
+    if vk == 4 { return "uint" }
+    if vk == 7 { return "long" }
+    return "float"
+}
+
+fn metal_type_emit(b: *Buf, tid: i64) {
+    if type_is_ptr(tid) {
+        at_cstr(b, metal_as_prefix(type_addr_space(tid)))
+        at_cstr(b, "uchar*")
+        return
+    }
+    let vk = metal_vec_kind(tid)
+    if vk > 0 {
+        at_cstr(b, metal_vec_type_name(vk))
+        return
+    }
+    at_cstr(b, metal_scalar_name(tid))
+}
+
+fn metal_zero_scalar(b: *Buf, tid: i64) {
+    if type_is_ptr(tid) {
+        at_ch(b, '(')
+        at_cstr(b, metal_as_ptr_name(type_addr_space(tid)))
+        at_cstr(b, ")0")
+        return
+    }
+    let k = g_types[tid].kind
+    if k == TypeKind.Bool { at_cstr(b, "false"); return }
+    if k == TypeKind.F32 { at_cstr(b, "0.0f"); return }
+    at_cstr(b, "0")
+}
+
+// --- Emitter context --------------------------------------------------------
+
+struct MetalCtx {
+    b: *Buf,
+    fi: i64,
+    ver: i64,
+    stage: i64,
+    vc: i64,
+    scnt: i64,
+    vtid: *i64,
+    vspace: *i64,
+    slot_off: *i64,
+    lds_off: *i64,
+    param_off: *i64,
+    arg_bytes: i64,
+    priv_bytes: i64,
+    smem_bytes: i64,
+    has_trap: bool,
+    has_wg_barrier: bool,
+    poison_on: bool,
+    has_watchdog: bool,
+    trap_used: bool,
+    vreg_used: *u8,
+    has_vec: bool,
+    has_half: bool,
+    mod_vary_out_mask: i64,
+    mod_vary_in_mask: i64,
+    mod_vary_flat_mask: i64,
+    mod_color_mask: i64,
+    mod_has_depth: bool,
+    tex_sample_mask: i64,
+    tex_read_mask: i64,
+    tex_write_mask: i64,
+    dtex_sample_mask: i64,
+    samp_mask: i64,
+    mod_has_payload: bool,
+    coop_d_ptr_v: i64,
+    coop_stride_v: i64,
+    has_coop_mma: bool,
+    has_sg64: bool,
+}
+
+fn metal_vtid(ctx: *MetalCtx, vr: i64) -> i64 {
+    if vr >= 0 && vr < ctx.vc { return ctx.vtid[vr] }
+    return TID_I64
+}
+
+fn metal_vspace(ctx: *MetalCtx, vr: i64) -> i64 {
+    if vr >= 0 && vr < ctx.vc && ctx.vspace != null {
+        if ctx.vspace[vr] >= 0 { return ctx.vspace[vr] }
+        return type_addr_space(ctx.vtid[vr])
+    }
+    return AS_GLOBAL
+}
+
+fn metal_emit_ptr_type(b: *Buf, ctx: *MetalCtx, vr: i64, tid: i64) {
+    var sp = type_addr_space(tid)
+    if vr >= 0 && vr < ctx.vc && ctx.vspace != null && ctx.vspace[vr] >= 0 { sp = ctx.vspace[vr] }
+    at_cstr(b, metal_as_prefix(sp))
+    at_cstr(b, "uchar*")
+}
+
+fn metal_ptr_tid(ctx: *MetalCtx, vr: i64) -> bool {
+    if vr < 0 || vr >= ctx.vc { return false }
+    return type_is_ptr(ctx.vtid[vr])
+}
+
+fn metal_is_priv_ptr(ctx: *MetalCtx, vr: i64) -> bool {
+    if vr < 0 || vr >= ctx.vc { return false }
+    let tid = ctx.vtid[vr]
+    if type_is_ptr(tid) && type_addr_space(tid) == AS_PRIVATE { return true }
+    return false
+}
+
+fn metal_die(ctx: *MetalCtx, line: i64, msg: *const u8) {
+    var tgt: [16]u8
+    mem_copy(&tgt[0], "metal:", 6)
+    let vn = metal_version_name(ctx.ver)
+    let vl = cstr_len(vn)
+    mem_copy(&tgt[6], vn, vl)
+    tgt[6 + vl] = 0u8
+    gpu_die_at(ctx.fi, line, &tgt[0], msg)
+}
+
+// Emit a parenthesized address expression for a vreg pointer, private slot, or shared slot.
+// bk: 0 = vreg (base is vreg index), 1 = private slot, 2 = shared slot.
+fn metal_emit_addr(b: *Buf, ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64) {
+    if bk == 1 {
+        at_cstr(b, "(__priv + (ulong)")
+        at_dec(b, ctx.slot_off[base] + disp)
+        at_ch(b, ')')
+        return
+    }
+    if bk == 2 {
+        at_cstr(b, "(__smem + (ulong)")
+        at_dec(b, ctx.lds_off[base] + disp)
+        at_ch(b, ')')
+        return
+    }
+    let tid = metal_vtid(ctx, base)
+    if type_is_ptr(tid) {
+        at_ch(b, '(')
+        at_cstr(b, "v")
+        at_dec(b, base)
+        if disp > 0 { at_cstr(b, " + (ulong)"); at_dec(b, disp) }
+        else if disp < 0 { at_cstr(b, " - (ulong)"); at_dec(b, -disp) }
+        at_ch(b, ')')
+    } else {
+        at_cstr(b, "((")
+        at_cstr(b, metal_as_ptr_name(as_id))
+        at_ch(b, ')')
+        at_cstr(b, "((ulong)v")
+        at_dec(b, base)
+        at_ch(b, ')')
+        if disp > 0 { at_cstr(b, " + (ulong)"); at_dec(b, disp) }
+        else if disp < 0 { at_cstr(b, " - (ulong)"); at_dec(b, -disp) }
+        at_ch(b, ')')
+    }
+}
+
+// --- Vector helpers ---------------------------------------------------------
+
+fn metal_vec_field_name(vk: i64, lane: i64) -> *const u8 {
+    if vk == 4 { return "x" }
+    let _ = lane
+    return "x"
+}
+
+fn metal_emit_vec_decls(b: *Buf) {
+    metal_s(b, "struct __ficsh_vf32x4 { float x0; float x1; float x2; float x3; };\n")
+    metal_s(b, "struct __ficsh_vi32x4 { int x0; int x1; int x2; int x3; };\n")
+    metal_s(b, "struct __ficsh_vu32x4 { uint x0; uint x1; uint x2; uint x3; };\n")
+    metal_s(b, "struct __ficsh_vu8x16 { uint x0; uint x1; uint x2; uint x3; };\n")
+    metal_s(b, "struct __ficsh_vf32x8 { float x0; float x1; float x2; float x3; float x4; float x5; float x6; float x7; };\n")
+    metal_s(b, "struct __ficsh_vi32x8 { int x0; int x1; int x2; int x3; int x4; int x5; int x6; int x7; };\n")
+    metal_s(b, "struct __ficsh_vi64x2 { long x0; long x1; };\n")
+    metal_s(b, "struct __ficsh_vf64x2 { float x0; float x1; float x2; float x3; };\n")
+}
+
+fn metal_zero_field(b: *Buf, name: *const u8, ty: *const u8) {
+    at_cstr(b, name)
+    at_cstr(b, " = ")
+    if ty[0] == ('f' as u8) { at_cstr(b, "0.0f") }
+    else if ty[0] == ('l' as u8) { at_cstr(b, "0l") }
+    else if ty[0] == ('i' as u8) { at_cstr(b, "0") }
+    else if ty[0] == ('u' as u8) { at_cstr(b, "0u") }
+    else { at_cstr(b, "0") }
+}
+
+fn metal_zero_vreg(ctx: *MetalCtx, vr: i64) {
+    let b = ctx.b
+    let tid = metal_vtid(ctx, vr)
+    if type_is_ptr(tid) {
+        at_cstr(b, "v"); at_dec(b, vr); at_cstr(b, " = (")
+        at_cstr(b, metal_as_ptr_name(metal_vspace(ctx, vr)))
+        at_cstr(b, ")0;\n")
+        return
+    }
+    let vk = metal_vec_kind(tid)
+    if vk > 0 {
+        if vk == 4 {
+            for w in 0..4 {
+                at_cstr(b, "v"); at_dec(b, vr); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " = 0u;\n")
+            }
+            return
+        }
+        let ln = metal_vec_lanes(vk)
+        let lt = metal_vec_lane_type(vk)
+        for i in 0..ln {
+            at_cstr(b, "v"); at_dec(b, vr); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, " = ")
+            if lt[0] == ('f' as u8) { at_cstr(b, "0.0f") }
+            else if lt[0] == ('l' as u8) { at_cstr(b, "0l") }
+            else if lt[0] == ('i' as u8) { at_cstr(b, "0") }
+            else { at_cstr(b, "0u") }
+            at_cstr(b, ";\n")
+        }
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, vr); at_cstr(b, " = ")
+    metal_zero_scalar(b, tid)
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_assemble32(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 4 {
+        if k == 0 {
+            at_cstr(b, "__t0 = (uint)(")
+            metal_emit_addr(b, ctx, bk, base, disp, as_id)
+            at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+            at_cstr(b, ");\n")
+        } else {
+            at_cstr(b, "__t0 = __t0 | (((uint)(")
+            metal_emit_addr(b, ctx, bk, base, disp, as_id)
+            at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+            at_cstr(b, ")) << ")
+            at_dec(b, k * 8)
+            at_cstr(b, ");\n")
+        }
+        k += 1
+    }
+}
+
+fn metal_emit_assemble64(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 8 {
+        if k == 0 {
+            at_cstr(b, "__t1 = (ulong)(")
+            metal_emit_addr(b, ctx, bk, base, disp, as_id)
+            at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+            at_cstr(b, ");\n")
+        } else {
+            at_cstr(b, "__t1 = __t1 | (((ulong)(")
+            metal_emit_addr(b, ctx, bk, base, disp, as_id)
+            at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+            at_cstr(b, ")) << ")
+            at_dec(b, k * 8)
+            at_cstr(b, ");\n")
+        }
+        k += 1
+    }
+}
+
+fn metal_emit_raw_store32(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 4 {
+        metal_emit_addr(b, ctx, bk, base, disp, as_id)
+        at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+        at_cstr(b, " = (uchar)(__t0 >> ")
+        at_dec(b, k * 8)
+        at_cstr(b, ");\n")
+        k += 1
+    }
+}
+
+fn metal_emit_raw_store64(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 8 {
+        metal_emit_addr(b, ctx, bk, base, disp, as_id)
+        at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+        at_cstr(b, " = (uchar)(__t1 >> ")
+        at_dec(b, k * 8)
+        at_cstr(b, ");\n")
+        k += 1
+    }
+}
+
+fn metal_emit_raw_store_n(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, as_id: i64, w: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < w {
+        metal_emit_addr(b, ctx, bk, base, disp, as_id)
+        at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+        at_cstr(b, " = (uchar)(__t0 >> ")
+        at_dec(b, k * 8)
+        at_cstr(b, ");\n")
+        k += 1
+    }
+}
+
+fn metal_emit_load_scalar_body(ctx: *MetalCtx, dst: i64, bk: i64, base: i64, disp: i64, tid: i64, as_id: i64) {
+    let b = ctx.b
+    let w = type_sizeof(tid)
+    if w != 1 && w != 2 && w != 4 && w != 8 {
+        metal_die(ctx, 0, "Metal backend: unsupported scalar memory access width")
+    }
+    if w == 8 {
+        metal_emit_assemble64(ctx, bk, base, disp, as_id)
+    } else if w == 4 {
+        metal_emit_assemble32(ctx, bk, base, disp, as_id)
+    } else {
+        var k: i64 = 0
+        while k < w {
+            if k == 0 {
+                at_cstr(b, "__t0 = (uint)(")
+                metal_emit_addr(b, ctx, bk, base, disp, as_id)
+                at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+                at_cstr(b, ");\n")
+            } else {
+                at_cstr(b, "__t0 = __t0 | (((uint)(")
+                metal_emit_addr(b, ctx, bk, base, disp, as_id)
+                at_ch(b, '['); at_dec(b, k); at_ch(b, ']')
+                at_cstr(b, ")) << ")
+                at_dec(b, k * 8)
+                at_cstr(b, ");\n")
+            }
+            k += 1
+        }
+    }
+    let k = g_types[tid].kind
+    at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, " = ")
+    if type_is_ptr(tid) {
+        at_ch(b, '('); at_cstr(b, metal_as_ptr_name(type_addr_space(tid))); at_cstr(b, ")(__t1)")
+    } else if k == TypeKind.F32 {
+        at_cstr(b, "as_type<float>(__t0)")
+    } else if k == TypeKind.Bool {
+        at_cstr(b, "(__t0 != 0u)")
+    } else if w == 8 {
+        at_ch(b, '('); at_cstr(b, metal_scalar_name(tid)); at_cstr(b, ")(__t1)")
+    } else {
+        at_ch(b, '('); at_cstr(b, metal_scalar_name(tid)); at_cstr(b, ")(__t0)")
+    }
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_vec_load_body(ctx: *MetalCtx, dst: i64, bk: i64, base: i64, disp: i64, tid: i64, as_id: i64) {
+    let b = ctx.b
+    let vk = metal_vec_kind(tid)
+    if vk == 8 {
+        metal_die(ctx, 0, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal")
+    }
+    if vk == 0 {
+        metal_die(ctx, 0, "Metal backend: unsupported vector load type")
+    }
+    if vk == 4 {
+        var w: i64 = 0
+        while w < 4 {
+            metal_emit_assemble32(ctx, bk, base, disp + w * 4, as_id)
+            at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " = __t0;\n")
+            w += 1
+        }
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    let lb = metal_vec_lane_bytes(vk)
+    let lt = metal_vec_lane_type(vk)
+    var i: i64 = 0
+    while i < ln {
+        if lb == 8 {
+            metal_emit_assemble64(ctx, bk, base, disp + i * 8, as_id)
+            at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, " = ("); at_cstr(b, lt); at_cstr(b, ")(__t1);\n")
+        } else {
+            metal_emit_assemble32(ctx, bk, base, disp + i * 4, as_id)
+            at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, " = ")
+            if lt[0] == ('f' as u8) { at_cstr(b, "as_type<float>(__t0)") }
+            else if lt[0] == ('i' as u8) { at_cstr(b, "(int)(__t0)") }
+            else { at_cstr(b, "(__t0)") }
+            at_cstr(b, ";\n")
+        }
+        i += 1
+    }
+}
+
+fn metal_emit_store_scalar_body(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, src: i64, tid: i64, as_id: i64) {
+    let b = ctx.b
+    let w = type_sizeof(tid)
+    if w != 1 && w != 2 && w != 4 && w != 8 {
+        metal_die(ctx, 0, "Metal backend: unsupported scalar memory store width")
+    }
+    let k = g_types[tid].kind
+    if w == 8 {
+        at_cstr(b, "__t1 = (ulong)v"); at_dec(b, src); at_cstr(b, ";\n")
+        metal_emit_raw_store64(ctx, bk, base, disp, as_id)
+    } else {
+        if k == TypeKind.F32 {
+            at_cstr(b, "__t0 = as_type<uint>(v"); at_dec(b, src); at_cstr(b, ");\n")
+        } else {
+            at_cstr(b, "__t0 = (uint)v"); at_dec(b, src); at_cstr(b, ";\n")
+        }
+        metal_emit_raw_store_n(ctx, bk, base, disp, as_id, w)
+    }
+}
+
+fn metal_emit_vec_store_body(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, src: i64, tid: i64, as_id: i64) {
+    let b = ctx.b
+    let vk = metal_vec_kind(tid)
+    if vk == 8 {
+        metal_die(ctx, 0, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal")
+    }
+    if vk == 0 {
+        metal_die(ctx, 0, "Metal backend: unsupported vector store type")
+    }
+    if vk == 4 {
+        var w: i64 = 0
+        while w < 4 {
+            at_cstr(b, "__t0 = v"); at_dec(b, src); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, ";\n")
+            metal_emit_raw_store32(ctx, bk, base, disp + w * 4, as_id)
+            w += 1
+        }
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    let lb = metal_vec_lane_bytes(vk)
+    let lt = metal_vec_lane_type(vk)
+    var i: i64 = 0
+    while i < ln {
+        if lb == 8 {
+            at_cstr(b, "__t1 = (ulong)v"); at_dec(b, src); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ";\n")
+            metal_emit_raw_store64(ctx, bk, base, disp + i * 8, as_id)
+        } else {
+            if lt[0] == ('f' as u8) {
+                at_cstr(b, "__t0 = as_type<uint>(v"); at_dec(b, src); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ");\n")
+            } else {
+                at_cstr(b, "__t0 = (uint)v"); at_dec(b, src); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ";\n")
+            }
+            metal_emit_raw_store32(ctx, bk, base, disp + i * 4, as_id)
+        }
+        i += 1
+    }
+}
+
+fn metal_emit_load(ctx: *MetalCtx, dst: i64, bk: i64, base: i64, disp: i64, tid: i64, as_id: i64, guarded: bool) {
+    let b = ctx.b
+    if metal_is_f64_tid(tid) {
+        metal_die(ctx, 0, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    if guarded {
+        metal_zero_vreg(ctx, dst)
+        at_cstr(b, "if (__poison == 0u) {\n")
+    }
+    if metal_vec_kind(tid) > 0 {
+        metal_emit_vec_load_body(ctx, dst, bk, base, disp, tid, as_id)
+    } else {
+        metal_emit_load_scalar_body(ctx, dst, bk, base, disp, tid, as_id)
+    }
+    if guarded { metal_s(b, "}\n") }
+}
+
+fn metal_emit_store(ctx: *MetalCtx, bk: i64, base: i64, disp: i64, src: i64, tid: i64, as_id: i64, guarded: bool) {
+    let b = ctx.b
+    if metal_is_f64_tid(tid) {
+        metal_die(ctx, 0, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    if guarded { at_cstr(b, "if (__poison == 0u) {\n") }
+    if metal_vec_kind(tid) > 0 {
+        metal_emit_vec_store_body(ctx, bk, base, disp, src, tid, as_id)
+    } else {
+        metal_emit_store_scalar_body(ctx, bk, base, disp, src, tid, as_id)
+    }
+    if guarded { metal_s(b, "}\n") }
+}
+
+fn metal_emit_copy_loop(ctx: *MetalCtx, dst_v: i64, src_v: i64, nbytes: i64, zero_only: bool) {
+    let b = ctx.b
+    let guard = ctx.poison_on && (!metal_is_priv_ptr(ctx, dst_v) || (!zero_only && !metal_is_priv_ptr(ctx, src_v)))
+    if guard { at_cstr(b, "if (__poison == 0u) {\n") }
+    at_cstr(b, "__mi = 0u;\n")
+    at_cstr(b, "while (__mi < (uint)")
+    at_dec(b, nbytes)
+    at_cstr(b, ") {\n")
+    metal_emit_addr(b, ctx, 0, dst_v, 0, AS_GLOBAL)
+    at_cstr(b, "[__mi] = ")
+    if zero_only {
+        at_cstr(b, "(uchar)0;\n")
+    } else {
+        metal_emit_addr(b, ctx, 0, src_v, 0, AS_GLOBAL)
+        at_cstr(b, "[__mi];\n")
+    }
+    at_cstr(b, "__mi = __mi + 1u;\n}\n")
+    if guard { metal_s(b, "}\n") }
+}
+
+fn metal_barrier_flags(mf: i64) -> *const u8 {
+    let sh = ((mf & GPU_MEM_SHARED) != 0) || mf == 0
+    let gl = (mf & GPU_MEM_GLOBAL) != 0
+    if sh && gl { return "mem_flags::mem_threadgroup | mem_flags::mem_device" }
+    if gl { return "mem_flags::mem_device" }
+    if sh { return "mem_flags::mem_threadgroup" }
+    return "mem_flags::mem_none"
+}
+
+fn metal_emit_barrier(ctx: *MetalCtx, inst: *IRInst) {
+    if ctx.stage == GPU_STAGE_VERTEX || ctx.stage == GPU_STAGE_FRAGMENT {
+        metal_die(ctx, inst.line, "Metal backend: barrier intrinsics are not available in @vertex or @fragment functions")
+    }
+    let b = ctx.b
+    let sc = inst.imm & 15
+    let mf = (inst.imm >> 8) & 15
+    let flags = metal_barrier_flags(mf)
+    if sc == GPU_SCOPE_SUBGROUP {
+        at_cstr(b, "simdgroup_barrier(")
+        at_cstr(b, flags)
+        at_cstr(b, ");\n")
+    } else {
+        at_cstr(b, "threadgroup_barrier(")
+        at_cstr(b, flags)
+        at_cstr(b, ");\n")
+    }
+}
+
+fn metal_emit_fence(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let ord = inst.imm & 15
+    if ord == ATOMIC_RELAXED { return }
+    if ctx.ver < 41 {
+        at_cstr(b, "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);\n")
+        return
+    }
+    at_cstr(b, "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, ")
+    at_cstr(b, metal_mem_order_name(ord))
+    at_cstr(b, ", thread_scope_device);\n")
+}
+
+fn metal_mem_order_name(ord: i64) -> *const u8 {
+    if ord == ATOMIC_ACQUIRE { return "memory_order_acquire" }
+    if ord == ATOMIC_RELEASE { return "memory_order_release" }
+    if ord == ATOMIC_ACQ_REL { return "memory_order_acq_rel" }
+    if ord == ATOMIC_SEQ_CST { return "memory_order_seq_cst" }
+    return "memory_order_relaxed"
+}
+
+fn metal_emit_workitem(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let kind = inst.imm
+    if kind == GPU_WID_FRAG_COORD {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x0 = __frag_coord.x;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x1 = __frag_coord.y;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x2 = __frag_coord.z;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x3 = __frag_coord.w;\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ")
+    if kind == GPU_WID_GLOBAL_X { at_cstr(b, "__gid.x") }
+    else if kind == GPU_WID_GLOBAL_Y { at_cstr(b, "__gid.y") }
+    else if kind == GPU_WID_GLOBAL_Z { at_cstr(b, "__gid.z") }
+    else if kind == GPU_WID_LOCAL_X { at_cstr(b, "__lid.x") }
+    else if kind == GPU_WID_LOCAL_Y { at_cstr(b, "__lid.y") }
+    else if kind == GPU_WID_LOCAL_Z { at_cstr(b, "__lid.z") }
+    else if kind == GPU_WID_WG_X { at_cstr(b, "__tgid.x") }
+    else if kind == GPU_WID_WG_Y { at_cstr(b, "__tgid.y") }
+    else if kind == GPU_WID_WG_Z { at_cstr(b, "__tgid.z") }
+    else if kind == GPU_WID_WG_SIZE_X { at_cstr(b, "__tgsize.x") }
+    else if kind == GPU_WID_WG_SIZE_Y { at_cstr(b, "__tgsize.y") }
+    else if kind == GPU_WID_WG_SIZE_Z { at_cstr(b, "__tgsize.z") }
+    else if kind == GPU_WID_NUM_WG_X { at_cstr(b, "__ntg.x") }
+    else if kind == GPU_WID_NUM_WG_Y { at_cstr(b, "__ntg.y") }
+    else if kind == GPU_WID_NUM_WG_Z { at_cstr(b, "__ntg.z") }
+    else if kind == GPU_WID_LOCAL_LINEAR {
+        at_cstr(b, "(__lid.x + __lid.y * __tgsize.x + __lid.z * __tgsize.x * __tgsize.y)")
+    } else if kind == GPU_WID_VERTEX_ID {
+        at_cstr(b, "__vid")
+    } else if kind == GPU_WID_INSTANCE_ID {
+        at_cstr(b, "__iid")
+    } else if kind == GPU_WID_FRONT_FACING {
+        at_cstr(b, "__front_facing")
+    } else {
+        metal_die(ctx, inst.line, "Metal backend: unknown work-item id")
+    }
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_subgroup_info(ctx: *MetalCtx, inst: *IRInst) {
+    if ctx.stage == GPU_STAGE_VERTEX || ctx.stage == GPU_STAGE_FRAGMENT {
+        metal_die(ctx, inst.line, "Metal backend: subgroup intrinsics are not available in @vertex or @fragment functions")
+    }
+    let b = ctx.b
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ")
+    if inst.imm == GPU_SG_SIZE { at_cstr(b, "__simd_size") }
+    else if inst.imm == GPU_SG_LANE { at_cstr(b, "__simd_lane") }
+    else if inst.imm == GPU_SG_ID { at_cstr(b, "__simd_gid") }
+    else if inst.imm == GPU_SG_COUNT { at_cstr(b, "__simd_groups") }
+    else { metal_die(ctx, inst.line, "Metal backend: unknown subgroup info") }
+    at_cstr(b, ";\n")
+}
+
+fn metal_sg_type_ok(tid: i64) -> bool {
+    let k = g_types[tid].kind
+    return k == TypeKind.I32 || k == TypeKind.U32 || k == TypeKind.F32 ||
+           k == TypeKind.I16 || k == TypeKind.U16 || k == TypeKind.I64 || k == TypeKind.U64
+}
+
+fn metal_sg_is_64(tid: i64) -> bool {
+    let k = g_types[tid].kind
+    return k == TypeKind.I64 || k == TypeKind.U64
+}
+
+fn metal_sg_is_16(tid: i64) -> bool {
+    let k = g_types[tid].kind
+    return k == TypeKind.I16 || k == TypeKind.U16
+}
+
+fn metal_sg_shuf_fn(sub: i64) -> *const u8 {
+    if sub == GPU_SGS_BROADCAST { return "simd_broadcast" }
+    if sub == GPU_SGS_SHUFFLE { return "simd_shuffle" }
+    if sub == GPU_SGS_XOR { return "simd_shuffle_xor" }
+    if sub == GPU_SGS_UP { return "simd_shuffle_up" }
+    if sub == GPU_SGS_DOWN { return "simd_shuffle_down" }
+    return "simd_shuffle_rotate_down"
+}
+
+fn metal_sg_type_error(ctx: *MetalCtx, inst: *IRInst) {
+    metal_die(ctx, inst.line, "MSL 64-bit and 16-bit SIMD-group operations are not available; use 32-bit element types or remove metal from --gpu")
+}
+
+fn metal_require_compute_sg(ctx: *MetalCtx, line: i64) {
+    if ctx.stage == GPU_STAGE_VERTEX || ctx.stage == GPU_STAGE_FRAGMENT {
+        metal_die(ctx, line, "Metal backend: subgroup intrinsics are not available in @vertex or @fragment functions")
+    }
+}
+
+fn metal_emit_subgroup_vote(ctx: *MetalCtx, inst: *IRInst) {
+    metal_require_compute_sg(ctx, inst.line)
+    let b = ctx.b
+    let sub = inst.imm
+    let dt = metal_vtid(ctx, inst.dst)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(")
+    if sub == GPU_SGV_ELECT {
+        at_cstr(b, "simd_is_first()")
+    } else if sub == GPU_SGV_BALLOT {
+        // Mask bits above the actual SIMD width: simd_vote's upper bits are unspecified.
+        at_cstr(b, "(((ulong)simd_ballot(v"); at_dec(b, inst.a); at_cstr(b, " != 0)) & ((__simd_size >= 64u) ? 0xFFFFFFFFFFFFFFFFul : ((1ul << (ulong)__simd_size) - 1ul)))")
+        at_cstr(b, ");\n")
+        return
+    } else if sub == GPU_SGV_ALL {
+        at_cstr(b, "simd_all(v"); at_dec(b, inst.a); at_cstr(b, " != 0)")
+    } else {
+        at_cstr(b, "simd_any(v"); at_dec(b, inst.a); at_cstr(b, " != 0)")
+    }
+    at_cstr(b, ");\n")
+}
+
+fn metal_emit_subgroup_shuffle(ctx: *MetalCtx, inst: *IRInst) {
+    metal_require_compute_sg(ctx, inst.line)
+    let b = ctx.b
+    let tid = inst.tid
+    if !metal_sg_type_ok(tid) { metal_sg_type_error(ctx, inst); return }
+    let dt = metal_vtid(ctx, inst.dst)
+    let sub = inst.imm
+    let sfn = metal_sg_shuf_fn(sub)
+    if metal_sg_is_64(tid) {
+        at_cstr(b, "__sg_lo = "); at_cstr(b, sfn); at_cstr(b, "((uint)((ulong)v"); at_dec(b, inst.a); at_cstr(b, " & 0xFFFFFFFFul), (ushort)v"); at_dec(b, inst.b); at_cstr(b, ");\n")
+        at_cstr(b, "__sg_hi = "); at_cstr(b, sfn); at_cstr(b, "((uint)(((ulong)v"); at_dec(b, inst.a); at_cstr(b, ") >> 32), (ushort)v"); at_dec(b, inst.b); at_cstr(b, ");\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")((ulong)__sg_lo | (((ulong)__sg_hi) << 32));\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")(")
+    at_cstr(b, sfn); at_cstr(b, "(")
+    if metal_sg_is_16(tid) {
+        if g_types[tid].kind == TypeKind.I16 { at_cstr(b, "(int)") } else { at_cstr(b, "(uint)") }
+    }
+    at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ", (ushort)v"); at_dec(b, inst.b); at_cstr(b, "));\n")
+}
+
+fn metal_emit_subgroup_reduce(ctx: *MetalCtx, inst: *IRInst) {
+    metal_require_compute_sg(ctx, inst.line)
+    let b = ctx.b
+    let tid = inst.tid
+    if !metal_sg_type_ok(tid) { metal_sg_type_error(ctx, inst); return }
+    let dt = metal_vtid(ctx, inst.dst)
+    if metal_sg_is_64(tid) {
+        let is_signed = (g_types[tid].kind == TypeKind.I64)
+        at_cstr(b, "__sg_acc = (ulong)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "__sg_d = 1u;\nwhile (__sg_d < __simd_size) {\n")
+        at_cstr(b, "__sg_lo = simd_shuffle_xor((uint)(__sg_acc & 0xFFFFFFFFul), (ushort)__sg_d);\n")
+        at_cstr(b, "__sg_hi = simd_shuffle_xor((uint)(__sg_acc >> 32), (ushort)__sg_d);\n")
+        at_cstr(b, "__sg_o = (ulong)__sg_lo | (((ulong)__sg_hi) << 32);\n")
+        if inst.imm == GPU_SGR_MIN {
+            if is_signed { at_cstr(b, "if ((long)__sg_o < (long)__sg_acc) { __sg_acc = __sg_o; }\n") }
+            else { at_cstr(b, "if (__sg_o < __sg_acc) { __sg_acc = __sg_o; }\n") }
+        } else if inst.imm == GPU_SGR_MAX {
+            if is_signed { at_cstr(b, "if ((long)__sg_o > (long)__sg_acc) { __sg_acc = __sg_o; }\n") }
+            else { at_cstr(b, "if (__sg_o > __sg_acc) { __sg_acc = __sg_o; }\n") }
+        } else {
+            at_cstr(b, "__sg_acc = __sg_acc + __sg_o;\n")
+        }
+        at_cstr(b, "__sg_d = __sg_d << 1;\n}\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__sg_acc;\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")(")
+    if inst.imm == GPU_SGR_MIN { at_cstr(b, "simd_min(") }
+    else if inst.imm == GPU_SGR_MAX { at_cstr(b, "simd_max(") }
+    else { at_cstr(b, "simd_sum(") }
+    if metal_sg_is_16(tid) {
+        if g_types[tid].kind == TypeKind.I16 { at_cstr(b, "(int)") } else { at_cstr(b, "(uint)") }
+    }
+    at_cstr(b, "v"); at_dec(b, inst.a)
+    at_cstr(b, "));\n")
+}
+
+fn metal_emit_subgroup_scan(ctx: *MetalCtx, inst: *IRInst) {
+    metal_require_compute_sg(ctx, inst.line)
+    let b = ctx.b
+    let tid = inst.tid
+    if !metal_sg_type_ok(tid) { metal_sg_type_error(ctx, inst); return }
+    let dt = metal_vtid(ctx, inst.dst)
+    if metal_sg_is_64(tid) {
+        at_cstr(b, "__sg_acc = (ulong)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "__sg_d = 1u;\nwhile (__sg_d < __simd_size) {\n")
+        at_cstr(b, "__sg_lo = simd_shuffle_up((uint)(__sg_acc & 0xFFFFFFFFul), (ushort)__sg_d);\n")
+        at_cstr(b, "__sg_hi = simd_shuffle_up((uint)(__sg_acc >> 32), (ushort)__sg_d);\n")
+        at_cstr(b, "__sg_o = (ulong)__sg_lo | (((ulong)__sg_hi) << 32);\n")
+        at_cstr(b, "if (__simd_lane >= __sg_d) { __sg_acc = __sg_acc + __sg_o; }\n")
+        at_cstr(b, "__sg_d = __sg_d << 1;\n}\n")
+        if inst.imm == GPU_SGSC_EXC_ADD {
+            at_cstr(b, "__sg_acc = __sg_acc - (ulong)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__sg_acc;\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")(")
+    if inst.imm == GPU_SGSC_EXC_ADD { at_cstr(b, "simd_prefix_exclusive_sum(") }
+    else { at_cstr(b, "simd_prefix_inclusive_sum(") }
+    if metal_sg_is_16(tid) {
+        if g_types[tid].kind == TypeKind.I16 { at_cstr(b, "(int)") } else { at_cstr(b, "(uint)") }
+    }
+    at_cstr(b, "v"); at_dec(b, inst.a)
+    at_cstr(b, "));\n")
+}
+
+// --- Traps and poisoned lanes ------------------------------------------------
+
+fn metal_trap_store32_at(ctx: *MetalCtx, off: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 4 {
+        at_cstr(b, "(__trap)[")
+        at_dec(b, off + k)
+        at_cstr(b, "] = (uchar)(__t0 >> ")
+        at_dec(b, k * 8)
+        at_cstr(b, ");\n")
+        k += 1
+    }
+}
+
+fn metal_trap_store64_at(ctx: *MetalCtx, off: i64) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 8 {
+        at_cstr(b, "(__trap)[")
+        at_dec(b, off + k)
+        at_cstr(b, "] = (uchar)(__t1 >> ")
+        at_dec(b, k * 8)
+        at_cstr(b, ");\n")
+        k += 1
+    }
+}
+
+fn metal_ir_trap_active(inst: *IRInst) -> bool {
+    if g_gpu_trap_mode == GPU_TRAP_OFF { return false }
+    let op = inst.op
+    if op == IROp.BoundsTrap {
+        return !((inst.proof & PRF_GPU_BOUNDS_THREAD) != 0 && g_mem_no_proof_elision == 0)
+    }
+    return op == IROp.NullTrap || op == IROp.GpuTrap
+}
+
+fn metal_emit_zero_ret(ctx: *MetalCtx) {
+    let b = ctx.b
+    if ctx.stage == GPU_STAGE_VERTEX {
+        at_cstr(b, "{ __out.position = float4(0.0f, 0.0f, 0.0f, 0.0f); return __out; }\n")
+    } else if ctx.stage == GPU_STAGE_FRAGMENT {
+        if (ctx.mod_color_mask & (~1)) != 0 {
+            at_cstr(b, "{ __out.color0 = float4(0.0f, 0.0f, 0.0f, 0.0f); return __out; }\n")
+        } else {
+            at_cstr(b, "{ __out.color = float4(0.0f, 0.0f, 0.0f, 0.0f); return __out; }\n")
+        }
+    } else {
+        at_cstr(b, "return;\n")
+    }
+}
+
+fn metal_emit_trap_record(ctx: *MetalCtx, kind: i64, line: i64, bad_v: i64, bad_imm: i64, exp_v: i64, exp_imm: i64) {
+    let b = ctx.b
+    at_cstr(b, "__at_u = 0u;\nwhile (true) {\n")
+    at_cstr(b, "__ok = atomic_compare_exchange_weak_explicit((device atomic_uint*)(__trap), &__at_u, 1u, memory_order_relaxed, memory_order_relaxed);\n")
+    at_cstr(b, "if (__ok) { break; }\nif (__at_u != 0u) { break; }\n}\n")
+    at_cstr(b, "if (__ok) {\n")
+    at_cstr(b, "__t0 = (uint)"); at_dec(b, kind); at_cstr(b, "u;\n")
+    metal_trap_store32_at(ctx, 4)
+    at_cstr(b, "__t0 = (uint)"); at_dec(b, line); at_cstr(b, "u;\n")
+    metal_trap_store32_at(ctx, 12)
+    if ctx.stage == GPU_STAGE_VERTEX {
+        at_cstr(b, "__t0 = __vid;\n")
+        metal_trap_store32_at(ctx, 16)
+        at_cstr(b, "__t0 = __iid;\n")
+        metal_trap_store32_at(ctx, 20)
+        at_cstr(b, "__t0 = 0u;\n")
+        metal_trap_store32_at(ctx, 24)
+        at_cstr(b, "__t0 = 0u;\n")
+        metal_trap_store32_at(ctx, 28)
+    } else if ctx.stage == GPU_STAGE_FRAGMENT {
+        at_cstr(b, "__t0 = (uint)__frag_coord.x;\n")
+        metal_trap_store32_at(ctx, 16)
+        at_cstr(b, "__t0 = (uint)__frag_coord.y;\n")
+        metal_trap_store32_at(ctx, 20)
+        at_cstr(b, "__t0 = 0u;\n")
+        metal_trap_store32_at(ctx, 24)
+        at_cstr(b, "__t0 = 0u;\n")
+        metal_trap_store32_at(ctx, 28)
+    } else {
+        at_cstr(b, "__t0 = __gid.x;\n")
+        metal_trap_store32_at(ctx, 16)
+        at_cstr(b, "__t0 = __gid.y;\n")
+        metal_trap_store32_at(ctx, 20)
+        at_cstr(b, "__t0 = __gid.z;\n")
+        metal_trap_store32_at(ctx, 24)
+        at_cstr(b, "__t0 = (__lid.x + __lid.y * __tgsize.x + __lid.z * __tgsize.x * __tgsize.y);\n")
+        metal_trap_store32_at(ctx, 28)
+    }
+    if bad_v >= 0 {
+        at_cstr(b, "__t1 = (ulong)v"); at_dec(b, bad_v); at_cstr(b, ";\n")
+    } else {
+        at_cstr(b, "__t1 = (ulong)"); at_dec(b, bad_imm); at_cstr(b, "ul;\n")
+    }
+    metal_trap_store64_at(ctx, 32)
+    if exp_v >= 0 {
+        at_cstr(b, "__t1 = (ulong)v"); at_dec(b, exp_v); at_cstr(b, ";\n")
+    } else {
+        at_cstr(b, "__t1 = (ulong)"); at_dec(b, exp_imm); at_cstr(b, "ul;\n")
+    }
+    metal_trap_store64_at(ctx, 40)
+    at_cstr(b, "atomic_store_explicit((device atomic_uint*)(__trap), 2u, memory_order_relaxed);\n")
+    at_cstr(b, "}\n")
+}
+
+fn metal_emit_trap_check(ctx: *MetalCtx, inst: *IRInst, ends: bool) {
+    let b = ctx.b
+    let op = inst.op
+    let kind = gpu_trap_kind(inst)
+    let line = gpu_trap_line(inst)
+    var cond: *const u8 = ""
+    let _ = cond
+    at_cstr(b, "if (")
+    if op == IROp.BoundsTrap {
+        at_cstr(b, "((ulong)v"); at_dec(b, inst.a); at_cstr(b, " >= (ulong)v"); at_dec(b, inst.b); at_cstr(b, ")")
+    } else if op == IROp.NullTrap {
+        at_cstr(b, "((ulong)v"); at_dec(b, inst.a); at_cstr(b, " == 0ul)")
+    } else {
+        if inst.a >= 0 {
+            at_cstr(b, "(v"); at_dec(b, inst.a); at_cstr(b, " != 0)")
+        } else {
+            at_cstr(b, "(true)")
+        }
+    }
+    at_cstr(b, ") {\n")
+    if op == IROp.BoundsTrap {
+        metal_emit_trap_record(ctx, kind, line, inst.a, 0, inst.b, 0)
+    } else {
+        metal_emit_trap_record(ctx, kind, line, inst.a, 0, -1, 0)
+    }
+    if ends || !ctx.poison_on {
+        metal_emit_zero_ret(ctx)
+    } else {
+        at_cstr(b, "__poison = 1u;\n")
+    }
+    at_cstr(b, "}\n")
+}
+
+fn metal_emit_watchdog_check(ctx: *MetalCtx) {
+    let b = ctx.b
+    at_cstr(b, "__wd = __wd - 1u;\n")
+    at_cstr(b, "if (__wd == 0u) {\n")
+    metal_emit_trap_record(ctx, GPU_TRAP_KIND_WATCHDOG, 0, -1, g_gpu_watchdog_iters, -1, g_gpu_watchdog_iters)
+    metal_emit_zero_ret(ctx)
+    at_cstr(b, "}\n")
+}
+
+// --- Atomics -----------------------------------------------------------------
+
+fn metal_atomic_elem_name(tid: i64) -> *const u8 {
+    let k = g_types[tid].kind
+    if k == TypeKind.I32 { return "int" }
+    if k == TypeKind.U32 { return "uint" }
+    if k == TypeKind.F32 { return "float" }
+    return ""
+}
+
+fn metal_atomic_type_name(tid: i64) -> *const u8 {
+    let k = g_types[tid].kind
+    if k == TypeKind.I32 { return "atomic_int" }
+    if k == TypeKind.U32 { return "atomic_uint" }
+    if k == TypeKind.F32 { return "atomic_float" }
+    return ""
+}
+
+fn metal_emit_atomic_ptr(ctx: *MetalCtx, inst: *IRInst, as_id: i64) {
+    let b = ctx.b
+    at_ch(b, '(')
+    at_cstr(b, metal_as_prefix(as_id))
+    at_cstr(b, metal_atomic_type_name(inst.tid))
+    at_cstr(b, "*)(")
+    metal_emit_addr(b, ctx, 0, inst.a, 0, as_id)
+    at_ch(b, ')')
+}
+
+fn metal_emit_atomic(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let sub = inst.imm & 255
+    let ord = (inst.imm >> 8) & 15
+    let as_id = (inst.imm >> 16) & 15
+    let elem = inst.tid
+    let val_ty = metal_atomic_elem_name(elem)
+    if val_ty[0] == 0u8 {
+        metal_die(ctx, inst.line, "MSL atomics require 32-bit int, uint or float element types; 8/16/64-bit atomics cannot target Metal")
+    }
+    if type_sizeof(elem) != 4 {
+        metal_die(ctx, inst.line, "MSL atomics require 32-bit element types; 64-bit atomics cannot target Metal")
+    }
+    if as_id == AS_PRIVATE {
+        metal_die(ctx, inst.line, "Metal atomics cannot operate on thread-local memory")
+    }
+    if as_id == AS_SHARED && g_types[elem].kind == TypeKind.F32 && ctx.ver < 41 {
+        metal_die(ctx, inst.line, "Metal 3.2 supports float atomics only in device memory; use --gpu=metal:4.1 or a 32-bit integer")
+    }
+    if ord != ATOMIC_RELAXED && ctx.ver < 41 {
+        metal_die(ctx, inst.line, "ordered atomics require MSL 4.1; use relaxed ordering or --gpu=metal:4.1")
+    }
+    if g_types[elem].kind == TypeKind.F32 && (sub == GPU_ATM_AND || sub == GPU_ATM_OR || sub == GPU_ATM_XOR || sub == GPU_ATM_MIN || sub == GPU_ATM_MAX) {
+        metal_die(ctx, inst.line, "MSL atomic_float supports load, store, exchange, add, sub and compare-exchange only")
+    }
+    let guard = ctx.poison_on && (inst.proof & PRF_GPU_NO_POISON) == 0
+    if guard {
+        if inst.dst >= 0 { metal_zero_vreg(ctx, inst.dst) }
+        at_cstr(b, "if (__poison == 0u) {\n")
+    }
+    let dt = metal_vtid(ctx, inst.dst)
+    let ord_s = metal_mem_order_name(ord)
+    if sub == GPU_ATM_LOAD {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")atomic_load_explicit(")
+        metal_emit_atomic_ptr(ctx, inst, as_id)
+        at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ");\n")
+    } else if sub == GPU_ATM_STORE {
+        at_cstr(b, "atomic_store_explicit(")
+        metal_emit_atomic_ptr(ctx, inst, as_id)
+        at_cstr(b, ", ("); at_cstr(b, val_ty); at_cstr(b, ")v"); at_dec(b, inst.b)
+        at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ");\n")
+    } else if sub == GPU_ATM_CAS {
+        var fail = ATOMIC_RELAXED
+        if ord == ATOMIC_ACQUIRE || ord >= ATOMIC_ACQ_REL { fail = ATOMIC_ACQUIRE }
+        let fail_s = metal_mem_order_name(fail)
+        if g_types[elem].kind == TypeKind.I32 {
+            at_cstr(b, "__at_i = (int)v"); at_dec(b, inst.b); at_cstr(b, ";\n__at_orig_i = __at_i;\n__ok = false;\nwhile (true) {\n")
+            at_cstr(b, "__ok = atomic_compare_exchange_weak_explicit(")
+            metal_emit_atomic_ptr(ctx, inst, as_id)
+            at_cstr(b, ", &__at_i, (int)v"); at_dec(b, inst.aux); at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ", "); at_cstr(b, fail_s); at_cstr(b, ");\n")
+            at_cstr(b, "if (__ok) { break; }\nif (__at_i != __at_orig_i) { break; }\n}\nv"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__at_i;\n")
+        } else if g_types[elem].kind == TypeKind.U32 {
+            at_cstr(b, "__at_u = (uint)v"); at_dec(b, inst.b); at_cstr(b, ";\n__at_orig_u = __at_u;\n__ok = false;\nwhile (true) {\n")
+            at_cstr(b, "__ok = atomic_compare_exchange_weak_explicit(")
+            metal_emit_atomic_ptr(ctx, inst, as_id)
+            at_cstr(b, ", &__at_u, (uint)v"); at_dec(b, inst.aux); at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ", "); at_cstr(b, fail_s); at_cstr(b, ");\n")
+            at_cstr(b, "if (__ok) { break; }\nif (__at_u != __at_orig_u) { break; }\n}\nv"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__at_u;\n")
+        } else {
+            at_cstr(b, "__at_f = (float)v"); at_dec(b, inst.b); at_cstr(b, ";\n__at_orig_f = __at_f;\n__ok = false;\nwhile (true) {\n")
+            at_cstr(b, "__ok = atomic_compare_exchange_weak_explicit(")
+            metal_emit_atomic_ptr(ctx, inst, as_id)
+            at_cstr(b, ", &__at_f, (float)v"); at_dec(b, inst.aux); at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ", "); at_cstr(b, fail_s); at_cstr(b, ");\n")
+            at_cstr(b, "if (__ok) { break; }\nif (__at_f != __at_orig_f) { break; }\n}\nv"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__at_f;\n")
+        }
+    } else {
+        var fname: *const u8 = "atomic_exchange_explicit"
+        if sub == GPU_ATM_ADD { fname = "atomic_fetch_add_explicit" }
+        else if sub == GPU_ATM_SUB { fname = "atomic_fetch_sub_explicit" }
+        else if sub == GPU_ATM_MIN { fname = "atomic_fetch_min_explicit" }
+        else if sub == GPU_ATM_MAX { fname = "atomic_fetch_max_explicit" }
+        else if sub == GPU_ATM_AND { fname = "atomic_fetch_and_explicit" }
+        else if sub == GPU_ATM_OR { fname = "atomic_fetch_or_explicit" }
+        else if sub == GPU_ATM_XOR { fname = "atomic_fetch_xor_explicit" }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")"); at_cstr(b, fname); at_ch(b, '(')
+        metal_emit_atomic_ptr(ctx, inst, as_id)
+        at_cstr(b, ", ("); at_cstr(b, val_ty); at_cstr(b, ")v"); at_dec(b, inst.b)
+        at_cstr(b, ", "); at_cstr(b, ord_s); at_cstr(b, ");\n")
+    }
+    if guard { metal_s(b, "}\n") }
+}
+
+// --- Scalar constants, casts and ALU ---------------------------------------
+
+fn metal_uint_op_name(sz: i64) -> *const u8 {
+    if sz == 8 { return "ulong" }
+    return "uint"
+}
+
+fn metal_sint_op_name(sz: i64) -> *const u8 {
+    if sz == 8 { return "long" }
+    return "int"
+}
+
+fn metal_emit_const_i(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ")
+    if type_is_ptr(dt) {
+        at_ch(b, '('); at_cstr(b, metal_as_ptr_name(type_addr_space(dt))); at_cstr(b, ")(ulong)")
+        metal_hex_u64(b, inst.imm)
+        at_cstr(b, "ul")
+    } else {
+        let k = g_types[dt].kind
+        if k == TypeKind.Bool {
+            if inst.imm != 0 { at_cstr(b, "true") } else { at_cstr(b, "false") }
+        } else if k == TypeKind.F32 {
+            at_cstr(b, "as_type<float>(")
+            metal_hex_u32(b, inst.imm)
+            at_cstr(b, "u)")
+        } else {
+            let sz = type_sizeof(dt)
+            at_ch(b, '('); at_cstr(b, metal_scalar_name(dt)); at_ch(b, ')')
+            if sz == 8 {
+                metal_hex_u64(b, inst.imm)
+                at_cstr(b, "ul")
+            } else if sz == 4 {
+                metal_hex_u32(b, inst.imm)
+                at_cstr(b, "u")
+            } else {
+                at_hex(b, (inst.imm as u64) & 0xFFFFu64)
+                at_cstr(b, "u")
+            }
+        }
+    }
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_const_f(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    if metal_is_f64_tid(dt) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = as_type<float>(")
+    metal_hex_u32(b, inst.imm)
+    at_cstr(b, "u);\n")
+}
+
+fn metal_emit_cast(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let st = metal_vtid(ctx, inst.a)
+    let dt = inst.tid
+    if metal_is_f64_tid(st) || metal_is_f64_tid(dt) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    if type_is_simd(st) || type_is_simd(dt) {
+        metal_die(ctx, inst.line, "Metal backend: vector casts are not part of the MSL subset")
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    if type_is_ptr(dt) { metal_emit_ptr_type(b, ctx, inst.dst, dt) } else { metal_type_emit(b, dt) }
+    at_cstr(b, ")")
+    if type_is_ptr(dt) && type_is_ptr(st) {
+        if metal_vspace(ctx, inst.dst) != metal_vspace(ctx, inst.a) {
+            metal_die(ctx, inst.line, "cannot cast a pointer between Metal address spaces")
+        }
+        at_cstr(b, "v"); at_dec(b, inst.a)
+    } else if type_is_ptr(dt) {
+        at_cstr(b, "v"); at_dec(b, inst.a)
+    } else if type_is_ptr(st) {
+        at_cstr(b, "(ulong)v"); at_dec(b, inst.a)
+    } else {
+        at_cstr(b, "v"); at_dec(b, inst.a)
+    }
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_int_bin(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let ot = metal_vtid(ctx, inst.a)
+    let sz = type_sizeof(ot)
+    // Pointer arithmetic is byte-addressed in the GPU IR.
+    if type_is_ptr(dt) || type_is_ptr(ot) {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+        if type_is_ptr(dt) { metal_emit_ptr_type(b, ctx, inst.dst, dt) } else { metal_type_emit(b, dt) }
+        at_cstr(b, ")(")
+        if op == IROp.Add {
+            at_cstr(b, "((ulong)v"); at_dec(b, inst.a); at_cstr(b, ") + ((ulong)v"); at_dec(b, inst.b); at_cstr(b, ")")
+        } else if op == IROp.Sub {
+            at_cstr(b, "((ulong)v"); at_dec(b, inst.a); at_cstr(b, ") - ((ulong)v"); at_dec(b, inst.b); at_cstr(b, ")")
+        } else {
+            metal_die(ctx, inst.line, "Metal backend: unsupported pointer arithmetic operation")
+        }
+        at_cstr(b, ");\n")
+        return
+    }
+    let ub = metal_uint_op_name(sz)
+    let sb = metal_sint_op_name(sz)
+    if op == IROp.Shl || op == IROp.Shr || op == IROp.Sar {
+        let bits = sz * 8
+        at_cstr(b, "__t2 = ((uint)v"); at_dec(b, inst.b); at_cstr(b, ") & ")
+        at_dec(b, bits - 1); at_cstr(b, "u;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+        metal_type_emit(b, dt); at_cstr(b, ")(")
+        if op == IROp.Shl {
+            at_cstr(b, "("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a)
+            at_cstr(b, " << __t2")
+        } else if op == IROp.Shr {
+            if sz <= 2 {
+                at_cstr(b, "((("); at_cstr(b, "uint"); at_cstr(b, ")v"); at_dec(b, inst.a)
+                at_cstr(b, " & "); at_dec(b, (1 << bits) - 1); at_cstr(b, "u) >> __t2)")
+            } else {
+                at_cstr(b, "(("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a)
+                at_cstr(b, " >> __t2)")
+            }
+        } else {
+            if sz == 8 { at_cstr(b, "((long)v") } else { at_cstr(b, "((int)v") }
+            at_dec(b, inst.a); at_cstr(b, " >> __t2)")
+        }
+        at_cstr(b, ");\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")(")
+    if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.And || op == IROp.Or || op == IROp.Xor {
+        var mn = "+"
+        if op == IROp.Sub { mn = "-" }
+        else if op == IROp.Mul { mn = "*" }
+        else if op == IROp.And { mn = "&" }
+        else if op == IROp.Or { mn = "|" }
+        else if op == IROp.Xor { mn = "^" }
+        at_cstr(b, "("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a)
+        at_cstr(b, " "); at_cstr(b, mn); at_cstr(b, " (")
+        at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.b)
+    } else if op == IROp.SDiv || op == IROp.SRem {
+        at_cstr(b, "("); at_cstr(b, sb); at_cstr(b, ")v"); at_dec(b, inst.a)
+        if op == IROp.SDiv { at_cstr(b, " / (") } else { at_cstr(b, " % (") }
+        at_cstr(b, sb); at_cstr(b, ")v"); at_dec(b, inst.b)
+    } else if op == IROp.UDiv || op == IROp.URem {
+        at_cstr(b, "("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a)
+        if op == IROp.UDiv { at_cstr(b, " / (") } else { at_cstr(b, " % (") }
+        at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.b)
+    } else {
+        metal_die(ctx, inst.line, "Metal backend: unsupported integer operation")
+    }
+    at_cstr(b, ");\n")
+}
+
+fn metal_emit_int_un(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let ot = metal_vtid(ctx, inst.a)
+    let sz = type_sizeof(ot)
+    let ub = metal_uint_op_name(sz)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")")
+    if op == IROp.Neg {
+        at_cstr(b, "((("); at_cstr(b, ub); at_cstr(b, ")0) - (("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, "))")
+    } else if op == IROp.BitNot {
+        at_cstr(b, "(~("); at_cstr(b, ub); at_cstr(b, ")v"); at_dec(b, inst.a); at_ch(b, ')')
+    } else {
+        at_cstr(b, "(v"); at_dec(b, inst.a); at_cstr(b, " == 0)")
+    }
+    at_cstr(b, ";\n")
+}
+
+fn metal_emit_rotate(ctx: *MetalCtx, inst: *IRInst, left: bool) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let ot = metal_vtid(ctx, inst.a)
+    let sz = type_sizeof(ot)
+    let bits = sz * 8
+    at_cstr(b, "__t2 = ((uint)v"); at_dec(b, inst.b); at_cstr(b, ") & ")
+    at_dec(b, bits - 1); at_cstr(b, "u;\n")
+    if sz == 8 {
+        at_cstr(b, "__t1 = (ulong)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(__t2 == 0u ? __t1 : (")
+        if left { at_cstr(b, "(__t1 << __t2) | (__t1 >> (64u - __t2))") }
+        else { at_cstr(b, "(__t1 >> __t2) | (__t1 << (64u - __t2))") }
+        at_cstr(b, "));\n")
+        return
+    }
+    at_cstr(b, "__t3 = ((uint)v"); at_dec(b, inst.a); at_cstr(b, ") & ")
+    if sz == 4 { at_cstr(b, "0xFFFFFFFFu") }
+    else { at_dec(b, (1 << bits) - 1); at_cstr(b, "u") }
+    at_cstr(b, ";\n")
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(__t2 == 0u ? __t3 : (")
+    if left { at_cstr(b, "(__t3 << __t2) | (__t3 >> ("); at_dec(b, bits); at_cstr(b, "u - __t2))") }
+    else { at_cstr(b, "(__t3 >> __t2) | (__t3 << ("); at_dec(b, bits); at_cstr(b, "u - __t2))") }
+    at_cstr(b, "));\n")
+}
+
+fn metal_emit_cmp(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let ot = metal_vtid(ctx, inst.a)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (")
+    metal_type_emit(b, dt)
+    at_cstr(b, ")(")
+    if op == IROp.Eq { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " == v"); at_dec(b, inst.b) }
+    else if op == IROp.Ne { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " != v"); at_dec(b, inst.b) }
+    else if op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe {
+        var st = metal_sint_op_name(type_sizeof(ot))
+        if type_is_ptr(ot) { st = "long" }
+        at_cstr(b, "(("); at_cstr(b, st); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, ")")
+        if op == IROp.SLt { at_cstr(b, " < (") } else if op == IROp.SLe { at_cstr(b, " <= (") }
+        else if op == IROp.SGt { at_cstr(b, " > (") } else { at_cstr(b, " >= (") }
+        at_cstr(b, st); at_cstr(b, ")v"); at_dec(b, inst.b)
+    } else if op == IROp.ULt || op == IROp.ULe || op == IROp.UGt || op == IROp.UGe {
+        var ut = metal_uint_op_name(type_sizeof(ot))
+        if type_is_ptr(ot) { ut = "ulong" }
+        at_cstr(b, "(("); at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, ")")
+        if op == IROp.ULt { at_cstr(b, " < (") } else if op == IROp.ULe { at_cstr(b, " <= (") }
+        else if op == IROp.UGt { at_cstr(b, " > (") } else { at_cstr(b, " >= (") }
+        at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.b)
+    } else if op == IROp.FEq { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " == v"); at_dec(b, inst.b) }
+    else if op == IROp.FNe { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " != v"); at_dec(b, inst.b) }
+    else if op == IROp.FLt { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " < v"); at_dec(b, inst.b) }
+    else if op == IROp.FLe { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " <= v"); at_dec(b, inst.b) }
+    else if op == IROp.FGt { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " > v"); at_dec(b, inst.b) }
+    else { at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, " >= v"); at_dec(b, inst.b) }
+    at_cstr(b, ");\n")
+}
+
+fn metal_emit_float_bin(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    if metal_is_f64_tid(dt) || metal_is_f64_tid(metal_vtid(ctx, inst.a)) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(")
+    if op == IROp.FNeg {
+        at_cstr(b, "-v"); at_dec(b, inst.a)
+    } else if op == IROp.FSqrt {
+        at_cstr(b, "sqrt(v"); at_dec(b, inst.a); at_ch(b, ')')
+    } else if op == IROp.FMin || op == IROp.FMax {
+        at_cstr(b, "(v"); at_dec(b, inst.a)
+        if op == IROp.FMin { at_cstr(b, " < v") } else { at_cstr(b, " > v") }
+        at_dec(b, inst.b); at_cstr(b, ") ? v"); at_dec(b, inst.a); at_cstr(b, " : v"); at_dec(b, inst.b)
+    } else {
+        at_cstr(b, "v"); at_dec(b, inst.a)
+        var mn = " + "
+        if op == IROp.FSub { mn = " - " } else if op == IROp.FMul { mn = " * " } else if op == IROp.FDiv { mn = " / " }
+        at_cstr(b, mn); at_cstr(b, "v"); at_dec(b, inst.b)
+    }
+    at_cstr(b, ");\n")
+}
+
+fn metal_emit_fma(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    if metal_is_f64_tid(metal_vtid(ctx, inst.dst)) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = fma(v"); at_dec(b, inst.a)
+    at_cstr(b, ", v"); at_dec(b, inst.b); at_cstr(b, ", v"); at_dec(b, inst.aux); at_cstr(b, ");\n")
+}
+
+fn metal_emit_asm(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let aop = inst.imm
+    if aop == AsmOp.Popcnt {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")popcount(v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+    } else if aop == AsmOp.Lzcnt {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")clz(v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+    } else if aop == AsmOp.Tzcnt {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")ctz(v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+    } else if aop == AsmOp.Bswap32 {
+        at_cstr(b, "__t0 = (uint)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "__t0 = ((__t0 & 255u) << 24) | ((__t0 & 65280u) << 8) | ((__t0 >> 8) & 65280u) | (__t0 >> 24);\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__t0;\n")
+    } else if aop == AsmOp.Bswap64 {
+        at_cstr(b, "__t1 = (ulong)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "__t1 = ((__t1 & 255ul) << 56) | ((__t1 & 65280ul) << 40) | ((__t1 & 16711680ul) << 24) | ((__t1 & 4278190080ul) << 8) | ((__t1 >> 8) & 4278190080ul) | ((__t1 >> 24) & 16711680ul) | ((__t1 >> 40) & 65280ul) | (__t1 >> 56);\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__t1;\n")
+    } else {
+        metal_die(ctx, inst.line, "Metal backend: unsupported asm pseudo-op")
+    }
+}
+
+// --- SIMD vectors -----------------------------------------------------------
+
+fn metal_emit_vec_zero_dst(ctx: *MetalCtx, vr: i64) {
+    metal_zero_vreg(ctx, vr)
+}
+
+fn metal_vec_field_emit_dst(b: *Buf, vr: i64, field: i64) {
+    at_cstr(b, "v"); at_dec(b, vr); at_cstr(b, ".x"); at_dec(b, field)
+}
+
+fn metal_emit_vec_splat(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let vk = metal_vec_kind(inst.tid)
+    if vk == 0 { metal_die(ctx, inst.line, "Metal backend: VSplat without a vector type") }
+    if vk == 4 {
+        at_cstr(b, "__t0 = ((uint)v"); at_dec(b, inst.a); at_cstr(b, ") & 255u;\n")
+        at_cstr(b, "__t0 = __t0 * 16843009u;\n")
+        var w: i64 = 0
+        while w < 4 {
+            metal_vec_field_emit_dst(b, inst.dst, w); at_cstr(b, " = __t0;\n")
+            w += 1
+        }
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    let lt = metal_vec_lane_type(vk)
+    var i: i64 = 0
+    while i < ln {
+        metal_vec_field_emit_dst(b, inst.dst, i); at_cstr(b, " = ")
+        if lt[0] == ('f' as u8) { at_cstr(b, "v"); at_dec(b, inst.a) }
+        else { at_ch(b, '('); at_cstr(b, lt); at_cstr(b, ")v"); at_dec(b, inst.a) }
+        at_cstr(b, ";\n")
+        i += 1
+    }
+}
+
+fn metal_emit_vec_u8_bin(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    if op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor {
+        var mn = "&"
+        if op == IROp.VOr { mn = "|" } else if op == IROp.VXor { mn = "^" }
+        var w: i64 = 0
+        while w < 4 {
+            metal_vec_field_emit_dst(b, inst.dst, w)
+            at_cstr(b, " = v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, w)
+            at_cstr(b, " "); at_cstr(b, mn); at_cstr(b, " v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, ";\n")
+            w += 1
+        }
+        return
+    }
+    var w: i64 = 0
+    while w < 4 {
+        at_cstr(b, "__t4 = 0u;\n")
+        var j: i64 = 0
+        while j < 4 {
+            let sh = j * 8
+            at_cstr(b, "__t2 = (v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+            at_cstr(b, "__t3 = (v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+            if op == IROp.VAdd { at_cstr(b, "__t2 = (__t2 + __t3) & 255u;\n") }
+            else if op == IROp.VSub { at_cstr(b, "__t2 = (__t2 + 256u - __t3) & 255u;\n") }
+            else if op == IROp.VMul { at_cstr(b, "__t2 = (__t2 * __t3) & 255u;\n") }
+            else if op == IROp.VMinU8 { at_cstr(b, "__t2 = (__t2 < __t3) ? __t2 : __t3;\n") }
+            else { metal_die(ctx, inst.line, "Metal backend: unsupported packed byte operation") }
+            at_cstr(b, "__t4 = __t4 | (__t2 << "); at_dec(b, sh); at_cstr(b, ");\n")
+            j += 1
+        }
+        metal_vec_field_emit_dst(b, inst.dst, w); at_cstr(b, " = __t4;\n")
+        w += 1
+    }
+}
+
+fn metal_vec_float_like(vk: i64) -> bool {
+    return vk == 1 || vk == 5 || vk == 8
+}
+
+fn metal_emit_vec_bin(ctx: *MetalCtx, inst: *IRInst, op: i64) {
+    let b = ctx.b
+    let vk = metal_vec_kind(inst.tid)
+    if vk == 0 { metal_die(ctx, inst.line, "Metal backend: vector operation without vector type") }
+    if vk == 8 { metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal") }
+    if vk == 4 {
+        metal_emit_vec_u8_bin(ctx, inst, op)
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    let lt = metal_vec_lane_type(vk)
+    var i: i64 = 0
+    while i < ln {
+        metal_vec_field_emit_dst(b, inst.dst, i); at_cstr(b, " = ")
+        if op == IROp.VSqrt {
+            at_cstr(b, "sqrt(v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i); at_str(b, "", 0)
+            at_cstr(b, ")")
+        } else if op == IROp.VFma {
+            at_cstr(b, "fma(v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+            at_cstr(b, ", v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+            at_cstr(b, ", v"); at_dec(b, inst.aux); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ")")
+        } else if op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor {
+            var mn = "&"
+            if op == IROp.VOr { mn = "|" } else if op == IROp.VXor { mn = "^" }
+            if metal_vec_float_like(vk) {
+                at_cstr(b, "as_type<float>(as_type<uint>(v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+                at_cstr(b, ") "); at_cstr(b, mn); at_cstr(b, " as_type<uint>(v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, "))")
+            } else if vk == 7 {
+                at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+                at_cstr(b, " "); at_cstr(b, mn); at_cstr(b, " v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+            } else {
+                at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+                at_cstr(b, " "); at_cstr(b, mn); at_cstr(b, " v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+            }
+        } else if op == IROp.VDiv {
+            at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+            at_cstr(b, " / v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+        } else {
+            var mn = "+"
+            if op == IROp.VSub { mn = "-" } else if op == IROp.VMul { mn = "*" }
+            if metal_vec_float_like(vk) {
+                at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+                at_cstr(b, " "); at_cstr(b, mn); at_cstr(b, " v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+            } else {
+                // Wrap integer lane arithmetic through the unsigned type of the lane width.
+                var ut = "uint"
+                if vk == 7 { ut = "ulong" }
+                at_ch(b, '('); at_cstr(b, lt); at_cstr(b, ")(("); at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.a)
+                at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ") "); at_cstr(b, mn); at_cstr(b, " (("); at_cstr(b, ut); at_cstr(b, ")v")
+                at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i); at_ch(b, ')')
+            }
+        }
+        at_cstr(b, ";\n")
+        i += 1
+    }
+}
+
+fn metal_emit_vec_extract(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let vk = metal_vec_kind(inst.tid)
+    let dt = metal_vtid(ctx, inst.dst)
+    if vk == 4 {
+        let w = inst.imm / 4
+        let sh = (inst.imm % 4) * 8
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")((v"); at_dec(b, inst.a)
+        at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u);\n")
+        return
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")v"); at_dec(b, inst.a)
+    at_cstr(b, ".x"); at_dec(b, inst.imm); at_cstr(b, ";\n")
+}
+
+fn metal_emit_vec_insert(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let vk = metal_vec_kind(inst.tid)
+    if vk == 4 {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        let w = inst.imm / 4
+        let sh = (inst.imm % 4) * 8
+        at_cstr(b, "__t0 = v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " & ~(255u << "); at_dec(b, sh); at_cstr(b, ");\n")
+        at_cstr(b, "__t0 = __t0 | (((uint)v"); at_dec(b, inst.b); at_cstr(b, ") & 255u) << "); at_dec(b, sh); at_cstr(b, ";\n")
+        metal_vec_field_emit_dst(b, inst.dst, w); at_cstr(b, " = __t0;\n")
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    let lt = metal_vec_lane_type(vk)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+    metal_vec_field_emit_dst(b, inst.dst, inst.imm); at_cstr(b, " = ")
+    if lt[0] == ('f' as u8) { at_cstr(b, "v"); at_dec(b, inst.b) }
+    else { at_ch(b, '('); at_cstr(b, lt); at_cstr(b, ")v"); at_dec(b, inst.b) }
+    at_cstr(b, ";\n")
+    let _ln = ln
+}
+
+fn metal_emit_vec_hadd(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let vk = metal_vec_kind(inst.tid)
+    let dt = metal_vtid(ctx, inst.dst)
+    if vk == 4 {
+        at_cstr(b, "__t0 = 0u;\n")
+        var w: i64 = 0
+        while w < 4 {
+            var j: i64 = 0
+            while j < 4 {
+                at_cstr(b, "__t0 = __t0 + ((v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, w)
+                at_cstr(b, " >> "); at_dec(b, j * 8); at_cstr(b, ") & 255u);\n")
+                j += 1
+            }
+            w += 1
+        }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(__t0 & 255u);\n")
+        return
+    }
+    if vk == 8 { metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal") }
+    let ln = metal_vec_lanes(vk)
+    let lt = metal_vec_lane_type(vk)
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(")
+    if ln == 4 {
+        if metal_vec_float_like(vk) {
+            at_cstr(b, "(v"); at_dec(b, inst.a); at_cstr(b, ".x0 + v"); at_dec(b, inst.a); at_cstr(b, ".x2) + (v")
+            at_dec(b, inst.a); at_cstr(b, ".x1 + v"); at_dec(b, inst.a); at_cstr(b, ".x3)")
+        } else {
+            var ut = "uint"
+            at_cstr(b, "("); at_cstr(b, lt); at_cstr(b, ")(("); at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, ".x0 + (")
+            at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, ".x2) + (")
+            at_cstr(b, ut); at_cstr(b, ")v"); at_dec(b, inst.a); at_cstr(b, ".x1 + ("); at_cstr(b, ut); at_cstr(b, ")v")
+            at_dec(b, inst.a); at_cstr(b, ".x3)")
+        }
+    } else if ln == 2 {
+        at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x0 + v"); at_dec(b, inst.a); at_cstr(b, ".x1")
+    } else {
+        at_cstr(b, "v"); at_dec(b, inst.a); at_cstr(b, ".x0")
+        var i: i64 = 1
+        while i < ln {
+            at_cstr(b, " + v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, i)
+            i += 1
+        }
+    }
+    at_cstr(b, ");\n")
+}
+
+fn metal_emit_vec_eqmask(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let bit_step = 1
+    var step: i64 = 1
+    if inst.imm != 0 { step = 4 }
+    at_cstr(b, "__t1 = 0ul;\n")
+    var i: i64 = 0
+    while i < 16 {
+        let w = i / 4
+        let sh = (i % 4) * 8
+        at_cstr(b, "__t2 = (v"); at_dec(b, inst.a); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+        at_cstr(b, "__t3 = (v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+        at_cstr(b, "if (__t2 == __t3) { __t1 = __t1 | (1ul << "); at_dec(b, i * step); at_cstr(b, "); }\n")
+        i += 1
+    }
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__t1;\n")
+    let _bit = bit_step
+}
+
+fn metal_emit_vec_select(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let vk = metal_vec_kind(ctx.vtid[inst.dst])
+    if vk == 0 { metal_die(ctx, inst.line, "Metal backend: vector select without vector type") }
+    if vk == 4 {
+        var w: i64 = 0
+        while w < 4 {
+            metal_vec_field_emit_dst(b, inst.dst, w)
+            at_cstr(b, " = (v"); at_dec(b, inst.a); at_cstr(b, " != 0) ? v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, w)
+            at_cstr(b, " : v"); at_dec(b, inst.aux); at_cstr(b, ".x"); at_dec(b, w); at_cstr(b, ";\n")
+            w += 1
+        }
+        return
+    }
+    let ln = metal_vec_lanes(vk)
+    var i: i64 = 0
+    while i < ln {
+        metal_vec_field_emit_dst(b, inst.dst, i)
+        at_cstr(b, " = (v"); at_dec(b, inst.a); at_cstr(b, " != 0) ? v"); at_dec(b, inst.b); at_cstr(b, ".x"); at_dec(b, i)
+        at_cstr(b, " : v"); at_dec(b, inst.aux); at_cstr(b, ".x"); at_dec(b, i); at_cstr(b, ";\n")
+        i += 1
+    }
+}
+
+fn metal_emit_dp4a(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let signed = (inst.imm == GPU_DOT_I8X4)
+    at_cstr(b, "__t0 = 0u;\n")
+    var k: i64 = 0
+    while k < 4 {
+        let sh = k * 8
+        at_cstr(b, "__t2 = (v"); at_dec(b, inst.a); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+        if signed { at_cstr(b, "__t2 = ((__t2 ^ 128u) - 128u) & 0xFFFFFFFFu;\n") }
+        at_cstr(b, "__t3 = (v"); at_dec(b, inst.b); at_cstr(b, " >> "); at_dec(b, sh); at_cstr(b, ") & 255u;\n")
+        if signed { at_cstr(b, "__t3 = ((__t3 ^ 128u) - 128u) & 0xFFFFFFFFu;\n") }
+        at_cstr(b, "__t0 = __t0 + __t2 * __t3;\n")
+        k += 1
+    }
+    at_cstr(b, "__t0 = __t0 + (uint)v"); at_dec(b, inst.aux); at_cstr(b, ";\n")
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__t0;\n")
+}
+
+fn metal_emit_half_conv(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let dt = metal_vtid(ctx, inst.dst)
+    let st = metal_vtid(ctx, inst.a)
+    if metal_is_f64_tid(dt) || metal_is_f64_tid(st) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    if inst.imm == GPU_HCVT_F32_TO_F16 {
+        at_cstr(b, "__h = (half)v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        at_cstr(b, "__t0 = (uint)as_type<ushort>(__h);\n")
+        at_cstr(b, "__t2 = as_type<uint>(v"); at_dec(b, inst.a); at_cstr(b, ") & 0x7FFFFFFFu;\n")
+        at_cstr(b, "if (__t2 > 0x7F800000u) {\n")
+        at_cstr(b, "__t3 = ((as_type<uint>(v"); at_dec(b, inst.a); at_cstr(b, ") >> 16) & 0x8000u) | ((as_type<uint>(v")
+        at_dec(b, inst.a); at_cstr(b, ") >> 13) & 0x1FFu) | 0x7E00u;\n__t0 = __t3;\n}\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")__t0;\n")
+    } else if inst.imm == GPU_HCVT_F16_TO_F32 {
+        at_cstr(b, "__h = as_type<half>((ushort)v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+        at_cstr(b, "__f = (float)__h;\n__t0 = as_type<uint>(__f);\n")
+        at_cstr(b, "__t2 = ((uint)v"); at_dec(b, inst.a); at_cstr(b, ") & 0x7FFFu;\n")
+        at_cstr(b, "if (__t2 > 0x7C00u) {\n")
+        at_cstr(b, "__t3 = (((uint)v"); at_dec(b, inst.a); at_cstr(b, ") << 16) & 0x80000000u;\n")
+        at_cstr(b, "__t3 = __t3 | ((((uint)v"); at_dec(b, inst.a); at_cstr(b, ") << 13) & 0x3FE000u) | 0x7FC00000u;\n__t0 = __t3;\n}\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = as_type<float>(__t0);\n")
+    } else if inst.imm == GPU_HCVT_F32_TO_BF16 {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ("); metal_type_emit(b, dt); at_cstr(b, ")(as_type<uint>(v")
+        at_dec(b, inst.a); at_cstr(b, ") >> 16);\n")
+    } else {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = as_type<float>(((uint)v"); at_dec(b, inst.a); at_cstr(b, ") << 16);\n")
+    }
+}
+
+// --- Kernel argument reads and memory instruction dispatch -------------------
+
+fn metal_args_assemble32(ctx: *MetalCtx, off: i64, wide: bool) {
+    let b = ctx.b
+    var k: i64 = 0
+    while k < 4 {
+        if wide {
+            if k == 0 {
+                at_cstr(b, "__t1 = (ulong)(__args.data["); at_dec(b, off); at_cstr(b, "]);\n")
+            } else {
+                at_cstr(b, "__t1 = __t1 | (((ulong)(__args.data["); at_dec(b, off + k); at_cstr(b, "])) << "); at_dec(b, k * 8); at_cstr(b, ");\n")
+            }
+        } else {
+            if k == 0 {
+                at_cstr(b, "__t0 = (uint)(__args.data["); at_dec(b, off); at_cstr(b, "]);\n")
+            } else {
+                at_cstr(b, "__t0 = __t0 | (((uint)(__args.data["); at_dec(b, off + k); at_cstr(b, "])) << "); at_dec(b, k * 8); at_cstr(b, ");\n")
+            }
+        }
+        k += 1
+    }
+}
+
+fn metal_emit_karg_load(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let pi = inst.imm
+    if pi < 0 || pi >= g_funcs[ctx.fi].param_cnt {
+        metal_die(ctx, inst.line, "Metal backend: invalid kernel argument index")
+    }
+    let tid = inst.tid
+    if metal_is_f64_tid(tid) {
+        metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+    }
+    let off = ctx.param_off[pi]
+    if metal_vec_kind(tid) > 0 {
+        let vk = metal_vec_kind(tid)
+        if vk == 8 { metal_die(ctx, inst.line, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal") }
+        if vk == 4 {
+            var w: i64 = 0
+            while w < 4 {
+                metal_args_assemble32(ctx, off + w * 4, false)
+                metal_vec_field_emit_dst(b, inst.dst, w); at_cstr(b, " = __t0;\n")
+                w += 1
+            }
+            return
+        }
+        let ln = metal_vec_lanes(vk)
+        let lb = metal_vec_lane_bytes(vk)
+        let lt = metal_vec_lane_type(vk)
+        var i: i64 = 0
+        while i < ln {
+            if lb == 8 {
+                metal_args_assemble32(ctx, off + i * 8, true)
+                metal_vec_field_emit_dst(b, inst.dst, i); at_cstr(b, " = ("); at_cstr(b, lt); at_cstr(b, ")(__t1);\n")
+            } else {
+                metal_args_assemble32(ctx, off + i * 4, false)
+                metal_vec_field_emit_dst(b, inst.dst, i); at_cstr(b, " = ")
+                if lt[0] == ('f' as u8) { at_cstr(b, "as_type<float>(__t0)") }
+                else if lt[0] == ('i' as u8) { at_cstr(b, "(int)(__t0)") }
+                else { at_cstr(b, "(__t0)") }
+                at_cstr(b, ";\n")
+            }
+            i += 1
+        }
+        return
+    }
+    let w = type_sizeof(tid)
+    if w == 8 {
+        metal_args_assemble32(ctx, off, true)
+        // high half
+        at_cstr(b, "__t1 = __t1 | (((ulong)(__args.data["); at_dec(b, off + 4); at_cstr(b, "])) << 32);\n")
+        at_cstr(b, "__t1 = __t1 | (((ulong)(__args.data["); at_dec(b, off + 5); at_cstr(b, "])) << 40);\n")
+        at_cstr(b, "__t1 = __t1 | (((ulong)(__args.data["); at_dec(b, off + 6); at_cstr(b, "])) << 48);\n")
+        at_cstr(b, "__t1 = __t1 | (((ulong)(__args.data["); at_dec(b, off + 7); at_cstr(b, "])) << 56);\n")
+    } else if w == 4 {
+        metal_args_assemble32(ctx, off, false)
+    } else if w == 1 {
+        at_cstr(b, "__t0 = (uint)(__args.data["); at_dec(b, off); at_cstr(b, "]);\n")
+    } else if w == 2 {
+        at_cstr(b, "__t0 = (uint)(__args.data["); at_dec(b, off); at_cstr(b, "]) | ((uint)(__args.data["); at_dec(b, off + 1); at_cstr(b, "]) << 8);\n")
+    } else {
+        metal_die(ctx, inst.line, "Metal backend: unsupported kernel argument width")
+    }
+    let k = g_types[tid].kind
+    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ")
+    if type_is_ptr(tid) {
+        at_ch(b, '('); at_cstr(b, metal_as_ptr_name(type_addr_space(tid))); at_cstr(b, ")(__t1)")
+    } else if k == TypeKind.F32 { at_cstr(b, "as_type<float>(__t0)") }
+    else if k == TypeKind.Bool { at_cstr(b, "(__t0 != 0u)") }
+    else if w == 8 { at_ch(b, '('); at_cstr(b, metal_scalar_name(tid)); at_cstr(b, ")(__t1)") }
+    else { at_ch(b, '('); at_cstr(b, metal_scalar_name(tid)); at_cstr(b, ")(__t0)") }
+    at_cstr(b, ";\n")
+}
+
+fn metal_space_of_ptr(ctx: *MetalCtx, vr: i64) -> i64 {
+    if vr >= 0 && vr < ctx.vc {
+        let tid = ctx.vtid[vr]
+        if type_is_ptr(tid) { return type_addr_space(tid) }
+    }
+    return AS_GLOBAL
+}
+
+fn metal_emit_tex_name(b: *Buf, ctx: *MetalCtx, slot: i64) {
+    let bit = 1 << slot
+    if (ctx.tex_sample_mask & bit) != 0 { at_cstr(b, "__tex_") }
+    else if (ctx.tex_write_mask & bit) != 0 { at_cstr(b, "__tex_rw_") }
+    else if (ctx.dtex_sample_mask & bit) != 0 { at_cstr(b, "__dtex_") }
+    else { at_cstr(b, "__tex_r_") }
+    at_dec(b, slot)
+}
+
+fn metal_emit_unpack_f4(b: *Buf, dst: i64) {
+    at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x0 = __t_f4.x;\n")
+    at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x1 = __t_f4.y;\n")
+    at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x2 = __t_f4.z;\n")
+    at_cstr(b, "v"); at_dec(b, dst); at_cstr(b, ".x3 = __t_f4.w;\n")
+}
+
+fn metal_emit_instruction(ctx: *MetalCtx, inst: *IRInst) {
+    let b = ctx.b
+    let op = inst.op
+    if op == IROp.Label || op == IROp.Nop || op == IROp.CfgSelMerge || op == IROp.CfgLoopMerge ||
+       op == IROp.GpuPhi || op == IROp.GpuAssume || op == IROp.GpuParallelCopy || op == IROp.GpuAllocVgpr ||
+       op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.GpuBrUniform || op == IROp.Switch || op == IROp.Ret {
+        return
+    }
+    if op == IROp.BoundsTrap || op == IROp.NullTrap || op == IROp.GpuTrap {
+        if metal_ir_trap_active(inst) { metal_emit_trap_check(ctx, inst, false) }
+        return
+    }
+    if op == IROp.LeaLocal {
+        if inst.imm < 0 || inst.imm >= ctx.scnt || ctx.slot_off[inst.imm] < 0 {
+            metal_die(ctx, inst.line, "Metal backend: LeaLocal on a slot without private storage")
+        }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (thread uchar*)(__priv + (ulong)"); at_dec(b, ctx.slot_off[inst.imm]); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.GpuLeaShared {
+        if inst.imm < 0 || inst.imm >= ctx.scnt || ctx.lds_off[inst.imm] < 0 {
+            metal_die(ctx, inst.line, "Metal backend: GpuLeaShared on a slot without shared storage")
+        }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (threadgroup uchar*)(__smem + (ulong)"); at_dec(b, ctx.lds_off[inst.imm]); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.SlotLoad || op == IROp.SlotStore {
+        let si = inst.imm
+        let is_sh = (si >= 0 && si < ctx.scnt && ctx.lds_off[si] >= 0)
+        var bk: i64 = 1
+        var sas: i64 = AS_PRIVATE
+        if is_sh { bk = 2; sas = AS_SHARED }
+        if op == IROp.SlotLoad {
+            metal_emit_load(ctx, inst.dst, bk, si, 0, inst.tid, sas, is_sh && ctx.poison_on)
+        } else {
+            metal_emit_store(ctx, bk, si, 0, inst.a, inst.tid, sas, is_sh && ctx.poison_on)
+        }
+        return
+    }
+    if op == IROp.GpuKernArgLoad {
+        metal_emit_karg_load(ctx, inst)
+        return
+    }
+    if op == IROp.GpuLoadAS {
+        let as_id = inst.imm & 15
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_load(ctx, inst.dst, 0, inst.a, 0, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.GpuStoreAS {
+        let as_id = inst.imm & 15
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_store(ctx, 0, inst.a, 0, inst.b, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.GpuLoadVecAS {
+        let as_id = inst.imm & 15
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_load(ctx, inst.dst, 0, inst.a, 0, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.GpuStoreVecAS {
+        let as_id = inst.imm & 15
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_store(ctx, 0, inst.a, 0, inst.b, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.Load {
+        let as_id = metal_space_of_ptr(ctx, inst.a)
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_load(ctx, inst.dst, 0, inst.a, inst.imm, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.Store {
+        let as_id = metal_space_of_ptr(ctx, inst.a)
+        let guard = ctx.poison_on && as_id != AS_PRIVATE && (inst.proof & PRF_GPU_NO_POISON) == 0
+        metal_emit_store(ctx, 0, inst.a, inst.imm, inst.b, inst.tid, as_id, guard)
+        return
+    }
+    if op == IROp.Memcpy || op == IROp.Memzero {
+        metal_emit_copy_loop(ctx, inst.a, inst.b, inst.imm, op == IROp.Memzero)
+        return
+    }
+    if op == IROp.GpuAsyncCopy {
+        metal_emit_copy_loop(ctx, inst.a, inst.b, inst.aux, false)
+        return
+    }
+    if op == IROp.GpuAsyncCommit || op == IROp.GpuAsyncWait || op == IROp.GpuPrefetch {
+        return
+    }
+    if op == IROp.GpuWorkitemId { metal_emit_workitem(ctx, inst); return }
+    if op == IROp.GpuSubgroupInfo { metal_emit_subgroup_info(ctx, inst); return }
+    if op == IROp.GpuBarrier { metal_emit_barrier(ctx, inst); return }
+    if op == IROp.GpuFence { metal_emit_fence(ctx, inst); return }
+    if op == IROp.GpuAtomicAS { metal_emit_atomic(ctx, inst); return }
+    if op == IROp.GpuSubgroupVote { metal_emit_subgroup_vote(ctx, inst); return }
+    if op == IROp.GpuSubgroupShuffle { metal_emit_subgroup_shuffle(ctx, inst); return }
+    if op == IROp.GpuSubgroupReduce { metal_emit_subgroup_reduce(ctx, inst); return }
+    if op == IROp.GpuSubgroupScan { metal_emit_subgroup_scan(ctx, inst); return }
+    if op == IROp.GpuDp4a { metal_emit_dp4a(ctx, inst); return }
+    if op == IROp.GpuHalfConv { metal_emit_half_conv(ctx, inst); return }
+    if op == IROp.Asm { metal_emit_asm(ctx, inst); return }
+    if op == IROp.ConstI { metal_emit_const_i(ctx, inst); return }
+    if op == IROp.ConstF { metal_emit_const_f(ctx, inst); return }
+    if op == IROp.Mov || op == IROp.GpuExpect {
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        return
+    }
+    if op == IROp.Cast { metal_emit_cast(ctx, inst); return }
+    if op == IROp.Select {
+        if type_is_simd(ctx.vtid[inst.dst]) { metal_emit_vec_select(ctx, inst); return }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = (v"); at_dec(b, inst.a); at_cstr(b, " != 0) ? v")
+        at_dec(b, inst.b); at_cstr(b, " : v"); at_dec(b, inst.aux); at_cstr(b, ";\n")
+        return
+    }
+    if op == IROp.VSplat { metal_emit_vec_splat(ctx, inst); return }
+    if op == IROp.VExtract { metal_emit_vec_extract(ctx, inst); return }
+    if op == IROp.VInsert { metal_emit_vec_insert(ctx, inst); return }
+    if op == IROp.VHAdd { metal_emit_vec_hadd(ctx, inst); return }
+    if op == IROp.VEqMask { metal_emit_vec_eqmask(ctx, inst); return }
+    if op == IROp.VAdd || op == IROp.VSub || op == IROp.VMul || op == IROp.VDiv || op == IROp.VSqrt ||
+       op == IROp.VAnd || op == IROp.VOr || op == IROp.VXor || op == IROp.VFma || op == IROp.VMinU8 {
+        if type_is_simd(inst.tid) { metal_emit_vec_bin(ctx, inst, op); return }
+        if op == IROp.VFma { metal_emit_fma(ctx, inst); return }
+    }
+    if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.SDiv || op == IROp.UDiv ||
+       op == IROp.SRem || op == IROp.URem || op == IROp.And || op == IROp.Or || op == IROp.Xor ||
+       op == IROp.Shl || op == IROp.Shr || op == IROp.Sar {
+        metal_emit_int_bin(ctx, inst, op); return
+    }
+    if op == IROp.UMulHi || op == IROp.SMulHi {
+        metal_die(ctx, inst.line, "Metal backend: multiply-high integer ops are not yet in the offline MSL subset")
+    }
+    if op == IROp.Rol { metal_emit_rotate(ctx, inst, true); return }
+    if op == IROp.Ror { metal_emit_rotate(ctx, inst, false); return }
+    if op == IROp.Neg || op == IROp.BitNot || op == IROp.LNot { metal_emit_int_un(ctx, inst, op); return }
+    if op == IROp.Eq || op == IROp.Ne || op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe ||
+       op == IROp.ULt || op == IROp.ULe || op == IROp.UGt || op == IROp.UGe || op == IROp.FEq || op == IROp.FNe ||
+       op == IROp.FLt || op == IROp.FLe || op == IROp.FGt || op == IROp.FGe {
+        metal_emit_cmp(ctx, inst, op); return
+    }
+    if op == IROp.FAdd || op == IROp.FSub || op == IROp.FMul || op == IROp.FDiv || op == IROp.FNeg ||
+       op == IROp.FSqrt || op == IROp.FMin || op == IROp.FMax {
+        metal_emit_float_bin(ctx, inst, op); return
+    }
+    if op == IROp.VFma { metal_emit_fma(ctx, inst); return }
+    if op == IROp.GpuDiscard {
+        if ctx.stage != GPU_STAGE_FRAGMENT { metal_die(ctx, inst.line, "Metal backend: discard_fragment is only valid in @fragment functions") }
+        at_cstr(b, "discard_fragment();\n")
+        return
+    }
+    if op == IROp.GpuVaryOut {
+        if ctx.stage != GPU_STAGE_VERTEX { metal_die(ctx, inst.line, "Metal backend: @vary_out is only valid in @vertex functions") }
+        let slot = inst.imm & 255
+        at_cstr(b, "__out.v"); at_dec(b, slot); at_cstr(b, " = float4(v"); at_dec(b, inst.a); at_cstr(b, ".x0, v")
+        at_dec(b, inst.a); at_cstr(b, ".x1, v"); at_dec(b, inst.a); at_cstr(b, ".x2, v"); at_dec(b, inst.a); at_cstr(b, ".x3);\n")
+        return
+    }
+    if op == IROp.GpuVaryIn {
+        if ctx.stage != GPU_STAGE_FRAGMENT { metal_die(ctx, inst.line, "Metal backend: @vary_in is only valid in @fragment functions") }
+        let slot = inst.imm & 255
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x0 = __in.v"); at_dec(b, slot); at_cstr(b, ".x;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x1 = __in.v"); at_dec(b, slot); at_cstr(b, ".y;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x2 = __in.v"); at_dec(b, slot); at_cstr(b, ".z;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x3 = __in.v"); at_dec(b, slot); at_cstr(b, ".w;\n")
+        return
+    }
+    if op == IROp.GpuColorOut {
+        if ctx.stage != GPU_STAGE_FRAGMENT { metal_die(ctx, inst.line, "Metal backend: @color_out is only valid in @fragment functions") }
+        let slot = inst.imm & 255
+        if (ctx.mod_color_mask & (~1)) != 0 {
+            at_cstr(b, "__out.color"); at_dec(b, slot)
+        } else {
+            at_cstr(b, "__out.color")
+        }
+        at_cstr(b, " = float4(v"); at_dec(b, inst.a); at_cstr(b, ".x0, v")
+        at_dec(b, inst.a); at_cstr(b, ".x1, v"); at_dec(b, inst.a); at_cstr(b, ".x2, v"); at_dec(b, inst.a); at_cstr(b, ".x3);\n")
+        return
+    }
+    if op == IROp.GpuFragDepth {
+        if ctx.stage != GPU_STAGE_FRAGMENT { metal_die(ctx, inst.line, "Metal backend: @frag_depth is only valid in @fragment functions") }
+        at_cstr(b, "__out.depth = v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        return
+    }
+    if op == IROp.GpuDeriv {
+        if ctx.stage != GPU_STAGE_FRAGMENT { metal_die(ctx, inst.line, "Metal backend: derivative intrinsics are only valid in @fragment functions") }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = ")
+        if inst.imm == 0 { at_cstr(b, "dfdx(v") }
+        else if inst.imm == 1 { at_cstr(b, "dfdy(v") }
+        else { at_cstr(b, "fwidth(v") }
+        at_dec(b, inst.a); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.GpuTexSample {
+        let tex_i = inst.imm & 255
+        let samp_i = (inst.imm >> 8) & 255
+        let mode = (inst.imm >> 16) & 255
+        if mode == 0 && ctx.stage != GPU_STAGE_FRAGMENT {
+            metal_die(ctx, inst.line, "Metal backend: implicit-LOD @tex_sample_2d is only valid in @fragment")
+        }
+        at_cstr(b, "__t_f4 = __tex_"); at_dec(b, tex_i)
+        if mode == 2 {
+            at_cstr(b, ".gather(__samp_")
+        } else {
+            at_cstr(b, ".sample(__samp_")
+        }
+        at_dec(b, samp_i); at_cstr(b, ", float2(v"); at_dec(b, inst.a); at_cstr(b, ".x0, v"); at_dec(b, inst.a); at_cstr(b, ".x1)")
+        if mode == 1 {
+            at_cstr(b, ", level(v"); at_dec(b, inst.b); at_cstr(b, ")")
+        }
+        at_cstr(b, ");\n")
+        metal_emit_unpack_f4(b, inst.dst)
+        return
+    }
+    if op == IROp.GpuTexRead {
+        let tex_i = inst.imm & 255
+        at_cstr(b, "__t_f4 = __tex_r_"); at_dec(b, tex_i); at_cstr(b, ".read(uint2(v")
+        at_dec(b, inst.a); at_cstr(b, ", v"); at_dec(b, inst.b); at_cstr(b, "));\n")
+        metal_emit_unpack_f4(b, inst.dst)
+        return
+    }
+    if op == IROp.GpuTexWrite {
+        let tex_i = inst.imm & 255
+        at_cstr(b, "__tex_rw_"); at_dec(b, tex_i); at_cstr(b, ".write(float4(v")
+        at_dec(b, inst.aux); at_cstr(b, ".x0, v"); at_dec(b, inst.aux); at_cstr(b, ".x1, v")
+        at_dec(b, inst.aux); at_cstr(b, ".x2, v"); at_dec(b, inst.aux); at_cstr(b, ".x3), uint2(v")
+        at_dec(b, inst.a); at_cstr(b, ", v"); at_dec(b, inst.b); at_cstr(b, "));\n")
+        return
+    }
+    if op == IROp.GpuTexSize {
+        let tex_i = inst.imm & 255
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x0 = (float)"); metal_emit_tex_name(b, ctx, tex_i); at_cstr(b, ".get_width();\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x1 = (float)"); metal_emit_tex_name(b, ctx, tex_i); at_cstr(b, ".get_height();\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x2 = 0.0f;\n")
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, ".x3 = 0.0f;\n")
+        return
+    }
+    if op == IROp.GpuDepthSample {
+        let tex_i = inst.imm & 255
+        let samp_i = (inst.imm >> 8) & 255
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = __dtex_"); at_dec(b, tex_i)
+        at_cstr(b, ".sample_compare(__samp_"); at_dec(b, samp_i)
+        at_cstr(b, ", float2(v"); at_dec(b, inst.a); at_cstr(b, ".x0, v"); at_dec(b, inst.a); at_cstr(b, ".x1), v")
+        at_dec(b, inst.b); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.GpuMeshSetVertex {
+        if ctx.stage != GPU_STAGE_MESH { metal_die(ctx, inst.line, "Metal backend: @mesh_set_vertex is only valid in @mesh functions") }
+        at_cstr(b, "__mv.position = float4(v"); at_dec(b, inst.aux); at_cstr(b, ".x0, v")
+        at_dec(b, inst.aux); at_cstr(b, ".x1, v"); at_dec(b, inst.aux); at_cstr(b, ".x2, v"); at_dec(b, inst.aux); at_cstr(b, ".x3);\n")
+        at_cstr(b, "__mesh.set_vertex(v"); at_dec(b, inst.a); at_cstr(b, ", __mv);\n")
+        return
+    }
+    if op == IROp.GpuMeshSetVary {
+        if ctx.stage != GPU_STAGE_MESH { metal_die(ctx, inst.line, "Metal backend: @mesh_set_vary is only valid in @mesh functions") }
+        let slot = inst.imm & 255
+        at_cstr(b, "__mv.v"); at_dec(b, slot); at_cstr(b, " = float4(v"); at_dec(b, inst.aux); at_cstr(b, ".x0, v")
+        at_dec(b, inst.aux); at_cstr(b, ".x1, v"); at_dec(b, inst.aux); at_cstr(b, ".x2, v"); at_dec(b, inst.aux); at_cstr(b, ".x3);\n")
+        return
+    }
+    if op == IROp.GpuMeshSetIndex {
+        if ctx.stage != GPU_STAGE_MESH { metal_die(ctx, inst.line, "Metal backend: @mesh_set_index is only valid in @mesh functions") }
+        at_cstr(b, "__mesh.set_index(v"); at_dec(b, inst.a); at_cstr(b, ", v"); at_dec(b, inst.b); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.GpuMeshSetPrims {
+        if ctx.stage != GPU_STAGE_MESH { metal_die(ctx, inst.line, "Metal backend: @mesh_set_prim_count is only valid in @mesh functions") }
+        at_cstr(b, "__mesh.set_primitive_count(v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+        return
+    }
+    if op == IROp.GpuDispatchMesh {
+        if ctx.stage != GPU_STAGE_TASK { metal_die(ctx, inst.line, "Metal backend: @object_dispatch_mesh is only valid in @object functions") }
+        at_cstr(b, "__mgp.set_threadgroups_per_grid(uint3(v"); at_dec(b, inst.a); at_cstr(b, ", v")
+        at_dec(b, inst.b); at_cstr(b, ", v"); at_dec(b, inst.aux); at_cstr(b, "));\n")
+        return
+    }
+    if op == IROp.GpuObjPayloadSet {
+        if ctx.stage != GPU_STAGE_TASK { metal_die(ctx, inst.line, "Metal backend: @object_payload_set is only valid in @object functions") }
+        at_cstr(b, "__payload.data["); at_dec(b, inst.imm & 15); at_cstr(b, "] = v"); at_dec(b, inst.a); at_cstr(b, ";\n")
+        return
+    }
+    if op == IROp.GpuMeshPayloadGet {
+        if ctx.stage != GPU_STAGE_MESH { metal_die(ctx, inst.line, "Metal backend: @mesh_payload_get is only valid in @mesh functions") }
+        at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = __payload.data["); at_dec(b, inst.imm & 15); at_cstr(b, "];\n")
+        return
+    }
+    if op == IROp.GpuCoopMmaArgs {
+        ctx.coop_d_ptr_v = inst.a
+        ctx.coop_stride_v = inst.b
+        return
+    }
+    if op == IROp.GpuCoopMma {
+        if ctx.coop_d_ptr_v < 0 || ctx.coop_stride_v < 0 {
+            metal_die(ctx, inst.line, "Metal backend: GpuCoopMma missing preceding GpuCoopMmaArgs")
+        }
+        // Row-major 16x16x16 f16*f16+f32->f32 cooperative fallback (safe when c == d).
+        at_cstr(b, "if (__lid.x == 0u && __lid.y == 0u && __lid.z == 0u && __poison == 0u) {\n")
+        at_cstr(b, "__mma_pa = (device uchar*)((ulong)v"); at_dec(b, inst.a); at_cstr(b, ");\n")
+        at_cstr(b, "__mma_pb = (device uchar*)((ulong)v"); at_dec(b, inst.b); at_cstr(b, ");\n")
+        at_cstr(b, "__mma_pc = (device uchar*)((ulong)v"); at_dec(b, inst.aux); at_cstr(b, ");\n")
+        at_cstr(b, "__mma_pd = (device uchar*)((ulong)v"); at_dec(b, ctx.coop_d_ptr_v); at_cstr(b, ");\n")
+        at_cstr(b, "__mma_stride = (uint)v"); at_dec(b, ctx.coop_stride_v); at_cstr(b, ";\n")
+        at_cstr(b, "__mma_i = 0u;\nwhile (__mma_i < 16u) {\n")
+        at_cstr(b, "__mma_j = 0u;\nwhile (__mma_j < 16u) {\n")
+        at_cstr(b, "__mma_off = (__mma_i * __mma_stride + __mma_j) * 4u;\n")
+        at_cstr(b, "__mma_bits = (uint)(__mma_pc[__mma_off]);\n")
+        at_cstr(b, "__mma_bits = __mma_bits | (((uint)(__mma_pc[__mma_off + 1u])) << 8);\n")
+        at_cstr(b, "__mma_bits = __mma_bits | (((uint)(__mma_pc[__mma_off + 2u])) << 16);\n")
+        at_cstr(b, "__mma_bits = __mma_bits | (((uint)(__mma_pc[__mma_off + 3u])) << 24);\n")
+        at_cstr(b, "__mma_sum = as_type<float>(__mma_bits);\n")
+        at_cstr(b, "__mma_k = 0u;\nwhile (__mma_k < 16u) {\n")
+        at_cstr(b, "__mma_off = (__mma_i * __mma_stride + __mma_k) * 2u;\n")
+        at_cstr(b, "__mma_bits = (uint)(__mma_pa[__mma_off]) | (((uint)(__mma_pa[__mma_off + 1u])) << 8);\n")
+        at_cstr(b, "__mma_a = (float)as_type<half>((ushort)__mma_bits);\n")
+        at_cstr(b, "__mma_off = (__mma_k * __mma_stride + __mma_j) * 2u;\n")
+        at_cstr(b, "__mma_bits = (uint)(__mma_pb[__mma_off]) | (((uint)(__mma_pb[__mma_off + 1u])) << 8);\n")
+        at_cstr(b, "__mma_b = (float)as_type<half>((ushort)__mma_bits);\n")
+        at_cstr(b, "__mma_sum = __mma_sum + __mma_a * __mma_b;\n")
+        at_cstr(b, "__mma_k = __mma_k + 1u;\n}\n")
+        at_cstr(b, "__mma_c[__mma_i * 16u + __mma_j] = __mma_sum;\n")
+        at_cstr(b, "__mma_j = __mma_j + 1u;\n}\n")
+        at_cstr(b, "__mma_i = __mma_i + 1u;\n}\n")
+        at_cstr(b, "__mma_i = 0u;\nwhile (__mma_i < 16u) {\n")
+        at_cstr(b, "__mma_j = 0u;\nwhile (__mma_j < 16u) {\n")
+        at_cstr(b, "__mma_off = (__mma_i * __mma_stride + __mma_j) * 4u;\n")
+        at_cstr(b, "__mma_bits = as_type<uint>(__mma_c[__mma_i * 16u + __mma_j]);\n")
+        at_cstr(b, "__mma_pd[__mma_off] = (uchar)(__mma_bits >> 0);\n")
+        at_cstr(b, "__mma_pd[__mma_off + 1u] = (uchar)(__mma_bits >> 8);\n")
+        at_cstr(b, "__mma_pd[__mma_off + 2u] = (uchar)(__mma_bits >> 16);\n")
+        at_cstr(b, "__mma_pd[__mma_off + 3u] = (uchar)(__mma_bits >> 24);\n")
+        at_cstr(b, "__mma_j = __mma_j + 1u;\n}\n")
+        at_cstr(b, "__mma_i = __mma_i + 1u;\n}\n")
+        at_cstr(b, "}\n")
+        at_cstr(b, "threadgroup_barrier(mem_flags::mem_device);\n")
+        return
+    }
+    if op == IROp.GpuMatrixLoad ||
+       op == IROp.GpuMatrixMma || op == IROp.GpuMatrixStore || op == IROp.GpuPackVec || op == IROp.GpuUnpackVec {
+        metal_die(ctx, inst.line, "Metal backend: matrix/packed-vector IR is not yet in the offline MSL subset")
+    }
+    metal_die(ctx, inst.line, "Metal backend: unsupported GPU IR opcode")
+}
+
+// --- Kernel emission --------------------------------------------------------
+
+fn metal_calc_param_offsets(fi: i64, out_off: *i64) -> i64 {
+    let fn_p = &g_funcs[fi]
+    var off: i64 = 0
+    var pi: i64 = 0
+    while pi < fn_p.param_cnt {
+        let ptid = g_fn_params[fn_p.param_start + pi].type_id
+        var sz = type_sizeof(ptid)
+        var al = type_alignof(ptid)
+        if al < 1 { al = 1 }
+        if sz < 1 { sz = 1 }
+        off = align_up(off, al)
+        if out_off != null { out_off[pi] = off }
+        off += sz
+        pi += 1
+    }
+    return off
+}
+
+fn metal_emit_arg_struct(b: *Buf, fi: i64, ki: i64) {
+    let bytes = metal_calc_param_offsets(fi, null as *i64)
+    var sz = bytes
+    if sz < 1 { sz = 1 }
+    at_cstr(b, "struct __ficsh_args_")
+    at_dec(b, ki)
+    at_cstr(b, " { uchar data[")
+    at_dec(b, sz)
+    at_cstr(b, "]; };\n")
+}
+
+fn metal_emit_phi_edge(ctx: *MetalCtx, pred_bb: i64, tgt_bb: i64) {
+    let b = ctx.b
+    let start = g_funcs[ctx.fi].ir_start
+    let ks = g_gcfg_bb_start[tgt_bb]
+    let ke = g_gcfg_bb_end[tgt_bb]
+    let pred_lbl = g_gcfg_bb_lbl[pred_bb]
+    var k = ks
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                if pa.pred_lbl == pred_lbl {
+                    at_cstr(b, "__p"); at_dec(b, inst.dst); at_cstr(b, " = v"); at_dec(b, pa.val_vreg); at_cstr(b, ";\n")
+                    break
+                }
+                pi += 1
+            }
+        }
+        k += 1
+    }
+    k = ks
+    while k < ke {
+        let inst = &g_ir[start + k]
+        if inst.op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pa = &g_gpu_phi_args[inst.imm + pi]
+                if pa.pred_lbl == pred_lbl {
+                    at_cstr(b, "v"); at_dec(b, inst.dst); at_cstr(b, " = __p"); at_dec(b, inst.dst); at_cstr(b, ";\n")
+                    break
+                }
+                pi += 1
+            }
+        }
+        k += 1
+    }
+}
+
+fn metal_emit_pc_assign(ctx: *MetalCtx, tgt_bb: i64) {
+    at_cstr(ctx.b, "__pc = "); at_dec(ctx.b, tgt_bb + 1); at_cstr(ctx.b, "u;\n")
+}
+
+fn metal_emit_switch_case(ctx: *MetalCtx, pred_bb: i64, tgt_bb: i64) {
+    metal_emit_phi_edge(ctx, pred_bb, tgt_bb)
+    metal_emit_pc_assign(ctx, tgt_bb)
+}
+
+fn metal_emit_terminator(ctx: *MetalCtx, bi: i64, t: *IRInst) {
+    let b = ctx.b
+    let top = t.op
+    if top == IROp.Ret {
+        if ctx.stage == GPU_STAGE_VERTEX {
+            if t.a >= 0 {
+                at_cstr(b, "{ __out.position = float4(v"); at_dec(b, t.a); at_cstr(b, ".x0, v"); at_dec(b, t.a); at_cstr(b, ".x1, v"); at_dec(b, t.a); at_cstr(b, ".x2, v"); at_dec(b, t.a); at_cstr(b, ".x3); return __out; }\n")
+            } else {
+                metal_emit_zero_ret(ctx)
+            }
+        } else if ctx.stage == GPU_STAGE_FRAGMENT {
+            if t.a >= 0 {
+                if (ctx.mod_color_mask & (~1)) != 0 {
+                    at_cstr(b, "{ __out.color0 = float4(v")
+                } else {
+                    at_cstr(b, "{ __out.color = float4(v")
+                }
+                at_dec(b, t.a); at_cstr(b, ".x0, v"); at_dec(b, t.a); at_cstr(b, ".x1, v"); at_dec(b, t.a); at_cstr(b, ".x2, v"); at_dec(b, t.a); at_cstr(b, ".x3); return __out; }\n")
+            } else {
+                metal_emit_zero_ret(ctx)
+            }
+        } else {
+            at_cstr(b, "return;\n")
+        }
+        return
+    }
+    if top == IROp.GpuTrap {
+        if metal_ir_trap_active(t) { metal_emit_trap_check(ctx, t, true) }
+        if bi + 1 < g_gcfg_bb_cnt { metal_emit_pc_assign(ctx, bi + 1) } else { metal_emit_zero_ret(ctx) }
+        return
+    }
+    if top == IROp.Jmp {
+        let tgt = g_gcfg_lbl_bb[t.imm]
+        if tgt < 0 || tgt >= g_gcfg_bb_cnt { metal_die(ctx, t.line, "Metal backend: invalid jump target") }
+        metal_emit_phi_edge(ctx, bi, tgt)
+        metal_emit_pc_assign(ctx, tgt)
+        at_cstr(b, "break;\n")
+        return
+    }
+    if top == IROp.BrZ || top == IROp.BrNZ || top == IROp.GpuBrUniform {
+        let tgt = g_gcfg_lbl_bb[t.imm]
+        var fall = tgt
+        if g_gcfg_succ_cnt[bi] >= 2 {
+            fall = g_gcfg_succ_to[g_gcfg_succ_off[bi] + 1]
+            if fall == tgt { fall = g_gcfg_succ_to[g_gcfg_succ_off[bi]] }
+        }
+        if tgt < 0 || tgt >= g_gcfg_bb_cnt || fall < 0 || fall >= g_gcfg_bb_cnt {
+            metal_die(ctx, t.line, "Metal backend: invalid conditional branch target")
+        }
+        var zero = (top == IROp.BrZ || (top == IROp.GpuBrUniform && t.aux == GPU_BRU_Z))
+        at_cstr(b, "if (v"); at_dec(b, t.a); if zero { at_cstr(b, " == 0) {\n") } else { at_cstr(b, " != 0) {\n") }
+        metal_emit_switch_case(ctx, bi, tgt)
+        at_cstr(b, "} else {\n")
+        metal_emit_switch_case(ctx, bi, fall)
+        at_cstr(b, "}\nbreak;\n")
+        return
+    }
+    if top == IROp.Switch {
+        let sw = &g_sw_tbls[t.imm]
+        let ot = metal_vtid(ctx, t.a)
+        var us = type_is_unsigned(ot)
+        var first = true
+        var sk: i64 = 0
+        while sk < sw.span {
+            if first { at_cstr(b, "if (") } else { at_cstr(b, "else if (") }
+            if us {
+                at_cstr(b, "((ulong)(uint)v"); at_dec(b, t.a); at_cstr(b, " == (ulong)")
+                at_dec(b, sw.min_val + sk); at_cstr(b, "ul)) {\n")
+            } else {
+                at_cstr(b, "((long)v"); at_dec(b, t.a); at_cstr(b, " == (long)")
+                at_dec(b, sw.min_val + sk); at_cstr(b, "l)) {\n")
+            }
+            let tgt = g_gcfg_lbl_bb[g_sw_lbls[sw.entry_start + sk]]
+            metal_emit_switch_case(ctx, bi, tgt)
+            at_cstr(b, "}\n")
+            first = false
+            sk += 1
+        }
+        if first {
+            at_cstr(b, "{\n")
+        } else {
+            at_cstr(b, "else {\n")
+        }
+        let dtgt = g_gcfg_lbl_bb[sw.def_lbl]
+        metal_emit_switch_case(ctx, bi, dtgt)
+        at_cstr(b, "}\nbreak;\n")
+        return
+    }
+    // A malformed/empty block: return rather than fall off the switch.
+    metal_emit_zero_ret(ctx)
+}
+
+fn metal_emit_kernel(ctx: *MetalCtx, kname: *const u8, klen: i64, kid: i64, blob_idx: i64) {
+    let b = ctx.b
+    let fn_p = &g_funcs[ctx.fi]
+    let vc = fn_p.vreg_count
+    let scnt = fn_p.slot_count
+    let pcnt = fn_p.param_cnt
+    let bb_cnt = g_gcfg_bb_cnt
+    let m = &g_gpu_fn_meta[ctx.fi]
+    let start = fn_p.ir_start
+    let cnt = fn_p.ir_count
+
+    var vc_sz = vc + 4
+    var sc_sz = scnt + 4
+    var pc_sz = pcnt + 4
+    var slab_i = mmap_alloc_buf(2 * vc_sz + 2 * sc_sz + pc_sz, sizeof(i64)) as *i64
+    ctx.vc = vc
+    ctx.scnt = scnt
+    ctx.vtid = slab_i
+    ctx.vspace = slab_i + vc_sz
+    ctx.slot_off = slab_i + 2 * vc_sz
+    ctx.lds_off = slab_i + 2 * vc_sz + sc_sz
+    ctx.param_off = slab_i + 2 * vc_sz + 2 * sc_sz
+    ctx.smem_bytes = 0
+    ctx.priv_bytes = 0
+    ctx.has_trap = false
+    ctx.has_wg_barrier = false
+    ctx.poison_on = false
+    ctx.has_watchdog = false
+    ctx.trap_used = false
+
+    var v: i64 = 0
+    while v < vc {
+        var vt = TID_I64
+        if v < m.vtid_cnt && g_gpu_vreg_tid != null { vt = g_gpu_vreg_tid[m.vtid_start + v] }
+        ctx.vtid[v] = vt
+        var vsp: i64 = -1
+        if type_is_ptr(vt) { vsp = type_addr_space(vt) }
+        ctx.vspace[v] = vsp
+        v += 1
+    }
+    var si: i64 = 0
+    while si < scnt { ctx.slot_off[si] = -1; ctx.lds_off[si] = -1; si += 1 }
+    ctx.arg_bytes = metal_calc_param_offsets(ctx.fi, ctx.param_off)
+
+    // Local/shared slot pointers are typed as host pointers by the frontend; give their SSA
+    // definitions the real Metal address space and propagate it through pointer-preserving ops.
+    var k: i64 = 0
+    var pass: i64 = 0
+    while pass < 5 {
+        var changed = false
+        k = 0
+        while k < cnt {
+            let ins = &g_ir[start + k]
+            let dop = ins.op
+            if ins.dst >= 0 && ins.dst < vc && type_is_ptr(ctx.vtid[ins.dst]) {
+                var nsp: i64 = -1
+                if dop == IROp.LeaLocal { nsp = AS_PRIVATE }
+                else if dop == IROp.GpuLeaShared { nsp = AS_SHARED }
+                else if dop == IROp.Add || dop == IROp.Sub {
+                    if ins.a >= 0 && ins.a < vc && type_is_ptr(ctx.vtid[ins.a]) && ctx.vspace[ins.a] >= 0 { nsp = ctx.vspace[ins.a] }
+                    else if dop == IROp.Add && ins.b >= 0 && ins.b < vc && type_is_ptr(ctx.vtid[ins.b]) && ctx.vspace[ins.b] >= 0 { nsp = ctx.vspace[ins.b] }
+                } else if dop == IROp.Mov || dop == IROp.GpuExpect {
+                    if ins.a >= 0 && ins.a < vc && type_is_ptr(ctx.vtid[ins.a]) && ctx.vspace[ins.a] >= 0 { nsp = ctx.vspace[ins.a] }
+                } else if dop == IROp.Select {
+                    if ins.b >= 0 && ins.b < vc && type_is_ptr(ctx.vtid[ins.b]) && ctx.vspace[ins.b] >= 0 { nsp = ctx.vspace[ins.b] }
+                    else if ins.aux >= 0 && ins.aux < vc && type_is_ptr(ctx.vtid[ins.aux]) && ctx.vspace[ins.aux] >= 0 { nsp = ctx.vspace[ins.aux] }
+                } else if dop == IROp.Cast {
+                    if ins.a >= 0 && ins.a < vc && type_is_ptr(ctx.vtid[ins.a]) && ctx.vspace[ins.a] >= 0 { nsp = ctx.vspace[ins.a] }
+                } else if dop == IROp.GpuPhi {
+                    var qi: i64 = 0
+                    while qi < ins.aux {
+                        let qv = g_gpu_phi_args[ins.imm + qi].val_vreg
+                        if qv >= 0 && qv < vc && type_is_ptr(ctx.vtid[qv]) && ctx.vspace[qv] >= 0 { nsp = ctx.vspace[qv]; break }
+                        qi += 1
+                    }
+                }
+                if nsp >= 0 && ctx.vspace[ins.dst] != nsp {
+                    ctx.vspace[ins.dst] = nsp
+                    changed = true
+                }
+            }
+            k += 1
+        }
+        if !changed { break }
+        pass += 1
+    }
+
+    var has_loop = false
+    var tex_size_mask: i64 = 0
+    ctx.tex_sample_mask = 0
+    ctx.tex_read_mask = 0
+    ctx.tex_write_mask = 0
+    ctx.dtex_sample_mask = 0
+    ctx.samp_mask = 0
+    var has_tex_f4 = false
+    ctx.coop_d_ptr_v = -1
+    ctx.coop_stride_v = -1
+    ctx.has_coop_mma = false
+    ctx.has_sg64 = false
+    k = 0
+    while k < cnt {
+        let ins = &g_ir[start + k]
+        let iop = ins.op
+        if iop == IROp.CfgLoopMerge { has_loop = true }
+        else if iop == IROp.GpuBarrier && (ins.imm & 15) == GPU_SCOPE_WORKGROUP { ctx.has_wg_barrier = true }
+        else if iop == IROp.GpuCoopMma { ctx.has_coop_mma = true; ctx.has_wg_barrier = true }
+        else if (iop == IROp.GpuSubgroupShuffle || iop == IROp.GpuSubgroupReduce || iop == IROp.GpuSubgroupScan) && metal_sg_is_64(ins.tid) {
+            ctx.has_sg64 = true
+        }
+        else if (iop == IROp.BoundsTrap || iop == IROp.NullTrap || iop == IROp.GpuTrap) && metal_ir_trap_active(ins) {
+            ctx.has_trap = true
+        } else if iop == IROp.GpuTexSample {
+            ctx.tex_sample_mask = ctx.tex_sample_mask | (1 << (ins.imm & 255))
+            ctx.samp_mask = ctx.samp_mask | (1 << ((ins.imm >> 8) & 255))
+            has_tex_f4 = true
+        } else if iop == IROp.GpuTexRead {
+            ctx.tex_read_mask = ctx.tex_read_mask | (1 << (ins.imm & 255))
+            has_tex_f4 = true
+        } else if iop == IROp.GpuTexWrite {
+            ctx.tex_write_mask = ctx.tex_write_mask | (1 << (ins.imm & 255))
+        } else if iop == IROp.GpuTexSize {
+            tex_size_mask = tex_size_mask | (1 << (ins.imm & 255))
+        } else if iop == IROp.GpuDepthSample {
+            ctx.dtex_sample_mask = ctx.dtex_sample_mask | (1 << (ins.imm & 255))
+            ctx.samp_mask = ctx.samp_mask | (1 << ((ins.imm >> 8) & 255))
+        }
+        k += 1
+    }
+    var ti_chk: i64 = 0
+    while ti_chk < 8 {
+        let bit = 1 << ti_chk
+        var kinds: i64 = 0
+        if (ctx.tex_sample_mask & bit) != 0 { kinds += 1 }
+        if (ctx.tex_read_mask & bit) != 0 { kinds += 1 }
+        if (ctx.tex_write_mask & bit) != 0 { kinds += 1 }
+        if (ctx.dtex_sample_mask & bit) != 0 { kinds += 1 }
+        if kinds > 1 {
+            metal_die(ctx, 0, "Metal backend: conflicting texture access modes on the same [[texture(n)]] slot")
+        }
+        if kinds == 0 && (tex_size_mask & bit) != 0 {
+            ctx.tex_read_mask = ctx.tex_read_mask | bit
+        }
+        ti_chk += 1
+    }
+    ctx.has_watchdog = (g_gpu_watchdog_iters > 0 && has_loop)
+    ctx.poison_on = ctx.has_wg_barrier && ctx.has_trap
+    ctx.trap_used = ctx.has_trap || ctx.has_watchdog
+
+    // Private and threadgroup slot layout.
+    si = 0
+    while si < scnt {
+        let sl = &g_all_slots[fn_p.slot_start + si]
+        var sz = type_sizeof(sl.type_id)
+        var al = type_alignof(sl.type_id)
+        if sz < 1 { sz = 1 }
+        if sl.is_shared != 0 {
+            if al < 4 { al = 4 }
+            ctx.smem_bytes = align_up(ctx.smem_bytes, al)
+            ctx.lds_off[si] = ctx.smem_bytes
+            ctx.smem_bytes = align_up(ctx.smem_bytes + sz, 4)
+        } else {
+            if al < 1 { al = 1 }
+            ctx.priv_bytes = align_up(ctx.priv_bytes, al)
+            ctx.slot_off[si] = ctx.priv_bytes
+            ctx.priv_bytes += sz
+        }
+        si += 1
+    }
+    let _lds_ok = gpu_lim_check_lds(ctx.fi, GPU_LIM_FAM_METAL, 0, 0, ctx.ver, ctx.smem_bytes)
+
+    // Metadata comment mirrors the bundle entry for offline tools.
+    let is_vs = (ctx.stage == GPU_STAGE_VERTEX)
+    let is_fs = (ctx.stage == GPU_STAGE_FRAGMENT)
+    let is_ms = (ctx.stage == GPU_STAGE_MESH)
+    let is_obj = (ctx.stage == GPU_STAGE_TASK)
+    let is_gfx = is_vs || is_fs
+    var meta_wg_x = fn_p.gpu_wg_x
+    var meta_wg_y = fn_p.gpu_wg_y
+    var meta_wg_z = fn_p.gpu_wg_z
+    var meta_max_wg = gpu_kernel_wg_bound(ctx.fi)
+    var meta_req_sg = g_funcs[ctx.fi].gpu_subgroup_size
+    var meta_lds = ctx.smem_bytes
+    if is_gfx {
+        meta_wg_x = 0; meta_wg_y = 0; meta_wg_z = 0
+        meta_max_wg = 0; meta_req_sg = 0; meta_lds = 0
+    }
+    if is_vs {
+        at_cstr(b, "// @metal-vertex name=")
+    } else if is_fs {
+        at_cstr(b, "// @metal-fragment name=")
+    } else if is_ms {
+        at_cstr(b, "// @metal-mesh name=")
+    } else if is_obj {
+        at_cstr(b, "// @metal-object name=")
+    } else {
+        at_cstr(b, "// @metal-kernel name=")
+    }
+    metal_name(b, kname, klen)
+    at_cstr(b, " kid="); at_dec(b, kid)
+    at_cstr(b, " arg_bytes="); at_dec(b, ctx.arg_bytes)
+    at_cstr(b, " wg="); at_dec(b, meta_wg_x); at_ch(b, ','); at_dec(b, meta_wg_y); at_ch(b, ','); at_dec(b, meta_wg_z)
+    at_cstr(b, " lds="); at_dec(b, meta_lds)
+    at_cstr(b, " max_wg="); at_dec(b, meta_max_wg)
+    var trap_i: i64 = 0
+    if ctx.trap_used { trap_i = 1 }
+    at_cstr(b, " trap="); at_dec(b, trap_i)
+    at_cstr(b, " req_sg="); at_dec(b, meta_req_sg)
+    if is_vs { at_cstr(b, " stage=2") }
+    else if is_fs { at_cstr(b, " stage=3") }
+    else if is_ms { at_cstr(b, " stage=4") }
+    else if is_obj { at_cstr(b, " stage=5") }
+    at_cstr(b, "\n")
+
+    if is_vs {
+        at_cstr(b, "[[vertex]] __ficsh_vs_out ")
+        metal_name(b, kname, klen)
+        at_cstr(b, "(\n")
+        at_cstr(b, "    constant __ficsh_args_"); at_dec(b, kid); at_cstr(b, "& __args [[buffer(0)]],\n")
+        at_cstr(b, "    device uchar* __trap [[buffer(1)]],\n")
+        at_cstr(b, "    uint __vid [[vertex_id]],\n")
+        at_cstr(b, "    uint __iid [[instance_id]]")
+    } else if is_fs {
+        at_cstr(b, "[[fragment]] __ficsh_fs_out ")
+        metal_name(b, kname, klen)
+        at_cstr(b, "(\n")
+        at_cstr(b, "    constant __ficsh_args_"); at_dec(b, kid); at_cstr(b, "& __args [[buffer(0)]],\n")
+        at_cstr(b, "    device uchar* __trap [[buffer(1)]],\n")
+        at_cstr(b, "    float4 __frag_coord [[position]],\n")
+        at_cstr(b, "    bool __front_facing [[front_facing]]")
+        if ctx.mod_vary_in_mask != 0 {
+            at_cstr(b, ",\n    __ficsh_fs_in __in [[stage_in]]")
+        }
+    } else {
+        if is_ms { at_cstr(b, "[[mesh]] void ") }
+        else if is_obj { at_cstr(b, "[[object]] void ") }
+        else { at_cstr(b, "[[kernel]] void ") }
+        metal_name(b, kname, klen)
+        at_cstr(b, "(\n")
+        at_cstr(b, "    constant __ficsh_args_"); at_dec(b, kid); at_cstr(b, "& __args [[buffer(0)]],\n")
+        at_cstr(b, "    device uchar* __trap [[buffer(1)]],\n")
+        at_cstr(b, "    uint3 __gid [[thread_position_in_grid]],\n")
+        at_cstr(b, "    uint3 __lid [[thread_position_in_threadgroup]],\n")
+        at_cstr(b, "    uint3 __tgid [[threadgroup_position_in_grid]],\n")
+        at_cstr(b, "    uint3 __tgsize [[threads_per_threadgroup]],\n")
+        at_cstr(b, "    uint3 __ntg [[threadgroups_per_grid]],\n")
+        at_cstr(b, "    uint __simd_size [[threads_per_simdgroup]],\n")
+        at_cstr(b, "    uint __simd_lane [[thread_index_in_simdgroup]],\n")
+        at_cstr(b, "    uint __simd_gid [[simdgroup_index_in_threadgroup]],\n")
+        at_cstr(b, "    uint __simd_groups [[simdgroups_per_threadgroup]]")
+        if is_ms {
+            at_cstr(b, ",\n    mesh<__ficsh_vs_out, void, 64, 64, topology::triangle> __mesh")
+            if ctx.mod_has_payload {
+                at_cstr(b, ",\n    object_data const __ficsh_payload& __payload [[payload]]")
+            }
+        } else if is_obj {
+            at_cstr(b, ",\n    mesh_grid_properties __mgp")
+            if ctx.mod_has_payload {
+                at_cstr(b, ",\n    object_data __ficsh_payload& __payload [[payload]]")
+            }
+        }
+    }
+    var tsi: i64 = 0
+    while tsi < 8 {
+        let tbit = 1 << tsi
+        if (ctx.tex_sample_mask & tbit) != 0 {
+            at_cstr(b, ",\n    texture2d<float, access::sample> __tex_"); at_dec(b, tsi); at_cstr(b, " [[texture("); at_dec(b, tsi); at_cstr(b, ")]]")
+        } else if (ctx.tex_read_mask & tbit) != 0 {
+            at_cstr(b, ",\n    texture2d<float, access::read> __tex_r_"); at_dec(b, tsi); at_cstr(b, " [[texture("); at_dec(b, tsi); at_cstr(b, ")]]")
+        } else if (ctx.tex_write_mask & tbit) != 0 {
+            at_cstr(b, ",\n    texture2d<float, access::write> __tex_rw_"); at_dec(b, tsi); at_cstr(b, " [[texture("); at_dec(b, tsi); at_cstr(b, ")]]")
+        } else if (ctx.dtex_sample_mask & tbit) != 0 {
+            at_cstr(b, ",\n    depth2d<float, access::sample> __dtex_"); at_dec(b, tsi); at_cstr(b, " [[texture("); at_dec(b, tsi); at_cstr(b, ")]]")
+        }
+        tsi += 1
+    }
+    var smi: i64 = 0
+    while smi < 4 {
+        if (ctx.samp_mask & (1 << smi)) != 0 {
+            at_cstr(b, ",\n    sampler __samp_"); at_dec(b, smi); at_cstr(b, " [[sampler("); at_dec(b, smi); at_cstr(b, ")]]")
+        }
+        smi += 1
+    }
+    at_cstr(b, "\n) {\n")
+    if is_vs {
+        at_cstr(b, "    __ficsh_vs_out __out = {};\n")
+    } else if is_fs {
+        at_cstr(b, "    __ficsh_fs_out __out = {};\n")
+    } else if is_ms {
+        at_cstr(b, "    __ficsh_vs_out __mv = {};\n")
+    }
+    if has_tex_f4 {
+        at_cstr(b, "    float4 __t_f4 = float4(0.0f, 0.0f, 0.0f, 0.0f);\n")
+    }
+    if ctx.has_sg64 {
+        at_cstr(b, "    ulong __sg_acc = 0ul;\n")
+        at_cstr(b, "    ulong __sg_o = 0ul;\n")
+        at_cstr(b, "    uint __sg_d = 0u;\n")
+        at_cstr(b, "    uint __sg_lo = 0u;\n")
+        at_cstr(b, "    uint __sg_hi = 0u;\n")
+    }
+    if ctx.has_coop_mma {
+        at_cstr(b, "    thread float __mma_c[256];\n")
+        at_cstr(b, "    device uchar* __mma_pa = (device uchar*)0;\n")
+        at_cstr(b, "    device uchar* __mma_pb = (device uchar*)0;\n")
+        at_cstr(b, "    device uchar* __mma_pc = (device uchar*)0;\n")
+        at_cstr(b, "    device uchar* __mma_pd = (device uchar*)0;\n")
+        at_cstr(b, "    uint __mma_stride = 0u;\n")
+        at_cstr(b, "    uint __mma_i = 0u;\n")
+        at_cstr(b, "    uint __mma_j = 0u;\n")
+        at_cstr(b, "    uint __mma_k = 0u;\n")
+        at_cstr(b, "    uint __mma_off = 0u;\n")
+        at_cstr(b, "    uint __mma_bits = 0u;\n")
+        at_cstr(b, "    float __mma_a = 0.0f;\n")
+        at_cstr(b, "    float __mma_b = 0.0f;\n")
+        at_cstr(b, "    float __mma_sum = 0.0f;\n")
+    }
+
+    // Vreg declarations.
+    v = 0
+    while v < vc {
+        let vt = ctx.vtid[v]
+        if metal_is_f64_tid(vt) {
+            metal_die(ctx, 0, "Metal Shading Language has no double type; f64 kernels cannot target Metal")
+        }
+        at_cstr(b, "    ")
+        if type_is_ptr(vt) {
+            metal_emit_ptr_type(b, ctx, v, vt)
+            at_cstr(b, " v"); at_dec(b, v); at_cstr(b, " = ("); at_cstr(b, metal_as_ptr_name(metal_vspace(ctx, v))); at_cstr(b, ")0;\n")
+        } else if metal_vec_kind(vt) > 0 {
+            if metal_vec_kind(vt) == 8 { metal_die(ctx, 0, "Metal Shading Language has no double type; f64x2 kernels cannot target Metal") }
+            at_cstr(b, metal_vec_type_name(metal_vec_kind(vt))); at_cstr(b, " v"); at_dec(b, v); at_cstr(b, " = {};\n")
+        } else if type_is_aggregate(vt) {
+            metal_die(ctx, 0, "Metal backend: aggregate SSA values are not yet in the offline MSL subset")
+        } else {
+            metal_type_emit(b, vt)
+            at_cstr(b, " v"); at_dec(b, v); at_cstr(b, " = "); metal_zero_scalar(b, vt); at_cstr(b, ";\n")
+        }
+        v += 1
+    }
+
+    // Phi temporaries.
+    var bi: i64 = 0
+    while bi < bb_cnt {
+        var kk = g_gcfg_bb_start[bi]
+        let ke = g_gcfg_bb_end[bi]
+        while kk < ke {
+            let ins = &g_ir[start + kk]
+            if ins.op == IROp.GpuPhi {
+                let pt = ctx.vtid[ins.dst]
+                at_cstr(b, "    ")
+                if type_is_ptr(pt) {
+                    metal_emit_ptr_type(b, ctx, ins.dst, pt); at_cstr(b, " __p"); at_dec(b, ins.dst)
+                    at_cstr(b, " = ("); at_cstr(b, metal_as_ptr_name(metal_vspace(ctx, ins.dst))); at_cstr(b, ")0;\n")
+                } else if metal_vec_kind(pt) > 0 {
+                    at_cstr(b, metal_vec_type_name(metal_vec_kind(pt))); at_cstr(b, " __p"); at_dec(b, ins.dst); at_cstr(b, " = {};\n")
+                } else {
+                    metal_type_emit(b, pt); at_cstr(b, " __p"); at_dec(b, ins.dst); at_cstr(b, " = "); metal_zero_scalar(b, pt); at_cstr(b, ";\n")
+                }
+            }
+            kk += 1
+        }
+        bi += 1
+    }
+
+    if ctx.priv_bytes > 0 {
+        at_cstr(b, "    thread uchar __priv["); at_dec(b, ctx.priv_bytes); at_cstr(b, "];\n")
+    }
+    if ctx.smem_bytes > 0 {
+        at_cstr(b, "    threadgroup uchar __smem["); at_dec(b, ctx.smem_bytes); at_cstr(b, "];\n")
+    }
+    at_cstr(b, "    uint __pc = 1u;\n")
+    at_cstr(b, "    uint __t0 = 0u;\n")
+    at_cstr(b, "    ulong __t1 = 0ul;\n")
+    at_cstr(b, "    uint __t2 = 0u;\n")
+    at_cstr(b, "    uint __t3 = 0u;\n")
+    at_cstr(b, "    uint __t4 = 0u;\n")
+    at_cstr(b, "    uint __mi = 0u;\n")
+    at_cstr(b, "    uint __zi = 0u;\n")
+    at_cstr(b, "    uint __poison = 0u;\n")
+    at_cstr(b, "    uint __wd = "); at_dec(b, g_gpu_watchdog_iters); at_cstr(b, "u;\n")
+    at_cstr(b, "    int __at_i = 0;\n")
+    at_cstr(b, "    uint __at_u = 0u;\n")
+    at_cstr(b, "    int __at_orig_i = 0;\n")
+    at_cstr(b, "    uint __at_orig_u = 0u;\n")
+    at_cstr(b, "    float __at_f = 0.0f;\n")
+    at_cstr(b, "    float __at_orig_f = 0.0f;\n")
+    at_cstr(b, "    bool __ok = false;\n")
+    at_cstr(b, "    half __h = (half)0;\n")
+    at_cstr(b, "    float __f = 0.0f;\n")
+
+    // Clear private storage, then materialize every parameter slot from the argument blob.
+    if ctx.priv_bytes > 0 {
+        at_cstr(b, "    __zi = 0u;\n    while (__zi < "); at_dec(b, ctx.priv_bytes); at_cstr(b, "u) { __priv[__zi] = (uchar)0; __zi = __zi + 1u; }\n")
+    }
+    si = 0
+    while si < scnt {
+        let sl = &g_all_slots[fn_p.slot_start + si]
+        if sl.is_param != 0 && ctx.slot_off[si] >= 0 {
+            let sz = type_sizeof(sl.type_id)
+            if sz > 0 {
+                at_cstr(b, "    __mi = 0u;\n    while (__mi < "); at_dec(b, sz); at_cstr(b, "u) { __priv[")
+                at_dec(b, ctx.slot_off[si]); at_cstr(b, " + __mi] = __args.data[")
+                at_dec(b, ctx.param_off[sl.param_idx]); at_cstr(b, " + __mi]; __mi = __mi + 1u; }\n")
+            }
+        }
+        si += 1
+    }
+
+    at_cstr(b, "    __pc = 1u;\n")
+    at_cstr(b, "    while (true) {\n")
+    at_cstr(b, "        switch (__pc) {\n")
+
+    bi = 0
+    while bi < bb_cnt {
+        at_cstr(b, "            case "); at_dec(b, bi + 1); at_cstr(b, "u: {\n")
+        let ks = g_gcfg_bb_start[bi]
+        let ke = g_gcfg_bb_end[bi]
+        var is_lh = false
+        var term_k: i64 = -1
+        k = ks
+        while k < ke {
+            let op = g_ir[start + k].op
+            if op == IROp.CfgLoopMerge { is_lh = true }
+            if gpu_is_terminator(op) { term_k = k }
+            k += 1
+        }
+        if is_lh && ctx.has_watchdog { metal_emit_watchdog_check(ctx) }
+        k = ks
+        while k < ke {
+            if k != term_k {
+                metal_emit_instruction(ctx, &g_ir[start + k])
+            }
+            k += 1
+        }
+        if term_k >= 0 {
+            metal_emit_terminator(ctx, bi, &g_ir[start + term_k])
+        } else {
+            metal_emit_zero_ret(ctx)
+        }
+        at_cstr(b, "            }\n")
+        bi += 1
+    }
+    at_cstr(b, "            default: {\n                ")
+    metal_emit_zero_ret(ctx)
+    at_cstr(b, "            }\n")
+    at_cstr(b, "        }\n    }\n}\n\n")
+
+    // Register bundle metadata for this entry point.
+    var trap_off: i64 = -1
+    var trap_used_i: i64 = 0
+    if ctx.trap_used { trap_off = 0; trap_used_i = 1 }
+    var meta_stage: i64 = 0
+    if is_vs { meta_stage = GPU_STAGE_VERTEX }
+    else if is_fs { meta_stage = GPU_STAGE_FRAGMENT }
+    else if is_ms { meta_stage = GPU_STAGE_MESH }
+    else if is_obj { meta_stage = GPU_STAGE_TASK }
+    metal_kmeta_push(ctx.fi, ctx.ver, blob_idx, ctx.arg_bytes, trap_off,
+        meta_wg_x, meta_wg_y, meta_wg_z, kname, klen, meta_lds,
+        meta_max_wg, meta_req_sg, trap_used_i, meta_stage)
+    sys_munmap(slab_i as *u8, align_up((2 * vc_sz + 2 * sc_sz + pc_sz) * sizeof(i64), 4096))
+}
+
+fn metal_emit_program() {
+    g_metal_blob_cnt = 0
+    g_metal_kmeta_cnt = 0
+    if g_gpu_fn_cnt <= 0 { return }
+
+    var vers: [8]i64
+    let ver_cnt = metal_parse_targets(&vers[0])
+    if ver_cnt == 0 { return }
+
+    var k_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if gpu_is_gpu_entry(fi) { k_cnt += 1 }
+        fi += 1
+    }
+    if k_cnt == 0 { return }
+
+    let k_fns = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    let name_bufs = mmap_alloc_buf(k_cnt * 256, 1)
+    let name_lens = mmap_alloc_buf(k_cnt, sizeof(i64)) as *i64
+    var ki: i64 = 0
+    fi = 0
+    while fi < g_func_cnt {
+        if gpu_is_gpu_entry(fi) { k_fns[ki] = fi; ki += 1 }
+        fi += 1
+    }
+    ki = 0
+    while ki < k_cnt {
+        let nptr = name_bufs + ki * 256
+        var nlen = metal_kernel_name(nptr, 240, g_funcs[k_fns[ki]].name_ptr, g_funcs[k_fns[ki]].name_len, 0)
+        var occ: i64 = 0
+        var kj: i64 = 0
+        while kj < k_cnt {
+            if kj != ki {
+                var tmp_n: [256]u8
+                let lj = metal_kernel_name(&tmp_n[0], 240, g_funcs[k_fns[kj]].name_ptr, g_funcs[k_fns[kj]].name_len, 0)
+                if nlen == lj && str_eq(nptr, nlen, &tmp_n[0], lj) && kj < ki { occ += 1 }
+            }
+            kj += 1
+        }
+        if occ > 0 {
+            nlen = metal_kernel_name(nptr, 240, g_funcs[k_fns[ki]].name_ptr, g_funcs[k_fns[ki]].name_len, occ)
+        }
+        name_lens[ki] = nlen
+        ki += 1
+    }
+
+    var ti: i64 = 0
+    while ti < ver_cnt {
+        let ver = vers[ti]
+        let var_id = gpu_tgt_var(GPU_TK_METAL, ver, 0)
+        var tgt_view: GpuTgtView
+        gpu_view_metal(&tgt_view, ver)
+        var msl: Buf
+        buf_init(&msl, 8192)
+        at_cstr(&msl, "// FicshScript Metal Shading Language module\n// @metal-target ver=")
+        at_dec(&msl, ver)
+        at_cstr(&msl, " name=metal:")
+        at_cstr(&msl, metal_version_name(ver))
+        at_cstr(&msl, "\n")
+        metal_emit_vec_decls(&msl)
+        var has_vs = false
+        var has_fs = false
+        var mod_vary_out_mask: i64 = 0
+        var mod_vary_in_mask: i64 = 0
+        var mod_vary_flat_mask: i64 = 0
+        var mod_color_mask: i64 = 0
+        var mod_has_depth = false
+        var mod_has_payload = false
+        ki = 0
+        while ki < k_cnt {
+            let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                let st = g_funcs[kfi].gpu_stage
+                if st == GPU_STAGE_VERTEX || st == GPU_STAGE_MESH { has_vs = true }
+                if st == GPU_STAGE_FRAGMENT { has_fs = true }
+                var ik: i64 = 0
+                let ist = g_funcs[kfi].ir_start
+                let icn = g_funcs[kfi].ir_count
+                while ik < icn {
+                    let ins = &g_ir[ist + ik]
+                    if ins.op == IROp.GpuVaryOut || ins.op == IROp.GpuMeshSetVary {
+                        let bit = 1 << (ins.imm & 255)
+                        mod_vary_out_mask = mod_vary_out_mask | bit
+                        if ((ins.imm >> 8) & 1) != 0 { mod_vary_flat_mask = mod_vary_flat_mask | bit }
+                    } else if ins.op == IROp.GpuVaryIn {
+                        let bit = 1 << (ins.imm & 255)
+                        mod_vary_in_mask = mod_vary_in_mask | bit
+                        if ((ins.imm >> 8) & 1) != 0 { mod_vary_flat_mask = mod_vary_flat_mask | bit }
+                    } else if ins.op == IROp.GpuColorOut {
+                        mod_color_mask = mod_color_mask | (1 << (ins.imm & 255))
+                    } else if ins.op == IROp.GpuFragDepth {
+                        mod_has_depth = true
+                    } else if ins.op == IROp.GpuObjPayloadSet || ins.op == IROp.GpuMeshPayloadGet {
+                        mod_has_payload = true
+                    }
+                    ik += 1
+                }
+            }
+            ki += 1
+        }
+        if mod_has_payload {
+            metal_s(&msl, "struct __ficsh_payload { uint data[16]; };\n")
+        }
+        if has_vs {
+            metal_s(&msl, "struct __ficsh_vs_out {\n    float4 position [[position]];\n")
+            var vi_s: i64 = 0
+            while vi_s < 8 {
+                let vbit = 1 << vi_s
+                if (mod_vary_out_mask & vbit) != 0 {
+                    at_cstr(&msl, "    float4 v"); at_dec(&msl, vi_s); at_cstr(&msl, " [[user(loc"); at_dec(&msl, vi_s); at_cstr(&msl, ")")
+                    if (mod_vary_flat_mask & vbit) != 0 { at_cstr(&msl, ", flat") }
+                    at_cstr(&msl, "]];\n")
+                }
+                vi_s += 1
+            }
+            metal_s(&msl, "};\n")
+        }
+        if has_fs && mod_vary_in_mask != 0 {
+            metal_s(&msl, "struct __ficsh_fs_in {\n")
+            var vi_i: i64 = 0
+            while vi_i < 8 {
+                let vbit = 1 << vi_i
+                if (mod_vary_in_mask & vbit) != 0 {
+                    at_cstr(&msl, "    float4 v"); at_dec(&msl, vi_i); at_cstr(&msl, " [[user(loc"); at_dec(&msl, vi_i); at_cstr(&msl, ")")
+                    if (mod_vary_flat_mask & vbit) != 0 { at_cstr(&msl, ", flat") }
+                    at_cstr(&msl, "]];\n")
+                }
+                vi_i += 1
+            }
+            metal_s(&msl, "};\n")
+        }
+        if has_fs {
+            metal_s(&msl, "struct __ficsh_fs_out {\n")
+            if (mod_color_mask & (~1)) != 0 {
+                let cm = mod_color_mask | 1
+                var ci_s: i64 = 0
+                while ci_s < 4 {
+                    if (cm & (1 << ci_s)) != 0 {
+                        at_cstr(&msl, "    float4 color"); at_dec(&msl, ci_s); at_cstr(&msl, " [[color("); at_dec(&msl, ci_s); at_cstr(&msl, ")]];\n")
+                    }
+                    ci_s += 1
+                }
+            } else {
+                metal_s(&msl, "    float4 color [[color(0)]];\n")
+            }
+            if mod_has_depth {
+                metal_s(&msl, "    float depth [[depth(any)]];\n")
+            }
+            metal_s(&msl, "};\n")
+        }
+        at_cstr(&msl, "\n")
+
+        let meta_start = g_metal_kmeta_cnt
+        let blob_idx = g_metal_blob_cnt
+        var emitted = 0
+        var first_ki: i64 = 0
+        // Argument blob structs must precede the kernels that use them.
+        ki = 0
+        while ki < k_cnt {
+            let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                metal_emit_arg_struct(&msl, kfi, ki)
+            }
+            ki += 1
+        }
+        at_cstr(&msl, "\n")
+        ki = 0
+        while ki < k_cnt {
+            let kfi = gpu_var_fn(k_fns[ki], var_id)
+            if !gpu_req_resolve(kfi, &tgt_view, null as *u64, null as *u64) {
+                ki += 1
+                continue
+            }
+            if emitted == 0 { first_ki = ki }
+            gpu_cfg_build(kfi)
+            if g_gcfg_bb_cnt <= 0 { gpu_ice("Metal backend", kfi, "failed to build GPU CFG") }
+            var ctx: MetalCtx
+            mem_zero(&ctx as *u8, sizeof(MetalCtx))
+            ctx.b = &msl
+            ctx.fi = kfi
+            ctx.ver = ver
+            ctx.stage = g_funcs[kfi].gpu_stage
+            ctx.mod_vary_out_mask = mod_vary_out_mask
+            ctx.mod_vary_in_mask = mod_vary_in_mask
+            ctx.mod_vary_flat_mask = mod_vary_flat_mask
+            ctx.mod_color_mask = mod_color_mask
+            ctx.mod_has_depth = mod_has_depth
+            ctx.mod_has_payload = mod_has_payload
+            metal_emit_kernel(&ctx, name_bufs + ki * 256, name_lens[ki], ki, blob_idx)
+            emitted += 1
+            ki += 1
+        }
+        if emitted > 0 {
+            if (g_gpu_debug_flags & GPU_DBG_ASM) != 0 {
+                var asm_b: Buf
+                buf_init(&asm_b, msl.len + 160)
+                at_cstr(&asm_b, "=== GPU ASM: [metal:")
+                at_cstr(&asm_b, metal_version_name(ver))
+                at_cstr(&asm_b, "] MSL ===\n")
+                at_str(&asm_b, msl.data, msl.len)
+                var tgt: [32]u8
+                if ver == 41 { mem_copy(&tgt[0], "msl41", 6) } else { mem_copy(&tgt[0], "msl32", 6) }
+                at_flush_named(&asm_b, name_bufs + first_ki * 256, name_lens[first_ki], &tgt[0])
+                sys_munmap(asm_b.data, asm_b.cap)
+            }
+            buf_u8(&msl, 0)
+            let saved = mmap_alloc_buf(msl.len, 1)
+            mem_copy(saved, msl.data, msl.len)
+            let _bi = metal_blob_push(ver, saved, msl.len)
+            let _m = meta_start
+        }
+        sys_munmap(msl.data, msl.cap)
+        ti += 1
+    }
+
+    sys_munmap(k_fns as *u8, align_up(k_cnt * sizeof(i64), 4096))
+    sys_munmap(name_bufs, align_up(k_cnt * 256, 4096))
+    sys_munmap(name_lens as *u8, align_up(k_cnt * sizeof(i64), 4096))
+}

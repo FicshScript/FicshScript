@@ -52,6 +52,7 @@ SUITE=(
     "support-matrix:python3 $ROOT/tests/tools/check_gpu_support_matrix.py"
     "phase0:$ROOT/tests/test_gpu_phase0.sh $FICSHC"
     "gpu-targets:$ROOT/tests/gpu/test_gpu_targets.sh $FICSHC"
+    "metal-offline:python3 $ROOT/tests/gpu/test_metal_offline.py $FICSHC"
     "phase1a1:$ROOT/tests/test_gpu_phase1a1.sh $FICSHC"
     "phase1a2:$ROOT/tests/test_gpu_phase1a2.sh $FICSHC"
     "phase1a3:$ROOT/tests/test_gpu_phase1a3.sh $FICSHC"

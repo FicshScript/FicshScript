@@ -1,0 +1,154 @@
+name: Metal Backend (Offline L2 + macOS xcrun metal Verification)
+
+on:
+  push:
+    branches: [ metal ]
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'compiler/metal/**'
+      - 'compiler/frontend/**'
+      - 'compiler/gpu_*/**'
+      - 'tools/*metal*'
+      - 'tests/gpu/metal/**'
+      - 'tests/gpu/test_metal_offline.py'
+      - '.github/workflows/metal.yml'
+  workflow_dispatch:
+
+jobs:
+  linux-metal:
+    name: Linux x86-64 (Build, Fixpoint, Offline MSL Suite & macOS ARM64 Cross-Build)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build ficshc from previous release (stage2 == stage3)
+        run: ./build.sh --fetch
+
+      - name: Run Metal offline L2 suite (compute, graphics, mesh/object, coop_mma, u64/i64 SG)
+        run: python3 tests/gpu/test_metal_offline.py ./build/ficshc
+
+      - name: Run GPU support matrix, target defaults, and archetype checks
+        run: |
+          python3 tests/tools/check_gpu_support_matrix.py
+          bash tests/gpu/test_gpu_targets.sh ./build/ficshc
+          bash tests/archetype/run_archetype.sh ./build/ficshc
+
+      - name: Emit all Metal MSL fixtures (metal:3.2 & metal:4.1) and cross-compile ficshc_arm64
+        run: |
+          mkdir -p build/metal_ci/msl32 build/metal_ci/msl41
+          for f in tests/gpu/metal/*.fsc; do
+            name="$(basename "$f" .fsc)"
+            case "$name" in
+              skip_fp64)
+                ./build/ficshc --gpu=metal:3.2,vulkan:1.4 --gpu-emit-only --gpu-emit-dir="build/metal_ci/msl32/$name" "$f"
+                ;;
+              ordered)
+                ./build/ficshc --gpu=metal:4.1 --gpu-emit-only --gpu-emit-dir="build/metal_ci/msl41/$name" "$f"
+                ;;
+              *)
+                ./build/ficshc --gpu=metal:3.2 --gpu-emit-only --gpu-emit-dir="build/metal_ci/msl32/$name" "$f"
+                ;;
+            esac
+          done
+          ./build/ficshc -O2 --target=aarch64-macos --cpu=apple-m1 --memory=fast compiler/ficshc.fsc -o build/metal_ci/ficshc_arm64
+
+      - name: Upload Metal CI bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: metal-ci-bundle
+          path: build/metal_ci/
+          retention-days: 7
+
+  macos-metal:
+    name: macOS Apple Silicon (xcrun metal Compile, metallib & Live Device Probe)
+    needs: linux-metal
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Metal CI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: metal-ci-bundle
+          path: metal_ci
+
+      - name: Inspect macOS environment, Xcode Metal toolchain & GPU devices
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          xcrun -sdk macosx metal --version || true
+          python3 - <<'PY'
+          import ctypes, ctypes.util
+          try:
+              metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+              objc = ctypes.CDLL(ctypes.util.find_library("objc"))
+              objc.objc_getClass.restype = ctypes.c_void_p
+              objc.objc_getClass.argtypes = [ctypes.c_char_p]
+              objc.sel_registerName.restype = ctypes.c_void_p
+              objc.sel_registerName.argtypes = [ctypes.c_char_p]
+              objc.objc_msgSend.restype = ctypes.c_void_p
+              objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+              metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+              dev = metal.MTLCreateSystemDefaultDevice()
+              print(f"MTLCreateSystemDefaultDevice() = {hex(dev) if dev else 'nil (no Metal GPU exposed in VM)'}")
+              if dev:
+                  sel_name = objc.sel_registerName(b"name")
+                  sel_utf8 = objc.sel_registerName(b"UTF8String")
+                  ns_name = objc.objc_msgSend(dev, sel_name)
+                  objc.objc_msgSend.restype = ctypes.c_char_p
+                  print("Metal device name:", objc.objc_msgSend(ns_name, sel_utf8).decode())
+          except Exception as ex:
+              print("Metal probe error:", ex)
+          PY
+
+      - name: Run native Apple Silicon ficshc Metal offline L2 suite
+        run: |
+          chmod +x metal_ci/ficshc_arm64
+          codesign --sign - --force metal_ci/ficshc_arm64 2>/dev/null || true
+          metal_ci/ficshc_arm64 --version
+          python3 tests/gpu/test_metal_offline.py metal_ci/ficshc_arm64
+
+      - name: Compile every emitted .metal fixture with Apple's real Metal compiler (xcrun metal -> air -> metallib)
+        run: |
+          set -u
+          pass=0
+          fail=0
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          for m in $(find metal_ci/msl32 metal_ci/msl41 -name '*.metal' | sort); do
+            ver_tag="msl32"
+            std_flag="-std=metal3.2"
+            case "$m" in
+              */msl41/*)
+                ver_tag="msl41"
+                std_flag="-std=metal4.0"
+                ;;
+            esac
+            base="$(basename "$m" .metal)"
+            wrap="$work/${ver_tag}_${base}.metal"
+            air="$work/${ver_tag}_${base}.air"
+            lib="$work/${ver_tag}_${base}.metallib"
+            printf '#include <metal_stdlib>\nusing namespace metal;\n' > "$wrap"
+            cat "$m" >> "$wrap"
+            echo "=== xcrun metal ($std_flag): $m ==="
+            if xcrun -sdk macosx metal "$std_flag" -Wall -c "$wrap" -o "$air" 2>&1; then
+              if xcrun -sdk macosx metallib "$air" -o "$lib" 2>&1; then
+                echo "  OK: $m -> $(wc -c < "$lib") bytes metallib"
+                pass=$((pass + 1))
+              else
+                echo "  FAIL (metallib): $m"
+                fail=$((fail + 1))
+              fi
+            else
+              echo "  FAIL (metal compile): $m"
+              fail=$((fail + 1))
+            fi
+          done
+          echo "Summary: pass=$pass fail=$fail"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
