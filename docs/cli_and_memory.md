@@ -82,6 +82,8 @@ The resulting `PRF_NONNULL` applies to a direct access or fixed field address in
 
 A second check can prove a loaded pointer field when all direct callers initialize that field with a local address before any branches and keep it unchanged. Small helpers may write other integer fields. A possible overlapping write, an indirect call or an unsupported alias prevents that proof. An independent bounds check can recognize a unit-step loop over a guarded slice window, such as `1..s.len - 1` with accesses to `i - 1`, `i` and `i + 1`. The guard must use the same slice.
 
+For a private helper with one or two nested unit-step loops, the auditor can track how a slice index changes with a loop counter. For example, the width of `s[r * w .. (r + 1) * w]` is `w` when both expressions fit in signed 64-bit arithmetic. If the auditor can establish the input length and dimensions across all direct callers, it can check both endpoints and neighboring indices in the row. A conflicting caller, an escaping slice descriptor or unsupported control flow can prevent the proof. A bounds proof covers the slice length only. The backing pointer still requires separate null and lifetime checks.
+
 ### Diagnostics across calls
 
 For short private helpers the auditor can follow a known argument through a branch to a null dereference, a null return, a field reset or publication of a stack address to a global. It checks immediate uses in the caller. A literal null passed to a helper that unconditionally dereferences it can produce `mem_null` even inside an unused function.
@@ -89,6 +91,8 @@ For short private helpers the auditor can follow a known argument through a bran
 An explicit `@consume` transfers responsibility. The auditor reports a later use through an alias when it can also establish that every normal return frees the same allocation. A conditional free or an unresolved callback does not establish that fact.
 
 A small private constructor can return a record containing a fresh heap allocation. The auditor can report `mem_leak` if a successful allocation reaches a caller return without release or transfer. The diagnostic follows known branch conditions, including a literal status flag stored in the record. Unknown conditions, calls or copies stop the query. This diagnostic cannot remove a runtime check.
+
+In simple counted loops, the compiler can prove a slice element address non-null when every known caller supplies adequate storage at a non-null base and the full access fits. Length alone is insufficient. Lifetime and initialization are checked separately.
 
 ### Per-Function Audit Budget
 

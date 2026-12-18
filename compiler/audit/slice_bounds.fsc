@@ -1,0 +1,330 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import core.config
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.fn_prep
+import audit.helpers as audit_helpers
+import audit.size_query
+import audit.size_recurrence
+
+// Each number is constant or affine in ONE counter. Keep values in
+// iteration order, including for decreasing expressions. In particular
+// (i+1)*w - i*w is constant even when the two ranges overlap.
+const SB_CONST = 1
+const SB_ROW = 2
+const SB_COL = 3
+const SB_DATA = 4
+const SB_DESC = 5
+const SB_LEN = 6
+struct MaAxis { tag: i64, first: i64, last: i64 }
+
+fn ma_sb_compatible(a: *MaAxis, b: *MaAxis) -> bool {
+    return a.tag >= SB_CONST && a.tag <= SB_COL && b.tag >= SB_CONST && b.tag <= SB_COL &&
+           (a.tag == SB_CONST || b.tag == SB_CONST || a.tag == b.tag)
+}
+
+fn ma_sb_arithmetic(op: i64, a: *MaAxis, b: *MaAxis, d: *MaAxis) {
+    if !ma_sb_compatible(a, b) || (op == IROp.Mul && a.tag != SB_CONST && b.tag != SB_CONST) { return }
+    if ma_query_eval(op, a.first, b.first, &d.first) != 1 ||
+       ma_query_eval(op, a.last, b.last, &d.last) != 1 { return }
+    d.tag = a.tag
+    if b.tag > d.tag { d.tag = b.tag }
+    if d.first == d.last { d.tag = SB_CONST }
+}
+
+// Match both ends of the loop, including its only writes to the
+// induction variable. The increment reaches stop without overflowing.
+fn ma_sb_counter(ctx: *AuditFnCtx, head: *IRInst, step: *IRInst) -> bool {
+    if head[0].op != IROp.SlotStore || head[1].op != IROp.SlotStore { return false }
+    let iv = head[0].imm
+    let stop = head[1].imm
+    if ma_sr_slot_ok(ctx, iv) == 0 || ma_sr_slot_ok(ctx, stop) == 0 ||
+       g_ma_slot_nst[iv] != 2 || g_ma_slot_nst[stop] != 1 { return false }
+    return head[3].op == IROp.SlotLoad && head[3].imm == iv &&
+           head[4].op == IROp.SlotLoad && head[4].imm == stop &&
+           head[5].op == IROp.SLt && head[5].a == head[3].dst && head[5].b == head[4].dst &&
+           head[6].op == IROp.BrZ && head[6].a == head[5].dst &&
+           step[0].op == IROp.Label && step[1].op == IROp.SlotLoad && step[1].imm == iv &&
+           step[2].op == IROp.ConstI && step[2].tid == TID_I64 && step[2].imm == 1 &&
+           step[3].op == IROp.Add && step[3].tid == TID_I64 &&
+           step[3].a == step[1].dst && step[3].b == step[2].dst &&
+           step[4].op == IROp.SlotStore && step[4].imm == iv && step[4].a == step[3].dst &&
+           step[5].op == IROp.Jmp && step[5].imm == head[2].dst &&
+           step[6].op == IROp.Label && step[6].dst == head[6].imm
+}
+
+// Straight-line prologue and one or two perfectly nested inclusive-low,
+// exclusive-high loops. Reject an unexpected edge or descriptor escape
+// anywhere before publishing even the first certificate.
+@inline(never)
+fn ma_slice_bounds(ctx: *AuditFnCtx) {
+    let f = &g_funcs[ctx.fi]
+    let n = f.ir_count
+    if (f.label_count != 3 && f.label_count != 6) || n > 384 || n < 16 ||
+       f.vreg_count > 256 || ctx.scnt > 48 || f.abi != AbiKind.Default ||
+       f.mem_suppress != 0 || f.addr_taken != 0 || f.is_exported != 0 { return }
+    let ir = &g_ir[ctx.start]
+    var reg: [257]MaAxis
+    var slot: [48]MaAxis
+    var mark: [384]i64
+    // Minimum number of bytes from this address to the end of the
+    // original storage. Zero means unknown, including one-past pointers.
+    var span: [48]i64
+    var seen: [256]bool
+    var written: [48]bool
+    for j in 0..n {
+        let p = &ir[j]
+        if p.op != IROp.Label && p.dst >= 0 {
+            if p.dst >= f.vreg_count || seen[p.dst] { return }
+            seen[p.dst] = true
+        }
+    }
+    for s in 0..ctx.scnt {
+        let sl = &g_all_slots[ctx.sstart + s]
+        if sl.is_shared != 0 { return }
+        if sl.is_param != 0 && sl.param_idx >= 0 && sl.param_idx < MA_MAX_PEFF_ARGS &&
+           ((sl.type_id == TID_I64 && g_ma_slot_nst[s] == 0) || g_types[sl.type_id].kind == TypeKind.Slice) {
+            let key = ctx.fi * MA_MAX_PEFF_ARGS + sl.param_idx
+            if g_ma_cal_pilo[key] == g_ma_cal_pihi[key] &&
+               g_ma_cal_pilo[key] > MA_FIN_LO && g_ma_cal_pihi[key] < MA_FIN_HI {
+                slot[s].first = g_ma_cal_pilo[key]
+                slot[s].last = slot[s].first
+                slot[s].tag = SB_CONST
+                if g_types[sl.type_id].kind == TypeKind.Slice && g_ma_cal_pnn[key] != 0 {
+                    let width = type_sizeof(g_types[sl.type_id].inner)
+                    if width > 0 && slot[s].first > 0 && slot[s].first <= MA_FIN_HI / width {
+                        span[s] = slot[s].first * width
+                    }
+                }
+            }
+        }
+    }
+    var tail = n - 1
+    if ir[tail].op != IROp.Ret { return }
+    if ir[tail - 1].op == IROp.SlotLoad { tail -= 1 }
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < tail {
+        let p = &ir[i]
+        let op = p.op
+        if op == IROp.Label {
+            if depth >= 2 || i < 2 || tail - 7 < i + 5 ||
+               !ma_sb_counter(ctx, &ir[i - 2], &ir[tail - 7]) { return }
+            let iv = ir[i - 2].imm
+            let low = &reg[ir[i - 2].a + 1]
+            let high = &reg[ir[i - 1].a + 1]
+            if low.tag != SB_CONST || high.tag != SB_CONST || low.first < 0 || high.first <= low.first { return }
+            slot[iv].tag = SB_ROW + depth
+            slot[iv].first = low.first
+            slot[iv].last = high.first - 1
+            depth += 1
+            tail -= 7
+            i += 5
+            continue
+        }
+        // Register zero in this table stands for the absent operand (-1).
+        if p.a < -1 || p.b < -1 || p.a >= 256 || p.b >= 256 || p.dst < -1 { return }
+        let a = &reg[p.a + 1]
+        let b = &reg[p.b + 1]
+        let d = &reg[p.dst + 1]
+        if op == IROp.ConstI {
+            if p.tid == TID_I64 { d.tag = SB_CONST; d.first = p.imm; d.last = p.imm }
+        } else if op == IROp.SlotStore || op == IROp.SlotLoad {
+            let s = p.imm
+            if s < 0 || s >= ctx.scnt || p.tid != TID_I64 || g_all_slots[ctx.sstart + s].type_id != TID_I64 { return }
+            if op == IROp.SlotLoad { *d = slot[s] }
+            else {
+                if a.tag >= SB_DATA { return }
+                if g_ma_slot_nst[s] == 1 { slot[s] = *a }
+                else { slot[s].tag = 0 }
+            }
+        } else if op == IROp.LeaLocal {
+            if p.imm < 0 || p.imm >= ctx.scnt || g_types[g_all_slots[ctx.sstart + p.imm].type_id].kind != TypeKind.Slice { return }
+            d.tag = SB_DESC
+            d.first = p.imm
+        } else if op == IROp.Add || op == IROp.Sub || op == IROp.Mul {
+            if op == IROp.Add && a.tag == SB_DESC && b.tag == SB_CONST && b.first == 8 {
+                d.tag = SB_LEN
+                d.first = a.first
+            } else if op == IROp.Add && a.tag == SB_DATA && b.tag < SB_DATA {
+                d.tag = SB_DATA
+                if b.tag >= SB_CONST && b.first >= 0 && b.last >= 0 {
+                    var max_off = b.first
+                    if b.last > max_off { max_off = b.last }
+                    if max_off < a.first { d.first = a.first - max_off }
+                }
+            } else if p.tid == TID_I64 && a.tag < SB_DATA && b.tag < SB_DATA {
+                ma_sb_arithmetic(op, a, b, d)
+            } else { return }
+        } else if op == IROp.Load {
+            if a.tag == SB_DESC && p.imm == 0 && type_is_ptr(p.tid) { d.tag = SB_DATA; d.first = span[a.first] }
+            else if a.tag == SB_LEN && p.imm == 0 && p.tid == TID_I64 { *d = slot[a.first] }
+            else if a.tag != SB_DATA { return }
+        } else if op == IROp.Store {
+            if a.tag == SB_DATA {
+                if b.tag >= SB_DATA || type_is_ptr(p.tid) { return }
+            } else if a.tag == SB_DESC || a.tag == SB_LEN {
+                let s = a.first
+                if p.imm != 0 || g_all_slots[ctx.sstart + s].is_param != 0 { return }
+                if a.tag == SB_LEN {
+                    if written[s] || p.tid != TID_I64 || b.tag >= SB_DATA { return }
+                    written[s] = true
+                    slot[s] = *b
+                } else {
+                    if !type_is_ptr(p.tid) || b.tag != SB_DATA { return }
+                    span[s] = b.first
+                }
+            } else { return }
+        } else if op == IROp.BoundsTrap {
+            if depth > 0 && ma_sb_compatible(a, b) && a.first >= 0 && a.last >= 0 &&
+               a.first < b.first && a.last < b.last { mark[i] = PRF_INBOUNDS }
+        } else if op != IROp.ConstF && op != IROp.FAdd && op != IROp.FMul {
+            return
+        }
+        if (op == IROp.Load || op == IROp.Store) && a.tag == SB_DATA && p.imm >= 0 {
+            let width = type_sizeof(p.tid)
+            if width > 0 && width <= a.first && p.imm <= a.first - width { mark[i] = PRF_NONNULL }
+        }
+        i += 1
+    }
+    if i != tail || depth * 3 != f.label_count { return }
+    for j in 0..n {
+        if mark[j] != 0 { ir[j].proof = ir[j].proof | mark[j] }
+    }
+}
+
+// The length is not evidence for the pointer. Demand a unique array
+// address or a guarded, exact local allocation at offset zero. Retain
+// only the numerical address range, never liveness or initialization.
+fn ma_slice_storage(ctx: *AuditFnCtx, store: i64, len: i64, tid: i64) -> bool {
+    let ir = &g_ir[ctx.start]
+    let n = g_funcs[ctx.fi].ir_count
+    let w = type_sizeof(g_types[tid].inner)
+    if w <= 0 || len <= 0 || len > MA_FIN_HI / w { return false }
+    let bytes = len * w
+    let v = ir[store].b
+    var add: i64 = -1
+    if ma_sr_find_def(0, n, store, ir, v, &add) == 0 || ir[add].op != IROp.Add ||
+       ir[add].b < 0 || g_ma_vreg_ckn[ir[add].b] == 0 || g_ma_vreg_cval[ir[add].b] != 0 ||
+       g_ma_vreg_off_st[v] != MA_OFF_ZERO || g_ma_vreg_null[v] != MA_NULL_NO { return false }
+    let base = ir[add].a
+    var source: i64 = -1
+    if ma_sr_find_def(0, n, add, ir, base, &source) == 0 || g_ma_vreg_off_st[base] != MA_OFF_ZERO ||
+       g_ma_vreg_null[base] != MA_NULL_NO { return false }
+    let src = &ir[source]
+    if src.imm < 0 || src.imm >= ctx.scnt { return false }
+    let sl = &g_all_slots[ctx.sstart + src.imm]
+    if sl.is_param != 0 || sl.is_shared != 0 { return false }
+    if src.op == IROp.LeaLocal {
+        return g_types[sl.type_id].kind == TypeKind.Array && type_sizeof(sl.type_id) >= bytes &&
+               g_ma_vreg_is_lea[v] != 0 && g_ma_vreg_sslot[v] == src.imm
+    }
+    if src.op != IROp.SlotLoad || sl.addr_taken != 0 || g_ma_slot_nst[src.imm] != 1 ||
+       !type_is_ptr(sl.type_id) || g_ma_vreg_loc[base] != 0 { return false }
+    let id = g_ma_vreg_aid[base]
+    if id < 0 || id >= ctx.aid_cnt || g_ma_vreg_aid[v] != id || g_ma_aid_from_param[id] >= 0 ||
+       g_ma_aid_region[id] != -1 || g_ma_aid_size_kn[id] == 0 || g_ma_aid_size_val[id] < bytes ||
+       !ma_mask_is_singleton(g_ma_vreg_mask, base, id, ctx.nw) { return false }
+    let alloc = g_ma_aid_alloc_ir[id]
+    return alloc >= 0 && alloc < source && ir[alloc].op == IROp.Call && ir[alloc].imm >= 0 &&
+           ir[alloc].imm < g_func_cnt && g_funcs[ir[alloc].imm].alloc_role == AllocRole.Alloc
+}
+
+// Recover the length of a by-value slice copied into a private argument
+// temporary. Check all uses of both descriptor addresses in the caller,
+// including after the call (which might be inside a loop). A copy out
+// transfers the two words, never authority to mutate the descriptor.
+@inline(never)
+fn ma_literal_slice(ctx: *AuditFnCtx, block: i64, call: i64, av: i64, arg: i64, backed: *i64) -> i64 {
+    let f = &g_funcs[ctx.fi]
+    let n = f.ir_count
+    let ir = &g_ir[ctx.start]
+    let bs = g_ma_blk_start[block]
+    let ai = call - ir[call].aux + arg
+    if n > 512 || f.vreg_count > 512 || av < 0 || ai < bs || ai >= call ||
+       ir[ai].op != IROp.Arg || ir[ai].imm != arg || ir[ai].a != av ||
+       g_types[ir[ai].tid].kind != TypeKind.Slice { return -1 }
+    var dst: i64 = -1
+    if ma_sr_find_def(bs, g_ma_blk_end[block], ai, ir, av, &dst) == 0 ||
+       dst <= bs || dst + 1 >= ai || ir[dst].op != IROp.LeaLocal ||
+       ir[dst - 1].op != IROp.LeaLocal || ir[dst + 1].op != IROp.Memcpy ||
+       ir[dst + 1].a != av || ir[dst + 1].b != ir[dst - 1].dst ||
+       ir[dst + 1].imm != 16 { return -1 }
+    let src = ir[dst - 1].imm
+    let tmp = ir[dst].imm
+    if src < 0 || src >= ctx.scnt || tmp < 0 || tmp >= ctx.scnt || src == tmp { return -1 }
+    let s = &g_all_slots[ctx.sstart + src]
+    let t = &g_all_slots[ctx.sstart + tmp]
+    if s.is_param != 0 || s.is_shared != 0 || t.is_param != 0 || t.is_shared != 0 ||
+       g_types[s.type_id].kind != TypeKind.Slice || g_types[t.type_id].kind != TypeKind.Slice { return -1 }
+
+    var role: [513]i64
+    var defs: [513]i64
+    for j in 0..n {
+        let p = &ir[j]
+        if p.op == IROp.Label { continue }
+        if p.dst >= 0 {
+            if p.dst >= 512 { return -1 }
+            defs[p.dst + 1] += 1
+        }
+        if p.op == IROp.LeaLocal && (p.imm == src || p.imm == tmp) {
+            if p.imm == tmp && j != dst { return -1 }
+            role[p.dst + 1] = SB_DESC
+        }
+        if (p.op == IROp.SlotLoad || p.op == IROp.SlotStore) && (p.imm == src || p.imm == tmp) { return -1 }
+    }
+    var len: i64 = -1
+    var data_store: i64 = -1
+    var furthest: i64 = -1
+    for j in 0..n {
+        let p = &ir[j]
+        let op = p.op
+        if op == IROp.Switch || op == IROp.Asm || op == IROp.AtomicCas ||
+           op == IROp.Select || op == IROp.VFma || op == IROp.SpatialCheck ||
+           p.sret >= 0 || p.a < -1 || p.b < -1 || p.a >= 512 || p.b >= 512 { return -1 }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ {
+            if p.imm < 0 || p.imm >= f.label_count { return -1 }
+            let target = g_ma_lbl_blk[p.imm]
+            if target < 0 || target >= ctx.blk_cnt { return -1 }
+            if g_ma_blk_start[target] > furthest { furthest = g_ma_blk_start[target] }
+        }
+        if op == IROp.LeaLocal && role[p.dst + 1] != 0 && defs[p.dst + 1] != 1 { return -1 }
+        let a = role[p.a + 1]
+        let b = role[p.b + 1]
+        if a == 0 && b == 0 { continue }
+        if j == dst + 1 || j == ai { continue }
+        if p.a == av || p.b == av { return -1 }
+        if op == IROp.Memcpy && a == 0 && b == SB_DESC && p.imm == 16 { continue }
+        if b != 0 { return -1 }
+        if op == IROp.Load { continue }
+        if op == IROp.Add && a == SB_DESC && j > 0 && ir[j - 1].op == IROp.ConstI &&
+           ir[j - 1].imm == 8 && ir[j - 1].dst == p.b && defs[p.b + 1] == 1 && defs[p.dst + 1] == 1 {
+            role[p.dst + 1] = SB_LEN
+            continue
+        }
+        if op != IROp.Store || p.imm != 0 { return -1 }
+        if a == SB_DESC && type_is_ptr(p.tid) {
+            if data_store != -1 || j >= dst || furthest > j { data_store = -2 }
+            else { data_store = j }
+            continue
+        }
+        // No forward edge from before construction may skip this store.
+        if a != SB_LEN || p.tid != TID_I64 || len >= 0 || j >= dst || furthest > j { return -1 }
+        var sub: i64 = -1
+        var lo: i64 = 0
+        var hi: i64 = 0
+        if ma_sr_find_def(0, n, j, ir, p.b, &sub) == 0 || ir[sub].op != IROp.Sub || ir[sub].tid != TID_I64 ||
+           ma_sr_const_def(0, n, sub, ir, ir[sub].a, &hi) == 0 ||
+           ma_sr_const_def(0, n, sub, ir, ir[sub].b, &lo) == 0 || lo < 0 || hi < lo { return -1 }
+        len = hi - lo
+    }
+    if data_store >= 0 && ma_slice_storage(ctx, data_store, len, t.type_id) { *backed = 1 }
+    return len
+}
