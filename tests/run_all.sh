@@ -207,6 +207,7 @@ python3 tests/test_consume_effect.py ./build/ficshc
 python3 tests/test_aggregate_return.py ./build/ficshc
 python3 tests/test_alias_release.py ./build/ficshc
 python3 tests/test_slice_storage.py ./build/ficshc
+python3 tests/test_init_query.py ./build/ficshc
 python3 tests/test_size_growth.py ./build/ficshc
 python3 tests/test_pointer_queries.py ./build/ficshc
 python3 tests/test_non_null_fields.py ./build/ficshc

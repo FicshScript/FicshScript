@@ -1,0 +1,178 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Recover exact single-byte coverage after a strided initialization.
+// A proven hit sets only PRF_INIT on the queried load. A growing
+// reallocation can prove a miss in the new tail, never a hit.
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+import audit.domain
+import audit.size_recurrence
+
+// Match a unit-width store in an increasing counted loop. Require a
+// single entry, one unconditional body and the compiler's canonical latch.
+// With nonnegative bounds and positive stride, membership takes one
+// remainder operation regardless of the number of iterations.
+@inline(never)
+fn ma_iq_stride(ctx: *AuditFnCtx, h: i64, slot: i64, offset: i64, size: i64) -> i64 {
+    let pre = h - 1
+    let body = h + 1
+    let latch = h + 2
+    let ir = &g_ir[ctx.start]
+    let ps = g_ma_blk_start[pre]
+    let hs = g_ma_blk_start[h]
+    let bs = g_ma_blk_start[body]
+    let ls = g_ma_blk_start[latch]
+    if g_ma_succ0[pre] != h || g_ma_succ1[pre] >= 0 ||
+       g_ma_succ0[h] != latch + 1 || g_ma_succ1[h] != body ||
+       g_ma_succ0[body] != latch || g_ma_succ1[body] >= 0 ||
+       g_ma_succ0[latch] != h || g_ma_succ1[latch] >= 0 ||
+       bs - hs != 5 || ls <= bs || g_ma_blk_end[latch] - ls != 6 { return 0 }
+    let head = &ir[hs]
+    let step = &ir[ls]
+    let iv = head[1].imm
+    let stop = head[2].imm
+    if head[0].op != IROp.Label || head[1].op != IROp.SlotLoad || head[2].op != IROp.SlotLoad ||
+       head[3].op != IROp.SLt || head[3].a != head[1].dst || head[3].b != head[2].dst ||
+       head[4].op != IROp.BrZ || head[4].a != head[3].dst ||
+       ma_sr_slot_ok(ctx, iv) == 0 || ma_sr_slot_ok(ctx, stop) == 0 ||
+       g_ma_slot_nst[iv] != 2 || g_ma_slot_nst[stop] != 1 ||
+       step[0].op != IROp.Label || step[1].op != IROp.SlotLoad || step[1].imm != iv ||
+       step[3].op != IROp.Add || step[3].tid != TID_I64 || step[3].a != step[1].dst ||
+       step[3].b != step[2].dst || step[4].op != IROp.SlotStore || step[4].imm != iv ||
+       step[4].a != step[3].dst || step[5].op != IROp.Jmp || step[5].imm != head[0].dst { return 0 }
+    var first: i64 = -1
+    var limit: i64 = -1
+    var stride: i64 = -1
+    var stride_slot: i64 = -1
+    if step[2].op == IROp.ConstI && step[2].tid == TID_I64 { stride = step[2].imm }
+    else if step[2].op == IROp.SlotLoad && ma_sr_slot_ok(ctx, step[2].imm) != 0 &&
+            g_ma_slot_nst[step[2].imm] == 1 { stride_slot = step[2].imm }
+    else { return 0 }
+    for i in ps..hs {
+        let p = &ir[i]
+        if p.op == IROp.Label || p.op == IROp.ConstI { continue }
+        if p.op != IROp.SlotStore { return 0 }
+        var value: i64 = 0
+        if ma_sr_const_def(ps, hs, i, ir, p.a, &value) == 0 { return 0 }
+        if p.imm == iv { first = value }
+        else if p.imm == stop { limit = value }
+        else if p.imm == stride_slot { stride = value }
+        else { return 0 }
+    }
+    if first < 0 || first >= limit || limit > size || stride <= 0 || ma_add_ovf(limit - 1, stride) { return 0 }
+
+    var wrote = false
+    for i in bs..ls {
+        let p = &ir[i]
+        if p.op == IROp.ConstI || p.op == IROp.SlotLoad || p.op == IROp.Add { continue }
+        if wrote || p.op != IROp.Store || p.imm != 0 || type_sizeof(p.tid) != 1 { return 0 }
+        var addr: i64 = -1
+        var ptr: i64 = -1
+        var index: i64 = -1
+        if ma_sr_find_def(bs, ls, i, ir, p.a, &addr) == 0 || ir[addr].op != IROp.Add ||
+           !type_is_ptr(ir[addr].tid) || ma_sr_find_def(bs, ls, addr, ir, ir[addr].a, &ptr) == 0 ||
+           ma_sr_find_def(bs, ls, addr, ir, ir[addr].b, &index) == 0 ||
+           ir[ptr].op != IROp.SlotLoad || ir[ptr].imm != slot ||
+           ir[index].op != IROp.SlotLoad || ir[index].imm != iv { return 0 }
+        var value: i64 = -1
+        if ma_sr_find_def(bs, ls, i, ir, p.b, &value) == 0 || ir[value].op != IROp.ConstI ||
+           ir[value].tid != p.tid { return 0 }
+        wrote = true
+    }
+    if !wrote { return 0 }
+    if offset < first || offset >= limit || (offset - first) % stride != 0 { return -1 }
+    return 1
+}
+
+// A definite miss requires an exact read offset, a single assignment of
+// the allocation result and a known successful path to the read. Decline
+// any other incoming edge, alias, intervening call or unaccounted write.
+@inline(never)
+fn ma_query_init_load(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst) {
+    let id = g_ma_vreg_aid[inst.a]
+    if id < 0 || id >= ctx.aid_cnt || g_ma_aid_raw_uninit[id] == 0 ||
+       g_ma_aid_size_kn[id] == 0 || g_ma_aid_from_param[id] >= 0 ||
+       g_ma_cur_init_all[id] != 0 || (g_ma_cur_init_any[id] & 2) == 0 ||
+       (g_ma_cur_init_any[id] & MA_INIT_CLR) != 0 || g_ma_cur_st[id] != MA_ALIVE ||
+       g_ma_aid_escaped[id] != 0 || g_ma_aid_region[id] >= 0 ||
+       !ma_mask_is_singleton(g_ma_vreg_mask, inst.a, id, ctx.nw) ||
+       ctx.blk_cnt > 48 || g_funcs[ctx.fi].ir_count > 256 || type_sizeof(inst.tid) != 1 { return }
+    let size = g_ma_aid_size_val[id]
+    let ir = &g_ir[ctx.start]
+    let bs = g_ma_blk_start[b]
+    var addr: i64 = -1
+    var off: i64 = 0
+    if size <= 0 || size > 65536 || inst.imm != 0 ||
+       ma_sr_find_def(bs, k, k, ir, inst.a, &addr) == 0 || ir[addr].op != IROp.Add ||
+       ma_sr_const_def(bs, k, addr, ir, ir[addr].b, &off) == 0 || off < 0 || off >= size ||
+       ma_sr_find_def(bs, k, addr, ir, ir[addr].a, &addr) == 0 || ir[addr].op != IROp.SlotLoad { return }
+    let slot = ir[addr].imm
+    if slot < 0 || slot >= ctx.scnt || g_ma_slot_nst[slot] != 1 { return }
+    let sl = &g_all_slots[ctx.sstart + slot]
+    if sl.is_param != 0 || sl.is_shared != 0 || sl.addr_taken != 0 || !type_is_ptr(sl.type_id) { return }
+    let required = ma_init_bits_for(size, off, 1)
+    if required != 0 && (g_ma_cur_init_must[id] & required) == required { return }
+    // No helper calls, pointer stores or other writes after the loop
+    // (or after the successful growth) before the constant-index load.
+    for i in bs..k {
+        let op = ir[i].op
+        if op != IROp.Label && op != IROp.SlotLoad && op != IROp.ConstI && op != IROp.Add { return }
+    }
+    let old = g_ma_aid_realloc_src[id]
+    var success = b
+    if old < 0 { success = b - 4 }
+    let alloc_block = success - 2
+    if alloc_block < 0 || g_ma_succ0[alloc_block] != success || g_ma_succ1[alloc_block] != success - 1 ||
+       g_ma_succ0[success - 1] >= 0 || g_ma_succ1[success - 1] >= 0 { return }
+    let end = g_ma_blk_end[alloc_block]
+    var alloc: i64 = -1
+    for i in g_ma_blk_start[alloc_block]..end {
+        if ir[i].op == IROp.Call && g_ma_inst_aid[i] == id { alloc = i }
+    }
+    if alloc < 0 || alloc + 6 != end || ir[alloc].imm < 0 || ir[alloc].imm >= g_func_cnt { return }
+    let result = &ir[alloc]
+    let callee = &g_funcs[result.imm]
+    if result[1].op != IROp.SlotStore || result[1].imm != slot || result[1].a != result.dst ||
+       result[2].op != IROp.SlotLoad || result[2].imm != slot ||
+       result[3].op != IROp.ConstI || result[3].imm != 0 || !type_is_ptr(result[3].tid) ||
+       result[4].op != IROp.Eq || result[4].a != result[2].dst || result[4].b != result[3].dst ||
+       result[5].op != IROp.BrZ || result[5].a != result[4].dst { return }
+    // Only the latch may jump back into this interval. A switch
+    // or assembly could introduce edges outside the two-way CFG.
+    for i in 0..g_funcs[ctx.fi].ir_count {
+        if ir[i].op == IROp.Switch || ir[i].op == IROp.Asm { return }
+    }
+    for i in 0..ctx.blk_cnt {
+        let s0 = g_ma_succ0[i]
+        let s1 = g_ma_succ1[i]
+        if (s0 >= success && s0 <= b) || (s1 >= success && s1 <= b) {
+            if i != alloc_block && (i < success || i >= b) { return }
+        }
+    }
+    if old >= 0 {
+        if old >= ctx.aid_cnt || g_ma_aid_size_kn[old] == 0 || g_ma_aid_from_param[old] >= 0 ||
+           g_ma_aid_alloc_ir[old] < 0 || g_ma_aid_size_val[old] <= 0 || off < g_ma_aid_size_val[old] ||
+           !ma_mask_is_singleton(g_ma_aid_realloc_smask, id, old, ctx.nw) ||
+           callee.alloc_role != AllocRole.Realloc || !str_eq_cstr(callee.name_ptr, callee.name_len, "heap_realloc") { return }
+        audit_diag(ctx.fi, MA_CAT_UNINIT, true, inst.line,
+                   "reading unwritten bytes beyond the previous allocation size", result.line)
+    } else if callee.alloc_role == AllocRole.Alloc && ma_is_raw_uninit_alloc(result) {
+        let coverage = ma_iq_stride(ctx, success + 1, slot, off, size)
+        if coverage < 0 {
+            audit_diag(ctx.fi, MA_CAT_UNINIT, true, inst.line,
+                       "reading a byte skipped by the initialization loop", result.line)
+        } else if coverage > 0 {
+            inst.proof = inst.proof | PRF_INIT
+        }
+    }
+}
