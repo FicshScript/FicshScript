@@ -1,0 +1,145 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// On-demand upper bounds for integer indices. A mask contains every bit
+// that can be one, so it is also an unsigned upper bound. No value table
+// or solver state survives the query.
+import ir.ir_defs
+import ir.types
+
+struct IndexBits {
+    ir: *IRInst,
+    f: *FuncInfo,
+    start: i64,
+    remaining: i64,
+}
+
+fn ib_barrier(op: i64) -> bool {
+    return op == IROp.Label || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Jmp ||
+           op == IROp.Ret || op == IROp.Switch || op == IROp.Asm
+}
+
+// Use the most recent dominating definition inside this straight-line
+// suffix. A different incoming edge would have to cross a label.
+fn ib_def(q: *IndexBits, before: i64, v: i64) -> i64 {
+    if v < 0 || v >= q.f.vreg_count { return -1 }
+    var i = before
+    while i > q.start {
+        i -= 1
+        let p = &q.ir[i]
+        if ib_barrier(p.op) { break }
+        if p.dst == v { return i }
+    }
+    return -1
+}
+
+fn ib_width(t: i64) -> u64 {
+    if t == TID_U8 { return 255u64 }
+    if t == TID_U16 { return 65535u64 }
+    if t == TID_U32 { return 4294967295u64 }
+    return ~0u64
+}
+
+// Operand width and sign are checked independently of bit position.
+// Unsupported conversions, missing definitions and exhausted queries
+// cannot establish a bound. All recursion moves towards an earlier op.
+@inline(never)
+fn ib_mask(q: *IndexBits, before: i64, v: i64, tid: i64, out: *u64) -> bool {
+    if q.remaining <= 0 { return false }
+    q.remaining -= 1
+    let i = ib_def(q, before, v)
+    if i < 0 { return false }
+    let p = &q.ir[i]
+    let width = ib_width(tid)
+    if p.tid != tid || (width == ~0u64 && tid != TID_I64 && tid != TID_U64) { return false }
+    if p.op == IROp.ConstI { *out = (p.imm as u64) & width; return true }
+    if p.op == IROp.Load { *out = width; return true }
+    if p.op == IROp.SlotLoad {
+        if p.imm < 0 || p.imm >= q.f.slot_count { return false }
+        let sl = &g_all_slots[q.f.slot_start + p.imm]
+        if sl.type_id != tid || sl.addr_taken != 0 || sl.is_shared != 0 { return false }
+        var j = i
+        while j > q.start {
+            j -= 1
+            let prev = &q.ir[j]
+            if ib_barrier(prev.op) { break }
+            if prev.op == IROp.SlotStore && prev.imm == p.imm {
+                if prev.tid != tid { return false }
+                return ib_mask(q, j, prev.a, tid, out)
+            }
+        }
+        *out = width
+        return true
+    }
+    var a: u64 = 0u64
+    if p.op == IROp.Cast {
+        // Widen an unsigned source, or truncate to an unsigned target.
+        // A narrower signed source may sign extend.
+        if ib_width(p.imm) == ~0u64 && p.imm != TID_U64 && p.imm != TID_I64 { return false }
+        if !ib_mask(q, i, p.a, p.imm, &a) { return false }
+        *out = a & width
+        return true
+    }
+    if p.op == IROp.Shl || p.op == IROp.Shr {
+        let n = ib_def(q, i, p.b)
+        if n < 0 || q.ir[n].op != IROp.ConstI || q.ir[n].tid != TID_I64 { return false }
+        let sh = q.ir[n].imm
+        if sh < 0 || sh >= 64 || (width >> (sh as u64)) == 0u64 ||
+           !ib_mask(q, i, p.a, tid, &a) { return false }
+        if p.op == IROp.Shr {
+            if tid == TID_I64 { return false }
+            *out = a >> (sh as u64)
+        } else {
+            if a > (width >> (sh as u64)) { return false }
+            *out = a << (sh as u64)
+        }
+        return true
+    }
+    if p.op != IROp.And && p.op != IROp.Or && p.op != IROp.Xor { return false }
+    var b: u64 = 0u64
+    if !ib_mask(q, i, p.a, tid, &a) || !ib_mask(q, i, p.b, tid, &b) { return false }
+    if p.op == IROp.And { *out = a & b }
+    else { *out = a | b }
+    return true
+}
+
+// Ordinary checked access. Require the actual length operand to be a
+// literal. Only PRF_INBOUNDS on this specific trap can be discharged.
+@inline(never)
+fn ma_index_bits(fi: i64, k: i64) -> bool {
+    let f = &g_funcs[fi]
+    let ir = &g_ir[f.ir_start]
+    let trap = &ir[k]
+    var q = IndexBits { ir: ir, f: f, start: k - 96, remaining: 32 }
+    if q.start < 0 { q.start = 0 }
+    let n = ib_def(&q, k, trap.b)
+    if n < 0 || ir[n].op != IROp.ConstI || ir[n].tid != TID_I64 || ir[n].imm <= 0 { return false }
+    var upper: u64 = 0u64
+    return ib_mask(&q, k, trap.a, TID_I64, &upper) && upper < (ir[n].imm as u64)
+}
+
+// An unchecked declaration omits BoundsTrap. Independently verify a
+// direct byte lookup against the type of the original read-only array.
+// No elision, diagnostic or inference about other accesses follows.
+@inline(never)
+fn ma_table_index(fi: i64, k: i64, limit: *i64, upper: *u64) -> bool {
+    let f = &g_funcs[fi]
+    let ir = &g_ir[f.ir_start]
+    let ld = &ir[k]
+    if ld.op != IROp.Load || ld.tid != TID_U8 || ld.imm != 0 || k < 2 { return false }
+    let addr = &ir[k - 1]
+    if addr.op != IROp.Add || addr.dst != ld.a || !type_is_ptr(addr.tid) ||
+       g_types[addr.tid].inner != TID_U8 { return false }
+    var q = IndexBits { ir: ir, f: f, start: k - 96, remaining: 32 }
+    if q.start < 0 { q.start = 0 }
+    let n = ib_def(&q, k - 1, addr.a)
+    if n < 0 || ir[n].op != IROp.LeaRodata || ir[n].aux != RO_BINARY || !type_is_ptr(ir[n].tid) { return false }
+    let tid = g_types[ir[n].tid].inner
+    if !type_is_array(tid) || g_types[tid].inner != TID_U8 || g_types[tid].count <= 0 { return false }
+    *limit = g_types[tid].count
+    return ib_mask(&q, k - 1, addr.b, TID_I64, upper) && *upper < (*limit as u64)
+}
