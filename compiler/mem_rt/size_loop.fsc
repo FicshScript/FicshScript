@@ -1,0 +1,690 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+//
+// This file is a Runtime Component under Section 5.2 of the License.
+
+// Bounded pre-instrumentation rule for an unchecked allocation-size recurrence
+// carried by a single-exit counted loop and consumed by an allocation that
+// follows the loop exit with no intervening branch, call, store or alias.
+
+import core.config
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+
+const SL_FN_BUDGET: i64 = 2048
+const SL_SITE_BUDGET: i64 = 8
+const SL_LOOKBACK: i64 = 96
+const SL_LOOP_BUDGET: i64 = 64
+const SL_FEED_BUDGET: i64 = 48
+const SL_DEF_BUDGET: i64 = 64
+const SL_TRACE_HOPS: i64 = 4
+const SL_CAND_BUDGET: i64 = 4
+const SL_I64_MIN_U: u64 = 0x8000000000000000u64
+
+fn sl_is_arith_op(op: i64) -> bool {
+    return op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.Shl ||
+           op == IROp.And || op == IROp.Or || op == IROp.Xor || op == IROp.Sar ||
+           op == IROp.Shr || op == IROp.UMulHi || op == IROp.SMulHi ||
+           op == IROp.Neg || op == IROp.BitNot || op == IROp.LNot ||
+           op == IROp.Rol || op == IROp.Ror ||
+           op == IROp.Eq || op == IROp.Ne || op == IROp.SLt || op == IROp.SLe ||
+           op == IROp.SGt || op == IROp.SGe || op == IROp.ULt || op == IROp.ULe ||
+           op == IROp.UGt || op == IROp.UGe || op == IROp.Select
+}
+
+fn sl_is_pure_op(op: i64, allow_store: bool) -> bool {
+    if op == IROp.ConstI || op == IROp.ConstF || op == IROp.Mov || op == IROp.Cast ||
+       op == IROp.SlotLoad {
+        return true
+    }
+    if allow_store && op == IROp.SlotStore {
+        return true
+    }
+    return sl_is_arith_op(op)
+}
+
+fn sl_find_def(start: i64, lo: i64, hi: i64, v: i64) -> i64 {
+    if v < 0 || hi < lo { return -1 }
+    var k = hi
+    var steps: i64 = 0
+    while k >= lo && steps < SL_DEF_BUDGET {
+        if g_ir[start + k].dst == v { return k }
+        k -= 1
+        steps += 1
+    }
+    return -1
+}
+
+fn sl_trace_const(start: i64, lo: i64, hi: i64, v: i64, out: *i64) -> bool {
+    var cur = v
+    var h = hi
+    var steps: i64 = 0
+    while steps < SL_TRACE_HOPS {
+        let di = sl_find_def(start, lo, h, cur)
+        if di < 0 { return false }
+        let d = &g_ir[start + di]
+        if d.op == IROp.ConstI {
+            out[0] = d.imm
+            return true
+        }
+        if d.op == IROp.Mov {
+            cur = d.a
+            h = di - 1
+            steps += 1
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+fn sl_trace_load_idx(start: i64, lo: i64, hi: i64, v: i64) -> i64 {
+    var cur = v
+    var h = hi
+    var steps: i64 = 0
+    while steps < SL_TRACE_HOPS {
+        let di = sl_find_def(start, lo, h, cur)
+        if di < 0 { return -1 }
+        let d = &g_ir[start + di]
+        if d.op == IROp.SlotLoad { return di }
+        if d.op == IROp.Mov {
+            cur = d.a
+            h = di - 1
+            steps += 1
+            continue
+        }
+        return -1
+    }
+    return -1
+}
+
+fn sl_trace_slot_load(start: i64, lo: i64, hi: i64, v: i64) -> i64 {
+    let li = sl_trace_load_idx(start, lo, hi, v)
+    if li < 0 { return -1 }
+    if g_ir[start + li].op != IROp.SlotLoad { return -1 }
+    return g_ir[start + li].imm
+}
+
+fn sl_prefix_feed(start: i64, exit_idx: i64, prefix_end: i64, size_v: i64, slot: i64,
+                  allowed: *i64, out_cnt: *i64) -> bool {
+    out_cnt[0] = 0
+    if size_v < 0 { return false }
+    var wl: [8]i64
+    var wcnt: i64 = 1
+    wl[0] = size_v
+    var feed: bool = false
+    var pos = prefix_end - 1
+    var steps: i64 = 0
+    while pos > exit_idx && steps < SL_FEED_BUDGET {
+        let inst = &g_ir[start + pos]
+        if inst.dst >= 0 {
+            var matched: bool = false
+            var wi: i64 = 0
+            while wi < wcnt {
+                if wl[wi] == inst.dst { matched = true; break }
+                wi += 1
+            }
+            if matched {
+                let op = inst.op
+                if op == IROp.Add || op == IROp.Sub || op == IROp.Mul || op == IROp.Shl {
+                    if inst.a >= 0 && wcnt < 8 { wl[wcnt] = inst.a; wcnt += 1 }
+                    if inst.b >= 0 && wcnt < 8 { wl[wcnt] = inst.b; wcnt += 1 }
+                } else if op == IROp.Mov && inst.a >= 0 && wcnt < 8 {
+                    wl[wcnt] = inst.a
+                    wcnt += 1
+                } else if op == IROp.SlotLoad {
+                    if inst.imm == slot {
+                        if out_cnt[0] >= 8 { return false }
+                        allowed[out_cnt[0]] = pos
+                        out_cnt[0] += 1
+                        feed = true
+                    }
+                }
+            }
+        }
+        pos -= 1
+        steps += 1
+    }
+    return feed
+}
+
+fn sl_write(start: i64, k: i64, op: i64, dst: i64, a: i64, b: i64,
+            imm: i64, aux: i64, tid: i64, line: i64) {
+    let p = &g_ir[start + k]
+    p.op = op
+    p.dst = dst
+    p.a = a
+    p.b = b
+    p.imm = imm
+    p.aux = aux
+    p.sret = -1
+    p.tid = tid
+    p.line = line
+    p.proof = 0
+}
+
+fn sl_fold_signed_param(start: i64, cnt: i64, orig_sstart: i64, orig_scnt: i64,
+                        header_idx: i64, br_idx: i64, latch_idx: i64,
+                        s_slot: i64, s_init_idx: i64, ast_idx: i64,
+                        upd_idx: i64, load_idx: i64, step_v: i64,
+                        cmp_idx: i64, ind_slot: i64, ind_init_idx: i64,
+                        ind_store_idx: i64, i0: i64, bound_k: i64,
+                        call_line: i64) -> bool {
+    if s_init_idx < 0 || s_init_idx >= header_idx { return false }
+    if s_slot < 0 || s_slot >= orig_scnt || ind_slot < 0 || ind_slot >= orig_scnt { return false }
+    if s_slot == ind_slot { return false }
+    let sslot = &g_all_slots[orig_sstart + s_slot]
+    if sslot.type_id != TID_I64 || sslot.addr_taken != 0 || sslot.is_param != 0 || sslot.is_shared != 0 { return false }
+    let isl = &g_all_slots[orig_sstart + ind_slot]
+    if isl.type_id != TID_I64 || isl.addr_taken != 0 || isl.is_param != 0 || isl.is_shared != 0 { return false }
+    let uu = &g_ir[start + upd_idx]
+    if uu.op != IROp.Add || uu.tid != TID_I64 { return false }
+    let aload = &g_ir[start + load_idx]
+    if aload.op != IROp.SlotLoad || aload.imm != s_slot { return false }
+    if !((aload.dst == uu.a && step_v == uu.b) || (aload.dst == uu.b && step_v == uu.a)) { return false }
+    let step_li = sl_trace_load_idx(start, br_idx + 1, upd_idx - 1, step_v)
+    if step_li < 0 { return false }
+    let sload = &g_ir[start + step_li]
+    if sload.op != IROp.SlotLoad || sload.dst != step_v { return false }
+    let step_slot = sload.imm
+    if step_slot < 0 || step_slot >= orig_scnt || step_slot == s_slot || step_slot == ind_slot { return false }
+    let ssl = &g_all_slots[orig_sstart + step_slot]
+    if ssl.type_id != TID_I64 || ssl.is_param == 0 || ssl.addr_taken != 0 || ssl.is_shared != 0 { return false }
+    var a0: i64 = 0
+    var alo = s_init_idx - SL_DEF_BUDGET
+    if alo < 0 { alo = 0 }
+    if !sl_trace_const(start, alo, s_init_idx - 1, g_ir[start + s_init_idx].a, &a0) { return false }
+    if cmp_idx <= header_idx || cmp_idx >= br_idx { return false }
+    let cmp = &g_ir[start + cmp_idx]
+    if cmp.op != IROp.SLt || !type_is_int(cmp.tid) || cmp.a < 0 || cmp.b < 0 { return false }
+    let icl = sl_find_def(start, header_idx + 1, cmp_idx - 1, cmp.a)
+    if icl < 0 { return false }
+    let icl_i = &g_ir[start + icl]
+    if icl_i.op != IROp.SlotLoad || icl_i.imm != ind_slot || icl_i.dst != cmp.a { return false }
+    let bci = sl_find_def(start, header_idx + 1, cmp_idx - 1, cmp.b)
+    if bci < 0 { return false }
+    let bci_i = &g_ir[start + bci]
+    if bci_i.op != IROp.ConstI || bci_i.dst != cmp.b || bci_i.imm != bound_k { return false }
+    let ind_store = &g_ir[start + ind_store_idx]
+    if ind_store.op != IROp.SlotStore || ind_store.imm != ind_slot || ind_store_idx <= br_idx || ind_store_idx >= latch_idx { return false }
+    let iui = sl_find_def(start, br_idx + 1, ind_store_idx - 1, ind_store.a)
+    if iui < 0 { return false }
+    let iu = &g_ir[start + iui]
+    if iu.op != IROp.Add || iu.tid != TID_I64 || iu.dst != ind_store.a { return false }
+    var il_load: i64 = -1
+    var il_const: i64 = -1
+    var il_other: i64 = -1
+    var il_a = sl_find_def(start, br_idx + 1, iui - 1, iu.a)
+    if il_a >= 0 && g_ir[start + il_a].op == IROp.SlotLoad &&
+       g_ir[start + il_a].imm == ind_slot && g_ir[start + il_a].dst == iu.a {
+        il_load = il_a
+        il_const = sl_find_def(start, br_idx + 1, iui - 1, iu.b)
+        il_other = iu.b
+    } else {
+        var il_b = sl_find_def(start, br_idx + 1, iui - 1, iu.b)
+        if il_b >= 0 && g_ir[start + il_b].op == IROp.SlotLoad &&
+           g_ir[start + il_b].imm == ind_slot && g_ir[start + il_b].dst == iu.b {
+            il_load = il_b
+            il_const = sl_find_def(start, br_idx + 1, iui - 1, iu.a)
+            il_other = iu.a
+        }
+    }
+    if il_load < 0 || il_const < 0 { return false }
+    let ilc = &g_ir[start + il_const]
+    if ilc.op != IROp.ConstI || ilc.dst != il_other || ilc.imm != 1 { return false }
+    if ind_init_idx < 0 || ind_init_idx >= header_idx { return false }
+    if g_ir[start + ind_init_idx].op != IROp.SlotStore || g_ir[start + ind_init_idx].imm != ind_slot { return false }
+    if ast_idx <= br_idx || ast_idx >= latch_idx || load_idx <= br_idx || load_idx >= upd_idx { return false }
+    if step_li <= br_idx || step_li >= upd_idx || upd_idx >= ast_idx { return false }
+    var allowed: [16]i64
+    allowed[0] = header_idx
+    allowed[1] = br_idx
+    allowed[2] = latch_idx
+    allowed[3] = cmp_idx
+    allowed[4] = icl
+    allowed[5] = bci
+    allowed[6] = upd_idx
+    allowed[7] = load_idx
+    allowed[8] = step_li
+    allowed[9] = ast_idx
+    allowed[10] = iui
+    allowed[11] = ind_store_idx
+    allowed[12] = il_load
+    allowed[13] = il_const
+    var ri = header_idx
+    while ri <= latch_idx {
+        var matched: bool = false
+        var ai: i64 = 0
+        while ai < 14 {
+            if allowed[ai] == ri { matched = true; break }
+            ai += 1
+        }
+        if !matched { return false }
+        ri += 1
+    }
+    var k: i64 = 0
+    while k < cnt {
+        let ii = &g_ir[start + k]
+        if ii.op == IROp.SlotStore && ii.imm == step_slot { return false }
+        if ii.op == IROp.SlotStore && ii.imm == ind_slot {
+            if k != ind_init_idx && k != ind_store_idx { return false }
+        } else if ii.op == IROp.SlotLoad && ii.imm == ind_slot {
+            if k != icl && k != il_load { return false }
+        }
+        k += 1
+    }
+    var dv: [64]i64
+    var dc: i64 = 0
+    var li = header_idx
+    while li <= latch_idx {
+        let dop = g_ir[start + li].op
+        let dv_i = g_ir[start + li].dst
+        if dv_i >= 0 && dop != IROp.Label && dop != IROp.Jmp &&
+           dop != IROp.BrZ && dop != IROp.BrNZ && dop != IROp.Switch && dop != IROp.SlotStore {
+            var seen: bool = false
+            var z: i64 = 0
+            while z < dc {
+                if dv[z] == dv_i { seen = true; break }
+                z += 1
+            }
+            if !seen && dc < 64 { dv[dc] = dv_i; dc += 1 }
+        }
+        li += 1
+    }
+    if dc < 4 { return false }
+    var uk: i64 = 0
+    while uk < cnt {
+        if uk < header_idx || uk > latch_idx {
+            let uinst = &g_ir[start + uk]
+            var q: i64 = 0
+            while q < dc {
+                let vv = dv[q]
+                if (uinst.a >= 0 && uinst.a == vv) || (uinst.b >= 0 && uinst.b == vv) ||
+                   (uinst.sret >= 0 && uinst.sret == vv) { return false }
+                if uinst.op == IROp.Select || uinst.op == IROp.Asm || uinst.op == IROp.AtomicCas ||
+                   uinst.op == IROp.SpatialCheck || uinst.op == IROp.VFma {
+                    if uinst.aux >= 0 && uinst.aux == vv { return false }
+                }
+                q += 1
+            }
+        }
+        uk += 1
+    }
+    if i0 >= bound_k { return false }
+    // Bias both endpoints before subtraction, so a negative starting
+    // index and a nonnegative limit never underflow in the compiler.
+    let n_u: u64 = ((bound_k as u64) ^ SL_I64_MIN_U) - ((i0 as u64) ^ SL_I64_MIN_U)
+    if n_u < 2u64 { return false }
+    // For a fixed step x every partial sum lies between the endpoints.
+    // Let A = a0 - MIN = q*N + d. The final biased value is (x+q)*N+d.
+    // Encode x+q modulo 2^64. If x < -q the unsigned product overflows
+    // because N >= 2. Otherwise both unsigned checks are exact. This
+    // permits cancellation even when x*N alone would overflow signed i64.
+    var need: i64 = 8
+    let A: u64 = (a0 as u64) ^ SL_I64_MIN_U
+    let q_u: u64 = A / n_u
+    let d_u: u64 = A % n_u
+    if d_u != 0u64 { need = 10 }
+    if need > latch_idx - header_idx + 1 { return false }
+    let l_i: i64 = -(q_u as i64)
+    let n_i: i64 = n_u as i64
+    let d_i: i64 = d_u as i64
+    let min_i: i64 = (0x8000000000000000u64) as i64
+    var tl = uu.line
+    if tl <= 0 { tl = call_line }
+    let v0 = dv[0]
+    let v1 = dv[1]
+    let v2 = dv[2]
+    let v3 = dv[3]
+    var w = header_idx
+    sl_write(start, w, IROp.SlotLoad, v0, -1, -1, step_slot, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.ConstI, v1, -1, -1, l_i, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.Sub, v2, v0, v1, 0, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.ConstI, v1, -1, -1, n_i, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.MulOvfTrap, v3, v2, v1, tl, 1, TID_I64, tl)
+    w += 1
+    g_stat_ovf_emitted += 1
+    var res_v = v3
+    if d_u != 0u64 {
+        sl_write(start, w, IROp.ConstI, v1, -1, -1, d_i, 0, TID_I64, tl)
+        w += 1
+        sl_write(start, w, IROp.AddOvfTrap, v2, v3, v1, tl, 1, TID_I64, tl)
+        w += 1
+        g_stat_ovf_emitted += 1
+        res_v = v2
+    }
+    sl_write(start, w, IROp.ConstI, v1, -1, -1, min_i, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.Xor, v0, res_v, v1, 0, 0, TID_I64, tl)
+    w += 1
+    sl_write(start, w, IROp.SlotStore, -1, v0, -1, s_slot, 0, TID_I64, tl)
+    w += 1
+    while w <= latch_idx {
+        sl_write(start, w, IROp.Nop, -1, -1, -1, 0, 0, TID_VOID, 0)
+        w += 1
+    }
+    return true
+}
+
+fn sl_try_accumulator(start: i64, cnt: i64, orig_sstart: i64, orig_scnt: i64,
+                      header_idx: i64, br_idx: i64, latch_idx: i64,
+                      exit_idx: i64, prefix_end: i64, size_v: i64,
+                      call_line: i64, ast_idx: i64,
+                      cmp_idx: i64, ind_slot: i64, ind_init_idx: i64,
+                      ind_store_idx: i64, bound_k: i64, i0: i64,
+                      use_prf: bool) -> i64 {
+    let s_slot = g_ir[start + ast_idx].imm
+    if s_slot < 0 || s_slot >= orig_scnt { return 0 }
+    let sslot = &g_all_slots[orig_sstart + s_slot]
+    if sslot.addr_taken != 0 || sslot.is_param != 0 { return 0 }
+    // The existing overflow trap opcodes use a full machine word.
+    if sslot.type_id != TID_I64 && sslot.type_id != TID_U64 { return 0 }
+    let upd_v = g_ir[start + ast_idx].a
+    if upd_v < 0 { return 0 }
+    let upd_idx = sl_find_def(start, br_idx + 1, ast_idx - 1, upd_v)
+    if upd_idx < 0 { return 0 }
+    let uu = &g_ir[start + upd_idx]
+    if uu.op != IROp.Add && uu.op != IROp.Sub && uu.op != IROp.Mul && uu.op != IROp.Shl {
+        return 0
+    }
+    if !type_is_int(uu.tid) || uu.tid != sslot.type_id { return 0 }
+    var load_idx = sl_trace_load_idx(start, br_idx + 1, upd_idx - 1, uu.a)
+    if load_idx < 0 || g_ir[start + load_idx].imm != s_slot {
+        if uu.op != IROp.Add && uu.op != IROp.Mul { return 0 }
+        load_idx = sl_trace_load_idx(start, br_idx + 1, upd_idx - 1, uu.b)
+        if load_idx < 0 || g_ir[start + load_idx].imm != s_slot { return 0 }
+    }
+    var allowed: [8]i64
+    var ac: i64 = 0
+    if !sl_prefix_feed(start, exit_idx, prefix_end, size_v, s_slot, &allowed[0], &ac) {
+        return 0
+    }
+    if ac <= 0 || ac > 8 { return 0 }
+    var s_store_cnt: i64 = 0
+    var s_init_idx: i64 = -1
+    var s_ok: bool = true
+    var sk: i64 = 0
+    while sk < cnt && s_ok {
+        let si = &g_ir[start + sk]
+        if si.op == IROp.SlotStore && si.imm == s_slot {
+            s_store_cnt += 1
+            if sk == ast_idx {
+            } else if sk < header_idx {
+                if s_init_idx >= 0 { s_ok = false }
+                else { s_init_idx = sk }
+            } else {
+                s_ok = false
+            }
+        } else if si.op == IROp.SlotLoad && si.imm == s_slot {
+            if sk != load_idx {
+                var found_allowed: bool = false
+                var ai: i64 = 0
+                while ai < ac {
+                    if allowed[ai] == sk { found_allowed = true; break }
+                    ai += 1
+                }
+                if !found_allowed { s_ok = false }
+            }
+        }
+        sk += 1
+    }
+    if !s_ok || s_store_cnt != 2 || s_init_idx < 0 { return 0 }
+    var sred_ok: bool = true
+    var ri = s_init_idx + 1
+    while ri < header_idx {
+        if !sl_is_pure_op(g_ir[start + ri].op, true) { sred_ok = false; break }
+        ri += 1
+    }
+    if !sred_ok { return 0 }
+    if use_prf && sslot.type_id == TID_I64 && uu.op == IROp.Add && uu.tid == TID_I64 {
+        var step_v: i64 = -1
+        if g_ir[start + load_idx].dst == uu.a { step_v = uu.b }
+        else if g_ir[start + load_idx].dst == uu.b { step_v = uu.a }
+        if step_v >= 0 && sl_fold_signed_param(start, cnt, orig_sstart, orig_scnt,
+                                               header_idx, br_idx, latch_idx,
+                                               s_slot, s_init_idx, ast_idx, upd_idx,
+                                               load_idx, step_v, cmp_idx, ind_slot,
+                                               ind_init_idx, ind_store_idx, i0,
+                                               bound_k, call_line) {
+            return 2
+        }
+    }
+    let opk = uu.op
+    if opk == IROp.Add { uu.op = IROp.AddOvfTrap }
+    else if opk == IROp.Sub { uu.op = IROp.SubOvfTrap }
+    else if opk == IROp.Mul { uu.op = IROp.MulOvfTrap }
+    else { uu.op = IROp.ShlOvfTrap }
+    var tl = uu.line
+    if tl <= 0 { tl = call_line }
+    uu.imm = tl
+    uu.aux = type_is_unsigned(uu.tid) as i64
+    g_stat_ovf_emitted += 1
+    return 1
+}
+
+fn sl_analyze_call(start: i64, cnt: i64, orig_sstart: i64, orig_scnt: i64,
+                   call_idx: i64, use_prf: bool, sites: *i64) -> i64 {
+    let inst = &g_ir[start + call_idx]
+    if inst.op != IROp.Call && inst.op != IROp.CallExtern { return 0 }
+    if use_prf && (inst.proof & PRF_NO_OVERFLOW) != 0 { return 0 }
+    var role_arg: i64 = 0
+    let role = audit_call_role(inst, &role_arg)
+    let cfl = ma_call_flags(inst)
+    if !(role == AllocRole.Alloc || role == AllocRole.Realloc || (cfl & MF_REGION_ALLOC) != 0) {
+        return 0
+    }
+    // Charge attempted allocations, including shapes rejected later.
+    sites[0] += 1
+    var eff_role = role
+    if eff_role == AllocRole.None && (cfl & MF_REGION_ALLOC) != 0 {
+        eff_role = AllocRole.Alloc
+    }
+    let sidx = ma_call_size_arg(inst, eff_role)
+    let acnt = inst.aux
+    if acnt <= 0 || acnt > 16 { return 0 }
+    if call_idx - acnt < 0 { return 0 }
+    if sidx < 0 || sidx >= acnt { return 0 }
+    let arg = &g_ir[start + call_idx - acnt + sidx]
+    if arg.op != IROp.Arg || arg.imm != sidx || arg.a < 0 || !type_is_int(arg.tid) { return 0 }
+    let size_v = arg.a
+    let prefix_end = call_idx - acnt
+    if prefix_end <= 0 { return 0 }
+    var exit_idx: i64 = -1
+    var p = prefix_end - 1
+    var steps: i64 = 0
+    while p >= 0 && steps < SL_LOOKBACK {
+        let op = g_ir[start + p].op
+        if op == IROp.Label { exit_idx = p; break }
+        if op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret ||
+           op == IROp.Switch || op == IROp.Call || op == IROp.CallExtern ||
+           op == IROp.CallInd || op == IROp.Syscall {
+            return 0
+        }
+        p -= 1
+        steps += 1
+    }
+    if exit_idx < 0 { return 0 }
+    let exit_lbl = g_ir[start + exit_idx].dst
+    if exit_lbl < 0 { return 0 }
+    var pi = exit_idx + 1
+    while pi < prefix_end {
+        if !sl_is_pure_op(g_ir[start + pi].op, false) { return 0 }
+        pi += 1
+    }
+    if exit_idx < 1 { return 0 }
+    let latch_idx = exit_idx - 1
+    if g_ir[start + latch_idx].op != IROp.Jmp { return 0 }
+    let hdr_lbl = g_ir[start + latch_idx].imm
+    if hdr_lbl < 0 { return 0 }
+    var header_idx: i64 = -1
+    var q = latch_idx - 1
+    var qs: i64 = 0
+    while q >= 0 && qs < SL_LOOP_BUDGET {
+        let op = g_ir[start + q].op
+        if op == IROp.Label {
+            if g_ir[start + q].dst == hdr_lbl { header_idx = q; break }
+            return 0
+        }
+        q -= 1
+        qs += 1
+    }
+    if header_idx < 0 { return 0 }
+    if latch_idx - header_idx <= 1 || latch_idx - header_idx > SL_LOOP_BUDGET { return 0 }
+    var br_idx: i64 = -1
+    var bi = header_idx + 1
+    while bi < latch_idx {
+        let op = g_ir[start + bi].op
+        if op == IROp.Label || op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch { return 0 }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            if br_idx >= 0 { return 0 }
+            if g_ir[start + bi].imm != exit_lbl { return 0 }
+            br_idx = bi
+        }
+        bi += 1
+    }
+    if br_idx < 0 { return 0 }
+    if g_ir[start + br_idx].op != IROp.BrZ { return 0 }
+    var hi_i = header_idx + 1
+    while hi_i < br_idx {
+        if !sl_is_pure_op(g_ir[start + hi_i].op, false) { return 0 }
+        hi_i += 1
+    }
+    var bj = br_idx + 1
+    while bj < latch_idx {
+        if !sl_is_pure_op(g_ir[start + bj].op, true) { return 0 }
+        bj += 1
+    }
+    let cond_v = g_ir[start + br_idx].a
+    if cond_v < 0 { return 0 }
+    let cmp_idx = sl_find_def(start, header_idx + 1, br_idx - 1, cond_v)
+    if cmp_idx < 0 { return 0 }
+    let cmp = &g_ir[start + cmp_idx]
+    if cmp.op != IROp.SLt && cmp.op != IROp.ULt { return 0 }
+    if !type_is_int(cmp.tid) { return 0 }
+    let ind_slot = sl_trace_slot_load(start, header_idx + 1, cmp_idx - 1, cmp.a)
+    if ind_slot < 0 || ind_slot >= orig_scnt { return 0 }
+    let isl = &g_all_slots[orig_sstart + ind_slot]
+    if isl.addr_taken != 0 || isl.is_param != 0 || !type_is_int(isl.type_id) { return 0 }
+    var bound_k: i64 = 0
+    if !sl_trace_const(start, header_idx + 1, cmp_idx - 1, cmp.b, &bound_k) { return 0 }
+    var ind_store_idx: i64 = -1
+    var ib = br_idx + 1
+    while ib < latch_idx {
+        let ii = &g_ir[start + ib]
+        if ii.op == IROp.SlotStore && ii.imm == ind_slot {
+            if ind_store_idx >= 0 { return 0 }
+            ind_store_idx = ib
+        }
+        ib += 1
+    }
+    if ind_store_idx < 0 { return 0 }
+    let ind_upd_v = g_ir[start + ind_store_idx].a
+    if ind_upd_v < 0 { return 0 }
+    let ind_upd_idx = sl_find_def(start, br_idx + 1, ind_store_idx - 1, ind_upd_v)
+    if ind_upd_idx < 0 { return 0 }
+    let iu = &g_ir[start + ind_upd_idx]
+    if iu.op != IROp.Add { return 0 }
+    var ind_step: i64 = 0
+    let iu_la = sl_trace_slot_load(start, br_idx + 1, ind_upd_idx - 1, iu.a)
+    let iu_lb = sl_trace_slot_load(start, br_idx + 1, ind_upd_idx - 1, iu.b)
+    if iu_la == ind_slot {
+        if !sl_trace_const(start, br_idx + 1, ind_upd_idx - 1, iu.b, &ind_step) { return 0 }
+    } else if iu_lb == ind_slot {
+        if !sl_trace_const(start, br_idx + 1, ind_upd_idx - 1, iu.a, &ind_step) { return 0 }
+    } else {
+        return 0
+    }
+    if ind_step != 1 { return 0 }
+    var ind_store_cnt: i64 = 0
+    var ind_init_idx: i64 = -1
+    var sj: i64 = 0
+    while sj < cnt {
+        let ii2 = &g_ir[start + sj]
+        if ii2.op == IROp.SlotStore && ii2.imm == ind_slot {
+            ind_store_cnt += 1
+            if sj == ind_store_idx {
+            } else if sj < header_idx {
+                if ind_init_idx >= 0 { return 0 }
+                ind_init_idx = sj
+            } else {
+                return 0
+            }
+        }
+        sj += 1
+    }
+    if ind_store_cnt != 2 || ind_init_idx < 0 { return 0 }
+    var ik = ind_init_idx + 1
+    while ik < header_idx {
+        if !sl_is_pure_op(g_ir[start + ik].op, true) { return 0 }
+        ik += 1
+    }
+    var i0: i64 = 0
+    var ilo = ind_init_idx - SL_DEF_BUDGET
+    if ilo < 0 { ilo = 0 }
+    if !sl_trace_const(start, ilo, ind_init_idx - 1, g_ir[start + ind_init_idx].a, &i0) { return 0 }
+    var hdr_tgt: i64 = 0
+    var exit_tgt: i64 = 0
+    var bi2: i64 = 0
+    while bi2 < cnt {
+        let op2 = g_ir[start + bi2].op
+        if op2 == IROp.Switch { return 0 }
+        if op2 == IROp.Jmp || op2 == IROp.BrZ || op2 == IROp.BrNZ {
+            let tgt = g_ir[start + bi2].imm
+            if tgt == hdr_lbl {
+                hdr_tgt += 1
+                if bi2 != latch_idx { return 0 }
+            }
+            if tgt == exit_lbl {
+                exit_tgt += 1
+                if bi2 != br_idx { return 0 }
+            }
+        }
+        bi2 += 1
+    }
+    if hdr_tgt != 1 || exit_tgt != 1 { return 0 }
+    var upgraded: i64 = 0
+    var cands: i64 = 0
+    var body_i = br_idx + 1
+    while body_i < latch_idx {
+        if cands >= SL_CAND_BUDGET { break }
+        let binst = &g_ir[start + body_i]
+        if binst.op == IROp.SlotStore && binst.imm != ind_slot {
+            cands += 1
+            let up = sl_try_accumulator(start, cnt, orig_sstart, orig_scnt,
+                                        header_idx, br_idx, latch_idx,
+                                        exit_idx, prefix_end, size_v,
+                                        inst.line, body_i,
+                                        cmp_idx, ind_slot, ind_init_idx,
+                                        ind_store_idx, bound_k, i0, use_prf)
+            if up == 2 { upgraded += 1; break }
+            upgraded += up
+        }
+        body_i += 1
+    }
+    return upgraded
+}
+
+fn mem_rt_size_loop_upgrade(start: i64, cnt: i64, orig_sstart: i64, orig_scnt: i64,
+                            use_prf: bool) {
+    if g_mem_mode == 0 || orig_scnt < 2 || cnt < 12 || cnt > SL_FN_BUDGET { return }
+    var sites: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        if sites >= SL_SITE_BUDGET { break }
+        let op = g_ir[start + k].op
+        if op == IROp.Call || op == IROp.CallExtern {
+            sl_analyze_call(start, cnt, orig_sstart, orig_scnt, k, use_prf, &sites)
+        }
+        k += 1
+    }
+}

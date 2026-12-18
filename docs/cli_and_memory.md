@@ -66,6 +66,10 @@ fn reserve(n: i64) -> *u8 {
 
 The proof applies only at this allocation. The allocator can still fail. Check its result before accessing the buffer. Taking the address of the count, changing it after the guard, or introducing an indirect call can leave the size unproven. An unproven size can produce `mem_alloc_overflow` under `--mem-strict-static`. A definite arithmetic overflow is an error in the default audit too.
 
+Checked runtime tiers also protect a loop accumulator used directly to compute an allocation size in supported single-exit counted loops. The trap applies to the update itself, including an intermediate overflow that would otherwise wrap back to a small final value. Extra control flow, aliasing or another use of the accumulator can prevent recognition. Ordinary wrapping arithmetic outside the recognized size computation keeps its usual behavior. `--memory=off` requests no runtime instrumentation.
+
+For a simple counted loop with a constant initial value and an invariant signed `i64` step parameter, the compiler can replace repeated additions with checked arithmetic for the final value. This requires that no intermediate value or final loop index is observable. An overflow still traps at the update line. A later adjustment, such as a footer, is checked separately. A checked calculation still costs runtime work.
+
 ### Per-Function Audit Budget
 
 The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.
@@ -200,7 +204,7 @@ FicshScript is a **memory-verified** language, not a **fully memory-safe** langu
 
 - `--mem-warnings-as-errors`: promote static memory warnings to compile errors.
 - `--mem-strict-static`: promote statically unprovable memory/race hazards to compile errors.
-- `--no-proof-elision`: keep runtime checks even where the static auditor proved checks redundant (defense-in-depth testing).
+- `--no-proof-elision` disables consumption of audit certificates during runtime instrumentation and keeps per-update checks for recognized size loops. The audit still runs. Other optimizations, including duplicate check elimination, can change the final check count.
 - `--no-mem-warnings`: suppress non-fatal static memory warnings.
 - `-Wno-mem-<cat>`: suppress a specific warning category (`leak`, `uaf`, `double-free`, `escape`, `null`, `oob`, `unchecked-alloc`, `concurrent`, `race`, `uninit`, `alloc-overflow`, `interior-free`, `ptr-int-cast`, `indirect-call`, `alloc-mismatch`, `ffi`, `resource`, `lock`, or `all`).
 - `-Wmem-unchecked-alloc`: warn when dereferencing an `@alloc`/`@realloc` pointer without a null check.
