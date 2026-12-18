@@ -200,6 +200,7 @@ python3 tests/test_allocator_size_hooks.py ./build/ficshc
 python3 tests/test_non_null_params.py ./build/ficshc
 python3 tests/test_size_fold.py ./build/ficshc
 python3 tests/test_size_queries.py ./build/ficshc
+python3 tests/test_bound_queries.py ./build/ficshc
 python3 tests/test_field_recurrence.py ./build/ficshc
 python3 tests/test_consume_effect.py ./build/ficshc
 python3 tests/test_aggregate_return.py ./build/ficshc
