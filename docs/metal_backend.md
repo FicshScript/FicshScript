@@ -129,11 +129,11 @@ Metal code is explicitly bundled (`FICSH_GPU_BACKEND=metal` also works), and
 `gpuAddress()`, `useResource:usage:`, `setFastMathEnabled:NO`, and non-block
 `MTLCommandBuffer.status` polling.
 
-## Live verification (L3 — `metal:3.2` compute)
+## Live verification (L3 — `metal:3.2`)
 
-`metal:3.2` is attested at **L3** for compute in
+`metal:3.2` is attested at **L3** in
 [docs/attestations/metal_ci_2026-12-18.json](attestations/metal_ci_2026-12-18.json)
-from GitHub Actions run `50387760399` (`f7fba4e`, macOS 26.7.3 / `25G342`,
+from GitHub Actions run `50392936678` (`9cd776d`, macOS 26.7.3 / `25G342`,
 `Apple Paravirtual device`):
 
 - All **16/16** `metal:3.2` fixtures (compute, graphics, mesh/object) compiled
@@ -143,9 +143,17 @@ from GitHub Actions run `50387760399` (`f7fba4e`, macOS 26.7.3 / `25G342`,
 - **7/7** live compute kernels passed via zero-SDK `std.metal_rt`
   (`saxpy`, `histogram`, `shared_reverse`, `subgroup`, `trap_barrier`,
   `subgroup_wide`, `coop_mma`).
+- **2/2** live `std.gpu` backend `6` tests passed (sync `@gpu_launch`, async
+  queue + `@gpu_launch_async` + `gpu_queue_wait` + `gpu_sync` + caps).
+- **4/4** live offscreen graphics tests passed (triangle rasterization, mixed
+  compute + depth occlusion, perspective/flat varyings + texture sampling +
+  `discard_fragment()` + MRT + `frag_depth`, and compute `texture2d`
+  write/readback). The object → mesh → fragment test was skipped live because
+  `Apple Paravirtual device` does not advertise `MTLGPUFamilyMetal3`.
 
-Note that Apple Silicon and Intel discrete hardware, real weak-memory timing,
-and denormal behavior beyond the paravirtualized runner remain unverified.
+Note that physical Apple Silicon and Intel discrete hardware, live mesh/object
+execution, real weak-memory timing, and denormal behavior beyond the
+paravirtualized runner remain unverified.
 
 ## Offline verification (L2)
 
