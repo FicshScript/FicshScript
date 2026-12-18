@@ -1,0 +1,170 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Diagnostic-only queries for small, private leaf calls. Keep facts local
+// to the witnessed path. Never publish them to the general proof tables.
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+
+const PQ_UNKNOWN = 0
+const PQ_ZERO = 1
+const PQ_NONZERO = 2
+const PQ_GLOBAL = 3
+const PQ_LOCAL = 4     // + caller slot
+
+// A just-returned or reloaded null is used in this block, with no intervening
+// branch, aliasing write, or call. Recognize a plain copy and zero indexing.
+fn ma_query_null_use(ctx: *AuditFnCtx, b: i64, i0: i64, value: i64, cause: i64) {
+    let end = g_ma_blk_end[b]
+    let base = ctx.start
+    var v = value
+    var i = i0
+    if v < 0 || i >= end { return }
+    let st = &g_ir[base + i]
+    if st.op == IROp.SlotStore && st.a == v && i + 1 < end {
+        let ld = &g_ir[base + i + 1]
+        if ld.op != IROp.SlotLoad || ld.imm != st.imm || ld.tid != st.tid ||
+           st.imm < 0 || st.imm >= ctx.scnt || g_all_slots[ctx.sstart + st.imm].addr_taken != 0 { return }
+        v = ld.dst
+        i += 2
+    }
+    var zero: i64 = -1
+    while i < end && i < i0 + 10 {
+        let p = &g_ir[base + i]
+        if p.op == IROp.Load || p.op == IROp.Store {
+            if p.a == v { audit_diag(ctx.fi, MA_CAT_NULL, true, p.line, "dereferencing a pointer known to be null after an update or call", cause) }
+            return
+        }
+        if v < 0 || p.dst == v { return }
+        if p.op == IROp.ConstI {
+            if p.imm == 0 { zero = p.dst }
+            else if p.dst == zero { zero = -1 }
+        } else if p.op == IROp.Mul && zero >= 0 && (p.a == zero || p.b == zero) {
+            zero = p.dst
+        } else if p.op == IROp.Add && p.a == v && zero >= 0 && p.b == zero && type_is_ptr(p.tid) {
+            v = p.dst
+            zero = -1
+        } else { return }
+        i += 1
+    }
+}
+
+// Callee registers contain only zero, nonzero, a known address, or unknown.
+// A forward branch is followed only when its actual condition is known.
+fn ma_query_pointer_call(ctx: *AuditFnCtx, b: i64, k: i64, call: *IRInst, argc: i64) {
+    if argc < 1 || argc > 4 || call.aux != argc || call.sret >= 0 ||
+       call.imm < 0 || call.imm >= g_func_cnt { return }
+    let f = &g_funcs[call.imm]
+    if f.ir_count <= 0 || f.ir_count > MA_POINTER_QUERY_LIMIT || f.vreg_count > MA_POINTER_QUERY_LIMIT ||
+       f.param_cnt != argc || f.defined == 0 || f.is_exported != 0 || f.addr_taken != 0 ||
+       f.abi != AbiKind.Default || f.mem_suppress != 0 || f.is_runtime_fn != 0 ||
+       f.alloc_role != AllocRole.None || f.alloc_flags != 0 || f.contract_cnt != 0 { return }
+    var args: [4]i64
+    var interesting = false
+    for j in 0..argc {
+        let av = g_pass_arg_a[j]
+        if av < 0 { return }
+        let tid = g_pass_arg_b[j]
+        if type_is_ptr(tid) {
+            if g_ma_vreg_null[av] == MA_NULL_YES { args[j] = PQ_ZERO; interesting = true }
+            else if g_ma_vreg_is_lea[av] != 0 && g_ma_vreg_off_st[av] == MA_OFF_ZERO &&
+                    g_ma_vreg_sslot[av] >= 0 && g_ma_vreg_sslot[av] < ctx.scnt {
+                // A zero displacement is enough for a null comparison.
+                // Require a direct address for object-specific effects.
+                args[j] = PQ_NONZERO
+                var n = k - argc - 1
+                while n >= g_ma_blk_start[b] && k - n <= MA_POINTER_QUERY_LIMIT {
+                    let producer = &g_ir[ctx.start + n]
+                    if producer.dst == av && producer.op != IROp.Label {
+                        if producer.op == IROp.LeaLocal && producer.imm == g_ma_vreg_sslot[av] {
+                            args[j] = PQ_LOCAL + producer.imm
+                            interesting = true
+                        }
+                        break
+                    }
+                    n -= 1
+                }
+            }
+        } else if (tid == TID_BOOL || tid == TID_I64) && g_ma_vreg_ckn[av] != 0 {
+            args[j] = PQ_NONZERO
+            if g_ma_vreg_cval[av] == 0 { args[j] = PQ_ZERO }
+        }
+    }
+    if !interesting && !type_is_ptr(f.ret_tid) { return }
+    var reg: [MA_POINTER_QUERY_LIMIT]i64
+    var i: i64 = 0
+    while i < f.ir_count {
+        let p = &g_ir[f.ir_start + i]
+        i += 1
+        let op = p.op
+        if op == IROp.Label || op == IROp.Nop { continue }
+        var x: i64 = PQ_UNKNOWN
+        var y: i64 = PQ_UNKNOWN
+        if p.a >= 0 && p.a < MA_POINTER_QUERY_LIMIT { x = reg[p.a] }
+        if p.b >= 0 && p.b < MA_POINTER_QUERY_LIMIT { y = reg[p.b] }
+        if op == IROp.Ret {
+            if type_is_ptr(f.ret_tid) && x == PQ_ZERO {
+                ma_query_null_use(ctx, b, k + 1, call.dst, call.line)
+            }
+            return
+        }
+        if op == IROp.BrZ || op == IROp.BrNZ {
+            if x == PQ_UNKNOWN { return }
+            if (op == IROp.BrZ) == (x == PQ_ZERO) {
+                while i < f.ir_count {
+                    let dest = &g_ir[f.ir_start + i]
+                    if dest.op == IROp.Label && dest.dst == p.imm { break }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if op == IROp.Store || op == IROp.Load {
+            if x == PQ_ZERO {
+                audit_diag(ctx.fi, MA_CAT_NULL, true, call.line, "helper dereferences a null argument", p.line)
+            } else if op == IROp.Store && x == PQ_GLOBAL && y >= PQ_LOCAL && type_is_ptr(p.tid) &&
+                      i + 1 == f.ir_count && g_ir[f.ir_start + i].op == IROp.Ret {
+                audit_diag(ctx.fi, MA_CAT_ESCAPE, true, call.line, "helper stores a caller-local address in a global", p.line)
+            } else if op == IROp.Store && x >= PQ_LOCAL && y == PQ_ZERO && type_is_ptr(p.tid) &&
+                      i + 1 == f.ir_count && g_ir[f.ir_start + i].op == IROp.Ret &&
+                      k + 2 < g_ma_blk_end[b] {
+                let addr = &g_ir[ctx.start + k + 1]
+                let ld = &g_ir[ctx.start + k + 2]
+                if addr.op == IROp.LeaLocal && addr.imm == x - PQ_LOCAL &&
+                   ld.op == IROp.Load && ld.a == addr.dst && ld.imm == p.imm && ld.tid == p.tid {
+                    ma_query_null_use(ctx, b, k + 3, ld.dst, call.line)
+                }
+            }
+            return
+        }
+        if p.dst < 0 || p.dst >= MA_POINTER_QUERY_LIMIT { return }
+        var value = PQ_UNKNOWN
+        if op == IROp.ConstI {
+            if p.imm == 0 { value = PQ_ZERO }
+            else if p.tid == TID_I64 || p.tid == TID_BOOL { value = PQ_NONZERO }
+        } else if op == IROp.LeaGlobal { value = PQ_GLOBAL }
+        else if op == IROp.SlotLoad {
+            if p.imm < 0 || p.imm >= f.slot_count { return }
+            let slot = &g_all_slots[f.slot_start + p.imm]
+            if slot.is_param == 0 || slot.param_idx < 0 || slot.param_idx >= argc ||
+               slot.addr_taken != 0 || slot.type_id != p.tid { return }
+            value = args[slot.param_idx]
+        } else if op == IROp.Cast && type_is_ptr(p.tid) && type_is_ptr(p.imm) { value = x }
+        else if op == IROp.Add && type_is_ptr(p.tid) && y == PQ_ZERO { value = x }
+        else if op == IROp.Eq || op == IROp.Ne {
+            if x == PQ_UNKNOWN || y == PQ_UNKNOWN || (x != PQ_ZERO && y != PQ_ZERO) { return }
+            value = PQ_ZERO
+            if (x == y) == (op == IROp.Eq) { value = PQ_NONZERO }
+        } else { return }
+        reg[p.dst] = value
+    }
+}

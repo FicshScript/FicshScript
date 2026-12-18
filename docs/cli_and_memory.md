@@ -74,6 +74,10 @@ For a simple counted loop with a constant initial value and an invariant signed 
 
 For custom `@alloc` and `@free` pairs, a local lifetime alone cannot justify removing the allocator's size check. In checked builds the size must satisfy `0 <= size <= 2^48`, even if the allocation fails. This check runs after the call. A custom allocator must validate its own inputs before using them.
 
+### Diagnostics across calls
+
+For short private helpers the auditor can follow a known argument through a branch to a null dereference, a null return, a field reset or publication of a stack address to a global. It checks immediate uses in the caller. A literal null passed to a helper that unconditionally dereferences it can produce `mem_null` even inside an unused function.
+
 ### Per-Function Audit Budget
 
 The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.
