@@ -70,6 +70,8 @@ Checked runtime tiers also protect a loop accumulator used directly to compute a
 
 For a simple counted loop with a constant initial value and an invariant signed `i64` step parameter, the compiler can replace repeated additions with checked arithmetic for the final value. This requires that no intermediate value or final loop index is observable. An overflow still traps at the update line. A later adjustment, such as a footer, is checked separately. A checked calculation still costs runtime work.
 
+For custom `@alloc` and `@free` pairs, a local lifetime alone cannot justify removing the allocator's size check. In checked builds the size must satisfy `0 <= size <= 2^48`, even if the allocation fails. This check runs after the call. A custom allocator must validate its own inputs before using them.
+
 ### Per-Function Audit Budget
 
 The flow audit keeps one dataflow state row per basic block for every tracked value (allocations, pointer slots, and integer ranges that live across blocks), so its memory and work grow with blocks x tracked values. Before auditing a function it estimates that state; when the estimate exceeds 128 MiB (`MA_AUDIT_STATE_BUDGET` in `compiler/core/config.fsc`), or the fixed point needs more than 2^26 state-cell updates (`MA_AUDIT_WORK_BUDGET`), the flow audit of that function is skipped. The decision depends only on the program's structure, never on timing or the host, so builds stay reproducible. Hand-written code is far below the budget (the largest function in `ficshc` needs ~28 MiB); it is hit by very large generated functions, such as one function with several hundred allocate/check/free groups.
