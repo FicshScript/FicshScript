@@ -571,9 +571,9 @@ struct GpuRtState {
     cu_fns: [64]GpuCuFnEntry,
 
     // --- Native Metal runtime state (macOS) ---
-    mtl: MetalDevice,
+    mtl: *MetalDevice,
     mtl_fn_cnt: i64,
-    mtl_fns: [64]GpuMtlFnEntry,
+    mtl_fns: *GpuMtlFnEntry,
 }
 
 // --- Low-level byte/IO helpers ---
@@ -3712,7 +3712,7 @@ fn gpu_rt_report_skipped(st: *GpuRtState, bundle: *const u8, kid: i64, sk: *cons
         gpu_eprint(")")
     } else if st.backend == GPU_BACKEND_METAL {
         gpu_eprint("Metal device (")
-        gpu_eprint(metal_rt_device_name(&st.mtl))
+        if st.mtl != null { gpu_eprint(metal_rt_device_name(st.mtl)) } else { gpu_eprint("none") }
         gpu_eprint(")")
     } else {
         gpu_eprint("Vulkan device (api=1.")
@@ -5705,7 +5705,13 @@ fn gpu_mtl_init(st: *GpuRtState, ordinal: i64, bundle: *const u8, dbg: bool, pro
         if probe != null { probe.count = 0; probe.coverage = 0; probe.pci = 0u64 }
         return GPU_SEL_NONE
     } else {
-        if metal_rt_init(&st.mtl) != METAL_RT_OK {
+        let mtl = os_mmap_aligned(sizeof(MetalDevice), 4096, null as **u8) as *MetalDevice
+        if mtl == null {
+            if probe != null { probe.count = 0; probe.coverage = 0; probe.pci = 0u64 }
+            return GPU_SEL_NONE
+        }
+        if metal_rt_init(mtl) != METAL_RT_OK {
+            os_munmap_aligned(mtl as *u8, sizeof(MetalDevice), null as *u8)
             if probe != null { probe.count = 0; probe.coverage = 0; probe.pci = 0u64 }
             return GPU_SEL_NONE
         }
@@ -5722,14 +5728,17 @@ fn gpu_mtl_init(st: *GpuRtState, ordinal: i64, bundle: *const u8, dbg: bool, pro
             probe.count = 1
             probe.coverage = cov
             probe.pci = 0u64
-            metal_rt_shutdown(&st.mtl)
+            metal_rt_shutdown(mtl)
+            os_munmap_aligned(mtl as *u8, sizeof(MetalDevice), null as *u8)
             if ordinal != 0 { return GPU_SEL_NONE }
             return GPU_SEL_OPEN
         }
         if ordinal != 0 {
-            metal_rt_shutdown(&st.mtl)
+            metal_rt_shutdown(mtl)
+            os_munmap_aligned(mtl as *u8, sizeof(MetalDevice), null as *u8)
             return GPU_SEL_NONE
         }
+        st.mtl = mtl
         st.backend = GPU_BACKEND_METAL
         st.valid = 1
         st.lim_grid_x = 0xFFFFFFFFu32
@@ -5745,7 +5754,7 @@ fn gpu_mtl_init(st: *GpuRtState, ordinal: i64, bundle: *const u8, dbg: bool, pro
         st.info.max_wg_y = 1024i32
         st.info.max_wg_z = 1024i32
         st.info.max_wg_invocations = 1024i32
-        var tg_mem = metal_rt_max_threadgroup_mem(&st.mtl)
+        var tg_mem = metal_rt_max_threadgroup_mem(st.mtl)
         if tg_mem == 0u64 { tg_mem = 32768u64 }
         if tg_mem > 0x7FFFFFFFu64 { tg_mem = 0x7FFFFFFFu64 }
         st.info.lds_bytes = tg_mem as i32
@@ -5766,14 +5775,17 @@ fn gpu_mtl_select_and_load(
     st: *GpuRtState, bundle: *const u8, kid: i64,
     out_pso: **void, out_meta: **const u8
 ) -> i64 {
+    if st.mtl == null { return GPU_ERR_INIT }
     var fi: i64 = 0
-    while fi < st.mtl_fn_cnt {
-        if st.mtl_fns[fi].bundle == bundle && st.mtl_fns[fi].kid == kid {
-            *out_pso = st.mtl_fns[fi].pso
-            *out_meta = st.mtl_fns[fi].meta
-            return GPU_OK
+    if st.mtl_fns != null {
+        while fi < st.mtl_fn_cnt {
+            if st.mtl_fns[fi].bundle == bundle && st.mtl_fns[fi].kid == kid {
+                *out_pso = st.mtl_fns[fi].pso
+                *out_meta = st.mtl_fns[fi].meta
+                return GPU_OK
+            }
+            fi += 1
         }
-        fi += 1
     }
     let meta = gpu_mtl_find_meta(bundle, kid, 32)
     if meta == null {
@@ -5795,10 +5807,15 @@ fn gpu_mtl_select_and_load(
 
     var lib: *void = null as *void
     var pso: *void = null as *void
-    if metal_rt_compile_msl(&st.mtl, src, data_len, sym, &lib, &pso) != METAL_RT_OK {
+    if metal_rt_compile_msl(st.mtl, src, data_len, sym, &lib, &pso) != METAL_RT_OK {
         return GPU_ERR_LAUNCH
     }
-    if st.mtl_fn_cnt < GPU_MTL_FN_CAP {
+    if st.mtl_fns == null {
+        let sz = GPU_MTL_FN_CAP * sizeof(GpuMtlFnEntry)
+        st.mtl_fns = os_mmap_aligned(sz, 4096, null as **u8) as *GpuMtlFnEntry
+        if st.mtl_fns != null { gpu_zero(st.mtl_fns as *u8, sz) }
+    }
+    if st.mtl_fns != null && st.mtl_fn_cnt < GPU_MTL_FN_CAP {
         let slot = st.mtl_fn_cnt
         st.mtl_fn_cnt += 1
         st.mtl_fns[slot].bundle = bundle
@@ -5814,16 +5831,22 @@ fn gpu_mtl_select_and_load(
 
 @allow(mem_all)
 fn gpu_mtl_release_cmd(st: *GpuRtState, s: *GpuSubmission) {
+    if st.mtl == null {
+        s.mtl_cmd = null as *void
+        s.mtl_args_buf = null as *void
+        s.mtl_trap_buf = null as *void
+        return
+    }
     if s.mtl_cmd != null {
-        metal_rt_release_obj(&st.mtl, s.mtl_cmd)
+        metal_rt_release_obj(st.mtl, s.mtl_cmd)
         s.mtl_cmd = null as *void
     }
     if s.mtl_args_buf != null {
-        metal_rt_release_obj(&st.mtl, s.mtl_args_buf)
+        metal_rt_release_obj(st.mtl, s.mtl_args_buf)
         s.mtl_args_buf = null as *void
     }
     if s.mtl_trap_buf != null {
-        metal_rt_release_obj(&st.mtl, s.mtl_trap_buf)
+        metal_rt_release_obj(st.mtl, s.mtl_trap_buf)
         s.mtl_trap_buf = null as *void
     }
 }
@@ -5834,6 +5857,7 @@ fn gpu_mtl_launch(
     bundle: *const u8, bundle_len: i64, kid: i64, args_ptr: *const u8, args_len: i64
 ) -> i64 {
     if !gpu_bundle_valid(bundle, bundle_len) { return GPU_ERR_LAUNCH }
+    if st.mtl == null { return GPU_ERR_INIT }
     var pso: *void = null as *void
     var meta: *const u8 = null as *const u8
     let lrc = gpu_mtl_select_and_load(st, bundle, kid, &pso, &meta)
@@ -5853,7 +5877,7 @@ fn gpu_mtl_launch(
     let q = st.streams[s.stream].native as *void
     let grid = MTLSize { width: geom.gx as u64, height: geom.gy as u64, depth: geom.gz as u64 }
     let wg   = MTLSize { width: geom.wx as u64, height: geom.wy as u64, depth: geom.wz as u64 }
-    let rc = metal_rt_submit_async(&st.mtl, q, pso, args_ptr, copy_len as u64, grid, wg,
+    let rc = metal_rt_submit_async(st.mtl, q, pso, args_ptr, copy_len as u64, grid, wg,
                                    &s.mtl_cmd, &s.mtl_args_buf, &s.mtl_trap_buf)
     if rc != METAL_RT_OK { return GPU_ERR_LAUNCH }
     return GPU_OK
@@ -6070,9 +6094,9 @@ fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
             }
         } else if st.backend == GPU_BACKEND_METAL {
             if s.mtl_cmd == null { return GPU_OK }
-            let mst = metal_rt_cmd_status(&st.mtl, s.mtl_cmd)
+            let mst = metal_rt_cmd_status(st.mtl, s.mtl_cmd)
             if mst == 4u64 {
-                let tp = metal_rt_contents(&st.mtl, s.mtl_trap_buf)
+                let tp = metal_rt_contents(st.mtl, s.mtl_trap_buf)
                 if tp != null {
                     gpu_memcpy(&s.cu_rec[0], tp, 64)
                     s.trap = &s.cu_rec[0]
@@ -6270,7 +6294,7 @@ fn gpu_queue_create(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
                   st as *void, ~0u32, ~0u32, &h) != 0 { return q }
         stream.native = h as u64
     } else if st.backend == GPU_BACKEND_METAL {
-        let mq = metal_rt_new_queue(&st.mtl)
+        let mq = metal_rt_new_queue(st.mtl)
         if mq == null { return q }
         stream.native = mq as u64
     } else {
@@ -6361,8 +6385,8 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         } else if st.backend == GPU_BACKEND_AMD {
             let destroy = st.hsa_queue_destroy as extern fn(*u8) -> i32
             destroy(st.streams[i].native as *u8)
-        } else if st.backend == GPU_BACKEND_METAL && st.streams[i].native != 0u64 {
-            metal_rt_release_obj(&st.mtl, st.streams[i].native as *void)
+        } else if st.backend == GPU_BACKEND_METAL && st.mtl != null && st.streams[i].native != 0u64 {
+            metal_rt_release_obj(st.mtl, st.streams[i].native as *void)
         }
     }
     if st.backend == GPU_BACKEND_VULKAN {
@@ -6401,14 +6425,24 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         if st.hsa_queue != null { fn_qd(st.hsa_queue) }
         fn_shut()
     } else if st.backend == GPU_BACKEND_METAL {
-        var mi: i64 = 0
-        while mi < st.mtl_fn_cnt {
-            metal_rt_release_obj(&st.mtl, st.mtl_fns[mi].pso)
-            metal_rt_release_obj(&st.mtl, st.mtl_fns[mi].lib)
-            mi += 1
+        if st.mtl_fns != null {
+            var mi: i64 = 0
+            while mi < st.mtl_fn_cnt {
+                if st.mtl != null {
+                    metal_rt_release_obj(st.mtl, st.mtl_fns[mi].pso)
+                    metal_rt_release_obj(st.mtl, st.mtl_fns[mi].lib)
+                }
+                mi += 1
+            }
+            os_munmap_aligned(st.mtl_fns as *u8, GPU_MTL_FN_CAP * sizeof(GpuMtlFnEntry), null as *u8)
+            st.mtl_fns = null as *GpuMtlFnEntry
         }
         st.mtl_fn_cnt = 0
-        metal_rt_shutdown(&st.mtl)
+        if st.mtl != null {
+            metal_rt_shutdown(st.mtl)
+            os_munmap_aligned(st.mtl as *u8, sizeof(MetalDevice), null as *u8)
+            st.mtl = null as *MetalDevice
+        }
     }
 
     if st.slots != null { os_munmap_aligned(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission), null as *u8) }
@@ -6469,13 +6503,14 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> @acquire_
         if fn_ma(&dptr, blen as u64) != 0 || dptr == 0u64 { return b }
         b.dev_addr = dptr
     } else if st.backend == GPU_BACKEND_METAL {
+        if st.mtl == null { return b }
         var mbuf: *void = null as *void
         var gaddr: u64 = 0u64
-        if metal_rt_alloc(&st.mtl, blen as u64, &mbuf, &gaddr) != METAL_RT_OK { return b }
+        if metal_rt_alloc(st.mtl, blen as u64, &mbuf, &gaddr) != METAL_RT_OK { return b }
         b.dev_addr = gaddr
         b.vk_buf = mbuf as u64
         if gpu_vk_buf_register(st, b.dev_addr, b.vk_buf, blen) != GPU_OK {
-            metal_rt_free(&st.mtl, mbuf)
+            metal_rt_free(st.mtl, mbuf)
             b.vk_buf = 0u64
             b.dev_addr = 0u64
             return b
@@ -6530,8 +6565,8 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, @release_res("gpu_buffer"
             fn_mf(buf.dev_addr)
         }
     } else if st.backend == GPU_BACKEND_METAL {
-        if buf.vk_buf != 0u64 {
-            metal_rt_free(&st.mtl, buf.vk_buf as *void)
+        if st.mtl != null && buf.vk_buf != 0u64 {
+            metal_rt_free(st.mtl, buf.vk_buf as *void)
         }
     }
     buf.handle = 0u64
@@ -6620,7 +6655,8 @@ fn gpu_submit_copy(st: *GpuRtState, s: *GpuSubmission, addr: u64, vk_buf: u64,
                 }
             }
         }
-        let cp = metal_rt_contents(&st.mtl, vk_buf as *void)
+        if st.mtl == null { return GPU_ERR_INIT }
+        let cp = metal_rt_contents(st.mtl, vk_buf as *void)
         if cp == null { return GPU_ERR_COPY }
         if download {
             gpu_memcpy(dst, cp, n)
