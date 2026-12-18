@@ -26,6 +26,14 @@ fn main() -> i64 {
     return 0
 }
 """
+LOCK = """import std.sync
+fn finish(active: bool) {
+    var m: Mutex
+    if active { mutex_lock(&m) }
+    mutex_unlock(&m)
+}
+fn main() -> i64 { finish(false); return 0 }
+"""
 WRITE = """import std.mem
 struct Reply { code:i64, count:i64 }
 @inline(never) fn fill(r:*Reply, ready:bool) {
@@ -68,6 +76,20 @@ class Paths(unittest.TestCase):
                     WALK.replace('    var cursor', '    first.value = 1\n    var cursor')]:
             with self.subTest(src=src):
                 self.check(src)
+
+    def test_conditional_lock(self):
+        good = LOCK.replace('    mutex_unlock(&m)', '    if active { mutex_unlock(&m) }')
+        for flags in ((), ('--mem-strict-static',)):
+            with self.subTest(flags=flags):
+                self.check(LOCK, 'mem_lock', 5, flags)
+                self.check(good, flags=flags)
+                self.check(LOCK.replace('finish(false)', 'finish(true)'), flags=flags)
+                self.check(good.replace('finish(false)', 'finish(true)'), flags=flags)
+
+    def test_mixed_lock_callers(self):
+        both = LOCK.replace('finish(false)', 'finish(true); finish(false)')
+        self.check(both)
+        self.check(both.replace('finish(true); finish(false)', 'finish(false); finish(true)'))
 
     def test_initialized(self):
         for src in (WRITE, WRITE.replace('r.count = 7', 'r.count = -1'),
