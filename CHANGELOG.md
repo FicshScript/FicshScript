@@ -1,5 +1,21 @@
 # Changelog
 
+## 26.3.3.1 (2026-12-18)
+
+### Memory Audit & Proofs
+- **Cross-call diagnostics.** The static auditor now follows known arguments, concrete roots, pointer fields, slices and stack-derived addresses through short private helpers, counted loops and recursive calls. It reports definite call-site buffer overruns, null dereferences after field resets, duplicate releases through aliases, leaks from constructor records, uninitialized strided or grown-tail bytes, guarded allocation-size overflow, lock/resource path errors and masked-index bounds.
+- **Allocation-size proofs.** Signed helper expressions and counted-loop/record accumulators can prove allocation sizes and positive capacity doubling. Unproven sizes remain visible to `--mem-strict-static` and diagnostics.
+- **Proof reporting.** Added `--mem-report=sites` for a pre-instrumentation IR inventory with stable site IDs, boundary records and supplemental `index_proof`/`operand_proof` evidence. `--mem-report=missed|all` and JSON output now include live-function counts and arithmetic overflow traps.
+
+### Runtime Verification & Optimizer
+- **Size checks.** Checked builds retain size validation for custom `@alloc`/`@free` pairs, guard loop-carried allocation arithmetic at its update, and make `std.sync.tpool_init` validate worker and queue sizes before multiplying, releasing workers if the queue allocation fails.
+- **Check merging fix.** In uninitialized-read modes (`strict`, `provenance`, `full`), separate proven reads are no longer merged into one range check that would cover uninitialized bytes between them, including newly allocated realloc tails. Added a regression test covering `--no-proof-elision`.
+- **Audit support.** Function-pointer specialization can inspect eligible callbacks during check-only builds.
+
+### Tests & Documentation
+- Added regression and oracle coverage for the new audit queries, diagnostics, memory sites, size recurrence, slice bounds, proof reporting and golden elision results; updated the GPU trap fixture for the stricter static audit.
+- Updated `docs/cli_and_memory.md` (allocation-size arithmetic, non-null parameter proofs, cross-call diagnostics, `--mem-report=sites`) and `docs/stdlib.md` (`tpool_init` limits).
+
 ## 26.3.3.0 (2026-12-16)
 
 ### Source Tools & Debugging

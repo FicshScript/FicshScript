@@ -1,6 +1,6 @@
-# FicshScript Guide for AI Coding Agents (`ficshc` 26.3.3.0)
+# FicshScript Guide for AI Coding Agents (`ficshc` 26.3.3.1)
 
-Write new programs as `.fsc` (legacy `.fs` draws a warning). This reference describes the compiler and `std/` in [26.3.3.0](../CHANGELOG.md#26330-2026-12-16). For GPU code start with [section 9](#9-gpu-compute).
+Write new programs as `.fsc` (legacy `.fs` draws a warning). This reference describes the compiler and `std/` in [26.3.3.1](../CHANGELOG.md#26331-2026-12-18). For GPU code start with [section 9](#9-gpu-compute).
 
 ## 1. Hard Rules: Do Not Hallucinate
 
