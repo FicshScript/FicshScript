@@ -1,0 +1,193 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Diagnostic only. Recognize one direct call passing two provably
+// identical live non-null base pointers of the same heap allocation to a
+// private, straight-line wrapper that unconditionally frees both
+// parameters. Never publish proof bits or change flow state.
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.fn_prep
+
+const AQ_LIMIT = 48
+const AQ_MAX_ARGS = 8
+
+// A wrapper is bounded and branch-free. Its IR contains only constants,
+// parameter loads, ordered call arguments, two direct definite free calls
+// on the two parameters, and the final void return. Unknown operations,
+// aliases, casts, address-taken slots, conditions and non-void returns veto.
+fn ma_alias_release_wrapper(call: *IRInst, out_dom: *u64) -> bool {
+    if call.op != IROp.Call || call.imm < 0 || call.imm >= g_func_cnt ||
+       call.aux != 2 { return false }
+    let f = &g_funcs[call.imm]
+    if f.defined == 0 || f.is_runtime_fn != 0 || f.is_exported != 0 ||
+       f.addr_taken != 0 || f.mem_suppress != 0 || f.abi != AbiKind.Default ||
+       f.alloc_role != AllocRole.None || f.alloc_flags != 0 ||
+       f.contract_cnt != 0 || f.label_count != 0 ||
+       f.param_cnt != 2 || f.slot_count != 2 ||
+       f.ir_count < 4 || f.ir_count > AQ_LIMIT ||
+       f.vreg_count < 1 || f.vreg_count > AQ_LIMIT ||
+       type_sizeof(f.ret_tid) != 0 { return false }
+    let vc = f.vreg_count
+    let sc = f.slot_count
+
+    var seen: i64 = 0
+    var s: i64 = 0
+    while s < sc {
+        let slot = &g_all_slots[f.slot_start + s]
+        if slot.addr_taken != 0 || slot.is_shared != 0 || slot.is_param == 0 ||
+           !type_is_ptr(slot.type_id) { return false }
+        let pi = slot.param_idx
+        if pi < 0 || pi >= 2 { return false }
+        let bit = 1 << pi
+        if (seen & bit) != 0 { return false }
+        seen = seen | bit
+        s += 1
+    }
+    if seen != 3 { return false }
+
+    var alias: [AQ_LIMIT]i64
+    var argv: [AQ_MAX_ARGS]i64
+    var argc: i64 = 0
+    var calls: i64 = 0
+    var freed: i64 = 0
+    var dom0: u64 = 0u64
+    var dom1: u64 = 0u64
+
+    var i: i64 = 0
+    while i < f.ir_count {
+        let p = &g_ir[f.ir_start + i]
+        let op = p.op
+        if op == IROp.Nop {
+            i += 1
+            continue
+        }
+        if op == IROp.ConstI {
+            if p.dst < 0 || p.dst >= vc { return false }
+            alias[p.dst] = 0
+        } else if op == IROp.SlotLoad {
+            if p.dst < 0 || p.dst >= vc || p.imm < 0 || p.imm >= sc { return false }
+            let slot = &g_all_slots[f.slot_start + p.imm]
+            if slot.is_param == 0 || slot.addr_taken != 0 || slot.is_shared != 0 ||
+               slot.type_id != p.tid || !type_is_ptr(slot.type_id) { return false }
+            let pi = slot.param_idx
+            if pi < 0 || pi >= 2 { return false }
+            alias[p.dst] = 1 << pi
+        } else if op == IROp.Arg {
+            if p.imm != argc || argc >= AQ_MAX_ARGS { return false }
+            var bits: i64 = 0
+            if p.a >= 0 {
+                if p.a >= vc { return false }
+                bits = alias[p.a]
+            }
+            if p.imm == 0 {
+                if bits != 1 && bits != 2 { return false }
+                if !type_is_ptr(p.tid) { return false }
+            } else if bits != 0 || type_is_ptr(p.tid) {
+                return false
+            }
+            argv[argc] = bits
+            argc += 1
+        } else if op == IROp.Call {
+            if argc != p.aux || argc < 1 || p.sret >= 0 || p.dst >= 0 ||
+               type_sizeof(p.tid) != 0 { return false }
+            if p.imm < 0 || p.imm >= g_func_cnt { return false }
+            let tf = &g_funcs[p.imm]
+            if tf.alloc_role != AllocRole.Free || tf.alloc_arg != 0 ||
+               tf.alloc_flags != 0 { return false }
+            let ab = argv[0]
+            if ab != 1 && ab != 2 { return false }
+            if (freed & ab) != 0 { return false }
+            let d = ma_call_domain(p, -1)
+            if d == 0u64 { return false }
+            if ab == 1 {
+                if dom0 != 0u64 && dom0 != d { return false }
+                dom0 = d
+            } else {
+                if dom1 != 0u64 && dom1 != d { return false }
+                dom1 = d
+            }
+            freed = freed | ab
+            calls += 1
+            if calls > 2 { return false }
+            argc = 0
+        } else if op == IROp.Ret {
+            if i != f.ir_count - 1 || p.a >= 0 || argc != 0 ||
+               calls != 2 || freed != 3 || dom0 == 0u64 || dom0 != dom1 { return false }
+            out_dom[0] = dom0
+            return true
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return false
+}
+
+// Require a direct immutable local binding with one store and no address
+// escape. Mutable, shared, address-taken and parametric slots are rejected.
+fn ma_alias_release_slot_ok(ctx: *AuditFnCtx, av: i64, tid: i64) -> bool {
+    if av < 0 || av >= g_funcs[ctx.fi].vreg_count { return false }
+    if g_ma_vreg_is_lea[av] != 0 || g_ma_vreg_sslot[av] < 0 ||
+       g_ma_vreg_sslot[av] >= ctx.scnt { return false }
+    let sl = g_ma_vreg_sslot[av]
+    let slot = &g_all_slots[ctx.sstart + sl]
+    if slot.is_param != 0 || slot.addr_taken != 0 || slot.is_shared != 0 ||
+       slot.is_const == 0 || slot.type_id != tid || !type_is_ptr(slot.type_id) { return false }
+    return g_ma_slot_nst[sl] == 1
+}
+
+@inline(never)
+fn ma_query_alias_release(ctx: *AuditFnCtx, call: *IRInst) {
+    if ctx.phase != 1 || g_ma_in_reverify != 0 { return }
+    if call.op != IROp.Call || call.aux != 2 || call.sret >= 0 || call.dst >= 0 ||
+       type_sizeof(call.tid) != 0 { return }
+    let a0 = g_pass_arg_a[0]
+    let a1 = g_pass_arg_a[1]
+    if a0 < 0 || a1 < 0 { return }
+    let t0 = g_pass_arg_b[0]
+    let t1 = g_pass_arg_b[1]
+    if !type_is_ptr(t0) || t0 != t1 { return }
+    let vc = g_funcs[ctx.fi].vreg_count
+    if a0 >= vc || a1 >= vc { return }
+
+    let aid = g_ma_vreg_aid[a0]
+    if aid < 0 || aid >= ctx.aid_cnt || aid >= 255 || g_ma_vreg_aid[a1] != aid { return }
+    let nw = ctx.nw
+    if ma_mask_nonzero(g_ma_vreg_mask, a0, nw) &&
+       !ma_mask_is_singleton(g_ma_vreg_mask, a0, aid, nw) { return }
+    if ma_mask_nonzero(g_ma_vreg_mask, a1, nw) &&
+       !ma_mask_is_singleton(g_ma_vreg_mask, a1, aid, nw) { return }
+    if g_ma_cur_st[aid] != MA_ALIVE { return }
+    if (g_ma_vreg_st[a0] & (MA_FREED | MA_OTHER)) != 0 ||
+       (g_ma_vreg_st[a1] & (MA_FREED | MA_OTHER)) != 0 { return }
+    if g_ma_vreg_null[a0] != MA_NULL_NO || g_ma_vreg_null[a1] != MA_NULL_NO { return }
+    if g_ma_vreg_off_st[a0] != MA_OFF_ZERO || g_ma_vreg_off_st[a1] != MA_OFF_ZERO { return }
+    if g_ma_vreg_loc[a0] != 0 || g_ma_vreg_loc[a1] != 0 { return }
+    if !ma_alias_release_slot_ok(ctx, a0, t0) ||
+       !ma_alias_release_slot_ok(ctx, a1, t1) { return }
+
+    if g_ma_aid_from_param[aid] >= 0 || g_ma_aid_region[aid] != -1 ||
+       g_ma_aid_alloc_ir[aid] < 0 || g_ma_aid_escaped[aid] != 0 ||
+       g_ma_aid_realloc_src[aid] >= 0 || g_ma_aid_bad_free[aid] != 0 { return }
+    let adom = g_ma_aid_domain[aid]
+    if adom == 0u64 { return }
+
+    var wdom: u64 = 0u64
+    if !ma_alias_release_wrapper(call, &wdom) { return }
+    if adom != wdom { return }
+    if call.line <= 0 { return }
+    var alloc_line: i64 = 0
+    if g_ma_aid_alloc_line[aid] > 0 { alloc_line = g_ma_aid_alloc_line[aid] }
+    audit_diag(ctx.fi, MA_CAT_DFREE, true, call.line,
+               "definite double-free: releasing helper frees two aliases of the same allocation",
+               alloc_line)
+}
