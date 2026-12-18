@@ -201,6 +201,7 @@ python3 tests/test_non_null_params.py ./build/ficshc
 python3 tests/test_size_fold.py ./build/ficshc
 python3 tests/test_size_queries.py ./build/ficshc
 python3 tests/test_field_recurrence.py ./build/ficshc
+python3 tests/test_consume_effect.py ./build/ficshc
 python3 tests/test_size_growth.py ./build/ficshc
 python3 tests/test_pointer_queries.py ./build/ficshc
 python3 tests/test_non_null_fields.py ./build/ficshc
