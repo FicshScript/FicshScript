@@ -1,0 +1,857 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Conservative CPU non-null propagation for private struct pointers.
+// After the normal CFG audit, intersect caller facts to prove the parameter
+// and, separately, any stable pointer fields initialized with local addresses.
+// Only PRF_NONNULL can be added. The caller graph has no circular assumptions,
+// ignores self-recursive forwarding only when a concrete non-recursive root
+// exists, and uses bounded scratch freed before returning.
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import audit.state as audit_state
+
+// host shim (selected from --target, as in compiler/ficshc.fsc)
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+const NNP_MAX_PARAMS = 64
+const NNP_LIM = 1000000000
+const NNP_BAD_CONST = 4611686018427387904
+
+const NNP_K_BAD = 0
+const NNP_K_CONST = 1
+const NNP_K_PARAM = 2
+const NNP_K_FIELD = 3
+const NNP_K_LEALOCAL = 4
+
+struct NnpCtx {
+    total_nodes: i64,
+    fn_elig: *i64,
+    fn_base: *i64,
+    node_ok: *i64,
+    node_inner: *i64,
+    node_bad: *i64,
+    node_root: *i64,
+    node_fields: *i64,
+    node_rem: *i64,
+    rev_head: *i64,
+    dep_node: *i64,
+    dep_next: *i64,
+    dep_cnt: i64,
+    dep_cap: i64,
+    v_kind: *i64,
+    v_pidx: *i64,
+    v_off: *i64,
+    v_cval: *i64,
+    v_seen: *i64,
+    cur_sstart: i64,
+    cur_scnt: i64,
+    cur_vc: i64,
+    s_fwd: *i64,
+}
+
+fn nnp_unmap_i64(p: *i64, cap: i64) {
+    if p != null && cap > 0 {
+        sys_munmap(p as *u8, align_up(cap * sizeof(i64), 4096))
+    }
+}
+
+fn nnp_dep_push(c: *NnpCtx, target: i64, node: i64) {
+    // Bound extra edge storage to 16 MiB. A missing edge must veto its target.
+    if c.dep_cnt >= 1048576 { c.node_bad[node] = 1; return }
+    if c.dep_cnt >= c.dep_cap {
+        var ncap = c.dep_cap * 2
+        if ncap < 16 { ncap = 16 }
+        let old_cap = c.dep_cap
+        let old_node = c.dep_node
+        let old_next = c.dep_next
+        let nn = mmap_alloc_buf(ncap, sizeof(i64)) as *i64
+        let nx = mmap_alloc_buf(ncap, sizeof(i64)) as *i64
+        var i: i64 = 0
+        while i < c.dep_cnt {
+            nn[i] = old_node[i]
+            nx[i] = old_next[i]
+            i += 1
+        }
+        if old_cap > 0 {
+            nnp_unmap_i64(old_node, old_cap)
+            nnp_unmap_i64(old_next, old_cap)
+        }
+        c.dep_node = nn
+        c.dep_next = nx
+        c.dep_cap = ncap
+    }
+    let idx = c.dep_cnt
+    c.dep_node[idx] = node
+    c.dep_next[idx] = c.rev_head[target]
+    c.rev_head[target] = idx
+    c.dep_cnt = idx + 1
+    c.node_rem[node] = c.node_rem[node] + 1
+}
+
+fn nnp_const_fold(op: i64, a: i64, b: i64) -> i64 {
+    if a <= -NNP_LIM || a >= NNP_LIM || b <= -NNP_LIM || b >= NNP_LIM { return NNP_BAD_CONST }
+    if op == IROp.Add { return a + b }
+    if op == IROp.Sub { return a - b }
+    if op == IROp.Mul { return a * b }
+    return NNP_BAD_CONST
+}
+
+// Linear, single-definition vreg origin for one function. Only constants,
+// unchanged parameter-slot loads, non-parameter local struct addresses, Mov,
+// constant arithmetic, and fixed nonnegative pointer Add chains are tracked.
+// Casts, loaded pointer fields, aliases through local slots, and unknown
+// pointer arithmetic remain unknown.
+fn nnp_origin_def(c: *NnpCtx, inst: *IRInst) {
+    let dst = inst.dst
+    if dst < 0 || dst >= c.cur_vc { return }
+    if c.v_seen[dst] != 1 {
+        c.v_kind[dst] = NNP_K_BAD
+        return
+    }
+    c.v_kind[dst] = NNP_K_BAD
+    c.v_pidx[dst] = -1
+    c.v_off[dst] = 0
+    c.v_cval[dst] = 0
+    let op = inst.op
+    let tid = inst.tid
+    if op == IROp.ConstI {
+        if tid == TID_I64 {
+            c.v_kind[dst] = NNP_K_CONST
+            c.v_cval[dst] = inst.imm
+        }
+        return
+    }
+    if op == IROp.Mov {
+        let av = inst.a
+        if av >= 0 && av < c.cur_vc && tid >= 0 && tid < g_type_cnt {
+            let ak = c.v_kind[av]
+            if ak == NNP_K_CONST && tid == TID_I64 {
+                c.v_kind[dst] = NNP_K_CONST
+                c.v_cval[dst] = c.v_cval[av]
+            } else if type_is_ptr(tid) && type_addr_space(tid) == AS_HOST {
+                if ak == NNP_K_PARAM || ak == NNP_K_FIELD || ak == NNP_K_LEALOCAL {
+                    c.v_kind[dst] = ak
+                    c.v_pidx[dst] = c.v_pidx[av]
+                    c.v_off[dst] = c.v_off[av]
+                }
+            }
+        }
+        return
+    }
+    if op == IROp.SlotLoad {
+        let sli = inst.imm
+        if sli >= 0 && sli < c.cur_scnt && c.s_fwd[sli] != 0 &&
+           tid >= 0 && tid < g_type_cnt && type_is_ptr(tid) && type_addr_space(tid) == AS_HOST {
+            let sl = &g_all_slots[c.cur_sstart + sli]
+            if sl.is_param != 0 && sl.type_id == tid {
+                c.v_kind[dst] = NNP_K_PARAM
+                c.v_pidx[dst] = sli
+                c.v_off[dst] = 0
+            }
+        }
+        return
+    }
+    if op == IROp.LeaLocal {
+        let sli = inst.imm
+        if sli >= 0 && sli < c.cur_scnt && tid >= 0 && tid < g_type_cnt &&
+           type_is_ptr(tid) && type_addr_space(tid) == AS_HOST {
+            let sl = &g_all_slots[c.cur_sstart + sli]
+            if sl.is_param == 0 && sl.is_shared == 0 && sl.type_id >= 0 && sl.type_id < g_type_cnt &&
+               g_types[sl.type_id].kind == TypeKind.Struct && g_types[tid].inner == sl.type_id {
+                c.v_kind[dst] = NNP_K_LEALOCAL
+                c.v_pidx[dst] = sli
+                c.v_off[dst] = 0
+            }
+        }
+        return
+    }
+    if op == IROp.Add || op == IROp.Sub || op == IROp.Mul {
+        let av = inst.a
+        let bv = inst.b
+        var ak: i64 = NNP_K_BAD
+        var bk: i64 = NNP_K_BAD
+        if av >= 0 && av < c.cur_vc { ak = c.v_kind[av] }
+        if bv >= 0 && bv < c.cur_vc { bk = c.v_kind[bv] }
+        if tid == TID_I64 &&
+           ak == NNP_K_CONST && bk == NNP_K_CONST {
+            let cv = nnp_const_fold(op, c.v_cval[av], c.v_cval[bv])
+            if cv != NNP_BAD_CONST {
+                c.v_kind[dst] = NNP_K_CONST
+                c.v_cval[dst] = cv
+            }
+            return
+        }
+        if op == IROp.Add && tid >= 0 && tid < g_type_cnt &&
+           type_is_ptr(tid) && type_addr_space(tid) == AS_HOST {
+            var base = -1
+            var cv: i64 = 0
+            if (ak == NNP_K_PARAM || ak == NNP_K_FIELD) && bk == NNP_K_CONST {
+                base = av
+                cv = c.v_cval[bv]
+            } else if (bk == NNP_K_PARAM || bk == NNP_K_FIELD) && ak == NNP_K_CONST {
+                base = bv
+                cv = c.v_cval[av]
+            }
+            if base >= 0 && cv >= 0 && cv < NNP_LIM {
+                let boff = c.v_off[base]
+                if boff >= 0 && boff < NNP_LIM && boff <= NNP_LIM - 1 - cv {
+                    c.v_kind[dst] = NNP_K_FIELD
+                    c.v_pidx[dst] = c.v_pidx[base]
+                    c.v_off[dst] = boff + cv
+                }
+            }
+        }
+    }
+}
+
+// Recompute per-function forwardable parameter slots and invalidate any slot
+// that is stored to or address-taken anywhere in the function. Reset the vreg
+// origin scratch for a linear scan.
+fn nnp_prepare_fn(c: *NnpCtx, fi: i64, scan_defs: bool) {
+    let f = &g_funcs[fi]
+    c.cur_sstart = f.slot_start
+    c.cur_scnt = f.slot_count
+    c.cur_vc = f.vreg_count
+    var s: i64 = 0
+    while s < c.cur_scnt {
+        c.s_fwd[s] = 0
+        s += 1
+    }
+    let pcnt = f.param_cnt
+    var any_slot = false
+    if pcnt > 0 && pcnt <= NNP_MAX_PARAMS {
+        var pslot: [NNP_MAX_PARAMS]i64
+        var pcnts: [NNP_MAX_PARAMS]i64
+        var q: i64 = 0
+        while q < pcnt {
+            pslot[q] = -1
+            pcnts[q] = 0
+            q += 1
+        }
+        var si: i64 = 0
+        while si < c.cur_scnt {
+            let sl = &g_all_slots[c.cur_sstart + si]
+            if sl.is_param != 0 {
+                let pi = sl.param_idx
+                if pi >= 0 && pi < pcnt {
+                    pcnts[pi] = pcnts[pi] + 1
+                    if pcnts[pi] == 1 { pslot[pi] = si }
+                }
+            }
+            si += 1
+        }
+        q = 0
+        while q < pcnt {
+            if pcnts[q] == 1 && pslot[q] >= 0 {
+                let sl = &g_all_slots[c.cur_sstart + pslot[q]]
+                let tid = sl.type_id
+                if sl.is_param != 0 && sl.addr_taken == 0 && sl.is_shared == 0 &&
+                   tid >= 0 && tid < g_type_cnt && type_is_ptr(tid) &&
+                   type_addr_space(tid) == AS_HOST {
+                    let inner = g_types[tid].inner
+                    if inner >= 0 && inner < g_type_cnt && g_types[inner].kind == TypeKind.Struct &&
+                       type_sizeof(inner) > 0 {
+                        c.s_fwd[pslot[q]] = 1
+                        any_slot = true
+                    }
+                }
+            }
+            q += 1
+        }
+    }
+    if !scan_defs && !any_slot { return }
+    var v: i64 = 0
+    while scan_defs && v < c.cur_vc {
+        c.v_seen[v] = 0
+        c.v_kind[v] = NNP_K_BAD
+        c.v_pidx[v] = -1
+        c.v_off[v] = 0
+        c.v_cval[v] = 0
+        v += 1
+    }
+    var k: i64 = 0
+    while k < f.ir_count {
+        let inst = &g_ir[f.ir_start + k]
+        let op = inst.op
+        // Never consume an origin attached to one arm of a multiply defined
+        // vreg. Labels use dst for the label number, not a vreg definition.
+        if scan_defs && op != IROp.Label && inst.dst >= 0 && inst.dst < c.cur_vc {
+            c.v_seen[inst.dst] += 1
+        }
+        if op == IROp.SlotStore || op == IROp.LeaLocal {
+            let sli = inst.imm
+            if sli >= 0 && sli < c.cur_scnt {
+                let sl = &g_all_slots[c.cur_sstart + sli]
+                if sl.is_param != 0 { c.s_fwd[sli] = 0 }
+            }
+        }
+        k += 1
+    }
+}
+
+// For each proven parameter intersect a small set of initialized pointer
+// fields along the same caller edges. Each bit is a declared field index.
+// A root must initialize the field in the entry block and keep it stable
+// across *every* use, including siblings of a forwarding call.
+const NNF_LIMIT = 96
+const NNF_FIELDS = 16
+
+fn nnf_field(inner: i64, off: i64, tid: i64) -> i64 {
+    let st = &g_structs[g_types[inner].count]
+    if st.is_union != 0 || st.field_count > NNF_FIELDS { return 0 }
+    for j in 0..st.field_count {
+        let field = &g_fields[st.field_start + j]
+        if field.offset == off && field.type_id == tid { return 1 << j }
+    }
+    return 0
+}
+
+// root >= 0 is the address of a local record. Otherwise follow a private
+// single-parameter helper, allowing only writes to disjoint scalar fields.
+// Keep a shared work budget across the root and its direct call tree.
+@inline(never)
+fn nnf_stable(c: *NnpCtx, fi: i64, root: i64, inner: i64, depth: i64, budget: *i64) -> i64 {
+    let f = &g_funcs[fi]
+    let n = f.ir_count
+    if n <= 0 || n > NNF_LIMIT || n > *budget || depth > 3 ||
+       f.vreg_count > NNF_LIMIT || f.slot_count > NNF_LIMIT { return 0 }
+    *budget -= n
+    var fields: i64 = 0
+    if root < 0 {
+        if c.fn_elig[fi] == 0 || f.param_cnt != 1 || f.label_count != 0 ||
+           c.node_ok[c.fn_base[fi]] == 0 || c.node_inner[c.fn_base[fi]] != inner { return 0 }
+        fields = -1
+    }
+    let ir = &g_ir[f.ir_start]
+    var origin: [NNF_LIMIT]i64  // byte offset + 1, or -(slot+1) for an unrelated local
+    var defined: [NNF_LIMIT]bool
+    var prefix = true
+    for k in 0..n {
+        let p = &ir[k]
+        let op = p.op
+        if op == IROp.Nop { continue }
+        if op == IROp.Label { prefix = false; continue }
+        if p.dst >= 0 {
+            if p.dst >= f.vreg_count || defined[p.dst] { return 0 }
+            defined[p.dst] = true
+        }
+        var a: i64 = 0
+        var b: i64 = 0
+        if p.a >= 0 && p.a < f.vreg_count { a = origin[p.a] }
+        if p.b >= 0 && p.b < f.vreg_count { b = origin[p.b] }
+        if b > 0 || p.sret >= 0 { return 0 }
+        if op == IROp.LeaLocal || op == IROp.SlotLoad || op == IROp.SlotStore {
+            if p.imm < 0 || p.imm >= f.slot_count || a > 0 { return 0 }
+            let sl = &g_all_slots[f.slot_start + p.imm]
+            if op == IROp.LeaLocal {
+                if root < 0 || sl.is_param != 0 || sl.is_shared != 0 || p.dst < 0 ||
+                   !type_is_ptr(p.tid) || g_types[p.tid].inner != sl.type_id { return 0 }
+                if p.imm == root { origin[p.dst] = 1 }
+                else { origin[p.dst] = -1 - p.imm }
+            } else if p.imm == root || sl.is_shared != 0 || type_is_aggregate(sl.type_id) { return 0 }
+            else if root < 0 && sl.is_param != 0 {
+                if op != IROp.SlotLoad || sl.param_idx != 0 || sl.type_id != p.tid || p.dst < 0 { return 0 }
+                origin[p.dst] = 1
+            }
+        } else if op == IROp.Memzero {
+            if a == 0 || (a > 0 && (a != 1 || !prefix || fields != 0 || p.imm != type_sizeof(inner))) { return 0 }
+            if a < 0 && p.imm != type_sizeof(g_all_slots[f.slot_start - 1 - a].type_id) { return 0 }
+        } else if op == IROp.Add && a > 0 {
+            if k < 1 || !type_is_ptr(p.tid) || p.dst < 0 { return 0 }
+            let lit = &ir[k - 1]
+            if lit.op != IROp.ConstI || lit.tid != TID_I64 || lit.dst != p.b ||
+               lit.imm < 0 || lit.imm >= NNP_LIM - a { return 0 }
+            origin[p.dst] = a + lit.imm
+        } else if op == IROp.Store {
+            if a == 0 || p.imm < 0 || p.imm >= NNP_LIM { return 0 }
+            if a < 0 {
+                let tid = g_all_slots[f.slot_start - 1 - a].type_id
+                let w = type_sizeof(p.tid)
+                if w <= 0 || p.imm + w > type_sizeof(tid) { return 0 }
+                continue
+            }
+            let bit = nnf_field(inner, a - 1 + p.imm, p.tid)
+            if bit == 0 { return 0 }
+            if type_is_ptr(p.tid) {
+                if root < 0 || !prefix || (fields & bit) != 0 || b >= 0 ||
+                   g_all_slots[f.slot_start - 1 - b].type_id != g_types[p.tid].inner { return 0 }
+                fields = fields | bit
+            } else if !type_is_int(p.tid) { return 0 }
+        } else if op == IROp.Arg {
+            if a != 1 || p.imm != 0 || k + 1 >= n || ir[k + 1].op != IROp.Call ||
+               !type_is_ptr(p.tid) || g_types[p.tid].inner != inner { return 0 }
+        } else if op == IROp.Call {
+            if k == 0 || ir[k - 1].op != IROp.Arg || p.aux != 1 || p.imm < 0 ||
+               p.imm >= g_func_cnt || fields == 0 || (p.tid != TID_VOID && !type_is_int(p.tid)) ||
+               nnf_stable(c, p.imm, -1, inner, depth + 1, budget) == 0 { return 0 }
+            prefix = false
+        } else if op == IROp.Load {
+            if type_is_aggregate(p.tid) { return 0 }
+        } else if a > 0 { return 0 }
+        else if op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Jmp || op == IROp.Ret { prefix = false }
+        else if op != IROp.ConstI && op != IROp.Add && op != IROp.Sub &&
+                op != IROp.Mul && op != IROp.SLt && op != IROp.SLe { return 0 }
+    }
+    return fields
+}
+
+// A loaded field value, optionally copied through an unaliased slot in
+// the same straight-line helper. Stamp the dereference, never the slot.
+fn nnf_use(f: *FuncInfo, k: i64, inner: i64, off: i64, fields: i64) {
+    let ir = &g_ir[f.ir_start]
+    let load = &ir[k]
+    if load.op != IROp.Load || !type_is_ptr(load.tid) ||
+       (nnf_field(inner, off, load.tid) & fields) == 0 { return }
+    var v = load.dst
+    var slot: i64 = -1
+    for i in k + 1..f.ir_count {
+        let p = &ir[i]
+        if v >= 0 && p.op == IROp.Load && p.a == v && p.imm == 0 {
+            p.proof = p.proof | PRF_NONNULL
+            return
+        }
+        if p.op == IROp.SlotStore {
+            if p.imm == slot { return }
+            if slot < 0 && p.a == v && p.tid == load.tid && p.imm >= 0 && p.imm < f.slot_count {
+                let s = &g_all_slots[f.slot_start + p.imm]
+                if s.addr_taken != 0 || s.is_param != 0 || s.type_id != p.tid { return }
+                slot = p.imm
+                v = -1
+            }
+        } else if slot >= 0 && p.op == IROp.SlotLoad && p.imm == slot && p.tid == load.tid {
+            v = p.dst
+        }
+    }
+}
+
+fn nnp_process_call(c: *NnpCtx, caller_fi: i64, caller_ok: i64, callee_fi: i64,
+                    acnt: i64, call_idx: i64) {
+    let f = &g_funcs[callee_fi]
+    let base = c.fn_base[callee_fi]
+    let pcnt = f.param_cnt
+    var bad_all: i64 = 0
+    if caller_ok == 0 || acnt != pcnt || call_idx < acnt {
+        bad_all = 1
+    }
+    var p: i64 = 0
+    while p < pcnt {
+        let node = base + p
+        if node >= 0 && node < c.total_nodes && c.node_ok[node] != 0 {
+            if bad_all != 0 {
+                c.node_bad[node] = 1
+            } else {
+                // The frontend emits contiguous positional arguments before a call.
+                let arg = &g_ir[g_funcs[caller_fi].ir_start + call_idx - acnt + p]
+                let av = arg.a
+                var good: i64 = 1
+                if arg.op != IROp.Arg || arg.imm != p || av < 0 || av >= c.cur_vc {
+                    good = 0
+                } else {
+                    let kind = c.v_kind[av]
+                    if kind == NNP_K_LEALOCAL {
+                        let sli = c.v_pidx[av]
+                        if sli >= 0 && sli < c.cur_scnt {
+                            let sl = &g_all_slots[c.cur_sstart + sli]
+                            if sl.is_param != 0 || sl.is_shared != 0 ||
+                               sl.type_id != c.node_inner[node] {
+                                good = 0
+                            } else {
+                                c.node_root[node] = 1
+                                if c.node_fields[node] != 0 {
+                                    var budget: i64 = 384
+                                    c.node_fields[node] = c.node_fields[node] &
+                                        nnf_stable(c, caller_fi, sli, sl.type_id, 0, &budget)
+                                }
+                            }
+                        } else {
+                            good = 0
+                        }
+                    } else if kind == NNP_K_PARAM {
+                        let sli = c.v_pidx[av]
+                        if sli < 0 || sli >= c.cur_scnt || c.s_fwd[sli] == 0 {
+                            good = 0
+                        } else {
+                            let sl = &g_all_slots[c.cur_sstart + sli]
+                            let tid = sl.type_id
+                            if sl.is_param == 0 || tid < 0 || tid >= g_type_cnt ||
+                               !type_is_ptr(tid) || type_addr_space(tid) != AS_HOST ||
+                               g_types[tid].inner != c.node_inner[node] {
+                                good = 0
+                            } else {
+                                let q = sl.param_idx
+                                if q < 0 || q >= g_funcs[caller_fi].param_cnt ||
+                                   q >= NNP_MAX_PARAMS {
+                                    good = 0
+                                } else if caller_fi == callee_fi && q == p {
+                                    // Self-recursive unchanged parameter forwarding is preserved,
+                                    // not a circular proof dependency.
+                                } else if c.fn_elig[caller_fi] == 0 {
+                                    good = 0
+                                } else {
+                                    let depnode = c.fn_base[caller_fi] + q
+                                    if depnode < 0 || depnode >= c.total_nodes ||
+                                       c.node_ok[depnode] == 0 {
+                                        good = 0
+                                    } else {
+                                        nnp_dep_push(c, depnode, node)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        good = 0
+                    }
+                }
+                if good == 0 { c.node_bad[node] = 1 }
+            }
+        }
+        p += 1
+    }
+}
+
+fn audit_non_null_params() {
+    if g_mem_audit == 0 || g_emit_shared != 0 { return }
+    let n = g_func_cnt
+    if n <= 0 || n > 262144 { return }
+    let fn_elig = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let fn_base = mmap_alloc_buf(n + 1, sizeof(i64)) as *i64
+    let fn_caller_ok = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    let fn_lea_taken = mmap_alloc_buf(n, sizeof(i64)) as *i64
+    var fi: i64 = 0
+    var max_vc: i64 = 0
+    var max_sc: i64 = 0
+
+    while fi < n {
+        let f = &g_funcs[fi]
+        var ok: i64 = 0
+        var caller_ok: i64 = 0
+        // Include address-taking in device code and in skipped callers.
+        var has_asm = false
+        var has_bad_call = false
+        if f.defined != 0 {
+            for k in 0..f.ir_count {
+                let inst = &g_ir[f.ir_start + k]
+                let op = inst.op
+                if op == IROp.LeaFn && inst.imm >= 0 && inst.imm < n { fn_lea_taken[inst.imm] = 1 }
+                if op == IROp.Asm { has_asm = true }
+                if op == IROp.CallInd || op == IROp.CallExtern || op == IROp.Syscall { has_bad_call = true }
+            }
+        }
+        if f.defined != 0 && f.gpu_stage == GPU_STAGE_NONE {
+            if f.vreg_count > max_vc { max_vc = f.vreg_count }
+            if f.slot_count > max_sc { max_sc = f.slot_count }
+            let fsup = g_mem_suppress_mask | f.mem_suppress
+            caller_ok = 1
+            if g_ma_fn_budget[fi] != MA_BUDGET_NONE || g_ma_fn_aidcap[fi] != 0 ||
+               f.is_runtime_fn != 0 || (fsup & MA_CAT_NULL) != 0 {
+                caller_ok = 0
+            }
+            if has_asm { caller_ok = 0 }
+            if fi != g_main_fn_idx && f.is_runtime_fn == 0 && f.is_exported == 0 && f.addr_taken == 0 &&
+               f.abi == AbiKind.Default && f.param_cnt > 0 &&
+               f.param_cnt <= NNP_MAX_PARAMS && f.ir_count > 0 &&
+               g_ma_fn_budget[fi] == MA_BUDGET_NONE && g_ma_fn_aidcap[fi] == 0 &&
+               (fsup & MA_CAT_NULL) == 0 && !has_asm && !has_bad_call {
+                ok = 1
+            }
+        }
+        fn_elig[fi] = ok
+        fn_caller_ok[fi] = caller_ok
+        fi += 1
+    }
+
+    var total_nodes: i64 = 0
+    fi = 0
+    while fi < n {
+        if fn_lea_taken[fi] != 0 { fn_elig[fi] = 0 }
+        if fn_elig[fi] != 0 {
+            fn_base[fi] = total_nodes
+            total_nodes += g_funcs[fi].param_cnt
+        } else {
+            fn_base[fi] = -1
+        }
+        fi += 1
+    }
+    fn_base[n] = total_nodes
+    if total_nodes <= 0 || total_nodes > 262144 || max_vc > 1048576 || max_sc > 1048576 {
+        nnp_unmap_i64(fn_elig, n)
+        nnp_unmap_i64(fn_base, n + 1)
+        nnp_unmap_i64(fn_caller_ok, n)
+        nnp_unmap_i64(fn_lea_taken, n)
+        return
+    }
+    if max_vc < 1 { max_vc = 1 }
+    if max_sc < 1 { max_sc = 1 }
+
+    let node_ok = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_inner = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_ssize = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_bad = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_root = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_rem = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let node_status = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let rev_head = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    let queue = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    // mmap_alloc_buf supplies zeroed scratch. A negative head ends a list.
+    var node: i64 = 0
+    while node < total_nodes {
+        rev_head[node] = -1
+        node += 1
+    }
+
+    let v_kind = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let v_pidx = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let v_off = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let v_cval = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let v_seen = mmap_alloc_buf(max_vc, sizeof(i64)) as *i64
+    let s_fwd = mmap_alloc_buf(max_sc, sizeof(i64)) as *i64
+    var ctx: NnpCtx
+    ctx.total_nodes = total_nodes
+    ctx.fn_elig = fn_elig
+    ctx.fn_base = fn_base
+    ctx.node_ok = node_ok
+    ctx.node_inner = node_inner
+    ctx.node_bad = node_bad
+    ctx.node_root = node_root
+    ctx.node_fields = mmap_alloc_buf(total_nodes, sizeof(i64)) as *i64
+    ctx.node_rem = node_rem
+    ctx.rev_head = rev_head
+    ctx.dep_node = null as *i64
+    ctx.dep_next = null as *i64
+    ctx.dep_cnt = 0
+    ctx.dep_cap = 0
+    ctx.v_kind = v_kind
+    ctx.v_pidx = v_pidx
+    ctx.v_off = v_off
+    ctx.v_cval = v_cval
+    ctx.v_seen = v_seen
+    ctx.cur_sstart = 0
+    ctx.cur_scnt = 0
+    ctx.cur_vc = 0
+    ctx.s_fwd = s_fwd
+
+    // Apply the same slot and mutation rules to both ends of an edge.
+    // All nodes must be initialized before scanning any call sites.
+    fi = 0
+    while fi < n {
+        if fn_elig[fi] != 0 {
+            nnp_prepare_fn(&ctx, fi, false)
+            fn_elig[fi] = 0
+            var si: i64 = 0
+            while si < ctx.cur_scnt {
+                if ctx.s_fwd[si] != 0 {
+                    let slot = &g_all_slots[ctx.cur_sstart + si]
+                    let nd = fn_base[fi] + slot.param_idx
+                    let inner = g_types[slot.type_id].inner
+                    node_ok[nd] = 1
+                    fn_elig[fi] = 1
+                    node_inner[nd] = inner
+                    node_ssize[nd] = type_sizeof(inner)
+                    let st = &g_structs[g_types[inner].count]
+                    if g_funcs[fi].param_cnt == 1 && st.is_union == 0 && st.field_count <= NNF_FIELDS {
+                        for j in 0..st.field_count {
+                            if type_is_ptr(g_fields[st.field_start + j].type_id) {
+                                ctx.node_fields[nd] = ctx.node_fields[nd] | (1 << j)
+                            }
+                        }
+                    }
+                }
+                si += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Scan every defined CPU function's direct call sites, including dead,
+    // exported, and suppressed callers. Unverified callers invalidate edges.
+    fi = 0
+    while fi < n {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.gpu_stage == GPU_STAGE_NONE && f.ir_count > 0 {
+            // Build origins only if this function calls an eligible
+            // parameter. Still inspect every incoming call, even dead ones.
+            var end = f.ir_count
+            while end > 0 {
+                let p = &g_ir[f.ir_start + end - 1]
+                if p.op == IROp.Call && p.imm >= 0 && p.imm < n && fn_elig[p.imm] != 0 { break }
+                end -= 1
+            }
+            if end == 0 { fi += 1; continue }
+            nnp_prepare_fn(&ctx, fi, true)
+            let caller_ok = fn_caller_ok[fi]
+            var k: i64 = 0
+            while k < end {
+                let inst = &g_ir[f.ir_start + k]
+                if inst.op == IROp.Call {
+                    let callee = inst.imm
+                    if callee >= 0 && callee < n && fn_elig[callee] != 0 {
+                        nnp_process_call(&ctx, fi, caller_ok, callee, inst.aux, k)
+                    }
+                }
+                if inst.dst >= 0 && inst.op != IROp.Label { nnp_origin_def(&ctx, inst) }
+                k += 1
+            }
+        }
+        fi += 1
+    }
+
+    // A call from a device-stage function is an unverified incoming edge.
+    fi = 0
+    while fi < n {
+        let f = &g_funcs[fi]
+        if f.defined != 0 && f.gpu_stage != GPU_STAGE_NONE && f.ir_count > 0 {
+            var gk: i64 = 0
+            while gk < f.ir_count {
+                let ginst = &g_ir[f.ir_start + gk]
+                if ginst.op == IROp.Call && ginst.imm >= 0 && ginst.imm < n &&
+                   fn_elig[ginst.imm] != 0 {
+                    let cbase = fn_base[ginst.imm]
+                    let cpcnt = g_funcs[ginst.imm].param_cnt
+                    var cp: i64 = 0
+                    while cp < cpcnt {
+                        let cnode = cbase + cp
+                        if cnode >= 0 && cnode < total_nodes && node_ok[cnode] != 0 {
+                            node_bad[cnode] = 1
+                        }
+                        cp += 1
+                    }
+                }
+                gk += 1
+            }
+        }
+        fi += 1
+    }
+
+    // Seed with concrete roots. Cycles without discharged dependencies stay unknown.
+    var qh: i64 = 0
+    var qt: i64 = 0
+    node = 0
+    while node < total_nodes {
+        if node_ok[node] != 0 && node_bad[node] == 0 && node_rem[node] == 0 &&
+           node_root[node] != 0 {
+            node_status[node] = 1
+            queue[qt] = node
+            qt += 1
+        }
+        node += 1
+    }
+    while qh < qt {
+        let tnode = queue[qh]
+        qh += 1
+        var e = rev_head[tnode]
+        while e >= 0 {
+            let dn = ctx.dep_node[e]
+            ctx.node_fields[dn] = ctx.node_fields[dn] & ctx.node_fields[tnode]
+            if node_rem[dn] > 0 { node_rem[dn] = node_rem[dn] - 1 }
+            if node_rem[dn] == 0 && node_status[dn] == 0 && node_ok[dn] != 0 &&
+               node_bad[dn] == 0 {
+                node_status[dn] = 1
+                queue[qt] = dn
+                qt += 1
+            }
+            e = ctx.dep_next[e]
+        }
+    }
+
+    // Stamp only direct Load/Store dereferences of a proven parameter or a
+    // fixed in-object field address within that parameter's struct object.
+    fi = 0
+    while fi < n {
+        if fn_elig[fi] != 0 {
+            let base = fn_base[fi]
+            let f = &g_funcs[fi]
+            var any_proven: i64 = 0
+            var p0: i64 = 0
+            while p0 < f.param_cnt {
+                if node_ok[base + p0] != 0 && node_status[base + p0] != 0 {
+                    any_proven = 1
+                }
+                p0 += 1
+            }
+            if any_proven != 0 {
+                nnp_prepare_fn(&ctx, fi, true)
+                var k: i64 = 0
+                while k < f.ir_count {
+                    let inst = &g_ir[f.ir_start + k]
+                    let op = inst.op
+                    if op == IROp.Load || op == IROp.Store {
+                        let av = inst.a
+                        if av >= 0 && av < f.vreg_count {
+                            let vk = ctx.v_kind[av]
+                            if vk == NNP_K_PARAM || vk == NNP_K_FIELD {
+                                let sli = ctx.v_pidx[av]
+                                if sli >= 0 && sli < f.slot_count {
+                                    let sl = &g_all_slots[f.slot_start + sli]
+                                    if sl.is_param != 0 {
+                                        let p = sl.param_idx
+                                        if p >= 0 && p < f.param_cnt &&
+                                           node_ok[base + p] != 0 && node_status[base + p] != 0 {
+                                            let raw_off = ctx.v_off[av]
+                                            let imm = inst.imm
+                                            if raw_off >= 0 && raw_off < NNP_LIM &&
+                                               imm > -NNP_LIM && imm < NNP_LIM {
+                                                let tot = raw_off + imm
+                                                if tot >= 0 && tot < NNP_LIM {
+                                                    let width = type_sizeof(inst.tid)
+                                                    if width > 0 && width < NNP_LIM &&
+                                                       tot + width <= node_ssize[base + p] {
+                                                        inst.proof = inst.proof | PRF_NONNULL
+                                                        if ctx.node_fields[base + p] != 0 {
+                                                            nnf_use(f, k, node_inner[base + p], tot, ctx.node_fields[base + p])
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if inst.dst >= 0 && inst.op != IROp.Label { nnp_origin_def(&ctx, inst) }
+                    k += 1
+                }
+            }
+        }
+        fi += 1
+    }
+
+    nnp_unmap_i64(ctx.dep_node, ctx.dep_cap)
+    nnp_unmap_i64(ctx.dep_next, ctx.dep_cap)
+    nnp_unmap_i64(fn_elig, n)
+    nnp_unmap_i64(fn_base, n + 1)
+    nnp_unmap_i64(fn_caller_ok, n)
+    nnp_unmap_i64(fn_lea_taken, n)
+    nnp_unmap_i64(node_ok, total_nodes)
+    nnp_unmap_i64(node_inner, total_nodes)
+    nnp_unmap_i64(node_ssize, total_nodes)
+    nnp_unmap_i64(node_bad, total_nodes)
+    nnp_unmap_i64(node_root, total_nodes)
+    nnp_unmap_i64(ctx.node_fields, total_nodes)
+    nnp_unmap_i64(node_rem, total_nodes)
+    nnp_unmap_i64(node_status, total_nodes)
+    nnp_unmap_i64(rev_head, total_nodes)
+    nnp_unmap_i64(queue, total_nodes)
+    nnp_unmap_i64(v_kind, max_vc)
+    nnp_unmap_i64(v_pidx, max_vc)
+    nnp_unmap_i64(v_off, max_vc)
+    nnp_unmap_i64(v_cval, max_vc)
+    nnp_unmap_i64(v_seen, max_vc)
+    nnp_unmap_i64(s_fwd, max_sc)
+}

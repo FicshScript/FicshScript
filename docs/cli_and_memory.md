@@ -74,6 +74,14 @@ For a simple counted loop with a constant initial value and an invariant signed 
 
 For custom `@alloc` and `@free` pairs, a local lifetime alone cannot justify removing the allocator's size check. In checked builds the size must satisfy `0 <= size <= 2^48`, even if the allocation fails. This check runs after the call. A custom allocator must validate its own inputs before using them.
 
+### When a pointer parameter is known to be non-null
+
+In a standalone executable the compiler can follow a private helper's struct pointer back through direct callers to addresses of local structs. Every incoming argument must qualify. Passing the unchanged parameter through a recursive call is allowed if an independent caller establishes the starting value. Taking the parameter's address, assigning to it, exporting the helper or leaving a caller unresolved prevents this inference.
+
+The resulting `PRF_NONNULL` applies to a direct access or fixed field address inside the struct. For `cursor.bytes[i]`, it can justify accessing the `bytes` field through `cursor`. The loaded buffer pointer and the index need their own evidence. Lifetime, initialization and synchronization are separate properties.
+
+A second check can prove a loaded pointer field when all direct callers initialize that field with a local address before any branches and keep it unchanged. Small helpers may write other integer fields. A possible overlapping write, an indirect call or an unsupported alias prevents that proof. An independent bounds check can recognize a unit-step loop over a guarded slice window, such as `1..s.len - 1` with accesses to `i - 1`, `i` and `i + 1`. The guard must use the same slice.
+
 ### Diagnostics across calls
 
 For short private helpers the auditor can follow a known argument through a branch to a null dereference, a null return, a field reset or publication of a stack address to a global. It checks immediate uses in the caller. A literal null passed to a helper that unconditionally dereferences it can produce `mem_null` even inside an unused function.

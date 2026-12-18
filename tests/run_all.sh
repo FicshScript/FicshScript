@@ -197,11 +197,13 @@ python3 tests/test_size_loop.py ./build/ficshc
 python3 tests/test_size_recurrence.py ./build/ficshc
 python3 tests/test_memory_sites.py ./build/ficshc
 python3 tests/test_allocator_size_hooks.py ./build/ficshc
+python3 tests/test_non_null_params.py ./build/ficshc
 python3 tests/test_size_fold.py ./build/ficshc
 python3 tests/test_size_queries.py ./build/ficshc
 python3 tests/test_field_recurrence.py ./build/ficshc
 python3 tests/test_size_growth.py ./build/ficshc
 python3 tests/test_pointer_queries.py ./build/ficshc
+python3 tests/test_non_null_fields.py ./build/ficshc
 ./tests/name_resolution/run_name_resolution.sh ./build/ficshc
 python3 tests/test_embed_bytes.py ./build/ficshc
 ./tests/archetype/run_archetype.sh ./build/ficshc
