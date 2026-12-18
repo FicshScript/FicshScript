@@ -163,11 +163,12 @@ python3 -I "$ROOT/tools/verify_nv_cubin.py" "$WORK"/helper_oob.fsc_nvidia_sm_89_
 echo "  ok: verify_nv_cubin passed on --memory=off --gpu-trap=strict artifacts"
 
 # 2. Host-only OOB read remains unchecked under --memory=off --gpu-trap=strict, and checked under --memory=fast --gpu-trap=off
-"$FICSHC" -O2 --memory=off --gpu-trap=strict "$WORK/host_only.fsc" -o "$WORK/host_only_bin"
+# The fixture is an intentional out-of-bounds read, so bypass the static auditor that rejects it at compile time.
+"$FICSHC" -O2 --memory=off --gpu-trap=strict --no-mem-audit "$WORK/host_only.fsc" -o "$WORK/host_only_bin"
 hrc_off=0
 "$WORK/host_only_bin" || hrc_off=$?
 [ "$hrc_off" -eq 33 ] || { echo "FAIL: host_only --memory=off --gpu-trap=strict expected rc=33, got $hrc_off"; exit 1; }
-"$FICSHC" -O2 --memory=fast --gpu-trap=off "$WORK/host_only.fsc" -o "$WORK/host_only_fast"
+"$FICSHC" -O2 --memory=fast --gpu-trap=off --no-mem-audit "$WORK/host_only.fsc" -o "$WORK/host_only_fast"
 hrc=0
 "$WORK/host_only_fast" > /dev/null 2>&1 || hrc=$?
 [ "$hrc" -eq 134 ] || { echo "FAIL: host_only --memory=fast --gpu-trap=off expected rc=134, got $hrc"; exit 1; }
