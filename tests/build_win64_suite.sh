@@ -49,6 +49,14 @@ fi
 ./build/ficshc -O2 --target=x86_64-windows tests/lang/test_26_2_uncovered_features.fsc -o "$OUT/test_26_2_uncovered.exe"
 ./build/ficshc -O2 --target=x86_64-windows tests/abi_codegen/test_ra_torture.fsc -o "$OUT/test_ra_torture.exe"
 
+# Cross-language probe is test-only. A local toolchain build needs no LLVM.
+./build/ficshc -O2 --target=x86_64-windows --cpu=x86-64-v3 tests/test_avx2_codecs.fsc -o "$OUT/test_avx2_codecs.exe"
+if command -v clang >/dev/null && command -v lld-link >/dev/null && command -v llvm-dlltool >/dev/null; then
+    python3 tests/test_avx2_codecs.py ./build/ficshc --win-bundle "$OUT/test_avx2_calls.exe"
+else
+    echo "SKIP: Win64 C ABI probe requires clang, lld-link and llvm-dlltool"
+fi
+
 # Multi-page (>128 KiB) Win64 __chkstk stack probe test
 cat << 'EOF' > "$OUT/tmp_src/test_win64_chkstk.fsc"
 @inline(never)

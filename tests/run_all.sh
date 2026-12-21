@@ -107,6 +107,7 @@ if ./build/ficshc -O2 --cpu=x86-64-v2 tests/test_avx2.fsc -o build/tmp_reject >/
     exit 1
 fi
 echo "  ok: baseline and v2 reject AVX2; v3 and native pass"
+python3 tests/test_avx2_codecs.py ./build/ficshc
 for ol in -O0 -O1 -O2 -O3 -Os -Oz; do
     ./build/ficshc $ol --memory=fast tests/test_ir_opts.fsc -o build/test_ir_opts_$ol
     ./build/test_ir_opts_$ol >/dev/null
