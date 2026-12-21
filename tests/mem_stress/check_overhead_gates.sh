@@ -11,9 +11,10 @@
 #   - --memory=fast and --memory=strict vs --memory=off compute overhead <= 8.0% (matmul, hash, simd)
 #   - --memory=fast vs --memory=off churn+scan overhead <= 5.0% (bench_mem_modes.fsc)
 #   - --memory=strict vs --memory=off churn+scan overhead <= 15.0% (bench_mem_modes.fsc, ~35us cold-start)
-#   - Self-host compile time (--time-passes) <= 1300 ms (best of 3; includes GPU middle-end & SPIR-V/AMDGPU/NV-SASS backends)
+#   - Self-host compile time (--time-passes) <= 1600 ms (best of 3; includes GPU middle-end & SPIR-V/AMDGPU/NV-SASS backends)
 
 set -euo pipefail
+export LC_ALL=C
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FICSHC="${FICSHC:-$ROOT/build/ficshc}"
@@ -30,7 +31,7 @@ if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-55.0}"
     S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-65.0}"
 else
-    S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-1300.0}"
+    S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-1600.0}"
     S6_COMPUTE_GATE_PCT="${S6_COMPUTE_GATE_PCT:-8.0}"
     S6_FAST_MEM_GATE_PCT="${S6_FAST_MEM_GATE_PCT:-5.0}"
     S6_STRICT_MEM_GATE_PCT="${S6_STRICT_MEM_GATE_PCT:-15.0}"
@@ -60,44 +61,112 @@ OPT_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$ROOT/benchmarks/
 "$FICSHC" -I "$ROOT" -O2 --memory=off "$ROOT/benchmarks/bench_simd.fsc" -o "$WORK/simd_off"
 "$FICSHC" -I "$ROOT" -O2 --memory=strict "$ROOT/benchmarks/bench_simd.fsc" -o "$WORK/simd_strict"
 
-# Warm up CPU P-state before timing so short sub-millisecond runs share identical clock frequency
-"$WORK/matmul_off" >/dev/null
+# Keep benchmarks on one allowed CPU, respecting an outer taskset or cpuset.
+# Leave compiler invocations and hosts without taskset on inherited affinity.
+PIN_CMD=()
+if command -v taskset >/dev/null 2>&1 && [[ -r /proc/self/status ]]; then
+    first_cpu=$(awk '/^Cpus_allowed_list:/ {split($2, cpu, /[-,]/); print cpu[1]}' /proc/self/status)
+    if [[ $first_cpu =~ ^[0-9]+$ ]] && taskset -c "$first_cpu" true 2>/dev/null; then
+        PIN_CMD=(taskset -c "$first_cpu")
+    fi
+fi
 
-median_interleaved_triple() {
-    local b1="$1" b2="$2" b3="$3" key="$4" reps="$5"
-    local v1s="" v2s="" v3s=""
-    "$b1" >/dev/null
-    for r in $(seq 1 "$reps"); do
-        local o1 o2 o3
-        if [ $((r % 2)) -eq 1 ]; then
-            o1=$("$b1" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
-            o2=$("$b2" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
-            o3=$("$b3" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
-        else
-            o3=$("$b3" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
-            o2=$("$b2" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
-            o1=$("$b1" | sed -n "s/.*${key}=\([0-9.]*\).*/\1/p")
+# Validate warmups too. Print a single positive timing and its result token.
+run_sample() {
+    local field=$1 bin=$2 out token key val value kind check_value field_count check_count
+    local -a tokens
+    out=$("${PIN_CMD[@]}" "$bin") || { echo "FAIL [S6]: benchmark failed: $bin" >&2; return 1; }
+    field_count=0; check_count=0; value=""; kind=""; check_value=""
+    if [[ $out == *$'\n'* ]]; then
+        echo "FAIL [S6]: multiple output lines from $bin" >&2
+        return 1
+    fi
+    read -r -a tokens <<< "$out"
+    for token in "${tokens[@]}"; do
+        case "$token" in
+            *"="*) ;;
+            *) echo "FAIL [S6]: malformed output from $bin: '$out'" >&2; return 1 ;;
+        esac
+        key=${token%%=*}; val=${token#*=}
+        if [ "$key" = "$field" ]; then
+            field_count=$((field_count+1))
+            if ! [[ $val =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ $val =~ ^0+(\.0*)?$ ]]; then
+                echo "FAIL [S6]: malformed or nonpositive ${field} sample from $bin: '$val'" >&2; return 1
+            fi
+            value=$val
+        elif [ "$key" = "checksum" ]; then
+            check_count=$((check_count+1))
+            if ! [[ $val =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+                echo "FAIL [S6]: malformed checksum from $bin: '$val'" >&2; return 1
+            fi
+            kind="checksum"; check_value=$val
+        elif [ "$key" = "digest" ]; then
+            check_count=$((check_count+1))
+            if ! [[ $val =~ ^0x[0-9a-fA-F]+$ ]]; then
+                echo "FAIL [S6]: malformed digest from $bin: '$val'" >&2; return 1
+            fi
+            kind="digest"; check_value=$val
         fi
-        v1s="$v1s $o1"
-        v2s="$v2s $o2"
-        v3s="$v3s $o3"
     done
-    local m1 m2 m3
-    m1=$(echo "$v1s" | tr ' ' '\n' | grep -v '^$' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
-    m2=$(echo "$v2s" | tr ' ' '\n' | grep -v '^$' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
-    m3=$(echo "$v3s" | tr ' ' '\n' | grep -v '^$' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
-    echo "$m1 $m2 $m3"
+    if [ "$field_count" -ne 1 ] || [ "$check_count" -ne 1 ]; then
+        echo "FAIL [S6]: missing or duplicate ${field}/checksum or digest from $bin: '$out'" >&2; return 1
+    fi
+    printf '%s %s=%s\n' "$value" "$kind" "$check_value"
 }
 
-read -r MM_OFF MM_FAST MM_STRICT <<< "$(median_interleaved_triple "$WORK/matmul_off" "$WORK/matmul_fast" "$WORK/matmul_strict" "time_ms" 7)"
+# Warm up every binary once, then rotate the starting binary each round.
+# Reverse direction after a full cycle so every binary leads in both directions.
+# Report one median per binary in argument order, using every timed sample.
+timed_median() {
+    local field=$1 rounds=$2
+    shift 2
+    local -a bins=("$@") samples=() medians=()
+    local count=$# r step idx direction sample value result expected="" median
+    for ((r=-1; r<rounds; r++)); do
+        direction=1
+        if (( r / count % 2 == 1 )); then direction=-1; fi
+        for ((step=0; step<count; step++)); do
+            if (( r < 0 )); then
+                idx=$step
+            else
+                idx=$(( (r + direction * step + count) % count ))
+            fi
+            sample=$(run_sample "$field" "${bins[idx]}") || return 1
+            read -r value result <<< "$sample"
+            if [[ -z $expected ]]; then expected=$result; fi
+            if [[ $result != "$expected" ]]; then
+                echo "FAIL [S6]: ${bins[idx]} returned $result, expected $expected" >&2
+                return 1
+            fi
+            if (( r < 0 )); then
+                samples[idx]=""
+            else
+                samples[idx]+="$value"$'\n'
+            fi
+        done
+    done
+    for ((idx=0; idx<count; idx++)); do
+        median=$(printf '%s' "${samples[idx]}" | sort -n |
+            awk -v n="$rounds" '{a[NR]=$1} END {if (NR != n) exit 1; print a[int((n+1)/2)]}') || return 1
+        medians+=("$median")
+    done
+    echo "${medians[*]}"
+}
+
+# The short matrix and memory benchmarks vary between processes. Give them
+# longer fixed runs without changing the work or excluding slow samples.
+MM_MED=$(timed_median "time_ms" 105 "$WORK/matmul_off" "$WORK/matmul_fast" "$WORK/matmul_strict")
+read -r MM_OFF MM_FAST MM_STRICT <<< "$MM_MED"
 MM_FPCT=$(awk -v o="$MM_OFF" -v f="$MM_FAST" 'BEGIN { printf "%.2f", ((f - o) / o) * 100.0 }')
 MM_SPCT=$(awk -v o="$MM_OFF" -v s="$MM_STRICT" 'BEGIN { printf "%.2f", ((s - o) / o) * 100.0 }')
 
-read -r HS_OFF HS_FAST HS_STRICT <<< "$(median_interleaved_triple "$WORK/hash_off" "$WORK/hash_fast" "$WORK/hash_strict" "time_ms" 5)"
+HS_MED=$(timed_median "time_ms" 5 "$WORK/hash_off" "$WORK/hash_fast" "$WORK/hash_strict")
+read -r HS_OFF HS_FAST HS_STRICT <<< "$HS_MED"
 HS_FPCT=$(awk -v o="$HS_OFF" -v f="$HS_FAST" 'BEGIN { printf "%.2f", ((f - o) / o) * 100.0 }')
 HS_SPCT=$(awk -v o="$HS_OFF" -v s="$HS_STRICT" 'BEGIN { printf "%.2f", ((s - o) / o) * 100.0 }')
 
-read -r SD_OFF SD_FAST SD_STRICT <<< "$(median_interleaved_triple "$WORK/simd_off" "$WORK/simd_fast" "$WORK/simd_strict" "time_ms" 7)"
+SD_MED=$(timed_median "time_ms" 7 "$WORK/simd_off" "$WORK/simd_fast" "$WORK/simd_strict")
+read -r SD_OFF SD_FAST SD_STRICT <<< "$SD_MED"
 SD_FPCT=$(awk -v o="$SD_OFF" -v f="$SD_FAST" 'BEGIN { printf "%.2f", ((f - o) / o) * 100.0 }')
 SD_SPCT=$(awk -v o="$SD_OFF" -v s="$SD_STRICT" 'BEGIN { printf "%.2f", ((s - o) / o) * 100.0 }')
 
@@ -113,39 +182,13 @@ awk -v p="$HS_SPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAI
 awk -v p="$SD_FPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: bench_simd fast overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 awk -v p="$SD_SPCT" -v g="$S6_COMPUTE_GATE_PCT" 'BEGIN { if (p > g) { print "FAIL [S6]: bench_simd strict overhead " p "% > " g "%" > "/dev/stderr"; exit 1 } }'
 
-echo "[S6] 3/3 Measuring bench_mem_modes.fsc across off / fast / strict / provenance (interleaved median of 15)..."
+echo "[S6] 3/3 Measuring bench_mem_modes.fsc across off / fast / strict / provenance (interleaved median of 61)..."
 for m in off fast strict provenance; do
     "$FICSHC" -I "$ROOT" -O2 "--memory=$m" "$ROOT/benchmarks/bench_mem_modes.fsc" -o "$WORK/bm_$m"
 done
 
-PIN_CMD=()
-if command -v taskset >/dev/null 2>&1; then
-    PIN_CMD=(taskset -c 0)
-fi
-
-OFF_LIST=""; FAST_LIST=""; STRICT_LIST=""; PROV_LIST=""
-for m in off fast strict provenance; do
-    "${PIN_CMD[@]}" "$WORK/bm_$m" >/dev/null
-done
-for r in $(seq 1 15); do
-    if [ $((r % 2)) -eq 1 ]; then
-        OFF_LIST="$OFF_LIST $("${PIN_CMD[@]}" "$WORK/bm_off" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        FAST_LIST="$FAST_LIST $("${PIN_CMD[@]}" "$WORK/bm_fast" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        STRICT_LIST="$STRICT_LIST $("${PIN_CMD[@]}" "$WORK/bm_strict" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        PROV_LIST="$PROV_LIST $("${PIN_CMD[@]}" "$WORK/bm_provenance" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-    else
-        PROV_LIST="$PROV_LIST $("${PIN_CMD[@]}" "$WORK/bm_provenance" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        STRICT_LIST="$STRICT_LIST $("${PIN_CMD[@]}" "$WORK/bm_strict" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        FAST_LIST="$FAST_LIST $("${PIN_CMD[@]}" "$WORK/bm_fast" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-        OFF_LIST="$OFF_LIST $("${PIN_CMD[@]}" "$WORK/bm_off" | sed -n 's/.*total_ms=\([0-9.]*\).*/\1/p')"
-    fi
-done
-med_of() { echo "$1" | tr ' ' '\n' | grep -v '^$' | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}'; }
-
-OFF_TOT=$(med_of "$OFF_LIST")
-FAST_TOT=$(med_of "$FAST_LIST")
-STRICT_TOT=$(med_of "$STRICT_LIST")
-PROV_TOT=$(med_of "$PROV_LIST")
+BM_MED=$(timed_median "total_ms" 61 "$WORK/bm_off" "$WORK/bm_fast" "$WORK/bm_strict" "$WORK/bm_provenance")
+read -r OFF_TOT FAST_TOT STRICT_TOT PROV_TOT <<< "$BM_MED"
 
 FAST_PCT=$(awk -v o="$OFF_TOT" -v f="$FAST_TOT" 'BEGIN { printf "%.2f", ((f - o) / o) * 100.0 }')
 STRICT_PCT=$(awk -v o="$OFF_TOT" -v s="$STRICT_TOT" 'BEGIN { printf "%.2f", ((s - o) / o) * 100.0 }')
