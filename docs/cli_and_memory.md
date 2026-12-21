@@ -22,6 +22,7 @@ This guide covers common `ficshc` build invocations, the static memory auditor a
 | Single-threaded binary (no allocator/verifier locks) | `./build/ficshc -O2 --single-threaded app.fsc -o app` |
 | Smallest stripped binary | `./build/ficshc -Oz app.fsc -o app` |
 | Cross-compile Windows `.exe` | `./build/ficshc --target=x86_64-windows -O2 app.fsc -o app.exe` |
+| Windows x86-64 COFF object (no `main` needed) | `./build/ficshc --target=x86_64-windows --emit=obj -O2 lib.fsc -o lib.obj` |
 | Cross-compile Apple Silicon macOS executable | `./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac` |
 | Cross-compile Linux ARM64 executable | `./build/ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64` |
 | Cross-compile Linux/Android `.so` shared library | `./build/ficshc --target=aarch64-android --shared --soname libapp.so -O2 lib.fsc -o libapp.so` |
@@ -281,6 +282,20 @@ Other codegen flags:
 - `--interleave=auto|off|2|4`: controls the pass that runs two or four outer iterations of a latency-bound loop nest at once (a pure inner recurrence loop inside a counted outer loop, with the stores and checks after it). `auto` (default) picks the factor from the inner loop's dependence-chain latency and the register budget; `2` and `4` force that factor wherever the nest is provably independent (a test aid; it ignores the cost and register estimates); `off` disables the pass. Runtime checks still trap on the first faulting access in program order, and `--memory=off` never gains a check.
 - `--single-threaded`: sets `when threading == "single"` and compiles out allocator and runtime-verifier locks. Do not spawn threads or call `mem_enable_mt()` in binaries built with this flag.
 - `--shared`, `--soname <name>`, `--install-name <path>`, `--sign-id <id>`: emit `.so` / `.dylib` libraries exporting `@export` functions and customize ELF SONAME, Mach-O install name, or Mach-O ad-hoc signature identifier.
+
+### Windows COFF objects
+
+`--emit=obj` writes a relocatable COFF object for `--target=x86_64-windows`. The default output is `a.obj` in the current directory. Use the host application's linker to combine objects and resolve imports.
+
+An object needs no `main`. Mark public functions with `@export` and use the Win64 calling convention. Object builds select `when output == "shared"` so shared libraries and objects can use the same exports. The command-line flags `--shared` and `--gpu-emit-only` each conflict with `--emit=obj`. Adding `--check` checks the source without writing an object.
+
+Save the following as `lib.fsc` and compile it with `./build/ficshc --target=x86_64-windows --emit=obj -O2 lib.fsc -o lib.obj`.
+
+```fsc
+@export
+@abi("win64")
+fn obj_add(a: i64, b: i64) -> i64 { return a + b }
+```
 
 ### GPU flags
 

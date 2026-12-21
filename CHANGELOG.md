@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Windows x86-64 COFF objects
+- Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
+
+### SIMD and AVX2
+- Added `f64x4` and expanded AVX2 codec and DSP intrinsics for x86-64-v3 targets, including conversions, shuffles, gathers and fused multiply operations.
+- Fixed 256-bit argument and return handling across calls. Added C interoperability tests for System V AMD64 and Windows x64, including Windows unwind checks.
+
+### S6 sampling
+- Interleaved benchmark samples across memory modes, checked their results for consistency and pinned benchmarks to an allowed CPU where supported. Raised the local self-host compile limit to 1,600 ms.
+
 ## 26.3.3.1 (2026-12-18)
 
 ### Memory Audit & Proofs

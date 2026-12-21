@@ -124,7 +124,7 @@ Unconstrained unsuffixed literals default to `i64` and `f64`. String literals ar
 | Pointers | `*T`, `*const T`, `*noalias T` (`null`) |
 | Arrays and slices | `[N]T`, `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) |
 | 128-bit SIMD (baseline) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` |
-| 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` |
+| 256-bit SIMD (`x86-64-v3`) | `f32x8`, `f64x4`, `i32x8` |
 
 ## 4. Control Flow, `match`, and `defer`
 
@@ -393,6 +393,12 @@ fn fs_add(a: i64, b: i64) -> i64 {
 ./build/ficshc --target=aarch64-macos --shared --install-name @rpath/libmath_fs.dylib math_lib.fsc -o libmath_fs.dylib
 ```
 
+For Windows x64, compile the same function to a relocatable COFF object and pass it to your application's linker. The host application supplies the entry point.
+
+```bash
+./build/ficshc --target=x86_64-windows --emit=obj math_lib.fsc -o math_lib.obj
+```
+
 ## 9. C FFI
 
 `ficshc` emits ELF64 dynamic tables (`.got` / `PT_DYNAMIC`), PE32+ `.idata` import tables, and Mach-O chained fixups directly.
@@ -445,7 +451,9 @@ fn main() -> i64 {
 }
 ```
 
-On x86-64, 256-bit `f32x8` / `i32x8` and `*.fma` are enabled with `--cpu=x86-64-v3` or `--cpu=native`. On AArch64, scalar `@fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline. `u8x16.eq_mask(a, b) -> u32` returns a 16-bit lane-equality bitmask at baseline on both architectures.
+For 256-bit `f32x8`, `f64x4` and `i32x8`, use `--cpu=x86-64-v3` or `--cpu=native` on an x86-64 host with AVX2. Fused operations also require FMA. See the [codec and DSP intrinsics](agent_guide.md#host-avx2-codec-and-dsp-intrinsics) for signatures, lane ordering and conversion rules.
+
+On AArch64, scalar `@fma` and 128-bit `f32x4.fma` / `f64x2.fma` are available at baseline. `u8x16.eq_mask(a, b) -> u32` returns a 16-bit lane-equality bitmask at baseline on both architectures.
 
 Hardware operations use `@intrinsics`, while `asm { db ... }` / `asm { dw ... }` emits raw machine bytes/words:
 

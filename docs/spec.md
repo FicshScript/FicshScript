@@ -26,7 +26,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | Unsigned integers | `u8`, `u16`, `u32`, `u64` | `1`, `2`, `4`, `8` |
 | Floating-point | `f32` (IEEE-754 single), `f64` (IEEE-754 double) | `4/4`, `8/8` |
 | 128-bit SIMD (baseline and [GPU kernels](#gpu-kernels-and-launches)) | `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16` | `16/16` |
-| 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8` (opt-in, x86-64 AVX2 only) | `32/32` |
+| 256-bit SIMD (`x86-64-v3`) | `f32x8`, `i32x8`, `f64x4` (opt-in, x86-64 AVX2 only) | `32/32` |
 | Pointers | `*T`, `*const T`, `*noalias T`, `*const noalias T` (`null`) | `8/8` |
 | Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
 | Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
@@ -151,7 +151,7 @@ Declaration attributes:
 | `@hot`, `@cold` | `fn` | Raises inliner budget (`@hot`) or inhibits inlining (`@cold`) |
 | `@abi("c" \| "sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Explicit calling convention |
 | `@link_name("sym")` | `extern fn` | Foreign symbol name in dynamic import table |
-| `@export` | `fn` | Exports symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O) |
+| `@export` | `fn` | Exports a symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O), or defines an external symbol in a Windows COFF object |
 | `@no_bounds_check` | `fn` | Disables runtime slice/array bounds-check codegen in the function body |
 | `@allow(mem_...)` | `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 | `@kernel`, `@kernel(...)` | `fn` | GPU entry point, optionally generic; must return void |
@@ -173,7 +173,7 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - `cpu`: `"baseline"`, `"x86-64-v2"`, `"x86-64-v3"`, `"lse"`, `"armv8.1-a"`, `"apple-m1"`, `"native"`
 - `feature`: `"sse4_1"`, `"popcnt"`, `"avx2"`, `"fma"`, `"bmi1"`, `"lzcnt"`, `"neon"`, `"lse"`
 - `threading`: `"multi"` (default), `"single"` (`--single-threaded`)
-- `output`: `"exe"` (default), `"shared"` (`--shared`)
+- `output`: `"exe"` (default), `"shared"` (`--shared` or `--emit=obj`)
 - `memory`: `"off"`, `"fast"`, `"verified"`, `"strict"`, `"provenance"`, `"tsan"`, `"full"`
 - `sanitize`: `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` (matches active orthogonal sanitizer flags enabled by the `--memory=*` preset or `--sanitize=*`)
 - `gpu`: `"on"` unless compiled with `--gpu=off`, then `"off"`. This is a build setting, not device discovery.
@@ -278,13 +278,127 @@ Target compatibility is defined strictly by ISA capabilities, not manufacturing 
 | `--cpu=baseline` (default) | x86-64 | x86-64, SSE, SSE2, SSE3 only (2008+ Intel/AMD 64-bit; no SSE4.1/4.2, POPCNT, BMI, AVX, AVX2, or FMA). `i32x4 *` uses an SSE2 fallback. |
 | `--cpu=baseline` (default) | AArch64 | Strict ARMv8.0-A + NEON (LL/SC atomics, no LSE, no `x18`, Cortex-A53 errata 843419 and 835769 mitigations active on Linux/Android). |
 | `--cpu=x86-64-v2` | x86-64 | Adds SSSE3, SSE4.1 (`pmulld`), SSE4.2, POPCNT, CMPXCHG16B, LAHF/SAHF. |
-| `--cpu=x86-64-v3` | x86-64 | Adds AVX, AVX2 (`f32x8`, `i32x8`), FMA3, BMI1/2, LZCNT, MOVBE, F16C. |
+| `--cpu=x86-64-v3` | x86-64 | Adds AVX, AVX2 (`f32x8`, `i32x8`, `f64x4`), FMA3, BMI1/2, LZCNT, MOVBE, F16C. |
 | `--cpu=lse` / `armv8.1-a` | AArch64 | Adds ARMv8.1-A LSE atomic instructions (`cas*`, `swp*`, `ldadd*`, `ldclr*`, `ldset*`, `ldeor*`). |
 | `--cpu=apple-m1` | AArch64 | ARMv8.1-A LSE plus `isb` spin-wait hint for `@pause()`. |
 | `--cpu=native` | Host | Queries host CPU (`CPUID` + `XGETBV(0)` on x86-64; `AT_HWCAP` / `sysctlbyname` on AArch64). |
 | `--cpu=x86-64-v4` / `avx512` | x86-64 | Reserved; rejected cleanly at compile time. |
 
 Using an intrinsic or vector type unavailable in the selected profile is a compile-time error.
+
+### Host AVX2 codec and DSP intrinsics
+
+Use `--cpu=x86-64-v3` or `--cpu=native` on an x86-64 host with AVX2. Fused operations also require FMA. Baseline, v2, AArch64 and GPU code reject the extensions below, including the new 128-bit byte helpers and fused variants. Existing 128-bit `.fma` keeps its original availability. Each 256-bit value has size and alignment 32 bytes. Loads and stores accept unaligned addresses.
+
+The signatures use `const` to mark a required integer constant expression. Pass the expression directly, as in `i32x8.shr_imm(v, 12)`. Lane zero occupies the lowest address.
+
+```text
+f64x4(e0: f64, e1: f64, e2: f64, e3: f64) -> f64x4
+f64x4.splat(x: f64) -> f64x4
+f64x4.load(p: *const f64) -> f64x4
+f64x4.store(p: *f64, v: f64x4) -> void
+f64x4.sqrt(v: f64x4) -> f64x4
+f64x4.hadd(v: f64x4) -> f64
+f64x4.fma(a: f64x4, b: f64x4, c: f64x4) -> f64x4
+f64x4.min(a: f64x4, b: f64x4) -> f64x4
+f64x4.max(a: f64x4, b: f64x4) -> f64x4
+f32x8.min(a: f32x8, b: f32x8) -> f32x8
+f32x8.max(a: f32x8, b: f32x8) -> f32x8
+
+f32x4.fnmadd(a: f32x4, b: f32x4, c: f32x4) -> f32x4
+f32x4.fmsub(a: f32x4, b: f32x4, c: f32x4) -> f32x4
+f64x2.fnmadd(a: f64x2, b: f64x2, c: f64x2) -> f64x2
+f64x2.fmsub(a: f64x2, b: f64x2, c: f64x2) -> f64x2
+f32x8.fnmadd(a: f32x8, b: f32x8, c: f32x8) -> f32x8
+f32x8.fmsub(a: f32x8, b: f32x8, c: f32x8) -> f32x8
+f64x4.fnmadd(a: f64x4, b: f64x4, c: f64x4) -> f64x4
+f64x4.fmsub(a: f64x4, b: f64x4, c: f64x4) -> f64x4
+
+f32x4.to_f64(v: f32x4) -> f64x4
+f64x4.to_f32(v: f64x4) -> f32x4
+f32x8.to_i32_trunc(v: f32x8) -> i32x8
+f32x8.to_i32_round(v: f32x8) -> i32x8
+i32x8.to_f32(v: i32x8) -> f32x8
+f32x8.bitcast_i32(v: f32x8) -> i32x8
+i32x8.bitcast_f32(v: i32x8) -> f32x8
+```
+
+- `f64x4` supports lane-wise `+ - * /`, bitwise `& | ^`, and read-only `v[i] -> f64` with constant `i` from 0 through 3. `hadd` computes `(v[0] + v[2]) + (v[1] + v[3])`.
+- `fma`, `fnmadd` and `fmsub` compute `a*b+c`, `-(a*b)+c` and `a*b-c` with a single rounding. Floating `min` and `max` select the second operand on ties (including opposite signed zeros) or unordered comparisons (NaNs). Operand order matters.
+- `f32x4.to_f64` widens four floats and `f64x4.to_f32` narrows four doubles in lane order. Narrowing uses the current MXCSR rounding mode. The conversions respect MXCSR subnormal handling. Both stay out of speculative motion and common-subexpression elimination.
+- Bitcasts preserve all 256 bits. Integer conversions use signed i32 lanes. Truncation rounds toward zero. `to_i32_round` and `to_f32` use the current MXCSR rounding mode (normally nearest, ties to even). The compiler keeps these conversions out of common-subexpression elimination and loop-invariant motion across rounding-mode changes. Masked invalid float-to-int conversions, including NaN and overflow, produce `-2147483648`. For PCM, clamp first with `f32x8.min(f32x8.max(v, lo), hi)`.
+
+```text
+i32x8.shl_imm(v: i32x8, const imm: integer) -> i32x8
+i32x8.shr_imm(v: i32x8, const imm: integer) -> i32x8
+i32x8.sar_imm(v: i32x8, const imm: integer) -> i32x8
+i32x8.shl64_imm(v: i32x8, const imm: integer) -> i32x8
+i32x8.shr64_imm(v: i32x8, const imm: integer) -> i32x8
+i32x8.shl_var(v: i32x8, counts: i32x8) -> i32x8
+i32x8.shr_var(v: i32x8, counts: i32x8) -> i32x8
+i32x8.sar_var(v: i32x8, counts: i32x8) -> i32x8
+i32x8.shl64_var(v: i32x8, counts: i32x8) -> i32x8
+i32x8.shr64_var(v: i32x8, counts: i32x8) -> i32x8
+i32x8.cmpeq(a: i32x8, b: i32x8) -> i32x8
+i32x8.cmpgt(a: i32x8, b: i32x8) -> i32x8
+i32x8.movemask(v: i32x8) -> u32
+i32x8.blend_imm(a: i32x8, b: i32x8, const imm8: integer) -> i32x8
+i32x8.blendv(a: i32x8, b: i32x8, mask: i32x8) -> i32x8
+i32x8.min(a: i32x8, b: i32x8) -> i32x8
+i32x8.max(a: i32x8, b: i32x8) -> i32x8
+i32x8.mul_epu32(a: i32x8, b: i32x8) -> i32x8
+i32x8.pmulhuw(a: i32x8, b: i32x8) -> i32x8
+i32x8.gather_i32(base: *const i32, idx: i32x8, const scale: integer) -> i32x8
+```
+
+- Shift and blend immediates range from 0 through 255. Shifts operate on eight 32-bit lanes or, for `64` forms, four little-endian 64-bit lanes. Variable shifts use one unsigned count of matching width per lane. Counts at least the lane width produce zero, or copies of the sign bit for arithmetic right shift (`sar`). `shr` always zero-fills.
+- Comparisons return all ones for true and zero for false. `cmpgt`, `min` and `max` use signed ordering. `movemask` uses `vmovmskps` so bit `i` is bit 31 of lane `i` and bits 8 through 31 are zero. `blend_imm` selects lane `i` from `b` when bit `i` is set, otherwise from `a`. `blendv` selects **each byte** from `b` when the corresponding mask byte has bit 7 set.
+- `mul_epu32` multiplies unsigned lanes 0, 2, 4 and 6. Each product occupies its original lane (low 32 bits) and the next lane (high 32 bits). `pmulhuw` returns the high 16 bits of each of sixteen unsigned 16-bit products.
+- Gather reads eight 4-byte values at byte addresses `address(base) + sign_extend(idx[i]) * scale`. Scale must be 1, 2, 4 or 8 **bytes**. Negative indices are valid within the allocation. Every lane must be readable even if the caller uses only one result. Gather observes intervening writes. The selected memory mode applies to the individual reads.
+
+```text
+i32x8.cvtepi8(v: u8x16) -> i32x8
+i32x8.cvtepu8(v: u8x16) -> i32x8
+i32x8.unpacklo32(a: i32x8, b: i32x8) -> i32x8
+i32x8.unpackhi32(a: i32x8, b: i32x8) -> i32x8
+i32x8.pack_i16(lo: i32x8, hi: i32x8) -> i32x8
+i32x8.pack_u16(lo: i32x8, hi: i32x8) -> i32x8
+i32x8.cmpgt_i16(a: i32x8, b: i32x8) -> i32x8
+i32x8.add_i16(a: i32x8, b: i32x8) -> i32x8
+i32x8.sub_i16(a: i32x8, b: i32x8) -> i32x8
+i32x8.cvtepu16(v: i32x4) -> i32x8
+i32x8.permute64_imm(v: i32x8, const imm8: integer) -> i32x8
+i32x8.permute32(v: i32x8, indices: i32x8) -> i32x8
+i32x8.pshufb(v: i32x8, mask: i32x8) -> i32x8
+u8x16.pack_u8(lo: i32x4, hi: i32x4) -> u8x16
+u8x16.blendv(a: u8x16, b: u8x16, mask: u8x16) -> u8x16
+u8x16.unpacklo(a: u8x16, b: u8x16) -> u8x16
+u8x16.unpackhi(a: u8x16, b: u8x16) -> u8x16
+u8x16.movemask(v: u8x16) -> u32
+u8x16.pshufb(v: u8x16, mask: u8x16) -> u8x16
+u8x16.shr_bytes_imm(v: u8x16, const imm: integer) -> u8x16
+i32x8.lo128(v: i32x8) -> i32x4
+i32x8.hi128(v: i32x8) -> i32x4
+i32x8.insert128(v: i32x8, half: i32x4, const lane: integer) -> i32x8
+f32x8.lo128(v: f32x8) -> f32x4
+f32x8.hi128(v: f32x8) -> f32x4
+f32x8.insert128(v: f32x8, half: f32x4, const lane: integer) -> f32x8
+f64x4.lo128(v: f64x4) -> f64x2
+f64x4.hi128(v: f64x4) -> f64x2
+f64x4.insert128(v: f64x4, half: f64x2, const lane: integer) -> f64x4
+```
+
+- `u8x16.pack_u8` treats each input as eight signed 16-bit words. It clamps each word to 0 through 255, placing the eight bytes from `lo` before the eight from `hi`.
+- `u8x16.blendv` selects byte `b[j]` when bit 7 of `mask[j]` is set and `a[j]` otherwise. Bit j of `u8x16.movemask` is bit 7 of byte j. The upper sixteen result bits are zero.
+- `u8x16.unpacklo` interleaves bytes 0 through 7 in the order `a[0], b[0], …, a[7], b[7]`. `unpackhi` does the same for bytes 8 through 15.
+- `cvtepi8` sign-extends the low eight bytes. To extend the high eight, use `i32x8.cvtepi8(u8x16.shr_bytes_imm(v, 8))`. Byte shifts move toward byte zero, fill with zeros and accept 0 through 255. Counts of 16 or more clear the vector.
+- `cvtepu8` zero-extends the low eight bytes. To extend the high eight, use `i32x8.cvtepu8(u8x16.shr_bytes_imm(v, 8))`.
+- Unpack, pack and byte shuffle work independently within each 128-bit half. Unpack interleaves the low or high pair of dwords from each input, starting with `a`. Both i32x8 pack methods saturate signed dwords to 16-bit values (signed for `pack_i16`, unsigned 0 through 65535 for `pack_u16`) in the order `lo[0..3], hi[0..3], lo[4..7], hi[4..7]`. Each shuffle mask byte selects a source byte by its low four bits or produces zero if bit 7 is set.
+- `cmpgt_i16` treats both operands as sixteen signed words, producing 0xffff on true and 0 on false. `add_i16` and `sub_i16` wrap independently modulo 65536. `cvtepu16` zero-extends the eight unsigned words of the 128-bit input to eight dwords.
+- Both permutations can cross the 128-bit boundary and repeat source lanes. For output qword `j`, `permute64_imm` selects input qword `(imm8 >> (2*j)) & 3` with an immediate in 0 through 255. For example, `i32x8.permute64_imm(i32x8.pack_u16(a,b),0xd8)` places all eight saturated words from `a` before those from `b`. Output dword `j` of `permute32` takes input dword `indices[j] & 7`.
+- `lo128` and `hi128` extract the lower and upper halves. `insert128` replaces half 0 or 1 and preserves the other half.
+
+For C interoperability, use a matching AVX-enabled C compiler. System V AMD64 passes fixed 256-bit vector arguments in the available YMM0 through YMM7 argument slots. Stack-passed 256-bit vectors require 32-byte alignment. The default Microsoft x64 ABI passes vectors indirectly through aligned caller-owned copies. Both ABIs return a 256-bit vector in YMM0. Windows preserves the low 128 bits of XMM6 through XMM15. All upper halves are volatile. Private direct calls may use register arguments on Windows, independently of the public ABI. This does not enable `__vectorcall`.
 
 ## 6. Memory Verification
 
@@ -326,6 +440,7 @@ ficshc [options] file1.fsc [file2.fsc ...]
   --target <triple>             x86_64-linux | x86_64-windows | x86_64-macos |
                                 aarch64-linux | aarch64-android | aarch64-macos
   --shared                      Emit shared library (.so / .dylib) exporting @export fns
+  --emit=obj                    Emit Windows x86-64 COFF object (.obj, default a.obj)
   --soname <name>               Set ELF DT_SONAME (default: output basename)
   --install-name <path>         Set Mach-O LC_ID_DYLIB (default: @loader_path/<name>)
   --sign-id <id>                Set Mach-O LC_CODE_SIGNATURE identifier

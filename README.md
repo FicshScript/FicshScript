@@ -43,7 +43,7 @@ Every `ficshc` binary can cross-compile to all six host targets out of the box:
 | `x86_64-linux` | ELF64 | Static or dynamic executables, `--shared` `.so` |
 | `aarch64-linux` | ELF64 (64 KB aligned) | PIE executables, `--shared` `.so` |
 | `aarch64-android` | ELF64 (16 KB aligned, Bionic) | PIE executables, JNI `--shared` `.so` |
-| `x86_64-windows` | PE32+ | Standalone `.exe` (with `.idata` imports) |
+| `x86_64-windows` | PE32+, COFF64 | Standalone `.exe` (with `.idata` imports), relocatable `--emit=obj` `.obj` |
 | `aarch64-macos` | Mach-O 64 (16 KB aligned, ad-hoc signed) | PIE executables, `--shared` `.dylib` |
 | `x86_64-macos` | Mach-O 64 (4 KB aligned, ad-hoc signed) | PIE executables, `--shared` `.dylib` |
 
@@ -91,7 +91,12 @@ Compile native binaries or cross-compile from any host:
 ./build/ficshc --target=aarch64-macos --cpu=apple-m1 -O2 app.fsc -o app_mac
 ./build/ficshc --target=aarch64-linux -O2 app.fsc -o app_arm64
 ./build/ficshc --target=aarch64-android --shared -O2 lib.fsc -o libmy_jni.so
+
+# Export AVX2/FMA routines for a Windows x64 host with x86-64-v3 support
+./build/ficshc --target=x86_64-windows --cpu=x86-64-v3 --emit=obj -O2 kernels.fsc -o kernels.obj
 ```
+
+Mark public functions with `@export` and link the object with the host application's linker. Object builds can omit `main`. See the [agent guide](docs/agent_guide.md) for SIMD signatures and calling conventions.
 
 To rebuild the compiler all the way from the original 252-byte hex0 seed without any prebuilt binary, start from tag [`v26.1.0.0`](https://github.com/FicshScript/FicshScript/releases/tag/v26.1.0.0) (the final from-scratch hex-bootstrapped release) and step forward along the `PREV_RELEASE` chain (including the `v26.1.3.2` syntax-transfer release):
 
