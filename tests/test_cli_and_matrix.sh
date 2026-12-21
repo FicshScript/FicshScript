@@ -20,6 +20,8 @@ if [ ! -x "$FICSHC" ]; then
     echo "error: compiler not found at $FICSHC" >&2
     exit 1
 fi
+# The default-output test invokes the compiler from an isolated directory.
+[[ "$FICSHC" = /* ]] || FICSHC="$PWD/$FICSHC"
 
 PASS=0
 FAIL=0
@@ -622,6 +624,66 @@ PY
 else
     record_fail "MACHO-INSTALL-SIGN-ID" "compile failed: $(head -n 2 "$WORK/mac_flags.log")"
 fi
+
+# Win64 --emit=obj relocatable COFF objects (main-less, scalar @export)
+cat > "$WORK/obj_lib.fsc" << 'EOF'
+when output == "shared" {
+    @export
+    @abi("win64")
+    fn obj_add(a: i64, b: i64) -> i64 { return a + b }
+}
+EOF
+mkdir -p "$WORK/obj_default"
+if (cd "$WORK/obj_default" && timeout 10 "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --emit=obj "$WORK/obj_lib.fsc" >/dev/null 2>&1) && [ -f "$WORK/obj_default/a.obj" ]; then
+    record_pass
+else
+    record_fail "EMIT-OBJ-DEFAULT-A-OBJ" "expected a.obj in isolated working directory"
+fi
+if "$FICSHC" -I "$ROOT" -O2 --target=x86_64-windows --emit=obj "$WORK/obj_lib.fsc" -o "$WORK/obj_explicit.obj" >/dev/null 2>&1 && cmp -s "$WORK/obj_default/a.obj" "$WORK/obj_explicit.obj"; then
+    record_pass
+else
+    record_fail "EMIT-OBJ-EXPLICIT-O" "explicit -o output differs from default a.obj"
+fi
+if python3 -c "import sys; sys.exit(0 if open(sys.argv[1], 'rb').read(2) == b'\x64\x86' else 1)" "$WORK/obj_explicit.obj"; then
+    record_pass
+else
+    record_fail "EMIT-OBJ-COFF-MACHINE" "first two bytes are not the little-endian AMD64 machine id 0x8664"
+fi
+if command -v objdump >/dev/null 2>&1; then
+    objdump_info=$(objdump -t "$WORK/obj_explicit.obj" 2>&1)
+    if printf '%s' "$objdump_info" | grep -q 'file format pe-x86-64' && printf '%s' "$objdump_info" | grep -q 'obj_add'; then
+        record_pass
+    else
+        record_fail "EMIT-OBJ-OBJDUMP-SYMBOL" "objdump did not report pe-x86-64 format and obj_add symbol"
+    fi
+fi
+rm -f "$WORK/obj_check.obj"
+if "$FICSHC" -I "$ROOT" --target=x86_64-windows --emit=obj --check "$WORK/obj_lib.fsc" -o "$WORK/obj_check.obj" >/dev/null 2>&1 && [ ! -e "$WORK/obj_check.obj" ]; then
+    record_pass
+else
+    record_fail "EMIT-OBJ-CHECK-NO-FILE" "--check should succeed without writing an object file"
+fi
+check_obj_reject() {
+    local name="$1" expect="$2"; shift 2
+    local out rc obj="$WORK/$name.obj"
+    out=$(timeout 10 "$FICSHC" -I "$ROOT" "$@" "$WORK/obj_lib.fsc" -o "$obj" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 1 ] && [ ! -e "$obj" ] && [[ "$out" == *"$expect"* ]]; then
+        record_pass
+    else
+        record_fail "EMIT-OBJ-REJECT $name" "rc=$rc expected '$expect': $(echo "$out" | head -n 2 | tr '\n' ' ')"
+    fi
+}
+check_obj_reject "non_windows_default" "--emit=obj is only supported" --emit=obj
+for target in x86_64-linux aarch64-linux aarch64-android x86_64-macos aarch64-macos; do
+    check_obj_reject "$target" "--emit=obj is only supported" --target="$target" --emit=obj
+done
+check_obj_reject "unknown_mode" "unknown --emit mode" --target=x86_64-windows --emit=elf
+check_obj_reject "empty_mode" "unknown --emit mode" --target=x86_64-windows --emit=
+check_obj_reject "shared_first" "--emit=obj cannot be combined with --shared" --target=x86_64-windows --shared --emit=obj
+check_obj_reject "shared_second" "--emit=obj cannot be combined with --shared" --target=x86_64-windows --emit=obj --shared
+check_obj_reject "gpu_emit_first" "--emit=obj cannot be combined with --gpu-emit-only" --target=x86_64-windows --gpu-emit-only --emit=obj
+check_obj_reject "gpu_emit_second" "--emit=obj cannot be combined with --gpu-emit-only" --target=x86_64-windows --emit=obj --gpu-emit-only
 
 # Introspection flags & --opt-report proof-elision assertion
 for flag in "--dump-ir=pre" "--dump-ir=all" "--dump-asm" "-h" "--help" "-V" "--version"; do

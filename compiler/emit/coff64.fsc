@@ -1,0 +1,612 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Native Windows x86-64 COFF relocatable object (.obj) emitter.
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.ir_defs
+
+const COFF_MACHINE_AMD64 = 0x8664
+const COFF_SCN_TEXT      = 0x60600020
+const COFF_SCN_RDATA     = 0x40700040
+const COFF_SCN_DATA      = 0xC0700040
+const COFF_SCN_BSS       = 0xC0700080
+const COFF_SCN_UW        = 0x40300040
+const COFF_REL_ADDR64    = 1
+const COFF_REL_ADDR32NB  = 3
+const COFF_REL_REL32     = 4
+const COFF_SCN_NRELOC_OVFL = 0x01000000
+
+fn coff_fn_live(fi: i64) -> bool {
+    let f = &g_funcs[fi]
+    return f.defined != 0 && f.is_live != 0 && f.gpu_stage == GPU_STAGE_NONE
+}
+
+fn coff_fn_has_sym(fi: i64) -> bool {
+    if !coff_fn_live(fi) { return false }
+    return g_funcs[fi].name_ptr != null && g_funcs[fi].name_len > 0
+}
+
+fn coff_add_rel(b: *Buf, off: i64, sym: i64, typ: i64) {
+    buf_u32(b, off)
+    buf_u32(b, sym)
+    buf_u16(b, typ)
+}
+
+fn coff_name8(b: *Buf, name: *const u8) {
+    let nlen = cstr_len(name)
+    var i: i64 = 0
+    while i < 8 {
+        if i < nlen { buf_u8(b, name[i] as i64) } else { buf_u8(b, 0) }
+        i += 1
+    }
+}
+
+fn coff_sym_name(sym: *Buf, str: *Buf, name: *const u8, nlen: i64) {
+    if nlen <= 8 {
+        var i: i64 = 0
+        while i < nlen { buf_u8(sym, name[i] as i64); i += 1 }
+        while i < 8 { buf_u8(sym, 0); i += 1 }
+        return
+    }
+    buf_u32(sym, 0)
+    buf_u32(sym, str.len)
+    buf_bytes(str, name, nlen)
+    buf_u8(str, 0)
+}
+
+fn coff_sym_entry(sym: *Buf, str: *Buf, name: *const u8, nlen: i64, value: i64, sec: i64, typ: i64, sclass: i64) {
+    coff_sym_name(sym, str, name, nlen)
+    buf_u32(sym, value)
+    buf_u16(sym, sec)
+    buf_u16(sym, typ)
+    buf_u8(sym, sclass)
+    buf_u8(sym, 0)
+}
+
+fn coff_nrel_hdr(nrel: i64) -> i64 {
+    if nrel >= 65535 { return 65535 }
+    return nrel
+}
+
+fn coff_rel_block_len(nrel: i64) -> i64 {
+    if nrel >= 65535 { return (nrel + 1) * 10 }
+    return nrel * 10
+}
+
+fn coff_write_rel_block(out: *Buf, rels: *Buf, nrel: i64) {
+    if nrel >= 65535 {
+        buf_u32(out, nrel + 1)
+        buf_u32(out, 0)
+        buf_u16(out, 0)
+    }
+    if rels.len > 0 { buf_bytes(out, rels.data, rels.len) }
+}
+
+fn coff_sec_symbol(sym: *Buf, name: *const u8, secnum: i64, length: i64, nrel: i64) {
+    coff_name8(sym, name)
+    buf_u32(sym, 0)
+    buf_u16(sym, secnum)
+    buf_u16(sym, 0)
+    buf_u8(sym, 3)
+    buf_u8(sym, 1)
+    buf_u32(sym, length)
+    buf_u16(sym, coff_nrel_hdr(nrel))
+    buf_u16(sym, 0)
+    buf_u32(sym, 0)
+    buf_u16(sym, secnum)
+    buf_u8(sym, 0)
+    buf_u8(sym, 0)
+    buf_u8(sym, 0)
+    buf_u8(sym, 0)
+}
+
+fn coff_write_shdr(out: *Buf, name: *const u8, size: i64, rawptr: i64, relptr: i64, nrel: i64, chars: i64) {
+    coff_name8(out, name)
+    buf_u32(out, 0)
+    buf_u32(out, 0)
+    buf_u32(out, size)
+    buf_u32(out, rawptr)
+    buf_u32(out, relptr)
+    buf_u32(out, 0)
+    buf_u16(out, nrel)
+    buf_u16(out, 0)
+    buf_u32(out, chars)
+}
+
+fn coff_kind_name(kind: i64) -> *const u8 {
+    if kind == 1 { return ".text" }
+    if kind == 2 { return ".rdata" }
+    if kind == 3 { return ".data" }
+    if kind == 4 { return ".bss" }
+    if kind == 5 { return ".xdata" }
+    return ".pdata"
+}
+
+fn coff_get_i32(b: *Buf, off: i64) -> i64 {
+    let p = (b.data + off) as *i32
+    return p[0] as i64
+}
+
+fn coff_append_unwind(xdata: *Buf, fi: i64) {
+    let f = &g_funcs[fi]
+    var a_off: [64]i64
+    var a_op: [64]i64
+    var a_info: [64]i64
+    var a_nw: [64]i64
+    var a_w0: [64]i64
+    var a_w1: [64]i64
+    var an: i64 = 0
+
+    if f.uw_kind != 0 {
+        if f.uw_prolog_size > 255 {
+            die_msg("COFF64: x64 prologue exceeds UNWIND_INFO SizeOfProlog limit")
+        }
+        a_off[an] = f.uw_rbp_off; a_op[an] = 0; a_info[an] = 5; a_nw[an] = 0; an += 1
+        var r: i64 = 0
+        while r < 16 {
+            if (f.uw_gpr_mask & (1 << r)) != 0 {
+                a_off[an] = f.uw_gpr_off[r]; a_op[an] = 0; a_info[an] = r; a_nw[an] = 0; an += 1
+            }
+            r += 1
+        }
+        if f.uw_alloc_off >= 0 && f.uw_alloc_size > 0 {
+            let sz = f.uw_alloc_size
+            if (sz % 8) != 0 {
+                die_msg("COFF64: stack allocation is not 8-byte aligned")
+            }
+            if sz <= 128 {
+                a_off[an] = f.uw_alloc_off; a_op[an] = 2; a_info[an] = sz / 8 - 1; a_nw[an] = 0; an += 1
+            } else if sz <= 524280 {
+                a_off[an] = f.uw_alloc_off; a_op[an] = 1; a_info[an] = 0; a_nw[an] = 1
+                a_w0[an] = sz / 8; an += 1
+            } else {
+                a_off[an] = f.uw_alloc_off; a_op[an] = 1; a_info[an] = 1; a_nw[an] = 2
+                a_w0[an] = sz & 0xFFFF; a_w1[an] = (sz >> 16) & 0xFFFF; an += 1
+            }
+        }
+        r = 6
+        while r <= 15 {
+            if (f.uw_xmm_mask & (1 << r)) != 0 {
+                let so = f.uw_xmm_slot[r]
+                if so >= 0 && (so % 16) == 0 && (so / 16) <= 65535 {
+                    a_off[an] = f.uw_xmm_off[r]; a_op[an] = 8; a_info[an] = r; a_nw[an] = 1
+                    a_w0[an] = so / 16; an += 1
+                } else {
+                    a_off[an] = f.uw_xmm_off[r]; a_op[an] = 9; a_info[an] = r; a_nw[an] = 2
+                    a_w0[an] = so & 0xFFFF; a_w1[an] = (so >> 16) & 0xFFFF; an += 1
+                }
+            }
+            r += 1
+        }
+    }
+
+    var slots: i64 = 0
+    var k: i64 = 0
+    while k < an {
+        slots += 1 + a_nw[k]
+        k += 1
+    }
+    buf_u8(xdata, 1)
+    buf_u8(xdata, f.uw_prolog_size)
+    buf_u8(xdata, slots)
+    buf_u8(xdata, 0)
+    k = an - 1
+    while k >= 0 {
+        buf_u8(xdata, a_off[k] & 0xFF)
+        buf_u8(xdata, ((a_info[k] & 0xF) << 4) | (a_op[k] & 0xF))
+        if a_nw[k] >= 1 { buf_u16(xdata, a_w0[k]) }
+        if a_nw[k] >= 2 { buf_u16(xdata, a_w1[k]) }
+        k -= 1
+    }
+    buf_align(xdata, 4)
+}
+
+fn emit_coff64(out_path: *const u8) {
+    var emitted_fn_cnt: i64 = 0
+    var fi: i64 = 0
+    while fi < g_func_cnt {
+        if coff_fn_live(fi) { emitted_fn_cnt += 1 }
+        fi += 1
+    }
+
+    var max_slot: i64 = -1
+    var ei: i64 = 0
+    while ei < g_ext_fn_cnt {
+        let sl = g_ext_fns[ei].got_slot_idx
+        if sl > max_slot { max_slot = sl }
+        ei += 1
+    }
+    let slot_n = max_slot + 2
+    var slot_to_ei = arena_alloc(slot_n * sizeof(i64)) as *i64
+    var slot_to_u  = arena_alloc(slot_n * sizeof(i64)) as *i64
+    var slot_used  = arena_alloc(slot_n * sizeof(i64)) as *i64
+    var si: i64 = 0
+    while si < slot_n {
+        slot_to_ei[si] = -1
+        slot_to_u[si] = -1
+        slot_used[si] = 0
+        si += 1
+    }
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        let sl = g_ext_fns[ei].got_slot_idx
+        if sl >= 0 && sl < slot_n { slot_to_ei[sl] = ei }
+        ei += 1
+    }
+    var ri: i64 = 0
+    while ri < g_reloc_cnt {
+        let rel = &g_relocs[ri]
+        if rel.kind == RelocKind.ImportSlot {
+            if rel.fmt != RelocFmt.X64Rel32 { die_msg("COFF64: unsupported relocation format") }
+            if rel.target < 0 || rel.target >= slot_n || slot_to_ei[rel.target] < 0 {
+                die_msg("COFF64: invalid import slot relocation")
+            }
+            slot_used[rel.target] = 1
+        }
+        ri += 1
+    }
+
+    var ext_u_name = arena_alloc((g_ext_fn_cnt + 1) * sizeof(*const u8)) as **const u8
+    var ext_u_idx  = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    var ext_u_slot = arena_alloc((g_ext_fn_cnt + 1) * sizeof(i64)) as *i64
+    var ext_u_cnt: i64 = 0
+    ei = 0
+    while ei < g_ext_fn_cnt {
+        let sl = g_ext_fns[ei].got_slot_idx
+        if sl >= 0 && sl < slot_n && slot_used[sl] != 0 {
+            let name = g_ext_fns[ei].sym_name
+            var u: i64 = 0
+            while u < ext_u_cnt && !cstr_eq(ext_u_name[u], name) { u += 1 }
+            if u == ext_u_cnt {
+                ext_u_name[u] = name
+                ext_u_cnt += 1
+            }
+            slot_to_u[sl] = u
+        }
+        ei += 1
+    }
+
+    let has_rdata = g_rodata.len > 0 || ext_u_cnt > 0
+    let has_data  = g_data_buf.len > 0
+    let has_bss   = g_bss_size > 0
+    let has_xdata = emitted_fn_cnt > 0
+    let has_pdata = emitted_fn_cnt > 0
+
+    var s_kind: [8]i64
+    var sec_text: i64 = 0
+    var sec_rdata: i64 = 0
+    var sec_data: i64 = 0
+    var sec_bss: i64 = 0
+    var sec_xdata: i64 = 0
+    var sec_pdata: i64 = 0
+    var sec_count: i64 = 0
+    sec_count += 1; sec_text = sec_count; s_kind[sec_count] = 1
+    if has_rdata { sec_count += 1; sec_rdata = sec_count; s_kind[sec_count] = 2 }
+    if has_data  { sec_count += 1; sec_data  = sec_count; s_kind[sec_count] = 3 }
+    if has_bss   { sec_count += 1; sec_bss   = sec_count; s_kind[sec_count] = 4 }
+    if has_xdata { sec_count += 1; sec_xdata = sec_count; s_kind[sec_count] = 5 }
+    if has_pdata { sec_count += 1; sec_pdata = sec_count; s_kind[sec_count] = 6 }
+
+    var sym_next: i64 = sec_count * 2
+    var fn_sym = arena_alloc((g_func_cnt + 1) * sizeof(i64)) as *i64
+    fi = 0
+    while fi <= g_func_cnt { fn_sym[fi] = -1; fi += 1 }
+    fi = 0
+    while fi < g_func_cnt {
+        if coff_fn_has_sym(fi) {
+            fn_sym[fi] = sym_next
+            sym_next += 1
+        }
+        fi += 1
+    }
+    var gl_sym = arena_alloc((g_global_cnt + 1) * sizeof(i64)) as *i64
+    var gi: i64 = 0
+    while gi <= g_global_cnt { gl_sym[gi] = -1; gi += 1 }
+    gi = 0
+    while gi < g_global_cnt {
+        if g_globals[gi].name_ptr != null && g_globals[gi].name_len > 0 {
+            gl_sym[gi] = sym_next
+            sym_next += 1
+        }
+        gi += 1
+    }
+    var u: i64 = 0
+    while u < ext_u_cnt {
+        ext_u_idx[u] = sym_next
+        sym_next += 1
+        u += 1
+    }
+
+    let slot_base = align_up(g_rodata.len, 8)
+    u = 0
+    while u < ext_u_cnt {
+        ext_u_slot[u] = slot_base + u * 8
+        u += 1
+    }
+
+    let sec_text_sym  = (sec_text - 1) * 2
+    let sec_rdata_sym = (sec_rdata - 1) * 2
+    let sec_data_sym  = (sec_data - 1) * 2
+    let sec_bss_sym   = (sec_bss - 1) * 2
+    let sec_xdata_sym = (sec_xdata - 1) * 2
+
+    var text_data: Buf
+    buf_init(&text_data, g_code.len + 64)
+    if g_code.len > 0 { buf_bytes(&text_data, g_code.data, g_code.len) }
+    var text_rel: Buf
+    buf_init(&text_rel, g_reloc_cnt * 10 + 128)
+    ri = 0
+    while ri < g_reloc_cnt {
+        let rel = &g_relocs[ri]
+        if rel.fmt != RelocFmt.X64Rel32 { die_msg("COFF64: unsupported relocation format") }
+        var tsym: i64 = 0
+        var addend: i64 = 0
+        if rel.kind == RelocKind.FnCall || rel.kind == RelocKind.FnAddr {
+            if rel.target < 0 || rel.target >= g_func_cnt || fn_sym[rel.target] < 0 {
+                die_msg("COFF64: relocation target function missing")
+            }
+            tsym = fn_sym[rel.target]
+        } else if rel.kind == RelocKind.Rodata {
+            if !has_rdata { die_msg("COFF64: rodata relocation without .rdata") }
+            tsym = sec_rdata_sym
+            addend = rel.target
+        } else if rel.kind == RelocKind.GlobalData {
+            if !has_data { die_msg("COFF64: .data relocation without .data") }
+            tsym = sec_data_sym
+            addend = rel.target
+        } else if rel.kind == RelocKind.GlobalBss {
+            if !has_bss { die_msg("COFF64: .bss relocation without .bss") }
+            tsym = sec_bss_sym
+            addend = rel.target
+        } else if rel.kind == RelocKind.ImportSlot {
+            if rel.target < 0 || rel.target >= slot_n || slot_to_u[rel.target] < 0 {
+                die_msg("COFF64: invalid import slot")
+            }
+            tsym = sec_rdata_sym
+            addend = ext_u_slot[slot_to_u[rel.target]]
+        } else {
+            die_msg("COFF64: unsupported relocation kind")
+        }
+        if rel.code_off < 0 || rel.code_off + 4 > g_code.len {
+            die_msg("COFF64: relocation offset out of range")
+        }
+        buf_patch32(&text_data, rel.code_off, addend)
+        coff_add_rel(&text_rel, rel.code_off, tsym, COFF_REL_REL32)
+        ri += 1
+    }
+
+    var rdata_len = g_rodata.len
+    if ext_u_cnt > 0 { rdata_len = slot_base + ext_u_cnt * 8 }
+    var rdata_data: Buf
+    buf_init(&rdata_data, rdata_len + 64)
+    if g_rodata.len > 0 { buf_bytes(&rdata_data, g_rodata.data, g_rodata.len) }
+    var rdata_rel: Buf
+    buf_init(&rdata_rel, g_sw_reloc_cnt * 10 + ext_u_cnt * 10 + 128)
+    var swi: i64 = 0
+    while swi < g_sw_reloc_cnt {
+        let ro = g_sw_reloc_ro[swi]
+        let span = g_sw_reloc_span[swi]
+        var sk: i64 = 0
+        while sk < span {
+            let off = ro + sk * 4
+            let cur = coff_get_i32(&rdata_data, off)
+            let tgt_off = cur + ro
+            let addend = tgt_off + sk * 4 + 4
+            buf_patch32(&rdata_data, off, addend)
+            coff_add_rel(&rdata_rel, off, sec_text_sym, COFF_REL_REL32)
+            sk += 1
+        }
+        swi += 1
+    }
+    if ext_u_cnt > 0 {
+        buf_align(&rdata_data, 8)
+        u = 0
+        while u < ext_u_cnt {
+            let slot_off = rdata_data.len
+            buf_u64(&rdata_data, 0)
+            coff_add_rel(&rdata_rel, slot_off, ext_u_idx[u], COFF_REL_ADDR64)
+            u += 1
+        }
+    }
+
+    var data_data: Buf
+    buf_init(&data_data, g_data_buf.len + 64)
+    if g_data_buf.len > 0 { buf_bytes(&data_data, g_data_buf.data, g_data_buf.len) }
+    var data_rel: Buf
+    buf_init(&data_rel, 64)
+
+    var xdata: Buf
+    buf_init(&xdata, emitted_fn_cnt * 24 + 64)
+    var fn_xdata_off = arena_alloc((g_func_cnt + 1) * sizeof(i64)) as *i64
+    fi = 0
+    while fi <= g_func_cnt { fn_xdata_off[fi] = -1; fi += 1 }
+    fi = 0
+    while fi < g_func_cnt {
+        if coff_fn_live(fi) {
+            fn_xdata_off[fi] = xdata.len
+            coff_append_unwind(&xdata, fi)
+        }
+        fi += 1
+    }
+
+    var pdata: Buf
+    buf_init(&pdata, emitted_fn_cnt * 12 + 64)
+    var pdata_rel: Buf
+    buf_init(&pdata_rel, emitted_fn_cnt * 30 + 128)
+    var pass: i64 = 0
+    while pass < 2 {
+        fi = 0
+        while fi < g_func_cnt {
+            let f = &g_funcs[fi]
+            if f.defined != 0 && f.is_live != 0 && f.gpu_stage == GPU_STAGE_NONE {
+                var want: bool = false
+                if pass == 0 && f.is_cold == 0 && f.is_runtime_fn == 0 { want = true }
+                if pass == 1 && (f.is_cold != 0 || f.is_runtime_fn != 0) { want = true }
+                if want {
+                    let off = pdata.len
+                    buf_u32(&pdata, f.code_off)
+                    buf_u32(&pdata, f.code_off + f.code_size)
+                    buf_u32(&pdata, fn_xdata_off[fi])
+                    coff_add_rel(&pdata_rel, off, sec_text_sym, COFF_REL_ADDR32NB)
+                    coff_add_rel(&pdata_rel, off + 4, sec_text_sym, COFF_REL_ADDR32NB)
+                    coff_add_rel(&pdata_rel, off + 8, sec_xdata_sym, COFF_REL_ADDR32NB)
+                }
+            }
+            fi += 1
+        }
+        pass += 1
+    }
+
+    var s_size: [8]i64
+    var s_nrel: [8]i64
+    var s_chars: [8]i64
+    var s_hasraw: [8]i64
+    var s_rawptr: [8]i64
+    var s_relptr: [8]i64
+    var ord: i64 = 1
+    while ord <= sec_count {
+        let k = s_kind[ord]
+        if k == 1 {
+            s_size[ord] = text_data.len; s_nrel[ord] = text_rel.len / 10
+            s_chars[ord] = COFF_SCN_TEXT; s_hasraw[ord] = 1
+        } else if k == 2 {
+            s_size[ord] = rdata_data.len; s_nrel[ord] = rdata_rel.len / 10
+            s_chars[ord] = COFF_SCN_RDATA; s_hasraw[ord] = 1
+        } else if k == 3 {
+            s_size[ord] = data_data.len; s_nrel[ord] = data_rel.len / 10
+            s_chars[ord] = COFF_SCN_DATA; s_hasraw[ord] = 1
+        } else if k == 4 {
+            s_size[ord] = g_bss_size; s_nrel[ord] = 0
+            s_chars[ord] = COFF_SCN_BSS; s_hasraw[ord] = 0
+        } else if k == 5 {
+            s_size[ord] = xdata.len; s_nrel[ord] = 0
+            s_chars[ord] = COFF_SCN_UW; s_hasraw[ord] = 1
+        } else {
+            s_size[ord] = pdata.len; s_nrel[ord] = pdata_rel.len / 10
+            s_chars[ord] = COFF_SCN_UW; s_hasraw[ord] = 1
+        }
+        if s_nrel[ord] >= 65535 { s_chars[ord] = s_chars[ord] | COFF_SCN_NRELOC_OVFL }
+        ord += 1
+    }
+    var cur: i64 = 20 + sec_count * 40
+    ord = 1
+    while ord <= sec_count {
+        if s_hasraw[ord] != 0 && s_size[ord] > 0 {
+            cur = align_up(cur, 16)
+            s_rawptr[ord] = cur
+            cur += s_size[ord]
+        } else {
+            s_rawptr[ord] = 0
+        }
+        if s_nrel[ord] > 0 {
+            cur = align_up(cur, 4)
+            s_relptr[ord] = cur
+            cur += coff_rel_block_len(s_nrel[ord])
+        } else {
+            s_relptr[ord] = 0
+        }
+        ord += 1
+    }
+    let symtab_off = align_up(cur, 4)
+
+    var sym: Buf
+    buf_init(&sym, sym_next * 18 + 64)
+    var str: Buf
+    buf_init(&str, 4096)
+    buf_u32(&str, 4)
+    coff_sec_symbol(&sym, ".text", sec_text, text_data.len, text_rel.len / 10)
+    if sec_rdata > 0 { coff_sec_symbol(&sym, ".rdata", sec_rdata, rdata_data.len, rdata_rel.len / 10) }
+    if sec_data > 0  { coff_sec_symbol(&sym, ".data",  sec_data,  data_data.len,  data_rel.len / 10) }
+    if sec_bss > 0   { coff_sec_symbol(&sym, ".bss",   sec_bss,   g_bss_size,    0) }
+    if sec_xdata > 0 { coff_sec_symbol(&sym, ".xdata", sec_xdata, xdata.len,     0) }
+    if sec_pdata > 0 { coff_sec_symbol(&sym, ".pdata", sec_pdata, pdata.len,     pdata_rel.len / 10) }
+    fi = 0
+    while fi < g_func_cnt {
+        if fn_sym[fi] >= 0 {
+            let f = &g_funcs[fi]
+            var sclass: i64 = 3
+            if f.is_exported != 0 { sclass = 2 }
+            coff_sym_entry(&sym, &str, f.name_ptr, f.name_len, f.code_off, sec_text, 0x20, sclass)
+        }
+        fi += 1
+    }
+    gi = 0
+    while gi < g_global_cnt {
+        if gl_sym[gi] >= 0 {
+            let g = &g_globals[gi]
+            var gsec = sec_bss
+            var gval = g.bss_off
+            if g.has_init != 0 { gsec = sec_data; gval = g.data_off }
+            coff_sym_entry(&sym, &str, g.name_ptr, g.name_len, gval, gsec, 0, 3)
+        }
+        gi += 1
+    }
+    u = 0
+    while u < ext_u_cnt {
+        let name = ext_u_name[u]
+        coff_sym_entry(&sym, &str, name, cstr_len(name), 0, 0, 0x20, 2)
+        u += 1
+    }
+    if sym.len != sym_next * 18 {
+        die_msg("COFF64: internal symbol table size mismatch")
+    }
+    buf_patch32(&str, 0, str.len)
+
+    let total = symtab_off + sym.len + str.len + 16
+    var out: Buf
+    buf_init(&out, total)
+    buf_u16(&out, COFF_MACHINE_AMD64)
+    buf_u16(&out, sec_count)
+    buf_u32(&out, 0)
+    buf_u32(&out, symtab_off)
+    buf_u32(&out, sym_next)
+    buf_u16(&out, 0)
+    buf_u16(&out, 0)
+    ord = 1
+    while ord <= sec_count {
+        coff_write_shdr(&out, coff_kind_name(s_kind[ord]), s_size[ord], s_rawptr[ord], s_relptr[ord], coff_nrel_hdr(s_nrel[ord]), s_chars[ord])
+        ord += 1
+    }
+    ord = 1
+    while ord <= sec_count {
+        let k = s_kind[ord]
+        if s_hasraw[ord] != 0 && s_size[ord] > 0 {
+            if out.len < s_rawptr[ord] { buf_zeros(&out, s_rawptr[ord] - out.len) }
+            if k == 1 {
+                buf_bytes(&out, text_data.data, text_data.len)
+            } else if k == 2 {
+                buf_bytes(&out, rdata_data.data, rdata_data.len)
+            } else if k == 3 {
+                buf_bytes(&out, data_data.data, data_data.len)
+            } else if k == 5 {
+                buf_bytes(&out, xdata.data, xdata.len)
+            } else {
+                buf_bytes(&out, pdata.data, pdata.len)
+            }
+        }
+        if s_nrel[ord] > 0 {
+            if out.len < s_relptr[ord] { buf_zeros(&out, s_relptr[ord] - out.len) }
+            if k == 1 {
+                coff_write_rel_block(&out, &text_rel, s_nrel[ord])
+            } else if k == 2 {
+                coff_write_rel_block(&out, &rdata_rel, s_nrel[ord])
+            } else if k == 3 {
+                coff_write_rel_block(&out, &data_rel, s_nrel[ord])
+            } else {
+                coff_write_rel_block(&out, &pdata_rel, s_nrel[ord])
+            }
+        }
+        ord += 1
+    }
+    if out.len < symtab_off { buf_zeros(&out, symtab_off - out.len) }
+    buf_bytes(&out, sym.data, sym.len)
+    buf_bytes(&out, str.data, str.len)
+    write_file_buf(out_path, &out, MODE_FILE)
+}
