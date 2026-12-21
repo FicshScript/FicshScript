@@ -19,6 +19,62 @@ import x64.enc_simd_atomic
 import x64.helpers as x64_helpers
 import x64.trampolines as x64_trampolines
 
+// A lane read can use the allocated vector or its existing spill slot.
+// Only the upper half needs an extraction before selecting the scalar.
+fn x64_extract_ymm_lane(inst: *IRInst) {
+    let src = g_ra_reg[inst.a]
+    let dst = g_ra_reg[inst.dst]
+    let lane = inst.imm
+    if inst.tid == TID_I32X8 {
+        var r = dst
+        if r < 0 { r = REG_RAX }
+        if src < 0 {
+            enc_load32_s(r, REG_RBP, g_ra_spill[inst.a] + 4 * lane)
+        } else {
+            var x = src
+            if lane >= 4 {
+                g_x64_xmm0_v = -1
+                enc_vextractf128(0, src, 1)
+                x = 0
+            }
+            if (lane & 3) == 0 { enc_vex_rrr(0x11, 0x7E, 0, 0, x, 0, r) } // vmovd
+            else {
+                enc_vex_rrr(0x31, 0x16, 0, 0, x, 0, r) // vpextrd
+                buf_u8(&g_code, lane & 3)
+            }
+            enc_sext32(r, r)
+        }
+        if dst < 0 { store_gpr_from(inst.dst, r) }
+        return
+    }
+    let dbl = g_types[inst.tid].kind == TypeKind.F64x4
+    var out_x = dst
+    if out_x < 0 { out_x = 0; g_x64_xmm0_v = -1 }
+    if src < 0 {
+        let off = g_ra_spill[inst.a]
+        if dbl { enc_load_f64(out_x, REG_RBP, off + 8 * lane) }
+        else { enc_load_f32(out_x, REG_RBP, off + 4 * lane) }
+    } else {
+        var x = src
+        var half = 4
+        if dbl { half = 2 }
+        if lane >= half {
+            enc_vextractf128(out_x, src, 1)
+            x = out_x
+        }
+        let idx = lane & (half - 1)
+        if idx == 0 {
+            if out_x != x { enc_vex_rrr(0x10, 0x28, 0, 0, out_x, 0, x) }
+        } else if dbl {
+            enc_vex_rrr(0x11, 0x15, 0, 0, out_x, x, x) // vunpckhpd
+        } else {
+            enc_vex_rrr(0x11, 0x70, 0, 0, out_x, 0, x) // vpshufd
+            buf_u8(&g_code, idx)
+        }
+    }
+    if dst < 0 { store_xmm_from(inst.dst, out_x) }
+}
+
 fn x64_emit_scalar_fp_op(inst: *IRInst, op: i64, start: i64, cnt: i64, i_in: i64) -> i64 {
     var i = i_in
     // --- Scalar Float (f32 / f64 via SSE2, In-Place 2-Address Coalesced) ---
@@ -202,7 +258,10 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
     if op == IROp.VSplat {
         var out_x: i64 = 0
         if inst.dst >= 0 && g_ra_reg[inst.dst] >= 0 { out_x = g_ra_reg[inst.dst] }
-        if inst.tid == TID_F32X8 {
+        if g_types[inst.tid].kind == TypeKind.F64x4 {
+            let xa = load_xmm(inst.a, 0)
+            enc_vex256_rrr(0x21, 0x19, out_x, 0, xa) // vbroadcastsd ymm, xmm
+        } else if inst.tid == TID_F32X8 {
             let xa = load_xmm(inst.a, 0)
             enc_vex256_rrr(0x21, 0x18, out_x, 0, xa) // vbroadcastss ymm, xmm
         } else if inst.tid == TID_I32X8 {
@@ -247,27 +306,27 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
     }
     if (op >= IROp.VAdd && op <= IROp.VXor) || op == IROp.VMinU8 {
         let dx = g_ra_reg[inst.dst]
-        // Opt-In 256-bit AVX2 3-address VEX path (f32x8 / i32x8, x86-64-v3 / native AVX2 ONLY)
+        // Opt-In 256-bit AVX2 3-address VEX path (f32x8 / f64x4 / i32x8, x86-64-v3 / native AVX2 ONLY)
         if type_is_avx2(inst.tid) {
             var out_y: i64 = 0
             if dx >= 0 { out_y = dx }
             let ya = load_xmm(inst.a, 0)
+            let fp = 0x10 + ((g_types[inst.tid].kind == TypeKind.F64x4) as i64)
             if op == IROp.VSqrt {
-                enc_vex256_rrr(0x10, 0x51, out_y, 0, ya) // vsqrtps
+                enc_vex256_rrr(fp, 0x51, out_y, 0, ya) // vsqrtps/pd
             } else {
-                let yb = load_xmm(inst.b, 1)
-                if op == IROp.VAnd      { enc_vex256_rrr(0x10, 0x54, out_y, ya, yb) }
-                else if op == IROp.VOr  { enc_vex256_rrr(0x10, 0x56, out_y, ya, yb) }
-                else if op == IROp.VXor { enc_vex256_rrr(0x10, 0x57, out_y, ya, yb) }
-                else if inst.tid == TID_F32X8 {
-                    if op == IROp.VAdd      { enc_vex256_rrr(0x10, 0x58, out_y, ya, yb) } // vaddps
-                    else if op == IROp.VSub { enc_vex256_rrr(0x10, 0x5C, out_y, ya, yb) } // vsubps
-                    else if op == IROp.VMul { enc_vex256_rrr(0x10, 0x59, out_y, ya, yb) } // vmulps
-                    else                    { enc_vex256_rrr(0x10, 0x5E, out_y, ya, yb) } // vdivps
+                if op == IROp.VAnd      { emit_ymm_binary(0x10, 0x54, out_y, ya, inst.b) }
+                else if op == IROp.VOr  { emit_ymm_binary(0x10, 0x56, out_y, ya, inst.b) }
+                else if op == IROp.VXor { emit_ymm_binary(0x10, 0x57, out_y, ya, inst.b) }
+                else if simd_is_float(inst.tid) {
+                    if op == IROp.VAdd      { emit_ymm_binary(fp, 0x58, out_y, ya, inst.b) } // vaddps/pd
+                    else if op == IROp.VSub { emit_ymm_binary(fp, 0x5C, out_y, ya, inst.b) } // vsubps/pd
+                    else if op == IROp.VMul { emit_ymm_binary(fp, 0x59, out_y, ya, inst.b) } // vmulps/pd
+                    else                    { emit_ymm_binary(fp, 0x5E, out_y, ya, inst.b) } // vdivps/pd
                 } else {
-                    if op == IROp.VAdd      { enc_vex256_rrr(0x11, 0xFE, out_y, ya, yb) } // vpaddd
-                    else if op == IROp.VSub { enc_vex256_rrr(0x11, 0xFA, out_y, ya, yb) } // vpsubd
-                    else                    { enc_vex256_rrr(0x21, 0x40, out_y, ya, yb) } // vpmulld
+                    if op == IROp.VAdd      { emit_ymm_binary(0x11, 0xFE, out_y, ya, inst.b) } // vpaddd
+                    else if op == IROp.VSub { emit_ymm_binary(0x11, 0xFA, out_y, ya, inst.b) } // vpsubd
+                    else                    { emit_ymm_binary(0x21, 0x40, out_y, ya, inst.b) } // vpmulld
                 }
             }
             if dx < 0 { store_xmm_from(inst.dst, out_y) }
@@ -513,18 +572,12 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
             if dr < 0 { store_gpr_from(inst.dst, out_r) }
             return true
         }
+        if type_is_avx2(inst.tid) {
+            x64_extract_ymm_lane(inst)
+            return true
+        }
         load_xmm_into(inst.a, 0)
-        if inst.tid == TID_F32X8 {
-            if lane >= 4 { enc_vextractf128(0, 0, 1) }
-            if (lane & 3) > 0 { enc_pshufd(0, 0, lane & 3) }
-            store_xmm_from(inst.dst, 0)
-        } else if inst.tid == TID_I32X8 {
-            if lane >= 4 { enc_vextractf128(0, 0, 1) }
-            if (lane & 3) > 0 { enc_pshufd(0, 0, lane & 3) }
-            enc_movd_gpr_xmm(REG_RAX, 0)
-            enc_sext32(REG_RAX, REG_RAX)
-            store_gpr_from(inst.dst, REG_RAX)
-        } else if inst.tid == TID_F32X4 {
+        if inst.tid == TID_F32X4 {
             if lane > 0 { enc_pshufd(0, 0, lane & 3) }
             store_xmm_from(inst.dst, 0)
         } else if inst.tid == TID_F64X2 {
@@ -551,7 +604,13 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
     }
     if op == IROp.VHAdd {
         load_xmm_into(inst.a, 0)
-        if inst.tid == TID_F32X8 {
+        if g_types[inst.tid].kind == TypeKind.F64x4 {
+            enc_vextractf128(1, 0, 1)
+            enc_vex_rrr(0x11, 0x58, 0, 0, 0, 0, 1) // vaddpd: (x0+x2, x1+x3)
+            enc_vex_rrr(0x11, 0x15, 0, 0, 1, 0, 0) // vunpckhpd
+            enc_vex_rrr(0x13, 0x58, 0, 0, 0, 0, 1) // vaddsd
+            store_xmm_from(inst.dst, 0)
+        } else if inst.tid == TID_F32X8 {
             enc_vextractf128(1, 0, 1)      // xmm1 = high 4 f32 lanes
             enc_sse_rr(0, 0x58, 0, 1)      // addps xmm0, xmm1
             enc_movhlps(1, 0)
@@ -682,48 +741,30 @@ fn x64_emit_simd_op(inst: *IRInst, op: i64, is_frameless_leaf: bool) -> bool {
         return true
     }
     if op == IROp.VFma {
-        // FMA3 (x86-64-v3+): dst = a * b + aux -> direct in-place vfmadd231 / vfmadd213
+        // 231 accumulates into c. Keep a and b intact until the instruction
+        // even when the allocator assigns a dying input to the destination.
+        let a = load_xmm(inst.a, 1)
+        let b = load_xmm(inst.b, 2)
         let dr = g_ra_reg[inst.dst]
-        let ar = g_ra_reg[inst.a]
-        let br = g_ra_reg[inst.b]
         let cr = g_ra_reg[inst.aux]
-        var fma_op: i64 = 0
-        var fd: i64 = 0
-        var fv: i64 = 1
-        var fm: i64 = 2
-        if dr >= 0 && ar >= 0 && br >= 0 && cr >= 0 {
-            if dr == cr && dr != ar && dr != br {
-                fma_op = 0xB8 // vfmadd231: dr = ar * br + dr (zero moves)
-                fd = dr; fv = ar; fm = br
-            } else if dr == ar && dr != br && dr != cr {
-                fma_op = 0xA8 // vfmadd213: dr = dr * br + cr (zero moves)
-                fd = dr; fv = br; fm = cr
-            } else if dr == br && dr != ar && dr != cr {
-                fma_op = 0xA8 // vfmadd213: dr = dr * ar + cr (zero moves)
-                fd = dr; fv = ar; fm = cr
-            } else if dr != ar && dr != br && dr != cr {
-                if inst.tid == TID_F32X8 { enc_vmovaps256_rr(dr, ar) }
-                else                     { enc_movaps_rr(dr, ar) }
-                fma_op = 0xA8 // vfmadd213: dr = dr * br + cr
-                fd = dr; fv = br; fm = cr
-            }
-        }
-        if fma_op != 0 {
-            if inst.tid == TID_F32X8      { enc_vex256_rrr(0x21, fma_op, fd, fv, fm) }
-            else if inst.tid == TID_F32   { enc_vex_fma213(fma_op + 1, 0, fd, fv, fm) }
-            else if inst.tid == TID_F64   { enc_vex_fma213(fma_op + 1, 1, fd, fv, fm) }
-            else if inst.tid == TID_F32X4 { enc_vex_fma213(fma_op, 0, fd, fv, fm) }
-            else                          { enc_vex_fma213(fma_op, 1, fd, fv, fm) }
+        let w = (inst.tid == TID_F64 || inst.tid == TID_F64X2 || g_types[inst.tid].kind == TypeKind.F64x4) as i64
+        let l = type_is_avx2(inst.tid) as i64
+        let scalar = type_is_float(inst.tid) as i64
+        var code = 0xB8 + scalar
+        if inst.imm == VFMA_NEG_ADD { code = 0xBC }
+        else if inst.imm == VFMA_SUB { code = 0xBA }
+        if dr >= 0 && dr != cr && (dr == a || dr == b) && inst.imm == VFMA_ADD {
+            // 213 avoids a copy for an ordinary FMA coalesced with a multiplicand.
+            let c = load_xmm(inst.aux, 0)
+            var other = b
+            if dr == b { other = a }
+            enc_vex_rrr(0x21, 0xA8 + scalar, w, l, dr, other, c)
         } else {
-            load_xmm_into(inst.a, 0)
-            load_xmm_into(inst.b, 1)
-            load_xmm_into(inst.aux, 2)
-            if inst.tid == TID_F32X8      { enc_vex256_rrr(0x21, 0xA8, 0, 1, 2) }
-            else if inst.tid == TID_F32   { enc_vex_fma213(0xA9, 0, 0, 1, 2) }
-            else if inst.tid == TID_F64   { enc_vex_fma213(0xA9, 1, 0, 1, 2) }
-            else if inst.tid == TID_F32X4 { enc_vex_fma213(0xA8, 0, 0, 1, 2) }
-            else                          { enc_vex_fma213(0xA8, 1, 0, 1, 2) }
-            store_xmm_from(inst.dst, 0)
+            var dst = dr
+            if dr < 0 || (dr != cr && (dr == a || dr == b)) { dst = 0 }
+            if dst != cr { load_xmm_into(inst.aux, dst) }
+            enc_vex_rrr(0x21, code, w, l, dst, a, b)
+            if dst != dr { store_xmm_from(inst.dst, dst) }
         }
         return true
     }

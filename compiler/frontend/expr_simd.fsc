@@ -1,0 +1,389 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import core.config
+import core.mem_io
+import core.diag_sink
+import ir.types
+import lex.lexer
+import ir.ir_defs
+import ir.ir_builder
+import frontend.modules
+import frontend.attrs_types
+import frontend.const_eval
+import frontend.expr_core
+import frontend.archetype
+
+// Expose the exact eight scalar addresses to the normal audit, stack-object,
+// provenance, initialization and race passes. A destinationless Load is a
+// check-only read, consumed by instrumentation before optimization. Only the
+// following VGatherI32 performs any data access. Fast/off need no lane IR.
+fn simd_gather_checks(base: i64, indices: i64, scale: i64) {
+    if g_mem_mode < 2 { return }
+    let factor = emit_const_i(scale, TID_I64)
+    for lane in 0..8 {
+        let index = ir_new_vreg(TID_I32)
+        ir_emit(IROp.VExtract, index, indices, -1, lane, TID_I32X8)
+        let extended = emit_cast_if_needed(index, TID_I32, TID_I64)
+        let off = ir_new_vreg(TID_I64)
+        ir_emit(IROp.Mul, off, extended, factor, 0, TID_I64)
+        let addr = ir_new_vreg(TID_PTR_U8)
+        ir_emit(IROp.Add, addr, base, off, 0, TID_PTR_U8)
+        ir_emit(IROp.Load, -1, addr, -1, 0, TID_I32)
+    }
+}
+
+// A method has a receiver type, typed register operands and at most one
+// compile-time integer. Keep source and result types distinct for conversions.
+fn simd_arg(tid: i64, pos: i64) -> i64 {
+    var e: ExprVal
+    lower_rval(&e)
+    if !type_assign_compat(tid, e.tid) { tok_die_at(pos, "wrong SIMD argument type") }
+    return e.vreg
+}
+
+fn simd_const_is_integer() -> bool {
+    return g_const_is_float == 0 &&
+        (g_const_expr_tid < 0 || (g_const_expr_tid != TID_BOOL && type_is_int(g_const_expr_tid)))
+}
+
+fn lower_vector_method(t: i64, mp: *const u8, ml: i64, pos: i64, out: *ExprVal) -> bool {
+    var op: i64 = -1
+    var mode: i64 = 0
+    var first = t
+    var second = t
+    var result = t
+    var immediate = false
+    if t == TID_I32X8 {
+        if str_eq_cstr(mp, ml, "shl_imm") { op = IROp.VShlI }
+        else if str_eq_cstr(mp, ml, "shr_imm") { op = IROp.VShrI }
+        else if str_eq_cstr(mp, ml, "sar_imm") { op = IROp.VSarI }
+        else if str_eq_cstr(mp, ml, "shl64_imm") { op = IROp.VShlQI }
+        else if str_eq_cstr(mp, ml, "shr64_imm") { op = IROp.VShrQI }
+        else if str_eq_cstr(mp, ml, "shl_var") { op = IROp.VShiftVar; mode = VSHIFT_SHL }
+        else if str_eq_cstr(mp, ml, "shr_var") { op = IROp.VShiftVar; mode = VSHIFT_SHR }
+        else if str_eq_cstr(mp, ml, "sar_var") { op = IROp.VShiftVar; mode = VSHIFT_SAR }
+        else if str_eq_cstr(mp, ml, "shl64_var") { op = IROp.VShiftVar; mode = VSHIFT_SHL64 }
+        else if str_eq_cstr(mp, ml, "shr64_var") { op = IROp.VShiftVar; mode = VSHIFT_SHR64 }
+        else if str_eq_cstr(mp, ml, "cmpeq") { op = IROp.VCmpEq32 }
+        else if str_eq_cstr(mp, ml, "cmpgt") { op = IROp.VCmpGt32 }
+        else if str_eq_cstr(mp, ml, "movemask") { op = IROp.VMoveMask32; result = TID_U32; second = TID_VOID }
+        else if str_eq_cstr(mp, ml, "blend_imm") { op = IROp.VBlendI; immediate = true }
+        else if str_eq_cstr(mp, ml, "blendv") { op = IROp.VBlendV }
+        else if str_eq_cstr(mp, ml, "mul_epu32") { op = IROp.VMulEpu32 }
+        else if str_eq_cstr(mp, ml, "pmulhuw") { op = IROp.VMulHiU16 }
+        else if str_eq_cstr(mp, ml, "unpacklo32") { op = IROp.VUnpackLo32 }
+        else if str_eq_cstr(mp, ml, "unpackhi32") { op = IROp.VUnpackHi32 }
+        else if str_eq_cstr(mp, ml, "pack_i16") { op = IROp.VPackI16 }
+        else if str_eq_cstr(mp, ml, "pack_u16") { op = IROp.VPackU16 }
+        else if str_eq_cstr(mp, ml, "cmpgt_i16") { op = IROp.VCmpGtI16 }
+        else if str_eq_cstr(mp, ml, "add_i16") { op = IROp.VAddI16 }
+        else if str_eq_cstr(mp, ml, "sub_i16") { op = IROp.VSubI16 }
+        else if str_eq_cstr(mp, ml, "cvtepu16") { op = IROp.VExtendU16; first = TID_I32X4; second = TID_VOID }
+        else if str_eq_cstr(mp, ml, "permute64_imm") { op = IROp.VPermute64I; second = TID_VOID; immediate = true }
+        else if str_eq_cstr(mp, ml, "permute32") { op = IROp.VPermute32 }
+        else if str_eq_cstr(mp, ml, "cvtepi8") { op = IROp.VExtendI8; first = TID_U8X16; second = TID_VOID }
+        else if str_eq_cstr(mp, ml, "cvtepu8") { op = IROp.VExtendU8; first = TID_U8X16; second = TID_VOID }
+        else if str_eq_cstr(mp, ml, "gather_i32") {
+            op = IROp.VGatherI32; first = type_make_ptr(TID_I32, 1); immediate = true
+        } else if str_eq_cstr(mp, ml, "to_f32") {
+            op = IROp.VConvert; mode = VCVT_FLOAT; result = TID_F32X8; second = TID_VOID
+        } else if str_eq_cstr(mp, ml, "bitcast_f32") {
+            op = IROp.VBitcast; result = TID_F32X8; second = TID_VOID
+        }
+        if (op >= IROp.VShlI && op <= IROp.VSarI) || op == IROp.VShlQI || op == IROp.VShrQI {
+            second = TID_VOID; immediate = true
+        }
+    } else if t == TID_F32X8 {
+        if str_eq_cstr(mp, ml, "bitcast_i32") { op = IROp.VBitcast }
+        else if str_eq_cstr(mp, ml, "to_i32_trunc") { op = IROp.VConvert; mode = VCVT_TRUNC }
+        else if str_eq_cstr(mp, ml, "to_i32_round") { op = IROp.VConvert; mode = VCVT_ROUND }
+        if op >= 0 { result = TID_I32X8; second = TID_VOID }
+    } else if t == TID_F32X4 && str_eq_cstr(mp, ml, "to_f64") {
+        op = IROp.VConvert; mode = VCVT_F32_F64; result = type_f64x4(); second = TID_VOID
+    } else if g_types[t].kind == TypeKind.F64x4 && str_eq_cstr(mp, ml, "to_f32") {
+        op = IROp.VConvert; mode = VCVT_F64_F32; result = TID_F32X4; second = TID_VOID
+    } else if t == TID_U8X16 {
+        if str_eq_cstr(mp, ml, "shr_bytes_imm") { op = IROp.VShrBytesI; second = TID_VOID; immediate = true }
+        else if str_eq_cstr(mp, ml, "pack_u8") { op = IROp.VPackU8; first = TID_I32X4; second = TID_I32X4 }
+        else if str_eq_cstr(mp, ml, "blendv") { op = IROp.VBlendV }
+        else if str_eq_cstr(mp, ml, "unpacklo") { op = IROp.VUnpackLo8 }
+        else if str_eq_cstr(mp, ml, "unpackhi") { op = IROp.VUnpackHi8 }
+        else if str_eq_cstr(mp, ml, "movemask") { op = IROp.VMoveMask8; result = TID_U32; second = TID_VOID }
+    }
+    if (t == TID_I32X8 || t == TID_U8X16) && str_eq_cstr(mp, ml, "pshufb") { op = IROp.VShufBytes }
+    if type_is_avx2(t) {
+        var half = TID_I32X4
+        if t == TID_F32X8 { half = TID_F32X4 }
+        else if g_types[t].kind == TypeKind.F64x4 { half = TID_F64X2 }
+        if str_eq_cstr(mp, ml, "lo128") || str_eq_cstr(mp, ml, "hi128") {
+            op = IROp.VExtract128; result = half; second = TID_VOID
+            mode = str_eq_cstr(mp, ml, "hi128") as i64
+        } else if str_eq_cstr(mp, ml, "insert128") {
+            op = IROp.VInsert128; second = half; immediate = true
+        } else if str_eq_cstr(mp, ml, "min") { op = IROp.VMin }
+        else if str_eq_cstr(mp, ml, "max") { op = IROp.VMax }
+    }
+    if op < 0 { return false }
+    if g_cur_exec_domain != 0 || !target_has_vec256() {
+        tok_die_at(pos, "SIMD method requires host x86-64 AVX2 (--cpu=x86-64-v3 or --cpu=native)")
+    }
+    let a = simd_arg(first, pos)
+    var b: i64 = -1
+    var mask: i64 = -1
+    if second != TID_VOID {
+        tok_expect(TokKind.Comma, "expected second SIMD argument")
+        b = simd_arg(second, pos)
+    }
+    if op == IROp.VBlendV {
+        tok_expect(TokKind.Comma, "expected SIMD blend mask")
+        mask = simd_arg(t, pos)
+    }
+    if immediate {
+        tok_expect(TokKind.Comma, "expected SIMD immediate")
+        mode = eval_const_expr()
+        if !simd_const_is_integer() || mode < 0 || mode > 255 {
+            tok_die_at(pos, "SIMD immediate must be a constant integer in 0..255")
+        }
+        if op == IROp.VInsert128 && mode > 1 { tok_die_at(pos, "insert128 lane must be 0 or 1") }
+        if op == IROp.VGatherI32 && mode != 1 && mode != 2 && mode != 4 && mode != 8 {
+            tok_die_at(pos, "gather_i32 scale must be 1, 2, 4 or 8 bytes")
+        }
+    }
+    tok_expect(TokKind.RParen, "expected ')' after SIMD arguments")
+    if op == IROp.VGatherI32 { simd_gather_checks(a, b, mode) }
+    let dst = ir_new_vreg(result)
+    let idx = ir_emit(op, dst, a, b, mode, result)
+    if mask >= 0 { g_ir[idx].aux = mask }
+    out.vreg = dst; out.tid = result; out.is_lval = 0; out.slot_idx = -1
+    return true
+}
+
+
+// Check the existing pointer shape without interning a new const-qualified
+// pointer type for each load from a mutable buffer.
+fn simd_buffer_ok(ptr: i64, elem: i64, write: bool) -> bool {
+    if g_arch_on != 0 { return type_assign_compat(type_make_ptr(elem, (!write) as i64), ptr) }
+    return type_is_ptr(ptr) && type_addr_space(ptr) == AS_HOST &&
+        (!write || (g_types[ptr].flags & 1) == 0) &&
+        (g_types[ptr].inner == elem || g_types[ptr].inner == TID_VOID)
+}
+
+fn simd_element(e: *ExprVal, elem: i64, pos: i64) -> i64 {
+    adapt_lit(e, elem, pos)
+    if !type_is_int(e.tid) && !type_is_float(e.tid) && !(g_arch_on != 0 && arch_is_flex(e.tid)) {
+        tok_die_at(pos, "expected numeric SIMD element")
+    }
+    return emit_cast_if_needed(e.vreg, e.tid, elem)
+}
+
+fn simd_matches_vector(want: i64, got: i64) -> bool {
+    if want == got || (g_arch_on != 0 && arch_is_flex(got)) { return true }
+    // Legacy 128-bit host operations accept reinterpretation of other
+    // 128-bit vectors (K17). Device and wide operands must match exactly.
+    return g_cur_exec_domain == 0 && !type_is_avx2(want) && type_is_simd(got) && !type_is_avx2(got)
+}
+
+fn lower_simd_expr(simd_tid: i64, out: *ExprVal) {
+    let elem_tid = simd_elem_tid(simd_tid)
+    let lanes = simd_lanes(simd_tid)
+
+    if tok_kind() == TokKind.Dot {
+        tok_adv()
+        let meth_pos = g_tok_pos
+        let mt = cur_tok()
+        let mp = mt.ptr
+        let ml = mt.len
+        tok_adv()
+        tok_expect(TokKind.LParen, "expected '(' after SIMD method")
+
+        if lower_vector_method(simd_tid, mp, ml, meth_pos, out) { return }
+        if str_eq_cstr(mp, ml, "splat") {
+            var e: ExprVal
+            let e_pos = g_tok_pos
+            lower_rval(&e)
+            tok_expect(TokKind.RParen, "expected ')'")
+            let sv = simd_element(&e, elem_tid, e_pos)
+            let dst = ir_new_vreg(simd_tid)
+            ir_emit(IROp.VSplat, dst, sv, -1, 0, simd_tid)
+            out.vreg = dst; out.tid = simd_tid; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "load") {
+            var e: ExprVal
+            lower_rval(&e)
+            tok_expect(TokKind.RParen, "expected ')'")
+            let dst = ir_new_vreg(simd_tid)
+            if type_is_avx2(simd_tid) && !simd_buffer_ok(e.tid, elem_tid, false) {
+                tok_die_at(meth_pos, "SIMD load requires a pointer to its element type")
+            }
+            ir_emit(IROp.Load, dst, e.vreg, -1, 0, simd_tid)
+            out.vreg = dst; out.tid = simd_tid; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "store") {
+            var pe: ExprVal
+            lower_rval(&pe)
+            tok_expect(TokKind.Comma, "expected ',' in SIMD store")
+            var ve: ExprVal
+            lower_rval(&ve)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if !simd_matches_vector(simd_tid, ve.tid) {
+                tok_die_at(meth_pos, "SIMD store() value must have the vector type the method is called on")
+            }
+            if type_is_avx2(simd_tid) && !simd_buffer_ok(pe.tid, elem_tid, true) {
+                tok_die_at(meth_pos, "SIMD store requires a mutable pointer to its element type")
+            }
+            ir_emit(IROp.Store, -1, pe.vreg, ve.vreg, 0, simd_tid)
+            out.vreg = -1; out.tid = TID_VOID; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "sqrt") {
+            if type_is_avx2(simd_tid) && !simd_is_float(simd_tid) {
+                tok_die_at(meth_pos, "sqrt requires floating-point lanes")
+            }
+            if g_cur_exec_domain != 0 && simd_tid != TID_F32X4 && simd_tid != TID_F64X2 {
+                tok_die_at(meth_pos, ".sqrt() is only supported on f32x4 and f64x2 in GPU code")
+            }
+            var ve: ExprVal
+            lower_rval(&ve)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if !simd_matches_vector(simd_tid, ve.tid) {
+                tok_die_at(meth_pos, "SIMD sqrt() argument must have the vector type the method is called on")
+            }
+            let dst = ir_new_vreg(simd_tid)
+            ir_emit(IROp.VSqrt, dst, ve.vreg, -1, 0, simd_tid)
+            out.vreg = dst; out.tid = simd_tid; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "hadd") {
+            var ve: ExprVal
+            lower_rval(&ve)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if !simd_matches_vector(simd_tid, ve.tid) {
+                tok_die_at(meth_pos, "SIMD hadd() argument must have the vector type the method is called on")
+            }
+            let dst = ir_new_vreg(elem_tid)
+            ir_emit(IROp.VHAdd, dst, ve.vreg, -1, 0, simd_tid)
+            out.vreg = dst; out.tid = elem_tid; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        var fused: i64 = -1
+        if str_eq_cstr(mp, ml, "fma") { fused = VFMA_ADD }
+        else if str_eq_cstr(mp, ml, "fnmadd") { fused = VFMA_NEG_ADD }
+        else if str_eq_cstr(mp, ml, "fmsub") { fused = VFMA_SUB }
+        if fused >= 0 {
+            if !simd_is_float(simd_tid) { tok_die_at(meth_pos, "SIMD FMA requires floating-point lanes") }
+            if fused != VFMA_ADD && (g_cur_exec_domain != 0 || !target_has_vec256() || !target_has_fma()) {
+                tok_die_at(meth_pos, "fnmadd/fmsub require host x86-64 AVX2 and FMA")
+            }
+            if g_cur_exec_domain == 0 && !target_has_fma() {
+                fe_check_or_defer_host_cpu(meth_pos, meth_pos, 1, "@fma() requires FMA support (--cpu=x86-64-v3 or --cpu=native on an FMA host)")
+            }
+            let va = simd_arg(simd_tid, meth_pos)
+            tok_expect(TokKind.Comma, "expected ',' in fused operation")
+            let vb = simd_arg(simd_tid, meth_pos)
+            tok_expect(TokKind.Comma, "expected ',' in fused operation")
+            let vc = simd_arg(simd_tid, meth_pos)
+            tok_expect(TokKind.RParen, "expected ')'")
+            let dst = ir_new_vreg(simd_tid)
+            let idx = ir_emit(IROp.VFma, dst, va, vb, fused, simd_tid)
+            g_ir[idx].aux = vc
+            out.vreg = dst; out.tid = simd_tid; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "min") {
+            if simd_tid != TID_U8X16 {
+                tok_die_at(meth_pos, ".min() is only valid on u8x16")
+            }
+            var va: ExprVal; lower_rval(&va)
+            tok_expect(TokKind.Comma, "expected ',' in min(a, b)")
+            var vb: ExprVal; lower_rval(&vb)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if va.tid != TID_U8X16 || vb.tid != TID_U8X16 {
+                tok_die_at(meth_pos, "u8x16.min() arguments must be u8x16")
+            }
+            let dst = ir_new_vreg(TID_U8X16)
+            ir_emit(IROp.VMinU8, dst, va.vreg, vb.vreg, 0, TID_U8X16)
+            out.vreg = dst; out.tid = TID_U8X16; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "eq_mask") {
+            if simd_tid != TID_U8X16 {
+                tok_die_at(meth_pos, ".eq_mask() is only valid on u8x16")
+            }
+            var va: ExprVal; lower_rval(&va)
+            tok_expect(TokKind.Comma, "expected ',' in eq_mask(a, b)")
+            var vb: ExprVal; lower_rval(&vb)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if va.tid != TID_U8X16 || vb.tid != TID_U8X16 {
+                tok_die_at(meth_pos, "u8x16.eq_mask() arguments must be u8x16")
+            }
+            let dst = ir_new_vreg(TID_U32)
+            ir_emit(IROp.VEqMask, dst, va.vreg, vb.vreg, 0, TID_U32)
+            out.vreg = dst; out.tid = TID_U32; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        if str_eq_cstr(mp, ml, "eq_mask4") {
+            if simd_tid != TID_U8X16 {
+                tok_die_at(meth_pos, ".eq_mask4() is only valid on u8x16")
+            }
+            var va: ExprVal; lower_rval(&va)
+            tok_expect(TokKind.Comma, "expected ',' in eq_mask4(a, b)")
+            var vb: ExprVal; lower_rval(&vb)
+            tok_expect(TokKind.RParen, "expected ')'")
+            if va.tid != TID_U8X16 || vb.tid != TID_U8X16 {
+                tok_die_at(meth_pos, "u8x16.eq_mask4() arguments must be u8x16")
+            }
+            let dst = ir_new_vreg(TID_U64)
+            ir_emit(IROp.VEqMask, dst, va.vreg, vb.vreg, 1, TID_U64)
+            out.vreg = dst; out.tid = TID_U64; out.is_lval = 0; out.slot_idx = -1
+            return
+        }
+        tok_die_at(meth_pos, "unknown SIMD method")
+    }
+
+    // Constructor: f32x4(a, b, c, d) or f64x2(a, b) or i32x4(a, b, c, d)
+    tok_expect(TokKind.LParen, "expected '(' or '.' after SIMD type")
+    if simd_tid == TID_F64X2 {
+        var e0: ExprVal; lower_rval(&e0)
+        let ev0 = emit_cast_if_needed(e0.vreg, e0.tid, TID_F64)
+        tok_expect(TokKind.Comma, "expected ',' in SIMD constructor")
+        var e1: ExprVal; lower_rval(&e1)
+        let ev1 = emit_cast_if_needed(e1.vreg, e1.tid, TID_F64)
+        tok_expect(TokKind.RParen, "expected ')' closing SIMD constructor")
+        let dst = ir_new_vreg(TID_F64X2)
+        ir_emit(IROp.VInsert, dst, ev0, ev1, 1, TID_F64X2)
+        out.vreg = dst; out.tid = TID_F64X2; out.is_lval = 0; out.slot_idx = -1
+        return
+    }
+    let tmp_slot = fn_add_slot(0u64, simd_tid, 0, 0)
+    g_all_slots[g_cur_slot_base + tmp_slot].addr_taken = 1
+    let base = ir_new_vreg(type_make_ptr(simd_tid, 0))
+    ir_emit(IROp.LeaLocal, base, -1, -1, tmp_slot, type_make_ptr(simd_tid, 0))
+    let esz = type_sizeof(elem_tid)
+    var i: i64 = 0
+    while i < lanes {
+        if i > 0 { tok_expect(TokKind.Comma, "expected ',' in SIMD constructor") }
+        var e: ExprVal
+        let e_pos = g_tok_pos
+        lower_rval(&e)
+        let ev = simd_element(&e, elem_tid, e_pos)
+        var ptr = base
+        if i > 0 {
+            let off = emit_const_i(i * esz, TID_I64)
+            ptr = ir_new_vreg(type_make_ptr(elem_tid, 0))
+            ir_emit(IROp.Add, ptr, base, off, 0, type_make_ptr(elem_tid, 0))
+        }
+        ir_emit(IROp.Store, -1, ptr, ev, 0, elem_tid)
+        i += 1
+    }
+    tok_expect(TokKind.RParen, "expected ')' closing SIMD constructor")
+    let dst = ir_new_vreg(simd_tid)
+    ir_emit(IROp.Load, dst, base, -1, 0, simd_tid)
+    out.vreg = dst; out.tid = simd_tid; out.is_lval = 0; out.slot_idx = -1
+}

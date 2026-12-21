@@ -1,0 +1,132 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import core.config
+import core.mem_io
+import core.diag
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import ra.state as ra_state
+import x64.enc_gpr
+import x64.enc_simd_atomic
+import x64.helpers as x64_helpers
+
+// VEX packed immediate shifts use ModRM.reg as an opcode extension and
+// VEX.vvvv as the destination. Counts are never masked to lane width.
+fn x64_emit_vec_shift(op: i64, dst: i64, src: i64, count: i64) {
+    var code = 0x72
+    var ext = 2
+    var l = 1
+    if op == IROp.VShlQI || op == IROp.VShrQI { code = 0x73 }
+    if op == IROp.VShlI || op == IROp.VShlQI { ext = 6 }
+    if op == IROp.VSarI { ext = 4 }
+    if op == IROp.VShrBytesI { code = 0x73; ext = 3; l = 0 }
+    enc_vex_rrr(0x11, code, 0, l, ext, dst, src)
+    buf_u8(&g_code, count)
+}
+
+// Registers 0 and 1 are always scratch. Functions with destructive masks
+// or three input vectors reserve 2 as well, including under spill pressure.
+fn x64_emit_avx2(inst: *IRInst) {
+    let op = inst.op
+    let reg = g_ra_reg[inst.dst]
+    var dst = reg
+    if dst < 0 { dst = 0 }
+    if op == IROp.VGatherI32 {
+        let base = load_gpr(inst.a, REG_RAX)
+        let index = load_xmm(inst.b, 1)
+        // A dying index can be coalesced with the result. Gather into scratch
+        // in that case, and only overwrite the index after the instruction.
+        if dst == index { dst = 0 }
+        enc_vex256_rrr(0x11, 0x76, 2, 2, 2)
+        enc_vpgatherdd(dst, base, index, inst.imm, 2)
+        store_xmm_from(inst.dst, dst)
+        return
+    }
+    let a = load_xmm(inst.a, 0)
+    let imm = inst.imm
+    if op == IROp.VMoveMask32 || op == IROp.VMoveMask8 {
+        if reg < 0 { dst = REG_RAX }
+        if op == IROp.VMoveMask8 { enc_vex_rrr(0x11, 0xD7, 0, 0, dst, 0, a) }
+        else { enc_vex256_rrr(0x10, 0x50, dst, 0, a) }
+        if reg < 0 { store_gpr_from(inst.dst, dst) }
+        return
+    }
+    if (op >= IROp.VShlI && op <= IROp.VSarI) || op == IROp.VShlQI || op == IROp.VShrQI || op == IROp.VShrBytesI {
+        x64_emit_vec_shift(op, dst, a, imm)
+    } else if op == IROp.VExtendU16 {
+        enc_vex256_rrr(0x21, 0x33, dst, 0, a)
+    } else if op == IROp.VPermute64I {
+        enc_vex_rrr(0x31, 0x00, 1, 1, dst, 0, a)
+        buf_u8(&g_code, imm)
+    } else if op == IROp.VExtendI8 {
+        enc_vex256_rrr(0x21, 0x21, dst, 0, a)
+    } else if op == IROp.VExtendU8 {
+        enc_vex256_rrr(0x21, 0x31, dst, 0, a)
+    } else if op == IROp.VBitcast {
+        enc_vmovaps256_rr(dst, a)
+    } else if op == IROp.VConvert && (imm == VCVT_F32_F64 || imm == VCVT_F64_F32) {
+        // Both require VEX.L=1. The narrow operand is XMM (source or destination).
+        let pp = (imm == VCVT_F64_F32) as i64
+        enc_vex256_rrr(0x10 + pp, 0x5A, dst, 0, a)
+    } else if op == IROp.VConvert {
+        var prefix = 0x10 // vcvtdq2ps
+        if imm == VCVT_TRUNC { prefix = 0x12 }
+        if imm == VCVT_ROUND { prefix = 0x11 }
+        enc_vex256_rrr(prefix, 0x5B, dst, 0, a)
+    } else if op == IROp.VExtract128 {
+        if imm == 1 { enc_vextractf128(dst, a, 1) }
+        else if dst != a { enc_vex_rrr(0x10, 0x28, 0, 0, dst, 0, a) }
+    } else if op == IROp.VPackU16 { emit_ymm_binary(0x21, 0x2B, dst, a, inst.b) }
+    else if op == IROp.VCmpGtI16 { emit_ymm_binary(0x11, 0x65, dst, a, inst.b) }
+    else if op == IROp.VAddI16 { emit_ymm_binary(0x11, 0xFD, dst, a, inst.b) }
+    else if op == IROp.VSubI16 { emit_ymm_binary(0x11, 0xF9, dst, a, inst.b) }
+    else if op == IROp.VCmpEq32 { emit_ymm_binary(0x11, 0x76, dst, a, inst.b) }
+    else if op == IROp.VCmpGt32 { emit_ymm_binary(0x11, 0x66, dst, a, inst.b) }
+    else {
+        let b = load_xmm(inst.b, 1)
+        if op == IROp.VPackU8 { enc_vex_rrr(0x11, 0x67, 0, 0, dst, a, b) }
+        else if op == IROp.VUnpackLo8 { enc_vex_rrr(0x11, 0x60, 0, 0, dst, a, b) }
+        else if op == IROp.VUnpackHi8 { enc_vex_rrr(0x11, 0x68, 0, 0, dst, a, b) }
+        else if op == IROp.VPermute32 {
+            // VPERMD encodes indices in VEX.vvvv and the data as r/m.
+            enc_vex256_rrr(0x21, 0x36, dst, b, a)
+        } else if op == IROp.VShiftVar {
+            var code = 0x45
+            if imm == VSHIFT_SHL || imm == VSHIFT_SHL64 { code = 0x47 }
+            if imm == VSHIFT_SAR { code = 0x46 }
+            enc_vex_rrr(0x21, code, (imm >= VSHIFT_SHL64) as i64, 1, dst, a, b)
+        } else if op == IROp.VMulEpu32 { enc_vex256_rrr(0x11, 0xF4, dst, a, b) }
+        else if op == IROp.VMulHiU16 { enc_vex256_rrr(0x11, 0xE4, dst, a, b) }
+        else if op == IROp.VUnpackLo32 { enc_vex256_rrr(0x11, 0x62, dst, a, b) }
+        else if op == IROp.VUnpackHi32 { enc_vex256_rrr(0x11, 0x6A, dst, a, b) }
+        else if op == IROp.VPackI16 { enc_vex256_rrr(0x11, 0x6B, dst, a, b) }
+        else if op == IROp.VShufBytes {
+            enc_vex_rrr(0x21, 0x00, 0, type_is_avx2(inst.tid) as i64, dst, a, b)
+        } else if op == IROp.VMin || op == IROp.VMax {
+            let max_op = (op == IROp.VMax) as i64
+            if inst.tid == TID_I32X8 { enc_vex256_rrr(0x21, 0x39 + max_op * 4, dst, a, b) }
+            else {
+                // Ordered hardware semantics select the second operand on ties and NaNs.
+                let pp = (g_types[inst.tid].kind == TypeKind.F64x4) as i64
+                enc_vex256_rrr(0x10 + pp, 0x5D + max_op * 2, dst, a, b)
+            }
+        } else if op == IROp.VBlendI {
+            enc_vex256_rrr(0x31, 0x02, dst, a, b)
+            buf_u8(&g_code, imm)
+        } else if op == IROp.VBlendV {
+            let mask = load_xmm(inst.aux, 2)
+            enc_vex_rrr(0x31, 0x4C, 0, type_is_avx2(inst.tid) as i64, dst, a, b)
+            buf_u8(&g_code, mask << 4)
+        } else if op == IROp.VInsert128 {
+            enc_vex256_rrr(0x31, 0x18, dst, a, b)
+            buf_u8(&g_code, imm)
+        } else { die_msg("unhandled AVX2 operation") }
+    }
+    if reg < 0 { store_xmm_from(inst.dst, dst) }
+}
