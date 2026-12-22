@@ -84,6 +84,7 @@ struct SpvEmitCtx {
     lds_var: i64,
     lds_slot_off: *i64,
     lds_var64: i64,
+    lds_var128: i64,
     lds_block: i64,
     orders_global: i64,
     i64_atom_glob: i64,
@@ -2280,6 +2281,81 @@ fn spv_wg_store(ctx: *SpvEmitCtx, ptr: i64, val: i64) {
     }
 }
 
+fn spv_vreg_align16(ctx: *SpvEmitCtx, v: i64, depth: i64) -> i64 {
+    if v < 0 || v >= ctx.vc || depth <= 0 { return 1 }
+    if ctx.vloc_is_local[v] != 0u8 && ctx.vloc_dyn_cnt[v] == 0u8 {
+        let sl = ctx.vloc_slot[v]
+        if sl >= 0 && sl < ctx.scnt && g_all_slots[ctx.sstart + sl].is_shared != 0 {
+            let total = ctx.lds_slot_off[sl] + ctx.vloc_off[v]
+            if (total & 15) == 0 { return 16 }
+            if (total & 7) == 0 { return 8 }
+            if (total & 3) == 0 { return 4 }
+            return 1
+        }
+    }
+    let start = g_funcs[ctx.fi].ir_start
+    let cnt = g_funcs[ctx.fi].ir_count
+    var k: i64 = 0
+    while k < cnt {
+        let ins = &g_ir[start + k]
+        if ins.dst == v {
+            let op = ins.op
+            if op == IROp.ConstI {
+                if (ins.imm & 15) == 0 { return 16 }
+                if (ins.imm & 7) == 0 { return 8 }
+                if (ins.imm & 3) == 0 { return 4 }
+                if (ins.imm & 1) == 0 { return 2 }
+                return 1
+            }
+            if op == IROp.Mov || op == IROp.Cast { return spv_vreg_align16(ctx, ins.a, depth - 1) }
+            if op == IROp.Add || op == IROp.Sub {
+                let aa = spv_vreg_align16(ctx, ins.a, depth - 1)
+                let ab = spv_vreg_align16(ctx, ins.b, depth - 1)
+                if aa < ab { return aa }
+                return ab
+            }
+            if op == IROp.Mul {
+                let p = spv_vreg_align16(ctx, ins.a, depth - 1) * spv_vreg_align16(ctx, ins.b, depth - 1)
+                if p >= 16 { return 16 }
+                return p
+            }
+            if op == IROp.Shl {
+                var sh: i64 = 0
+                if spv_u64_const_val(ctx, ins.b, &sh) && sh >= 0 {
+                    if sh >= 4 { return 16 }
+                    let p = spv_vreg_align16(ctx, ins.a, depth - 1) << sh
+                    if p >= 16 { return 16 }
+                    return p
+                }
+            }
+            if (op == IROp.LeaLocal || op == IROp.GpuLeaShared) && ins.imm >= 0 && ins.imm < ctx.scnt && g_all_slots[ctx.sstart + ins.imm].is_shared != 0 {
+                let off = ctx.lds_slot_off[ins.imm]
+                if (off & 15) == 0 { return 16 }
+                if (off & 7) == 0 { return 8 }
+                if (off & 3) == 0 { return 4 }
+            }
+            return 1
+        }
+        k += 1
+    }
+    return 1
+}
+
+fn spv_shared_v128_ptr(ctx: *SpvEmitCtx, addr_u64_id: i64) -> i64 {
+    let m = ctx.m
+    let tc = ctx.tc
+    let u32_t = spv_ty_u32(tc)
+    let off32 = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_fndef, SPV_OP_U_CONVERT, u32_t, off32, addr_u64_id)
+    let qidx = spv_alloc_id(m)
+    spv_emit_op4(&m.sec_fndef, SPV_OP_SHIFT_RIGHT_LOGICAL, u32_t, qidx, off32, spv_const_u32(tc, 4))
+    let u4 = spv_ty(tc, TID_U32X4, 0)
+    let pid = spv_alloc_id(m)
+    spv_emit_op5(&m.sec_fndef, SPV_OP_ACCESS_CHAIN, spv_ptr_ty(tc, SPV_SC_WORKGROUP, u4), pid,
+        ctx.lds_var128, spv_const_u32(tc, 0), qidx)
+    return pid
+}
+
 fn spv_load_shared(ctx: *SpvEmitCtx, addr_v: i64, val_tid: i64) -> i64 {
     let m = ctx.m
     let tc = ctx.tc
@@ -2288,8 +2364,18 @@ fn spv_load_shared(ctx: *SpvEmitCtx, addr_v: i64, val_tid: i64) -> i64 {
     let addr_id = ctx.vreg_spv[addr_v]
     let sz = type_sizeof(val_tid)
     if sz == 16 && spv_simd128_words_ok(val_tid) {
-        // 128-bit vector: four words, rebuilt as a uvec4 and reinterpreted (vec4, ivec4, dvec2)
         let u4 = spv_ty(tc, TID_U32X4, 0)
+        if ctx.lds_var128 != 0 && spv_vreg_align16(ctx, addr_v, 8) >= 16 {
+            let p16 = spv_shared_v128_ptr(ctx, addr_id)
+            var uv = spv_alloc_id(m)
+            spv_emit_op5(&m.sec_fndef, SPV_OP_LOAD, u4, uv, p16, SPV_MA_ALIGNED, 16)
+            if val_tid != TID_U32X4 {
+                let r = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, spv_ty(tc, val_tid, 0), r, uv)
+                uv = r
+            }
+            return uv
+        }
+        // 128-bit vector: four words, rebuilt as a uvec4 and reinterpreted (vec4, ivec4, dvec2)
         var w: [4]i64
         var j: i64 = 0
         while j < 4 {
@@ -2360,6 +2446,11 @@ fn spv_store_shared(ctx: *SpvEmitCtx, addr_v: i64, val_v: i64, val_tid: i64) {
         var uv = v_id
         if val_tid != TID_U32X4 {
             uv = spv_alloc_id(m); spv_emit_op3(&m.sec_fndef, SPV_OP_BITCAST, u4, uv, v_id)
+        }
+        if ctx.lds_var128 != 0 && spv_vreg_align16(ctx, addr_v, 8) >= 16 {
+            let p16 = spv_shared_v128_ptr(ctx, addr_id)
+            spv_emit_op4(&m.sec_fndef, SPV_OP_STORE, p16, uv, SPV_MA_ALIGNED, 16)
+            return
         }
         var j: i64 = 0
         while j < 4 {
@@ -3822,6 +3913,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
     var has_traps: i64 = 0
     var has_wg_barrier: i64 = 0
     var lds_need64: i64 = 0
+    var lds_need_v128: i64 = 0
     var orders_global: i64 = 0
     var user_ballot: i64 = 0
     var tk: i64 = 0
@@ -3829,6 +3921,9 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         let ti = &g_ir[start + tk]
         if ti.op == IROp.GpuAtomicAS && ((ti.imm >> 16) & 15) == AS_SHARED && type_sizeof(ti.tid) == 8 {
             lds_need64 = 1
+        }
+        if (ti.op == IROp.GpuLoadAS || ti.op == IROp.GpuStoreAS) && (ti.imm & 15) == AS_SHARED && type_sizeof(ti.tid) == 16 && vk_ver >= 12 {
+            lds_need_v128 = 1
         }
         if ti.op == IROp.GpuBarrier && (ti.imm & 15) == GPU_SCOPE_WORKGROUP {
             has_wg_barrier = 1
@@ -3864,6 +3959,7 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
     ctx.lds_var = 0
     ctx.lds_slot_off = mmap_alloc_buf(scnt + 4, sizeof(i64)) as *i64
     ctx.lds_var64 = 0
+    ctx.lds_var128 = 0
     ctx.lds_block = 0
     ctx.orders_global = orders_global
     ctx.i64_atom_glob = 0
@@ -4064,24 +4160,25 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         if sl.is_shared != 0 {
             var al = type_alignof(sl.type_id)
             if al < 4 { al = 4 }
+            if lds_need_v128 != 0 && al < 16 { al = 16 }
             lds_bytes = align_up(lds_bytes, al)
             ctx.lds_slot_off[si] = lds_bytes
             lds_bytes = align_up(lds_bytes + type_sizeof(sl.type_id), 4)
         }
         si += 1
     }
-    if lds_bytes > 0 && lds_need64 != 0 {
+    if lds_bytes > 0 && lds_need_v128 != 0 {
+        lds_bytes = align_up(lds_bytes, 16)
+    } else if lds_bytes > 0 && lds_need64 != 0 {
         lds_bytes = align_up(lds_bytes, 8)
     }
     let _lds_ok = gpu_lim_check_lds(fi, GPU_LIM_FAM_VULKAN, 0, 0, mod.vk_ver, lds_bytes)
-    if lds_bytes > 0 && lds_need64 != 0 {
-        // 64-bit @shared atomics: SPV_KHR_workgroup_memory_explicit_layout gives two aliased Block views
-        // (u32[] for every other access, u64[] for the 64-bit atomics) of the one Workgroup allocation.
+    if lds_bytes > 0 && (lds_need64 != 0 || lds_need_v128 != 0) {
+        // SPV_KHR_workgroup_memory_explicit_layout gives aliased Block views over one Workgroup allocation.
         if mod.vk_ver < 12 {
-            gpu_ice("SPIR-V backend", fi, "64-bit @shared atomic in a Vulkan 1.0/1.1 module")
+            gpu_ice("SPIR-V backend", fi, "aliased @shared view in a Vulkan 1.0/1.1 module")
         }
         let u32_t = spv_ty_u32(&tc)
-        let u64_t = spv_ty_u64(&tc)
         let arr32 = spv_alloc_id(&mod)
         spv_emit_op3(&mod.sec_types, SPV_OP_TYPE_ARRAY, arr32, u32_t, spv_const_u32(&tc, lds_bytes / 4))
         spv_decorate1(&mod, arr32, SPV_DEC_ARRAY_STRIDE, 4)
@@ -4089,21 +4186,38 @@ fn spv_emit_kernel(fi: i64, vk_ver: i64) {
         spv_emit_op2(&mod.sec_types, SPV_OP_TYPE_STRUCT, blk32, arr32)
         spv_member_decorate1(&mod, blk32, 0, SPV_DEC_OFFSET, 0)
         spv_decorate0(&mod, blk32, SPV_DEC_BLOCK)
-        let arr64 = spv_alloc_id(&mod)
-        spv_emit_op3(&mod.sec_types, SPV_OP_TYPE_ARRAY, arr64, u64_t, spv_const_u32(&tc, lds_bytes / 8))
-        spv_decorate1(&mod, arr64, SPV_DEC_ARRAY_STRIDE, 8)
-        let blk64 = spv_alloc_id(&mod)
-        spv_emit_op2(&mod.sec_types, SPV_OP_TYPE_STRUCT, blk64, arr64)
-        spv_member_decorate1(&mod, blk64, 0, SPV_DEC_OFFSET, 0)
-        spv_decorate0(&mod, blk64, SPV_DEC_BLOCK)
         ctx.lds_var = spv_alloc_id(&mod)
         spv_emit_op3(&mod.sec_types, SPV_OP_VARIABLE, spv_ptr_ty(&tc, SPV_SC_WORKGROUP, blk32), ctx.lds_var, SPV_SC_WORKGROUP)
-        ctx.lds_var64 = spv_alloc_id(&mod)
-        spv_emit_op3(&mod.sec_types, SPV_OP_VARIABLE, spv_ptr_ty(&tc, SPV_SC_WORKGROUP, blk64), ctx.lds_var64, SPV_SC_WORKGROUP)
         spv_decorate0(&mod, ctx.lds_var, SPV_DEC_ALIASED)
-        spv_decorate0(&mod, ctx.lds_var64, SPV_DEC_ALIASED)
         spv_add_iface_var(&mod, ctx.lds_var, false)
-        spv_add_iface_var(&mod, ctx.lds_var64, false)
+        if lds_need64 != 0 {
+            let u64_t = spv_ty_u64(&tc)
+            let arr64 = spv_alloc_id(&mod)
+            spv_emit_op3(&mod.sec_types, SPV_OP_TYPE_ARRAY, arr64, u64_t, spv_const_u32(&tc, lds_bytes / 8))
+            spv_decorate1(&mod, arr64, SPV_DEC_ARRAY_STRIDE, 8)
+            let blk64 = spv_alloc_id(&mod)
+            spv_emit_op2(&mod.sec_types, SPV_OP_TYPE_STRUCT, blk64, arr64)
+            spv_member_decorate1(&mod, blk64, 0, SPV_DEC_OFFSET, 0)
+            spv_decorate0(&mod, blk64, SPV_DEC_BLOCK)
+            ctx.lds_var64 = spv_alloc_id(&mod)
+            spv_emit_op3(&mod.sec_types, SPV_OP_VARIABLE, spv_ptr_ty(&tc, SPV_SC_WORKGROUP, blk64), ctx.lds_var64, SPV_SC_WORKGROUP)
+            spv_decorate0(&mod, ctx.lds_var64, SPV_DEC_ALIASED)
+            spv_add_iface_var(&mod, ctx.lds_var64, false)
+        }
+        if lds_need_v128 != 0 {
+            let u4_t = spv_ty(&tc, TID_U32X4, 0)
+            let arr128 = spv_alloc_id(&mod)
+            spv_emit_op3(&mod.sec_types, SPV_OP_TYPE_ARRAY, arr128, u4_t, spv_const_u32(&tc, lds_bytes / 16))
+            spv_decorate1(&mod, arr128, SPV_DEC_ARRAY_STRIDE, 16)
+            let blk128 = spv_alloc_id(&mod)
+            spv_emit_op2(&mod.sec_types, SPV_OP_TYPE_STRUCT, blk128, arr128)
+            spv_member_decorate1(&mod, blk128, 0, SPV_DEC_OFFSET, 0)
+            spv_decorate0(&mod, blk128, SPV_DEC_BLOCK)
+            ctx.lds_var128 = spv_alloc_id(&mod)
+            spv_emit_op3(&mod.sec_types, SPV_OP_VARIABLE, spv_ptr_ty(&tc, SPV_SC_WORKGROUP, blk128), ctx.lds_var128, SPV_SC_WORKGROUP)
+            spv_decorate0(&mod, ctx.lds_var128, SPV_DEC_ALIASED)
+            spv_add_iface_var(&mod, ctx.lds_var128, false)
+        }
         ctx.lds_block = 1
     } else if lds_bytes > 0 {
         let lds_words = lds_bytes / 4
