@@ -15,6 +15,7 @@
 #   --offline                same as FICSH_GPU_LIVE=0: never touch a device
 #   FICSH_GPU_REQUIRE=a,b    fail instead of skipping: tools amd nvidia vulkan lavapipe validation
 #   GPU_SIM_JOBS=N           parallelism of the ISA simulators (default: all cores)
+#   GPU_TEST_JOBS=N          parallelism across suite scripts (default: all cores when --offline, 1 when live)
 #   GPU_TESTS_VERBOSE=1      list every skipped step, not just the reasons
 #
 # Exit codes: 0 pass (possibly with skips), 1 a check failed.
@@ -163,29 +164,115 @@ fi
 LOGDIR="$(mktemp -d)"
 trap 'rm -rf "$LOGDIR"' EXIT
 n=${#SUITE[@]}
-i=0
-total_skips=0
-t_all=$(date +%s)
-for e in "${SUITE[@]}"; do
-    i=$((i + 1))
-    name="${e%%:*}"
-    cmd="${e#*:}"
-    t0=$(date +%s)
-    if ! bash -c "$cmd" >"$LOGDIR/$name.log" 2>&1; then
-        echo "  [$i/$n] $name: FAILED"
-        sed -e 's/^/    | /' "$LOGDIR/$name.log" | tail -n 40
-        exit 1
-    fi
-    dt=$(( $(date +%s) - t0 ))
-    skips=$(grep -c '^  skip: ' "$LOGDIR/$name.log" || true)
-    oks=$(grep -c '^  ok: ' "$LOGDIR/$name.log" || true)
-    total_skips=$((total_skips + skips))
-    echo "  [$i/$n] $name: ok (${oks} checks, ${skips} skipped, ${dt}s)"
-    grep '^  skip: ' "$LOGDIR/$name.log" >> "$LOGDIR/all_skips.txt" || true
-    if [ "${GPU_TESTS_VERBOSE:-0}" = 1 ]; then grep '^  skip: ' "$LOGDIR/$name.log" | cut -c1-220; fi
-done
-if [ "$total_skips" -gt 0 ]; then
-    echo "  skipped steps, by reason:"
-    sed -e 's/^.* -- //' "$LOGDIR/all_skips.txt" | sort | uniq -c | sort -rn | sed -e 's/^ *\([0-9]*\) \(.*\)$/    \1 x \2/' | cut -c1-200
+if [ -n "${GPU_TEST_JOBS:-}" ]; then
+    JOBS="$GPU_TEST_JOBS"
+elif [ "${FICSH_GPU_LIVE:-1}" = "0" ]; then
+    JOBS="$(nproc 2>/dev/null || echo 4)"
+else
+    JOBS=1
 fi
-echo "  ok: GPU tests passed in $(( $(date +%s) - t_all ))s (${total_skips} steps skipped)"
+if [ "$JOBS" -lt 1 ] 2>/dev/null; then JOBS=1; fi
+if [ "$JOBS" -eq 1 ]; then
+    i=0
+    total_skips=0
+    t_all=$(date +%s)
+    for e in "${SUITE[@]}"; do
+        i=$((i + 1))
+        name="${e%%:*}"
+        cmd="${e#*:}"
+        t0=$(date +%s)
+        if ! bash -c "$cmd" >"$LOGDIR/$name.log" 2>&1; then
+            echo "  [$i/$n] $name: FAILED"
+            sed -e 's/^/    | /' "$LOGDIR/$name.log" | tail -n 40
+            exit 1
+        fi
+        dt=$(( $(date +%s) - t0 ))
+        skips=$(grep -c '^  skip: ' "$LOGDIR/$name.log" || true)
+        oks=$(grep -c '^  ok: ' "$LOGDIR/$name.log" || true)
+        total_skips=$((total_skips + skips))
+        echo "  [$i/$n] $name: ok (${oks} checks, ${skips} skipped, ${dt}s)"
+        grep '^  skip: ' "$LOGDIR/$name.log" >> "$LOGDIR/all_skips.txt" || true
+        if [ "${GPU_TESTS_VERBOSE:-0}" = 1 ]; then grep '^  skip: ' "$LOGDIR/$name.log" | cut -c1-220; fi
+    done
+    if [ "$total_skips" -gt 0 ]; then
+        echo "  skipped steps, by reason:"
+        sed -e 's/^.* -- //' "$LOGDIR/all_skips.txt" | sort | uniq -c | sort -rn | sed -e 's/^ *\([0-9]*\) \(.*\)$/    \1 x \2/' | cut -c1-200
+    fi
+    echo "  ok: GPU tests passed in $(( $(date +%s) - t_all ))s (${total_skips} steps skipped)"
+else
+    # Keep per-test simulator parallelism modest when many suite scripts run concurrently.
+    if [ -z "${GPU_SIM_JOBS:-}" ]; then export GPU_SIM_JOBS=1; fi
+    printf '%s\n' "${SUITE[@]}" > "$LOGDIR/suite.txt"
+    python3 - "$LOGDIR" "$JOBS" "${GPU_TESTS_VERBOSE:-0}" << 'PY'
+import concurrent.futures, os, re, subprocess, sys, time
+
+logdir, jobs, verbose = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1"
+entries = []
+with open(os.path.join(logdir, "suite.txt")) as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        name, cmd = line.split(":", 1)
+        entries.append((name, cmd))
+
+# Start known heavy scripts first so they do not become tail stragglers.
+HEAVY = {
+    "k17-amd-simd": 0, "k21-long-branch": 1, "k14-atomics64": 2,
+    "g1d-vgpr-temps": 3, "isa-sim": 4, "bundles": 5, "k9-loop-phi": 6,
+    "g2-ds-cas": 7, "b9-struct-nvbrk": 8, "metal-offline": 9,
+}
+ordered = sorted(entries, key=lambda e: HEAVY.get(e[0], 100))
+total = len(ordered)
+t_all = time.monotonic()
+done = 0
+total_skips = 0
+skip_lines = []
+failed = []
+
+def run_one(item):
+    name, cmd = item
+    t0 = time.monotonic()
+    log_path = os.path.join(logdir, f"{name}.log")
+    with open(log_path, "w") as lf:
+        rc = subprocess.call(["bash", "-c", cmd], stdout=lf, stderr=subprocess.STDOUT)
+    dt = int(round(time.monotonic() - t0))
+    return name, rc, dt, log_path
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+    futs = [ex.submit(run_one, item) for item in ordered]
+    for fut in concurrent.futures.as_completed(futs):
+        name, rc, dt, log_path = fut.result()
+        done += 1
+        with open(log_path, errors="replace") as lf:
+            text = lf.read()
+        if rc != 0:
+            print(f"  [{done}/{total}] {name}: FAILED ({dt}s)", flush=True)
+            tail = text.splitlines()[-40:]
+            for tl in tail:
+                print(f"    | {tl}", flush=True)
+            failed.append(name)
+            continue
+        skips = [l for l in text.splitlines() if l.startswith("  skip: ")]
+        oks = sum(1 for l in text.splitlines() if l.startswith("  ok: "))
+        total_skips += len(skips)
+        skip_lines.extend(skips)
+        print(f"  [{done}/{total}] {name}: ok ({oks} checks, {len(skips)} skipped, {dt}s)", flush=True)
+        if verbose:
+            for sl in skips:
+                print(sl[:220], flush=True)
+
+if failed:
+    print(f"  FAIL: {len(failed)} test(s) failed: {' '.join(failed)}", file=sys.stderr)
+    sys.exit(1)
+if total_skips > 0:
+    counts = {}
+    for sl in skip_lines:
+        reason = re.sub(r"^.* -- ", "", sl)
+        counts[reason] = counts.get(reason, 0) + 1
+    print("  skipped steps, by reason:")
+    for reason, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0])):
+        print(f"    {cnt} x {reason}"[:200])
+print(f"  ok: GPU tests passed in {int(round(time.monotonic() - t_all))}s ({total_skips} steps skipped, {jobs} jobs)")
+PY
+fi
