@@ -326,6 +326,34 @@ fn main() -> i32 {
     var b: B; if !mk(&b) { return 1 } rel(&b, true); b.p[0] = 1u8; return 0 }"""),
 }
 
+# A callee stored memory without checking it: the caller's null check must stay
+UNCHECKED = {
+    "field": """@inline(never)
+fn init(b: *B, n: i64) { b.p = heap_alloc(n) }
+fn main() -> i32 {
+    var b: B; init(&b, 1 << 46); b.p[0] = 1u8; heap_free(b.p); return 0 }""",
+    "second_field": """@inline(never)
+fn init(b: *Q, n: i64) { b.p = heap_alloc(16); b.p[0] = 1u8; b.q = heap_alloc(n) }
+fn main() -> i32 {
+    var b: Q; init(&b, 1 << 46); b.q[0] = 1u8; heap_free(b.q); heap_free(b.p); return 0 }""",
+    "after_failure": """@inline(never)
+fn init(b: *B, n: i64) -> bool { b.p = heap_alloc(n); if b.p == null { return false } return true }
+fn main() -> i32 {
+    var b: B; let ok = init(&b, 1 << 46); b.p[0] = 1u8; if ok { heap_free(b.p) } return 0 }""",
+    "replaced": """@inline(never)
+fn init(b: *B, n: i64) { b.p = heap_alloc(16); b.p[0] = 1u8; heap_free(b.p); b.p = heap_alloc(n) }
+fn main() -> i32 {
+    var b: B; init(&b, 1 << 46); b.p[0] = 1u8; heap_free(b.p); return 0 }""",
+    "one_path": """@inline(never)
+fn init(b: *B, n: i64) { b.p = heap_alloc(n); if n < 100 { b.p[0] = 1u8 } }
+fn main() -> i32 {
+    var b: B; init(&b, 1 << 46); b.p[0] = 1u8; heap_free(b.p); return 0 }""",
+    "payload": """@inline(never)
+fn make(n: i64) -> P { return P.Ok(heap_alloc(n)) }
+fn go() -> P { let p = try make(1 << 46); p[0] = 1u8; return P.Ok(p) }
+fn main() -> i32 { match go() { P.Ok(p) => { heap_free(p); return 0 } P.Err(e) => { return e } } }""",
+}
+
 
 class CallOwnership(unittest.TestCase):
     def setUp(self):
@@ -351,6 +379,15 @@ class CallOwnership(unittest.TestCase):
                     self.assertEqual((rc, found), (0, []), out)
                     p = subprocess.run([self.app], capture_output=True, timeout=10)
                     self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_null_check_kept(self):
+        for name, body in UNCHECKED.items():
+            for mode in ("fast", "verified", "strict"):
+                with self.subTest(name=name, mode=mode):
+                    rc, _, out = self.build(body, "-O2", "--memory=" + mode)
+                    self.assertEqual(rc, 0, out)
+                    p = subprocess.run([self.app], capture_output=True, timeout=10)
+                    self.assertEqual(p.returncode, 134, p.stderr)
 
     def test_maybe(self):
         for name, body in MAYBE.items():
