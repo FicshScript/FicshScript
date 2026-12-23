@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-"""Queries, checked rename and cached single-output compilation for ficshc."""
+"""Queries, checked rename, safe repairs and cached single-output compilation for ficshc."""
 import argparse
 import bisect
 import difflib
@@ -179,6 +179,27 @@ def completion(index, point):
     emit(visible.values())
 
 
+def show(edits):
+    for path, (before, after, _) in edits.items():
+        sys.stdout.writelines(difflib.unified_diff(before.decode().splitlines(True),
+                                                   after.decode().splitlines(True), str(path), str(path)))
+
+
+def store(edits):
+    done = []
+    try:
+        for path, (before, after, mode) in edits.items():
+            if path.read_bytes() != before:
+                raise ValueError(f"{path} changed in the meantime")
+            publish(path, after, mode)
+            done.append(path)
+    except BaseException:
+        for path in reversed(done):
+            before, _, mode = edits[path]
+            publish(path, before, mode)
+        raise
+
+
 def rename(args, index, target, refs, work, inputs):
     old = refs[0]["name"]
     new = args.name
@@ -227,29 +248,172 @@ def rename(args, index, target, refs, work, inputs):
         if (not a or not b or remap(at(a)) != at(b) or remap(definition(a)) != definition(b)
                 or a["kind"] != b["kind"] or (new if definition(a) == target else a["name"]) != b["name"]):
             raise ValueError("rename would change other bindings or leave unresolved uses")
-    for path, (before, after, _) in edits.items():
-        sys.stdout.writelines(difflib.unified_diff(before.decode().splitlines(True),
-                                                   after.decode().splitlines(True), str(path), str(path)))
+    show(edits)
     if args.apply:
         if inputs and not valid(inputs):
             raise ValueError("inputs changed since indexing")
-        done = []
-        try:
-            for path, (before, after, mode) in edits.items():
-                if path.read_bytes() != before:
-                    raise ValueError(f"{path} changed since indexing")
-                publish(path, after, mode)
-                done.append(path)
-        except BaseException:
-            for path in reversed(done):
-                before, _, mode = edits[path]
-                publish(path, before, mode)
-            raise
+        store(edits)
+
+
+NEW_KEYWORDS = "try", "errdefer"    # Words that were ordinary names in earlier releases.
+TOKEN = re.compile(rb'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|\d[A-Za-z_0-9.]*|\s+|.''', re.S)
+
+
+def tokens(text):
+    """(offset, token) for everything but spaces and comments."""
+    for m in TOKEN.finditer(text):
+        t = m[0]
+        if not t.isspace() and not t.startswith((b"//", b"/*")):
+            yield m.start(), t
+
+
+def linked_name(toks, i):
+    """Is the declaration whose `fn` follows token `i` an `extern` or `@export` function?"""
+    if i >= 0 and toks[i][1].startswith(b'"'):
+        return True
+    while i >= 0 and toks[i][1] not in (b"}", b";"):
+        if toks[i][1] == b"export":
+            return True
+        i -= 1
+    return False
+
+
+def rename_keyword(word, files):
+    """Give every `word` in the project a name that is still free."""
+    old = word.encode()
+    found = {}
+    names = set()
+    for path, text in files.items():
+        toks = list(tokens(text))
+        names.update(t for _, t in toks)
+        for i, (pos, t) in enumerate(toks):
+            if t != old:
+                continue
+            after = toks[i + 1] if i + 1 < len(toks) else (len(text), b"")
+            before = toks[i - 1][1] if i else b""
+            line = text.count(b"\n", 0, pos) + 1
+            same_line = b"\n" not in text[pos:after[0]]
+            # A name is never followed by another word or by '{' unless a condition or type ends there.
+            if before != b"." and same_line and (re.match(rb"[A-Za-z_]", after[1]) and after[1] not in (b"as", b"in", b"by", b"rev", b"else")
+                                                 or after[1] == b"{"):
+                raise ValueError(f"{path}:{line}: '{word}' may be the keyword here; rename the others by hand")
+            if before == b"fn" and linked_name(toks, i - 2):
+                raise ValueError(f"{path}:{line}: other libraries know this function as '{word}'; rename it by hand")
+            found.setdefault(path, []).append(pos)
+    new = old + b"_"
+    while new in names:
+        new += b"_"
+    for path, places in found.items():
+        text = files[path]
+        for pos in reversed(places):
+            text = text[:pos] + new + text[pos + len(old):]
+        files[path] = text
+    return sum(map(len, found.values()))
+
+
+def apply_fixes(errors, files):
+    """Apply the edits the compiler suggests. An edit that overlaps an earlier one waits for the next round."""
+    edits = {}
+    for d in errors:
+        fix = d.get("fix")
+        if fix and d["file"] in files:
+            place = (fix["line"], fix["col"]), (fix["endLine"], fix["endCol"])
+            edits.setdefault(d["file"], set()).add((place, fix["text"].encode()))
+    count = 0
+    for path, wanted in edits.items():
+        text = files[path]
+        starts = [0] + [m.end() for m in re.finditer(b"\n", text)] + [len(text)]
+        spans = sorted((starts[a[0] - 1] + a[1] - 1, starts[b[0] - 1] + b[1] - 1, new) for (a, b), new in wanted)
+        out = []
+        done = 0
+        last = None
+        for start, end, new in spans:
+            if start < done or last and start == last[0] and (end > start or last[1] > last[0]):
+                continue
+            out += [text[done:start], new]
+            done = end
+            last = start, end
+            count += 1
+        files[path] = b"".join(out) + text[done:]
+    return count
+
+
+def in_std(path):
+    folder = Path(path).resolve().parent
+    return folder.name == "std" and (folder / "mem.fsc").exists()
+
+
+def fix(args, work):
+    original = {}
+    files = {}
+    total = 0
+    seen = set()
+    while True:
+        overlays = []
+        for i, (path, text) in enumerate(files.items()):
+            if text != original[path]:
+                scratch = work / f"overlay-{i}"
+                scratch.write_bytes(text)
+                overlays += ["--overlay", path, str(scratch)]
+        cmd = [str(args.compiler), *overlays, "--trace-inputs", *args.flags, "--check", "--diagnostics=json", "--max-errors=0", args.root]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        errors = []
+        for line in proc.stdout.splitlines():
+            r = json.loads(line)
+            if "input" in r:
+                path = r["input"]
+                if r["opened"] and path.endswith((".fsc", ".fs")) and path not in files and not in_std(path):
+                    original[path] = files[path] = Path(path).read_bytes()
+            elif r["severity"] == "error":
+                errors.append(r)
+        if proc.returncode not in (0, 1) or proc.returncode and not errors:
+            sys.stderr.buffer.write(proc.stderr)
+            raise ValueError(f"the compiler stopped with status {proc.returncode}")
+        state = hashlib.sha256(repr(sorted(files.items())).encode()).digest()
+        if state in seen:
+            break
+        seen.add(state)
+        count = 0
+        for word in sorted({d["near"] for d in errors if d["code"] == "reserved_word" and d["near"] in NEW_KEYWORDS}):
+            try:
+                count += rename_keyword(word, files)
+            except ValueError as error:
+                print(f"ficsh: {error}", file=sys.stderr)
+        # Positions are only right for the text the compiler saw.
+        count = count or apply_fixes(errors, files)
+        if not count:
+            break
+        total += count
+    edits = {}
+    for path, text in files.items():
+        if text != original[path]:
+            p = Path(path)
+            if p.is_symlink() or p.stat().st_nlink != 1:
+                raise ValueError(f"refusing to replace linked file {p}")
+            edits[p] = original[path], text, stat.S_IMODE(p.stat().st_mode)
+    show(edits)
+    if args.apply:
+        store(edits)
+    sys.stdout.flush()
+    for d in errors:
+        where = f"{d['file']}:{d['line']}:{d['col']}" if d.get("file") else args.root
+        near = f" (near '{d['near']}')" if d.get("near") else ""
+        print(f"{where}: {d['message']}{near}", file=sys.stderr)
+        for part in ("note", "help"):
+            if d.get(part):
+                print(f"  {part}: {d[part]}", file=sys.stderr)
+    if edits:
+        done = f"{total} edit{'s' * (total != 1)} " + ("made" if args.apply else "found; write them with --apply")
+    else:
+        done = "nothing to edit"
+    after = " after them" if errors and edits else ""
+    print(f"ficsh: {done}. {len(errors) or 'No'} error{'s' * (len(errors) != 1)} left{after}.", file=sys.stderr)
+    return 1 if errors else 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="Pass compiler options after --")
-    parser.add_argument("command", choices="index definition references hover callers completion rename check build".split())
+    parser.add_argument("command", choices="index definition references hover callers completion rename fix check build".split())
     parser.add_argument("root")
     parser.add_argument("position", nargs="?", help="[FILE:]LINE:BYTE_COLUMN, one-based")
     parser.add_argument("--name")
@@ -273,12 +437,14 @@ def main():
         parser.error("build requires -o PATH")
     if args.command == "build" and args.output.resolve() in (args.compiler, Path(args.root).resolve()):
         parser.error("choose an output separate from the source and compiler")
-    if args.apply and args.command != "rename":
-        parser.error("--apply is only valid for rename")
+    if args.apply and args.command not in ("rename", "fix"):
+        parser.error("--apply is only valid for rename and fix")
     if args.tokens and not args.cache_dir:
         parser.error("--tokens requires --cache-dir")
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
+        if args.command == "fix":
+            return fix(args, work)
         index, inputs = compile_unit(args, work)
         if args.command in ("check", "build"):
             return
@@ -320,6 +486,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (ValueError, OSError) as error:
         sys.exit(f"ficsh: {error}")
