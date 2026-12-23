@@ -1,0 +1,1097 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// Stale views: slices and pointers into a container's buffer that are used after a call freed or moved that buffer.
+//
+// The pass runs before audit_fn and keeps its own state. It never stamps a proof. audit_fn uses its summaries only to
+// forget facts about a buffer that a call may have replaced (ma_sv_moved), so nothing assumed here can remove a check.
+//
+// A cell is a pointer stored at a fixed offset in a local slot, or in the object a never-reassigned pointer refers to.
+// Each cell (and each vreg inside a block) holds a buffer id and SV_* bits:
+//   - id c < SV_CELLS is "the buffer cell c held on entry", a larger id is "the buffer produced at instruction k"
+//   - SV_LIVE means that, if this bit is the true case, the cell still points to the current buffer with that id
+// So after a call that may move the buffer, the container's own field stays LIVE and every other holder of the id
+// becomes LIVE|REL. A later definite release turns LIVE|REL into REL.
+//
+// Functions are visited callees first. Each gets a summary: which buffers reachable from its parameters it may or must
+// release, which fields it replaces, and whether its result is a view of one of them.
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+
+const SV_LIVE:  i64 = 1
+const SV_REL:   i64 = 2    // points to a released buffer
+const SV_OTHER: i64 = 4    // points to something else that is not tracked
+const SV_NUL:   i64 = 8    // null
+const SV_RPT:   i64 = 16   // reached through a call summary, which audit_fn cannot see
+const SV_RA:    i64 = 32   // result of a realloc: null means the old buffer is still there
+const SV_NEW:   i64 = 64   // not the pointer the cell held on entry
+const SV_MNUL:  i64 = 128  // with SV_NEW: may be null
+const SV_MIX:   i64 = 256  // may still be the pointer the cell held on entry, of which nothing is known
+const SV_OFF:   i64 = 512  // a pointer computed from the buffer's: it says nothing about whether that one is null
+const SV_DANG:  i64 = 1024 // a callee may have left a released pointer here (for ma_sv_moved; never reported)
+const SV_EXACT: i64 = 1551 // LIVE, REL, OTHER, NUL, OFF, DANG
+
+const SV_CELLS: i64 = 250
+const SV_IDS:   i64 = 256  // ids per instruction (SV_CELLS cells, one result)
+const SV_EFFS:  i64 = 6
+const SV_EVENTS: i64 = 32
+const SV_MAX_STATE: i64 = 1048576
+
+const SV_A_NONE:  i64 = 0
+const SV_A_LOCAL: i64 = 1  // (LOCAL and PTEE are also bits of SvSlot.esc)
+                           // address inside a local slot
+const SV_A_PTEE:  i64 = 2  // address inside the object a never-reassigned pointer slot refers to
+const SV_A_ENTRY: i64 = 3  // cells only: the buffer a parameter's cell held on entry
+
+const SV_EV_MUST: i64 = 0
+const SV_EV_MAY:  i64 = 1
+const SV_EV_NULL: i64 = 2
+const SV_EV_NAME: i64 = 3
+
+struct SvVal {
+    gen: i64,      // block visit that defined it
+    ev: i64,       // events of that block already applied
+    id: i64,
+    st: i64,
+    line: i64,     // line of the release
+    akind: i64,
+    aslot: i64,
+    aoff: i64,     // -1 = unknown
+    ckn: i64,
+    cval: i64,
+    cmp: i64,      // vreg compared with null (-1 = none)
+    cmp_eq: i64,
+}
+
+struct SvSlot {
+    nst: i64,
+    esc: i64,      // SV_A_* bit set: the address of the slot / of its pointee may be known elsewhere
+    head_l: i64,
+    head_p: i64,
+    akind: i64,    // address a never-reassigned slot holds
+    aslot: i64,
+    aoff: i64,
+}
+
+struct SvCell { kind: i64, slot: i64, off: i64, next: i64, ent: i64 }
+
+struct SvCellSt { id: i64, st: i64, line: i64 }
+
+struct SvEvent { kind: i64, id: i64, to: i64, line: i64, rpt: i64 }
+
+// Effect of a function on the buffer at offset `off` of parameter `param` (off -1 = the parameter's own pointer)
+struct SvEff { param: i64, off: i64, rel: i64, repl: i64 }   // rel: 0 = no, 1 = may, 2 = must
+
+// SvEff.repl
+const SV_R_ID:   i64 = 1   // may refer to a different buffer
+const SV_R_NEW:  i64 = 2   // may hold a different pointer (a replacement after a release, for a null, or another offset)
+const SV_R_NULL: i64 = 4   // and that pointer may be null
+const SV_R_DANG: i64 = 8   // may still hold a released pointer
+
+struct SvSum {
+    done: i64,
+    cnt: i64,
+    ovf: i64,
+    clob: i64,     // bit p: pointers in the object parameter p refers to may be replaced
+    esc: i64,      // bit p: parameter p may be kept by someone else
+    view_p: i64,   // -1 = none
+    view_o: i64,
+}
+
+struct SvReport { fi: i64, line: i64, rel_line: i64, definite: bool }
+
+var g_sv_sum: *SvSum
+var g_sv_sum_cnt: i64 = 0
+var g_sv_rep: *SvReport
+var g_sv_rep_cnt: i64 = 0
+var g_sv_rep_cap: i64 = 0
+var g_sv_eff: *SvEff
+var g_sv_val: *SvVal
+var g_sv_val_cap: i64 = 0
+var g_sv_slot: *SvSlot
+var g_sv_slot_cap: i64 = 0
+var g_sv_in: *SvCellSt
+var g_sv_in_cap: i64 = 0
+var g_sv_cell: [250]SvCell
+var g_sv_cur: [250]SvCellSt
+var g_sv_nc: i64 = 0
+var g_sv_ev: [32]SvEvent
+var g_sv_ev_cnt: i64 = 0
+var g_sv_gen: i64 = 0
+var g_sv_fgen: i64 = 0        // first g_sv_gen of the current function
+var g_sv_full: i64 = 0        // 1 = ran out of cells
+var g_sv_clob: i64 = 0
+var g_sv_fi: i64 = 0
+var g_sv_sstart: i64 = 0
+var g_sv_scnt: i64 = 0
+var g_sv_mode: i64 = 0        // 0 = collect cells, 1 = iterate, 2 = report and summarize
+var g_sv_blk_cap: i64 = 0
+
+// Summary under construction
+var g_sv_view_p: i64 = -1
+var g_sv_view_o: i64 = 0
+var g_sv_view_bad: i64 = 0
+var g_sv_xrel:  [250]i64      // bit 0 = some return released it, bit 1 = some return did not
+var g_sv_xrepl: [250]i64
+
+var g_sv_seen: [32]i64        // release lines already reported in this function
+var g_sv_seen_cnt: i64 = 0
+
+// --- Cells ---
+
+fn sv_cell_find(kind: i64, slot: i64, off: i64) -> i64 {
+    if slot < 0 || slot >= g_sv_scnt || off < 0 { return -1 }
+    let s = &g_sv_slot[slot]
+    if (s.esc & kind) != 0 { return -1 }
+    var c = s.head_l
+    if kind == SV_A_PTEE { c = s.head_p }
+    while c >= 0 {
+        if g_sv_cell[c].off == off { return c }
+        c = g_sv_cell[c].next
+    }
+    return -1
+}
+
+fn sv_reset_cell(c: i64) {
+    g_sv_cur[c].id = c
+    if g_sv_cell[c].kind == SV_A_ENTRY { g_sv_cur[c].id = g_sv_cell[c].slot }
+    g_sv_cur[c].st = SV_LIVE | SV_MIX
+    g_sv_cur[c].line = 0
+}
+
+// Cell for a pointer at `off`; made on demand while collecting
+fn sv_cell(kind: i64, slot: i64, off: i64) -> i64 {
+    let ex = sv_cell_find(kind, slot, off)
+    if ex >= 0 || g_sv_mode != 0 { return ex }
+    if slot < 0 || slot >= g_sv_scnt || off < 0 { return -1 }
+    if kind != SV_A_LOCAL && kind != SV_A_PTEE { return -1 }
+    let s = &g_sv_slot[slot]
+    if (s.esc & kind) != 0 { return -1 }
+    let is_param = g_all_slots[g_sv_sstart + slot].is_param != 0
+    if g_sv_nc + 2 > SV_CELLS { g_sv_full = 1; return -1 }
+    let c = g_sv_nc
+    g_sv_nc += 1
+    g_sv_cell[c].kind = kind
+    g_sv_cell[c].slot = slot
+    g_sv_cell[c].off = off
+    g_sv_cell[c].ent = -1
+    if kind == SV_A_PTEE { g_sv_cell[c].next = s.head_p; s.head_p = c }
+    else                 { g_sv_cell[c].next = s.head_l; s.head_l = c }
+    sv_reset_cell(c)
+    if is_param {
+        let e = g_sv_nc
+        g_sv_nc += 1
+        g_sv_cell[c].ent = e
+        g_sv_cell[e].kind = SV_A_ENTRY
+        g_sv_cell[e].slot = c
+        g_sv_cell[e].off = 0
+        g_sv_cell[e].next = -1
+        g_sv_cell[e].ent = -1
+        sv_reset_cell(e)
+    }
+    return c
+}
+
+fn sv_event(kind: i64, id: i64, to: i64, line: i64, rpt: i64) {
+    if g_sv_ev_cnt >= SV_EVENTS {
+        // Forget the vregs of this block rather than let one miss an event
+        g_sv_gen += 1
+        g_sv_ev_cnt = 0
+        return
+    }
+    let e = &g_sv_ev[g_sv_ev_cnt]
+    e.kind = kind; e.id = id; e.to = to; e.line = line; e.rpt = rpt
+    g_sv_ev_cnt += 1
+}
+
+// Id `id` is about to name a new buffer: old holders keep a pointer nobody tracks any more
+fn sv_retire(id: i64) {
+    var c: i64 = 0
+    while c < g_sv_nc {
+        if g_sv_cur[c].id == id {
+            g_sv_cur[c].id = -1
+            if (g_sv_cur[c].st & SV_LIVE) != 0 { g_sv_cur[c].st = (g_sv_cur[c].st & ~SV_LIVE) | SV_OTHER }
+        }
+        c += 1
+    }
+}
+
+// When nothing holds the buffer that cell `c` had on entry any more, let its current buffer take over the name. That keeps
+// "allocate, copy, free the old one, store the new one" equal to an in-place realloc at the next join.
+fn sv_adopt(c: i64) {
+    if c < 0 || c >= g_sv_nc || g_sv_cell[c].kind == SV_A_ENTRY { return }
+    let id = g_sv_cur[c].id
+    if id < SV_IDS || (g_sv_cur[c].st & SV_LIVE) == 0 { return }
+    var i: i64 = 0
+    while i < g_sv_nc {
+        if g_sv_cur[i].id == c && (g_sv_cur[i].st & SV_LIVE) != 0 { return }
+        i += 1
+    }
+    i = 0
+    while i < g_sv_nc {
+        if g_sv_cur[i].id == id { g_sv_cur[i].id = c }
+        i += 1
+    }
+    sv_event(SV_EV_NAME, id, c, 0, 0)
+}
+
+fn sv_set_new(c: i64, k: i64) {
+    let id = (k + 1) * SV_IDS + c
+    sv_retire(id)
+    g_sv_cur[c].id = id
+    g_sv_cur[c].st = SV_LIVE | SV_NEW | SV_MNUL
+    g_sv_cur[c].line = 0
+}
+
+fn sv_param_bit(slot: i64) -> i64 {
+    let sl = &g_all_slots[g_sv_sstart + slot]
+    if sl.is_param == 0 || sl.param_idx < 0 || sl.param_idx > 62 { return 0 }
+    return 1 << sl.param_idx
+}
+
+// The callers may hold pointers in this object that this function has no cells for
+fn sv_note_clobber(kind: i64, slot: i64) {
+    if kind == SV_A_PTEE { g_sv_clob = g_sv_clob | sv_param_bit(slot) }
+}
+
+// The address leaves the places this pass follows, so the object can change at any time
+fn sv_escape(x: *const SvVal) {
+    if x.akind != SV_A_NONE { g_sv_slot[x.aslot].esc = g_sv_slot[x.aslot].esc | x.akind }
+}
+
+// Every pointer inside [lo, hi) of the object now holds some other buffer (hi < 0 = the whole object)
+fn sv_clobber(kind: i64, slot: i64, lo: i64, hi: i64, k: i64) {
+    if slot < 0 || slot >= g_sv_scnt { return }
+    sv_note_clobber(kind, slot)
+    var c = g_sv_slot[slot].head_l
+    if kind == SV_A_PTEE { c = g_sv_slot[slot].head_p }
+    while c >= 0 {
+        if hi < 0 || (g_sv_cell[c].off >= lo && g_sv_cell[c].off < hi) {
+            sv_set_new(c, k)
+            sv_adopt(c)
+        }
+        c = g_sv_cell[c].next
+    }
+}
+
+// The buffer `id` is released; `keep` is the container field that already holds the replacement
+fn sv_release(id: i64, must: bool, rpt: i64, line: i64, keep: i64) {
+    if id < 0 { return }
+    var c: i64 = 0
+    while c < g_sv_nc {
+        let s = &g_sv_cur[c]
+        if c != keep && s.id == id && (s.st & SV_LIVE) != 0 {
+            if must { s.st = s.st & ~SV_LIVE }
+            s.st = s.st | SV_REL | rpt
+            if s.line == 0 { s.line = line }
+        }
+        c += 1
+    }
+    var kind = SV_EV_MAY
+    if must { kind = SV_EV_MUST }
+    sv_event(kind, id, 0, line, rpt)
+    if id < SV_CELLS { sv_adopt(id) }
+}
+
+// --- Values ---
+
+fn sv_clear(v: i64) -> *SvVal {
+    let x: *SvVal = &g_sv_val[v]
+    x.gen = g_sv_gen; x.ev = g_sv_ev_cnt
+    x.id = -1; x.st = 0; x.line = 0
+    x.akind = SV_A_NONE; x.aslot = -1; x.aoff = -1
+    x.ckn = 0; x.cval = 0; x.cmp = -1; x.cmp_eq = 0
+    return x
+}
+
+// Current value of a vreg: apply the events since it was defined. The buffer of a vreg from another block is unknown; its
+// address still holds, because only Mov defines a vreg twice and Mov drops addresses.
+fn sv_get(v: i64) -> *SvVal {
+    let x: *SvVal = &g_sv_val[v]
+    if x.gen != g_sv_gen {
+        if x.gen < g_sv_fgen { return sv_clear(v) }
+        let k = x.akind
+        let s = x.aslot
+        let o = x.aoff
+        sv_clear(v)
+        x.akind = k; x.aslot = s; x.aoff = o
+        return x
+    }
+    while x.ev < g_sv_ev_cnt {
+        let e = &g_sv_ev[x.ev]
+        if x.id >= 0 && x.id == e.id && (x.st & SV_LIVE) != 0 {
+            if e.kind == SV_EV_NAME { x.id = e.to }
+            else if e.kind == SV_EV_NULL { x.st = (x.st & ~SV_LIVE) | SV_NUL }
+            else {
+                if e.kind == SV_EV_MUST { x.st = x.st & ~SV_LIVE }
+                x.st = x.st | SV_REL | e.rpt
+                if x.line == 0 { x.line = e.line }
+            }
+        }
+        x.ev += 1
+    }
+    return x
+}
+
+fn sv_load_cell(x: *SvVal, c: i64) {
+    if c < 0 { return }
+    x.id = g_sv_cur[c].id
+    x.st = g_sv_cur[c].st
+    x.line = g_sv_cur[c].line
+}
+
+fn sv_store_cell(c: i64, id: i64, st: i64, line: i64, k: i64) {
+    if c < 0 { return }
+    if st == 0 { sv_set_new(c, k) }
+    else {
+        g_sv_cur[c].id = id
+        g_sv_cur[c].st = st
+        // Whether a value from another cell is null was only known relative to that cell
+        if (st & SV_NUL) != 0 || id != c && ((st & SV_NEW) == 0 || (st & SV_MIX) != 0) { g_sv_cur[c].st = (st & ~SV_MIX) | SV_NEW | SV_MNUL }
+        g_sv_cur[c].line = line
+    }
+    sv_adopt(c)
+}
+
+fn sv_report(st: i64, rel_line: i64, line: i64) {
+    if g_sv_mode != 2 || (st & SV_REL) == 0 || (st & SV_RPT) == 0 { return }
+    let definite = (st & (SV_LIVE | SV_OTHER | SV_NUL)) == 0
+    var key = rel_line * 2
+    if definite { key += 1 }
+    var i: i64 = 0
+    while i < g_sv_seen_cnt { if g_sv_seen[i] == key { return }; i += 1 }
+    if g_sv_seen_cnt < 32 { g_sv_seen[g_sv_seen_cnt] = key; g_sv_seen_cnt += 1 }
+    if g_sv_rep_cnt >= g_sv_rep_cap {
+        g_sv_rep = mmap_grow_buf(g_sv_rep as *u8, g_sv_rep_cap, sizeof(SvReport), g_sv_rep_cnt + 1, &g_sv_rep_cap) as *SvReport
+    }
+    let r = &g_sv_rep[g_sv_rep_cnt]
+    r.fi = g_sv_fi; r.line = line; r.rel_line = rel_line; r.definite = definite
+    g_sv_rep_cnt += 1
+}
+
+// Emit what the pass found, after audit_fn has reported the uses it can see itself
+fn audit_report_stale_views() {
+    var i: i64 = 0
+    while i < g_sv_rep_cnt {
+        let r = &g_sv_rep[i]
+        if ma_uaf_reported(r.fi, r.line) {
+        } else if r.definite {
+            audit_diag(r.fi, MA_CAT_UAF, true, r.line, "definite use of a stale slice or pointer: a call already freed or moved its buffer", r.rel_line)
+        } else {
+            audit_diag(r.fi, MA_CAT_UAF, false, r.line, "potential use of a stale slice or pointer: a call may have freed or moved its buffer", r.rel_line)
+        }
+        i += 1
+    }
+}
+
+// Whether a call to `cfi` may leave another buffer at offset `off` of what parameter `p` points to.
+// Bits: 1 = yes, 2 = the old buffer may be freed, 4 = the field may be null now, 8 = the field may hold a freed pointer,
+// 16 = the callee stores another pointer there.
+// `off` -1 asks about any field.
+fn ma_sv_moved(cfi: i64, p: i64, off: i64) -> i64 {
+    if cfi < 0 || cfi >= g_sv_sum_cnt || g_sv_sum[cfi].done == 0 || g_sv_sum[cfi].ovf != 0 || p > 62 { return 15 }
+    var r: i64 = 0
+    if ((g_sv_sum[cfi].clob | g_sv_sum[cfi].esc) & (1 << p)) != 0 { r = 5 }
+    var e: i64 = 0
+    while e < g_sv_sum[cfi].cnt {
+        let ef = &g_sv_eff[cfi * SV_EFFS + e]
+        if ef.param == p && (ef.off == off || off < 0 && ef.off >= 0) {
+            if ef.rel != 0 { r = r | 3 }
+            if ef.repl != 0 { r = r | 1 }
+            if (ef.repl & SV_R_ID) != 0 { r = r | 16 }
+            r = r | (ef.repl & (SV_R_NULL | SV_R_DANG))
+        }
+        e += 1
+    }
+    return r
+}
+
+fn sv_use(v: i64, line: i64) {
+    if v < 0 || g_sv_mode != 2 { return }
+    let x = sv_get(v)
+    sv_report(x.st, x.line, line)
+}
+
+// A pointer slot that is written once (or a parameter that is never written) names one object
+fn sv_slot_fixed(slot: i64) -> bool {
+    let sl = &g_all_slots[g_sv_sstart + slot]
+    if sl.addr_taken != 0 || !type_is_ptr(sl.type_id) { return false }
+    if sl.is_param != 0 { return g_sv_slot[slot].nst == 0 }
+    return g_sv_slot[slot].nst == 1
+}
+
+// --- Transfer functions ---
+
+fn sv_copy_object(d: *const SvVal, s: *const SvVal, n: i64, k: i64) {
+    if d.akind == SV_A_NONE { return }
+    if d.aoff < 0 { sv_clobber(d.akind, d.aslot, 0, -1, k); return }
+    sv_note_clobber(d.akind, d.aslot)
+    let s_ok = s.akind != SV_A_NONE && s.aoff >= 0
+    var c: i64 = -1
+    if g_sv_mode == 0 && s_ok {
+        // Give both objects the same cells
+        c = g_sv_slot[s.aslot].head_l
+        if s.akind == SV_A_PTEE { c = g_sv_slot[s.aslot].head_p }
+        while c >= 0 {
+            let o = g_sv_cell[c].off - s.aoff
+            if o >= 0 && o < n { sv_cell(d.akind, d.aslot, d.aoff + o) }
+            c = g_sv_cell[c].next
+        }
+        c = g_sv_slot[d.aslot].head_l
+        if d.akind == SV_A_PTEE { c = g_sv_slot[d.aslot].head_p }
+        while c >= 0 {
+            let o = g_sv_cell[c].off - d.aoff
+            if o >= 0 && o < n { sv_cell(s.akind, s.aslot, s.aoff + o) }
+            c = g_sv_cell[c].next
+        }
+    }
+    c = g_sv_slot[d.aslot].head_l
+    if d.akind == SV_A_PTEE { c = g_sv_slot[d.aslot].head_p }
+    while c >= 0 {
+        let o = g_sv_cell[c].off - d.aoff
+        if o >= 0 && o < n {
+            var sc: i64 = -1
+            if s_ok { sc = sv_cell_find(s.akind, s.aslot, s.aoff + o) }
+            if sc >= 0 { sv_store_cell(c, g_sv_cur[sc].id, g_sv_cur[sc].st, g_sv_cur[sc].line, k) }
+            else       { sv_store_cell(c, -1, 0, 0, k) }
+        }
+        c = g_sv_cell[c].next
+    }
+}
+
+fn sv_free_value(x: *SvVal, must: bool, line: i64) {
+    if x.id < 0 || (x.st & SV_LIVE) == 0 { return }
+    sv_release(x.id, must && (x.st & (SV_REL | SV_OTHER)) == 0, 0, line, -1)
+}
+
+fn sv_call(inst: *IRInst, k: i64, acnt: i64) {
+    var rarg: i64 = 0
+    let role = audit_call_role(inst, &rarg)
+    var cfi: i64 = -1
+    if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt { cfi = inst.imm }
+    let known = cfi >= 0 && role == AllocRole.None && g_sv_sum[cfi].done != 0 && g_sv_sum[cfi].ovf == 0
+
+    // 1. Stale pointers and by-value slices passed on
+    var i: i64 = 0
+    while i < acnt {
+        let av = g_pass_arg_a[i]
+        if av >= 0 && g_sv_mode == 2 {
+            let x = sv_get(av)
+            if x.akind == SV_A_LOCAL {
+                let c = sv_cell_find(SV_A_LOCAL, x.aslot, x.aoff)
+                if c >= 0 && type_is_slice(g_all_slots[g_sv_sstart + x.aslot].type_id) &&
+                   cfi >= 0 && ma_sv_param_is_agg(cfi, i) {
+                    sv_report(g_sv_cur[c].st, g_sv_cur[c].line, inst.line)
+                }
+            } else {
+                sv_report(x.st, x.line, inst.line)
+            }
+        }
+        i += 1
+    }
+
+    // 2. What the call does to the buffers it can reach
+    var res_id: i64 = -1
+    var res_st: i64 = 0
+    var res_line: i64 = 0
+    if (role == AllocRole.Free || role == AllocRole.Realloc) && rarg >= 0 && rarg < acnt && g_pass_arg_a[rarg] >= 0 {
+        let x = sv_get(g_pass_arg_a[rarg])
+        if role == AllocRole.Realloc && x.id >= 0 && (x.st & (SV_LIVE | SV_REL | SV_OTHER)) == SV_LIVE {
+            res_id = x.id
+            res_st = SV_LIVE | SV_RA | SV_NEW | SV_MNUL
+        }
+        sv_free_value(x, role == AllocRole.Free, inst.line)
+    } else if known {
+        var e: i64 = 0
+        while e < g_sv_sum[cfi].cnt {
+            let ef = &g_sv_eff[cfi * SV_EFFS + e]
+            if ef.param < acnt && g_pass_arg_a[ef.param] >= 0 {
+                let x = sv_get(g_pass_arg_a[ef.param])
+                if ef.off < 0 {
+                    if ef.rel != 0 { sv_free_value(x, ef.rel == 2, inst.line) }
+                } else if x.akind != SV_A_NONE && x.aoff >= 0 {
+                    let c = sv_cell(x.akind, x.aslot, x.aoff + ef.off)
+                    if c >= 0 {
+                        let by_val = ma_sv_param_is_agg(cfi, ef.param)
+                        let cs = &g_sv_cur[c]
+                        if ef.rel != 0 && cs.id >= 0 && (cs.st & SV_LIVE) != 0 {
+                            var keep = c
+                            if by_val { keep = -1 }
+                            sv_release(cs.id, ef.rel == 2 && !by_val && (cs.st & (SV_REL | SV_OTHER)) == 0, SV_RPT, inst.line, keep)
+                        }
+                        if (ef.repl & ~SV_R_DANG) != 0 && !by_val {
+                            let mn = cs.st & (SV_NUL | SV_MNUL)
+                            let mix = cs.st & SV_MIX
+                            if (ef.repl & SV_R_ID) != 0 { sv_set_new(c, k) }
+                            cs.st = (cs.st & ~SV_MNUL) | SV_NEW | mix
+                            if mn != 0 || (ef.repl & SV_R_NULL) != 0 { cs.st = cs.st | SV_MNUL }
+                            if (ef.repl & SV_R_ID) != 0 { sv_adopt(c) }
+                        }
+                        if (ef.repl & SV_R_DANG) != 0 && !by_val { cs.st = cs.st | SV_DANG }
+                    }
+                } else if ef.repl != 0 && x.akind != SV_A_NONE { sv_clobber(x.akind, x.aslot, 0, -1, k) }
+            }
+            e += 1
+        }
+        i = 0
+        while i < acnt && i < 63 {
+            let bit: i64 = 1 << i
+            if ((g_sv_sum[cfi].clob | g_sv_sum[cfi].esc) & bit) != 0 && g_pass_arg_a[i] >= 0 {
+                let x = sv_get(g_pass_arg_a[i])
+                if x.akind != SV_A_NONE {
+                    sv_clobber(x.akind, x.aslot, 0, -1, k)
+                    if (g_sv_sum[cfi].esc & bit) != 0 { sv_escape(x) }
+                }
+            }
+            i += 1
+        }
+        if g_sv_sum[cfi].view_p >= 0 && g_sv_sum[cfi].view_p < acnt && g_pass_arg_a[g_sv_sum[cfi].view_p] >= 0 {
+            let x = sv_get(g_pass_arg_a[g_sv_sum[cfi].view_p])
+            let vo = g_sv_sum[cfi].view_o
+            if vo < 0 {
+                res_id = x.id; res_st = x.st; res_line = x.line
+            } else if x.akind != SV_A_NONE && x.aoff >= 0 {
+                let c = sv_cell(x.akind, x.aslot, x.aoff + vo)
+                if c >= 0 { res_id = g_sv_cur[c].id; res_st = g_sv_cur[c].st; res_line = g_sv_cur[c].line }
+            }
+            if res_st != 0 { res_st = (res_st & ~SV_RA) | SV_RPT | SV_NEW | SV_MNUL }
+        }
+    } else if role == AllocRole.None {
+        // Unknown callee: it may put any other buffer into the objects it was given, and code outside the program may keep them
+        i = 0
+        while i < acnt {
+            if g_pass_arg_a[i] >= 0 {
+                let x = sv_get(g_pass_arg_a[i])
+                if x.akind != SV_A_NONE {
+                    sv_clobber(x.akind, x.aslot, 0, -1, k)
+                    if cfi < 0 || ma_call_flags(inst) != 0 { sv_escape(x) }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // 3. The result
+    if inst.sret >= 0 {
+        let d = sv_get(inst.sret)
+        if d.akind != SV_A_NONE {
+            var hi: i64 = -1
+            if d.aoff >= 0 { hi = d.aoff + type_sizeof(inst.tid) }
+            sv_clobber(d.akind, d.aslot, d.aoff, hi, k)
+            if res_st != 0 && d.aoff >= 0 {
+                sv_store_cell(sv_cell(d.akind, d.aslot, d.aoff), res_id, res_st, res_line, k)
+            }
+        }
+    }
+    if inst.dst >= 0 {
+        let d = sv_clear(inst.dst)
+        if type_is_ptr(inst.tid) {
+            if res_st != 0 { d.id = res_id; d.st = res_st; d.line = res_line }
+            else {
+                let id = (k + 1) * SV_IDS + SV_IDS - 1
+                sv_retire(id)
+                d.id = id
+                d.st = SV_LIVE | SV_NEW | SV_MNUL
+            }
+        }
+    }
+}
+
+fn ma_sv_param_is_agg(cfi: i64, p: i64) -> bool {
+    if p < 0 || p >= g_funcs[cfi].param_cnt { return false }
+    return type_is_aggregate(g_fn_params[g_funcs[cfi].param_start + p].type_id)
+}
+
+fn sv_return(inst: *IRInst) {
+    let rt = g_funcs[g_sv_fi].ret_tid
+    if g_sv_mode == 0 && inst.a >= 0 && type_is_slice(rt) {
+        let x = sv_get(inst.a)
+        if x.akind != SV_A_NONE { sv_cell(x.akind, x.aslot, x.aoff) }
+    }
+    if g_sv_mode != 2 { return }
+    if inst.a >= 0 && (type_is_ptr(rt) || type_is_aggregate(rt)) {
+        let x = sv_get(inst.a)
+        var id = x.id
+        var st = x.st
+        var ln = x.line
+        if type_is_aggregate(rt) {
+            id = -1; st = 0
+            if x.akind != SV_A_NONE {
+                let c = sv_cell_find(x.akind, x.aslot, x.aoff)
+                if c >= 0 { id = g_sv_cur[c].id; st = g_sv_cur[c].st; ln = g_sv_cur[c].line }
+            }
+        }
+        sv_report(st, ln, inst.line)
+        if (st & (SV_LIVE | SV_REL | SV_OTHER)) != 0 {
+            var p: i64 = -1
+            var o: i64 = -1
+            if id >= 0 && id < g_sv_nc && (st & (SV_LIVE | SV_REL | SV_OTHER)) == SV_LIVE && g_sv_cell[id].ent >= 0 {
+                let sl = &g_all_slots[g_sv_sstart + g_sv_cell[id].slot]
+                if g_sv_cell[id].kind == SV_A_LOCAL && !type_is_aggregate(sl.type_id) { p = sl.param_idx }
+                else if g_sv_cur[id].id == id && (g_sv_cur[id].st & (SV_LIVE | SV_REL | SV_OTHER)) == SV_LIVE {
+                    p = sl.param_idx
+                    o = g_sv_cell[id].off
+                }
+            }
+            // The result of a realloc is the new buffer, not a view of the one the caller passed
+            if p < 0 || (st & SV_RA) != 0 { g_sv_view_bad = 1 }
+            else if g_sv_view_p < 0 { g_sv_view_p = p; g_sv_view_o = o }
+            else if g_sv_view_p != p || g_sv_view_o != o { g_sv_view_bad = 1 }
+        }
+    } else {
+        g_sv_view_bad = 1
+    }
+    var c: i64 = 0
+    while c < g_sv_nc {
+        let e = g_sv_cell[c].ent
+        if e >= 0 {
+            let es = g_sv_cur[e].st
+            if (es & SV_REL) != 0 { g_sv_xrel[c] = g_sv_xrel[c] | 1 }
+            if (es & (SV_LIVE | SV_OTHER)) != 0 {
+                g_sv_xrel[c] = g_sv_xrel[c] | 2
+                if g_sv_cur[c].id != c || (g_sv_cur[c].st & SV_LIVE) == 0 || (g_sv_cur[c].st & SV_OTHER) != 0 {
+                    g_sv_xrepl[c] = g_sv_xrepl[c] | SV_R_ID
+                    if (g_sv_cur[c].st & SV_NEW) == 0 { g_sv_xrepl[c] = g_sv_xrepl[c] | SV_R_NULL }
+                }
+            }
+            if (g_sv_cur[c].st & (SV_REL | SV_DANG)) != 0 { g_sv_xrepl[c] = g_sv_xrepl[c] | SV_R_DANG }
+            if (g_sv_cur[c].st & SV_NEW) != 0 {
+                g_sv_xrepl[c] = g_sv_xrepl[c] | SV_R_NEW
+                if (g_sv_cur[c].st & SV_MNUL) != 0 { g_sv_xrepl[c] = g_sv_xrepl[c] | SV_R_NULL }
+            }
+        }
+        c += 1
+    }
+}
+
+fn sv_step(inst: *IRInst, k: i64, acnt_p: *i64) {
+    let op = inst.op
+    if op == IROp.Arg {
+        pass_arg_reserve(acnt_p[0] + 1)
+        g_pass_arg_a[acnt_p[0]] = inst.a
+        acnt_p[0] += 1
+        return
+    }
+    if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+        sv_call(inst, k, acnt_p[0])
+        acnt_p[0] = 0
+        return
+    }
+    if op == IROp.Ret { sv_return(inst); return }
+    if op == IROp.ConstI {
+        if inst.dst >= 0 {
+            let d = sv_clear(inst.dst)
+            d.ckn = 1
+            d.cval = inst.imm
+            if inst.imm == 0 { d.st = SV_NUL }
+        }
+    } else if op == IROp.Mov || op == IROp.Cast {
+        if inst.dst >= 0 && inst.a >= 0 {
+            let s = *sv_get(inst.a)
+            let d: *SvVal = &g_sv_val[inst.dst]
+            *d = s
+            if op == IROp.Mov {
+                sv_escape(&s)
+                d.akind = SV_A_NONE
+            }
+        } else if inst.dst >= 0 { sv_clear(inst.dst) }
+    } else if op == IROp.Add || op == IROp.Sub {
+        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+            let a = *sv_get(inst.a)
+            let b = *sv_get(inst.b)
+            let d = sv_clear(inst.dst)
+            if type_is_ptr(inst.tid) {
+                d.id = a.id; d.st = a.st & ~SV_NUL; d.line = a.line
+                if d.st != 0 && !(b.ckn != 0 && b.cval == 0) { d.st = d.st | SV_NEW | SV_MNUL | SV_OFF }
+                d.akind = a.akind; d.aslot = a.aslot
+                if op == IROp.Add && a.aoff >= 0 && b.ckn != 0 && b.cval >= 0 && b.cval < 65536 { d.aoff = a.aoff + b.cval }
+                if (a.st & SV_NUL) != 0 { d.st = a.st }
+            }
+        } else if inst.dst >= 0 { sv_clear(inst.dst) }
+    } else if op == IROp.Mul {
+        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+            let a = *sv_get(inst.a)
+            let b = *sv_get(inst.b)
+            let d = sv_clear(inst.dst)
+            if a.ckn != 0 && b.ckn != 0 && a.cval >= 0 && a.cval < 65536 && b.cval >= 0 && b.cval < 65536 {
+                d.ckn = 1
+                d.cval = a.cval * b.cval
+            }
+        }
+    } else if op == IROp.LeaLocal {
+        if inst.dst >= 0 {
+            let d = sv_clear(inst.dst)
+            d.akind = SV_A_LOCAL; d.aslot = inst.imm; d.aoff = 0
+        }
+    } else if op == IROp.SlotLoad {
+        if inst.dst >= 0 {
+            let d = sv_clear(inst.dst)
+            if type_is_ptr(inst.tid) {
+                let s = inst.imm
+                if sv_slot_fixed(s) {
+                    if g_sv_slot[s].akind != SV_A_NONE {
+                        d.akind = g_sv_slot[s].akind; d.aslot = g_sv_slot[s].aslot; d.aoff = g_sv_slot[s].aoff
+                    } else {
+                        d.akind = SV_A_PTEE; d.aslot = s; d.aoff = 0
+                    }
+                }
+                sv_load_cell(d, sv_cell(SV_A_LOCAL, s, 0))
+            }
+        }
+    } else if op == IROp.SlotStore {
+        if inst.a >= 0 && type_is_ptr(inst.tid) {
+            let s = inst.imm
+            let x = *sv_get(inst.a)
+            let fixed = sv_slot_fixed(s)
+            if x.akind != SV_A_NONE && x.aoff >= 0 && fixed {
+                g_sv_slot[s].akind = x.akind; g_sv_slot[s].aslot = x.aslot; g_sv_slot[s].aoff = x.aoff
+            } else { sv_escape(&x) }
+            if fixed { sv_clobber(SV_A_PTEE, s, 0, -1, k) }
+            sv_store_cell(sv_cell(SV_A_LOCAL, s, 0), x.id, x.st, x.line, k)
+        }
+    } else if op == IROp.Load || op == IROp.LoadIdx {
+        if inst.a >= 0 {
+            sv_use(inst.a, inst.line)
+            let a = *sv_get(inst.a)
+            if inst.dst >= 0 {
+                let d = sv_clear(inst.dst)
+                if op == IROp.Load && type_is_ptr(inst.tid) && a.akind != SV_A_NONE && a.aoff >= 0 {
+                    sv_load_cell(d, sv_cell(a.akind, a.aslot, a.aoff + inst.imm))
+                }
+            }
+        }
+    } else if op == IROp.Store || op == IROp.StoreIdx {
+        if inst.a >= 0 {
+            sv_use(inst.a, inst.line)
+            if type_is_ptr(inst.tid) {
+                let a = *sv_get(inst.a)
+                var vv = inst.b
+                if op == IROp.StoreIdx { vv = inst.sret }
+                if vv >= 0 {
+                    let x = *sv_get(vv)
+                    sv_escape(&x)
+                    if a.akind != SV_A_NONE {
+                        if op == IROp.StoreIdx || a.aoff < 0 { sv_clobber(a.akind, a.aslot, 0, -1, k) }
+                        else { sv_store_cell(sv_cell(a.akind, a.aslot, a.aoff + inst.imm), x.id, x.st, x.line, k) }
+                    }
+                }
+            }
+        }
+    } else if op == IROp.Memcpy {
+        sv_use(inst.a, inst.line)
+        sv_use(inst.b, inst.line)
+        if inst.a >= 0 && inst.b >= 0 {
+            let d = *sv_get(inst.a)
+            let s = *sv_get(inst.b)
+            sv_copy_object(&d, &s, inst.imm, k)
+        }
+    } else if op == IROp.Memzero {
+        sv_use(inst.a, inst.line)
+        if inst.a >= 0 {
+            let d = *sv_get(inst.a)
+            if d.akind != SV_A_NONE {
+                sv_note_clobber(d.akind, d.aslot)
+                if d.aoff < 0 { sv_clobber(d.akind, d.aslot, 0, -1, k) }
+                else {
+                    var c = g_sv_slot[d.aslot].head_l
+                    if d.akind == SV_A_PTEE { c = g_sv_slot[d.aslot].head_p }
+                    while c >= 0 {
+                        if g_sv_cell[c].off >= d.aoff && g_sv_cell[c].off < d.aoff + inst.imm {
+                            g_sv_cur[c].id = -1; g_sv_cur[c].st = SV_NUL | SV_NEW | SV_MNUL; g_sv_cur[c].line = 0
+                        }
+                        c = g_sv_cell[c].next
+                    }
+                }
+            }
+        }
+    } else if op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor {
+        sv_use(inst.a, inst.line)
+        if inst.a >= 0 && op != IROp.AtomicLoad {
+            let d = *sv_get(inst.a)
+            if d.akind != SV_A_NONE { sv_clobber(d.akind, d.aslot, 0, -1, k) }
+            if inst.b >= 0 { sv_escape(sv_get(inst.b)) }
+        }
+        if inst.dst >= 0 { sv_clear(inst.dst) }
+    } else if op == IROp.Eq || op == IROp.Ne {
+        if inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
+            let az = sv_get(inst.a).ckn != 0 && sv_get(inst.a).cval == 0
+            let bz = sv_get(inst.b).ckn != 0 && sv_get(inst.b).cval == 0
+            let d = sv_clear(inst.dst)
+            if bz { d.cmp = inst.a } else if az { d.cmp = inst.b }
+            d.cmp_eq = (op == IROp.Eq) as i64
+        }
+    } else if op != IROp.BrZ && op != IROp.BrNZ && op != IROp.Label && op != IROp.Jmp &&
+              op != IROp.BoundsTrap && op != IROp.NullTrap {
+        if op == IROp.Select {
+            if inst.b >= 0 { sv_escape(sv_get(inst.b)) }
+            if inst.aux >= 0 { sv_escape(sv_get(inst.aux)) }
+        }
+        if inst.dst >= 0 { sv_clear(inst.dst) }
+    }
+}
+
+// --- Per-function analysis ---
+
+fn sv_join(b: i64, null_id: i64, nn_id: i64) -> bool {
+    var changed: bool = false
+    let first = g_ma_dfs_vis[b] == 0
+    g_ma_dfs_vis[b] = 1
+    var c: i64 = 0
+    while c < g_sv_nc {
+        let d = &g_sv_in[b * g_sv_nc + c]
+        var id = g_sv_cur[c].id
+        var st = g_sv_cur[c].st
+        let ln = g_sv_cur[c].line
+        if null_id >= 0 && id == null_id && (st & SV_LIVE) != 0 { st = (st & ~SV_LIVE) | SV_NUL }
+        if nn_id >= 0 && id == nn_id && (st & SV_EXACT) == SV_LIVE { st = st & ~(SV_MNUL | SV_MIX) }
+        if first { d.id = id; d.st = st; d.line = ln; changed = true }
+        else if d.id != id || d.st != st {
+            var nid = d.id
+            var nst = d.st | st
+            if d.id != id {
+                if (st & SV_LIVE) == 0 { nid = d.id }
+                else if (d.st & SV_LIVE) == 0 { nid = id }
+                else { nid = -1; nst = (nst & ~SV_LIVE) | SV_OTHER }
+            }
+            if nid != d.id || nst != d.st { d.id = nid; d.st = nst; changed = true }
+            if d.line == 0 { d.line = ln }
+        }
+        c += 1
+    }
+    return changed
+}
+
+fn sv_block(b: i64, start: i64) {
+    g_sv_gen += 1
+    g_sv_ev_cnt = 0
+    var acnt: i64 = 0
+    var k = g_ma_blk_start[b]
+    while k < g_ma_blk_end[b] {
+        sv_step(&g_ir[start + k], k, &acnt)
+        k += 1
+    }
+}
+
+// Successor `which` of the current block; g_sv_cur holds the state at its end
+fn sv_flow(b: i64, start: i64, which: i64) -> bool {
+    var t = g_ma_succ0[b]
+    if which != 0 { t = g_ma_succ1[b] }
+    if t < 0 { return false }
+    var null_id: i64 = -1
+    var nn_id: i64 = -1
+    let last = &g_ir[start + g_ma_blk_end[b] - 1]
+    if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 {
+        let c = *sv_get(last.a)
+        var v = last.a
+        var zero_edge = (last.op == IROp.BrZ) == (which == 0)   // edge taken when the condition is 0
+        if c.cmp >= 0 { v = c.cmp; if c.cmp_eq != 0 { zero_edge = !zero_edge } }
+        let x = sv_get(v)
+        if !zero_edge {
+            if x.id >= 0 && (x.st & SV_EXACT) == SV_LIVE { nn_id = x.id }
+        } else {
+            if x.id >= 0 && (x.st & SV_LIVE) != 0 && (x.st & SV_RA) == 0 { null_id = x.id }
+        }
+    }
+    if sv_join(t, null_id, nn_id) { g_ma_dirty[t] = 1; return true }
+    return false
+}
+
+// Whether a function can hold a view across a release, or do something its callers must know
+fn sv_wanted(fi: i64, start: i64, cnt: i64) -> bool {
+    let f = &g_funcs[fi]
+    var has_ptr_param: bool = false
+    var p: i64 = 0
+    while p < f.param_cnt {
+        let t = g_fn_params[f.param_start + p].type_id
+        if type_is_ptr(t) || type_is_aggregate(t) { has_ptr_param = true; break }
+        p += 1
+    }
+    if has_ptr_param && (type_is_ptr(f.ret_tid) || type_is_aggregate(f.ret_tid)) { return true }
+    var ra: i64 = 0
+    var k: i64 = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Call || op == IROp.CallExtern {
+            let role = audit_call_role(inst, &ra)
+            if role == AllocRole.Free || role == AllocRole.Realloc { return true }
+            if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                if g_sv_sum[inst.imm].cnt > 0 { return true }
+                if has_ptr_param && role == AllocRole.None &&
+                   (g_sv_sum[inst.imm].done == 0 || g_sv_sum[inst.imm].ovf != 0 || (g_sv_sum[inst.imm].clob | g_sv_sum[inst.imm].esc) != 0) { return true }
+            } else if has_ptr_param { return true }
+        } else if has_ptr_param && ((op == IROp.Store || op == IROp.StoreIdx) && type_is_ptr(inst.tid) ||
+                                    op == IROp.Memcpy || op == IROp.Memzero || op == IROp.CallInd ||
+                                    op > IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+fn sv_publish(fi: i64) {
+    let sum = &g_sv_sum[fi]
+    sum.cnt = 0
+    sum.ovf = g_sv_full
+    sum.clob = g_sv_clob
+    sum.esc = 0
+    var s: i64 = 0
+    while s < g_sv_scnt {
+        let sl = &g_all_slots[g_sv_sstart + s]
+        if sl.is_param != 0 && type_is_ptr(sl.type_id) {
+            // A parameter that is reassigned or has its address taken is not followed
+            if !sv_slot_fixed(s) { sum.clob = sum.clob | sv_param_bit(s) }
+            if (g_sv_slot[s].esc & SV_A_PTEE) != 0 { sum.esc = sum.esc | sv_param_bit(s) }
+        }
+        s += 1
+    }
+    sum.view_p = -1
+    if g_sv_view_bad == 0 && g_sv_view_p >= 0 { sum.view_p = g_sv_view_p; sum.view_o = g_sv_view_o }
+    var c: i64 = 0
+    while c < g_sv_nc {
+        if g_sv_cell[c].ent >= 0 && (g_sv_xrel[c] != 0 || g_sv_xrepl[c] != 0) {
+            let sl = &g_all_slots[g_sv_sstart + g_sv_cell[c].slot]
+            var rel: i64 = 0
+            if (g_sv_xrel[c] & 1) != 0 { rel = 1; if (g_sv_xrel[c] & 2) == 0 { rel = 2 } }
+            var off = g_sv_cell[c].off
+            var repl = g_sv_xrepl[c]
+            if g_sv_cell[c].kind == SV_A_LOCAL {
+                repl = 0                                              // the callee's own copy
+                if !type_is_aggregate(sl.type_id) { off = -1 }
+            }
+            if rel != 0 || repl != 0 {
+                if sum.cnt >= SV_EFFS { sum.ovf = 1 }
+                else {
+                    let e = &g_sv_eff[fi * SV_EFFS + sum.cnt]
+                    e.param = sl.param_idx; e.off = off; e.rel = rel; e.repl = repl
+                    sum.cnt += 1
+                }
+            }
+        }
+        c += 1
+    }
+    sum.done = 1
+}
+
+fn sv_function(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let scnt  = g_funcs[fi].slot_count
+    g_sv_sum[fi].view_p = -1
+    if cnt <= 0 { return }
+    if !sv_wanted(fi, start, cnt) { g_sv_sum[fi].done = 1; return }
+    g_sv_fi = fi
+    g_sv_sstart = g_funcs[fi].slot_start
+    g_sv_scnt = scnt
+    if vc > g_sv_val_cap { g_sv_val = mmap_grow_buf(g_sv_val as *u8, g_sv_val_cap, sizeof(SvVal), vc, &g_sv_val_cap) as *SvVal }
+    if scnt > g_sv_slot_cap { g_sv_slot = mmap_grow_buf(g_sv_slot as *u8, g_sv_slot_cap, sizeof(SvSlot), scnt, &g_sv_slot_cap) as *SvSlot }
+    var i: i64 = 0
+    while i < scnt {
+        let s = &g_sv_slot[i]
+        s.nst = 0; s.esc = 0; s.head_l = -1; s.head_p = -1; s.akind = SV_A_NONE; s.aslot = -1; s.aoff = -1
+        i += 1
+    }
+    i = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.SlotStore { g_sv_slot[g_ir[start + i].imm].nst += 1 }
+        i += 1
+    }
+    let blk_cnt = ma_build_cfg(start, cnt, g_funcs[fi].label_count)
+    if blk_cnt <= 0 { return }
+
+    // 1. Find the cells. Copies propagate them between objects, so go over the code twice.
+    g_sv_nc = 0
+    g_sv_full = 0
+    g_sv_clob = 0
+    g_sv_mode = 0
+    g_sv_fgen = g_sv_gen + 1
+    var round: i64 = 0
+    var b: i64 = 0
+    while round < 2 {
+        b = 0
+        while b < blk_cnt { sv_block(b, start); b += 1 }
+        round += 1
+    }
+    let nc = g_sv_nc
+    if nc == 0 { g_sv_view_p = -1; sv_publish(fi); return }
+    if blk_cnt * nc > SV_MAX_STATE { return }
+    if blk_cnt * nc > g_sv_in_cap {
+        g_sv_in = mmap_grow_buf(g_sv_in as *u8, g_sv_in_cap, sizeof(SvCellSt), blk_cnt * nc, &g_sv_in_cap) as *SvCellSt
+    }
+
+    // 2. Iterate to a fixpoint in code order. g_ma_dfs_vis: block reached.
+    b = 0
+    while b < blk_cnt { g_ma_dfs_vis[b] = 0; g_ma_dirty[b] = 0; b += 1 }
+    var c: i64 = 0
+    while c < nc { sv_reset_cell(c); g_sv_xrel[c] = 0; g_sv_xrepl[c] = 0; c += 1 }
+    sv_join(0, -1, -1)
+    g_ma_dirty[0] = 1
+    g_sv_mode = 1
+    var again: bool = true
+    var sweeps: i64 = 0
+    while again {
+        again = false
+        sweeps += 1
+        if sweeps > 40 { return }      // no summary: callers treat the function as unknown
+        b = 0
+        while b < blk_cnt {
+            if g_ma_dirty[b] != 0 {
+                g_ma_dirty[b] = 0
+                c = 0
+                while c < nc { g_sv_cur[c] = g_sv_in[b * nc + c]; c += 1 }
+                sv_block(b, start)
+                if sv_flow(b, start, 0) && g_ma_succ0[b] <= b { again = true }
+                if sv_flow(b, start, 1) && g_ma_succ1[b] <= b { again = true }
+            }
+            b += 1
+        }
+    }
+
+    // 3. Report, and collect the summary at each return
+    g_sv_mode = 2
+    g_sv_view_p = -1
+    g_sv_view_o = 0
+    g_sv_view_bad = 0
+    g_sv_seen_cnt = 0
+    b = 0
+    while b < blk_cnt {
+        if g_ma_dfs_vis[b] != 0 {
+            c = 0
+            while c < nc { g_sv_cur[c] = g_sv_in[b * nc + c]; c += 1 }
+            sv_block(b, start)
+        }
+        b += 1
+    }
+    sv_publish(fi)
+}
+
+// Runs before the first audit_fn, callees first
+fn audit_stale_views() {
+    g_sv_rep_cnt = 0
+    g_sv_sum_cnt = 0
+    if g_func_cnt <= 0 { return }
+    g_sv_sum_cnt = g_func_cnt
+    g_sv_sum = mmap_alloc_buf(g_func_cnt, sizeof(SvSum)) as *SvSum
+    g_sv_eff = mmap_alloc_buf(g_func_cnt * SV_EFFS, sizeof(SvEff)) as *SvEff
+    var ti: i64 = 0
+    while ti < g_ma_topo_cnt {
+        let u = g_ma_topo_order[ti]
+        if u >= 0 && u < g_func_cnt && g_funcs[u].defined != 0 && g_funcs[u].is_runtime_fn == 0 &&
+           g_funcs[u].gpu_stage == GPU_STAGE_NONE && g_funcs[u].alloc_role == AllocRole.None && g_funcs[u].alloc_flags == 0 {
+            sv_function(u)
+        }
+        ti += 1
+    }
+}
