@@ -1,0 +1,154 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// The success values of a function declared `-> @status(ok: ...) T`: sorted, disjoint, non-adjacent closed ranges in
+// g_status_rngs. A bound is stored as a key: the value itself, with the top bit flipped for u64 and pointers, so that
+// the signed order of keys is the order of the type.
+
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+
+const STATUS_I64_MIN = -9223372036854775807 - 1
+const STATUS_I64_MAX = 9223372036854775807
+
+fn status_is_wide_unsigned(tid: i64) -> bool {
+    return type_is_unsigned(type_erase(tid)) && type_sizeof(tid) == 8
+}
+
+fn status_key(tid: i64, v: i64) -> i64 {
+    if status_is_wide_unsigned(tid) { return v ^ STATUS_I64_MIN }
+    return v
+}
+
+fn status_key_min(tid: i64) -> i64 {
+    let r = type_erase(tid)
+    if r == TID_BOOL { return 0 }
+    let bits = type_sizeof(r) * 8
+    if bits == 64 { return STATUS_I64_MIN }
+    if type_is_unsigned(r) { return 0 }
+    return -(1 << (bits - 1))
+}
+
+fn status_key_max(tid: i64) -> i64 {
+    let r = type_erase(tid)
+    if r == TID_BOOL { return 1 }
+    let bits = type_sizeof(r) * 8
+    if bits == 64 { return STATUS_I64_MAX }
+    if type_is_unsigned(r) { return (1 << bits) - 1 }
+    return (1 << (bits - 1)) - 1
+}
+
+// Add [lo, hi] to the ranges start.. of the table's end, keeping them sorted and merged.
+fn status_add_range(start: i64, lo: i64, hi: i64) {
+    if g_status_rng_cnt >= g_status_rng_cap {
+        g_status_rngs = mmap_grow_buf(g_status_rngs as *u8, g_status_rng_cap, sizeof(StatusRange), g_status_rng_cnt + 1, &g_status_rng_cap) as *StatusRange
+    }
+    var i = g_status_rng_cnt
+    while i > start && g_status_rngs[i - 1].lo > lo {
+        g_status_rngs[i] = g_status_rngs[i - 1]
+        i -= 1
+    }
+    g_status_rngs[i].lo = lo
+    g_status_rngs[i].hi = hi
+    g_status_rng_cnt += 1
+    var w = start
+    for r in start + 1..g_status_rng_cnt {
+        let top = g_status_rngs[w].hi
+        if top == STATUS_I64_MAX || g_status_rngs[r].lo <= top + 1 {
+            if g_status_rngs[r].hi > top { g_status_rngs[w].hi = g_status_rngs[r].hi }
+        } else {
+            w += 1
+            g_status_rngs[w] = g_status_rngs[r]
+        }
+    }
+    g_status_rng_cnt = w + 1
+}
+
+// Is `v` (of the function's return type) a success value of status function `fi`?
+fn status_is_ok(fi: i64, v: i64) -> bool {
+    let k = status_key(g_funcs[fi].ret_tid, v)
+    let s = g_funcs[fi].status_start
+    for i in s..s + g_funcs[fi].status_cnt {
+        if k >= g_status_rngs[i].lo && k <= g_status_rngs[i].hi { return true }
+    }
+    return false
+}
+
+const STATUS_EDGE_FAIL    = 0   // no value on this edge is a success value
+const STATUS_EDGE_OK      = 1   // every success value is on this edge, or only success values are
+const STATUS_EDGE_UNKNOWN = 2   // the edge separates some success values from others, or the test is not understood
+
+// What a branch edge on which `result op c` holds says about the result of status function `fi`.
+fn status_edge(fi: i64, op: i64, c: i64) -> i64 {
+    let tid = g_funcs[fi].ret_tid
+    let wide = status_is_wide_unsigned(tid)
+    let is_u = op == IROp.ULt || op == IROp.ULe || op == IROp.UGt || op == IROp.UGe
+    let is_s = op == IROp.SLt || op == IROp.SLe || op == IROp.SGt || op == IROp.SGe
+    if (is_s && wide) || (is_u && !type_is_unsigned(type_erase(tid))) { return STATUS_EDGE_UNKNOWN }
+    let k = status_key(tid, c)
+    let mn = status_key_min(tid)
+    let mx = status_key_max(tid)
+    // The values on the edge, as at most two ranges
+    var lo: [2]i64
+    var hi: [2]i64
+    lo[0] = mn; hi[0] = mx; lo[1] = 1; hi[1] = 0
+    if op == IROp.Eq { lo[0] = k; hi[0] = k }
+    else if op == IROp.Ne {
+        if k == mn { lo[0] = 1; hi[0] = 0 } else { hi[0] = k - 1 }
+        if k != mx { lo[1] = k + 1; hi[1] = mx }
+    }
+    else if op == IROp.SLt || op == IROp.ULt {
+        if k == mn { lo[0] = 1; hi[0] = 0 } else { hi[0] = k - 1 }
+    }
+    else if op == IROp.SLe || op == IROp.ULe { hi[0] = k }
+    else if op == IROp.SGt || op == IROp.UGt {
+        if k == mx { lo[0] = 1; hi[0] = 0 } else { lo[0] = k + 1 }
+    }
+    else if op == IROp.SGe || op == IROp.UGe { lo[0] = k }
+    else { return STATUS_EDGE_UNKNOWN }
+
+    let s = g_funcs[fi].status_start
+    let e = s + g_funcs[fi].status_cnt
+    var any_ok = false
+    var all_ok = true       // every success value is on the edge
+    var only_ok = true      // every value on the edge is a success value
+    for i in s..e {
+        let r = &g_status_rngs[i]
+        var inside = false
+        for j in 0..2 {
+            if lo[j] > hi[j] { continue }
+            if r.lo <= hi[j] && r.hi >= lo[j] { any_ok = true }
+            if r.lo >= lo[j] && r.hi <= hi[j] { inside = true }
+        }
+        if !inside { all_ok = false }
+    }
+    for j in 0..2 {
+        if lo[j] > hi[j] { continue }
+        var inside = false
+        for i in s..e {
+            if lo[j] >= g_status_rngs[i].lo && hi[j] <= g_status_rngs[i].hi { inside = true }
+        }
+        if !inside { only_ok = false }
+    }
+    if !any_ok { return STATUS_EDGE_FAIL }
+    if all_ok || only_ok { return STATUS_EDGE_OK }
+    return STATUS_EDGE_UNKNOWN
+}
+
+// Do two functions have the same success values?
+fn status_same(a: i64, b: i64) -> bool {
+    let n = g_funcs[a].status_cnt
+    if n == 0 || n != g_funcs[b].status_cnt || type_erase(g_funcs[a].ret_tid) != type_erase(g_funcs[b].ret_tid) { return false }
+    for i in 0..n {
+        let x = &g_status_rngs[g_funcs[a].status_start + i]
+        let y = &g_status_rngs[g_funcs[b].status_start + i]
+        if x.lo != y.lo || x.hi != y.hi { return false }
+    }
+    return true
+}

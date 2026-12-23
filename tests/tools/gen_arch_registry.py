@@ -74,6 +74,7 @@ TABLES = {
     "g_fn_params": ("g_fn_param_cnt", "ParamInfo", 0),
     "g_all_slots": ("g_all_slot_cnt", "LocalSlot", 0),
     "g_mem_contracts": ("g_mem_contract_cnt", "MemContract", 0),
+    "g_status_rngs": ("g_status_rng_cnt", "StatusRange", 0),
     "g_ir": ("g_ir_cnt", "IRInst", 0),
     "g_relocs": ("g_reloc_cnt", "Reloc", 0),
     "g_sw_tbls": ("g_sw_tbl_cnt", "SwitchTbl", 0),

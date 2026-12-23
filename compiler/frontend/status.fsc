@@ -1,0 +1,180 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Frontend: `-> @status(ok: ...) T` and the exits that run `errdefer`
+
+import core.mem_io
+import core.diag_sink
+import ir.types
+import lex.lexer
+import ir.ir_defs
+import ir.ir_builder
+import ir.status_set
+import frontend.modules
+import frontend.attrs_types
+import frontend.enums
+import frontend.const_eval
+import frontend.expr_core
+import frontend.archetype
+
+fn status_const(rtid: i64) -> i64 {
+    let pos = g_tok_pos
+    let v = eval_const_expr()
+    if g_fe_poison != 0 { return 0 }
+    check_const_init_type(rtid, v, pos, "a success value in @status must be a constant of the function's return type")
+    return status_key(rtid, v)
+}
+
+// Parse `(ok: PRED)`; the cursor is at '(' and `rtid` is the return type, which follows the contract in the source.
+fn status_parse(rtid: i64, c: *FnSigContracts) {
+    let at = g_tok_pos
+    c.status_start = g_status_rng_cnt
+    tok_expect(TokKind.LParen, "expected '(ok: ...)' after @status")
+    if tok_kind() != TokKind.Ident || !str_eq_cstr(cur_tok().ptr, cur_tok().len, "ok") {
+        tok_die("expected 'ok:' in @status(...)")
+    }
+    tok_adv()
+    tok_expect(TokKind.Colon, "expected ':' after 'ok' in @status(...)")
+    if g_fe_poison != 0 { return }
+    if g_arch_on != 0 && arch_is_flex(rtid) {
+        // The return type is a type parameter: the instances check the values
+        status_add_range(c.status_start, 0, 0)
+        c.status_cnt = 1
+        return
+    }
+    let scalar = type_is_int(rtid) || type_is_enum(rtid) || type_is_ptr(rtid)
+    if !scalar { tok_die_at(at, "@status needs a function that returns a bool, an integer, a plain enum or a pointer"); return }
+
+    let mn = status_key_min(rtid)
+    let mx = status_key_max(rtid)
+    let first = g_tok_pos
+    let op = tok_kind()
+    if op == TokKind.Eq || op == TokKind.Ne || op == TokKind.Lt || op == TokKind.Le || op == TokKind.Gt || op == TokKind.Ge {
+        if op != TokKind.Eq && op != TokKind.Ne && (!type_is_int(rtid) || rtid == TID_BOOL) {
+            tok_die("an ordered comparison in @status needs an integer return type")
+        }
+        tok_adv()
+        let k = status_const(rtid)
+        if g_fe_poison != 0 { return }
+        var lo = mn
+        var hi = mx
+        if op == TokKind.Eq { lo = k; hi = k }
+        else if op == TokKind.Ne {
+            if k > mn { status_add_range(c.status_start, mn, k - 1) }
+            if k < mx { status_add_range(c.status_start, k + 1, mx) }
+            lo = 1; hi = 0
+        }
+        else if op == TokKind.Lt { if k == mn { lo = 1; hi = 0 } else { hi = k - 1 } }
+        else if op == TokKind.Le { hi = k }
+        else if op == TokKind.Gt { if k == mx { lo = 1; hi = 0 } else { lo = k + 1 } }
+        else                     { lo = k }
+        if lo <= hi { status_add_range(c.status_start, lo, hi) }
+    } else {
+        loop {
+            let k = status_const(rtid)
+            if g_fe_poison != 0 { return }
+            status_add_range(c.status_start, k, k)
+            if tok_kind() != TokKind.Comma { break }
+            tok_adv()
+            if tok_kind() == TokKind.RParen { break }
+        }
+    }
+    if tok_kind() != TokKind.RParen { tok_die("expected ')' after the success values in @status(...)"); return }
+    c.status_cnt = g_status_rng_cnt - c.status_start
+
+    // A status that never fails, or always does, tells a caller nothing
+    var some_ok = c.status_cnt > 0
+    var some_bad = c.status_cnt != 1 || g_status_rngs[c.status_start].lo != mn || g_status_rngs[c.status_start].hi != mx
+    if type_is_enum(rtid) {
+        var vals: Buf
+        buf_init(&vals, 4096)
+        defer buf_free(&vals)
+        enum_values(rtid, &vals)
+        if g_enums[g_types[rtid].count].is_open == 0 {
+            some_ok = false
+            some_bad = false
+            for i in 0..vals.len / 8 {
+                let k = status_key(rtid, (vals.data as *i64)[i])
+                var ok = false
+                for r in c.status_start..g_status_rng_cnt {
+                    if k >= g_status_rngs[r].lo && k <= g_status_rngs[r].hi { ok = true }
+                }
+                if ok { some_ok = true } else { some_bad = true }
+            }
+        }
+    }
+    if !some_ok { tok_die_from(first, "no value of the return type satisfies this @status, so the function could never succeed") }
+    if !some_bad { tok_die_from(first, "every value of the return type satisfies this @status, so the function could never fail") }
+}
+
+// The constant in `v` when the instructions that end at `idx` compute it, straight before this point.
+fn status_tail_const(idx: i64, v: i64, out: *i64) -> bool {
+    if idx < 0 { return false }
+    let p = &g_ir[idx]
+    if p.dst != v { return false }
+    if p.op == IROp.ConstI { out[0] = p.imm; return true }
+    if p.op == IROp.Neg && status_tail_const(idx - 1, p.a, out) { out[0] = -out[0]; return true }
+    return false
+}
+
+// Value of `v`, returned from status function `fi`: RET_STATUS_*, or 0 when only known at run time.
+fn status_of_value(fi: i64, v: i64) -> i64 {
+    var c: i64 = 0
+    if !status_tail_const(g_ir_cnt - 1, v, &c) { return 0 }
+    if status_is_ok(fi, c) { return RET_STATUS_OK }
+    return RET_STATUS_FAIL
+}
+
+fn status_cmp(tid: i64, op: i64, v: i64, key: i64) -> i64 {
+    let c = emit_const_i(status_key(tid, key), type_erase(tid))
+    let d = ir_new_vreg(TID_BOOL)
+    ir_emit(op, d, v, c, 0, TID_BOOL)
+    return d
+}
+
+// Emit "does `v` satisfy the @status of function `fi`?" as a bool.
+fn status_emit_test(fi: i64, v: i64) -> i64 {
+    let tid = g_funcs[fi].ret_tid
+    let mn = status_key_min(tid)
+    let mx = status_key_max(tid)
+    var le = IROp.SLe
+    if type_is_unsigned(type_erase(tid)) { le = IROp.ULe }
+    let s = g_funcs[fi].status_start
+    let n = g_funcs[fi].status_cnt
+    // All values but one
+    if n == 2 && g_status_rngs[s].lo == mn && g_status_rngs[s + 1].hi == mx &&
+       g_status_rngs[s].hi + 2 == g_status_rngs[s + 1].lo {
+        return status_cmp(tid, IROp.Ne, v, g_status_rngs[s].hi + 1)
+    }
+    var acc: i64 = -1
+    for i in s..s + n {
+        let r = g_status_rngs[i]
+        var t: i64 = -1
+        if r.lo == r.hi { t = status_cmp(tid, IROp.Eq, v, r.lo) }
+        else {
+            if r.lo != mn {
+                let c = emit_const_i(status_key(tid, r.lo), type_erase(tid))
+                t = ir_new_vreg(TID_BOOL)
+                ir_emit(le, t, c, v, 0, TID_BOOL)
+            }
+            if r.hi != mx {
+                let u = status_cmp(tid, le, v, r.hi)
+                if t < 0 { t = u } else {
+                    let both = ir_new_vreg(TID_BOOL)
+                    ir_emit(IROp.And, both, t, u, 0, TID_BOOL)
+                    t = both
+                }
+            }
+        }
+        if acc < 0 { acc = t } else {
+            let any = ir_new_vreg(TID_BOOL)
+            ir_emit(IROp.Or, any, acc, t, 0, TID_BOOL)
+            acc = any
+        }
+    }
+    return acc
+}
