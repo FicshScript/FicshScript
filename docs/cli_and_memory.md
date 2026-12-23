@@ -387,8 +387,41 @@ The `site` identifier combines the enclosing file, line, function, property and 
 GPU checks share the diagnostic sink. `--check` validates target options, source, call domains, static limits and audit rules without producing instructions. Use `--gpu-emit-only` to exercise code generation. With `--diagnostics=json`, look for `gpu_host_only`, `gpu_host_access`, `gpu_recursion`, `gpu_call` and `gpu_limit`; call diagnostics may include `callChain` and `cause`. Source and CLI errors exit 1; an internal `gpu_ice` exits 70. Include the exact target list and flags in a report.
 
 - `--check`: runs lexing, declarations, IR lowering, the generic template check (every template lowered once with placeholder types, continuing past `T`-dependent operations and nonpositive placeholder-dependent array bounds via an absorbing unknown type, so a broken template nothing instantiates is reported where it is written; errors carry `note: in generic template name[T], checked with placeholder types, declared at file:line`, or a final `"placeholder":true` entry in the JSON `instantiations` array), and the static memory auditor, then exits before code generation without writing an output binary or requiring `main()`.
-- `--diagnostics=json`: emits one JSON diagnostic object per line to stdout (`severity`, `code`, `message`, `file`, `line`, `col`, `endLine`, `endCol`, plus optional `near`, `relatedLine`, `relatedFile`, `instantiations`, and `mem_audit_budget` counters), keeping exit code `0` for success or warnings only and `1` for errors.
+- `--diagnostics=json`: emits one JSON diagnostic object per line to stdout (`severity`, `code`, `message`, `file`, `line`, `col`, `endLine`, `endCol`, plus optional `near`, `expected`, `found`, `note`, `help`, `fix`, `relatedLine`, `relatedFile`, `instantiations`, and `mem_audit_budget` counters; see [Reading an error](#reading-an-error)), keeping exit code `0` for success or warnings only and `1` for errors.
 - `--max-errors=N`: caps the number of frontend errors reported per compile (default `20`; `0` = unlimited). After a simple statement fails, the compiler can check independent declarations, assignments, calls and returns later in the same ordinary function. Recovery stops on uncertain boundaries, control flow, failed bindings or unsafe replay state. The entire failed body is discarded before continuing with the next function. Generic instances and deferred bodies retain function-level recovery. Diagnostics are printed in lowering order (non-generic function bodies first, then generic instances; the placeholder checks of generic templates run after all of those, and only when nothing above failed); exact duplicates are folded, but two different errors on one line are both kept. With more than one error, text mode ends with `ficshc: N error(s)` (plus `(stopped at the --max-errors limit)` when the cap was hit), and JSON mode ends with a `"severity":"note"` object with code `too_many_errors` when the cap was hit. `--max-errors=1` stops at the first error exactly as before. Errors outside function bodies (lexer, declaration, signature, struct-body, and import errors) are still fatal: they flush what was found earlier and stop the compile. The static memory audit runs only when the frontend found no errors. A compile with any error exits `1` and writes no output file.
+
+#### Reading an error
+
+```text
+ficshc error [app.fsc:7:9]: argument type mismatch in function call (near 'n')
+    7 |     add(n, 1)
+      |         ^
+note: expected 'i64', found 'i32'
+note: 'add' is declared at app.fsc:2: fn add(a: i64, b: i64) -> i64
+help: write 'n as i64'
+```
+
+The first line names the place and the rule that was broken. The marked source line follows, then the details: `note` gives facts (the two types, the number of arguments, where a function is declared, the fields or variants that exist) and `help` says what to write. Not every error has details.
+
+The memory checker shows the line of the problem and the line it refers to, if both are in the same function:
+
+```text
+ficshc mem-audit error [fn main:6] [mem_uaf]: definite use-after-free on pointer write (allocation/free at line 5)
+  at app.fsc:6
+    5 |     heap_free(p)    <- allocation/free
+    6 |     p[0] = 1u8
+```
+
+In JSON the details are separate fields:
+
+| Field | Meaning |
+|---|---|
+| `expected`, `found` | The two types. For an operator these are the left and the right operand. |
+| `note`, `help` | The same text as above, without the types. |
+| `relatedFile`, `relatedLine` | Where the function named in `note` is declared. |
+| `fix` | An edit that keeps the meaning of the program: replace `line:col` to `endLine:endCol` (end exclusive, columns count bytes) with `text`. |
+
+`fix` is present only when the edit cannot lose information, for example a missing import, a cast to a wider type or `[..]` after a string. A narrowing cast is suggested in `help` but never in `fix`, because you must decide whether the value fits.
 
 ### Source queries, incremental builds and debugging
 

@@ -6,6 +6,11 @@
 - **Null check fix.** When a helper stored an unchecked `heap_alloc` result in a field of its argument, the caller could lose its null check on that field, so a failed allocation crashed with a segmentation fault instead of a null trap. The check is now left out only if the helper itself has already used the memory on every path. Earlier releases are affected.
 - **Ownership across calls.** The auditor tracks every allocation a call makes, not only the first, and knows that memory belongs to the caller only if the call succeeded. A helper that frees or allocates only under a condition no longer causes a definite error in its callers; if the auditor cannot decide, it warns.
 
+### Diagnostics
+- Errors show the source line with the place marked, and say what to do about it: the expected and the found type with the cast to write, the declaration of a function called with the wrong arguments, the fields or variants that exist, the import a name needs, and similar names. Common constructs from C, Rust, Go, Zig and Python (`x++`, `a ? b : c`, `let mut`, `p->x`, `v.push(3)`, `switch`) get the FicshScript form.
+- Memory checker reports show the file, the line and the allocation or free they refer to.
+- JSON diagnostics gain `expected`, `found`, `note`, `help`, and `fix`, an edit that is safe to apply. Existing fields and messages are unchanged.
+
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 
