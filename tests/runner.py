@@ -654,6 +654,14 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
         400,
     )
 
+    add_if_exists(
+        "fuzz_loop_carry",
+        "diff",
+        "tests/diff/fuzz_loop_carry.py",
+        ["--ficshc", ficshc, "--seeds", "400" if is_nightly else "60", "--jobs", str(min(jobs, 8))] + (["--all"] if is_nightly else []),
+        900 if is_nightly else 400,
+    )
+
     # Pillar: fuzz (ficshc_strict crash & JSON chaos)
     chaos_args = ["--ficshc", ficshc, "--mutations", crash_muts, "--jobs", str(jobs)]
     if strict_ficshc:
