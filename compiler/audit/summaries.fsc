@@ -798,6 +798,89 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
     }
 }
 
+// Bit per MA_FEFF_ALLOC effect: at every return of `fi` the field holds a pointer that the function has read or
+// written through since it stored it, which does not return for a null pointer. Runs after ma_feff_when on the same per-vreg maps and CFG.
+@inline(never)
+fn ma_feff_nonnull(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let blk_cnt = ma_build_cfg(start, g_funcs[fi].ir_count, g_funcs[fi].label_count)
+    var all: i64 = 0
+    for e in 0..fe_cnt { if fe_kind[e] == MA_FEFF_ALLOC { all = all | (1 << e) } }
+    if blk_cnt == 0 || all == 0 { return 0 }
+    var maybe: i64 = 0         // effects that may leave null at some return
+    // g_ma_dirty: 0 = not reached, else 16 | the fields that may be null on entry
+    for b in 0..blk_cnt { g_ma_dirty[b] = 0 }
+    g_ma_dirty[0] = 16 | all
+    var rounds: i64 = 0
+    var changed = true
+    while changed {
+        changed = false
+        rounds += 1
+        if rounds > 64 { return 0 }
+        for b in 0..blk_cnt {
+            var st = g_ma_dirty[b]
+            if st == 0 { continue }
+            var held: [4]i64       // register that holds the present value of the field, or -1
+            var inner: [4]i64      // address computed from it
+            var near: [4]bool      // that address is in the page after it, which no program can access when it is null
+            var fresh: [4]bool     // that value is a new allocation, so a write through it changes no field
+            for e in 0..4 { held[e] = -1; inner[e] = -1; near[e] = false; fresh[e] = false }
+            for k in g_ma_blk_start[b]..g_ma_blk_end[b] {
+                let inst = &g_ir[start + k]
+                let op = inst.op
+                if op == IROp.Store || op == IROp.Load {
+                    var through = false
+                    for e in 0..fe_cnt {
+                        if inst.a < 0 || (held[e] != inst.a && inner[e] != inst.a) { continue }
+                        if fresh[e] { through = true }
+                        if (held[e] == inst.a || near[e]) && inst.imm >= 0 && inst.imm < 2048 { st = st & ~(1 << e) }
+                    }
+                    let fe = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
+                    if op == IROp.Store && !through {
+                        for e in 0..fe_cnt {
+                            // Another field of the same object, or possibly this one
+                            if e != fe && fe >= 0 && fe_param[e] == fe_param[fe] { continue }
+                            if fe < 0 && inst.a >= 0 && g_ma_vreg_loc[inst.a] == fe_param[e] && g_ma_vreg_off_val[inst.a] >= 0 {
+                                let off = g_ma_vreg_off_val[inst.a] + inst.imm
+                                if off >= fe_off[e] + 8 || off + type_sizeof(inst.tid) <= fe_off[e] { continue }
+                            }
+                            held[e] = -1
+                            st = st | (all & (1 << e))
+                        }
+                        if fe >= 0 && inst.b >= 0 { held[fe] = inst.b; inner[fe] = -1; fresh[fe] = g_ma_vreg_aid[inst.b] != 0 }
+                    }
+                    if op == IROp.Load && inst.dst >= 0 {
+                        for e in 0..fe_cnt {
+                            if held[e] == inst.dst { held[e] = -1 }
+                            if inner[e] == inst.dst { inner[e] = -1 }
+                        }
+                        if fe >= 0 { fresh[fe] = fresh[fe] && held[fe] >= 0; held[fe] = inst.dst; inner[fe] = -1 }
+                    }
+                    continue
+                }
+                if op == IROp.Ret { maybe = maybe | (st & all); continue }
+                let quiet = inst_is_pure(op) || op == IROp.SlotLoad || op == IROp.SlotStore || op == IROp.LoadIdx || op == IROp.Arg ||
+                            op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Nop
+                for e in 0..fe_cnt {
+                    if !quiet { held[e] = -1; st = st | (all & (1 << e)) }
+                    if inst.dst >= 0 && held[e] == inst.dst { held[e] = -1 }
+                    if inst.dst >= 0 && inner[e] == inst.dst { inner[e] = -1 }
+                    if op == IROp.Add && inst.a >= 0 && inst.a == held[e] {
+                        inner[e] = inst.dst
+                        near[e] = inst.b >= 0 && g_ma_vreg_ckn[inst.b] != 0 && g_ma_vreg_cval[inst.b] >= 0 && g_ma_vreg_cval[inst.b] < 2048
+                    }
+                }
+            }
+            for s in 0..2 {
+                var to = g_ma_succ0[b]
+                if s == 1 { to = g_ma_succ1[b] }
+                if to >= 0 && (g_ma_dirty[to] | st) != g_ma_dirty[to] { g_ma_dirty[to] = g_ma_dirty[to] | st; changed = true }
+            }
+        }
+    }
+    return all & ~maybe
+}
+
 // Path-sensitive CFG parameter free/realloc summary for `fi` (runs only when p_cfg_mask != 0).
 // Models each pointer param pi in p_cfg_mask assuming caller passed a non-null live pointer:
 //   2 bits per param in 16-bit state `st`: bit 0 = P_ALIVE (still unfreed), bit 1 = P_FREED (freed), 0 = null-guarded/unreached.
@@ -2354,6 +2437,7 @@ fn audit_summarize_one(fi: i64, in_scc_id: *i64, cur_scc: i64) -> i64 {
         for j in 0..fe_cnt { if j != i { others = others | fe_ids[j] } }
         if fe_kind[i] == MA_FEFF_ALLOC && (fe_ids[i] & others) == 0 { own = own | (1 << i) }
     }
+    if new_ret_alloc == 0 && fe_cnt > 0 { own = own | (ma_feff_nonnull(fi, fe_cnt, &fe_param[0], &fe_off[0], &fe_kind[0]) << 8) }
     if new_ret_alloc == 0 && own != g_ma_sum_feff_own[fi] { g_ma_sum_feff_own[fi] = own; changed = 1 }
     // Only record container field effects if function does not return an alloc and is not in a recursive SCC
     if new_ret_alloc == 0 && fe_cnt != g_ma_sum_feff_cnt[fi] {
