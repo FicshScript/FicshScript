@@ -77,7 +77,7 @@ INJECTED_ERRORS = [
     ("let _err_a = take_two(1)", "wrong number of arguments in function call"),
     ("let _err_ga = gen_two(1)", "wrong number of arguments in generic function call"),
     ('let _err_tm: i64 = "not_an_int"', "type mismatch in variable initializer"),
-    ("let = = ;", "expected expression"),
+    ("let = = ;", "expected a name after 'let' or 'var'"),
 ]
 
 # Statement templates grouped by the concrete families that make them valid, so random combinations frequently

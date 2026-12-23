@@ -881,8 +881,8 @@ fn main() -> i64 { return 0 }
 EOF
 run_check_json 1 "$TMP/arch_struct.fsc"
 assert_json "arch_struct" '
-got = [(d["line"], d["message"], d["instantiations"][-1]["name"], d["instantiations"][-1]["placeholder"]) for d in diags]
-assert got == [(1, "unknown type name", "Node[T]", True), (2, "expected expression", "never_used[T]", True)], got
+got = [(d["line"], d["message"][:21], d["instantiations"][-1]["name"], d["instantiations"][-1]["placeholder"]) for d in diags]
+assert got == [(1, "unknown type name", "Node[T]", True), (2, "expected a name after", "never_used[T]", True)], got
 '
 
 # 18. U8: control flow cannot leave a defer body. `return` anywhere in a defer body, and `break` / `continue` whose
