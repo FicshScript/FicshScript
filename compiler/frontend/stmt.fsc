@@ -7,6 +7,8 @@
 
 
 import core.config
+import frontend.enums
+import frontend.expr_postfix
 import frontend.source_info
 import core.mem_io
 import core.diag
@@ -191,13 +193,14 @@ fn match_seen(seen: *Buf, v: i64) -> bool {
 
 // match expr { pat1, pat2 => body, _ => body }
 fn lower_match() {
+    let match_pos = g_tok_pos
     tok_adv()
     var scrut: ExprVal
     let scrut_pos = g_tok_pos
     lower_rval(&scrut)
     let flex = g_arch_on != 0 && arch_is_flex(scrut.tid)
     if flex { arch_note(scrut.tid) }
-    else if !type_is_int(scrut.tid) && !type_is_ptr(scrut.tid) {
+    else if !type_is_int(scrut.tid) && !type_is_ptr(scrut.tid) && !type_is_enum(scrut.tid) {
         tok_die_from(scrut_pos, "match needs an integer, bool, enum or pointer value")
     }
     var seen: Buf       // i64 value of every pattern so far
@@ -205,6 +208,13 @@ fn lower_match() {
     defer buf_free(&seen)
     tok_expect(TokKind.LBrace, "expected '{' after match expression")
     let lbl_end = ir_new_label()
+    var closed = flex           // closed enum: the arms must cover it, or there is a `_` arm. T may be one.
+    if type_is_enum(scrut.tid) {
+        let ei = g_types[scrut.tid].count
+        ensure_enum_resolved(ei)
+        closed = g_enums[ei].is_open == 0
+    }
+    var last_arm: i64 = -1
     while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
         skip_semis()
         if tok_kind() == TokKind.RBrace { break }
@@ -212,6 +222,7 @@ fn lower_match() {
         // Check wildcard `_` arm
         if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "_") {
             tok_adv()
+            closed = false
             tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
             lower_block()
             ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
@@ -242,7 +253,7 @@ fn lower_match() {
         if pcnt == 0 { tok_die("expected pattern before '=>' in match arm") }
         tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
         let lbl_next = ir_new_label()
-        if pcnt == 1 {
+        if pcnt == 1 && !closed {
             let cv = emit_const_i(pats[0], scrut.tid)
             let eq = ir_new_vreg(TID_BOOL)
             ir_emit(IROp.Eq, eq, scrut.vreg, cv, 0, TID_BOOL)
@@ -262,10 +273,20 @@ fn lower_match() {
                 pi += 1
             }
             ir_emit(IROp.Label, lbl_arm, -1, -1, 0, TID_VOID)
+            last_arm = lbl_arm
         }
         lower_block()
         ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
         ir_emit(IROp.Label, lbl_next, -1, -1, 0, TID_VOID)
+    }
+    if closed && g_fe_poison == 0 {
+        // Only a value that is no variant gets here. A checked build traps; the edge into the last arm keeps the match
+        // exhaustive in the CFG without assuming anything about the value.
+        if !flex { enum_check_exhaustive(scrut.tid, &seen, match_pos) }
+        if last_arm >= 0 {
+            if !flex && fe_bounds_enabled() { enum_emit_check(scrut.tid, scrut.vreg, g_types[scrut.tid].inner, g_toks[match_pos].line) }
+            ir_emit(IROp.Jmp, -1, -1, -1, last_arm, TID_VOID)
+        }
     }
     tok_expect(TokKind.RBrace, "expected '}' closing match")
     ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
@@ -381,7 +402,7 @@ fn lower_stmt() {
             let rhs_pos = g_tok_pos
             lower_rval_expect(&rhs, tid)
             if tid < 0 {
-                if rhs.is_lit == 1 && rhs.lit_hi64 != 0 {
+                if rhs.is_lit == 1 && rhs.lit_hi64 != 0 && !type_is_enum(rhs.tid) {
                     tok_die_from(rhs_pos, "integer literal exceeds i64 range; add 'u64' suffix or explicit ': u64' type")
                 }
                 tid = rhs.tid
@@ -559,6 +580,8 @@ fn lower_stmt() {
             let end_pos = g_tok_pos
             var end_e: ExprVal
             lower_rval(&end_e)
+            enum_decay(&first_e)
+            enum_decay(&end_e)
 
             var rng_tid = TID_I64
             if (first_e.tid == TID_U32 && first_e.is_lit == 0) || (end_e.tid == TID_U32 && end_e.is_lit == 0) {
@@ -582,6 +605,7 @@ fn lower_stmt() {
                 tok_adv()
                 let step_pos = g_tok_pos
                 lower_rval(&step_e)
+                enum_decay(&step_e)
                 if step_e.is_lit == 1 {
                     if step_e.lit_neg != 0 || (step_e.lit_val == 0 && step_e.lit_hi64 == 0) {
                         tok_die_from(step_pos, "for loop 'by' step must be positive")
@@ -1091,6 +1115,10 @@ fn lower_stmt() {
         }
 
         // Compound assignment: load old lhs, apply op, store back
+        if type_is_enum(lhs.tid) {
+            tok_die_at(ak_pos, "compound assignment is not defined on an enum; compute on its integer value and convert back with 'as'")
+        }
+        if ak == TokKind.ShlEq || ak == TokKind.ShrEq || type_is_ptr(lhs.tid) { enum_decay(&rhs) }
         if ak == TokKind.ShlEq || ak == TokKind.ShrEq {
             let lhs_ok = (type_is_int(lhs.tid) && lhs.tid != TID_BOOL) || (g_arch_on != 0 && arch_is_flex(lhs.tid))
             let rhs_ok = (type_is_int(rhs.tid) && rhs.tid != TID_BOOL) || (g_arch_on != 0 && arch_is_flex(rhs.tid))

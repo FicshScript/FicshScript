@@ -1,0 +1,327 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Frontend: nominal enums
+// An enum is a distinct type in the frontend and its representation integer in the IR: ir_new_vreg and ir_emit store
+// the representation, and enum_erase_types rewrites every declaration table before the first phase after the frontend.
+// No later phase may assume that a value of enum type is one of the variants. The type is only a declaration (a
+// pointer cast, zeroed memory or foreign code can break it); the check in enum_emit_check is what establishes it.
+
+import core.config
+import core.mem_io
+import ir.types
+import lex.lexer
+import ir.ir_defs
+import ir.ir_builder
+import frontend.attrs_types
+import frontend.const_eval
+import frontend.expr_core
+import frontend.expr_postfix
+import frontend.stmt
+import frontend.archetype
+
+// `: u8` after the enum name. The current token is ':' or '{'.
+fn parse_enum_repr() -> i64 {
+    if tok_kind() != TokKind.Colon { return TID_I64 }
+    tok_adv()
+    let t = cur_tok()
+    if t.kind == TokKind.Ident {
+        var tid: i64 = -1
+        if str_eq_cstr(t.ptr, t.len, "i8")       { tid = TID_I8 }
+        else if str_eq_cstr(t.ptr, t.len, "u8")  { tid = TID_U8 }
+        else if str_eq_cstr(t.ptr, t.len, "i16") { tid = TID_I16 }
+        else if str_eq_cstr(t.ptr, t.len, "u16") { tid = TID_U16 }
+        else if str_eq_cstr(t.ptr, t.len, "i32") { tid = TID_I32 }
+        else if str_eq_cstr(t.ptr, t.len, "u32") { tid = TID_U32 }
+        else if str_eq_cstr(t.ptr, t.len, "i64") { tid = TID_I64 }
+        else if str_eq_cstr(t.ptr, t.len, "u64") { tid = TID_U64 }
+        if tid >= 0 { tok_adv(); return tid }
+    }
+    tok_die("enum representation must be a built-in integer type (i8 to i64, u8 to u64)")
+    return TID_I64
+}
+
+// Record the variants of enum `ei`, starting with the current token at '{'.
+fn parse_enum_body(ei: i64) {
+    let mh = g_enums[ei].mod_hash
+    let eh = g_enums[ei].name_hash
+    let repr = g_types[g_enums[ei].type_id].inner
+    tok_expect(TokKind.LBrace, "expected '{' in enum")
+    var next_val: i64 = 0
+    var hi: i64 = 0
+    var vcnt: i64 = 0
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+        if vcnt > 0 {
+            tok_expect(TokKind.Comma, "expected ',' between enum variants")
+            if tok_kind() == TokKind.RBrace { break }
+        }
+        if tok_kind() != TokKind.Ident { tok_die("expected enum variant name") }
+        let v_pos = g_tok_pos
+        let vt = cur_tok()
+        let vh = fnv1a(vt.ptr, vt.len)
+        tok_adv()
+        if str_eq_cstr(vt.ptr, vt.len, "_") {
+            if tok_kind() == TokKind.Comma { tok_adv() }
+            if tok_kind() != TokKind.RBrace { tok_die_at(v_pos, "'_' marks an open enum and must be its last entry, without a value") }
+            g_enums[ei].is_open = 1
+            break
+        }
+        if tok_kind() == TokKind.Assign {
+            tok_adv()
+            let e_pos = g_tok_pos
+            next_val = eval_const_expr()
+            if g_const_is_float != 0 { tok_die_from(e_pos, "enum variant value must be an integer") }
+            hi = (next_val < 0 && (g_const_hi64 != 0 || g_const_expr_tid == TID_U64)) as i64
+        }
+        if !lit_int_fits(next_val, (next_val < 0 && hi == 0) as i64, hi, repr) {
+            tok_die_at(v_pos, "enum variant value does not fit the enum's representation type")
+        }
+        if enum_var_declared(mh, eh, vh) { tok_die_at(v_pos, "duplicate enum variant name") }
+        enum_var_add_mod(mh, eh, vh, next_val, v_pos)
+        next_val += 1
+        if repr == TID_U64 && next_val < 0 { hi = 1 }
+        vcnt += 1
+    }
+    if vcnt == 0 && g_enums[ei].is_open == 0 { tok_die("an enum needs at least one variant (or '_' for an open enum)") }
+    tok_expect(TokKind.RBrace, "expected '}' closing enum")
+}
+
+// Value and type of variant `vh` of an enum; -1 when the enum has no such variant.
+fn enum_variant(mh: u64, eh: u64, vh: u64, out_val: *i64) -> i64 {
+    if !enum_var_find_mod(mh, eh, vh, out_val) { return -1 }
+    let ei = enum_find_info_mod(mh, eh)
+    if ei < 0 { return TID_I64 }
+    return g_enums[ei].type_id
+}
+
+fn enum_val_is_hi(tid: i64, val: i64) -> i64 {
+    return (val < 0 && type_erase(tid) == TID_U64) as i64
+}
+
+// A variant or a constant of enum type is a compile-time constant: it also adapts, like a literal, to any integer
+// type its value fits.
+fn enum_const_rval(out: *ExprVal, tid: i64, val: i64) {
+    let dst = ir_new_vreg(tid)
+    let idx = ir_emit(IROp.ConstI, dst, -1, -1, val, tid)
+    out.vreg = dst
+    out.tid = tid
+    out.is_lit = 1
+    out.lit_val = val
+    out.lit_ir_idx = idx
+    out.lit_hi64 = enum_val_is_hi(tid, val)
+    out.lit_neg = (val < 0 && out.lit_hi64 == 0) as i64
+}
+
+// Type of a constant subexpression once it is an operand: an enum constant counts as an untyped integer.
+fn const_operand_tid(tid: i64) -> i64 {
+    if tid >= 0 && type_is_enum(tid) { return -1 }
+    return tid
+}
+
+// Use an enum rvalue as its representation. A constant of an i64 enum stays an adaptable literal.
+fn enum_decay(e: *ExprVal) {
+    if !type_is_enum(e.tid) { return }
+    e.tid = g_types[e.tid].inner
+    if e.tid != TID_I64 { clear_lit(e) }
+}
+
+// `e` is one operand of a binary operator and `o` the other.
+fn enum_decay_operand(e: *ExprVal, o: *ExprVal) {
+    if !type_is_enum(e.tid) { return }
+    if e.is_lit == 1 && o.is_lit == 0 && type_is_int(o.tid) && o.tid != TID_BOOL {
+        e.tid = TID_I64
+        return
+    }
+    enum_decay(e)
+}
+
+fn enum_check_comparable(a: i64, b: i64, op_pos: i64) {
+    if a != b && type_is_enum(a) && type_is_enum(b) {
+        tok_die_at(op_pos, "comparison of two different enum types (use an explicit 'as' cast)")
+    }
+}
+
+// Variant values of enum `tid` in ascending order, without repeats, as i64 in `vals`.
+fn enum_values(tid: i64, vals: *Buf) {
+    let ei = g_types[tid].count
+    ensure_enum_resolved(ei)
+    var i: i64 = 0
+    while i < g_enum_var_cnt {
+        if g_enum_vars[i].enum_hash == g_enums[ei].name_hash && g_enum_vars[i].mod_hash == g_enums[ei].mod_hash {
+            let v = g_enum_vars[i].val
+            let n = vals.len / 8
+            var at = n
+            while at > 0 && (vals.data as *i64)[at - 1] > v { at -= 1 }
+            if at == 0 || (vals.data as *i64)[at - 1] != v {
+                buf_u64(vals, v)
+                let p = vals.data as *i64
+                var j = n
+                while j > at { p[j] = p[j - 1]; j -= 1 }
+                p[at] = v
+            }
+        }
+        i += 1
+    }
+}
+
+// Constant converted to enum `tid` with 'as'.
+fn enum_check_const(tid: i64, val: i64, hi64: i64, pos: i64) {
+    let ei = g_types[tid].count
+    ensure_enum_resolved(ei)
+    if g_enums[ei].is_open != 0 {
+        if !lit_int_fits(val, (val < 0 && hi64 == 0) as i64, hi64, g_types[tid].inner) {
+            tok_die_from(pos, "constant does not fit the enum's representation type")
+        }
+        return
+    }
+    var i: i64 = 0
+    while i < g_enum_var_cnt {
+        if g_enum_vars[i].val == val && g_enum_vars[i].enum_hash == g_enums[ei].name_hash &&
+           g_enum_vars[i].mod_hash == g_enums[ei].mod_hash { return }
+        i += 1
+    }
+    tok_die_from(pos, "constant is not the value of any variant of this enum")
+}
+
+// Trap unless `v` (an integer of type `from`) is the value of a variant of the closed enum `tid`. The values form
+// runs of consecutive integers; every run but the last branches past the check, the last one is a range trap.
+fn enum_emit_check(tid: i64, v: i64, from: i64, line: i64) {
+    var vals: Buf
+    buf_init(&vals, 4096)
+    defer buf_free(&vals)
+    enum_values(tid, &vals)
+    let n = vals.len / 8
+    var w = v
+    if type_sizeof(from) < 8 {
+        var wide = TID_I64
+        if type_is_unsigned(from) { wide = TID_U64 }
+        w = emit_cast_if_needed(v, from, wide)
+    }
+    var lbl_ok: i64 = -1
+    var lo: i64 = 0
+    while lo < n {
+        let first = (vals.data as *i64)[lo]
+        var hi = lo + 1
+        while hi < n && (vals.data as *i64)[hi] == first + (hi - lo) { hi += 1 }
+        var off = w
+        if first != 0 {
+            let fv = emit_const_i(first, TID_I64)
+            off = ir_new_vreg(TID_I64)
+            ir_emit(IROp.Sub, off, w, fv, 0, TID_I64)
+        }
+        let cnt = emit_const_i(hi - lo, TID_I64)
+        if hi < n {
+            if lbl_ok < 0 { lbl_ok = ir_new_label() }
+            let inside = ir_new_vreg(TID_BOOL)
+            ir_emit(IROp.ULt, inside, off, cnt, 0, TID_BOOL)
+            ir_emit(IROp.BrNZ, -1, inside, -1, lbl_ok, TID_BOOL)
+        } else {
+            let t = ir_emit(IROp.BoundsTrap, -1, off, cnt, line, TID_VOID)
+            g_ir[t].aux = TRAP_KIND_ENUM
+            g_stat_bounds_emitted += 1
+        }
+        lo = hi
+    }
+    if lbl_ok >= 0 { ir_emit(IROp.Label, lbl_ok, -1, -1, 0, TID_VOID) }
+}
+
+// `out as E`; `out` is an rvalue.
+fn enum_lower_cast(out: *ExprVal, tid: i64, pos: i64) {
+    if out.tid != tid {
+        let flex = g_arch_on != 0 && arch_is_flex(out.tid)
+        enum_decay(out)
+        if !flex && !type_is_int(out.tid) { tok_die_from(pos, "only an integer can be cast to an enum") }
+        if !flex {
+            let last = g_ir_cnt - 1
+            if last >= 0 && g_ir[last].op == IROp.ConstI && g_ir[last].dst == out.vreg {
+                let hi = (out.lit_hi64 != 0 || (out.tid == TID_U64 && g_ir[last].imm < 0)) as i64
+                enum_check_const(tid, g_ir[last].imm, hi, pos)
+            } else {
+                ensure_enum_resolved(g_types[tid].count)
+                if g_enums[g_types[tid].count].is_open == 0 && fe_bounds_enabled() {
+                    enum_emit_check(tid, out.vreg, out.tid, g_toks[pos].line)
+                }
+            }
+        }
+        out.vreg = emit_cast_if_needed(out.vreg, out.tid, tid)
+        out.tid = tid
+    }
+    out.is_lval = 0
+    out.slot_idx = -1
+    out.tmp_slot_p1 = 0
+    out.addr_space = AS_HOST
+    clear_lit(out)
+}
+
+// A match over the closed enum `tid` without '_': every variant value must be among the patterns in `seen`.
+fn enum_check_exhaustive(tid: i64, seen: *Buf, pos: i64) {
+    let ei = g_types[tid].count
+    var vals: Buf
+    buf_init(&vals, 4096)
+    defer buf_free(&vals)
+    enum_values(tid, &vals)
+    var missing: i64 = 0
+    var k: i64 = 0
+    while k < vals.len / 8 {
+        let v = (vals.data as *i64)[k]
+        if !match_seen(seen, v) {
+            if missing == 0 {
+                ib_ensure()
+                g_ib.len = 0
+                g_ib_limit = IB_UNLIMITED
+                ib_cstr("match over enum '")
+                ib_tid(tid)
+                ib_cstr("' does not cover: ")
+            }
+            if missing < 32 {
+                if missing > 0 { ib_cstr(", ") }
+                var i: i64 = 0
+                while g_enum_vars[i].val != v || g_enum_vars[i].enum_hash != g_enums[ei].name_hash ||
+                      g_enum_vars[i].mod_hash != g_enums[ei].mod_hash { i += 1 }
+                let nt = &g_toks[g_enum_vars[i].tok_pos]
+                ib_put(nt.ptr, nt.len)
+            }
+            missing += 1
+        }
+        k += 1
+    }
+    if missing == 0 { return }
+    if missing > 32 { ib_cstr(" and "); ib_uint(missing - 32); ib_cstr(" more") }
+    ib_cstr(" (add the missing arms or a '_' arm)")
+    buf_u8(&g_ib, 0)
+    tok_die_at(pos, g_ib.data)
+}
+
+// Replace enum types by their representation in every table a later phase reads. Compound types keep their own
+// TypeId and change what they point to or contain.
+fn enum_erase_types() {
+    if g_enum_cnt == 0 { return }
+    var i: i64 = 0
+    while i < g_type_cnt {
+        let k = g_types[i].kind
+        if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.Array || k == TypeKind.FnPtr {
+            g_types[i].inner = type_erase(g_types[i].inner)
+        }
+        i += 1
+    }
+    i = 0
+    while i < g_fnptr_param_cnt { g_fnptr_params[i] = type_erase(g_fnptr_params[i]); i += 1 }
+    i = 0
+    while i < g_field_cnt { g_fields[i].type_id = type_erase(g_fields[i].type_id); i += 1 }
+    i = 0
+    while i < g_all_slot_cnt { g_all_slots[i].type_id = type_erase(g_all_slots[i].type_id); i += 1 }
+    i = 0
+    while i < g_fn_param_cnt { g_fn_params[i].type_id = type_erase(g_fn_params[i].type_id); i += 1 }
+    i = 0
+    while i < g_func_cnt { g_funcs[i].ret_tid = type_erase(g_funcs[i].ret_tid); i += 1 }
+    i = 0
+    while i < g_ext_fn_cnt { g_ext_fns[i].ret_tid = type_erase(g_ext_fns[i].ret_tid); i += 1 }
+    i = 0
+    while i < g_global_cnt { g_globals[i].type_id = type_erase(g_globals[i].type_id); i += 1 }
+    i = 0
+    while i < g_const_cnt { g_consts[i].type_id = type_erase(g_consts[i].type_id); i += 1 }
+}
