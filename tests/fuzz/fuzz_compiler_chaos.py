@@ -114,7 +114,7 @@ TOKENS_26_2 = [
     "{", "}", "(", ")", "[", "]", "->", "=>", "..", ",", ";",
     "fn", "let", "var", "const", "struct", "union", "enum", "type",
     "if", "else", "while", "loop", "for", "in", "by", "rev", "break", "continue",
-    "return", "defer", "match", "when", "asm", "extern", "import", "noalias",
+    "return", "defer", "errdefer", "match", "when", "asm", "extern", "import", "noalias",
     "null", "true", "false", "as", "sizeof", "alignof", "offsetof",
     "*u8", "*const u8", "*void", "*const void", "[]i64", "fn(i64) -> i64", "extern fn()",
     "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64",

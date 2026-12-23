@@ -87,7 +87,7 @@ def mutate_text(rng: random.Random, txt: str) -> str:
         toks = txt.split()
         if not toks:
             return txt
-        inject = ["{", "}", "(", ")", "[", "]", "->", "=>", "as", "fn", "struct", "match", "defer", "null", "0", "-1", "*u8", "@alloc", "@free(99)"]
+        inject = ["{", "}", "(", ")", "[", "]", "->", "=>", "as", "fn", "struct", "match", "defer", "errdefer", "@status(ok: 0)", "null", "0", "-1", "*u8", "@alloc", "@free(99)"]
         for _ in range(rng.randint(1, 8)):
             pos = rng.randint(0, len(toks))
             toks.insert(pos, rng.choice(inject))
