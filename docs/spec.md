@@ -178,6 +178,7 @@ Declaration attributes:
 | `@link_name("sym")` | `extern fn` | Foreign symbol name in dynamic import table |
 | `@export` | `fn` | Exports a symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O), or defines an external symbol in a Windows COFF object |
 | `@no_bounds_check` | `fn` | Disables runtime slice/array bounds-check and enum value-check codegen in the function body |
+| `@must_use` | `fn`, `extern fn` | A statement may not drop the result ([rules](#must_use)) |
 | `@allow(mem_...)` | `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 | `@kernel`, `@kernel(...)` | `fn` | GPU entry point, optionally generic; must return void |
 | `@host`, `@device` | `fn` | Restrict a function to one execution domain |
@@ -188,6 +189,14 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - Parameter contracts (placed before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@writes_all(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
 - Return contracts (placed after `->`, before the return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`.
 - Unnamed function-pointer types support only the four inline ownership effects: `fn(i64) -> @alloc *u8`, `fn(@free *u8)`, `fn(@consume *u8)`, and `fn(@realloc *u8, i64) -> *u8`.
+
+### `@must_use`
+
+`@must_use` marks a function whose result a caller may not drop by accident, usually because it is the only sign of a failure. A statement or `defer` whose whole value is the result of such a call is an error: `the result of this @must_use call is dropped; use it, or write 'let _ = ...' to ignore it`. `let _ = f()` evaluates the call and ignores the result on purpose.
+
+- It applies to `fn`, generic `fn` and `extern fn`. The function must return a value.
+- The check looks at direct calls. A function pointer does not carry the attribute.
+- It is a compile-time rule with no effect on generated code. Binding the result to a name that is never read also satisfies it.
 
 ### Conditional Compilation (`when`)
 

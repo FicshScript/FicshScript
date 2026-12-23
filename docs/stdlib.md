@@ -11,6 +11,23 @@ import std.io
 import std.mem as mem
 ```
 
+## Results That Must Be Used
+
+These functions are marked [`@must_use`](spec.md#must_use): a caller that drops the result cannot tell that data was not written, a job was not queued or an out-parameter was not set. Write `let _ = f()` to ignore the result on purpose.
+
+- `std.collections`: `ring_push`, `ring_pop`, `map_put`, `map_get`
+- `std.env`: `env_get`, `env_set`
+- `std.fmt`: `fmt_parse_i64`
+- `std.fs`: `fs_stat`, `fs_lstat`, `fs_fstat`, `fs_lseek`, `fs_fsync`, `fs_mkdir`, `fs_mkdir_p`, `fs_rename`, `fs_dir_next`, `fs_cwd`, `fs_set_cwd`, `fs_exe_path`, `fs_exe_dir`
+- `std.gpu`: `gpu_batch_begin`, `gpu_batch_unordered_begin`, `gpu_batch_unordered_end`, `gpu_batch_end`, `gpu_wait`, `gpu_poll`, `gpu_queue_wait`, `gpu_sync`, `gpu_upload`, `gpu_download`, `gpu_queue_upload_async`, `gpu_queue_download_async`, `gpu_upload_async`, `gpu_download_async`, `gpu_device_caps`
+- `std.mem`: `checked_mul_i64`, `checked_add_i64`, `pool_insert`
+- `std.net`: `net_send`, `net_recv`
+- `std.os`: `os_read`, `os_write`, `os_mprotect_none`, `os_mprotect_rw`
+- `std.process`: `proc_write_stdin`, `proc_read_stdout`, `proc_read_stderr`, `proc_try_wait`, `proc_wait`, `proc_run`
+- `std.sync`: `thread_join`, `spin_try_lock`, `mutex_try_lock`, `rwlock_try_rdlock`, `rwlock_try_wrlock`, `sem_try_wait`, `chan_init`, `chan_send`, `chan_try_send`, `chan_recv`, `chan_try_recv`, `tpool_init`, `tpool_submit`, `tpool_try_submit`
+
+Functions that release or clean up (`os_close`, `os_munmap`, `fs_unlink`, `thread_detach`, `proc_kill`) are not marked. Dropped allocations and handles (`heap_alloc`, `os_open`, `gpu_alloc`) are reported as leaks by the memory auditor.
+
 ## Module Index
 
 | Module | Summary |

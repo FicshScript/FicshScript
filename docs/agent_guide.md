@@ -19,6 +19,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **No mutating `let` bindings or dropping `const`.** `let` always requires `= expr` and is immutable; `&let_var` has type `*const T` and cannot pass to a `*T` parameter. Use `var` when you need mutation or `&x` as `*T`.
 - **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"` and string constant aliases `const S2 = S`, and aggregate `.rodata` tables); use `let` inside functions.
 - **Binary assets.** Use top-level `const DATA = @embed_bytes("assets/table.bin")` for a `[]const u8` with compile-time `DATA.len`, or declare `const DATA: [16]u8 = @embed_bytes("header.bin")` to require an exact size. Paths resolve relative to the declaring file, then explicit `-I` directories. No NUL is appended. See [embedding binary files](spec.md#embedding-binary-files).
+- **Do not drop a `@must_use` result.** `thread_join(&t)`, `chan_send(&ch, v)`, `map_put(&m, k, v)`, `os_write(fd, p, n)`, `gpu_sync(&q)` and similar calls are a compile error as bare statements. Check the result, or write `let _ = thread_join(&t)` to ignore it. The full list is in [stdlib.md](stdlib.md#results-that-must-be-used).
 
 ## 2. Syntax, Precedence, and Quirks
 
@@ -123,6 +124,7 @@ Attach directly above a top-level declaration:
 | `@link_name("c_sym")` | `extern fn` only | Foreign symbol name |
 | `@export` | `fn` (non-generic) | Exports a shared library symbol (`--shared`) or defines an external COFF symbol (`--emit=obj`) |
 | `@no_bounds_check` | `fn`, generic `fn` | Disables runtime slice/array bounds-check codegen in the function body |
+| `@must_use` | `fn`, generic `fn`, `extern fn` | Dropping the result is a compile error; `let _ = f()` ignores it on purpose |
 | `@allow(mem_...)` | `fn`, generic `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 | `@kernel`, `@kernel(workgroup = [64, 1, 1])` | `fn`, generic `fn` | Void GPU entry point; launch from the host |
 | `@device`, `@host` | `fn` | Restrict a helper to one execution domain |
@@ -503,7 +505,7 @@ fn main() -> i64 {
 
     for i in 0..5 {
         vec_push(&items, Item { id: i + 100, weight: (i as f64) * 1.5 })
-        map_put(&lookup, i + 100, i)
+        let _ = map_put(&lookup, i + 100, i)
     }
 
     var idx: i64 = 0
@@ -551,7 +553,7 @@ struct ProdCtx {
 
 fn producer(ctx: *ProdCtx) {
     for i in 1..(ctx.count + 1) {
-        chan_send(ctx.ch, i)
+        let _ = chan_send(ctx.ch, i)
     }
     chan_close(ctx.ch)
 }
@@ -570,7 +572,7 @@ fn main() -> i64 {
     while chan_recv(&ch, &val) {
         sum += val
     }
-    thread_join(&th)
+    let _ = thread_join(&th)
 
     io_print("sum = "); io_print_i64(sum); io_println("")
     return 0
