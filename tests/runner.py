@@ -624,6 +624,9 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
     add_if_exists("fuzz_audit_wrap", "mem_adversary", "tests/proof_soundness/fuzz_audit_wrap.py",
                   ["--ficshc", ficshc, "--seeds", "3000" if is_nightly else "300", "--jobs", str(min(jobs, 4))], 600)
 
+    add_if_exists("fuzz_stale_views", "mem_adversary", "tests/stale_views/gen_stale_views.py",
+                  [ficshc, "--count", "2000" if is_nightly else "200"], 600)
+
     # Pillar: mem_stress (S1-S6)
     stress_args = ["--deep"] if is_nightly else []
     add_if_exists("mem_stress_s1_s6", "mem_stress", "tests/mem_stress/run_stress.sh", stress_args, 600)

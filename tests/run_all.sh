@@ -408,6 +408,7 @@ echo "[12/14] Running 14-blindspot adversarial memory-safety suite (384 cases, 5
 python3 ./tests/proof_soundness/check_elision_golden.py
 python3 ./tests/proof_soundness/run_proof_probes.py
 python3 ./tests/proof_soundness/tier_refinement.py --full --bench --opts=-O0,-O2,-O3
+python3 ./tests/stale_views/gen_stale_views.py ./build/ficshc --count 300
 python3 ./tests/proof_soundness/fuzz_audit_wrap.py --seeds 600 --seed-offset 1 --jobs 4 --check-o0
 
 echo ""
