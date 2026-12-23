@@ -66,6 +66,7 @@ The first command previews a unified diff of the repairs that keep the meaning o
 | A name from a module the file does not import | Adds the `import` |
 | `[]const u8` expected, found a string literal; slice expected, found an array | Adds `[..]` |
 | A wider number expected | Adds the cast, such as `x as i64` |
+| An enum expected, found the number of one of its variants | Writes the variant, such as `Mode.On` |
 | `try` or `errdefer` used as a name, which earlier releases allowed | Renames it to `try_` in every loaded file of the project |
 
 Everything else is your decision, so the helper only reports it: a narrowing cast, a dropped `@must_use` result, a `match` without all variants, any error in one instance of a generic function. A keyword is not renamed if a file also seems to use it as one, or if the name belongs to an `extern` or `@export` function. Files in `std/` and linked files are never changed. Only files the root loads for the selected target are seen: repeat the command for other roots and targets.
