@@ -44,7 +44,6 @@ BODY = [
     ("let v: f64 = 3", ["write '3.0'"], True),
     ("let v: i32 = 1.5", ["write '1.5 as i32' to drop the fraction"], False),
     ("let v: bool = n", ["write 'n != 0'"], False),
-    ("let v: Col = 1", ["write '1 as Col'"], False),
     ("let v: i64 = r()", ["the value is in the Ok of this result"], False),
     ("let v: *P = pv", ["write '&pv'"], False),
     ("let v: P = pp", ["write '*pp'"], False),
@@ -60,6 +59,9 @@ BODY = [
     ('let v = "a" + "b"', ["strbuf_push_cstr"], False),
     ("let v: u8 = 300", ["'u8' holds 0 to 255"], False),
     ("let v: i8 = 200", ["'i8' holds -128 to 127"], False),
+    ("let v: Col = 1", ["expected=Col", "write 'Col.Green'"], True),
+    ("let v: Col = a", ["write 'a as Col'; a value that is no variant stops the program"], False),
+    ("let v: Col = Col.Red | Col.Green", ["for flags end the list of variants with '_'"], False),
     # calls
     ("add(1)", ["expected 2 arguments, found 1", "'add' is declared at", "fn add(a: i64, b: i32) -> i64"], False),
     ("add(n, 1)", ["expected=i64", "write 'n as i64'", "'add' is declared at"], True),
