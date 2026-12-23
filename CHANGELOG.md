@@ -29,6 +29,16 @@ Some programs need small changes. [Porting and Upgrading](docs/porting.md#upgrad
 - Added `std.result` with `enum Res[T, E] { Ok(T), Err(E) }`, for new functions that can fail. Existing `std` functions keep their return codes.
 - **`io_write_all` reports failure (breaking).** It returns `0` or a negative error and must be checked. Before, a full disk or closed pipe went unnoticed. Write `let _ = io_write_all(...)` where the outcome does not matter.
 
+### Optimizer
+- **Wrong results from loops at `-O2` and `-O3`.** Correct programs could silently print or store wrong values. `-O2` is the default level. No case was found at `-O0`, `-O1`, `-Os` or `-Oz`. Rebuild programs that were built with an affected release.
+  - A counter kept across nested loops but mentioned only in the inner one could start again from its old value in each pass of the outer loop: `for p in parts { for i in 0..str_len(p) { out[n] = p[i]; n += 1 } }`. `--memory=strict`, `provenance` and `full` in 26.3.3.0 and 26.3.3.1.
+  - A parameter that a loop changes and that is used only inside the loop could be read uninitialized. In every memory mode, `fast` and `off` included, for loops with a short constant trip count (since 26.1.3.2). In `verified`, `strict`, `provenance` and `full` also for loops with a masked index such as `t[p & 15]` (since 26.1.2.0).
+  - A vectorized or jammed loop could miss that its buffers overlap when its counter did not start at the constant written nearest above it, for example after `if c { i = 0 }` or when an outer loop sets the counter back below 0. In every memory mode, in all releases at least since 26.2.1.3.
+- **Hoisted range checks at `-O2` and `-O3`.** For the same kind of counter, the check that `verified`, `strict`, `provenance` and `full` make once before a loop covered the wrong elements. It could miss an access out of bounds or stop a correct program. Since 26.2.1.0.
+
+### Program entry
+- **An imported `main` no longer replaces the program's own.** When an imported module had a `main`, that one ran instead, without a message. The `main` of the file on the command line now wins. An imported `main` is still used if no file on the command line has one. All releases at least since 26.2.1.3 are affected.
+
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 
