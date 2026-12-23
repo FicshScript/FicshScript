@@ -62,6 +62,9 @@ BODY = [
     ("let v: Col = 1", ["expected=Col", "write 'Col.Green'"], True),
     ("let v: Col = a", ["write 'a as Col'; a value that is no variant stops the program"], False),
     ("let v: Col = Col.Red | Col.Green", ["for flags end the list of variants with '_'"], False),
+    ("for i in 0..n { }", ["expected=i64", "write 'n as i64'"], True),
+    ("for i in n..a { }", ["write 'n as i64'"], True),
+    ("for i in 0..a by n { }", ["write 'n as i64'"], True),
     # calls
     ("add(1)", ["expected 2 arguments, found 1", "'add' is declared at", "fn add(a: i64, b: i32) -> i64"], False),
     ("add(n, 1)", ["expected=i64", "write 'n as i64'", "'add' is declared at"], True),
