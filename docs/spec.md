@@ -357,7 +357,7 @@ Arguments follow the declaration order and use normal literal adaptation. Type i
 
 ### Modules and Imports
 
-`import a.b` loads `a/b.fsc` and binds alias `b`; `import a.b as alias` binds `alias`. Source files use the `.fsc` extension; the legacy `.fs` extension is still accepted (`import a.b` falls back to `a/b.fs` at each search location, after `a/b.fsc`), and `ficshc` prints one warning per build that loads any `.fs` file. Search order:
+`import a.b` loads `a/b.fsc` and binds alias `b`; `import a.b as alias` binds `alias`. Source files use the `.fsc` extension; the legacy `.fs` extension is still accepted (`import a.b` falls back to `a/b.fs` at each search location, after `a/b.fsc`), and `ficshc` prints one warning per build that loads any `.fs` file. Search order: A program starts in the `main` of a file named on the command line. The `main` of an imported module is an ordinary function, unless no file on the command line has a `main`.
 
 1. Current working directory
 2. `-I <dir>` directories in CLI order

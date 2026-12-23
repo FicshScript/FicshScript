@@ -30,7 +30,8 @@ import sys
 import tempfile
 
 C, REPO, CASES = sys.argv[1], sys.argv[2], sys.argv[3]
-NAMES = ["md_dup", "md_selfimp", "spell_plain", "spell_inc", "spell_stems", "spell_err", "spell_inc_err"]
+NAMES = ["md_dup", "md_selfimp", "spell_plain", "spell_inc", "spell_stems", "spell_err", "spell_inc_err",
+         "main_import_own", "main_import_deep"]
 failures = []
 ran = 0
 
