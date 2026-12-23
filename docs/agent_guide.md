@@ -20,6 +20,8 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 - **No local `const`.** `const` is top-level only (supports scalars, string literals `const S = "hi"` and string constant aliases `const S2 = S`, and aggregate `.rodata` tables); use `let` inside functions.
 - **Binary assets.** Use top-level `const DATA = @embed_bytes("assets/table.bin")` for a `[]const u8` with compile-time `DATA.len`, or declare `const DATA: [16]u8 = @embed_bytes("header.bin")` to require an exact size. Paths resolve relative to the declaring file, then explicit `-I` directories. No NUL is appended. See [embedding binary files](spec.md#embedding-binary-files).
 - **Do not drop a `@must_use` result.** `thread_join(&t)`, `chan_send(&ch, v)`, `map_put(&m, k, v)`, `os_write(fd, p, n)`, `gpu_sync(&q)` and similar calls are a compile error as bare statements. Check the result, or write `let _ = thread_join(&t)` to ignore it. The full list is in [stdlib.md](stdlib.md#results-that-must-be-used).
+- **No built-in `Result`, `Option`, `?`, `catch` or `throw`.** Errors are values: `Res[T, E]` from `std.result` with `let v = try f()`, or a code. For "no value" use a `null` pointer, `bool` or your own `enum Opt[T] { Some(T), None }`. Always write the enum's name: `Res.Ok(v)`, not `Ok(v)`.
+- **Numbers are not enums, and `match` on an enum names every variant** (or has a `_` arm). Flags need an open enum: `enum Access { Read = 1, Write = 2, _ }`.
 
 ## 2. Syntax, Precedence, and Quirks
 
@@ -485,6 +487,24 @@ ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 
 Fix errors from the JSON fields rather than from `message` alone: `expected` and `found` are the two types (left and right operand for an operator), `help` says what to write, `note` lists the declaration, fields or variants. Apply `fix` as it is (replace `line:col`..`endLine:endCol` with `text`); it never narrows a value. If there is only `help` with a narrowing cast, check that the value fits first. A failed statement can hide later ones in the same function, so check again after each round. `python3 tools/ficsh.py fix main.fsc --apply` does these rounds for all `fix` edits and prints the errors that are left; run it first after an upgrade.
+
+| Message contains | Cause | Fix |
+|---|---|---|
+| `argument type mismatch in function call`, `type mismatch in variable initializer` | No implicit conversions | Apply `fix`, or the cast in `help` after checking that the value fits. A string for `[]const u8` needs `[..]`; a struct for a pointer needs `&` |
+| `which this file does not import` | Imports are not transitive | Add the named `import` to this file |
+| `is dropped; use it, or write` | `@must_use` or error result ignored | Handle it: `if f() != 0 { ... }`, `try f()`. Use `let _ =` only if failure does not matter |
+| `does not cover` | `match` without all variants | Add the listed arms. Prefer them to `_` |
+| `expected parameter name`, `expected a name after` | Keyword used as a name | Rename it |
+| `expected expression` near `if` or `match` | They are statements | `var x: T` first, assign in the branches |
+| `'try' must be` | `try` inside a larger expression | `let v = try f()` on its own line, then use `v` |
+| `constant is not the value of any variant of this enum` | Cast of a number that no variant has | Correct number, or end the enum with `_` |
+| `definite memory leak before return` | An early return skips the free | `defer heap_free(p)` after the null check; `errdefer` if the caller gets the memory on success |
+| `definite use-after-free`, `potential use of a stale slice or pointer` | Pointer or slice kept across a free or `vec_push` | Take the slice again after the call |
+| `definite null pointer dereference` | Pointer used where it is certainly null | Check it, or assign it first. An unchecked `heap_alloc` compiles and traps at run time if it fails: write `if p == null { return ... }` |
+
+Never silence a memory error with `--no-mem-audit` or `@allow(...)`, and never fix a type error by casting until it compiles: both hide the bug the check found.
+
+To choose how a new function reports failure: `Res[T, E]` with `try` for new code; `@status(ok: 0) i64` for thin wrappers over the OS, C or the GPU and for code that already returns codes; `bool` or a nullable pointer if "not there" is an ordinary answer. [porting.md](porting.md) has compiled before and after examples for older FicshScript, C, Rust and Zig.
 
 Exit codes:
 - `ficshc` returns `0` on success, `1` on compile/CLI error, `70` on an internal GPU compiler error (`gpu_ice`).
