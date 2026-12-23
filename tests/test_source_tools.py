@@ -145,7 +145,7 @@ def cache():
     assert re.search(r"token hits\s*: 1", run(*args).stderr)
     run(CC, "-I", "inc", root, "-o", "plain")
     assert Path("plain").read_bytes() == Path("fresh").read_bytes()
-    for entry in Path("tokens").glob("t2-*"):
+    for entry in Path("tokens").glob("t3-*"):
         entry.write_bytes(b"truncated")
     assert re.search(r"token hits\s*: 0", run(*args).stderr)
     run(CC, "-I", "inc", root, "-o", "plain")

@@ -521,6 +521,7 @@ fn sum_lower_ctor(tid0: i64, tmpl: i64, name_pos: i64, out: *ExprVal) {
     out.is_lval = 0
     out.slot_idx = -1
     out.tmp_slot_p1 = slot + 1
+    out.sum_vi_p1 = vi + 1
 }
 
 // The variant with the pointer is told apart by the pointer not being null, so null is no value of it.
@@ -679,6 +680,153 @@ fn sum_check_exhaustive(sid: i64, seen: *Buf, pos: i64) {
     tok_die_at(pos, g_ib.data)
 }
 
+// --- Error results: an enum with exactly the variants `Ok` and `Err`, at least one of which carries values ---
+
+fn sum_is_result(tid: i64) -> bool {
+    if tid < 0 || !type_is_sum(tid) { return false }
+    ensure_type_laid_out(tid)
+    let sid = g_types[tid].count
+    return g_structs[sid].sum_var_cnt == 2 && sum_find_variant(sid, fnv1a("Ok", 2)) >= 0 && sum_find_variant(sid, fnv1a("Err", 3)) >= 0
+}
+
+// RET_STATUS_* of the error result `e`, or 0 when it is only known at run time.
+fn sum_result_status(e: *ExprVal) -> i64 {
+    if e.tmp_slot_p1 == 0 || e.sum_vi_p1 == 0 { return 0 }
+    if sum_find_variant(g_types[e.tid].count, fnv1a("Ok", 2)) == e.sum_vi_p1 - 1 { return RET_STATUS_OK }
+    return RET_STATUS_FAIL
+}
+
+// Branch to `lbl` when the error result at `addr` is `Err`.
+fn sum_emit_err_branch(tid: i64, addr: i64, as_id: i64, lbl: i64) {
+    let sid = g_types[tid].count
+    let tag = sum_load(addr, 0, g_fields[g_structs[sid].field_start].type_id, as_id)
+    sum_emit_test(sid, tag, sum_find_variant(sid, fnv1a("Err", 3)), true, lbl)
+}
+
+// `try e`, the cursor is at `try`: the value of `e` when it is `Ok`, otherwise return its `Err` from this function.
+// `need`: the value is used. It is left in `out`; a result without one leaves TID_VOID.
+fn sum_lower_try(out: *ExprVal, need: bool) {
+    let pos = g_tok_pos
+    if g_defer_in > 0 {
+        tok_die("control flow cannot leave a defer body: 'try' is not allowed inside 'defer'")
+        return
+    }
+    let ret_tid = g_funcs[g_cur_fn_idx].ret_tid
+    tok_adv()
+    var e: ExprVal
+    lower_rval_expect(&e, -1)
+    if g_fe_poison != 0 { return }
+    out.vreg = -1
+    out.tid = TID_VOID
+    out.slot_idx = -1
+    if g_arch_on != 0 && (arch_is_flex(e.tid) || arch_is_flex(ret_tid)) {
+        // Whether these are error results, and of what, depends on the type arguments
+        arch_note(e.tid)
+        arch_note(ret_tid)
+        out.vreg = emit_const_i(0, TID_I64)
+        out.tid = g_arch_unk
+        return
+    }
+    if !sum_is_result(e.tid) {
+        tok_die_at(pos, "'try' needs an error result: an enum with the two variants Ok and Err, at least one with values")
+        return
+    }
+    if !sum_is_result(ret_tid) {
+        tok_die_at(pos, "'try' returns the error to the caller, so this function must return an error result as well")
+        return
+    }
+    let sid = g_types[e.tid].count
+    let rsid = g_types[ret_tid].count
+    let ok_vi = sum_find_variant(sid, fnv1a("Ok", 2))
+    let err_vi = sum_find_variant(sid, fnv1a("Err", 3))
+    let rerr_vi = sum_find_variant(rsid, fnv1a("Err", 3))
+    let ok_cnt = sum_payload_cnt(sid, ok_vi)
+    let err_cnt = sum_payload_cnt(sid, err_vi)
+    var same = err_cnt == sum_payload_cnt(rsid, rerr_vi)
+    for i in 0..err_cnt {
+        if !same { break }
+        var a: i64 = 0
+        var b: i64 = 0
+        let _ = sum_payload(sid, err_vi, i, &a)
+        let _ = sum_payload(rsid, rerr_vi, i, &b)
+        if a != b && !(g_arch_on != 0 && (arch_is_flex(a) || arch_is_flex(b))) { same = false }
+    }
+    if !same {
+        tok_die_at(pos, "this Err does not carry the same types as the Err this function returns; use 'match' to convert it")
+        return
+    }
+    if ok_cnt > 1 {
+        tok_die_at(pos, "'try' gives one value, but this Ok carries several; use 'match'")
+        return
+    }
+    if need && ok_cnt == 0 { tok_die_at(pos, "this Ok carries no value; write 'try' as a statement of its own"); return }
+    if !need && ok_cnt != 0 {
+        tok_die_at(pos, "the value of this 'try' is dropped; use it, or write 'let _ = try ...' to ignore it")
+        return
+    }
+
+    let addr = e.vreg
+    let as_id = e.addr_space
+    let lbl_ok = ir_new_label()
+    let tag_tid = g_fields[g_structs[sid].field_start].type_id
+    let tag = sum_load(addr, 0, tag_tid, as_id)
+    sum_emit_test(sid, tag, err_vi, false, lbl_ok)
+
+    // The error is copied before the cleanups run, like the value of any `return`
+    var ret_addr = addr
+    if ret_tid != e.tid || e.tmp_slot_p1 == 0 {
+        let slot = fn_add_slot(0u64, ret_tid, 0, 0)
+        g_all_slots[g_cur_slot_base + slot].addr_taken = 1
+        ret_addr = ir_new_vreg(type_make_ptr(ret_tid, 0))
+        ir_emit(IROp.LeaLocal, ret_addr, -1, -1, slot, type_make_ptr(ret_tid, 0))
+        let nullable = g_structs[rsid].sum_kind == SUM_NULLABLE
+        var mz: i64 = -1
+        if !nullable { mz = ir_emit(IROp.Memzero, -1, ret_addr, -1, g_structs[rsid].size, TID_VOID) }
+        for i in 0..err_cnt {
+            var ptid: i64 = 0
+            var v: ExprVal
+            v.vreg = sum_load(addr, sum_payload(sid, err_vi, i, &ptid), ptid, as_id)
+            v.tid = ptid
+            v.slot_idx = -1
+            lower_store_field(ret_addr, sum_payload(rsid, rerr_vi, i, &ptid), ptid, &v)
+        }
+        let rtag = g_fields[g_structs[rsid].field_start].type_id
+        if !nullable {
+            ir_emit(IROp.Store, -1, ret_addr, emit_const_i(rerr_vi, rtag), 0, rtag)
+            sum_zero_gaps(rsid, rerr_vi, ret_addr, mz)
+        } else if err_cnt == 0 {
+            ir_emit(IROp.Store, -1, ret_addr, emit_const_i(0, rtag), 0, rtag)
+        }
+    }
+    run_defers_down_to(0, true)
+    g_ir[ir_emit(IROp.Ret, -1, ret_addr, -1, 0, ret_tid)].aux = RET_STATUS_FAIL
+
+    ir_emit(IROp.Label, lbl_ok, -1, -1, 0, TID_VOID)
+    if g_structs[sid].sum_kind == SUM_TAGGED && fe_bounds_enabled() { sum_check_tag(sid, tag, pos) }
+    if ok_cnt == 0 { return }
+    var vtid: i64 = 0
+    let off = sum_payload(sid, ok_vi, 0, &vtid)
+    out.vreg = sum_load(addr, off, vtid, as_id)
+    out.tid = vtid
+    out.is_lval = 0
+    out.tmp_slot_p1 = 0
+    if type_is_aggregate(vtid) { out.addr_space = as_id }
+}
+
+// Trap on a tag that is no variant
+fn sum_check_tag(sid: i64, tag: i64, pos: i64) {
+    let tag_tid = g_fields[g_structs[sid].field_start].type_id
+    var w = tag
+    if type_sizeof(tag_tid) < 8 {
+        var wide = TID_I64
+        if type_is_unsigned(tag_tid) { wide = TID_U64 }
+        w = emit_cast_if_needed(tag, tag_tid, wide)
+    }
+    let t = ir_emit(IROp.BoundsTrap, -1, w, emit_const_i(g_structs[sid].sum_var_cnt, TID_I64), g_toks[pos].line, TID_VOID)
+    g_ir[t].aux = TRAP_KIND_ENUM
+    g_stat_bounds_emitted += 1
+}
+
 // match over the enum value `scrut`; the cursor is at '{'.
 fn sum_lower_match(scrut: *ExprVal, match_pos: i64) {
     let tid = scrut.tid
@@ -783,17 +931,7 @@ fn sum_lower_match(scrut: *ExprVal, match_pos: i64) {
         let last = seen.len / 8 == n
         let lbl_next = ir_new_label()
         if last {
-            if g_structs[sid].sum_kind == SUM_TAGGED && fe_bounds_enabled() {
-                var w = tag
-                if type_sizeof(tag_tid) < 8 {
-                    var wide = TID_I64
-                    if type_is_unsigned(tag_tid) { wide = TID_U64 }
-                    w = emit_cast_if_needed(tag, tag_tid, wide)
-                }
-                let t = ir_emit(IROp.BoundsTrap, -1, w, emit_const_i(n, TID_I64), g_toks[match_pos].line, TID_VOID)
-                g_ir[t].aux = TRAP_KIND_ENUM
-                g_stat_bounds_emitted += 1
-            }
+            if g_structs[sid].sum_kind == SUM_TAGGED && fe_bounds_enabled() { sum_check_tag(sid, tag, match_pos) }
         } else {
             let lbl_arm = ir_new_label()
             for i in 0..pcnt {
