@@ -1,6 +1,6 @@
 # FicshScript Standard Library (`std/`)
 
-The standard library is written in FicshScript and supports all six host targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/fs`, `std/process`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, and `std/testing` use direct kernel syscalls with no `libc` dependency. `std.sync` uses `libc.so.6` for pthreads, `std.dynlib` uses it for runtime dynamic loading (`libdl.so` on Android), `std.env` uses it for process environment variables, and `std.gpu` builds on `std.dynlib` and `std.env`. On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`/`libdl.so`).
+The standard library is written in FicshScript and supports all six host targets: Linux (`x86_64`, `aarch64`), Android (`aarch64`), Windows (`x86_64`), and macOS (`aarch64`, `x86_64`). On Linux, `std/os`, `std/fs`, `std/process`, `std/io`, `std/mem`, `std/collections`, `std/fmt`, `std/math`, `std/net`, `std/result`, and `std/testing` use direct kernel syscalls with no `libc` dependency. `std.sync` uses `libc.so.6` for pthreads, `std.dynlib` uses it for runtime dynamic loading (`libdl.so` on Android), `std.env` uses it for process environment variables, and `std.gpu` builds on `std.dynlib` and `std.env`. On Windows, macOS, and Android, the OS modules call native platform libraries (`kernel32.dll`/`ws2_32.dll`, `libSystem.B.dylib`, and Bionic `libc.so`/`libdl.so`).
 
 Under [FSPL-1.0 Section 5.2](../LICENSE.md), all `std/` files are Runtime Components: binaries compiled from your code may be distributed under any license.
 
@@ -19,6 +19,7 @@ These functions are marked [`@must_use`](spec.md#must_use): a caller that drops 
 - `std.env`: `env_get`, `env_set`
 - `std.fmt`: `fmt_parse_i64`
 - `std.fs`: `fs_stat`, `fs_lstat`, `fs_fstat`, `fs_lseek`, `fs_fsync`, `fs_mkdir`, `fs_mkdir_p`, `fs_rename`, `fs_dir_next`, `fs_cwd`, `fs_set_cwd`, `fs_exe_path`, `fs_exe_dir`
+- `std.io`: `io_write_all`
 - `std.gpu`: `gpu_batch_begin`, `gpu_batch_unordered_begin`, `gpu_batch_unordered_end`, `gpu_batch_end`, `gpu_wait`, `gpu_poll`, `gpu_queue_wait`, `gpu_sync`, `gpu_upload`, `gpu_download`, `gpu_queue_upload_async`, `gpu_queue_download_async`, `gpu_upload_async`, `gpu_download_async`, `gpu_device_caps`
 - `std.mem`: `checked_mul_i64`, `checked_add_i64`, `pool_insert`
 - `std.net`: `net_send`, `net_recv`
@@ -44,6 +45,7 @@ Functions that release or clean up (`os_close`, `os_munmap`, `fs_unlink`, `threa
 | [`std.math`](#stdmath) | Math constants, min/max/abs/clamp/floor, `sin_f64`/`cos_f64`, `dot_f32x4`, `Rng64` |
 | [`std.sync`](#stdsync) | Atomics, OS `Thread`, `SpinLock`/`Mutex`/`RWLock`/`CondVar`/`Semaphore`/`Barrier`/`Once`, `Channel[T]`, `ThreadPool`, `parallel_for` |
 | [`std.net`](#stdnet) | Cross-platform IPv4 TCP sockets |
+| [`std.result`](#stdresult) | `Res[T, E]`, the result of an operation that can fail |
 | [`std.testing`](#stdtesting) | Minimal test assertions and pass/fail exit status |
 | [`std.gpu`](#stdgpu) | GPU devices, capabilities, buffers, transfers, queues, tickets and ballot helpers |
 
@@ -181,11 +183,11 @@ Cross-platform child process execution backed by direct kernel syscalls on Linux
 
 ## `std.io`
 
-Unbuffered writing to `OS_STDOUT` and `OS_STDERR`. Strings are NUL-terminated `*const u8`.
+Unbuffered writing to `OS_STDOUT` and `OS_STDERR`. Strings are NUL-terminated `*const u8`. The printing functions do not report failed writes; use `io_write_all` for data that must arrive.
 
 | Signature | Behavior |
 |---|---|
-| `io_write_all(fd: i64, ptr: *const u8, len: i64)` | Loops `os_write` until all `len` bytes are written or an error occurs. |
+| `io_write_all(fd: i64, ptr: *const u8, len: i64) -> @status(ok: 0) i64` | Loops `os_write` until all `len` bytes are written. Returns `0`, or a negative error (`-1` if `os_write` wrote nothing); some of the bytes may have been written then. Must be checked. |
 | `io_print(s: *const u8)` | Writes `s` to stdout. |
 | `io_println(s: *const u8)` | Writes `s` followed by `\n` to stdout. |
 | `io_eprint(s: *const u8)` | Writes `s` to stderr. |
@@ -441,6 +443,30 @@ Constants: `AF_INET = 2`, `SOCK_STREAM = 1`, `SOCK_DGRAM = 2`, `SOL_SOCKET` (`0x
 | `net_send(fd: i64, buf: *const u8, len: i64) -> i64` | Sends up to `len` bytes. |
 | `net_recv(fd: i64, buf: *u8, len: i64) -> i64` | Receives up to `len` bytes. |
 | `net_close(fd: i64)` | Closes a socket. |
+
+## `std.result`
+
+| Declaration | Use |
+|---|---|
+| `enum Res[T, E] { Ok(T), Err(E) }` | Return type of a function that yields a `T` or explains with an `E` why it could not |
+
+```ficsh
+import std.result
+
+fn half(x: i64) -> Res[i64, i32] {
+    if x % 2 != 0 { return Res.Err(7) }
+    return Res.Ok(x / 2)
+}
+
+fn quarter(x: i64) -> Res[i64, i32] {
+    let h = try half(x)         // returns the Err to the caller of quarter
+    return half(h)
+}
+```
+
+Read a result with `match`, or pass its error on with [`try`](spec.md#error-results-and-try). Dropping one is a compile error. With an `enum` of your own as `E`, `match` checks that every error is handled. The module has no code, so importing it adds nothing to a program.
+
+The other `std` modules do not use `Res`: they wrap system calls and return their codes.
 
 ## `std.testing`
 

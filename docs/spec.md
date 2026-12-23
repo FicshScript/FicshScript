@@ -261,12 +261,12 @@ The memory auditor uses the declaration on both sides of a call:
 
 ### Error results and `try`
 
-An error result is an [enum with values](#enums-with-values) that has exactly the two variants `Ok` and `Err`, in either order. Each may carry any values or none, but an enum where neither does is a plain enum. The name of the enum does not matter and `std` does not define one.
+An error result is an [enum with values](#enums-with-values) that has exactly the two variants `Ok` and `Err`, in either order. Each may carry any values or none, but an enum where neither does is a plain enum. Use `Res[T, E]` from [`std.result`](stdlib.md#stdresult) unless `Ok` or `Err` needs a different number of values; the name of the enum does not matter.
 
 ```ficsh
-enum Res[T] { Ok(T), Err(i64) }
+import std.result
 
-fn load(path: *const u8) -> Res[Image] {
+fn load(path: *const u8) -> Res[Image, i64] {
     let fd = try open_file(path)
     defer os_close(fd)
     let head = try read_header(fd)

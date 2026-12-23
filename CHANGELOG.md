@@ -12,6 +12,10 @@
 - JSON diagnostics gain `expected`, `found`, `note`, `help`, and `fix`, an edit that is safe to apply. Existing fields and messages are unchanged.
 - **Reserved words (breaking).** Naming a function, variable, parameter, field, variant, type or import alias after a keyword is an error at the declaration. Before, some of these compiled and failed at the first use. `try` and `errdefer` are new keywords.
 
+### Standard library
+- Added `std.result` with `enum Res[T, E] { Ok(T), Err(E) }`, for new functions that can fail. Existing `std` functions keep their return codes.
+- **`io_write_all` reports failure (breaking).** It returns `0` or a negative error and must be checked. Before, a full disk or closed pipe went unnoticed. Write `let _ = io_write_all(...)` where the outcome does not matter.
+
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 

@@ -102,7 +102,7 @@ fn len_of[T, const N: u32](a: [N]T) -> u32 { return N }   // N inferred from the
 - Enums with values: build with `Res.Ok(3)`, `Shape.Rect(2.0, 3.0)`, `Opt.None`; read only with `match r { Res.Ok(v) => { ... } Res.Err(e) => { ... } }`. Name every value or write `_` for it. Names are immutable copies; to change a value in place, assign a whole new one (`s = Shape.Circle(r * 2.0)`). Type arguments come from the expected type or the values, else write `Opt[i64].None`. No nested patterns, no `==`, no `as`, no field access. An enum such as `enum Opt[T] { Some(T), None }` over a pointer is stored as that pointer, and `Opt.Some(null)` is an error. See [enums with values](spec.md#enums-with-values).
 - `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, union, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
 - `errdefer stmt` / `errdefer { ... }`: like `defer`, but runs only when a `return` fails. The function must say which results succeed: `fn init(b: *Buf) -> @status(ok: 0) i64`, `@status(ok: >= 0) i64`, `@status(ok: true) bool`, `@status(ok: St.Done, St.Partial) St`, `@status(ok: != null) *T`. `@status` implies `@must_use`. See [`@status` and `errdefer`](spec.md#status-and-errdefer).
-- `try`: for enums with exactly the variants `Ok` and `Err`, such as `enum Res[T] { Ok(T), Err(i64) }` (define your own; `std` has none). `let v = try f()`, `v = try f()`, or `try f()` when `Ok` has no value. On `Err` it runs `errdefer` and `defer`, then returns that error; this function's `Err` must carry the same types. Not inside a larger expression: write `let a = try f()` first, and `return f()` rather than `return try f()`. A dropped error result is a compile error. See [error results](spec.md#error-results-and-try).
+- `try`: for enums with exactly the variants `Ok` and `Err`, such as `Res[T, E]` from `std.result`. `let v = try f()`, `v = try f()`, or `try f()` when `Ok` has no value. On `Err` it runs `errdefer` and `defer`, then returns that error; this function's `Err` must carry the same types. Not inside a larger expression: write `let a = try f()` first, and `return f()` rather than `return try f()`. A dropped error result is a compile error. See [error results](spec.md#error-results-and-try).
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers
@@ -361,7 +361,7 @@ Use these signatures and the [standard library reference](stdlib.md). `std.gpu` 
 - Functions (`@acquire_res("process", fail=null)`): `proc_spawn(argv: []const *const u8, opts: *const ProcOpts) -> *Process`, `proc_pid(p) -> i64`, `proc_write_stdin(p, buf, len) -> i64`, `proc_read_stdout(p, buf, len) -> i64`, `proc_read_stderr(p, buf, len) -> i64`, `proc_close_stdin(p)`, `proc_try_wait(p, out) -> i64`, `proc_kill(p) -> i64`, `proc_wait(p, out) -> i64`, `proc_close(p)`, `proc_run(argv, opts, out) -> i64`
 
 ### `std.io`
-- `io_write_all(fd: i64, ptr: *const u8, len: i64)`
+- `io_write_all(fd: i64, ptr: *const u8, len: i64) -> @status(ok: 0) i64` (check it, or `let _ =`)
 - `io_print(s: *const u8)`, `io_println(s: *const u8)`
 - `io_eprint(s: *const u8)`, `io_eprintln(s: *const u8)`
 - `io_print_i64(v: i64)`, `io_print_hex(v: u64)`, `io_print_f64(v_in: f64, decimals: i64)`
@@ -410,6 +410,9 @@ Use these signatures and the [standard library reference](stdlib.md). `std.gpu` 
 - `net_init()`, `net_htons(v: u16) -> u16`, `net_ipv4(a: u8, b: u8, c: u8, d: u8) -> u32`, `net_make_addr(ip: u32, port: u16) -> SockAddrIn`
 - `net_tcp_socket() -> i64`, `net_tcp_listen(ip: u32, port: u16, backlog: i64) -> i64`, `net_tcp_accept(listen_fd: i64) -> i64`, `net_tcp_connect(ip: u32, port: u16) -> i64`
 - `net_send(fd: i64, buf: *const u8, len: i64) -> i64`, `net_recv(fd: i64, buf: *u8, len: i64) -> i64`, `net_close(fd: i64)`
+
+### `std.result`
+- `enum Res[T, E] { Ok(T), Err(E) }`: the error result for new code that can fail; use it with `try` and `match`
 
 ### `std.testing`
 - `test_expect(cond: bool, name: *const u8)`, `test_eq_i64(got: i64, want: i64, name: *const u8)`, `test_near_f64(got: f64, want: f64, eps: f64, name: *const u8)`, `test_finish() -> i64`

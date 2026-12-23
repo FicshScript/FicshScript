@@ -57,7 +57,7 @@ Compile and run:
 ./hello
 ```
 
-On Linux x86-64 and AArch64, programs that only use the direct-syscall modules (`std.os`, `std.fs`, `std.process`, `std.io`, `std.fmt`, `std.mem`, `std.collections`, `std.math`, `std.net`, `std.testing`) emit standalone ELF64 binaries with no `libc` dependency (defaults are `-O2 --cpu=baseline --memory=fast`); `std.sync`, `std.dynlib`, `std.env`, and `std.gpu` load system libraries on demand.
+On Linux x86-64 and AArch64, programs that only use the direct-syscall modules (`std.os`, `std.fs`, `std.process`, `std.io`, `std.fmt`, `std.mem`, `std.collections`, `std.math`, `std.net`, `std.result`, `std.testing`) emit standalone ELF64 binaries with no `libc` dependency (defaults are `-O2 --cpu=baseline --memory=fast`); `std.sync`, `std.dynlib`, `std.env`, and `std.gpu` load system libraries on demand.
 
 `main` can optionally take `(argc: i64, argv: **u8) -> i64`:
 
