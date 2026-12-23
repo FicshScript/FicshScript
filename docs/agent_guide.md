@@ -23,8 +23,8 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 
 ## 2. Syntax, Precedence, and Quirks
 
-### Keywords (32)
-`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
+### Keywords (33)
+`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `try`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 
 ### Comments and Separators
 - `// line comment` and non-nesting `/* block comment */`.
@@ -102,6 +102,7 @@ fn len_of[T, const N: u32](a: [N]T) -> u32 { return N }   // N inferred from the
 - Enums with values: build with `Res.Ok(3)`, `Shape.Rect(2.0, 3.0)`, `Opt.None`; read only with `match r { Res.Ok(v) => { ... } Res.Err(e) => { ... } }`. Name every value or write `_` for it. Names are immutable copies; to change a value in place, assign a whole new one (`s = Shape.Circle(r * 2.0)`). Type arguments come from the expected type or the values, else write `Opt[i64].None`. No nested patterns, no `==`, no `as`, no field access. An enum such as `enum Opt[T] { Some(T), None }` over a pointer is stored as that pointer, and `Opt.Some(null)` is an error. See [enums with values](spec.md#enums-with-values).
 - `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, union, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
 - `errdefer stmt` / `errdefer { ... }`: like `defer`, but runs only when a `return` fails. The function must say which results succeed: `fn init(b: *Buf) -> @status(ok: 0) i64`, `@status(ok: >= 0) i64`, `@status(ok: true) bool`, `@status(ok: St.Done, St.Partial) St`, `@status(ok: != null) *T`. `@status` implies `@must_use`. See [`@status` and `errdefer`](spec.md#status-and-errdefer).
+- `try`: for enums with exactly the variants `Ok` and `Err`, such as `enum Res[T] { Ok(T), Err(i64) }` (define your own; `std` has none). `let v = try f()`, `v = try f()`, or `try f()` when `Ok` has no value. On `Err` it runs `errdefer` and `defer`, then returns that error; this function's `Err` must carry the same types. Not inside a larger expression: write `let a = try f()` first, and `return f()` rather than `return try f()`. A dropped error result is a compile error. See [error results](spec.md#error-results-and-try).
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
 ### Arrays, Slices, Pointers, Structs, and Function Pointers

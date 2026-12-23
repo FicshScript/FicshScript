@@ -9,7 +9,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 ## 1. Lexical Structure
 
 - Comments: `//` line comments and non-nesting `/* ... */` block comments.
-- Keywords (32): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
+- Keywords (33): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `try`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 - Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), with optional explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `255u8`, `-128i8`). Unsuffixed integer literals adapt to the expected integer type in declarations, assignments, calls, returns, and binary operations (with compile-time range checking), defaulting to `i64` when unconstrained.
 - Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Unsuffixed float literals adapt to `f32` or `f64` from context and default to `f64`; suffixes `f32` and `f64` force an exact type. Literals are converted exactly with round-half-to-even (subnormals included; values past `f64` range become `inf`).
 - Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\"'`, `'\\'`, `'\xHH'` (two hex digits). Unknown escape sequences are a compile error. Unsuffixed byte value `0..255` adapting to integer contexts (default `i64`).
@@ -251,13 +251,39 @@ fn pair_init(b: *Pair, n: i64) -> @status(ok: 0) i64 {
 - After `ok:` comes a list of constants (`0`, `St.Done, St.Partial`, `true`) or one comparison with a constant (`>= 0`, `!= null`). `<`, `<=`, `>` and `>=` need an integer type. It is an error if every value of the type would be a success, or none.
 - `@status` implies [`@must_use`](#must_use). It is not available on `extern fn`, and a function pointer does not carry it.
 - `errdefer stmt` and `errdefer { ... }` run when a `return` leaves their scope with a failure. They share one last-in first-out order with `defer`, and the same rules apply: the return value is captured first (U6) and control flow may not leave the body (U8). Reaching the end of the scope, `break`, `continue` and a successful `return` do not run them.
-- `errdefer` is an error in a function without `@status` and inside a `defer` body.
+- `errdefer` also works in a function that returns an [error result](#error-results-and-try). It is an error in any other function and inside a `defer` body.
 - If the compiler knows whether the returned value is a success, the `return` contains no test. Otherwise the value is tested once, and only when an `errdefer` is pending.
 
 The memory auditor uses the declaration on both sides of a call:
 
 - In the caller, memory the function allocates into its out-parameters belongs to the caller only on a branch where every possible result is a success. Dropping it there is a leak; after a failure there is nothing to free. If the result is not compared with a constant, the auditor assumes neither.
 - In the function, a `return` that is known to fail while such memory is certainly still held is an error. When that is not certain, nothing is reported.
+
+### Error results and `try`
+
+An error result is an [enum with values](#enums-with-values) that has exactly the two variants `Ok` and `Err`, in either order. Each may carry any values or none, but an enum where neither does is a plain enum. The name of the enum does not matter and `std` does not define one.
+
+```ficsh
+enum Res[T] { Ok(T), Err(i64) }
+
+fn load(path: *const u8) -> Res[Image] {
+    let fd = try open_file(path)
+    defer os_close(fd)
+    let head = try read_header(fd)
+    let px = heap_alloc(head.size)
+    if px == null { return Res.Err(-12) }
+    errdefer heap_free(px)
+    let _ = try read_pixels(fd, px, head.size)
+    return Res.Ok(Image { px: px, w: head.w, h: head.h })
+}
+```
+
+- `try e` evaluates the error result `e`. If it is `Ok(v)`, its value is `v`. If it is `Err`, the function returns an `Err` with the same values after running its pending `errdefer` and `defer` statements.
+- `try` stands alone as the whole value of a `let`, `var` or `=`, or as a statement when `Ok` carries no value. It cannot be part of a larger expression. A `return` needs no `try`: return the error result itself.
+- The enclosing function must return an error result whose `Err` carries the same types. The `Ok` types may differ. Use `match` to convert one kind of error into another, or when `Ok` carries several values.
+- `try` is an error inside a `defer` or `errdefer` body (U8).
+- `errdefer` treats `Err` as the failure. A statement may not drop an error result, whether it comes from a function or a function pointer: use `try` or `match`, or write `let _ = f()`.
+- A `return` of `Err` while memory the function allocated into an out-parameter is certainly still held is an error, as with [`@status`](#status-and-errdefer).
 
 ### Conditional Compilation (`when`)
 
