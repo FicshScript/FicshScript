@@ -206,6 +206,7 @@ python3 tests/test_slice_bounds.py ./build/ficshc
 python3 tests/test_field_recurrence.py ./build/ficshc
 python3 tests/test_consume_effect.py ./build/ficshc
 python3 tests/test_aggregate_return.py ./build/ficshc
+python3 tests/test_call_ownership.py ./build/ficshc
 python3 tests/test_extent_query.py ./build/ficshc
 python3 tests/test_alias_release.py ./build/ficshc
 python3 tests/test_slice_storage.py ./build/ficshc
