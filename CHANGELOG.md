@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Memory audit
+- **Null check fix.** When a helper stored an unchecked `heap_alloc` result in a field of its argument, the caller could lose its null check on that field, so a failed allocation crashed with a segmentation fault instead of a null trap. The check is now left out only if the helper itself has already used the memory on every path. Earlier releases are affected.
+- **Ownership across calls.** The auditor tracks every allocation a call makes, not only the first, and knows that memory belongs to the caller only if the call succeeded. A helper that frees or allocates only under a condition no longer causes a definite error in its callers; if the auditor cannot decide, it warns.
+
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 
