@@ -34,6 +34,7 @@ CASES=(
     "$DIR/07_concurrency_clean.fsc"
     "$DIR/08_outparam_tpool_clean.fsc"
     "$DIR/10_realworld_ffi_and_arena_churn.fsc"
+    "$DIR/11_slices_and_growth_clean.fsc"
 )
 
 WARN_OK_CASES=(
