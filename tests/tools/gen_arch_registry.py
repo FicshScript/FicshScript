@@ -137,6 +137,9 @@ EXCLUDE = {
     # allocators and scratch with no meaning between uses
     "g_arena_*": "bump allocator; allocations made during the check are leaked on purpose (buffers may point in)",
     "g_read_scratch": "file-read scratch buffer",
+    "g_ex": "details of the diagnostic being built; cleared after each one",
+    "g_src_text*": "texts of the files read, for the source line under a diagnostic",
+    "g_std_text*": "cache of standard library texts, for 'add import std.x'",
     "g_ib": "instance-name scratch text for diagnostics",
     "g_ib_limit": "scratch for g_ib",
     "g_ib_cut": "scratch for g_ib",

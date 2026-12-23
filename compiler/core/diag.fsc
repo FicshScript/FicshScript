@@ -9,6 +9,7 @@
 import core.mem_io
 import core.diag_sink
 import frontend.attrs_types
+import frontend.explain
 import frontend.gpu_check
 
 // host shim (selected from --target, as in compiler/ficshc.fsc)
@@ -166,6 +167,118 @@ fn src_path_real(file: *const u8) -> *const u8 {
     return file
 }
 
+// --- Source text, for the line shown under a diagnostic ---
+
+// Every file read for this compilation. Its text stays mapped because tokens point into it. Runtime sources the
+// compiler generates are not listed, so nothing is shown for them.
+struct SrcText { file: *const u8, ptr: *const u8, len: i64 }
+var g_src_texts: *SrcText
+var g_src_text_cap: i64 = 0
+var g_src_text_cnt: i64 = 0
+
+fn src_text_note(file: *const u8, ptr: *const u8, len: i64) {
+    if g_src_text_cnt >= g_src_text_cap {
+        g_src_texts = mmap_grow_buf(g_src_texts as *u8, g_src_text_cap, sizeof(SrcText), g_src_text_cnt + 1, &g_src_text_cap) as *SrcText
+    }
+    g_src_texts[g_src_text_cnt] = SrcText{ file: file, ptr: ptr, len: len }
+    g_src_text_cnt += 1
+}
+
+// Index of the text that contains `p`, or -1.
+fn src_text_of(p: *const u8) -> i64 {
+    for i in 0..g_src_text_cnt {
+        let t = &g_src_texts[i]
+        if (p as u64) >= (t.ptr as u64) && (p as u64) < (t.ptr + t.len) as u64 { return i }
+    }
+    return -1
+}
+
+fn src_text_file(si: i64) -> *const u8 { return g_src_texts[si].file }
+
+fn src_line_lo(si: i64, p: *const u8) -> *const u8 {
+    let t = &g_src_texts[si]
+    var q = p
+    while q != t.ptr && q[-1] != '\n' { q = q - 1 }
+    return q
+}
+
+fn src_line_no(si: i64, p: *const u8) -> i64 {
+    var n: i64 = 1
+    let t = &g_src_texts[si]
+    for i in 0..(p - t.ptr) { if t.ptr[i] == '\n' { n += 1 } }
+    return n
+}
+
+// Start of line `line` of `file` and its length without the line end, or null.
+fn src_line_find(file: *const u8, line: i64, len: *i64) -> *const u8 {
+    if file == null || line <= 0 { return null }
+    for s in 0..g_src_text_cnt {
+        let t = &g_src_texts[s]
+        if t.file != file { continue }
+        var i: i64 = 0
+        var n: i64 = 1
+        while i < t.len && n < line {
+            if t.ptr[i] == '\n' { n += 1 }
+            i += 1
+        }
+        if n < line { return null }
+        var e = i
+        while e < t.len && t.ptr[e] != '\n' && t.ptr[e] != '\r' { e += 1 }
+        *len = e - i
+        return t.ptr + i
+    }
+    return null
+}
+
+const SNIP_WIDTH: i64 = 140     // bytes of a source line shown
+const SNIP_BEFORE: i64 = 60     // of these, before the marked text when the line is longer
+
+// One source line, with `^~~` under columns [col, ecol) when col > 0:
+//    12 | let n: i64 = f(x)
+//       |              ^~~~
+// `mark` is written after the text. Prints nothing when the text of the file is not known.
+fn src_line_print(file: *const u8, line: i64, col: i64, ecol: i64, mark: *const u8) {
+    var n: i64 = 0
+    let p = src_line_find(file, line, &n)
+    if p == null { return }
+    var digits: i64 = 1
+    var v = line
+    while v >= 10 { digits += 1; v = v / 10 }
+    var pad = 5 - digits
+    while pad > 0 { eprint_cstr(" "); pad -= 1 }
+    if digits < 5 { digits = 5 }
+    eprint_i64(line)
+    eprint_cstr(" | ")
+    var lo: i64 = 0
+    if n > SNIP_WIDTH && col > SNIP_BEFORE { lo = col - SNIP_BEFORE }
+    if lo > n { lo = n }
+    while lo > 0 && lo < n && (p[lo] & 0xC0u8) == 0x80u8 { lo -= 1 }
+    var hi = n
+    if hi - lo > SNIP_WIDTH { hi = lo + SNIP_WIDTH }
+    while hi < n && (p[hi] & 0xC0u8) == 0x80u8 { hi += 1 }
+    if lo > 0 { eprint_cstr("...") }
+    eprint_str(p + lo, hi - lo)
+    if hi < n { eprint_cstr("...") }
+    eprint_cstr(mark)
+    eprint_cstr("\n")
+    if col <= 0 || col - 1 > n { return }
+    while digits > 0 { eprint_cstr(" "); digits -= 1 }
+    eprint_cstr(" | ")
+    if lo > 0 { eprint_cstr("   ") }
+    var i = lo
+    while i < col - 1 {
+        if p[i] == '\t' { eprint_cstr("\t") } else if (p[i] & 0xC0u8) != 0x80u8 { eprint_cstr(" ") }
+        i += 1
+    }
+    eprint_cstr("^")
+    i += 1
+    while i < ecol - 1 && i < hi {
+        if (p[i] & 0xC0u8) != 0x80u8 { eprint_cstr("~") }
+        i += 1
+    }
+    eprint_cstr("\n")
+}
+
 fn json_key_i64(k: *const u8, v: i64) {
     print_cstr(",\""); print_cstr(k); print_cstr("\":"); print_i64(v)
 }
@@ -231,6 +344,7 @@ fn die_span_print(code: *const u8, file: *const u8, line: i64, col: i64, eline: 
         if jcode == null { jcode = "compile" }
         diag_json("error", jcode, file, line, col, eline, ecol, msg)
         if tlen > 0 && txt != null { print_cstr(",\"near\":\""); json_str_body(txt, tlen); print_cstr("\"") }
+        ex_json()
         gen_inst_notes_json()
         gpu_chain_notes_json()
         print_cstr("}\n")
@@ -249,6 +363,10 @@ fn die_span_print(code: *const u8, file: *const u8, line: i64, col: i64, eline: 
         eprint_cstr("')")
     }
     eprint_cstr("\n")
+    var shown_ecol = ecol
+    if eline > line { shown_ecol = 1 << 40 }
+    src_line_print(file, line, col, shown_ecol, "")
+    ex_text()
     gen_inst_notes_text()
     gpu_chain_notes_text()
 }

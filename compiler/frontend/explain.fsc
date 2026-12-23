@@ -1,0 +1,1277 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// The lines after a frontend error: the types on both sides, where a function is declared, and what to write
+// instead.
+//
+// Code that is about to report an error first calls an ex_* function, which fills g_ex. The next sink_report
+// prints it with that error and clears it. Nothing here changes the error message itself. For the errors that no
+// ex_* call precedes, ex_default looks at the message and the tokens around it, mostly for syntax of other
+// languages.
+//
+// `help` may be a guess. `fix` is an edit a tool can apply unseen, so it is only set where the edit cannot
+// change what a correct program does: a lossless conversion, `[..]` after a string literal, a missing import.
+
+import core.mem_io
+import core.diag
+import core.diag_sink
+import ir.types
+import ir.ir_defs
+import lex.lexer
+import frontend.modules
+import frontend.attrs_types
+import frontend.prescan
+import frontend.resolve
+import frontend.expr_core
+import frontend.expr_postfix
+import frontend.sums
+
+struct Explain {
+    on: i64,             // 1 while it belongs to the error being printed
+    pair: i64,           // 1: want and got are the two sides of an operator
+    want: Buf, got: Buf, // the types, as in the source
+    note: Buf,           // lines, each ended by '\n'
+    help: Buf,
+    fix: Buf,            // replacement text
+    fix_on: i64,
+    fix_line: i64, fix_col: i64, fix_eline: i64, fix_ecol: i64,
+    rel_file: *const u8, // declaration the error is about
+    rel_line: i64,
+}
+var g_ex: Explain
+
+const EX_INLINE: i64 = 72   // longest source text quoted in a help line
+
+fn ex_clear() {
+    g_ex.on = 0
+    g_ex.pair = 0
+    g_ex.want.len = 0
+    g_ex.got.len = 0
+    g_ex.note.len = 0
+    g_ex.help.len = 0
+    g_ex.fix.len = 0
+    g_ex.fix_on = 0
+    g_ex.rel_file = null
+}
+
+// False while a body that already failed is unwinding: nothing will be printed.
+fn ex_begin() -> bool {
+    if g_fe_poison != 0 { return false }
+    if g_ex.want.data == null {
+        buf_init(&g_ex.want, 4096)
+        buf_init(&g_ex.got, 4096)
+        buf_init(&g_ex.note, 4096)
+        buf_init(&g_ex.help, 4096)
+        buf_init(&g_ex.fix, 4096)
+    }
+    ex_clear()
+    return true
+}
+
+fn ex_is_empty() -> bool {
+    return g_ex.want.len == 0 && g_ex.note.len == 0 && g_ex.help.len == 0 && g_ex.fix_on == 0
+}
+
+fn exs(b: *Buf, s: *const u8) { buf_bytes(b, s, cstr_len(s)) }
+
+fn ex_int(b: *Buf, v: i64) {
+    if v < 0 { exs(b, "-"); ex_int(b, -v); return }
+    if v >= 10 { ex_int(b, v / 10) }
+    buf_u8(b, 48 + v % 10)
+}
+
+// The source spelling of a type.
+fn ex_type(b: *Buf, tid: i64) {
+    let saved = g_ib
+    let limit = g_ib_limit
+    let cut = g_ib_cut
+    g_ib.data = null
+    ib_ensure()
+    g_ib_limit = 200
+    ib_tid(tid)
+    buf_bytes(b, g_ib.data, g_ib.len)
+    if g_ib_cut != cut { exs(b, "...") }
+    buf_free(&g_ib)
+    g_ib = saved
+    g_ib_limit = limit
+    g_ib_cut = cut
+}
+
+fn ex_tok_is(p: i64, s: *const u8) -> bool {
+    return p >= 0 && p < g_tok_cnt && g_toks[p].ptr != null && str_eq_cstr(g_toks[p].ptr, g_toks[p].len, s)
+}
+
+fn ex_kind(p: i64) -> i64 {
+    if p < 0 || p >= g_tok_cnt { return TokKind.Eof }
+    return g_toks[p].kind
+}
+
+// Start and end of a token's text; the quotes of a string literal are not part of its token.
+fn ex_tok_lo(p: i64) -> *const u8 {
+    if g_toks[p].kind == TokKind.Str { return g_toks[p].ptr - 1 }
+    return g_toks[p].ptr
+}
+
+fn ex_tok_hi(p: i64) -> *const u8 {
+    let e = g_toks[p].ptr + g_toks[p].len
+    if g_toks[p].kind == TokKind.Str { return e + 1 }
+    return e
+}
+
+// Is [s, e] source text of one file, on one line, short enough to repeat?
+fn ex_quotable(s: i64, e: i64) -> bool {
+    if s < 0 || e < s || e >= g_tok_cnt || g_toks[s].ptr == null || g_toks[e].file != g_toks[s].file { return false }
+    let n = ex_tok_hi(e) - ex_tok_lo(s)
+    if n <= 0 || n > EX_INLINE { return false }
+    for i in 0..n { if ex_tok_lo(s)[i] == '\n' { return false } }
+    return true
+}
+
+fn ex_src(b: *Buf, s: i64, e: i64) {
+    buf_bytes(b, ex_tok_lo(s), ex_tok_hi(e) - ex_tok_lo(s))
+}
+
+// Can a postfix or `as` follow [s, e] without parentheses?
+fn ex_is_unit(s: i64, e: i64) -> bool {
+    var p = s
+    while p <= e {
+        let k = g_toks[p].kind
+        if k == TokKind.Minus || k == TokKind.Star || k == TokKind.Amp || k == TokKind.Tilde || k == TokKind.Bang {
+            if p != s { return false }
+        } else if k >= TokKind.Plus && k <= TokKind.Or && k != TokKind.Assign { return false }
+        let m = tok_match(p)
+        if m > p { p = m }
+        p += 1
+    }
+    return true
+}
+
+// Replace [s, e] by `pre` + its text (in parentheses if it needs them) + `post`, in the help line and as a fix.
+fn ex_rewrite(s: i64, e: i64, pre: *const u8, post: *const u8, safe: bool) {
+    if !ex_quotable(s, e) { return }
+    let unit = ex_is_unit(s, e)
+    let b = &g_ex.fix
+    b.len = 0
+    exs(b, pre)
+    if !unit { exs(b, "(") }
+    ex_src(b, s, e)
+    if !unit { exs(b, ")") }
+    exs(b, post)
+    exs(&g_ex.help, "write '")
+    buf_bytes(&g_ex.help, b.data, b.len)
+    exs(&g_ex.help, "'")
+    if safe { ex_fix_at(s, e) }
+}
+
+// The text in g_ex.fix replaces the tokens [s, e].
+fn ex_fix_at(s: i64, e: i64) {
+    let str_s = (g_toks[s].kind == TokKind.Str) as i64
+    let str_e = (g_toks[e].kind == TokKind.Str) as i64
+    g_ex.fix_on = 1
+    g_ex.fix_line = g_toks[s].line
+    g_ex.fix_col = g_toks[s].col - str_s
+    g_ex.fix_eline = g_toks[e].line
+    g_ex.fix_ecol = g_toks[e].col + g_toks[e].len + str_e
+}
+
+// --- Conversions ---
+
+// Does every value of `from` exist in `to`?
+fn ex_lossless(to: i64, from: i64) -> bool {
+    if type_is_enum(to) || type_is_enum(from) { return false }
+    if type_is_float(to) {
+        if type_is_float(from) { return type_sizeof(to) >= type_sizeof(from) }
+        return type_is_int(from) && type_sizeof(from) * 2 <= type_sizeof(to)
+    }
+    if !type_is_int(to) || !type_is_int(from) || to == TID_BOOL { return false }
+    if from == TID_BOOL { return true }
+    if type_sizeof(to) <= type_sizeof(from) { return false }
+    return !type_is_unsigned(from) || type_is_unsigned(to) || type_sizeof(to) > type_sizeof(from)
+}
+
+fn ex_is_number(tid: i64) -> bool {
+    return type_is_float(tid) || (type_is_int(tid) && !type_is_enum(tid))
+}
+
+fn ex_as(s: i64, e: i64, to: i64, safe: bool) {
+    var t: Buf
+    buf_init(&t, 4096)
+    exs(&t, " as ")
+    ex_type(&t, to)
+    buf_u8(&t, 0)
+    ex_rewrite(s, e, "", t.data, safe)
+    buf_free(&t)
+}
+
+// The type of the only value of the variant `name` of a result, or -1.
+fn ex_payload(tid: i64, name: *const u8) -> i64 {
+    if !type_is_sum(tid) { return -1 }
+    let sid = g_types[tid].count
+    let vi = sum_find_variant(sid, fnv1a_cstr(name))
+    if vi < 0 || sum_payload_cnt(sid, vi) != 1 { return -1 }
+    var t: i64 = -1
+    let _ = sum_payload(sid, vi, 0, &t)
+    return t
+}
+
+// How to get a `want` out of the expression [s, e] of type `got`.
+fn ex_convert(want: i64, got: i64, s: i64, e: i64) {
+    let h = &g_ex.help
+    if got == TID_VOID { exs(&g_ex.note, "this function returns nothing\n"); return }
+    if want == TID_VOID { return }
+    let wk = g_types[want].kind
+    let gk = g_types[got].kind
+    if s == e && g_toks[s].kind == TokKind.Int && type_is_float(want) && g_toks[s].ptr[0] != '\'' {
+        var digits = true
+        for i in 0..g_toks[s].len { if g_toks[s].ptr[i] < '0' || g_toks[s].ptr[i] > '9' { digits = false } }
+        if digits { ex_rewrite(s, e, "", ".0", true); return }
+    }
+    if ex_is_number(want) && ex_is_number(got) && want != TID_BOOL {
+        let safe = ex_lossless(want, got)
+        ex_as(s, e, want, safe)
+        if safe || h.len == 0 { return }
+        if type_is_float(want) { exs(h, "; large values are rounded") }
+        else if type_is_float(got) { exs(h, " to drop the fraction") }
+        else {
+            exs(h, " if the value always fits; '")
+            ex_type(h, want)
+            exs(h, "' keeps only the low bits of a value that does not")
+        }
+        return
+    }
+    if want == TID_BOOL && type_is_int(got) && !type_is_enum(got) { ex_rewrite(s, e, "", " != 0", false); return }
+    if type_is_enum(want) && ex_is_number(got) && !type_is_float(got) {
+        ex_as(s, e, want, false)
+        return
+    }
+    if type_is_enum(got) && ex_is_number(want) { ex_as(s, e, want, false); return }
+    if type_is_slice(want) && g_toks[s].kind == TokKind.Str && s == e {
+        if (g_types[want].flags & 1) != 0 { ex_rewrite(s, e, "", "[..]", true) }
+        return
+    }
+    if type_is_slice(want) && type_is_array(got) && g_types[want].inner == g_types[got].inner {
+        ex_rewrite(s, e, "", "[..]", true)
+        return
+    }
+    if type_is_slice(want) && type_is_ptr(got) && g_types[want].inner == g_types[got].inner {
+        ex_rewrite(s, e, "", "[0..n]", false)
+        if h.len > 0 { exs(h, ", where n is the number of elements") }
+        return
+    }
+    if type_is_ptr(want) && type_is_slice(got) && g_types[want].inner == g_types[got].inner {
+        ex_rewrite(s, e, "", ".ptr", false)
+        return
+    }
+    if type_is_ptr(want) && type_is_array(got) && g_types[want].inner == g_types[got].inner {
+        ex_rewrite(s, e, "&", "[0]", false)
+        return
+    }
+    if ((wk == TypeKind.Ptr && gk == TypeKind.Ptr) || (wk == TypeKind.Slice && gk == TypeKind.Slice)) &&
+       g_types[want].inner == g_types[got].inner {
+        if (g_types[got].flags & 1) != 0 && (g_types[want].flags & 1) == 0 {
+            exs(h, "this data is read-only; declare the other side '")
+            ex_type(h, got)
+            exs(h, "' if it does not write to it")
+        }
+        return
+    }
+    if type_is_ptr(want) && type_is_ptr(got) && (g_types[got].inner == TID_U8 || g_types[got].inner == TID_VOID) &&
+       (g_types[got].flags & 1) <= (g_types[want].flags & 1) && g_toks[s].kind != TokKind.Str {
+        ex_as(s, e, want, false)
+        return
+    }
+    if type_is_ptr(want) && g_types[want].inner == got && ex_kind(s) == TokKind.Ident {
+        ex_rewrite(s, e, "&", "", false)
+        return
+    }
+    if type_is_ptr(got) && g_types[got].inner == want { ex_rewrite(s, e, "*", "", false); return }
+    if ex_payload(want, "Ok") == got && ex_quotable(s, e) {
+        exs(h, "return a success as '")
+        ex_type(h, want)
+        exs(h, ".Ok(")
+        ex_src(h, s, e)
+        exs(h, ")'")
+        return
+    }
+    if ex_payload(got, "Ok") == want {
+        exs(h, "the value is in the Ok of this result; get it with 'let v = try ...' or 'match'")
+    }
+}
+
+// `p->x`
+fn ex_is_arrow() -> bool {
+    if ex_kind(g_tok_pos) != TokKind.Arrow || g_fe_in_fn == 0 { return false }
+    exs(&g_ex.help, "write '.' instead of '->'; it also follows a pointer")
+    return true
+}
+
+// Before "type mismatch": [start, cursor) has type `got` where `want` is needed.
+fn ex_types(want: i64, got: i64, start: i64) { ex_types_at(want, got, start, g_tok_pos - 1) }
+
+fn ex_types_at(want: i64, got: i64, start: i64, end: i64) {
+    if !ex_begin() { return }
+    ex_type(&g_ex.want, want)
+    ex_type(&g_ex.got, got)
+    if ex_is_arrow() { return }
+    ex_convert(want, got, start, end)
+}
+
+// Last token of argument `i` of `n`: arguments start at `pos[]` and ')' or ']' is the token before the cursor.
+fn ex_arg_end(pos: *i64, i: i64, n: i64) -> i64 {
+    var e = g_tok_pos - 2
+    if i + 1 < n { e = pos[i + 1] - 2 }
+    else if ex_kind(e) == TokKind.Comma { e -= 1 }
+    return e
+}
+
+// Before a mismatch between the operands [lpos, op) and [rpos, cursor).
+fn ex_operands(lt: i64, rt: i64, lpos: i64, op: i64, rpos: i64) {
+    if !ex_begin() { return }
+    g_ex.pair = 1
+    ex_type(&g_ex.want, lt)
+    ex_type(&g_ex.got, rt)
+    let e = g_tok_pos - 1
+    if ex_kind(op) == TokKind.Plus && type_is_ptr(lt) && type_is_ptr(rt) { ex_no_concat(); return }
+    if lt == rt { return }
+    if ex_is_number(lt) && ex_is_number(rt) {
+        let lit_r = rpos == e && ex_kind(e) == TokKind.Int
+        if !lit_r && ex_lossless(rt, lt) { ex_as(lpos, op - 1, rt, true) }
+        else { ex_convert(lt, rt, rpos, e) }
+        return
+    }
+    if type_is_enum(lt) && ex_is_number(rt) { ex_as(lpos, op - 1, rt, false); return }
+    if type_is_enum(rt) && ex_is_number(lt) { ex_as(rpos, e, lt, false) }
+}
+
+// Before "conflicting inferred types": earlier arguments gave `was`, this one gives `now`.
+fn ex_conflict(was: i64, now: i64) {
+    if !ex_begin() { return }
+    let n = &g_ex.note
+    exs(n, "an earlier argument makes it '")
+    ex_type(n, was)
+    exs(n, "', this one '")
+    ex_type(n, now)
+    exs(n, "'\n")
+}
+
+fn ex_no_concat() {
+    exs(&g_ex.help, "'+' does not join strings; use a StrBuf from std.fmt: strbuf_push_cstr(&sb, text)")
+}
+
+// Before "integer literal out of range".
+fn ex_range(tid: i64) {
+    if !ex_begin() { return }
+    let bits = type_sizeof(tid) * 8
+    if bits > 64 || bits < 8 { return }
+    let n = &g_ex.note
+    exs(n, "'")
+    ex_type(n, tid)
+    exs(n, "' holds ")
+    if type_is_unsigned(tid) {
+        exs(n, "0 to ")
+        if bits == 64 { exs(n, "18446744073709551615") } else { ex_int(n, (1 << bits) - 1) }
+    } else if bits == 64 {
+        exs(n, "-9223372036854775808 to 9223372036854775807")
+    } else {
+        ex_int(n, -(1 << (bits - 1)))
+        exs(n, " to ")
+        ex_int(n, (1 << (bits - 1)) - 1)
+    }
+    exs(n, "\n")
+}
+
+// --- Declarations ---
+
+// "'f' is declared at a.fsc:3: fn f(n: i64) -> i64" for the name at `p` in a source text.
+fn ex_declared(p: *const u8, len: i64) {
+    let si = src_text_of(p)
+    if si < 0 { return }
+    let n = &g_ex.note
+    let lo = src_line_lo(si, p)
+    let line = src_line_no(si, p)
+    exs(n, "'")
+    buf_bytes(n, p, len)
+    exs(n, "' is declared at ")
+    exs(n, src_path_real(src_text_file(si)))
+    exs(n, ":")
+    ex_int(n, line)
+    var a = lo
+    while a[0] == ' ' || a[0] == '\t' { a = a + 1 }
+    var k: i64 = 0
+    while a[k] != 0u8 && a[k] != '\n' && a[k] != '\r' && a[k] != '{' && k < 160 { k += 1 }
+    while k > 0 && a[k - 1] == ' ' { k -= 1 }
+    if k > 0 {
+        exs(n, ": ")
+        buf_bytes(n, a, k)
+    }
+    exs(n, "\n")
+    g_ex.rel_file = src_text_file(si)
+    g_ex.rel_line = line
+}
+
+fn ex_decl_pos(mh: u64, nh: u64) -> i64 {
+    if g_decl_seen == null { return -1 }
+    let s = decl_seen_slot(mh, nh, DECL_NS_VALUE)
+    if g_decl_seen[s].ns == 0 { return -1 }
+    return g_decl_seen[s].tok_pos
+}
+
+fn ex_declared_fn(fi: i64, ei: i64) {
+    if fi >= 0 { ex_declared(g_funcs[fi].name_ptr, g_funcs[fi].name_len); return }
+    if ei < 0 { return }
+    let p = ex_decl_pos(g_ext_fns[ei].mod_hash, g_ext_fns[ei].name_hash)
+    if p >= 0 { ex_declared(g_toks[p].ptr, g_toks[p].len) }
+}
+
+// Before "argument type mismatch" in a call of function `fi` or extern function `ei`.
+fn ex_arg(want: i64, got: i64, start: i64, fi: i64, ei: i64) {
+    if g_fe_poison != 0 { return }
+    ex_types(want, got, start)
+    ex_declared_fn(fi, ei)
+}
+
+fn ex_count(want: i64, got: i64, what: *const u8) {
+    if !ex_begin() { return }
+    let n = &g_ex.note
+    exs(n, "expected ")
+    ex_int(n, want)
+    exs(n, " ")
+    exs(n, what)
+    if want != 1 { exs(n, "s") }
+    exs(n, ", found ")
+    ex_int(n, got)
+    exs(n, "\n")
+}
+
+// Before "wrong number of arguments".
+fn ex_arg_count(want: i64, got: i64, fi: i64, ei: i64) {
+    if g_fe_poison != 0 { return }
+    ex_count(want, got, "argument")
+    ex_declared_fn(fi, ei)
+}
+
+fn ex_arg_count_gen(gfi: i64, got: i64, call_pos: i64, ibase: i64) {
+    if g_fe_poison != 0 { return }
+    var tpos: [64]i64
+    ex_count(gen_tmpl_param_tpos(gfi, call_pos, ibase, &tpos[0]), got, "argument")
+    ex_declared_gen(gfi)
+}
+
+fn ex_declared_gen(gfi: i64) {
+    let t = &g_toks[g_gen_tmpls[gfi].tok_pos - 1]
+    ex_declared(t.ptr, t.len)
+}
+
+// --- Similar names ---
+
+// Edit distance (a swap of two neighbours counts once), or 99 when it is over `limit`. Case counts half.
+fn ex_distance(a: *const u8, an: i64, b: *const u8, bn: i64, limit: i64) -> i64 {
+    if an > 48 || bn > 48 || an - bn > limit || bn - an > limit { return 99 }
+    var d: [2500]i64
+    for i in 0..an + 1 { d[i * 50] = i * 2 }
+    for j in 0..bn + 1 { d[j] = j * 2 }
+    for i in 1..an + 1 {
+        for j in 1..bn + 1 {
+            var c: i64 = 2
+            if a[i - 1] == b[j - 1] { c = 0 } else if (a[i - 1] | 32) == (b[j - 1] | 32) { c = 1 }
+            var v = d[(i - 1) * 50 + j - 1] + c
+            if d[(i - 1) * 50 + j] + 2 < v { v = d[(i - 1) * 50 + j] + 2 }
+            if d[i * 50 + j - 1] + 2 < v { v = d[i * 50 + j - 1] + 2 }
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && d[(i - 2) * 50 + j - 2] + 2 < v {
+                v = d[(i - 2) * 50 + j - 2] + 2
+            }
+            d[i * 50 + j] = v
+        }
+    }
+    let r = d[an * 50 + bn]
+    if r > limit * 2 { return 99 }
+    return r
+}
+
+// The best candidate so far for the name `p`.
+struct ExBest { p: *const u8, n: i64, limit: i64, best: *const u8, best_n: i64, dist: i64 }
+
+fn ex_best_init(b: *ExBest, p: *const u8, n: i64) {
+    b.p = p
+    b.n = n
+    b.limit = n / 3
+    if b.limit < 1 { b.limit = 1 }
+    if b.limit > 3 { b.limit = 3 }
+    b.best = null
+    b.best_n = 0
+    b.dist = 99
+}
+
+// Ties go to the first name in alphabetical order, so the answer does not depend on hash order.
+fn ex_best_try(b: *ExBest, p: *const u8, n: i64) {
+    if n <= 0 || (b.n < 3 && n != b.n) { return }
+    let d = ex_distance(b.p, b.n, p, n, b.limit)
+    if d >= 99 || d > b.dist || (b.n < 3 && d > 1) { return }
+    if d == b.dist {
+        var i: i64 = 0
+        while i < n && i < b.best_n && p[i] == b.best[i] { i += 1 }
+        if i == n || (i < b.best_n && p[i] >= b.best[i]) || (i == b.best_n) { return }
+    }
+    b.best = p
+    b.best_n = n
+    b.dist = d
+}
+
+fn ex_did_you_mean(b: *ExBest) -> bool {
+    if b.best == null || b.dist == 0 { return false }
+    exs(&g_ex.help, "did you mean '")
+    buf_bytes(&g_ex.help, b.best, b.best_n)
+    exs(&g_ex.help, "'?")
+    return true
+}
+
+// Names of namespace `ns` that the module of token `use_pos` can use without a prefix.
+fn ex_try_visible(b: *ExBest, use_pos: i64, ns: i64) {
+    if g_decl_seen == null { return }
+    let cmh = tok_mod_hash(use_pos)
+    imp_cache_load(cmh)
+    for i in 0..g_decl_seen_mask + 1 {
+        let e = &g_decl_seen[i]
+        if e.ns != ns || (e.mod_hash != cmh && !imp_cache_has(e.mod_hash)) || e.tok_pos < 0 { continue }
+        let t = &g_toks[e.tok_pos]
+        if t.ptr != null && !(e.mod_hash != cmh && t.ptr[0] == '_') { ex_best_try(b, t.ptr, t.len) }
+    }
+}
+
+fn ex_try_locals(b: *ExBest, use_pos: i64) {
+    if g_fe_in_fn == 0 { return }
+    var p = use_pos - 1
+    while p >= 0 && !(g_toks[p].kind == TokKind.KwFn && ex_kind(p + 1) == TokKind.Ident) {
+        let t = &g_toks[p]
+        if t.kind == TokKind.Ident && fn_find_slot(fnv1a(t.ptr, t.len)) >= 0 { ex_best_try(b, t.ptr, t.len) }
+        p -= 1
+    }
+    while p >= 0 && p < use_pos && g_toks[p].kind != TokKind.LBrace {
+        let t = &g_toks[p]
+        if t.kind == TokKind.Ident && fn_find_slot(fnv1a(t.ptr, t.len)) >= 0 { ex_best_try(b, t.ptr, t.len) }
+        p += 1
+    }
+}
+
+// --- Names of the standard library ---
+
+fn ex_word_at(s: *const u8, w: *const u8) -> bool {
+    var i: i64 = 0
+    while w[i] != 0u8 {
+        if s[i] != w[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// Does the text declare `name` at the start of a line, after any attributes?
+fn ex_text_declares(s: *const u8, len: i64, name: *const u8, n: i64) -> bool {
+    var i: i64 = 0
+    while i + n < len {
+        var k: i64 = 0
+        while k < n && s[i + k] == name[k] { k += 1 }
+        if k == n && !is_alnum(s[i + n]) && i >= 3 && s[i - 1] == ' ' {
+            var w = i - 1
+            while w > 0 && is_alpha(s[w - 1]) { w -= 1 }
+            let q = s + w
+            if ex_word_at(q, "fn ") || ex_word_at(q, "struct ") || ex_word_at(q, "enum ") || ex_word_at(q, "const ") ||
+               ex_word_at(q, "type ") || ex_word_at(q, "union ") {
+                var bol = w
+                while bol > 0 && s[bol - 1] != '\n' { bol -= 1 }
+                if bol == w || s[bol] == '@' { return true }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// "mem" when std/mem.fsc declares the name, else null.
+fn ex_std_module(name: *const u8, n: i64) -> *const u8 {
+    if n < 2 || name[0] == '_' { return null }
+    let mods = ["mem", "io", "fmt", "collections", "os", "fs", "env", "process", "math", "sync", "net", "dynlib", "testing", "gpu"]
+    for m in mods {
+        var len: i64 = 0
+        let s = std_module_text(m, &len)
+        if s != null && ex_text_declares(s, len, name, n) { return m }
+    }
+    return null
+}
+
+// Add `import <name>` after the last import of the file of token `use_pos`, or before its first declaration.
+fn ex_fix_import(use_pos: i64, name: *const u8, n: i64) {
+    let file = g_toks[use_pos].file
+    var p = use_pos
+    while p > 0 && g_toks[p - 1].file == file { p -= 1 }
+    var last: i64 = -1
+    var depth: i64 = 0
+    for q in p..use_pos {
+        let k = g_toks[q].kind
+        if k == TokKind.LBrace { depth += 1 } else if k == TokKind.RBrace { depth -= 1 }
+        else if k == TokKind.KwImport && depth == 0 { last = q }
+    }
+    let b = &g_ex.fix
+    b.len = 0
+    exs(b, "import ")
+    buf_bytes(b, name, n)
+    exs(b, "\n")
+    g_ex.fix_on = 1
+    if last >= 0 { g_ex.fix_line = g_toks[last].line + 1 }
+    else { g_ex.fix_line = g_toks[p].line }
+    g_ex.fix_col = 1
+    g_ex.fix_eline = g_ex.fix_line
+    g_ex.fix_ecol = 1
+}
+
+// Before "... is declared in module 'm', which this file does not import": the declaration is at token `decl_pos`.
+fn ex_import(use_pos: i64, decl_pos: i64) {
+    if g_toks[decl_pos].file == null || !ex_begin() { return }
+    let stem = import_stem_of(g_toks[decl_pos].file)
+    var nm: Buf
+    buf_init(&nm, 4096)
+    for i in 0..cstr_len(stem) {
+        if stem[i] == '/' { exs(&nm, ".") } else { buf_u8(&nm, stem[i] as i64) }
+    }
+    ex_fix_import(use_pos, nm.data, nm.len)
+    buf_free(&nm)
+}
+
+fn ex_std_help(use_pos: i64) -> bool {
+    let t = &g_toks[use_pos]
+    let m = ex_std_module(t.ptr, t.len)
+    if m == null { return false }
+    let h = &g_ex.help
+    exs(h, "'")
+    buf_bytes(h, t.ptr, t.len)
+    exs(h, "' is in the standard library; add 'import std.")
+    exs(h, m)
+    exs(h, "'")
+    var nm: Buf
+    buf_init(&nm, 4096)
+    exs(&nm, "std.")
+    exs(&nm, m)
+    ex_fix_import(use_pos, nm.data, nm.len)
+    buf_free(&nm)
+    return true
+}
+
+// --- Unknown names ---
+
+// Name of the `i`-th scalar type, or null.
+fn ex_prim(i: i64) -> *const u8 {
+    let names = ["bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "void"]
+    if i >= names[..].len { return null }
+    return names[i]
+}
+
+fn ex_is_prim(pos: i64) -> bool {
+    var i: i64 = 0
+    while ex_prim(i) != null { if ex_tok_is(pos, ex_prim(i)) { return true }; i += 1 }
+    return false
+}
+
+// Whether `pos` names a variant without its enum; says how to write it.
+fn ex_bare_variant(pos: i64) -> bool {
+    let t = &g_toks[pos]
+    if t.kind != TokKind.Ident || ex_kind(pos - 1) == TokKind.Dot { return false }
+    let vh = fnv1a(t.ptr, t.len)
+    var p: *const u8 = null
+    var n: i64 = 0
+    for i in 0..g_enum_var_cnt {
+        if g_enum_vars[i].var_hash != vh { continue }
+        for e in 0..g_enum_cnt {
+            if g_enums[e].name_hash == g_enum_vars[i].enum_hash && g_enums[e].mod_hash == g_enum_vars[i].mod_hash {
+                p = g_toks[g_enums[e].name_tok_pos].ptr
+                n = g_toks[g_enums[e].name_tok_pos].len
+            }
+        }
+    }
+    var tpos: [16]i64
+    for i in 0..g_gen_tmpl_cnt {
+        if g_gen_tmpls[i].is_sum == 0 || sum_tmpl_payload(i, vh, &tpos[0]) < 0 { continue }
+        p = g_toks[g_gen_tmpls[i].tok_pos - 1].ptr
+        n = g_toks[g_gen_tmpls[i].tok_pos - 1].len
+    }
+    for i in 0..g_struct_cnt {
+        if g_structs[i].sum_var_cnt > 0 && g_structs[i].gen_inst_idx < 0 && sum_find_variant(i, vh) >= 0 {
+            p = g_structs[i].name_ptr
+            n = g_structs[i].name_len
+        }
+    }
+    if p == null { return false }
+    exs(&g_ex.help, "write the enum's name too: '")
+    buf_bytes(&g_ex.help, p, n)
+    exs(&g_ex.help, ".")
+    buf_bytes(&g_ex.help, t.ptr, t.len)
+    exs(&g_ex.help, "'")
+    return true
+}
+
+// Before "undefined identifier" at `pos`.
+fn ex_unknown_value(pos: i64) {
+    if !ex_begin() { return }
+    if ex_std_help(pos) { return }
+    if ex_kind(pos + 1) == TokKind.Colon && ex_kind(pos + 2) == TokKind.Colon && !ex_tok_is(pos, "std") {
+        exs(&g_ex.help, "write '.' instead of '::'")
+        return
+    }
+    if ex_bare_variant(pos) || ex_foreign(pos) { return }
+    let t = &g_toks[pos]
+    if ex_is_prim(pos) && ex_kind(pos - 1) == TokKind.LBrack {
+        exs(&g_ex.help, "the length of an array type comes first: '[3]")
+        buf_bytes(&g_ex.help, t.ptr, t.len)
+        exs(&g_ex.help, "'")
+        return
+    }
+    if ex_is_prim(pos) {
+        exs(&g_ex.help, "convert a value with 'as', as in 'x as ")
+        buf_bytes(&g_ex.help, t.ptr, t.len)
+        exs(&g_ex.help, "'")
+        return
+    }
+    var b: ExBest
+    ex_best_init(&b, t.ptr, t.len)
+    ex_try_locals(&b, pos)
+    ex_try_visible(&b, pos, DECL_NS_VALUE)
+    ex_try_visible(&b, pos, DECL_NS_TYPE)
+    let _ = ex_did_you_mean(&b)
+}
+
+// Before "unknown type name" at `pos`.
+fn ex_unknown_type(pos: i64) {
+    if !ex_begin() { return }
+    if ex_std_help(pos) || ex_foreign(pos) { return }
+    let t = &g_toks[pos]
+    var b: ExBest
+    ex_best_init(&b, t.ptr, t.len)
+    ex_try_visible(&b, pos, DECL_NS_TYPE)
+    var i: i64 = 0
+    while ex_prim(i) != null { ex_best_try(&b, ex_prim(i), cstr_len(ex_prim(i))); i += 1 }
+    let _ = ex_did_you_mean(&b)
+}
+
+// Before an unknown name `pos` after the alias of module `mh`.
+fn ex_unknown_member(mh: u64, pos: i64, ns: i64) {
+    if !ex_begin() || g_decl_seen == null { return }
+    var b: ExBest
+    ex_best_init(&b, g_toks[pos].ptr, g_toks[pos].len)
+    for i in 0..g_decl_seen_mask + 1 {
+        let e = &g_decl_seen[i]
+        if (e.ns & ns) == 0 || e.ns > 3 || e.mod_hash != mh || e.tok_pos < 0 || e.kind == DECL_KIND_MODULE_ALIAS { continue }
+        ex_best_try(&b, g_toks[e.tok_pos].ptr, g_toks[e.tok_pos].len)
+    }
+    let _ = ex_did_you_mean(&b)
+}
+
+fn ex_list_name(p: *const u8, len: i64, i: i64) {
+    if i > 12 { return }
+    if i == 12 { exs(&g_ex.note, ", ..."); return }
+    if i > 0 { exs(&g_ex.note, ", ") }
+    buf_bytes(&g_ex.note, p, len)
+}
+
+// Before "unknown field" `pos` of struct `sid`. A call `v.push(x)` is told apart when `dot` is the '.' before it.
+fn ex_unknown_field(sid: i64, pos: i64, dot: i64, is_ptr: bool) {
+    if !ex_begin() { return }
+    let t = &g_toks[pos]
+    if dot >= 0 && ex_kind(pos + 1) == TokKind.LParen && ex_method(sid, pos, dot, is_ptr) { return }
+    var b: ExBest
+    ex_best_init(&b, t.ptr, t.len)
+    exs(&g_ex.note, "fields of '")
+    ex_type(&g_ex.note, g_structs[sid].type_id)
+    exs(&g_ex.note, "': ")
+    for i in 0..g_structs[sid].field_count {
+        let f = &g_fields[g_structs[sid].field_start + i]
+        ex_best_try(&b, f.name_ptr, f.name_len)
+        ex_list_name(f.name_ptr, f.name_len, i)
+    }
+    exs(&g_ex.note, "\n")
+    let _ = ex_did_you_mean(&b)
+}
+
+// First token of the name, index and call chain that ends before `dot`.
+fn ex_chain_start(dot: i64) -> i64 {
+    var p = dot - 1
+    loop {
+        let k = ex_kind(p)
+        if k == TokKind.RParen || k == TokKind.RBrack {
+            var o = p - 1
+            while o >= 0 && tok_match(o) != p { o -= 1 }
+            if o < 0 { return dot }
+            p = o - 1
+            if ex_kind(p) != TokKind.Ident && ex_kind(p) != TokKind.RParen && ex_kind(p) != TokKind.RBrack { return o }
+            continue
+        }
+        if k != TokKind.Ident { return dot }
+        if ex_kind(p - 1) != TokKind.Dot { return p }
+        p -= 2
+    }
+    return dot
+}
+
+fn ex_method(sid: i64, pos: i64, dot: i64, is_ptr: bool) -> bool {
+    let t = &g_toks[pos]
+    var want: Buf
+    buf_init(&want, 4096)
+    var name_p = g_structs[sid].name_ptr
+    var name_n = g_structs[sid].name_len
+    let gi = g_structs[sid].gen_inst_idx
+    if gi >= 0 && gi < g_gen_inst_cnt {
+        let nt = &g_toks[g_gen_tmpls[g_gen_insts[gi].tmpl_idx].tok_pos - 1]
+        name_p = nt.ptr
+        name_n = nt.len
+    }
+    for i in 0..name_n {
+        var c = name_p[i]
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        buf_u8(&want, c as i64)
+    }
+    exs(&want, "_")
+    let pre = want.len
+    buf_bytes(&want, t.ptr, t.len)
+    var b: ExBest
+    ex_best_init(&b, want.data, want.len)
+    ex_try_visible(&b, pos, DECL_NS_VALUE)
+    if b.best != null && (b.best_n <= pre || !str_eq(b.best, pre, want.data, pre)) { b.best = null }
+    let h = &g_ex.help
+    exs(h, "a struct has no methods; ")
+    if b.best != null {
+        exs(h, "write '")
+        buf_bytes(h, b.best, b.best_n)
+        exs(h, "(")
+        let s = ex_chain_start(dot)
+        if !is_ptr { exs(h, "&") }
+        if s < dot && ex_quotable(s, dot - 1) { ex_src(h, s, dot - 1) } else { exs(h, "value") }
+        if ex_kind(pos + 2) != TokKind.RParen { exs(h, ", ...") }
+        exs(h, ")'")
+    } else {
+        exs(h, "call a function that takes it, as in '")
+        buf_bytes(h, want.data, want.len)
+        exs(h, "(&value)'")
+    }
+    buf_free(&want)
+    return true
+}
+
+// Before a field access on something without fields.
+fn ex_no_fields(tid: i64, pos: i64, is_ptr: bool) {
+    if !ex_begin() { return }
+    let h = &g_ex.help
+    exs(&g_ex.note, "this value ")
+    if is_ptr { exs(&g_ex.note, "points to '") } else { exs(&g_ex.note, "has type '") }
+    ex_type(&g_ex.note, tid)
+    exs(&g_ex.note, "'\n")
+    if ex_kind(pos) == TokKind.Star { exs(h, "to read through a pointer, write '*p'"); return }
+    if type_is_array(tid) {
+        if ex_tok_is(pos, "len") || ex_tok_is(pos, "length") || ex_tok_is(pos, "size") {
+            exs(h, "the length of this array is ")
+            ex_int(h, g_types[tid].count)
+            exs(h, "; a slice of it, 'a[..]', has '.len'")
+        }
+        return
+    }
+    if is_ptr && tid == TID_U8 && ex_tok_is(pos, "len") {
+        exs(h, "a '*const u8' does not know its length; str_len(p) from std.mem counts the bytes up to the 0")
+        return
+    }
+    if ex_kind(pos + 1) == TokKind.LParen { exs(h, "there are no methods; call a function that takes the value") }
+}
+
+// Before "indexing non-pointer" and "for-in target must be": a struct that holds its elements in `data`.
+fn ex_elements(tid: i64, start: i64, end: i64, loops: bool) {
+    if !ex_begin() { return }
+    exs(&g_ex.note, "this value has type '")
+    ex_type(&g_ex.note, tid)
+    exs(&g_ex.note, "'\n")
+    let h = &g_ex.help
+    if loops && type_is_int(tid) && ex_quotable(start, end) {
+        exs(h, "write '0..")
+        ex_src(h, start, end)
+        exs(h, "'")
+        return
+    }
+    if !type_is_struct_like(tid) || !ex_quotable(start, end) || field_find(g_types[tid].count, fnv1a_cstr("data")) < 0 { return }
+    exs(h, "the elements are in its field 'data': '")
+    ex_src(h, start, end)
+    if !loops { exs(h, ".data[i]'"); return }
+    exs(h, ".data[0..")
+    ex_src(h, start, end)
+    exs(h, ".len]'")
+}
+
+// Before "slice only has .ptr and .len fields".
+fn ex_slice_field(pos: i64) {
+    if !ex_begin() { return }
+    if ex_tok_is(pos, "length") || ex_tok_is(pos, "size") || ex_tok_is(pos, "count") { exs(&g_ex.help, "write '.len'") }
+    else if ex_tok_is(pos, "data") || ex_tok_is(pos, "as_ptr") { exs(&g_ex.help, "write '.ptr'") }
+}
+
+// Before "cannot call": `s.len()`.
+fn ex_not_callable(paren: i64) {
+    if !ex_begin() { return }
+    if ex_kind(paren - 2) == TokKind.Dot && ex_kind(paren + 1) == TokKind.RParen && ex_kind(paren - 1) == TokKind.Ident {
+        exs(&g_ex.help, "'")
+        ex_src(&g_ex.help, paren - 1, paren - 1)
+        exs(&g_ex.help, "' is a field; write it without '()'")
+    }
+}
+
+// Before "unknown enum variant" at `pos`. Exactly one of `sid` (enum with values), `tmpl` (generic) and `ei` is >= 0.
+fn ex_unknown_variant(sid: i64, tmpl: i64, ei: i64, pos: i64) {
+    if (sid < 0 && tmpl < 0 && ei < 0) || !ex_begin() { return }
+    var b: ExBest
+    ex_best_init(&b, g_toks[pos].ptr, g_toks[pos].len)
+    exs(&g_ex.note, "variants: ")
+    if sid >= 0 {
+        for i in 0..g_structs[sid].sum_var_cnt {
+            let t = &g_toks[g_sum_vars[g_structs[sid].sum_var_start + i].tok_pos]
+            ex_best_try(&b, t.ptr, t.len)
+            ex_list_name(t.ptr, t.len, i)
+        }
+    } else {
+        var p: i64 = 0
+        if ei >= 0 { p = g_enums[ei].name_tok_pos } else { p = g_gen_tmpls[tmpl].tok_pos }
+        while p < g_tok_cnt && g_toks[p].kind != TokKind.LBrace { p += 1 }
+        let end = tok_match(p)
+        var i: i64 = 0
+        p += 1
+        while p < end {
+            let t = &g_toks[p]
+            if t.kind == TokKind.Ident && !ex_tok_is(p, "_") {
+                ex_best_try(&b, t.ptr, t.len)
+                ex_list_name(t.ptr, t.len, i)
+                i += 1
+            }
+            while p < end && g_toks[p].kind != TokKind.Comma {
+                let m = tok_match(p)
+                if m > p { p = m }
+                p += 1
+            }
+            p += 1
+        }
+    }
+    exs(&g_ex.note, "\n")
+    let _ = ex_did_you_mean(&b)
+}
+
+// Before "unknown attribute" at `pos`.
+fn ex_unknown_attr(pos: i64) {
+    if !ex_begin() { return }
+    if ex_tok_is(pos, "status") {
+        exs(&g_ex.help, "'@status' goes before the return type: 'fn f() -> @status(ok: 0) i32'")
+        return
+    }
+    let names = ["align", "packed", "inline", "hot", "cold", "export", "link_name", "abi", "must_use", "allow", "alloc", "free",
+                 "realloc", "consume", "acquire", "try_acquire", "release", "acquire_res", "use_res", "release_res",
+                 "no_bounds_check", "kernel", "device", "host", "vertex", "fragment", "mesh", "object"]
+    var b: ExBest
+    ex_best_init(&b, g_toks[pos].ptr, g_toks[pos].len)
+    for a in names { ex_best_try(&b, a, cstr_len(a)) }
+    let _ = ex_did_you_mean(&b)
+}
+
+// Before "cannot assign to immutable": the target starts at `pos`.
+fn ex_immutable(pos: i64) {
+    if !ex_begin() { return }
+    let t = &g_toks[pos]
+    if g_tok_pos != pos + 1 || t.kind != TokKind.Ident {
+        exs(&g_ex.help, "a target reached through a 'let' value or a '*const' or '[]const' type is read-only")
+        return
+    }
+    exs(&g_ex.help, "declare '")
+    buf_bytes(&g_ex.help, t.ptr, t.len)
+    exs(&g_ex.help, "' with 'var' to change it")
+}
+
+// --- Syntax of other languages ---
+
+struct ExWord { w: *const u8, help: *const u8 }
+
+// A word that means something elsewhere. Only asked for names that are not declared here.
+fn ex_foreign(pos: i64) -> bool {
+    let words = [
+        ExWord{ w: "mut", help: "a variable that changes is declared with 'var'; pointers and slices are writable unless they say 'const'" },
+        ExWord{ w: "and", help: "write '&&'" },
+        ExWord{ w: "or", help: "write '||'" },
+        ExWord{ w: "not", help: "write '!'" },
+        ExWord{ w: "nil", help: "write 'null'" },
+        ExWord{ w: "NULL", help: "write 'null'" },
+        ExWord{ w: "nullptr", help: "write 'null'" },
+        ExWord{ w: "None", help: "a missing pointer is 'null'; for other values use an enum with a variant for it" },
+        ExWord{ w: "True", help: "write 'true'" },
+        ExWord{ w: "False", help: "write 'false'" },
+        ExWord{ w: "int", help: "write 'i64', or 'i32' for the int of C" },
+        ExWord{ w: "long", help: "write 'i64'" },
+        ExWord{ w: "short", help: "write 'i16'" },
+        ExWord{ w: "char", help: "write 'u8'" },
+        ExWord{ w: "byte", help: "write 'u8'" },
+        ExWord{ w: "uint", help: "write 'u64', or 'u32' for the unsigned int of C" },
+        ExWord{ w: "unsigned", help: "write 'u32' or 'u64'" },
+        ExWord{ w: "usize", help: "write 'u64'; lengths and indices are 'i64'" },
+        ExWord{ w: "isize", help: "write 'i64'" },
+        ExWord{ w: "size_t", help: "write 'u64'; lengths and indices are 'i64'" },
+        ExWord{ w: "float", help: "write 'f32'" },
+        ExWord{ w: "double", help: "write 'f64'" },
+        ExWord{ w: "boolean", help: "write 'bool'" },
+        ExWord{ w: "string", help: "write '[]const u8', or '*const u8' for text that ends in a zero byte" },
+        ExWord{ w: "String", help: "write '[]const u8' for text, or StrBuf from std.fmt for text that grows" },
+        ExWord{ w: "str", help: "write '[]const u8', or '*const u8' for text that ends in a zero byte" },
+        ExWord{ w: "uint8_t", help: "write 'u8'" },
+        ExWord{ w: "int32_t", help: "write 'i32'" },
+        ExWord{ w: "uint32_t", help: "write 'u32'" },
+        ExWord{ w: "int64_t", help: "write 'i64'" },
+        ExWord{ w: "uint64_t", help: "write 'u64'" },
+        ExWord{ w: "auto", help: "write 'let x = ...' or 'var x = ...'" },
+        ExWord{ w: "static", help: "a variable that outlives its function is a 'var' at the top level of the file" },
+        ExWord{ w: "pub", help: "remove 'pub'; a file that imports this one can use every top-level name" },
+        ExWord{ w: "public", help: "remove 'public'; a file that imports this one can use every top-level name" },
+        ExWord{ w: "func", help: "write 'fn'" },
+        ExWord{ w: "def", help: "write 'fn'" },
+        ExWord{ w: "function", help: "write 'fn'" },
+        ExWord{ w: "impl", help: "a struct has no methods; write functions that take it, as in 'fn point_move(p: *Point, dx: i64)'" },
+        ExWord{ w: "class", help: "use a 'struct' and functions that take it" },
+        ExWord{ w: "trait", help: "there are no traits; pass a function, or use generic functions" },
+        ExWord{ w: "interface", help: "there are no interfaces; pass a function, or use generic functions" },
+        ExWord{ w: "typedef", help: "write 'type Name = i64'" },
+        ExWord{ w: "use", help: "write 'import std.io'" },
+        ExWord{ w: "using", help: "write 'import std.io'" },
+        ExWord{ w: "include", help: "write 'import std.io'" },
+        ExWord{ w: "from", help: "write 'import std.io'" },
+        ExWord{ w: "package", help: "remove this line; a file is a module, named by its path" },
+        ExWord{ w: "module", help: "remove this line; a file is a module, named by its path" },
+        ExWord{ w: "namespace", help: "a file is a module, named by its path" },
+        ExWord{ w: "std", help: "import the module at the top of the file, as in 'import std.mem', and use its names directly" },
+        ExWord{ w: "switch", help: "write 'match x { 1 => { ... } _ => { ... } }'" },
+        ExWord{ w: "case", help: "write 'match x { 1 => { ... } _ => { ... } }'" },
+        ExWord{ w: "elif", help: "write 'else if'" },
+        ExWord{ w: "elseif", help: "write 'else if'" },
+        ExWord{ w: "do", help: "write 'loop { ... if done { break } }'" },
+        ExWord{ w: "catch", help: "an error is a value; use 'match', or 'try' to pass it on" },
+        ExWord{ w: "orelse", help: "check for null with 'if'" },
+        ExWord{ w: "throw", help: "an error is a value; return it, as in 'return Res.Err(e)'" },
+        ExWord{ w: "raise", help: "an error is a value; return it, as in 'return Res.Err(e)'" },
+        ExWord{ w: "self", help: "there are no methods; give the function a parameter for the struct, as in 'p: *Point'" },
+        ExWord{ w: "this", help: "there are no methods; give the function a parameter for the struct, as in 'p: *Point'" },
+        ExWord{ w: "len", help: "write 's.len'" },
+        ExWord{ w: "new", help: "allocate with heap_alloc from std.mem" },
+        ExWord{ w: "malloc", help: "allocate with heap_alloc from std.mem" },
+        ExWord{ w: "calloc", help: "allocate with heap_alloc_zeroed from std.mem" },
+        ExWord{ w: "realloc", help: "use heap_realloc from std.mem" },
+        ExWord{ w: "free", help: "free with heap_free from std.mem" },
+        ExWord{ w: "delete", help: "free with heap_free from std.mem" },
+        ExWord{ w: "memcpy", help: "use mem_copy_bytes from std.mem" },
+        ExWord{ w: "strlen", help: "use str_len from std.mem" },
+        ExWord{ w: "print", help: "use io_println from std.io" },
+        ExWord{ w: "println", help: "use io_println from std.io" },
+        ExWord{ w: "printf", help: "use io_println from std.io, and std.fmt for numbers" },
+        ExWord{ w: "puts", help: "use io_println from std.io" },
+        ExWord{ w: "Some", help: "a pointer that is not null needs no wrapper; for other values use an enum with a variant for it" },
+        ExWord{ w: "Option", help: "a missing pointer is 'null'; for other values use an enum with a variant for it" },
+        ExWord{ w: "Optional", help: "a missing pointer is 'null'; for other values use an enum with a variant for it" },
+        ExWord{ w: "Result", help: "declare an enum with the variants Ok and Err; 'try' and 'match' work on it" },
+        ExWord{ w: "unsafe", help: "remove 'unsafe'; the memory checker looks at all code" },
+        ExWord{ w: "goto", help: "leave a loop with 'break'; run cleanup with 'defer'" },
+        ExWord{ w: "assert", help: "test the condition with 'if' and report it; test_expect from std.testing is for tests" },
+        ExWord{ w: "exit", help: "use os_exit from std.os" },
+    ]
+    for i in 0..words[..].len {
+        if ex_tok_is(pos, words[i].w) {
+            exs(&g_ex.help, words[i].help)
+            return true
+        }
+    }
+    if ex_kind(pos + 1) == TokKind.Colon && ex_kind(pos + 2) == TokKind.Assign && g_toks[pos + 2].ptr == g_toks[pos + 1].ptr + 1 {
+        exs(&g_ex.help, "write 'let ")
+        ex_src(&g_ex.help, pos, pos)
+        exs(&g_ex.help, " = ...', or 'var' if it changes")
+        return true
+    }
+    return false
+}
+
+fn ex_starts(s: *const u8, pre: *const u8) -> bool { return ex_word_at(s, pre) }
+
+// Called for an error without details, with its message and the text it points at.
+fn ex_default(msg: *const u8, txt: *const u8, tlen: i64) {
+    if !ex_begin() { return }
+    let h = &g_ex.help
+    if ex_starts(msg, "expected closing quote on char") { exs(h, "one character is written 'a'; text is written in \"\" quotes"); return }
+    if ex_starts(msg, "expected module path") {
+        exs(h, "write the path without quotes and with dots: 'import std.io'")
+        return
+    }
+    if txt == null { return }
+    if ex_starts(msg, "cannot find imported module") {
+        var stem: Buf
+        buf_init(&stem, 4096)
+        buf_bytes(&stem, txt, tlen)
+        if stem.len > 4 { stem.len -= 4 }
+        buf_u8(&stem, 0)
+        var n: i64 = 0
+        if std_module_text(stem.data, &n) != null {
+            exs(h, "write 'import std.")
+            exs(h, stem.data)
+            exs(h, "'")
+        } else {
+            exs(h, "an import is looked up in this folder, the folder of the main file and each '-I' folder")
+        }
+        buf_free(&stem)
+        return
+    }
+    if ex_starts(msg, "unexpected character") {
+        if txt[0] == '?' { exs(h, "there is no '?'; pass an error on with 'let v = try f()', choose between values with 'if', and test any pointer against 'null'") }
+        else if txt[0] == '#' { exs(h, "comments start with '//'; a module is imported with 'import std.io'") }
+        else if txt[0] == '`' || txt[0] == '$' { exs(h, "text is written in '\"' quotes") }
+        return
+    }
+    // The token the error points at, looked for from the cursor back
+    var pos = g_tok_pos + 1
+    if pos >= g_tok_cnt { pos = g_tok_cnt - 1 }
+    let far = pos - 100000
+    while pos >= 0 && pos > far && g_toks[pos].ptr != txt { pos -= 1 }
+    if pos < 0 || pos <= far { return }
+    let k = g_toks[pos].kind
+    let next = ex_kind(pos + 1)
+    if ex_starts(msg, "expected ',' or '=>'") {
+        if k == TokKind.Arrow || k == TokKind.Colon { exs(h, "write '=>' between the pattern and its body") }
+        return
+    }
+    if ex_is_arrow() { return }
+    if ex_starts(msg, "undefined identifier") || ex_starts(msg, "unknown type name") { let _ = ex_foreign(pos); return }
+    if ex_starts(msg, "unexpected top-level declaration") {
+        if ex_foreign(pos) { return }
+        if k == TokKind.KwLet { exs(h, "at the top level write 'const' for a fixed value and 'var' for one that changes") }
+        else if k == TokKind.Semi { exs(h, "remove the ';'") }
+        else if k == TokKind.RBrace { exs(h, "this '}' closes nothing; the function above it may end too early") }
+        return
+    }
+    if ex_starts(msg, "let declaration requires") || ex_starts(msg, "var declaration requires") {
+        if ex_tok_is(pos + 1, "mut") { exs(h, "write 'var' instead of 'let mut'") }
+        else if ex_kind(pos + 2) == TokKind.Colon && ex_kind(pos + 4) == TokKind.LBrack { exs(h, "the length of an array type comes first: '[3]i64'") }
+        else if ex_kind(pos + 2) == TokKind.Ident {
+            exs(h, "the type follows the name: 'var ")
+            ex_src(h, pos + 2, pos + 2)
+            exs(h, ": ")
+            ex_src(h, pos + 1, pos + 1)
+            exs(h, "'")
+        }
+        return
+    }
+    if ex_starts(msg, "expected '{'") {
+        if ex_kind(pos - 1) == TokKind.RParen && g_fe_in_fn == 0 {
+            if k == TokKind.Colon { exs(h, "the return type follows '->', as in 'fn f() -> i64'"); return }
+            if k == TokKind.Ident || k == TokKind.Star || k == TokKind.LBrack {
+                exs(h, "write '->' before the return type")
+                return
+            }
+        }
+        if ex_foreign(pos) { return }
+        if g_fe_in_fn != 0 && k == TokKind.Assign { exs(h, "compare with '=='"); return }
+        if g_fe_in_fn != 0 && k != TokKind.LBrace { exs(h, "a body is always in braces, as in 'if x { return }'") }
+        return
+    }
+    if ex_starts(msg, "expected expression") {
+        if k == TokKind.KwIf || k == TokKind.KwMatch {
+            exs(h, "'if' and 'match' give no value; declare the variable with 'var' first and assign it in each branch")
+        } else if (k == TokKind.Plus || k == TokKind.Minus) && ex_kind(pos - 1) == k { exs(h, "write 'i += 1' or 'i -= 1'") }
+        else if (next == TokKind.Plus && k == TokKind.Plus) || (next == TokKind.Minus && k == TokKind.Minus) { exs(h, "write 'i += 1' or 'i -= 1'") }
+        else if k == TokKind.LBrace && ex_kind(pos - 1) == TokKind.Assign { exs(h, "an array is written '[1, 2]', a struct 'Point { x: 1, y: 2 }'") }
+        else if k == TokKind.KwFn || k == TokKind.Pipe { exs(h, "declare the function at the top level of the file and use its name here") }
+        else if k == TokKind.KwConst { exs(h, "inside a function write 'let'") }
+        else if k == TokKind.KwElse { exs(h, "an 'else' follows the '}' of its 'if'") }
+        return
+    }
+    if ex_starts(msg, "expected type name") {
+        if k == TokKind.Amp { exs(h, "a pointer type is written '*T'") }
+        return
+    }
+    if ex_starts(msg, "match pattern type does not match") { let _ = ex_bare_variant(pos); return }
+    if ex_starts(msg, "'try' must be a statement") {
+        exs(h, "give it its own line first: 'let v = try f()', then use v")
+        return
+    }
+    if ex_starts(msg, "expected binding identifier in for loop") {
+        if k == TokKind.LParen || k == TokKind.KwVar || k == TokKind.KwLet { exs(h, "write 'for i in 0..n { }', or a 'while' loop") }
+        return
+    }
+    if ex_starts(msg, "expected field name in struct literal") {
+        if k == TokKind.Dot { exs(h, "write 'x: 1' without the '.'") }
+        return
+    }
+    if ex_starts(msg, "expected ',' between struct") {
+        if k == TokKind.Semi { exs(h, "fields are separated by ','") } else { exs(h, "put a ',' after the field before this one") }
+        return
+    }
+    if ex_starts(msg, "the values of an enum are reached with 'match'") {
+        exs(h, "'let v = try f()' takes the value of an Ok and passes an Err on; 'match' handles every variant")
+        return
+    }
+    if ex_starts(msg, "undefined") || ex_starts(msg, "expected") { let _ = ex_foreign(pos) }
+}
+
+// --- Output ---
+
+fn ex_text() {
+    if g_ex.on == 0 { return }
+    if g_ex.want.len > 0 && g_ex.pair == 0 {
+        eprint_cstr("note: expected '")
+        eprint_str(g_ex.want.data, g_ex.want.len)
+        eprint_cstr("', found '")
+        eprint_str(g_ex.got.data, g_ex.got.len)
+        eprint_cstr("'\n")
+    } else if g_ex.want.len > 0 {
+        eprint_cstr("note: the left side is '")
+        eprint_str(g_ex.want.data, g_ex.want.len)
+        eprint_cstr("', the right side is '")
+        eprint_str(g_ex.got.data, g_ex.got.len)
+        eprint_cstr("'\n")
+    }
+    var i: i64 = 0
+    while i < g_ex.note.len {
+        var e = i
+        while g_ex.note.data[e] != '\n' { e += 1 }
+        eprint_cstr("note: ")
+        eprint_str(g_ex.note.data + i, e + 1 - i)
+        i = e + 1
+    }
+    if g_ex.help.len > 0 {
+        eprint_cstr("help: ")
+        eprint_str(g_ex.help.data, g_ex.help.len)
+        eprint_cstr("\n")
+    }
+}
+
+fn ex_json_str(key: *const u8, p: *const u8, n: i64) {
+    if n <= 0 { return }
+    print_cstr(",\"")
+    print_cstr(key)
+    print_cstr("\":\"")
+    json_str_body(p, n)
+    print_cstr("\"")
+}
+
+fn ex_json() {
+    if g_ex.on == 0 { return }
+    ex_json_str("expected", g_ex.want.data, g_ex.want.len)
+    ex_json_str("found", g_ex.got.data, g_ex.got.len)
+    ex_json_str("note", g_ex.note.data, g_ex.note.len - 1)
+    ex_json_str("help", g_ex.help.data, g_ex.help.len)
+    if g_ex.rel_file != null {
+        let f = src_path_real(g_ex.rel_file)
+        ex_json_str("relatedFile", f, cstr_len(f))
+        json_key_i64("relatedLine", g_ex.rel_line)
+    }
+    if g_ex.fix_on != 0 {
+        print_cstr(",\"fix\":{\"line\":")
+        print_i64(g_ex.fix_line)
+        json_key_i64("col", g_ex.fix_col)
+        json_key_i64("endLine", g_ex.fix_eline)
+        json_key_i64("endCol", g_ex.fix_ecol)
+        ex_json_str("text", g_ex.fix.data, g_ex.fix.len)
+        print_cstr("}")
+    }
+}
