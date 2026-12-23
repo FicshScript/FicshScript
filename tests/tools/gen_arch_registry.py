@@ -63,6 +63,7 @@ TABLES = {
     "g_fields": ("g_field_cnt", "FieldInfo", 0),
     "g_enums": ("g_enum_cnt", "EnumInfo", 0),
     "g_enum_vars": ("g_enum_var_cnt", "EnumVariant", 0),
+    "g_sum_vars": ("g_sum_var_cnt", "SumVariant", 0),
     "g_fnptr_params": ("g_fnptr_param_cnt", "i64", 0),
     "g_aliases": ("g_alias_cnt", "TypeAlias", 0),
     "g_consts": ("g_const_cnt", "ConstSym", 0),

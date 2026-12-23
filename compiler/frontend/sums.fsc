@@ -1,0 +1,835 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Frontend: enums whose variants carry values (sum types)
+// Such an enum is laid out as the C struct `{ tag, union { variant structs } }` and is an ordinary aggregate for every
+// later phase. An enum with one variant of a single `*T` and one variant without values is just that pointer: null is
+// the variant without values. The payload is reachable only through `match`, after a branch on the tag, so no phase
+// needs to know (or may assume) which variant a value holds.
+
+import core.config
+import core.mem_io
+import core.diag_sink
+import ir.types
+import lex.lexer
+import ir.ir_defs
+import ir.ir_builder
+import frontend.modules
+import frontend.attrs_types
+import frontend.enums
+import frontend.const_eval
+import frontend.prescan
+import frontend.resolve
+import frontend.expr_core
+import frontend.expr_postfix
+import frontend.stmt
+import frontend.archetype
+import frontend.source_info
+
+const SUM_MAX_PAYLOAD: i64 = 16
+const SUM_DIGITS = "0123456789101112131415"
+
+// 1 if the enum body at `pos` ('{') has a variant with a payload.
+fn sum_body_has_payload(pos: i64) -> bool {
+    let end = tok_match(pos)
+    var p = pos + 1
+    while p < end {
+        if g_toks[p].kind == TokKind.Ident && g_toks[p + 1].kind == TokKind.LParen { return true }
+        // Skip the rest of this variant.
+        while p < end && g_toks[p].kind != TokKind.Comma {
+            let m = tok_match(p)
+            if m > p { p = m }
+            p += 1
+        }
+        p += 1
+    }
+    return false
+}
+
+// --- Layout ---
+
+// Lay out the staged fields from `fbase` on as struct or union `sid` and drop them from the stage.
+fn sum_close_agg(sid: i64, is_u: bool, fbase: i64) {
+    let cnt = g_pfield_top - fbase
+    fields_ensure_cap(g_field_cnt + cnt)
+    let start = g_field_cnt
+    var off: i64 = 0
+    var size: i64 = 0
+    var align: i64 = 1
+    var i: i64 = 0
+    while i < cnt {
+        let tid = g_pfield_tid[fbase + i]
+        let al = type_alignof(tid)
+        if al > align { align = al }
+        if !is_u { off = align_up(size, al) }
+        let end = off + type_sizeof(tid)
+        if end > size { size = end }
+        let f = &g_fields[start + i]
+        f.name_hash = g_pfield_hash[fbase + i]
+        f.name_ptr = g_pfield_ptr[fbase + i]
+        f.name_len = g_pfield_len[fbase + i]
+        f.type_id = tid
+        f.offset = off
+        i += 1
+    }
+    g_field_cnt += cnt
+    g_pfield_top = fbase
+    size = align_up(size, align)
+    let s = &g_structs[sid]
+    s.field_start = start
+    s.field_count = cnt
+    s.size = size
+    s.align = align
+    s.laid_out = 1
+    g_types[s.type_id].size = size
+    g_types[s.type_id].align = align
+}
+
+// A new struct or union that no name refers to: part `idx` of the enum `owner`.
+fn sum_new_agg(owner: i64, idx: i64, is_u: bool, name: *const u8, len: i64) -> i64 {
+    let prime: u64 = 0x00000100000001b3
+    var h: u64 = (0xcbf29ce484222325u64 ^ 0xFEu64) * prime
+    h = (h ^ (owner as u64)) * prime
+    h = (h ^ (idx as u64)) * prime
+    structs_ensure_cap(g_struct_cnt + 1)
+    types_ensure_cap(g_type_cnt + 1)
+    let sid = g_struct_cnt
+    g_struct_cnt += 1
+    let tid = g_type_cnt
+    g_type_cnt += 1
+    g_types[tid].kind = TypeKind.Struct
+    if is_u { g_types[tid].kind = TypeKind.Union }
+    g_types[tid].count = sid
+    g_types[tid].inner = 0
+    g_types[tid].flags = 0
+    g_types[tid].param_start = 0
+    let s = &g_structs[sid]
+    s.name_hash = h
+    s.mod_hash = g_structs[owner].mod_hash
+    s.name_ptr = name
+    s.name_len = len
+    s.type_id = tid
+    s.is_union = is_u as i64
+    s.is_packed = 0
+    s.explicit_align = 0
+    s.body_tok_pos = -1
+    s.gen_inst_idx = -1
+    s.sum_kind = SUM_NONE
+    s.sum_var_start = 0
+    s.sum_var_cnt = 0
+    struct_ht_put(h, sid)
+    return sid
+}
+
+fn sum_stage(tid: i64, name: *const u8, len: i64) {
+    // '<' cannot start a name, so no source text reaches these fields.
+    let h = (fnv1a(name, len) ^ 0x3Cu64) * 0x00000100000001b3u64
+    pfield_push(h, name, len, tid, 0)
+}
+
+// Lay out enum `sid`, starting with the current token at '{'.
+fn sum_parse_body(sid: i64) {
+    if g_structs[sid].laid_out == 1 {
+        skip_balanced_braces()
+        return
+    }
+    g_structs[sid].laid_out = 2
+    let repr = g_structs[sid].sum_repr
+    var vars: Buf           // SumVariant of every variant; `field` holds the payload struct's id until the end
+    buf_init(&vars, 4096)
+    defer buf_free(&vars)
+    var n: i64 = 0
+    var with: i64 = 0       // variants with a payload
+    var ptr_tid: i64 = -1   // the only payload value so far, when it is a pointer
+    tok_expect(TokKind.LBrace, "expected '{' in enum")
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof {
+        if n > 0 {
+            tok_expect(TokKind.Comma, "expected ',' between enum variants")
+            if tok_kind() == TokKind.RBrace { break }
+        }
+        if tok_kind() != TokKind.Ident { tok_die("expected enum variant name") }
+        let pos = g_tok_pos
+        let name = cur_tok().ptr
+        let len = cur_tok().len
+        if str_eq_cstr(name, len, "_") { tok_die("an enum with values in its variants cannot be open ('_')") }
+        let vh = fnv1a(name, len)
+        var i: i64 = 0
+        while i < n {
+            if (vars.data as *SumVariant)[i].name_hash == vh { tok_die_at(pos, "duplicate enum variant name") }
+            i += 1
+        }
+        tok_adv()
+        var psid: i64 = -1
+        if tok_kind() == TokKind.LParen {
+            tok_adv()
+            let fbase = g_pfield_top
+            var c: i64 = 0
+            while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                if c > 0 {
+                    tok_expect(TokKind.Comma, "expected ',' between the values of an enum variant")
+                    if tok_kind() == TokKind.RParen { break }
+                }
+                let t_pos = g_tok_pos
+                if tok_kind() == TokKind.Ident && peek_kind(1) == TokKind.Colon {
+                    tok_die("the values of an enum variant have no names; write only their types")
+                }
+                let tid = parse_type()
+                ensure_type_laid_out(tid)
+                if c >= SUM_MAX_PAYLOAD { tok_die_from(t_pos, "too many values in an enum variant (maximum 16); use a struct") }
+                // `Res[void].Ok` has no value.
+                if tid != TID_VOID {
+                    let k = g_pfield_top - fbase
+                    if k < 10 { sum_stage(tid, SUM_DIGITS + k, 1) }
+                    else { sum_stage(tid, SUM_DIGITS + 10 + (k - 10) * 2, 2) }
+                }
+                c += 1
+            }
+            if c == 0 { tok_die("expected a type in '()'; a variant without values has no parentheses") }
+            tok_expect(TokKind.RParen, "expected ')' after the types of an enum variant")
+            if g_fe_poison != 0 { g_pfield_top = fbase; return }
+            if g_pfield_top > fbase {
+                with += 1
+                ptr_tid = -1
+                if with == 1 && g_pfield_top == fbase + 1 && g_types[g_pfield_tid[fbase]].kind == TypeKind.Ptr {
+                    ptr_tid = g_pfield_tid[fbase]
+                }
+                psid = sum_new_agg(sid, n, false, name, len)
+                sum_close_agg(psid, false, fbase)
+            }
+        }
+        if tok_kind() == TokKind.Assign {
+            tok_die("a variant of an enum with values in its variants cannot have a number")
+        }
+        var tag_tid = repr
+        if tag_tid < 0 { tag_tid = TID_I64 }
+        if !lit_int_fits(n, 0, 0, tag_tid) { tok_die_at(pos, "enum variant value does not fit the enum's representation type") }
+        buf_reserve(&vars, sizeof(SumVariant))
+        let v = &(vars.data as *SumVariant)[n]
+        v.name_hash = vh
+        v.tok_pos = pos
+        v.struct_id = psid
+        v.offset = 0
+        vars.len += sizeof(SumVariant)
+        n += 1
+    }
+    if n == 0 { tok_die("an enum needs at least one variant") }
+    tok_expect(TokKind.RBrace, "expected '}' closing enum")
+    if g_fe_poison != 0 { return }
+
+    let niche = n == 2 && with == 1 && ptr_tid >= 0 && repr < 0
+    var pay_off: i64 = 0
+    let fbase = g_pfield_top
+    if niche {
+        sum_stage(ptr_tid, "ptr", 3)
+    } else {
+        var u: i64 = -1
+        if with > 0 {
+            var i: i64 = 0
+            while i < n {
+                let v = &(vars.data as *SumVariant)[i]
+                if v.struct_id >= 0 {
+                    sum_stage(g_structs[v.struct_id].type_id, g_structs[v.struct_id].name_ptr, g_structs[v.struct_id].name_len)
+                }
+                i += 1
+            }
+            u = sum_new_agg(sid, -1, true, "values", 6)
+            sum_close_agg(u, true, fbase)
+        }
+        var tag_tid = repr
+        if tag_tid < 0 { tag_tid = TID_I64 }
+        sum_stage(tag_tid, "tag", 3)
+        if u >= 0 { sum_stage(g_structs[u].type_id, "values", 6) }
+    }
+    sum_close_agg(sid, false, fbase)
+    let s = &g_structs[sid]
+    if !niche && with > 0 { pay_off = g_fields[s.field_start + 1].offset }
+    s.sum_kind = SUM_TAGGED
+    if niche { s.sum_kind = SUM_NULLABLE }
+    s.sum_var_start = g_sum_var_cnt
+    s.sum_var_cnt = n
+    var i: i64 = 0
+    while i < n {
+        let v = &(vars.data as *SumVariant)[i]
+        v.offset = pay_off
+        sum_var_push(v)
+        i += 1
+    }
+}
+
+// --- Naming a variant ---
+
+fn sum_find_variant(sid: i64, vh: u64) -> i64 {
+    var i: i64 = 0
+    while i < g_structs[sid].sum_var_cnt {
+        if g_sum_vars[g_structs[sid].sum_var_start + i].name_hash == vh { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn sum_payload_cnt(sid: i64, vi: i64) -> i64 {
+    let ps = g_sum_vars[g_structs[sid].sum_var_start + vi].struct_id
+    if ps < 0 { return 0 }
+    return g_structs[ps].field_count
+}
+
+// Type and offset in the enum value of payload value `i` of variant `vi`.
+fn sum_payload(sid: i64, vi: i64, i: i64, tid: *i64) -> i64 {
+    let v = &g_sum_vars[g_structs[sid].sum_var_start + vi]
+    let f = &g_fields[g_structs[v.struct_id].field_start + i]
+    *tid = f.type_id
+    return v.offset + f.offset
+}
+
+// Does the name at the cursor's left, resolved to `rt`/`rv` (`rns` = namespace, see res_ident), lead to an enum of this
+// kind, as in `E.V`, `E[T].V`, `m.E.V`, `m.E[T].V`? If so, move the cursor to the variant name. `tid` receives the enum's
+// type, or -1 when it is generic without arguments and `expect` is no instance of it; `tmpl` its template or -1.
+fn sum_path(rns: i64, rv: *ResName, rt: *ResName, h: u64, pos: i64, expect: i64, tid: *i64, tmpl: *i64) -> bool {
+    *tid = -1
+    *tmpl = -1
+    var mh: u64 = 0
+    var nh = h
+    var p = g_tok_pos
+    if rns == DECL_NS_TYPE && (rt.kind == DECL_KIND_ENUM || rt.kind == DECL_KIND_GENERIC_ENUM) {
+        mh = rt.mh
+    } else if rns == DECL_NS_VALUE && rv.kind == DECL_KIND_MODULE_ALIAS && tok_kind() == TokKind.Dot && peek_kind(1) == TokKind.Ident {
+        mh = mod_alias_find(h)
+        nh = fnv1a(g_toks[p + 1].ptr, g_toks[p + 1].len)
+        p += 2
+    } else if rns == 0 && tok_kind() == TokKind.Dot {
+        // `type R = Res[i64]`, then `R.Ok(1)`
+        var ra: ResName
+        if !res_type(tok_mod_hash(pos), h, pos, &ra) || ra.kind != DECL_KIND_TYPE_ALIAS { return false }
+        let at = alias_find_mod(ra.mh, h)
+        if at < 0 || !type_is_sum(at) { return false }
+        *tid = at
+    } else {
+        return false
+    }
+    if *tid < 0 {
+        let sid = struct_find_mod(mh, nh)
+        if sid >= 0 && g_structs[sid].sum_kind != SUM_NONE {
+            if g_toks[p].kind != TokKind.Dot { return false }
+            *tid = g_structs[sid].type_id
+        } else {
+            let gt = gen_tmpl_find_mod(0, mh, nh)
+            if gt < 0 || g_gen_tmpls[gt].is_sum == 0 { return false }
+            if g_toks[p].kind != TokKind.Dot && g_toks[p].kind != TokKind.LBrack { return false }
+            *tmpl = gt
+        }
+    }
+    if p != g_tok_pos {
+        if g_semantic_index != 0 { source_qualified(mh, nh, p - 1, DECL_NS_TYPE) }
+        tok_goto(p)
+    }
+    if *tmpl >= 0 {
+        if tok_kind() == TokKind.LBrack {
+            var args: [8]i64
+            let n = parse_gen_args(*tmpl, &args[0], pos)
+            *tid = instantiate_gen_struct(*tmpl, &args[0], n, pos)
+        } else if expect >= 0 && type_is_sum(expect) {
+            let gi = g_structs[g_types[expect].count].gen_inst_idx
+            if gi >= 0 && g_gen_insts[gi].tmpl_idx == *tmpl { *tid = expect }
+        }
+    }
+    if *tid >= 0 { ensure_type_laid_out(*tid) }
+    tok_expect(TokKind.Dot, "expected '.' and a variant name after the enum type")
+    if tok_kind() != TokKind.Ident { tok_die("expected enum variant name") }
+    return true
+}
+
+// --- Construction ---
+
+// Token positions of the payload types of variant `vh` in enum template `tmpl`: their number, or -1.
+fn sum_tmpl_payload(tmpl: i64, vh: u64, tpos: *i64) -> i64 {
+    let saved = g_tok_pos
+    tok_goto(g_gen_tmpls[tmpl].tok_pos)
+    skip_balanced_brackets()
+    if tok_kind() == TokKind.Colon { let _ = parse_enum_repr() }
+    var p = g_tok_pos + 1
+    let end = tok_match(g_tok_pos)
+    var n: i64 = -1
+    while p < end && n < 0 {
+        if g_toks[p].kind == TokKind.Ident && fnv1a(g_toks[p].ptr, g_toks[p].len) == vh {
+            n = 0
+            tok_goto(p + 1)
+            if tok_kind() == TokKind.LParen {
+                tok_adv()
+                while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof && n < SUM_MAX_PAYLOAD {
+                    tpos[n] = g_tok_pos
+                    skip_type_syntax()
+                    n += 1
+                    if tok_kind() == TokKind.Comma { tok_adv() }
+                }
+            }
+        }
+        while p < end && g_toks[p].kind != TokKind.Comma {
+            let m = tok_match(p)
+            if m > p { p = m }
+            p += 1
+        }
+        p += 1
+    }
+    tok_goto(saved)
+    return n
+}
+
+fn sum_store_value(addr: i64, off: i64, tid: i64, e: *ExprVal, pos: i64) {
+    adapt_lit(e, tid, pos)
+    if !type_assign_compat(tid, e.tid) { tok_die_from(pos, "type mismatch in the value of an enum variant") }
+    lower_store_field(addr, off, tid, e)
+}
+
+// Lower `Variant` or `Variant(values)`; the cursor is at the variant name. See sum_path for `tid0` and `tmpl`.
+fn sum_lower_ctor(tid0: i64, tmpl: i64, name_pos: i64, out: *ExprVal) {
+    var tid = tid0
+    let v_pos = g_tok_pos
+    let vh = fnv1a(cur_tok().ptr, cur_tok().len)
+    let ibase = g_igc_top
+    var acnt: i64 = 0
+    if tid < 0 {
+        // Infer the enum's type arguments from the values.
+        var tpos: [16]i64
+        let want = sum_tmpl_payload(tmpl, vh, &tpos[0])
+        if want < 0 { tok_die("unknown enum variant"); return }
+        tok_adv()
+        if tok_kind() == TokKind.LParen {
+            tok_adv()
+            while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                if acnt > 0 {
+                    tok_expect(TokKind.Comma, "expected ',' between the values of an enum variant")
+                    if tok_kind() == TokKind.RParen { break }
+                }
+                var e: ExprVal
+                let pos = g_tok_pos
+                lower_rval_expect(&e, -1)
+                if type_is_aggregate(e.tid) && e.tmp_slot_p1 == 0 {
+                    // A later value may change the variable this one was read from.
+                    let slot = fn_add_slot(0u64, e.tid, 0, 0)
+                    let a = ir_new_vreg(type_make_ptr(e.tid, 0))
+                    ir_emit(IROp.LeaLocal, a, -1, -1, slot, type_make_ptr(e.tid, 0))
+                    ir_emit(IROp.Memcpy, -1, a, e.vreg, type_sizeof(e.tid), e.tid)
+                    e.vreg = a
+                    e.tmp_slot_p1 = slot + 1
+                }
+                igc_push(&e, pos)
+                acnt += 1
+            }
+            tok_expect(TokKind.RParen, "expected ')' after the values of an enum variant")
+        }
+        if g_fe_poison != 0 { g_igc_top = ibase; return }
+        if acnt != want {
+            g_igc_top = ibase
+            tok_die_at(v_pos, "wrong number of values for this enum variant")
+            return
+        }
+        var args: [8]i64
+        var mask: u64 = 0
+        let after = g_tok_pos
+        var lit: i64 = 0
+        while lit < 2 {
+            // Literals only decide what nothing else decides.
+            for i in 0..acnt {
+                let e = &g_igc_e[ibase + i]
+                let is_num = e.is_lit == 1 || e.is_lit == 2
+                if is_num == (lit == 1) {
+                    var hi: i64 = 0
+                    if is_num { hi = e.lit_hi64 }
+                    unify_param_pattern(tmpl, tpos[i], e.tid, &args[0], &mask, g_igc_pos[ibase + i], e.is_lit, hi)
+                }
+            }
+            lit += 1
+        }
+        tok_goto(after)
+        if gen_first_uninferred(tmpl, mask) >= 0 {
+            g_igc_top = ibase
+            if g_arch_on != 0 && g_expect_tid >= 0 && arch_is_flex(g_expect_tid) {
+                arch_note(g_expect_tid)
+                out.vreg = emit_const_i(0, TID_I64)
+                out.tid = g_arch_unk
+                return
+            }
+            gen_die_uninferred(tmpl, &args[0], mask, name_pos, null)
+            return
+        }
+        tid = instantiate_gen_struct(tmpl, &args[0], g_gen_tmpls[tmpl].tparam_cnt, name_pos)
+        ensure_type_laid_out(tid)
+    } else {
+        tok_adv()
+    }
+    if g_fe_poison != 0 { g_igc_top = ibase; return }
+    let sid = g_types[tid].count
+    let vi = sum_find_variant(sid, vh)
+    if vi < 0 { tok_die_at(v_pos, "unknown enum variant"); return }
+    let cnt = sum_payload_cnt(sid, vi)
+
+    let slot = fn_add_slot(0u64, tid, 0, 0)
+    g_all_slots[g_cur_slot_base + slot].addr_taken = 1
+    let addr = ir_new_vreg(type_make_ptr(tid, 0))
+    ir_emit(IROp.LeaLocal, addr, -1, -1, slot, type_make_ptr(tid, 0))
+    let nullable = g_structs[sid].sum_kind == SUM_NULLABLE
+    var mz: i64 = -1
+    if !nullable { mz = ir_emit(IROp.Memzero, -1, addr, -1, g_structs[sid].size, TID_VOID) }
+
+    if tid0 >= 0 {
+        if cnt > 0 && tok_kind() != TokKind.LParen {
+            tok_die_at(v_pos, "this enum variant carries values; write them in parentheses")
+        } else if cnt == 0 && tok_kind() == TokKind.LParen && g_toks[g_tok_pos].line == g_toks[v_pos].line {
+            tok_die_at(v_pos, "this enum variant carries no value")
+        }
+    }
+    var i: i64 = 0
+    while i < cnt && g_fe_poison == 0 {
+        var ptid: i64 = 0
+        let off = sum_payload(sid, vi, i, &ptid)
+        var e: ExprVal
+        var pos: i64 = 0
+        if tid0 >= 0 {
+            if i == 0 { tok_adv() } else { tok_expect(TokKind.Comma, "expected ',' and another value of this enum variant") }
+            pos = g_tok_pos
+            lower_rval_expect(&e, ptid)
+        } else {
+            e = g_igc_e[ibase + i]
+            pos = g_igc_pos[ibase + i]
+        }
+        if nullable { sum_check_not_null(&e, pos) }
+        sum_store_value(addr, off, ptid, &e, pos)
+        i += 1
+    }
+    if tid0 >= 0 && cnt > 0 {
+        if tok_kind() == TokKind.Comma { tok_adv() }
+        tok_expect(TokKind.RParen, "expected ')' after the values of an enum variant")
+    }
+    g_igc_top = ibase
+
+    if nullable {
+        if cnt == 0 {
+            let ptid = g_fields[g_structs[sid].field_start].type_id
+            ir_emit(IROp.Store, -1, addr, emit_const_i(0, ptid), 0, ptid)
+        }
+    } else {
+        let tag = g_fields[g_structs[sid].field_start].type_id
+        ir_emit(IROp.Store, -1, addr, emit_const_i(vi, tag), 0, tag)
+        if g_fe_poison == 0 { sum_zero_gaps(sid, vi, addr, mz) }
+    }
+    out.vreg = addr
+    out.tid = tid
+    out.is_lval = 0
+    out.slot_idx = -1
+    out.tmp_slot_p1 = slot + 1
+}
+
+// The variant with the pointer is told apart by the pointer not being null, so null is no value of it.
+fn sum_check_not_null(e: *ExprVal, pos: i64) {
+    if g_fe_poison != 0 { return }
+    if e.tid == TID_PTR_VOID {
+        var d = g_ir_cnt - 1
+        while d > 0 && g_ir[d].dst != e.vreg && g_ir[d].op != IROp.Label { d -= 1 }
+        if g_ir[d].op == IROp.ConstI && g_ir[d].dst == e.vreg {
+            tok_die_from(pos, "null is not a value of this enum variant; use the variant without a value")
+            return
+        }
+    }
+    if !fe_bounds_enabled() || !type_is_ptr(e.tid) { return }
+    let last = &g_ir[g_ir_cnt - 1]
+    if last.dst == e.vreg && (last.op == IROp.LeaLocal || last.op == IROp.LeaGlobal || last.op == IROp.LeaRodata) { return }
+    let is_null = ir_new_vreg(TID_BOOL)
+    ir_emit(IROp.Eq, is_null, e.vreg, emit_const_i(0, e.tid), 0, TID_BOOL)
+    let v = emit_cast_if_needed(is_null, TID_BOOL, TID_I64)
+    let t = ir_emit(IROp.BoundsTrap, -1, v, emit_const_i(1, TID_I64), g_toks[pos].line, TID_VOID)
+    g_ir[t].aux = TRAP_KIND_ENUM
+    g_stat_bounds_emitted += 1
+}
+
+// Bytes that variant `vi` does not use read as zero, as in a struct literal.
+fn sum_zero_gaps(sid: i64, vi: i64, addr: i64, mz: i64) {
+    if g_cur_exec_domain != 0 { return }
+    var lo: [8]i64
+    var hi: [8]i64
+    var n: i64 = 0
+    var cur = type_sizeof(g_fields[g_structs[sid].field_start].type_id)
+    let cnt = sum_payload_cnt(sid, vi)
+    var i: i64 = 0
+    while i <= cnt {
+        var start = g_structs[sid].size
+        var end = start
+        if i < cnt {
+            var tid: i64 = 0
+            start = sum_payload(sid, vi, i, &tid)
+            end = start + type_sizeof(tid)
+        }
+        if start > cur {
+            if n >= 8 { return }
+            lo[n] = cur
+            hi[n] = start
+            n += 1
+        }
+        cur = end
+        i += 1
+    }
+    lower_zero_gaps(addr, mz, &lo[0], &hi[0], n)
+}
+
+// Constant initializer `Path.Variant(values)` for enum `tid`, written to the zeroed bytes at `off`.
+fn sum_emit_const(dst: *Buf, off: i64, tid: i64) {
+    let sid = g_types[tid].count
+    let pos = g_tok_pos
+    if tok_kind() != TokKind.Ident { tok_die("expected 'Enum.Variant' initializer"); return }
+    let h = fnv1a(cur_tok().ptr, cur_tok().len)
+    tok_adv()
+    var rv: ResName
+    var rt: ResName
+    let rns = res_ident(tok_mod_hash(pos), h, tok_kind(), pos, &rv, &rt)
+    var got: i64 = -1
+    var tmpl: i64 = -1
+    if !sum_path(rns, &rv, &rt, h, pos, tid, &got, &tmpl) || got != tid {
+        tok_die_from(pos, "type mismatch in constant/global initializer")
+        return
+    }
+    let vi = sum_find_variant(sid, fnv1a(cur_tok().ptr, cur_tok().len))
+    if vi < 0 { tok_die("unknown enum variant"); return }
+    tok_adv()
+    let cnt = sum_payload_cnt(sid, vi)
+    if g_structs[sid].sum_kind == SUM_NULLABLE {
+        if cnt > 0 { tok_die_from(pos, "this enum variant holds a pointer and is not a constant") }
+        return
+    }
+    let tsz = type_sizeof(g_fields[g_structs[sid].field_start].type_id)
+    var b: i64 = 0
+    while b < tsz { dst.data[off + b] = ((vi >> (b * 8)) & 0xFF) as u8; b += 1 }
+    if cnt == 0 { return }
+    tok_expect(TokKind.LParen, "expected '(' and the values of this enum variant")
+    for i in 0..cnt {
+        if i > 0 { tok_expect(TokKind.Comma, "expected ',' and another value of this enum variant") }
+        var ptid: i64 = 0
+        let poff = sum_payload(sid, vi, i, &ptid)
+        emit_const_init_at(dst, off + poff, ptid)
+    }
+    if tok_kind() == TokKind.Comma { tok_adv() }
+    tok_expect(TokKind.RParen, "expected ')' after the values of an enum variant")
+}
+
+// --- match ---
+
+// Is the token range of a pattern written `Path.Variant(...)`? Such a pattern never fits a plain value.
+fn sum_pattern_has_payload(pos: i64) -> bool {
+    var p = pos
+    while p < g_tok_cnt && (g_toks[p].kind == TokKind.Ident || g_toks[p].kind == TokKind.Dot || g_toks[p].kind == TokKind.LBrack) {
+        if g_toks[p].kind == TokKind.LBrack { p = tok_match(p) }
+        if p < pos { return false }
+        p += 1
+    }
+    return p > pos && g_toks[p].kind == TokKind.LParen
+}
+
+// Branch to `lbl` when the value is (`eq`) or is not variant `vi`.
+fn sum_emit_test(sid: i64, tag: i64, vi: i64, eq: bool, lbl: i64) {
+    let t = ir_new_vreg(TID_BOOL)
+    let tag_tid = g_fields[g_structs[sid].field_start].type_id
+    if g_structs[sid].sum_kind == SUM_NULLABLE {
+        var op = IROp.Eq
+        if sum_payload_cnt(sid, vi) > 0 { op = IROp.Ne }
+        ir_emit(op, t, tag, emit_const_i(0, tag_tid), 0, TID_BOOL)
+    } else {
+        ir_emit(IROp.Eq, t, tag, emit_const_i(vi, tag_tid), 0, TID_BOOL)
+    }
+    if eq { ir_emit(IROp.BrNZ, -1, t, -1, lbl, TID_BOOL) }
+    else { ir_emit(IROp.BrZ, -1, t, -1, lbl, TID_BOOL) }
+}
+
+fn sum_load(addr: i64, off: i64, tid: i64, as_id: i64) -> i64 {
+    var a = addr
+    if off != 0 {
+        a = ir_new_vreg(type_make_ptr_as(tid, 0, as_id))
+        ir_emit(IROp.Add, a, addr, emit_const_i(off, TID_I64), 0, type_make_ptr_as(tid, 0, as_id))
+    }
+    if type_is_aggregate(tid) { return a }
+    let v = ir_new_vreg(tid)
+    if as_id != AS_HOST { ir_emit(IROp.GpuLoadAS, v, a, -1, as_id, tid) }
+    else { ir_emit(IROp.Load, v, a, -1, 0, tid) }
+    return v
+}
+
+fn sum_check_exhaustive(sid: i64, seen: *Buf, pos: i64) {
+    let n = g_structs[sid].sum_var_cnt
+    if seen.len / 8 == n || g_fe_poison != 0 { return }
+    ib_ensure()
+    g_ib.len = 0
+    g_ib_limit = IB_UNLIMITED
+    ib_cstr("match over enum '")
+    ib_tid(g_structs[sid].type_id)
+    ib_cstr("' does not cover: ")
+    var missing: i64 = 0
+    for i in 0..n {
+        if match_seen(seen, i) { continue }
+        if missing < 32 {
+            if missing > 0 { ib_cstr(", ") }
+            let t = &g_toks[g_sum_vars[g_structs[sid].sum_var_start + i].tok_pos]
+            ib_put(t.ptr, t.len)
+        }
+        missing += 1
+    }
+    if missing > 32 { ib_cstr(" and "); ib_uint(missing - 32); ib_cstr(" more") }
+    ib_cstr(" (add the missing arms or a '_' arm)")
+    buf_u8(&g_ib, 0)
+    tok_die_at(pos, g_ib.data)
+}
+
+// match over the enum value `scrut`; the cursor is at '{'.
+fn sum_lower_match(scrut: *ExprVal, match_pos: i64) {
+    let tid = scrut.tid
+    let sid = g_types[tid].count
+    let n = g_structs[sid].sum_var_cnt
+    let addr = scrut.vreg
+    let as_id = scrut.addr_space
+    let tag_tid = g_fields[g_structs[sid].field_start].type_id
+    let tag = sum_load(addr, 0, tag_tid, as_id)
+    var seen: Buf           // i64 index of every variant named so far
+    buf_init(&seen, 4096)
+    defer buf_free(&seen)
+    tok_expect(TokKind.LBrace, "expected '{' after match expression")
+    let lbl_end = ir_new_label()
+    var open = false        // there is a `_` arm
+    while tok_kind() != TokKind.RBrace && tok_kind() != TokKind.Eof && g_fe_poison == 0 {
+        skip_semis()
+        if tok_kind() == TokKind.RBrace { break }
+        if open { tok_die("unreachable match arm: '_' must be the last arm") }
+        if tok_kind() == TokKind.Ident && str_eq_cstr(cur_tok().ptr, cur_tok().len, "_") {
+            tok_adv()
+            open = true
+            tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
+            lower_block()
+            ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+            skip_semis()
+            continue
+        }
+
+        var bind: [16]i64       // token of each binding's name, -1 = `_`
+        var bcnt: i64 = 0       // values of the pattern that names them
+        var named = false
+        var vi: i64 = -1
+        let first = seen.len / 8
+        while tok_kind() != TokKind.FatArrow && tok_kind() != TokKind.Eof && g_fe_poison == 0 {
+            if seen.len / 8 > first { tok_expect(TokKind.Comma, "expected ',' or '=>' in match arm") }
+            let pos = g_tok_pos
+            if tok_kind() != TokKind.Ident { tok_die("expected 'Enum.Variant' in match pattern"); return }
+            let h = fnv1a(cur_tok().ptr, cur_tok().len)
+            tok_adv()
+            var rv: ResName
+            var rt: ResName
+            let rns = res_ident(tok_mod_hash(pos), h, tok_kind(), pos, &rv, &rt)
+            var got: i64 = -1
+            var tmpl: i64 = -1
+            if !sum_path(rns, &rv, &rt, h, pos, tid, &got, &tmpl) || !type_assign_compat(tid, got) {
+                tok_die_from(pos, "match pattern type does not match the matched value")
+                return
+            }
+            vi = sum_find_variant(sid, fnv1a(cur_tok().ptr, cur_tok().len))
+            if vi < 0 { tok_die("unknown enum variant"); return }
+            if match_seen(&seen, vi) { tok_die("duplicate match pattern: an earlier pattern names the same variant") }
+            buf_u64(&seen, vi)
+            let v_pos = g_tok_pos
+            tok_adv()
+            let cnt = sum_payload_cnt(sid, vi)
+            if cnt == 0 {
+                if tok_kind() == TokKind.LParen { tok_die_at(v_pos, "this enum variant carries no value") }
+                continue
+            }
+            if tok_kind() != TokKind.LParen {
+                tok_die_at(v_pos, "this enum variant carries values; name them in parentheses, or write '_' for each")
+                return
+            }
+            tok_adv()
+            bcnt = 0
+            while tok_kind() != TokKind.RParen && tok_kind() != TokKind.Eof {
+                if bcnt > 0 {
+                    tok_expect(TokKind.Comma, "expected ',' between the values of an enum variant")
+                    if tok_kind() == TokKind.RParen { break }
+                }
+                let b = cur_tok()
+                if b.kind != TokKind.Ident || (peek_kind(1) != TokKind.Comma && peek_kind(1) != TokKind.RParen) {
+                    tok_die("a value in a match pattern must be a new name or '_'")
+                }
+                if bcnt < SUM_MAX_PAYLOAD {
+                    bind[bcnt] = -1
+                    if !str_eq_cstr(b.ptr, b.len, "_") {
+                        named = true
+                        bind[bcnt] = g_tok_pos
+                        for j in 0..bcnt {
+                            if bind[j] >= 0 && fnv1a(g_toks[bind[j]].ptr, g_toks[bind[j]].len) == fnv1a(b.ptr, b.len) {
+                                tok_die("duplicate name in match pattern")
+                            }
+                        }
+                    }
+                }
+                bcnt += 1
+                tok_adv()
+            }
+            tok_expect(TokKind.RParen, "expected ')' in match pattern")
+            if bcnt != cnt { tok_die_at(v_pos, "wrong number of values for this enum variant") }
+        }
+        if g_fe_poison != 0 { return }
+        let pcnt = seen.len / 8 - first
+        if pcnt == 0 { tok_die("expected pattern before '=>' in match arm"); return }
+        if named && pcnt > 1 { tok_die("an arm with several patterns cannot name values; write '_' for each"); return }
+        tok_expect(TokKind.FatArrow, "expected '=>' after match pattern")
+
+        // The arm that completes the coverage is entered without a test. A checked build first traps on a tag that is
+        // no variant; nothing is assumed about the value.
+        let last = seen.len / 8 == n
+        let lbl_next = ir_new_label()
+        if last {
+            if g_structs[sid].sum_kind == SUM_TAGGED && fe_bounds_enabled() {
+                var w = tag
+                if type_sizeof(tag_tid) < 8 {
+                    var wide = TID_I64
+                    if type_is_unsigned(tag_tid) { wide = TID_U64 }
+                    w = emit_cast_if_needed(tag, tag_tid, wide)
+                }
+                let t = ir_emit(IROp.BoundsTrap, -1, w, emit_const_i(n, TID_I64), g_toks[match_pos].line, TID_VOID)
+                g_ir[t].aux = TRAP_KIND_ENUM
+                g_stat_bounds_emitted += 1
+            }
+        } else {
+            let lbl_arm = ir_new_label()
+            for i in 0..pcnt {
+                let v = (seen.data as *i64)[first + i]
+                if i + 1 < pcnt { sum_emit_test(sid, tag, v, true, lbl_arm) }
+                else { sum_emit_test(sid, tag, v, false, lbl_next) }
+            }
+            if pcnt > 1 { ir_emit(IROp.Label, lbl_arm, -1, -1, 0, TID_VOID) }
+        }
+        scope_push()
+        if named {
+            for i in 0..bcnt {
+                if bind[i] < 0 { continue }
+                var ptid: i64 = 0
+                let off = sum_payload(sid, vi, i, &ptid)
+                let v = sum_load(addr, off, ptid, as_id)
+                let nt = &g_toks[bind[i]]
+                let slot = fn_add_slot(fnv1a(nt.ptr, nt.len), ptid, 0, 0)
+                if g_semantic_index != 0 || g_debug_level >= 2 { source_slot(slot, bind[i]) }
+                g_all_slots[g_cur_slot_base + slot].is_const = 1
+                if type_is_aggregate(ptid) {
+                    let sa = ir_new_vreg(type_make_ptr(ptid, 0))
+                    ir_emit(IROp.LeaLocal, sa, -1, -1, slot, type_make_ptr(ptid, 0))
+                    ir_emit(IROp.Memcpy, -1, sa, v, type_sizeof(ptid), ptid)
+                } else {
+                    ir_emit(IROp.SlotStore, -1, v, -1, slot, ptid)
+                }
+            }
+        }
+        lower_block()
+        scope_pop()
+        ir_emit(IROp.Jmp, -1, -1, -1, lbl_end, TID_VOID)
+        if !last { ir_emit(IROp.Label, lbl_next, -1, -1, 0, TID_VOID) }
+        skip_semis()
+    }
+    if !open { sum_check_exhaustive(sid, &seen, match_pos) }
+    tok_expect(TokKind.RBrace, "expected '}' closing match")
+    ir_emit(IROp.Label, lbl_end, -1, -1, 0, TID_VOID)
+}
