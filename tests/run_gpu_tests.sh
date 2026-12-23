@@ -95,6 +95,7 @@ SUITE=(
     "perf-lds:$ROOT/tests/gpu/test_perf_lds.sh $FICSHC"
     "b9-struct-nvbrk:$ROOT/tests/gpu/test_b9_struct_nvbrk.sh $FICSHC"
     "k13-params33:$ROOT/tests/gpu/test_k13_params33.sh $FICSHC"
+    "enum-values:$ROOT/tests/gpu/test_enum_values.sh $FICSHC"
     "f2-when-targets:$ROOT/tests/gpu/test_f2_when_targets.sh $FICSHC"
     "f4-gpu-diag:$ROOT/tests/gpu/test_f4_gpu_diag.sh $FICSHC"
     "c4-plain-helper-dev:$ROOT/tests/gpu/test_c4_plain_helper_dev.sh $FICSHC"
