@@ -139,6 +139,12 @@ FILES = [
     ("var g: i64 = 1.5\nfn main() -> i64 { return g }\n", ["expected=i64", "found=f64"], False),
 ]
 
+# Every place that declares a name; KW stands for the reserved word.
+NAMES = ["fn KW(a: i64) { }", "fn KW[T](a: T) { }", 'extern "c" fn KW(a: i64) -> i64', "fn t(KW: i64) { }", "fn t[KW](a: i64) { }", "fn t[const KW: i64](a: i64) { }", "struct S[const KW: i64] { x: i64 }",
+         "fn t() { let KW = 1 }", "fn t() { var KW: i64 }", "fn t() { for KW in 0..3 { } }", "fn t(a: []i64) { for &KW in a { } }", "const KW: i64 = 1", "var KW: i64 = 1",
+         "struct KW { x: i64 }", "struct S { KW: i64 }", "enum KW { A, B }", "enum E { KW, B }", "enum E { KW(i64), B }", "type KW = i64",
+         "import std.io as KW"]
+
 errors = []
 counts = {"cases": 0, "fixes": 0}
 
@@ -189,6 +195,20 @@ def check(tmp, name, text, wants, has_fix):
         r = run(path, cwd=tmp)
         if r.returncode != 0:
             errors.append(f"{name}: the suggested edit does not compile:\n{open(path).read()}{r.stderr}")
+
+
+def check_reserved(tmp):
+    """A reserved word is rejected where it is declared, not where it is used."""
+    path = os.path.join(tmp, "r.fsc")
+    for kw in ("try", "errdefer", "match", "null"):
+        for decl in NAMES:
+            with open(path, "w") as f:
+                f.write(decl.replace("KW", kw) + "\nfn main() -> i64 { return 0 }\n")
+            r = run("--diagnostics=json", path, cwd=tmp)
+            d = json.loads((r.stdout.splitlines() or ["{}"])[0])
+            if r.returncode != 1 or d.get("code") != "reserved_word" or d["near"] != kw or d["line"] != 1 or \
+               d.get("help") != f"'{kw}' is a reserved word; choose another name":
+                errors.append(f"reserved word: {decl.replace('KW', kw)}: exit {r.returncode}: {d}")
 
 
 def check_words(tmp):
@@ -249,6 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(tmp, stmt, text, wants, has_fix)
     for text, wants, has_fix in FILES:
         check(tmp, text.split("\n")[0], text, wants, has_fix)
+    check_reserved(tmp)
     check_words(tmp)
     check_audit(tmp)
     check_modules(tmp)
@@ -257,5 +278,5 @@ if errors:
     print("\n\n".join(errors))
     print(f"FAIL [explain]: {len(errors)} of {counts['cases']} cases")
     sys.exit(1)
-print(f"  ok: error details in {counts['cases']} programs (types, declarations, names, habits from other languages); "
+print(f"  ok: error details in {counts['cases']} programs (types, declarations, names, reserved words, habits from other languages); "
       f"{counts['fixes']} suggested edits compile")
