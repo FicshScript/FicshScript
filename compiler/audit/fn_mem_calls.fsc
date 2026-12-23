@@ -23,6 +23,7 @@ import audit.aggregate_return
 import audit.alias_release
 import audit.extent_query
 import audit.init_query
+import audit.stale_views
 
 // Only report the non-null value of an unadjusted, guarded allocation
 // base. This says nothing about the lifetime, initialization or capacity
@@ -597,6 +598,64 @@ fn ma_update_released_aliases(av: i64, aid: i64, ahas_m: bool, aid_cnt: i64,
     }
 }
 
+// The call may have replaced the buffer in field `hi`, and also freed the old one (`moved`: see ma_sv_moved). The field keeps its
+// allocation id for leak and double-free tracking, but nothing measured on the old buffer holds for the new one. The size
+// is forgotten for the whole function: the call can run before an access that comes earlier in the code.
+fn ma_forget_field_buffer(ctx: *AuditFnCtx, b: i64, k: i64, hi: i64, moved: i64, hf_cnt: i64) {
+    let aid = g_ma_cur_hf_aid[hi]
+    let released = (moved & 2) != 0
+    if (moved & 4) != 0 || g_ma_cur_hf_null[hi] != MA_NULL_NO { g_ma_cur_hf_null[hi] = MA_NULL_NONE }
+    if (moved & 8) != 0 && g_ma_cur_hf_st[hi] == MA_ALIVE { g_ma_cur_hf_st[hi] = MA_OTHER }
+    // The callee stored another pointer and freed nothing: the first buffer lives on, and the callee may
+    // have put it anywhere (a swap)
+    let detach = (moved & 16) != 0 && !released
+    var a: i64 = 0
+    while a < ctx.aid_cnt {
+        if a == aid || (a < 256 && ma_mask_has_bit(&g_ma_cur_hf_mask[0], hi, a)) {
+            g_ma_aid_moved[a] = 1
+            if detach { g_ma_cur_st[a] = (g_ma_cur_st[a] & ~MA_ALIVE) | MA_OTHER }
+            g_ma_aid_size_kn[a] = 0
+            g_ma_aid_sz_slot[a] = -1
+            g_ma_aid_full_init[a] = 0
+            g_ma_aid_raw_uninit[a] = 1
+            g_ma_aid_escaped[a] = 1
+            g_ma_aid_bad_deref[a] = 1
+            g_ma_aid_uninit_rd[a] = 1
+            g_ma_cur_init_all[a] = 0
+            g_ma_cur_init_must[a] = 0
+            g_ma_cur_init_may[a] = ~0u64
+            g_ma_cur_init_any[a] = g_ma_cur_init_any[a] | 2
+            if released {
+                // Every other copy of the pointer may dangle; the stale-view pass reports its uses
+                var s: i64 = 0
+                while s < ctx.scnt {
+                    if (g_ma_cur_said[s] == a || (a < 256 && ma_mask_has_bit(g_ma_cur_smask, s, a))) && g_ma_cur_sst[s] == MA_ALIVE { g_ma_cur_sst[s] = MA_OTHER }
+                    s += 1
+                }
+                var h: i64 = 0
+                while h < hf_cnt {
+                    if h != hi && (g_ma_cur_hf_aid[h] == a || (a < 256 && ma_mask_has_bit(&g_ma_cur_hf_mask[0], h, a))) && g_ma_cur_hf_st[h] == MA_ALIVE {
+                        g_ma_cur_hf_st[h] = MA_OTHER
+                    }
+                    h += 1
+                }
+                var i = g_ma_blk_start[b]
+                while i < k {
+                    let v = g_ir[ctx.start + i].dst
+                    if v >= 0 && (g_ma_vreg_aid[v] == a || (a < 256 && ma_mask_has_bit(g_ma_vreg_mask, v, a))) { g_ma_vreg_st[v] = MA_OTHER }
+                    i += 1
+                }
+            }
+        }
+        a += 1
+    }
+    if detach {
+        g_ma_cur_hf_aid[hi] = -1
+        ma_mask_zero(&g_ma_cur_hf_mask[0], hi)
+        g_ma_cur_hf_st[hi] = MA_OTHER
+    }
+}
+
 fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, acnt_in: i64) {
     let fi = ctx.fi
     let sstart = ctx.sstart
@@ -1099,6 +1158,58 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
         }
     }
 
+    // Fields of a container that the callee may have given another buffer
+    var prim_arg: i64 = 0
+    if (op == IROp.Call || op == IROp.CallInd || op == IROp.CallExtern) && hf_cnt > 0 &&
+       audit_call_role(inst, &prim_arg) == AllocRole.None {
+        var mp: i64 = 0
+        while mp < acnt {
+            let mav = g_pass_arg_a[mp]
+            if mav >= 0 {
+                var ckind: i64 = 0
+                var cid: i64 = -1
+                var coff: i64 = 0
+                let exact = ma_resolve_obj_key(mav, 0, aid_cnt, &ckind, &cid, &coff)
+                var mh: i64 = 0
+                while mh < hf_cnt {
+                    let hk = g_ma_hf_kind[mh]
+                    let hid = g_ma_hf_id[mh]
+                    var in_obj = exact && hk == ckind && hid == cid
+                    if !exact {
+                        // Unknown offset, or one of several objects
+                        if hk == MA_HF_HEAP { in_obj = g_ma_vreg_aid[mav] == hid || (hid < 256 && ma_mask_has_bit(g_ma_vreg_mask, mav, hid)) }
+                        else {
+                            in_obj = g_ma_vreg_sslot[mav] == hid &&
+                                     (hk == MA_HF_LOCAL && g_ma_vreg_is_lea[mav] != 0 ||
+                                      hk == MA_HF_PARAM && (g_ma_vreg_loc[mav] & MA_LOC_PARAM_PTR) != 0)
+                        }
+                    }
+                    if in_obj && (g_ma_cur_hf_aid[mh] >= 0 || ma_mask_nonzero(&g_ma_cur_hf_mask[0], mh, nw)) {
+                        let mo = g_ma_hf_off[mh] - coff
+                        var own: bool = false     // already applied above
+                        var mj: i64 = 0
+                        while op == IROp.Call && exact && hk != MA_HF_PARAM && mj < g_ma_sum_feff_cnt[inst.imm] {
+                            let mi = inst.imm * MA_MAX_FEFF + mj
+                            if g_ma_sum_feff_param[mi] == mp && g_ma_sum_feff_off[mi] == mo &&
+                               (g_ma_sum_feff_kind[mi] == MA_FEFF_FREE || g_ma_sum_feff_kind[mi] == MA_FEFF_FREE_NULL ||
+                                (g_ma_sum_feff_kind[mi] == MA_FEFF_ALLOC && mj == 0 && hk == MA_HF_LOCAL)) { own = true }
+                            mj += 1
+                        }
+                        if !own {
+                            var mv: i64 = 5
+                            if op == IROp.Call {
+                                if exact { mv = ma_sv_moved(inst.imm, mp, mo) } else { mv = ma_sv_moved(inst.imm, mp, -1) }
+                            }
+                            if mv != 0 { ma_forget_field_buffer(ctx, b, k, mh, mv, hf_cnt) }
+                        }
+                    }
+                    mh += 1
+                }
+            }
+            mp += 1
+        }
+    }
+
     // Verify explicit & built-in FFI memory contracts (@reads/@writes/@writes_all/@inout/@nonnull/@escapes)
     ma_check_ffi_contracts(fi, b, inst, acnt, aid_cnt, sstart, scnt, phase)
 
@@ -1449,11 +1560,11 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                 g_ma_aid_domain[new_aid] = fnv1a_cstr("region")
             }
         }
-        if alloc_sz_kn != 0 {
+        if alloc_sz_kn != 0 && g_ma_aid_moved[new_aid] == 0 {
             g_ma_aid_size_kn[new_aid] = 1
             g_ma_aid_size_val[new_aid] = alloc_sz_val
         }
-        if alloc_sz_slot >= 0 && alloc_sz_slot < scnt {
+        if alloc_sz_slot >= 0 && alloc_sz_slot < scnt && g_ma_aid_moved[new_aid] == 0 {
             let sz_is_p = g_all_slots[sstart + alloc_sz_slot].is_param
             if (sz_is_p != 0 && g_ma_slot_nst[alloc_sz_slot] == 0) ||
                (sz_is_p == 0 && g_ma_slot_nst[alloc_sz_slot] <= 1) {
