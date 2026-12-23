@@ -2,7 +2,19 @@
 
 ## Unreleased
 
+Some programs need small changes. [Porting and Upgrading](docs/porting.md#upgrade-from-26331) shows each one before and after. `python3 tools/ficsh.py fix main.fsc` makes the mechanical ones.
+
+### Language
+- **Results that report a failure must be used (breaking).** Dropping the result of a function marked `@must_use` is a compile error. `std` marks functions such as `thread_join`, `chan_send`, `map_put` and `os_write`. Write `let _ = f()` to ignore a result.
+- **Enums are distinct types (breaking).** A number or another enum needs a variant or an `as` cast. A run-time cast checks that the value is a variant. End the list with `_` for an open enum, which accepts any value. `enum Name: u8` sets the representation.
+- **`match` checks its patterns (breaking).** A `match` on an enum must cover every variant or have a `_` arm. Repeated, unreachable and out-of-range patterns are errors.
+- **Enums with values.** Variants can carry values: `enum Shape { Circle(f64), Rect(f64, f64), Empty }`. `match` takes them apart. They can be generic, and an enum such as `enum Opt[T] { Some(T), None }` over a pointer is stored as that pointer.
+- **Errors.** `try f()` takes the value of an `Ok` or returns the `Err` to the caller. `errdefer` runs only when a function fails. `@status(ok: 0)` states which return codes mean success, for `errdefer` and for the memory auditor.
+- Casts between a struct and a number and repeated variant names are errors (breaking). Generic unions are laid out as unions; before, each field had its own space.
+
 ### Memory audit
+- **Stale slices.** Using a slice or pointer into a buffer after a call that certainly freed or moved it is an error (breaking). After a call that may have done so, such as `vec_push`, it is a warning.
+- **Stale facts fix.** After a callee replaced the buffer behind a field, the auditor kept what it knew about the old one and could leave out a check that was needed. Earlier releases are affected.
 - **Null check fix.** When a helper stored an unchecked `heap_alloc` result in a field of its argument, the caller could lose its null check on that field, so a failed allocation crashed with a segmentation fault instead of a null trap. The check is now left out only if the helper itself has already used the memory on every path. Earlier releases are affected.
 - **Ownership across calls.** The auditor tracks every allocation a call makes, not only the first, and knows that memory belongs to the caller only if the call succeeded. A helper that frees or allocates only under a condition no longer causes a definite error in its callers; if the auditor cannot decide, it warns.
 

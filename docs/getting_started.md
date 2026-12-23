@@ -176,6 +176,39 @@ fn main() -> i64 {
 
 Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. `return e` evaluates `e` (copying aggregate return values) before pending defers run, and `return` or an outer `break`/`continue` inside a `defer` body is a compile error. An enum is its own type, stored as an `i64` unless declared otherwise, and its variants may carry values (`enum Res[T] { Ok(T), Err(i64) }`), which `match` takes apart. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
 
+### Functions that can fail
+
+Return `Res[T, E]` from [`std.result`](stdlib.md#stdresult). `try` takes the value out, or returns the error to the caller:
+
+```ficsh
+import std.io
+import std.result
+
+enum ParseErr { Empty, NotDigit }
+
+fn digit(s: []const u8) -> Res[i64, ParseErr] {
+    if s.len == 0 { return Res.Err(ParseErr.Empty) }
+    if s[0] < '0' || s[0] > '9' { return Res.Err(ParseErr.NotDigit) }
+    return Res.Ok((s[0] - '0') as i64)
+}
+
+fn add(a: []const u8, b: []const u8) -> Res[i64, ParseErr] {
+    let x = try digit(a)
+    let y = try digit(b)
+    return Res.Ok(x + y)
+}
+
+fn main() -> i64 {
+    match add("3"[..], "4"[..]) {
+        Res.Ok(n) => { io_print_i64(n); io_println("") }
+        Res.Err(e) => { io_eprintln("not a number"); return 1 }
+    }
+    return 0
+}
+```
+
+Dropping an error result, or any result marked [`@must_use`](spec.md#must_use), is a compile error. `let _ = f()` ignores it on purpose. For wrappers that return codes and for cases like "not found", see [which error style](porting.md#which-error-style).
+
 ## 5. Structs, Unions, Slices, and Function Pointers
 
 Memory layout can be controlled explicitly with `@packed`, `@align(N)`, `union`, `sizeof(T)`, `alignof(T)`, and `offsetof(T, field)`.
@@ -575,6 +608,7 @@ For older Vulkan devices include an older image, e.g. `--gpu=vulkan:1.4,vulkan:1
 
 ## 13. Next Steps
 
+- [Porting and Upgrading](porting.md) for older FicshScript programs and code from C, Rust or Zig.
 - [Language Specification](spec.md) for types, attributes, ABIs, CPU profiles, and compiler flags.
 - [Standard Library Reference](stdlib.md) for every module and function in `std/`.
 - [Compiler CLI, Memory Verification & Optimization](cli_and_memory.md) for build recipes and debugging workflows.
