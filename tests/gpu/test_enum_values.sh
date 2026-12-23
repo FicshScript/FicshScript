@@ -6,7 +6,7 @@
 # A copy of the License is in the LICENSE.md file at the root of this
 # repository.
 
-# Enums whose variants carry values in kernels: built and matched in helpers, read from a buffer and passed as a
+# Enums whose variants carry values in kernels: built, matched and passed on by `try` in helpers, read from a buffer and passed as a
 # kernel parameter. Checked by spirv-val, the ISA simulators (AMD, NVIDIA) and live runs.
 
 set -euo pipefail
@@ -36,6 +36,19 @@ fn pick(t: u32) -> Cmd {
     return Cmd.Keep
 }
 
+enum Res: u32 { Ok(i32), Err(i32) }
+
+fn even(x: i32) -> Res {
+    if (x & 1) == 0 { return Res.Ok(x) }
+    return Res.Err(x)
+}
+
+fn even_twice(x: i32) -> Res {
+    let a = try even(x)
+    let b = try even(a / 2)
+    return Res.Ok(b)
+}
+
 fn eval(c: Cmd, old: i32) -> i32 {
     match c {
         Cmd.Set(v) => { return v }
@@ -51,6 +64,7 @@ fn run(out: []global i32, cmds: []const global Cmd, last: Cmd) {
         var v = eval(cmds[t], 7)
         v = eval(pick(t), v)
         match half(v) { Opt.Some(h) => { v = h } Opt.None => { v = -v } }
+        match even_twice(v) { Res.Ok(a) => { v = a * 3 } Res.Err(e) => { v = e - 1000 } }
         out[t] = eval(last, v)
     }
 }
@@ -82,6 +96,7 @@ fn main() -> i64 {
         var v = eval(h_in[i], 7)
         v = eval(pick(i as u32), v)
         match half(v) { Opt.Some(h) => { v = h } Opt.None => { v = -v } }
+        match even_twice(v) { Res.Ok(a) => { v = a * 3 } Res.Err(e) => { v = e - 1000 } }
         if h_out[i] != eval(last, v) { return 4 }
     }
     return 0
@@ -116,6 +131,8 @@ for t in range(N):
     v = ev(cmds[t], 7)
     v = ev([(SET, t, 0), (ADD, t, 100), (KEEP, 0, 0)][t % 3], v)
     v = v // 2 if v % 2 == 0 else -v
+    if v % 2 == 0: v = v // 2 * 3 if v // 2 % 2 == 0 else v // 2 - 1000
+    else: v -= 1000
     exp.append(ev(last, v))
 for backend, tgt in (("amd", "gfx1101"), ("nvidia", "sm_89")):
     bpath = R.compile_gpu(ficshc, f"{backend}:{tgt}", src, os.path.join(work, f"sim_{backend}"))
