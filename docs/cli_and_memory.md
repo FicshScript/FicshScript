@@ -104,6 +104,12 @@ For a private helper with one or two nested unit-step loops, the auditor can tra
 
 For short private helpers the auditor can follow a known argument through a branch to a null dereference, a null return, a field reset or publication of a stack address to a global. It checks immediate uses in the caller. A literal null passed to a helper that unconditionally dereferences it can produce `mem_null` even inside an unused function.
 
+The auditor summarizes what each function allocates into and frees from the objects its pointer parameters point to, up to four fields per function, and applies that at every call:
+
+- Every allocation is followed separately, so releasing `b.p` but not `b.q` after `init(&b)` is a leak.
+- If the function decides by comparing an integer or `bool` parameter with constants, a call that passes a known value gets the matching effect: after `release(&b, false)` the memory is still there. When the argument is unknown, or the function decides by a field or a global, the auditor warns instead of reporting an error.
+- A result that reports success or failure (`bool`, a null pointer, a [`@status`](spec.md#status-and-errdefer) code or an [error result](spec.md#error-results-and-try)) decides on each branch whether the caller owns the memory.
+
 An explicit `@consume` transfers responsibility. The auditor reports a later use through an alias when it can also establish that every normal return frees the same allocation. A conditional free or an unresolved callback does not establish that fact.
 
 A small private constructor can return a record containing a fresh heap allocation. The auditor can report `mem_leak` if a successful allocation reaches a caller return without release or transfer. The diagnostic follows known branch conditions, including a literal status flag stored in the record. Unknown conditions, calls or copies stop the query. This diagnostic cannot remove a runtime check.

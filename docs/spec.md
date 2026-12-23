@@ -284,6 +284,7 @@ fn load(path: *const u8) -> Res[Image] {
 - `try` is an error inside a `defer` or `errdefer` body (U8).
 - `errdefer` treats `Err` as the failure. A statement may not drop an error result, whether it comes from a function or a function pointer: use `try` or `match`, or write `let _ = f()`.
 - A `return` of `Err` while memory the function allocated into an out-parameter is certainly still held is an error, as with [`@status`](#status-and-errdefer).
+- In the caller, memory the function allocated into its out-parameters, and a pointer to new memory that `Ok` carries, belong to the caller after a `try` and in the `Ok` arm of a `match`. Dropping either there is a leak. The auditor follows a result as long as it stays in the local that received it; copying it or passing it on ends that.
 
 ### Conditional Compilation (`when`)
 
