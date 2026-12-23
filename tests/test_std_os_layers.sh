@@ -232,7 +232,7 @@ fn main() -> i64 {
     let p = proc_spawn(argv[..], null as *const ProcOpts)
     if p == null { return 1 }
     var st: ProcStatus
-    proc_wait(p, &st)
+    let _ = proc_wait(p, &st)
     proc_close(p)
     return 0
 }

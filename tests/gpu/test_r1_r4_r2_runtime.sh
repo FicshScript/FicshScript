@@ -47,14 +47,14 @@ fn embed_bundle() -> i64 {
 var g_fail: i64 = 0
 
 fn fail(msg: *const u8, arg: *const u8) {
-    os_write(OS_STDERR, "FAIL: ", 6)
-    os_write(OS_STDERR, msg, gpu_cstr_len(msg))
+    let _ = os_write(OS_STDERR, "FAIL: ", 6)
+    let _ = os_write(OS_STDERR, msg, gpu_cstr_len(msg))
     if arg != null {
-        os_write(OS_STDERR, " [", 2)
-        os_write(OS_STDERR, arg, gpu_cstr_len(arg))
-        os_write(OS_STDERR, "]", 1)
+        let _ = os_write(OS_STDERR, " [", 2)
+        let _ = os_write(OS_STDERR, arg, gpu_cstr_len(arg))
+        let _ = os_write(OS_STDERR, "]", 1)
     }
-    os_write(OS_STDERR, "\n", 1)
+    let _ = os_write(OS_STDERR, "\n", 1)
     g_fail += 1
 }
 
@@ -318,7 +318,7 @@ fn mh_log(msg: *const u8) {
     if !mh_env("MOCK_HSA_LOG_FILE", &lp[0], 256) { return }
     let fd = os_open(&lp[0], 1089, 420)
     if fd < 0 { return }
-    os_write(fd, msg, mh_len(msg))
+    let _ = os_write(fd, msg, mh_len(msg))
     os_close(fd)
 }
 
@@ -561,7 +561,7 @@ fn mock_k(y: []global u32, idx: u32) {
     if i == 0u32 { y[idx] = 1u32 }
 }
 
-fn ws(s: *const u8) { os_write(OS_STDOUT, s, gpu_cstr_len(s)) }
+fn ws(s: *const u8) { let _ = os_write(OS_STDOUT, s, gpu_cstr_len(s)) }
 
 fn main() -> i64 {
     var dev = gpu_init(0)
@@ -847,7 +847,7 @@ fn saxpy_k(y: []global f32, x: []const global f32, a: f32, n: u32) {
     if i < n { y[i] = a * x[i] + y[i] }
 }
 
-fn ws(s: *const u8) { os_write(OS_STDOUT, s, gpu_cstr_len(s)) }
+fn ws(s: *const u8) { let _ = os_write(OS_STDOUT, s, gpu_cstr_len(s)) }
 
 fn test_run() -> i64 {
     var iters: i64 = 1

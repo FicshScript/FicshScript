@@ -279,13 +279,13 @@ fn main() -> i64 {
         h_a[k] = (k % 7) as f32
         k += 1
     }
-    gpu_upload[f32](&q, &d_a, h_a[..])
+    let _ = gpu_upload[f32](&q, &d_a, h_a[..])
     let cfg = GpuLaunchCfg { grid: Dim3 { x: 2u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 }, shared_bytes: 0u32 }
     var fails: i64 = 0
 
     let l1 = @gpu_launch(&q, cfg, f1, gpu_slice[u32](&d_out))
     if l1 != GPU_OK { return 1 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         h_exp[t] = 0u32
         if ((t as u32) & 7u32) < 4u32 { h_exp[t] = 1u32 }
@@ -295,7 +295,7 @@ fn main() -> i64 {
 
     let l3 = @gpu_launch(&q, cfg, f3, gpu_slice[u32](&d_out), 9u32)
     if l3 != GPU_OK { return 2 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         var cnt: u32 = 0u32
         for i in 0..9 { if (((t as u32) + (i as u32)) % 3u32) == 0u32 { cnt += (i as u32) } }
@@ -306,7 +306,7 @@ fn main() -> i64 {
 
     let l6 = @gpu_launch(&q, cfg, f6, gpu_slice[u32](&d_out))
     if l6 != GPU_OK { return 3 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         let j = (t as u32) & 7u32
         h_exp[t] = j * 10u32 + j
@@ -316,7 +316,7 @@ fn main() -> i64 {
 
     let l7 = @gpu_launch(&q, cfg, f7, gpu_slice[u32](&d_out))
     if l7 != GPU_OK { return 4 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         var acc: u32 = 0u32
         for i in 1..7 { if (((t as u32) + (i as u32)) & 1u32) != 0u32 { acc += (i as u32) } }
@@ -327,7 +327,7 @@ fn main() -> i64 {
 
     let l10 = @gpu_launch(&q, cfg, f10, gpu_slice[u32](&d_out))
     if l10 != GPU_OK { return 5 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         let tu = t as u32
         var s: u32 = 0u32
@@ -345,7 +345,7 @@ fn main() -> i64 {
 
     let lf11 = @gpu_launch(&q, cfg, f11, gpu_slice[u32](&d_out), gpu_slice[f32](&d_a))
     if lf11 != GPU_OK { return 6 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         var bad: u32 = 0u32
         var acc: f32 = 0.0f32
@@ -361,7 +361,7 @@ fn main() -> i64 {
 
     let lg2 = @gpu_launch(&q, cfg, g2, gpu_slice[u32](&d_out))
     if lg2 != GPU_OK { return 7 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         var acc: u32 = 0u32
         for i in 0..7 { if ((t + i) % 3) != 0 { acc += (i as u32) * 2u32 } }
@@ -372,7 +372,7 @@ fn main() -> i64 {
 
     let lg7 = @gpu_launch(&q, cfg, g7, gpu_slice[u32](&d_out))
     if lg7 != GPU_OK { return 8 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         var a: u32 = t as u32
         var b: u32 = 1000u32

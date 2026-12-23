@@ -139,7 +139,7 @@ fn main() -> i64 {
 
     let lg8 = @gpu_launch(&q, cfg, g8, gpu_slice[u32](&d_out))
     if lg8 != GPU_OK { return 1 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         let tu = t as u32
         var c: u32 = 0u32; var s: u32 = 0u32; var i: u32 = 0u32
@@ -155,7 +155,7 @@ fn main() -> i64 {
 
     let lg3 = @gpu_launch(&q, cfg, g3, gpu_slice[u32](&d_out))
     if lg3 != GPU_OK { return 2 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         let tu = t as u32
         var tot: u32 = 0u32; var j: u32 = 0u32
@@ -175,14 +175,14 @@ fn main() -> i64 {
 
     let lb1 = @gpu_launch(&q, cfg, b1, gpu_slice[u32](&d_out))
     if lb1 != GPU_OK { return 3 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n { h_exp[t] = (t as u32) & 7u32 }
     fails = check_out(101, h_out[..], h_exp[..])
     if fails != 0 { return fails }
 
     let lg5 = @gpu_launch(&q, cfg, g5, gpu_slice[u32](&d_out), 20u32)
     if lg5 != GPU_OK { return 4 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     for t in 0..n {
         let tu = t as u32
         var last: u32 = 0u32; var i: u32 = 0u32

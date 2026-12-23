@@ -122,8 +122,8 @@ HOST_COMMON = """
 fn die(msg: *const u8) -> i32 {
     var l: i64 = 0
     while msg[l] != 0u8 { l += 1 }
-    os_write(OS_STDERR, msg, l)
-    os_write(OS_STDERR, "\\n", 1)
+    let _ = os_write(OS_STDERR, msg, l)
+    let _ = os_write(OS_STDERR, "\\n", 1)
     return 1i32
 }
 """
@@ -165,17 +165,17 @@ fn main() -> i32 {
 
     if @gpu_launch(&q, cfg, g5_saxpy, gpu_slice(&by), gpu_const_slice(&bx), 2.5f32, 64u32) != GPU_OK { return die("launch g5_saxpy") }
     if gpu_download(&q, hy[0..64], &by) != GPU_OK { return die("download g5_saxpy") }
-    os_write(OS_STDOUT, &hy[0] as *const u8, 256)
+    let _ = os_write(OS_STDOUT, &hy[0] as *const u8, 256)
 
     let sa = G5Slices { dst: gpu_slice(&by), src: gpu_const_slice(&bx), k: 1.5f32 }
     if @gpu_launch(&q, cfg, g5_sargs, sa, 64u32) != GPU_OK { return die("launch g5_sargs") }
     if gpu_download(&q, hy[0..64], &by) != GPU_OK { return die("download g5_sargs") }
-    os_write(OS_STDOUT, &hy[0] as *const u8, 256)
+    let _ = os_write(OS_STDOUT, &hy[0] as *const u8, 256)
 
     let pa = G5Ptrs { dst: gpu_ptr(&bo), src: gpu_const_ptr(&bu), n: 64u32 }
     if @gpu_launch(&q, cfg, g5_pargs, pa) != GPU_OK { return die("launch g5_pargs") }
     if gpu_download(&q, hm[0..768], &bo) != GPU_OK { return die("download g5_pargs") }
-    os_write(OS_STDOUT, &hm[0] as *const u8, 256)
+    let _ = os_write(OS_STDOUT, &hm[0] as *const u8, 256)
 
     let mx = G5Mixed {
         a: 200u8, d: -5i8, b: -1234i16, c: 54321u16, e: 90u8, f: 2.75f32, g: 0x123456789ABCDEF0u64,
@@ -183,16 +183,16 @@ fn main() -> i32 {
     }
     if @gpu_launch(&q, cfg, g5_mixed, gpu_slice(&bo), mx) != GPU_OK { return die("launch g5_mixed") }
     if gpu_download(&q, hm[0..768], &bo) != GPU_OK { return die("download g5_mixed") }
-    os_write(OS_STDOUT, &hm[0] as *const u8, 3072)
+    let _ = os_write(OS_STDOUT, &hm[0] as *const u8, 3072)
 
     if @gpu_launch(&q, cfg, g5_loop, gpu_slice(&bo)[0..64], gpu_const_slice(&bu)[0..5]) != GPU_OK { return die("launch g5_loop") }
     if gpu_download(&q, hm[0..768], &bo) != GPU_OK { return die("download g5_loop") }
-    os_write(OS_STDOUT, &hm[0] as *const u8, 256)
+    let _ = os_write(OS_STDOUT, &hm[0] as *const u8, 256)
 
     let sc = G5Slices { dst: gpu_slice(&by), src: gpu_const_slice(&bx), k: 0.5f32 }
     if @gpu_launch(&q, cfg, g5_copy, sc, 64u32) != GPU_OK { return die("launch g5_copy") }
     if gpu_download(&q, hy[0..64], &by) != GPU_OK { return die("download g5_copy") }
-    os_write(OS_STDOUT, &hy[0] as *const u8, 256)
+    let _ = os_write(OS_STDOUT, &hy[0] as *const u8, 256)
     return 0i32
 }
 """

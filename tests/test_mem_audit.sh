@@ -346,8 +346,8 @@ fn main() -> i32 {
     var b: i64 = 2
     var ta = thread_spawn[i64](worker, &a)
     var tb = thread_spawn[i64](worker, &b)
-    thread_join(&ta)
-    thread_join(&tb)
+    let _ = thread_join(&ta)
+    let _ = thread_join(&tb)
     if g_total != 1000 { return 1 }
     return 0
 }'
@@ -488,8 +488,8 @@ fn main() -> i32 {
     var b: i64 = 1
     var ta = thread_spawn[i64](worker, &a)
     var tb = thread_spawn[i64](worker, &b)
-    thread_join(&ta)
-    thread_join(&tb)
+    let _ = thread_join(&ta)
+    let _ = thread_join(&tb)
     return 0
 }'
 

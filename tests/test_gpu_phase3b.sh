@@ -295,7 +295,7 @@ fn mc_log(msg: *const u8) {
     if !mc_read_env_val("MOCK_CU_LOG_FILE", &lpath[0], 256) { return }
     let fd = os_open(&lpath[0], 1089, 420) // O_WRONLY|O_CREAT|O_APPEND, 0644
     if fd < 0 { return }
-    os_write(fd, msg, mc_cstr_len(msg))
+    let _ = os_write(fd, msg, mc_cstr_len(msg))
     os_close(fd)
 }
 
@@ -1006,7 +1006,7 @@ fn tiled_add[T, const TILE: u32](out: []global T, a: []const global T, b: []cons
 fn write_str(fd: i64, s: *const u8) {
     var l: i64 = 0
     while s[l] != 0u8 { l += 1 }
-    os_write(fd, s, l)
+    let _ = os_write(fd, s, l)
 }
 
 fn main() -> i64 {
@@ -1072,7 +1072,7 @@ fn main() -> i64 {
         write_str(OS_STDOUT, "\n")
     }
 
-    gpu_sync(&q)
+    let _ = gpu_sync(&q)
     gpu_free[f32](&dev, &da)
     gpu_free[f32](&dev, &db)
     gpu_free[f32](&dev, &dc)

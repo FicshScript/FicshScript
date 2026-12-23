@@ -93,7 +93,7 @@ fn main() -> i64 {
     var dev = gpu_init(0)
     if !gpu_is_valid(&dev) { return 1 }
     var caps: GpuDeviceCaps
-    gpu_device_caps(&dev, &caps)
+    let _ = gpu_device_caps(&dev, &caps)
     if caps.api_major > 1000i32 { gpu_shutdown(&dev) }
     return 0
 }

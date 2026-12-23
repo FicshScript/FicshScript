@@ -589,8 +589,8 @@ fn k_params35(
 fn die(msg: *const u8) -> i32 {
     var l: i64 = 0
     while msg[l] != 0u8 { l += 1 }
-    os_write(OS_STDERR, msg, l)
-    os_write(OS_STDERR, "\n", 1)
+    let _ = os_write(OS_STDERR, msg, l)
+    let _ = os_write(OS_STDERR, "\n", 1)
     return 1i32
 }
 
@@ -683,15 +683,15 @@ fn main() -> i32 {
     var hc: [16]u32
     i = 0
     while i < 16 { ha[i] = 10u32 + (i as u32); hb[i] = 200u32 + (i as u32); hc[i] = 4000u32 + (i as u32); i += 1 }
-    gpu_upload(&q, &ba, ha[0..16])
-    gpu_upload(&q, &bb, hb[0..16])
-    gpu_upload(&q, &bc, hc[0..16])
+    let _ = gpu_upload(&q, &ba, ha[0..16])
+    let _ = gpu_upload(&q, &bb, hb[0..16])
+    let _ = gpu_upload(&q, &bc, hc[0..16])
     // Case sel=0: p_ls=ba (+15 total), r_loop step=1 -> sel+1=1 -> bc, helper(0)=ba, p3(0)=ba
     if @gpu_launch(&q, cfg64, k_p2_dispatch, gpu_ptr(&ba), gpu_ptr(&bb), gpu_ptr(&bc), gpu_slice(&b_out), 0u32, 8u32) != GPU_OK {
         return die("launch k_p2_dispatch sel=0")
     }
-    gpu_download(&q, h_out[0..16], &b_out)
-    gpu_download(&q, ha[0..16], &ba)
+    let _ = gpu_download(&q, h_out[0..16], &b_out)
+    let _ = gpu_download(&q, ha[0..16], &ba)
     i = 0
     while i < 8 {
         let orig_a = 10u32 + (i as u32)
@@ -705,8 +705,8 @@ fn main() -> i32 {
     if @gpu_launch(&q, cfg64, k_p2_dispatch, gpu_ptr(&ba), gpu_ptr(&bb), gpu_ptr(&ba) + 4u32, gpu_slice(&b_out), 2u32, 4u32) != GPU_OK {
         return die("launch k_p2_dispatch sel=2 alias")
     }
-    gpu_download(&q, h_out[0..16], &b_out)
-    gpu_download(&q, ha[0..16], &ba)
+    let _ = gpu_download(&q, h_out[0..16], &b_out)
+    let _ = gpu_download(&q, ha[0..16], &ba)
     i = 0
     while i < 4 {
         let orig_a = (10u32 + (i as u32)) + 15u32
@@ -735,9 +735,9 @@ fn main() -> i32 {
     var h_tp: [32]TailPad
     var h_ip: [32]IntPad32
     var h_ip8: [32]IntPad
-    gpu_download(&q, h_priv[0..32], &b_priv)
-    gpu_download(&q, h_tp[0..32], &b_tp)
-    gpu_download(&q, h_ip[0..32], &b_ip)
+    let _ = gpu_download(&q, h_priv[0..32], &b_priv)
+    let _ = gpu_download(&q, h_tp[0..32], &b_tp)
+    let _ = gpu_download(&q, h_ip[0..32], &b_ip)
     i = 0
     while i < 32 {
         let iu = i as u32
@@ -759,7 +759,7 @@ fn main() -> i32 {
     }
     let rc_u8 = @gpu_launch(&q, cfg64, k_k20_u8, gpu_slice(&b_ip8))
     if rc_u8 == GPU_OK {
-        gpu_download(&q, h_ip8[0..32], &b_ip8)
+        let _ = gpu_download(&q, h_ip8[0..32], &b_ip8)
         i = 0
         while i < 32 {
             let iu = i as u32
@@ -782,11 +782,11 @@ fn main() -> i32 {
     var h_m: [8]u32
     k = 0
     while k < 8 { h_m[k] = 1000u32 + (k as u32); k += 1 }
-    gpu_upload(&q, &many[580], h_m[0..8])
+    let _ = gpu_upload(&q, &many[580], h_m[0..8])
     if @gpu_launch(&q, cfg32, k_r6_interior, gpu_ptr(&many[590]), gpu_const_ptr(&many[580]) + 3u32, 77u32) != GPU_OK {
         return die("launch k_r6_interior")
     }
-    gpu_download(&q, h_m[0..8], &many[590])
+    let _ = gpu_download(&q, h_m[0..8], &many[590])
     k = 0
     while k < 4 {
         if h_m[k] != (1000u32 + (k as u32) + 3u32) + 77u32 { return die("mismatch k_r6_interior") }
@@ -809,7 +809,7 @@ fn main() -> i32 {
                        33u16) != GPU_OK {
             return die("launch k_params35")
         }
-        gpu_download(&q, h_out[0..16], &b_out)
+        let _ = gpu_download(&q, h_out[0..16], &b_out)
         // sum(1..33) = 33 * 34 / 2 = 561
         i = 0
         while i < 4 {

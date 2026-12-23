@@ -421,7 +421,7 @@ fn main() -> i64 {
         os_sleep_ms(1)
     }
     let v = g_data
-    thread_join(&t)
+    let _ = thread_join(&t)
     return v - 123
 }'
 

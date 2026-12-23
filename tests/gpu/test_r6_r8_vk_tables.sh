@@ -259,7 +259,7 @@ fn k_stamp(out: []global u32, tag: u32, n: u32) {
 fn write_str(fd: i64, s: *const u8) {
     var l: i64 = 0
     while s[l] != 0u8 { l += 1 }
-    os_write(fd, s, l)
+    let _ = os_write(fd, s, l)
 }
 
 fn fail_msg(msg: *const u8, v: i64) -> i64 {

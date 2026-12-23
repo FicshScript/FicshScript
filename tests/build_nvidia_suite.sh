@@ -51,7 +51,7 @@ fn vec_add_k(out: []global f32, a: []const global f32, b: []const global f32, n:
 fn write_str(fd: i64, s: *const u8) {
     var l: i64 = 0
     while s[l] != 0u8 { l += 1 }
-    os_write(fd, s, l)
+    let _ = os_write(fd, s, l)
 }
 
 fn main() -> i64 {
@@ -114,7 +114,7 @@ fn main() -> i64 {
         write_str(OS_STDOUT, gpu_backend_name(&dev))
         write_str(OS_STDOUT, "\n")
     }
-    gpu_sync(&q)
+    let _ = gpu_sync(&q)
     gpu_free[f32](&dev, &da)
     gpu_free[f32](&dev, &db)
     gpu_free[f32](&dev, &dc)
@@ -177,7 +177,7 @@ fn sgemm_cg[T, const TILE: u32](c: []global T, a: []const global T, b: []const g
 fn write_str(fd: i64, s: *const u8) {
     var l: i64 = 0
     while s[l] != 0u8 { l += 1 }
-    os_write(fd, s, l)
+    let _ = os_write(fd, s, l)
 }
 
 fn main() -> i64 {
@@ -252,7 +252,7 @@ fn main() -> i64 {
         write_str(OS_STDOUT, gpu_backend_name(&dev))
         write_str(OS_STDOUT, "\n")
     }
-    gpu_sync(&q)
+    let _ = gpu_sync(&q)
     gpu_free[f32](&dev, &da)
     gpu_free[f32](&dev, &db)
     gpu_free[f32](&dev, &dc)
@@ -281,7 +281,7 @@ fn scale_k(out: []global u32, inp: []const global u32, n: u32) {
 fn write_str(fd: i64, s: *const u8) {
     var l: i64 = 0
     while s[l] != 0u8 { l += 1 }
-    os_write(fd, s, l)
+    let _ = os_write(fd, s, l)
 }
 
 fn main() -> i64 {

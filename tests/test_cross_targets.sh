@@ -195,7 +195,7 @@ fn main() -> i64 {
     mutex_unlock(&m)
     var v: i64 = 41
     var t = thread_spawn[i64](worker, &v)
-    thread_join(&t)
+    let _ = thread_join(&t)
     let fd = net_tcp_socket()
     if fd >= 0 { net_close(fd) }
     let p = heap_alloc(40000)

@@ -47,7 +47,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     var dev = make_device()
     var bufs: [300]Handle
     for i in 0..300 { bufs[i] = make_buffer(&dev, (i + 1) as u64) }
-    os_write(OS_STDERR, "", 0) // fd 2 and buffer ID 2 are different resources.
+    let _ = os_write(OS_STDERR, "", 0) // fd 2 and buffer ID 2 are different resources.
     for i in 0..300 { release_buffer(&dev, &bufs[i], i != 299 || !retained) }
     release_device(&dev, !retained)
 

@@ -59,7 +59,7 @@ fn main() -> i64 {
         25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 32u32,
         33u32, 34u32)
     if rc != GPU_OK { return 1 }
-    gpu_download[u32](&q, h_out[..], &d_out)
+    let _ = gpu_download[u32](&q, h_out[..], &d_out)
     // sum(1..34) = 34 * 35 / 2 = 595
     var t: i64 = 0
     while t < n {
