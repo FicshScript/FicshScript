@@ -1,0 +1,215 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// The callee's half of `@status(ok: ...)`: on failure the caller does not own what the function allocated into its
+// out-parameters, so a return that fails must not leave an allocation there. ma_feff_when finds the returns where a
+// field certainly holds one; the checks here drop every field for which that alone does not prove a leak.
+
+import core.config
+import core.mem_io
+import ir.types
+import ir.ir_defs
+import ir.ir_builder
+import audit.state as audit_state
+import audit.helpers as audit_helpers
+import audit.summaries
+import audit.concurrency_detect
+
+// Fields (bit per effect) that the function may read, or let a callee read, before it allocates into them: they can
+// have held something of the caller's already, and the new allocation may replace that.
+@inline(never)
+fn ma_feff_read_first(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt = g_funcs[fi].ir_count
+    var wr: i64 = 0
+    var pre: i64 = 0
+    var acnt: i64 = 0
+    for k in 0..cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op == IROp.Load {
+            let e = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
+            if e >= 0 && (wr & (1 << e)) == 0 { pre = pre | (1 << e) }
+        } else if op == IROp.Store {
+            let e = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
+            if e >= 0 { wr = wr | (1 << e) }
+        } else if op == IROp.LoadIdx || op == IROp.Memcpy {
+            var src = inst.a
+            if op == IROp.Memcpy { src = inst.b }
+            for e in 0..fe_cnt {
+                if src >= 0 && g_ma_vreg_loc[src] == fe_param[e] && (wr & (1 << e)) == 0 { pre = pre | (1 << e) }
+            }
+        } else if op == IROp.Arg {
+            pass_arg_reserve(acnt + 1)
+            g_pass_arg_a[acnt] = inst.a
+            acnt += 1
+        } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+            var got: i64 = 0        // fields this call allocates
+            for ai in 0..acnt {
+                let av = g_pass_arg_a[ai]
+                if av < 0 || g_ma_vreg_loc[av] < 0 { continue }
+                var allocs = false
+                if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
+                    for fj in 0..g_ma_sum_feff_cnt[inst.imm] {
+                        let idx = inst.imm * MA_MAX_FEFF + fj
+                        if g_ma_sum_feff_param[idx] != ai || g_ma_sum_feff_kind[idx] != MA_FEFF_ALLOC { continue }
+                        allocs = true
+                        let e = ma_feff_index(av, g_ma_sum_feff_off[idx], fe_cnt, fe_param, fe_off, fe_kind, false)
+                        if e >= 0 && (g_ma_sum_feff_pre[inst.imm] & (1 << fj)) == 0 { got = got | (1 << e) }
+                    }
+                }
+                for e in 0..fe_cnt {
+                    if g_ma_vreg_loc[av] != fe_param[e] || ((wr | got) & (1 << e)) != 0 { continue }
+                    // A helper that fills another part of the object does not look at this one
+                    if allocs && g_ma_vreg_off_val[av] >= 0 && ma_feff_other_part(inst.imm, ai, g_ma_vreg_off_val[av], fe_off[e]) { continue }
+                    pre = pre | (1 << e)
+                }
+            }
+            wr = wr | got
+            acnt = 0
+        }
+    }
+    return pre
+}
+
+// Does callee `cfi`, given a pointer to offset `at` of an object as argument `ai`, only touch fields other than `off`?
+fn ma_feff_other_part(cfi: i64, ai: i64, at: i64, off: i64) -> bool {
+    let ptid = g_fn_params[g_funcs[cfi].param_start + ai].type_id
+    if !type_is_ptr(ptid) { return false }
+    let sz = type_sizeof(g_types[ptid].inner)
+    return sz > 0 && (off < at || off >= at + sz)
+}
+
+const MA_SL_VAL = 0      // bit e: the allocation in field e
+const MA_SL_DRV = 4      // bit e + 4: a pointer computed from it
+const MA_SL_OBJ = 8      // bit e + 8: a pointer into the parameter object that holds field e
+
+// Fields whose allocation, or whose object, some other code may get hold of: that code may release it.
+@inline(never)
+fn ma_feff_shared(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i64, etok: *i64, ecall: *i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt = g_funcs[fi].ir_count
+    let vc = g_funcs[fi].vreg_count
+    let scnt = g_funcs[fi].slot_count
+    let all = (1 << fe_cnt) - 1
+    var mem: Buf
+    buf_init(&mem, (vc + scnt) * 8 + 8)
+    defer buf_free(&mem)
+    buf_zeros(&mem, (vc + scnt) * 8)
+    let vm = mem.data as *i64
+    let sm = vm + vc
+    var out: i64 = 0
+    for round in 0..2 {
+        var acnt: i64 = 0
+        for k in 0..cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            let d = inst.dst
+            var ma: i64 = 0
+            var mb: i64 = 0
+            if inst.a >= 0 { ma = vm[inst.a] }
+            if inst.b >= 0 && op != IROp.Arg { mb = vm[inst.b] }
+            var md: i64 = 0
+            if op == IROp.Load {
+                let e = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
+                if e >= 0 { md = 1 << (MA_SL_VAL + e) }
+            } else if op == IROp.Mov || op == IROp.Cast {
+                md = ma
+            } else if op == IROp.Add || op == IROp.Sub {
+                let m = ma | mb
+                md = (m & (15 << MA_SL_OBJ)) | (m & (15 << MA_SL_DRV)) | ((m & 15) << MA_SL_DRV)
+            } else if op == IROp.SlotLoad {
+                if inst.imm >= 0 && inst.imm < scnt { md = sm[inst.imm] }
+            } else if op == IROp.SlotStore {
+                if inst.imm >= 0 && inst.imm < scnt { sm[inst.imm] = sm[inst.imm] | ma }
+            } else if op == IROp.LeaLocal {
+                // Stores through the address are not followed
+                if inst.imm >= 0 && inst.imm < scnt { out = out | ma_sl_fields(sm[inst.imm]) }
+            } else if op == IROp.Arg {
+                pass_arg_reserve(acnt + 1)
+                g_pass_arg_a[acnt] = inst.a
+                acnt += 1
+            } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                var rarg: i64 = 0
+                var rmay: i64 = 0
+                let role = audit_eff_call_role(inst, &rarg, &rmay)
+                let direct = op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt
+                for ai in 0..acnt {
+                    let av = g_pass_arg_a[ai]
+                    if av < 0 { continue }
+                    let m = vm[av]
+                    var frees = role == AllocRole.Free && ai == rarg
+                    var borrows = op == IROp.Syscall
+                    if direct && ai < MA_MAX_PEFF_ARGS {
+                        let pidx = inst.imm * MA_MAX_PEFF_ARGS + ai
+                        if (g_ma_sum_peff[pidx] & (MA_PEFF_MUST_FREE | MA_PEFF_MAY_FREE)) != 0 { frees = true }
+                        if g_ma_sum_pborrow[pidx] != 0 { borrows = true }
+                    }
+                    if frees {
+                        // ma_feff_when follows the release of a pointer it can name; any other may be one of these
+                        if m == 0 && g_ma_vreg_rtok[av] == 0 { out = out | all }
+                        for e in 0..fe_cnt {
+                            let named = g_ma_vreg_rtok[av] == -(e + 1) || (g_ma_vreg_rtok[av] == etok[e] && ecall[e] == 0)
+                            if (ma_sl_fields(m) & (1 << e)) != 0 && !named { out = out | (1 << e) }
+                        }
+                    } else if !borrows {
+                        out = out | ma_sl_fields(m & 255)
+                        if !direct || !ma_feff_only(inst.imm, ai) { out = out | ma_sl_fields(m) }
+                    }
+                }
+                acnt = 0
+                if d >= 0 {
+                    for e in 0..fe_cnt { if ecall[e] == 0 && etok[e] == k + 1 { md = md | (1 << e) } }
+                }
+            } else if op == IROp.Store {
+                let e = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
+                var m = mb
+                if e >= 0 { m = m & ~(1 << e) }
+                out = out | ma_sl_fields(m)
+            } else if op == IROp.Memcpy || op == IROp.Memzero {
+                out = out | ma_sl_fields(ma) | ma_sl_fields(mb)
+            } else if op == IROp.Ret {
+                out = out | ma_sl_fields(ma & 255)
+            } else if ma_invert_cmp_op(op) == 0 && op != IROp.LNot && op != IROp.BrZ && op != IROp.BrNZ &&
+                      op != IROp.LoadIdx && op != IROp.NullTrap {
+                // Not an operation this scan knows
+                out = out | ma_sl_fields(ma) | ma_sl_fields(mb)
+                if op == IROp.Select && inst.aux >= 0 { out = out | ma_sl_fields(vm[inst.aux]) }
+                if op == IROp.StoreIdx && inst.sret >= 0 { out = out | ma_sl_fields(vm[inst.sret]) }
+            }
+            if d >= 0 {
+                if g_ma_vreg_loc[d] >= 0 {
+                    for e in 0..fe_cnt { if fe_param[e] == g_ma_vreg_loc[d] { md = md | (1 << (MA_SL_OBJ + e)) } }
+                }
+                vm[d] = vm[d] | md
+            }
+        }
+    }
+    return out
+}
+
+// The fields named in any part of the mask `m`
+fn ma_sl_fields(m: i64) -> i64 {
+    return (m | (m >> MA_SL_DRV) | (m >> MA_SL_OBJ)) & 15
+}
+
+// Does the summary of `cfi` list all it does with the object behind parameter `ai`, which it neither keeps nor returns?
+fn ma_feff_only(cfi: i64, ai: i64) -> bool {
+    if g_ma_sum_feff_cnt[cfi] >= MA_MAX_FEFF { return false }
+    for fj in 0..g_ma_sum_feff_cnt[cfi] {
+        if g_ma_sum_feff_param[cfi * MA_MAX_FEFF + fj] == ai { return true }
+    }
+    return false
+}
+
+// Report what ma_feff_when recorded for function `fi`.
+fn audit_status_leaks(fi: i64) {
+    if g_funcs[fi].status_cnt == 0 || g_ma_sum_fail_ret[fi] == 0 { return }
+    audit_diag(fi, MA_CAT_LEAK, true, g_ma_sum_fail_ret[fi],
+        "memory leak: this return reports a failure, but memory allocated for the caller is still held; release it first, for example with 'errdefer'",
+        g_ma_sum_fail_alloc[fi])
+}

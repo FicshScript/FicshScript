@@ -11,6 +11,7 @@ import core.mem_io
 import core.diag
 import ir.types
 import ir.ir_defs
+import ir.status_set
 import audit.state as audit_state
 import audit.helpers as audit_helpers
 import audit.domain
@@ -362,6 +363,23 @@ fn ma_forget_fallible(aid: i64, st: *i64, sst: *i64, hf_st: *i64, scnt: i64, hf_
     }
 }
 
+// Allocation id + 1 of the fallible call whose result `v` is, or is a comparison of; 0 if there is none
+fn ma_reports_on(v: i64) -> i64 {
+    if v < 0 { return 0 }
+    if g_ma_vreg_rtok[v] > 0 { return g_ma_vreg_rtok[v] }
+    if g_ma_vreg_rtok[v] < 0 || g_ma_cmp_op[v] == 0 { return 0 }
+    for x in [g_ma_cmp_a[v], g_ma_cmp_b[v]] {
+        if x >= 0 && g_ma_vreg_rtok[x] > 0 { return g_ma_vreg_rtok[x] }
+    }
+    return 0
+}
+
+// `d` is computed from `v`. If `v` reports on a fallible call then so may `d`, in a way that is not known here.
+fn ma_follow_report(d: i64, v: i64) {
+    let t = ma_reports_on(v)
+    if t > 0 && g_ma_vreg_rtok[d] == 0 { g_ma_vreg_rtok[d] = t; g_ma_vreg_rpol[d] = MA_RPOL_LOST }
+}
+
 // Does `0 <op> c` hold?
 @inline(never)
 fn ma_zero_satisfies(op: i64, c: i64) -> bool {
@@ -377,12 +395,51 @@ fn ma_zero_satisfies(op: i64, c: i64) -> bool {
     return c == 0
 }
 
+// `sx` holds the result of a @status call and the branch tests `c`, which is `sx` or a comparison of it. On which
+// edges is the call not known to have succeeded? 0 = fallthrough, 1 = taken, 2 = neither, 3 = both.
+@inline(never)
+fn ma_status_failed_edges(sx: i64, c: i64, taken_nz: bool) -> i64 {
+    if g_ma_vreg_rpol[sx] < MA_RPOL_STATUS { return 3 }
+    let fi = (g_ma_vreg_rpol[sx] - MA_RPOL_STATUS) >> 1
+    let neg = (g_ma_vreg_rpol[sx] & 1) != 0
+    var op: i64 = IROp.Ne
+    var cv: i64 = 0
+    if sx == c {
+        if neg { op = IROp.Eq }
+    } else {
+        op = g_ma_cmp_op[c]
+        var y = g_ma_cmp_b[c]
+        if y == sx { op = ma_swap_cmp_op(op); y = g_ma_cmp_a[c] }
+        if neg || y < 0 { return 3 }
+        cv = g_ma_vreg_cval[y]
+        if g_ma_vreg_ckn[y] == 0 {
+            if g_ma_vreg_rlo[y] != g_ma_vreg_rhi[y] { return 3 }
+            cv = g_ma_vreg_rlo[y]
+        }
+    }
+    let on_true = status_edge(fi, op, cv) != STATUS_EDGE_OK
+    let on_false = status_edge(fi, ma_invert_cmp_op(op), cv) != STATUS_EDGE_OK
+    if on_true && on_false { return 3 }
+    if !on_true && !on_false { return 2 }
+    return (on_true == taken_nz) as i64
+}
+
 // On which edge of branch `br` did a fallible helper report failure? Returns its allocation id, or -1.
-// out_taken: 1 = the taken edge, 0 = the fallthrough edge
+// out_taken: 1 = the taken edge, 0 = the fallthrough edge; for a @status call also 2 = neither, 3 = both
 @inline(never)
 fn ma_failed_alloc_edge(br: *IRInst, out_taken: *i64) -> i64 {
     let c = br.a
     let taken_nz = (br.op == IROp.BrNZ)
+    var sx = c
+    if g_ma_vreg_rtok[c] <= 0 {
+        sx = g_ma_cmp_a[c]
+        if g_ma_cmp_op[c] != 0 && sx >= 0 && g_ma_vreg_rtok[sx] <= 0 { sx = g_ma_cmp_b[c] }
+        if g_ma_cmp_op[c] == 0 { sx = -1 }
+    }
+    if sx >= 0 && g_ma_vreg_rtok[sx] > 0 && g_ma_vreg_rpol[sx] >= MA_RPOL_LOST {
+        out_taken[0] = ma_status_failed_edges(sx, c, taken_nz)
+        return g_ma_vreg_rtok[sx] - 1
+    }
     if g_ma_vreg_rtok[c] > 0 {
         out_taken[0] = ((g_ma_vreg_rpol[c] == MA_WHEN_ZERO) == taken_nz) as i64
         return g_ma_vreg_rtok[c] - 1
@@ -428,14 +485,7 @@ fn ma_cond_free_edge(br: *IRInst, out_freed_taken: *i64) -> i64 {
     if g_ma_vreg_rtok[x] >= 0 {
         if g_ma_vreg_rtok[y] < 0 {
             let tmp = x; x = y; y = tmp
-            if op == IROp.SLt      { op = IROp.SGt }
-            else if op == IROp.SLe { op = IROp.SGe }
-            else if op == IROp.SGt { op = IROp.SLt }
-            else if op == IROp.SGe { op = IROp.SLe }
-            else if op == IROp.ULt { op = IROp.UGt }
-            else if op == IROp.ULe { op = IROp.UGe }
-            else if op == IROp.UGt { op = IROp.ULt }
-            else if op == IROp.UGe { op = IROp.ULe }
+            op = ma_swap_cmp_op(op)
         } else {
             return -1
         }
@@ -1016,7 +1066,7 @@ fn ma_audit_prescan_fn(fi: i64, start: i64, cnt: i64, sstart: i64, scnt: i64, re
                     if fk0 == MA_FEFF_ALLOC && !has_feff_alloc {
                         has_feff_alloc = true
                         feff_dom = g_ma_sum_feff_dom[inst.imm * MA_MAX_FEFF + fj]
-                        if fw == MA_WHEN_NONZERO || fw == MA_WHEN_ZERO { has_fallible = true }
+                        if fw == MA_WHEN_NONZERO || fw == MA_WHEN_ZERO || fw == MA_WHEN_STATUS { has_fallible = true }
                     } else if (fk0 == MA_FEFF_FREE || fk0 == MA_FEFF_FREE_NULL) &&
                               (fw == MA_WHEN_NONZERO || fw == MA_WHEN_ZERO) {
                         has_fallible = true

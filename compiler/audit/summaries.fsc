@@ -12,9 +12,11 @@ import core.mem_io
 import ir.types
 import ir.ir_defs
 import ir.ir_builder
+import ir.status_set
 import audit.state as audit_state
 import audit.helpers as audit_helpers
 import audit.fn_prep
+import audit.status_leaks
 import audit.concurrency_detect
 import opt.common
 
@@ -60,7 +62,68 @@ fn ma_feff_field_load_index(v: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, f
 fn ma_flip_when(w: i64) -> i64 {
     if w == MA_WHEN_NONZERO { return MA_WHEN_ZERO }
     if w == MA_WHEN_ZERO    { return MA_WHEN_NONZERO }
+    if w >= MA_RPOL_STATUS  { return w ^ 1 }
     return w
+}
+
+// `v <op> c` tests a result with polarity code `rpol` (MA_RPOL_STATUS and up) of a @status call. MA_WHEN_NONZERO: the
+// call succeeded exactly when the test holds, MA_WHEN_ZERO: when it does not, MA_WHEN_UNKNOWN: neither.
+@inline(never)
+fn ma_status_test(rpol: i64, op: i64, c: i64) -> i64 {
+    if rpol < MA_RPOL_STATUS { return MA_WHEN_UNKNOWN }
+    var w = op
+    if (rpol & 1) != 0 {
+        // A negated value: only its own truth means something
+        if c != 0 || (op != IROp.Ne && op != IROp.Eq) { return MA_WHEN_UNKNOWN }
+        w = ma_invert_cmp_op(op)
+    }
+    let fi = (rpol - MA_RPOL_STATUS) >> 1
+    let t = status_edge(fi, w, c)
+    let f = status_edge(fi, ma_invert_cmp_op(w), c)
+    if t == STATUS_EDGE_OK && f == STATUS_EDGE_FAIL { return MA_WHEN_NONZERO }
+    if t == STATUS_EDGE_FAIL && f == STATUS_EDGE_OK { return MA_WHEN_ZERO }
+    return MA_WHEN_UNKNOWN
+}
+
+// The integer constant `v` holds at instruction `at` of a body starting at `start`
+@inline(never)
+fn ma_ir_const(start: i64, at: i64, v: i64, out: *i64) -> bool {
+    var k = at - 1
+    while k >= 0 && k >= at - 64 {
+        let p = &g_ir[start + k]
+        if p.op == IROp.Label { return false }
+        if p.dst == v {
+            if p.op == IROp.ConstI { out[0] = p.imm; return true }
+            if (p.op == IROp.Mov || p.op == IROp.Cast) && ma_cast_keeps_value(p) { return ma_ir_const(start, k, p.a, out) }
+            if p.op == IROp.Neg && ma_ir_const(start, k, p.a, out) { out[0] = -out[0]; return true }
+            return false
+        }
+        k -= 1
+    }
+    return false
+}
+
+// What the return `ret` of @status function `fi` adds to `sacc` (see ma_feff_when) for an effect in state `es`. `tells`:
+// the returned value reports on the allocation, which happened when its truth has polarity `succ`; `rpol` is its code.
+@inline(never)
+fn ma_status_ret_bits(fi: i64, ret: *IRInst, es: i64, tells: bool, rpol: i64, succ: i64) -> i64 {
+    if es == 0 { return 0 }
+    if ret.aux == RET_STATUS_OK   { return ((es & 2) >> 1) | ((es & 1) << 2) }
+    if ret.aux == RET_STATUS_FAIL { return (es & 2) | ((es & 1) << 3) }
+    if tells {
+        if rpol >= MA_RPOL_STATUS && (rpol & 1) == 0 && status_same(fi, (rpol - MA_RPOL_STATUS) >> 1) { return 9 }
+        if succ == MA_WHEN_NONZERO || succ == MA_WHEN_ZERO {
+            var yes: i64 = IROp.Ne
+            if succ == MA_WHEN_ZERO { yes = IROp.Eq }
+            var bits: i64 = 0
+            if status_edge(fi, yes, 0) == STATUS_EDGE_FAIL { bits = 2 } else { bits = 1 }
+            if status_edge(fi, ma_invert_cmp_op(yes), 0) == STATUS_EDGE_FAIL { bits = bits | 8 } else { bits = bits | 4 }
+            return bits
+        }
+        return 16
+    }
+    if es == 2 { return 1 }
+    return 16
 }
 
 // Decide when each MA_FEFF_ALLOC effect of `fi` really leaves an allocation in the caller's field:
@@ -81,9 +144,14 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
     var epol: [4]i64
     var ecall: [4]i64      // 1 = etok is a fallible helper call, 0 = etok is the stored allocation itself
     var acc: [4]i64        // 1/2 = allocated on zero/nonzero return, 4/8 = not allocated on zero/nonzero return
+    let is_status = g_funcs[fi].status_cnt != 0
+    var sacc: [4]i64       // of a @status function: 1/2 = allocated on success/failure, 4/8 = not allocated on
+                           // success/failure, 16 = a result nothing is known about
+    var eline: [4]i64      // line of the first allocation into the field
+    var fail_ret: [4]i64   // line of a failing return on which the field certainly holds an allocation
     var used_live_mask: i64 = 0 // bit e = non-freeing live-use or lazy-init guard on fe[e]
     var e: i64 = 0
-    while e < 4 { etok[e] = 0; epol[e] = MA_WHEN_NONZERO; ecall[e] = 0; acc[e] = 0; e += 1 }
+    while e < 4 { etok[e] = 0; epol[e] = MA_WHEN_NONZERO; ecall[e] = 0; acc[e] = 0; sacc[e] = 0; eline[e] = 0; fail_ret[e] = 0; e += 1 }
     var v: i64 = 0
     while v < vc { g_ma_vreg_rtok[v] = 0; g_ma_vreg_rpol[v] = 0; g_ma_vreg_ckn[v] = 0; v += 1 }
     var s: i64 = 0
@@ -104,6 +172,7 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                 if g_ma_vreg_ckn[inst.a] == 0 {
                     g_ma_vreg_rtok[d] = g_ma_vreg_rtok[inst.a]
                     g_ma_vreg_rpol[d] = g_ma_vreg_rpol[inst.a]
+                    if g_ma_vreg_rpol[d] >= MA_RPOL_STATUS && (op == IROp.Neg || !ma_cast_keeps_value(inst)) { g_ma_vreg_rpol[d] = MA_RPOL_LOST }
                 } else if g_ma_vreg_rtok[d] == 0 && op != IROp.Mov {
                     g_ma_vreg_ckn[d] = g_ma_vreg_ckn[inst.a]
                 }
@@ -127,6 +196,19 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                 g_ma_vreg_rtok[d] = g_ma_vreg_rtok[inst.a]
                 g_ma_vreg_rpol[d] = ma_flip_when(g_ma_vreg_rpol[inst.a])
             }
+        } else if ma_invert_cmp_op(op) != 0 && d >= 0 && inst.a >= 0 && inst.b >= 0 &&
+                  (g_ma_vreg_rpol[inst.a] >= MA_RPOL_LOST || g_ma_vreg_rpol[inst.b] >= MA_RPOL_LOST) {
+            var sv = inst.a
+            var cv = inst.b
+            var sop = op
+            if g_ma_vreg_rpol[sv] < MA_RPOL_LOST { sv = inst.b; cv = inst.a; sop = ma_swap_cmp_op(op) }
+            var c: i64 = 0
+            g_ma_vreg_rtok[d] = g_ma_vreg_rtok[sv]
+            g_ma_vreg_rpol[d] = MA_RPOL_LOST
+            if ma_ir_const(start, k, cv, &c) {
+                let t = ma_status_test(g_ma_vreg_rpol[sv], sop, c)
+                if t != MA_WHEN_UNKNOWN { g_ma_vreg_rpol[d] = t }
+            }
         } else if op == IROp.Eq || op == IROp.Ne {
             if d >= 0 && g_ma_cmp_v[d] >= 0 {
                 g_ma_vreg_rtok[d] = g_ma_vreg_rtok[g_ma_cmp_v[d]]
@@ -147,6 +229,7 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
         } else if op == IROp.Store {
             let se = ma_feff_index(inst.a, inst.imm, fe_cnt, fe_param, fe_off, fe_kind, false)
             if se >= 0 && inst.b >= 0 && g_ma_vreg_aid[inst.b] != 0 {
+                if eline[se] == 0 { eline[se] = inst.line }
                 if etok[se] != 0 && etok[se] != g_ma_vreg_rtok[inst.b] { etok[se] = -1 }
                 else { etok[se] = g_ma_vreg_rtok[inst.b] }
             }
@@ -158,17 +241,25 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
             if d >= 0 { g_ma_vreg_rtok[d] = k + 1; g_ma_vreg_rpol[d] = MA_WHEN_NONZERO }
             if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
                 var fj: i64 = 0
+                var by_status = false
+                while fj < g_ma_sum_feff_cnt[inst.imm] {
+                    if g_ma_sum_feff_when[inst.imm * MA_MAX_FEFF + fj] == MA_WHEN_STATUS { by_status = true }
+                    fj += 1
+                }
+                if by_status && d >= 0 { g_ma_vreg_rpol[d] = MA_RPOL_STATUS + 2 * inst.imm }
+                fj = 0
                 while fj < g_ma_sum_feff_cnt[inst.imm] {
                     let idx = inst.imm * MA_MAX_FEFF + fj
                     let w = g_ma_sum_feff_when[idx]
                     let fk0 = g_ma_sum_feff_kind[idx]
                     if (fk0 == MA_FEFF_ALLOC || fk0 == MA_FEFF_FREE || fk0 == MA_FEFF_FREE_NULL) &&
                        g_ma_sum_feff_param[idx] < acnt &&
-                       (w == MA_WHEN_NONZERO || w == MA_WHEN_ZERO) {
+                       (w == MA_WHEN_NONZERO || w == MA_WHEN_ZERO || w == MA_WHEN_STATUS) {
                         let wf = (fk0 != MA_FEFF_ALLOC)
                         let ce = ma_feff_index(g_pass_arg_a[g_ma_sum_feff_param[idx]], g_ma_sum_feff_off[idx], fe_cnt, fe_param, fe_off, fe_kind, wf)
                         if ce >= 0 {
-                            if etok[ce] != 0 { etok[ce] = -1 }
+                            // The result is read as a status: what else its truth says is not followed
+                            if etok[ce] != 0 || (by_status && w != MA_WHEN_STATUS) { etok[ce] = -1 }
                             else { etok[ce] = k + 1; epol[ce] = w; ecall[ce] = 1 }
                         }
                     }
@@ -260,6 +351,7 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                                     st = (st & ~(3 << (2 * ce_a))) | (1 << (2 * ce_a))
                                 } else if ce_a >= 0 && ce_a < 4 && fk0 == MA_FEFF_ALLOC {
                                     st = st & ~(3 << (2 * ce_a))
+                                    if eline[ce_a] == 0 { eline[ce_a] = inst.line }
                                     if g_ma_sum_feff_when[idx] == MA_WHEN_ALWAYS { st = st | (2 << (2 * ce_a)) }
                                     else {
                                         st = st | (3 << (2 * ce_a))
@@ -292,12 +384,18 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                         let es = (st >> (2 * e)) & 3
                         var on_yes: i64 = 3
                         var on_no: i64 = 12
+                        var succ = rpol
+                        if rpol >= MA_RPOL_LOST { succ = ma_status_test(rpol, IROp.Ne, 0) }
+                        else if rtok == etok[e] && epol[e] == MA_WHEN_ZERO { succ = ma_flip_when(succ) }
+                        let tells = es >= 2 && rtok != 0 && (rtok == -(e + 1) || rtok == etok[e])
+                        if is_status {
+                            sacc[e] = sacc[e] | ma_status_ret_bits(fi, inst, es, tells, rpol, succ)
+                            if es == 2 && inst.aux == RET_STATUS_FAIL && fail_ret[e] == 0 { fail_ret[e] = inst.line }
+                        }
                         if rck == 1      { on_yes = 1; on_no = 4 }
                         else if rck == 2 { on_yes = 2; on_no = 8 }
-                        else if es >= 2 && rtok != 0 && (rtok == -(e + 1) || rtok == etok[e]) {
+                        else if tells && succ != MA_WHEN_UNKNOWN {
                             // The returned value itself says whether the allocation happened
-                            var succ = rpol
-                            if rtok == etok[e] && epol[e] == MA_WHEN_ZERO { succ = ma_flip_when(succ) }
                             if succ == MA_WHEN_NONZERO { acc[e] = acc[e] | 2 | 4 } else { acc[e] = acc[e] | 1 | 8 }
                             on_yes = 0; on_no = 0
                         }
@@ -315,7 +413,12 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                 var t0 = st
                 var t1 = st
                 let last = &g_ir[start + g_ma_blk_end[b] - 1]
-                if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 && g_ma_vreg_rtok[last.a] != 0 {
+                var br_pol: i64 = MA_WHEN_UNKNOWN
+                if (last.op == IROp.BrZ || last.op == IROp.BrNZ) && last.a >= 0 {
+                    br_pol = g_ma_vreg_rpol[last.a]
+                    if br_pol >= MA_RPOL_LOST { br_pol = ma_status_test(br_pol, IROp.Ne, 0) }
+                }
+                if br_pol != MA_WHEN_UNKNOWN && g_ma_vreg_rtok[last.a] != 0 {
                     let tok = g_ma_vreg_rtok[last.a]
                     if tok <= -100 {
                         // `if param == null { return }`: unreachable for &local callers, so mark param effects satisfied on null edge
@@ -347,7 +450,7 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
                             }
                             if (fe_kind[e] == MA_FEFF_ALLOC || fe_kind[e] == MA_FEFF_FREE || fe_kind[e] == MA_FEFF_FREE_NULL) &&
                                ((st >> (2 * e)) & 2) != 0 && (tok == -(e + 1) || tok == etok[e]) {
-                                var succ = g_ma_vreg_rpol[last.a]
+                                var succ = br_pol
                                 if tok == etok[e] && epol[e] == MA_WHEN_ZERO { succ = ma_flip_when(succ) }
                                 let clr = st & ~(3 << (2 * e))
                                 var yes = clr | (2 << (2 * e))
@@ -374,13 +477,32 @@ fn ma_feff_when(fi: i64, fe_cnt: i64, fe_param: *i64, fe_off: *i64, fe_kind: *i6
         if !changed || rounds > 64 { final = true }
     }
 
+    g_ma_sum_feff_pre[fi] = ma_feff_read_first(fi, fe_cnt, fe_param, fe_off, fe_kind)
+    g_ma_sum_fail_ret[fi] = 0
+    var shared: i64 = -1
+    e = 0
+    while e < fe_cnt {
+        if fail_ret[e] != 0 && fe_kind[e] == MA_FEFF_ALLOC && (g_ma_sum_feff_pre[fi] & (1 << e)) == 0 && g_ma_sum_fail_ret[fi] == 0 {
+            if shared < 0 { shared = ma_feff_shared(fi, fe_cnt, fe_param, fe_off, fe_kind, &etok[0], &ecall[0]) }
+            if (shared & (1 << e)) == 0 {
+                g_ma_sum_fail_ret[fi] = fail_ret[e]
+                g_ma_sum_fail_alloc[fi] = eline[e]
+            }
+        }
+        e += 1
+    }
+
     e = 0
     while e < fe_cnt {
         out_when[e] = MA_WHEN_ALWAYS
         if fe_kind[e] == MA_FEFF_ALLOC || fe_kind[e] == MA_FEFF_FREE || fe_kind[e] == MA_FEFF_FREE_NULL {
             let yes = acc[e] & 3
             let no  = acc[e] & 12
-            if yes == 0      { out_when[e] = MA_WHEN_UNKNOWN }   // always undone / never reached
+            if is_status && fe_kind[e] == MA_FEFF_ALLOC {
+                // Declared: the caller has the allocation on success, and on failure the callee has dealt with it
+                if (sacc[e] & 21) == 1 { out_when[e] = MA_WHEN_STATUS } else { out_when[e] = MA_WHEN_UNKNOWN }
+            }
+            else if yes == 0 { out_when[e] = MA_WHEN_UNKNOWN }   // always undone / never reached
             else if no == 0  { out_when[e] = MA_WHEN_ALWAYS }
             else if is_void  {
                 if (used_live_mask & (1 << e)) == 0 { out_when[e] = MA_WHEN_ALWAYS }
