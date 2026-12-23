@@ -8,7 +8,7 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (150 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (171 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
 - `std/`: Cross-platform standard library (`os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `testing`, `gpu`).
 - `tests/`: Regression suite (`tests/run_all.sh`, including `tests/test_std_os_layers.sh` for `std.fs`/`dynlib`/`env`/`process`, strict `extern fn` and `std.mem` MRU, and `tests/test_embed_bytes.py`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
 - `tools/`: GPU verifiers, simulators and ISA tables. `docs/gpu_support_matrix.json` records evidence levels by target.
@@ -52,7 +52,7 @@ compiler/host/            # os_linux_x64, os_linux_arm64, os_win64, os_macos, cp
 compiler/lex/             # float_parse, lexer, token_cache
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab
 compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expressions, intrinsics, stmt, gpu_check, source_info, archetype, arch_registry (generated)
-compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU, closed-ownership and closed-type spatial/init auditor (15 files)
+compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU, stale-view, closed-ownership and closed-type spatial/init auditor (29 files)
 compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
 compiler/opt/             # Architecture-independent IR optimizer passes & driver (23 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)

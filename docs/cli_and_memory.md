@@ -42,6 +42,7 @@ Compile errors (definite bugs on all paths):
 - Unconditional leak: allocated pointer or linear resource (`fd`, `socket`, `gpu_device`, `gpu_buffer`) is neither freed/released, consumed, stored to memory, nor returned.
 - Definite double-free, interior-pointer free, allocator domain mismatch, or freeing a stack/global address.
 - Definite use-after-free: dereferencing, indexing, or passing a freed pointer (or using a released resource).
+- Definite use of a stale slice or pointer: a slice or pointer into a container's buffer is used after a call that frees or replaces that buffer on every path.
 - Stack address escape: returning `&local` (or an aggregate containing `&local`) or storing `&local` into a global.
 - Definite null dereference, compile-time constant out-of-bounds array/slice index, negative/overflowing constant allocation size, and definite lock protocol errors (e.g., forgetting to unlock or unlocking an unheld lock).
 
@@ -51,6 +52,20 @@ Warnings (branch-ambiguous or uncertain paths, such as freeing only inside one a
 - Reject statically unprovable memory/race hazards with `--mem-strict-static`.
 - Suppress per-function diagnostics with `@allow(mem_...)` or per-build with `-Wno-mem-<cat>` / `--no-mem-warnings`.
 - Bypass the static auditor with `--no-mem-audit`.
+
+### Stale slices and pointers
+
+A slice of a `Vec` or a copy of its `data` field keeps pointing to the old buffer when a call frees or grows the container. The audit summarizes, for every function, which buffers behind its parameters it frees or replaces and whether its result is a view of one of them:
+
+```fsc
+let s = vec_slice(&v)
+vec_push(&v, 8)          // may move the buffer
+let x = s[0]             // warning: potential use of a stale slice or pointer
+vec_free(&v)
+let y = s[0]             // error: definite use of a stale slice or pointer
+```
+
+The diagnostics belong to the `uaf` category (`@allow(mem_uaf)`, `-Wno-mem-uaf`). Taking the slice again after the call clears them. The audit gives no diagnostic when it loses track of the buffer: for views stored in globals, passed to another thread or used by a callee behind a function pointer, and for containers that a helper swaps or that are replaced on only one branch. `--memory=strict` detects those uses at run time.
 
 ### Allocation-size arithmetic
 

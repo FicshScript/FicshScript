@@ -422,7 +422,13 @@ FicshScript is a **memory-verified** language (not fully memory-safe): raw point
 4. **Lock wrappers need inline `@acquire` / `@try_acquire` / `@release`:** `fn my_lock(@acquire("mutex") m: *MyMtx)` (kinds: `"mutex"`, `"spinlock"`, `"rwlock_rd"`, `"rwlock_wr"`). Helpers that allocate into an out-parameter and return success or failure need no annotation.
 5. **Never leave heap allocations unfreed at exit.** Under `--memory=fast`, even a clean `return 0` becomes exit code `134` with a leak report if any `heap_alloc` block is still live at process exit.
 6. **Pointer casts on `heap_alloc`:** `let arr = heap_alloc(n * sizeof(i64)) as *i64` -> free with `heap_free(arr as *u8)`.
-7. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
+7. **Take a slice again after its container may have grown.** `vec_push`, `strbuf_push_*` and any helper that frees or grows the container can move the buffer, and earlier slices and `v.data` copies still point to the old one. The auditor follows this through calls: using a view after a call that always frees or replaces the buffer is an error, after one that only may do so (`vec_push`) a warning.
+   ```ficsh
+   var s = vec_slice(&v)
+   vec_push(&v, 1)
+   s = vec_slice(&v)      // without this line: potential use of a stale slice or pointer
+   ```
+8. **External threads (C callbacks):** Call `mem_enable_mt()` during single-threaded init before any non-FicshScript thread calls into FicshScript code (`--shared` libraries pre-enable this automatically).
 
 ## 7. Build, Debug, and Verify Workflow
 
