@@ -174,7 +174,7 @@ fn main() -> i64 {
 }
 ```
 
-Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. `return e` evaluates `e` (copying aggregate return values) before pending defers run, and `return` or an outer `break`/`continue` inside a `defer` body is a compile error. Enums evaluate to `i64` constants. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
+Bare `defer stmt` tracks balanced `()`, `[]`, and `{}` across lines; for multiple statements use `defer { ... }`. `return e` evaluates `e` (copying aggregate return values) before pending defers run, and `return` or an outer `break`/`continue` inside a `defer` body is a compile error. An enum is its own type, stored as an `i64` unless declared otherwise, and its variants may carry values (`enum Res[T] { Ok(T), Err(i64) }`), which `match` takes apart. `for` also iterates slices and arrays directly (`for x in slice`, `for i, &x in array rev`).
 
 ## 5. Structs, Unions, Slices, and Function Pointers
 

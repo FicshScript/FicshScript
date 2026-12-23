@@ -32,6 +32,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
 | Aggregates | `struct`, `union`, `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
 | Enums | `enum Name { A, B = 4, C }`, `enum Name: u8 { ... }`, open with a trailing `_` ([rules](#enums)) | those of the representation type (`i64` unless declared) |
+| Enums with values | `enum Name { A(T, U), B }`, `enum Name[T]: u8 { ... }` ([rules](#enums-with-values)) | tag followed by the values of the largest variant; a single pointer for `{ A(*T), B }` |
 | Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params, max nesting depth 64) | instantiated per concrete type tuple; templates also checked once with placeholder types |
 | Const generics | `struct Name[T, const N: u32]`, `fn func[T, const N: u32](...)`: value parameters of integer, enum or `bool` type (count toward the 8-parameter limit) | instantiated per concrete argument tuple; `N` is usable as a value and in array lengths |
 | GPU pointer and slice qualifiers | `*global T`, `[]const global T`, `*shared T`, `*private T`, `*constant T` | Contextual address spaces, distinct from mutability and from unqualified host pointers |
@@ -40,7 +41,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 
 Pointer, slice, and conversion rules:
 - `null` (type `*void`) assigns to any pointer or function pointer. `*void` converts implicitly with `*T`, and `*const void` with `*const T`. `*T` converts implicitly to `*const T`, and `[]T` converts implicitly to `[]const T`. None of these drop `const`: passing `*const T` as `*void`/`*T` or `[]const T` as `[]T` requires an explicit `as` cast.
-- Converting between distinct integer widths or signedness, between `f32` and `f64`, between integers and floats, between distinct non-void pointer types, between pointers and integers, or dropping `const` requires an explicit `as` cast. Unsuffixed numeric literals adapt automatically when in range.
+- Converting between distinct integer widths or signedness, between `f32` and `f64`, between integers and floats, between distinct non-void pointer types, between pointers and integers, or dropping `const` requires an explicit `as` cast. A struct or union cannot be cast. Unsuffixed numeric literals adapt automatically when in range.
 - `as` binds tighter than `* / % + -` and looser than unary `- ! ~ & *`.
 - Binary arithmetic, bitwise, and comparison operators require matching operand types (with unsuffixed literals adapting to the typed peer); shift counts (`<<`, `>>`) accept any integer type without coercing the left operand.
 - `let` bindings, elements of `[]const T`, and dereferences through `*const T` are immutable; `&arr` on `[N]T` yields `*T` (or `*const T`).
@@ -55,7 +56,7 @@ Pointer, slice, and conversion rules:
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
 - Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression position (`fn`, `extern fn`, generic `fn`, `const`, global `var`, struct/union literal head, enum name, or module alias) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; type annotations and qualified `mod.name` where `mod` is not shadowed are unaffected).
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
-- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, `_` must be the last arm, and a closed enum needs every variant or a `_` arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
+- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, `_` must be the last arm, the patterns of an [enum with values](#enums-with-values) name its values, and a closed enum needs every variant or a `_` arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through; a `match` over a closed enum always takes one of its arms).
 - `defer` statements run last-in first-out when their scope ends, at a `break` / `continue` that leaves their scope, and at `return`. Two rules fix what a `return` and a deferred statement can see of each other:
   - **U6, the return value is captured first.** `return e` evaluates `e` before any pending `defer` runs. For a scalar that is its value. For an aggregate (struct, union, array or slice) it is a copy of the whole value, taken at the `return`. A deferred statement can therefore neither change the returned value nor invalidate it: after `defer heap_free(p); return *p` the caller gets the contents `*p` had when `return` ran. The pointee of an aggregate return is read (a use-after-free or out-of-bounds read there is an error like any other read), and only the pointers stored inside the value leave with it.
@@ -85,6 +86,40 @@ fn decode(byte: u8) -> Color { return byte as Color }   // traps unless 0, 5 or 
 - `x as E` for an open enum accepts any value. A constant must fit the representation.
 - A `match` over a closed enum must name every variant value or have a `_` arm. One error lists all missing variants. A forged value (written through a cast pointer, a union or foreign code) traps at such a `match`; without checks the behavior is undefined. A `match` over an open enum without `_` does nothing for a value no arm names.
 - The type is a declaration, not a proof. Zeroed memory holds the value 0 whether or not a variant has it, and the memory auditor and optimizer never assume that a value of enum type is a variant.
+
+### Enums with values
+
+```ficsh
+enum Shape { Circle(f64), Rect(f64, f64), Empty }
+enum Res[T] { Ok(T), Err(i64) }
+enum Opt[T] { Some(T), None }
+
+fn area(s: Shape) -> f64 {
+    match s {
+        Shape.Circle(r) => { return 3.14159 * r * r }
+        Shape.Rect(w, h) => { return w * h }
+        Shape.Empty => { return 0.0 }
+    }
+}
+
+fn find(a: []const i64, x: i64) -> Opt[*const i64] {
+    for i in 0..a.len { if a[i] == x { return Opt.Some(&a[i]) } }
+    return Opt.None
+}
+```
+
+- If any variant of an enum lists types in parentheses, each value of the enum holds one variant together with that variant's values. A variant may list 1 to 16 types. The types have no names. Such an enum may be generic, has no `= number` and cannot be open.
+- `Shape.Rect(2.0, 3.0)` builds a value; a variant without types is written without parentheses. The type arguments of a generic enum come from the expected type (a declared type, a parameter, the return type) or from the values. Otherwise write them: `Opt[i64].None`.
+- The values are reached only with `match`. A pattern names every value of its variant or writes `_` for it. The names are immutable copies that live to the end of the arm, so assigning to the matched variable inside the arm does not change them. Patterns do not nest and do not compare values. An arm with several patterns can only use `_`.
+- A `match` must cover every variant or have a `_` arm, as for a closed enum.
+- `==`, `as` and field access do not apply to these enums.
+- An enum cannot contain itself by value. Use a pointer: `enum List[T] { Cons(T, *List[T]), Nil }`.
+- **Layout.** The value is a tag, numbered from 0 in declaration order with the declared representation (`i64` by default), followed by the values of each variant laid out like a struct, all variants at the same offset. This equals the C `struct { tag; union { struct ...; } }`. Unused bytes of a newly built value are zero on the host.
+- **Pointer layout.** An enum with exactly two variants, one with a single pointer and one without values, and no declared representation is only that pointer: `sizeof(Opt[*T]) == 8`. Null is the variant without a value. Building the other variant from a literal `null` is a compile error, and from a pointer that is null at run time it traps with `value is not a variant of its enum`. Without checks the result is the variant without a value.
+- Zeroed memory is the first variant with zeroed values, or for the pointer layout the variant without a value.
+- A forged tag traps at a `match` without a `_` arm. As with other enums the checks are removed by `--memory=off` and `@no_bounds_check`, and the behavior is then undefined.
+- The memory auditor treats the value like a struct with a union in it: a pointer stored in a variant keeps its owner, so leaks and uses after free through `match` are reported.
+- These enums work in GPU kernels, in buffers and as kernel parameters.
 
 ### Embedding binary files
 
