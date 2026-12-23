@@ -128,7 +128,7 @@ Unconstrained unsuffixed literals default to `i64` and `f64`. String literals ar
 
 ## 4. Control Flow, `match`, and `defer`
 
-FicshScript has `if / else if / else`, `while`, `loop { ... }`, `for` loops (`for i in lo..hi [by step] [rev]` and `for [i,] [&]x in slice_or_array [rev]`), statement-level `match` (with `{ ... }` on every arm), `break`, `continue`, `return`, and block-scoped LIFO `defer`.
+FicshScript has `if / else if / else`, `while`, `loop { ... }`, `for` loops (`for i in lo..hi [by step] [rev]` and `for [i,] [&]x in slice_or_array [rev]`), statement-level `match` (with `{ ... }` on every arm), `break`, `continue`, `return`, block-scoped LIFO `defer`, and [`errdefer`](spec.md#status-and-errdefer) for cleanup that only a failing `return` runs.
 
 ```ficsh
 import std.io

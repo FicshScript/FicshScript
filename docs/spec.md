@@ -9,7 +9,7 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 ## 1. Lexical Structure
 
 - Comments: `//` line comments and non-nesting `/* ... */` block comments.
-- Keywords (31): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
+- Keywords (32): `fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
 - Integer literals: decimal (`123`, `1_000`), hex (`0xFF`), binary (`0b1010`), with optional explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, e.g., `0u64`, `255u8`, `-128i8`). Unsuffixed integer literals adapt to the expected integer type in declarations, assignments, calls, returns, and binary operations (with compile-time range checking), defaulting to `i64` when unconstrained.
 - Float literals: decimal with optional exponent (`1.5`, `1e-3`, `2.0f32`, `3f64`). Unsuffixed float literals adapt to `f32` or `f64` from context and default to `f64`; suffixes `f32` and `f64` force an exact type. Literals are converted exactly with round-half-to-even (subnormals included; values past `f64` range become `inf`).
 - Character literals: `'a'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\''`, `'\"'`, `'\\'`, `'\xHH'` (two hex digits). Unknown escape sequences are a compile error. Unsuffixed byte value `0..255` adapting to integer contexts (default `i64`).
@@ -56,7 +56,7 @@ Pointer, slice, and conversion rules:
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
 - Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression position (`fn`, `extern fn`, generic `fn`, `const`, global `var`, struct/union literal head, enum name, or module alias) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; type annotations and qualified `mod.name` where `mod` is not shadowed are unaffected).
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
-- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, `_` must be the last arm, the patterns of an [enum with values](#enums-with-values) name its values, and a closed enum needs every variant or a `_` arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
+- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, `_` must be the last arm, the patterns of an [enum with values](#enums-with-values) name its values, and a closed enum needs every variant or a `_` arm), `break`, `continue`, `return`, LIFO `defer`, [`errdefer`](#status-and-errdefer), `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
 - Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through; a `match` over a closed enum always takes one of its arms).
 - `defer` statements run last-in first-out when their scope ends, at a `break` / `continue` that leaves their scope, and at `return`. Two rules fix what a `return` and a deferred statement can see of each other:
   - **U6, the return value is captured first.** `return e` evaluates `e` before any pending `defer` runs. For a scalar that is its value. For an aggregate (struct, union, array or slice) it is a copy of the whole value, taken at the `return`. A deferred statement can therefore neither change the returned value nor invalidate it: after `defer heap_free(p); return *p` the caller gets the contents `*p` had when `return` ran. The pointee of an aggregate return is read (a use-after-free or out-of-bounds read there is an error like any other read), and only the pointers stored inside the value leave with it.
@@ -222,7 +222,7 @@ Declaration attributes:
 
 Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - Parameter contracts (placed before `name: Type`): `@free` / `@free("dom")`, `@consume`, `@reads(len)`, `@writes(len)`, `@writes_all(len)`, `@inout(len)`, `@reads_cstr`, `@writes_cstr`, `@nonnull`, `@escapes`, `@region_init`, `@region_destroy`, `@region_reset`, `@use_res("kind")`, `@release_res("kind")`, `@acquire("kind")`, `@try_acquire("kind")`, `@release("kind")`, `@thread_entry`, `@thread_ctx`, `@thread_join`, `@thread_detach`.
-- Return contracts (placed after `->`, before the return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`.
+- Return contracts (placed after `->`, before the return type): `@alloc(["dom",] [sz_param,] [zeroed])`, `@realloc(["dom",] ptr_param [, sz_param])`, `@region_alloc(reg_param [, sz_param])`, `@acquire_res("kind" [, fail=null|false|"<0"|"0"])`, `@status(ok: ...)` (`fn` only, [rules](#status-and-errdefer)).
 - Unnamed function-pointer types support only the four inline ownership effects: `fn(i64) -> @alloc *u8`, `fn(@free *u8)`, `fn(@consume *u8)`, and `fn(@realloc *u8, i64) -> *u8`.
 
 ### `@must_use`
@@ -232,6 +232,32 @@ Inline parameter and return contracts (on `fn` and `extern fn` signatures):
 - It applies to `fn`, generic `fn` and `extern fn`. The function must return a value.
 - The check looks at direct calls. A function pointer does not carry the attribute.
 - It is a compile-time rule with no effect on generated code. Binding the result to a name that is never read also satisfies it.
+
+### `@status` and `errdefer`
+
+`-> @status(ok: ...) T` says which results of a function mean success. Every other result is a failure. `T` is a `bool`, an integer, an enum without values or a pointer.
+
+```ficsh
+fn pair_init(b: *Pair, n: i64) -> @status(ok: 0) i64 {
+    b.p = heap_alloc(n)
+    if b.p == null { return -12 }
+    errdefer heap_free(b.p)
+    b.q = heap_alloc(n)
+    if b.q == null { return -12 }     // frees b.p
+    return 0                          // keeps both
+}
+```
+
+- After `ok:` comes a list of constants (`0`, `St.Done, St.Partial`, `true`) or one comparison with a constant (`>= 0`, `!= null`). `<`, `<=`, `>` and `>=` need an integer type. It is an error if every value of the type would be a success, or none.
+- `@status` implies [`@must_use`](#must_use). It is not available on `extern fn`, and a function pointer does not carry it.
+- `errdefer stmt` and `errdefer { ... }` run when a `return` leaves their scope with a failure. They share one last-in first-out order with `defer`, and the same rules apply: the return value is captured first (U6) and control flow may not leave the body (U8). Reaching the end of the scope, `break`, `continue` and a successful `return` do not run them.
+- `errdefer` is an error in a function without `@status` and inside a `defer` body.
+- If the compiler knows whether the returned value is a success, the `return` contains no test. Otherwise the value is tested once, and only when an `errdefer` is pending.
+
+The memory auditor uses the declaration on both sides of a call:
+
+- In the caller, memory the function allocates into its out-parameters belongs to the caller only on a branch where every possible result is a success. Dropping it there is a leak; after a failure there is nothing to free. If the result is not compared with a constant, the auditor assumes neither.
+- In the function, a `return` that is known to fail while such memory is certainly still held is an error. When that is not certain, nothing is reported.
 
 ### Conditional Compilation (`when`)
 
