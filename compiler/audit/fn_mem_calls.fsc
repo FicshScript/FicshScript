@@ -15,6 +15,7 @@ import audit.state as audit_state
 import audit.helpers as audit_helpers
 import audit.domain
 import audit.fn_prep
+import audit.summaries
 import audit.size_recurrence
 import audit.size_query
 import audit.consume_effect
@@ -24,6 +25,7 @@ import audit.alias_release
 import audit.extent_query
 import audit.init_query
 import audit.stale_views
+import audit.status_leaks
 
 // Only report the non-null value of an unadjusted, guarded allocation
 // base. This says nothing about the lifetime, initialization or capacity
@@ -481,13 +483,15 @@ fn ma_audit_mem_op(ctx: *AuditFnCtx, inst: *IRInst, op: i64, block: i64, pos: i6
             // Propagate tracked heap-field bindings across local aggregate Memcpy (or escape on copy to global/param)
             if hf_cnt > 0 && g_ma_vreg_is_lea[inst.b] != 0 && g_ma_vreg_sslot[inst.b] >= 0 && g_ma_vreg_sslot[inst.b] < scnt {
                 let ssl = g_ma_vreg_sslot[inst.b]
-                if inst.a >= 0 && g_ma_vreg_is_lea[inst.a] != 0 && g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt {
+                if inst.a >= 0 && g_ma_vreg_is_lea[inst.a] != 0 && g_ma_vreg_sslot[inst.a] >= 0 && g_ma_vreg_sslot[inst.a] < scnt &&
+                   g_ma_vreg_off_st[inst.a] != MA_OFF_MAYBE && g_ma_vreg_off_st[inst.b] != MA_OFF_MAYBE {
                     let dsl = g_ma_vreg_sslot[inst.a]
+                    let from = g_ma_vreg_off_val[inst.b]
                     let snap_cnt = hf_cnt
                     var hi: i64 = 0
                     while hi < snap_cnt {
-                        if g_ma_hf_kind[hi] == MA_HF_LOCAL && g_ma_hf_id[hi] == ssl {
-                            let dhi = ma_hf_find_or_add(&hf_cnt, MA_HF_LOCAL, dsl, g_ma_hf_off[hi], blk_cnt)
+                        if g_ma_hf_kind[hi] == MA_HF_LOCAL && g_ma_hf_id[hi] == ssl && g_ma_hf_off[hi] >= from && g_ma_hf_off[hi] < from + inst.imm {
+                            let dhi = ma_hf_find_or_add(&hf_cnt, MA_HF_LOCAL, dsl, g_ma_hf_off[hi] - from + g_ma_vreg_off_val[inst.a], blk_cnt)
                             if dhi >= 0 {
                                 g_ma_cur_hf_aid[dhi] = g_ma_cur_hf_aid[hi]
                                 ma_mask_copy(&g_ma_cur_hf_mask[0], dhi, &g_ma_cur_hf_mask[0], hi, nw)
@@ -654,6 +658,31 @@ fn ma_forget_field_buffer(ctx: *AuditFnCtx, b: i64, k: i64, hi: i64, moved: i64,
         ma_mask_zero(&g_ma_cur_hf_mask[0], hi)
         g_ma_cur_hf_st[hi] = MA_OTHER
     }
+}
+
+// The call at instruction `k` to `cfi` returns an error result whose `Ok` carries a new allocation: keep it in the
+// local that receives the result, until a test of that result tells whether there is one.
+@inline(never)
+fn ma_apply_ok_ptr(ctx: *AuditFnCtx, k: i64, cfi: i64, hf_cnt: *i64) {
+    var a = g_ma_inst_aid[k]
+    for fj in 0..g_ma_sum_feff_cnt[cfi] {
+        if g_ma_sum_feff_kind[cfi * MA_MAX_FEFF + fj] == MA_FEFF_ALLOC && (g_ma_sum_feff_own[cfi] & (1 << fj)) != 0 { a += 1 }
+    }
+    g_ma_aid_escaped[a] = 1
+    g_ma_cur_st[a] = MA_OTHER
+    let rs = ma_call_result_slot(ctx.start, k)
+    if rs < 0 || g_ma_aid_lead[a] < 0 { return }
+    let hi = ma_hf_find_or_add(hf_cnt, MA_HF_LOCAL, rs, g_ma_sum_ok_ptr[cfi] - 1, ctx.blk_cnt)
+    if hi < 0 { return }
+    g_ma_slot_rtok[rs] = g_ma_aid_lead[a] + 1
+    g_ma_slot_rpol[rs] = MA_RPOL_STATUS + 2 * cfi
+    g_ma_cur_st[a] = MA_ALIVE
+    g_ma_cur_hf_aid[hi] = a
+    ma_mask_set_single(&g_ma_cur_hf_mask[0], hi, a)
+    g_ma_cur_hf_st[hi] = MA_ALIVE
+    g_ma_cur_hf_null[hi] = MA_NULL_NO
+    g_ma_hf_cfree_tok[hi] = 0
+    g_ma_hf_cfree_aid[hi] = -1
 }
 
 fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, acnt_in: i64) {
@@ -995,7 +1024,11 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
         let cfi = inst.imm
         let cfc = g_ma_sum_feff_cnt[cfi]
         var fj: i64 = 0
+        var fown: i64 = 0        // ids given to earlier effects
         while fj < cfc {
+            let is_own = g_ma_sum_feff_kind[cfi * MA_MAX_FEFF + fj] == MA_FEFF_ALLOC && (g_ma_sum_feff_own[cfi] & (1 << fj)) != 0
+            let own_aid = g_ma_inst_aid[k] + fown
+            if is_own { fown += 1 }
             let fp = g_ma_sum_feff_param[cfi * MA_MAX_FEFF + fj]
             let fo = g_ma_sum_feff_off[cfi * MA_MAX_FEFF + fj]
             let fk = g_ma_sum_feff_kind[cfi * MA_MAX_FEFF + fj]
@@ -1005,17 +1038,27 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                    g_ma_vreg_off_st[fav] != MA_OFF_MAYBE {
                     let flsl = g_ma_vreg_sslot[fav]
                     let eff_fo = g_ma_vreg_off_val[fav] + fo
-                    if fk == MA_FEFF_ALLOC && fj == 0 && g_ma_inst_aid[k] >= 0 && role == AllocRole.None {
+                    if is_own && g_ma_inst_aid[k] >= 0 && role == AllocRole.None {
                         if fp < 64 { feff_handled_mask = feff_handled_mask | (1u64 << (fp as u64)) }
-                        let caid = g_ma_inst_aid[k]
-                        let fwhen = g_ma_sum_feff_when[cfi * MA_MAX_FEFF + fj]
+                        let caid = own_aid
+                        var fwhen = ma_feff_when_at(cfi, fj, acnt)
+                        if fwhen == MA_WHEN_NEVER { fj += 1; continue }
                         g_ma_aid_escaped[caid] = 1
-                        if inst.dst >= 0 && (fwhen == MA_WHEN_NONZERO || fwhen == MA_WHEN_ZERO || fwhen == MA_WHEN_STATUS) {
-                            g_ma_vreg_rtok[inst.dst] = caid + 1
-                            g_ma_vreg_rpol[inst.dst] = fwhen
-                            if fwhen == MA_WHEN_STATUS { g_ma_vreg_rpol[inst.dst] = MA_RPOL_STATUS + 2 * cfi }
-                            set_feff_rtok = true
-                            feff_rtok_when = fwhen
+                        if inst.sret >= 0 && fwhen == MA_WHEN_STATUS {
+                            // An error result: a test of its tag tells what happened
+                            let rs = ma_call_result_slot(ctx.start, k)
+                            if rs < 0 || g_ma_aid_lead[caid] < 0 { fwhen = MA_WHEN_UNKNOWN } else {
+                                g_ma_slot_rtok[rs] = g_ma_aid_lead[caid] + 1
+                                g_ma_slot_rpol[rs] = MA_RPOL_STATUS + 2 * cfi
+                            }
+                        } else if inst.dst >= 0 && (fwhen == MA_WHEN_NONZERO || fwhen == MA_WHEN_ZERO || fwhen == MA_WHEN_STATUS) {
+                            if g_ma_aid_lead[caid] < 0 { fwhen = MA_WHEN_UNKNOWN } else {
+                                g_ma_vreg_rtok[inst.dst] = g_ma_aid_lead[caid] + 1
+                                g_ma_vreg_rpol[inst.dst] = fwhen
+                                if fwhen == MA_WHEN_STATUS { g_ma_vreg_rpol[inst.dst] = MA_RPOL_STATUS + 2 * cfi }
+                                set_feff_rtok = true
+                                feff_rtok_when = fwhen
+                            }
                         }
                         if eff_fo == 0 && type_is_ptr(g_all_slots[sstart + flsl].type_id) {
                             // `buf_make(&b)`: the local pointer itself now owns the allocation, so `heap_free(b)` releases it
@@ -1027,7 +1070,7 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                             g_ma_cur_sst[flsl] = MA_ALIVE
                             g_ma_cur_sloc[flsl] = 0
                             if fwhen == MA_WHEN_UNKNOWN {
-                                ma_forget_fallible(caid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt)
+                                ma_forget_aid(caid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt)
                             }
                             fj += 1
                             continue
@@ -1042,7 +1085,7 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                             g_ma_hf_cfree_tok[hi] = 0
                             g_ma_hf_cfree_aid[hi] = -1
                             if fwhen == MA_WHEN_UNKNOWN {
-                                ma_forget_fallible(caid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt)
+                                ma_forget_aid(caid, g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt)
                             }
                         } else {
                             g_ma_cur_st[caid] = MA_OTHER
@@ -1050,10 +1093,10 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                     } else if (fk == MA_FEFF_FREE || fk == MA_FEFF_FREE_NULL) && hf_cnt > 0 {
                         let val_agg = ma_callee_param_is_agg(cfi, fp)
                         if !val_agg && fp < 64 { feff_handled_mask = feff_handled_mask | (1u64 << (fp as u64)) }
-                        let fwhen = g_ma_sum_feff_when[cfi * MA_MAX_FEFF + fj]
+                        let fwhen = ma_feff_when_at(cfi, fj, acnt)
                         let is_nulling = (fk == MA_FEFF_FREE_NULL)
                         let hi = ma_hf_find(hf_cnt, MA_HF_LOCAL, flsl, eff_fo)
-                        if hi >= 0 && !(is_nulling && g_ma_cur_hf_null[hi] == MA_NULL_YES) {
+                        if hi >= 0 && fwhen != MA_WHEN_NEVER && !(is_nulling && g_ma_cur_hf_null[hi] == MA_NULL_YES) {
                             let caid = g_ma_cur_hf_aid[hi]
                             if caid >= 0 && caid < aid_cnt {
                                 if fwhen == MA_WHEN_ALWAYS {
@@ -1130,9 +1173,9 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                     }
                 } else if (fk == MA_FEFF_FREE || fk == MA_FEFF_FREE_NULL) && hf_cnt > 0 && g_ma_vreg_off_st[fav] == MA_OFF_ZERO {
                     let haid = g_ma_vreg_aid[fav]
-                    let fwhen = g_ma_sum_feff_when[cfi * MA_MAX_FEFF + fj]
+                    let fwhen = ma_feff_when_at(cfi, fj, acnt)
                     let is_nulling = (fk == MA_FEFF_FREE_NULL)
-                    if haid >= 0 && haid < aid_cnt {
+                    if haid >= 0 && haid < aid_cnt && fwhen != MA_WHEN_NEVER {
                         let hi = ma_hf_find(hf_cnt, MA_HF_HEAP, haid, fo)
                         if hi >= 0 && !(is_nulling && g_ma_cur_hf_null[hi] == MA_NULL_YES) {
                             let caid = g_ma_cur_hf_aid[hi]
@@ -1157,6 +1200,11 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
             }
             fj += 1
         }
+    }
+
+    if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_ma_sum_ok_ptr[inst.imm] != 0 &&
+       g_ma_inst_aid[k] >= 0 && role == AllocRole.None {
+        ma_apply_ok_ptr(ctx, k, inst.imm, &hf_cnt)
     }
 
     // Fields of a container that the callee may have given another buffer
@@ -1193,8 +1241,12 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                             let mi = inst.imm * MA_MAX_FEFF + mj
                             if g_ma_sum_feff_param[mi] == mp && g_ma_sum_feff_off[mi] == mo &&
                                (g_ma_sum_feff_kind[mi] == MA_FEFF_FREE || g_ma_sum_feff_kind[mi] == MA_FEFF_FREE_NULL ||
-                                (g_ma_sum_feff_kind[mi] == MA_FEFF_ALLOC && mj == 0 && hk == MA_HF_LOCAL)) { own = true }
+                                (g_ma_sum_feff_kind[mi] == MA_FEFF_ALLOC && (g_ma_sum_feff_own[inst.imm] & (1 << mj)) != 0 && hk == MA_HF_LOCAL)) { own = true }
                             mj += 1
+                        }
+                        if !own && op == IROp.Call && mp < 60 && (g_ma_sum_feff_lost[inst.imm] & (1 << mp)) != 0 && g_ma_cur_hf_aid[mh] >= 0 {
+                            // Released or not: the summary of the callee had no room for this field
+                            ma_forget_aid(g_ma_cur_hf_aid[mh], g_ma_cur_st, g_ma_cur_sst, &g_ma_cur_hf_st[0], scnt, hf_cnt)
                         }
                         if !own {
                             var mv: i64 = 5

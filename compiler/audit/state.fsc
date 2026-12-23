@@ -26,6 +26,7 @@
 //     --no-mem-warnings, -Wno-mem-*, and --mem-warnings-as-errors
 
 import core.mem_io
+import audit.fn_prep
 
 const MA_NONE  = 0
 const MA_ALIVE = 1
@@ -87,6 +88,7 @@ const MA_WHEN_NONZERO   = 1   // only when the function returns nonzero/true/non
 const MA_WHEN_ZERO      = 2   // only when the function returns zero/false/null (error-code style)
 const MA_WHEN_UNKNOWN   = 3   // depends on something the caller cannot test: never reported as a leak
 const MA_WHEN_STATUS    = 4   // MA_FEFF_ALLOC only: when the callee's @status calls the result a success
+const MA_WHEN_NEVER     = 6   // ma_feff_when_at only: not in this call
 // g_ma_vreg_rpol / g_ma_slot_rpol of the result of a call with a MA_WHEN_STATUS effect: this + 2 * callee, + 1 when negated
 const MA_RPOL_STATUS    = 16
 const MA_RPOL_LOST      = 5   // such a result after an operation that changed its value: no test of it says anything
@@ -101,6 +103,12 @@ const MA_FEFF_FREE      = 2
 const MA_FEFF_USE       = 3
 const MA_FEFF_FREE_NULL = 4
 const MA_MAX_FEFF       = 4
+const MA_GD_TESTS       = 4
+
+// Path bits above the field states in ma_feff_when
+const MA_FS_IDLE = 4096      // << effect: nothing was tried on this path
+const MA_FS_FINE = 65536     // no allocation has failed on this path
+const MA_FS_TRIED = 126976   // both of them, for every effect
 
 // Linear resource & lock typestate constants
 const MA_MAX_RES    = 32
@@ -186,6 +194,14 @@ var g_ma_sum_feff_cnt: *i64     // [sum_cap] number of container field effects (
 var g_ma_sum_feff_pre: *i64     // [sum_cap] bit per effect: an ALLOC field the function may read before it allocates into it
 var g_ma_sum_fail_ret: *i64     // [sum_cap] @status functions: line of a failing return that certainly leaks, or 0
 var g_ma_sum_fail_alloc: *i64   // [sum_cap] line of the allocation it leaks
+var g_ma_sum_feff_lost: *i64    // [sum_cap] bit per parameter: it has more field effects than fit
+var g_ma_sum_ok_ptr: *i64       // [sum_cap] offset + 1 of the pointer in the `Ok` of its result that is always a new allocation, or 0
+var g_ma_sum_ok_dom: *u64       // [sum_cap] allocation domain of that pointer
+var g_ma_sum_feff_own: *i64     // [sum_cap] bit per effect: an ALLOC field that alone holds its allocation
+var g_ma_sum_gd_param: *i64     // [sum_cap] scalar param whose value decides when the effects happen, or -1
+var g_ma_sum_gd_cnt: *i64       // [sum_cap] number of constants the function compares it with
+var g_ma_sum_gd_c: *i64         // [sum_cap * 4] those constants, sorted
+var g_ma_sum_feff_gd: *i64      // [sum_cap * 4] MA_WHEN_* for a value below, equal to and above each constant, 4 bits each
 var g_ma_sum_feff_param: *i64   // [sum_cap * 4] param idx
 var g_ma_sum_feff_off: *i64     // [sum_cap * 4] field byte offset
 var g_ma_sum_feff_kind: *i64    // [sum_cap * 4] MA_FEFF_*
@@ -436,6 +452,8 @@ var g_ma_aid_bad_deref: *i64     // 1 if any dereference lacked static bounds pr
 var g_ma_aid_bad_free: *i64      // 1 if double-free, may-free, interior-free, or realloc-touched
 var g_ma_aid_alive_ret: *i64     // 1 if MA_ALIVE at any Ret or loop overwrite
 var g_ma_aid_from_param: *i64    // -1 if local alloc, 0..7 if synthetic caller-proven param aid
+var g_ma_aid_mates: *i64         // number of ids after this one that belong to the same call
+var g_ma_aid_lead: *i64          // the id that stands for this one in g_ma_vreg_rtok; -1 = none
 var g_ma_aid_moved: *i64         // 1 = a call may have put another buffer where this one was: its size and contents are unknown
 var g_ma_aid_bcal_cnt: *i64      // count of BORROW_ONLY call sites this local aid was passed to
 var g_ma_aid_bcal_fi: *i64       // [aid_cap * 4] callee fi
@@ -447,6 +465,8 @@ var g_ma_fail_sst: *i64
 var g_ma_fail_hf_st: [64]i64
 var g_ma_slot_rtok: *i64     // per-slot copy of g_ma_vreg_rtok / g_ma_vreg_rpol
 var g_ma_slot_rpol: *i64
+var g_ma_slot_res: *i64      // the one call (instruction + 1) that sets this error result, 0 = not known; see ma_result_slots
+var g_ma_slot_pay: *i64      // while a function is summarized: number of the allocation in the `Ok` of this result
 var g_ma_slot_rblk: *i64     // block that stored the token (-1 = slot written once: valid everywhere)
 var g_ma_slot_nst: *i64      // number of stores to the slot
 var g_ma_cur_init_must: *u64
@@ -536,6 +556,15 @@ fn audit_init() {
     g_ma_sum_feff_cnt   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_feff_pre   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_fail_ret   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_feff_own   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_feff_lost  = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ok_ptr     = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_ok_dom     = mmap_alloc_buf(g_ma_sum_cap, sizeof(u64)) as *u64
+    g_ma_sum_gd_param   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    ma_fill_i64(g_ma_sum_gd_param, g_ma_sum_cap, -1)
+    g_ma_sum_gd_cnt     = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
+    g_ma_sum_gd_c       = mmap_alloc_buf(g_ma_sum_cap * MA_GD_TESTS, sizeof(i64)) as *i64
+    g_ma_sum_feff_gd    = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
     g_ma_sum_fail_alloc   = mmap_alloc_buf(g_ma_sum_cap, sizeof(i64)) as *i64
     g_ma_sum_feff_param = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
     g_ma_sum_feff_off   = mmap_alloc_buf(g_ma_sum_cap * MA_MAX_FEFF, sizeof(i64)) as *i64
@@ -691,6 +720,8 @@ fn audit_init() {
     g_ma_aid_bad_free      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_alive_ret     = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_from_param    = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_mates         = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
+    g_ma_aid_lead          = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_moved         = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_bcal_cnt      = mmap_alloc_buf(g_ma_aid_cap, sizeof(i64)) as *i64
     g_ma_aid_bcal_fi       = mmap_alloc_buf(g_ma_aid_cap * 4, sizeof(i64)) as *i64
@@ -732,6 +763,8 @@ fn audit_init() {
     g_ma_fail_sst     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_slot_rtok    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_slot_rpol    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_res     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
+    g_ma_slot_pay     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_slot_rblk    = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_slot_nst     = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
     g_ma_tslots       = mmap_alloc_buf(g_ma_slot_cap, sizeof(i64)) as *i64
@@ -770,6 +803,15 @@ fn ma_ensure_sum_cap(need: i64) {
     g_ma_sum_feff_cnt   = mmap_grow_buf(g_ma_sum_feff_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_feff_pre   = mmap_grow_buf(g_ma_sum_feff_pre as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_fail_ret   = mmap_grow_buf(g_ma_sum_fail_ret as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_feff_own   = mmap_grow_buf(g_ma_sum_feff_own as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_feff_lost  = mmap_grow_buf(g_ma_sum_feff_lost as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ok_ptr     = mmap_grow_buf(g_ma_sum_ok_ptr as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_ok_dom     = mmap_grow_buf(g_ma_sum_ok_dom as *u8, old, sizeof(u64), need, &nc) as *u64
+    g_ma_sum_gd_param   = mmap_grow_buf(g_ma_sum_gd_param as *u8, old, sizeof(i64), need, &nc) as *i64
+    ma_fill_i64(g_ma_sum_gd_param + old, need - old, -1)
+    g_ma_sum_gd_cnt     = mmap_grow_buf(g_ma_sum_gd_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_sum_gd_c       = mmap_grow_buf(g_ma_sum_gd_c as *u8, old * MA_GD_TESTS, sizeof(i64), need * MA_GD_TESTS, &nc4) as *i64
+    g_ma_sum_feff_gd    = mmap_grow_buf(g_ma_sum_feff_gd as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
     g_ma_sum_fail_alloc   = mmap_grow_buf(g_ma_sum_fail_alloc as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_sum_feff_param = mmap_grow_buf(g_ma_sum_feff_param as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
     g_ma_sum_feff_off   = mmap_grow_buf(g_ma_sum_feff_off as *u8, old * MA_MAX_FEFF, sizeof(i64), need * MA_MAX_FEFF, &nc4) as *i64
@@ -924,6 +966,8 @@ fn ma_ensure_aid_cap(need: i64) {
     g_ma_aid_bad_free      = mmap_grow_buf(g_ma_aid_bad_free as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_alive_ret     = mmap_grow_buf(g_ma_aid_alive_ret as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_from_param    = mmap_grow_buf(g_ma_aid_from_param as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_mates         = mmap_grow_buf(g_ma_aid_mates as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_aid_lead          = mmap_grow_buf(g_ma_aid_lead as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_moved         = mmap_grow_buf(g_ma_aid_moved as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_bcal_cnt      = mmap_grow_buf(g_ma_aid_bcal_cnt as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_aid_bcal_fi       = mmap_grow_buf(g_ma_aid_bcal_fi as *u8, old * 4, sizeof(i64), need * 4, &nc4) as *i64
@@ -972,6 +1016,8 @@ fn ma_ensure_slot_cap(need: i64) {
     g_ma_fail_sst      = mmap_grow_buf(g_ma_fail_sst as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_slot_rtok     = mmap_grow_buf(g_ma_slot_rtok as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_slot_rpol     = mmap_grow_buf(g_ma_slot_rpol as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_res      = mmap_grow_buf(g_ma_slot_res as *u8, old, sizeof(i64), need, &nc) as *i64
+    g_ma_slot_pay      = mmap_grow_buf(g_ma_slot_pay as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_slot_rblk     = mmap_grow_buf(g_ma_slot_rblk as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_slot_nst      = mmap_grow_buf(g_ma_slot_nst as *u8, old, sizeof(i64), need, &nc) as *i64
     g_ma_tslots        = mmap_grow_buf(g_ma_tslots as *u8, old, sizeof(i64), need, &nc) as *i64
