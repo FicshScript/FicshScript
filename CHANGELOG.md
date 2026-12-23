@@ -10,6 +10,7 @@
 - Errors show the source line with the place marked, and say what to do about it: the expected and the found type with the cast to write, the declaration of a function called with the wrong arguments, the fields or variants that exist, the import a name needs, and similar names. Common constructs from C, Rust, Go, Zig and Python (`x++`, `a ? b : c`, `let mut`, `p->x`, `v.push(3)`, `switch`) get the FicshScript form.
 - Memory checker reports show the file, the line and the allocation or free they refer to.
 - JSON diagnostics gain `expected`, `found`, `note`, `help`, and `fix`, an edit that is safe to apply. Existing fields and messages are unchanged.
+- **Reserved words (breaking).** Naming a function, variable, parameter, field, variant, type or import alias after a keyword is an error at the declaration. Before, some of these compiled and failed at the first use. `try` and `errdefer` are new keywords.
 
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.

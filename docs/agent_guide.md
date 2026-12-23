@@ -24,7 +24,7 @@ FicshScript looks superficially like a mix of Rust, Zig, and C, so agents common
 ## 2. Syntax, Precedence, and Quirks
 
 ### Keywords (33)
-`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `try`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`.
+`fn`, `let`, `var`, `const`, `struct`, `union`, `enum`, `type`, `if`, `else`, `while`, `loop`, `for`, `in`, `break`, `continue`, `return`, `defer`, `errdefer`, `try`, `true`, `false`, `null`, `as`, `sizeof`, `alignof`, `offsetof`, `import`, `extern`, `asm`, `noalias`, `match`, `when`. Naming anything after one of these is a compile error (JSON code `reserved_word`).
 
 ### Comments and Separators
 - `// line comment` and non-nesting `/* block comment */`.
