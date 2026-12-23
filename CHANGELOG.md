@@ -6,6 +6,7 @@
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 
 ### GPU
+- Added `gpu_batch_unordered_begin` and `gpu_batch_unordered_end` to `std.gpu`. Launches between them in a Vulkan batch are recorded without barriers in between, so independent kernels can overlap. One barrier follows the group.
 - `@f16_to_f32` takes fewer instructions on Vulkan. The results keep the same bits, including subnormals and NaN payloads.
 
 ### SIMD and AVX2

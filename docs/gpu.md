@@ -417,6 +417,25 @@ Use one host submitter per device. A device owns up to eight queues including `g
 
 Uploads snapshot their source. Keep download destinations alive and untouched until successful observation, and keep all referenced device allocations alive. Waits have a 15-second limit per pending submission; timeout leaves work pending, not cancelled. Retry completion before releasing storage. In checked builds, freeing an in-flight buffer reports misuse and exits 134 even if the runtime can finish the work. In `--memory=off` it waits and retains the buffer on failure. Shutdown likewise retains a device it cannot drain.
 
+### Batches
+
+On Vulkan, `gpu_batch_begin(&q)` records the following asynchronous launches into one command buffer and `gpu_batch_end(&q, &ticket)` submits it. This saves a submission per launch. A synchronous transfer on the queue submits an open batch first. Launches that need trap reporting, descriptors (Vulkan 1.0 and 1.1 modules) or more than 128 bytes of arguments run outside the batch. Other backends ignore the calls.
+
+Launches in a batch run in order, with a barrier after each. Group independent launches to let them overlap:
+
+```ficsh
+    if gpu_batch_begin(&q) != GPU_OK { return 1 }
+    rc |= @gpu_launch_async(&q, &ticket, cfg, norm, x, n)
+    rc |= gpu_batch_unordered_begin(&q)
+    rc |= @gpu_launch_async(&q, &ticket, cfg, project, a, x, n) // reads x, writes a
+    rc |= @gpu_launch_async(&q, &ticket, cfg, project, b, x, n) // reads x, writes b
+    rc |= gpu_batch_unordered_end(&q)
+    rc |= @gpu_launch_async(&q, &ticket, cfg, combine, x, a, b, n)
+    rc |= gpu_batch_end(&q, &ticket)
+```
+
+**No launch in a group may write memory that another launch in it reads or writes**, including scratch buffers. The runtime does not check this; a violation is a data race with undefined results. The group stays ordered after earlier launches and before later ones. Submitting the batch ends the group. Without an open batch, or on another backend, launches keep their usual order. Groups do not nest.
+
 ## 5. Targets and runtime selection
 
 ### Target spellings

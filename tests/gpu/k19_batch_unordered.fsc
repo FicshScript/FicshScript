@@ -1,0 +1,125 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// gpu_batch_unordered_begin / gpu_batch_unordered_end (std.gpu), run by tests/gpu/test_k19_batch_unordered.sh.
+// The Vulkan barrier entry points of the runtime state are replaced by counting ones, so the program checks both the
+// results and how many barriers a batch records.
+
+import std.io
+import std.gpu
+
+const N = 4096
+
+@kernel(workgroup = [64, 1, 1])
+fn k19_add(dst: *global u32, src: *const global u32, k: u32) {
+    let i = @global_id_x()
+    dst[i] = src[i] * 3u32 + k
+}
+
+@kernel(workgroup = [64, 1, 1])
+fn k19_sum(dst: *global u32, a: *const global u32, b: *const global u32, c: *const global u32) {
+    let i = @global_id_x()
+    dst[i] = a[i] + b[i] * 5u32 + c[i] * 7u32
+}
+
+var g_count: i64 = 0
+var g_next: *void = null as *void
+var g_next2: *void = null as *void
+
+fn count_barrier(cb: u64, ss: u32, ds: u32, df: u32, nm: u32, mb: *const u8, nb: u32, bb: *const u8, ni: u32, ib: *const u8) {
+    g_count += 1
+    let f = g_next as extern fn(u64, u32, u32, u32, u32, *const u8, u32, *const u8, u32, *const u8)
+    f(cb, ss, ds, df, nm, mb, nb, bb, ni, ib)
+}
+
+fn count_barrier2(cb: u64, dep: *const u8) {
+    g_count += 1
+    (g_next2 as extern fn(u64, *const u8))(cb, dep)
+}
+
+fn hook(q: *GpuQueue) {
+    let st = q.state as *GpuRtState
+    g_next = st.vk_CmdPipelineBarrier
+    let f: extern fn(u64, u32, u32, u32, u32, *const u8, u32, *const u8, u32, *const u8) = count_barrier
+    st.vk_CmdPipelineBarrier = f as *void
+    if st.vk_CmdPipelineBarrier2 != null {
+        g_next2 = st.vk_CmdPipelineBarrier2
+        let f2: extern fn(u64, *const u8) = count_barrier2
+        st.vk_CmdPipelineBarrier2 = f2 as *void
+    }
+}
+
+fn expect(what: *const u8, got: i64, want: i64) -> i64 {
+    if got == want { return 0 }
+    io_print("FAIL: "); io_print(what); io_print(": got "); io_print_i64(got); io_print(", expected "); io_print_i64(want); io_println("")
+    return 1
+}
+
+fn main() -> i64 {
+    var dev = gpu_init(0)
+    if !gpu_is_valid(&dev) { io_eprintln("SKIP: no GPU device"); return 77 }
+    defer gpu_shutdown(&dev)
+    var q = gpu_queue(&dev)
+    hook(&q)
+    var src = gpu_alloc[u32](&dev, N); defer gpu_free(&dev, &src)
+    var a = gpu_alloc[u32](&dev, N); defer gpu_free(&dev, &a)
+    var b = gpu_alloc[u32](&dev, N); defer gpu_free(&dev, &b)
+    var c = gpu_alloc[u32](&dev, N); defer gpu_free(&dev, &c)
+    var out = gpu_alloc[u32](&dev, N); defer gpu_free(&dev, &out)
+    defer gpu_sync(&q)
+    var h: [N]u32
+    let cfg = GpuLaunchCfg { grid: Dim3 { x: (N / 64) as u32, y: 1u32, z: 1u32 }, workgroup: Dim3 { x: 64u32, y: 1u32, z: 1u32 } }
+    var bad: i64 = 0
+    // mode 0: ordered; 1: a, b, c as one group; 2: the batch ends inside the group; 3: empty group; 4: calls without a
+    // batch; 5: an upload closes the batch inside the group
+    // Barriers: one after each ordered launch, one per group that recorded a launch, one at the end of the batch.
+    // Modules for Vulkan 1.0/1.1 use descriptors, whose launches leave the batch: only the results are checked there.
+    var want: [6]i64 = [6, 4, 2, 6, 5, -1]
+    var counts = true
+    for mode in 0..6 {
+        for i in 0..N { h[i] = (i as u32) * 7u32 + (mode as u32) }
+        if gpu_upload(&q, &src, h[..]) != GPU_OK { return 2 }
+        var t: u64 = 0u64
+        g_count = 0
+        var rc: i64 = 0
+        if mode != 4 { rc |= gpu_batch_begin(&q) }
+        // reads what the previous launch wrote: ordered before the group
+        rc |= @gpu_launch_async(&q, &t, cfg, k19_add, gpu_ptr(&out), gpu_const_ptr(&src), 1u32)
+        if mode == 3 { rc |= gpu_batch_unordered_begin(&q); rc |= gpu_batch_unordered_end(&q) }
+        if mode != 0 && mode != 3 { rc |= gpu_batch_unordered_begin(&q) }
+        rc |= @gpu_launch_async(&q, &t, cfg, k19_add, gpu_ptr(&a), gpu_const_ptr(&out), 10u32)
+        if mode == 5 { rc |= gpu_upload(&q, &src, h[..]) }
+        rc |= @gpu_launch_async(&q, &t, cfg, k19_add, gpu_ptr(&b), gpu_const_ptr(&out), 20u32)
+        rc |= @gpu_launch_async(&q, &t, cfg, k19_add, gpu_ptr(&c), gpu_const_ptr(&out), 30u32)
+        if mode == 2 {
+            rc |= gpu_batch_end(&q, &t)
+            if counts { bad += expect("barriers, batch ended inside a group", g_count, want[mode]) }
+            rc |= gpu_batch_begin(&q)
+        }
+        if mode != 0 && mode != 3 && mode != 2 { rc |= gpu_batch_unordered_end(&q) }
+        // reads all three results: ordered after the group
+        rc |= @gpu_launch_async(&q, &t, cfg, k19_sum, gpu_ptr(&out), gpu_const_ptr(&a), gpu_const_ptr(&b), gpu_const_ptr(&c))
+        if mode != 4 { rc |= gpu_batch_end(&q, &t) }
+        if rc != GPU_OK { bad += expect("status", rc, 0) }
+        if mode == 0 && g_count == 10 { counts = false; io_println("launches are not batched") }
+        // mode 2: the new batch starts outside a group, so its launch adds its own barrier and the exit barrier
+        if counts && mode == 2 { bad += expect("barriers, batch after it", g_count, want[mode] + 2) }
+        else if counts && want[mode] >= 0 { bad += expect("barriers", g_count, want[mode]) }
+        if want[mode] >= 0 { io_print("mode "); io_print_i64(mode); io_print(": barriers "); io_print_i64(g_count); io_println("") }
+        if gpu_wait(&dev, t) != GPU_OK { return 3 }
+        if gpu_download(&q, h[..], &out) != GPU_OK { return 4 }
+        var wrong: i64 = 0
+        for i in 0..N {
+            let o = ((i as u32) * 7u32 + (mode as u32)) * 3u32 + 1u32
+            if h[i] != (o * 3u32 + 10u32) + (o * 3u32 + 20u32) * 5u32 + (o * 3u32 + 30u32) * 7u32 { wrong += 1 }
+        }
+        bad += expect("wrong results", wrong, 0)
+    }
+    if bad != 0 { return 1 }
+    io_println("ok")
+    return 0
+}

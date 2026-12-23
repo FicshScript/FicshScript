@@ -518,6 +518,10 @@ Views borrow storage; a host read or write through a device view is a compile er
 | `gpu_wait(dev: *GpuDevice, ticket: u64) -> i64` | Wait through the issuing queue's ticket. Ticket zero and previously observed tickets return `GPU_OK` on a valid device. |
 | `gpu_queue_wait(q: *GpuQueue, ticket: u64) -> i64` | Host wait for a ticket on this device, including one from another queue, before further work on `q`. |
 | `gpu_sync(q: *GpuQueue) -> i64` | Wait for work on this queue only. |
+| `gpu_batch_begin(q: *GpuQueue) -> i64` | Vulkan: collect the following asynchronous launches on `q` into one submission. No effect on other backends. |
+| `gpu_batch_end(q: *GpuQueue, out_ticket: *u64) -> i64` | Submit the open batch and return its ticket. |
+| `gpu_batch_unordered_begin(q: *GpuQueue) -> i64` | Launches up to the matching end may overlap inside an open batch. |
+| `gpu_batch_unordered_end(q: *GpuQueue) -> i64` | Order later launches after the group. |
 
 Use a single host submitter. Queues share 32 in-flight slots and submission may wait for space. Pass a non-null ticket pointer and a byte count within the buffer. A zero-byte async copy needs no wait and leaves ticket zero. A pending download cannot be read or released. Waits have a 15-second budget per pending submission. An error or timeout does not imply cancellation. Traps are delivered at the first covering observation, before covered downloads are published. See [async lifetimes and timeout handling](gpu.md#4-queues-and-asynchronous-work).
 
