@@ -30,9 +30,10 @@ The design makes FicshScript a **memory-verified** systems language rather than 
 | Pointers | `*T`, `*const T`, `*noalias T`, `*const noalias T` (`null`) | `8/8` |
 | Arrays | `[N]T` (positive compile-time constant `N`) | `N*sizeof(T)` / `alignof(T)` |
 | Slices | `[]T` (`{ ptr: *T, len: i64 }`), `[]const T` (`{ ptr: *const T, len: i64 }`) | `16/8` |
-| Aggregates | `struct`, `union`, `enum` (resolves to `i64`), `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
+| Aggregates | `struct`, `union`, `type Alias = T` | natural C layout unless `@packed`/`@align(N)` |
+| Enums | `enum Name { A, B = 4, C }`, `enum Name: u8 { ... }`, open with a trailing `_` ([rules](#enums)) | those of the representation type (`i64` unless declared) |
 | Parametric generics | `struct Name[T, U]`, `fn func[T](x: T) -> T` (monomorphized, up to 8 type params, max nesting depth 64) | instantiated per concrete type tuple; templates also checked once with placeholder types |
-| Const generics | `struct Name[T, const N: u32]`, `fn func[T, const N: u32](...)`: value parameters of integer or `bool` type (count toward the 8-parameter limit) | instantiated per concrete argument tuple; `N` is usable as a value and in array lengths |
+| Const generics | `struct Name[T, const N: u32]`, `fn func[T, const N: u32](...)`: value parameters of integer, enum or `bool` type (count toward the 8-parameter limit) | instantiated per concrete argument tuple; `N` is usable as a value and in array lengths |
 | GPU pointer and slice qualifiers | `*global T`, `[]const global T`, `*shared T`, `*private T`, `*constant T` | Contextual address spaces, distinct from mutability and from unqualified host pointers |
 | Function pointers | `fn(T1, T2) -> Ret` (structural type checking; inline `@alloc`/`@free`/`@consume`/`@realloc` ownership effects) | `8/8` |
 | Foreign function pointers | `extern fn(T1, T2) -> Ret` (functions looked up at run time; exempt from the strict-mode signature check, still null-checked and foreign-buffer redzone-checked in `verified`/`strict`/`provenance`/`full`) | `8/8` |
@@ -54,12 +55,36 @@ Pointer, slice, and conversion rules:
 - A name may be declared once per module in each namespace: types (`struct`, `union`, `enum`, `type`) and values (`const`, `var`, `fn`, `extern fn`). A second declaration is a compile error naming both locations; declarations inside untaken `when` branches do not count, so per-platform variants may share a name.
 - Names are lexically scoped: a local binding (parameter, `let`, `var`, or `for` binding) shadows any module-level name in expression position (`fn`, `extern fn`, generic `fn`, `const`, global `var`, struct/union literal head, enum name, or module alias) until the end of its block, in calls `name(...)` and value uses alike, and a `defer` body sees the names in scope at the `defer` (a shadowing local in a constant expression such as an array length or `match` pattern is an error; type annotations and qualified `mod.name` where `mod` is not shadowed are unaffected).
 - Constants (`const`) support integer and pure-integer IEEE-754 `f64` constant folding, `sizeof`/`alignof`/`offsetof`, string literals (`const TAG = "v1"`, type `*const u8`, sliceable via `TAG[..]`) and string constant aliases, and read-only global array/struct tables (`const LUT: [4]i32 = [1, 2, 3, 4]`, including nested arrays and structs).
-- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, and `_` must be the last arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
-- Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through).
+- Statements: `let` (initializer required), `var` (zero-initialized if no initializer, except `@shared`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `|=`, `&=`, `^=`, `<<=`, `>>=`), `if / else if / else`, `while`, `loop { ... }`, `for i in lo..hi [by step] [rev] { ... }`, `for [i,] [&]x in seq [rev] { ... }` (over slices `[]T` / `[]const T` and arrays `[N]T`, binding `*const T` for `&x` on `[]const T` and immutable `let`/`const`/temporary arrays), `match expr { pat => { ... }, _ => { ... } }` (braces required on every arm; `expr` is an integer, `bool`, enum or pointer, patterns are distinct constants that fit its type, a pointer matches only `null`, `_` must be the last arm, and a closed enum needs every variant or a `_` arm), `break`, `continue`, `return`, LIFO `defer`, `when ... else when ... else`, and raw `asm { db ... }` / `asm { dw ... }`.
+- Non-void functions are checked for return reachability along all control-flow paths (a `loop` without `break` does not fall through; a `match` over a closed enum always takes one of its arms).
 - `defer` statements run last-in first-out when their scope ends, at a `break` / `continue` that leaves their scope, and at `return`. Two rules fix what a `return` and a deferred statement can see of each other:
   - **U6, the return value is captured first.** `return e` evaluates `e` before any pending `defer` runs. For a scalar that is its value. For an aggregate (struct, union, array or slice) it is a copy of the whole value, taken at the `return`. A deferred statement can therefore neither change the returned value nor invalidate it: after `defer heap_free(p); return *p` the caller gets the contents `*p` had when `return` ran. The pointee of an aggregate return is read (a use-after-free or out-of-bounds read there is an error like any other read), and only the pointers stored inside the value leave with it.
   - **U8, no control flow out of a defer body.** `return` is a compile error anywhere inside a `defer`. `break` and `continue` are compile errors unless they target a loop that starts inside the same `defer` body. The message is `control flow cannot leave a defer body: ...`. This is a static rejection in every tier, including `--memory=off`.
 - Generic function calls infer `[T, ...]` automatically from call arguments whenever all type parameters appear in the parameter list (`swap(&a, &b)`, `vec_push(&v, item)`). Explicit `[T]` remains accepted on any generic call and is required on generic struct types/literals (`Vec[i64]`, `Pair[i64, f64] { ... }`) and return-only generic calls (`zero[i64]()`). Generic instantiations may nest at most 64 deep (`generic instantiation depth limit (64) exceeded`), and errors inside generic instances include `note: in instantiation of ...` chains. Every generic template is also checked once with opaque placeholder types after lowering (including under `--check`) to catch `T`-independent errors even when uninstantiated.
+
+### Enums
+
+```ficsh
+enum Color: u8 { Red, Green = 5, Blue }     // closed: exactly these values
+enum Errno: u16 { Perm = 1, NoEnt, _ }      // open: other u16 values are legal
+
+fn name(c: Color) -> *const u8 {
+    match c {
+        Color.Red => { return "red" }
+        Color.Green, Color.Blue => { return "other" }
+    }
+}
+
+fn decode(byte: u8) -> Color { return byte as Color }   // traps unless 0, 5 or 6
+```
+
+- An enum is a distinct type with the size and alignment of its representation, a built-in integer type (`i64` by default). A variant without a value is one more than the previous variant, starting at 0. Values must fit the representation. Two variants may share a value. An enum needs at least one variant unless it is open.
+- A value of enum type converts implicitly to its representation type only. A variant (`Color.Green`) or a constant of enum type also adapts, like a literal, to any integer type its value fits. Every other conversion needs `as`: an integer to an enum, one enum to another, and the pointer types `*Color` and `*u8` to each other.
+- `==` and `!=` compare two values of the same enum. Comparing two different enums is an error. In arithmetic, ordering, shifts, indexing and `for` ranges an enum counts as its representation, so the result is an integer. Compound assignment to an enum is an error.
+- `x as E` for a closed enum: a constant that is no variant's value is a compile error. A run-time value is checked before it is narrowed, and a value that is no variant's traps with `value is not a variant of its enum`. `--memory=off` and `@no_bounds_check` remove the check, and the result is then undefined.
+- `x as E` for an open enum accepts any value. A constant must fit the representation.
+- A `match` over a closed enum must name every variant value or have a `_` arm. One error lists all missing variants. A forged value (written through a cast pointer, a union or foreign code) traps at such a `match`; without checks the behavior is undefined. A `match` over an open enum without `_` does nothing for a value no arm names.
+- The type is a declaration, not a proof. Zeroed memory holds the value 0 whether or not a variant has it, and the memory auditor and optimizer never assume that a value of enum type is a variant.
 
 ### Embedding binary files
 
@@ -80,7 +105,7 @@ Untaken `when` branches do not open files. Each embed must fit within the first 
 
 ### Const Generics
 
-A generic parameter list may mix type parameters with value parameters declared as `const NAME: Type`, in any order. The type must be an integer type (`i8`..`u64`) or `bool`; anything else is `const generic parameter must have an integer or bool type`.
+A generic parameter list may mix type parameters with value parameters declared as `const NAME: Type`, in any order. The type must be an integer type (`i8`..`u64`), an enum or `bool`; anything else is `const generic parameter must have an integer, bool or enum type`.
 
 ```ficsh
 import std.io
@@ -127,7 +152,7 @@ fn main() -> i64 {
 
 | Mistake | Compile error |
 |---|---|
-| `const P: f32` or `const P: *u8` | `const generic parameter must have an integer or bool type` |
+| `const P: f32` or `const P: *u8` | `const generic parameter must have an integer, bool or enum type` |
 | `VecN[i32, 4.0]` | `float constant cannot be used for const generic parameter` |
 | `VecN[i32, 4294967296]`, `VecN[i32, -1]` (parameter `u32`) | `integer constant out of range for target type` |
 | `VecN[i32, K]` with `const K: i64 = 4`, `VecN[i32, true]`, `Flag[1]` (parameter `bool`) | `const generic argument does not fit parameter type` |
@@ -152,7 +177,7 @@ Declaration attributes:
 | `@abi("c" \| "sysv" \| "win64" \| "aapcs64" \| "darwin_arm64")` | `fn`, `extern fn` | Explicit calling convention |
 | `@link_name("sym")` | `extern fn` | Foreign symbol name in dynamic import table |
 | `@export` | `fn` | Exports a symbol in `.dynsym` (ELF) or `LC_DYLD_EXPORTS_TRIE` (Mach-O), or defines an external symbol in a Windows COFF object |
-| `@no_bounds_check` | `fn` | Disables runtime slice/array bounds-check codegen in the function body |
+| `@no_bounds_check` | `fn` | Disables runtime slice/array bounds-check and enum value-check codegen in the function body |
 | `@allow(mem_...)` | `fn` | Suppresses static memory-auditor diagnostic category (`mem_all`, `mem_leak`, etc.) |
 | `@kernel`, `@kernel(...)` | `fn` | GPU entry point, optionally generic; must return void |
 | `@host`, `@device` | `fn` | Restrict a function to one execution domain |

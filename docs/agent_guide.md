@@ -68,7 +68,8 @@ var g_count: i64 = 0           // global var requires explicit `: Type`
 var g_arr: [4]i64 = [1, 2, 3, 4]
 type Millis = i64
 
-enum Mode { Idle = 0, Run, Stop = 10 } // Mode and Mode.Run are both i64
+enum Mode { Idle = 0, Run, Stop = 10 } // distinct type, represented as i64
+enum Color: u8 { Red, Green, Blue }    // one byte; a trailing `_` makes an enum open (any u8 value is legal)
 
 @packed struct Hdr { tag: u8, id: u32 }
 @align(64) struct Pad { val: i64 }
@@ -83,7 +84,7 @@ fn len_of[T, const N: u32](a: [N]T) -> u32 { return N }   // N inferred from the
 ```
 
 - **Const generics (`const N: u32` in a generic list):**
-  - The parameter type must be an integer type or `bool` (floats, pointers, and structs are `const generic parameter must have an integer or bool type`). Const and type parameters mix in any order, share the limit of 8, and an explicit argument list must name all of them in declaration order (`VecN[i32, 4]`, `sum_n[i32, 4](&a)`; `VecN[i32]` is `wrong number of generic type arguments for struct`).
+  - The parameter type must be an integer type, an enum or `bool` (floats, pointers, and structs are `const generic parameter must have an integer, bool or enum type`). Const and type parameters mix in any order, share the limit of 8, and an explicit argument list must name all of them in declaration order (`VecN[i32, 4]`, `sum_n[i32, 4](&a)`; `VecN[i32]` is `wrong number of generic type arguments for struct`).
   - Inside the declaration `N` is a compile-time value of its declared type, usable as an expression (`while i < N`, `if B {`) and in array lengths (`[N]T`, `[N * 2]T`). It has exactly that type: `var i: i64` compared with a `u32` `N` is a type mismatch, and `return N` from an `i64` function needs `N as i64`.
   - Explicit arguments are constant expressions: literals, `sizeof(...)`, arithmetic, top-level `const` values. They must fit the parameter type (`VecN[i32, -1]` for `u32`: `integer constant out of range for target type`), a typed `const K: i64` does not fit a `u32` parameter (`const generic argument does not fit parameter type`), floats are `float constant cannot be used for const generic parameter`, and a local variable is `local variable is not a compile-time constant`.
   - Infer `N` from an array passed by value to `[N]T` or a generic struct argument (`fn first[T, const N: u32](v: *const VecN[T, N])` called as `first(&v)` with `v: VecN[i32, 4]`). Slice lengths are runtime values, and `&arr` is `*T` rather than `*[N]T`, so neither supplies `N`. Return-only calls need explicit arguments (`mk[i64, 5]()`); two arrays of different lengths for one `N` conflict.
@@ -94,7 +95,8 @@ fn len_of[T, const N: u32](a: [N]T) -> u32 { return N }   // N inferred from the
 - `for` loops:
   - Range: `for i in lo..hi [by step] [rev] { ... }` (`i: i64`, half-open `[lo, hi)`, positive `step`, `rev` visits the exact reverse sequence).
   - Collection (`[]T`, `[]const T`, or `[N]T`): `for x in seq [rev] { ... }`, `for &x in seq [rev] { ... }`, `for i, x in seq [rev] { ... }`, `for i, &x in seq [rev] { ... }`. On `[]const T` or immutable `let`/`const`/temporary arrays, `&x` binds `*const T`. To iterate a string literal, slice it explicitly: `for ch in "hi"[..] { ... }`.
-- `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: the matched value is an integer, `bool`, enum or pointer (a pointer matches only `null`); patterns are constants of that type, braces are required on every arm, no fallthrough. Compile errors: two patterns with the same value, a pattern outside the value's type (`300` or `-1` for a `u8`), and any arm after `_`.
+- `match x { Enum.A => { ... } 2, 3 => { ... } _ => { ... } }`: the matched value is an integer, `bool`, enum or pointer (a pointer matches only `null`); patterns are constants of that type, braces are required on every arm, no fallthrough. Compile errors: two patterns with the same value, a pattern outside the value's type (`300` or `-1` for a `u8`), any arm after `_`, and a closed enum whose variants are not all covered when there is no `_` arm. If every arm of an exhaustive enum `match` returns, no `return` is needed after it.
+- Enums are nominal: `let m: Mode = 1` is an error, write `1 as Mode` (a constant that is no variant is a compile error, a run-time value traps; `--memory=off` does not check). An enum converts implicitly to its representation type only (`let n: i64 = mode`); a variant constant also adapts to any integer type it fits. Different enums do not compare or assign. Arithmetic gives an integer, so write `m = (m + 1) as Mode`; `m += 1` is an error.
 - `defer`: runs LIFO on block exit, `break`/`continue` (for defers in the loop body), and `return`. `return e` evaluates `e` first, copying an aggregate value (struct, union, array, slice) out before any defer runs, so `defer heap_free(p); return *p` returns the contents `*p` had at the `return`. `return`, and a `break`/`continue` aimed at a loop outside the defer body, are compile errors inside a `defer` (`control flow cannot leave a defer body`); a loop that starts inside the defer body may use its own `break`/`continue`.
 - Non-void functions must return on all reachable CFG paths (compile error otherwise).
 
