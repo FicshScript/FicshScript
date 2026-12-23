@@ -14,7 +14,7 @@ usage: check_cases.py <ficshc> <repo_root> <cases_dir>
 A case is one program. Its leading `//` lines (after the license header) hold the expectations, one per line:
   rc: <n>              exit code of `ficshc --check` (0 or 1)
   error: <line>: <t>   one expected error (repeatable, in output order): the line, and a substring of the message
-  note: <text>         one expected note line, in order, over all the errors (repeatable); a substring
+  note: <text>         one expected "in ..." note line, in order, over all the errors (repeatable); a substring
   notes: skip          do not compare the notes (the long chains of the depth-limit error)
   layout: subset       with another placeholder layout the errors found may only be fewer (a statement whose
                        validity depends on the size of T ends the body), never different; the default is equal
@@ -60,7 +60,7 @@ def split_diag(stderr):
         m = re.match(r"ficshc error \[[^:\]]+:(\d+):\d+\]: (.*)$", ln)
         if m:
             errors.append((int(m.group(1)), re.sub(r" \(near '.*'\)$", "", m.group(2))))
-        elif ln.startswith("note: "):
+        elif ln.startswith("note: in "):
             notes.append(ln)
         elif ln.startswith("archetype check: "):
             report.append(ln)

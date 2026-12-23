@@ -39,6 +39,9 @@ fail() {
     exit 1
 }
 
+# $TMP/head: the text errors without the source lines and details under them.
+headings() { grep -E '^ficshc|^note: in ' "$TMP/err" > "$TMP/head"; }
+
 # Run ficshc --check --diagnostics=json and assert exit code ($1), saving stdout/stderr.
 run_check_json() {
     want_rc="$1"; shift
@@ -504,8 +507,9 @@ set +e
 "$FICSHC" --check --max-errors=1 "$TMP/multi.fsc" > "$TMP/out" 2> "$TMP/err"
 rc=$?
 set -e
+headings
 [ "$rc" -eq 1 ] || fail "max-errors=1: expected exit 1, got $rc"
-[ "$(wc -l < "$TMP/err")" -eq 1 ] || fail "max-errors=1: expected exactly one diagnostic line"
+[ "$(wc -l < "$TMP/head")" -eq 1 ] || fail "max-errors=1: expected exactly one diagnostic line"
 grep -q 'multi.fsc:1:24\]: undefined identifier (near .nope1.)' "$TMP/err" || fail "max-errors=1: wrong first error"
 run_check_json 1 --max-errors=1 "$TMP/multi.fsc"
 assert_json "max_errors_1" '
@@ -623,11 +627,12 @@ set +e
 "$FICSHC" --check "$TMP/inst_notes.fsc" > "$TMP/out" 2> "$TMP/err"
 rc=$?
 set -e
+headings
 [ "$rc" -eq 1 ] || fail "inst_notes text: expected exit 1, got $rc"
-[ "$(wc -l < "$TMP/err")" -eq 3 ] || fail "inst_notes text: expected 3 stderr lines"
-sed -n 1p "$TMP/err" | grep -q 'inst_notes.fsc:3:14\]: unknown struct field (near .nofield.)$' || fail "inst_notes text: error line changed"
-sed -n 2p "$TMP/err" | grep -q '^note: in instantiation of inner\[Pt\] requested at .*inst_notes.fsc:6$' || fail "inst_notes text: first note"
-sed -n 3p "$TMP/err" | grep -q '^note: in instantiation of outer\[Pt\] requested at .*inst_notes.fsc:11$' || fail "inst_notes text: second note"
+[ "$(wc -l < "$TMP/head")" -eq 3 ] || fail "inst_notes text: expected 3 stderr lines"
+sed -n 1p "$TMP/head" | grep -q 'inst_notes.fsc:3:14\]: unknown struct field (near .nofield.)$' || fail "inst_notes text: error line changed"
+sed -n 2p "$TMP/head" | grep -q '^note: in instantiation of inner\[Pt\] requested at .*inst_notes.fsc:6$' || fail "inst_notes text: first note"
+sed -n 3p "$TMP/head" | grep -q '^note: in instantiation of outer\[Pt\] requested at .*inst_notes.fsc:11$' || fail "inst_notes text: second note"
 
 # Errors outside any instance carry no notes and no "instantiations" field.
 run_check_json 1 "$TMP/undef_ident.fsc"
@@ -684,8 +689,9 @@ assert [(i["name"], i["line"]) for i in diags[2]["instantiations"]] == [("wrap[i
 set +e
 "$FICSHC" --check "$TMP/inst_multi.fsc" > "$TMP/out" 2> "$TMP/err"
 set -e
-[ "$(grep -c '^note: ' "$TMP/err")" -eq 2 ] || fail "inst_multi text: expected exactly 2 notes"
-sed -n 4p "$TMP/err" | grep -q '^note: in instantiation of wrap\[i64\] requested at .*inst_multi.fsc:3$' || fail "inst_multi text: notes must follow the instance error"
+headings
+[ "$(grep -c '^note: ' "$TMP/head")" -eq 2 ] || fail "inst_multi text: expected exactly 2 notes"
+sed -n 4p "$TMP/head" | grep -q '^note: in instantiation of wrap\[i64\] requested at .*inst_multi.fsc:3$' || fail "inst_multi text: notes must follow the instance error"
 
 # A `defer` body is replayed inside the instance at every exit: an error in it carries the instance's chain, once
 # however many exits replay it, and an instance requested from a replayed defer body is parented by the instance
@@ -809,10 +815,11 @@ set +e
 "$FICSHC" --check "$TMP/arch_unused.fsc" > "$TMP/out" 2> "$TMP/err"
 rc=$?
 set -e
+headings
 [ "$rc" -eq 1 ] || fail "arch_unused text: expected exit 1, got $rc"
-[ "$(wc -l < "$TMP/err")" -eq 2 ] || fail "arch_unused text: expected 2 stderr lines"
-sed -n 1p "$TMP/err" | grep -q 'arch_unused.fsc:4:16\]: undefined identifier (near .nope_name.)$' || fail "arch_unused text: error line"
-sed -n 2p "$TMP/err" | grep -q '^note: in generic template broken\[T\], checked with placeholder types, declared at .*arch_unused.fsc:2$' || fail "arch_unused text: note"
+[ "$(wc -l < "$TMP/head")" -eq 2 ] || fail "arch_unused text: expected 2 stderr lines"
+sed -n 1p "$TMP/head" | grep -q 'arch_unused.fsc:4:16\]: undefined identifier (near .nope_name.)$' || fail "arch_unused text: error line"
+sed -n 2p "$TMP/head" | grep -q '^note: in generic template broken\[T\], checked with placeholder types, declared at .*arch_unused.fsc:2$' || fail "arch_unused text: note"
 # No output file when the check fails, in a plain compile.
 rm -f "$TMP/arch_unused.bin"
 set +e
@@ -843,9 +850,10 @@ assert [(i["name"], i["line"], i.get("placeholder", False)) for i in ins] == [("
 set +e
 "$FICSHC" --check "$TMP/arch_chain.fsc" > "$TMP/out" 2> "$TMP/err"
 set -e
-sed -n 2p "$TMP/err" | grep -q '^note: in instantiation of leaf\[T\] requested at .*arch_chain.fsc:2$' || fail "arch_chain text: first note"
-sed -n 3p "$TMP/err" | grep -q '^note: in instantiation of mid\[T\] requested at .*arch_chain.fsc:1$' || fail "arch_chain text: second note"
-sed -n 4p "$TMP/err" | grep -q '^note: in generic template top\[T\], checked with placeholder types, declared at .*arch_chain.fsc:1$' || fail "arch_chain text: placeholder note"
+headings
+sed -n 2p "$TMP/head" | grep -q '^note: in instantiation of leaf\[T\] requested at .*arch_chain.fsc:2$' || fail "arch_chain text: first note"
+sed -n 3p "$TMP/head" | grep -q '^note: in instantiation of mid\[T\] requested at .*arch_chain.fsc:1$' || fail "arch_chain text: second note"
+sed -n 4p "$TMP/head" | grep -q '^note: in generic template top\[T\], checked with placeholder types, declared at .*arch_chain.fsc:1$' || fail "arch_chain text: placeholder note"
 
 # T-dependent code is not an error: arithmetic, a comparison and a field through T in templates that no instance
 # reaches, and the same templates used with types for which they work.
