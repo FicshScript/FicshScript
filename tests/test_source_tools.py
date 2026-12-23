@@ -123,6 +123,61 @@ fn bump(a: i64) -> i64 {
     assert "y" not in {r["name"] for r in records("completion", shadow, "7:5")}
 
 
+def repair():
+    Path("fix").mkdir()
+    os.chdir("fix")
+    Path("lib.fsc").write_text("// try\nfn g(try: i64) -> i64 { return try }\nfn try_() { }\n")
+    main = """import lib
+fn f[T](x: T) -> i64 { return 1 }
+fn show(a: []const u8, w: u64) -> i64 { return a.len + (w as i64) }
+fn main() -> i64 {
+    let a: i32 = 3
+    let b = show("try", 7u32)
+    io_println("hi")
+    heap_free(heap_alloc(3))
+    return g(a) + b + f(a) - 14
+}
+"""
+    Path("main.fsc").write_text(main)
+    lib = Path("lib.fsc").read_text()
+    p = tool("fix", "main.fsc")
+    assert "7 edits found" in p.stderr and "No errors left" in p.stderr and "+import std.io" in p.stdout, p.stderr
+    assert Path("main.fsc").read_text() == main and Path("lib.fsc").read_text() == lib
+    assert tool("fix", "main.fsc", "--apply").stdout == p.stdout
+    assert Path("lib.fsc").read_text() == "// try\nfn g(try__: i64) -> i64 { return try__ }\nfn try_() { }\n"
+    text = Path("main.fsc").read_text()
+    assert text.startswith("import lib\nimport std.io\nimport std.mem\n") and 'show("try"[..], 7u32 as u64)' in text and "g(a as i64)" in text
+    run(CC, "main.fsc", "-o", "out")
+    run("./out")
+    assert "nothing to edit" in tool("fix", "main.fsc").stderr
+
+    # Left alone, and still reported: (program, part of the message)
+    for text, want in [
+        # The cast widens for this T only.
+        ("fn f[T](x: T) -> i64 { return x }\nfn main() -> i64 { return f(1i32) }", "write 'x as i64'"),
+        ("fn f(x: i64) -> i32 { return x }\nfn main() -> i64 { return 0 }", "write 'x as i32'"),
+        ("import std.sync\nimport std.os\nfn main() -> i64 { os_write(1, \"a\", 1); return 0 }", "@must_use"),
+        ("enum R { Ok(i64), Err(i64) }\nfn r() -> R { return R.Ok(1) }\nfn try() -> R { let a = try r()\n return R.Ok(a) }\n"
+         "fn main() -> i64 { return 0 }", "main.fsc:3: 'try' may be the keyword here"),
+        ('extern "c" fn try(a: i64) -> i64\nfn main() -> i64 { return 0 }', "main.fsc:1: other libraries know this function as 'try'"),
+        ("@export @inline(never) fn try(a: i64) -> i64 { return a }\nfn main() -> i64 { return 0 }", "main.fsc:1: other libraries know"),
+        ("fn t(loop: i64) { }\nfn main() -> i64 { return 0 }", "'loop' is a reserved word"),
+    ]:
+        Path("main.fsc").write_text(text)
+        p = tool("fix", "main.fsc", "--apply", fail=True)
+        assert want in p.stderr and "nothing to edit. 1 error left" in p.stderr, (text, p.stderr)
+        assert Path("main.fsc").read_text() == text and not p.stdout
+
+    # A partial repair says what is left.
+    Path("main.fsc").write_text('fn main() -> i64 { io_println("a"); return nope }\n')
+    p = tool("fix", "main.fsc", fail=True)
+    assert "1 edit found" in p.stderr and "1 error left after them" in p.stderr and "main.fsc:2:44: undefined identifier" in p.stderr, p.stderr
+    os.rename("main.fsc", "real.fsc")
+    os.symlink("real.fsc", "main.fsc")
+    assert "linked file" in tool("fix", "main.fsc", "--apply", fail=True).stderr
+    os.chdir("..")
+
+
 def cache():
     root = Path("cache.fsc")
     Path("inc").mkdir()
@@ -208,6 +263,7 @@ if __name__ == "__main__":
         os.chdir(temp)
         frontend()
         queries()
+        repair()
         cache()
         debug()
-    print("  ok: recovery, generic bounds, cleanup replay, queries, rename, cache invalidation and DWARF")
+    print("  ok: recovery, generic bounds, cleanup replay, queries, rename, repairs, cache invalidation and DWARF")
