@@ -5,6 +5,9 @@
 ### Windows x86-64 COFF objects
 - Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
 
+### GPU
+- `@f16_to_f32` takes fewer instructions on Vulkan. The results keep the same bits, including subnormals and NaN payloads.
+
 ### SIMD and AVX2
 - Added `f64x4` and expanded AVX2 codec and DSP intrinsics for x86-64-v3 targets, including conversions, shuffles, gathers and fused multiply operations.
 - Fixed 256-bit argument and return handling across calls. Added C interoperability tests for System V AMD64 and Windows x64, including Windows unwind checks.
