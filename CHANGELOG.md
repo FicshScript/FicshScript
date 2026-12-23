@@ -1,57 +1,79 @@
 # Changelog
 
-## Unreleased
+## 26.3.4.0 (2026-12-23)
 
-Some programs need small changes. [Porting and Upgrading](docs/porting.md#upgrade-from-26331) shows each one before and after. `python3 tools/ficsh.py fix main.fsc` makes the mechanical ones.
+Rebuild programs that were built with an earlier release: this one fixes wrong results from loops at `-O2`, the default level.
 
-### Language
-- **Results that report a failure must be used (breaking).** Dropping the result of a function marked `@must_use` is a compile error. `std` marks functions such as `thread_join`, `chan_send`, `map_put` and `os_write`. Write `let _ = f()` to ignore a result.
-- **Enums are distinct types (breaking).** A number or another enum needs a variant or an `as` cast. A run-time cast checks that the value is a variant. End the list with `_` for an open enum, which accepts any value. `enum Name: u8` sets the representation.
-- **`match` checks its patterns (breaking).** A `match` on an enum must cover every variant or have a `_` arm. Repeated, unreachable and out-of-range patterns are errors.
+### Breaking Changes
+Some programs need small edits. They affect few programs and are quick to make, so this is a minor release. [Porting and Upgrading](docs/porting.md#upgrade-from-26331) shows each change before and after. In the source tree, `python3 tools/ficsh.py fix main.fsc` previews the mechanical edits and `--apply` writes them.
+
+| Change | What to write |
+|---|---|
+| Dropping a result that reports a failure is an error, for example from `thread_join`, `chan_send`, `map_put` or `os_write` | Check it, or `let _ = f()` |
+| `io_write_all` returns a status that must be used | Check it, or `let _ = io_write_all(...)` |
+| Enums are distinct types: a number or another enum is no longer accepted | `Mode.On`, or `n as Mode` |
+| An enum that holds flags or unknown values must be open | End its list with `_` |
+| A `match` on an enum must cover every variant | Add the arms, or `_ => { ... }` |
+| Repeated, unreachable and out-of-range `match` patterns are errors | Remove them |
+| Repeated variant names, and casts between a struct and a number, are errors | Rename the variant, use a field |
+| Keywords cannot be used as names. `try` and `errdefer` are new keywords | Choose another name |
+| Using a slice or pointer into a buffer that was certainly freed or moved is an error | Take the slice again |
+
+Three changes alter programs that still compile:
+- A run-time cast to an enum stops the program if the value is no variant, unless the enum is open, or `@no_bounds_check` or `--memory=off` is used.
+- Generic unions are laid out as unions, so their size and field offsets can differ.
+- The `main` of the file on the command line runs, even if an imported module also has one.
+
+### Language & Frontend
+- **Enums are distinct types.** A variant still converts to an integer without a cast. `enum Name: u8` sets the representation, and `_` at the end of the list makes an open enum that accepts any value.
 - **Enums with values.** Variants can carry values: `enum Shape { Circle(f64), Rect(f64, f64), Empty }`. `match` takes them apart. They can be generic, and an enum such as `enum Opt[T] { Some(T), None }` over a pointer is stored as that pointer.
 - **Errors.** `try f()` takes the value of an `Ok` or returns the `Err` to the caller. `errdefer` runs only when a function fails. `@status(ok: 0)` states which return codes mean success, for `errdefer` and for the memory auditor.
-- Casts between a struct and a number and repeated variant names are errors (breaking). Generic unions are laid out as unions; before, each field had its own space.
+- **Required results.** Mark your own functions `@must_use` to make dropping their result an error.
+- **Generic unions.** Fields of a generic union share their storage. Before, each field had its own space.
+- **Imported `main` fix.** When an imported module had a `main`, that one ran instead of the program's own, without a message. An imported `main` is now used only if no file on the command line has one. All releases at least since 26.2.1.3 are affected.
 
-### Memory audit
-- **Stale slices.** Using a slice or pointer into a buffer after a call that certainly freed or moved it is an error (breaking). After a call that may have done so, such as `vec_push`, it is a warning.
+### Standard Library
+- **`std.result`.** Added `enum Res[T, E] { Ok(T), Err(E) }` for new functions that can fail. Existing `std` functions keep their return codes.
+- **Write errors.** `io_write_all` returns `0` or a negative error. Before, a full disk or closed pipe went unnoticed.
+- **Marked functions.** The [full list](docs/stdlib.md#results-that-must-be-used) names every `std` function whose result must be used.
+
+### Diagnostics & Source Tools
+- **Clearer errors.** Errors show the source line with the place marked and say what to do: the expected and the found type with the cast to write, the declaration of a function called with the wrong arguments, the fields or variants that exist, the import a name needs, and similar names. Common constructs from C, Rust, Go, Zig and Python (`x++`, `a ? b : c`, `let mut`, `p->x`, `v.push(3)`, `switch`) get the FicshScript form.
+- **Memory reports.** Memory checker reports show the file, the line and the allocation or free they refer to.
+- **Fix command.** `python3 tools/ficsh.py fix main.fsc` previews safe edits for a whole program, and `--apply` writes them. See [Repair a program](docs/source_tools.md#repair-a-program).
+- **JSON.** Diagnostics gain `expected`, `found`, `note`, `help`, and `fix`, an edit that is safe to apply. Existing fields and messages are unchanged.
+
+### Memory Audit
+- **Stale slices.** Using a slice or pointer into a buffer after a call that certainly freed or moved it is an error. After a call that may have done so, such as `vec_push`, it is a warning.
 - **Stale facts fix.** After a callee replaced the buffer behind a field, the auditor kept what it knew about the old one and could leave out a check that was needed. Earlier releases are affected.
 - **Null check fix.** When a helper stored an unchecked `heap_alloc` result in a field of its argument, the caller could lose its null check on that field, so a failed allocation crashed with a segmentation fault instead of a null trap. The check is now left out only if the helper itself has already used the memory on every path. Earlier releases are affected.
 - **Ownership across calls.** The auditor tracks every allocation a call makes, not only the first, and knows that memory belongs to the caller only if the call succeeded. A helper that frees or allocates only under a condition no longer causes a definite error in its callers; if the auditor cannot decide, it warns.
 
-### Diagnostics
-- Errors show the source line with the place marked, and say what to do about it: the expected and the found type with the cast to write, the declaration of a function called with the wrong arguments, the fields or variants that exist, the import a name needs, and similar names. Common constructs from C, Rust, Go, Zig and Python (`x++`, `a ? b : c`, `let mut`, `p->x`, `v.push(3)`, `switch`) get the FicshScript form.
-- Memory checker reports show the file, the line and the allocation or free they refer to.
-- JSON diagnostics gain `expected`, `found`, `note`, `help`, and `fix`, an edit that is safe to apply. Existing fields and messages are unchanged.
-- `python3 tools/ficsh.py fix main.fsc` previews these edits for a whole program, and `--apply` writes them. See [Repair a program](docs/source_tools.md#repair-a-program).
-- **Reserved words (breaking).** Naming a function, variable, parameter, field, variant, type or import alias after a keyword is an error at the declaration. Before, some of these compiled and failed at the first use. `try` and `errdefer` are new keywords.
-
-### Standard library
-- Added `std.result` with `enum Res[T, E] { Ok(T), Err(E) }`, for new functions that can fail. Existing `std` functions keep their return codes.
-- **`io_write_all` reports failure (breaking).** It returns `0` or a negative error and must be checked. Before, a full disk or closed pipe went unnoticed. Write `let _ = io_write_all(...)` where the outcome does not matter.
-
-### Optimizer
-- **Wrong results from loops at `-O2` and `-O3`.** Correct programs could silently print or store wrong values. `-O2` is the default level. No case was found at `-O0`, `-O1`, `-Os` or `-Oz`. Rebuild programs that were built with an affected release.
+### Optimizer & Code Generation
+- **Wrong results from loops at `-O2` and `-O3`.** Correct programs could silently print or store wrong values. No case was found at `-O0`, `-O1`, `-Os` or `-Oz`.
   - A counter kept across nested loops but mentioned only in the inner one could start again from its old value in each pass of the outer loop: `for p in parts { for i in 0..str_len(p) { out[n] = p[i]; n += 1 } }`. `--memory=strict`, `provenance` and `full` in 26.3.3.0 and 26.3.3.1.
   - A parameter that a loop changes and that is used only inside the loop could be read uninitialized. In every memory mode, `fast` and `off` included, for loops with a short constant trip count (since 26.1.3.2). In `verified`, `strict`, `provenance` and `full` also for loops with a masked index such as `t[p & 15]` (since 26.1.2.0).
   - A vectorized or jammed loop could miss that its buffers overlap when its counter did not start at the constant written nearest above it, for example after `if c { i = 0 }` or when an outer loop sets the counter back below 0. In every memory mode, in all releases at least since 26.2.1.3.
 - **Hoisted range checks at `-O2` and `-O3`.** For the same kind of counter, the check that `verified`, `strict`, `provenance` and `full` make once before a loop covered the wrong elements. It could miss an access out of bounds or stop a correct program. Since 26.2.1.0.
+- **AVX2.** Added `f64x4` and expanded AVX2 codec and DSP intrinsics for x86-64-v3 targets, including conversions, shuffles, gathers and fused multiply operations.
+- **256-bit calls.** Fixed 256-bit argument and return handling across calls on System V AMD64 and Windows x64.
+- **Windows x86-64 COFF objects.** `--emit=obj` with `--target=x86_64-windows` writes a relocatable COFF object with x64 unwind records for an external linker. The default output name is `a.obj`. The object needs no `main`. Combining it with `--shared` or `--gpu-emit-only` is rejected.
 
-### Program entry
-- **An imported `main` no longer replaces the program's own.** When an imported module had a `main`, that one ran instead, without a message. The `main` of the file on the command line now wins. An imported `main` is still used if no file on the command line has one. All releases at least since 26.2.1.3 are affected.
+### GPU Compute & Graphics
+- **Metal.** `--gpu=metal` compiles kernels to Metal Shading Language 3.2 and `--gpu=metal:4.1` to 4.1. On macOS, `std.gpu` launches them through the new `std.metal_rt` without an SDK. It is opt-in: the default and `--gpu=auto` still emit Vulkan 1.4 only. See the [Metal backend](docs/metal_backend.md) for the supported subset.
+- **Graphics stages on Metal.** Added `@vertex`, `@fragment`, `@mesh` and `@object` functions with varyings, textures, samplers, depth and multiple render targets. Other backends reject them.
+- **Metal test coverage.** Metal 3.2 compute, `std.gpu` launches and offscreen rendering passed on a virtual Apple GPU in CI. Mesh and object stages and Metal 4.1 are checked offline only. No physical Apple GPU was tested.
+- **Vulkan batches.** `gpu_batch_begin` and `gpu_batch_end` record asynchronous launches into one submission. Between `gpu_batch_unordered_begin` and `gpu_batch_unordered_end`, independent launches can overlap. One barrier follows the group. See [Batches](docs/gpu.md#batches).
+- **Vulkan queues.** `FICSH_GPU_COMPUTE_QUEUE=1` prefers a compute-only queue. `FICSH_GPU_QUEUE_PRIORITY=low|medium|high|realtime` requests a global priority and falls back to the default if the driver refuses it.
+- **Cooperative matrices.** Added the per-subgroup `@mma_*` intrinsics for Vulkan, which load, multiply, scale and store tiles held in numbered slots.
+- **SPIR-V output.** Aligned 16-byte vectors in shared memory are read and written as one `uvec4`. Accesses are marked `NonPrivate` only in kernels that order global memory. `@f16_to_f32` takes fewer instructions and keeps the same bits, including subnormals and NaN payloads.
+- **SIMD address spaces.** Vector loads and stores in kernels keep the address space of their pointer.
 
-### Windows x86-64 COFF objects
-- Added `--emit=obj` for `--target=x86_64-windows` to write a relocatable COFF object in AMD64 machine format. The default output name is `a.obj` when no `-o` path is given. The object needs no `main` function and leaves linking to an external linker. Explicit `--shared` and `--gpu-emit-only` combinations are rejected.
-
-### GPU
-- Added `gpu_batch_unordered_begin` and `gpu_batch_unordered_end` to `std.gpu`. Launches between them in a Vulkan batch are recorded without barriers in between, so independent kernels can overlap. One barrier follows the group.
-- `@f16_to_f32` takes fewer instructions on Vulkan. The results keep the same bits, including subnormals and NaN payloads.
-
-### SIMD and AVX2
-- Added `f64x4` and expanded AVX2 codec and DSP intrinsics for x86-64-v3 targets, including conversions, shuffles, gathers and fused multiply operations.
-- Fixed 256-bit argument and return handling across calls. Added C interoperability tests for System V AMD64 and Windows x64, including Windows unwind checks.
-
-### S6 sampling
-- Interleaved benchmark samples across memory modes, checked their results for consistency and pinned benchmarks to an allowed CPU where supported. Raised the local self-host compile limit to 1,600 ms.
+### Tests & Documentation
+- Added the [Porting and Upgrading](docs/porting.md) guide for earlier FicshScript, C, Rust and Zig. The tests compile every example in it.
+- Added regression tests and generators for enums, `match`, `try`, `errdefer`, `@must_use`, stale slices, ownership across calls, suggested edits, values kept across loops and imported `main` functions.
+- Added C interoperability tests for System V AMD64 and Windows x64, including Windows unwind checks, and a Metal verifier, simulator and macOS CI.
+- The offline GPU suite runs its scripts in parallel. The self-compile overhead check interleaves its samples across memory modes and allows 1,600 ms locally.
 
 ## 26.3.3.1 (2026-12-18)
 
