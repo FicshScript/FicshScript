@@ -421,7 +421,7 @@ In JSON the details are separate fields:
 | `relatedFile`, `relatedLine` | Where the function named in `note` is declared. |
 | `fix` | An edit that keeps the meaning of the program: replace `line:col` to `endLine:endCol` (end exclusive, columns count bytes) with `text`. |
 
-`fix` is present only when the edit cannot lose information, for example a missing import, a cast to a wider type or `[..]` after a string. A narrowing cast is suggested in `help` but never in `fix`, because you must decide whether the value fits.
+`fix` is present only when the edit cannot lose information, for example a missing import, a cast to a wider type or `[..]` after a string. A narrowing cast is suggested in `help` but never in `fix`, because you must decide whether the value fits. An error inside one instance of a generic function has no `fix`, because the cast could truncate for another type. `python3 tools/ficsh.py fix main.fsc` [applies all of them](source_tools.md#repair-a-program).
 
 ### Source queries, incremental builds and debugging
 

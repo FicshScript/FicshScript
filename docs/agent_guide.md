@@ -484,7 +484,7 @@ ficshc -O2 --memory=verified --mem-report=missed app.fsc -o app
 ficshc -O2 --dump-ir=post app.fsc -o app 2>ir.txt
 ```
 
-Fix errors from the JSON fields rather than from `message` alone: `expected` and `found` are the two types (left and right operand for an operator), `help` says what to write, `note` lists the declaration, fields or variants. Apply `fix` as it is (replace `line:col`..`endLine:endCol` with `text`); it never narrows a value. If there is only `help` with a narrowing cast, check that the value fits first. A failed statement can hide later ones in the same function, so check again after each round.
+Fix errors from the JSON fields rather than from `message` alone: `expected` and `found` are the two types (left and right operand for an operator), `help` says what to write, `note` lists the declaration, fields or variants. Apply `fix` as it is (replace `line:col`..`endLine:endCol` with `text`); it never narrows a value. If there is only `help` with a narrowing cast, check that the value fits first. A failed statement can hide later ones in the same function, so check again after each round. `python3 tools/ficsh.py fix main.fsc --apply` does these rounds for all `fix` edits and prints the errors that are left; run it first after an upgrade.
 
 Exit codes:
 - `ficshc` returns `0` on success, `1` on compile/CLI error, `70` on an internal GPU compiler error (`gpu_ice`).

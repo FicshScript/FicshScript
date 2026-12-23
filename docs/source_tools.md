@@ -52,6 +52,24 @@ The first command previews a unified diff. The second repeats validation and wri
 
 The helper rechecks the edited program and compares recorded references and declarations after adjusting byte columns. It rejects a change that silently captures a different binding even when both versions compile. It refuses linked files, ambiguous selections and the `main` entry point. File replacement is atomic per file, with best-effort rollback on a later write failure. Review the diff and check other targets, public APIs and inactive branches separately. A rename only covers the selected root and configuration.
 
+## Repair a program
+
+```sh
+python3 tools/ficsh.py fix main.fsc
+python3 tools/ficsh.py fix main.fsc --apply
+```
+
+The first command previews a unified diff of the repairs that keep the meaning of the program. The second writes them. The helper makes an edit, checks the program again with the edited copies, and repeats until the compiler suggests nothing more. The errors that are left go to stderr with their notes and help, and the exit code is 1 if there are any. Their positions refer to the edited files.
+
+| Error | Edit |
+|---|---|
+| A name from a module the file does not import | Adds the `import` |
+| `[]const u8` expected, found a string literal; slice expected, found an array | Adds `[..]` |
+| A wider number expected | Adds the cast, such as `x as i64` |
+| `try` or `errdefer` used as a name, which earlier releases allowed | Renames it to `try_` in every loaded file of the project |
+
+Everything else is your decision, so the helper only reports it: a narrowing cast, a dropped `@must_use` result, a `match` without all variants, any error in one instance of a generic function. A keyword is not renamed if a file also seems to use it as one, or if the name belongs to an `extern` or `@export` function. Files in `std/` and linked files are never changed. Only files the root loads for the selected target are seen: repeat the command for other roots and targets.
+
 ## Reuse work across runs
 
 ```sh
