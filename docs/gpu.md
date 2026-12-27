@@ -583,7 +583,7 @@ python3 tools/verify_nv_cubin.py --ptx art/saxpy.ptx
 Selected `-O2` report lines for this source at `e614d16`:
 
 ```text
-[gpu-opt] fn saxpy folded=0 strred=3 cse=9 licm=0 dce=15 unrolled=0 coal_ok=3 coal_strided=0 coal_irreg=0 lds_bank_warn=0
+[gpu-opt] fn saxpy folded=0 strred=3 cse=9 licm=0 dce=15 unrolled=0 coal_ok=3 coal_strided=0 coal_irreg=0 lds_bank_warn=0 ray_any=0
 [gpu-be] fn saxpy arch=gfx1101 vgprs=24 sgprs=16 lds=0 scratch=0 spills=0 coalesced=0 est_occ=16 vgpr_cap=256 max_wg=256
 [gpu-nv] sm_89 kernel=saxpy regs=21 reg_cap=255 max_wg=256 smem=0 local=0 code=2816
 ```

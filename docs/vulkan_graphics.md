@@ -243,6 +243,12 @@ distances. Iterate `while @ray_query_proceed() {}` and check
 in XY. This path treats triangles as opaque and has one query per invocation.
 Use a ray pipeline for procedural intersections.
 
+For shadow rays, read only `@ray_query_hit()` and keep the proceed loop empty.
+From `-O1` the compiler then ends the search at the first triangle, because any
+hit gives the same answer. Reading a distance, ID or barycentrics on any path
+before the next `@ray_query_begin` keeps the closest-hit search. `ray_any` in
+`--debug-gpu=report` counts the queries that stop early.
+
 **Ray pipelines.** Start with a zeroed `GfxPipelineDesc`. Supply `raygen`,
 `miss` and `closest_hit` via `@gfx_shader`. Optional fields are `any_hit`,
 `intersection` for AABBs and `callable`. `recursion` defaults to one.

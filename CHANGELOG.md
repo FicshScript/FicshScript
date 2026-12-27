@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Ray queries that read only `@ray_query_hit()`, such as shadow rays, now stop at the first triangle from `-O1`. No source change is needed. See [Ray tracing](docs/vulkan_graphics.md#ray-tracing).
+
 ## 26.3.4.1 (2026-12-27)
 
 ### Vulkan graphics
