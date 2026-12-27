@@ -1,13 +1,14 @@
 # Changelog
 
-## Unreleased
+## 26.3.4.1 (2026-12-27)
 
 ### Vulkan graphics
 
 - Compile `@vertex` and `@fragment` to embedded SPIR-V for explicitly selected Vulkan 1.0–1.4 targets. The default remains Vulkan 1.4. Vulkan 1.3 and 1.4 also support task and mesh, triangle tessellation and geometry on capable devices.
 - Use [`std.gfx`](docs/vulkan_graphics.md) with `std.gpu` buffers and tickets for offscreen rendering, texture sampling, recorded compute, indirect draws, depth/stencil, multisampling, device queries and presentation. Linux XCB and Wayland have live presentation coverage.
 - Add [ray queries and six ray stages](docs/vulkan_graphics.md#ray-tracing), triangle and AABB builds and refits, variable-size sampled-image tables, integer storage, compressed texture uploads, multiple vertex streams and optional dedicated compute and presentation fences.
-- Try the [shadowed scene](examples/vulkan_scene.fsc) in a window or render it to a PPM. [Hardware evidence](docs/attestations/rx7800xt_vulkan_graphics.json) covers RADV on the RX 7800 XT. Rebuild the compiler and use its matching standard library.
+- Preserve structured SPIR-V loop exits for nested early returns in shaders, including vector-valued returns.
+- Try the [shadowed scene](examples/vulkan_scene.fsc) in a window or render it to a PPM. [Hardware evidence](docs/attestations/rx7800xt_vulkan_graphics.json) covers RADV on the RX 7800 XT. Use `ficshc` 26.3.4.1 with its matching `std/`.
 
 ## 26.3.4.0 (2026-12-23)
 
