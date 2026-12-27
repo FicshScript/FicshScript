@@ -61,6 +61,21 @@ if gpu_tool spirv "Vulkan graphics modules"; then
             grep -q 'SpecId 14' "$art/heap.asm"
             spirv-dis "$art/visibility.spv" -o "$art/query.asm"
             grep -q 'OpRayQueryInitializeKHR' "$art/query.asm"
+            mkdir "$art/early"
+            compile --gpu="vulkan:$version" --gpu-emit-only --gpu-emit-dir="$art/early" --debug-gpu=verify,report \
+                "$src/ray_early_exit.fsc" >"$art/early.log" 2>&1
+            for want in any_loop=1 any_after_closest=1 full_one_path=0 full_next_round=0 full_counting=0; do
+                if ! grep -Eq "fn ${want%=*} .* ray_any=${want#*=}\$" "$art/early.log"; then
+                    echo "ray early exit: expected $want" >&2
+                    grep gpu-opt "$art/early.log" >&2
+                    exit 1
+                fi
+            done
+            # 5 = Opaque | TerminateOnFirstHit. The closest query keeps 1.
+            python3 "$ROOT/tests/gpu/check_ray_flags.py" "$art/early/any_after_closest.spv" 1 5
+            python3 "$ROOT/tests/gpu/check_ray_flags.py" "$art/early/full_counting.spv" 1
+            python3 "$ROOT/tests/gpu/check_ray_flags.py" "$art/shadows.spv" 5 5 1 5
+            for f in "$art"/early/*.spv; do spirv-val --target-env "vulkan$version" "$f"; done
             spirv-dis "$art/cast_rays.spv" -o "$art/rays.asm"
             grep -q 'OpTraceRayKHR' "$art/rays.asm"
             grep -q 'OpSetMeshOutputsEXT' "$art/mesh_tri.spv.asm"
