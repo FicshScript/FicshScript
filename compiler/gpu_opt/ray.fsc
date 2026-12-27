@@ -1,0 +1,110 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+// FicshScript Compiler (ficshc) - Early exit for ray queries that only test for a hit
+//
+// A shadow ray asks whether anything is in the way, not what is closest. When
+// every read of a query's result is @ray_query_hit(), any committed triangle
+// gives the same answer as the closest one, so traversal may stop there. The
+// pass marks such a query in IR. A backend maps the mark to its own flag.
+
+import core.config
+import core.mem_io
+import ir.ir_defs
+import opt.common
+import gpu_ir.state as gpu_ir_state
+import gpu_ir.cfg
+import gpu_opt.opt_ssa
+
+when os == "linux" && arch == "x86_64" {
+    import host.os_linux_x64
+} else when os == "linux" && arch == "aarch64" {
+    import host.os_linux_arm64
+} else when os == "windows" {
+    import host.os_win64
+} else when os == "macos" {
+    import host.os_macos
+}
+
+fn gopt_is_ray(inst: *IRInst, what: i64) -> bool {
+    return (inst.op == IROp.GpuRay || inst.op == IROp.GpuRayVoid) && inst.imm == what
+}
+
+// Stopping early can also change how often @ray_query_proceed() returns true
+// (once per box candidate). True if `while @ray_query_proceed() {}` with an
+// empty body is the only use of instruction k in block b: nothing can count.
+fn gopt_ray_loop_empty(start: i64, cnt: i64, b: i64, k: i64) -> bool {
+    let v = g_ir[start + k].dst
+    let br = g_gcfg_bb_end[b] - 1
+    if k != g_gcfg_bb_start[b] + 1 || br != k + 1 || b + 1 >= g_gcfg_bb_cnt { return false }
+    let bi = &g_ir[start + br]
+    if bi.a != v { return false }
+    // The body is the fallthrough of BrZ. Anything else keeps the full search.
+    if bi.op != IROp.BrZ { return false }
+    let body = b + 1
+    let last = &g_ir[start + g_gcfg_bb_end[body] - 1]
+    if g_gcfg_bb_end[body] - g_gcfg_bb_start[body] != 2 || last.op != IROp.Jmp || last.imm != g_gcfg_bb_lbl[b] { return false }
+    for i in 0..cnt {
+        let u = &g_ir[start + i]
+        if i == br { continue }
+        if u.op == IROp.GpuPhi {
+            for p in 0..u.aux { if g_gpu_phi_args[u.imm + p].val_vreg == v { return false } }
+        } else if u.op != IROp.Label && (u.a == v || u.b == v || u.sret == v || (inst_uses_aux_vreg(u) && u.aux == v)) { return false }
+    }
+    return true
+}
+
+fn gpu_opt_ray_fn(fi: i64) {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    var found = false
+    for i in 0..cnt { if gopt_is_ray(&g_ir[start + i], RT_RAY_QUERY_BEGIN) { found = true; break } }
+    if !found { return }
+
+    gpu_cfg_build(fi)
+    let bbs = g_gcfg_bb_cnt
+    if bbs <= 0 { return }
+    let seen = mmap_alloc_buf(bbs, sizeof(u8))
+    let work = mmap_alloc_buf(bbs + 1, sizeof(i64)) as *i64
+    for b in 0..bbs {
+        for k in g_gcfg_bb_start[b]..g_gcfg_bb_end[b] {
+            let begin = &g_ir[start + k]
+            if !gopt_is_ray(begin, RT_RAY_QUERY_BEGIN) { continue }
+            // Follow every path to the next query. Its start ends this one.
+            for i in 0..bbs { seen[i] = 0u8 }
+            var any = true
+            var top = 0
+            var at = b
+            var from = k + 1
+            while any {
+                var ended = false
+                for i in from..g_gcfg_bb_end[at] {
+                    let inst = &g_ir[start + i]
+                    if inst.op != IROp.GpuRay && inst.op != IROp.GpuRayVoid { continue }
+                    if inst.imm == RT_RAY_QUERY_BEGIN { ended = true; break }
+                    if inst.imm == RT_RAY_QUERY_HIT { continue }
+                    if inst.imm == RT_RAY_QUERY_PROCEED && gopt_ray_loop_empty(start, cnt, at, i) { continue }
+                    any = false
+                    break
+                }
+                if !ended {
+                    for s in 0..g_gcfg_succ_cnt[at] {
+                        let to = g_gcfg_succ_to[g_gcfg_succ_off[at] + s]
+                        if seen[to] == 0u8 { seen[to] = 1u8; work[top] = to; top += 1 }
+                    }
+                }
+                if top == 0 { break }
+                top -= 1
+                at = work[top]
+                from = g_gcfg_bb_start[at]
+            }
+            if any { begin.aux = RT_QUERY_ANY_HIT; g_gpu_opt_stats.ray_any += 1 }
+        }
+    }
+    sys_munmap(seen, align_up(bbs, 4096))
+    sys_munmap(work as *u8, align_up((bbs + 1) * sizeof(i64), 4096))
+}
