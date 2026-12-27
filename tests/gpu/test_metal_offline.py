@@ -384,7 +384,7 @@ def test_graphics() -> None:
         ("bad_k_vid.fsc", "--gpu=metal", "import std.gpu\n@kernel(workgroup = [32, 1, 1])\nfn k(out: []global u32) { out[0] = @vertex_id() }\nfn main() -> i32 { return 0 }\n", "only valid in @vertex"),
         ("bad_vs_bar.fsc", "--gpu=metal", "import std.gpu\n@vertex\nfn v() -> f32x4 { @barrier_workgroup(); return f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }\nfn main() -> i32 { return 0 }\n", "barrier intrinsics are not available"),
         ("bad_vs_sg.fsc", "--gpu=metal", "import std.gpu\n@vertex\nfn v() -> f32x4 { let _ = @subgroup_size(); return f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }\nfn main() -> i32 { return 0 }\n", "subgroup intrinsics are not available"),
-        ("bad_vs_vk.fsc", "--gpu=vulkan:1.4", "import std.gpu\n@vertex\nfn v() -> f32x4 { return f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }\nfn main() -> i32 { return 0 }\n", "Metal-only"),
+        ("bad_vs_native.fsc", "--gpu=amd:gfx1101", "import std.gpu\n@vertex\nfn v() -> f32x4 { return f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }\nfn main() -> i32 { return 0 }\n", "graphics stage is not supported"),
     ]
     for fname, tgt, src, needle in neg_cases:
         fp = WORK / fname
@@ -673,11 +673,11 @@ def test_mesh_object() -> None:
     for fname, src, needle in [
         ("bad_mesh_v.fsc", "import std.gpu\n@vertex\nfn v() -> f32x4 { @mesh_set_prim_count(1u32); return f32x4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }\nfn main() -> i32 { return 0 }\n", "only valid inside @mesh"),
         ("bad_obj_m.fsc", "import std.gpu\n@mesh\nfn m() { @object_dispatch_mesh(1u32, 1u32, 1u32) }\nfn main() -> i32 { return 0 }\n", "only valid inside @object"),
-        ("bad_mesh_vk.fsc", "import std.gpu\n@mesh\nfn m() { @mesh_set_prim_count(0u32) }\nfn main() -> i32 { return 0 }\n", "Metal-only"),
+        ("bad_mesh_vk.fsc", "import std.gpu\n@mesh\nfn m() { @mesh_set_prim_count(0u32) }\nfn main() -> i32 { return 0 }\n", "graphics stage is not supported"),
     ]:
         fp = WORK / fname
         fp.write_text(src)
-        tgt = "--gpu=vulkan:1.4" if "vk" in fname else "--gpu=metal"
+        tgt = "--gpu=vulkan:1.2" if "vk" in fname else "--gpu=metal"
         p = run([FICSHC, tgt, "--gpu-emit-only", f"--gpu-emit-dir={WORK}", str(fp)], expect_ok=False)
         if p.returncode == 0 or needle not in p.stderr:
             fail(f"negative case {fname} should fail with {needle!r}, got rc={p.returncode}: {p.stderr}")

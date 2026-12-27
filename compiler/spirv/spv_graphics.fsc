@@ -1,0 +1,414 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+
+// Vulkan stage interfaces. Each entry has a private set of globals.
+import core.config
+import ir.ir_defs
+import spirv.spv_buf
+import spirv.spv_types
+import spirv.spv_defs
+import spirv.spv_emit
+import spirv.spv_patch
+
+struct SpvGraphics {
+    stage: i64,
+    patch_in: [9]i64,
+    patch_out: [9]i64,
+    levels: [2]i64,
+    invocation: i64,
+    primitive: i64,
+    coord: i64,
+    coord_type: i64,
+    mesh_data: [9]i64,
+    mesh_out: [9]i64,
+    mesh_indices: i64,
+    mesh_triangles: i64,
+    mesh_count: i64,
+    mesh_payload: i64,
+    mesh_leader: i64,
+    mesh_written: i64,
+    mesh_dispatch: i64,
+    mesh_writers: i64,
+    builtin: [5]i64,
+    interlock: bool,
+    attributes: [8]i64,
+    attr_mask: i64,
+    varying: [8]i64,
+    colors: [4]i64,
+    depth: i64,
+    point_size: i64,
+    vary_mask: i64,
+    flat_mask: i64,
+    out_mask: i64,
+    tex: [8]i64,
+    tex_kind: [8]i64,
+    image_ty: [9]i64,
+    signed_texel: i64,
+    signed_vec: i64,
+    heap: i64,
+    heap_count: i64,
+    sampled_ty: [7]i64,
+    samp: [4]i64,
+    sampler_ty: i64,
+    coord_ty: i64,
+    textures: i64,
+    indexed: i64,
+    query: bool,
+    samplers: i64,
+}
+
+fn spv_interface(tc: *SpvTypes, sc: i64, ty: i64, dec: i64, slot: i64) -> i64 {
+    let m = tc.m
+    let ptr = spv_ptr_ty(tc, sc, ty)
+    let v = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_types, SPV_OP_VARIABLE, ptr, v, sc)
+    spv_decorate1(m, v, dec, slot)
+    spv_add_iface_var(m, v, true)
+    return v
+}
+
+fn spv_gfx_builtin(ctx: *SpvEmitCtx, kind: i64, dst: i64) {
+    let i = kind - GPU_WID_VERTEX_ID
+    let tc = ctx.tc
+    var ty = spv_ty_u32(tc)
+    var bi = 42 + i // VertexIndex, InstanceIndex
+    if i == 2 { ty = spv_ty_v4f32(tc); bi = 15 }
+    if i == 3 { ty = spv_ty_bool(tc); bi = 17 }
+    if i == 4 {
+        if ctx.m.vk_ver < 13 { spv_die(ctx, "@view_index requires Vulkan 1.3 or newer") }
+        if ctx.gfx.builtin[i] == 0 { spv_emit_cap(ctx.m, 4439) }
+        bi = 4440
+    }
+    if ctx.gfx.builtin[i] == 0 {
+        ctx.gfx.builtin[i] = spv_emit_builtin_var(tc, ty, bi)
+        if i == 4 && ctx.gfx.stage == GPU_STAGE_FRAGMENT { spv_decorate0(ctx.m, ctx.gfx.builtin[i], 14) }
+    }
+    spv_emit_op3(&ctx.m.sec_fndef, SPV_OP_LOAD, ty, dst, ctx.gfx.builtin[i])
+}
+
+fn spv_gfx_color(ctx: *SpvEmitCtx, slot: i64, value: i64) {
+    let g = &ctx.gfx
+    if g.colors[slot] == 0 {
+        var dec: i64 = 30 // Location
+        if g.stage == GPU_STAGE_VERTEX || g.stage == GPU_STAGE_TESS_EVAL || g.stage == GPU_STAGE_GEOMETRY { dec = SPV_DEC_BUILT_IN } // Position
+        g.colors[slot] = spv_interface(ctx.tc, SPV_SC_OUTPUT, spv_ty_v4f32(ctx.tc), dec, slot)
+        g.out_mask = g.out_mask | (1 << slot)
+    }
+    var result = value
+    // The pipeline topology is chosen at runtime. Point lists require a
+    // statically written PointSize even when only unit points are requested.
+    if g.stage == GPU_STAGE_VERTEX {
+        if g.point_size == 0 { g.point_size = spv_interface(ctx.tc, SPV_SC_OUTPUT, spv_ty_f32(ctx.tc), SPV_DEC_BUILT_IN, 1) }
+        spv_emit_op2(&ctx.m.sec_fndef, SPV_OP_STORE, g.point_size, spv_const_f32(ctx.tc, 0x3f800000))
+    }
+    // Vulkan 1.0 has no core negative viewport height.
+    if g.stage == GPU_STAGE_VERTEX && ctx.m.vk_ver == 10 {
+        let m = ctx.m
+        let y = spv_alloc_id(m)
+        let neg = spv_alloc_id(m)
+        result = spv_alloc_id(m)
+        spv_emit_op4(&m.sec_fndef, SPV_OP_COMPOSITE_EXTRACT, spv_ty_f32(ctx.tc), y, value, 1)
+        spv_emit_op3(&m.sec_fndef, SPV_OP_F_NEGATE, spv_ty_f32(ctx.tc), neg, y)
+        spv_emit_op5(&m.sec_fndef, SPV_OP_COMPOSITE_INSERT, spv_ty_v4f32(ctx.tc), result, neg, value, 1)
+    }
+    spv_emit_op2(&ctx.m.sec_fndef, SPV_OP_STORE, g.colors[slot], result)
+}
+
+fn spv_gfx_op(ctx: *SpvEmitCtx, ins: *IRInst, cont: i64) {
+    let g = &ctx.gfx
+    let tc = ctx.tc
+    let b = &ctx.m.sec_fndef
+    let op = ins.op
+    let slot = ins.imm & 255
+    if op == IROp.GpuVaryIn || op == IROp.GpuVaryOut {
+        if ins.imm == GFX_INTERLOCK_BEGIN { spv_emit_op0(b, 5364); g.interlock = true; return }
+        if ins.imm == GFX_INTERLOCK_END { spv_emit_op0(b, 5365); return }
+        if ins.imm >= GFX_PATCH_POSITION || g.stage == GPU_STAGE_TESS_CTRL {
+            spv_patch_op(ctx, ins)
+            return
+        }
+        let ty = spv_ty_v4f32(tc)
+        let bit = 1 << slot
+        if (ins.imm & 512) != 0 {
+            if g.attributes[slot] == 0 {
+                g.attributes[slot] = spv_interface(tc, SPV_SC_INPUT, ty, 30, slot)
+                g.attr_mask = g.attr_mask | bit
+            }
+            spv_emit_op3(b, SPV_OP_LOAD, ty, ctx.vreg_spv[ins.dst], g.attributes[slot])
+            return
+        }
+        let flat = (ins.imm & 256) != 0
+        if g.varying[slot] == 0 {
+            var sc = SPV_SC_INPUT
+            if op == IROp.GpuVaryOut { sc = SPV_SC_OUTPUT }
+            g.varying[slot] = spv_interface(tc, sc, ty, 30, slot)
+            g.vary_mask = g.vary_mask | bit
+            if flat {
+                spv_decorate0(ctx.m, g.varying[slot], 14) // Flat
+                g.flat_mask = g.flat_mask | bit
+            }
+        } else if flat != ((g.flat_mask & bit) != 0) {
+            spv_die(ctx, "inconsistent flat qualifier on varying")
+        }
+        if op == IROp.GpuVaryIn {
+            spv_emit_op3(b, SPV_OP_LOAD, ty, ctx.vreg_spv[ins.dst], g.varying[slot])
+        } else { spv_emit_op2(b, SPV_OP_STORE, g.varying[slot], ctx.vreg_spv[ins.a]) }
+    } else if op == IROp.GpuColorOut {
+        spv_gfx_color(ctx, slot, ctx.vreg_spv[ins.a])
+    } else if op == IROp.GpuFragDepth {
+        if g.depth == 0 { g.depth = spv_interface(tc, SPV_SC_OUTPUT, spv_ty_f32(tc), SPV_DEC_BUILT_IN, 22) }
+        spv_emit_op2(b, SPV_OP_STORE, g.depth, ctx.vreg_spv[ins.a])
+    } else if op == IROp.GpuDiscard {
+        // A structured terminating arm keeps the original merge and phi predecessors intact.
+        let kill = spv_alloc_id(ctx.m)
+        spv_emit_op2(b, SPV_OP_SELECTION_MERGE, cont, 0)
+        spv_emit_op3(b, SPV_OP_BRANCH_CONDITIONAL, spv_const_bool(tc, 1), kill, cont)
+        spv_emit_op1(b, SPV_OP_LABEL, kill)
+        spv_emit_op0(b, 252) // OpKill
+        spv_emit_op1(b, SPV_OP_LABEL, cont)
+        ctx.cur_spv_lbl = cont
+    } else if op == IROp.GpuDeriv {
+        spv_emit_op3(b, 207 + ins.imm, spv_ty_f32(tc), ctx.vreg_spv[ins.dst], ctx.vreg_spv[ins.a])
+    } else {
+        spv_image_op(ctx, ins)
+    }
+}
+
+// Two bits per texture select sampled color, sampled depth or storage.
+// The view-shape field doubles as the scalar format on storage bindings.
+fn spv_image_use(g: *SpvGraphics, ins: *IRInst) -> bool {
+    let op = ins.op
+    if op < IROp.GpuTexSample || op > IROp.GpuDepthSample { return true }
+    let i = ins.imm & 255
+    if op == IROp.GpuTexSample && ((ins.imm >> 16) == 3 || (ins.imm >> 16) == 7) { return true }
+    if op == IROp.GpuTexSize {
+        if g.tex_kind[i] >= 4 && g.tex_kind[i] <= 6 { return false }
+        if g.tex_kind[i] == 0 { g.tex_kind[i] = -2 }
+        return true
+    }
+    if op == IROp.GpuTexRead && (ins.imm >> 16) == 0 {
+        if g.tex_kind[i] >= 4 { return false }
+        if g.tex_kind[i] <= 0 { g.tex_kind[i] = -1 } // 2D read, sampled or storage
+        return true
+    }
+    var kind: i64 = 1
+    if op == IROp.GpuDepthSample { kind = 2 }
+    if op == IROp.GpuTexWrite { kind = 3 }
+    if op == IROp.GpuTexSample && (ins.imm >> 16) >= 4 { kind = ins.imm >> 16 }
+    if (op == IROp.GpuTexRead || op == IROp.GpuTexWrite) && (ins.imm >> 16) != 0 { kind = 6 + (ins.imm >> 16) }
+    if g.tex_kind[i] == -2 && kind >= 4 && kind <= 6 { return false }
+    if g.tex_kind[i] == -1 && kind >= 4 { return false }
+    if g.tex_kind[i] > 0 && g.tex_kind[i] != kind {
+        return false
+    }
+    g.tex_kind[i] = kind
+    return true
+}
+
+fn spv_descriptor(tc: *SpvTypes, ty: i64, binding: i64) -> i64 {
+    let m = tc.m
+    let ptr = spv_ptr_ty(tc, 0, ty) // UniformConstant
+    let v = spv_alloc_id(m)
+    spv_emit_op3(&m.sec_types, SPV_OP_VARIABLE, ptr, v, 0)
+    spv_decorate1(m, v, SPV_DEC_DESCRIPTOR_SET, 1)
+    spv_decorate1(m, v, SPV_DEC_BINDING, binding)
+    spv_add_iface_var(m, v, false)
+    return v
+}
+
+fn spv_image_op(ctx: *SpvEmitCtx, ins: *IRInst) {
+    let m = ctx.m
+    let b = &m.sec_fndef
+    let tc = ctx.tc
+    let g = &ctx.gfx
+    let i = ins.imm & 255
+    let s = (ins.imm >> 8) & 255
+    let op = ins.op
+    var kind = g.tex_kind[i]
+    if kind <= 0 { kind = 1 }
+    if op == IROp.GpuTexSample && ((ins.imm >> 16) == 3 || (ins.imm >> 16) == 7) { kind = 1 }
+    let ft = spv_ty_f32(tc)
+    let vt = spv_ty_v4f32(tc)
+    let storage = kind == 3 || kind >= 7
+    var component = ft
+    var format = (kind == 3) as i64
+    if kind == 7 { component = spv_ty_u32(tc); format = 33 } // R32ui
+    if kind == 8 {
+        if g.signed_texel == 0 {
+            g.signed_texel = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_types, SPV_OP_TYPE_INT, g.signed_texel, 32, 1)
+            g.signed_vec = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_types, SPV_OP_TYPE_VECTOR, g.signed_vec, g.signed_texel, 4)
+        }
+        component = g.signed_texel
+        format = 24 // R32i
+    }
+    if g.image_ty[kind] == 0 {
+        let ty = spv_alloc_id(m)
+        g.image_ty[kind] = ty
+        // 2D, 2D array, cube and 3D images share the sampled-float ABI.
+        var dim = 1
+        if kind == 5 { dim = 3 }
+        if kind == 6 { dim = 2 }
+        spv_op(&m.sec_types, 25, 9)
+        spv_u32(&m.sec_types, ty); spv_u32(&m.sec_types, component); spv_u32(&m.sec_types, dim)
+        spv_u32(&m.sec_types, (kind == 2) as i64)
+        spv_u32(&m.sec_types, (kind == 4) as i64); spv_u32(&m.sec_types, 0)
+        spv_u32(&m.sec_types, 1 + (storage as i64)); spv_u32(&m.sec_types, format)
+    }
+    let indexed = op == IROp.GpuTexSample && ((ins.imm >> 16) == 3 || (ins.imm >> 16) == 7)
+    let ty = g.image_ty[kind]
+    if !indexed && g.tex[i] == 0 {
+        g.tex[i] = spv_descriptor(tc, ty, i)
+        var binding = kind
+        if kind >= 7 {
+            binding = 3
+            g.samplers = g.samplers | ((kind - 6) << (8 + 2 * i))
+        } else if kind >= 4 {
+            binding = 1
+            // The upper sampler word bits hold two view-shape bits per slot.
+            g.samplers = g.samplers | ((kind - 3) << (8 + 2 * i))
+        }
+        g.textures = g.textures | (binding << (2 * i))
+    }
+    let image = spv_alloc_id(m)
+    if indexed {
+        if m.vk_ver < 12 { spv_die(ctx, "@tex_indexed_2d requires Vulkan 1.2 or newer") }
+        if g.indexed == 0 && g.heap == 0 {
+            spv_emit_cap(m, 5301) // ShaderNonUniform
+            spv_emit_cap(m, 5307) // SampledImageArrayNonUniformIndexing
+        }
+        var limit = spv_const_u32(tc, 16)
+        var table = g.indexed
+        if (ins.imm >> 16) == 7 {
+            if g.heap == 0 {
+                spv_emit_cap(m, 5302) // RuntimeDescriptorArray
+                let arr = spv_alloc_id(m)
+                spv_emit_op2(&m.sec_types, SPV_OP_TYPE_RUNTIME_ARRAY, arr, ty)
+                g.heap = spv_descriptor(tc, arr, 14)
+                g.heap_count = spv_alloc_id(m)
+                spv_emit_op3(&m.sec_types, SPV_OP_SPEC_CONSTANT, spv_ty_u32(tc), g.heap_count, 1)
+                spv_decorate1(m, g.heap_count, SPV_DEC_SPEC_ID, 14)
+                g.textures = g.textures | (1 << 18)
+            }
+            table = g.heap
+            limit = g.heap_count
+        } else if g.indexed == 0 {
+            let arr = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_types, SPV_OP_TYPE_ARRAY, arr, ty, limit)
+            g.indexed = spv_descriptor(tc, arr, 12)
+            table = g.indexed
+            g.textures = g.textures | (1 << 16)
+        }
+        let idx = ctx.vreg_spv[ins.b]
+        let ok = spv_alloc_id(m)
+        let safe = spv_alloc_id(m)
+        spv_emit_op4(b, SPV_OP_U_LESS_THAN, spv_ty_bool(tc), ok, idx, limit)
+        spv_emit_op5(b, SPV_OP_SELECT, spv_ty_u32(tc), safe, ok, idx, spv_const_u32(tc, 0))
+        let ptr = spv_alloc_id(m)
+        spv_emit_op4(b, SPV_OP_ACCESS_CHAIN, spv_ptr_ty(tc, 0, ty), ptr, table, safe)
+        spv_emit_op3(b, SPV_OP_LOAD, ty, image, ptr)
+        spv_decorate0(m, ptr, 5300)
+        spv_decorate0(m, image, 5300)
+    } else { spv_emit_op3(b, SPV_OP_LOAD, ty, image, g.tex[i]) }
+    var dst: i64
+    if ins.dst >= 0 { dst = ctx.vreg_spv[ins.dst] }
+    let xy = spv_alloc_id(m)
+    if op == IROp.GpuTexSize || op == IROp.GpuTexRead || op == IROp.GpuTexWrite {
+        if g.coord_ty == 0 {
+            g.coord_ty = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_types, SPV_OP_TYPE_VECTOR, g.coord_ty, spv_ty_u32(tc), 2)
+        }
+        let zero = spv_const_u32(tc, 0)
+        if op == IROp.GpuTexSize {
+            if !g.query { spv_emit_cap(m, 50); g.query = true }
+            if storage { spv_emit_op3(b, 104, g.coord_ty, xy, image) }
+            else { spv_emit_op4(b, 103, g.coord_ty, xy, image, zero) }
+            let size = spv_alloc_id(m)
+            spv_emit_op3(b, SPV_OP_CONVERT_U_TO_F, spv_ty_v2f32(tc), size, xy)
+            let z = spv_const_f32(tc, 0)
+            spv_emit_op5(b, SPV_OP_COMPOSITE_CONSTRUCT, vt, dst, size, z, z)
+        } else {
+            spv_emit_op4(b, SPV_OP_COMPOSITE_CONSTRUCT, g.coord_ty, xy, ctx.vreg_spv[ins.a], ctx.vreg_spv[ins.b])
+            if kind >= 7 {
+                // IR represents both signed and unsigned i32 as unsigned bits.
+                var vec = spv_ty_v4u32(tc)
+                if kind == 8 { vec = g.signed_vec }
+                let texel = spv_alloc_id(m)
+                if op == IROp.GpuTexWrite {
+                    var scalar = ctx.vreg_spv[ins.aux]
+                    if kind == 8 {
+                        scalar = spv_alloc_id(m)
+                        spv_emit_op3(b, SPV_OP_BITCAST, component, scalar, ctx.vreg_spv[ins.aux])
+                    }
+                    spv_op(b, SPV_OP_COMPOSITE_CONSTRUCT, 7)
+                    spv_u32(b, vec); spv_u32(b, texel)
+                    for j in 0..4 { spv_u32(b, scalar) }
+                    spv_emit_op3(b, 99, image, xy, texel)
+                } else {
+                    spv_emit_op4(b, 98, vec, texel, image, xy)
+                    var scalar = dst
+                    if kind == 8 { scalar = spv_alloc_id(m) }
+                    spv_emit_op4(b, SPV_OP_COMPOSITE_EXTRACT, component, scalar, texel, 0)
+                    if kind == 8 { spv_emit_op3(b, SPV_OP_BITCAST, spv_ty_u32(tc), dst, scalar) }
+                }
+            } else if op == IROp.GpuTexWrite { spv_emit_op3(b, 99, image, xy, ctx.vreg_spv[ins.aux]) }
+            else if kind == 3 { spv_emit_op4(b, 98, vt, dst, image, xy) }
+            else {
+                spv_op(b, 95, 7); spv_u32(b, vt); spv_u32(b, dst); spv_u32(b, image)
+                spv_u32(b, xy); spv_u32(b, 2); spv_u32(b, zero)
+            }
+        }
+        return
+    }
+    let uv = ctx.vreg_spv[ins.a]
+    var uv_type = spv_ty_v2f32(tc)
+    if kind >= 4 {
+        if g.coord_type == 0 {
+            g.coord_type = spv_alloc_id(m)
+            spv_emit_op3(&m.sec_types, SPV_OP_TYPE_VECTOR, g.coord_type, ft, 3)
+        }
+        uv_type = g.coord_type
+    }
+    spv_op(b, SPV_OP_VECTOR_SHUFFLE, 7 + ((kind >= 4) as i64))
+    spv_u32(b, uv_type); spv_u32(b, xy); spv_u32(b, uv); spv_u32(b, uv)
+    spv_u32(b, 0); spv_u32(b, 1)
+    if kind >= 4 { spv_u32(b, 2) }
+    if g.sampler_ty == 0 {
+        g.sampler_ty = spv_alloc_id(m)
+        spv_emit_op1(&m.sec_types, 26, g.sampler_ty)
+    }
+    if g.samp[s] == 0 {
+        g.samp[s] = spv_descriptor(tc, g.sampler_ty, 8 + s)
+        g.samplers = g.samplers | (1 << s)
+    }
+    if g.sampled_ty[kind] == 0 {
+        g.sampled_ty[kind] = spv_alloc_id(m)
+        spv_emit_op2(&m.sec_types, 27, g.sampled_ty[kind], ty)
+    }
+    let sampler = spv_alloc_id(m)
+    spv_emit_op3(b, SPV_OP_LOAD, g.sampler_ty, sampler, g.samp[s])
+    let combined = spv_alloc_id(m)
+    spv_emit_op4(b, 86, g.sampled_ty[kind], combined, image, sampler)
+    if indexed {
+        spv_decorate0(m, combined, 5300)
+        spv_op(b, 88, 7); spv_u32(b, vt); spv_u32(b, dst); spv_u32(b, combined)
+        spv_u32(b, xy); spv_u32(b, 2); spv_u32(b, spv_const_f32(tc, 0))
+    } else if kind == 2 {
+        if g.stage == GPU_STAGE_FRAGMENT { spv_emit_op5(b, 89, ft, dst, combined, xy, ctx.vreg_spv[ins.b]) }
+        else {
+            spv_op(b, 90, 8); spv_u32(b, ft); spv_u32(b, dst); spv_u32(b, combined); spv_u32(b, xy)
+            spv_u32(b, ctx.vreg_spv[ins.b]); spv_u32(b, 2); spv_u32(b, spv_const_f32(tc, 0))
+        }
+    } else if (ins.imm >> 16) == 2 {
+        spv_emit_op5(b, 96, vt, dst, combined, xy, spv_const_u32(tc, 0))
+    } else if ins.b >= 0 {
+        spv_op(b, 88, 7); spv_u32(b, vt); spv_u32(b, dst); spv_u32(b, combined)
+        spv_u32(b, xy); spv_u32(b, 2); spv_u32(b, ctx.vreg_spv[ins.b])
+    } else { spv_emit_op4(b, 87, vt, dst, combined, xy) }
+}
