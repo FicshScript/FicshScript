@@ -21,6 +21,13 @@ if gpu_tool spirv "Vulkan graphics modules"; then
     for version in 1.0 1.1 1.2 1.3 1.4; do
         art="$work/$version"
         mkdir "$art"
+        for opt in -O0 -O2; do
+            mkdir "$art/nested$opt"
+            "$FICSHC" "$opt" --gpu="vulkan:$version" --debug-gpu=verify --gpu-emit-only \
+                --gpu-emit-dir="$art/nested$opt" "$src/nested_return_live.fsc"
+            spirv-val --target-env "vulkan$version" "$art/nested$opt/fs.spv"
+            spirv-val --target-env "vulkan$version" "$art/nested$opt/vs_full.spv"
+        done
         shaders_to_test=(triangle textured_vary gfx_depth_mixed tex_compute_shadow)
         if [[ "$version" > 1.2 ]]; then shaders_to_test+=(mesh_object); fi
         for stage in "${shaders_to_test[@]}"; do
@@ -66,6 +73,10 @@ for name in triangle texture raster shapes; do
 done
 for name in triangle texture raster shapes mesh patch indexed views window streams heap formats ray; do
     compile --gpu=vulkan:1.3,vulkan:1.4 "$src/${name}_live.fsc" -o "$work/$name"
+done
+for opt in -O0 -O2; do
+    "$FICSHC" "$opt" --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
+        "$src/nested_return_live.fsc" -o "$work/nested$opt"
 done
 compile --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 "$ROOT/tests/gpu/gpu_probe.fsc" -o "$work/probe"
 compile --gpu=vulkan:1.3,vulkan:1.4 "$ROOT/examples/vulkan_scene.fsc" -o "$work/scene"
@@ -181,6 +192,9 @@ for driver in lavapipe vulkan; do
             echo "  skip: $driver Vulkan $version unavailable"
             continue
         fi
+        for opt in -O0 -O2; do
+            run_case 0 "nested returns $version $opt" "$work/nested$opt"
+        done
         if [[ "$version" < 1.3 ]]; then
             for name in triangle texture raster shapes; do run_case 0 "$name $version" "$work/$name-legacy"; done
             continue
