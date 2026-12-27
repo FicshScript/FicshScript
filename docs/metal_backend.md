@@ -213,7 +213,9 @@ at L2:
   - When object/mesh shaders use payload intrinsics, the module emits
     `struct __ficsh_payload { uint data[16]; };` bound as
     `object_data [const] __ficsh_payload& __payload [[payload]]`.
-  - Non-Metal targets reject graphics stages with a clear milestone diagnostic.
+  - [Vulkan](vulkan_graphics.md) accepts the same vertex and fragment entry points.
+    Vulkan 1.3 and 1.4 also accept object and mesh. Native AMD, SASS and PTX
+    continue to compile compute entries in mixed builds.
 - **Stage I/O & varyings**:
   - `@vary_out(0..7, f32x4)` / `@vary_out_flat(0..7, f32x4)` in `@vertex` and
     `@vary_in(0..7)` / `@vary_in_flat(0..7)` in `@fragment`, lowered to
@@ -264,7 +266,8 @@ Remaining items outside offline MSL L2:
    now covers compute (`GPU_BACKEND_METAL = 6` via `std.metal_rt`); render-pass
    HAL integration and live Apple Silicon / Intel discrete hardware tests remain
    follow-on.
-4. **Cross-backend graphics**: Vulkan SPIR-V / other backend graphics stage lowering.
+4. **Cross-backend graphics**. Compare shared shader fixtures against the
+   [Vulkan rendering tests](../tests/gpu/test_vulkan_graphics.sh) on additional devices.
 
 This document tracks the Metal MSL backend: `metal:3.2` is L3-attested for
 compute (and `.metallib` compile-verified for graphics/mesh/object) via CI on

@@ -1,10 +1,15 @@
 # GPU compute in FicshScript
 
+For drawing, recorded compute and ray tracing, see [Vulkan graphics](vulkan_graphics.md).
+It uses the same embedded device images, `GpuDevice`, buffers and completion
+tickets as the compute examples below. Graphics results have their own
+[`graphics` entries in the support matrix](gpu_support_matrix.json).
+
 > **Metal (Apple) targeting:** the compiler now has a Metal Shading Language
 > backend (`--gpu=metal`, `metal:3.2`, `metal:4.1`) with offline verification
 > and a CPU MSL simulator. On macOS, `std.gpu` launches the kernels. See
 > [metal_backend.md](metal_backend.md) for the supported subset, verification
-> commands and the graphics-workload follow-on plan.
+> commands and Metal graphics workloads.
 
 Write the kernel and its host code in the same `.fsc` program. `ficshc` generates the device code and embeds it in the host binary. [The `std.gpu` runtime](stdlib.md#stdgpu) loads a system driver, selects an image for each kernel, and manages memory and queues. Building needs neither a GPU nor a vendor SDK, assembler, or linker.
 

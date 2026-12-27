@@ -609,6 +609,20 @@ fn main() -> i64 {
 }
 ```
 
+## Vulkan graphics
+
+Use [the Vulkan guide](vulkan_graphics.md), [`std.gfx`](stdlib.md#stdgfx)
+and the [triangle](../tests/gpu/graphics/triangle_live.fsc). Build that
+fixture with `-I tests/gpu/metal` for the shared shader module. Use
+`gfx_init` for drawing, `@gfx_shader` for entry identities and
+`@gfx_args` for snapshots of the bound stage. `@gpu_launch` is compute-only.
+Use `gfx_begin_compute` for compute-only recordings and `gfx_begin` for
+mixed passes. For optional ray features, check `gfx_caps` before building
+a scene. See the [ray query and pipeline fixture](../tests/gpu/graphics/ray_live.fsc).
+Run `tests/gpu/test_vulkan_graphics.sh ./build/ficshc` for emission and
+pixel checks. `--check` alone skips device generation. The [example
+viewer](../examples/vulkan_scene.fsc) also works offscreen.
+
 ## 9. GPU Compute
 
 Use [GPU compute](gpu.md) for target-specific details, [the spec](spec.md#gpu-kernels-and-launches) for the language rules and [`std.gpu`](stdlib.md#stdgpu) for exact signatures. The syntax below is FicshScript; do not generate CUDA launch syntax, shaders or driver bindings.

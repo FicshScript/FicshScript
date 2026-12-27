@@ -479,6 +479,27 @@ Minimal assertion helpers used across FicshScript's test suites.
 | `test_near_f64(got: f64, want: f64, eps: f64, name: *const u8)` | Asserts `abs_f64(got - want) <= eps`. |
 | `test_finish() -> i64` | Prints pass/fail totals to stdout and returns `0` if 0 failures, else `1`. |
 
+## `std.gfx`
+
+Import [`std.gfx`](../std/gfx.fsc) and `std.gpu` together. See the
+[Vulkan guide](vulkan_graphics.md) for complete examples and formats.
+These operations use the same `GpuDevice` and `u64` tickets as compute.
+
+| Operation | Contract |
+|---|---|
+| `gfx_init(index)`, `gfx_init_window(index, platform, display, window)` | Return a graphics device for offscreen use or a borrowed native window. Check `gpu_is_valid` and release with `gpu_shutdown`. |
+| `gfx_caps`, `gfx_image_supported` | Inspect enabled feature bits and a format/extent/sample/usage combination. |
+| `gfx_image_create`, `gfx_attachment_array`, `gfx_texture_create`, `gfx_texture_shape`, `gfx_sampler_create`, `gfx_query_create`, `gfx_pipeline_create` | Return a status and write a device-owned `GfxHandle`. Use `gfx_destroy` for early release. |
+| `gfx_begin`, `gfx_begin_compute`, `gfx_cancel`, `gfx_submit` | Start, abandon or submit a `GfxCmd`. The command stays at the same address while recording. Submit writes the ticket. |
+| `gfx_bind_pipeline`, `@gfx_args`, `gfx_bind_image`, `gfx_bind_sampler`, `gfx_bind_indexed_image`, `gfx_bind_heap`, `gfx_dispatch` | Bind a compute pipeline and its resources to dispatch outside passes. Prepare graphics images before beginning a pass. |
+| `gfx_begin_pass`, `gfx_viewport`, `gfx_scissor`, `gfx_set_raster`, `gfx_end_pass` | Begin with a `GfxPass`, optionally restrict the viewport and scissor, then end rendering. |
+| `gfx_bind_vertices`, `gfx_bind_vertex_stream`, `gfx_bind_indices`, `gfx_draw`, `gfx_draw_indexed`, `gfx_draw_indirect`, `gfx_draw_indirect_count`, `gfx_draw_mesh`, `gfx_draw_mesh_indirect` | Draw inside a compatible pass after binding the graphics pipeline and its arguments. |
+| `gfx_triangles`, `gfx_aabbs`, `gfx_instance`, `gfx_instances` | Build or refit geometry and scenes. See [ray tracing](vulkan_graphics.md#ray-tracing) for transform, index and lifetime requirements. |
+| `gfx_bind_scene`, `gfx_trace` | Bind the top-level structure for a ray query or a ray pipeline. Trace outside rendering. |
+| `gfx_upload`, `gfx_upload_level`, `gfx_copy_image`, `gfx_generate_mips`, `gfx_read`, `gfx_read_level`, `gfx_read_pitched` | Record transfers and mip generation outside passes. Readback is synchronous and takes the device. |
+| `gfx_query_reset`, `gfx_query_begin`, `gfx_query_end`, `gfx_query_result` | Get visibility or elapsed GPU nanoseconds. |
+| `gfx_resize`, `gfx_acquire`, `gfx_present` | Recreate the swapchain, borrow an image, then submit and present. Handle size changes and surface loss as described in [presentation](vulkan_graphics.md#present-to-a-window). |
+
 ## `std.gpu`
 
 `import std.gpu` in the host file that launches kernels. See the [complete example](gpu.md#2-quick-start) and [target and driver selection](gpu.md#5-targets-and-runtime-selection). The runtime loads Vulkan, ROCr or CUDA via the system loader (`libc.so.6` on Linux, `kernel32.dll` on Windows, `libSystem.B.dylib` on macOS, `libdl.so` on Android). The compiler generates the device code.

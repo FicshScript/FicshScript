@@ -121,12 +121,30 @@ git checkout main && ./build.sh /tmp/ficshc-26.1.3.2
 
 **Hardware results:** Native AMD and Vulkan ran on a Radeon RX 7800 XT. On Vast.ai, **12 NVIDIA SM targets** from Pascal to Blackwell each passed 15 workloads as native SASS with no PTX in the executable and the same 15 in separate PTX builds. See the [hardware results and limits](docs/gpu.md#6-hardware-coverage) and [per-target support matrix](docs/gpu_support_matrix.json).
 
+### Vulkan graphics
+
+Build the [example scene](examples/vulkan_scene.fsc) to render a compute-generated
+material, a shadow map and four instances. The offscreen program writes a PPM.
+On Linux with X11, use the arrow keys to orbit and M to toggle mesh drawing
+on supported devices.
+
+```bash
+./build/ficshc -O2 examples/vulkan_scene.fsc -o build/scene
+./build/scene > build/scene.ppm
+FICSH_SCENE_WINDOW=1 ./build/scene
+```
+
+See [Vulkan graphics](docs/vulkan_graphics.md) for the triangle, texture
+uploads, [ray queries and pipelines](docs/vulkan_graphics.md#ray-tracing),
+`std.gfx` commands, Vulkan versions and live driver coverage.
+
 ## Documentation
 
 | Document | Contents |
 |---|---|
 | [Getting Started](docs/getting_started.md) | Installation, syntax, generics, memory, cross-compilation, C FFI, SIMD, inline asm, threads and a first GPU kernel |
 | [Porting and Upgrading](docs/porting.md) | Changes since 26.3.3.1, code from C, Rust and Zig, choosing an error style |
+| [Vulkan Graphics](docs/vulkan_graphics.md) | Shader stages, render passes, textures, mesh drawing, presentation and working examples |
 | [GPU Compute](docs/gpu.md) | Complete examples, kernel intrinsics, async queues, target selection, hardware coverage, traps and verification tools |
 | [Language Specification](docs/spec.md) | Type system, const generics, kernel attributes, execution domains, ABIs, CPU profiles, optimizer passes and CLI flags |
 | [Standard Library](docs/stdlib.md) | API reference for `std.os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `result`, `testing` and [`gpu`](docs/stdlib.md#stdgpu) |

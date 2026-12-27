@@ -355,6 +355,55 @@ Arguments follow the declaration order and use normal literal adaptation. Type i
 - GPU SIMD supports `f32x4`, `f64x2`, `i32x4`, `u32x4`, `u8x16`: constructors, splats, loads/stores, constant lane reads, `+ - *`, `& | ^`, horizontal add, floating division, square root and FMA, plus byte min and equality masks. `u8x16` arithmetic wraps per byte, and `u8x16.hadd` sums modulo 256. `f32x4.hadd` computes `(x0 + x2) + (x1 + x3)`. Integer vector division, vector comparisons, unary negation/complement, casts to/from SIMD and 256-bit host vectors are unsupported. Host FMA and bit-count feature gates do not apply to device code.
 - See the [arithmetic and matrix reference](gpu.md#arithmetic-vectors-and-matrices) for packed dot products, half conversions, `@expect` and the cooperative 16×16×16 multiply-add.
 
+### Graphics shaders and recording
+
+A GPU entry may be referenced from host code with `@gfx_shader(entry)`.
+The result is an opaque program-local `i64` identity. Zero means absent in
+a pipeline descriptor. Imported entries and explicit generic arguments are
+allowed. `@gfx_args(&cmd, entry, args...)` returns an `i64` status and
+snapshots values using the entry's parameter types. It requires a mutable
+`*GfxCmd` and the matching entry of the bound pipeline. Neither expression
+launches work. `@gpu_launch` and `@gpu_launch_async` accept only `@kernel`.
+
+| Attribute | Result and stage-specific operations |
+|---|---|
+| `@vertex` | Return an `f32x4` clip position. Read `@vertex_id()`, `@instance_id()` or Vulkan `@vertex_attr(location)`. |
+| `@fragment` | Return the final `f32x4` at color location zero. Read `@frag_coord()` and `@front_facing()`. Additional writes use `@color_out(0..3, color)` and `@frag_depth(z)`. `@discard_fragment()` terminates the invocation. |
+| `@object` | Task stage. Write u32 words with `@object_payload_set(0..15, value)` and dispatch with `@object_dispatch_mesh(x, y, z)`. |
+| `@mesh` | Read `@mesh_payload_get(slot)`, emit positions, varyings and triangle indices using `@mesh_set_vertex`, `@mesh_set_vary` and `@mesh_set_index`, then set `@mesh_set_prim_count`. |
+| `@tess_control` | Return one `f32x4` control point per invocation. `@control_id()` gives the u32 invocation index. Write `@tess_levels(f32x4(...))` once per patch, with three outer levels and one inner level. |
+| `@tess_eval` | Return an `f32x4` clip position. The first three components of `@tess_coord()` are barycentric coordinates. |
+| `@geometry` | Emit up to six `@emit_vertex(position)` calls for a triangle strip. The result is void, as for task and mesh. |
+
+Vulkan tessellation and geometry consume three positions via
+`@patch_position(index)` and interpolants via `@patch_vary(location, index)`.
+Use `@vary_out(location, value)` and `@vary_in(location)` for perspective
+`f32x4` varyings or their `_flat` forms for flat interpolation. Locations
+are constants from 0 through 7. A linked fragment input must have a matching
+producer. Write each declared output on every live path. The fragment
+return supersedes an earlier `@color_out(0, ...)`.
+
+Use `@tex_read_2d`, `@tex_write_2d`, `@tex_size_2d`, `@tex_sample_2d`,
+`@tex_sample_lod_2d`, `@tex_gather_2d` and `@depth_sample_2d` with
+constant resource slots. Fragment derivatives `@dfdx`, `@dfdy`, `@fwidth`
+and implicit LOD sampling require uniform control flow. Vulkan also has
+`@tex_indexed_2d(sampler_slot, uv, index)` for nonuniform image selection.
+Use `@tex_sample_lod_array`, `@tex_sample_lod_cube` or `@tex_sample_lod_3d`
+for the corresponding view shapes. `@view_index()` gives the u32 multiview
+index in vertex and fragment stages. The fragment stage supports one
+ordered `@pixel_interlock_begin()` and `@pixel_interlock_end()` pair
+in a trap-free entry block.
+Variable descriptor tables use `@tex_heap_2d(sampler_slot, uv, index)`.
+For single-channel integer storage, use `@tex_read_u32`, `@tex_write_u32`,
+`@tex_read_i32` and `@tex_write_i32` with matching image types.
+Vulkan 1.3 and 1.4 also support optional inline ray queries and the
+`@raygen`, `@miss`, `@intersection`, `@any_hit`, `@closest_hit` and
+`@callable` stages. The [ray ABI](vulkan_graphics.md#ray-tracing) specifies
+the payload, built-ins, result types, entry arguments and dispatch rules.
+
+See [Vulkan graphics](vulkan_graphics.md) for the stage, feature, format
+and workgroup limits of this implementation.
+
 ### Modules and Imports
 
 `import a.b` loads `a/b.fsc` and binds alias `b`; `import a.b as alias` binds `alias`. Source files use the `.fsc` extension; the legacy `.fs` extension is still accepted (`import a.b` falls back to `a/b.fs` at each search location, after `a/b.fsc`), and `ficshc` prints one warning per build that loads any `.fs` file. Search order: A program starts in the `main` of a file named on the command line. The `main` of an imported module is an ordinary function, unless no file on the command line has a `main`.
