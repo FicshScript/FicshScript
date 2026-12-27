@@ -79,6 +79,21 @@ const GPU_CAP_HI_NV_HMMA_SM80            : u64 = 1u64 << 5
 const GPU_CAP_HI_FLOAT_CONTROLS1         : u64 = 1u64 << 10
 const GPU_CAP_HI_FLOAT_CONTROLS2         : u64 = 1u64 << 11
 const GPU_CAP_HI_EXPECT_ASSUME           : u64 = 1u64 << 12
+const GPU_CAP_HI_GFX_DYNAMIC_RENDERING   : u64 = 1u64 << 16
+const GPU_CAP_HI_GFX_MESH_SHADER         : u64 = 1u64 << 17
+const GPU_CAP_HI_GFX_DESCRIPTOR_INDEXING : u64 = 1u64 << 18
+const GPU_CAP_HI_GFX_SWAPCHAIN           : u64 = 1u64 << 19
+const GPU_CAP_HI_GFX_FRAGMENT_INTERLOCK  : u64 = 1u64 << 20
+const GPU_CAP_HI_GFX_TASK_SHADER         : u64 = 1u64 << 21
+const GPU_CAP_HI_GFX_TESSELLATION        : u64 = 1u64 << 22
+const GPU_CAP_HI_GFX_GEOMETRY            : u64 = 1u64 << 23
+const GPU_CAP_HI_GFX_MULTIVIEW           : u64 = 1u64 << 24
+const GPU_CAP_HI_GFX_RAY_QUERY           : u64 = 1u64 << 26
+const GPU_CAP_HI_GFX_RAY_PIPELINE        : u64 = 1u64 << 27
+const GPU_CAP_HI_GFX_HEAP                : u64 = 1u64 << 28
+const GPU_CAP_HI_GFX_PRESENT_FENCE       : u64 = 1u64 << 29
+const GPU_CAP_HI_GFX_COMPUTE_QUEUE       : u64 = 1u64 << 30
+const GPU_CAP_HI_GFX_INDIRECT_COUNT      : u64 = 1u64 << 25
 const GPU_CAP_HI_RT_TIMELINE_SEM         : u64 = 1u64 << 32
 const GPU_CAP_HI_RT_SYNC2                : u64 = 1u64 << 33
 const GPU_CAP_HI_RT_PUSH_DESC            : u64 = 1u64 << 34
@@ -260,6 +275,9 @@ struct GpuStream {
 // Resources below the ticket fields are reusable only after retirement.
 // Slots live in separate pages, so probe-only devices need no dispatch storage.
 struct GpuSubmission {
+    gfx_tail: *u8,
+    present_wait: u64,
+    present_signal: u64,
     ticket: u64,
     order: u64,
     stream: i64,
@@ -272,6 +290,8 @@ struct GpuSubmission {
     nbytes: i64,
     cmd_buf: u64,
     xfer_buf: u64,
+    compute_buf: u64,
+    compute_only: bool,
     fence: u64,
     desc_pool: u64,
     stg_buf: u64,
@@ -354,6 +374,21 @@ struct GpuMtlFnEntry {
 }
 
 struct GpuRtState {
+    vk_graphics: bool,
+    vk_gfx: *u8,
+    vk_gfx_cleanup: fn(*u8),
+    vk_recording: *u8,
+    vk_surface_ext: *const u8,
+    vk_surface_create: *const u8,
+    vk_surface_info: *const u8,
+    vk_surface: u64,
+    vk_present_family: u32,
+    vk_present_q: u64,
+    vk_gipa: *void,
+    vk_graphics_features: u32,
+    vk_timestamp_period: f32,
+    vk_timestamp_bits: u32,
+    vk_max_indirect: u32,
     backend: i64,
     valid: i64,
     info: GpuDeviceCaps,
@@ -374,6 +409,9 @@ struct GpuRtState {
     vk_q: u64,
     vk_q_fam: u32,
     vk_xfer_q: u64,
+    vk_compute_q: u64,
+    vk_compute_fam: u32,
+    vk_compute_pool: u64,
     vk_xfer_fam: u32,
     vk_max_pc: u32,
     vk_api_ver: i64,
@@ -1351,7 +1389,8 @@ fn gpu_bundle_cov_vk(bundle: *const u8, api: i64, clo: u64, chi: u64) -> i64 {
     var n: i64 = 0
     var kid: i64 = 0
     while kid < k_cnt {
-        if gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, api, clo, chi) != null { n += 1 }
+        let m = gpu_bundle_find_meta_caps(bundle, kid, GPU_BACKEND_VULKAN, api, clo, chi)
+        if m != null && gpu_rd32(m, 76) == 0u32 { n += 1 }
         kid += 1
     }
     return n
@@ -1465,7 +1504,22 @@ fn gpu_sel_plan(bundle: *const u8, env_be: *const u8, out_be: *i64, out_cov: *i6
         while oi < n_order { out_be[n] = order[oi]; out_cov[n] = 0; n += 1; oi += 1 }
         return n
     }
-    let k_cnt = gpu_bundle_kcnt(bundle)
+    // The metadata table can contain several targets per entry. Only count
+    // distinct compute entries when scoring full vs partial kernel coverage.
+    var k_cnt = gpu_bundle_kcnt(bundle)
+    let base = 32 + k_cnt * 24
+    let rows = gpu_rd32(bundle, 20) as i64
+    for mi in 0..rows {
+        let m = bundle + base + mi * GPU_BUNDLE_META_STRIDE
+        if gpu_rd32(m, 76) < 2u32 { continue }
+        let kid = gpu_rd32(m, 0)
+        var first = true
+        for j in 0..mi {
+            let prev = bundle + base + j * GPU_BUNDLE_META_STRIDE
+            if gpu_rd32(prev, 0) == kid && gpu_rd32(prev, 76) >= 2u32 { first = false; break }
+        }
+        if first { k_cnt -= 1 }
+    }
     var pass: i64 = 0
     while pass < 4 {
         var min_cov: i64 = 1
@@ -1673,18 +1727,20 @@ fn gpu_vk_create_bda_buf(st: *GpuRtState, sz: i64, usage: u32, mem_idx: i64, out
         }
     }
 
-    var qfams: [2]u32
+    var qfams: [3]u32
     qfams[0] = st.vk_q_fam
-    qfams[1] = st.vk_xfer_fam
+    var families = 1u32
+    if st.vk_xfer_fam != st.vk_q_fam { qfams[families] = st.vk_xfer_fam; families += 1u32 }
+    if st.vk_compute_q != 0u64 { qfams[families] = st.vk_compute_fam; families += 1u32 }
 
     var bci: [56]u8
     gpu_zero(&bci[0], 56)
     gpu_wr32(&bci[0], 0, 12u32)          // VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
     gpu_wr64(&bci[0], 24, sz as u64)     // size
     gpu_wr32(&bci[0], 32, use_flags)     // usage
-    if st.vk_xfer_fam != st.vk_q_fam {
+    if families > 1u32 {
         gpu_wr32(&bci[0], 36, 1u32)      // VK_SHARING_MODE_CONCURRENT
-        gpu_wr32(&bci[0], 40, 2u32)
+        gpu_wr32(&bci[0], 40, families)
         gpu_wr64(&bci[0], 48, (&qfams[0]) as u64)
     } else {
         gpu_wr32(&bci[0], 36, 0u32)      // VK_SHARING_MODE_EXCLUSIVE
@@ -1776,7 +1832,11 @@ fn gpu_vk_ensure_staging(st: *GpuRtState, s: *GpuSubmission, need: i64) -> i64 {
     var nb: u64 = 0u64
     var nm: u64 = 0u64
     var nbda: u64 = 0u64
-    let usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
+    var usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
+    if (st.vk_caps_hi & (GPU_CAP_HI_GFX_RAY_QUERY | GPU_CAP_HI_GFX_RAY_PIPELINE)) != 0u64 {
+        usage = usage | 524288u32 // acceleration structure build input
+        if (st.vk_caps_hi & GPU_CAP_HI_GFX_RAY_PIPELINE) != 0u64 { usage = usage | 1024u32 } // SBT
+    }
     if gpu_vk_create_bda_buf(st, ncap, usage, st.vk_stage_mem_idx, &nb, &nm, &nbda) != GPU_OK {
         return GPU_ERR_ALLOC
     }
@@ -1860,6 +1920,7 @@ fn gpu_vk_record_begin(st: *GpuRtState, s: *GpuSubmission, transfer: bool, want_
     var pool = st.vk_cmd_pool
     var cb = &s.cmd_buf
     if transfer && timeline { pool = st.vk_xfer_pool; cb = &s.xfer_buf }
+    if s.compute_only && st.vk_compute_q != 0u64 { pool = st.vk_compute_pool; cb = &s.compute_buf }
     if cb[0] == 0u64 {
         var info: [32]u8
         gpu_wr32(&info[0], 0, 40u32)
@@ -1915,10 +1976,11 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
     var cb = s.cmd_buf
     var queue = stream.native
     if transfer && stream.sem != 0u64 { cb = s.xfer_buf; queue = st.vk_xfer_q }
+    if s.compute_only && st.vk_compute_q != 0u64 { cb = s.compute_buf; queue = st.vk_compute_q }
     let finish = st.vk_EndCommandBuffer as extern fn(u64) -> i32
     if finish(cb) != 0 { return GPU_ERR_LAUNCH }
     if stream.sem != 0u64 {
-        var waits: [GPU_STREAMS * 48]u8
+        var waits: [(GPU_STREAMS + 1) * 48]u8
         var n: i64 = 0
         // In-order on this stream. Import all host-observed dependencies
         // across native queues without waiting for unobserved work there.
@@ -1930,7 +1992,12 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
                 n += 1
             }
         }
-        var sig: [48]u8
+        if s.present_wait != 0u64 {
+            gpu_vk_sem_info(&waits[n * 48], s.present_wait, 0u64)
+            n += 1
+        }
+        var sig: [96]u8
+        if s.present_signal != 0u64 { gpu_vk_sem_info(&sig[48], s.present_signal, 0u64) }
         gpu_vk_sem_info(&sig[0], stream.sem, stream.issued + 1u64)
         var cmd: [32]u8
         gpu_wr32(&cmd[0], 0, 1000314006u32)
@@ -1941,7 +2008,7 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
         gpu_wr64(&si[0], 24, (&waits[0]) as u64)
         gpu_wr32(&si[0], 32, 1u32)
         gpu_wr64(&si[0], 40, (&cmd[0]) as u64)
-        gpu_wr32(&si[0], 48, 1u32)
+        gpu_wr32(&si[0], 48, 1u32 + ((s.present_signal != 0u64) as u32))
         gpu_wr64(&si[0], 56, (&sig[0]) as u64)
         let submit = st.vk_QueueSubmit2 as extern fn(u64, u32, *const u8, u64) -> i32
         if submit(queue, 1u32, &si[0], 0u64) != 0 { return GPU_ERR_LAUNCH }
@@ -1953,9 +2020,26 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
         gpu_wr32(&si[0], 0, 4u32)
         gpu_wr32(&si[0], 40, 1u32)
         gpu_wr64(&si[0], 48, (&cb) as u64)
+        var stages: u32 = 65536u32
+        if s.present_wait != 0u64 {
+            gpu_wr32(&si[0], 16, 1u32)
+            gpu_wr64(&si[0], 24, (&s.present_wait) as u64)
+            gpu_wr64(&si[0], 32, (&stages) as u64)
+            gpu_wr32(&si[0], 56, 1u32)
+            gpu_wr64(&si[0], 64, (&s.present_signal) as u64)
+        }
         if submit(queue, 1u32, &si[0], s.fence) != 0 { return GPU_ERR_LAUNCH }
     }
     return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_vk_surface_close(st: *GpuRtState, inst: u64) {
+    if st.vk_surface == 0u64 { return }
+    let get = st.vk_gipa as extern fn(u64, *const u8) -> *void
+    let destroy = get(inst, "vkDestroySurfaceKHR") as extern fn(u64, u64, *const u8)
+    destroy(inst, st.vk_surface, null as *const u8)
+    st.vk_surface = 0u64
 }
 
 @allow(mem_all)
@@ -1978,6 +2062,9 @@ fn gpu_vk_teardown(st: *GpuRtState) {
 
         if st.vk_q != 0u64 && (fn_qw as *void) != null { fn_qw(st.vk_q) }
         if st.vk_xfer_q != 0u64 && st.vk_xfer_q != st.vk_q && (fn_qw as *void) != null { fn_qw(st.vk_xfer_q) }
+        if st.vk_compute_q != 0u64 && (fn_qw as *void) != null { fn_qw(st.vk_compute_q) }
+        if st.vk_compute_pool != 0u64 { fn_dcp(st.vk_dev, st.vk_compute_pool, null as *const u8) }
+        if st.vk_gfx != null { st.vk_gfx_cleanup(st.vk_gfx); st.vk_gfx = null as *u8 }
         var pi: i64 = 0
         while pi < st.vk_pipe_cnt {
             if st.vk_pipes[pi].pipe_h != 0u64 && (fn_dp as *void) != null { fn_dp(st.vk_dev, st.vk_pipes[pi].pipe_h, null as *const u8) }
@@ -2022,6 +2109,7 @@ fn gpu_vk_teardown(st: *GpuRtState) {
         st.vk_dev = 0u64
     }
     if st.vk_inst != 0u64 {
+        gpu_vk_surface_close(st, st.vk_inst)
         let fn_di = st.vk_DestroyInstance as extern fn(u64, *const u8)
         if (fn_di as *void) != null { fn_di(st.vk_inst, null as *const u8) }
         st.vk_inst = 0u64
@@ -2037,6 +2125,19 @@ fn gpu_vk_teardown(st: *GpuRtState) {
     st.vk_pipe_cap = 0
     st.vk_pipe_cnt = 0
     gpu_buf_teardown(st)
+}
+
+// Indices in VkPhysicalDeviceFeatures. Graphics enables independent blend,
+// indirect draws, compressed textures and shader stores/atomics only when advertised.
+@allow(mem_all)
+fn gpu_vk_graphics_features(st: *GpuRtState, q: *const u8, e: *u8) {
+    if !st.vk_graphics { return }
+    for i in 0..27 {
+        if ((0x06700608u32 >> (i as u32)) & 1u32) != 0u32 && gpu_rd32(q, i * 4) != 0u32 {
+            gpu_wr32(e, i * 4, 1u32)
+            st.vk_graphics_features = st.vk_graphics_features | (1u32 << (i as u32))
+        }
+    }
 }
 
 @allow(mem_all)
@@ -2115,7 +2216,7 @@ fn gpu_vk_init_candidate(
     // enables VK_KHR_portability_enumeration and sets ENUMERATE_PORTABILITY (flags bit 0).
     // A 1.0 instance needs VK_KHR_get_physical_device_properties2 to query (and so enable) VK_KHR_shader_atomic_int64
     // and the shaderInt8 feature of VK_KHR_shader_float16_int8.
-    var inst_exts: [2]*const u8
+    var inst_exts: [6]*const u8
     var inst_ext_cnt: u32 = 0u32
     var use_port_enum = false
     when os == "macos" {
@@ -2129,6 +2230,22 @@ fn gpu_vk_init_candidate(
     if inst_ver == 10 && gpu_vk_inst_has_ext(fn_gipa0, "VK_KHR_get_physical_device_properties2") {
         inst_exts[inst_ext_cnt] = "VK_KHR_get_physical_device_properties2"; inst_ext_cnt += 1u32
         has_gpdp2 = true
+    }
+    var maintenance = false
+    var maintenance_khr = false
+    if st.vk_surface_ext != null {
+        let disable = gpu_getenv("FICSH_GPU_DISABLE_PRESENT_FENCE")
+        if inst_ver >= 13 && (disable == null || !gpu_cstr_eq(disable, "1")) && gpu_vk_inst_has_ext(fn_gipa0, "VK_KHR_get_surface_capabilities2") {
+            maintenance_khr = gpu_vk_inst_has_ext(fn_gipa0, "VK_KHR_surface_maintenance1")
+            maintenance = gpu_vk_inst_has_ext(fn_gipa0, "VK_EXT_surface_maintenance1")
+            if maintenance || maintenance_khr {
+                inst_exts[inst_ext_cnt] = "VK_KHR_get_surface_capabilities2"; inst_ext_cnt += 1u32
+                if maintenance { inst_exts[inst_ext_cnt] = "VK_EXT_surface_maintenance1"; inst_ext_cnt += 1u32 }
+                if maintenance_khr { inst_exts[inst_ext_cnt] = "VK_KHR_surface_maintenance1"; inst_ext_cnt += 1u32 }
+            }
+        }
+        inst_exts[inst_ext_cnt] = "VK_KHR_surface"; inst_ext_cnt += 1u32
+        inst_exts[inst_ext_cnt] = st.vk_surface_ext; inst_ext_cnt += 1u32
     }
     if inst_ext_cnt > 0u32 {
         gpu_wr32(&ici[0], 48, inst_ext_cnt)
@@ -2164,17 +2281,29 @@ fn gpu_vk_init_candidate(
     let fn_gp2  = fn_gipa(inst, "vkGetPhysicalDeviceProperties2") as extern fn(u64, *u8)
     let fn_cd   = fn_gipa(inst, "vkCreateDevice") as extern fn(u64, *const u8, *const u8, *u64) -> i32
     let p_gdpa  = fn_gipa(inst, "vkGetDeviceProcAddr")
+    st.vk_gipa = p_gipa
+    var present_support: extern fn(u64, u32, u64, *u32) -> i32
+    if st.vk_surface_ext != null {
+        let create = fn_gipa(inst, st.vk_surface_create) as extern fn(u64, *const u8, *const u8, *u64) -> i32
+        present_support = fn_gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR") as extern fn(u64, u32, u64, *u32) -> i32
+        if create as *void == null || present_support as *void == null ||
+           create(inst, st.vk_surface_info, null as *const u8, &st.vk_surface) != 0 {
+            fn_di(inst, null as *const u8); dlclose(lib); return false
+        }
+        st.vk_surface_info = null as *const u8
+    }
+    var cand_present: [16]u32
 
     var pcnt: u32 = 0u32
     if fn_epd(inst, &pcnt, null as *u64) != 0 || pcnt == 0u32 {
         if dbg { gpu_eprint("[ficsh-gpu vulkan] no physical devices\n") }
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
     var pdevs: [16]u64
     var capped: u32 = pcnt
     if capped > 16u32 { capped = 16u32 }
     if fn_epd(inst, &capped, &pdevs[0]) != 0 {
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
 
     var cand_phys: [16]u64
@@ -2205,7 +2334,7 @@ fn gpu_vk_init_candidate(
         }
         if dev_api > inst_ver { dev_api = inst_ver }
         if req_ver >= 10 && dev_api < req_ver { pi += 1; continue }
-        if want_cpu != 0 && dtype != 4 { pi += 1; continue }
+        if want_cpu == 1 && dtype != 4 { pi += 1; continue }
         if want_cpu == 0 && dtype == 4 { pi += 1; continue }
 
         var qfc: u32 = 0u32
@@ -2223,7 +2352,7 @@ fn gpu_vk_init_candidate(
         while qi < (qf_cap as i64) {
             let fl = gpu_rd32(&qf_buf[0], qi * 24)
             let cnt = gpu_rd32(&qf_buf[0], qi * 24 + 4)
-            if cnt > 0u32 && (fl & 2u32) != 0u32 {
+            if cnt > 0u32 && (fl & 2u32) != 0u32 && (!st.vk_graphics || (fl & 1u32) != 0u32) {
                 if want_compute_only && (fl & 1u32) == 0u32 {
                     qf_found = qi
                     break
@@ -2243,6 +2372,18 @@ fn gpu_vk_init_candidate(
         }
         if qf_found < 0 { pi += 1; continue }
         if xf_found < 0 { xf_found = qf_found }
+        var present = qf_found
+        if st.vk_surface != 0u64 {
+            present = -1
+            for j in 0..(qf_cap as i64) {
+                var ok: u32
+                if present_support(pd, j as u32, st.vk_surface, &ok) == 0 && ok != 0u32 {
+                    present = j
+                    if j == qf_found { break }
+                }
+            }
+            if present < 0 { pi += 1; continue }
+        }
 
         var score: i64 = 1
         if dtype == 2 { score = 100 }
@@ -2257,6 +2398,7 @@ fn gpu_vk_init_candidate(
             cand_mpc[pos]  = cand_mpc[pos - 1]
             cand_queues[pos] = cand_queues[pos - 1]
             cand_qf[pos]   = cand_qf[pos - 1]
+            cand_present[pos] = cand_present[pos - 1]
             cand_xf[pos]   = cand_xf[pos - 1]
             cand_sc[pos]   = cand_sc[pos - 1]
             pos -= 1
@@ -2267,6 +2409,7 @@ fn gpu_vk_init_candidate(
         cand_mpc[pos]  = gpu_rd32(&props[0], 328)
         cand_queues[pos] = gpu_rd32(&qf_buf[0], qf_found * 24 + 4)
         cand_qf[pos]   = qf_found as u32
+        cand_present[pos] = present as u32
         cand_xf[pos]   = xf_found as u32
         cand_sc[pos]   = score
         cand_cnt += 1
@@ -2276,10 +2419,10 @@ fn gpu_vk_init_candidate(
     if probe != null { probe.count = cand_cnt }
     if cand_cnt == 0 {
         if dbg { gpu_eprint("[ficsh-gpu vulkan] no usable device of the requested kind (GPU vs CPU) and version\n") }
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
     if dev_idx < 0 || dev_idx >= cand_cnt {
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
 
     var chosen_phys: u64 = cand_phys[dev_idx]
@@ -2288,6 +2431,28 @@ fn gpu_vk_init_candidate(
     let chosen_max_pc: u32 = cand_mpc[dev_idx]
     let chosen_qfam: u32 = cand_qf[dev_idx]
     let chosen_xfam: u32 = cand_xf[dev_idx]
+    let present_fam = cand_present[dev_idx]
+    var compute_fam = chosen_qfam
+
+    if st.vk_graphics {
+        var props: [824]u8
+        fn_gpd(chosen_phys, &props[0])
+        st.vk_max_indirect = gpu_rd32(&props[0], 560)
+        st.vk_timestamp_period = *(&props[720] as *f32)
+        var families: [768]u8
+        var num = 32u32
+        fn_gqfp(chosen_phys, &num, &families[0])
+        let mask_compute = gpu_getenv("FICSH_GPU_DISABLE_COMPUTE_QUEUE")
+        if mask_compute == null || !gpu_cstr_eq(mask_compute, "1") {
+            for i in 0..(num as i64) {
+                if (gpu_rd32(&families[0], i * 24) & 3u32) == 2u32 && gpu_rd32(&families[0], i * 24 + 4) != 0u32 {
+                    compute_fam = i as u32
+                    break
+                }
+            }
+        }
+        st.vk_timestamp_bits = gpu_rd32(&families[0], (chosen_qfam as i64) * 24 + 8)
+    }
 
     // Enumerate supported device extensions
     var ext_cnt: u32 = 0u32
@@ -2316,6 +2481,22 @@ fn gpu_vk_init_candidate(
     let has_ext_sg_ctrl   = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_subgroup_size_control")
     let has_ext_max_reconv = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_shader_maximal_reconvergence")
     let has_ext_ai64      = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_shader_atomic_int64")
+    let mask_mesh = gpu_getenv("FICSH_GPU_DISABLE_MESH")
+    let khr_fence = maintenance_khr && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_swapchain_maintenance1")
+    let has_fence = chosen_api >= 13 && (khr_fence || (maintenance && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_swapchain_maintenance1")))
+    let mask_as = gpu_getenv("FICSH_GPU_DISABLE_RAY_TRACING")
+    let mask_query = gpu_getenv("FICSH_GPU_DISABLE_RAY_QUERY")
+    let mask_rt = gpu_getenv("FICSH_GPU_DISABLE_RAY_PIPELINE")
+    let has_as = st.vk_graphics && chosen_api >= 13 && (mask_as == null || !gpu_cstr_eq(mask_as, "1")) &&
+        gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_deferred_host_operations") &&
+        gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_acceleration_structure")
+    let has_query = has_as && (mask_query == null || !gpu_cstr_eq(mask_query, "1")) && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_ray_query")
+    let has_rt = has_as && (mask_rt == null || !gpu_cstr_eq(mask_rt, "1")) && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_ray_tracing_pipeline")
+    let mask_interlock = gpu_getenv("FICSH_GPU_DISABLE_INTERLOCK")
+    let has_interlock = st.vk_graphics && chosen_api >= 13 && (mask_interlock == null || !gpu_cstr_eq(mask_interlock, "1")) &&
+        gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_fragment_shader_interlock")
+    let has_ext_mesh = st.vk_graphics && chosen_api >= 13 &&
+        (mask_mesh == null || !gpu_cstr_eq(mask_mesh, "1")) && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_mesh_shader")
     let has_ext_wgel      = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_workgroup_memory_explicit_layout")
     let has_ext_fc        = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_shader_float_controls")
     let has_ext_sgext     = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_shader_subgroup_extended_types")
@@ -2351,12 +2532,13 @@ fn gpu_vk_init_candidate(
     var stg_m = gpu_vk_find_mem_type(&mprops[0], 0xFFFFFFFFu32, 2u32 | 4u32 | 8u32) // HOST_VISIBLE|COHERENT|CACHED
     if stg_m < 0 { stg_m = gpu_vk_find_mem_type(&mprops[0], 0xFFFFFFFFu32, 2u32 | 4u32) }
     if dev_m < 0 || stg_m < 0 {
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
 
     // Discover & enable features/capabilities based on chosen Vulkan API version & extensions
-    var en_exts: [16]*const u8
+    var en_exts: [40]*const u8
     var en_ext_cnt: u32 = 0u32
+    if st.vk_surface_ext != null { en_exts[en_ext_cnt] = "VK_KHR_swapchain"; en_ext_cnt += 1u32 }
     if has_ext_port_sub { en_exts[en_ext_cnt] = "VK_KHR_portability_subset"; en_ext_cnt += 1u32 }
 
     var caps_lo: u64 = GPU_CAP_LO_FMA_F32
@@ -2397,6 +2579,12 @@ fn gpu_vk_init_candidate(
     var e_cmf: [24]u8;  gpu_zero(&e_cmf[0], 24);  gpu_wr32(&e_cmf[0], 0, 1000506000u32)
     var e_mr:  [24]u8;  gpu_zero(&e_mr[0], 24);   gpu_wr32(&e_mr[0], 0, 1000434000u32)
     var e_ai64: [24]u8; gpu_zero(&e_ai64[0], 24); gpu_wr32(&e_ai64[0], 0, 1000180000u32) // ShaderAtomicInt64Features
+    var e_present: [24]u8; gpu_wr32(&e_present[0], 0, 1000275000u32)
+    var e_as: [40]u8; gpu_wr32(&e_as[0], 0, 1000150013u32)
+    var e_query: [24]u8; gpu_wr32(&e_query[0], 0, 1000348013u32)
+    var e_rt: [40]u8; gpu_wr32(&e_rt[0], 0, 1000347000u32)
+    var e_lock: [32]u8; gpu_wr32(&e_lock[0], 0, 1000251000u32)
+    var e_mesh: [40]u8; gpu_wr32(&e_mesh[0], 0, 1000328000u32)
     var e_wgel: [32]u8; gpu_zero(&e_wgel[0], 32); gpu_wr32(&e_wgel[0], 0, 1000336000u32) // WorkgroupMemoryExplicitLayoutFeaturesKHR
     var e_sgx: [24]u8;  gpu_zero(&e_sgx[0], 24);  gpu_wr32(&e_sgx[0], 0, 1000175000u32) // ShaderSubgroupExtendedTypesFeatures
     var e10_next: u64 = 0u64
@@ -2405,6 +2593,7 @@ fn gpu_vk_init_candidate(
     if chosen_api == 10 {
         var q_f10: [220]u8; gpu_zero(&q_f10[0], 220)
         fn_gpdf(chosen_phys, &q_f10[0])
+        gpu_vk_graphics_features(st, &q_f10[0], &e_f10[0])
         if gpu_rd32(&q_f10[0], 156) != 0u32 { gpu_wr32(&e_f10[0], 156, 1u32); caps_lo = caps_lo | GPU_CAP_LO_F64 | GPU_CAP_LO_FMA_F64 }
         if gpu_rd32(&q_f10[0], 160) != 0u32 { gpu_wr32(&e_f10[0], 160, 1u32); caps_lo = caps_lo | GPU_CAP_LO_I64 }
         if gpu_rd32(&q_f10[0], 164) != 0u32 { gpu_wr32(&e_f10[0], 164, 1u32); caps_lo = caps_lo | GPU_CAP_LO_I16 }
@@ -2508,7 +2697,7 @@ fn gpu_vk_init_candidate(
             var p_f12: [208]u8; gpu_zero(&p_f12[0], 208); gpu_wr32(&p_f12[0], 0, 51u32)
             gpu_wr64(&p_f2[0], 8, (&p_f12[0]) as u64)
             fn_gf2(chosen_phys, &p_f2[0])
-            if gpu_rd32(&p_f12[0], 168) == 0u32 || gpu_rd32(&p_f12[0], 180) == 0u32 ||
+            if (st.vk_graphics && gpu_rd32(&p_f2[0], 176) == 0u32) || gpu_rd32(&p_f12[0], 168) == 0u32 || gpu_rd32(&p_f12[0], 180) == 0u32 ||
                gpu_rd32(&p_f12[0], 184) == 0u32 || gpu_rd32(&p_f12[0], 140) == 0u32 {
                 if dbg { gpu_eprint("[ficsh-gpu vulkan] device lacks BDA/memory model/scalar layout; using the Vulkan 1.1 path\n") }
                 chosen_api = 11
@@ -2591,6 +2780,7 @@ fn gpu_vk_init_candidate(
             if has_ext_sg_ctrl { gpu_wr64(q_tail, 8, (&q_sgc[0]) as u64); q_tail = &q_sgc[0] }
             if has_ext_sgext { gpu_wr64(q_tail, 8, (&q_sgx[0]) as u64); q_tail = &q_sgx[0] }
             fn_gf2(chosen_phys, &q_f2[0])
+            gpu_vk_graphics_features(st, &q_f2[16], &e_f2[16])
 
             var e_tail: *u8 = &e_f2[0]
             if gpu_rd32(&q_f2[0], 172) != 0u32 { gpu_wr32(&e_f2[0], 172, 1u32); caps_lo = caps_lo | GPU_CAP_LO_F64 | GPU_CAP_LO_FMA_F64 }
@@ -2701,10 +2891,50 @@ fn gpu_vk_init_candidate(
             if chosen_api >= 14 { gpu_wr64(q_tail, 8, (&q_f14[0]) as u64); q_tail = &q_f14[0] }
             if has_ext_coop_mat { gpu_wr64(q_tail, 8, (&q_cmf[0]) as u64); q_tail = &q_cmf[0] }
             if has_ext_max_reconv { gpu_wr64(q_tail, 8, (&q_mr[0]) as u64); q_tail = &q_mr[0] }
+            var q_present: [24]u8; gpu_wr32(&q_present[0], 0, 1000275000u32)
+            var q_as: [40]u8; gpu_wr32(&q_as[0], 0, 1000150013u32)
+            var q_query: [24]u8; gpu_wr32(&q_query[0], 0, 1000348013u32)
+            var q_rt: [40]u8; gpu_wr32(&q_rt[0], 0, 1000347000u32)
+            var q_lock: [32]u8; gpu_wr32(&q_lock[0], 0, 1000251000u32)
+            var q_mesh: [40]u8; gpu_wr32(&q_mesh[0], 0, 1000328000u32)
             var q_wgel: [32]u8; gpu_zero(&q_wgel[0], 32); gpu_wr32(&q_wgel[0], 0, 1000336000u32)
+            if has_fence { gpu_wr64(q_tail, 8, (&q_present[0]) as u64); q_tail = &q_present[0] }
+            if has_as { gpu_wr64(q_tail, 8, (&q_as[0]) as u64); q_tail = &q_as[0] }
+            if has_query { gpu_wr64(q_tail, 8, (&q_query[0]) as u64); q_tail = &q_query[0] }
+            if has_rt { gpu_wr64(q_tail, 8, (&q_rt[0]) as u64); q_tail = &q_rt[0] }
+            if has_interlock { gpu_wr64(q_tail, 8, (&q_lock[0]) as u64); q_tail = &q_lock[0] }
+            if has_ext_mesh { gpu_wr64(q_tail, 8, (&q_mesh[0]) as u64); q_tail = &q_mesh[0] }
             if has_ext_wgel { gpu_wr64(q_tail, 8, (&q_wgel[0]) as u64); q_tail = &q_wgel[0] }
             fn_gf2(chosen_phys, &q_f2[0])
+            gpu_vk_graphics_features(st, &q_f2[16], &e_f2[16])
 
+            let no_tess = gpu_getenv("FICSH_GPU_DISABLE_TESSELLATION")
+            let no_geom = gpu_getenv("FICSH_GPU_DISABLE_GEOMETRY")
+            if st.vk_graphics && chosen_api >= 13 {
+                if gpu_rd32(&q_f2[0], 32) != 0u32 && (no_geom == null || !gpu_cstr_eq(no_geom, "1")) {
+                    gpu_wr32(&e_f2[0], 32, 1u32)
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_GEOMETRY
+                }
+                if gpu_rd32(&q_f2[0], 36) != 0u32 && (no_tess == null || !gpu_cstr_eq(no_tess, "1")) {
+                    gpu_wr32(&e_f2[0], 36, 1u32)
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_TESSELLATION
+                }
+            }
+            if st.vk_graphics && gpu_rd32(&q_f12[0], 20) != 0u32 {
+                gpu_wr32(&e_f12[0], 20, 1u32) // drawIndirectCount
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_INDIRECT_COUNT
+            }
+            let no_index = gpu_getenv("FICSH_GPU_DISABLE_INDEXING")
+            if st.vk_graphics && gpu_rd32(&q_f12[0], 72) != 0u32 && (no_index == null || !gpu_cstr_eq(no_index, "1")) {
+                gpu_wr32(&e_f12[0], 72, 1u32) // shaderSampledImageArrayNonUniformIndexing
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_DESCRIPTOR_INDEXING
+                let no_heap = gpu_getenv("FICSH_GPU_DISABLE_HEAP")
+                if gpu_rd32(&q_f12[0], 128) != 0u32 && gpu_rd32(&q_f12[0], 132) != 0u32 && (no_heap == null || !gpu_cstr_eq(no_heap, "1")) {
+                    gpu_wr32(&e_f12[0], 128, 1u32)
+                    gpu_wr32(&e_f12[0], 132, 1u32)
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_HEAP
+                }
+            }
             if gpu_rd32(&q_f12[0], 168) != 0u32 && gpu_rd32(&q_f12[0], 180) != 0u32 &&
                gpu_rd32(&q_f12[0], 184) != 0u32 && gpu_rd32(&q_f12[0], 140) != 0u32 {
                 has_bda = 1
@@ -2714,7 +2944,7 @@ fn gpu_vk_init_candidate(
                 gpu_wr32(&e_f12[0], 184, 1u32)
                 caps_lo = caps_lo | GPU_CAP_LO_BDA_64 | GPU_CAP_LO_VULKAN_MEM_MODEL | GPU_CAP_LO_VMM_DEVICE_SCOPE | GPU_CAP_LO_SCALAR_BLOCK_LAYOUT
             } else {
-                fn_di(inst, null as *const u8); dlclose(lib); return false
+                gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
             }
 
             if gpu_rd32(&q_f2[0], 172) != 0u32 { gpu_wr32(&e_f2[0], 172, 1u32); caps_lo = caps_lo | GPU_CAP_LO_F64 | GPU_CAP_LO_FMA_F64 }
@@ -2751,6 +2981,10 @@ fn gpu_vk_init_candidate(
             var e_tail: *u8 = &e_f12[0]
 
             if chosen_api >= 13 {
+                if st.vk_graphics && gpu_rd32(&q_f13[0], 64) != 0u32 {
+                    gpu_wr32(&e_f13[0], 64, 1u32) // dynamicRendering
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_DYNAMIC_RENDERING
+                }
                 gpu_wr32(&e_f13[0], 44, gpu_rd32(&q_f13[0], 44)) // subgroupSizeControl
                 gpu_wr32(&e_f13[0], 48, gpu_rd32(&q_f13[0], 48)) // computeFullSubgroups
                 gpu_wr32(&e_f13[0], 52, gpu_rd32(&q_f13[0], 52)) // synchronization2
@@ -2837,6 +3071,57 @@ fn gpu_vk_init_candidate(
                 en_exts[en_ext_cnt] = "VK_KHR_shader_maximal_reconvergence"; en_ext_cnt += 1u32
                 caps_lo = caps_lo | GPU_CAP_LO_MAXIMAL_RECONVERGENCE
             }
+            if has_fence && gpu_rd32(&q_present[0], 16) != 0u32 {
+                gpu_wr32(&e_present[0], 16, 1u32)
+                gpu_wr64(e_tail, 8, (&e_present[0]) as u64); e_tail = &e_present[0]
+                if khr_fence { en_exts[en_ext_cnt] = "VK_KHR_swapchain_maintenance1" }
+                else { en_exts[en_ext_cnt] = "VK_EXT_swapchain_maintenance1" }
+                en_ext_cnt += 1u32
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_PRESENT_FENCE
+            }
+            let enable_query = has_query && gpu_rd32(&q_query[0], 16) != 0u32
+            let enable_rt = has_rt && gpu_rd32(&q_rt[0], 16) != 0u32
+            if has_bda != 0 && (enable_query || enable_rt) && gpu_rd32(&q_as[0], 16) != 0u32 {
+                gpu_wr32(&e_as[0], 16, 1u32)
+                gpu_wr64(e_tail, 8, (&e_as[0]) as u64); e_tail = &e_as[0]
+                en_exts[en_ext_cnt] = "VK_KHR_deferred_host_operations"; en_ext_cnt += 1u32
+                en_exts[en_ext_cnt] = "VK_KHR_acceleration_structure"; en_ext_cnt += 1u32
+                if enable_query {
+                    gpu_wr32(&e_query[0], 16, 1u32)
+                    gpu_wr64(e_tail, 8, (&e_query[0]) as u64); e_tail = &e_query[0]
+                    en_exts[en_ext_cnt] = "VK_KHR_ray_query"; en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_RAY_QUERY
+                }
+                if enable_rt {
+                    gpu_wr32(&e_rt[0], 16, 1u32)
+                    gpu_wr64(e_tail, 8, (&e_rt[0]) as u64); e_tail = &e_rt[0]
+                    en_exts[en_ext_cnt] = "VK_KHR_ray_tracing_pipeline"; en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_RAY_PIPELINE
+                }
+            }
+            if has_interlock && gpu_rd32(&q_lock[0], 20) != 0u32 && (st.vk_graphics_features & (1u32 << 26u32)) != 0u32 {
+                gpu_wr32(&e_lock[0], 20, 1u32)
+                gpu_wr64(e_tail, 8, (&e_lock[0]) as u64); e_tail = &e_lock[0]
+                en_exts[en_ext_cnt] = "VK_EXT_fragment_shader_interlock"; en_ext_cnt += 1u32
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_FRAGMENT_INTERLOCK
+            }
+            let mask_views = gpu_getenv("FICSH_GPU_DISABLE_MULTIVIEW")
+            if (caps_hi & GPU_CAP_HI_GFX_DYNAMIC_RENDERING) != 0u64 && gpu_rd32(&q_f11[0], 32) != 0u32 &&
+               (mask_views == null || !gpu_cstr_eq(mask_views, "1")) {
+                gpu_wr32(&e_f11[0], 32, 1u32)
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_MULTIVIEW
+            }
+            if has_ext_mesh && gpu_rd32(&q_mesh[0], 20) != 0u32 {
+                gpu_wr32(&e_mesh[0], 20, 1u32)
+                caps_hi = caps_hi | GPU_CAP_HI_GFX_MESH_SHADER
+                let mask_task = gpu_getenv("FICSH_GPU_DISABLE_TASK")
+                if gpu_rd32(&q_mesh[0], 16) != 0u32 && (mask_task == null || !gpu_cstr_eq(mask_task, "1")) {
+                    gpu_wr32(&e_mesh[0], 16, 1u32)
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_TASK_SHADER
+                }
+                gpu_wr64(e_tail, 8, (&e_mesh[0]) as u64); e_tail = &e_mesh[0]
+                en_exts[en_ext_cnt] = "VK_EXT_mesh_shader"; en_ext_cnt += 1u32
+            }
             if has_ext_wgel && gpu_rd32(&q_wgel[0], 16) != 0u32 {
                 gpu_wr32(&e_wgel[0], 16, 1u32) // workgroupMemoryExplicitLayout
                 if gpu_rd32(&q_wgel[0], 28) != 0u32 {
@@ -2869,7 +3154,7 @@ fn gpu_vk_init_candidate(
         probe.coverage = 0
         if bundle != null { probe.coverage = gpu_bundle_cov_vk(bundle, chosen_api, caps_lo, caps_hi) }
         if open_min_cov < 0 || probe.coverage < open_min_cov {
-            fn_di(inst, null as *const u8)
+            gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8)
             dlclose(lib)
             return open_min_cov < 0
         }
@@ -2880,8 +3165,8 @@ fn gpu_vk_init_candidate(
     st.vk_queue_count = cand_queues[dev_idx]
     if st.vk_queue_count > GPU_STREAMS as u32 { st.vk_queue_count = GPU_STREAMS as u32 }
     if has_timeline == 0 || has_sync2 == 0 { st.vk_queue_count = 1u32 }
-    var dqci: [80]u8 // up to 2 VkDeviceQueueCreateInfo (40B each)
-    gpu_zero(&dqci[0], 80)
+    var dqci: [160]u8 // graphics/compute, transfer, presentation and dedicated compute
+    gpu_zero(&dqci[0], 160)
     gpu_wr32(&dqci[0], 0, 2u32) // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
     gpu_wr32(&dqci[0], 20, chosen_qfam)
     gpu_wr32(&dqci[0], 24, st.vk_queue_count)
@@ -2895,6 +3180,23 @@ fn gpu_vk_init_candidate(
         gpu_wr64(&dqci[0], 40 + 32, (&prio) as u64)
     }
 
+    if present_fam != chosen_qfam && present_fam != chosen_xfam {
+        let pos = 40 * (qci_cnt as i64)
+        gpu_wr32(&dqci[0], pos, 2u32)
+        gpu_wr32(&dqci[0], pos + 20, present_fam)
+        gpu_wr32(&dqci[0], pos + 24, 1u32)
+        gpu_wr64(&dqci[0], pos + 32, (&prio) as u64)
+        qci_cnt += 1u32
+    }
+    if has_timeline == 0 || has_sync2 == 0 { compute_fam = chosen_qfam }
+    if compute_fam != chosen_qfam && compute_fam != present_fam {
+        let pos = 40 * (qci_cnt as i64)
+        gpu_wr32(&dqci[0], pos, 2u32)
+        gpu_wr32(&dqci[0], pos + 20, compute_fam)
+        gpu_wr32(&dqci[0], pos + 24, 1u32)
+        gpu_wr64(&dqci[0], pos + 32, (&prio) as u64)
+        qci_cnt += 1u32
+    }
     let env_qp = gpu_getenv("FICSH_GPU_QUEUE_PRIORITY")
     var req_qprio: u32 = 0u32
     if env_qp != null {
@@ -2943,7 +3245,7 @@ fn gpu_vk_init_candidate(
         cd_rc = fn_cd(chosen_phys, &dci[0], null as *const u8, &dev)
     }
     if cd_rc != 0 || dev == 0u64 {
-        fn_di(inst, null as *const u8); dlclose(lib); return false
+        gpu_vk_surface_close(st, inst); fn_di(inst, null as *const u8); dlclose(lib); return false
     }
     if dbg {
         gpu_eprint("[ficsh-gpu vulkan] queue family="); gpu_eprint_u64(chosen_qfam as u64)
@@ -3096,6 +3398,11 @@ fn gpu_vk_init_candidate(
 
     let fn_gq = st.vk_GetDeviceQueue as extern fn(u64, u32, u32, *u64)
     fn_gq(dev, chosen_qfam, 0u32, &st.vk_q)
+    if st.vk_surface != 0u64 {
+        st.vk_present_family = present_fam
+        fn_gq(dev, present_fam, 0u32, &st.vk_present_q)
+        st.vk_caps_hi = st.vk_caps_hi | GPU_CAP_HI_GFX_SWAPCHAIN
+    }
     if chosen_xfam != chosen_qfam {
         fn_gq(dev, chosen_xfam, 0u32, &st.vk_xfer_q)
     } else {
@@ -3123,6 +3430,16 @@ fn gpu_vk_init_candidate(
         if !gpu_vk_stream_sem(st, &st.streams[0]) { st.vk_has_timeline = 0 }
     }
 
+    // A dedicated compute family follows the same stream timeline. Images
+    // and buffers use concurrent sharing across the participating families.
+    if compute_fam != chosen_qfam && st.streams[0].sem != 0u64 {
+        gpu_wr32(&cpci[0], 20, compute_fam)
+        if fn_ccp(dev, &cpci[0], null as *const u8, &st.vk_compute_pool) == 0 {
+            st.vk_compute_fam = compute_fam
+            fn_gq(dev, compute_fam, 0u32, &st.vk_compute_q)
+            st.vk_caps_hi = st.vk_caps_hi | GPU_CAP_HI_GFX_COMPUTE_QUEUE
+        }
+    }
     // Each slot has an aligned record on both sides of the readback.
     let trap_usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
     if gpu_vk_create_bda_buf(st, GPU_TRAP_BYTES, trap_usage, st.vk_dev_mem_idx, &st.vk_trap_buf, &st.vk_trap_mem, &st.vk_trap_bda) != GPU_OK {
@@ -3443,41 +3760,13 @@ fn gpu_vk_note_sz(st: *GpuRtState, bundle: *const u8, kid: i64) {
 }
 
 @allow(mem_all)
-fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, pick_sg: i64, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
-    // wg_x/y/z come from gpu_rt_resolve_geometry: the kernel's fixed workgroup, else cfg.workgroup with defaults.
-    // pick_sg is the subgroup size gpu_vk_launch chose (gpu_vk_pick_sg_size, or gpu_vk_coop_x_fit): 0 keeps the
-    // driver's default. The choice depends only on the kernel, its workgroup X and the device, so the cache key
-    // (bundle, kernel, workgroup) still names one pipeline.
-    let fixed_wx = gpu_rd32(meta, 32)
-    let key_wy = wg_y
-    let key_wz = wg_z
-    let use_wx = wg_x
-
-    var pi: i64 = 0
-    while pi < st.vk_pipe_cnt {
-        let e = &st.vk_pipes[pi]
-        if e.bundle == bundle && e.kid == kid && e.wg_x == use_wx && e.wg_y == key_wy && e.wg_z == key_wz {
-            *out_pl = e.pl_h
-            *out_pipe = e.pipe_h
-            *out_dsl = e.dsl_h
-            return GPU_OK
-        }
-        pi += 1
-    }
-
+fn gpu_vk_shader_module(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, out: *u64) -> i64 {
     let k_cnt       = gpu_rd32(bundle, 12) as i64
     let m_cnt       = gpu_rd32(bundle, 20) as i64
     let btbl_off    = 32 + k_cnt * 24 + m_cnt * GPU_BUNDLE_META_STRIDE
     let blob_idx    = gpu_rd32(meta, 12) as i64
     let data_off    = gpu_rd64(bundle, btbl_off + blob_idx * 16) as i64
     let data_len    = gpu_rd64(bundle, btbl_off + blob_idx * 16 + 8) as i64
-    let pc_size     = gpu_rd32(meta, 16)
-    let flags       = gpu_rd32(meta, 20)
-    let is_ssbo     = (flags & 2u32) != 0u32
-    let ssbo_cnt    = ((flags >> 8u32) & 0xFFu32) as i64
-    if pick_sg < 0 { return GPU_ERR_UNSUPPORTED }
-    let req_sg_size = pick_sg as u32
-
     // Float controls the device cannot honour (VkPhysicalDeviceFloatControlsProperties). RoundingModeRTE: refused, as
     // without it the device may round any result either way. DenormPreserve and SignedZeroInfNanPreserve (with
     // FPFastMathDefault flags that preserve those values, Vulkan 1.4): dropped from a copy of the module, with one
@@ -3517,6 +3806,44 @@ fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid:
     let csm_rc = fn_csm(st.vk_dev, &smci[0], null as *const u8, &sm_h)
     if fc_copy != null { os_munmap(fc_copy, fc_copy_len) }
     if csm_rc != 0 { return GPU_ERR_LAUNCH }
+
+    *out = sm_h
+    return GPU_OK
+}
+
+@allow(mem_all)
+fn gpu_vk_get_pipeline(st: *GpuRtState, bundle: *const u8, meta: *const u8, kid: i64, wg_x: u32, wg_y: u32, wg_z: u32, pick_sg: i64, out_pl: *u64, out_pipe: *u64, out_dsl: *u64) -> i64 {
+    // wg_x/y/z come from gpu_rt_resolve_geometry: the kernel's fixed workgroup, else cfg.workgroup with defaults.
+    // pick_sg is the subgroup size gpu_vk_launch chose (gpu_vk_pick_sg_size, or gpu_vk_coop_x_fit): 0 keeps the
+    // driver's default. The choice depends only on the kernel, its workgroup X and the device, so the cache key
+    // (bundle, kernel, workgroup) still names one pipeline.
+    let fixed_wx = gpu_rd32(meta, 32)
+    let key_wy = wg_y
+    let key_wz = wg_z
+    let use_wx = wg_x
+
+    var pi: i64 = 0
+    while pi < st.vk_pipe_cnt {
+        let e = &st.vk_pipes[pi]
+        if e.bundle == bundle && e.kid == kid && e.wg_x == use_wx && e.wg_y == key_wy && e.wg_z == key_wz {
+            *out_pl = e.pl_h
+            *out_pipe = e.pipe_h
+            *out_dsl = e.dsl_h
+            return GPU_OK
+        }
+        pi += 1
+    }
+
+    let pc_size     = gpu_rd32(meta, 16)
+    let flags       = gpu_rd32(meta, 20)
+    let is_ssbo     = (flags & 2u32) != 0u32
+    let ssbo_cnt    = ((flags >> 8u32) & 0xFFu32) as i64
+    if pick_sg < 0 { return GPU_ERR_UNSUPPORTED }
+    let req_sg_size = pick_sg as u32
+
+    var sm_h: u64
+    let sm_rc = gpu_vk_shader_module(st, bundle, meta, kid, &sm_h)
+    if sm_rc != GPU_OK { return sm_rc }
 
     var dsl_h: u64 = 0u64
     if is_ssbo && ssbo_cnt > 0 && ssbo_cnt <= 32 {
@@ -3664,6 +3991,14 @@ fn gpu_vk_eprint_cap_name(any_p: *bool, name: *const u8) {
 @allow(mem_all)
 fn gpu_vk_eprint_caps(lo: u64, hi: u64) {
     var any = false
+    if (hi & GPU_CAP_HI_GFX_DESCRIPTOR_INDEXING) != 0u64 { gpu_vk_eprint_cap_name(&any, "shaderSampledImageArrayNonUniformIndexing") }
+    if (hi & GPU_CAP_HI_GFX_TESSELLATION) != 0u64 { gpu_vk_eprint_cap_name(&any, "tessellationShader") }
+    if (hi & GPU_CAP_HI_GFX_MULTIVIEW) != 0u64 { gpu_vk_eprint_cap_name(&any, "multiview") }
+    if (hi & GPU_CAP_HI_GFX_FRAGMENT_INTERLOCK) != 0u64 { gpu_vk_eprint_cap_name(&any, "fragmentShaderPixelInterlock") }
+    if (hi & GPU_CAP_HI_GFX_RAY_QUERY) != 0u64 { gpu_vk_eprint_cap_name(&any, "rayQuery") }
+    if (hi & GPU_CAP_HI_GFX_RAY_PIPELINE) != 0u64 { gpu_vk_eprint_cap_name(&any, "rayTracingPipeline") }
+    if (hi & GPU_CAP_HI_GFX_HEAP) != 0u64 { gpu_vk_eprint_cap_name(&any, "runtimeDescriptorArray/descriptorBindingVariableDescriptorCount") }
+    if (hi & GPU_CAP_HI_GFX_GEOMETRY) != 0u64 { gpu_vk_eprint_cap_name(&any, "geometryShader") }
     if (lo & GPU_CAP_LO_F64) != 0u64                  { gpu_vk_eprint_cap_name(&any, "fp64") }
     if (lo & GPU_CAP_LO_F16) != 0u64                  { gpu_vk_eprint_cap_name(&any, "fp16") }
     if (lo & GPU_CAP_LO_BF16) != 0u64                 { gpu_vk_eprint_cap_name(&any, "bf16") }
@@ -3865,7 +4200,8 @@ fn gpu_vk_report_missing_caps(st: *GpuRtState, bundle: *const u8, kid: i64) {
     if (m_fl & 4u32) != 0u32 { m_cap_hi = m_cap_hi | GPU_CAP_HI_COOP_MATRIX_KHR }
     let miss_lo = m_cap_lo & ~st.vk_caps_lo
     let miss_hi = m_cap_hi & ~st.vk_caps_hi
-    gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '")
+    if st.vk_graphics { gpu_eprint("[ficsh-gfx] pipeline rejected: shader '") }
+    else { gpu_eprint("[ficsh-gpu] @gpu_launch rejected: kernel '") }
     gpu_eprint_kernel_name(bundle, kid)
     if miss_lo != 0u64 || miss_hi != 0u64 {
         gpu_eprint("' requires capability ")
@@ -3995,6 +4331,7 @@ fn gpu_vk_launch(st: *GpuRtState, s: *GpuSubmission, cfg: *const GpuLaunchCfg, b
     if grc != GPU_OK { return grc }
 
     let flags0  = gpu_rd32(meta, 20)
+    if (flags0 & 32u32) != 0u32 { return GPU_ERR_UNSUPPORTED } // requires std.gfx descriptor bindings
     var pick_sg = gpu_vk_pick_sg_size(gpu_rd32(meta, 52), (flags0 & 8u32) != 0u32, st.vk_sg_size,
                                       st.vk_min_sg_size, st.vk_max_sg_size, st.vk_has_sg_ctrl != 0,
                                       gpu_rd32(meta, 8) <= 12u32)
@@ -6199,6 +6536,29 @@ fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *con
     let rc = gpu_hw_wait(st, s, poll)
     if rc != GPU_OK { return rc }
     if s.readback && gpu_cuda_read_trap(st, s) != GPU_OK { return GPU_ERR_LAUNCH }
+    if s.gfx_tail != null {
+        while s.trap != null && gpu_rd32(s.trap, 0) == 0u32 { s.trap = gpu_rd64(s.trap, 88) as *u8 }
+        if s.trap != null {
+            s.kid = gpu_rd64(s.trap, 64) as i64
+            s.line = gpu_rd64(s.trap, 72) as i64
+            let stage = gpu_rd32(s.trap, 80)
+            if stage == 2u32 { gpu_eprint("vertex ") }
+            else if stage == 3u32 { gpu_eprint("fragment ") }
+            else if stage == 4u32 { gpu_eprint("mesh ") }
+            else if stage == 5u32 { gpu_eprint("task ") }
+            else if stage == 7u32 { gpu_eprint("tessellation control ") }
+            else if stage == 8u32 { gpu_eprint("tessellation evaluation ") }
+            else if stage == 9u32 { gpu_eprint("geometry ") }
+            else if stage == 10u32 { gpu_eprint("raygen ") }
+            else if stage == 11u32 { gpu_eprint("intersection ") }
+            else if stage == 12u32 { gpu_eprint("any_hit ") }
+            else if stage == 13u32 { gpu_eprint("closest_hit ") }
+            else if stage == 14u32 { gpu_eprint("miss ") }
+            else if stage == 15u32 { gpu_eprint("callable ") }
+            else { gpu_eprint("compute ") }
+            gpu_eprint("draw="); gpu_eprint_u64(gpu_rd32(s.trap, 84) as u64); gpu_eprint(" ")
+        }
+    }
     if s.trap != null && gpu_rd32(s.trap, 0) != 0u32 {
         var tag = gpu_rt_backend_tag(st)
         if st.backend == GPU_BACKEND_AMD { tag = &st.hsa_tag[0] }
@@ -6368,10 +6728,14 @@ fn gpu_drain(st: *GpuRtState, id: i64, by: *const u8) -> i64 {
 
 @allow(mem_all)
 fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) -> i64 {
+    if st.vk_recording != null { return GPU_ERR_CONFIG }
     if id < 0 || id >= st.stream_count || st.streams[id].issued == GPU_SEQ_MASK { return GPU_ERR_LAUNCH }
     if st.slots == null {
         let sz = GPU_ASYNC_SLOTS * sizeof(GpuSubmission)
-        st.slots = os_mmap_aligned(sz, 4096, null as **u8) as *GpuSubmission
+        // Graphics command recorders access individual fields of these slots
+        // through borrowed pointers. Register the complete mapping for provenance.
+        if st.vk_graphics { st.slots = os_mmap(sz) as *GpuSubmission }
+        else { st.slots = os_mmap_aligned(sz, 4096, null as **u8) as *GpuSubmission }
         if st.slots == null { return GPU_ERR_ALLOC }
         gpu_zero(st.slots as *u8, sz)
         for i in 0..GPU_ASYNC_SLOTS { st.slots[i].offset = i * GPU_TRAP_STRIDE }
@@ -6390,6 +6754,10 @@ fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) ->
     }
     s.stream = id
     s.host_dst = null as *u8
+    s.gfx_tail = null as *u8
+    s.compute_only = false
+    s.present_wait = 0u64
+    s.present_signal = 0u64
     s.trap = null as *u8
     s.bundle = null as *const u8
     s.cu_meta = null as *const u8
@@ -6607,7 +6975,10 @@ fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
         }
     }
 
-    if st.slots != null { os_munmap_aligned(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission), null as *u8) }
+    if st.slots != null {
+        if st.vk_graphics { os_munmap(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission)) }
+        else { os_munmap_aligned(st.slots as *u8, GPU_ASYNC_SLOTS * sizeof(GpuSubmission), null as *u8) }
+    }
     if st.backend != GPU_BACKEND_VULKAN { gpu_buf_teardown(st) }
     os_munmap_aligned(st as *u8, sizeof(GpuRtState), null as *u8)
     dev.state = null as *u8
@@ -6635,7 +7006,8 @@ fn gpu_alloc[T](@use_res("gpu_device") dev: *GpuDevice, count: i64) -> @acquire_
     let st = dev.state as *GpuRtState
 
     if st.backend == GPU_BACKEND_VULKAN {
-        let usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
+        var usage: u32 = 1u32 | 2u32 | 32u32 | 131072u32
+        if st.vk_graphics { usage = usage | 448u32 }
         var bda: u64 = 0u64
         // Vulkan 1.0/1.1 reads the buffer in whole words, including a subword tail.
         if gpu_vk_create_bda_buf(st, (blen + 3) & ~3, usage, st.vk_dev_mem_idx, &b.vk_buf, &b.vk_mem, &bda) != GPU_OK {
@@ -6705,6 +7077,7 @@ fn gpu_free[T](@use_res("gpu_device") dev: *GpuDevice, @release_res("gpu_buffer"
     let _ = dev
     if buf == null || buf.state == null { return }
     let st = buf.state as *GpuRtState
+    if st.vk_recording != null { gpu_eprint("[ficsh-gpu] gpu_free during graphics recording\n"); return }
     if !gpu_finish_uses(st, buf.dev_addr) { return }
     gpu_vk_buf_unregister(st, buf.dev_addr, buf.vk_buf)
     if st.backend == GPU_BACKEND_VULKAN {
