@@ -64,7 +64,43 @@ def main() -> int:
             sys.stderr.write(f"error: amd:gfx1101 ef_amdgpu_mach must be 0x046\n")
             return 1
 
-    print(f"gpu_support_matrix OK: {len(targets)} targets validated (ABI & attestation rules enforced)")
+    # An exercised compute target says nothing about graphics on that device.
+    # Require hardware results for each advertised workload and API version.
+    graphics = data.get("graphics", [])
+    workloads = set()
+    for entry in graphics:
+        name = entry.get("id")
+        level = entry.get("level")
+        versions = entry.get("targets", [])
+        if (not name or name in workloads or level not in levels or not versions
+                or len(set(versions)) != len(versions)
+                or any(t not in seen or not t.startswith("vulkan:") for t in versions)):
+            sys.stderr.write(f"error: invalid graphics entry {entry}\n")
+            return 1
+        workloads.add(name)
+        if level not in ("L3", "L4"):
+            continue
+        path = os.path.join(ROOT, entry.get("attestation", ""))
+        if not os.path.isfile(path):
+            sys.stderr.write(f"error: {name} claims {level} without graphics evidence\n")
+            return 1
+        with open(path) as fh:
+            evidence = json.load(fh)
+        passed = evidence.get("graphics_pass", {}).get(name, [])
+        if (evidence.get("backend") != "vulkan" or not evidence.get("device")
+                or not evidence.get("driver") or not evidence.get("commands")
+                or not set(versions).issubset(passed)):
+            sys.stderr.write(f"error: {path} lacks hardware results for {name} {versions}\n")
+            return 1
+        if level == "L4" and not set(versions).issubset(evidence.get("graphics_timing", {}).get(name, [])):
+            sys.stderr.write(f"error: {path} lacks performance results for {name} {versions}\n")
+            return 1
+    if not {"spirv", "triangle", "raster", "texture", "xcb", "mesh", "patch", "indexed", "shapes", "views", "interlock", "scene",
+            "streams", "formats", "heap", "ray-query", "ray-pipeline", "compute-queue", "present-fence",
+            "wayland", "win32", "android", "metal-layer"} <= workloads:
+        sys.stderr.write("error: missing Vulkan graphics workloads\n")
+        return 1
+    print(f"gpu_support_matrix OK: {len(targets)} targets and {len(workloads)} graphics workloads validated (ABI & attestation rules enforced)")
     return 0
 
 
