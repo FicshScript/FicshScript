@@ -24,6 +24,12 @@ mkdir -p "$OUT/tmp_src"
 
 echo "Cross-compiling macOS ARM64 + x86-64 Mach-O bundle into $OUT..."
 
+# Optional native presentation test for hosts with SDL3 and MoltenVK.
+for arch in aarch64 x86_64; do
+    ./build/ficshc -O2 --target="$arch-macos" --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
+        tests/gpu/graphics/native_live.fsc -o "$OUT/test_vulkan_window_$arch"
+done
+
 MAC_ARM64_COMP_SRCS="compiler/ficshc.fsc"
 
 # 1. Native Apple Silicon compiler binary (ficshc_arm64)

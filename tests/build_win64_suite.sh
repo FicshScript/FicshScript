@@ -24,6 +24,10 @@ mkdir -p "$OUT/tmp_src"
 
 echo "Cross-compiling Win64 PE32+ verification bundle into $OUT..."
 
+# Optional native presentation test for hosts with a Vulkan driver.
+./build/ficshc -O2 --target=x86_64-windows --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
+    tests/gpu/graphics/native_live.fsc -o "$OUT/test_vulkan_window.exe"
+
 # 0. Native Windows x86-64 compiler binary (ficshc.exe)
 WIN_COMP_SRCS="compiler/ficshc.fsc"
 ./build/ficshc -O2 --target=x86_64-windows --memory=fast $WIN_COMP_SRCS -o "$OUT/ficshc.exe"
