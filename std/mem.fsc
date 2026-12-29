@@ -2055,6 +2055,75 @@ fn heap_alloc_zeroed(size: i64) -> @alloc("heap", size, zeroed) *u8 {
 // Combines heap_alloc/heap_alloc_zeroed/heap_free with SlabPageHdr metadata registration/teardown
 // in a single call (zero redundant bitmap lookups, zero separate on_alloc/on_free/quarantine calls).
 when memory != "off" {
+when memory == "fast" && threading == "multi" {
+// Multi-threaded fast paths: the block comes from, or returns to, the calling thread's own heap. One TLS read,
+// one PageMap lookup and no shared counter; anything unusual returns null/false and takes the general path.
+// Live-block counts go to a per-heap word that only the heap's owner writes (summed by the exit leak check).
+@inline(always)
+@no_bounds_check
+@allow(mem_all)
+fn heap_alloc_mt_fast(req: i64, line: i64, dom: i64, zero: bool) -> *u8 {
+    if req < 0 || req > 49152 || (dom as u32) != __FICSH_RT_HEAP_D32 { return null as *u8 }
+    if @atomic_load(&g_mem_tls_ready, acquire) == 0 { return null as *u8 }
+    let raw_th = heap_tls_get_raw()
+    if raw_th == null { return null as *u8 }
+    let th = raw_th as *ThreadHeap
+    var a = req
+    if a < 16 { a = 16 }
+    let cls = heap_size_to_cls((a + 15) & (-16))
+    if cls < 0 { return null as *u8 }
+    var raw = th.free_lists[cls]
+    if raw != null {
+        th.free_lists[cls] = (raw as **u8)[0]
+        if zero && req > 0 { heap_zero_bytes(raw, req) }
+    } else {
+        let bsz = heap_cls_to_size(cls)
+        raw = th.slab_ptr[cls]
+        if raw == null || (raw + bsz) > th.slab_end[cls] { return null as *u8 }
+        th.slab_ptr[cls] = raw + bsz
+    }
+    let p = raw as u64
+    var slab = p & (~65535u64)
+    if cls >= 28 { slab = p & (~262143u64) }
+    let bh = slab as *u64
+    let idx = ((p - (slab + bh[2])) * bh[5]) >> 40
+    let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
+    let old_st = (mp[0] >> 16) & 3u64
+    @atomic_store(mp, ((req as u64) & 65535u64) | (1u64 << 16) | (1u64 << 18) | (((line as u64) & 4294967295u64) << 32), release)
+    if old_st != 1 { __ficsh_rt_bp_live[(((th.idx as i64) & 63) * 8) + 1] += 1 }
+    return raw
+}
+
+@inline(always)
+@no_bounds_check
+@allow(mem_all)
+fn heap_free_mt_fast(ptr: *u8, line: i64, dom: i64) -> bool {
+    if (dom as u32) != __FICSH_RT_HEAP_D32 || @atomic_load(&g_mem_tls_ready, acquire) == 0 { return false }
+    let raw_th = heap_tls_get_raw()
+    if raw_th == null { return false }
+    let p = ptr as u64
+    let slab = __ficsh_rt_find_slab_fast(p)
+    if slab == 0 { return false }
+    let bh = slab as *u64
+    let base = slab + bh[2]
+    if bh[9] != (raw_th as u64) || p < base { return false }
+    let idx = ((p - base) * bh[5]) >> 40
+    if idx >= bh[3] || p != base + idx * bh[1] { return false }
+    let mp = (slab + 128u64 + idx * __FICSH_RT_MP_STRIDE) as *u64
+    let w0 = @atomic_load(mp, acquire)
+    // live, tracked in place (bit 26 clear) and allocated from the heap domain (index 1)
+    if (w0 & 0x07FF0000u64) != ((1u64 << 16) | (1u64 << 18)) { return false }
+    // Atomic, so that of two racing frees of one block the second still traps in the general path
+    if @atomic_cas_val(mp, w0, (w0 & 65535u64) | (2u64 << 16) | (((line as u64) & 4294967295u64) << 32), acq_rel, relaxed) != w0 { return false }
+    let th = raw_th as *ThreadHeap
+    __ficsh_rt_bp_live[(((th.idx as i64) & 63) * 8) + 1] -= 1
+    let cls = (bh[7] >> 32) as i64
+    (ptr as **u8)[0] = th.free_lists[cls]
+    th.free_lists[cls] = ptr
+    return true
+}
+}
+
 @inline(never)
 @no_bounds_check
 @allow(mem_all)
@@ -2165,6 +2234,12 @@ fn heap_alloc_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
                 }
                 return raw
             }
+        }
+    }
+    when memory == "fast" && threading == "multi" {
+        if !use_st {
+            let q = heap_alloc_mt_fast(size, raw_line, dom, false)
+            if q != null { return q }
         }
     }
     let p = heap_alloc(size)
@@ -2284,6 +2359,12 @@ fn heap_alloc_zeroed_tracked(size: i64, raw_line: i64, dom: i64) -> *u8 {
             }
         }
     }
+    when memory == "fast" && threading == "multi" {
+        if !use_st {
+            let q = heap_alloc_mt_fast(size, raw_line, dom, true)
+            if q != null { return q }
+        }
+    }
     let p = heap_alloc_zeroed(size)
     if p != null { __ficsh_rt_on_alloc(p, size, raw_line, dom) }
     return p
@@ -2365,6 +2446,9 @@ fn heap_free_tracked(ptr: *u8, line: i64, dom: i64) {
                 }
             }
         }
+    }
+    when memory == "fast" && threading == "multi" {
+        if !use_st && heap_free_mt_fast(ptr, line, dom) { return }
     }
     __ficsh_rt_on_free(ptr, line, dom)
     heap_free(ptr)
