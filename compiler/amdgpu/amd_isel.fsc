@@ -124,6 +124,7 @@ struct AmdIselCtx {
     sel_depth: i64,
     loop_stack: *AmdLoopScope,
     loop_depth: i64,
+    skips_code: bool,       // a retired wave jumped over code (isel_retire_lanes)
     isa_gen: i64,
     arch_idx: i64,
     packed_tid: i64,
@@ -4257,8 +4258,11 @@ fn isel_ensure_def_on_entry(ctx: *AmdIselCtx, ir_vr: i64, use_ir_bb: i64, dw: i6
     let db = ctx.vreg_def_bb[ir_vr]
     if db >= 0 && gpu_cfg_dom(db, use_ir_bb) { return }
     ctx.vreg_prezeroed[ir_vr] = 1u8
+    isel_zero_on_entry(ctx, ctx.vreg_mir[ir_vr], dw)
+}
+
+fn isel_zero_on_entry(ctx: *AmdIselCtx, mir_vr: i64, dw: i64) {
     let f = ctx.f
-    let mir_vr = ctx.vreg_mir[ir_vr]
     var op = AmdOp.S_MOV_B32
     if grc_is_vgpr(f.vregs[mir_vr].rc) { op = AmdOp.V_MOV_B32 }
     var w: i64 = 0
@@ -4271,6 +4275,82 @@ fn isel_ensure_def_on_entry(ctx: *AmdIselCtx, ir_vr: i64, use_ir_bb: i64, dw: i6
         ctx.bb0_prologue_tail = mv
         w += 1
     }
+}
+
+fn isel_check_defined(kind: i64, v: i64, defined: *u64, missing: *u64) {
+    if kind == GOP_VREG && (defined[v >> 6] >> ((v & 63) as u64) & 1u64) == 0u64 {
+        missing[v >> 6] = missing[v >> 6] | (1u64 << ((v & 63) as u64))
+    }
+}
+
+// Walks MIR block `b` with the set of registers that every path to the current instruction defines. With `missing`, collects the
+// registers that are read without such a definition.
+fn isel_walk_defined(f: *GpuMirFn, b: i64, defined: *u64, missing: *u64) {
+    var idx = f.bbs[b].head
+    while idx >= 0 {
+        let inst = &f.insts[idx]
+        if missing != null && inst.op != GMIR_PHI {
+            isel_check_defined(inst.sk0, inst.s0, defined, missing)
+            isel_check_defined(inst.sk1, inst.s1, defined, missing)
+            isel_check_defined(inst.sk2, inst.s2, defined, missing)
+        }
+        if inst.dst_kind == GOP_VREG { defined[inst.dst >> 6] = defined[inst.dst >> 6] | (1u64 << ((inst.dst & 63) as u64)) }
+        if inst.dst2_kind == GOP_VREG { defined[inst.dst2 >> 6] = defined[inst.dst2 >> 6] | (1u64 << ((inst.dst2 & 63) as u64)) }
+        idx = inst.next
+    }
+}
+
+// A wave without an active lane jumps over code whose results later blocks read. The values do not matter there, but the register
+// allocator needs a definition on every path: set such registers to 0 at the kernel entry.
+fn isel_define_skipped(ctx: *AmdIselCtx) {
+    let f = ctx.f
+    let bc = f.bb_cnt
+    let wpb = (f.vreg_cnt >> 6) + 1
+    let sz = align_up((bc + 2) * wpb * sizeof(u64), 4096)
+    let sets = mmap_alloc_buf((bc + 2) * wpb, sizeof(u64)) as *u64   // the registers defined at the end of each block
+    let now = sets + bc * wpb
+    let missing = sets + (bc + 1) * wpb
+    gmir_rebuild_preds(f)
+    for w in 0..bc * wpb { sets[w] = ~0u64 }
+    var changed = true
+    while changed {
+        changed = false
+        for pass_b in 0..bc * 2 {
+            // The second half collects the reads once the sets are final
+            let b = pass_b % bc
+            if pass_b >= bc && changed { break }
+            for w in 0..wpb {
+                now[w] = ~0u64
+                if b == 0 { now[w] = 0u64 }
+            }
+            for pi in 0..f.bbs[b].pred_cnt {
+                let out = sets + f.preds[f.bbs[b].pred_start + pi] * wpb
+                for w in 0..wpb { now[w] = now[w] & out[w] }
+            }
+            if pass_b >= bc { isel_walk_defined(f, b, now, missing); continue }
+            isel_walk_defined(f, b, now, null)
+            let out = sets + b * wpb
+            for w in 0..wpb {
+                if out[w] != now[w] { out[w] = now[w]; changed = true }
+            }
+        }
+    }
+    for b in 0..bc {
+        var idx = f.bbs[b].head
+        while idx >= 0 && f.insts[idx].op == GMIR_PHI {
+            for k in 0..f.insts[idx].aux {
+                let pa = &f.phi_args[f.insts[idx].imm + k]
+                isel_check_defined(pa.val_kind, pa.val, sets + pa.pred_bb * wpb, missing)
+            }
+            idx = f.insts[idx].next
+        }
+    }
+    let vc = f.vreg_cnt
+    for v in 0..vc {
+        if (missing[v >> 6] >> ((v & 63) as u64) & 1u64) == 0u64 || f.vregs[v].pinned != 0 { continue }
+        isel_zero_on_entry(ctx, v, grc_width(f.vregs[v].rc, f.wave_size))
+    }
+    sys_munmap(sets as *u8, sz)
 }
 
 // K9: the one vreg every incoming value of a GpuPhi carries, or -1 when the values differ.
@@ -4423,6 +4503,7 @@ fn isel_pending_selection(ctx: *AmdIselCtx) -> i64 {
 // none is pending. An enclosing selection outside this loop must wait for its exit.
 fn isel_retire_lanes(ctx: *AmdIselCtx, bb: i64, idle: i64) {
     let f = ctx.f
+    ctx.skips_code = true
     var hop = isel_pending_selection(ctx)
     if hop < 0 { hop = ctx.mir_bb_of_ir[idle] }
     isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
@@ -5041,7 +5122,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
     ctx.fi = fi; ctx.f = f; ctx.abi = abi
     ctx.vc = vc; ctx.scnt = scnt; ctx.sstart = fn_p.slot_start
     ctx.vtid_start = m.vtid_start; ctx.vtid_cnt = m.vtid_cnt
-    ctx.sel_depth = 0; ctx.loop_depth = 0
+    ctx.sel_depth = 0; ctx.loop_depth = 0; ctx.skips_code = false
     ctx.isa_gen = isa_gen; ctx.arch_idx = arch_idx; ctx.packed_tid = packed_tid
 
     let vc_sz = vc + 16
@@ -5560,6 +5641,7 @@ fn amd_isel_fn(fi: i64, arch_idx: i64, f: *GpuMirFn, abi: *AmdKernelAbi) {
         irb += 1
     }
     sys_munmap(entry_to_exit as *u8, align_up((f.bb_cnt + 4) * sizeof(i64), 4096))
+    if ctx.skips_code { isel_define_skipped(&ctx) }
 
     sys_munmap(ctx.vreg_mir as *u8, align_up(vc_sz * sizeof(i64), 4096))
     sys_munmap(ctx.vreg_class, align_up(vc_sz * sizeof(u8), 4096))
