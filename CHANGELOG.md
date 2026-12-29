@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.3.4.2 (2026-12-29)
 
 Rebuild programs that were built with an earlier release: this one fixes wrong results at `-O2`, the default level, and missing memory checks.
 

@@ -6,7 +6,7 @@ The build needs neither a Vulkan SDK nor an external shader compiler.
 
 ## Run a scene
 
-Use **FicshScript 26.3.4.1** and its matching `std/`.
+Use **FicshScript 26.3.4.2** and its matching `std/`.
 From the repository root on Linux, run
 
 ```bash
