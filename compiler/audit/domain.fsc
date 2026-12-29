@@ -1122,16 +1122,264 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
     }
 }
 
+// The loops over the rows of the in-state run on every block visit and every edge. Each is a function of its own, so that
+// the array bases stay in registers, and tests the bases up front, which keeps null checks out of the loop.
+
+fn ma_no_state() { die_msg("internal error: the auditor's state arrays are not allocated") }
+
+// --- Pointer rows ---
+// Cell i of block b's pointer row, g_ma_in_ptr[b * ts_cnt + i], holds the facts about slot g_ma_tslots[i]. The allocation
+// sets and states (functions with tracked allocations) and the function-pointer targets (functions with LeaFn) are columns
+// of their own with the same index.
+
+@inline(always)
+fn ma_ptr_pack(aid: i64, loc: i64, nul: i64, off_st: i64) -> i64 { return (aid << 32) | (loc << 16) | (nul << 8) | off_st }
+@inline(always)
+fn ma_ptr_aid(w: i64) -> i64 { return w >> 32 }
+@inline(always)
+fn ma_ptr_loc(w: i64) -> i64 { return (w >> 16) & 65535 }
+@inline(always)
+fn ma_ptr_null(w: i64) -> i64 { return (w >> 8) & 255 }
+@inline(always)
+fn ma_ptr_off_st(w: i64) -> i64 { return w & 255 }
+
+// Make the current state the pointer row of block b. A branch refines nullness and allocation states per edge.
+fn ma_ptr_row_store(b: i64, ts_cnt: i64, nw: i64, cur_sst: *i64, cur_snull: *i64) {
+    ma_ptr_cells_store(b, ts_cnt, cur_snull)
+    let row = b * ts_cnt
+    var i: i64 = 0
+    if nw > 0 {
+        while i < ts_cnt {
+            let s = g_ma_tslots[i]
+            ma_mask_copy(g_ma_in_smask, row + i, g_ma_cur_smask, s, nw)
+            g_ma_in_sst[row + i] = cur_sst[s]
+            i += 1
+        }
+    }
+    if g_ma_cur_has_leafn != 0 {
+        i = 0
+        while i < ts_cnt { g_ma_in_sfn[row + i] = g_ma_cur_sfn[g_ma_tslots[i]]; i += 1 }
+    }
+}
+
+@inline(never)
+fn ma_ptr_cells_store(b: i64, ts_cnt: i64, snull: *i64) {
+    let slots = g_ma_tslots
+    let cells = g_ma_in_ptr + b * ts_cnt
+    let said = g_ma_cur_said
+    let sloc = g_ma_cur_sloc
+    let soff_st = g_ma_cur_soff_st
+    let soff_val = g_ma_cur_soff_val
+    if slots == null || cells == null || said == null || sloc == null || snull == null || soff_st == null || soff_val == null {
+        ma_no_state(); return
+    }
+    var i: i64 = 0
+    while i < ts_cnt {
+        let s = slots[i]
+        cells[i].w = ma_ptr_pack(said[s], sloc[s], snull[s], soff_st[s])
+        cells[i].off_val = soff_val[s]
+        i += 1
+    }
+}
+
+// Make the pointer row of block b the current state
+fn ma_ptr_row_load(b: i64, ts_cnt: i64, nw: i64) {
+    ma_ptr_cells_load(b, ts_cnt)
+    let row = b * ts_cnt
+    var i: i64 = 0
+    if nw > 0 {
+        while i < ts_cnt {
+            let s = g_ma_tslots[i]
+            ma_mask_copy(g_ma_cur_smask, s, g_ma_in_smask, row + i, nw)
+            g_ma_cur_sst[s] = g_ma_in_sst[row + i]
+            i += 1
+        }
+    }
+    if g_ma_cur_has_leafn != 0 {
+        i = 0
+        while i < ts_cnt { g_ma_cur_sfn[g_ma_tslots[i]] = g_ma_in_sfn[row + i]; i += 1 }
+    }
+}
+
+@inline(never)
+fn ma_ptr_cells_load(b: i64, ts_cnt: i64) {
+    let slots = g_ma_tslots
+    let cells = g_ma_in_ptr + b * ts_cnt
+    let said = g_ma_cur_said
+    let sloc = g_ma_cur_sloc
+    let snull = g_ma_cur_snull
+    let soff_st = g_ma_cur_soff_st
+    let soff_val = g_ma_cur_soff_val
+    if slots == null || cells == null || said == null || sloc == null || snull == null || soff_st == null || soff_val == null {
+        ma_no_state(); return
+    }
+    var i: i64 = 0
+    while i < ts_cnt {
+        let s = slots[i]
+        let w = cells[i].w
+        said[s] = ma_ptr_aid(w)
+        sloc[s] = ma_ptr_loc(w)
+        snull[s] = ma_ptr_null(w)
+        soff_st[s] = ma_ptr_off_st(w)
+        soff_val[s] = cells[i].off_val
+        i += 1
+    }
+}
+
+// Join the current state into the pointer row of block b; returns 1 if some fact changed.
+// Joining identical facts is a no-op except in two cases: a slot of mixed origin taints the objects it may hold, and a
+// widening join drops an uncertain offset. Almost all cells are identical, so find the others first.
+fn ma_ptr_row_join(b: i64, ts_cnt: i64, nw: i64, is_widen: bool, cur_sst: *i64, cur_snull: *i64) -> i64 {
+    var special: i64 = MA_NULL_MAYUNK << 8     // facts whose join with themselves is not a no-op
+    if is_widen { special = special | MA_OFF_MAYBE }
+    var n: i64 = 0
+    if nw == 0 && g_ma_cur_has_leafn == 0 { n = ma_ptr_cells_diff(b, ts_cnt, special, cur_snull) }
+    else { n = ma_ptr_cells_diff_full(b, ts_cnt, nw, special, cur_sst, cur_snull) }
+    var changed: i64 = 0
+    var j: i64 = 0
+    while j < n {
+        let i = g_ma_join_cells[j]
+        changed = changed | ma_ptr_cell_join(b * ts_cnt + i, g_ma_tslots[i], nw, is_widen, cur_sst, cur_snull)
+        j += 1
+    }
+    return changed
+}
+
+// List the cells that need a join in g_ma_join_cells; returns their number
+@inline(never)
+fn ma_ptr_cells_diff(b: i64, ts_cnt: i64, special: i64, snull: *i64) -> i64 {
+    let slots = g_ma_tslots
+    let cells = g_ma_in_ptr + b * ts_cnt
+    let said = g_ma_cur_said
+    let sloc = g_ma_cur_sloc
+    let soff_st = g_ma_cur_soff_st
+    let soff_val = g_ma_cur_soff_val
+    let todo = g_ma_join_cells
+    if slots == null || cells == null || said == null || sloc == null || snull == null || soff_st == null || soff_val == null || todo == null {
+        ma_no_state(); return 0
+    }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < ts_cnt {
+        let s = slots[i]
+        let w = ma_ptr_pack(said[s], sloc[s], snull[s], soff_st[s])
+        if ((cells[i].w ^ w) | (w & special) | (cells[i].off_val ^ soff_val[s])) != 0 {
+            todo[n] = i
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+// The same with allocation sets and function pointers. Sets of more than one word always take the full join.
+fn ma_ptr_cells_diff_full(b: i64, ts_cnt: i64, nw: i64, special: i64, cur_sst: *i64, cur_snull: *i64) -> i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < ts_cnt {
+        let s = g_ma_tslots[i]
+        let idx = b * ts_cnt + i
+        let w = ma_ptr_pack(g_ma_cur_said[s], g_ma_cur_sloc[s], cur_snull[s], g_ma_cur_soff_st[s])
+        if nw > 1 || g_ma_in_ptr[idx].w != w || (w & special) != 0 || g_ma_in_ptr[idx].off_val != g_ma_cur_soff_val[s] ||
+           (g_ma_cur_has_leafn != 0 && g_ma_in_sfn[idx] != g_ma_cur_sfn[s]) ||
+           (nw != 0 && (g_ma_in_smask[idx * 4] != g_ma_cur_smask[s * 4] || g_ma_in_sst[idx] != cur_sst[s])) {
+            g_ma_join_cells[n] = i
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+// Join slot s of the current state into pointer cell idx; returns 1 if the cell changed
+fn ma_ptr_cell_join(idx: i64, s: i64, nw: i64, is_widen: bool, cur_sst: *i64, cur_snull: *i64) -> i64 {
+    var changed: i64 = 0
+    let cell = &g_ma_in_ptr[idx]
+    let old_w = cell.w
+    let old_a = ma_ptr_aid(old_w)
+    let cur_a = g_ma_cur_said[s]
+    var new_a = cur_a
+    // The slot keeps the object it holds on either path, so ownership (leaks, frees) stays exact. When the other path holds
+    // a pointer the auditor does not track (loaded, passed in, global) and not a definitely-null one, the slot is marked
+    // MA_NULL_MAYUNK, and a pointer read from it is not described by that object alone (see SlotLoad). A join of two
+    // different stack objects, or of a stack object and an allocation, keeps neither: -1.
+    if old_a == cur_a || old_a == -1 { new_a = cur_a }
+    else if cur_a == -1 { new_a = old_a }
+    else if old_a <= -2 || cur_a <= -2 { new_a = -1 }
+    else { new_a = old_a }
+    let old_n = ma_ptr_null(old_w)
+    let cur_n = cur_snull[s]
+    let old_junk = (old_n & MA_NULL_JUNK) != 0
+    let cur_junk = (cur_n & MA_NULL_JUNK) != 0
+    var unk = (old_n | cur_n) & MA_NULL_MAYUNK
+    let old_tr = old_a != -1 || (nw > 0 && ma_mask_nonzero(g_ma_in_smask, idx, nw))
+    let cur_tr = cur_a != -1 || (nw > 0 && ma_mask_nonzero(g_ma_cur_smask, s, nw))
+    if old_tr != cur_tr {
+        if !old_tr && !old_junk && (old_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+        if !cur_tr && !cur_junk && (cur_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
+    }
+    if (new_a == -1 && old_a != cur_a) || unk != 0 {
+        ma_taint_stack_obj(old_a)
+        ma_taint_stack_obj(cur_a)
+    }
+    if nw > 0 {
+        if ma_mask_or_into(g_ma_in_smask, idx, g_ma_cur_smask, s, nw) != 0 { changed = 1 }
+        let old_ss = g_ma_in_sst[idx]
+        let new_ss = old_ss | cur_sst[s]
+        if new_ss != old_ss {
+            g_ma_in_sst[idx] = new_ss
+            changed = 1
+        }
+    }
+    let new_l = ma_ptr_loc(old_w) | g_ma_cur_sloc[s]
+    var new_n: i64 = ma_null_join(old_n & 7, cur_n & 7) | unk
+    if old_junk && cur_junk { new_n = new_n | MA_NULL_JUNK }
+    // Merge pointer offset state
+    let old_os = ma_ptr_off_st(old_w)
+    let old_ov = cell.off_val
+    var new_os = g_ma_cur_soff_st[s]
+    var new_ov = g_ma_cur_soff_val[s]
+    if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE {
+        new_os = MA_OFF_MAYBE
+        if is_widen { new_ov = 0 }
+        else if old_ov > new_ov { new_ov = old_ov }
+    } else if old_os != new_os {
+        new_os = MA_OFF_MAYBE
+        if !is_widen && old_ov >= 0 && new_ov >= 0 {
+            if old_ov > new_ov { new_ov = old_ov }
+        } else {
+            new_ov = 0
+        }
+    } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
+        new_os = MA_OFF_NONZERO; new_ov = 0
+    }
+    let new_w = ma_ptr_pack(new_a, new_l, new_n, new_os)
+    if new_w != old_w || new_ov != old_ov {
+        cell.w = new_w
+        cell.off_val = new_ov
+        changed = 1
+    }
+    // Merge function-pointer target (only when function contains LeaFn)
+    if g_ma_cur_has_leafn != 0 {
+        let old_fn = g_ma_in_sfn[idx]
+        var new_fn = g_ma_cur_sfn[s]
+        if old_fn == new_fn { new_fn = old_fn }
+        else if old_fn == -1 { new_fn = new_fn }
+        else if new_fn == -1 { new_fn = old_fn }
+        else { new_fn = -2 }
+        if new_fn != old_fn {
+            g_ma_in_sfn[idx] = new_fn
+            changed = 1
+        }
+    }
+    return changed
+}
+
 // --- Integer rows ---
 // Most integer slots have no fact in a block's in-state: their interval is unbounded, and no other slot bounds them. A row
 // therefore lists only the slots that have one, in g_ma_in_int and, for difference bounds, in g_ma_in_db. The lists are
 // written when a block is first reached. A join only loses facts, so from then on they only shrink. Their order means
 // nothing: every cell is joined on its own.
-// These loops run on every block visit and every edge. Each is a function of its own, so that the array bases stay in
-// registers, and tests the bases up front, which keeps null checks out of the loop.
-
-fn ma_no_state() { die_msg("internal error: the auditor's state arrays are not allocated") }
-
 // Make the current state the in-state of block b
 fn ma_int_row_store(b: i64, is_cnt: i64) {
     ma_int_cells_store(b, is_cnt)
@@ -1384,10 +1632,10 @@ fn ma_db_cell_join(old: *i64, cur: *i64, is_widen: bool) -> i64 {
     return changed
 }
 
-// Propagate state from block `src_blk` into successor block `dst_blk`; returns 1 if changed
+// Propagate the current state from block `src_blk` into successor block `dst_blk`; returns 1 if changed. The columns a
+// branch refines per edge are passed in: allocation, slot and heap-field states, and slot nullness.
 fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt: i64, hf_cnt: i64,
-                    cur_st: *i64, cur_said: *i64, cur_smask: *u64,
-                    cur_sst: *i64, cur_sloc: *i64, cur_snull: *i64, cur_hf_st: *i64) -> i64 {
+                    cur_st: *i64, cur_sst: *i64, cur_snull: *i64, cur_hf_st: *i64) -> i64 {
     var dst_blk = dst_in
     if dst_blk < 0 { return 0 }
     g_ma_st_merges += 1
@@ -1409,23 +1657,7 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
             g_ma_in_init_any[idx]  = g_ma_cur_init_any[a]
             a += 1
         }
-        let sl_base = dst_blk * ts_cnt
-        var ti: i64 = 0
-        while ti < ts_cnt {
-            let s = g_ma_tslots[ti]
-            let idx = sl_base + ti
-            g_ma_in_said[idx]     = cur_said[s]
-            if nw > 0 {
-                ma_mask_copy(g_ma_in_smask, idx, cur_smask, s, nw)
-                g_ma_in_sst[idx]  = cur_sst[s]
-            }
-            g_ma_in_sloc[idx]     = cur_sloc[s]
-            g_ma_in_snull[idx]    = cur_snull[s]
-            g_ma_in_soff_st[idx]  = g_ma_cur_soff_st[s]
-            g_ma_in_soff_val[idx] = g_ma_cur_soff_val[s]
-            if g_ma_cur_has_leafn != 0 { g_ma_in_sfn[idx] = g_ma_cur_sfn[s] }
-            ti += 1
-        }
+        if ts_cnt > 0 { ma_ptr_row_store(dst_blk, ts_cnt, nw, cur_sst, cur_snull) }
         if is_cnt > 0 { ma_int_row_store(dst_blk, is_cnt) }
         if hf_cnt > 0 {
             let hf_base = dst_blk * MA_HF_STRIDE
@@ -1482,115 +1714,7 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
         a += 1
     }
 
-    let sl_base = dst_blk * ts_cnt
-    var ti: i64 = 0
-    while ti < ts_cnt {
-        let s = g_ma_tslots[ti]
-        let idx = sl_base + ti
-        let old_a = g_ma_in_said[idx]
-        var new_a = cur_said[s]
-        // Joining identical facts is a no-op except for mixed-origin
-        // tainting and widening an uncertain offset. Compare only the
-        // live columns and leave wider allocation sets on the full path.
-        if old_a == new_a && nw <= 1 &&
-           g_ma_in_snull[idx] == cur_snull[s] && (cur_snull[s] & MA_NULL_MAYUNK) == 0 &&
-           g_ma_in_sloc[idx] == cur_sloc[s] && g_ma_in_soff_st[idx] == g_ma_cur_soff_st[s] &&
-           (g_ma_cur_soff_st[s] != MA_OFF_MAYBE || !is_widen) &&
-           g_ma_in_soff_val[idx] == g_ma_cur_soff_val[s] &&
-           (g_ma_cur_has_leafn == 0 || g_ma_in_sfn[idx] == g_ma_cur_sfn[s]) &&
-           (nw == 0 || (g_ma_in_smask[idx * 4] == cur_smask[s * 4] && g_ma_in_sst[idx] == cur_sst[s])) {
-            ti += 1
-            continue
-        }
-        // The slot keeps the object it holds on either path, so ownership (leaks, frees) stays exact. When the other path holds
-        // a pointer the auditor does not track (loaded, passed in, global) and not a definitely-null one, the slot is marked
-        // MA_NULL_MAYUNK, and a pointer read from it is not described by that object alone (see SlotLoad). A join of two
-        // different stack objects, or of a stack object and an allocation, keeps neither: -1.
-        if old_a == new_a { new_a = old_a }
-        else if old_a == -1 { new_a = cur_said[s] }
-        else if new_a == -1 { new_a = old_a }
-        else if old_a <= -2 || new_a <= -2 { new_a = -1 }
-        else { new_a = old_a }
-        let old_n = g_ma_in_snull[idx]
-        let cur_n = cur_snull[s]
-        let old_junk = (old_n & MA_NULL_JUNK) != 0
-        let cur_junk = (cur_n & MA_NULL_JUNK) != 0
-        var unk = (old_n | cur_n) & MA_NULL_MAYUNK
-        let old_tr = old_a != -1 || (nw > 0 && ma_mask_nonzero(g_ma_in_smask, idx, nw))
-        let cur_tr = cur_said[s] != -1 || (nw > 0 && ma_mask_nonzero(cur_smask, s, nw))
-        if old_tr != cur_tr {
-            if !old_tr && !old_junk && (old_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
-            if !cur_tr && !cur_junk && (cur_n & 7) != MA_NULL_YES { unk = MA_NULL_MAYUNK }
-        }
-        if (new_a == -1 && old_a != cur_said[s]) || unk != 0 {
-            ma_taint_stack_obj(old_a)
-            ma_taint_stack_obj(cur_said[s])
-        }
-        if new_a != old_a {
-            g_ma_in_said[idx] = new_a
-            changed = 1
-        }
-        if nw > 0 {
-            if ma_mask_or_into(g_ma_in_smask, idx, cur_smask, s, nw) != 0 { changed = 1 }
-            let old_ss = g_ma_in_sst[idx]
-            let new_ss = old_ss | cur_sst[s]
-            if new_ss != old_ss {
-                g_ma_in_sst[idx] = new_ss
-                changed = 1
-            }
-        }
-        let old_l = g_ma_in_sloc[idx]
-        let new_l = old_l | cur_sloc[s]
-        if new_l != old_l {
-            g_ma_in_sloc[idx] = new_l
-            changed = 1
-        }
-        var new_n: i64 = ma_null_join(old_n & 7, cur_n & 7) | unk
-        if old_junk && cur_junk { new_n = new_n | MA_NULL_JUNK }
-        if new_n != old_n {
-            g_ma_in_snull[idx] = new_n
-            changed = 1
-        }
-        // Merge pointer offset state
-        let old_os = g_ma_in_soff_st[idx]
-        let old_ov = g_ma_in_soff_val[idx]
-        var new_os = g_ma_cur_soff_st[s]
-        var new_ov = g_ma_cur_soff_val[s]
-        if old_os == MA_OFF_MAYBE || new_os == MA_OFF_MAYBE {
-            new_os = MA_OFF_MAYBE
-            if is_widen { new_ov = 0 }
-            else if old_ov > new_ov { new_ov = old_ov }
-        } else if old_os != new_os {
-            new_os = MA_OFF_MAYBE
-            if !is_widen && old_ov >= 0 && new_ov >= 0 {
-                if old_ov > new_ov { new_ov = old_ov }
-            } else {
-                new_ov = 0
-            }
-        } else if old_os == MA_OFF_NONZERO && old_ov != new_ov {
-            new_os = MA_OFF_NONZERO; new_ov = 0
-        }
-        if new_os != old_os || new_ov != old_ov {
-            g_ma_in_soff_st[idx] = new_os
-            g_ma_in_soff_val[idx] = new_ov
-            changed = 1
-        }
-        // Merge function-pointer target (only when function contains LeaFn)
-        if g_ma_cur_has_leafn != 0 {
-            let old_fn = g_ma_in_sfn[idx]
-            var new_fn = g_ma_cur_sfn[s]
-            if old_fn == new_fn { new_fn = old_fn }
-            else if old_fn == -1 { new_fn = new_fn }
-            else if new_fn == -1 { new_fn = old_fn }
-            else { new_fn = -2 }
-            if new_fn != old_fn {
-                g_ma_in_sfn[idx] = new_fn
-                changed = 1
-            }
-        }
-        ti += 1
-    }
-
+    if ts_cnt > 0 { changed = changed | ma_ptr_row_join(dst_blk, ts_cnt, nw, is_widen, cur_sst, cur_snull) }
     if is_cnt > 0 { changed = changed | ma_int_row_join(dst_blk, is_cnt, is_widen) }
 
     // Merge active heap-field graph entries
