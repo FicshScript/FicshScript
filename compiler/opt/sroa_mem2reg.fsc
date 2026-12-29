@@ -1104,3 +1104,110 @@ fn opt_splice(fi: i64, lo: i64, hi: i64, new_start: i64, old_vc: i64) {
     g_du_fi = fi
     opt_squeeze_nops(fi)
 }
+
+
+// --- Scalar locals whose address was taken only for calls that are inlined now ---
+// `next(&state)`: after inlining, every use of the address is a load or store of the whole local, so the slot is an
+// ordinary scalar again. Rewrites those accesses to SlotLoad/SlotStore and clears addr_taken; the caller runs mem2reg.
+fn opt_promote_scalar_slots_fn(fi: i64) -> i64 {
+    if g_opt_level < 2 || g_funcs[fi].is_runtime_fn != 0 { return 0 }
+    let sstart = g_funcs[fi].slot_start
+    let scnt   = g_funcs[fi].slot_count
+    let start  = g_funcs[fi].ir_start
+    let cnt    = g_funcs[fi].ir_count
+    let vc     = g_funcs[fi].vreg_count
+    var lim: i64 = scnt
+    if lim > 512 { lim = 512 }
+    var cand: i64 = 0
+    var si: i64 = 0
+    while si < lim {
+        let sl = &g_all_slots[sstart + si]
+        g_sroa_ok[si] = 0u8
+        if sl.addr_taken != 0 && sl.is_shared == 0 && opt_sroa_is_scalar_tid(sl.type_id) { g_sroa_ok[si] = 1u8; cand += 1 }
+        si += 1
+    }
+    if cand == 0 { return 0 }
+    if vc + 16 > g_sroa_vcap {
+        var nc = g_sroa_vcap
+        if nc < 1024 { nc = 1024 }
+        while nc < vc + 16 { nc = nc * 2 }
+        if g_sroa_vslot != null {
+            var nc2 = g_sroa_vcap
+            g_sroa_vslot = mmap_grow_buf(g_sroa_vslot as *u8, g_sroa_vcap, sizeof(i64), nc, &nc2) as *i64
+            g_sroa_voff  = mmap_grow_buf(g_sroa_voff as *u8, g_sroa_vcap, sizeof(i64), nc, &g_sroa_vcap) as *i64
+        } else {
+            g_sroa_vslot = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+            g_sroa_voff  = mmap_alloc_buf(nc, sizeof(i64)) as *i64
+            g_sroa_vcap  = nc
+        }
+    }
+    count_defs_and_uses(fi)
+    opt_fill_i64(g_sroa_vslot, vc, -1)
+    // copies of the address: LeaLocal, Mov and pointer-to-pointer Cast
+    var has_lea: bool = false
+    var pass: i64 = 0
+    var k: i64 = 0
+    while pass < 4 {
+        var chg: bool = false
+        k = 0
+        while k < cnt {
+            let inst = &g_ir[start + k]
+            let op = inst.op
+            var s: i64 = -1
+            if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < lim { if g_sroa_ok[inst.imm] != 0u8 { s = inst.imm; has_lea = true } }
+            else if (op == IROp.Mov || (op == IROp.Cast && type_is_ptr(inst.tid))) && inst.a >= 0 { s = g_sroa_vslot[inst.a] }
+            if s >= 0 && inst.dst >= 0 && g_sroa_vslot[inst.dst] < 0 {
+                if g_opt_def_cnt[inst.dst] != 1 { g_sroa_ok[s] = 0u8 }
+                else { g_sroa_vslot[inst.dst] = s; chg = true }
+            }
+            k += 1
+        }
+        if !chg { break }
+        pass += 1
+    }
+    if !has_lea || pass >= 4 { return 0 }
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop && op != IROp.LeaLocal {
+            var sa: i64 = -1
+            if inst.a >= 0 { sa = g_sroa_vslot[inst.a] }
+            var bad_a: bool = sa >= 0
+            if sa >= 0 {
+                let st = g_all_slots[sstart + sa].type_id
+                if (op == IROp.Load || op == IROp.Store) && inst.imm == 0 && inst.tid == st { bad_a = false }
+                else if op == IROp.NullTrap || op == IROp.MemCheck || op == IROp.Mov { bad_a = false }
+                else if op == IROp.Cast && type_is_ptr(inst.tid) { bad_a = false }
+            }
+            if bad_a { g_sroa_ok[sa] = 0u8 }
+            if inst.b >= 0 { let sb = g_sroa_vslot[inst.b]; if sb >= 0 { g_sroa_ok[sb] = 0u8 } }
+            if inst.sret >= 0 { let ss = g_sroa_vslot[inst.sret]; if ss >= 0 { g_sroa_ok[ss] = 0u8 } }
+            if inst_uses_aux_vreg(inst) && inst.aux >= 0 { let sx = g_sroa_vslot[inst.aux]; if sx >= 0 { g_sroa_ok[sx] = 0u8 } }
+        }
+        k += 1
+    }
+    var n: i64 = 0
+    si = 0
+    while si < lim {
+        if g_sroa_ok[si] != 0u8 { g_all_slots[sstart + si].addr_taken = 0; n += 1 }
+        si += 1
+    }
+    if n == 0 { return 0 }
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if op != IROp.Nop && op != IROp.LeaLocal && inst.a >= 0 {
+            let sa = g_sroa_vslot[inst.a]
+            if sa >= 0 && g_sroa_ok[sa] != 0u8 {
+                if op == IROp.Load { inst.op = IROp.SlotLoad; inst.a = -1; inst.imm = sa; inst.proof = 0 }
+                else if op == IROp.Store { inst.op = IROp.SlotStore; inst.a = inst.b; inst.b = -1; inst.imm = sa; inst.proof = 0 }
+                else if op == IROp.NullTrap || op == IROp.MemCheck { inst.op = IROp.Nop; inst.a = -1; inst.b = -1; inst.proof = 0 }
+            }
+        }
+        k += 1
+    }
+    g_stat_sroa += n
+    return n
+}
