@@ -356,6 +356,16 @@ def eval_mufu(subop: int, fa: float) -> float:
     raise SimError(f"unsupported MUFU subop {subop}")
 
 
+def int_to_f32_bits(value):
+    """Round an integer to the nearest f32 once (not through f64), ties to even."""
+    m, sign = abs(value), (1 << 31) if value < 0 else 0
+    drop = max(m.bit_length() - 24, 0)
+    q, rest = m >> drop, m & ((1 << drop) - 1)
+    if drop and (rest > 1 << (drop - 1) or (rest == 1 << (drop - 1) and q & 1)):
+        q += 1
+    return sign | f32_to_u32(float(q << drop))
+
+
 def eval_f2x(mnem: str, dl: int, sl: int, sgn: int, raw_lo: int, raw_hi: int = 0) -> tuple[int, int]:
     # Decode source value based on mnem/sl
     kind = mnem.split(".")[0]
@@ -383,11 +393,12 @@ def eval_f2x(mnem: str, dl: int, sl: int, sgn: int, raw_lo: int, raw_hi: int = 0
     else:  # I2F
         if sl == 3:
             raw64 = raw_lo | (raw_hi << 32)
-            val = float(i64(raw64) if sgn else (raw64 & 0xFFFFFFFFFFFFFFFF))
+            whole = i64(raw64) if sgn else (raw64 & 0xFFFFFFFFFFFFFFFF)
         else:
-            val = float(i32(raw_lo) if sgn else (raw_lo & 0xFFFFFFFF))
+            whole = i32(raw_lo) if sgn else (raw_lo & 0xFFFFFFFF)
+        if dl == 2: return int_to_f32_bits(whole), 0
+        val = float(whole)
         if dl == 1: return f32_to_f16_bits(val), 0
-        if dl == 2: return f32_to_u32(val), 0
         u = f64_to_u64(val)
         return u & 0xFFFFFFFF, (u >> 32) & 0xFFFFFFFF
 

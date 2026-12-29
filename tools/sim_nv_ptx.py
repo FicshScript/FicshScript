@@ -33,7 +33,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim_nv_cubin import eval_f2x  # noqa: E402
+from sim_nv_cubin import eval_f2x, int_to_f32_bits  # noqa: E402
 from sim_amd_hsaco import MemoryFault, SimError, SimMemory, f16_bits_to_f32, f32_to_u32, u32_to_f32  # noqa: E402
 
 from sim_amd_hsaco import f64_to_u64, u64_to_f64, fma_ieee, fma_f32_ieee  # noqa: E402
@@ -42,16 +42,6 @@ M32 = 0xFFFFFFFF
 M64 = 0xFFFFFFFFFFFFFFFF
 TYPE_BITS = {"b8": 8, "u8": 8, "s8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 16, "b32": 32, "u32": 32, "s32": 32,
              "f32": 32, "b64": 64, "u64": 64, "s64": 64, "f64": 64, "pred": 1}
-
-
-def int_to_f32_bits(value):
-    """Round an integer to the nearest f32 once (not through f64), ties to even."""
-    m, sign = abs(value), (1 << 31) if value < 0 else 0
-    drop = max(m.bit_length() - 24, 0)
-    q, rest = m >> drop, m & ((1 << drop) - 1)
-    if drop and (rest > 1 << (drop - 1) or (rest == 1 << (drop - 1) and q & 1)):
-        q += 1
-    return sign | from_f32(float(q << drop))
 
 
 class PtxError(SimError):
