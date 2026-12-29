@@ -1,0 +1,563 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.gpu
+import std.gfx
+import std.os
+import std.dynlib
+
+@vertex
+fn vs_quad() -> f32x4 {
+    let i = @vertex_id()
+    var x = -1.0f32
+    var y = -1.0f32
+    if i == 1u32 { x = 3.0f32 }
+    if i == 2u32 { y = 3.0f32 }
+    return f32x4(x, y, 0.0f32, 1.0f32)
+}
+
+@fragment
+fn fs_sample() -> f32x4 {
+    let p = @frag_coord()
+    return @tex_read_2d(0, p[0] as u32, p[1] as u32)
+}
+
+@fragment
+fn fs_solid(color: f32x4) -> f32x4 {
+    return color
+}
+
+when os == "linux" {
+    struct UdmabufCreate {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    struct DmabufAlloc {
+        dmabuf_fd: i32,
+        memfd: i32,
+        stride: u32,
+        size: u64,
+        mapped: *u8,
+        // GBM handles when allocated via libgbm.so.1
+        is_gbm: bool,
+        gbm_lib: *void,
+        drm_fd: i32,
+        gbm_dev: *void,
+        gbm_bo: *void,
+        gbm_map_data: *void,
+    }
+
+    @allow(mem_all)
+    fn linux_open_rw(path: *const u8) -> i32 {
+        var r: i64
+        when arch == "aarch64" {
+            r = @syscall(56, -100, path, 0x80002, 0) // openat(AT_FDCWD, path, O_RDWR|O_CLOEXEC, 0)
+        } else {
+            r = @syscall(257, -100, path, 0x80002, 0)
+        }
+        if r < 0 { return -1i32 }
+        return r as i32
+    }
+
+    @allow(mem_all)
+    fn linux_close(fd: i32) {
+        if fd < 0i32 { return }
+        when arch == "aarch64" {
+            let _ = @syscall(57, fd as i64)
+        } else {
+            let _ = @syscall(3, fd as i64)
+        }
+    }
+
+    @allow(mem_all)
+    fn linux_fd_valid(fd: i32) -> bool {
+        if fd < 0i32 { return false }
+        var st: [160]u8
+        var r: i64
+        when arch == "aarch64" {
+            r = @syscall(80, fd as i64, &st[0]) // fstat
+        } else {
+            r = @syscall(5, fd as i64, &st[0]) // fstat
+        }
+        return r == 0
+    }
+
+    @allow(mem_all)
+    fn linux_poll_fd(fd: i32, timeout_ms: i32) -> i32 {
+        var pfd: PollFd
+        pfd.fd = fd
+        pfd.events = 1i16 // POLLIN
+        var r: i64
+        when arch == "aarch64" {
+            var ts: [2]i64
+            ts[0] = (timeout_ms / 1000i32) as i64
+            ts[1] = ((timeout_ms % 1000i32) as i64) * 1000000
+            r = @syscall(73, &pfd, 1, &ts[0], 0, 8) // ppoll
+        } else {
+            r = @syscall(7, &pfd, 1, timeout_ms as i64) // poll
+        }
+        if r <= 0 { return r as i32 }
+        return pfd.revents as i32
+    }
+
+    @allow(mem_all)
+    fn linux_dmabuf_sync(fd: i32, flags: u64) {
+        var f = flags
+        when arch == "aarch64" {
+            let _ = @syscall(29, fd as i64, 0x40086200, &f) // DMA_BUF_IOCTL_SYNC
+        } else {
+            let _ = @syscall(16, fd as i64, 0x40086200, &f)
+        }
+    }
+
+    @allow(mem_all)
+    fn alloc_dmabuf_udmabuf(w: u32, h: u32, out: *DmabufAlloc) -> bool {
+        let ufd = linux_open_rw("/dev/udmabuf")
+        if ufd < 0i32 { return false }
+        let stride: u32 = ((w * 4u32) + 255u32) & ~255u32
+        var sz: u64 = (stride as u64) * (h as u64)
+        sz = (sz + 4095u64) & ~4095u64
+        var mfd_r: i64
+        when arch == "aarch64" {
+            mfd_r = @syscall(279, "ficsh-dmabuf", 2) // memfd_create(..., MFD_ALLOW_SEALING)
+        } else {
+            mfd_r = @syscall(319, "ficsh-dmabuf", 2)
+        }
+        if mfd_r < 0 { linux_close(ufd); return false }
+        let mfd = mfd_r as i32
+        var tr: i64
+        var sr: i64
+        when arch == "aarch64" {
+            tr = @syscall(46, mfd as i64, sz as i64) // ftruncate
+            sr = @syscall(25, mfd as i64, 1033, 2)   // fcntl(F_ADD_SEALS, F_SEAL_SHRINK)
+        } else {
+            tr = @syscall(77, mfd as i64, sz as i64) // ftruncate
+            sr = @syscall(72, mfd as i64, 1033, 2)   // fcntl(F_ADD_SEALS, F_SEAL_SHRINK)
+        }
+        if tr != 0 || sr != 0 { linux_close(mfd); linux_close(ufd); return false }
+        var uc: UdmabufCreate
+        uc.memfd = mfd as u32
+        uc.flags = 1u32 // UDMABUF_FLAGS_CLOEXEC
+        uc.offset = 0u64
+        uc.size = sz
+        var db_r: i64
+        when arch == "aarch64" {
+            db_r = @syscall(29, ufd as i64, 0x40187542, &uc) // UDMABUF_CREATE
+        } else {
+            db_r = @syscall(16, ufd as i64, 0x40187542, &uc)
+        }
+        linux_close(ufd)
+        if db_r < 0 { linux_close(mfd); return false }
+        var mp: i64
+        when arch == "aarch64" {
+            mp = @syscall(222, 0, sz as i64, 3, 1, db_r, 0) // mmap(NULL, sz, PROT_RW, MAP_SHARED, db_fd, 0)
+        } else {
+            mp = @syscall(9, 0, sz as i64, 3, 1, db_r, 0)
+        }
+        if mp < 0 && mp > -4096 {
+            linux_close(db_r as i32)
+            linux_close(mfd)
+            return false
+        }
+        out.dmabuf_fd = db_r as i32
+        out.memfd = mfd
+        out.stride = stride
+        out.size = sz
+        out.mapped = mp as *u8
+        out.is_gbm = false
+        return true
+    }
+
+    @allow(mem_all)
+    fn alloc_dmabuf_gbm(node: *const u8, w: u32, h: u32, out: *DmabufAlloc) -> bool {
+        let drm_fd = linux_open_rw(node)
+        if drm_fd < 0i32 { return false }
+        let lib = dynlib_open_pinned("libgbm.so.1", DYNLIB_LAZY)
+        if lib == null { linux_close(drm_fd); return false }
+        let fn_create_dev = dynlib_sym(lib, "gbm_create_device") as extern fn(i32) -> *void
+        let fn_destroy_dev = dynlib_sym(lib, "gbm_device_destroy") as extern fn(*void)
+        let fn_bo_create = dynlib_sym(lib, "gbm_bo_create") as extern fn(*void, u32, u32, u32, u32) -> *void
+        let fn_bo_destroy = dynlib_sym(lib, "gbm_bo_destroy") as extern fn(*void)
+        let fn_bo_get_fd = dynlib_sym(lib, "gbm_bo_get_fd") as extern fn(*void) -> i32
+        let fn_bo_get_stride = dynlib_sym(lib, "gbm_bo_get_stride") as extern fn(*void) -> u32
+        if fn_create_dev as *void == null || fn_destroy_dev as *void == null ||
+           fn_bo_create as *void == null || fn_bo_destroy as *void == null ||
+           fn_bo_get_fd as *void == null || fn_bo_get_stride as *void == null {
+            let _ = dynlib_close_pinned(lib); linux_close(drm_fd); return false
+        }
+        let gbm = fn_create_dev(drm_fd)
+        if gbm == null { let _ = dynlib_close_pinned(lib); linux_close(drm_fd); return false }
+        // GBM_FORMAT_ARGB8888 = 0x34325241, GBM_BO_USE_RENDERING (4) | GBM_BO_USE_LINEAR (16)
+        let bo = fn_bo_create(gbm, w, h, 0x34325241u32, 20u32)
+        if bo == null {
+            fn_destroy_dev(gbm); let _ = dynlib_close_pinned(lib); linux_close(drm_fd); return false
+        }
+        let fd = fn_bo_get_fd(bo)
+        let stride = fn_bo_get_stride(bo)
+        if fd < 0i32 || stride == 0u32 {
+            if fd >= 0i32 { linux_close(fd) }
+            fn_bo_destroy(bo); fn_destroy_dev(gbm); let _ = dynlib_close_pinned(lib); linux_close(drm_fd); return false
+        }
+        out.dmabuf_fd = fd
+        out.memfd = -1i32
+        out.stride = stride
+        out.size = (stride as u64) * (h as u64)
+        out.is_gbm = true
+        out.gbm_lib = lib
+        out.drm_fd = drm_fd
+        out.gbm_dev = gbm
+        out.gbm_bo = bo
+        return true
+    }
+
+    @allow(mem_all)
+    fn dmabuf_write_pattern(a: *DmabufAlloc, w: u32, h: u32) -> bool {
+        var ptr: *u8 = null as *u8
+        var stride = a.stride
+        var map_data: *void = null as *void
+        if a.is_gbm {
+            let fn_map = dynlib_sym(a.gbm_lib, "gbm_bo_map") as extern fn(*void, u32, u32, u32, u32, u32, *u32, **void) -> *void
+            let fn_unmap = dynlib_sym(a.gbm_lib, "gbm_bo_unmap") as extern fn(*void, *void)
+            if fn_map as *void == null || fn_unmap as *void == null { return false }
+            ptr = fn_map(a.gbm_bo, 0u32, 0u32, w, h, 2u32, &stride, &map_data) as *u8 // GBM_BO_TRANSFER_WRITE
+            if ptr == null { return false }
+            for y in 0..(h as i64) {
+                for x in 0..(w as i64) {
+                    let o = y * (stride as i64) + x * 4
+                    // BGRA8 bytes in memory: B, G, R, A=0 (XRGB test!)
+                    ptr[o] = (20 + x * 5) as u8
+                    ptr[o + 1] = (40 + y * 5) as u8
+                    ptr[o + 2] = (80 + x * 2 + y * 2) as u8
+                    ptr[o + 3] = 0u8
+                }
+            }
+            fn_unmap(a.gbm_bo, map_data)
+            return true
+        }
+        linux_dmabuf_sync(a.dmabuf_fd, 2u64) // START | WRITE
+        for y in 0..(h as i64) {
+            for x in 0..(w as i64) {
+                let o = y * (stride as i64) + x * 4
+                a.mapped[o] = (20 + x * 5) as u8
+                a.mapped[o + 1] = (40 + y * 5) as u8
+                a.mapped[o + 2] = (80 + x * 2 + y * 2) as u8
+                a.mapped[o + 3] = 0u8
+            }
+        }
+        linux_dmabuf_sync(a.dmabuf_fd, 6u64) // END | WRITE
+        return true
+    }
+
+    @allow(mem_all)
+    fn dmabuf_check_cpu_color(a: *DmabufAlloc, w: u32, h: u32, eb: u8, eg: u8, er: u8, ea: u8) -> bool {
+        var stride = a.stride
+        if a.is_gbm {
+            let fn_map = dynlib_sym(a.gbm_lib, "gbm_bo_map") as extern fn(*void, u32, u32, u32, u32, u32, *u32, **void) -> *void
+            let fn_unmap = dynlib_sym(a.gbm_lib, "gbm_bo_unmap") as extern fn(*void, *void)
+            if fn_map as *void == null || fn_unmap as *void == null { return false }
+            var map_data: *void = null as *void
+            let ptr = fn_map(a.gbm_bo, 0u32, 0u32, w, h, 1u32, &stride, &map_data) as *u8 // GBM_BO_TRANSFER_READ
+            if ptr == null { return false }
+            var ok = true
+            for y in 0..(h as i64) {
+                for x in 0..(w as i64) {
+                    let o = y * (stride as i64) + x * 4
+                    if ptr[o] != eb || ptr[o + 1] != eg || ptr[o + 2] != er || ptr[o + 3] != ea { ok = false; break }
+                }
+                if !ok { break }
+            }
+            fn_unmap(a.gbm_bo, map_data)
+            return ok
+        }
+        linux_dmabuf_sync(a.dmabuf_fd, 1u64) // START | READ
+        var ok = true
+        for y in 0..(h as i64) {
+            for x in 0..(w as i64) {
+                let o = y * (stride as i64) + x * 4
+                if a.mapped[o] != eb || a.mapped[o + 1] != eg || a.mapped[o + 2] != er || a.mapped[o + 3] != ea { ok = false; break }
+            }
+            if !ok { break }
+        }
+        linux_dmabuf_sync(a.dmabuf_fd, 5u64) // END | READ
+        return ok
+    }
+
+    @allow(mem_all)
+    fn dmabuf_free(a: *DmabufAlloc) {
+        if a.dmabuf_fd >= 0i32 { linux_close(a.dmabuf_fd); a.dmabuf_fd = -1i32 }
+        if a.is_gbm {
+            let fn_bo_destroy = dynlib_sym(a.gbm_lib, "gbm_bo_destroy") as extern fn(*void)
+            let fn_destroy_dev = dynlib_sym(a.gbm_lib, "gbm_device_destroy") as extern fn(*void)
+            if a.gbm_bo != null { fn_bo_destroy(a.gbm_bo) }
+            if a.gbm_dev != null { fn_destroy_dev(a.gbm_dev) }
+            if a.gbm_lib != null { let _ = dynlib_close_pinned(a.gbm_lib) }
+            if a.drm_fd >= 0i32 { linux_close(a.drm_fd) }
+        } else {
+            if a.mapped != null {
+                when arch == "aarch64" {
+                    let _ = @syscall(215, a.mapped, a.size as i64) // munmap
+                } else {
+                    let _ = @syscall(11, a.mapped, a.size as i64)
+                }
+                a.mapped = null as *u8
+            }
+            if a.memfd >= 0i32 { linux_close(a.memfd); a.memfd = -1i32 }
+        }
+    }
+
+    fn test_dmabuf_on_device(d: *GpuDevice, drm_node: *const u8) -> i32 {
+        let caps = gfx_caps(d)
+        if (caps & (GPU_CAP_HI_GFX_DMABUF | GPU_CAP_HI_GFX_DRM_MODIFIER)) != (GPU_CAP_HI_GFX_DMABUF | GPU_CAP_HI_GFX_DRM_MODIFIER) {
+            gpu_eprint("dmabuf/drm_modifier unavailable\n")
+            return 77
+        }
+
+        // 1. Enumerate DRM modifiers for BGRA8 and RGBA8 (count-only then full).
+        var mods: [64]GfxDrmModifier
+        var bgra_cnt: u32 = 0u32
+        if gfx_dmabuf_modifiers(d, GFX_BGRA8, mods[0..0], &bgra_cnt) != GPU_OK || bgra_cnt == 0u32 { return 10 }
+        var bgra_cnt2: u32 = 0u32
+        if gfx_dmabuf_modifiers(d, GFX_BGRA8, mods[0..64], &bgra_cnt2) != GPU_OK || bgra_cnt2 != bgra_cnt { return 11 }
+        var found_linear = false
+        var check_n = bgra_cnt2 as i64
+        if check_n > 64 { check_n = 64 }
+        for i in 0..check_n {
+            if mods[i].modifier == 0u64 && mods[i].plane_count == 1u32 && mods[i].tiling_features != 0u32 {
+                found_linear = true
+            }
+        }
+        if !found_linear { return 12 }
+        var rgba_cnt: u32 = 0u32
+        if gfx_dmabuf_modifiers(d, GFX_RGBA8, mods[0..64], &rgba_cnt) != GPU_OK || rgba_cnt == 0u32 { return 13 }
+
+        // 2. Allocate a real linear 32x32 BGRA8 DMA-BUF (GBM on DRM node, or /dev/udmabuf fallback).
+        var alloc: DmabufAlloc
+        alloc.dmabuf_fd = -1i32
+        alloc.memfd = -1i32
+        alloc.drm_fd = -1i32
+        var got_buf = false
+        if drm_node != null {
+            got_buf = alloc_dmabuf_gbm(drm_node, 32u32, 32u32, &alloc)
+        }
+        if !got_buf {
+            got_buf = alloc_dmabuf_udmabuf(32u32, 32u32, &alloc)
+        }
+        if !got_buf {
+            gpu_eprint("no GBM or udmabuf source available\n")
+            return 77
+        }
+        defer dmabuf_free(&alloc)
+
+        if !dmabuf_write_pattern(&alloc, 32u32, 32u32) { return 14 }
+
+        // 3. Import DMA-BUF with XRGB swizzle (A = ONE) and COLOR|SAMPLED|TRANSFER usage.
+        var imp: GfxDmabufImportDesc
+        imp.width = 32u32
+        imp.height = 32u32
+        imp.format = GFX_BGRA8
+        imp.usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+        imp.modifier = 0u64 // DRM_FORMAT_MOD_LINEAR
+        imp.plane_count = 1u32
+        imp.fds[0] = alloc.dmabuf_fd
+        imp.strides[0] = alloc.stride
+        imp.offsets[0] = 0u32
+        imp.swizzle = gfx_swizzle(GFX_SWIZZLE_IDENTITY, GFX_SWIZZLE_IDENTITY, GFX_SWIZZLE_IDENTITY, GFX_SWIZZLE_ONE)
+
+        var dmabuf_img: GfxHandle
+        let irc = gfx_image_import_dmabuf(d, &imp, &dmabuf_img)
+        if irc != GPU_OK { return 15 }
+        // Verify caller FD ownership stayed clean (FD is still open!).
+        if !linux_fd_valid(alloc.dmabuf_fd) { return 16 }
+
+        var sample_desc = gfx_pipeline_desc(@gfx_shader(vs_quad), @gfx_shader(fs_sample), GFX_RGBA8)
+        var sample_pipe: GfxHandle
+        if gfx_pipeline_create(d, &sample_desc, &sample_pipe) != GPU_OK { return 17 }
+
+        var solid_bgra_desc = gfx_pipeline_desc(@gfx_shader(vs_quad), @gfx_shader(fs_solid), GFX_BGRA8)
+        var solid_bgra_pipe: GfxHandle
+        if gfx_pipeline_create(d, &solid_bgra_desc, &solid_bgra_pipe) != GPU_OK { return 18 }
+
+        var dst_rgba: GfxHandle
+        if gfx_image_create(d, 32u32, 32u32, GFX_RGBA8, 1u32, GFX_COLOR | GFX_TRANSFER_SRC, &dst_rgba) != GPU_OK { return 19 }
+
+        // 4. Roundtrip 1: Sample imported DMA-BUF into dst_rgba (with XRGB alpha=ONE swizzle) and verify bytes!
+        var cmd: GfxCmd
+        var ticket: u64
+        if gfx_begin(d, &cmd, 0) != GPU_OK { return 20 }
+        if gfx_bind_image(&cmd, 0, dmabuf_img, false) != GPU_OK { return 21 }
+        let p_dst = gfx_pass(dst_rgba)
+        if gfx_begin_pass(&cmd, &p_dst) != GPU_OK || gfx_bind_pipeline(&cmd, sample_pipe) != GPU_OK ||
+           gfx_draw(&cmd, 3u32, 1u32, 0u32, 0u32) != GPU_OK || gfx_end_pass(&cmd) != GPU_OK { return 22 }
+        if gfx_submit(&cmd, &ticket) != GPU_OK { return 23 }
+
+        var got: [4096]u8
+        if gfx_read(d, dst_rgba, got[0..4096]) != GPU_OK { return 24 }
+        for y in 0..32 {
+            for x in 0..32 {
+                let o = (y * 32 + x) * 4
+                let exp_b = (20 + x * 5) as u8
+                let exp_g = (40 + y * 5) as u8
+                let exp_r = (80 + x * 2 + y * 2) as u8
+                if got[o] != exp_r || got[o + 1] != exp_g || got[o + 2] != exp_b || got[o + 3] != 255u8 { return 25 }
+            }
+        }
+
+        // 5. Roundtrip 2: Render into imported DMA-BUF -> release external -> export SYNC_FD -> wait SYNC_FD -> verify!
+        if gfx_begin(d, &cmd, 0) != GPU_OK { return 26 }
+        let p_dma = gfx_pass(dmabuf_img)
+        if gfx_begin_pass(&cmd, &p_dma) != GPU_OK || gfx_bind_pipeline(&cmd, solid_bgra_pipe) != GPU_OK ||
+           @gfx_args(&cmd, fs_solid, f32x4(64.0f32 / 255.0f32, 128.0f32 / 255.0f32, 192.0f32 / 255.0f32, 1.0f32)) != GPU_OK ||
+           gfx_draw(&cmd, 3u32, 1u32, 0u32, 0u32) != GPU_OK || gfx_end_pass(&cmd) != GPU_OK { return 27 }
+        if gfx_release_external(&cmd, dmabuf_img) != GPU_OK { return 28 }
+
+        var sync_fd: i32 = -1i32
+        if (caps & GPU_CAP_HI_GFX_SYNC_FD) != 0u64 {
+            if gfx_submit_fence_fd(&cmd, &ticket, &sync_fd) != GPU_OK { return 29 }
+            if sync_fd >= 0i32 {
+                // Attach incoming SYNC_FD wait semaphore to a second command buffer that reads back from dmabuf_img!
+                var cmd2: GfxCmd
+                var ticket2: u64
+                if gfx_begin(d, &cmd2, 0) != GPU_OK { linux_close(sync_fd); return 30 }
+                if gfx_wait_sync_fd(&cmd2, sync_fd) != GPU_OK { gfx_cancel(&cmd2); linux_close(sync_fd); return 31 }
+                if !linux_fd_valid(sync_fd) { gfx_cancel(&cmd2); linux_close(sync_fd); return 32 }
+                if gfx_acquire_external(&cmd2, dmabuf_img) != GPU_OK || gfx_bind_image(&cmd2, 0, dmabuf_img, false) != GPU_OK {
+                    gfx_cancel(&cmd2); linux_close(sync_fd); return 33
+                }
+                if gfx_begin_pass(&cmd2, &p_dst) != GPU_OK || gfx_bind_pipeline(&cmd2, sample_pipe) != GPU_OK ||
+                   gfx_draw(&cmd2, 3u32, 1u32, 0u32, 0u32) != GPU_OK || gfx_end_pass(&cmd2) != GPU_OK {
+                    gfx_cancel(&cmd2); linux_close(sync_fd); return 34
+                }
+                if gfx_release_external(&cmd2, dmabuf_img) != GPU_OK {
+                    gfx_cancel(&cmd2); linux_close(sync_fd); return 35
+                }
+                if gfx_submit(&cmd2, &ticket2) != GPU_OK { linux_close(sync_fd); return 36 }
+                // Also verify poll() on exported sync_fd completes cleanly.
+                let rev = linux_poll_fd(sync_fd, 5000i32)
+                linux_close(sync_fd)
+                if (rev & 1i32) == 0i32 { return 37 }
+                if gpu_wait_timeout(d, ticket2, 10000000000u64) != GPU_OK { return 38 }
+            } else {
+                // Already signaled (sync_fd == -1): verify gfx_wait_sync_fd(-1) is accepted as no-op!
+                var cmd2: GfxCmd
+                var ticket2: u64
+                if gfx_begin(d, &cmd2, 0) != GPU_OK || gfx_wait_sync_fd(&cmd2, -1i32) != GPU_OK ||
+                   gfx_acquire_external(&cmd2, dmabuf_img) != GPU_OK || gfx_bind_image(&cmd2, 0, dmabuf_img, false) != GPU_OK ||
+                   gfx_begin_pass(&cmd2, &p_dst) != GPU_OK || gfx_bind_pipeline(&cmd2, sample_pipe) != GPU_OK ||
+                   gfx_draw(&cmd2, 3u32, 1u32, 0u32, 0u32) != GPU_OK || gfx_end_pass(&cmd2) != GPU_OK ||
+                   gfx_release_external(&cmd2, dmabuf_img) != GPU_OK ||
+                   gfx_submit(&cmd2, &ticket2) != GPU_OK || gpu_wait_timeout(d, ticket2, 10000000000u64) != GPU_OK {
+                    return 39
+                }
+            }
+        } else {
+            if gfx_submit(&cmd, &ticket) != GPU_OK || gpu_wait_timeout(d, ticket, 10000000000u64) != GPU_OK { return 40 }
+        }
+
+        // Verify GPU sampled readback of rendered DMA-BUF (R=64, G=128, B=192, A=255).
+        if (caps & GPU_CAP_HI_GFX_SYNC_FD) != 0u64 {
+            if gfx_read(d, dst_rgba, got[0..4096]) != GPU_OK { return 41 }
+            for i in 0..1024 {
+                if got[i * 4] != 64u8 || got[i * 4 + 1] != 128u8 || got[i * 4 + 2] != 192u8 || got[i * 4 + 3] != 255u8 { return 42 }
+            }
+        }
+        // Verify CPU-visible DMA-BUF contents directly (BGRA8 bytes: B=192, G=128, R=64, A=255).
+        if !dmabuf_check_cpu_color(&alloc, 32u32, 32u32, 192u8, 128u8, 64u8, 255u8) { return 43 }
+
+        // 6. External OPAQUE_FD timeline semaphore roundtrip (when supported).
+        if (caps & GPU_CAP_HI_GFX_EXTERNAL_TIMELINE) != 0u64 {
+            var sem_a: GfxHandle
+            var sem_b: GfxHandle
+            var sem_fd: i32 = -1i32
+            if gfx_timeline_create(d, 0u64, &sem_fd, &sem_a) != GPU_OK || sem_fd < 0i32 { return 50 }
+            if gfx_timeline_import_fd(d, sem_fd, 0u64, &sem_b) != GPU_OK { linux_close(sem_fd); return 51 }
+            if !linux_fd_valid(sem_fd) { linux_close(sem_fd); return 52 }
+            linux_close(sem_fd)
+
+            var t_a: GfxHandle
+            var t_b: GfxHandle
+            if gfx_image_create(d, 4u32, 4u32, GFX_RGBA8, 1u32, GFX_TRANSFER_SRC | GFX_TRANSFER_DST | GFX_COLOR, &t_a) != GPU_OK ||
+               gfx_image_create(d, 4u32, 4u32, GFX_RGBA8, 1u32, GFX_TRANSFER_SRC | GFX_TRANSFER_DST | GFX_COLOR, &t_b) != GPU_OK {
+                return 53
+            }
+            var t1: u64
+            var t2: u64
+            if gfx_begin(d, &cmd, 0) != GPU_OK || gfx_clear_color(&cmd, t_a, f32x4(1.0f32, 0.0f32, 0.0f32, 1.0f32)) != GPU_OK ||
+               gfx_signal_timeline(&cmd, sem_a, 1u64) != GPU_OK || gfx_submit(&cmd, &t1) != GPU_OK { return 54 }
+            if gfx_begin(d, &cmd, 0) != GPU_OK || gfx_wait_timeline(&cmd, sem_b, 1u64) != GPU_OK ||
+               gfx_copy_image(&cmd, t_b, t_a) != GPU_OK ||
+               gfx_signal_timeline(&cmd, sem_b, 2u64) != GPU_OK || gfx_submit(&cmd, &t2) != GPU_OK { return 55 }
+            if gpu_wait_timeout(d, t2, 10000000000u64) != GPU_OK { return 56 }
+            var va: u64 = 0u64
+            var vb: u64 = 0u64
+            if gfx_timeline_value(d, sem_a, &va) != GPU_OK || gfx_timeline_value(d, sem_b, &vb) != GPU_OK ||
+               va != 2u64 || vb != 2u64 { return 57 }
+            var tpx: [64]u8
+            if gfx_read(d, t_b, tpx[0..64]) != GPU_OK || tpx[0] != 255u8 || tpx[1] != 0u8 || tpx[2] != 0u8 { return 58 }
+            if gfx_timeline_signal_host(d, sem_a, 5u64) != GPU_OK || gfx_timeline_value(d, sem_b, &vb) != GPU_OK || vb != 5u64 {
+                return 59
+            }
+            if gfx_destroy_deferred(d, &sem_a) != GPU_OK || gfx_destroy_deferred(d, &sem_b) != GPU_OK { return 60 }
+        }
+
+        if gfx_destroy(d, &dmabuf_img) != GPU_OK { return 61 }
+        gpu_eprint("dmabuf ok: gbm="); gpu_eprint_u64(alloc.is_gbm as u64)
+        gpu_eprint(" sync_fd="); gpu_eprint_u64(((caps & GPU_CAP_HI_GFX_SYNC_FD) != 0u64) as u64)
+        gpu_eprint(" ext_timeline="); gpu_eprint_u64(((caps & GPU_CAP_HI_GFX_EXTERNAL_TIMELINE) != 0u64) as u64)
+        gpu_eprint(" modifiers="); gpu_eprint_u64(bgra_cnt as u64)
+        gpu_eprint("\n")
+        return 0
+    }
+}
+
+fn main() -> i32 {
+    when os != "linux" {
+        gpu_eprint("Linux-only DMA-BUF test skipped\n")
+        return 77
+    } else {
+        // Test DRM render node path selection first when requested or when running on hardware Vulkan.
+        let backend = gpu_getenv("FICSH_GPU_BACKEND")
+        if backend != null && gpu_cstr_eq(backend, "lavapipe") {
+            var d = gfx_init(0)
+            if !gpu_is_valid(&d) { return 1 }
+            defer gpu_shutdown(&d)
+            return test_dmabuf_on_device(&d, null as *const u8)
+        }
+        // Invalid DRM node path must fail cleanly.
+        var bad = gfx_init_drm("/dev/dri/renderD_nonexistent")
+        if gpu_is_valid(&bad) { gpu_shutdown(&bad); return 2 }
+
+        let node = "/dev/dri/renderD128"
+        var maj: i64 = 0
+        var min: i64 = 0
+        if !gfx_linux_stat_rdev(node, &maj, &min) {
+            gpu_eprint("no /dev/dri/renderD128 available\n")
+            return 77
+        }
+        var d = gfx_init_drm(node)
+        if !gpu_is_valid(&d) {
+            gpu_eprint("render node Vulkan adapter unavailable\n")
+            return 77
+        }
+        defer gpu_shutdown(&d)
+        if (gfx_caps(&d) & GPU_CAP_HI_GFX_DRM_NODE) == 0u64 { return 3 }
+        var lim: GfxLimits
+        if gfx_limits(&d, &lim) != GPU_OK { return 4 }
+        if lim.is_software || !lim.has_drm_node || lim.drm_render_major != maj || lim.drm_render_minor != min {
+            return 5
+        }
+        return test_dmabuf_on_device(&d, node)
+    }
+}

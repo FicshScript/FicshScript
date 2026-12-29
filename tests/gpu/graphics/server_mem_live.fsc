@@ -1,0 +1,221 @@
+// Copyright (c) 2026 Gavin
+//
+// This file is part of the FicshScript compiler and toolchain and is
+// licensed under the FicshScript Public License, Version 1.0 (FSPL-1.0).
+// A copy of the License is in the LICENSE.md file at the root of this
+// repository.
+
+import std.gpu
+import std.gfx
+import std.os
+
+@export fn fake_submit2_lost(q: u64, cnt: u32, infos: *const u8, fence: u64) -> i32 {
+    let _ = q; let _ = cnt; let _ = infos; let _ = fence
+    return -4i32 // VK_ERROR_DEVICE_LOST
+}
+
+@export fn fake_wait_sem_lost(dev: u64, info: *const u8, timeout: u64) -> i32 {
+    let _ = dev; let _ = info; let _ = timeout
+    return -4i32 // VK_ERROR_DEVICE_LOST
+}
+
+@export fn fake_wait_fence_lost(dev: u64, cnt: u32, fences: *const u64, all: u32, timeout: u64) -> i32 {
+    let _ = dev; let _ = cnt; let _ = fences; let _ = all; let _ = timeout
+    return -4i32 // VK_ERROR_DEVICE_LOST
+}
+
+fn test_device_lost_handling() -> i32 {
+    var d = gfx_init_kind(0, GFX_DEVICE_SOFTWARE)
+    if !gpu_is_valid(&d) { return 0 } // skip if software adapter unavailable
+    defer gpu_shutdown(&d)
+
+    var img: GfxHandle
+    if gfx_image_create(&d, 4u32, 4u32, GFX_RGBA8, 1u32, GFX_COLOR | GFX_TRANSFER_DST | GFX_TRANSFER_SRC, &img) != 0 { return 70 }
+
+    let st = d.state as *GpuRtState
+    let orig_sub2 = st.vk_QueueSubmit2
+    let orig_sub = st.vk_QueueSubmit
+    let orig_wsem = st.vk_WaitSemaphores
+    let orig_wfence = st.vk_WaitForFences
+
+    // 1. Simulated VK_ERROR_DEVICE_LOST on submit -> must return GFX_DEVICE_LOST without aborting.
+    var cmd: GfxCmd
+    var ticket: u64
+    if gfx_begin(&d, &cmd, 0) != 0 || gfx_clear_color(&cmd, img, f32x4(1.0f32, 0.0f32, 0.0f32, 1.0f32)) != 0 { return 71 }
+    if st.streams[0].sem != 0u64 {
+        st.vk_QueueSubmit2 = fake_submit2_lost as *u8
+    } else {
+        st.vk_QueueSubmit = fake_submit2_lost as *u8
+    }
+    let sub_rc = gfx_submit(&cmd, &ticket)
+    st.vk_QueueSubmit2 = orig_sub2
+    st.vk_QueueSubmit = orig_sub
+    st.vk_device_lost = false
+    if sub_rc != GFX_DEVICE_LOST { return 72 }
+
+    // 2. Real submit, then simulated VK_ERROR_DEVICE_LOST on gpu_wait_timeout.
+    if gfx_begin(&d, &cmd, 0) != 0 || gfx_clear_color(&cmd, img, f32x4(0.0f32, 1.0f32, 0.0f32, 1.0f32)) != 0 { return 73 }
+    if gfx_submit(&cmd, &ticket) != 0 { return 74 }
+    if st.streams[0].sem != 0u64 {
+        st.vk_WaitSemaphores = fake_wait_sem_lost as *u8
+    } else {
+        st.vk_WaitForFences = fake_wait_fence_lost as *u8
+    }
+    let wait_rc = gpu_wait_timeout(&d, ticket, 1000000000u64)
+    st.vk_WaitSemaphores = orig_wsem
+    st.vk_WaitForFences = orig_wfence
+    if wait_rc != GFX_DEVICE_LOST { return 75 }
+    // Restore device_lost and finish real wait so teardown & validation are completely clean.
+    st.vk_device_lost = false
+    if gpu_wait_timeout(&d, ticket, 10000000000u64) != GPU_OK { return 76 }
+    return 0
+}
+
+fn main() -> i32 {
+    // --- 1. Explicit software/hardware selection independent of FICSH_GPU_BACKEND ---
+    var sw_desc: GfxInitDesc
+    sw_desc.device_kind = GFX_DEVICE_SOFTWARE
+    var sw = gfx_init_ex(&sw_desc)
+    if gpu_is_valid(&sw) {
+        var sw_lim: GfxLimits
+        if gfx_limits(&sw, &sw_lim) != GPU_OK { gpu_shutdown(&sw); return 2 }
+        if !sw_lim.is_software || sw_lim.max_image_2d < 4096u32 || sw_lim.device_mem_bytes == 0u64 || sw_lim.name[0] == 0u8 {
+            gpu_shutdown(&sw)
+            return 3
+        }
+        gpu_shutdown(&sw)
+    }
+
+    var hw = gfx_init_kind(0, GFX_DEVICE_HARDWARE)
+    if gpu_is_valid(&hw) {
+        var hw_lim: GfxLimits
+        if gfx_limits(&hw, &hw_lim) != GPU_OK { gpu_shutdown(&hw); return 4 }
+        if hw_lim.is_software || hw_lim.max_image_2d < 4096u32 || hw_lim.device_mem_bytes == 0u64 || hw_lim.name[0] == 0u8 {
+            gpu_shutdown(&hw)
+            return 5
+        }
+        gpu_shutdown(&hw)
+    }
+
+    // --- 2. Open active test driver for stress tests ---
+    var d = gfx_init(0)
+    if !gpu_is_valid(&d) { return 1 }
+    defer gpu_shutdown(&d)
+
+    var lim: GfxLimits
+    if gfx_limits(&d, &lim) != GPU_OK { return 6 }
+    if lim.max_image_2d < 4096u32 || lim.device_mem_bytes == 0u64 || lim.name[0] == 0u8 { return 7 }
+
+    // --- 3. 5,000 small images (exceeds common 4096 maxMemoryAllocationCount) + gfx_destroy_deferred ---
+    let count: i64 = 5000
+    var handles: [5000]GfxHandle
+    let usage = GFX_COLOR | GFX_SAMPLED | GFX_TRANSFER_SRC | GFX_TRANSFER_DST
+    for i in 0..count {
+        var fmt = GFX_R8
+        if (i & 1) != 0 { fmt = GFX_RGBA8 }
+        if gfx_image_create(&d, 32u32, 32u32, fmt, 1u32, usage, &handles[i]) != GPU_OK { return 10 }
+    }
+    if gfx_limits(&d, &lim) != GPU_OK { return 11 }
+    if lim.slab_count == 0u32 || lim.slab_count >= 64u32 || lim.dedicated_count != 0u32 || lim.allocated_mem_bytes == 0u64 {
+        return 12
+    }
+    let slabs_peak = lim.slab_count
+
+    // Create one large image (> 4 MiB) to verify dedicated allocation accounting.
+    var big: GfxHandle
+    if gfx_image_create(&d, 2048u32, 1024u32, GFX_RGBA8, 1u32, GFX_TRANSFER_DST | GFX_TRANSFER_SRC | GFX_SAMPLED, &big) != GPU_OK { return 13 }
+    if gfx_limits(&d, &lim) != GPU_OK { return 14 }
+    if lim.dedicated_count != 1u32 { return 15 }
+
+    // Record work touching several images, submit, and deferred-destroy 2500 images + big while in flight!
+    var cmd: GfxCmd
+    var ticket: u64
+    if gfx_begin(&d, &cmd, 0) != GPU_OK { return 16 }
+    for i in 0..16 {
+        if gfx_clear_color(&cmd, handles[i], f32x4(0.25f32, 0.5f32, 0.75f32, 1.0f32)) != GPU_OK { return 17 }
+    }
+    if gfx_clear_color(&cmd, big, f32x4(0.1f32, 0.2f32, 0.3f32, 1.0f32)) != GPU_OK { return 18 }
+    if gfx_submit(&cmd, &ticket) != GPU_OK { return 19 }
+
+    // Deferred-destroy first half and big image WITHOUT draining!
+    for i in 0..2500 {
+        if gfx_destroy_deferred(&d, &handles[i]) != GPU_OK { return 20 }
+    }
+    if gfx_destroy_deferred(&d, &big) != GPU_OK { return 21 }
+    // Double destroy / stale handle must immediately fail with GPU_ERR_CONFIG.
+    if gfx_destroy_deferred(&d, &handles[0]) != GPU_ERR_CONFIG { return 22 }
+    var probe_px: [4]u8
+    if gfx_read_rect(&d, handles[0], 0u32, 0u32, 1u32, 1u32, probe_px[0..4], 4) != GPU_ERR_CONFIG { return 23 }
+
+    // Poll with 0ns timeout (may be pending or already ok), then wait with 10s timeout.
+    let t0 = gpu_wait_timeout(&d, ticket, 0u64)
+    if t0 != GPU_OK && t0 != GPU_PENDING { return 24 }
+    if gpu_wait_timeout(&d, ticket, 10000000000u64) != GPU_OK { return 25 }
+
+    // Re-allocate 2500 images -> slab sub-allocator should reuse freed ranges instead of blowing up slab_count!
+    for i in 0..2500 {
+        var fmt = GFX_R8
+        if (i & 1) != 0 { fmt = GFX_RGBA8 }
+        if gfx_image_create(&d, 32u32, 32u32, fmt, 1u32, usage, &handles[i]) != GPU_OK { return 26 }
+    }
+    if gfx_limits(&d, &lim) != GPU_OK { return 27 }
+    if lim.dedicated_count != 0u32 || lim.slab_count > slabs_peak + 4u32 { return 28 }
+
+    // Deferred-destroy all 5000 images (no submissions in flight now -> retired immediately!).
+    for i in 0..count {
+        if gfx_destroy_deferred(&d, &handles[i]) != GPU_OK { return 29 }
+    }
+    if gfx_limits(&d, &lim) != GPU_OK { return 30 }
+    if lim.allocated_mem_bytes != 0u64 || lim.slab_count != 0u32 || lim.dedicated_count != 0u32 { return 31 }
+
+    // --- 4. Staging overflow (> 64 KiB initial staging) + configurable staging cap ---
+    var img1: GfxHandle
+    var img2: GfxHandle
+    if gfx_image_create(&d, 512u32, 512u32, GFX_RGBA8, 1u32, GFX_TRANSFER_DST | GFX_TRANSFER_SRC | GFX_SAMPLED, &img1) != GPU_OK { return 40 }
+    if gfx_image_create(&d, 512u32, 512u32, GFX_RGBA8, 1u32, GFX_TRANSFER_DST | GFX_TRANSFER_SRC | GFX_SAMPLED, &img2) != GPU_OK { return 41 }
+    let img_bytes: i64 = 512 * 512 * 4 // 1 MiB
+    let buf1 = os_mmap(img_bytes)
+    if buf1 == null { return 38 }
+    defer os_munmap(buf1, img_bytes)
+    let buf2 = os_mmap(img_bytes)
+    if buf2 == null { return 39 }
+    defer os_munmap(buf2, img_bytes)
+    // Stamp recognizable pixels at corners & center.
+    buf1[0] = 17u8; buf1[1] = 34u8; buf1[2] = 51u8; buf1[3] = 255u8
+    buf1[img_bytes - 4] = 99u8; buf1[img_bytes - 3] = 88u8; buf1[img_bytes - 2] = 77u8; buf1[img_bytes - 1] = 255u8
+    buf2[0] = 123u8; buf2[1] = 45u8; buf2[2] = 67u8; buf2[3] = 255u8
+    buf2[img_bytes - 4] = 210u8; buf2[img_bytes - 3] = 190u8; buf2[img_bytes - 2] = 170u8; buf2[img_bytes - 1] = 255u8
+
+    // Record TWO 1 MiB uploads (2 MiB total!) after gfx_begin(..., 0) (64 KiB default staging)!
+    if gfx_begin(&d, &cmd, 0) != GPU_OK { return 42 }
+    if gfx_upload(&cmd, img1, buf1[0..img_bytes], 512 * 4) != GPU_OK { return 43 }
+    if gfx_upload(&cmd, img2, buf2[0..img_bytes], 512 * 4) != GPU_OK { return 44 }
+    if gfx_submit(&cmd, &ticket) != GPU_OK { return 45 }
+
+    var p1: [4]u8
+    var p2: [4]u8
+    if gfx_read_rect(&d, img1, 0u32, 0u32, 1u32, 1u32, p1[0..4], 4) != GPU_OK ||
+       gfx_read_rect(&d, img1, 511u32, 511u32, 1u32, 1u32, p2[0..4], 4) != GPU_OK { return 46 }
+    if p1[0] != 17u8 || p1[1] != 34u8 || p1[2] != 51u8 || p2[0] != 99u8 || p2[1] != 88u8 || p2[2] != 77u8 { return 47 }
+    if gfx_read_rect(&d, img2, 0u32, 0u32, 1u32, 1u32, p1[0..4], 4) != GPU_OK ||
+       gfx_read_rect(&d, img2, 511u32, 511u32, 1u32, 1u32, p2[0..4], 4) != GPU_OK { return 48 }
+    if p1[0] != 123u8 || p1[1] != 45u8 || p1[2] != 67u8 || p2[0] != 210u8 || p2[1] != 190u8 || p2[2] != 170u8 { return 49 }
+
+    // Enforce smaller staging cap -> 1 MiB upload must cleanly fail with GPU_ERR_ALLOC.
+    if gfx_set_staging_cap(&d, 262144) != GPU_OK { return 50 }
+    if gfx_begin(&d, &cmd, 0) != GPU_OK { return 51 }
+    if gfx_upload(&cmd, img1, buf1[0..img_bytes], 512 * 4) != GPU_ERR_ALLOC { gfx_cancel(&cmd); return 52 }
+    gfx_cancel(&cmd)
+    // Restore default staging cap and verify upload works again.
+    if gfx_set_staging_cap(&d, 0) != GPU_OK { return 53 }
+    if gfx_begin(&d, &cmd, 0) != GPU_OK || gfx_upload(&cmd, img1, buf1[0..img_bytes], 512 * 4) != GPU_OK ||
+       gfx_submit(&cmd, &ticket) != GPU_OK || gpu_wait_timeout(&d, ticket, 10000000000u64) != GPU_OK { return 54 }
+
+    if gfx_destroy_deferred(&d, &img1) != GPU_OK || gfx_destroy_deferred(&d, &img2) != GPU_OK { return 55 }
+
+    // --- 5. VK_ERROR_DEVICE_LOST surfacing ---
+    let lost_rc = test_device_lost_handling()
+    if lost_rc != 0 { return lost_rc }
+
+    return 0
+}

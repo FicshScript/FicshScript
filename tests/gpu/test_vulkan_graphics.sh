@@ -50,7 +50,7 @@ if gpu_tool spirv "Vulkan graphics modules"; then
         grep -q 'OpImageWrite' "$art/k_gen_tex.spv.asm"
         grep -q 'OpImageSampleDref' "$art/fs_shadow.spv.asm"
         if [[ "$version" > 1.2 ]]; then
-            for name in patch indexed raster views streams heap formats ray mesh; do
+            for name in patch indexed raster views streams heap formats ray mesh dirty2d dmabuf; do
                 compile --gpu="vulkan:$version" --gpu-emit-only --gpu-emit-dir="$art" "$src/${name}_live.fsc"
             done
             for stage in "$art"/*.spv; do
@@ -83,12 +83,13 @@ if gpu_tool spirv "Vulkan graphics modules"; then
         fi
     done
 fi
-for name in triangle texture raster shapes; do
+for name in triangle texture raster shapes dirty2d; do
     compile --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2 "$src/${name}_live.fsc" -o "$work/$name-legacy"
 done
-for name in triangle texture raster shapes mesh patch indexed views window streams heap formats ray; do
+for name in triangle texture raster shapes mesh patch indexed views window streams heap formats ray dirty2d server_mem dmabuf; do
     compile --gpu=vulkan:1.3,vulkan:1.4 "$src/${name}_live.fsc" -o "$work/$name"
 done
+compile --memory=strict --gpu=vulkan:1.3,vulkan:1.4 "$src/server_mem_live.fsc" -o "$work/server_mem-strict"
 for opt in -O0 -O2; do
     "$FICSHC" "$opt" --gpu=vulkan:1.0,vulkan:1.1,vulkan:1.2,vulkan:1.3,vulkan:1.4 \
         "$src/nested_return_live.fsc" -o "$work/nested$opt"
@@ -185,8 +186,8 @@ run_case() {
     shift 2
     (cd "$work/empty"; "$@") >"$work/out" 2>"$work/err" || rc=$?
     gpu_vk_val_clean "$name" "$work/out" "$work/err"
-    if [[ "$rc" == 77 && "$expected" == 0 && "$name" =~ ^(mesh|patch|indexed|views|interlock|ray|ray-query|ray-pipeline|heap|formats)$ ]] &&
-        grep -Eq 'Shader unavailable|multiview unavailable|BC1 unavailable|rayTracingPipeline unavailable|runtimeDescriptorArray|rayQuery|requires capability (geometryShader|tessellationShader|shaderSampledImageArrayNonUniformIndexing|fragmentShaderPixelInterlock)' "$work/err"; then
+    if [[ "$rc" == 77 && "$expected" == 0 && "$name" =~ ^(mesh|patch|indexed|views|interlock|ray|ray-query|ray-pipeline|heap|formats|dmabuf)$ ]] &&
+        grep -Eq 'Shader unavailable|multiview unavailable|BC1 unavailable|rayTracingPipeline unavailable|runtimeDescriptorArray|rayQuery|requires capability (geometryShader|tessellationShader|shaderSampledImageArrayNonUniformIndexing|fragmentShaderPixelInterlock)|dmabuf/drm_modifier unavailable|no GBM or udmabuf source available|no /dev/dri/renderD128 available|render node Vulkan adapter unavailable|Linux-only DMA-BUF test skipped' "$work/err"; then
         echo "  skip: $driver $name feature unavailable"
         return
     fi
@@ -211,13 +212,14 @@ for driver in lavapipe vulkan; do
             run_case 0 "nested returns $version $opt" "$work/nested$opt"
         done
         if [[ "$version" < 1.3 ]]; then
-            for name in triangle texture raster shapes; do run_case 0 "$name $version" "$work/$name-legacy"; done
+            for name in triangle texture raster shapes dirty2d; do run_case 0 "$name $version" "$work/$name-legacy"; done
             continue
         fi
         run_case 0 "triangle $version" "$work/triangle"
         run_case 0 "texture $version" "$work/texture"
         run_case 0 "raster $version" "$work/raster"
         run_case 0 "shapes $version" "$work/shapes"
+        run_case 0 "dirty2d $version" "$work/dirty2d"
         run_case 0 views "$work/views"
         run_case 0 interlock env FICSH_TEST_INTERLOCK=1 "$work/views"
         run_case 0 patch "$work/patch"
@@ -236,6 +238,9 @@ for driver in lavapipe vulkan; do
     if ! FICSH_GPU_VK_VERSION=1.3 "$work/probe" >"$work/probe-out" 2>"$work/probe-err"; then continue; fi
     gpu_vk_val_clean "$driver graphics probe" "$work/probe-out" "$work/probe-err"
     run_case 1 off "$work/off"
+    run_case 0 server_mem "$work/server_mem"
+    run_case 0 server_mem-strict "$work/server_mem-strict"
+    run_case 0 dmabuf "$work/dmabuf"
     run_case 0 compute-queue env FICSH_TEST_COMPUTE_QUEUE=1 "$work/texture"
     run_case 0 compute-fallback env FICSH_TEST_COMPUTE_QUEUE=1 FICSH_GPU_DISABLE_COMPUTE_QUEUE=1 "$work/texture"
     run_case 0 cross-device env FICSH_TEST_GFX_DEVICE=1 "$work/triangle"
