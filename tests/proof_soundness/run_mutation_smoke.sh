@@ -35,6 +35,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PS_DIR="$ROOT/tests/proof_soundness"
 FICSHC="${FICSHC:-$ROOT/build/ficshc}"
+JOBS="${JOBS:-4}"
 FILTER="${1:-}"
 
 if [ ! -x "$FICSHC" ]; then
@@ -54,32 +55,34 @@ apply_patch() {
     fi
 }
 
-# Prints "<adv escapes> <decl escapes> <golden FAIL lines>" for compiler $1
+# Prints "<adv escapes> <decl escapes> <golden FAIL lines> <probe escapes>" for compiler $1
 run_oracles() {
-    local comp="$1" tag="$2" adv decl gold
+    local comp="$1" tag="$2" adv decl gold probes
     set +e
-    FICSHC="$comp" "$ROOT/tests/mem_adversary/run_adversary.sh" > "$WORK/$tag.adv.log" 2>&1
-    python3 "$ROOT/tests/runner.py" --only-declarative --ficshc "$comp" > "$WORK/$tag.decl.log" 2>&1
+    FICSHC="$comp" "$ROOT/tests/mem_adversary/run_adversary.sh" --jobs="$JOBS" > "$WORK/$tag.adv.log" 2>&1
+    python3 "$ROOT/tests/runner.py" --only-declarative --kind=trap --jobs "$JOBS" --ficshc "$comp" > "$WORK/$tag.decl.log" 2>&1
     python3 "$PS_DIR/check_elision_golden.py" --ficshc "$comp" --quiet-warn > "$WORK/$tag.gold.log" 2>&1
+    python3 "$PS_DIR/run_proof_probes.py" --ficshc "$comp" --jobs "$JOBS" > "$WORK/$tag.probes.log" 2>&1
     set -e
     adv=$(grep -c '^AUDIT-ON-ESCAPE ' "$WORK/$tag.adv.log" || true)
     # runner.py prints each failing case twice (live line + final summary); count the live lines
     decl=$(grep -E '^  FAIL  \[' "$WORK/$tag.decl.log" | grep -c 'AUDIT-ON-ESCAPE' || true)
     gold=$(grep -cE '^(FAIL|ERROR) ' "$WORK/$tag.gold.log" || true)
-    echo "$adv $decl $gold"
+    probes=$(grep -c '^PROOF-ESCAPE ' "$WORK/$tag.probes.log" || true)
+    echo "$adv $decl $gold $probes"
 }
 
-echo "[mutation smoke] baseline: real compiler $FICSHC"
-read -r b_adv b_decl b_gold < <(run_oracles "$FICSHC" real)
-if [ "$b_adv" -ne 0 ] || [ "$b_decl" -ne 0 ] || [ "$b_gold" -ne 0 ]; then
-    echo "FAIL: the real compiler is not clean (adv escapes=$b_adv, decl escapes=$b_decl, golden fails=$b_gold);"
-    echo "      fix that first (logs: run the three oracles directly)."
+echo "[mutation smoke] baseline: real compiler $FICSHC (jobs=$JOBS)"
+read -r b_adv b_decl b_gold b_probes < <(run_oracles "$FICSHC" real)
+if [ "$b_adv" -ne 0 ] || [ "$b_decl" -ne 0 ] || [ "$b_gold" -ne 0 ] || [ "$b_probes" -ne 0 ]; then
+    echo "FAIL: the real compiler is not clean (adv escapes=$b_adv, decl escapes=$b_decl, golden fails=$b_gold, probe escapes=$b_probes);"
+    echo "      fix that first (logs: run the four oracles directly)."
     cat "$WORK/real.gold.log" | tail -5
     exit 1
 fi
-echo "  ok: 0 audit-on escapes, golden clean"
+echo "  ok: 0 audit-on escapes, golden & proof probes clean"
 
-printf '%-24s %-9s %5s %5s %7s  %s\n' "mutant" "expect" "adv" "decl" "golden" "verdict"
+printf '%-24s %-9s %5s %5s %7s %6s  %s\n' "mutant" "expect" "adv" "decl" "golden" "probes" "verdict"
 BAD=0
 N=0
 for p in "$PS_DIR"/mutants/*.patch; do
@@ -91,20 +94,20 @@ for p in "$PS_DIR"/mutants/*.patch; do
     mkdir -p "$mdir"
     cp -r "$ROOT/compiler" "$mdir/"
     if ! apply_patch "$mdir" "$p"; then
-        printf '%-24s %-9s %5s %5s %7s  %s\n' "$name" "$expect" "-" "-" "-" "STALE (patch does not apply)"
+        printf '%-24s %-9s %5s %5s %7s %6s  %s\n' "$name" "$expect" "-" "-" "-" "-" "STALE (patch does not apply)"
         BAD=$((BAD + 1))
         continue
     fi
     if ! (cd "$mdir" && "$FICSHC" -O2 compiler/ficshc.fsc -o "$mdir/ficshc") > "$WORK/$name.build.log" 2>&1; then
-        printf '%-24s %-9s %5s %5s %7s  %s\n' "$name" "$expect" "-" "-" "-" "BUILD-FAILED ($(head -n1 "$WORK/$name.build.log"))"
+        printf '%-24s %-9s %5s %5s %7s %6s  %s\n' "$name" "$expect" "-" "-" "-" "-" "BUILD-FAILED ($(head -n1 "$WORK/$name.build.log"))"
         BAD=$((BAD + 1))
         continue
     fi
-    read -r m_adv m_decl m_gold < <(run_oracles "$mdir/ficshc" "$name")
+    read -r m_adv m_decl m_gold m_probes < <(run_oracles "$mdir/ficshc" "$name")
     gold_s="ok"
     if [ "$m_gold" -ne 0 ]; then gold_s="FAIL"; fi
     killed=0
-    if [ "$m_adv" -gt 0 ] || [ "$m_decl" -gt 0 ] || [ "$m_gold" -gt 0 ]; then killed=1; fi
+    if [ "$m_adv" -gt 0 ] || [ "$m_decl" -gt 0 ] || [ "$m_gold" -gt 0 ] || [ "$m_probes" -gt 0 ]; then killed=1; fi
     verdict=""
     if [ "$killed" -eq 1 ] && [ "$expect" = "killed" ]; then
         verdict="KILLED"
@@ -117,7 +120,7 @@ for p in "$PS_DIR"/mutants/*.patch; do
         verdict="SURVIVED: an oracle lost strength (expected killed)"
         BAD=$((BAD + 1))
     fi
-    printf '%-24s %-9s %5s %5s %7s  %s\n' "$name" "$expect" "$m_adv" "$m_decl" "$gold_s" "$verdict"
+    printf '%-24s %-9s %5s %5s %7s %6s  %s\n' "$name" "$expect" "$m_adv" "$m_decl" "$gold_s" "$m_probes" "$verdict"
     rm -rf "$mdir"
 done
 
