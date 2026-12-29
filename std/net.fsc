@@ -16,10 +16,15 @@ const AF_INET     = 2
 const SOCK_STREAM = 1
 const SOCK_DGRAM  = 2
 
-when os == "macos" {
+when os == "macos" || os == "windows" {
     const SOL_SOCKET   = 0xFFFF
     const SO_REUSEADDR = 4
+} else {
+    const SOL_SOCKET   = 1
+    const SO_REUSEADDR = 2
+}
 
+when os == "macos" {
     @packed
     struct SockAddrIn {
         sin_len: u8,
@@ -29,9 +34,6 @@ when os == "macos" {
         sin_zero: [8]u8,
     }
 } else {
-    const SOL_SOCKET   = 1
-    const SO_REUSEADDR = 2
-
     @packed
     struct SockAddrIn {
         sin_family: u16,
@@ -72,6 +74,8 @@ when os == "windows" {
     extern "libSystem.B.dylib" fn posix_recv(fd: i32, buf: *u8, len: u64, flags: i32) -> i64
     @link_name("close")
     extern "libSystem.B.dylib" fn posix_close(fd: i32) -> i32
+    @link_name("fcntl")
+    extern "libSystem.B.dylib" fn _net_mac_fcntl(fd: i32, cmd: i32, ...) -> i32
 } else when os == "android" {
     // --- Android Bionic libc.so externs (triggers libnetd_client.so VPN & per-app routing hooks) ---
     @link_name("socket")
@@ -132,12 +136,20 @@ fn net_init() {
 fn net_tcp_socket() -> @acquire_res("socket", fail="<0") i64 {
     when os == "windows" {
         return socket(AF_INET as i32, SOCK_STREAM as i32, 0i32)
-    } else when os == "macos" || os == "android" {
-        return posix_socket(AF_INET as i32, SOCK_STREAM as i32, 0i32) as i64
+    } else when os == "macos" {
+        let fd = posix_socket(AF_INET as i32, SOCK_STREAM as i32, 0i32)
+        if fd >= 0i32 {
+            _net_mac_fcntl(fd, 2i32, 1i32) // F_SETFD, FD_CLOEXEC
+            var one: i32 = 1
+            posix_setsockopt(fd, SOL_SOCKET as i32, 0x1022i32, (&one) as *void, 4u32) // SO_NOSIGPIPE
+        }
+        return fd as i64
+    } else when os == "android" {
+        return posix_socket(AF_INET as i32, (SOCK_STREAM | 0x80000) as i32, 0i32) as i64
     } else when arch == "aarch64" {
-        return @syscall(198, AF_INET, SOCK_STREAM, 0)
+        return @syscall(198, AF_INET, SOCK_STREAM | 0x80000, 0) // SOCK_CLOEXEC
     } else {
-        return @syscall(41, AF_INET, SOCK_STREAM, 0)
+        return @syscall(41, AF_INET, SOCK_STREAM | 0x80000, 0) // SOCK_CLOEXEC
     }
 }
 
@@ -191,34 +203,50 @@ fn net_tcp_connect(ip: u32, port: u16) -> @acquire_res("socket", fail="<0") i64 
     }
 }
 
-fn net_tcp_accept(listen_fd: i64) -> @acquire_res("socket", fail="<0") i64 {
+fn net_tcp_accept(@use_res("socket") listen_fd: i64) -> @acquire_res("socket", fail="<0") i64 {
     when os == "windows" {
         return accept(listen_fd, null as *SockAddrIn, null as *i32)
-    } else when os == "macos" || os == "android" {
+    } else when os == "macos" {
+        let fd = posix_accept(listen_fd as i32, null as *SockAddrIn, null as *u32)
+        if fd >= 0i32 {
+            _net_mac_fcntl(fd, 2i32, 1i32) // F_SETFD, FD_CLOEXEC
+            var one: i32 = 1
+            posix_setsockopt(fd, SOL_SOCKET as i32, 0x1022i32, (&one) as *void, 4u32) // SO_NOSIGPIPE
+        }
+        return fd as i64
+    } else when os == "android" {
         return posix_accept(listen_fd as i32, null as *SockAddrIn, null as *u32) as i64
     } else when arch == "aarch64" {
-        return @syscall(202, listen_fd, null, null)
+        return @syscall(242, listen_fd, null, null, 0x80000) // accept4(..., SOCK_CLOEXEC)
     } else {
-        return @syscall(43, listen_fd, null, null)
+        return @syscall(288, listen_fd, null, null, 0x80000) // accept4(..., SOCK_CLOEXEC)
     }
 }
 
 @must_use fn net_send(@use_res("socket") fd: i64, @reads(len) buf: *const u8, len: i64) -> i64 {
+    if len < 0 { return -1 }
     when os == "windows" {
-        return send(fd, buf, len as i32, 0i32) as i64
-    } else when os == "macos" || os == "android" {
+        var chunk = len
+        if chunk > 0x7FFFFFFF { chunk = 0x7FFFFFFF }
+        return send(fd, buf, chunk as i32, 0i32) as i64
+    } else when os == "macos" {
         return posix_send(fd as i32, buf, len as u64, 0i32)
+    } else when os == "android" {
+        return posix_send(fd as i32, buf, len as u64, 0x4000i32) // MSG_NOSIGNAL
     } else when arch == "aarch64" {
-        return @syscall(206, fd, buf, len, 0, null, 0)
+        return @syscall(206, fd, buf, len, 0x4000, null, 0) // MSG_NOSIGNAL
     } else {
-        return @syscall(44, fd, buf, len, 0, null, 0)
+        return @syscall(44, fd, buf, len, 0x4000, null, 0) // MSG_NOSIGNAL
     }
 }
 
 @must_use fn net_recv(@use_res("socket") fd: i64, @writes(len) buf: *u8, len: i64) -> i64 {
+    if len < 0 { return -1 }
     var n: i64 = 0
     when os == "windows" {
-        n = recv(fd, buf, len as i32, 0i32) as i64
+        var chunk = len
+        if chunk > 0x7FFFFFFF { chunk = 0x7FFFFFFF }
+        n = recv(fd, buf, chunk as i32, 0i32) as i64
     } else when os == "macos" || os == "android" {
         n = posix_recv(fd as i32, buf, len as u64, 0i32)
     } else when arch == "aarch64" {
