@@ -1790,6 +1790,17 @@ fn heap_free(@free("heap") ptr: *u8) {
                         }
                         return
                     }
+                    when sanitize != "quarantine" {
+                        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+                            let raw_th = heap_tls_get_raw()
+                            if raw_th != null {
+                                let th = raw_th as *ThreadHeap
+                                (ptr as **u8)[0] = th.free_lists[cls]
+                                th.free_lists[cls] = ptr
+                                return
+                            }
+                        }
+                    }
                     let sh = (bh[8] as i64) & 63
                     let s = &g_heap_shards[sh]
                     heap_shard_ptr_lock(s)
@@ -2647,6 +2658,10 @@ fn heap_alloc_slow_ug(req: i64, cls: i64, held: bool) -> *u8 {
     } else {
         when threading == "multi" { if held { @atomic_store(&g_ug_lock, 0u32, release) } }
     }
+    when memory == "fast" {
+        // Recycle through the large-block cache: mapping and unmapping on every call would fault in every page again
+        return heap_alloc_slow(req, -1, 0, false, false)
+    }
     let total = (req + 47) & (-16)
     let ps = os_page_size()
     let map_sz = (total + ps - 1) & (-ps)
@@ -2656,6 +2671,44 @@ fn heap_alloc_slow_ug(req: i64, cls: i64, held: bool) -> *u8 {
     hdr[0] = req
     hdr[1] = -map_sz
     return raw + 32
+}
+
+when threading == "multi" {
+// Out of thread-local blocks: take the whole shared list, else the rest of the shared slab, else a new slab.
+@inline(never)
+@no_bounds_check
+@allow(mem_all)
+fn heap_alloc_ug_refill(th: *ThreadHeap, req: i64, cls: i64, bsz: i64) -> *u8 {
+    var first = null as *u8
+    var pass: i64 = 0
+    while pass < 2 {
+        while @atomic_cas_val(&g_ug_lock, 0u32, 1u32, acquire, relaxed) != 0 {
+            while @atomic_load(&g_ug_lock, relaxed) != 0 { @pause() }
+        }
+        let ch = g_ug_free[cls]
+        if ch != null && first == null {
+            g_ug_free[cls] = null
+            @atomic_store(&g_ug_lock, 0u32, release)
+            th.ug_free[cls] = (ch as **u8)[0]
+            return ch
+        }
+        let cur = g_ug_slab_ptr[cls]
+        if cur != null && (cur + bsz) <= g_ug_slab_end[cls] {
+            th.ug_ptr[cls] = cur
+            th.ug_end[cls] = g_ug_slab_end[cls]
+            g_ug_slab_ptr[cls] = null
+            @atomic_store(&g_ug_lock, 0u32, release)
+            if first != null { return first }
+            th.ug_ptr[cls] = cur + bsz
+            return cur
+        }
+        if first != null { @atomic_store(&g_ug_lock, 0u32, release); return first }
+        first = heap_alloc_slow_ug(req, cls, true)
+        if first == null { return null as *u8 }
+        pass += 1
+    }
+    return first
+}
 }
 
 @inline(never)
@@ -2686,6 +2739,27 @@ fn heap_alloc_ug_fallback(size: i64) -> *u8 {
                 return cur
             }
             return heap_alloc_slow_ug(req, cls, false)
+        }
+        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+            var raw_th = heap_tls_get_raw()
+            when output != "shared" {
+                if raw_th == null { raw_th = heap_tls_attach() as *u8 }
+            }
+            if raw_th != null {
+                let th = raw_th as *ThreadHeap
+                let th_head = th.ug_free[cls]
+                if th_head != null {
+                    th.ug_free[cls] = (th_head as **u8)[0]
+                    return th_head
+                }
+                let tbsz = heap_cls_to_size(cls)
+                let tcur = th.ug_ptr[cls]
+                if tcur != null && (tcur + tbsz) <= th.ug_end[cls] {
+                    th.ug_ptr[cls] = tcur + tbsz
+                    return tcur
+                }
+                return heap_alloc_ug_refill(th, req, cls, tbsz)
+            }
         }
         while @atomic_cas_val(&g_ug_lock, 0u32, 1u32, acquire, relaxed) != 0 {
             while @atomic_load(&g_ug_lock, relaxed) != 0 { @pause() }
@@ -2754,6 +2828,15 @@ fn heap_free_ug_mt(ptr: *u8, cls: i64, bh: *u64) {
         when sanitize == "tsan" {
             __ficsh_rt_tsan_clear_range(ptr, bh[1] as i64)
         }
+        if @atomic_load(&g_mem_tls_ready, acquire) != 0 {
+            let raw_th = heap_tls_get_raw()
+            if raw_th != null {
+                let th = raw_th as *ThreadHeap
+                (ptr as **u8)[0] = th.ug_free[cls]
+                th.ug_free[cls] = ptr
+                return
+            }
+        }
         while @atomic_cas_val(&g_ug_lock, 0u32, 1u32, acquire, relaxed) != 0 {
             while @atomic_load(&g_ug_lock, relaxed) != 0 { @pause() }
         }
@@ -2798,7 +2881,7 @@ fn heap_free_ug_large_or_page(ptr: *u8) {
                 __ficsh_rt_tsan_clear_range(ptr, hdr[0])
             }
         }
-        os_munmap(raw - 16, -tag)
+        when memory == "fast" { heap_free_large(raw - 16, -tag) } else { os_munmap(raw - 16, -tag) }
     }
 }
 
