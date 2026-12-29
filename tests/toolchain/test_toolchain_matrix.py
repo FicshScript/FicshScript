@@ -16,7 +16,6 @@ Tests:
   4. Full x86-64 baseline ISA purity across core binaries via audit_binaries.py
   5. Tracked live CLI/module XFAILs:
      - C-05: --target=x86_64-windows --shared should be rejected cleanly
-     - C-06: directory passed as source file should be rejected (EISDIR)
   6. (--nightly) stage2 == stage3 SHA-256 fixpoint across -O0, -O1, -O3, -Os, -Oz and --single-threaded
 """
 
@@ -142,12 +141,12 @@ def main() -> int:
             rc_a, _, err_a = run_cmd([sys.executable, AUDITOR, "--x64-baseline", args.ficshc, std_b])
             check(rc_a == 0, "x64_baseline_full_isa_audit", err_a[:240])
 
-        # 5. Live CLI/module XFAIL probes (C-05 Win64 --shared rejection, C-06 dir-as-source rejection)
+        # 5. Live CLI/module XFAIL probes (C-05 Win64 --shared rejection)
         rc_ws, _, _ = run_cmd([args.ficshc, "-O2", "--target=x86_64-windows", "--shared", rep_src, "-o", os.path.join(work, "bad_win_shared.dll")])
         check_xfail(rc_ws == 1, "C-05", "win64_shared_rejected")
 
         rc_dir, _, _ = run_cmd([args.ficshc, "--check", ext_dir])
-        check_xfail(rc_dir == 1, "C-06", "directory_input_rejected")
+        check(rc_dir == 1, "directory_input_rejected", f"rc={rc_dir}")
 
         # 6. Nightly: extended self-host stage2 == stage3 fixpoints (-O1, -O3, -Os, -Oz, --single-threaded)
         if args.nightly:
