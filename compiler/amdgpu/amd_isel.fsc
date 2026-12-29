@@ -67,6 +67,7 @@ struct AmdLoopScope {
     s_exit: i64,
     s_cont: i64,
     entry_sel_depth: i64,
+    cont_waits: bool,       // lanes of the current iteration can wait at the continue block while others go on
 }
 
 // Register requirements only grow. Guarded results can differ even for a
@@ -4320,24 +4321,29 @@ fn isel_surviving_join(hdr: i64, ret: i64) -> i64 {
     return ret
 }
 
-// A loop can have lanes waiting at its latch or exit even if every currently
-// active lane returns. Retire EXEC without contributing to either mask. Resume
-// the nearest divergent selection inside this loop, or drain the latch if none
-// is pending. An enclosing selection outside this loop must wait for its exit.
-fn isel_emit_loop_return(ctx: *AmdIselCtx, bb: i64) {
-    let f = ctx.f
-    let lp = &ctx.loop_stack[ctx.loop_depth - 1]
-    var hop = ctx.mir_bb_of_ir[lp.cont_bb]
+// The block where lanes that wait at the nearest divergent selection inside the innermost loop go on, or -1
+fn isel_pending_selection(ctx: *AmdIselCtx) -> i64 {
     var si = ctx.sel_depth - 1
-    while si >= lp.entry_sel_depth {
+    while si >= ctx.loop_stack[ctx.loop_depth - 1].entry_sel_depth {
         let sel = &ctx.sel_stack[si]
         if sel.hdr_is_div != 0 {
-            hop = sel.merge_restore_mir
-            if sel.in_else == 0 { hop = sel.else_hdr_mir }
-            break
+            if sel.in_else == 0 { return sel.else_hdr_mir }
+            return sel.merge_restore_mir
         }
         si -= 1
     }
+    return -1
+}
+
+// A loop can have lanes waiting at its latch or exit even if every currently
+// active lane leaves by a return, break or continue. Retire EXEC (the caller has
+// added breaking and continuing lanes to the masks of their loop). Resume
+// the nearest divergent selection inside this loop, or go to IR block `idle` if
+// none is pending. An enclosing selection outside this loop must wait for its exit.
+fn isel_retire_lanes(ctx: *AmdIselCtx, bb: i64, idle: i64) {
+    let f = ctx.f
+    var hop = isel_pending_selection(ctx)
+    if hop < 0 { hop = ctx.mir_bb_of_ir[idle] }
     isel_emit1(f, bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
     gmir_add_succ(f, bb, hop)
     isel_emit1(f, bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
@@ -4371,35 +4377,19 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
         if target_ir == lp.merge_bb {
             isel_emit_edge_phi_copies(ctx, cur_mir_bb, lp.merge_bb, ir_bb)
             isel_emit_sop2_safe(f, cur_mir_bb, isel_op_s_or_mask(f), lp.s_exit, 0, GOP_VREG, lp.s_exit, 0, GOP_PHYS_S, 126, 0)
-            isel_emit1(f, cur_mir_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
-            if ctx.sel_depth > lp.entry_sel_depth {
-                let sel = &ctx.sel_stack[ctx.sel_depth - 1]
-                var hop = sel.merge_restore_mir
-                if sel.hdr_is_div != 0 && sel.in_else == 0 { hop = sel.else_hdr_mir }
-                gmir_add_succ(f, cur_mir_bb, hop)
-                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
-            } else {
-                let m_bb = ctx.mir_bb_of_ir[lp.merge_bb]
-                gmir_add_succ(f, cur_mir_bb, m_bb)
-                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, m_bb, 0)
-            }
+            // Lanes that continued wait at the latch of the innermost loop. Without any, values that the rest of the
+            // body defines for the latch are not set here, so go straight to the merge.
+            let inner = &ctx.loop_stack[ctx.loop_depth - 1]
+            var idle = inner.cont_bb
+            if inner == lp && !lp.cont_waits { idle = lp.merge_bb }
+            isel_retire_lanes(ctx, cur_mir_bb, idle)
             return true
         }
         if target_ir == lp.cont_bb {
             isel_emit_edge_phi_copies(ctx, cur_mir_bb, lp.cont_bb, ir_bb)
             isel_emit_sop2_safe(f, cur_mir_bb, isel_op_s_or_mask(f), lp.s_cont, 0, GOP_VREG, lp.s_cont, 0, GOP_PHYS_S, 126, 0)
-            if ctx.sel_depth > lp.entry_sel_depth {
-                isel_emit1(f, cur_mir_bb, isel_op_s_mov_mask(f), GOP_PHYS_S, 126, 0, GOP_IMM, 0, 0, 0, 0)
-                let sel = &ctx.sel_stack[ctx.sel_depth - 1]
-                var hop = sel.merge_restore_mir
-                if sel.hdr_is_div != 0 && sel.in_else == 0 { hop = sel.else_hdr_mir }
-                gmir_add_succ(f, cur_mir_bb, hop)
-                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, hop, 0)
-            } else {
-                let c_bb = ctx.mir_bb_of_ir[lp.cont_bb]
-                gmir_add_succ(f, cur_mir_bb, c_bb)
-                isel_emit1(f, cur_mir_bb, AmdOp.S_BRANCH, GOP_NONE, -1, 0, GOP_NONE, 0, 0, c_bb, 0)
-            }
+            if li != ctx.loop_depth - 1 || isel_pending_selection(ctx) >= 0 { lp.cont_waits = true }
+            isel_retire_lanes(ctx, cur_mir_bb, ctx.loop_stack[ctx.loop_depth - 1].cont_bb)
             return true
         }
         li -= 1
@@ -4407,7 +4397,7 @@ fn isel_emit_edge_jumps(ctx: *AmdIselCtx, cur_mir_bb: i64, ir_bb: i64, target_ir
 
     // Leave the shared return block for the normal path after the loop.
     if ctx.loop_depth > 0 && isel_shared_return(ctx, target_ir) {
-        isel_emit_loop_return(ctx, cur_mir_bb)
+        isel_retire_lanes(ctx, cur_mir_bb, ctx.loop_stack[ctx.loop_depth - 1].cont_bb)
         return true
     }
     return false
@@ -4449,6 +4439,7 @@ fn isel_push_loop(ctx: *AmdIselCtx, ir_bb: i64, loop_merge: i64, loop_cont: i64)
     ctx.loop_stack[li].s_exit = ctx.bb_loop_exit_s[ir_bb]
     ctx.loop_stack[li].s_cont = ctx.bb_loop_cont_s[ir_bb]
     ctx.loop_stack[li].entry_sel_depth = ctx.sel_depth
+    ctx.loop_stack[li].cont_waits = false
     ctx.loop_depth += 1
 }
 
@@ -4637,7 +4628,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
 
     if top == IROp.Ret {
         if ctx.loop_depth > 0 {
-            isel_emit_loop_return(ctx, cur_bb)
+            isel_retire_lanes(ctx, cur_bb, ctx.loop_stack[ctx.loop_depth - 1].cont_bb)
         } else if ctx.sel_depth > 0 {
             let sel = &ctx.sel_stack[ctx.sel_depth - 1]
             var hop = sel.merge_restore_mir
@@ -4928,7 +4919,7 @@ fn isel_emit_region(ctx: *AmdIselCtx, ir_bb: i64, stop_bb: i64) {
     }
 
     if local_return {
-        isel_emit_loop_return(ctx, merge_mir)
+        isel_retire_lanes(ctx, merge_mir, ctx.loop_stack[ctx.loop_depth - 1].cont_bb)
     } else {
         isel_emit_region(ctx, m_bb, stop_bb)
     }
