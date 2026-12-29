@@ -263,11 +263,13 @@ fn gpu_str_split_edges(
 // Wrap a single-entry selection region [owner_bb .. m_bb) inside a single-iteration uniform loop
 // when an inner selection dominated by owner_bb shares merge block m_bb with owner_bb via early-exit
 // edges and falls through to shared continuation blocks in [owner_bb .. m_bb).
+// `escapes`: paths of the region may also lead elsewhere; gpu_str_join_loop_exits then joins the exits of the new loop.
 fn gpu_str_try_wrap_sel_as_loop(
     fi: i64,
     owner_bb_in: i64,
     inner_bb: i64,
     m_bb_in: i64,
+    escapes: bool,
     cur_div_p: **i64,
     cur_vtid_p: **i64,
     vc_cap_p: *i64,
@@ -281,9 +283,8 @@ fn gpu_str_try_wrap_sel_as_loop(
     if owner_bb < 0 || owner_bb >= bb_cnt || inner_bb < 0 || inner_bb >= bb_cnt || m_bb < 0 || m_bb >= bb_cnt {
         return false
     }
-    if g_gcfg_loop_is_hdr[owner_bb] != 0u8 || g_gcfg_loop_hdr[owner_bb] != g_gcfg_loop_hdr[inner_bb] {
-        return false
-    }
+    if g_gcfg_loop_is_hdr[owner_bb] != 0u8 { return false }
+    if !escapes && g_gcfg_loop_hdr[owner_bb] != g_gcfg_loop_hdr[inner_bb] { return false }
     if !gpu_cfg_dom(owner_bb, inner_bb) { return false }
     if g_gcfg_rpo_pos[owner_bb] < 0 || g_gcfg_rpo_pos[inner_bb] < 0 || g_gcfg_rpo_pos[m_bb] < 0 {
         return false
@@ -292,7 +293,7 @@ fn gpu_str_try_wrap_sel_as_loop(
     // Escape guard: every reachable block strictly inside [owner_bb .. m_bb) must stay inside
     // owner_bb's dominance subtree or jump directly to m_bb (preserving outer-loop break/continue).
     var u: i64 = 0
-    while u < bb_cnt {
+    while u < bb_cnt && !escapes {
         if g_gcfg_rpo_pos[u] >= 0 && gpu_cfg_dom(owner_bb, u) && u != m_bb && !gpu_cfg_dom(m_bb, u) {
             let soff = g_gcfg_succ_off[u]
             let sc   = g_gcfg_succ_cnt[u]
@@ -1094,6 +1095,35 @@ fn gpu_str_find_sel_merge(bb: i64, encl_cont: i64) -> i64 {
     return best_u
 }
 
+// Marks the blocks in scope that `from` leads to without passing `stop` with `bit`
+fn gpu_str_mark_reach(from: i64, stop: i64, bhdr: i64, encl_cont: i64, mark: *u8, bit: u8) {
+    if from == stop || !gpu_str_in_scope(from, bhdr, encl_cont) { return }
+    mark[from] = mark[from] | bit
+    for r in g_gcfg_rpo_pos[from]..g_gcfg_rpo_cnt {
+        let u = g_gcfg_rpo[r]
+        if (mark[u] & bit) == 0u8 { continue }
+        for si in 0..g_gcfg_succ_cnt[u] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[u] + si]
+            if s != stop && g_gcfg_rpo_pos[s] > r && gpu_str_in_scope(s, bhdr, encl_cont) { mark[s] = mark[s] | bit }
+        }
+    }
+}
+
+// The first block after the merge block `m_bb` of selection `b` that a path from the selection reaches without passing `m_bb`,
+// or -1. An `if` whose arms meet has such a block if one arm jumps ahead, for example to the end of the iteration.
+fn gpu_str_bypassing_join(b: i64, m_bb: i64, encl_cont: i64) -> i64 {
+    let bhdr = g_gcfg_loop_hdr[b]
+    let mark = mmap_alloc_buf(g_gcfg_bb_cnt, sizeof(u8))
+    for si in 0..g_gcfg_succ_cnt[b] { gpu_str_mark_reach(g_gcfg_succ_to[g_gcfg_succ_off[b] + si], m_bb, bhdr, encl_cont, mark, 1u8) }
+    gpu_str_mark_reach(m_bb, b, bhdr, encl_cont, mark, 2u8)
+    var join: i64 = -1
+    for r in g_gcfg_rpo_pos[b]..g_gcfg_rpo_cnt {
+        if mark[g_gcfg_rpo[r]] == 3u8 { join = g_gcfg_rpo[r]; break }
+    }
+    sys_munmap(mark, align_up(g_gcfg_bb_cnt * sizeof(u8), 4096))
+    return join
+}
+
 // G4: split loop header `h` (fresh gpu_cfg_build) before its 2-way terminator: `h` keeps its phis and body and ends
 // with `jmp` to a new block, placed right after it (the branch's fallthrough target is unchanged), that holds the
 // branch. Phi arguments in the branch targets that named `h` now name the new block.
@@ -1395,13 +1425,25 @@ fn gpu_structurize_fn(fi: i64) {
                     r += 1
                     continue
                 }
+                // A path that leaves the selection past its merge block can do so only as the exit of a loop
+                let join = gpu_str_bypassing_join(b, m_bb, encl_cont)
+                if join >= 0 && used_merge[join] == 0u8 && gpu_cfg_dom(b, join) {
+                    for si in 0..g_gcfg_succ_cnt[b] {
+                        let arm = g_gcfg_succ_to[g_gcfg_succ_off[b] + si]
+                        if arm != m_bb && gpu_str_try_wrap_sel_as_loop(fi, b, arm, join, true, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap) {
+                            did_split = true
+                            break
+                        }
+                    }
+                    if did_split { break }
+                }
                 if used_merge[m_bb] != 0u8 {
                     // If some paths rejoin the outer selection before its merge,
                     // the other paths are early exits. Keep each exit edge
                     // pointing directly at the new loop merge. Splitting them
                     // first would join unrelated arms at a shared trampoline
                     // outside their selections, which is not a structured exit.
-                    if merge_owner[m_bb] >= 0 && gpu_str_try_wrap_sel_as_loop(fi, merge_owner[m_bb], b, m_bb, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap) {
+                    if merge_owner[m_bb] >= 0 && gpu_str_try_wrap_sel_as_loop(fi, merge_owner[m_bb], b, m_bb, false, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap) {
                         did_split = true
                         break
                     }
