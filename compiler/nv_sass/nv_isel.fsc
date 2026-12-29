@@ -69,6 +69,8 @@ struct NvIselCtx {
     bb_visited: *u8,
     loop_merge: *i64,
     loop_div: *u8,
+    meet_seen: *i64, // nv_meets_in_iteration: the walk (meet_walk) that reached each block
+    meet_walk: i64,
 
     trap_bb: i64,
     v_poison: i64,
@@ -2791,27 +2793,49 @@ fn nv_convergence_push(f: *NvMirFn, bb: i64, anchor: i64, merge: i64, bar: i64) 
     nvmir_insert_before(f, bb, anchor, idx)
 }
 
+// Whether all lanes that part at block `from` arrive at `to` before they reach `outer`, the header of the loop around them,
+// again. Lanes that take a back edge first would enter a convergence region a second time without having left it.
+fn nv_meets_in_iteration(ctx: *NvIselCtx, from: i64, to: i64, outer: i64) -> bool {
+    if outer < 0 { return true }
+    ctx.meet_walk += 1
+    ctx.meet_seen[from] = ctx.meet_walk
+    var pending: i64 = 1
+    for r in g_gcfg_rpo_pos[from]..g_gcfg_rpo_cnt {
+        if pending == 0 { break }
+        let u = g_gcfg_rpo[r]
+        if ctx.meet_seen[u] != ctx.meet_walk { continue }
+        pending -= 1
+        for si in 0..g_gcfg_succ_cnt[u] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[u] + si]
+            if s == outer { return false }
+            if s != to && g_gcfg_rpo_pos[s] > r && ctx.meet_seen[s] != ctx.meet_walk {
+                ctx.meet_seen[s] = ctx.meet_walk
+                pending += 1
+            }
+        }
+    }
+    return true
+}
+
+// Whether every lane that enters loop `hdr` arrives at its exit block once or ends
+fn nv_loop_converges(ctx: *NvIselCtx, hdr: i64, exit_ir: i64) -> bool {
+    if !gpu_cfg_dom(hdr, exit_ir) { return false }
+    if gpu_cfg_pdom(exit_ir, hdr) && nv_meets_in_iteration(ctx, hdr, exit_ir, g_gcfg_loop_parent[hdr]) { return true }
+    // Returns need not arrive at the merge. Prove every other escape ends the lane.
+    for b in 0..g_gcfg_bb_cnt {
+        if !gpu_bb_in_loop(b, hdr) { continue }
+        for i in 0..g_gcfg_succ_cnt[b] {
+            let succ = g_gcfg_succ_to[g_gcfg_succ_off[b] + i]
+            if succ != exit_ir && !gpu_bb_in_loop(succ, hdr) && !nvmir_direct_exit(ctx.f, ctx.mir_bb_of_ir[succ]) { return false }
+        }
+    }
+    return true
+}
+
 // Push on entry, never on a backedge. Reuse a preheader when possible. If the predecessor can
 // skip the loop, split only the entering edge and move its phi copies there before phi lowering.
 fn nv_loop_convergence(ctx: *NvIselCtx, hdr: i64, exit_ir: i64) {
-    if !gpu_cfg_dom(hdr, exit_ir) { return }
     let f = ctx.f
-    if !gpu_cfg_pdom(exit_ir, hdr) {
-        // Returns need not arrive at the merge. Prove every other escape ends the lane.
-        var b: i64 = 0
-        while b < g_gcfg_bb_cnt {
-            if gpu_bb_in_loop(b, hdr) {
-                var i: i64 = 0
-                while i < g_gcfg_succ_cnt[b] {
-                    let succ = g_gcfg_succ_to[g_gcfg_succ_off[b] + i]
-                    if succ != exit_ir && !gpu_bb_in_loop(succ, hdr) &&
-                       !nvmir_direct_exit(f, ctx.mir_bb_of_ir[succ]) { return }
-                    i += 1
-                }
-            }
-            b += 1
-        }
-    }
     let header = ctx.mir_bb_of_ir[hdr]
     let merge = ctx.mir_bb_of_ir[exit_ir]
     let bar = nv_convergence_join(f, merge)
@@ -2931,10 +2955,16 @@ fn nv_lower_bb_tree(ctx: *NvIselCtx, ir_bb: i64) {
                 }
             }
             // A break or continue must never wait for lanes that bypass its selection merge.
-            if top != IROp.GpuBrUniform && sel_merge >= 0 && gpu_cfg_dom(ir_bb, sel_merge) && gpu_cfg_pdom(sel_merge, ir_bb) {
-                let merge = ctx.mir_bb_of_ir[sel_merge]
-                let bar = nv_convergence_join(f, merge)
-                nv_convergence_push(f, cur_bb, -1, merge, bar)
+            if top != IROp.GpuBrUniform {
+                if sel_merge >= 0 && gpu_cfg_dom(ir_bb, sel_merge) && gpu_cfg_pdom(sel_merge, ir_bb) &&
+                   nv_meets_in_iteration(ctx, ir_bb, sel_merge, g_gcfg_loop_hdr[ir_bb]) {
+                    let merge = ctx.mir_bb_of_ir[sel_merge]
+                    let bar = nv_convergence_join(f, merge)
+                    nv_convergence_push(f, cur_bb, -1, merge, bar)
+                } else if g_gcfg_loop_hdr[ir_bb] >= 0 {
+                    // The lanes can go on in different iterations until they leave the loop
+                    ctx.loop_div[g_gcfg_loop_hdr[ir_bb]] = 1u8
+                }
             }
             nvmir_add_succ(f, cur_bb, tgt_mir)
             nvmir_add_succ(f, cur_bb, fall_mir)
@@ -2979,7 +3009,7 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     let vc_sz = vc + 16
     let sc_sz = scnt + 4
     let bb_sz = bb_cnt + 4
-    let i64_n = 4 * vc_sz + 2 * sc_sz + 3 * bb_sz
+    let i64_n = 4 * vc_sz + 2 * sc_sz + 4 * bb_sz
     let u8_n  = 2 * vc_sz + 2 * bb_sz
     let slab_i64 = mmap_alloc_buf(i64_n, sizeof(i64)) as *i64
     let slab_u8  = mmap_alloc_buf(u8_n, sizeof(u8))
@@ -2992,6 +3022,7 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
     ctx.mir_bb_of_ir  = slab_i64 + 4 * vc_sz + 2 * sc_sz
     ctx.bb_exit_mir   = slab_i64 + 4 * vc_sz + 2 * sc_sz + bb_sz
     ctx.loop_merge    = ctx.bb_exit_mir + bb_sz
+    ctx.meet_seen     = ctx.loop_merge + bb_sz
     ctx.vloc_is_local = slab_u8
     ctx.vloc_is_lds   = slab_u8 + vc_sz
     ctx.bb_visited    = slab_u8 + 2 * vc_sz
@@ -3202,12 +3233,20 @@ fn nv_isel_fn(fi: i64, arch_idx: i64, qual: i64, f: *NvMirFn, abi: *NvKernelAbi)
         ii += 1
     }
 
+    // Lanes that part in a loop without a common exit meet at the exit of a loop around it
+    for h in 0..bb_cnt {
+        var hdr = h
+        while ctx.loop_div[hdr] != 0u8 && (ctx.loop_merge[hdr] < 0 || !nv_loop_converges(&ctx, hdr, ctx.loop_merge[hdr])) {
+            ctx.loop_div[hdr] = 0u8
+            hdr = g_gcfg_loop_parent[hdr]
+            if hdr < 0 { break }
+            ctx.loop_div[hdr] = 1u8
+        }
+    }
     // All predecessors (including split watchdog and trap continuations) now have final MIR IDs.
     b = 0
     while b < bb_cnt {
-        if ctx.loop_div[b] != 0u8 && ctx.loop_merge[b] >= 0 {
-            nv_loop_convergence(&ctx, b, ctx.loop_merge[b])
-        }
+        if ctx.loop_div[b] != 0u8 { nv_loop_convergence(&ctx, b, ctx.loop_merge[b]) }
         b += 1
     }
 
