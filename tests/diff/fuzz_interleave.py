@@ -164,11 +164,10 @@ def gen(seed):
 
 def build_run(ficshc, path, tag, flags):
     out = path[:-4] + "_" + tag
-    c = subprocess.run([ficshc, "-I", ROOT] + flags + [path, "-o", out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    c = subprocess.run([ficshc, "-I", ROOT, "--opt-report"] + flags + [path, "-o", out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if c.returncode != 0:
         return ("COMPILE", c.stderr[:200], 0)
-    rep = subprocess.run([ficshc, "-I", ROOT, "--opt-report"] + flags + [path, "-o", out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stderr
-    m = re.search(r"loops interleaved x2/x4:\s*(\d+) / (\d+)", rep)
+    m = re.search(r"loops interleaved x2/x4:\s*(\d+) / (\d+)", c.stderr)
     fired = int(m.group(1)) + int(m.group(2)) if m else 0
     try:
         p = subprocess.run([out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)

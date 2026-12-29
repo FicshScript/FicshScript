@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import datetime
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -74,8 +75,8 @@ DISCOVERY_PILLARS = [
 ]
 
 ALL_OPTS = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"]
-ALL_MODES = ["off", "fast", "strict", "provenance", "tsan", "full"]
-CHECKED_MODES = ["fast", "strict", "provenance", "tsan", "full"]
+ALL_MODES = ["off", "fast", "verified", "strict", "provenance", "tsan", "full"]
+CHECKED_MODES = ["fast", "verified", "strict", "provenance", "tsan", "full"]
 
 
 @dataclass
@@ -239,13 +240,13 @@ def expand_modes(spec: str, tier: str, exact: bool) -> List[str]:
             return list(ALL_MODES)
         if tier == "smoke":
             return ["fast", "strict"]
-        return ["off", "fast", "strict", "provenance"]
+        return ["off", "fast", "verified", "strict", "provenance"]
     if spec == "checked":
         if exact or tier == "nightly":
             return list(CHECKED_MODES)
         if tier == "smoke":
             return ["fast", "strict"]
-        return ["fast", "strict", "provenance", "tsan", "full"]
+        return ["fast", "verified", "strict", "provenance", "tsan", "full"]
     modes = [x.strip() for x in spec.split(",") if x.strip()]
     if not exact and tier == "smoke" and len(modes) > 2:
         return [m for m in ("fast", "strict") if m in modes] or [modes[0]]
@@ -402,6 +403,8 @@ def run_declarative_test(
         want_exit = int(dirs.get("EXPECT_EXIT", str(default_exit)))
         ref_stdout: Optional[str] = None
         run_idx = 0
+        executed_any = False
+        skipped_targets: set = set()
 
         for tgt in targets:
             for cpu in cpus:
@@ -457,7 +460,11 @@ def run_declarative_test(
                             # Determine execution command for target
                             exec_cmd = exec_cmd_for(tgt, cpu, binp)
                             if exec_cmd is None:
+                                skipped_targets.add(f"{tgt}/{cpu}")
+                                if os.path.exists(binp):
+                                    os.remove(binp)
                                 continue
+                            executed_any = True
                             exec_prefix, exec_env = exec_cmd
 
                             for argv in arg_sets:
@@ -524,7 +531,11 @@ def run_declarative_test(
                                 return finish(False, f"AUDIT-ON-COMPILE [{tgt} {cpu} {opt} {mode}] rc={rc_c.rc} without a static memory-audit error: {comp_out[:260]}", " ".join(c))
                             exec_cmd = exec_cmd_for(tgt, cpu, binp)
                             if exec_cmd is None:
+                                skipped_targets.add(f"{tgt}/{cpu}")
+                                if os.path.exists(binp):
+                                    os.remove(binp)
                                 continue
+                            executed_any = True
                             exec_prefix, exec_env = exec_cmd
                             for argv in arg_sets:
                                 rr = run_proc(exec_prefix + argv, timeout=timeout, env=exec_env)
@@ -540,12 +551,14 @@ def run_declarative_test(
                 xfail_id, xfail_key = ao_xfail_id, "AUDIT_ON_XFAIL"
             if ao_escapes:
                 return finish(False, " | ".join(ao_escapes), ao_repro)
+        if kind in ("run", "trap") and not executed_any and skipped_targets:
+            return finish(True, detail=f"execution unavailable for {', '.join(sorted(skipped_targets))}", skipped=True)
         return finish(True)
     except Exception as e:
         return finish(False, f"runner exception: {e}")
 
 
-def discover_declarative_tests(pillars_filter: Optional[set], tier: str, name_filter: str) -> List[Tuple[str, str, str, Dict[str, str]]]:
+def discover_declarative_tests(pillars_filter: Optional[set], tier: str, name_filter: str, kind_filter: Optional[set] = None) -> List[Tuple[str, str, str, Dict[str, str]]]:
     found = []
     for pillar in DISCOVERY_PILLARS:
         if pillars_filter and pillar not in pillars_filter:
@@ -567,6 +580,8 @@ def discover_declarative_tests(pillars_filter: Optional[set], tier: str, name_fi
                 tiers = {t.strip() for t in dirs.get("TIERS", "pr,nightly").split(",") if t.strip()}
                 if tier != "soak" and tier not in tiers:
                     continue
+                if kind_filter and dirs.get("KIND", "run").strip() not in kind_filter:
+                    continue
                 found.append((full, rel, pillar, dirs))
     return found
 
@@ -577,7 +592,7 @@ def build_strict_compiler(ficshc: str, out_path: str) -> Tuple[bool, str]:
     return r.rc == 0, (r.stderr + r.stdout)[:400]
 
 
-def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs: int, require_tools: bool) -> List[Tuple[str, str, List[str], float]]:
+def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs: int, require_tools: bool, req_tools_csv: str = "", seed_offset: int = 0) -> List[Tuple[str, str, List[str], float]]:
     """Return list of (name, pillar, cmd, timeout_sec) for integrated scripts & Python fuzzers."""
     suites: List[Tuple[str, str, List[str], float]] = []
     py = sys.executable
@@ -622,10 +637,29 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
     adv_args = ["--jobs=" + str(jobs)] + (["--full-matrix"] if is_nightly else [])
     add_if_exists("mem_adversary_235", "mem_adversary", "tests/mem_adversary/run_adversary.sh", adv_args, 600)
     add_if_exists("fuzz_audit_wrap", "mem_adversary", "tests/proof_soundness/fuzz_audit_wrap.py",
-                  ["--ficshc", ficshc, "--seeds", "3000" if is_nightly else "300", "--jobs", str(min(jobs, 4))], 600)
+                  ["--ficshc", ficshc, "--seeds", "3000" if is_nightly else "300", "--seed-offset", str(1 + seed_offset), "--jobs", str(min(jobs, 4))], 600)
 
     add_if_exists("fuzz_stale_views", "mem_adversary", "tests/stale_views/gen_stale_views.py",
-                  [ficshc, "--count", "2000" if is_nightly else "200"], 600)
+                  [ficshc, "--count", "2000" if is_nightly else "200", "--seed", str(1 + seed_offset)], 600)
+    add_if_exists("fuzz_proof_oracle", "mem_adversary", "tests/proof_soundness/fuzz_proof_oracle.py",
+                  ["--ficshc", ficshc, "--seeds", "3000" if is_nightly else "300",
+                   "--seed-offset", str(seed_offset),
+                   "--tiers", "fast,verified" if is_nightly else "fast",
+                   "--opts", "0,2" if is_nightly else "2",
+                   "--jobs", str(min(jobs, 4))], 900 if is_nightly else 300)
+    add_if_exists("fuzz_vm_checks", "mem_adversary", "tests/proof_soundness/fuzz_vm_checks.py",
+                  ["--ficshc", ficshc,
+                   "--clean-scripts", "600" if is_nightly else "100",
+                   "--scripts", "1200" if is_nightly else "200",
+                   "--seed-offset", str(seed_offset),
+                   "--tiers", "verified,strict", "--opts", "2,3",
+                   "--jobs", str(min(jobs, 4))], 300)
+    if is_nightly:
+        add_if_exists("fuzz_vm_checks_mt", "concurrency", "tests/proof_soundness/fuzz_vm_checks.py",
+                      ["--ficshc", ficshc, "--mt", "--clean-scripts", "150", "--scripts", "300",
+                       "--seed-offset", str(seed_offset),
+                       "--tiers", "verified,strict", "--opts", "2,3",
+                       "--jobs", str(min(jobs, 4))], 300)
 
     # Pillar: mem_stress (S1-S6)
     stress_args = ["--deep"] if is_nightly else []
@@ -636,21 +670,21 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
         "fuzz_c_diff",
         "diff",
         "tests/diff/fuzz_c_diff.py",
-        ["--ficshc", ficshc, "--seeds", diff_seeds, "--jobs", str(jobs)] + (["--nightly"] if is_nightly else []) + (["--require-c"] if require_tools else []),
+        ["--ficshc", ficshc, "--seeds", diff_seeds, "--seed-offset", str(seed_offset), "--jobs", str(jobs)] + (["--nightly"] if is_nightly else []) + (["--require-c"] if require_tools else []),
         600,
     )
     add_if_exists(
         "fuzz_emi",
         "diff",
         "tests/diff/fuzz_emi.py",
-        ["--ficshc", ficshc, "--seeds", emi_seeds, "--jobs", str(jobs)] + (["--nightly"] if is_nightly else []),
+        ["--ficshc", ficshc, "--seeds", emi_seeds, "--seed-offset", str(seed_offset), "--jobs", str(jobs)] + (["--nightly"] if is_nightly else []),
         400,
     )
     add_if_exists(
         "fuzz_interleave",
         "diff",
         "tests/diff/fuzz_interleave.py",
-        ["--ficshc", ficshc, "--seeds", "300" if is_nightly else "60", "--jobs", str(min(jobs, 8))],
+        ["--ficshc", ficshc, "--seeds", "300" if is_nightly else "60", "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 8))],
         400,
     )
 
@@ -658,12 +692,43 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
         "fuzz_loop_carry",
         "diff",
         "tests/diff/fuzz_loop_carry.py",
-        ["--ficshc", ficshc, "--seeds", "400" if is_nightly else "60", "--jobs", str(min(jobs, 8))] + (["--all"] if is_nightly else []),
+        ["--ficshc", ficshc, "--seeds", "400" if is_nightly else "60", "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 8))] + (["--all"] if is_nightly else []),
         900 if is_nightly else 400,
+    )
+    add_if_exists(
+        "const_f64_oracle",
+        "diff",
+        "tests/diff/const_f64_oracle.py",
+        ["--ficshc", ficshc, "--count", "500" if is_nightly else "200", "--seed-offset", str(seed_offset)],
+        60,
+    )
+    add_if_exists(
+        "fuzz_fpedge",
+        "diff",
+        "tests/diff/fuzz_fpedge.py",
+        ["--ficshc", ficshc, "--seeds", "160" if is_nightly else "20", "--funcs", "30" if is_nightly else "25",
+         "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 4))],
+        300,
+    )
+    add_if_exists(
+        "fuzz_loops_model",
+        "diff",
+        "tests/diff/fuzz_loops_model.py",
+        ["--ficshc", ficshc, "--seeds", "300" if is_nightly else "24", "--funcs", "30" if is_nightly else "24",
+         "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 4))],
+        600 if is_nightly else 240,
+    )
+    add_if_exists(
+        "fuzz_ptrs_model",
+        "diff",
+        "tests/diff/fuzz_ptrs_model.py",
+        ["--ficshc", ficshc, "--seeds", "320" if is_nightly else "32", "--funcs", "25",
+         "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 4))],
+        600 if is_nightly else 240,
     )
 
     # Pillar: fuzz (ficshc_strict crash & JSON chaos)
-    chaos_args = ["--ficshc", ficshc, "--mutations", crash_muts, "--jobs", str(jobs)]
+    chaos_args = ["--ficshc", ficshc, "--mutations", crash_muts, "--seed", str(20261205 + seed_offset), "--jobs", str(jobs)]
     if strict_ficshc:
         chaos_args.extend(["--strict-ficshc", strict_ficshc])
     if is_nightly:
@@ -675,11 +740,17 @@ def registered_suites(tier: str, ficshc: str, strict_ficshc: Optional[str], jobs
     add_if_exists("abi_c_interop", "abi_codegen", "tests/abi_codegen/test_abi_c_interop.py", ["--ficshc", ficshc] + (["--require-tools"] if require_tools else []), 180)
     a64_flags = ["--ficshc", ficshc]
     if require_tools:
-        if HOST_QEMU_ARM64:
+        req_lower = req_tools_csv.lower()
+        if "qemu" in req_lower:
             a64_flags.append("--require-qemu")
-        if shutil.which("llvm-objdump") or shutil.which("aarch64-linux-gnu-objdump"):
+        if "objdump" in req_lower:
             a64_flags.append("--require-tools")
     add_if_exists("qemu_arm64_exec", "abi_codegen", "tests/abi_codegen/test_arm64_qemu.py", a64_flags, 240)
+    add_if_exists("fuzz_loops_model_arm64", "abi_codegen", "tests/diff/fuzz_loops_model.py",
+                  ["--ficshc", ficshc, "--target", "aarch64-linux",
+                   "--configs=-O0;-O2;-O3" if is_nightly else "--configs=-O0;-O2",
+                   "--seeds", "200" if is_nightly else "16", "--funcs", "24" if is_nightly else "20",
+                   "--seed-offset", str(seed_offset), "--jobs", str(min(jobs, 4))] + (["--require-emu"] if (require_tools and "qemu" in req_tools_csv.lower()) else []), 600 if is_nightly else 240)
 
     # Pillar: stdlib differential math ULP oracle
     add_if_exists("stdlib_math_ulp", "stdlib", "tests/stdlib/test_math_ulp.py", ["--ficshc", ficshc], 120)
@@ -726,6 +797,11 @@ def main() -> int:
     ap.add_argument("--fail-fast", action="store_true")
     ap.add_argument("--only-declarative", action="store_true", help="Run only // TEST: declarative cases")
     ap.add_argument("--only-suites", action="store_true", help="Run only registered suite scripts")
+    ap.add_argument("--kind", default="", help="Comma-separated declarative KIND filter (e.g. trap)")
+    ap.add_argument("--seed-offset", default=os.environ.get("FICSH_SEED_OFFSET", "0"),
+                    help="Integer fuzzer seed offset, or 'daily' for a UTC-date rotating offset (reproducible)")
+    ap.add_argument("--skip-run-all-dups", action="store_true",
+                    help="Skip integrated suites already executed by tests/run_all.sh")
     ap.add_argument("--hours", type=float, default=1.0, help="Duration for --tier=soak")
     args = ap.parse_args()
 
@@ -742,7 +818,14 @@ def main() -> int:
             return 1
 
     pillars_filter = {p.strip() for p in args.pillar.split(",") if p.strip()} or None
+    kind_filter = {k.strip() for k in args.kind.split(",") if k.strip()} or None
     require_tools = bool(args.require_tools)
+    if str(args.seed_offset).strip().lower() == "daily":
+        seed_offset = datetime.datetime.now(datetime.timezone.utc).date().toordinal() * 1000
+    else:
+        seed_offset = int(args.seed_offset)
+    if seed_offset != 0:
+        print(f"[runner] SEED_OFFSET={seed_offset} (reproduce with --seed-offset={seed_offset})")
 
     # Continuous soak mode loops diff/emi/crash fuzzers until --hours expires
     if args.tier == "soak":
@@ -755,6 +838,11 @@ def main() -> int:
                 [sys.executable, os.path.join(ROOT, "tests/diff/fuzz_c_diff.py"), "--ficshc", args.ficshc, "--seeds", "50", "--seed-offset", str(round_n * 1000), "--jobs", str(args.jobs)],
                 [sys.executable, os.path.join(ROOT, "tests/diff/fuzz_emi.py"), "--ficshc", args.ficshc, "--seeds", "25", "--seed-offset", str(round_n * 1000), "--jobs", str(args.jobs)],
                 [sys.executable, os.path.join(ROOT, "tests/fuzz/fuzz_compiler_chaos.py"), "--ficshc", args.ficshc, "--mutations", "1000", "--seed", str(20260000 + round_n), "--jobs", str(args.jobs)],
+                [sys.executable, os.path.join(ROOT, "tests/diff/fuzz_fpedge.py"), "--ficshc", args.ficshc, "--seeds", "80", "--seed-offset", str(round_n * 1000), "--jobs", str(min(args.jobs, 4))],
+                [sys.executable, os.path.join(ROOT, "tests/diff/fuzz_loops_model.py"), "--ficshc", args.ficshc, "--seeds", "120", "--seed-offset", str(round_n * 1000), "--jobs", str(min(args.jobs, 4))],
+                [sys.executable, os.path.join(ROOT, "tests/diff/fuzz_ptrs_model.py"), "--ficshc", args.ficshc, "--seeds", "120", "--seed-offset", str(round_n * 1000), "--jobs", str(min(args.jobs, 4))],
+                [sys.executable, os.path.join(ROOT, "tests/proof_soundness/fuzz_proof_oracle.py"), "--ficshc", args.ficshc, "--seeds", "800", "--seed-offset", str(round_n * 1000), "--jobs", str(min(args.jobs, 4))],
+                [sys.executable, os.path.join(ROOT, "tests/proof_soundness/fuzz_vm_checks.py"), "--ficshc", args.ficshc, "--clean-scripts", "200", "--scripts", "400", "--seed-offset", str(round_n * 1000), "--jobs", str(min(args.jobs, 4))],
             ):
                 if os.path.isfile(cmd[1]):
                     r = run_proc(cmd, timeout=1800)
@@ -769,10 +857,15 @@ def main() -> int:
     t_all = time.monotonic()
 
     try:
-        decl_cases = [] if args.only_suites else discover_declarative_tests(pillars_filter, args.tier, args.filter)
+        decl_cases = [] if args.only_suites else discover_declarative_tests(pillars_filter, args.tier, args.filter, kind_filter)
+        run_all_dups = {
+            "limits_and_fixes", "source_ext", "diagnostics_json", "name_resolution",
+            "fuzz_errors_legacy", "cross_targets", "abi_c_interop",
+            "fuzz_interleave", "fuzz_loop_carry",
+        } if args.skip_run_all_dups else set()
         suites = [] if args.only_declarative else [
-            s for s in registered_suites(args.tier, args.ficshc, None, args.jobs, require_tools)
-            if (not pillars_filter or s[1] in pillars_filter) and (not args.filter or args.filter in s[0])
+            s for s in registered_suites(args.tier, args.ficshc, None, args.jobs, require_tools, args.require_tools, seed_offset)
+            if (not pillars_filter or s[1] in pillars_filter) and (not args.filter or args.filter in s[0]) and s[0] not in run_all_dups
         ]
 
         # Build shared ficshc_strict once if needed by any declarative test or crash fuzzer
@@ -788,8 +881,8 @@ def main() -> int:
                 # Re-generate suite list with strict_ficshc attached
                 if not args.only_declarative:
                     suites = [
-                        s for s in registered_suites(args.tier, args.ficshc, strict_ficshc, args.jobs, require_tools)
-                        if (not pillars_filter or s[1] in pillars_filter) and (not args.filter or args.filter in s[0])
+                        s for s in registered_suites(args.tier, args.ficshc, strict_ficshc, args.jobs, require_tools, args.require_tools, seed_offset)
+                        if (not pillars_filter or s[1] in pillars_filter) and (not args.filter or args.filter in s[0]) and s[0] not in run_all_dups
                     ]
             else:
                 outcomes.append(CaseOutcome("build_ficshc_strict", "fuzz", "FAIL", 0.0, 0, "", f"failed to build ficshc_strict: {err_s}"))
