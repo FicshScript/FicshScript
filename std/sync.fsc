@@ -248,6 +248,7 @@ when os != "windows" {
 struct Thread {
     handle: u64,
     valid: bool,
+    tsan_tok: u64,
 }
 
 fn thread_valid(t: Thread) -> bool {
@@ -333,10 +334,11 @@ when sanitize == "tsan" || (output == "shared" && threading == "multi") {
         entry: fn(*void) -> *void,
         arg: *void,
         slot: i64,
+        tok: u64,
         used: i32,
     }
 
-    var g_sync_tsan_wraps: [64]SyncTsanWrap
+    var g_sync_tsan_wraps: [256]SyncTsanWrap
     var g_sync_tsan_wlock: u32 = 0
 
     @allow(mem_all)
@@ -344,17 +346,19 @@ when sanitize == "tsan" || (output == "shared" && threading == "multi") {
         let w = raw as *SyncTsanWrap
         let e = w.entry
         let a = w.arg
-        let sl = w.slot
+        let sl0 = w.slot
+        let tok = w.tok
         @atomic_store(&w.used, 0i32, release)
         when output == "shared" && threading == "multi" {
             mem_tls_attach_current()
         }
+        var sl = sl0
         when sanitize == "tsan" {
-            @rt_tsan_thread(2, sl as u64, 0u64)
+            sl = @rt_tsan_thread(2, sl0 as u64, tok)
         }
         let ret = e(a)
         when sanitize == "tsan" {
-            @rt_tsan_thread(3, sl as u64, 0u64)
+            @rt_tsan_thread(3, sl as u64, tok)
         }
         when output == "shared" && threading == "multi" {
             mem_tls_detach_current()
@@ -373,34 +377,38 @@ fn thread_spawn_raw(@thread_entry entry: fn(*void) -> *void, @thread_ctx arg: *v
     var t: Thread
     t.handle = 0u64
     t.valid = false
+    t.tsan_tok = 0u64
     var spawn_entry = entry
     var spawn_arg = arg
     var tsan_slot: i64 = -1
+    var tsan_tok: u64 = 0u64
     var tsan_wi: i64 = -1
     when sanitize == "tsan" || (output == "shared" && threading == "multi") {
         when sanitize == "tsan" {
-            tsan_slot = @rt_tsan_thread(0, 0u64, 0u64)
+            tsan_slot = @rt_tsan_thread(0, (&tsan_tok) as u64, 0u64)
         }
-        while @atomic_cas_val(&g_sync_tsan_wlock, 0u32, 1u32, acquire, relaxed) != 0 {
-            while @atomic_load(&g_sync_tsan_wlock, relaxed) != 0 { @pause() }
-        }
-        var wi: i64 = 0
-        while wi < 64 {
-            if @atomic_load(&g_sync_tsan_wraps[wi].used, acquire) == 0 {
-                g_sync_tsan_wraps[wi].entry = entry
-                g_sync_tsan_wraps[wi].arg = arg
-                g_sync_tsan_wraps[wi].slot = tsan_slot
-                @atomic_store(&g_sync_tsan_wraps[wi].used, 1i32, release)
-                tsan_wi = wi
-                break
+        while tsan_wi < 0 {
+            while @atomic_cas_val(&g_sync_tsan_wlock, 0u32, 1u32, acquire, relaxed) != 0 {
+                while @atomic_load(&g_sync_tsan_wlock, relaxed) != 0 { @pause() }
             }
-            wi += 1
+            var wi: i64 = 0
+            while wi < 256 {
+                if @atomic_load(&g_sync_tsan_wraps[wi].used, acquire) == 0 {
+                    g_sync_tsan_wraps[wi].entry = entry
+                    g_sync_tsan_wraps[wi].arg = arg
+                    g_sync_tsan_wraps[wi].slot = tsan_slot
+                    g_sync_tsan_wraps[wi].tok = tsan_tok
+                    @atomic_store(&g_sync_tsan_wraps[wi].used, 1i32, release)
+                    tsan_wi = wi
+                    break
+                }
+                wi += 1
+            }
+            @atomic_store(&g_sync_tsan_wlock, 0u32, release)
+            if tsan_wi < 0 { thread_yield() }
         }
-        @atomic_store(&g_sync_tsan_wlock, 0u32, release)
-        if tsan_wi >= 0 {
-            spawn_entry = sync_tsan_trampoline
-            spawn_arg = (&g_sync_tsan_wraps[tsan_wi]) as *void
-        }
+        spawn_entry = sync_tsan_trampoline
+        spawn_arg = (&g_sync_tsan_wraps[tsan_wi]) as *void
     }
     when os == "windows" {
         var tid: u32 = 0
@@ -421,10 +429,10 @@ fn thread_spawn_raw(@thread_entry entry: fn(*void) -> *void, @thread_ctx arg: *v
         if !t.valid && tsan_wi >= 0 { @atomic_store(&g_sync_tsan_wraps[tsan_wi].used, 0i32, release) }
     }
     when sanitize == "tsan" {
-        if t.valid && tsan_slot > 0 {
-            @rt_tsan_thread(1, tsan_slot as u64, t.handle)
-        } else {
-            if tsan_slot > 0 { @rt_tsan_thread(3, tsan_slot as u64, 0u64) }
+        if t.valid {
+            t.tsan_tok = tsan_tok
+        } else if tsan_tok != 0u64 {
+            @rt_tsan_thread(5, tsan_tok, 0u64)
         }
     }
     return t
@@ -439,8 +447,10 @@ fn thread_spawn[T](@thread_entry work: fn(*T), @thread_ctx ctx: *T) -> Thread {
 @must_use fn thread_join(@thread_join t: *Thread) -> bool {
     if t == null || !t.valid || t.handle == 0 { return false }
     let h = t.handle
+    let tok = t.tsan_tok
     t.handle = 0u64
     t.valid = false
+    t.tsan_tok = 0u64
     var ok: bool = false
     when os == "windows" {
         let rc = win_WaitForSingleObject(h as *void, 0xFFFFFFFFu32)
@@ -450,7 +460,7 @@ fn thread_spawn[T](@thread_entry work: fn(*T), @thread_ctx ctx: *T) -> Thread {
         ok = (pthread_join(h, null as **void) == 0)
     }
     when sanitize == "tsan" {
-        if ok { @rt_tsan_thread(4, h, 0u64) }
+        if ok { @rt_tsan_thread(4, tok, 0u64) }
     }
     return ok
 }
@@ -458,8 +468,10 @@ fn thread_spawn[T](@thread_entry work: fn(*T), @thread_ctx ctx: *T) -> Thread {
 fn thread_detach(@thread_detach t: *Thread) -> bool {
     if t == null || !t.valid || t.handle == 0 { return false }
     let h = t.handle
+    let tok = t.tsan_tok
     t.handle = 0u64
     t.valid = false
+    t.tsan_tok = 0u64
     var ok: bool = false
     when os == "windows" {
         ok = (win_SyncCloseHandle(h as *void) != 0)
@@ -467,7 +479,7 @@ fn thread_detach(@thread_detach t: *Thread) -> bool {
         ok = (pthread_detach(h) == 0)
     }
     when sanitize == "tsan" {
-        @rt_tsan_thread(5, h, 0u64)
+        @rt_tsan_thread(5, tok, 0u64)
     }
     return ok
 }
