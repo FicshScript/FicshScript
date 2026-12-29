@@ -21,6 +21,7 @@ const GPU_ERR_LAUNCH      = -3
 const GPU_ERR_UNSUPPORTED = -4
 const GPU_ERR_COPY        = -5
 const GPU_ERR_CONFIG      = -6
+const GPU_ERR_DEVICE_LOST = -8
 
 const GPU_BACKEND_NONE       = 0
 const GPU_BACKEND_VULKAN     = 1
@@ -97,6 +98,12 @@ const GPU_CAP_HI_GFX_INDIRECT_COUNT      : u64 = 1u64 << 25
 const GPU_CAP_HI_RT_TIMELINE_SEM         : u64 = 1u64 << 32
 const GPU_CAP_HI_RT_SYNC2                : u64 = 1u64 << 33
 const GPU_CAP_HI_RT_PUSH_DESC            : u64 = 1u64 << 34
+const GPU_CAP_HI_RT_ROBUSTNESS2          : u64 = 1u64 << 43
+const GPU_CAP_HI_GFX_DRM_NODE            : u64 = 1u64 << 44
+const GPU_CAP_HI_GFX_DMABUF              : u64 = 1u64 << 45
+const GPU_CAP_HI_GFX_DRM_MODIFIER        : u64 = 1u64 << 46
+const GPU_CAP_HI_GFX_SYNC_FD             : u64 = 1u64 << 47
+const GPU_CAP_HI_GFX_EXTERNAL_TIMELINE   : u64 = 1u64 << 48
 
 struct GpuDeviceCaps {
     backend: i32,
@@ -254,6 +261,8 @@ struct GpuVkBufEntry {
 // A queue borrows the device. Its native resources live until gpu_shutdown.
 // The top byte of a ticket is the stream index. Sequence 0 is reserved.
 const GPU_ASYNC_SLOTS = 32
+const GPU_EXT_WAIT_CAP = 16
+const GPU_EXT_SIG_CAP  = 8
 const GPU_PENDING = 1
 const GPU_SEQ_MASK: u64 = 0x00FFFFFFFFFFFFFFu64
 const GPU_TRAP_STRIDE = 256 // also satisfies minStorageBufferOffsetAlignment
@@ -278,6 +287,13 @@ struct GpuSubmission {
     gfx_tail: *u8,
     present_wait: u64,
     present_signal: u64,
+    ext_wait_cnt: i64,
+    ext_wait_sems: [GPU_EXT_WAIT_CAP]u64,
+    ext_wait_vals: [GPU_EXT_WAIT_CAP]u64,
+    ext_sig_cnt: i64,
+    ext_sig_sems: [GPU_EXT_SIG_CAP]u64,
+    ext_sig_vals: [GPU_EXT_SIG_CAP]u64,
+    export_fence: u64,
     ticket: u64,
     order: u64,
     stream: i64,
@@ -313,6 +329,7 @@ struct GpuSubmission {
     mtl_cmd: *void,
     mtl_args_buf: *void,
     mtl_trap_buf: *void,
+    after_host: bool, // begins with a full barrier and follows nothing unobserved on this queue
 }
 
 struct GpuHsaExecEntry {
@@ -377,7 +394,27 @@ struct GpuRtState {
     vk_graphics: bool,
     vk_gfx: *u8,
     vk_gfx_cleanup: fn(*u8),
+    vk_gfx_on_retire: fn(*u8, i64),
     vk_recording: *u8,
+    vk_drm_match: bool,
+    vk_drm_major: i64,
+    vk_drm_minor: i64,
+    vk_max_image_2d: u32,
+    vk_max_mem_allocs: u32,
+    vk_buf_img_gran: u64,
+    vk_has_drm: bool,
+    vk_drm_has_primary: bool,
+    vk_drm_has_render: bool,
+    vk_drm_primary_major: i64,
+    vk_drm_primary_minor: i64,
+    vk_drm_render_major: i64,
+    vk_drm_render_minor: i64,
+    vk_has_foreign_q: bool,
+    vk_has_sync_fd_fence: bool,
+    vk_has_sync_fd_sem: bool,
+    vk_device_lost: bool,
+    vk_dev_name: [256]u8,
+    vk_mem_props: [520]u8,
     vk_surface_ext: *const u8,
     vk_surface_create: *const u8,
     vk_surface_info: *const u8,
@@ -617,6 +654,7 @@ struct GpuRtState {
     mtl: *MetalDevice,
     mtl_fn_cnt: i64,
     mtl_fns: *GpuMtlFnEntry,
+    vk_other_queue: bool, // some submission of a stream ran on the transfer or compute queue
 }
 
 // --- Low-level byte/IO helpers ---
@@ -1977,16 +2015,24 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
     var queue = stream.native
     if transfer && stream.sem != 0u64 { cb = s.xfer_buf; queue = st.vk_xfer_q }
     if s.compute_only && st.vk_compute_q != 0u64 { cb = s.compute_buf; queue = st.vk_compute_q }
+    if queue != stream.native { st.vk_other_queue = true }
     let finish = st.vk_EndCommandBuffer as extern fn(u64) -> i32
-    if finish(cb) != 0 { return GPU_ERR_LAUNCH }
+    let end_rc = finish(cb)
+    if end_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+    if end_rc != 0i32 { return GPU_ERR_LAUNCH }
     if stream.sem != 0u64 {
-        var waits: [(GPU_STREAMS + 1) * 48]u8
+        var waits: [(GPU_STREAMS + 1 + GPU_EXT_WAIT_CAP) * 48]u8
         var n: i64 = 0
         // In-order on this stream. Import all host-observed dependencies
         // across native queues without waiting for unobserved work there.
         for i in 0..st.stream_count {
             var val = st.streams[i].observed
-            if i == s.stream { val = stream.issued }
+            if i == s.stream {
+                val = stream.issued
+                // The host saw all of it complete on this queue, and the barrier that
+                // begins the commands makes its writes visible. Nothing to wait for.
+                if s.after_host && stream.observed == val { val = 0u64 }
+            }
             if val != 0u64 {
                 gpu_vk_sem_info(&waits[n * 48], st.streams[i].sem, val)
                 n += 1
@@ -1996,9 +2042,22 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
             gpu_vk_sem_info(&waits[n * 48], s.present_wait, 0u64)
             n += 1
         }
-        var sig: [96]u8
-        if s.present_signal != 0u64 { gpu_vk_sem_info(&sig[48], s.present_signal, 0u64) }
-        gpu_vk_sem_info(&sig[0], stream.sem, stream.issued + 1u64)
+        for i in 0..s.ext_wait_cnt {
+            gpu_vk_sem_info(&waits[n * 48], s.ext_wait_sems[i], s.ext_wait_vals[i])
+            n += 1
+        }
+        var sig: [(2 + GPU_EXT_SIG_CAP) * 48]u8
+        var sn: i64 = 0
+        gpu_vk_sem_info(&sig[sn * 48], stream.sem, stream.issued + 1u64)
+        sn += 1
+        if s.present_signal != 0u64 {
+            gpu_vk_sem_info(&sig[sn * 48], s.present_signal, 0u64)
+            sn += 1
+        }
+        for i in 0..s.ext_sig_cnt {
+            gpu_vk_sem_info(&sig[sn * 48], s.ext_sig_sems[i], s.ext_sig_vals[i])
+            sn += 1
+        }
         var cmd: [32]u8
         gpu_wr32(&cmd[0], 0, 1000314006u32)
         gpu_wr64(&cmd[0], 16, cb)
@@ -2008,27 +2067,60 @@ fn gpu_vk_submit(st: *GpuRtState, s: *GpuSubmission, transfer: bool) -> i64 {
         gpu_wr64(&si[0], 24, (&waits[0]) as u64)
         gpu_wr32(&si[0], 32, 1u32)
         gpu_wr64(&si[0], 40, (&cmd[0]) as u64)
-        gpu_wr32(&si[0], 48, 1u32 + ((s.present_signal != 0u64) as u32))
+        gpu_wr32(&si[0], 48, sn as u32)
         gpu_wr64(&si[0], 56, (&sig[0]) as u64)
         let submit = st.vk_QueueSubmit2 as extern fn(u64, u32, *const u8, u64) -> i32
-        if submit(queue, 1u32, &si[0], 0u64) != 0 { return GPU_ERR_LAUNCH }
+        let sub_rc = submit(queue, 1u32, &si[0], s.export_fence)
+        if sub_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+        if sub_rc != 0i32 { return GPU_ERR_LAUNCH }
     } else {
         let reset = st.vk_ResetFences as extern fn(u64, u32, *const u64) -> i32
         let submit = st.vk_QueueSubmit as extern fn(u64, u32, *const u8, u64) -> i32
-        if reset(st.vk_dev, 1u32, &s.fence) != 0 { return GPU_ERR_LAUNCH }
+        let rst_rc = reset(st.vk_dev, 1u32, &s.fence)
+        if rst_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+        if rst_rc != 0i32 { return GPU_ERR_LAUNCH }
         var si: [72]u8
         gpu_wr32(&si[0], 0, 4u32)
         gpu_wr32(&si[0], 40, 1u32)
         gpu_wr64(&si[0], 48, (&cb) as u64)
-        var stages: u32 = 65536u32
+        var wait_sems: [1 + GPU_EXT_WAIT_CAP]u64
+        var wait_stages: [1 + GPU_EXT_WAIT_CAP]u32
+        var wn: u32 = 0u32
         if s.present_wait != 0u64 {
-            gpu_wr32(&si[0], 16, 1u32)
-            gpu_wr64(&si[0], 24, (&s.present_wait) as u64)
-            gpu_wr64(&si[0], 32, (&stages) as u64)
-            gpu_wr32(&si[0], 56, 1u32)
-            gpu_wr64(&si[0], 64, (&s.present_signal) as u64)
+            wait_sems[wn] = s.present_wait
+            wait_stages[wn] = 65536u32
+            wn += 1u32
         }
-        if submit(queue, 1u32, &si[0], s.fence) != 0 { return GPU_ERR_LAUNCH }
+        for i in 0..s.ext_wait_cnt {
+            wait_sems[wn] = s.ext_wait_sems[i]
+            wait_stages[wn] = 65536u32
+            wn += 1u32
+        }
+        if wn > 0u32 {
+            gpu_wr32(&si[0], 16, wn)
+            gpu_wr64(&si[0], 24, (&wait_sems[0]) as u64)
+            gpu_wr64(&si[0], 32, (&wait_stages[0]) as u64)
+        }
+        var sig_sems: [1 + GPU_EXT_SIG_CAP]u64
+        var sn: u32 = 0u32
+        if s.present_signal != 0u64 { sig_sems[sn] = s.present_signal; sn += 1u32 }
+        for i in 0..s.ext_sig_cnt { sig_sems[sn] = s.ext_sig_sems[i]; sn += 1u32 }
+        if sn > 0u32 {
+            gpu_wr32(&si[0], 56, sn)
+            gpu_wr64(&si[0], 64, (&sig_sems[0]) as u64)
+        }
+        if s.export_fence != 0u64 {
+            let sub_rc = submit(queue, 1u32, &si[0], s.export_fence)
+            if sub_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+            if sub_rc != 0i32 { return GPU_ERR_LAUNCH }
+            let f_rc = submit(queue, 0u32, null as *const u8, s.fence)
+            if f_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+            if f_rc != 0i32 { return GPU_ERR_LAUNCH }
+        } else {
+            let sub_rc = submit(queue, 1u32, &si[0], s.fence)
+            if sub_rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+            if sub_rc != 0i32 { return GPU_ERR_LAUNCH }
+        }
     }
     return GPU_OK
 }
@@ -2127,13 +2219,13 @@ fn gpu_vk_teardown(st: *GpuRtState) {
     gpu_buf_teardown(st)
 }
 
-// Indices in VkPhysicalDeviceFeatures. Graphics enables independent blend,
-// indirect draws, compressed textures and shader stores/atomics only when advertised.
+// Indices in VkPhysicalDeviceFeatures. Graphics enables robustBufferAccess,
+// independent blend, indirect draws, compressed textures and shader stores/atomics only when advertised.
 @allow(mem_all)
 fn gpu_vk_graphics_features(st: *GpuRtState, q: *const u8, e: *u8) {
     if !st.vk_graphics { return }
     for i in 0..27 {
-        if ((0x06700608u32 >> (i as u32)) & 1u32) != 0u32 && gpu_rd32(q, i * 4) != 0u32 {
+        if ((0x06700609u32 >> (i as u32)) & 1u32) != 0u32 && gpu_rd32(q, i * 4) != 0u32 {
             gpu_wr32(e, i * 4, 1u32)
             st.vk_graphics_features = st.vk_graphics_features | (1u32 << (i as u32))
         }
@@ -2337,6 +2429,46 @@ fn gpu_vk_init_candidate(
         if want_cpu == 1 && dtype != 4 { pi += 1; continue }
         if want_cpu == 0 && dtype == 4 { pi += 1; continue }
 
+        when os == "linux" {
+            if st.vk_drm_match {
+                var pext_cnt: u32 = 0u32
+                var matched_drm = false
+                if fn_edep(pd, null as *const u8, &pext_cnt, null as *u8) == 0 && pext_cnt > 0u32 {
+                    let psz = (pext_cnt as i64) * 260
+                    let pbuf = os_mmap(psz)
+                    if pbuf != null {
+                        if fn_edep(pd, null as *const u8, &pext_cnt, pbuf) == 0 &&
+                           gpu_vk_has_ext(pbuf, pext_cnt as i64, "VK_EXT_physical_device_drm") {
+                            var gp2_fn = fn_gp2 as *void
+                            if gp2_fn == null && has_gpdp2 { gp2_fn = fn_gipa(inst, "vkGetPhysicalDeviceProperties2KHR") }
+                            if gp2_fn != null {
+                                var dp2: [840]u8
+                                var drm_p: [56]u8
+                                gpu_zero(&dp2[0], 840)
+                                gpu_zero(&drm_p[0], 56)
+                                gpu_wr32(&dp2[0], 0, 1000059001u32)
+                                gpu_wr64(&dp2[0], 8, (&drm_p[0]) as u64)
+                                gpu_wr32(&drm_p[0], 0, 1000353000u32) // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT
+                                (gp2_fn as extern fn(u64, *u8))(pd, &dp2[0])
+                                let has_prim = gpu_rd32(&drm_p[0], 16) != 0u32
+                                let has_rend = gpu_rd32(&drm_p[0], 20) != 0u32
+                                let pmaj = gpu_rd64(&drm_p[0], 24) as i64
+                                let pmin = gpu_rd64(&drm_p[0], 32) as i64
+                                let rmaj = gpu_rd64(&drm_p[0], 40) as i64
+                                let rmin = gpu_rd64(&drm_p[0], 48) as i64
+                                if (has_rend && rmaj == st.vk_drm_major && rmin == st.vk_drm_minor) ||
+                                   (has_prim && pmaj == st.vk_drm_major && pmin == st.vk_drm_minor) {
+                                    matched_drm = true
+                                }
+                            }
+                        }
+                        os_munmap(pbuf, psz)
+                    }
+                }
+                if !matched_drm { pi += 1; continue }
+            }
+        }
+
         var qfc: u32 = 0u32
         fn_gqfp(pd, &qfc, null as *u8)
         if qfc == 0u32 { pi += 1; continue }
@@ -2504,6 +2636,48 @@ fn gpu_vk_init_candidate(
     let has_ext_gprio_ext = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_global_priority")
     // A device listing VK_KHR_portability_subset (MoltenVK) must enable it (VUID-VkDeviceCreateInfo-pProperties-04451).
     let has_ext_port_sub  = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_portability_subset")
+    let has_ext_rob2      = st.vk_graphics && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_robustness2")
+    let has_khr_rob2      = st.vk_graphics && !has_ext_rob2 && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_robustness2")
+    let has_ext_img_flist = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_image_format_list")
+    var has_ext_drm       = false
+    var has_ext_mem_fd    = false
+    var has_ext_dmabuf    = false
+    var has_ext_drm_mod   = false
+    var has_ext_foreign_q = false
+    var has_ext_fence_fd  = false
+    var has_ext_sem_fd    = false
+    when os == "linux" {
+        if st.vk_graphics {
+            has_ext_drm       = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_physical_device_drm")
+            has_ext_mem_fd    = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_external_memory_fd")
+            has_ext_dmabuf    = has_ext_mem_fd && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_external_memory_dma_buf")
+            has_ext_drm_mod   = has_ext_dmabuf && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_image_drm_format_modifier")
+            has_ext_foreign_q = has_ext_dmabuf && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_queue_family_foreign")
+            has_ext_fence_fd  = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_external_fence_fd")
+            has_ext_sem_fd    = gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_KHR_external_semaphore_fd")
+        }
+    }
+    if has_ext_drm {
+        var gp2_drm = fn_gp2 as *void
+        if gp2_drm == null && has_gpdp2 { gp2_drm = fn_gipa(inst, "vkGetPhysicalDeviceProperties2KHR") }
+        if gp2_drm != null {
+            var dp2: [840]u8
+            var drm_p: [56]u8
+            gpu_zero(&dp2[0], 840)
+            gpu_zero(&drm_p[0], 56)
+            gpu_wr32(&dp2[0], 0, 1000059001u32)
+            gpu_wr64(&dp2[0], 8, (&drm_p[0]) as u64)
+            gpu_wr32(&drm_p[0], 0, 1000353000u32)
+            (gp2_drm as extern fn(u64, *u8))(chosen_phys, &dp2[0])
+            st.vk_has_drm = true
+            st.vk_drm_has_primary = gpu_rd32(&drm_p[0], 16) != 0u32
+            st.vk_drm_has_render  = gpu_rd32(&drm_p[0], 20) != 0u32
+            st.vk_drm_primary_major = gpu_rd64(&drm_p[0], 24) as i64
+            st.vk_drm_primary_minor = gpu_rd64(&drm_p[0], 32) as i64
+            st.vk_drm_render_major  = gpu_rd64(&drm_p[0], 40) as i64
+            st.vk_drm_render_minor  = gpu_rd64(&drm_p[0], 48) as i64
+        }
+    }
     if probe != null && chosen_is_cpu == 0 && gpu_vk_has_ext(exts_buf, ext_cnt as i64, "VK_EXT_pci_bus_info") {
         var properties = fn_gp2 as *void
         if properties == null { properties = fn_gipa(inst, "vkGetPhysicalDeviceProperties2KHR") }
@@ -2536,7 +2710,7 @@ fn gpu_vk_init_candidate(
     }
 
     // Discover & enable features/capabilities based on chosen Vulkan API version & extensions
-    var en_exts: [40]*const u8
+    var en_exts: [48]*const u8
     var en_ext_cnt: u32 = 0u32
     if st.vk_surface_ext != null { en_exts[en_ext_cnt] = "VK_KHR_swapchain"; en_ext_cnt += 1u32 }
     if has_ext_port_sub { en_exts[en_ext_cnt] = "VK_KHR_portability_subset"; en_ext_cnt += 1u32 }
@@ -2587,6 +2761,7 @@ fn gpu_vk_init_candidate(
     var e_mesh: [40]u8; gpu_wr32(&e_mesh[0], 0, 1000328000u32)
     var e_wgel: [32]u8; gpu_zero(&e_wgel[0], 32); gpu_wr32(&e_wgel[0], 0, 1000336000u32) // WorkgroupMemoryExplicitLayoutFeaturesKHR
     var e_sgx: [24]u8;  gpu_zero(&e_sgx[0], 24);  gpu_wr32(&e_sgx[0], 0, 1000175000u32) // ShaderSubgroupExtendedTypesFeatures
+    var e_rob2: [32]u8; gpu_zero(&e_rob2[0], 32); gpu_wr32(&e_rob2[0], 0, 1000286000u32) // PhysicalDeviceRobustness2FeaturesEXT/KHR
     var e10_next: u64 = 0u64
     var use_f2_chain = false
 
@@ -2767,6 +2942,7 @@ fn gpu_vk_init_candidate(
             var q_ai64: [24]u8; gpu_zero(&q_ai64[0], 24); gpu_wr32(&q_ai64[0], 0, 1000180000u32)
             var q_sgc: [24]u8;  gpu_zero(&q_sgc[0], 24);  gpu_wr32(&q_sgc[0], 0, 1000225002u32)
             var q_sgx: [24]u8;  gpu_zero(&q_sgx[0], 24);  gpu_wr32(&q_sgx[0], 0, 1000175000u32)
+            var q_rob2: [32]u8; gpu_zero(&q_rob2[0], 32); gpu_wr32(&q_rob2[0], 0, 1000286000u32)
             let can_ai64 = has_ext_ai64 || fell_back_12
             var q_tail: *u8 = &q_f2[0]
             if can_ai64 { gpu_wr64(q_tail, 8, (&q_ai64[0]) as u64); q_tail = &q_ai64[0] }
@@ -2779,6 +2955,7 @@ fn gpu_vk_init_candidate(
             if has_ext_max_reconv { gpu_wr64(q_tail, 8, (&q_mr[0]) as u64); q_tail = &q_mr[0] }
             if has_ext_sg_ctrl { gpu_wr64(q_tail, 8, (&q_sgc[0]) as u64); q_tail = &q_sgc[0] }
             if has_ext_sgext { gpu_wr64(q_tail, 8, (&q_sgx[0]) as u64); q_tail = &q_sgx[0] }
+            if has_ext_rob2 || has_khr_rob2 { gpu_wr64(q_tail, 8, (&q_rob2[0]) as u64); q_tail = &q_rob2[0] }
             fn_gf2(chosen_phys, &q_f2[0])
             gpu_vk_graphics_features(st, &q_f2[16], &e_f2[16])
 
@@ -2868,6 +3045,20 @@ fn gpu_vk_init_candidate(
             }
             // SPIR-V 1.3 modules declare SPV_KHR_float_controls while they keep a subnormal width
             if has_ext_fc && dn_keep != 0u32 { en_exts[en_ext_cnt] = "VK_KHR_shader_float_controls"; en_ext_cnt += 1u32 }
+            if has_ext_rob2 || has_khr_rob2 {
+                let rba2 = ((st.vk_graphics_features & 1u32) != 0u32 && gpu_rd32(&q_rob2[0], 16) != 0u32) as u32
+                let ria2 = (gpu_rd32(&q_rob2[0], 20) != 0u32) as u32
+                let nd   = (gpu_rd32(&q_rob2[0], 24) != 0u32) as u32
+                if (rba2 | ria2 | nd) != 0u32 {
+                    gpu_wr32(&e_rob2[0], 16, rba2)
+                    gpu_wr32(&e_rob2[0], 20, ria2)
+                    gpu_wr32(&e_rob2[0], 24, nd)
+                    gpu_wr64(e_tail, 8, (&e_rob2[0]) as u64); e_tail = &e_rob2[0]
+                    if has_ext_rob2 { en_exts[en_ext_cnt] = "VK_EXT_robustness2" } else { en_exts[en_ext_cnt] = "VK_KHR_robustness2" }
+                    en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_RT_ROBUSTNESS2
+                }
+            }
             let _ = e_tail
         } else {
             // chosen_api >= 12
@@ -2898,6 +3089,7 @@ fn gpu_vk_init_candidate(
             var q_lock: [32]u8; gpu_wr32(&q_lock[0], 0, 1000251000u32)
             var q_mesh: [40]u8; gpu_wr32(&q_mesh[0], 0, 1000328000u32)
             var q_wgel: [32]u8; gpu_zero(&q_wgel[0], 32); gpu_wr32(&q_wgel[0], 0, 1000336000u32)
+            var q_rob2: [32]u8; gpu_zero(&q_rob2[0], 32); gpu_wr32(&q_rob2[0], 0, 1000286000u32)
             if has_fence { gpu_wr64(q_tail, 8, (&q_present[0]) as u64); q_tail = &q_present[0] }
             if has_as { gpu_wr64(q_tail, 8, (&q_as[0]) as u64); q_tail = &q_as[0] }
             if has_query { gpu_wr64(q_tail, 8, (&q_query[0]) as u64); q_tail = &q_query[0] }
@@ -2905,6 +3097,7 @@ fn gpu_vk_init_candidate(
             if has_interlock { gpu_wr64(q_tail, 8, (&q_lock[0]) as u64); q_tail = &q_lock[0] }
             if has_ext_mesh { gpu_wr64(q_tail, 8, (&q_mesh[0]) as u64); q_tail = &q_mesh[0] }
             if has_ext_wgel { gpu_wr64(q_tail, 8, (&q_wgel[0]) as u64); q_tail = &q_wgel[0] }
+            if has_ext_rob2 || has_khr_rob2 { gpu_wr64(q_tail, 8, (&q_rob2[0]) as u64); q_tail = &q_rob2[0] }
             fn_gf2(chosen_phys, &q_f2[0])
             gpu_vk_graphics_features(st, &q_f2[16], &e_f2[16])
 
@@ -3131,7 +3324,95 @@ fn gpu_vk_init_candidate(
                 en_exts[en_ext_cnt] = "VK_KHR_workgroup_memory_explicit_layout"; en_ext_cnt += 1u32
                 caps_lo = caps_lo | GPU_CAP_LO_WG_EXPLICIT_LAYOUT
             }
+            if has_ext_rob2 || has_khr_rob2 {
+                let rba2 = ((st.vk_graphics_features & 1u32) != 0u32 && gpu_rd32(&q_rob2[0], 16) != 0u32) as u32
+                let ria2 = (gpu_rd32(&q_rob2[0], 20) != 0u32) as u32
+                let nd   = (gpu_rd32(&q_rob2[0], 24) != 0u32) as u32
+                if (rba2 | ria2 | nd) != 0u32 {
+                    gpu_wr32(&e_rob2[0], 16, rba2)
+                    gpu_wr32(&e_rob2[0], 20, ria2)
+                    gpu_wr32(&e_rob2[0], 24, nd)
+                    gpu_wr64(e_tail, 8, (&e_rob2[0]) as u64); e_tail = &e_rob2[0]
+                    if has_ext_rob2 { en_exts[en_ext_cnt] = "VK_EXT_robustness2" } else { en_exts[en_ext_cnt] = "VK_KHR_robustness2" }
+                    en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_RT_ROBUSTNESS2
+                }
+            }
             let _ = e_tail
+        }
+        when os == "linux" {
+            if st.vk_graphics {
+                if has_ext_drm {
+                    en_exts[en_ext_cnt] = "VK_EXT_physical_device_drm"; en_ext_cnt += 1u32
+                    if st.vk_drm_has_render || st.vk_drm_has_primary {
+                        caps_hi = caps_hi | GPU_CAP_HI_GFX_DRM_NODE
+                    }
+                }
+                if has_ext_mem_fd {
+                    en_exts[en_ext_cnt] = "VK_KHR_external_memory_fd"; en_ext_cnt += 1u32
+                }
+                if has_ext_dmabuf {
+                    en_exts[en_ext_cnt] = "VK_EXT_external_memory_dma_buf"; en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_DMABUF
+                }
+                if has_ext_drm_mod && (chosen_api >= 12 || has_ext_img_flist) {
+                    if chosen_api == 11 {
+                        en_exts[en_ext_cnt] = "VK_KHR_image_format_list"; en_ext_cnt += 1u32
+                    }
+                    en_exts[en_ext_cnt] = "VK_EXT_image_drm_format_modifier"; en_ext_cnt += 1u32
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_DRM_MODIFIER
+                }
+                if has_ext_foreign_q {
+                    en_exts[en_ext_cnt] = "VK_EXT_queue_family_foreign"; en_ext_cnt += 1u32
+                    st.vk_has_foreign_q = true
+                }
+                if has_ext_fence_fd {
+                    en_exts[en_ext_cnt] = "VK_KHR_external_fence_fd"; en_ext_cnt += 1u32
+                    let p_efp = fn_gipa(inst, "vkGetPhysicalDeviceExternalFenceProperties")
+                    if p_efp != null {
+                        let fn_efp = p_efp as extern fn(u64, *const u8, *u8)
+                        var efi: [24]u8; gpu_zero(&efi[0], 24)
+                        gpu_wr32(&efi[0], 0, 1000112000u32)
+                        gpu_wr32(&efi[0], 16, 8u32) // VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT
+                        var efp: [32]u8; gpu_zero(&efp[0], 32)
+                        gpu_wr32(&efp[0], 0, 1000112001u32)
+                        fn_efp(chosen_phys, &efi[0], &efp[0])
+                        if (gpu_rd32(&efp[0], 24) & 1u32) != 0u32 { st.vk_has_sync_fd_fence = true }
+                    }
+                }
+                if has_ext_sem_fd {
+                    en_exts[en_ext_cnt] = "VK_KHR_external_semaphore_fd"; en_ext_cnt += 1u32
+                    let p_esp = fn_gipa(inst, "vkGetPhysicalDeviceExternalSemaphoreProperties")
+                    if p_esp != null {
+                        let fn_esp = p_esp as extern fn(u64, *const u8, *u8)
+                        var esi: [24]u8; gpu_zero(&esi[0], 24)
+                        gpu_wr32(&esi[0], 0, 1000076000u32)
+                        gpu_wr32(&esi[0], 16, 16u32) // VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT
+                        var esp: [32]u8; gpu_zero(&esp[0], 32)
+                        gpu_wr32(&esp[0], 0, 1000076001u32)
+                        fn_esp(chosen_phys, &esi[0], &esp[0])
+                        if (gpu_rd32(&esp[0], 24) & 2u32) != 0u32 { st.vk_has_sync_fd_sem = true }
+                        if has_timeline != 0 {
+                            var stci: [32]u8; gpu_zero(&stci[0], 32)
+                            gpu_wr32(&stci[0], 0, 1000207002u32)
+                            gpu_wr32(&stci[0], 16, 1u32) // VK_SEMAPHORE_TYPE_TIMELINE
+                            gpu_zero(&esi[0], 24)
+                            gpu_wr32(&esi[0], 0, 1000076000u32)
+                            gpu_wr64(&esi[0], 8, (&stci[0]) as u64)
+                            gpu_wr32(&esi[0], 16, 1u32) // VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+                            gpu_zero(&esp[0], 32)
+                            gpu_wr32(&esp[0], 0, 1000076001u32)
+                            fn_esp(chosen_phys, &esi[0], &esp[0])
+                            if (gpu_rd32(&esp[0], 24) & 2u32) != 0u32 {
+                                caps_hi = caps_hi | GPU_CAP_HI_GFX_EXTERNAL_TIMELINE
+                            }
+                        }
+                    }
+                }
+                if has_ext_fence_fd && has_ext_sem_fd && st.vk_has_sync_fd_fence && st.vk_has_sync_fd_sem {
+                    caps_hi = caps_hi | GPU_CAP_HI_GFX_SYNC_FD
+                }
+            }
         }
         if dbg {
             let pc16_on = (caps_lo & GPU_CAP_LO_PUSH_CONST_16BIT) != 0u64
@@ -3209,7 +3490,7 @@ fn gpu_vk_init_candidate(
     gpu_zero(&qprio_ci[0], 24)
     var use_qprio = false
     if req_qprio != 0u32 && (chosen_api >= 14 || has_ext_gprio_khr || has_ext_gprio_ext) {
-        if chosen_api < 14 && en_ext_cnt < 16u32 {
+        if chosen_api < 14 && en_ext_cnt < 48u32 {
             if has_ext_gprio_khr { en_exts[en_ext_cnt] = "VK_KHR_global_priority"; en_ext_cnt += 1u32 }
             else { en_exts[en_ext_cnt] = "VK_EXT_global_priority"; en_ext_cnt += 1u32 }
         }
@@ -3307,6 +3588,12 @@ fn gpu_vk_init_candidate(
     st.lim_grid_x = gpu_rd32(&cprops[0], 516)
     st.lim_grid_y = gpu_rd32(&cprops[0], 520)
     st.lim_grid_z = gpu_rd32(&cprops[0], 524)
+    st.vk_max_image_2d = gpu_rd32(&cprops[0], 300)
+    st.vk_max_mem_allocs = gpu_rd32(&cprops[0], 332)
+    st.vk_buf_img_gran = gpu_rd64(&cprops[0], 344)
+    gpu_memcpy(&st.vk_dev_name[0], &cprops[20], 256)
+    st.vk_dev_name[255] = 0u8
+    gpu_memcpy(&st.vk_mem_props[0], &mprops[0], 520)
     var ni: i64 = 0
     while ni < 63 && cprops[20 + ni] != 0u8 { vinf.name[ni] = cprops[20 + ni]; ni += 1 }
     gpu_memcpy(&vinf.arch[0], "spirv", 6)
@@ -6469,10 +6756,8 @@ fn gpu_queue(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
 // A hardware wait alone never publishes a host download or observes a trap.
 // This also applies to hardware that only supports synchronous copies.
 @allow(mem_all)
-fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
+fn gpu_hw_wait_timeout(st: *GpuRtState, s: *GpuSubmission, timeout_ns: u64, return_pending: bool) -> i64 {
     if st.backend == GPU_BACKEND_VULKAN {
-        var budget = GPU_TIMEOUT_NS
-        if poll { budget = 0u64 }
         var rc: i32
         if st.streams[s.stream].sem != 0u64 {
             var val = s.ticket & GPU_SEQ_MASK
@@ -6482,13 +6767,14 @@ fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
             gpu_wr64(&wi[0], 24, (&st.streams[s.stream].sem) as u64)
             gpu_wr64(&wi[0], 32, (&val) as u64)
             let wait = st.vk_WaitSemaphores as extern fn(u64, *const u8, u64) -> i32
-            rc = wait(st.vk_dev, &wi[0], budget)
+            rc = wait(st.vk_dev, &wi[0], timeout_ns)
         } else {
             let wait = st.vk_WaitForFences as extern fn(u64, u32, *const u64, u32, u64) -> i32
-            rc = wait(st.vk_dev, 1u32, &s.fence, 1u32, budget)
+            rc = wait(st.vk_dev, 1u32, &s.fence, 1u32, timeout_ns)
         }
         if rc == 0i32 { return GPU_OK }
-        if poll && rc == 2i32 { return GPU_PENDING }
+        if rc == -4i32 { st.vk_device_lost = true; return GPU_ERR_DEVICE_LOST }
+        if return_pending && rc == 2i32 { return GPU_PENDING }
         return GPU_ERR_LAUNCH
     }
     let start = os_clock_ns()
@@ -6520,20 +6806,36 @@ fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
                 return GPU_ERR_LAUNCH
             }
         } else {
-            if s.default_stream { return gpu_cuda_wait_stream(st, s, 0u64, poll) }
-            if s.whole { return gpu_cuda_wait_stream(st, s, st.streams[s.stream].native, poll) }
-            if !s.recorded { return GPU_OK }
-            return gpu_cuda_query(s, st.cu_EventQuery, s.event, poll, "cuEventQuery")
+            let single_poll = return_pending && timeout_ns == 0u64
+            var cr: i64
+            if s.default_stream { cr = gpu_cuda_wait_stream(st, s, 0u64, single_poll || return_pending) }
+            else if s.whole { cr = gpu_cuda_wait_stream(st, s, st.streams[s.stream].native, single_poll || return_pending) }
+            else if !s.recorded { return GPU_OK }
+            else { cr = gpu_cuda_query(s, st.cu_EventQuery, s.event, single_poll || return_pending, "cuEventQuery") }
+            if cr != GPU_PENDING { return cr }
         }
-        if poll { return GPU_PENDING }
-        if (os_clock_ns() - start) as u64 >= GPU_TIMEOUT_NS { return GPU_ERR_LAUNCH }
+        if timeout_ns == 0u64 {
+            if return_pending { return GPU_PENDING }
+            return GPU_ERR_LAUNCH
+        }
+        if (os_clock_ns() - start) as u64 >= timeout_ns {
+            if return_pending { return GPU_PENDING }
+            return GPU_ERR_LAUNCH
+        }
         @pause()
     }
 }
 
 @allow(mem_all)
-fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *const u8) -> i64 {
-    let rc = gpu_hw_wait(st, s, poll)
+fn gpu_hw_wait(st: *GpuRtState, s: *GpuSubmission, poll: bool) -> i64 {
+    var budget = GPU_TIMEOUT_NS
+    if poll { budget = 0u64 }
+    return gpu_hw_wait_timeout(st, s, budget, poll)
+}
+
+@allow(mem_all)
+fn gpu_check_submission_timeout(st: *GpuRtState, s: *GpuSubmission, timeout_ns: u64, return_pending: bool, by: *const u8) -> i64 {
+    let rc = gpu_hw_wait_timeout(st, s, timeout_ns, return_pending)
     if rc != GPU_OK { return rc }
     if s.readback && gpu_cuda_read_trap(st, s) != GPU_OK { return GPU_ERR_LAUNCH }
     if s.gfx_tail != null {
@@ -6578,10 +6880,20 @@ fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *con
 }
 
 @allow(mem_all)
+fn gpu_check_submission(st: *GpuRtState, s: *GpuSubmission, poll: bool, by: *const u8) -> i64 {
+    var budget = GPU_TIMEOUT_NS
+    if poll { budget = 0u64 }
+    return gpu_check_submission_timeout(st, s, budget, poll, by)
+}
+
+@allow(mem_all)
 fn gpu_release_submission(st: *GpuRtState, s: *GpuSubmission) {
     if s.host_dst != null { gpu_memcpy(s.host_dst, s.stg_ptr, s.nbytes) }
     st.streams[s.stream].observed = s.ticket & GPU_SEQ_MASK
     s.ticket = 0u64
+    if st.vk_gfx != null && (st.vk_gfx_on_retire as *void) != null {
+        st.vk_gfx_on_retire(st.vk_gfx, s.offset / GPU_TRAP_STRIDE)
+    }
 }
 
 @allow(mem_all)
@@ -6595,7 +6907,7 @@ fn gpu_retire(st: *GpuRtState, s: *GpuSubmission, by: *const u8) -> i64 {
 // publishing any host download. In particular a pending poll cannot partially
 // retire a prefix, which would make a subsequent gpu_free timing-dependent.
 @allow(mem_all)
-fn gpu_complete(st: *GpuRtState, limits: *const u64, poll: bool, by: *const u8) -> i64 {
+fn gpu_complete_timeout(st: *GpuRtState, limits: *const u64, timeout_ns: u64, return_pending: bool, by: *const u8) -> i64 {
     if st.slots == null { return GPU_OK }
     var batch: [GPU_ASYNC_SLOTS]*GpuSubmission
     var n: i64 = 0
@@ -6610,8 +6922,14 @@ fn gpu_complete(st: *GpuRtState, limits: *const u64, poll: bool, by: *const u8) 
         batch[j] = s
         n += 1
     }
+    let start = os_clock_ns()
     for i in 0..n {
-        let rc = gpu_check_submission(st, batch[i], poll, by)
+        var rem = timeout_ns
+        if timeout_ns != 0u64 && timeout_ns != ~0u64 {
+            let elapsed = (os_clock_ns() - start) as u64
+            if elapsed >= timeout_ns { rem = 0u64 } else { rem = timeout_ns - elapsed }
+        }
+        let rc = gpu_check_submission_timeout(st, batch[i], rem, return_pending, by)
         if rc != GPU_OK { return rc }
     }
     for i in 0..n { gpu_release_submission(st, batch[i]) }
@@ -6619,7 +6937,14 @@ fn gpu_complete(st: *GpuRtState, limits: *const u64, poll: bool, by: *const u8) 
 }
 
 @allow(mem_all)
-fn gpu_observe(st: *GpuRtState, ticket: u64, poll: bool, by: *const u8) -> i64 {
+fn gpu_complete(st: *GpuRtState, limits: *const u64, poll: bool, by: *const u8) -> i64 {
+    var budget = GPU_TIMEOUT_NS
+    if poll { budget = 0u64 }
+    return gpu_complete_timeout(st, limits, budget, poll, by)
+}
+
+@allow(mem_all)
+fn gpu_observe_timeout(st: *GpuRtState, ticket: u64, timeout_ns: u64, return_pending: bool, by: *const u8) -> i64 {
     if ticket == 0u64 { return GPU_OK }
     let id = (ticket >> 56) as i64
     let seq = ticket & GPU_SEQ_MASK
@@ -6627,7 +6952,14 @@ fn gpu_observe(st: *GpuRtState, ticket: u64, poll: bool, by: *const u8) -> i64 {
     if seq <= st.streams[id].observed { return GPU_OK }
     var limits: [GPU_STREAMS]u64
     limits[id] = seq
-    return gpu_complete(st, &limits[0], poll, by)
+    return gpu_complete_timeout(st, &limits[0], timeout_ns, return_pending, by)
+}
+
+@allow(mem_all)
+fn gpu_observe(st: *GpuRtState, ticket: u64, poll: bool, by: *const u8) -> i64 {
+    var budget = GPU_TIMEOUT_NS
+    if poll { budget = 0u64 }
+    return gpu_observe_timeout(st, ticket, budget, poll, by)
 }
 
 @allow(mem_all)
@@ -6758,6 +7090,10 @@ fn gpu_reserve(st: *GpuRtState, id: i64, by: *const u8, out: **GpuSubmission) ->
     s.compute_only = false
     s.present_wait = 0u64
     s.present_signal = 0u64
+    s.ext_wait_cnt = 0
+    s.ext_sig_cnt = 0
+    s.export_fence = 0u64
+    s.after_host = false
     s.trap = null as *u8
     s.bundle = null as *const u8
     s.cu_meta = null as *const u8
@@ -6849,6 +7185,12 @@ fn gpu_queue_create(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
 }
 
 @allow(mem_all)
+@must_use fn gpu_wait_timeout(@use_res("gpu_device") dev: *GpuDevice, ticket: u64, timeout_ns: u64) -> i64 {
+    if !gpu_is_valid(dev) { return GPU_ERR_INIT }
+    return gpu_observe_timeout(dev.state as *GpuRtState, ticket, timeout_ns, true, "gpu_wait_timeout")
+}
+
+@allow(mem_all)
 @must_use fn gpu_poll(@use_res("gpu_device") dev: *GpuDevice, ticket: u64) -> i64 {
     if !gpu_is_valid(dev) { return GPU_ERR_INIT }
     return gpu_observe(dev.state as *GpuRtState, ticket, true, "gpu_poll")
@@ -6872,7 +7214,8 @@ fn gpu_queue_create(@use_res("gpu_device") dev: *GpuDevice) -> GpuQueue {
 fn gpu_shutdown(@release_res("gpu_device") dev: *GpuDevice) {
     if dev == null || dev.state == null { return }
     let st = dev.state as *GpuRtState
-    if gpu_complete(st, null as *const u64, false, "gpu_shutdown") != GPU_OK {
+    let crc = gpu_complete(st, null as *const u64, false, "gpu_shutdown")
+    if crc != GPU_OK && crc != GPU_ERR_DEVICE_LOST {
         gpu_eprint("[ficsh-gpu] gpu_shutdown: pending work did not complete; retaining device resources\n")
         return
     }
