@@ -1020,13 +1020,35 @@ fn opt_spec_masked_check_once(fi: i64) -> i64 {
 }
 
 // Helper: unwrap single-def (or same-BB) Mov/Cast/Add/Sub chains to find a loop-invariant pointer base defined before h
+fn opt_spatial_is_inv_ptr(fi: i64, h: i64, v: i64) -> bool {
+    if v < 0 || g_lp_def[v] != 0 { return false }
+    if g_opt_def_cnt[v] == 0 || (g_opt_def_cnt[v] == 1 && g_opt_def_idx[v] < h) || g_mc_static[v] != 0 {
+        return type_is_ptr(opt_vreg_tid_in_fn(fi, v))
+    }
+    return false
+}
+
+fn opt_spatial_resolve_prov_base(fi: i64, h: i64, v_in: i64, k_in: i64) -> i64 {
+    var v = v_in
+    var cur_k = k_in
+    var hops: i64 = 0
+    while hops < 4 && v >= 0 {
+        if opt_spatial_is_inv_ptr(fi, h, v) { return v }
+        if g_lp_def[v] == 1 && g_mc_base[v] >= 0 && g_mc_off[v] >= 0 && cur_k > g_mc_off[v] {
+            cur_k = g_mc_off[v]
+            v = g_mc_base[v]
+            hops += 1
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
 fn opt_spatial_find_inv_base(fi: i64, start: i64, h: i64, v: i64, cur_k: i64, depth: i64) -> i64 {
     if v < 0 || depth > 4 { return -1 }
     if g_lp_def[v] == 0 {
-        if (g_opt_def_cnt[v] == 0 || (g_opt_def_cnt[v] == 1 && g_opt_def_idx[v] < h)) &&
-           type_is_ptr(opt_vreg_tid_in_fn(fi, v)) {
-            return v
-        }
+        if opt_spatial_is_inv_ptr(fi, h, v) { return v }
         return -1
     }
     var dk: i64 = -1
@@ -1209,6 +1231,20 @@ fn opt_spatial_check_hoist_once(fi: i64, out_base_sl_p: *i64) -> i64 {
     opt_ensure_hoist_cap(cnt)
     count_defs_and_uses(fi)
 
+    // Mark vregs defined in entry block 0 (or param homes): guaranteed live/defined at every loop preheader
+    opt_fill_i64(g_mc_static, vc, 0)
+    opt_mark_param_homes(fi, g_mc_static, 1)
+    k = 0
+    while k < cnt {
+        let ei = &g_ir[start + k]
+        let eop = ei.op
+        if eop == IROp.Label || eop == IROp.Jmp || eop == IROp.BrZ || eop == IROp.BrNZ || eop == IROp.Ret || eop == IROp.Switch {
+            break
+        }
+        if inst_has_vreg_dst(eop) && ei.dst >= 0 { g_mc_static[ei.dst] = 1 }
+        k += 1
+    }
+
     var max_ptrs: i64 = 3
     if g_target_arch == ARCH_AARCH64 { max_ptrs = 4 }
 
@@ -1233,17 +1269,22 @@ fn opt_spatial_check_hoist_once(fi: i64, out_base_sl_p: *i64) -> i64 {
 
         // Verify single-entry loop & track freeing/allocating calls / atomics / stack-obj mutations
         var v: i64 = 0
-        while v < vc { g_lp_def[v] = 0; v += 1 }
+        while v < vc { g_lp_def[v] = 0; g_mc_base[v] = -1; g_mc_off[v] = -1; v += 1 }
         var ok_loop: bool = true
         var loop_may_alloc: bool = false
         var loop_may_free: bool = false
         var loop_has_call: bool = false
         var chk_in_loop: i64 = 0
+        var hdr_end: i64 = -1
         k = h
         while k <= be {
             let inst = &g_ir[start + k]
             let op = inst.op
-            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_lp_def[inst.dst] = 1 }
+            if inst_has_vreg_dst(op) && inst.dst >= 0 { g_lp_def[inst.dst] += 1 }
+            if k > h && hdr_end < 0 &&
+               (op == IROp.Label || op == IROp.Jmp || op == IROp.BrZ || op == IROp.BrNZ || op == IROp.Ret || op == IROp.Switch) {
+                hdr_end = k
+            }
             if k > h && k < be {
                 if op == IROp.Label {
                     let il = inst.dst
@@ -1286,6 +1327,21 @@ fn opt_spatial_check_hoist_once(fi: i64, out_base_sl_p: *i64) -> i64 {
         }
         if !ok_loop || chk_in_loop == 0 { h += 1; continue }
 
+        // Record single-def value-equal pointer copies (`v = mov/cast u`) in the loop header block
+        // (strictly dominating every later instruction k > def_k in [h..be]).
+        if hdr_end < 0 { hdr_end = be }
+        k = h + 1
+        while k < hdr_end {
+            let hi = &g_ir[start + k]
+            let hop = hi.op
+            if (hop == IROp.Mov || (hop == IROp.Cast && type_is_ptr(hi.tid) && type_is_ptr(hi.imm))) &&
+               hi.dst >= 0 && hi.a >= 0 && g_lp_def[hi.dst] == 1 {
+                g_mc_base[hi.dst] = hi.a
+                g_mc_off[hi.dst]  = k
+            }
+            k += 1
+        }
+
         // Collect candidate loop-invariant base pointers across checks in (h .. be)
         var c_base:     [12]i64
         var c_cnt:      [12]i64
@@ -1311,8 +1367,11 @@ fn opt_spatial_check_hoist_once(fi: i64, out_base_sl_p: *i64) -> i64 {
                     if inst.a >= 0 && inst.b >= 0 {
                         if g_lp_def[inst.a] == 0 && (g_opt_def_cnt[inst.a] != 1 || g_opt_def_idx[inst.a] < h) {
                             bp = inst.a
-                        } else if inst.a == inst.b {
-                            bp = opt_spatial_find_inv_base(fi, start, h, inst.a, k, 0)
+                        } else {
+                            bp = opt_spatial_resolve_prov_base(fi, h, inst.a, k)
+                            if bp < 0 && inst.a == inst.b {
+                                bp = opt_spatial_find_inv_base(fi, start, h, inst.a, k, 0)
+                            }
                         }
                     }
                 } else if inst.a >= 0 {
