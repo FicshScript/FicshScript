@@ -627,13 +627,27 @@ fn ma_update_released_aliases(av: i64, aid: i64, ahas_m: bool, aid_cnt: i64,
                                scnt: i64, hf_cnt: i64, nw: i64, line: i64,
                                a_role: i64, a_may: i64) {
     if ahas_m {
+        let single_a = ma_mask_is_any_singleton(g_ma_vreg_mask, av, nw)
+        let strong = (a_may == 0) && single_a && aid >= 0 && aid < aid_cnt
+        let av_sl = g_ma_vreg_sslot[av]
+        let av_is_sl = (g_ma_vreg_is_lea[av] == 0 && av_sl >= 0 && av_sl < scnt)
+        var def_live: i64 = 0
         var lim = aid_cnt
         if lim > 255 { lim = 255 }
+        if !strong {
+            var ma0: i64 = 0
+            while ma0 < lim {
+                if ma_mask_has_bit(g_ma_vreg_mask, av, ma0) && g_ma_cur_st[ma0] == MA_ALIVE {
+                    def_live += 1
+                }
+                ma0 += 1
+            }
+        }
         var ma: i64 = 0
         while ma < lim {
             if ma_mask_has_bit(g_ma_vreg_mask, av, ma) {
-                if a_may == 0 { g_ma_cur_st[ma] = MA_FREED }
-                else          { g_ma_cur_st[ma] = g_ma_cur_st[ma] | MA_FREED }
+                if strong || (a_may == 0 && def_live == 0) { g_ma_cur_st[ma] = MA_FREED }
+                else                                       { g_ma_cur_st[ma] = g_ma_cur_st[ma] | MA_FREED }
                 if g_ma_aid_free_line[ma] == 0 { g_ma_aid_free_line[ma] = line }
             }
             ma += 1
@@ -641,7 +655,8 @@ fn ma_update_released_aliases(av: i64, aid: i64, ahas_m: bool, aid_cnt: i64,
         var ss: i64 = 0
         while ss < scnt {
             if ma_mask_intersects(g_ma_cur_smask, ss, g_ma_vreg_mask, av, nw) {
-                if a_may == 0 && ma_mask_is_subset(g_ma_cur_smask, ss, g_ma_vreg_mask, av, nw) {
+                if (strong || (a_may == 0 && av_is_sl && ss == av_sl)) &&
+                   ma_mask_is_subset(g_ma_cur_smask, ss, g_ma_vreg_mask, av, nw) {
                     g_ma_cur_sst[ss] = MA_FREED
                 } else {
                     g_ma_cur_sst[ss] = g_ma_cur_sst[ss] | MA_FREED
@@ -652,13 +667,13 @@ fn ma_update_released_aliases(av: i64, aid: i64, ahas_m: bool, aid_cnt: i64,
         var hi: i64 = 0
         while hi < hf_cnt {
             if ma_mask_intersects(&g_ma_cur_hf_mask[0], hi, g_ma_vreg_mask, av, nw) {
-                if a_may == 0 && ma_mask_is_subset(&g_ma_cur_hf_mask[0], hi, g_ma_vreg_mask, av, nw) {
+                if strong && ma_mask_is_subset(&g_ma_cur_hf_mask[0], hi, g_ma_vreg_mask, av, nw) {
                     g_ma_cur_hf_st[hi] = MA_FREED
                 } else {
                     g_ma_cur_hf_st[hi] = g_ma_cur_hf_st[hi] | MA_FREED
                 }
             }
-            if a_role == AllocRole.Free && a_may == 0 && g_ma_hf_kind[hi] == MA_HF_HEAP &&
+            if a_role == AllocRole.Free && strong && g_ma_hf_kind[hi] == MA_HF_HEAP &&
                g_ma_hf_id[hi] >= 0 && ma_mask_has_bit(g_ma_vreg_mask, av, g_ma_hf_id[hi]) {
                 g_ma_cur_hf_aid[hi] = -1
                 ma_mask_zero(&g_ma_cur_hf_mask[0], hi)
@@ -1414,8 +1429,16 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
 
             if a_role == AllocRole.Free || a_role == AllocRole.Realloc {
                 // Catch freeing stack/global/rodata/fn address at compile time
+                // Only emit a hard error when no heap/param/null/unknown origin is also possible on another path.
                 if phase == 1 && (g_ma_vreg_loc[av] & (MA_LOC_STACK | MA_LOC_STATIC)) != 0 {
-                    audit_diag(fi, MA_CAT_DFREE, true, inst.line, "freeing non-heap (stack or static) pointer", 0)
+                    let maybe_heap = aid >= 0 || ahas_m ||
+                                     (g_ma_vreg_loc[av] & (MA_LOC_PARAM_PTR | MA_LOC_PTR_INT)) != 0 ||
+                                     (g_ma_vreg_null[av] & MA_NULL_YES) != 0 || g_ma_vreg_null[av] == MA_NULL_NONE
+                    if !maybe_heap {
+                        audit_diag(fi, MA_CAT_DFREE, true, inst.line, "freeing non-heap (stack or static) pointer", 0)
+                    } else {
+                        audit_diag(fi, MA_CAT_DFREE, false, inst.line, "potentially freeing non-heap (stack or static) pointer on some path", 0)
+                    }
                 }
                 // Check allocator domain mismatch (e.g. heap_free(malloc(...)) or heap_free(os_mmap(...)))
                 if phase == 1 && aid >= 0 && aid < aid_cnt && a_dom != 0 &&
@@ -1427,11 +1450,16 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                 let ost = g_ma_vreg_off_st[av]
                 var is_interior_err: bool = false
                 if ost == MA_OFF_NONZERO {
-                    is_interior_err = true
-                    if phase == 1 {
-                        audit_diag(fi, MA_CAT_INTERIOR, true, inst.line, "freeing interior pointer (non-zero offset from allocation base)", ma_vreg_ref_free_line(av, aid_cnt))
+                    let known_base = aid >= 0 || ahas_m || (g_ma_vreg_loc[av] & (MA_LOC_STACK | MA_LOC_STATIC)) != 0
+                    if known_base {
+                        is_interior_err = true
+                        if phase == 1 {
+                            audit_diag(fi, MA_CAT_INTERIOR, true, inst.line, "freeing interior pointer (non-zero offset from allocation base)", ma_vreg_ref_free_line(av, aid_cnt))
+                        }
+                        if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_free[aid] = 2 }
+                    } else if phase == 1 {
+                        audit_diag(fi, MA_CAT_INTERIOR, false, inst.line, "potentially freeing interior/displaced pointer", 0)
                     }
-                    if aid >= 0 && aid < aid_cnt { g_ma_aid_bad_free[aid] = 2 }
                 } else if ost == MA_OFF_MAYBE {
                     if phase == 1 {
                         audit_diag(fi, MA_CAT_INTERIOR, false, inst.line, "potentially freeing interior/displaced pointer", 0)
