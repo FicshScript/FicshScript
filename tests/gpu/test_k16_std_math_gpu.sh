@@ -309,7 +309,7 @@ for backend, tgt in (("amd", "gfx1101"), ("amd", "gfx942"), ("nvidia", "sm_89"))
             assert math.isnan(ga64[i])
         assert_f64_near(gs64[i], float("nan") if math.isnan(x) or math.isinf(x) else math.sin(x), f"{tgt} sin64[{i}]")
         assert_f64_near(gc64[i], float("nan") if math.isnan(x) or math.isinf(x) else math.cos(x), f"{tgt} cos64[{i}]")
-        assert_f64_near(gflr[i], x if math.isnan(x) or math.isinf(x) else math.floor(x), f"{tgt} floor64[{i}]")
+        assert_f64_near(gflr[i], x if math.isnan(x) or math.isinf(x) or x == 0 else math.floor(x), f"{tgt} floor64[{i}]")
         y = IN32[i]
         if not math.isnan(y):
             assert ga32[i] == f_u32(math.fabs(y)), f"{tgt} abs32[{i}]"
