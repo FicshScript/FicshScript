@@ -600,6 +600,285 @@ fn gpu_str_try_wrap_sel_as_loop(
     return true
 }
 
+// The working copies of the tables per vreg that the passes below extend
+fn gpu_str_new_vreg(cur_div_p: **i64, cur_vtid_p: **i64, vc_cap_p: *i64, next_vreg_p: *i64, d: i64, tid: i64) -> i64 {
+    let v = next_vreg_p[0]
+    next_vreg_p[0] = v + 1
+    if v >= vc_cap_p[0] {
+        let old_cap = vc_cap_p[0]
+        var cap = old_cap
+        cur_div_p[0]  = mmap_grow_buf(cur_div_p[0] as *u8, old_cap, sizeof(i64), v + 1, &cap) as *i64
+        cur_vtid_p[0] = mmap_grow_buf(cur_vtid_p[0] as *u8, old_cap, sizeof(i64), v + 1, vc_cap_p) as *i64
+    }
+    (cur_div_p[0])[v] = d
+    (cur_vtid_p[0])[v] = tid
+    return v
+}
+
+struct ExitEdge {
+    from: i64,
+    to: i64,        // block
+    dest: i64,      // index of `to` among the distinct targets
+    lbl: i64,       // label of the block that takes the place of the edge, or -1
+    pred: i64,      // label of the block that enters the new merge block for this edge
+}
+
+struct ExitPhi {
+    old_k: i64,     // the phi in the target, relative to the start of the function
+    dest: i64,
+    zero: i64,
+    dst: i64,
+    args: i64,
+}
+
+// Marks the blocks of loop `hdr` and of the break arms that belong to one exit only. Returns the number of edges that leave them,
+// without those to the kernel return, or 0 if all these edges lead to the merge block `m_bb`.
+fn gpu_str_mark_loop_body(hdr: i64, m_bb: i64, ret_lbl: i64, body: *u8) -> i64 {
+    for r in g_gcfg_rpo_pos[hdr]..g_gcfg_rpo_cnt {
+        let b = g_gcfg_rpo[r]
+        if b == hdr { body[b] = 1u8; continue }
+        let d = g_gcfg_idom[b]
+        if b == m_bb || d < 0 || body[d] == 0u8 { continue }
+        if !gpu_bb_in_loop(b, hdr) && gpu_bb_in_loop(d, hdr) {
+            // Several exits of the loop lead to this block
+            var from: i64 = 0
+            for pi in 0..g_gcfg_pred_cnt[b] {
+                if !gpu_cfg_dom(b, g_gcfg_pred_from[g_gcfg_pred_off[b] + pi]) { from += 1 }
+            }
+            if from > 1 { continue }
+        }
+        body[b] = 1u8
+    }
+    var needed = false
+    var edge_cnt: i64 = 0
+    for r in g_gcfg_rpo_pos[hdr]..g_gcfg_rpo_cnt {
+        let p = g_gcfg_rpo[r]
+        if body[p] == 0u8 { continue }
+        for si in 0..g_gcfg_succ_cnt[p] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[p] + si]
+            if body[s] != 0u8 || g_gcfg_bb_lbl[s] == ret_lbl { continue }
+            edge_cnt += 1
+            if s != m_bb { needed = true }
+        }
+    }
+    if !needed { return 0 }
+    return edge_cnt
+}
+
+// All paths out of a structured loop pass its merge block. A loop whose exits lead to several places, such as an early return of
+// an inlined function next to the normal end of the loop, or whose breaks share an arm, has no such block. This makes one: every
+// edge out of the loop and of its break arms goes to a new block, whose phis carry the values for all targets and tell which
+// target to branch to. Returns false if the exits need no such block.
+fn gpu_str_join_loop_exits(fi: i64, hdr: i64, m_bb: i64, ret_lbl: i64, cur_div_p: **i64, cur_vtid_p: **i64,
+                           vc_cap_p: *i64, next_vreg_p: *i64, sw_buf_p: **i64, sw_cap_p: *i64) -> bool {
+    let bb_cnt = g_gcfg_bb_cnt
+    let body = mmap_alloc_buf(bb_cnt, sizeof(u8))
+    let edge_cnt = gpu_str_mark_loop_body(hdr, m_bb, ret_lbl, body)
+    if edge_cnt == 0 {
+        sys_munmap(body, align_up(bb_cnt * sizeof(u8), 4096))
+        return false
+    }
+
+    let start = g_funcs[fi].ir_start
+    let edges = mmap_alloc_buf(edge_cnt, sizeof(ExitEdge)) as *ExitEdge
+    let dests = mmap_alloc_buf(edge_cnt, sizeof(i64)) as *i64
+    var dest_cnt: i64 = 0
+    var exit_div = DIV_CONST
+    var n: i64 = 0
+    for p in 0..bb_cnt {
+        if body[p] == 0u8 { continue }
+        if g_gcfg_succ_cnt[p] >= 2 {
+            let c = gpu_div_branch_cond_vreg(&g_ir[start + g_gcfg_bb_end[p] - 1])
+            if c >= 0 && c < next_vreg_p[0] { exit_div = gpu_div_join(exit_div, (cur_div_p[0])[c]) }
+        }
+        for si in 0..g_gcfg_succ_cnt[p] {
+            let s = g_gcfg_succ_to[g_gcfg_succ_off[p] + si]
+            if body[s] != 0u8 || g_gcfg_bb_lbl[s] == ret_lbl { continue }
+            var d: i64 = 0
+            while d < dest_cnt && dests[d] != s { d += 1 }
+            if d == dest_cnt { dests[d] = s; dest_cnt += 1 }
+            edges[n].from = p
+            edges[n].to = s
+            edges[n].dest = d
+            n += 1
+        }
+    }
+    sys_munmap(body, align_up(bb_cnt * sizeof(u8), 4096))
+    var phi_cnt: i64 = 0
+    for d in 0..dest_cnt {
+        for k in g_gcfg_bb_start[dests[d]]..g_gcfg_bb_end[dests[d]] {
+            if g_ir[start + k].op == IROp.GpuPhi { phi_cnt += 1 }
+        }
+    }
+    if dest_cnt < 2 {
+        sys_munmap(edges as *u8, align_up(edge_cnt * sizeof(ExitEdge), 4096))
+        sys_munmap(dests as *u8, align_up(edge_cnt * sizeof(i64), 4096))
+        return false
+    }
+
+    // One label per edge, then one per target: the block that decides whether to go there. A `continue` of a loop around this
+    // one gets a block of its own, because the block that ends an iteration must not end in a conditional branch.
+    let edge_lbl = g_funcs[fi].label_count
+    let pick_lbl = edge_lbl + edge_cnt
+    let cont_lbl = pick_lbl + dest_cnt
+    g_funcs[fi].label_count = cont_lbl + dest_cnt
+    for e in 0..edge_cnt {
+        let ed = &edges[e]
+        ed.lbl = edge_lbl + e
+        ed.pred = ed.lbl
+        // The test of the loop header leads directly to the merge block
+        let term = &g_ir[start + g_gcfg_bb_end[ed.from] - 1]
+        if ed.from == hdr && g_gcfg_succ_cnt[hdr] == 2 && g_gcfg_lbl_bb[term.imm] == ed.to &&
+           (term.op == IROp.BrZ || term.op == IROp.BrNZ || term.op == IROp.GpuBrUniform) {
+            ed.lbl = -1
+            ed.pred = g_gcfg_bb_lbl[hdr]
+        }
+    }
+    let v_true = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, DIV_CONST, TID_BOOL)
+    let v_false = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, DIV_CONST, TID_BOOL)
+    let flags = next_vreg_p[0]
+    let flag_args = gpu_phi_arg_alloc((dest_cnt - 1) * edge_cnt)
+    for d in 0..dest_cnt - 1 {
+        let _flag = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, exit_div, TID_BOOL)
+        for e in 0..edge_cnt {
+            let pa = &g_gpu_phi_args[flag_args + d * edge_cnt + e]
+            pa.pred_lbl = edges[e].pred
+            pa.val_vreg = v_false
+            if edges[e].dest == d { pa.val_vreg = v_true }
+        }
+    }
+
+    // Move the values of the exit edges from the phis of the targets into phis of the new block
+    let phis = mmap_alloc_buf(phi_cnt + 1, sizeof(ExitPhi)) as *ExitPhi
+    n = 0
+    for d in 0..dest_cnt {
+        for k in g_gcfg_bb_start[dests[d]]..g_gcfg_bb_end[dests[d]] {
+            if g_ir[start + k].op != IROp.GpuPhi { continue }
+            let tid = g_ir[start + k].tid
+            let old_args = g_ir[start + k].imm
+            let old_cnt = g_ir[start + k].aux
+            let x = &phis[n]
+            n += 1
+            x.old_k = k
+            x.dest = d
+            if type_is_simd(tid) {
+                let _elem = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, DIV_CONST, simd_elem_tid(tid))
+            }
+            x.zero = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, DIV_CONST, tid)
+            x.args = gpu_phi_arg_alloc(edge_cnt)
+            let kept = gpu_phi_arg_alloc(old_cnt + 1)
+            var kept_cnt: i64 = 0
+            var dv = gpu_div_join(exit_div, (cur_div_p[0])[g_ir[start + k].dst])
+            for e in 0..edge_cnt {
+                g_gpu_phi_args[x.args + e].pred_lbl = edges[e].pred
+                g_gpu_phi_args[x.args + e].val_vreg = x.zero
+            }
+            for a in 0..old_cnt {
+                let pa = g_gpu_phi_args[old_args + a]
+                var on: i64 = -1
+                for e in 0..edge_cnt {
+                    if edges[e].dest == d && g_gcfg_bb_lbl[edges[e].from] == pa.pred_lbl { on = e }
+                }
+                if on < 0 {
+                    g_gpu_phi_args[kept + kept_cnt] = pa
+                    kept_cnt += 1
+                } else {
+                    g_gpu_phi_args[x.args + on].val_vreg = pa.val_vreg
+                    dv = gpu_div_join(dv, (cur_div_p[0])[pa.val_vreg])
+                }
+            }
+            x.dst = gpu_str_new_vreg(cur_div_p, cur_vtid_p, vc_cap_p, next_vreg_p, dv, tid)
+            g_gpu_phi_args[kept + kept_cnt].pred_lbl = pick_lbl + d
+            if gpu_cfg_dom(dests[d], hdr) { g_gpu_phi_args[kept + kept_cnt].pred_lbl = cont_lbl + d }
+            g_gpu_phi_args[kept + kept_cnt].val_vreg = x.dst
+            g_ir[start + k].imm = kept
+            g_ir[start + k].aux = kept_cnt + 1
+        }
+    }
+
+    // Redirect the edges. A branch falls through to the next block, so the block for such an edge follows the branch.
+    for e in 0..edge_cnt {
+        let ed = &edges[e]
+        var term = g_ir[start + g_gcfg_bb_end[ed.from] - 1]
+        var to = ed.lbl
+        if to < 0 { to = pick_lbl }
+        gpu_str_rewrite_term_target(&term, g_gcfg_bb_lbl[ed.to], to, sw_buf_p, sw_cap_p)
+        g_ir[start + g_gcfg_bb_end[ed.from] - 1] = term
+    }
+    let new_start = g_ir_cnt
+    for b in 0..bb_cnt {
+        let last = g_gcfg_bb_end[b] - 1
+        for k in g_gcfg_bb_start[b]..last + 1 {
+            if b == 0 && k == last {
+                ir_emit(IROp.ConstI, v_true, -1, -1, 1, TID_BOOL)
+                ir_emit(IROp.ConstI, v_false, -1, -1, 0, TID_BOOL)
+                for x in 0..phi_cnt { gpu_str_emit_zero(phis[x].zero, g_ir[start + phis[x].old_k].tid) }
+            }
+            var inst = g_ir[start + k]
+            ir_emit_copy(&inst)
+        }
+        for e in 0..edge_cnt {
+            if edges[e].from == b && edges[e].to == b + 1 && edges[e].lbl >= 0 && g_ir[start + last].op != IROp.Jmp {
+                ir_emit(IROp.Label, edges[e].lbl, -1, -1, 0, TID_VOID)
+                ir_emit(IROp.Jmp, -1, -1, -1, pick_lbl, TID_VOID)
+                edges[e].lbl = -1
+            }
+        }
+    }
+    for e in 0..edge_cnt {
+        if edges[e].lbl < 0 { continue }
+        ir_emit(IROp.Label, edges[e].lbl, -1, -1, 0, TID_VOID)
+        ir_emit(IROp.Jmp, -1, -1, -1, pick_lbl, TID_VOID)
+    }
+    for d in 0..dest_cnt {
+        ir_emit(IROp.Label, pick_lbl + d, -1, -1, 0, TID_VOID)
+        if d == 0 {
+            for f in 0..dest_cnt - 1 {
+                let ph = ir_emit(IROp.GpuPhi, flags + f, -1, -1, flag_args + f * edge_cnt, TID_BOOL)
+                g_ir[ph].aux = edge_cnt
+            }
+            for x in 0..phi_cnt {
+                let ph = ir_emit(IROp.GpuPhi, phis[x].dst, -1, -1, phis[x].args, g_ir[start + phis[x].old_k].tid)
+                g_ir[ph].aux = edge_cnt
+            }
+        }
+        let is_cont = gpu_cfg_dom(dests[d], hdr)
+        var to = g_gcfg_bb_lbl[dests[d]]
+        if is_cont { to = cont_lbl + d }
+        if d == dest_cnt - 1 {
+            ir_emit(IROp.Jmp, -1, -1, -1, to, TID_VOID)
+        } else if exit_div <= DIV_SG_UNIFORM {
+            let br = ir_emit(IROp.GpuBrUniform, -1, flags + d, -1, to, TID_VOID)
+            g_ir[br].aux = GPU_BRU_NZ
+        } else {
+            ir_emit(IROp.BrNZ, -1, flags + d, -1, to, TID_VOID)
+        }
+    }
+    for d in 0..dest_cnt {
+        if !gpu_cfg_dom(dests[d], hdr) { continue }
+        ir_emit(IROp.Label, cont_lbl + d, -1, -1, 0, TID_VOID)
+        ir_emit(IROp.Jmp, -1, -1, -1, g_gcfg_bb_lbl[dests[d]], TID_VOID)
+    }
+    g_funcs[fi].vreg_count = next_vreg_p[0]
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+    sys_munmap(phis as *u8, align_up((phi_cnt + 1) * sizeof(ExitPhi), 4096))
+    sys_munmap(edges as *u8, align_up(edge_cnt * sizeof(ExitEdge), 4096))
+    sys_munmap(dests as *u8, align_up(edge_cnt * sizeof(i64), 4096))
+    return true
+}
+
+// A zero of type `tid` in vreg v. A vector is a splat of the scalar in vreg v - 1.
+fn gpu_str_emit_zero(v: i64, tid: i64) {
+    var z = v
+    var elem = tid
+    if type_is_simd(tid) { z = v - 1; elem = simd_elem_tid(tid) }
+    var op = IROp.ConstI
+    if type_is_float(elem) { op = IROp.ConstF }
+    ir_emit(op, z, -1, -1, 0, elem)
+    if type_is_simd(tid) { ir_emit(IROp.VSplat, v, z, -1, 0, tid) }
+}
+
 fn gpu_str_normalize_single_exit(fi: i64) -> i64 {
     gpu_cfg_build(fi)
     let bb_cnt = g_gcfg_bb_cnt
@@ -1022,6 +1301,21 @@ fn gpu_structurize_fn(fi: i64) {
                     if cont_bb != b { used_merge[cont_bb] = 1u8 }
                     r += 1
                     continue
+                }
+                if gpu_str_join_loop_exits(fi, b, m_bb, ret_lbl, &cur_div, &cur_vtid, &vc_cap, &next_vreg, &sw_buf, &sw_cap) {
+                    did_split = true
+                    break
+                }
+                if g_gcfg_succ_cnt[b] >= 2 {
+                    var tests = false
+                    for si in 0..g_gcfg_succ_cnt[b] {
+                        if g_gcfg_succ_to[g_gcfg_succ_off[b] + si] == m_bb { tests = true }
+                    }
+                    if !tests {
+                        gpu_str_split_header_branch(fi, b)
+                        did_split = true
+                        break
+                    }
                 }
                 if used_merge[m_bb] != 0u8 {
                     let mpreds = mmap_alloc_buf(g_gcfg_pred_cnt[m_bb] + 1, sizeof(i64)) as *i64
