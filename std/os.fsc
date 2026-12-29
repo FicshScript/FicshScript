@@ -88,6 +88,9 @@ when os == "windows" {
 
     @link_name("GetSystemInfo")
     extern "kernel32.dll" fn win_OsGetSystemInfo(info: *u8)
+
+    @link_name("GetLastError")
+    extern "kernel32.dll" fn win_GetLastError() -> u32
 } else when os == "android" {
     // --- Android Bionic libc.so page-size extern ---
     @link_name("getpagesize")
@@ -127,15 +130,24 @@ when os == "windows" {
 
     @link_name("nanosleep")
     extern "libSystem.B.dylib" fn mac_nanosleep(req: *Timespec, rem: *Timespec) -> i32
+
+    @link_name("__error")
+    extern "libSystem.B.dylib" fn mac_errno() -> *i32
 }
 
 @must_use fn os_read(@use_res("fd") fd: i64, @writes(len) buf: *u8, len: i64) -> i64 {
+    if len < 0 { return -1 }
     var n: i64 = 0
     when os == "windows" {
         var h: *void = fd as *void
         if fd == OS_STDIN { h = win_GetStdHandle(-10i32) }
+        var chunk = len
+        if chunk > 0x7FFFFFFF { chunk = 0x7FFFFFFF }
         var rd: u32 = 0
-        if win_ReadFile(h, buf, len as u32, &rd, null) == 0 { return -1 }
+        if win_ReadFile(h, buf, chunk as u32, &rd, null) == 0 {
+            if win_GetLastError() == 109u32 { return 0 } // ERROR_BROKEN_PIPE = EOF
+            return -1
+        }
         n = rd as i64
     } else when os == "macos" {
         n = mac_read(fd as i32, buf, len as u64)
@@ -152,12 +164,15 @@ when os == "windows" {
 }
 
 @must_use fn os_write(@use_res("fd") fd: i64, @reads(len) buf: *const u8, len: i64) -> i64 {
+    if len < 0 { return -1 }
     when os == "windows" {
         var h: *void = fd as *void
         if fd == OS_STDOUT { h = win_GetStdHandle(-11i32) }
         else if fd == OS_STDERR { h = win_GetStdHandle(-12i32) }
+        var chunk = len
+        if chunk > 0x7FFFFFFF { chunk = 0x7FFFFFFF }
         var wr: u32 = 0
-        if win_WriteFile(h, buf, len as u32, &wr, null) == 0 { return -1 }
+        if win_WriteFile(h, buf, chunk as u32, &wr, null) == 0 { return -1 }
         return wr as i64
     } else when os == "macos" {
         return mac_write(fd as i32, buf, len as u64)
@@ -173,7 +188,7 @@ fn os_open(path: *const u8, flags: i64, mode: i64) -> @acquire_res("fd", fail="<
     when os == "windows" {
         let acc_mode = flags & 3
         var access: u32 = 0x80000000 // GENERIC_READ
-        if (flags & OS_O_APPEND) != 0 {
+        if (flags & OS_O_APPEND) != 0 && acc_mode != OS_O_RDONLY {
             if acc_mode == OS_O_RDWR {
                 access = (0x80000000 | 0x00000004) as u32 // GENERIC_READ | FILE_APPEND_DATA
             } else {
@@ -194,16 +209,17 @@ fn os_open(path: *const u8, flags: i64, mode: i64) -> @acquire_res("fd", fail="<
         } else if has_trunc {
             disp = 5u32 // TRUNCATE_EXISTING
         }
-        let h = win_CreateFileA(path, access, 3u32, null, disp, 0x80u32, null)
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE (7) matches POSIX unlink-while-open semantics.
+        let h = win_CreateFileA(path, access, 7u32, null, disp, 0x80u32, null)
         let hv = h as i64
         if hv == -1 || hv == 0 { return -1 }
         return hv
     } else when os == "macos" {
-        return mac_open(path, flags as i32, mode as i32) as i64
+        return mac_open(path, (flags as i32) | 0x1000000i32, mode as i32) as i64 // O_CLOEXEC
     } else when arch == "aarch64" {
-        return @syscall(56, -100, path, flags, mode) // openat(AT_FDCWD, ...)
+        return @syscall(56, -100, path, flags | 0x80000, mode) // openat(AT_FDCWD, ..., O_CLOEXEC)
     } else {
-        return @syscall(2, path, flags, mode)
+        return @syscall(2, path, flags | 0x80000, mode) // open(..., O_CLOEXEC)
     }
 }
 
@@ -241,8 +257,9 @@ fn os_mmap(len: i64) -> @alloc("mmap", len, zeroed) *u8 {
 
 fn os_munmap(@free("mmap") ptr: *u8, len: i64) -> i64 {
     when os == "windows" {
-        // MEM_RELEASE = 0x8000
-        return win_VirtualFree(ptr as *void, 0u64, 0x8000u32) as i64
+        // MEM_RELEASE = 0x8000; normalize Win32 BOOL to POSIX (0 ok, -1 error)
+        if win_VirtualFree(ptr as *void, 0u64, 0x8000u32) == 0 { return -1 }
+        return 0
     } else when os == "macos" {
         return mac_munmap(ptr as *void, len as u64) as i64
     } else when arch == "aarch64" {
@@ -254,9 +271,10 @@ fn os_munmap(@free("mmap") ptr: *u8, len: i64) -> i64 {
 
 @must_use fn os_mprotect_none(ptr: *u8, len: i64) -> i64 {
     when os == "windows" {
-        // PAGE_NOACCESS = 0x01
+        // PAGE_NOACCESS = 0x01; normalize Win32 BOOL to POSIX (0 ok, -1 error)
         var old: u32 = 0
-        return win_VirtualProtect(ptr as *void, len as u64, 1u32, &old) as i64
+        if win_VirtualProtect(ptr as *void, len as u64, 1u32, &old) == 0 { return -1 }
+        return 0
     } else when os == "macos" {
         return mac_mprotect(ptr as *void, len as u64, 0i32) as i64
     } else when arch == "aarch64" {
@@ -269,9 +287,10 @@ fn os_munmap(@free("mmap") ptr: *u8, len: i64) -> i64 {
 @allow(mem_all)
 @must_use fn os_mprotect_rw(ptr: *u8, len: i64) -> i64 {
     when os == "windows" {
-        // PAGE_READWRITE = 0x04
+        // PAGE_READWRITE = 0x04; normalize Win32 BOOL to POSIX (0 ok, -1 error)
         var old: u32 = 0
-        return win_VirtualProtect(ptr as *void, len as u64, 4u32, &old) as i64
+        if win_VirtualProtect(ptr as *void, len as u64, 4u32, &old) == 0 { return -1 }
+        return 0
     } else when os == "macos" {
         return mac_mprotect(ptr as *void, len as u64, OS_PROT_RW as i32) as i64
     } else when arch == "aarch64" {
@@ -362,7 +381,8 @@ fn os_munmap_aligned(base: *u8, size: i64, raw_base: *u8) -> i64 {
         var r = raw_base
         if r == null { r = base }
         if r == null { return 0 }
-        return win_VirtualFree(r as *void, 0u64, 0x8000u32) as i64
+        if win_VirtualFree(r as *void, 0u64, 0x8000u32) == 0 { return -1 }
+        return 0
     } else when os == "macos" {
         if base == null { return 0 }
         return mac_munmap(base as *void, size as u64) as i64
@@ -412,8 +432,17 @@ fn os_clock_ns() -> i64 {
         var freq: i64 = 1
         win_QPC(&cnt)
         win_QPF(&freq)
-        if freq <= 0 { return 0 }
-        return (cnt * 1000000) / (freq / 1000)
+        if freq <= 0 || cnt <= 0 { return 0 }
+        let sec = cnt / freq
+        let rem = (cnt % freq) as u64
+        let fu = freq as u64
+        var sub: u64 = 0u64
+        if fu <= 18000000000u64 {
+            sub = (rem * 1000000000u64) / fu
+        } else {
+            sub = rem / (fu / 1000000000u64)
+        }
+        return sec * 1000000000 + (sub as i64)
     } else when os == "macos" {
         var ts: Timespec
         mac_clock_gettime(OS_CLOCK_MONOTONIC as i32, &ts)
@@ -438,23 +467,49 @@ fn os_yield() {
 }
 
 fn os_sleep_ms(ms: i64) {
+    if ms < 0 { return }
     when os == "windows" {
-        win_Sleep(ms as u32)
+        if ms == 0 {
+            win_Sleep(0u32)
+            return
+        }
+        var left = ms
+        while left > 0 {
+            var chunk = left
+            if chunk > 0x7FFFFFFF { chunk = 0x7FFFFFFF }
+            win_Sleep(chunk as u32)
+            left -= chunk
+        }
     } else when os == "macos" {
         var req: Timespec
+        var rem: Timespec
         req.tv_sec = ms / 1000
         req.tv_nsec = (ms % 1000) * 1000000
-        mac_nanosleep(&req, null as *Timespec)
+        loop {
+            let r = mac_nanosleep(&req, &rem)
+            if r == 0i32 || mac_errno()[0] != 4i32 { break }
+            req = rem
+        }
     } else when arch == "aarch64" {
         var req: Timespec
+        var rem: Timespec
         req.tv_sec = ms / 1000
         req.tv_nsec = (ms % 1000) * 1000000
-        @syscall(101, &req, null)
+        loop {
+            let r = @syscall(101, &req, &rem)
+            if r != -4 { break }
+            req = rem
+        }
     } else {
         var req: Timespec
+        var rem: Timespec
         req.tv_sec = ms / 1000
         req.tv_nsec = (ms % 1000) * 1000000
-        @syscall(35, &req, null) // SYS_nanosleep
+        loop {
+            let r = @syscall(35, &req, &rem) // SYS_nanosleep
+            if r != -4 { break }
+            req = rem
+        }
     }
 }
 
