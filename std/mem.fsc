@@ -353,6 +353,14 @@ when threading == "multi" {
             q_cls: [64]u8,
             q_head: i32,
             q_cnt: i32,
+            // Owner-only lists for statically proven local blocks (heap_alloc_unguarded)
+            ug_free: [28]*u8,
+            ug_ptr: [28]*u8,
+            ug_end: [28]*u8,
+            _pad_pend: [16]u64,
+            // Slabs whose remote-free chain bh[10] went from empty to non-empty, linked through bh[12].
+            // Other threads push, only the owner pops: a growing heap never has to walk its slabs.
+            pend: [33]u64,
         }
     }
 
@@ -542,6 +550,38 @@ when threading == "multi" {
         @inline(never)
         @no_bounds_check
         @allow(mem_all)
+        fn heap_th_reclaim(th: *ThreadHeap, cls: i64) -> *u8 {
+            loop {
+                let sl = @atomic_load(&th.pend[cls], acquire)
+                if sl == 0 { break }
+                let bh = sl as *u64
+                // Only the owner pops, so the head cannot be popped and pushed again under us (no ABA)
+                if @atomic_cas_val(&th.pend[cls], sl, bh[12], acquire, relaxed) == sl {
+                    // Clearing bh[10] lets the next remote free push this slab again and reuse bh[12]
+                    let ch = @atomic_xchg(&bh[10], 0u64, acq_rel) as *u8
+                    if ch != null {
+                        th.free_lists[cls] = (ch as **u8)[0]
+                        return ch
+                    }
+                }
+            }
+            let s0 = &g_heap_shards[0]
+            if @atomic_load(&s0.free_lists[cls], relaxed) != null {
+                heap_shard_ptr_lock(s0)
+                let ch = s0.free_lists[cls]
+                s0.free_lists[cls] = null
+                heap_shard_ptr_unlock(s0)
+                if ch != null {
+                    th.free_lists[cls] = (ch as **u8)[0]
+                    return ch
+                }
+            }
+            return null as *u8
+        }
+
+        @inline(never)
+        @no_bounds_check
+        @allow(mem_all)
         fn heap_bibop_grow_th(th: *ThreadHeap, cls: i64, block_sz: i64) -> *u8 {
             let is_256 = (cls >= 28)
             var slab_sz: i64 = 65536
@@ -654,6 +694,7 @@ when threading == "multi" {
             bh[9] = th as u64
             bh[10] = 0u64
             bh[11] = th.slab_head[cls] as u64
+            bh[12] = 0u64
             bh[14] = 0u64
             if is_256 { bh[14] = 1u64 }
             @rt_reg_slab(aligned, aligned + slab_sz)
@@ -1409,20 +1450,7 @@ fn heap_alloc_mt(req: i64, cls: i64) -> *u8 {
                             raw = cur
                             th.slab_ptr[cls] = cur + bsz
                         } else {
-                            // Owner-only drain of remote_free chains across owned slabs for cls
-                            var sl = th.slab_head[cls]
-                            while sl != null {
-                                let bh = sl as *u64
-                                if @atomic_load(&bh[10], relaxed) != 0 {
-                                    let ch = @atomic_xchg(&bh[10], 0u64, acquire) as *u8
-                                    if ch != null {
-                                        raw = ch
-                                        th.free_lists[cls] = (ch as **u8)[0]
-                                        break
-                                    }
-                                }
-                                sl = bh[11] as *u8
-                            }
+                            raw = heap_th_reclaim(th, cls)
                             if raw == null {
                                 raw = heap_bibop_grow_th(th, cls, bsz)
                                 if raw == null {
@@ -1537,19 +1565,7 @@ fn heap_alloc_zeroed_mt(req: i64, cls: i64) -> *u8 {
                             th.slab_ptr[cls] = cur + bsz
                             is_fresh = true
                         } else {
-                            var sl = th.slab_head[cls]
-                            while sl != null {
-                                let bh = sl as *u64
-                                if @atomic_load(&bh[10], relaxed) != 0 {
-                                    let ch = @atomic_xchg(&bh[10], 0u64, acquire) as *u8
-                                    if ch != null {
-                                        raw = ch
-                                        th.free_lists[cls] = (ch as **u8)[0]
-                                        break
-                                    }
-                                }
-                                sl = bh[11] as *u8
-                            }
+                            raw = heap_th_reclaim(th, cls)
                             if raw == null {
                                 raw = heap_bibop_grow_th(th, cls, bsz)
                                 if raw == null {
@@ -1758,10 +1774,19 @@ fn heap_free(@free("heap") ptr: *u8) {
                             return
                         }
                         // Mimalloc owner-only slab reclamation: remote threads ONLY push onto bh[10] (MPSC Treiber)
+                        var old_h: u64 = 0
                         loop {
-                            let old_h = @atomic_load(&bh[10], relaxed)
+                            old_h = @atomic_load(&bh[10], relaxed)
                             (ptr as **u8)[0] = old_h as *u8
-                            if @atomic_cas_val(&bh[10], old_h, ptr as u64, release, relaxed) == old_h { break }
+                            if @atomic_cas_val(&bh[10], old_h, ptr as u64, acq_rel, relaxed) == old_h { break }
+                        }
+                        if old_h == 0 {
+                            let oth = owner as *ThreadHeap
+                            loop {
+                                let ph = @atomic_load(&oth.pend[cls], relaxed)
+                                bh[12] = ph
+                                if @atomic_cas_val(&oth.pend[cls], ph, slab, release, relaxed) == ph { break }
+                            }
                         }
                         return
                     }
