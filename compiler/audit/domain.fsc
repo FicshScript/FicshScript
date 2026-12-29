@@ -10,6 +10,7 @@
 // partitions possible callees by CFI signature hash (0 matching addr_taken fns => conservative true).
 
 import core.config
+import core.diag
 import ir.types
 import ir.ir_defs
 import audit.state as audit_state
@@ -689,11 +690,7 @@ fn ma_db_inval_dep(sl: i64, is_cnt: i64) {
 
 fn ma_db_add(db: *i64, rlt_s: *i64, rlt_o: *i64, s: i64, y: i64, off: i64) {
     if s < 0 || y < 0 || s == y || off < -1000000 || off > 1000000 { return }
-    if g_ma_has_db_any == 0 {
-        g_ma_has_db_any = 1
-        var zi: i64 = 0
-        while zi < g_ma_db_blk_is { g_ma_in_db[zi * MA_DB_K] = -1; zi += 1 }
-    }
+    g_ma_has_db_any = 1
     g_ma_slot_is_rhs[y] = 1
     let base = s * MA_DB_K
     let packed = (y << 24) | (off + MA_DB_BIAS)
@@ -1125,12 +1122,272 @@ fn ma_refine_cmp_branch(cmp_op: i64, av: i64, bv: i64,
     }
 }
 
+// --- Integer rows ---
+// Most integer slots have no fact in a block's in-state: their interval is unbounded, and no other slot bounds them. A row
+// therefore lists only the slots that have one, in g_ma_in_int and, for difference bounds, in g_ma_in_db. The lists are
+// written when a block is first reached. A join only loses facts, so from then on they only shrink. Their order means
+// nothing: every cell is joined on its own.
+// These loops run on every block visit and every edge. Each is a function of its own, so that the array bases stay in
+// registers, and tests the bases up front, which keeps null checks out of the loop.
+
+fn ma_no_state() { die_msg("internal error: the auditor's state arrays are not allocated") }
+
+// Make the current state the in-state of block b
+fn ma_int_row_store(b: i64, is_cnt: i64) {
+    ma_int_cells_store(b, is_cnt)
+    if g_ma_has_db_any != 0 { ma_db_cells_store(b, is_cnt) } else { g_ma_in_db_n[b] = 0 }
+}
+
+@inline(never)
+fn ma_int_cells_store(b: i64, is_cnt: i64) {
+    let slots = g_ma_islots
+    let cells = g_ma_in_int + b * is_cnt
+    let rlo = g_ma_cur_rlo
+    let rhi = g_ma_cur_rhi
+    let rlt_s = g_ma_cur_rlt_slot
+    let rlt_o = g_ma_cur_rlt_off
+    if slots == null || cells == null || rlo == null || rhi == null || rlt_s == null || rlt_o == null { ma_no_state(); return }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < is_cnt {
+        let s = slots[i]
+        let lo = rlo[s]
+        let hi = rhi[s]
+        let ls = rlt_s[s]
+        if lo != MA_INF_LO || hi != MA_INF_HI || ls >= 0 {
+            let c = &cells[n]
+            c.slot = s; c.lo = lo; c.hi = hi; c.rlt_slot = ls
+            if ls >= 0 { c.rlt_off = rlt_o[s] } else { c.rlt_off = 0 }
+            n += 1
+        }
+        i += 1
+    }
+    g_ma_in_int_n[b] = n
+}
+
+@inline(never)
+fn ma_db_cells_store(b: i64, is_cnt: i64) {
+    let slots = g_ma_islots
+    let cells = g_ma_in_db + b * is_cnt
+    let db = g_ma_cur_db
+    if slots == null || cells == null || db == null { ma_no_state(); return }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < is_cnt {
+        let s = slots[i]
+        if db[s * MA_DB_K] >= 0 {
+            cells[n].slot = s
+            ma_db_copy(&cells[n].e[0], db + s * MA_DB_K)
+            n += 1
+        }
+        i += 1
+    }
+    g_ma_in_db_n[b] = n
+}
+
+// Copy all MA_DB_K (4) entries of a list. That is cheaper than looking for its end.
+@inline(always)
+fn ma_db_copy(dst: *i64, src: *i64) {
+    let e01 = u8x16.load(src as *u8)
+    let e23 = u8x16.load((src + 2) as *u8)
+    u8x16.store(dst as *u8, e01)
+    u8x16.store((dst + 2) as *u8, e23)
+}
+
+// Make the in-state of block b the current state
+@inline(never)
+fn ma_int_row_load(b: i64, is_cnt: i64) {
+    let slots = g_ma_islots
+    let rlo = g_ma_cur_rlo
+    let rhi = g_ma_cur_rhi
+    let rlt_s = g_ma_cur_rlt_slot
+    let rlt_o = g_ma_cur_rlt_off
+    let db = g_ma_cur_db
+    if slots == null || rlo == null || rhi == null || rlt_s == null || rlt_o == null || db == null { ma_no_state(); return }
+    var i: i64 = 0
+    while i < is_cnt {
+        let s = slots[i]
+        rlo[s] = MA_INF_LO
+        rhi[s] = MA_INF_HI
+        rlt_s[s] = -1
+        rlt_o[s] = 0
+        db[s * MA_DB_K] = -1
+        i += 1
+    }
+    let cells = g_ma_in_int + b * is_cnt
+    let n = g_ma_in_int_n[b]
+    if cells == null { ma_no_state(); return }
+    i = 0
+    while i < n {
+        let c = &cells[i]
+        let s = c.slot
+        rlo[s] = c.lo
+        rhi[s] = c.hi
+        rlt_s[s] = c.rlt_slot
+        rlt_o[s] = c.rlt_off
+        i += 1
+    }
+    let db_cells = g_ma_in_db + b * is_cnt
+    let db_n = g_ma_in_db_n[b]
+    i = 0
+    while i < db_n {
+        ma_db_copy(db + db_cells[i].slot * MA_DB_K, &db_cells[i].e[0])
+        i += 1
+    }
+}
+
+// Join the current state into the in-state of block b; returns 1 if some fact changed
+fn ma_int_row_join(b: i64, is_cnt: i64, is_widen: bool) -> i64 {
+    var changed: i64 = 0
+    if g_ma_in_int_n[b] > 0 { changed = ma_int_cells_join(b, is_cnt, is_widen) }
+    if g_ma_in_db_n[b] > 0 { changed = changed | ma_db_cells_join(b, is_cnt, is_widen) }
+    return changed
+}
+
+@inline(never)
+fn ma_int_cells_join(b: i64, is_cnt: i64, is_widen: bool) -> i64 {
+    let cells = g_ma_in_int + b * is_cnt
+    let rlo = g_ma_cur_rlo
+    let rhi = g_ma_cur_rhi
+    let rlt_s = g_ma_cur_rlt_slot
+    let rlt_o = g_ma_cur_rlt_off
+    if cells == null || rlo == null || rhi == null || rlt_s == null || rlt_o == null { ma_no_state(); return 0 }
+    var changed: i64 = 0
+    var n = g_ma_in_int_n[b]
+    var j: i64 = 0
+    while j < n {
+        let c = &cells[j]
+        let s = c.slot
+        let lo = rlo[s]
+        let hi = rhi[s]
+        let ls = rlt_s[s]
+        let lo2 = rlt_o[s]
+        // Joining identical facts is a no-op, and most are identical
+        if ((c.lo ^ lo) | (c.hi ^ hi) | (c.rlt_slot ^ ls) | (c.rlt_off ^ lo2)) != 0 {
+            changed = changed | ma_int_cell_join(c, lo, hi, ls, lo2, is_widen)
+            if c.lo == MA_INF_LO && c.hi == MA_INF_HI && c.rlt_slot < 0 {
+                n -= 1
+                *c = cells[n]
+                continue
+            }
+        }
+        j += 1
+    }
+    g_ma_in_int_n[b] = n
+    return changed
+}
+
+// Join an interval and a symbolic upper bound into cell c, with back-edge widening
+fn ma_int_cell_join(c: *MaIntCell, cur_lo: i64, cur_hi: i64, cur_ls: i64, cur_lo2: i64, is_widen: bool) -> i64 {
+    var changed: i64 = 0
+    let old_lo = c.lo
+    let old_hi = c.hi
+    var new_lo = cur_lo
+    var new_hi = cur_hi
+    if new_lo < old_lo {
+        if is_widen { new_lo = MA_INF_LO }
+    } else {
+        new_lo = old_lo
+    }
+    if new_hi > old_hi {
+        if is_widen { new_hi = MA_INF_HI }
+    } else {
+        new_hi = old_hi
+    }
+    if new_lo != old_lo || new_hi != old_hi {
+        c.lo = new_lo
+        c.hi = new_hi
+        changed = 1
+    }
+    let old_ls = c.rlt_slot
+    let old_lo2 = c.rlt_off
+    var new_ls = cur_ls
+    var new_lo2 = cur_lo2
+    if old_ls == new_ls && old_ls >= 0 {
+        if new_lo2 < old_lo2 { new_lo2 = old_lo2 }
+        if is_widen && new_lo2 > old_lo2 { new_ls = -1; new_lo2 = 0 }
+    } else {
+        new_ls = -1; new_lo2 = 0
+    }
+    if new_ls != old_ls || new_lo2 != old_lo2 {
+        c.rlt_slot = new_ls
+        c.rlt_off = new_lo2
+        changed = 1
+    }
+    return changed
+}
+
+@inline(never)
+fn ma_db_cells_join(b: i64, is_cnt: i64, is_widen: bool) -> i64 {
+    let cells = g_ma_in_db + b * is_cnt
+    let db = g_ma_cur_db
+    if cells == null || db == null { ma_no_state(); return 0 }
+    var changed: i64 = 0
+    var n = g_ma_in_db_n[b]
+    var j: i64 = 0
+    while j < n {
+        let old = &cells[j].e[0]
+        let cur = db + cells[j].slot * MA_DB_K
+        // A list names each slot at most once (ma_db_add), so joining two equal lists is a no-op
+        if ((old[0] ^ cur[0]) | (old[1] ^ cur[1]) | (old[2] ^ cur[2]) | (old[3] ^ cur[3])) != 0 {
+            changed = changed | ma_db_cell_join(old, cur, is_widen)
+            if old[0] < 0 {
+                n -= 1
+                cells[j] = cells[n]
+                continue
+            }
+        }
+        j += 1
+    }
+    g_ma_in_db_n[b] = n
+    return changed
+}
+
+// Logozzo-Fahndrich Sparse Pentagon DB_4 join/widening: compact exact intersection DB1 \cap DB2
+fn ma_db_cell_join(old: *i64, cur: *i64, is_widen: bool) -> i64 {
+    var changed: i64 = 0
+    var out_j: i64 = 0
+    var dj: i64 = 0
+    while dj < MA_DB_K {
+        let oe = old[dj]
+        if oe < 0 { break }
+        let oy = oe >> 24
+        let oo = (oe & MA_DB_OFF_MASK) - MA_DB_BIAS
+        var found_c: bool = false
+        var co: i64 = 0
+        var ck: i64 = 0
+        while ck < MA_DB_K {
+            let ce = cur[ck]
+            if ce < 0 { break }
+            if (ce >> 24) == oy {
+                found_c = true; co = (ce & MA_DB_OFF_MASK) - MA_DB_BIAS; break
+            }
+            ck += 1
+        }
+        if !found_c {
+            changed = 1
+        } else if co > oo {
+            if is_widen {
+                changed = 1
+            } else {
+                old[out_j] = (oy << 24) | (co + MA_DB_BIAS)
+                out_j += 1
+                changed = 1
+            }
+        } else {
+            if out_j != dj { old[out_j] = oe }
+            out_j += 1
+        }
+        dj += 1
+    }
+    if out_j < MA_DB_K { old[out_j] = -1 }
+    return changed
+}
+
 // Propagate state from block `src_blk` into successor block `dst_blk`; returns 1 if changed
 fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt: i64, hf_cnt: i64,
                     cur_st: *i64, cur_said: *i64, cur_smask: *u64,
-                    cur_sst: *i64, cur_sloc: *i64, cur_snull: *i64,
-                    cur_rlo: *i64, cur_rhi: *i64, cur_rlt_s: *i64, cur_rlt_o: *i64,
-                    cur_hf_st: *i64) -> i64 {
+                    cur_sst: *i64, cur_sloc: *i64, cur_snull: *i64, cur_hf_st: *i64) -> i64 {
     var dst_blk = dst_in
     if dst_blk < 0 { return 0 }
     g_ma_st_merges += 1
@@ -1169,33 +1426,7 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
             if g_ma_cur_has_leafn != 0 { g_ma_in_sfn[idx] = g_ma_cur_sfn[s] }
             ti += 1
         }
-        let r_base = dst_blk * is_cnt
-        var ii: i64 = 0
-        while ii < is_cnt {
-            let s = g_ma_islots[ii]
-            let idx = r_base + ii
-            g_ma_in_rlo[idx]      = cur_rlo[s]
-            g_ma_in_rhi[idx]      = cur_rhi[s]
-            let rls0 = cur_rlt_s[s]
-            g_ma_in_rlt_slot[idx] = rls0
-            if rls0 >= 0 { g_ma_in_rlt_off[idx] = cur_rlt_o[s] } else { g_ma_in_rlt_off[idx] = 0 }
-            if g_ma_has_db_any != 0 {
-                let idb = idx * MA_DB_K
-                let cdb = s * MA_DB_K
-                let de0 = g_ma_cur_db[cdb]
-                g_ma_in_db[idb] = de0
-                if de0 >= 0 {
-                    let de1 = g_ma_cur_db[cdb + 1]
-                    g_ma_in_db[idb + 1] = de1
-                    if de1 >= 0 {
-                        let de2 = g_ma_cur_db[cdb + 2]
-                        g_ma_in_db[idb + 2] = de2
-                        if de2 >= 0 { g_ma_in_db[idb + 3] = g_ma_cur_db[cdb + 3] }
-                    }
-                }
-            }
-            ii += 1
-        }
+        if is_cnt > 0 { ma_int_row_store(dst_blk, is_cnt) }
         if hf_cnt > 0 {
             let hf_base = dst_blk * MA_HF_STRIDE
             var hi: i64 = 0
@@ -1360,101 +1591,7 @@ fn audit_merge_edge(src_blk: i64, dst_in: i64, aid_cnt: i64, ts_cnt: i64, is_cnt
         ti += 1
     }
 
-    // Merge numeric intervals + symbolic upper-bound constraints (with back-edge widening)
-    let r_base = dst_blk * is_cnt
-    var ii: i64 = 0
-    while ii < is_cnt {
-        let idx = r_base + ii
-        let old_lo = g_ma_in_rlo[idx]
-        let old_hi = g_ma_in_rhi[idx]
-        let old_ls = g_ma_in_rlt_slot[idx]
-        if old_lo == MA_INF_LO && old_hi == MA_INF_HI && old_ls < 0 {
-            if g_ma_has_db_any == 0 || g_ma_in_db[idx * MA_DB_K] < 0 {
-                ii += 1
-                continue
-            }
-        }
-        let s = g_ma_islots[ii]
-        var new_lo = cur_rlo[s]
-        var new_hi = cur_rhi[s]
-        if new_lo < old_lo {
-            if is_widen { new_lo = MA_INF_LO }
-        } else {
-            new_lo = old_lo
-        }
-        if new_hi > old_hi {
-            if is_widen { new_hi = MA_INF_HI }
-        } else {
-            new_hi = old_hi
-        }
-        if new_lo != old_lo || new_hi != old_hi {
-            g_ma_in_rlo[idx] = new_lo
-            g_ma_in_rhi[idx] = new_hi
-            changed = 1
-        }
-        let old_lo2 = g_ma_in_rlt_off[idx]
-        var new_ls = cur_rlt_s[s]
-        var new_lo2 = cur_rlt_o[s]
-        if old_ls == new_ls && old_ls >= 0 {
-            if new_lo2 < old_lo2 { new_lo2 = old_lo2 }
-            if is_widen && new_lo2 > old_lo2 { new_ls = -1; new_lo2 = 0 }
-        } else {
-            new_ls = -1; new_lo2 = 0
-        }
-        if new_ls != old_ls || new_lo2 != old_lo2 {
-            g_ma_in_rlt_slot[idx] = new_ls
-            g_ma_in_rlt_off[idx] = new_lo2
-            changed = 1
-        }
-        // Logozzo-Fahndrich Sparse Pentagon DB_4 join/widening: compact exact intersection DB1 \cap DB2
-        if g_ma_has_db_any != 0 {
-            let idb = idx * MA_DB_K
-            if g_ma_in_db[idb] >= 0 {
-                let cdb = s * MA_DB_K
-                if g_ma_cur_db[cdb] < 0 {
-                    g_ma_in_db[idb] = -1
-                    changed = 1
-                } else {
-                    var out_j: i64 = 0
-                    var dj: i64 = 0
-                    while dj < MA_DB_K {
-                        let oe = g_ma_in_db[idb + dj]
-                        if oe < 0 { break }
-                        let oy = oe >> 24
-                        let oo = (oe & MA_DB_OFF_MASK) - MA_DB_BIAS
-                        var found_c: bool = false
-                        var co: i64 = 0
-                        var ck: i64 = 0
-                        while ck < MA_DB_K {
-                            let ce = g_ma_cur_db[cdb + ck]
-                            if ce < 0 { break }
-                            if (ce >> 24) == oy {
-                                found_c = true; co = (ce & MA_DB_OFF_MASK) - MA_DB_BIAS; break
-                            }
-                            ck += 1
-                        }
-                        if !found_c {
-                            changed = 1
-                        } else if co > oo {
-                            if is_widen {
-                                changed = 1
-                            } else {
-                                g_ma_in_db[idb + out_j] = (oy << 24) | (co + MA_DB_BIAS)
-                                out_j += 1
-                                changed = 1
-                            }
-                        } else {
-                            if out_j != dj { g_ma_in_db[idb + out_j] = oe }
-                            out_j += 1
-                        }
-                        dj += 1
-                    }
-                    if out_j < MA_DB_K { g_ma_in_db[idb + out_j] = -1 }
-                }
-            }
-        }
-        ii += 1
-    }
+    if is_cnt > 0 { changed = changed | ma_int_row_join(dst_blk, is_cnt, is_widen) }
 
     // Merge active heap-field graph entries
     if hf_cnt > 0 {
