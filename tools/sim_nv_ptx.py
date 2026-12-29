@@ -44,6 +44,16 @@ TYPE_BITS = {"b8": 8, "u8": 8, "s8": 8, "b16": 16, "u16": 16, "s16": 16, "f16": 
              "f32": 32, "b64": 64, "u64": 64, "s64": 64, "f64": 64, "pred": 1}
 
 
+def int_to_f32_bits(value):
+    """Round an integer to the nearest f32 once (not through f64), ties to even."""
+    m, sign = abs(value), (1 << 31) if value < 0 else 0
+    drop = max(m.bit_length() - 24, 0)
+    q, rest = m >> drop, m & ((1 << drop) - 1)
+    if drop and (rest > 1 << (drop - 1) or (rest == 1 << (drop - 1) and q & 1)):
+        q += 1
+    return sign | from_f32(float(q << drop))
+
+
 class PtxError(SimError):
     pass
 
@@ -408,6 +418,8 @@ class Cta:
             self.put(t, ops[0], ~self.val(t, ops[1], bits), bits)
         elif base == "neg" and ty in ("s32", "s64"):
             self.put(t, ops[0], -self.val(t, ops[1], bits), bits)
+        elif base == "neg" and ty in ("f32", "f64"):
+            self.put(t, ops[0], self.val(t, ops[1], bits) ^ (1 << (bits - 1)), bits)
         elif base in ("div", "rem") and ty in ("u32", "s32", "u64", "s64"):
             a, b = self.val(t, ops[1], bits), self.val(t, ops[2], bits)
             if b == 0:
@@ -434,10 +446,9 @@ class Cta:
             if ty[0] == "s":
                 a, b = sext(a, bits), sext(b, bits)
             elif ty[0] == "f":
-                a, b = to_f32(a), to_f32(b)
-                if bits != 32:
-                    self.err(t, "unsupported setp type")
-            r = {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b,
+                decode = to_f32 if bits == 32 else u64_to_f64
+                a, b = decode(a), decode(b)
+            r = {"eq": a == b, "ne": a != b, "neu": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b,
                  "lo": a < b, "ls": a <= b, "hi": a > b, "hs": a >= b}.get(cmp)
             if r is None:
                 self.err(t, f"unsupported comparison {cmp}")
@@ -454,9 +465,17 @@ class Cta:
                 r = v
             elif dty[0] in "sub" and sty[0] == "s":
                 r = sext(v, TYPE_BITS[sty])
-            elif dty == "u32" and sty == "f32" and mods == ["rzi"]:
-                value = to_f32(v)
-                r = 0 if not value > 0 else int(min(value, M32))
+            elif dty in ("u32", "s32", "u64", "s64") and sty in ("f32", "f64") and mods == ["rzi"]:
+                value = to_f32(v) if sty == "f32" else u64_to_f64(v)
+                lo, hi = (0, (1 << db) - 1) if dty[0] == "u" else (-(1 << (db - 1)), (1 << (db - 1)) - 1)
+                r = 0 if value != value else lo if value <= lo else hi if value >= hi else int(value)
+            elif dty in ("f32", "f64") and sty in ("u32", "s32", "u64", "s64") and mods == ["rn"]:
+                value = sext(v, TYPE_BITS[sty]) if sty[0] == "s" else v
+                r = f64_to_u64(float(value)) if dty == "f64" else int_to_f32_bits(value)
+            elif dty == "f64" and sty == "f32":
+                r = f64_to_u64(to_f32(v))
+            elif dty == "f32" and sty == "f64" and mods == ["rn"]:
+                r = from_f32(u64_to_f64(v))
             elif dty == "f32" and sty == "f16":
                 r, _ = eval_f2x("F2F", 2, 1, 0, v)
             elif dty == "f16" and sty == "f32" and mods == ["rn"]:
