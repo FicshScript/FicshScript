@@ -588,6 +588,7 @@ fn opt_tre_fn(fi: i64) -> i64 {
     else if neg_tail_cnt > 0 && not_tail_cnt == 0 { inv_kind = 2 }
     if tail_cnt == 0 && inv_kind == 0 { return 0 }
 
+    g_du_fi = -1
     var vc = g_funcs[fi].vreg_count
     var lc = g_funcs[fi].label_count
     let l_tre = lc
@@ -750,6 +751,7 @@ fn opt_tre_fn(fi: i64) -> i64 {
 
 // --- Pass 1: Mem2Reg (promote non-addr-taken scalar local slots to vregs; safe to re-run after post-inline SROA) ---
 fn opt_mem2reg_fn(fi: i64) {
+    g_du_fi = -1
     let sstart = g_funcs[fi].slot_start
     let scnt   = g_funcs[fi].slot_count
     var vc     = g_funcs[fi].vreg_count
@@ -842,7 +844,17 @@ fn du_scan(irb: *IRInst, cnt: i64, dc: *i64, uc: *i64, di: *i64, ic: *i64, cv: *
     return nmov
 }
 
+// Provide the def/use facts of `fi`: how often each vreg is defined and read (g_opt_def_cnt, g_opt_use_cnt), and for a
+// defined one the position of its last definition (g_opt_def_idx, -1 for a parameter that is never assigned), whether
+// that is a ConstI and of what value (g_opt_is_const, g_opt_cval), and what it copies if it is a Mov (g_opt_copy_of, else
+// -1). The entries of a vreg without a definition mean nothing.
+// The scan is skipped if the facts at hand still match the IR. They count as out of date from here on, because the
+// caller is about to rewrite the IR. A pass that kept them exact, or changed nothing, says so by setting g_du_fi at its
+// end; one that rewrites the IR without calling this resets g_du_fi.
 fn count_defs_and_uses(fi: i64) {
+    let have = g_du_fi == fi
+    g_du_fi = -1
+    if have { return }
     let vc = g_funcs[fi].vreg_count
     opt_ensure_vreg_cap(vc)
     let dc = g_opt_def_cnt
@@ -871,10 +883,96 @@ fn count_defs_and_uses(fi: i64) {
     }
 
     let cnt = g_funcs[fi].ir_count
-    if cnt > g_du_mov_cap {
-        g_du_mov = mmap_grow_buf(g_du_mov as *u8, g_du_mov_cap, sizeof(i64), cnt, &g_du_mov_cap) as *i64
-    }
+    opt_ensure_du_cap(cnt)
     g_du_nmov = du_scan(&g_ir[g_funcs[fi].ir_start], cnt, dc, uc, di, ic, cv, co)
-    g_du_valid_fi = fi
+}
+
+// Take the reads of `inst` out of the use counts, or put them in.
+fn du_drop_uses(inst: *IRInst) {
+    if inst.a >= 0 { g_opt_use_cnt[inst.a] -= 1 }
+    if inst.b >= 0 { g_opt_use_cnt[inst.b] -= 1 }
+    if inst.sret >= 0 { g_opt_use_cnt[inst.sret] -= 1 }
+    if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_opt_use_cnt[inst.aux] -= 1 }
+}
+fn du_add_uses(inst: *IRInst) {
+    if inst.a >= 0 { g_opt_use_cnt[inst.a] += 1 }
+    if inst.b >= 0 { g_opt_use_cnt[inst.b] += 1 }
+    if inst.sret >= 0 { g_opt_use_cnt[inst.sret] += 1 }
+    if inst_uses_aux_vreg(inst) && inst.aux >= 0 { g_opt_use_cnt[inst.aux] += 1 }
+}
+
+// The definition of v at i is gone.
+@inline(always)
+fn du_drop_def(v: i64, i: i64) {
+    let left = g_opt_def_cnt[v] - 1
+    g_opt_def_cnt[v] = left
+    if left == 0 {
+        if g_opt_def_idx[v] == DU_UNKNOWN { g_du_lost -= 1 }
+        g_opt_def_idx[v]  = -1
+        g_opt_is_const[v] = 0
+        g_opt_copy_of[v]  = -1
+    } else if g_opt_def_idx[v] == i {
+        g_opt_def_idx[v] = DU_UNKNOWN
+        g_du_lost += 1
+    }
+}
+
+// Remember that the instruction at i, which reads a and b, is about to be rewritten in place, defining what it did.
+// A pass that decides by the facts must not see them change under way, so du_apply_log updates them when it is done.
+@inline(always)
+fn du_log(i: i64, a: i64, b: i64) {
+    let e = g_du_log + g_du_nlog * 3
+    e[0] = i
+    e[1] = a
+    e[2] = b
+    g_du_nlog += 1
+}
+
+// Bring the facts up to date with the logged rewrites, which are in IR order.
+@inline(never)
+fn du_apply_log(irb: *IRInst) {
+    let log = g_du_log
+    let mov = g_du_mov
+    var m: i64 = 0
+    var k: i64 = 0
+    while k < g_du_nlog {
+        let i = log[k * 3]
+        let old_a = log[k * 3 + 1]
+        let old_b = log[k * 3 + 2]
+        k += 1
+        if old_a >= 0 { g_opt_use_cnt[old_a] -= 1 }
+        if old_b >= 0 { g_opt_use_cnt[old_b] -= 1 }
+        let inst = &irb[i]
+        if inst.op == IROp.Nop { continue }
+        if inst.a >= 0 { g_opt_use_cnt[inst.a] += 1 }
+        if inst.b >= 0 { g_opt_use_cnt[inst.b] += 1 }
+        var src: i64 = -1
+        if inst.op == IROp.Mov {
+            src = inst.a
+            log[m] = i   // the new Movs collect at the start of the log, over entries that are done with
+            m += 1
+        }
+        let d = inst.dst
+        if d >= 0 && inst_has_vreg_dst(inst.op) && g_opt_def_idx[d] == i {
+            g_opt_is_const[d] = (inst.op == IROp.ConstI) as i64
+            g_opt_cval[d]     = inst.imm
+            g_opt_copy_of[d]  = src
+        }
+    }
+    g_du_nlog = 0
+    // Merge them into the list, from the back.
+    var r = g_du_nmov - 1
+    var w = r + m
+    g_du_nmov = w + 1
+    while m > 0 {
+        if r >= 0 && mov[r] > log[m - 1] {
+            mov[w] = mov[r]
+            r -= 1
+        } else {
+            m -= 1
+            mov[w] = log[m]
+        }
+        w -= 1
+    }
 }
 

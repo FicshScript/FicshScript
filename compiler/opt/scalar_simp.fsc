@@ -77,9 +77,18 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
     g_dce_gen += 1
     var cur_gen = g_dce_gen
     var bb_has_bdg: bool = false
+    // Every decision goes by the facts as they were at the start, so the rewrites are logged.
+    var exact: bool = true
+    var logged: i64 = 0
+    var old_a: i64 = -1
+    var old_b: i64 = -1
 
     var i: i64 = 0
     while i < cnt {
+        if changed != logged {
+            du_log(i - 1, old_a, old_b)
+            logged = changed
+        }
         if i > 0 {
             let prev = &irb[i - 1]
             let pop = prev.op
@@ -114,6 +123,8 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
             i += 1
             continue
         }
+        old_a = inst.a
+        old_b = inst.b
 
         let a_sconst = (inst.a >= 0 && g_opt_def_cnt[inst.a] == 1 && g_opt_is_const[inst.a] != 0)
         let a_const  = a_sconst || (bb_has_bdg && inst.a >= 0 && g_dce_bdg[inst.a] == cur_gen)
@@ -432,6 +443,7 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
 
         if op == IROp.And && g_opt_level >= 2 &&
            ((b_const && opt_fold_mask(start, i, bv)) || (!b_const && opt_fold_range_value(irb, i))) {
+            if !b_const { exact = false }   // this one rewrites more than the instruction at i
             changed += 1
             i += 1
             continue
@@ -703,6 +715,9 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
         }
         i += 1
     }
+    if changed != logged { du_log(i - 1, old_a, old_b) }
+    du_apply_log(irb)
+    if exact { g_du_fi = fi }
     g_dce_gen = cur_gen
     return changed
 }
@@ -710,7 +725,6 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
 
 // --- Pass 3: Sound Copy Propagation + Dead Code Elimination ---
 const CDCE_MANY: i64 = 1 << 40
-const DU_UNKNOWN: i64 = -2     // g_opt_def_idx of a vreg whose last definition was removed while others remain
 var g_opt_dce_recheck: i64 = 0
 var g_cdce_prop: i64 = 0
 
@@ -746,10 +760,8 @@ fn cdce_mark_copies(base: *IRInst, gen: i64) -> i64 {
 @inline(never)
 fn cdce_prop_phase(start: i64, cnt: i64) -> i64 {
     let base = &g_ir[start]
-    let dcp = g_opt_def_cnt
     let cop = g_opt_copy_of
     let ucp = g_opt_use_cnt
-    let dip = g_opt_def_idx
     let mark = g_dce_bdg
     g_dce_gen += 1
     var gen = g_dce_gen
@@ -805,9 +817,8 @@ fn cdce_prop_phase(start: i64, cnt: i64) -> i64 {
         // Eliminate self-move `Mov v, v`
         if inst.op == IROp.Mov && inst.dst == inst.a {
             if inst.dst >= 0 {
-                dcp[inst.dst] -= 1
+                du_drop_def(inst.dst, i - 1)
                 ucp[inst.dst] -= 1
-                if dip[inst.dst] == i - 1 { dip[inst.dst] = DU_UNKNOWN }
             }
             inst.op = IROp.Nop
             inst.dst = -1
@@ -883,6 +894,7 @@ fn cdce_block_phase(start: i64, cnt: i64) -> i64 {
                     ucp[inst.a] = nu
                     if nu == 1 { prop_chg += 1 }
                 }
+                du_drop_def(inst.dst, i)
                 inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
                 changed += 1; g_stat_dce += 1
                 i += 1
@@ -919,9 +931,14 @@ fn cdce_block_phase(start: i64, cnt: i64) -> i64 {
                            inst_dst_is_xmm(prev) == type_is_xmm(inst.tid) {
                             let old_t = prev.dst
                             prev.dst = inst.dst
-                            dcp[old_t] -= 1
+                            du_drop_def(old_t, prev_i)
                             ucp[old_t] -= 1
-                            if dip[inst.dst] == i { dip[inst.dst] = prev_i }
+                            if dip[inst.dst] == i {
+                                dip[inst.dst] = prev_i
+                                g_opt_is_const[inst.dst] = (pop == IROp.ConstI) as i64
+                                g_opt_cval[inst.dst] = prev.imm
+                                g_opt_copy_of[inst.dst] = -1
+                            }
                             inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
                             changed += 1
                             prop_chg += 1
@@ -1011,6 +1028,7 @@ fn cdce_dead_phase(start: i64, cnt: i64, vc: i64, prop_chg: i64) -> i64 {
             let os = inst.sret
             let oaux = inst.aux
             left -= 1
+            du_drop_def(inst.dst, i)
             if oa >= 0 { left += cdce_drop_use(base, oa, i) }
             if ob >= 0 { left += cdce_drop_use(base, ob, i) }
             if os >= 0 { left += cdce_drop_use(base, os, i) }
@@ -1028,13 +1046,32 @@ fn cdce_dead_phase(start: i64, cnt: i64, vc: i64, prop_chg: i64) -> i64 {
     return changed
 }
 
+// Bring g_opt_copy_of and the list of Movs up to date with the propagated copies and the removed ones.
 @inline(never)
-fn opt_copy_dce_fn_ex(fi: i64, have_du: bool) -> i64 {
+fn cdce_refresh_copies(base: *IRInst) {
+    let mov = g_du_mov
+    var w: i64 = 0
+    var k: i64 = 0
+    while k < g_du_nmov {
+        let i = mov[k]
+        k += 1
+        if base[i].op != IROp.Mov { continue }
+        mov[w] = i
+        w += 1
+        let d = base[i].dst
+        if g_opt_def_idx[d] == i { g_opt_copy_of[d] = base[i].a }
+    }
+    g_du_nmov = w
+}
+
+@inline(never)
+fn opt_copy_dce_fn(fi: i64) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
-    if !have_du { count_defs_and_uses(fi) }
-    // Maintains exact g_opt_use_cnt incrementally: no re-scans between phases. Without a Mov there is nothing to
-    // propagate or sink. Still run backward elimination, which sets g_opt_dce_recheck on every visit.
+    count_defs_and_uses(fi)
+    g_du_lost = 0
+    // The phases keep the use and definition counts exact as they go, so there is no scan in between. Without a Mov
+    // there is nothing to propagate or sink. Still run backward elimination, which sets g_opt_dce_recheck on every visit.
     var changed: i64 = 0
     var prop_chg: i64 = 0
     if g_du_nmov > 0 {
@@ -1044,11 +1081,9 @@ fn opt_copy_dce_fn_ex(fi: i64, have_du: bool) -> i64 {
         prop_chg += g_cdce_prop
     }
     changed += cdce_dead_phase(start, cnt, g_funcs[fi].vreg_count, prop_chg)
+    if changed != 0 { cdce_refresh_copies(&g_ir[start]) }
+    if g_du_lost == 0 { g_du_fi = fi }
     return changed
-}
-
-fn opt_copy_dce_fn(fi: i64) -> i64 {
-    return opt_copy_dce_fn_ex(fi, false)
 }
 
 
@@ -1059,13 +1094,13 @@ fn cse_is_candidate(op: i64) -> bool {
 }
 
 @inline(never)
-fn opt_cse_fn_ex(fi: i64, have_du: bool) -> i64 {
+fn opt_cse_fn(fi: i64) -> i64 {
     let vc    = g_funcs[fi].vreg_count
     let start = g_funcs[fi].ir_start
     let irb = &g_ir[start]
     let cnt   = g_funcs[fi].ir_count
     if cnt <= 2 || vc <= 0 { return 0 }
-    if !have_du { count_defs_and_uses(fi) }
+    count_defs_and_uses(fi)
 
     g_cse_epoch += 1
     var cur_gen: i64 = g_cse_epoch
@@ -1118,6 +1153,7 @@ fn opt_cse_fn_ex(fi: i64, have_du: bool) -> i64 {
                 let ok_a = (ka_is_c != 0 || inst.a < 0 || g_cse_ver[inst.a] == g_cse_t_va[h])
                 let ok_b = (kb_is_c != 0 || inst.b < 0 || g_cse_ver[inst.b] == g_cse_t_vb[h])
                 if ok_d && ok_a && ok_b {
+                    du_log(i, inst.a, inst.b)   // not updated yet: later keys may read this vreg as a constant
                     inst.op = IROp.Mov
                     inst.a = cd
                     inst.b = -1
@@ -1158,12 +1194,10 @@ fn opt_cse_fn_ex(fi: i64, have_du: bool) -> i64 {
         }
         i += 1
     }
+    du_apply_log(irb)
+    g_du_fi = fi
     g_cse_epoch = cur_gen
     return changed
-}
-
-fn opt_cse_fn(fi: i64) -> i64 {
-    return opt_cse_fn_ex(fi, false)
 }
 
 // --- Architecture-Independent Constant Division and Modulo Lowering ---
@@ -1322,7 +1356,7 @@ fn opt_div_lower_fn(fi: i64) -> i64 {
         }
         i += 1
     }
-    if !has_div { return 0 }
+    if !has_div { g_du_fi = fi; return 0 }
 
     let new_start = g_ir_cnt
     var lowered: i64 = 0
