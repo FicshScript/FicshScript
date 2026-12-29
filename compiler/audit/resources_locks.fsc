@@ -15,6 +15,7 @@ import ir.ir_defs
 import ir.ir_builder
 import audit.state as audit_state
 import audit.helpers as audit_helpers
+import audit.summaries
 
 // host shim (selected from --target, as in compiler/ficshc.fsc)
 when os == "linux" && arch == "x86_64" {
@@ -25,6 +26,17 @@ when os == "linux" && arch == "x86_64" {
     import host.os_win64
 } else when os == "macos" {
     import host.os_macos
+}
+
+// What a variable holds, when it is not the number of a resource of this function
+const MA_SRID_NONE  = -1    // some other value
+const MA_SRID_CONST = -2    // a constant
+const MA_SRID_MIXED = -3    // depends on the path
+
+fn ma_locks_may_alias(ka: i64, ia: i64, oa: i64, kb: i64, ib: i64, ob: i64) -> bool {
+    if oa >= 10000 || ob >= 10000 { return true }       // the address was read from memory
+    if ka == kb && ia == ib { return oa == ob }
+    return (ka == MA_HF_PARAM && kb != MA_HF_LOCAL) || (kb == MA_HF_PARAM && ka != MA_HF_LOCAL)
 }
 
 fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64, scnt: i64) {
@@ -47,6 +59,8 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
     var res_esc: [32]i64
     var res_is_thr: [32]i64
     var res_valid_off: [32]i64
+    var res_lost: [32]i64       // some copy of the handle is not followed: no proof for it
+    var lck_lost = false        // some lock call may name any lock of this function
 
     var k: i64 = 0
     while k < cnt {
@@ -68,6 +82,7 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                 // GPU teardown may retain resources if work is still pending.
                 res_bad[r]     = (res_kind[r] == fnv1a_cstr("gpu_device") || res_kind[r] == fnv1a_cstr("gpu_buffer")) as i64
                 res_esc[r]     = 0
+                res_lost[r]    = 0
                 res_valid_off[r] = -1
                 if inst.op == IROp.Call && res_kind[r] == fnv1a_cstr("gpu_buffer") {
                     let tid = g_funcs[inst.imm].ret_tid
@@ -111,6 +126,24 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
     let s_key_k = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
     let s_key_id = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
     let s_key_off = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64
+    let s_alias = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64  // 1: the address of the local is kept in a variable or in memory
+    let s_vague = mmap_alloc_buf(scnt + 1, sizeof(i64)) as *i64  // v_vague of the value stored last
+    let v_src = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64      // resource + 1 the value was computed from (all blocks)
+    let v_blk = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64      // block of that definition
+    let v_vague = mmap_alloc_buf(vc + 1, sizeof(i64)) as *i64    // 1: v_key_* is only one of the possible locks
+
+    // A `*Mutex` field read twice names the same lock only if nothing in between can write a pointer.
+    var ptr_writes = false
+    k = 0
+    while k < cnt {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        if (op == IROp.Store || op == IROp.StoreIdx) && !type_is_int(inst.tid) { ptr_writes = true }
+        if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall { ptr_writes = true }
+        if op == IROp.Call && ma_call_flags(inst) == 0 && inst.imm >= 0 && inst.imm < g_func_cnt &&
+           (g_ma_sum_wr[inst.imm] & MA_WR_PTR) != 0 { ptr_writes = true }
+        k += 1
+    }
 
     var b: i64 = 0
     while b < blk_cnt {
@@ -121,7 +154,12 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
         var l0: i64 = 0
         while l0 < MA_MAX_LOCKS { in_lck[b * MA_MAX_LOCKS + l0] = MA_LK_UNHELD; l0 += 1 }
         var s0: i64 = 0
-        while s0 < scnt { in_srid[b * (scnt + 1) + s0] = -1; s0 += 1 }
+        while s0 < scnt {
+            // Locals start at zero; a parameter holds a value of the caller
+            in_srid[b * (scnt + 1) + s0] = MA_SRID_CONST
+            if g_all_slots[sstart + s0].is_param != 0 { in_srid[b * (scnt + 1) + s0] = MA_SRID_NONE }
+            s0 += 1
+        }
         b += 1
     }
     g_ma_reached[0] = 1
@@ -195,8 +233,23 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                 while k < kend {
                     let inst = &g_ir[start + k]
                     let op = inst.op
+                    // The handle value is followed through copies, comparisons and calls inside one block.
+                    // Any other use makes a copy that the states below do not know.
+                    let follows = op == IROp.SlotStore || op == IROp.Mov || op == IROp.Cast || op == IROp.Arg || op == IROp.Ret ||
+                                  op == IROp.Store || op == IROp.Memcpy || op == IROp.LNot || op == IROp.BrZ || op == IROp.BrNZ ||
+                                  (op >= IROp.Eq && op <= IROp.UGe)
+                    for oi in 0..3 {
+                        var ov = inst.a
+                        if oi == 1 { ov = inst.b }
+                        if oi == 2 { ov = inst.sret }
+                        if ov >= 0 && ov < vc && v_src[ov] != 0 &&
+                           (v_blk[ov] != b || (v_rid[ov] >= 0 && !follows && v_key_k[ov] == 0)) {
+                            res_lost[v_src[ov] - 1] = 1
+                        }
+                    }
                     if op == IROp.ConstI && inst.dst >= 0 {
                         v_ckn[inst.dst] = 1; v_cval[inst.dst] = inst.imm
+                        v_rid[inst.dst] = MA_SRID_CONST
                     } else if op == IROp.LeaLocal && inst.dst >= 0 {
                         v_key_k[inst.dst] = MA_HF_LOCAL; v_key_id[inst.dst] = inst.imm; v_key_off[inst.dst] = 0
                         if inst.imm >= 0 && inst.imm < scnt && cur_srid[inst.imm] >= 0 {
@@ -209,6 +262,8 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                         v_key_k[inst.dst] = s_key_k[inst.imm]
                         v_key_id[inst.dst] = s_key_id[inst.imm]
                         v_key_off[inst.dst] = s_key_off[inst.imm]
+                        let nst = g_ma_slot_nst[inst.imm]
+                        v_vague[inst.dst] = (s_vague[inst.imm] != 0 || nst > 1 || (nst == 1 && g_all_slots[sstart + inst.imm].is_param != 0)) as i64
                         // `let ok = thread_valid(t)` followed by `if !ok`: the local still carries the test
                         if k > g_ma_blk_start[b] && g_ir[start + k - 1].op == IROp.SlotStore &&
                            g_ir[start + k - 1].imm == inst.imm && g_ir[start + k - 1].a >= 0 {
@@ -220,6 +275,8 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                         }
                     } else if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt && inst.a >= 0 {
                         cur_srid[inst.imm] = v_rid[inst.a]
+                        if v_key_k[inst.a] == MA_HF_LOCAL && v_key_id[inst.a] >= 0 && v_key_id[inst.a] < scnt { s_alias[v_key_id[inst.a]] = 1 }
+                        s_vague[inst.imm] = v_vague[inst.a]
                         s_key_k[inst.imm] = v_key_k[inst.a]
                         s_key_id[inst.imm] = v_key_id[inst.a]
                         s_key_off[inst.imm] = v_key_off[inst.a]
@@ -232,8 +289,10 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                         v_cmp_ok_t[inst.dst] = v_cmp_ok_t[inst.a]
                         v_cmp_lck[inst.dst] = v_cmp_lck[inst.a]
                         v_cmp_lrd[inst.dst] = v_cmp_lrd[inst.a]
+                        v_vague[inst.dst] = v_vague[inst.a]
                     } else if op == IROp.Add && inst.dst >= 0 && inst.a >= 0 && inst.b >= 0 {
                         if v_key_k[inst.a] != 0 && v_ckn[inst.b] != 0 {
+                            v_vague[inst.dst] = v_vague[inst.a]
                             v_key_k[inst.dst] = v_key_k[inst.a]
                             v_key_id[inst.dst] = v_key_id[inst.a]
                             v_key_off[inst.dst] = v_key_off[inst.a] + v_cval[inst.b]
@@ -246,15 +305,21 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                                cur_res[rid] == (MA_RES_OPEN | MA_RES_FAILED) {
                                 v_cmp_rid[inst.dst] = rid
                                 v_cmp_ok_t[inst.dst] = 1
+                            } else if rid >= 0 && rid < res_cnt {
+                                // The handle is read back out of a struct or through a pointer
+                                cur_res[rid] = MA_RES_OTHER
+                                res_esc[rid] = 1
                             }
                         }
                         if v_key_k[inst.a] != 0 && type_is_ptr(inst.tid) {
+                            v_vague[inst.dst] = (v_vague[inst.a] != 0 || ptr_writes) as i64
                             // Loading `*Mutex` field from struct param (e.g. `c.lock`): treat field offset as lock key
                             v_key_k[inst.dst] = v_key_k[inst.a]
                             v_key_id[inst.dst] = v_key_id[inst.a]
                             v_key_off[inst.dst] = v_key_off[inst.a] + inst.imm + 10000
                         }
                     } else if op == IROp.Store && inst.a >= 0 && inst.b >= 0 {
+                        if v_key_k[inst.b] == MA_HF_LOCAL && v_key_id[inst.b] >= 0 && v_key_id[inst.b] < scnt { s_alias[v_key_id[inst.b]] = 1 }
                         let srid = v_rid[inst.b]
                         if srid >= 0 && srid < res_cnt {
                             if v_key_k[inst.a] == MA_HF_LOCAL && v_key_id[inst.a] >= 0 && v_key_id[inst.a] < scnt && v_key_off[inst.a] == 0 && inst.imm == 0 {
@@ -315,6 +380,16 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                     } else if op == IROp.Call || op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
                         let fl = ma_call_flags(inst)
                         let rarg = ma_call_res_arg(inst)
+                        // A callee that locks needs the runtime record of every lock held here, and must check its own.
+                        if (fl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) == 0 {
+                            var holds = lck_lost
+                            var lh: i64 = 0
+                            while lh < lck_cnt { if (cur_lck[lh] & (MA_LK_WR | MA_LK_RD)) != 0 { holds = true }; lh += 1 }
+                            if holds && ma_call_may_lock(inst) {
+                                lck_lost = true
+                                if op == IROp.Call { g_ma_lk_held[inst.imm] = 1 }
+                            }
+                        }
                         var handled_arg: i64 = -1
                         let nct = ma_call_resource_params(inst, fl, &contracts[0])
                         if (fl & (MF_THREAD_JOIN | MF_THREAD_DETACH)) != 0 {
@@ -376,6 +451,7 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                         if (fl & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 && rarg >= 0 && rarg < acnt {
                             handled_arg = rarg
                             let av = g_pass_arg_a[rarg]
+                            if av < 0 || v_key_k[av] == 0 || v_vague[av] != 0 { lck_lost = true }
                             if av >= 0 && v_key_k[av] != 0 {
                                 let kk = v_key_k[av]; let kid = v_key_id[av]; let koff = v_key_off[av]
                                 var li: i64 = -1
@@ -396,6 +472,15 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                                     let is_wr = (fl & MF_RWLOCK_WR) != 0
                                     if multi { lck_bad[li] = 1 }
                                     let lst = cur_lck[li]
+                                    // Two names for what may be one lock, held at the same time
+                                    var lo: i64 = 0
+                                    while (fl & (MF_LOCK_ACQ | MF_LOCK_TRY)) != 0 && lo < lck_cnt {
+                                        if lo != li && (cur_lck[lo] & (MA_LK_WR | MA_LK_RD)) != 0 &&
+                                           ma_locks_may_alias(kk, kid, koff, lck_kind[lo], lck_id[lo], lck_off[lo]) {
+                                            lck_bad[li] = 1; lck_bad[lo] = 1
+                                        }
+                                        lo += 1
+                                    }
                                     if (fl & MF_LOCK_ACQ) != 0 {
                                         if lst == MA_LK_WR || lst == MA_LK_RD {
                                             if phase == 1 {
@@ -504,6 +589,10 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                         acnt = 0
                         // Bind newly acquired resource
                         if nrid >= 0 && nrid < res_cnt {
+                            // The previous handle of this call (in a loop) is still open: two handles, one state
+                            if (cur_res[nrid] & MA_RES_OPEN) != 0 { res_lost[nrid] = 1 }
+                            var os: i64 = 0
+                            while os < scnt { if cur_srid[os] == nrid { cur_srid[os] = MA_SRID_NONE }; os += 1 }
                             if res_fail[nrid] == 1 || res_fail[nrid] == 0 || res_fail[nrid] == 2 || res_fail[nrid] == 4 {
                                 cur_res[nrid] = MA_RES_OPEN | MA_RES_FAILED
                             } else {
@@ -584,7 +673,19 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                             }
                         }
                     }
+                    if inst.dst >= 0 && inst.dst < vc && v_rid[inst.dst] >= 0 && v_rid[inst.dst] < res_cnt { v_src[inst.dst] = v_rid[inst.dst] + 1; v_blk[inst.dst] = b }
+                    if inst.sret >= 0 && inst.sret < vc && v_rid[inst.sret] >= 0 && v_rid[inst.sret] < res_cnt { v_src[inst.sret] = v_rid[inst.sret] + 1; v_blk[inst.sret] = b }
+                    var ts: i64 = -1
+                    if op == IROp.SlotStore { ts = inst.imm }
+                    else if (op == IROp.Store || op == IROp.Memcpy) && inst.a >= 0 && v_key_k[inst.a] == MA_HF_LOCAL { ts = v_key_id[inst.a] }
+                    else if inst.sret >= 0 && inst.sret < vc && v_key_k[inst.sret] == MA_HF_LOCAL { ts = v_key_id[inst.sret] }
+                    if ts >= 0 && ts < scnt && s_alias[ts] != 0 && cur_srid[ts] >= 0 && cur_srid[ts] < res_cnt { res_lost[cur_srid[ts]] = 1 }
                     k += 1
+                }
+                var sa: i64 = 0
+                while sa < scnt {
+                    if s_alias[sa] != 0 && cur_srid[sa] >= 0 && cur_srid[sa] < res_cnt { res_lost[cur_srid[sa]] = 1 }
+                    sa += 1
                 }
 
                 // Propagate resource & lock state along outgoing CFG edges (with constant-branch, fail-check & try_lock refinement!)
@@ -669,7 +770,22 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
                             while s2 < scnt {
                                 let idx = dst * (scnt + 1) + s2
                                 var nv = cur_srid[s2]
-                                if !first && in_srid[idx] >= 0 && in_srid[idx] != nv { nv = in_srid[idx] }
+                                let ov = in_srid[idx]
+                                if !first && ov != nv {
+                                    // A handle or a constant (`var fd = -1`): the handle. Anything else depends on the path.
+                                    if nv == MA_SRID_CONST { nv = ov }
+                                    else if ov != MA_SRID_CONST {
+                                        for wi in 0..2 {
+                                            var wr = nv
+                                            if wi == 1 { wr = ov }
+                                            if wr < 0 { continue }
+                                            res_lost[wr] = 1
+                                            let ridx = dst * MA_MAX_RES + wr
+                                            if (in_res[ridx] & MA_RES_OTHER) == 0 { in_res[ridx] = in_res[ridx] | MA_RES_OTHER; chg = 1 }
+                                        }
+                                        nv = MA_SRID_MIXED
+                                    }
+                                }
                                 if nv != in_srid[idx] { in_srid[idx] = nv; chg = 1 }
                                 s2 += 1
                             }
@@ -689,7 +805,7 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
     // Stamp PRF_RES_BALANCED uniformly across ALL sites of cleanly balanced, non-escaping resources & locks
     var r3: i64 = 0
     while !refined && r3 < res_cnt {
-        if res_bad[r3] == 0 && res_esc[r3] == 0 && res_acq_ir[r3] >= 0 && res_rel_ir[r3] >= 0 {
+        if res_bad[r3] == 0 && res_esc[r3] == 0 && res_lost[r3] == 0 && res_acq_ir[r3] >= 0 && res_rel_ir[r3] >= 0 {
             g_ir[start + res_acq_ir[r3]].proof = g_ir[start + res_acq_ir[r3]].proof | PRF_RES_BALANCED
         }
         r3 += 1
@@ -699,11 +815,11 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
         let tag = g_ma_free_inst_aid[ks]
         if tag >= 1000 {
             let rid = tag - 1000
-            if rid >= 0 && rid < res_cnt && res_bad[rid] == 0 && res_esc[rid] == 0 && res_acq_ir[rid] >= 0 && res_rel_ir[rid] >= 0 {
+            if rid >= 0 && rid < res_cnt && res_bad[rid] == 0 && res_esc[rid] == 0 && res_lost[rid] == 0 && res_acq_ir[rid] >= 0 && res_rel_ir[rid] >= 0 {
                 g_ir[start + ks].proof = g_ir[start + ks].proof | PRF_RES_BALANCED
             }
         } else if tag >= 0 && tag < lck_cnt {
-            if lck_bad[tag] == 0 && lck_acq_ir[tag] >= 0 && lck_rel_ir[tag] >= 0 {
+            if !lck_lost && g_ma_lk_held[fi] == 0 && lck_bad[tag] == 0 && lck_acq_ir[tag] >= 0 && lck_rel_ir[tag] >= 0 {
                 g_ir[start + ks].proof = g_ir[start + ks].proof | PRF_RES_BALANCED
             }
         }
@@ -727,5 +843,10 @@ fn audit_fn_resources_and_locks(fi: i64, blk_cnt: i64, rpo_cnt: i64, sstart: i64
     sys_munmap(s_key_k as *u8, (scnt + 1) * sizeof(i64))
     sys_munmap(s_key_id as *u8, (scnt + 1) * sizeof(i64))
     sys_munmap(s_key_off as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(s_alias as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(s_vague as *u8, (scnt + 1) * sizeof(i64))
+    sys_munmap(v_src as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_blk as *u8, (vc + 1) * sizeof(i64))
+    sys_munmap(v_vague as *u8, (vc + 1) * sizeof(i64))
 }
 
