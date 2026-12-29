@@ -19,6 +19,7 @@ import ir.ir_defs
 import audit.state as audit_state
 import audit.helpers as audit_helpers
 import audit.unique_paired
+import audit.summaries
 import opt.common
 
 const CO_ROLE_NONE    = 0
@@ -32,16 +33,34 @@ fn co_is_ptr_to(tid: i64, s_tid: i64) -> bool {
     return tid >= 0 && tid < g_type_cnt && g_types[tid].kind == TypeKind.Ptr && g_types[tid].inner == s_tid
 }
 
+// Type walks visit each struct once (depth 0 starts a new walk), so they need no
+// depth limit. A walk that stopped early would report "not mentioned".
+var g_co_seen: *i64 = null
+var g_co_seen_cap: i64 = 0
+var g_co_walk: i64 = 0
+
+fn co_first_visit(si: i64) -> bool {
+    if g_co_seen == null || g_co_seen_cap < g_struct_cnt {
+        g_co_seen = mmap_alloc_buf(g_struct_cnt + 1, sizeof(i64)) as *i64
+        g_co_seen_cap = g_struct_cnt
+        if g_co_seen == null { return true }
+    }
+    if g_co_seen[si] == g_co_walk { return false }
+    g_co_seen[si] = g_co_walk
+    return true
+}
+
 fn co_tid_mentions(tid: i64, s_tid: i64, depth: i64) -> bool {
-    if tid < 0 || tid >= g_type_cnt || depth > 4 { return false }
+    if tid < 0 || tid >= g_type_cnt { return false }
     if tid == s_tid { return true }
+    if depth == 0 { g_co_walk += 1 }
     let k = g_types[tid].kind
     if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.Array {
         return co_tid_mentions(g_types[tid].inner, s_tid, depth + 1)
     }
     if k == TypeKind.Struct || k == TypeKind.Union {
         let si = g_types[tid].count
-        if si >= 0 && si < g_struct_cnt {
+        if si >= 0 && si < g_struct_cnt && co_first_visit(si) {
             let fs = g_structs[si].field_start
             let fc = g_structs[si].field_count
             var j: i64 = 0
@@ -962,7 +981,8 @@ fn cs_ptr_struct_si(tid: i64) -> i64 {
 }
 
 fn cs_tid_disqualify_ptr_targets(tid: i64, cand_ok: *i64, depth: i64) {
-    if tid < 0 || tid >= g_type_cnt || depth > 5 { return }
+    if tid < 0 || tid >= g_type_cnt { return }
+    if depth == 0 { g_co_walk += 1 }
     let k = g_types[tid].kind
     if k == TypeKind.Ptr {
         let si = cs_ptr_struct_si(tid)
@@ -972,7 +992,7 @@ fn cs_tid_disqualify_ptr_targets(tid: i64, cand_ok: *i64, depth: i64) {
         cs_tid_disqualify_ptr_targets(g_types[tid].inner, cand_ok, depth + 1)
     } else if k == TypeKind.Struct || k == TypeKind.Union {
         let si = g_types[tid].count
-        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 {
+        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 && co_first_visit(si) {
             let fs = g_structs[si].field_start; let fc = g_structs[si].field_count
             var j: i64 = 0
             while j < fc {
@@ -980,11 +1000,30 @@ fn cs_tid_disqualify_ptr_targets(tid: i64, cand_ok: *i64, depth: i64) {
                 j += 1
             }
         }
+    } else if k == TypeKind.FnPtr {
+        cs_tid_disqualify_ptr_targets(g_types[tid].inner, cand_ok, depth + 1)
+        let ps = g_types[tid].param_start; let pc = g_types[tid].count
+        var j: i64 = 0
+        while j < pc {
+            cs_tid_disqualify_ptr_targets(g_fnptr_params[ps + j], cand_ok, depth + 1)
+            j += 1
+        }
     }
 }
 
+// A program can declare its own functions under these names; only the ones of
+// std.mem return a new block of the requested size.
+fn cs_std_alloc_kind(fi: i64) -> i64 {
+    let cf = &g_funcs[fi]
+    if cf.is_runtime_fn == 0 && !ma_file_ends_with(cf.file, "std/mem.fsc") { return 0 }
+    if str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc") || str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc") { return 1 }
+    if str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc_zeroed") || str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc_zeroed") { return 2 }
+    return 0
+}
+
 fn cs_tid_mark_escape(tid: i64, cand_esc: *i64, depth: i64) {
-    if tid < 0 || tid >= g_type_cnt || depth > 5 { return }
+    if tid < 0 || tid >= g_type_cnt { return }
+    if depth == 0 { g_co_walk += 1 }
     let k = g_types[tid].kind
     if k == TypeKind.Ptr {
         let si = cs_ptr_struct_si(tid)
@@ -994,7 +1033,7 @@ fn cs_tid_mark_escape(tid: i64, cand_esc: *i64, depth: i64) {
         cs_tid_mark_escape(g_types[tid].inner, cand_esc, depth + 1)
     } else if k == TypeKind.Struct || k == TypeKind.Union {
         let si = g_types[tid].count
-        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 {
+        if si >= 0 && si < g_struct_cnt && g_structs[si].laid_out != 0 && co_first_visit(si) {
             let fs = g_structs[si].field_start; let fc = g_structs[si].field_count
             var j: i64 = 0
             while j < fc {
@@ -1161,12 +1200,10 @@ fn audit_closed_spatial_types() {
                     if op == IROp.ConstI {
                         v_is_c[d] = 1; v_cval[d] = inst.imm
                     } else if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt {
-                        let cf = &g_funcs[inst.imm]
-                        let is_ha  = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc") ||
-                                     str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc")
-                        let is_haz = str_eq_cstr(cf.name_ptr, cf.name_len, "heap_alloc_zeroed") ||
-                                     str_eq_cstr(cf.name_ptr, cf.name_len, "mem_alloc_zeroed")
-                        if (is_ha || is_haz) && parg_c >= 1 {
+                        let akind = cs_std_alloc_kind(inst.imm)
+                        let is_haz = (akind == 2)
+                        if akind != 0 && parg_c >= 1 {
+                            v_asz[d] = -1       // new block, size not constant
                             let sv = parg_v[0]
                             if sv >= 0 && sv < vc && v_dcnt[sv] == 1 && v_is_c[sv] != 0 && v_cval[sv] > 0 {
                                 v_asz[d] = v_cval[sv]
@@ -1190,7 +1227,7 @@ fn audit_closed_spatial_types() {
         while i < cnt {
             let inst = &g_ir[start + i]
             if inst.op == IROp.Mov && inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc &&
-               v_dcnt[inst.dst] == 1 && v_asz[inst.a] > 0 {
+               v_dcnt[inst.dst] == 1 && v_asz[inst.a] != 0 {
                 v_asz[inst.dst] = v_asz[inst.a]
                 v_az[inst.dst]  = v_az[inst.a]
             }
@@ -1259,6 +1296,22 @@ fn audit_closed_spatial_types() {
                         v_raws[inst.dst] = src_si
                     } else {
                         cs_tid_disqualify_ptr_targets(g_structs[src_si].type_id, cand_ok, 0)
+                    }
+                }
+                // Cast TO pointer-to-T: the pointers stored inside T have an unknown origin,
+                // unless the address is null or a block that was just allocated.
+                if inst.tid != src_tid && inst.tid >= 0 && inst.tid < g_type_cnt {
+                    let is_null_src = (inst.a >= 0 && inst.a < vc && v_dcnt[inst.a] == 1 && v_is_c[inst.a] != 0 && v_cval[inst.a] == 0)
+                    let is_new_src  = (inst.a >= 0 && inst.a < vc && v_asz[inst.a] != 0)
+                    if g_types[inst.tid].kind == TypeKind.Ptr && !is_null_src && !is_new_src {
+                        cs_tid_disqualify_ptr_targets(g_types[inst.tid].inner, cand_ok, 0)
+                    }
+                    // A function pointer cast reinterprets the arguments and the result.
+                    if g_types[inst.tid].kind == TypeKind.FnPtr && !is_null_src {
+                        cs_tid_disqualify_ptr_targets(inst.tid, cand_ok, 0)
+                    }
+                    if src_tid >= 0 && src_tid < g_type_cnt && g_types[src_tid].kind == TypeKind.FnPtr {
+                        cs_tid_disqualify_ptr_targets(src_tid, cand_ok, 0)
                     }
                 }
                 // Cast FROM pointer-to-(something mentioning *T) to another pointer type (e.g., **S -> *u8)
@@ -1393,12 +1446,21 @@ fn audit_closed_spatial_types() {
                 parg_c = 0
             } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall || op == IROp.Asm {
                 if dst_si >= 0 { cand_ok[dst_si] = 0 }
+                // Foreign code can write any pointer into memory it can reach, and the
+                // pointers inside what it returns have an unknown origin.
+                let is_foreign = (op != IROp.CallInd || ((inst.proof >> 24) & FNPTR_EXTERN) != 0)
+                if is_foreign && (op == IROp.CallExtern || op == IROp.CallInd) {
+                    cs_tid_disqualify_ptr_targets(inst.tid, cand_ok, 0)
+                }
                 var ai: i64 = 0
                 while ai < parg_c {
                     let av = parg_v[ai]
                     if av >= 0 && av < vc {
                         if v_raws[av] >= 0 {
                             cs_tid_disqualify_ptr_targets(g_structs[v_raws[av]].type_id, cand_ok, 0)
+                        }
+                        if is_foreign && v_tid[av] >= 0 && v_tid[av] < g_type_cnt && g_types[v_tid[av]].kind == TypeKind.Ptr {
+                            cs_tid_disqualify_ptr_targets(g_types[v_tid[av]].inner, cand_ok, 0)
                         }
                         cs_tid_mark_escape(v_tid[av], cand_esc, 0)
                         // Passing **S to extern/asm/indirect could overwrite *S
