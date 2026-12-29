@@ -157,6 +157,7 @@ SUITE=(
     "h4d-deps:$ROOT/tests/gpu/test_h4d_deps.sh $FICSHC"
     "h5-nv:$ROOT/tests/gpu/test_h5_nv.sh $FICSHC"
     "nv2-subgroups:$ROOT/tests/gpu/test_nv2_subgroups.sh $FICSHC"
+    "gpu-regress:$ROOT/tests/gpu/test_gpu_regress.sh $FICSHC"
     "isa-sim:$ROOT/tests/test_gpu_sim.sh $FICSHC"
     "bundles:$ROOT/tests/test_gpu_bundles.sh $FICSHC"
 )
