@@ -541,6 +541,17 @@ fn cpu_count() -> i64 {
     }
 }
 
+var g_spin_ok: i32 = 0   // 0 = not measured yet, 1 = one CPU (never spin), 2 = several
+fn cpu_spin_ok() -> bool {
+    var s = @atomic_load(&g_spin_ok, relaxed)
+    if s == 0 {
+        s = 1
+        if cpu_count() > 1 { s = 2 }
+        @atomic_store(&g_spin_ok, s, relaxed)
+    }
+    return s == 2
+}
+
 // 4. Foundational Zero-Init Synchronization Primitives
 
 // --- SpinLock (TTAS with PAUSE hint; zero-initialized) ---
@@ -1444,17 +1455,61 @@ struct ThreadPool {
     qlen: i64,
     active: i64,
     stopping: bool,
+    spinning: i64,      // idle workers still polling qlen (protected by mtx)
+    sleeping: i64,      // workers in cond_wait(has_work) (protected by mtx)
+    waking: i64,        // of those, how many were notified but have not run yet (protected by mtx)
     mtx: Mutex,
     has_work: CondVar,
     has_space: CondVar,
     idle_cv: CondVar,
 }
 
+// About 1-2 us: longer than the gap between submissions of short tasks, shorter than a sleep and wake-up.
+const TPOOL_SPIN = 64
+
+// Poll until a task is queued or the pool stops, for at most TPOOL_SPIN rounds. Called without mtx.
+@inline(never)
+fn tpool_poll(tp: *ThreadPool) {
+    var i: i64 = 0
+    while i < TPOOL_SPIN && @atomic_load(&tp.qlen, relaxed) == 0 && !@atomic_load(&tp.stopping, relaxed) {
+        @pause(); @pause(); @pause(); @pause()
+        i += 1
+    }
+}
+
+// Called with mtx held after queueing: how many sleeping workers to notify for the queued tasks that no
+// polling or already notified worker will take.
+@inline(always)
+fn tpool_wake_count(tp: *ThreadPool) -> i64 {
+    var n = tp.qlen - tp.spinning - tp.waking
+    let avail = tp.sleeping - tp.waking
+    if n > avail { n = avail }
+    if n <= 0 { return 0 }
+    tp.waking += n
+    return n
+}
+
+@inline(always)
+fn tpool_notify(tp: *ThreadPool, n: i64) {
+    if n == 1 { cond_notify_one(&tp.has_work) } else if n > 1 { cond_notify_all(&tp.has_work) }
+}
+
 fn tpool_worker_main(tp: *ThreadPool) {
     mutex_lock(&tp.mtx)
     loop {
         while tp.qlen == 0 && !tp.stopping {
+            if cpu_spin_ok() {
+                tp.spinning += 1
+                mutex_unlock(&tp.mtx)
+                tpool_poll(tp)
+                mutex_lock(&tp.mtx)
+                tp.spinning -= 1
+                if tp.qlen != 0 || tp.stopping { break }
+            }
+            tp.sleeping += 1
             cond_wait(&tp.has_work, &tp.mtx)
+            tp.sleeping -= 1
+            if tp.waking > 0 { tp.waking -= 1 }
         }
         if tp.qlen == 0 && tp.stopping {
             mutex_unlock(&tp.mtx)
@@ -1464,7 +1519,7 @@ fn tpool_worker_main(tp: *ThreadPool) {
         let a = tp.queue[tp.qhead].arg
         tp.qhead += 1
         if tp.qhead >= tp.qcap { tp.qhead = 0 }
-        tp.qlen -= 1
+        @atomic_store(&tp.qlen, tp.qlen - 1, relaxed)
         tp.active += 1
         cond_notify_one(&tp.has_space)
         mutex_unlock(&tp.mtx)
@@ -1495,6 +1550,9 @@ fn tpool_worker_main(tp: *ThreadPool) {
     tp.qlen = 0
     tp.active = 0
     tp.stopping = false
+    tp.spinning = 0
+    tp.sleeping = 0
+    tp.waking = 0
     tp.mtx.state = 0u64
     tp.has_work.state = 0u64
     tp.has_space.state = 0u64
@@ -1564,9 +1622,10 @@ fn tpool_worker_main(tp: *ThreadPool) {
     tp.queue[tp.qtail].arg = arg
     tp.qtail += 1
     if tp.qtail >= tp.qcap { tp.qtail = 0 }
-    tp.qlen += 1
-    cond_notify_one(&tp.has_work)
+    @atomic_store(&tp.qlen, tp.qlen + 1, relaxed)
+    let wake = tpool_wake_count(tp)
     mutex_unlock(&tp.mtx)
+    tpool_notify(tp, wake)
     return true
 }
 
@@ -1581,9 +1640,10 @@ fn tpool_worker_main(tp: *ThreadPool) {
     tp.queue[tp.qtail].arg = arg
     tp.qtail += 1
     if tp.qtail >= tp.qcap { tp.qtail = 0 }
-    tp.qlen += 1
-    cond_notify_one(&tp.has_work)
+    @atomic_store(&tp.qlen, tp.qlen + 1, relaxed)
+    let wake = tpool_wake_count(tp)
     mutex_unlock(&tp.mtx)
+    tpool_notify(tp, wake)
     return true
 }
 
@@ -1667,6 +1727,36 @@ fn par_for_worker(raw: *void) {
     }
 }
 
+@inline(never)
+fn par_for_cancel(tp: *ThreadPool, st: *ParForState) {
+    mutex_lock(&tp.mtx)
+    var r = tp.qhead
+    var w = tp.qhead
+    var k: i64 = 0
+    var taken: i64 = 0
+    let n = tp.qlen
+    while k < n {
+        if tp.queue[r].arg == (st as *void) {
+            taken += 1
+        } else {
+            if w != r { tp.queue[w] = tp.queue[r] }
+            w += 1
+            if w >= tp.qcap { w = 0 }
+        }
+        r += 1
+        if r >= tp.qcap { r = 0 }
+        k += 1
+    }
+    if taken > 0 {
+        tp.qtail = w
+        @atomic_store(&tp.qlen, n - taken, relaxed)
+        if n == taken && tp.active == 0 { cond_notify_all(&tp.idle_cv) }
+        cond_notify_all(&tp.has_space)
+        let _ = @atomic_fetch_sub(&st.remaining.val, taken, acq_rel)
+    }
+    mutex_unlock(&tp.mtx)
+}
+
 fn parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *void), ctx: *void) {
     if count <= 0 { return }
     var ch = chunk
@@ -1696,32 +1786,40 @@ fn parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *voi
     st.done_cv.state = 0u64
 
     // Submit all worker tasks under a single mutex acquisition with one batch notify
+    var submitted: i64 = 0
     if want > 0 {
         mutex_lock(&tp.mtx)
-        var submitted: i64 = 0
         if !tp.stopping {
             while submitted < want && tp.qlen < tp.qcap {
                 tp.queue[tp.qtail].func = par_for_worker
                 tp.queue[tp.qtail].arg = (&st) as *void
                 tp.qtail += 1
                 if tp.qtail >= tp.qcap { tp.qtail = 0 }
-                tp.qlen += 1
+                @atomic_store(&tp.qlen, tp.qlen + 1, relaxed)
                 submitted += 1
             }
         }
         if submitted > 0 {
             @atomic_fetch_add(&st.remaining.val, submitted, relaxed)
-            if submitted == 1 {
-                cond_notify_one(&tp.has_work)
-            } else {
-                cond_notify_all(&tp.has_work)
-            }
         }
+        let wake = tpool_wake_count(tp)
         mutex_unlock(&tp.mtx)
+        tpool_notify(tp, wake)
     }
 
     // Caller thread participates directly in chunk execution
     par_for_run_chunks(&st)
+
+    // All chunks are claimed. Take back helper tasks that no worker has started: they have nothing left to do,
+    // and if every worker is itself waiting in a nested parallel_for, none would ever start them.
+    if submitted > 0 && @atomic_load(&st.remaining.val, acquire) > 1 {
+        par_for_cancel(tp, &st)
+        var sp: i64 = 0
+        while sp < TPOOL_SPIN && @atomic_load(&st.remaining.val, acquire) > 1 {
+            @pause(); @pause(); @pause(); @pause()
+            sp += 1
+        }
+    }
 
     // Release caller's ref; if workers are still active, wait until last worker sets st.done
     if @atomic_fetch_sub(&st.remaining.val, 1, acq_rel) > 1 {
