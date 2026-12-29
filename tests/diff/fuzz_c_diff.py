@@ -107,6 +107,7 @@ def run_one_seed(seed: int, args, env_caps: dict):
             ("opt:-O2", ["-O2", "--memory=fast", "--mem-warnings-as-errors"]),
             ("opt:-O3", ["-O3", "--memory=fast", "--mem-warnings-as-errors"]),
             ("opt:-Oz", ["-Oz", "--memory=fast", "--mem-warnings-as-errors"]),
+            ("mem:verified", ["-O2", "--memory=verified", "--mem-warnings-as-errors"]),
             ("mem:strict", ["-O2", "--memory=strict", "--mem-warnings-as-errors"]),
             ("mem:prov", ["-O2", "--memory=provenance", "--mem-warnings-as-errors"]),
         ]

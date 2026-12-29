@@ -249,6 +249,7 @@ def run_one_seed(seed: int, args):
             ("-O2", "fast"),
             ("-O3", "fast"),
             ("-Oz", "fast"),
+            ("-O2", "verified"),
             ("-O2", "strict"),
             ("-O2", "provenance"),
         ]

@@ -130,12 +130,12 @@ run_s1_check "$WORK/s1/t5_bug_f31_uaf.fsc"         bug   mem_uaf
 S2_ITERS=2000
 if [ "$DEEP" -eq 1 ]; then S2_ITERS=50000; fi
 echo "[S2] 16-thread soak & fault injection (iters/thread=$S2_ITERS, inject=0..14)..."
-for m in fast strict provenance tsan full; do
+for m in fast verified strict provenance tsan full; do
     "$FICSHC" -I "$ROOT" -O2 "--memory=$m" --no-mem-audit "$SDIR/stress_mt_fault_inject.fsc" -o "$WORK/s2_$m"
 done
 
-# Clean soak (--inject=0) across all 5 checking modes
-for m in fast strict provenance tsan full; do
+# Clean soak (--inject=0) across all 6 checking modes
+for m in fast verified strict provenance tsan full; do
     it="$S2_ITERS"
     if [ "$m" = "full" ] && [ "$DEEP" -eq 0 ]; then it=500; fi
     "$WORK/s2_$m" 0 "$it"
@@ -176,7 +176,7 @@ for seed in $(seq 1 "$S3_SEEDS"); do
     src="$WORK/s3/clean_${seed}.fsc"
     "$WORK/fuzz_s3" "$seed" 0 "$src"
     ref_out=""
-    for m in off fast strict provenance tsan full; do
+    for m in off fast verified strict provenance tsan full; do
         "$FICSHC" -I "$ROOT" -O2 "--memory=$m" --mem-warnings-as-errors "$src" -o "$WORK/s3/bin_${seed}_${m}"
         cur_out=$("$WORK/s3/bin_${seed}_${m}")
         if [ -z "$ref_out" ]; then

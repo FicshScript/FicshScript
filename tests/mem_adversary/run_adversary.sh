@@ -137,7 +137,7 @@ run_one_case() {
 
     # --- Dimension 4: Clean-Control Oracle across all 6 memory modes & opt levels ---
     if [ "$kind" = "clean" ]; then
-        local modes="off fast strict provenance tsan full"
+        local modes="off fast verified strict provenance tsan full"
         local opts="-O2"
         if [ "$FULL_MATRIX" -eq 1 ]; then
             opts="-O0 -O1 -O2 -O3 -Os -Oz"

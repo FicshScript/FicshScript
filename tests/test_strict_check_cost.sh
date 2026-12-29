@@ -30,7 +30,7 @@ fail() {
 OOB_CASES="affine-overflow affine-underflow guard-plus2 guard-else guard-minus2 sym-plus1 short-object churn-overflow realloc-overflow thread-overflow"
 UAF_CASES="freed-object churn-uaf"
 
-for mode in strict provenance full; do
+for mode in verified strict provenance full; do
     for opt in -O0 -O2; do
         cfg="$mode $opt"
         # One binary per configuration: right after a threaded run exits, the kernel can still hold its

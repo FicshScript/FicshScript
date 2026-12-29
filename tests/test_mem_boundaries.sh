@@ -39,7 +39,7 @@ record_fail() {
 # =========================================================================
 # Part A: Runtime metadata boundary tests across modes and opt levels
 # =========================================================================
-for mode in fast strict provenance tsan full; do
+for mode in fast verified strict provenance tsan full; do
     for opt in -O0 -O2; do
         BIN="$WORK/rt_${mode}${opt}"
         out=$("$FICSHC" -I "$ROOT" "$opt" "--memory=$mode" --no-mem-audit "$SRC" -o "$BIN" 2>&1)
@@ -56,7 +56,7 @@ for mode in fast strict provenance tsan full; do
             record_fail "RT-CLEAN $mode $opt" "expected rc=0, got rc=$rc: $(echo "$out" | head -n 3 | tr '\n' ' ')"
         fi
 
-        if [ "$mode" = "strict" ] || [ "$mode" = "provenance" ] || [ "$mode" = "full" ]; then
+        if [ "$mode" = "verified" ] || [ "$mode" = "strict" ] || [ "$mode" = "provenance" ] || [ "$mode" = "full" ]; then
             for sub in oob-64 oob-65 oob-32752 oob-32753 oob-262145 uaf-32753; do
                 out=$(timeout 15 "$BIN" "$sub" 2>&1)
                 rc=$?
