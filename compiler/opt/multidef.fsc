@@ -806,3 +806,157 @@ fn opt_multidef_cleanup_fn(fi: i64, enabled: bool) -> i64 {
     }
     return total
 }
+
+// --- Code sinking ---
+// A pure value (no load) computed before a branch and read only behind it moves to the deepest place that every read passes: right after the
+// last branch before the first read, or the start of a block that only that branch reaches. One backward scan; loads stay where they are, because
+// an early load that misses the cache is worth more than the instruction.
+var g_sk_i: *i64 = null               // per instruction, 4 words: segment, previous branch in the segment (or -1), list head, list next
+var g_sk_icap: i64 = 0
+var g_sk_v: *i64 = null               // per vreg, 3 words: first and last read (2 * position, + 1 = moved behind that position), next definition
+var g_sk_vcap: i64 = 0
+var g_sk_s: *i64 = null               // per segment, 2 words: first position, the only branch that enters it (or -1)
+var g_sk_scap: i64 = 0
+
+@inline(always)
+fn sk_read(v: i64, i: i64) {
+    if v >= 0 {
+        let p = &g_sk_v[v * 3]
+        if p[0] < 0 { p[0] = i * 2 }
+        p[1] = i * 2
+    }
+}
+
+// No definition of the operand between the old and the new place.
+@inline(always)
+fn sk_stable(v: i64, p: i64) -> bool {
+    if v < 0 { return true }
+    let d = g_sk_v[v * 3 + 2]
+    return d < 0 || d > p
+}
+
+@inline(always)
+fn sk_moved(v: i64, p: i64) {
+    if v >= 0 {
+        let q = &g_sk_v[v * 3]
+        if g_opt_use_cnt[v] == 1 { q[0] = p * 2 + 1 }
+        if q[1] < p * 2 + 1 { q[1] = p * 2 + 1 }
+    }
+}
+
+fn opt_sink_fn(fi: i64) -> i64 {
+    let start = g_funcs[fi].ir_start
+    let cnt   = g_funcs[fi].ir_count
+    let vc    = g_funcs[fi].vreg_count
+    let lc    = g_funcs[fi].label_count
+    if cnt <= 4 || lc <= 0 { return 0 }
+    count_defs_and_uses(fi)
+    opt_build_lbl_info(fi)
+    if g_sk_icap < cnt + 8 {
+        g_sk_icap = cnt * 2 + 64
+        g_sk_i = mmap_alloc_buf(g_sk_icap * 4, 8) as *i64
+    }
+    if g_sk_vcap < vc + 8 {
+        g_sk_vcap = vc * 2 + 64
+        g_sk_v = mmap_alloc_buf(g_sk_vcap * 3, 8) as *i64
+    }
+    if g_sk_scap < lc + 8 {
+        g_sk_scap = lc * 2 + 64
+        g_sk_s = mmap_alloc_buf(g_sk_scap * 2, 8) as *i64
+    }
+    let vtab = g_sk_v
+    let itab = g_sk_i
+    let stab = g_sk_s
+    opt_fill_i64(vtab, vc * 3, -1)
+    var seg: i64 = 0
+    var br: i64 = -1
+    var falls: bool = true
+    stab[0] = 0
+    stab[1] = -1
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        let it = &itab[i * 4]
+        if op == IROp.Label {
+            seg += 1
+            br = -1
+            stab[seg * 2] = i
+            stab[seg * 2 + 1] = -1
+            let l = inst.dst
+            if !falls && l >= 0 && l < lc && g_lp_refs[l] == 1 { stab[seg * 2 + 1] = g_lp_minj[l] }
+            falls = true
+        } else if op != IROp.Nop {
+            sk_read(inst.a, i)
+            sk_read(inst.b, i)
+            sk_read(inst.sret, i)
+            if inst_uses_aux_vreg(inst) { sk_read(inst.aux, i) }
+        }
+        it[0] = seg
+        it[1] = br
+        it[2] = -1
+        if op == IROp.BrZ || op == IROp.BrNZ { br = i }
+        else if op == IROp.Jmp || op == IROp.Ret || op == IROp.Switch { falls = false }
+        i += 1
+    }
+    var moved: i64 = 0
+    var k = cnt - 1
+    while k >= 0 {
+        let inst = &g_ir[start + k]
+        let op = inst.op
+        let v = inst.dst
+        if v < 0 || !inst_has_vreg_dst(op) { k -= 1; continue }
+        let vt = &vtab[v * 3]
+        let fu = vt[0]
+        if fu > k * 2 && g_opt_def_cnt[v] == 1 && inst_is_pure(op) {
+            // the deepest place in front of the first read
+            let fp = fu >> 1
+            var sg = itab[fp * 4]
+            var p = fp
+            if (fu & 1) == 0 {
+                p = itab[fp * 4 + 1]
+                if p < 0 && sg != itab[k * 4] { p = stab[sg * 2] }
+            }
+            if p > k && itab[(vt[1] >> 1) * 4] == sg {
+                // every path to it passes this instruction, and runs forward
+                let ks = itab[k * 4]
+                var steps: i64 = 0
+                while sg != ks && steps < 8 {
+                    let t = stab[sg * 2 + 1]
+                    if t <= k || stab[sg * 2] < t { break }
+                    sg = itab[t * 4]
+                    steps += 1
+                }
+                if sg == ks && sk_stable(inst.a, p) && sk_stable(inst.b, p) && sk_stable(inst.sret, p) &&
+                   (!inst_uses_aux_vreg(inst) || sk_stable(inst.aux, p)) {
+                    itab[k * 4 + 3] = itab[p * 4 + 2]
+                    itab[p * 4 + 2] = k
+                    itab[k * 4 + 1] = -2
+                    sk_moved(inst.a, p)
+                    sk_moved(inst.b, p)
+                    sk_moved(inst.sret, p)
+                    if inst_uses_aux_vreg(inst) { sk_moved(inst.aux, p) }
+                    moved += 1
+                }
+            }
+        }
+        vt[2] = k
+        k -= 1
+    }
+    if moved == 0 { return 0 }
+    let new_start = g_ir_cnt
+    i = 0
+    while i < cnt {
+        if itab[i * 4 + 1] != -2 && g_ir[start + i].op != IROp.Nop { ir_emit_copy(&g_ir[start + i]) }
+        var m = itab[i * 4 + 2]
+        while m >= 0 {
+            ir_emit_copy(&g_ir[start + m])
+            m = itab[m * 4 + 3]
+        }
+        i += 1
+    }
+    ir_install_rebuilt(fi, new_start)
+    ir_reclaim_old()
+    g_stat_licm += moved
+    return moved
+}
