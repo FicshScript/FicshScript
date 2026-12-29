@@ -11,7 +11,7 @@
 #   - --memory=fast and --memory=strict vs --memory=off compute overhead <= 8.0% (matmul, hash, simd)
 #   - --memory=fast vs --memory=off churn+scan overhead <= 5.0% (bench_mem_modes.fsc)
 #   - --memory=strict vs --memory=off churn+scan overhead <= 15.0% (bench_mem_modes.fsc, ~35us cold-start)
-#   - Self-host compile time (--time-passes) <= 1600 ms (best of 3; includes GPU middle-end & SPIR-V/AMDGPU/NV-SASS backends)
+#   - Self-host compile cost: <= 17.0B retired user instructions (hardware PMU via tests/tools/count_insts.py), falling back to --time-passes <= 1600 ms (best of 3) when PMU is unavailable
 
 set -euo pipefail
 export LC_ALL=C
@@ -24,6 +24,9 @@ trap 'rm -rf "$WORK"' EXIT
 COMPILER_SRCS=("$ROOT/compiler/ficshc.fsc")
 
 # Default strict local gates (Ryzen 7700X reference); relax noisy-VM ceilings under CI=true
+# Instruction-count gate is load-independent (spread <1e-7 on hardware PMU); same ceiling locally and in CI.
+# Measured when the gate was set: 15.99B instructions.
+S6_COMPILE_GATE_INSTS="${S6_COMPILE_GATE_INSTS:-17000000000}"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
     S6_COMPILE_GATE_MS="${S6_COMPILE_GATE_MS:-3500.0}"
     S6_COMPUTE_GATE_PCT="${S6_COMPUTE_GATE_PCT:-35.0}"
@@ -38,17 +41,34 @@ else
     S6_PROV_MEM_GATE_PCT="${S6_PROV_MEM_GATE_PCT:-25.0}"
 fi
 
-echo "[S6] 1/3 Measuring self-host compile time (gate <= ${S6_COMPILE_GATE_MS} ms, best of 3)..."
-BEST_COMPILE_MS=999999
-for run in 1 2 3; do
-    t_out=$("$FICSHC" --time-passes -O2 "${COMPILER_SRCS[@]}" -o "$WORK/ficshc_timed" 2>&1)
-    ms=$(echo "$t_out" | awk '/TOTAL/ { print $3 }' | tail -n1)
-    if [ -n "$ms" ]; then
-        BEST_COMPILE_MS=$(awk -v a="$BEST_COMPILE_MS" -v b="$ms" 'BEGIN { print (b < a) ? b : a }')
+COUNT_INSTS="$ROOT/tests/tools/count_insts.py"
+USED_INST_GATE=0
+if [ "${S6_FORCE_WALL_GATE:-0}" != "1" ] && [ -f "$COUNT_INSTS" ] && command -v python3 >/dev/null 2>&1; then
+    echo "[S6] 1/3 Measuring self-host compile instructions (gate <= ${S6_COMPILE_GATE_INSTS} insts)..."
+    ci_out=$(python3 "$COUNT_INSTS" --runs 1 --quiet -- "$FICSHC" -O2 "${COMPILER_SRCS[@]}" -o "$WORK/ficshc_timed")
+    ci_insts=$(echo "$ci_out" | awk '{for(i=1;i<=NF;i++) if($i~/^INSTS=/) {sub(/^INSTS=/,"",$i); print $i}}')
+    ci_wall=$(echo "$ci_out" | awk '{for(i=1;i<=NF;i++) if($i~/^WALL_MS=/) {sub(/^WALL_MS=/,"",$i); print $i}}')
+    if [ -n "$ci_insts" ] && [ "$ci_insts" -gt 0 ] 2>/dev/null; then
+        USED_INST_GATE=1
+        echo "  self-host compile: ${ci_insts} insts (${ci_wall} ms wall; gate: <= ${S6_COMPILE_GATE_INSTS} insts)"
+        awk -v v="$ci_insts" -v g="$S6_COMPILE_GATE_INSTS" 'BEGIN { if (v > g) { print "FAIL [S6]: self-host compile instructions " v " > " g > "/dev/stderr"; exit 1 } }'
+    else
+        echo "  note: hardware PMU unavailable (INSTS=${ci_insts:-none}); falling back to wall-time gate"
     fi
-done
-echo "  self-host compile best: ${BEST_COMPILE_MS} ms (gate: <= ${S6_COMPILE_GATE_MS} ms)"
-awk -v v="$BEST_COMPILE_MS" -v g="$S6_COMPILE_GATE_MS" 'BEGIN { if (v > g) { print "FAIL [S6]: self-host compile time " v " ms > " g " ms" > "/dev/stderr"; exit 1 } }'
+fi
+if [ "$USED_INST_GATE" -eq 0 ]; then
+    echo "[S6] 1/3 Measuring self-host compile time (gate <= ${S6_COMPILE_GATE_MS} ms, best of 3)..."
+    BEST_COMPILE_MS=999999
+    for run in 1 2 3; do
+        t_out=$("$FICSHC" --time-passes -O2 "${COMPILER_SRCS[@]}" -o "$WORK/ficshc_timed" 2>&1)
+        ms=$(echo "$t_out" | awk '/TOTAL/ { print $3 }' | tail -n1)
+        if [ -n "$ms" ]; then
+            BEST_COMPILE_MS=$(awk -v a="$BEST_COMPILE_MS" -v b="$ms" 'BEGIN { print (b < a) ? b : a }')
+        fi
+    done
+    echo "  self-host compile best: ${BEST_COMPILE_MS} ms (gate: <= ${S6_COMPILE_GATE_MS} ms)"
+    awk -v v="$BEST_COMPILE_MS" -v g="$S6_COMPILE_GATE_MS" 'BEGIN { if (v > g) { print "FAIL [S6]: self-host compile time " v " ms > " g " ms" > "/dev/stderr"; exit 1 } }'
+fi
 
 echo "[S6] 2/3 Measuring compute benchmarks (bench_matmul + bench_hash + bench_simd: fast & strict vs off <= ${S6_COMPUTE_GATE_PCT}%) & --opt-report..."
 OPT_RPT=$("$FICSHC" -I "$ROOT" -O2 --memory=fast --opt-report "$ROOT/benchmarks/bench_matmul.fsc" -o "$WORK/matmul_fast" 2>&1)
