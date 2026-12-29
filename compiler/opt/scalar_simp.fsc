@@ -709,78 +709,117 @@ fn opt_const_fold_fn(fi: i64) -> i64 {
 
 
 // --- Pass 3: Sound Copy Propagation + Dead Code Elimination ---
+const CDCE_MANY: i64 = 1 << 40
+const DU_UNKNOWN: i64 = -2     // g_opt_def_idx of a vreg whose last definition was removed while others remain
 var g_opt_dce_recheck: i64 = 0
-var g_cdce_has_mov: bool = false
 var g_cdce_prop: i64 = 0
 
-// Phase 1: rewrite operands that read a single-def copy of another single-def vreg. Sets g_cdce_has_mov; returns the rewrite count.
+// Mark each single-def copy of another single-def vreg: mark[copy] = gen. Returns how many operands read one, or -1 if
+// a self-move or two copies of each other make the set change during the scan that follows.
+fn cdce_mark_copies(base: *IRInst, gen: i64) -> i64 {
+    let dcp = g_opt_def_cnt
+    let cop = g_opt_copy_of
+    let ucp = g_opt_use_cnt
+    let mark = g_dce_bdg
+    var reads: i64 = 0
+    var fixed: bool = true
+    var k: i64 = 0
+    while k < g_du_nmov {
+        let inst = &base[g_du_mov[k]]
+        k += 1
+        if inst.op != IROp.Mov { continue }
+        let d = inst.dst
+        if inst.a == d { fixed = false }
+        if dcp[d] != 1 { continue }
+        let s = cop[d]
+        if s >= 0 && s != d && dcp[s] == 1 {
+            if cop[s] == d { fixed = false }
+            mark[d] = gen
+            reads += ucp[d]
+        }
+    }
+    if !fixed { return -1 }
+    return reads
+}
+
+// Phase 1: rewrite operands that read a single-def copy of another single-def vreg. Returns the rewrite count.
 @inline(never)
 fn cdce_prop_phase(start: i64, cnt: i64) -> i64 {
-    var changed: i64 = 0
-    var has_mov: bool = false
     let base = &g_ir[start]
     let dcp = g_opt_def_cnt
     let cop = g_opt_copy_of
     let ucp = g_opt_use_cnt
+    let dip = g_opt_def_idx
+    let mark = g_dce_bdg
+    g_dce_gen += 1
+    var gen = g_dce_gen
+    // The reads are counted, so the scan can stop at the last one. It starts at the first Mov: a read above it is only
+    // possible around a loop, and then the count tells that some are left.
+    var left = cdce_mark_copies(base, gen)
+    if left == 0 { return 0 }
+    var changed: i64 = 0
     var i: i64 = 0
-    while i < cnt {
+    if left > 0 { i = g_du_mov[0] }
+    var end = cnt
+    while left != 0 {
+        if i >= end {
+            if left < 0 || end != cnt || g_du_mov[0] == 0 { break }
+            i = 0
+            end = g_du_mov[0]
+        }
         let inst = &base[i]
-        if inst.op == IROp.Nop { i += 1; continue }
-        if inst.a >= 0 && dcp[inst.a] == 1 && cop[inst.a] >= 0 {
+        i += 1
+        if inst.op == IROp.Nop { continue }
+        if inst.a >= 0 && mark[inst.a] == gen {
             let s = cop[inst.a]
-            if dcp[s] == 1 && s != inst.a {
-                ucp[inst.a] -= 1
-                ucp[s] += 1
-                inst.a = s
-                changed += 1
-            }
+            ucp[inst.a] -= 1
+            ucp[s] += 1
+            inst.a = s
+            changed += 1
+            left -= 1
         }
-        if inst.b >= 0 && dcp[inst.b] == 1 && cop[inst.b] >= 0 {
+        if inst.b >= 0 && mark[inst.b] == gen {
             let s = cop[inst.b]
-            if dcp[s] == 1 && s != inst.b {
-                ucp[inst.b] -= 1
-                ucp[s] += 1
-                inst.b = s
-                changed += 1
-            }
+            ucp[inst.b] -= 1
+            ucp[s] += 1
+            inst.b = s
+            changed += 1
+            left -= 1
         }
-        if inst.sret >= 0 && dcp[inst.sret] == 1 && cop[inst.sret] >= 0 {
+        if inst.sret >= 0 && mark[inst.sret] == gen {
             let s = cop[inst.sret]
-            if dcp[s] == 1 && s != inst.sret {
-                ucp[inst.sret] -= 1
-                ucp[s] += 1
-                inst.sret = s
-                changed += 1
-            }
+            ucp[inst.sret] -= 1
+            ucp[s] += 1
+            inst.sret = s
+            changed += 1
+            left -= 1
         }
-        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && dcp[inst.aux] == 1 && cop[inst.aux] >= 0 {
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 && mark[inst.aux] == gen {
             let s = cop[inst.aux]
-            if dcp[s] == 1 && s != inst.aux {
-                ucp[inst.aux] -= 1
-                ucp[s] += 1
-                inst.aux = s
-                changed += 1
-            }
+            ucp[inst.aux] -= 1
+            ucp[s] += 1
+            inst.aux = s
+            changed += 1
+            left -= 1
         }
         // Eliminate self-move `Mov v, v`
-        if inst.op == IROp.Mov {
-            if inst.dst == inst.a {
-                if inst.dst >= 0 {
-                    dcp[inst.dst] -= 1
-                    ucp[inst.dst] -= 1
-                }
-                inst.op = IROp.Nop
-                inst.dst = -1
-                inst.a = -1
-                inst.proof = 0
-                changed += 1
-            } else {
-                has_mov = true
+        if inst.op == IROp.Mov && inst.dst == inst.a {
+            if inst.dst >= 0 {
+                dcp[inst.dst] -= 1
+                ucp[inst.dst] -= 1
+                if dip[inst.dst] == i - 1 { dip[inst.dst] = DU_UNKNOWN }
             }
+            inst.op = IROp.Nop
+            inst.dst = -1
+            inst.a = -1
+            inst.proof = 0
+            changed += 1
+            // One definition fewer can make copies valid or invalid from here on.
+            g_dce_gen += 1
+            gen = g_dce_gen
+            cdce_mark_copies(base, gen)
         }
-        i += 1
     }
-    g_cdce_has_mov = has_mov
     return changed
 }
 
@@ -793,174 +832,199 @@ fn cdce_block_phase(start: i64, cnt: i64) -> i64 {
     let base = &g_ir[start]
     let dcp = g_opt_def_cnt
     let ucp = g_opt_use_cnt
-    var i: i64 = 0
+    let dip = g_opt_def_idx
     let bb_dst = &g_dce_bb_dst[0]
     let bb_src = &g_dce_bb_src[0]
     let bdg = g_dce_bdg
     let bdv = g_dce_bdv
     let bsg = g_dce_bsg
-    g_dce_gen += 1
-    var cur_gen = g_dce_gen
-    var bb_cnt: i64 = 0
-    var prev_i: i64 = -1
-    i = 0
-    while i < cnt {
-        let inst = &base[i]
-        var op = inst.op
-        if op == IROp.Nop { i += 1; continue }
-        if op == IROp.Label {
-            bb_cnt = 0
-            prev_i = -1
-            g_dce_gen += 1
-            cur_gen = g_dce_gen
-            i += 1
-            continue
-        }
-        // Rewrite uses in O(1) before invalidating defs
-        if bb_cnt > 0 {
-            if inst.a >= 0 && bdg[inst.a] == cur_gen {
-                let cd = inst.a; let cs = bdv[cd]
-                inst.a = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
-            }
-            if inst.b >= 0 && bdg[inst.b] == cur_gen {
-                let cd = inst.b; let cs = bdv[cd]
-                inst.b = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
-            }
-            if inst.sret >= 0 && bdg[inst.sret] == cur_gen {
-                let cd = inst.sret; let cs = bdv[cd]
-                inst.sret = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
-            }
-            if inst_uses_aux_vreg(inst) && inst.aux >= 0 && bdg[inst.aux] == cur_gen {
-                let cd = inst.aux; let cs = bdv[cd]
-                inst.aux = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
-            }
-        }
-        // Drop dead Mov immediately (and avoid polluting bb_dst)
-        if op == IROp.Mov && inst.dst >= 0 && ucp[inst.dst] == 0 {
-            if inst.a >= 0 {
-                let nu = ucp[inst.a] - 1
-                ucp[inst.a] = nu
-                if nu == 1 { prop_chg += 1 }
-            }
-            inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
-            changed += 1; g_stat_dce += 1
-            i += 1
-            continue
-        }
-        // Invalidate any active mapping involving inst.dst (only scan when dv is active!)
-        if inst_has_vreg_dst(op) && inst.dst >= 0 {
-            let dv = inst.dst
-            if bdg[dv] == cur_gen || bsg[dv] == cur_gen {
-                var k: i64 = 0
-                while k < bb_cnt {
-                    if bb_dst[k] == dv || bb_src[k] == dv {
-                        bdg[bb_dst[k]] = 0
-                        bb_cnt -= 1
-                        bb_dst[k] = bb_dst[bb_cnt]
-                        bb_src[k] = bb_src[bb_cnt]
-                    } else {
-                        k += 1
-                    }
+    var m: i64 = 0
+    var i: i64 = 0
+    while m < g_du_nmov {
+        // Only a Mov starts a mapping, so each block is scanned from its first Mov to the next label.
+        let first = g_du_mov[m]
+        m += 1
+        if first < i || base[first].op != IROp.Mov { continue }
+        i = first
+        g_dce_gen += 1
+        let cur_gen = g_dce_gen
+        var bb_cnt: i64 = 0
+        var prev_i = first - 1
+        while prev_i >= 0 && base[prev_i].op == IROp.Nop { prev_i -= 1 }
+        if prev_i >= 0 && base[prev_i].op == IROp.Label { prev_i = -1 }
+        while i < cnt {
+            let inst = &base[i]
+            let op = inst.op
+            if op == IROp.Nop { i += 1; continue }
+            if op == IROp.Label { break }
+            // Rewrite uses in O(1) before invalidating defs
+            if bb_cnt > 0 {
+                if inst.a >= 0 && bdg[inst.a] == cur_gen {
+                    let cd = inst.a; let cs = bdv[cd]
+                    inst.a = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
                 }
-                bsg[dv] = 0
-            }
-            // Copy-Sink: `t = op(...); x = Mov(t)` (t single-def single-use) -> `x = op(...)`!
-            if op == IROp.Mov && inst.a >= 0 && inst.dst != inst.a {
-                var sunk: bool = false
-                if prev_i >= 0 {
-                    let prev = &base[prev_i]
-                    let pop = prev.op
-                    if pop != IROp.Nop && pop != IROp.Mov &&
-                       pop != IROp.Call && pop != IROp.CallExtern &&
-                       pop != IROp.CallInd && pop != IROp.Syscall &&
-                       inst_has_vreg_dst(pop) && prev.dst == inst.a &&
-                       dcp[prev.dst] == 1 && ucp[prev.dst] == 1 &&
-                       inst_dst_is_xmm(prev) == type_is_xmm(inst.tid) {
-                        let old_t = prev.dst
-                        prev.dst = inst.dst
-                        dcp[old_t] -= 1
-                        ucp[old_t] -= 1
-                        inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
-                        changed += 1
-                        prop_chg += 1
-                        sunk = true
-                        prev_i = -1
-                    }
+                if inst.b >= 0 && bdg[inst.b] == cur_gen {
+                    let cd = inst.b; let cs = bdv[cd]
+                    inst.b = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
                 }
-                if !sunk {
-                    if bb_cnt < 64 {
-                        bb_dst[bb_cnt] = inst.dst
-                        bb_src[bb_cnt] = inst.a
-                        bdg[inst.dst] = cur_gen
-                        bdv[inst.dst] = inst.a
-                        bsg[inst.a] = cur_gen
-                        bb_cnt += 1
+                if inst.sret >= 0 && bdg[inst.sret] == cur_gen {
+                    let cd = inst.sret; let cs = bdv[cd]
+                    inst.sret = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
+                }
+                if inst_uses_aux_vreg(inst) && inst.aux >= 0 && bdg[inst.aux] == cur_gen {
+                    let cd = inst.aux; let cs = bdv[cd]
+                    inst.aux = cs; ucp[cd] -= 1; ucp[cs] += 1; changed += 1; prop_chg += 1
+                }
+            }
+            // Drop dead Mov immediately (and avoid polluting bb_dst)
+            if op == IROp.Mov && inst.dst >= 0 && ucp[inst.dst] == 0 {
+                if inst.a >= 0 {
+                    let nu = ucp[inst.a] - 1
+                    ucp[inst.a] = nu
+                    if nu == 1 { prop_chg += 1 }
+                }
+                inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
+                changed += 1; g_stat_dce += 1
+                i += 1
+                continue
+            }
+            // Invalidate any active mapping involving inst.dst (only scan when dv is active!)
+            if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                let dv = inst.dst
+                if bdg[dv] == cur_gen || bsg[dv] == cur_gen {
+                    var k: i64 = 0
+                    while k < bb_cnt {
+                        if bb_dst[k] == dv || bb_src[k] == dv {
+                            bdg[bb_dst[k]] = 0
+                            bb_cnt -= 1
+                            bb_dst[k] = bb_dst[bb_cnt]
+                            bb_src[k] = bb_src[bb_cnt]
+                        } else {
+                            k += 1
+                        }
                     }
+                    bsg[dv] = 0
+                }
+                // Copy-Sink: `t = op(...); x = Mov(t)` (t single-def single-use) -> `x = op(...)`!
+                if op == IROp.Mov && inst.a >= 0 && inst.dst != inst.a {
+                    var sunk: bool = false
+                    if prev_i >= 0 {
+                        let prev = &base[prev_i]
+                        let pop = prev.op
+                        if pop != IROp.Nop && pop != IROp.Mov &&
+                           pop != IROp.Call && pop != IROp.CallExtern &&
+                           pop != IROp.CallInd && pop != IROp.Syscall &&
+                           inst_has_vreg_dst(pop) && prev.dst == inst.a &&
+                           dcp[prev.dst] == 1 && ucp[prev.dst] == 1 &&
+                           inst_dst_is_xmm(prev) == type_is_xmm(inst.tid) {
+                            let old_t = prev.dst
+                            prev.dst = inst.dst
+                            dcp[old_t] -= 1
+                            ucp[old_t] -= 1
+                            if dip[inst.dst] == i { dip[inst.dst] = prev_i }
+                            inst.op = IROp.Nop; inst.dst = -1; inst.a = -1; inst.proof = 0
+                            changed += 1
+                            prop_chg += 1
+                            sunk = true
+                            prev_i = -1
+                        }
+                    }
+                    if !sunk {
+                        if bb_cnt < 64 {
+                            bb_dst[bb_cnt] = inst.dst
+                            bb_src[bb_cnt] = inst.a
+                            bdg[inst.dst] = cur_gen
+                            bdv[inst.dst] = inst.a
+                            bsg[inst.a] = cur_gen
+                            bb_cnt += 1
+                        }
+                        prev_i = i
+                    }
+                } else {
                     prev_i = i
                 }
             } else {
                 prev_i = i
             }
-        } else {
-            prev_i = i
+            i += 1
         }
-        i += 1
     }
     g_cdce_prop = prop_chg
     return changed
 }
 
+// One use of `v` went away with the dead instruction at i. Sets g_opt_dce_recheck when the next round may find more, and
+// returns how many dead pure definitions this adds below i (a large number if it is not known where they are).
+@inline(always)
+fn cdce_drop_use(base: *IRInst, v: i64, i: i64) -> i64 {
+    let nu = g_opt_use_cnt[v] - 1
+    g_opt_use_cnt[v] = nu
+    if nu == 1 { g_opt_dce_recheck = 1 }
+    if nu != 0 { return 0 }
+    if g_opt_def_cnt[v] != 1 { g_opt_dce_recheck = 1; return CDCE_MANY }
+    let d = g_opt_def_idx[v]
+    if d >= i { g_opt_dce_recheck = 1; return 0 }
+    if d == DU_UNKNOWN { return CDCE_MANY }
+    if d >= 0 && inst_is_pure(base[d].op) { return 1 }
+    return 0
+}
+
 // Phase 3: backward cascading dead-code elimination. Returns the change count; sets g_opt_dce_recheck.
 @inline(never)
-fn cdce_dead_phase(start: i64, cnt: i64, prop_chg: i64) -> i64 {
+fn cdce_dead_phase(start: i64, cnt: i64, vc: i64, prop_chg: i64) -> i64 {
     var changed: i64 = 0
-    var dce_recheck: i64 = prop_chg
+    g_opt_dce_recheck = prop_chg
     let base = &g_ir[start]
     let dcp = g_opt_def_cnt
     let ucp = g_opt_use_cnt
     let dip = g_opt_def_idx
-    var i: i64 = cnt - 1
-    while i >= 0 {
-        let inst = &base[i]
-        if inst.op != IROp.Nop && inst_is_pure(inst.op) && inst.dst >= 0 {
-            if ucp[inst.dst] == 0 {
-                let oa = inst.a
-                let ob = inst.b
-                let os = inst.sret
-                let oaux = inst.aux
-                let has_aux = inst_uses_aux_vreg(inst)
-                if oa >= 0 {
-                    let nu = ucp[oa] - 1
-                    ucp[oa] = nu
-                    if nu == 1 || (nu == 0 && (dcp[oa] != 1 || dip[oa] >= i)) { dce_recheck = 1 }
-                }
-                if ob >= 0 {
-                    let nu = ucp[ob] - 1
-                    ucp[ob] = nu
-                    if nu == 1 || (nu == 0 && (dcp[ob] != 1 || dip[ob] >= i)) { dce_recheck = 1 }
-                }
-                if os >= 0 {
-                    let nu = ucp[os] - 1
-                    ucp[os] = nu
-                    if nu == 1 || (nu == 0 && (dcp[os] != 1 || dip[os] >= i)) { dce_recheck = 1 }
-                }
-                if has_aux && oaux >= 0 {
-                    let nu = ucp[oaux] - 1
-                    ucp[oaux] = nu
-                    if nu == 1 || (nu == 0 && (dcp[oaux] != 1 || dip[oaux] >= i)) { dce_recheck = 1 }
-                }
-                inst.op = IROp.Nop
-                inst.dst = -1
-                inst.a = -1
-                inst.b = -1
-                inst.proof = 0
-                changed += 1
-                g_stat_dce += 1
+    // Find the last dead definition first, and stop at the one after which none is left.
+    var left: i64 = 0
+    var i: i64 = -1
+    var v: i64 = 0
+    while v < vc {
+        // Skip four at a time: the sign bit of (uses - 1) & -defs is set where there are definitions but no use.
+        if v + 4 <= vc && (((ucp[v] - 1) & (0 - dcp[v])) | ((ucp[v + 1] - 1) & (0 - dcp[v + 1])) |
+                           ((ucp[v + 2] - 1) & (0 - dcp[v + 2])) | ((ucp[v + 3] - 1) & (0 - dcp[v + 3]))) >= 0 {
+            v += 4
+            continue
+        }
+        if ucp[v] == 0 && dcp[v] != 0 {
+            if dcp[v] != 1 || dip[v] == DU_UNKNOWN {
+                left = CDCE_MANY
+                i = cnt - 1
+                break
             }
+            let d = dip[v]
+            if d >= 0 && inst_is_pure(base[d].op) {
+                left += 1
+                if d > i { i = d }
+            }
+        }
+        v += 1
+    }
+    while i >= 0 && left > 0 {
+        let inst = &base[i]
+        if inst.op != IROp.Nop && inst_is_pure(inst.op) && inst.dst >= 0 && ucp[inst.dst] == 0 {
+            let oa = inst.a
+            let ob = inst.b
+            let os = inst.sret
+            let oaux = inst.aux
+            left -= 1
+            if oa >= 0 { left += cdce_drop_use(base, oa, i) }
+            if ob >= 0 { left += cdce_drop_use(base, ob, i) }
+            if os >= 0 { left += cdce_drop_use(base, os, i) }
+            if inst_uses_aux_vreg(inst) && oaux >= 0 { left += cdce_drop_use(base, oaux, i) }
+            inst.op = IROp.Nop
+            inst.dst = -1
+            inst.a = -1
+            inst.b = -1
+            inst.proof = 0
+            changed += 1
+            g_stat_dce += 1
         }
         i -= 1
     }
-    g_opt_dce_recheck = dce_recheck
     return changed
 }
 
@@ -968,17 +1032,18 @@ fn cdce_dead_phase(start: i64, cnt: i64, prop_chg: i64) -> i64 {
 fn opt_copy_dce_fn_ex(fi: i64, have_du: bool) -> i64 {
     let start = g_funcs[fi].ir_start
     let cnt   = g_funcs[fi].ir_count
-    // Without a Mov there is nothing to propagate or sink. Still run
-    // backward elimination, which sets g_opt_dce_recheck on every visit.
-    if !have_du && !count_defs_and_uses(fi) { return cdce_dead_phase(start, cnt, 0) }
-    // Maintains exact g_opt_def_cnt / g_opt_use_cnt incrementally: no re-scans between phases.
-    var changed: i64 = cdce_prop_phase(start, cnt)
-    var prop_chg: i64 = changed
-    if g_cdce_has_mov {
+    if !have_du { count_defs_and_uses(fi) }
+    // Maintains exact g_opt_use_cnt incrementally: no re-scans between phases. Without a Mov there is nothing to
+    // propagate or sink. Still run backward elimination, which sets g_opt_dce_recheck on every visit.
+    var changed: i64 = 0
+    var prop_chg: i64 = 0
+    if g_du_nmov > 0 {
+        changed = cdce_prop_phase(start, cnt)
+        prop_chg = changed
         changed += cdce_block_phase(start, cnt)
         prop_chg += g_cdce_prop
     }
-    changed += cdce_dead_phase(start, cnt, prop_chg)
+    changed += cdce_dead_phase(start, cnt, g_funcs[fi].vreg_count, prop_chg)
     return changed
 }
 
