@@ -105,6 +105,8 @@ when os == "windows" {
     extern "kernel32.dll" fn _fs_win_chdir(@reads_cstr path: *const u8) -> i32
     @link_name("GetModuleFileNameA")
     extern "kernel32.dll" fn _fs_win_modfile(h: *void, buf: *u8, sz: u32) -> u32
+    @link_name("GetStdHandle")
+    extern "kernel32.dll" fn _fs_win_stdh(n: i32) -> *void
 } else when os == "macos" {
     when arch == "x86_64" {
         @link_name("stat$INODE64")
@@ -265,6 +267,13 @@ when os == "windows" {
         out.nlink = 1u64
     }
 
+    fn _fs_win_handle(fd: i64) -> *void {
+        if fd == OS_STDIN { return _fs_win_stdh(-10i32) }
+        if fd == OS_STDOUT { return _fs_win_stdh(-11i32) }
+        if fd == OS_STDERR { return _fs_win_stdh(-12i32) }
+        return fd as *void
+    }
+
     fn _fs_win_fill_from_handle_info(raw: *const u8, out: *FsStat) {
         let dw_attr = _fs_rd32(raw, 0)
         var kind: i32 = FS_KIND_UNKNOWN
@@ -347,6 +356,8 @@ when os == "windows" {
                 }
             }
         }
+        // A dangling symlink/mount-point must fail fs_stat just like POSIX stat() (ENOENT).
+        if (dw_attr & 0x400u32) != 0u32 && _fs_win_is_reparse_symlink(path) { return -1 }
         _fs_win_fill_from_attr_data(&raw[0], false, out)
         return 0
     } else when os == "macos" {
@@ -406,8 +417,10 @@ when os == "windows" {
     if fd < 0 || out == null { return -1 }
     _fs_zero_stat(out)
     when os == "windows" {
+        let h = _fs_win_handle(fd)
+        if h == null || (h as i64) == -1 { return -1 }
         var info: [56]u8
-        if _fs_win_get_file_info(fd as *void, &info[0]) == 0i32 { return -1 }
+        if _fs_win_get_file_info(h, &info[0]) == 0i32 { return -1 }
         _fs_win_fill_from_handle_info(&info[0], out)
         return 0
     } else when os == "macos" {
@@ -440,8 +453,10 @@ fn fs_exists(@reads_cstr path: *const u8) -> bool {
 @must_use fn fs_lseek(@use_res("fd") fd: i64, offset: i64, whence: i64) -> i64 {
     if fd < 0 { return -1 }
     when os == "windows" {
+        let h = _fs_win_handle(fd)
+        if h == null || (h as i64) == -1 { return -1 }
         var new_pos: i64 = 0
-        if _fs_win_seek(fd as *void, offset, &new_pos, whence as u32) == 0i32 { return -1 }
+        if _fs_win_seek(h, offset, &new_pos, whence as u32) == 0i32 { return -1 }
         return new_pos
     } else when os == "macos" {
         return _fs_mac_lseek(fd as i32, offset, whence as i32)
@@ -455,7 +470,9 @@ fn fs_exists(@reads_cstr path: *const u8) -> bool {
 @must_use fn fs_fsync(@use_res("fd") fd: i64) -> i64 {
     if fd < 0 { return -1 }
     when os == "windows" {
-        if _fs_win_flush(fd as *void) == 0i32 { return -1 }
+        let h = _fs_win_handle(fd)
+        if h == null || (h as i64) == -1 { return -1 }
+        if _fs_win_flush(h) == 0i32 { return -1 }
         return 0
     } else when os == "macos" {
         if _fs_mac_fsync(fd as i32) != 0i32 { return -1 }
@@ -520,8 +537,18 @@ fn _fs_is_sep(c: u8) -> bool {
     }
     var i: i64 = 1
     when os == "windows" {
-        // Skip drive prefix like "C:\" or "C:/"
-        if n >= 3 && buf[1] == (':' as u8) && _fs_is_sep(buf[2]) { i = 3 }
+        // Skip drive prefix like "C:\" or "C:/", and UNC root "\\server\share\"
+        if n >= 3 && buf[1] == (':' as u8) && _fs_is_sep(buf[2]) {
+            i = 3
+        } else if n >= 2 && _fs_is_sep(buf[0]) && _fs_is_sep(buf[1]) {
+            var p: i64 = 2
+            while p < n && _fs_is_sep(buf[p]) { p += 1 }
+            while p < n && !_fs_is_sep(buf[p]) { p += 1 } // server
+            while p < n && _fs_is_sep(buf[p]) { p += 1 }
+            while p < n && !_fs_is_sep(buf[p]) { p += 1 } // share
+            while p < n && _fs_is_sep(buf[p]) { p += 1 }
+            i = p
+        }
     }
     while i < n {
         if _fs_is_sep(buf[i]) && !_fs_is_sep(buf[i - 1]) {
@@ -714,10 +741,13 @@ fn fs_dir_open(@reads_cstr path: *const u8) -> @acquire_res("dir", fail=null) *F
             if d.pos >= d.len {
                 if d.eof != 0 { return false }
                 var nread: i64 = 0
-                when arch == "aarch64" {
-                    nread = @syscall(61, d.fd, &d.buf[0], 4000) // getdents64
-                } else {
-                    nread = @syscall(217, d.fd, &d.buf[0], 4000) // getdents64
+                loop {
+                    when arch == "aarch64" {
+                        nread = @syscall(61, d.fd, &d.buf[0], 4000) // getdents64
+                    } else {
+                        nread = @syscall(217, d.fd, &d.buf[0], 4000) // getdents64
+                    }
+                    if nread != -4 { break } // EINTR
                 }
                 if nread <= 0 {
                     d.eof = 1
@@ -777,8 +807,10 @@ fn fs_dir_close(@release_res("dir") d: *FsDir) {
 @must_use fn fs_cwd(buf: []u8) -> i64 {
     if buf.ptr == null || buf.len <= 1 { return -1 }
     when os == "windows" {
-        let n = _fs_win_getcwd(buf.len as u32, buf.ptr) as i64
-        if n <= 0 || n >= buf.len { return -1 }
+        var cap = buf.len
+        if cap > 0x7FFFFFFF { cap = 0x7FFFFFFF }
+        let n = _fs_win_getcwd(cap as u32, buf.ptr) as i64
+        if n <= 0 || n >= cap { return -1 }
         when memory != "off" && memory != "fast" {
             @rt_mark_init(buf.ptr, n + 1)
         }
@@ -825,14 +857,18 @@ fn fs_dir_close(@release_res("dir") d: *FsDir) {
 @must_use fn fs_exe_path(buf: []u8) -> i64 {
     if buf.ptr == null || buf.len <= 1 { return -1 }
     when os == "windows" {
-        let n = _fs_win_modfile(null as *void, buf.ptr, buf.len as u32) as i64
-        if n <= 0 || n >= buf.len { return -1 }
+        var cap = buf.len
+        if cap > 0x7FFFFFFF { cap = 0x7FFFFFFF }
+        let n = _fs_win_modfile(null as *void, buf.ptr, cap as u32) as i64
+        if n <= 0 || n >= cap { return -1 }
         when memory != "off" && memory != "fast" {
             @rt_mark_init(buf.ptr, n + 1)
         }
         return n
     } else when os == "macos" {
-        var sz: u32 = buf.len as u32
+        var cap = buf.len
+        if cap > 0x7FFFFFFF { cap = 0x7FFFFFFF }
+        var sz: u32 = cap as u32
         if _fs_mac_exe_path(buf.ptr, &sz) != 0i32 { return -1 }
         let n = _fs_cstr_len(buf.ptr)
         when memory != "off" && memory != "fast" {
@@ -840,12 +876,12 @@ fn fs_dir_close(@release_res("dir") d: *FsDir) {
         }
         return n
     } else when arch == "aarch64" {
-        let n = @syscall(78, -100, "/proc/self/exe", buf.ptr, buf.len - 1)
+        let n = @syscall(78, -100, "/proc/self/exe", buf.ptr, buf.len)
         if n <= 0 || n >= buf.len { return -1 }
         buf[n] = 0u8
         return n
     } else {
-        let n = @syscall(267, -100, "/proc/self/exe", buf.ptr, buf.len - 1)
+        let n = @syscall(267, -100, "/proc/self/exe", buf.ptr, buf.len)
         if n <= 0 || n >= buf.len { return -1 }
         buf[n] = 0u8
         return n
