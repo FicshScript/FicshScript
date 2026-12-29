@@ -120,26 +120,91 @@ fn gopt_compute_ptr_slot(fi: i64, ptr_slot: *i64) {
     let start  = g_funcs[fi].ir_start
     let cnt    = g_funcs[fi].ir_count
     let vc     = g_funcs[fi].vreg_count
+    let scnt   = g_funcs[fi].slot_count
     if vc <= 0 { return }
     var vi: i64 = 0
     while vi < vc { ptr_slot[vi] = -1; vi += 1 }
     if cnt <= 0 { return }
-    var pass: i64 = 0
-    while pass < 3 {
+    var changed = true
+    while changed {
+        changed = false
         var k: i64 = 0
         while k < cnt {
             let inst = &g_ir[start + k]
             let op = inst.op
-            if op == IROp.LeaLocal && inst.dst >= 0 && inst.dst < vc {
-                ptr_slot[inst.dst] = inst.imm
-            } else if (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) &&
-                      inst.dst >= 0 && inst.dst < vc && inst.a >= 0 && inst.a < vc && ptr_slot[inst.a] >= 0 {
-                ptr_slot[inst.dst] = ptr_slot[inst.a]
+            let d = inst.dst
+            if op != IROp.Nop && inst_has_vreg_dst(op) && d >= 0 && d < vc && ptr_slot[d] != -2 {
+                var ns: i64 = -1
+                if op == IROp.LeaLocal {
+                    if inst.imm >= 0 && inst.imm < scnt { ns = inst.imm }
+                } else if op == IROp.Mov {
+                    if inst.a >= 0 && inst.a < vc { ns = ptr_slot[inst.a] }
+                } else if op == IROp.Cast {
+                    if type_is_ptr(inst.tid) && inst.a >= 0 && inst.a < vc { ns = ptr_slot[inst.a] }
+                } else if op == IROp.Add || op == IROp.Sub {
+                    if type_sizeof(inst.tid) == 8 && !type_is_float(inst.tid) && !type_is_simd(inst.tid) {
+                        var sa: i64 = -1
+                        var sb: i64 = -1
+                        if inst.a >= 0 && inst.a < vc { sa = ptr_slot[inst.a] }
+                        if inst.b >= 0 && inst.b < vc { sb = ptr_slot[inst.b] }
+                        if sa >= 0 && sb == -1 { ns = sa }
+                        else if op == IROp.Add && sb >= 0 && sa == -1 { ns = sb }
+                        else if sa != -1 || sb != -1 { ns = -2 }
+                    }
+                } else if op == IROp.Select {
+                    var sb: i64 = -1
+                    var sx: i64 = -1
+                    if inst.b >= 0 && inst.b < vc { sb = ptr_slot[inst.b] }
+                    if inst.aux >= 0 && inst.aux < vc { sx = ptr_slot[inst.aux] }
+                    if sb >= 0 && sb == sx { ns = sb }
+                    else if sb == -2 || sx == -2 || (sb >= 0 && sx >= 0 && sb != sx) { ns = -2 }
+                } else if op == IROp.GpuPhi && inst.aux > 0 {
+                    var common: i64 = -1
+                    var ok = true
+                    var conflict = false
+                    var pi: i64 = 0
+                    while pi < inst.aux {
+                        let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                        if pv != d {
+                            var ps: i64 = -1
+                            if pv >= 0 && pv < vc { ps = ptr_slot[pv] }
+                            if ps == -2 { ok = false; conflict = true }
+                            else if ps < 0 { ok = false }
+                            else if common < 0 { common = ps }
+                            else if common != ps { ok = false; conflict = true }
+                        }
+                        pi += 1
+                    }
+                    if ok && common >= 0 { ns = common }
+                    else if conflict { ns = -2 }
+                }
+                if ns != -1 {
+                    if ptr_slot[d] == -1 { ptr_slot[d] = ns; changed = true }
+                    else if ptr_slot[d] != ns { ptr_slot[d] = -2; changed = true }
+                }
             }
             k += 1
         }
-        pass += 1
     }
+}
+
+fn gopt_ro_check_use(inst: *IRInst, v: i64, pos: i64, vc: i64, scnt: i64, ptr_slot: *i64, param_ro: *u8) {
+    if v < 0 || v >= vc { return }
+    let s = ptr_slot[v]
+    if s < 0 || s >= scnt || param_ro[s] == 0u8 { return }
+    let op = inst.op
+    if pos == 0 && (op == IROp.Load || op == IROp.LoadIdx || op == IROp.GpuLoadAS || op == IROp.GpuLoadVecAS ||
+                    op == IROp.NullTrap || op == IROp.BoundsTrap) {
+        return
+    }
+    if pos == 1 && op == IROp.Memcpy && inst.a != v { return }
+    let d = inst.dst
+    if d >= 0 && d < vc && ptr_slot[d] == s {
+        if pos == 0 && (op == IROp.Mov || op == IROp.Cast || op == IROp.Add || op == IROp.Sub) { return }
+        if pos == 1 && op == IROp.Add { return }
+        if (pos == 1 || pos == 2) && op == IROp.Select { return }
+    }
+    param_ro[s] = 0u8
 }
 
 // Compute immutable read-only parameter slots (`param_ro[slot] != 0u8`)
@@ -167,14 +232,33 @@ fn gopt_find_ro_param_slots(fi: i64, param_ro: *u8) {
     while k < cnt {
         let inst = &g_ir[start + k]
         let op = inst.op
+        if op == IROp.Nop || op == IROp.Label { k += 1; continue }
         if op == IROp.SlotStore && inst.imm >= 0 && inst.imm < scnt {
             param_ro[inst.imm] = 0u8
-        } else if (op == IROp.Store || op == IROp.StoreIdx || op == IROp.GpuStoreAS ||
-                   op == IROp.GpuStoreVecAS || op == IROp.Memcpy || op == IROp.Memzero ||
-                   (op >= IROp.AtomicStore && op <= IROp.AtomicFetchXor) ||
-                   op == IROp.GpuAtomicAS) && inst.a >= 0 && inst.a < vc {
-            let sl_a = ptr_slot[inst.a]
-            if sl_a >= 0 && sl_a < scnt { param_ro[sl_a] = 0u8 }
+        } else if op == IROp.LeaLocal && inst.imm >= 0 && inst.imm < scnt {
+            if inst.dst < 0 || inst.dst >= vc || ptr_slot[inst.dst] != inst.imm {
+                param_ro[inst.imm] = 0u8
+            }
+        }
+        if op == IROp.GpuPhi {
+            var pi: i64 = 0
+            while pi < inst.aux {
+                let pv = g_gpu_phi_args[inst.imm + pi].val_vreg
+                if pv >= 0 && pv < vc {
+                    let s = ptr_slot[pv]
+                    if s >= 0 && s < scnt && (inst.dst < 0 || inst.dst >= vc || ptr_slot[inst.dst] != s) {
+                        param_ro[s] = 0u8
+                    }
+                }
+                pi += 1
+            }
+        } else {
+            gopt_ro_check_use(inst, inst.a, 0, vc, scnt, ptr_slot, param_ro)
+            gopt_ro_check_use(inst, inst.b, 1, vc, scnt, ptr_slot, param_ro)
+            if inst_uses_aux_vreg(inst) || op == IROp.GpuSubgroupShuffle {
+                gopt_ro_check_use(inst, inst.aux, 2, vc, scnt, ptr_slot, param_ro)
+            }
+            gopt_ro_check_use(inst, inst.sret, 3, vc, scnt, ptr_slot, param_ro)
         }
         k += 1
     }
