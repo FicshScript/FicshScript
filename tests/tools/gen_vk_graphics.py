@@ -13,7 +13,8 @@ CreateAccelerationStructureKHR DestroyAccelerationStructureKHR GetAccelerationSt
 GetAccelerationStructureDeviceAddressKHR CmdBuildAccelerationStructuresKHR
 CreateRayTracingPipelinesKHR GetRayTracingShaderGroupHandlesKHR CmdTraceRaysKHR
 GetRayTracingShaderGroupStackSizeKHR CmdSetRayTracingPipelineStackSizeKHR DestroyBuffer
-CreateImage DestroyImage GetImageMemoryRequirements BindImageMemory AllocateMemory FreeMemory
+CreateImage DestroyImage GetImageMemoryRequirements GetImageMemoryRequirements2 BindImageMemory BindImageMemory2 AllocateMemory FreeMemory
+GetMemoryFdPropertiesKHR ImportSemaphoreFdKHR GetSemaphoreFdKHR GetFenceFdKHR SignalSemaphore GetSemaphoreCounterValue
 CreateImageView DestroyImageView CreateSampler DestroySampler
 CreatePipelineCache DestroyPipelineCache
 CreateQueryPool DestroyQueryPool CmdResetQueryPool CmdBeginQuery CmdEndQuery CmdWriteTimestamp GetQueryPoolResults
@@ -25,7 +26,7 @@ CmdBindDescriptorSets CmdBeginRendering CmdEndRendering CmdSetViewport CmdSetSci
 CmdPushConstants CmdBindVertexBuffers CmdBindIndexBuffer CmdDraw CmdDrawIndexed CmdDrawIndirect
 CmdDrawIndirectCount CmdDrawIndexedIndirectCount
 CmdDrawIndexedIndirect CmdDrawMeshTasksEXT CmdDrawMeshTasksIndirectEXT CmdDispatch
-CmdPipelineBarrier CmdCopyImageToBuffer CmdCopyBufferToImage CmdBlitImage CmdCopyImage
+CmdPipelineBarrier CmdCopyImageToBuffer CmdCopyBufferToImage CmdBlitImage CmdCopyImage CmdClearColorImage
 CreateRenderPass DestroyRenderPass CreateFramebuffer DestroyFramebuffer CmdBeginRenderPass CmdEndRenderPass
 CreateSwapchainKHR DestroySwapchainKHR GetSwapchainImagesKHR AcquireNextImageKHR QueuePresentKHR
 CreateSemaphore DestroySemaphore DeviceWaitIdle CreateFence DestroyFence WaitForFences ResetFences
@@ -33,6 +34,11 @@ CreateSemaphore DestroySemaphore DeviceWaitIdle CreateFence DestroyFence WaitFor
 dynamic_commands = {
     "CmdBeginRendering", "CmdEndRendering", "CmdSetCullMode", "CmdSetFrontFace",
     "CmdSetDepthTestEnable", "CmdSetDepthWriteEnable", "CmdSetDepthCompareOp",
+}
+optional_commands = {
+    "GetDescriptorSetLayoutSupport", "GetImageMemoryRequirements2", "BindImageMemory2",
+    "GetMemoryFdPropertiesKHR", "ImportSemaphoreFdKHR", "GetSemaphoreFdKHR", "GetFenceFdKHR",
+    "SignalSemaphore", "GetSemaphoreCounterValue",
 }
 
 
@@ -53,7 +59,7 @@ for group in root.findall("./extensions/extension") + root.findall("./feature"):
 # inheritance info. Avoid emitting the unused pointer-only types.
 names = {
     "VkDeviceSize": "u64", "VkDeviceAddress": "u64", "float": "f32", "char": "u8", "void": "void",
-    "size_t": "u64", "uint64_t": "u64", "int32_t": "i32", "uint32_t": "u32",
+    "size_t": "u64", "uint64_t": "u64", "int64_t": "i64", "int32_t": "i32", "uint32_t": "u32", "int": "i32",
     "VkPipelineLibraryCreateInfoKHR": "void", "VkPipelineCreationFeedbackCreateInfo": "void",
     "VkRayTracingPipelineInterfaceCreateInfoKHR": "void",
     "VkResult": "i32", "VkAllocationCallbacks": "void", "VkCopyDescriptorSet": "void",
@@ -109,7 +115,19 @@ def generate(out):
                   "VkDescriptorSetVariableDescriptorCountAllocateInfo", "VkSwapchainPresentFenceInfoKHR",
                   "VkImageFormatProperties", "VkPipelineRenderingCreateInfo",
                   "VkPhysicalDeviceMeshShaderPropertiesEXT", "VkSurfaceCapabilitiesKHR",
-                  "VkSurfaceFormatKHR", "VkFormatProperties"):
+                  "VkSurfaceFormatKHR", "VkFormatProperties",
+                  "VkPhysicalDeviceDrmPropertiesEXT", "VkPhysicalDeviceRobustness2FeaturesEXT",
+                  "VkFormatProperties2", "VkDrmFormatModifierPropertiesListEXT", "VkDrmFormatModifierPropertiesEXT",
+                  "VkExternalMemoryImageCreateInfo", "VkImageDrmFormatModifierExplicitCreateInfoEXT",
+                  "VkSubresourceLayout", "VkImportMemoryFdInfoKHR",
+                  "VkMemoryDedicatedAllocateInfo", "VkMemoryDedicatedRequirements",
+                  "VkImagePlaneMemoryRequirementsInfo", "VkBindImagePlaneMemoryInfo",
+                  "VkExportFenceCreateInfo", "VkExportSemaphoreCreateInfo", "VkSemaphoreTypeCreateInfo",
+                  "VkPhysicalDeviceExternalFenceInfo", "VkExternalFenceProperties",
+                  "VkPhysicalDeviceExternalSemaphoreInfo", "VkExternalSemaphoreProperties",
+                  "VkPhysicalDeviceImageFormatInfo2", "VkImageFormatProperties2",
+                  "VkPhysicalDeviceExternalImageFormatInfo", "VkExternalImageFormatProperties",
+                  "VkPhysicalDeviceImageDrmFormatModifierInfoEXT"):
         resolve(extra)
     fields = []
     for name in commands:
@@ -132,8 +150,8 @@ def generate(out):
             print(f'    api.{name} = gd(dev, "vk{name}") as {sig}', file=f)
         for name, _ in fields:
             cond = ""
-            if name == "GetDescriptorSetLayoutSupport":
-                continue  # optional before Vulkan 1.1, checked at the heap call site
+            if name in optional_commands:
+                continue  # optional across API versions or extensions, checked at the call site
             if "AccelerationStructure" in name:
                 cond = "accel && "
             elif "RayTracing" in name or name == "CmdTraceRaysKHR":
