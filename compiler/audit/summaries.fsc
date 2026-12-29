@@ -2615,11 +2615,76 @@ fn audit_check_ret_region_one(fi: i64, req_witness: i64) -> i64 {
     return 1
 }
 
+// Read the IR of every defined function once, and note what later passes need from all of it (see g_ma_fn_has). Marks
+// address-taken functions and counts the call sites of each function; like the call graph, these leave out runtime code.
+fn audit_scan_ir(n: i64) {
+    let spawns = mmap_alloc_buf(n, sizeof(i64)) as *i64    // does calling it spawn or send: 0 = not asked yet, 1 = no, 2 = yes
+    var calls: i64 = 0
+    var fi: i64 = 0
+    while fi < n { g_ma_fn_lea[fi] = 0; g_ma_cal_expected[fi] = 0; fi += 1 }
+    g_ma_prog_has_spawn = 0
+    g_ma_any_spawn = 0
+    fi = 0
+    while fi < n {
+        let f = &g_funcs[fi]
+        var has: i64 = 0
+        g_ma_calls_at[fi] = calls
+        if f.defined != 0 {
+            let cnt = f.ir_count
+            if calls + cnt > g_ma_calls_cap {
+                g_ma_calls = ma_buf_grow(g_ma_calls as *u8, g_ma_calls_cap, sizeof(i64), calls + cnt, &g_ma_calls_cap) as *i64
+            }
+            var k: i64 = 0
+            while k < cnt {
+                let inst = &g_ir[f.ir_start + k]
+                let op = inst.op
+                let to = inst.imm
+                var nk: i64 = 0; var narg: i64 = 0; var nctx: i64 = 0
+                if op == IROp.Call {
+                    if to >= 0 && to < n {
+                        g_ma_calls[calls] = (to << 32) | k
+                        calls += 1
+                        if spawns[to] == 0 {
+                            spawns[to] = 1
+                            if ma_is_spawn_call(inst, &narg, &nctx, &nk) || ma_is_chan_send_call(inst, &nk) { spawns[to] = 2; g_ma_any_spawn = 1 }
+                        }
+                        if f.is_runtime_fn == 0 {
+                            g_ma_cal_expected[to] += 1
+                            if spawns[to] == 2 { g_ma_prog_has_spawn = 1 }
+                        }
+                    }
+                } else if op == IROp.LeaFn {
+                    if to >= 0 && to < n {
+                        g_ma_fn_lea[to] = 1
+                        if f.is_runtime_fn == 0 { g_funcs[to].addr_taken = 1 }
+                    }
+                } else if op == IROp.CallExtern || op == IROp.CallInd || op == IROp.Syscall {
+                    has = has | MA_HAS_OPAQUE_CALL
+                    if ma_is_spawn_call(inst, &narg, &nctx, &nk) { g_ma_any_spawn = 1 }
+                } else if op == IROp.Asm {
+                    has = has | MA_HAS_ASM
+                }
+                k += 1
+            }
+        }
+        g_ma_fn_has[fi] = has
+        fi += 1
+    }
+    g_ma_calls_at[n] = calls
+    sys_munmap(spawns as *u8, n * sizeof(i64))
+}
+
+// The call graph's edges are g_ma_calls, from ma_cg_first(u) up to g_ma_calls_at[u + 1]. Runtime functions have none.
+fn ma_cg_first(u: i64) -> i64 {
+    if g_funcs[u].is_runtime_fn != 0 { return g_ma_calls_at[u + 1] }
+    return g_ma_calls_at[u]
+}
+
 // Interprocedural Tarjan SCC bottom-up multi-effect & container-field summary solver (O(V + E))
 fn audit_infer_summaries() {
     let n = g_func_cnt
     if n <= 0 { return }
-    ma_ensure_sum_cap(n)
+    ma_ensure_sum_cap(n + 1)
     var fi: i64 = 0
     while fi < n {
         g_ma_sum_ret_alloc[fi] = 0
@@ -2668,11 +2733,9 @@ fn audit_infer_summaries() {
         }
         g_ma_in_cycle[fi] = 0
         g_ma_cal_cnt[fi] = -1
-        g_ma_cal_expected[fi] = 0
         fi += 1
     }
     g_ma_topo_cnt = 0
-    g_ma_prog_has_spawn = 0
     var prog_has_region_alloc: i64 = 0
     fi = 0
     while fi < n {
@@ -2687,54 +2750,8 @@ fn audit_infer_summaries() {
         }
     }
 
-    // 1. Build direct call-graph CSR adjacency list + pre-scan LeaFn (addr_taken) & thread spawns
-    let cg_head = mmap_alloc_buf(n + 1, sizeof(i64)) as *i64
-    var edge_cnt: i64 = 0
-    fi = 0
-    while fi < n {
-        cg_head[fi] = edge_cnt
-        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
-            let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
-            var i: i64 = 0
-            while i < c {
-                let inst = &g_ir[s + i]
-                if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < n {
-                    edge_cnt += 1
-                    g_ma_cal_expected[inst.imm] += 1
-                    var sp_e: i64 = 0; var sp_c: i64 = 0; var sp_k: i64 = 0
-                    var tr_s: i64 = 0
-                    if ma_is_spawn_call(inst, &sp_e, &sp_c, &sp_k) || (ma_call_flags(inst) & MF_THREAD_SPAWN) != 0 ||
-                       ma_is_chan_send_call(inst, &tr_s) {
-                        g_ma_prog_has_spawn = 1
-                    }
-                } else if inst.op == IROp.LeaFn && inst.imm >= 0 && inst.imm < n {
-                    g_funcs[inst.imm].addr_taken = 1
-                }
-                i += 1
-            }
-        }
-        fi += 1
-    }
-    cg_head[n] = edge_cnt
-    var edge_cap = edge_cnt + 1
-    let cg_edges = mmap_alloc_buf(edge_cap, sizeof(i64)) as *i64
-    var epos: i64 = 0
-    fi = 0
-    while fi < n {
-        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
-            let s = g_funcs[fi].ir_start; let c = g_funcs[fi].ir_count
-            var i: i64 = 0
-            while i < c {
-                let inst = &g_ir[s + i]
-                if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < n {
-                    cg_edges[epos] = inst.imm
-                    epos += 1
-                }
-                i += 1
-            }
-        }
-        fi += 1
-    }
+    // 1. The direct call graph, address-taken functions and thread spawns
+    audit_scan_ir(n)
 
     // 2. Iterative Tarjan SCC (outputs SCCs directly in reverse topological order: callees BEFORE callers!)
     let disc   = mmap_alloc_buf(n, sizeof(i64)) as *i64
@@ -2757,18 +2774,18 @@ fn audit_infer_summaries() {
         var dsp: i64 = 0
         disc[root] = timer; low[root] = timer; timer += 1
         tstk[tsp] = root; tsp += 1; on_stk[root] = 1
-        dfs_u[0] = root; dfs_ei[0] = cg_head[root]; dsp = 1
+        dfs_u[0] = root; dfs_ei[0] = ma_cg_first(root); dsp = 1
 
         while dsp > 0 {
             let u = dfs_u[dsp - 1]
             let ei = dfs_ei[dsp - 1]
-            if ei < cg_head[u + 1] {
+            if ei < g_ma_calls_at[u + 1] {
                 dfs_ei[dsp - 1] = ei + 1
-                let w = cg_edges[ei]
+                let w = g_ma_calls[ei] >> 32
                 if disc[w] < 0 {
                     disc[w] = timer; low[w] = timer; timer += 1
                     tstk[tsp] = w; tsp += 1; on_stk[w] = 1
-                    dfs_u[dsp] = w; dfs_ei[dsp] = cg_head[w]; dsp += 1
+                    dfs_u[dsp] = w; dfs_ei[dsp] = ma_cg_first(w); dsp += 1
                 } else if on_stk[w] != 0 {
                     if disc[w] < low[u] { low[u] = disc[w] }
                 }
@@ -2798,9 +2815,9 @@ fn audit_infer_summaries() {
                         if max_it > 6 { max_it = 6 }
                     } else {
                         // Self-recursive function: run up to 3 fixpoint passes
-                        var se = cg_head[u]
-                        while se < cg_head[u + 1] {
-                            if cg_edges[se] == u { max_it = 3; is_cyc = 1; break }
+                        var se = ma_cg_first(u)
+                        while se < g_ma_calls_at[u + 1] {
+                            if (g_ma_calls[se] >> 32) == u { max_it = 3; is_cyc = 1; break }
                             se += 1
                         }
                     }
@@ -2942,8 +2959,6 @@ fn audit_infer_summaries() {
         root += 1
     }
 
-    sys_munmap(cg_head as *u8, (n + 1) * sizeof(i64))
-    sys_munmap(cg_edges as *u8, edge_cap * sizeof(i64))
     sys_munmap(disc as *u8, n * sizeof(i64))
     sys_munmap(low as *u8, n * sizeof(i64))
     sys_munmap(on_stk as *u8, n * sizeof(i64))
