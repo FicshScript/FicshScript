@@ -2,7 +2,55 @@
 
 ## Unreleased
 
-- Ray queries that read only `@ray_query_hit()`, such as shadow rays, now stop at the first triangle from `-O1`. No source change is needed. See [Ray tracing](docs/vulkan_graphics.md#ray-tracing).
+Rebuild programs that were built with an earlier release: this one fixes wrong results at `-O2`, the default level, and missing memory checks.
+
+### Behavior Changes
+- Appending to a `StrBuf` that cannot grow stops the program with exit code 134. Before, text was dropped or written past the buffer.
+- `fmt_parse_i64` rejects numbers outside the `i64` range.
+- Files and sockets that `std` opens are closed when the process starts another program.
+- Memory traps that know the source file print it before the line. Scripts that match `[line N]` must accept `[file:N]` too.
+
+### Optimizer & Code Generation
+- **Faster compiler.** `ficshc` builds itself in about 1.07 s instead of 1.55 s on the development machine. Generated programs keep their speed: most of the work is in the compiler's own passes.
+- **Wrong results at `-O2` and `-O3`.** Fixed cases in every memory mode:
+  - An `f32` comparison that selects between `f64` values.
+  - Loop counters read after an unrolled or jammed inner loop.
+  - Vectorized loops with more than 32 values, two different numerators over a square root, and four parallel states with constants.
+  - A local that is assigned directly while a pointer to it is also read, and struct copies read through a pointer that is assigned twice.
+- **Constant floating-point expressions.** The compiler rounds each operation once, ties to even, as the processor does. Before, about one `f64` result in twenty was off in the last bit, `f32` constants kept `f64` precision, and `0.0 / 0.0` gave 0.
+- **AArch64.** Fixed a fused shift that used a stale register, branches out of reach in large functions, index checks whose operand lived in `x0` or `x1`, struct arguments on the macOS stack, and the alignment of composite arguments. These were checked in the machine code, not on hardware.
+- **Smaller code.** x86-64 uses short branches, folds global addresses into memory operands and reuses condition codes.
+- **`--bisect`.** `--bisect`, `--bisect-list` and `--skip-pass` find the optimizer pass that changes a result.
+
+### Memory Audit & Runtime Verification
+- **Missing checks.** The auditor could prove a wrong fact and delete a check that was needed, in `fast` and all higher modes. Fixed for pointers that may be null, `&&` and `||`, fields changed through copies or aliases, two objects from one allocation site, function pointers, locks and handles, arenas, and frees through another slot.
+- **Paired arrays.** The proof that let a loop over two arrays of equal length skip one check was wrong and is switched off. Such loops can be slower in checked modes.
+- **Fewer false errors.** Freeing or returning a pointer that is wrong only on some path is a warning, not an error. Branches that known values decide are skipped outside loops.
+- **Trap messages.** Traps name the access, its size, the address and, where known, the object.
+- **Stack objects.** `strict` tracks 1024 objects per region instead of 32 and checks whole records for initialization.
+- **Freed blocks.** Checked modes above `fast` delay reuse of freed blocks and randomize its order, so more uses after a free are caught.
+- **Race detector.** Fixed false and missed reports around fences, thread start and join, and locals reached through stored addresses.
+
+### Standard Library
+- **Threads.** `mutex_unlock`, `RwLock` releases and `tpool_submit` no longer touch the object after another thread may have freed it. `parallel_for` called from tasks of the same pool cannot hang any more.
+- **Allocator.** Remote frees and small blocks in threaded programs cost fewer atomic operations. `mem_copy`, `mem_move` and `str_equal` are faster.
+- **`std.process`.** On Linux, starting a child does not copy the address space. Environments over 128 KiB are passed whole. Fixed redirects and writes to a child that has exited.
+- **`std.net`.** Writing to a closed connection returns an error instead of stopping the program with `SIGPIPE`.
+- **`std.math`.** `sin`, `cos` and `tan` stay accurate for large arguments near multiples of pi/2.
+- **Windows.** `std.fs` accepts standard handles and UNC paths. `std.os` memory functions return 0 or -1 as on other systems.
+
+### GPU Compute & Graphics
+- **Adapters.** `gfx_init_ex`, `gfx_init_kind` and `gfx_init_drm` choose a graphics device explicitly. `gfx_limits` reports its limits and memory use.
+- **Partial updates.** Passes take a `render_area`. Added rectangle uploads, copies, blits and reads, `GFX_R8` and component swizzles.
+- **Lifetimes.** `gfx_destroy_deferred` releases an object without waiting for the device. Small images share memory allocations.
+- **Linux interop.** Added DMA-BUF import, DRM modifiers, sync files and external timeline semaphores. See [Linux DMA-BUF](docs/vulkan_graphics.md#linux-dma-buf-drm-modifiers-and-external-sync).
+- **Waits.** `gpu_wait_timeout` takes a time limit. A lost device is reported as `GPU_ERR_DEVICE_LOST` instead of stopping the program.
+- **Pointers to locals.** Kernels that choose between pointers to two locals read the right one.
+- **Ray queries.** Queries that read only `@ray_query_hit()`, such as shadow rays, now stop at the first triangle from `-O1`. No source change is needed. See [Ray tracing](docs/vulkan_graphics.md#ray-tracing).
+
+### Tests
+- Added model fuzzers for loops, pointers, float edges, proofs and runtime checks. CI runs them with new seeds each time.
+- The self-compile limit counts instructions (17.0 billion) where the processor allows it, so a busy machine does not fail it.
 
 ## 26.3.4.1 (2026-12-27)
 
