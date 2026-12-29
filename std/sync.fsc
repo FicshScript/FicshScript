@@ -1533,9 +1533,35 @@ fn tpool_wake_count(tp: *ThreadPool) -> i64 {
     return n
 }
 
+// Called WITH tp.mtx held: on POSIX/macOS bump has_work.seq before unlocking and return futex wake count
+// (0 = nothing to wake, 1 = wake one, >1 = wake all); on Windows wake under lock so *tp is never touched after unlock.
 @inline(always)
-fn tpool_notify(tp: *ThreadPool, n: i64) {
-    if n == 1 { cond_notify_one(&tp.has_work) } else if n > 1 { cond_notify_all(&tp.has_work) }
+fn tpool_prep_notify(tp: *ThreadPool, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    when os == "windows" {
+        if n == 1 { cond_notify_one(&tp.has_work) } else { cond_notify_all(&tp.has_work) }
+        return 0
+    } else {
+        let seq = (&tp.has_work.state) as *u32
+        let waiters = seq + 1
+        @atomic_fetch_add(seq, 1u32, release)
+        if @atomic_load(waiters, seq_cst) != 0u32 { return n }
+        return 0
+    }
+}
+
+// Called AFTER mutex_unlock(&tp.mtx): only passes the futex address to the kernel, never dereferences *tp.
+@inline(always)
+fn tpool_wake_after_unlock(tp: *ThreadPool, wake: i64) {
+    if wake <= 0 { return }
+    when os != "windows" {
+        let seq = (&tp.has_work.state) as *u32
+        if wake == 1 {
+            let _ = sync_futex_wake(seq, 1)
+        } else {
+            let _ = sync_futex_wake(seq, 0x7FFFFFFF)
+        }
+    }
 }
 
 fn tpool_worker_main(tp: *ThreadPool) {
@@ -1631,7 +1657,7 @@ fn tpool_worker_main(tp: *ThreadPool) {
         if !thread_valid(tp.workers[i]) {
             // Roll back partial thread creation cleanly
             mutex_lock(&tp.mtx)
-            tp.stopping = true
+            @atomic_store(&tp.stopping, true, relaxed)
             cond_notify_all(&tp.has_work)
             mutex_unlock(&tp.mtx)
             var j: i64 = 0
@@ -1667,9 +1693,9 @@ fn tpool_worker_main(tp: *ThreadPool) {
     tp.qtail += 1
     if tp.qtail >= tp.qcap { tp.qtail = 0 }
     @atomic_store(&tp.qlen, tp.qlen + 1, relaxed)
-    let wake = tpool_wake_count(tp)
+    let wake = tpool_prep_notify(tp, tpool_wake_count(tp))
     mutex_unlock(&tp.mtx)
-    tpool_notify(tp, wake)
+    tpool_wake_after_unlock(tp, wake)
     return true
 }
 
@@ -1685,9 +1711,9 @@ fn tpool_worker_main(tp: *ThreadPool) {
     tp.qtail += 1
     if tp.qtail >= tp.qcap { tp.qtail = 0 }
     @atomic_store(&tp.qlen, tp.qlen + 1, relaxed)
-    let wake = tpool_wake_count(tp)
+    let wake = tpool_prep_notify(tp, tpool_wake_count(tp))
     mutex_unlock(&tp.mtx)
-    tpool_notify(tp, wake)
+    tpool_wake_after_unlock(tp, wake)
     return true
 }
 
@@ -1703,7 +1729,7 @@ fn tpool_wait_idle(tp: *ThreadPool) {
 fn tpool_destroy(tp: *ThreadPool) {
     if tp == null || tp.workers == null { return }
     mutex_lock(&tp.mtx)
-    tp.stopping = true
+    @atomic_store(&tp.stopping, true, relaxed)
     cond_notify_all(&tp.has_work)
     cond_notify_all(&tp.has_space)
     mutex_unlock(&tp.mtx)
@@ -1846,9 +1872,9 @@ fn parallel_for(tp: *ThreadPool, count: i64, chunk: i64, work: fn(i64, i64, *voi
         if submitted > 0 {
             @atomic_fetch_add(&st.remaining.val, submitted, relaxed)
         }
-        let wake = tpool_wake_count(tp)
+        let wake = tpool_prep_notify(tp, tpool_wake_count(tp))
         mutex_unlock(&tp.mtx)
-        tpool_notify(tp, wake)
+        tpool_wake_after_unlock(tp, wake)
     }
 
     // Caller thread participates directly in chunk execution
