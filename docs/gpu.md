@@ -406,7 +406,7 @@ The compiler can use RDNA 3/4 WMMA, CDNA MFMA (gfx90a/942/950), NVIDIA HMMA or P
 
 ```ficsh
     var ticket: u64
-    defer gpu_sync(&q) // before the deferred frees, even on early return
+    defer let _ = gpu_sync(&q) // before the deferred frees, even on early return
     let rc = @gpu_launch_async(&q, &ticket, cfg, saxpy, gpu_slice(&dy), gpu_const_slice(&dx), a, n as u32)
     if rc != GPU_OK { return 1 }
     // The copy follows the kernel on this queue. Its byte count is not an element count.

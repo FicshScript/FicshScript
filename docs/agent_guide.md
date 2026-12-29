@@ -165,7 +165,7 @@ fn audio_unlock(@release("mutex") a: *Audio) { mutex_unlock(&a.mtx) }
 | `sanitize` | `"quarantine"`, `"uninit"`, `"provenance"`, `"cfi"`, `"tsan"` |
 | `gpu` | `"on"` or `"off"` (`--gpu=off`); build setting, not hardware detection |
 | `exec_domain` | `"host"`, `"device"` (including plain helper copies) |
-| `gpu_backend` | `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"none"` on host |
+| `gpu_backend` | `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"metal"`, `"none"` on host |
 | `gpu_arch` | `"spirv"` or a target spelling like `"gfx1101"` or `"sm_89"` |
 | `gpu_feature` | e.g. `"fp64"`, `"atomic_i64_shared"`, `"coop_matrix"`; [full list](spec.md#conditional-compilation-when) |
 | `vulkan_version` | `"1.0"` through `"1.4"` |
@@ -684,7 +684,7 @@ Optional `@kernel(...)` settings: `max_threads` bounds group size, `min_blocks` 
 
 ### Lifetime and errors
 
-- Device and buffer handles are audited separately. `gpu_alloc` uses the device and acquires the buffer; `gpu_free` uses the device and releases the buffer. Register `gpu_shutdown` before any `gpu_free` defers. Free buffers even on early returns. For async work, register `defer gpu_sync(&q)` **after** buffer defers and check completion explicitly on the success path.
+- Device and buffer handles are audited separately. `gpu_alloc` uses the device and acquires the buffer; `gpu_free` uses the device and releases the buffer. Register `gpu_shutdown` before any `gpu_free` defers. Free buffers even on early returns. For async work, register `defer let _ = gpu_sync(&q)` **after** buffer defers and check completion explicitly on the success path.
 - Async form: `var t: u64` then `@gpu_launch_async(&q, &t, cfg, twice, gpu_slice(&buf), 100u32)`. Check submission, then `gpu_wait(&dev, t)`, `gpu_wait_timeout(&dev, t, timeout_ns)`, or `gpu_poll(&dev, t)` (`GPU_PENDING = 1`). `gpu_sync` is queue-local. For another queue use `gpu_queue_create(&dev)` and `gpu_queue_wait(&other, t)` before dependent work. Async copies take **byte counts**. Keep download destinations and buffers alive through observation.
 - Submit from one host thread per device. The eight queues (including default) share 32 slots. A timeout (15 seconds per pending submission in `gpu_wait`, or caller-supplied in `gpu_wait_timeout`) is not cancellation; retry completion before cleanup. A checked in-flight `gpu_free` exits 134. Shutdown retains the device if draining fails (except after `GPU_ERR_DEVICE_LOST`).
 - Handle `GPU_OK = 0`, `GPU_ERR_INIT = -1`, `GPU_ERR_ALLOC = -2`, `GPU_ERR_LAUNCH = -3`, `GPU_ERR_UNSUPPORTED = -4`, `GPU_ERR_COPY = -5`, `GPU_ERR_CONFIG = -6`, `GPU_ERR_DEVICE_LOST = -8`. A device trap exits 134, possibly at a later wait. `--gpu-trap=strict` adds allocation, shared initialization and partial barrier checks. It overrides host `--memory`, as do `fast` and `off`.

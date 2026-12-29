@@ -303,7 +303,7 @@ fn load(path: *const u8) -> Res[Image, i64] {
 
 These four keys are **function-body only**. Each device target evaluates its own conditions, independent of the order in `--gpu`. In host code only the backend value `"none"` matches; the other three keys have no matching value.
 
-- `gpu_backend`: `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"none"`.
+- `gpu_backend`: `"vulkan"`, `"amd"`, `"nvidia"` (SASS and PTX), `"metal"`, `"none"`.
 - `gpu_arch`: the architecture spelling, e.g. `"gfx1101"`, `"sm_89"`, or `"spirv"` for Vulkan.
 - `gpu_feature`: `"fp64"`, `"fp16"`, `"bf16"`, `"bda"`, `"maximal_reconvergence"`, `"dp4a"`, `"fp32_atomic_add_global"`, `"subgroup_rotate"`, `"coop_matrix"`, `"wmma"`, `"expect_assume"`, `"atomic_i64_global"`, `"atomic_i64_shared"`. Unknown names are compile errors. Target support may use emulation and does not query a physical device.
 - `vulkan_version`: `"1.0"`, `"1.1"`, `"1.2"`, `"1.3"`, `"1.4"`.
@@ -420,7 +420,7 @@ Each file has a canonical path hash (a leading `./`, the `.fsc` or `.fs` extensi
 
 ## 4. Targets, ABIs, and Binary Formats
 
-`--target` selects a host ABI. Separately, `--gpu` selects SPIR-V, AMD HSA code objects, NVIDIA SASS cubins or PTX, packaged together with per-kernel selection metadata. The launch ABI includes hidden runtime arguments; it is not a C function-pointer ABI. See [device target spellings and compatibility](gpu.md#5-targets-and-runtime-selection).
+`--target` selects a host ABI. Separately, `--gpu` selects SPIR-V, AMD HSA code objects, NVIDIA SASS cubins, PTX, or Metal AIR bitcode, packaged together with per-kernel selection metadata. The launch ABI includes hidden runtime arguments; it is not a C function-pointer ABI. See [device target spellings and compatibility](gpu.md#5-targets-and-runtime-selection).
 
 `ficshc` emits standalone executables and shared libraries without an external linker:
 
@@ -650,9 +650,9 @@ ficshc [options] file1.fsc [file2.fsc ...]
   -g1 / -g / -g2                Emit native DWARF lines / lines and typed locals
   --time-passes                 Print per-pass timings, including under --check
   --opt-report                  Print optimization and register-allocation counts
-  --mem-report[=summary|missed|all]  Print per-function memory proof & residual check report
+  --mem-report[=summary|missed|all|sites]  Print per-function memory proof & residual check report (sites: pre-instrumentation inventory)
   --audit-stats                 Print deterministic static memory audit work & cap counters
-  --gpu=<targets|auto|off>      Default/auto: vulkan:1.4 only; off: host-only. Native AMD, SASS and PTX are explicit.
+  --gpu=<targets|auto|off>      Default/auto: vulkan:1.4 only; off: host-only. Native AMD, SASS, PTX and Metal are explicit.
   --gpu-emit-only               Device artifacts only (-o file for one, -o dir/ for multiple)
   --gpu-emit-dir=<dir>          Create output directory if needed; incompatible with -o
   --gpu-trap=fast|strict|off    Device checks (default follows --memory; explicit setting wins)

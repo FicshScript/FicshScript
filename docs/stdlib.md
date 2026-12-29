@@ -20,6 +20,7 @@ These functions are marked [`@must_use`](spec.md#must_use): a caller that drops 
 - `std.fmt`: `fmt_parse_i64`
 - `std.fs`: `fs_stat`, `fs_lstat`, `fs_fstat`, `fs_lseek`, `fs_fsync`, `fs_mkdir`, `fs_mkdir_p`, `fs_rename`, `fs_dir_next`, `fs_cwd`, `fs_set_cwd`, `fs_exe_path`, `fs_exe_dir`
 - `std.io`: `io_write_all`
+- `std.gfx`: all 50 status-returning functions (`gfx_destroy`, `gfx_image_create`, `gfx_attachment_array`, `gfx_texture_create`, `gfx_texture_shape`, `gfx_sampler_create`, `gfx_pipeline_create`, `gfx_begin`, `gfx_begin_compute`, `gfx_submit`, `gfx_viewport`, `gfx_scissor`, `gfx_set_raster`, `gfx_begin_pass`, `gfx_end_pass`, `gfx_bind_pipeline`, `gfx_bind_image`, `gfx_bind_sampler`, `gfx_bind_indexed_image`, `gfx_bind_heap`, `gfx_bind_vertices`, `gfx_bind_vertex_stream`, `gfx_bind_indices`, `gfx_bind_scene`, `gfx_dispatch`, `gfx_draw`, `gfx_draw_indexed`, `gfx_draw_indirect`, `gfx_draw_indirect_count`, `gfx_draw_mesh`, `gfx_draw_mesh_indirect`, `gfx_upload`, `gfx_upload_level`, `gfx_copy_image`, `gfx_generate_mips`, `gfx_read`, `gfx_read_level`, `gfx_read_pitched`, `gfx_query_create`, `gfx_query_reset`, `gfx_query_begin`, `gfx_query_end`, `gfx_query_result`, `gfx_triangles`, `gfx_aabbs`, `gfx_instances`, `gfx_trace`, `gfx_resize`, `gfx_acquire`, `gfx_present`)
 - `std.gpu`: `gpu_batch_begin`, `gpu_batch_unordered_begin`, `gpu_batch_unordered_end`, `gpu_batch_end`, `gpu_wait`, `gpu_poll`, `gpu_queue_wait`, `gpu_sync`, `gpu_upload`, `gpu_download`, `gpu_queue_upload_async`, `gpu_queue_download_async`, `gpu_upload_async`, `gpu_download_async`, `gpu_device_caps`
 - `std.mem`: `checked_mul_i64`, `checked_add_i64`, `pool_insert`
 - `std.net`: `net_send`, `net_recv`
@@ -47,6 +48,7 @@ Functions that release or clean up (`os_close`, `os_munmap`, `fs_unlink`, `threa
 | [`std.net`](#stdnet) | Cross-platform IPv4 TCP sockets |
 | [`std.result`](#stdresult) | `Res[T, E]`, the result of an operation that can fail |
 | [`std.testing`](#stdtesting) | Minimal test assertions and pass/fail exit status |
+| [`std.gfx`](#stdgfx) | Vulkan graphics pipelines, images, textures, render passes, ray tracing and presentation |
 | [`std.gpu`](#stdgpu) | GPU devices, capabilities, buffers, transfers, queues, tickets and ballot helpers |
 
 ## `std.os`

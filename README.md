@@ -15,7 +15,7 @@
 
 FicshScript is a standalone, self-hosted systems programming language and native compiler (`ficshc`). It generates x86-64 and AArch64 machine code directly to native executables and shared libraries without GCC, Clang, LLVM, an external assembler, or an external linker.
 
-Write [GPU kernels](docs/gpu.md) alongside host code in the same `.fsc` program. `ficshc` emits native **AMD RDNA/CDNA** and **NVIDIA SASS** machine code, Vulkan SPIR-V, and NVIDIA PTX directly. `std.gpu` loads the system driver at runtime.
+Write [GPU kernels](docs/gpu.md) alongside host code in the same `.fsc` program. `ficshc` emits native **AMD RDNA/CDNA** and **NVIDIA SASS** machine code, Vulkan SPIR-V, NVIDIA PTX, and Metal AIR bitcode directly. `std.gpu` loads the system driver at runtime.
 
 ## Philosophy
 
@@ -147,7 +147,7 @@ uploads, [ray queries and pipelines](docs/vulkan_graphics.md#ray-tracing),
 | [Vulkan Graphics](docs/vulkan_graphics.md) | Shader stages, render passes, textures, mesh drawing, presentation and working examples |
 | [GPU Compute](docs/gpu.md) | Complete examples, kernel intrinsics, async queues, target selection, hardware coverage, traps and verification tools |
 | [Language Specification](docs/spec.md) | Type system, const generics, kernel attributes, execution domains, ABIs, CPU profiles, optimizer passes and CLI flags |
-| [Standard Library](docs/stdlib.md) | API reference for `std.os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `result`, `testing` and [`gpu`](docs/stdlib.md#stdgpu) |
+| [Standard Library](docs/stdlib.md) | API reference for `std.os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `result`, `testing`, [`gfx`](docs/stdlib.md#stdgfx) and [`gpu`](docs/stdlib.md#stdgpu) |
 | [CLI, Memory Verification & Optimization](docs/cli_and_memory.md) | Build recipes, ownership contracts, `--memory=*`, `--cpu=*`, `--gpu=*` and inspection tools |
 | [Source tools](docs/source_tools.md) | Semantic queries, checked rename, repairs, incremental builds and native source debugging |
 | [Concurrency Specification](docs/concurrency.md) | Memory model, atomics, thread-safe allocation, GPU barriers and queue ordering |
@@ -164,7 +164,7 @@ Language and toolchain highlights:
 - Capability-based CPU profiles: `--cpu=baseline` is the default and stays strictly within x86-64 SSE/SSE2/SSE3 (2008+ CPUs) or ARMv8.0-A (Cortex-A53 errata safe, no LSE, `x18` reserved). Higher tiers (`x86-64-v2`, `x86-64-v3`, `lse`/`apple-m1`, `native`) are explicit opt-in.
 - Static and tiered runtime memory verification on by default: a CFG and interprocedural static auditor checks `@alloc`/`@free`/`@consume`/`@realloc`, resource (`fd`/`socket`), lock, and concurrency flows, generates sparse Pentagon range proofs, and elides provably redundant checks (inspectable via `--mem-report`). At runtime, `--memory=fast` (default), `--memory=verified`, `--memory=strict`, `--memory=provenance`, `--memory=tsan`, `--memory=full`, composable `--sanitize=*` flags, and `--memory=off` let you choose the exact verification tier you need.
 - Explicit OS-thread concurrency: polymorphic `@atomic_*` intrinsics with compile-time ordering validation, native OS threads (`pthread` on Linux/Android/macOS, `CreateThread` on Windows), `SpinLock`, 8-byte `Mutex` and `RWLock`, `CondVar`, `Semaphore`, `Barrier`, `Once`, cache-line-aligned adaptive spin-mutex `Channel[T]`, `ThreadPool`, and `parallel_for`. The PageMap slab allocator with OS-TLS `ThreadHeap` (owner-only reclamation, 64-shard fallback) and runtime verifier are thread-safe by default; `--single-threaded` compiles out their locks.
-- Portable standard library (`std/`): `os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem` (PageMap slab allocator, `Arena`, O(1) generational `Pool[T]`), `collections` (`Vec[T]`, `RingBuf[T]`, 16-way SIMD SwissTable `MapI64[V]`), `math`, `sync`, `net`, `result`, `testing` and `gpu`. On Linux, `os`, `fs`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `net`, and `testing` use direct syscalls with no `libc` dependency; `sync`, `dynlib`, `env`, and `gpu` load system libraries on demand.
+- Portable standard library (`std/`): `os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem` (PageMap slab allocator, `Arena`, O(1) generational `Pool[T]`), `collections` (`Vec[T]`, `RingBuf[T]`, 16-way SIMD SwissTable `MapI64[V]`), `math`, `sync`, `net`, `result`, `testing`, `gfx` and `gpu`. On Linux, `os`, `fs`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `net`, and `testing` use direct syscalls with no `libc` dependency; `sync`, `dynlib`, `env`, and `gpu` load system libraries on demand.
 
 ## Repository Layout
 

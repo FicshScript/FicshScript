@@ -8,8 +8,8 @@ This file covers repository-specific conventions when working on `ficshc`, `std/
 
 ## Repository Layout
 
-- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (176 `.fsc` files across 20 subsystem directories, with `when`-selected OS/CPU shims).
-- `std/`: Cross-platform standard library (`os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `result`, `testing`, `gpu`).
+- `compiler/`: Modular self-hosted `ficshc` compiler rooted at `compiler/ficshc.fsc` (182 `.fsc` files across 21 subsystem directories, with `when`-selected OS/CPU shims).
+- `std/`: Cross-platform standard library (`os`, `fs`, `dynlib`, `env`, `process`, `io`, `fmt`, `mem`, `collections`, `math`, `sync`, `net`, `result`, `testing`, `gfx`, `gpu`).
 - `tests/`: Regression suite (`tests/run_all.sh`, including `tests/test_std_os_layers.sh` for `std.fs`/`dynlib`/`env`/`process`, strict `extern fn` and `std.mem` MRU, and `tests/test_embed_bytes.py`), static/runtime memory tests, fuzzer, cross-target audit, `gpu/` fixtures and Windows/macOS/AMD/NVIDIA CI bundle builders.
 - `tools/`: GPU verifiers, simulators and ISA tables. `docs/gpu_support_matrix.json` records evidence levels by target.
 - `benchmarks/`: Benchmark suite (`run_evolution_suite.py`, `run_suite.py`, `run_toolchain_bench.py`, `suite/`, `run_benchmarks.sh`, `run_mt_benchmarks.sh`, `fsprof.fsc`, `gpu/`, `run_gpu_benchmarks.py`).
@@ -53,10 +53,10 @@ compiler/lex/             # float_parse, lexer, token_cache
 compiler/ir/              # types, ir_defs, ir_builder, ir_symtab, status_set
 compiler/frontend/        # modules, attrs_types, const_eval, prescan, resolve, expressions, intrinsics, stmt, enums, sums, status, gpu_check, source_info, archetype, arch_registry (generated)
 compiler/audit/           # Static CFG memory, proof, resource/lock, concurrency, GPU, stale-view, closed-ownership and closed-type spatial/init auditor (30 files)
-compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (12 files; Section 5.2)
+compiler/mem_rt/          # Tiered runtime memory verification & demand synthesis (13 files; Section 5.2)
 compiler/opt/             # Architecture-independent IR optimizer passes & driver (23 files)
 compiler/ra/              # Target-parameterized register allocator (state, liveness, allocator, efast)
-compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (7 files)
+compiler/x64/             # x86-64 encoder, call ABI, codegen, and runtime trampolines (8 files)
 compiler/arm64/           # AArch64 encoder, call ABI, codegen, and runtime trampolines (6 files)
 compiler/gpu_ir/          # Target variants and limits, device CFG, SSA, inlining, kernel arguments and listings
 compiler/gpu_opt/         # Divergence, loops, SSA optimization, structurization, strict checks and verification
@@ -64,6 +64,7 @@ compiler/gpu_ra/          # GPU register allocation and verification
 compiler/spirv/           # Vulkan SPIR-V lowering, emission and listings
 compiler/amdgpu/          # AMD instruction selection, memory model, scheduling, hazards, encoding and ISA tables
 compiler/nv_sass/         # NVIDIA targets, SASS instruction selection, register allocation, scheduling, encoders and PTX
+compiler/metal/           # Metal AIR bitcode emission & metallib packaging (2 files)
 compiler/gpu_pkg/         # Embedded FICSHGPU bundle and artifact output
 compiler/emit/            # Native emitters (ELF, PE, Mach-O, DWARF, AMD HSA code objects and NVIDIA cubins)
 compiler/driver/          # CLI driver & reporting (main.fsc)
