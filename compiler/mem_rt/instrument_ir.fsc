@@ -24,6 +24,41 @@ import mem_rt.instrument_prep
 import mem_rt.size_loop
 import opt.common
 
+fn mem_rt_file_id(file: *const u8) -> i64 {
+    if file == null { return 0 }
+    if g_rt_file_last == file { return g_rt_file_last_id }
+    var k: i64 = 0
+    while k < g_rt_file_cnt {
+        if g_rt_file_ptrs[k] == file {
+            g_rt_file_last = file
+            g_rt_file_last_id = k + 1
+            return k + 1
+        }
+        k += 1
+    }
+    if g_rt_file_cnt >= 511 { return 0 }
+    let path = src_path_real(file)
+    let off = g_rodata.len
+    buf_bytes(&g_rodata, path, cstr_len(path) + 1)
+    let id = g_rt_file_cnt + 1
+    g_rt_file_ptrs[g_rt_file_cnt] = file
+    g_rt_file_offs[g_rt_file_cnt] = off
+    g_rt_file_cnt += 1
+    g_rt_file_last = file
+    g_rt_file_last_id = id
+    return id
+}
+
+fn mem_rt_pack_line(fi: i64, inst: *IRInst) -> i64 {
+    let line = inst.line
+    if line <= 0 || line >= 1048576 { return line & 536870911 }
+    let source_fn = ((inst.proof & PRF_RT_SITE_FN_MASK) as u64 >> (PRF_RT_SITE_FN_SHIFT as u64)) as i64
+    var file = g_funcs[fi].file
+    if source_fn > 0 { file = g_funcs[source_fn - 1].file }
+    let fid = mem_rt_file_id(file)
+    return (fid << 20) | (line & 1048575)
+}
+
 // Emit the acquisition line, recording only constants that need a source ID.
 fn mem_rt_emit_site(fi: i64, inst: *IRInst, fn_start: i64, dst: i64, flags: i64) {
     let line = inst.line
@@ -33,15 +68,22 @@ fn mem_rt_emit_site(fi: i64, inst: *IRInst, fn_start: i64, dst: i64, flags: i64)
     let site_inst = ir_emit(IROp.ConstI, dst, -1, -1, line | flags, TID_I64)
     if file == null || line <= 0 { return }
     if g_rt_site_refs.cap == 0 { buf_init(&g_rt_site_refs, 4096) }
-    if g_rt_site_file != file {
-        let path = src_path_real(file)
-        g_rt_site_file = file
-        g_rt_site_file_off = g_rodata.len
-        buf_bytes(&g_rodata, path, cstr_len(path) + 1)
+    var path_off: i64 = 0
+    let fid = mem_rt_file_id(file)
+    if fid > 0 {
+        path_off = g_rt_file_offs[fid - 1]
+    } else {
+        if g_rt_site_file != file {
+            let path = src_path_real(file)
+            g_rt_site_file = file
+            g_rt_site_file_off = g_rodata.len
+            buf_bytes(&g_rodata, path, cstr_len(path) + 1)
+        }
+        path_off = g_rt_site_file_off
     }
     buf_reserve(&g_rt_site_refs, sizeof(RtSiteRef))
     let ref = (g_rt_site_refs.data + g_rt_site_refs.len) as *RtSiteRef
-    *ref = RtSiteRef { file: file, path: g_rt_site_file_off, line: line,
+    *ref = RtSiteRef { file: file, path: path_off, line: line,
                       flags: flags, fn_idx: fi, inst_off: site_inst - fn_start }
     g_rt_site_refs.len += sizeof(RtSiteRef)
 }
@@ -65,13 +107,13 @@ fn mem_rt_indirect_resource(tid: i64, kind: u64) -> bool {
 // Check a block access of sz bytes through ptr_v (struct copy, zero fill, aggregate return) by the rules of a scalar
 // access: the bytes lie in one live object, and in the object of the base pointer when ptr_v was derived from one.
 // Returns the updated vreg count.
-fn rt_emit_block_check(vc0: i64, ptr_v: i64, sz: i64, is_wr: i64, line: i64, prf: i64, want_uninit: bool) -> i64 {
+fn rt_emit_block_check(vc0: i64, ptr_v: i64, sz: i64, is_wr: i64, line: i64, pline: i64, prf: i64, want_uninit: bool) -> i64 {
     var vc = vc0
     let pb = rt_get_v_pbase(ptr_v)
     let has_b = (pb >= 0 && pb != ptr_v && sz <= 65536)
     if has_b && (is_wr != 0 || !want_uninit || sz == 1 || (prf & PRF_INIT) != 0) {
         let pc = ir_emit(IROp.ProvCheck, -1, pb, ptr_v, sz, TID_VOID)
-        g_ir[pc].aux = (line & 536870911) | (is_wr << 30)
+        g_ir[pc].aux = pline | (is_wr << 30)
         g_ir[pc].line = line
         g_ir[pc].proof = prf
     } else {
@@ -85,12 +127,12 @@ fn rt_emit_block_check(vc0: i64, ptr_v: i64, sz: i64, is_wr: i64, line: i64, prf
             ir_emit(IROp.ConstI, lcv, -1, -1, sz - 1, TID_I64)
             ir_emit(IROp.Add, lbv, ptr_v, lcv, 0, TID_PTR_U8)
             let pl = ir_emit(IROp.ProvCheck, -1, pb, lbv, 0, TID_VOID)
-            g_ir[pl].aux = (line & 536870911)
+            g_ir[pl].aux = pline
             g_ir[pl].line = line
             g_ir[pl].proof = prf
         }
         let mr = ir_emit(IROp.MemCheckRange, -1, ptr_v, -1, (sz << 4) | is_wr, TID_VOID)
-        g_ir[mr].aux = line
+        g_ir[mr].aux = pline
         g_ir[mr].line = line
         g_ir[mr].proof = prf
     }
@@ -261,7 +303,9 @@ fn mem_rt_instrument_fn(fi: i64) {
                 i += 1
                 continue
             }
-            let ni = ir_emit(op, inst.dst, inst.a, inst.b, inst.imm, inst.tid)
+            var bt_imm = inst.imm
+            if bt_imm > 0 && bt_imm < 1048576 { bt_imm = mem_rt_pack_line(fi, inst) }
+            let ni = ir_emit(op, inst.dst, inst.a, inst.b, bt_imm, inst.tid)
             g_ir[ni].aux = inst.aux
             g_ir[ni].line = inst.line
             g_ir[ni].proof = inst.proof
@@ -445,7 +489,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if type_is_ptr(inst.imm) && type_is_int(inst.tid) && g_rt_v_static[inst.a] == 0 && g_rt_v_zero[inst.a] != 1 {
                     if !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) && g_rt_fn_prov_expose >= 0 {
                         let pe = ir_emit(IROp.ProvExpose, -1, inst.a, -1, 0, TID_VOID)
-                        g_ir[pe].aux = inst.line
+                        g_ir[pe].aux = mem_rt_pack_line(fi, inst)
                         g_ir[pe].line = inst.line
                     }
                 }
@@ -458,7 +502,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if type_is_int(inst.imm) && type_is_ptr(inst.tid) && g_rt_v_zero[inst.a] != 1 {
                     if !(use_prf && (inst.proof & PRF_SAME_OBJ) != 0) && g_rt_fn_prov_from_int >= 0 {
                         let pf = ir_emit(IROp.ProvFromInt, -1, inst.dst, -1, 0, TID_VOID)
-                        g_ir[pf].aux = inst.line
+                        g_ir[pf].aux = mem_rt_pack_line(fi, inst)
                         g_ir[pf].line = inst.line
                     }
                     rt_set_v_pbase(inst.dst, inst.dst)
@@ -469,7 +513,7 @@ fn mem_rt_instrument_fn(fi: i64) {
         }
 
         if op == IROp.VGatherI32 && g_mem_mode == 1 && !(use_prf && (inst.proof & PRF_NONNULL) != 0) {
-            let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, inst.line, TID_VOID)
+            let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, mem_rt_pack_line(fi, inst), TID_VOID)
             g_ir[nt].line = inst.line
             g_stat_null_emitted += 1
         }
@@ -508,7 +552,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                             var lim: i64 = 0
                             if asz <= slot_sz { lim = slot_sz - asz + 1 }
                             ir_emit(IROp.ConstI, lim_v, -1, -1, lim, TID_U64)
-                            let bt = ir_emit(IROp.BoundsTrap, -1, off_v, lim_v, inst.line, TID_VOID)
+                            let bt = ir_emit(IROp.BoundsTrap, -1, off_v, lim_v, mem_rt_pack_line(fi, inst), TID_VOID)
                             g_ir[bt].aux = 17
                             g_ir[bt].line = inst.line
                             g_ir[bt].proof = inst.proof
@@ -526,7 +570,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         } else {
                             let asz = type_sizeof(inst.tid)
                             let pc = ir_emit(IROp.ProvCheck, -1, pb, inst.a, asz, TID_VOID)
-                            g_ir[pc].aux = (inst.line & 536870911) | (is_wr << 30) | (1 << 29)
+                            g_ir[pc].aux = mem_rt_pack_line(fi, inst) | (is_wr << 30) | (1 << 29)
                             g_ir[pc].line = inst.line
                             g_ir[pc].proof = inst.proof
                             g_stat_memchk_emitted += 1
@@ -545,7 +589,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     if nslot >= 0 && nslot < scnt { rt_set_s_nonnull(nslot, 1) }
                     g_stat_prf_null += 1
                 } else if rt_get_v_nonnull(null_chk_v) == 0 && (nslot < 0 || rt_get_s_nonnull(nslot) == 0) {
-                    let nt = ir_emit(IROp.NullTrap, -1, null_chk_v, -1, inst.line, TID_VOID)
+                    let nt = ir_emit(IROp.NullTrap, -1, null_chk_v, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                     g_ir[nt].line = inst.line
                     rt_set_v_nonnull(null_chk_v, 1)
                     if nslot >= 0 && nslot < scnt { rt_set_s_nonnull(nslot, 1) }
@@ -556,6 +600,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if want_memchk && !is_alloc_impl {
                     let init_elide_ok = !want_uninit || ((inst.proof & PRF_INIT) != 0) || (is_wr != 0 && g_rt_v_full_init[inst.a] != 0)
                     let temp_only_ok  = use_prf && ((inst.proof & (PRF_EXACT_BASE | PRF_INBOUNDS | PRF_SAME_OBJ)) == (PRF_EXACT_BASE | PRF_INBOUNDS | PRF_SAME_OBJ)) && init_elide_ok
+                    let pline = mem_rt_pack_line(fi, inst)
                     if !want_prov {
                         if use_prf && (inst.proof & (PRF_LIVE | PRF_INBOUNDS)) == (PRF_LIVE | PRF_INBOUNDS) && init_elide_ok {
                             g_stat_prf_memchk += 1
@@ -563,7 +608,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                             var chk_b = inst.a
                             if apb >= 0 { chk_b = apb }
                             let mc = ir_emit(IROp.MemCheck, -1, chk_b, -1, 1, TID_VOID)
-                            g_ir[mc].aux = (inst.line & 536870911)
+                            g_ir[mc].aux = pline
                             g_ir[mc].line = inst.line
                             g_ir[mc].proof = inst.proof
                             g_stat_memchk_emitted += 1
@@ -571,7 +616,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                             let asz = type_sizeof(inst.tid)
                             if apb >= 0 && apb != inst.a {
                                 let pc = ir_emit(IROp.ProvCheck, -1, apb, inst.a, asz, TID_VOID)
-                                var pc_aux = (inst.line & 536870911) | (is_wr << 30)
+                                var pc_aux = pline | (is_wr << 30)
                                 var pc_prf = inst.proof
                                 if !want_prov && rt_get_v_pb_hint(inst.a) != 0 {
                                     pc_prf = pc_prf | PRF_PB_HINT
@@ -582,7 +627,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                                 g_ir[pc].proof = pc_prf
                             } else {
                                 let mc = ir_emit(IROp.MemCheck, -1, inst.a, -1, asz, TID_VOID)
-                                g_ir[mc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[mc].aux = pline | (is_wr << 30)
                                 g_ir[mc].line = inst.line
                                 g_ir[mc].proof = inst.proof
                             }
@@ -595,7 +640,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                             var chk_b = inst.a
                             if apb >= 0 { chk_b = apb }
                             let pc = ir_emit(IROp.ProvCheck, -1, chk_b, chk_b, 1, TID_VOID)
-                            g_ir[pc].aux = (inst.line & 536870911)
+                            g_ir[pc].aux = pline
                             g_ir[pc].line = inst.line
                             g_ir[pc].proof = inst.proof
                             g_stat_memchk_emitted += 1
@@ -603,12 +648,12 @@ fn mem_rt_instrument_fn(fi: i64) {
                             let asz = type_sizeof(inst.tid)
                             if apb >= 0 && apb != inst.a {
                                 let pc = ir_emit(IROp.ProvCheck, -1, apb, inst.a, asz, TID_VOID)
-                                g_ir[pc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[pc].aux = pline | (is_wr << 30)
                                 g_ir[pc].line = inst.line
                                 g_ir[pc].proof = inst.proof
                             } else {
                                 let mc = ir_emit(IROp.MemCheck, -1, inst.a, -1, asz, TID_VOID)
-                                g_ir[mc].aux = (inst.line & 536870911) | (is_wr << 30)
+                                g_ir[mc].aux = pline | (is_wr << 30)
                                 g_ir[mc].line = inst.line
                                 g_ir[mc].proof = inst.proof
                             }
@@ -623,7 +668,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 let vpb = rt_get_v_pbase(inst.b)
                 if vpb >= 0 && vpb != inst.b {
                     let pc2 = ir_emit(IROp.ProvCheck, -1, vpb, inst.b, 0, TID_VOID)
-                    g_ir[pc2].aux = (inst.line & 536870911)
+                    g_ir[pc2].aux = mem_rt_pack_line(fi, inst)
                     g_ir[pc2].line = inst.line
                     g_ir[pc2].proof = inst.proof
                 }
@@ -659,7 +704,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     if rsz <= 0 { rsz = 8 }
                     let rflg = (is_wr_tsan << 30) | (is_atom_op << 29) | (rsz & 65535)
                     let rc = ir_emit(IROp.RaceCheck, -1, rc_ptr_v, -1, rflg, TID_VOID)
-                    g_ir[rc].aux = inst.line
+                    g_ir[rc].aux = mem_rt_pack_line(fi, inst)
                     g_ir[rc].line = inst.line
                 }
             }
@@ -744,7 +789,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         if dslot >= 0 && dslot < scnt { rt_set_s_nonnull(dslot, 1) }
                         g_stat_prf_null += 1
                     } else if rt_get_v_nonnull(null_chk_d) == 0 && (dslot < 0 || rt_get_s_nonnull(dslot) == 0) {
-                        let nt = ir_emit(IROp.NullTrap, -1, null_chk_d, -1, inst.line, TID_VOID)
+                        let nt = ir_emit(IROp.NullTrap, -1, null_chk_d, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                         g_ir[nt].line = inst.line
                         rt_set_v_nonnull(null_chk_d, 1)
                         if dslot >= 0 && dslot < scnt { rt_set_s_nonnull(dslot, 1) }
@@ -763,7 +808,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         if sslot >= 0 && sslot < scnt { rt_set_s_nonnull(sslot, 1) }
                         g_stat_prf_null += 1
                     } else if rt_get_v_nonnull(null_chk_s) == 0 && (sslot < 0 || rt_get_s_nonnull(sslot) == 0) {
-                        let nt2 = ir_emit(IROp.NullTrap, -1, null_chk_s, -1, inst.line, TID_VOID)
+                        let nt2 = ir_emit(IROp.NullTrap, -1, null_chk_s, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                         g_ir[nt2].line = inst.line
                         rt_set_v_nonnull(null_chk_s, 1)
                         if sslot >= 0 && sslot < scnt { rt_set_s_nonnull(sslot, 1) }
@@ -814,7 +859,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     if dst_elide {
                         g_stat_prf_memchk += 1
                     } else {
-                        vc = rt_emit_block_check(vc, inst.a, inst.imm, 1, inst.line, inst.proof & (~PRF_INIT), want_uninit) // PRF_INIT speaks of the source
+                        vc = rt_emit_block_check(vc, inst.a, inst.imm, 1, inst.line, mem_rt_pack_line(fi, inst), inst.proof & (~PRF_INIT), want_uninit) // PRF_INIT speaks of the source
                     }
                 } else if inst.a >= 0 {
                     vc = rt_emit_block_check_local(vc, inst.a, inst.imm, 1, inst.line, inst.proof, use_prf, sstart)
@@ -823,7 +868,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     if src_elide {
                         g_stat_prf_memchk += 1
                     } else {
-                        vc = rt_emit_block_check(vc, inst.b, inst.imm, 0, inst.line, inst.proof, want_uninit)
+                        vc = rt_emit_block_check(vc, inst.b, inst.imm, 0, inst.line, mem_rt_pack_line(fi, inst), inst.proof, want_uninit)
                     }
                 } else if op == IROp.Memcpy && inst.b >= 0 {
                     vc = rt_emit_block_check_local(vc, inst.b, inst.imm, 0, inst.line, inst.proof, use_prf, sstart)
@@ -1067,11 +1112,12 @@ fn mem_rt_instrument_fn(fi: i64) {
                             let pv = g_ir[g_pass_arg_a[pa_i]].a
                             let lv = g_ir[g_pass_arg_a[la_i]].a
                             if pv >= 0 && lv >= 0 && g_rt_v_static[pv] != 1 {
+                                let c_pl = mem_rt_pack_line(fi, inst)
                                 if ck == MC_READS || ck == MC_INOUT {
                                     var rd_fl: i64 = 0
                                     if ck == MC_READS && pv == cp_src { rd_fl = 4 }
                                     let mr = ir_emit(IROp.MemCheckRange, -1, pv, lv, rd_fl, TID_VOID)
-                                    g_ir[mr].aux = inst.line
+                                    g_ir[mr].aux = c_pl
                                     g_ir[mr].line = inst.line
                                     g_stat_memchk_emitted += 1
                                 }
@@ -1081,7 +1127,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                                     var wr_fl: i64 = 1
                                     if ck == MC_WRITES && op == IROp.Call { wr_fl = 4 }
                                     let mr2 = ir_emit(IROp.MemCheckRange, -1, pv, lv, wr_fl, TID_VOID)
-                                    g_ir[mr2].aux = inst.line
+                                    g_ir[mr2].aux = c_pl
                                     g_ir[mr2].line = inst.line
                                     g_stat_memchk_emitted += 1
                                 }
@@ -1093,7 +1139,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                             let pv = g_ir[g_pass_arg_a[pa_i]].a
                             if pv >= 0 && g_rt_v_static[pv] == 0 {
                                 let mc = ir_emit(IROp.MemCheck, -1, pv, -1, 1, TID_VOID)
-                                g_ir[mc].aux = (inst.line & 536870911) | (((ck == MC_WRITES_CSTR) as i64) << 30)
+                                g_ir[mc].aux = mem_rt_pack_line(fi, inst) | (((ck == MC_WRITES_CSTR) as i64) << 30)
                                 g_ir[mc].line = inst.line
                                 g_stat_memchk_emitted += 1
                             }
@@ -1103,6 +1149,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 }
                 if cp_dst >= 0 {
                     // if try_range(src, len, 4) { mark dst } else { check dst; copy_init_rng(dst, src, len) }
+                    let cp_pl = mem_rt_pack_line(fi, inst)
                     let fl4 = vc; vc += 1
                     let okv = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
@@ -1117,12 +1164,12 @@ fn mem_rt_instrument_fn(fi: i64) {
                     g_funcs[fi].label_count += 2
                     ir_emit(IROp.BrZ, -1, okv, -1, l_cps, TID_I64)
                     let mra = ir_emit(IROp.MemCheckRange, -1, cp_dst, cp_len, 1, TID_VOID)
-                    g_ir[mra].aux = inst.line
+                    g_ir[mra].aux = cp_pl
                     g_ir[mra].line = inst.line
                     ir_emit(IROp.Jmp, -1, -1, -1, l_cpd, TID_VOID)
                     ir_emit(IROp.Label, l_cps, -1, -1, 0, TID_VOID)
                     let mrb = ir_emit(IROp.MemCheckRange, -1, cp_dst, cp_len, 4, TID_VOID)
-                    g_ir[mrb].aux = inst.line
+                    g_ir[mrb].aux = cp_pl
                     g_ir[mrb].line = inst.line
                     ir_emit(IROp.Arg, -1, cp_dst, -1, 0, TID_PTR_U8)
                     ir_emit(IROp.Arg, -1, cp_src, -1, 1, TID_PTR_U8)
@@ -1237,19 +1284,19 @@ fn mem_rt_instrument_fn(fi: i64) {
                     if use_prf && (inst.proof & PRF_CFI_KNOWN) != 0 {
                         g_stat_prf_cfi += 1
                         if (inst.proof & PRF_NONNULL) == 0 && g_rt_v_static[inst.a] == 0 && rt_get_v_nonnull(inst.a) == 0 {
-                            let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, inst.line, TID_VOID)
+                            let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                             g_ir[nt].line = inst.line
                         }
                     } else {
                         let cc = ir_emit(IROp.CfiCheck, -1, inst.a, -1, inst.imm, TID_VOID)
-                        g_ir[cc].aux = inst.line
+                        g_ir[cc].aux = mem_rt_pack_line(fi, inst)
                         g_ir[cc].line = inst.line
                     }
                 } else if g_rt_v_static[inst.a] == 0 {
                     if use_prf && (inst.proof & PRF_NONNULL) != 0 {
                         g_stat_prf_null += 1
                     } else if rt_get_v_nonnull(inst.a) == 0 {
-                        let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, inst.line, TID_VOID)
+                        let nt = ir_emit(IROp.NullTrap, -1, inst.a, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                         g_ir[nt].line = inst.line
                         rt_set_v_nonnull(inst.a, 1)
                         g_stat_null_emitted += 1
@@ -1303,7 +1350,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     let line_v = vc; vc += 1
                     let dom_v = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
-                    ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.ConstI, line_v, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                     ir_emit(IROp.ConstI, dom_v, -1, -1, dom_free32, TID_I64)
                     ir_emit(IROp.Arg, -1, free_ptr_v, -1, 0, TID_PTR_U8)
                     ir_emit(IROp.Arg, -1, line_v, -1, 1, TID_I64)
@@ -1315,7 +1362,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 let line_v = vc; vc += 1
                 let dom_v = vc; vc += 1
                 mem_rt_ensure_vreg_cap(vc + 64)
-                ir_emit(IROp.ConstI, line_v, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.ConstI, line_v, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                 ir_emit(IROp.ConstI, dom_v, -1, -1, dom_free32, TID_I64)
                 ir_emit(IROp.Arg, -1, free_ptr_v, -1, 0, TID_PTR_U8)
                 ir_emit(IROp.Arg, -1, line_v, -1, 1, TID_I64)
@@ -1335,7 +1382,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         let lv = vc; vc += 1
                         mem_rt_ensure_vreg_cap(vc + 64)
                         ir_emit(IROp.ConstI, dv, -1, -1, is_des, TID_I64)
-                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                         ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
                         ir_emit(IROp.Arg, -1, dv, -1, 1, TID_I64)
                         ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
@@ -1348,7 +1395,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                     let lv = vc; vc += 1
                     mem_rt_ensure_vreg_cap(vc + 64)
                     ir_emit(IROp.ConstI, kv, -1, -1, mem_rt_dom32(fnv1a_cstr("region")), TID_I64)
-                    ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                    ir_emit(IROp.ConstI, lv, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                     ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_I64)
                     ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
                     ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
@@ -1403,7 +1450,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                         let lv = vc; vc += 1
                         mem_rt_ensure_vreg_cap(vc + 64)
                         ir_emit(IROp.ConstI, kv, -1, -1, kind, TID_I64)
-                        ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                        ir_emit(IROp.ConstI, lv, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                         ir_emit(IROp.Arg, -1, arg.a, -1, 0, TID_I64)
                         ir_emit(IROp.Arg, -1, kv, -1, 1, TID_I64)
                         ir_emit(IROp.Arg, -1, lv, -1, 2, TID_I64)
@@ -1423,7 +1470,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 mem_rt_ensure_vreg_cap(vc + 64)
                 ir_emit(IROp.ConstI, omv, -1, -1, (lmode << 2) | lop, TID_I64)
                 ir_emit(IROp.ConstI, okv, -1, -1, 1, TID_I64)
-                ir_emit(IROp.ConstI, lv, -1, -1, inst.line, TID_I64)
+                ir_emit(IROp.ConstI, lv, -1, -1, mem_rt_pack_line(fi, inst), TID_I64)
                 ir_emit(IROp.Arg, -1, res_arg_v, -1, 0, TID_PTR_U8)
                 ir_emit(IROp.Arg, -1, omv, -1, 1, TID_I64)
                 ir_emit(IROp.Arg, -1, okv, -1, 2, TID_I64)
@@ -1447,7 +1494,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 fuse_dom_v = vc; vc += 1
                 mem_rt_ensure_vreg_cap(vc + 64)
                 if fuse_realloc { mem_rt_emit_site(fi, inst, new_start, fuse_line_v, 0) }
-                else { ir_emit(IROp.ConstI, fuse_line_v, -1, -1, inst.line, TID_I64) }
+                else { ir_emit(IROp.ConstI, fuse_line_v, -1, -1, mem_rt_pack_line(fi, inst), TID_I64) }
                 ir_emit(IROp.ConstI, fuse_dom_v, -1, -1, dom_free32, TID_I64)
             } else if fuse_alloc != 0 {
                 let pre_init_f = !want_uninit || (use_prf && (inst.proof & PRF_ALLOC_FULL_INIT) != 0) ||
@@ -1863,7 +1910,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                 if rslot_r >= 0 && rslot_r < scnt { rt_set_s_nonnull(rslot_r, 1) }
                 g_stat_prf_null += 1
             } else if rt_get_v_nonnull(null_chk_r) == 0 && (rslot_r < 0 || rt_get_s_nonnull(rslot_r) == 0) {
-                let nt_r = ir_emit(IROp.NullTrap, -1, null_chk_r, -1, inst.line, TID_VOID)
+                let nt_r = ir_emit(IROp.NullTrap, -1, null_chk_r, -1, mem_rt_pack_line(fi, inst), TID_VOID)
                 g_ir[nt_r].line = inst.line
                 rt_set_v_nonnull(null_chk_r, 1)
                 if rslot_r >= 0 && rslot_r < scnt { rt_set_s_nonnull(rslot_r, 1) }
@@ -1875,7 +1922,7 @@ fn mem_rt_instrument_fn(fi: i64) {
                (!want_uninit || (inst.proof & PRF_INIT) != 0) {
                 g_stat_prf_memchk += 1
             } else {
-                vc = rt_emit_block_check(vc, inst.a, ret_sz, 0, inst.line, inst.proof, want_uninit)
+                vc = rt_emit_block_check(vc, inst.a, ret_sz, 0, inst.line, mem_rt_pack_line(fi, inst), inst.proof, want_uninit)
             }
         }
 
@@ -1889,7 +1936,7 @@ fn mem_rt_instrument_fn(fi: i64) {
             let rpb = rt_get_v_pbase(inst.a)
             if rpb >= 0 && rpb != inst.a {
                 let pcr = ir_emit(IROp.ProvCheck, -1, rpb, inst.a, 0, TID_VOID)
-                g_ir[pcr].aux = (inst.line & 536870911)
+                g_ir[pcr].aux = mem_rt_pack_line(fi, inst)
                 g_ir[pcr].line = inst.line
                 g_ir[pcr].proof = inst.proof
             }
