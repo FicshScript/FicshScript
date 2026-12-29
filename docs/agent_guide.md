@@ -614,11 +614,22 @@ fn main() -> i64 {
 Use [the Vulkan guide](vulkan_graphics.md), [`std.gfx`](stdlib.md#stdgfx)
 and the [triangle](../tests/gpu/graphics/triangle_live.fsc). Build that
 fixture with `-I tests/gpu/metal` for the shared shader module. Use
-`gfx_init` for drawing, `@gfx_shader` for entry identities and
-`@gfx_args` for snapshots of the bound stage. `@gpu_launch` is compute-only.
-Use `gfx_begin_compute` for compute-only recordings and `gfx_begin` for
-mixed passes. For optional ray features, check `gfx_caps` before building
-a scene. See the [ray query and pipeline fixture](../tests/gpu/graphics/ray_live.fsc).
+`gfx_init` (or explicit `gfx_init_ex` / `gfx_init_kind` / `gfx_init_drm` to
+bypass `FICSH_GPU_BACKEND`) for drawing, `gfx_limits` for `max_image_2d` /
+VRAM / slab stats, `@gfx_shader` for entry identities and `@gfx_args` for
+snapshots of the bound stage. `@gpu_launch` is compute-only. Use
+`gfx_begin_compute` for compute-only recordings and `gfx_begin` for mixed
+passes. For 2D compositors and display servers, use `GFX_R8`, sampled
+component swizzles (`gfx_image_create_swizzle`), `GfxPass.render_area`,
+`gfx_upload_rect` / `gfx_copy_rect` / `gfx_blit_rect` / `gfx_clear_color` /
+`gfx_read_rect` / `gfx_read_rects`, non-draining `gfx_destroy_deferred`,
+`gpu_wait_timeout`, and (on Linux) `gfx_dmabuf_modifiers`,
+`gfx_image_import_dmabuf`, `gfx_wait_sync_fd`, `gfx_submit_fence_fd`, and
+external timeline semaphores. For optional ray features, check `gfx_caps`
+before building a scene. See the [ray query and pipeline fixture](../tests/gpu/graphics/ray_live.fsc),
+[2D dirty-region test](../tests/gpu/graphics/dirty2d_live.fsc),
+[server lifetime test](../tests/gpu/graphics/server_mem_live.fsc), and
+[DMA-BUF interop test](../tests/gpu/graphics/dmabuf_live.fsc).
 Run `tests/gpu/test_vulkan_graphics.sh ./build/ficshc` for emission and
 pixel checks. `--check` alone skips device generation. The [example
 viewer](../examples/vulkan_scene.fsc) also works offscreen.
@@ -674,9 +685,9 @@ Optional `@kernel(...)` settings: `max_threads` bounds group size, `min_blocks` 
 ### Lifetime and errors
 
 - Device and buffer handles are audited separately. `gpu_alloc` uses the device and acquires the buffer; `gpu_free` uses the device and releases the buffer. Register `gpu_shutdown` before any `gpu_free` defers. Free buffers even on early returns. For async work, register `defer gpu_sync(&q)` **after** buffer defers and check completion explicitly on the success path.
-- Async form: `var t: u64` then `@gpu_launch_async(&q, &t, cfg, twice, gpu_slice(&buf), 100u32)`. Check submission, then `gpu_wait(&dev, t)` or `gpu_poll(&dev, t)` (`GPU_PENDING = 1`). `gpu_sync` is queue-local. For another queue use `gpu_queue_create(&dev)` and `gpu_queue_wait(&other, t)` before dependent work. Async copies take **byte counts**. Keep download destinations and buffers alive through observation.
-- Submit from one host thread per device. The eight queues (including default) share 32 slots. A timeout (15 seconds per pending submission) is not cancellation; retry completion before cleanup. A checked in-flight `gpu_free` exits 134. Shutdown retains the device if draining fails.
-- Handle `GPU_OK = 0`, `GPU_ERR_INIT = -1`, `GPU_ERR_ALLOC = -2`, `GPU_ERR_LAUNCH = -3`, `GPU_ERR_UNSUPPORTED = -4`, `GPU_ERR_COPY = -5`, `GPU_ERR_CONFIG = -6`. A device trap exits 134, possibly at a later wait. `--gpu-trap=strict` adds allocation, shared initialization and partial barrier checks. It overrides host `--memory`, as do `fast` and `off`.
+- Async form: `var t: u64` then `@gpu_launch_async(&q, &t, cfg, twice, gpu_slice(&buf), 100u32)`. Check submission, then `gpu_wait(&dev, t)`, `gpu_wait_timeout(&dev, t, timeout_ns)`, or `gpu_poll(&dev, t)` (`GPU_PENDING = 1`). `gpu_sync` is queue-local. For another queue use `gpu_queue_create(&dev)` and `gpu_queue_wait(&other, t)` before dependent work. Async copies take **byte counts**. Keep download destinations and buffers alive through observation.
+- Submit from one host thread per device. The eight queues (including default) share 32 slots. A timeout (15 seconds per pending submission in `gpu_wait`, or caller-supplied in `gpu_wait_timeout`) is not cancellation; retry completion before cleanup. A checked in-flight `gpu_free` exits 134. Shutdown retains the device if draining fails (except after `GPU_ERR_DEVICE_LOST`).
+- Handle `GPU_OK = 0`, `GPU_ERR_INIT = -1`, `GPU_ERR_ALLOC = -2`, `GPU_ERR_LAUNCH = -3`, `GPU_ERR_UNSUPPORTED = -4`, `GPU_ERR_COPY = -5`, `GPU_ERR_CONFIG = -6`, `GPU_ERR_DEVICE_LOST = -8`. A device trap exits 134, possibly at a later wait. `--gpu-trap=strict` adds allocation, shared initialization and partial barrier checks. It overrides host `--memory`, as do `fast` and `off`.
 
 ### Build and verify
 

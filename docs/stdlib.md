@@ -487,16 +487,17 @@ These operations use the same `GpuDevice` and `u64` tickets as compute.
 
 | Operation | Contract |
 |---|---|
-| `gfx_init(index)`, `gfx_init_window(index, platform, display, window)` | Return a graphics device for offscreen use or a borrowed native window. Check `gpu_is_valid` and release with `gpu_shutdown`. |
-| `gfx_caps`, `gfx_image_supported` | Inspect enabled feature bits and a format/extent/sample/usage combination. |
-| `gfx_image_create`, `gfx_attachment_array`, `gfx_texture_create`, `gfx_texture_shape`, `gfx_sampler_create`, `gfx_query_create`, `gfx_pipeline_create` | Return a status and write a device-owned `GfxHandle`. Use `gfx_destroy` for early release. |
-| `gfx_begin`, `gfx_begin_compute`, `gfx_cancel`, `gfx_submit` | Start, abandon or submit a `GfxCmd`. The command stays at the same address while recording. Submit writes the ticket. |
+| `gfx_init(index)`, `gfx_init_ex(&desc)`, `gfx_init_kind(index, kind)`, `gfx_init_drm(node)`, `gfx_init_window(...)`, `gfx_init_window_ex(&desc, ...)` | Open an offscreen or window graphics device. `gfx_init_ex`, `gfx_init_kind` (`GFX_DEVICE_AUTO` / `GFX_DEVICE_HARDWARE` / `GFX_DEVICE_SOFTWARE`), and `gfx_init_drm` (Linux DRM render node matching) select adapters explicitly without reading `FICSH_GPU_BACKEND`. Check `gpu_is_valid` and release with `gpu_shutdown`. |
+| `gfx_caps`, `gfx_limits`, `gfx_image_supported`, `gfx_set_staging_cap` | Inspect enabled `GPU_CAP_HI_*` bits, query `GfxLimits` (`max_image_2d`, `device_mem_bytes`, slab/dedicated memory accounting, software flag, DRM IDs, adapter name), check image support, or tune the per-recording staging cap (default 256 MiB). |
+| `gfx_image_create`, `gfx_image_create_swizzle`, `gfx_swizzle`, `gfx_attachment_array`, `gfx_texture_create`, `gfx_texture_shape`, `gfx_sampler_create`, `gfx_query_create`, `gfx_pipeline_create` | Return a status and write a device-owned `GfxHandle`. Supports `GFX_R8` (1-byte), color/depth/compressed formats, and sampled component swizzles (`GFX_SWIZZLE_*`). Device images ≤ 4 MiB sub-allocate from coalescing slabs. Release immediately with `gfx_destroy` or without draining the queue via `gfx_destroy_deferred`. |
+| `gfx_begin`, `gfx_begin_compute`, `gfx_cancel`, `gfx_submit`, `gfx_submit_fence_fd` | Start, abandon or submit a `GfxCmd`. The command stays at the same address while recording. Large uploads overflow into temporary staging chunks up to `staging_cap`. `gfx_submit_fence_fd` (Linux) also exports a `SYNC_FD`. |
 | `gfx_bind_pipeline`, `@gfx_args`, `gfx_bind_image`, `gfx_bind_sampler`, `gfx_bind_indexed_image`, `gfx_bind_heap`, `gfx_dispatch` | Bind a compute pipeline and its resources to dispatch outside passes. Prepare graphics images before beginning a pass. |
-| `gfx_begin_pass`, `gfx_viewport`, `gfx_scissor`, `gfx_set_raster`, `gfx_end_pass` | Begin with a `GfxPass`, optionally restrict the viewport and scissor, then end rendering. |
+| `gfx_begin_pass`, `gfx_viewport`, `gfx_scissor`, `gfx_set_raster`, `gfx_end_pass` | Begin with a `GfxPass` (with optional partial `render_area: VkRect2D`), optionally restrict the viewport and scissor, then end rendering. |
 | `gfx_bind_vertices`, `gfx_bind_vertex_stream`, `gfx_bind_indices`, `gfx_draw`, `gfx_draw_indexed`, `gfx_draw_indirect`, `gfx_draw_indirect_count`, `gfx_draw_mesh`, `gfx_draw_mesh_indirect` | Draw inside a compatible pass after binding the graphics pipeline and its arguments. |
 | `gfx_triangles`, `gfx_aabbs`, `gfx_instance`, `gfx_instances` | Build or refit geometry and scenes. See [ray tracing](vulkan_graphics.md#ray-tracing) for transform, index and lifetime requirements. |
 | `gfx_bind_scene`, `gfx_trace` | Bind the top-level structure for a ray query or a ray pipeline. Trace outside rendering. |
-| `gfx_upload`, `gfx_upload_level`, `gfx_copy_image`, `gfx_generate_mips`, `gfx_read`, `gfx_read_level`, `gfx_read_pitched` | Record transfers and mip generation outside passes. Readback is synchronous and takes the device. |
+| `gfx_upload`, `gfx_upload_level`, `gfx_upload_rect`, `gfx_clear_color`, `gfx_copy_image`, `gfx_copy_rect`, `gfx_blit_rect`, `gfx_generate_mips`, `gfx_read`, `gfx_read_level`, `gfx_read_pitched`, `gfx_read_rect`, `gfx_record_read_rect`, `gfx_readback_copy`, `gfx_read_rects` | Record sub-rectangle uploads, clears, copies (including non-overlapping self-copy), nearest/linear blits, mip generation and batched readbacks outside passes; synchronous helpers take the device. |
+| `gfx_dmabuf_modifiers`, `gfx_image_import_dmabuf`, `gfx_acquire_external`, `gfx_release_external`, `gfx_wait_sync_fd`, `gfx_timeline_create`, `gfx_timeline_import_fd`, `gfx_wait_timeline`, `gfx_signal_timeline`, `gfx_timeline_value`, `gfx_timeline_signal_host` | Linux DRM modifier discovery, 1–4 plane DMA-BUF import (dups FDs), external queue-family ownership barriers, incoming `SYNC_FD` waits, and external `OPAQUE_FD` timeline semaphores. Return `GPU_ERR_UNSUPPORTED` on non-Linux targets. |
 | `gfx_query_reset`, `gfx_query_begin`, `gfx_query_end`, `gfx_query_result` | Get visibility or elapsed GPU nanoseconds. |
 | `gfx_resize`, `gfx_acquire`, `gfx_present` | Recreate the swapchain, borrow an image, then submit and present. Handle size changes and surface loss as described in [presentation](vulkan_graphics.md#present-to-a-window). |
 
@@ -516,6 +517,7 @@ These operations use the same `GpuDevice` and `u64` tickets as compute.
 | `GPU_ERR_UNSUPPORTED` (−4) | No compatible image or required capability, or GPU code disabled |
 | `GPU_ERR_COPY` (−5) | Invalid transfer or copy failure |
 | `GPU_ERR_CONFIG` (−6) | Inconsistent or excessive workgroup, grid or resource request |
+| `GPU_ERR_DEVICE_LOST` (−8) | Vulkan device lost (`VK_ERROR_DEVICE_LOST`, same value as `GFX_DEVICE_LOST`); reopen the device |
 
 Allocation and initialization return handles, not status codes. A [reported device trap](gpu.md#7-safety-and-debugging) exits 134 instead of returning a status.
 
@@ -545,7 +547,7 @@ Capability masks are declared in [`std/gpu.fsc`](../std/gpu.fsc). Important grou
 - `GPU_CAP_LO_` arithmetic: `F64`, `F16`, `BF16`, `I64`, `I16`, `I8`, `INT_DOT_4X8`, `FMA_F32`, `FMA_F64`.
 - `GPU_CAP_LO_` storage: `BDA_64`, `STORAGE_BUFFER_SC`, `SCALAR_BLOCK_LAYOUT`, `STORAGE_8BIT`, `STORAGE_16BIT`, `PUSH_CONST_8BIT`, `PUSH_CONST_16BIT`, `VULKAN_MEM_MODEL`, `VMM_DEVICE_SCOPE`, `WG_EXPLICIT_LAYOUT`, `ATOMIC_I64_GLOBAL`, `ATOMIC_I64_SHARED`. Vulkan shared 64-bit atomics require both `ATOMIC_I64_SHARED` and `WG_EXPLICIT_LAYOUT`.
 - `GPU_CAP_LO_` lanes: `WAVE32`, `WAVE64`, `MAXIMAL_RECONVERGENCE` and `SUBGROUP_` flags for `BASIC`, `VOTE`, `ARITH`, `BALLOT`, `SHUFFLE`, `SHUFFLE_REL`, `QUAD`, `ROTATE`, `EXT_TYPES`, `SIZE_CTRL`.
-- `GPU_CAP_HI_` matrices and runtime: `COOP_MATRIX_KHR`, `AMD_WMMA_GFX11`, `AMD_WMMA_GFX12`, `AMD_MFMA_CDNA`, `NV_HMMA_SM75`, `NV_HMMA_SM80`, `FLOAT_CONTROLS1`, `FLOAT_CONTROLS2`, `EXPECT_ASSUME`, `RT_TIMELINE_SEM`, `RT_SYNC2`, `RT_PUSH_DESC`.
+- `GPU_CAP_HI_` matrices, runtime and graphics interop: `COOP_MATRIX_KHR`, `AMD_WMMA_GFX11`, `AMD_WMMA_GFX12`, `AMD_MFMA_CDNA`, `NV_HMMA_SM75`, `NV_HMMA_SM80`, `FLOAT_CONTROLS1`, `FLOAT_CONTROLS2`, `EXPECT_ASSUME`, `RT_TIMELINE_SEM`, `RT_SYNC2`, `RT_PUSH_DESC`, `RT_ROBUSTNESS2`, `GFX_DRM_NODE`, `GFX_DMABUF`, `GFX_DRM_MODIFIER`, `GFX_SYNC_FD`, `GFX_EXTERNAL_TIMELINE`.
 
 ### Buffers and views
 
@@ -578,8 +580,9 @@ Views borrow storage; a host read or write through a device view is a compile er
 | `gpu_download_async[T](dev: *GpuDevice, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64` | Default-queue download; keep `dst` valid until observed. |
 | `gpu_queue_upload_async[T](q: *GpuQueue, dst: *GpuBuf[T], src: *const u8, nbytes: i64, out_ticket: *u64) -> i64` | Upload on `q`. |
 | `gpu_queue_download_async[T](q: *GpuQueue, dst: *u8, src: *const GpuBuf[T], nbytes: i64, out_ticket: *u64) -> i64` | Download on `q`. |
-| `gpu_poll(dev: *GpuDevice, ticket: u64) -> i64` | Observe without blocking: pending, complete or error. |
-| `gpu_wait(dev: *GpuDevice, ticket: u64) -> i64` | Wait through the issuing queue's ticket. Ticket zero and previously observed tickets return `GPU_OK` on a valid device. |
+| `gpu_poll(dev: *GpuDevice, ticket: u64) -> i64` | Observe without blocking: pending, complete or error (`GPU_ERR_DEVICE_LOST` on device loss). |
+| `gpu_wait(dev: *GpuDevice, ticket: u64) -> i64` | Wait through the issuing queue's ticket (15-second budget per pending submission). Ticket zero and previously observed tickets return `GPU_OK` on a valid device. |
+| `gpu_wait_timeout(dev: *GpuDevice, ticket: u64, timeout_ns: u64) -> i64` | Wait up to `timeout_ns` nanoseconds, returning `GPU_OK`, `GPU_PENDING`, `GPU_ERR_DEVICE_LOST` or another error without blocking watchdog/stop loops. |
 | `gpu_queue_wait(q: *GpuQueue, ticket: u64) -> i64` | Host wait for a ticket on this device, including one from another queue, before further work on `q`. |
 | `gpu_sync(q: *GpuQueue) -> i64` | Wait for work on this queue only. |
 | `gpu_batch_begin(q: *GpuQueue) -> i64` | Vulkan: collect the following asynchronous launches on `q` into one submission. No effect on other backends. |

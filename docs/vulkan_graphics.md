@@ -59,12 +59,27 @@ alongside graphics. See [GPU target selection](gpu.md#1-choose-the-device-code).
 | Metal | The [Metal backend](metal_backend.md#graphics-workloads-implemented-l2-offline-verified) shares the portable shader syntax. The host API here opens Vulkan. |
 
 Check `gpu_is_valid(&device)` after initialization. `gfx_caps(&device)` returns
-the enabled high capability word. Use the `GPU_CAP_HI_GFX_*` constants from
-`std.gpu`. Check `gfx_image_supported` with the actual size, format, sample
-count and usage. Handle `GPU_ERR_UNSUPPORTED` when linking an optional path.
-Select an alternative pipeline explicitly. Incompatible stages, resources or
-recording state return `GPU_ERR_CONFIG`. Use `FICSH_GPU_VK_VALIDATE=1` with
-the Khronos validation layer during development.
+the enabled high capability word. Use the `GPU_CAP_HI_GFX_*` and
+`GPU_CAP_HI_RT_ROBUSTNESS2` constants from `std.gpu`. Query hardware limits and
+memory usage with `gfx_limits(&device, &limits)` (`max_image_2d`,
+`max_memory_allocations`, `buffer_image_granularity`, `device_mem_bytes`,
+`allocated_mem_bytes`, `slab_count`, `dedicated_count`, `is_software`, DRM
+major/minor numbers, and adapter `name`). Check `gfx_image_supported` with the
+actual size, format, sample count and usage. Handle `GPU_ERR_UNSUPPORTED` when
+linking an optional path. Select an alternative pipeline explicitly.
+Incompatible stages, resources or recording state return `GPU_ERR_CONFIG`.
+`VK_ERROR_DEVICE_LOST` on submit, poll, or wait surfaces as `GFX_DEVICE_LOST`
+(`GPU_ERR_DEVICE_LOST = -8`) without aborting, and `robustBufferAccess` /
+`VK_EXT_robustness2` are enabled when supported. Use `FICSH_GPU_VK_VALIDATE=1`
+with the Khronos validation layer during development.
+
+To select an adapter explicitly without relying on `FICSH_GPU_BACKEND`, open
+with `gfx_init_ex(&desc)` (or `gfx_init_window_ex(&desc, platform, display, window)`),
+`gfx_init_kind(index, GFX_DEVICE_HARDWARE | GFX_DEVICE_SOFTWARE | GFX_DEVICE_AUTO)`,
+or `gfx_init_drm("/dev/dri/renderD128")` on Linux (matches `stat(path).st_rdev`
+major/minor against `VkPhysicalDeviceDrmPropertiesEXT`). Set
+`GfxInitDesc.staging_cap` or call `gfx_set_staging_cap(&dev, max_bytes)` to
+control the per-recording staging overflow budget (default 256 MiB).
 
 ## Record a frame
 
@@ -81,24 +96,30 @@ contains a complete program with uploads, cancellation, draws and readback.
    and `gfx_pipeline_create(&dev, &desc, &pipeline)`. Keep pipelines between
    frames. A device-local Vulkan pipeline cache is shared across creations.
 3. Call `gfx_begin(&dev, &cmd, upload_bytes)` on a stable `GfxCmd`. Zero is
-   fine for a small frame without uploads. The recorder reserves 64 KiB
-   beyond the requested space for arguments, traps and alignment. Use
-   `defer gfx_cancel(&cmd)` to roll back layout changes on early return.
+   fine for a small frame without uploads; larger single-frame uploads overflow
+   into temporary staging chunks up to the device's staging cap (256 MiB by
+   default, configurable via `gfx_set_staging_cap` or `GfxInitDesc.staging_cap`).
+   The recorder reserves 64 KiB beyond `upload_bytes` in the base staging buffer
+   for arguments, traps and alignment. Use `defer gfx_cancel(&cmd)` to roll back
+   layout changes and external ownership transitions on early return.
 4. Bind sampled images and samplers before the pass. Start with
-   `gfx_pass(image)`, then `gfx_begin_pass(&cmd, &pass)` and
+   `gfx_pass(image)`, optionally set `pass.render_area` to restrict a
+   partial-damage pass, then call `gfx_begin_pass(&cmd, &pass)` and
    `gfx_bind_pipeline(&cmd, pipeline)`. A bind resets stage arguments and
-   the vertex stream bindings. Set arguments with `@gfx_args(&cmd, vs, gpu_slice(&vertices), x)`
+   the vertex stream bindings (preserving any clipped scissor). Set arguments
+   with `@gfx_args(&cmd, vs, gpu_slice(&vertices), x)`
    and `@gfx_args(&cmd, fs, tint, width)`. This checks types against the
    declaration and snapshots each stage separately. A stage with no arguments
    can use `@gfx_args(&cmd, shader)`.
 5. Record `gfx_draw(&cmd, count, instances, first, first_instance)` and
    `gfx_end_pass(&cmd)`. Repeat steps 4–5 for more passes. A single recording
    may also dispatch compute outside passes.
-6. Call `gfx_submit(&cmd, &ticket)`. Use `gpu_wait` or `gpu_poll` with the
-   returned `u64`. `gfx_read(&dev, image, dst)` queues and waits for a tightly
-   packed copy of level zero. The first row is the top of the image.
-   A checked shader fault is reported when observing the submission and
-   terminates the process with status 134.
+6. Call `gfx_submit(&cmd, &ticket)` (or `gfx_submit_fence_fd(&cmd, &ticket, &sync_fd)`
+   on Linux). Use `gpu_wait`, `gpu_wait_timeout(&dev, ticket, timeout_ns)`, or
+   `gpu_poll` with the returned `u64`. `gfx_read(&dev, image, dst)` queues and
+   waits for a tightly packed copy of level zero. The first row is the top of
+   the image. A checked shader fault is reported when observing the submission
+   and terminates the process with status 134.
 
 Keep the device alive through all its commands. One recording may be open per
 device. Finish an open compute batch before recording. Graphics and compute
@@ -112,12 +133,25 @@ combined queue with the same command restrictions. Use `gfx_begin` for
 render passes, presentation, queries, mip generation and ray pipelines.
 
 The runtime snapshots descriptors, tracks layouts and
-conservatively retains buffers until completion. Keep external synchronization
+conservatively retains buffers until completion. Image barriers name only the
+stages and accesses of the uses on both sides, and repeated reads need none.
+Memory that the runtime cannot track, `GpuBuf` data and storage images, keeps
+a full barrier after each pass while a buffer exists or a storage image is
+bound. Draws with the same pipeline, bindings and arguments share one
+descriptor set. Keep external synchronization
 around access to a device from multiple host threads. A timeout leaves work
-pending. `gfx_destroy(&dev, &handle)` drains the queue and releases an object
-early. A stale copy cannot name a replacement object. Otherwise `gpu_shutdown`
-reclaims the device's objects. The handle table grows in pages. Never free a
-borrowed swapchain image.
+pending; use `gpu_wait_timeout(&dev, ticket, timeout_ns)` in watchdogs or
+worker-thread stop loops to avoid the fixed 15-second budget of `gpu_wait`.
+`gfx_destroy(&dev, &handle)` drains the queue and releases an object immediately;
+`gfx_destroy_deferred(&dev, &handle)` invalidates the handle at once and retires
+the underlying Vulkan object automatically once prior submissions complete,
+without stalling the GPU. Device-owned images up to 4 MiB are sub-allocated
+from coalescing memory slabs so long-lived servers can hold thousands of small
+pixmaps and glyph masks without exhausting `maxMemoryAllocationCount`, while
+larger images and external DMA-BUF imports use dedicated allocations. A stale
+copy cannot name a replacement object. Otherwise `gpu_shutdown` reclaims the
+device's objects. The handle table grows in pages. Never free a borrowed
+swapchain image.
 
 ## Drawing and sampling
 
@@ -127,8 +161,8 @@ borrowed swapchain image.
 | Primitive assembly | `topology` uses Vulkan values 0–5 for points, line list, line strip, triangle list, triangle strip and fan. Points have unit size. Enable `restart` for strips or fans. `gfx_bind_indices` takes a u16 or u32 buffer. `gfx_draw_indexed` adds a signed base vertex. |
 | Indirect drawing | `gfx_draw_indirect` consumes tightly packed Vulkan command records at a byte offset. Its last argument chooses indexed drawing. With `GPU_CAP_HI_GFX_INDIRECT_COUNT`, `gfx_draw_indirect_count` takes a maximum and two additional arguments for the u32 count buffer and its byte offset. `gfx_draw_mesh_indirect` consumes triples of u32 group counts. The caller supplies valid indirect contents. |
 | Raster state | `gfx_viewport` sets viewport and scissor together in upper-left pixel coordinates. Clip-space Y points up, depth is 0..1 and the default front face is counterclockwise. Set culling, winding, depth bias, depth comparison and writes, stencil and blend fields before pipeline creation. Use `gfx_scissor` to restrict the scissor separately. With dynamic rendering enabled, set `desc.dynamic_raster = true` and call `gfx_set_raster` after each pipeline bind to vary culling, winding, depth test, depth writes and comparison between draws. |
-| Attachments | Up to four colors, a depth or depth/stencil image and individual single-sample resolve images. Match the pipeline formats and sample count. The pass clears unless `load` is set. Use zero colors and omit the fragment stage for a shadow pass. See [raster state and MSAA](../tests/gpu/graphics/raster_live.fsc). |
-| Images | 2D RGBA8 and BGRA8 including sRGB, RGBA16F, RGBA32F, D32, D24S8 and D32S8, subject to format support. Storage supports RGBA32F, R32_UINT and R32_SINT. Use `gfx_upload` with a byte row pitch and `gfx_copy_image` for equal base levels. `gfx_texture_create` allocates a full sampled mip chain. Call `gfx_generate_mips` after filling the base. Inspect any level with `gfx_read_level`. |
+| Attachments | Up to four colors, a depth or depth/stencil image and individual single-sample resolve images. Match the pipeline formats and sample count. The pass clears unless `load` is set. Set `pass.render_area` (`VkRect2D`) for partial-damage passes (defaults to full extent when zero); the viewport covers the full framebuffer while the initial scissor clips to `render_area`. Use zero colors and omit the fragment stage for a shadow pass. See [raster state and MSAA](../tests/gpu/graphics/raster_live.fsc). |
+| Images | 2D `GFX_R8` (1-byte alpha/glyph mask, color/sampled/transfer), RGBA8 and BGRA8 including sRGB, RGBA16F, RGBA32F, D32, D24S8 and D32S8, subject to format support. Storage supports RGBA32F, R32_UINT and R32_SINT. Use `gfx_image_create_swizzle` with `gfx_swizzle(r, g, b, a)` (`GFX_SWIZZLE_*`) for sampled component swizzles (for example forcing alpha to `GFX_SWIZZLE_ONE` on 24-bit XRGB or swapping R↔B); attachment/storage views automatically keep identity swizzle. Use `gfx_upload` / `gfx_upload_rect` with a byte row pitch, `gfx_clear_color` outside a pass, `gfx_copy_image` / `gfx_copy_rect` (supports different image sizes, offsets and non-overlapping self-copy), `gfx_blit_rect` (nearest or linear scaling, flips and format conversion), `gfx_read_rect`, batched `gfx_record_read_rect` + `gfx_readback_copy`, or `gfx_read_rects`. `gfx_texture_create` allocates a full sampled mip chain; call `gfx_generate_mips` after filling the base and inspect any level with `gfx_read_level`. See [2D dirty-region test](../tests/gpu/graphics/dirty2d_live.fsc). |
 | Slots | `gfx_bind_image(&cmd, slot, image, storage)` prepares slots 0–7. Use `gfx_sampler_create` for nearest or linear clamp-to-edge sampling with optional depth comparison. `gfx_bind_sampler` uses slots 0–3. Rebind an image after writing it and before sampling. |
 | Recorded compute | Set `GfxPipelineDesc.compute = @gfx_shader(kernel)`. Bind the compute pipeline, bind storage images, call `@gfx_args`, then `gfx_dispatch(&cmd, x, y, z)` in workgroups. Use `@gpu_launch` for standalone buffer kernels. |
 | Queries | Create a `GFX_OCCLUSION` or `GFX_TIMESTAMP` handle with `gfx_query_create`. Reset with `gfx_query_reset` outside a pass. Pair `gfx_query_begin` and `gfx_query_end` in the same recording, inside one pass for occlusion. After submission `gfx_query_result` waits and returns visibility (zero or positive) or elapsed nanoseconds. |
@@ -296,6 +330,49 @@ Cancel an abandoned recording and recreate before acquiring another frame.
 Handle `GPU_PENDING` by retrying, `GFX_RECREATE` by resizing and
 `GFX_SUSPENDED` by waiting for a nonzero extent. Reopen after
 `GFX_SURFACE_LOST` or `GFX_DEVICE_LOST`.
+
+## Linux DMA-BUF, DRM modifiers and external sync
+
+On Linux (`when os == "linux"`), `std.gpu` probes and enables
+`VK_EXT_physical_device_drm`, `VK_KHR_external_memory_fd`,
+`VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`,
+`VK_EXT_queue_family_foreign`, `VK_KHR_external_fence_fd` and
+`VK_KHR_external_semaphore_fd` when available, exposing
+`GPU_CAP_HI_GFX_DRM_NODE`, `GPU_CAP_HI_GFX_DMABUF`,
+`GPU_CAP_HI_GFX_DRM_MODIFIER`, `GPU_CAP_HI_GFX_SYNC_FD` and
+`GPU_CAP_HI_GFX_EXTERNAL_TIMELINE`. On non-Linux targets these Linux interop
+helpers compile cleanly and return `GPU_ERR_UNSUPPORTED`. See
+[the DMA-BUF interop test](../tests/gpu/graphics/dmabuf_live.fsc) and
+[server lifetime test](../tests/gpu/graphics/server_mem_live.fsc).
+
+- **DRM render node selection:** `gfx_init_drm("/dev/dri/renderD128")` (or
+  `GfxInitDesc.drm_node`) matches `stat(path).st_rdev` major/minor against
+  `VkPhysicalDeviceDrmPropertiesEXT` without consulting `FICSH_GPU_BACKEND`.
+- **DRM modifier enumeration:** `gfx_dmabuf_modifiers(&dev, format, out, &count)`
+  queries `vkGetPhysicalDeviceFormatProperties2` +
+  `VkDrmFormatModifierPropertiesListEXT`, returning `(modifier, plane_count, tiling_features)`
+  tuples. Pass an empty slice to query the total count first.
+- **DMA-BUF image import:** `gfx_image_import_dmabuf(&dev, &desc, &handle)`
+  imports 1–4 planes (`width`, `height`, `format`, `usage`, `modifier`, `fds`,
+  `strides`, `offsets` and optional `VkComponentMapping` swizzle). Every plane
+  FD is duplicated with `F_DUPFD_CLOEXEC` before `vkAllocateMemory`, so the
+  caller retains ownership of its FDs. Imported images start owned by
+  `VK_QUEUE_FAMILY_FOREIGN_EXT` (or `VK_QUEUE_FAMILY_EXTERNAL`) in `GENERAL`
+  layout and are acquired automatically on first `gfx_transition`; call
+  `gfx_release_external(&cmd, img)` before handing the buffer back to KMS or a
+  client, and `gfx_acquire_external(&cmd, img)` when re-acquiring after
+  external writes.
+- **`SYNC_FD` fences and semaphores:** attach incoming sync files (for example
+  from `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) before submission with
+  `gfx_wait_sync_fd(&cmd, fd)` (dups the FD and imports a temporary semaphore
+  payload; `-1` is an already-signaled no-op). Export an outgoing sync file
+  with `gfx_submit_fence_fd(&cmd, &ticket, &out_sync_fd)` (caller owns and
+  closes `out_sync_fd` when `>= 0`; `-1` means already signaled).
+- **External `OPAQUE_FD` timeline semaphores:** create or import Linux DRM
+  syncobj timeline semaphores with `gfx_timeline_create(&dev, initial, &out_fd, &sem)`
+  and `gfx_timeline_import_fd(&dev, fd, initial, &sem)`, attach waits/signals
+  via `gfx_wait_timeline` / `gfx_signal_timeline`, and inspect or signal from
+  the host with `gfx_timeline_value` / `gfx_timeline_signal_host`.
 
 ## Verification and limits
 
