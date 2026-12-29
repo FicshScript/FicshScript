@@ -187,10 +187,10 @@ fn _proc_scratch_free(sc: *_ProcScratch) {
 }
 
 fn _proc_scratch_alloc(sc: *_ProcScratch, sz: i64, align: i64) -> *u8 {
-    if sc.base == null || sz <= 0 { return null as *u8 }
+    if sc.base == null || sz <= 0 || sz > sc.cap { return null as *u8 }
     let a = align - 1
     let p = (sc.pos + a) & (~a)
-    if p + sz > sc.cap { return null as *u8 }
+    if p < sc.pos || p > sc.cap - sz { return null as *u8 }
     sc.pos = p + sz
     return sc.base + p
 }
@@ -438,8 +438,11 @@ when os == "linux" || os == "android" {
     }
 
     // Load /proc/self/environ via direct syscalls (zero-libc fallback when std.env was not used).
-    fn _proc_linux_read_proc_environ(sc: *_ProcScratch, out_cnt: *i64) -> **const u8 {
+    // Dynamically grows its buffer so large environments (>128 KB) are not truncated, and
+    // reports OOM/read errors via *out_ok rather than silently yielding an empty environment.
+    fn _proc_linux_read_proc_environ(sc: *_ProcScratch, out_cnt: *i64, out_ok: *bool) -> **const u8 {
         *out_cnt = 0
+        *out_ok = false
         var fd: i64 = -1
         when arch == "aarch64" {
             fd = @syscall(56, -100, "/proc/self/environ", 0x80000, 0) // O_RDONLY | O_CLOEXEC
@@ -448,22 +451,67 @@ when os == "linux" || os == "android" {
         }
         if fd < 0 { return null as **const u8 }
         var cap: i64 = 131072
-        let raw = os_mmap_aligned(cap, 4096, null as **u8)
+        var raw = os_mmap_aligned(cap, 4096, null as **u8)
         if raw == null { _proc_raw_close(fd); return null as **const u8 }
         var total: i64 = 0
+        var read_err = false
         loop {
-            if total >= cap - 1 { break }
+            if total >= cap - 1 {
+                if cap >= 16777216 { read_err = true; break }
+                let ncap = cap * 2
+                let nraw = os_mmap_aligned(ncap, 4096, null as **u8)
+                if nraw == null { read_err = true; break }
+                _proc_copy(nraw, raw, total)
+                os_munmap_aligned(raw, cap, null as *u8)
+                raw = nraw
+                cap = ncap
+            }
             var n: i64 = 0
             when arch == "aarch64" { n = @syscall(63, fd, raw + total, cap - 1 - total) }
             else                   { n = @syscall(0, fd, raw + total, cap - 1 - total) }
-            if n <= 0 { break }
+            if n == -4 { continue } // EINTR
+            if n < 0 { read_err = true; break }
+            if n == 0 { break }
             total += n
         }
         _proc_raw_close(fd)
+        if read_err {
+            os_munmap_aligned(raw, cap, null as *u8)
+            return null as **const u8
+        }
         raw[total] = 0u8
         if total == 0 {
             os_munmap_aligned(raw, cap, null as *u8)
+            *out_ok = true
             return null as **const u8
+        }
+        // Grow scratch on demand if the environment is larger than the initial scratch budget.
+        var cnt: i64 = 0
+        var pos: i64 = 0
+        while pos < total {
+            if raw[pos] != 0u8 { cnt += 1 }
+            while pos < total && raw[pos] != 0u8 { pos += 1 }
+            pos += 1
+        }
+        let need_bytes = (total + 1) + (cnt + 1) * 8 + 65536
+        if sc.pos + need_bytes > sc.cap {
+            var ncap = sc.cap * 2
+            while ncap < sc.pos + need_bytes {
+                if ncap >= 67108864 {
+                    os_munmap_aligned(raw, cap, null as *u8)
+                    return null as **const u8
+                }
+                ncap = ncap * 2
+            }
+            let nbase = os_mmap_aligned(ncap, 4096, null as **u8)
+            if nbase == null {
+                os_munmap_aligned(raw, cap, null as *u8)
+                return null as **const u8
+            }
+            if sc.pos > 0 { _proc_copy(nbase, sc.base, sc.pos) }
+            os_munmap_aligned(sc.base, sc.cap, null as *u8)
+            sc.base = nbase
+            sc.cap = ncap
         }
         // Copy raw into scratch and index NUL-delimited entries.
         let dst = _proc_scratch_alloc(sc, total + 1, 1)
@@ -473,13 +521,6 @@ when os == "linux" || os == "android" {
         }
         _proc_copy(dst, raw, total + 1)
         os_munmap_aligned(raw, cap, null as *u8)
-        var cnt: i64 = 0
-        var pos: i64 = 0
-        while pos < total {
-            if dst[pos] != 0u8 { cnt += 1 }
-            while pos < total && dst[pos] != 0u8 { pos += 1 }
-            pos += 1
-        }
         let arr = _proc_scratch_alloc(sc, (cnt + 1) * 8, 8) as **const u8
         if arr == null { return null as **const u8 }
         var idx: i64 = 0
@@ -494,6 +535,7 @@ when os == "linux" || os == "android" {
         }
         arr[idx] = null as *const u8
         *out_cnt = idx
+        *out_ok = true
         return arr
     }
 
@@ -711,8 +753,10 @@ when os == "windows" {
         return buf
     }
 
-    fn _proc_win_build_env_block(sc: *_ProcScratch, ov: []const ProcEnvPair, clear_env: bool) -> *void {
+    fn _proc_win_build_env_block(sc: *_ProcScratch, ov: []const ProcEnvPair, clear_env: bool, out_ok: *bool) -> *void {
+        *out_ok = false
         if !clear_env && (ov.ptr == null || ov.len == 0) {
+            *out_ok = true
             return null as *void // CreateProcessA inherits parent environment when lpEnvironment == null
         }
         // Estimate size from parent env block + overrides.
@@ -785,6 +829,7 @@ when os == "windows" {
         } else {
             dst[pos] = 0u8
         }
+        *out_ok = true
         return dst as *void
     }
 }
@@ -822,7 +867,13 @@ fn proc_spawn(argv: []const *const u8, opts_in: *const ProcOpts) -> @acquire_res
             os_munmap_aligned(proc as *u8, 4096, null as *u8)
             return null as *Process
         }
-        let env_blk = _proc_win_build_env_block(&sc, opts.env_overrides, opts.clear_env)
+        var env_ok = false
+        let env_blk = _proc_win_build_env_block(&sc, opts.env_overrides, opts.clear_env, &env_ok)
+        if !env_ok {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
 
         // SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSecurityDescriptor=null, bInheritHandle=1
         var sa: [24]u8
@@ -1082,16 +1133,8 @@ fn proc_spawn(argv: []const *const u8, opts_in: *const ProcOpts) -> @acquire_res
         return proc
     } else {
         // Linux / Android: 100% zero-libc direct kernel syscalls.
-        let argv_p = _proc_scratch_alloc(&sc, (argv.len + 1) * 8, 8) as **const u8
-        if argv_p == null {
-            _proc_scratch_free(&sc)
-            os_munmap_aligned(proc as *u8, 4096, null as *u8)
-            return null as *Process
-        }
-        var ai: i64 = 0
-        while ai < argv.len { argv_p[ai] = argv[ai]; ai += 1 }
-        argv_p[argv.len] = null as *const u8
-
+        // Load parent environment before allocating other scratch pointers so growing sc.base
+        // cannot invalidate earlier pointers into scratch.
         var base_cnt: i64 = 0
         var base_env: **const u8 = null as **const u8
         let env_sym = @atomic_load(&_env_libc_environ_ptr, acquire)
@@ -1101,8 +1144,24 @@ fn proc_spawn(argv: []const *const u8, opts_in: *const ProcOpts) -> @acquire_res
         if base_env != null {
             while base_env[base_cnt] != null { base_cnt += 1 }
         } else {
-            base_env = _proc_linux_read_proc_environ(&sc, &base_cnt)
+            var env_read_ok = false
+            base_env = _proc_linux_read_proc_environ(&sc, &base_cnt, &env_read_ok)
+            if !env_read_ok {
+                _proc_scratch_free(&sc)
+                os_munmap_aligned(proc as *u8, 4096, null as *u8)
+                return null as *Process
+            }
         }
+
+        let argv_p = _proc_scratch_alloc(&sc, (argv.len + 1) * 8, 8) as **const u8
+        if argv_p == null {
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
+        var ai: i64 = 0
+        while ai < argv.len { argv_p[ai] = argv[ai]; ai += 1 }
+        argv_p[argv.len] = null as *const u8
 
         var env_cnt: i64 = 0
         let envp = _proc_posix_build_envp(&sc, base_env, base_cnt, opts.env_overrides, opts.clear_env, &env_cnt)
@@ -1177,6 +1236,17 @@ fn proc_spawn(argv: []const *const u8, opts_in: *const ProcOpts) -> @acquire_res
         }
 
         let plan = _proc_scratch_alloc(&sc, sizeof(_ProcLinuxPlan), 8) as *_ProcLinuxPlan
+        if plan == null {
+            _proc_raw_close(err_pipe[0] as i64)
+            _proc_raw_close(err_pipe[1] as i64)
+            if opts.stdin_mode == PROC_STDIO_PIPE  && cin_fd >= 0  { _proc_raw_close(cin_fd) }
+            if opts.stdout_mode == PROC_STDIO_PIPE && cout_fd >= 0 { _proc_raw_close(cout_fd) }
+            if opts.stderr_mode == PROC_STDIO_PIPE && cerr_fd >= 0 { _proc_raw_close(cerr_fd) }
+            _proc_close_owned_pipes(proc)
+            _proc_scratch_free(&sc)
+            os_munmap_aligned(proc as *u8, 4096, null as *u8)
+            return null as *Process
+        }
         plan.exec_path  = exec_path
         plan.argv       = argv_p
         plan.envp       = envp
