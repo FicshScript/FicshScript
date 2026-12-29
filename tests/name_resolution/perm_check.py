@@ -65,6 +65,8 @@ def canonical_ir(dump):
         ln = re.sub(r"\b(call|call_ext|lea_global|lea_rodata|lea_func)( imm=\d+)?", r"\1", ln)
         ln = re.sub(r" \(tid=\d+\)", "", ln)
         ln = re.sub(r"\b(cast v\d+) imm=\d+", r"\1", ln)
+        # Trap sites carry the file number (assigned in order of first use) above the 20 line bits
+        ln = re.sub(r"\b(\w+_trap|const_i)\b(.*? imm=)(\d+)", lambda k: k[1] + k[2] + str(int(k[3]) & 1048575), ln)
         funcs[-1][1].append(ln)
     h = hashlib.sha256()
     for name, body in sorted((n, "\n".join(b)) for n, b in funcs):

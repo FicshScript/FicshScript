@@ -62,13 +62,13 @@ for mode in fast strict provenance; do
         check_trap "$cfg" "$BIN" "trap-leak-below"   "leaked 65536 bytes"
         check_trap "$cfg" "$BIN" "trap-leak-above"   "leaked 65536 bytes"
         check_trap "$cfg" "$BIN" "trap-leak-before"  "leaked 65536 bytes"
-        check_trap "$cfg" "$BIN" "trap-dfree-below"  "double-free detected (previously freed at line"
-        check_trap "$cfg" "$BIN" "trap-dfree-above"  "double-free detected (previously freed at line"
+        check_trap "$cfg" "$BIN" "trap-dfree-below"  "double-free detected (previously freed at "
+        check_trap "$cfg" "$BIN" "trap-dfree-above"  "double-free detected (previously freed at "
         check_trap "$cfg" "$BIN" "trap-domain-below" "allocator domain mismatch"
         check_trap "$cfg" "$BIN" "trap-domain-above" "allocator domain mismatch"
 
         if [ "$mode" = "strict" ] || [ "$mode" = "provenance" ]; then
-            check_trap "$cfg" "$BIN" "trap-dfree-unmap-above"   "double-free detected (previously freed at line"
+            check_trap "$cfg" "$BIN" "trap-dfree-unmap-above"   "double-free detected (previously freed at "
             check_trap "$cfg" "$BIN" "trap-domain-region-above" "allocator domain mismatch"
             check_trap "$cfg" "$BIN" "trap-uaf-below"           "use-after-free"
             check_trap "$cfg" "$BIN" "trap-uaf-above"           "use-after-free"

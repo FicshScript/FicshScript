@@ -102,7 +102,7 @@ class SizeFold(unittest.TestCase):
     def assert_trap(self, line, timeout=5):
         rc, out, err = self.run_bin(timeout)
         self.assertEqual(rc, 134, out + err)
-        self.assertIn(f"[line {line}]: allocation size integer overflow detected", err)
+        self.assertRegex(err, rf"\[[^\]]*(?:line |:){line}\]: allocation size integer overflow detected")
 
     def test_closed_form_ir_and_trap_lines(self):
         src = self.make(start=12, trips=7, step=1, footer=8)

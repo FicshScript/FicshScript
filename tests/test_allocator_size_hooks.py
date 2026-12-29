@@ -175,7 +175,7 @@ class AllocatorSizeHooks(unittest.TestCase):
         self.assertEqual(run.returncode, 134, run.stderr)
         err = run.stderr.decode("utf-8", "replace")
         self.assertIn(TRAP, err)
-        self.assertIn(f"line {line}", err)
+        self.assertRegex(err, rf"\[[^\]]*(?:line |:){line}\]")
 
     def assert_checked_trap(self, source, label, needle, expected_elide=2, inline_check=True):
         line = self.trap_line(source, needle)
