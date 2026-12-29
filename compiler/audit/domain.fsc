@@ -257,9 +257,31 @@ fn ma_call_may_alloc(inst: *IRInst) -> bool {
     return true
 }
 
+// A slot or vreg keeps the state its object had when the pointer was last seen. Another name (a field, a returned pointer, an
+// address handed to a callee) may have released the object since, which is recorded for the allocation only.
+fn ma_vreg_objs_alive(v: i64, aid_cnt: i64) -> bool {
+    let aid = g_ma_vreg_aid[v]
+    if aid >= 0 && aid < aid_cnt && g_ma_cur_st[aid] != MA_ALIVE { return false }
+    let nw = ma_mask_words(aid_cnt)
+    var w: i64 = 0
+    while w < nw {
+        let m = g_ma_vreg_mask[v * 4 + w]
+        if m != 0 {
+            var a: i64 = 0
+            while a < 64 {
+                if ((m >> (a as u64)) & 1) != 0 && w * 64 + a < aid_cnt && g_ma_cur_st[w * 64 + a] != MA_ALIVE { return false }
+                a += 1
+            }
+        }
+        w += 1
+    }
+    return true
+}
+
 // Compute effective state of a pointer vreg (prefers handle state from slot if known; 256-bit AidSet)
 fn ma_vreg_eff_st(v: i64, aid_cnt: i64) -> i64 {
     let vst = g_ma_vreg_st[v]
+    if vst == MA_ALIVE && !ma_vreg_objs_alive(v, aid_cnt) { return MA_ALIVE | MA_OTHER }
     if vst != MA_NONE { return vst }
     let nw = ma_mask_words(aid_cnt)
     if ma_mask_nonzero(g_ma_vreg_mask, v, nw) {
@@ -302,7 +324,7 @@ fn ma_vreg_ref_free_line(v: i64, aid_cnt: i64) -> i64 {
 
 fn ma_mark_aid_escaped(aid: i64, mask_arr: *u64, mask_idx: i64, aid_cnt: i64) {
     if aid >= 0 && aid < aid_cnt {
-        g_ma_aid_escaped[aid] = 1
+        if g_ma_aid_escaped[aid] == 0 { g_ma_aid_escaped[aid] = 1 }
         if g_ma_cur_phase == 1 && g_ma_aid_raw_uninit[aid] != 0 && g_ma_cur_init_all[aid] == 0 {
             g_ma_aid_uninit_esc[aid] = 1
         }
@@ -314,7 +336,7 @@ fn ma_mark_aid_escaped(aid: i64, mask_arr: *u64, mask_idx: i64, aid_cnt: i64) {
         var ma: i64 = 0
         while ma < lim {
             if ma_mask_has_bit(mask_arr, mask_idx, ma) {
-                g_ma_aid_escaped[ma] = 1
+                if g_ma_aid_escaped[ma] == 0 { g_ma_aid_escaped[ma] = 1 }
                 if g_ma_cur_phase == 1 && g_ma_aid_raw_uninit[ma] != 0 && g_ma_cur_init_all[ma] == 0 {
                     g_ma_aid_uninit_esc[ma] = 1
                 }
@@ -1358,10 +1380,8 @@ fn ma_ptr_cell_join(idx: i64, s: i64, nw: i64, is_widen: bool, cur_sst: *i64, cu
     if g_ma_cur_has_leafn != 0 {
         let old_fn = g_ma_in_sfn[idx]
         var new_fn = g_ma_cur_sfn[s]
-        if old_fn == new_fn { new_fn = old_fn }
-        else if old_fn == -1 { new_fn = new_fn }
-        else if new_fn == -1 { new_fn = old_fn }
-        else { new_fn = -2 }
+        // -1 is an unknown value (null, a parameter, a load), so it does not agree with a known function either
+        if old_fn != new_fn { new_fn = -2 }
         if new_fn != old_fn {
             g_ma_in_sfn[idx] = new_fn
             changed = 1
@@ -1947,6 +1967,12 @@ fn ma_check_ptr_deref(fi: i64, ptr_v: i64, disp: i64, acc_width: i64, is_load: b
     return prf
 }
 
+// True for an argument that is a literal, a local/global address or a non-null pointer to a live object
+fn ma_ffi_arg_live(pv: i64, aid: i64, has_m: bool, aid_cnt: i64) -> bool {
+    if g_ma_vreg_ro_len[pv] >= 0 || g_ma_vreg_is_lea[pv] != 0 { return true }
+    return (aid >= 0 || has_m) && g_ma_vreg_null[pv] == MA_NULL_NO && ma_vreg_eff_st(pv, aid_cnt) == MA_ALIVE
+}
+
 // Verify explicit & built-in FFI memory contracts (@reads/@writes/@writes_all/@inout/@reads_cstr/@writes_cstr/@nonnull/@escapes)
 fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt: i64, sstart: i64, scnt: i64, phase: i64) {
     var ck: [8]i64
@@ -2005,6 +2031,8 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
                             audit_diag(fi, MA_CAT_UAF, true, inst.line, "definite use-after-free passing freed string to FFI call", ma_vreg_ref_free_line(pv, aid_cnt))
                         }
                     }
+                    // The call-wide proof also waives this argument's liveness check
+                    if !ma_ffi_arg_live(pv, aid, has_m, aid_cnt) { all_range_proven = false }
                 } else if kind == MC_WRITES_CSTR {
                     // e.g. strcpy(dst, src): check src rodata literal length against dst buffer size
                     has_range_contract = true
@@ -2031,7 +2059,7 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
                             }
                         }
                     }
-                    if !proved { all_range_proven = false }
+                    if !proved || !ma_ffi_arg_live(pv, aid, has_m, aid_cnt) { all_range_proven = false }
                     if aid >= 0 && aid < aid_cnt {
                         g_ma_cur_init_any[aid] = g_ma_cur_init_any[aid] | 2
                         g_ma_cur_init_may[aid] = ~0u64
@@ -2141,5 +2169,132 @@ fn ma_check_ffi_contracts(fi: i64, cur_b: i64, inst: *IRInst, acnt: i64, aid_cnt
     if phase == 1 && has_range_contract && all_range_proven {
         inst.proof = inst.proof | PRF_INBOUNDS | PRF_LIVE
     }
+}
+
+// `d` is a bool that several definitions reach: nothing is known about it
+fn ma_vreg_any_bool(d: i64, nw: i64) {
+    g_ma_vreg_aid[d] = -1
+    if nw > 0 { ma_mask_zero_n(g_ma_vreg_mask, d, nw) }
+    g_ma_vreg_st[d] = MA_NONE
+    g_ma_vreg_loc[d] = 0
+    g_ma_vreg_null[d] = MA_NULL_NONE
+    g_ma_vreg_off_st[d] = MA_OFF_ZERO
+    g_ma_vreg_off_val[d] = 0
+    g_ma_vreg_off_lo[d] = MA_INF_LO
+    g_ma_vreg_off_hi[d] = MA_INF_HI
+    g_ma_vreg_off_rlt_s[d] = -1
+    g_ma_vreg_off_req_s[d] = -1
+    g_ma_vreg_ovf[d] = MA_OVF_NONE
+    g_ma_vreg_fn[d] = -1
+    g_ma_vreg_sslot[d] = -1
+    g_ma_vreg_sver[d] = 0
+    g_ma_vreg_is_lea[d] = 0
+    g_ma_vreg_ro_len[d] = -1
+    g_ma_vreg_ckn[d] = 0
+    g_ma_vreg_cval[d] = 0
+    g_ma_vreg_rlo[d] = 0
+    g_ma_vreg_rhi[d] = 1
+    g_ma_vreg_rlt_s[d] = -1
+    g_ma_vreg_req_s[d] = -1
+    g_ma_vreg_bin_op[d] = 0
+    g_ma_vreg_rtok[d] = 0
+    g_ma_vreg_rpol[d] = 0
+    g_ma_is_zero[d] = 0
+    g_ma_cmp_v[d] = -1
+    g_ma_cmp_op[d] = 0
+}
+
+// Integer slot `sl` may hold any number now, and relations of other slots to it are over
+fn ma_slot_lose_number(sl: i64, is_cnt: i64) {
+    g_ma_sver_seq += 1
+    g_ma_cur_sver[sl] = g_ma_sver_seq
+    ma_int_forget(sl)
+    if is_cnt > 0 { ma_db_inval_dep(sl, is_cnt) }
+}
+
+// Scalar slot `sl` was, or may have been, written through a pointer
+fn ma_slot_lose_facts(sl: i64, sstart: i64, is_cnt: i64, aid_cnt: i64, nw: i64) {
+    let tid = g_all_slots[sstart + sl].type_id
+    if type_is_int(tid) {
+        ma_slot_lose_number(sl, is_cnt)
+    } else if type_is_ptr(tid) || (tid >= 0 && g_types[tid].kind == TypeKind.FnPtr) {
+        for a in 0..aid_cnt {
+            if (ma_cur_aid(sl) == a || (a < 256 && ma_mask_has_bit(g_ma_cur_smask, sl, a))) && g_ma_cur_st[a] != MA_FREED { g_ma_cur_st[a] = MA_OTHER }
+        }
+        ma_mark_aid_escaped(ma_cur_aid(sl), g_ma_cur_smask, sl, aid_cnt)
+        // The location bits stay: they say where the slot may point, not what it points to now
+        g_ma_cur_ptr[sl].w = ma_ptr_pack(-1, ma_ptr_loc(g_ma_cur_ptr[sl].w), MA_NULL_NONE, MA_OFF_ZERO)
+        g_ma_cur_ptr[sl].off_val = 0
+        if nw > 0 { ma_mask_zero_n(g_ma_cur_smask, sl, nw) }
+        g_ma_cur_sst[sl] = MA_NONE
+        g_ma_cur_sfn[sl] = -2
+        g_ma_sver_seq += 1
+        g_ma_cur_sver[sl] = g_ma_sver_seq
+    }
+}
+
+// Find the slots whose address outlives the instruction that uses it: it is stored, converted, compared, or handed to a callee that may keep it
+@inline(never)
+fn ma_mark_exposed_slots(start: i64, cnt: i64, scnt: i64, vc: i64, has_lea: bool) {
+    g_ma_expo_any = 0
+    for s in 0..scnt { g_ma_s_expo[s] = 0; g_ma_s_old[s] = 0 }
+    if !has_lea { return }
+    for v0 in 0..vc { g_ma_vreg_loc[v0] = -1 }
+    var pend: [8]i64
+    var pend_v: i64 = 0
+    var over: bool = false
+    var i: i64 = 0
+    while i < cnt {
+        let inst = &g_ir[start + i]
+        let op = inst.op
+        if op == IROp.LeaLocal {
+            if inst.dst >= 0 { g_ma_vreg_loc[inst.dst] = inst.imm }
+            i += 1
+            continue
+        }
+        var sa: i64 = -1; var sb: i64 = -1; var sx: i64 = -1; var sr: i64 = -1
+        if inst.a >= 0 { sa = g_ma_vreg_loc[inst.a] }
+        if inst.b >= 0 { sb = g_ma_vreg_loc[inst.b] }
+        if inst_uses_aux_vreg(inst) && inst.aux >= 0 { sx = g_ma_vreg_loc[inst.aux] }
+        if inst.sret >= 0 && op == IROp.StoreIdx { sr = g_ma_vreg_loc[inst.sret] }
+        var d: i64 = -1
+        if inst_has_vreg_dst(op) { d = inst.dst }
+        if op == IROp.Arg {
+            let ai = inst.imm
+            if sa >= 0 && !type_is_aggregate(inst.tid) {
+                if ai >= 0 && ai < 8 { pend[ai] = sa; pend_v = pend_v | (1 << ai) } else { ma_expose_slot(sa, scnt) }
+            }
+            i += 1
+            continue
+        }
+        if op == IROp.Call || op == IROp.CallInd || op == IROp.CallExtern || op == IROp.Syscall {
+            for q in 0..8 {
+                if (pend_v & (1 << q)) != 0 && !(op == IROp.Syscall ||
+                    (op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_ma_sum_pborrow[inst.imm * MA_MAX_PEFF_ARGS + q] != 0)) { ma_expose_slot(pend[q], scnt) }
+            }
+            pend_v = 0
+            if d >= 0 { g_ma_vreg_loc[d] = -1 }
+            i += 1
+            continue
+        }
+        if d >= 0 { g_ma_vreg_loc[d] = -1 }
+        if op == IROp.Load || op == IROp.LoadIdx || op == IROp.Memzero || op == IROp.Memcpy || (op >= IROp.AtomicLoad && op <= IROp.AtomicFetchXor && op != IROp.AtomicCas) {
+            if op != IROp.Memcpy && sb >= 0 { ma_expose_slot(sb, scnt) }
+        } else if op == IROp.Store || op == IROp.StoreIdx {
+            if sb >= 0 { ma_expose_slot(sb, scnt) }
+            if sr >= 0 { ma_expose_slot(sr, scnt) }
+        } else if (op == IROp.Add || op == IROp.Sub || op == IROp.Mov || (op == IROp.Cast && type_is_ptr(inst.tid))) && d >= 0 && (sa >= 0) != (sb >= 0) {
+            if sa >= 0 { g_ma_vreg_loc[d] = sa } else { g_ma_vreg_loc[d] = sb }
+        } else {
+            if sa >= 0 { ma_expose_slot(sa, scnt) }
+            if sb >= 0 { ma_expose_slot(sb, scnt) }
+            if sx >= 0 { ma_expose_slot(sx, scnt) }
+        }
+        i += 1
+    }
+}
+
+fn ma_expose_slot(s: i64, scnt: i64) {
+    if s >= 0 && s < scnt { g_ma_s_expo[s] = 1; g_ma_expo_any = 1 }
 }
 

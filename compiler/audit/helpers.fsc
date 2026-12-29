@@ -61,6 +61,13 @@ fn ma_mask_or_into(dst: *u64, di: i64, src: *u64, si: i64, nw: i64) -> i64 {
 
 // Bit 255 is never set and ids >= MA_AIDSET_MAX_IDS (255) have no bit: a function needing more ids never reaches the
 // flow audit (ma_audit_aidset_cap in fn_prep.fsc), so dropping an id here can only be an out-of-range -1/sentinel.
+fn ma_mask_clear_bit(arr: *u64, idx: i64, aid: i64) {
+    if aid < 0 || aid >= 255 { return }
+    let w = aid >> 6
+    let sh = (aid & 63) as u64
+    arr[idx * 4 + w] = arr[idx * 4 + w] & ~(1u64 << sh)
+}
+
 fn ma_mask_set_bit(arr: *u64, idx: i64, aid: i64) {
     if aid < 0 || aid >= 255 { return }
     let w = aid >> 6
@@ -310,6 +317,12 @@ fn ma_is_zeroed_alloc(inst: *IRInst) -> bool {
         if (g_ext_fns[inst.imm].alloc_flags & MF_ZEROED) != 0 { return true }
     }
     return false
+}
+
+// Does the call return memory it has written completely?
+fn ma_is_init_alloc(inst: *IRInst) -> bool {
+    if ma_is_zeroed_alloc(inst) { return true }
+    return inst.op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt && g_ma_sum_ret_zero[inst.imm] != 0
 }
 
 // The operator with its operands exchanged
@@ -767,6 +780,26 @@ fn audit_eff_call_role(inst: *IRInst, out_arg: *i64, out_may: *i64) -> i64 {
 }
 
 // Summarize one function `fi` given current summary tables; returns 1 if `fi`'s summary changed
+// Count the `Mov` definitions of each vreg that still reach its use after ma_build_cfg threaded the constant sides of `&&` and
+// `||` away. Facts of a vreg are not joined where paths meet, so a vreg with more than one such definition can keep no facts.
+fn ma_mark_multi_defs(start: i64, cnt: i64, blk_cnt: i64) {
+    var i: i64 = 0
+    while i < cnt {
+        if g_ir[start + i].op == IROp.Mov && g_ir[start + i].dst >= 0 { g_ma_vreg_mdef[g_ir[start + i].dst] = 0 }
+        i += 1
+    }
+    var b: i64 = 0
+    while b < blk_cnt {
+        var k = g_ma_blk_start[b]
+        while k < g_ma_blk_end[b] {
+            let inst = &g_ir[start + k]
+            if inst.op == IROp.Mov && inst.dst >= 0 && g_ma_blk_thr[b] != k + 1 { g_ma_vreg_mdef[inst.dst] += 1 }
+            k += 1
+        }
+        b += 1
+    }
+}
+
 // Build the basic blocks of one function into g_ma_blk_* / g_ma_succ*; returns the block count
 @inline(never)
 fn ma_build_cfg(start: i64, cnt: i64, lcnt: i64) -> i64 {
@@ -827,49 +860,63 @@ fn ma_build_cfg(start: i64, cnt: i64, lcnt: i64) -> i64 {
     }
 
     // Short-circuit jump threading for `&&` / `||` lowering:
-    // If block `b` sets `v = const_i(0)` (or `1`) and goes unconditionally to a merge block `m`
-    // whose only action is `brz v, L_skip` (or `brnz v, L_true`), thread `b` directly to `L_skip`/`L_true`
-    // so the opposite branch does not merge unrefined range/null state from the short-circuited path!
+    // If block `b` sets `v = const_i(0)` (or `1`) and goes unconditionally to a merge block `m` that only passes `v` on
+    // (`Mov`, `LNot`) and then tests it, thread `b` directly to where the test leads, so that the opposite branch does not
+    // merge unrefined range/null state from the short-circuited path. Merge blocks may follow one another: `a && (b || c)`,
+    // `!(a || b)`.
     b = 0
     while b < blk_cnt {
-        let m = g_ma_succ0[b]
-        if m >= 0 && m < blk_cnt && g_ma_succ1[b] < 0 {
-            let ms = g_ma_blk_start[m]
-            let me = g_ma_blk_end[m]
-            // Merge block `m` is `[Label,] BrZ/BrNZ cond_v`
-            var br_i = ms
-            if br_i < me && g_ir[start + br_i].op == IROp.Label { br_i += 1 }
-            if br_i == me - 1 {
-                let br_inst = &g_ir[start + br_i]
-                if (br_inst.op == IROp.BrZ || br_inst.op == IROp.BrNZ) && br_inst.a >= 0 {
-                    let cond_v = br_inst.a
-                    // Check if block `b` assigns a constant 0 or 1 to `cond_v` right before leaving `b`
-                    var bi = g_ma_blk_end[b] - 1
-                    if bi >= g_ma_blk_start[b] && g_ir[start + bi].op == IROp.Jmp { bi -= 1 }
-                    if bi >= g_ma_blk_start[b] {
-                        let assign = &g_ir[start + bi]
-                        var cknown: i64 = -1
-                        if assign.op == IROp.ConstI && assign.dst == cond_v {
-                            if assign.imm == 0 { cknown = 0 } else { cknown = 1 }
-                        } else if assign.op == IROp.Mov && assign.dst == cond_v && bi > g_ma_blk_start[b] {
-                            let prev = &g_ir[start + bi - 1]
-                            if prev.op == IROp.ConstI && prev.dst == assign.a {
-                                if prev.imm == 0 { cknown = 0 } else { cknown = 1 }
-                            }
-                        }
-                        if cknown == 0 {
-                            if br_inst.op == IROp.BrZ { g_ma_succ0[b] = g_ma_succ0[m] }
-                            else                      { g_ma_succ0[b] = g_ma_succ1[m] }
-                        } else if cknown == 1 {
-                            if br_inst.op == IROp.BrNZ { g_ma_succ0[b] = g_ma_succ0[m] }
-                            else                       { g_ma_succ0[b] = g_ma_succ1[m] }
-                        }
+        g_ma_blk_thr[b] = 0
+        let m0 = g_ma_succ0[b]
+        if m0 >= 0 && m0 < blk_cnt && g_ma_succ1[b] < 0 {
+            var bi = g_ma_blk_end[b] - 1
+            if bi >= g_ma_blk_start[b] && g_ir[start + bi].op == IROp.Jmp { bi -= 1 }
+            var kv: i64 = -1
+            var kc: i64 = 0
+            if bi >= g_ma_blk_start[b] {
+                let assign = &g_ir[start + bi]
+                if assign.op == IROp.ConstI {
+                    kv = assign.dst
+                    if assign.imm != 0 { kc = 1 }
+                } else if assign.op == IROp.Mov && bi > g_ma_blk_start[b] {
+                    let prev = &g_ir[start + bi - 1]
+                    if prev.op == IROp.ConstI && prev.dst == assign.a {
+                        kv = assign.dst
+                        if prev.imm != 0 { kc = 1 }
                     }
                 }
+            }
+            if kv >= 0 {
+                var m = m0
+                var hops: i64 = 0
+                var dest: i64 = -1
+                var open: bool = true
+                while open && hops < 32 && m >= 0 && m < blk_cnt {
+                    hops += 1
+                    var x = g_ma_blk_start[m]
+                    let me = g_ma_blk_end[m]
+                    while x < me {
+                        let mi = &g_ir[start + x]
+                        let mop = mi.op
+                        if (mop == IROp.Mov || mop == IROp.LNot) && mi.a == kv && mi.dst >= 0 {
+                            kv = mi.dst
+                            if mop == IROp.LNot { kc = 1 - kc }
+                        } else if (mop == IROp.BrZ || mop == IROp.BrNZ) && mi.a == kv {
+                            if (mop == IROp.BrZ) == (kc == 0) { dest = g_ma_succ0[m] } else { dest = g_ma_succ1[m] }
+                            open = false
+                        } else if mop != IROp.Label && mop != IROp.Nop && mop != IROp.Jmp {
+                            open = false
+                        }
+                        if !open { break }
+                        x += 1
+                    }
+                    if g_ma_succ1[m] >= 0 { open = false }
+                    if open { m = g_ma_succ0[m] }
+                }
+                if dest >= 0 { g_ma_succ0[b] = dest; g_ma_blk_thr[b] = bi + 1 }
             }
         }
         b += 1
     }
     return blk_cnt
 }
-

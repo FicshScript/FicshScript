@@ -2615,6 +2615,171 @@ fn audit_check_ret_region_one(fi: i64, req_witness: i64) -> i64 {
     return 1
 }
 
+// Does a value of type `tid` hold a pointer?
+fn ma_type_holds_ptr(tid: i64, depth: i64) -> bool {
+    if tid < 0 || tid >= g_type_cnt { return false }
+    if depth > 8 { return true }
+    let k = g_types[tid].kind
+    if k == TypeKind.Ptr || k == TypeKind.Slice || k == TypeKind.FnPtr { return true }
+    if k == TypeKind.Array { return ma_type_holds_ptr(g_types[tid].inner, depth + 1) }
+    if k == TypeKind.Struct || k == TypeKind.Union {
+        let si = g_types[tid].count
+        if si >= 0 && si < g_struct_cnt {
+            for j in 0..g_structs[si].field_count {
+                if ma_type_holds_ptr(g_fields[g_structs[si].field_start + j].type_id, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+    return k == TypeKind.Enum && g_types[tid].size > 8
+}
+
+// What a write of type `tid` may change: MA_WR_* bits
+fn ma_write_bits(tid: i64) -> i64 {
+    if ma_type_holds_ptr(tid, 0) { return MA_WR_DATA | MA_WR_PTR }
+    if g_ma_prog_pun != 0 && type_sizeof(tid) >= 8 { return MA_WR_DATA | MA_WR_PTR }
+    return MA_WR_DATA
+}
+
+fn ma_is_std_allocator(fi: i64) -> bool {
+    let f = &g_funcs[fi]
+    return (f.alloc_role != AllocRole.None || (f.alloc_flags & (MF_REGION_INIT | MF_REGION_ALLOC | MF_REGION_RESET | MF_REGION_DESTROY)) != 0) &&
+           ma_file_ends_with(f.file, "std/mem.fsc")
+}
+
+// Fill g_ma_sum_wr and g_ma_prog_pun. Needs g_ma_topo_order (callees first).
+@inline(never)
+fn audit_infer_writes() {
+    g_ma_prog_pun = 0
+    var t: i64 = 0
+    while t < g_type_cnt && g_ma_prog_pun == 0 {
+        if g_types[t].kind == TypeKind.Union && ma_type_holds_ptr(t, 0) { g_ma_prog_pun = 1 }
+        t += 1
+    }
+    var fi: i64 = 0
+    while fi < g_func_cnt && g_ma_prog_pun == 0 {
+        if g_funcs[fi].defined != 0 && g_funcs[fi].is_runtime_fn == 0 {
+            let s = g_funcs[fi].ir_start
+            var i: i64 = 0
+            while i < g_funcs[fi].ir_count {
+                let inst = &g_ir[s + i]
+                if inst.op == IROp.Cast && type_is_ptr(inst.tid) && type_is_ptr(inst.imm) &&
+                   !ma_type_holds_ptr(g_types[inst.tid].inner, 0) && type_sizeof(g_types[inst.tid].inner) >= 8 &&
+                   ma_type_holds_ptr(g_types[inst.imm].inner, 0) { g_ma_prog_pun = 1; break }
+                i += 1
+            }
+        }
+        fi += 1
+    }
+    fi = 0
+    while fi < g_func_cnt { g_ma_sum_wr[fi] = 0; fi += 1 }
+    var again = true
+    while again {
+        again = false
+        var ti: i64 = 0
+        while ti < g_ma_topo_cnt {
+            let u = g_ma_topo_order[ti]
+            ti += 1
+            if u < 0 || u >= g_func_cnt || g_ma_sum_wr[u] == (MA_WR_DATA | MA_WR_PTR) { continue }
+            // The allocator links and unlinks blocks, but never changes one that is in use
+            if ma_is_std_allocator(u) { continue }
+            var w = g_ma_sum_wr[u]
+            if g_funcs[u].defined == 0 { w = MA_WR_DATA | MA_WR_PTR }
+            let s = g_funcs[u].ir_start
+            let c = g_funcs[u].ir_count
+            ma_ensure_vreg_cap(g_funcs[u].vreg_count + 1)
+            var i: i64 = 0
+            while i < c && w != (MA_WR_DATA | MA_WR_PTR) {
+                let inst = &g_ir[s + i]
+                let op = inst.op
+                if op == IROp.Call {
+                    if inst.imm >= 0 && inst.imm < g_func_cnt { w = w | g_ma_sum_wr[inst.imm] } else { w = MA_WR_DATA | MA_WR_PTR }
+                } else if op == IROp.CallInd || op == IROp.CallExtern || op == IROp.Asm {
+                    w = MA_WR_DATA | MA_WR_PTR
+                } else if op == IROp.Syscall {
+                    w = w | MA_WR_DATA
+                } else if op == IROp.LeaLocal {
+                    if inst.dst >= 0 { g_ma_vreg_mdef[inst.dst] = u + 1 }
+                } else if (op == IROp.Add || op == IROp.Sub || op == IROp.Cast || op == IROp.Mov) && inst.dst >= 0 {
+                    g_ma_vreg_mdef[inst.dst] = 0
+                    if inst.a >= 0 && g_ma_vreg_mdef[inst.a] == u + 1 { g_ma_vreg_mdef[inst.dst] = u + 1 }
+                    if inst.b >= 0 && op == IROp.Add && g_ma_vreg_mdef[inst.b] == u + 1 { g_ma_vreg_mdef[inst.dst] = u + 1 }
+                } else if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero ||
+                          (op > IROp.AtomicLoad && op <= IROp.AtomicFetchXor) {
+                    if inst.a < 0 || g_ma_vreg_mdef[inst.a] != u + 1 { w = w | ma_write_bits(inst.tid) }
+                } else if inst_has_vreg_dst(op) && inst.dst >= 0 {
+                    g_ma_vreg_mdef[inst.dst] = 0
+                }
+                i += 1
+            }
+            if w != g_ma_sum_wr[u] { g_ma_sum_wr[u] = w; if g_ma_in_cycle[u] != 0 { again = true } }
+        }
+    }
+}
+
+// A lock is proven balanced inside one function. That is only the whole story if no caller holds the lock already
+// and no callee locks it again: both ends keep their runtime record otherwise. Functions are audited callers first,
+// so g_ma_lk_held is complete when a function that was not called through a pointer or recursively is audited.
+var g_ma_lk_may: *i64 = null    // 1: the function or a callee operates a lock
+var g_ma_lk_held: *i64 = null   // 1: the function may be called while a lock is held
+var g_ma_lk_ind: i64 = 0        // 1: a function whose address is taken is in g_ma_lk_may
+var g_ma_lk_cap: i64 = 0
+
+fn ma_call_may_lock(inst: *IRInst) -> bool {
+    if inst.op == IROp.Call { return inst.imm < 0 || inst.imm >= g_func_cnt || g_ma_lk_may[inst.imm] != 0 }
+    return inst.op != IROp.Syscall && g_ma_lk_ind != 0
+}
+
+fn audit_infer_lock_context() {
+    if g_ma_lk_cap < g_func_cnt {
+        g_ma_lk_may = mmap_alloc_buf(g_func_cnt, sizeof(i64)) as *i64
+        g_ma_lk_held = mmap_alloc_buf(g_func_cnt, sizeof(i64)) as *i64
+        g_ma_lk_cap = g_func_cnt
+    }
+    var fi: i64 = 0
+    while fi < g_func_cnt { g_ma_lk_may[fi] = 0; g_ma_lk_held[fi] = 0; fi += 1 }
+    g_ma_lk_ind = 0
+    // bit 0: operates a lock, bit 1: calls through a pointer, bit 2: operates a lock itself
+    var any = false
+    var again = true
+    while again {
+        again = false
+        var ti: i64 = 0
+        while ti < g_ma_topo_cnt {
+            let u = g_ma_topo_order[ti]
+            ti += 1
+            if u < 0 || u >= g_func_cnt || g_funcs[u].defined == 0 || g_funcs[u].is_runtime_fn != 0 || ma_is_sync_stdlib(u) { continue }
+            var w = g_ma_lk_may[u]
+            let s = g_funcs[u].ir_start
+            var i: i64 = 0
+            while i < g_funcs[u].ir_count {
+                let inst = &g_ir[s + i]
+                if inst.op == IROp.CallInd { w = w | 2 }
+                if inst.op == IROp.Call || inst.op == IROp.CallExtern || inst.op == IROp.CallInd {
+                    if (ma_call_flags(inst) & (MF_LOCK_ACQ | MF_LOCK_TRY | MF_LOCK_REL)) != 0 { w = w | 5; any = true }
+                    else if inst.op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt { w = w | (g_ma_lk_may[inst.imm] & 3) }
+                }
+                i += 1
+            }
+            if w != g_ma_lk_may[u] { g_ma_lk_may[u] = w; if g_ma_in_cycle[u] != 0 { again = true } }
+        }
+    }
+    var ind_held = false
+    fi = 0
+    while fi < g_func_cnt {
+        if (g_ma_lk_may[fi] & 6) == 6 { ind_held = true }
+        if g_funcs[fi].addr_taken != 0 && (g_ma_lk_may[fi] & 1) != 0 { g_ma_lk_ind = 1 }
+        fi += 1
+    }
+    fi = 0
+    while fi < g_func_cnt {
+        g_ma_lk_may[fi] = g_ma_lk_may[fi] & 1
+        if g_ma_lk_may[fi] != 0 && (g_emit_shared != 0 || g_funcs[fi].is_exported != 0 || g_ma_in_cycle[fi] != 0 ||
+                                    (ind_held && g_funcs[fi].addr_taken != 0)) { g_ma_lk_held[fi] = 1 }
+        fi += 1
+    }
+}
+
 // Read the IR of every defined function once, and note what later passes need from all of it (see g_ma_fn_has). Marks
 // address-taken functions and counts the call sites of each function; like the call graph, these leave out runtime code.
 fn audit_scan_ir(n: i64) {
@@ -3345,16 +3510,31 @@ fn audit_infer_clr_summaries() {
     sys_munmap(fsig as *u8, n * sizeof(i64))
 }
 
+// A pointer to a struct that holds a function pointer counts too: a cast or a union that
+// changes such a pointer changes which function is called. Each struct is visited once.
+var g_ma_fp_seen: *i64 = null
+var g_ma_fp_seen_cap: i64 = 0
+var g_ma_fp_walk: i64 = 0
+
 fn ma_type_has_fnptr(tid: i64, depth: i64) -> bool {
-    if tid < 0 || tid >= g_type_cnt || depth > 4 { return false }
+    if tid < 0 || tid >= g_type_cnt { return false }
     let k = g_types[tid].kind
     if k == TypeKind.FnPtr { return true }
-    if k == TypeKind.Array || k == TypeKind.Slice {
+    if depth == 0 {
+        g_ma_fp_walk += 1
+        if g_ma_fp_seen == null || g_ma_fp_seen_cap < g_struct_cnt {
+            g_ma_fp_seen = mmap_alloc_buf(g_struct_cnt + 1, sizeof(i64)) as *i64
+            g_ma_fp_seen_cap = g_struct_cnt
+            if g_ma_fp_seen == null { return true }
+        }
+    }
+    if k == TypeKind.Array || k == TypeKind.Slice || k == TypeKind.Ptr {
         return ma_type_has_fnptr(g_types[tid].inner, depth + 1)
     }
     if k == TypeKind.Struct || k == TypeKind.Union {
         let si = g_types[tid].count
-        if si >= 0 && si < g_struct_cnt {
+        if si >= 0 && si < g_struct_cnt && g_ma_fp_seen[si] != g_ma_fp_walk {
+            g_ma_fp_seen[si] = g_ma_fp_walk
             let fs = g_structs[si].field_start
             let fc = g_structs[si].field_count
             var j: i64 = 0
@@ -3385,6 +3565,15 @@ fn ma_file_ends_with(path: *const u8, suf: *const u8) -> bool {
         i += 1
     }
     return true
+}
+
+// The helper names below (heap_alloc, str_len, mutex_lock, ...) are not reserved: a program
+// can declare its own function with the same name, and that one is ordinary user code.
+fn ma_fn_is_std_rt(fi: i64) -> bool {
+    if g_funcs[fi].is_runtime_fn != 0 { return true }
+    let p = g_funcs[fi].file
+    return ma_file_ends_with(p, "std/mem.fsc") || ma_file_ends_with(p, "std/sync.fsc") ||
+           ma_file_ends_with(p, "std/os.fsc") || ma_file_ends_with(p, "std/process.fsc")
 }
 
 // W3.3 Closed-World CFI verifier: proves every non-null FnPtr in a whole-program spatially-checked

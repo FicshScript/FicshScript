@@ -510,6 +510,101 @@ fn ma_audit_mem_op(ctx: *AuditFnCtx, inst: *IRInst, op: i64, block: i64, pos: i6
     ctx.hf_cnt = hf_cnt
     ctx.bb_rng_dirty_cnt = bb_rng_dirty_cnt
     ctx.bb_rng_dirty_ovf = bb_rng_dirty_ovf
+    if op == IROp.Store || op == IROp.StoreIdx || op == IROp.Memcpy || op == IROp.Memzero ||
+       (op > IROp.AtomicLoad && op <= IROp.AtomicFetchXor) { ma_forget_overwritten(ctx, inst, op) }
+}
+
+// `inst` wrote memory. The write itself is already recorded when it goes to a field the auditor follows. Forget what it may have
+// changed besides: a scalar local it reaches through a pointer, other fields it covers, and fields known under another name.
+@inline(never)
+fn ma_forget_overwritten(ctx: *AuditFnCtx, inst: *IRInst, op: i64) {
+    let av = inst.a
+    if av < 0 { return }
+    let scnt = ctx.scnt
+    let aid_cnt = ctx.aid_cnt
+    let hf_cnt = ctx.hf_cnt
+    let bits = ma_write_bits(inst.tid)
+    if g_ma_vreg_is_lea[av] != 0 && g_ma_vreg_sslot[av] >= 0 && g_ma_vreg_sslot[av] < scnt {
+        ma_slot_lose_facts(g_ma_vreg_sslot[av], ctx.sstart, ctx.is_cnt, aid_cnt, ctx.nw)
+    } else {
+        ma_forget_exposed_slots(ctx)
+    }
+    if hf_cnt <= 0 || (bits & MA_WR_PTR) == 0 { return }
+    var size = type_sizeof(inst.tid)
+    if op == IROp.Memcpy || op == IROp.Memzero { size = inst.imm }
+    var disp: i64 = 0
+    if op == IROp.Store { disp = inst.imm }
+    var k: i64 = 0; var id: i64 = -1; var off: i64 = 0
+    let exact = op != IROp.StoreIdx && ma_resolve_obj_key(av, disp, aid_cnt, &k, &id, &off)
+    // A copy between two locals has carried the fields of the source over already
+    let copied = op == IROp.Memcpy && exact && k == MA_HF_LOCAL && inst.b >= 0 && g_ma_vreg_is_lea[inst.b] != 0 && g_ma_vreg_sslot[inst.b] >= 0 &&
+                 g_ma_vreg_off_st[inst.b] != MA_OFF_MAYBE
+    let aid = g_ma_vreg_aid[av]
+    let has_m = ma_mask_nonzero(g_ma_vreg_mask, av, ctx.nw)
+    let on_stack = g_ma_vreg_is_lea[av] != 0 && g_ma_vreg_sslot[av] >= 0
+    for h in 0..hf_cnt {
+        let hk = g_ma_hf_kind[h]
+        let hid = g_ma_hf_id[h]
+        let ho = g_ma_hf_off[h]
+        if exact && hk == k && hid == id {
+            if ho >= off + size || ho + 8 <= off { continue }
+            if op == IROp.Store && ho == off { continue }
+            if copied {
+                if ma_hf_find(hf_cnt, MA_HF_LOCAL, g_ma_vreg_sslot[inst.b], ho - off + g_ma_vreg_off_val[inst.b]) >= 0 { continue }
+            }
+            ma_hf_lose_facts(h, ctx.nw)
+            if op == IROp.Memzero { g_ma_cur_hf_aid[h] = -1; ma_mask_zero(&g_ma_cur_hf_mask[0], h); g_ma_cur_hf_st[h] = MA_NONE; g_ma_cur_hf_null[h] = MA_NULL_YES }
+            continue
+        }
+        var may: bool = false
+        if on_stack { may = hk == MA_HF_LOCAL && hid == g_ma_vreg_sslot[av] }
+        else if hk == MA_HF_LOCAL { may = hid >= 0 && hid < scnt && g_ma_s_expo[hid] != 0 && aid < 0 && !has_m }
+        else if hk == MA_HF_PARAM { may = !(aid >= 0 && aid < aid_cnt && g_ma_aid_escaped[aid] == 0) }
+        else if aid >= 0 || has_m { may = hid == aid || (hid < 256 && ma_mask_has_bit(g_ma_vreg_mask, av, hid)) }
+        else { may = hid >= 0 && hid < aid_cnt && g_ma_aid_escaped[hid] != 0 }
+        if may { ma_hf_lose_facts(h, ctx.nw) }
+    }
+}
+
+fn ma_forget_exposed_slots(ctx: *AuditFnCtx) {
+    if g_ma_expo_any == 0 { return }
+    for sl in 0..ctx.scnt {
+        if g_ma_s_expo[sl] != 0 { ma_slot_lose_facts(sl, ctx.sstart, ctx.is_cnt, ctx.aid_cnt, ctx.nw) }
+    }
+}
+
+// The field may hold another pointer now. It keeps its allocation for leak tracking only.
+fn ma_hf_lose_facts(h: i64, nw: i64) {
+    if g_ma_cur_hf_aid[h] >= 0 || ma_mask_nonzero(&g_ma_cur_hf_mask[0], h, nw) { g_ma_cur_hf_null[h] = g_ma_cur_hf_null[h] | MA_NULL_MAYUNK }
+    else { g_ma_cur_hf_null[h] = MA_NULL_NONE }
+}
+
+// A call may write to everything other names reach
+@inline(never)
+fn ma_forget_reachable(ctx: *AuditFnCtx, bits: i64, acnt: i64) {
+    if bits == 0 { return }
+    ma_forget_exposed_slots(ctx)
+    // An object passed as plain numbers or bytes (`n as *u8`): its pointers may be overwritten as such
+    for q in 0..acnt {
+        let v = g_pass_arg_a[q]
+        let t = g_pass_arg_b[q]
+        if ctx.hf_cnt > 0 && v >= 0 && type_is_ptr(t) && !ma_type_holds_ptr(g_types[t].inner, 0) {
+            let on_stack = g_ma_vreg_is_lea[v] != 0
+            for h in 0..ctx.hf_cnt {
+                let hid = g_ma_hf_id[h]
+                if (on_stack && g_ma_hf_kind[h] == MA_HF_LOCAL && hid == g_ma_vreg_sslot[v]) ||
+                   (!on_stack && g_ma_hf_kind[h] == MA_HF_HEAP && (hid == g_ma_vreg_aid[v] || (hid < 256 && ma_mask_has_bit(g_ma_vreg_mask, v, hid)))) ||
+                   (!on_stack && g_ma_hf_kind[h] == MA_HF_PARAM) { ma_hf_lose_facts(h, ctx.nw) }
+            }
+        }
+    }
+    if (bits & MA_WR_PTR) == 0 { return }
+    for h in 0..ctx.hf_cnt {
+        let hk = g_ma_hf_kind[h]
+        let hid = g_ma_hf_id[h]
+        if hk == MA_HF_PARAM || (hk == MA_HF_LOCAL && hid >= 0 && hid < ctx.scnt && g_ma_s_expo[hid] != 0) ||
+           (hk == MA_HF_HEAP && hid >= 0 && hid < ctx.aid_cnt && g_ma_aid_escaped[hid] != 0) { ma_hf_lose_facts(h, ctx.nw) }
+    }
 }
 
 fn ma_callee_param_is_agg(cfi: i64, fp: i64) -> bool {
@@ -696,6 +791,10 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
     var acnt = acnt_in
     let clr_pre = ma_call_clr_pre(inst, acnt, aid_cnt)
     if g_ma_snap_slot >= 0 && g_ma_cur_snap == 1 { g_ma_cur_snap = 2 }
+    var wr_bits: i64 = MA_WR_DATA | MA_WR_PTR
+    if op == IROp.Call && inst.imm >= 0 && inst.imm < g_func_cnt { wr_bits = g_ma_sum_wr[inst.imm] }
+    else if op == IROp.Syscall { wr_bits = MA_WR_DATA }
+    ma_forget_reachable(ctx, wr_bits, acnt)
     var role_arg: i64 = 0
     var role_may: i64 = 0
     var role: i64 = audit_eff_call_role(inst, &role_arg, &role_may)
@@ -1469,6 +1568,19 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                         }
                     }
                     if !deferred_borrow {
+                        // The callee may return this pointer or keep it, so another name can release the block from here on
+                        var kept_fi = ind_cfi
+                        if op == IROp.Call { kept_fi = inst.imm }
+                        if (kept_fi < 0 && (op == IROp.CallInd || type_is_ptr(inst.tid))) ||
+                           (kept_fi >= 0 && kept_fi < g_func_cnt && (ai >= MA_MAX_PEFF_ARGS || g_ma_sum_pborrow[kept_fi * MA_MAX_PEFF_ARGS + ai] == 0)) {
+                            var ka: i64 = 0
+                            while ka < aid_cnt {
+                                if (ka == aid || (ka < 256 && ma_mask_has_bit(g_ma_vreg_mask, av, ka))) && g_ma_cur_st[ka] != MA_FREED {
+                                    g_ma_cur_st[ka] = (g_ma_cur_st[ka] & ~MA_ALIVE) | MA_OTHER
+                                }
+                                ka += 1
+                            }
+                        }
                         ma_mark_aid_escaped(aid, g_ma_vreg_mask, av, aid_cnt)
                         if aid >= 0 && aid < aid_cnt && g_ma_aid_from_param[aid] >= 0 {
                             g_ma_aid_bad_deref[aid] = 1
@@ -1636,9 +1748,17 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
                 g_ma_aid_alive_ret[new_aid] = 1
             }
         }
+        ma_retire_older_object(new_aid, scnt, hf_cnt, nw)
         g_ma_cur_st[new_aid] = MA_ALIVE
         // Initialize definite-init state for new allocation
-        if role == AllocRole.Alloc || (cfl & MF_REGION_ALLOC) != 0 {
+        if role == AllocRole.Alloc && (cfl & MF_REGION_ALLOC) == 0 && !ma_is_raw_uninit_alloc(inst) && !ma_is_init_alloc(inst) {
+            // A function that hands out a new block: how much of it was written is unknown here
+            g_ma_aid_raw_uninit[new_aid] = 1
+            g_ma_cur_init_must[new_aid] = 0u64
+            g_ma_cur_init_may[new_aid]  = ~0u64
+            g_ma_cur_init_all[new_aid]  = 0
+            g_ma_cur_init_any[new_aid]  = 3
+        } else if role == AllocRole.Alloc || (cfl & MF_REGION_ALLOC) != 0 {
             if g_ma_aid_raw_uninit[new_aid] != 0 {
                 g_ma_cur_init_must[new_aid] = 0u64
                 g_ma_cur_init_may[new_aid]  = 0u64
@@ -1653,12 +1773,11 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
             }
         } else if role == AllocRole.Realloc {
             if is_inferred_alloc {
-                g_ma_aid_raw_uninit[new_aid] = 0
-                g_ma_cur_init_must[new_aid] = ~0u64
+                g_ma_aid_raw_uninit[new_aid] = 1
+                g_ma_cur_init_must[new_aid] = 0u64
                 g_ma_cur_init_may[new_aid]  = ~0u64
-                g_ma_cur_init_all[new_aid]  = 1
-                g_ma_cur_init_any[new_aid]  = 1
-                g_ma_aid_full_init[new_aid] = 1
+                g_ma_cur_init_all[new_aid]  = 0
+                g_ma_cur_init_any[new_aid]  = 3
             } else if realloc_old_aid >= 0 && realloc_old_aid < aid_cnt &&
                g_ma_aid_size_kn[realloc_old_aid] != 0 && alloc_sz_kn != 0 &&
                alloc_sz_val > g_ma_aid_size_val[realloc_old_aid] && alloc_sz_val <= 64 &&
@@ -1731,4 +1850,61 @@ fn ma_audit_call_op(ctx: *AuditFnCtx, b: i64, k: i64, inst: *IRInst, op: i64, ac
         }
     }
     ctx.hf_cnt = hf_cnt
+}
+
+// Allocation site `a` runs again. From here on its id stands for the new object only: every slot and field that still holds the
+// object of an earlier run becomes a pointer the auditor does not track, and the fields recorded for that object are forgotten.
+@inline(never)
+fn ma_retire_older_object(a: i64, scnt: i64, hf_cnt: i64, nw: i64) {
+    var held: bool = false
+    var s: i64 = 0
+    while s < scnt {
+        let m = nw > 0 && a < 256 && ma_mask_has_bit(g_ma_cur_smask, s, a)
+        // A pointer to a block that was freed stays one
+        let w = g_ma_cur_ptr[s].w
+        var aid = ma_ptr_aid(w)
+        if (aid == a || m) && g_ma_cur_sst[s] != MA_FREED {
+            held = true
+            g_ma_s_old[s] = a + 1
+            if m { ma_mask_clear_bit(g_ma_cur_smask, s, a) }
+            if aid == a { aid = -1 }
+            var nul = ma_ptr_null(w)
+            if nw > 0 && ma_mask_nonzero(g_ma_cur_smask, s, nw) {
+                nul = nul | MA_NULL_MAYUNK
+            } else {
+                g_ma_cur_sst[s] = MA_NONE
+                nul = nul & 7
+            }
+            g_ma_cur_ptr[s].w = ma_ptr_pack(aid, ma_ptr_loc(w), nul, ma_ptr_off_st(w))
+        }
+        s += 1
+    }
+    var h: i64 = 0
+    while h < hf_cnt {
+        if g_ma_hf_kind[h] == MA_HF_HEAP && g_ma_hf_id[h] == a {
+            if g_ma_cur_hf_aid[h] >= 0 || ma_mask_nonzero(&g_ma_cur_hf_mask[0], h, nw) { held = true }
+            g_ma_cur_hf_aid[h] = -1
+            ma_mask_zero(&g_ma_cur_hf_mask[0], h)
+            g_ma_cur_hf_st[h] = MA_NONE
+            g_ma_cur_hf_null[h] = MA_NULL_NONE
+        } else {
+            let m = a < 256 && ma_mask_has_bit(&g_ma_cur_hf_mask[0], h, a)
+            if (g_ma_cur_hf_aid[h] == a || m) && g_ma_cur_hf_st[h] != MA_FREED {
+                held = true
+                if m { ma_mask_clear_bit(&g_ma_cur_hf_mask[0], h, a) }
+                if g_ma_cur_hf_aid[h] == a { g_ma_cur_hf_aid[h] = -1 }
+                if ma_mask_nonzero(&g_ma_cur_hf_mask[0], h, nw) {
+                    g_ma_cur_hf_null[h] = g_ma_cur_hf_null[h] | MA_NULL_MAYUNK
+                } else {
+                    g_ma_cur_hf_st[h] = MA_NONE
+                    g_ma_cur_hf_null[h] = g_ma_cur_hf_null[h] & 7
+                }
+            }
+        }
+        h += 1
+    }
+    if held {
+        if g_ma_aid_escaped[a] == 0 { g_ma_aid_escaped[a] = 1 }
+        if g_ma_aid_bad_free[a] == 0 { g_ma_aid_bad_free[a] = 1 }
+    }
 }
