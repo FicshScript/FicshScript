@@ -45,11 +45,17 @@ Rebuild programs that were built with an earlier release: this one fixes wrong r
 - **Lifetimes.** `gfx_destroy_deferred` releases an object without waiting for the device. Small images share memory allocations.
 - **Linux interop.** Added DMA-BUF import, DRM modifiers, sync files and external timeline semaphores. See [Linux DMA-BUF](docs/vulkan_graphics.md#linux-dma-buf-drm-modifiers-and-external-sync).
 - **Waits.** `gpu_wait_timeout` takes a time limit. A lost device is reported as `GPU_ERR_DEVICE_LOST` instead of stopping the program.
+- **Wrong results in kernels.** Fixed cases on every backend. Rebuild shaders and kernels:
+  - Loops whose lanes leave in different iterations or through several exits, `continue` that only some lanes take, and early returns inside loops. Some of these gave invalid SPIR-V or stopped the compiler.
+  - Unrolled loops with 64-bit counters, guarded loads that were moved out of a loop, and constants cast to `bool`.
+  - AMD: signed division, 64-bit integers cast to `f32`, spilled values, and subgroup votes on wave64 devices.
+  - NVIDIA: lanes that part in a loop meet again at its exit. PTX: swapped loop variables and signed 8- and 16-bit loads.
 - **Pointers to locals.** Kernels that choose between pointers to two locals read the right one.
 - **Ray queries.** Queries that read only `@ray_query_hit()`, such as shadow rays, now stop at the first triangle from `-O1`. No source change is needed. See [Ray tracing](docs/vulkan_graphics.md#ray-tracing).
 
 ### Tests
 - Added model fuzzers for loops, pointers, float edges, proofs and runtime checks. CI runs them with new seeds each time.
+- `gpu-regress` runs kernels that a backend once compiled wrongly in the AMD, SASS and PTX simulators.
 - The self-compile limit counts instructions (17.0 billion) where the processor allows it, so a busy machine does not fail it.
 
 ## 26.3.4.1 (2026-12-27)
