@@ -86,19 +86,27 @@ when memory != "off" {
     var g_bibop256_pool_lock: u32 = 0
 }
 
-// Per-shard FIFO quarantine ring & large-block PROT_NONE quarantine (only when sanitize == "quarantine")
-when sanitize == "quarantine" {
+// Per-shard delayed+randomized quarantine (64-entry FIFO + 64-entry random eviction pool)
+when memory != "off" && memory != "fast" && memory != "tsan" {
     struct HeapQuarantine {
-        ring: [64]*u8,
-        cls: [64]u8,
+        fifo: [64]*u8,
+        fifo_cls: [64]u8,
+        pool: [64]*u8,
+        pool_cls: [64]u8,
         head: i32,
         cnt: i32,
+        rng: u64,
     }
 
     var g_heap_quarantine: [64]HeapQuarantine
+}
+// Large-block & arena PROT_NONE quarantine (only when sanitize == "quarantine")
+when sanitize == "quarantine" {
     var g_large_q_adr: [16]i64
     var g_large_q_sz: [16]i64
     var g_large_q_head: i32 = 0
+    var g_large_q_cnt: i32 = 0
+    var g_large_q_rng: u64 = 0xD1B54A32D192ED03u64
     var g_large_q_lock: u32 = 0
     var g_arena_q_adr: [16]i64
     var g_arena_q_sz: [16]i64
@@ -364,10 +372,13 @@ when threading == "multi" {
             slab_ptr: [33]*u8,
             slab_end: [33]*u8,
             slab_head: [33]*u8,
-            q_ring: [64]*u8,
-            q_cls: [64]u8,
+            q_fifo: [64]*u8,
+            q_fifo_cls: [64]u8,
+            q_pool: [64]*u8,
+            q_pool_cls: [64]u8,
             q_head: i32,
             q_cnt: i32,
+            q_rng: u64,
             // Owner-only lists for statically proven local blocks (heap_alloc_unguarded)
             ug_free: [28]*u8,
             ug_ptr: [28]*u8,
@@ -540,25 +551,46 @@ when threading == "multi" {
     }
 
     when memory != "off" {
-        when sanitize == "quarantine" {
+        when memory != "fast" && memory != "tsan" {
             @inline(always)
             @no_bounds_check
             @allow(mem_all)
             fn heap_th_quarantine_flush(th: *ThreadHeap, raw: *u8, cls: i64) {
                 let idx = th.q_head as i64
-                if th.q_cnt >= 64 {
-                    let old_raw = th.q_ring[idx]
-                    let old_cls = (th.q_cls[idx] as i64) & 127
-                    if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
-                        (old_raw as **u8)[0] = th.free_lists[old_cls]
-                        th.free_lists[old_cls] = old_raw
-                    }
-                } else {
+                if th.q_cnt < 64 {
+                    th.q_fifo[idx] = raw
+                    th.q_fifo_cls[idx] = cls as u8
+                    th.q_head = ((idx + 1) & 63) as i32
                     th.q_cnt = th.q_cnt + 1i32
+                    return
                 }
-                th.q_ring[idx] = raw
-                th.q_cls[idx] = cls as u8
+                let aged_raw = th.q_fifo[idx]
+                let aged_cls = (th.q_fifo_cls[idx] as i64) & 127
+                th.q_fifo[idx] = raw
+                th.q_fifo_cls[idx] = cls as u8
                 th.q_head = ((idx + 1) & 63) as i32
+                if th.q_cnt < 128 {
+                    let pi = (th.q_cnt as i64) - 64
+                    th.q_pool[pi] = aged_raw
+                    th.q_pool_cls[pi] = aged_cls as u8
+                    th.q_cnt = th.q_cnt + 1i32
+                    return
+                }
+                var st = th.q_rng
+                if st == 0u64 { st = 0x9E3779B97F4A7C15u64 ^ ((th.idx as u64) * 0xBF58476D1CE4E5B9u64) }
+                st = st ^ (st >> 12)
+                st = st ^ (st << 25)
+                st = st ^ (st >> 27)
+                th.q_rng = st
+                let pi = (((st * 0x2545F4914F6CDD1Du64) >> 58) as i64) & 63
+                let old_raw = th.q_pool[pi]
+                let old_cls = (th.q_pool_cls[pi] as i64) & 127
+                th.q_pool[pi] = aged_raw
+                th.q_pool_cls[pi] = aged_cls as u8
+                if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
+                    (old_raw as **u8)[0] = th.free_lists[old_cls]
+                    th.free_lists[old_cls] = old_raw
+                }
             }
         }
 
@@ -876,28 +908,51 @@ fn heap_ug_lcache_push(raw: *u8, map_sz: i64) {
 }
 }
 
-when sanitize == "quarantine" {
+when memory != "off" && memory != "fast" && memory != "tsan" {
 @inline(always)
 @no_bounds_check
 fn heap_quarantine_flush(sh: i64, s: *HeapShard, raw: *u8, cls: i64) {
     let q = &g_heap_quarantine[sh]
     let idx = q.head as i64
-    if q.cnt >= 64 {
-        let old_raw = q.ring[idx]
-        let old_cls = (q.cls[idx] as i64) & 127
-        if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
-            let link = old_raw as **u8
-            link[0] = s.free_lists[old_cls]
-            s.free_lists[old_cls] = old_raw
-        }
-    } else {
+    if q.cnt < 64 {
+        q.fifo[idx] = raw
+        q.fifo_cls[idx] = cls as u8
+        q.head = ((idx + 1) & 63) as i32
         q.cnt = q.cnt + 1i32
+        return
     }
-    q.ring[idx] = raw
-    q.cls[idx] = cls as u8
+    let aged_raw = q.fifo[idx]
+    let aged_cls = (q.fifo_cls[idx] as i64) & 127
+    q.fifo[idx] = raw
+    q.fifo_cls[idx] = cls as u8
     q.head = ((idx + 1) & 63) as i32
+    if q.cnt < 128 {
+        let pi = (q.cnt as i64) - 64
+        q.pool[pi] = aged_raw
+        q.pool_cls[pi] = aged_cls as u8
+        q.cnt = q.cnt + 1i32
+        return
+    }
+    var st = q.rng
+    if st == 0u64 { st = 0x9E3779B97F4A7C15u64 ^ ((sh as u64) * 0xBF58476D1CE4E5B9u64) }
+    st = st ^ (st >> 12)
+    st = st ^ (st << 25)
+    st = st ^ (st >> 27)
+    q.rng = st
+    let pi = (((st * 0x2545F4914F6CDD1Du64) >> 58) as i64) & 63
+    let old_raw = q.pool[pi]
+    let old_cls = (q.pool_cls[pi] as i64) & 127
+    q.pool[pi] = aged_raw
+    q.pool_cls[pi] = aged_cls as u8
+    if old_raw != null && (old_cls as u64) < (HEAP_NUM_CLASSES as u64) {
+        let link = old_raw as **u8
+        link[0] = s.free_lists[old_cls]
+        s.free_lists[old_cls] = old_raw
+    }
+}
 }
 
+when sanitize == "quarantine" {
 @inline(never)
 @no_bounds_check
 @allow(mem_all)
@@ -919,12 +974,38 @@ fn heap_large_q_push(raw: *u8, map_sz: i64) {
             held = true
         }
     }
+    var old_a: i64 = 0
+    var old_s: i64 = 0
     let idx = g_large_q_head as i64
-    let old_a = g_large_q_adr[idx]
-    let old_s = g_large_q_sz[idx]
-    g_large_q_adr[idx] = adr
-    g_large_q_sz[idx] = map_sz
-    g_large_q_head = ((idx + 1) & 15) as i32
+    if g_large_q_cnt < 8 {
+        g_large_q_adr[idx] = adr
+        g_large_q_sz[idx] = map_sz
+        g_large_q_head = ((idx + 1) & 7) as i32
+        g_large_q_cnt = g_large_q_cnt + 1i32
+    } else {
+        let aged_a = g_large_q_adr[idx]
+        let aged_s = g_large_q_sz[idx]
+        g_large_q_adr[idx] = adr
+        g_large_q_sz[idx] = map_sz
+        g_large_q_head = ((idx + 1) & 7) as i32
+        if g_large_q_cnt < 16 {
+            let pi = g_large_q_cnt as i64
+            g_large_q_adr[pi] = aged_a
+            g_large_q_sz[pi] = aged_s
+            g_large_q_cnt = g_large_q_cnt + 1i32
+        } else {
+            var st = g_large_q_rng
+            st = st ^ (st >> 12)
+            st = st ^ (st << 25)
+            st = st ^ (st >> 27)
+            g_large_q_rng = st
+            let pi = 8 + ((((st * 0x2545F4914F6CDD1Du64) >> 61) as i64) & 7)
+            old_a = g_large_q_adr[pi]
+            old_s = g_large_q_sz[pi]
+            g_large_q_adr[pi] = aged_a
+            g_large_q_sz[pi] = aged_s
+        }
+    }
     when threading == "multi" {
         if held { @atomic_store(&g_large_q_lock, 0u32, release) }
     }
@@ -1757,7 +1838,7 @@ fn heap_free(@free("heap") ptr: *u8) {
                 when threading == "multi" {
                     if @atomic_load(&g_mem_mt_enabled, relaxed) == 0 {
                         let s = &g_heap_shards[0]
-                        when sanitize == "quarantine" {
+                        when memory != "fast" && memory != "tsan" {
                             heap_quarantine_flush(0, s, ptr, cls)
                         } else {
                             (ptr as **u8)[0] = s.free_lists[cls]
@@ -1773,7 +1854,7 @@ fn heap_free(@free("heap") ptr: *u8) {
                         }
                         if my_th == owner {
                             let th = owner as *ThreadHeap
-                            when sanitize == "quarantine" {
+                            when memory != "fast" && memory != "tsan" {
                                 heap_th_quarantine_flush(th, ptr, cls)
                             } else {
                                 (ptr as **u8)[0] = th.free_lists[cls]
@@ -1812,7 +1893,7 @@ fn heap_free(@free("heap") ptr: *u8) {
                     let sh = (bh[8] as i64) & 63
                     let s = &g_heap_shards[sh]
                     heap_shard_ptr_lock(s)
-                    when sanitize == "quarantine" {
+                    when memory != "fast" && memory != "tsan" {
                         heap_quarantine_flush(sh, s, ptr, cls)
                     } else {
                         (ptr as **u8)[0] = s.free_lists[cls]
@@ -1821,7 +1902,7 @@ fn heap_free(@free("heap") ptr: *u8) {
                     heap_shard_ptr_unlock(s)
                 } else {
                     let s = &g_heap_shards[0]
-                    when sanitize == "quarantine" {
+                    when memory != "fast" && memory != "tsan" {
                         heap_quarantine_flush(0, s, ptr, cls)
                     } else {
                         (ptr as **u8)[0] = s.free_lists[cls]
@@ -2428,6 +2509,8 @@ fn heap_free_tracked(ptr: *u8, line: i64, dom: i64) {
                                 __ficsh_rt_mru_on_st_free()
                                 when sanitize == "quarantine" {
                                     __ficsh_rt_scrub_dd(ptr, req)
+                                }
+                                when memory != "fast" && memory != "tsan" {
                                     heap_quarantine_flush(0, &g_heap_shards[0], ptr, cls)
                                 } else {
                                     let s = &g_heap_shards[0]
